@@ -47,12 +47,34 @@ async fn guarded_child_summary_pages_minimal_visible_rows(
 			.await
 			.unwrap();
 	}
-	sqlx::query("UPDATE tasks SET status = 'ABANDONED' WHERE thread_id = $1 AND parent_id = $2")
-		.bind(parent.thread_id)
-		.bind(parent_id)
-		.execute(f.store.pool.fixture_driver())
+	let mut tx = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("status"), "ABANDONED")
+				.and_where(
+					reinhardt::query::Expr::col("thread_id")
+						.eq(reinhardt::query::Expr::value(parent.thread_id)),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("parent_id")
+						.eq(reinhardt::query::Expr::value(parent_id)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
 		"SELECT id FROM tasks WHERE thread_id = $1 AND parent_id = $2 ORDER BY id",
 	)
@@ -62,11 +84,39 @@ async fn guarded_child_summary_pages_minimal_visible_rows(
 	.await
 	.unwrap();
 	let open_children = [ids[ids.len() - 2], ids[ids.len() - 1]];
-	sqlx::query("UPDATE tasks SET status = 'OPEN' WHERE id = ANY($1)")
-		.bind(open_children.as_slice())
-		.execute(f.store.pool.fixture_driver())
+	let sorted_open = aidash_server::database::lock_order::SortedIds::new(open_children);
+	let mut tx = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Tasks,
+		sorted_open
+			.iter()
+			.copied()
+			.map(aidash_server::database::lock_order::LockKey::Uuid)
+			.collect(),
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("status"), "OPEN")
+				.and_where(
+					reinhardt::query::Expr::col("id").is_in(
+						sorted_open
+							.iter()
+							.copied()
+							.map(reinhardt::query::Expr::value),
+					),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let authorization = aidash_server::authorization::Authorization {
 		pool: f.store.pool.clone(),
 	};
@@ -79,8 +129,12 @@ async fn guarded_child_summary_pages_minimal_visible_rows(
 		store: f.store.clone(),
 		identity,
 	};
-	let summary = scope
-		.child_task_summary(parent.thread_id, parent_id)
+	let summary =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			scope
+				.child_task_summary(outside, parent.thread_id, parent_id)
+				.await
+		}))
 		.await
 		.unwrap();
 	assert!(summary.has_pending && !summary.has_failed);
@@ -105,8 +159,12 @@ async fn guarded_child_summary_pages_minimal_visible_rows(
 		.0,
 		200
 	);
-	let summary = scope
-		.child_task_summary(parent.thread_id, parent_id)
+	let summary =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			scope
+				.child_task_summary(outside, parent.thread_id, parent_id)
+				.await
+		}))
 		.await
 		.unwrap();
 	assert!(!summary.has_pending && !summary.has_failed);
@@ -447,12 +505,23 @@ async fn retained_snapshot_revocation(
 		store: f.store.clone(),
 		identity,
 	};
-	let buffered = scope.events(0, Some(thread), 500).await.unwrap();
+	let (buffered, allowed_before) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			let buffered = scope.events(outside, 0, Some(thread), 500).await?;
+			let protected = buffered
+				.iter()
+				.find(|event| event.kind == "tool.completed")
+				.unwrap();
+			let allowed = scope.can_emit(outside, protected).await?;
+			Ok::<_, aidash_server::Error>((buffered, allowed))
+		}))
+		.await
+		.unwrap();
 	let protected = buffered
 		.iter()
 		.find(|event| event.kind == "tool.completed")
 		.unwrap();
-	assert!(scope.can_emit(protected).await.unwrap());
+	assert!(allowed_before);
 	let denial = if events_only {
 		json!({"id":"revoke-events","effect":"deny","subjects":{"ids":["alice"]},"actions":["thread.events"],"resources":{"kinds":["thread"],"ids":[thread]}})
 	} else {
@@ -471,7 +540,11 @@ async fn retained_snapshot_revocation(
 		200
 	);
 	assert!(
-		!scope.can_emit(protected).await.unwrap(),
+		!aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			scope.can_emit(outside, protected).await
+		}))
+		.await
+		.unwrap(),
 		"buffered raw journals must be rechecked"
 	);
 	assert_eq!(
@@ -690,11 +763,10 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 			200
 		);
 	}
-	use aidash_server::apps::execution::models::Run as RunRecord;
 	use aidash_server::apps::identity::models::{
-		AuthorizationRunRead, states::AuthorizationRunReadResourceKind,
+		AuthorizationRunInput, AuthorizationRunRead, states::AuthorizationRunReadResourceKind,
 	};
-	use reinhardt::db::orm::{Json, Model};
+	use reinhardt::db::orm::Model;
 
 	let mut journal = aidash_server::context::Context::default();
 	for _ in 0..512 {
@@ -706,30 +778,41 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 			},
 		);
 	}
-	let runs = f
-		.store
+	let mut runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
+	// The transaction below locks them in this order (ADR 0256).
+	runs.sort_by_key(|run| run.id);
+	assert_eq!(runs.len(), 2);
+	f.store
 		.pool
 		.atomic(&TEST_FIXTURE, async |db| {
 			let mut updated = 0;
-			for run in f.store.runs(&TEST_FIXTURE).await.unwrap() {
+			for run in &runs {
 				let mut context = run.context.clone();
 				context.history = journal.history.clone();
 				context.journal = journal.journal;
-				updated += RunRecord::objects()
-					.filter(RunRecord::field_id().eq(run.id))
-					.update_fields_with_conn(
-						db,
-						[(RunRecord::field_context(), Json(json!(context)))],
-					)
-					.await
-					.unwrap();
+				let context_value = json!(context);
+				updated += aidash_server::database::lock_order::execute_update_for_mode(
+					db,
+					aidash_server::database::lock_order::LockResource::TaskExecutions,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+					aidash_server::database::lock_order::LockMode::Update,
+					true,
+					|update| {
+						update
+							.value(reinhardt::query::Alias::new("context"), context_value)
+							.and_where(
+								reinhardt::query::Expr::col("id")
+									.eq(reinhardt::query::Expr::value(run.id)),
+							);
+					},
+				)
+				.await
+				.unwrap();
 			}
 			assert_eq!(
 				updated, 2,
 				"both valid Run contexts retain the cyclic journal fixture"
 			);
-			let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
-			assert_eq!(runs.len(), 2);
 			// Build the cycle in the current schema. Existing-data migration is outside
 			// this reset migration, but recursive visibility and revocation remain required.
 			for (run, source) in [(runs[0].id, runs[1].id), (runs[1].id, runs[0].id)] {
@@ -744,6 +827,20 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 					.create_with_conn(db, &read)
 					.await
 					.unwrap();
+				// A read counts only if its Run received the content, and a reader
+				// then follows it to the Run that wrote it.
+				let input = AuthorizationRunInput::build()
+					.run_id(run)
+					.resource_kind(AuthorizationRunReadResourceKind::Run)
+					.resource_id(source)
+					.tenant("acme")
+					.thread_id(thread)
+					.walk("producer")
+					.finish();
+				AuthorizationRunInput::objects()
+					.create_with_conn(db, &input)
+					.await
+					.unwrap();
 			}
 			assert_eq!(
 				AuthorizationRunRead::objects()
@@ -756,7 +853,7 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 					.unwrap(),
 				2
 			);
-			Ok(runs)
+			Ok(())
 		})
 		.await
 		.unwrap();

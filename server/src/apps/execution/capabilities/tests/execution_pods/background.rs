@@ -3,6 +3,7 @@
 //! input, and a finished Run stops its foreground commands but leaves its
 //! Background processes running.
 use super::*;
+use reinhardt::query::ExprTrait as _;
 
 fn background(command: &str, notify: bool) -> Value {
 	json!({"idempotency_key":Uuid::new_v4(),"command":command,"expected_revision":1,
@@ -35,12 +36,30 @@ async fn a_background_exit_reaches_the_waiting_run_as_an_input(#[future] pod: Po
 		&Default::default(),
 	)
 	.unwrap();
-	sqlx::query("UPDATE task_executions SET phase = 'WAITING', pending = $2 WHERE id = $1")
-		.bind(run.id)
-		.bind(waiting)
-		.execute(p.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx =
+		p.f.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("phase"), "WAITING")
+				.value(reinhardt::query::Alias::new("pending"), waiting)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run.id)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 
 	// Act: the process exits in the Pod.
 	{
@@ -64,7 +83,15 @@ async fn a_background_exit_reaches_the_waiting_run_as_an_input(#[future] pod: Po
 	let inputs = p.f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
 	assert_eq!(inputs.len(), 1, "{inputs:?}");
 	assert!(inputs[0].is_data);
-	let notice: Value = serde_json::from_str(&inputs[0].content).unwrap();
+	// Aidash's notice comes first, then the record, then what the command printed.
+	let (told, rest) = inputs[0]
+		.content
+		.split_once("\n\nQuoted from the Node's records:\n> ")
+		.unwrap();
+	let (report, output) = rest.split_once("\n\nQuoted from a command ").unwrap();
+	assert!(output.contains("\n> bye"), "{output}");
+	assert!(told.contains("Aidash notice [background_exit]"), "{told}");
+	let notice: Value = serde_json::from_str(report).unwrap();
 	assert_eq!(notice["operation_id"], operation);
 	assert_eq!(notice["status"], "completed");
 	assert_eq!(notice["exit_code"], 3);

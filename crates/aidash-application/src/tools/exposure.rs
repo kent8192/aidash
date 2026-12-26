@@ -3,6 +3,7 @@
 //! return an `exposure_update` that the Executor stages for the next request.
 use super::{ToolContext, agent_plugin::pinned_specifications, required};
 use crate::{Error, Result};
+use aidash_domain::tool::KnowledgeRefusal;
 use aidash_domain::{
 	Run,
 	exposure::{
@@ -99,16 +100,18 @@ async fn asset(ctx: &ToolContext<'_>, catalog: &[Capability], input: &Value) -> 
 	let capability = catalog
 		.iter()
 		.find(|capability| capability.alias == alias && capability.kind == CapabilityKind::Skill)
-		.ok_or_else(|| Error::Invalid("UNKNOWN_CAPABILITY".into()))?;
+		.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::CapabilityUnknown.boxed()))?;
 	if capability.digest != digest {
-		return Err(Error::Invalid("CAPABILITY_CHANGED".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::CapabilityChanged.boxed(),
+		));
 	}
 	rules::validate_path(path)?;
 	let metadata = capability.detail["files"]
 		.as_array()
 		.and_then(|files| files.iter().find(|file| file["path"] == path))
 		.cloned()
-		.ok_or_else(|| Error::Invalid("SKILL_FILE_UNAVAILABLE".into()))?;
+		.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::SkillFileUnavailable.boxed()))?;
 	// Only OnDemand direct Sources advertise their main body as an asset.
 	// Read it after this exact capability was active in the request; a Load
 	// staged by an earlier call in this response takes effect next request.
@@ -119,7 +122,9 @@ async fn asset(ctx: &ToolContext<'_>, catalog: &[Capability], input: &Value) -> 
 				&& loaded.digest == capability.digest
 				&& loaded.kind == CapabilityKind::Skill
 		}) {
-		return Err(Error::Invalid("CAPABILITY_NOT_LOADED".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::CapabilityNotLoaded.boxed(),
+		));
 	}
 	// A declared base64 asset is binary whatever its decoded bytes are.
 	let bytes = match &capability.identity {
@@ -135,11 +140,13 @@ async fn asset(ctx: &ToolContext<'_>, catalog: &[Capability], input: &Value) -> 
 						.iter()
 						.find(|binding| &binding.identity == reference)
 				})
-				.ok_or_else(|| Error::Invalid("UNKNOWN_CAPABILITY".into()))?;
+				.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::CapabilityUnknown.boxed()))?;
 			let file = rules::skill_files(&binding.definition)?
 				.into_iter()
 				.find(|file| file.path == path)
-				.ok_or_else(|| Error::Invalid("SKILL_FILE_UNAVAILABLE".into()))?;
+				.ok_or_else(|| {
+					Error::ToolRefused(KnowledgeRefusal::SkillFileUnavailable.boxed())
+				})?;
 			(file.encoding.as_deref() != Some("base64")).then(|| file.content.into_bytes())
 		}
 		CapabilityIdentity::DirectSkill { skill_id, .. } => {
@@ -148,7 +155,9 @@ async fn asset(ctx: &ToolContext<'_>, catalog: &[Capability], input: &Value) -> 
 				.await?
 		}
 		CapabilityIdentity::AgentPluginTool { .. } => {
-			return Err(Error::Invalid("UNKNOWN_CAPABILITY".into()));
+			return Err(Error::ToolRefused(
+				KnowledgeRefusal::CapabilityUnknown.boxed(),
+			));
 		}
 	};
 	let Some(text) = bytes

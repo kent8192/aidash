@@ -7,6 +7,7 @@ use crate::apps::{
 	execution::models::{HumanRequest, RunInput},
 	workspaces::repositories::topology_requests,
 };
+use aidash_domain::coordination::migration::MigrationRefusal;
 use aidash_domain::{
 	RunControl, RunState, WaitingState,
 	intervention::Kind as InterventionKind,
@@ -23,11 +24,18 @@ fn parse(input: &Value) -> Result<Option<Plan>> {
 		return Ok(None);
 	}
 	if serde_json::to_vec(value)?.len() > topology::MAX_DOCUMENT_BYTES {
-		return Err(Error::Refused("The migration exceeds 256 KiB.".into()));
+		return Err(Error::ToolRefused(MigrationRefusal::TooLarge.refused()));
 	}
 	serde_json::from_value(value.clone())
 		.map(Some)
-		.map_err(|e| Error::Refused(format!("Invalid migration: {e}")))
+		.map_err(|e| {
+			Error::ToolRefused(
+				MigrationRefusal::Unreadable {
+					words: e.to_string(),
+				}
+				.refused(),
+			)
+		})
 }
 
 fn signature(input: &Value) -> String {
@@ -83,15 +91,30 @@ pub(super) fn preview(
 	}
 	if !input["migration"].is_null() && violations.is_empty() {
 		let check = (|| -> Result<()> {
-			let current = saved.ok_or_else(|| {
-				Error::Refused("Apply an initial Topology before a migration.".into())
-			})?;
+			let current = saved
+				.ok_or_else(|| Error::ToolRefused(MigrationRefusal::WithoutTopology.refused()))?;
 			let mut work = current.runtime.work.clone();
 			let plan = parse(input)?
-				.ok_or(Error::Forbidden)?
+				.ok_or_else(|| {
+					Error::Internal("a migration that is present parsed as absent".into())
+				})?
 				.resolve(&pieces)
-				.map_err(Error::Refused)?;
-			work.migrate(doc, &plan).map_err(Error::Refused)?;
+				.map_err(|words| {
+					Error::ToolRefused(
+						MigrationRefusal::PlanRejected {
+							words: words.into(),
+						}
+						.refused(),
+					)
+				})?;
+			work.migrate(doc, &plan).map_err(|words| {
+				Error::ToolRefused(
+					MigrationRefusal::PlanRejected {
+						words: words.into(),
+					}
+					.refused(),
+				)
+			})?;
 			resolved = Some(plan);
 			Ok(())
 		})();
@@ -168,11 +191,12 @@ impl Handoff {
 		let mut routes: BTreeMap<String, BTreeSet<Uuid>> = BTreeMap::new();
 		for mapping in &record.plan.mappings {
 			for destination in &mapping.destinations {
-				let target = runtime
-					.members
-					.get(&destination.holder)
-					.ok_or(Error::Forbidden)?;
-				let receiver = target.run.ok_or(Error::Forbidden)?;
+				let target = runtime.members.get(&destination.holder).ok_or_else(|| {
+					Error::Internal("a migration destination is not a team member".into())
+				})?;
+				let receiver = target.run.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 				let task = goals::task(&mut **access.tx, target.task, false).await?;
 				let chain = recipient_subjects(access, receiver).await?;
 				check_handoff_visibility(
@@ -188,7 +212,9 @@ impl Handoff {
 					if !mapping.sources.contains(&source.id) {
 						continue;
 					}
-					let old = self.sources.get(&source.holder).ok_or(Error::Forbidden)?;
+					let old = self.sources.get(&source.holder).ok_or_else(|| {
+						Error::Internal("a migration source has no recorded Run".into())
+					})?;
 					if old.id != receiver {
 						check_handoff_visibility(
 							access,
@@ -237,9 +263,12 @@ impl Handoff {
 				if targets.len() > 1
 					&& matches!(&old.state, RunState::Waiting(w) if matches!(**w, WaitingState::Human{..}))
 				{
-					return Err(Error::Refused(format!(
-						"Name a single successor for {holder}'s pending human question."
-					)));
+					return Err(Error::ToolRefused(
+						MigrationRefusal::NoSingleSuccessor {
+							words: holder.clone(),
+						}
+						.refused(),
+					));
 				}
 				HumanRequest::transfer_questions(&mut **access.tx, old.id, to).await?;
 			}
@@ -290,9 +319,12 @@ fn check_local_handoff_readiness(
 								| WaitingState::Timer { .. }
 						)
 				) {
-				return Err(Error::Refused(format!(
-					"Wait for {holder}'s active step to reach a safe waiting state before migration."
-				)));
+				return Err(Error::ToolRefused(
+					MigrationRefusal::HolderBusy {
+						words: holder.to_owned(),
+					}
+					.refused(),
+				));
 			}
 			Ok(())
 		}
@@ -304,12 +336,15 @@ fn check_local_handoff_readiness(
 		{
 			Ok(())
 		}
-		HandoffReadiness::Blocked(HandoffBlock::ProtectedStop(protection)) => Err(Error::Refused(
-			format!("Cannot migrate {holder} while a protected stop ({protection:?}) is active."),
+		HandoffReadiness::Blocked(HandoffBlock::ProtectedStop(_)) => Err(Error::ToolRefused(
+			MigrationRefusal::LocalStopOrBudget.refused(),
 		)),
-		HandoffReadiness::Blocked(block) => Err(Error::Refused(format!(
-			"Wait for {holder}'s active operation or stop to settle before migration ({block:?})."
-		))),
+		HandoffReadiness::Blocked(_) => Err(Error::ToolRefused(
+			MigrationRefusal::HolderBusy {
+				words: holder.to_owned(),
+			}
+			.refused(),
+		)),
 	}
 }
 
@@ -390,17 +425,27 @@ pub(super) async fn prepare(
 		} else {
 			"This change requires approval."
 		};
-		return Err(Error::Refused(format!(
-			"{reason} Obtain confirmation of the exact plan in Graph View."
-		)));
+		return Err(Error::ToolRefused(
+			MigrationRefusal::NeedsConfirmation {
+				words: reason.into(),
+			}
+			.refused(),
+		));
 	}
 	if plan.mappings.iter().any(|m| m.select_holder.is_some()) {
-		return Err(Error::Refused(
-			"Resolve select_holder with topology_check and submit the returned work IDs.".into(),
+		return Err(Error::ToolRefused(
+			MigrationRefusal::SelectHolderUnresolved.refused(),
 		));
 	}
 	let pieces = saved.runtime.work.pieces();
-	let plan = plan.resolve(&pieces).map_err(Error::Refused)?;
+	let plan = plan.resolve(&pieces).map_err(|words| {
+		Error::ToolRefused(
+			MigrationRefusal::PlanRejected {
+				words: words.into(),
+			}
+			.refused(),
+		)
+	})?;
 	let reorganization = crate::registry::digest(&json!([doc, plan.mappings, plan.evidence]));
 	if saved
 		.state
@@ -408,23 +453,33 @@ pub(super) async fn prepare(
 		.values()
 		.any(|r| r.reorganization == reorganization)
 	{
-		return Err(Error::Refused(
-			"The same reorganization used the same evidence. Report what changed.".into(),
+		return Err(Error::ToolRefused(
+			MigrationRefusal::EvidenceReused.refused(),
 		));
 	}
 	let sources = plan.selected(&pieces);
 	let mut runs = BTreeMap::new();
 	let holders: BTreeSet<String> = sources.iter().map(|p| p.holder.clone()).collect();
 	for holder in holders {
-		let member = saved
-			.runtime
-			.members
-			.get(&holder)
-			.ok_or_else(|| Error::Refused(format!("No local holder for {holder}.")))?;
-		let id = member
-			.run
-			.ok_or_else(|| Error::Refused(format!("Wait for {holder} to start.")))?;
-		let source = RunInput::locked_run(&mut **access.tx, id).await?;
+		let member = saved.runtime.members.get(&holder).ok_or_else(|| {
+			Error::ToolRefused(
+				MigrationRefusal::NoLocalHolder {
+					words: holder.clone(),
+				}
+				.refused(),
+			)
+		})?;
+		let id = member.run.ok_or_else(|| {
+			Error::ToolRefused(
+				MigrationRefusal::HolderNotStarted {
+					words: holder.clone(),
+				}
+				.refused(),
+			)
+		})?;
+		// Holders come in name order and the Conductor's Run is held, so a
+		// source can precede a held Run. A contended one starts over.
+		let source = RunInput::late_run(&mut **access.tx, id).await?;
 		// The row lock keeps a new worker from claiming the source before
 		// either the decision commits or rollback releases the preparation.
 		let open_intervention = crate::apps::execution::repositories::interventions::summaries(
@@ -512,7 +567,7 @@ mod tests {
 
 	#[test]
 	fn local_migration_allows_safe_system_pause_and_refuses_protected_stops() {
-		let paused_thinking = || RunState::Thinking(Box::new(ThinkingState::default()));
+		let paused_thinking = || RunState::Thinking(ThinkingState::default());
 		for kind in [
 			InterventionKind::ContextUnreducible,
 			InterventionKind::RepeatPause,
@@ -645,7 +700,7 @@ mod tests {
 		let active_wait = sample_run(
 			RunState::Waiting(Box::new(WaitingState::Timer {
 				wake_at: chrono::Utc::now(),
-				resume: Default::default(),
+				resume: aidash_domain::ResumeState::Ready(aidash_domain::ReadyState::default()),
 			})),
 			RunControl::Active,
 			ControlSource::System,

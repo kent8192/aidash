@@ -1,12 +1,55 @@
 use super::*;
+use crate::outside_tx::Within;
 use crate::ports::registry::workbench::sandbox::SandboxScope;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::identity::Principal;
 use aidash_domain::registry::workbench::{Draft, sandbox::TestLimitCeilings};
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
+use futures_util::future::BoxFuture;
 use rstest::rstest;
 use serde_json::json;
-use std::sync::Mutex;
+use std::{marker::PhantomData, sync::Mutex};
+
+async fn get_limits(repository: &Repository, id: Uuid) -> Result<TestLimits> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::get_limits(repository, outside, id).await,
+	))
+	.await
+}
+async fn tenant_limits(repository: &Repository, tenant: String) -> Result<TenantTestLimits> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::tenant_limits(repository, outside, tenant).await,
+	))
+	.await
+}
+async fn set_limits(
+	repository: &Repository,
+	tenant: String,
+	input: TestLimits,
+) -> Result<TenantTestLimits> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::set_limits(repository, outside, tenant, input).await,
+	))
+	.await
+}
+async fn sessions(repository: &Repository, id: Uuid) -> Result<Vec<TestSession>> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::sessions(repository, outside, id).await,
+	))
+	.await
+}
+async fn stop(repository: &Repository, id: Uuid) -> Result<TestSession> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::stop(repository, outside, id).await,
+	))
+	.await
+}
 #[derive(Default)]
 struct State {
 	active: bool,
@@ -96,15 +139,39 @@ impl SandboxRepository for Repository {
 			Err(Error::Invalid("native field diagnostics".into()))
 		}
 	}
-	async fn begin(&self) -> Result<Box<dyn SandboxScope + '_>> {
-		let mut s = self.state.lock().unwrap();
-		s.active = true;
-		s.calls.push("begin");
-		Ok(Box::new(Scope {
-			repository: self,
-			status: None,
-			limits: None,
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn SandboxScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			{
+				let mut s = self.state.lock().unwrap();
+				s.active = true;
+				s.calls.push("begin");
+			}
+			let mut scope = Scope {
+				repository: self,
+				status: None,
+				limits: None,
+			};
+			let result = work(&mut scope, PhantomData).await;
+			if result.is_ok() {
+				let mut s = self.state.lock().unwrap();
+				s.committed = true;
+				s.status = scope.status.clone();
+				s.limits = scope.limits.clone();
+			}
+			drop(scope);
+			result
+		})
 	}
 	async fn purge(&self) -> Result<u64> {
 		self.state.lock().unwrap().calls.push("purge");
@@ -150,7 +217,7 @@ impl SandboxScope for Scope<'_> {
 		if self.repository.allowed {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		}
 	}
 	async fn authorize_tenant(&mut self, tenant: &str, action: &str, id: &str) -> Result<()> {
@@ -167,7 +234,7 @@ impl SandboxScope for Scope<'_> {
 		if self.repository.allowed {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		}
 	}
 	async fn limits(&mut self, tenant: &str) -> Result<TestLimits> {
@@ -220,13 +287,6 @@ impl SandboxScope for Scope<'_> {
 		self.status = Some(status.into());
 		Ok(session(status))
 	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		let mut s = self.repository.state.lock().unwrap();
-		s.committed = true;
-		s.status = self.status.clone();
-		s.limits = self.limits.clone();
-		Ok(())
-	}
 }
 #[rstest]
 #[case(true)]
@@ -247,7 +307,10 @@ async fn tenant_limits_require_current_draft_test_authority(#[case] allowed: boo
 			vec!["begin", "draft", "test_authority", "limits_locked"]
 		);
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+		));
 		assert!(!s.calls.contains(&"limits_locked"));
 	}
 }
@@ -280,7 +343,7 @@ async fn limit_changes_are_authorized_then_validated_within_the_ceilings(
 	}
 	let result = set_limits(&r, "tenant".into(), input).await;
 	assert_eq!(
-		matches!(result, Err(Error::Forbidden)),
+		matches!(result, Err(Error::ForbiddenBecause(_))),
 		boundary == "subject"
 	);
 	assert!(result.is_err());
@@ -325,7 +388,10 @@ async fn reading_a_tenants_limits_needs_the_update_action(#[case] allowed: bool)
 		assert_eq!(result.ceilings.max_concurrent, 1);
 		assert_eq!(s.calls, vec!["begin", "tenant_authority", "limits_locked"]);
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+		));
 		assert!(!s.committed);
 	}
 }
@@ -384,7 +450,7 @@ async fn stop_denial_cannot_change_the_session_or_commit() {
 	r.allowed = false;
 	assert!(matches!(
 		stop(&r, Uuid::from_u128(9)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	let s = r.state.lock().unwrap();
 	assert!(!s.active && !s.committed);

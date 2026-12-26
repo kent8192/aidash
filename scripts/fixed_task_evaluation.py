@@ -64,14 +64,15 @@ COMPARISON_AGENT_FIELDS = ("projection_version", "prompt_cache", "exposure", "ha
 # them against the Rust lists.
 DEFAULT_TOOLS = ("connection_request", "thread_observe", "thread_search", "task_wait", "skill_list", "skill_load", "skill_read", "file_search",
                  "drive_search", "drive_copy", "file_read", "task_create", "task_delegate", "agent_discover", "deliverable_note",
-                 "thread_message", "attachment_copy", "memory_mutate", "memory_recall", "memory_reflect",
+                 "thread_message", "attachment_copy",
                  "duty_create", "duty_list", "duty_update", "duty_delete")
 SKILL_TOOLS = ("skill_list", "skill_load", "skill_read")
 # `Failure::label` (crates/aidash-domain/src/context/recovery.rs): why a Run's context pause was recorded.
 CONTEXT_REASONS = ("source_selection_unavailable", "source_selection_forbidden", "source_selection_unapproved",
                    "source_selection_calls_exhausted", "context_unreducible", "decider_unapproved",
                    "decider_calls_exhausted", "decider_unavailable", "summary_unavailable", "summary_invalid",
-                   "overflow_retries_exhausted", "output_truncated", "refused")
+                   "summary_allowance_exhausted", "source_too_large", "context_retry_exhausted",
+                   "model_context_window_exceeded", "overflow_retries_exhausted", "output_truncated", "refused")
 SKILL_ASSET_READ = "skill_asset_read"
 EXPOSURE_TOOLS = ("capability_search", "capability_describe", "capability_load", "capability_unload")
 ORACLE_KINDS = ("python-tests", "json-overdue-totals", "constraint-retention", "tool-selection",
@@ -297,12 +298,13 @@ def validate(instance, schema, root=None, path="$"):
     return errors
 
 
-def validate_result(result, corpus=None, memory_corpus=None):
+def validate_result(result, corpus=None):
     """Validate a result manifest and its embedded experiment; raise on violations.
 
-    `corpus` and `memory_corpus` are the corpora the experiment used (default: the
-    repository's); their digests must match the manifest, and its availability
-    rows and memory scenarios are checked against them.
+    `corpus` is the corpus the experiment used (default: the repository's); its
+    digests must match the manifest, and its availability rows are checked
+    against it. A manifest recorded before #1981 may still carry a
+    `memory_matrix` of the retired Memory unit API; only its shape is checked.
     """
     errors = validate(result, load_schema("result.schema.json"))
     if isinstance(result, dict) and isinstance(result.get("experiment"), dict):
@@ -312,7 +314,7 @@ def validate_result(result, corpus=None, memory_corpus=None):
     if not errors and isinstance(result, dict):
         if corpus is None:
             corpus = load_corpus(ARCHIVED_CORPORA.get(result["experiment"]["corpus"]["version"]))
-        errors += consistency_errors(result, corpus, memory_corpus or load_memory_corpus())
+        errors += consistency_errors(result, corpus)
     if errors:
         raise CorpusError("result manifest is invalid:\n" + "\n".join(errors[:50]))
     return result
@@ -344,7 +346,7 @@ def run_key(task, comparison, arm, repeat):
     return f"{task}/{comparison}/{arm}/{repeat}"
 
 
-def consistency_errors(result, corpus, memory_corpus):
+def consistency_errors(result, corpus):
     """Cross-field rules a JSON Schema cannot express."""
     errors = []
     runs = result["runs"]
@@ -383,7 +385,6 @@ def consistency_errors(result, corpus, memory_corpus):
             except (KeyError, TypeError, ValueError):
                 errors.append(f"$.runs: {run['key']} has an inconsistent previous input witness")
     errors += availability_errors(result, corpus)
-    errors += memory_corpus_errors(result, memory_corpus)
     errors += plan_errors(result, corpus)
     errors += oracle_errors(result, corpus)
     # Every planned (task, comparison, arm, repeat) is recorded or skipped, and nothing else is.
@@ -485,14 +486,6 @@ def consistency_errors(result, corpus, memory_corpus):
             errors.append(f"comparison {'/'.join(pair)} has no recorded Runs for both arms")
         elif not json_equal(recorded_rows[pair], expected_rows[pair]):
             errors.append(f"comparison {'/'.join(pair)} differs from the one its Runs produce")
-    memory = result["memory_matrix"]
-    counted = {}
-    for scenario in memory["scenarios"]:
-        counted[scenario["status"]] = counted.get(scenario["status"], 0) + 1
-        errors += [f"$.memory_matrix: scenario {scenario['id']} {problem}"
-                   for problem in memory_status_errors(scenario)]
-    if not json_equal(memory["summary"], counted):
-        errors.append("$.memory_matrix.summary does not count its scenarios")
     spend = result.get("spend")
     # The live tier reserves spend before every dispatch, so its ledger is mandatory evidence;
     # the deterministic tier makes no paid call and has none.
@@ -649,27 +642,6 @@ def availability_errors(result, corpus):
     return errors
 
 
-def memory_corpus_errors(result, memory_corpus):
-    """The memory matrix must report every scenario of the memory corpus, once, as the corpus declares it."""
-    if not json_equal(result["experiment"]["memory_corpus"], memory_corpus["_snapshot"]):
-        return ["$.experiment.memory_corpus differs from the snapshot of the memory corpus given to validate "
-                "(version, digest or file digests); pass the one the experiment used"]
-    errors = []
-    matrix = result["memory_matrix"]
-    if matrix["corpus"] != memory_corpus["version"]:
-        errors.append("$.memory_matrix.corpus is not the memory corpus version")
-    declared = memory_corpus["scenarios"]
-    if [scenario["id"] for scenario in matrix["scenarios"]] != [scenario["id"] for scenario in declared]:
-        errors.append("$.memory_matrix.scenarios are not exactly the memory corpus scenarios, once each, in order")
-        return errors
-    for recorded, scenario in zip(matrix["scenarios"], declared, strict=True):
-        partial = scenario.get("coverage") == "partial"
-        if recorded["issue"] != scenario["issue"] or recorded["evidence"] != scenario["evidence"] or \
-                recorded["status"] == ("passed" if partial else "partial"):
-            errors.append(f"$.memory_matrix: scenario {scenario['id']} contradicts the memory corpus")
-    return errors
-
-
 def classification_errors(run):
     """Ways a Run's outcome, oracle and derived fields contradict each other (see `classify`).
 
@@ -718,23 +690,6 @@ def classification_errors(run):
             problems.append("has a constraint_retention result that disagrees with its oracle")
     elif run["constraint_retention"] is not None:
         problems.append("records constraint_retention without a constraint-retention oracle")
-    return problems
-
-
-def memory_status_errors(scenario):
-    """Ways a memory scenario's status contradicts its own checks and variant results."""
-    status, checks, variants = scenario["status"], scenario["checks"], scenario["variants"]
-    failing = [check for check in checks if check.get("passed") is not True]
-    broken = [variant for variant in variants if "error" in variant or variant.get("passed") is False]
-    problems = []
-    if status in ("passed", "partial") and (not checks or failing or broken):
-        problems.append(f"is {status} although a check or variant did not pass")
-    if status == "failed" and (not failing or any("error" in variant for variant in variants)):
-        problems.append("is failed without a failing check, or with a variant error")
-    if status in ("feature-not-available", "requires-live-tier", "not-run") and (checks or variants):
-        problems.append(f"is {status} but records checks or variants")
-    if status in ("feature-not-available", "requires-live-tier") and scenario["evidence"] != status:
-        problems.append(f"is {status} but its evidence is {scenario['evidence']}")
     return problems
 
 
@@ -2417,62 +2372,6 @@ class SpendLedger:
                 "uncertain_attempts": len(self.attempts), "attempts": self.attempts, "refusal": self.refusal}
 
 
-# ------------------------------------------------------------ memory matrix
-
-
-MEMORY_EVIDENCE = ("deterministic-api", "deterministic-test", "feature-not-available", "requires-live-tier")
-
-
-def load_memory_corpus(path=None):
-    path = Path(path or EVALUATION / "memory.toml")
-    corpus = tomllib.loads(path.read_text())
-    errors = []
-    ids = set()
-    for scenario in corpus.get("scenarios", []):
-        if scenario.get("id") in ids:
-            errors.append(f"duplicate memory scenario {scenario.get('id')}")
-        ids.add(scenario.get("id"))
-        if scenario.get("evidence") not in MEMORY_EVIDENCE:
-            errors.append(f"memory scenario {scenario.get('id')} has unknown evidence")
-        for key in ("matrix_row", "issue", "observation"):
-            if key not in scenario:
-                errors.append(f"memory scenario {scenario.get('id')} is missing {key}")
-        if scenario.get("evidence") == "deterministic-api" and not scenario.get("actions"):
-            errors.append(f"memory scenario {scenario.get('id')} declares no ordered actions")
-        if scenario.get("coverage", "full") not in ("full", "partial"):
-            errors.append(f"memory scenario {scenario.get('id')} has unknown coverage")
-        if scenario.get("evidence") == "deterministic-test" and not scenario.get("command"):
-            errors.append(f"memory scenario {scenario.get('id')} declares no test command")
-    rows = {scenario.get("matrix_row") for scenario in corpus.get("scenarios", [])}
-    missing = [row for row in corpus.get("matrix", []) if row not in rows]
-    if missing:
-        errors.append(f"memory matrix rows without a scenario: {missing}")
-    if errors:
-        raise CorpusError("; ".join(errors))
-    corpus["_snapshot"] = snapshot(corpus["version"], path.parent, [path.name])
-    return corpus
-
-
-def memory_matrix(corpus, executed):
-    """Report every scenario; unexecuted evidence kinds are explicit, never passing."""
-    scenarios = []
-    for scenario in corpus["scenarios"]:
-        evidence = scenario["evidence"]
-        if evidence in ("feature-not-available", "requires-live-tier"):
-            entry = {"status": evidence, "variants": [], "checks": [], "detail": scenario["observation"]}
-        else:
-            entry = executed.get(scenario["id"]) or {"status": "not-run", "variants": [], "checks": [],
-                                                     "detail": "not executed in this invocation"}
-            if entry["status"] == "passed" and scenario.get("coverage") == "partial":
-                # Only the storage-safety half of the row is observed; never report the whole row as passing.
-                entry = dict(entry, status="partial", detail=scenario["observation"])
-        scenarios.append({"id": scenario["id"], "issue": scenario["issue"], "evidence": evidence, **entry})
-    summary = {}
-    for item in scenarios:
-        summary[item["status"]] = summary.get(item["status"], 0) + 1
-    return {"corpus": corpus["version"], "scenarios": scenarios, "summary": summary}
-
-
 # ---------------------------------------------------------------- output
 
 
@@ -2503,7 +2402,6 @@ def summary_table(result):
         counts = ", ".join(f"{name}={count}" for name, count in item["outcomes"].items() if count)
         lines.append(f"{item['task'][:38]:38} {item['comparison'][:13]:13} {item['label'][:9]:9} "
                      f"{item['attempted']:>2}  {counts}")
-    lines.append("memory: " + ", ".join(f"{k}={v}" for k, v in sorted(result["memory_matrix"]["summary"].items())))
     unavailable = [row["comparison"] + " (" + row["issue"] + ")" for row in result["feature_availability"]
                    if row["status"] == "feature-not-available"]
     lines.append("feature-not-available: " + ", ".join(unavailable))

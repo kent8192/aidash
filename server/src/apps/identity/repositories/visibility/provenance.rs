@@ -318,10 +318,10 @@ impl ReadProvenanceScope for Reads<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	fn take_memory_cause(
-		&mut self,
-	) -> Option<aidash_application::ports::authorization::visibility::provenance::MemoryCause> {
-		self.access.memory_cause.take()
+	async fn app_reads_visible(&mut self, run: Uuid) -> Result<bool> {
+		crate::apps::collections::aidash_audit::app_reads_visible(self.access, run)
+			.await
+			.map_err(Into::into)
 	}
 	async fn semantic_invalidity(
 		&mut self,
@@ -355,13 +355,7 @@ impl ReadProvenanceScope for Reads<'_> {
 		if self.access.read_lookups.dependency_passed(run.id, false) {
 			return Ok(true);
 		}
-		let visible = if !run.is_local(&self.access.node_id)
-			|| crate::apps::knowledge::repositories::memory_reads::requires_bank_read(
-				self.access,
-				run.id,
-			)
-			.await?
-		{
+		let visible = if !run.is_local(&self.access.node_id) {
 			self.run_base_visible(run).await?
 		} else {
 			aidash_application::authorization::visibility::local_dependency_without_memory_visible(
@@ -386,17 +380,8 @@ impl ReadProvenanceScope for Reads<'_> {
 			)
 			.await;
 		}
-		let require_memory =
-			crate::apps::knowledge::repositories::memory_reads::requires_bank_read(
-				self.access,
-				run.id,
-			)
-			.await?;
 		aidash_application::authorization::visibility::classified_local_dependency_visible(
-			self,
-			run,
-			pending,
-			require_memory,
+			self, run, pending, false,
 		)
 		.await
 	}
@@ -804,10 +789,10 @@ impl ReadProvenanceScope for NativeReads<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	fn take_memory_cause(
-		&mut self,
-	) -> Option<aidash_application::ports::authorization::visibility::provenance::MemoryCause> {
-		self.access.memory_cause.take()
+	async fn app_reads_visible(&mut self, run: Uuid) -> Result<bool> {
+		crate::apps::collections::aidash_audit::app_reads_visible(self.access, run)
+			.await
+			.map_err(Into::into)
 	}
 	async fn semantic_invalidity(
 		&mut self,
@@ -920,13 +905,7 @@ impl ReadProvenanceScope for NativeReads<'_> {
 		if self.access.read_lookups.dependency_passed(run.id, true) {
 			return Ok(true);
 		}
-		let visible = if !run.is_local(&self.access.node_id)
-			|| crate::apps::knowledge::repositories::memory_reads::requires_bank_read(
-				self.access,
-				run.id,
-			)
-			.await?
-		{
+		let visible = if !run.is_local(&self.access.node_id) {
 			self.run_base_visible(run).await?
 		} else {
 			aidash_application::authorization::visibility::local_dependency_without_memory_visible(
@@ -945,12 +924,7 @@ impl ReadProvenanceScope for NativeReads<'_> {
 		run: &RunMetadata,
 		pending: &mut Vec<Uuid>,
 	) -> Result<bool> {
-		let require_memory = !run.is_local(&self.access.node_id)
-			|| crate::apps::knowledge::repositories::memory_reads::requires_bank_read(
-				self.access,
-				run.id,
-			)
-			.await?;
+		let require_memory = !run.is_local(&self.access.node_id);
 		aidash_application::authorization::visibility::classified_local_dependency_visible(
 			self,
 			run,

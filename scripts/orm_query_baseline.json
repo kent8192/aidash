@@ -1,0 +1,1802 @@
+{
+  "enterprise/auth/src/apps/authentication/server/store.rs": {
+    "10da66d0878835a1": 1,
+    "ff616d0d70d0f69f": 1
+  },
+  "enterprise/server/src/billing/store.rs": {
+    "165bac00552bb544": 1,
+    "27d1cf7972967d6b": 1,
+    "3bea72bb44a6f633": 1,
+    "5a256f1875936d4e": 1,
+    "714fbe5872ff0e46": 1,
+    "807e3c92b7fba67e": 1,
+    "8aa0a81c01ace178": 1,
+    "90692c16e1097ec9": 1,
+    "93390a89db33bc12": 1,
+    "cd96daa72179f743": 1,
+    "eefe084045b5e926": 1,
+    "f375381bfd5d723c": 1
+  },
+  "enterprise/server/src/billing/store/facts.rs": {
+    "bc1320e89459440d": 1
+  },
+  "enterprise/server/src/gcip/admission.rs": {
+    "b6c748af68c33b6d": 1
+  },
+  "server/src/apps/collections/aidash_audit.rs": {
+    "4e48af3009f5faac": 1
+  },
+  "server/src/apps/collections/aidash_data.rs": {
+    "0a5f7a317ac0fb75": 1,
+    "1ad5559de36a85b7": 1,
+    "2f3ccdb4c2fb186b": 1,
+    "3946fc06d3fd4e68": 1,
+    "53aa0be1c39a92ab": 1,
+    "6d2f341d7b0cbfe9": 1,
+    "6eff4ba66b46d72b": 1,
+    "6f9d751f604cec64": 1,
+    "7804cc42d39e9124": 1,
+    "78a7b3b21ace482e": 1,
+    "89f3c57737d5b807": 1,
+    "91d4737595c17dc3": 1,
+    "b655144cb2a4bf79": 1,
+    "bfe4eaf2417f58db": 1,
+    "d71fc7719e167d77": 1,
+    "e0faff95052447ef": 1,
+    "f29b694dc448f5fe": 1,
+    "fc1d4e32e42f28e7": 1
+  },
+  "server/src/apps/collections/maintenance.rs": {
+    "5f518ba54681fe3a": 1,
+    "92566ab2321b260f": 1,
+    "f9959eba98a09dad": 1
+  },
+  "server/src/apps/collections/repository.rs": {
+    "1fb4f39889b560cd": 1,
+    "22ed7acf9aeb91a9": 1,
+    "692e6b2446931a41": 1,
+    "747925734e167876": 1,
+    "b262138dc590d6f7": 1
+  },
+  "server/src/apps/drives/dependencies.rs": {
+    "5393aec3d91688fd": 1
+  },
+  "server/src/apps/drives/index.rs": {
+    "4c1e4c529ff0b284": 1
+  },
+  "server/src/apps/drives/jobs.rs": {
+    "464b5dbae9865932": 1,
+    "f836de265fd0a782": 1
+  },
+  "server/src/apps/drives/jobs/ownership.rs": {
+    "2496ef40128ae028": 1,
+    "41f06df729e5672c": 1,
+    "498a4d9385e62a8d": 1,
+    "58b8f00d1929eeed": 1,
+    "9deadee6b3f214a3": 1,
+    "a5d89db775368ec8": 1
+  },
+  "server/src/apps/drives/jobs/reconcile.rs": {
+    "22daa2423afc46ef": 1,
+    "c7c162ee3a0e7822": 1,
+    "cd8dc0ef3e6055fa": 1,
+    "ff6d42f3c7ff08ed": 1
+  },
+  "server/src/apps/drives/jobs/staging.rs": {
+    "23a28f0405b80f9a": 1,
+    "3d8a9f161b0c1171": 1,
+    "e527e12f13b1f670": 1
+  },
+  "server/src/apps/drives/repository.rs": {
+    "133c4566dc0cdc83": 1,
+    "cecdcaa826cffcf8": 1
+  },
+  "server/src/apps/drives/views.rs": {
+    "4e3372879cccb775": 1
+  },
+  "server/src/apps/execution/activation/repositories.rs": {
+    "41f1888a4f7d9950": 1,
+    "dc3b08f1029c4fcc": 1
+  },
+  "server/src/apps/execution/activation/repositories/durable.rs": {
+    "a73680d2916ef9d5": 1,
+    "c908bd087198599a": 1
+  },
+  "server/src/apps/execution/activation/repositories/scheduling.rs": {
+    "55291f2175343222": 1,
+    "9b4a28cd7fac869a": 1,
+    "be480eab21a4c225": 1
+  },
+  "server/src/apps/execution/capabilities/services/endpoints.rs": {
+    "35b3826bd6ee8bfb": 1,
+    "43f3a05cb5c85300": 1,
+    "df9da1ae51ea3e35": 1
+  },
+  "server/src/apps/execution/capabilities/services/extraction.rs": {
+    "747ac5d89f81f17f": 1
+  },
+  "server/src/apps/execution/capabilities/services/federation_previews.rs": {
+    "7a1ccf818635cc35": 1,
+    "f59c665ae869c153": 1
+  },
+  "server/src/apps/execution/generation/models/usage_reservations.rs": {
+    "4e5db588d74c9c96": 1
+  },
+  "server/src/apps/execution/generation/repositories/foreign.rs": {
+    "844386dbc8fe29ff": 1
+  },
+  "server/src/apps/execution/generation/repositories/foreign/home.rs": {
+    "2c64d90f1bed2807": 1,
+    "844386dbc8fe29ff": 1
+  },
+  "server/src/apps/execution/generation/repositories/protocol.rs": {
+    "d3fa96fa5ddd02f8": 1
+  },
+  "server/src/apps/execution/generation/repositories/reservation.rs": {
+    "90c801f9363a611b": 1
+  },
+  "server/src/apps/execution/generation/repositories/settlement.rs": {
+    "6aa2d814379877fa": 1,
+    "ba3265ddd51b2cb6": 1
+  },
+  "server/src/apps/execution/models/card_heads.rs": {
+    "42ae8eac853050c9": 1,
+    "f721a71bad851586": 1
+  },
+  "server/src/apps/execution/models/conductor_request_ledgers.rs": {
+    "dfde133217eb9d5e": 1
+  },
+  "server/src/apps/execution/models/context_journal.rs": {
+    "0200c19b08163083": 1,
+    "1c69dcbee7fd19b8": 1
+  },
+  "server/src/apps/execution/models/human_interaction.rs": {
+    "4c1ddf2b85518224": 1,
+    "6fabd2df37b18245": 1,
+    "9605f24f329e9733": 1
+  },
+  "server/src/apps/execution/models/human_interaction/handover.rs": {
+    "501a15df43a7e99d": 1,
+    "51452cf87222136a": 1,
+    "5814b06d2da42897": 1,
+    "664bfffc8e4fb6f0": 1
+  },
+  "server/src/apps/execution/models/inference_usage.rs": {
+    "182c0e15fe7e746a": 1,
+    "98b75442491f4bdb": 1,
+    "b6a0e60d7911ff8a": 1
+  },
+  "server/src/apps/execution/models/input_ledger.rs": {
+    "b2d0f755a0fb862b": 1,
+    "d5e02bc272029e76": 1
+  },
+  "server/src/apps/execution/models/inspection.rs": {
+    "600cc7d3821f0d76": 1
+  },
+  "server/src/apps/execution/models/invocation_records.rs": {
+    "56cbb34771b5f9cd": 1,
+    "87d41b5b6b4e4c08": 1
+  },
+  "server/src/apps/execution/models/invocations.rs": {
+    "69e5627205b8f18c": 1
+  },
+  "server/src/apps/execution/models/outbox.rs": {
+    "0c0b718733c3cc96": 1
+  },
+  "server/src/apps/execution/models/run_leases.rs": {
+    "0a23590fa5cd0374": 1,
+    "451b87cbf026ac25": 1,
+    "ec94ab28e6aff881": 1
+  },
+  "server/src/apps/execution/models/subnode_journal.rs": {
+    "3cbeeabbbe6ad2c3": 1,
+    "59e9e533d21d5477": 1,
+    "a38621b7d3d9b276": 1,
+    "c1017ccbeefb7f24": 1
+  },
+  "server/src/apps/execution/models/subnodes.rs": {
+    "a2959a56f62d1d50": 1,
+    "b321cafeed982c5f": 1,
+    "be33fb347ff2fb1d": 1
+  },
+  "server/src/apps/execution/repositories/cache.rs": {
+    "59fe45a2dc6d97b0": 1,
+    "75000f44a6f68bfb": 1,
+    "cb2bba2791c13f06": 1
+  },
+  "server/src/apps/execution/repositories/capabilities.rs": {
+    "03efa0c1aadb5efd": 1
+  },
+  "server/src/apps/execution/repositories/capability_objects.rs": {
+    "1954cc1ead2cd3a1": 1,
+    "1daeba59979813f0": 1,
+    "2ea9efa9de5b4e39": 1,
+    "5d2ffeb1cd51818c": 1,
+    "60acdc19575bcde9": 2,
+    "aa0ddb190d4be74c": 1,
+    "affc2330eb572caa": 1,
+    "f8b40243ffc85caf": 1,
+    "ff4d724116d5f62c": 1
+  },
+  "server/src/apps/execution/repositories/capacity_limits.rs": {
+    "13149ccce7f8a609": 1,
+    "fb837e6996c80ea3": 1
+  },
+  "server/src/apps/execution/repositories/context_journal.rs": {
+    "4e8fe41c6656a32e": 1,
+    "6080ef9e40a29a5d": 1,
+    "7eedb9d875296175": 1,
+    "8dde93629dc36c9c": 1,
+    "a3b2c3d0f1b8ec6a": 1,
+    "a635487b86f084e8": 1,
+    "af1d485c6783b198": 1,
+    "ca9191901c4003a0": 1,
+    "d44a1baa8c486ccb": 1,
+    "dff6ef285a767d5f": 1
+  },
+  "server/src/apps/execution/repositories/context_journal/retention.rs": {
+    "85ea92f48aa66398": 1,
+    "b730d45c963b2881": 1
+  },
+  "server/src/apps/execution/repositories/core_records.rs": {
+    "424ca66ec64113e1": 1
+  },
+  "server/src/apps/execution/repositories/decisions.rs": {
+    "1992b815e12d05fb": 1,
+    "38c21661a47b90aa": 1,
+    "599622f3de918f69": 1,
+    "7cf4886d634232e4": 1,
+    "f596cfc9530afaff": 1
+  },
+  "server/src/apps/execution/repositories/external_agent_history.rs": {
+    "300d8b0908f00d25": 1,
+    "36d1f7441f4ab996": 1,
+    "57eff59d38cba719": 1,
+    "7e6e89f016904353": 1,
+    "d77a7e53d2ae99ed": 1
+  },
+  "server/src/apps/execution/repositories/external_agent_profiles.rs": {
+    "c98bbfbc8bba6dbf": 1
+  },
+  "server/src/apps/execution/repositories/files.rs": {
+    "3d73e1fed70362cb": 1,
+    "a49e251eca954e85": 1
+  },
+  "server/src/apps/execution/repositories/goal_evidence.rs": {
+    "5443da66634c669b": 1,
+    "735ba604c28e3ea8": 1,
+    "9a52896846c05bcb": 1,
+    "c2e739c6ada49132": 1
+  },
+  "server/src/apps/execution/repositories/inference.rs": {
+    "06b8d25415fda182": 1,
+    "0e320bbae2425167": 1,
+    "6e3cd9726aa5b91f": 1,
+    "96f0275e610260e6": 1
+  },
+  "server/src/apps/execution/repositories/interventions.rs": {
+    "2872c60ad2192be8": 1,
+    "2bfe275ea6c05da0": 1,
+    "2f886e14c96febe6": 1,
+    "335e73cdb692653d": 1,
+    "3d1ce99ca5169f19": 1,
+    "445e1ad2c72884b0": 1,
+    "48c1a3bf7600910c": 1,
+    "63396b757a5477c8": 1,
+    "71d98542edf840f3": 1,
+    "9468ef2e1fa5a140": 1,
+    "b8d1b1d49bbf88f9": 1,
+    "eb3ab1980649ce5d": 1,
+    "ee819f43bba01b27": 1
+  },
+  "server/src/apps/execution/repositories/journal_query.rs": {
+    "5b49ecc43750922d": 1,
+    "7defa42b51d3d647": 1
+  },
+  "server/src/apps/execution/repositories/model_calls.rs": {
+    "cb63d90b0526c0d5": 1,
+    "d2f5269f304e3aa3": 1
+  },
+  "server/src/apps/execution/repositories/node_cancellations.rs": {
+    "0e32d6311c8b3b99": 1,
+    "17e538cdf27603a2": 1,
+    "20e36961788780c1": 1,
+    "2cbedf861dfd0bda": 1,
+    "4db3bc1ee4448f08": 1,
+    "73b79f6f60257eec": 1,
+    "830b31f5ecf4dbcb": 1,
+    "84c4ad2d3328543f": 1,
+    "964d506d01e1cff6": 1,
+    "b74a1320a68295f1": 1,
+    "cc3dd5780835aaa5": 1,
+    "d0d0595600108f02": 1,
+    "fd7246c36654f1d4": 1,
+    "fe33d9dbe3b47a86": 1
+  },
+  "server/src/apps/execution/repositories/node_cancellations/home_commands.rs": {
+    "573658efb910fbde": 1,
+    "9972a33dca7c8397": 1,
+    "a74c6377d3cff260": 1
+  },
+  "server/src/apps/execution/repositories/node_cancellations/snapshot.rs": {
+    "4628d48c5ae228e4": 1
+  },
+  "server/src/apps/execution/repositories/operations/pods.rs": {
+    "0e721a9121b0ffd8": 1,
+    "39511261e20877fb": 1,
+    "83f3bdd7ace11473": 1
+  },
+  "server/src/apps/execution/repositories/operations/processing.rs": {
+    "4f64733f9018b577": 1,
+    "a6de2ff4ff2383bb": 1
+  },
+  "server/src/apps/execution/repositories/operations/read_recheck.rs": {
+    "08ee28bdb74eacac": 1,
+    "171dcc1385bebe5c": 1,
+    "189f8ae2bac1ff71": 1,
+    "1d6d8797b9b32cc1": 1,
+    "c706c6790fa1917a": 1
+  },
+  "server/src/apps/execution/repositories/outages.rs": {
+    "4cf76fd68a0b22e7": 1,
+    "4edff1cbd9b3461d": 1,
+    "94e586e34a525a02": 1,
+    "d98cb77d276c224c": 1
+  },
+  "server/src/apps/execution/repositories/placement.rs": {
+    "0f6982dd75357e30": 1
+  },
+  "server/src/apps/execution/repositories/previews.rs": {
+    "31869f4d65080536": 1,
+    "568b8f8190c54b83": 1,
+    "5a0bf0fb00fc5c5c": 1,
+    "6fc8b37c5c644704": 1,
+    "7eb79f4fcd26db6e": 1,
+    "a7f174a481868633": 1,
+    "ae2fa54f7829e7a0": 1,
+    "d0bcd256befe8649": 1
+  },
+  "server/src/apps/execution/repositories/reclamation.rs": {
+    "63bb989479692aec": 1
+  },
+  "server/src/apps/execution/repositories/references.rs": {
+    "0060afaaca6a154e": 1,
+    "9078ff92efd703b4": 1
+  },
+  "server/src/apps/execution/repositories/sessions.rs": {
+    "68f5ece18aea3e65": 1,
+    "e7cb0101fd78c63d": 1
+  },
+  "server/src/apps/execution/repositories/settle.rs": {
+    "017a011fd0e8f8ca": 1,
+    "0769fb7aa464542b": 1,
+    "22d21504f84eb5d8": 1,
+    "5d64e3cd36b99130": 1,
+    "5dd6390b5146dbf3": 1,
+    "7f23f35cba256128": 1,
+    "aa47ae0d7bdc843c": 1,
+    "e558ab018e74ed76": 1
+  },
+  "server/src/apps/execution/repositories/settle/interventions.rs": {
+    "33bf1250dcaf1373": 1,
+    "951e91ea4d0bf402": 1
+  },
+  "server/src/apps/execution/repositories/settlement.rs": {
+    "13fe3e4fd052fcba": 1,
+    "224759e946937298": 1,
+    "2cf5ade749455abd": 1,
+    "3fc0495d88be924d": 1,
+    "538f02f08999f13d": 1,
+    "76e77bdf88bf702e": 1,
+    "834979491679e37a": 1,
+    "c25842efa638fb98": 1,
+    "c78d4e09fc30b6e0": 1,
+    "d6b3d208b948f4c2": 1,
+    "f005c8297e3b198b": 1
+  },
+  "server/src/apps/execution/repositories/settlement/terminal.rs": {
+    "679efc47e49b5135": 1,
+    "7141cca2d8dea353": 1,
+    "a6ee46b133992f82": 1,
+    "bc867b4aaf81d5de": 1
+  },
+  "server/src/apps/execution/repositories/skills.rs": {
+    "7e6bedb1e64973cb": 1
+  },
+  "server/src/apps/execution/repositories/store.rs": {
+    "085ba8be4fe04838": 1,
+    "086a237e560eec51": 2,
+    "113f8c736e72edae": 1,
+    "126d7b6fdbacab19": 1,
+    "153e163c95018396": 1,
+    "264829e2dd37b86b": 1,
+    "2eb09308020a6c73": 1,
+    "34b3dc1106b4dd45": 1,
+    "3b27dd649fd5d30a": 1,
+    "7a032f105d09d57e": 1,
+    "803b9c66f6bfad44": 2,
+    "b893862335045182": 1,
+    "b9f300030e7ae7f5": 2,
+    "bdaa3429d080daa6": 1,
+    "d28590f6d2c16c23": 1,
+    "da67d3ed7a42cc5f": 1,
+    "ddab9e13ec4d3f18": 2,
+    "df263b9e89dddc8b": 1,
+    "ebf0966999a2636a": 1,
+    "f6b1ee5a3cf95fd4": 1,
+    "f9106cac6f3569fe": 1,
+    "fd4ae8892a96ab73": 1
+  },
+  "server/src/apps/execution/repositories/store/declines.rs": {
+    "b96c01169a8dc15b": 1
+  },
+  "server/src/apps/execution/repositories/store/finalization.rs": {
+    "09ca0ddcf4f89992": 2,
+    "496f9d509a9e29ba": 1,
+    "4ed34637082f262f": 1,
+    "65de62c7bd440b5e": 1,
+    "90015abc12d22e73": 1,
+    "d3509f016557aa34": 1
+  },
+  "server/src/apps/execution/repositories/subnodes.rs": {
+    "b4ce30b6f57db8f2": 1,
+    "d93033a7ba601d85": 1
+  },
+  "server/src/apps/execution/repositories/task_pods.rs": {
+    "4e6ca2523205a3f4": 1,
+    "56a5d85300211357": 1,
+    "581d926480880cda": 1,
+    "7a5e20394c3f70a9": 1,
+    "bd7df7d097634510": 1
+  },
+  "server/src/apps/execution/repositories/task_pods/bases.rs": {
+    "44151d4c4304bd52": 1,
+    "8b29b1ad49aaba98": 1
+  },
+  "server/src/apps/execution/repositories/task_pods/events.rs": {
+    "0760e61dc5d99afc": 1,
+    "a50ff8e0eeff51cb": 1,
+    "b4c083cd7e7a3988": 1,
+    "f8b9ae2c83a3fb9d": 1
+  },
+  "server/src/apps/execution/repositories/task_pods/fold.rs": {
+    "19bb21df63534d9f": 1,
+    "51831de320fc8e69": 1,
+    "5389af34d465de7b": 1,
+    "74dd4b77a664c5d1": 1,
+    "8df3619fec39e9b9": 1,
+    "eae8ca06a0f82e9e": 1
+  },
+  "server/src/apps/execution/repositories/task_pods/inspection.rs": {
+    "699d6c2d95b5c173": 1,
+    "74dd4b77a664c5d1": 1,
+    "ec8f2b0a46c69f32": 1
+  },
+  "server/src/apps/execution/repositories/task_pods/lifecycle.rs": {
+    "36c3a139b28716f1": 1,
+    "45aa4d7ad7aeb146": 1,
+    "4dbcc2aecb2a0351": 1,
+    "940fb7c6a0a0676a": 1,
+    "a268e99f0e730082": 1,
+    "aa08e332f5ed8e4b": 1,
+    "aa2500e3c13299bd": 1,
+    "e2dffae53815ced1": 1,
+    "ed8119a885ff7ff4": 1
+  },
+  "server/src/apps/execution/repositories/task_pods/locked.rs": {
+    "eb677228f8dfb1a3": 1
+  },
+  "server/src/apps/execution/repositories/task_pods/locks.rs": {
+    "0e025d4273bfd223": 1,
+    "6d1d9cbc9675af93": 1,
+    "e0b2c0ff12f8083e": 1
+  },
+  "server/src/apps/execution/repositories/task_pods/materialize.rs": {
+    "33f214d4c511ef33": 1,
+    "cfd4802b071cb493": 1
+  },
+  "server/src/apps/execution/repositories/task_pods/materialize/claim.rs": {
+    "decb3d3bd3b4cd5a": 1,
+    "e1b67cce4aebceeb": 1,
+    "ff2f5bc2137472c2": 1
+  },
+  "server/src/apps/execution/repositories/task_pods/outbox.rs": {
+    "84789e4344155877": 1,
+    "a947b1f2573ddf2e": 1
+  },
+  "server/src/apps/execution/repositories/task_pods/pool.rs": {
+    "56a5d85300211357": 1,
+    "8f9b5a129dc63074": 1
+  },
+  "server/src/apps/execution/repositories/task_pods/stint.rs": {
+    "0a8936885cdd39c8": 1,
+    "1d82b7ae86f38e7f": 1,
+    "5f4142b32b837a52": 1,
+    "680096b8138fc935": 1,
+    "b6e53ea76a5423f9": 1,
+    "f03d02bfc4e7aaf9": 2
+  },
+  "server/src/apps/execution/repositories/task_pods/storage.rs": {
+    "ef29cf802f43611a": 1,
+    "f04e546cf5c863ec": 1
+  },
+  "server/src/apps/execution/repositories/task_pods/storage/reconcile.rs": {
+    "1b8a2fe93848dc92": 1,
+    "56a5d85300211357": 1
+  },
+  "server/src/apps/execution/repositories/task_pods/view.rs": {
+    "742b325925a09a18": 1,
+    "7ab4fbafdb2a1db8": 1
+  },
+  "server/src/apps/execution/repositories/task_pods/wait_release.rs": {
+    "3617c2823a8a4ef5": 1,
+    "5341b6709e176d2b": 1,
+    "56a5d85300211357": 1,
+    "6364c01c2d3a64af": 1,
+    "6bea261c42a75e18": 1,
+    "b321165e0e87e75b": 1
+  },
+  "server/src/apps/execution/repositories/task_pods/wait_release/placement.rs": {
+    "27e35355258c8739": 1
+  },
+  "server/src/apps/execution/repositories/task_pods/waits.rs": {
+    "4156315cca447a77": 1
+  },
+  "server/src/apps/execution/repositories/task_pods/wipe.rs": {
+    "0b5c131937b8ad84": 1,
+    "75f3e5dd0952cd8c": 1,
+    "a9733dc3ab4a55ca": 1,
+    "cadd35e07964835a": 1
+  },
+  "server/src/apps/execution/repositories/thread_lifecycle.rs": {
+    "05acfe8a4e310621": 1,
+    "11f7fc5b46ab5a55": 1,
+    "938b461a42b0de12": 1
+  },
+  "server/src/apps/execution/repositories/transfer.rs": {
+    "3833f7bd5321ff9a": 1
+  },
+  "server/src/apps/execution/repositories/work_queue_signals.rs": {
+    "3c07cc18af4493fd": 1,
+    "5196a96017dfcbd3": 1,
+    "91f5ca9d0fd6d9c0": 1
+  },
+  "server/src/apps/execution/services/area_manifest_cleanup.rs": {
+    "d93a20000edc88c9": 1
+  },
+  "server/src/apps/execution/services/goal_backfill.rs": {
+    "3eaee2a6da171c61": 1,
+    "59f8bb396b3a9292": 1,
+    "7681b3320e5ce036": 1,
+    "b704a89d98afc4c1": 1
+  },
+  "server/src/apps/execution/services/live_preview_backfill.rs": {
+    "6dc7c8db73510198": 1
+  },
+  "server/src/apps/execution/services/research_record_cleanup.rs": {
+    "0712b0352947e711": 1,
+    "26b5c14e98b8644a": 1,
+    "8da1044474d4ecef": 1,
+    "e4d1c47cbac157fe": 1
+  },
+  "server/src/apps/federation/peer/repositories/deployment_keys.rs": {
+    "b181f87eda185053": 1,
+    "b991ab4c513799e6": 1
+  },
+  "server/src/apps/federation/services/migration_seed.rs": {
+    "0bcfb121acf932f9": 1,
+    "0d4f2e7ce5015c6b": 1
+  },
+  "server/src/apps/federation/services/transaction_journal_reset.rs": {
+    "a4936dd5b7c13709": 1
+  },
+  "server/src/apps/federation/transactions/models/atomic_history.rs": {
+    "0d01ed37bf2520f8": 1
+  },
+  "server/src/apps/identity/models/authority.rs": {
+    "0ea036fc7a33e2c1": 1,
+    "2af1a7267ba04a60": 1,
+    "2ea5eaf26b4fb847": 2,
+    "36172b37020c16a0": 1,
+    "62b94297f7c33c2b": 1,
+    "66298829a3cab003": 1,
+    "6e392cb0053e7d02": 1,
+    "a3aeeeec8721a8c7": 1,
+    "aaa41f54e1dabab8": 1,
+    "ab2eef3bbebdf762": 1,
+    "b9015070346c9f38": 1,
+    "d871da098f6f0d6a": 1,
+    "fe193eb25f5fbcf8": 1
+  },
+  "server/src/apps/identity/models/authorization_credentials.rs": {
+    "66da044f5d2c9fdd": 2
+  },
+  "server/src/apps/identity/models/authorization_decisions.rs": {
+    "61b76371d5014f63": 1
+  },
+  "server/src/apps/identity/models/bootstrap_reservations.rs": {
+    "72065ef3c1389aba": 2
+  },
+  "server/src/apps/identity/models/dashboard_administration.rs": {
+    "4b76196bf9b289a2": 1,
+    "5200a59b1201b2de": 2,
+    "62363a526c494dc2": 1,
+    "8128755fe824729f": 1,
+    "a19a4d26160018bb": 3,
+    "a19dd699283c3cb0": 1,
+    "a7872f6f6f80745a": 1,
+    "e9b90934b9de09d0": 1
+  },
+  "server/src/apps/identity/models/dashboard_authentication.rs": {
+    "0f3213ca227cf03f": 1,
+    "10ae9b30bc18468d": 1,
+    "1369d8905d5c8aa8": 2,
+    "77c7708a7f46fa31": 1,
+    "a19a4d26160018bb": 1,
+    "c1123130a45baef0": 1
+  },
+  "server/src/apps/identity/models/dashboard_execution_origins.rs": {
+    "1579c7dcab24dee3": 1,
+    "1abb53d0121bfba5": 1,
+    "2f1247eeeb47e323": 1,
+    "42b7101ba3e72b2e": 1,
+    "5e87ca5203ed6f97": 1,
+    "9185b2e430f8082d": 1
+  },
+  "server/src/apps/identity/models/demo_reservations.rs": {
+    "5200a59b1201b2de": 1,
+    "a19a4d26160018bb": 1
+  },
+  "server/src/apps/identity/models/plan_connections.rs": {
+    "0b816e1f96b8370d": 1
+  },
+  "server/src/apps/identity/models/provider_authorizations.rs": {
+    "0b816e1f96b8370d": 1,
+    "3a89ac75cb886471": 1
+  },
+  "server/src/apps/identity/models/read_dependencies.rs": {
+    "5ded65494976af6d": 1,
+    "99306d0cc06268b1": 1,
+    "9cc3a255c530bbf5": 1,
+    "e4f733ec321fae6a": 1,
+    "f7de4fb8f5e53c91": 1
+  },
+  "server/src/apps/identity/models/tenant_administration.rs": {
+    "cef73c8d913cad17": 1
+  },
+  "server/src/apps/identity/models/tenants.rs": {
+    "0de5ca1dae8ac50c": 1,
+    "12eef10b44f51185": 1,
+    "2aa937118a1e8391": 1,
+    "420054248f3cc50d": 1
+  },
+  "server/src/apps/identity/repositories/approval_preferences.rs": {
+    "bf11bf387a5d7dd7": 1,
+    "e08a5ba9b595b683": 1
+  },
+  "server/src/apps/identity/repositories/catalog_approvals.rs": {
+    "9834ee86132195ae": 1
+  },
+  "server/src/apps/identity/repositories/catalog_mutation.rs": {
+    "6faae30076a7606b": 1,
+    "73bac93b89387ab4": 1
+  },
+  "server/src/apps/identity/repositories/catalog_node_copy.rs": {
+    "3ee95b8a92fcba07": 1,
+    "810058e54c456410": 1
+  },
+  "server/src/apps/identity/repositories/catalog_requests.rs": {
+    "34360272f4ba9eeb": 1,
+    "5fb8e16d0e317014": 1,
+    "7f08b99e3085b2c1": 1,
+    "c15635c88049b67d": 1,
+    "ccfe1dd033cc79ad": 1
+  },
+  "server/src/apps/identity/repositories/conductor_model.rs": {
+    "f6f18c8dbd7c2b06": 1
+  },
+  "server/src/apps/identity/repositories/data_protection.rs": {
+    "2bcbc21057a1f1bf": 1,
+    "4d0f226e9e8fc6ea": 1,
+    "942a91df7a320096": 1,
+    "94abee75391f5bde": 1,
+    "9bd6c6d710efcc58": 1,
+    "e8eaf3d87acc459f": 1
+  },
+  "server/src/apps/identity/repositories/desktop.rs": {
+    "381fd507576dc817": 1,
+    "5e22b1e44b1d5310": 1,
+    "84b3afad0895c30e": 1,
+    "a97f332a07ca937d": 2,
+    "b8838a2ee61d9c78": 1,
+    "cd74b73fa30bf9d7": 1,
+    "cf193bf157db693a": 1,
+    "efe1ec2b7e607f9e": 1,
+    "fb7dfed9dc41e33a": 1,
+    "fc7442a80ca9c19b": 1
+  },
+  "server/src/apps/identity/repositories/embedding_settings.rs": {
+    "036a8cf3642da3d2": 2,
+    "1213b8f9c4a46881": 1,
+    "90ee143d2cd05514": 1,
+    "e9c1a3dc95b19df4": 1
+  },
+  "server/src/apps/identity/repositories/execution.rs": {
+    "5d852d3fdabdab36": 1
+  },
+  "server/src/apps/identity/repositories/execution/control.rs": {
+    "7fd5cca148d2dc9f": 1
+  },
+  "server/src/apps/identity/repositories/execution/details.rs": {
+    "e7540ecb2692ffcd": 1
+  },
+  "server/src/apps/identity/repositories/execution_settings.rs": {
+    "036a8cf3642da3d2": 1,
+    "365280d9920ae829": 1,
+    "48b517b6092e42e4": 1
+  },
+  "server/src/apps/identity/repositories/flows.rs": {
+    "57c26f190c1dfbef": 1
+  },
+  "server/src/apps/identity/repositories/foreign_reads.rs": {
+    "116e4b858a9bd468": 1,
+    "4d7b48290d0621b4": 1
+  },
+  "server/src/apps/identity/repositories/goal_judge.rs": {
+    "44a2b7765e06b1e0": 1
+  },
+  "server/src/apps/identity/repositories/home_execution.rs": {
+    "229a7a986a83326b": 1,
+    "3122e3567f72313c": 1,
+    "4405a5dc6d3cd3fb": 1,
+    "8c441a1010fb0ae6": 1,
+    "9b6d33a03327d870": 1,
+    "a22bb814fc6901f8": 1,
+    "c08473b4fa755fb9": 1,
+    "c6075443c3df824b": 1,
+    "e8eb97df2943dfa7": 1
+  },
+  "server/src/apps/identity/repositories/invitations.rs": {
+    "4b76196bf9b289a2": 1,
+    "daf2cb50d725f9cf": 1,
+    "fab276c39884a35c": 1
+  },
+  "server/src/apps/identity/repositories/mcp_oauth.rs": {
+    "17e36052b818686e": 1,
+    "2f35666090d97088": 1,
+    "381fd507576dc817": 1,
+    "4d7870d0505f584f": 1,
+    "5e22b1e44b1d5310": 1,
+    "68f7de4d204a3905": 1,
+    "c4290a8f971ce9d4": 1,
+    "c9369aa79f53b44f": 1,
+    "cf193bf157db693a": 1
+  },
+  "server/src/apps/identity/repositories/node_deletions.rs": {
+    "2fd079faeecf484d": 1,
+    "66ef3f82f3f96cd5": 1,
+    "e6076ad71068477d": 1
+  },
+  "server/src/apps/identity/repositories/node_purge.rs": {
+    "22b711e3626d0061": 1,
+    "96e7eb1feef74120": 1,
+    "ca39d3994d7766e6": 1
+  },
+  "server/src/apps/identity/repositories/node_recovery.rs": {
+    "bfc286a2ba5badad": 1
+  },
+  "server/src/apps/identity/repositories/node_registrations.rs": {
+    "52916905c64b30fa": 1,
+    "aa7b8e541262bf32": 1,
+    "ad4ddcf8349737c5": 1,
+    "ec708de00c43cc35": 1,
+    "eda28a57873f22ba": 1
+  },
+  "server/src/apps/identity/repositories/oauth_connections.rs": {
+    "061398c28337490c": 1,
+    "49c1be1974f43eb0": 1,
+    "58914916665c25e2": 1,
+    "bd89bff9eca5383b": 1,
+    "f49ab26b820086ad": 1
+  },
+  "server/src/apps/identity/repositories/peer_admission.rs": {
+    "156ec5cab5b93aca": 3,
+    "39aeb2dc284ac491": 1,
+    "80c7556181d73c23": 1,
+    "ebcf18013e5264d9": 1,
+    "ee429fcec0fb7a4f": 1
+  },
+  "server/src/apps/identity/repositories/peer_admission/terminal.rs": {
+    "1fccffcb8c0b2b6e": 1,
+    "8e7097d77bfb2102": 1,
+    "b9d72d763ea3f1c6": 1,
+    "bbd885d2d67caea6": 1
+  },
+  "server/src/apps/identity/repositories/peer_mappings.rs": {
+    "09e06cd92ed435e6": 1,
+    "30b7aa4c06dc3dbc": 1,
+    "3479189914126761": 1
+  },
+  "server/src/apps/identity/repositories/personal_tenant.rs": {
+    "a51742f3864f5f5e": 1
+  },
+  "server/src/apps/identity/repositories/provider_credentials.rs": {
+    "2a4f6e1974409c76": 1,
+    "b3102aaf9e33357b": 1
+  },
+  "server/src/apps/identity/repositories/remote_commands.rs": {
+    "07020fb89c2afd65": 1,
+    "7399c50f6007b533": 1,
+    "d812862f66f6664c": 1
+  },
+  "server/src/apps/identity/repositories/remote_commands/connections/journal.rs": {
+    "1e62ae5b95d9d8d4": 1,
+    "4a73c03ac8f7ffe9": 1,
+    "503e56c729ab062c": 1
+  },
+  "server/src/apps/identity/repositories/remote_commands/effects.rs": {
+    "d5a47c5a1e574d50": 1
+  },
+  "server/src/apps/identity/repositories/remote_commands/humans.rs": {
+    "3612d159c2a6f3e5": 1,
+    "6f419b244f1c6f1c": 1,
+    "fff708dd3c848920": 1
+  },
+  "server/src/apps/identity/repositories/remote_grants/persistence.rs": {
+    "30ab74d60de76de7": 1,
+    "5383df96e9996c44": 1,
+    "6f419b244f1c6f1c": 1,
+    "75aa2b7b25eb5026": 1,
+    "7fd62eab41ececb5": 1,
+    "9bbec76fef962f12": 1
+  },
+  "server/src/apps/identity/repositories/remote_grants/provenance.rs": {
+    "0ad22eef4b741fba": 1
+  },
+  "server/src/apps/identity/repositories/remote_grants/reads.rs": {
+    "3e39dcf505896454": 1
+  },
+  "server/src/apps/identity/repositories/secret_store.rs": {
+    "1194984274346d59": 1,
+    "205e91f6091aec00": 1,
+    "62df6954ab1224a4": 1,
+    "9d12cdece193d625": 1,
+    "f4a399dbc9d5d252": 1
+  },
+  "server/src/apps/identity/repositories/site_signins.rs": {
+    "432108875c0ac34d": 1
+  },
+  "server/src/apps/identity/repositories/standing_instructions.rs": {
+    "036a8cf3642da3d2": 1,
+    "86b05dc7a8f4cdb8": 1
+  },
+  "server/src/apps/identity/repositories/subnodes.rs": {
+    "35638f53dfd97a0d": 1,
+    "394fb8edcc60aef7": 1,
+    "4e8115f60b784808": 1,
+    "5a5e45fb168680f1": 1,
+    "7e5aa9556ed86890": 1,
+    "f9bf6c2055ff424b": 1
+  },
+  "server/src/apps/identity/repositories/tenant_deletions.rs": {
+    "0f4c6d69cee0b104": 1,
+    "ef2b94efdedeacda": 1
+  },
+  "server/src/apps/identity/repositories/tenant_purge.rs": {
+    "18a232898204c984": 1,
+    "a134d557cd6e0514": 1,
+    "bbf526be93966b44": 1
+  },
+  "server/src/apps/identity/repositories/tenant_secrets.rs": {
+    "080bef3926aa0f78": 1
+  },
+  "server/src/apps/identity/repositories/tool_asks.rs": {
+    "1c4c94eb59646b6c": 1,
+    "4ba1aa4ddddcca04": 1,
+    "811c1e8a33cf4347": 1,
+    "fc83c773da67dc69": 1
+  },
+  "server/src/apps/identity/repositories/tools.rs": {
+    "251a17d14e7d2b04": 1,
+    "55af22feafd9a8e5": 1
+  },
+  "server/src/apps/identity/repositories/visibility.rs": {
+    "2f45d21c5a79938b": 1
+  },
+  "server/src/apps/identity/repositories/visibility/bounded_reads.rs": {
+    "6990e57baec01676": 1
+  },
+  "server/src/apps/identity/repositories/visibility/projection.rs": {
+    "1605821b40788398": 1,
+    "4a7a7feb7a648730": 1,
+    "544803defd36b423": 1,
+    "7413605ab849483b": 1
+  },
+  "server/src/apps/identity/repositories/visibility/provenance.rs": {
+    "2948566dab871239": 1,
+    "c008183204085272": 2
+  },
+  "server/src/apps/identity/repositories/visibility/records.rs": {
+    "24afac916d4a24b0": 1
+  },
+  "server/src/apps/identity/repositories/visibility/state.rs": {
+    "9d06e1cf590e2e72": 1,
+    "a4c88f6e5f278371": 1,
+    "e018ff4501193b08": 1
+  },
+  "server/src/apps/identity/repositories/visibility/stream.rs": {
+    "7b63d851546578c9": 1,
+    "95da6c7fed4b48f4": 1
+  },
+  "server/src/apps/identity/repositories/worker_tasks.rs": {
+    "3746bc5d7725121f": 1,
+    "ecbddce91d798478": 1
+  },
+  "server/src/apps/identity/services/access.rs": {
+    "17e6aebcc4e1fe88": 1,
+    "5034ce295069fb07": 1,
+    "9b6d33a03327d870": 1,
+    "a6e8d6503fb6560e": 1
+  },
+  "server/src/apps/identity/services/access/read_lookups.rs": {
+    "296a5e7bfb7e990d": 2,
+    "381536933ff19ac5": 1,
+    "3ed52dba29cc91ba": 1,
+    "7c088e3ac1d286ed": 1,
+    "81119d519fc3c944": 1,
+    "9c0af9b5c7505807": 1,
+    "cb0a8946409af382": 1
+  },
+  "server/src/apps/identity/services/core.rs": {
+    "0f9e57b6170ffd34": 1
+  },
+  "server/src/apps/identity/services/credential_cells.rs": {
+    "5ab1b120b18c027b": 1,
+    "65ea9833a21018c5": 1,
+    "ed3eeabf144b15ab": 1
+  },
+  "server/src/apps/identity/services/execution.rs": {
+    "529e6ee2969ddb32": 1,
+    "79e381ad2ae62b2c": 1,
+    "acdb6e2f8772fe43": 1,
+    "b24624bc3db37dcc": 1,
+    "c465f4b0e59f40ed": 1,
+    "d250fd94f1ac4ede": 1,
+    "eaac7664ac0a6cf3": 1
+  },
+  "server/src/apps/identity/services/execution/conductor.rs": {
+    "01d4b344223d9ad6": 1,
+    "0f5c68b389d10b6b": 1,
+    "c65a3cf0c78c2e86": 1,
+    "dbb3ba0a7a254465": 1
+  },
+  "server/src/apps/identity/services/execution/conductor/journal.rs": {
+    "97dd0022c1374389": 1,
+    "c46705b542e0b619": 1
+  },
+  "server/src/apps/identity/services/execution/conductor/journal/effects.rs": {
+    "2459d1e45ad0e3f5": 1,
+    "e6067f902118ceb4": 1
+  },
+  "server/src/apps/identity/services/execution/conductor/journal/reconcile.rs": {
+    "1800b34c1af69493": 1,
+    "86ed051b6a05ca1a": 1,
+    "bcf07c221e9c1b7f": 1,
+    "d564a8329d75a386": 1,
+    "d7bc6088b628b957": 1,
+    "f95a1c7478b8ca34": 1
+  },
+  "server/src/apps/identity/services/execution/conductor/migration/nodes.rs": {
+    "03ebb12314ee3674": 1,
+    "166188002dcbb1d0": 1,
+    "25b7a67e62106632": 1,
+    "6f2473abf9d0ec79": 1,
+    "e9396a6836d3c674": 1,
+    "f6651968a9ce744a": 1
+  },
+  "server/src/apps/identity/services/execution/conductor/participants.rs": {
+    "79438f0a61e8707c": 1
+  },
+  "server/src/apps/identity/services/execution/conductor/plan.rs": {
+    "015f05a972d8bb31": 1,
+    "063f51fcd52a6692": 1,
+    "2710afc80a0ec408": 1,
+    "28da4d4935c8d666": 1,
+    "33e51f1da8e213cd": 1,
+    "3cac2d77923f1da4": 1,
+    "876ff26493ada976": 1,
+    "9697fd240a2ef70d": 1,
+    "98b2e79e72e178ad": 1,
+    "9a06bd4eba969ede": 1,
+    "a531b845f4513043": 1,
+    "bb12d3d54fae3882": 1,
+    "bc5b1766b676b9f2": 1,
+    "f251d0598d7cb664": 1,
+    "f51203a030f4a6f5": 1
+  },
+  "server/src/apps/identity/services/execution/conductor/plan/authoring.rs": {
+    "054a58e52f79f0fe": 1,
+    "b803c17633e5b365": 1,
+    "cae14cb53da097ff": 1
+  },
+  "server/src/apps/identity/services/execution/conductor/requests.rs": {
+    "166c3547bc8288a4": 1,
+    "4b9ea072de9ba35f": 1,
+    "7064c36a4db2348b": 1,
+    "708781b6b7b165d9": 1,
+    "ea5961806f840700": 1
+  },
+  "server/src/apps/identity/services/execution/conductor/settlement.rs": {
+    "0061b6156e2cbcc9": 1,
+    "3161cf0035d7cba2": 1,
+    "a2d4c7b089adc074": 1,
+    "e1ed3d3dc5a16b0d": 1
+  },
+  "server/src/apps/identity/services/execution/conductor/stops.rs": {
+    "de17007f88ea4af5": 1,
+    "e1371b554773ba07": 1
+  },
+  "server/src/apps/identity/services/execution/conductor/teams.rs": {
+    "212b517586b2f227": 1,
+    "3ddde171bd22474c": 1,
+    "43aaee09889d7fa4": 1,
+    "4b9ea072de9ba35f": 2,
+    "5d74da4e0915a871": 1,
+    "5d8a5f0e61c7bf64": 1,
+    "677f4f3947c51f97": 1,
+    "6f5b55da40e85bf2": 1,
+    "803c69d7a2b6e977": 1,
+    "90a30afceebb8fd0": 1,
+    "c4c63bd153f53bcc": 1
+  },
+  "server/src/apps/identity/services/execution/conductor/work_queues.rs": {
+    "01b72aa36e04ceac": 1,
+    "1dd43702ff5630aa": 1,
+    "661ff6e37a403209": 2,
+    "9c2feb42770ca0a8": 2,
+    "b37007af9f0d8feb": 1,
+    "baf4f3e63357fb9a": 1,
+    "f88c62280448d979": 1
+  },
+  "server/src/apps/identity/services/execution/conductor/work_queues/deliveries.rs": {
+    "52d57bae76996526": 1,
+    "83861ad3d2f75eed": 1,
+    "86ed051b6a05ca1a": 1,
+    "befcf477d9a0ab90": 1
+  },
+  "server/src/apps/identity/services/execution/conductor/work_queues/expert.rs": {
+    "01b72aa36e04ceac": 1,
+    "5452fa93d095dbbd": 1,
+    "723760422d3c3e3c": 1,
+    "8cd17fbad98b009c": 1
+  },
+  "server/src/apps/identity/services/execution/conductor/work_queues/judge.rs": {
+    "11aed24a656bb66c": 1,
+    "220589987f54e9fd": 1,
+    "34a9941ffc82707c": 1,
+    "5bbc5a475ab0c546": 1,
+    "661ff6e37a403209": 2,
+    "6feddf2465178c5e": 1,
+    "926cd16f2b706e08": 1,
+    "bf51a89c67bac2a8": 1,
+    "cdbedc02d23b699a": 1,
+    "d2ad3ebaa66a64ac": 1
+  },
+  "server/src/apps/identity/services/execution/conductor/work_queues/judge/storage.rs": {
+    "ff7d1ed7c59afc76": 1
+  },
+  "server/src/apps/identity/services/execution/conductor/work_queues/pilot/reader.rs": {
+    "e329bada4d1f5d87": 1
+  },
+  "server/src/apps/identity/services/execution/external_agent_materials.rs": {
+    "91275c820182d603": 1
+  },
+  "server/src/apps/identity/services/execution/message_files.rs": {
+    "d76cda512423c357": 1
+  },
+  "server/src/apps/identity/services/execution/testing.rs": {
+    "15b1ebff40071b1d": 1
+  },
+  "server/src/apps/identity/services/flows.rs": {
+    "99224721c8782361": 1
+  },
+  "server/src/apps/identity/services/interaction.rs": {
+    "b02a34ea239df737": 1
+  },
+  "server/src/apps/identity/services/invitations.rs": {
+    "908773d6cae1ea37": 1,
+    "96fb9149537bf296": 1
+  },
+  "server/src/apps/identity/services/node_purge.rs": {
+    "2bf57299f8163b69": 1,
+    "5b643aff7c89baeb": 1,
+    "fa321c39f734d798": 1
+  },
+  "server/src/apps/identity/services/node_purge/copy.rs": {
+    "5ab1b120b18c027b": 1
+  },
+  "server/src/apps/identity/services/node_purge/copy/fence.rs": {
+    "ccd7f5616ff7d0b9": 1
+  },
+  "server/src/apps/identity/services/node_purge/objects.rs": {
+    "0fc3a2e5dfe9935e": 1,
+    "3366c04e90603f6d": 1,
+    "4ee5c8ce48835ad5": 1,
+    "f85a02659b71bd46": 1
+  },
+  "server/src/apps/identity/services/node_purge/rows.rs": {
+    "30453615ceb37445": 1,
+    "dc24c8f06cc1dcbd": 1
+  },
+  "server/src/apps/identity/services/node_purge/selectors.rs": {
+    "0eaa10c4d30a31ad": 1,
+    "24bdc5ea4469a135": 1,
+    "bc3d6648bf924071": 1
+  },
+  "server/src/apps/identity/services/oidc.rs": {
+    "111597eaafb53d83": 1,
+    "7a53c9f69052081b": 1
+  },
+  "server/src/apps/identity/services/org_chart.rs": {
+    "37dbc97660653243": 1,
+    "9330ecf0e82fc48d": 1
+  },
+  "server/src/apps/identity/services/package_index_approvals.rs": {
+    "04514444b8cf8231": 1
+  },
+  "server/src/apps/identity/services/peer/semantic.rs": {
+    "6b788cdf0149e4a5": 1,
+    "b3b62e37eb65f776": 1,
+    "c00f1539c8e2381e": 1
+  },
+  "server/src/apps/identity/services/policies.rs": {
+    "a80eefe2daed1bf7": 1
+  },
+  "server/src/apps/identity/services/remote/deployment_administrator.rs": {
+    "3cac2d77923f1da4": 1,
+    "fa321c39f734d798": 1
+  },
+  "server/src/apps/identity/services/remote/execution/deliveries.rs": {
+    "43bd904acf5d0bf9": 1
+  },
+  "server/src/apps/identity/services/remote_renewal.rs": {
+    "754099b44eb58293": 1
+  },
+  "server/src/apps/identity/services/research_approval_cleanup.rs": {
+    "331493e293e45ff5": 1,
+    "5c134aae9dfc6048": 1
+  },
+  "server/src/apps/identity/services/resources.rs": {
+    "7eedb9d875296175": 1,
+    "e2fe36e08fd50851": 1
+  },
+  "server/src/apps/identity/services/run_inputs.rs": {
+    "2e36c3c1ac7da6c1": 1,
+    "406f744e78185ce6": 1,
+    "4da8127d43d6e6a7": 1,
+    "6c97d1e010cbd6c7": 1,
+    "89ea58fcf7556752": 1,
+    "afe57d8246c2d721": 1,
+    "dcb38a5f631b1179": 1,
+    "f122a50e0b0b7135": 1
+  },
+  "server/src/apps/identity/services/secret_store_recovery.rs": {
+    "42cbf164bfbfb384": 1
+  },
+  "server/src/apps/identity/services/tenant_purge.rs": {
+    "064b4aeea677f262": 1
+  },
+  "server/src/apps/identity/services/tenants.rs": {
+    "87cfea0a765dbbaa": 1
+  },
+  "server/src/apps/knowledge/models/cleanup.rs": {
+    "06a13fe338b5ed2b": 1,
+    "5826837bf99d4c8b": 1
+  },
+  "server/src/apps/knowledge/models/index_configuration.rs": {
+    "6f8c4db9249fdbaf": 1,
+    "954aee751bc261f3": 1,
+    "b7e77f0734ecc304": 1
+  },
+  "server/src/apps/knowledge/models/read_dependencies.rs": {
+    "a51c951c439cd11a": 1
+  },
+  "server/src/apps/knowledge/repositories/attachment_images.rs": {
+    "741c76618b4dd02f": 1,
+    "7a74be023f91e74c": 1,
+    "cf32af7f099aef63": 1
+  },
+  "server/src/apps/knowledge/repositories/bindings.rs": {
+    "009a6e52780ee927": 1,
+    "063ed5f36a025c9d": 1,
+    "22971b899c05f765": 1,
+    "37da06ac49b1fe7c": 1,
+    "705d06c260e42844": 1,
+    "9185e54650651a2b": 1,
+    "9e6776fe99d86fd1": 1,
+    "f50750415a146841": 1
+  },
+  "server/src/apps/knowledge/repositories/closing_prefixes.rs": {
+    "7d11dbf9084f3f42": 1,
+    "98bfe76012c56105": 1
+  },
+  "server/src/apps/knowledge/repositories/engine_jobs.rs": {
+    "1ab3907d6f5dd82b": 1,
+    "46701df6fb51511a": 1,
+    "49e626240fa5976e": 1,
+    "586f6d3e81fc1f1b": 1,
+    "5e9d07db89e3ad0b": 1,
+    "6ce4a795c5b1dce1": 1,
+    "6fa396baab0c756c": 1,
+    "93d76431e8262e50": 1,
+    "b15355fdc2706dbd": 1,
+    "b85564404e1cb3ed": 1,
+    "c602fe1a9adae4be": 1,
+    "d4d166e078380a97": 1
+  },
+  "server/src/apps/knowledge/repositories/engine_jobs/episodes.rs": {
+    "120b9dca72021b6b": 1,
+    "25f74b20f3fb88f6": 1,
+    "3523ccf25ffb3a0c": 1,
+    "37d65f39db2fe42b": 1,
+    "523538b6e4bbf18d": 1,
+    "6fba91cfdecf9d81": 1,
+    "bd2ac6058ec44431": 1,
+    "cf57830e59c29f9b": 1
+  },
+  "server/src/apps/knowledge/repositories/engine_jobs/managed.rs": {
+    "3966512d808c6e9c": 1,
+    "3e00df932300d596": 1,
+    "6c9ba4a2a12af2ab": 1
+  },
+  "server/src/apps/knowledge/repositories/external_memory.rs": {
+    "285d00cacd9c37f1": 1,
+    "dc485bedf3eb67cb": 1
+  },
+  "server/src/apps/knowledge/repositories/indexing.rs": {
+    "63f3901fa8b1af9f": 1,
+    "80580ab12011eeba": 1
+  },
+  "server/src/apps/knowledge/repositories/journal_proofs.rs": {
+    "4d816ede9f4d16ef": 1,
+    "dee40361039780e7": 1
+  },
+  "server/src/apps/knowledge/repositories/learning.rs": {
+    "0dd8e9e9ce47a432": 1,
+    "60a75ba93c3b652b": 1,
+    "9b641c69d583dfaa": 1,
+    "b9b465d14b588dbb": 1
+  },
+  "server/src/apps/knowledge/repositories/memory_documents.rs": {
+    "d3e299c1a6bfc1c7": 1,
+    "d44b7973c476de5f": 1
+  },
+  "server/src/apps/knowledge/repositories/memory_documents/phase2.rs": {
+    "3d92562064a670c4": 1,
+    "40009b945bbbe107": 1
+  },
+  "server/src/apps/knowledge/repositories/memory_documents/phase2/candidates.rs": {
+    "07647895d496ce99": 1,
+    "101708d91c5a8617": 1,
+    "27697de8d33be240": 1,
+    "98f8cb3a178675f7": 1,
+    "bdc8d1f3fb9247bb": 1,
+    "ec81b8e82df0c675": 1
+  },
+  "server/src/apps/knowledge/repositories/memory_documents/phase2/fences.rs": {
+    "39e2ba913b54bebe": 1,
+    "c6006e9957c2f975": 1
+  },
+  "server/src/apps/knowledge/repositories/memory_documents/phase2/publish.rs": {
+    "6d4327eaf6b7dbac": 1,
+    "975e6239ad17bc33": 1
+  },
+  "server/src/apps/knowledge/repositories/memory_edit.rs": {
+    "3b7c354fdd12308d": 1,
+    "3fc945cb9200080a": 1,
+    "fc1705cf4bba59ad": 1
+  },
+  "server/src/apps/knowledge/repositories/memory_lookup.rs": {
+    "2e521eca29812f76": 1,
+    "5949098ce745cc82": 1,
+    "703005593008161d": 1,
+    "7d52928c26248533": 1,
+    "a07039b4048d0c6d": 1,
+    "c3f212056d5340e6": 1,
+    "d93a19cee3d66e82": 1
+  },
+  "server/src/apps/knowledge/repositories/memory_promotion.rs": {
+    "06ea5a78cef7398a": 1,
+    "11fd3db1a75cc893": 1,
+    "18bd62549ecb0329": 1,
+    "4153053501003e11": 1,
+    "56df17f4dad53755": 1,
+    "5deeb511cd94a418": 1,
+    "82a21e3696939419": 1,
+    "83f9237b0f58ceba": 1,
+    "89a3ece482ea3209": 1,
+    "9b6e3ab6fa3141e6": 1,
+    "9cc8b5b1f9212fbd": 1,
+    "9dd96e5dc46b7a85": 1,
+    "a31e021ed9559e1c": 1,
+    "b43135812cb509cc": 1,
+    "d29c7cbc08eb98ef": 1,
+    "d5aed26e1d5f484e": 1,
+    "dd186d24922c4c28": 1,
+    "e13ad72a26afc495": 1,
+    "f11fad455feb6aae": 1,
+    "f7f94eaadbe92dbe": 1
+  },
+  "server/src/apps/knowledge/repositories/mutations.rs": {
+    "ab35778d0ceea116": 1
+  },
+  "server/src/apps/knowledge/repositories/native_memory.rs": {
+    "0540d6a280b3d62b": 1,
+    "2c3be53f1c40f5cb": 1,
+    "9443766887bc20e6": 1
+  },
+  "server/src/apps/knowledge/repositories/paid.rs": {
+    "d43018078aa463b1": 1
+  },
+  "server/src/apps/knowledge/repositories/paid/admission.rs": {
+    "004b9f65b0b321ff": 1,
+    "38954584716b5dbe": 1,
+    "3a35d08bdd965943": 1,
+    "815c711133cc4c2c": 1,
+    "818ea0903bb072c4": 1,
+    "8977087f2568a31f": 1,
+    "bf023d5875da7d1a": 1,
+    "d6e7aa5d74b3dd2b": 1,
+    "f45d655e4d0aae22": 1,
+    "f9e7d771928895f0": 1
+  },
+  "server/src/apps/knowledge/repositories/reembedding.rs": {
+    "46e516bc0727832c": 1,
+    "d61c5f3219991549": 1,
+    "f137f50e32929760": 1
+  },
+  "server/src/apps/knowledge/repositories/remote_journal.rs": {
+    "9466c40d50f52245": 1,
+    "d142e78f6fd74e1f": 2
+  },
+  "server/src/apps/knowledge/repositories/remote_memory_reads.rs": {
+    "147c06f856d3a0e3": 1,
+    "277a727b2a786241": 1
+  },
+  "server/src/apps/knowledge/repositories/remote_participants.rs": {
+    "0e274e5f882296c4": 1,
+    "37da06ac49b1fe7c": 1
+  },
+  "server/src/apps/knowledge/repositories/sharing.rs": {
+    "ec2cee1f88090406": 1,
+    "f45d655e4d0aae22": 2
+  },
+  "server/src/apps/knowledge/repositories/sharing/requester.rs": {
+    "19e971d6b9f857ff": 1,
+    "a5dcec91d7b28bbb": 1
+  },
+  "server/src/apps/knowledge/repositories/units.rs": {
+    "1d55e899254f4c63": 1,
+    "2b9b8d0e072de9d8": 1,
+    "34f358361f71ea84": 1,
+    "37da06ac49b1fe7c": 1,
+    "a07e59345ec6dcfb": 1,
+    "e99eb8dbf94552a9": 1,
+    "f20323105e41a8db": 1,
+    "f8a49d1c2a5399b3": 1
+  },
+  "server/src/apps/knowledge/services/memory_context.rs": {
+    "3b5c8245624123c7": 1,
+    "4676cbc419f17247": 1,
+    "473f883e88d74df0": 1,
+    "cb5e1e07966f363a": 1
+  },
+  "server/src/apps/knowledge/services/memory_learning/dreaming.rs": {
+    "0126359f9c27adb4": 1,
+    "6e9585bb88050eed": 1,
+    "7978a3f113b65c06": 1,
+    "8ac9732c28c05195": 1
+  },
+  "server/src/apps/knowledge/services/memory_lookup/l0.rs": {
+    "b84857fee08f0c7e": 1
+  },
+  "server/src/apps/knowledge/services/memory_models.rs": {
+    "504f2e0d50d82563": 1,
+    "76c6c4dc4b1a674d": 1,
+    "9fc8f96d6d8b41ba": 2,
+    "db7d524d7a05d8b1": 1,
+    "ff6cf32abc060013": 1
+  },
+  "server/src/apps/knowledge/services/native_memory.rs": {
+    "106613b243ab9930": 1,
+    "1ae2bc743effe2c0": 1,
+    "2eb09308020a6c73": 1,
+    "5aaf2dcc0dcd54b8": 1,
+    "814b11a4ab0a3005": 1,
+    "818d36c9b9de7d20": 1,
+    "88995cce1ea25dff": 1,
+    "98e7cc5ccc6d1e77": 1,
+    "a2f27787e7d1b715": 1,
+    "aa298470d60ef582": 1,
+    "ea45ce803f7ebcea": 2
+  },
+  "server/src/apps/knowledge/services/remote_memory.rs": {
+    "29f1c6eed3b1aaec": 1,
+    "2eb09308020a6c73": 1,
+    "38c0722ea6fceeb7": 1,
+    "4a5ef8b192ff7d75": 1,
+    "abd853a13eb91af2": 1,
+    "bfdd0ca120e71d4c": 1,
+    "cfe9975aaf26789e": 1
+  },
+  "server/src/apps/knowledge/services/remote_memory/tools.rs": {
+    "147c06f856d3a0e3": 1
+  },
+  "server/src/apps/marketplace/repositories/announcements.rs": {
+    "0fa4266566d42807": 1
+  },
+  "server/src/apps/marketplace/repositories/definitions.rs": {
+    "0ec694723a2f161a": 1,
+    "6291c2b572d24837": 1
+  },
+  "server/src/apps/marketplace/repositories/installations.rs": {
+    "dbac391a56f18f7a": 1
+  },
+  "server/src/apps/marketplace/repositories/management.rs": {
+    "412552fd76ab62be": 1
+  },
+  "server/src/apps/marketplace/repositories/operations.rs": {
+    "1166e41b30222f74": 2,
+    "592d4fcc2f629bb0": 1
+  },
+  "server/src/apps/marketplace/repositories/playbook_recalls.rs": {
+    "035ce412dc117eec": 1,
+    "14050f97646b2e9f": 1,
+    "c10d61dd288ac2ae": 1,
+    "f4006e6c69f32706": 1
+  },
+  "server/src/apps/marketplace/repositories/publication.rs": {
+    "7a3e02f463b116be": 1
+  },
+  "server/src/apps/operations/services/migration_seeds/run_leases.rs": {
+    "5fec454a8d566393": 1
+  },
+  "server/src/apps/registry/models/extraction_records.rs": {
+    "110fccc2b1967124": 1
+  },
+  "server/src/apps/registry/models/records.rs": {
+    "1769d7be5699408c": 1,
+    "82b1366b7d516f4e": 1
+  },
+  "server/src/apps/registry/models/transaction_records.rs": {
+    "330e478386c8d156": 1,
+    "9264b45ecb2f7337": 1,
+    "c28c5754547b9754": 1
+  },
+  "server/src/apps/registry/repositories/agent_plugins.rs": {
+    "038d71ed7a5aeaec": 1,
+    "4286dc8a4aca9d30": 1
+  },
+  "server/src/apps/registry/repositories/bindings.rs": {
+    "1ea6663ba23e94eb": 1,
+    "696cc0902c698404": 1
+  },
+  "server/src/apps/registry/repositories/marketplace_recalls.rs": {
+    "1127c410b73f8fcf": 1,
+    "1c176aa46e38694d": 1,
+    "55740279cc106350": 1
+  },
+  "server/src/apps/registry/services/agent_plugin_import.rs": {
+    "4e872665a1a05b58": 1
+  },
+  "server/src/apps/registry/workbench/models/drafts.rs": {
+    "9feca5ae9efbd573": 1,
+    "d016ce0a15eb1787": 1,
+    "ef6f8ac2436ae111": 1
+  },
+  "server/src/apps/registry/workbench/models/incidents.rs": {
+    "4f84d39af9b996b5": 1,
+    "bd1f43abead0e7f4": 1,
+    "d24583ce659af611": 1,
+    "ef6f8ac2436ae111": 1
+  },
+  "server/src/apps/registry/workbench/models/profiles.rs": {
+    "4e9919239c53537d": 1,
+    "963075403ae83607": 1,
+    "ebb2a9c440ee0aa0": 1
+  },
+  "server/src/apps/registry/workbench/models/test_lifecycle.rs": {
+    "a19a4d26160018bb": 1,
+    "d2a25af6f4fbc724": 1
+  },
+  "server/src/apps/registry/workbench/models/test_limits.rs": {
+    "4633d0529696b4f9": 1
+  },
+  "server/src/apps/registry/workbench/repositories/permissions.rs": {
+    "2eb09308020a6c73": 1
+  },
+  "server/src/apps/uploads/repository.rs": {
+    "4133275964c8ad3f": 1,
+    "a4e011d5a8e4e728": 1
+  },
+  "server/src/apps/workspaces/models/catalog.rs": {
+    "72b45b3741883b66": 1
+  },
+  "server/src/apps/workspaces/models/channel_attachments.rs": {
+    "1a360b0f7d858f98": 1,
+    "22e51404f05741e8": 1,
+    "35ca1ac64900528f": 1,
+    "407bb31359bc6758": 1,
+    "d3909cc927ff45ce": 1,
+    "ddc45cb46873e24e": 1
+  },
+  "server/src/apps/workspaces/models/child_flags.rs": {
+    "59c5623cbf229b6b": 1
+  },
+  "server/src/apps/workspaces/models/inspection.rs": {
+    "6ebab090ff4c8f5c": 1,
+    "f5c2afd2b81e29c4": 1
+  },
+  "server/src/apps/workspaces/models/messages.rs": {
+    "e2a539dd0afae26f": 1
+  },
+  "server/src/apps/workspaces/models/mutations.rs": {
+    "50389eee6098f922": 1,
+    "a19a4d26160018bb": 1,
+    "b6a8f1b705a253b2": 1
+  },
+  "server/src/apps/workspaces/repositories/attachment_backfill.rs": {
+    "649bdab221a8e04e": 1
+  },
+  "server/src/apps/workspaces/repositories/card_work.rs": {
+    "4b0831c711ec2f3d": 1,
+    "c020f2faacebe2e0": 1
+  },
+  "server/src/apps/workspaces/repositories/channels.rs": {
+    "3ea026e69825f319": 1,
+    "88ca2007876d8d93": 1,
+    "c967dd9a139507fa": 1,
+    "cc5a74417e89e82f": 1,
+    "f0824420d29ac3e4": 1
+  },
+  "server/src/apps/workspaces/repositories/citations.rs": {
+    "0e892f57ff67f8ee": 1
+  },
+  "server/src/apps/workspaces/repositories/conducted.rs": {
+    "01902f9f9e08a6ef": 1,
+    "090b83eb11cdd1fb": 1,
+    "09235dbedba21dc6": 1,
+    "2ce87177ab07b2d3": 1,
+    "4e6e5f554cbf7d1c": 1,
+    "98bce117758a1033": 1,
+    "c56662dd2aed1a6e": 1,
+    "ceb96dfdbcd35389": 1,
+    "da94ddae2650d7cb": 1,
+    "e76349929f8aee89": 1,
+    "eb95ae5d56a02aef": 1
+  },
+  "server/src/apps/workspaces/repositories/conversations.rs": {
+    "4d3ff5f9840e3973": 1,
+    "a5a00f3c215fdb17": 1
+  },
+  "server/src/apps/workspaces/repositories/corrections.rs": {
+    "d27cac1e8fa19364": 1
+  },
+  "server/src/apps/workspaces/repositories/duties.rs": {
+    "0b4a07cdba2ad793": 1,
+    "17b3216d42cf2d44": 1,
+    "2d63d24028870023": 1,
+    "351df1d123c888d3": 1,
+    "3be27af671e939d2": 1,
+    "47ea64a4e84ef577": 1,
+    "539099aa1fcbfa6c": 1,
+    "6513a7b3f99bad35": 1,
+    "8c9df40573ea54d3": 1,
+    "94a9a236cbe525f4": 1,
+    "d11ad952b9378a4a": 1,
+    "d3722863079b5c2c": 1,
+    "f4035b858a194878": 1
+  },
+  "server/src/apps/workspaces/repositories/duty_events.rs": {
+    "0ceb6637bfe3b3f6": 1,
+    "114b7275d576165c": 1,
+    "13f29c2eefd76d56": 1,
+    "156ad14508e26b49": 1,
+    "1ad5c06ce16a6eb8": 1,
+    "255236e6e190b165": 1,
+    "29a19eb8d3951a5d": 2,
+    "2ddb5dbe0ef6b3f7": 1,
+    "2e28bcc9f146b643": 1,
+    "376d1847fb50549f": 1,
+    "3df93be758ffae98": 1,
+    "494975643bb686d0": 1,
+    "58c88f79e8464e92": 1,
+    "5a9ce51609499897": 1,
+    "5d932f0e8195f4e2": 1,
+    "5e386d318c83e877": 1,
+    "674eadbfa6525f93": 1,
+    "6b4ab641b1255286": 1,
+    "80438a748f5c7f72": 1,
+    "862af3619da8f92f": 1,
+    "ae68a1de62f7eb1d": 1,
+    "b09cb825995f705d": 1,
+    "b2786b317c29b150": 1,
+    "b8b4b192273b3deb": 1,
+    "c289d69d626bdd2c": 1,
+    "c35a99cad83f5eff": 1,
+    "cf2214203f07782f": 1,
+    "d1e3cb8735de35c3": 1,
+    "d8d8c37342b4aa1c": 1,
+    "ed1868604dbb6945": 1,
+    "f28d76d71842bfdf": 1,
+    "f29d39c1fa41e866": 2
+  },
+  "server/src/apps/workspaces/repositories/duty_scripts.rs": {
+    "5ce09904b382baf2": 1,
+    "93f61655e77aebb2": 1,
+    "b1da63cdf39ee715": 1,
+    "bf77d29f9d245b73": 1,
+    "d13f912d870d61fb": 1
+  },
+  "server/src/apps/workspaces/repositories/goals.rs": {
+    "1d6caed7f44b1375": 1,
+    "87dbc4f2da5f8ba8": 1,
+    "b2cddfaac065aec2": 1
+  },
+  "server/src/apps/workspaces/repositories/goals/resume.rs": {
+    "037c7d3e5b8e04ec": 1,
+    "54626cd0961a0ecf": 1,
+    "d79b3049ff004504": 1,
+    "f98bffef44523fb0": 1
+  },
+  "server/src/apps/workspaces/repositories/kanban.rs": {
+    "0f7bc2d6efdc5798": 1,
+    "67f2e2f2af63bf9e": 1,
+    "8167ab1a041270ab": 1,
+    "89fd9b4b89926119": 1,
+    "93f06d9861323f0a": 1,
+    "e32c00223d531c2d": 1
+  },
+  "server/src/apps/workspaces/repositories/lineage.rs": {
+    "13a759e843741d10": 1,
+    "2e6721f5c3a47af0": 1,
+    "507187341cdf537c": 1,
+    "5de8f6a265486b1f": 1,
+    "6ddaf1ad288f518e": 1,
+    "723a3cb35287255a": 1,
+    "8ee3c889b0b99bf7": 1,
+    "da923f954414ff27": 1
+  },
+  "server/src/apps/workspaces/repositories/lineage/outputs.rs": {
+    "ad1074a24860fe9f": 1,
+    "be3e9127b1e19e12": 1,
+    "cb335a99109ed3a3": 1,
+    "e7ea7c1802cce924": 1
+  },
+  "server/src/apps/workspaces/repositories/media.rs": {
+    "16481b95138aeca4": 1,
+    "1e94670c5e505f19": 1,
+    "95ed1c89592a64f1": 1,
+    "fdc077d9fc91415a": 1
+  },
+  "server/src/apps/workspaces/repositories/media/handle_opener.rs": {
+    "37c36b21c5965f50": 1,
+    "602f13e9d58913f1": 1,
+    "84fd15c324f10a50": 1,
+    "877e2b97ba618f81": 1,
+    "8bb376011b51479c": 1,
+    "c56c01c9380265d4": 1,
+    "de3cf36bfa2fade2": 1,
+    "f5b8593ef0b05769": 1
+  },
+  "server/src/apps/workspaces/repositories/reports.rs": {
+    "837a35424c841bf1": 1,
+    "fa34bfc4b35c99ce": 1
+  },
+  "server/src/apps/workspaces/repositories/scratch.rs": {
+    "050c27185840a3ac": 1,
+    "12c7ce032cfd6867": 1,
+    "1c4af269c71dd83f": 1,
+    "2fb82a3fc90bd0d0": 1,
+    "352fbb04d0986427": 1,
+    "58c5fad18d248a6b": 1,
+    "5d654c9b7ea02f31": 1,
+    "7f7a85794e48f642": 1,
+    "883025909d176488": 1,
+    "8f560334b6b400eb": 1,
+    "b3b0b615d98aef44": 1,
+    "d94cc833326b3627": 2
+  },
+  "server/src/apps/workspaces/repositories/team_search.rs": {
+    "5ad6a9ac503d19a8": 1,
+    "62e82f0159ce00e4": 1,
+    "64e85768955b0ecc": 1
+  },
+  "server/src/apps/workspaces/repositories/topology.rs": {
+    "0f5c68b389d10b6b": 1,
+    "113acd4ec03be095": 1,
+    "7493d9cf3f416c89": 1,
+    "90e3ea6795fa4101": 1,
+    "c7f228d57fecfbd2": 1,
+    "cba912a854cf84a3": 1
+  },
+  "server/src/apps/workspaces/repositories/topology_history.rs": {
+    "1677ff7390bb29f7": 1,
+    "4e2f72c207c8b374": 1,
+    "69c577fcc7b39745": 1,
+    "798eeed4bb7dc59a": 1,
+    "7cda0139a89aea95": 1,
+    "9aa2847af88ded0c": 2,
+    "b68db05a72860354": 1,
+    "d5a953a57ef17b52": 1,
+    "dedfcf9ceb7fd97a": 1
+  },
+  "server/src/apps/workspaces/repositories/topology_history/work_queues.rs": {
+    "03d7f30948f21af2": 1,
+    "11a0fb77451aa9c2": 1,
+    "1b95d7da3a1c0d1c": 1,
+    "3553ce69202755cb": 1,
+    "3d7bc2a753382b1b": 1,
+    "3e8e3535dfd7d49c": 1,
+    "560f15dc70be5a10": 1,
+    "70a342ca2b6d4f56": 1,
+    "7b18f5601d124c4b": 1,
+    "7d7ff6a9ff57eee6": 1,
+    "892bcf071a26711d": 1,
+    "c6b6d624377cbeb0": 1,
+    "d403765bd043f4d2": 1,
+    "e7de7196ee85ef3b": 1
+  },
+  "server/src/apps/workspaces/repositories/topology_tests/fixtures.rs": {
+    "4dd7f753894dba04": 1
+  },
+  "server/src/apps/workspaces/services/duties.rs": {
+    "279602d71643714e": 1
+  },
+  "server/src/apps/workspaces/services/duty_halt_backfill.rs": {
+    "6aa9e809ffc4fe8f": 1,
+    "9e6f4a548929b869": 1
+  },
+  "server/src/apps/workspaces/services/duty_start_backfill.rs": {
+    "369ea52d2da65ce6": 1,
+    "dc9ceb58235e8059": 1
+  },
+  "server/src/apps/workspaces/services/management.rs": {
+    "d5c838cacd2b6d59": 1
+  },
+  "server/src/apps/workspaces/services/node_scratch_backfill.rs": {
+    "7236da292cb21389": 1
+  },
+  "server/src/apps/workspaces/services/readability.rs": {
+    "045786c4f5d626c2": 1,
+    "6804175fb35082de": 1,
+    "72a7a3f63d13a1ed": 1,
+    "85f48fb16205d047": 1
+  },
+  "server/src/apps/workspaces/services/reopening.rs": {
+    "02e78d2c5d419f4a": 1,
+    "5802a2142238e53a": 1,
+    "7d99bb0ac54affed": 1,
+    "e931c5431369bc86": 1
+  },
+  "server/src/apps/workspaces/services/thread_backfill.rs": {
+    "63a49293e39deb62": 1
+  },
+  "server/src/apps/workspaces/services/thread_retention.rs": {
+    "5a5bfa7fab54d7d5": 1,
+    "7399c50f6007b533": 1,
+    "77927c2ca4cb23d3": 1,
+    "8b8b5473e564c02c": 1,
+    "a7aa9b6a92cf92fe": 1,
+    "c2d7cc807c67d915": 1,
+    "fd3edb530f71877e": 1
+  },
+  "server/src/apps/workspaces/services/workspace_scratch_backfill.rs": {
+    "2cb91b87e235fe69": 1,
+    "6d778ee5edaa7d78": 1
+  },
+  "server/src/database/cells.rs": {
+    "2d03fca889f135c7": 1,
+    "d616dc0953724197": 1
+  }
+}

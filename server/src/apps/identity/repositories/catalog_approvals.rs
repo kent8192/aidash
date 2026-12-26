@@ -90,6 +90,51 @@ pub(crate) async fn definition(
 	Ok(Definition::read_in(&mut **tx, &reference.id, &reference.version).await?)
 }
 
+/// Checks a definition's immutable `kind` without taking a `Registry` lock so
+/// callers can order `AdvisoryNodeCreation` (150) before `Registry` (1300).
+pub(crate) async fn is_model(
+	tx: &mut crate::database::native::Transaction,
+	reference: &EntityRef,
+) -> Result<bool> {
+	if let Some(definition) = aidash_domain::registry::bindings::memory_defaults::definition(
+		&reference.id,
+		&reference.version,
+	)
+	.map_err(crate::Error::from)?
+	{
+		return Ok(definition.kind == "model");
+	}
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let (sql, values) = Query::select()
+		.column(Alias::new("kind"))
+		.from(Alias::new("registry"))
+		.and_where(Expr::col("tenant").eq(Expr::cust("current_setting('aidash.tenant', true)")))
+		.and_where(Expr::col("id").eq(Expr::value(&reference.id)))
+		.and_where(Expr::col("version").eq(Expr::value(&reference.version)))
+		.build(PostgresQueryBuilder);
+	let Some(row) = reinhardt::db::backends::TransactionExecutor::fetch_optional(
+		&mut **tx,
+		&sql,
+		reinhardt::db::orm::execution::convert_values(values),
+	)
+	.await
+	.map_err(crate::Error::from)?
+	else {
+		return Err(crate::Error::NotFound(format!(
+			"entity {}@{}",
+			reference.id, reference.version
+		))
+		.into());
+	};
+	let kind: String = row
+		.get("kind")
+		.map_err(reinhardt::core::exception::Error::from)
+		.map_err(crate::Error::from)?;
+	Ok(kind == "model")
+}
+
 /// Whether this Node of the Tenant currently approves this exact version.
 pub(crate) async fn approved(
 	tx: &mut crate::database::native::Transaction,
@@ -116,9 +161,8 @@ pub(crate) async fn require_current(
 	node: &aidash_domain::nodes::NodeName,
 	reference: &EntityRef,
 ) -> crate::Result<()> {
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	};
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+	use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 	let query = Query::select()
 		.column(Alias::new("entry_id"))
 		.from(Alias::new(AuthorizationCatalog::table_name()))
@@ -127,14 +171,25 @@ pub(crate) async fn require_current(
 		.and_where(Expr::col("entry_id").eq(reference.id.as_str()))
 		.and_where(Expr::col("entry_version").eq(reference.version.as_str()))
 		.and_where(Expr::col("enabled").eq(true))
-		.lock(LockType::Share)
-		.to_string(PostgresQueryBuilder);
-	if crate::database::native::query(&query)
-		.fetch_optional(&mut **tx)
-		.await?
-		.is_none()
+		.to_owned();
+	if lock_order::late::query_optional(
+		&mut **tx,
+		LockResource::AuthorizationCatalog,
+		vec![LockKey::Text(format!(
+			"{}:{}@{}",
+			node.as_str(),
+			reference.id,
+			reference.version
+		))],
+		LockMode::Share,
+		query,
+	)
+	.await?
+	.is_none()
 	{
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	Ok(())
 }

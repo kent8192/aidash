@@ -2,8 +2,9 @@
 //! 0192, 0194). Every test drives the real worker, the scripted provider and
 //! HTTP through the shared `Scenario`.
 #![allow(unused_imports)]
+use super::conductor_requests::{delivery_refs, seat_marker, told, unquoted};
 use super::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 // ---------------------------------------------------------------- helpers
 
@@ -30,6 +31,14 @@ fn result_of(scenario: &Scenario, index: usize) -> String {
 fn violations(text: &str) -> Vec<Value> {
 	fn walk(value: &Value, found: &mut Vec<Value>) {
 		match value {
+			// A refused receipt reaches the model quoted, as JSON text.
+			Value::String(text) => {
+				if let Ok(quoted @ (Value::Object(_) | Value::Array(_))) =
+					serde_json::from_str::<Value>(text)
+				{
+					walk(&quoted, found);
+				}
+			}
 			Value::Object(map) => {
 				if ["rule", "code", "path", "message"]
 					.iter()
@@ -217,15 +226,17 @@ async fn graph_edit(
 	.await
 }
 
-fn participant_id(text: &str) -> Option<&str> {
+fn participant_id(text: &str) -> Option<String> {
 	// A request may quote other Participants' ids; its own comes first.
-	["Your Participant id is ", "Participant ID: "]
+	let text = unquoted(text);
+	[r#"{"participant_id":""#, "Participant ID: "]
 		.into_iter()
 		.filter_map(|marker| text.split_once(marker))
 		.min_by_key(|(before, _)| before.len())
 		.and_then(|(_, tail)| {
 			tail.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-'))
 				.next()
+				.map(str::to_owned)
 		})
 }
 
@@ -266,7 +277,7 @@ fn script_participants_then(
 				"Check each outstanding team result before completing the task.",
 			));
 		}
-		if let Some(queue) = own.and_then(|id| queues.get_mut(id)) {
+		if let Some(queue) = own.and_then(|id| queues.get_mut(&id)) {
 			return Some(queue.pop_front().unwrap_or_else(|| idle.clone()));
 		}
 		Some(default.pop_front().unwrap_or_else(|| idle.clone()))
@@ -836,10 +847,7 @@ async fn team_operations_need_the_goal_then_the_team_and_a_retried_key_replays(
 		.team_call(f, &root, "topology_apply", apply.clone(), "apply-early")
 		.await
 		.unwrap_err();
-	assert!(
-		format!("{early:?}").contains("Agree the Goal with the requester first."),
-		"{early:?}"
-	);
+	assert!(format!("{early:?}").contains("GoalNotAgreed"), "{early:?}");
 	authority
 		.team_call(
 			f,
@@ -862,7 +870,7 @@ async fn team_operations_need_the_goal_then_the_team_and_a_retried_key_replays(
 		.await
 		.unwrap_err();
 	assert!(
-		format!("{none:?}").contains("Create the team before handing work over."),
+		format!("{none:?}").contains("HandoffWithoutTeam"),
 		"{none:?}"
 	);
 	let first = authority
@@ -977,6 +985,54 @@ async fn the_conductor_cannot_replace_the_playbook_the_requester_chose(
 }
 
 // -------------------------------------------------------- approvals and edits
+
+#[rstest::rstest]
+#[tokio::test]
+async fn goal_propose_1_0_0_latest_keeps_the_requesters_pin_after_approval(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let arguments = json!({"goal":"Check the report.","saved_topology":{"id":"report-team","version":"latest"}});
+	let scenario = Scenario::start(
+		&fixture,
+		false,
+		vec![call("goal_propose", arguments.clone())],
+		Start::Requester(document()),
+	)
+	.await;
+	scenario.pin_conductor_tools("0.1.5", Some("1.0.0")).await;
+	require_call_approval(&scenario).await;
+	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
+	let (status, mode) = admin
+		.send(
+			"PUT",
+			&format!("/api/threads/{}/approval-mode", scenario.thread),
+			json!({"mode":"manual"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{mode}");
+	let waiting = scenario
+		.advance_until(|run| common::awaited_tool_call(run).is_some())
+		.await;
+	let (approval, pending) = common::awaited_tool_call(&waiting).unwrap();
+	assert_eq!(pending.name, "goal_propose");
+	assert_eq!(pending.arguments, arguments);
+	assert!(scenario.card().await["conductor"]["goal"]["goal"].is_null());
+	let (status, decided) =
+		common::decide_tool_call(&scenario.app, &scenario.token, approval, "allow_once").await;
+	assert_eq!(status, 200, "{decided}");
+	scenario.advance_until(|run| run.recovery.team_wait).await;
+	let card = scenario.card().await;
+	let books = &card["task_plan"]["playbooks"];
+	assert_eq!(books["use"], "as_written", "{card}");
+	assert_eq!(books["items"][0]["id"], "report-team", "{card}");
+	assert_eq!(books["items"][0]["version"], "1.0.0", "{card}");
+	assert_eq!(
+		card["topology"]["document"]["participants"],
+		document()["participants"]
+	);
+}
 
 /// The requester refuses the approval the Conductor's Goal needs: no Goal is
 /// written and no team is made. Allowing it once writes the Goal.
@@ -1102,8 +1158,9 @@ async fn a_graph_edit_by_another_writer_waits_for_the_requesters_approval(
 	tick_until(&scenario, |card| card["topology"]["revision"] == 1).await;
 }
 
-/// The Conductor may decline a Topology Request: it writes the reason in the
-/// Thread, asks the person, and the team stays as it was (decisions 53, 56).
+/// The Conductor may decline a Topology Request: `request_reply` records the
+/// reason on the request, the person reads it in the Thread, the Conductor
+/// asks them, and the team stays as it was (decisions 53, 56; ADR 0240).
 #[rstest::rstest]
 #[tokio::test]
 async fn the_conductor_can_decline_a_topology_request_and_say_why(
@@ -1111,7 +1168,9 @@ async fn the_conductor_can_decline_a_topology_request_and_say_why(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
+	use aidash_server::authorization::services::execution::testing;
 	let scenario = Scenario::open(&fixture, false, vec![]).await;
+	scenario.runtime.store.set_conductor_requests(true);
 	let (status, posted) = graph_edit(
 		&scenario,
 		&scenario.token,
@@ -1121,18 +1180,109 @@ async fn the_conductor_can_decline_a_topology_request_and_say_why(
 	)
 	.await;
 	assert_eq!(status, 200, "{posted}");
+	let opened = testing::conductor_requests(&scenario.runtime, scenario.thread)
+		.await
+		.unwrap()
+		.expect("the admitted edit opened a Topology Request");
+	let request = opened
+		.ledger
+		.open_requests()
+		.next()
+		.expect("one open request")
+		.id();
+	let reason = "One worker already covers the request.";
+	scenario.respond_with(move |body| {
+		if !run_message_catch_up(body) {
+			return None;
+		}
+		let context = common::captured_context(body);
+		let snapshot = &context["snapshot"];
+		let required = snapshot["run_messages"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.filter(|entry| entry["requires_thread_read"] == true)
+			.map(|entry| &entry["record"]["id"])
+			.chain(
+				snapshot["deferred_run_message_reads"]
+					.as_array()
+					.into_iter()
+					.flatten(),
+			);
+		for id in required {
+			if !context["history"].as_array().unwrap().iter().any(|event| {
+				event["call"]["name"] == "thread_read" && &event["call"]["arguments"]["id"] == id
+			}) {
+				return Some(call("thread_read", json!({"kind":"message","id":id})));
+			}
+		}
+		Some(say(
+			"Check each outstanding request before ending the turn.",
+		))
+	});
 	scenario.responses.lock().unwrap().extend([
 		call(
 			"thread_read",
 			json!({"kind":"message","id":posted["message_id"]}),
 		),
 		call("goal_propose", json!({"goal":"Check the report."})),
+		call(
+			"request_reply",
+			json!({"request_id":request.to_string(),"message":reason}),
+		),
 		ask_user(
 			"I did not build that team: one worker already covers the request. Keep a single worker?",
 		),
 	]);
 	scenario.until(RunPhase::Waiting).await;
 	assert!(requests_mentioning(&scenario, "The person edited the team") >= 1);
+	let decided = testing::conductor_requests(&scenario.runtime, scenario.thread)
+		.await
+		.unwrap()
+		.unwrap()
+		.ledger;
+	let declined = decided.request(request).unwrap();
+	assert_eq!(
+		declined.outcome(),
+		Some(
+			&aidash_domain::conductor_request::RequestResolutionOutcome::Declined {
+				reason: reason.into()
+			}
+		)
+	);
+	assert!(matches!(
+		declined.delivery(),
+		Some(
+			aidash_domain::conductor_request::DeliveryState::TerminalClosure(
+				aidash_domain::conductor_request::TerminalClosure::PersonOrigin { .. }
+			)
+		)
+	));
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let messages: Vec<String> =
+		sqlx::query_scalar("SELECT content FROM messages WHERE thread_id = $1 OR thread_id IN (SELECT id FROM threads WHERE card_thread_id = $1)")
+			.bind(scenario.thread)
+			.fetch_all(&mut *tx)
+			.await
+			.unwrap();
+	tx.commit().await.unwrap();
+	assert!(
+		messages
+			.iter()
+			.any(|text| told(text, "conductor_declined", &request, reason)),
+		"the person reads the reason in the Thread: {messages:?}"
+	);
 	let card = scenario.card().await;
 	assert!(
 		card["topology"].is_null(),
@@ -1212,19 +1362,17 @@ async fn a_changed_document_needs_its_request_and_a_new_why(
 		})
 		.await;
 	assert!(
-		result_of(&scenario, 2).contains(
-			"Name the Topology Request message behind this change or supply a migration with new evidence."
-		),
+		result_of(&scenario, 2).contains("change_without_request_or_evidence"),
 		"{}",
 		result_of(&scenario, 2)
 	);
 	assert!(
-		result_of(&scenario, 3).contains("Write a new why for"),
+		result_of(&scenario, 3).contains("why_not_rewritten"),
 		"{}",
 		result_of(&scenario, 3)
 	);
 	assert!(
-		result_of(&scenario, 4).contains("The Topology Request is unavailable in this Card."),
+		result_of(&scenario, 4).contains("topology_request_unavailable"),
 		"{}",
 		result_of(&scenario, 4)
 	);
@@ -1236,7 +1384,7 @@ async fn a_changed_document_needs_its_request_and_a_new_why(
 /// Every Run input delivered to the Runs of Participant `id`.
 pub(super) async fn member_inputs(scenario: &Scenario, id: &str) -> Vec<String> {
 	let store = &scenario.runtime.store;
-	let marker = format!("Your Participant id is {id}.");
+	let marker = seat_marker(id);
 	let mut inputs = Vec::new();
 	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
 		if run.id == scenario.run {
@@ -1360,23 +1508,46 @@ async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_
 		vec![],
 	);
 	scenario.advance_until(|run| run.recovery.team_wait).await;
-	let driver = scenario.runtime.store.pool.fixture_driver();
 	// Another Card writer holds every Card until the member has asked.
-	let mut holder = driver.begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *holder)
+	let mut holder = scenario
+		.runtime
+		.store
+		.pool
+		.begin(&TEST_FIXTURE)
 		.await
 		.unwrap();
-	let held = sqlx::query(
-		"INSERT INTO card_heads (card_id, tenant) \
-		 SELECT id, tenant FROM threads WHERE id IN \
-		 (SELECT card_thread_id FROM threads WHERE card_thread_id IS NOT NULL) \
-		 ON CONFLICT (card_id) DO UPDATE SET tenant = EXCLUDED.tenant",
+	let source = reinhardt::query::Query::select()
+		.columns(["id", "tenant"])
+		.from("threads")
+		.and_where(
+			reinhardt::query::Expr::col("id").in_subquery(
+				reinhardt::query::Query::select()
+					.column("card_thread_id")
+					.from("threads")
+					.and_where(reinhardt::query::Expr::col("card_thread_id").is_not_null())
+					.to_owned(),
+			),
+		)
+		.to_owned();
+	let held = aidash_server::database::lock_order::execute_insert_for_mode(
+		&mut *holder,
+		aidash_server::database::lock_order::LockResource::CardHeads,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|insert| {
+			insert
+				.columns(["card_id", "tenant"])
+				.from_subquery(source)
+				.on_conflict(
+					reinhardt::query::OnConflict::column("card_id")
+						.update_columns(["tenant"])
+						.to_owned(),
+				);
+		},
 	)
-	.execute(&mut *holder)
 	.await
-	.unwrap()
-	.rows_affected();
+	.unwrap();
 	assert!(held > 0, "the team has a Card");
 	// Only the right to write the Card (ADR 0222). The Card's Thread row
 	// stays free: the Task triggers still lock it until #1847's PR 4, and the
@@ -1384,6 +1555,7 @@ async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_
 	let worker = Harness {
 		federation: scenario.runtime.clone(),
 	};
+	let driver = scenario.runtime.store.pool.fixture_driver();
 	let count = |sql: &'static str| async move {
 		sqlx::query_scalar::<_, i64>(sql)
 			.fetch_one(driver)
@@ -1431,6 +1603,32 @@ async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_
 		.await,
 		1,
 		"the Card Writer ended the member's Run"
+	);
+	let member: Uuid = sqlx::query_scalar(
+		"SELECT (data->>'run_id')::uuid FROM events WHERE data->>'settled_by' = 'card_writer' \
+		 AND kind = 'execution.failed'",
+	)
+	.fetch_one(driver)
+	.await
+	.unwrap();
+	let ended = scenario
+		.runtime
+		.store
+		.run(&TEST_FIXTURE, member)
+		.await
+		.unwrap();
+	assert_eq!(
+		ended
+			.context
+			.events()
+			.filter(|event| matches!(
+				event,
+				aidash_domain::context::ContextEvent::Assistant { text, .. }
+					if text == "I could not check the report."
+			))
+			.count(),
+		1,
+		"the member's last reply is in its history once"
 	);
 	let run = scenario.until(RunPhase::Waiting).await;
 	assert!(!run.recovery.team_wait, "the Conductor is awake and asking");
@@ -1564,13 +1762,14 @@ async fn a_boards_wake_mode_decides_who_hears_a_post(
 			.any(|text| text.contains("Check the totals.")),
 		"the addressee received the work"
 	);
-	let note = "Board note from b: Check the totals.";
+	let note = r#""from":"b""#;
 	for id in hear {
 		assert!(
-			member_inputs(&scenario, id)
-				.await
-				.iter()
-				.any(|text| text.contains(note)),
+			member_inputs(&scenario, id).await.iter().any(|text| {
+				text.contains("Aidash notice [board_note]")
+					&& text.contains(note)
+					&& text.contains("Check the totals.")
+			}),
 			"{id} should hear the post"
 		);
 	}
@@ -1579,7 +1778,7 @@ async fn a_boards_wake_mode_decides_who_hears_a_post(
 			!member_inputs(&scenario, id)
 				.await
 				.iter()
-				.any(|text| text.contains("Board note from")),
+				.any(|text| text.contains("Aidash notice [board_note]")),
 			"{id} should not hear the post"
 		);
 	}
@@ -1588,7 +1787,7 @@ async fn a_boards_wake_mode_decides_who_hears_a_post(
 		!member_inputs(&scenario, "c")
 			.await
 			.iter()
-			.any(|text| text.contains("Board note from b:")),
+			.any(|text| text.contains("Aidash notice [board_note]")),
 	);
 }
 
@@ -1779,9 +1978,8 @@ async fn a_busy_participant_and_its_ask_thread_cannot_be_removed(
 					return false;
 				};
 				result["provenance"]["tool"] == "topology_apply"
-					&& result["content"]["error"]
-						.as_str()
-						.is_some_and(|error| error.contains(refusal))
+					&& aidash_domain::agent_result::is_error(&result["content"])
+					&& result["content"]["error"].to_string().contains(refusal)
 			})
 	});
 	assert!(saw_refusal, "{refusal}");
@@ -2067,20 +2265,24 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 		.await;
 	assert_eq!(status, 201, "{sibling}");
 	let bn = NodeAddress::parse(sibling["address"].as_str().unwrap()).unwrap();
-	aidash_server::authorization::Authorization {
-		pool: a.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&bn.node,
-		&aidash_domain::registry::EntityRef {
-			id: "research".into(),
-			version: "1.0.0".into(),
-		},
-		0,
-		true,
-		"fixture",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: a.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&bn.node,
+			&aidash_domain::registry::EntityRef {
+				id: "research".into(),
+				version: "1.0.0".into(),
+			},
+			0,
+			true,
+			"fixture",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	for (peer, app, node) in [
@@ -2167,7 +2369,7 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == "agent_discover" =>
 			{
-				Some(result)
+				Some(aidash_domain::agent_result::payload(result))
 			}
 			_ => None,
 		})
@@ -2425,7 +2627,27 @@ async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
 		}
 		tick(&worker).await;
 	}
-	assert!(requests_mentioning(&scenario, "send_held") > 0);
+	// The Run reads the refusal as a typed result (#2190).
+	let refusals: Vec<Value> = scenario
+		.requests
+		.lock()
+		.unwrap()
+		.iter()
+		.flat_map(|request| request["messages"].as_array().unwrap().clone())
+		.filter(|message| message["role"] == "tool")
+		.filter_map(|message| serde_json::from_str::<Value>(message["content"].as_str()?).ok())
+		.map(|message| message.get("content").cloned().unwrap_or(message))
+		.filter(|result| result["error"]["code"] == "send_held")
+		.collect();
+	assert!(!refusals.is_empty());
+	for refusal in refusals {
+		assert_eq!(refusal["status"], "rejected", "{refusal}");
+		assert_eq!(refusal["error"]["may_have_run"], false, "{refusal}");
+		assert_eq!(
+			refusal["error"]["message"], "A Send Hold keeps this message until a person lifts it.",
+			"{refusal}"
+		);
+	}
 	assert_eq!(received_count, 3);
 	let conductor = scenario
 		.runtime
@@ -2466,6 +2688,116 @@ async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
 		assert_eq!(body["lifted"], true);
 	}
 	assert!(scenario.card().await["send_holds"].is_null());
+}
+
+/// A note larger than its recipient's input room arrives as a reference, not as a
+/// new Attachment, and the recipient reads it back with `thread_read` (#1342).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	const HEAD: &str = "LONG-REPORT-HEAD";
+	let team = board_team(&["a", "b"], "Review the report.");
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+			ask_user("Standing by."),
+		],
+	)
+	.await;
+	let root = scenario.advance_until(|run| run.recovery.team_wait).await;
+	// Every Participant uses the Card's model, so this is `b`'s room too.
+	let room = scenario.runtime.run_message_limit(&root).await.unwrap();
+	let long = format!("{HEAD} {}", "x".repeat(room));
+	let note = |content: &str| {
+		call(
+			"write_note",
+			json!({"thread":"room","named":["b"],"content":content}),
+		)
+	};
+	let mut from_a = VecDeque::from([note("Start with this."), note(&long)]);
+	scenario.respond_with(move |request| {
+		if request["tools"].as_array().is_none_or(Vec::is_empty)
+			|| request["tools"].to_string().contains("goal_propose")
+		{
+			return None;
+		}
+		if let Some(read) = required_read(request) {
+			return Some(read);
+		}
+		if run_message_catch_up(request) {
+			return Some(say("The long report was read."));
+		}
+		let next = (participant_id(&request["messages"].to_string()).as_deref() == Some("a"))
+			.then(|| from_a.pop_front())
+			.flatten();
+		Some(next.unwrap_or_else(|| ask_user("Standing by.")))
+	});
+
+	let files = || async {
+		sqlx::query_scalar::<_, i64>("SELECT count(*) FROM drive_entries")
+			.fetch_one(scenario.runtime.store.pool.fixture_driver())
+			.await
+			.unwrap()
+	};
+	let files_before = files().await;
+
+	// `b` saw the note only through its own read.
+	let read_back = || {
+		scenario.requests.lock().unwrap().iter().any(|request| {
+			let text = request["messages"].to_string();
+			participant_id(&text).as_deref() == Some("b") && text.contains(HEAD) && {
+				let context = common::captured_context(request);
+				assert!(
+					context["history"]
+						.as_array()
+						.unwrap()
+						.iter()
+						.any(|event| event["call"]["name"] == "thread_read"),
+					"the note was given inline"
+				);
+				true
+			}
+		})
+	};
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	for _ in 0..200 {
+		if read_back() {
+			break;
+		}
+		tick(&worker).await;
+	}
+	assert!(read_back(), "{}", last_tool(&scenario).await);
+
+	let store = &scenario.runtime.store;
+	let mut delivered = Vec::new();
+	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+		delivered.extend(
+			store
+				.run_inputs(&TEST_FIXTURE, run.id)
+				.await
+				.unwrap()
+				.into_iter()
+				.filter(|input| input.content == long),
+		);
+	}
+	assert_eq!(delivered.len(), 1, "delivered once");
+	assert!(delivered[0].reference_only);
+	assert!(delivered[0].message_id.is_some());
+	assert_eq!(
+		files().await,
+		files_before,
+		"no file stands in for the note"
+	);
 }
 
 #[rstest::rstest]
@@ -2607,7 +2939,7 @@ async fn an_unbounded_back_pass_reports_the_ceiling_and_takes_the_break_path(
 		linker(card).is_some()
 			&& scenario.requests.lock().unwrap().iter().any(|request| {
 				let messages = request["messages"].to_string();
-				messages.contains("Your Participant id is c.")
+				unquoted(&messages).contains(&seat_marker("c"))
 					&& messages.contains("Forward after the limit.")
 			})
 	})
@@ -2848,20 +3180,16 @@ async fn guide_break_dispatches_a_queue_item_then_collect_returns_to_the_conduct
 	let delivery = inputs
 		.iter()
 		.find(|text| text.contains("The draft was checked."))
-		.and_then(|text| {
-			text.lines()
-				.find_map(|line| line.strip_prefix("delivery_ref: "))
-		})
+		.and_then(|text| delivery_refs(text).first().map(ToString::to_string))
 		.expect("collector receives the checked draft and its delivery reference");
-	Uuid::parse_str(delivery).unwrap();
 	let requests = scenario.requests.lock().unwrap();
 	for (seat, text) in [
 		("Participant ID: finish", "Check the final draft."),
-		("Your Participant id is collect.", delivery),
+		(seat_marker("collect").as_str(), delivery.as_str()),
 	] {
 		assert!(
 			requests.iter().any(|request| {
-				let messages = request["messages"].to_string();
+				let messages = unquoted(&request["messages"].to_string());
 				messages.contains(seat) && messages.contains(text)
 			}),
 			"{seat} did not receive {text}"
@@ -2917,13 +3245,15 @@ async fn adding_a_pass_without_writer_rights_cannot_publish_to_the_read_only_lin
 		if !request["tools"].to_string().contains("goal_propose") {
 			return None;
 		}
-		let text = request["messages"].to_string();
-		let id = text.split("Topology Request ").find_map(|tail| {
-			tail.split_once(" from a: Send a copy")?
-				.0
-				.parse::<Uuid>()
-				.ok()
-		})?;
+		let text = unquoted(&request["messages"].to_string());
+		let id = text
+			.split("Aidash notice [topology_requested]")
+			.skip(1)
+			.filter(|notice| notice.contains("Send a copy"))
+			.find_map(|notice| {
+				let (_, message) = notice.split_once(r#""message":""#)?;
+				message.get(..36)?.parse::<Uuid>().ok()
+			})?;
 		Some(call(
 			"topology_apply",
 			json!({"document":change.take()?,"revision":1,"request":id}),
@@ -3013,7 +3343,7 @@ async fn source_queue_keeps_the_selected_entry_for_the_next_batch(
 		if request["tools"].to_string().contains("goal_propose") {
 			return None;
 		}
-		match participant_id(&messages) {
+		match participant_id(&messages).as_deref() {
 			Some("b") => Some(say(if messages.contains("Item ID: one") {
 				"First checked."
 			} else {
@@ -3152,7 +3482,7 @@ async fn an_ask_reply_from_a_non_writer_is_relayed_by_the_host(
 	let card = tick_until(&scenario, |_| {
 		scenario.requests.lock().unwrap().iter().any(|request| {
 			let messages = request["messages"].to_string();
-			messages.contains("Your Participant id is lead.") && messages.contains(answer)
+			unquoted(&messages).contains(&seat_marker("lead")) && messages.contains(answer)
 		})
 	})
 	.await;
@@ -3164,6 +3494,23 @@ async fn an_ask_reply_from_a_non_writer_is_relayed_by_the_host(
 	)
 	.await;
 	assert_eq!(status, 200, "{history}");
+	let ask = history["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter_map(|m| m["message"]["content"].as_str())
+		.find(|body| body.ends_with("Check the amount."))
+		.unwrap();
+	let (header, body) = ask.split_once('\n').unwrap();
+	assert!(header.starts_with("[request_id: req-") && header.ends_with(']'));
+	assert_eq!(body, "Check the amount.");
+	let ask_id = header
+		.trim_start_matches("[request_id: ")
+		.trim_end_matches(']');
+	assert!(scenario.requests.lock().unwrap().iter().any(|request| {
+		let messages = unquoted(&request["messages"].to_string());
+		messages.contains(ask_id) && messages.contains(&seat_marker(&sender))
+	}));
 	let replies: Vec<_> = history["messages"]
 		.as_array()
 		.unwrap()
@@ -3341,17 +3688,26 @@ async fn a_queued_reviewer_that_could_not_choose_fails_without_passing(
 	}
 }
 
-#[rstest::rstest]
-#[tokio::test]
-async fn the_breaker_releases_the_sixth_review_without_starting_its_task(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
+const REVIEW_FAILURES: [&str; 5] = [
+	"The first review source is missing.",
+	"The second review source is missing.",
+	"The third review source is missing.",
+	"The fourth review source is missing.",
+	"The fifth review source is missing.",
+];
+const REVIEWERS: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+
+/// Six leads each pass a draft to their own reviewer in the Task Plan Task
+/// `review`. The queue runs one review at a time and the first five could not
+/// be done, so the breaker holds the sixth (#1849). Returns the Scenario, the
+/// Task's Card and each held failure's item ID mapped to its distinct error.
+async fn reviews_in_breaker_hold(
+	fixture: &common::ApplicationFixture,
+) -> (Scenario, String, BTreeMap<String, String>) {
 	// One Pass to several entries now starts one item. Six independent
 	// drafts must each submit their own Pass to exercise the breaker.
 	let leads = ["lead-a", "lead-b", "lead-c", "lead-d", "lead-e", "lead-f"];
-	let reviewers = ["a", "b", "c", "d", "e", "f"];
+	let reviewers = REVIEWERS;
 	let mut links = Vec::new();
 	for (lead, reviewer) in leads.into_iter().zip(reviewers) {
 		for (from, to) in [(lead, reviewer), (reviewer, "collect")] {
@@ -3378,7 +3734,7 @@ async fn the_breaker_releases_the_sixth_review_without_starting_its_task(
 		"topology":team,"dependencies":[]
 	}}]});
 	let scenario = Scenario::open(
-		&fixture,
+		fixture,
 		false,
 		vec![
 			call("goal_propose", json!({"goal":"Review the draft."})),
@@ -3387,8 +3743,7 @@ async fn the_breaker_releases_the_sixth_review_without_starting_its_task(
 		],
 	)
 	.await;
-	let reason = "The review source is missing.";
-	let failures = (0..5).flat_map(|_| {
+	let failures = REVIEW_FAILURES.into_iter().flat_map(|reason| {
 		[
 			call(
 				"task_outcome",
@@ -3417,7 +3772,10 @@ async fn the_breaker_releases_the_sixth_review_without_starting_its_task(
 		failures.collect(),
 	);
 	let root = tick_until(&scenario, |c| c["task_plan"]["cards"]["review"].is_string()).await;
-	let card_id = root["task_plan"]["cards"]["review"].as_str().unwrap();
+	let card_id = root["task_plan"]["cards"]["review"]
+		.as_str()
+		.unwrap()
+		.to_owned();
 	let (status, result) = common::request(
 		&scenario.app,
 		&scenario.token,
@@ -3427,6 +3785,89 @@ async fn the_breaker_releases_the_sixth_review_without_starting_its_task(
 	)
 	.await;
 	assert_eq!(status, 200, "{result}");
+	// Five initial failures hold the queue: the sixth review waits instead of
+	// being cancelled, and the failures keep their Tasks (#1849).
+	let root = tick_until(&scenario, |c| {
+		let progress = &c["task_plan"]["activity"][0]["queue"];
+		progress["failed"] == 5 && progress["left"] == 1 && progress["running"] == 0
+	})
+	.await;
+	// The plan counts the held failures as failed, not as finished work (#1902).
+	assert_eq!(
+		root["task_plan"]["activity"][0]["queue"],
+		json!({"done":5,"completed":0,"failed":5,"cancelled":0,"running":0,"left":1}),
+		"{root}"
+	);
+	let (status, card) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{card_id}/topology"),
+	)
+	.await;
+	assert_eq!(status, 200, "{card}");
+	let queue = &card["work_queues"][0];
+	assert_eq!(queue["circuit_broken"], true, "{queue}");
+	assert_eq!(
+		(&queue["failed"], &queue["pending"], &queue["cancelled"]),
+		(&json!(5), &json!(1), &json!(0)),
+		"{queue}"
+	);
+	let hold = &queue["breaker_hold"];
+	let held_ids: BTreeSet<String> = hold["failed_items"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|id| id.as_str().unwrap().to_owned())
+		.collect();
+	assert_eq!(held_ids.len(), 5, "{hold}");
+	assert_eq!(hold["conductor_resumes_left"], 2, "{hold}");
+	assert_eq!(hold["person_required"], false, "{hold}");
+	let held_errors: BTreeMap<String, String> = queue["items"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|item| item["status"] == "failed")
+		.map(|item| {
+			(
+				item["item_id"].as_str().unwrap().to_owned(),
+				item["error"].as_str().unwrap().to_owned(),
+			)
+		})
+		.collect();
+	assert_eq!(
+		held_errors.keys().cloned().collect::<BTreeSet<_>>(),
+		held_ids,
+		"{queue}"
+	);
+	assert_eq!(
+		held_errors.values().cloned().collect::<BTreeSet<_>>(),
+		REVIEW_FAILURES.into_iter().map(str::to_owned).collect(),
+		"{queue}"
+	);
+	(scenario, card_id, held_errors)
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn the_breaker_holds_the_sixth_review_until_a_person_closes_the_queue(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (scenario, card_id, held_errors) = reviews_in_breaker_hold(&fixture).await;
+	let card_id = card_id.as_str();
+	// A person closes it: the held failures become final and the sixth review
+	// is cancelled without starting its Task.
+	let (status, closed) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"POST",
+		&format!("/api/threads/{card_id}/queues/reviews/close"),
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 200, "{closed}");
+	assert!(closed["breaker_hold"].is_null(), "{closed}");
 	let root = tick_until(&scenario, |c| {
 		c["task_plan"]["activity"][0]["queue"]["done"] == 6
 	})
@@ -3440,28 +3881,41 @@ async fn the_breaker_releases_the_sixth_review_without_starting_its_task(
 	assert_eq!(status, 200, "{card}");
 	let queue = &card["work_queues"][0];
 	assert_eq!(queue["max_concurrency"], 1);
-	assert_eq!(queue["circuit_broken"], true);
+	assert_eq!(
+		queue["circuit_broken"], false,
+		"a closed queue holds nothing"
+	);
 	assert_eq!(queue["total"], 6);
 	assert_eq!(queue["failed"], 5);
 	assert_eq!(queue["cancelled"], 1);
 	assert_eq!(queue["pending"], 0);
 	assert_eq!(queue["running"], 0);
 	let items = queue["items"].as_array().unwrap();
-	let waves: std::collections::BTreeSet<_> = items
+	let waves: BTreeSet<_> = items
 		.iter()
 		.map(|item| item["wave"].as_str().unwrap())
 		.collect();
 	assert_eq!(waves.len(), 6);
+	let mut failed_after = BTreeMap::new();
 	for item in items {
 		if item["status"] == "cancelled" {
 			assert!(item["child_task_id"].is_null(), "{item}");
 		} else {
 			assert_eq!(item["status"], "failed", "{item}");
 			assert!(item["child_task_id"].is_string(), "{item}");
-			assert_eq!(item["error"], reason);
+			failed_after.insert(
+				item["item_id"].as_str().unwrap().to_owned(),
+				item["error"].as_str().unwrap().to_owned(),
+			);
 		}
 	}
-	for reviewer in reviewers {
+	assert_eq!(failed_after, held_errors, "{queue}");
+	assert_eq!(
+		root["task_plan"]["activity"][0]["queue"],
+		json!({"done":6,"completed":0,"failed":5,"cancelled":1,"running":0,"left":0}),
+		"{root}"
+	);
+	for reviewer in REVIEWERS {
 		let thread = card["thread_ids"][format!("{reviewer}-collect")]
 			.as_str()
 			.unwrap();
@@ -3474,11 +3928,940 @@ async fn the_breaker_releases_the_sixth_review_without_starting_its_task(
 		assert_eq!(status, 200, "{history}");
 		assert_eq!(history["messages"], json!([]), "{history}");
 	}
+	// The close made the five failures final and cancelled the sixth review:
+	// each returned its bound work once.
+	let returned = conductor_notices(&scenario, "queue-fail").await;
+	assert_eq!(returned.len(), 5, "{returned:?}");
+	assert!(returned.values().all(|count| *count == 1), "{returned:?}");
+	let stopped = conductor_notices(&scenario, "queue-stop").await;
+	assert_eq!(stopped.len(), 1, "{stopped:?}");
+	let waves = wave_completions(&scenario, card_id).await;
+	assert_eq!(waves.len(), 6, "{waves:?}");
+	assert!(waves.values().all(|count| *count == 1), "{waves:?}");
 	// A settled queue alone cannot finish a Task while a reviewer still holds work.
 	assert_eq!(
 		root["task_plan"]["plan"]["entries"]["review"]["execution"], "finished",
 		"{root}"
 	);
+}
+
+/// The #1818 benchmark's order (#1845): the breaker holds a Task's queue, then
+/// the Conductor's Task Plan stops the Task. Each held failure keeps its own
+/// error and the review that never started reads cancelled with the stop's
+/// reason, so every item says how it ended.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_task_plan_stop_during_a_breaker_hold_ends_each_review_with_its_own_reason(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_server::authorization::services::execution::StepAuthority;
+	let (scenario, card_id, held_errors) = reviews_in_breaker_hold(&fixture).await;
+	// The Conductor heard of each failure once, as it happened.
+	let told = conductor_notices(&scenario, "wq-item-fail").await;
+	assert_eq!(told.len(), 5, "{told:?}");
+	assert!(told.values().all(|count| *count == 1), "{told:?}");
+	let root = scenario
+		.runtime
+		.store
+		.run(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap();
+	let authority = StepAuthority::begin(&scenario.runtime, &root)
+		.await
+		.unwrap();
+	let reason = "The reviews are saved outside the Fold Scope.";
+	let stop = json!({"revision":1,"operations":[
+		{"operation":"stop","id":"review","reason":reason}
+	]});
+	let stopped = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_apply",
+			json!({"document":stop.to_string()}),
+			"stop-review",
+		)
+		.await
+		.unwrap();
+	assert_eq!(stopped["revision"], 2, "{stopped}");
+	drop(authority);
+	// The entry reads stopped only once no Run of the Task is left (#1408).
+	let root = tick_until(&scenario, |c| {
+		c["task_plan"]["plan"]["entries"]["review"]["execution"] == "stopped"
+	})
+	.await;
+	assert_eq!(
+		root["task_plan"]["activity"][0]["queue"],
+		json!({"done":6,"completed":0,"failed":5,"cancelled":1,"running":0,"left":0}),
+		"{root}"
+	);
+	let (status, card) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{card_id}/topology"),
+	)
+	.await;
+	assert_eq!(status, 200, "{card}");
+	let queue = &card["work_queues"][0];
+	assert_eq!(
+		(
+			&queue["failed"],
+			&queue["cancelled"],
+			&queue["pending"],
+			&queue["running"]
+		),
+		(&json!(5), &json!(1), &json!(0), &json!(0)),
+		"{queue}"
+	);
+	let mut failed_after = BTreeMap::new();
+	let mut cancelled_after = Vec::new();
+	for item in queue["items"].as_array().unwrap() {
+		let item_id = item["item_id"].as_str().unwrap().to_owned();
+		let error = item["error"].as_str().unwrap().to_owned();
+		match item["status"].as_str() {
+			Some("failed") => {
+				failed_after.insert(item_id, error);
+			}
+			Some("cancelled") => {
+				cancelled_after.push((item_id, error));
+			}
+			other => panic!("an item ended {other:?}: {item}"),
+		}
+	}
+	assert_eq!(failed_after, held_errors, "{queue}");
+	assert_eq!(cancelled_after.len(), 1, "{queue}");
+	assert!(!held_errors.contains_key(&cancelled_after[0].0), "{queue}");
+	assert_eq!(cancelled_after[0].1, reason, "{queue}");
+}
+
+/// A Task Plan whose leads each pass a draft to their own reviewer in the
+/// `reviews` Work Queue. Each reviewer passes its review to `collect`.
+fn review_plan(leads: &[&str], reviewers: &[&str]) -> Value {
+	let mut links = Vec::new();
+	for (lead, reviewer) in leads.iter().zip(reviewers) {
+		for (from, to) in [(*lead, *reviewer), (*reviewer, "collect")] {
+			links.push(thread(
+				&format!("{from}-{to}"),
+				&[from, to],
+				json!([]),
+				json!([[from, to]]),
+			));
+		}
+	}
+	let mut team = doc(
+		&[leads, reviewers, &["collect"][..]].concat(),
+		json!(links),
+		leads,
+		&["collect"],
+	);
+	team["load_balancing"] = json!([{
+		"queue":"reviews","members":reviewers,"why":"Review the draft independently.",
+		"completion_criteria":"Check the draft against the source."
+	}]);
+	json!({"revision":0,"operations":[{"operation":"append","task":{
+		"id":"review","deliverable":"Review the draft.","completion_criteria":"Check all sources.",
+		"topology":team,"dependencies":[]
+	}}]})
+}
+
+const REVIEW_SOURCE_MISSING: &str = "The review source is missing.";
+
+fn failed_review() -> [Value; 2] {
+	[
+		call(
+			"task_outcome",
+			json!({"outcome":"could_not","reason":REVIEW_SOURCE_MISSING}),
+		),
+		say("I could not review the draft."),
+	]
+}
+
+fn passed_review() -> [Value; 2] {
+	[
+		call("pass", json!({"content":"Reviewed against the source."})),
+		say("The review is done."),
+	]
+}
+
+/// Open the review team: each lead passes one draft, the collector asks the
+/// person once, the Goal Judge accepts every review and the reviewers take
+/// `reviews` in order. Returns the Card, limited to one review at a time.
+async fn open_reviews(
+	fixture: &common::ApplicationFixture,
+	leads: &[&str],
+	reviewers: &[&str],
+	reviews: Vec<Value>,
+) -> (Scenario, String) {
+	let plan = review_plan(leads, reviewers);
+	let scenario = Scenario::open(
+		fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the draft."})),
+			call("task_plan_apply", json!({"document":plan.to_string()})),
+			ask_user("Can you provide the missing source?"),
+		],
+	)
+	.await;
+	let mut reviews = VecDeque::from(reviews);
+	let mut drafts: HashMap<String, VecDeque<Value>> = leads
+		.iter()
+		.map(|lead| {
+			(
+				(*lead).to_owned(),
+				VecDeque::from([call(
+					"pass",
+					json!({"content": format!("Draft from {lead}.")}),
+				)]),
+			)
+		})
+		.collect();
+	let mut collect = VecDeque::from([ask_user("Can you supply the reviews?")]);
+	let verdict = say(r#"{"verdict":"met","reason":"The review was checked."}"#);
+	let idle = say("Nothing more to do.");
+	scenario.respond_with(move |request| {
+		let messages = request["messages"].to_string();
+		if messages.contains("You judge whether a task") {
+			return Some(verdict.clone());
+		}
+		if request["tools"].as_array().is_none_or(Vec::is_empty)
+			|| request["tools"].to_string().contains("goal_propose")
+		{
+			return None;
+		}
+		if let Some(reply) = required_read(request).or_else(|| {
+			catch_up_reply(
+				request,
+				"Check each outstanding team result before completing the task.",
+			)
+		}) {
+			return Some(reply);
+		}
+		let next = match participant_id(&messages).as_deref() {
+			Some("collect") => collect.pop_front(),
+			Some(lead) if lead.starts_with("lead-") => {
+				drafts.get_mut(lead).and_then(VecDeque::pop_front)
+			}
+			_ => reviews.pop_front(),
+		};
+		Some(next.unwrap_or_else(|| idle.clone()))
+	});
+	let root = tick_until(&scenario, |c| c["task_plan"]["cards"]["review"].is_string()).await;
+	let card_id = root["task_plan"]["cards"]["review"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	let (status, result) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"PUT",
+		&format!("/api/threads/{card_id}/queues/reviews/limit"),
+		json!({"expected_revision":0,"max_concurrency":1,"why_limit":"Share one source reader."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	(scenario, card_id)
+}
+
+/// The idempotency keys of every Run input of the test, any Run.
+async fn all_input_keys(scenario: &Scenario) -> Vec<String> {
+	let store = &scenario.runtime.store;
+	let mut keys = Vec::new();
+	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+		keys.extend(
+			store
+				.run_inputs(&TEST_FIXTURE, run.id)
+				.await
+				.unwrap()
+				.into_iter()
+				.map(|input| input.idempotency_key),
+		);
+	}
+	keys
+}
+
+/// The items whose results `queue` delivered to its exit recipients, any Run.
+async fn queue_deliveries(scenario: &Scenario, queue: &str) -> BTreeSet<String> {
+	let prefix = format!("team-notice:queue:{queue}:");
+	all_input_keys(scenario)
+		.await
+		.into_iter()
+		.filter_map(|key| {
+			key.strip_prefix(&prefix)
+				.and_then(|rest| rest.split(':').next())
+				.map(str::to_owned)
+		})
+		.collect()
+}
+
+/// Conductor notices of `event` per Work Queue item of `reviews`.
+async fn conductor_notices(scenario: &Scenario, event: &str) -> BTreeMap<String, usize> {
+	let prefix = format!("team-notice:{event}:");
+	let mut seen = BTreeMap::new();
+	for input in scenario
+		.runtime
+		.store
+		.run_inputs(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap()
+	{
+		if let Some(item) = input
+			.idempotency_key
+			.strip_prefix(&prefix)
+			.and_then(|rest| rest.split(":reviews:").nth(1))
+			.and_then(|rest| rest.split(':').next())
+		{
+			*seen.entry(item.to_owned()).or_default() += 1;
+		}
+	}
+	seen
+}
+
+/// How often each wave of the Card announced its completion.
+async fn wave_completions(scenario: &Scenario, card: &str) -> BTreeMap<String, i64> {
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let rows: Vec<(String, i64)> = sqlx::query_as(
+		"SELECT data->>'wave', count(*) FROM events WHERE kind = 'work_queue.wave_completed' AND thread_id = $1::uuid GROUP BY 1",
+	)
+	.bind(card)
+	.fetch_all(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	rows.into_iter().collect()
+}
+
+async fn review_queue(scenario: &Scenario, card: &str) -> Value {
+	let (status, topology) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{card}/topology"),
+	)
+	.await;
+	assert_eq!(status, 200, "{topology}");
+	topology
+}
+
+fn items_with(queue: &Value, status: &str) -> Vec<String> {
+	queue["items"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|item| item["status"] == status)
+		.map(|item| item["item_id"].as_str().unwrap().to_owned())
+		.collect()
+}
+
+/// While nothing has succeeded, a pass-fed item's failure may still join a
+/// Breaker Hold and be retried, so neither its asker nor the exit recipients
+/// hear of it (#1849). A person resumes the hold, every review succeeds, and
+/// each one reaches the collector exactly once.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_resumed_breaker_hold_delivers_each_review_once(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let leads = ["lead-a", "lead-b", "lead-c", "lead-d", "lead-e", "lead-f"];
+	let reviewers = ["a", "b", "c", "d", "e", "f"];
+	let reviews = (0..5)
+		.flat_map(|_| failed_review())
+		.chain((0..6).flat_map(|_| passed_review()))
+		.collect();
+	let (scenario, card_id) = open_reviews(&fixture, &leads, &reviewers, reviews).await;
+	tick_until(&scenario, |c| {
+		let progress = &c["task_plan"]["activity"][0]["queue"];
+		progress["done"] == 5 && progress["left"] == 1 && progress["running"] == 0
+	})
+	.await;
+	let (status, resumed) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"POST",
+		&format!("/api/threads/{card_id}/queues/reviews/resume"),
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 200, "{resumed}");
+	assert!(resumed["breaker_hold"].is_null(), "{resumed}");
+	assert_eq!(resumed["pending"], 6, "{resumed}");
+	// The server's evaluation loop starts the resumed items.
+	aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
+		&scenario.runtime,
+		Utc::now(),
+	)
+	.await
+	.unwrap();
+	tick_until(&scenario, |c| {
+		c["task_plan"]["activity"][0]["queue"]["done"] == 6
+	})
+	.await;
+	let card = review_queue(&scenario, &card_id).await;
+	let queue = &card["work_queues"][0];
+	assert_eq!(
+		(&queue["completed"], &queue["failed"]),
+		(&json!(6), &json!(0)),
+		"{queue}"
+	);
+	// No failure became final, so no asker got a failed manifest and no exit
+	// recipient heard of a missing result.
+	let keys = all_input_keys(&scenario).await;
+	for event in [":queue-fail:", ":missing:", "wq-missing-result:"] {
+		assert!(
+			!keys.iter().any(|key| key.contains(event)),
+			"{event}: {keys:?}"
+		);
+	}
+	// The Conductor heard of each failed attempt as it happened.
+	let failures = conductor_notices(&scenario, "wq-item-fail").await;
+	assert_eq!(failures.values().sum::<usize>(), 5, "{failures:?}");
+	let waves = wave_completions(&scenario, &card_id).await;
+	assert_eq!(waves.len(), 6, "{waves:?}");
+	assert!(waves.values().all(|count| *count == 1), "{waves:?}");
+	// Every review reached the collector, the retried ones included. A retry
+	// reuses its item's delivery key, so the checks above catch a second one.
+	let delivered = queue_deliveries(&scenario, "reviews").await;
+	assert_eq!(delivered.len(), 6, "{delivered:?}");
+}
+
+/// An initial failure that no hold retries still settles, exactly once: when
+/// a later review succeeds, or when the queue runs dry (#1849).
+#[rstest::rstest]
+#[case::a_later_review_succeeds(true)]
+#[case::the_queue_runs_dry(false)]
+#[tokio::test]
+async fn an_initial_review_failure_settles_once_it_is_final(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+	#[case] later_success: bool,
+) {
+	let leads = ["lead-a", "lead-b", "lead-c"];
+	let reviewers = ["a", "b", "c"];
+	let later = if later_success {
+		passed_review()
+	} else {
+		failed_review()
+	};
+	let reviews = failed_review()
+		.into_iter()
+		.chain(later.clone())
+		.chain(later)
+		.collect();
+	let (scenario, card_id) = open_reviews(&fixture, &leads, &reviewers, reviews).await;
+	tick_until(&scenario, |c| {
+		c["task_plan"]["activity"][0]["queue"]["done"] == 3
+	})
+	.await;
+	let card = review_queue(&scenario, &card_id).await;
+	let queue = &card["work_queues"][0];
+	let failed = items_with(queue, "failed");
+	assert_eq!(failed.len(), if later_success { 1 } else { 3 }, "{queue}");
+	assert_eq!(queue["circuit_broken"], false, "{queue}");
+	// Each final failure returned its bound work once and told the
+	// Conductor once. A completed review returned nothing as failed.
+	let returned = conductor_notices(&scenario, "queue-fail").await;
+	let told = conductor_notices(&scenario, "wq-item-fail").await;
+	for item in &failed {
+		assert_eq!(returned.get(item), Some(&1), "{item}: {returned:?}");
+		assert_eq!(told.get(item), Some(&1), "{item}: {told:?}");
+	}
+	assert_eq!(returned.len(), failed.len(), "{returned:?}");
+	let waves = wave_completions(&scenario, &card_id).await;
+	assert_eq!(waves.len(), 3, "{waves:?}");
+	assert!(waves.values().all(|count| *count == 1), "{waves:?}");
+}
+
+/// The Run of the team seat `id`, once it has one.
+async fn seat_run(scenario: &Scenario, id: &str) -> Option<Uuid> {
+	let store = &scenario.runtime.store;
+	let marker = seat_marker(id);
+	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+		if run.id == scenario.run {
+			continue;
+		}
+		let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+		if task.title == id || task.description.contains(&marker) {
+			return Some(run.id);
+		}
+	}
+	None
+}
+
+/// Hold the row of `run_id` in `task_executions`, as a concurrent Writer step would.
+async fn hold_run_row(
+	scenario: &Scenario,
+	run_id: Uuid,
+) -> aidash_server::database::native::Transaction {
+	use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
+	let mut holder = scenario
+		.runtime
+		.store
+		.pool
+		.begin(&TEST_FIXTURE)
+		.await
+		.unwrap();
+	let held: Uuid = aidash_server::database::lock_order::scalar_one(
+		&mut *holder,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run_id)],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run_id)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(held, run_id);
+	holder
+}
+
+/// Queue item IDs delivered to the Conductor Run on `card_id` for `queue`.
+async fn conductor_queue_deliveries(
+	scenario: &Scenario,
+	card_id: &str,
+	queue: &str,
+) -> BTreeSet<String> {
+	let prefix = format!("team-notice:queue:{card_id}:{queue}:");
+	scenario
+		.runtime
+		.store
+		.run_inputs(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap()
+		.into_iter()
+		.filter_map(|input| {
+			input
+				.idempotency_key
+				.strip_prefix(&prefix)
+				.and_then(|rest| rest.split(':').next())
+				.map(str::to_owned)
+		})
+		.collect()
+}
+
+/// Reviews complete while another transaction holds the collector's Run row,
+/// the recipient of their results. A busy recipient refuses at once instead
+/// of holding a worker step (ADR 0215, #1914), and nothing is lost or failed
+/// meanwhile. Once the row is free, each review reaches the collector once,
+/// with its result (#1906).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_review_reaches_its_busy_recipient_once_the_row_is_free(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use std::time::Duration;
+	let leads = ["lead-a", "lead-b"];
+	let reviewers = ["a", "b"];
+	let reviews = (0..2).flat_map(|_| passed_review()).collect();
+	let (scenario, card_id) = open_reviews(&fixture, &leads, &reviewers, reviews).await;
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let mut collector = None;
+	for _ in 0..50 {
+		collector = seat_run(&scenario, "collect").await;
+		if collector.is_some() {
+			break;
+		}
+		tick(&worker).await;
+	}
+	let collector = collector.expect("the collector has a Run");
+	assert!(
+		queue_deliveries(&scenario, "reviews").await.is_empty(),
+		"a review reached the collector before its Run row was held"
+	);
+
+	// A second connection holds the recipient's Run row, as a concurrent
+	// Writer step would.
+	let holder = hold_run_row(&scenario, collector).await;
+	// Every wait on the held row must be a refusal, never a block: a step
+	// that waits would hold this test's worker until the row is free.
+	let mut escaped = Vec::new();
+	let mut blocked = false;
+	for _ in 0..80 {
+		match tokio::time::timeout(Duration::from_secs(20), worker.worker_once()).await {
+			Err(_) => {
+				blocked = true;
+				break;
+			}
+			Ok(Ok(true)) => {}
+			Ok(Ok(false)) => tokio::time::sleep(Duration::from_millis(200)).await,
+			Ok(Err(error)) => escaped.push(error.to_string()),
+		}
+		let queue = &review_queue(&scenario, &card_id).await["work_queues"][0];
+		if queue["completed"] == 2 {
+			break;
+		}
+	}
+	let while_held = review_queue(&scenario, &card_id).await["work_queues"][0].clone();
+	let reached = queue_deliveries(&scenario, "reviews").await;
+	holder.rollback().await.unwrap();
+	assert!(
+		!blocked,
+		"a worker step waited on the held row: {while_held}"
+	);
+	assert!(
+		escaped.is_empty(),
+		"a refusal escaped a worker step: {escaped:?}"
+	);
+	assert!(
+		reached.is_empty(),
+		"delivered through a held row: {reached:?}"
+	);
+	assert_eq!(
+		(&while_held["failed"], &while_held["cancelled"]),
+		(&json!(0), &json!(0)),
+		"a busy recipient lost a review: {while_held}"
+	);
+
+	// The outbox retries the held notices once the row is free.
+	let mut delivered = BTreeSet::new();
+	for _ in 0..100 {
+		delivered = queue_deliveries(&scenario, "reviews").await;
+		if delivered.len() == 2 {
+			break;
+		}
+		aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
+			&scenario.runtime,
+			Utc::now(),
+		)
+		.await
+		.unwrap();
+		tick(&worker).await;
+	}
+	let card = review_queue(&scenario, &card_id).await;
+	let queue = &card["work_queues"][0];
+	assert_eq!(
+		(&queue["completed"], &queue["failed"], &queue["cancelled"]),
+		(&json!(2), &json!(0), &json!(0)),
+		"{queue}"
+	);
+	let items: BTreeSet<String> = items_with(queue, "completed").into_iter().collect();
+	assert_eq!(delivered, items, "{queue}");
+	let keys = all_input_keys(&scenario).await;
+	for item in &items {
+		let prefix = format!("team-notice:queue:reviews:{item}:");
+		assert_eq!(
+			keys.iter().filter(|key| key.starts_with(&prefix)).count(),
+			1,
+			"{item}: {keys:?}"
+		);
+	}
+	let reviewed = member_inputs(&scenario, "collect")
+		.await
+		.iter()
+		.filter(|input| input.contains("Reviewed against the source."))
+		.count();
+	assert_eq!(reviewed, 2, "each review reaches the collector once");
+	let waves = wave_completions(&scenario, &card_id).await;
+	assert_eq!(waves.len(), 2, "{waves:?}");
+	assert!(waves.values().all(|count| *count == 1), "{waves:?}");
+}
+
+/// Queue exit notices targeting the Conductor itself must refuse immediately
+/// while the Conductor's Run row is held (ADR 0215, #1914), stay durably
+/// pending without marking items failed, and deliver once through the normal
+/// evaluation/worker retry path after release.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_conductor_notice_reaches_a_busy_conductor_once_the_row_is_free(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use std::time::Duration;
+	let leads = ["lead-a", "lead-b"];
+	let reviewers = ["a", "b"];
+	let links: Vec<Value> = leads
+		.iter()
+		.zip(reviewers)
+		.map(|(lead, reviewer)| {
+			thread(
+				&format!("{lead}-{reviewer}"),
+				&[lead, reviewer],
+				json!([]),
+				json!([[lead, reviewer]]),
+			)
+		})
+		.collect();
+	let mut team = doc(
+		&[leads.as_slice(), reviewers.as_slice()].concat(),
+		json!(links),
+		&leads,
+		&reviewers,
+	);
+	team["load_balancing"] = json!([{
+		"queue":"reviews","members":reviewers,"why":"Review the draft independently.",
+		"completion_criteria":"Check the draft against the source."
+	}]);
+	let plan = json!({"revision":0,"operations":[{"operation":"append","task":{
+		"id":"review","deliverable":"Review the draft.","completion_criteria":"Check all sources.",
+		"topology":team,"dependencies":[]
+	}}]});
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the draft."})),
+			call("task_plan_apply", json!({"document":plan.to_string()})),
+			ask_user("Can you provide the missing source?"),
+		],
+	)
+	.await;
+	let mut reviews: VecDeque<Value> = (0..2)
+		.flat_map(|_| {
+			[
+				call(
+					"work_return",
+					json!({"content":"Reviewed against the source."}),
+				),
+				say("The review is done."),
+			]
+		})
+		.collect();
+	let mut drafts: HashMap<String, VecDeque<Value>> = leads
+		.iter()
+		.map(|lead| {
+			(
+				(*lead).to_owned(),
+				VecDeque::from([call(
+					"pass",
+					json!({"content": format!("Draft from {lead}.")}),
+				)]),
+			)
+		})
+		.collect();
+	let verdict = say(r#"{"verdict":"met","reason":"The review was checked."}"#);
+	let idle = say("Nothing more to do.");
+	scenario.respond_with(move |request| {
+		let messages = request["messages"].to_string();
+		if messages.contains("You judge whether a task") {
+			return Some(verdict.clone());
+		}
+		if request["tools"].as_array().is_none_or(Vec::is_empty)
+			|| request["tools"].to_string().contains("goal_propose")
+		{
+			return None;
+		}
+		if let Some(reply) = required_read(request).or_else(|| {
+			catch_up_reply(
+				request,
+				"Check each outstanding team result before completing the task.",
+			)
+		}) {
+			return Some(reply);
+		}
+		let next = match participant_id(&messages).as_deref() {
+			Some(lead) if lead.starts_with("lead-") => {
+				drafts.get_mut(lead).and_then(VecDeque::pop_front)
+			}
+			_ => reviews.pop_front(),
+		};
+		Some(next.unwrap_or_else(|| idle.clone()))
+	});
+	let root = tick_until(&scenario, |c| c["task_plan"]["cards"]["review"].is_string()).await;
+	let card_id = root["task_plan"]["cards"]["review"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	let (status, result) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"PUT",
+		&format!("/api/threads/{card_id}/queues/reviews/limit"),
+		json!({"expected_revision":0,"max_concurrency":2,"why_limit":"Run both reviews concurrently."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	assert!(
+		conductor_queue_deliveries(&scenario, &card_id, "reviews")
+			.await
+			.is_empty(),
+		"a review reached the Conductor before its Run row was held"
+	);
+
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let holder = hold_run_row(&scenario, scenario.run).await;
+	let mut escaped = Vec::new();
+	let mut blocked = false;
+	for _ in 0..80 {
+		match tokio::time::timeout(Duration::from_secs(20), worker.worker_once()).await {
+			Err(_) => {
+				blocked = true;
+				break;
+			}
+			Ok(Ok(true)) => {}
+			Ok(Ok(false)) => {
+				let reviewed_both = {
+					let requests = scenario.requests.lock().unwrap();
+					let messages: Vec<String> = requests
+						.iter()
+						.map(|request| request["messages"].to_string())
+						.collect();
+					messages.iter().any(|m| m.contains("Draft from lead-a."))
+						&& messages.iter().any(|m| m.contains("Draft from lead-b."))
+				};
+				if reviewed_both {
+					break;
+				}
+				tokio::time::sleep(Duration::from_millis(200)).await;
+			}
+			Ok(Err(error)) => escaped.push(error.to_string()),
+		}
+	}
+	assert!(!blocked, "a worker step waited on the held Conductor row");
+	assert!(
+		escaped.is_empty(),
+		"a refusal escaped a worker step: {escaped:?}"
+	);
+	let before_settle = review_queue(&scenario, &card_id).await["work_queues"][0].clone();
+	assert_eq!(
+		before_settle["total"], 2,
+		"both items must be enqueued while Conductor row is held: {before_settle}"
+	);
+	assert!(
+		before_settle["items"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|item| item["child_task_id"].is_string()),
+		"both distinct items must have started while Conductor row is held: {before_settle}"
+	);
+	{
+		let requests = scenario.requests.lock().unwrap();
+		let messages: Vec<String> = requests
+			.iter()
+			.map(|request| request["messages"].to_string())
+			.collect();
+		assert!(
+			messages.iter().any(|m| m.contains("Draft from lead-a."))
+				&& messages.iter().any(|m| m.contains("Draft from lead-b.")),
+			"both reviewers must have run before releasing the Conductor lock"
+		);
+	}
+
+	// Induce and assert the exact busy-Conductor 55P03 refusal while the Run
+	// row is still locked, then verify the ordinary evaluation pass swallows
+	// that transient refusal without blocking or losing either item (ADR 0215).
+	let card_uuid = Uuid::parse_str(&card_id).unwrap();
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let contention = tokio::time::timeout(
+		Duration::from_secs(10),
+		Box::pin(
+			aidash_server::authorization::services::execution::testing::work_queue_settle_ready_items(
+				&scenario.runtime,
+				&scope,
+				card_uuid,
+				true,
+			),
+		),
+	)
+	.await
+	.expect("settlement waited on the held Conductor row")
+	.expect_err("settlement must refuse with 55P03 while Conductor row is held");
+	assert!(
+		contention.has_database_code("55P03"),
+		"expected 55P03 lock_not_available on busy Conductor Run, got: {contention:?}"
+	);
+	tokio::time::timeout(
+		Duration::from_secs(10),
+		aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
+			&scenario.runtime,
+			Utc::now(),
+		),
+	)
+	.await
+	.expect("evaluation pass waited on the held Conductor row")
+	.unwrap();
+
+	let while_held = review_queue(&scenario, &card_id).await["work_queues"][0].clone();
+	let reached = conductor_queue_deliveries(&scenario, &card_id, "reviews").await;
+	holder.rollback().await.unwrap();
+	assert!(
+		reached.is_empty(),
+		"delivered to Conductor through a held row: {reached:?}"
+	);
+	assert_eq!(
+		(
+			&while_held["completed"],
+			&while_held["failed"],
+			&while_held["cancelled"],
+		),
+		(&json!(0), &json!(0), &json!(0)),
+		"a busy Conductor lost or prematurely settled a review: {while_held}"
+	);
+
+	// The ordinary owner retry delivers each held Conductor notice once.
+	let mut delivered = BTreeSet::new();
+	for _ in 0..100 {
+		delivered = conductor_queue_deliveries(&scenario, &card_id, "reviews").await;
+		if delivered.len() == 2 {
+			break;
+		}
+		aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
+			&scenario.runtime,
+			Utc::now(),
+		)
+		.await
+		.unwrap();
+		tick(&worker).await;
+	}
+	let card = review_queue(&scenario, &card_id).await;
+	let queue = &card["work_queues"][0];
+	assert_eq!(
+		(&queue["completed"], &queue["failed"], &queue["cancelled"]),
+		(&json!(2), &json!(0), &json!(0)),
+		"{queue}"
+	);
+	let items: BTreeSet<String> = items_with(queue, "completed").into_iter().collect();
+	assert_eq!(delivered, items, "{queue}");
+	let conductor_inputs = scenario
+		.runtime
+		.store
+		.run_inputs(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap();
+	for item in &items {
+		let prefix = format!("team-notice:queue:{card_id}:reviews:{item}:");
+		assert_eq!(
+			conductor_inputs
+				.iter()
+				.filter(|input| input.idempotency_key.starts_with(&prefix))
+				.count(),
+			1,
+			"{item}: {conductor_inputs:?}"
+		);
+	}
+	let reviewed = conductor_inputs
+		.iter()
+		.filter(|input| input.content.contains("Reviewed against the source."))
+		.count();
+	assert_eq!(reviewed, 2, "each review reaches the Conductor once");
+	let waves = wave_completions(&scenario, &card_id).await;
+	assert_eq!(waves.len(), 2, "{waves:?}");
+	assert!(waves.values().all(|count| *count == 1), "{waves:?}");
 }
 
 #[rstest::rstest]
@@ -3540,7 +4923,7 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 		if request["tools"].to_string().contains("goal_propose") {
 			return None;
 		}
-		match participant_id(&messages) {
+		match participant_id(&messages).as_deref() {
 			Some("draft") => drafts.pop_front(),
 			Some("collect") => Some(call("work_return", json!({"content":"Collected."}))),
 			_ => children.pop_front(),
@@ -3549,7 +4932,8 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 	let card = tick_until(&scenario, |_| {
 		scenario.requests.lock().unwrap().iter().any(|request| {
 			let messages = request["messages"].to_string();
-			participant_id(&messages) == Some("collect") && messages.contains("Final checks done.")
+			participant_id(&messages).as_deref() == Some("collect")
+				&& messages.contains("Final checks done.")
 		})
 	})
 	.await;
@@ -3562,7 +4946,7 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 	);
 	let saw = |seat: &str, body: &str| {
 		scenario.requests.lock().unwrap().iter().any(|request| {
-			let messages = request["messages"].to_string();
+			let messages = unquoted(&request["messages"].to_string());
 			messages.contains(seat) && messages.contains(body)
 		})
 	};
@@ -3570,15 +4954,9 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 		"Participant ID: review",
 		"This participant closes a loop."
 	));
-	assert!(saw(
-		"Participant ID: review",
-		"Before completing this queue item"
-	));
+	assert!(saw("Participant ID: review", "no pass has chosen it"));
 	assert!(saw("Participant ID: finish", "Finish the review."));
-	assert_eq!(
-		saw("Your Participant id is draft.", "Revise the draft."),
-		again
-	);
+	assert_eq!(saw(&seat_marker("draft"), "Revise the draft."), again);
 	assert_eq!(saw("Participant ID: review", "rounds are used up"), again);
 	let link = card["thread_ids"]["draft-review"].as_str().unwrap();
 	let (status, history) = common::get(
@@ -3622,4 +5000,1021 @@ async fn set_round_ceiling(scenario: &Scenario) {
 		)
 		.await;
 	assert_eq!(status, 200, "{settings}");
+}
+
+/// Five items over the initial window of four, so the last one always starts in
+/// a later transaction than the plan that brought it.
+const DEFERRED: usize = 5;
+/// Only the confirmed result carries this text. The plan names its Message, and
+/// every later word about `volume-7` proves that a worker read it.
+const MANIFEST: &str = "Manifest ready: volume-7 has pages 12 and 13.";
+
+fn ocr_items(count: usize) -> Value {
+	(1..=count)
+		.map(
+			|n| json!({"item_id": format!("item-{n}"), "instruction": format!("Process item {n}.")}),
+		)
+		.collect()
+}
+
+fn ocrsource_topology(mixed: bool, scribe_agent: &str, items: usize) -> Value {
+	let mut document = json!({
+		"participants": [
+			{"id": "scribe", "agent": scribe_agent, "why": "Queued entry"},
+			{"id": "reader", "agent": "research@1.0.0", "why": "Queued worker"},
+			{"id": "collector", "agent": "research@1.0.0", "why": "Exit collector"}
+		],
+		"threads": [
+			{"id": "ocr", "participants": ["scribe", "reader"], "writers": ["scribe", "reader"], "ask": [], "pass": [["scribe", "reader"]], "why": "Inside queue"},
+			{"id": "out", "participants": ["reader", "collector"], "writers": ["reader", "collector"], "ask": [], "pass": [["reader", "collector"]], "why": "Exit queue"},
+			{"id": "in", "participants": ["collector", "scribe"], "writers": ["collector", "scribe"], "ask": [], "pass": [["collector", "scribe"]], "back": [{"pair": ["collector", "scribe"], "rounds": 1}], "why": "Loop back"}
+		],
+		"load_balancing": [{
+			"queue": "fulltext",
+			"members": ["scribe", "reader"],
+			"source": {"items": ocr_items(items)},
+			"completion_criteria": "Transcribe the item.",
+			"why": "Bulk OCR"
+		}],
+		"entry_points": ["scribe"],
+		"exit_points": ["collector"],
+		"why_entry_exit": "Sole queued entry point"
+	});
+	if mixed {
+		document["participants"].as_array_mut().unwrap().insert(
+			0,
+			json!({"id": "feeder", "agent": "research@1.0.0", "why": "Persistent entry"}),
+		);
+		document["threads"][2] = json!({"id": "feed", "participants": ["feeder", "scribe"], "writers": ["feeder", "scribe"], "ask": [], "pass": [["feeder", "scribe"]], "why": "Feed queue"});
+		document["entry_points"] = json!(["feeder", "scribe"]);
+		document["why_entry_exit"] = json!("Mixed persistent and queued entry points");
+	}
+	document
+}
+
+/// The Task that depends on the confirmed manifest.
+fn ocrsource(topology: &Value, manifest: Uuid) -> Value {
+	json!({
+		"id": "ocrsource",
+		"deliverable": "OCR output",
+		"completion_criteria": "Process every item.",
+		"topology": topology,
+		"dependencies": [{
+			"producer": "threadlist",
+			"result": "manifest",
+			"version": manifest,
+			"confirmed_by": "conductor"
+		}]
+	})
+}
+
+fn plan_change(revision: &Value, operation: &str, task: Value) -> Value {
+	let change =
+		json!({"revision": revision, "operations": [{"operation": operation, "task": task}]});
+	json!({"document": change.to_string()})
+}
+
+/// Script the Conductor to add the dependent Task and then wait for a person.
+fn append_ocrsource(scenario: &Scenario, topology: &Value, manifest: Uuid) {
+	scenario.responses.lock().unwrap().extend([
+		call(
+			"task_plan_apply",
+			plan_change(&json!(1), "append", ocrsource(topology, manifest)),
+		),
+		ask_user("Review OCR output?"),
+	]);
+}
+
+fn called_tool_already(request: &Value) -> bool {
+	request["messages"]
+		.as_array()
+		.is_some_and(|msgs| msgs.iter().any(|m| m["role"] == "tool"))
+}
+
+fn judges(request: &Value) -> bool {
+	request["messages"]
+		.to_string()
+		.contains("You judge whether a task")
+}
+
+fn offers_goal(request: &Value) -> bool {
+	request["tools"].to_string().contains("goal_propose")
+}
+
+/// Every Participant finishes on its first turn, without reading anything.
+fn script_ocr_team(scenario: &Scenario) {
+	scenario.respond_with(|request| {
+		if judges(request) {
+			return Some(say(r#"{"verdict":"met","reason":"Item done."}"#));
+		}
+		if offers_goal(request) {
+			return None;
+		}
+		if called_tool_already(request) {
+			return Some(say("Done."));
+		}
+		match participant_id(&request["messages"].to_string()).as_deref() {
+			Some("feeder") => Some(call("pass", json!({"content": "Forwarded."}))),
+			Some("scribe") => Some(call("pass", json!({"content": "Transcribed."}))),
+			Some("reader" | "indexer") => Some(call("pass", json!({"content": "Verified."}))),
+			Some("collector") => Some(call("work_return", json!({"content": "Collected."}))),
+			_ => None,
+		}
+	});
+}
+
+/// Each worker hands on only what it read: a scribe names the volume of the
+/// manifest in its own context, and its readers repeat what they received.
+fn script_manifest_readers(scenario: &Scenario) {
+	scenario.respond_with(|request| {
+		if judges(request) {
+			return Some(say(r#"{"verdict":"met","reason":"Item done."}"#));
+		}
+		if offers_goal(request) {
+			return None;
+		}
+		let messages = request["messages"].to_string();
+		let handed_on = |from: &str, to: &str| {
+			(1..=DEFERRED)
+				.filter(|n| messages.contains(&format!("{from} item-{n} from volume-7.")))
+				.map(|n| format!("{to} item-{n} from volume-7."))
+				.filter(|line| !messages.contains(line))
+				.collect::<Vec<_>>()
+				.join(" ")
+		};
+		match participant_id(&messages).as_deref() {
+			Some("scribe" | "reader") if called_tool_already(request) => Some(say("Done.")),
+			Some("scribe") => {
+				let item = item_of(&messages).expect("a scribe works on an item");
+				Some(call(
+					"pass",
+					json!({"content": if messages.contains(MANIFEST) {
+						format!("Transcribed {item} from volume-7.")
+					} else {
+						format!("Transcribed {item} without a manifest.")
+					}}),
+				))
+			}
+			Some("reader") => Some(call(
+				"pass",
+				json!({"content": format!("Checked. {}", handed_on("Transcribed", "Verified"))}),
+			)),
+			// More items can follow, so the collector ends only with its team.
+			Some("collector") if messages.contains("team_settled") => Some(say("Done.")),
+			Some("collector") => Some(call(
+				"work_return",
+				json!({"content": format!("So far. {}", handed_on("Verified", "Collected"))}),
+			)),
+			_ => None,
+		}
+	});
+}
+
+/// The Item ID the host names in a queue member's first notice.
+fn item_of(messages: &str) -> Option<&str> {
+	messages.split_once("Item ID: ").and_then(|(_, tail)| {
+		tail.split(|ch: char| ch != '-' && !ch.is_ascii_alphanumeric())
+			.next()
+	})
+}
+
+/// The first request of each Run that worked as `seat` on `item`, in order.
+fn first_requests(scenario: &Scenario, seat: &str, item: &str) -> Vec<String> {
+	scenario
+		.requests
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|request| {
+			!judges(request) && !offers_goal(request) && !called_tool_already(request)
+		})
+		.map(|request| request["messages"].to_string())
+		.filter(|text| participant_id(text).as_deref() == Some(seat) && item_of(text) == Some(item))
+		.collect()
+}
+
+/// Drive the worker, and the queue evaluator the server runs beside it, until
+/// the condition holds on the Thread's own view.
+async fn drive_until(
+	scenario: &Scenario,
+	thread: Uuid,
+	what: &str,
+	done: impl Fn(&Value) -> bool,
+) -> Value {
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	for _ in 0..400 {
+		let view = thread_view(scenario, thread).await;
+		if done(&view) {
+			return view;
+		}
+		// The evaluator retries a failed Participant and starts items whose
+		// turn came while no worker had anything to do.
+		if !Box::pin(worker.worker_once()).await.unwrap() {
+			Box::pin(
+				aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
+					&scenario.runtime,
+					Utc::now(),
+				),
+			)
+			.await
+			.unwrap();
+			tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+		}
+	}
+	panic!(
+		"{what} never happened: {}",
+		thread_view(scenario, thread).await
+	);
+}
+
+async fn thread_view(scenario: &Scenario, thread: Uuid) -> Value {
+	let (status, view) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{thread}/topology"),
+	)
+	.await;
+	assert_eq!(status, 200, "{view}");
+	view
+}
+
+/// Wait for the dependent Task, then let each of its queues run one more item
+/// at a time.
+async fn started_ocrsource(scenario: &Scenario, queues: &[&str]) -> Uuid {
+	let card = tick_until(scenario, |card| {
+		card["task_plan"]["plan"]["entries"]
+			.get("ocrsource")
+			.is_some()
+	})
+	.await;
+	let subnode: Uuid =
+		serde_json::from_value(card["task_plan"]["cards"]["ocrsource"].clone()).unwrap();
+	for queue in queues {
+		let (status, limit) = common::request(
+			&scenario.app,
+			&scenario.token,
+			"PUT",
+			&format!("/api/threads/{subnode}/queues/{queue}/limit"),
+			json!({"expected_revision": 0, "max_concurrency": 1, "why_limit": "Force deferred dispatch"}),
+		)
+		.await;
+		assert_eq!(status, 200, "{limit}");
+	}
+	subnode
+}
+
+/// Forbid `agent` to read the confirmed result while the last of the `started`
+/// items is judged. Its Runs have ended by then, and a limit of one keeps the
+/// next item waiting for this verdict. A Run reads its inputs again at each
+/// turn, so an earlier change would also stop the items at work.
+fn revoke_at_last_verdict(
+	scenario: &Scenario,
+	agent: &'static str,
+	result_thread: Uuid,
+	started: usize,
+) {
+	let store = scenario.runtime.store.clone();
+	let deployment = scenario.runtime.config.deployment.clone();
+	let mut judged = 0;
+	scenario.before_reply(move |request| {
+		if !judges(request)
+			|| !request["messages"]
+				.to_string()
+				.contains("Transcribe the item.")
+		{
+			return None;
+		}
+		judged += 1;
+		if judged != started {
+			return None;
+		}
+		let (store, deployment) = (store.clone(), deployment.clone());
+		Some(Box::pin(async move {
+			set_agent_policy(&store, &deployment, agent, Some(result_thread)).await;
+		}))
+	});
+}
+
+/// A new server process on the same database.
+async fn restart(scenario: &mut Scenario, fixture: &common::ApplicationFixture) {
+	scenario.runtime = Federation::inject(&fixture.application.context)
+		.await
+		.unwrap();
+}
+
+/// The scenario Tenant's policy with `agent` as a subject. `denied` is a Thread
+/// that Agent may not read.
+async fn set_agent_policy(
+	store: &aidash_server::store::Store,
+	deployment: &aidash_domain::nodes::DeploymentId,
+	agent: &str,
+	denied: Option<Uuid>,
+) {
+	let address = NodeAddress::derived(deployment.as_str(), "acme");
+	let subject = aidash_server::domain::qualified_agent(&address, agent, "1.0.0");
+	let mut bundle: aidash_domain::policy::PolicyBundle =
+		serde_json::from_value(common::policy(deployment.as_str())).unwrap();
+	aidash_application::registry::system::install_subjects(&mut bundle, &address);
+	let mut policy = json!(bundle);
+	policy["subjects"]["bob"] = json!({"kind": "user"});
+	policy["subjects"][&subject] = json!({"kind": "agent", "node": address.node});
+	if let Some(thread) = denied {
+		policy["policies"].as_array_mut().unwrap().push(json!({
+			"id": "deny-confirmed-result",
+			"effect": "deny",
+			"subjects": {"ids": [subject]},
+			"actions": ["thread.read"],
+			"resources": {"kinds": ["thread"], "ids": [thread.to_string()]}
+		}));
+	}
+	common::replace_policy(store, "acme", policy).await;
+}
+
+async fn confirm_threadlist_result(scenario: &Scenario) -> (Uuid, Uuid) {
+	let producer = json!({"revision": 0, "operations": [{"operation": "append", "task": {
+		"id": "threadlist",
+		"deliverable": "Manifest",
+		"completion_criteria": "Produce the manifest.",
+		"topology": document(),
+		"dependencies": []
+	}}]});
+	scenario.responses.lock().unwrap().extend([
+		call(
+			"goal_propose",
+			json!({"goal": "Build manifest and run OCR."}),
+		),
+		call("task_plan_apply", json!({"document": producer.to_string()})),
+	]);
+	scenario.respond_with(|request| {
+		if judges(request) {
+			return Some(say(r#"{"verdict":"met","reason":"Done."}"#));
+		}
+		if offers_goal(request) {
+			return None;
+		}
+		if participant_id(&request["messages"].to_string()).as_deref() == Some("worker") {
+			return Some(if called_tool_already(request) {
+				say("Manifest returned.")
+			} else {
+				call("work_return", json!({"content": MANIFEST}))
+			});
+		}
+		None
+	});
+	let card = tick_until(scenario, |card| {
+		card["task_plan"]["plan"]["entries"]["threadlist"]["execution"] == "finished"
+	})
+	.await;
+	let _subnode_a: Uuid =
+		serde_json::from_value(card["task_plan"]["cards"]["threadlist"].clone()).unwrap();
+	scenario
+		.responses
+		.lock()
+		.unwrap()
+		.push_front(call("task_plan_read", json!({})));
+	let root = scenario
+		.advance_until(|r| root_tool_result(r, "task_plan_read").is_some())
+		.await;
+	let read = root_tool_result(&root, "task_plan_read").unwrap();
+	let (result_thread, msg_id): (Uuid, Uuid) = read["plan"]["entries"]["threadlist"]["members"]
+		.as_array()
+		.unwrap_or_else(|| panic!("threadlist members missing: {read}"))
+		.iter()
+		.find_map(|m| {
+			let msg = m["completion_message_id"].as_str()?;
+			let thread = m["thread_id"].as_str()?;
+			Some((thread.parse().unwrap(), msg.parse().unwrap()))
+		})
+		.unwrap_or_else(|| panic!("threadlist completion_message_id missing: {read}"));
+	scenario.responses.lock().unwrap().push_front(call(
+		"task_plan_confirm",
+		json!({"task": "threadlist", "result": "manifest", "message": msg_id}),
+	));
+	let root = scenario
+		.advance_until(|r| root_tool_result(r, "task_plan_confirm").is_some())
+		.await;
+	assert_eq!(
+		root_tool_result(&root, "task_plan_confirm").unwrap()["version"],
+		msg_id.to_string()
+	);
+	(result_thread, msg_id)
+}
+
+fn plan_input_key(message: Uuid) -> String {
+	format!(
+		"{}{message}",
+		aidash_domain::run_input::CONFIRMED_PLAN_INPUT_PREFIX
+	)
+}
+
+async fn run_ids_with_plan_input(
+	scenario: &Scenario,
+	subnode: Uuid,
+	seat_prefix: &str,
+	expected_key: &str,
+) -> (usize, usize) {
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+		"SELECT t.title, ri.idempotency_key
+		 FROM task_executions r
+		 JOIN tasks t ON t.id = r.task_id
+		 JOIN threads th ON th.id = t.thread_id
+		 LEFT JOIN run_inputs ri ON ri.run_id = r.id AND ri.idempotency_key = $2
+		 WHERE (t.thread_id = $1 OR th.card_thread_id = $1) AND t.title LIKE $3",
+	)
+	.bind(subnode)
+	.bind(expected_key)
+	.bind(seat_prefix)
+	.fetch_all(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let total = rows.len();
+	let admitted = rows.iter().filter(|(_, key)| key.is_some()).count();
+	(total, admitted)
+}
+
+/// The last result the Conductor read from `task_plan_apply`.
+async fn second_apply_result(scenario: &Scenario) -> String {
+	let root = scenario
+		.advance_until(|r| {
+			r.context
+				.events()
+				.filter(|e| {
+					matches!(
+						e,
+						aidash_domain::context::ContextEvent::Tool { call, .. }
+							if call.name == "task_plan_apply"
+					)
+				})
+				.count() >= 2
+		})
+		.await;
+	root_tool_result(&root, "task_plan_apply")
+		.unwrap()
+		.to_string()
+}
+
+/// The refusal names the Entry Point and the input, and nothing of the refused
+/// Task stays in the plan.
+async fn assert_entry_refused(scenario: &Scenario, applied: &str, message: Uuid) {
+	let expected = format!("cannot read the confirmed result {message}.");
+	assert!(
+		applied.contains("entry_result_unreadable")
+			&& applied.contains(&expected)
+			&& applied.contains("scribe"),
+		"expected explicit refusal {expected:?} naming scribe, got: {applied}"
+	);
+	assert!(
+		!applied.contains(r#""forbidden""#),
+		"must not return bare forbidden: {applied}"
+	);
+	let card = scenario.card().await;
+	assert!(
+		card["task_plan"]["plan"]["entries"]
+			.get("ocrsource")
+			.is_none(),
+		"refused task must not persist: {card}"
+	);
+}
+
+#[rstest::rstest]
+#[case::sole_queued_entry(false)]
+#[case::mixed_persistent_and_queued(true)]
+#[tokio::test]
+async fn dependent_task_plan_entry_with_queued_entry_point_admits_confirmed_inputs(
+	#[case] mixed: bool,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let (_, msg_id) = confirm_threadlist_result(&scenario).await;
+	let expected_key = plan_input_key(msg_id);
+	append_ocrsource(
+		&scenario,
+		&ocrsource_topology(mixed, "research@1.0.0", 2),
+		msg_id,
+	);
+	script_ocr_team(&scenario);
+	let subnode = started_ocrsource(&scenario, &["fulltext"]).await;
+	let _ = tick_until(&scenario, |card| {
+		card["task_plan"]["plan"]["entries"]["ocrsource"]["execution"] == "finished"
+	})
+	.await;
+	let (scribe_total, scribe_admitted) =
+		run_ids_with_plan_input(&scenario, subnode, "fulltext/%/scribe", &expected_key).await;
+	assert!(
+		scribe_total >= 2,
+		"expected both items dispatched, got {scribe_total}"
+	);
+	assert_eq!(
+		scribe_admitted, scribe_total,
+		"every queued entry point run must receive confirmed plan input {expected_key}"
+	);
+	let (reader_total, reader_admitted) =
+		run_ids_with_plan_input(&scenario, subnode, "fulltext/%/reader", &expected_key).await;
+	assert!(
+		reader_total >= 2,
+		"expected reader runs for both items, got {reader_total}"
+	);
+	assert_eq!(
+		reader_admitted, 0,
+		"non-entry queue member must not receive confirmed plan input directly"
+	);
+	if mixed {
+		let (feeder_total, feeder_admitted) =
+			run_ids_with_plan_input(&scenario, subnode, "feeder", &expected_key).await;
+		assert_eq!(feeder_total, 1);
+		assert_eq!(feeder_admitted, 1);
+	}
+}
+
+/// A Duty script runs in the one persistent Entry Point, also when a Work Queue
+/// member is named before it.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_script_starts_in_the_persistent_entry_point(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_server::authorization::services::execution::StepAuthority;
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let (_, msg_id) = confirm_threadlist_result(&scenario).await;
+	let mut topology = ocrsource_topology(true, "research@1.0.0", 2);
+	topology["entry_points"] = json!(["scribe", "feeder"]);
+	append_ocrsource(&scenario, &topology, msg_id);
+	script_ocr_team(&scenario);
+	let subnode = started_ocrsource(&scenario, &["fulltext"]).await;
+	let root = scenario.until(RunPhase::Waiting).await;
+
+	let authority = StepAuthority::begin(&scenario.runtime, &root)
+		.await
+		.unwrap();
+	let started = authority
+		.start_subnode_script(&scenario.runtime, &root, subnode, "script")
+		.await
+		.unwrap();
+	drop(authority);
+
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let feeder: Uuid = sqlx::query_scalar(
+		"SELECT t.id FROM tasks t JOIN threads th ON th.id = t.thread_id
+		 WHERE (t.thread_id = $1 OR th.card_thread_id = $1) AND t.title = 'feeder'",
+	)
+	.bind(subnode)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(started["task_id"], json!(feeder), "{started}");
+}
+
+/// The Subnode keeps its confirmed inputs when its Topology is applied again
+/// without the plan, so an item that starts after that and after a restart
+/// still works from the manifest (ADR 0260).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_deferred_item_reads_the_manifest_after_a_reapply_and_a_restart(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_server::authorization::services::execution::StepAuthority;
+	let mut scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let (_, msg_id) = confirm_threadlist_result(&scenario).await;
+	append_ocrsource(
+		&scenario,
+		&ocrsource_topology(false, "research@1.0.0", DEFERRED),
+		msg_id,
+	);
+	script_manifest_readers(&scenario);
+	let subnode = started_ocrsource(&scenario, &["fulltext"]).await;
+	let root = scenario.until(RunPhase::Waiting).await;
+	let before = thread_view(&scenario, subnode).await;
+	let last = format!("item-{DEFERRED}");
+	assert_eq!(
+		work_queue_items::item_record(&before, "fulltext", &last)["status"],
+		"pending",
+		"{before}"
+	);
+
+	let authority = StepAuthority::begin(&scenario.runtime, &root)
+		.await
+		.unwrap();
+	let applied = authority
+		.reapply_subnode(&scenario.runtime, &root, subnode, "reapply")
+		.await
+		.unwrap();
+	assert_eq!(applied["revision"], 2, "{applied}");
+	drop(authority);
+	restart(&mut scenario, &fixture).await;
+
+	drive_until(&scenario, scenario.thread, "the Task's end", |card| {
+		card["task_plan"]["plan"]["entries"]["ocrsource"]["execution"] == "finished"
+	})
+	.await;
+	let done = thread_view(&scenario, subnode).await;
+	let record = work_queue_items::item_record(&done, "fulltext", &last);
+	assert_eq!(record["revision"], 2, "{record}");
+	for n in 1..=DEFERRED {
+		let item = format!("item-{n}");
+		let requests = first_requests(&scenario, "scribe", &item);
+		let [request] = requests.as_slice() else {
+			panic!("expected one scribe Run for {item}, got {}", requests.len());
+		};
+		assert_eq!(
+			request.matches(MANIFEST).count(),
+			1,
+			"{item} must receive the manifest once: {request}"
+		);
+	}
+	// The collector can name the volume only if the scribes read the manifest.
+	let collected: String = scenario
+		.requests
+		.lock()
+		.unwrap()
+		.iter()
+		.map(|request| request["messages"].to_string())
+		.filter(|text| participant_id(text).as_deref() == Some("collector"))
+		.collect();
+	for n in 1..=DEFERRED {
+		assert!(
+			collected.contains(&format!("Collected item-{n} from volume-7.")),
+			"item-{n} never reached the result: {collected}"
+		);
+	}
+}
+
+/// An item runs with the revision its Item Task pinned: not with the one it was
+/// queued under, and not with one applied while it runs, even when a restarted
+/// server replaces the Participant that failed.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_item_keeps_the_revision_it_started_under_through_recovery(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let (_, msg_id) = confirm_threadlist_result(&scenario).await;
+	let mut topology = ocrsource_topology(false, "research@1.0.0", DEFERRED);
+	topology["load_balancing"][0]["completion_criteria"] = json!("Follow edition one.");
+	append_ocrsource(&scenario, &topology, msg_id);
+	script_ocr_team(&scenario);
+	let last = format!("item-{DEFERRED}");
+	{
+		// The deferred item's scribe fails its first Run.
+		let mut guard = scenario.responder.lock().unwrap();
+		let mut choose = guard.take().unwrap();
+		let target = last.clone();
+		let mut failed = false;
+		*guard = Some(Box::new(move |request| {
+			let messages = request["messages"].to_string();
+			if !failed
+				&& !judges(request)
+				&& participant_id(&messages).as_deref() == Some("scribe")
+				&& item_of(&messages) == Some(target.as_str())
+			{
+				failed = true;
+				return (Some(http_failure(400, None)), None);
+			}
+			choose(request)
+		}));
+	}
+	let subnode = started_ocrsource(&scenario, &["fulltext"]).await;
+	scenario.until(RunPhase::Waiting).await;
+	let queued = thread_view(&scenario, subnode).await;
+	let record = work_queue_items::item_record(&queued, "fulltext", &last);
+	assert_eq!(record["status"], "pending", "{record}");
+	assert!(record["revision"].is_null(), "{record}");
+
+	topology["load_balancing"][0]["completion_criteria"] = json!("Follow edition two.");
+	topology["load_balancing"][0]["why"] = json!("Bulk OCR for edition two");
+	edit_ocrsource(&scenario, &topology, msg_id, "edition-two").await;
+	drive_until(&scenario, subnode, "the deferred item's start", |view| {
+		work_queue_items::item_record(view, "fulltext", &last)["status"] == "running"
+	})
+	.await;
+	assert!(
+		first_requests(&scenario, "scribe", &last).is_empty(),
+		"the third edition must arrive before the item's first turn"
+	);
+	topology["load_balancing"][0]["completion_criteria"] = json!("Follow edition three.");
+	topology["load_balancing"][0]["why"] = json!("Bulk OCR for edition three");
+	edit_ocrsource(&scenario, &topology, msg_id, "edition-three").await;
+	restart(&mut scenario, &fixture).await;
+
+	let done = drive_until(&scenario, subnode, "the queue's completion", |view| {
+		work_queue_items::queue_summary(view, "fulltext")["completed"] == DEFERRED
+	})
+	.await;
+	assert_eq!(done["topology"]["revision"], 3, "{done}");
+	let record = work_queue_items::item_record(&done, "fulltext", &last);
+	assert_eq!(record["revision"], 2, "{record}");
+	let first = work_queue_items::item_record(&done, "fulltext", "item-1");
+	assert_eq!(first["revision"], 1, "{first}");
+
+	let runs = first_requests(&scenario, "scribe", &last);
+	assert_eq!(runs.len(), 2, "the failed Run and its replacement");
+	assert!(runs[1].contains("Replacement Participant:"), "{}", runs[1]);
+	let verdicts: Vec<String> = scenario
+		.requests
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|request| judges(request))
+		.map(|request| request["messages"].to_string())
+		.filter(|text| text.contains("Follow edition two."))
+		.collect();
+	assert!(
+		!verdicts.is_empty(),
+		"the item is judged by its own edition"
+	);
+	for text in runs.iter().chain(&verdicts) {
+		assert!(text.contains("edition two"), "{text}");
+		assert!(!text.contains("edition three"), "{text}");
+	}
+	for run in &runs {
+		assert_eq!(run.matches(MANIFEST).count(), 1, "{run}");
+	}
+	let again = thread_view(&scenario, subnode).await;
+	assert_eq!(
+		work_queue_items::item_record(&again, "fulltext", &last),
+		record,
+		"replaying the Journal gives the same item"
+	);
+}
+
+/// Change the running Task's Topology as the Conductor does, and keep the
+/// accepted deliverable and input versions.
+async fn edit_ocrsource(scenario: &Scenario, topology: &Value, manifest: Uuid, key: &str) {
+	use aidash_server::authorization::services::execution::StepAuthority;
+	let root = scenario
+		.runtime
+		.store
+		.run(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap();
+	let revision = scenario.card().await["task_plan"]["plan"]["revision"].clone();
+	let authority = StepAuthority::begin(&scenario.runtime, &root)
+		.await
+		.unwrap();
+	let edited = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_apply",
+			plan_change(&revision, "edit", ocrsource(topology, manifest)),
+			key,
+		)
+		.await
+		.unwrap();
+	assert!(edited["revision"].is_number(), "{edited}");
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn unauthorized_queued_entry_point_refused_without_bare_forbidden(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let (result_thread, msg_id) = confirm_threadlist_result(&scenario).await;
+	register_agents(&scenario, &[("blocked", json!({}))]).await;
+	let f = &scenario.runtime;
+	set_agent_policy(
+		&f.store,
+		&f.config.deployment,
+		"blocked",
+		Some(result_thread),
+	)
+	.await;
+	append_ocrsource(
+		&scenario,
+		&ocrsource_topology(false, "blocked@1.0.0", 2),
+		msg_id,
+	);
+	let applied = second_apply_result(&scenario).await;
+	assert_entry_refused(&scenario, &applied, msg_id).await;
+}
+
+#[rstest::rstest]
+#[case::authorized_passes_entry_input_check(true, true)]
+#[case::denied_read_refused(true, false)]
+#[case::unprovisioned_subject_refused(false, true)]
+#[tokio::test]
+async fn external_agent_queued_entry_point_enforces_confirmed_input_authorization(
+	#[case] provisioned: bool,
+	#[case] allowed_read: bool,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let (result_thread, msg_id) = confirm_threadlist_result(&scenario).await;
+	let f = &scenario.runtime;
+	let address = NodeAddress::derived(f.config.deployment.as_str(), "acme");
+	let (status, registered) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/registry",
+		json!({
+			"id": "claude-ext", "version": "1.0.0", "kind": "external_agent",
+			"name": {"en": "Claude Ext"}, "description": {"en": "ACP external agent"},
+			"config": {"harness": "claude_code", "model": "claude-sonnet-4-5", "guidance": "Assist"}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{registered}");
+	let (status, approved) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/authorization/acme/catalog/approvals",
+		json!({"node": address.node, "approvals": [{"entry": {"id": "claude-ext", "version": "1.0.0"}, "expected_revision": 0, "enabled": true}]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+	if provisioned {
+		set_agent_policy(
+			&f.store,
+			&f.config.deployment,
+			"claude-ext",
+			(!allowed_read).then_some(result_thread),
+		)
+		.await;
+	}
+	let mut doc = ocrsource_topology(false, "claude-ext@1.0.0", 2);
+	doc["participants"][0] = json!({
+		"id": "scribe",
+		"external_agent": "claude-ext@1.0.0",
+		"why": "External queued entry"
+	});
+	append_ocrsource(&scenario, &doc, msg_id);
+	let waiting = scenario
+		.advance_until(|r| common::awaited_tool_call(r).is_some())
+		.await;
+	let (approval, pending) = common::awaited_tool_call(&waiting).unwrap();
+	assert_eq!(pending.name, "task_plan_apply");
+	let (status, decided) =
+		common::decide_tool_call(&scenario.app, &scenario.token, approval, "allow_once").await;
+	assert_eq!(status, 200, "{decided}");
+	let applied = second_apply_result(&scenario).await;
+	if provisioned && allowed_read {
+		// A Work Queue still starts no External Agent (#2076). That refusal comes
+		// from the item's admission and never reads as a lost authority.
+		assert!(
+			!applied.contains("entry_result_unreadable"),
+			"an authorized External Agent passes the input check: {applied}"
+		);
+		assert!(
+			applied.contains("executor must be an agent"),
+			"unexpected outcome for an External Agent item: {applied}"
+		);
+		assert!(!applied.contains(r#""forbidden""#), "{applied}");
+	} else {
+		assert_entry_refused(&scenario, &applied, msg_id).await;
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn revoked_queued_entry_point_blocked_on_deferred_dispatch(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let (result_thread, msg_id) = confirm_threadlist_result(&scenario).await;
+	register_agents(&scenario, &[("scribe-revoked", json!({}))]).await;
+	let expected_key = plan_input_key(msg_id);
+	append_ocrsource(
+		&scenario,
+		&ocrsource_topology(false, "scribe-revoked@1.0.0", DEFERRED),
+		msg_id,
+	);
+	script_ocr_team(&scenario);
+	revoke_at_last_verdict(&scenario, "scribe-revoked", result_thread, DEFERRED - 1);
+	let subnode = started_ocrsource(&scenario, &["fulltext"]).await;
+	let (before, admitted) =
+		run_ids_with_plan_input(&scenario, subnode, "fulltext/%/scribe", &expected_key).await;
+	assert_eq!((before, admitted), (DEFERRED - 1, DEFERRED - 1));
+	drive_until(
+		&scenario,
+		subnode,
+		"the started items' completion",
+		|view| {
+			let queue = work_queue_items::queue_summary(view, "fulltext");
+			queue["running"] == 0 && queue["completed"] == before
+		},
+	)
+	.await;
+	aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
+		&scenario.runtime,
+		Utc::now(),
+	)
+	.await
+	.unwrap();
+	let view = thread_view(&scenario, subnode).await;
+	let queue = work_queue_items::queue_summary(&view, "fulltext");
+	assert_eq!(queue["pending"], 1, "{queue}");
+	assert_eq!(queue["failed"], 0, "{queue}");
+	let (total, admitted) =
+		run_ids_with_plan_input(&scenario, subnode, "fulltext/%/scribe", &expected_key).await;
+	assert_eq!(
+		(total, admitted),
+		(before, before),
+		"a revoked queued Entry Point must not start its pending item"
+	);
+}
+
+/// Two queues of one Card. The first in order loses its Entry Point's authority
+/// with an item still pending, and the second keeps working through its items.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_queue_that_cannot_start_does_not_starve_its_sibling(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	const SIBLING: usize = DEFERRED + 1;
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let (result_thread, msg_id) = confirm_threadlist_result(&scenario).await;
+	register_agents(&scenario, &[("scribe-revoked", json!({}))]).await;
+	let topology = json!({
+		"participants": [
+			{"id": "scribe", "agent": "scribe-revoked@1.0.0", "why": "Transcribes pages"},
+			{"id": "indexer", "agent": "research@1.0.0", "why": "Indexes pages"},
+			{"id": "collector", "agent": "research@1.0.0", "why": "Exit collector"}
+		],
+		"threads": [
+			{"id": "text", "participants": ["scribe", "collector"], "writers": ["scribe", "collector"], "ask": [], "pass": [["scribe", "collector"]], "why": "Transcripts"},
+			{"id": "index", "participants": ["indexer", "collector"], "writers": ["indexer", "collector"], "ask": [], "pass": [["indexer", "collector"]], "why": "Index entries"},
+			{"id": "text-again", "participants": ["collector", "scribe"], "writers": ["collector", "scribe"], "ask": [], "pass": [["collector", "scribe"]], "back": [{"pair": ["collector", "scribe"], "rounds": 1}], "why": "Correct transcripts"},
+			{"id": "index-again", "participants": ["collector", "indexer"], "writers": ["collector", "indexer"], "ask": [], "pass": [["collector", "indexer"]], "back": [{"pair": ["collector", "indexer"], "rounds": 1}], "why": "Correct entries"}
+		],
+		"load_balancing": [
+			{"queue": "a-text", "members": ["scribe"], "source": {"items": ocr_items(DEFERRED)}, "completion_criteria": "Transcribe the item.", "why": "Bulk OCR"},
+			{"queue": "b-index", "members": ["indexer"], "source": {"items": ocr_items(SIBLING)}, "completion_criteria": "Index the item.", "why": "Bulk index"}
+		],
+		"entry_points": ["scribe", "indexer"],
+		"exit_points": ["collector"],
+		"why_entry_exit": "Two queued entry points"
+	});
+	append_ocrsource(&scenario, &topology, msg_id);
+	script_ocr_team(&scenario);
+	revoke_at_last_verdict(&scenario, "scribe-revoked", result_thread, DEFERRED - 1);
+	let subnode = started_ocrsource(&scenario, &["a-text", "b-index"]).await;
+
+	let blocked = drive_until(&scenario, subnode, "the first queue's block", |view| {
+		let queue = work_queue_items::queue_summary(view, "a-text");
+		queue["running"] == 0 && queue["completed"] == DEFERRED - 1
+	})
+	.await;
+	let sibling = work_queue_items::queue_summary(&blocked, "b-index");
+	assert_ne!(
+		sibling["pending"], 0,
+		"the sibling must still have work to start: {sibling}"
+	);
+	let done = drive_until(&scenario, subnode, "the sibling's completion", |view| {
+		work_queue_items::queue_summary(view, "b-index")["completed"] == SIBLING
+	})
+	.await;
+	let queue = work_queue_items::queue_summary(&done, "a-text");
+	assert_eq!(queue["pending"], 1, "{queue}");
+	assert_eq!(queue["failed"], 0, "{queue}");
+	let (total, _) = run_ids_with_plan_input(
+		&scenario,
+		subnode,
+		"a-text/%/scribe",
+		&plan_input_key(msg_id),
+	)
+	.await;
+	assert_eq!(total, DEFERRED - 1);
 }

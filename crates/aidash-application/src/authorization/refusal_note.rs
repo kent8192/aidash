@@ -1,6 +1,6 @@
 //! A per-call note of why an authority check refused, read when the call ends.
 //!
-//! `Error::Forbidden` is matched by hundreds of arms that treat it as "skip" or "not visible", so
+//! `Error::ForbiddenBecause` is matched by hundreds of arms that treat it as "skip" or "not visible", so
 //! a check cannot change what it returns. It leaves this note instead, and the harness reads it
 //! once the tool call or worker step that raised the refusal has ended. A task spawned inside the
 //! scope does not see it; a refusal raised there is an unclassified one.

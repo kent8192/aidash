@@ -18,10 +18,12 @@ Each process uses three pools. Control receives an eighth, at least two,
 for state transitions and locks; no unit of work holds one of its
 connections while it waits (ADR 0153). Recovery receives 15%, rounded up,
 for maintenance. Work receives the rest for requests, searches,
-restoration, uploads and worker steps. Startup reports all three sizes and warns when
+restoration, uploads and worker steps. One connection of the budget stays
+outside the pools: it confirms that the backend of a lost transaction ended
+when every pool is in use. Startup reports all three pool sizes and warns when
 their deployment-wide total exceeds the live PostgreSQL setting. Local and
-Compose processes use a default budget of 65, the sum of the former pool
-maxima on the normal startup path.
+Compose processes use a default budget of 66, the sum of the former pool
+maxima on the normal startup path and that connection.
 
 Atomic transaction submissions use Work for the authority transaction they
 hold while waiting for peer preflight. Federation protocol route lookup and
@@ -34,7 +36,7 @@ A worker slot waits before it claims or recovers a Run until the Work pool
 can give its step every connection it may hold at once: the Run authority
 lease, the step's data connection and one per batched tool call beyond the
 first. Steps share the Work pool less `max(3, 30%)` connections kept for
-requests and short borrows. With the local budget of 65, Work is 47 and 16
+requests and short borrows. With the local budget of 66, Work is 47 and 16
 steps run at once at the default Tool Parallelism. `worker_count` is only an
 upper bound; startup logs the effective count, and
 `aidash_step_admission_wait_seconds` records how long slots waited.
@@ -71,3 +73,27 @@ per backend yield 588 connections. The backend allowance rounds up the
 peak observed in the local PostgreSQL 17 benchmark with both pgvector and
 PGroonga loaded. The PostgreSQL memory request is 256 MiB. Local Kubernetes
 uses the same calculation from its container memory limit.
+
+## Task Layer checkpoint downgrade
+
+Before reversing execution/0303 or execution/0301, stop admission, drain
+workers and pause all writers. Back up the database and the snapshot store
+together. From a deployment scope that sees every tenant, run
+
+```sql
+SELECT tenant, layer_id, id, kind, digest
+FROM public.execution_layer_checkpoints
+WHERE kind <> 'stint' OR stint_id IS DISTINCT FROM id
+   OR pod_id IS NULL OR pod_generation IS NULL;
+```
+
+If any rows appear, keep the current release. A copy cannot cross 0303.
+A final snapshot has no legacy Stint and some checkpoints have no Pod.
+Draining workers cannot reconstruct those identities. The first reverse
+operation of 0301 repeats the check under an exclusive lock and aborts the
+transaction on incompatible data. Do not delete snapshots or fabricate
+Stints to force a downgrade. If earlier migrations have already been
+reversed, migrate forward to the current head before restarting writers.
+For an emergency return to the older release, restore the matched
+pre-upgrade database and snapshot backup in an isolated environment,
+retain the current data, and reconcile subsequent work before cutover.

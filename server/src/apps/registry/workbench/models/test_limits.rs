@@ -6,7 +6,7 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::orm::{Model, QueryRow};
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, LockType, OnConflict, PostgresQueryBuilder, Query,
+	Alias, ColumnRef, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
 
@@ -67,14 +67,25 @@ impl AgentTestLimit {
 			)
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;
-		let (sql, values) = Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new(Self::table_name()))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-			.lock(LockType::Update)
-			.build(PostgresQueryBuilder);
+		// An allowed request has written its audit record by now, and the cursor
+		// of those ranks last (ADR 0256). Two such requests of one Tenant queue
+		// there, so asking for this row without waiting rarely refuses one.
+		let row = crate::database::lock_order::late::query_one(
+			tx,
+			crate::database::lock_order::LockResource::AgentTestLimits,
+			vec![crate::database::lock_order::LockKey::Text(
+				tenant.to_owned(),
+			)],
+			crate::database::lock_order::LockMode::Update,
+			Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+				.to_owned(),
+		)
+		.await?;
 		Ok(serde_json::from_value(
-			QueryRow::from_backend_row(tx.fetch_one(&sql, convert_values(values)).await?).data,
+			QueryRow::from_backend_row(row.into_inner()).data,
 		)?)
 	}
 }

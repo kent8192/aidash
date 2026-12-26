@@ -1,5 +1,6 @@
 mod back_passes;
 mod evidence;
+mod external_agent;
 mod joins;
 mod limits;
 mod simulator;
@@ -7,6 +8,7 @@ mod work_queue_items;
 mod work_queues;
 
 use super::*;
+use crate::agent_result::NoticeText;
 use serde_json::{Value, json};
 
 fn agent(id: &str) -> Value {
@@ -538,9 +540,25 @@ fn concurrent_handoffs_to_one_node_keep_their_own_returns() {
 		done,
 		vec![team::Notice {
 			recipient: None,
-			messages: vec!["second result".into(), "first result".into()]
+			messages: vec![
+				NoticeText::agent("second result"),
+				NoticeText::agent("first result")
+			],
+			pieces: Vec::new(),
 		}]
 	);
+}
+
+fn rendered(texts: &[crate::agent_result::NoticeText]) -> Vec<String> {
+	texts.iter().map(|text| text.render()).collect()
+}
+
+/// What a receiver reads about the Host Return of `host_input(id)`.
+fn returned(id: u128) -> String {
+	crate::agent_result::NoticeText::from(crate::agent_result::TeamNotice::HostReturned {
+		message: uuid::Uuid::from_u128(id),
+	})
+	.render()
 }
 
 fn host_input(id: u128) -> crate::federation::execution::node_handoff::ConfirmedInput {
@@ -571,30 +589,18 @@ fn host_return_to_a_node_pins_each_completion_message_and_its_attachments() {
 	work.handoff(&doc, "request").unwrap();
 	// The join waits for b, so the first Host Return stays buffered.
 	let (waiting, notices) = work
-		.host_return(
-			&doc,
-			"a",
-			"first report",
-			&host_input(1),
-			DEFAULT_MAX_ROUNDS,
-		)
+		.host_return(&doc, "a", &host_input(1), DEFAULT_MAX_ROUNDS)
 		.unwrap();
 	assert!(notices.is_empty());
 	assert!(!waiting.unfinished("a"));
 	assert!(waiting.node_inputs("c", None, &[]).is_empty());
 	let restored: team::Work = serde_json::from_value(json!(waiting)).unwrap();
 	let (mut joined, notices) = restored
-		.host_return(
-			&doc,
-			"b",
-			"second report",
-			&host_input(2),
-			DEFAULT_MAX_ROUNDS,
-		)
+		.host_return(&doc, "b", &host_input(2), DEFAULT_MAX_ROUNDS)
 		.unwrap();
 	assert_eq!(notices.len(), 1);
 	assert_eq!(notices[0].recipient.as_deref(), Some("c"));
-	assert_eq!(notices[0].messages, ["first report", "second report"]);
+	assert_eq!(rendered(&notices[0].messages), [returned(1), returned(2)]);
 	assert!(joined.node_inputs("a", None, &[]).is_empty());
 	assert_eq!(
 		joined.node_inputs("c", None, &[]),
@@ -641,14 +647,15 @@ fn host_return_answers_asks_and_passes_only_to_a_unique_target() {
 	work.enqueued("b");
 	assert_ne!(work.held_revision("b"), Some(b_after_ask));
 	let (after, notices) = work
-		.host_return(&doc, "b", "report", &host_input(1), DEFAULT_MAX_ROUNDS)
+		.host_return(&doc, "b", &host_input(1), DEFAULT_MAX_ROUNDS)
 		.unwrap();
 	assert_eq!(notices.len(), 2);
 	for target in ["a", "c"] {
 		assert!(
 			notices
 				.iter()
-				.any(|n| n.recipient.as_deref() == Some(target) && n.messages == ["report"])
+				.any(|n| n.recipient.as_deref() == Some(target)
+					&& rendered(&n.messages) == [returned(1)])
 		);
 	}
 	assert!(!after.unfinished("b"));
@@ -659,7 +666,7 @@ fn host_return_answers_asks_and_passes_only_to_a_unique_target() {
 	let mut no_route = doc.clone();
 	no_route.threads.retain(|thread| thread.id != "bc");
 	let (after, notices) = work
-		.host_return(&no_route, "b", "report", &host_input(1), DEFAULT_MAX_ROUNDS)
+		.host_return(&no_route, "b", &host_input(1), DEFAULT_MAX_ROUNDS)
 		.unwrap();
 	assert_eq!(notices.len(), 1);
 	assert_eq!(notices[0].recipient.as_deref(), Some("a"));
@@ -667,15 +674,15 @@ fn host_return_answers_asks_and_passes_only_to_a_unique_target() {
 
 	doc.exit_points = vec!["a".into(), "b".into()];
 	let (after, notices) = work
-		.host_return(&doc, "b", "report", &host_input(1), DEFAULT_MAX_ROUNDS)
+		.host_return(&doc, "b", &host_input(1), DEFAULT_MAX_ROUNDS)
 		.unwrap();
 	assert_eq!(notices.len(), 1);
 	assert_eq!(notices[0].recipient.as_deref(), Some("a"));
 	let (_, notices) = after
-		.host_return(&doc, "a", "checked", &host_input(2), DEFAULT_MAX_ROUNDS)
+		.host_return(&doc, "a", &host_input(2), DEFAULT_MAX_ROUNDS)
 		.unwrap();
 	assert_eq!(notices[0].recipient, None);
-	assert_eq!(notices[0].messages, ["report", "checked"]);
+	assert_eq!(rendered(&notices[0].messages), [returned(1), returned(2)]);
 }
 
 #[test]
@@ -691,13 +698,13 @@ fn host_return_keeps_work_with_several_routes_or_a_loop_choice() {
 	let mut work = team::Work::default();
 	work.handoff(&doc, "request").unwrap();
 	let (after, notices) = work
-		.host_return(&doc, "a", "report", &host_input(1), DEFAULT_MAX_ROUNDS)
+		.host_return(&doc, "a", &host_input(1), DEFAULT_MAX_ROUNDS)
 		.unwrap();
 	assert!(notices.is_empty());
 	assert!(after.unfinished("a"));
 	assert!(
 		team::Work::default()
-			.host_return(&doc, "a", "report", &host_input(1), DEFAULT_MAX_ROUNDS)
+			.host_return(&doc, "a", &host_input(1), DEFAULT_MAX_ROUNDS)
 			.is_none()
 	);
 }

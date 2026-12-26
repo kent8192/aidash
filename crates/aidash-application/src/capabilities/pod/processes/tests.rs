@@ -22,7 +22,12 @@ fn runtime() -> Arc<Runtime> {
 #[tokio::test]
 async fn a_run_lists_only_its_own_background_processes() {
 	let runtime = runtime();
-	let listed = list(&context(runtime), "run-a").await.unwrap();
+	let listed = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| list(outside, &context(runtime), "run-a").await,
+	))
+	.await
+	.unwrap();
 	let processes = listed["processes"].as_array().unwrap();
 	assert_eq!(processes.len(), 1);
 	assert_eq!(processes[0]["operation_id"], "mine.left");
@@ -33,29 +38,46 @@ async fn a_run_lists_only_its_own_background_processes() {
 async fn a_run_cannot_stop_or_read_another_runs_process() {
 	let runtime = runtime();
 	let context = context(runtime.clone());
-	let stop_error = stop(
-		&context,
-		"run-a",
-		ProcessStop {
-			operation_id: "theirs.left".into(),
+	let stop_error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			stop(
+				outside,
+				&context,
+				"run-a",
+				ProcessStop {
+					operation_id: "theirs.left".into(),
+				},
+			)
+			.await
 		},
-	)
+	))
 	.await
 	.unwrap_err();
-	assert!(matches!(stop_error, Error::NotFound(_)));
-	let log_error = log(
-		&context,
-		"run-a",
-		ProcessLog {
-			operation_id: "theirs.left".into(),
-			stream: None,
-			offset: None,
-			limit: None,
+	let unowned = PodFault::ProcessUnavailable {
+		id: "theirs.left".into(),
+	};
+	assert_eq!(stop_error.pod_fault(), Some(&unowned));
+	let log_error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			log(
+				outside,
+				&context,
+				"run-a",
+				ProcessLog {
+					operation_id: "theirs.left".into(),
+					stream: None,
+					offset: None,
+					limit: None,
+				},
+			)
+			.await
 		},
-	)
+	))
 	.await
 	.unwrap_err();
-	assert!(matches!(log_error, Error::NotFound(_)));
+	assert_eq!(log_error.pod_fault(), Some(&unowned));
 	assert!(runtime.stopped.lock().unwrap().is_empty());
 	assert!(runtime.logs.lock().unwrap().is_empty());
 }
@@ -63,13 +85,20 @@ async fn a_run_cannot_stop_or_read_another_runs_process() {
 #[tokio::test]
 async fn stopping_an_own_process_reaches_the_runner() {
 	let runtime = runtime();
-	let stopped = stop(
-		&context(runtime.clone()),
-		"run-a",
-		ProcessStop {
-			operation_id: "mine.left".into(),
+	let stopped = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			stop(
+				outside,
+				&context(runtime.clone()),
+				"run-a",
+				ProcessStop {
+					operation_id: "mine.left".into(),
+				},
+			)
+			.await
 		},
-	)
+	))
 	.await
 	.unwrap();
 	assert_eq!(stopped["status"], "stopped");
@@ -80,28 +109,46 @@ async fn stopping_an_own_process_reaches_the_runner() {
 async fn a_log_read_is_bounded_and_decoded() {
 	let runtime = runtime();
 	let context = context(runtime.clone());
-	let too_much = log(
-		&context,
-		"run-a",
-		ProcessLog {
-			operation_id: "mine.left".into(),
-			stream: None,
-			offset: None,
-			limit: Some(LOG_BYTES + 1),
+	let too_much = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			log(
+				outside,
+				&context,
+				"run-a",
+				ProcessLog {
+					operation_id: "mine.left".into(),
+					stream: None,
+					offset: None,
+					limit: Some(LOG_BYTES + 1),
+				},
+			)
+			.await
 		},
-	)
+	))
 	.await;
-	assert!(matches!(too_much, Err(Error::Invalid(_))));
-	let read = log(
-		&context,
-		"run-a",
-		ProcessLog {
-			operation_id: "mine.left".into(),
-			stream: Some("stderr".into()),
-			offset: Some(4),
-			limit: Some(100),
+	assert!(matches!(
+		too_much,
+		Err(error) if error.pod_fault()
+			== Some(&PodFault::InvalidLogLimit { maximum: LOG_BYTES as u64 })
+	));
+	let read = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			log(
+				outside,
+				&context,
+				"run-a",
+				ProcessLog {
+					operation_id: "mine.left".into(),
+					stream: Some("stderr".into()),
+					offset: Some(4),
+					limit: Some(100),
+				},
+			)
+			.await
 		},
-	)
+	))
 	.await
 	.unwrap();
 	assert_eq!(read["content"], "log line\n");

@@ -13,6 +13,22 @@ pub struct Resource {
 	pub next_version: i64,
 	#[field]
 	pub created_at: DateTime<Utc>,
+	/// Set once, when the resource is deleted. The row then only keeps the name.
+	#[field(null = true)]
+	pub retired_at: Option<DateTime<Utc>>,
+}
+/// The name of a deleted secret of a Store outside this database. It names no
+/// Tenant and outlives the purge of the one that owned it.
+#[model(app_label = "identity", table_name = "retired_secret_names")]
+#[derive(Serialize, Deserialize)]
+pub struct RetiredSecretName {
+	#[field(primary_key = true, field_type = "text")]
+	pub resource: String,
+	#[field]
+	pub retired_at: DateTime<Utc>,
+	/// When to delete again what arrived under the name after its deletion.
+	#[field]
+	pub sweep_at: DateTime<Utc>,
 }
 #[model(app_label = "identity", table_name = "credential_store_versions")]
 #[derive(Serialize, Deserialize)]

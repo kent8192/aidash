@@ -5,6 +5,7 @@ use crate::{
 	ports::generation::policy::{GenerationPolicies, PolicySession},
 	registry::DefinitionValidation,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	generation::policy::{Policy, Spec},
 	identity::Principal,
@@ -17,7 +18,8 @@ use serde_json::json;
 fn same_tenant(principal: &Principal, tenant: &str) -> Result<()> {
 	match principal {
 		Principal::Subject { tenant: caller, .. } if caller == tenant => Ok(()),
-		_ => Err(Error::Forbidden),
+		Principal::Subject { .. } => Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope)),
+		_ => Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed)),
 	}
 }
 fn actor(principal: &Principal) -> &str {
@@ -28,6 +30,7 @@ fn actor(principal: &Principal) -> &str {
 }
 
 pub async fn set(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn GenerationPolicies,
 	tenant: &str,
 	id: &str,
@@ -37,46 +40,51 @@ pub async fn set(
 ) -> Result<Policy> {
 	same_tenant(repository.principal(), tenant)?;
 	let actor = actor(repository.principal()).to_owned();
-	let mut scope = repository
-		.begin(&TenancyScope::tenant(tenant)?, true)
-		.await?;
-	let result = async {
-		if !scope.decide(id, "generation.manage").await? {
-			return Err(Error::Forbidden);
-		}
-		write_in(
-			scope.as_mut(),
-			tenant,
-			id,
-			expected,
-			spec,
-			&actor,
-			validation,
-		)
-		.await
-	}
-	.await;
-	scope.finish_update(result).await
+	let scope = TenancyScope::tenant(tenant)?;
+	crate::ports::generation::policy::in_scope(
+		repository,
+		outside,
+		&scope,
+		true,
+		move |session, _| {
+			Box::pin(async move {
+				if !session.decide(id, "generation.manage").await? {
+					return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
+				}
+				write_in(session, tenant, id, expected, spec, &actor, validation).await
+			})
+		},
+	)
+	.await
 }
 
-pub async fn list(repository: &dyn GenerationPolicies, tenant: &str) -> Result<Vec<Policy>> {
+pub async fn list(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn GenerationPolicies,
+	tenant: &str,
+) -> Result<Vec<Policy>> {
 	// Discover IDs before opening the authority read transaction.
 	let ids = repository.ids(tenant).await?;
 	same_tenant(repository.principal(), tenant)?;
-	let mut scope = repository
-		.begin(&TenancyScope::tenant(tenant)?, false)
-		.await?;
-	let result = async {
-		let mut result = vec![];
-		for id in ids {
-			if scope.decide(&id, "generation.read").await? {
-				result.push(scope.load(tenant, &id, false).await?);
-			}
-		}
-		Ok(result)
-	}
-	.await;
-	scope.finish_list(result).await
+	let scope = TenancyScope::tenant(tenant)?;
+	crate::ports::generation::policy::in_scope(
+		repository,
+		outside,
+		&scope,
+		false,
+		move |session, _| {
+			Box::pin(async move {
+				let mut result = vec![];
+				for id in ids {
+					if session.decide(&id, "generation.read").await? {
+						result.push(session.load(tenant, &id, false).await?);
+					}
+				}
+				Ok(result)
+			})
+		},
+	)
+	.await
 }
 
 pub fn validate(
@@ -204,12 +212,12 @@ async fn write_in(
 		// Activation clones the template unchanged and relies on this check.
 		for name in aidash_domain::tenant_secrets::definition_secret_names(&spec.template) {
 			if !scope.may_use_secret(&name).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 			}
 		}
 		let snapshot = scope.bindings(&spec.template).await?;
 		validate_template_snapshot(&snapshot)?;
-		for (reference, kind) in snapshot
+		let mut components: Vec<_> = snapshot
 			.definitions
 			.iter()
 			.filter(|d| d.identity != snapshot.agent)
@@ -218,7 +226,11 @@ async fn write_in(
 				spec.embedding
 					.iter()
 					.map(|c| (c.provider.clone(), "embedding")),
-			) {
+			)
+			.collect();
+		// Each approval stays locked, so take them in the order of their keys.
+		components.sort_by_key(|(reference, _)| format!("{}:{}", reference.id, reference.version));
+		for (reference, kind) in components {
 			let metadata = scope.approved(tenant, &reference).await?;
 			let entry: aidash_domain::registry::Entry =
 				serde_json::from_value(metadata.ok_or_else(|| {

@@ -41,10 +41,7 @@ pub struct Limits {
 }
 impl Snapshot {
 	pub fn active(&self) -> bool {
-		matches!(
-			self.state.as_str(),
-			"prepared" | "submitted" | "running" | "cancelling"
-		)
+		super::projection::ACTIVE_OPERATION_STATES.contains(&self.state.as_str())
 	}
 	pub fn writer_matches(&self, area: &Area) -> bool {
 		area.epoch == self.epoch

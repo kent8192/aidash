@@ -1,9 +1,13 @@
 //! Ports describe atomic business operations, not database query syntax.
 pub mod cache;
+pub mod lineage;
+pub mod reporting;
+pub mod settlement;
 use crate::tenancy::TenancyScope;
-use crate::{Result, authorization::Snapshot};
+use crate::{OutsideTx, Result, authorization::Snapshot, outside_tx::Within};
 use aidash_domain::policy::{Decision, Evaluation, PolicyBundle};
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 
 /// A transaction keeps policy locks until commit or rollback on drop.
 /// Implementations must use the same transaction for the policy, its history,
@@ -19,7 +23,7 @@ pub trait AuthorizationScope: Send {
 	) -> Result<()>;
 }
 
-/// An owned transaction can replace policy and commit; borrowed scopes cannot.
+/// A scoped transaction can replace policy; closure return commits or rolls back.
 #[async_trait]
 pub trait AuthorizationTransaction: AuthorizationScope {
 	async fn replace(
@@ -29,12 +33,25 @@ pub trait AuthorizationTransaction: AuthorizationScope {
 		bundle: &PolicyBundle,
 		actor: &str,
 	) -> Result<i64>;
-	async fn commit(self: Box<Self>) -> Result<()>;
 }
 
-#[async_trait]
+/// Work that borrows one [`AuthorizationTransaction`] and leaves the transaction with its scope.
+pub type AuthorizationTransactionWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn AuthorizationTransaction,
+			Within<'s, 'o>,
+		) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 pub trait AuthorizationStore: Send + Sync {
-	async fn begin(&self, scope: &TenancyScope) -> Result<Box<dyn AuthorizationTransaction>>;
+	fn with_transaction<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		scope: &'o TenancyScope,
+		work: AuthorizationTransactionWork<'o>,
+	) -> BoxFuture<'o, Result<()>>;
 }
 
 #[async_trait]
@@ -47,6 +64,14 @@ pub trait ModelCatalog: Send + Sync {
 	) -> Result<std::collections::BTreeMap<String, aidash_domain::catalog::ZdrRoutes>> {
 		Ok(Default::default())
 	}
+}
+
+/// Sink receiving streamed request bytes for disk-backed Closing Extraction
+/// capture (ADR 0246). Implementations never retain the request body in RAM.
+pub trait RequestCaptureSink: Send {
+	fn write_chunk(&mut self, bytes: &[u8]) -> Result<()>;
+	fn finish(self: Box<Self>) -> Result<()>;
+	fn abort(self: Box<Self>);
 }
 
 /// Receives sanitized Inference Progress while an adapter streams. `offer`
@@ -67,6 +92,18 @@ pub trait InferenceProgressSink: Send + Sync {
 		_body: &serde_json::Value,
 		_session: Option<&str>,
 	) {
+	}
+	/// Begin streaming a text-only Closing Extraction capture straight to disk
+	/// (ADR 0246). Returns `None` when disabled or when the disk spool is full
+	/// (spool exhaustion never fails ordinary inference).
+	fn begin_request_capture(
+		&self,
+		_wire: aidash_domain::model::WireApi,
+		_provider: &str,
+		_session: Option<&str>,
+		_content_length: u64,
+	) -> Option<Box<dyn RequestCaptureSink>> {
+		None
 	}
 	fn replay_request(
 		&self,
@@ -104,20 +141,34 @@ impl InferenceProgressSink for NoProgress {
 pub trait ModelProvider: Send + Sync {
 	async fn infer(
 		&self,
+		outside: &mut crate::OutsideTx,
 		request: aidash_domain::provider::ModelRequest,
 		progress: &dyn InferenceProgressSink,
 	) -> Result<aidash_domain::provider::ModelResponse>;
+
+	/// Pass the provider's shared gate before anything about the call is
+	/// recorded, so a refusal here leaves no Usage Record or Inference Attempt
+	/// and spends no allowance (#1707). The grant waits in `retry` for
+	/// [`Self::infer_attempt`]; dropping `retry` gives an unused grant back.
+	async fn admit(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_retry: &mut crate::model_calls::PlanRetry,
+	) -> Result<()> {
+		Ok(())
+	}
 
 	/// Issue at most one provider request for an admitted Inference Attempt.
 	/// A refreshed Plan credential returns the unsatisfied request to the
 	/// caller for a fresh admission after settling the refused attempt.
 	async fn infer_attempt(
 		&self,
+		outside: &mut crate::OutsideTx,
 		request: aidash_domain::provider::ModelRequest,
 		progress: &dyn InferenceProgressSink,
 		_retry: &mut crate::model_calls::PlanRetry,
 	) -> Result<aidash_domain::provider::ModelResponse> {
-		self.infer(request, progress).await
+		self.infer(outside, request, progress).await
 	}
 }
 
@@ -137,6 +188,7 @@ pub trait DeploymentObserver: Send + Sync {
 pub trait EmbeddingProvider: Send + Sync {
 	async fn embed(
 		&self,
+		outside: &mut crate::OutsideTx,
 		config: &aidash_domain::semantic::EmbeddingConfig,
 		input: aidash_domain::semantic::EmbeddingInput<'_>,
 	) -> Result<aidash_domain::semantic::Embedding>;
@@ -210,7 +262,9 @@ pub trait ExecutionRecoveryStore: Send + Sync {
 		_prompt: &str,
 		_key: &str,
 	) -> Result<aidash_domain::HumanRequest> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn leased_run(&self, token: uuid::Uuid) -> Result<Option<aidash_domain::Run>>;
 	async fn save(
@@ -219,6 +273,10 @@ pub trait ExecutionRecoveryStore: Send + Sync {
 		token: uuid::Uuid,
 		event: aidash_domain::run_state::RunEventKind,
 	) -> Result<()>;
+	/// Release the worker lease without changing the Run or emitting an event.
+	async fn release_lease(&self, _run: &aidash_domain::Run, _token: uuid::Uuid) -> Result<()> {
+		Ok(())
+	}
 	async fn pause(
 		&self,
 		run: &aidash_domain::Run,

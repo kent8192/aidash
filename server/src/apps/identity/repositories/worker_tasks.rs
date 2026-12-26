@@ -13,8 +13,7 @@ use aidash_domain::{
 	registry::EntityRef,
 };
 use async_trait::async_trait;
-use reinhardt::db::orm::{Model, QueryRow, execution::convert_values};
-use reinhardt::query::LockType;
+use reinhardt::db::orm::Model;
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait as _, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
@@ -24,53 +23,72 @@ pub(crate) struct WorkerTasks<'a> {
 	pub(crate) federation: &'a Federation,
 	pub(crate) access: &'a mut Access,
 }
+impl WorkerTasks<'_> {
+	/// The members of `thread`'s Subnode, none once it ended. `hold` takes the
+	/// row lock that membership changes and an ending take exclusively, so a
+	/// member stays one until this transaction ends.
+	async fn members(&mut self, thread: Uuid, hold: bool) -> NativeResult<Option<Vec<EntityRef>>> {
+		use crate::apps::execution::models::subnodes::SubnodeMemberRecord;
+		use crate::database::lock_order::{LockKey, LockMode, LockResource, late};
+		let tenant = self.access.identity.tenant.clone();
+		let tx = self.access.tx.native_mut();
+		let Some(subnode) =
+			crate::apps::execution::repositories::subnodes::of_thread(&mut **tx, thread).await?
+		else {
+			return Ok(None);
+		};
+		// orm-query-exception: the same statement also locks the row
+		let state = Query::select()
+			.column(Alias::new("state"))
+			.from(Alias::new("subnodes"))
+			.and_where(Expr::col("tenant").eq(tenant.clone()))
+			.and_where(Expr::col("id").eq(Expr::value(subnode)))
+			.to_owned();
+		let row = if hold {
+			late::query_optional(
+				&mut **tx,
+				LockResource::Subnodes,
+				vec![LockKey::Uuid(subnode)],
+				LockMode::Share,
+				state,
+			)
+			.await?
+		} else {
+			crate::database::native::query(&state.to_string(PostgresQueryBuilder))
+				.fetch_optional(&mut **tx)
+				.await?
+		};
+		let Some(row) = row else {
+			return Ok(None);
+		};
+		if row.try_get::<String>("state")? != "active" {
+			return Ok(Some(vec![]));
+		}
+		let members = SubnodeMemberRecord::objects()
+			.filter(SubnodeMemberRecord::field_tenant().eq(tenant))
+			.filter(SubnodeMemberRecord::field_subnode_id().eq(subnode))
+			.all_with_executor(tx)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?;
+		Ok(Some(
+			members
+				.into_iter()
+				.map(|member| EntityRef {
+					id: member.agent_id,
+					version: member.agent_version,
+				})
+				.collect(),
+		))
+	}
+}
+
 #[async_trait]
 impl WorkerTaskScope for WorkerTasks<'_> {
 	async fn subnode_members(&mut self, thread: Uuid) -> Result<Option<Vec<EntityRef>>> {
-		use crate::apps::execution::models::subnodes::{SubnodeMemberRecord, SubnodeRecord};
-		let tenant = self.access.identity.tenant.clone();
-		let result: NativeResult<Option<Vec<EntityRef>>> = async {
-			// The same exclusive row lock must guard membership changes and ending.
-			// It keeps a target a member until delegated admission commits.
-			let (sql, values) = Query::select()
-				.column(ColumnRef::Asterisk)
-				.from(Alias::new("subnodes"))
-				.and_where(Expr::col("tenant").eq(tenant.clone()))
-				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-				.lock(LockType::Update)
-				.build(PostgresQueryBuilder);
-			let row = self
-				.access
-				.tx
-				.native_mut()
-				.fetch_optional(&sql, convert_values(values))
-				.await?;
-			let Some(row) = row else {
-				return Ok(None);
-			};
-			let record: SubnodeRecord =
-				serde_json::from_value(QueryRow::from_backend_row(row).data)?;
-			if record.state != "active" {
-				return Ok(Some(vec![]));
-			}
-			let members = SubnodeMemberRecord::objects()
-				.filter(SubnodeMemberRecord::field_tenant().eq(tenant))
-				.filter(SubnodeMemberRecord::field_subnode_id().eq(record.id))
-				.all_with_executor(self.access.tx.native_mut())
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?;
-			Ok(Some(
-				members
-					.into_iter()
-					.map(|member| EntityRef {
-						id: member.agent_id,
-						version: member.agent_version,
-					})
-					.collect(),
-			))
-		}
-		.await;
-		result.map_err(Into::into)
+		self.members(thread, false).await.map_err(Into::into)
+	}
+	async fn hold_subnode_members(&mut self, thread: Uuid) -> Result<Option<Vec<EntityRef>>> {
+		self.members(thread, true).await.map_err(Into::into)
 	}
 	fn node_id(&self) -> &str {
 		self.federation.config.deployment.as_str()
@@ -247,8 +265,13 @@ impl WorkerTaskScope for WorkerTasks<'_> {
 	async fn insert_origin(&mut self, task: Uuid, source: Uuid) -> Result<()> {
 		let result: NativeResult<()> = async {
 			// Retain insertion-time source existence, not a perpetual Run lifetime.
-			let source_row = crate::database::native::query(
-				&Query::select()
+			// The Task's creation already took the audience lock, which ranks later.
+			let source_row = crate::database::lock_order::late::query_optional(
+				&mut **self.access.tx,
+				crate::database::lock_order::LockResource::TaskExecutions,
+				vec![crate::database::lock_order::LockKey::Uuid(source)],
+				crate::database::lock_order::LockMode::KeyShare,
+				Query::select()
 					.column(Alias::new("id"))
 					.from(Alias::new("task_executions"))
 					.and_where(Expr::col("id").eq(Expr::value(source)))
@@ -256,13 +279,11 @@ impl WorkerTaskScope for WorkerTasks<'_> {
 						Expr::col("tenant")
 							.eq(crate::database::scope::tenant_of("tasks", "id", task)),
 					)
-					.lock(reinhardt::query::LockType::KeyShare)
-					.to_string(PostgresQueryBuilder),
+					.to_owned(),
 			)
-			.fetch_optional(&mut **self.access.tx)
 			.await?;
 			if source_row.is_none() {
-				return Err(crate::Error::Forbidden);
+				return Err(crate::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible));
 			}
 
 			crate::database::native::query(
@@ -297,48 +318,80 @@ impl WorkerTaskScope for WorkerTasks<'_> {
 			)
 			.execute(&mut **self.access.tx)
 			.await?;
+			// A repeated call finds the Task it created before, which ranks ahead of
+			// what this transaction holds by now (ADR 0256).
+			let key = crate::database::lock_order::LockKey::Uuid(task);
+			if !crate::database::lock_order::is_created(
+				self.access.tx.native_mut(),
+				crate::database::lock_order::LockResource::Tasks,
+				&key,
+			) {
+				crate::database::lock_order::late::query_optional(
+					&mut **self.access.tx,
+					crate::database::lock_order::LockResource::Tasks,
+					vec![key],
+					crate::database::lock_order::LockMode::Update,
+					// orm-query-exception: `lock_order` adds the row lock to this query
+					Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new("tasks"))
+						.and_where(Expr::col("id").eq(Expr::value(task)))
+						.to_owned(),
+				)
+				.await?;
+			}
 			// A Task a Duty's Run creates works for that Duty too (#1012).
-			crate::database::native::query(
-				&Query::update()
-					.table(Alias::new("tasks"))
-					.value_expr(
-						Alias::new("duty_id"),
-						SimpleExpr::CustomWithExpr(
-							"(SELECT s.duty_id FROM authorization_execution e JOIN tasks s ON s.id = e.task_id AND s.tenant = e.tenant WHERE e.run_id = ? AND e.tenant = ?)".to_owned(),
-							vec![
-								Expr::value(source).into(),
-								Expr::value(self.access.identity.tenant.clone()).into(),
-							],
-						),
-					)
-					.and_where(Expr::col("id").eq(Expr::value(task)))
-					.and_where(Expr::col("tenant").eq(Expr::value(&self.access.identity.tenant)))
-					.and_where(Expr::col("duty_id").is_null())
-					.to_string(PostgresQueryBuilder),
+			let tenant = self.access.identity.tenant.clone();
+			crate::database::lock_order::execute_update_for_mode(
+				&mut **self.access.tx,
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(task)],
+				crate::database::lock_order::LockMode::Update,
+				true,
+				|update| {
+					update
+						.value_expr(
+							Alias::new("duty_id"),
+							SimpleExpr::CustomWithExpr(
+								"(SELECT s.duty_id FROM authorization_execution e JOIN tasks s ON s.id = e.task_id AND s.tenant = e.tenant WHERE e.run_id = ? AND e.tenant = ?)".to_owned(),
+								vec![
+									Expr::value(source).into(),
+									Expr::value(tenant.clone()).into(),
+								],
+							),
+						)
+						.and_where(Expr::col("id").eq(Expr::value(task)))
+						.and_where(Expr::col("tenant").eq(Expr::value(tenant.clone())))
+						.and_where(Expr::col("duty_id").is_null());
+				},
 			)
-			.execute(&mut **self.access.tx)
 			.await?;
 			// So does a Task a Work Queue item's Run creates: it stays in the item's
 			// Task tree (#1403). The dispatcher marks the item Task itself.
-			crate::database::native::query(
-				&Query::update()
-					.table(Alias::new("tasks"))
-					.value_expr(
-						Alias::new("work_queue_item_task_id"),
-						SimpleExpr::CustomWithExpr(
-							"(SELECT s.work_queue_item_task_id FROM authorization_execution e JOIN tasks s ON s.id = e.task_id AND s.tenant = e.tenant WHERE e.run_id = ? AND e.tenant = ?)".to_owned(),
-							vec![
-								Expr::value(source).into(),
-								Expr::value(self.access.identity.tenant.clone()).into(),
-							],
-						),
-					)
-					.and_where(Expr::col("id").eq(Expr::value(task)))
-					.and_where(Expr::col("tenant").eq(Expr::value(&self.access.identity.tenant)))
-					.and_where(Expr::col("work_queue_item_task_id").is_null())
-					.to_string(PostgresQueryBuilder),
+			let tenant = self.access.identity.tenant.clone();
+			crate::database::lock_order::execute_update_for_mode(
+				&mut **self.access.tx,
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(task)],
+				crate::database::lock_order::LockMode::Update,
+				true,
+				|update| {
+					update
+						.value_expr(
+							Alias::new("work_queue_item_task_id"),
+							SimpleExpr::CustomWithExpr(
+								"(SELECT s.work_queue_item_task_id FROM authorization_execution e JOIN tasks s ON s.id = e.task_id AND s.tenant = e.tenant WHERE e.run_id = ? AND e.tenant = ?)".to_owned(),
+								vec![
+									Expr::value(source).into(),
+									Expr::value(tenant.clone()).into(),
+								],
+							),
+						)
+						.and_where(Expr::col("id").eq(Expr::value(task)))
+						.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+						.and_where(Expr::col("work_queue_item_task_id").is_null());
+				},
 			)
-			.execute(&mut **self.access.tx)
 			.await?;
 			Ok(())
 		}

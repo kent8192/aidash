@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useId, useState, type ReactNode } from "react";
 import {
+  Clock,
   Languages,
   LogOut,
   Mail,
@@ -21,6 +22,7 @@ import { DeletedTenants, type DeletedTenant } from "../tenant-deletion";
 import { useNodes } from "../nodes";
 import { AccountEntries } from "@slots/account-menu";
 import { McpClients, mcpClientsIcon } from "./mcp-clients";
+import { TimeZoneSelect } from "../time-zones";
 
 export type Account = {
   name: string;
@@ -265,6 +267,11 @@ export function AccountPanel({ account }: { account: Account }) {
                 : "Could not save this setting."}
             </span>
           )}
+        </Group>
+      )}
+      {tenant !== null && account.context !== "deployment_administrator" && (
+        <Group label={copy.timeZone} icon={Clock}>
+          <TimeZoneSelect tenant={tenant} />
         </Group>
       )}
       <Group label={copy.language} icon={Languages}>

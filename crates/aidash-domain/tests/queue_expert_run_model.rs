@@ -27,8 +27,8 @@ use aidash_domain::{
 		self, QueueItemSpec,
 		journal::*,
 		work_queue::{
-			AcpProfileKey, OutageContinuation, QueueItemStatus as Status, SlotParkingSafety,
-			WorkQueueState,
+			AcpProfileKey, DispatchAdmission, OutageContinuation, QueueItemStatus as Status,
+			SlotParkingSafety, WorkQueueState,
 		},
 	},
 };
@@ -43,8 +43,23 @@ use std::{
 use uuid::Uuid;
 
 fn cmd(state: &State, change: Change) -> Command {
+	let actor = match &change {
+		Change::Routed(
+			Route::Asked { from, .. }
+			| Route::Passed { from, .. }
+			| Route::Answered { from, .. }
+			| Route::PlanProposed { from, .. }
+			| Route::TopologyRequested { from, .. }
+			| Route::ConductorAsked { from, .. },
+		) => Some(from),
+		Change::Enqueued { waiter, .. } => waiter.as_ref(),
+		_ => None,
+	};
 	Command {
-		sender_task: None,
+		sender_task: match &change {
+			Change::QueuePassRecorded { task, .. } => Some(*task),
+			_ => actor.and_then(|id| state.members.get(id)).map(|m| m.task),
+		},
 		expected_sequence: state.sequence,
 		cause: state.sequence.checked_sub(1).map(|_| state.sequence),
 		dedup_key: format!("qe-{}", state.sequence + 1),
@@ -77,22 +92,37 @@ fn intervention_id(item: usize, gen_id: i64) -> Uuid {
 }
 
 fn initial_journal() -> State {
+	initial_journal_with_limit(1)
+}
+
+fn initial_journal_with_limit(limit: u32) -> State {
 	let doc = topology::parse(
 		&json!({
 			"participants": [
 				{"id": "lead", "agent": "worker@1.0.0", "why": "coordinate"},
-				{"id": "worker", "agent": "worker@1.0.0", "why": "queue"}
+				{"id": "worker", "agent": "worker@1.0.0", "why": "queue"},
+				{"id": "finish", "agent": "worker@1.0.0", "why": "collect"}
 			],
-			"threads": [{
-				"id": "lead-worker",
-				"participants": ["lead", "worker"],
-				"writers": ["lead", "worker"],
-				"ask": [],
-				"pass": [["lead", "worker"]],
-				"why": "work"
-			}],
+			"threads": [
+				{
+					"id": "lead-worker",
+					"participants": ["lead", "worker"],
+					"writers": ["lead", "worker"],
+					"ask": [],
+					"pass": [["lead", "worker"]],
+					"why": "work"
+				},
+				{
+					"id": "worker-finish",
+					"participants": ["worker", "finish"],
+					"writers": ["worker", "finish"],
+					"ask": [],
+					"pass": [["worker", "finish"]],
+					"why": "hand off"
+				}
+			],
 			"entry_points": ["lead"],
-			"exit_points": ["lead", "worker"],
+			"exit_points": ["finish"],
 			"why_entry_exit": "queue",
 			"load_balancing": [{
 				"queue": "q",
@@ -113,8 +143,9 @@ fn initial_journal() -> State {
 				document: doc,
 				conductor: Uuid::nil(),
 				links: BTreeMap::new(),
-				limits: BTreeMap::from([("q".into(), 1)]),
+				limits: BTreeMap::from([("q".into(), limit)]),
 				bindings: BTreeMap::new(),
+				confirmed_inputs: Vec::new(),
 			})),
 		),
 		None
@@ -162,7 +193,7 @@ fn paused_expert_run() -> Run {
 		agent_id: "expert".into(),
 		agent_version: "1.0.0".into(),
 		state_version: Default::default(),
-		state: RunState::Thinking(Box::new(ThinkingState::default())),
+		state: RunState::Thinking(ThinkingState::default()),
 		recovery: RecoveryState::default(),
 		control: RunControl::Paused,
 		control_revision: 1,
@@ -227,7 +258,7 @@ impl World {
 			items,
 			q.intervention_hold.consecutive_system_interventions,
 			q.intervention_hold.held,
-			q.circuit_breaker.tripped,
+			q.circuit_breaker.hold.is_some(),
 			self.next_gen,
 			self.expert_paused,
 			self.expert_open_asks,
@@ -329,7 +360,7 @@ impl Model for QueueExpertRunModel {
 				if !item.resume_authorized {
 					out.push(Action::AttemptEarlyReadmit(idx));
 					out.push(Action::AuthorizeResume(idx));
-				} else if !q.window_full() && !q.intervention_hold.held {
+				} else if q.next_readmittable_item(admission).as_deref() == Some(id.as_str()) {
 					out.push(Action::Readmit(idx));
 				}
 			}
@@ -358,6 +389,7 @@ impl Model for QueueExpertRunModel {
 						item: id,
 						task: item_task(idx, next_attempt),
 						budget_refused: false,
+						thread: None,
 					},
 				);
 				assert_eq!(r, None);
@@ -404,7 +436,7 @@ impl Model for QueueExpertRunModel {
 						w.pending_cancelled_by_intervention = true;
 					}
 				}
-				if q.circuit_breaker.tripped {
+				if q.circuit_breaker.hold.is_some() {
 					w.breaker_tripped_by_intervention = true;
 				}
 				if !safe && q.items[&id].slot_parked {
@@ -413,30 +445,41 @@ impl Model for QueueExpertRunModel {
 			}
 			Action::AuthorizeResume(idx) => {
 				let id = idx.to_string();
-				let item = &w.state.queues["q"].state.items[&id];
+				let (attempt, task, intervention_id, generation) = {
+					let item = &w.state.queues["q"].state.items[&id];
+					(
+						item.attempts,
+						item.child_task_id.unwrap(),
+						item.parked_intervention_id.unwrap(),
+						item.parked_intervention_generation.unwrap(),
+					)
+				};
 				let r = step(
 					&mut w.state,
 					Change::InterventionResumeAuthorized {
 						queue: "q".into(),
 						item: id,
-						attempt: item.attempts,
-						task: item.child_task_id.unwrap(),
-						intervention_id: item.parked_intervention_id.unwrap(),
-						generation: item.parked_intervention_generation.unwrap(),
+						attempt,
+						task,
+						intervention_id,
+						generation,
 					},
 				);
 				assert_eq!(r, None);
 			}
 			Action::AttemptEarlyReadmit(idx) => {
 				let id = idx.to_string();
-				let item = &w.state.queues["q"].state.items[&id];
+				let (attempt, task) = {
+					let item = &w.state.queues["q"].state.items[&id];
+					(item.attempts, item.child_task_id.unwrap())
+				};
 				let r = step(
 					&mut w.state,
 					Change::Readmitted {
 						queue: "q".into(),
 						item: id,
-						attempt: item.attempts,
-						task: item.child_task_id.unwrap(),
+						attempt,
+						task,
 					},
 				);
 				if r.is_none() {
@@ -451,14 +494,17 @@ impl Model for QueueExpertRunModel {
 			}
 			Action::Readmit(idx) => {
 				let id = idx.to_string();
-				let item = &w.state.queues["q"].state.items[&id];
+				let (attempt, task) = {
+					let item = &w.state.queues["q"].state.items[&id];
+					(item.attempts, item.child_task_id.unwrap())
+				};
 				let r = step(
 					&mut w.state,
 					Change::Readmitted {
 						queue: "q".into(),
 						item: id,
-						attempt: item.attempts,
-						task: item.child_task_id.unwrap(),
+						attempt,
+						task,
 					},
 				);
 				assert_eq!(r, None);
@@ -539,16 +585,16 @@ impl Model for QueueExpertRunModel {
 
 	fn properties(&self) -> Vec<Property<Self>> {
 		vec![
-			Property::always(
+			Property::<Self>::always(
 				"property_4_parked_run_never_activates_before_readmission",
 				|_, w| !w.activated_while_parked && !w.readmitted_without_auth,
 			),
-			Property::always("concurrency_limit_never_exceeded", |_, w| !w.exceeded_limit),
-			Property::always(
+			Property::<Self>::always("concurrency_limit_never_exceeded", |_, w| !w.exceeded_limit),
+			Property::<Self>::always(
 				"intervention_hold_never_cancels_pending_or_trips_breaker",
 				|_, w| !w.pending_cancelled_by_intervention && !w.breaker_tripped_by_intervention,
 			),
-			Property::always(
+			Property::<Self>::always(
 				"expert_pause_non_terminal_keeps_ask_and_notifies_once",
 				|_, w| {
 					!w.expert_pause_violated
@@ -580,17 +626,7 @@ fn queue_expert_run_stateright_model() {
 
 #[test]
 fn scoped_outage_hold_released_preserves_other_items_and_generations() {
-	let mut state = initial_journal();
-	assert_eq!(
-		step(
-			&mut state,
-			Change::LimitChanged {
-				queue: "q".into(),
-				limit: Some(2),
-			},
-		),
-		None
-	);
+	let mut state = initial_journal_with_limit(2);
 	for idx in 0..2 {
 		assert_eq!(
 			step(
@@ -600,6 +636,7 @@ fn scoped_outage_hold_released_preserves_other_items_and_generations() {
 					item: idx.to_string(),
 					task: item_task(idx, 1),
 					budget_refused: false,
+					thread: None,
 				},
 			),
 			None

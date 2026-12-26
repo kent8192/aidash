@@ -9,7 +9,7 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::Model;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoIden, IntoValue, LockType, OnConflict, PostgresQueryBuilder, Query,
+	Alias, Expr, ExprTrait, IntoIden, IntoValue, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, SimpleExpr,
 };
 use uuid::Uuid;
@@ -179,20 +179,41 @@ pub(crate) async fn create(
 /// Serializes Node creation per Tenant, so concurrent requests at the limit
 /// cannot all pass the count.
 pub(crate) async fn lock_tenant(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<()> {
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![
-					Expr::value(format!("nodes:{tenant}")).into(),
-					Expr::value(24_100_241_i64).into(),
-				],
-			)],
-		))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
-	Ok(())
+	let (key, name) = tenant_lock(tenant);
+	crate::database::lock_order::advisory_xact(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryNodeCreation,
+		key,
+		name,
+	)
+	.await
+}
+
+/// [`lock_tenant`] for a caller that learns only from definitions it already
+/// read that it needs every Node, after locks that rank later. It is refused
+/// like every late lock instead of waiting (ADR 0256), but only in theory for
+/// a caller holding the policy exclusively: everybody who takes this lock holds
+/// the Tenant's policy, so that caller finds it free.
+pub(crate) async fn lock_tenant_late(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<()> {
+	let (key, name) = tenant_lock(tenant);
+	crate::database::lock_order::advisory_xact_late(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryNodeCreation,
+		key,
+		name,
+	)
+	.await
+}
+
+fn tenant_lock(tenant: &str) -> (crate::database::lock_order::LockKey, Vec<SimpleExpr>) {
+	let key = format!("nodes:{tenant}");
+	(
+		crate::database::lock_order::LockKey::Text(key.clone()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(key).into(), Expr::value(24_100_241_i64).into()],
+		)],
+	)
 }
 
 const COLUMNS: [&str; 5] = ["tenant", "name", "label", "is_default", "created_at"];
@@ -317,17 +338,25 @@ pub(crate) async fn require_live_locked(
 	tenant: &str,
 	name: &str,
 ) -> Result<()> {
-	let (sql, values) = Query::select()
+	let query = Query::select()
 		.column(Alias::new("name"))
 		.from(Alias::new(NodeRow::table_name()))
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 		.and_where(Expr::col("name").eq(Expr::value(name)))
 		.and_where(live_condition())
-		.lock(LockType::Share)
-		.build(PostgresQueryBuilder);
-	tx.fetch_optional(&sql, convert_values(values))
-		.await?
-		.ok_or(Error::Forbidden)?;
+		.to_owned();
+	// A participant holds the visibility gate already, which ranks later.
+	crate::database::lock_order::late::query_optional(
+		tx,
+		crate::database::lock_order::LockResource::Nodes,
+		vec![crate::database::lock_order::LockKey::Text(name.to_owned())],
+		crate::database::lock_order::LockMode::Share,
+		query,
+	)
+	.await?
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::AuthorityChanged,
+	))?;
 	Ok(())
 }
 
@@ -532,7 +561,9 @@ pub(crate) async fn require_live(
 	name: &str,
 ) -> Result<()> {
 	if !is_live(tx, tenant, name).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	Ok(())
 }

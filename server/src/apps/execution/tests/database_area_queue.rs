@@ -8,7 +8,6 @@ use aidash_server::{
 	store::Store,
 };
 use chrono::Utc;
-use reinhardt::db::orm::Model;
 use reinhardt::query::{Alias, PostgresQueryBuilder, Query, QueryStatementBuilder as _};
 use rstest::rstest;
 use serde_json::json;
@@ -18,7 +17,8 @@ const DEPLOYMENT: &str = "aidash://shared-scratch";
 
 /// A Thread whose two Runs share the same Node Scratch Space.
 struct ScratchRuns {
-	database: DatabaseFixture,
+	/// Held so that the database outlives the test.
+	_database: DatabaseFixture,
 	store: Store,
 	scope: TenancyScope,
 	thread: Thread,
@@ -68,7 +68,7 @@ impl ScratchRuns {
 		.await
 		.unwrap();
 		Self {
-			database,
+			_database: database,
 			store,
 			scope,
 			thread,
@@ -110,11 +110,8 @@ impl ScratchRuns {
 			updated_at: Utc::now(),
 			..self.template.clone()
 		};
-		let mut db = self.database.lease.handle();
-		let id = Run::objects()
-			.create_with_conn(&mut db, &record)
+		let id = crate::run_fixtures::insert_run(&self.store.pool, &record)
 			.await
-			.unwrap()
 			.id;
 		sqlx::query(
 			"INSERT INTO core_runs (run_id, scope_subject, initialized, tenant) SELECT $1, owner, true, tenant FROM core_execution_scopes WHERE id = $2",

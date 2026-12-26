@@ -40,8 +40,12 @@ const RETIREMENT_LOCK_WAIT: Duration = Duration::from_secs(5);
 /// Ends what a committed change made unusable. It holds none of the change's
 /// locks. A failure is logged, not returned: the change itself stands, and the
 /// next withdrawal, policy save or retirement in the Tenant sweeps again.
-pub(crate) async fn sweep(store: &Store, tenant: &str) {
-	match end_removed_creators(store, tenant, None).await {
+pub(crate) async fn sweep(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	tenant: &str,
+) {
+	match end_removed_creators(outside, store, tenant, None).await {
 		Ok(ended) if !ended.is_empty() => {
 			tracing::info!(
 				tenant,
@@ -63,16 +67,18 @@ pub(crate) async fn sweep(store: &Store, tenant: &str) {
 /// Clean up one retired version. The worker retains its pending marker if
 /// any creator could not be checked or ended in this pass.
 pub(crate) async fn end_retired_creators(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	node: &NodeAddress,
 	agent: &EntityRef,
 ) -> Result<()> {
-	end_removed_creators(store, tenant, Some((node, agent))).await?;
+	end_removed_creators(outside, store, tenant, Some((node, agent))).await?;
 	Ok(())
 }
 
 async fn end_removed_creators(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	retired: Option<(&NodeAddress, &EntityRef)>,
@@ -80,7 +86,7 @@ async fn end_removed_creators(
 	let scope = TenancyScope::tenant(tenant)?;
 	let candidates = store
 		.pool
-		.atomic(&scope, async |tx| {
+		.atomic_with(outside, &scope, async |tx| {
 			if retired.is_some() {
 				crate::database::authority_change::limit_locks(tx, RETIREMENT_LOCK_WAIT).await?;
 			}
@@ -90,7 +96,7 @@ async fn end_removed_creators(
 	let mut ended = vec![];
 	let mut failure = None;
 	for creator in candidates {
-		match end_one(store, &scope, tenant, creator, retired.is_some()).await {
+		match end_one(outside, store, &scope, tenant, creator, retired.is_some()).await {
 			Ok(true) => ended.push(creator),
 			Ok(false) => {}
 			Err(error) => {
@@ -100,6 +106,9 @@ async fn end_removed_creators(
 					%creator,
 					"could not end the Subnodes of a disabled creating Agent"
 				);
+				if !outside.is_usable() {
+					return Err(error);
+				}
 				failure.get_or_insert(error);
 			}
 		}
@@ -111,45 +120,37 @@ async fn end_removed_creators(
 }
 
 async fn end_one(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
 	tenant: &str,
 	creator: Uuid,
 	retryable: bool,
 ) -> Result<bool> {
-	let mut tx = store.pool.begin(scope).await?.into_executor().await?;
-	if retryable {
-		// Bound time spent waiting for locks without limiting the cascade itself.
-		crate::database::authority_change::limit_locks(tx.as_mut(), RETIREMENT_LOCK_WAIT).await?;
-	}
-	let ended = aidash_application::subnodes::end_if_creator_removed(
-		&mut Removal {
-			cascade: Cascade {
-				store,
-				tx: tx.as_mut(),
-			},
-			tenant,
-			policy: None,
-		},
-		creator,
-	)
-	.await;
-	match ended {
-		Ok(true) => {
-			tx.commit().await?;
-			Ok(true)
-		}
-		Ok(false) => {
-			tx.rollback().await?;
-			Ok(false)
-		}
-		Err(error) => {
-			if let Err(rollback) = tx.rollback().await {
-				tracing::debug!(%rollback, "creator removal rollback failed");
+	store
+		.pool
+		.scoped_with(outside, scope, async |tx| {
+			if retryable {
+				// Bound time spent waiting for locks without limiting the cascade itself.
+				crate::database::authority_change::limit_locks(&mut **tx, RETIREMENT_LOCK_WAIT)
+					.await?;
 			}
-			Err(error.into())
-		}
-	}
+			aidash_application::subnodes::end_if_creator_removed(
+				&mut Removal {
+					cascade: Cascade {
+						store,
+						tx: &mut **tx,
+					},
+					tenant,
+					policy: None,
+					catalog: None,
+				},
+				creator,
+			)
+			.await
+			.map_err(Into::into)
+		})
+		.await
 }
 
 /// One active Subnode's creator, as the candidate read sees it.
@@ -283,6 +284,25 @@ struct Removal<'a> {
 	tenant: &'a str,
 	/// The policy `lock_creator` holds a shared lock on.
 	policy: Option<Snapshot>,
+	/// The creating Agent, its Node and their Catalog Approval, as
+	/// `lock_creator` holds it.
+	catalog: Option<(EntityRef, String, Option<bool>)>,
+}
+
+impl Removal<'_> {
+	/// The Agent that created the active Subnodes of this Run, and their Node.
+	async fn creator(
+		&mut self,
+		run: Uuid,
+	) -> aidash_application::Result<Option<(EntityRef, String)>> {
+		let deployment = self.cascade.store.deployment.clone();
+		let creators =
+			active_creators(self.cascade.tx, &deployment, self.tenant, Some(run), None).await?;
+		Ok(creators
+			.into_iter()
+			.next()
+			.map(|creator| (creator.agent, creator.node.to_string())))
+	}
 }
 
 #[async_trait]
@@ -325,30 +345,34 @@ impl CreatorRemovalScope for Removal<'_> {
 		creator: Uuid,
 	) -> aidash_application::Result<Option<(EntityRef, String)>> {
 		// The policy first, shared, as a worker holds it before its Run; then
-		// the creating Run, its active Subnodes and their Runs.
+		// the Catalog Approval, which ranks before the Run (ADR 0256); then the
+		// creating Run, its active Subnodes and their Runs.
 		self.policy =
 			Some(AuthorizationBundle::lock_frozen(self.cascade.tx, self.tenant, false).await?);
+		// A Subnode keeps its creator, so finding it needs no lock.
+		let Some((agent, node)) = self.creator(creator).await? else {
+			return Ok(None);
+		};
+		let enabled = catalog_enabled(self.cascade.tx, self.tenant, &node, &agent, true).await?;
+		self.catalog = Some((agent, node, enabled));
 		crate::apps::execution::repositories::subnodes::lock_for_end(self.cascade.tx, creator)
 			.await?;
-		let deployment = self.cascade.store.deployment.clone();
-		Ok(active_creators(
-			self.cascade.tx,
-			&deployment,
-			self.tenant,
-			Some(creator),
-			None,
-		)
-		.await?
-		.into_iter()
-		.next()
-		.map(|creator| (creator.agent, creator.node.to_string())))
+		self.creator(creator).await
 	}
 	async fn catalog_enabled(
 		&mut self,
 		node: &str,
 		agent: &EntityRef,
 	) -> aidash_application::Result<Option<bool>> {
-		Ok(catalog_enabled(self.cascade.tx, self.tenant, node, agent, true).await?)
+		self.catalog
+			.as_ref()
+			.filter(|(locked, on, _)| locked == agent && on == node)
+			.map(|(_, _, enabled)| *enabled)
+			.ok_or_else(|| {
+				aidash_application::Error::Invalid(
+					"the creator's Catalog Approval is not locked".into(),
+				)
+			})
 	}
 	async fn subject_enabled(&mut self, subject: &str) -> aidash_application::Result<Option<bool>> {
 		let policy = self.policy.as_ref().ok_or_else(|| {

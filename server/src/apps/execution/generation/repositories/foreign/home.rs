@@ -36,7 +36,7 @@ use aidash_domain::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reinhardt::query::{
-	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
+	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::{Value, json};
@@ -51,13 +51,13 @@ pub(crate) struct NativeHome {
 	/// The address of the Node the request arrived at, for a peer's request.
 	pub receiver: Option<String>,
 }
-struct Scope {
-	access: Access,
+struct Scope<'a> {
+	access: &'a mut Access,
 }
-impl Scope {
+impl Scope<'_> {
 	fn guard(&mut self) -> NativeForeignGuard<'_> {
 		NativeForeignGuard {
-			access: &mut self.access,
+			access: self.access,
 		}
 	}
 }
@@ -68,7 +68,9 @@ impl NativeHome {
 	fn tenancy(&self) -> crate::Result<TenancyScope> {
 		match &self.actor {
 			Some(Actor::Subject(identity)) => identity.tenancy(),
-			Some(Actor::DeploymentAdministrator) => Err(crate::Error::Forbidden),
+			Some(Actor::DeploymentAdministrator) => Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			)),
 			None => Ok(TenancyScope::Deployment(
 				aidash_application::tenancy::DeploymentScopeReason::FederationInbound,
 			)),
@@ -113,38 +115,88 @@ impl HomeGenerationRepository for NativeHome {
 			.fetch_optional(f.store.pool.in_scope(&self.tenancy()?))
 			.await?
 		}
-		.ok_or(Error::Forbidden);
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 		Ok(row?.into())
 	}
-	async fn begin(&self) -> Result<Box<dyn HomeGenerationScope>> {
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn HomeGenerationScope,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
 		let Some(Actor::Subject(identity)) = &self.actor else {
-			return Err(aidash_application::Error::Forbidden);
+			return Box::pin(async {
+				Err(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				))
+			});
 		};
-		Ok(Box::new(Scope {
-			access: Access::begin(&self.federation.store, identity).await?,
-		}))
+		let fut = Access::scoped_boxed_mode(
+			outside,
+			&self.federation.store,
+			identity,
+			false,
+			move |access, _within| {
+				Box::pin(async move {
+					let mut scope = Scope { access };
+					work(&mut scope, std::marker::PhantomData)
+						.await
+						.map_err(Error::from)
+				})
+			},
+		);
+		Box::pin(async move { fut.await.map_err(Into::into) })
 	}
-	async fn begin_saved(
-		&self,
-		record: &Record,
+	fn with_saved<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		record: &'o Record,
 		exclusive: bool,
-	) -> Result<Box<dyn HomeGenerationScope>> {
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn HomeGenerationScope,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		let store = &self.federation.store;
 		let identity = SubjectIdentity {
 			http_session: None,
 			credential_id: record.credential_id,
 			tenant: record.tenant.clone(),
 			subject: record.root_subject.clone(),
 		};
-		let access = if exclusive {
-			Access::begin_exclusive(&self.federation.store, &identity).await?
-		} else {
-			Access::begin(&self.federation.store, &identity).await?
-		};
-		Ok(Box::new(Scope { access }))
+		let fut = Access::scoped_boxed_exclusive(
+			outside,
+			store,
+			&identity,
+			exclusive,
+			move |access, _within| {
+				Box::pin(async move {
+					let mut scope = Scope { access };
+					work(&mut scope, std::marker::PhantomData)
+						.await
+						.map_err(Error::from)
+				})
+			},
+		);
+		Box::pin(async move { fut.await.map_err(Into::into) })
 	}
 	async fn prepare(&self, home: &str, target: &str, id: Uuid) -> Result<Prepared> {
 		let Some(Actor::Subject(identity)) = &self.actor else {
-			return Err(Error::Forbidden.into());
+			return Err(
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ActorNotAllowed).into(),
+			);
 		};
 		let home = aidash_domain::nodes::NodeAddress::parse(home)?;
 		peer::authority_request(
@@ -162,7 +214,7 @@ impl HomeGenerationRepository for NativeHome {
 	}
 }
 #[async_trait]
-impl ForeignGenerationGuard for Scope {
+impl ForeignGenerationGuard for Scope<'_> {
 	fn authority(&self) -> Authority {
 		Authority {
 			tenant: self.access.identity.tenant.clone(),
@@ -199,7 +251,7 @@ impl ForeignGenerationGuard for Scope {
 	}
 }
 #[async_trait]
-impl HomeGenerationScope for Scope {
+impl HomeGenerationScope for Scope<'_> {
 	fn home_address(&self) -> String {
 		self.access.node_reference().to_owned()
 	}
@@ -213,7 +265,7 @@ impl HomeGenerationScope for Scope {
 		&mut self.access.snapshot
 	}
 	async fn inherit_task_origin(&mut self, id: Uuid) -> Result<()> {
-		crate::authorization::execution::inherit_task_origin(&mut self.access, id).await?;
+		crate::authorization::execution::inherit_task_origin(self.access, id).await?;
 		Ok(())
 	}
 	async fn task(&mut self, id: Uuid) -> Result<Task> {
@@ -221,10 +273,12 @@ impl HomeGenerationScope for Scope {
 	}
 	async fn task_row(&mut self, id: Uuid) -> Result<Task> {
 		use aidash_application::ports::authorization::visibility::resources::ResourceAccessScope as _;
-		crate::bootstrap::run_visibility_scope(&mut self.access)
+		crate::bootstrap::run_visibility_scope(self.access)
 			.task_any(id)
 			.await?
-			.ok_or(aidash_application::Error::Forbidden)
+			.ok_or(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))
 	}
 	async fn insert(&mut self, intent: &Intent) -> Result<()> {
 		let access = &mut self.access;
@@ -292,20 +346,21 @@ impl HomeGenerationScope for Scope {
 	async fn current(&mut self, id: Uuid) -> Result<Record> {
 		let access = &mut self.access;
 		let current: StoredIntent = {
-			let query_bind_1 = id;
-			crate::database::native::query_as(
-				&Query::select()
-					.column(Asterisk)
-					.from(Alias::new("generation_remote_intents"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id=?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.lock(LockType::Share)
-					.to_string(PostgresQueryBuilder),
+			let mut query = Query::select();
+			query
+				.column(Asterisk)
+				.from(Alias::new("generation_remote_intents"))
+				.and_where(Expr::col("id").eq(Expr::value(id)));
+			let row = crate::database::lock_order::query_one(
+				access.tx.as_mut(),
+				crate::database::lock_order::LockResource::GenerationRemoteIntents,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				query,
 			)
-			.fetch_one(&mut **access.tx)
-			.await?
+			.await?;
+			crate::database::native::Decode::decode(&row, &[])?
 		};
 		Ok(current.into())
 	}
@@ -369,17 +424,6 @@ impl HomeGenerationScope for Scope {
 		set_cancelled_in(&mut **self.access.tx, id)
 			.await
 			.map_err(Into::into)
-	}
-
-	async fn finish(self: Box<Self>) -> Result<()> {
-		self.access.finish(Ok(())).await.map_err(Into::into)
-	}
-	async fn abort(self: Box<Self>, error: aidash_application::Error) -> aidash_application::Error {
-		self.access
-			.finish::<()>(Err(error.into()))
-			.await
-			.expect_err("aborting an authority session cannot succeed")
-			.into()
 	}
 }
 

@@ -14,6 +14,16 @@ pub(crate) struct WebRequest {
 
 #[async_trait]
 impl Tool for WebRequest {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		_replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		// A response of any HTTP status is what was asked for; only a receipt that names a
+		// refusal says the request went wrong.
+		aidash_domain::tool::ReceiptRefusal::result(&receipt)
+			.unwrap_or(aidash_domain::agent_result::AgentResult::Done { data: receipt })
+	}
 	fn contract(&self) -> ToolContract {
 		aidash_domain::tool::builtin_contract(WEB_REQUEST_OPERATION).expect("Web request contract")
 	}
@@ -26,8 +36,18 @@ impl Tool for WebRequest {
 		false
 	}
 
-	async fn invoke(&self, ctx: &ToolContext, input: Value, _key: &str) -> Result<Value> {
-		let authority = ctx.home.tool_authority().ok_or(Error::Forbidden)?;
-		authority.web_request(&ctx.store, &ctx.run, input).await
+	async fn invoke(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		ctx: &ToolContext,
+		input: Value,
+		_key: &str,
+	) -> Result<Value> {
+		let authority = ctx.home.tool_authority().ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
+		authority
+			.web_request(outside, &ctx.store, &ctx.run, input)
+			.await
 	}
 }

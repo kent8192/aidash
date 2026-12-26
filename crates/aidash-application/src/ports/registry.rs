@@ -66,7 +66,9 @@ pub trait DefinitionLookup: Send {
 	/// A Source can bind only what the person registering it may read, because
 	/// whoever may run its Agent can then read it too (ADR 0114).
 	async fn require_reference_read(&mut self, _: uuid::Uuid) -> Result<()> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))
 	}
 	/// The Tenant's stored Agent Plugin copy with this tree digest, as registration and
 	/// admission read it. A lookup that never stores plugins refuses.
@@ -82,7 +84,9 @@ pub trait DefinitionLookup: Send {
 		&mut self,
 		_: &aidash_domain::registry::Projection,
 	) -> Result<()> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CapabilityUnapproved,
+		))
 	}
 	async fn executor_kind(&mut self, id: &str, version: &str) -> Result<Option<String>> {
 		Ok(Some(self.definition(id, version).await?.kind))
@@ -119,6 +123,12 @@ pub trait DefinitionWriter: DefinitionLookup {
 	/// build's (ADR 0202). Only startup seeding calls this. A writer that
 	/// serves Tenant registration keeps the default, which refuses: Tenant
 	/// entries stay immutable per version.
+	/// Called before `seed` locks `Registry` rows in ascending key order so a
+	/// carrying writer can take earlier locks (such as Node inventory) and
+	/// return any carry-source `(id, version)` keys to include in that sort.
+	async fn prepare_seed(&mut self, _entries: &[Entry]) -> Result<Vec<(String, String)>> {
+		Ok(Vec::new())
+	}
 	async fn replace_system_definition(&mut self, _entry: &Entry) -> Result<()> {
 		Err(crate::Error::Conflict(
 			"published versions are immutable; choose a new version".into(),
@@ -175,10 +185,14 @@ pub trait PrivateKnowledgeRead: Send {
 pub trait PrivateKnowledgeScope: RegistrationScope + PrivateKnowledgeRead {
 	async fn insert_documents(&mut self, entry: &Entry, documents: Value) -> Result<()>;
 	async fn insert_image_index(&mut self, _entry: &Entry, _index: Value) -> Result<()> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn insert_image_data(&mut self, _entry: &Entry, _data: Value) -> Result<()> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// Store the extracted texts the canonical records of `entry` describe.
 	async fn insert_texts(
@@ -186,7 +200,9 @@ pub trait PrivateKnowledgeScope: RegistrationScope + PrivateKnowledgeRead {
 		_entry: &Entry,
 		_texts: Vec<aidash_domain::registry::knowledge::StoredText>,
 	) -> Result<()> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// Record the extractions of `entry`'s uploaded documents, each with the
 	/// object that keeps its original.
@@ -195,7 +211,9 @@ pub trait PrivateKnowledgeScope: RegistrationScope + PrivateKnowledgeRead {
 		_entry: &Entry,
 		_extractions: Vec<(aidash_domain::registry::knowledge::NewExtraction, Uuid)>,
 	) -> Result<()> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 }
 

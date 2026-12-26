@@ -93,11 +93,12 @@ def pdf(source, output):
 FORMATS = {'.docx': word, '.xlsx': excel, '.pptx': powerpoint, '.pdf': pdf}
 
 
-def convert(root, directory, action, source_name, output_name):
+def convert(root, directory, action, source_name, output_name, *, isolated=False):
     source = (directory / source_name).resolve(strict=True)
     target = directory / output_name
     parent = target.parent.resolve(strict=True)
-    if not source.is_relative_to(root) or not parent.is_relative_to(root) or not source.is_file():
+    permitted = source == Path('/references/original') if isolated else source.is_relative_to(root)
+    if not permitted or not parent.is_relative_to(root) or not source.is_file():
         raise ValueError('Paths must resolve to a regular input file and output directory in Scratch Space.')
     target = parent / target.name
     if target.exists() or target.is_symlink():
@@ -134,7 +135,8 @@ def main(root=Path('/work')):
     args = parser.parse_args()
     try:
         scratch = root.resolve()
-        result = convert(scratch, scratch, args.action, args.source, args.output)
+        result = convert(scratch, scratch, args.action, args.source, args.output,
+                         isolated=os.environ.get('AIDASH_ISOLATED_DOCUMENT') == '1')
     except Exception as error:
         parser.exit(1, f'{error}\n')
     print(json.dumps(result, ensure_ascii=False))

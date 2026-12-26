@@ -8,14 +8,27 @@ async fn an_origin_outside_the_committed_grant_is_denied_before_dns_resolution()
 		origins: vec!["https://not-resolvable.invalid".into()],
 		output_bytes: 128,
 	};
-	let result = OutboundHttp
-		.fetch(
-			"https://not-resolvable.invalid/",
-			&json!(["https://example.com"]),
-			&policy,
-		)
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				OutboundHttp
+					.fetch(
+						outside,
+						"https://not-resolvable.invalid/",
+						&json!(["https://example.com"]),
+						&policy,
+					)
+					.await
+			},
+		))
 		.await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied
+		))
+	));
 }
 
 #[rstest]
@@ -25,10 +38,27 @@ async fn a_private_dns_answer_is_denied_before_any_http_channel_is_created() {
 		origins: vec!["https://127.0.0.1".into()],
 		output_bytes: 128,
 	};
-	let result = OutboundHttp
-		.fetch("https://127.0.0.1/", &json!(["https://127.0.0.1"]), &policy)
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				OutboundHttp
+					.fetch(
+						outside,
+						"https://127.0.0.1/",
+						&json!(["https://127.0.0.1"]),
+						&policy,
+					)
+					.await
+			},
+		))
 		.await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied
+		))
+	));
 }
 
 #[rstest]
@@ -38,12 +68,20 @@ async fn rejected_url_credentials_do_not_enter_transport_error_text() {
 		origins: vec!["https://example.com".into()],
 		output_bytes: 128,
 	};
-	let error = OutboundHttp
-		.fetch(
-			"https://user:sentinel@example.com/",
-			&json!(["https://example.com"]),
-			&policy,
-		)
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				OutboundHttp
+					.fetch(
+						outside,
+						"https://user:sentinel@example.com/",
+						&json!(["https://example.com"]),
+						&policy,
+					)
+					.await
+			},
+		))
 		.await
 		.unwrap_err();
 	assert!(matches!(

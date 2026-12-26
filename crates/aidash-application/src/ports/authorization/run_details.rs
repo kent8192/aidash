@@ -1,8 +1,8 @@
 //! A Run inspection holds one current disclosure transaction through its bounded projection.
 use crate::Result;
 use aidash_domain::{
-	RawRun, RunInspection, RunMetadata, invocation::InvocationSummary, policy::Resource,
-	run_state::RunReadsBlock,
+	RawRun, RunInspection, RunMetadata, context::lifecycle::JournalState,
+	invocation::InvocationSummary, policy::Resource, run_state::RunReadsBlock,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -12,6 +12,8 @@ pub struct RunDetails {
 	pub intervention: Option<aidash_domain::intervention::Summary>,
 	pub intervention_detail: Option<String>,
 	pub memory_notice_received: bool,
+	/// Why the journal events are gone, or `None` while they can be inspected.
+	pub journal_state: Option<JournalState>,
 	pub provider_tool_activity: Vec<aidash_domain::tool::provider_tools::Activity>,
 	pub egress_requests: Vec<aidash_domain::egress::RequestRecord>,
 	pub egress_waits: Vec<EgressWait>,
@@ -115,6 +117,10 @@ pub trait RunDetailsScope: Send {
 	async fn memory_notice_received(&mut self, _id: Uuid) -> Result<bool> {
 		Ok(false)
 	}
+	/// The state of a Context Journal whose events have left the database.
+	async fn journal_state(&mut self, _id: Uuid) -> Result<Option<JournalState>> {
+		Ok(None)
+	}
 	async fn provider_tool_activity(
 		&mut self,
 		_id: Uuid,
@@ -126,14 +132,21 @@ pub trait RunDetailsScope: Send {
 	async fn memory(&mut self, run: &RunMetadata)
 	-> Result<Option<aidash_domain::memory::Binding>>;
 	async fn media_input_routes(&mut self, run: &RunMetadata) -> Result<Vec<Vec<String>>>;
-	async fn finish(self: Box<Self>, result: Result<RunDetails>) -> Result<RunDetails>;
-	/// Finish a visibility decision that read no diagnostics.
-	async fn finish_visible(
-		self: Box<Self>,
-		result: Result<RunInspection>,
-	) -> Result<RunInspection>;
 }
-#[async_trait]
+/// Work that borrows one [`RunDetailsScope`] and leaves the transaction with its scope.
+pub type RunDetailsScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn RunDetailsScope,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 pub trait RunDetailsRepository: Send + Sync {
-	async fn begin(&self) -> Result<Box<dyn RunDetailsScope + '_>>;
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		work: RunDetailsScopeWork<'o>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 }

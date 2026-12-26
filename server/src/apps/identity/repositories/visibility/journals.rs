@@ -113,14 +113,6 @@ impl ReadJournalScope for Reads<'_> {
 			.await;
 		result.map_err(Into::into)
 	}
-	async fn record_registry(
-		&mut self,
-		run: Uuid,
-		ids: Vec<String>,
-		versions: Vec<String>,
-	) -> Result<()> {
-		self.record_registry_reads(run, ids, versions, false).await
-	}
 }
 
 impl Reads<'_> {
@@ -131,67 +123,79 @@ impl Reads<'_> {
 		versions: Vec<String>,
 		run_only: bool,
 	) -> Result<()> {
-		let result = self
-			.access
-			.commit_read_membership(async |tx| {
-				{
-					let query_bind_1 = run;
-					let query_bind_2 = ids;
-					let query_bind_3 = versions;
-					let conflict = OnConflict::columns(["run_id", "entry_id", "entry_version"]);
-					let conflict = if run_only {
-						conflict.do_nothing()
-					} else {
-						// An ordinary Registry read of the same revision remains inheritable.
-						conflict
-							.update_columns(["run_only"])
-							.action_and_where(Expr::col((
-								"authorization_run_registry_reads",
-								"run_only",
-							)))
-					};
-					crate::database::native::query(
-						&Query::insert()
-							.into_table(Alias::new("authorization_run_registry_reads"))
-							.columns([
-								Alias::new("run_id"),
-								Alias::new("entry_id"),
-								Alias::new("entry_version"),
-								Alias::new("tenant"),
-								Alias::new("run_only"),
-							])
-							.from_subquery(
-								Query::select()
+		self.access
+			.record_registry_reads(RegistryReads {
+				run,
+				ids,
+				versions,
+				run_only,
+			})
+			.await
+			.map_err(Into::into)
+	}
+}
+
+/// The Registry entries a Run read, on their way to its journal.
+pub(crate) struct RegistryReads {
+	run: Uuid,
+	ids: Vec<String>,
+	versions: Vec<String>,
+	run_only: bool,
+}
+
+impl RegistryReads {
+	pub(crate) async fn write(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+	) -> NativeResult<()> {
+		let conflict = OnConflict::columns(["run_id", "entry_id", "entry_version"]);
+		let conflict = if self.run_only {
+			conflict.do_nothing()
+		} else {
+			// An ordinary Registry read of the same revision remains inheritable.
+			conflict
+				.update_columns(["run_only"])
+				.action_and_where(Expr::col(("authorization_run_registry_reads", "run_only")))
+		};
+		crate::database::native::query(
+			&Query::insert()
+				.into_table(Alias::new("authorization_run_registry_reads"))
+				.columns([
+					Alias::new("run_id"),
+					Alias::new("entry_id"),
+					Alias::new("entry_version"),
+					Alias::new("tenant"),
+					Alias::new("run_only"),
+				])
+				.from_subquery(
+					Query::select()
 								.distinct()
 								// DISTINCT resolves an untyped literal to text, so the Run id is cast.
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?::uuid)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
+									vec![Expr::value(self.run).into()],
 								))
 								.expr(SimpleExpr::CustomWithExpr(
 									"(unnest(?::text[]))".to_owned(),
-									vec![crate::database::text_array(query_bind_2.to_owned())],
+									vec![crate::database::text_array(self.ids.clone())],
 								))
 								.expr(SimpleExpr::CustomWithExpr(
 									"(unnest(?::text[]))".to_owned(),
-									vec![crate::database::text_array(query_bind_3.to_owned())],
+									vec![crate::database::text_array(self.versions.clone())],
 								))
 								.expr(crate::database::scope::tenant())
-								.expr(Expr::value(run_only))
+								.expr(Expr::value(self.run_only))
 								.to_owned(),
-							)
-							.on_conflict(conflict)
-							.to_string(PostgresQueryBuilder),
-					)
-					.execute(tx)
-					.await?
-				};
-				Ok(())
-			})
-			.await;
-		result.map_err(Into::into)
+				)
+				.on_conflict(conflict)
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(tx)
+		.await?;
+		Ok(())
 	}
 }
+
 #[async_trait]
 impl GrantJournalScope for Reads<'_> {
 	async fn remote_semantic_sources(&mut self, grant: Uuid) -> Result<()> {

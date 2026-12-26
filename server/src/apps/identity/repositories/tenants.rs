@@ -67,20 +67,19 @@ pub(crate) struct Created {
 /// Serializes one External Identity's creations so concurrent requests at a
 /// limit cannot all pass the count.
 pub(crate) async fn lock_creator(tx: &mut dyn TransactionExecutor, identity: Uuid) -> Result<()> {
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![
-					Expr::value(identity.to_string()).into(),
-					Expr::value(23_800_238_i64).into(),
-				],
-			)],
-		))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
-	Ok(())
+	crate::database::lock_order::advisory_xact(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryTenantCreation,
+		crate::database::lock_order::LockKey::Uuid(identity),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![
+				Expr::value(identity.to_string()).into(),
+				Expr::value(23_800_238_i64).into(),
+			],
+		)],
+	)
+	.await
 }
 
 /// The creation times within the last hour, and the number not purged, of the
@@ -145,41 +144,52 @@ async fn insert_root(
 	creator: Creator,
 ) -> Result<(String, DateTime<Utc>)> {
 	let now = database_time(tx).await?;
+	// A new Tenant starts in its creator's zone, when one is known (#1867).
+	let default_time_zone = match creator.identity() {
+		Some(identity) => super::time_zones::person(tx, identity).await?,
+		None => None,
+	};
 	for _ in 0..8 {
 		let name = TenantName::from_entropy(*Uuid::new_v4().as_bytes()).into_string();
-		let (sql, values) = Query::insert()
-			.into_table(Alias::new(Tenant::table_name()))
-			.columns(
-				[
-					"name",
-					"label",
-					"personal",
-					"created_at",
-					"created_by_kind",
-					"created_by_identity",
-				]
-				.map(Alias::new),
-			)
-			.values_panic([
-				IntoValue::into_value(name.clone()),
-				IntoValue::into_value(label.to_owned()),
-				IntoValue::into_value(personal),
-				IntoValue::into_value(now),
-				IntoValue::into_value(creator.kind()),
-				IntoValue::into_value(creator.identity()),
-			])
-			.on_conflict(
-				OnConflict::column(Alias::new("name"))
-					.do_nothing()
-					.to_owned(),
-			)
-			.build(PostgresQueryBuilder);
-		if tx
-			.execute(&sql, convert_values(values))
-			.await?
-			.rows_affected
-			== 1
-		{
+		// The drawn name is new, so nobody else can hold this row, and reading
+		// it again in this transaction follows no lock order (ADR 0256).
+		let inserted = crate::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Tenants,
+			crate::database::lock_order::LockKey::Text(name.clone()),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"name",
+							"label",
+							"personal",
+							"created_at",
+							"created_by_kind",
+							"created_by_identity",
+							"default_time_zone",
+						]
+						.map(Alias::new),
+					)
+					.values_panic([
+						IntoValue::into_value(name.clone()),
+						IntoValue::into_value(label.to_owned()),
+						IntoValue::into_value(personal),
+						IntoValue::into_value(now),
+						IntoValue::into_value(creator.kind()),
+						IntoValue::into_value(creator.identity()),
+						IntoValue::into_value(default_time_zone.clone()),
+					])
+					.on_conflict(
+						OnConflict::column(Alias::new("name"))
+							.do_nothing()
+							.to_owned(),
+					);
+			},
+		)
+		.await?;
+		if inserted == 1 {
 			return Ok((name, now));
 		}
 	}

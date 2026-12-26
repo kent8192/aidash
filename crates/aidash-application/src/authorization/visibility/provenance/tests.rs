@@ -1,8 +1,8 @@
 use super::*;
-use crate::ports::authorization::visibility::provenance::MemoryCause;
 use crate::ports::authorization::visibility::{
 	provenance::RecordedRead, resources::ResourceVisibilityScope,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	Conversation, HumanRequest, Message, RunMetadata, Task,
 	generation::requests::Request,
@@ -32,7 +32,6 @@ struct Scope {
 	silent_remote: bool,
 	row_silence: Option<String>,
 	fail: Option<&'static str>,
-	memory_cause: Option<crate::ports::authorization::visibility::provenance::MemoryCause>,
 }
 #[fixture]
 fn scope() -> Scope {
@@ -54,7 +53,6 @@ fn scope() -> Scope {
 		silent_remote: false,
 		row_silence: None,
 		fail: None,
-		memory_cause: None,
 	}
 }
 impl Scope {
@@ -168,7 +166,7 @@ impl ReadProvenanceScope for Scope {
 		self.calls
 			.push(format!("catalog:{}:{}", reference.id, reference.version));
 		if self.denied == Some("catalog") {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 		}
 		Ok(())
 	}
@@ -190,11 +188,6 @@ impl ReadProvenanceScope for Scope {
 	async fn semantic_reads(&mut self, run: Uuid) -> Result<bool> {
 		self.touch("semantic")?;
 		Ok(self.denied != Some("semantic") && !self.invalid_runs.contains_key(&run))
-	}
-	fn take_memory_cause(
-		&mut self,
-	) -> Option<crate::ports::authorization::visibility::provenance::MemoryCause> {
-		self.memory_cause.take()
 	}
 	async fn semantic_invalidity(
 		&mut self,
@@ -1068,31 +1061,6 @@ async fn a_silent_remote_read_does_not_hide_a_semantic_refusal(mut scope: Scope)
 		Some(ReadBlock::SemanticRead)
 	);
 	assert_eq!(scope.row_silence, None);
-}
-
-#[rstest]
-#[tokio::test]
-async fn a_refused_memory_fact_names_the_run_that_recalled_it(
-	mut scope: Scope,
-	#[values(
-		MemoryCause::Thread(Uuid::from_u128(9)),
-		MemoryCause::File,
-		MemoryCause::Bound,
-		MemoryCause::Unsourced
-	)]
-	cause: MemoryCause,
-) {
-	scope.denied = Some("semantic");
-	scope.memory_cause = Some(cause);
-	assert_eq!(
-		run_reads_block(&mut scope, Uuid::from_u128(1))
-			.await
-			.unwrap(),
-		Some(ReadBlock::Memory {
-			run: Uuid::from_u128(1),
-			cause
-		})
-	);
 }
 
 #[rstest]

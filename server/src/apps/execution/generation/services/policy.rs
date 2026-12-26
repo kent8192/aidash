@@ -1,5 +1,5 @@
 //! Native callers share portable policy validation and persistence adapters.
-pub(crate) use crate::apps::execution::generation::repositories::policy::load;
+pub(crate) use crate::apps::execution::generation::repositories::policy::{load, read};
 pub use aidash_domain::generation::policy::{Embedding, Limits, Permissions, Policy, Spec};
 pub fn validate(
 	spec: &Spec,

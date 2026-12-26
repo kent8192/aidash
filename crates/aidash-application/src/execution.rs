@@ -1,10 +1,12 @@
 //! Execution planning shared by HTTP-started and background-worker runs.
 use crate::{Error, Result};
 use aidash_domain::{
+	agent_result::Recorded,
 	context::{self, Context, ContextEvent},
 	entities::*,
 	model::ModelConfig,
 	tool::{Continuation, ResultFitting, ToolContract, ToolUseMode, builtin_contract},
+	wait::{BoundedWaitSeconds, ToolContinuation, WaitReceipt},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -98,17 +100,11 @@ pub fn run_message_page(
 				.saturating_add(comma_size)
 				.saturating_add(entry.to_string().len());
 		}
-		if next_size > limit || (!entries.is_empty() && next_content_size > limit) {
-			if entries.is_empty() {
-				if next_size > limit {
-					return Err(Error::Invalid(
-						"run message reference exceeds the model context limit".into(),
-					));
-				}
-			} else {
-				has_more = true;
-				break;
-			}
+		// The first reference is mandatory even if the optional page quota
+		// has been exhausted by fixed instructions. Keep later messages queued.
+		if !entries.is_empty() && (next_size > limit || next_content_size > limit) {
+			has_more = true;
+			break;
 		}
 		encoded_size = next_size;
 		content_size = next_content_size;
@@ -154,7 +150,11 @@ pub fn message_read_range_for(
 	};
 	if contract.behavior.fitting != Some(ResultFitting::ThreadRecord)
 		|| call.arguments["kind"] != "message"
-		|| output["kind"] != "message"
+	{
+		return None;
+	}
+	let output = Recorded::read(output)?.data()?;
+	if output["kind"] != "message"
 		|| output["encoding"] != "json"
 		|| call.arguments["id"] != output["id"]
 	{
@@ -330,21 +330,10 @@ pub fn thread_read_plan_result(
 	tool_result_plan(pending, ResultFitting::ThreadRecord, call, step, cursor)
 }
 
-pub fn fit_thread_read_chars(
-	context: &Context,
-	call: &aidash_domain::provider::ToolCall,
-	output: &Value,
-	budget: ThreadReadFitBudget,
-) -> Result<Option<usize>> {
-	Ok(fit_tool_result(
-		context,
-		call,
-		"max_chars",
-		budget,
-		0,
-		|chars| thread_read_result(output, budget.requested, budget.offset, chars),
-	))
-}
+/// The Tool event `call` would be recorded as with the receipt a fit proposes. The Harness
+/// builds it with the function that records the result, so what fits is what is recorded.
+pub type ProposedEvent<'a> =
+	dyn Fn(&aidash_domain::provider::ToolCall, Value) -> Result<ContextEvent> + Send + Sync + 'a;
 
 /// Measure the complete call/result envelope, reserving space for remaining calls.
 pub fn tool_result_fits(
@@ -353,11 +342,12 @@ pub fn tool_result_fits(
 	parameter: &str,
 	size: usize,
 	output: Value,
+	event: &ProposedEvent<'_>,
 	budget: ThreadReadFitBudget,
-) -> bool {
+) -> Result<bool> {
 	let mut bounded = call.clone();
 	bounded.arguments[parameter] = json!(size);
-	tool_event_fits(context, &ContextEvent::tool(bounded, output), budget)
+	Ok(tool_event_fits(context, &event(&bounded, output)?, budget))
 }
 
 /// Whether one recorded tool event fits the request, reserving space for the
@@ -384,28 +374,33 @@ pub fn fit_tool_result(
 	budget: ThreadReadFitBudget,
 	minimum: usize,
 	result: impl Fn(usize) -> Value,
-) -> Option<usize> {
-	let fits = |size| tool_result_fits(context, call, parameter, size, result(size), budget);
+	event: &ProposedEvent<'_>,
+) -> Result<Option<usize>> {
+	let fits = |size| tool_result_fits(context, call, parameter, size, result(size), event, budget);
 	largest_fit(minimum.min(budget.requested), budget.requested, fits)
 }
 
 /// The largest size in `minimum..=requested` that fits, assuming smaller sizes
 /// never grow the result. Below a viable `minimum`, only an empty result is tried.
-fn largest_fit(minimum: usize, requested: usize, fits: impl Fn(usize) -> bool) -> Option<usize> {
-	if !fits(minimum) {
-		return (minimum > 0 && fits(0)).then_some(0);
+fn largest_fit(
+	minimum: usize,
+	requested: usize,
+	fits: impl Fn(usize) -> Result<bool>,
+) -> Result<Option<usize>> {
+	if !fits(minimum)? {
+		return Ok((minimum > 0 && fits(0)?).then_some(0));
 	}
 	let mut low = minimum;
 	let mut high = requested;
 	while low < high {
 		let middle = low + (high - low).div_ceil(2);
-		if fits(middle) {
+		if fits(middle)? {
 			low = middle;
 		} else {
 			high = middle - 1;
 		}
 	}
-	Some(low)
+	Ok(Some(low))
 }
 
 /// The first page offset of a `capability_search` call. An invalid cursor is
@@ -446,14 +441,15 @@ pub fn fit_capability_search(
 	context: &Context,
 	call: &aidash_domain::provider::ToolCall,
 	output: &Value,
+	event: &ProposedEvent<'_>,
 	budget: ThreadReadFitBudget,
-) -> Option<Value> {
+) -> Result<Option<Value>> {
 	fit_capability_search_page(output, budget.offset, |page| {
-		tool_event_fits(
+		Ok(tool_event_fits(
 			context,
-			&ContextEvent::tool(call.clone(), page.clone()),
+			&event(call, page.clone())?,
 			budget,
-		)
+		))
 	})
 }
 
@@ -462,11 +458,11 @@ pub fn fit_capability_search(
 pub fn fit_capability_search_page(
 	output: &Value,
 	offset: usize,
-	fits: impl Fn(&Value) -> bool,
-) -> Option<Value> {
+	fits: impl Fn(&Value) -> Result<bool>,
+) -> Result<Option<Value>> {
 	let returned = output["results"].as_array().map_or(0, Vec::len);
 	let page = |kept| capability_search_result(output, offset, kept);
-	largest_fit(returned.min(1), returned, |kept| fits(&page(kept))).map(page)
+	Ok(largest_fit(returned.min(1), returned, |kept| fits(&page(kept)))?.map(page))
 }
 
 pub fn thread_read_result(output: &Value, requested: usize, offset: usize, chars: usize) -> Value {
@@ -588,17 +584,6 @@ pub fn skill_read_result(output: &Value, chars: usize) -> Value {
 		);
 	}
 	result
-}
-
-pub fn fit_skill_read_chars(
-	context: &Context,
-	call: &aidash_domain::provider::ToolCall,
-	output: &Value,
-	budget: ThreadReadFitBudget,
-) -> Option<usize> {
-	fit_tool_result(context, call, "max_chars", budget, 1, |chars| {
-		skill_read_result(output, chars)
-	})
 }
 
 pub fn force_thread_read_compaction_window(window: usize, minimum_request: usize) -> usize {
@@ -768,35 +753,9 @@ pub fn defer_result(
 	(state, event)
 }
 
-pub fn workspace_observation_event_fits(
-	context: &Context,
-	call: &aidash_domain::provider::ToolCall,
-	limit: usize,
-	output: &Value,
-	request_tokens: usize,
-	request_window: usize,
-	remaining_calls: usize,
-) -> bool {
-	tool_result_fits(
-		context,
-		call,
-		"limit",
-		limit,
-		output.clone(),
-		ThreadReadFitBudget {
-			requested: limit,
-			offset: 0,
-			request_tokens,
-			request_window,
-			remaining_calls,
-		},
-	)
-}
-
 pub fn choose_inference_media(
 	selected_parts: Vec<aidash_domain::provider::ContentPart>,
 	human_parts: Vec<aidash_domain::provider::ContentPart>,
-	headroom: usize,
 	human_batch_present: bool,
 	model: &ModelConfig,
 ) -> (Vec<aidash_domain::provider::ContentPart>, bool) {
@@ -804,7 +763,7 @@ pub fn choose_inference_media(
 	let selected_count = combined.len();
 	combined.extend(human_parts);
 	let defer_selected = human_batch_present
-		&& (media_request_headroom(headroom, &combined, model).is_err()
+		&& (media::check_limits(model, &combined).is_err()
 			|| !model.has_current_media_route_for_parts(&combined));
 	(
 		if defer_selected {
@@ -816,52 +775,6 @@ pub fn choose_inference_media(
 	)
 }
 
-pub fn media_request_headroom(
-	headroom: usize,
-	parts: &[aidash_domain::provider::ContentPart],
-	model: &ModelConfig,
-) -> Result<()> {
-	media::check_limits(model, parts)?;
-	let request = media::run_media_budget_request(model, Vec::new());
-	request
-		.ensure_fits_with_parts(headroom, parts)
-		.map_err(Into::into)
-}
-
-pub fn encoded_run_message_reservation(messages: &[Value]) -> usize {
-	if messages.is_empty() {
-		return 0;
-	}
-	let estimate = |current: Value| {
-		aidash_domain::provider::ModelRequest {
-			provider_tools: vec![],
-			instructions: String::new(),
-			context: json!({
-				"current":current,
-				"summary":"",
-				"run_message_summary":"",
-				"history":[]
-			})
-			.into(),
-			tools: Vec::new(),
-			max_output_tokens: 0,
-			response_format: None,
-			media_anchors: Default::default(),
-			content_parts: Vec::new(),
-			cache_scope: None,
-			cache_breakpoints: false,
-			tool_choice_none: false,
-			in_history_exposure: false,
-			routing_run: None,
-			disable_provider_transforms: false,
-			input_format: Default::default(),
-			estimate: Default::default(),
-		}
-		.estimated_total_tokens()
-	};
-	estimate(json!({"run_messages":messages})).saturating_sub(estimate(json!({})))
-}
-
 pub fn read_only_after_model_media_selection(name: &str) -> bool {
 	builtin_contract(name)
 		.is_some_and(|contract| contract.behavior.permits(ToolUseMode::MediaPending))
@@ -871,8 +784,7 @@ pub fn pending_selected_media(pending: &ToolCallState) -> Vec<aidash_domain::med
 	pending.selected_media()
 }
 
-pub fn check_model_media_headroom(
-	headroom: usize,
+pub fn validate_selected_media(
 	parts: Vec<aidash_domain::provider::ContentPart>,
 	model: &ModelConfig,
 ) -> Result<()> {
@@ -885,11 +797,15 @@ pub fn check_model_media_headroom(
 			model.model_id
 		)));
 	}
-	request.ensure_fits(headroom).map_err(Into::into)
+	Ok(())
 }
 
 pub fn media_observation_budget(pending: &ToolCallState) -> usize {
-	(pending.request_window / 16).clamp(256, 4096)
+	observation_budget(pending.request_window)
+}
+
+pub(crate) fn observation_budget(window: usize) -> usize {
+	(window / 16).clamp(256, 4096)
 }
 
 pub fn record_media_observation(
@@ -918,22 +834,37 @@ pub fn record_media_observation(
 			end -= 1;
 		}
 	}
+	// Pinned ADR 0203 Runs keep history strictly append-only; removing
+	// already-sent observations without a rewrite boundary breaks the prefix.
+	// Compaction trims them instead.
+	if context.cache_features().rendering {
+		return;
+	}
+	trim_media_observations(context, budget, u64::MAX);
+}
+
+/// Keep the newest model observations within `budget`. Only entries up to
+/// `through` are removed. Returns whether any was.
+pub(crate) fn trim_media_observations(context: &mut Context, budget: usize, through: u64) -> bool {
 	let mut used = 0_usize;
 	let mut remove = Vec::new();
 	for index in (0..context.history.len()).rev() {
-		let event = &context.history[index].event;
+		let entry = &context.history[index];
+		let event = &entry.event;
 		if matches!(event, ContextEvent::ModelMediaObservation { .. }) {
 			let bytes = event.to_string().len();
-			if used.saturating_add(bytes) > budget {
+			if used.saturating_add(bytes) > budget && entry.seq <= through {
 				remove.push(index);
 			} else {
 				used += bytes;
 			}
 		}
 	}
+	let trimmed = !remove.is_empty();
 	for index in remove {
 		context.history.remove(index);
 	}
+	trimmed
 }
 
 pub fn stale_media_pending(
@@ -948,59 +879,61 @@ pub fn response_epoch(revision: i64, step: i32) -> i64 {
 	revision.saturating_add(i64::from(step)).saturating_add(1)
 }
 
-pub enum FrameworkResult {
-	Ordinary,
-	Approval(Uuid),
-	Human(Uuid),
-	Wait(i64),
-	Operation { id: Uuid, seconds: i64 },
-}
-
-impl FrameworkResult {
-	pub fn decode(contract: &ToolContract, output: &Value, input: &Value) -> Result<Self> {
-		#[derive(serde::Deserialize)]
-		struct ApprovalView {
-			approval_id: Uuid,
+/// Read what a tool result directs the Run to do next (ADR 0240 §4).
+///
+/// An approval the call raised always wins. Otherwise the contract's declared
+/// continuation decides; a `Continuation::Wait` result is read under the
+/// `receipt` contract of the call, so a team receipt can never become a Task
+/// Wait and no receipt without a positive wait length suspends the Run.
+pub fn decode_continuation(
+	contract: &ToolContract,
+	output: &Value,
+	input: &Value,
+	receipt: WaitReceipt,
+) -> Result<ToolContinuation> {
+	#[derive(serde::Deserialize)]
+	struct ApprovalView {
+		approval_id: Uuid,
+	}
+	#[derive(serde::Deserialize)]
+	struct HumanView {
+		human_request_id: Option<Uuid>,
+	}
+	#[derive(serde::Deserialize)]
+	#[serde(rename_all = "snake_case")]
+	enum FrameworkStatus {
+		ApprovalRequired,
+		#[serde(other)]
+		Other,
+	}
+	let status = output
+		.get("status")
+		.cloned()
+		.and_then(|value| serde_json::from_value::<FrameworkStatus>(value).ok());
+	if matches!(status, Some(FrameworkStatus::ApprovalRequired)) {
+		let view: ApprovalView = serde_json::from_value(output.clone())
+			.map_err(|_| Error::Invalid("approval result is missing a valid ID".into()))?;
+		return Ok(ToolContinuation::AwaitApproval {
+			approval_id: view.approval_id,
+		});
+	}
+	match contract.behavior.continuation {
+		Continuation::Human => {
+			let view: HumanView = serde_json::from_value(output.clone())?;
+			Ok(view
+				.human_request_id
+				.map_or(ToolContinuation::Continue, |request_id| {
+					ToolContinuation::AwaitHuman { request_id }
+				}))
 		}
-		#[derive(serde::Deserialize)]
-		struct HumanView {
-			human_request_id: Option<Uuid>,
-		}
-		#[derive(serde::Deserialize)]
-		struct WaitView {
-			wait_seconds: Option<i64>,
-		}
-		#[derive(serde::Deserialize)]
-		#[serde(rename_all = "snake_case")]
-		enum FrameworkStatus {
-			ApprovalRequired,
-			#[serde(other)]
-			Other,
-		}
-		let status = output
-			.get("status")
-			.cloned()
-			.and_then(|value| serde_json::from_value::<FrameworkStatus>(value).ok());
-		if matches!(status, Some(FrameworkStatus::ApprovalRequired)) {
-			let view: ApprovalView = serde_json::from_value(output.clone())
-				.map_err(|_| Error::Invalid("approval result is missing a valid ID".into()))?;
-			return Ok(Self::Approval(view.approval_id));
-		}
-		match contract.behavior.continuation {
-			Continuation::Human => {
-				let view: HumanView = serde_json::from_value(output.clone())?;
-				Ok(view.human_request_id.map_or(Self::Ordinary, Self::Human))
-			}
-			Continuation::Wait => {
-				let view: WaitView = serde_json::from_value(output.clone())?;
-				Ok(view.wait_seconds.map_or(Self::Ordinary, Self::Wait))
-			}
-			Continuation::Operation => {
-				let active = matches!(
-					output["status"].as_str(),
-					Some("prepared" | "submitted" | "running" | "cancelling")
-				);
-				let default_wait = if contract.authorization.requirements.contains(
+		Continuation::Wait => ToolContinuation::decode_wait_receipt(receipt, output)
+			.map_err(|error| Error::Invalid(error.to_string())),
+		Continuation::Operation => {
+			use aidash_domain::capabilities::operations::projection::OperationHeader;
+			use serde::Deserialize;
+			let header = OperationHeader::deserialize(output)?;
+			let default_wait =
+				if contract.authorization.requirements.contains(
 					&aidash_domain::tool::AuthorizationRequirement::ExternalAgentDirection,
 				) {
 					5
@@ -1009,25 +942,25 @@ impl FrameworkResult {
 				} else {
 					300
 				};
-				let seconds = i64::try_from(
-					input["wait_seconds"]
-						.as_u64()
-						.unwrap_or(default_wait)
-						.min(3600),
-				)
-				.expect("bounded wait");
-				if active && seconds > 0 {
-					let id =
-						serde_json::from_value(output["operation_id"].clone()).map_err(|_| {
-							Error::Invalid("operation result is missing a valid ID".into())
-						})?;
-					Ok(Self::Operation { id, seconds })
-				} else {
-					Ok(Self::Ordinary)
+			let seconds = input["wait_seconds"]
+				.as_u64()
+				.unwrap_or(default_wait)
+				.min(3600);
+			match BoundedWaitSeconds::try_new(seconds) {
+				// Zero seconds asks not to wait for the command at all.
+				Ok(poll_after) if header.active() => {
+					let operation_id = header.id().ok_or_else(|| {
+						Error::Invalid("operation result is missing a valid ID".into())
+					})?;
+					Ok(ToolContinuation::AwaitOperation {
+						operation_id,
+						poll_after,
+					})
 				}
+				_ => Ok(ToolContinuation::Continue),
 			}
-			_ => Ok(Self::Ordinary),
 		}
+		_ => Ok(ToolContinuation::Continue),
 	}
 }
 /// Return a complete UTF-8 prefix, including one character when the byte quota is tiny.

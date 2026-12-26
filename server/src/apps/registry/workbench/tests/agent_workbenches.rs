@@ -30,7 +30,7 @@ async fn finished_test(app: &common::TestApplication, token: &str, path: &str, i
 
 fn agent() -> Value {
 	// Exclude unrelated native-memory schemas from the external-Tool sandbox fixture.
-	json!({"id":"","version":"1.0.0","kind":"agent","name":{"en":"Test agent"},"description":{"en":"Authoring fixture"},"capabilities":["summarize"],"tags":[],"languages":["en"],"schema":{},"config":{"model":{"id":"fixture-model","version":"1.0.0"},"instructions":"Summarize carefully","bindings":[],"remove_default":["memory_mutate","memory_recall","memory_reflect"]}})
+	json!({"id":"","version":"1.0.0","kind":"agent","name":{"en":"Test agent"},"description":{"en":"Authoring fixture"},"capabilities":["summarize"],"tags":[],"languages":["en"],"schema":{},"config":{"model":{"id":"fixture-model","version":"1.0.0"},"instructions":"Summarize carefully","bindings":[],"remove_default":["memory_list","memory_grep","memory_read","memory_amend"]}})
 }
 
 #[rstest::rstest]
@@ -521,9 +521,11 @@ async fn draft_conflict_register_and_factual_inspection(
 			.is_none()
 	);
 	assert_eq!(
-		aidash_server::workbench::purge_incident_evidence(&f.store.pool)
-			.await
-			.unwrap(),
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::workbench::purge_incident_evidence(outside, &f.store.pool).await
+		}))
+		.await
+		.unwrap(),
 		0
 	);
 	let incident_path = format!(
@@ -560,9 +562,11 @@ async fn draft_conflict_register_and_factual_inspection(
 	}
 	.unwrap();
 	assert_eq!(
-		aidash_server::workbench::purge_incident_evidence(&f.store.pool)
-			.await
-			.unwrap(),
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::workbench::purge_incident_evidence(outside, &f.store.pool).await
+		}))
+		.await
+		.unwrap(),
 		1
 	);
 	let (_, expired) = common::get(&app, alice_token, &incident_path).await;

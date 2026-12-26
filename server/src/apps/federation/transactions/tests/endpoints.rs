@@ -235,10 +235,7 @@ async fn tenant_subject_abort_is_durable_while_recovery_owns_the_lease(
 	#[future] endpoint: EndpointFixture,
 ) {
 	use aidash_server::{Error, transactions::coordinator};
-	use reinhardt::db::orm::execution::convert_values;
-	use reinhardt::query::{
-		Alias, Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
-	};
+	use reinhardt::query::{Alias, Expr, IntoIden, SimpleExpr};
 	// Arrange
 	let app = endpoint.await;
 	let member = crate::endpoint::tenant_subject(&app, "member").await;
@@ -255,21 +252,27 @@ async fn tenant_subject_abort_is_durable_while_recovery_owns_the_lease(
 			.unwrap(),
 		202,
 	);
-	let mut held = app.database.connection.begin().await.unwrap();
-	let key = SimpleExpr::FunctionCall(
-		Alias::new("hashtextextended").into_iden(),
-		vec![
-			Expr::value(format!("atomic:{id}")).into(),
-			Expr::value(0_i64).into(),
-		],
-	);
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			Alias::new("pg_advisory_xact_lock").into_iden(),
-			vec![key],
-		))
-		.build(PostgresQueryBuilder);
-	held.execute(&sql, convert_values(values)).await.unwrap();
+	let mut held = app
+		.runtime
+		.store
+		.control_pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::advisory_xact(
+		held.as_mut(),
+		aidash_server::database::lock_order::LockResource::AdvisoryAtomic,
+		aidash_server::database::lock_order::LockKey::Uuid(id),
+		vec![SimpleExpr::FunctionCall(
+			Alias::new("hashtextextended").into_iden(),
+			vec![
+				Expr::value(format!("atomic:{id}")).into(),
+				Expr::value(0_i64).into(),
+			],
+		)],
+	)
+	.await
+	.unwrap();
 	// Act
 	let pending = coordinator::advance(&app.runtime, id).await;
 	let aborted = tokio::time::timeout(
@@ -339,10 +342,21 @@ async fn visibility_lock_blocks_protected_reads_but_leaves_recovery_routes_avail
 	let created = thread(&member, "Visibility barrier").await;
 	let path = format!("/api/threads/{}", created["id"].as_str().unwrap());
 	// A participant holding the gate's exclusive lock (ADR 0153).
-	let mut held = app.database.connection.begin().await.unwrap();
-	held.fetch_one("SELECT pg_advisory_xact_lock(71153001)", vec![])
+	let mut held = app
+		.runtime
+		.store
+		.control_pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	aidash_server::database::lock_order::advisory_xact(
+		held.as_mut(),
+		aidash_server::database::lock_order::LockResource::AdvisoryVisibility,
+		aidash_server::database::lock_order::LockKey::Int(71_153_001),
+		vec![reinhardt::query::Expr::value(71_153_001_i64).into()],
+	)
+	.await
+	.unwrap();
 	// Act
 	let hidden = member.get(&path).await.unwrap();
 	let recovery = member.get("/api/transactions").await.unwrap();

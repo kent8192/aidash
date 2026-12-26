@@ -5,6 +5,7 @@ mod tests;
 
 use super::HumanRequest;
 use crate::apps::execution::serializers::human_requests::HumanRequest as Contract;
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result};
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
@@ -36,19 +37,26 @@ impl HumanRequest {
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
 	) -> Result<()> {
-		use reinhardt::query::LockType;
-		let (sql, values) = Query::select()
+		let mut query = Query::select();
+		query
 			.column(Alias::new("id"))
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(run)))
 			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
-			.and_where(Expr::col("control").ne("CANCELLED"))
-			.lock(LockType::NoKeyUpdate)
-			.build(PostgresQueryBuilder);
-		if tx
-			.fetch_optional(&sql, convert_values(values))
-			.await?
-			.is_none()
+			.and_where(Expr::col("control").ne("CANCELLED"));
+		let keys = vec![LockKey::Uuid(run)];
+		let behavior = lock_order::late_in(tx, LockResource::TaskExecutions, &keys).await?;
+		if lock_order::query_optional(
+			tx,
+			LockResource::TaskExecutions,
+			keys,
+			LockMode::NoKeyUpdate,
+			behavior,
+			query,
+			None,
+		)
+		.await?
+		.is_none()
 		{
 			return Err(Error::Conflict("run has ended".into()));
 		}
@@ -76,12 +84,31 @@ impl HumanRequest {
 		id: Uuid,
 		lock: bool,
 	) -> Result<Option<Contract>> {
-		let query = Self::objects().filter(Self::field_id().eq(id));
-		let records = if lock {
-			query.select_for_update().all_with_executor(tx).await
-		} else {
-			query.all_with_executor(tx).await
-		};
+		if lock {
+			let mut query = Query::select();
+			query
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(id)));
+			let row = lock_order::late::query_optional(
+				tx,
+				LockResource::HumanRequests,
+				vec![LockKey::Uuid(id)],
+				LockMode::Update,
+				query,
+			)
+			.await?;
+			let record: Option<Self> = row
+				.map(|row| {
+					serde_json::from_value(QueryRow::from_backend_row(row.into_inner()).data)
+				})
+				.transpose()?;
+			return Ok(record.map(Into::into));
+		}
+		let records = Self::objects()
+			.filter(Self::field_id().eq(id))
+			.all_with_executor(tx)
+			.await;
 		Ok(records.map_err(FrameworkError::from)?.pop().map(Into::into))
 	}
 
@@ -183,16 +210,24 @@ impl HumanRequest {
 		run_id: Uuid,
 	) -> Result<Contract> {
 		Self::require_active_run(tx, run_id).await?;
-		let request = Self::read_in(tx, id, true).await?.ok_or(Error::Forbidden)?;
+		let request = Self::read_in(tx, id, true)
+			.await?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		if request.kind != aidash_domain::setting_requests::KIND || request.run_id != run_id {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		if request.response.is_some() {
 			return Err(Error::Conflict("Setting Request already answered.".into()));
 		}
 		let run = super::Run::read_in(tx, run_id, Some(request.thread_id))
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		if let crate::domain::RunState::Waiting(wait) = &run.state
 			&& wait.request_id() == Some(id)
 			&& wait.deadline().is_some_and(|end| end <= chrono::Utc::now())

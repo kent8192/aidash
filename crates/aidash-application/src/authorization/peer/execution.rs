@@ -18,12 +18,15 @@ use aidash_domain::{
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+/// `saved` is the definition the snapshot pinned: an earlier Run keeps the built-in
+/// Memory it was admitted with, also in the returned metadata (ADR 0202).
 async fn definition(
 	access: &mut dyn PeerInspectionScope,
 	reference: &EntityRef,
 	kind: &str,
 	action: &str,
 	users: &[EntityRef],
+	saved: Option<&Entry>,
 	definitions: &mut BTreeMap<(String, String), Definition>,
 ) -> Result<Entry> {
 	let entry = if users.is_empty() {
@@ -34,7 +37,7 @@ async fn definition(
 	.map_err(|error| match error {
 		// A definition this Node lacks is refused like an unapproved one, so a peer
 		// cannot tell the two apart (#813 keeps `NotFound` for local callers only).
-		Error::Forbidden | Error::NotFound(_) => Error::RemoteExecutionRefused(
+		Error::ForbiddenBecause(_) | Error::NotFound(_) => Error::RemoteExecutionRefused(
 			aidash_domain::federation::execution::Refusal::CatalogApproval,
 		),
 		Error::AuthorityRefused(_) => {
@@ -50,6 +53,10 @@ async fn definition(
 			"executor dependency has the wrong kind".into(),
 		));
 	}
+	let entry = match saved {
+		Some(saved) => aidash_domain::registry::bindings::memory_defaults::as_pinned(entry, saved),
+		None => entry,
+	};
 	definitions.insert(
 		(entry.id.clone(), entry.version.clone()),
 		Definition {
@@ -76,7 +83,7 @@ async fn inspect_in(
 		.require(&resource, "federation.execute")
 		.await
 		.map_err(|error| match error {
-			Error::Forbidden => {
+			Error::ForbiddenBecause(_) => {
 				Error::RemoteExecutionRefused(aidash_domain::federation::execution::Refusal::Policy)
 			}
 			other => other,
@@ -124,7 +131,7 @@ async fn inspect_in(
 	// names the missing approval instead of an authority-approval pause.
 	if !valid_executor {
 		return match authorized {
-			Ok(()) | Err(Error::Forbidden | Error::RemoteExecutionRefused(_)) => {
+			Ok(()) | Err(Error::ForbiddenBecause(_) | Error::RemoteExecutionRefused(_)) => {
 				Err(Error::RemoteExecutionRefused(
 					aidash_domain::federation::execution::Refusal::CatalogApproval,
 				))
@@ -133,7 +140,7 @@ async fn inspect_in(
 		};
 	}
 	authorized.map_err(|error| match error {
-		Error::Forbidden => {
+		Error::ForbiddenBecause(_) => {
 			Error::RemoteExecutionRefused(aidash_domain::federation::execution::Refusal::Policy)
 		}
 		other => other,
@@ -145,6 +152,7 @@ async fn inspect_in(
 		"agent",
 		"agent.execute",
 		&[],
+		None,
 		&mut definitions,
 	)
 	.await?;
@@ -247,6 +255,7 @@ async fn inspect_in(
 			&pinned.definition.kind,
 			action,
 			&users,
+			Some(&pinned.definition),
 			&mut definitions,
 		)
 		.await?;

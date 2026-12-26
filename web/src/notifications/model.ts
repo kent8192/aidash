@@ -5,12 +5,14 @@ export type NoticeKind =
   | "completed"
   | "failed"
   | "joined"
-  | "duty_stopped";
+  | "duty_stopped"
+  | "app";
 export type NoticeTarget = {
-  kind: "human" | "task" | "approval" | "administration" | "duty";
+  kind: "human" | "task" | "approval" | "administration" | "duty" | "app";
   node: string;
   id: string;
   thread: string;
+  link?: string;
 };
 export type NoticeEntry = {
   eventId?: string;
@@ -168,7 +170,9 @@ export class NoticeStore {
             (!entry.eventId ||
               !this.seenTaskStatuses.has(taskStatusRevision)) &&
             ((before && before.kind !== item.kind) ||
-              (!before && item.target.kind === "administration") ||
+              (!before &&
+                (item.target.kind === "administration" ||
+                  item.target.kind === "app")) ||
               (!before &&
                 entry.eventId &&
                 !this.seenEvents.has(entry.eventId) &&
@@ -185,10 +189,11 @@ export class NoticeStore {
     }
     const initialAdministration = [...current.values()].filter(
       (item) =>
-        item.target.kind === "administration" && !this.scopes.has(item.scope),
+        (item.target.kind === "administration" || item.target.kind === "app") &&
+        !this.scopes.has(item.scope),
     );
     for (const item of initialAdministration)
-      if (!this.acknowledged(item)) this.unread.add(item.id);
+      if (!this.acknowledged(item) && !item.quiet) this.unread.add(item.id);
     for (const entry of frame.entries)
       if (entry.eventId) {
         this.seenEvents.add(entry.eventId);
@@ -217,7 +222,8 @@ export class NoticeStore {
       .filter(
         (item, index, all) =>
           (item.target.kind === "task" ||
-            item.target.kind === "administration") &&
+            item.target.kind === "administration" ||
+            item.target.kind === "app") &&
           current.has(item.id) &&
           all.findIndex((other) => other.id === item.id) === index,
       )
@@ -227,10 +233,14 @@ export class NoticeStore {
       if (!item.quiet) this.pendingToast.set(item.id, item);
       this.unread.add(item.id);
     }
+    const stillUnread = (id: string) => {
+      const item = current.get(id);
+      return !!item && !(item.target.kind === "app" && item.quiet);
+    };
     this.pendingToast = new Map(
-      [...this.pendingToast].filter(([id]) => current.has(id)),
+      [...this.pendingToast].filter(([id]) => stillUnread(id)),
     );
-    this.unread = new Set([...this.unread].filter((id) => current.has(id)));
+    this.unread = new Set([...this.unread].filter(stillUnread));
     // Capability approvals wait on a person as human requests do.
     this.publish(
       [...current.values()].filter(
@@ -268,9 +278,10 @@ export class NoticeStore {
     this.acknowledge();
     this.publish(this.view.pending, this.view.recent);
   }
-  /** An administration event at or before its scope's watermark was read. */
+  /** An administration or app notice at or before its scope's watermark was read. */
   private acknowledged(item: Notice) {
-    if (item.target.kind !== "administration") return false;
+    if (item.target.kind !== "administration" && item.target.kind !== "app")
+      return false;
     const at = occurred(item);
     const mark = this.watermarks.get(item.scope);
     return at !== undefined && mark !== undefined && at <= mark;
@@ -282,7 +293,8 @@ export class NoticeStore {
   private acknowledge() {
     const administration = [...this.current.values()].filter(
       (item) =>
-        item.target.kind === "administration" && occurred(item) !== undefined,
+        (item.target.kind === "administration" || item.target.kind === "app") &&
+        occurred(item) !== undefined,
     );
     const oldestUnread = new Map<string, number>();
     for (const item of administration)

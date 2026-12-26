@@ -171,7 +171,9 @@ fn decide_digest(command: &DecideCommand) -> String {
 
 fn check_run_binding(run_id: Option<Uuid>, admission_id: Uuid) -> Result<()> {
 	if run_id.is_some_and(|id| id != admission_id) {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	Ok(())
 }
@@ -192,7 +194,9 @@ pub(crate) async fn handle(
 	if let Some(subject) = admitted.subject()
 		&& subject != description.source_subject
 	{
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let supplied_run = match &parsed {
 		ParsedCommand::Read { run_id, .. } => *run_id,
@@ -200,31 +204,42 @@ pub(crate) async fn handle(
 	};
 	check_run_binding(supplied_run, input.admission_id)?;
 
-	let binding = super::binding(access, input.grant_id)
-		.await?
-		.ok_or(crate::Error::Forbidden)?;
+	let binding =
+		super::binding(access, input.grant_id)
+			.await?
+			.ok_or(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 	if binding.admission_id != input.admission_id || binding.task_id != description.task.id {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let task = access.task_read(binding.task_id).await?;
 	let node = admitted.sender.to_string();
 	let agent = &description.inspection.agent;
 	let actor = aidash_domain::agent_subject(&node, &agent.id, &agent.version);
 	if task.owner.as_deref().is_some_and(|saved| saved != actor) {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 
 	let route = description
 		.node_handoff
 		.as_ref()
-		.ok_or(crate::Error::Forbidden)?;
+		.ok_or(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	let id = match &parsed {
 		ParsedCommand::Read { delivery_ref, .. } => *delivery_ref,
 		ParsedCommand::Decide(cmd) => cmd.args.delivery_ref,
 	};
 	if !route.delivery_refs.contains(&id) || route.path.last().is_none_or(|n| n.to_string() != node)
 	{
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	// Do not disclose which tools the Home requested to a caller without
 	// this admission and this delivery in the original handoff.
@@ -244,9 +259,15 @@ pub(crate) async fn handle(
 	.await?;
 	let result = match parsed {
 		ParsedCommand::Read { delivery_ref, .. } => {
-			let mut mapped = crate::authorization::peer::access(f, admitted).await?;
-			let value = deliveries::remote_read(access, &mut mapped, &state, delivery_ref).await;
-			mapped.finish(value).await?
+			crate::authorization::peer::with_access_under_lease(
+				access,
+				f,
+				admitted,
+				async |access, mapped| {
+					deliveries::remote_read(access, mapped, &state, delivery_ref).await
+				},
+			)
+			.await?
 		}
 		ParsedCommand::Decide(cmd) => {
 			let request_key = format!("{DECIDE_OPERATION}:{}", cmd.key);
@@ -272,11 +293,16 @@ pub(crate) async fn handle(
 				}
 				let payload = json!({"delivery_ref":id,"expected_version":cmd.args.expected_version,
                     "decision":cmd.args.decision,"reason":cmd.args.reason,"explanation":cmd.args.explanation});
-				let mut mapped = crate::authorization::peer::access(f, admitted).await?;
-				let outcome =
-					deliveries::apply_decision(access, Some(&mut mapped), f, &mut state, &payload)
-						.await;
-				let value = mapped.finish(outcome).await?;
+				let value = crate::authorization::peer::with_access_under_lease(
+					access,
+					f,
+					admitted,
+					async |access, mapped| {
+						deliveries::apply_decision(access, Some(mapped), f, &mut state, &payload)
+							.await
+					},
+				)
+				.await?;
 				state.persist_in(&mut **access.tx, card).await?;
 				persist_replay(
 					access,
@@ -293,7 +319,9 @@ pub(crate) async fn handle(
 	};
 
 	if !crate::authorization::remote::live(access, input.grant_id).await? {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	Ok(result)
 }

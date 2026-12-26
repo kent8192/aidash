@@ -100,6 +100,42 @@ pub fn validate_reason(reason: &str) -> crate::Result<()> {
 	Ok(())
 }
 
+/// Only trusted Human continuations can apply this deadline.
+#[derive(Serialize, Deserialize)]
+pub struct HandoverReceipt {
+	pub human_request_id: uuid::Uuid,
+	kind: String,
+	#[serde(serialize_with = "serialize_deadline")]
+	handover_answer_by: chrono::DateTime<chrono::Utc>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	message: Option<String>,
+}
+
+// Retain the original +00:00 representation in invocation journals.
+fn serialize_deadline<S: serde::Serializer>(
+	by: &chrono::DateTime<chrono::Utc>,
+	serializer: S,
+) -> Result<S::Ok, S::Error> {
+	serializer.serialize_str(&by.to_rfc3339())
+}
+
+impl HandoverReceipt {
+	pub fn new(human_request_id: uuid::Uuid, by: chrono::DateTime<chrono::Utc>) -> Self {
+		Self {
+			human_request_id,
+			kind: HANDOVER_REQUEST_KIND.into(),
+			handover_answer_by: by,
+			message: Some(
+				"The person was asked to operate the browser. Do not use it until they answer."
+					.into(),
+			),
+		}
+	}
+	pub fn answer_by(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+		(self.kind == HANDOVER_REQUEST_KIND).then_some(self.handover_answer_by)
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

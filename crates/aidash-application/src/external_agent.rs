@@ -5,6 +5,7 @@ use crate::{Error, Result, ports::authorization::tools::AgentToolScope};
 use aidash_domain::{
 	external_agent::{Delegation, TOOL, direction},
 	provider::ToolSpec,
+	tool::outside::{OutsideRefusal, external_agent::Admission},
 };
 
 pub fn specification() -> ToolSpec {
@@ -20,12 +21,17 @@ pub fn specification() -> ToolSpec {
 	}
 }
 
+/// A job that was refused before anything was started.
+fn refused(admission: Admission) -> aidash_domain::Error {
+	OutsideRefusal::ExternalAgent(admission).error()
+}
+
 pub(crate) async fn authorize_direction(
 	scope: &mut dyn AgentToolScope,
 	arguments: &serde_json::Value,
 ) -> Result<()> {
 	let request: Delegation = serde_json::from_value(arguments.clone())
-		.map_err(|_| Error::Invalid("invalid External Agent delegation arguments".into()))?;
+		.map_err(|_| Error::from(refused(Admission::ArgumentsInvalid)))?;
 	if scope
 		.external_agent_direction(&request.source)
 		.await?
@@ -33,22 +39,39 @@ pub(crate) async fn authorize_direction(
 	{
 		return Ok(());
 	}
-	Err(Error::Invalid(
-		"External Agent delegation requires an explicit direction from the requester or Agent Instruction for the selected harness".into(),
-	))
+	Err(refused(Admission::DirectionRequired).into())
 }
 
 pub mod findings;
 mod jobs;
+pub mod observations;
 pub use jobs::files::{
-	MaterialPartPlan, finish_part as finish_material_part, prepare_part as prepare_material_part,
-	resolve as resolve_material,
+	MaterialPartPlan, MaterialPlan, ScratchPart, finish_material, prepare_material,
+	prepare_part as prepare_material_part, scratch_material,
 };
 pub use jobs::{
-	Continuation, ExternalAgentGateway, ResolvedMaterial, TransferFile, admit, cancel, login_job,
-	replay_job, replayed_records, view,
+	Continuation, DirectSeatAdmission, ExternalAgentGateway, ResolvedMaterial, TransferFile, admit,
+	admit_direct_seat, cancel, gateway_key_owner, login_job, replay_job, replayed_records, view,
 };
 pub(crate) use jobs::{reconcile, runner_acknowledgement};
+
+/// Where the receipt says why the Run no longer waits for the allowance.
+pub const ALLOWANCE_RESUME_REASON: &str = "allowance_resume_reason";
+
+/// The refused Operation whose receipt the Run in `resume` waits with.
+pub fn allowance_operation(resume: &aidash_domain::ToolCallState) -> Option<uuid::Uuid> {
+	let receipt = resume.wait_result.as_ref()?;
+	serde_json::from_value(receipt["operation_id"].clone()).ok()
+}
+
+/// The refused Operation whose allowance the Run in `progress` waited for before.
+pub fn left_allowance_wait(progress: &aidash_domain::ToolCallState) -> Option<uuid::Uuid> {
+	progress
+		.wait_result
+		.as_ref()?
+		.get(ALLOWANCE_RESUME_REASON)?;
+	allowance_operation(progress)
+}
 
 /// An External Agent product label for deployment metrics.
 pub fn metric_product(product: Option<&str>) -> &'static str {

@@ -208,6 +208,39 @@ test("the Graph View lists each departure by Task, filled seats apart", async ({
   await expect(panel).toContainText("verify");
 });
 
+test("the Graph View marks Tasks that rest on a result known to be wrong", async ({
+  page,
+}) => {
+  const plan = taskPlan();
+  await open(page, {
+    ...snapshot,
+    task_plan: {
+      ...plan,
+      tainted_tasks: ["write"],
+      confirmed_taints: [
+        {
+          taint_id: "2a0c1f5e-6c3b-4f0e-9d5e-1c8f6b7a9d01",
+          deliverable_id: "2a0c1f5e-6c3b-4f0e-9d5e-1c8f6b7a9d02",
+          reason: "The second chapter is missing.",
+        },
+        {
+          taint_id: "2a0c1f5e-6c3b-4f0e-9d5e-1c8f6b7a9d03",
+          deliverable_id: "2a0c1f5e-6c3b-4f0e-9d5e-1c8f6b7a9d04",
+          source_hidden: true,
+        },
+      ],
+    },
+  });
+  await expect(
+    page.getByRole("article").filter({ hasText: "One Skill per book." }),
+  ).toContainText("Uses a result that needs correction");
+  await page.getByText("Results that need correction · 2").click();
+  await expect(page.getByText("The second chapter is missing.")).toBeVisible();
+  await expect(
+    page.getByText("The reason is in a Thread you cannot read"),
+  ).toBeVisible();
+});
+
 test("saving from the Task Plan submits its revision and shows the pending draft", async ({
   page,
 }) => {

@@ -1,7 +1,6 @@
 //! Persistent atomic_gate records.
 
 use crate::{Error, Result};
-use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::Model as ModelTrait;
@@ -37,26 +36,41 @@ impl AtomicGate {
 		// 0153). One of them can stay open through a slow tool call, and a
 		// statement limit bounds statements, not open transactions, so the wait
 		// keeps no limit (ADR 0113).
+		let pending = |error: Error| {
+			if error.has_database_code("55P03") {
+				Error::TransactionPending
+			} else {
+				error
+			}
+		};
 		let previous = crate::database::limits::lift(&mut *tx).await?;
 		crate::database::limits::unlimited(crate::database::visibility::exclude_in(&mut *tx))
 			.await
-			.map_err(Error::from)?;
+			.map_err(pending)?;
 		crate::database::limits::restore(&mut *tx, previous).await?;
-		let mut rows = Self::objects()
-			.filter(Self::field_singleton().eq(true))
-			.select_for_update()
-			.all_with_executor(&mut *tx)
-			.await
-			.map_err(|error| {
-				if error.code() == Some("55P03") {
-					Error::TransactionPending
-				} else {
-					Error::from(FrameworkError::from(error))
-				}
-			})?;
-		let row = rows
-			.pop()
-			.ok_or_else(|| Error::NotFound("atomic visibility gate".into()))?;
+		// Every writer of the row holds the lock just taken, so this one has
+		// nothing to wait for. A reservation already holds its targets, which
+		// rank after the row, and must not wait here (ADR 0256).
+		let resource = crate::database::lock_order::LockResource::AtomicGate;
+		let keys = vec![crate::database::lock_order::LockKey::Text(
+			"singleton".into(),
+		)];
+		let behavior = crate::database::lock_order::late_in(&mut *tx, resource, &keys).await?;
+		let row = crate::database::lock_order::queries::query_optional_model::<Self>(
+			&mut *tx,
+			resource,
+			keys,
+			crate::database::lock_order::LockMode::Update,
+			behavior,
+			Query::select()
+				.expr(Expr::asterisk())
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("singleton").eq(Expr::value(true)))
+				.to_owned(),
+		)
+		.await
+		.map_err(pending)?
+		.ok_or_else(|| Error::NotFound("atomic visibility gate".into()))?;
 		Ok(row.transaction_id)
 	}
 

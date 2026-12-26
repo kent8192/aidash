@@ -1,6 +1,7 @@
 use super::*;
 use crate::Error;
 use crate::ports::threads::MemoryEmbedding;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::semantic::{EmbeddingConfig, indexing::IndexingSpec};
 use aidash_domain::{
 	Conversation, Task, TaskStatus, Thread, federation::Delegation, registry::Entry,
@@ -39,7 +40,7 @@ impl Fixture {
 	fn require(&mut self, action: &str) -> Result<()> {
 		self.operations.push(action.into());
 		if self.denied == Some(action) {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}
@@ -175,6 +176,7 @@ fn request<'a>(reference: &'a EntityRef, kind: &'a str) -> ConversationRequest<'
 		target_kind: kind,
 		node: None,
 		scratch_space_id: None,
+		share_intended: false,
 	}
 }
 
@@ -247,7 +249,10 @@ async fn denial_stops_before_the_protected_effect_and_delegation(
 	let mut scope = Fixture::new("node");
 	scope.denied = Some(denied);
 	let result = conversation(&mut scope, request(&reference, "node")).await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
 	assert!(!scope.operations.iter().any(|op| op == effect));
 	assert!(!scope.operations.iter().any(|op| op == "delegate"));
 }

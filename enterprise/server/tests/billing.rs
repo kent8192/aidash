@@ -608,13 +608,15 @@ async fn stored_bytes_are_sampled_daily_through_physical_purge_except_for_delete
 	{
 		// Every object names the content-addressed blob that holds its bytes.
 		let digest = format!("{index:064x}");
-		sqlx::query("INSERT INTO core_blobs (tenant, digest, size) VALUES ($1, $2, $3)")
-			.bind(tenant)
-			.bind(&digest)
-			.bind(size)
-			.execute(d.federation.store.pool.fixture_driver())
-			.await
-			.unwrap();
+		sqlx::query(
+			"INSERT INTO core_blobs (tenant, digest, size, storage_generation) VALUES ($1, $2, $3, 1)",
+		)
+		.bind(tenant)
+		.bind(&digest)
+		.bind(size)
+		.execute(d.federation.store.pool.fixture_driver())
+		.await
+		.unwrap();
 		sqlx::query(
 			"INSERT INTO core_objects (id, tenant, kind, digest, size, created_at) VALUES ($1, $2, 'blob', $3, $4, clock_timestamp())",
 		)
@@ -1271,6 +1273,9 @@ async fn admission_decides_from_held_state_and_dedicated_admits_everything(
 	struct ProcessorDown(Subscription);
 	#[async_trait::async_trait]
 	impl PaymentState for ProcessorDown {
+		fn name(&self) -> &'static str {
+			"test"
+		}
 		async fn subscription(&self, _: Uuid) -> aidash_server::Result<Option<Subscription>> {
 			Ok(Some(self.0.clone()))
 		}
@@ -1493,6 +1498,9 @@ struct DelayedTier {
 }
 #[async_trait::async_trait]
 impl PaymentState for DelayedTier {
+	fn name(&self) -> &'static str {
+		"test"
+	}
 	async fn subscription(&self, account: Uuid) -> aidash_server::Result<Option<Subscription>> {
 		store::subscription(&self.pool, account).await
 	}
@@ -1514,7 +1522,7 @@ impl PaymentState for DelayedTier {
 
 #[rstest::rstest]
 #[tokio::test]
-async fn a_tier_downgrade_and_node_creation_share_the_capacity_lock(
+async fn a_pending_tier_downgrade_already_limits_node_creation(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
 	let mut d = Cloud::new(runtime).await;
@@ -1554,39 +1562,33 @@ async fn a_tier_downgrade_and_node_creation_share_the_capacity_lock(
 			_ = payments.entered.notified() => {},
 			result = &mut change => panic!("processor did not wait: {result:?}"),
 		}
-		let path = format!("/api/tenants/{tenant}/nodes");
-		let create = d.call(
-			&alice,
-			"POST",
-			&path,
-			Some(&context),
-			json!({"label":"Concurrent"}),
-		);
-		tokio::pin!(create);
-		// The request must reach the database capacity lock, rather than being
-		// allowed to commit under the old paid Tier while the processor waits.
-		let blocked = async {
-			loop {
-				let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'advisory' AND query LIKE '%pg_advisory_xact_lock%'")
-					.fetch_one(d.federation.store.pool.fixture_driver()).await.unwrap();
-				if waiting > 0 {
-					break;
-				}
-				tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-			}
-		};
-		let attempted = tokio::select! {
-			result = &mut create => Some(result),
-			result = tokio::time::timeout(std::time::Duration::from_secs(5), blocked) => { result.expect("Node creation must wait at the capacity lock"); None },
-		};
-		payments.release.notify_one();
-		change.await.unwrap();
-		let (status, body) = match attempted {
-			Some(result) => result,
-			None => create.await,
-		};
+		// The smaller Tier already counts, and nobody waits for the processor.
+		let (status, body) = d
+			.call(
+				&alice,
+				"POST",
+				&format!("/api/tenants/{tenant}/nodes"),
+				Some(&context),
+				json!({"label":"Concurrent"}),
+			)
+			.await;
 		assert_eq!(status, 403, "creation must see the downgraded Tier: {body}");
 		assert_eq!(body["error"], "node_limit_reached");
+		let (status, body) = d
+			.call(
+				&alice,
+				"POST",
+				&format!("/api/billing/accounts/{account}/tier"),
+				None,
+				json!({"tier":"team"}),
+			)
+			.await;
+		assert_eq!(
+			(status, &body["error"]),
+			(409, &json!("tier_change_in_progress"))
+		);
+		payments.release.notify_one();
+		change.await.unwrap();
 		assert_eq!(
 			store::subscription(d.control(), account)
 				.await
@@ -1597,6 +1599,273 @@ async fn a_tier_downgrade_and_node_creation_share_the_capacity_lock(
 		);
 	}
 
+	d.finish().await;
+}
+
+/// Pauses while the Subscription is read, so a test can act before the reader
+/// uses the answer. Its processor never says what became of a Tier change.
+struct DelayedRead {
+	pool: aidash_server::database::native::Pool,
+	entered: tokio::sync::Notify,
+	release: tokio::sync::Notify,
+}
+#[async_trait::async_trait]
+impl PaymentState for DelayedRead {
+	fn name(&self) -> &'static str {
+		"test"
+	}
+	async fn subscription(&self, account: Uuid) -> aidash_server::Result<Option<Subscription>> {
+		let subscription = store::subscription(&self.pool, account).await;
+		self.entered.notify_one();
+		self.release.notified().await;
+		subscription
+	}
+	async fn change_tier(&self, _: Uuid, _: &str) -> aidash_server::Result<()> {
+		Err(aidash_server::Error::Unavailable("no answer".into()))
+	}
+}
+
+/// What was read before the Tenant's capacity lock must not decide a transfer:
+/// neither the Nodes nor the receiving account's Tier.
+#[rstest::rstest]
+#[case::another_node(true)]
+#[case::another_tier(false)]
+#[tokio::test]
+async fn a_transfer_decides_from_the_state_under_the_capacity_lock(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[case] another_node: bool,
+) {
+	let d = Cloud::new(runtime).await;
+	let alice = d.person("alice").await;
+	let (tenant, context) = d.tenant_of(&alice).await;
+	let source = d.account(&alice, Some("team")).await;
+	let (_, (status, body)) = d.attach(&alice, &context, &alice, &tenant, source).await;
+	assert_eq!(status, 200, "{body}");
+	let mut tiers = sandbox_defaults();
+	tiers["tiers"]["small"] =
+		json!({"tenants":5,"nodes":1,"pod_seconds":3600,"storage_bytes":1073741824});
+	let payments = Arc::new(DelayedRead {
+		pool: d.control().clone(),
+		entered: Default::default(),
+		release: Default::default(),
+	});
+	let billing = Billing {
+		pool: d.control().clone(),
+		settings: Arc::new(Settings::from_value(tiers).unwrap()),
+		payments: payments.clone(),
+		nodes: Arc::new(aidash_enterprise_server::billing::nodes::StoredNodes(
+			d.control().clone(),
+		)),
+	};
+	let before = if another_node { "small" } else { "team" };
+	let target = d.account(&alice, Some(before)).await;
+	let waiting = billing
+		.consent(Party::TenantAdministrator, alice.identity, &tenant, target)
+		.await
+		.unwrap();
+	assert_eq!(waiting, Consented::AwaitingOtherParty);
+	let add_node = async || {
+		let (status, created) = d
+			.call(
+				&alice,
+				"POST",
+				&format!("/api/tenants/{tenant}/nodes"),
+				Some(&context),
+				json!({"label":"Second"}),
+			)
+			.await;
+		assert_eq!(status, 201, "{created}");
+	};
+	if !another_node {
+		add_node().await;
+	}
+	{
+		let transfer = billing.consent(Party::AccountOwner, alice.identity, &tenant, target);
+		tokio::pin!(transfer);
+		tokio::select! {
+			_ = payments.entered.notified() => {},
+			result = &mut transfer => panic!("the Subscription was not read: {result:?}"),
+		}
+		if another_node {
+			add_node().await;
+		} else {
+			d.subscribe(target, "small", Status::Active).await;
+			// The answer is out of date, so it is read once more.
+			payments.release.notify_one();
+			tokio::select! {
+				_ = payments.entered.notified() => {},
+				result = &mut transfer => panic!("an outdated Subscription decided: {result:?}"),
+			}
+		}
+		payments.release.notify_one();
+		let refused = transfer.await;
+		assert!(
+			matches!(&refused, Err(aidash_server::Error::Conflict(code)) if code == "tier_node_limit"),
+			"{refused:?}"
+		);
+	}
+	// Without an answer from the processor the smaller Tier keeps counting.
+	payments.release.notify_one();
+	let unknown = billing.change_tier(alice.identity, target, "small").await;
+	assert!(
+		matches!(unknown, Err(aidash_server::Error::Unavailable(_))),
+		"{unknown:?}"
+	);
+	let pending: Option<String> = d
+		.scalar(&format!(
+			"SELECT pending_tier FROM billing_accounts WHERE id = '{target}'"
+		))
+		.await;
+	assert_eq!(pending.as_deref(), Some("small"));
+	d.finish().await;
+}
+
+/// A processor that does not answer, and can later say what it did.
+#[derive(Default)]
+struct SilentProcessor {
+	settled: std::sync::atomic::AtomicBool,
+	changes: std::sync::atomic::AtomicUsize,
+	/// Moves the time limit of the prepared change into the past.
+	expire: Option<(sqlx::PgPool, Uuid)>,
+}
+#[async_trait::async_trait]
+impl PaymentState for SilentProcessor {
+	fn name(&self) -> &'static str {
+		"test"
+	}
+	async fn subscription(&self, _: Uuid) -> aidash_server::Result<Option<Subscription>> {
+		if let Some((pool, account)) = &self.expire {
+			expire_tier_change(pool, *account).await;
+		}
+		Ok(Some(Subscription {
+			tier: "team".into(),
+			status: Status::Active,
+			grace_ends_at: None,
+		}))
+	}
+	async fn change_tier(&self, _: Uuid, _: &str) -> aidash_server::Result<()> {
+		self.changes
+			.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		Err(aidash_server::Error::Unavailable("no answer".into()))
+	}
+	async fn reconcile_tier(&self, _: Uuid) -> aidash_server::Result<()> {
+		if self.settled.load(std::sync::atomic::Ordering::SeqCst) {
+			Ok(())
+		} else {
+			Err(aidash_server::Error::Unavailable("no answer".into()))
+		}
+	}
+}
+
+async fn expire_tier_change(pool: &sqlx::PgPool, account: Uuid) {
+	sqlx::query(
+		"UPDATE billing_accounts SET pending_until = clock_timestamp() - interval '1 hour' WHERE id = $1",
+	)
+	.bind(account)
+	.execute(pool)
+	.await
+	.unwrap();
+}
+
+/// The time limit of a Tier change covers its preparation only. Once it went to
+/// the processor, the smaller limits hold until its outcome is known.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_sent_tier_change_limits_the_account_until_the_processor_settles_it(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Cloud::new(runtime).await;
+	let alice = d.person("alice").await;
+	let (tenant, context) = d.tenant_of(&alice).await;
+	let account = d.account(&alice, Some("team")).await;
+	let (_, (status, body)) = d.attach(&alice, &context, &alice, &tenant, account).await;
+	assert_eq!(status, 200, "{body}");
+	let mut tiers = sandbox_defaults();
+	tiers["tiers"]["small"] =
+		json!({"tenants":5,"nodes":1,"pod_seconds":3600,"storage_bytes":1073741824});
+	let settings = Arc::new(Settings::from_value(tiers).unwrap());
+	let billing = |payments: Arc<SilentProcessor>| Billing {
+		pool: d.control().clone(),
+		settings: settings.clone(),
+		payments,
+		nodes: Arc::new(aidash_enterprise_server::billing::nodes::StoredNodes(
+			d.control().clone(),
+		)),
+	};
+	let driver = d.federation.store.pool.fixture_driver();
+	let pending = async || {
+		store::tenant_facts(d.control(), &tenant)
+			.await
+			.unwrap()
+			.unwrap()
+			.pending_tier
+	};
+
+	// The preparation took too long: nothing is sent.
+	let slow = Arc::new(SilentProcessor {
+		expire: Some((driver.clone(), account)),
+		..Default::default()
+	});
+	let expired = billing(slow.clone())
+		.change_tier(alice.identity, account, "small")
+		.await;
+	assert!(
+		matches!(&expired, Err(aidash_server::Error::Conflict(code)) if code == "tier_change_expired"),
+		"{expired:?}"
+	);
+	assert_eq!(slow.changes.load(std::sync::atomic::Ordering::SeqCst), 0);
+	assert_eq!(pending().await, None);
+
+	// The processor got the change and never answered.
+	let silent = Arc::new(SilentProcessor::default());
+	let service = billing(silent.clone());
+	let unknown = service.change_tier(alice.identity, account, "small").await;
+	assert!(
+		matches!(unknown, Err(aidash_server::Error::Unavailable(_))),
+		"{unknown:?}"
+	);
+	expire_tier_change(driver, account).await;
+	service.reconcile_tier_changes().await.unwrap();
+	assert_eq!(pending().await.as_deref(), Some("small"));
+	let next = service.change_tier(alice.identity, account, "team").await;
+	assert!(
+		matches!(next, Err(aidash_server::Error::Unavailable(_))),
+		"{next:?}"
+	);
+	assert_eq!(silent.changes.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+	// The hourly pass settles it with the processor that got the change. One
+	// that never saw it cannot, whatever it would answer.
+	silent
+		.settled
+		.store(true, std::sync::atomic::Ordering::SeqCst);
+	let pass = async |payments: Arc<dyn PaymentState>| {
+		let (stop, stopping) = tokio::sync::watch::channel(false);
+		let service = Billing {
+			pool: d.control().clone(),
+			settings: settings.clone(),
+			payments,
+			nodes: Arc::new(aidash_enterprise_server::billing::nodes::StoredNodes(
+				d.control().clone(),
+			)),
+		};
+		let (ended, ()) = tokio::join!(
+			aidash_enterprise_server::billing::meter::maintain(
+				d.federation.store.clone(),
+				service,
+				stopping,
+			),
+			async { stop.send(true).unwrap() },
+		);
+		ended.unwrap();
+	};
+	pass(Arc::new(Mirror {
+		pool: d.control().clone(),
+	}))
+	.await;
+	assert_eq!(pending().await.as_deref(), Some("small"));
+	pass(silent).await;
+	assert_eq!(pending().await, None);
 	d.finish().await;
 }
 
@@ -1793,13 +2062,15 @@ async fn coverage_moves_share_one_half_open_boundary(
 			.execute(pool).await.unwrap();
 		let digest = aidash_server::capabilities::objects::digest(bytes);
 		let size = i64::try_from(bytes.len()).unwrap();
-		sqlx::query("INSERT INTO core_blobs (tenant,digest,size) VALUES ($1,$2,$3)")
-			.bind(tenant)
-			.bind(&digest)
-			.bind(size)
-			.execute(pool)
-			.await
-			.unwrap();
+		sqlx::query(
+			"INSERT INTO core_blobs (tenant,digest,size,storage_generation) VALUES ($1,$2,$3,1)",
+		)
+		.bind(tenant)
+		.bind(&digest)
+		.bind(size)
+		.execute(pool)
+		.await
+		.unwrap();
 		sqlx::query("INSERT INTO core_objects (id,tenant,area_id,kind,digest,size) VALUES ($1,$2,$3,'working',$4,$5)").bind(file).bind(tenant).bind(area).bind(&digest).bind(size).execute(pool).await.unwrap();
 		sqlx::query("INSERT INTO core_quotas (tenant,used_bytes) VALUES ($1,$2) ON CONFLICT (tenant) DO UPDATE SET used_bytes=core_quotas.used_bytes+EXCLUDED.used_bytes").bind(tenant).bind(size).execute(pool).await.unwrap();
 		let path = d
@@ -1812,10 +2083,11 @@ async fn coverage_moves_share_one_half_open_boundary(
 			.join(aidash_server::capabilities::objects::digest(
 				tenant.as_bytes(),
 			))
-			.join("sha256")
+			.join("sha256-g")
 			.join(&digest[..2])
 			.join(&digest[2..4])
-			.join(digest);
+			.join(digest)
+			.join("g1");
 		tokio::fs::create_dir_all(path.parent().unwrap())
 			.await
 			.unwrap();
@@ -2201,9 +2473,11 @@ async fn coverage_moves_share_one_half_open_boundary(
 		(claimed.id, claimed.tenant.as_str(), claimed.node.as_str()),
 		(deletion, tenant.as_str(), target.node.as_str())
 	);
-	node_purge::purge_node(&d.federation.store, claimed)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		node_purge::purge_node(outside, &d.federation.store, claimed).await
+	}))
+	.await
+	.unwrap();
 	assert!(!target.path.exists());
 	assert_eq!(tokio::fs::read(&sibling.path).await.unwrap(), b"keep-data");
 	let remaining: (i64, i64, i64, i64) = sqlx::query_as(
@@ -3486,6 +3760,9 @@ async fn the_covering_tier_caps_schedules_on_cloud_only(
 	struct Held(Option<Subscription>);
 	#[async_trait::async_trait]
 	impl PaymentState for Held {
+		fn name(&self) -> &'static str {
+			"test"
+		}
 		async fn subscription(&self, _: Uuid) -> aidash_server::Result<Option<Subscription>> {
 			Ok(self.0.clone())
 		}

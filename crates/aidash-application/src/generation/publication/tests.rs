@@ -1,5 +1,6 @@
 use super::*;
 use crate::{authorization::Snapshot, generation::test_support};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::policy::{Group, Role, Subject};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -79,6 +80,8 @@ impl GenerationPublication for Publication {
 	}
 	async fn register(&mut self, entry: &Entry) -> Result<()> {
 		self.point("register").await?;
+		// Registration refuses it (ADR 0115).
+		assert!(!entry.says_explicit_prompt_cache());
 		self.effects
 			.push(format!("register:{}@{}", entry.id, entry.version));
 		Ok(())
@@ -150,6 +153,22 @@ async fn publication_assigns_only_pinned_permissions_and_exact_revision(
 			"approve",
 			"history"
 		]
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn a_queued_request_from_an_explicit_template_still_publishes(
+	mut publication: Publication,
+	specification: Spec,
+	mut job: Request,
+) {
+	job.definition["config"]["prompt_cache"] = json!("explicit");
+	publish(&mut publication, &job, &specification)
+		.await
+		.unwrap();
+	assert_eq!(
+		publication.calls,
+		["replace", "authority", "register", "approve", "history"]
 	);
 }
 #[rstest]
@@ -294,7 +313,7 @@ async fn a_publication_without_a_current_catalog_approver_is_refused(
 	publication.may_approve = may_approve;
 	assert!(matches!(
 		publish(&mut publication, &job, &specification).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	));
 	assert!(!publication.calls.contains(&"approve"));
 	assert!(!publication.calls.contains(&"history"));
@@ -421,7 +440,10 @@ async fn current_worker_checks_deny_each_stale_or_unbound_generation(
 		_ => panic!("unknown defect"),
 	};
 	live.jobs.push(job);
-	assert!(matches!(check(&mut live).await, Err(Error::Forbidden)));
+	assert!(matches!(
+		check(&mut live).await,
+		Err(Error::ForbiddenBecause(_))
+	));
 	assert_eq!(
 		live.calls,
 		["jobs", &format!("policy:{}", Uuid::from_u128(1))]
@@ -446,7 +468,10 @@ async fn any_revoked_ancestor_stops_the_whole_worker_chain(mut live: Live) {
 	ancestor.agent_id = "ancestor".into();
 	ancestor.status = "STOPPED".into();
 	live.jobs = [ancestor, test_support::request(1)].into();
-	assert!(matches!(check(&mut live).await, Err(Error::Forbidden)));
+	assert!(matches!(
+		check(&mut live).await,
+		Err(Error::ForbiddenBecause(_))
+	));
 	assert_eq!(live.calls.len(), 2);
 }
 #[rstest]

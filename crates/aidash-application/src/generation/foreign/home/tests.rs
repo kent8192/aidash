@@ -1,5 +1,6 @@
 use super::*;
 use crate::{authorization::Snapshot, ports::generation::foreign::ForeignGenerationGuard};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	Task,
 	federation::execution::Description,
@@ -65,10 +66,10 @@ impl Drop for Scope {
 	}
 }
 impl Repository {
-	fn scope(&self, record: Option<&Record>) -> Box<dyn HomeGenerationScope> {
+	fn scope(&self, record: Option<&Record>) -> Scope {
 		let mut w = self.world.lock().unwrap();
 		w.leases += 1;
-		Box::new(Scope {
+		Scope {
 			world: self.world.clone(),
 			authority: Authority {
 				tenant: "tenant".into(),
@@ -78,7 +79,7 @@ impl Repository {
 			snapshot: w.snapshot.clone(),
 			pending: None,
 			now: self.now,
-		})
+		}
 	}
 }
 #[fixture]
@@ -179,20 +180,56 @@ impl HomeGenerationRepository for Repository {
 			.unwrap()
 			.record
 			.clone()
-			.ok_or(Error::Forbidden)
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	}
-	async fn begin(&self) -> Result<Box<dyn HomeGenerationScope>> {
-		point(&self.world, "begin").await?;
-		Ok(self.scope(None))
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn HomeGenerationScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			outside.assert_current_task("HomeGenerationRepository::with_scope");
+			point(&self.world, "begin").await?;
+			let mut scope = self.scope(None);
+			let result = work(&mut scope, std::marker::PhantomData).await;
+			match result {
+				Ok(()) => scope.finish_inner().await,
+				Err(error) => Err(scope.abort_inner(error)),
+			}
+		})
 	}
-	async fn begin_saved(
-		&self,
-		record: &Record,
+	fn with_saved<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		record: &'o Record,
 		exclusive: bool,
-	) -> Result<Box<dyn HomeGenerationScope>> {
-		point(&self.world, if exclusive { "exclusive" } else { "shared" }).await?;
-		assert_eq!(record.root_subject, "root");
-		Ok(self.scope(Some(record)))
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn HomeGenerationScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			outside.assert_current_task("HomeGenerationRepository::with_saved");
+			point(&self.world, if exclusive { "exclusive" } else { "shared" }).await?;
+			assert_eq!(record.root_subject, "root");
+			let mut scope = self.scope(Some(record));
+			let result = work(&mut scope, std::marker::PhantomData).await;
+			match result {
+				Ok(()) => scope.finish_inner().await,
+				Err(error) => Err(scope.abort_inner(error)),
+			}
+		})
 	}
 	async fn prepare(&self, home: &str, target: &str, id: Uuid) -> Result<Prepared> {
 		assert_eq!(
@@ -257,7 +294,7 @@ impl ForeignGenerationGuard for Scope {
 			w.denied
 		};
 		if denied == Some(action) {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}
@@ -338,7 +375,9 @@ impl HomeGenerationScope for Scope {
 	async fn save_snapshot(&mut self) -> Result<()> {
 		point(&self.world, "save_snapshot").await
 	}
-	async fn finish(self: Box<Self>) -> Result<()> {
+}
+impl Scope {
+	async fn finish_inner(self) -> Result<()> {
 		point(&self.world, "commit").await?;
 		let mut w = self.world.lock().unwrap();
 		if let Some(record) = &self.pending {
@@ -347,10 +386,66 @@ impl HomeGenerationScope for Scope {
 		w.snapshot = self.snapshot.clone();
 		Ok(())
 	}
-	async fn abort(self: Box<Self>, error: Error) -> Error {
+	fn abort_inner(self, error: Error) -> Error {
 		self.world.lock().unwrap().events.push("rollback".into());
 		error
 	}
+}
+async fn lease(
+	repository: &dyn HomeGenerationRepository,
+	source: &str,
+	id: Uuid,
+	exclusive: bool,
+) -> Result<Intent> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			with_lease(
+				outside,
+				repository,
+				source,
+				id,
+				exclusive,
+				|_, intent, _| Box::pin(async move { Ok(intent.clone()) }),
+			)
+			.await
+		},
+	))
+	.await
+}
+async fn request(
+	repository: &dyn HomeGenerationRepository,
+	task_id: Uuid,
+	input: Input,
+) -> Result<Prepared> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::request(outside, repository, task_id, input).await,
+	))
+	.await
+}
+async fn describe(
+	repository: &dyn HomeGenerationRepository,
+	source: &str,
+	id: Uuid,
+) -> Result<Intent> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::describe(outside, repository, source, id).await,
+	))
+	.await
+}
+async fn cancel(
+	repository: &dyn HomeGenerationRepository,
+	maintenance: &dyn crate::ports::generation::foreign::maintenance::ForeignGenerationMaintenance,
+	task: Uuid,
+	id: Uuid,
+) -> Result<bool> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::cancel(outside, repository, maintenance, task, id).await,
+	))
+	.await
 }
 #[rstest]
 #[tokio::test]
@@ -419,7 +514,7 @@ async fn permission_denial_rolls_back_before_any_rpc(
 	repository.world.lock().unwrap().denied = Some(action);
 	assert!(matches!(
 		request(&repository, Uuid::from_u128(1), input()).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	let w = repository.world.lock().unwrap();
 	assert!(w.record.is_none());
@@ -492,7 +587,7 @@ async fn mismatched_prepared_reply_does_not_register_executor(
 	repository.world.lock().unwrap().prepared[field] = value;
 	assert!(matches!(
 		request(&repository, Uuid::from_u128(1), input()).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	let w = repository.world.lock().unwrap();
 	assert!(w.record.is_some());
@@ -531,7 +626,7 @@ async fn revalidation_fences_changes_before_subject_registration(
 	repository.world.lock().unwrap().current_patch = Some(field);
 	assert!(matches!(
 		request(&repository, Uuid::from_u128(1), input()).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
 	));
 	let w = repository.world.lock().unwrap();
 	assert!(w.record.is_some());
@@ -626,7 +721,7 @@ async fn deployment_administrator_cannot_request_a_subject_intent(mut repository
 	repository.principal = Principal::DeploymentAdministrator;
 	assert!(matches!(
 		request(&repository, Uuid::from_u128(1), input()).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
 	assert!(repository.world.lock().unwrap().events.is_empty());
 }
@@ -670,7 +765,7 @@ async fn denied_cancellation_never_changes_intent_or_delivers(repository: Reposi
 	let maintenance = super::super::maintenance::tests::repository();
 	assert!(matches!(
 		cancel(&repository, &maintenance, Uuid::from_u128(1), input().id).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert!(
 		!repository
@@ -710,7 +805,7 @@ async fn cancellation_requires_the_original_task_tenant_and_credential(
 	let maintenance = super::super::maintenance::tests::repository();
 	assert!(matches!(
 		cancel(&repository, &maintenance, task, input().id).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert_eq!(repository.world.lock().unwrap().events, vec!["load"]);
 	assert!(maintenance.0.lock().unwrap().events.is_empty());

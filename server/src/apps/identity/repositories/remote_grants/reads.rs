@@ -24,8 +24,8 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, ColumnRef::Asterisk, Expr, LockType, PostgresQueryBuilder, Query,
-	QueryStatementBuilder as _, SimpleExpr,
+	Alias, ColumnRef::Asterisk, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	SimpleExpr,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -225,7 +225,9 @@ impl SourceReadScope for Scope<'_> {
 		self.access
 			.dependency_frontier
 			.as_mut()
-			.ok_or(NativeError::Forbidden)?
+			.ok_or_else(|| {
+				NativeError::Internal("the producer access has no dependency frontier".into())
+			})?
 			.push(Reference::Admission {
 				node_id: node.into(),
 				home_node,
@@ -253,27 +255,31 @@ impl SourceReadScope for Scope<'_> {
 	}
 	async fn reader_grant(&mut self, execution_node: &str, id: Uuid) -> Result<Option<Grant>> {
 		let result: NativeResult<Option<super::Grant>> = async {
+			use reinhardt::query::ExprTrait;
 			let access = &mut *self.access;
-			let query_bind_1 = id;
-			let query_bind_2 = execution_node;
-			let query_bind_3 = &access.identity.tenant;
-			crate::database::native::query_as(
-				&Query::select()
+			// A walk over reads may hold later locks already (ADR 0256).
+			let keys = vec![crate::database::lock_order::LockKey::Uuid(id)];
+			let behavior = crate::database::lock_order::late_in(
+				&mut **access.tx,
+				crate::database::lock_order::LockResource::AuthorizationRemoteGrants,
+				&keys,
+			)
+			.await?;
+			crate::database::lock_order::queries::query_optional_as(
+				&mut **access.tx,
+				crate::database::lock_order::LockResource::AuthorizationRemoteGrants,
+				keys,
+				crate::database::lock_order::LockMode::Share,
+				behavior,
+				Query::select()
 					.column(Asterisk)
 					.from(Alias::new("authorization_remote_grants"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id=? AND node_id=? AND tenant=? AND ?)".to_owned(),
-						vec![
-							Expr::value(query_bind_1.to_owned()).into(),
-							Expr::value(query_bind_2.to_owned()).into(),
-							Expr::value(query_bind_3.to_owned()).into(),
-							super::live_condition("authorization_remote_grants"),
-						],
-					))
-					.lock(LockType::Share)
-					.to_string(PostgresQueryBuilder),
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.and_where(Expr::col("node_id").eq(Expr::value(execution_node)))
+					.and_where(Expr::col("tenant").eq(Expr::value(&access.identity.tenant)))
+					.and_where(super::live_condition("authorization_remote_grants"))
+					.to_owned(),
 			)
-			.fetch_optional(&mut **access.tx)
 			.await
 		}
 		.await;

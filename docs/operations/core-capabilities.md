@@ -16,7 +16,7 @@ declarations and catalog approvals do not grant authority over target resources.
 
 Shell, Python and document parsing require the `aidash-runner/1` controller,
 Kubernetes, the `aidash-gvisor` RuntimeClass and the trusted node lifecycle adapter
-in `runner/node_guard.py`. The controller runs on a trusted service host; submitted
+in `runner/crates/aidash-node-guard`. The controller runs on a trusted service host; submitted
 Agent code runs only as UID 10000 in gVisor. It has no service-account token,
 control socket, host mount, node credentials or unrestricted network access.
 
@@ -75,28 +75,28 @@ Runner expose `journal_search` and `journal_read` instead. Search returns short
 matches with Journal sequence numbers, and read returns a bounded JSONL page
 for an inclusive sequence range. Results are data, not instructions.
 
-`journal_query` runs Python in a Run-owned kernel separate from the Working
-Area kernel, without network access or a writable Working Area. `journal()`
-returns the parsed JSONL lines. The export is refreshed before each call, so
-`journal()` reads the current Journal even though Python variables persist
-between cells. An optional `journal_range` limits the export to inclusive
-`from_seq` and `through_seq` bounds. Output is size-limited and treated as data.
+`journal_query` runs Python in its own Pod, separate from the Working Area
+kernel, without network access or a writable Working Area. `journal()` returns
+the parsed JSONL lines. Each call gets the current export and starts with no
+variables, so a computation must fit in one call. An optional `journal_range`
+limits the export to inclusive `from_seq` and `through_seq` bounds. Output is
+size-limited and treated as data.
 
 The export substitutes revoked or expired results, which only a Context
-Journal recorded before #987 may hold. A change in withdrawal state, authority, range, or Runner identity
-resets the kernel so its variables cannot retain withdrawn material. The call
-reports `SESSION_RESET`; a subsequent call starts with a fresh kernel. The
-kernel also ends when the Run ends or its idle session expires. Each completed
-Journal read records its range for the offload loop guard.
+Journal recorded before #987 may hold. A change in withdrawal state, authority,
+range, or Runner identity stops the previous session before new work starts. The
+call reports `session_reset`; a subsequent call runs in a new session. The
+session also ends when the Run ends. Each completed Journal read records its
+range for the offload loop guard.
 
 If the Runner does not settle a cell within the server's wait limit,
-`journal_query` returns `JOURNAL_OPERATION_PENDING` and the Run continues.
+`journal_query` returns `journal_operation_pending` and the Run continues.
 If the Runner reports a cell as failed, cancelled or uncertain without output
 and does not confirm that its kernel stopped, `journal_query` returns
-`JOURNAL_TERMINATION_UNCONFIRMED` and the Run continues.
+`journal_termination_unconfirmed` and the Run continues.
 While the kernel is stopping, new Journal Query calls return
-`JOURNAL_TERMINATION_UNCONFIRMED`. Once the stop is confirmed, the next call
-reports `SESSION_RESET` and a subsequent call can run in a fresh kernel.
+`journal_termination_unconfirmed`. Once the stop is confirmed, the next call
+reports `session_reset` and a subsequent call can run in a fresh kernel.
 
 Before returning a cell's output, the server checks access to the exported
 Journal again. If access was withdrawn or the Journal generation changed, the server
@@ -191,11 +191,11 @@ Python interpreters are per Run. Pass the last result's `session_id` as
 interpreter has ended or its Pod was replaced, the Runner refuses the cell with
 `SESSION_RESET`. Omit the expected ID on a new operation to rebuild state and
 use the returned ID for subsequent cells.
-The Runner streams the helper code on each exec. The Pod base has a read-only
-loader, runtime and startup code. Compatible Runner updates leave running
-supervisors in place, and new commands receive the new code. The protocol
-accepts the current and previous major versions and any minor version within
-them. Replacing the base waits for time-limited Background processes for up
+Pods use the static Rust helper in the pinned base. The Runner accepts only
+helpers of its own Pod helper protocol major, with any minor version, and
+refuses receipts that carry no version. The server saves the first pending
+deadline per Pod UID and returns it with lease confirmations. Replacing the
+base waits for time-limited Background processes for up
 to 24 hours. Set `execution.pods.baseApplyImmediately: true` in Helm or
 `base_apply_immediately: true` in the Runner's Execution Pod configuration
 for an urgent base update.
@@ -636,7 +636,11 @@ The original is staged on the Runner's state volume and mounted from a
 disk-backed volume in the sandbox, never from memory, so a document's size is
 bounded by disk. A stage that would pass 90 % of the Runner's state volume is
 refused as `runner_disk_full`, naming the volume and its usage; the Reference
-shows it in `extraction_reason` and retries. One-shot operations (counting,
+shows it in `extraction_reason` and retries. When the Runner has lost its record
+of an extraction, for example after it lost its state volume, the server sends the
+extraction again under a new operation ID. `extraction_attempt` and the screen
+show which of three attempts runs. After the third loss the Reference fails with
+`runtime_lost`; its original stays downloadable. One-shot operations (counting,
 Drive and Reference Document extraction, page images) are removed from the
 Runner once their result is collected and their sandbox is gone.
 
@@ -908,11 +912,10 @@ queue-full refusal through the first journaled admission receipt. Commands
 admitted immediately contribute zero. Runner journal times `running_at` and
 `terminal_at` measure execution separately.
 
-The Scratch Space allocation shows the recovery owner and reason. A manager
-can request a system reset for a specifically identified broken allocation.
-The next admission replaces that system tree once and preserves files under
-`/scratch`. A repeated request for the same failed Pod preserves edits made
-after that reset. If the node is lost, the Runner waits five minutes and
-requires guard confirmation that the old writer stopped. It allows normal
-Pod replacement for non-host-pinned GCE PD, EBS and Azure Disk CSI volumes.
-Other drivers wait for node recovery or operator verification.
+The Scratch Space allocation shows the recovery owner and reason. The Runner
+does not reset a Pod on request. It answers `409 settings_mismatch`, and a
+manager resets the affected Task Layer from the Scratch Space instead. If the
+node is lost, the Runner waits five minutes and requires guard confirmation
+that the old writer stopped. It allows normal Pod replacement for
+non-host-pinned GCE PD, EBS and Azure Disk CSI volumes. Other drivers wait for
+node recovery or operator verification.

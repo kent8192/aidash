@@ -29,6 +29,26 @@ fn metadata_projection_cost_does_not_grow_with_unselected_run_context() {
 }
 
 #[rstest]
+fn a_locked_model_reads_its_byte_columns() {
+	#[derive(serde::Deserialize)]
+	struct Stored {
+		id: i32,
+		token_hash: Vec<u8>,
+		next_hash: Option<Vec<u8>>,
+	}
+	let mut row = reinhardt::db::backends::Row::new();
+	row.insert("id".into(), QueryValue::Int32(7));
+	row.insert("token_hash".into(), QueryValue::Bytes(vec![0, 127, 255]));
+	row.insert("next_hash".into(), QueryValue::Null);
+
+	let stored: Stored = Row(row).into_model().unwrap();
+
+	assert_eq!(stored.id, 7);
+	assert_eq!(stored.token_hash, [0, 127, 255]);
+	assert_eq!(stored.next_hash, None);
+}
+
+#[rstest]
 #[case::sql_null(QueryValue::Null, None)]
 #[case::json_sql_null(QueryValue::Json(None), None)]
 #[case::json_null(QueryValue::Json(Some(Box::new(Value::Null))), Some(Value::Null))]
@@ -124,3 +144,6 @@ fn ambiguous_scalar_or_unmapped_tuple_is_rejected() {
 		matches!(<(i64,i64)>::decode(&row, &["left", "right", "unselected"]), Err(Error::Invalid(reason)) if reason == "tuple projection requires explicit columns")
 	);
 }
+
+mod outside_tx;
+pub(crate) use outside_tx::DelayProxy;

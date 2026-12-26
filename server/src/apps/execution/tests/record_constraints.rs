@@ -158,48 +158,63 @@ async fn update_registry_config(
 		.map(|_| ())
 }
 
+fn assert_app_constraint(error: aidash_server::Error, code: &str, name: &str) {
+	assert!(error.has_database_code(code), "{error:?}");
+	let constraint = match &error {
+		aidash_server::Error::Database(error) => {
+			error.as_database_error().and_then(|db| db.constraint())
+		}
+		aidash_server::Error::Framework(error) => {
+			error.database_error().and_then(|db| db.constraint())
+		}
+		other => panic!("expected database error, got {other:?}"),
+	};
+	assert_eq!(constraint, Some(name), "{error:?}");
+}
+
+fn check_app_rejected(result: aidash_server::Result<()>, name: &str) {
+	assert_app_constraint(result.unwrap_err(), "23514", name);
+}
+
+fn check_app_foreign_key_rejected(result: aidash_server::Result<()>, name: &str) {
+	assert_app_constraint(result.unwrap_err(), "23503", name);
+}
+
 async fn update_run_state(
-	pool: &sqlx::PgPool,
+	pool: &aidash_server::database::native::Pool,
 	run_id: uuid::Uuid,
 	phase: &str,
 	pending: Value,
-) -> Result<(), sqlx::Error> {
-	{
-		let query_bind_1 = phase;
-		let query_bind_2 = pending;
-		let query_bind_3 = run_id;
-		sqlx::query(
-			&Query::update()
-				.table(Alias::new("task_executions"))
-				.value_expr(
-					Alias::new("phase"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					),
-				)
-				.value_expr(
-					Alias::new("pending"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_2.to_owned()).into()],
-					),
-				)
-				.and_where(Expr::col(Alias::new("id")).eq(SimpleExpr::CustomWithExpr(
-					"(?)".to_owned(),
-					vec![Expr::value(query_bind_3.to_owned()).into()],
-				)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(pool)
-		.await
+) -> aidash_server::Result<()> {
+	let mut tx = pool.begin(&ACME).await?;
+	let result = aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run_id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("phase"), phase.to_owned())
+				.value(Alias::new("pending"), pending)
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run_id)));
+		},
+	)
+	.await;
+	match result {
+		Ok(_) => tx.commit().await,
+		Err(error) => {
+			let _ = tx.rollback().await;
+			Err(error)
+		}
 	}
-	.map(|_| ())
 }
 
 /// #1242: `wire_api` (ADR 0103), `reasoning_passback` (#942) and
 /// `provider_max_output_tokens` are ModelConfig fields, so PostgreSQL must
 /// admit them with values the domain accepts and refuse any other value.
+/// ADR 0245 (registry 0129): a Keyless endpoint may leave the provider output
+/// maximum unknown, while a catalog-backed provider must still store it.
 #[rstest::rstest]
 #[tokio::test]
 async fn registry_admits_model_wire_api_reasoning_passback_and_provider_output_limit(
@@ -218,13 +233,10 @@ async fn registry_admits_model_wire_api_reasoning_passback_and_provider_output_l
 		("reasoning_passback", json!(true)),
 		("provider_max_output_tokens", json!(1)),
 		("provider_max_output_tokens", json!(4_294_967_295_u64)),
+		// The fixture is a Keyless (`openai_compatible`) model.
+		("provider_max_output_tokens", Value::Null),
 	];
 	let refused = [
-		(
-			"provider_max_output_tokens",
-			Value::Null,
-			"registry_model_output_spec",
-		),
 		("wire_api", json!("completions"), "registry_model_wire_api"),
 		("wire_api", json!(true), "registry_model_wire_api"),
 		(
@@ -279,6 +291,15 @@ async fn registry_admits_model_wire_api_reasoning_passback_and_provider_output_l
 		entry["config"][field] = value;
 		check_rejected(insert_entry(pool, &entry).await, constraint);
 	}
+	// A catalog-backed provider cannot leave the fetched output maximum unknown.
+	let mut catalog = good.clone();
+	catalog["version"] = json!("1.4.0");
+	catalog["config"]["provider"] = json!("openrouter");
+	catalog["config"]["provider_max_output_tokens"] = Value::Null;
+	check_rejected(
+		insert_entry(pool, &catalog).await,
+		"registry_model_output_spec",
+	);
 	// All three together, as an OpenRouter Responses model declares them.
 	let mut combined = good.clone();
 	combined["version"] = json!("1.3.0");
@@ -324,6 +345,46 @@ async fn reversing_model_config_keys_refuses_stored_wire_api_as_the_owner(
 		error
 			.message()
 			.starts_with("registry 0096_model_config_keys cannot be reversed: 1 Definitions"),
+		"{error}"
+	);
+}
+
+/// ADR 0245: reversing registry 0129 as the migration owner must see every
+/// Tenant's models. A stored Keyless model without the provider output maximum
+/// refuses the rollback with SQLSTATE 55000 before the old constraint returns.
+#[rstest::rstest]
+#[tokio::test]
+async fn reversing_keyless_output_refuses_models_without_the_maximum_as_the_owner(
+	#[future(awt)]
+	#[from(common::runtime)]
+	fixture: common::RuntimeFixture,
+) {
+	// Arrange: a Tenant's Keyless model leaves the maximum unknown.
+	let (f, _url, _schema) = fixture.parts();
+	let pool = f.store.pool.fixture_driver();
+	let mut entry = serde_json::to_value(model()).unwrap();
+	entry["config"]["provider_max_output_tokens"] = Value::Null;
+	insert_entry(pool, &entry).await.unwrap();
+	let owner = sqlx::PgPool::connect(fixture.owner_url()).await.unwrap();
+	let mut tx = owner.begin().await.unwrap();
+
+	// Act: the reverse SQL runs in one transaction, as the atomic migration does.
+	let error = sqlx::raw_sql(include_str!(
+		"../../../../migrations/registry/sql/backward/0129_keyless_output.sql"
+	))
+	.execute(&mut *tx)
+	.await
+	.unwrap_err();
+	tx.rollback().await.unwrap();
+	owner.close().await;
+
+	// Assert: the guard counted the row and refused before any DDL ran.
+	let error = error.as_database_error().expect("a database error");
+	assert_eq!(error.code().as_deref(), Some("55000"), "{error}");
+	assert!(
+		error
+			.message()
+			.starts_with("registry 0129_keyless_output cannot be reversed: 1 Definitions"),
 		"{error}"
 	);
 }
@@ -609,37 +670,32 @@ async fn thread_task_and_run_constraints_preserve_local_and_remote_boundaries(
 		.await,
 		"tasks_no_self_reference",
 	);
-	let set_task_revision = || {
-		Query::update()
-			.table(Alias::new("tasks"))
-			.value_expr(Alias::new("revision"), Expr::cust("$1"))
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::cust("$2")))
-			.to_string(PostgresQueryBuilder)
+	let set_task_revision = async |revision: i64| -> aidash_server::Result<()> {
+		let mut tx = f.store.pool.begin(&ACME).await?;
+		let result = aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(task.id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("revision"), revision)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task.id)));
+			},
+		)
+		.await;
+		match result {
+			Ok(_) => tx.commit().await,
+			Err(error) => {
+				let _ = tx.rollback().await;
+				Err(error)
+			}
+		}
 	};
-	check_rejected(
-		sqlx::query(&set_task_revision())
-			.bind(i64::MAX)
-			.bind(task.id)
-			.execute(f.store.pool.fixture_driver())
-			.await
-			.map(|_| ()),
-		"tasks_content",
-	);
-	sqlx::query(&set_task_revision())
-		.bind(i64::MAX - 1)
-		.bind(task.id)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-	check_rejected(
-		sqlx::query(&set_task_revision())
-			.bind(i64::MAX)
-			.bind(task.id)
-			.execute(f.store.pool.fixture_driver())
-			.await
-			.map(|_| ()),
-		"tasks_content",
-	);
+	check_app_rejected(set_task_revision(i64::MAX).await, "tasks_content");
+	set_task_revision(i64::MAX - 1).await.unwrap();
+	check_app_rejected(set_task_revision(i64::MAX).await, "tasks_content");
 	check_rejected(
 		update(
 			f.store.pool.fixture_driver(),
@@ -650,33 +706,23 @@ async fn thread_task_and_run_constraints_preserve_local_and_remote_boundaries(
 		.await,
 		"tasks_no_self_reference",
 	);
-	let result = {
-		let query_bind_1 = foreign.id;
-		let query_bind_2 = task.id;
-		sqlx::query(
-			&Query::update()
-				.table(Alias::new("tasks"))
-				.value_expr(
-					Alias::new("parent_id"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					),
-				)
-				.and_where(Expr::col(Alias::new("id")).eq(SimpleExpr::CustomWithExpr(
-					"(?)".to_owned(),
-					vec![Expr::value(query_bind_2.to_owned()).into()],
-				)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(f.store.pool.fixture_driver())
-		.await
-	}
+	let mut parent_tx = f.store.pool.begin(&ACME).await.unwrap();
+	let result = aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *parent_tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(task.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("parent_id"), foreign.id)
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task.id)));
+		},
+	)
+	.await
 	.unwrap_err();
-	assert_eq!(
-		result.as_database_error().unwrap().constraint(),
-		Some("tasks_parent_thread")
-	);
+	parent_tx.rollback().await.unwrap();
+	assert_app_constraint(result, "23503", "tasks_parent_thread");
 	// Remote runs are allowed even if their thread/task only exist at their home node.
 	let mut remote = task.clone();
 	remote.id = uuid::Uuid::new_v4();
@@ -1374,19 +1420,24 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 		)
 		.await
 		.unwrap();
-	let claimed_without_owner = Query::update()
-		.table(Alias::new("tasks"))
-		.value_expr(Alias::new("status"), Expr::value("CLAIMED"))
-		.value_expr(Alias::new("owner"), Expr::cust("NULL"))
-		.and_where(Expr::col(Alias::new("id")).eq(uuid_expr(task.id)))
-		.to_string(PostgresQueryBuilder);
-	check_rejected(
-		sqlx::query(&claimed_without_owner)
-			.execute(f.store.pool.fixture_driver())
-			.await
-			.map(|_| ()),
-		"tasks_active_owner",
-	);
+	let mut claimed_tx = f.store.pool.begin(&ACME).await.unwrap();
+	let claimed_without_owner = aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *claimed_tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(task.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("status"), "CLAIMED")
+				.value_expr(Alias::new("owner"), Expr::cust("NULL"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task.id)));
+		},
+	)
+	.await
+	.map(|_| ());
+	claimed_tx.rollback().await.unwrap();
+	check_app_rejected(claimed_without_owner, "tasks_active_owner");
 	let citation = uuid::Uuid::new_v4();
 	for invalid in [
 		json!({"unexpected":true}),
@@ -1481,9 +1532,9 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 			},
 		)))
 	};
-	check_foreign_key_rejected(
+	check_app_foreign_key_rejected(
 		update_run_state(
-			f.store.pool.fixture_driver(),
+			&f.store.pool,
 			run.id,
 			"WAITING",
 			human(uuid::Uuid::new_v4()),
@@ -1496,14 +1547,9 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 		.human_request(&ACME, &run, "QUESTION", "Continue?", "waiting-shape-test")
 		.await
 		.unwrap();
-	update_run_state(
-		f.store.pool.fixture_driver(),
-		run.id,
-		"WAITING",
-		human(request.id),
-	)
-	.await
-	.unwrap();
+	update_run_state(&f.store.pool, run.id, "WAITING", human(request.id))
+		.await
+		.unwrap();
 	check_foreign_key_rejected(
 		update(
 			f.store.pool.fixture_driver(),
@@ -1564,7 +1610,7 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 		"task_executions_human_request_ref",
 	);
 	update_run_state(
-		f.store.pool.fixture_driver(),
+		&f.store.pool,
 		other_run.id,
 		"COMPLETED",
 		common::pending(aidash_server::domain::RunState::Completed(
@@ -1574,7 +1620,7 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 	.await
 	.unwrap();
 	update_run_state(
-		f.store.pool.fixture_driver(),
+		&f.store.pool,
 		run.id,
 		"READY",
 		common::pending(aidash_server::domain::RunState::default()),
@@ -1584,14 +1630,9 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 	let valid = common::tool_pending(
 		json!({"response":{"text":"","tool_calls":[{"id":"call-1","name":"echo","arguments":{}}]},"cursor":1}),
 	);
-	update_run_state(
-		f.store.pool.fixture_driver(),
-		run.id,
-		"TOOL_CALL",
-		valid.clone(),
-	)
-	.await
-	.unwrap();
+	update_run_state(&f.store.pool, run.id, "TOOL_CALL", valid.clone())
+		.await
+		.unwrap();
 	assert!(f.store.run(&ACME, run.id).await.is_ok());
 	for (field, value) in [
 		("cursor", json!(2)),
@@ -1600,13 +1641,13 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 	] {
 		let mut invalid = valid.clone();
 		invalid["data"][field] = value;
-		update_run_state(f.store.pool.fixture_driver(), run.id, "TOOL_CALL", invalid)
+		update_run_state(&f.store.pool, run.id, "TOOL_CALL", invalid)
 			.await
 			.unwrap();
 		assert!(f.store.run(&ACME, run.id).await.is_err());
 	}
 	update_run_state(
-		f.store.pool.fixture_driver(),
+		&f.store.pool,
 		run.id,
 		"READY",
 		common::pending(aidash_server::domain::RunState::default()),
@@ -1650,23 +1691,27 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 		"1.0.0",
 	)
 	.await;
-	let max_safe_revision = Query::update()
-		.table(Alias::new("task_executions"))
-		.value_expr(Alias::new("revision"), Expr::cust("$1"))
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::cust("$2")))
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&max_safe_revision)
-		.bind(i64::MAX - 1)
-		.bind(run.id)
-		.execute(f.store.pool.fixture_driver())
+	let mut rev_tx = f.store.pool.begin(&ACME).await.unwrap();
+	for (id, revision) in [(run.id, i64::MAX - 1), (second_run.id, i64::MAX - 2)]
+		.into_iter()
+		.collect::<std::collections::BTreeMap<_, _>>()
+	{
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *rev_tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("revision"), revision)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)));
+			},
+		)
 		.await
 		.unwrap();
-	sqlx::query(&max_safe_revision)
-		.bind(i64::MAX - 2)
-		.bind(second_run.id)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	}
+	rev_tx.commit().await.unwrap();
 	let third_task = f
 		.store
 		.create_task(
@@ -1759,14 +1804,23 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 		.await
 		.unwrap();
 	// A Run's causes stay an object: JSON `null` would not decode (#1848).
-	check_rejected(
-		sqlx::query("UPDATE task_executions SET causes = 'null'::jsonb WHERE id = $1")
-			.bind(run.id)
-			.execute(f.store.pool.fixture_driver())
-			.await
-			.map(|_| ()),
-		"task_executions_causes_object",
-	);
+	let mut causes_tx = f.store.pool.begin(&ACME).await.unwrap();
+	let causes_err = aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *causes_tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(Alias::new("causes"), Expr::cust("'null'::jsonb"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
+		},
+	)
+	.await
+	.map(|_| ());
+	causes_tx.rollback().await.unwrap();
+	check_app_rejected(causes_err, "task_executions_causes_object");
 	cleanup(f, &url, &schema).await;
 }
 
@@ -2156,27 +2210,58 @@ async fn semantic_specs_and_sources_reject_undecodable_records(
 	cleanup(f, &url, &schema).await;
 }
 
-fn dependencies_update() -> String {
-	Query::update()
-		.table(Alias::new("tasks"))
-		.value_expr(Alias::new("dependencies"), Expr::cust("$2"))
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::cust("$1")))
-		.to_string(PostgresQueryBuilder)
+fn uuid_array(ids: Vec<uuid::Uuid>) -> reinhardt::query::Value {
+	reinhardt::query::Value::Array(
+		reinhardt::query::ArrayType::Uuid,
+		Some(Box::new(
+			ids.into_iter()
+				.map(reinhardt::query::IntoValue::into_value)
+				.collect(),
+		)),
+	)
 }
-fn delete_task() -> String {
-	Query::delete()
-		.from_table(Alias::new("tasks"))
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::cust("$1")))
-		.to_string(PostgresQueryBuilder)
+
+async fn set_task_dependencies_in(
+	tx: &mut aidash_server::database::native::Transaction,
+	task_id: uuid::Uuid,
+	dependencies: Vec<uuid::Uuid>,
+) -> aidash_server::Result<u64> {
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut **tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(task_id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					Alias::new("dependencies"),
+					Expr::value(uuid_array(dependencies)),
+				)
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task_id)));
+		},
+	)
+	.await
 }
-fn dependency_error(error: sqlx::Error) {
-	let db = error.as_database_error().unwrap();
-	assert_eq!(db.code().as_deref(), Some("23503"), "{error}");
-	assert_eq!(
-		db.constraint(),
-		Some("tasks_dependencies_target_thread"),
-		"{error}"
-	);
+
+async fn delete_task_in(
+	tx: &mut aidash_server::database::native::Transaction,
+	task_id: uuid::Uuid,
+) -> aidash_server::Result<u64> {
+	aidash_server::database::lock_order::execute_delete_for(
+		&mut **tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(task_id)],
+		true,
+		|delete| {
+			delete.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task_id)));
+		},
+	)
+	.await
+}
+
+fn dependency_app_error(error: aidash_server::Error) {
+	assert_app_constraint(error, "23503", "tasks_dependencies_target_thread");
 }
 
 #[rstest::rstest]
@@ -2210,34 +2295,28 @@ async fn concurrent_dependency_changes_cannot_race_target_deletion(
 			.create_task(&ACME, thread.id, &input, "human", None)
 			.await
 			.unwrap();
-		let mut transaction = f.store.pool.fixture_driver().begin().await.unwrap();
+		let mut transaction = f.store.pool.begin(&ACME).await.unwrap();
 		if deletion_first {
-			sqlx::query(&delete_task())
-				.bind(target.id)
-				.execute(&mut *transaction)
-				.await
-				.unwrap();
+			delete_task_in(&mut transaction, target.id).await.unwrap();
 		} else {
-			sqlx::query(&dependencies_update())
-				.bind(task.id)
-				.bind(vec![target.id])
-				.execute(&mut *transaction)
+			set_task_dependencies_in(&mut transaction, task.id, vec![target.id])
 				.await
 				.unwrap();
 		}
-		let pool = f.store.pool.fixture_driver().clone();
+		let pool = f.store.pool.clone();
 		let mut competing = tokio::spawn(async move {
-			if deletion_first {
-				sqlx::query(&dependencies_update())
-					.bind(task.id)
-					.bind(vec![target.id])
-					.execute(&pool)
-					.await
+			let mut tx = pool.begin(&ACME).await.unwrap();
+			let result = if deletion_first {
+				set_task_dependencies_in(&mut tx, task.id, vec![target.id]).await
 			} else {
-				sqlx::query(&delete_task())
-					.bind(target.id)
-					.execute(&pool)
-					.await
+				delete_task_in(&mut tx, target.id).await
+			};
+			match result {
+				Ok(_) => tx.commit().await,
+				Err(error) => {
+					let _ = tx.rollback().await;
+					Err(error)
+				}
 			}
 		});
 		assert!(
@@ -2246,7 +2325,7 @@ async fn concurrent_dependency_changes_cannot_race_target_deletion(
 				.is_err()
 		);
 		transaction.commit().await.unwrap();
-		dependency_error(
+		dependency_app_error(
 			tokio::time::timeout(Duration::from_secs(5), competing)
 				.await
 				.unwrap()
@@ -2290,26 +2369,33 @@ async fn task_parent_cycle_guard_rejects_direct_cycles(
 		.create_task(&ACME, thread.id, &input, "human", None)
 		.await
 		.unwrap();
-	let parent_update = Query::update()
-		.table(Alias::new("tasks"))
-		.value_expr(Alias::new("parent_id"), Expr::cust("$1"))
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::cust("$2")))
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&parent_update)
-		.bind(child.id)
-		.bind(parent.id)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-	let error = sqlx::query(&parent_update)
-		.bind(parent.id)
-		.bind(child.id)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap_err();
-	let database = error.as_database_error().unwrap();
-	assert_eq!(database.code().as_deref(), Some("23514"), "{error}");
-	assert_eq!(database.constraint(), Some("tasks_parent_cycle"), "{error}");
+	let set_parent =
+		async |parent_id: uuid::Uuid, task_id: uuid::Uuid| -> aidash_server::Result<()> {
+			let mut tx = f.store.pool.begin(&ACME).await?;
+			let result = aidash_server::database::lock_order::execute_update_for_mode(
+				&mut *tx,
+				aidash_server::database::lock_order::LockResource::Tasks,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(task_id)],
+				aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value(Alias::new("parent_id"), parent_id)
+						.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task_id)));
+				},
+			)
+			.await;
+			match result {
+				Ok(_) => tx.commit().await,
+				Err(error) => {
+					let _ = tx.rollback().await;
+					Err(error)
+				}
+			}
+		};
+	set_parent(child.id, parent.id).await.unwrap();
+	let error = set_parent(parent.id, child.id).await.unwrap_err();
+	assert_app_constraint(error, "23514", "tasks_parent_cycle");
 	cleanup(f, &url, &schema).await;
 }
 
@@ -2342,49 +2428,46 @@ async fn task_dependency_cycles_include_parent_edges(
 		.create_task(&ACME, thread.id, &input, "human", None)
 		.await
 		.unwrap();
-	let set_dependencies = Query::update()
-		.table(Alias::new("tasks"))
-		.value_expr(Alias::new("dependencies"), Expr::cust("ARRAY[$1::uuid]"))
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::cust("$2")))
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&set_dependencies)
-		.bind(first.id)
-		.bind(second.id)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-	let error = sqlx::query(&set_dependencies)
-		.bind(second.id)
-		.bind(first.id)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap_err();
-	let database = error.as_database_error().unwrap();
-	assert_eq!(database.code().as_deref(), Some("23514"), "{error}");
-	assert_eq!(
-		database.constraint(),
-		Some("tasks_dependency_cycle"),
-		"{error}"
-	);
+	let set_deps = async |dep: uuid::Uuid, task_id: uuid::Uuid| -> aidash_server::Result<()> {
+		let mut tx = f.store.pool.begin(&ACME).await?;
+		let result = set_task_dependencies_in(&mut tx, task_id, vec![dep]).await;
+		match result {
+			Ok(_) => tx.commit().await,
+			Err(error) => {
+				let _ = tx.rollback().await;
+				Err(error)
+			}
+		}
+	};
+	set_deps(first.id, second.id).await.unwrap();
+	let error = set_deps(second.id, first.id).await.unwrap_err();
+	assert_app_constraint(error, "23514", "tasks_dependency_cycle");
 
-	let set_parent = Query::update()
-		.table(Alias::new("tasks"))
-		.value_expr(Alias::new("parent_id"), Expr::cust("$1"))
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::cust("$2")))
-		.to_string(PostgresQueryBuilder);
-	let error = sqlx::query(&set_parent)
-		.bind(first.id)
-		.bind(second.id)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap_err();
-	let database = error.as_database_error().unwrap();
-	assert_eq!(database.code().as_deref(), Some("23514"), "{error}");
-	assert_eq!(
-		database.constraint(),
-		Some("tasks_dependency_cycle"),
-		"{error}"
-	);
+	let mut parent_tx = f.store.pool.begin(&ACME).await.unwrap();
+	let error = aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *parent_tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			second.id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("parent_id"), first.id)
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(second.id)));
+		},
+	)
+	.await
+	.map(|_| ());
+	let error = match error {
+		Ok(()) => parent_tx.commit().await.unwrap_err(),
+		Err(error) => {
+			let _ = parent_tx.rollback().await;
+			error
+		}
+	};
+	assert_app_constraint(error, "23514", "tasks_dependency_cycle");
 	cleanup(f, &url, &schema).await;
 }
 
@@ -2421,29 +2504,21 @@ async fn task_cycle_checks_deduplicate_diamond_reachability(
 		}
 		if let Some(previous) = levels.last() {
 			for task_id in &level {
-				sqlx::query(&dependencies_update())
-					.bind(task_id)
-					.bind(previous.clone())
-					.execute(f.store.pool.fixture_driver())
+				let mut tx = f.store.pool.begin(&ACME).await.unwrap();
+				set_task_dependencies_in(&mut tx, *task_id, previous.clone())
 					.await
 					.unwrap();
+				tx.commit().await.unwrap();
 			}
 		}
 		levels.push(level);
 	}
-	let error = sqlx::query(&dependencies_update())
-		.bind(levels[0][0])
-		.bind(vec![levels.last().unwrap()[0]])
-		.execute(f.store.pool.fixture_driver())
+	let mut tx = f.store.pool.begin(&ACME).await.unwrap();
+	let error = set_task_dependencies_in(&mut tx, levels[0][0], vec![levels.last().unwrap()[0]])
 		.await
 		.unwrap_err();
-	let database = error.as_database_error().unwrap();
-	assert_eq!(database.code().as_deref(), Some("23514"), "{error}");
-	assert_eq!(
-		database.constraint(),
-		Some("tasks_dependency_cycle"),
-		"{error}"
-	);
+	tx.rollback().await.unwrap();
+	assert_app_constraint(error, "23514", "tasks_dependency_cycle");
 	cleanup(f, &url, &schema).await;
 }
 
@@ -2476,24 +2551,39 @@ async fn concurrent_parent_cycle_checks_are_serialized(
 		.create_task(&ACME, thread.id, &input, "human", None)
 		.await
 		.unwrap();
-	let parent_update = Query::update()
-		.table(Alias::new("tasks"))
-		.value_expr(Alias::new("parent_id"), Expr::cust("$1"))
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::cust("$2")))
-		.to_string(PostgresQueryBuilder);
-	let mut left = f.store.pool.fixture_driver().begin().await.unwrap();
-	let mut right = f.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query(&parent_update)
-		.bind(second_task.id)
-		.bind(first_task.id)
-		.execute(&mut *left)
-		.await
-		.unwrap();
+	let mut left = f.store.pool.begin(&ACME).await.unwrap();
+	let mut right = f.store.pool.begin(&ACME).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *left,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			first_task.id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("parent_id"), second_task.id)
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(first_task.id)));
+		},
+	)
+	.await
+	.unwrap();
 	let mut right_update = Box::pin(
-		sqlx::query(&parent_update)
-			.bind(first_task.id)
-			.bind(second_task.id)
-			.execute(&mut *right),
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *right,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				second_task.id,
+			)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("parent_id"), first_task.id)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(second_task.id)));
+			},
+		),
 	);
 	assert!(
 		tokio::time::timeout(std::time::Duration::from_millis(100), &mut right_update)
@@ -2503,9 +2593,7 @@ async fn concurrent_parent_cycle_checks_are_serialized(
 	left.commit().await.unwrap();
 	right_update.await.unwrap();
 	let error = right.commit().await.unwrap_err();
-	let database = error.as_database_error().unwrap();
-	assert_eq!(database.code().as_deref(), Some("23514"), "{error}");
-	assert_eq!(database.constraint(), Some("tasks_parent_cycle"), "{error}");
+	assert_app_constraint(error, "23514", "tasks_parent_cycle");
 	cleanup(f, &url, &schema).await;
 }
 
@@ -2597,63 +2685,79 @@ async fn task_dependencies_enforce_existence_ownership_and_reverse_changes(
 		.create_task(&ACME, other.id, &input, "human", None)
 		.await
 		.unwrap();
-	let query = dependencies_update();
 	for dependency in [uuid::Uuid::new_v4(), foreign.id] {
-		dependency_error(
-			sqlx::query(&query)
-				.bind(task.id)
-				.bind(vec![dependency])
-				.execute(f.store.pool.fixture_driver())
-				.await
-				.unwrap_err(),
-		);
+		let mut tx = f.store.pool.begin(&ACME).await.unwrap();
+		let error = set_task_dependencies_in(&mut tx, task.id, vec![dependency])
+			.await
+			.unwrap_err();
+		let _ = tx.rollback().await;
+		dependency_app_error(error);
 	}
 	// Bypassing the application on insertion must reject a foreign dependency too.
-	dependency_error(
-		insert_values(
-			f.store.pool.fixture_driver(),
-			"tasks",
-			&[
-				("id", uuid_expr(uuid::Uuid::new_v4())),
-				("tenant", Expr::value("acme").into()),
-				("thread_id", uuid_expr(thread.id)),
-				("title", Expr::value("Direct").into()),
-				("created_by", Expr::value("human").into()),
-				("description", Expr::value("Work").into()),
-				(
+	let mut insert_tx = f.store.pool.begin(&ACME).await.unwrap();
+	let direct_id = uuid::Uuid::new_v4();
+	let insert_err = aidash_server::database::lock_order::execute_fresh_row(
+		&mut *insert_tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		aidash_server::database::lock_order::LockKey::Uuid(direct_id),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"thread_id",
+					"title",
+					"created_by",
+					"description",
 					"dependencies",
-					Expr::cust(format!("ARRAY['{}'::uuid]", foreign.id)).into(),
-				),
-			],
-		)
-		.await
-		.unwrap_err(),
-	);
+				])
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(direct_id))
+						.expr(Expr::value("acme"))
+						.expr(Expr::value(thread.id))
+						.expr(Expr::value("Direct"))
+						.expr(Expr::value("human"))
+						.expr(Expr::value("Work"))
+						.expr(Expr::value(uuid_array(vec![foreign.id])))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap_err();
+	let _ = insert_tx.rollback().await;
+	dependency_app_error(insert_err);
 	// Duplicate array entries are compatible; the projection stores distinct edges.
-	sqlx::query(&query)
-		.bind(task.id)
-		.bind(vec![target.id, target.id])
-		.execute(f.store.pool.fixture_driver())
+	let mut dup_tx = f.store.pool.begin(&ACME).await.unwrap();
+	set_task_dependencies_in(&mut dup_tx, task.id, vec![target.id, target.id])
 		.await
 		.unwrap();
-	dependency_error(
-		sqlx::query(&delete_task())
-			.bind(target.id)
-			.execute(f.store.pool.fixture_driver())
-			.await
-			.unwrap_err(),
-	);
-	let move_target = Query::update()
-		.table(Alias::new("tasks"))
-		.value_expr(Alias::new("thread_id"), uuid_expr(other.id))
-		.and_where(Expr::col(Alias::new("id")).eq(uuid_expr(target.id)))
-		.to_string(PostgresQueryBuilder);
-	dependency_error(
-		sqlx::query(&move_target)
-			.execute(f.store.pool.fixture_driver())
-			.await
-			.unwrap_err(),
-	);
+	dup_tx.commit().await.unwrap();
+	let mut del_tx = f.store.pool.begin(&ACME).await.unwrap();
+	let del_err = delete_task_in(&mut del_tx, target.id).await.unwrap_err();
+	let _ = del_tx.rollback().await;
+	dependency_app_error(del_err);
+	let mut move_tx = f.store.pool.begin(&ACME).await.unwrap();
+	let move_err = aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *move_tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			target.id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("thread_id"), other.id)
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(target.id)));
+		},
+	)
+	.await
+	.unwrap_err();
+	let _ = move_tx.rollback().await;
+	dependency_app_error(move_err);
 	check_rejected(
 		sqlx::query(
 			&Query::delete()
@@ -2667,16 +2771,13 @@ async fn task_dependencies_enforce_existence_ownership_and_reverse_changes(
 	);
 
 	// The fresh baseline retains the same ownership and reverse-edge guards.
-	sqlx::query(&dependencies_update())
-		.bind(task.id)
-		.bind(Vec::<uuid::Uuid>::new())
-		.execute(f.store.pool.fixture_driver())
+	let mut tx = f.store.pool.begin(&ACME).await.unwrap();
+	set_task_dependencies_in(&mut tx, task.id, Vec::new())
 		.await
 		.unwrap();
-	sqlx::query(&delete_task())
-		.bind(target.id)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	tx.commit().await.unwrap();
+	let mut tx = f.store.pool.begin(&ACME).await.unwrap();
+	delete_task_in(&mut tx, target.id).await.unwrap();
+	tx.commit().await.unwrap();
 	cleanup(f, &url, &schema).await;
 }

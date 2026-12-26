@@ -3,13 +3,16 @@ use super::models::{AuthorizationBundle, AuthorizationDecision};
 use crate::database::native::Pool;
 use aidash_application::tenancy::TenancyScope;
 use aidash_application::{
-	Result,
+	OutsideTx, Result,
 	authorization::Snapshot,
+	outside_tx::Within,
 	ports::{AuthorizationScope, AuthorizationStore, AuthorizationTransaction},
 };
 use aidash_domain::policy::{Decision, Evaluation, PolicyBundle};
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use reinhardt::db::backends::TransactionExecutor;
+use std::marker::PhantomData;
 
 pub struct PolicyRepository {
 	pub pool: Pool,
@@ -52,12 +55,12 @@ impl AuthorizationScope for SqlPolicyScope<'_> {
 	}
 }
 
-struct PolicyTransaction(Box<dyn TransactionExecutor>);
+struct PolicyTransaction<'a>(&'a mut dyn TransactionExecutor);
 
 #[async_trait]
-impl AuthorizationScope for PolicyTransaction {
+impl AuthorizationScope for PolicyTransaction<'_> {
 	async fn load(&mut self, tenant: &str) -> Result<Snapshot> {
-		NativePolicyScope(self.0.as_mut()).load(tenant).await
+		NativePolicyScope(self.0).load(tenant).await
 	}
 
 	async fn record_decision(
@@ -66,14 +69,53 @@ impl AuthorizationScope for PolicyTransaction {
 		input: &Evaluation,
 		decision: &Decision,
 	) -> Result<()> {
-		NativePolicyScope(self.0.as_mut())
+		NativePolicyScope(self.0)
 			.record_decision(tenant, input, decision)
 			.await
 	}
 }
 
+/// Waits for the policy row as an Authority Change. A first policy has no
+/// running work to wait for, so only its Tenant is held. A transaction that
+/// also locks its caller's identity calls this first (ADR 0256).
+///
+/// Returns the refusal when there is no row to hold. Give it only after the
+/// caller is authorized, and do not call this again: a missing row is not
+/// recorded as held, so a second attempt would break the lock order.
+pub(crate) async fn lock_replaced_policy(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	expected_revision: i64,
+) -> crate::Result<Option<crate::Error>> {
+	if expected_revision == 0 {
+		let exists = super::models::Tenant::exists(tx, tenant).await?;
+		return Ok((!exists).then(|| crate::Error::NotFound("tenant".into())));
+	}
+	match AuthorizationBundle::lock_frozen(tx, tenant, true).await {
+		Ok(_) => Ok(None),
+		Err(crate::Error::NotFound(_)) => Ok(Some(crate::Error::Conflict(
+			"authorization revision changed".into(),
+		))),
+		Err(error) => Err(error),
+	}
+}
+
+pub(crate) async fn replace_policy_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	expected_revision: i64,
+	bundle: &PolicyBundle,
+	actor: &str,
+) -> crate::Result<i64> {
+	let document = serde_json::to_value(bundle)?;
+	if let Some(refusal) = lock_replaced_policy(tx, tenant, expected_revision).await? {
+		return Err(refusal);
+	}
+	AuthorizationBundle::replace(tx, tenant, expected_revision, document, actor, None).await
+}
+
 #[async_trait]
-impl AuthorizationTransaction for PolicyTransaction {
+impl AuthorizationTransaction for PolicyTransaction<'_> {
 	async fn replace(
 		&mut self,
 		tenant: &str,
@@ -81,38 +123,37 @@ impl AuthorizationTransaction for PolicyTransaction {
 		bundle: &PolicyBundle,
 		actor: &str,
 	) -> Result<i64> {
-		let document = serde_json::to_value(bundle).map_err(crate::Error::from)?;
-		// Nothing has locked the policy yet, so this replacement waits for its
-		// row as an Authority Change. A first policy has no running work to wait for.
-		if expected_revision != 0 {
-			match AuthorizationBundle::lock_frozen(self.0.as_mut(), tenant, true).await {
-				// `replace` answers a missing policy as it always has.
-				Ok(_) | Err(crate::Error::NotFound(_)) => {}
-				Err(error) => return Err(error.into()),
-			}
-		}
-		Ok(AuthorizationBundle::replace(
-			self.0.as_mut(),
-			tenant,
-			expected_revision,
-			document,
-			actor,
-			None,
-		)
-		.await?)
-	}
-
-	async fn commit(self: Box<Self>) -> Result<()> {
-		self.0.commit().await.map_err(crate::Error::from)?;
-		Ok(())
+		Ok(replace_policy_in(self.0, tenant, expected_revision, bundle, actor).await?)
 	}
 }
 
-#[async_trait]
 impl AuthorizationStore for PolicyRepository {
-	async fn begin(&self, scope: &TenancyScope) -> Result<Box<dyn AuthorizationTransaction>> {
-		let transaction = self.pool.begin(scope).await?.into_executor().await?;
-		Ok(Box::new(PolicyTransaction(transaction)))
+	fn with_transaction<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		scope: &'o TenancyScope,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn AuthorizationTransaction,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		let pool = &self.pool;
+		Box::pin(async move {
+			pool.scoped_boxed(outside, scope, move |tx, _within| {
+				Box::pin(async move {
+					let mut transaction = PolicyTransaction(tx.as_mut());
+					work(&mut transaction, PhantomData)
+						.await
+						.map_err(crate::Error::from)
+				})
+			})
+			.await
+			.map_err(Into::into)
+		})
 	}
 }
 
@@ -160,6 +201,7 @@ pub(crate) mod receiving_keys;
 pub(crate) mod tenant_deletions;
 pub(crate) mod tenant_purge;
 pub(crate) mod tenants;
+pub(crate) mod time_zones;
 pub(crate) mod tool_asks;
 
 pub(crate) mod invitations;
@@ -173,6 +215,7 @@ pub(crate) mod approval_decider;
 pub(crate) mod approval_preferences;
 pub mod plan_connections;
 pub mod provider_credentials;
+pub mod retired_secrets;
 
 pub mod secret_store;
 

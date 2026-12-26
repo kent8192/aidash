@@ -25,7 +25,7 @@ use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 #[async_trait]
-pub trait GrantScope: HomeScope + SourceAuthorityScope + SourcePeerScope {
+pub trait GrantScope: HomeScope + SourceAuthorityScope + SourcePeerScope + Sized {
 	/// The address of the Home Node that issued the grant, known once the
 	/// task's Thread has been read in this scope.
 	fn home_address(&self) -> String;
@@ -70,7 +70,8 @@ pub trait GrantScope: HomeScope + SourceAuthorityScope + SourcePeerScope {
 	async fn command_lock(&mut self, id: Uuid) -> Result<()>;
 	async fn current_grant(&mut self, id: Uuid) -> Result<Grant>;
 	async fn live(&mut self, id: Uuid) -> Result<bool>;
-	async fn locked_task(&mut self, id: Uuid) -> Result<Task>;
+	/// `exclusive` for a caller that goes on to write the Task.
+	async fn locked_task(&mut self, id: Uuid, exclusive: bool) -> Result<Task>;
 	/// Limit dependency traversal to evidence already fetched outside this scope.
 	fn set_dependency_checks(&mut self, checks: Option<DependencyChecks>);
 	/// Roll back a read-only pass and release its locks before contacting a peer.
@@ -91,9 +92,12 @@ pub trait GrantScope: HomeScope + SourceAuthorityScope + SourcePeerScope {
 		metadata: &Value,
 	) -> Result<u64>;
 	async fn persist_semantic(&mut self, id: Uuid, semantic: &Value) -> Result<()>;
+	/// The grant `id` of `task` that the caller made itself, locked.
 	async fn revocation_grant(&mut self, task: Uuid, id: Uuid) -> Result<Option<Grant>>;
 	async fn revoke_locked(&mut self, id: Uuid) -> Result<()>;
 	async fn event(&mut self, thread: Uuid, kind: &str, data: Value) -> Result<()>;
+	/// Rejected effects retain durable denial audit behavior; cancellation drops the physical transaction.
+	async fn finish(self, result: Result<()>) -> Result<()>;
 }
 #[async_trait]
 pub trait GrantRepository: Send + Sync {

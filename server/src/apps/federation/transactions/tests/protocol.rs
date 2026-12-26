@@ -20,7 +20,7 @@ use aidash_server::{
 	transactions::{Mutation, Status, coordinator, participant},
 };
 use chrono::{Duration, Utc};
-use reinhardt::db::orm::{Model, execution::convert_values};
+use reinhardt::db::orm::Model;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	SimpleExpr,
@@ -72,9 +72,23 @@ async fn pending_run(node: &Node, id: Uuid, tool_calls: Value) {
 			"input_tokens":0,"output_tokens":0},"cursor":0
 	}))
 	.into();
+	let phase = json!(run.phase);
 	node.database
 		.fixture(async |tx| {
-			Run::objects().update_with_conn(tx, &run).await?;
+			aidash_server::database::lock_order::execute_update_for_mode(
+				tx,
+				aidash_server::database::lock_order::LockResource::TaskExecutions,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+				aidash_server::database::lock_order::LockMode::Update,
+				true,
+				|update| {
+					update
+						.value("phase", phase.as_str().unwrap())
+						.value("pending", run.pending.0.clone())
+						.and_where(Expr::col("id").eq(Expr::value(run.id)));
+				},
+			)
+			.await?;
 			Ok(())
 		})
 		.await;
@@ -148,24 +162,26 @@ async fn abort_records_a_durable_decision_while_recovery_owns_the_transition_lea
 	};
 	a.submit(&manifest).await;
 	steps(&a, manifest.id, 4).await; // Both votes are prepared, still undecided.
-	let mut transition = a.database.connection.begin().await.unwrap();
-	let key = SimpleExpr::FunctionCall(
-		Alias::new("hashtextextended").into_iden(),
-		vec![
-			Expr::value(format!("atomic:{}", manifest.id)).into(),
-			Expr::value(0_i64).into(),
-		],
-	);
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			Alias::new("pg_advisory_xact_lock").into_iden(),
-			vec![key],
-		))
-		.build(PostgresQueryBuilder);
-	transition
-		.execute(&sql, convert_values(values))
-		.await
-		.unwrap();
+	let mut transition =
+		a.f.store
+			.control_pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	aidash_server::database::lock_order::advisory_xact(
+		transition.as_mut(),
+		aidash_server::database::lock_order::LockResource::AdvisoryAtomic,
+		aidash_server::database::lock_order::LockKey::Uuid(manifest.id),
+		vec![SimpleExpr::FunctionCall(
+			Alias::new("hashtextextended").into_iden(),
+			vec![
+				Expr::value(format!("atomic:{}", manifest.id)).into(),
+				Expr::value(0_i64).into(),
+			],
+		)],
+	)
+	.await
+	.unwrap();
 	// A recovery step can hold this lease during slow peer I/O. A durable abort
 	// must not be lost merely because that step is in flight.
 	let aborted = coordinator::abort(&a.f, manifest.id).await.unwrap();
@@ -597,16 +613,13 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 		let mut fresh = manifest.clone();
 		fresh.id = Uuid::new_v4();
 		assert!(
-			matches!(
-				participant::reserve(
+			matches!(&participant::reserve(
 					&b.f,
 					None,
 					a.address.as_str(),
 					&share_for(&a.f, &fresh, &b.address).await
 				)
-				.await,
-				Err(aidash_server::Error::Forbidden)
-			),
+				.await, Err(error) if error.is_forbidden()),
 			"retiring the queue must not restore old Run authority"
 		);
 	}
@@ -869,7 +882,9 @@ async fn actual_worker_sigkill_after_commit_recovers_without_replaying_effects(
 	b.stop().await;
 	// Act: start recovery after submitting the committed transaction and partitioning its peer.
 	let mut worker = WorkerProcess::start(&a, worker_directory).await;
-	tokio::time::timeout(std::time::Duration::from_secs(15), async {
+	// The worker is a debug build of the whole server, which alone can take most
+	// of this time to start.
+	tokio::time::timeout(std::time::Duration::from_secs(90), async {
 		loop {
 			worker.assert_running();
 			let state = AtomicParticipant::objects()
@@ -900,7 +915,7 @@ async fn actual_worker_sigkill_after_commit_recovers_without_replaying_effects(
 	// Act: replace killed workers with fresh declared process directories.
 	let mut restarted_a = WorkerProcess::start(&a, restart_a_directory).await;
 	let mut restarted_b = WorkerProcess::start(&b, restart_b_directory).await;
-	tokio::time::timeout(std::time::Duration::from_secs(15), async {
+	tokio::time::timeout(std::time::Duration::from_secs(90), async {
 		loop {
 			restarted_a.assert_running();
 			restarted_b.assert_running();

@@ -106,6 +106,7 @@ impl<'a> Observation<'a> {
 
 	pub(crate) async fn infer(
 		&mut self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		scope: &TenancyScope,
 		attempt: &mut Attempt,
@@ -114,7 +115,9 @@ impl<'a> Observation<'a> {
 	) -> aidash_application::Result<aidash_domain::provider::ModelResponse> {
 		let mut retry = aidash_application::model_calls::PlanRetry::default();
 		loop {
-			let result = provider.infer_attempt(request, self, &mut retry).await;
+			let result = provider
+				.infer_attempt(outside, request, self, &mut retry)
+				.await;
 			let Some(again) = retry.take() else {
 				return result;
 			};

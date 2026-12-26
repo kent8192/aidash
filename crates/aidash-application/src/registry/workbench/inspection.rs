@@ -1,5 +1,6 @@
 //! Agent-version inspection is distinct from execution and global Trust claims.
 use crate::{Error, Result, ports::registry::workbench::DraftAuthority};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	identity::Principal,
 	policy::{Evaluation, Resource},
@@ -9,7 +10,7 @@ use serde_json::json;
 pub async fn require(scope: &mut dyn DraftAuthority, reference: &EntityRef) -> Result<()> {
 	// Agent versions are Tenant content: a Deployment Administrator has none (#484).
 	let Principal::Subject { tenant, subject } = scope.principal() else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 	};
 	scope.lock_identity().await?;
 	let decision = scope
@@ -31,7 +32,7 @@ pub async fn require(scope: &mut dyn DraftAuthority, reference: &EntityRef) -> R
 	if decision.allowed {
 		Ok(())
 	} else {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 }
 

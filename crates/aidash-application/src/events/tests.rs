@@ -1,5 +1,8 @@
 use super::*;
-use crate::Error;
+use crate::{
+	Error,
+	task_group::{ExpectedVisibilityEpoch, check_expected_epoch},
+};
 use aidash_domain::Event;
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
@@ -19,7 +22,10 @@ struct Publication {
 	held: AtomicBool,
 	finished: Mutex<Vec<(Uuid, Option<String>)>>,
 	lose_claim: bool,
+	/// The epoch a finish finds, when it is not the claim's.
+	moved_to: Option<i64>,
 }
+const CLAIMED: i64 = 7;
 struct Batch {
 	events: Vec<Event>,
 	state: Arc<Publication>,
@@ -47,8 +53,15 @@ impl EventOutboxBatch for Batch {
 	fn events(&self) -> Vec<Event> {
 		self.events.clone()
 	}
+	fn expected_epoch(&self) -> Option<ExpectedVisibilityEpoch> {
+		Some(ExpectedVisibilityEpoch(CLAIMED))
+	}
 	async fn finish(&self, id: Uuid, error: Option<String>) -> Result<bool> {
 		assert!(self.state.held.load(Ordering::SeqCst));
+		// As a database transaction does, on whichever task it runs.
+		if check_expected_epoch(self.state.moved_to.unwrap_or(CLAIMED)).is_err() {
+			return Err(Error::VisibilityChanged);
+		}
 		self.state.finished.lock().unwrap().push((id, error));
 		Ok(!self.state.lose_claim)
 	}
@@ -97,12 +110,17 @@ fn outbox() -> Outbox {
 async fn one_failed_event_is_retained_while_later_events_are_published(outbox: Outbox) {
 	// Arrange
 	let failed = outbox.events[0].id;
-	let publisher = Publisher {
+	let publisher = Arc::new(Publisher {
 		failing: Some(failed),
 		pending: None,
-	};
+	});
 	// Act
-	let count = publish(&outbox, &publisher).await.unwrap();
+	let count = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| publish(outside, &outbox, publisher).await,
+	))
+	.await
+	.unwrap();
 	// Assert
 	assert_eq!(count, 1);
 	let finished = outbox.state.finished.lock().unwrap();
@@ -113,15 +131,35 @@ async fn one_failed_event_is_retained_while_later_events_are_published(outbox: O
 }
 #[rstest]
 #[tokio::test]
+async fn a_batch_whose_epoch_has_passed_records_nothing(mut outbox: Outbox) {
+	Arc::get_mut(&mut outbox.state).unwrap().moved_to = Some(CLAIMED + 1);
+	let publisher = Arc::new(Publisher {
+		failing: None,
+		pending: None,
+	});
+	let count = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| publish(outside, &outbox, publisher).await,
+	))
+	.await
+	.unwrap();
+	assert_eq!(count, 0);
+	assert!(outbox.state.finished.lock().unwrap().is_empty());
+	assert!(!outbox.state.held.load(Ordering::SeqCst));
+}
+
+#[rstest]
+#[tokio::test]
 async fn stale_claim_acknowledgements_are_not_counted_as_publication(mut outbox: Outbox) {
 	Arc::get_mut(&mut outbox.state).unwrap().lose_claim = true;
-	let count = publish(
-		&outbox,
-		&Publisher {
-			failing: None,
-			pending: None,
-		},
-	)
+	let publisher = Arc::new(Publisher {
+		failing: None,
+		pending: None,
+	});
+	let count = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| publish(outside, &outbox, publisher).await,
+	))
 	.await
 	.unwrap();
 	assert_eq!(count, 0);
@@ -136,20 +174,39 @@ async fn publication_leaves_half_the_pool_free_and_releases_visibility_on_cancel
 	third.id = Uuid::new_v4();
 	third.sequence += 1;
 	outbox.events.push(third);
-	let publisher = Publisher {
+	let publisher = Arc::new(Publisher {
 		failing: None,
 		pending: Some(AtomicUsize::new(0)),
-	};
-	let mut work = Box::pin(publish(&outbox, &publisher));
+	});
+	let state = Arc::clone(&outbox.state);
+	let work_publisher = Arc::clone(&publisher);
+	let mut work = Box::pin(crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| publish(outside, &outbox, work_publisher).await,
+	)));
 	assert!(futures_util::poll!(work.as_mut()).is_pending());
+	tokio::time::timeout(std::time::Duration::from_secs(2), async {
+		while publisher.pending.as_ref().unwrap().load(Ordering::SeqCst) < 2 {
+			tokio::task::yield_now().await;
+		}
+	})
+	.await
+	.expect("two publication children should start");
 	assert_eq!(
 		publisher.pending.as_ref().unwrap().load(Ordering::SeqCst),
 		2
 	);
-	assert!(outbox.state.held.load(Ordering::SeqCst));
+	assert!(state.held.load(Ordering::SeqCst));
 	drop(work);
-	assert!(!outbox.state.held.load(Ordering::SeqCst));
-	assert!(outbox.state.finished.lock().unwrap().is_empty());
+	tokio::time::timeout(std::time::Duration::from_secs(2), async {
+		while state.held.load(Ordering::SeqCst) {
+			tokio::task::yield_now().await;
+		}
+	})
+	.await
+	.expect("cancelled publication children should drop batch visibility");
+	assert!(!state.held.load(Ordering::SeqCst));
+	assert!(state.finished.lock().unwrap().is_empty());
 }
 
 struct Receiver {

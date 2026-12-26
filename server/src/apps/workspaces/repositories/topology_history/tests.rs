@@ -161,15 +161,19 @@ async fn create_task(
 
 /// Seal a conducted Card after inserting its Root Task so Node members can read it.
 async fn seal_conducted(tx: &mut dyn reinhardt::db::backends::TransactionExecutor, card_id: Uuid) {
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("conducted"), true)
-			.value(Alias::new("node_readable"), true)
-			.and_where(Expr::col("id").eq(Expr::value(card_id)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_update_for_mode(
+		tx,
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(card_id)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("conducted"), true)
+				.value(Alias::new("node_readable"), true)
+				.and_where(Expr::col("id").eq(Expr::value(card_id)));
+		},
 	)
-	.execute(tx)
 	.await
 	.unwrap();
 }
@@ -280,8 +284,11 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 		max_concurrency: Some(2),
 		circuit_broken: false,
 		intervention_hold: None,
+		breaker_hold: None,
+		pilot: None,
 		sign_in_hold: None,
 		outage_hold: None,
+		profile_holds: Vec::new(),
 		items: vec![
 			ManifestEntry {
 				wave_name: Some("Pages".into()),
@@ -353,10 +360,13 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 		&Completion {
 			message_id: Uuid::new_v4(),
 			text: "SECRET_OCR_PAGE_1_OUTPUT".into(),
+			report: vec![],
 			verdict: None,
 			outcome: Some(TaskOutcome::Done),
 			outcome_reason: None,
 			harness_failure: None,
+			fold: None,
+			external_agent_signal: None,
 			attachments: vec![],
 			deliverable: Deliverable::default(),
 		},
@@ -381,8 +391,11 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 		max_concurrency: Some(2),
 		circuit_broken: false,
 		intervention_hold: None,
+		breaker_hold: None,
+		pilot: None,
 		sign_in_hold: None,
 		outage_hold: None,
+		profile_holds: Vec::new(),
 		items: vec![
 			ManifestEntry {
 				wave_name: Some("Pages".into()),
@@ -723,10 +736,13 @@ async fn replay_reconstructs_congestion_holds_private_errors_and_paginates(
 		&Completion {
 			message_id: Uuid::new_v4(),
 			text: "PRIVATE_FAILURE_TRACE".into(),
+			report: vec![],
 			verdict: None,
 			outcome: Some(TaskOutcome::CouldNot),
 			outcome_reason: None,
 			harness_failure: None,
+			fold: None,
+			external_agent_signal: None,
 			attachments: vec![],
 			deliverable: Deliverable::default(),
 		},
@@ -751,6 +767,8 @@ async fn replay_reconstructs_congestion_holds_private_errors_and_paginates(
 		max_concurrency: Some(1),
 		circuit_broken: true,
 		intervention_hold: None,
+		breaker_hold: None,
+		pilot: None,
 		sign_in_hold: None,
 		outage_hold: Some(aidash_domain::topology::work_queue::SharedOutageHold {
 			dependency_scope: "acp:alice:claude_code".into(),
@@ -759,6 +777,7 @@ async fn replay_reconstructs_congestion_holds_private_errors_and_paginates(
 			metered_fallback_forbidden: true,
 			generation: 1,
 		}),
+		profile_holds: Vec::new(),
 		items: vec![ManifestEntry {
 			wave_name: None,
 			attempts: 2,
@@ -902,37 +921,40 @@ async fn insert_test_run(
 	created_at: chrono::DateTime<Utc>,
 ) {
 	let home_node = deployment.node(node.clone()).to_string();
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new("task_executions"))
-			.columns(
-				[
-					"id",
-					"tenant",
-					"task_id",
-					"thread_id",
-					"home_node",
-					"node",
-					"created_at",
-					"agent_id",
-					"agent_version",
-				]
-				.map(Alias::new),
-			)
-			.values_panic([
-				run_id.into_value(),
-				tenant.to_owned().into_value(),
-				task_id.into_value(),
-				thread_id.into_value(),
-				home_node.into_value(),
-				node.as_str().to_owned().into_value(),
-				created_at.into_value(),
-				"fixture".into_value(),
-				"1.0.0".into_value(),
-			])
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_fresh_row(
+		tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		crate::database::lock_order::LockKey::Uuid(run_id),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"task_id",
+						"thread_id",
+						"home_node",
+						"node",
+						"created_at",
+						"agent_id",
+						"agent_version",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					run_id.into_value(),
+					tenant.to_owned().into_value(),
+					task_id.into_value(),
+					thread_id.into_value(),
+					home_node.into_value(),
+					node.as_str().to_owned().into_value(),
+					created_at.into_value(),
+					"fixture".into_value(),
+					"1.0.0".into_value(),
+				]);
+		},
 	)
-	.execute(tx)
 	.await
 	.unwrap();
 }
@@ -943,14 +965,18 @@ async fn set_task_created_at(
 	task_id: Uuid,
 	created_at: chrono::DateTime<Utc>,
 ) {
-	native::query(
-		&Query::update()
-			.table(Alias::new("tasks"))
-			.value(Alias::new("created_at"), created_at)
-			.and_where(Expr::col("id").eq(Expr::value(task_id)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_update_for_mode(
+		tx,
+		crate::database::lock_order::LockResource::Tasks,
+		vec![crate::database::lock_order::LockKey::Uuid(task_id)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("created_at"), created_at)
+				.and_where(Expr::col("id").eq(Expr::value(task_id)));
+		},
 	)
-	.execute(tx)
 	.await
 	.unwrap();
 }
@@ -1027,8 +1053,11 @@ async fn replay_withholds_hidden_conductor_run_and_preserves_intermediate_deltas
 		max_concurrency: Some(2),
 		circuit_broken: false,
 		intervention_hold: None,
+		breaker_hold: None,
+		pilot: None,
 		sign_in_hold: None,
 		outage_hold: None,
+		profile_holds: Vec::new(),
 		items: vec![ManifestEntry {
 			wave_name: Some("Wave 1".into()),
 			attempts: 1,
@@ -1092,8 +1121,11 @@ async fn replay_withholds_hidden_conductor_run_and_preserves_intermediate_deltas
 		max_concurrency: Some(2),
 		circuit_broken: false,
 		intervention_hold: None,
+		breaker_hold: None,
+		pilot: None,
 		sign_in_hold: None,
 		outage_hold: None,
+		profile_holds: Vec::new(),
 		items: vec![ManifestEntry {
 			wave_name: Some("Wave 2".into()),
 			attempts: 0,
@@ -1318,10 +1350,13 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 		&Completion {
 			message_id: Uuid::new_v4(),
 			text: "SECRET_ITEM_SUMMARY".into(),
+			report: vec![],
 			verdict: None,
 			outcome: Some(TaskOutcome::Done),
 			outcome_reason: None,
 			harness_failure: None,
+			fold: None,
+			external_agent_signal: None,
 			attachments: vec![],
 			deliverable: Deliverable::default(),
 		},
@@ -1338,10 +1373,13 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 		&Completion {
 			message_id: Uuid::new_v4(),
 			text: "SECRET_REVIEWER_FAIL".into(),
+			report: vec![],
 			verdict: None,
 			outcome: Some(TaskOutcome::CouldNot),
 			outcome_reason: Some("SECRET_REVIEWER_FAIL".into()),
 			harness_failure: None,
+			fold: None,
+			external_agent_signal: None,
 			attachments: vec![],
 			deliverable: Deliverable::default(),
 		},
@@ -1358,10 +1396,13 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 		&Completion {
 			message_id: Uuid::new_v4(),
 			text: "SECRET_PARTIAL_FAIL".into(),
+			report: vec![],
 			verdict: None,
 			outcome: Some(TaskOutcome::CouldNot),
 			outcome_reason: None,
 			harness_failure: None,
+			fold: None,
+			external_agent_signal: None,
 			attachments: vec![],
 			deliverable: Deliverable::default(),
 		},
@@ -1397,8 +1438,11 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 		max_concurrency: Some(2),
 		circuit_broken: false,
 		intervention_hold: None,
+		breaker_hold: None,
+		pilot: None,
 		sign_in_hold: None,
 		outage_hold: None,
+		profile_holds: Vec::new(),
 		items: vec![
 			ManifestEntry {
 				wave_name: Some("Pages".into()),
@@ -1568,38 +1612,42 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 	)
 	.unwrap();
 	let mut tx = store.pool.begin(&tenancy).await.unwrap();
-	native::query(
-		&Query::insert()
-			.into_table("task_executions")
-			.columns([
-				"id",
-				"tenant",
-				"task_id",
-				"thread_id",
-				"node",
-				"home_node",
-				"agent_id",
-				"agent_version",
-				"phase",
-				"control",
-				"pending",
-			])
-			.values_panic([
-				Expr::value(run_id),
-				Expr::value(tenant),
-				Expr::value(reviewer_1.id),
-				Expr::value(card.id),
-				Expr::value(node.as_str()),
-				Expr::value(format!("{}/{}", store.deployment, node)),
-				Expr::value("reviewer"),
-				Expr::value("1"),
-				Expr::value("TOOL_CALL"),
-				Expr::value("ACTIVE"),
-				Expr::value(pending),
-			])
-			.to_string(PostgresQueryBuilder),
+	let home_node = format!("{}/{}", store.deployment, node);
+	crate::database::lock_order::execute_fresh_row(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		crate::database::lock_order::LockKey::Uuid(run_id),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"control",
+					"pending",
+				])
+				.values_panic([
+					Expr::value(run_id),
+					Expr::value(tenant),
+					Expr::value(reviewer_1.id),
+					Expr::value(card.id),
+					Expr::value(node.as_str()),
+					Expr::value(home_node),
+					Expr::value("reviewer"),
+					Expr::value("1"),
+					Expr::value("TOOL_CALL"),
+					Expr::value("ACTIVE"),
+					Expr::value(pending),
+				]);
+		},
 	)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
@@ -1922,10 +1970,13 @@ async fn deliveries_capture_decision_only_deltas_and_enforce_current_task_source
 		&Completion {
 			message_id: Uuid::new_v4(),
 			text: "SECRET_PAGE_OUTPUT".into(),
+			report: vec![],
 			verdict: None,
 			outcome: Some(TaskOutcome::Done),
 			outcome_reason: None,
 			harness_failure: None,
+			fold: None,
+			external_agent_signal: None,
 			attachments: vec![],
 			deliverable: Deliverable::default(),
 		},
@@ -2060,8 +2111,11 @@ async fn deliveries_capture_decision_only_deltas_and_enforce_current_task_source
 		max_concurrency: Some(2),
 		circuit_broken: false,
 		intervention_hold: None,
+		breaker_hold: None,
+		pilot: None,
 		sign_in_hold: None,
 		outage_hold: None,
+		profile_holds: Vec::new(),
 		items: vec![ManifestEntry {
 			wave_name: Some("Pages".into()),
 			attempts: 1,

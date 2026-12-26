@@ -179,8 +179,13 @@ impl Fixture {
 		db::insert(
 			access.tx.as_mut(),
 			"core_blobs",
-			["tenant", "digest", "size"],
-			[tenant.into(), digest.to_string().into(), size.into()],
+			["tenant", "digest", "size", "storage_generation"],
+			[
+				tenant.into(),
+				digest.to_string().into(),
+				size.into(),
+				1_i64.into(),
+			],
 		)
 		.await
 		.unwrap();
@@ -219,7 +224,7 @@ impl Fixture {
 		base: PublishBase,
 	) -> Pending {
 		let result = db::publish(
-			access.tx.as_mut(),
+			access.tx.native_mut(),
 			&drive,
 			&grant,
 			&base,
@@ -230,6 +235,7 @@ impl Fixture {
 				run_id: None,
 				operation_id: None,
 				task_id: None,
+				sources: None,
 			},
 		)
 		.await;
@@ -294,20 +300,27 @@ impl Fixture {
 	}
 
 	async fn claim(&self, request: &Pending) -> staging::Plan {
-		let mut tx = lock_request(&self.store, request).await.unwrap().unwrap();
-		let settings = embedding_settings::read(tx.as_mut(), TENANT).await.unwrap();
-		let plan = staging::claim(
-			tx.as_mut(),
-			TENANT,
-			IndexWork::Personal(request),
-			TARGET.into(),
-			settings.revision,
-		)
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				with_request_lock(outside, &self.store, request, async |tx| {
+					let settings = embedding_settings::read(tx.as_mut(), TENANT).await?;
+					let plan = staging::claim(
+						tx.as_mut(),
+						TENANT,
+						IndexWork::Personal(request),
+						TARGET.into(),
+						settings.revision,
+					)
+					.await?
+					.expect("plan claimed");
+					Ok(plan)
+				})
+				.await
+				.unwrap()
+				.unwrap()
+			},
+		))
 		.await
-		.unwrap()
-		.unwrap();
-		tx.commit().await.unwrap();
-		plan
 	}
 
 	async fn entry(&self, request: &Pending) -> db::Entry {
@@ -490,7 +503,11 @@ async fn lost_fortieth_reply_preserves_work_and_stops_only_its_publication(
 	));
 
 	// A stale worker may have selected the request before it was paused.
-	process(&f.store, &first).await.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| process(&f.store, outside, &first).await,
+	))
+	.await
+	.unwrap();
 	assert_idle(&f.store).await;
 	let other = f.publish("independent", 1).await;
 	tick(&f.store).await.unwrap();
@@ -559,10 +576,14 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 		TENANT,
 		build,
 		part(&entry, &owner, 0),
-		|_| async { Err(aidash_application::Error::Forbidden) },
+		|_| async {
+			Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			))
+		},
 	)
 	.await;
-	assert!(matches!(refused, Err(aidash_application::Error::Forbidden)));
+	assert!(matches!(&refused, Err(error) if error.is_forbidden()));
 	assert!(f.records("embedding_attempts").await.is_empty());
 
 	// Drop the sender just beyond the durable dispatch boundary, without
@@ -570,7 +591,7 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 	let (sent, receipt) = tokio::sync::oneshot::channel();
 	let late = tokio::select! {
 		result=paid::run(&f.store,TENANT,build,part(&entry,&owner,0),|dispatch|async move {
-			dispatch.begin().await?;
+			dispatch.begin(None).await?;
 			assert!(sent.send(dispatch).is_ok());
 			std::future::pending().await
 		}) => panic!("unexpected completion: {result:?}"),
@@ -624,7 +645,7 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 			.unwrap();
 	}
 	let expected = vec![0.0, 1.0, 0.0];
-	late.received(&expected).await.unwrap();
+	late.received(None, &expected).await.unwrap();
 	assert!(f.prompts("alice").await.is_empty());
 	assert!(matches!(
 		f.answer("alice", request.id, id, paid::Decision::Decline)
@@ -645,6 +666,67 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 	assert_eq!(f.records("budget_spend").await[0]["unpriced_calls"], 1);
 }
 
+/// A receipt whose transaction lost its connection may have been stored. The
+/// same owner must not write another record over it (#2015).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_receipt_that_ended_without_confirmation_is_not_followed_by_a_write(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	let database = database.await;
+	let f = Fixture::new(database, "http://127.0.0.1:9").await;
+	// Only the superuser may end the server role's connection.
+	let admin = test_database::admin_pool(f.store.pool.fixture_driver()).await;
+	let request = f.publish("severed", 1).await;
+	let entry = f.entry(&request).await;
+	let owner = f.claim(&request).await.claim.owner;
+	let pool = &admin;
+	let result = paid::run(
+		&f.store,
+		TENANT,
+		paid::Build::Drive(request.id),
+		part(&entry, &owner, 0),
+		|dispatch| async move {
+			crate::database::run_owner(crate::database::run_root(async |outside| {
+				dispatch.begin(Some(&mut *outside)).await?;
+				let mut held = pool.begin().await.unwrap();
+				sqlx::raw_sql("LOCK TABLE embedding_attempts IN ACCESS EXCLUSIVE MODE")
+					.execute(&mut *held)
+					.await
+					.unwrap();
+				let sever = async {
+					loop {
+						let severed: Vec<bool> = sqlx::query_scalar(
+							"SELECT pg_terminate_backend(pid) FROM pg_locks \
+							 WHERE NOT granted AND relation = 'embedding_attempts'::regclass",
+						)
+						.fetch_all(pool)
+						.await
+						.unwrap();
+						if !severed.is_empty() {
+							break;
+						}
+						tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+					}
+				};
+				let vector = [0.0, 1.0, 0.0];
+				let (received, ()) =
+					tokio::join!(dispatch.received(Some(&mut *outside), &vector), sever);
+				held.rollback().await.unwrap();
+				assert!(received.is_err());
+				assert!(!outside.is_usable());
+				received.map(|()| Vec::new())
+			}))
+			.await
+		},
+	)
+	.await;
+	assert!(result.is_err());
+	let records = f.records("embedding_attempts").await;
+	assert_eq!(records.len(), 1);
+	assert_eq!(records[0]["state"], "sending");
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn competing_senders_cannot_spend_the_same_approval_twice(
@@ -660,7 +742,7 @@ async fn competing_senders_cannot_spend_the_same_approval_twice(
 	let sent = &sent;
 	let invoke = move |dispatch: paid::Dispatch| async move {
 		barrier.wait().await;
-		dispatch.begin().await?;
+		dispatch.begin(None).await?;
 		sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 		Err(aidash_application::Error::Unavailable("reply lost".into()))
 	};
@@ -690,6 +772,33 @@ async fn competing_senders_cannot_spend_the_same_approval_twice(
 	));
 	assert_eq!(f.records("embedding_attempts").await.len(), 2);
 	assert_eq!(f.records("budget_spend").await[0]["unpriced_calls"], 2);
+
+	// A dispatch refused before it was sent spends neither budget nor consent.
+	f.answer("alice", request.id, second, paid::Decision::Approve)
+		.await
+		.unwrap();
+	let before = f.records("embedding_attempts").await;
+	let refused = paid::run(
+		&f.store,
+		TENANT,
+		build,
+		part(&entry, &owner, 0),
+		|dispatch| async move {
+			dispatch.begin(None).await?;
+			dispatch.withdraw(None).await?;
+			Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			))
+		},
+	)
+	.await;
+	assert!(matches!(&refused, Err(error) if error.is_forbidden()));
+	let after = f.records("embedding_attempts").await;
+	assert_eq!(after.len(), before.len());
+	assert!(before.iter().all(|row| after.contains(row)), "{after:?}");
+	assert_eq!(f.records("budget_spend").await[0]["unpriced_calls"], 2);
+	race().await;
+	assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 3);
 }
 
 #[rstest::rstest]
@@ -729,7 +838,11 @@ async fn personal_pause_survives_silence_then_ends_without_removing_the_old_inde
 		)
 		.await
 		.unwrap();
-		process(&f.store, &request).await.unwrap();
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| process(&f.store, outside, &request).await,
+		))
+		.await
+		.unwrap();
 		"access_lost"
 	} else {
 		f.answer("alice", request.id, attempt, paid::Decision::Decline)
@@ -738,7 +851,11 @@ async fn personal_pause_survives_silence_then_ends_without_removing_the_old_inde
 		"declined"
 	};
 	// A previously selected item cannot restart a terminated request.
-	process(&f.store, &request).await.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| process(&f.store, outside, &request).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(f.request(request.version).await.state, expected);
 	assert_eq!(f.request(previous.version).await.state, "ready");
 	assert_eq!(f.records("drive_entries").await.len(), 3);
@@ -919,10 +1036,22 @@ async fn switch_decline_does_not_clear_ambiguity_for_the_same_target_in_a_new_re
 	assert!(second.revision > first.revision);
 	assert_eq!(second.pending.as_ref(), Some(&target));
 	assert!(
-		lock_pending(&f.store, TENANT, &target, first.revision)
-			.await
-			.unwrap()
-			.is_none()
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				with_pending_lock(
+					outside,
+					&f.store,
+					TENANT,
+					&target,
+					first.revision,
+					async |_| Ok(()),
+				)
+				.await
+			}
+		))
+		.await
+		.unwrap()
+		.is_none()
 	);
 	tick(&f.store).await.unwrap();
 	let records = f.records("embedding_attempts").await;

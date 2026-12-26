@@ -3,6 +3,7 @@ use crate::{
 	authorization::Snapshot,
 	ports::federation::foreign_reads::{AdmissionEvidence, ForeignSourceAuthority},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	RunPhase, Task, TaskStatus,
 	federation::execution::{Definition, Description, Inspection},
@@ -26,7 +27,7 @@ enum Fault {
 impl Fault {
 	fn error(self) -> Error {
 		match self {
-			Self::Forbidden => Error::Forbidden,
+			Self::Forbidden => Error::ForbiddenBecause(ForbiddenReason::PolicyDenied),
 			Self::Unauthorized => Error::Unauthorized,
 			Self::Missing => Error::NotFound("definition".into()),
 			Self::Storage => Error::Internal("storage failed".into()),
@@ -632,5 +633,39 @@ async fn binding_context_definitions_keep_current_reader_authority(
 			.iter()
 			.any(|call| call == "source:registry.read")
 	);
+	restored(&scope);
+}
+
+/// A Run admitted before the built-in Memory changed under its version stays
+/// readable; an altered definition does not (#2135, ADR 0202).
+#[rstest]
+#[tokio::test]
+async fn an_earlier_release_of_the_builtin_memory_stays_readable(
+	mut scope: Scope,
+	run: RunMetadata,
+) {
+	use aidash_domain::registry::bindings::memory_defaults::{MEMORY_ID, VERSION, definition};
+	let served = definition(MEMORY_ID, VERSION).unwrap().unwrap();
+	let mut saved = served.clone();
+	saved.config["context_source"]["query"] = json!("task-inputs@1");
+	scope.entry = served;
+	let pin = |scope: &mut Scope, entry: &Entry| {
+		let inspection = &mut scope.record.as_mut().unwrap().description.inspection;
+		inspection.definitions[0] = Definition {
+			entry: EntityRef {
+				id: entry.id.clone(),
+				version: entry.version.clone(),
+			},
+			kind: entry.kind.clone(),
+			digest: digest(&json!(entry)),
+			metadata: entry.clone(),
+		};
+	};
+	pin(&mut scope, &saved);
+	assert!(visible(&mut scope, &run).await.unwrap());
+
+	saved.config["policy"]["bounds"]["max_units"] = json!(63);
+	pin(&mut scope, &saved);
+	assert!(!visible(&mut scope, &run).await.unwrap());
 	restored(&scope);
 }

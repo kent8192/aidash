@@ -1,10 +1,14 @@
 //! Session queries retain row locks, advisory locks and one caller transaction.
 use crate::apps::execution::capabilities::{
+	models::CoreExecutionScopes,
 	serializers::contracts::Area as NativeArea,
 	services::{references, skills, thread_lifecycle},
 };
 use crate::{
-	Error as NativeError, Result as NativeResult, authorization::access::Access, domain::Task,
+	Error as NativeError, Result as NativeResult,
+	authorization::access::Access,
+	database::lock_order::{self, LockKey, LockMode, LockResource},
+	domain::Task,
 	store::Store,
 };
 use aidash_application::{Error, Result, ports::capabilities::sessions::SessionScope};
@@ -14,9 +18,10 @@ use aidash_domain::{
 	registry::{AgentConfig, EntityRef},
 };
 use async_trait::async_trait;
+use reinhardt::db::orm::Model;
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait as _, LockType, OnConflict, Order, PostgresQueryBuilder,
-	Query, QueryStatementBuilder as _, SimpleExpr,
+	Alias, ColumnRef, Expr, ExprTrait as _, OnConflict, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -41,12 +46,21 @@ pub(crate) fn select(table: &str) -> reinhardt::query::SelectStatement {
 pub(crate) async fn locked_area(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	query: &reinhardt::query::SelectStatement,
-	lock: LockType,
+	keys: Vec<LockKey>,
+	mode: LockMode,
 ) -> NativeResult<Option<NativeArea>> {
-	let mut locking = query.clone();
-	crate::database::native::query(&locking.lock(lock).to_string(PostgresQueryBuilder))
-		.execute(&mut *tx)
-		.await?;
+	// One transaction may hand out several Tasks, each with its own area.
+	let behavior = lock_order::late_in(&mut *tx, LockResource::CoreExecutionScopes, &keys).await?;
+	let _ = lock_order::query_optional(
+		&mut *tx,
+		LockResource::CoreExecutionScopes,
+		keys,
+		mode,
+		behavior,
+		query.clone(),
+		None,
+	)
+	.await?;
 	crate::database::native::query_as(&query.to_string(PostgresQueryBuilder))
 		.fetch_optional(&mut *tx)
 		.await
@@ -152,21 +166,31 @@ async fn ensure_area_row(
 	.execute(&mut **access.tx)
 	.await?;
 
+	// The row is locked by its ID, as everywhere else, so that a later lock of the same
+	// Area in this transaction is recognized as one it already holds (ADR 0256).
+	let unavailable = || crate::Error::NotFound("area unavailable".into());
+	let id = CoreExecutionScopes::objects()
+		.filter(CoreExecutionScopes::field_tenant().eq(access.identity.tenant.as_str()))
+		.filter(CoreExecutionScopes::field_thread_id().eq(thread))
+		.filter(CoreExecutionScopes::field_agent_id().eq(agent_id))
+		.filter(CoreExecutionScopes::field_home_node().eq(home))
+		.filter(CoreExecutionScopes::field_owner().eq(owner))
+		.all_with_executor(&mut **access.tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?
+		.pop()
+		.ok_or_else(unavailable)?
+		.id;
 	locked_area(
 		&mut **access.tx,
 		&select("core_execution_scopes")
-			.and_where(
-				Expr::col(Alias::new("tenant")).eq(Expr::value(access.identity.tenant.clone())),
-			)
-			.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
-			.and_where(Expr::col(Alias::new("agent_id")).eq(Expr::value(agent_id.to_owned())))
-			.and_where(Expr::col(Alias::new("home_node")).eq(Expr::value(home.to_owned())))
-			.and_where(Expr::col(Alias::new("owner")).eq(Expr::value(owner.to_owned())))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
 			.to_owned(),
-		LockType::Update,
+		vec![LockKey::Uuid(id)],
+		LockMode::Update,
 	)
 	.await?
-	.ok_or_else(|| crate::Error::NotFound("area unavailable".into()))
+	.ok_or_else(unavailable)
 }
 fn area_runs(area: &Area) -> reinhardt::query::SelectStatement {
 	Query::select()
@@ -232,7 +256,9 @@ impl SessionScope for Scope<'_> {
 			return if readable {
 				Ok(())
 			} else {
-				Err(aidash_application::Error::Forbidden)
+				Err(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))
 			};
 		}
 		self.access
@@ -272,9 +298,9 @@ impl SessionScope for Scope<'_> {
 			let access = &mut *self.access;
 			// Batched reads share the row so they run concurrently; writers still exclude them.
 			let lock = if access.shared_area {
-				LockType::Share
+				LockMode::Share
 			} else {
-				LockType::Update
+				LockMode::Update
 			};
 			let area: Option<NativeArea> = {
 				let query_bind_1 = id;
@@ -299,6 +325,7 @@ impl SessionScope for Scope<'_> {
 							),
 						)
 						.to_owned(),
+					vec![LockKey::Uuid(query_bind_1)],
 					lock,
 				)
 				.await?
@@ -406,7 +433,7 @@ impl SessionScope for Scope<'_> {
 		let result: NativeResult<_> = async {
 			let access = &mut *self.access;
 			// Thread deletion takes this row lock before writing its tombstone.
-			crate::apps::workspaces::models::Thread::lock_existing(&mut *access.tx, thread).await?;
+			crate::apps::workspaces::models::Thread::hold_existing(&mut access.tx, thread).await?;
 			thread_lifecycle::visible(&mut access.tx, thread).await?;
 			Ok(())
 		}
@@ -551,8 +578,13 @@ impl SessionScope for Scope<'_> {
 			let access = &mut *self.access;
 			// A Run owns this binding; the Area's lifetime is separate. Keep the
 			// former same-Tenant existence guarantee at insertion under KeyShare.
-			let source = crate::database::native::query(
-				&Query::select()
+			let source = lock_order::query_optional(
+				&mut **access.tx,
+				LockResource::CoreExecutionScopes,
+				vec![LockKey::Uuid(area.id)],
+				LockMode::KeyShare,
+				None,
+				Query::select()
 					.column(Alias::new("id"))
 					.from(Alias::new("core_execution_scopes"))
 					.and_where(Expr::col("id").eq(Expr::value(area.id)))
@@ -561,10 +593,9 @@ impl SessionScope for Scope<'_> {
 						"id",
 						run_id,
 					)))
-					.lock(LockType::KeyShare)
-					.to_string(PostgresQueryBuilder),
+					.to_owned(),
+				None,
 			)
-			.fetch_optional(&mut **access.tx)
 			.await?;
 			if source.is_none() {
 				return Err(NativeError::NotFound("area".into()));
@@ -625,56 +656,18 @@ impl SessionScope for Scope<'_> {
 				"core:{}:{}:{key}",
 				access.identity.tenant, access.identity.subject
 			);
-			{
-				let query_bind_1 = lock;
-				crate::database::native::query(
-					&Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(pg_advisory_xact_lock(hashtextextended(?, 0)))".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.to_string(PostgresQueryBuilder),
-				)
-				.execute(&mut **access.tx)
-				.await?
-			};
-			let previous = {
-				let query_bind_1 = &access.identity.tenant;
-				let query_bind_2 = &access.identity.subject;
-				let query_bind_3 = key;
-				crate::database::native::query_as(
-					&Query::select()
-						.columns(["digest", "result"].map(Alias::new))
-						.from(Alias::new("core_requests"))
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("tenant"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								),
-							),
-						)
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("principal")))
-								.eq(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_2.to_owned()).into()],
-								)),
-						)
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("key"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_3.to_owned()).into()],
-								),
-							),
-						)
-						.to_string(PostgresQueryBuilder),
-				)
-				.columns(&["digest", "result"])
-				.fetch_optional(&mut **access.tx)
-				.await?
-			};
+			// An approval decision locks its record first (ADR 0256).
+			lock_order::queries::advisory_xact_late(
+				&mut **access.tx,
+				LockResource::AdvisorySession,
+				LockKey::Text(lock.clone()),
+				vec![SimpleExpr::FunctionCall(
+					reinhardt::query::IntoIden::into_iden("hashtextextended"),
+					vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
+				)],
+			)
+			.await?;
+			let previous = request(access, key).await?;
 			Ok(previous)
 		}
 		.await;
@@ -716,4 +709,44 @@ impl SessionScope for Scope<'_> {
 			.map(|_| ())
 			.map_err(Into::into)
 	}
+}
+
+/// The digest and result kept under `key` for this caller.
+async fn request(access: &mut Access, key: Uuid) -> NativeResult<Option<(String, Value)>> {
+	crate::database::native::query_as(
+		&Query::select()
+			.columns(["digest", "result"].map(Alias::new))
+			.from(Alias::new("core_requests"))
+			.and_where(
+				reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("tenant"))).eq(
+					SimpleExpr::CustomWithExpr(
+						"(?)".to_owned(),
+						vec![Expr::value(access.identity.tenant.to_owned()).into()],
+					),
+				),
+			)
+			.and_where(
+				reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("principal"))).eq(
+					SimpleExpr::CustomWithExpr(
+						"(?)".to_owned(),
+						vec![Expr::value(access.identity.subject.to_owned()).into()],
+					),
+				),
+			)
+			.and_where(
+				reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("key"))).eq(
+					SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(key).into()]),
+				),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["digest", "result"])
+	.fetch_optional(&mut **access.tx)
+	.await
+}
+
+/// The result kept under `key`, read without the key's lock. The lock is ordered after the rows
+/// a write's admission takes, so a replay that answers before admission does not hold it.
+pub(crate) async fn recorded(access: &mut Access, key: Uuid) -> NativeResult<Option<Value>> {
+	Ok(request(access, key).await?.map(|(_, result)| result))
 }

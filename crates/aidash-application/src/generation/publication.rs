@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::generation::publication::{GenerationLive, GenerationPublication},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	generation::{policy::Spec, requests::Request},
 	policy::{Subject, SubjectKind},
@@ -14,7 +15,9 @@ pub async fn publish(
 	job: &Request,
 	spec: &Spec,
 ) -> Result<()> {
-	let entry: Entry = serde_json::from_value(job.definition.clone())?;
+	let mut entry: Entry = serde_json::from_value(job.definition.clone())?;
+	// A request queued before #2133 may carry its template's stored value.
+	entry.omit_explicit_prompt_cache();
 	let subject = aidash_domain::agent_subject(
 		&format!("{}/{}", scope.node_id(), job.node),
 		&entry.id,
@@ -45,9 +48,12 @@ pub async fn publish(
 	scope.save_authority(job).await?;
 	scope.register(&entry).await?;
 	let actor = if spec.approval_required {
-		let approver = scope.approver(job).await?.ok_or(Error::Forbidden)?;
+		let approver = scope
+			.approver(job)
+			.await?
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
 		if !scope.may_approve(&approver, &entry).await? {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 		}
 		approver
 	} else {
@@ -84,7 +90,7 @@ pub async fn require_live(
 				&& job.agent_version == agent.version
 				&& !reusable_by(&job, task, scope.root_subject()))
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 		}
 	}
 	Ok(())

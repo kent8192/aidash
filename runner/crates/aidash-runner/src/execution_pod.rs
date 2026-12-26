@@ -1,0 +1,1999 @@
+//! UID-fenced execution and durable command receipts.
+mod control;
+use crate::{
+	Controller, Failure, Reply, bad,
+	journal::{read, save},
+	kube_transport::{Exec, Outcome},
+	refusal::unwritten,
+	task_pods::thread_clears,
+	unavailable,
+};
+use aidash_runner_proof::{request_identity, verify_receipt};
+use aidash_runner_protocol::{
+	CommandRequest, CommandResult, PodReceipt,
+	task::Stopped,
+	version::{HelperManifest, HelperProtocolVersion},
+};
+use axum::http::StatusCode;
+use base64::{
+	Engine,
+	engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+	collections::BTreeSet,
+	path::PathBuf,
+	time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+const HELPER: &str = "/.aidash-helpers/aidash-pod-helper";
+const BASE: &str = "/opt/aidash/aidash-pod-helper";
+/// What a helper must offer before its Pod runs work, one name for each family
+/// of operations the Runner calls.
+const HELPER_OPERATIONS: [&str; 11] = [
+	"bootstrap",
+	"checkpoint",
+	"files",
+	"guest-exec",
+	"mcp_session",
+	"network-canary",
+	"prepare",
+	"probe",
+	"stop",
+	"stop-command",
+	"supervise",
+];
+/// How long a session's interpreter may take to end before its Pod is stopped.
+const INTERPRETER_STOP: Duration = Duration::from_secs(15);
+/// Seconds after which the Runner backs up the time limit of a Background process
+/// (ADR 0148).
+const BACKGROUND_GRACE: u64 = 60;
+/// How long an interpreter that does not end keeps its Pod while another cell
+/// there has no saved result.
+const CELL_RESULT_GRACE: f64 = 60.;
+/// How long a request waits for Kubernetes to finish the deletion of a claim.
+pub(crate) const CLAIM_WAIT: Duration = Duration::from_secs(5);
+fn now() -> f64 {
+	SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.unwrap_or_default()
+		.as_secs_f64()
+}
+fn fail(code: &str) -> Failure {
+	crate::refusal(StatusCode::CONFLICT, code.into(), &code.replace('_', " "))
+}
+fn field<'a>(b: &'a Value, key: &str) -> Reply<&'a str> {
+	named(b[key].as_str().unwrap_or_default())
+}
+fn named(s: &str) -> Reply<&str> {
+	if s.is_empty() || s.contains('\0') {
+		return Err(bad());
+	}
+	Ok(s)
+}
+fn canonical(s: &str) -> Reply<&str> {
+	if Uuid::parse_str(s).is_ok_and(|u| u.to_string() == s) {
+		Ok(s)
+	} else {
+		Err(bad())
+	}
+}
+pub(crate) fn allocation(b: &Value) -> Reply<String> {
+	let p = &b["placement"];
+	// Only the purge of a Space from before Task Pods has none.
+	if p.is_null() {
+		return Ok(field(b, "scratch_space_id")?.into());
+	}
+	Ok(format!(
+		"task-{}-{}",
+		canonical(field(p, "pod_id")?)?,
+		p["pod_generation"].as_u64().ok_or_else(bad)?
+	))
+}
+fn name(id: &str) -> String {
+	format!("scratch-{}", &hex::encode(Sha256::digest(id))[..48])
+}
+pub(crate) fn pod_name(b: &Value) -> Reply<String> {
+	Ok(name(&allocation(b)?))
+}
+pub(crate) fn active(r: &Value) -> bool {
+	matches!(r["status"].as_str(), Some("queued" | "running")) || r["stop_pending"] == true
+}
+/// Whether nothing proved yet how the process of an operation ended.
+fn unproven(r: &Value) -> bool {
+	matches!(r["status"].as_str(), Some("queued" | "running"))
+}
+/// Refuse a Pod object that is no longer the running incarnation `uid`.
+fn live_incarnation(pod: &Pod, uid: &str) -> Reply<()> {
+	if pod.metadata.uid.as_deref() != Some(uid) {
+		return Err(fail("stale_generation"));
+	}
+	if pod.metadata.deletion_timestamp.is_some() {
+		return Err(fail("termination_unconfirmed"));
+	}
+	if pod.status.as_ref().and_then(|s| s.phase.as_deref()) != Some("Running") {
+		return Err(fail("stale_generation"));
+	}
+	Ok(())
+}
+/// Whether the journal still proves the admission of the Pod `uid`.
+fn already_admitted(state: &Value, uid: &str, claim_uid: Option<&str>) -> bool {
+	state["admitted"] == true
+		&& state["admitted_pod_uid"] == uid
+		&& state["pod_uid"] == uid
+		&& claim_uid.is_some_and(|claim| state["claim_uid"] == claim)
+		&& state["guard_terminated"] != true
+		&& state["unconfirmed_stop"] != true
+}
+/// The reply about an operation of the Space `space`.
+pub(crate) fn reply(space: &str, record: &Value) -> Reply<CommandResult> {
+	let mut reply: CommandResult =
+		serde_json::from_value(record.clone()).map_err(|_| unavailable())?;
+	// The journal names the Pod incarnation there.
+	reply.scratch_space_id = Some(space.to_owned());
+	if record["kind"] == "python_cell" {
+		reply.session_id = record["session_operation_id"]
+			.as_str()
+			.and_then(|id| Uuid::parse_str(id).ok());
+		if record["status"] == "completed" && record["exit_code"] == 0 {
+			let result = record["stdout"]
+				.as_str()
+				.and_then(|s| STANDARD.decode(s).ok())
+				.and_then(|d| serde_json::from_slice(&d).ok());
+			reply.python_result = Some(result.unwrap_or_else(
+				|| json!({"status":"failed","code":"python_result_invalid","message":"Python result was unavailable or truncated"}),
+			));
+		}
+	}
+	Ok(reply)
+}
+/// What the helper of a Pod proves about the process of an operation.
+#[derive(Debug, PartialEq)]
+enum Proof {
+	/// It ended, as this receipt says.
+	Ended(Value),
+	/// Its supervisor gave up on ending it.
+	Unconfirmed,
+	Missing,
+}
+fn proof(r: &Value, result: Value) -> Proof {
+	let authentic =
+		serde_json::from_value::<HelperProtocolVersion>(result["protocol_version"].clone())
+			.is_ok_and(HelperProtocolVersion::is_supported)
+			&& r["operation_id"] == result["operation_id"]
+			&& r["run_id"] == result["run_id"]
+			&& r["result_proof_key"]
+				.as_str()
+				.is_some_and(|k| !k.is_empty() && verify_receipt(&result, k.as_bytes()));
+	match result["status"].as_str() {
+		Some("timed_out" | "stopped" | "completed") if authentic => Proof::Ended(result),
+		Some("termination_unconfirmed") if authentic => Proof::Unconfirmed,
+		_ => Proof::Missing,
+	}
+}
+/// A request to end an operation.
+#[derive(Clone, Copy)]
+pub(crate) struct Stop<'a> {
+	reason: &'a str,
+	/// It also ends what a command left running when it ended by itself.
+	left: bool,
+}
+impl<'a> Stop<'a> {
+	pub(crate) fn operation(reason: &'a str) -> Self {
+		Self {
+			reason,
+			left: false,
+		}
+	}
+	pub(crate) fn with_left(reason: &'a str) -> Self {
+		Self { reason, left: true }
+	}
+	/// The request a record still has to carry out.
+	fn recorded(r: &'a Value) -> Option<Self> {
+		Some(Self {
+			reason: r["requested_stop_reason"].as_str()?,
+			left: r["stop_left"] == true,
+		})
+	}
+	/// Add the request to a record. The first one names the reason, but the time
+	/// limit gives way to anyone's request. What must end is never taken back.
+	fn record(self, r: &mut Value) {
+		r["stop_pending"] = json!(true);
+		if matches!(
+			r["requested_stop_reason"].as_str(),
+			None | Some("timed_out")
+		) {
+			r["requested_stop_reason"] = json!(self.reason);
+		}
+		if self.left {
+			r["stop_left"] = json!(true);
+		}
+	}
+}
+/// Bring the stop of the journal's `current` record into the `ended` one, which
+/// may be older: a stop can arrive while the Pod answers.
+fn keep_stop(current: &Value, ended: &mut Value) {
+	for key in ["requested_stop_reason", "stop_left"] {
+		if let Some(value) = current.get(key) {
+			ended[key] = value.clone()
+		}
+	}
+	if ended["status"] == "stopped" {
+		ended["stop_reason"] = ended["requested_stop_reason"].clone()
+	}
+}
+/// What one look at the Pod says about an operation.
+enum Look {
+	/// Nothing its record does not show.
+	Recorded(Value),
+	/// Its process ended, and the record does not show it yet.
+	Ended { record: Value, receipt: Value },
+	/// Only the end of the Pod still ends its process.
+	Unconfirmed(Value),
+}
+fn verify_guest(report: &Value, docker: bool, limit: u64) -> Reply<()> {
+	let failed = || fail("admission_failed");
+	if report["uid"] != 0
+		|| !report["kernel"]
+			.as_str()
+			.is_some_and(|s| s.to_ascii_lowercase().contains("gvisor"))
+		|| report["no_new_privs"] != 1
+		|| report["raw_socket"] != docker
+		|| [
+			"system_absent",
+			"service_account_absent",
+			"user_namespace_blocked",
+			"proc_root_blocked",
+			"helpers_read_only",
+		]
+		.iter()
+		.any(|&k| report[k] != true)
+		|| report["root_writable"] != true && report["root_full"] != true
+	{
+		return Err(failed());
+	}
+	if !docker
+		&& (report["process_limit"] != json!([limit, limit])
+			|| report["process_limit_locked"] != true
+			|| report["process_limit_unraiseable"] != true
+			|| limit <= 64 && report["fork_denied"] != true)
+	{
+		return Err(failed());
+	}
+	let control = (1 << 6) | (1 << 7) | (1 << 19) | (1 << 24);
+	let special = (1 << 12) | (1 << 13) | (1 << 21);
+	for key in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"] {
+		let caps = report["caps"][key].as_u64().ok_or_else(failed)?;
+		if caps & control != 0
+			|| (!docker && caps & (special | (1 << 18)) != 0)
+			|| (docker
+				&& matches!(key, "CapPrm" | "CapEff" | "CapBnd")
+				&& caps & special != special)
+		{
+			return Err(failed());
+		}
+	}
+	Ok(())
+}
+fn token() -> String {
+	format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+fn proxy(config: &Value, c: &str) -> Reply<String> {
+	if !(1..=512).contains(&c.len())
+		|| !c
+			.bytes()
+			.all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+	{
+		return Err(bad());
+	}
+	let mut endpoint = &config["proxy_endpoint"];
+	if let Some(map) = config["tenant_proxy_endpoints"]
+		.as_object()
+		.filter(|m| !m.is_empty())
+	{
+		let pieces = c.split('.').collect::<Vec<_>>();
+		let ["aidash-run-v1", _, tenant, _, _] = pieces.as_slice() else {
+			return Err(bad());
+		};
+		let tenant = String::from_utf8(URL_SAFE_NO_PAD.decode(tenant).map_err(|_| bad())?)
+			.map_err(|_| bad())?;
+		endpoint = map.get(&tenant).unwrap_or(endpoint)
+	}
+	let host = endpoint
+		.as_str()
+		.and_then(|e| e.strip_prefix("http://"))
+		.filter(|s| !s.is_empty() && !s.contains(['@', '\r', '\n']))
+		.ok_or_else(unavailable)?;
+	Ok(format!("http://aidash:{c}@{host}"))
+}
+/// What the journal keeps about a command besides its request.
+pub(crate) struct Start {
+	pub(crate) kind: &'static str,
+	/// Identifies the caller's request when the Runner rewrote it.
+	pub(crate) client_digest: Option<String>,
+	/// The interpreter session a cell runs in.
+	pub(crate) session: Option<String>,
+}
+impl Controller {
+	/// The controller of one Pod incarnation: its journal and the placement
+	/// every exec in it is fenced with.
+	pub(crate) fn execution_scope(&self, body: &Value) -> Reply<Self> {
+		let mut scope = self.clone();
+		let p = &body["placement"];
+		if !p.is_null() {
+			let id = canonical(field(p, "pod_id")?)?;
+			scope.root = self
+				.global_root
+				.join("task-pods")
+				.join(id)
+				.join(allocation(body)?);
+			scope.placement = Some(p.clone());
+		}
+		Ok(scope)
+	}
+	/// What `pods/ensure` proved and `pods/stop` confirmed about the Pod of a
+	/// placement; null when this Runner started none.
+	pub(crate) fn space_record(&self, placement: &Value) -> Reply<Value> {
+		let body = json!({"placement":placement});
+		let path = self.execution_scope(&body)?.space_file(&pod_name(&body)?);
+		match read(&path) {
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+			record => record.map_err(|_| unavailable()),
+		}
+	}
+	/// Recheck the placement and lease in the guest immediately before a new
+	/// operation starts. Existing supervisors still allow result and stop calls.
+	pub(crate) fn fence_exec(&self, command: Vec<String>) -> Reply<Vec<String>> {
+		let (placement, deadline) = self.open_lease()?;
+		let mut guarded = vec![
+			BASE.into(),
+			"fenced-exec".into(),
+			placement.to_string(),
+			deadline.to_string(),
+		];
+		guarded.extend(command);
+		Ok(guarded)
+	}
+	/// The placement of this scope and the deadline of its lease, which must not
+	/// have ended.
+	fn open_lease(&self) -> Reply<(&Value, u64)> {
+		let stale = || fail("stale_generation");
+		let placement = self.placement.as_ref().ok_or_else(stale)?;
+		let dir = self.root.parent().ok_or_else(stale)?;
+		let generation = placement["pod_generation"].as_u64().ok_or_else(stale)?;
+		let deadline = read(&dir.join(format!("lease-{generation}.json")))
+			.map_err(|_| stale())?
+			.as_u64()
+			.ok_or_else(stale)?;
+		if deadline <= now() as u64 {
+			return Err(stale());
+		}
+		Ok((placement, deadline))
+	}
+	pub(crate) fn touch(&self, pod: &str, uid: &str) -> Reply<()> {
+		let path = self.space_file(pod);
+		if path.try_exists().map_err(|_| unavailable())? {
+			let mut s = read(&path).map_err(|_| unavailable())?;
+			if s["pod_uid"] == uid && s["admitted"] == true {
+				s["last_command_at"] =
+					json!(s["last_command_at"].as_f64().unwrap_or(0.).max(now()));
+				save(&path, &s).map_err(unwritten)?;
+			}
+		}
+		Ok(())
+	}
+	pub(crate) fn run_fence(&self, space: &str, run: &str) -> PathBuf {
+		let key = hex::encode(Sha256::digest(format!(
+			"[{}, {}]",
+			json!(space),
+			json!(run)
+		)));
+		self.root
+			.join("execution-v2-python")
+			.join(format!("{key}.stopped"))
+	}
+	pub(crate) fn command_file(&self, id: &str) -> Reply<PathBuf> {
+		canonical(id.strip_suffix(".left").unwrap_or(id))?;
+		Ok(self.root.join("execution-v2").join(format!("{id}.json")))
+	}
+	pub(crate) fn space_file(&self, pod: &str) -> PathBuf {
+		self.root
+			.join("execution-v2-spaces")
+			.join(format!("{pod}.json"))
+	}
+	pub(crate) fn records(&self) -> Reply<Vec<Value>> {
+		let dir = self.root.join("execution-v2");
+		if !dir.try_exists().map_err(|_| unavailable())? {
+			return Ok(vec![]);
+		}
+		let mut out = vec![];
+		for file in std::fs::read_dir(dir).map_err(|_| unavailable())? {
+			let path = file.map_err(|_| unavailable())?.path();
+			if path.extension().is_some_and(|e| e == "json") {
+				out.push(read(&path).map_err(|_| unavailable())?)
+			}
+		}
+		Ok(out)
+	}
+	pub(crate) fn record(&self, id: &str) -> Reply<Value> {
+		read(&self.command_file(id)?).map_err(|e| match e.kind() {
+			std::io::ErrorKind::NotFound => fail("command_not_found"),
+			_ => unavailable(),
+		})
+	}
+	fn persist(&self, r: &Value) -> Reply<()> {
+		save(&self.command_file(field(r, "operation_id")?)?, r).map_err(unwritten)
+	}
+	async fn helper(&self, pod: &str, args: &[&str]) -> Reply<Value> {
+		let result = self
+			.kube
+			.exec(Exec {
+				pod: pod.into(),
+				container: "execution".into(),
+				command: std::iter::once(HELPER)
+					.chain(args.iter().copied())
+					.map(String::from)
+					.collect(),
+				input: vec![],
+				cap: 1024 * 1024,
+				deadline: Duration::from_secs(15),
+			})
+			.await;
+		if !matches!(result.outcome,Outcome::Remote(s) if s.status.as_deref()==Some("Success"))
+			|| result.stdout.truncated
+		{
+			return Err(unavailable());
+		}
+		if result.stdout.data.is_empty() {
+			return Ok(Value::Null);
+		}
+		serde_json::from_slice(&result.stdout.data).map_err(|_| unavailable())
+	}
+	async fn pod(&self, name: &str) -> Reply<Option<Pod>> {
+		self.kube.get(name).await.map_err(|_| unavailable())
+	}
+	/// Bring an operation to its end once its Pod proves one, and first ask its
+	/// process to end when there is a `stop`. Returns its record.
+	///
+	/// The stop is recorded before anything is waited for. Whoever settles the
+	/// operation then carries it out, also after the Runner restarts.
+	///
+	/// A lock of its own lets one caller at a time settle an operation, because
+	/// its Pod can take seconds to answer. `execution_lock` is held only to
+	/// write the journal, or to stop the Pod. The locks are taken in this
+	/// order: a cell, its session, `execution_lock`.
+	pub(crate) async fn settle(&self, id: &str, stop: Option<Stop<'_>>) -> Reply<Value> {
+		if let Some(stop) = stop {
+			self.amend(id, |r| {
+				stop.record(r);
+				self.persist(r)
+			})
+			.await?;
+		}
+		let lock = self.settling(id)?;
+		let _settling = lock.lock().await;
+		let (mut ended, receipt) = match self.look(id, stop.is_some()).await? {
+			Look::Recorded(record) => return Ok(record),
+			Look::Unconfirmed(record) if stop.is_none() => return Ok(record),
+			Look::Unconfirmed(_) => return Err(fail("stop_failed")),
+			Look::Ended { record, receipt } => (record, receipt),
+		};
+		self.collect(&mut ended, &receipt).await?;
+		let aborted = ended["kind"] == "python_cell"
+			&& (ended["status"] != "completed" || ended["exit_code"].as_i64() != Some(0));
+		let interpreter_ended = match ended["session_operation_id"].as_str() {
+			Some(session) if aborted => self.stop_interpreter(session).await.is_ok(),
+			_ => true,
+		};
+		if ended["background"] == false
+			&& ended["kind"] == "shell"
+			&& ended["status"] == "completed"
+			&& ended["exit_code"] == 0
+		{
+			self.fold_notice(&mut ended).await;
+		}
+		let _lock = self.execution_lock.lock().await;
+		let current = self.record(id)?;
+		if !active(&current) {
+			return Ok(current);
+		}
+		keep_stop(&current, &mut ended);
+		if !interpreter_ended {
+			// An interpreter that did not end stops with its Pod. The end of the Pod
+			// closes every operation there, so what is proven goes to disk first.
+			ended["stop_pending"] = json!(true);
+			let since = current["interpreter_unstopped_at"]
+				.as_f64()
+				.unwrap_or_else(now);
+			ended["interpreter_unstopped_at"] = json!(since);
+			self.persist(&ended)?;
+			if now() - since < CELL_RESULT_GRACE && self.awaits_cell(&ended)? {
+				return Ok(ended);
+			}
+			let body = json!({
+				"placement": self.placement,
+				"pod_uid": ended["pod_uid"],
+				"reason": "pod_lost",
+			});
+			if let Err(error) = self.stop_pod(&body).await {
+				tracing::warn!(
+					operation = id,
+					code = ?error.code(),
+					"Pod of an unconfirmed interpreter still runs"
+				);
+				// `follow_command` settles the cell again, and so stops the Pod.
+				return Ok(ended);
+			}
+		}
+		self.adopt_left(&ended)?;
+		self.finish(&mut ended)?;
+		Ok(ended)
+	}
+	/// Whether another cell of the same session can still save its result.
+	fn awaits_cell(&self, ended: &Value) -> Reply<bool> {
+		Ok(self.records()?.iter().any(|cell| {
+			cell["kind"] == "python_cell"
+				&& cell["operation_id"] != ended["operation_id"]
+				&& cell["session_operation_id"] == ended["session_operation_id"]
+				&& cell["pod_uid"] == ended["pod_uid"]
+				&& unproven(cell)
+		}))
+	}
+	fn settling(&self, id: &str) -> Reply<std::sync::Arc<tokio::sync::Mutex<()>>> {
+		self.session_lock(format!("settle:{id}"))
+	}
+	/// Ask the Pod about an active operation, and first carry out its recorded stop
+	/// when `stop` is set. The caller holds its `settling` lock.
+	async fn look(&self, id: &str, stop: bool) -> Reply<Look> {
+		let mut record = self.record(id)?;
+		if !active(&record) {
+			return Ok(Look::Recorded(record));
+		}
+		let pod = field(&record, "pod")?.to_owned();
+		let uid = field(&record, "pod_uid")?.to_owned();
+		let running = self.pod(&pod).await?.and_then(|p| p.metadata.uid);
+		if running.as_ref() != Some(&uid) {
+			let lost = self.amend(id, |r| self.settle_lost(r)).await?;
+			return Ok(Look::Recorded(lost));
+		}
+		let mut asked = true;
+		if stop {
+			// It may reach more by now, or the operation ended with its Pod.
+			record = self.record(id)?;
+			if !active(&record) {
+				return Ok(Look::Recorded(record));
+			}
+			// A command shares its supervisor with what it leaves running, which a
+			// `stop` always ends. Only the supervisor knows whether the command still
+			// runs, so a stop of the command alone is for it to decide.
+			let operation = if record["background"] == true || record["stop_left"] == true {
+				"stop"
+			} else {
+				"stop-command"
+			};
+			// It also fails for a process that has just ended by itself.
+			asked = self.helper(&pod, &[operation, id, &uid]).await.is_ok();
+		}
+		let proof = match self.helper(&pod, &["result", id]).await {
+			Ok(result) => proof(&record, result),
+			Err(_) => Proof::Missing,
+		};
+		match proof {
+			Proof::Ended(receipt) => Ok(Look::Ended { record, receipt }),
+			Proof::Unconfirmed => Ok(Look::Unconfirmed(record)),
+			Proof::Missing if asked => Ok(Look::Recorded(record)),
+			Proof::Missing => Err(fail("stop_failed")),
+		}
+	}
+	/// Stop the interpreter of a session, until a receipt proves that it ended.
+	async fn stop_interpreter(&self, session: &str) -> Reply<()> {
+		let lock = self.settling(session)?;
+		let _settling = lock.lock().await;
+		if !self
+			.command_file(session)?
+			.try_exists()
+			.map_err(|_| unavailable())?
+		{
+			return Ok(());
+		}
+		self.amend(session, |r| {
+			// No new cell may use it from here on.
+			r["interpreter_stopping"] = json!(true);
+			Stop::operation("python_cell_aborted").record(r);
+			self.persist(r)
+		})
+		.await?;
+		let deadline = tokio::time::Instant::now() + INTERPRETER_STOP;
+		let mut stop = true;
+		loop {
+			match self.look(session, std::mem::take(&mut stop)).await? {
+				Look::Recorded(record) if !active(&record) => return Ok(()),
+				Look::Recorded(_) => {}
+				Look::Ended {
+					mut record,
+					receipt,
+				} => {
+					self.collect(&mut record, &receipt).await?;
+					self.amend(session, |r| {
+						keep_stop(r, &mut record);
+						*r = record;
+						self.finish(r)
+					})
+					.await?;
+					return Ok(());
+				}
+				// The supervisor has given up, so waiting proves nothing more.
+				Look::Unconfirmed(_) => return Err(fail("stop_failed")),
+			}
+			if tokio::time::Instant::now() >= deadline {
+				return Err(fail("stop_failed"));
+			}
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+	}
+	/// Copy what a receipt says about an ended operation, and its saved output.
+	async fn collect(&self, r: &mut Value, receipt: &Value) -> Reply<()> {
+		let (pod, id) = (
+			field(r, "pod")?.to_owned(),
+			field(r, "operation_id")?.to_owned(),
+		);
+		if let Some(left) = receipt["left_running"].as_str()
+			&& left != format!("{id}.left")
+		{
+			return Err(fail("runner_protocol_mismatch"));
+		}
+		for k in [
+			"status",
+			"outcome",
+			"exit_code",
+			"error_code",
+			"message",
+			"output_tail",
+			"left_running",
+		] {
+			if let Some(v) = receipt.get(k) {
+				r[k] = v.clone()
+			}
+		}
+		let mut remaining = self.config["output_bytes"].as_u64().unwrap_or(8388608) as usize;
+		let mut truncated = receipt["output_truncated"] == true
+			|| receipt["truncated"] == true
+			|| receipt["output_incomplete"] == true;
+		for stream in ["stdout", "stderr"] {
+			let mut bytes = vec![];
+			let saved = &receipt["saved_output"][stream];
+			if let Some(expected) = saved["bytes"]
+				.as_u64()
+				.and_then(|n| usize::try_from(n).ok())
+			{
+				if expected <= remaining {
+					while bytes.len() < expected {
+						let n = (expected - bytes.len()).min(262144);
+						let Ok(chunk) = self
+							.helper(
+								&pod,
+								&[
+									"output",
+									&id,
+									stream,
+									&bytes.len().to_string(),
+									&n.to_string(),
+								],
+							)
+							.await
+						else {
+							break;
+						};
+						let Some(data) =
+							chunk["data"].as_str().and_then(|s| STANDARD.decode(s).ok())
+						else {
+							break;
+						};
+						if data.is_empty()
+							|| data.len() > n || chunk["next_offset"] != bytes.len() + data.len()
+						{
+							break;
+						}
+						bytes.extend_from_slice(&data);
+					}
+				}
+				if bytes.len() != expected || saved["sha256"] != hex::encode(Sha256::digest(&bytes))
+				{
+					bytes.clear();
+					truncated = true
+				}
+			} else if let Some(data) = receipt[stream]
+				.as_str()
+				.and_then(|s| STANDARD.decode(s).ok())
+				.filter(|v| v.len() <= remaining)
+			{
+				bytes = data
+			} else {
+				truncated = true
+			}
+			remaining -= bytes.len();
+			r[stream] = json!(STANDARD.encode(bytes));
+		}
+		r["truncated"] = json!(truncated);
+		Ok(())
+	}
+	/// Track the processes an ended command left behind as an operation of its
+	/// own. It takes over a stop that must reach them, so the stop outlives the
+	/// Runner. Runs under `execution_lock`.
+	fn adopt_left(&self, r: &Value) -> Reply<()> {
+		let Some(left) = r["left_running"].as_str() else {
+			return Ok(());
+		};
+		let path = self.command_file(left)?;
+		let stop = Stop::recorded(r).filter(|stop| stop.left);
+		if path.try_exists().map_err(|_| unavailable())? {
+			let Some(stop) = stop else { return Ok(()) };
+			let mut adopted = self.record(left)?;
+			if active(&adopted) {
+				stop.record(&mut adopted);
+			} else if adopted["status"] == "stopped" && adopted["stop_reason"].is_null() {
+				// The stop of the command ended both, and this record was first.
+				adopted["stop_reason"] = json!(stop.reason);
+			}
+			return self.persist(&adopted);
+		}
+		let mut adopted = json!({"operation_id":left,"status":"running","kind":"left","background":true,"accepted_at":now(),"running_at":now()});
+		for key in [
+			"scratch_space_id",
+			"run_id",
+			"pod",
+			"pod_uid",
+			"docker_enabled",
+			"cwd",
+			"result_proof_key",
+			"command_slots",
+			"persistent_stop",
+		] {
+			adopted[key] = r[key].clone()
+		}
+		if let Some(stop) = stop {
+			stop.record(&mut adopted);
+		}
+		self.persist(&adopted)?;
+		self.track_command(left.to_owned());
+		Ok(())
+	}
+	/// Close a command whose Pod is confirmed gone. `stop_pod` ends its
+	/// commands here, so stopping a Pod never runs the settlement that may
+	/// itself stop the Pod.
+	fn settle_lost(&self, r: &mut Value) -> Reply<()> {
+		// A cell whose receipt was read waits only for the end of its interpreter.
+		if unproven(r) {
+			r["status"] = json!("interrupted");
+			// Nobody saw how the command ended (ADR 0136, ADR 0181).
+			r["outcome"] = json!("unknown");
+			r["stop_reason"] = json!("pod_lost");
+		}
+		r["pod_stop_confirmed"] = json!(true);
+		self.finish(r)
+	}
+	fn finish(&self, r: &mut Value) -> Reply<()> {
+		r["stop_pending"] = json!(false);
+		r["terminal_at"] = json!(now());
+		self.touch(field(r, "pod")?, field(r, "pod_uid")?)?;
+		self.persist(r)
+	}
+	/// Let `change` write a record that is still active. Its operation may have
+	/// ended with its Pod since the caller read it.
+	async fn amend(&self, id: &str, change: impl FnOnce(&mut Value) -> Reply<()>) -> Reply<Value> {
+		let _lock = self.execution_lock.lock().await;
+		let mut record = self.record(id)?;
+		if active(&record) {
+			change(&mut record)?;
+		}
+		Ok(record)
+	}
+	/// Accept a command for the Pod `name` and start it, or answer for the one
+	/// already accepted under its id. Runs under `execution_lock`.
+	async fn accept_command(&self, name: &str, req: CommandRequest, start: Start) -> Reply<Value> {
+		let Start {
+			kind,
+			client_digest,
+			session,
+		} = start;
+		let id = canonical(&req.operation_id)?;
+		let path = self.command_file(id)?;
+		for record in self.records()? {
+			if !active(&record)
+				&& record["status"] != "interrupted"
+				&& record["terminal_at"].as_f64().is_some_and(|t| {
+					now() - t
+						> if record["background"] == true || record["status"] == "refused" {
+							604800.
+						} else {
+							87300.
+						}
+				}) {
+				std::fs::remove_file(self.command_file(field(&record, "operation_id")?)?)
+					.map_err(|_| unavailable())?;
+			}
+		}
+		let digest = request_identity(&json!(req));
+		if path.try_exists().map_err(|_| unavailable())? {
+			let prior = read(&path).map_err(|_| unavailable())?;
+			if prior["status"] == "refused" {
+				return Err(fail("command_refused"));
+			}
+			if prior["kind"] != kind
+				|| if let Some(d) = &client_digest {
+					prior["client_digest"].as_str() != Some(d)
+				} else {
+					prior["request_digest"] != digest
+				} {
+				return Err(fail("command_conflict"));
+			}
+			return Ok(prior);
+		}
+		self.require_admission()?;
+		let cwd = req.cwd.as_deref().unwrap_or(".");
+		let timeout = req.timeout_seconds.unwrap_or(600);
+		if req.run_id.is_empty()
+			|| req.run_id.len() > 256
+			|| req.run_id.contains('\0')
+			|| req.code.contains('\0')
+			|| req.code.len() > if kind == "shell" { 65536 } else { 131072 }
+			|| cwd.starts_with('/')
+			|| cwd.contains('\0')
+			|| cwd.split('/').any(|p| p == "..")
+			|| !(1..=86400).contains(&timeout)
+			|| req.notify_on_exit && (!req.background || kind != "shell")
+		{
+			return Err(bad());
+		}
+		let state = read(&self.space_file(name)).map_err(|_| fail("admission_unverified"))?;
+		let pod = self
+			.pod(name)
+			.await?
+			.ok_or_else(|| fail("pod_unavailable"))?;
+		let uid = pod.metadata.uid.ok_or_else(unavailable)?;
+		if state["pod_uid"] != uid
+			|| state["admitted"] != true
+			|| state["unconfirmed_stop"] == true
+			|| pod.status.and_then(|s| s.phase).as_deref() != Some("Running")
+		{
+			return Err(fail("admission_unverified"));
+		}
+		let fence = self.run_fence(&req.scratch_space_id, &req.run_id);
+		if fence.try_exists().map_err(|_| unavailable())?
+			&& (matches!(kind, "python_cell" | "python_session" | "mcp_session")
+				|| read(&fence).map_err(|_| unavailable())?["all_commands"] == true)
+		{
+			return Err(fail("command_refused"));
+		}
+		let room = self
+			.helper(name, &["room", &uid])
+			.await
+			.map_err(|_| fail("admission_unverified"))?;
+		if room["pod_uid"] != uid {
+			return Err(fail("admission_unverified"));
+		}
+		for (used, limit) in [
+			("memory_bytes", "memory_limit"),
+			("threads", "process_limit"),
+		] {
+			let used = room[used]
+				.as_u64()
+				.ok_or_else(|| fail("admission_unverified"))?;
+			let limit = room[limit]
+				.as_u64()
+				.filter(|&n| n > 0)
+				.ok_or_else(|| fail("admission_unverified"))?;
+			if u128::from(used) * 5 >= u128::from(limit) * 4 {
+				return Err(fail("queue_full"));
+			}
+		}
+		let slots = state["command_slots"].as_u64().unwrap_or(8);
+		if self
+			.records()?
+			.iter()
+			.filter(|r| r["pod_uid"] == uid && active(r) && r["background"] == false)
+			.count() as u64
+			>= slots && !req.background
+		{
+			return Err(fail("queue_full"));
+		}
+		let proof = token();
+		let docker = state["docker_enabled"] == true;
+		let mut r = json!({"operation_id":id,"scratch_space_id":req.scratch_space_id,"run_id":req.run_id,"status":"running","background":req.background,"pod":name,"pod_uid":uid,"docker_enabled":docker,"kind":kind,"code":req.code,"cwd":cwd,"timeout_seconds":timeout,"request_digest":digest,"result_proof_key":proof,"accepted_at":now(),"running_at":now(),"time_limited":req.background&&kind=="shell","notify_on_exit":req.notify_on_exit,"persistent_stop":true,"command_slots":slots});
+		if r["time_limited"] == true {
+			// A base update waits for this process until then.
+			r["deadline"] = json!(now() + f64::from(timeout));
+		}
+		if let Some(d) = client_digest {
+			r["client_digest"] = json!(d)
+		}
+		if let Some(id) = session {
+			r["session_operation_id"] = json!(id)
+		}
+		let role = if kind == "python_session" {
+			"session"
+		} else if req.background {
+			"background"
+		} else {
+			"command"
+		};
+		let deadline = if req.background && kind != "shell" {
+			"background".into()
+		} else {
+			timeout.to_string()
+		};
+		let mut command = vec![
+			HELPER.into(),
+			"supervise".into(),
+			if docker {
+				"docker".into()
+			} else {
+				"normal".into()
+			},
+			role.into(),
+			id.into(),
+			req.run_id,
+			cwd.into(),
+			deadline,
+			uid,
+			req.code,
+			self.config["output_bytes"]
+				.as_u64()
+				.unwrap_or(8388608)
+				.to_string(),
+			"proof-stdin".into(),
+		];
+		let mut input = String::new();
+		if docker && role != "background" {
+			input.push_str(&token());
+			input.push('\n')
+		}
+		input.push_str(&proof);
+		input.push('\n');
+		if let Some(c) = req.proxy_credential {
+			command.push("proxy-stdin".into());
+			input.push_str(&proxy(&self.config, &c.0)?);
+			input.push('\n')
+		}
+		let command = self.fence_exec(command)?;
+		self.touch(name, field(&r, "pod_uid")?)?;
+		self.persist(&r)?;
+		let exec = Exec {
+			pod: name.into(),
+			container: "execution".into(),
+			command,
+			input: input.into_bytes(),
+			cap: 65536,
+			// The Runner backs up the time limit only once this call is over.
+			deadline: Duration::from_secs(
+				u64::from(timeout)
+					+ if role == "background" {
+						BACKGROUND_GRACE
+					} else {
+						180
+					},
+			),
+		};
+		let controller = self.clone();
+		let id = id.to_owned();
+		tokio::spawn(async move {
+			controller.kube.exec(exec).await;
+			controller.follow_command(&id).await;
+		});
+		Ok(r)
+	}
+	/// Supervise an accepted operation until its record shows an end.
+	async fn follow_command(&self, id: &str) {
+		let mut claimed = false;
+		loop {
+			let Ok(r) = self.record(id) else { return };
+			if !active(&r) {
+				return;
+			}
+			if !claimed {
+				claimed = self.claim_unstarted(id).await.unwrap_or(false);
+			}
+			let timeout = r["timeout_seconds"].as_f64().unwrap_or(600.);
+			let background = r["background"] == true;
+			// The supervisor enforces the limit. This only backs it up (ADR 0148).
+			let grace = if background {
+				BACKGROUND_GRACE as f64
+			} else {
+				15.
+			};
+			let expired = (!background || r["time_limited"] == true)
+				&& now() > r["accepted_at"].as_f64().unwrap_or(0.) + timeout + grace;
+			let stop = Stop::recorded(&r).or_else(|| expired.then(|| Stop::operation("timed_out")));
+			if self.settle(id, stop).await.is_ok_and(|r| !active(&r)) {
+				return;
+			}
+			tokio::time::sleep(Duration::from_secs(2)).await;
+		}
+	}
+	/// Record that an operation never started, once its helper promised that it
+	/// never will. True when it did start.
+	async fn claim_unstarted(&self, id: &str) -> Reply<bool> {
+		let lock = self.settling(id)?;
+		let _settling = lock.lock().await;
+		let r = self.record(id)?;
+		let args = ["claim", id, field(&r, "pod_uid")?, "recover"];
+		let claim = self.helper(field(&r, "pod")?, &args).await?;
+		if claim["created"] == true {
+			self.amend(id, |r| {
+				r["status"] = json!("cancelled");
+				r["outcome"] = json!("not_started");
+				r["terminal_at"] = json!(now());
+				r["stop_pending"] = json!(false);
+				self.persist(r)
+			})
+			.await?;
+		}
+		Ok(claim["created"] == false)
+	}
+	fn track_command(&self, id: String) {
+		let controller = self.clone();
+		tokio::spawn(async move {
+			controller.follow_command(&id).await;
+		});
+	}
+	pub(crate) fn recover_commands(&self) -> Reply<()> {
+		self.recover_local_commands()?;
+		let tasks = self.global_root.join("task-pods");
+		if !tasks.try_exists().map_err(|_| unavailable())? {
+			return Ok(());
+		}
+		for folder in std::fs::read_dir(tasks).map_err(|_| unavailable())? {
+			let folder = folder.map_err(|_| unavailable())?;
+			if !folder.file_type().map_err(|_| unavailable())?.is_dir() {
+				continue;
+			}
+			let pod = folder
+				.file_name()
+				.into_string()
+				.map_err(|_| unavailable())?;
+			if canonical(&pod).is_err() {
+				continue;
+			}
+			let prefix = format!("task-{pod}-");
+			for entry in std::fs::read_dir(folder.path()).map_err(|_| unavailable())? {
+				let entry = entry.map_err(|_| unavailable())?;
+				if !entry.file_type().map_err(|_| unavailable())?.is_dir() {
+					continue;
+				}
+				if let Some(generation) = entry
+					.file_name()
+					.to_str()
+					.and_then(|s| s.strip_prefix(&prefix))
+					.and_then(|s| s.parse::<u64>().ok())
+				{
+					// Enough to supervise and stop the Pod, not to start anything in it.
+					let incarnation = json!({"pod_id":pod,"pod_generation":generation});
+					self.execution_scope(&json!({"placement":incarnation}))?
+						.recover_local_commands()?;
+				}
+			}
+		}
+		Ok(())
+	}
+	fn recover_local_commands(&self) -> Reply<()> {
+		for r in self.records()?.into_iter().filter(active) {
+			self.track_command(field(&r, "operation_id")?.to_owned());
+		}
+		Ok(())
+	}
+	/// Stop one operation of `kind`.
+	pub(crate) async fn stop_operation(&self, id: &str, kind: &str) -> Reply<Value> {
+		if self.record(id)?["kind"] != kind {
+			return Err(fail("command_conflict"));
+		}
+		self.settle(id, Some(Stop::operation("stopped"))).await
+	}
+	/// Stop the active operations of a Run that `matches` picks. Every one of
+	/// them must end. What a command left running when it ended by itself is one
+	/// more operation for `matches`.
+	pub(crate) async fn stop_matching(
+		&self,
+		run: &str,
+		reason: &str,
+		matches: impl Fn(&Value) -> bool,
+	) -> Reply<Stopped> {
+		let mut stopped = BTreeSet::new();
+		let mut failed = false;
+		// Under the lock, a command that has ended is never read without what it
+		// left running.
+		let mut found = {
+			let _lock = self.execution_lock.lock().await;
+			self.records()?
+		};
+		while let Some(r) = found.pop() {
+			if r["run_id"] != run || !active(&r) || !matches(&r) {
+				continue;
+			}
+			let id = field(&r, "operation_id")?;
+			let stop = Stop {
+				reason,
+				left: matches(&json!({"kind":"left","background":true})),
+			};
+			match self.settle(id, Some(stop)).await {
+				Ok(ended) if !active(&ended) => {
+					stopped.insert(id.to_owned());
+					if let Some(left) = ended["left_running"].as_str() {
+						found.push(self.record(left)?);
+					}
+				}
+				_ => failed = true,
+			}
+		}
+		if failed {
+			return Err(fail("stop_failed"));
+		}
+		Ok(Stopped {
+			stopped: stopped.into_iter().collect(),
+		})
+	}
+	pub(crate) async fn guard_name(&self, node: &str) -> Reply<String> {
+		let cfg = &self.config["node_guard"];
+		let kube = self
+			.kube
+			.namespace(field(cfg, "namespace")?)
+			.unwrap_or_else(|| self.kube.clone());
+		let mut guards = kube
+			.list(field(cfg, "selector")?)
+			.await
+			.map_err(|_| unavailable())?
+			.into_iter()
+			.filter(|g| {
+				g.spec.as_ref().and_then(|s| s.node_name.as_deref()) == Some(node)
+					&& g.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running")
+			});
+		let guard = guards
+			.next()
+			.and_then(|g| g.metadata.name)
+			.ok_or_else(unavailable)?;
+		if guards.next().is_some() {
+			return Err(unavailable());
+		}
+		Ok(guard)
+	}
+	pub(crate) async fn guard_call(&self, guard: &str, input: &Value) -> Reply<Value> {
+		let cfg = &self.config["node_guard"];
+		let kube = self
+			.kube
+			.namespace(field(cfg, "namespace")?)
+			.unwrap_or_else(|| self.kube.clone());
+		let result = kube
+			.exec(Exec {
+				pod: guard.into(),
+				container: cfg["container"].as_str().unwrap_or("guard").into(),
+				command: vec!["/opt/aidash/aidash-node-guard".into()],
+				input: input.to_string().into_bytes(),
+				cap: 65536,
+				deadline: Duration::from_secs(45),
+			})
+			.await;
+		if !matches!(result.outcome,Outcome::Remote(s) if s.status.as_deref()==Some("Success"))
+			|| result.stdout.truncated
+		{
+			return Err(unavailable());
+		}
+		let report: Value =
+			serde_json::from_slice(&result.stdout.data).map_err(|_| unavailable())?;
+		Ok(report)
+	}
+	async fn guarded(&self, p: &Pod, settings: &Value, init: bool) -> Reply<(String, Value)> {
+		let node = p
+			.spec
+			.as_ref()
+			.and_then(|s| s.node_name.as_ref())
+			.ok_or_else(unavailable)?;
+		let guard = self.guard_name(node).await?;
+		let status = p.status.as_ref().ok_or_else(unavailable)?;
+		let container = if init { "helpers" } else { "execution" };
+		let cid = if init {
+			&status.init_container_statuses
+		} else {
+			&status.container_statuses
+		}
+		.as_ref()
+		.and_then(|v| v.iter().find(|s| s.name == container))
+		.and_then(|s| s.container_id.as_deref())
+		.and_then(|s| s.strip_prefix("containerd://"))
+		.filter(|s| s.len() == 64)
+		.ok_or_else(unavailable)?;
+		let pod = p.metadata.name.as_deref().ok_or_else(unavailable)?;
+		let area = Uuid::parse_str(pod.get(8..40).ok_or_else(bad)?).map_err(|_| bad())?;
+		let epoch = p
+			.metadata
+			.annotations
+			.as_ref()
+			.and_then(|m| m.get("aidash.run/epoch"))
+			.and_then(|s| s.parse::<u64>().ok())
+			.ok_or_else(unavailable)?;
+		let image = p
+			.spec
+			.as_ref()
+			.and_then(|s| s.containers.first())
+			.and_then(|c| c.image.as_ref())
+			.ok_or_else(unavailable)?;
+		let allocatable = self
+			.kube
+			.node_memory(node)
+			.await
+			.map_err(|_| unavailable())?;
+		let mut input = json!({"action":"v2_limits","node_allocatable_bytes":allocatable,"cluster_node":node,"operation_id":area,"protocol":"aidash-runner/2","area_id":area,"pod_uid":p.metadata.uid,"pod_name":pod,"epoch":epoch,"container_name":container,"container_id":cid,"image":image,"cpu":settings["cpu"],"cpu_millis":settings["cpu_millis"],"memory_bytes":settings["memory_bytes"],"capacity_bytes":settings["capacity_bytes"]});
+		let report = self.guard_call(&guard, &input).await?;
+		let guest = report["guest_processes"].as_u64().ok_or_else(unavailable)?;
+		if guest == 0
+			|| report["swap_bytes"] != 0
+			|| report["host_tasks"]
+				.as_u64()
+				.unwrap_or_default()
+				.saturating_sub(64)
+				/ 3 != guest
+		{
+			return Err(fail("admission_unverified"));
+		}
+		input["guest_processes"] = json!(guest);
+		if init {
+			input["action"] = json!("v2_ready");
+			if self.guard_call(&guard, &input).await?["ready"] != true {
+				return Err(fail("admission_unverified"));
+			}
+		}
+		input["host_evidence"] = report;
+		Ok((guard, input))
+	}
+	/// Start the Pod `b` describes on the claim `volume` allows, or prove the
+	/// one that already runs.
+	pub(crate) async fn ensure_pod(
+		&self,
+		b: &Value,
+		volume: &crate::task_pods::Volume,
+	) -> Reply<PodReceipt> {
+		if !self.admitted() {
+			return Err(fail("admission_unverified"));
+		}
+		let name = pod_name(b)?;
+		let resolved_source = self.image_source()?.to_owned();
+		let settings = manifest(&self.config, b, &resolved_source)?;
+		self.kube
+			.apply_policy(&serde_json::from_value(policy(&self.config)?).map_err(|_| bad())?)
+			.await
+			.map_err(|_| fail("admission_unverified"))?;
+		let claim = field(&settings["claim"]["metadata"], "name")?;
+		let image = field(b, "image")?;
+		let base = field(&settings["pod"]["spec"]["containers"][0], "image")?;
+		let existing = self
+			.kube
+			.get_claim(claim)
+			.await
+			.map_err(|_| unavailable())?;
+		volume.admit(existing.as_ref())?;
+		// The lease can end while the request waits or reads.
+		let placement = &b["placement"];
+		let warm = placement["task_id"].is_null();
+		let open = || {
+			if warm {
+				return Ok(());
+			}
+			self.open_lease().map(|_| ())
+		};
+		let mounted = if let Some(v) = existing {
+			v
+		} else {
+			open()?;
+			self.kube
+				.create_claim(
+					&serde_json::from_value(settings["claim"].clone()).map_err(|_| bad())?,
+				)
+				.await
+				.map_err(|_| fail("volume_unprovisionable"))?
+		};
+		// Other controllers may add labels of their own.
+		let held = json!(mounted.metadata.labels);
+		let wanted = settings["claim"]["metadata"]["labels"].as_object();
+		if !wanted.is_some_and(|wanted| wanted.iter().all(|(key, value)| held[key] == *value)) {
+			return Err(fail("unconfirmed_layer_volume"));
+		}
+		let mut pod = match self.pod(&name).await? {
+			Some(p) => p,
+			None => {
+				open()?;
+				self.kube
+					.create(&serde_json::from_value(settings["pod"].clone()).map_err(|_| bad())?)
+					.await
+					.map_err(|_| fail("startup_failed"))?
+			}
+		};
+		let uid = pod.metadata.uid.clone().ok_or_else(unavailable)?;
+		if pod.metadata.deletion_timestamp.is_some() {
+			return Err(fail("termination_unconfirmed"));
+		}
+		let path = self.space_file(&name);
+		let mut state = if path.try_exists().map_err(|_| unavailable())? {
+			read(&path).map_err(|_| unavailable())?
+		} else {
+			json!({})
+		};
+		if state["unconfirmed_stop"] == true {
+			return Err(fail("termination_unconfirmed"));
+		}
+		if !state["pod_uid"].is_null() && state["pod_uid"] != uid {
+			return Err(fail("stale_generation"));
+		}
+		let actual = pod
+			.spec
+			.as_ref()
+			.and_then(|s| s.containers.iter().find(|c| c.name == "execution"))
+			.and_then(|c| c.image.clone())
+			.ok_or_else(unavailable)?;
+		let update = actual != base;
+		if pod
+			.metadata
+			.annotations
+			.as_ref()
+			.and_then(|m| m.get("aidash.run/settings"))
+			!= settings["pod"]["metadata"]["annotations"]["aidash.run/settings"]
+				.as_str()
+				.map(String::from)
+				.as_ref()
+		{
+			return Err(fail("settings_mismatch"));
+		}
+		let slots = b["command_slots"].as_u64().unwrap_or(32);
+		let running = pod.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running");
+		if !warm && running && already_admitted(&state, &uid, mounted.metadata.uid.as_deref()) {
+			// The Pod keeps its admission while its guest is busy, but a receipt
+			// promises that it can take a command now.
+			self.helper(&name, &["ready"]).await?;
+			let image_changed =
+				self.helper(&name, &["image-status", image]).await?["image_changed"]
+					.as_bool()
+					.ok_or_else(|| fail("image_status_unavailable"))?;
+			let current = self
+				.pod(&name)
+				.await?
+				.ok_or_else(|| fail("stale_generation"))?;
+			live_incarnation(&current, &uid)?;
+			let recorded = state.clone();
+			if state["command_slots"] != slots {
+				self.allow_commands(&name, &uid, true, slots).await?;
+				state["command_slots"] = json!(slots);
+			}
+			state["base_digest"] = json!(actual.rsplit_once('@').map(|p| p.1));
+			state["update_detected"] = json!(update);
+			state["task_generation"] = b["placement"]["task_generation"].clone();
+			if state != recorded {
+				save(&path, &state).map_err(unwritten)?;
+			}
+			return pod_receipt(name, claim, &mounted, image_changed);
+		}
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+		state["pod_uid"] = json!(uid);
+		state["pod"] = json!(name);
+		state["claim"] = json!(claim);
+		state["claim_uid"] = json!(mounted.metadata.uid);
+		state["task_generation"] = b["placement"]["task_generation"].clone();
+		state["scratch_space_id"] = json!(allocation(b)?);
+		state["admitted"] = json!(false);
+		state
+			.as_object_mut()
+			.ok_or_else(unavailable)?
+			.remove("admitted_pod_uid");
+		save(&path, &state).map_err(unwritten)?;
+		let mut prepared = false;
+		loop {
+			if pod.metadata.uid.as_ref() != Some(&uid) {
+				return Err(fail("stale_generation"));
+			}
+			if pod.metadata.deletion_timestamp.is_some() {
+				return Err(fail("termination_unconfirmed"));
+			}
+			if let Some(s) = pod.status.as_ref() {
+				match s.phase.as_deref() {
+					Some("Running") => break,
+					Some("Failed" | "Succeeded") => return Err(fail("startup_failed")),
+					_ => {}
+				}
+				if !prepared
+					&& s.init_container_statuses.iter().flatten().any(|c| {
+						c.name == "helpers" && c.state.as_ref().is_some_and(|s| s.running.is_some())
+					}) {
+					let waiting = self
+						.kube
+						.exec(Exec {
+							pod: name.clone(),
+							container: "helpers".into(),
+							command: vec![BASE.into(), "prepare".into(), "guard-waiting".into()],
+							input: vec![],
+							cap: 256,
+							deadline: Duration::from_secs(5),
+						})
+						.await;
+					if matches!(waiting.outcome,Outcome::Remote(s) if s.status.as_deref()==Some("Success"))
+					{
+						// The Pod names its volume by name only, and the name can have
+						// passed to another volume before the Pod mounted it. `prepare`
+						// waits here before its first write, so nothing goes on until
+						// the mounted volume is confirmed.
+						self.confirm_mount(b, claim, mounted.metadata.uid.as_deref())
+							.await?;
+						state["guard"] = self.guarded(&pod, b, true).await?.1;
+						save(&path, &state).map_err(unwritten)?;
+						prepared = true
+					}
+				}
+			}
+			if tokio::time::Instant::now() >= deadline {
+				return Err(fail("startup_timeout"));
+			}
+			tokio::time::sleep(Duration::from_millis(250)).await;
+			pod = self.pod(&name).await?.ok_or_else(unavailable)?;
+		}
+		let (guard, proof) = self.guarded(&pod, b, false).await?;
+		state["guard"] = proof;
+		state["guard_terminated"] = json!(false);
+		save(&path, &state).map_err(unwritten)?;
+		// This Runner may not have seen the init container wait.
+		self.confirm_mount(b, claim, mounted.metadata.uid.as_deref())
+			.await?;
+		let helper: HelperManifest =
+			serde_json::from_value(self.helper(&name, &["manifest"]).await?)
+				.map_err(|_| fail("runner_protocol_mismatch"))?;
+		let compatible = helper.protocol_version.is_supported()
+			&& HELPER_OPERATIONS
+				.iter()
+				.all(|&s| helper.capabilities.contains(s));
+		if compatible {
+			let space = field(placement, "scratch_space_id")?;
+			let mut request = json!({"uid":uid,"space":space,"version":placement["base_manifest"],"source":resolved_source,"image":image});
+			for extra in ["patch", "inherited"] {
+				if let Some(d) = placement[extra]["digest"].as_str() {
+					request[format!("{extra}_version")] = json!(d)
+				}
+			}
+			let cfg = &self.config["node_guard"];
+			let guards = self
+				.kube
+				.namespace(field(cfg, "namespace")?)
+				.unwrap_or_else(|| self.kube.clone());
+			for op in ["pin", "image"] {
+				if op == "image" && resolved_source != "nodeCache" {
+					continue;
+				}
+				let result = guards
+					.exec(Exec {
+						pod: guard.clone(),
+						container: cfg["container"].as_str().unwrap_or("guard").into(),
+						command: vec![
+							"/opt/aidash/aidash-node-guard".into(),
+							"node-cache".into(),
+							op.into(),
+						],
+						input: request.to_string().into_bytes(),
+						cap: 8192,
+						deadline: Duration::from_secs(if op == "pin" { 45 } else { 1800 }),
+					})
+					.await;
+				if !matches!(result.outcome,Outcome::Remote(s) if s.status.as_deref()==Some("Success"))
+				{
+					return Err(fail("node_cache_full"));
+				}
+			}
+			for version in [
+				&placement["base_manifest"],
+				&placement["patch"]["digest"],
+				&placement["inherited"]["digest"],
+			]
+			.into_iter()
+			.filter_map(Value::as_str)
+			{
+				if version != hex::encode(Sha256::digest(b"{}")) {
+					request["version"] = json!(version);
+					self.materialize(&guard, space, request.clone()).await?;
+				}
+			}
+			if !warm {
+				self.helper(&name, &["claim-task", &placement.to_string()])
+					.await?;
+			}
+		}
+		let changed = if compatible && !warm {
+			let limit = state["guard"]["guest_processes"]
+				.as_u64()
+				.ok_or_else(unavailable)?;
+			let docker = b["docker_enabled"] == true;
+			let mode = if docker { "docker" } else { "normal" };
+			let root = "/scratch-system/image-root/rootfs";
+			let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+			while self.helper(&name, &["ready"]).await.is_err() {
+				if tokio::time::Instant::now() >= deadline {
+					return Err(fail("startup_timeout"));
+				}
+				tokio::time::sleep(Duration::from_millis(250)).await;
+			}
+			let report = self.helper(&name, &["probe", mode, root, "user"]).await?;
+			verify_guest(&report, docker, limit)?;
+			if !docker && limit > 64 {
+				verify_guest(
+					&self
+						.helper(&name, &["probe", mode, root, "user-fork"])
+						.await?,
+					false,
+					64,
+				)?;
+			}
+			state["guard"]["user_evidence"] = report;
+			self.helper(&name, &["image-status", image]).await?["image_changed"]
+				.as_bool()
+				.ok_or_else(|| fail("image_status_unavailable"))?
+		} else {
+			false
+		};
+		self.allow_commands(&name, &uid, compatible && !warm, slots)
+			.await?;
+		let digest = actual.rsplit_once('@').map(|p| p.1);
+		let observation = json!({"pod_uid":uid,"generation":placement["pod_generation"],"base_digest":digest,"compatible":compatible,"update_detected":update});
+		let metadata = json!({"scratch_space_id":allocation(b)?,"pod":name,"claim":claim,"claim_uid":mounted.metadata.uid,"last_command_at":now(),"docker_enabled":b["docker_enabled"],"command_slots":slots,"admitted":compatible&&!warm});
+		if compatible && !warm {
+			state["admitted_pod_uid"] = json!(uid)
+		}
+		let map = state.as_object_mut().ok_or_else(unavailable)?;
+		map.extend(metadata.as_object().unwrap().clone());
+		map.extend(observation.as_object().unwrap().clone());
+		save(&path, &state).map_err(unwritten)?;
+		pod_receipt(name, claim, &mounted, changed)
+	}
+	/// Tell the guest whether it may take commands, and how many at a time.
+	async fn allow_commands(&self, pod: &str, uid: &str, open: bool, slots: u64) -> Reply<()> {
+		let patch = json!({"metadata":{"uid":uid,"annotations":{
+			"aidash.run/command-admission": if open { "1" } else { "0" },
+			"aidash.run/command-slots": slots.to_string(),
+		}}});
+		let patched = self
+			.kube
+			.patch(pod, patch)
+			.await
+			.map_err(|_| unavailable())?;
+		live_incarnation(&patched, uid)
+	}
+	/// Stop the Pod unless its claim is still the bound volume `uid`. Once the
+	/// first container of a Pod runs, its mount keeps the volume from being
+	/// replaced.
+	async fn confirm_mount(&self, b: &Value, claim: &str, uid: Option<&str>) -> Reply<()> {
+		let volume = self
+			.kube
+			.get_claim(claim)
+			.await
+			.map_err(|_| unavailable())?;
+		if volume.is_some_and(|v| {
+			v.metadata.uid.as_deref() == uid
+				&& v.metadata.deletion_timestamp.is_none()
+				&& v.spec
+					.and_then(|s| s.volume_name)
+					.is_some_and(|name| !name.is_empty())
+				&& v.status.and_then(|s| s.phase).as_deref() == Some("Bound")
+		}) {
+			return Ok(());
+		}
+		self.stop_pod(b).await?;
+		Err(fail("layer_gone"))
+	}
+	/// Whether the claim `uid` was gone before `wait` ended. Kubernetes keeps a
+	/// claim until its volume is unmounted everywhere.
+	pub(crate) async fn claim_gone(&self, claim: &str, uid: &str, wait: Duration) -> bool {
+		let gone = async {
+			// A failed read says nothing about the deletion, so it is repeated.
+			while self.kube.get_claim(claim).await.map_or(true, |held| {
+				held.and_then(|held| held.metadata.uid).as_deref() == Some(uid)
+			}) {
+				tokio::time::sleep(Duration::from_millis(250)).await;
+			}
+		};
+		tokio::time::timeout(wait, gone).await.is_ok()
+	}
+	/// Stop the Pod of `b` with the node guard's proof, and settle its journal.
+	/// Its volume stays.
+	pub(crate) async fn stop_pod(&self, b: &Value) -> Reply<()> {
+		let name = pod_name(b)?;
+		let path = self.space_file(&name);
+		let mut state = if path.try_exists().map_err(|_| unavailable())? {
+			read(&path).map_err(|_| unavailable())?
+		} else {
+			json!({"scratch_space_id":allocation(b)?})
+		};
+		let uid = match self.pod(&name).await? {
+			Some(pod) => Some(pod.metadata.uid.ok_or_else(unavailable)?),
+			None => None,
+		};
+		if let Some(uid) = &uid {
+			if !b["pod_uid"].is_null() && b["pod_uid"] != *uid {
+				return Err(fail("stale_generation"));
+			}
+			if state["pod_uid"] != *uid {
+				if b["placement"].is_null() {
+					return Err(fail("stale_generation"));
+				}
+				// Kubernetes, not this journal, says which Pod a placement
+				// names (ADR 0217). No guard record proves anything about it.
+				let task = &b["placement"]["task_generation"];
+				state = json!({"scratch_space_id":allocation(b)?,"pod":name.as_str(),"pod_uid":uid,"task_generation":task});
+			}
+		}
+		if !state["guard"].is_null() && state["guard_terminated"] != true {
+			self.closing(&path, &mut state, b)?;
+			let mut proof = state["guard"].clone();
+			if proof["pod_uid"] != state["pod_uid"] {
+				return Err(fail("termination_unconfirmed"));
+			}
+			let guard = self.guard_name(field(&proof, "cluster_node")?).await?;
+			proof["action"] = json!("terminate");
+			if self.guard_call(&guard, &proof).await?["termination_confirmed"] != true {
+				return Err(fail("termination_unconfirmed"));
+			}
+			state["guard_terminated"] = json!(true);
+			save(&path, &state).map_err(unwritten)?;
+		}
+		if let Some(uid) = uid {
+			self.closing(&path, &mut state, b)?;
+			self.kube
+				.delete(&name, &uid, Duration::from_secs(60))
+				.await
+				.map_err(|_| fail("termination_unconfirmed"))?;
+		}
+		// Its generation never starts again. A Pod that already took over the name
+		// keeps its own commands.
+		let holder = json!(self.pod(&name).await?.and_then(|p| p.metadata.uid));
+		for mut r in self.records()? {
+			if r["pod"] == name && active(&r) && (holder.is_null() || r["pod_uid"] != holder) {
+				self.settle_lost(&mut r)?
+			}
+		}
+		state["unconfirmed_stop"] = json!(false);
+		state["stopped_at"] = json!(now());
+		if !b["placement"].is_null() {
+			let reason = b["reason"].as_str().unwrap_or("stopped");
+			save(&self.root.join("stopped.json"), &json!({"reason":reason})).map_err(unwritten)?;
+		}
+		save(&path, &state).map_err(unwritten)
+	}
+	/// Record that a stop began and why, so that `monitor_tasks` finishes it.
+	fn closing(&self, path: &std::path::Path, state: &mut Value, b: &Value) -> Reply<()> {
+		state["unconfirmed_stop"] = json!(true);
+		state["stop_reason"] = b["reason"].clone();
+		state["admitted"] = json!(false);
+		state
+			.as_object_mut()
+			.ok_or_else(unavailable)?
+			.remove("admitted_pod_uid");
+		save(path, state).map_err(unwritten)
+	}
+	/// Stop the Pod of a Space from before Task Pods and delete its volume.
+	pub(crate) async fn purge_legacy_space(&self, space: &str) -> Reply<()> {
+		let b = json!({"scratch_space_id":canonical(space)?});
+		let _guard = self.execution_lock.lock().await;
+		self.stop_pod(&b).await?;
+		let name = pod_name(&b)?;
+		let path = self.space_file(&name);
+		let state = read(&path).map_err(|_| unavailable())?;
+		let claim = state["claim"].as_str().unwrap_or(&name);
+		if let Some(volume) = self
+			.kube
+			.get_claim(claim)
+			.await
+			.map_err(|_| unavailable())?
+		{
+			let uid = volume.metadata.uid.ok_or_else(unavailable)?;
+			if state["claim_uid"] != uid {
+				return Err(fail("unconfirmed_layer_volume"));
+			}
+			self.kube
+				.delete_claim(claim, &uid)
+				.await
+				.map_err(|_| fail("purge_unconfirmed"))?;
+			if !self.claim_gone(claim, &uid, CLAIM_WAIT).await {
+				return Err(fail("purge_unconfirmed"));
+			}
+		}
+		std::fs::remove_file(path).map_err(|_| unavailable())
+	}
+	pub(crate) fn has_activity(&self, b: &Value) -> Reply<bool> {
+		let name = pod_name(b)?;
+		Ok(self
+			.records()?
+			.iter()
+			.any(|r| r["pod"] == name && active(r))
+			|| read(&self.space_file(&name))
+				.ok()
+				.and_then(|s| s["last_command_at"].as_f64())
+				.is_some_and(|t| t > now()))
+	}
+}
+/// What `pods/ensure` answers. The UID of the claim and its Thread wipes name
+/// the volume behind the Pod, so that a patch receipt is only looked for on the
+/// volume the patch was claimed on (#2188).
+fn pod_receipt(
+	pod: String,
+	claim: &str,
+	volume: &PersistentVolumeClaim,
+	image_changed: bool,
+) -> Reply<PodReceipt> {
+	Ok(PodReceipt {
+		protocol: "aidash-runner/3".into(),
+		pod,
+		claim: claim.into(),
+		reset: false,
+		image_changed,
+		claim_uid: volume.metadata.uid.clone(),
+		clears: thread_clears(volume)?,
+	})
+}
+fn policy(cfg: &Value) -> Reply<Value> {
+	let peer = |namespace: &str, selector: &str| -> Reply<Value> {
+		let ns = field(cfg, namespace)?;
+		let labels = cfg[selector]
+			.as_object()
+			.filter(|m| !m.is_empty() && m.values().all(Value::is_string))
+			.ok_or_else(bad)?;
+		Ok(
+			json!({"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":ns}},"podSelector":{"matchLabels":labels}}),
+		)
+	};
+	let mut ingress = vec![];
+	let mut egress = vec![];
+	if let Some(endpoint) = cfg["proxy_endpoint"].as_str() {
+		let host = endpoint
+			.strip_prefix("http://")
+			.ok_or_else(bad)?
+			.trim_end_matches('/');
+		let address = host.parse::<std::net::SocketAddr>().map_err(|_| bad())?;
+		if address.port() == 0
+			|| address.ip().is_loopback()
+			|| address.ip().is_multicast()
+			|| address.ip().is_unspecified()
+		{
+			return Err(bad());
+		}
+		egress.push(json!({"to":[peer("proxy_namespace","proxy_selector")?],"ports":[{"protocol":"TCP","port":address.port()}]}));
+	}
+	if cfg["preview_port"].is_u64() {
+		let mut ports = vec![];
+		for k in ["preview_port", "handover_port"] {
+			if let Some(port) = cfg[k].as_u64() {
+				if !(1..=65535).contains(&port) {
+					return Err(bad());
+				}
+				let entry = json!({"protocol":"TCP","port":port});
+				if !ports.contains(&entry) {
+					ports.push(entry)
+				}
+			}
+		}
+		ingress.push(json!({"from":[peer("preview_namespace","preview_selector")?],"ports":ports}));
+	}
+	Ok(
+		json!({"metadata":{"name":"aidash-v2-egress"},"spec":{"podSelector":{"matchLabels":{"aidash-sandbox":"true","aidash-v2":"true"}},"policyTypes":["Ingress","Egress"],"ingress":ingress,"egress":egress}}),
+	)
+}
+fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
+	let name = pod_name(b)?;
+	let image = field(b, "image")?;
+	let base = cfg["pod_image"]
+		.as_str()
+		.or_else(|| cfg["helper_image"].as_str())
+		.ok_or_else(unavailable)?;
+	for i in [base, image] {
+		if !i.rsplit_once("@sha256:").is_some_and(|(repo, d)| {
+			!repo.is_empty()
+				&& d.len() == 64
+				&& d.bytes()
+					.all(|v| v.is_ascii_hexdigit() && !v.is_ascii_uppercase())
+		}) {
+			return Err(bad());
+		}
+	}
+	let placement = &b["placement"];
+	let layer = canonical(field(placement, "layer_id")?)?;
+	let space = canonical(field(placement, "scratch_space_id")?)?;
+	let pod_id = canonical(field(placement, "pod_id")?)?;
+	let pod_gen = placement["pod_generation"]
+		.as_u64()
+		.filter(|&n| n > 0)
+		.ok_or_else(bad)?;
+	// A claim outlives Pods, so it carries no generation (ADR 0217).
+	let claim_labels = json!({
+		"aidash.run/task-layer": layer,
+		"aidash.run/scratch-space": space,
+	});
+	let mut labels = claim_labels.clone();
+	labels["aidash.run/pod"] = json!(pod_id);
+	labels["aidash.run/pod-generation"] = json!(pod_gen.to_string());
+	if let Some(task_gen) = placement["task_generation"].as_u64().filter(|&n| n > 0) {
+		labels["aidash.run/task-generation"] = json!(task_gen.to_string());
+	}
+	let claim_name = format!("task-layer-{layer}");
+	let memory = b["memory_bytes"].as_u64().ok_or_else(bad)?;
+	let storage = b["capacity_bytes"].as_u64().ok_or_else(bad)?;
+	let cpu = b["cpu_millis"]
+		.as_u64()
+		.or_else(|| b["cpu"].as_u64()?.checked_mul(1000))
+		.ok_or_else(bad)?;
+	let slots = b["command_slots"].as_u64().unwrap_or(32);
+	if cpu == 0
+		|| cpu > cfg["max_cpu"].as_u64().unwrap_or(256).saturating_mul(1000)
+		|| memory == 0
+		|| memory > cfg["max_memory_bytes"].as_u64().unwrap_or(1 << 40)
+		|| storage == 0
+		|| cfg["max_capacity_bytes"]
+			.as_u64()
+			.is_some_and(|max| max > 0 && storage > max)
+		|| slots == 0
+		|| slots > cfg["max_command_slots"].as_u64().unwrap_or(32)
+		|| b["shared_pod"] == true
+	{
+		return Err(bad());
+	}
+	let mut claim = json!({"metadata":{"name":claim_name,"labels":claim_labels},"spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":storage.to_string()}}}});
+	if let Some(class) = cfg["storage_class"].as_str() {
+		claim["spec"]["storageClassName"] = json!(class)
+	}
+	let docker = b["docker_enabled"].as_bool().ok_or_else(bad)?;
+	let mut caps = vec![
+		"SYS_ADMIN",
+		"SYS_CHROOT",
+		"SETPCAP",
+		"CHOWN",
+		"DAC_OVERRIDE",
+		"FOWNER",
+		"FSETID",
+		"SETGID",
+		"SETUID",
+		"MKNOD",
+		"SETFCAP",
+		"KILL",
+	];
+	let mut selector = cfg.get("node_selector").cloned().unwrap_or(json!({}));
+	let runtime = if docker {
+		if cfg["allow_docker"] != true || cfg["docker_runtime_class"] == cfg["runtime_class"] {
+			return Err(fail("admission_unverified"));
+		}
+		caps.extend(["NET_ADMIN", "NET_RAW"]);
+		selector["aidash.run/tenant"] = json!(format!(
+			"tenant-{}",
+			&hex::encode(Sha256::digest(field(b, "tenant_id")?))[..48]
+		));
+		field(cfg, "docker_runtime_class")?
+	} else {
+		field(cfg, "runtime_class")?
+	};
+	let reservation = crate::task_pods::reservation(b)?;
+	let capacity = json!({"cpu":format!("{cpu}m"),"memory":memory.to_string()});
+	let requests = json!({"cpu":format!("{}m",reservation["start_cpu_millis"]),"memory":reservation["start_memory_bytes"].to_string()});
+	let mut env = vec![
+		json!({"name":"AIDASH_POD_UID","valueFrom":{"fieldRef":{"fieldPath":"metadata.uid"}}}),
+		json!({"name":"AIDASH_DOCKER_ENABLED","value":docker.to_string()}),
+		json!({"name":"AIDASH_IMAGE_ID","value":image}),
+	];
+	let mut volumes =
+		vec![json!({"name":"scratch","persistentVolumeClaim":{"claimName":claim_name}})];
+	let mut mounts = vec![json!({"name":"scratch","mountPath":"/scratch-system"})];
+	for (key, dir, limit) in [
+		("helpers", "/.aidash-helpers", 67108864),
+		("operations", "/scratch-system/operations", 67108864),
+		("tmp", "/tmp", memory.min(1 << 30)),
+		("shm", "/dev/shm", 536870912),
+		("image-env", "/run/aidash-image", 262144),
+		("docker", "/docker-storage", memory),
+	] {
+		if key == "docker" && !docker {
+			continue;
+		}
+		volumes
+			.push(json!({"name":key,"emptyDir":{"medium":"Memory","sizeLimit":limit.to_string()}}));
+		mounts.push(
+			json!({"name":key,"mountPath":dir,"readOnly":matches!(key,"helpers"|"image-env")}),
+		);
+	}
+	{
+		let root = cfg["node_cache"]
+			.as_str()
+			.unwrap_or("/var/lib/aidash-node-cache");
+		env.push(json!({"name":"AIDASH_IMAGE_SOURCE","value":resolved_source}));
+		let identity = json!({"pod_id":pod_id,"pod_generation":pod_gen,"layer_id":layer,"scratch_space_id":space});
+		env.push(json!({"name":"AIDASH_POD_PLACEMENT","value":identity.to_string()}));
+		for (key, folder, dir, ro) in [
+			("package-cache", "packages", "/task-packages", false),
+			("space-base", "spaces", "/space-base", true),
+		] {
+			volumes.push(json!({"name":key,"hostPath":{"path":format!("{root}/{folder}/{space}"),"type":"DirectoryOrCreate"}}));
+			mounts.push(json!({"name":key,"mountPath":dir,"readOnly":ro}));
+		}
+		if resolved_source == "nodeCache" {
+			let digest = image.rsplit_once("@sha256:").ok_or_else(bad)?.1;
+			volumes.push(json!({"name":"task-image","hostPath":{"path":format!("{root}/images/{digest}"),"type":"DirectoryOrCreate"}}));
+		} else {
+			volumes.push(
+				json!({"name":"task-image","image":{"reference":image,"pullPolicy":"IfNotPresent"}}),
+			);
+		}
+		mounts.push(json!({"name":"task-image","mountPath":"/task-image","readOnly":true}));
+	}
+	let security = json!({"runAsUser":0,"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"seccompProfile":{"type":"RuntimeDefault"}});
+	let mut sec = security.clone();
+	sec["capabilities"]["add"] = json!(caps);
+	sec["readOnlyRootFilesystem"] = json!(true);
+	let helpers = json!({"name":"helpers","image":base,"command":[BASE,"prepare"],"securityContext":security,"volumeMounts":[{"name":"helpers","mountPath":"/helpers"},{"name":"scratch","mountPath":"/scratch-system"}]});
+	let init = json!({"name":"image-root","image":image,"command":[HELPER,"image-environment"],"securityContext":security,"volumeMounts":[{"name":"helpers","mountPath":"/.aidash-helpers","readOnly":true},{"name":"image-env","mountPath":"/run/aidash-image"}]});
+	let execution = json!({"name":"execution","image":base,"command":[BASE,"bootstrap"],"readinessProbe":{"exec":{"command":[BASE,"ready"]},"periodSeconds":2,"timeoutSeconds":5},"securityContext":sec,"env":env,"volumeMounts":mounts});
+	labels["aidash-v2"] = json!("true");
+	labels["aidash-sandbox"] = json!("true");
+	let hash = request_identity(
+		&json!({"image":image,"docker":docker,"memory":memory,"cpu":cpu,"tenant":b["tenant_id"],"claim":claim_name}),
+	);
+	let metadata = json!({"name":name,"labels":labels,"annotations":{"aidash.run/settings":hash,"aidash.run/task-reservation":reservation.to_string(),"aidash.run/epoch":(now() as u64).to_string(),"aidash.run/task-placement":placement.to_string()}});
+	let spec = json!({"runtimeClassName":runtime,"nodeSelector":selector,"tolerations":cfg["tolerations"],"restartPolicy":"Never","automountServiceAccountToken":false,"enableServiceLinks":false,"hostNetwork":false,"hostPID":false,"hostIPC":false,"volumes":volumes,"containers":[execution],"initContainers":[helpers,init],"resources":{"requests":requests,"limits":capacity}});
+	Ok(json!({"claim":claim,"pod":{"metadata":metadata,"spec":spec}}))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	#[test]
+	fn result_requires_authentication_and_matching_operation_and_run() {
+		let key = "secret";
+		let record =
+			json!({"operation_id":"a","run_id":"b","status":"running","result_proof_key":key});
+		let receipt = |version: Value| {
+			let mut result =
+				json!({"operation_id":"a","run_id":"b","status":"completed","exit_code":0});
+			if !version.is_null() {
+				result["protocol_version"] = version;
+			}
+			result["auth"] = json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
+			result
+		};
+		let ended = |result: &Value| matches!(proof(&record, result.clone()), Proof::Ended(r) if r == *result);
+		// An authentic receipt still needs a version this Runner understands.
+		for version in [Value::Null, json!("1.0.0"), json!("3.0.0")] {
+			assert!(!ended(&receipt(version)));
+		}
+		let mut result = receipt(json!("2.9.0"));
+		assert!(ended(&result));
+		result["exit_code"] = json!(1);
+		assert!(!ended(&result));
+		let sign = |result: &mut Value, key: &str| {
+			result["auth"] = json!(aidash_runner_proof::sign_receipt(result, key.as_bytes()));
+		};
+		result["run_id"] = json!("another");
+		sign(&mut result, key);
+		assert!(!ended(&result));
+		// A supervisor that gave up says so in a receipt of its own.
+		result["run_id"] = json!("b");
+		result["status"] = json!("termination_unconfirmed");
+		for (signer, want) in [(key, Proof::Unconfirmed), ("forged", Proof::Missing)] {
+			sign(&mut result, signer);
+			assert_eq!(proof(&record, result.clone()), want);
+		}
+		let admitted =
+			json!({"admitted":true,"admitted_pod_uid":"p","pod_uid":"p","claim_uid":"v"});
+		assert!(already_admitted(&admitted, "p", Some("v")));
+		for (key, value) in [
+			("admitted", json!(false)),
+			("admitted_pod_uid", json!("q")),
+			("pod_uid", json!("q")),
+			("claim_uid", json!("w")),
+			("guard_terminated", json!(true)),
+			("unconfirmed_stop", json!(true)),
+		] {
+			let mut changed = admitted.clone();
+			changed[key] = value;
+			assert!(!already_admitted(&changed, "p", Some("v")), "{key}");
+		}
+		let reply = reply("space", &record).unwrap();
+		assert_eq!(reply.scratch_space_id.as_deref(), Some("space"));
+		assert!(json!(reply).get("result_proof_key").is_none());
+	}
+}

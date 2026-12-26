@@ -1,4 +1,4 @@
-"""Drive fixed-task Runs and memory scenarios through the authorized HTTP API (#122).
+"""Drive fixed-task Runs through the authorized HTTP API (#122).
 
 Both tiers use this driver. The deterministic tier points it at a disposable
 local Node whose models are the scripted fixture provider; the live tier points
@@ -226,6 +226,10 @@ def agent_config(corpus, task, model_ref, tool_refs, fields, *, keyless=False):
         if task.get("context_policy"):
             config["context_policy"] = copy.deepcopy(task["context_policy"])
     config.update(json.loads(json.dumps(fields)))
+    # Frozen corpora name the arm "explicit". Registration takes only its
+    # omission, which means the same on a cache_mode=explicit model (ADR 0115).
+    if config.get("prompt_cache") == "explicit":
+        del config["prompt_cache"]
     config.setdefault("projection_version", "native")
     config.setdefault("harness_contract", "structured@4")
     return config
@@ -256,10 +260,11 @@ def agent_id(prefix, planned):
 
 def loaded_identity(call_name, result):
     """The Registry id a successful `capability_load` loaded (crates/aidash-domain/src/exposure.rs), else None."""
-    if call_name != "capability_load" or not isinstance(result, dict) or result.get("error") is not None or \
-            result.get("status") not in ("loaded", "already_loaded"):
+    data = tool_call_approvals.outcome(result)[0]
+    if call_name != "capability_load" or not isinstance(data, dict) or \
+            data.get("status") not in ("loaded", "already_loaded"):
         return None
-    identity = result.get("identity")
+    identity = data.get("identity")
     registry = identity.get("registry") if isinstance(identity, dict) else None
     return registry.get("id") if isinstance(registry, dict) and isinstance(registry.get("id"), str) else None
 
@@ -274,13 +279,11 @@ def tool_calls_from(context):
         if event.get("kind") != "tool":
             continue
         result = event.get("result")
-        error = result.get("error") if isinstance(result, dict) and isinstance(result.get("error"), str) else None
+        _, error, refusal = tool_call_approvals.outcome(result)
         # Rejected before dispatch: the tool never ran. Any other error may follow a partial effect.
         calls.append({"id": event["call"].get("id"), "model_turn": turns.get(event["call"].get("id")),
                       "name": event["call"]["name"], "arguments": event["call"].get("arguments"), "error": error,
-                      "dispatch_rejected": bool(error) and (error in tool_call_approvals.REFUSALS or error.startswith(
-                          "unavailable tool ") or (error.startswith("capability ") and error.endswith(
-                              ("use capability_load", "call it after the next model request")))),
+                      "dispatch_rejected": refusal in tool_call_approvals.UNOFFERED + tool_call_approvals.UNAPPROVED,
                       "loaded": loaded_identity(event["call"]["name"], result)})
     return calls
 
@@ -709,98 +712,6 @@ def register_variants(experiment, corpus, planned_runs, model_refs, fixture_url,
                 planned.pop("agent_ref", None)
         variants = [variant for variant in variants if variant["comparison"] not in errors]
     return variants, errors
-
-
-# ------------------------------------------------------------- memory
-
-
-def memory_policy(roles, variant):
-    zero = {"input_per_million": 0, "output_per_million": 0}
-    policy = {"engine": "hindsight_rust", "policy": {
-        "extraction": roles["model"], "derivation": roles["model"], "reflection": roles["model"],
-        "embedding": roles["embedding"], "reranker": roles["reranker"], "tokenizer": roles["tokenizer"],
-        "prices": {name: zero for name in ("extraction", "derivation", "reflection", "embedding", "reranker")},
-        "retention": {"unit_max_age_days": None, "candidate_days": 7, "history_days": 30, "history_versions": 16,
-                      "model_result_days": 7, "backup_days": 7, "purge_after_seconds": 60, "purge_batch": 32,
-                      "max_unit_records": 128, "max_model_operations": 1024},
-        "bounds": {"max_unit_bytes": 8192, "max_input_bytes": 8192, "max_units": 16, "max_candidates": 8,
-                   "max_entities": 8, "max_evidence": 8, "max_links": 8, "max_graph_hops": 3,
-                   "max_graph_visits": 32, "max_results": 4, "max_context_tokens": 8192, "max_model_calls": 4,
-                   "max_retries": 2, "max_call_seconds": 30},
-        "semantic_link_min_similarity_millionths": 700000, "learn_from_runs": False, "maintain_observations": False,
-        "refresh_mental_models": False}}
-    if variant.get("decay"):
-        policy["policy"]["decay"] = dict(variant["decay"], dormancy=None)
-    return policy
-
-
-def unit_content(text):
-    return {"text": text, "kind": "world", "learning": "fact", "verification": "unverified", "occurred": None,
-            "entities": [], "evidence": [], "links": [], "mental_model": None}
-
-
-def run_memory_scenario(api, token, thread, provider, bank, scenario):
-    """Apply a scenario's ordered actions to one isolated bank; return checks."""
-    units = {source["id"]: str(uuid.uuid4()) for source in scenario.get("sources", [])}
-    texts = {source["id"]: expand(source["text"]) for source in scenario.get("sources", [])}
-    sent = {}
-    checks = []
-    path = f"/api/threads/{thread}/memory/units/mutate"
-    for index, action in enumerate(scenario["actions"]):
-        op = action["op"]
-        name = action.get("label") or f"{index}:{op}"
-        if op == "query":
-            listed = api.post(f"/api/threads/{thread}/memory/units/query", {"provider": provider, "bank": bank},
-                              token)["units"]
-            visible = {}
-            for unit in listed:
-                symbol = next((key for key, value in units.items() if value == unit["id"]), unit["id"])
-                visible[symbol] = unit["content"]["text"]
-            expected = {key: expand(value) for key, value in action["visible"].items()}
-            checks.append({"action": name, "check": "visible-set", "passed": visible == expected,
-                           "observed": sorted(visible), "expected": sorted(expected)})
-            continue
-        if op == "replay":
-            body, original_status, original = sent[action["of"]]
-        else:
-            source = action["source"]
-            text = action.get("text")
-            if text and text.startswith("@clip:"):
-                _, size, symbol = text.split(":", 2)
-                text = texts[symbol][: int(size)]
-            elif text:
-                text = expand(text)
-            if op == "add":
-                change = {"operation": "add", "id": units[source], "content": unit_content(texts[source])}
-            elif op == "correct":
-                change = {"operation": "correct", "id": units[source], "expected_revision": action["observed_revision"],
-                          "content": unit_content(text)}
-            elif op == "delete":
-                change = {"operation": "delete", "id": units[source], "expected_revision": action["observed_revision"]}
-            else:
-                raise ValueError(f"unknown memory action {op}")
-            body = {"operation_id": str(uuid.uuid4()), "provider": provider, "bank": bank, "changes": [change]}
-            original_status = original = None
-        status, value = api.call("POST", path, body, token, api.request_timeout)
-        api.log.append({"method": "POST", "path": path, "status": status, "round_trip_ms": None})
-        if op != "replay":
-            sent[name] = (body, status, value)
-        expect = action["expect"]
-        if expect == "ok":
-            passed = status == 200
-            if passed and "revision" in action:
-                revisions = [item.get("revision") for item in value] if isinstance(value, list) else []
-                passed = revisions == [action["revision"]]
-        elif expect == "rejected":
-            passed = 400 <= status < 500
-        elif expect == "identical":
-            passed = status == 200 and original_status == 200 and value == original
-        elif expect == "no-effect":
-            passed = (status == 200 and value == original) or 400 <= status < 500
-        else:
-            raise ValueError(f"unknown memory expectation {expect}")
-        checks.append({"action": name, "check": expect, "passed": passed, "status": status})
-    return checks, canonical_sha256({"sources": scenario.get("sources", []), "actions": scenario["actions"]})
 
 
 # ------------------------------------------------------------ live tier

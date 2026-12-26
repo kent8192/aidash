@@ -1,15 +1,17 @@
 //! Durable pending evidence precedes network I/O, followed by fresh authority held through dispatch.
 use crate::{
-	Error, Result,
+	Error, OutsideTx, Result,
 	ports::registry::workbench::{
 		profile::ProfileConfiguration,
 		sandbox::dispatch::{
 			PreparedRealRequest, RealDispatchRepository, RealDispatchScope, RealToolTransport,
+			with_real,
 		},
 	},
 	tenant_secrets::{SecretCall, endpoint_destination},
 };
 use aidash_capability::tenant_secret::{Attach, SecretSubject};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	provider::ToolCall,
 	registry::workbench::{
@@ -72,7 +74,7 @@ async fn prepare(
 				&& binding.alias.as_deref() == Some(&call.name)
 				&& binding.excluded_reason.is_none()
 		})
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
 	let tool = scope.effective(&rule.tool).await?;
 	if aidash_domain::registry::rules::digest(&serde_json::to_value(&tool)?) != binding.digest {
 		return Err(Error::Conflict(
@@ -127,26 +129,35 @@ async fn prepare(
 }
 async fn record_pre_dispatch_denial(
 	repository: &dyn RealDispatchRepository,
+	outside: &mut OutsideTx,
 	session_id: Uuid,
 	call: &ToolCall,
 	error: &Error,
 ) -> Result<()> {
-	let mut scope = repository.begin_real().await?;
-	let session = scope.session(session_id, true).await?;
-	let mut recorded = session.tool_calls.unwrap_or_else(|| json!([]));
-	if let Some(pending) = recorded
-		.as_array_mut()
-		.and_then(|calls| calls.last_mut())
-		.filter(|pending| pending["id"] == call.id && pending["outcome"] == "outcome_unknown")
-	{
-		pending["outcome"] = json!("denied");
-		pending["error"] = json!(error.to_string());
-		scope.write_calls(session_id, recorded, false).await?;
-	}
-	scope.commit().await
+	let call_id = call.id.clone();
+	let error_text = error.to_string();
+	with_real(repository, outside, |scope, _within| {
+		Box::pin(async move {
+			let session = scope.session(session_id, true).await?;
+			let mut recorded = session.tool_calls.unwrap_or_else(|| json!([]));
+			if let Some(pending) = recorded
+				.as_array_mut()
+				.and_then(|calls| calls.last_mut())
+				.filter(|pending| {
+					pending["id"] == call_id && pending["outcome"] == "outcome_unknown"
+				}) {
+				pending["outcome"] = json!("denied");
+				pending["error"] = json!(error_text);
+				scope.write_calls(session_id, recorded, false).await?;
+			}
+			Ok(())
+		})
+	})
+	.await
 }
 pub async fn invoke(
 	dispatch: &Dispatch<'_>,
+	outside: &mut OutsideTx,
 	session_id: Uuid,
 	pin: &ProfilePin,
 	rule: &RealToolRule,
@@ -165,46 +176,62 @@ pub async fn invoke(
 			.iter()
 			.any(|allowed| allowed == resource)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 	}
-	let mut scope = repository.begin_real().await?;
-	let (session, _, prepared_call) =
-		prepare(scope.as_mut(), dispatch, session_id, pin, rule, call, false).await?;
-	let pending = json!({"id":call.id,"name":call.name,"arguments":prepared_call.arguments,"outcome":"outcome_unknown","endpoint":rule.endpoint});
-	let mut calls = session.tool_calls.unwrap_or_else(|| json!([]));
-	calls
-		.as_array_mut()
-		.ok_or_else(|| Error::Invalid("invalid test call log".into()))?
-		.push(pending);
-	scope.write_calls(session_id, calls, true).await?;
-	scope.commit().await?;
-	let mut scope = repository.begin_real().await?;
-	let (_, request, prepared_call) =
-		match prepare(scope.as_mut(), dispatch, session_id, pin, rule, call, true).await {
-			Ok(prepared) => prepared,
-			Err(error) => {
-				scope.rollback().await?;
-				record_pre_dispatch_denial(repository, session_id, call, &error).await?;
-				return Err(error);
+	with_real(repository, outside, |scope, _within| {
+		Box::pin(async move {
+			let (session, _, prepared_call) =
+				prepare(scope, dispatch, session_id, pin, rule, call, false).await?;
+			let pending = json!({"id":call.id,"name":call.name,"arguments":prepared_call.arguments,"outcome":"outcome_unknown","endpoint":rule.endpoint});
+			let mut calls = session.tool_calls.unwrap_or_else(|| json!([]));
+			calls
+				.as_array_mut()
+				.ok_or_else(|| Error::Invalid("invalid test call log".into()))?
+				.push(pending);
+			scope.write_calls(session_id, calls, true).await
+		})
+	})
+	.await?;
+	let pre_dispatch_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let pre_dispatch_flag = std::sync::Arc::clone(&pre_dispatch_failed);
+	let dispatched = with_real(repository, outside, |scope, _within| {
+		Box::pin(async move {
+			let (_, request, prepared_call) =
+				match prepare(scope, dispatch, session_id, pin, rule, call, true).await {
+					Ok(prepared) => prepared,
+					Err(error) => {
+						pre_dispatch_flag.store(true, std::sync::atomic::Ordering::Release);
+						return Err(error);
+					}
+				};
+			let (result, outcome) = request.send().await?;
+			let mut recorded = scope
+				.session(session_id, false)
+				.await?
+				.tool_calls
+				.ok_or_else(|| Error::Conflict("pending test Tool call was lost".into()))?;
+			let last = recorded
+				.as_array_mut()
+				.and_then(|calls| calls.last_mut())
+				.ok_or_else(|| Error::Conflict("pending test Tool call was lost".into()))?;
+			if last["id"] != call.id || last["outcome"] != "outcome_unknown" {
+				return Err(Error::Conflict("pending test Tool call changed".into()));
 			}
-		};
-	let (result, outcome) = request.send().await?;
-	let mut recorded = scope
-		.session(session_id, false)
-		.await?
-		.tool_calls
-		.ok_or_else(|| Error::Conflict("pending test Tool call was lost".into()))?;
-	let last = recorded
-		.as_array_mut()
-		.and_then(|calls| calls.last_mut())
-		.ok_or_else(|| Error::Conflict("pending test Tool call was lost".into()))?;
-	if last["id"] != call.id || last["outcome"] != "outcome_unknown" {
-		return Err(Error::Conflict("pending test Tool call changed".into()));
+			*last = json!({"id":call.id,"name":call.name,"arguments":prepared_call.arguments,"outcome":outcome,"result":result,"endpoint":rule.endpoint});
+			scope.write_calls(session_id, recorded, false).await?;
+			Ok((result, outcome))
+		})
+	})
+	.await;
+	match dispatched {
+		Ok(value) => Ok(value),
+		Err(error) => {
+			if pre_dispatch_failed.load(std::sync::atomic::Ordering::Acquire) {
+				record_pre_dispatch_denial(repository, outside, session_id, call, &error).await?;
+			}
+			Err(error)
+		}
 	}
-	*last = json!({"id":call.id,"name":call.name,"arguments":prepared_call.arguments,"outcome":outcome,"result":result,"endpoint":rule.endpoint});
-	scope.write_calls(session_id, recorded, false).await?;
-	scope.commit().await?;
-	Ok((result, outcome))
 }
 #[cfg(test)]
 mod tests;

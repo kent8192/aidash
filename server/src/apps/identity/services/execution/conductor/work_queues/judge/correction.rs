@@ -153,20 +153,16 @@ fn prepare_route_inner(
 				prog.files.remove(&target);
 
 				let req_id = fresh_request_id(prog);
-				let delivered_text = format!("[request_id: {req_id}]\n{feedback}");
+
 				if !prog.work.unfinished(&asker) {
 					let _ = prog
 						.work
 						.handoff_to_with(doc, &asker, None, None, rounds.clone(), "");
 				}
-				match prog.work.correction_request(
-					doc,
-					&asker,
-					&thread,
-					&target,
-					&delivered_text,
-					&req_id,
-				) {
+				match prog
+					.work
+					.correction_request(doc, &asker, &thread, &target, feedback, &req_id)
+				{
 					Ok(notices) => {
 						let asker_task = participants.get(&asker).map(|p| p.task)?;
 						prog.correction_links.insert(req_id.clone(), prior);
@@ -178,6 +174,7 @@ fn prepare_route_inner(
 							thread: thread.clone(),
 							kind: request_kind(doc, &asker, &target),
 							child_task_id: None,
+							files: None,
 						});
 						super::super::push_progress_event(
 							prog,
@@ -326,6 +323,7 @@ fn queue_notices(exec: &mut super::super::ItemExecutionProgress, notices: Vec<No
 			exec.pending_notices.push(PendingItemNotice {
 				recipient: notice.recipient,
 				messages: notice.messages,
+				pieces: notice.pieces,
 			});
 			queued_any = true;
 		}
@@ -335,6 +333,7 @@ fn queue_notices(exec: &mut super::super::ItemExecutionProgress, notices: Vec<No
 
 #[cfg(test)]
 mod tests {
+	use super::super::super::fixtures;
 	use super::*;
 	use aidash_domain::{
 		media::PageImageSelection,
@@ -484,6 +483,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: None,
 				role_prompt: None,
+				external_agent: None,
 			},
 		);
 	}
@@ -494,13 +494,12 @@ mod tests {
 			origin: source,
 			image: PageImageSelection {
 				visual: None,
-				source_path: "doc.pdf".into(),
+				origin: aidash_domain::media::PageImageOrigin::Reference {
+					path: "doc.pdf".into(),
+				},
 				source_digest: "sha256:source".into(),
 				page: 1,
 				page_image: "sha256:page1".into(),
-				drive_entry: None,
-				thread_attachment: None,
-				reference_document: None,
 			},
 			text: text.to_owned(),
 		}
@@ -509,8 +508,8 @@ mod tests {
 	#[test]
 	fn closed_ask_correction_issues_new_linked_request_and_preserves_unaffected_work() {
 		let doc = ocr_ask_doc();
-		let mut exec = ItemExecution::new("page-1", 1, BTreeSet::from(["reader".to_owned()]));
-		exec.document = Some(doc.clone());
+		let mut exec = ItemExecution::new("page-1", BTreeSet::from(["reader".to_owned()]));
+		fixtures::start(&mut exec, fixtures::pin(&doc));
 		add_participant(&mut exec, "reader", ItemParticipantStatus::Returned);
 		add_participant(&mut exec, "reviewer", ItemParticipantStatus::Returned);
 
@@ -650,7 +649,7 @@ mod tests {
 			exec.pending_notices[0].recipient.as_deref(),
 			Some("reviewer")
 		);
-		let notice_text = &exec.pending_notices[0].messages[0];
+		let notice_text = exec.pending_notices[0].messages[0].render();
 		assert!(notice_text.contains(&open.request_id));
 		assert!(notice_text.contains(feedback));
 		assert!(!notice_text.contains("req-closed"));
@@ -690,7 +689,12 @@ mod tests {
 			.unwrap();
 		assert_eq!(wake_reader.len(), 1);
 		assert_eq!(wake_reader[0].recipient.as_deref(), Some("reader"));
-		assert_eq!(wake_reader[0].messages, vec!["Corrected review".to_owned()]);
+		assert_eq!(
+			wake_reader[0].messages,
+			vec![aidash_domain::agent_result::NoticeText::agent(
+				"Corrected review"
+			)]
+		);
 		let final_pass = exec
 			.work
 			.pass(&doc, "reader", "Updated reader draft", None, 4)
@@ -709,10 +713,9 @@ mod tests {
 		let doc = multi_doc();
 		let mut exec = ItemExecution::new(
 			"page-2",
-			1,
 			BTreeSet::from(["reader".to_owned(), "helper".to_owned()]),
 		);
-		exec.document = Some(doc.clone());
+		fixtures::start(&mut exec, fixtures::pin(&doc));
 		for seat in ["reader", "reviewer", "specialist", "helper"] {
 			add_participant(&mut exec, seat, ItemParticipantStatus::Returned);
 		}
@@ -850,7 +853,10 @@ mod tests {
 		let wake_collector = probe.absorb(&doc, outside);
 		assert_eq!(wake_collector.len(), 1);
 		assert_eq!(wake_collector[0].recipient.as_deref(), Some("collector"));
-		assert_eq!(wake_collector[0].messages, vec!["New reader".to_owned()]);
+		assert_eq!(
+			wake_collector[0].messages,
+			vec![aidash_domain::agent_result::NoticeText::agent("New reader")]
+		);
 	}
 
 	#[test]
@@ -858,7 +864,6 @@ mod tests {
 		let doc = multi_doc();
 		let mut exec = ItemExecution::new(
 			"page-5",
-			1,
 			BTreeSet::from(["reader".to_owned(), "helper".to_owned()]),
 		);
 		for seat in ["reader", "reviewer", "helper"] {
@@ -896,7 +901,7 @@ mod tests {
 	#[test]
 	fn empty_targets_falls_back_to_last_exit_or_entry_and_rejects_unknown_seats() {
 		let doc = ocr_ask_doc();
-		let mut exec = ItemExecution::new("page-3", 1, BTreeSet::from(["reader".to_owned()]));
+		let mut exec = ItemExecution::new("page-3", BTreeSet::from(["reader".to_owned()]));
 		exec.record_output("reader", "Old draft".into());
 		exec.record_output("reviewer", "Preserved review".into());
 		exec.phase = ItemPhase::ReadyToJudge;
@@ -913,7 +918,7 @@ mod tests {
 		);
 
 		// Unknown target returns false without leaving exec in Running.
-		let mut missing = ItemExecution::new("page-4", 1, BTreeSet::new());
+		let mut missing = ItemExecution::new("page-4", BTreeSet::new());
 		missing.phase = ItemPhase::ReadyToJudge;
 		assert!(!route(
 			&mut missing,

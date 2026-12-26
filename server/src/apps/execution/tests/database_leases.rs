@@ -9,6 +9,7 @@ use aidash_server::{
 };
 use chrono::{Duration, Utc};
 use reinhardt::db::orm::Model;
+use reinhardt::query::ExprTrait as _;
 use rstest::rstest;
 use serde_json::json;
 use uuid::Uuid;
@@ -59,23 +60,31 @@ async fn concurrent_workers_skip_locked_rows_and_recover_expired_leases(
 		if index == 1 {
 			record.lease_owner = Some(Uuid::new_v4());
 		}
-		records.push(
-			Run::objects()
-				.create_with_conn(&mut db, &record)
-				.await
-				.unwrap(),
-		);
+		records.push(crate::run_fixtures::insert_run(&store.pool, &record).await);
 		if let Some(owner) = record.lease_owner {
 			expired_lease(&store, &record, owner, now - Duration::seconds(1)).await;
 		}
 	}
 	let mut lock = database.begin_fixture().await;
-	Run::objects()
-		.filter(Run::field_id().eq(records[0].id))
-		.select_for_update()
-		.all_with_executor(&mut *lock)
-		.await
-		.unwrap();
+	aidash_server::database::lock_order::scalar_one::<Uuid>(
+		&mut *lock,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			records[0].id,
+		)],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::Alias::new("id"))
+			.from(reinhardt::query::Alias::new("task_executions"))
+			.and_where(
+				reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+					.eq(reinhardt::query::Expr::value(records[0].id)),
+			)
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	let a = Uuid::new_v4();
 	let b = Uuid::new_v4();
 	let (first, second) = tokio::join!(store.lease_run(a, 30), store.lease_run(b, 30));
@@ -230,10 +239,7 @@ async fn workers_filter_terminal_paused_retry_and_waiting_records(
 			updated_at: Utc::now() + Duration::seconds(index as i64),
 			..run.clone()
 		};
-		let saved = Run::objects()
-			.create_with_conn(&mut db, &record)
-			.await
-			.unwrap();
+		let saved = crate::run_fixtures::insert_run(&store.pool, &record).await;
 		if expected {
 			eligible.push((saved.updated_at, saved.id));
 		}
@@ -264,10 +270,7 @@ async fn workers_filter_terminal_paused_retry_and_waiting_records(
 			updated_at: Utc::now() + Duration::seconds(20),
 			..run.clone()
 		};
-		let mut saved = Run::objects()
-			.create_with_conn(&mut db, &record)
-			.await
-			.unwrap();
+		let mut saved = crate::run_fixtures::insert_run(&store.pool, &record).await;
 		let request = HumanRequest::build()
 			.tenant("acme")
 			.id(request_id)
@@ -287,8 +290,7 @@ async fn workers_filter_terminal_paused_retry_and_waiting_records(
 		saved.phase = RunPhase::Waiting;
 		saved.control = control;
 		saved.pending = human_pending(request_id).into();
-		let saved = Run::objects()
-			.update_with_conn(&mut db, &saved)
+		let saved = crate::run_fixtures::try_update_run(&store.pool, &saved)
 			.await
 			.unwrap();
 		if expected {
@@ -335,10 +337,7 @@ async fn fourth_lease_recovery_enters_failure_delivery_and_records_crash_loop(
 	// One claim-time recovery plus three Isolated Steps that each charged one.
 	run.pending.0["recovery"]["lease_recoveries"] = json!(6);
 	let mut db = database.lease.handle();
-	Run::objects()
-		.create_with_conn(&mut db, &run)
-		.await
-		.unwrap();
+	crate::run_fixtures::insert_run(&store.pool, &run).await;
 	let owner = run.lease_owner.unwrap();
 	expired_lease(&store, &run, owner, Utc::now() - Duration::seconds(1)).await;
 	assert!(store.lease_run(Uuid::new_v4(), 30).await.unwrap().is_none());
@@ -387,10 +386,7 @@ async fn isolated_step_charge_is_lease_fenced_and_keeps_the_revision(
 	run.lease_owner = Some(Uuid::new_v4());
 	run.pending.0["recovery"]["lease_recoveries"] = json!(2);
 	let mut db = database.lease.handle();
-	Run::objects()
-		.create_with_conn(&mut db, &run)
-		.await
-		.unwrap();
+	crate::run_fixtures::insert_run(&store.pool, &run).await;
 	let owner = run.lease_owner.unwrap();
 	expired_lease(&store, &run, owner, Utc::now() - Duration::seconds(1)).await;
 	let token = Uuid::new_v4();
@@ -445,12 +441,7 @@ async fn a_worker_renews_its_own_expired_lease_until_another_takes_the_run(
 		record.id = Uuid::new_v4();
 		record.task_id = Uuid::new_v4();
 		record.lease_owner = Some(Uuid::new_v4());
-		leased.push(
-			Run::objects()
-				.create_with_conn(&mut db, &record)
-				.await
-				.unwrap(),
-		);
+		leased.push(crate::run_fixtures::insert_run(&store.pool, &record).await);
 		let owner = record.lease_owner.unwrap();
 		expired_lease(&store, &record, owner, Utc::now() - Duration::seconds(40)).await;
 	}
@@ -497,7 +488,7 @@ async fn a_busy_event_writer_rolls_back_the_entire_recovery_claim(
 	mut run: Run,
 ) {
 	use aidash_server::apps::execution::models::Event;
-	use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	use reinhardt::query::Expr;
 
 	let database = database.await;
 	database.tenant("acme").await;
@@ -509,20 +500,18 @@ async fn a_busy_event_writer_rolls_back_the_entire_recovery_claim(
 	.unwrap();
 	let mut db = database.lease.handle();
 	run.lease_owner = Some(Uuid::new_v4());
-	Run::objects()
-		.create_with_conn(&mut db, &run)
-		.await
-		.unwrap();
+	crate::run_fixtures::insert_run(&store.pool, &run).await;
 	let owner = run.lease_owner.unwrap();
 	expired_lease(&store, &run, owner, Utc::now() - Duration::seconds(1)).await;
 	let mut writer = database.begin_fixture().await;
-	let lock = Query::select()
-		.expr(Expr::cust("pg_advisory_xact_lock(71003201)"))
-		.to_string(PostgresQueryBuilder);
-	aidash_server::database::native::query(&lock)
-		.execute(&mut *writer)
-		.await
-		.unwrap();
+	aidash_server::database::lock_order::advisory_xact(
+		&mut *writer,
+		aidash_server::database::lock_order::LockResource::AdvisoryEventPublicationSequence,
+		aidash_server::database::lock_order::LockKey::Int(71_003_201),
+		vec![Expr::value(71_003_201_i64).into()],
+	)
+	.await
+	.unwrap();
 
 	let token = Uuid::new_v4();
 	let error = tokio::time::timeout(

@@ -4,8 +4,10 @@
 //! `OffloadBatch::ranges` is the stable hand-off for Journal Query and memory
 //! extraction; callers may pass it to their post-offload hook after persistence.
 
+use aidash_domain::agent_result::replace_content;
 pub use aidash_domain::context::offload::{
-	MARKER_READ, grouped_marker, headless_marker, is_grouped_marker, is_marker, marker,
+	MARKER_READ, grouped_marker, headless_marker, is_grouped_marker, is_marker,
+	is_offloaded_result, marker,
 };
 use aidash_domain::context::{Context, ContextEvent, HistoryEntry};
 use serde_json::Value;
@@ -60,20 +62,23 @@ pub fn note_journal_read(
 	)
 }
 
-/// Track a delivered Journal tool result. Only a pinned Journal builtin or
-/// descriptor may register a read; model aliases and other tools cannot spoof it.
+/// Track a delivered Journal tool result, given as the Run records it. Only a pinned
+/// Journal builtin or descriptor may register a read; model aliases and other tools
+/// cannot spoof it.
 #[allow(clippy::too_many_arguments)] // The read is recorded with the call, its result position and the policy it ran under.
 pub fn note_journal_result(
 	context: &mut Context,
 	reader_run: uuid::Uuid,
 	contract: &aidash_domain::tool::ToolContract,
 	input: &Value,
-	result: &Value,
+	recorded: &Value,
 	result_seq: u64,
 	step: u32,
 	policy: &aidash_domain::context::policy::Effective,
 ) {
 	use aidash_domain::tool::{ToolIdentity, providers::ToolDescriptor};
+	// A success keeps the tool's fields in `data`; an error is read as it is.
+	let result = aidash_domain::agent_result::payload(recorded);
 	let operation = match &contract.identity {
 		ToolIdentity::Builtin(id) => id.strip_prefix("builtin:").map(str::to_owned),
 		ToolIdentity::Descriptor(id) => context.binding_snapshot.as_ref().and_then(|snapshot| {
@@ -91,10 +96,8 @@ pub fn note_journal_result(
 	};
 	let range = match operation.as_deref() {
 		Some("journal_query")
-			if result["contract"] == "aidash.journal.query/1"
-				&& result["stdout"].is_string()
-				&& (result.get("error").is_none()
-					|| result["stdout"].as_str().is_some_and(|s| !s.is_empty())) =>
+			if (result["contract"] == "aidash.journal.query/1" && result["stdout"].is_string())
+				|| aidash_domain::tool::failed_cell_printed(result) =>
 		{
 			input.get("journal_range").unwrap_or(&Value::Null)
 		}
@@ -168,7 +171,7 @@ fn entry_has_offloaded_marker(event: &ContextEvent) -> bool {
 					&item.content,
 				)
 		}),
-		ContextEvent::Tool { result, .. } => is_marker(result),
+		ContextEvent::Tool { result, .. } => is_offloaded_result(result),
 		_ => false,
 	}
 }
@@ -193,9 +196,13 @@ fn replace_at(
 ) -> bool {
 	let compact_results = context.cache_features().tool_results;
 	let entry = &mut context.history[index];
+	// A marker removes the media anchor. Wait until delivery or explicit
+	// omission has been decided before replacing a media-bearing result.
 	if matches!(
 		entry.event,
-		ContextEvent::Evidence { .. } | ContextEvent::StepState { .. }
+		ContextEvent::Evidence { .. }
+			| ContextEvent::StepState { .. }
+			| ContextEvent::Tool { media: Some(_), .. }
 	) && entry.seq > context.journal.inferred_through
 	{
 		return false;
@@ -254,15 +261,16 @@ fn replace_at(
 	{
 		return false;
 	}
-	let replacement = if compact_results {
-		aidash_domain::projection::tool_results::compact_marker(entry.seq, &call.name, result)
-	} else {
-		marker(entry.seq, result)
-	};
-	if replacement.to_string().len() >= result.to_string().len() {
+	let replaced = replace_content(result, entry.seq, |data| {
+		if compact_results {
+			aidash_domain::projection::tool_results::compact_marker(entry.seq, &call.name, data)
+		} else {
+			marker(entry.seq, data)
+		}
+	});
+	if !replaced {
 		return false;
 	}
-	*result = replacement;
 	context.offloaded.get_or_insert_default();
 	batch.ranges.push(JournalRange {
 		from_seq: entry.seq,
@@ -398,7 +406,7 @@ pub fn intake(context: &mut Context, window: usize, first_seq: u64, step: u32) -
 		return batch;
 	}
 	let share = window / 4;
-	let estimate = context.estimate.current();
+
 	let turns = aidash_domain::projection::native::model_turns(&context.history);
 	let mut groups =
 		std::collections::BTreeMap::<(Option<usize>, usize), Vec<(usize, usize)>>::new();
@@ -407,13 +415,13 @@ pub fn intake(context: &mut Context, window: usize, first_seq: u64, step: u32) -
 			continue;
 		}
 		if let ContextEvent::Tool { result, .. } = &entry.event
-			&& !is_marker(result)
+			&& !is_offloaded_result(result)
 		{
 			let key = match turns[index] {
 				Some(turn) => (Some(turn), 0),
 				None => (None, index),
 			};
-			let tokens = estimate.tokens_for_bytes(result.to_string().len());
+			let tokens = result.to_string().len();
 			groups.entry(key).or_default().push((tokens, index));
 		}
 	}
@@ -510,7 +518,7 @@ pub(super) fn batch_with_changes(
 			break;
 		}
 		let bytes = serde_json::to_string(&context.history[index].event).expect("history is JSON");
-		let tokens = context.estimate.current().tokens_for_bytes(bytes.len());
+		let tokens = bytes.len();
 		if protected_size.saturating_add(tokens) > tail_limit {
 			break;
 		}
@@ -639,7 +647,7 @@ pub(super) fn newest_results(
 				return None;
 			}
 			match &entry.event {
-				ContextEvent::Tool { result, .. } if !is_marker(result) => {
+				ContextEvent::Tool { result, .. } if !is_offloaded_result(result) => {
 					Some((result.to_string().len(), index))
 				}
 				_ => None,
@@ -805,6 +813,14 @@ mod tests {
 		));
 	}
 
+	/// What the harness records for a call of `tool` that returned `receipt`.
+	fn recorded(tool: &str, receipt: Value) -> Value {
+		let result = aidash_domain::tool::builtin_result(tool, receipt, true);
+		aidash_domain::agent_result::AgentReply::new(result, std::time::Duration::ZERO)
+			.stored()
+			.unwrap()
+	}
+
 	#[test]
 	fn completed_journal_results_share_immunity_and_escalation() {
 		let mut context = Context::default();
@@ -827,6 +843,7 @@ mod tests {
 				json!({"contract":"aidash.journal.query/1","stdout":"found"}),
 			),
 		] {
+			let result = recorded(name, result);
 			context.push(ContextEvent::tool(call(name), result.clone()));
 			let seq = context.journal.head;
 			let contract = aidash_domain::tool::builtin_contract(name).unwrap();
@@ -868,7 +885,7 @@ mod tests {
 				reader,
 				&contract,
 				&input,
-				&json!({"text":"result"}),
+				&recorded("journal_read", json!({"text":"result"})),
 				seq,
 				10,
 				&policy,
@@ -893,7 +910,10 @@ mod tests {
 			reader,
 			&query,
 			&json!({"run_id":creator,"journal_range":{"from_seq":3,"through_seq":5}}),
-			&json!({"contract":"aidash.journal.query/1","stdout":"result"}),
+			&recorded(
+				"journal_query",
+				json!({"contract":"aidash.journal.query/1","stdout":"result"}),
+			),
 			5,
 			10,
 			&policy,
@@ -920,7 +940,8 @@ mod tests {
 				uuid::Uuid::nil(),
 				contract,
 				&input,
-				&result,
+				// A success is recorded alike whichever Journal tool returned it.
+				&recorded("journal_read", result),
 				seq,
 				10,
 				&policy,
@@ -965,11 +986,18 @@ mod tests {
 
 	#[test]
 	fn failed_or_spoofed_journal_results_do_not_record_reads() {
+		use aidash_domain::tool::{KnowledgeRefusal, Settlement};
 		let mut context = Context::default();
 		let policy = aidash_domain::context::policy::Effective::of(None);
 		let input = json!({"from_seq":1,"through_seq":2});
 		for (name, result) in [
-			("journal_read", json!({"error":"refused"})),
+			(
+				"journal_read",
+				KnowledgeRefusal::InvalidInput {
+					detail: "refused".into(),
+				}
+				.receipt(Settlement::Rejected),
+			),
 			("journal_query", json!({"session_reset":true})),
 			("file_read", json!({"text":"spoofed"})),
 		] {
@@ -979,7 +1007,7 @@ mod tests {
 				uuid::Uuid::nil(),
 				&contract,
 				&input,
-				&result,
+				&recorded(name, result),
 				1,
 				0,
 				&policy,
@@ -992,7 +1020,10 @@ mod tests {
 			uuid::Uuid::nil(),
 			&contract,
 			&json!({"code":"journal()"}),
-			&json!({"contract":"aidash.journal.query/1","stdout":"ok"}),
+			&recorded(
+				"journal_query",
+				json!({"contract":"aidash.journal.query/1","stdout":"ok"}),
+			),
 			1,
 			0,
 			&policy,
@@ -1004,6 +1035,38 @@ mod tests {
 			),
 			(1, i64::MAX as u64)
 		);
+	}
+
+	#[rstest::rstest]
+	#[case::printed("partial", 1)]
+	#[case::silent("", 0)]
+	fn a_failed_cell_counts_as_a_read_only_when_it_printed(
+		#[case] stdout: &str,
+		#[case] reads: usize,
+	) {
+		use aidash_domain::tool::{KnowledgeRefusal, Settlement};
+		let mut context = Context::default();
+		let policy = aidash_domain::context::policy::Effective::of(None);
+		let contract = aidash_domain::tool::builtin_contract("journal_query").unwrap();
+		let receipt = KnowledgeRefusal::JournalCellFailed {
+			error: "ZeroDivisionError".into(),
+			stdout: stdout.into(),
+		}
+		.receipt(Settlement::Failed);
+		let result = recorded("journal_query", receipt);
+
+		note_journal_result(
+			&mut context,
+			uuid::Uuid::nil(),
+			&contract,
+			&json!({"code":"print(journal()); 1/0"}),
+			&result,
+			1,
+			0,
+			&policy,
+		);
+
+		assert_eq!(context.offload_reads.ranges.len(), reads);
 	}
 
 	#[test]
@@ -1022,14 +1085,14 @@ mod tests {
 		for id in &ids {
 			context.push(ContextEvent::tool(call(id), json!("x".repeat(4000))));
 		}
-		let estimate = context.estimate.current();
+
 		let tokens = |context: &Context| -> Vec<usize> {
 			context
 				.history
 				.iter()
 				.filter_map(|entry| match &entry.event {
 					ContextEvent::Tool { result, .. } if !is_marker(result) => {
-						Some(estimate.tokens_for_bytes(result.to_string().len()))
+						Some(result.to_string().len())
 					}
 					_ => None,
 				})
@@ -1059,17 +1122,6 @@ mod tests {
 			json!({"contract":"aidash.context.offloaded-result/1","padding":"x".repeat(10_000)}),
 		));
 		assert_eq!(intake(&mut context, 1000, 1, 0).ranges.len(), 1);
-	}
-
-	#[test]
-	fn intake_uses_the_pinned_calibrated_estimate() {
-		let mut context = Context::default();
-		context.push(ContextEvent::tool(call("read"), json!("x".repeat(1000))));
-		context.estimate.snapshot =
-			Some(aidash_domain::provider::estimate::EstimateSnapshot::calibrated(1, 100_000, 20));
-		assert!(intake(&mut context, 1000, 1, 1).ranges.is_empty());
-		context.estimate.snapshot = None;
-		assert_eq!(intake(&mut context, 1000, 1, 1).ranges.len(), 1);
 	}
 
 	#[test]

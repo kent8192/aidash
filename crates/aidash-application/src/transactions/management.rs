@@ -1,5 +1,8 @@
 //! Live disclosure, immutable ownership and trust changes for every management adapter.
-use crate::{Error, Result, ports::transactions::management::ManagementRepository};
+use crate::{
+	Error, OutsideTx, Result, TaskGroup, ports::transactions::management::ManagementRepository,
+};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	identity::execution::ExecutionPrincipal,
 	transactions::{
@@ -9,7 +12,8 @@ use aidash_domain::{
 		management::Details,
 	},
 };
-use futures_util::{StreamExt, stream};
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 /// Transactions are Tenant content: only a Subject submits, lists, reads or
@@ -23,29 +27,42 @@ pub async fn submit(
 }
 
 pub async fn list(
-	repository: &dyn ManagementRepository,
+	outside: &mut OutsideTx,
+	repository: Arc<dyn ManagementRepository>,
 	identity: &ExecutionPrincipal,
 	authority_pool_size: usize,
 ) -> Result<Vec<Status>> {
 	let mut visible = Vec::new();
 	let mut cursor = None;
+	// Each authority check can open a control transaction. Leave half for other transitions.
+	let semaphore = Arc::new(Semaphore::new((authority_pool_size / 2).max(1)));
 	loop {
 		let rows = repository.candidates(identity, cursor).await?;
 		let exhausted = rows.len() < 200;
-		let mut checked = stream::iter(rows.into_iter().map(|row| async move {
-			let result = repository
-				.authorize(identity, &row, "transaction.read")
-				.await;
-			(row, result)
-		}))
-		// Each authority check can open a control transaction. Leave half for other transitions.
-		.buffered((authority_pool_size / 2).max(1));
-		while let Some((row, result)) = checked.next().await {
+		let mut group = TaskGroup::new();
+		for row in rows {
+			let repository = Arc::clone(&repository);
+			let identity = identity.clone();
+			let semaphore = Arc::clone(&semaphore);
+			group.spawn(outside, async move {
+				let _permit = semaphore
+					.acquire_owned()
+					.await
+					.expect("transaction management semaphore remains open");
+				let result = repository
+					.authorize(&identity, &row, "transaction.read")
+					.await;
+				(row, result)
+			});
+		}
+		for item in group.join_all_ordered().await {
+			item.apply_refusal_note();
+			let (row, result) = item.value;
 			cursor = Some((row.created_at, row.id));
 			match result {
 				Ok(()) => {}
 				Err(
-					Error::Forbidden
+					Error::ForbiddenBecause(_)
 					| Error::Unauthorized
 					| Error::NotFound(_)
 					| Error::Upstream(_)
@@ -115,7 +132,7 @@ pub async fn decision(
 		.iter()
 		.any(|participant| Some(participant.node_id.as_str()) == caller)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	// A participant sees the decision bound to the digest, never the manifest.
 	Ok(state.decision())

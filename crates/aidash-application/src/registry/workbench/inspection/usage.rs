@@ -1,8 +1,11 @@
 //! Usage bounds count authorized Runs, including hidden-page scanning on one audit lease.
 use crate::{
-	Error, Result,
-	ports::registry::workbench::inspection::{InspectionRepository, InspectionScope},
+	Error, OutsideTx, Result,
+	ports::registry::workbench::inspection::{
+		InspectionRepository, InspectionScope, with_inspection,
+	},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	RunMetadata,
 	identity::Principal,
@@ -24,7 +27,7 @@ async fn run_visible(scope: &mut dyn InspectionScope, run: &RunMetadata) -> Resu
 	}
 	.await;
 	match result {
-		Err(Error::Forbidden) => Ok(false),
+		Err(Error::ForbiddenBecause(_)) => Ok(false),
 		other => other,
 	}
 }
@@ -80,67 +83,71 @@ async fn add_use(
 }
 pub async fn inspect(
 	repository: &dyn InspectionRepository,
+	outside: &mut OutsideTx,
 	reference: EntityRef,
 ) -> Result<Inspection> {
-	let mut scope = repository.begin().await?;
-	// Agent versions are Tenant content (ADR 0029).
-	if !matches!(scope.principal(), Principal::Subject { .. }) {
-		return Err(Error::Forbidden);
-	}
-	scope.require_inspection(&reference).await?;
-	let entry = scope.effective(&reference).await?;
-	if entry.kind != "agent" {
-		return Err(Error::NotFound("agent version".into()));
-	}
-	let runs = visible_runs(scope.as_mut(), &reference).await?;
-	let truncated = runs.len() > 500;
-	let mut uses = BTreeMap::new();
-	for run in runs.into_iter().take(500) {
-		add_use(scope.as_mut(), &mut uses, &run).await?;
-	}
-	let mut test_evidence = Vec::new();
-	let mut test_evidence_truncated = false;
-	for registration in scope.registrations(&reference).await? {
-		let draft = scope.draft(registration.draft_id).await?;
-		match scope.authorize_draft(&draft).await {
-			Ok(()) => {}
-			Err(Error::Forbidden) => continue,
-			Err(error) => return Err(error),
-		}
-		let sessions = scope
-			.test_observations(registration.draft_id, registration.revision)
-			.await?;
-		test_evidence_truncated = sessions.len() > 100;
-		for session in sessions.into_iter().take(100) {
-			test_evidence.push(TestEvidence {
-				session_id: session.id,
-				draft_revision: registration.revision,
-				mode: session.scenario["mode"]
-					.as_str()
-					.unwrap_or("unknown")
-					.into(),
-				profile_id: session.scenario["profile_id"].as_str().map(str::to_owned),
-				profile_revision: session.scenario["profile_revision"].as_i64(),
-				status: session.status,
-				usage: session.usage,
-				created_at: session.created_at,
-				expires_at: session.expires_at,
-				expired_at: session.expired_at,
-			});
-		}
-	}
-	scope
-		.finish(Inspection {
-			entry,
-			source_node: repository.node_id().into(),
-			observed_at: Utc::now(),
-			threads: uses.into_values().collect(),
-			usage_truncated: truncated,
-			test_evidence,
-			test_evidence_truncated,
-			external_assessment_available: false,
+	let node_id = repository.node_id().to_owned();
+	with_inspection(repository, outside, |scope, _within| {
+		Box::pin(async move {
+			// Agent versions are Tenant content (ADR 0029).
+			if !matches!(scope.principal(), Principal::Subject { .. }) {
+				return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
+			}
+			scope.require_inspection(&reference).await?;
+			let entry = scope.effective(&reference).await?;
+			if entry.kind != "agent" {
+				return Err(Error::NotFound("agent version".into()));
+			}
+			let runs = visible_runs(scope, &reference).await?;
+			let truncated = runs.len() > 500;
+			let mut uses = BTreeMap::new();
+			for run in runs.into_iter().take(500) {
+				add_use(scope, &mut uses, &run).await?;
+			}
+			let mut test_evidence = Vec::new();
+			let mut test_evidence_truncated = false;
+			for registration in scope.registrations(&reference).await? {
+				let draft = scope.draft(registration.draft_id).await?;
+				match scope.authorize_draft(&draft).await {
+					Ok(()) => {}
+					Err(Error::ForbiddenBecause(_)) => continue,
+					Err(error) => return Err(error),
+				}
+				let sessions = scope
+					.test_observations(registration.draft_id, registration.revision)
+					.await?;
+				test_evidence_truncated = sessions.len() > 100;
+				for session in sessions.into_iter().take(100) {
+					test_evidence.push(TestEvidence {
+						session_id: session.id,
+						draft_revision: registration.revision,
+						mode: session.scenario["mode"]
+							.as_str()
+							.unwrap_or("unknown")
+							.into(),
+						profile_id: session.scenario["profile_id"].as_str().map(str::to_owned),
+						profile_revision: session.scenario["profile_revision"].as_i64(),
+						status: session.status,
+						usage: session.usage,
+						created_at: session.created_at,
+						expires_at: session.expires_at,
+						expired_at: session.expired_at,
+					});
+				}
+			}
+			Ok(Inspection {
+				entry,
+				source_node: node_id,
+				observed_at: Utc::now(),
+				threads: uses.into_values().collect(),
+				usage_truncated: truncated,
+				test_evidence,
+				test_evidence_truncated,
+				external_assessment_available: false,
+			})
 		})
-		.await
+	})
+	.await
 }
 #[cfg(test)]
 mod tests;

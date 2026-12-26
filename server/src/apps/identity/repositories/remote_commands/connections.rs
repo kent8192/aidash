@@ -10,6 +10,7 @@ use aidash_domain::{
 	identity::commands::connections::{ConnectionCall, Kind, ToolKey},
 	oauth_connections::{ConnectionState, canonical_resource},
 	registry::bindings::BindingSnapshot,
+	tool::outside::{Ended, OutsideRefusal},
 	tool::{SecretOwner, ToolConfig, providers::ToolDescriptor},
 };
 use serde_json::{Value, json};
@@ -29,6 +30,20 @@ enum Target {
 		schema_digest: Option<String>,
 	},
 }
+impl Target {
+	/// Whether the tool may be called again after its answer was lost or withheld.
+	fn replay_safe(&self) -> bool {
+		match self {
+			Self::Registry { config, .. } => matches!(
+				config,
+				ToolConfig::Http { replay, .. } | ToolConfig::Mcp { replay, .. }
+					if matches!(replay.as_str(), "read_only" | "idempotent")
+			),
+			// No Agent Plugin tool is replayed (ADR 0073).
+			Self::Plugin { .. } => false,
+		}
+	}
+}
 fn target(snapshot: &BindingSnapshot, call: &ConnectionCall, list: bool) -> Result<Target> {
 	let target = match &call.tool_key {
 		ToolKey::Registry {
@@ -37,7 +52,9 @@ fn target(snapshot: &BindingSnapshot, call: &ConnectionCall, list: bool) -> Resu
 			version,
 		} => {
 			if list {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				));
 			}
 			let entry = &snapshot
 				.bindings
@@ -49,16 +66,22 @@ fn target(snapshot: &BindingSnapshot, call: &ConnectionCall, list: bool) -> Resu
 						&& b.identity.version == *version
 						&& b.excluded_reason.is_none()
 				})
-				.ok_or(Error::Forbidden)?
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?
 				.definition;
 			let config = match aidash_domain::tool::legacy_config(&entry.config)? {
 				Some(config) => config,
 				None => serde_json::from_value::<ToolDescriptor>(entry.config.clone())?
 					.transport
-					.ok_or(Error::Forbidden)?,
+					.ok_or_else(|| {
+						Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted)
+					})?,
 			};
 			jsonschema::validator_for(&entry.schema)
-				.map_err(|_| Error::Forbidden)?
+				.map_err(|_| {
+					Error::Internal("the stored schema of an admitted tool does not compile".into())
+				})?
 				.validate(&call.arguments)
 				.map_err(|_| Error::Invalid("invalid tool arguments".into()))?;
 			match &config {
@@ -103,12 +126,15 @@ fn target(snapshot: &BindingSnapshot, call: &ConnectionCall, list: bool) -> Resu
 					&& *secret == call.secret_name
 					&& secret.is_some()
 					&& call.kind == Kind::PersonalSecret => {}
-				_ => return Err(Error::Forbidden),
+				_ => {
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					));
+				}
 			}
 			Target::Registry {
 				config,
-				preinstalled: aidash_application::registry::system::is_deployment_definition(entry)
-					&& entry.config["tier"] == "preinstalled",
+				preinstalled: aidash_application::registry::system::is_external_preinstalled(entry),
 			}
 		}
 		ToolKey::Plugin {
@@ -121,19 +147,27 @@ fn target(snapshot: &BindingSnapshot, call: &ConnectionCall, list: bool) -> Resu
 				|| call.secret_name.is_some()
 				|| (!list && schema_digest.is_none())
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				));
 			}
 			let agent = aidash_application::plugin_tools::agent_bindings(snapshot)?;
 			let reference = agent
 				.agent_plugins
 				.iter()
 				.find(|p| p.name == *plugin && p.digest == *digest)
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 			let Some(McpServer::Remote(config)) = reference.servers.get(server) else {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				));
 			};
 			if canonical_resource(config.url.as_str())? != call.resource {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				));
 			}
 			Target::Plugin {
 				server: PluginServer {
@@ -181,7 +215,12 @@ pub(super) fn authorization<'a>(
 			"agent.execute",
 		),
 	};
-	Ok((definition.ok_or(Error::Forbidden)?, action))
+	Ok((
+		definition.ok_or_else(|| {
+			Error::Internal("the admitted definition of this connection call is missing".into())
+		})?,
+		action,
+	))
 }
 
 fn endpoint(target: &Target) -> &str {
@@ -226,9 +265,15 @@ pub(super) fn unowned(
 				..
 			}
 		) {
-			json!({"outcome":"result","result":{"error":"connection_required","hint":aidash_domain::oauth_connections::reconnect(&call.resource)}})
+			let receipt = json!({"error":"connection_required","hint":aidash_domain::oauth_connections::reconnect(&call.resource)});
+			let refusal = OutsideRefusal::ConnectionRequired {
+				resource: Some(call.resource.clone()),
+			};
+			json!({"outcome":"result","result":refusal.mark(Ended::Refused, receipt)})
 		} else if personal_only(&target) {
-			json!({"outcome":"result","result":{"error":"secret_unavailable","resource":call.resource}})
+			let receipt = json!({"error":"secret_unavailable","resource":call.resource});
+			let refusal = OutsideRefusal::SecretUnavailable { hint: None };
+			json!({"outcome":"result","result":refusal.mark(Ended::Refused, receipt)})
 		} else {
 			json!({"outcome":"not_personal"})
 		},
@@ -257,7 +302,13 @@ async fn auth(
 		)
 		.await
 		.map(Some)
-		.map_err(|_| Error::Invalid(aidash_domain::oauth_connections::reconnect(resource)));
+		.map_err(|_| {
+			OutsideRefusal::OauthConnectionUnusable {
+				resource: resource.clone(),
+			}
+			.error()
+			.into()
+		});
 	}
 	if call.kind == Kind::Connection
 		&& let Some(service) = &store.oauth_connections
@@ -301,7 +352,9 @@ async fn auth(
 			.map(Some);
 	}
 	if personal_only(target) {
-		return Err(Error::Invalid("secret_unavailable".into()));
+		return Err(OutsideRefusal::SecretUnavailable { hint: None }
+			.error()
+			.into());
 	}
 	Ok(None)
 }
@@ -329,25 +382,76 @@ fn secret_call(target: &Target, admission: Uuid) -> Result<SecretCall> {
 		max_response_bytes: Some(256_000),
 	})
 }
-fn error_value(error: &Error, resource: &str) -> Value {
-	if let Error::Invalid(message) = error
-		&& matches!(
-			message.as_str(),
-			"connection_unavailable" | "secret_unavailable"
-		) {
-		return json!({"error":message,"resource":resource});
+/// What a failed Home-side call answers the other Node. Adapter errors may contain HTTP details,
+/// so only the cause Aidash names crosses, beside the legacy `error` code.
+fn error_value(error: &Error, resource: &str, replay_safe: bool) -> Value {
+	let unavailable = |code: &str| json!({"error":code,"resource":resource});
+	let connection_unavailable = || {
+		OutsideRefusal::ConnectionUnavailable {
+			resource: Some(resource.to_owned()),
+		}
+		.mark(Ended::Refused, unavailable("connection_unavailable"))
+	};
+	let secret_unavailable = || {
+		OutsideRefusal::SecretUnavailable { hint: None }
+			.mark(Ended::Refused, unavailable("secret_unavailable"))
+	};
+	if let Error::ToolRefused(refusal) = error
+		&& let Some(refusal) = OutsideRefusal::named(refusal)
+	{
+		return match refusal {
+			OutsideRefusal::ConnectionUnavailable { .. } => connection_unavailable(),
+			OutsideRefusal::SecretUnavailable { .. } => secret_unavailable(),
+			other => other.clone().mark(
+				Ended::Refused,
+				json!({"error":"mcp_connection_call_failed"}),
+			),
+		};
 	}
-	if error.is_external() && error.to_string() == "connection_unavailable" {
-		return json!({"error":"connection_unavailable","resource":resource});
+	// The broker and the OAuth service answer with these port signals.
+	if let Error::Invalid(message) = error {
+		if message == aidash_domain::oauth_connections::CONNECTION_UNAVAILABLE {
+			return connection_unavailable();
+		}
+		if message == aidash_domain::tenant_secrets::UNAVAILABLE {
+			return secret_unavailable();
+		}
+	}
+	if error.is_external()
+		&& error.to_string() == aidash_domain::oauth_connections::CONNECTION_UNAVAILABLE
+	{
+		return connection_unavailable();
 	}
 	if let Error::Port(source) = error
 		&& let Some(failure @ (ListFailure::ListingTooLarge | ListFailure::ListingTimeout)) =
 			source.downcast_ref::<ListFailure>()
 	{
-		return json!({"error":failure.code(),"message":failure.to_string()});
+		return OutsideRefusal::ListingFailed {
+			cause: failure.code().to_owned(),
+		}
+		.mark(
+			Ended::Refused,
+			json!({"error":failure.code(),"message":failure.to_string()}),
+		);
 	}
-	// Adapter errors may contain HTTP details. Do not return those over Federation.
-	json!({"error":"mcp_connection_call_failed"})
+	// A call whose answer was lost may have run. A brokered call that got no answer reads
+	// as an unavailable broker whether or not the broker had forwarded it.
+	let ended = if error.answer_may_be_lost() || matches!(error, Error::BrokerUnavailable { .. }) {
+		Ended::sent(replay_safe)
+	} else {
+		Ended::Failed
+	};
+	OutsideRefusal::RemoteConnectionFailed
+		.mark(ended, json!({"error":"mcp_connection_call_failed"}))
+}
+
+/// A server that asks for input during a call made through this Home's connection. The call
+/// was sent by then.
+fn remote_refused(replay_safe: bool) -> Value {
+	OutsideRefusal::RemoteConnectionRefused.mark(
+		Ended::sent(replay_safe),
+		json!({"error":"connection_remote_refused"}),
+	)
 }
 
 pub(super) async fn execute(
@@ -360,6 +464,8 @@ pub(super) async fn execute(
 	list: bool,
 ) -> Result<Value> {
 	let target = target(snapshot, call, list)?;
+	// Listing changes nothing.
+	let replay_safe = list || target.replay_safe();
 	let journal = if list {
 		None
 	} else {
@@ -377,72 +483,77 @@ pub(super) async fn execute(
 		if let Some(id) = journal {
 			journal::authentication(store, owner, id, &auth).await?;
 		}
-		match target {
-			Target::Registry {
-				config,
-				preinstalled,
-			} => {
-				crate::bootstrap::tool_transport(store)
-					.with_preinstalled(preinstalled)
-					.invoke(
-						&config,
-						call.arguments.clone(),
-						&call.idempotency_key,
-						Some(&auth),
-					)
-					.await
-			}
-			Target::Plugin {
-				server,
-				config,
-				schema_digest,
-			} => {
-				// A fresh session per call; it is always ended before returning across Nodes.
-				let sessions =
-					crate::apps::execution::repositories::mcp_connections::session_manager(store)
-						.scoped(&owner.tenant);
-				let session = Uuid::now_v7();
-				let result = if list {
-					sessions
-						.list(session, &server, &config, Some(&auth))
-						.await
-						.and_then(|tools| serde_json::to_value(tools).map_err(Into::into))
-				} else {
-					let refusing = Arc::new(RefuseInput::default());
-					let result = match sessions
-						.round(
-							session,
-							&server,
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| match target {
+				Target::Registry {
+					config,
+					preinstalled,
+				} => {
+					crate::bootstrap::tool_transport(store)
+						.with_preinstalled(preinstalled)
+						.invoke(
+							outside,
 							&config,
-							&call.tool_name,
-							schema_digest.as_deref().unwrap_or_default(),
-							// The Home journal executes at most once. Any peer response is
-							// definitive, including an unsafe 5xx; do not retry it here.
-							false,
 							call.arguments.clone(),
 							&call.idempotency_key,
-							None,
-							Some(refusing.clone()),
 							Some(&auth),
 						)
 						.await
-					{
-						Ok(ToolRound::Complete(value)) => Ok(value),
-						Ok(ToolRound::InputRequired(_)) => {
-							Ok(json!({"error":"connection_remote_refused"}))
-						}
-						Err(error) => Err(error),
-					};
-					if refusing.0.load(std::sync::atomic::Ordering::SeqCst) {
-						Ok(json!({"error":"connection_remote_refused"}))
+				}
+				Target::Plugin {
+					server,
+					config,
+					schema_digest,
+				} => {
+					// A fresh session per call; it is always ended before returning across Nodes.
+					let sessions =
+						crate::apps::execution::repositories::mcp_connections::session_manager(
+							store,
+						)
+						.scoped(&owner.tenant);
+					let session = Uuid::now_v7();
+					let result = if list {
+						sessions
+							.list(outside, session, &server, &config, Some(&auth))
+							.await
+							.and_then(|tools| serde_json::to_value(tools).map_err(Into::into))
 					} else {
-						result
-					}
-				};
-				sessions.close(session).await;
-				result
-			}
-		}
+						let refusing = Arc::new(RefuseInput::default());
+						let result = match sessions
+							.round(
+								outside,
+								session,
+								&server,
+								&config,
+								&call.tool_name,
+								schema_digest.as_deref().unwrap_or_default(),
+								// The Home journal executes at most once. Any peer response is
+								// definitive, including an unsafe 5xx; do not retry it here.
+								false,
+								call.arguments.clone(),
+								&call.idempotency_key,
+								None,
+								Some(refusing.clone()),
+								Some(&auth),
+							)
+							.await
+						{
+							Ok(ToolRound::Complete(value)) => Ok(value),
+							Ok(ToolRound::InputRequired(_)) => Ok(remote_refused(replay_safe)),
+							Err(error) => Err(error),
+						};
+						if refusing.0.load(std::sync::atomic::Ordering::SeqCst) {
+							Ok(remote_refused(replay_safe))
+						} else {
+							result
+						}
+					};
+					sessions.close(outside, session).await;
+					result
+				}
+			},
+		))
+		.await
 		.map(Some)
 	}
 	.await;
@@ -454,15 +565,20 @@ pub(super) async fn execute(
 			}
 			return Ok(json!({"outcome":"not_personal"}));
 		}
-		Err(Error::Invalid(message))
-			if message == aidash_domain::oauth_connections::reconnect(&call.resource) =>
+		Err(Error::ToolRefused(refusal))
+			if matches!(
+				OutsideRefusal::named(&refusal),
+				Some(OutsideRefusal::OauthConnectionUnusable { .. })
+			) =>
 		{
 			if let Some(id) = journal {
 				journal::abandon(store, owner, id).await?;
 			}
-			return Ok(
-				json!({"outcome":"result","result":{"error":"connection_required","resource":call.resource,"hint":message}}),
-			);
+			let receipt = json!({"error":"connection_required","resource":call.resource,"hint":aidash_domain::oauth_connections::reconnect(&call.resource)});
+			let refusal = OutsideRefusal::OauthConnectionUnusable {
+				resource: call.resource.clone(),
+			};
+			return Ok(json!({"outcome":"result","result":refusal.mark(Ended::Refused, receipt)}));
 		}
 		Err(Error::Connection(cause)) => {
 			if let Some(id) = journal {
@@ -478,7 +594,7 @@ pub(super) async fn execute(
 			}
 			return Err(Error::Port(error));
 		}
-		Err(error) => (error_value(&error, &call.resource), true),
+		Err(error) => (error_value(&error, &call.resource, replay_safe), true),
 	};
 	if let Some(id) = journal {
 		journal::finish(store, owner, id, &value, failed).await?;

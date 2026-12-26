@@ -9,6 +9,8 @@ import { ConnectionRequestActions } from "../connections/connection-actions";
 import { connectionAction } from "../notifications/connection";
 import { useTenantAdministration } from "../tenant-administration";
 import { ExternalAgentSignIn } from "./external-agent-sign-in";
+import { ExternalAgentChoice } from "./external-agent-choice";
+import { parseExternalAgentChoice } from "./external-agent-choice-model";
 import { RunPlanUsage } from "../model-source";
 import { X } from "lucide-react";
 import { Button } from "../components/ui/button";
@@ -24,6 +26,8 @@ import { DeclineCall } from "./decline-call";
 import { offeredDecline } from "./decline-call-model";
 import { RemoteExecutions } from "./remote-executions";
 import { FlowStopButton } from "../org-chart";
+import { PromoteEpisodeButton } from "../memory-promotion";
+import { canOfferPromotion } from "../memory-promotion-model";
 import { ReferenceName } from "../record-view";
 import {
   Alert,
@@ -187,6 +191,7 @@ export function OperationsDialog({
     Boolean(subjectTenant) &&
     administration.data?.actions.includes("tenant.update") === true &&
     administration.data.actions.includes("secret.manage");
+  const externalAgentChoice = request && parseExternalAgentChoice(request);
   const pendingConnection =
     request?.kind === "MCP_CONNECTION"
       ? connectionAction(request, subjectTenant)
@@ -364,6 +369,13 @@ export function OperationsDialog({
                   <ExternalAgentSignIn
                     key={request.id}
                     request={request}
+                    submit={submit}
+                  />
+                ) : externalAgentChoice ? (
+                  <ExternalAgentChoice
+                    key={request.id}
+                    request={request}
+                    prompt={externalAgentChoice}
                     submit={submit}
                   />
                 ) : request.kind === "MCP_ELICITATION" ? (
@@ -836,6 +848,17 @@ function RunPanel({
         </div>
       )}
       {controllable && administrator && <SafetyStopPanel run={id} />}
+      {canOfferPromotion(run.phase) &&
+        home &&
+        !administrator &&
+        data.access.kind === "subject" && (
+          <div className="flex flex-wrap gap-2">
+            <PromoteEpisodeButton
+              thread={run.thread_id}
+              source={{ kind: "run", run_id: run.id }}
+            />
+          </div>
+        )}
       {run.control !== "ACTIVE" &&
         run.control_source === "deployment_administrator" && (
           <Hint role="status">
@@ -854,6 +877,7 @@ function RunPanel({
             : "Received a memory deletion notice"}
         </Hint>
       )}
+      <JournalRemoved state={query.data?.pages[0].journal_state} />
       <OutageWait run={run} />
       <DegradedContext run={run} />
       {/* The server denies subjects the stream of a foreign-home run. */}
@@ -1136,6 +1160,28 @@ function RunPanel({
       </Disclosure>
     </>
   );
+}
+
+/** Why the history of the Run is no longer shown. */
+function JournalRemoved({ state }: { state?: string | null }) {
+  const { locale } = useI18n();
+  const text: Record<string, [string, string]> = {
+    Archived: [
+      "コンテキスト履歴はアーカイブ済みです",
+      "The context history has been archived",
+    ],
+    Expired: [
+      "コンテキスト履歴は保存期間を過ぎたため削除されました",
+      "The context history was deleted after its retention period",
+    ],
+    Erased: [
+      "コンテキスト履歴は消去されました",
+      "The context history has been erased",
+    ],
+  };
+  const shown = state && text[state];
+  if (!shown) return null;
+  return <Hint role="status">{shown[locale === "ja-JP" ? 0 : 1]}</Hint>;
 }
 
 /** Why the Run waits, what it last retried after and why it ended (#1848). */

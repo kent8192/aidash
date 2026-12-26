@@ -5,8 +5,8 @@
 //! Deployment in process must not make that Node's own transaction request it
 //! again. With a writer queued in between, Postgres puts the new shared request
 //! behind the writer, the writer waits for the reader, and the reader waits for
-//! the peer until its 10 second limit. The peer runs inside the reader's task
-//! and the reader keeps its transaction open meanwhile, so the reader's lock
+//! the peer until its 10 second limit. The reader waits for the peer and keeps
+//! its transaction open meanwhile, so the reader's lock
 //! covers what the peer reads and the peer takes none of its own.
 use std::sync::{
 	Arc,
@@ -60,10 +60,16 @@ pub(crate) fn caller_holds() -> bool {
 /// that is itself served for a holder stays covered when it asks another Node.
 pub(crate) async fn serving<F: Future>(hold: &Hold, work: F) -> F::Output {
 	if hold.held() && !caller_holds() {
-		CALLER_HOLDS.scope((), work).await
+		covered(work).await
 	} else {
 		work.await
 	}
+}
+
+/// Run `work` as serving a caller that holds the lock. For a child task of such
+/// work: a task local does not follow it there.
+pub(crate) async fn covered<F: Future>(work: F) -> F::Output {
+	CALLER_HOLDS.scope((), work).await
 }
 
 #[cfg(test)]

@@ -8,10 +8,11 @@ use aidash_server::{
 };
 use reinhardt::db::backends::{DatabaseConnection, dialect::PostgresBackend};
 use reinhardt::db::migrations::{FilesystemSource, MigrationSource};
+use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use reinhardt::test::fixtures::http_client;
 use serde_json::{Value, json};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use std::{path::PathBuf, str::FromStr, sync::Arc};
+use sqlx::postgres::PgPoolOptions;
+use std::{path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
 /// A loaded runner stretches correct requests past the shipped 30 s budget, and
@@ -23,6 +24,26 @@ fn relax_the_request_budget() {
 	unsafe { std::env::set_var("AIDASH_HTTP_TIMEOUT_SECONDS", "300") };
 	// A covered build runs slower, so give a Home command the same room.
 	unsafe { std::env::set_var("AIDASH_FEDERATION_HOME_TIMEOUT_SECONDS", "120") };
+}
+
+/// What a tool itself said in a stored result: the `data` of a success, or the words an
+/// error quotes (an object when a refused receipt was quoted whole, `{"error": …}`
+/// otherwise). An error that quotes nothing is returned as stored.
+#[allow(dead_code)] // Only suites that read a Run's tool results use it.
+pub fn tool_receipt(stored: &Value) -> Value {
+	if !aidash_domain::agent_result::is_error(stored) {
+		return aidash_domain::agent_result::payload(stored).clone();
+	}
+	let error = &stored["error"];
+	let Some(text) = error["quotes"][0]["text"].as_str() else {
+		return stored.clone();
+	};
+	match serde_json::from_str::<Value>(text) {
+		Ok(violations @ Value::Array(_)) if error["code"] == "change_not_applied" => {
+			json!({"violations": violations})
+		}
+		_ => json!({"error": text}),
+	}
 }
 
 /// Put an HTTP protocol stub behind the same mutual TLS boundary as a Runner.
@@ -73,9 +94,70 @@ pub async fn store_other_build_declaration(store: &Store, entry: &aidash_domain:
 		.unwrap();
 }
 
+/// Save the Run's changed Outage Wait as its worker would.
+async fn save_outage_wait(
+	tx: &mut aidash_server::database::native::Transaction,
+	run: &aidash_domain::Run,
+) {
+	let pending = run
+		.worker_snapshot(aidash_domain::run_state::RunEventKind::OutageWaiting)
+		.unwrap()
+		.pending;
+	let updated = aidash_server::database::lock_order::execute_update_for_mode(
+		&mut **tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("pending", pending)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run.id)),
+				)
+				.and_where(
+					reinhardt::query::Expr::cust(
+						"set_config('aidash.input_ledger_worker','true',true)",
+					)
+					.eq("true"),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(updated, 1);
+}
+
+/// Send a Run that waits for another Run's retry to the Outage's gate now. The
+/// wait forgets its Outage, so the scheduler does not hold it until its turn.
+#[allow(dead_code)] // Shared by the Provider and Context Compaction journeys.
+pub async fn wake_outage_member(store: &Store, run: &mut aidash_domain::Run) {
+	use aidash_domain::{RunState, WaitingState};
+
+	let RunState::Waiting(wait) = &mut run.state else {
+		panic!("expected a Provider wait: {run:?}");
+	};
+	let WaitingState::Outage {
+		wake_at, outage_id, ..
+	} = wait.as_mut()
+	else {
+		panic!("expected a Provider Outage Wait: {wait:?}");
+	};
+	*wake_at = chrono::Utc::now();
+	*outage_id = None;
+	let mut tx = store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	save_outage_wait(&mut tx, run).await;
+	tx.commit().await.unwrap();
+}
+
 /// Advance the Run and its elected Provider retry without sleeping.
 #[allow(dead_code)] // Shared by the Provider and Plan Connection journeys.
 pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run, at_bound: bool) {
+	use aidash_application::tenancy::TEST_FIXTURE;
 	use aidash_domain::{RunState, WaitingState};
 
 	let RunState::Waiting(wait) = &mut run.state else {
@@ -90,11 +172,11 @@ pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run,
 	else {
 		panic!("expected a Provider Outage Wait: {wait:?}");
 	};
-	let mut tx = store.pool.fixture_driver().begin().await.unwrap();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	// The scheduler uses PostgreSQL time and the gate uses the server clock.
 	let database_now: chrono::DateTime<chrono::Utc> =
-		sqlx::query_scalar("SELECT CLOCK_TIMESTAMP()")
-			.fetch_one(&mut *tx)
+		aidash_server::database::native::query_scalar("SELECT CLOCK_TIMESTAMP()")
+			.scalar_one(&mut *tx)
 			.await
 			.unwrap();
 	let now = database_now.min(chrono::Utc::now());
@@ -102,40 +184,45 @@ pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run,
 	if at_bound {
 		*started_at = now - aidash_domain::run_state::OUTAGE_BOUND;
 	}
-	let (outage_id, mut outage): (String, Value) = sqlx::query_as(
-		"SELECT id, state FROM dependency_outages WHERE kind = 'Provider' AND state #>> '{open,representative}' = $1 FOR UPDATE",
+	let row = aidash_server::database::lock_order::query_one(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::DependencyOutages,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		reinhardt::query::Query::select()
+			.columns(["id", "state"])
+			.from("dependency_outages")
+			.and_where(reinhardt::query::Expr::col("kind").eq("Provider"))
+			.and_where(
+				reinhardt::query::Expr::cust("state #>> '{open,representative}'")
+					.eq(run.id.to_string()),
+			)
+			.to_owned(),
 	)
-	.bind(run.id.to_string())
-	.fetch_one(&mut *tx)
 	.await
 	.unwrap();
+	let outage_id: String = row.try_get("id").unwrap();
+	let mut outage: Value = row.try_get("state").unwrap();
 	assert_eq!(outage["open"]["reason"].as_str(), cause.as_deref());
 	outage["open"]["due"] = json!(now);
 	if at_bound {
 		outage["open"]["started"] = json!(started_at);
 		outage["open"]["joined"][run.id.to_string()] = json!(started_at);
 	}
-	let updated = sqlx::query("UPDATE dependency_outages SET state = $1 WHERE id = $2")
-		.bind(outage)
-		.bind(outage_id)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	assert_eq!(updated.rows_affected(), 1);
-
-	let pending = run
-		.worker_snapshot(aidash_domain::run_state::RunEventKind::OutageWaiting)
-		.unwrap()
-		.pending;
-	let updated = sqlx::query(
-		"UPDATE task_executions SET pending = $1 WHERE id = $2 AND set_config('aidash.input_ledger_worker','true',true)='true'",
+	let updated = aidash_server::database::native::query(
+		&reinhardt::query::Query::update()
+			.table("dependency_outages")
+			.value("state", outage)
+			.and_where(reinhardt::query::Expr::col("id").eq(outage_id))
+			.to_string(reinhardt::query::PostgresQueryBuilder),
 	)
-	.bind(pending)
-	.bind(run.id)
 	.execute(&mut *tx)
 	.await
 	.unwrap();
 	assert_eq!(updated.rows_affected(), 1);
+
+	save_outage_wait(&mut tx, run).await;
 	tx.commit().await.unwrap();
 }
 
@@ -205,6 +292,8 @@ pub use application::{
 	application_with, application_with_event_streams, application_with_settings,
 	direct_application, native_application, streaming_http_client,
 };
+#[path = "duty_tools.rs"]
+pub mod duty_tools;
 #[path = "peer.rs"]
 mod peer;
 #[path = "federation.rs"]
@@ -353,9 +442,9 @@ mod tenant_roots;
 pub use tenant_roots::issued_credential;
 #[allow(unused_imports)] // Only suites that create Tenants under fixed names use these.
 pub use tenant_roots::{
-	admitted_run, approve_agent, approve_agent_on, default_node, local_run, remote_run,
-	remote_run_in, replace_policy, second_node_in, subject_claim, subject_credential, tenant_root,
-	tenant_root_in, tenant_scope, tenant_token,
+	admitted_run, approve_agent, approve_agent_on, default_node, deliver_task, local_run,
+	remote_run, remote_run_in, replace_policy, second_node_in, subject_claim, subject_credential,
+	tenant_root, tenant_root_in, tenant_scope, tenant_token,
 };
 
 #[allow(dead_code)] // Header-sensitive browser and peer tests share this request dispatcher.
@@ -1128,20 +1217,24 @@ async fn bootstrap_environment(
 		pool: f.store.pool.clone(),
 	};
 	let approve = async |id: &str| {
-		authorization
-			.set_catalog(
-				"acme",
-				&tenant_roots::fixture_node_name("acme"),
-				&EntityRef {
-					id: id.into(),
-					version: "1.0.0".into(),
-				},
-				0,
-				true,
-				"deployment_administrator",
-			)
-			.await
-			.unwrap();
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					&tenant_roots::fixture_node_name("acme"),
+					&EntityRef {
+						id: id.into(),
+						version: "1.0.0".into(),
+					},
+					0,
+					true,
+					"deployment_administrator",
+				)
+				.await
+		}))
+		.await
+		.unwrap();
 	};
 	// The model fixture is a Keyless endpoint on loopback (ADR 0036). An
 	// unreachable fixture address stays permitted so it keeps failing to connect.
@@ -1451,17 +1544,21 @@ pub async fn fixture_topology(f: &Federation, agent: &EntityRef) -> EntityRef {
 		.register(&tenant, serde_json::from_value(entry).unwrap())
 		.await
 		.unwrap();
-	Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&tenant_roots::fixture_node_name("acme"),
-		&reference,
-		0,
-		true,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&tenant_roots::fixture_node_name("acme"),
+			&reference,
+			0,
+			true,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	reference
@@ -1775,19 +1872,20 @@ pub fn execution_database(
 			})
 			.await;
 		let url = logins.server_url;
-		let options = PgConnectOptions::from_str(&url)
-			.unwrap()
-			.application_name(&database);
+		// The server's own pool: it confirms that a cancelled step's transaction
+		// has ended when the connection comes back, which the step waits for.
+		let mut named = reqwest::Url::parse(&url).unwrap();
+		named
+			.query_pairs_mut()
+			.append_pair("application_name", &database);
 		let pool = environment
 			.bounded_setup(
 				format!("connect the server pool to {database}"),
-				PgPoolOptions::new()
-					.max_connections(max_connections)
-					// Match the server pool so its timeout precedes the HTTP deadline.
-					.acquire_timeout(std::time::Duration::from_secs(10))
-					.connect_with(options),
+				aidash_server::database::runtime::connect(named.as_str(), max_connections),
 			)
 			.await
+			.unwrap()
+			.into_postgres()
 			.unwrap();
 		Arc::new(ExecutionDatabase {
 			storage: tempfile::tempdir().unwrap(),
@@ -1937,11 +2035,7 @@ pub async fn update_fixture_pending(
 	run: Uuid,
 	pending: reinhardt::query::SimpleExpr,
 ) {
-	use aidash_server::database::native;
-	use reinhardt::query::{
-		Expr, ExprTrait as _, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-		SimpleExpr,
-	};
+	use reinhardt::query::{Expr, ExprTrait as _, IntoIden, SimpleExpr};
 	let worker = SimpleExpr::FunctionCall(
 		"set_config".into_iden(),
 		vec![
@@ -1950,12 +2044,20 @@ pub async fn update_fixture_pending(
 			Expr::value(true).into(),
 		],
 	);
-	let update = Query::update()
-		.table("task_executions")
-		.value_expr("pending", pending)
-		.and_where(Expr::col("id").eq(Expr::value(run)))
-		.and_where(worker.eq("true"))
-		.to_string(PostgresQueryBuilder);
-	let updated = native::query(&update).execute(&mut **tx).await.unwrap();
-	assert_eq!(updated.rows_affected(), 1);
+	let updated = aidash_server::database::lock_order::execute_update_for_mode(
+		&mut **tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr("pending", pending)
+				.and_where(Expr::col("id").eq(Expr::value(run)))
+				.and_where(worker.eq("true"));
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(updated, 1);
 }

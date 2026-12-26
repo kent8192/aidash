@@ -143,9 +143,18 @@ async fn seed_connection(p: &Pair, resource: &str, subject: &str, expired: bool)
 		updated_at: now,
 		revision: 1,
 	};
-	let mut tx = service.repository.begin(&owner).await.unwrap();
-	tx.save(&row).await.unwrap();
-	tx.commit().await.unwrap();
+	let (winner, _) = service
+		.repository
+		.find_or_insert_pending(&owner, &resource, &row)
+		.await
+		.unwrap();
+	if winner.state != ConnectionState::Active {
+		service
+			.repository
+			.save_if_revision(&owner, winner.revision, &row)
+			.await
+			.unwrap();
+	}
 	id
 }
 async fn peer(p: &Pair, operation: &str, data: Value) -> (u16, Value) {
@@ -250,23 +259,33 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 		tenant: "acme".into(),
 		subject: "alice".into(),
 	};
-	let mut tx = service.repository.begin(&owner).await.unwrap();
-	let mut row = tx
-		.list()
+	let mut row = service
+		.repository
+		.list(&owner)
 		.await
 		.unwrap()
 		.into_iter()
 		.find(|row| row.id == connection)
 		.unwrap();
+	let expected = row.revision;
 	row.state = ConnectionState::Active;
-	tx.save(&row).await.unwrap();
-	tx.commit().await.unwrap();
+	service
+		.repository
+		.save_if_revision(&owner, expected, &row)
+		.await
+		.unwrap();
 	assert!(matches!(
-		tool.invoke(
-			&context,
-			json!({"query":"private-argument-canary"}),
-			"retry-after-consent"
-		)
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| tool
+				.invoke(
+					outside,
+					&context,
+					json!({"query":"private-argument-canary"}),
+					"retry-after-consent"
+				)
+				.await
+		))
 		.await,
 		Err(aidash_server::Error::Connection(
 			ConnectionCause::ConnectionRequired { .. }
@@ -274,33 +293,50 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 	));
 	assert!(journal(&p).await.is_empty());
 	// A new consent can now retry the same logical key.
-	let mut tx = service.repository.begin(&owner).await.unwrap();
-	let mut row = tx
-		.list()
+	let mut row = service
+		.repository
+		.list(&owner)
 		.await
 		.unwrap()
 		.into_iter()
 		.find(|row| row.id == connection)
 		.unwrap();
+	let expected = row.revision;
 	row.state = ConnectionState::Active;
 	row.access_expires_at = None;
-	tx.save(&row).await.unwrap();
-	tx.commit().await.unwrap();
-	let called = tool
-		.invoke(
-			&context,
-			json!({"query":"private-argument-canary"}),
-			"retry-after-consent",
-		)
+	service
+		.repository
+		.save_if_revision(&owner, expected, &row)
+		.await
+		.unwrap();
+	let called =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tool.invoke(
+					outside,
+					&context,
+					json!({"query":"private-argument-canary"}),
+					"retry-after-consent",
+				)
+				.await
+			},
+		))
 		.await
 		.unwrap();
 	assert_eq!(called["content"][0]["text"], "home called");
 	assert_eq!(
-		tool.invoke(
-			&context,
-			json!({"query":"private-argument-canary"}),
-			"retry-after-consent"
-		)
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| tool
+				.invoke(
+					outside,
+					&context,
+					json!({"query":"private-argument-canary"}),
+					"retry-after-consent"
+				)
+				.await
+		))
 		.await
 		.unwrap(),
 		called
@@ -361,7 +397,7 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 	for (shape, expected) in [
 		("fallback", json!({"outcome":"not_personal"})),
 		("null", Value::Null),
-		("failure", json!({"error":"mcp_connection_call_failed"})),
+		("failure", call_failed()),
 		(
 			"connection",
 			json!({"error":"connection_required","resource":"tool-owned-json"}),
@@ -369,17 +405,25 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 	] {
 		let key = format!("http-{shape}");
 		assert_eq!(
-			http_tool
-				.invoke(&context, json!({"shape":shape}), &key)
-				.await
-				.unwrap(),
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| http_tool
+					.invoke(outside, &context, json!({"shape":shape}), &key)
+					.await
+			))
+			.await
+			.unwrap(),
 			expected
 		);
 		assert_eq!(
-			http_tool
-				.invoke(&context, json!({"shape":shape}), &key)
-				.await
-				.unwrap(),
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| http_tool
+					.invoke(outside, &context, json!({"shape":shape}), &key)
+					.await
+			))
+			.await
+			.unwrap(),
 			expected
 		);
 		let data = json!({"tool_key":{"source":"registry","registry_deployment":p.b.config.deployment,"id":"personal-http","version":"1.0.0"},"resource":http["config"]["transport"]["endpoint"],"tool_name":"","arguments":{"shape":shape},"idempotency_key":key,"kind":"personal_secret","secret_name":"personal-api"});
@@ -441,26 +485,45 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 	let before = mcp.all_calls().len();
 	// SQL NULL and a completed JSON null result remain distinct on Home replay.
 	assert_eq!(
-		http_tool
-			.invoke(&context, json!({"shape":"null"}), "http-null")
-			.await
-			.unwrap(),
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| http_tool
+				.invoke(outside, &context, json!({"shape":"null"}), "http-null")
+				.await
+		))
+		.await
+		.unwrap(),
 		Value::Null
 	);
 	assert_eq!(
-		http_tool
-			.invoke(&context, json!({"shape":"failure"}), "http-failure")
-			.await
-			.unwrap(),
-		json!({"error":"mcp_connection_call_failed"})
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| http_tool
+				.invoke(
+					outside,
+					&context,
+					json!({"shape":"failure"}),
+					"http-failure"
+				)
+				.await
+		))
+		.await
+		.unwrap(),
+		call_failed()
 	);
 	assert_eq!(mcp.all_calls().len(), before);
 	assert_eq!(
-		tool.invoke(
-			&context,
-			json!({"query":"private-argument-canary"}),
-			"retry-after-consent"
-		)
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| tool
+				.invoke(
+					outside,
+					&context,
+					json!({"query":"private-argument-canary"}),
+					"retry-after-consent"
+				)
+				.await
+		))
 		.await
 		.unwrap()["error"],
 		"mcp_call_outcome_unknown"
@@ -506,7 +569,10 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 	// no person started is refused by name, and nothing is sent or journaled.
 	assert_eq!(
 		unavailable,
-		json!({"outcome":"result","result":{"error":"secret_unavailable","resource":http["config"]["transport"]["endpoint"]}})
+		json!({"outcome":"result","result":aidash_domain::tool::outside::OutsideRefusal::SecretUnavailable { hint: None }.mark(
+			aidash_domain::tool::outside::Ended::Refused,
+			json!({"error":"secret_unavailable","resource":http["config"]["transport"]["endpoint"]}),
+		)})
 	);
 	assert_eq!(journal(&p).await, rows);
 	assert_eq!(mcp.all_calls().len(), requests);
@@ -586,13 +652,19 @@ async fn a_real_401_at_home_crosses_the_envelope_as_a_typed_connection_cause(
 	// The executing Node restores the same typed cause, not a tool result.
 	let Err(aidash_server::Error::Connection(ConnectionCause::ConnectionRequired {
 		resource: refused,
-	})) = tool
-		.invoke(
-			&context,
-			json!({"query":"private-argument-canary"}),
-			"real-401-executor",
-		)
-		.await
+	})) = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			tool.invoke(
+				outside,
+				&context,
+				json!({"query":"private-argument-canary"}),
+				"real-401-executor",
+			)
+			.await
+		},
+	))
+	.await
 	else {
 		panic!("the executing Node must get a typed connection refusal");
 	};
@@ -606,4 +678,12 @@ async fn a_real_401_at_home_crosses_the_envelope_as_a_typed_connection_cause(
 			.is_ok_and(|v| v["method"] != "tools/call")
 	}));
 	p.close().await;
+}
+
+/// The receipt of a Home-side call that failed there.
+fn call_failed() -> Value {
+	aidash_domain::tool::outside::OutsideRefusal::RemoteConnectionFailed.mark(
+		aidash_domain::tool::outside::Ended::Failed,
+		json!({"error":"mcp_connection_call_failed"}),
+	)
 }

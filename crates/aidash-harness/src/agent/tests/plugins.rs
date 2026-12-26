@@ -116,7 +116,7 @@ async fn the_first_step_pins_the_plugin_tools_once_before_the_run_starts(mut fix
 
 #[rstest]
 #[tokio::test]
-async fn oversized_plugin_tool_definitions_stop_before_inference(mut fixture: Fixture) {
+async fn mandatory_plugin_tools_over_the_soft_threshold_reach_inference(mut fixture: Fixture) {
 	let plugin = AgentPluginRef {
 		digest: digest(),
 		name: plugin(),
@@ -178,12 +178,10 @@ async fn oversized_plugin_tool_definitions_stop_before_inference(mut fixture: Fi
 		.remove("exposure");
 
 	advance(&mut fixture).await.unwrap();
-	let Err(Error::Context(failure)) = advance(&mut fixture).await else {
-		panic!("mandatory plugin tools must exhaust the context window");
-	};
-
-	assert_eq!(failure.label(), "context_unreducible");
-	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+	advance(&mut fixture).await.unwrap();
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 1);
+	assert!(requests[0].projection_bytes() > window * 4);
 }
 
 #[rstest]
@@ -197,7 +195,7 @@ async fn listing_rechecks_visibility_before_reacquiring_authority(mut fixture: F
 	let calls = fixture.backend.calls();
 	let listed = position(&calls, "plugins.list");
 	let suspended = position(&calls, "visibility.suspend");
-	assert!(position(&calls, "authority.suspend") < suspended);
+	assert!(position(&calls, "authority.release") < suspended);
 	assert!(suspended < listed);
 	assert!(listed < position(&calls, "visibility.resume"));
 	assert!(position(&calls, "visibility.resume") < position(&calls, "authority.resume"));
@@ -304,6 +302,7 @@ fn plugin_call(fixture: &mut Fixture, read_only: bool) -> ToolCall {
 		outputs: Mutex::new([json!({"content": []})].into()),
 		invocations: Mutex::new(0),
 		keys: Mutex::new(vec![]),
+		record: Mutex::new(CallRecord::Unknown),
 	});
 	let state = state(fixture);
 	state.custom = BTreeMap::from([(ALIAS.to_owned(), tool)]);
@@ -356,7 +355,7 @@ async fn a_rejected_call_returns_to_the_model_and_the_run_goes_on(mut fixture: F
 	assert!(matches!(
 		saved.context.events().last(),
 		Some(ContextEvent::Tool { result, .. })
-			if *result == json!({"error":"node_id \"x\" does not name this Node"})
+			if *result == refused_with("node_id \"x\" does not name this Node")
 	));
 	assert!(matches!(&saved.state, RunState::ToolCall(state) if state.cursor == 1));
 	assert_ne!(fixture.run.control, RunControl::Paused);

@@ -36,14 +36,24 @@ impl Passes {
 
 	/// Run one pass and record its outcome. A slow pass is reported, never cancelled:
 	/// a pass may legitimately hold a long Runner call or an unbounded batch.
-	pub async fn run<T>(&mut self, pass: impl Future<Output = Result<T>>) {
-		let result = self.watched(pass).await;
-		self.record(result.map(drop));
+	///
+	/// The pass goes on the heap before the first wait. Inside the future of its
+	/// loop it would lie on the startup stack several times while that loop is
+	/// spawned (#1665).
+	pub fn run<'a, T: 'a>(
+		&'a mut self,
+		pass: impl Future<Output = Result<T>> + 'a,
+	) -> impl Future<Output = ()> + 'a {
+		let pass = Box::pin(pass);
+		async move {
+			let result = self.watched(pass).await;
+			self.record(result.map(drop));
+		}
 	}
 
 	/// Wait for the next pass, or until the loop is asked to stop.
 	pub async fn pause(&self, stopping: &mut watch::Receiver<bool>) {
-		tokio::select! {_=stopping.changed()=>{},_=tokio::time::sleep(self.delay())=>{}}
+		let _ = tokio::time::timeout(self.delay(), stopping.changed()).await;
 	}
 
 	/// Wait for the next pass of a loop that the Supervisor cancels instead of stopping.
@@ -54,12 +64,13 @@ impl Passes {
 	async fn watched<T>(&self, pass: impl Future<Output = Result<T>>) -> Result<T> {
 		let started = Instant::now();
 		let mut pass = pin!(pass);
-		let mut age = tokio::time::interval_at(started + PASS_AGE_EVERY, PASS_AGE_EVERY);
+		let mut next_tick = started + PASS_AGE_EVERY;
 		let mut next_log = SLOW_PASS_LOG_EVERY;
 		let result = loop {
-			tokio::select! {
-				result = &mut pass => break result,
-				_ = age.tick() => {
+			let wait = next_tick.saturating_duration_since(Instant::now());
+			match tokio::time::timeout(wait, &mut pass).await {
+				Ok(result) => break result,
+				Err(_) => {
 					let elapsed = started.elapsed();
 					self.set_pass_age(elapsed.as_secs_f64());
 					if elapsed >= next_log {
@@ -69,6 +80,11 @@ impl Passes {
 							seconds = elapsed.as_secs(),
 							"background service pass has not finished"
 						);
+					}
+					let now = Instant::now();
+					next_tick += PASS_AGE_EVERY;
+					if next_tick <= now {
+						next_tick = now + PASS_AGE_EVERY;
 					}
 				}
 			}

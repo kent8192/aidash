@@ -29,7 +29,7 @@ impl WorkerEntryRepository<Access> for Entries<'_> {
 		scope: &mut Access,
 		run: &RunMetadata,
 		read_context: bool,
-	) -> Result<AgentConfig> {
+	) -> Result<aidash_application::authorization::execution::guard::AuthorizedRunTarget> {
 		authorize_guard(self.federation, run, scope, read_context)
 			.await
 			.map_err(Into::into)
@@ -45,6 +45,52 @@ impl WorkerEntryRepository<Access> for Entries<'_> {
 			run,
 			agent,
 		)
+		.await;
+		initialization.finish(result).await.map_err(Into::into)
+	}
+	async fn initialize_external(
+		&self,
+		scope: &Access,
+		run: &Run,
+		seat: &aidash_domain::external_agent::ExternalAgentSnapshot,
+	) -> Result<()> {
+		let mut initialization = Access::under_lease(scope).await?;
+		let result: crate::Result<()> = async {
+			// `authorize` just checked this Task with the lease that is still open. The authority
+			// here reaches only the Run's own Thread, so checking what the Task's creators read
+			// once more would refuse a Task whose creator works for a Run of another Thread.
+			let task = crate::apps::workspaces::repositories::goals::task(
+				&mut **initialization.tx,
+				run.task_id,
+				false,
+			)
+			.await?;
+			let thread = crate::capabilities::sessions::prepare_external_admission(
+				&self.federation.store,
+				&mut initialization,
+				&task,
+			)
+			.await?;
+			if thread.is_some()
+				&& crate::apps::execution::repositories::sessions::run_area(
+					&mut initialization,
+					run.id,
+				)
+				.await?
+				.is_none()
+			{
+				crate::capabilities::sessions::admit_external(
+					&self.federation.store,
+					&mut initialization,
+					&task,
+					run.id,
+					thread,
+					&seat.entry.id,
+				)
+				.await?;
+			}
+			Ok(())
+		}
 		.await;
 		initialization.finish(result).await.map_err(Into::into)
 	}

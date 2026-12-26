@@ -6,6 +6,23 @@ use aidash_domain::projection::{
 	native::{NativeMessage, check_model_turns, native_context},
 };
 
+/// A soft trigger must preserve the protected turn. A provider refusal
+/// enables the stronger reduction path tested by the recovery fixtures.
+fn reject_current(context: &mut Context, fitting: &Fitting<'_>) {
+	use aidash_domain::context::recovery::{InputRejection, InputShape, RejectedInput};
+	let request = fitting.budget.request(context, fitting.pinned);
+	context.recovery.retry_limit = fitting.policy.overflow_retries;
+	context.recovery.rejected.push(RejectedInput {
+		cause: InputRejection::ContextOverflow,
+		shape: InputShape {
+			projection: request.inference_digest(),
+			text_bytes: request.projection_bytes(),
+			compactions: context.compactions,
+			..Default::default()
+		},
+	});
+}
+
 fn call(id: &str) -> provider::ToolCall {
 	provider::ToolCall {
 		id: id.into(),
@@ -78,9 +95,8 @@ fn budget(window: usize) -> RequestBudget<'static> {
 		window,
 		instructions: "Work on the task",
 		tools: &[],
-		reply_room: 256,
+
 		projection: &NATIVE,
-		estimate: Default::default(),
 	}
 }
 
@@ -157,7 +173,7 @@ async fn native_summaries_absorb_whole_turns_and_keep_the_recent_ones() {
 	});
 	let window = budget(usize::MAX)
 		.request(&retained, &pinned)
-		.estimated_total_tokens()
+		.projection_bytes()
 		+ 2_000;
 	let budget = budget(window);
 	let policy = recovery_policy(true);
@@ -173,7 +189,6 @@ async fn native_summaries_absorb_whole_turns_and_keep_the_recent_ones() {
 		&summary_text(&[], &[], &[]),
 		Default::default(),
 		summarizer(),
-		1024,
 		&fitting,
 	)
 	.unwrap();
@@ -193,8 +208,8 @@ async fn native_summaries_absorb_whole_turns_and_keep_the_recent_ones() {
 }
 
 #[test]
-fn fitting_falls_back_to_the_newest_turn_before_pausing() {
-	let context = turns(3);
+fn only_a_provider_rejection_reduces_the_protected_tail_to_the_newest_turn() {
+	let mut context = turns(3);
 	let pinned = json!({"task": {"description": "x".repeat(500_000)}});
 	let budget = budget(100_000);
 	let policy = recovery_policy(true);
@@ -203,6 +218,11 @@ fn fitting_falls_back_to_the_newest_turn_before_pausing() {
 		pinned: &pinned,
 		policy: &policy,
 	};
+	assert!(matches!(
+		super::super::compact(&context, &fitting, fitting.budget.window, 0).unwrap(),
+		Compaction::Fits
+	));
+	reject_current(&mut context, &fitting);
 	let result = super::super::compact(&context, &fitting, fitting.budget.window, 0).unwrap();
 	let Compaction::NeedsSummary(plan, _) = result else {
 		panic!("older turns remain reducible")
@@ -281,7 +301,7 @@ fn a_compaction_step_drops_reasoning_only_before_the_protected_tail() {
 	let pinned = json!({});
 	let full = budget(usize::MAX)
 		.request(&context, &pinned)
-		.estimated_total_tokens();
+		.projection_bytes();
 	let budget = budget(full - 1);
 	let policy = recovery_policy(true);
 	let fitting = Fitting {
@@ -310,7 +330,7 @@ fn a_compaction_step_drops_reasoning_only_before_the_protected_tail() {
 
 #[test]
 fn turns_a_summary_absorbs_carry_no_reasoning_into_it() {
-	let context = turns_with_reasoning(3);
+	let mut context = turns_with_reasoning(3);
 	let pinned = json!({"task": {"description": "x".repeat(500_000)}});
 	let budget = budget(100_000);
 	let policy = recovery_policy(true);
@@ -319,6 +339,7 @@ fn turns_a_summary_absorbs_carry_no_reasoning_into_it() {
 		pinned: &pinned,
 		policy: &policy,
 	};
+	reject_current(&mut context, &fitting);
 	let Compaction::NeedsSummary(plan, _) =
 		super::super::compact(&context, &fitting, fitting.budget.window, 0).unwrap()
 	else {
@@ -391,7 +412,7 @@ async fn reasoning_stays_withheld_after_a_summary_absorbs_the_revoked_result() {
 	});
 	let window = budget(usize::MAX)
 		.request(&retained, &pinned)
-		.estimated_total_tokens()
+		.projection_bytes()
 		+ 2_000;
 	let budget = budget(window);
 	let policy = recovery_policy(true);
@@ -407,7 +428,6 @@ async fn reasoning_stays_withheld_after_a_summary_absorbs_the_revoked_result() {
 		&summary_text(&[], &[], &[]),
 		Default::default(),
 		summarizer(),
-		1024,
 		&fitting,
 	)
 	.unwrap();
@@ -432,7 +452,7 @@ fn reasoning_stays_withheld_after_offloading() {
 	let pinned = json!({});
 	let full = budget(usize::MAX)
 		.request(&context, &pinned)
-		.estimated_total_tokens();
+		.projection_bytes();
 	let budget = budget(full - 1);
 	let policy = recovery_policy(false);
 	let fitting = Fitting {
@@ -495,11 +515,11 @@ fn a_native_summary_request_continues_the_main_request() {
 		pruned: context.clone(),
 		absorbed,
 		people: vec![],
-		before_tokens: 0,
+		before_bytes: 0,
 	};
 	// Act
 	let main = budget.request(&context, &pinned);
-	let summary = summary_continuation(&plan, &fitting, 2048).unwrap();
+	let summary = summary_continuation(&plan, &fitting).unwrap();
 	// Assert: the same instructions and tools, the main messages through the
 	// last folded turn, then only the summary instruction.
 	assert_eq!(summary.instructions, main.instructions);
@@ -509,7 +529,7 @@ fn a_native_summary_request_continues_the_main_request() {
 		summary.response_format,
 		Some(aidash_domain::context::summary::SummaryContent::response_format())
 	);
-	assert_eq!(summary.max_output_tokens, 2048);
+	assert_eq!(summary.max_output_tokens, None);
 	let main = main.input_body()["messages"].as_array().unwrap().clone();
 	let sent = summary.input_body()["messages"].as_array().unwrap().clone();
 	let (last, prefix) = sent.split_last().unwrap();
@@ -554,11 +574,11 @@ fn a_main_request_with_provider_tools_is_never_continued() {
 		pruned: context.clone(),
 		absorbed,
 		people: vec![],
-		before_tokens: 0,
+		before_bytes: 0,
 	};
 	let pinned = json!({"task": {"id": "t"}});
 	let main = budget(usize::MAX).request(&context, &pinned);
-	assert!(super::super::continue_request(main.clone(), &plan, &pinned, 2048).is_some());
+	assert!(super::super::continue_request(main.clone(), &plan, &pinned).is_some());
 	let mut with_provider_tools = main;
 	with_provider_tools.provider_tools = vec![aidash_domain::tool::provider_tools::PinnedTool {
 		tool_type: "openrouter:web_search".into(),
@@ -567,13 +587,13 @@ fn a_main_request_with_provider_tools_is_never_continued() {
 			parameters: json!({}),
 		},
 	}];
-	assert!(super::super::continue_request(with_provider_tools, &plan, &pinned, 2048).is_none());
+	assert!(super::super::continue_request(with_provider_tools, &plan, &pinned).is_none());
 }
 
 #[test]
 fn equal_window_offloads_newest_turn_results_after_saving_and_reconstructing() {
 	// Arrange: one Model Turn whose two tool results each fit intake's 25%
-	// share alone, while together with instructions and reply room they exceed
+	// share alone, while together with instructions they exceed
 	// the equal fitting window.
 	let mut context = Context::default();
 	context.push(ContextEvent::Assistant {
@@ -589,16 +609,15 @@ fn equal_window_offloads_newest_turn_results_after_saving_and_reconstructing() {
 
 	let pinned = json!({"task": {"id": "t", "description": "Fit equal window"}});
 	let policy = recovery_policy(true);
-	let instructions = "i".repeat(75_000);
+	let instructions = "i".repeat(83_000);
 	let window = 100_000;
 	let budget = RequestBudget {
 		input_format: Default::default(),
 		window,
 		instructions: &instructions,
 		tools: &[],
-		reply_room: 4_000,
+
 		projection: &NATIVE,
-		estimate: Default::default(),
 	};
 	let fitting = Fitting {
 		budget: &budget,
@@ -606,13 +625,13 @@ fn equal_window_offloads_newest_turn_results_after_saving_and_reconstructing() {
 		policy: &policy,
 	};
 	assert!(!fitting.fits(&context));
-	assert!(
-		budget
-			.request(&context, &pinned)
-			.ensure_fits(window)
-			.is_err()
-	);
+	assert!(budget.request(&context, &pinned).projection_bytes() > window);
 
+	assert!(matches!(
+		super::super::compact(&context, &fitting, window, 1).unwrap(),
+		Compaction::Fits
+	));
+	reject_current(&mut context, &fitting);
 	// Act: equal intake and fitting windows still offload only the largest
 	// eligible result of the newest turn until the request fits.
 	let Compaction::Offloaded {
@@ -645,7 +664,7 @@ fn equal_window_offloads_newest_turn_results_after_saving_and_reconstructing() {
 		serde_json::from_value(serde_json::to_value(&*offloaded).unwrap()).unwrap();
 	assert!(fitting.fits(&reconstructed));
 	let request = budget.request(&reconstructed, &pinned);
-	request.ensure_fits(window).unwrap();
+	assert!(request.projection_bytes() <= window);
 	let aidash_domain::provider::ModelContext::Native(native) = &request.context else {
 		panic!("expected native request");
 	};
@@ -722,7 +741,6 @@ fn grouped_old_step_states_and_evidence_fit_and_survive_reconstruction(#[case] w
 			&summary_text(&[], &[], &[]),
 			Default::default(),
 			summarizer(),
-			1024,
 			&big_fitting,
 		)
 		.unwrap();
@@ -744,7 +762,7 @@ fn grouped_old_step_states_and_evidence_fit_and_survive_reconstruction(#[case] w
 	// baseline ungrouped history and individual headless markers.
 	let baseline_tokens = budget(usize::MAX)
 		.request(&context, &latest_pinned)
-		.estimated_total_tokens();
+		.projection_bytes();
 	let window = baseline_tokens / 2;
 	assert!(baseline_tokens > window);
 	let budget = budget(window);
@@ -774,7 +792,7 @@ fn grouped_old_step_states_and_evidence_fit_and_survive_reconstruction(#[case] w
 		serde_json::from_value(serde_json::to_value(&*offloaded).unwrap()).unwrap();
 	assert!(fitting.fits(&reconstructed));
 	let request = budget.request(&reconstructed, &latest_pinned);
-	request.ensure_fits(window).unwrap();
+	assert!(request.projection_bytes() <= window);
 	let aidash_domain::provider::ModelContext::Native(native) = &request.context else {
 		panic!("expected native request");
 	};
@@ -814,7 +832,7 @@ fn grouped_old_step_states_and_evidence_fit_and_survive_reconstruction(#[case] w
 }
 
 #[test]
-fn mandatory_content_over_window_pauses_with_context_unreducible() {
+fn mandatory_content_over_window_survives_optional_offloading() {
 	let mut context = Context::default();
 	let mut pinned = json!({
 		"task": {"description": "Mandatory"},
@@ -831,7 +849,7 @@ fn mandatory_content_over_window_pauses_with_context_unreducible() {
 		reasoning: None,
 	});
 	context.push(ContextEvent::tool(call("only"), json!("r".repeat(20_000))));
-	// Even after newest tool offload, mandatory instructions + reply room +
+	// Even after newest tool offload, mandatory instructions +
 	// un-inferred run_messages exceed the window, and no older turn exists.
 	let instructions = "i".repeat(30_000);
 	let window = 20_000;
@@ -840,9 +858,8 @@ fn mandatory_content_over_window_pauses_with_context_unreducible() {
 		window,
 		instructions: &instructions,
 		tools: &[],
-		reply_room: 4_000,
+
 		projection: &NATIVE,
-		estimate: Default::default(),
 	};
 	let policy = recovery_policy(true);
 	let fitting = Fitting {
@@ -851,20 +868,26 @@ fn mandatory_content_over_window_pauses_with_context_unreducible() {
 		policy: &policy,
 	};
 	let before = context.clone();
+	let Compaction::Offloaded {
+		context: smaller, ..
+	} = super::super::compact(&context, &fitting, window, 1).unwrap()
+	else {
+		panic!("expected an offloaded result");
+	};
 	assert!(matches!(
-		super::super::compact(&context, &fitting, window, 1),
-		Err(Error::Context(Failure::ContextUnreducible))
+		super::super::compact(&smaller, &fitting, window, 1),
+		Ok(Compaction::Fits)
 	));
 	assert_eq!(json!(context), json!(before));
 }
 
 #[test]
-fn equal_windows_recover_one_result_after_the_summary_without_changing_reply_room() {
+fn equal_windows_recover_one_result_after_the_summary_without_limiting_output() {
 	let pinned = json!({"task":{"description":"Continue the task plan"}});
 	let mut policy = recovery_policy(true);
 	policy.preserve_recent = 1;
 	let mut budget = budget(272_000);
-	budget.reply_room = 68_000;
+
 	budget.instructions = "";
 	let fitting = Fitting {
 		budget: &budget,
@@ -877,7 +900,6 @@ fn equal_windows_recover_one_result_after_the_summary_without_changing_reply_roo
 		&summary_text(&[], &[], &[]),
 		Default::default(),
 		summarizer(),
-		1024,
 		&fitting,
 	)
 	.unwrap();
@@ -913,6 +935,11 @@ fn equal_windows_recover_one_result_after_the_summary_without_changing_reply_roo
 		policy: &policy,
 	};
 	assert_eq!(fitting.size(&context), budget.window + 1);
+	assert!(matches!(
+		super::super::compact(&context, &fitting, budget.window, 108).unwrap(),
+		Compaction::Fits
+	));
+	reject_current(&mut context, &fitting);
 	let Compaction::Offloaded {
 		context: reduced,
 		batch,
@@ -929,9 +956,67 @@ fn equal_windows_recover_one_result_after_the_summary_without_changing_reply_roo
 		matches!(context.events().last(), Some(ContextEvent::Tool {result,..}) if result == &original)
 	);
 	assert!(fitting.fits(&reduced));
-	assert_eq!(budget.request(&reduced, &pinned).max_output_tokens, 68_000);
+	assert_eq!(budget.request(&reduced, &pinned).max_output_tokens, None);
 	assert!(matches!(
 		super::super::compact(&reduced, &fitting, budget.window, 108),
 		Ok(Compaction::Fits)
 	));
+}
+
+#[test]
+fn compaction_bounds_the_observations_of_a_pinned_run() {
+	use aidash_domain::projection::rollout::{Features, Pin};
+	// Arrange: a pinned Run whose observations exceed their budget. The last
+	// one has not reached an inference yet.
+	let mut context = turns(1);
+	context.cache_pin = Some(Pin {
+		features: Features {
+			rendering: true,
+			..Default::default()
+		},
+		task_state: false,
+		salt_version: 1,
+	});
+	let observe = |context: &mut Context, seq: i64| {
+		crate::execution::record_media_observation(context, &"o".repeat(2000), Some(seq), 512);
+	};
+	for seq in 1..=20 {
+		observe(&mut context, seq);
+	}
+	context.journal.inferred_through = context.journal.head;
+	observe(&mut context, 21);
+	let observed = |context: &Context| -> Vec<i64> {
+		context
+			.events()
+			.filter_map(|event| match event {
+				ContextEvent::ModelMediaObservation { through_seq, .. } => *through_seq,
+				_ => None,
+			})
+			.collect()
+	};
+	assert_eq!(observed(&context).len(), 21);
+	let pinned = json!({});
+	let policy = policy::Effective::of(None);
+	let size = budget(usize::MAX)
+		.request(&context, &pinned)
+		.projection_bytes();
+	let limited = budget(size - 1);
+	let fitting = Fitting {
+		budget: &limited,
+		pinned: &pinned,
+		policy: &policy,
+	};
+	let rewrites = context.prefix_rewrites();
+	// Act
+	let Compaction::Offloaded {
+		context: compacted, ..
+	} = compact(&context, &fitting, 8192, 1).unwrap()
+	else {
+		panic!("the observations can be trimmed")
+	};
+	// Assert: only the newest observation stays and the rewrite is declared.
+	assert_eq!(observed(&compacted), [21]);
+	assert_eq!(compacted.prefix_rewrites(), rewrites + 1);
+	assert!(compacted.offloaded.is_some());
+	assert!(fitting.fits(&compacted));
 }
