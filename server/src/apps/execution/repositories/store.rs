@@ -5357,7 +5357,6 @@ impl Store {
 		}
 		if effects.close_terminal_resources {
 			super::subnodes::lock_for_end(tx, saved.id).await?;
-			InferenceUsage::abandon_at_end(tx.as_mut(), saved.id).await?;
 			HumanRequestRecord::close_for_run(tx.as_mut(), saved.id).await?;
 			crate::authorization::execution::conductor::journal::record_run_ended_in(
 				&mut **tx,
@@ -5809,7 +5808,6 @@ tx.as_mut(),
 			}
 			crate::apps::execution::models::RunLease::release(tx.as_mut(), run.id, worker).await?;
 		};
-		InferenceUsage::abandon_at_end(tx.as_mut(), run.id).await?;
 		let wakes = super::interventions::transition(
 			&mut **tx,
 			run.id,

@@ -13,7 +13,9 @@
 use super::{abandoned_children_in, by_attempt_in, by_id_in, latest_for_task_in, record_in};
 use crate::{
 	Error, Result,
-	apps::execution::models::{Invocation, invocation_records::invocation_id_for_key},
+	apps::execution::models::{
+		InferenceUsage, Invocation, RunLease, invocation_records::invocation_id_for_key,
+	},
 	apps::workspaces::repositories::{
 		goals,
 		lineage::{self, outputs},
@@ -1191,10 +1193,13 @@ impl RunEnd {
 			update,
 		)
 		.await?;
-		if saved.is_some()
-			&& let Some(transition) = transition
-		{
-			record_in(tx, &self.attempt.tenant, self.attempt.task, &transition).await?;
+		if saved.is_some() {
+			if let Some(transition) = transition {
+				record_in(tx, &self.attempt.tenant, self.attempt.task, &transition).await?;
+			}
+			// No next lease can recover a dispatch after this write, including
+			// when the Task already settled or no worker owns the transition.
+			InferenceUsage::abandon_at_end(tx, run).await?;
 		}
 		Ok(saved)
 	}
@@ -1394,6 +1399,7 @@ pub(crate) async fn apply_in(
 		end.commit_in(&mut *tx, &ending, &mut update)
 			.await?
 			.ok_or_else(|| Error::Conflict("Run changed".into()))?;
+		RunLease::clear(tx, run).await?;
 	}
 	by_id_in(tx, tenant, settled)
 		.await?
