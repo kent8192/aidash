@@ -127,6 +127,7 @@ class WorkflowInvariantsTests(unittest.TestCase):
         self, script: str, *, live_pr: dict, runs: list[dict], extra_env: dict,
         live_pr_after_listing: dict | None = None,
         run_details: dict | None = None,
+        branch_prs: list | None = None,
         live_pr_after_run_detail: dict | None = None,
     ) -> list[int]:
         with tempfile.TemporaryDirectory() as tmp:
@@ -139,6 +140,7 @@ class WorkflowInvariantsTests(unittest.TestCase):
                 "runs": runs,
                 "live_pr_after_listing": live_pr_after_listing,
                 "run_details": run_details or {},
+                "branch_prs": branch_prs,
                 "live_pr_after_run_detail": live_pr_after_run_detail or {},
             }))
             gh = tmp_path / "gh"
@@ -155,6 +157,15 @@ if "--method" in args and "POST" in args:
     items.append(rid)
     p.write_text(json.dumps(items))
     print("{}")
+elif "/pulls?" in args[-1]:
+    from urllib.parse import urlparse, parse_qs
+    query = parse_qs(urlparse(args[-1]).query)
+    assert query["head"] == ["kent8192:fix/example"]
+    assert query["state"] == ["all"] and int(query["per_page"][0]) >= 2
+    if os.environ.get("RERUN_DURING_LOOKUP"):
+        state["run_details"]["50"] = {**state["runs"][0], "run_attempt": 2}
+        state_path.write_text(json.dumps(state))
+    print(json.dumps(state["branch_prs"]))
 elif "/pulls/" in args[-1]:
     print(json.dumps(state["live_pr"]))
 elif "/actions/runs/" in args[-1]:
@@ -386,6 +397,52 @@ else:
         )
         with self.subTest(case="refresh-before-cancel"):
             self.assertEqual(cancelled, [1001])
+
+    def test_merged_pr_with_empty_run_associations_requires_unique_live_proof(self):
+        lifecycle = (WORKFLOWS / "pr-lifecycle.yml").read_text()
+        script = textwrap.dedent(re.search(r"<<'PY'\n(.*?)\n\s*PY\n", lifecycle, re.DOTALL).group(1))
+        head = {"sha": "1" * 40, "ref": "fix/example", "repo": {"id": 99}}
+        merged = {
+            "number": 42, "state": "closed", "head": head, "base": {"ref": "develop/0.1.0"},
+            "created_at": "2026-12-25T01:00:00Z", "merged_at": "2026-12-25T02:00:00Z",
+            "closed_at": "2026-12-25T02:00:00Z",
+        }
+        env = {
+            "PR_ACTION": "closed", "EVENT_TIMESTAMP": merged["closed_at"],
+            "EVENT_HEAD_SHA": head["sha"], "EVENT_HEAD_REF": head["ref"],
+            "EVENT_BASE_REF": merged["base"]["ref"],
+        }
+        run = {
+            "name": "CI", "path": ".github/workflows/ci.yml", "id": 50, "status": "queued",
+            "event": "pull_request", "head_repository": head["repo"], "head_branch": head["ref"],
+            "head_sha": head["sha"], "run_attempt": 1, "created_at": "2026-12-25T01:30:00Z",
+            "pull_requests": [],
+        }
+        desktop = {**run, "name": "Desktop", "path": ".github/workflows/desktop.yml", "id": 51}
+        cases = [
+            run, desktop, {**run, "id": 52, "head_sha": "2" * 40},
+            {**run, "id": 53, "head_branch": "fix/other"}, {**run, "id": 54, "run_attempt": 2},
+            {**run, "id": 55, "head_repository": {"id": 98}}, {**run, "id": 56, "event": "push"},
+            {**run, "id": 57, "created_at": merged["closed_at"]},
+            {**run, "id": 58, "created_at": "2026-12-25T00:30:00Z"},
+            {**run, "id": 59, "path": ".github/workflows/other.yml"},
+        ]
+        self.assertEqual(self._run_lifecycle_script(
+            script, live_pr=merged, runs=cases, branch_prs=[merged], extra_env=env,
+        ), [50, 51])
+        for changes in (
+            {"branch_prs": []},
+            {"branch_prs": [merged, {**merged, "number": 43}]},
+            {"live_pr": {**merged, "merged_at": None}},
+            {"live_pr": {**merged, "state": "open"}},
+            {"live_pr": {**merged, "head": {**head, "sha": "3" * 40}}},
+            {"run_details": {"50": {**run, "run_attempt": 2}}},
+            {"extra_env": {**env, "RERUN_DURING_LOOKUP": "1"}},
+            {"extra_env": {**env, "PR_ACTION": "edited", "OLD_BASE_REF": "feat/parent"}},
+        ):
+            with self.subTest(changes=changes):
+                args = dict(live_pr=merged, runs=[run], branch_prs=[merged], extra_env=env)
+                self.assertEqual(self._run_lifecycle_script(script, **{**args, **changes}), [])
 
     def test_pr_lifecycle_uses_actual_retarget_webhook_shape(self):
         lifecycle = (WORKFLOWS / "pr-lifecycle.yml").read_text()
