@@ -481,7 +481,12 @@ async fn sweep_node_loss_applies_to_free_pods_before_replaying_the_busy_one(
 		},
 	};
 	*reply.lock().unwrap() = json!({"boot":Uuid::new_v4(),"next":9,"observed_at":now.timestamp(),"settled_at":now.timestamp(),"complete":false,"observations":[lost]});
-	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let mut holder = rig
+		.store
+		.control_pool
+		.begin_elsewhere(&rig.scope)
+		.await
+		.unwrap();
 	assert_eq!(
 		crate::database::lock_order::queries::query_all_models::<TaskPod>(
 			&mut *holder,
