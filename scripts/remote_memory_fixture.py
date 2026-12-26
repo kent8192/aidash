@@ -9,6 +9,31 @@ LOCK = threading.Condition()
 STATE = {"hold_embedding": False, "hold_inference": False, "requests": [], "errors": []}
 
 
+def native_context(body):
+    """Read the Task and current Home receipt from Native Chat envelopes."""
+    task = receipt = None
+    for message in body["messages"]:
+        if message["role"] != "user":
+            continue
+        content = message["content"]
+        parts = [{"type": "text", "text": content}] if isinstance(content, str) else content
+        for part in parts:
+            if part["type"] != "text":
+                continue
+            envelope = json.loads(part["text"])
+            if envelope["source"] == "task":
+                task = envelope["content"]
+            elif envelope["source"] == "step":
+                # A new step supersedes earlier receipts. The request envelope
+                # can also supply volatile fields after the step in history.
+                if envelope["provenance"]["scope"] == "step":
+                    receipt = None
+                if "semantic_memory" in envelope["content"]:
+                    receipt = envelope["content"]["semantic_memory"]
+    assert task is not None, "missing Native Task envelope"
+    return task, receipt
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -52,21 +77,30 @@ class Handler(BaseHTTPRequestHandler):
                                         "usage": {"prompt_tokens": 1, "total_tokens": 1}})
             assert self.path == "/v1/chat/completions", self.path
             assert not self.headers.get("Authorization"), "subject/peer/provider credentials must not be forwarded to the unsigned model"
-            context = json.loads(body["messages"][1]["content"])
-            current = context["current"]
-            task = current["task"]
+            task, semantic = native_context(body)
             parent = task["title"] == "Generated origin"
+            if not parent:
+                assert semantic, "missing required Home receipt"
+                assert semantic["home_node"] == self.server.home_node, semantic
+                assert "DO NOT DISCLOSE" not in json.dumps(semantic), semantic
+                assert semantic["executor"].startswith(self.server.executor_node + "/agents/"), semantic
+                ordinary = semantic["executor"] == self.server.executor_node + "/agents/research@1.0.0"
+                # Thread previews also contain the markers. Only the matches
+                # bound to this receipt's exact source revisions count.
+                markers = {None: "ochre falcon"}
+                if ordinary:
+                    markers[semantic["executor"]] = "silver fern"
+                matches = semantic["result"]["matches"]
+                assert len(semantic["sources"]) == len(matches) == len(markers), semantic
+                assert all(item["revision"] > 0 for item in semantic["sources"]), semantic
+                reads = {(item["entry_id"], item["revision"]) for item in semantic["sources"]}
+                assert reads == {(item["entry_id"], item["revision"]) for item in matches}, semantic
+                assert {item["agent"] for item in matches} == markers.keys(), semantic
+                assert all(markers[item["agent"]] in item["text"] for item in matches), semantic
             with LOCK:
                 previous = sum(r["kind"] == "parent" and r["task"] == task["id"] for r in STATE["requests"])
                 STATE["requests"].append({"kind": "parent" if parent else "inference", "task": task["id"], "body": body})
                 if not parent:
-                    semantic = current["semantic_memory"]
-                    encoded = json.dumps(semantic)
-                    assert semantic["home_node"] == self.server.home_node, semantic
-                    assert "ochre falcon" in encoded and "DO NOT DISCLOSE" not in encoded, semantic
-                    assert semantic["executor"].startswith(self.server.executor_node + "/agents/"), semantic
-                    assert semantic["sources"] and semantic["result"]["matches"], semantic
-                    assert all(item["revision"] > 0 for item in semantic["sources"]), semantic
                     LOCK.wait_for(lambda: not STATE["hold_inference"], timeout=300)
             if parent:
                 if previous == 0:

@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from transaction_cluster_acceptance import ADMINISTRATOR, PEER_SUBJECT, Cluster, ROOT, now
+from transaction_cluster_acceptance import ADMINISTRATOR, MODEL_FIXTURE_ORIGIN, PEER_SUBJECT, Cluster, ROOT, now
 from cluster_runtime import fixture_runtime
 
 
@@ -59,7 +59,12 @@ class RemoteMemory(Cluster):
             with urllib.request.urlopen(request, timeout=25) as response:
                 return response.status, json.load(response)
         except urllib.error.HTTPError as error:
-            return error.code, json.load(error)
+            # Request deserialization failures can be plain text.
+            reason = error.read().decode(errors="replace")
+            try:
+                return error.code, json.loads(reason)
+            except json.JSONDecodeError:
+                return error.code, reason
 
     @staticmethod
     def ok(response):
@@ -162,6 +167,11 @@ class RemoteMemory(Cluster):
         self.entries[node][name] = stored
         return stored
 
+    def deployment(self, node):
+        # Registry targets and generation provider pins name the Deployment.
+        # Grants, peer mappings and Agent subjects use the full Node address.
+        return self.nodes[node]["address"].removesuffix("/" + self.nodes[node]["node"])
+
     def configure(self):
         # Aidash assigns Tenant names, so each Deployment's Tenant is created first.
         self.tenants = [self.nodes[node]["tenant"] for node in range(2)]
@@ -180,11 +190,31 @@ class RemoteMemory(Cluster):
             # administrator writes the Peer Mapping, through a browser Mapping (#484).
             peer = self.issue_credential(node, self.tenants[node], PEER_SUBJECT)
             self.ok(self.administer(node, f"/api/authorization/{self.tenants[node]}/peer-mappings", {"node": self.nodes[node]["node"], "source_node": self.nodes[1 - node]["address"], "source_subject": "alice", "credential_id": peer["credential"]["id"], "enabled": True, "expected_revision": 0}))
-            self.register(node, "model", "model", {"provider": "openai_compatible", "model_id": "fixture", "endpoint": "http://provider:8080/v1", "context_window": 128000, "provider_max_output_tokens": 4096, "modalities": ["text"], "cost": {}})
-            self.register(node, "memory", "home-memory", {"schema_version": 1, "source": {"adapter": "semantic_memory"}})
-            self.register(node, "agent", "research", {"model": {"id": "model", "version": "1.0.0"}, "instructions": "Use approved Home memory", "bindings": [{"kind": "memory", "target": {"registry_deployment": f"aidash://tx-{node:02}", "id": "home-memory", "version": "1.0.0"}, "narrow": {}}], "remove_default": []})
-        self.embedding = {"provider": "openai_compatible", "endpoint": "http://provider:8080/v1", "model": "home-vector", "model_version": "1", "dimensions": 3}
-        self.register(0, "embedding", "home-embedding", self.embedding)
+            model = self.register(node, "model", "model", {
+                "provider": "openai_compatible", "model_id": "fixture", "endpoint": MODEL_FIXTURE_ORIGIN + "/v1",
+                "context_window": 128000, "provider_max_output_tokens": 4096, "modalities": ["text"], "cost": {},
+            })
+            source = self.register(node, "source", "thread-retrieval", {
+                "schema_version": 1, "source": {"adapter": "workspace_retrieval"},
+            })
+            self.register(node, "agent", "research", {
+                "model": ref(model), "instructions": "Use approved Home memory",
+                "bindings": [{"kind": "source", "target": {"registry_deployment": self.deployment(node), **ref(source)},
+                              "narrow": {}}],
+                "remove_default": [],
+            })
+        self.embedding = ref(self.register(0, "embedding", "home-embedding", {
+            "provider": "openai_compatible", "endpoint": MODEL_FIXTURE_ORIGIN + "/v1",
+            "model": "home-vector", "model_version": "1", "dimensions": 3,
+        }))
+        # Select the Home Tenant's embedding before it has any Thread indexes.
+        administrator = self.administrator(0)
+        path = f"/api/tenants/{self.tenants[0]}/embedding-settings"
+        current = self.ok(administrator.call("GET", path))["settings"]
+        selected = self.ok(administrator.call("PUT", path, {
+            "embedding": self.embedding, "expected_revision": current["revision"], "confirm": True,
+        }))["settings"]
+        assert selected["active"] == self.embedding and selected["pending"] is None, selected
 
     def open_node_thread(self, title, request):
         return self.ok(self.user(0, "/api/threads", self.node_thread_payload(0, title, request)))
@@ -193,26 +223,41 @@ class RemoteMemory(Cluster):
         opened = self.open_node_thread("Remote memory acceptance", "Find the relevant non-keyword archive marker")
         thread = opened["id"]
         self.ok(self.user(0, f"/api/threads/{thread}/semantic/index", {"expected_revision": 0, "spec": {
-            "embedding": self.embedding, "vector": {"provider": "postgres", "endpoint": "local", "credential_env": None},
+            "vector": {"provider": "postgres", "endpoint": "local", "credential_env": None},
             "enabled": True, "auto_context": True, "max_sources": 100, "max_results": 10, "max_result_tokens": 4096, "max_input_bytes": 32768}}))
         entries = []
         for key, owner, text in [("shared", None, "Iridium archive marker: ochre falcon."),
                                  ("exact", f"{self.nodes[1]['address']}/agents/research@1.0.0", "Exact executor marker: silver fern."),
                                  ("other-node", f"{self.nodes[0]['address']}/agents/research@1.0.0", "DO NOT DISCLOSE: Home Agent scope."),
                                  ("other-version", f"{self.nodes[1]['address']}/agents/research@1.0.1", "DO NOT DISCLOSE: other definition version.")]:
-            entries.append(self.ok(self.user(0, f"/api/threads/{thread}/semantic/entries", {"key": key, "expected_revision": 0, "source": {"kind": "memory", "text": text}, "agent": owner, "metadata": {}})))
-        self.until(lambda: all(e["state"] == "READY" for e in self.ok(self.user(0, f"/api/threads/{thread}/semantic/entries"))["entries"]), "Home index ready")
+            # Workspace Retrieval only considers indexed Thread records here.
+            message = self.ok(self.user(0, f"/api/threads/{thread}/channel-messages", {
+                "content": text, "idempotency_key": str(uuid.uuid4()),
+            }))["message"]
+            entries.append(self.ok(self.user(0, f"/api/threads/{thread}/semantic/entries", {
+                "key": key, "expected_revision": 0, "source": {"kind": "message", "id": message["id"]},
+                "agent": owner, "metadata": {},
+            })))
+        expected = {entry["id"] for entry in entries}
+        assert len(expected) == len(entries)
+
+        def indexed():
+            listed = self.ok(self.user(0, f"/api/threads/{thread}/semantic/entries"))["entries"]
+            return (expected <= {entry["id"] for entry in listed}
+                    and all(entry["state"] == "READY" for entry in listed))
+
+        self.until(indexed, "all four scoped Home entries ready")
         return opened, entries[0]
 
     def activate(self, task, agent):
         grant = str(uuid.uuid4())
         payload = {"id": grant, "node_id": self.nodes[1]["address"], "agent": agent, "ttl_seconds": 1800,
-                   "semantic": {"mode": "required_home", "embedding": {"id": "home-embedding", "version": "1.0.0"}}}
+                   "semantic": {"mode": "required_home", "embedding": self.embedding}}
         self.ok(self.user(0, f"/api/tasks/{task}/remote-grants", payload))
         activated = self.ok(self.user(0, f"/api/tasks/{task}/remote-grants/{grant}/activate", {}))
         replay = self.ok(self.user(0, f"/api/tasks/{task}/remote-grants/{grant}/activate", {}))
-        assert replay["admission_id"] == activated["admission_id"]
-        return grant, activated["admission_id"]
+        assert replay["run_id"] == replay["admission_id"] == activated["run_id"] == activated["admission_id"]
+        return grant, activated["run_id"]
 
     def finish(self, task, run):
         def complete():
@@ -252,7 +297,7 @@ class RemoteMemory(Cluster):
 
     def descriptor(self, node, name):
         entry = self.entries[node][name]
-        return {"node_id": self.nodes[node]["address"], "entry": ref(entry), "digest": digest(entry), "configuration_digest": digest(entry["config"])}
+        return {"node_id": self.deployment(node), "entry": ref(entry), "digest": digest(entry), "configuration_digest": digest(entry["config"])}
 
     def generated_task(self, opened, policy_suffix=""):
         thread = opened["id"]
@@ -264,7 +309,7 @@ class RemoteMemory(Cluster):
         parent = copy.deepcopy(common)
         parent["template"] = copy.deepcopy(self.entries[0]["research"])
         parent["template"]["capabilities"] = [capability]
-        parent["embedding"] = {"provider": {"id": "home-embedding", "version": "1.0.0"}, "calls_per_agent": 10, "call_budget": 40}
+        parent["embedding"] = {"provider": self.embedding, "calls_per_agent": 10, "call_budget": 40}
         parent["remote"] = {"inference": [self.descriptor(1, "model")]}
         self.ok(self.user(0, f"/api/generation/{self.tenants[0]}/policies/{parent_policy}", {"expected_revision": 0, "spec": parent}))
         parent_task = self.ok(self.user(0, f"/api/threads/{thread}/tasks", {"title": "Generated origin", "description": "Delegate scoped memory research",
