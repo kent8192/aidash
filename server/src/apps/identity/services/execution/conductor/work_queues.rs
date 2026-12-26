@@ -1582,30 +1582,29 @@ async fn record_pass_lineage(
 	.await
 }
 
-async fn require_image_reader(
+async fn image_reader_gap(
 	access: &mut Access,
 	f: &Federation,
 	reader: &str,
 	binding: Option<&aidash_domain::topology::journal::ParticipantBinding>,
-) -> Result<()> {
+) -> Result<Option<String>> {
 	let unavailable = || {
-		Error::ToolRefused(
-			QueueRefusal::NotAccepted {
-				words: format!(
-					"Participant {reader} requires original page images. Apply a revision with an image-capable model and a current image/png route."
-				),
-			}
-			.refused(),
+		format!(
+			"Participant {reader} requires original page images. Apply a revision with an image-capable model and a current image/png route."
 		)
 	};
-	let binding = binding.ok_or_else(unavailable)?;
-	let agent = crate::apps::registry::models::Definition::read_in_unlocked(
+	let Some(binding) = binding else {
+		return Ok(Some(unavailable()));
+	};
+	let Some(agent) = crate::apps::registry::models::Definition::read_in_unlocked(
 		&mut **access.tx,
 		&binding.agent.id,
 		&binding.agent.version,
 	)
 	.await?
-	.ok_or_else(unavailable)?;
+	else {
+		return Ok(Some(unavailable()));
+	};
 	let snapshot = super::bindings::snapshot_mode(
 		&mut access.tx,
 		&access.node_id,
@@ -1617,20 +1616,34 @@ async fn require_image_reader(
 	)
 	.await?;
 	if !snapshot.model_reads_page_images() {
-		return Err(unavailable());
+		return Ok(Some(unavailable()));
+	}
+	Ok(None)
+}
+
+async fn require_image_reader(
+	access: &mut Access,
+	f: &Federation,
+	reader: &str,
+	binding: Option<&aidash_domain::topology::journal::ParticipantBinding>,
+) -> Result<()> {
+	if let Some(words) = image_reader_gap(access, f, reader, binding).await? {
+		return Err(Error::ToolRefused(
+			QueueRefusal::NotAccepted { words }.refused(),
+		));
 	}
 	Ok(())
 }
 
-async fn validate_image_items(
+async fn image_items_gap(
 	access: &mut Access,
 	f: &Federation,
 	state: &Saved,
 	queue: &aidash_domain::topology::LoadBalancing,
 	specs: &[QueueItemSpec],
-) -> Result<()> {
+) -> Result<Option<String>> {
 	if specs.is_empty() {
-		return Ok(());
+		return Ok(None);
 	}
 	let readers: BTreeSet<_> = queue
 		.evidence_requirements
@@ -1644,7 +1657,24 @@ async fn validate_image_items(
 			.topology
 			.as_ref()
 			.and_then(|topology| topology.bindings.get(reader));
-		require_image_reader(access, f, reader, binding).await?;
+		if let Some(words) = image_reader_gap(access, f, reader, binding).await? {
+			return Ok(Some(words));
+		}
+	}
+	Ok(None)
+}
+
+async fn validate_image_items(
+	access: &mut Access,
+	f: &Federation,
+	state: &Saved,
+	queue: &aidash_domain::topology::LoadBalancing,
+	specs: &[QueueItemSpec],
+) -> Result<()> {
+	if let Some(words) = image_items_gap(access, f, state, queue, specs).await? {
+		return Err(Error::ToolRefused(
+			QueueRefusal::NotAccepted { words }.refused(),
+		));
 	}
 	Ok(())
 }
@@ -2441,17 +2471,30 @@ async fn cancel_items_failing_evidence(
 			return Ok(());
 		}
 		let rec = &proposed.items[&item_id];
-		// The queue already accepted this item. Admission-only rules added since
-		// then must not cancel it.
-		let Err(error) =
-			balancing.validate_item_evidence(&state.document, &rec.spec, ValidationMode::Replay)
-		else {
-			return Ok(());
-		};
+		let spec = rec.spec.clone();
 		let entries = if rec.entries.is_empty() {
 			[rec.entry.clone()].into_iter().collect()
 		} else {
 			rec.entries.clone()
+		};
+		// The queue already accepted this item. Admission-only rules added since
+		// then must not cancel it, but replay-invalid evidence or loss of a
+		// required page-image capability cancels only this item durably with an
+		// actionable Conductor notice so unaffected siblings can proceed (#1593).
+		let error = match balancing.validate_item_evidence(
+			&state.document,
+			&spec,
+			ValidationMode::Replay,
+		) {
+			Err(error) => error.to_string(),
+			Ok(()) => {
+				match image_items_gap(access, f, state, balancing, std::slice::from_ref(&spec))
+					.await?
+				{
+					Some(words) => words,
+					None => return Ok(()),
+				}
+			}
 		};
 		if !attempted.insert(item_id.clone()) {
 			// Cancellation left the item runnable; refuse as before rather than loop.
