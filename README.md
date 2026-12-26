@@ -391,6 +391,8 @@ Independent reads in one model response can run concurrently when both the Agent
 
 A Task can have a Goal that a separate model judges against the working Agent’s transcript. Its final answer and Deliverable appear in a Completion Message. See [Task Goals and Completion Messages](docs/features/goals.md).
 
+`POST /api/threads/{id}/tasks` returns HTTP 400 if the proposed parent and dependency edges would form a cycle. The Thread keeps its previous Tasks and dependencies. Change the parent or dependencies before resubmitting.
+
 Tools are immutable Registry descriptors with provider-owned behavior and a JSON Schema for arguments. For an HTTP integration, register this configuration on its exact Node:
 
 ```json
