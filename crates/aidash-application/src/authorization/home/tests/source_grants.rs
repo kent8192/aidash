@@ -99,9 +99,6 @@ impl GrantRepository for SourceRepository {
 	) -> crate::ports::federation::dependencies::Check {
 		panic!("no dependency edges in this fixture")
 	}
-	fn source_node_id(&self) -> &str {
-		"aidash://home"
-	}
 	fn source_identity(&self) -> Option<ExecutionPrincipal> {
 		HomeRepository::identity(&self.repository)
 	}
