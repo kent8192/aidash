@@ -1191,6 +1191,100 @@ async fn crash_between_kube_create_and_allocation_registration_fails_closed_on_d
 }
 
 #[tokio::test]
+async fn replayed_release_on_ack_attempt_does_not_reconcile_against_old_allocation() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server =
+		Server::start_with(&cluster, root.path(), json!({"disk_limit_percent": 100})).await;
+	let op = Uuid::new_v4();
+	let pod_name = format!("operation-{op}");
+
+	// 1. Complete and ACK a release_on_ack=true job so its document record is removed
+	// while its historical allocation record stays on disk.
+	let mut first = extraction(op, b"first attempt");
+	first["release_on_ack"] = json!(true);
+	let (s1, done1) = server.exchange("/v2/document-jobs", Some(&first)).await;
+	assert_eq!(s1, 200, "{done1}");
+	assert_eq!(done1["status"], "completed", "{done1}");
+	assert_eq!(done1["termination_confirmed"], true, "{done1}");
+	let (ack_s, ack_body) = server
+		.exchange(
+			&format!("/v2/document-jobs/{op}/ack"),
+			Some(&json!({"result_digest": done1["result_digest"]})),
+		)
+		.await;
+	assert_eq!(ack_s, 200, "{ack_body}");
+	assert!(
+		!root
+			.path()
+			.join(format!("isolated/document-{op}.json"))
+			.exists()
+	);
+	let allocs = root.path().join("allocations");
+	let first_alloc_count = std::fs::read_dir(&allocs)
+		.into_iter()
+		.flatten()
+		.flatten()
+		.filter(|entry| {
+			std::fs::read_to_string(entry.path())
+				.ok()
+				.and_then(|text| serde_json::from_str::<Value>(&text).ok())
+				.is_some_and(|v| v["operation_id"] == op.to_string())
+		})
+		.count();
+	assert_eq!(
+		first_alloc_count, 1,
+		"first completed allocation must remain on disk"
+	);
+
+	// 2. Replay the same operation ID (new attempt), pause right after kube.create()
+	// and before register_allocation(), then crash and disappear the second Pod.
+	let hold = Cluster::arm(&cluster.pod_created);
+	let mut second = extraction(op, b"second attempt");
+	second["release_on_ack"] = json!(true);
+	let worker = server.send("/v2/document-jobs", Some(&second)).await;
+	hold.entered().await;
+	assert!(cluster.pod(&pod_name).is_some());
+	assert!(
+		root.path()
+			.join(format!("isolated-intents/{op}.json"))
+			.exists(),
+		"second attempt create intent must be persisted before kube.create()"
+	);
+
+	let crash_root = tempfile::tempdir().unwrap();
+	copy_dir_recursive(root.path(), crash_root.path());
+	cluster.evict(&pod_name);
+	server.shutdown().await;
+	drop(worker);
+	hold.release();
+
+	// 3. Restart must NOT clear the second attempt's pending intent using the first
+	// attempt's allocation; it must stay unconfirmed until real proof arrives.
+	let job = format!("/v2/document-jobs/{op}");
+	let cancel = format!("{job}/cancel");
+	let restarted = Server::start_with(
+		&cluster,
+		crash_root.path(),
+		json!({"disk_limit_percent": 100}),
+	)
+	.await;
+	assert_eq!(restarted.call("/v3/health", None).await["verified"], false);
+	assert_eq!(restarted.exchange(&cancel, Some(&json!({}))).await.0, 503);
+	let receipt = restarted.call(&job, None).await;
+	assert_eq!(receipt["termination_confirmed"], false, "{receipt}");
+	assert_ne!(receipt["status"], "cancelled", "{receipt}");
+	assert!(
+		crash_root
+			.path()
+			.join(format!("isolated-intents/{op}.json"))
+			.exists(),
+		"pending intent for second attempt must not be cleared by first attempt's allocation"
+	);
+	restarted.shutdown().await;
+}
+
+#[tokio::test]
 async fn definitive_kube_create_refusal_does_not_strand_admission_across_restart() {
 	for status_code in [422_u16, 403_u16] {
 		let root = tempfile::tempdir().unwrap();

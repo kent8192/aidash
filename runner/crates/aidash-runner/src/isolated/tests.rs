@@ -660,6 +660,170 @@ async fn outputs_are_written_once_there_is_space() {
 }
 
 #[tokio::test]
+async fn create_intent_disk_full_cancelled_and_released_never_creates_pod() {
+	for mode in [
+		"cancel_and_ack",
+		"cancel_ack_and_replace",
+		"before_create_fence",
+	] {
+		let root = tempfile::tempdir().unwrap();
+		let kube = RaceKube::default();
+		let controller = admitted(&kube, root.path()).await;
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		let server = tokio::spawn(
+			axum::serve(
+				listener,
+				crate::routes(controller.clone())
+					.layer(axum::Extension(crate::listener::Access::Full)),
+			)
+			.into_future(),
+		);
+
+		let op = Uuid::new_v4();
+		let payload = b"cancel-release-create-intent";
+		let mut job = extraction(op, payload, payload.len());
+		job.release_on_ack = true;
+		let body = serde_json::to_value(&job).unwrap();
+		let cancel_path = format!("/v2/document-jobs/{op}/cancel");
+		let ack_path = format!("/v2/document-jobs/{op}/ack");
+
+		if mode == "before_create_fence" {
+			// Pause right between the outer active check and acquiring the create fence.
+			let mut held = Held::new(Pause::BeforeCreateFence, op);
+			let mut worker = tokio::spawn(async move {
+				http_exchange(addr, "POST", "/v2/document-jobs", Some(&body)).await
+			});
+			held.reached(&mut worker).await;
+
+			// Cancel and ACK (deleting the release_on_ack record) while worker is paused.
+			let (cs, cancelled) = http_exchange(addr, "POST", &cancel_path, Some(&json!({}))).await;
+			assert_eq!(cs, 200, "{cancelled}");
+			assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
+			assert_eq!(cancelled["termination_confirmed"], true, "{cancelled}");
+			let ack = json!({"result_digest": cancelled["result_digest"]});
+			let (as_, acked) = http_exchange(addr, "POST", &ack_path, Some(&ack)).await;
+			assert_eq!(as_, 200, "{acked}");
+			assert!(
+				!root
+					.path()
+					.join("isolated")
+					.join(format!("document-{op}.json"))
+					.exists()
+			);
+
+			drop(held);
+			let _ = timeout(Duration::from_secs(5), worker)
+				.await
+				.unwrap()
+				.unwrap();
+			assert!(
+				kube.pods.lock().unwrap().is_empty(),
+				"before-create-fence must reject cancelled/released job with zero Pods"
+			);
+			assert_eq!(kube.executions.load(std::sync::atomic::Ordering::SeqCst), 0);
+			assert!(
+				!root
+					.path()
+					.join("isolated-intents")
+					.join(format!("{op}.json"))
+					.exists()
+			);
+			server.abort();
+			continue;
+		}
+
+		// Force CreateIntentDiskFull so Runner returns 507 and spawns the sleeping background retry.
+		let mut held = Held::new(Pause::CreateIntent, op);
+		let mut worker = tokio::spawn({
+			let body = body.clone();
+			async move { http_exchange(addr, "POST", "/v2/document-jobs", Some(&body)).await }
+		});
+		held.reached(&mut worker).await;
+		FULL.lock().unwrap().insert(root.path().into());
+		drop(held);
+
+		let (status, refusal) = timeout(Duration::from_secs(3), worker)
+			.await
+			.expect("POST blocked on create-intent ENOSPC")
+			.unwrap();
+		assert_eq!(status, 507, "{refusal}");
+		assert_eq!(refusal["code"], "runner_disk_full", "{refusal}");
+		assert!(kube.pods.lock().unwrap().is_empty());
+
+		// Restore space, immediately cancel and ACK (removing the release_on_ack record)
+		// while the background retry task is sleeping.
+		FULL.lock().unwrap().remove(root.path());
+		let (cs, cancelled) = http_exchange(addr, "POST", &cancel_path, Some(&json!({}))).await;
+		assert_eq!(cs, 200, "{cancelled}");
+		assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
+		assert_eq!(cancelled["termination_confirmed"], true, "{cancelled}");
+		let ack = json!({"result_digest": cancelled["result_digest"]});
+		let (as_, acked) = http_exchange(addr, "POST", &ack_path, Some(&ack)).await;
+		assert_eq!(as_, 200, "{acked}");
+		assert!(
+			!root
+				.path()
+				.join("isolated")
+				.join(format!("document-{op}.json"))
+				.exists()
+		);
+
+		if mode == "cancel_ack_and_replace" {
+			// Submit a fresh job reusing the same operation ID (different payload/submission_id)
+			// held at Pause::Verify so the sleeping old background task wakes while the replacement
+			// occupies `document-{op}.json`.
+			let replacement_payload = b"brand-new-replacement-payload";
+			let mut replacement = extraction(op, replacement_payload, replacement_payload.len());
+			replacement.release_on_ack = true;
+			let replacement_body = serde_json::to_value(&replacement).unwrap();
+			let mut rep_held = Held::new(Pause::Verify, op);
+			let mut rep_worker = tokio::spawn(async move {
+				http_exchange(addr, "POST", "/v2/document-jobs", Some(&replacement_body)).await
+			});
+			rep_held.reached(&mut rep_worker).await;
+
+			// Let the superseded background retry wake past SPACE_RETRY.
+			tokio::time::sleep(SPACE_RETRY + Duration::from_millis(300)).await;
+			assert!(
+				kube.pods.lock().unwrap().is_empty(),
+				"superseded background retry must not create a Pod for the old submission"
+			);
+			assert_eq!(kube.executions.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+			// Release the replacement: it runs exactly once cleanly.
+			drop(rep_held);
+			let (rs, settled) = timeout(Duration::from_secs(5), rep_worker)
+				.await
+				.unwrap()
+				.unwrap();
+			assert_eq!(rs, 200, "{settled}");
+			assert_eq!(settled["status"], "completed", "{settled}");
+			assert_eq!(kube.executions.load(std::sync::atomic::Ordering::SeqCst), 1);
+		} else {
+			// Wait past SPACE_RETRY so the sleeping background retry wakes up.
+			tokio::time::sleep(SPACE_RETRY + Duration::from_millis(300)).await;
+			assert!(
+				kube.pods.lock().unwrap().is_empty(),
+				"background retry must not create a Pod after cancel + release_on_ack"
+			);
+			assert_eq!(kube.executions.load(std::sync::atomic::Ordering::SeqCst), 0);
+			let alloc_files: Vec<_> = fs::read_dir(root.path().join("allocations"))
+				.unwrap()
+				.filter_map(|e| e.ok())
+				.filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+				.collect();
+			assert!(
+				alloc_files.is_empty(),
+				"no new allocation may be written after cancel + release_on_ack: {alloc_files:?}"
+			);
+		}
+
+		server.abort();
+	}
+}
+
+#[tokio::test]
 async fn a_worker_that_ends_before_its_hook_fails_at_once() {
 	let op = Uuid::new_v4();
 	let mut held = Held::new(Pause::Settle, op);

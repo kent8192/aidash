@@ -293,7 +293,7 @@ impl Controller {
 		}))?;
 		self.kube.apply_policy(&policy).await?;
 		let resources = serde_json::from_value(
-			self.ephemeral(Uuid::new_v4(), Profile::Admission, None)
+			self.ephemeral(Uuid::new_v4(), Profile::Admission, None, None)
 				.await?,
 		)?;
 		self.probe
@@ -307,6 +307,7 @@ impl Controller {
 		id: Uuid,
 		profile: Profile,
 		origin: Option<Origin>,
+		active: Option<&crate::isolated::ActiveIsolatedRecord>,
 	) -> Result<V> {
 		let mut pod = manifest(&self.config, id, &profile)?;
 		let instance = self
@@ -322,6 +323,10 @@ impl Controller {
 			origin.mark(id, &mut pod);
 		}
 		let name = format!("operation-{id}");
+		#[cfg(test)]
+		if active.is_some() {
+			crate::isolated::pause_before_create_fence(id).await;
+		}
 		let created = {
 			let starting = self
 				.isolated_start(id)
@@ -329,8 +334,18 @@ impl Controller {
 			let _starting = starting.lock().await;
 			// A stop that found no Pod has already answered that none runs.
 			ensure!(!self.isolated_cancelled(id), "cancelled before its start");
+			if let Some(active) = active
+				&& !self.isolated_record_still_active(active).await
+			{
+				return Err(anyhow::Error::new(crate::isolated::IsolatedRecordInactive));
+			}
 			let attempt_id = if has_origin {
-				Some(self.record_isolated_create_intent(id).await?)
+				let attempt = self.record_isolated_create_intent(id).await?;
+				pod.metadata
+					.annotations
+					.get_or_insert_default()
+					.insert("aidash/attempt".into(), attempt.to_string());
+				Some(attempt)
 			} else {
 				None
 			};

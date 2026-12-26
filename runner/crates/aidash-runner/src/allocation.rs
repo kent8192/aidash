@@ -775,12 +775,18 @@ impl Controller {
 			.instance;
 		confirm(&self.root, instance)?;
 		let path = self.allocation_path(id);
+		let attempt_id = meta
+			.annotations
+			.as_ref()
+			.and_then(|notes| notes.get("aidash/attempt"))
+			.and_then(|s| Uuid::parse_str(s).ok());
 		if !path.try_exists()? {
 			let record = json!({
 				"allocation_id": id,
 				"runner_instance": instance,
 				"pod_name": name,
 				"operation_id": name.strip_prefix("operation-"),
+				"attempt_id": attempt_id,
 				"tenant": noted("aidash/tenant")?,
 				"area_id": noted("aidash/area")?,
 				"epoch": noted("aidash/epoch")?.parse::<u64>()?,
@@ -794,7 +800,7 @@ impl Controller {
 			.strip_prefix("operation-")
 			.and_then(|s| Uuid::parse_str(s).ok())
 		{
-			self.clear_isolated_create_intent(op)?;
+			self.clear_isolated_create_intent_for_attempt(op, attempt_id)?;
 		}
 		Ok(Some(id))
 	}
@@ -821,6 +827,10 @@ impl Controller {
 		#[cfg(test)]
 		crate::isolated::pause_create_intent(operation).await;
 		let _lock = self.allocation_lock.lock().await;
+		let instance = self
+			.index()
+			.map_err(|_| anyhow::anyhow!("missing instance"))?
+			.instance;
 		let path = self.isolated_intent_path(operation);
 		if path.try_exists()? && intent_file_unresolved(&path, Some(operation)) {
 			anyhow::bail!("unresolved isolated create intent already exists for {operation}");
@@ -834,6 +844,7 @@ impl Controller {
 				&json!({
 					"operation_id": operation.to_string(),
 					"attempt_id": attempt_id.to_string(),
+					"runner_instance": instance.to_string(),
 					"pod_name": format!("operation-{operation}"),
 					"state": "pending",
 				}),
@@ -901,10 +912,47 @@ impl Controller {
 		}
 	}
 
-	/// Reconcile any stale create-intent file whose Pod already has a durable
-	/// allocation record on disk (e.g. after power loss between saving the
-	/// allocation record and syncing the intent directory unlink).
-	fn allocation_recorded_for_operation(&self, operation: Uuid) -> Reply<bool> {
+	/// Clear a create-intent file only when the registered allocation's
+	/// `attempt_id` matches the pending intent's `attempt_id`, preventing an
+	/// older Pod from clearing a newer attempt's create intent.
+	fn clear_isolated_create_intent_for_attempt(
+		&self,
+		operation: Uuid,
+		attempt_id: Option<Uuid>,
+	) -> anyhow::Result<()> {
+		let path = self.isolated_intent_path(operation);
+		if !path.try_exists()? {
+			return Ok(());
+		}
+		let Ok(intent) = read(&path) else {
+			return Ok(());
+		};
+		if let Ok(intent_attempt) = identity(&intent["attempt_id"])
+			&& attempt_id != Some(intent_attempt)
+		{
+			return Ok(());
+		}
+		self.clear_isolated_create_intent(operation)
+	}
+
+	/// Reconcile a stale create-intent file only when a durable allocation
+	/// record on disk matches the exact `(operation, attempt_id, runner_instance)`
+	/// of this intent (e.g. after power loss between saving the allocation record
+	/// and syncing the intent directory unlink). Never clears a pending attempt
+	/// using an older allocation from a prior attempt or instance.
+	fn allocation_recorded_for_intent(&self, intent_path: &Path, operation: Uuid) -> Reply<bool> {
+		let Ok(intent) = read(intent_path) else {
+			return Ok(false);
+		};
+		let Ok(attempt_id) = identity(&intent["attempt_id"]) else {
+			return Ok(false);
+		};
+		let instance = self.index()?.instance;
+		if !intent["runner_instance"].is_null()
+			&& identity(&intent["runner_instance"]).ok() != Some(instance)
+		{
+			return Ok(false);
+		}
 		let dir = self.root.join("allocations");
 		if !dir.try_exists().map_err(|_| unavailable())? {
 			return Ok(false);
@@ -915,6 +963,8 @@ impl Controller {
 			}
 			if let Ok(record) = read(&path)
 				&& identity(&record["operation_id"]).ok() == Some(operation)
+				&& identity(&record["attempt_id"]).ok() == Some(attempt_id)
+				&& identity(&record["runner_instance"]).ok() == Some(instance)
 			{
 				return Ok(true);
 			}
@@ -931,7 +981,7 @@ impl Controller {
 				if path.try_exists().map_err(|_| unavailable())?
 					&& intent_file_unresolved(&path, Some(op))
 				{
-					if self.allocation_recorded_for_operation(op)? {
+					if self.allocation_recorded_for_intent(&path, op)? {
 						let _ = self.clear_isolated_create_intent(op);
 						false
 					} else {
@@ -956,7 +1006,7 @@ impl Controller {
 							.ok()
 							.and_then(|v| identity(&v["operation_id"]).ok());
 						if let Some(op) = op
-							&& self.allocation_recorded_for_operation(op)?
+							&& self.allocation_recorded_for_intent(&path, op)?
 						{
 							let _ = self.clear_isolated_create_intent(op);
 							continue;
