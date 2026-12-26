@@ -15,6 +15,7 @@ from urllib.request import urlopen
 import tool_call_approvals
 from fixed_task_evaluation import (DEFAULT_TOOLS, SKILL_ASSET_READ, SKILL_TOOLS, canonical_sha256, task_description,
                                    task_tools, execution_schedule)
+from run_causes import run_explanation
 
 NO_HUMAN = "No human is available during this evaluation; continue without further input."
 TERMINAL = ("COMPLETED", "FAILED", "CANCELLED")
@@ -396,11 +397,11 @@ def pending_human_requests(api, token, run_id):
         path = f"/api/human-requests?run={run_id}&cursor={quote(cursor, safe='')}"
 
 
-def record_final_state(observation, run):
+def record_final_state(observation, run, stop_reason=None):
     """Copy a Run's final phase, steps, compactions and tool calls into its observation."""
     context = run.get("context") or {}
     observation.update({"run_id": run["id"], "phase": run["phase"],
-                        "error": run.get("error") or run.get("state_error"), "steps": run.get("step"),
+                        "error": stop_reason or run_explanation(run) or run.get("state_error"), "steps": run.get("step"),
                         "compactions": context.get("compactions"), "tool_calls": tool_calls_from(context),
                         "recovery_operations": ["summary_recovery"] if context.get("execution_summary") else [],
                         "summary_recovered": bool(context.get("execution_summary"))})
@@ -444,6 +445,7 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
     bounded = api.until(deadline, clock, sleep)
     answers = iter(task.get("human_answers", []))
     task_uuid = None
+    stop_reason = None
     # True from the moment a claim is sent until it is definitely accepted or rejected.
     claim_uncertain = False
     try:
@@ -497,7 +499,6 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
                     break
                 if clock() > deadline:
                     raise DeadlineExceeded(f"Run {run_id} passed its {timeout}s time limit")
-                reason = run.get("state_error") or run.get("error") or ""
                 context_reason = (run.get("recovery") or {}).get("context_reason")
                 if context_reason:
                     # The Run is paused because its context cannot be reduced (any typed reason, such as
@@ -509,9 +510,9 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
                         raise RuntimeError("the context-blocked Run could not be confirmed cancelled")
                     if stopped["phase"] == "CANCELLED":
                         observation["context_reason"] = context_reason
-                        run = dict(stopped, error=reason or f"Run paused by context reason {context_reason}")
-                    else:
-                        run = stopped
+                        stop_reason = (run.get("state_error") or run_explanation(run)
+                                       or f"Run paused by context reason {context_reason}")
+                    run = stopped
                     break
                 # Since ADR 0141 the Node has no per-Agent step cap. Stop a
                 # deterministic probe (including the intentionally endless
@@ -533,7 +534,7 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
                     if run is None:
                         raise RuntimeError("the fixture Run could not be confirmed cancelled")
                     if run["phase"] == "CANCELLED":
-                        run = dict(run, error=f"fixture step limit reached ({fixture_step_limit})")
+                        stop_reason = f"fixture step limit reached ({fixture_step_limit})"
                     break
                 if run["phase"] == "WAITING":
                     for request in pending_human_requests(bounded, token, run_id):
@@ -582,7 +583,7 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
             observation["interrupted"] = True
         # The Run is finished or cancelled: reading its outcome may take a grace period past the deadline.
         reader = api.until(max(deadline, clock() + CANCEL_GRACE), clock, sleep)
-        record_final_state(observation, run)
+        record_final_state(observation, run, stop_reason)
         if run["phase"] == "COMPLETED":
             observation["final_answer"] = final_answer(reader, token, observation["thread"], run)
         if task.get("fixture_record_pages"):
