@@ -454,6 +454,19 @@ async fn a_repeated_recheck_writes_nothing_and_takes_no_audit_lock(
 	assert_eq!(fixture.rows("coalesced").await, written);
 }
 
+async fn insert_fixture_model(fixture: &Fixture) {
+	let model = json!({
+		"id":"model", "version":"1.0.0", "kind":"model",
+		"name":{"en":"Model"}, "description":{"en":"Fixture"},
+		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
+	});
+	sqlx::query("INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme','model','1.0.0','model',$1)")
+		.bind(model)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+}
+
 /// A closing settlement must retain the same round-trip cost even for a
 /// Run that recorded a large binding closure (#2298).
 #[rstest]
@@ -463,6 +476,7 @@ async fn closing_extraction_statement_count_is_independent_of_registry_pins(
 ) {
 	use crate::apps::knowledge::repositories::engine_jobs::closing;
 	let fx = fixture(database.await, 0).await;
+	insert_fixture_model(&fx).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let measure = async || {
 		let mut access = fx.access().await;
@@ -2751,16 +2765,7 @@ async fn a_sweep_pass_that_only_repeats_adds_no_rows_for_a_running_command(
 	// Arrange: the command's Run is bound to its Working Area, as a started Run is.
 	let fixture = fixture(database.await, 1).await;
 	// The sweep also rechecks the Run's Agent under its current Catalog Approval.
-	let model = json!({
-		"id":"model", "version":"1.0.0", "kind":"model",
-		"name":{"en":"Model"}, "description":{"en":"Fixture"},
-		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
-	});
-	sqlx::query("INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme','model','1.0.0','model',$1)")
-		.bind(model)
-		.execute(fixture.driver())
-		.await
-		.unwrap();
+	insert_fixture_model(&fixture).await;
 	let entry: crate::registry::Entry = serde_json::from_value(json!({
 		"id":"fixture", "version":"1.0.0", "kind":"agent",
 		"name":{"en":"Fixture"}, "description":{"en":"Fixture"},
