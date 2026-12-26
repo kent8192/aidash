@@ -2526,8 +2526,29 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		assert_eq!(replaced["revision"], 3, "{replaced}");
 		return;
 	}
+	// A received Conductor must use its receiver authority and publish only
+	// to the receiving Card, even when a response also calls a tool.
+	let interim = "Reviewing the local receipts.";
+	let unguarded =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::federation::Home::new(b.clone(), received.clone())
+				.response_message(outside, Uuid::new_v4(), 0, "unguarded", interim)
+				.await
+		}))
+		.await;
+	assert!(
+		matches!(
+			unguarded,
+			Err(aidash_server::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted
+			))
+		),
+		"{unguarded:?}"
+	);
+	let mut check = call("topology_check", json!({"document":doc(&an).to_string()}));
+	check["content"] = json!(interim);
 	receiver_responses.lock().unwrap().extend([
-		call("topology_check", json!({"document":doc(&an).to_string()})),
+		check,
 		call(
 			"human_request",
 			json!({"kind":"QUESTION","prompt":"Which currency applies?"}),
@@ -2548,6 +2569,25 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		assert!(worker.worker_once().await.unwrap(), "{:?}", run.state);
 	}
 	assert!(asked);
+	let published: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+		"SELECT thread_id, run_id, idempotency_key FROM messages WHERE content = $1",
+	)
+	.bind(interim)
+	.fetch_all(b.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(published.len(), 1, "{published:?}");
+	assert_eq!(published[0].0.to_string(), thread);
+	assert_eq!(published[0].1, run_id);
+	assert!(
+		published[0].2.starts_with(&format!("{run_id}:")) && published[0].2.ends_with(":output")
+	);
+	let leaked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE content = $1")
+		.bind(interim)
+		.fetch_one(a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(leaked, 0, "interim text is private to the receiving Card");
 	let (status, history) = common::get(&aa, &scenario.token, &history_path).await;
 	assert_eq!(status, 200, "{history}");
 	let frames = history["events"].as_array().unwrap();
@@ -4784,6 +4824,31 @@ async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
 		run.phase(),
 		RunPhase::Waiting,
 		"The Conductor stopped waiting for the Participant it still has at work"
+	);
+	let replies: Vec<String> = sqlx::query_scalar(
+		"SELECT idempotency_key FROM messages WHERE thread_id = $1 AND run_id = $2 AND content = $3",
+	)
+	.bind(scenario.thread)
+	.bind(run.id)
+	.bind("The team is still checking; dates are included.")
+	.fetch_all(scenario.runtime.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(replies.len(), 1, "{replies:?}");
+	assert!(replies[0].starts_with(&format!("{}:", run.id)) && replies[0].ends_with(":output"));
+	let inputs: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM authorization_run_inputs i JOIN messages m ON m.id = i.resource_id \
+		 WHERE i.run_id = $1 AND i.resource_kind = 'message' AND m.thread_id = $2 AND m.content = $3",
+	)
+	.bind(run.id)
+	.bind(scenario.thread)
+	.bind("Please also check the dates.")
+	.fetch_one(scenario.runtime.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		inputs, 1,
+		"the reply must depend on the waking human message"
 	);
 	let open = scenario
 		.runtime

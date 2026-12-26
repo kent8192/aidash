@@ -2,7 +2,7 @@
 use crate::{
 	Result, domain::Run, federation::Home, provider::ToolSpec, registry::Entry, store::Store,
 };
-use aidash_application::ports::execution::CallRecord;
+use aidash_application::ports::{execution::CallRecord, tools::ToolTransport};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
@@ -54,6 +54,71 @@ pub struct PluginTool {
 	pub config: ToolConfig,
 	pub transport: aidash_integrations::tools::HttpTools,
 }
+/// A sequential registry call is admitted under the same step lease as a
+/// batch (ADR 0010). Lend it to the send alone, after credential resolution.
+/// A batch child already has its own token and a loan of that lease.
+struct AdmittedTransport<'a> {
+	transport: &'a aidash_integrations::tools::HttpTools,
+	authority: &'a crate::authorization::execution::WorkerAuthority,
+}
+
+#[async_trait]
+impl ToolTransport for AdmittedTransport<'_> {
+	async fn invoke(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		configuration: &ToolConfig,
+		input: Value,
+		key: &str,
+		secret: Option<&aidash_application::tenant_secrets::CallSecret>,
+	) -> aidash_application::Result<Value> {
+		use aidash_application::task_group::{self, ChildContext, TaskGroup};
+		if task_group::current_shared_lease().is_some() {
+			return self
+				.transport
+				.invoke(outside, configuration, input, key, secret)
+				.await;
+		}
+		let scope = crate::database::task_scope::CapturedTaskScope::capture();
+		let lease = self.authority.share_lease().await;
+		let mut context = ChildContext::new().under_lease(&lease);
+		context.expected_visibility_epoch = crate::database::visibility::inherited();
+		if let Some(supervisor) = task_group::current_drain_supervisor() {
+			context = context.abort_under(supervisor);
+		}
+		let transport = self.transport.clone();
+		let configuration = configuration.clone();
+		let key = key.to_owned();
+		let secret = secret.cloned();
+		let mut calls = TaskGroup::new();
+		calls
+			.try_spawn_root_with_context(outside, context, move |child| {
+				Box::pin(async move {
+					scope
+						.scope(transport.invoke(
+							child,
+							&configuration,
+							input,
+							&key,
+							secret.as_ref(),
+						))
+						.await
+				})
+			})
+			.map_err(|error| aidash_application::Error::Conflict(error.to_string()))?;
+		drop(lease);
+		let output = calls
+			.join_first_unless_draining()
+			.await
+			.ok_or_else(|| aidash_application::Error::Conflict("node is draining".into()))?;
+		if output.visibility_stale {
+			crate::database::visibility::adopt_stale_child();
+		}
+		output.apply_refusal_note();
+		output.value
+	}
+}
+
 impl PluginTool {
 	fn application(&self) -> aidash_application::tools::Plugin {
 		aidash_application::tools::Plugin {
@@ -93,8 +158,19 @@ impl Tool for PluginTool {
 			operations: &operations,
 			run: &ctx.run,
 		};
+		let admitted = ctx
+			.home
+			.tool_authority()
+			.map(|authority| AdmittedTransport {
+				transport: &self.transport,
+				authority,
+			});
+		let transport: &dyn ToolTransport = match &admitted {
+			Some(transport) => transport,
+			None => &self.transport,
+		};
 		self.application()
-			.invoke(outside, &context, &self.transport, input, key)
+			.invoke(outside, &context, transport, input, key)
 			.await
 			.map_err(Into::into)
 	}
