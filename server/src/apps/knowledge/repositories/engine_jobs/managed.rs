@@ -1154,7 +1154,7 @@ mod tests {
 			.await
 			.unwrap();
 		assert_eq!(first.node, second.node);
-		let mut tx = store.pool.begin(&scope).await.unwrap();
+		let mut tx = store.pool.begin_elsewhere(&scope).await.unwrap();
 		let early = store
 			.message_in(&mut tx, first.id, "alice", "Remember A", Some("key-a"))
 			.await

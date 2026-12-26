@@ -218,7 +218,7 @@ mod tests {
 				.map(String::from)
 				.into(),
 		};
-		let mut tx = store.pool.begin(&owner).await.unwrap();
+		let mut tx = store.pool.begin_elsewhere(&owner).await.unwrap();
 		let ticket = announcements::stage(
 			&mut tx,
 			"publisher",
@@ -260,7 +260,11 @@ mod tests {
 				.unwrap(),
 			"revision 2 bypassed revision 1"
 		);
-		let mut holder = db.begin_fixture().await;
+		let mut holder = store
+			.pool
+			.begin_elsewhere(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
 		crate::apps::execution::models::event_records::hold_sequence(&mut *holder).await;
 		let failure = tokio::time::timeout(
 			std::time::Duration::from_secs(3),
@@ -435,7 +439,11 @@ mod tests {
 		assert_eq!(rows.len(), 2);
 		assert_eq!(rows[0].data["key"], "alpha");
 		assert_eq!(rows[1].data["key"], "beta");
-		let mut holder = db.begin_fixture().await;
+		let mut holder = store
+			.pool
+			.begin_elsewhere(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
 		crate::apps::execution::models::event_records::hold_sequence(&mut *holder).await;
 		let error = crate::database::test_root(async |outside| {
 			attempt(outside, &store, None, &mut None).await

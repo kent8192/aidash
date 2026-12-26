@@ -1020,32 +1020,33 @@ async fn returning_embedding_waits_for_reconfiguration_before_reclaim(
 			aidash_application::semantic::process(outside, &repository, &vector, pending.id).await
 		},
 	));
-	let (gate_pid_tx, gate_pid_rx) = tokio::sync::oneshot::channel();
-	let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-	let gate_store = f.store.clone();
-	let gate_thread = f.thread;
-	let gate_task = tokio::spawn(async move {
-		crate::database::run_owner(crate::database::run_root(async |outside| {
-			Lease::scoped_within(
-				outside,
-				&gate_store,
-				&TenancyScope::tenant(TENANT).unwrap(),
-				async |gate| {
-					service::index(gate.tx(), gate_thread, true).await.unwrap();
-					let holder = contention::pid(gate).await;
-					gate_pid_tx.send(holder).unwrap();
-					release_rx.await.unwrap();
-					Ok(())
-				},
-			)
-			.await
-			.unwrap();
-		}))
-		.await;
-	});
 	let writer = async {
 		f.provider.accepted.notified().await;
-		// Stop configuration between its Thread lock and active entry locks.
+		// Stop configuration between its Thread lock and active entry locks
+		// only after the worker has reached the provider call.
+		let (gate_pid_tx, gate_pid_rx) = tokio::sync::oneshot::channel();
+		let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+		let gate_store = f.store.clone();
+		let gate_thread = f.thread;
+		let gate_task = tokio::spawn(async move {
+			crate::database::run_owner(crate::database::run_root(async |outside| {
+				Lease::scoped_within(
+					outside,
+					&gate_store,
+					&TenancyScope::tenant(TENANT).unwrap(),
+					async |gate| {
+						service::index(gate.tx(), gate_thread, true).await.unwrap();
+						let holder = contention::pid(gate).await;
+						gate_pid_tx.send(holder).unwrap();
+						release_rx.await.unwrap();
+						Ok(())
+					},
+				)
+				.await
+				.unwrap();
+			}))
+			.await;
+		});
 		let holder = gate_pid_rx.await.unwrap();
 		let mut spec = f.original.configuration().unwrap();
 		spec.auto_context = !spec.auto_context;

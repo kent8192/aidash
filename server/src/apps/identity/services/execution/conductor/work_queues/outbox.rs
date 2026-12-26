@@ -5319,7 +5319,7 @@ mod tests {
 				},
 			]
 		};
-		let mut holder = fx.store.pool.begin(&fx.scope).await.unwrap();
+		let mut holder = fx.store.pool.begin_elsewhere(&fx.scope).await.unwrap();
 		RunInput::locked_run(&mut *holder, second).await.unwrap();
 		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
 		let mut saved = snapshot();

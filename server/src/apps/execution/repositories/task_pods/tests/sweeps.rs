@@ -347,7 +347,12 @@ async fn sweep_warm_retirement_keeps_a_busy_generation_charged_and_applies_other
 	}
 	tx.commit().await.unwrap();
 	let lock_busy = || async {
-		let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let mut holder = rig
+			.store
+			.control_pool
+			.begin_elsewhere(&rig.scope)
+			.await
+			.unwrap();
 		assert_eq!(
 			crate::database::lock_order::queries::query_all_models::<TaskPod>(
 				&mut *holder,
