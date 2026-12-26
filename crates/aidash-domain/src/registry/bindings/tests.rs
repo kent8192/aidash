@@ -1585,3 +1585,76 @@ fn explicit_historical_1_0_0_exposure_pins_do_not_duplicate_required_bindings() 
 	});
 	assert_eq!(entry.normalized_bindings(node).unwrap(), saved);
 }
+
+#[test]
+fn explicit_historical_unload_binding_reconstructs_in_required_slot_with_alias_and_narrow() {
+	let node = "aidash://node-a";
+	let unload_ref = QualifiedRef {
+		registry_deployment: node.into(),
+		id: "aidash.capability_unload".into(),
+		version: "1.0.0".into(),
+	};
+	for custom_alias in [None, Some("drop_cap".to_owned())] {
+		let mut explicit_unload = Binding::tool(unload_ref.clone());
+		explicit_unload.alias = custom_alias.clone();
+
+		let mut config = deferred();
+		config.bindings.push(explicit_unload.clone());
+
+		// Reconstruct the exact pre-0138 normalizer output: required exposure tools at 1.0.0,
+		// with the explicitly configured `capability_unload` merged into the Required slot
+		// immediately after `capability_load` (never appended as Explicit at the tail).
+		let mut saved = config.normalize(node).unwrap();
+		saved.retain(|item| item.binding.target != unload_ref);
+		for item in &mut saved {
+			if matches!(
+				item.binding.target.id.as_str(),
+				"aidash.capability_describe" | "aidash.capability_load"
+			) {
+				item.binding.target.version = "1.0.0".into();
+			}
+		}
+		let load_index = saved
+			.iter()
+			.position(|item| item.binding.target.id == "aidash.capability_load")
+			.unwrap();
+		saved.insert(
+			load_index + 1,
+			NormalizedBinding {
+				binding: explicit_unload,
+				origin: BindingOrigin::Required,
+			},
+		);
+
+		let mut entry: Entry = serde_json::from_value(json!({
+			"id": "explicit-unload-agent",
+			"version": "1.0.0",
+			"kind": "agent",
+			"name": {"en": "Agent"},
+			"description": {"en": "Pre-0138 Agent with explicit unload binding"},
+			"schema": {},
+			"config": config,
+		}))
+		.unwrap();
+		entry.binding_normalization = Some(AgentNormalization {
+			schema_version: BINDING_SCHEMA,
+			registry_deployment: node.into(),
+			bindings: saved.clone(),
+		});
+
+		let reconstructed = entry.normalized_bindings(node).unwrap();
+		assert_eq!(reconstructed, saved);
+		assert_eq!(
+			reconstructed[load_index + 1].origin,
+			BindingOrigin::Required
+		);
+		assert_eq!(reconstructed[load_index + 1].binding.alias, custom_alias);
+
+		// Tampering with the saved alias must still be rejected.
+		let mut tampered = entry.clone();
+		tampered.binding_normalization.as_mut().unwrap().bindings[load_index + 1]
+			.binding
+			.alias = Some("tampered_alias".into());
+		assert!(tampered.normalized_bindings(node).is_err());
+	}
+}

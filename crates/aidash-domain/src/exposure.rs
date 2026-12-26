@@ -396,15 +396,20 @@ impl ExposureState {
 	}
 	/// Evict up to `count` oldest dynamically loaded capabilities (FIFO) during
 	/// emergency overflow recovery, keeping Mandatory and Eager bindings intact
-	/// (ADR 0272). Rewrites the head on in-history routes so the next retry
-	/// drops earlier Exposure Entries.
+	/// (ADR 0272). Rewrites the head on in-history routes and advances
+	/// `head_generation` on head-rebuild routes too so cache probes record an
+	/// authorized HeadRebase rather than a prefix violation.
 	pub fn evict_loaded(&mut self, count: usize) -> usize {
 		let dropped = count.min(self.loaded.len());
 		if dropped == 0 {
 			return 0;
 		}
 		self.loaded.drain(..dropped);
-		self.rewrite_head();
+		if self.in_history() {
+			self.rewrite_head();
+		} else {
+			self.head_generation = self.head_generation.saturating_add(1);
+		}
 		dropped
 	}
 	/// Apply a persisted `"exposure_update"` value from a saved session or

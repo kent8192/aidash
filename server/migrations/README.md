@@ -3,7 +3,8 @@
 For #2299 (ADR 0272), `registry/0138_retire_exposure_budgets_and_unload` (after
 `registry/0137_retire_memory_providers_and_normalization`) strips the retired
 `metadata_bytes`, `schema_bytes`, and `skill_bytes` fields from `deferred@1`
-Agent definitions in `registry`, `registry_requests`, and `agent_drafts`,
+Agent definitions in `registry`, `registry_requests`, `agent_drafts`,
+`generation_policies`, `generation_policy_history`, and `generation_requests`,
 removes any bindings to `aidash.capability_unload`, clears stale
 `binding_normalization` metadata on rewritten rows, and wraps
 `aidash_agent_bindings_is_valid` to reject those retired exposure budget keys.
@@ -18,12 +19,12 @@ binaries still expect `aidash.capability_unload` and `1.0.0` exposure pins in
 `BindingSnapshot::validate()`). Reversal is an offline/quiesced operation: stop
 all writers and admissions before reversing, and never restart pre-0138 binaries
 during post-0138 writes, because table scans alone do not fence concurrent
-admissions. Reversal guards against post-0138 `1.1.0` Agent
-normalizations in `public.registry`, `public.registry_requests`, and
-`public.agent_drafts` and against post-0138 `deferred@1` Runs in
-`public.task_executions` (or pre-0150 `public.runs`) with SQLSTATE `55000`, and
-restores the previous Agent validator cleanly before any post-0138 admissions
-exist.
+admissions. Reversal guards against any post-0138 `deferred@1` Agent
+normalizations (pinning `1.1.0` or omitting `aidash.capability_unload`) in
+`public.registry`, `public.registry_requests`, and `public.agent_drafts` and
+against post-0138 `deferred@1` Runs in `public.task_executions` (or pre-0150
+`public.runs`) with SQLSTATE `55000`, and restores the previous Agent validator
+cleanly before any post-0138 admissions exist.
 
 For #1981 (ADR 0241, ADR 0242), `knowledge/0088_retire_legacy_hindsight` (after
 `knowledge/0087_memory_reconciliation_state` and

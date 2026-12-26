@@ -8,35 +8,63 @@ BEGIN
  IF EXISTS (
   SELECT 1 FROM public.registry
   WHERE kind = 'agent'
-   AND jsonb_path_exists(
-    metadata,
-    'lax $.binding_normalization.bindings[*].binding.target ? ((@.id == "aidash.capability_describe" || @.id == "aidash.capability_load") && @.version == "1.1.0")'
+   AND (
+    jsonb_path_exists(
+     metadata,
+     'lax $.binding_normalization.bindings[*].binding.target ? ((@.id == "aidash.capability_describe" || @.id == "aidash.capability_load") && @.version == "1.1.0")'
+    )
+    OR (
+     metadata ? 'binding_normalization'
+     AND metadata #>> '{config,exposure,version}' = 'deferred@1'
+     AND NOT jsonb_path_exists(
+      metadata,
+      'lax $.binding_normalization.bindings[*].binding.target ? (@.id == "aidash.capability_unload")'
+     )
+    )
    )
  ) THEN
-  RAISE EXCEPTION 'registry 0138_retire_exposure_budgets_and_unload cannot be reversed: Agent definitions pin 1.1.0 exposure tools without capability_unload'
+  RAISE EXCEPTION 'registry 0138_retire_exposure_budgets_and_unload cannot be reversed: Agent definitions pin post-0138 exposure tools without capability_unload'
    USING ERRCODE = '55000',
          HINT = 'Pre-0138 binaries expect capability_unload and 1.0.0 exposure pins; restore the pre-upgrade database backup instead of reversing this migration.';
  END IF;
  IF EXISTS (
   SELECT 1 FROM public.registry_requests
   WHERE request->>'kind' = 'agent'
-   AND jsonb_path_exists(
-    request,
-    'lax $.binding_normalization.bindings[*].binding.target ? ((@.id == "aidash.capability_describe" || @.id == "aidash.capability_load") && @.version == "1.1.0")'
+   AND (
+    jsonb_path_exists(
+     request,
+     'lax $.binding_normalization.bindings[*].binding.target ? ((@.id == "aidash.capability_describe" || @.id == "aidash.capability_load") && @.version == "1.1.0")'
+    )
+    OR (
+     request ? 'binding_normalization'
+     AND request #>> '{config,exposure,version}' = 'deferred@1'
+     AND NOT jsonb_path_exists(
+      request,
+      'lax $.binding_normalization.bindings[*].binding.target ? (@.id == "aidash.capability_unload")'
+     )
+    )
    )
  ) THEN
-  RAISE EXCEPTION 'registry 0138_retire_exposure_budgets_and_unload cannot be reversed: registry_requests pin 1.1.0 exposure tools without capability_unload'
+  RAISE EXCEPTION 'registry 0138_retire_exposure_budgets_and_unload cannot be reversed: registry_requests pin post-0138 exposure tools without capability_unload'
    USING ERRCODE = '55000',
          HINT = 'Pre-0138 binaries expect capability_unload and 1.0.0 exposure pins; restore the pre-upgrade database backup instead of reversing this migration.';
  END IF;
  IF EXISTS (
   SELECT 1 FROM public.agent_drafts
   WHERE jsonb_path_exists(
-   entry,
-   'lax $.binding_normalization.bindings[*].binding.target ? ((@.id == "aidash.capability_describe" || @.id == "aidash.capability_load") && @.version == "1.1.0")'
-  )
+    entry,
+    'lax $.binding_normalization.bindings[*].binding.target ? ((@.id == "aidash.capability_describe" || @.id == "aidash.capability_load") && @.version == "1.1.0")'
+   )
+   OR (
+    entry ? 'binding_normalization'
+    AND entry #>> '{config,exposure,version}' = 'deferred@1'
+    AND NOT jsonb_path_exists(
+     entry,
+     'lax $.binding_normalization.bindings[*].binding.target ? (@.id == "aidash.capability_unload")'
+    )
+   )
  ) THEN
-  RAISE EXCEPTION 'registry 0138_retire_exposure_budgets_and_unload cannot be reversed: agent_drafts pin 1.1.0 exposure tools without capability_unload'
+  RAISE EXCEPTION 'registry 0138_retire_exposure_budgets_and_unload cannot be reversed: agent_drafts pin post-0138 exposure tools without capability_unload'
    USING ERRCODE = '55000',
          HINT = 'Pre-0138 binaries expect capability_unload and 1.0.0 exposure pins; restore the pre-upgrade database backup instead of reversing this migration.';
  END IF;

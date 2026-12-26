@@ -250,21 +250,22 @@ pub async fn register(
 	node: &str,
 ) -> Result<Entry> {
 	system::reject_owner_definition(&entry)?;
-	validation::check_registration_pins(&entry)?;
 	if entry.binding_normalization.is_some() {
 		return Err(Error::Invalid("Binding normalization is read-only".into()));
 	}
 	let selectors = selectors::has_selectors(&mut entry);
 	// Check an existing `(tenant, principal, key)` idempotency record before
-	// selector pinning and Agent normalization so retransmissions of an already-
-	// committed pre-0138 keyed request (even carrying retired fields) replay
-	// the stored definition while new keys stay strictly validated (ADR 0272).
+	// registration pin checks, selector pinning, and Agent normalization so
+	// retransmissions of an already-committed pre-0138 keyed request (even
+	// carrying retired fields or 1.0.0 pins) replay the stored definition while
+	// new keys stay strictly validated (ADR 0272).
 	if tracked
 		&& let Some(key) = key
 		&& let Some(saved) = scope.replay_selectors(&entry, key).await?
 	{
 		return Ok(saved);
 	}
+	validation::check_registration_pins(&entry)?;
 	if tracked && selectors {
 		scope.assign_id(&mut entry, key).await?;
 		scope.authorize(&entry).await?;

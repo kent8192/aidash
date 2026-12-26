@@ -468,6 +468,11 @@ impl ReadProvenanceScope for Reads<'_> {
 					if definition.identity.registry_deployment != this.node_id {
 						continue;
 					}
+					if aidash_domain::registry::bindings::is_retired_capability_unload(
+						&definition.definition,
+					) {
+						continue;
+					}
 					if aidash_domain::registry::bindings::sources::is_selection_decider(
 						&definition.definition,
 					) {

@@ -70,6 +70,30 @@ pub(crate) fn check_registration_pins(entry: &Entry) -> Result<()> {
 					)));
 				}
 			}
+			// Retired `capability_unload` and 1.0.0 exposure tool declarations (which
+			// still describe retired byte budgets and unloading) are retained only for
+			// historical Run/Agent compatibility; new registrations must use 1.1.0 (ADR 0272).
+			if let Some(bindings) = entry.config.get("bindings").and_then(Value::as_array) {
+				for binding in bindings {
+					let id = binding.pointer("/target/id").and_then(Value::as_str);
+					let version = binding.pointer("/target/version").and_then(Value::as_str);
+					if id == Some("aidash.capability_unload") {
+						return Err(Error::Invalid(
+							"aidash.capability_unload has been retired (ADR 0272)".into(),
+						));
+					}
+					if matches!(
+						id,
+						Some("aidash.capability_describe" | "aidash.capability_load")
+					) && version == Some("1.0.0")
+					{
+						return Err(Error::Invalid(format!(
+							"{}@1.0.0 has been retired for new Agents; use 1.1.0 (ADR 0272)",
+							id.unwrap()
+						)));
+					}
+				}
+			}
 			Ok(())
 		}
 		"memory" | "source" => {

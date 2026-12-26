@@ -8696,6 +8696,29 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 	.execute(&mut *tx)
 	.await
 	.unwrap();
+	let legacy_generation_spec = json!({
+		"template": {
+			"config": legacy_agent("gen-agent")["config"]
+		}
+	});
+	sqlx::query("INSERT INTO public.authorization_bundles (tenant, revision, document) VALUES ('acme', 1, '{\"tenant\":\"acme\",\"subjects\":{},\"policies\":[]}'::jsonb) ON CONFLICT DO NOTHING")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query(
+		"INSERT INTO public.generation_policies (tenant, id, revision, spec) VALUES ('acme', 'legacy-gen-policy', 1, $1)",
+	)
+	.bind(&legacy_generation_spec)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO public.generation_policy_history (tenant, policy_id, revision, spec, actor) VALUES ('acme', 'legacy-gen-policy', 1, $1, 'alice')",
+	)
+	.bind(&legacy_generation_spec)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 
 	fixture.migrate().await;
@@ -8725,6 +8748,18 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 	.fetch_one(&mut *tx)
 	.await
 	.unwrap();
+	let gen_policy_cfg: Value = sqlx::query_scalar(
+		"SELECT spec#>'{template,config}' FROM public.generation_policies WHERE tenant = 'acme' AND id = 'legacy-gen-policy'",
+	)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	let gen_history_cfg: Value = sqlx::query_scalar(
+		"SELECT spec#>'{template,config}' FROM public.generation_policy_history WHERE tenant = 'acme' AND policy_id = 'legacy-gen-policy' AND revision = 1",
+	)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 
 	for row in [&reg_row, &mkt_row, &req_row, &draft_row] {
@@ -8734,6 +8769,18 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 		let bindings = cfg["bindings"].as_array().unwrap();
 		assert_eq!(bindings.len(), 1, "{cfg}");
 		assert_eq!(bindings[0]["target"]["id"], "aidash.file_read");
+	}
+	for cfg in [gen_policy_cfg, gen_history_cfg] {
+		assert_eq!(cfg["exposure"], json!({"version": "deferred@1"}));
+		let bindings = cfg["bindings"].as_array().unwrap();
+		assert_eq!(bindings.len(), 1, "{cfg}");
+		assert_eq!(bindings[0]["target"]["id"], "aidash.file_read");
+		let parsed: aidash_domain::registry::AgentConfig =
+			serde_json::from_value(cfg).expect("migrated generation policy template must decode");
+		assert_eq!(
+			parsed.exposure_policy(),
+			aidash_domain::exposure::ExposurePolicy::Deferred
+		);
 	}
 
 	// Active/waiting Run digest preservation (ADR 0272): feeding the exact row
@@ -9040,11 +9087,59 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 	assert!(
 		refused_agent
 			.to_string()
-			.contains("Agent definitions pin 1.1.0 exposure tools without capability_unload"),
+			.contains("Agent definitions pin post-0138 exposure tools without capability_unload"),
 		"{refused_agent}"
 	);
 
-	// Clearing public.registry exposes the registry_requests 1.1.0 guard.
+	// Even a deferred@1 Agent normalized with 1.0.0 describe/load pins but missing
+	// `aidash.capability_unload` is incompatible with pre-0138 readers and must
+	// also refuse rollback with zero Runs present.
+	let post_0138_v1_without_unload = json!({
+		"schema_version": 1,
+		"registry_deployment": "aidash://fixture",
+		"bindings": [
+			{
+				"origin": "required",
+				"binding": {
+					"kind": "tool",
+					"target": {"registry_deployment": "aidash://fixture", "id": "aidash.capability_describe", "version": "1.0.0"},
+					"narrow": {}
+				}
+			},
+			{
+				"origin": "required",
+				"binding": {
+					"kind": "tool",
+					"target": {"registry_deployment": "aidash://fixture", "id": "aidash.capability_load", "version": "1.0.0"},
+					"narrow": {}
+				}
+			}
+		]
+	});
+	let mut v1_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	sqlx::query(
+		"UPDATE public.registry SET metadata = jsonb_set(metadata, '{binding_normalization}', $1) WHERE tenant = 'acme' AND id = 'legacy-agent' AND version = '1.0.0'",
+	)
+	.bind(post_0138_v1_without_unload)
+	.execute(&mut *v1_tx)
+	.await
+	.unwrap();
+	v1_tx.commit().await.unwrap();
+
+	let refused_v1_missing_unload = executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap_err();
+	assert!(
+		refused_v1_missing_unload
+			.to_string()
+			.contains("Agent definitions pin post-0138 exposure tools without capability_unload"),
+		"{refused_v1_missing_unload}"
+	);
+
+	// Clearing public.registry exposes the registry_requests guard.
 	let mut req_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
 		.await
 		.unwrap();
@@ -9070,11 +9165,11 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 	assert!(
 		refused_request
 			.to_string()
-			.contains("registry_requests pin 1.1.0 exposure tools without capability_unload"),
+			.contains("registry_requests pin post-0138 exposure tools without capability_unload"),
 		"{refused_request}"
 	);
 
-	// Clearing public.registry_requests exposes the agent_drafts 1.1.0 guard.
+	// Clearing public.registry_requests exposes the agent_drafts guard.
 	let mut draft_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
 		.await
 		.unwrap();
@@ -9100,7 +9195,7 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 	assert!(
 		refused_draft
 			.to_string()
-			.contains("agent_drafts pin 1.1.0 exposure tools without capability_unload"),
+			.contains("agent_drafts pin post-0138 exposure tools without capability_unload"),
 		"{refused_draft}"
 	);
 
@@ -9462,6 +9557,42 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 	new_key_old_payload["id"] = json!("rejected-new-agent");
 	assert_eq!(
 		register(Uuid::new_v4(), &new_key_old_payload)
+			.await
+			.unwrap()
+			.status()
+			.as_u16(),
+		400
+	);
+
+	// Fresh Agents explicitly pinning retired 1.0.0 exposure tool declarations
+	// (which still advertise retired budgets/unload) must also be rejected.
+	let fresh_v1_exposure = json!({
+		"id": "rejected-v1-exposure-agent",
+		"version": "1.0.0",
+		"kind": "agent",
+		"name": {"en": "Rejected v1 exposure agent"},
+		"description": {"en": "Fresh registration pinning retired 1.0.0 exposure tools"},
+		"schema": {},
+		"config": {
+			"model": {"id": "fixture-model", "version": "1.0.0"},
+			"instructions": "Assist.",
+			"exposure": {"version": "deferred@1"},
+			"bindings": [
+				{
+					"kind": "tool",
+					"target": {"registry_deployment": deployment, "id": "aidash.capability_describe", "version": "1.0.0"},
+					"narrow": {}
+				},
+				{
+					"kind": "tool",
+					"target": {"registry_deployment": deployment, "id": "aidash.capability_load", "version": "1.0.0"},
+					"narrow": {}
+				}
+			]
+		}
+	});
+	assert_eq!(
+		register(Uuid::new_v4(), &fresh_v1_exposure)
 			.await
 			.unwrap()
 			.status()

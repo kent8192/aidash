@@ -455,6 +455,21 @@ fn eager_capabilities_are_exposed_and_evict_loaded_drops_only_dynamic_loads_fifo
 	);
 	assert!(!selection.tools.contains("first") && !selection.tools.contains("second"));
 	assert!(selection.tools.contains("third"));
+
+	// Head-rebuild routes also advance `head_generation` on emergency FIFO eviction
+	// so cache probes classify the intentional prefix change as HeadRebase rather
+	// than a prefix violation.
+	let mut rebuild_state = ExposureState {
+		delivery: Some(ExposureDelivery::HeadRebuild),
+		..Default::default()
+	};
+	let digest = capability(&catalog, "first").digest.clone();
+	let output = load(&catalog, &rebuild_state, "first", &digest, 1).unwrap();
+	rebuild_state = applied(&rebuild_state, &output);
+	assert_eq!(rebuild_state.head_generation, 0);
+	assert_eq!(rebuild_state.evict_loaded(1), 1);
+	assert_eq!(rebuild_state.head_generation, 1);
+	assert!(rebuild_state.loaded.is_empty());
 }
 
 #[test]

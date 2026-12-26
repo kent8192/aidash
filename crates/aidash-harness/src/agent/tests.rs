@@ -126,6 +126,7 @@ struct State {
 	semantic_failure: Mutex<Option<(bool, aidash_domain::semantic::Failure)>>,
 	requests: Mutex<Vec<ModelRequest>>,
 	main_probes: Mutex<Vec<(u64, u64, bool)>>,
+	main_probe_generations: Mutex<Vec<u64>>,
 	summary_folds: Mutex<Vec<u64>>,
 	workspace_events: Mutex<Vec<ThreadEvent>>,
 	/// The Task Plan activity the store reports for a Conductor Run.
@@ -2171,6 +2172,11 @@ impl ModelProvider for Backend {
 				probe.authorization_rewrites,
 				probe.strict,
 			));
+			self.0
+				.main_probe_generations
+				.lock()
+				.unwrap()
+				.push(probe.generation);
 		}
 		self.record("provider.infer");
 		if progress.cache_probe().is_some_and(|probe| probe.rebuild) {
@@ -2316,6 +2322,7 @@ fn fixture() -> Fixture {
 		semantic_failure: Mutex::new(None),
 		requests: Mutex::new(vec![]),
 		main_probes: Mutex::new(vec![]),
+		main_probe_generations: Mutex::new(vec![]),
 		summary_folds: Mutex::new(vec![]),
 		workspace_events: Mutex::new(vec![]),
 		held_work_revision: Mutex::new(None),
@@ -8544,6 +8551,46 @@ async fn overflow_recovery_evicts_dynamically_loaded_capabilities_fifo_while_kee
 	assert!(tool_names(&requests[0]).contains(&"tool_05"));
 	assert!(!tool_names(&requests[1]).contains(&"tool_05"));
 	assert!(tool_names(&requests[1]).contains(&"tool_06"));
+	assert!(tool_names(&requests[1]).contains(&"eager_tool"));
+	assert!(tool_names(&requests[1]).contains(&"thread_read"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn overflow_recovery_evicts_loaded_capabilities_on_head_rebuild_advances_cache_generation(
+	mut fixture: Fixture,
+) {
+	// Arrange: deferred Run on a head-rebuild route with a dynamically loaded tool
+	// and a strict cache baseline from a prior request carrying that tool.
+	deferred_agent(&mut fixture);
+	let catalog = deferred_catalog(&fixture).await;
+	let output = load_output(&catalog, &fixture.run, "tool_05");
+	let update: ExposureUpdate = serde_json::from_value(output["exposure_update"].clone()).unwrap();
+	fixture.run.context.exposure.apply(&update);
+	fixture.run.context.exposure.delivery = Some(exposure::ExposureDelivery::HeadRebuild);
+	*fixture.backend.0.previous_witness.lock().unwrap() =
+		Some(aidash_domain::provider::cache::Snapshot::default());
+	*fixture.backend.0.overflow_if_tool.lock().unwrap() = Some("tool_05");
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+
+	// Act: overflow -> FIFO eviction advances `head_generation` even on HeadRebuild
+	// -> retry completes with an authorized HeadRebase cache generation bump.
+	for _ in 0..4 {
+		if fixture.run.phase() == RunPhase::Completed {
+			break;
+		}
+		advance_sources(&mut fixture).await.unwrap();
+	}
+
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert!(fixture.run.context.exposure.loaded.is_empty());
+	assert_eq!(fixture.run.context.exposure.head_generation, 1);
+	let generations = fixture.backend.0.main_probe_generations.lock().unwrap();
+	assert_eq!(generations.as_slice(), &[0, 1]);
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 2);
+	assert!(tool_names(&requests[0]).contains(&"tool_05"));
+	assert!(!tool_names(&requests[1]).contains(&"tool_05"));
 	assert!(tool_names(&requests[1]).contains(&"eager_tool"));
 	assert!(tool_names(&requests[1]).contains(&"thread_read"));
 }

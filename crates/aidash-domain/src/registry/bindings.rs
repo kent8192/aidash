@@ -673,19 +673,35 @@ impl Entry {
 			.bindings
 			.iter()
 			.any(|item| item.origin == BindingOrigin::Required && item.binding.target == unload)
-			&& !bindings.iter().any(|item| item.binding.target == unload)
-			&& let Some(index) = bindings.iter().position(|item| {
+			&& bindings.iter().any(|item| {
 				item.origin == BindingOrigin::Required
 					&& item.binding.target.registry_deployment == node
 					&& item.binding.target.id == "aidash.capability_load"
 			}) {
-			bindings.insert(
-				index + 1,
-				NormalizedBinding {
-					binding: Binding::tool(unload),
-					origin: BindingOrigin::Required,
-				},
-			);
+			// If the historical Agent explicitly configured `aidash.capability_unload@1.0.0`,
+			// `normalize_mode()` appended it at the tail as `Explicit`; hoist that exact
+			// configured binding (preserving alias and narrowing) back into its pre-0138
+			// Required slot right after `aidash.capability_load`.
+			let explicit = bindings
+				.iter()
+				.position(|item| {
+					item.origin == BindingOrigin::Explicit && item.binding.target == unload
+				})
+				.map(|pos| bindings.remove(pos).binding);
+			if !bindings.iter().any(|item| item.binding.target == unload)
+				&& let Some(index) = bindings.iter().position(|item| {
+					item.origin == BindingOrigin::Required
+						&& item.binding.target.registry_deployment == node
+						&& item.binding.target.id == "aidash.capability_load"
+				}) {
+				bindings.insert(
+					index + 1,
+					NormalizedBinding {
+						binding: explicit.unwrap_or_else(|| Binding::tool(unload)),
+						origin: BindingOrigin::Required,
+					},
+				);
+			}
 		}
 	}
 

@@ -231,6 +231,21 @@ async fn inspect_in(
 				aidash_domain::federation::execution::Refusal::ExecutorMismatch,
 			));
 		}
+		if aidash_domain::registry::bindings::is_retired_capability_unload(&pinned.definition) {
+			definitions.insert(
+				(
+					pinned.definition.id.clone(),
+					pinned.definition.version.clone(),
+				),
+				Definition {
+					entry: pinned.identity.local(),
+					kind: pinned.definition.kind.clone(),
+					digest: pinned.digest.clone(),
+					metadata: pinned.definition.clone(),
+				},
+			);
+			continue;
+		}
 		let action = match pinned.definition.kind.as_str() {
 			"agent" => "agent.execute",
 			"model" => "model.infer",
