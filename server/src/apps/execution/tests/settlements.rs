@@ -1647,6 +1647,51 @@ async fn finalization_preserves_the_home_verdict_for_freeze_after_restart(
 	assert_eq!(frozen.record.outcome().verdict_ref(), Some(&expected));
 }
 
+/// A former delivery owner cannot freeze a contradictory new intent after
+/// the attempt has already settled (ADR 0253 Section 1).
+#[rstest]
+#[case::legacy(SettlementVersion::HomeOnly)]
+#[case::current(SettlementVersion::Frozen)]
+#[tokio::test]
+async fn a_late_freeze_cannot_replace_an_already_settled_attempt(
+	#[future] database: DatabaseFixture,
+	run: Record,
+	#[case] version: SettlementVersion,
+) {
+	let w = World::new(database.await, run).await;
+	let settled = w.fail().await;
+	let before = w.run().await;
+	assert_eq!(before.phase(), aidash_domain::RunPhase::Failed);
+	assert!(before.context.final_settlement.is_none());
+
+	// A former worker got its Home capability reply before losing ownership.
+	// Its deferred freeze must not create another intent for this ended attempt.
+	let mut tx = w.begin().await;
+	let stale = terminal::freeze_in(
+		tx.as_mut(),
+		w.run,
+		aidash_domain::RunPhase::Cancelled,
+		&Ending::cancelled(CancelReason::AuthorityRevoked),
+		version,
+	)
+	.await;
+	if stale.is_ok() {
+		tx.commit().await.unwrap();
+	} else {
+		tx.rollback().await.unwrap();
+	}
+	let after = w.run().await;
+	assert_eq!(after.phase(), before.phase());
+	assert_eq!(after.revision, before.revision);
+	assert!(after.context.final_settlement.is_none());
+	assert_eq!(w.settled().await, settled);
+	// A canonical, already-settled receipt is also safe; a contradictory
+	// successful freeze is not.
+	if let Ok(frozen) = stale {
+		assert_eq!(frozen.record, settled);
+	}
+}
+
 /// The settlement a Home hears is fixed before the first send, with the version
 /// it was sent in (ADR 0253 Section 1).
 #[rstest]
@@ -1714,6 +1759,22 @@ async fn a_frozen_settlement_keeps_its_content_and_version(
 		.await
 		.unwrap();
 	assert_eq!(w.settled().await, first.record);
+
+	// An exact already-frozen replay after terminal commit remains safe and
+	// keeps the first negotiated version, even if the peer upgraded meanwhile.
+	let mut tx = w.begin().await;
+	let ended_replay = terminal::freeze_in(
+		tx.as_mut(),
+		w.run,
+		failed,
+		&Ending::default(),
+		SettlementVersion::Frozen,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(ended_replay.version, first.version);
+	assert_eq!(ended_replay.record, first.record);
 }
 
 /// The Home's side of a resume for a Run on another Node: it is kept, sent
