@@ -1120,7 +1120,15 @@ fn image_mismatch_keeps_slot_while_sibling_works_and_forbids_double_admission() 
 	use topology::{
 		EvidenceRequirement, EvidenceSource, work_queue::execution::ItemParticipantStatus,
 	};
-	let (mut state, mut events) = setup(0);
+	let mut topology = queue_topology(&["a", "b", "c", "d"], "d");
+	topology["load_balancing"][0]["members"] = json!(["b", "d"]);
+	topology["threads"] = json!([
+		{"id":"a-c","participants":["a","c"],"writers":["a","c"],"ask":[["a","c"]],"pass":[],"why":"review"},
+		{"id":"a-d","participants":["a","d"],"writers":["a","d"],"ask":[],"pass":[["a","d"]],"why":"entry"},
+		{"id":"d-b","participants":["d","b"],"writers":["d","b"],"ask":[],"pass":[["d","b"]],"why":"review"},
+		{"id":"b-c","participants":["b","c"],"writers":["b","c"],"ask":[],"pass":[["b","c"]],"why":"exit"}
+	]);
+	let (mut state, mut events) = start_team(topology, &["a", "b", "c", "d"]);
 	events.push(accept(
 		&mut state,
 		Change::LimitChanged {
@@ -1139,7 +1147,7 @@ fn image_mismatch_keeps_slot_while_sibling_works_and_forbids_double_admission() 
 				MediaSourceRef::drive("able-oak-abcd1234", "book.pdf").unwrap(),
 			),
 			page: 1,
-			participants: vec!["a".into(), "d".into()],
+			participants: vec!["b".into(), "d".into()],
 		});
 	events.push(accept(&mut state, add));
 	events.push(accept(&mut state, dispatch(0)));
@@ -1149,7 +1157,7 @@ fn image_mismatch_keeps_slot_while_sibling_works_and_forbids_double_admission() 
 	let reader_run = Uuid::from_u128(0xd11);
 	events.push(accept(
 		&mut state,
-		bind_seat("a", sibling_task, sibling_run),
+		bind_seat("b", sibling_task, sibling_run),
 	));
 	events.push(accept(&mut state, bind_seat("d", reader_task, reader_run)));
 	events.push(accept(
@@ -1201,7 +1209,7 @@ fn image_mismatch_keeps_slot_while_sibling_works_and_forbids_double_admission() 
 			held: true,
 		},
 	));
-	// Sibling "a" is still Working, so item "0" keeps its slot and item "1" cannot start.
+	// Sibling "b" is still Working, so item "0" keeps its slot and item "1" cannot start.
 	let q = &state.queues["q"];
 	assert!(q.state.items["0"].keeps_slot);
 	assert_eq!(q.state.running_count(), 1);
@@ -1210,14 +1218,14 @@ fn image_mismatch_keeps_slot_while_sibling_works_and_forbids_double_admission() 
 		Refusal::Invalid(_)
 	));
 
-	// Once sibling "a" parks, the slot is safely released and item "1" can take it.
+	// Once sibling "b" parks, the slot is safely released and item "1" can take it.
 	events.push(accept(
 		&mut state,
 		Change::ItemParticipantUpdated {
 			queue: "q".into(),
 			item: "0".into(),
 			attempt: 1,
-			participant: "a".into(),
+			participant: "b".into(),
 			status: ItemParticipantStatus::Waiting,
 			wait_reason: None,
 		},
