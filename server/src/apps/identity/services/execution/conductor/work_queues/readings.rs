@@ -28,7 +28,7 @@ pub(super) fn pages(exec: &ItemExecution, who: &str) -> Vec<(EvidenceSource, u32
 
 // A historical pin is immutable. Only compare it to a target already bound
 // by the host in the isolated Run, or the resulting committed reading.
-fn matches_target(source: &EvidenceSource, target: &MediaSourceRef) -> bool {
+pub(super) fn matches_source(source: &EvidenceSource, target: &MediaSourceRef) -> bool {
 	match source {
 		EvidenceSource::Bound(bound) => bound == target,
 		EvidenceSource::LegacyUnqualified(raw) => MediaSourceRef::legacy_drive(raw).map_or_else(
@@ -51,7 +51,7 @@ fn committed_reading<'a>(
 ) -> Option<&'a FirstReading> {
 	readings.iter().rev().find(|r| {
 		r.participant == id
-			&& matches_target(source, &r.image.origin.source_ref())
+			&& matches_source(source, &r.image.origin.source_ref())
 			&& r.image.page == page
 			&& exec.reading_source(id, &r.origin)
 	})
@@ -77,6 +77,22 @@ pub(super) fn remaining(exec: &ItemExecution, who: &str) -> Vec<(EvidenceSource,
 	assigned
 }
 
+/// Whether `who` still owes any required `IndependentReading` receipt on this
+/// item. Already committed independent readings (including preserved
+/// predecessors) survive later unrelated `MediaRoute` recovery (ADR 0238 §6).
+pub(super) fn has_unsatisfied_independent_reading(exec: &ItemExecution, who: &str) -> bool {
+	exec.evidence_requirements().iter().any(|req| match req {
+		EvidenceRequirement::IndependentReading {
+			source,
+			page,
+			participants,
+		} if participants.iter().any(|p| p == who) => {
+			!committed(exec, &exec.readings, who, source, *page)
+		}
+		_ => false,
+	})
+}
+
 /// Whether `who` still owes any original page-image delivery on this item.
 /// Already committed independent readings (including preserved predecessors)
 /// and accepted `PageImage` views stay satisfied even if the model's route
@@ -86,26 +102,19 @@ pub(super) fn has_unsatisfied_image_evidence(
 	run: Option<&Run>,
 	who: &str,
 ) -> bool {
-	exec.evidence_requirements().iter().any(|req| match req {
-		EvidenceRequirement::IndependentReading {
-			source,
-			page,
-			participants,
-		} if participants.iter().any(|p| p == who) => {
-			!committed(exec, &exec.readings, who, source, *page)
-		}
-		EvidenceRequirement::PageImage {
-			source,
-			page,
-			participant,
-		} if participant == who => run.is_none_or(|run| {
-			!run.context
-				.accepted_page_images
-				.iter()
-				.any(|img| img.page == *page && matches_target(source, &img.origin.source_ref()))
-		}),
-		_ => false,
-	})
+	has_unsatisfied_independent_reading(exec, who)
+		|| exec.evidence_requirements().iter().any(|req| match req {
+			EvidenceRequirement::PageImage {
+				source,
+				page,
+				participant,
+			} if participant == who => run.is_none_or(|run| {
+				!run.context.accepted_page_images.iter().any(|img| {
+					img.page == *page && matches_source(source, &img.origin.source_ref())
+				})
+			}),
+			_ => false,
+		})
 }
 
 pub(super) fn waiting(exec: &ItemExecution, who: &str) -> bool {

@@ -2,9 +2,10 @@
 use super::QueueEvent;
 use crate::{
 	agent_result::NoticeText,
+	media::MediaSourceRef,
 	role_prompts::Pinned as RolePrompt,
 	topology::{
-		EvidenceRequirement, Topology,
+		EvidenceRequirement, EvidenceSource, Topology,
 		journal::ParticipantBinding,
 		team::{PieceContent, Work},
 	},
@@ -608,24 +609,92 @@ impl ItemExecution {
 				.is_some_and(|(_, old)| old == source)
 	}
 
-	/// The affected seat must start blind. Preserve peers' receipts with
-	/// their original Task and Run identities, never the successor's.
+	fn matches_evidence_source(source: &EvidenceSource, target: &MediaSourceRef) -> bool {
+		match source {
+			EvidenceSource::Bound(bound) => bound == target,
+			EvidenceSource::LegacyUnqualified(raw) => MediaSourceRef::legacy_drive(raw)
+				.map_or_else(
+					|| {
+						matches!(target, MediaSourceRef::Drive { .. })
+							&& target.location() == raw.trim_matches('/')
+					},
+					|drive| drive == *target,
+				),
+			EvidenceSource::Input => false,
+		}
+	}
+
+	fn has_unsatisfied_independent_reading(&self, name: &str) -> bool {
+		self.evidence_requirements().iter().any(|req| match req {
+			EvidenceRequirement::IndependentReading {
+				source,
+				page,
+				participants,
+			} if participants.iter().any(|p| p == name) => !self.readings.iter().any(|r| {
+				r.participant == name
+					&& r.image.page == *page
+					&& Self::matches_evidence_source(source, &r.image.origin.source_ref())
+					&& self.reading_source(name, &r.origin)
+			}),
+			_ => false,
+		})
+	}
+
+	/// Preserve completed first-reading and accepted `PageImage` provenance with
+	/// their original Task and Run identities, never the successor's. Only seats
+	/// that still owe unsatisfied required independent readings start blind
+	/// (ADR 0238 §6).
 	pub(in crate::topology) fn prepare_image_recovery(&mut self, task: Uuid) {
-		let Some(reader) = self.held_image_reader.take() else {
+		let Some(held_reader) = self.held_image_reader.take() else {
 			return;
 		};
-		self.replace_participant(&reader);
-		self.preserved_readers.remove(&reader);
+		let mut page_image_participants = BTreeSet::new();
+		let mut all_readers = BTreeSet::new();
+		for req in self.evidence_requirements() {
+			match req {
+				EvidenceRequirement::IndependentReading { participants, .. } => {
+					all_readers.extend(participants.iter().cloned());
+				}
+				EvidenceRequirement::PageImage { participant, .. } => {
+					page_image_participants.insert(participant.clone());
+					all_readers.insert(participant.clone());
+				}
+				_ => {}
+			}
+		}
+		all_readers.insert(held_reader);
+
+		let mut unsatisfied_readers = BTreeSet::new();
+		for name in &all_readers {
+			if self.has_unsatisfied_independent_reading(name) {
+				unsatisfied_readers.insert(name.clone());
+			}
+		}
+		for name in &unsatisfied_readers {
+			self.replace_participant(name);
+			self.preserved_readers.remove(name);
+		}
 		for reading in &self.readings {
 			let name = &reading.participant;
-			if self
-				.participants
-				.get(name)
-				.and_then(ItemParticipant::source)
-				.as_ref() == Some(&reading.origin)
+			if !unsatisfied_readers.contains(name)
+				&& self
+					.participants
+					.get(name)
+					.and_then(ItemParticipant::source)
+					.as_ref() == Some(&reading.origin)
 			{
 				self.preserved_readers
 					.insert(name.clone(), (task, reading.origin.clone()));
+			}
+		}
+		for name in page_image_participants {
+			if !unsatisfied_readers.contains(&name)
+				&& let Some(source) = self
+					.participants
+					.get(&name)
+					.and_then(ItemParticipant::source)
+			{
+				self.preserved_readers.entry(name).or_insert((task, source));
 			}
 		}
 	}

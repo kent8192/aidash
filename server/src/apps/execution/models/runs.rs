@@ -257,7 +257,15 @@ impl Run {
 			serde_json::from_value::<Self>(QueryRow::from_backend_row(row.into_inner()).data)
 		})
 		.transpose()?;
-		let Some(row) = row.filter(Self::waits_for_identity) else {
+		let Some(row) = row.filter(|row| {
+			Self::waits_for_identity(row)
+				&& !row
+					.pending
+					.0
+					.pointer("/recovery/queue_hold_fenced")
+					.and_then(serde_json::Value::as_bool)
+					.unwrap_or(false)
+		}) else {
 			return Ok(false);
 		};
 		let mut causes = row.run_causes();

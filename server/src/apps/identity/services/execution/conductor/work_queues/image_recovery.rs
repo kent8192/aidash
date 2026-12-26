@@ -30,6 +30,7 @@ fn notified(exec: &ItemExecution, conductor: Uuid) -> bool {
 pub(super) struct SlotReleaseFence {
 	working_seats: Vec<String>,
 	pause_runs: Vec<Uuid>,
+	already_paused_runs: Vec<Uuid>,
 }
 
 fn pausable_wait_for_slot_release(run: &Run) -> bool {
@@ -193,6 +194,7 @@ pub(super) async fn prepare_slot_release_fence(
 	Ok(Some(SlotReleaseFence {
 		working_seats,
 		pause_runs,
+		already_paused_runs: media_route_paused_runs.into_iter().collect(),
 	}))
 }
 
@@ -338,6 +340,11 @@ pub(super) async fn hold(
 			);
 		}
 		wakes.defer_to_sweep();
+	}
+	for run_id in fence.already_paused_runs {
+		f.store
+			.mark_image_hold_fenced_in(&mut **access.tx, run_id)
+			.await?;
 	}
 	for seat_name in fence.working_seats {
 		if state

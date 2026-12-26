@@ -144,19 +144,31 @@ pub(crate) async fn migrate_item(
 				.participants
 				.get(name)
 				.and_then(ItemParticipant::source)
-			{
+				.or_else(|| {
+					exec.preserved_readers
+						.get(name)
+						.map(|(_, source)| source.clone())
+				}) {
 				Some(source) => Some(RunInput::read_run(&mut **access.tx, source.run).await?),
 				None => None,
 			};
 			if readings::has_unsatisfied_image_evidence(&exec, existing_run.as_ref(), name) {
-				replaced_image_readers.insert(name.clone());
+				seats.entry(name.clone()).or_default();
+				// Only wipe a reader's prior first-reading progress when its
+				// required independent readings are actually unsatisfied (or it
+				// has no independent readings to preserve). A reader that already
+				// committed required pages and later hit an unrelated MediaRoute
+				// continues on a successor while preserving its first-read receipt
+				// (ADR 0238 §6).
+				if readings::has_unsatisfied_independent_reading(&exec, name)
+					|| readings::pages(&exec, name).is_empty()
+				{
+					replaced_image_readers.insert(name.clone());
+				}
 			}
 		}
 		check_seats(&pinned_doc, queue_name, &exec, &holders)?;
 		if let Some(name) = &exec.held_image_reader {
-			replaced_image_readers.insert(name.clone());
-		}
-		for name in &replaced_image_readers {
 			seats.entry(name.clone()).or_default();
 		}
 		taint::refresh_holds(access, f, &mut state, queue_name).await?;

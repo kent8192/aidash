@@ -5219,16 +5219,19 @@ impl Store {
 				vec![Expr::value(context_json).into()],
 			),
 		};
-		// A gateway Pause or a Resume can commit after the worker read pending.
-		// Keep the control-owned Egress flag from the locked row in either case.
+		// A gateway Pause, Work Queue Judgment Hold fence, or Resume can commit
+		// after the worker read pending. Keep control-owned recovery flags from
+		// the locked row in either case.
 		let mut update = Query::update();
 		update
 			.value_expr(Alias::new("context"), context)
 			.value_expr(
 				Alias::new("pending"),
 				SimpleExpr::CustomWithExpr(
-					"(CASE WHEN pending #>> '{recovery,egress_budget_paused}' = 'true' THEN jsonb_set(?::jsonb, '{recovery,egress_budget_paused}', 'true'::jsonb, true) ELSE ?::jsonb #- '{recovery,egress_budget_paused}' END)".to_owned(),
+					"(CASE WHEN pending #>> '{recovery,queue_hold_fenced}' = 'true' THEN jsonb_set(CASE WHEN pending #>> '{recovery,egress_budget_paused}' = 'true' THEN jsonb_set(?::jsonb, '{recovery,egress_budget_paused}', 'true'::jsonb, true) ELSE ?::jsonb #- '{recovery,egress_budget_paused}' END, '{recovery,queue_hold_fenced}', 'true'::jsonb, true) ELSE (CASE WHEN pending #>> '{recovery,egress_budget_paused}' = 'true' THEN jsonb_set(?::jsonb, '{recovery,egress_budget_paused}', 'true'::jsonb, true) ELSE ?::jsonb #- '{recovery,egress_budget_paused}' END) #- '{recovery,queue_hold_fenced}' END)".to_owned(),
 					vec![
+						Expr::value(pending.clone()).into(),
+						Expr::value(pending.clone()).into(),
 						Expr::value(pending.clone()).into(),
 						Expr::value(pending).into(),
 					],
@@ -6362,6 +6365,12 @@ tx.as_mut(),
 					.value(Alias::new("control"), "PAUSED")
 					.value(Alias::new("control_source"), ControlSource::System.as_str())
 					.value_expr(
+						Alias::new("pending"),
+						Expr::cust(
+							"jsonb_set(COALESCE(pending, '{}'::jsonb), '{recovery}', COALESCE(pending->'recovery', '{}'::jsonb) || '{\"queue_hold_fenced\":true}'::jsonb, true)",
+						),
+					)
+					.value_expr(
 						Alias::new("causes"),
 						SimpleExpr::CustomWithExpr(
 							"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".to_owned(),
@@ -6407,6 +6416,56 @@ tx.as_mut(),
 		)
 		.await?;
 		Ok(wakes)
+	}
+
+	/// Mark an already-paused Run of a held Work Queue attempt as
+	/// `queue_hold_fenced` under an already-held `NoKeyUpdate` lock so ordinary
+	/// Run `Resume` cannot reactivate it without item readmission / migration.
+	pub(crate) async fn mark_image_hold_fenced_in(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+	) -> Result<()> {
+		crate::database::native::query_scalar::<String>(
+			&reinhardt::query::Query::select()
+				.expr(reinhardt::query::Expr::cust(
+					"set_config('aidash.input_ledger_worker', 'true', true)",
+				))
+				.to_string(reinhardt::query::PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *tx)
+		.await?;
+		let changed = crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(
+						Alias::new("pending"),
+						Expr::cust(
+							"jsonb_set(COALESCE(pending, '{}'::jsonb), '{recovery}', COALESCE(pending->'recovery', '{}'::jsonb) || '{\"queue_hold_fenced\":true}'::jsonb, true)",
+						),
+					)
+					.value_expr(
+						Alias::new("revision"),
+						Expr::col("revision").add(Expr::value(1_i64)),
+					)
+					.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.and_where(Expr::col("control").eq("PAUSED"))
+					.and_where(Expr::col("lease_owner").is_null());
+			},
+		)
+		.await?;
+		if changed != 1 {
+			return Err(Error::Conflict(
+				"paused Run changed before image-hold fence".into(),
+			));
+		}
+		Ok(())
 	}
 
 	/// Run the cascade in the creator's transaction after locking the creator.

@@ -3883,6 +3883,21 @@ async fn completed_reader_survives_route_expiry_and_failed_peer_recovers_without
 		fenced_reader.control_source,
 		aidash_domain::ControlSource::System
 	);
+	assert!(fenced_reader.recovery.queue_hold_fenced);
+	// Authorized HTTP Resume must be refused while the item is in Judgment Hold.
+	let (status, refused) = common::request(
+		&s.app,
+		&s.token,
+		"POST",
+		&format!("/api/executions/{}/control", reader_run.id),
+		json!({"action":"resume"}),
+	)
+	.await;
+	assert_eq!(
+		status, 409,
+		"held sibling Resume must be refused: {refused}"
+	);
+	assert_eq!(run(&s, reader_run.id).await.control, RunControl::Paused);
 	let q = queue_summary(&card, PAGES_QUEUE);
 	assert_eq!(q["circuit_broken"], false, "{q}");
 	assert_eq!(q["failed"], 0, "{q}");
@@ -3927,6 +3942,28 @@ async fn completed_reader_survives_route_expiry_and_failed_peer_recovers_without
 		.unwrap();
 	// Only reviewer spawned a replacement reading; reader's original reading was preserved.
 	assert_eq!(readers().await.len(), 3);
+	// Once capacity is legally reacquired via queue_resume, normal user Pause/Resume
+	// works normally on the successor Run.
+	assert!(!replacement.recovery.queue_hold_fenced);
+	let (status, paused) = common::request(
+		&s.app,
+		&s.token,
+		"POST",
+		&format!("/api/executions/{}/control", replacement.id),
+		json!({"action":"pause"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{paused}");
+	let (status, unpaused) = common::request(
+		&s.app,
+		&s.token,
+		"POST",
+		&format!("/api/executions/{}/control", replacement.id),
+		json!({"action":"resume"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{unpaused}");
+	assert_eq!(unpaused["control"], "ACTIVE");
 	show_reference_pages(&s, replacement.id, &[1], "v1").await;
 	drive(&s, "replacement reviewer commits fresh reading", || async {
 		receipts(&run(&s, replacement.id).await, "work_return")
@@ -4740,6 +4777,28 @@ async fn image_hold_durably_fences_due_waiting_sibling_before_and_after_slot_rel
 	assert_eq!(fenced.control, RunControl::Paused);
 	assert_eq!(fenced.control_source, aidash_domain::ControlSource::System);
 	assert!(fenced.lease_owner.is_none());
+	assert!(fenced.recovery.queue_hold_fenced);
+	let fenced_reviewer = run(&s, reviewer_run.id).await;
+	assert!(fenced_reviewer.recovery.queue_hold_fenced);
+
+	// Authorized HTTP Resume on either the healthy sibling OR the blocked reader
+	// must be refused (409 Conflict) while book-2 occupies capacity 1.
+	for held_run in [reader_run.id, reviewer_run.id] {
+		let (status, body) = common::request(
+			&s.app,
+			&s.token,
+			"POST",
+			&format!("/api/executions/{held_run}/control"),
+			json!({"action":"resume"}),
+		)
+		.await;
+		assert_eq!(
+			status, 409,
+			"HTTP Resume must not bypass JudgmentHold capacity fence on {held_run}: {body}"
+		);
+	}
+	assert_eq!(run(&s, reader_run.id).await.control, RunControl::Paused);
+	assert_eq!(run(&s, reader_run.id).await.revision, fenced.revision);
 
 	// Pause all non-book-1 active runs and prove activation cannot claim book-1's
 	// due sibling or blocked reader even after the slot release committed.
@@ -4903,6 +4962,389 @@ async fn image_hold_recovers_when_multiple_readers_enter_media_route_pauses(
 				}
 			}
 			false
+		},
+	)
+	.await;
+	let card = s.card().await;
+	let q = queue_summary(&card, PAGES_QUEUE);
+	assert_eq!(q["circuit_broken"], false, "{q}");
+	assert_eq!(q["failed"], 0, "{q}");
+}
+
+async fn item_seat_runs(s: &Scenario, item: &str, seat: &str) -> Vec<Run> {
+	let title = format!("{PAGES_QUEUE}/{item}/{seat}");
+	let mut matched = Vec::new();
+	for candidate in s.runtime.store.runs(&TEST_FIXTURE).await.unwrap() {
+		let task = s
+			.runtime
+			.store
+			.task(&TEST_FIXTURE, candidate.task_id)
+			.await
+			.unwrap();
+		if task.title == title {
+			matched.push(candidate);
+		}
+	}
+	matched
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn unrelated_media_route_after_all_released_preserves_original_first_reading_without_duplicate_inference(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let source = json!({"kind":"reference","path":"books/book.pdf"});
+	let mut team = ocr_topology();
+	for index in [1, 2] {
+		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
+		team["participants"][index]["model"] = json!("page-model@1.0.0");
+	}
+	team["threads"][1]["ask"] = json!([]);
+	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
+	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
+		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
+		"why":"Reviewer passes the compared page to collector"});
+	team["load_balancing"][0]["evidence_requirements"] = json!([{
+		"kind":"independent_reading","source":source,"page":1,
+		"participants":["reader","reviewer"]
+	}]);
+	let reading = |text: &str| {
+		call(
+			"work_return",
+			json!({"content":text,"independent_reading":{"source":source,"page":1}}),
+		)
+	};
+	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
+	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	script.conductor = opening(&team);
+	script.brain = Some(holding());
+	script.member(
+		"feeder",
+		[
+			call(
+				"queue_enqueue",
+				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
+					{"item_id":"book","instruction":"Read page 1 and continue ordinary work."}
+				]}),
+			),
+			say("Queued book."),
+		],
+	);
+	// Turn 1: independent reading p1. Turn 2 (after AllReleased, on the migrated successor):
+	// ordinary pass to reviewer WITHOUT repeating p1 independent_reading.
+	script.seat(
+		"reader",
+		"book",
+		[
+			reading("Reader original v1 page 1."),
+			call(
+				"pass",
+				json!({"content":"Reader continued ordinary work after recovery."}),
+			),
+			say("Reader finished."),
+		],
+	);
+	script.seat(
+		"reviewer",
+		"book",
+		[
+			reading("Reviewer original v1 page 1."),
+			call(
+				"pass",
+				json!({"content":"Reviewer finished comparison for collector."}),
+			),
+			say("Reviewer finished."),
+		],
+	);
+	let (s, _shared) = open(&fixture, script).await;
+	super::topology::register_image_reader(&s).await;
+	drive(&s, "both readers start", || async {
+		item_seat_runs(&s, "book", "reader").await.len() == 1
+			&& item_seat_runs(&s, "book", "reviewer").await.len() == 1
+	})
+	.await;
+	let reader_run = item_seat_runs(&s, "book", "reader").await.pop().unwrap();
+	let reviewer_run = item_seat_runs(&s, "book", "reviewer").await.pop().unwrap();
+	show_reference_pages(&s, reader_run.id, &[1], "v1").await;
+	show_reference_pages(&s, reviewer_run.id, &[1], "v1").await;
+
+	// Drive reader first (while reviewer is paused), then unpause reviewer so
+	// reviewer deterministically triggers AllReleased while reader's ordinary
+	// continuation hits an unrelated MediaRoute.
+	set_run_control(&s, reviewer_run.id, "PAUSED", "tenant").await;
+	drive(&s, "reader commits p1", || async {
+		!receipts(&run(&s, reader_run.id).await, "work_return").is_empty()
+	})
+	.await;
+	set_run_control(&s, reader_run.id, "PAUSED", "tenant").await;
+	set_run_control(&s, reviewer_run.id, "ACTIVE", "tenant").await;
+	drive(
+		&s,
+		"reviewer commits p1 and triggers AllReleased",
+		|| async {
+			receipts(&run(&s, reviewer_run.id).await, "work_return")
+				.iter()
+				.any(|r| r["status"] == "all_released")
+		},
+	)
+	.await;
+	// Park reviewer in an unleased TaskWait (awaiting reader's pass) while reader's
+	// ordinary continuation hits an unrelated MediaRoute pause after AllReleased.
+	set_run_control(&s, s.run, "PAUSED", "tenant").await;
+	let rev_token = Uuid::new_v4();
+	let mut leased_reviewer = s
+		.runtime
+		.store
+		.lease_run(rev_token, 60)
+		.await
+		.unwrap()
+		.expect("reviewer must be leasable after AllReleased");
+	assert_eq!(leased_reviewer.id, reviewer_run.id);
+	leased_reviewer.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+		wake_at: Utc::now() + chrono::Duration::seconds(300),
+		cursor: leased_reviewer.recovery.thread_event_cursor.unwrap_or(0),
+		resume: aidash_domain::run_state::ResumeState::Thinking(Default::default()),
+	}));
+	s.runtime
+		.store
+		.save_run(
+			&TEST_FIXTURE,
+			&leased_reviewer,
+			rev_token,
+			aidash_domain::run_state::RunEventKind::WaitingForThread,
+		)
+		.await
+		.unwrap();
+	set_run_control(&s, s.run, "ACTIVE", "tenant").await;
+	pause_run_on_media_route(&s, reader_run.id).await;
+	until_holding(&s).await;
+
+	for _ in 0..3 {
+		testing::work_queue_evaluation_pass(&s.runtime, Utc::now())
+			.await
+			.unwrap();
+	}
+	let card = s.card().await;
+	let item = item_record(&card, PAGES_QUEUE, "book");
+	assert_eq!(item["status"], "pending", "{item}");
+	assert_eq!(item["wait_reason"], "Judgment Hold", "{item}");
+
+	// Upgrade reader to page-model@2.0.0 and resume via migration.
+	register_page_model_version(&s, "2.0.0").await;
+	let mut repaired = team.clone();
+	repaired["participants"][1]["model"] = json!("page-model@2.0.0");
+	let (authority, root) = authority(&s).await;
+	authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"topology_apply",
+			json!({"revision":1,"document":repaired.to_string()}),
+			"repair-unrelated-media-route",
+		)
+		.await
+		.unwrap();
+	let resumed = authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"queue_resume",
+			json!({"queue":PAGES_QUEUE}),
+			"resume-unrelated-media-route",
+		)
+		.await
+		.unwrap();
+	assert_eq!(resumed["status"], "resumed", "{resumed}");
+
+	drive(
+		&s,
+		"reader successor spawns for ordinary continuation",
+		|| async {
+			item_seat_runs(&s, "book", "reader")
+				.await
+				.iter()
+				.any(|r| r.id != reader_run.id)
+		},
+	)
+	.await;
+	let succ_reader = item_seat_runs(&s, "book", "reader")
+		.await
+		.into_iter()
+		.find(|r| r.id != reader_run.id)
+		.unwrap();
+	// Original p1 receipt was preserved, so the successor starts WITHOUT independent_pages
+	// and does not repeat p1 independent-reading inference.
+	assert!(
+		succ_reader.context.independent_pages.is_empty(),
+		"successor must not re-assign already-satisfied p1: {:?}",
+		succ_reader.context.independent_pages
+	);
+
+	// Complete ordinary work and verify judgment evidence assembly accepts the
+	// preserved original p1 receipt from reader_run.id.
+	drive(
+		&s,
+		"book completes with preserved original p1 receipt",
+		|| async {
+			let card = s.card().await;
+			item_record(&card, PAGES_QUEUE, "book")["status"] == "completed"
+		},
+	)
+	.await;
+	assert_eq!(
+		receipts(&run(&s, reader_run.id).await, "work_return").len(),
+		1,
+		"original p1 receipt must remain on reader_run"
+	);
+	assert!(
+		receipts(&run(&s, succ_reader.id).await, "work_return").is_empty(),
+		"successor must not perform duplicate p1 independent_reading work_return"
+	);
+	let card = s.card().await;
+	let q = queue_summary(&card, PAGES_QUEUE);
+	assert_eq!(q["circuit_broken"], false, "{q}");
+	assert_eq!(q["failed"], 0, "{q}");
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn image_recovery_preserves_completed_standalone_page_image_evidence_across_migration(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let source = json!({"kind":"reference","path":"books/book.pdf"});
+	let mut team = ocr_topology();
+	for index in [1, 2] {
+		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
+		team["participants"][index]["model"] = json!("page-model@1.0.0");
+	}
+	team["threads"][1]["ask"] = json!([]);
+	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
+	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
+		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
+		"why":"Reviewer passes the reviewed page to collector"});
+	team["load_balancing"][0]["evidence_requirements"] = json!([
+		{"kind":"page_image","source":source,"page":1,"participant":"reader"},
+		{"kind":"page_image","source":source,"page":1,"participant":"reviewer"}
+	]);
+	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
+	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	script.conductor = opening(&team);
+	script.brain = Some(holding());
+	script.member(
+		"feeder",
+		[
+			call(
+				"queue_enqueue",
+				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
+					{"item_id":"book","instruction":"Inspect page 1 image."}
+				]}),
+			),
+			say("Queued book."),
+		],
+	);
+	script.seat(
+		"reader",
+		"book",
+		[
+			call("pass", json!({"content":"Reader inspected page 1."})),
+			say("Reader done."),
+		],
+	);
+	script.seat(
+		"reviewer",
+		"book",
+		[
+			call("pass", json!({"content":"Reviewer inspected page 1."})),
+			say("Reviewer done."),
+		],
+	);
+	let (s, _shared) = open(&fixture, script).await;
+	super::topology::register_image_reader(&s).await;
+	drive(&s, "reader starts", || async {
+		item_seat_runs(&s, "book", "reader").await.len() == 1
+	})
+	.await;
+	let reader_run = item_seat_runs(&s, "book", "reader").await.pop().unwrap();
+	show_reference_pages(&s, reader_run.id, &[1], "v1").await;
+	// Reader accepts page 1 and passes to reviewer, spawning reviewer; pause
+	// reviewer on MediaRoute immediately before it executes, then let reader finish.
+	drive(&s, "reader passes and reviewer spawns", || async {
+		item_seat_runs(&s, "book", "reviewer").await.len() == 1
+	})
+	.await;
+	let reviewer_run = item_seat_runs(&s, "book", "reviewer").await.pop().unwrap();
+	pause_run_on_media_route(&s, reviewer_run.id).await;
+	drive(&s, "reader completes", || async {
+		run(&s, reader_run.id).await.phase().is_terminal()
+	})
+	.await;
+	until_holding(&s).await;
+
+	for _ in 0..3 {
+		testing::work_queue_evaluation_pass(&s.runtime, Utc::now())
+			.await
+			.unwrap();
+	}
+	let card = s.card().await;
+	let item = item_record(&card, PAGES_QUEUE, "book");
+	assert_eq!(item["status"], "pending", "{item}");
+	assert_eq!(item["wait_reason"], "Judgment Hold", "{item}");
+
+	// Upgrade reviewer to page-model@2.0.0 and migrate.
+	register_page_model_version(&s, "2.0.0").await;
+	let mut repaired = team.clone();
+	repaired["participants"][2]["model"] = json!("page-model@2.0.0");
+	let (authority, root) = authority(&s).await;
+	authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"topology_apply",
+			json!({"revision":1,"document":repaired.to_string()}),
+			"repair-reviewer-standalone-page-image",
+		)
+		.await
+		.unwrap();
+	let resumed = authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"queue_resume",
+			json!({"queue":PAGES_QUEUE}),
+			"resume-standalone-page-image",
+		)
+		.await
+		.unwrap();
+	assert_eq!(resumed["status"], "resumed", "{resumed}");
+
+	drive(&s, "replacement reviewer spawns", || async {
+		item_seat_runs(&s, "book", "reviewer")
+			.await
+			.iter()
+			.any(|r| r.id != reviewer_run.id)
+	})
+	.await;
+	// Completed reader did NOT need to respawn; its standalone PageImage provenance is preserved.
+	assert_eq!(item_seat_runs(&s, "book", "reader").await.len(), 1);
+	let succ_reviewer = item_seat_runs(&s, "book", "reviewer")
+		.await
+		.into_iter()
+		.find(|r| r.id != reviewer_run.id)
+		.unwrap();
+	show_reference_pages(&s, succ_reviewer.id, &[1], "v1").await;
+
+	// Complete the item and prove judge::evidence::assemble accepts both reader's
+	// preserved standalone PageImage and succ_reviewer's PageImage.
+	drive(
+		&s,
+		"book completes with preserved PageImage evidence",
+		|| async {
+			let card = s.card().await;
+			item_record(&card, PAGES_QUEUE, "book")["status"] == "completed"
 		},
 	)
 	.await;

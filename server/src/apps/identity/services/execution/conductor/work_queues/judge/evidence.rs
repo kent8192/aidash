@@ -535,16 +535,29 @@ pub(super) async fn assemble(
 		order.push(positions);
 		runs.insert(name.clone(), run);
 	}
-	// A Migration can carry a finished first reading, never a Run's other
-	// authority. Verify the original parent, Run, current grant and image
-	// again. Do not let that Run satisfy new command/file requirements.
+	// A Migration can carry a finished first reading or accepted `PageImage`
+	// provenance, never a Run's other authority. Verify the original parent,
+	// Run, current grant and image again. Do not let that Run satisfy new
+	// command/file requirements.
 	let mut previous = BTreeMap::new();
 	for (name, (parent, origin)) in &exec.preserved_readers {
-		if !exec
+		let has_readings = exec
 			.readings
 			.iter()
-			.any(|r| r.participant == *name && r.origin == *origin)
-		{
+			.any(|r| r.participant == *name && r.origin == *origin);
+		let page_image_reqs: Vec<_> = exec
+			.evidence_requirements()
+			.iter()
+			.filter_map(|req| match req {
+				Requirement::PageImage {
+					source,
+					page,
+					participant,
+				} if participant == name => Some((source, *page)),
+				_ => None,
+			})
+			.collect();
+		if !has_readings && page_image_reqs.is_empty() {
 			continue;
 		}
 		let task = goals::task(&mut **access.tx, origin.task, false).await?;
@@ -560,6 +573,7 @@ pub(super) async fn assemble(
 				aidash_domain::ForbiddenReason::ReadRecheckFailed,
 			));
 		}
+		let mut contributed = false;
 		for reading in exec
 			.readings
 			.iter()
@@ -586,9 +600,40 @@ pub(super) async fn assemble(
 				image_digest: image.page_image.clone(),
 				selection: image.clone(),
 			});
+			contributed = true;
 		}
-		sources.push(json!({"participant":name, "task_id":origin.task, "run_id":origin.run, "attempt":origin.attempt, "original_item_task":parent}));
-		previous.insert(run.id, run);
+		for (req_source, req_page) in page_image_reqs {
+			for image in run.context.accepted_page_images.iter().filter(|img| {
+				img.page == req_page
+					&& super::super::readings::matches_source(req_source, &img.origin.source_ref())
+			}) {
+				if let aidash_domain::media::PageImageOrigin::Drive { entry_id, .. } = image.origin
+					&& !crate::apps::drives::repository::source_visible(access, entry_id).await?
+				{
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::DriveAccessDenied,
+					));
+				}
+				let already_recorded = images
+					.iter()
+					.any(|existing| existing.participant == *name && existing.selection == *image);
+				if !already_recorded {
+					images.push(AcceptedImage {
+						participant: name.clone(),
+						source: image.origin.source_ref(),
+						page: image.page,
+						source_digest: image.source_digest.clone(),
+						image_digest: image.page_image.clone(),
+						selection: image.clone(),
+					});
+				}
+				contributed = true;
+			}
+		}
+		if contributed {
+			sources.push(json!({"participant":name, "task_id":origin.task, "run_id":origin.run, "attempt":origin.attempt, "original_item_task":parent}));
+			previous.insert(run.id, run);
+		}
 	}
 	let mut replies = Vec::new();
 	for (id, reply) in &exec.routed_replies {
