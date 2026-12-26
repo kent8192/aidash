@@ -2962,13 +2962,13 @@ impl<'a> Executor<'a> {
 					}
 				}
 				let mut shorter_batch = false;
-				if let Some(through) = rejected.as_ref().and_then(|last| last.shape.human_through) {
+				if let Some(last) = &rejected && let Some(through) = last.shape.human_through {
 					let supplied = new_messages
 						.iter()
 						.take_while(|(seq, _)| *seq <= through)
 						.count();
 					if supplied > 1 {
-						new_messages.truncate(supplied / 2);
+						new_messages.truncate(last.cause.human_retry_count(supplied));
 						shorter_batch = true;
 					}
 				}
