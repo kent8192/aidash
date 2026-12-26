@@ -6826,8 +6826,134 @@ def check_gateway_grants(root):
     return errors
 
 
+def _brace_block(lexed, start_brace):
+    """Return slice inside balanced `{ ... }` starting at `start_brace`, or None."""
+    if start_brace < 0 or start_brace >= len(lexed) or lexed[start_brace] != "{":
+        return None
+    depth = 0
+    for idx in range(start_brace, len(lexed)):
+        ch = lexed[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return lexed[start_brace + 1 : idx]
+    return None
+
+
+def _extract_async_fns(block):
+    return set(re.findall(r"\basync\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*[<(]", block))
+
+
+def check_egress_scope_forwarding(root):
+    """Every EgressScopes and Meter method must be forwarded by its own-task wrapper.
+
+    DurableScopes and ScopedMeter delegate every method onto an isolated Tokio task
+    (ADR 0234). Because EgressScopes and Meter carry default methods for test mocks,
+    omitting one silently routes production gateway calls to the deny-all default.
+    """
+    trait_path = "crates/aidash-application/src/egress.rs"
+    own_task_path = "server/src/apps/execution/repositories/scope_egress/own_task.rs"
+    scope_egress_path = "server/src/apps/execution/repositories/scope_egress.rs"
+    errors = []
+
+    def body_of(rel_path, header_re, label):
+        path = root / rel_path
+        if not path.exists():
+            errors.append(f"{rel_path}: missing file for {label}")
+            return None
+        _, lexed = _scan_rust_lex(path.read_text())
+        match = re.search(header_re, lexed)
+        if not match:
+            errors.append(f"{rel_path}: missing `{label}`")
+            return None
+        brace = lexed.find("{", match.end() - 1)
+        body = _brace_block(lexed, brace)
+        if body is None:
+            errors.append(f"{rel_path}: unbalanced braces in `{label}`")
+        return body
+
+    pairs = [
+        (
+            r"\bpub\s+trait\s+EgressScopes\b[^{]*\{",
+            "pub trait EgressScopes",
+            [
+                (own_task_path, r"\bimpl\s+EgressScopes\s+for\s+DurableScopes\s*\{", "impl EgressScopes for DurableScopes"),
+                (scope_egress_path, r"\bimpl\s+EgressScopes\s+for\s+CallerTask\s*\{", "impl EgressScopes for CallerTask"),
+            ],
+        ),
+        (
+            r"\bpub\s+trait\s+Meter\b[^{]*\{",
+            "pub trait Meter",
+            [
+                (scope_egress_path, r"\bimpl\s+Meter\s+for\s+ScopedMeter\s*\{", "impl Meter for ScopedMeter"),
+            ],
+        ),
+    ]
+    for trait_re, trait_label, impls in pairs:
+        trait_body = body_of(trait_path, trait_re, trait_label)
+        if trait_body is None:
+            continue
+        expected = _extract_async_fns(trait_body)
+        if not expected:
+            errors.append(f"{trait_path}: found no async methods in `{trait_label}`")
+            continue
+        for impl_path, impl_re, impl_label in impls:
+            impl_body = body_of(impl_path, impl_re, impl_label)
+            if impl_body is None:
+                continue
+            missing = sorted(expected - _extract_async_fns(impl_body))
+            for method in missing:
+                errors.append(
+                    f"{impl_path}: `{impl_label}` omits `{method}`; forward it explicitly "
+                    f"instead of inheriting `{trait_label}`'s default"
+                )
+    return errors
+
+
+def check_graphql_serial_resolvers(root):
+    """App API GraphQL resolvers must not open concurrent DB transactions on one task (#1853).
+
+    QueryRoot must use `#[Object(serial)]` so multi-alias queries execute sequentially,
+    and every async method inside a `#[ComplexObject]` impl must acquire `db_serial.lock()`
+    so list-element fan-out cannot overlap database transactions on the same Tokio task.
+    """
+    rel_path = "server/src/apps/collections/graphql.rs"
+    path = root / rel_path
+    if not path.exists():
+        return [f"{rel_path}: missing GraphQL schema file"]
+    _, lexed = _scan_rust_lex(path.read_text())
+    errors = []
+    if not re.search(r"#\[\s*Object\s*\(\s*[^]]*\bserial\b[^]]*\)\s*\]\s*impl\s+QueryRoot\b", lexed):
+        errors.append(
+            f"{rel_path}: `impl QueryRoot` must use `#[Object(serial)]` so multi-alias queries "
+            "cannot nest database transactions on one Tokio task (#1853)"
+        )
+    for match in re.finditer(r"#\[\s*ComplexObject(?:\s*\([^]]*\))?\s*\]\s*impl\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{", lexed):
+        struct_name = match.group(1)
+        body = _brace_block(lexed, match.end() - 1)
+        if body is None:
+            errors.append(f"{rel_path}: unbalanced braces in `#[ComplexObject] impl {struct_name}`")
+            continue
+        for fn_match in re.finditer(r"\basync\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)\b", body):
+            fn_name = fn_match.group(1)
+            brace = body.find("{", fn_match.end())
+            fn_body = _brace_block(body, brace)
+            if fn_body is None:
+                continue
+            if not re.search(r"\bdb_serial\s*\.\s*lock\s*\(\s*\)", fn_body):
+                errors.append(
+                    f"{rel_path}: `#[ComplexObject] impl {struct_name}::{fn_name}` must acquire "
+                    "`gql.db_serial.lock().await` before database I/O (#1853)"
+                )
+    return errors
+
+
 CHECKS = {
     "gateway-grants": check_gateway_grants,
+    "egress-scope-forwarding": check_egress_scope_forwarding,
+    "graphql-serial-resolvers": check_graphql_serial_resolvers,
     "da-revocation": check_da_revocation,
     "lent-lease": check_lent_lease,
     "lock-order": check_lock_order,

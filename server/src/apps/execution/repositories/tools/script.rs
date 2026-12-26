@@ -157,6 +157,7 @@ pub(crate) struct ActiveCommand {
 	invocation: Uuid,
 	node: NodeName,
 	tool: EntityRef,
+	bundled_app: Option<EntityRef>,
 	subject: String,
 	task: Option<Uuid>,
 	duty: Option<Uuid>,
@@ -225,7 +226,9 @@ pub(crate) async fn active_command(
 	let entry: crate::registry::Entry = serde_json::from_value(definition.metadata.0)?;
 	let descriptor: ToolDescriptor = serde_json::from_value(entry.config)?;
 	let Some(ToolConfig::Script {
-		declared_effects, ..
+		declared_effects,
+		bundled_app,
+		..
 	}) = descriptor.transport
 	else {
 		return Err(Error::ForbiddenBecause(
@@ -239,6 +242,7 @@ pub(crate) async fn active_command(
 			id: record.tool_id,
 			version: record.tool_version,
 		},
+		bundled_app,
 		subject: record.caller_subject,
 		task: record.task_id,
 		duty: record.duty_id,
@@ -247,41 +251,51 @@ pub(crate) async fn active_command(
 }
 
 /// The open Run of an inline Router or Watcher: its Node, Task, Duty and person.
+/// The script's Task is a seat below the Duty's own Task, which alone carries
+/// `started_by_duty`, so the Duty comes from the record of the script's run.
 async fn inline_run(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	run: Uuid,
 ) -> Result<(NodeName, Uuid, Uuid, String)> {
-	let (runs, tasks, grants) = (
+	let (runs, scripts, grants) = (
 		Alias::new("task_executions"),
-		Alias::new("tasks"),
+		Alias::new("duty_script_runs"),
 		Alias::new("authorization_execution"),
 	);
 	let row = native::query(
 		&Query::select()
 			.column((runs.clone(), Alias::new("node")))
 			.column((runs.clone(), Alias::new("task_id")))
-			.column((tasks.clone(), Alias::new("started_by_duty")))
+			.column((scripts.clone(), Alias::new("duty_id")))
 			.column((grants.clone(), Alias::new("root_subject")))
 			.from(runs.clone())
 			.inner_join(
-				tasks.clone(),
-				Expr::col((tasks.clone(), Alias::new("id")))
-					.equals((runs.clone(), Alias::new("task_id"))),
+				scripts.clone(),
+				Expr::col((scripts.clone(), Alias::new("task_id")))
+					.equals((runs.clone(), Alias::new("task_id")))
+					.and(
+						Expr::col((scripts.clone(), Alias::new("tenant")))
+							.equals((runs.clone(), Alias::new("tenant"))),
+					),
 			)
 			.inner_join(
 				grants.clone(),
 				Expr::col((grants.clone(), Alias::new("run_id")))
-					.equals((runs.clone(), Alias::new("id"))),
+					.equals((runs.clone(), Alias::new("id")))
+					.and(
+						Expr::col((grants, Alias::new("tenant")))
+							.equals((runs.clone(), Alias::new("tenant"))),
+					),
 			)
 			.and_where(Expr::col((runs.clone(), Alias::new("tenant"))).eq(Expr::value(tenant)))
 			.and_where(Expr::col((runs.clone(), Alias::new("id"))).eq(Expr::value(run)))
+			.and_where(Expr::col((scripts, Alias::new("tool"))).is_null())
 			.and_where(Expr::col((runs, Alias::new("phase"))).is_not_in([
 				"COMPLETED",
 				"FAILED",
 				"CANCELLED",
 			]))
-			.and_where(Expr::col((tasks, Alias::new("duty_script"))).eq(Expr::value(true)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(&mut *tx)
@@ -290,13 +304,10 @@ async fn inline_run(
 		aidash_domain::ForbiddenReason::PolicyDenied,
 	))?;
 	let node: String = row.try_get("node")?;
-	let duty: Option<Uuid> = row.try_get("started_by_duty")?;
 	Ok((
 		NodeName::parse(&node)?,
 		row.try_get("task_id")?,
-		duty.ok_or(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::PolicyDenied,
-		))?,
+		row.try_get("duty_id")?,
 		row.try_get("root_subject")?,
 	))
 }
@@ -403,7 +414,7 @@ pub async fn admit_app_api(
 					subject: command.subject,
 					caller_kind: AppCallerKind::ScriptRun,
 					app_version_id: None,
-					app: None,
+					app: command.bundled_app,
 					placement: None,
 					placement_settings: Value::Null,
 					node: Some(command.node),

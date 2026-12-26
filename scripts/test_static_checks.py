@@ -4879,6 +4879,103 @@ class GatewayGrantsTests(unittest.TestCase):
         self.assertTrue(any("server-only" in e for e in check("('home_cell', false)")))
 
 
+class EgressScopeForwardingTests(unittest.TestCase):
+    def test_missing_defaulted_trait_method_on_durable_scopes_is_caught(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-application/src/egress.rs",
+            """
+            pub trait Meter: Send + Sync {
+                async fn charge(&self) -> Result<()>;
+                async fn check_active(&self) -> Result<()> { Ok(()) }
+            }
+            pub trait EgressScopes: Send + Sync {
+                async fn resolve(&self) -> Result<()>;
+                async fn admit_app_api(&self) -> Result<()> { Err(denied) }
+            }
+            """,
+        )
+        tree.write(
+            "server/src/apps/execution/repositories/scope_egress.rs",
+            """
+            impl EgressScopes for CallerTask {
+                async fn resolve(&self) -> Result<()> { Ok(()) }
+                async fn admit_app_api(&self) -> Result<()> { Ok(()) }
+            }
+            impl Meter for ScopedMeter {
+                async fn charge(&self) -> Result<()> { Ok(()) }
+                async fn check_active(&self) -> Result<()> { Ok(()) }
+            }
+            """,
+        )
+        tree.write(
+            "server/src/apps/execution/repositories/scope_egress/own_task.rs",
+            """
+            impl EgressScopes for DurableScopes {
+                async fn resolve(&self) -> Result<()> { Ok(()) }
+            }
+            """,
+        )
+        errors = static_checks.check_egress_scope_forwarding(tree.root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("DurableScopes", errors[0])
+        self.assertIn("admit_app_api", errors[0])
+
+        tree.write(
+            "server/src/apps/execution/repositories/scope_egress/own_task.rs",
+            """
+            impl EgressScopes for DurableScopes {
+                async fn resolve(&self) -> Result<()> { Ok(()) }
+                async fn admit_app_api(&self) -> Result<()> { Ok(()) }
+            }
+            """,
+        )
+        self.assertEqual(static_checks.check_egress_scope_forwarding(tree.root), [])
+
+
+class GraphqlSerialResolversTests(unittest.TestCase):
+    def test_parallel_query_root_and_unlocked_complex_resolver_are_caught(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        gql = "server/src/apps/collections/graphql.rs"
+        tree.write(
+            gql,
+            """
+            #[Object]
+            impl QueryRoot {
+                async fn records(&self) -> Result<()> { Ok(()) }
+            }
+            #[ComplexObject]
+            impl CollectionObject {
+                async fn rules(&self) -> Result<()> { Ok(()) }
+            }
+            """,
+        )
+        errors = static_checks.check_graphql_serial_resolvers(tree.root)
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(any("Object(serial)" in e for e in errors))
+        self.assertTrue(any("CollectionObject::rules" in e for e in errors))
+
+        tree.write(
+            gql,
+            """
+            #[Object(serial)]
+            impl QueryRoot {
+                async fn records(&self) -> Result<()> { Ok(()) }
+            }
+            #[ComplexObject]
+            impl CollectionObject {
+                async fn rules(&self) -> Result<()> {
+                    let _g = gql.db_serial.lock().await;
+                    Ok(())
+                }
+            }
+            """,
+        )
+        self.assertEqual(static_checks.check_graphql_serial_resolvers(tree.root), [])
+
+
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)
