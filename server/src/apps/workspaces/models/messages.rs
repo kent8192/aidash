@@ -74,13 +74,17 @@ pub(crate) enum Publisher {
 impl Publisher {
 	pub(crate) fn notice(
 		texts: &[aidash_domain::agent_result::NoticeText],
-		fallback: Option<Uuid>,
+		sender: Option<Uuid>,
 	) -> Self {
-		let mut runs: Vec<_> = texts.iter().flat_map(|text| text.producers()).collect();
+		let mut runs: Vec<_> = texts
+			.iter()
+			.flat_map(|text| text.producers())
+			.chain(sender)
+			.collect();
 		runs.sort_unstable();
 		runs.dedup();
 		match runs.as_slice() {
-			[] => fallback.map_or(Self::System, Self::SystemRelay),
+			[] => Self::System,
 			[run] => Self::SystemRelay(*run),
 			_ => Self::Combined(runs),
 		}

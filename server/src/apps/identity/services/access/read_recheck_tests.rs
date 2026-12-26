@@ -4093,7 +4093,7 @@ async fn combined_notice_walks_each_contributor(#[future] database: DatabaseFixt
 		.begin(&TenancyScope::tenant("acme").unwrap())
 		.await
 		.unwrap();
-	let texts = [NoticeText::unrecorded("wave").with_producers(authors)];
+	let texts = [NoticeText::unrecorded("wave").with_producers([authors[0]])];
 	let message = MessageRow::publish_message(
 		&mut *tx,
 		NewMessage {
@@ -4101,7 +4101,7 @@ async fn combined_notice_walks_each_contributor(#[future] database: DatabaseFixt
 			sender: "system",
 			content: &texts[0].render(),
 			key: None,
-			publisher: Publisher::notice(&texts, None),
+			publisher: Publisher::notice(&texts, Some(authors[1])),
 			cause: None,
 		},
 		Audience::Run(fixture.run),
