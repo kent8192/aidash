@@ -123,6 +123,17 @@ impl RemoteCommandScope for Scope {
 }
 #[async_trait]
 impl RemoteCommandEffects for Scope {
+	async fn judgment_target(
+		&mut self,
+		task: Uuid,
+	) -> Result<(Option<String>, aidash_domain::goal::scope::GoalRevision)> {
+		assert_eq!(task, self.task.id);
+		Ok((
+			self.task.goal.clone(),
+			aidash_domain::goal::scope::GoalRevision::new(3),
+		))
+	}
+
 	async fn connection_target(
 		&mut self,
 		_: &aidash_domain::identity::commands::connections::ConnectionCall,
@@ -260,7 +271,9 @@ impl RemoteCommandEffects for Scope {
 				json!({"kind":"completion","completion":completion,"through":through,"abandon":abandon,"settlement":settlement})
 			}
 			Effect::ChildGoal { child, goal } => json!({"child":child,"goal":goal}),
-			Effect::GoalVerdict { verdict } => json!({"kind":"goal_verdict","verdict":verdict}),
+			Effect::GoalVerdict { verdict, revision } => {
+				json!({"kind":"goal_verdict","verdict":verdict,"revision":revision})
+			}
 			Effect::AbandonUnassigned { ids } => json!({"kind":"abandon_unassigned","ids":ids}),
 			Effect::CreateTask { task } => json!({"kind":"create_task","task":task}),
 			Effect::Delegate { child, agent, .. } => {
@@ -361,6 +374,32 @@ fn agent() -> Entry {
 async fn run(scope: &mut Scope, operation: &str, data: &Value) -> Result<Value> {
 	execute(scope, input(operation, data), &agent()).await
 }
+#[rstest]
+#[tokio::test]
+async fn remote_judgment_carries_the_home_goal_revision_separately_from_the_task(mut scope: Scope) {
+	scope.task.goal = Some("Read the report".into());
+	scope.task.status = TaskStatus::Running;
+	let plain = run(&mut scope, "task", &json!({})).await.unwrap();
+	assert!(plain.get("goal_revision").is_none());
+	let target = run(&mut scope, "task", &json!({"with_goal_revision":true}))
+		.await
+		.unwrap();
+	assert_eq!(target["revision"], 8);
+	assert_eq!(target["goal_revision"], 3);
+	let data = json!({
+		"key": "verdict",
+		"goal_revision": target["goal_revision"],
+		"verdict": {
+			"run_id": Uuid::from_u128(1), "response_epoch": 1, "goal": target["goal"],
+			"judgment": {"verdict": "met", "reason": "Reviewed"},
+			"judged_at": chrono::Utc::now()
+		}
+	});
+	run(&mut scope, "goal_verdict", &data).await.unwrap();
+	assert_eq!(scope.applied[0]["effect"]["revision"], 3);
+	assert_eq!(scope.calls.last().unwrap(), "live");
+}
+
 #[rstest]
 #[tokio::test]
 async fn remote_observation_keeps_attachment_metadata_and_rechecks_grant(mut scope: Scope) {

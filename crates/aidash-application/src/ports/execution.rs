@@ -845,6 +845,14 @@ pub trait ExecutionHome: Send + Sync {
 		Ok(None)
 	}
 	async fn task(&self) -> Result<Task>;
+	/// Return the Goal text and its edit revision from one Home snapshot.
+	/// Only a Home with immutable Goals can use the default.
+	async fn task_for_judgment(&self) -> Result<(Task, aidash_domain::goal::scope::GoalRevision)> {
+		Ok((
+			self.task().await?,
+			aidash_domain::goal::scope::GoalRevision::INITIAL,
+		))
+	}
 	/// The Conductor's Task Plan with what has settled in it, both from one state
 	/// of the plan and with the authority of its Run. Work it handed out without
 	/// a Task Plan comes with an empty plan. `None` when it handed out nothing,
@@ -894,6 +902,7 @@ pub trait ExecutionHome: Send + Sync {
 	async fn record_goal_verdict(
 		&self,
 		verdict: &aidash_domain::goal::VerdictRecord,
+		_revision: aidash_domain::goal::scope::GoalRevision,
 	) -> Result<aidash_domain::goal::VerdictRecord> {
 		Ok(verdict.clone())
 	}

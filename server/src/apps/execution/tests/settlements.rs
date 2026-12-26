@@ -1576,6 +1576,72 @@ async fn a_parent_that_does_not_complete_still_names_the_children_it_abandoned(
 	assert_eq!(w.settled().await, settled);
 }
 
+#[rstest]
+#[tokio::test]
+async fn home_rejects_a_judgment_of_a_restored_goal_even_on_replay(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	use aidash_domain::goal::{Judgment, Verdict, VerdictRecord};
+
+	let w = World::new(database.await, run).await;
+	let mut tx = w.begin().await;
+	let original = goals::locked_task(tx.as_mut(), w.task).await.unwrap();
+	let (_, previous) = goals::judgment_target(tx.as_mut(), w.task).await.unwrap();
+	let proposed = VerdictRecord {
+		run_id: w.run,
+		response_epoch: 1,
+		goal: original.goal.clone().unwrap(),
+		judgment: Judgment {
+			verdict: Verdict::Impossible,
+			reason: "The original request cannot be met".into(),
+		},
+		model: None,
+		cost_nanocredits: None,
+		judged_at: Utc::now(),
+		input_digest: None,
+		identity: None,
+	};
+	for goal in [Some("Review last year's figures".into()), original.goal] {
+		let task = goals::locked_task(tx.as_mut(), w.task).await.unwrap();
+		let change = goals::Change {
+			goal,
+			expected_revision: task.revision,
+			resume: false,
+			operation_id: None,
+		};
+		goals::change(tx.as_mut(), &task, &task.created_by, change)
+			.await
+			.unwrap();
+	}
+	let task = goals::locked_task(tx.as_mut(), w.task).await.unwrap();
+	let current = goals::detail(tx.as_mut(), &task).await.unwrap().revision();
+	assert_ne!(previous, current);
+	assert_eq!(
+		goals::judgment_target(tx.as_mut(), w.task).await.unwrap(),
+		(task.goal.clone(), current)
+	);
+	assert!(matches!(
+		goals::record_at(tx.as_mut(), w.task, &proposed, previous).await,
+		Err(crate::Error::Conflict(_))
+	));
+	let mut fresh = proposed.clone();
+	fresh.judgment.verdict = Verdict::Met;
+	fresh.judgment.reason = "Reviewed the latest figures".into();
+	let recorded = goals::record_at(tx.as_mut(), w.task, &fresh, current)
+		.await
+		.unwrap();
+	assert_eq!(recorded.identity.unwrap().goal_revision, current);
+	assert!(matches!(
+		goals::record_at(tx.as_mut(), w.task, &proposed, previous).await,
+		Err(crate::Error::Conflict(_))
+	));
+	let detail = goals::detail(tx.as_mut(), &task).await.unwrap();
+	assert_eq!(detail.verdicts.len(), 1);
+	assert_eq!(detail.verdicts[0].judgment.verdict, Verdict::Met);
+	tx.rollback().await.unwrap();
+}
+
 /// A worker may stop after closing the inbox but before freezing the result.
 /// The next worker must still send the verdict the Home identified (#2296).
 #[rstest]

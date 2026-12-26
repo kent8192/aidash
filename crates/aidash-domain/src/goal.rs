@@ -225,10 +225,14 @@ impl VerdictRecord {
 }
 
 /// Digest of what a judge is shown for one answer.
-pub fn judge_input_digest(evidence: &evidence::Evidence, answer: &str) -> Result<Sha256Digest> {
+pub fn judge_input_digest(
+	evidence: &evidence::Evidence,
+	answer: &str,
+	goal_revision: scope::GoalRevision,
+) -> Result<Sha256Digest> {
 	Sha256Digest::parse(
 		evidence::JudgmentValidityFingerprint::compute(&evidence::ValidityFingerprintInput {
-			goal_revision: scope::GoalRevision::INITIAL,
+			goal_revision,
 			generation: 0,
 			revision: 0,
 			participant_run_id: None,

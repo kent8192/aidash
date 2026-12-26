@@ -373,7 +373,17 @@ pub async fn execute(
 				)
 				.await?
 		),
-		"task" => json!(task),
+		"task" => {
+			let mut value = json!(task);
+			if data["with_goal_revision"] == true {
+				let (goal, revision) = scope.judgment_target(task.id).await?;
+				if goal != task.goal {
+					return Err(Error::Conflict("Goal changed during the Task read".into()));
+				}
+				value["goal_revision"] = json!(revision);
+			}
+			value
+		}
 		"snapshot" => scope.snapshot(task.thread_id).await?,
 		"workspace_observation" => {
 			let offset = serde_json::from_value(data["offset"].clone())?;
@@ -543,8 +553,21 @@ pub async fn execute(
 					"Verdict belongs to another Goal or execution".into(),
 				));
 			}
+			// A peer predating the revision field can only attest to an unedited Goal.
+			let revision = data
+				.get("goal_revision")
+				.cloned()
+				.map(serde_json::from_value)
+				.transpose()?
+				.unwrap_or(aidash_domain::goal::scope::GoalRevision::INITIAL);
 			scope
-				.apply(context(), Effect::GoalVerdict { verdict: &verdict })
+				.apply(
+					context(),
+					Effect::GoalVerdict {
+						verdict: &verdict,
+						revision,
+					},
+				)
 				.await?
 				.value
 		}

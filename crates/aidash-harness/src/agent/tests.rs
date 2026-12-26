@@ -270,6 +270,8 @@ struct State {
 	explicit_cache_model: bool,
 	plan_connection: bool,
 	goal_replies: Mutex<VecDeque<String>>,
+	edits_during_judgment: Mutex<Vec<String>>,
+	goal_revision: Mutex<aidash_domain::goal::scope::GoalRevision>,
 	goal_verdicts: Mutex<Vec<aidash_domain::goal::VerdictRecord>>,
 	/// Input tokens the provider reports; 200 when unset.
 	reported_input_tokens: Option<u64>,
@@ -1127,6 +1129,9 @@ impl ExecutionHome for Backend {
 		self.record("home.task");
 		Ok(self.task_value())
 	}
+	async fn task_for_judgment(&self) -> Result<(Task, aidash_domain::goal::scope::GoalRevision)> {
+		Ok((self.task().await?, *self.0.goal_revision.lock().unwrap()))
+	}
 	async fn claim(&self, task: &Task, agent: &Entry) -> Result<Task> {
 		let _ = (task, agent);
 		self.record("home.claim");
@@ -1274,7 +1279,9 @@ impl ExecutionHome for Backend {
 	async fn record_goal_verdict(
 		&self,
 		verdict: &aidash_domain::goal::VerdictRecord,
+		revision: aidash_domain::goal::scope::GoalRevision,
 	) -> Result<aidash_domain::goal::VerdictRecord> {
+		assert_eq!(revision, *self.0.goal_revision.lock().unwrap());
 		self.0.goal_verdicts.lock().unwrap().push(verdict.clone());
 		Ok(verdict.clone())
 	}
@@ -2083,6 +2090,13 @@ impl ModelProvider for Backend {
 		if request.instructions
 			== aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT
 		{
+			for goal in self.0.edits_during_judgment.lock().unwrap().drain(..) {
+				let mut task = self.0.task.lock().unwrap();
+				task.goal = Some(goal);
+				task.revision += 1;
+				let mut revision = self.0.goal_revision.lock().unwrap();
+				*revision = revision.checked_next().unwrap();
+			}
 			let text = self
 				.0
 				.goal_replies
@@ -2422,6 +2436,8 @@ fn fixture() -> Fixture {
 		explicit_cache_model: false,
 		plan_connection: false,
 		goal_replies: Mutex::new(VecDeque::new()),
+		edits_during_judgment: Mutex::new(Vec::new()),
+		goal_revision: Mutex::new(aidash_domain::goal::scope::GoalRevision::INITIAL),
 		goal_verdicts: Mutex::new(Vec::new()),
 		reported_input_tokens: None,
 		url_intents: vec![],

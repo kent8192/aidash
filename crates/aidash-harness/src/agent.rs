@@ -4595,7 +4595,7 @@ impl<'a> Executor<'a> {
 							store.save_run(run, token, RunEventKind::HeldWorkNotice).await?;
 							return Ok(());
 						}
-						let task = home.task().await?;
+						let (task, goal_revision) = home.task_for_judgment().await?;
 						let judged_goal = task.goal;
 						let declaration = run.context.task_outcome.clone();
 						// A Conductor whose Task Plan still has work running waits for its team
@@ -4690,7 +4690,7 @@ impl<'a> Executor<'a> {
 						let verdict = if could_not || holding {
 							None
 						} else {
-							let Some(verdict) = Box::pin(self.judge_goal(outside, run, token, &agent, home.as_ref(), visibility, &result.text, &evidence, judged_goal.clone())).await? else {
+							let Some(verdict) = Box::pin(self.judge_goal(outside, run, token, &agent, home.as_ref(), visibility, &result.text, &evidence, judged_goal.clone(), goal_revision)).await? else {
 								return Ok(());
 							};
 							verdict
@@ -4752,7 +4752,8 @@ impl<'a> Executor<'a> {
 							}
 							Err(error) => {
 								if matches!(error, Error::Conflict(_) | Error::Domain(aidash_domain::Error::Conflict(_))) {
-									if home.task().await?.goal != judged_goal {
+									let (current, revision) = home.task_for_judgment().await?;
+									if current.goal != judged_goal || revision != goal_revision {
 										return self.restart_after_goal_edit(run, token).await;
 									}
 									// A child created or handed over since the check: the

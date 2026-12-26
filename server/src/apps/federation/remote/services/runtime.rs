@@ -1591,6 +1591,7 @@ impl Home {
 	pub(crate) async fn record_goal_verdict(
 		&self,
 		verdict: &aidash_domain::goal::VerdictRecord,
+		revision: aidash_domain::goal::scope::GoalRevision,
 	) -> Result<aidash_domain::goal::VerdictRecord> {
 		if let Some((_, root)) = self.receiving_card().await? {
 			let pool = self.federation.store.pool.clone();
@@ -1621,8 +1622,8 @@ impl Home {
 			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 				Box::pin(async move {
 					pool.scoped_with(outside, &scope, async |tx| {
-						crate::apps::workspaces::repositories::goals::record(
-							&mut **tx, task_id, &verdict,
+						crate::apps::workspaces::repositories::goals::record_at(
+							&mut **tx, task_id, &verdict, revision,
 						)
 						.await
 					})
@@ -1636,7 +1637,8 @@ impl Home {
 		} else {
 			self.command("goal_verdict", json!({
 				"run_id": self.run.id,
-				"key": format!("{}:goal-verdict:{}:{}", self.run.id, verdict.response_epoch, crate::registry::digest(&json!(verdict.goal))),
+				"key": format!("{}:goal-verdict:{}:{}:{}", self.run.id, verdict.response_epoch, revision.get(), crate::registry::digest(&json!(verdict.goal))),
+				"goal_revision": revision,
 				"verdict": verdict
 			})).await
 		}

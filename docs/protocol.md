@@ -42,6 +42,20 @@ A Run that a Remote Grant started may call `agent_discover` and `task_delegate` 
 - The receiving Node of the Run consents through its policy's `tool.invoke` on the tool, the Agent's `allow_task_delegation`, and `task.delegate` on the Home's Task as the foreign resource `{home}/tasks/{id}`. Only `task_delegate` names a Task other than the Run's own, and only one the Home records as this grant's output (it asks with the scoped command `created_task` before taking its lease); that Task is judged with its own attributes (`source_thread_id`, `source_task_id`, `source_parent_task_id`), never the admitted Task's. Any other id is answered like a Task that does not exist. The Home judges the chain by its own policy: the root person, every Agent of the chain its policy knows, and `federation.execute` on the target Node; it strips only the new receiver's executor when it does not know it. An earlier receiver's executor therefore must be an Agent subject of the Home's policy, as it already must for the Home to admit a Task that executor created; otherwise the hop is refused. Each target decides by its own Node Registration, Peer Mapping, policy and Catalog Approval.
 - There is no depth limit (ADR 0143). A Run admitted from another Node, or working a Task another Node's Run created, already runs under the strictest Data Protection policy (ADR 0104). Results reach the Home directly from every hop; a Run fetches Thread Attachments only from its direct Home, through `POST /thread-attachment/1/fetch`, in parts of at most 4 MiB (`offset` in, `next_offset` out) and checks the whole attachment's SHA-256 after the last part.
 
+### Goal judgment during scoped execution
+
+Before judging a standalone Task, the worker requests `task` with
+`with_goal_revision: true`. The Home returns the Goal and its `goal_revision`
+from the same snapshot. The initial revision is 1 and each edit increments it,
+including an edit that restores earlier text. Claiming the Task changes the
+Task revision independently.
+
+The worker includes that Goal revision in the `goal_verdict` command and its
+replay key. The Home checks the expected revision under the Task lock before
+recording a verdict. A peer that omits the field can submit a new verdict only
+for the initial revision. Existing command receipts keep their replay identity.
+The grant, owner and Task revision checks still apply to each command.
+
 ### `run_queued`
 
 When a remote Run first enters its worker, the receiving Node joins the Working Area queue for its Home Node, Home Thread, Agent and Home person. The queue follows receiver entry order. If awake Runs are ahead, the receiver commits the queue position and releases the worker lease with reason `execution.queued`. The queued Run keeps its phase and spends no attempt or budget. It has no Stint, backoff or wait deadline. An eligible Run takes its turn through the existing recovery scan. A Run that falls asleep gives up its turn and rejoins at the tail when it wakes (ADR 0140). The receiver admits a new Run only when fewer than 100 awake Runs occupy the Area queue. Overflow fails the Home Task with reason `QUEUE_LIMIT`, recorded on the Home Thread as `remote_run.failed`.
