@@ -1,13 +1,15 @@
 import { test, expect, type Page } from "@playwright/test";
 import { setup } from "./collaboration-fixture";
+import { minimalAgentConfig } from "./registry-fixture";
 
 // UI contract fixtures; real execution/authorization is verified by the Rust
 // core_capabilities integration suite against PostgreSQL and gVisor.
-async function core(page: Page) {
+async function core(page: Page, options: Parameters<typeof setup>[1] = {}) {
   const fixture = await setup(page, {
     subject: true,
     coreCapabilities: true,
     coreVersion: true,
+    ...options,
   });
   const calls: { path: string; body: Record<string, unknown> }[] = [];
   const area = {
@@ -65,18 +67,33 @@ async function core(page: Page) {
     if (path === "/api/execution-scopes")
       return send({ items: [area], next_cursor: null });
     if (path === "/api/registry") {
-      const entries = [
-        {
-          id: "researcher",
-          version: "1.0.0",
-          kind: "agent",
-          name: { en: "Researcher" },
-          config: {
-            schema_version: 1,
-            bindings: [],
-            remove_default: ["workspace_message"],
-          },
+      const agent = {
+        id: "researcher",
+        version: "1.0.0",
+        kind: "agent",
+        name: { en: "Researcher" },
+        config: {
+          ...minimalAgentConfig(),
+          remove_default: ["workspace_message"],
         },
+      };
+      if (new URL(request.url()).searchParams.get("kind") === "agent")
+        return send([
+          agent,
+          { ...agent, id: "aidash.tenant-configurator" },
+          {
+            ...agent,
+            id: "installed",
+            installation: {
+              contract: 1,
+              tenant: "acme",
+              installation: "package-one",
+              revision: 1,
+            },
+          },
+        ]);
+      return send([
+        agent,
         {
           id: "skill-source",
           version: "1.0.0",
@@ -98,12 +115,7 @@ async function core(page: Page) {
           name: { en: "Approved Shell package" },
           config: {},
         },
-      ];
-      return send(
-        new URL(request.url()).searchParams.get("kind") === "agent"
-          ? entries.filter((e) => e.kind === "agent")
-          : entries,
-      );
+      ]);
     }
     if (path === "/api/references")
       return send({
@@ -218,9 +230,12 @@ test("Binding setup saves explicit Sources and Host packages in a new immutable 
     }),
   });
   await config.locator("summary").click();
-  await config
-    .getByLabel("Source Agent version")
-    .selectOption("researcher@1.0.0");
+  const source = config.getByLabel("Source Agent version");
+  await expect(source.locator("option")).toHaveText([
+    "Select an Agent",
+    "Researcher · 1.0.0",
+  ]);
+  await source.selectOption("researcher@1.0.0");
   await expect(config.getByLabel("Registering Node")).toHaveValue(
     "aidash://home",
   );
@@ -304,15 +319,13 @@ test("Binding setup saves explicit Sources and Host packages in a new immutable 
       },
     ],
   });
-  for (const field of [
-    "core_capabilities",
-    "tools",
-    "skills",
-    "allow_memory_write",
-    "skill_attachments",
-    "reference_attachments",
-  ])
-    expect(saved).not.toHaveProperty(field);
+  expect(Object.keys(saved ?? {}).sort()).toEqual([
+    "bindings",
+    "idempotency_key",
+    "new_version",
+    "remove_default",
+    "source_version",
+  ]);
   await config
     .getByRole("button", { name: "Remove from this Agent", exact: true })
     .nth(0)
@@ -494,6 +507,26 @@ async function openThread(page: Page) {
   await page.goto("/collaboration?channel=thread-one");
   await page.getByRole("tab", { name: /^Results/ }).click();
   await expect(page.getByRole("heading", { name: "Agent work" })).toBeVisible();
+}
+
+for (const role of ["member", "administrator"] as const) {
+  test(`Thread offers a minimal Agent and respects Configurator access for the ${role}`, async ({
+    page,
+  }) => {
+    await core(page, {
+      coreCapabilities: false,
+      coreVersion: false,
+      configuratorRole: role,
+    });
+    await openThread(page);
+    const agents = page.getByLabel("Agent to run");
+    await expect(agents.locator("option")).toHaveText([
+      "Choose",
+      "researcher@1.0.0",
+      ...(role === "administrator" ? ["aidash.tenant-configurator@0.1.0"] : []),
+    ]);
+    await expect(agents).toHaveValue("researcher@1.0.0");
+  });
 }
 
 test("Live preview background status is quiet when absent or unavailable", async ({

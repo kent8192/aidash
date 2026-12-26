@@ -6,6 +6,7 @@ import { Button } from "../components/ui/button";
 import { useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch } from "../transport";
+import type { Entry } from "../types";
 import { Field, useI18n } from "../ui";
 import { post } from "./client";
 import {
@@ -15,12 +16,23 @@ import {
 } from "./configuration";
 import { SecretReadiness } from "./secret-readiness";
 import type { SecretReadinessFact } from "./secret-readiness-model";
-type Agent = {
-  id: string;
-  version: string;
-  name: Record<string, string>;
-  config: Partial<CoreConfiguration> & { schema_version?: number };
+type Agent = Pick<Entry, "id" | "version" | "kind" | "name" | "installation"> & {
+  config: Partial<CoreConfiguration>;
 };
+
+// Deployment definitions (ADR 0033) and Marketplace installations cannot be
+// saved as owner-authored versions through Agent capability configuration.
+function configurableAgents(entries: Agent[]) {
+  return entries.filter(
+    (entry) =>
+      entry.kind === "agent" &&
+      !entry.installation &&
+      !entry.id.startsWith("aidash.") &&
+      !entry.id.startsWith("core.") &&
+      !entry.id.startsWith("provider.openrouter."),
+  );
+}
+
 export function AgentCapabilities() {
   const { locale } = useI18n();
   const ja = locale === "ja-JP";
@@ -29,6 +41,7 @@ export function AgentCapabilities() {
     queryKey: ["core-configurable-agents"],
     queryFn: ({ signal }) =>
       apiFetch<Agent[]>("/api/registry?kind=agent", { signal }),
+    select: configurableAgents,
     retry: false,
   });
   const session = useQuery({
@@ -82,16 +95,11 @@ export function AgentCapabilities() {
           }}
         >
           <option value="">{ja ? "Agent を選択" : "Select an Agent"}</option>
-          {query.data
-            ?.filter((a) => a.config.schema_version === 1)
-            .map((a) => (
-              <option
-                key={`${a.id}@${a.version}`}
-                value={`${a.id}@${a.version}`}
-              >
-                {a.name.ja ?? a.name.en ?? a.id} · {a.version}
-              </option>
-            ))}
+          {query.data?.map((a) => (
+            <option key={`${a.id}@${a.version}`} value={`${a.id}@${a.version}`}>
+              {a.name.ja ?? a.name.en ?? a.id} · {a.version}
+            </option>
+          ))}
         </NativeSelect>
       </Field>
       {agent && (
