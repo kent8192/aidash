@@ -1,5 +1,5 @@
 import { DocumentField } from "./saved";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { ApiError } from "../transport";
 import { useI18n } from "../ui";
 import { editableDocument, emptyDocument } from "./edit-model";
@@ -67,7 +67,11 @@ export function ThreadEditor({
         ),
       ),
     );
-  useEffect(() => {
+  const [lastWorkQueues, setLastWorkQueues] = useState(snapshot.work_queues);
+  // Retain the mutation response while the polled queues are unchanged, but
+  // reconcile holds before rendering whenever a new queue snapshot arrives.
+  if (lastWorkQueues !== snapshot.work_queues) {
+    setLastWorkQueues(snapshot.work_queues);
     setHolds(
       Object.fromEntries(
         (snapshot.work_queues ?? []).flatMap((q) =>
@@ -75,7 +79,7 @@ export function ThreadEditor({
         ),
       ),
     );
-  }, [snapshot.work_queues]);
+  }
   const parsedDoc = editableDocument(text) ?? base?.document ?? emptyDocument;
   const migrationErrors = draftMigration
     ? validateMigrationDraft(draftMigration, baseWorkPieces, parsedDoc)

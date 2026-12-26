@@ -1280,7 +1280,7 @@ async fn the_conductor_can_decline_a_topology_request_and_say_why(
 	assert!(
 		messages
 			.iter()
-			.any(|text| told(text, "conductor_declined", &request, reason)),
+			.any(|text| told(text, "conductor_declined", request, reason)),
 		"the person reads the reason in the Thread: {messages:?}"
 	);
 	let card = scenario.card().await;
@@ -3515,7 +3515,7 @@ async fn an_ask_reply_from_a_non_writer_is_relayed_by_the_host(
 		.trim_end_matches(']');
 	assert!(scenario.requests.lock().unwrap().iter().any(|request| {
 		let messages = unquoted(&request["messages"].to_string());
-		messages.contains(ask_id) && messages.contains(&seat_marker(&sender))
+		messages.contains(ask_id) && messages.contains(&seat_marker(sender))
 	}));
 	let replies: Vec<_> = history["messages"]
 		.as_array()

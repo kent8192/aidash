@@ -3278,6 +3278,19 @@ fn a_delegation_the_target_may_hold_is_uncertain_not_refused() {
 	);
 }
 
+#[test]
+fn an_unanswered_delegation_is_uncertain_not_refused() {
+	// Arrange
+	let task = uuid::Uuid::from_u128(7);
+	let refused = Error::ToolRefused(
+		aidash_domain::coordination::task::TaskRefusal::AdmissionUnanswered { task }.refused(),
+	);
+	// Act
+	let receipt = super::after_remote_effect(task, Err(refused)).unwrap();
+	// Assert
+	assert_eq!(receipt["status"], "uncertain");
+}
+
 #[rstest]
 fn a_refused_delegation_after_task_create_says_the_task_exists() {
 	use aidash_domain::coordination;
@@ -3292,4 +3305,31 @@ fn a_refused_delegation_after_task_create_says_the_task_exists() {
 
 	assert_eq!(receipt["status"], "refused", "{receipt}");
 	assert_eq!(receipt[aidash_domain::agent_result::PART_COMMITTED], true);
+}
+
+#[rstest]
+fn a_target_refusal_after_task_create_keeps_the_task_and_the_reason() {
+	use aidash_domain::coordination::{self, task::TaskRefusal};
+
+	let task = Uuid::new_v4();
+	let refused = super::after_remote_effect(
+		task,
+		Err(Error::ToolRefused(
+			TaskRefusal::TargetRefused(
+				aidash_domain::federation::execution::Refusal::CatalogApproval,
+			)
+			.refused(),
+		)),
+	);
+
+	let receipt = super::after_kept_step(refused, |words| {
+		coordination::Refusal::TaskCreatedNotDelegated { task, words }
+	})
+	.unwrap();
+
+	assert_eq!(receipt[aidash_domain::agent_result::PART_COMMITTED], true);
+	assert!(
+		receipt.to_string().contains("Catalog Approval"),
+		"{receipt}"
+	);
 }

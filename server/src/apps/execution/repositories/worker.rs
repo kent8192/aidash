@@ -751,7 +751,7 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			ExecutionFailure::ProjectionRetired(reason.clone())
 		}
 		NativeError::DeciderOutage => ExecutionFailure::DeciderOutage,
-		NativeError::DependencyWait(wait) => ExecutionFailure::DependencyWait(wait.clone()),
+		NativeError::DependencyWait(wait) => ExecutionFailure::DependencyWait(wait.as_ref().clone()),
 		NativeError::PodOutage(outage) if outage.code.wait_class().needs_person() => {
 			operator_needed(&outage.code, &outage.message)
 		}

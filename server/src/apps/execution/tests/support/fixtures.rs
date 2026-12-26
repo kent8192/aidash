@@ -184,6 +184,9 @@ pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run,
 	if at_bound {
 		*started_at = now - aidash_domain::run_state::OUTAGE_BOUND;
 	}
+	let (started_at, cause) = (*started_at, cause.clone());
+	// The Run's row comes before its Outage in the lock order.
+	save_outage_wait(&mut tx, run).await;
 	let row = aidash_server::database::lock_order::query_one(
 		&mut *tx,
 		aidash_server::database::lock_order::LockResource::DependencyOutages,
@@ -221,8 +224,6 @@ pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run,
 	.await
 	.unwrap();
 	assert_eq!(updated.rows_affected(), 1);
-
-	save_outage_wait(&mut tx, run).await;
 	tx.commit().await.unwrap();
 }
 
@@ -1333,6 +1334,20 @@ pub async fn start_agent_on_node(
 	goal: Option<&str>,
 	agent: &str,
 ) -> Uuid {
+	start_agent_version_on_node(app, token, tenant, title, request, goal, (agent, "1.0.0")).await
+}
+
+/// [`start_agent_on_node`] for the version of an Agent that a test registered.
+#[allow(dead_code)]
+pub async fn start_agent_version_on_node(
+	app: &TestApplication,
+	token: &str,
+	tenant: &str,
+	title: &str,
+	request: &str,
+	goal: Option<&str>,
+	(agent, version): (&str, &str),
+) -> Uuid {
 	let node = aidash_domain::nodes::NodeName::derived(tenant);
 	let (status, opened) = post(
 		app,
@@ -1351,7 +1366,7 @@ pub async fn start_agent_on_node(
 		app,
 		token,
 		&format!("/api/tasks/{task_id}/claim"),
-		json!({"revision":task["revision"],"agent":{"id":agent,"version":"1.0.0"}}),
+		json!({"revision":task["revision"],"agent":{"id":agent,"version":version}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{claimed}");

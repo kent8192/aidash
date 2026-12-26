@@ -142,7 +142,6 @@ pub(crate) async fn mapped_access(
 	{
 		let mut access = Access::begin_subject(&f.store, tenant.as_str(), subject, false)
 			.await
-			.map_err(crate::Error::from)
 			.map_err(|error| authority_error(error.into()))?;
 		let prepared = {
 			let mut scope = crate::apps::identity::repositories::peer_mappings::AccessScope {

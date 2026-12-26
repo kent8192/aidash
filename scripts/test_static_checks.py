@@ -3367,6 +3367,23 @@ class ServiceLoopTests(unittest.TestCase):
             "server/src/apps/identity/repositories/provider_credentials.rs:1",
         ])
 
+    def test_rejects_ignored_preloop_and_disjoint_disposal_checks(self):
+        tree = Tree()
+        path = "server/src/apps/drives/maintenance.rs"
+        fixtures = {
+            "ignored": ("while !*stopping.borrow() { sweep(outside).await; let _ = outside.require_disposed(p); }", True),
+            "preloop": ("outside.require_disposed(p)?; while !*stopping.borrow() { sweep(outside).await; }", True),
+            "nonterminating": ("while !*stopping.borrow() { sweep(outside).await; if !outside.is_usable() { log_error(); } }", True),
+            "two_passes": ("while !*stopping.borrow() { sweep(outside).await; outside.require_disposed(p)?; } while !*stopping.borrow() { sweep(outside).await; }", True),
+            "propagated": ("while !*stopping.borrow() { sweep(outside).await; outside.require_disposed(p)?; }", False),
+            "error_exit": ("while !*stopping.borrow() { if let Err(e) = sweep(outside).await { outside.continue_after(e)?; } }", False),
+            "return_on_refusal": ("while !*stopping.borrow() { let result = sweep(outside).await; if !outside.is_usable() { return result; } }", False),
+        }
+        for name, (body, rejected) in fixtures.items():
+            with self.subTest(name=name):
+                tree.write(path, f"async fn {name}(outside: &mut OutsideTx, stopping: watch::Receiver<bool>) {{ {body} }}")
+                self.assertEqual(bool(static_checks.check_service_loops(tree.root)), rejected)
+
 
 class NoAccessSuspendTests(unittest.TestCase):
     def test_allows_non_access_suspend_comments_and_tests(self):

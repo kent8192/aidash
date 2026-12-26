@@ -296,13 +296,11 @@ impl AuthorizedMediaScope for ScopedMedia<'_> {
 }
 
 fn attachment_unavailable(error: &crate::Error) -> bool {
-	matches!(
-		error,
-		crate::Error::NotFound(_)
-			| crate::Error::ForbiddenBecause(_)
-			| crate::Error::Unauthorized
-			| crate::Error::AuthorityRefused(_)
-	)
+	crate::apps::identity::repositories::visibility::records::hides_record(error)
+		|| matches!(
+			error,
+			crate::Error::Unauthorized | crate::Error::AuthorityRefused(_)
+		)
 }
 
 /// Validate untrusted remote bytes before forwarding or decoding them.
@@ -1018,6 +1016,9 @@ mod tests {
 		assert!(attachment_unavailable(&crate::Error::NotFound(
 			"missing".into()
 		)));
+		assert!(attachment_unavailable(
+			&crate::apps::identity::repositories::visibility::records::creator_thread_boundary()
+		));
 		assert!(!attachment_unavailable(&crate::Error::Conflict(
 			"OBJECT_INTEGRITY".into()
 		)));

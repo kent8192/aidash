@@ -196,13 +196,25 @@ async fn worker_delegates_to_an_agent_on_a_sibling_node(
 		}
 		assert_eq!(current.control.as_str(), "ACTIVE", "{:?}", current.causes);
 		let error = first_result(&json!(current.context))["event"]["result"]["error"].to_string();
-		let expected = match mode {
-			"policy" | "ancestor_policy" => "federation.execute",
-			"catalog" => "Catalog Approval",
-			"unreachable" => "unreachable",
+		let expected: &[&str] = match mode {
+			"policy" | "ancestor_policy" => &["federation.execute"],
+			"catalog" => &[
+				"Catalog Approval",
+				r#""code":"target_catalog_approval""#,
+				r#""same_call":"fails_again""#,
+			],
+			// The destination has no route. A Node that does not answer is the
+			// same refusal, so it claims no more than this.
+			"unreachable" => &[
+				"unreachable",
+				r#""code":"target_node_unreachable""#,
+				r#""same_call":"unknown""#,
+			],
 			_ => unreachable!(),
 		};
-		assert!(error.contains(expected), "{error}");
+		for part in expected {
+			assert!(error.contains(part), "{error}");
+		}
 		assert!(!error.contains("agent_discover returned"), "{error}");
 		assert!(!error.contains(&run.home_node), "{error}");
 		if mode == "unreachable" {
@@ -2535,7 +2547,7 @@ async fn a_delegation_naming_a_task_the_run_cannot_read_is_rejected_and_its_deni
 	assert_eq!(json!(run.state)["data"]["cursor"], 1);
 	let context = json!(run.context);
 	let error = first_result(&context)["event"]["result"]["error"].to_string();
-	assert!(error.contains("was not found in this Thread"), "{error}");
+	assert!(error.contains(r#""code":"not_found""#), "{error}");
 	let denials: i64 = sqlx::query_scalar(
 		&reinhardt::query::Query::select()
 			.expr(reinhardt::query::Expr::cust("COUNT(*)"))
@@ -4297,7 +4309,7 @@ mod approval_modes {
 		let results = tool_results(&finished);
 		assert_eq!(results.len(), 1, "{results:?}");
 		assert!(
-			results[0].contains("continue on your own judgment"),
+			results[0].contains("The person asked not to be asked."),
 			"{results:?}"
 		);
 		assert_eq!(finished.phase().as_str(), "COMPLETED");
@@ -7747,10 +7759,12 @@ async fn subnode_create_reports_a_missing_member_without_pausing_the_run(
 		run.causes
 	);
 	let result = rig.result_of(rig.creator_run, call_id).await.unwrap();
+	assert_eq!(
+		result["error"]["code"], "subnode_member_unavailable",
+		"{result}"
+	);
 	assert!(
-		result["error"]
-			.to_string()
-			.contains("registry entry subnode-leader@2.0.0 was not found"),
+		result.to_string().contains("subnode-leader@2.0.0"),
 		"{result}"
 	);
 	cleanup(f, &url, &schema).await;
@@ -7767,10 +7781,20 @@ async fn subnode_add_member_reports_a_missing_version_without_pausing_the_run(
 	let rig = SubnodeRig::new(
 		&f,
 		&fixture.application,
-		&["subnode-leader", "subnode-second"],
+		&["subnode-leader", "subnode-second", "subnode-hidden"],
 		true,
 	)
 	.await;
+	// `subnode-hidden` stays registered and loses its Catalog Approval.
+	let (status, body) = request(
+		&fixture.application,
+		&rig.token,
+		"POST",
+		"/api/authorization/acme/catalog",
+		json!({"node":rig.node.node.as_str(),"entry":{"id":"subnode-hidden","version":"1.0.0"},"expected_revision":1,"enabled":false}),
+	)
+	.await;
+	assert_eq!(status, 200, "withdraw subnode-hidden: {body}");
 	let created = rig
 		.inject(
 			"subnode_create",
@@ -7804,11 +7828,35 @@ async fn subnode_add_member_reports_a_missing_version_without_pausing_the_run(
 		run.causes
 	);
 	let result = rig.result_of(rig.creator_run, call_id).await.unwrap();
-	assert!(
-		result["error"]
-			.to_string()
-			.contains("registry entry subnode-second@2.0.0 was not found"),
+	assert_eq!(
+		result["error"]["code"], "subnode_member_unavailable",
 		"{result}"
+	);
+	assert!(
+		result.to_string().contains("subnode-second@2.0.0"),
+		"{result}"
+	);
+	// Without a version, an Agent the Run may not use reads as one that is not
+	// registered.
+	let absent = rig
+		.inject(
+			"subnode_add_member",
+			json!({"subnode_id":subnode_id,"agent":"subnode-absent"}),
+			"add-absent-member",
+		)
+		.await;
+	let hidden = rig
+		.inject(
+			"subnode_add_member",
+			json!({"subnode_id":subnode_id,"agent":"subnode-hidden"}),
+			"add-hidden-member",
+		)
+		.await;
+	assert_eq!(
+		hidden.to_string(),
+		absent
+			.to_string()
+			.replace("subnode-absent", "subnode-hidden")
 	);
 	let added = rig
 		.inject(
@@ -7818,6 +7866,23 @@ async fn subnode_add_member_reports_a_missing_version_without_pausing_the_run(
 		)
 		.await;
 	assert_eq!(added["added"], true, "{added}");
+	// An exact version without a Catalog Approval is an authority pause.
+	assert!(
+		rig.script(
+			rig.creator_run,
+			"subnode_add_member",
+			json!({"subnode_id":subnode_id,"agent":"subnode-hidden@1.0.0"}),
+			"add-unapproved-member",
+		)
+		.await
+	);
+	let run = f.store.run(&TEST_FIXTURE, rig.creator_run).await.unwrap();
+	assert_eq!(
+		run.control,
+		aidash_domain::RunControl::Paused,
+		"{:?}",
+		run.causes
+	);
 	cleanup(f, &url, &schema).await;
 }
 
@@ -7861,10 +7926,12 @@ async fn subnode_tools_resolve_an_agent_without_a_version(
 			"add-unknown-member",
 		)
 		.await;
+	assert_eq!(
+		unknown["error"]["code"], "subnode_member_unavailable",
+		"{unknown}"
+	);
 	assert!(
-		unknown["error"]
-			.as_str()
-			.is_some_and(|error| error.contains("subnode-unknown")),
+		unknown.to_string().contains("subnode-unknown@latest"),
 		"{unknown}"
 	);
 	let run = f.store.run(&TEST_FIXTURE, rig.creator_run).await.unwrap();
@@ -10208,8 +10275,11 @@ async fn live_preview_start_after_the_subnode_ended_is_refused(
 	let (status, body) = end_subnode(&rig).await;
 	assert_eq!(status, 200, "end: {body}");
 	assert_eq!(subnode_state(&rig, late.subnode).await, "dissolved");
+	// Without a preview domain the start is refused before the Subnode is looked at.
+	let mut store = f.store.clone();
+	store.preview_domain = Some("localhost".into());
 	let started = authority
-		.live_preview_start(&f.store, &late.member, "python3 -m http.server 8000", 8000)
+		.live_preview_start(&store, &late.member, "python3 -m http.server 8000", 8000)
 		.await;
 	let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM core_live_previews WHERE run_id = $1")
 		.bind(late.member.id)
