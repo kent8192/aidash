@@ -1882,12 +1882,13 @@ async fn only_a_reader_can_take_the_person_seat_and_receive_a_question(
 }
 
 #[rstest::rstest]
-#[case::conductor(false, false, false, false, false)]
-#[case::team_member(true, false, false, false, false)]
-#[case::planned_node(false, true, false, false, false)]
-#[case::planned_node_with_input(false, true, true, false, false)]
-#[case::host_return_to_node(false, true, false, true, false)]
-#[case::queue_to_node(false, false, false, false, true)]
+#[case::conductor(false, false, false, false, false, false)]
+#[case::team_member(true, false, false, false, false, false)]
+#[case::hidden_home_child(true, false, false, false, false, true)]
+#[case::planned_node(false, true, false, false, false, false)]
+#[case::planned_node_with_input(false, true, true, false, false, false)]
+#[case::host_return_to_node(false, true, false, true, false, false)]
+#[case::queue_to_node(false, false, false, false, true, false)]
 #[tokio::test]
 async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	#[future]
@@ -1902,6 +1903,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	#[case] with_input: bool,
 	#[case] host_return: bool,
 	#[case] via_queue: bool,
+	#[case] hidden_home_child: bool,
 ) {
 	use aidash_domain::tool::conductor;
 	// Two concurrent pairs of Nodes can exhaust the peer request deadline
@@ -2716,10 +2718,99 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			assert_eq!(delivered.id, request);
 			assert_eq!(delivered.response.as_ref(), Some(&expected));
 		}
+		// A person can add a child on the original Home without delivering it
+		// as a Run Input to the private receiving Card (ADRs 0119 and 0221).
+		let hidden = if hidden_home_child {
+			let parent = a.store.task(&TEST_FIXTURE, child).await.unwrap();
+			let (status, created) = common::post(
+				&aa,
+				&scenario.token,
+				&format!("/api/threads/{}/tasks", parent.thread_id),
+				json!({
+					"parent_id": child,
+					"title": "private-home-child-canary",
+					"description": "Human review"
+				}),
+			)
+			.await;
+			assert_eq!(status, 200, "{created}");
+			let id: Uuid = serde_json::from_value(created["id"].clone()).unwrap();
+			Some(id)
+		} else {
+			None
+		};
 		receiver_responses.lock().unwrap().extend([
 			say("All twelve receipts use yen."),
 			say(r#"{"verdict":"met","reason":"All twelve receipts were checked."}"#),
 		]);
+		if let Some(hidden) = hidden {
+			let receiving_thread: Uuid = thread.parse().unwrap();
+			let mut held = false;
+			for _ in 0..35 {
+				let running = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+				// The original Home's child is still unresolved. Neither side
+				// may publish a completed result or close its root prematurely.
+				let parent = a.store.task(&TEST_FIXTURE, child).await.unwrap();
+				assert!(!parent.status.is_terminal(), "{parent:?}");
+				let home = a
+					.store
+					.snapshot(&TEST_FIXTURE, parent.thread_id)
+					.await
+					.unwrap();
+				assert!(home.messages.iter().all(|message| {
+					message
+						.completion
+						.as_ref()
+						.is_none_or(|completion| completion.task_id != child)
+				}));
+				assert_eq!(
+					a.store.task(&TEST_FIXTURE, hidden).await.unwrap().status,
+					aidash_domain::TaskStatus::Open,
+				);
+				let private = b
+					.store
+					.snapshot(&TEST_FIXTURE, receiving_thread)
+					.await
+					.unwrap();
+				let root = private
+					.tasks
+					.iter()
+					.find(|task| task.parent_id.is_none())
+					.expect("receiving Card root");
+				assert!(
+					!root.status.is_terminal(),
+					"receiver settled before Home: {root:?}"
+				);
+				assert!(
+					private.messages.iter().all(|message| message
+						.completion
+						.as_ref()
+						.is_none_or(|completion| completion.task_id != root.id)),
+					"receiver published a completion before Home accepted it",
+				);
+				assert!(!running.phase().is_terminal(), "{:?}", running.causes);
+				if matches!(&running.state, aidash_domain::RunState::Waiting(wait)
+					if matches!(wait.as_ref(), aidash_domain::run_state::WaitingState::Human {
+						request_id, answer_by: None, ..
+					} if *request_id != request))
+				{
+					held = true;
+					break;
+				}
+				tokio::time::timeout(std::time::Duration::from_secs(300), tick(&worker))
+					.await
+					.expect("the receiving worker must finish its federated step");
+			}
+			assert!(
+				held,
+				"unresolved Home child must yield an intervention rather than a completion"
+			);
+			assert!(receiver_requests.lock().unwrap().iter().all(|body| {
+				let text = body.to_string();
+				!text.contains("private-home-child-canary") && !text.contains(&hidden.to_string())
+			}));
+			return;
+		}
 		let mut returned = false;
 		for _ in 0..35 {
 			let inbox = a.store.run_inputs(&TEST_FIXTURE, asker_id).await.unwrap();
