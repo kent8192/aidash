@@ -337,7 +337,14 @@ async fn completed_dependencies_release_wait_without_expiring_timer(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = f
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == task.id)
+		.expect("claim admitted the dependent Task");
 	{
 		let query_bind_1 = [dependency];
 		sqlx::query(
@@ -366,9 +373,24 @@ async fn completed_dependencies_release_wait_without_expiring_timer(
 	let harness = aidash_server::harness::Harness {
 		federation: f.clone(),
 	};
-	assert!(harness.worker_once().await.unwrap());
-	let waiting = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
-	assert_eq!(waiting.phase().as_str(), "WAITING");
+	// A worker step can settle other work before it leases this Run.
+	let run_id = run.id;
+	let mut waiting = run;
+	for _ in 0..20 {
+		if !matches!(waiting.state, aidash_domain::RunState::Ready(_)) {
+			break;
+		}
+		assert!(harness.worker_once().await.unwrap(), "{waiting:?}");
+		waiting = f.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+	}
+	assert!(
+		matches!(
+			&waiting.state,
+			aidash_domain::RunState::Waiting(reason)
+				if matches!(reason.as_ref(), aidash_domain::WaitingState::Dependencies { .. })
+		),
+		"{waiting:?}"
+	);
 	// Widen the ordinary two-second timer so elapsed test time cannot mask the bug.
 	sqlx::query(
 		&Query::update()
@@ -382,7 +404,7 @@ async fn completed_dependencies_release_wait_without_expiring_timer(
 					},
 				))),
 			)
-			.and_where(Expr::col(a("id")).eq(reinhardt::query::Expr::value(run.id)))
+			.and_where(Expr::col(a("id")).eq(reinhardt::query::Expr::value(run_id)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(f.store.pool.fixture_driver())
@@ -408,7 +430,7 @@ async fn completed_dependencies_release_wait_without_expiring_timer(
 	assert!(
 		count(
 			&f,
-			&format!("run_id = '{}' AND reason = 'dependency_release'", run.id)
+			&format!("run_id = '{run_id}' AND reason = 'dependency_release'")
 		)
 		.await > 0
 	);
@@ -416,7 +438,7 @@ async fn completed_dependencies_release_wait_without_expiring_timer(
 	cleanup(f, &url, &schema).await;
 	assert_eq!(
 		leased.map(|r| r.id),
-		Some(run.id),
+		Some(run_id),
 		"dependency completion must bypass its fallback timer"
 	);
 }
@@ -906,6 +928,361 @@ async fn failure_delivery_resumes_after_authority_is_restored_without_replaying_
 	.await
 	.unwrap();
 	assert_eq!(invocations, 0);
+	drop(effects);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn stopped_saved_failure_refusal_backs_off_without_starving_ordinary_work_and_retries_when_due(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[future(awt)]
+	#[from(common::native_application)]
+	#[with(Default::default(), aidash_server::sse::Service::new(Default::default()), Arc::new(|router| router), runtime.clone())]
+	fixture: common::ApplicationFixture,
+	#[from(upstream_fixtures::hits)] calls: Arc<AtomicUsize>,
+	#[from(notification_claim_disposes_invalid_context_without_poisoning_healthy_work_router)]
+	#[with(calls.clone())]
+	_router: Arc<Router>,
+	#[future(awt)]
+	#[from(upstream)]
+	#[with(_router.clone())]
+	effects: TestServerGuard,
+) {
+	let runtime = runtime.await;
+	let (f, url, schema) = runtime.parts();
+
+	let endpoint = effects.url.clone();
+	let app = fixture.application.clone();
+	let (_, token, failed_task) = bootstrap(&f, &app, &endpoint).await;
+
+	// Register and approve a separate ordinary Agent so revoking `research`
+	// refuses Home authority only for the stopped failure-delivery Run.
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let ordinary_entry = json!({
+		"id": "ordinary",
+		"version": "1.0.0",
+		"kind": "agent",
+		"name": {"en": "ordinary"},
+		"description": {"en": "ordinary fixture"},
+		"capabilities": [],
+		"languages": ["en"],
+		"schema": {"type": "object"},
+		"config": {
+			"model": {"id": "model", "version": "1.0.0"},
+			"instructions": "Complete ordinary work",
+			"bindings": [],
+			"remove_default": ["file_search", "file_read"]
+		}
+	});
+	f.registry
+		.register(&tenant, serde_json::from_value(ordinary_entry).unwrap())
+		.await
+		.unwrap();
+	let set_catalog_approval = async |agent_id: &str, rev: i64, approved: bool| {
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: f.store.pool.clone(),
+			}
+			.set_catalog(
+				outside,
+				"acme",
+				&node,
+				&aidash_server::registry::EntityRef {
+					id: agent_id.into(),
+					version: "1.0.0".into(),
+				},
+				rev,
+				approved,
+				"deployment_administrator",
+			)
+			.await
+		}))
+		.await
+		.unwrap();
+	};
+	set_catalog_approval("ordinary", 0, true).await;
+
+	// 1. Seed a stopped Run with a saved Failed target (and future initial wake_at).
+	let (status, claimed) = common::request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/tasks/{failed_task}/claim"),
+		json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{claimed}");
+	let failed_run = f
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|r| r.task_id == failed_task)
+		.unwrap()
+		.id;
+	let reason = "saved failure awaiting Home";
+	let initial_pending = aidash_domain::run_state::encode(
+		&aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::FailureDelivery {
+			target: aidash_domain::FailureTarget::Failed,
+			wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+			last_delivery_error: None,
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	sqlx::query(
+		&Query::update()
+			.table(a("task_executions"))
+			.value(a("control"), "CANCELLED")
+			.value(a("phase"), "WAITING")
+			.value(a("pending"), initial_pending)
+			.value(
+				a("causes"),
+				json!({
+					"terminal_cause": {"kind": "could_not", "detail": reason},
+					"current_wait": {"kind": "delivery", "detail": "delivering"}
+				}),
+			)
+			.and_where(Expr::col(a("id")).eq(Expr::value(failed_run)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+
+	// Refuse Home authority for `research@1.0.0`.
+	set_catalog_approval("research", 1, false).await;
+
+	// Create and claim an ordinary Ready Task on `ordinary@1.0.0`.
+	let (status, opened) = common::request(
+		&app,
+		&token,
+		"POST",
+		"/api/threads",
+		json!({
+			"title": "Ordinary work",
+			"request": "Finish normally",
+			"target_kind": "node",
+			"target": {"id": node, "version": "1"}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{opened}");
+	let ordinary_task: Uuid = serde_json::from_value(opened["task"]["id"].clone()).unwrap();
+	let (status, ordinary_claim) = common::request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/tasks/{ordinary_task}/claim"),
+		json!({"revision": opened["task"]["revision"], "agent": {"id": "ordinary", "version": "1.0.0"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{ordinary_claim}");
+
+	let harness = aidash_server::harness::Harness {
+		federation: f.clone(),
+	};
+
+	// 2. First worker pass attempts the stopped saved-failure delivery, hits authority refusal,
+	//    persists Failed target + delivery error + future wake_at, and releases its lease.
+	let before_first = chrono::Utc::now();
+	assert!(harness.worker_once().await.unwrap());
+	let after_refusal = f
+		.store
+		.inspect_run(&TEST_FIXTURE, failed_run)
+		.await
+		.unwrap();
+	assert_eq!(
+		after_refusal.phase,
+		aidash_server::domain::RunPhase::Waiting
+	);
+	assert_eq!(
+		after_refusal.control,
+		aidash_server::domain::RunControl::Cancelled
+	);
+	assert_eq!(after_refusal.lease_owner, None);
+	let (wake_kind, next_wake_at): (String, Option<chrono::DateTime<chrono::Utc>>) =
+		sqlx::query_as(
+			&Query::select()
+				.column(a("wake_kind"))
+				.column(a("next_wake_at"))
+				.from(a("task_executions"))
+				.and_where(Expr::col(a("id")).eq(Expr::value(failed_run)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let Some(aidash_domain::RunState::Waiting(wait)) = after_refusal.state.as_ref() else {
+		panic!("expected Waiting FailureDelivery state after refusal");
+	};
+	let aidash_domain::WaitingState::FailureDelivery {
+		target,
+		wake_at,
+		last_delivery_error,
+	} = wait.as_ref()
+	else {
+		panic!("expected FailureDelivery wait after refusal");
+	};
+	assert_eq!(*target, aidash_domain::FailureTarget::Failed);
+	assert!(last_delivery_error.is_some());
+	assert!(*wake_at > before_first);
+	assert_eq!(wake_kind, "timed");
+	assert!(
+		(next_wake_at.expect("persisted next_wake_at") - *wake_at)
+			.num_milliseconds()
+			.abs() < 5
+	);
+	assert!(
+		!f.store
+			.task(&TEST_FIXTURE, failed_task)
+			.await
+			.unwrap()
+			.status
+			.is_terminal()
+	);
+	let refusal_revision = after_refusal.revision;
+
+	// 3. Immediately driving the worker again must NOT re-claim the backed-off stopped Run;
+	//    it claims and executes the ordinary Ready Run instead.
+	for _ in 0..4 {
+		harness.worker_once().await.unwrap();
+		if f.store
+			.task(&TEST_FIXTURE, ordinary_task)
+			.await
+			.unwrap()
+			.status == aidash_domain::TaskStatus::Completed
+		{
+			break;
+		}
+	}
+	assert_eq!(
+		f.store
+			.task(&TEST_FIXTURE, ordinary_task)
+			.await
+			.unwrap()
+			.status,
+		aidash_domain::TaskStatus::Completed
+	);
+	assert!(calls.load(Ordering::SeqCst) >= 1);
+	assert_eq!(
+		f.store
+			.inspect_run(&TEST_FIXTURE, failed_run)
+			.await
+			.unwrap()
+			.revision,
+		refusal_revision,
+		"backed-off stopped delivery must not spin while ordinary work runs"
+	);
+
+	// 4. Restore Home authority and advance wake_at to due: retry finishes as Failed.
+	set_catalog_approval("research", 2, true).await;
+	let due_pending = aidash_domain::run_state::encode(
+		&aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::FailureDelivery {
+			target: aidash_domain::FailureTarget::Failed,
+			wake_at: chrono::Utc::now() - chrono::Duration::seconds(1),
+			last_delivery_error: last_delivery_error.clone(),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	sqlx::query(
+		&Query::update()
+			.table(a("task_executions"))
+			.value(a("pending"), due_pending)
+			.and_where(Expr::col(a("id")).eq(Expr::value(failed_run)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert!(harness.worker_once().await.unwrap());
+	assert_eq!(
+		f.store
+			.inspect_run(&TEST_FIXTURE, failed_run)
+			.await
+			.unwrap()
+			.phase,
+		aidash_server::domain::RunPhase::Failed
+	);
+	assert_eq!(
+		f.store
+			.task(&TEST_FIXTURE, failed_task)
+			.await
+			.unwrap()
+			.status,
+		aidash_domain::TaskStatus::Failed
+	);
+
+	// 5. Actual Cancelled target on a stopped Run still cancels immediately when authority is refused.
+	let (status, opened_cancel) = common::request(
+		&app,
+		&token,
+		"POST",
+		"/api/threads",
+		json!({
+			"title": "Cancel target",
+			"request": "Cancel me",
+			"target_kind": "node",
+			"target": {"id": node, "version": "1"}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{opened_cancel}");
+	let cancel_task: Uuid = serde_json::from_value(opened_cancel["task"]["id"].clone()).unwrap();
+	let (status, cancel_claim) = common::request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/tasks/{cancel_task}/claim"),
+		json!({"revision": opened_cancel["task"]["revision"], "agent": {"id": "research", "version": "1.0.0"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{cancel_claim}");
+	let cancel_run = f
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|r| r.task_id == cancel_task)
+		.unwrap()
+		.id;
+	let cancel_pending = aidash_domain::run_state::encode(
+		&aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::FailureDelivery {
+			target: aidash_domain::FailureTarget::Cancelled,
+			wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+			last_delivery_error: None,
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	sqlx::query(
+		&Query::update()
+			.table(a("task_executions"))
+			.value(a("control"), "CANCELLED")
+			.value(a("phase"), "WAITING")
+			.value(a("pending"), cancel_pending)
+			.and_where(Expr::col(a("id")).eq(Expr::value(cancel_run)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	set_catalog_approval("research", 3, false).await;
+	assert!(harness.worker_once().await.unwrap());
+	assert_eq!(
+		f.store
+			.inspect_run(&TEST_FIXTURE, cancel_run)
+			.await
+			.unwrap()
+			.phase,
+		aidash_server::domain::RunPhase::Cancelled
+	);
+
 	drop(effects);
 	cleanup(f, &url, &schema).await;
 }

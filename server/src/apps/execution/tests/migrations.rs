@@ -382,6 +382,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0333_drive_job_staging"),
 	("execution", "0334_drive_job_staging_state"),
 	("execution", "0335_journal_maintenance"),
+	("execution", "0336_cancelled_failure_delivery_backoff"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -683,6 +684,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0333_drive_job_staging"),
 	("execution", "0334_drive_job_staging_state"),
 	("execution", "0335_journal_maintenance"),
+	("execution", "0336_cancelled_failure_delivery_backoff"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -780,6 +782,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0199_provider_credential_claims_state"),
 	("identity", "0201_journal_retention"),
 	("identity", "0202_tenant_home_local"),
+	("identity", "0203_decision_counts_state"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -1029,6 +1032,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0333_drive_job_staging"),
 	("execution", "0334_drive_job_staging_state"),
 	("execution", "0335_journal_maintenance"),
+	("execution", "0336_cancelled_failure_delivery_backoff"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -1111,6 +1115,7 @@ async fn reverse_task_executions(
 		"0088_retire_legacy_hindsight",
 		"0089_retire_legacy_hindsight_state",
 		"0090_repair_retired_memory_provenance",
+		"0091_drive_index_relations",
 	] {
 		renamed.push(migration_in(&history, "knowledge", name));
 	}
@@ -1157,9 +1162,7 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0085_memory_hint_sources"),
 	("knowledge", "0086_memory_reconciliation"),
 	("knowledge", "0087_memory_reconciliation_state"),
-	("knowledge", "0088_retire_legacy_hindsight"),
-	("knowledge", "0089_retire_legacy_hindsight_state"),
-	("knowledge", "0090_repair_retired_memory_provenance"),
+	// Later retirement steps are appended after the execution chain in rollback order.
 ];
 
 async fn history_size() -> usize {
@@ -3076,6 +3079,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -3634,6 +3638,33 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 	if apply_schema {
 		// A logical checkpoint must retain the live activation lookup in PostgreSQL.
 		let pool = fixture.connection.clone().into_postgres().unwrap();
+		// Model-only changes must preserve the guards on the physical tables.
+		for (table, constraint) in [
+			("authorization_decision_counts", "decision_counts_valid"),
+			(
+				"authorization_decision_counts",
+				"decision_counts_increment_key",
+			),
+			(
+				"authorization_decision_counts",
+				"decision_counts_tenant_root_fkey",
+			),
+			("drive_index_inputs", "drive_index_inputs_build_id_fkey"),
+			("drive_index_parts", "drive_index_parts_input_id_fkey"),
+		] {
+			let lookup = Query::select()
+				.column("constraint_name")
+				.from((
+					Alias::new("information_schema"),
+					Alias::new("table_constraints"),
+				))
+				.and_where(Expr::col("table_schema").eq("public"))
+				.and_where(Expr::col("table_name").eq(table))
+				.and_where(Expr::col("constraint_name").eq(constraint))
+				.to_string(PostgresQueryBuilder);
+			let found: String = sqlx::query_scalar(&lookup).fetch_one(&pool).await.unwrap();
+			assert_eq!(found, constraint);
+		}
 		let query = Query::select()
 			.column(Alias::new("indexdef"))
 			.from((Alias::new("pg_catalog"), Alias::new("pg_indexes")))
@@ -4265,6 +4296,7 @@ async fn image_policy_migrations_reverse_safely(#[future] fresh_database: Migrat
 		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
 	// The retirement dropped tables that the reversals below read (#1981).
 	for name in [
+		"0091_drive_index_relations",
 		"0090_repair_retired_memory_provenance",
 		"0089_retire_legacy_hindsight_state",
 		"0088_retire_legacy_hindsight",
@@ -5965,6 +5997,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9832,6 +9865,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -10132,6 +10166,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -10440,6 +10475,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -11026,6 +11062,7 @@ async fn retiring_legacy_memory_keeps_dreaming_work_and_agent_choices(
 			("knowledge", "0088_retire_legacy_hindsight"),
 			("knowledge", "0089_retire_legacy_hindsight_state"),
 			("knowledge", "0090_repair_retired_memory_provenance"),
+			("knowledge", "0091_drive_index_relations"),
 			("registry", "0136_retire_memory_tools"),
 			("registry", "0137_retire_memory_providers_and_normalization"),
 		])
@@ -11175,6 +11212,7 @@ async fn retired_memory_closeout_upgrades_already_migrated_database_and_repairs_
 	fixture
 		.migrate_excluding(&[
 			("knowledge", "0090_repair_retired_memory_provenance"),
+			("knowledge", "0091_drive_index_relations"),
 			("registry", "0137_retire_memory_providers_and_normalization"),
 		])
 		.await;
@@ -11699,6 +11737,7 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -11904,6 +11943,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -12141,6 +12181,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -12323,6 +12364,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -12629,6 +12671,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
 		])
 		.await;
 
@@ -12838,6 +12881,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -13585,6 +13629,7 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
 		])
 		.await;
 	let tenant = "call-owner";

@@ -14,6 +14,11 @@ use std::{path::PathBuf, sync::OnceLock};
 use tokio::sync::Mutex;
 
 pub(crate) type Lock = Arc<Mutex<()>>;
+#[derive(Clone, Debug)]
+pub(crate) enum IsolatedDiskWait {
+	BeginWork { reason: String },
+	Settling { reason: String },
+}
 #[derive(Clone)]
 pub struct Controller {
 	pub(crate) kube: Arc<dyn KubeTransport>,
@@ -29,6 +34,7 @@ pub struct Controller {
 	pub(crate) execution_lock: Lock,
 	pub(crate) allocation_lock: Lock,
 	pub(crate) isolated_lock: Lock,
+	pub(crate) isolated_disk_wait: Arc<std::sync::Mutex<HashMap<Uuid, IsolatedDiskWait>>>,
 	pub(crate) resolved_image_source: Arc<OnceLock<String>>,
 	pub(crate) storage_samples:
 		Arc<std::sync::Mutex<HashMap<(Uuid, u64), task_pods::StorageSample>>>,
@@ -66,6 +72,7 @@ impl Controller {
 			execution_lock: Default::default(),
 			allocation_lock: Default::default(),
 			isolated_lock: Default::default(),
+			isolated_disk_wait: Default::default(),
 			resolved_image_source,
 			storage_samples: Default::default(),
 			observations: Arc::new(Mutex::new(task_pods::ObservationState::new())),

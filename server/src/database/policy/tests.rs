@@ -110,6 +110,9 @@ const IN_DEPLOYMENT_SCOPE: &[&str] = &[
 	"execution.0303_context_journals forward",
 	// The wake schedule of every existing Run is computed once (#2016).
 	"execution.0331_activation_wake_schedule forward",
+	// Recomputes affected rows after aligning cancelled FailureDelivery backoff (#2268).
+	"execution.0336_cancelled_failure_delivery_backoff backward",
+	"execution.0336_cancelled_failure_delivery_backoff forward",
 	"execution.0113_content_object_references backward",
 	"execution.0113_content_object_references forward",
 	"execution.0310_run_causes backward",

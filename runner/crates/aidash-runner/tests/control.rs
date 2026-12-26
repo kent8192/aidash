@@ -852,6 +852,26 @@ async fn isolated_pods_are_charged_once_across_a_restart() {
 	let page = recovered.call(receipts, None).await;
 	assert_eq!(page["pending_evidence"], 1, "{page}");
 	assert_eq!(page["receipts"].as_array().unwrap().len(), 2, "{page}");
+
+	// Acknowledge the real document receipt without hiding another incarnation
+	// or the lost evidence, including after the next restart.
+	let receipt = page["receipts"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|r| r["allocation_id"] == first_uid.as_str())
+		.unwrap();
+	let ack = json!({"instance": page["instance"], "digest": receipt["digest"]});
+	let result = recovered
+		.call(&format!("/v1/allocations/{first_uid}/ack"), Some(&ack))
+		.await;
+	assert_eq!(result["acknowledged"], true);
+	recovered.shutdown().await;
+	let restarted = Server::start(&cluster, root.path()).await;
+	let page = restarted.call(receipts, None).await;
+	assert_eq!(page["pending_evidence"], 1, "{page}");
+	assert_eq!(page["receipts"].as_array().unwrap().len(), 1, "{page}");
+	assert_eq!(page["receipts"][0]["allocation_id"], left_uid);
 }
 
 /// The caller learns why a document program left no result (#1529).
@@ -2136,9 +2156,7 @@ async fn document_staging_budget_allows_large_original_and_refuses_overflow_chun
 	assert_eq!(status, 200);
 	assert_eq!(receipt["status"], "completed");
 
-	// Two concurrent staged uploads: first stages 6000 bytes, second admits 6000 bytes total
-	// in chunks of 3000; first chunk (3000) fits (9000 <= 10000), second chunk (3000) would hit
-	// 12000 > 10000 and must be refused with 507 BEFORE writing to disk.
+	// Start two staged uploads that initially fit the shared budget.
 	let op_a = Uuid::new_v4();
 	let payload_a = vec![b'B'; 7000];
 	let job_a = DocumentJob {
@@ -2206,7 +2224,7 @@ async fn document_staging_budget_allows_large_original_and_refuses_overflow_chun
 			.0,
 		200
 	);
-	// Now occupy another 1000 bytes in op_a so total staged = 9000; op_b's final 2000-byte chunk
+	// Now occupy another 500 bytes in op_a so total staged = 8500; op_b's final 2000-byte chunk
 	// must be rejected with 507 without growing op_b's input file past 2000 bytes.
 	let mut job_a_part2 = job_a.clone();
 	job_a_part2.chunk = Some(InputChunk {
@@ -2243,6 +2261,31 @@ async fn document_staging_budget_allows_large_original_and_refuses_overflow_chun
 		.unwrap()
 		.len();
 	assert_eq!(staged_b_len, 2000);
+	// Release the competing input and resend exactly the refused chunk.
+	let cancelled = server
+		.call(
+			&format!("/v2/document-jobs/{op_a}/cancel"),
+			Some(&json!({})),
+		)
+		.await;
+	assert_eq!(cancelled["termination_confirmed"], true);
+	let body = serde_json::to_value(&job_b).unwrap();
+	let completed = server.call("/v2/document-jobs", Some(&body)).await;
+	assert_eq!(completed["status"], "completed");
+	assert_eq!(
+		server.call("/v2/document-jobs", Some(&body)).await,
+		completed
+	);
+	assert_eq!(
+		cluster
+			.created
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|pod| pod["metadata"]["name"] == format!("operation-{op_b}"))
+			.count(),
+		1
+	);
 }
 
 /// Work the Runner has no record of is told apart from a route it does not
