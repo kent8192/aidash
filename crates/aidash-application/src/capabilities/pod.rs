@@ -648,7 +648,7 @@ async fn submit(
 						"error".into(),
 						error_value(
 							"EXECUTION_UNVERIFIED",
-							"The Runner already holds this command under a different request, and its record could not be read; its effects are unknown. Inspect the Scratch Space before running it again.",
+							"The Runner already holds this command identity, and its record could not be read; its effects are unknown. Inspect the Scratch Space before running it again.",
 						),
 					);
 					("uncertain".into(), result)

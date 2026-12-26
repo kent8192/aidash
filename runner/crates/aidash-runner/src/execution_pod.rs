@@ -1031,14 +1031,7 @@ impl Controller {
 		Err(fail("runner_protocol_mismatch"))
 	}
 
-	async fn accept_command(&self, name: &str, req: CommandRequest, start: Start) -> Reply<Value> {
-		let Start {
-			kind,
-			client_digest,
-			session,
-		} = start;
-		let id = canonical(&req.operation_id)?;
-		let path = self.command_file(id)?;
+	pub(crate) fn expire_commands(&self) -> Reply<()> {
 		for record in self.records()? {
 			if !active(&record)
 				&& record["status"] != "interrupted"
@@ -1050,17 +1043,52 @@ impl Controller {
 							87300.
 						}
 				}) {
-				std::fs::remove_file(self.command_file(field(&record, "operation_id")?)?)
-					.map_err(|_| unavailable())?;
+				// Discard the output only after reserving the identity for the
+				// lifetime of this Pod generation. A crash may leave both files.
+				let expired = self.command_file(field(&record, "operation_id")?)?;
+				save(
+					&expired.with_extension("expired"),
+					&json!({
+						"status": record["status"],
+						"kind": record["kind"],
+						"request_digest": record["request_digest"],
+						"client_digest": record["client_digest"],
+					}),
+				)
+				.map_err(unwritten)?;
+				match std::fs::remove_file(expired) {
+					Ok(()) => {}
+					Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+					Err(_) => return Err(unavailable()),
+				}
 			}
 		}
+		Ok(())
+	}
+
+	async fn accept_command(&self, name: &str, req: CommandRequest, start: Start) -> Reply<Value> {
+		let Start {
+			kind,
+			client_digest,
+			session,
+		} = start;
+		let id = canonical(&req.operation_id)?;
+		let path = self.command_file(id)?;
+		self.expire_commands()?;
 		let digest = request_identity(&json!(req));
-		if path.try_exists().map_err(|_| unavailable())? {
-			let prior = read(&path).map_err(|_| unavailable())?;
+		let expired = path.with_extension("expired");
+		let retained = path.try_exists().map_err(|_| unavailable())?;
+		if retained || expired.try_exists().map_err(|_| unavailable())? {
+			let prior = read(if retained { &path } else { &expired }).map_err(|_| unavailable())?;
 			if prior["status"] == "refused" {
 				return Err(fail("command_refused"));
 			}
-			if prior["kind"] != kind
+			// Reserve `command_refused` strictly for durable pre-start refusal
+			// tombstones. An expired executed command returns `command_conflict`
+			// so the Server reconciles conservatively instead of certifying no
+			// effects (#2233 item 4, #1822).
+			if !retained
+				|| prior["kind"] != kind
 				|| if let Some(d) = &client_digest {
 					prior["client_digest"].as_str() != Some(d)
 				} else {
