@@ -4617,7 +4617,11 @@ async fn onward_delegation_preserves_target_refusal_and_uncertain_admission_acro
 	let home_auth = aidash_server::authorization::Authorization {
 		pool: p.a.store.pool.clone(),
 	};
-	let snapshot = home_auth.snapshot("acme").await.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		home_auth.snapshot(outside, "acme").await
+	})
+	.await
+	.unwrap();
 	let mut bundle = serde_json::to_value(&snapshot.bundle).unwrap();
 	bundle["subjects"][&c_agent_subject] = json!({"kind": "agent", "node": c_node_addr.node});
 	home_auth
@@ -4676,8 +4680,9 @@ async fn onward_delegation_preserves_target_refusal_and_uncertain_admission_acro
 
 	let run = p.run().await;
 	let home = Home::new(p.b.clone(), run.clone());
-	let child_denied = home
-		.create_task(
+	let child_denied = aidash_server::database::test_root(async |outside| {
+		home.create_task(
+			outside,
 			"three-node-denied",
 			&NewTask {
 				task_model: None,
@@ -4690,9 +4695,12 @@ async fn onward_delegation_preserves_target_refusal_and_uncertain_admission_acro
 			},
 		)
 		.await
-		.unwrap();
-	let child_nondelivered = home
-		.create_task(
+	})
+	.await
+	.unwrap();
+	let child_nondelivered = aidash_server::database::test_root(async |outside| {
+		home.create_task(
+			outside,
 			"three-node-nondelivered",
 			&NewTask {
 				task_model: None,
@@ -4705,9 +4713,12 @@ async fn onward_delegation_preserves_target_refusal_and_uncertain_admission_acro
 			},
 		)
 		.await
-		.unwrap();
-	let child_uncertain = home
-		.create_task(
+	})
+	.await
+	.unwrap();
+	let child_uncertain = aidash_server::database::test_root(async |outside| {
+		home.create_task(
+			outside,
 			"three-node-uncertain",
 			&NewTask {
 				task_model: None,
@@ -4720,9 +4731,12 @@ async fn onward_delegation_preserves_target_refusal_and_uncertain_admission_acro
 			},
 		)
 		.await
-		.unwrap();
-	let child_activate_lost = home
-		.create_task(
+	})
+	.await
+	.unwrap();
+	let child_activate_lost = aidash_server::database::test_root(async |outside| {
+		home.create_task(
+			outside,
 			"three-node-activate-lost",
 			&NewTask {
 				task_model: None,
@@ -4735,7 +4749,9 @@ async fn onward_delegation_preserves_target_refusal_and_uncertain_admission_acro
 			},
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 
 	// Count the target's Run rows independently of its admissions. An admission
 	// join can hide a wrongly created Run when there is no admission yet.
@@ -5007,35 +5023,49 @@ async fn onward_delegation_preserves_target_refusal_and_uncertain_admission_acro
 		federation: c.clone(),
 	};
 	for _ in 0..8 {
-		if p.a
-			.store
-			.task(&TEST_FIXTURE, child_uncertain.id)
-			.await
-			.unwrap()
-			.status
-			.as_str() == "RUNNING"
+		if aidash_server::database::test_root(async |outside| {
+			p.a.store
+				.task(outside, &TEST_FIXTURE, child_uncertain.id)
+				.await
+		})
+		.await
+		.unwrap()
+		.status
+		.as_str() == "RUNNING"
 		{
 			break;
 		}
 		assert!(target_worker.worker_once().await.unwrap());
 	}
 	assert_eq!(
-		p.a.store
-			.task(&TEST_FIXTURE, child_uncertain.id)
-			.await
-			.unwrap()
-			.status
-			.as_str(),
+		aidash_server::database::test_root(async |outside| {
+			p.a.store
+				.task(outside, &TEST_FIXTURE, child_uncertain.id)
+				.await
+		})
+		.await
+		.unwrap()
+		.status
+		.as_str(),
 		"RUNNING",
 		"Target C must claim child_uncertain before exact-key replay"
 	);
 
 	let served_before_replay = target_peers.served();
 	let home_after = Home::new(p.b.clone(), p.run().await);
-	let replayed = home_after
-		.delegate_with_key(actual_command_key, child_uncertain.id, &node_of(&c), &agent)
-		.await
-		.unwrap();
+	let replayed = aidash_server::database::test_root(async |outside| {
+		home_after
+			.delegate_with_key(
+				outside,
+				actual_command_key,
+				child_uncertain.id,
+				&node_of(&c),
+				&agent,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(json!(replayed), saved_replay_result);
 	assert_eq!(replayed.task_id, child_uncertain.id);
 	assert_eq!(
@@ -5200,9 +5230,11 @@ async fn onward_delegation_preserves_target_refusal_and_uncertain_admission_acro
 	assert_eq!(result_events[3], model_recovered);
 	assert_eq!(result_events[4], model_activate_lost);
 
-	let journal = JournalSource::snapshot(&p.b.store, &TEST_FIXTURE, run.id, run.id, None)
-		.await
-		.unwrap();
+	let journal = aidash_server::database::test_root(async |outside| {
+		JournalSource::snapshot(&p.b.store, outside, &TEST_FIXTURE, run.id, run.id, None).await
+	})
+	.await
+	.unwrap();
 	let journal_payloads: Vec<Value> = journal
 		.lines
 		.iter()
