@@ -43,6 +43,7 @@ ALL_FULL_JOBS = (
     "collaboration-ui",
     "runner-rust",
     "isolated-runner",
+    "build-test-postgres",
     "build-rust-tests",
     "rust-tests",
     "rust-coverage",
@@ -389,6 +390,9 @@ def compute_scope(
     if jobs & RELEASE_BIN_CONSUMERS:
         jobs.add("build-server-release")
 
+    if partitions - {"foundation"}:
+        jobs.add("build-test-postgres")
+
     ordered_partitions = [p for p in ALL_PARTITIONS if p in partitions]
     with_coverage = len(ordered_partitions) == len(ALL_PARTITIONS)
     if with_coverage:
@@ -418,6 +422,7 @@ def _pack(mode: str, required_jobs: list[str], partitions: list[str], *, with_co
         "run_collaboration_ui": "true" if "collaboration-ui" in job_set else "false",
         "run_runner_rust": "true" if "runner-rust" in job_set else "false",
         "run_isolated_runner": "true" if "isolated-runner" in job_set else "false",
+        "run_build_test_postgres": "true" if "build-test-postgres" in job_set else "false",
         "run_build_rust_tests": "true" if "build-rust-tests" in job_set else "false",
         "run_rust_tests": "true" if "rust-tests" in job_set else "false",
         "run_rust_coverage": "true" if "rust-coverage" in job_set else "false",

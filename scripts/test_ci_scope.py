@@ -98,6 +98,8 @@ class CIScopeTests(unittest.TestCase):
         self.assertEqual(out["with_coverage"], "true")
         self.assertEqual(json.loads(out["rust_partitions"]), list(ci_scope.ALL_PARTITIONS))
         self.assertIn("desktop", json.loads(out["required_jobs"]))
+        self.assertIn("build-test-postgres", json.loads(out["required_jobs"]))
+        self.assertEqual(out["run_build_test_postgres"], "true")
 
     def test_docs_only_pr_skips_heavy_jobs(self):
         out = ci_scope.compute_scope(
@@ -127,6 +129,8 @@ class CIScopeTests(unittest.TestCase):
         self.assertEqual(json.loads(out["rust_partitions"]), ["server-unit", "identity"])
         req = set(json.loads(out["required_jobs"]))
         self.assertTrue({"lint", "licensing", "rust-lint", "build-rust-tests", "rust-tests", "build-server-release", "bruno"}.issubset(req))
+        self.assertIn("build-test-postgres", req)
+        self.assertEqual(out["run_build_test_postgres"], "true")
         self.assertNotIn("rust-coverage", req)
         self.assertNotIn("isolated-runner", req)
         self.assertNotIn("enterprise", req)
@@ -529,6 +533,7 @@ class CIScopeTests(unittest.TestCase):
         scope = dict(line.split("=", 1) for line in output.splitlines())
         self.assertEqual(scope["mode"], "scoped")
         self.assertEqual(scope["rust_partitions_csv"], ",foundation,")
+        self.assertEqual(scope["run_build_test_postgres"], "false")
         self.assertEqual(json.loads(scope["rust_partitions"]), ["foundation"])
         self.assertEqual(scope["run_build_rust_tests"], "true")
         self.assertEqual(scope["run_rust_tests"], "true")
