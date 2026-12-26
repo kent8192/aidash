@@ -254,7 +254,24 @@ async fn item_participant_reads_delivered_notice_and_item_post_without_missing_i
 	assert_eq!(finished.phase(), RunPhase::Completed);
 	assert!(!runs.is_empty());
 	assert_runs_finished_without_recheck_pause(&scenario, &runs).await;
+	// The feeder submits the page and the reader asks the reviewer. Only
+	// a Task the Subnode creator handed over may cut the producer walk.
+	let mut saw_member_handoff = false;
 	for member in &runs {
+		let producer: Uuid = query_scalar(
+			&Query::select()
+				.column("producer_run_id")
+				.from("authorization_publications")
+				.and_where(Expr::col("resource_kind").eq("task"))
+				.and_where(Expr::col("resource_id").eq(Expr::value(member.task_id)))
+				.and_where(Expr::col("audience_scope").eq("item"))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+		let creator = producer == scenario.run;
+		saw_member_handoff |= !creator;
 		let walk: String = query_scalar(
 			&Query::select()
 				.column("walk")
@@ -268,10 +285,13 @@ async fn item_participant_reads_delivered_notice_and_item_post_without_missing_i
 		.await
 		.unwrap();
 		assert_eq!(
-			walk, "cut",
-			"a creator handoff must stay cut at Item admission"
+			walk,
+			if creator { "cut" } else { "producer" },
+			"Item Task {} handed over by {producer}",
+			member.task_id
 		);
 	}
+	assert!(saw_member_handoff, "the page has a Participant producer");
 
 	let guard = shared.lock().unwrap();
 	let reader_prompts = &guard.seen_prompts[&("reader".into(), Some("page-1".into()))];

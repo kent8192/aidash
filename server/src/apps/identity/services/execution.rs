@@ -329,6 +329,36 @@ pub async fn note_outside_version(
 	))
 }
 
+/// Reacquire the Run's authority, including pinned and intrinsic `tool.invoke`
+/// permission, before preparing or dispatching a Journal Query cell outside the
+/// step (#2289).
+pub(crate) async fn journal_query_access(store: &Store, run: &Run) -> Result<Access> {
+	let mut access = required_access_for_run(store, &run.metadata(), true).await?;
+	if let Err(error) = invoke_journal_query(&mut access, run).await {
+		return access.finish(Err(error)).await;
+	}
+	Ok(access)
+}
+
+async fn invoke_journal_query(access: &mut Access, run: &Run) -> Result<()> {
+	invoke_run_tool(access, run, "journal_query").await?;
+	// `agent.rs` offers Journal Query intrinsically under `builtin:journal_query`
+	// even when `binding_snapshot` has no descriptor binding for it, so enforce
+	// `tool.invoke` on the builtin identity alongside any pinned catalog binding.
+	let resource = access.resource("tool", "builtin:journal_query", serde_json::json!({}));
+	match access.require(&resource, "tool.invoke").await {
+		Ok(()) => Ok(()),
+		Err(Error::ForbiddenBecause(_) | Error::Unauthorized) => {
+			Err(aidash_application::authorization::catalog::policy_refusal(
+				"journal_query",
+				"tool.invoke",
+			)
+			.into())
+		}
+		Err(error) => Err(error),
+	}
+}
+
 /// [`access_for_run`] for a caller that has nothing to do without the authority.
 pub(crate) async fn required_access_for_run(
 	store: &Store,
@@ -6859,9 +6889,12 @@ impl WorkerAuthority {
 		store: &Store,
 		run: &Run,
 		paths: &[String],
-	) -> Result<Vec<aidash_domain::goal::evidence::Attachment>> {
+	) -> Result<(
+		Vec<aidash_domain::goal::evidence::Attachment>,
+		Vec<aidash_domain::goal::evidence::AttachmentDigest>,
+	)> {
 		use crate::apps::execution::repositories::{deliverables, operations::pods};
-		use aidash_domain::goal::evidence::Attachment;
+		use aidash_domain::goal::evidence::{Attachment, AttachmentDigest};
 
 		let mut outer = self.access.write().await;
 		let metadata = run.metadata();
@@ -6869,7 +6902,7 @@ impl WorkerAuthority {
 			.task_pod(outside, store, &mut outer, run)
 			.await?
 			.ok_or_else(|| Error::Conflict("Scratch Space Execution Pod is unavailable".into()))?;
-		let (attachments, _visibility) = self
+		let ((attachments, digests), _visibility) = self
 			.without_pod_file_authority(
 				&mut outer,
 				store,
@@ -6877,19 +6910,26 @@ impl WorkerAuthority {
 				|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
 				async {
 					let mut attachments = Vec::with_capacity(paths.len());
+					let mut digests = Vec::with_capacity(paths.len());
 					for path in paths.iter().rev() {
 						let file = deliverables::attachment_file(outside, &pod, path).await?;
+						let name = path.rsplit('/').next().unwrap_or(path).to_owned();
 						attachments.push(Attachment {
-							name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+							name: name.clone(),
 							bytes: file.size,
 						});
+						digests.push(AttachmentDigest {
+							name,
+							bytes: file.size,
+							content_digest: file.sha256,
+						});
 					}
-					Ok(attachments)
+					Ok((attachments, digests))
 				},
 			)
 			.await?;
 		pods::recheck_attachment_space(store, outer.active_mut()?, &metadata, &pod).await?;
-		Ok(attachments)
+		Ok((attachments, digests))
 	}
 
 	pub(crate) async fn completion_attachments(

@@ -100,7 +100,7 @@ pub(super) async fn pending(
 		crate::database::lock_order::LockMode::Update,
 		Some(crate::database::lock_order::NonBlocking::Nowait),
 		pending_layers(space, parent)
-			.order_by("last_active_at", reinhardt::query::Order::Asc)
+			.order_by_expr(heartbeat::activity(), reinhardt::query::Order::Asc)
 			.order_by("id", reinhardt::query::Order::Asc)
 			.to_owned(),
 	)

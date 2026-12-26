@@ -57,6 +57,14 @@ fn probes(cluster: &Cluster) -> usize {
 	commands.iter().filter(probe).count()
 }
 
+#[tokio::test]
+async fn the_next_guest_must_keep_its_limit_after_the_fork_probe() {
+	let rig = Rig::new().await;
+	rig.cluster.leak_fork_limit.store(true, Ordering::SeqCst);
+	refused(&rig.server, &request("pod_ensure"), "admission_failed").await;
+	assert_eq!(probes(&rig.cluster), 3);
+}
+
 /// The outbox and every worker repeat an ensure. Taking the admission back while
 /// the same Pod is proven again would refuse the work that runs in it.
 #[tokio::test]
@@ -68,7 +76,7 @@ async fn a_repeated_ensure_keeps_the_admission_of_its_pod() {
 		accepted(&rig.server, &ensure)
 	);
 	assert_eq!(first["pod_uid"], second["pod_uid"]);
-	assert_eq!(probes(&rig.cluster), 2);
+	assert_eq!(probes(&rig.cluster), 3);
 	let pod = first["pod"].as_str().unwrap();
 
 	// A guest that cannot take a command yields no receipt and stays admitted.
@@ -79,7 +87,7 @@ async fn a_repeated_ensure_keeps_the_admission_of_its_pod() {
 
 	ensure["body"]["command_slots"] = json!(7);
 	accepted(&rig.server, &ensure).await;
-	assert_eq!(probes(&rig.cluster), 2);
+	assert_eq!(probes(&rig.cluster), 3);
 	assert_eq!(space_record(rig.root.path(), pod)["command_slots"], 7);
 	accepted(&rig.server, &request("file_manifest")).await;
 }
@@ -495,6 +503,182 @@ fn rewrite(root: &Path, operation: &str, change: impl FnOnce(&mut Value)) {
 	change(&mut record);
 	fs::write(command(root, operation), record.to_string()).unwrap();
 }
+#[tokio::test]
+async fn expired_command_ids_cannot_start_work_again() {
+	for status in ["completed", "failed"] {
+		let (mut rig, id) = commanded().await;
+		rig.cluster.finish(&id);
+		ends_as(&rig, &id, "stopped").await;
+		end_runner(&mut rig).await;
+		rewrite(rig.root.path(), &id, |r| {
+			r["status"] = json!(status);
+			r["terminal_at"] = json!(1);
+		});
+		rig.server = Server::start(&rig.cluster, rig.root.path()).await;
+		let submit = request("command_submit");
+		refused(&rig.server, &submit, "command_conflict").await;
+		assert!(!command(rig.root.path(), &id).exists());
+		refused(&rig.server, &request("command_result"), "command_not_found").await;
+		end_runner(&mut rig).await;
+		rig.server = Server::start(&rig.cluster, rig.root.path()).await;
+		refused(&rig.server, &submit, "command_conflict").await;
+		let mut changed = submit;
+		changed["body"]["code"] = json!("echo different");
+		refused(&rig.server, &changed, "command_conflict").await;
+	}
+}
+
+#[tokio::test]
+async fn expired_python_cells_conflict_while_pre_start_refusals_stay_refused() {
+	for status in ["completed", "failed"] {
+		let mut rig = Rig::new().await;
+		rig.running().await;
+		accepted(&rig.server, &request("python_start")).await;
+		let cell = request("python_cell");
+		let accepted_cell = accepted(&rig.server, &cell).await;
+		let id = accepted_cell["operation_id"].as_str().unwrap().to_owned();
+		rig.cluster.finish(&id);
+		ends_as(&rig, &id, "stopped").await;
+		end_runner(&mut rig).await;
+		rewrite(rig.root.path(), &id, |r| {
+			r["status"] = json!(status);
+			r["terminal_at"] = json!(1);
+		});
+		rig.server = Server::start(&rig.cluster, rig.root.path()).await;
+		refused(&rig.server, &cell, "command_conflict").await;
+		assert!(!command(rig.root.path(), &id).exists());
+		let mut result_req = request("command_result");
+		result_req["body"]["operation_id"] = json!(id);
+		refused(&rig.server, &result_req, "command_not_found").await;
+		end_runner(&mut rig).await;
+		rig.server = Server::start(&rig.cluster, rig.root.path()).await;
+		refused(&rig.server, &cell, "command_conflict").await;
+	}
+
+	// A durable pre-start refusal tombstone still returns `command_refused`
+	// after expiry for both shell and Python replays.
+	let mut rig = Rig::new().await;
+	rig.running().await;
+	accepted(&rig.server, &request("python_start")).await;
+	let submit = request("command_submit");
+	let shell_id = submit["body"]["operation_id"].as_str().unwrap().to_owned();
+	let cell = request("python_cell");
+	let py_id = cell["body"]["operation_id"].as_str().unwrap().to_owned();
+	for (op_id, run_id) in [
+		(
+			shell_id.as_str(),
+			submit["body"]["run_id"].as_str().unwrap(),
+		),
+		(py_id.as_str(), cell["body"]["run_id"].as_str().unwrap()),
+	] {
+		let mut refuse = request("command_result");
+		refuse["path"] = json!(
+			refuse["path"]
+				.as_str()
+				.unwrap()
+				.replace("/commands/result", "/commands/refuse")
+		);
+		refuse["body"]["operation_id"] = json!(op_id);
+		refuse["body"]["scratch_space_id"] = submit["body"]["scratch_space_id"].clone();
+		refuse["body"]["run_id"] = json!(run_id);
+		let reply = accepted(&rig.server, &refuse).await;
+		assert_eq!(reply["refused"], true);
+	}
+	end_runner(&mut rig).await;
+	for op_id in [&shell_id, &py_id] {
+		rewrite(rig.root.path(), op_id, |r| r["terminal_at"] = json!(1));
+	}
+	rig.server = Server::start(&rig.cluster, rig.root.path()).await;
+	refused(&rig.server, &submit, "command_refused").await;
+	refused(&rig.server, &cell, "command_refused").await;
+	assert!(!command(rig.root.path(), &shell_id).exists());
+	assert!(!command(rig.root.path(), &py_id).exists());
+}
+
+#[tokio::test]
+async fn expired_python_session_recovers_and_concurrent_expiry_never_fails_fresh_work() {
+	// 1. An ended Python interpreter older than 7 days expires cleanly and lets
+	// a fresh cell without expected_session_id start a new session, while a
+	// cell pinned to the expired session receives `session_reset`.
+	let mut rig = Rig::new().await;
+	rig.running().await;
+	let first = accepted(&rig.server, &request("python_start")).await;
+	let old_session = first["operation_id"].as_str().unwrap().to_owned();
+	rig.cluster.finish(&old_session);
+	ends_as(&rig, &old_session, "stopped").await;
+	end_runner(&mut rig).await;
+	rewrite(rig.root.path(), &old_session, |r| {
+		r["status"] = json!("completed");
+		r["terminal_at"] = json!(1);
+	});
+	rig.server = Server::start(&rig.cluster, rig.root.path()).await;
+
+	let mut pinned = request("python_cell");
+	pinned["body"]["operation_id"] = json!(Uuid::new_v4().to_string());
+	pinned["body"]["expected_session_id"] = json!(old_session);
+	refused(&rig.server, &pinned, "session_reset").await;
+	assert!(
+		command(rig.root.path(), &old_session)
+			.with_extension("expired")
+			.exists()
+	);
+
+	let mut fresh_cell = request("python_cell");
+	let fresh_cell_id = Uuid::new_v4().to_string();
+	fresh_cell["body"]["operation_id"] = json!(fresh_cell_id);
+	fresh_cell["body"]
+		.as_object_mut()
+		.unwrap()
+		.remove("expected_session_id");
+	accepted(&rig.server, &fresh_cell).await;
+	let new_session = command_record(rig.root.path(), &fresh_cell_id)["session_operation_id"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	assert_ne!(new_session, old_session);
+
+	// 2. Concurrent shell + Python submissions observing an aged terminal
+	// record serialize cleanup under `execution_lock`, leaving one durable
+	// tombstone without failing either fresh submission.
+	let (mut rig2, aged_id) = commanded().await;
+	rig2.cluster.finish(&aged_id);
+	ends_as(&rig2, &aged_id, "stopped").await;
+	end_runner(&mut rig2).await;
+	rewrite(rig2.root.path(), &aged_id, |r| {
+		r["status"] = json!("completed");
+		r["terminal_at"] = json!(1);
+	});
+	rig2.server = Server::start(&rig2.cluster, rig2.root.path()).await;
+
+	let mut shell_req = request("command_submit");
+	let shell_new_id = Uuid::new_v4().to_string();
+	shell_req["body"]["operation_id"] = json!(shell_new_id);
+	shell_req["body"]["code"] = json!("echo fresh-shell");
+
+	let mut py_req = request("python_cell");
+	let py_new_id = Uuid::new_v4().to_string();
+	py_req["body"]["operation_id"] = json!(py_new_id);
+	py_req["body"]["run_id"] = json!("run-concurrent-expiry");
+	py_req["body"]
+		.as_object_mut()
+		.unwrap()
+		.remove("expected_session_id");
+
+	let (shell_res, py_res) = tokio::join!(
+		accepted(&rig2.server, &shell_req),
+		accepted(&rig2.server, &py_req),
+	);
+	assert_eq!(shell_res["operation_id"], shell_new_id);
+	assert_eq!(py_res["operation_id"], py_new_id);
+	assert!(!command(rig2.root.path(), &aged_id).exists());
+	assert!(
+		command(rig2.root.path(), &aged_id)
+			.with_extension("expired")
+			.exists()
+	);
+	refused(&rig2.server, &request("command_submit"), "command_conflict").await;
+}
+
 fn stop_of(operation: &str) -> Value {
 	let mut stop = request("command_result");
 	stop["path"] = json!(stop["path"].as_str().unwrap().replace("/result", "/stop"));
@@ -680,4 +864,34 @@ async fn a_stop_during_the_last_look_names_its_reason() {
 	hold.release();
 	let ended = ends_as(&rig, &id, "stopped").await;
 	assert_eq!(ended["stop_reason"], "run_cancelled");
+}
+
+#[tokio::test]
+async fn admission_uses_the_verified_guest_budget_and_bounds_the_fork_probe() {
+	for limit in [320_u64, 4096, 4903] {
+		let rig = Rig::new().await;
+		*rig.cluster.guest_limit.lock().unwrap() = Some(limit);
+		rig.running().await;
+		let fork_probes = rig
+			.cluster
+			.commands
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|cmd| cmd.last().is_some_and(|s| s == "user-fork"))
+			.count();
+		assert_eq!(fork_probes, 1);
+		let submit = request("command_submit");
+		let busy = (limit * 4).div_ceil(5);
+		*rig.cluster.sampled_threads.lock().unwrap() = Some((busy, 64));
+		let (status, refusal) = send(&rig.server, &submit).await;
+		assert_eq!(status, 409);
+		assert_eq!(refusal["code"], "queue_full");
+		assert_eq!(
+			refusal["message"],
+			format!("Scratch Space busy: threads {busy}/{limit}")
+		);
+		*rig.cluster.sampled_threads.lock().unwrap() = Some((60, 64));
+		accepted(&rig.server, &submit).await;
+	}
 }

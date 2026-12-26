@@ -808,7 +808,7 @@ async fn reject_open_transaction(database: DatabaseFixture) {
 
 #[rstest::rstest]
 fn conduct_and_home_complete_dispatch_outside_transaction(database: DatabaseFuture) {
-	run_settlement_test(database, |database| exercise_queue(database, false));
+	run_worker_stack_test(database, |database| exercise_queue(database, false));
 }
 
 /// #2127: judging and settling the first ready item overflowed the stack of the
@@ -1173,8 +1173,13 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 		.expect("the Card Writer settles the judged item");
 		return;
 	}
-	let mut observed = Vec::new();
-	{
+	// Keep fixture setup on the large caller stack. Run work_return and
+	// the transaction observer in the same bounded worker task, just as
+	// the evaluator case above runs its pass on a runtime worker.
+	let worker_store = store.clone();
+	let observed = tokio::spawn(async move {
+		let store = worker_store;
+		let mut observed = Vec::new();
 		let mut result = Box::pin(crate::database::run_owner(crate::database::run_root(
 			async |outside| {
 				let access = super::super::super::access_for_run(&store, &reader.metadata(), true)
@@ -1219,9 +1224,13 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 				}
 			}
 		}
-	}
+		drop(result);
+		assert_eq!(crate::database::provider_io::open(), 0);
+		observed
+	})
+	.await
+	.expect("work_return must finish on the worker stack");
 
-	assert_eq!(crate::database::provider_io::open(), 0);
 	let mut tx = store.pool.begin(&scope).await.unwrap();
 	let settled = journal::read(&mut *tx, card.id).await.unwrap().unwrap();
 	assert_eq!(

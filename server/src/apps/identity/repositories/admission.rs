@@ -633,14 +633,22 @@ pub(crate) async fn persist_grant_in(
 	use reinhardt::db::orm::execution::convert_values;
 	// Acquire in strict ADR 0256 order: AuthorizationThreads (1570) -> Tasks (1690) -> TaskExecutions (1720).
 	// A handover by a Run holds that Run and its Subnode already, so it takes these late.
-	for (resource, key, id) in [
+	// The Thread is shared as an authority check shares it: the transaction can
+	// check a recipient on it later, and a held lock is never raised.
+	for (resource, key, id, mode) in [
 		(
 			LockResource::AuthorizationThreads,
 			"thread_id",
 			grant.thread_id,
+			LockMode::Share,
 		),
-		(LockResource::Tasks, "id", grant.task_id),
-		(LockResource::TaskExecutions, "id", grant.run_id),
+		(LockResource::Tasks, "id", grant.task_id, LockMode::KeyShare),
+		(
+			LockResource::TaskExecutions,
+			"id",
+			grant.run_id,
+			LockMode::KeyShare,
+		),
 	] {
 		let mut query = Query::select();
 		query
@@ -654,15 +662,9 @@ pub(crate) async fn persist_grant_in(
 		if matches!(resource, LockResource::TaskExecutions) {
 			query.and_where(Expr::col("task_id").eq(Expr::value(grant.task_id)));
 		}
-		if lock_order::late::query_optional(
-			tx,
-			resource,
-			vec![LockKey::Uuid(id)],
-			LockMode::KeyShare,
-			query,
-		)
-		.await?
-		.is_none()
+		if lock_order::late::query_optional(tx, resource, vec![LockKey::Uuid(id)], mode, query)
+			.await?
+			.is_none()
 		{
 			return Err(crate::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::NotVisible,

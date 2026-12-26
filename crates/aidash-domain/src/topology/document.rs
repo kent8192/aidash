@@ -265,6 +265,22 @@ pub struct LoadBalancing {
 }
 
 impl LoadBalancing {
+	/// Dynamic sources are checked separately when their items become known.
+	pub fn declared_page_image_readers(&self) -> impl Iterator<Item = &String> {
+		let items = match &self.source {
+			Some(QueueSource::Items { items }) => items.as_slice(),
+			_ => &[],
+		};
+		let requirements = items.iter().flat_map(|input| match input {
+			QueueItemInput::Structured(item) => item.evidence_requirements.as_slice(),
+			QueueItemInput::Shorthand(_) => &[],
+		});
+		self.evidence_requirements
+			.iter()
+			.chain(requirements)
+			.flat_map(EvidenceRequirement::page_image_readers)
+	}
+
 	/// The criteria an item is judged against: its own when it states one,
 	/// otherwise the queue's.
 	pub fn effective_criteria<'a>(&'a self, item: &'a QueueItemSpec) -> &'a str {

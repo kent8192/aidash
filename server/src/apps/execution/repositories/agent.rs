@@ -1389,6 +1389,22 @@ async fn run_recheck_once(
 
 #[async_trait]
 impl ExecutionAuthority for Authority<'_> {
+	async fn independent_page_origins(
+		&self,
+		run: &Run,
+	) -> Result<Option<Vec<(aidash_domain::media::MediaSourceRef, u32)>>> {
+		use crate::authorization::execution::conductor::work_queues::judge;
+		let Some(local) = self.guard.local_authority() else {
+			return Ok(None);
+		};
+		let lease = local.lease();
+		let mut slot = lease.write().await;
+		match judge::independent_page_origins(slot.active_mut()?, self.federation, run).await {
+			Ok(pages) => Ok(pages),
+			Err(crate::Error::ForbiddenBecause(_) | crate::Error::NotFound(_)) => Ok(None),
+			Err(error) => Err(error.into()),
+		}
+	}
 	async fn share_lease(&self) -> aidash_application::task_group::LentLease {
 		self.guard.share_lease().await
 	}

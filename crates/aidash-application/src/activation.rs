@@ -211,9 +211,6 @@ pub async fn due_read_only(
 	{
 		return Ok(Some(until));
 	}
-	if m.control == RunControl::Cancelled {
-		return Ok(Some(now));
-	}
 	let Ok((state, recovery, tenant_deletion)) =
 		aidash_domain::run_state::decode_with_deletion(m.phase, raw.pending.clone())
 	else {
@@ -233,6 +230,13 @@ pub async fn due_read_only(
 		lease_owner: m.lease_owner,
 	};
 	let scheduling = slot.scheduling();
+	if m.control == RunControl::Cancelled
+		&& matches!(
+			scheduling,
+			aidash_domain::run_state::SchedulingContract::WorkerNow
+		) {
+		return Ok(Some(now));
+	}
 	let due = match scheduling {
 		aidash_domain::run_state::SchedulingContract::CardWriter { .. }
 		| aidash_domain::run_state::SchedulingContract::None => return Ok(None),

@@ -4379,5 +4379,301 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 	}
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn joined_aidash_queue_seat_isolates_same_text_authors_and_enforces_read_recheck(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// Real joined Work Queue topology with Aidash Agent seats (`left`, `right`, `join`):
+	// two distinct authors pass identical canary text into `join`, proving zero canary
+	// leaks into `join`'s Task description, two distinct per-author Run Inputs are created
+	// (including on replacement Run), and revoking one author's source authority denies
+	// only that author's input on real read recheck while leaving the other readable (#2205).
+	let canary = "shared-join-canary-2205";
+	let doc = json!({
+		"participants": [
+			{"id": "feeder", "agent": "research@1.0.0", "why": "Submits joined work items"},
+			{"id": "left", "agent": "research@1.0.0", "why": "First branch author"},
+			{"id": "right", "agent": "research@1.0.0", "why": "Second branch author"},
+			{"id": "join", "agent": "research@1.0.0", "why": "Joined Aidash recipient seat"},
+			{"id": "collector", "agent": "research@1.0.0", "why": "Collects joined item output"}
+		],
+		"threads": [
+			{"id": "feed", "participants": ["feeder", "left", "right"], "writers": ["feeder", "left", "right"], "ask": [], "pass": [["feeder", "left"], ["feeder", "right"]], "why": "Feeder fans out to both authors"},
+			{"id": "merge", "participants": ["left", "right", "join"], "writers": ["left", "right", "join"], "ask": [], "pass": [["left", "join"], ["right", "join"]], "why": "Both authors join into Aidash seat join"},
+			{"id": "collect", "participants": ["join", "collector"], "writers": ["join", "collector"], "ask": [], "pass": [["join", "collector"]], "why": "Join passes combined output to collector"}
+		],
+		"load_balancing": [{
+			"queue": PAGES_QUEUE,
+			"members": ["left", "right", "join"],
+			"completion_criteria": "Receive both left and right branches and pass to collector.",
+			"why": "Exercise joined Aidash seat starting inputs and read recheck"
+		}],
+		"entry_points": ["feeder"],
+		"exit_points": ["collector"],
+		"why_entry_exit": "Feeder enqueues items and collector returns joined output"
+	});
+
+	let mut plan = RouterPlan::new(
+		&["left", "right", "join"],
+		&["feeder", "left", "right", "join", "collector"],
+	);
+	plan.conductor = VecDeque::from([
+		call(
+			"goal_propose",
+			json!({"goal": "Verify per-author starting inputs for joined Aidash seats."}),
+		),
+		call("topology_apply", json!({"document": doc.to_string()})),
+		call("work_handoff", json!({"instruction": "Run joined-1."})),
+		say("Joined item verified."),
+	]);
+	const JOINED_ITEM: &str = "joined-1";
+	plan.members.insert(
+		"feeder".into(),
+		VecDeque::from([
+			call(
+				"queue_enqueue",
+				json!({
+					"queue": PAGES_QUEUE,
+					"wave": "join-wave",
+					"final": true,
+					"items": [{"item_id": JOINED_ITEM, "instruction": "Run both branches and join."}]
+				}),
+			),
+			say("Feeder finished."),
+		]),
+	);
+	plan.members.insert(
+		"collector".into(),
+		VecDeque::from([call(
+			"work_return",
+			json!({"content": "Collected joined-1."}),
+		)]),
+	);
+	plan.item_seats.insert(
+		(JOINED_ITEM.into(), "left".into()),
+		VecDeque::from([call("pass", json!({"content": canary}))]),
+	);
+	plan.item_seats.insert(
+		(JOINED_ITEM.into(), "right".into()),
+		VecDeque::from([call("pass", json!({"content": canary}))]),
+	);
+	// First join attempt hits a recoverable failure to exercise replacement Run replay,
+	// then the replacement pauses on a human_request so we inspect its Task, inputs,
+	// and real read recheck under single-author source revocation.
+	plan.item_seats.insert(
+		(JOINED_ITEM.into(), "join".into()),
+		VecDeque::from([
+			http_failure(503, Some(1)),
+			call(
+				"human_request",
+				json!({"kind": "QUESTION", "prompt": "Inspect joined Aidash seat inputs."}),
+			),
+			call("pass", json!({"content": "Joined output ready."})),
+		]),
+	);
+
+	let shared = Arc::new(Mutex::new(plan));
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	install_router(&scenario, shared.clone());
+
+	tick_until_pred(
+		&scenario,
+		"joined Aidash seat reaches inspection hold",
+		350,
+		|| async {
+			pending_human_request_matching(&scenario, "Inspect joined Aidash seat inputs.")
+				.await
+				.is_some()
+		},
+	)
+	.await;
+
+	let (tasks, runs) = item_runs_and_tasks(&scenario, PAGES_QUEUE, "joined-1").await;
+	let seat_task = |seat: &str| {
+		tasks
+			.iter()
+			.find(|t| t.title.ends_with(&format!("/{seat}")))
+			.unwrap_or_else(|| panic!("missing task for seat {seat}: {tasks:?}"))
+	};
+	let left_task = seat_task("left");
+	let right_task = seat_task("right");
+	let join_tasks: Vec<_> = tasks
+		.iter()
+		.filter(|t| t.title.ends_with("/join"))
+		.collect();
+	assert!(!join_tasks.is_empty());
+	for join_task in &join_tasks {
+		assert!(
+			!join_task.description.contains(canary),
+			"Aidash seat Task description must never contain authored canary: {}",
+			join_task.description
+		);
+	}
+	let left_run = runs
+		.iter()
+		.find(|r| r.task_id == left_task.id)
+		.expect("left run");
+	let right_run = runs
+		.iter()
+		.find(|r| r.task_id == right_task.id)
+		.expect("right run");
+	let join_task = join_tasks.last().unwrap();
+	let join_run = runs
+		.iter()
+		.find(|r| r.task_id == join_task.id)
+		.expect("join run");
+
+	// Assert two distinct durable Run Inputs (with distinct producer_run_id = left/right)
+	// and zero same-pass duplicates for join_run.
+	let inputs_by_producer = |producer: Uuid| {
+		Query::select()
+			.column((Alias::new("p"), Alias::new("resource_id")))
+			.from_as(Alias::new("authorization_run_inputs"), Alias::new("i"))
+			.inner_join(
+				(Alias::new("authorization_publications"), Alias::new("p")),
+				Expr::col((Alias::new("p"), Alias::new("resource_id")))
+					.equals((Alias::new("i"), Alias::new("resource_id")))
+					.and(
+						Expr::col((Alias::new("p"), Alias::new("resource_kind")))
+							.equals((Alias::new("i"), Alias::new("resource_kind"))),
+					),
+			)
+			.and_where(
+				Expr::col((Alias::new("i"), Alias::new("run_id"))).eq(Expr::value(join_run.id)),
+			)
+			.and_where(Expr::col((Alias::new("i"), Alias::new("resource_kind"))).eq("message"))
+			.and_where(
+				Expr::col((Alias::new("p"), Alias::new("producer_run_id")))
+					.eq(Expr::value(producer)),
+			)
+			.to_string(PostgresQueryBuilder)
+	};
+	let left_msgs: Vec<Uuid> = query_scalar(&inputs_by_producer(left_run.id))
+		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	let right_msgs: Vec<Uuid> = query_scalar(&inputs_by_producer(right_run.id))
+		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	assert_eq!(
+		left_msgs.len(),
+		1,
+		"expected exactly one durable input message attributed to left_run (no duplicates): {left_msgs:?}"
+	);
+	assert_eq!(
+		right_msgs.len(),
+		1,
+		"expected exactly one durable input message attributed to right_run (no duplicates): {right_msgs:?}"
+	);
+	let left_msg = left_msgs[0];
+	let right_msg = right_msgs[0];
+	assert_ne!(left_msg, right_msg);
+
+	// Withdraw ONLY left_run's source authority and verify real HTTP visibility
+	// and real worker read recheck: left_run's input disappears from message history
+	// while right_run's stays readable, and join_run cannot continue to inference.
+	let inspect_req =
+		pending_human_request_matching(&scenario, "Inspect joined Aidash seat inputs.")
+			.await
+			.expect("join human request");
+	let join_key = ("join".to_owned(), Some(JOINED_ITEM.to_owned()));
+	let join_calls_before = shared.lock().unwrap().calls[&join_key];
+	assert!(join_calls_before >= 1);
+
+	let missing_source = Uuid::new_v4();
+	// orm-query-exception: test fixture inserts a revoked read edge for left_run to trigger real read recheck.
+	let revoke_sql = Query::insert()
+		.into_table(Alias::new("authorization_run_reads"))
+		.columns(
+			[
+				"run_id",
+				"tenant",
+				"thread_id",
+				"resource_kind",
+				"resource_id",
+			]
+			.map(Alias::new),
+		)
+		.values(vec![
+			left_run.id.into(),
+			"acme".into(),
+			join_task.thread_id.into(),
+			"message".into(),
+			missing_source.into(),
+		])
+		.unwrap()
+		.to_string(PostgresQueryBuilder);
+	query(&revoke_sql)
+		.execute(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+
+	let (history_status, history) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/message-history", join_task.thread_id),
+	)
+	.await;
+	assert_eq!(history_status, 200, "{history}");
+	let visible_ids: Vec<&str> = history["messages"]
+		.as_array()
+		.expect("message-history array")
+		.iter()
+		.filter_map(|item| item["message"]["id"].as_str())
+		.collect();
+	assert!(
+		!visible_ids.contains(&left_msg.to_string().as_str()),
+		"revoking left_run source must hide left_run's starting input from message history: {history}"
+	);
+	assert!(
+		visible_ids.contains(&right_msg.to_string().as_str()),
+		"revoking left_run source must leave right_run's starting input readable in message history: {history}"
+	);
+
+	let (answer_status, answer_body) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/human-requests/{inspect_req}/answer"),
+		json!({"answer": "Proceed after left source revocation."}),
+	)
+	.await;
+	if answer_status == 200 {
+		let worker = Harness {
+			federation: scenario.runtime.clone(),
+		};
+		for _ in 0..25 {
+			let _ = worker.worker_once().await;
+		}
+		let updated = scenario
+			.runtime
+			.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|r| r.id == join_run.id)
+			.expect("join run after recheck");
+		assert_ne!(
+			updated.phase(),
+			RunPhase::Completed,
+			"join_run must not complete after left_run source revocation: {updated:?}"
+		);
+	} else {
+		assert!(
+			matches!(answer_status, 403 | 409),
+			"expected refusal when answering blocked join_run: {answer_status} {answer_body}"
+		);
+	}
+	assert_eq!(
+		shared.lock().unwrap().calls[&join_key],
+		join_calls_before,
+		"join_run must not execute another model inference after left_run source revocation"
+	);
+}
+
 #[path = "work_queue_delivery.rs"]
 mod work_queue_delivery;

@@ -38,8 +38,28 @@ pub(crate) fn claimed() -> TenancyScope {
 pub(crate) struct Leases {
 	pub(crate) store: Store,
 }
+pub(crate) fn recovery_sqlstate(error: &Error) -> Option<String> {
+	let (Error::TemporaryDatabase(source) | Error::Port(source)) = error else {
+		return None;
+	};
+	let code = match source.downcast_ref::<NativeError>()? {
+		NativeError::Database(error) => error.as_database_error()?.code()?.into_owned(),
+		NativeError::Framework(error) => error.database_error()?.code()?.to_owned(),
+		_ => return None,
+	};
+	// Exclude transaction wrapper markers and never render driver messages.
+	(code.len() == 5
+		&& code
+			.bytes()
+			.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+	.then_some(code)
+}
+
 #[async_trait]
 impl WorkerLeases for Leases {
+	fn database_sqlstate(&self, error: &Error) -> Option<String> {
+		recovery_sqlstate(error)
+	}
 	async fn current_id(&self, token: Uuid) -> Result<Uuid> {
 		self.store
 			.pool
