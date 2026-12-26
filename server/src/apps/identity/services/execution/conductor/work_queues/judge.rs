@@ -4,6 +4,7 @@ pub(crate) mod command;
 mod correction;
 #[path = "judge/evidence.rs"]
 mod evidence;
+pub(crate) use evidence::independent_page_origins;
 #[path = "judge/packet.rs"]
 mod packet;
 #[path = "judge/storage.rs"]

@@ -2181,6 +2181,34 @@ impl<'a> Executor<'a> {
 				.await?;
 			return Ok(());
 		}
+		if !run.context.unresolved_independent_pages.is_empty()
+			&& matches!(
+				run.state,
+				RunState::Ready(_) | RunState::Thinking(_) | RunState::ToolCall(_)
+			) {
+			let resolved = match guard {
+				Some(authority) => authority.independent_page_origins(run).await?,
+				None => None,
+			};
+			let Some(pages) = resolved
+				.filter(|pages| pages.len() == run.context.unresolved_independent_pages.len())
+			else {
+				return Err(Error::AuthorityRefused(Box::new(AuthorityRefusal {
+					tool: "independent_reading".into(),
+					check: RefusalCheck::IndependentPage,
+					action: None,
+					subject: None,
+					call: None,
+				})));
+			};
+			run.context.independent_pages.extend(pages);
+			run.context.unresolved_independent_pages.clear();
+			// Reopen the step with the qualified context before even a tool
+			// already queued by the previous build can be dispatched.
+			return store
+				.save_run(run, token, RunEventKind::IndependentReadingRequired)
+				.await;
+		}
 		// Read before the retry state is cleared: this attempt may degrade an
 		// unavailable thread slot when it is the last one (ADR 0059).
 		let degrade_on_outage = run.recovery.degrades_on_outage();

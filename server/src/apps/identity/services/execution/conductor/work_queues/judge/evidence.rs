@@ -54,6 +54,101 @@ fn resolve(source: &EvidenceSource, page: u32, images: &[AcceptedImage]) -> Resu
 	}
 }
 
+async fn accepted_images(
+	access: &mut Access,
+	name: &str,
+	run: &Run,
+	images: &mut Vec<AcceptedImage>,
+) -> Result<()> {
+	for image in &run.context.accepted_page_images {
+		if let aidash_domain::media::PageImageOrigin::Drive { entry_id, .. } = image.origin
+			&& !crate::apps::drives::repository::source_visible(access, entry_id).await?
+		{
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::DriveAccessDenied,
+			));
+		}
+		images.push(AcceptedImage {
+			participant: name.to_owned(),
+			source: image.origin.source_ref(),
+			page: image.page,
+			source_digest: image.source_digest.clone(),
+			image_digest: image.page_image.clone(),
+			selection: image.clone(),
+		});
+	}
+	Ok(())
+}
+
+/// Use the same identity rule as judgment, under the reader's own lease.
+/// Never expose a peer's history, image or answer to the reader.
+pub(crate) async fn independent_page_origins(
+	access: &mut Access,
+	f: &Federation,
+	reader: &Run,
+) -> Result<Option<Vec<(MediaSourceRef, u32)>>> {
+	use super::super::{card_of_task_in, participant_location, readings};
+	let Some(card) = card_of_task_in(&mut **access.tx, reader.task_id).await? else {
+		return Ok(None);
+	};
+	let Some(saved) = super::super::super::saved(access, card).await? else {
+		return Ok(None);
+	};
+	let Some((queue, item, who)) = participant_location(&saved.runtime, reader.task_id) else {
+		return Ok(None);
+	};
+	let Some(exec) = saved
+		.runtime
+		.queues
+		.get(&queue)
+		.and_then(|q| q.executions.get(&item))
+	else {
+		return Ok(None);
+	};
+	if exec.phase.is_terminal()
+		|| exec.participants.get(&who).and_then(|p| p.run) != Some(reader.id)
+	{
+		return Ok(None);
+	}
+	let assignments = readings::pages(exec, &who);
+	let mut images = Vec::new();
+	for (name, participant) in &exec.participants {
+		let Some(source) = participant.source() else {
+			continue;
+		};
+		let run = RunInput::read_run(&mut **access.tx, source.run).await?;
+		if run.task_id != source.task
+			|| !run.is_local(f.store.deployment.as_str())
+			|| !access.run_visible(run.metadata()).await?
+			|| storage::run_revoked(&mut **access.tx, &access.identity.tenant, run.id).await?
+		{
+			return Ok(None);
+		}
+		accepted_images(access, name, &run, &mut images).await?;
+	}
+	bind_assignments(&reader.context, &assignments, &images)
+}
+
+fn bind_assignments(
+	context: &aidash_domain::context::Context,
+	assignments: &[(EvidenceSource, u32)],
+	images: &[AcceptedImage],
+) -> Result<Option<Vec<(MediaSourceRef, u32)>>> {
+	let mut pages = Vec::new();
+	for (path, page) in &context.unresolved_independent_pages {
+		let source = EvidenceSource::LegacyUnqualified(path.clone());
+		if !assignments.contains(&(source.clone(), *page)) {
+			return Ok(None);
+		}
+		let target = resolve(&source, *page, images)?;
+		if !matches!(target, MediaSourceRef::Drive { .. }) {
+			return Ok(None);
+		}
+		pages.push((target, *page));
+	}
+	Ok(Some(pages))
+}
+
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const STALE_MANIFEST: &str = "STORAGE_MANIFEST_STALE";
@@ -435,23 +530,7 @@ pub(super) async fn assemble(
 		sources.push(
 			json!({"participant":name,"task_id":source.task,"run_id":source.run,"attempt":source.attempt}),
 		);
-		for image in &run.context.accepted_page_images {
-			if let aidash_domain::media::PageImageOrigin::Drive { entry_id, .. } = image.origin
-				&& !crate::apps::drives::repository::source_visible(access, entry_id).await?
-			{
-				return Err(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::DriveAccessDenied,
-				));
-			}
-			images.push(AcceptedImage {
-				participant: name.clone(),
-				source: image.origin.source_ref(),
-				page: image.page,
-				source_digest: image.source_digest.clone(),
-				image_digest: image.page_image.clone(),
-				selection: image.clone(),
-			});
-		}
+		accepted_images(access, name, &run, &mut images).await?;
 		records.push((name.clone(), record));
 		order.push(positions);
 		runs.insert(name.clone(), run);
@@ -710,7 +789,12 @@ mod tests {
 		let Requirement::PageImage { source, .. } = req else {
 			unreachable!()
 		};
+		let mut saved = json!(aidash_domain::context::Context::default());
+		saved["independent_pages"] = json!([["books/a.pdf", 1]]);
+		let reader = serde_json::from_value(saved).unwrap();
+		let assignments = [(source.clone(), 1)];
 		let mut images = vec![];
+		assert!(bind_assignments(&reader, &assignments, &images).is_err());
 		for node in ["able-oak-abcd1234", "able-oak-abcd1235"] {
 			let selection:PageImageSelection=serde_json::from_value(json!({"source_path":format!("Drive {node}:/books/a.pdf/"),"drive_entry":uuid::Uuid::nil(),"page":1,"source_digest":"doc","page_image":"png"})).unwrap();
 			images.push(AcceptedImage {
@@ -722,11 +806,15 @@ mod tests {
 				selection,
 			});
 			if images.len() == 1 {
-				assert_eq!(resolve(&source, 1, &images).unwrap(), images[0].source);
+				assert_eq!(
+					bind_assignments(&reader, &assignments, &images).unwrap(),
+					Some(vec![(images[0].source.clone(), 1)])
+				);
+				assert_eq!(bind_assignments(&reader, &[], &images).unwrap(), None);
 			}
 		}
 		assert_ne!(images[0].source, images[1].source);
-		let err = resolve(&source, 1, &images).unwrap_err();
+		let err = bind_assignments(&reader, &assignments, &images).unwrap_err();
 		assert!(matches!(
 			super::super::unavailable(err),
 			Ok(super::super::Decision::Hold(_))
