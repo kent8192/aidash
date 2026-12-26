@@ -132,6 +132,21 @@ pub struct Cluster {
 	wiped_clears: Arc<Mutex<u64>>,
 	pub pod_deletion: Gate,
 	pub pod_creation: Gate,
+	/// Hold immediately after `create()` inserts an isolated Pod, before
+	/// `register_allocation()` persists its allocation record.
+	pub pod_created: Gate,
+	/// Create isolated Pods scheduled on `test` with no published container
+	/// IDs and no terminal status.
+	pub unstarted_isolated: Arc<AtomicBool>,
+	/// Force-remove this Pod on `delete()` instead of setting a deletion
+	/// timestamp, simulating disappearance after cleanup intent is recorded.
+	pub evict_on_delete: Arc<Mutex<Option<String>>>,
+	/// Return this Kubernetes API status code on the next isolated `operation-*`
+	/// Pod `create()` without inserting a Pod.
+	pub refuse_isolated_create: Arc<Mutex<Option<u16>>>,
+	/// Return a non-API transport error on the next isolated `operation-*` Pod
+	/// `create()` without inserting a Pod.
+	pub fail_isolated_create_ambiguous: Arc<AtomicBool>,
 	pub claim_deletion: Gate,
 	/// The next Pod patch returns a Pod whose deletion has started.
 	pub delete_on_patch: Arc<AtomicBool>,
@@ -223,6 +238,11 @@ impl Cluster {
 		let claim = claims.get_mut(name).unwrap();
 		claim.status.get_or_insert_default().phase = Some("Pending".into());
 		claim.spec.get_or_insert_default().volume_name = None;
+	}
+	pub fn only_stage_started(&self, name: &str) {
+		let mut pods = self.pods.lock().unwrap();
+		let status = pods.get_mut(name).unwrap().status.as_mut().unwrap();
+		status.container_statuses.as_mut().unwrap()[0].name = "stage".into();
 	}
 	pub fn evict(&self, name: &str) {
 		self.pods.lock().unwrap().remove(name).unwrap();
@@ -377,6 +397,17 @@ impl KubeTransport for Cluster {
 	}
 	async fn create(&self, pod: &Pod) -> Result<Pod> {
 		pass(&self.pod_creation).await;
+		if pod.name_any().starts_with("operation-") {
+			if let Some(code) = self.refuse_isolated_create.lock().unwrap().take() {
+				return Err(api_error(code));
+			}
+			if self
+				.fail_isolated_create_ambiguous
+				.swap(false, Ordering::SeqCst)
+			{
+				anyhow::bail!("simulated transport failure during isolated Pod create");
+			}
+		}
 		let replaced = self.replace_claim_on_create.lock().unwrap().take();
 		if let Some(claim) = replaced {
 			self.recreate_claim(&claim);
@@ -406,22 +437,33 @@ impl KubeTransport for Cluster {
 				st.phase = Some(phase.into());
 			}
 		}
-		let mut pods = self.pods.lock().unwrap();
-		anyhow::ensure!(!pods.contains_key(&p.name_any()));
-		// Kubernetes never gives a second Task Pod the UID of the first.
-		if p.name_any().starts_with("operation-")
-			|| p.labels().contains_key("aidash.run/checkpoint")
-			|| p.labels().contains_key("aidash.run/task-layer")
-				&& self.task_pods.fetch_add(1, Ordering::SeqCst) > 0
-		{
-			p.metadata.uid = Some(uuid::Uuid::new_v4().to_string());
+		let p = {
+			let mut pods = self.pods.lock().unwrap();
+			anyhow::ensure!(!pods.contains_key(&p.name_any()));
+			// Kubernetes never gives a second Task Pod the UID of the first.
+			if p.name_any().starts_with("operation-")
+				|| p.labels().contains_key("aidash.run/checkpoint")
+				|| p.labels().contains_key("aidash.run/task-layer")
+					&& self.task_pods.fetch_add(1, Ordering::SeqCst) > 0
+			{
+				p.metadata.uid = Some(uuid::Uuid::new_v4().to_string());
+			}
+			if self.init_phase.load(Ordering::SeqCst)
+				&& p.spec.as_ref().is_some_and(|s| s.init_containers.is_some())
+			{
+				p = initializing(p);
+			}
+			if self.unstarted_isolated.load(Ordering::SeqCst)
+				&& p.name_any().starts_with("operation-")
+			{
+				p.status = Some(serde_json::from_value(json!({"phase": "Pending"})).unwrap());
+			}
+			pods.insert(p.name_any(), p.clone());
+			p
+		};
+		if p.name_any().starts_with("operation-") {
+			pass(&self.pod_created).await;
 		}
-		if self.init_phase.load(Ordering::SeqCst)
-			&& p.spec.as_ref().is_some_and(|s| s.init_containers.is_some())
-		{
-			p = initializing(p);
-		}
-		pods.insert(p.name_any(), p.clone());
 		Ok(p)
 	}
 	async fn get(&self, name: &str) -> Result<Option<Pod>> {
@@ -467,6 +509,10 @@ impl KubeTransport for Cluster {
 		let mut pods = self.pods.lock().unwrap();
 		if let Some(p) = pods.get(name) {
 			anyhow::ensure!(p.metadata.uid.as_deref() == Some(uid));
+		}
+		if self.evict_on_delete.lock().unwrap().as_deref() == Some(name) {
+			pods.remove(name);
+			return Ok(());
 		}
 		if let Some(held) = pods.get_mut(name)
 			&& !held.finalizers().is_empty()
