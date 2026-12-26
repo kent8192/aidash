@@ -4968,7 +4968,9 @@ async fn blob_deletion_fencing_round_trips_and_refuses_an_undrained_downgrade(
 		unbound.to_string().contains("core_blob_uploads_staging"),
 		"a generation comes with its digest: {unbound}"
 	);
-	let tus_without_transfer = insert_upload(Some("tus"), None, false).await.unwrap_err();
+	let tus_without_transfer = insert_upload(Some("tus"), Some(4), false)
+		.await
+		.unwrap_err();
 	assert!(
 		tus_without_transfer
 			.to_string()
@@ -13891,6 +13893,33 @@ async fn provider_usage_rollback_keeps_usage_and_refuses_records_without_estimat
 		.unwrap();
 		tx.commit().await.unwrap();
 	}
+	// Both usage records belong to the same open Stint.
+	let stint = Uuid::new_v4();
+	let insert = Query::insert()
+		.into_table(Alias::new("stints"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"run_id",
+				"agent_id",
+				"agent_version",
+				"node",
+				"started_at",
+			]
+			.map(Alias::new),
+		)
+		.values_panic::<_, reinhardt::query::Value>([
+			stint.into(),
+			tenant.into(),
+			run.into(),
+			"agent".into(),
+			"1".into(),
+			node.clone().into(),
+			chrono::Utc::now().into(),
+		])
+		.to_string(PostgresQueryBuilder);
+	fixture.connection.execute(&insert, vec![]).await.unwrap();
 	sqlx::query(
 		"INSERT INTO inference_usage
 		 (attempt_id, tenant, run_id, lease_token, response_epoch, model_id, model_version,
@@ -14455,51 +14484,27 @@ async fn unrecorded_calls_backfill_only_ended_runs_and_reverse(
 		found
 	};
 
-	// Act
-	fixture.migrate().await;
-
-	// Assert
+	// Apply just the two invocation migrations. Later Task Layer migrations
+	// remove columns required by the reverse of 0252.
+	let source = FilesystemSource::new(fixture.directory.path().join("migrations"));
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
+	let data = source
+		.get_migration("execution", "0250_invocation_unrecorded")
+		.await
+		.unwrap();
+	let state = source
+		.get_migration("execution", "0251_invocation_unrecorded_state")
+		.await
+		.unwrap();
+	executor
+		.apply_migrations(&[data.clone(), state.clone()])
+		.await
+		.unwrap();
 	assert_eq!(
 		statuses(pool.clone(), keys.clone()).await,
 		["UNRECORDED", "STARTED"]
 	);
-
-	// Act: roll 0243 back.
-	let source = FilesystemSource::new(fixture.directory.path().join("migrations"));
-	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
-	executor
-		.rollback_migrations(&[
-			source
-				.get_migration("execution", "0256_subnode_journal")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0255_task_capacity_wait_kind")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0254_task_pod_reservation")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0253_inference_attempt_throttle")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0252_task_layer_unsaved")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0251_invocation_unrecorded_state")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0250_invocation_unrecorded")
-				.await
-				.unwrap(),
-		])
-		.await
-		.unwrap();
+	executor.rollback_migrations(&[state, data]).await.unwrap();
 
 	// Assert
 	assert_eq!(statuses(pool, keys).await, ["STARTED", "STARTED"]);
@@ -15874,6 +15879,7 @@ async fn placement_downgrade_requires_drain_and_old_command_submission_is_fenced
 					"title",
 					"description",
 					"status",
+					"owner",
 					"revision",
 					"created_by",
 				])
@@ -15884,6 +15890,7 @@ async fn placement_downgrade_requires_drain_and_old_command_submission_is_fenced
 					Expr::value("Placement"),
 					Expr::value("Resume"),
 					Expr::value("RUNNING"),
+					Expr::value("agent"),
 					Expr::value(1_i64),
 					Expr::value("alice"),
 				]);
@@ -16918,6 +16925,7 @@ async fn card_judge_requests_migration_applies_enforces_rls_uniqueness_and_rolls
 					"title",
 					"description",
 					"status",
+					"owner",
 					"revision",
 					"created_by",
 				])
@@ -16928,6 +16936,7 @@ async fn card_judge_requests_migration_applies_enforces_rls_uniqueness_and_rolls
 					"Judge item".into(),
 					"Item task".into(),
 					"RUNNING".into(),
+					"agent".into(),
 					1_i64.into(),
 					"alice".into(),
 				]);
