@@ -1222,6 +1222,25 @@ impl WorkerAuthority {
 		} else {
 			None
 		};
+		// Image-hold recovery checks exact submitted files and read-backs against
+		// saved trees / live Pods outside any database transaction or lease.
+		let recovery_files = if !participant
+			&& f.store.image_hold_recovery_enabled()
+			&& matches!(
+				op,
+				aidash_domain::tool::conductor::BREAKER_RESUME
+					| "topology_apply"
+					| "task_plan_apply"
+			) {
+			self.with_lease_released(
+				&f.store,
+				run,
+				work_queues::migrate::prefetch_recovery_files(outside, f, run, op, &input),
+			)
+			.await?
+		} else {
+			work_queues::judge::storage::FetchedFiles::default()
+		};
 		let mut slot = self.access.write().await;
 		let lease = slot.active_mut()?;
 		lease.set_node(run.node.clone());
@@ -1289,7 +1308,17 @@ impl WorkerAuthority {
 					)
 					.await
 				}
-				Ok(None) => match invoke(&mut access, f, local, op, input.clone(), key).await {
+				Ok(None) => match invoke_with_recovery_files(
+					&mut access,
+					f,
+					local,
+					op,
+					input.clone(),
+					&recovery_files,
+					key,
+				)
+				.await
+				{
 					Ok(output) if recorded => {
 						let key = call_receipt_key(key);
 						record_receipt(&mut access, local, op, &input, &key, output).await
@@ -1513,6 +1542,19 @@ pub(super) async fn invoke(
 	run: &Run,
 	op: &str,
 	input: Value,
+	key: &str,
+) -> Result<Value> {
+	let no_recovery_files = work_queues::judge::storage::FetchedFiles::default();
+	invoke_with_recovery_files(access, f, run, op, input, &no_recovery_files, key).await
+}
+
+async fn invoke_with_recovery_files(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	op: &str,
+	input: Value,
+	recovery_files: &work_queues::judge::storage::FetchedFiles,
 	key: &str,
 ) -> Result<Value> {
 	let thread = access.thread(run.thread_id).await?;
@@ -1772,7 +1814,9 @@ pub(super) async fn invoke(
 		"queue_wave_read" => {
 			return work_queues::deliveries::conductor_wave(access, run, &input).await;
 		}
-		"task_plan_apply" => return plan::apply(access, f, run, input, key).await,
+		"task_plan_apply" => {
+			return plan::apply(access, f, run, input, recovery_files, key).await;
+		}
 		"task_plan_read" => {
 			return Ok(serde_json::to_value(
 				Box::pin(plan::view_for_conductor(access, run.thread_id)).await?,
@@ -1798,7 +1842,7 @@ pub(super) async fn invoke(
 		}
 		aidash_domain::tool::conductor::BREAKER_RESUME => {
 			hold_card(access, run).await?;
-			return resume_queue(access, f, run, &input, key).await;
+			return resume_queue(access, f, run, &input, recovery_files, key).await;
 		}
 		op if aidash_domain::tool::conductor::DECISION_TOOLS.contains(&op) => {
 			hold_card(access, run).await?;
@@ -1832,7 +1876,8 @@ pub(super) async fn invoke(
 		}
 		_ => TeamCall::Tool(op),
 	};
-	team_operation(access, f, run, &task, call, input, key).await
+	team_operation_with_recovery_files(access, f, run, &task, call, input, recovery_files, key)
+		.await
 }
 
 /// Take the head that [`requests::settle_call`] needs at the end of the call
@@ -1955,6 +2000,7 @@ async fn resume_queue(
 	f: &Federation,
 	run: &Run,
 	input: &Value,
+	recovery_files: &work_queues::judge::storage::FetchedFiles,
 	key: &str,
 ) -> Result<Value> {
 	let queue = input["queue"]
@@ -1989,7 +2035,13 @@ async fn resume_queue(
 		Err(err) => return Err(err),
 	};
 	if let Some(output) = Box::pin(work_queues::image_recovery::resume(
-		access, f, run, &state, queue, &key,
+		access,
+		f,
+		run,
+		&state,
+		queue,
+		recovery_files,
+		&key,
 	))
 	.await?
 	{
@@ -2151,6 +2203,22 @@ pub(super) async fn team_operation(
 	task: &aidash_domain::Task,
 	call: TeamCall<'_>,
 	input: Value,
+	key: &str,
+) -> Result<Value> {
+	let no_recovery_files = work_queues::judge::storage::FetchedFiles::default();
+	team_operation_with_recovery_files(access, f, run, task, call, input, &no_recovery_files, key)
+		.await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn team_operation_with_recovery_files(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	task: &aidash_domain::Task,
+	call: TeamCall<'_>,
+	input: Value,
+	recovery_files: &work_queues::judge::storage::FetchedFiles,
 	key: &str,
 ) -> Result<Value> {
 	let op = match &call {
@@ -2370,7 +2438,7 @@ pub(super) async fn team_operation(
 	match resolution {
 		Some(resolution) if output["revision"].is_number() => {
 			resolution
-				.finish_topology_apply(access, f, run, &input, key, output)
+				.finish_topology_apply(access, f, run, &input, recovery_files, key, output)
 				.await
 		}
 		_ => Ok(output),

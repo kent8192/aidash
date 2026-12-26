@@ -151,7 +151,7 @@ fn bind_assignments(
 
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) const STALE_MANIFEST: &str = "STORAGE_MANIFEST_STALE";
+pub(in super::super) const STALE_MANIFEST: &str = "STORAGE_MANIFEST_STALE";
 
 /// The files changed since they were read, or are still being saved.
 pub(super) fn is_stale(error: &Error) -> bool {
@@ -365,12 +365,16 @@ fn read_back_paths(
 	(selected, remaining)
 }
 
-fn absolute_path(c: &JudgeCandidate, path: &str) -> String {
+pub(in super::super) fn absolute_path_in(output_dir: &str, path: &str) -> String {
 	if path.starts_with('/') {
 		path.to_owned()
 	} else {
-		format!("{}{path}", c.output_dir)
+		format!("{output_dir}{path}")
 	}
+}
+
+fn absolute_path(c: &JudgeCandidate, path: &str) -> String {
+	absolute_path_in(&c.output_dir, path)
 }
 
 /// Read the candidate's file evidence, from live Pods and saved trees, outside any database

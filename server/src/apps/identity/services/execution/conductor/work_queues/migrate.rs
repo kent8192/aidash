@@ -10,10 +10,7 @@
 use super::*;
 use crate::apps::execution::{
 	capabilities::models::CoreOperations,
-	models::{
-		HumanRequest, Invocation, LostCall, LostOutcome,
-		task_pods::{TaskLayer, TaskPod},
-	},
+	models::{HumanRequest, Invocation, LostCall, LostOutcome},
 };
 use crate::apps::identity::services::execution::conductor::requests::{self, CardLedger, HeldTeam};
 use aidash_domain::coordination::queue::QueueRefusal;
@@ -49,6 +46,123 @@ pub(crate) struct ItemMigration<'a> {
 	pub(crate) key: &'a str,
 }
 
+/// Plan and fetch live-Pod / saved-tree file evidence outside any transaction
+/// or worker lease for any held Work Queue item that may recover through
+/// `migrate_item` with unscoped `File` or `ReadBack` requirements (ADR 0211).
+pub(in super::super) async fn prefetch_recovery_files(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	run: &Run,
+	op: &str,
+	input: &Value,
+) -> Result<super::judge::storage::FetchedFiles> {
+	if !f.store.image_hold_recovery_enabled() {
+		return Ok(super::judge::storage::FetchedFiles::default());
+	}
+	if matches!(op, "topology_apply" | "task_plan_apply")
+		&& !input["dispositions"]
+			.as_object()
+			.is_some_and(|map| map.values().any(|v| v.as_str() == Some("migrate_item")))
+	{
+		return Ok(super::judge::storage::FetchedFiles::default());
+	}
+	let Some(targets) = crate::authorization::execution::with_run_access(
+		outside,
+		&f.store,
+		&run.metadata(),
+		true,
+		async |access| {
+			let mut roots = plan::subnode_threads(&mut **access.tx, run.thread_id).await?;
+			if !roots.contains(&run.thread_id) {
+				roots.push(run.thread_id);
+			}
+			let applied_doc = (op == "topology_apply")
+				.then(|| input["document"].as_str())
+				.flatten()
+				.and_then(|raw| aidash_domain::topology::decode(raw).ok())
+				.map(|doc| doc.without_sources());
+			let resume_queue = (op == aidash_domain::tool::conductor::BREAKER_RESUME)
+				.then(|| input["queue"].as_str())
+				.flatten();
+			let mut targets = Vec::new();
+			for root in roots {
+				let Some(state) = super::super::saved(access, root).await? else {
+					continue;
+				};
+				let doc = applied_doc
+					.as_ref()
+					.filter(|_| root == run.thread_id)
+					.cloned()
+					.unwrap_or_else(|| state.document.without_sources());
+				for (queue_name, queue) in &state.runtime.queues {
+					if resume_queue.is_some_and(|wanted| wanted != queue_name) {
+						continue;
+					}
+					let balancing = doc.load_balancing.iter().find(|lb| lb.queue == *queue_name);
+					for (item_id, exec) in &queue.executions {
+						let Some(row) = queue.state.items.get(item_id) else {
+							continue;
+						};
+						if row.status != QueueItemStatus::Pending
+							|| !row.judgment_hold || exec.held_image_reader.is_none()
+						{
+							continue;
+						}
+						let mut paths = BTreeSet::new();
+						let successor_reqs = balancing
+							.and_then(|lb| lb.effective_evidence(&row.spec).ok())
+							.unwrap_or_default();
+						for req in successor_reqs
+							.iter()
+							.chain(exec.evidence_requirements().iter())
+						{
+							if let EvidenceRequirement::File {
+								path,
+								participant: None,
+							}
+							| EvidenceRequirement::ReadBack {
+								path,
+								participant: None,
+							} = req
+							{
+								paths.insert(super::judge::evidence::absolute_path_in(
+									&row.output_dir,
+									path,
+								));
+							}
+						}
+						if paths.is_empty() {
+							continue;
+						}
+						let paths: Vec<String> = paths.into_iter().collect();
+						let eligible = eligible_item_runs(access, f, exec).await?;
+						for (participant_run, _) in eligible.values() {
+							targets.extend(
+								super::judge::storage::plan_files(
+									f,
+									access,
+									participant_run,
+									&paths,
+								)
+								.await?,
+							);
+						}
+					}
+				}
+			}
+			Ok(targets)
+		},
+	)
+	.await?
+	else {
+		return Ok(super::judge::storage::FetchedFiles::default());
+	};
+	if targets.is_empty() {
+		return Ok(super::judge::storage::FetchedFiles::default());
+	}
+	super::judge::storage::fetch_files(outside, f, targets).await
+}
+
 /// Move the item to `attempt + 1` on the team's current revision and return
 /// the successor Item Task. Every refusal happens before anything is written
 /// or inside the caller's transaction, so a refused Migration leaves nothing.
@@ -58,6 +172,7 @@ pub(crate) async fn migrate_item(
 	conductor: &Run,
 	ledger: &mut CardLedger,
 	migration: ItemMigration<'_>,
+	recovery_files: &super::judge::storage::FetchedFiles,
 ) -> Result<Uuid> {
 	let ItemMigration {
 		subnode: subnode_id,
@@ -217,12 +332,14 @@ pub(crate) async fn migrate_item(
 		// from the successor attempt's active participants, never from preserved
 		// image origins (`judge::evidence::assemble`). Reassign any seat that
 		// owns a participant-scoped non-image requirement under
-		// `successor_evidence`, and any finished seat whose released Run/Task
-		// supplied evidence for an unscoped (`participant: None`) non-image
-		// requirement, without wiping its preserved image receipts or forcing
-		// an image-route check when its image evidence is satisfied.
+		// `successor_evidence`, and any finished seat whose released Run
+		// supplied judge-verified evidence for an unscoped (`participant: None`)
+		// non-image requirement (using the exact judge authority checks, newest
+		// cross-participant command selection, and path/read-back storage checks),
+		// without wiping its preserved image receipts or forcing an image-route
+		// check when its image evidence is satisfied.
 		let mut unscoped_commands = BTreeSet::new();
-		let mut has_unscoped_file = false;
+		let mut unscoped_files = Vec::new();
 		for req in &successor_evidence {
 			match req {
 				EvidenceRequirement::Command {
@@ -247,35 +364,35 @@ pub(crate) async fn migrate_item(
 					unscoped_commands.insert(command.trim());
 				}
 				EvidenceRequirement::File {
-					participant: None, ..
-				}
-				| EvidenceRequirement::ReadBack {
-					participant: None, ..
+					path,
+					participant: None,
 				} => {
-					has_unscoped_file = true;
+					unscoped_files.push((path.as_str(), false));
+				}
+				EvidenceRequirement::ReadBack {
+					path,
+					participant: None,
+				} => {
+					unscoped_files.push((path.as_str(), true));
 				}
 				_ => {}
 			}
 		}
-		if !unscoped_commands.is_empty() || has_unscoped_file {
-			for (name, participant) in &exec.participants {
-				if !participant.status.is_terminal() || seats.contains_key(name) {
-					continue;
-				}
-				let Some(source) = participant.source() else {
-					continue;
-				};
-				if finished_seat_supplied_unscoped_evidence(
-					access,
-					&source,
-					&unscoped_commands,
-					has_unscoped_file,
-				)
-				.await?
-				{
-					holders.entry(name.clone()).or_default();
-					seats.entry(name.clone()).or_default();
-				}
+		if !unscoped_commands.is_empty() || !unscoped_files.is_empty() {
+			let producers = unscoped_evidence_producers(
+				access,
+				f,
+				&exec,
+				&row.output_dir,
+				&seats,
+				&unscoped_commands,
+				&unscoped_files,
+				recovery_files,
+			)
+			.await?;
+			for name in producers {
+				holders.entry(name.clone()).or_default();
+				seats.entry(name).or_default();
 			}
 		}
 		check_seats(&pinned_doc, queue_name, &exec, &holders)?;
@@ -558,23 +675,17 @@ struct ShellOpRecord<'a> {
 	id: Uuid,
 }
 
-#[derive(Clone, Copy)]
-struct LayerStorageRecord {
-	scratch_space_id: Uuid,
-	task_generation: i64,
-	withdrawn: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CommandWinner<'a> {
+	participant: &'a str,
+	exit_code: Option<i64>,
+	created_at: DateTime<Utc>,
 }
 
-#[derive(Clone, Copy)]
-struct PodStorageRecord<'a> {
-	scratch_space_id: Uuid,
-	state: &'a str,
-}
-
-fn has_passing_unscoped_command<'a>(
+fn latest_shell_ops_by_command<'a>(
 	ops: impl IntoIterator<Item = ShellOpRecord<'a>>,
 	unscoped_commands: &BTreeSet<&str>,
-) -> bool {
+) -> BTreeMap<&'a str, (DateTime<Utc>, Uuid, Option<i64>)> {
 	let mut latest_by_cmd: BTreeMap<&'a str, (DateTime<Utc>, Uuid, Option<i64>)> = BTreeMap::new();
 	for op in ops {
 		let cmd = op.command.trim();
@@ -590,100 +701,279 @@ fn has_passing_unscoped_command<'a>(
 		}
 	}
 	latest_by_cmd
-		.values()
-		.any(|(_, _, exit_code)| *exit_code == Some(0))
 }
 
-fn has_active_work_storage(layers: &[LayerStorageRecord], pods: &[PodStorageRecord<'_>]) -> bool {
-	let mut latest_layer_by_space: BTreeMap<Uuid, LayerStorageRecord> = BTreeMap::new();
-	for &layer in layers {
-		if latest_layer_by_space
-			.get(&layer.scratch_space_id)
-			.is_none_or(|prev| layer.task_generation > prev.task_generation)
-		{
-			latest_layer_by_space.insert(layer.scratch_space_id, layer);
+/// Mirror `judge::packet::select_newest_candidate`: select the single newest
+/// execution across all eligible participants (rejecting equal-timestamp ties
+/// across distinct Runs as ambiguous).
+fn select_newest_command_winner<'a>(candidates: &[CommandWinner<'a>]) -> Option<CommandWinner<'a>> {
+	if candidates.len() == 1 {
+		return Some(candidates[0]);
+	}
+	let mut max_ts: Option<DateTime<Utc>> = None;
+	let mut max_count = 0usize;
+	let mut best = None;
+	for &candidate in candidates {
+		match max_ts {
+			None => {
+				max_ts = Some(candidate.created_at);
+				max_count = 1;
+				best = Some(candidate);
+			}
+			Some(cur) if candidate.created_at > cur => {
+				max_ts = Some(candidate.created_at);
+				max_count = 1;
+				best = Some(candidate);
+			}
+			Some(cur) if candidate.created_at == cur => {
+				max_count += 1;
+			}
+			Some(_) => {}
 		}
 	}
-	if latest_layer_by_space.values().any(|layer| !layer.withdrawn) {
-		return true;
-	}
-	pods.iter().any(|pod| {
-		matches!(pod.state, "running" | "provisioning")
-			&& !latest_layer_by_space
-				.get(&pod.scratch_space_id)
-				.is_some_and(|layer| layer.withdrawn)
-	})
+	(max_count == 1).then_some(best).flatten()
 }
 
-async fn finished_seat_supplied_unscoped_evidence(
+#[derive(Clone, Copy)]
+struct VerifiedFileHolder<'a> {
+	participant: &'a str,
+	digest: &'a str,
+	is_terminal: bool,
+	read_back: bool,
+}
+
+/// Mirror `judge::evidence::submitted_file` + read-back provenance: select
+/// finished seats to reassign ONLY when all verified holders agree on the
+/// submitted file digest and no already-carried seat holds the verified file.
+fn select_verified_file_producers<'a>(
+	holders: &[VerifiedFileHolder<'a>],
+	is_read_back: bool,
+	carried: &BTreeSet<&str>,
+) -> Vec<&'a str> {
+	let Some(first) = holders.first() else {
+		return Vec::new();
+	};
+	if holders.iter().any(|h| h.digest != first.digest) {
+		return Vec::new();
+	}
+	let read_back_holders: Vec<VerifiedFileHolder<'a>> = if is_read_back {
+		holders.iter().copied().filter(|h| h.read_back).collect()
+	} else {
+		Vec::new()
+	};
+	let effective = if is_read_back && !read_back_holders.is_empty() {
+		read_back_holders.as_slice()
+	} else {
+		holders
+	};
+	if effective.iter().any(|h| carried.contains(h.participant)) {
+		return Vec::new();
+	}
+	effective
+		.iter()
+		.filter(|h| h.is_terminal)
+		.map(|h| h.participant)
+		.collect()
+}
+
+/// Load every participant Run in `exec.participants` that passes the exact same
+/// provenance, locality, visibility, and revocation checks as
+/// `judge::evidence::assemble` (ADR 0211).
+async fn eligible_item_runs(
 	access: &mut Access,
-	source: &ItemSource,
+	f: &Federation,
+	exec: &ItemExecution,
+) -> Result<BTreeMap<String, (Run, bool)>> {
+	let Some(pin) = exec.pinned() else {
+		return Ok(BTreeMap::new());
+	};
+	let mut eligible = BTreeMap::new();
+	for (name, participant) in &exec.participants {
+		let Some(source) = participant.source() else {
+			continue;
+		};
+		let task = match goals::task(&mut **access.tx, source.task, false).await {
+			Ok(task) => task,
+			Err(Error::NotFound(_)) => continue,
+			Err(err) => return Err(err),
+		};
+		if task.parent_id != Some(pin.item_task_id)
+			|| name != &participant.name
+			|| (exec.participant_outputs.contains_key(name)
+				&& exec.output_sources.get(name) != Some(&source))
+		{
+			continue;
+		}
+		let run = match RunInput::read_run(&mut **access.tx, source.run).await {
+			Ok(run) => run,
+			Err(Error::NotFound(_)) => continue,
+			Err(err) => return Err(err),
+		};
+		if run.task_id != source.task
+			|| run.id != source.run
+			|| !run.is_local(f.store.deployment.as_str())
+			|| !access.run_visible(run.metadata()).await?
+			|| super::judge::run_revoked(&mut **access.tx, &access.identity.tenant, run.id).await?
+		{
+			continue;
+		}
+		eligible.insert(name.clone(), (run, participant.status.is_terminal()));
+	}
+	Ok(eligible)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn unscoped_evidence_producers(
+	access: &mut Access,
+	f: &Federation,
+	exec: &ItemExecution,
+	output_dir: &str,
+	seats: &BTreeMap<String, CarriedSeat>,
 	unscoped_commands: &BTreeSet<&str>,
-	has_unscoped_file: bool,
-) -> Result<bool> {
-	let tenant = access.identity.tenant.as_str();
+	unscoped_files: &[(&str, bool)],
+	recovery_files: &super::judge::storage::FetchedFiles,
+) -> Result<BTreeSet<String>> {
+	let eligible = eligible_item_runs(access, f, exec).await?;
+	if eligible.is_empty() {
+		return Ok(BTreeSet::new());
+	}
+	let mut producers = BTreeSet::new();
+	let tenant = access.identity.tenant.clone();
 	let db_err = reinhardt::core::exception::Error::from;
 
 	if !unscoped_commands.is_empty() {
-		let ops = CoreOperations::objects()
-			.filter(CoreOperations::field_tenant().eq(tenant.to_owned()))
-			.filter(CoreOperations::field_run_id().eq(source.run))
-			.filter(
-				CoreOperations::field_kind()
-					.eq(aidash_application::capabilities::pod::SHELL.to_owned()),
+		let mut by_participant: BTreeMap<String, BTreeMap<String, (DateTime<Utc>, Option<i64>)>> =
+			BTreeMap::new();
+		for (name, (run, _)) in &eligible {
+			if !crate::apps::execution::capabilities::services::sessions::run_area_readable(
+				access, run.id,
 			)
-			.all_with_executor(&mut **access.tx)
-			.await
-			.map_err(db_err)?;
-		let matched = has_passing_unscoped_command(
-			ops.iter().filter_map(|op| {
-				Some(ShellOpRecord {
-					command: op.input.0["command"].as_str()?,
-					exit_code: op.result.0["exit_code"].as_i64(),
-					created_at: op.created_at,
-					id: op.id,
+			.await?
+			{
+				continue;
+			}
+			let ops = CoreOperations::objects()
+				.filter(CoreOperations::field_tenant().eq(tenant.clone()))
+				.filter(CoreOperations::field_run_id().eq(run.id))
+				.filter(
+					CoreOperations::field_kind()
+						.eq(aidash_application::capabilities::pod::SHELL.to_owned()),
+				)
+				.all_with_executor(&mut **access.tx)
+				.await
+				.map_err(db_err)?;
+			let latest = latest_shell_ops_by_command(
+				ops.iter().filter_map(|op| {
+					Some(ShellOpRecord {
+						command: op.input.0["command"].as_str()?,
+						exit_code: op.result.0["exit_code"].as_i64(),
+						created_at: op.created_at,
+						id: op.id,
+					})
+				}),
+				unscoped_commands,
+			);
+			if !latest.is_empty() {
+				by_participant.insert(
+					name.clone(),
+					latest
+						.into_iter()
+						.map(|(cmd, (at, _, code))| (cmd.to_owned(), (at, code)))
+						.collect(),
+				);
+			}
+		}
+		for &expected in unscoped_commands {
+			let candidates: Vec<CommandWinner<'_>> = by_participant
+				.iter()
+				.filter_map(|(name, cmds)| {
+					let &(created_at, exit_code) = cmds.get(expected)?;
+					Some(CommandWinner {
+						participant: name.as_str(),
+						exit_code,
+						created_at,
+					})
 				})
-			}),
-			unscoped_commands,
-		);
-		if matched {
-			return Ok(true);
+				.collect();
+			if let Some(winner) = select_newest_command_winner(&candidates)
+				&& winner.exit_code == Some(0)
+				&& eligible
+					.get(winner.participant)
+					.is_some_and(|&(_, is_terminal)| is_terminal)
+				&& !seats.contains_key(winner.participant)
+			{
+				producers.insert(winner.participant.to_owned());
+			}
 		}
 	}
 
-	if has_unscoped_file {
-		let layers: Vec<LayerStorageRecord> = TaskLayer::objects()
-			.filter(TaskLayer::field_tenant().eq(tenant.to_owned()))
-			.filter(TaskLayer::field_task_id().eq(source.task))
-			.all_with_executor(&mut **access.tx)
-			.await
-			.map_err(db_err)?
-			.into_iter()
-			.map(|layer| LayerStorageRecord {
-				scratch_space_id: layer.scratch_space_id,
-				task_generation: layer.task_generation,
-				withdrawn: layer.discarded || layer.discarded_at.is_some() || layer.thread_deleted,
-			})
-			.collect();
-		let pods = TaskPod::objects()
-			.filter(TaskPod::field_tenant().eq(tenant.to_owned()))
-			.filter(TaskPod::field_task_id().eq(Some(source.task)))
-			.all_with_executor(&mut **access.tx)
-			.await
-			.map_err(db_err)?;
-		let pod_records: Vec<PodStorageRecord<'_>> = pods
-			.iter()
-			.map(|pod| PodStorageRecord {
-				scratch_space_id: pod.scratch_space_id,
-				state: pod.state.as_str(),
-			})
-			.collect();
-		if has_active_work_storage(&layers, &pod_records) {
-			return Ok(true);
+	if !unscoped_files.is_empty() {
+		let carried_names: BTreeSet<&str> = seats.keys().map(String::as_str).collect();
+		for &(path, is_read_back) in unscoped_files {
+			let abs = super::judge::evidence::absolute_path_in(output_dir, path);
+			let mut verified: Vec<(String, String, bool, bool)> = Vec::new();
+			for (name, (run, is_terminal)) in &eligible {
+				match super::judge::storage::check(f, access, run, &abs, false, recovery_files)
+					.await?
+				{
+					super::judge::storage::Check::Verified(record) => {
+						let Some(digest) = record["digest"].as_str().map(str::to_owned) else {
+							continue;
+						};
+						let read_back = if is_read_back {
+							match super::judge::storage::check(
+								f,
+								access,
+								run,
+								&abs,
+								true,
+								recovery_files,
+							)
+							.await?
+							{
+								super::judge::storage::Check::Verified(_) => true,
+								super::judge::storage::Check::Stale => {
+									return Err(Error::Conflict(
+										super::judge::evidence::STALE_MANIFEST.into(),
+									));
+								}
+								super::judge::storage::Check::Missing
+								| super::judge::storage::Check::Unread
+								| super::judge::storage::Check::Unavailable => false,
+							}
+						} else {
+							false
+						};
+						verified.push((name.clone(), digest, *is_terminal, read_back));
+					}
+					super::judge::storage::Check::Stale => {
+						return Err(Error::Conflict(
+							super::judge::evidence::STALE_MANIFEST.into(),
+						));
+					}
+					super::judge::storage::Check::Missing
+					| super::judge::storage::Check::Unread
+					| super::judge::storage::Check::Unavailable => {}
+				}
+			}
+			let holders: Vec<VerifiedFileHolder<'_>> = verified
+				.iter()
+				.map(
+					|(name, digest, is_terminal, read_back)| VerifiedFileHolder {
+						participant: name.as_str(),
+						digest: digest.as_str(),
+						is_terminal: *is_terminal,
+						read_back: *read_back,
+					},
+				)
+				.collect();
+			for producer in select_verified_file_producers(&holders, is_read_back, &carried_names) {
+				producers.insert(producer.to_owned());
+			}
 		}
 	}
 
-	Ok(false)
+	Ok(producers)
 }
 
 /// Lock every live Run of the old attempt and refuse unless each has stopped
@@ -1275,14 +1565,14 @@ mod tests {
 	}
 
 	#[test]
-	fn unscoped_command_producer_matches_only_passing_latest_execution() {
+	fn unscoped_command_selection_matches_judge_newest_across_participants() {
 		let t0 = Utc::now();
 		let t1 = t0 + chrono::Duration::seconds(5);
 		let required = BTreeSet::from(["cargo test"]);
 		let id_a = Uuid::from_u128(1);
 		let id_b = Uuid::from_u128(2);
 
-		assert!(has_passing_unscoped_command(
+		let latest = latest_shell_ops_by_command(
 			[
 				ShellOpRecord {
 					command: "cargo test",
@@ -1298,86 +1588,149 @@ mod tests {
 				},
 			],
 			&required,
-		));
-		assert!(!has_passing_unscoped_command(
-			[
-				ShellOpRecord {
-					command: "cargo test",
-					exit_code: Some(0),
-					created_at: t0,
-					id: id_a,
-				},
-				ShellOpRecord {
-					command: "cargo test",
-					exit_code: Some(1),
-					created_at: t1,
-					id: id_b,
-				},
-			],
-			&required,
-		));
-		assert!(!has_passing_unscoped_command(
-			[ShellOpRecord {
-				command: "echo other",
+		);
+		assert_eq!(latest["cargo test"], (t1, id_b, Some(0)));
+
+		// A stale pass in reader_a followed by a newer failure in reader_b is
+		// NOT verified passing evidence: judge selects reader_b's failure.
+		let stale_pass_overridden = select_newest_command_winner(&[
+			CommandWinner {
+				participant: "reader_a",
 				exit_code: Some(0),
 				created_at: t0,
-				id: id_a,
-			}],
-			&required,
-		));
+			},
+			CommandWinner {
+				participant: "reader_b",
+				exit_code: Some(1),
+				created_at: t1,
+			},
+		])
+		.unwrap();
+		assert_eq!(stale_pass_overridden.participant, "reader_b");
+		assert_eq!(stale_pass_overridden.exit_code, Some(1));
+
+		// A newer pass in reader_a overrides an earlier failure in reader_b.
+		let newer_pass = select_newest_command_winner(&[
+			CommandWinner {
+				participant: "reader_b",
+				exit_code: Some(1),
+				created_at: t0,
+			},
+			CommandWinner {
+				participant: "reader_a",
+				exit_code: Some(0),
+				created_at: t1,
+			},
+		])
+		.unwrap();
+		assert_eq!(newer_pass.participant, "reader_a");
+		assert_eq!(newer_pass.exit_code, Some(0));
+
+		// Equal timestamps across distinct participants are ambiguous.
+		assert_eq!(
+			select_newest_command_winner(&[
+				CommandWinner {
+					participant: "reader_a",
+					exit_code: Some(0),
+					created_at: t1,
+				},
+				CommandWinner {
+					participant: "reader_b",
+					exit_code: Some(0),
+					created_at: t1,
+				},
+			]),
+			None
+		);
 	}
 
 	#[test]
-	fn unscoped_file_producer_requires_active_work_storage() {
-		let space = Uuid::from_u128(0x5a);
-		assert!(!has_active_work_storage(&[], &[]));
-		assert!(has_active_work_storage(
-			&[LayerStorageRecord {
-				scratch_space_id: space,
-				task_generation: 1,
-				withdrawn: false,
-			}],
-			&[],
-		));
-		assert!(!has_active_work_storage(
-			&[LayerStorageRecord {
-				scratch_space_id: space,
-				task_generation: 1,
-				withdrawn: true,
-			}],
-			&[PodStorageRecord {
-				scratch_space_id: space,
-				state: "running",
-			}],
-		));
-		assert!(has_active_work_storage(
-			&[
-				LayerStorageRecord {
-					scratch_space_id: space,
-					task_generation: 1,
-					withdrawn: true,
-				},
-				LayerStorageRecord {
-					scratch_space_id: space,
-					task_generation: 2,
-					withdrawn: false,
-				},
-			],
-			&[],
-		));
-		assert!(has_active_work_storage(
-			&[],
-			&[PodStorageRecord {
-				scratch_space_id: space,
-				state: "running",
-			}],
-		));
-		assert!(!has_active_work_storage(
-			&[],
-			&[PodStorageRecord {
-				scratch_space_id: space,
-				state: "stopped",
-			}],
-		));
+	fn unscoped_file_and_readback_selection_matches_judge_provenance() {
+		let carried = BTreeSet::from(["reviewer"]);
+		assert!(select_verified_file_producers(&[], false, &carried).is_empty());
+
+		// Single finished producer with verified file digest.
+		assert_eq!(
+			select_verified_file_producers(
+				&[VerifiedFileHolder {
+					participant: "reader_a",
+					digest: "sha256:aaa",
+					is_terminal: true,
+					read_back: false,
+				}],
+				false,
+				&carried,
+			),
+			vec!["reader_a"]
+		);
+
+		// Digest conflict across participants is not verified passing evidence.
+		assert!(
+			select_verified_file_producers(
+				&[
+					VerifiedFileHolder {
+						participant: "reader_a",
+						digest: "sha256:aaa",
+						is_terminal: true,
+						read_back: true,
+					},
+					VerifiedFileHolder {
+						participant: "reader_b",
+						digest: "sha256:bbb",
+						is_terminal: true,
+						read_back: true,
+					},
+				],
+				true,
+				&carried,
+			)
+			.is_empty()
+		);
+
+		// ReadBack prefers the holder that actually performed a verified read-back.
+		assert_eq!(
+			select_verified_file_producers(
+				&[
+					VerifiedFileHolder {
+						participant: "reader_a",
+						digest: "sha256:aaa",
+						is_terminal: true,
+						read_back: true,
+					},
+					VerifiedFileHolder {
+						participant: "reader_b",
+						digest: "sha256:aaa",
+						is_terminal: true,
+						read_back: false,
+					},
+				],
+				true,
+				&carried,
+			),
+			vec!["reader_a"]
+		);
+
+		// If an already-carried seat holds the verified file, do not restart finished seats.
+		assert!(
+			select_verified_file_producers(
+				&[
+					VerifiedFileHolder {
+						participant: "reader_a",
+						digest: "sha256:aaa",
+						is_terminal: true,
+						read_back: true,
+					},
+					VerifiedFileHolder {
+						participant: "reviewer",
+						digest: "sha256:aaa",
+						is_terminal: false,
+						read_back: true,
+					},
+				],
+				true,
+				&carried,
+			)
+			.is_empty()
+		);
 	}
 }

@@ -498,6 +498,7 @@ pub(crate) async fn resume(
 	run: &Run,
 	state: &Saved,
 	queue: &str,
+	recovery_files: &super::judge::storage::FetchedFiles,
 	key: &str,
 ) -> Result<Option<Value>> {
 	let q = &state.state.queues[queue];
@@ -561,6 +562,7 @@ pub(crate) async fn resume(
 			migration: "Recover original page image capability",
 			key,
 		},
+		recovery_files,
 	)
 	.await?;
 	Ok(Some(

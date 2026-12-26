@@ -6453,14 +6453,13 @@ async fn image_recovery_reassigns_seat_with_participant_scoped_non_image_evidenc
 	);
 }
 
-#[derive(Clone, Copy)]
-enum UnscopedProducerFixture {
-	Command,
-	FileLayer,
-	None,
-}
-
-async fn insert_passing_shell_operation(s: &Scenario, run_id: Uuid, command: &str) {
+async fn insert_shell_operation(
+	s: &Scenario,
+	run_id: Uuid,
+	command: &str,
+	exit_code: i64,
+	created_at: chrono::DateTime<Utc>,
+) {
 	let op_id = Uuid::new_v4();
 	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
 	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
@@ -6468,8 +6467,8 @@ async fn insert_passing_shell_operation(s: &Scenario, run_id: Uuid, command: &st
 		.await
 		.unwrap();
 	sqlx::query(
-		"INSERT INTO core_operations (id, area_id, run_id, credential_id, tenant, principal, request_key, digest, kind, state, epoch, generation, revision, policy_revision, subjects, input, result) \
-		 VALUES ($1, $2, $3, $4, 'acme', 'agent', $5, 'fixture', 'shell', 'completed', 1, 1, 1, 1, '[]'::jsonb, $6, $7)",
+		"INSERT INTO core_operations (id, area_id, run_id, credential_id, tenant, principal, request_key, digest, kind, state, epoch, generation, revision, policy_revision, subjects, input, result, created_at, updated_at) \
+		 VALUES ($1, $2, $3, $4, 'acme', 'agent', $5, 'fixture', 'shell', 'completed', 1, 1, 1, 1, '[]'::jsonb, $6, $7, $8, $8)",
 	)
 	.bind(op_id)
 	.bind(Uuid::new_v4())
@@ -6477,97 +6476,106 @@ async fn insert_passing_shell_operation(s: &Scenario, run_id: Uuid, command: &st
 	.bind(Uuid::new_v4())
 	.bind(op_id.to_string())
 	.bind(json!({"command": command}))
-	.bind(json!({"exit_code": 0}))
+	.bind(json!({"exit_code": exit_code}))
+	.bind(created_at)
 	.execute(&mut *tx)
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
 }
 
-async fn insert_released_task_layer(s: &Scenario, task_id: Uuid) {
-	let task = s.runtime.store.task(&TEST_FIXTURE, task_id).await.unwrap();
-	let space = s
-		.runtime
-		.store
-		.thread(&TEST_FIXTURE, task.thread_id)
-		.await
-		.unwrap()
-		.scratch_space_id;
-	let base_id = Uuid::new_v4();
-	let layer_id = Uuid::new_v4();
-	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	sqlx::query(
-		"INSERT INTO execution_space_base_versions (id, tenant, scratch_space_id, digest, manifest_bytes, is_current, created_at) \
-		 VALUES ($1, 'acme', $2, $3, 0, false, now())",
-	)
-	.bind(base_id)
-	.bind(space)
-	.bind(format!("sha256:{}", "ab".repeat(32)))
-	.execute(&mut *tx)
-	.await
-	.unwrap();
-	sqlx::query(
-		"INSERT INTO execution_task_layers (id, tenant, scratch_space_id, task_id, task_generation, base_version_id, storage_bytes, last_active_at, state, outcome, has_volume) \
-		 VALUES ($1, 'acme', $2, $3, 1, $4, 1024, now(), 'released', 'empty', false)",
-	)
-	.bind(layer_id)
-	.bind(space)
-	.bind(task_id)
-	.bind(base_id)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
-}
-
-#[rstest::rstest]
-#[case::unscoped_command(UnscopedProducerFixture::Command, true)]
-#[case::unscoped_file_with_layer(UnscopedProducerFixture::FileLayer, true)]
-#[case::unscoped_without_finished_producer(UnscopedProducerFixture::None, false)]
-#[tokio::test]
-async fn image_recovery_reassigns_finished_producer_of_unscoped_non_image_evidence(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-	#[case] producer: UnscopedProducerFixture,
-	#[case] expect_reader_reassigned: bool,
-) {
+fn three_seat_recovery_topology(extra_reqs: Vec<Value>) -> Value {
 	let source = json!({"kind":"reference","path":"books/book.pdf"});
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the reviewed page to collector"});
-	let extra_reqs = match producer {
-		UnscopedProducerFixture::Command => {
-			vec![json!({"kind":"command","command":"cargo test --quiet"})]
-		}
-		UnscopedProducerFixture::FileLayer => {
-			vec![json!({"kind":"file","path":"notes/summary.txt"})]
-		}
-		UnscopedProducerFixture::None => vec![
-			json!({"kind":"command","command":"cargo test --quiet"}),
-			json!({"kind":"file","path":"notes/summary.txt"}),
-		],
-	};
 	let mut reqs = vec![
-		json!({"kind":"page_image","source":source,"page":1,"participant":"reader"}),
+		json!({"kind":"page_image","source":source,"page":1,"participant":"reader_a"}),
+		json!({"kind":"page_image","source":source,"page":1,"participant":"reader_b"}),
 		json!({"kind":"page_image","source":source,"page":1,"participant":"reviewer"}),
 	];
 	reqs.extend(extra_reqs);
-	team["load_balancing"][0]["evidence_requirements"] = json!(reqs);
+	json!({
+		"participants": [
+			{"id": "feeder", "agent": "research@1.0.0", "why": "Submits waves of pages"},
+			{"id": "reader_a", "agent": "page-reader@1.0.0", "model": "page-model@1.0.0", "why": "Reads page 1 and produces evidence"},
+			{"id": "reader_b", "agent": "page-reader@1.0.0", "model": "page-model@1.0.0", "why": "Reads page 1 independently"},
+			{"id": "reviewer", "agent": "page-reader@1.0.0", "model": "page-model@1.0.0", "why": "Reviews page 1 and passes to collector"},
+			{"id": "collector", "agent": "research@1.0.0", "why": "Collects reviewed pages for Conductor"}
+		],
+		"threads": [
+			{"id": "feed", "participants": ["feeder", "reader_a", "reader_b"], "writers": ["feeder", "reader_a", "reader_b"], "ask": [], "pass": [["feeder", "reader_a"], ["feeder", "reader_b"]], "why": "Feeder hands waves to both readers"},
+			{"id": "review", "participants": ["reader_a", "reader_b", "reviewer"], "writers": ["reader_a", "reader_b", "reviewer"], "ask": [], "pass": [["reader_a", "reviewer"], ["reader_b", "reviewer"]], "why": "Readers hand off to reviewer"},
+			{"id": "collect", "participants": ["reviewer", "collector"], "writers": ["reviewer", "collector"], "ask": [], "pass": [["reviewer", "collector"]], "why": "Reviewer passes reviewed page to collector"}
+		],
+		"load_balancing": [{
+			"queue": PAGES_QUEUE,
+			"members": ["reader_a", "reader_b", "reviewer"],
+			"completion_criteria": "Inspect page 1, satisfy evidence requirements, and pass to collector.",
+			"evidence_requirements": reqs,
+			"why": "Isolate page reading and review across three seats"
+		}],
+		"entry_points": ["feeder"],
+		"exit_points": ["collector"],
+		"why_entry_exit": "Feeder submits waves and Collector returns reviewed pages"
+	})
+}
 
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+async fn seed_saved_layer(s: &Scenario, task_id: Uuid, files: BTreeMap<String, Vec<u8>>) {
+	aidash_server::database::provider_io::run_owner(
+		aidash_server::database::provider_io::run_root(async |outside| {
+			testing::seed_saved_task_layer(outside, &s.runtime.store, "acme", task_id, files).await
+		}),
+	)
+	.await
+	.unwrap();
+}
+
+async fn seed_read_back(s: &Scenario, run_id: Uuid, rel_path: &str, content: &str) {
+	let ctx = aidash_server::database::provider_io::run_owner(
+		aidash_server::database::provider_io::run_root(async |outside| {
+			testing::seed_read_back_event(
+				outside,
+				&s.runtime.store,
+				"acme",
+				run_id,
+				rel_path,
+				content,
+			)
+			.await
+		}),
+	)
+	.await
+	.unwrap();
+	update_run_context(s, run_id, &ctx).await;
+}
+
+async fn seat_task_count(s: &Scenario, item: &str, seat: &str) -> usize {
+	item_seat_runs(s, item, seat)
+		.await
+		.into_iter()
+		.map(|r| r.task_id)
+		.collect::<BTreeSet<_>>()
+		.len()
+}
+
+#[rstest::rstest]
+#[case::unscoped_file(false)]
+#[case::unscoped_readback(true)]
+#[tokio::test]
+async fn image_recovery_reassigns_only_verified_unscoped_file_or_readback_producer_and_reaches_judgment(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+	#[case] is_read_back: bool,
+) {
+	let extra = if is_read_back {
+		vec![json!({"kind":"read_back","path":"notes/summary.txt"})]
+	} else {
+		vec![json!({"kind":"file","path":"notes/summary.txt"})]
+	};
+	let team = three_seat_recovery_topology(extra);
+	let mut script = Script::team(&["feeder", "reader_a", "reader_b", "reviewer", "collector"]);
+	script.queue_members = ["reader_a", "reader_b", "reviewer"]
+		.map(String::from)
+		.into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
 	script.member(
@@ -6576,47 +6584,97 @@ async fn image_recovery_reassigns_finished_producer_of_unscoped_non_image_eviden
 			call(
 				"queue_enqueue",
 				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Inspect page 1 and satisfy unscoped checks."}
+					{"item_id":"book","instruction":"Inspect page 1 and save notes/summary.txt."}
 				]}),
 			),
 			say("Queued book."),
 		],
 	);
 	script.seat(
-		"reader",
+		"reader_a",
 		"book",
 		[
-			call("pass", json!({"content":"Reader inspected page 1."})),
-			say("Reader attempt 1 done."),
-			say("Reader successor regenerated unscoped evidence."),
+			call(
+				"pass",
+				json!({"content":"Reader A inspected page 1 and wrote summary.txt."}),
+			),
+			say("Reader A attempt 1 done."),
+			say("Reader A successor regenerated summary.txt."),
 		],
 	);
-	script.seat("reviewer", "book", [say("Reviewer attempt 2 ready.")]);
+	script.seat(
+		"reader_b",
+		"book",
+		[
+			call("pass", json!({"content":"Reader B inspected page 1."})),
+			say("Reader B attempt 1 done."),
+		],
+	);
+	script.seat(
+		"reviewer",
+		"book",
+		[
+			call(
+				"pass",
+				json!({"content":"Reviewer verified page 1 and passed to collector."}),
+			),
+			say("Reviewer attempt 2 done."),
+		],
+	);
 	let (s, _shared) = open(&fixture, script).await;
 	super::topology::register_image_reader(&s).await;
-	drive(&s, "reader starts", || async {
-		item_seat_runs(&s, "book", "reader").await.len() == 1
+
+	drive(&s, "both readers start", || async {
+		item_seat_runs(&s, "book", "reader_a").await.len() == 1
+			&& item_seat_runs(&s, "book", "reader_b").await.len() == 1
 	})
 	.await;
-	let reader_run = item_seat_runs(&s, "book", "reader").await.pop().unwrap();
-	show_reference_pages(&s, reader_run.id, &[1], "v1").await;
-	match producer {
-		UnscopedProducerFixture::Command => {
-			insert_passing_shell_operation(&s, reader_run.id, "cargo test --quiet").await;
-		}
-		UnscopedProducerFixture::FileLayer => {
-			insert_released_task_layer(&s, reader_run.task_id).await;
-		}
-		UnscopedProducerFixture::None => {}
+	let reader_a_run = item_seat_runs(&s, "book", "reader_a").await.pop().unwrap();
+	let reader_b_run = item_seat_runs(&s, "book", "reader_b").await.pop().unwrap();
+	show_reference_pages(&s, reader_a_run.id, &[1], "v1").await;
+	show_reference_pages(&s, reader_b_run.id, &[1], "v1").await;
+
+	let card = s.card().await;
+	let output_dir = item_record(&card, PAGES_QUEUE, "book")["output_dir"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	let prefix = output_dir.trim_start_matches("/work/");
+	let required_rel = format!("{prefix}notes/summary.txt");
+	let unrelated_rel = format!("{prefix}notes/unrelated.txt");
+	let summary_body = "verified summary\n";
+
+	// reader_a genuinely saves the required file (and records read-back when required);
+	// reader_b retains only unrelated/empty storage.
+	seed_saved_layer(
+		&s,
+		reader_a_run.task_id,
+		BTreeMap::from([(required_rel.clone(), summary_body.as_bytes().to_vec())]),
+	)
+	.await;
+	if is_read_back {
+		seed_read_back(&s, reader_a_run.id, &required_rel, summary_body).await;
 	}
-	drive(&s, "reader passes and reviewer spawns", || async {
+	seed_saved_layer(
+		&s,
+		reader_b_run.task_id,
+		if is_read_back {
+			BTreeMap::new()
+		} else {
+			BTreeMap::from([(unrelated_rel, b"unrelated\n".to_vec())])
+		},
+	)
+	.await;
+
+	drive(&s, "reviewer spawns", || async {
 		item_seat_runs(&s, "book", "reviewer").await.len() == 1
 	})
 	.await;
 	let reviewer_run = item_seat_runs(&s, "book", "reviewer").await.pop().unwrap();
 	pause_run_on_media_route(&s, reviewer_run.id).await;
-	drive(&s, "reader completes attempt 1", || async {
-		run(&s, reader_run.id).await.phase().is_terminal()
+	drive(&s, "both readers complete attempt 1", || async {
+		run(&s, reader_a_run.id).await.phase().is_terminal()
+			&& run(&s, reader_b_run.id).await.phase().is_terminal()
 	})
 	.await;
 	until_holding(&s).await;
@@ -6628,7 +6686,7 @@ async fn image_recovery_reassigns_finished_producer_of_unscoped_non_image_eviden
 	}
 	register_page_model_version(&s, "2.0.0").await;
 	let mut repaired = team.clone();
-	repaired["participants"][2]["model"] = json!("page-model@2.0.0");
+	repaired["participants"][3]["model"] = json!("page-model@2.0.0");
 	let (authority, root) = authority(&s).await;
 	authority
 		.team_call(
@@ -6636,7 +6694,7 @@ async fn image_recovery_reassigns_finished_producer_of_unscoped_non_image_eviden
 			&root,
 			"topology_apply",
 			json!({"revision":1,"document":repaired.to_string()}),
-			"repair-reviewer-with-unscoped-req",
+			"repair-reviewer-verified-file-producer",
 		)
 		.await
 		.unwrap();
@@ -6647,7 +6705,198 @@ async fn image_recovery_reassigns_finished_producer_of_unscoped_non_image_eviden
 			&root,
 			"queue_resume",
 			json!({"queue":PAGES_QUEUE}),
-			"resume-with-unscoped-req",
+			"resume-verified-file-producer",
+		)
+		.await
+		.unwrap();
+	assert_eq!(resumed["status"], "resumed", "{resumed}");
+
+	drive(
+		&s,
+		"successor reviewer and verified producer reader_a spawn",
+		|| async {
+			item_seat_runs(&s, "book", "reviewer")
+				.await
+				.iter()
+				.any(|r| r.id != reviewer_run.id)
+				&& item_seat_runs(&s, "book", "reader_a")
+					.await
+					.iter()
+					.any(|r| r.id != reader_a_run.id)
+		},
+	)
+	.await;
+	assert_eq!(
+		item_seat_runs(&s, "book", "reader_b").await.len(),
+		1,
+		"unrelated reader_b with empty/unrelated storage must not spawn a new Run"
+	);
+	assert_eq!(
+		seat_task_count(&s, "book", "reader_b").await,
+		1,
+		"unrelated reader_b with empty/unrelated storage must not spawn a new Task"
+	);
+	let succ_reader_a = item_seat_runs(&s, "book", "reader_a")
+		.await
+		.into_iter()
+		.find(|r| r.id != reader_a_run.id)
+		.unwrap();
+	assert!(
+		succ_reader_a.context.independent_pages.is_empty()
+			&& succ_reader_a.context.accepted_page_images.is_empty(),
+		"reassigned reader_a must not re-read page 1"
+	);
+	let succ_reviewer = item_seat_runs(&s, "book", "reviewer")
+		.await
+		.into_iter()
+		.find(|r| r.id != reviewer_run.id)
+		.unwrap();
+	show_reference_pages(&s, succ_reviewer.id, &[1], "v1").await;
+	seed_saved_layer(
+		&s,
+		succ_reader_a.task_id,
+		BTreeMap::from([(required_rel.clone(), summary_body.as_bytes().to_vec())]),
+	)
+	.await;
+	if is_read_back {
+		seed_read_back(&s, succ_reader_a.id, &required_rel, summary_body).await;
+	}
+
+	drive(&s, "book reaches judgment and completes", || async {
+		let card = s.card().await;
+		item_record(&card, PAGES_QUEUE, "book")["status"] == "completed"
+	})
+	.await;
+	assert_eq!(item_seat_runs(&s, "book", "reader_b").await.len(), 1);
+	assert_eq!(seat_task_count(&s, "book", "reader_b").await, 1);
+	let card = s.card().await;
+	let q = queue_summary(&card, PAGES_QUEUE);
+	assert_eq!(q["circuit_broken"], false, "{q}");
+	assert_eq!(q["failed"], 0, "{q}");
+}
+
+#[rstest::rstest]
+#[case::newest_pass_reassigns_producer(true)]
+#[case::stale_pass_overridden_by_newer_failure(false)]
+#[tokio::test]
+async fn image_recovery_uses_judge_command_selection_for_unscoped_command_and_reaches_judgment(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+	#[case] reader_a_is_newest_pass: bool,
+) {
+	let team = three_seat_recovery_topology(vec![
+		json!({"kind":"command","command":"cargo test --quiet"}),
+	]);
+	let mut script = Script::team(&["feeder", "reader_a", "reader_b", "reviewer", "collector"]);
+	script.queue_members = ["reader_a", "reader_b", "reviewer"]
+		.map(String::from)
+		.into();
+	script.conductor = opening(&team);
+	script.brain = Some(holding());
+	script.member(
+		"feeder",
+		[
+			call(
+				"queue_enqueue",
+				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
+					{"item_id":"book","instruction":"Inspect page 1 and run cargo test --quiet."}
+				]}),
+			),
+			say("Queued book."),
+		],
+	);
+	script.seat(
+		"reader_a",
+		"book",
+		[
+			call("pass", json!({"content":"Reader A inspected page 1."})),
+			say("Reader A attempt 1 done."),
+			say("Reader A successor re-ran command."),
+		],
+	);
+	script.seat(
+		"reader_b",
+		"book",
+		[
+			call("pass", json!({"content":"Reader B inspected page 1."})),
+			say("Reader B attempt 1 done."),
+		],
+	);
+	script.seat(
+		"reviewer",
+		"book",
+		[
+			call(
+				"pass",
+				json!({"content":"Reviewer verified page 1 and passed to collector."}),
+			),
+			say("Reviewer attempt 2 done."),
+		],
+	);
+	let (s, _shared) = open(&fixture, script).await;
+	super::topology::register_image_reader(&s).await;
+
+	drive(&s, "both readers start", || async {
+		item_seat_runs(&s, "book", "reader_a").await.len() == 1
+			&& item_seat_runs(&s, "book", "reader_b").await.len() == 1
+	})
+	.await;
+	let reader_a_run = item_seat_runs(&s, "book", "reader_a").await.pop().unwrap();
+	let reader_b_run = item_seat_runs(&s, "book", "reader_b").await.pop().unwrap();
+	show_reference_pages(&s, reader_a_run.id, &[1], "v1").await;
+	show_reference_pages(&s, reader_b_run.id, &[1], "v1").await;
+
+	let earlier = Utc::now() - chrono::Duration::seconds(10);
+	let later = Utc::now() - chrono::Duration::seconds(2);
+	if reader_a_is_newest_pass {
+		insert_shell_operation(&s, reader_b_run.id, "cargo test --quiet", 1, earlier).await;
+		insert_shell_operation(&s, reader_a_run.id, "cargo test --quiet", 0, later).await;
+	} else {
+		insert_shell_operation(&s, reader_a_run.id, "cargo test --quiet", 0, earlier).await;
+		insert_shell_operation(&s, reader_b_run.id, "cargo test --quiet", 1, later).await;
+	}
+
+	drive(&s, "reviewer spawns", || async {
+		item_seat_runs(&s, "book", "reviewer").await.len() == 1
+	})
+	.await;
+	let reviewer_run = item_seat_runs(&s, "book", "reviewer").await.pop().unwrap();
+	pause_run_on_media_route(&s, reviewer_run.id).await;
+	drive(&s, "both readers complete attempt 1", || async {
+		run(&s, reader_a_run.id).await.phase().is_terminal()
+			&& run(&s, reader_b_run.id).await.phase().is_terminal()
+	})
+	.await;
+	until_holding(&s).await;
+
+	for _ in 0..3 {
+		testing::work_queue_evaluation_pass(&s.runtime, Utc::now())
+			.await
+			.unwrap();
+	}
+	register_page_model_version(&s, "2.0.0").await;
+	let mut repaired = team.clone();
+	repaired["participants"][3]["model"] = json!("page-model@2.0.0");
+	let (authority, root) = authority(&s).await;
+	authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"topology_apply",
+			json!({"revision":1,"document":repaired.to_string()}),
+			"repair-reviewer-unscoped-command-selection",
+		)
+		.await
+		.unwrap();
+	expire_catalog_page_model_route(&s, "1.0.0").await;
+	let resumed = authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"queue_resume",
+			json!({"queue":PAGES_QUEUE}),
+			"resume-unscoped-command-selection",
 		)
 		.await
 		.unwrap();
@@ -6660,35 +6909,61 @@ async fn image_recovery_reassigns_finished_producer_of_unscoped_non_image_eviden
 			.any(|r| r.id != reviewer_run.id)
 	})
 	.await;
-	if expect_reader_reassigned {
-		drive(
-			&s,
-			"successor reader spawns for unscoped non-image requirement",
-			|| async {
-				item_seat_runs(&s, "book", "reader")
-					.await
-					.iter()
-					.any(|r| r.id != reader_run.id)
-			},
-		)
+	let succ_reviewer = item_seat_runs(&s, "book", "reviewer")
+		.await
+		.into_iter()
+		.find(|r| r.id != reviewer_run.id)
+		.unwrap();
+	show_reference_pages(&s, succ_reviewer.id, &[1], "v1").await;
+
+	if reader_a_is_newest_pass {
+		drive(&s, "successor reader_a spawns", || async {
+			item_seat_runs(&s, "book", "reader_a")
+				.await
+				.iter()
+				.any(|r| r.id != reader_a_run.id)
+		})
 		.await;
-		let succ_reader = item_seat_runs(&s, "book", "reader")
+		let succ_reader_a = item_seat_runs(&s, "book", "reader_a")
 			.await
 			.into_iter()
-			.find(|r| r.id != reader_run.id)
+			.find(|r| r.id != reader_a_run.id)
 			.unwrap();
 		assert!(
-			succ_reader.context.independent_pages.is_empty()
-				&& succ_reader.context.accepted_page_images.is_empty(),
-			"reassigned reader must regenerate unscoped evidence without re-reading page 1"
+			succ_reader_a.context.independent_pages.is_empty()
+				&& succ_reader_a.context.accepted_page_images.is_empty(),
+			"reassigned reader_a must not re-read page 1"
 		);
+		assert_eq!(item_seat_runs(&s, "book", "reader_b").await.len(), 1);
+		assert_eq!(seat_task_count(&s, "book", "reader_b").await, 1);
+		insert_shell_operation(&s, succ_reader_a.id, "cargo test --quiet", 0, Utc::now()).await;
 	} else {
 		assert_eq!(
-			item_seat_runs(&s, "book", "reader").await.len(),
+			item_seat_runs(&s, "book", "reader_a").await.len(),
 			1,
-			"finished reader that did not produce unscoped evidence must not respawn"
+			"reader_a with stale pass overridden by newer failure in reader_b must not respawn"
 		);
+		assert_eq!(seat_task_count(&s, "book", "reader_a").await, 1);
+		assert_eq!(item_seat_runs(&s, "book", "reader_b").await.len(), 1);
+		assert_eq!(seat_task_count(&s, "book", "reader_b").await, 1);
+		insert_shell_operation(&s, succ_reviewer.id, "cargo test --quiet", 0, Utc::now()).await;
 	}
+
+	drive(&s, "book reaches judgment and completes", || async {
+		let card = s.card().await;
+		item_record(&card, PAGES_QUEUE, "book")["status"] == "completed"
+	})
+	.await;
+	assert_eq!(item_seat_runs(&s, "book", "reader_b").await.len(), 1);
+	assert_eq!(seat_task_count(&s, "book", "reader_b").await, 1);
+	if !reader_a_is_newest_pass {
+		assert_eq!(item_seat_runs(&s, "book", "reader_a").await.len(), 1);
+		assert_eq!(seat_task_count(&s, "book", "reader_a").await, 1);
+	}
+	let card = s.card().await;
+	let q = queue_summary(&card, PAGES_QUEUE);
+	assert_eq!(q["circuit_broken"], false, "{q}");
+	assert_eq!(q["failed"], 0, "{q}");
 }
 
 #[rstest::rstest]

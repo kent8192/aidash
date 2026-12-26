@@ -3,12 +3,12 @@ pub(crate) mod command;
 #[path = "judge/correction.rs"]
 mod correction;
 #[path = "judge/evidence.rs"]
-mod evidence;
+pub(super) mod evidence;
 pub(crate) use evidence::independent_page_origins;
 #[path = "judge/packet.rs"]
 mod packet;
 #[path = "judge/storage.rs"]
-mod storage;
+pub(super) mod storage;
 pub(super) use storage::run_revoked;
 
 use super::super::{Access, Error, Federation, Result, Saved, teams};

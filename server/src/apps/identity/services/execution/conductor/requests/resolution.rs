@@ -478,6 +478,7 @@ impl Resolution {
 
 	/// Commit what the applied change resolves and report it. `change` names
 	/// the change for the requesters; `migration` names an item Migration.
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn commit(
 		self,
 		access: &mut Access,
@@ -485,6 +486,7 @@ impl Resolution {
 		run: &Run,
 		change: &str,
 		migration: &str,
+		recovery_files: &super::super::work_queues::judge::storage::FetchedFiles,
 		key: &str,
 	) -> Result<Value> {
 		// The Card's head is still held; the change itself may have moved
@@ -521,6 +523,7 @@ impl Resolution {
 					migration,
 					key,
 				},
+				recovery_files,
 			)
 			.await?;
 			migrated.push(json!({
@@ -546,12 +549,14 @@ impl Resolution {
 
 	/// Commit the resolution after `topology_apply` applied revision
 	/// `revision`, and record what it resolved in the call's receipt.
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn finish_topology_apply(
 		self,
 		access: &mut Access,
 		f: &Federation,
 		run: &Run,
 		input: &Value,
+		recovery_files: &super::super::work_queues::judge::storage::FetchedFiles,
 		key: &str,
 		mut output: Value,
 	) -> Result<Value> {
@@ -569,7 +574,7 @@ impl Resolution {
 			.map(str::to_owned)
 			.unwrap_or_else(|| format!("topology-revision-{revision}"));
 		let report = self
-			.commit(access, f, run, &change, &migration, key)
+			.commit(access, f, run, &change, &migration, recovery_files, key)
 			.await?;
 		if let (Some(fields), Value::Object(report)) = (output.as_object_mut(), report) {
 			fields.extend(report);
