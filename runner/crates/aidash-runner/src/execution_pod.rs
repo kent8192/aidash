@@ -1589,7 +1589,7 @@ impl Controller {
 				}
 				tokio::time::sleep(Duration::from_millis(250)).await;
 			}
-			let report = self.helper(&name, &["probe", mode, root, "user"]).await?;
+			let mut report = self.helper(&name, &["probe", mode, root, "user"]).await?;
 			verify_guest(&report, docker, limit)?;
 			if !docker && limit > 64 {
 				verify_guest(
@@ -1599,6 +1599,10 @@ impl Controller {
 					false,
 					64,
 				)?;
+				// A gVisor exec may share its limit set with the container.
+				// Check what the next exec inherits before opening admission.
+				report = self.helper(&name, &["probe", mode, root, "user"]).await?;
+				verify_guest(&report, false, limit)?;
 			}
 			state["guard"]["user_evidence"] = report;
 			self.helper(&name, &["image-status", image]).await?["image_changed"]
