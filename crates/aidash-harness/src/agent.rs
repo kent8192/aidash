@@ -1184,6 +1184,41 @@ impl<'a> Executor<'a> {
 			tracing::warn!(run_id = %run.id, %attempt, %error, "inference outcome was not recorded; a later attempt closes it");
 		}
 	}
+	/// Both a first send and a replay can reach this point. The Home has
+	/// refused the completion under lock, so the frozen draft may be dropped.
+	async fn hold_rejected_completion(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		home: &dyn ExecutionHome,
+		run: &mut Run,
+		token: Uuid,
+	) -> Result<()> {
+		let children = home.child_summary(run.task_id).await?;
+		let decision = unassigned::after_refusal(&children, &told_tasks(run));
+		let progress = run.state.tool_mut()?;
+		progress.finalizing = false;
+		progress.abandoning.clear();
+		let response = match &decision {
+			unassigned::ChildrenDecision::AskAboutUnresolved
+			| unassigned::ChildrenDecision::Tell(_) => None,
+			_ => Some(progress.response.clone()),
+		};
+		self.hold_for_children(
+			outside,
+			home,
+			self.environment.authority(),
+			self.environment.store(),
+			run,
+			token,
+			decision,
+			response.as_ref().map(|response| Answer {
+				text: &response.text,
+				calls: &response.tool_calls,
+			}),
+		)
+		.await
+	}
+
 	/// Hold a final answer back because children are pending: wait for them,
 	/// ask a person, tell the model, or abandon Tasks nobody will run and
 	/// wait. The caller has judged that the Run cannot finish yet.
@@ -1197,7 +1232,7 @@ impl<'a> Executor<'a> {
 		run: &mut Run,
 		token: Uuid,
 		decision: unassigned::ChildrenDecision,
-		answer: Answer<'_>,
+		answer: Option<Answer<'_>>,
 	) -> Result<()> {
 		use unassigned::ChildrenDecision as Decision;
 		discard_completion(&mut run.context);
@@ -1249,7 +1284,8 @@ impl<'a> Executor<'a> {
 				.save_run(run, token, RunEventKind::UnassignedTasksAbandoned)
 				.await?;
 		}
-		if !answer.delivered {
+		// Withhold the answer when only the Home knows what blocked it.
+		if let Some(answer) = answer {
 			record_model_turn(run, answer.text, answer.calls)?;
 			if !answer.text.is_empty() {
 				self.publish_model_text(outside, home, guard, run, token, answer.text)
@@ -1257,12 +1293,18 @@ impl<'a> Executor<'a> {
 			}
 		}
 		let event = match &decision {
-			Decision::AskAboutFailed | Decision::AskAboutUnassigned(_) => {
+			Decision::AskAboutFailed
+			| Decision::AskAboutUnassigned(_)
+			| Decision::AskAboutUnresolved => {
 				if let Some(guard) = guard {
 					guard.action("human.request", "run", run.id).await?;
 				}
 				let response_epoch = run.state.tool()?.response_epoch;
 				let (prompt, key) = match &decision {
+					Decision::AskAboutUnresolved => (
+						"Please review the subtasks before this Task can finish. Assign or resolve any outstanding work, then answer this request to continue, or cancel the parent Task.".to_owned(),
+						format!("{}:{}:unresolved_children", run.id, response_epoch),
+					),
 					Decision::AskAboutUnassigned(tasks) => (
 						unassigned::request_prompt(tasks),
 						format!("{}:{}:unassigned", run.id, response_epoch),
@@ -4233,6 +4275,9 @@ impl<'a> Executor<'a> {
 							run.context.goal_transcript = None;
 							return store.save_run(run, token, if impossible { RunEventKind::Failed } else { RunEventKind::Completed }).await;
 						}
+						Err(Error::UnresolvedChildren) => {
+							return Box::pin(self.hold_rejected_completion(outside, home.as_ref(), run, token)).await;
+						}
 						Err(Error::Conflict(_)) | Err(Error::Domain(aidash_domain::Error::Conflict(_))) => {
 							run.state.tool_mut()?.finalizing = false;
 							clear_completion_draft(&mut run.context);
@@ -4519,7 +4564,6 @@ impl<'a> Executor<'a> {
 								let answer = Answer {
 									text: &result.text,
 									calls: &result.tool_calls,
-									delivered: false,
 								};
 								self.hold_for_children(
 									outside,
@@ -4529,7 +4573,7 @@ impl<'a> Executor<'a> {
 									run,
 									token,
 									held,
-									answer,
+									Some(answer),
 								)
 								.await?;
 								return Ok(());
@@ -4743,6 +4787,9 @@ impl<'a> Executor<'a> {
 								run.context.final_completion = Some(Box::new(published));
 								failed
 							}
+							Err(Error::UnresolvedChildren) => {
+								return Box::pin(self.hold_rejected_completion(outside, home.as_ref(), run, token)).await;
+							}
 							// The Card Writer ends this Run; the worker no longer holds it.
 							Err(Error::Settling) => return Ok(()),
 							// A Conductor Request opened since the check above (ADR 0240
@@ -4769,13 +4816,6 @@ impl<'a> Executor<'a> {
 										unassigned::ChildrenDecision::Finish
 											| unassigned::ChildrenDecision::FinishAbandoning(_)
 									) {
-										// The answer was published above and is in the Model Turn.
-										discard_completion(&mut run.context);
-										let answer = Answer {
-											text: &result.text,
-											calls: &result.tool_calls,
-											delivered: false,
-										};
 										self.hold_for_children(
 											outside,
 											home.as_ref(),
@@ -4784,7 +4824,10 @@ impl<'a> Executor<'a> {
 											run,
 											token,
 											decision,
-											answer,
+											Some(Answer {
+												text: &result.text,
+												calls: &result.tool_calls,
+											}),
 										)
 										.await?;
 										return Ok(());
@@ -6469,8 +6512,6 @@ fn record_provider_turn(run: &mut Run) -> Result<()> {
 struct Answer<'a> {
 	text: &'a str,
 	calls: &'a [aidash_domain::provider::ToolCall],
-	/// Already in the Model Turn and published: the completion conflicted.
-	delivered: bool,
 }
 
 /// The names under which the Run holds `operations`, for a notice to offer.
