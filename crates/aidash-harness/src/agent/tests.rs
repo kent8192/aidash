@@ -271,6 +271,8 @@ struct State {
 	plan_connection: bool,
 	goal_replies: Mutex<VecDeque<String>>,
 	goal_verdicts: Mutex<Vec<aidash_domain::goal::VerdictRecord>>,
+	// Fail the next Home verdict write before it records anything.
+	fail_goal_verdict_write: AtomicBool,
 	/// Input tokens the provider reports; 200 when unset.
 	reported_input_tokens: Option<u64>,
 	/// URL intents recorded beside the Run's Task and inputs.
@@ -1275,6 +1277,11 @@ impl ExecutionHome for Backend {
 		&self,
 		verdict: &aidash_domain::goal::VerdictRecord,
 	) -> Result<aidash_domain::goal::VerdictRecord> {
+		if self.0.fail_goal_verdict_write.swap(false, Ordering::SeqCst) {
+			return Err(Error::Unavailable(
+				"Home verdict write temporarily unavailable".into(),
+			));
+		}
 		self.0.goal_verdicts.lock().unwrap().push(verdict.clone());
 		Ok(verdict.clone())
 	}
@@ -2423,6 +2430,7 @@ fn fixture() -> Fixture {
 		plan_connection: false,
 		goal_replies: Mutex::new(VecDeque::new()),
 		goal_verdicts: Mutex::new(Vec::new()),
+		fail_goal_verdict_write: AtomicBool::new(false),
 		reported_input_tokens: None,
 		url_intents: vec![],
 		plugin_listing: None,

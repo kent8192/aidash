@@ -1412,3 +1412,74 @@ async fn resumed_finalizing_conflict_discards_draft_and_verdict_when_new_turn_ne
 		1
 	);
 }
+
+#[tokio::test]
+async fn a_paid_goal_judgment_survives_a_failed_home_verdict_write() {
+	use aidash_domain::provider::usage::UsagePurpose;
+
+	let mut fixture = goal_fixture();
+	fixture.backend.0.goal_replies.lock().unwrap().extend([
+		r#"{"verdict":"met","reason":"Original paid judgment"}"#.into(),
+		r#"{"verdict":"met","reason":"Unexpected duplicate judgment"}"#.into(),
+	]);
+	fixture
+		.backend
+		.0
+		.fail_goal_verdict_write
+		.store(true, Ordering::SeqCst);
+
+	// The first advance durably records the working model's answer.
+	advance_sources(&mut fixture).await.unwrap();
+	let epoch = fixture.run.state.tool().unwrap().response_epoch;
+	let error = advance_sources(&mut fixture).await.unwrap_err();
+	assert!(matches!(error, Error::Unavailable(_)));
+	assert!(fixture.backend.0.goal_verdicts.lock().unwrap().is_empty());
+
+	let backend = fixture.backend.clone();
+	let judge_dispatches = || {
+		backend
+			.0
+			.requests
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|request| {
+				request.instructions
+					== aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT
+			})
+			.count()
+	};
+	let auxiliary_debits = || {
+		backend
+			.0
+			.usage
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|(dispatch, _)| dispatch.purpose == UsagePurpose::Auxiliary)
+			.count()
+	};
+	assert_eq!(judge_dispatches(), 1);
+	assert_eq!(auxiliary_debits(), 1);
+
+	// Simulate recovery on another worker from the most recent durable Run.
+	fixture.run = last_write(&fixture).1;
+	assert_eq!(fixture.run.state.tool().unwrap().response_epoch, epoch);
+	advance_sources(&mut fixture).await.unwrap();
+
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert_eq!(
+		judge_dispatches(),
+		1,
+		"a Home write retry must not send another paid judge request"
+	);
+	assert_eq!(
+		auxiliary_debits(),
+		1,
+		"the same judgment is not charged twice"
+	);
+	let verdicts = backend.0.goal_verdicts.lock().unwrap();
+	assert_eq!(verdicts.len(), 1);
+	assert_eq!(verdicts[0].judgment.reason, "Original paid judgment");
+	assert_eq!(backend.0.published.lock().unwrap().len(), 1);
+}
