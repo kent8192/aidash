@@ -425,29 +425,47 @@ impl Controller {
 			.join("execution-v2-guards")
 			.join(format!("{key}.json"))
 	}
-	/// Record the node-guard binding and monotonic termination-proof flag for one
-	/// exact Pod UID so same-name replacements and restarts cannot erase it.
+	/// Immutable positive termination-proof marker for one exact Pod UID.
+	/// Kept separate from `guard_file` so a concurrent binding save can never
+	/// downgrade a confirmed stop proof back to `false`.
+	fn guard_terminated_file(&self, uid: &str) -> PathBuf {
+		let key = hex::encode(Sha256::digest(uid.as_bytes()));
+		self.root
+			.join("execution-v2-guards")
+			.join(format!("{key}.terminated.json"))
+	}
+	/// Record the node-guard binding and monotonic termination-proof marker for
+	/// one exact Pod UID so same-name replacements, concurrent preserves, and
+	/// restarts cannot erase or downgrade it.
 	fn save_pod_guard(&self, uid: &str, guard: &Value, terminated: bool) -> Reply<()> {
 		if uid.is_empty() || guard["pod_uid"] != uid {
 			return Ok(());
 		}
-		let path = self.guard_file(uid);
-		let already = if path.try_exists().map_err(|_| unavailable())? {
-			read(&path)
-				.ok()
-				.is_some_and(|saved| saved["pod_uid"] == uid && saved["terminated"] == true)
-		} else {
-			false
-		};
-		save(
-			&path,
-			&json!({
-				"pod_uid": uid,
-				"guard": guard,
-				"terminated": terminated || already,
-			}),
-		)
-		.map_err(unwritten)
+		let binding_path = self.guard_file(uid);
+		if !binding_path.try_exists().map_err(|_| unavailable())? {
+			save(
+				&binding_path,
+				&json!({
+					"pod_uid": uid,
+					"guard": guard,
+				}),
+			)
+			.map_err(unwritten)?;
+		}
+		if terminated {
+			let proof_path = self.guard_terminated_file(uid);
+			if !proof_path.try_exists().map_err(|_| unavailable())? {
+				save(
+					&proof_path,
+					&json!({
+						"pod_uid": uid,
+						"terminated": true,
+					}),
+				)
+				.map_err(unwritten)?;
+			}
+		}
+		Ok(())
 	}
 	fn preserve_space_guard(&self, state: &Value) -> Reply<()> {
 		if let Some(uid) = state["pod_uid"].as_str().filter(|u| !u.is_empty())
@@ -458,17 +476,26 @@ impl Controller {
 		Ok(())
 	}
 	/// Look up the guard binding and durable stop proof for an exact Pod UID,
-	/// preferring the per-UID journal and falling back to `space_file(pod)` only
-	/// when both its `pod_uid` and `guard.pod_uid` match `uid`.
+	/// preferring the per-UID journal and immutable termination marker, and
+	/// falling back to `space_file(pod)` only when both `pod_uid` and
+	/// `guard.pod_uid` match `uid`.
 	fn read_pod_guard(&self, pod: &str, uid: &str) -> Reply<Option<(Value, bool)>> {
 		if uid.is_empty() {
 			return Ok(None);
 		}
+		let proof_path = self.guard_terminated_file(uid);
+		let marked_terminated = proof_path.try_exists().map_err(|_| unavailable())?
+			&& read(&proof_path)
+				.map_err(|_| unavailable())
+				.is_ok_and(|p| p["pod_uid"] == uid && p["terminated"] == true);
 		let path = self.guard_file(uid);
 		if path.try_exists().map_err(|_| unavailable())? {
 			let entry = read(&path).map_err(|_| unavailable())?;
 			if entry["pod_uid"] == uid && entry["guard"]["pod_uid"] == uid {
-				return Ok(Some((entry["guard"].clone(), entry["terminated"] == true)));
+				return Ok(Some((
+					entry["guard"].clone(),
+					marked_terminated || entry["terminated"] == true,
+				)));
 			}
 		}
 		let space_path = self.space_file(pod);
@@ -477,7 +504,7 @@ impl Controller {
 			if state["pod_uid"] == uid && state["guard"]["pod_uid"] == uid {
 				return Ok(Some((
 					state["guard"].clone(),
-					state["guard_terminated"] == true,
+					marked_terminated || state["guard_terminated"] == true,
 				)));
 			}
 		}
@@ -2273,6 +2300,251 @@ mod tests {
 			.unwrap_err();
 		assert_eq!(err.code(), &ExecutionPodErrorCode::StaleGeneration);
 		assert_eq!(deletes.load(Ordering::SeqCst), 0);
+	}
+
+	#[tokio::test]
+	async fn concurrent_stale_preserve_cannot_downgrade_confirmed_pod_guard_proof() {
+		use crate::kube_transport::{Exec, Execution, KubeTransport, Outcome, Output, Watch};
+		use k8s_openapi::api::core::v1::Pod;
+		use k8s_openapi::apimachinery::pkg::apis::meta::v1::Status;
+		use std::sync::{
+			Arc,
+			atomic::{AtomicBool, Ordering},
+		};
+		use tokio::sync::Barrier;
+
+		#[derive(Clone)]
+		struct GuardKube {
+			replacement: Pod,
+			pod_present: Arc<AtomicBool>,
+			guard_available: Arc<AtomicBool>,
+			namespace_self: bool,
+		}
+		#[async_trait::async_trait]
+		impl KubeTransport for GuardKube {
+			fn namespace(&self, _: &str) -> Option<Arc<dyn KubeTransport>> {
+				let mut cloned = self.clone();
+				cloned.namespace_self = true;
+				Some(Arc::new(cloned))
+			}
+			async fn get(&self, name: &str) -> anyhow::Result<Option<Pod>> {
+				Ok((self.pod_present.load(Ordering::SeqCst)
+					&& self.replacement.metadata.name.as_deref() == Some(name))
+				.then(|| self.replacement.clone()))
+			}
+			async fn list(&self, _: &str) -> anyhow::Result<Vec<Pod>> {
+				if self.namespace_self {
+					if !self.guard_available.load(Ordering::SeqCst) {
+						return Ok(vec![]);
+					}
+					let guard_pod: Pod = serde_json::from_value(json!({
+						"metadata": {"name": "guard-node-a"},
+						"spec": {"nodeName": "node-a"},
+						"status": {"phase": "Running"},
+					}))?;
+					return Ok(vec![guard_pod]);
+				}
+				Ok(vec![self.replacement.clone()])
+			}
+			async fn create(&self, _: &Pod) -> anyhow::Result<Pod> {
+				unimplemented!()
+			}
+			async fn delete(&self, _: &str, _: &str, _: Duration) -> anyhow::Result<()> {
+				Ok(())
+			}
+			async fn patch(&self, _: &str, _: Value) -> anyhow::Result<Pod> {
+				unimplemented!()
+			}
+			async fn resize(&self, _: &str, _: Value) -> anyhow::Result<Pod> {
+				unimplemented!()
+			}
+			fn watch(&self, _: &str) -> Watch {
+				unimplemented!()
+			}
+			async fn exec(&self, r: Exec) -> Execution {
+				assert!(
+					self.guard_available.load(Ordering::SeqCst),
+					"guard RPC must not be required after durable proof"
+				);
+				let req: Value = serde_json::from_slice(&r.input).unwrap();
+				assert_eq!(req["action"], "terminate");
+				assert_eq!(req["pod_uid"], "old-uid");
+				Execution {
+					stdout: Output {
+						data: serde_json::to_vec(&json!({"termination_confirmed": true})).unwrap(),
+						truncated: false,
+					},
+					stderr: Output::default(),
+					outcome: Outcome::Remote(Box::new(Status {
+						status: Some("Success".into()),
+						..Default::default()
+					})),
+				}
+			}
+		}
+
+		let pod_id = "00000000-0000-0000-0000-000000000005";
+		let space_id = "00000000-0000-0000-0000-000000000001";
+		let placement = json!({
+			"pod_id": pod_id,
+			"pod_generation": 1,
+			"task_generation": 1,
+			"scratch_space_id": space_id,
+		});
+		let body = json!({"placement": placement});
+		let pname = pod_name(&body).unwrap();
+		let replacement: Pod = serde_json::from_value(json!({
+			"metadata": {
+				"name": pname,
+				"uid": "new-uid",
+			}
+		}))
+		.unwrap();
+		let pod_present = Arc::new(AtomicBool::new(true));
+		let guard_available = Arc::new(AtomicBool::new(true));
+		let kube = GuardKube {
+			replacement,
+			pod_present: pod_present.clone(),
+			guard_available: guard_available.clone(),
+			namespace_self: false,
+		};
+		let config = json!({
+			"node_guard": {
+				"namespace": "guard",
+				"selector": "app=node-guard",
+				"container": "guard",
+			}
+		});
+		let root = tempfile::tempdir().unwrap();
+		let controller = Controller::new(
+			Arc::new(kube.clone()),
+			root.path().to_path_buf(),
+			config.clone(),
+		);
+		let scope = controller.execution_scope(&body).unwrap();
+
+		// Seed old-UID space record (with terminated=false) and two active old commands
+		// plus one active replacement-UID command.
+		let old_guard = json!({
+			"pod_uid": "old-uid",
+			"cluster_node": "node-a",
+			"container_id": "cid-old",
+		});
+		let space_path = scope.space_file(&pname);
+		let old_space = json!({
+			"scratch_space_id": allocation(&body).unwrap(),
+			"pod": pname,
+			"pod_uid": "old-uid",
+			"guard": old_guard,
+			"guard_terminated": false,
+		});
+		save(&space_path, &old_space).unwrap();
+		let op_old_1 = "00000000-0000-0000-0000-000000000101";
+		let op_old_2 = "00000000-0000-0000-0000-000000000102";
+		let op_new_1 = "00000000-0000-0000-0000-000000000103";
+		for (op, uid) in [
+			(op_old_1, "old-uid"),
+			(op_old_2, "old-uid"),
+			(op_new_1, "new-uid"),
+		] {
+			save(
+				&scope.command_file(op).unwrap(),
+				&json!({
+					"operation_id": op,
+					"run_id": "run-1",
+					"pod": pname,
+					"pod_uid": uid,
+					"status": "running",
+					"background": true,
+				}),
+			)
+			.unwrap();
+		}
+
+		// Barrier interleaving: Task A reads stale `guard_terminated = false` from
+		// space_file and pauses before calling `preserve_space_guard`; Task B
+		// confirms physical stop for `old-uid` and publishes `true`; Task A then
+		// releases and executes `preserve_space_guard` + overwrites space_file to `new-uid`.
+		let before_preserve = Arc::new(Barrier::new(2));
+		let after_confirm = Arc::new(Barrier::new(2));
+
+		let scope_a = scope.clone();
+		let space_path_a = space_path.clone();
+		let pname_a = pname.clone();
+		let alloc_a = allocation(&body).unwrap();
+		let b1 = before_preserve.clone();
+		let b2 = after_confirm.clone();
+		let preserve_task = tokio::spawn(async move {
+			let stale_state = read(&space_path_a).unwrap();
+			assert_eq!(stale_state["guard_terminated"], false);
+			b1.wait().await;
+			b2.wait().await;
+			scope_a.preserve_space_guard(&stale_state).unwrap();
+			save(
+				&space_path_a,
+				&json!({
+					"scratch_space_id": alloc_a,
+					"pod": pname_a,
+					"pod_uid": "new-uid",
+				}),
+			)
+			.unwrap();
+		});
+
+		let scope_b = scope.clone();
+		let pname_b = pname.clone();
+		let confirm_task = tokio::spawn(async move {
+			before_preserve.wait().await;
+			scope_b
+				.confirm_uid_stopped(&pname_b, "old-uid", None)
+				.await
+				.unwrap();
+			after_confirm.wait().await;
+		});
+
+		preserve_task.await.unwrap();
+		confirm_task.await.unwrap();
+
+		// Remove the old node guard and restart a fresh Controller over the same journal.
+		guard_available.store(false, Ordering::SeqCst);
+		let restarted = Controller::new(Arc::new(kube), root.path().to_path_buf(), config);
+		let restarted_scope = restarted.execution_scope(&body).unwrap();
+
+		let (_, archived_terminated) = restarted_scope
+			.read_pod_guard(&pname, "old-uid")
+			.unwrap()
+			.expect("old-uid guard record must remain archived");
+		assert!(
+			archived_terminated,
+			"stale preserve must not downgrade confirmed termination proof"
+		);
+
+		// Both original old-UID commands settle using the durable proof without the guard.
+		for op in [op_old_1, op_old_2] {
+			let settled = restarted_scope.look(op, false).await.unwrap();
+			match settled {
+				Look::Recorded(rec) => {
+					assert_eq!(rec["status"], "interrupted");
+					assert_eq!(rec["pod_stop_confirmed"], true);
+				}
+				other => panic!(
+					"expected settled record for {op}, got {:?}",
+					matches!(other, Look::Unconfirmed(_))
+				),
+			}
+		}
+
+		// Replacement-UID command never acquires old-UID's proof, even once
+		// the replacement Pod itself is gone from Kubernetes.
+		pod_present.store(false, Ordering::SeqCst);
+		assert!(matches!(
+			restarted_scope.read_pod_guard(&pname, "new-uid").unwrap(),
+			None
+		));
+		assert!(matches!(
+			restarted_scope.look(op_new_1, false).await.unwrap(),
+			Look::Unconfirmed(_)
+		));
 	}
 
 	#[test]
