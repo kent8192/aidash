@@ -1244,7 +1244,7 @@ fn stored_pre_0138_binding_snapshot_validates_while_new_registration_rejects_ret
 		let (entry, contract_digest) = if operation == "capability_unload" {
 			(
 				canonical_retired_capability_unload(node),
-				retired_capability_unload_contract_digest(),
+				retired_capability_unload_contract_digest(node),
 			)
 		} else {
 			let descriptor = crate::tool::providers::core_descriptor(node, operation).unwrap();
@@ -1997,7 +1997,7 @@ fn unnormalized_pre_0138_deferred_snapshot_validates_exact_v1_exposure_pair() {
 		let (entry, contract_digest) = if operation == "capability_unload" {
 			(
 				canonical_retired_capability_unload(node),
-				retired_capability_unload_contract_digest(),
+				retired_capability_unload_contract_digest(node),
 			)
 		} else {
 			let descriptor = crate::tool::providers::core_descriptor(node, operation).unwrap();

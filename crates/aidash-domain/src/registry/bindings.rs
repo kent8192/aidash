@@ -926,11 +926,17 @@ pub fn canonical_retired_capability_unload(node: &str) -> Entry {
 
 /// Exact canonical `ToolContract` digest of the retired pre-0138 built-in
 /// `aidash.capability_unload@1.0.0` tool (ADR 0272).
-pub fn retired_capability_unload_contract_digest() -> String {
-	let mut contract = crate::tool::builtin_contract("capability_load")
-		.expect("capability_load builtin contract is declared");
-	contract.identity = crate::tool::ToolIdentity::Builtin("builtin:capability_unload".into());
-	contract
+pub fn retired_capability_unload_contract_digest(node: &str) -> String {
+	// Load and unload shared the same behavior before 0138. A Run pinned
+	// the descriptor, including its Deployment and version (not a Builtin ID).
+	crate::tool::providers::core_descriptor(node, "capability_load")
+		.expect("capability_load descriptor is declared")
+		.declared_contract(QualifiedRef {
+			registry_deployment: node.into(),
+			id: "aidash.capability_unload".into(),
+			version: "1.0.0".into(),
+		})
+		.expect("historical exposure contract")
 		.digest()
 		.expect("canonical capability_unload contract digest serializes")
 }

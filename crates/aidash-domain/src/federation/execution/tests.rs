@@ -277,7 +277,7 @@ fn deferred_remote_inspection(pre_0138: bool, with_budgets: bool) -> Inspection 
 		let (entry, contract_digest, excluded_reason) = if operation == "capability_unload" {
 			(
 				canonical_retired_capability_unload(node),
-				retired_capability_unload_contract_digest(),
+				retired_capability_unload_contract_digest(node),
 				None,
 			)
 		} else {
@@ -363,6 +363,50 @@ fn continuing_remote_grant_pinned_by_reconciles_migration_0138_exposure_upgrade(
 
 	// Continuing grant reconciles only the exact migration-0138 differences.
 	assert!(fresh.clone().pinned_by(&saved).satisfies(&saved));
+
+	// Recorded independently with the pre-0138 descriptor on aidash://receiver.
+	let retired = "sha256:369432b2837463443886bf5fed344bd7883c81badc16c844df10cd3648dce684";
+	let contract = |inspection: &Inspection, operation: &str| {
+		inspection
+			.binding_snapshot
+			.bindings
+			.iter()
+			.find(|binding| binding.identity.id == operation)
+			.unwrap()
+			.provider_contract_digest
+			.clone()
+			.unwrap()
+	};
+	assert_eq!(contract(&saved, "aidash.capability_unload"), retired);
+	let replace_contract = |inspection: &mut Inspection, operation: &str, digest: String| {
+		inspection
+			.binding_snapshot
+			.bindings
+			.iter_mut()
+			.find(|binding| binding.identity.id == operation)
+			.unwrap()
+			.provider_contract_digest = Some(digest);
+	};
+	for id in ["aidash.capability_load", "aidash.capability_describe"] {
+		let mut forged = fresh.clone();
+		replace_contract(&mut forged, id, contract(&saved, id));
+		assert!(!forged.pinned_by(&saved).satisfies(&saved), "{id}");
+		let mut forged = saved.clone();
+		replace_contract(&mut forged, id, contract(&fresh, id));
+		assert!(!fresh.clone().pinned_by(&forged).satisfies(&forged), "{id}");
+	}
+	let mut other_deployment = saved.clone();
+	replace_contract(
+		&mut other_deployment,
+		"aidash.capability_unload",
+		crate::registry::bindings::retired_capability_unload_contract_digest("aidash://elsewhere"),
+	);
+	assert!(
+		!fresh
+			.clone()
+			.pinned_by(&other_deployment)
+			.satisfies(&other_deployment)
+	);
 
 	// Revoking or altering any real active tool must still fail satisfies.
 	let mut altered_tool = fresh.clone();

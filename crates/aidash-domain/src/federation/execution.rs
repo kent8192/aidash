@@ -639,6 +639,17 @@ impl Inspection {
 			let fresh_def = &self.binding_snapshot.definitions[fresh_def_i];
 			let fresh_bind = &self.binding_snapshot.bindings[fresh_bind_i];
 			let fresh_top = &self.definitions[fresh_top_i];
+			// The version is part of the descriptor identity and therefore
+			// part of the digest. Verify each side against its own exact pin.
+			let Ok(descriptor) = crate::tool::providers::core_descriptor(&node, operation) else {
+				continue;
+			};
+			let matches_contract = |binding: &crate::registry::bindings::ResolvedBinding| {
+				descriptor
+					.declared_contract(binding.identity.clone())
+					.and_then(|contract| contract.digest())
+					.is_ok_and(|digest| binding.provider_contract_digest.as_ref() == Some(&digest))
+			};
 			let exact_canonical = fresh_def.definition == canon_1_1
 				&& fresh_def.digest == digest_1_1
 				&& saved_def.definition == canon_1_0
@@ -656,7 +667,8 @@ impl Inspection {
 				&& fresh_bind.origin == saved_bind.origin
 				&& fresh_bind.alias == saved_bind.alias
 				&& fresh_bind.narrow == saved_bind.narrow
-				&& fresh_bind.provider_contract_digest == saved_bind.provider_contract_digest
+				&& matches_contract(fresh_bind)
+				&& matches_contract(saved_bind)
 				&& fresh_bind.provider_implementation == saved_bind.provider_implementation
 				&& fresh_bind.excluded_reason == saved_bind.excluded_reason
 				&& fresh_bind.installation == saved_bind.installation;
@@ -704,7 +716,8 @@ impl Inspection {
 					.iter()
 					.find(|d| d.entry == unload_id.local()),
 			) {
-			let unload_contract_digest = retired_capability_unload_contract_digest();
+			let unload_contract_digest =
+				retired_capability_unload_contract_digest(&unload_id.registry_deployment);
 			let exact_unload =
 				is_retired_capability_unload_pinned(&saved_def.definition, &saved_def.digest)
 					&& saved_bind.origin == BindingOrigin::Required
