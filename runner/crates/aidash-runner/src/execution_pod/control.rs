@@ -122,11 +122,15 @@ impl ExecutionPodControl for Controller {
 		let path = at.scope.command_file(canonical(&operation_id)?)?;
 		let _lock = at.scope.execution_lock.lock().await;
 		if !path.try_exists().map_err(|_| unavailable())? {
-			if path
-				.with_extension("expired")
-				.try_exists()
-				.map_err(|_| unavailable())?
-			{
+			let expired = path.with_extension("expired");
+			if expired.try_exists().map_err(|_| unavailable())? {
+				let prior = read(&expired).map_err(|_| unavailable())?;
+				if prior["status"] == "refused" {
+					return Ok(CommandRefusal {
+						refused: true,
+						status: None,
+					});
+				}
 				return Err(fail("command_not_found"));
 			}
 			let refused = json!({"operation_id":operation_id,"scratch_space_id":at.allocation,"run_id":named(&run_id)?,"status":"refused","terminal_at":now()});

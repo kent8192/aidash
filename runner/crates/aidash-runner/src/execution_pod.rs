@@ -857,14 +857,7 @@ impl Controller {
 		Err(fail("runner_protocol_mismatch"))
 	}
 
-	async fn accept_command(&self, name: &str, req: CommandRequest, start: Start) -> Reply<Value> {
-		let Start {
-			kind,
-			client_digest,
-			session,
-		} = start;
-		let id = canonical(&req.operation_id)?;
-		let path = self.command_file(id)?;
+	pub(crate) fn expire_commands(&self) -> Reply<()> {
 		for record in self.records()? {
 			if !active(&record)
 				&& record["status"] != "interrupted"
@@ -892,6 +885,18 @@ impl Controller {
 				std::fs::remove_file(expired).map_err(|_| unavailable())?;
 			}
 		}
+		Ok(())
+	}
+
+	async fn accept_command(&self, name: &str, req: CommandRequest, start: Start) -> Reply<Value> {
+		let Start {
+			kind,
+			client_digest,
+			session,
+		} = start;
+		let id = canonical(&req.operation_id)?;
+		let path = self.command_file(id)?;
+		self.expire_commands()?;
 		let digest = request_identity(&json!(req));
 		let expired = path.with_extension("expired");
 		let retained = path.try_exists().map_err(|_| unavailable())?;
@@ -900,16 +905,18 @@ impl Controller {
 			if prior["status"] == "refused" {
 				return Err(fail("command_refused"));
 			}
-			if prior["kind"] != kind
+			// Reserve `command_refused` strictly for durable pre-start refusal
+			// tombstones. An expired executed command returns `command_conflict`
+			// so the Server reconciles conservatively instead of certifying no
+			// effects (#2233 item 4, #1822).
+			if !retained
+				|| prior["kind"] != kind
 				|| if let Some(d) = &client_digest {
 					prior["client_digest"].as_str() != Some(d)
 				} else {
 					prior["request_digest"] != digest
 				} {
 				return Err(fail("command_conflict"));
-			}
-			if !retained {
-				return Err(fail("command_refused"));
 			}
 			return Ok(prior);
 		}

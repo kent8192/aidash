@@ -497,21 +497,94 @@ fn rewrite(root: &Path, operation: &str, change: impl FnOnce(&mut Value)) {
 }
 #[tokio::test]
 async fn expired_command_ids_cannot_start_work_again() {
-	let (mut rig, id) = commanded().await;
-	rig.cluster.finish(&id);
-	ends_as(&rig, &id, "completed").await;
-	end_runner(&mut rig).await;
-	rewrite(rig.root.path(), &id, |r| r["terminal_at"] = json!(1));
-	rig.server = Server::start(&rig.cluster, rig.root.path()).await;
+	for status in ["completed", "failed"] {
+		let (mut rig, id) = commanded().await;
+		rig.cluster.finish(&id);
+		ends_as(&rig, &id, "stopped").await;
+		end_runner(&mut rig).await;
+		rewrite(rig.root.path(), &id, |r| {
+			r["status"] = json!(status);
+			r["terminal_at"] = json!(1);
+		});
+		rig.server = Server::start(&rig.cluster, rig.root.path()).await;
+		let submit = request("command_submit");
+		refused(&rig.server, &submit, "command_conflict").await;
+		assert!(!command(rig.root.path(), &id).exists());
+		refused(&rig.server, &request("command_result"), "command_not_found").await;
+		end_runner(&mut rig).await;
+		rig.server = Server::start(&rig.cluster, rig.root.path()).await;
+		refused(&rig.server, &submit, "command_conflict").await;
+		let mut changed = submit;
+		changed["body"]["code"] = json!("echo different");
+		refused(&rig.server, &changed, "command_conflict").await;
+	}
+}
+
+#[tokio::test]
+async fn expired_python_cells_conflict_while_pre_start_refusals_stay_refused() {
+	for status in ["completed", "failed"] {
+		let mut rig = Rig::new().await;
+		rig.running().await;
+		accepted(&rig.server, &request("python_start")).await;
+		let cell = request("python_cell");
+		let accepted_cell = accepted(&rig.server, &cell).await;
+		let id = accepted_cell["operation_id"].as_str().unwrap().to_owned();
+		rig.cluster.finish(&id);
+		ends_as(&rig, &id, "stopped").await;
+		end_runner(&mut rig).await;
+		rewrite(rig.root.path(), &id, |r| {
+			r["status"] = json!(status);
+			r["terminal_at"] = json!(1);
+		});
+		rig.server = Server::start(&rig.cluster, rig.root.path()).await;
+		refused(&rig.server, &cell, "command_conflict").await;
+		assert!(!command(rig.root.path(), &id).exists());
+		let mut result_req = request("command_result");
+		result_req["body"]["operation_id"] = json!(id);
+		refused(&rig.server, &result_req, "command_not_found").await;
+		end_runner(&mut rig).await;
+		rig.server = Server::start(&rig.cluster, rig.root.path()).await;
+		refused(&rig.server, &cell, "command_conflict").await;
+	}
+
+	// A durable pre-start refusal tombstone still returns `command_refused`
+	// after expiry for both shell and Python replays.
+	let mut rig = Rig::new().await;
+	rig.running().await;
+	accepted(&rig.server, &request("python_start")).await;
 	let submit = request("command_submit");
-	refused(&rig.server, &submit, "command_refused").await;
-	assert!(!command(rig.root.path(), &id).exists());
+	let shell_id = submit["body"]["operation_id"].as_str().unwrap().to_owned();
+	let cell = request("python_cell");
+	let py_id = cell["body"]["operation_id"].as_str().unwrap().to_owned();
+	for (op_id, run_id) in [
+		(
+			shell_id.as_str(),
+			submit["body"]["run_id"].as_str().unwrap(),
+		),
+		(py_id.as_str(), cell["body"]["run_id"].as_str().unwrap()),
+	] {
+		let mut refuse = request("command_result");
+		refuse["path"] = json!(
+			refuse["path"]
+				.as_str()
+				.unwrap()
+				.replace("/commands/result", "/commands/refuse")
+		);
+		refuse["body"]["operation_id"] = json!(op_id);
+		refuse["body"]["scratch_space_id"] = submit["body"]["scratch_space_id"].clone();
+		refuse["body"]["run_id"] = json!(run_id);
+		let reply = accepted(&rig.server, &refuse).await;
+		assert_eq!(reply["refused"], true);
+	}
 	end_runner(&mut rig).await;
+	for op_id in [&shell_id, &py_id] {
+		rewrite(rig.root.path(), op_id, |r| r["terminal_at"] = json!(1));
+	}
 	rig.server = Server::start(&rig.cluster, rig.root.path()).await;
 	refused(&rig.server, &submit, "command_refused").await;
-	let mut changed = submit;
-	changed["body"]["code"] = json!("echo different");
-	refused(&rig.server, &changed, "command_conflict").await;
+	refused(&rig.server, &cell, "command_refused").await;
+	assert!(!command(rig.root.path(), &shell_id).exists());
+	assert!(!command(rig.root.path(), &py_id).exists());
 }
 
 fn stop_of(operation: &str) -> Value {

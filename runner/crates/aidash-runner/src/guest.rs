@@ -379,7 +379,11 @@ impl Bound {
 		let id = operation(&request.operation_id)?.to_owned();
 		request.scratch_space_id.clone_from(&self.allocation);
 		let digest = request_identity(&json!(request));
+		self.scope.expire_commands()?;
 		if let Some(old) = load(&self.scope.command_file(&id)?)? {
+			if old["status"] == "refused" {
+				return Err(failure(Code::CommandRefused));
+			}
 			if old["client_digest"] != digest || old["kind"] != "python_cell" {
 				return Err(failure(Code::CommandConflict));
 			}
@@ -387,13 +391,11 @@ impl Bound {
 		}
 		let expired = self.scope.command_file(&id)?.with_extension("expired");
 		if let Some(old) = load(&expired)? {
-			return Err(failure(
-				if old["client_digest"] == digest && old["kind"] == "python_cell" {
-					Code::CommandRefused
-				} else {
-					Code::CommandConflict
-				},
-			));
+			return Err(failure(if old["status"] == "refused" {
+				Code::CommandRefused
+			} else {
+				Code::CommandConflict
+			}));
 		}
 		if text(&request.code)?.len() > 65536 {
 			return Err(bad());
