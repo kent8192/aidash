@@ -13427,3 +13427,65 @@ async fn federated_manual_recompaction_preserves_exhaustion_and_enforces_request
 	assert_eq!(receiver_manual_recompaction_events(&p).await.len(), 1);
 	p.close().await;
 }
+
+/// A rejected generation assignment must not invalidate an activated, unclaimed
+/// Remote Grant by committing a new Task Model before request validation.
+#[rstest::rstest]
+#[tokio::test]
+async fn rejected_generation_assignment_keeps_queued_remote_grant_valid(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let before = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	assert_eq!(before.status, aidash_domain::TaskStatus::Open);
+	assert!(before.owner.is_none());
+	assert!(before.task_model.is_none());
+	let (status, description) = describe_from_receiver(&p).await;
+	assert_eq!(status, 200, "{description}");
+
+	// The optional Task Model is valid, but the generation reason is not.
+	// Returning 400 must leave the Task and its existing binding unchanged.
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/generation/acme/tasks/{}/assign", p.task),
+		json!({
+			"policy_id": "missing",
+			"reason": "",
+			"task_model": {"model": {"id": "model", "version": "1.0.0"}}
+		}),
+	)
+	.await;
+	assert_eq!(status, 400, "{body}");
+	assert!(
+		body["error"]
+			.as_str()
+			.unwrap()
+			.contains("generation reason")
+	);
+
+	let after = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	assert_eq!(
+		after.task_model, before.task_model,
+		"rejected assignment changed the Task Model"
+	);
+	assert_eq!(after.revision, before.revision);
+	assert_eq!(after.status, before.status);
+	let (status, description) = describe_from_receiver(&p).await;
+	assert_eq!(
+		status, 200,
+		"rejected assignment invalidated the grant: {description}"
+	);
+
+	for _ in 0..10 {
+		if p.run().await.phase().is_terminal() {
+			break;
+		}
+		p.step().await;
+	}
+	assert_eq!(p.run().await.phase().as_str(), "COMPLETED");
+	let terminal = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	assert_eq!(terminal.status, aidash_domain::TaskStatus::Completed);
+	p.close().await;
+}
