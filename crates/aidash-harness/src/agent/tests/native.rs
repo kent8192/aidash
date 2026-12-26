@@ -619,7 +619,10 @@ async fn recovering_a_fenced_completion_journals_one_citable_answer(
 
 	assert_eq!(fixture.run.phase(), RunPhase::Completed);
 	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 1);
-	assert_eq!(*fixture.backend.0.published.lock().unwrap(), ["Completed task"]);
+	assert_eq!(
+		*fixture.backend.0.published.lock().unwrap(),
+		["Completed task"]
+	);
 	let journal = fixture
 		.backend
 		.context_journal(fixture.run.id, seq, u64::MAX)
