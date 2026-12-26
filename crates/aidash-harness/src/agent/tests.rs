@@ -3370,32 +3370,19 @@ async fn a_child_task_that_cannot_be_confirmed_retries_the_step_without_calling_
 #[tokio::test]
 async fn late_run_input_prevents_final_completion_and_output_publication(mut fixture: Fixture) {
 	// Arrange
-	Arc::get_mut(&mut fixture.backend.0)
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.permit_completion = false;
+	state.task.get_mut().unwrap().goal = Some("Check the report.".into());
+	state
+		.goal_replies
+		.get_mut()
 		.unwrap()
-		.permit_completion = false;
-	fixture.run.state = RunState::ToolCall(Box::new(ToolCallState {
-		response: ModelResponse {
-			text: "Stale answer".into(),
-			..Default::default()
-		},
-		..Default::default()
-	}));
+		.push_back(r#"{"verdict":"impossible","reason":"The report is missing."}"#.into());
+	state.task.get_mut().unwrap().status = TaskStatus::Running;
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	// Act
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&fixture.backend)
-				.advance(
-					outside,
-					&mut fixture.run,
-					fixture.backend.0.token,
-					&mut fixture.backend.clone(),
-				)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
 	// Assert
 	assert_eq!(fixture.run.phase(), RunPhase::Thinking);
 	let calls = fixture.backend.0.calls.lock().unwrap();
@@ -3403,9 +3390,12 @@ async fn late_run_input_prevents_final_completion_and_output_publication(mut fix
 	assert!(!calls.contains(&"home.output"));
 	assert!(!calls.contains(&"home.complete"));
 	assert_eq!(
-		fixture.backend.0.writes.lock().unwrap()[0].0,
+		fixture.backend.0.writes.lock().unwrap().last().unwrap().0,
 		"execution.message_received"
 	);
+	assert_eq!(fixture.backend.0.goal_verdicts.lock().unwrap().len(), 1);
+	assert!(fixture.run.context.goal_judging.last.is_none());
+	assert!(fixture.run.context.final_completion.is_none());
 }
 #[rstest]
 #[tokio::test]
@@ -7741,6 +7731,7 @@ async fn a_completion_refused_for_children_sleeps_only_as_long_as_something_can_
 	};
 	assert!(*wake_at >= before + chrono::Duration::seconds(seconds));
 	assert!(*wake_at <= chrono::Utc::now() + chrono::Duration::seconds(seconds));
+	assert!(fixture.run.context.final_completion.is_none());
 }
 
 /// A wake says what has settled under the names `task_plan_read` gives it (ADR

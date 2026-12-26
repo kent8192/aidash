@@ -4178,7 +4178,7 @@ impl<'a> Executor<'a> {
 						}
 						Err(Error::Conflict(_)) | Err(Error::Domain(aidash_domain::Error::Conflict(_))) => {
 							run.state.tool_mut()?.finalizing = false;
-							run.context.final_completion = None;
+							discard_completion(&mut run.context);
 						}
 						// The Card Writer ends this Run; the worker no longer holds it.
 						Err(Error::Settling) => return Ok(()),
@@ -4187,7 +4187,7 @@ impl<'a> Executor<'a> {
 						Err(Error::ConductorWaitDenied(denial)) => {
 							run.state.tool_mut()?.finalizing = false;
 							run.state.tool_mut()?.abandoning.clear();
-							run.context.final_completion = None;
+							discard_completion(&mut run.context);
 							return conductor_gate::refuse_turn_end(store, run, token, &denial).await;
 						}
 						Err(error) => return Err(error),
@@ -4661,6 +4661,7 @@ impl<'a> Executor<'a> {
 						run.state.tool_mut()?.abandoning = abandoning.clone();
 						run.context.final_completion = Some(Box::new(completion.clone()));
 						if !store.begin_final_completion(run, token).await? {
+							discard_completion(&mut run.context);
 							run.state = RunState::Thinking(ThinkingState::default());
 
 							store.save_run(run, token, RunEventKind::MessageReceived).await?;
@@ -4685,7 +4686,7 @@ impl<'a> Executor<'a> {
 							// §6). The answer is in the Model Turn; think again.
 							Err(Error::ConductorWaitDenied(denial)) => {
 								run.state.tool_mut()?.abandoning.clear();
-								run.context.final_completion = None;
+								discard_completion(&mut run.context);
 								return conductor_gate::refuse_turn_end(store, run, token, &denial).await;
 							}
 							Err(error) => {
@@ -4706,6 +4707,7 @@ impl<'a> Executor<'a> {
 											| unassigned::ChildrenDecision::FinishAbandoning(_)
 									) {
 										// The answer was published above and is in the Model Turn.
+										discard_completion(&mut run.context);
 										let answer = Answer {
 											text: &result.text,
 											calls: &result.tool_calls,
@@ -6301,6 +6303,19 @@ async fn answer_at_deadline(home: &dyn ExecutionHome, request: Uuid) -> Result<H
 		Err(Error::Conflict(_)) => home.human_request_by_id(request).await,
 		closed => closed,
 	}
+}
+
+/// Once the Run goes on, a later failure must not settle the discarded answer.
+/// Keep the judge's feedback count across turns.
+fn discard_completion(context: &mut Context) {
+	if context
+		.final_completion
+		.take()
+		.is_some_and(|answer| answer.verdict.is_some())
+	{
+		context.goal_judging.last = None;
+	}
+	context.final_settlement = None;
 }
 
 /// Provider activity belongs to the accepted response, even if a later gate

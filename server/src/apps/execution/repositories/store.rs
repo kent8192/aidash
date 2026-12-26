@@ -3380,7 +3380,11 @@ impl Store {
 		received: Option<&SettlementRecord>,
 	) -> Result<(Task, aidash_domain::deliverable::Completion)> {
 		nonempty(key, "idempotency key")?;
-		let card = settlement::lock_card(tx, id).await?;
+		let card = if remote_run_fence.is_some() && !completion.failed() {
+			settlement::lock_card_for_node_return(tx, id).await?
+		} else {
+			settlement::lock_card(tx, id).await?
+		};
 		let t = finalization::task(tx, id).await?;
 		if t.owner.as_deref() != Some(owner) {
 			return Err(Error::Unauthorized);
@@ -4323,6 +4327,12 @@ impl Store {
 						}
 						current.state.tool_mut()?.finalizing = true;
 						current.state.tool_mut()?.abandoning = run.state.tool()?.abandoning.clone();
+						// Freeze and crash recovery read this row before the worker's
+						// next save. The answer alone lacks the Home's verdict identity.
+						current
+							.context
+							.goal_judging
+							.clone_from(&run.context.goal_judging);
 						current.context.final_completion = run.context.final_completion.clone();
 						current.context.final_settlement = None;
 						let changed = {

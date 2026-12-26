@@ -238,12 +238,12 @@ impl super::StepAuthority {
 			));
 		}
 		// The harness opens the execution lease again before dispatching a tool.
-		{
-			let mut slot = self.0.access.write().await;
-			super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
-		}
 		let result = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
+				{
+					let mut slot = self.0.access.write().await;
+					super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
+				}
 				self.0
 					.conduct_from_tool(outside, f, run, operation, input, key)
 					.await
@@ -305,12 +305,12 @@ impl super::StepAuthority {
 				aidash_domain::ForbiddenReason::NotGranted,
 			));
 		}
-		{
-			let mut slot = self.0.access.write().await;
-			super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
-		}
 		let result = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
+				{
+					let mut slot = self.0.access.write().await;
+					super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
+				}
 				self.0
 					.conduct_from_tool(outside, f, run, operation, input, key)
 					.await
@@ -470,12 +470,12 @@ impl super::StepAuthority {
 		reason: &str,
 		key: &str,
 	) -> Result<serde_json::Value> {
-		{
-			let mut slot = self.0.access.write().await;
-			super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
-		}
 		let result = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
+				{
+					let mut slot = self.0.access.write().await;
+					super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
+				}
 				self.0
 					.conduct_from_tool(
 						outside,

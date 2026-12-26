@@ -32,15 +32,13 @@ use uuid::Uuid;
 
 use super::operations::Operation;
 
-pub(super) async fn collect(
+async fn publication_evidence(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
-	authority: Option<WorkerAuthority>,
 	run: &Run,
 	goal: Option<&str>,
-	attachments: &[String],
-) -> aidash_application::Result<Evidence> {
+) -> Result<Evidence> {
 	let mut evidence = Evidence {
 		publishes: run.context.publish_failures.clone(),
 		..Default::default()
@@ -69,6 +67,32 @@ pub(super) async fn collect(
 			evidence.files = files;
 		}
 	}
+	Ok(evidence)
+}
+
+pub(super) async fn collect(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	scope: &TenancyScope,
+	authority: Option<WorkerAuthority>,
+	run: &Run,
+	goal: Option<&str>,
+	attachments: &[String],
+) -> aidash_application::Result<Evidence> {
+	// Only local Runs read Drive publications in a separate transaction.
+	// Release the step lease for that read and recheck it afterwards (ADR 0224).
+	let publications = publication_evidence(outside, store, scope, run, goal);
+	let mut evidence = match authority
+		.as_ref()
+		.filter(|_| run.is_local(store.deployment.as_str()))
+	{
+		Some(worker) => {
+			worker
+				.with_lease_released(store, run, Box::pin(publications))
+				.await?
+		}
+		None => publications.await?,
+	};
 	evidence
 		.publishes
 		.sort_by_key(|attempt| std::cmp::Reverse(attempt.at));

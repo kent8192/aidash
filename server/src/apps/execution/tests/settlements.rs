@@ -215,6 +215,7 @@ impl World {
 	/// The worker claims the Run after a save that let it go.
 	async fn lease_again(&self) {
 		let mut tx = self.begin().await;
+		Record::worker_context(tx.as_mut()).await.unwrap();
 		assert!(
 			RunLease::take(tx.as_mut(), self.run, self.worker, 300)
 				.await
@@ -355,7 +356,9 @@ async fn resume(
 	change: goals::Change,
 	authority: Option<goals::RunAuthority>,
 ) -> crate::Result<Option<goals::Resend>> {
-	goals::change_under(tx.as_mut(), task, "alice", change, authority)
+	// Match interaction's Task lock before resume acquires the Run or grant.
+	let locked = goals::locked_task(tx.as_mut(), task.id).await?;
+	goals::change_under(tx.as_mut(), &locked, "alice", change, authority)
 		.await
 		.map(|(_, resend)| resend)
 }
@@ -1207,6 +1210,77 @@ async fn a_parent_that_does_not_complete_still_names_the_children_it_abandoned(
 	assert_eq!(w.settled().await, settled);
 }
 
+/// A worker may stop after closing the inbox but before freezing the result.
+/// The next worker must still send the verdict the Home identified (#2296).
+#[rstest]
+#[case::met(aidash_domain::goal::Verdict::Met, aidash_domain::RunPhase::Completed)]
+#[case::impossible(
+	aidash_domain::goal::Verdict::Impossible,
+	aidash_domain::RunPhase::Failed
+)]
+#[tokio::test]
+async fn finalization_preserves_the_home_verdict_for_freeze_after_restart(
+	#[future] database: DatabaseFixture,
+	run: Record,
+	#[case] verdict: aidash_domain::goal::Verdict,
+	#[case] phase: aidash_domain::RunPhase,
+) {
+	use aidash_domain::goal::{Judgment, VerdictRecord};
+
+	let w = World::new(database.await, run).await;
+	let mut run = w.run().await;
+	let proposed = VerdictRecord {
+		run_id: run.id,
+		response_epoch: run.state.tool().unwrap().response_epoch,
+		goal: w.task().await.goal.unwrap(),
+		judgment: Judgment {
+			verdict,
+			reason: "Reviewed the report.".into(),
+		},
+		model: None,
+		cost_nanocredits: None,
+		judged_at: Utc::now(),
+		input_digest: None,
+		identity: None,
+	};
+	let mut tx = w.begin().await;
+	let recorded = goals::record(tx.as_mut(), w.task, &proposed).await.unwrap();
+	tx.commit().await.unwrap();
+	let expected = recorded
+		.adopt(
+			AttemptId::for_run(run.id, 0),
+			recorded.identity.as_ref().unwrap().goal_revision,
+		)
+		.unwrap();
+	run.context.final_completion = Some(Box::new(aidash_domain::deliverable::Completion::new(
+		w.task,
+		&run.completion_key(),
+		"Report reviewed.".into(),
+		Some(recorded.judgment.clone()),
+	)));
+	run.context.goal_judging.last = Some(Box::new(recorded));
+	assert!(
+		w.store
+			.begin_final_completion(&w.acme, &run, w.worker)
+			.await
+			.unwrap()
+	);
+
+	// Freeze from the committed row alone, without a worker's in-memory verdict.
+	let mut tx = w.begin().await;
+	let frozen = terminal::freeze_in(
+		tx.as_mut(),
+		w.run,
+		phase,
+		&Ending::default(),
+		SettlementVersion::Frozen,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(frozen.record.outcome().verdict_ref(), Some(&expected));
+}
+
 /// The settlement a Home hears is fixed before the first send, with the version
 /// it was sent in (ADR 0253 Section 1).
 #[rstest]
@@ -1859,7 +1933,7 @@ fn early_abandonment_survives_crash_window_into_settlement_and_completion_messag
 	database: DatabaseFuture,
 	run: Record,
 ) {
-	const STACK: usize = 16 * 1024 * 1024;
+	const STACK: usize = 64 * 1024 * 1024;
 	std::thread::Builder::new()
 		.stack_size(STACK)
 		.spawn(move || {
