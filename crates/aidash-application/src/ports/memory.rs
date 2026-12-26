@@ -18,10 +18,10 @@ pub trait MemoryRecovery: Send + Sync {
 	fn objects(&self) -> Option<std::sync::Arc<dyn objects::RecoveryObjects>> {
 		None
 	}
-	fn require_serving(&self) -> Result<()>;
+	async fn require_serving(&self) -> Result<()>;
 	/// The withdrawals of each of these sources, in their order, from one read of
 	/// the ledger. A source without any has an empty list.
-	fn withdrawals(
+	async fn withdrawals(
 		&self,
 		sources: &BTreeSet<Uuid>,
 	) -> Result<BTreeMap<Uuid, Vec<documents::SourceRevocationKind>>>;
@@ -31,7 +31,7 @@ pub trait MemoryRecovery: Send + Sync {
 		prior: &[documents::SourceRevocationKind],
 		kind: &documents::SourceRevocationKind,
 	) -> Result<()>;
-	fn epoch(&self) -> Result<Uuid>;
+	async fn epoch(&self) -> Result<Uuid>;
 }
 
 /// Authorizes the input of a learning call in a short transaction of its own, so

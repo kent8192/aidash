@@ -128,24 +128,10 @@ impl RecoveryObjects for GcsObjects {
 				validate_generation(value)?;
 				value.to_owned()
 			}
-			None => {
-				let response = self
-					.request(Method::GET, &path)
-					.await?
-					.query(&[("fields", "generation")])
-					.send()
-					.await
-					.map_err(|_| unavailable())?;
-				if response.status() == StatusCode::NOT_FOUND {
-					return Ok(None);
-				}
-				check_status("read metadata", response.status())?;
-				let metadata: Metadata =
-					serde_json::from_slice(&bounded(response, 64 * 1024).await?)
-						.map_err(|_| unavailable())?;
-				validate_generation(&metadata.generation)?;
-				metadata.generation
-			}
+			None => match self.head_generation(name).await? {
+				Some(generation) => generation,
+				None => return Ok(None),
+			},
 		};
 		let response = self
 			.request(Method::GET, &path)
@@ -163,8 +149,53 @@ impl RecoveryObjects for GcsObjects {
 			generation,
 		}))
 	}
+	async fn head_generation(&self, name: &str) -> Result<Option<String>> {
+		let path = self.object_path(name)?;
+		let response = self
+			.request(Method::GET, &path)
+			.await?
+			.query(&[("fields", "generation")])
+			.send()
+			.await
+			.map_err(|_| unavailable())?;
+		if response.status() == StatusCode::NOT_FOUND {
+			return Ok(None);
+		}
+		check_status("read metadata", response.status())?;
+		let metadata: Metadata = serde_json::from_slice(&bounded(response, 64 * 1024).await?)
+			.map_err(|_| unavailable())?;
+		validate_generation(&metadata.generation)?;
+		Ok(Some(metadata.generation))
+	}
 	async fn create(&self, name: &str, bytes: &[u8]) -> Result<String> {
+		match self.put_if_generation(name, None, bytes).await {
+			Ok(generation) => Ok(generation),
+			Err(Error::Conflict(_)) => {
+				let existing = self.get(name, None).await?.ok_or_else(unavailable)?;
+				if existing.bytes != bytes {
+					return Err(Error::Conflict(
+						"immutable recovery object already has different contents".into(),
+					));
+				}
+				Ok(existing.generation)
+			}
+			Err(error) => Err(error),
+		}
+	}
+	async fn put_if_generation(
+		&self,
+		name: &str,
+		expected_generation: Option<&str>,
+		bytes: &[u8],
+	) -> Result<String> {
 		validate_name(name)?;
+		let expected = match expected_generation {
+			Some(generation) => {
+				validate_generation(generation)?;
+				generation
+			}
+			None => "0",
+		};
 		if bytes.len() > MAX_OBJECT_BYTES {
 			return Err(Error::Invalid(
 				"recovery object exceeds its size cap".into(),
@@ -179,7 +210,7 @@ impl RecoveryObjects for GcsObjects {
 			.query(&[
 				("uploadType", "media"),
 				("name", name),
-				("ifGenerationMatch", "0"),
+				("ifGenerationMatch", expected),
 			])
 			.header("content-type", "application/octet-stream")
 			.body(bytes.to_owned())
@@ -187,15 +218,9 @@ impl RecoveryObjects for GcsObjects {
 			.await
 			.map_err(|_| unavailable())?;
 		if response.status() == StatusCode::PRECONDITION_FAILED {
-			let existing = self.get(name, None).await?.ok_or_else(unavailable)?;
-			if existing.bytes != bytes {
-				return Err(Error::Conflict(
-					"immutable recovery object already has different contents".into(),
-				));
-			}
-			return Ok(existing.generation);
+			return Err(Error::Conflict("recovery object generation changed".into()));
 		}
-		check_status("create object", response.status())?;
+		check_status("write object", response.status())?;
 		let metadata: Metadata = serde_json::from_slice(&bounded(response, 64 * 1024).await?)
 			.map_err(|_| unavailable())?;
 		validate_generation(&metadata.generation)?;
@@ -312,6 +337,229 @@ async fn bounded(mut response: Response, limit: usize) -> Result<Vec<u8>> {
 		bytes.extend_from_slice(&chunk);
 	}
 	Ok(bytes)
+}
+
+/// Conditional recovery object adapter over `object_store` (S3 `If-Match` / `If-None-Match` and in-memory tests).
+pub struct ObjectStoreRecoveryObjects {
+	store: std::sync::Arc<dyn object_store::ObjectStore>,
+}
+
+impl ObjectStoreRecoveryObjects {
+	pub fn new(store: std::sync::Arc<dyn object_store::ObjectStore>) -> Self {
+		Self { store }
+	}
+
+	pub fn in_memory() -> Self {
+		Self::new(std::sync::Arc::new(object_store::memory::InMemory::new()))
+	}
+
+	pub fn s3(bucket: &str) -> Result<Self> {
+		if bucket.trim().is_empty() || bucket.contains('/') || bucket != bucket.trim() {
+			return Err(Error::Invalid("invalid recovery bucket name".into()));
+		}
+		let store = object_store::aws::AmazonS3Builder::from_env()
+			.with_bucket_name(bucket)
+			.build()
+			.map_err(|_| unavailable())?;
+		Ok(Self::new(std::sync::Arc::new(store)))
+	}
+
+	fn object_path(name: &str) -> Result<object_store::path::Path> {
+		validate_name(name)?;
+		object_store::path::Path::parse(name)
+			.map_err(|_| Error::Invalid("invalid recovery object name".into()))
+	}
+
+	fn meta_generation(meta: &object_store::ObjectMeta) -> Result<String> {
+		meta.e_tag
+			.clone()
+			.or_else(|| meta.version.clone())
+			.filter(|value| !value.is_empty() && value.len() <= 256)
+			.ok_or_else(unavailable)
+	}
+}
+
+#[async_trait]
+impl RecoveryObjects for ObjectStoreRecoveryObjects {
+	async fn get(&self, name: &str, generation: Option<&str>) -> Result<Option<Object>> {
+		let path = Self::object_path(name)?;
+		let options = match generation {
+			Some(expected) => {
+				validate_etag_generation(expected)?;
+				object_store::GetOptions {
+					if_match: Some(expected.to_owned()),
+					..Default::default()
+				}
+			}
+			None => object_store::GetOptions::default(),
+		};
+		let response = match self.store.get_opts(&path, options).await {
+			Ok(response) => response,
+			Err(
+				object_store::Error::NotFound { .. } | object_store::Error::Precondition { .. },
+			) => return Ok(None),
+			Err(_) => return Err(unavailable()),
+		};
+		if response.meta.size > MAX_OBJECT_BYTES as u64 {
+			return Err(Error::Invalid(
+				"recovery object exceeds its size cap".into(),
+			));
+		}
+		let actual_generation = Self::meta_generation(&response.meta)?;
+		let bytes = response.bytes().await.map_err(|_| unavailable())?;
+		if bytes.len() > MAX_OBJECT_BYTES {
+			return Err(Error::Invalid(
+				"recovery object exceeds its size cap".into(),
+			));
+		}
+		Ok(Some(Object {
+			bytes: bytes.to_vec(),
+			generation: actual_generation,
+		}))
+	}
+
+	async fn head_generation(&self, name: &str) -> Result<Option<String>> {
+		use object_store::ObjectStoreExt as _;
+		let path = Self::object_path(name)?;
+		match self.store.head(&path).await {
+			Ok(meta) => Ok(Some(Self::meta_generation(&meta)?)),
+			Err(object_store::Error::NotFound { .. }) => Ok(None),
+			Err(_) => Err(unavailable()),
+		}
+	}
+
+	async fn create(&self, name: &str, bytes: &[u8]) -> Result<String> {
+		match self.put_if_generation(name, None, bytes).await {
+			Ok(generation) => Ok(generation),
+			Err(Error::Conflict(_)) => {
+				let existing = self.get(name, None).await?.ok_or_else(unavailable)?;
+				if existing.bytes != bytes {
+					return Err(Error::Conflict(
+						"immutable recovery object already has different contents".into(),
+					));
+				}
+				Ok(existing.generation)
+			}
+			Err(error) => Err(error),
+		}
+	}
+
+	async fn put_if_generation(
+		&self,
+		name: &str,
+		expected_generation: Option<&str>,
+		bytes: &[u8],
+	) -> Result<String> {
+		let path = Self::object_path(name)?;
+		if bytes.len() > MAX_OBJECT_BYTES {
+			return Err(Error::Invalid(
+				"recovery object exceeds its size cap".into(),
+			));
+		}
+		let mode = match expected_generation {
+			None => object_store::PutMode::Create,
+			Some(generation) => {
+				validate_etag_generation(generation)?;
+				object_store::PutMode::Update(object_store::UpdateVersion {
+					e_tag: Some(generation.to_owned()),
+					version: None,
+				})
+			}
+		};
+		let result = self
+			.store
+			.put_opts(
+				&path,
+				bytes.to_vec().into(),
+				object_store::PutOptions {
+					mode,
+					..Default::default()
+				},
+			)
+			.await;
+		let outcome = match result {
+			Ok(outcome) => outcome,
+			Err(
+				object_store::Error::AlreadyExists { .. }
+				| object_store::Error::Precondition { .. },
+			) => {
+				return Err(Error::Conflict("recovery object generation changed".into()));
+			}
+			Err(_) => return Err(unavailable()),
+		};
+		if let Some(tag) = outcome.e_tag.or(outcome.version)
+			&& !tag.is_empty()
+		{
+			return Ok(tag);
+		}
+		self.head_generation(name).await?.ok_or_else(unavailable)
+	}
+
+	async fn list(&self, prefix: &str, page: Option<&str>) -> Result<ObjectPage> {
+		use futures_util::TryStreamExt as _;
+		if prefix.len() > 1024 || prefix.chars().any(char::is_control) {
+			return Err(Error::Invalid("invalid recovery object prefix".into()));
+		}
+		let prefix_path = if prefix.is_empty() {
+			None
+		} else {
+			Some(
+				object_store::path::Path::parse(prefix.trim_end_matches('/'))
+					.map_err(|_| Error::Invalid("invalid recovery object prefix".into()))?,
+			)
+		};
+		let mut stream = match (prefix_path.as_ref(), page) {
+			(prefix_path, Some(after)) => {
+				let offset = Self::object_path(after)?;
+				self.store.list_with_offset(prefix_path, &offset)
+			}
+			(prefix_path, None) => self.store.list(prefix_path),
+		};
+		let mut all = Vec::new();
+		while let Some(meta) = stream.try_next().await.map_err(|_| unavailable())? {
+			let name = meta.location.to_string();
+			if !name.starts_with(prefix) {
+				continue;
+			}
+			validate_name(&name)?;
+			all.push(ObjectName {
+				name,
+				generation: Self::meta_generation(&meta)?,
+			});
+			if all.len() == 1001 {
+				break;
+			}
+		}
+		let next = (all.len() > 1000).then(|| {
+			all.pop();
+			all.last().expect("page item").name.clone()
+		});
+		Ok(ObjectPage { objects: all, next })
+	}
+
+	async fn delete(&self, name: &str, generation: &str) -> Result<()> {
+		use object_store::ObjectStoreExt as _;
+		validate_etag_generation(generation)?;
+		let path = Self::object_path(name)?;
+		match self.head_generation(name).await? {
+			None => return Ok(()),
+			Some(current) if current != generation => {
+				return Err(Error::Conflict("recovery object generation changed".into()));
+			}
+			Some(_) => {}
+		}
+		match self.store.delete(&path).await {
+			Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+			Err(_) => Err(unavailable()),
+		}
+	}
+}
+
+fn validate_etag_generation(value: &str) -> Result<()> {
+	if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
+		return Err(Error::Invalid("invalid recovery object generation".into()));
+	}
+	Ok(())
 }
 
 #[cfg(test)]

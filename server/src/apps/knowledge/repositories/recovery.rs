@@ -15,6 +15,7 @@ use std::{
 };
 
 pub(crate) mod history;
+pub(crate) mod object_store;
 
 const MAGIC: &[u8; 8] = b"AIDMEM01";
 pub(crate) const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -171,6 +172,41 @@ impl FileRecovery {
 		atomic_write(&self.directory.join("ledger.cbor"), &ledger)?;
 		self.load_units_locked(ledger)
 	}
+	fn require_serving_sync(&self) -> aidash_application::Result<()> {
+		// A busy lock, an unproven publication or a restore close memory until
+		// they end by themselves (ADR 0083), so they answer `MemoryClosed`
+		// and a Run waits for them (ADR 0129). A ledger that cannot be read is
+		// not something time fixes.
+		let _guard = self.serving_read_lock()?;
+		let ledger = self
+			.load_locked()
+			.map_err(|_| aidash_application::Error::SemanticUnavailable)?;
+		self.require_publication(ledger.epoch)
+			.map_err(|_| aidash_application::Error::MemoryClosed)?;
+		if ledger.restoring {
+			return Err(aidash_application::Error::MemoryClosed);
+		}
+		Ok(())
+	}
+	fn withdrawals_sync(
+		&self,
+		sources: &BTreeSet<uuid::Uuid>,
+	) -> aidash_application::Result<BTreeMap<uuid::Uuid, Vec<SourceRevocationKind>>> {
+		let _guard = self.read_lock()?;
+		let mut ledger = self.load_locked()?;
+		self.require_publication(ledger.epoch)?;
+		if ledger.restoring {
+			return Err(aidash_application::Error::MemoryClosed);
+		}
+		Ok(sources
+			.iter()
+			.map(|id| (*id, ledger.withdrawals.remove(id).unwrap_or_default()))
+			.collect())
+	}
+	fn epoch_sync(&self) -> aidash_application::Result<uuid::Uuid> {
+		let _guard = self.read_lock()?;
+		Ok(self.load_locked()?.epoch)
+	}
 }
 fn closed_while_busy(error: TryLockError) -> Error {
 	match error {
@@ -190,36 +226,21 @@ impl MemoryRecovery for FileRecovery {
 			.as_ref()
 			.map(|history| history.objects.clone())
 	}
-	fn require_serving(&self) -> aidash_application::Result<()> {
-		// A busy lock, an unproven publication or a restore close memory until
-		// they end by themselves (ADR 0083), so they answer `MemoryClosed`
-		// and a Run waits for them (ADR 0129). A ledger that cannot be read is
-		// not something time fixes.
-		let _guard = self.serving_read_lock()?;
-		let ledger = self
-			.load_locked()
-			.map_err(|_| aidash_application::Error::SemanticUnavailable)?;
-		self.require_publication(ledger.epoch)
-			.map_err(|_| aidash_application::Error::MemoryClosed)?;
-		if ledger.restoring {
-			return Err(aidash_application::Error::MemoryClosed);
-		}
-		Ok(())
+	async fn require_serving(&self) -> aidash_application::Result<()> {
+		let this = self.clone();
+		tokio::task::spawn_blocking(move || this.require_serving_sync())
+			.await
+			.map_err(|_| aidash_application::Error::SemanticUnavailable)?
 	}
-	fn withdrawals(
+	async fn withdrawals(
 		&self,
 		sources: &BTreeSet<uuid::Uuid>,
 	) -> aidash_application::Result<BTreeMap<uuid::Uuid, Vec<SourceRevocationKind>>> {
-		let _guard = self.read_lock()?;
-		let mut ledger = self.load_locked()?;
-		self.require_publication(ledger.epoch)?;
-		if ledger.restoring {
-			return Err(aidash_application::Error::MemoryClosed);
-		}
-		Ok(sources
-			.iter()
-			.map(|id| (*id, ledger.withdrawals.remove(id).unwrap_or_default()))
-			.collect())
+		let this = self.clone();
+		let sources = sources.clone();
+		tokio::task::spawn_blocking(move || this.withdrawals_sync(&sources))
+			.await
+			.map_err(|_| aidash_application::Error::SemanticUnavailable)?
 	}
 	async fn withdraw(
 		&self,
@@ -246,9 +267,11 @@ impl MemoryRecovery for FileRecovery {
 		atomic_write(&self.directory.join("ledger.cbor"), &ledger)?;
 		Ok(())
 	}
-	fn epoch(&self) -> aidash_application::Result<uuid::Uuid> {
-		let _guard = self.read_lock()?;
-		Ok(self.load_locked()?.epoch)
+	async fn epoch(&self) -> aidash_application::Result<uuid::Uuid> {
+		let this = self.clone();
+		tokio::task::spawn_blocking(move || this.epoch_sync())
+			.await
+			.map_err(|_| aidash_application::Error::SemanticUnavailable)?
 	}
 }
 fn storage_error(_: std::io::Error) -> Error {
@@ -294,7 +317,7 @@ pub(crate) fn decode<T: DeserializeOwned>(data: &[u8]) -> Result<T> {
 	}
 	Ok(value)
 }
-pub(crate) fn atomic_write<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
 	let mut data = Vec::new();
 	ciborium::ser::into_writer(value, &mut data)
 		.map_err(|_| Error::Invalid("memory recovery serialization failed".into()))?;
@@ -303,6 +326,14 @@ pub(crate) fn atomic_write<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 			"memory recovery file exceeds its declared size cap".into(),
 		));
 	}
+	let mut framed = Vec::with_capacity(40 + data.len());
+	framed.extend_from_slice(MAGIC);
+	framed.extend_from_slice(&Sha256::digest(&data));
+	framed.extend_from_slice(&data);
+	Ok(framed)
+}
+pub(crate) fn atomic_write<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+	let framed = encode(value)?;
 	let parent = path
 		.parent()
 		.ok_or_else(|| Error::Internal("memory recovery path has no parent".into()))?;
@@ -322,10 +353,7 @@ pub(crate) fn atomic_write<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 		options.mode(0o600);
 	}
 	let mut file = options.open(&temporary).map_err(storage_error)?;
-	file.write_all(MAGIC).map_err(storage_error)?;
-	file.write_all(&Sha256::digest(&data))
-		.map_err(storage_error)?;
-	file.write_all(&data).map_err(storage_error)?;
+	file.write_all(&framed).map_err(storage_error)?;
 	let sync = std::time::Instant::now();
 	file.sync_all().map_err(storage_error)?;
 	std::fs::rename(&temporary, path).map_err(storage_error)?;

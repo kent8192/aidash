@@ -82,7 +82,9 @@ pub(crate) async fn histories(
 	{
 		stored.entry(fence.source_id).or_default().push(fence);
 	}
-	let external = recovery.withdrawals(&epochs.keys().copied().collect())?;
+	let external = recovery
+		.withdrawals(&epochs.keys().copied().collect())
+		.await?;
 	for (id, epoch) in epochs {
 		let fences = stored.remove(id).unwrap_or_default();
 		let complete = fences.len() as i64 == *epoch
@@ -130,7 +132,7 @@ pub(super) async fn decide(
 	}
 	// A document without cited sources reads no withdrawal, so the restore gate
 	// is checked here for every document.
-	tx.pool().require_memory_serving()?;
+	tx.pool().require_memory_serving().await?;
 	if refs.is_empty() {
 		return Ok(Admission::Granted);
 	}

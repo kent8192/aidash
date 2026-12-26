@@ -690,18 +690,27 @@ impl Store {
 				working_memory,
 				worker_spool,
 			));
-		let memory_recovery = std::env::var_os("AIDASH_MEMORY_RECOVERY_DIR")
-			.map(|directory| {
-				crate::semantic::repositories::recovery::FileRecovery::from_env(
-					directory.into(),
-					deployment.to_string(),
-				)
-			})
-			.transpose()?
-			.map(|recovery| {
-				std::sync::Arc::new(recovery)
-					as std::sync::Arc<dyn aidash_application::ports::memory::MemoryRecovery>
-			});
+		let memory_recovery: Option<
+			std::sync::Arc<dyn aidash_application::ports::memory::MemoryRecovery>,
+		> = if let Some(object_recovery) =
+			crate::semantic::repositories::recovery::object_store::ObjectStorageRecovery::from_env(
+				deployment.to_string(),
+			)? {
+			Some(std::sync::Arc::new(object_recovery))
+		} else {
+			std::env::var_os("AIDASH_MEMORY_RECOVERY_DIR")
+				.map(|directory| {
+					crate::semantic::repositories::recovery::FileRecovery::from_env(
+						directory.into(),
+						deployment.to_string(),
+					)
+				})
+				.transpose()?
+				.map(|recovery| {
+					std::sync::Arc::new(recovery)
+						as std::sync::Arc<dyn aidash_application::ports::memory::MemoryRecovery>
+				})
+		};
 		if let Some(recovery) = &memory_recovery {
 			let _ = recovery.verify().await;
 		}

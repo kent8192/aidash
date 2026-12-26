@@ -58,7 +58,9 @@ pub(crate) fn active() -> SimpleExpr {
 }
 
 pub(super) fn expired() -> SimpleExpr {
-	Expr::col("lease_until").lte(now())
+	Expr::col("lease_until")
+		.is_null()
+		.or(Expr::col("lease_until").lte(now()))
 }
 
 pub(crate) fn busy() -> Error {
@@ -192,15 +194,14 @@ impl Runtime {
 
 	/// Check the local volume without holding an upload or quota row.
 	pub(crate) async fn check_part_volume(&self, bytes: i64) -> Result<()> {
-		self.prepare_storage().await?;
+		let _ = self.spool_directory().await?;
 		self.check_object_volume(bytes)
 	}
 
-	/// Staging files have no durable name. The DB reservation replaces the
-	/// local intent for tus and is recoverable even after losing the replica.
+	/// Staging files have no durable name. The DB reservation replaces local
+	/// intent files and is recoverable even after losing the replica (ADR 0266).
 	pub(crate) async fn upload_spool(&self) -> Result<tokio::fs::File> {
-		self.prepare_storage().await?;
-		let path = self.0.storage.clone();
+		let path = self.spool_directory().await?;
 		let file = tokio::task::spawn_blocking(move || tempfile::tempfile_in(path))
 			.await
 			.map_err(|error| Error::Internal(error.to_string()))??;
@@ -255,9 +256,6 @@ impl Runtime {
 				match self.release_row(pool, &tenant, id, Release::Expired).await {
 					Ok(Some(released)) => {
 						marked.extend(released.marked);
-						if let Err(error) = self.remove_upload_files(id).await {
-							tracing::warn!(%error, %id, "expired blob transfer files remain");
-						}
 					}
 					Ok(None) => held.push((tenant, id)),
 					Err(error) => {

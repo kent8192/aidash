@@ -33,12 +33,20 @@ impl NatsBus {
 			.ok_or_else(|| Error::Invalid("invalid node id".into()))?;
 		let stream_name = format!("AIDASH_{}", suffix.replace('-', "_"));
 		let subject = format!("aidash.{suffix}.events");
+		let num_replicas = std::env::var("AIDASH_NATS_EVENT_REPLICAS")
+			.or_else(|_| std::env::var("AIDASH_ACTIVATION_REPLICAS"))
+			.ok()
+			.and_then(|raw| raw.parse::<usize>().ok())
+			.filter(|&replicas| (1..=5).contains(&replicas))
+			.unwrap_or(1);
 		context
 			.get_or_create_stream(stream::Config {
 				name: stream_name.clone(),
 				subjects: vec![subject.clone()],
-				storage: stream::StorageType::File,
+				storage: stream::StorageType::Memory,
+				discard: stream::DiscardPolicy::New,
 				duplicate_window: Duration::from_secs(120),
+				num_replicas,
 				..Default::default()
 			})
 			.await
@@ -65,6 +73,7 @@ impl NatsBus {
 					ack_policy: AckPolicy::Explicit,
 					filter_subject: self.subject.clone(),
 					ack_wait: Duration::from_secs(30),
+					memory_storage: true,
 					..Default::default()
 				},
 			)

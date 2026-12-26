@@ -469,7 +469,6 @@ enum Scope {
 
 pub(crate) struct Access {
 	pub marketplace_audit: Option<serde_json::Value>,
-	pub core_gc_complete: bool,
 	pub(super) remote_read_cache: std::collections::BTreeMap<
 		(Uuid, String),
 		aidash_application::ports::federation::registry_reads::RemoteReads,
@@ -1552,7 +1551,6 @@ impl Access {
 		);
 		Self {
 			marketplace_audit: None,
-			core_gc_complete: false,
 			remote_read_cache: Default::default(),
 			unavailable_peers: Default::default(),
 			row_silence: None,
@@ -1827,7 +1825,6 @@ impl Access {
 	fn fork(lease: &Self, pool: &Pool, tx: AccessTransaction, inherited_lease: bool) -> Self {
 		Self {
 			marketplace_audit: None,
-			core_gc_complete: false,
 			remote_read_cache: Default::default(),
 			unavailable_peers: Default::default(),
 			row_silence: None,

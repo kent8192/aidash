@@ -139,9 +139,9 @@ impl Pool {
 	) -> Option<Arc<dyn aidash_application::ports::memory::MemoryRecovery>> {
 		self.memory_recovery.clone()
 	}
-	pub(crate) fn require_memory_serving(&self) -> Result<()> {
+	pub(crate) async fn require_memory_serving(&self) -> Result<()> {
 		match &self.memory_recovery {
-			Some(recovery) => Ok(recovery.require_serving()?),
+			Some(recovery) => Ok(recovery.require_serving().await?),
 			None => Err(Error::SemanticUnavailable),
 		}
 	}

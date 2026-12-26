@@ -29,8 +29,8 @@ async fn a_busy_ledger_or_an_open_restore_closes_serving_without_waiting() {
 		|| Arc::new(FileRecovery::new(dir.path().to_owned(), "aidash://ledger".into()).unwrap());
 	let recovery = open();
 	recovery.initialize().await.unwrap();
-	recovery.require_serving().unwrap();
-	let epoch = recovery.epoch().unwrap();
+	recovery.require_serving().await.unwrap();
+	let epoch = recovery.epoch().await.unwrap();
 	let closed = |result| {
 		assert!(matches!(
 			result,
@@ -47,23 +47,122 @@ async fn a_busy_ledger_or_an_open_restore_closes_serving_without_waiting() {
 	guard.try_lock().unwrap();
 	let reader = recovery.clone();
 	closed(
-		tokio::time::timeout(
-			std::time::Duration::from_secs(3),
-			tokio::task::spawn_blocking(move || reader.require_serving()),
-		)
-		.await
-		.expect("a serving check waited for the ledger")
-		.unwrap(),
+		tokio::time::timeout(std::time::Duration::from_secs(3), reader.require_serving())
+			.await
+			.expect("a serving check waited for the ledger"),
 	);
 	drop(guard);
 
 	// A fresh process must see the gate that a restore closed.
 	recovery.gate(true, epoch).unwrap();
 	let restarted = open();
-	closed(restarted.require_serving());
+	closed(restarted.require_serving().await);
 	assert!(restarted.gate(false, uuid::Uuid::new_v4()).is_err());
-	closed(restarted.require_serving());
+	closed(restarted.require_serving().await);
 	restarted.gate(false, epoch).unwrap();
-	restarted.require_serving().unwrap();
-	assert_eq!(restarted.epoch().unwrap(), epoch);
+	restarted.require_serving().await.unwrap();
+	assert_eq!(restarted.epoch().await.unwrap(), epoch);
+}
+
+#[tokio::test]
+async fn object_storage_recovery_has_zero_cross_pod_stale_window_and_step_memoization() {
+	use super::object_store::{ObjectStorageRecovery, with_step_memo};
+	let backend = Arc::new(aidash_integrations::recovery::ObjectStoreRecoveryObjects::in_memory());
+	let pod_a =
+		ObjectStorageRecovery::new("aidash://stateless-home".into(), backend.clone()).unwrap();
+	let pod_b =
+		ObjectStorageRecovery::new("aidash://stateless-home".into(), backend.clone()).unwrap();
+
+	// Closed before initialization.
+	assert!(pod_a.require_serving().await.is_err());
+	pod_a.initialize().await.unwrap();
+	assert!(matches!(pod_b.initialize().await, Err(Error::Conflict(_))));
+
+	let epoch = pod_a.epoch().await.unwrap();
+	assert_eq!(pod_b.epoch().await.unwrap(), epoch);
+	pod_b.require_serving().await.unwrap();
+
+	// Pod A withdraws a source; Pod B observes it immediately on its very next operation.
+	let source_one = uuid::Uuid::new_v4();
+	let source_two = uuid::Uuid::new_v4();
+	let sources = BTreeSet::from([source_one, source_two]);
+	assert_eq!(
+		pod_b
+			.withdrawals(&sources)
+			.await
+			.unwrap()
+			.get(&source_one)
+			.unwrap(),
+		&Vec::<SourceRevocationKind>::new()
+	);
+	pod_a
+		.withdraw(source_one, &[], &SourceRevocationKind::Deletion)
+		.await
+		.unwrap();
+	assert_eq!(
+		pod_b
+			.withdrawals(&sources)
+			.await
+			.unwrap()
+			.get(&source_one)
+			.unwrap(),
+		&vec![SourceRevocationKind::Deletion]
+	);
+
+	// Step-scoped memoization reuses the snapshot within a single step while another Pod writes,
+	// and a new step refreshes immediately.
+	with_step_memo(async {
+		assert_eq!(
+			pod_b
+				.withdrawals(&sources)
+				.await
+				.unwrap()
+				.get(&source_two)
+				.unwrap(),
+			&Vec::<SourceRevocationKind>::new()
+		);
+		// Run Pod A's withdrawal on a separate task so it does not clear Pod B's task-local step memo.
+		let writer = pod_a.clone();
+		tokio::spawn(async move {
+			writer
+				.withdraw(source_two, &[], &SourceRevocationKind::Erasure)
+				.await
+				.unwrap();
+		})
+		.await
+		.unwrap();
+		// Same step reuses memoized generation snapshot.
+		assert_eq!(
+			pod_b
+				.withdrawals(&sources)
+				.await
+				.unwrap()
+				.get(&source_two)
+				.unwrap(),
+			&Vec::<SourceRevocationKind>::new()
+		);
+	})
+	.await;
+	// Next step sees the new generation immediately with zero stale-cache window across steps.
+	with_step_memo(async {
+		assert_eq!(
+			pod_b
+				.withdrawals(&sources)
+				.await
+				.unwrap()
+				.get(&source_two)
+				.unwrap(),
+			&vec![SourceRevocationKind::Erasure]
+		);
+	})
+	.await;
+
+	// Restore gate closes Pod B immediately on the next check.
+	pod_a.gate(true, epoch).await.unwrap();
+	assert!(matches!(
+		pod_b.require_serving().await,
+		Err(aidash_application::Error::MemoryClosed)
+	));
+	pod_a.gate(false, epoch).await.unwrap();
+	pod_b.require_serving().await.unwrap();
 }

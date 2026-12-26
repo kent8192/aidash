@@ -392,17 +392,6 @@ async fn the_bytes_of_a_stopped_writer_are_collected_from_its_reservation(
 	.execute(store.pool.in_scope(&scope))
 	.await
 	.unwrap();
-	let sweep = store.clone();
-	blob_io(move |outside| {
-		Box::pin(async move {
-			sweep
-				.capabilities
-				.reconcile_orphan_batch(outside, &sweep.pool, &mut None)
-				.await
-		})
-	})
-	.await
-	.unwrap();
 	let reservations = async || {
 		native::query_scalar::<uuid::Uuid>(
 			&Query::select()
@@ -434,8 +423,6 @@ async fn the_bytes_of_a_stopped_writer_are_collected_from_its_reservation(
 			.generations("acme", digest(bytes).parse().unwrap())
 			.is_empty()
 	);
-	assert!(!store.capabilities.object_path(id).exists());
-	assert!(!root.path().join(".intents").join(id.to_string()).exists());
 }
 
 fn db_error(
