@@ -329,6 +329,36 @@ pub async fn note_outside_version(
 	))
 }
 
+/// Reacquire the Run's authority, including pinned and intrinsic `tool.invoke`
+/// permission, before preparing or dispatching a Journal Query cell outside the
+/// step (#2289).
+pub(crate) async fn journal_query_access(store: &Store, run: &Run) -> Result<Access> {
+	let mut access = required_access_for_run(store, &run.metadata(), true).await?;
+	if let Err(error) = invoke_journal_query(&mut access, run).await {
+		return access.finish(Err(error)).await;
+	}
+	Ok(access)
+}
+
+async fn invoke_journal_query(access: &mut Access, run: &Run) -> Result<()> {
+	invoke_run_tool(access, run, "journal_query").await?;
+	// `agent.rs` offers Journal Query intrinsically under `builtin:journal_query`
+	// even when `binding_snapshot` has no descriptor binding for it, so enforce
+	// `tool.invoke` on the builtin identity alongside any pinned catalog binding.
+	let resource = access.resource("tool", "builtin:journal_query", serde_json::json!({}));
+	match access.require(&resource, "tool.invoke").await {
+		Ok(()) => Ok(()),
+		Err(Error::ForbiddenBecause(_) | Error::Unauthorized) => {
+			Err(aidash_application::authorization::catalog::policy_refusal(
+				"journal_query",
+				"tool.invoke",
+			)
+			.into())
+		}
+		Err(error) => Err(error),
+	}
+}
+
 /// [`access_for_run`] for a caller that has nothing to do without the authority.
 pub(crate) async fn required_access_for_run(
 	store: &Store,
