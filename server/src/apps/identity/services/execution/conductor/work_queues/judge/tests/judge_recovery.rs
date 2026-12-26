@@ -828,6 +828,82 @@ async fn cancel_task_for_test(store: &crate::store::Store, scope: &TenancyScope,
 }
 
 #[rstest::rstest]
+#[case::confirmed_rollback(false)]
+#[case::unconfirmed_rollback(true)]
+#[tokio::test]
+async fn a_failed_dispatch_mirror_allows_inference_only_after_disposal(
+	#[future] database: DatabaseFixture,
+	#[case] disconnect: bool,
+) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		mut access,
+		mut saved,
+		..
+	} = judge_pair(&database, Some("Verify the page.")).await;
+	seed_creator_stint(&mut access, creator).await;
+	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
+	access.finish(Ok(())).await.unwrap();
+	insert_active_subnode(&fed.store, &scope, card, creator).await;
+	let snapshot =
+		rooted(async |outside| evidence::collect(outside, &fed, &scope, &candidate, false).await)
+			.await
+			.unwrap();
+
+	// Fixture-only trigger DDL targets the Journal mirror after the dispatch
+	// receipt commits. Only the failing write's own connection can be lost.
+	let failure = if disconnect {
+		"PERFORM pg_terminate_backend(pg_backend_pid());"
+	} else {
+		"RAISE EXCEPTION 'mirror refused';"
+	};
+	sqlx::raw_sql(&format!(
+		r#"
+		CREATE FUNCTION refuse_judge_mirror() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			{failure}
+			RETURN NEW;
+		END $$;
+		CREATE TRIGGER refuse_judge_mirror BEFORE INSERT ON subnode_journal_events
+			FOR EACH ROW WHEN (NEW.dedup_key LIKE 'judge-lease:%:AuthorizeDispatch')
+			EXECUTE FUNCTION refuse_judge_mirror();
+		"#
+	))
+	.execute(&database.owner_connection.clone().into_postgres().unwrap())
+	.await
+	.unwrap();
+	let stub = Arc::new(Stub(AtomicUsize::new(0)));
+	let (result, usable) = rooted(async |outside| {
+		let result =
+			run_item_goal_judge(outside, &fed, &scope, &candidate, &snapshot, false, &|_| {
+				Ok(stub.clone())
+			})
+			.await;
+		(result, outside.is_usable())
+	})
+	.await;
+	if disconnect {
+		assert!(!usable);
+		assert!(result.unwrap_err().is_database());
+		assert_eq!(stub.0.load(Ordering::SeqCst), 0);
+		let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+		assert_eq!(
+			candidate.classify_attempt_state(&mut *tx).await.unwrap(),
+			AttemptState::DispatchedOutcomeUnknown
+		);
+		tx.rollback().await.unwrap();
+	} else {
+		assert!(usable);
+		assert!(matches!(result.unwrap(), Decision::Verdict(_)));
+		assert_eq!(stub.0.load(Ordering::SeqCst), 1);
+	}
+}
+
+#[rstest::rstest]
 #[tokio::test]
 async fn normal_entry_point_retries_55p03_handoff_once_and_settles_via_card_writer(
 	#[future] database: DatabaseFixture,
