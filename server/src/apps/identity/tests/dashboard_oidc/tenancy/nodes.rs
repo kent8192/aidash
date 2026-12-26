@@ -763,14 +763,13 @@ async fn retained_drive_bytes_management_list_stays_consistent_during_concurrent
 		"source Drive row must exist before move"
 	);
 
-	let move_fut = common::request(
+	let mut move_fut = Box::pin(common::request(
 		&d.app,
 		&token,
 		"POST",
 		&drive,
 		json!({"action":"move", "destination":destination, "confirm":true}),
-	);
-	tokio::pin!(move_fut);
+	));
 
 	// Wait until PostgreSQL confirms the Move transaction is blocked on the Drive row lock.
 	let waiting_on_lock = async {
@@ -805,7 +804,7 @@ async fn retained_drive_bytes_management_list_stays_consistent_during_concurrent
 	};
 	let ((), move_res, list_a, list_b, list_c, other_res) = tokio::join!(
 		release_fut,
-		&mut move_fut,
+		move_fut,
 		list_one(barrier.clone(), management.clone()),
 		list_one(barrier.clone(), management.clone()),
 		list_one(barrier.clone(), management.clone()),
