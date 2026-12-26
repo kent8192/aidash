@@ -178,6 +178,28 @@ impl Executor<'_> {
 				Some(digest) => digest.clone(),
 				None => judge_input_digest(evidence, answer)?,
 			};
+			let mut verified_reads = evidence.verified_reads.clone();
+			for delivery in &run.context.source_deliveries {
+				verified_reads.push(aidash_domain::goal::evidence::VerifiedReadDigest {
+					path: format!("source:{}", delivery.identity.key()),
+					content_digest: delivery.content_digest.clone(),
+				});
+			}
+			for image in &run.context.accepted_page_images {
+				verified_reads.push(aidash_domain::goal::evidence::VerifiedReadDigest {
+					path: format!("page:{}:{}", image.origin.source_ref(), image.page),
+					content_digest: format!("{}:{}", image.source_digest, image.page_image),
+				});
+			}
+			let mut verified_publications = evidence.verified_publications.clone();
+			for outside in &evidence.outside_versions {
+				verified_publications.push(
+					aidash_domain::goal::evidence::VerifiedPublicationDigest {
+						destination: format!("{}:{}", outside.system, outside.item),
+						content_digest: outside.version.clone(),
+					},
+				);
+			}
 			budget.record_not_yet(
 				&LogicalJudgmentKey {
 					subject: JudgmentSubject::StandaloneRun {
@@ -190,7 +212,8 @@ impl Executor<'_> {
 				ProgressEvidenceFingerprint::compute(&ProgressFingerprintInput {
 					evidence: Some(evidence),
 					attachment_digests: &evidence.attachment_digests,
-					..Default::default()
+					verified_reads: &verified_reads,
+					verified_publications: &verified_publications,
 				}),
 			)?;
 			progress.consecutive_not_yet = budget.stalled();

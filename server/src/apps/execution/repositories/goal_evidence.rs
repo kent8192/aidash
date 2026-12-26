@@ -17,7 +17,7 @@ use aidash_domain::{
 	drive::Authority as DriveAuthority,
 	goal::evidence::{
 		self, Attachment, AttachmentDigest, CommandResult, Evidence, PublishAttempt,
-		PublishFailure, PublishedFile,
+		PublishFailure, PublishedFile, VerifiedPublicationDigest,
 	},
 	identity::tenant_administration::{NODE_ADMINISTER, NODE_USE},
 	nodes::NodeName,
@@ -50,7 +50,7 @@ pub(super) async fn collect(
 		let tenant = scope
 			.tenant_name()
 			.ok_or(Error::Internal("a local Run has no Tenant scope".into()))?;
-		let (publishes, files) = store
+		let (publishes, (files, verified_publications)) = store
 			.pool
 			.scoped_with(outside, scope, async |tx| {
 				let publishes =
@@ -60,7 +60,7 @@ pub(super) async fn collect(
 					drives::repository::published_files(&mut **tx, tenant.as_str(), run.task_id)
 						.await?
 				} else {
-					Vec::new()
+					(Vec::new(), Vec::new())
 				};
 				Ok((publishes, files))
 			})
@@ -68,6 +68,7 @@ pub(super) async fn collect(
 		evidence.publishes.extend(publishes);
 		if goal.is_some() {
 			evidence.files = files;
+			evidence.verified_publications = verified_publications;
 		}
 	}
 	evidence
@@ -132,7 +133,10 @@ pub(crate) async fn item_record(
 	};
 	if run.is_local(store.deployment.as_str()) {
 		collect_run_publishes(access, tenant.as_str(), run, &mut evidence.publishes).await?;
-		evidence.files = collect_run_published_files(access, tenant.as_str(), run).await?;
+		let (files, verified_publications) =
+			collect_run_published_files(access, tenant.as_str(), run).await?;
+		evidence.files = files;
+		evidence.verified_publications = verified_publications;
 	}
 	evidence
 		.publishes
@@ -336,7 +340,7 @@ async fn collect_run_published_files(
 	access: &mut Access,
 	tenant: &str,
 	run: &Run,
-) -> Result<Vec<PublishedFile>> {
+) -> Result<(Vec<PublishedFile>, Vec<VerifiedPublicationDigest>)> {
 	let entries = Alias::new("drive_entries");
 	let versions = Alias::new("drive_versions");
 	let mut query = Query::select();
@@ -375,6 +379,7 @@ async fn collect_run_published_files(
 		.fetch_all(&mut **access.tx)
 		.await?;
 	let mut files = Vec::with_capacity(rows.len());
+	let mut publications = Vec::with_capacity(rows.len());
 	for row in rows {
 		let entry_id: Uuid = row.try_get("id")?;
 		if !drives::repository::source_visible(access, entry_id).await? {
@@ -388,6 +393,10 @@ async fn collect_run_published_files(
 		let added_in_version: i64 = row.try_get("added_in_version")?;
 		let bytes = u64::try_from(size)
 			.map_err(|_| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible))?;
+		publications.push(VerifiedPublicationDigest {
+			destination: path.clone(),
+			content_digest: digest.clone(),
+		});
 		files.push(PublishedFile {
 			path,
 			bytes,
@@ -395,7 +404,7 @@ async fn collect_run_published_files(
 			digest: digest.chars().take(12).collect(),
 		});
 	}
-	Ok(files)
+	Ok((files, publications))
 }
 
 async fn collect_run_outside_versions(

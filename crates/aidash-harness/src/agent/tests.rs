@@ -327,6 +327,9 @@ struct State {
 	duty_script: aidash_domain::duties::scripts::TaskScript,
 	outage_turn: Mutex<aidash_application::ports::activation::OutageTurn>,
 	goal_attachment_digests: Mutex<VecDeque<Vec<aidash_domain::goal::evidence::AttachmentDigest>>>,
+	goal_verified_reads: Mutex<VecDeque<Vec<aidash_domain::goal::evidence::VerifiedReadDigest>>>,
+	goal_verified_publications:
+		Mutex<VecDeque<Vec<aidash_domain::goal::evidence::VerifiedPublicationDigest>>>,
 }
 impl Backend {
 	fn record(&self, name: &'static str) {
@@ -1926,6 +1929,20 @@ impl ExecutionEnvironment for Backend {
 			.unwrap()
 			.pop_front()
 			.unwrap_or_default();
+		let verified_reads = self
+			.0
+			.goal_verified_reads
+			.lock()
+			.unwrap()
+			.pop_front()
+			.unwrap_or_default();
+		let verified_publications = self
+			.0
+			.goal_verified_publications
+			.lock()
+			.unwrap()
+			.pop_front()
+			.unwrap_or_default();
 		let attachments = attachment_digests
 			.iter()
 			.map(|digest| aidash_domain::goal::evidence::Attachment {
@@ -1937,6 +1954,8 @@ impl ExecutionEnvironment for Backend {
 			publishes: run.context.publish_failures.iter().rev().cloned().collect(),
 			attachments,
 			attachment_digests,
+			verified_reads,
+			verified_publications,
 			commands: goal
 				.map(aidash_domain::goal::evidence::named_commands)
 				.unwrap_or_default()
@@ -2423,6 +2442,8 @@ fn fixture() -> Fixture {
 		duty_script: Default::default(),
 		outage_turn: Mutex::new(aidash_application::ports::activation::OutageTurn::Now),
 		goal_attachment_digests: Mutex::new(VecDeque::new()),
+		goal_verified_reads: Mutex::new(VecDeque::new()),
+		goal_verified_publications: Mutex::new(VecDeque::new()),
 	}));
 	Fixture { backend, run }
 }
