@@ -1765,7 +1765,10 @@ impl<'a> Executor<'a> {
 			}
 			// Only cancellation interrupts a summary: no input sequence is newer
 			// than `i64::MAX`, and new input does not change the summarized range.
-			let winner = group.join_first().await;
+			let winner = group
+				.join_first_unless_draining()
+				.await
+				.ok_or(Error::TransactionPending)?;
 			winner.apply_refusal_note();
 			let result = match winner.value {
 				SummaryRace::Interrupted(interrupted) => match interrupted {
@@ -3570,15 +3573,16 @@ impl<'a> Executor<'a> {
 					let infer_request = request.clone();
 					let mut infer_retry = std::mem::take(&mut plan_retry);
 					let run_id = run.id;
+					let (recheck, refusal) = InferenceRecheck::start(outside, guard, Some(std::sync::Arc::clone(&progress))).await?;
 					let mut group: aidash_application::TaskGroup<StepRace> = aidash_application::TaskGroup::new();
 					if let Err(error) = group.try_spawn_with_context(
 						outside,
 						independent_child_context(),
 						async move { StepRace::Interrupted(interruption_watch.await) },
 					) {
+						recheck.finish().await?;
 						return Err(Error::Conflict(error.to_string()));
 					}
-					let (recheck, refusal) = InferenceRecheck::start(outside, guard, Some(std::sync::Arc::clone(&progress))).await?;
 					if let Some(refusal) = refusal
 						&& let Err(error) = group.try_spawn_with_context(
 							outside,
@@ -3590,6 +3594,7 @@ impl<'a> Executor<'a> {
 						)
 					{
 						group.abort_and_join().await;
+						recheck.finish().await?;
 						return Err(Error::Conflict(error.to_string()));
 					}
 					let provider_scope = std::sync::Arc::clone(&task_scope);
@@ -3612,6 +3617,7 @@ impl<'a> Executor<'a> {
 							},
 						) {
 							group.abort_and_join().await;
+							recheck.finish().await?;
 							return Err(Error::Conflict(error.to_string()));
 						}
 						flush_group = Some(fg);
@@ -3652,14 +3658,18 @@ impl<'a> Executor<'a> {
 						if let Some(fg) = flush_group {
 							fg.abort_and_join().await;
 						}
+						recheck.finish().await?;
 						return Err(Error::Conflict(error.to_string()));
 					}
-					let winner = group.join_first().await;
+					let winner = group.join_first_unless_draining().await;
 					if let Some(fg) = flush_group {
 						fg.abort_and_join().await;
 					}
-					winner.apply_refusal_note()
-;
+					let Some(winner) = winner else {
+						recheck.finish().await?;
+						return Err(Error::TransactionPending);
+					};
+					winner.apply_refusal_note();
 					// Drain only a check that already started, never the next timer.
 					// The provider may have billed this response even if access was revoked.
 					let mut checked = recheck.finish().await;
@@ -6547,7 +6557,12 @@ impl InferenceRecheck {
 			return Ok(());
 		};
 		let _ = stop.send(());
-		let checked = group.join_first().await;
+		// The worker may have been retired while the check was running.
+		// Cancellation by its supervisor is neither approval nor a child panic.
+		let checked = group
+			.join_first_unless_draining()
+			.await
+			.ok_or(Error::TransactionPending)?;
 		match checked.value {
 			Some(_) => {
 				checked.apply_refusal_note();
