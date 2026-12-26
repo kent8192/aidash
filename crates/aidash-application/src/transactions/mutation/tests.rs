@@ -84,7 +84,7 @@ struct Scope {
 	failure: Option<&'static str>,
 	calls: Vec<&'static str>,
 	keys: Vec<String>,
-	outputs: Vec<(Uuid, Uuid, String, Uuid)>,
+	producers: Vec<Option<Uuid>>,
 	events: Vec<(Option<Uuid>, String, Value)>,
 	/// The Runs whose Subnode end was locked, with the events appended by then.
 	end_locks: Vec<(Uuid, usize)>,
@@ -101,7 +101,7 @@ fn scope(task: Task, run: RawRun) -> Scope {
 		failure: None,
 		calls: vec![],
 		keys: vec![],
-		outputs: vec![],
+		producers: vec![],
 		events: vec![],
 		end_locks: vec![],
 	}
@@ -149,9 +149,11 @@ impl MutationScope for Scope {
 		task: &Task,
 		text: &str,
 		key: &str,
+		producer: Option<Uuid>,
 	) -> Result<(Task, Message)> {
 		self.call("complete_task")?;
 		self.keys.push(key.into());
+		self.producers.push(producer);
 		let mut saved = task.clone();
 		saved.status = aidash_domain::TaskStatus::Completed;
 		saved.revision += 1;
@@ -174,11 +176,6 @@ impl MutationScope for Scope {
 		self.call("source")?;
 		assert_eq!(task, self.task.id);
 		Ok(self.source)
-	}
-	async fn record_output(&mut self, run: Uuid, thread: Uuid, kind: &str, id: Uuid) -> Result<()> {
-		self.call("output")?;
-		self.outputs.push((run, thread, kind.into(), id));
-		Ok(())
 	}
 	async fn lock_run(&mut self, id: Uuid) -> Result<(RawRun, bool)> {
 		self.call("run")?;
@@ -298,24 +295,15 @@ async fn task_completion_keeps_provenance_and_event_after_the_selective_write(mu
 	.unwrap();
 	let key = format!("atomic:{}:task:{}", manifest.id, scope.task.id);
 	assert_eq!(scope.keys.as_slice(), std::slice::from_ref(&key));
-	assert_eq!(
-		scope.outputs,
-		[(
-			Uuid::from_u128(6),
-			scope.task.thread_id,
-			"message".into(),
-			Uuid::from_u128(8)
-		)]
-	);
+	assert_eq!(scope.producers, [Some(Uuid::from_u128(6))]);
 	assert_eq!(
 		scope.calls,
 		[
 			"task",
 			"children",
 			"delegation",
-			"complete_task",
 			"source",
-			"output",
+			"complete_task",
 			"event"
 		]
 	);
@@ -480,8 +468,8 @@ async fn execution_event_preserves_raw_usage_and_home_visibility(
 }
 
 #[rstest]
-#[case::source("source", & ["task", "children", "delegation", "complete_task", "source"])]
-#[case::provenance("output", & ["task", "children", "delegation", "complete_task", "source", "output"])]
+#[case::source("source", & ["task", "children", "delegation", "source"])]
+#[case::publication("complete_task", & ["task", "children", "delegation", "source", "complete_task"])]
 #[tokio::test]
 async fn provenance_failures_stop_event_publication(
 	mut scope: Scope,
@@ -584,7 +572,7 @@ async fn delegated_completion_is_checked_through_the_executors_claims(
 	let result = apply(&mut scope, HOME, &share).await;
 	if claimed {
 		result.unwrap();
-		assert!(scope.calls.contains(&"complete_task"));
+		assert_eq!(scope.producers, [None]);
 	} else {
 		assert_eq!(
 			result.unwrap_err().to_string(),

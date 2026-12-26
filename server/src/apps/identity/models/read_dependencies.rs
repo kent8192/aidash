@@ -161,6 +161,8 @@ impl AuthorizationCatalog {
 impl AuthorizationRunRead {
 	/// The historical execution grant is not proof that Home still exists.
 	/// Hold the same-Tenant Thread through journaling, at both native writers.
+	/// The lock is as strong as an authority check's: the transaction can check
+	/// another recipient on this Thread later, and a held lock is never raised.
 	pub(crate) async fn lock_source_in(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
@@ -175,7 +177,7 @@ impl AuthorizationRunRead {
 			tx,
 			LockResource::AuthorizationThreads,
 			keys,
-			LockMode::KeyShare,
+			LockMode::Share,
 			behavior,
 			Query::select()
 				.column(Alias::new("thread_id"))

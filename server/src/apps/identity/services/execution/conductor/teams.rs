@@ -163,6 +163,14 @@ pub(crate) async fn prelock_root(
 	set_local(&mut **access.tx, "lock_timeout", previous).await
 }
 
+/// Holds the Tenant's policy before the first Card. A call under a worker's
+/// lease does not hold it yet, and a notice it delivers later checks the
+/// recipient's authority (ADR 0256).
+pub(super) async fn hold_policy(access: &mut Access) -> Result<()> {
+	let tenant = access.identity.tenant.clone();
+	crate::authorization::Authorization::hold(access.tx.native_mut(), &tenant).await
+}
+
 /// Take the head of a Card, then those of its open Subnodes, and then their
 /// Thread rows (ADR 0256). The plan stops and restarts Subnodes after it
 /// locked the Conductor's Task, and Thread rows come before Tasks. A Subnode
@@ -180,6 +188,7 @@ pub(super) async fn prelock_plan(access: &mut Access, card: Uuid) -> Result<()> 
 	.scalar_all(&mut **access.tx)
 	.await?;
 	cards.push(card);
+	hold_policy(access).await?;
 	let cards = crate::database::lock_order::SortedIds::new(cards);
 	crate::apps::execution::models::CardHead::lock_all_ordered(
 		&mut **access.tx,
@@ -236,6 +245,7 @@ async fn root_available(
 		// Card writers wait their turn on the Card's head (ADR 0222), then on
 		// the Thread row that Task triggers still lock until #1847's PR 4.
 		limit_root_lock(access, deadline).await?;
+		hold_policy(access).await?;
 		if !crate::apps::execution::models::CardHead::lock_ordered(&mut **access.tx, root).await? {
 			return Ok(false);
 		}
