@@ -8696,12 +8696,26 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 	.execute(&mut *tx)
 	.await
 	.unwrap();
+	let mut legacy_gen_template = legacy_agent("gen-agent");
+	legacy_gen_template["config"]["bindings"]
+		.as_array_mut()
+		.unwrap()
+		.push(json!({
+			"kind": "tool",
+			"target": {"registry_deployment": "aidash://fixture", "id": "aidash.capability_load", "version": "1.0.0"},
+			"narrow": {}
+		}));
 	let legacy_generation_spec = json!({
-		"template": {
-			"config": legacy_agent("gen-agent")["config"]
-		}
+		"template": legacy_gen_template
 	});
 	sqlx::query("INSERT INTO public.authorization_bundles (tenant, revision, document) VALUES ('acme', 1, '{\"tenant\":\"acme\",\"subjects\":{},\"policies\":[]}'::jsonb) ON CONFLICT DO NOTHING")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let gen_cred = Uuid::new_v4();
+	sqlx::query("INSERT INTO public.authorization_credentials (id, tenant, subject, token_hash, expires_at, issued_by) VALUES ($1, 'acme', 'alice', $2, now() + interval '1 hour', 'fixture')")
+		.bind(gen_cred)
+		.bind(vec![0_u8; 32])
 		.execute(&mut *tx)
 		.await
 		.unwrap();
@@ -8716,6 +8730,20 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 		"INSERT INTO public.generation_policy_history (tenant, policy_id, revision, spec, actor) VALUES ('acme', 'legacy-gen-policy', 1, $1, 'alice')",
 	)
 	.bind(&legacy_generation_spec)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	let gen_req_id = Uuid::new_v4();
+	let gen_node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	sqlx::query(
+		"INSERT INTO public.generation_requests (id, tenant, policy_id, policy_revision, task_id, thread_id, credential_id, root_subject, subject_chain, agent_id, agent_version, definition, status, reason, depth, quota_released, expires_at, home_node, node, foreign_intent) VALUES ($1, 'acme', 'legacy-gen-policy', 1, $2, $3, $4, 'alice', ARRAY['alice'], 'gen-agent', '1.0.0', $5, 'QUEUED', 'migration fixture', 1, false, now() + interval '1 hour', 'aidash://fixture', $6, '{}'::jsonb)",
+	)
+	.bind(gen_req_id)
+	.bind(Uuid::new_v4())
+	.bind(Uuid::new_v4())
+	.bind(gen_cred)
+	.bind(&legacy_generation_spec["template"])
+	.bind(&gen_node)
 	.execute(&mut *tx)
 	.await
 	.unwrap();
@@ -8748,15 +8776,22 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 	.fetch_one(&mut *tx)
 	.await
 	.unwrap();
-	let gen_policy_cfg: Value = sqlx::query_scalar(
-		"SELECT spec#>'{template,config}' FROM public.generation_policies WHERE tenant = 'acme' AND id = 'legacy-gen-policy'",
+	let gen_policy_entry: Value = sqlx::query_scalar(
+		"SELECT spec->'template' FROM public.generation_policies WHERE tenant = 'acme' AND id = 'legacy-gen-policy'",
 	)
 	.fetch_one(&mut *tx)
 	.await
 	.unwrap();
-	let gen_history_cfg: Value = sqlx::query_scalar(
-		"SELECT spec#>'{template,config}' FROM public.generation_policy_history WHERE tenant = 'acme' AND policy_id = 'legacy-gen-policy' AND revision = 1",
+	let gen_history_entry: Value = sqlx::query_scalar(
+		"SELECT spec->'template' FROM public.generation_policy_history WHERE tenant = 'acme' AND policy_id = 'legacy-gen-policy' AND revision = 1",
 	)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	let gen_req_entry: Value = sqlx::query_scalar(
+		"SELECT definition FROM public.generation_requests WHERE tenant = 'acme' AND id = $1",
+	)
+	.bind(gen_req_id)
 	.fetch_one(&mut *tx)
 	.await
 	.unwrap();
@@ -8770,13 +8805,23 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 		assert_eq!(bindings.len(), 1, "{cfg}");
 		assert_eq!(bindings[0]["target"]["id"], "aidash.file_read");
 	}
-	for cfg in [gen_policy_cfg, gen_history_cfg] {
+	for entry_val in [gen_policy_entry, gen_history_entry, gen_req_entry] {
+		assert!(
+			entry_val.get("binding_normalization").is_none(),
+			"entry-level rewrite must clear stale binding_normalization: {entry_val}"
+		);
+		let cfg = &entry_val["config"];
 		assert_eq!(cfg["exposure"], json!({"version": "deferred@1"}));
 		let bindings = cfg["bindings"].as_array().unwrap();
-		assert_eq!(bindings.len(), 1, "{cfg}");
+		assert_eq!(bindings.len(), 2, "{cfg}");
 		assert_eq!(bindings[0]["target"]["id"], "aidash.file_read");
+		assert_eq!(bindings[1]["target"]["id"], "aidash.capability_load");
+		assert_eq!(
+			bindings[1]["target"]["version"], "1.1.0",
+			"generation templates and queued definitions must re-pin 1.0.0 exposure tools to 1.1.0"
+		);
 		let parsed: aidash_domain::registry::AgentConfig =
-			serde_json::from_value(cfg).expect("migrated generation policy template must decode");
+			serde_json::from_value(cfg.clone()).expect("migrated generation template must decode");
 		assert_eq!(
 			parsed.exposure_policy(),
 			aidash_domain::exposure::ExposurePolicy::Deferred
@@ -9199,12 +9244,45 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 		"{refused_draft}"
 	);
 
-	// Clearing the remaining post-0138 draft normalization allows rollback and re-apply to roundtrip cleanly.
-	let mut reset_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+	// Clearing the remaining post-0138 draft normalization exposes the generation_requests
+	// / generation_policies / generation_policy_history guards (which already hold re-pinned 1.1.0 bindings).
+	let mut reset_draft_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
 		.await
 		.unwrap();
 	sqlx::query(
 		"UPDATE public.agent_drafts SET entry = entry - 'binding_normalization' WHERE tenant = 'acme' AND entry->>'id' = 'draft-agent'",
+	)
+	.execute(&mut *reset_draft_tx)
+	.await
+	.unwrap();
+	reset_draft_tx.commit().await.unwrap();
+
+	let refused_gen_req = executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap_err();
+	assert!(
+		refused_gen_req
+			.to_string()
+			.contains("generation_requests pin post-0138 exposure tools without capability_unload"),
+		"{refused_gen_req}"
+	);
+
+	// Clearing post-0138 generation rows allows rollback and re-apply to roundtrip cleanly.
+	let mut reset_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	sqlx::query("DELETE FROM public.generation_requests WHERE tenant = 'acme' AND id = $1")
+		.bind(gen_req_id)
+		.execute(&mut *reset_tx)
+		.await
+		.unwrap();
+	sqlx::query("DELETE FROM public.generation_policy_history WHERE tenant = 'acme' AND policy_id = 'legacy-gen-policy'")
+		.execute(&mut *reset_tx)
+		.await
+		.unwrap();
+	sqlx::query(
+		"DELETE FROM public.generation_policies WHERE tenant = 'acme' AND id = 'legacy-gen-policy'",
 	)
 	.execute(&mut *reset_tx)
 	.await

@@ -669,3 +669,49 @@ async fn an_earlier_release_of_the_builtin_memory_stays_readable(
 	assert!(!visible(&mut scope, &run).await.unwrap());
 	restored(&scope);
 }
+
+#[rstest]
+#[tokio::test]
+async fn retired_capability_unload_definition_does_not_block_foreign_run_read(
+	mut scope: Scope,
+	run: RunMetadata,
+) {
+	let unload: Entry = serde_json::from_value(json!({
+		"id": "aidash.capability_unload",
+		"version": "1.0.0",
+		"kind": "tool",
+		"name": {"en": "Unload capability"},
+		"description": {"en": "Retired pre-0138 builtin"},
+		"schema": {},
+		"config": {
+			"registry_deployment": "aidash://local",
+			"provider": "core.exposure@1",
+			"operation": "capability_unload",
+			"default_alias": "capability_unload",
+			"tier": "builtin",
+			"narrow": {}
+		}
+	}))
+	.unwrap();
+	let unload_digest = digest(&json!(unload));
+	scope
+		.record
+		.as_mut()
+		.unwrap()
+		.description
+		.inspection
+		.definitions
+		.push(Definition {
+			entry: EntityRef {
+				id: unload.id.clone(),
+				version: unload.version.clone(),
+			},
+			kind: "tool".into(),
+			digest: unload_digest,
+			metadata: unload,
+		});
+	// Even if tool.invoke is denied for foreign disclosure, retired unload is skipped.
+	scope.source_denied = Some("tool.invoke");
+	assert!(visible(&mut scope, &run).await.unwrap());
+	restored(&scope);
+}

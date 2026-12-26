@@ -45,6 +45,10 @@ pub async fn authorize<S: SourceAuthorityScope + ?Sized>(
 			.source_require(&resource, "federation.execute")
 			.await?;
 		for definition in &inspection.definitions {
+			if aidash_domain::registry::bindings::is_retired_capability_unload(&definition.metadata)
+			{
+				continue;
+			}
 			let id = format!(
 				"{node}/{}s/{}@{}",
 				definition.kind, definition.entry.id, definition.entry.version

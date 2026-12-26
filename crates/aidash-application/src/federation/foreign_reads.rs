@@ -109,6 +109,9 @@ pub async fn visible(scope: &mut dyn ForeignRunReadScope, run: &RunMetadata) -> 
 		return Ok(false);
 	}
 	for definition in &d.inspection.definitions {
+		if aidash_domain::registry::bindings::is_retired_capability_unload(&definition.metadata) {
+			continue;
+		}
 		let entry = if let Some(entry) = historical.as_ref().filter(|entry| {
 			entry.id == definition.entry.id && entry.version == definition.entry.version
 		}) {

@@ -393,3 +393,57 @@ async fn configurator_is_refused_before_remote_admission_or_catalog_access() {
 	));
 	assert!(scope.calls.is_empty());
 }
+
+#[tokio::test]
+async fn inspect_retained_preserves_retired_capability_unload_without_catalog_approval() {
+	let admitted = inspect(&mut Scope::new(), "aidash://home", &input())
+		.await
+		.unwrap();
+	let unload: Entry = serde_json::from_value(json!({
+		"id": "aidash.capability_unload",
+		"version": "1.0.0",
+		"kind": "tool",
+		"name": {"en": "Unload capability"},
+		"description": {"en": "Retired pre-0138 builtin"},
+		"schema": {},
+		"config": {
+			"registry_deployment": "aidash://receiver",
+			"provider": "core.exposure@1",
+			"operation": "capability_unload",
+			"default_alias": "capability_unload",
+			"tier": "builtin",
+			"narrow": {}
+		}
+	}))
+	.unwrap();
+	let unload_digest = digest(&json!(unload));
+	let mut pinned = admitted;
+	pinned.binding_snapshot.definitions.push(
+		aidash_domain::registry::bindings::ResolvedDefinition {
+			identity: aidash_domain::registry::QualifiedRef {
+				registry_deployment: "aidash://receiver".into(),
+				id: unload.id.clone(),
+				version: unload.version.clone(),
+			},
+			digest: unload_digest.clone(),
+			definition: unload.clone(),
+		},
+	);
+	pinned.definitions.push(Definition {
+		entry: EntityRef {
+			id: unload.id.clone(),
+			version: unload.version.clone(),
+		},
+		kind: "tool".into(),
+		digest: unload_digest,
+		metadata: unload,
+	});
+
+	// Receiver Scope does NOT seed `aidash.capability_unload` in its catalog,
+	// yet inspect_retained succeeds and preserves the historical definition entry
+	// so federation admission counts match while Home/foreign_reads skip it.
+	let inspection = inspect_retained(&mut Scope::new(), "aidash://home", &input(), &pinned)
+		.await
+		.unwrap();
+	assert_eq!(inspection.definitions, pinned.definitions);
+}

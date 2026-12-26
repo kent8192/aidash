@@ -68,6 +68,84 @@ BEGIN
    USING ERRCODE = '55000',
          HINT = 'Pre-0138 binaries expect capability_unload and 1.0.0 exposure pins; restore the pre-upgrade database backup instead of reversing this migration.';
  END IF;
+ IF to_regclass('public.generation_requests') IS NOT NULL THEN
+  IF EXISTS (
+   SELECT 1 FROM public.generation_requests
+   WHERE definition->>'kind' = 'agent'
+    AND (
+     jsonb_path_exists(
+      definition,
+      'lax $.binding_normalization.bindings[*].binding.target ? ((@.id == "aidash.capability_describe" || @.id == "aidash.capability_load") && @.version == "1.1.0")'
+     )
+     OR jsonb_path_exists(
+      definition,
+      'lax $.config.bindings[*].target ? ((@.id == "aidash.capability_describe" || @.id == "aidash.capability_load") && @.version == "1.1.0")'
+     )
+     OR (
+      definition ? 'binding_normalization'
+      AND definition #>> '{config,exposure,version}' = 'deferred@1'
+      AND NOT jsonb_path_exists(
+       definition,
+       'lax $.binding_normalization.bindings[*].binding.target ? (@.id == "aidash.capability_unload")'
+      )
+     )
+    )
+  ) THEN
+   RAISE EXCEPTION 'registry 0138_retire_exposure_budgets_and_unload cannot be reversed: generation_requests pin post-0138 exposure tools without capability_unload'
+    USING ERRCODE = '55000',
+          HINT = 'Pre-0138 binaries expect capability_unload and 1.0.0 exposure pins; restore the pre-upgrade database backup instead of reversing this migration.';
+  END IF;
+ END IF;
+ IF to_regclass('public.generation_policies') IS NOT NULL THEN
+  IF EXISTS (
+   SELECT 1 FROM public.generation_policies
+   WHERE jsonb_path_exists(
+     spec->'template',
+     'lax $.binding_normalization.bindings[*].binding.target ? ((@.id == "aidash.capability_describe" || @.id == "aidash.capability_load") && @.version == "1.1.0")'
+    )
+    OR jsonb_path_exists(
+     spec->'template',
+     'lax $.config.bindings[*].target ? ((@.id == "aidash.capability_describe" || @.id == "aidash.capability_load") && @.version == "1.1.0")'
+    )
+    OR (
+     (spec->'template') ? 'binding_normalization'
+     AND (spec->'template') #>> '{config,exposure,version}' = 'deferred@1'
+     AND NOT jsonb_path_exists(
+      spec->'template',
+      'lax $.binding_normalization.bindings[*].binding.target ? (@.id == "aidash.capability_unload")'
+     )
+    )
+  ) THEN
+   RAISE EXCEPTION 'registry 0138_retire_exposure_budgets_and_unload cannot be reversed: generation_policies pin post-0138 exposure tools without capability_unload'
+    USING ERRCODE = '55000',
+          HINT = 'Pre-0138 binaries expect capability_unload and 1.0.0 exposure pins; restore the pre-upgrade database backup instead of reversing this migration.';
+  END IF;
+ END IF;
+ IF to_regclass('public.generation_policy_history') IS NOT NULL THEN
+  IF EXISTS (
+   SELECT 1 FROM public.generation_policy_history
+   WHERE jsonb_path_exists(
+     spec->'template',
+     'lax $.binding_normalization.bindings[*].binding.target ? ((@.id == "aidash.capability_describe" || @.id == "aidash.capability_load") && @.version == "1.1.0")'
+    )
+    OR jsonb_path_exists(
+     spec->'template',
+     'lax $.config.bindings[*].target ? ((@.id == "aidash.capability_describe" || @.id == "aidash.capability_load") && @.version == "1.1.0")'
+    )
+    OR (
+     (spec->'template') ? 'binding_normalization'
+     AND (spec->'template') #>> '{config,exposure,version}' = 'deferred@1'
+     AND NOT jsonb_path_exists(
+      spec->'template',
+      'lax $.binding_normalization.bindings[*].binding.target ? (@.id == "aidash.capability_unload")'
+     )
+    )
+  ) THEN
+   RAISE EXCEPTION 'registry 0138_retire_exposure_budgets_and_unload cannot be reversed: generation_policy_history pins post-0138 exposure tools without capability_unload'
+    USING ERRCODE = '55000',
+          HINT = 'Pre-0138 binaries expect capability_unload and 1.0.0 exposure pins; restore the pre-upgrade database backup instead of reversing this migration.';
+  END IF;
+ END IF;
  -- PL/pgSQL plans a condition whole, so a query naming an absent table fails
  -- even behind a false to_regclass test. Execution migration 0150 renamed
  -- `public.runs` to `public.task_executions`; check whichever exists.

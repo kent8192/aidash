@@ -20,11 +20,13 @@ binaries still expect `aidash.capability_unload` and `1.0.0` exposure pins in
 all writers and admissions before reversing, and never restart pre-0138 binaries
 during post-0138 writes, because table scans alone do not fence concurrent
 admissions. Reversal guards against any post-0138 `deferred@1` Agent
-normalizations (pinning `1.1.0` or omitting `aidash.capability_unload`) in
-`public.registry`, `public.registry_requests`, and `public.agent_drafts` and
-against post-0138 `deferred@1` Runs in `public.task_executions` (or pre-0150
-`public.runs`) with SQLSTATE `55000`, and restores the previous Agent validator
-cleanly before any post-0138 admissions exist.
+normalizations or `1.1.0` exposure pins (omitting `aidash.capability_unload`)
+in `public.registry`, `public.registry_requests`, `public.agent_drafts`,
+`public.generation_requests`, `public.generation_policies`, and
+`public.generation_policy_history`, as well as post-0138 `deferred@1` Runs in
+`public.task_executions` (or pre-0150 `public.runs`), with SQLSTATE `55000`,
+and restores the previous Agent validator cleanly before any post-0138
+admissions exist.
 
 For #1981 (ADR 0241, ADR 0242), `knowledge/0088_retire_legacy_hindsight` (after
 `knowledge/0087_memory_reconciliation_state` and
