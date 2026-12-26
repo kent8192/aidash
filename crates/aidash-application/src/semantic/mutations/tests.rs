@@ -1,5 +1,5 @@
 use super::*;
-use crate::semantic::fixtures::{entry, index};
+use crate::semantic::fixtures::{entry, index, spec};
 use aidash_domain::ForbiddenReason;
 use aidash_domain::semantic::Source;
 use async_trait::async_trait;

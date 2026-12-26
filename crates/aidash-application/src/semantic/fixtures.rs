@@ -7,7 +7,7 @@ use chrono::Utc;
 use serde_json::json;
 use uuid::Uuid;
 
-fn spec() -> IndexingSpec {
+pub(super) fn spec() -> IndexingSpec {
 	IndexingSpec {
 		embedding: EmbeddingConfig {
 			provider: "openai_compatible".into(),
