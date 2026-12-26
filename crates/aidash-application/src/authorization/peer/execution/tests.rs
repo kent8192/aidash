@@ -420,7 +420,7 @@ async fn inspect_retained_preserves_retired_capability_unload_without_catalog_ap
 	let mut pinned = admitted;
 	pinned.binding_snapshot.definitions.push(
 		aidash_domain::registry::bindings::ResolvedDefinition {
-			identity: aidash_domain::registry::QualifiedRef {
+			identity: aidash_domain::registry::bindings::QualifiedRef {
 				registry_deployment: "aidash://receiver".into(),
 				id: unload.id.clone(),
 				version: unload.version.clone(),
@@ -438,6 +438,10 @@ async fn inspect_retained_preserves_retired_capability_unload_without_catalog_ap
 		digest: unload_digest,
 		metadata: unload,
 	});
+	// Inspection definitions are ordered by the canonical (id, version) key.
+	pinned
+		.definitions
+		.sort_by(|a, b| (&a.entry.id, &a.entry.version).cmp(&(&b.entry.id, &b.entry.version)));
 
 	// Receiver Scope does NOT seed `aidash.capability_unload` in its catalog,
 	// yet inspect_retained succeeds and preserves the historical definition entry

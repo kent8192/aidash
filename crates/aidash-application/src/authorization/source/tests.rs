@@ -336,7 +336,7 @@ async fn retired_capability_unload_definition_is_skipped_by_home_source_authoriz
 		!scope
 			.calls
 			.iter()
-			.any(|(_, resource)| resource.id.contains("aidash.capability_unload")),
+			.any(|(_, resource, _)| resource.id.contains("aidash.capability_unload")),
 		"retired capability_unload must not be checked by Home source authorization: {:?}",
 		scope.calls
 	);

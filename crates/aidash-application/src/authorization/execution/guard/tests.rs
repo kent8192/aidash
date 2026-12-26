@@ -695,7 +695,7 @@ async fn use_recheck_skips_retired_capability_unload_definition(
 		.snapshot
 		.definitions
 		.push(aidash_domain::registry::bindings::ResolvedDefinition {
-			identity: aidash_domain::registry::QualifiedRef {
+			identity: aidash_domain::registry::bindings::QualifiedRef {
 				registry_deployment: "aidash://local".into(),
 				id: "aidash.capability_unload".into(),
 				version: "1.0.0".into(),
