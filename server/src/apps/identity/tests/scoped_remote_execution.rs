@@ -5385,7 +5385,7 @@ async fn scoped_local_delegate_preserves_concurrent_person_model_across_lock_and
 		&p.token,
 		&[
 			qualified_agent(&home_addr, "flexible", "1.0.0"),
-			aidash_domain::agent_subject(&p.a.config.deployment, "flexible", "1.0.0"),
+			aidash_domain::agent_subject(p.a.config.deployment.as_str(), "flexible", "1.0.0"),
 		],
 	)
 	.await;
@@ -5535,7 +5535,7 @@ async fn scoped_onward_delegate_preserves_concurrent_person_model_across_lease_b
 		&p.receiver_token,
 		&[
 			qualified_agent(&receiver_addr, "flexible", "1.0.0"),
-			aidash_domain::agent_subject(&p.b.config.deployment, "flexible", "1.0.0"),
+			aidash_domain::agent_subject(p.b.config.deployment.as_str(), "flexible", "1.0.0"),
 		],
 	)
 	.await;
