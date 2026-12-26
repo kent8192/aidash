@@ -993,7 +993,9 @@ pub async fn notify(
 	// Federation has no route back to the sending Node. Only this case
 	// follows from the caller's own address, without probing another Node.
 	if target == f.config.deployment.node(run.node.clone()) {
-		return Err(Error::ToolRefused(CallRefusal::DutyNotifySameNode.refused()));
+		return Err(Error::ToolRefused(
+			CallRefusal::DutyNotifySameNode.refused(),
+		));
 	}
 	let sender = aidash_domain::federation::route::Sender {
 		tenant,
