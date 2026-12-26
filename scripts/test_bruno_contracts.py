@@ -169,6 +169,25 @@ class NativeCatalogProjectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unannotated"):
             EXPORT.project(saved.replace("tenant-node-default", "unknown-default"), document, metadata)
 
+    def test_memory_typed_routes_never_fall_back_to_reviewed_transport_metadata(self):
+        for (method, path), (name, source) in EXPORT.MEMORY_TYPED.items():
+            with self.subTest(path=path, method=method):
+                saved = f"[INFO] {path} {method} {name} -\n"
+                reviewed = [{"method": method, "path": path, "name": name, "source": source,
+                             "json": False, "uuid_parameters": [], "query_parameters": []}]
+                for metadata in ([], reviewed):
+                    with self.assertRaisesRegex(ValueError, "typed Memory operation missing"):
+                        EXPORT.project(saved, {"paths": {}}, metadata)
+                    doc = {"paths": {path: {method.lower(): {"operationId": name, "responses": {}}}}}
+                    with self.assertRaisesRegex(ValueError, "typed Memory response missing"):
+                        EXPORT.project(saved, doc, metadata)
+                    doc["paths"][path][method.lower()]["responses"]["200"] = {
+                        "content": {"application/json": {"schema": {"type": "object"}}}
+                    }
+                    route, = EXPORT.project(saved, doc, metadata)
+                    self.assertEqual(route["source"], source)
+                    self.assertIn("200", route["responses"])
+
     def test_thread_list_is_owned_by_the_workspaces_app(self):
         path = "/api/threads"
         saved = "[INFO] /api/threads GET thread-list -"

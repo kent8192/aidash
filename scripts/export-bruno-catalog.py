@@ -25,7 +25,20 @@ CAPACITY_SOURCE = "server/src/apps/execution/capabilities/views/capacity.rs"
 REGISTRATION_KEYS = NODE_PATH + "/registration-keys"
 # Only reviewed dispatch metadata for source-defined additions.
 # These entries cannot include a route absent from the saved native inventory.
+MEMORY_SOURCE = "server/src/apps/knowledge/views/memory.rs"
+MEMORY_TYPED = {
+    ("GET", "/api/memory/grants"): ("memory-grants-list", MEMORY_SOURCE),
+    ("POST", "/api/memory/grants/{grant}/unshare"): ("memory-grant-unshare", MEMORY_SOURCE),
+    ("POST", "/api/threads/{thread}/memory/promotions"): ("memory-promotion-create", MEMORY_SOURCE),
+    ("POST", "/api/threads/{thread}/memory/promotions/preview"): ("memory-promotion-preview", MEMORY_SOURCE),
+    ("GET", "/api/memory/reconciliation/supersessions"): ("memory-reconciliation-supersessions-list", MEMORY_SOURCE),
+    ("POST", "/api/memory/reconciliation/supersessions/{supersession}/undo"): ("memory-reconciliation-supersession-undo", MEMORY_SOURCE),
+    ("POST", "/api/memory/reconciliation/pins/{pin}/clear"): ("memory-reconciliation-pin-clear", MEMORY_SOURCE),
+    ("GET", "/api/memory/reconciliation/counter-evidence"): ("memory-reconciliation-counter-evidence-list", MEMORY_SOURCE),
+    ("POST", "/api/memory/reconciliation/counter-evidence/{counter_evidence}/acknowledge"): ("memory-reconciliation-counter-evidence-acknowledge", MEMORY_SOURCE),
+}
 ADDITIONS = {
+    **MEMORY_TYPED,
     ("GET", "/api/tenants/{tenant}/cache-diagnostics"): ("tenant-cache-diagnostics", "server/src/apps/identity/views/tenant_administration.rs"),
     ("POST", "/federation/v0.1/scoped/execution/topology-migrations/prepare"): ("peer-topology-migration-prepare", "execution"),
     ("POST", "/federation/v0.1/scoped/execution/topology-migrations/apply"): ("peer-topology-migration-apply", "execution"),
@@ -268,6 +281,16 @@ def parameters(document, item, operation):
 def project(showurls, document, reviewed):
     registered = native_routes(showurls)
     public = operations(document)
+    # Registered typed Memory API routes cannot fall back to transport-only
+    # metadata after their catalog entries have been created.
+    for identity in sorted(set(registered) & set(MEMORY_TYPED)):
+        if identity not in public:
+            raise ValueError(f"typed Memory operation missing from native OpenAPI: {identity}")
+        _, operation = public[identity]
+        response = resolve_object(document, operation.get("responses", {}).get("200", {}))
+        schema = response.get("content", {}).get("application/json", {}).get("schema")
+        if not schema:
+            raise ValueError(f"typed Memory response missing from native OpenAPI: {identity}")
     extras = sorted(set(public) - set(registered))
     if extras:
         raise ValueError(f"OpenAPI operations absent from native inventory: {extras}")
