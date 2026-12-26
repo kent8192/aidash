@@ -385,6 +385,16 @@ impl Bound {
 			}
 			return self.reply(&old);
 		}
+		let expired = self.scope.command_file(&id)?.with_extension("expired");
+		if let Some(old) = load(&expired)? {
+			return Err(failure(
+				if old["client_digest"] == digest && old["kind"] == "python_cell" {
+					Code::CommandRefused
+				} else {
+					Code::CommandConflict
+				},
+			));
+		}
 		if text(&request.code)?.len() > 65536 {
 			return Err(bad());
 		}
@@ -535,6 +545,9 @@ impl Bound {
 			match load(&path)? {
 				Some(record) => record,
 				None => {
+					if load(&path.with_extension("expired"))?.is_some() {
+						return Err(failure(Code::CommandNotFound));
+					}
 					let refused = json!({
 						"operation_id": id,
 						"kind": "preview",

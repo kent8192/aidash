@@ -876,13 +876,27 @@ impl Controller {
 							87300.
 						}
 				}) {
-				std::fs::remove_file(self.command_file(field(&record, "operation_id")?)?)
-					.map_err(|_| unavailable())?;
+				// Discard the output only after reserving the identity for the
+				// lifetime of this Pod generation. A crash may leave both files.
+				let expired = self.command_file(field(&record, "operation_id")?)?;
+				save(
+					&expired.with_extension("expired"),
+					&json!({
+						"status": record["status"],
+						"kind": record["kind"],
+						"request_digest": record["request_digest"],
+						"client_digest": record["client_digest"],
+					}),
+				)
+				.map_err(unwritten)?;
+				std::fs::remove_file(expired).map_err(|_| unavailable())?;
 			}
 		}
 		let digest = request_identity(&json!(req));
-		if path.try_exists().map_err(|_| unavailable())? {
-			let prior = read(&path).map_err(|_| unavailable())?;
+		let expired = path.with_extension("expired");
+		let retained = path.try_exists().map_err(|_| unavailable())?;
+		if retained || expired.try_exists().map_err(|_| unavailable())? {
+			let prior = read(if retained { &path } else { &expired }).map_err(|_| unavailable())?;
 			if prior["status"] == "refused" {
 				return Err(fail("command_refused"));
 			}
@@ -893,6 +907,9 @@ impl Controller {
 					prior["request_digest"] != digest
 				} {
 				return Err(fail("command_conflict"));
+			}
+			if !retained {
+				return Err(fail("command_refused"));
 			}
 			return Ok(prior);
 		}

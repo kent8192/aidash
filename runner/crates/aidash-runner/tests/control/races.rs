@@ -495,6 +495,25 @@ fn rewrite(root: &Path, operation: &str, change: impl FnOnce(&mut Value)) {
 	change(&mut record);
 	fs::write(command(root, operation), record.to_string()).unwrap();
 }
+#[tokio::test]
+async fn expired_command_ids_cannot_start_work_again() {
+	let (mut rig, id) = commanded().await;
+	rig.cluster.finish(&id);
+	ends_as(&rig, &id, "completed").await;
+	end_runner(&mut rig).await;
+	rewrite(rig.root.path(), &id, |r| r["terminal_at"] = json!(1));
+	rig.server = Server::start(&rig.cluster, rig.root.path()).await;
+	let submit = request("command_submit");
+	refused(&rig.server, &submit, "command_refused").await;
+	assert!(!command(rig.root.path(), &id).exists());
+	end_runner(&mut rig).await;
+	rig.server = Server::start(&rig.cluster, rig.root.path()).await;
+	refused(&rig.server, &submit, "command_refused").await;
+	let mut changed = submit;
+	changed["body"]["code"] = json!("echo different");
+	refused(&rig.server, &changed, "command_conflict").await;
+}
+
 fn stop_of(operation: &str) -> Value {
 	let mut stop = request("command_result");
 	stop["path"] = json!(stop["path"].as_str().unwrap().replace("/result", "/stop"));
