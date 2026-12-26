@@ -1870,3 +1870,9 @@ FK, unique key, and table.
 records the contributing Runs of combined system notices on their publication.
 Existing rows retain their single producer. Upgrade all readers before enabling
 new writers. Reversing the migration drops this lineage.
+
+`execution/0338_staging_claims` (after `execution/0337_pod_heartbeats`, #1939)
+adds `execution_staging_claims` with a tenant-scoped Space foreign key and
+forced row-level security so short, renewable claims serialize Space Base blob
+transfers across replicas. Reversal drops the claims while the Runner retains
+its resumable uploads.
