@@ -72,3 +72,28 @@ CREATE TRIGGER guard_worker_tenant_instructions_write
 CREATE TRIGGER guard_worker_tenant_execution_settings_write
     BEFORE INSERT OR UPDATE OR DELETE ON public.tenant_execution_settings
     FOR EACH ROW EXECUTE FUNCTION public.aidash_guard_worker_tenant_shared_write();
+
+-- Advance `cell_home_revisions` when any replicated Tenant-wide setting column
+-- changes at home; never fire for server-only placement (`home_cell`) updates.
+CREATE FUNCTION public.aidash_tenant_settings_cell_notice() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+    UPDATE public.cell_home_revisions
+    SET revision = gen_random_uuid()
+    WHERE tenant = NEW.name;
+    RETURN NULL;
+END
+$$;
+
+CREATE TRIGGER cell_notice_tenant_settings
+    AFTER UPDATE OF label, credential_max_seconds, conductor_model, goal_judge_model, default_time_zone
+    ON public.tenants
+    FOR EACH ROW
+    WHEN (
+        OLD.label IS DISTINCT FROM NEW.label
+        OR OLD.credential_max_seconds IS DISTINCT FROM NEW.credential_max_seconds
+        OR OLD.conductor_model IS DISTINCT FROM NEW.conductor_model
+        OR OLD.goal_judge_model IS DISTINCT FROM NEW.goal_judge_model
+        OR OLD.default_time_zone IS DISTINCT FROM NEW.default_time_zone
+    )
+    EXECUTE FUNCTION public.aidash_tenant_settings_cell_notice();

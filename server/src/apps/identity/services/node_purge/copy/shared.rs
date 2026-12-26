@@ -67,6 +67,7 @@ pub(crate) async fn refresh(home: &Pool, local: &Pool, tenant: &str, node: &str)
 	if current != Some(revision) {
 		canonical(&mut *src).await?;
 		canonical(&mut *dst).await?;
+		mirror_tenant_settings(&mut *src, &mut *dst, tenant).await?;
 		for table in [
 			"authorization_bundles",
 			"registry",
@@ -258,6 +259,93 @@ async fn mirror(
 		return Err(Error::Conflict(format!(
 			"shared snapshot differs for {table}"
 		)));
+	}
+	Ok(())
+}
+
+/// Mirror only the five replicated Tenant-wide setting columns from home into
+/// the destination Cell's `tenants` row. Placement (`home_cell`) and creation
+/// metadata stay untouched (ADR 0198, #2285).
+async fn mirror_tenant_settings(
+	src: &mut dyn TransactionExecutor,
+	dst: &mut dyn TransactionExecutor,
+	tenant: &str,
+) -> Result<()> {
+	let cols = [
+		"label",
+		"credential_max_seconds",
+		"conductor_model",
+		"goal_judge_model",
+		"default_time_zone",
+	];
+	// orm-query-exception: settings-only projection excludes server-only home_cell.
+	let select = Query::select()
+		.columns(cols.map(Alias::new))
+		.from(Alias::new("tenants"))
+		.and_where(Expr::col("name").eq(tenant))
+		.to_string(PostgresQueryBuilder);
+	let home_row = native::query(&select)
+		.fetch_optional(&mut *src)
+		.await?
+		.ok_or_else(|| Error::Unavailable("Tenant row is missing at home".into()))?;
+	let label: Option<String> = home_row.try_get("label")?;
+	let credential_max_seconds: Option<i64> = home_row.try_get("credential_max_seconds")?;
+	let conductor_model: Option<serde_json::Value> = home_row.try_get("conductor_model")?;
+	let goal_judge_model: Option<serde_json::Value> = home_row.try_get("goal_judge_model")?;
+	let default_time_zone: Option<String> = home_row.try_get("default_time_zone")?;
+	let dst_row = native::query(&select)
+		.fetch_optional(&mut *dst)
+		.await?
+		.ok_or_else(|| Error::Conflict("Tenant row is missing in destination Cell".into()))?;
+	let same = dst_row.try_get::<Option<String>>("label")? == label
+		&& dst_row.try_get::<Option<i64>>("credential_max_seconds")? == credential_max_seconds
+		&& dst_row.try_get::<Option<serde_json::Value>>("conductor_model")? == conductor_model
+		&& dst_row.try_get::<Option<serde_json::Value>>("goal_judge_model")? == goal_judge_model
+		&& dst_row.try_get::<Option<String>>("default_time_zone")? == default_time_zone;
+	if !same {
+		// orm-query-exception: settings-only projection excludes server-only home_cell.
+		let update = Query::update()
+			.table(Alias::new("tenants"))
+			.value_expr(Alias::new("label"), Expr::value(label.clone()))
+			.value_expr(
+				Alias::new("credential_max_seconds"),
+				Expr::value(credential_max_seconds),
+			)
+			.value_expr(
+				Alias::new("conductor_model"),
+				Expr::value(conductor_model.clone()),
+			)
+			.value_expr(
+				Alias::new("goal_judge_model"),
+				Expr::value(goal_judge_model.clone()),
+			)
+			.value_expr(
+				Alias::new("default_time_zone"),
+				Expr::value(default_time_zone.clone()),
+			)
+			.and_where(Expr::col("name").eq(tenant))
+			.to_string(PostgresQueryBuilder);
+		if native::query(&update)
+			.execute(&mut *dst)
+			.await?
+			.rows_affected()
+			!= 1
+		{
+			return Err(Error::Conflict(
+				"shared snapshot differs for tenants settings".into(),
+			));
+		}
+	}
+	let verified = native::query(&select).fetch_one(&mut *dst).await?;
+	if verified.try_get::<Option<String>>("label")? != label
+		|| verified.try_get::<Option<i64>>("credential_max_seconds")? != credential_max_seconds
+		|| verified.try_get::<Option<serde_json::Value>>("conductor_model")? != conductor_model
+		|| verified.try_get::<Option<serde_json::Value>>("goal_judge_model")? != goal_judge_model
+		|| verified.try_get::<Option<String>>("default_time_zone")? != default_time_zone
+	{
+		return Err(Error::Conflict(
+			"shared snapshot differs for tenants settings".into(),
+		));
 	}
 	Ok(())
 }

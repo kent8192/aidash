@@ -1301,4 +1301,272 @@ mod tests {
 		);
 		check.commit().await.unwrap();
 	}
+
+	/// Each of the five replicated `tenants` setting columns must independently
+	/// advance `cell_home_revisions` when updated at Home Cell A and propagate
+	/// to a moved Node's Cell B replica via `Cells::refresh` without touching
+	/// placement columns (#2285, ADR 0198).
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn tenant_settings_home_writes_advance_revision_and_refresh_moved_node_replica(
+		#[future] database: DatabaseFixture,
+		#[future]
+		#[from(database)]
+		second: DatabaseFixture,
+	) {
+		use crate::apps::identity::{
+			models::Tenant,
+			repositories::{conductor_model, goal_judge, tenants, time_zones},
+		};
+		use aidash_domain::{TaskModel, identity::time_zones::TimeZoneName, registry::EntityRef};
+		use reinhardt::query::IntoValue;
+
+		let home = database.await;
+		let second = second.await;
+		let tenant = "replicated-settings";
+		let scope = home.tenant(tenant).await;
+		second.tenant(tenant).await;
+		let node = NodeName::derived(tenant);
+
+		let policy = serde_json::json!({"tenant": tenant, "subjects": {}, "policies": []});
+		let bundle = Query::insert()
+			.into_table("authorization_bundles")
+			.columns(["tenant", "revision", "document"])
+			.values_panic([Expr::value(tenant), Expr::value(1_i64), Expr::value(policy)])
+			.to_string(PostgresQueryBuilder);
+		for cell in [&home, &second] {
+			let mut tx = cell.begin_in(&scope).await;
+			native::query(&bundle).execute(&mut *tx).await.unwrap();
+			tx.commit().await.unwrap();
+		}
+
+		let model_meta = serde_json::json!({
+			"id": "home-replicated-model",
+			"version": "1.0.0",
+			"kind": "model",
+			"name": {"en": "Home model"},
+			"description": {"en": "Replicated model"},
+			"schema": {"type": "object"},
+			"config": {
+				"provider": "openai_compatible",
+				"model_id": "fixture",
+				"endpoint": "http://127.0.0.1:1/v1",
+				"context_window": 262144,
+				"provider_max_output_tokens": 4096,
+				"modalities": ["text"],
+				"cost": {}
+			}
+		});
+		let mut reg_tx = home.begin_in(&scope).await;
+		native::query(
+			"INSERT INTO registry (tenant, id, version, kind, metadata)
+			 VALUES ($1, 'home-replicated-model', '1.0.0', 'model', $2)",
+		)
+		.bind(tenant)
+		.bind(model_meta)
+		.execute(&mut *reg_tx)
+		.await
+		.unwrap();
+		reg_tx.commit().await.unwrap();
+
+		let initial_rev = uuid::Uuid::new_v4();
+		let mut admin = home.begin_fixture().await;
+		native::query("INSERT INTO cell_directory_cells (name) VALUES ('second')")
+			.execute(&mut *admin)
+			.await
+			.unwrap();
+		native::query(
+			"UPDATE node_names SET cell = 'second', cell_generation = 1 WHERE tenant = $1",
+		)
+		.bind(tenant)
+		.execute(&mut *admin)
+		.await
+		.unwrap();
+		native::query("INSERT INTO cell_home_revisions (tenant, revision) VALUES ($1, $2)")
+			.bind(tenant)
+			.bind(initial_rev)
+			.execute(&mut *admin)
+			.await
+			.unwrap();
+		admin.commit().await.unwrap();
+
+		let mut replica_setup = second.begin_in(&scope).await;
+		let copy_insert = Query::insert()
+			.into_table(Alias::new("cell_node_copies"))
+			.columns(["tenant", "node", "phase", "move_key", "shared_revision"])
+			.values_panic([
+				tenant.into_value(),
+				node.as_str().into_value(),
+				"active".into_value(),
+				"moved".into_value(),
+				initial_rev.into_value(),
+			])
+			.to_string(PostgresQueryBuilder);
+		native::query(&copy_insert)
+			.execute(&mut *replica_setup)
+			.await
+			.unwrap();
+		replica_setup.commit().await.unwrap();
+
+		let directory = home.pool().await;
+		let cells = Cells::new([("second".to_owned(), second.url.clone())]);
+		let read_home_rev = async || -> uuid::Uuid {
+			let mut tx = home.begin_in(&scope).await;
+			let rev: uuid::Uuid =
+				native::query_scalar("SELECT revision FROM cell_home_revisions WHERE tenant = $1")
+					.bind(tenant)
+					.scalar_one(&mut *tx)
+					.await
+					.unwrap();
+			tx.commit().await.unwrap();
+			rev
+		};
+
+		let mut last_rev = initial_rev;
+		let model_ref = EntityRef {
+			id: "home-replicated-model".into(),
+			version: "1.0.0".into(),
+		};
+		let task_model = TaskModel {
+			model: model_ref.clone(),
+			reasoning_effort: None,
+		};
+
+		// 1. label
+		{
+			let mut tx = home.begin_in(&scope).await;
+			tenants::relabel(&mut *tx, tenant, "Canonical Label")
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+		let rev = read_home_rev().await;
+		assert_ne!(
+			rev, last_rev,
+			"label update must advance cell_home_revisions"
+		);
+		last_rev = rev;
+		cells.refresh(&directory).await.unwrap();
+		{
+			let mut tx = second.begin_in(&scope).await;
+			let replicated: Option<String> =
+				native::query_scalar("SELECT label FROM tenants WHERE name = $1")
+					.bind(tenant)
+					.scalar_one(&mut *tx)
+					.await
+					.unwrap();
+			assert_eq!(replicated.as_deref(), Some("Canonical Label"));
+			tx.commit().await.unwrap();
+		}
+
+		// 2. default_time_zone
+		{
+			let mut tx = home.begin_in(&scope).await;
+			let zone = TimeZoneName::parse("Asia/Tokyo").unwrap();
+			time_zones::set_tenant(&mut *tx, tenant, &zone)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+		let rev = read_home_rev().await;
+		assert_ne!(
+			rev, last_rev,
+			"default_time_zone update must advance cell_home_revisions"
+		);
+		last_rev = rev;
+		cells.refresh(&directory).await.unwrap();
+		{
+			let mut tx = second.begin_in(&scope).await;
+			assert_eq!(
+				time_zones::tenant(&mut *tx, tenant)
+					.await
+					.unwrap()
+					.as_deref(),
+				Some("Asia/Tokyo")
+			);
+			tx.commit().await.unwrap();
+		}
+
+		// 3. goal_judge_model
+		{
+			let mut tx = home.begin_in(&scope).await;
+			goal_judge::set(&mut *tx, tenant, Some(&model_ref))
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+		let rev = read_home_rev().await;
+		assert_ne!(
+			rev, last_rev,
+			"goal_judge_model update must advance cell_home_revisions"
+		);
+		last_rev = rev;
+		cells.refresh(&directory).await.unwrap();
+		{
+			let mut tx = second.begin_in(&scope).await;
+			assert_eq!(
+				goal_judge::read(&mut *tx, tenant).await.unwrap(),
+				Some(model_ref.clone())
+			);
+			tx.commit().await.unwrap();
+		}
+
+		// 4. conductor_model
+		{
+			let mut tx = home.begin_in(&scope).await;
+			conductor_model::set(&mut *tx, tenant, Some(&task_model))
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+		let rev = read_home_rev().await;
+		assert_ne!(
+			rev, last_rev,
+			"conductor_model update must advance cell_home_revisions"
+		);
+		last_rev = rev;
+		cells.refresh(&directory).await.unwrap();
+		{
+			let mut tx = second.begin_in(&scope).await;
+			assert_eq!(
+				conductor_model::read(&mut *tx, tenant).await.unwrap(),
+				Some(task_model.clone())
+			);
+			tx.commit().await.unwrap();
+		}
+
+		// 5. credential_max_seconds
+		{
+			let mut tx = home.begin_in(&scope).await;
+			native::query("UPDATE tenants SET credential_max_seconds = 7200 WHERE name = $1")
+				.bind(tenant)
+				.execute(&mut *tx)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+		let rev = read_home_rev().await;
+		assert_ne!(
+			rev, last_rev,
+			"credential_max_seconds update must advance cell_home_revisions"
+		);
+		cells.refresh(&directory).await.unwrap();
+		{
+			let mut tx = second.begin_in(&scope).await;
+			assert_eq!(
+				Tenant::credential_maximum(&mut *tx, tenant, 86400, false)
+					.await
+					.unwrap(),
+				7200
+			);
+			let home_cell: String =
+				native::query_scalar("SELECT home_cell FROM tenants WHERE name = $1")
+					.bind(tenant)
+					.scalar_one(&mut *tx)
+					.await
+					.unwrap();
+			assert_eq!(home_cell, "default");
+			tx.commit().await.unwrap();
+		}
+	}
 }

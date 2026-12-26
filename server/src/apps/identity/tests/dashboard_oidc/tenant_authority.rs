@@ -4413,6 +4413,31 @@ async fn configurator_on_non_home_cell_refuses_replica_tenant_writes_and_keeps_h
 		)
 		.await;
 	assert_eq!(status, 200, "{updated_label}");
+	let (saved_label, rev_after_label): (Option<String>, Uuid) = {
+		let mut verify_label = home_f.store.pool.begin(&home_scope).await.unwrap();
+		let label: Option<String> = aidash_server::database::native::query_scalar(
+			"SELECT label FROM public.tenants WHERE name = $1",
+		)
+		.bind(&home_team.tenant)
+		.scalar_one(&mut *verify_label)
+		.await
+		.unwrap();
+		let rev: Uuid = aidash_server::database::native::query_scalar(
+			"SELECT revision FROM public.cell_home_revisions WHERE tenant = $1",
+		)
+		.bind(&home_team.tenant)
+		.scalar_one(&mut *verify_label)
+		.await
+		.unwrap();
+		verify_label.commit().await.unwrap();
+		(label, rev)
+	};
+	assert_eq!(saved_label.as_deref(), Some("Canonical Home Label"));
+	assert_ne!(
+		rev_after_label, rev_before,
+		"label update alone must advance cell_home_revisions"
+	);
+
 	let (status, updated_instructions) = home_team
 		.d
 		.as_person(
@@ -4424,34 +4449,27 @@ async fn configurator_on_non_home_cell_refuses_replica_tenant_writes_and_keeps_h
 		)
 		.await;
 	assert_eq!(status, 200, "{updated_instructions}");
-	let mut verify_home = home_f.store.pool.begin(&home_scope).await.unwrap();
-	let (saved_label, saved_text, rev_after): (Option<String>, String, Uuid) = (
-		aidash_server::database::native::query_scalar(
-			"SELECT label FROM public.tenants WHERE name = $1",
-		)
-		.bind(&home_team.tenant)
-		.scalar_one(&mut *verify_home)
-		.await
-		.unwrap(),
-		aidash_server::database::native::query_scalar(
+	let (saved_text, rev_after_instructions): (String, Uuid) = {
+		let mut verify_home = home_f.store.pool.begin(&home_scope).await.unwrap();
+		let text: String = aidash_server::database::native::query_scalar(
 			"SELECT text FROM public.tenant_instructions WHERE tenant = $1",
 		)
 		.bind(&home_team.tenant)
 		.scalar_one(&mut *verify_home)
 		.await
-		.unwrap(),
-		aidash_server::database::native::query_scalar(
+		.unwrap();
+		let rev: Uuid = aidash_server::database::native::query_scalar(
 			"SELECT revision FROM public.cell_home_revisions WHERE tenant = $1",
 		)
 		.bind(&home_team.tenant)
 		.scalar_one(&mut *verify_home)
 		.await
-		.unwrap(),
-	);
-	verify_home.commit().await.unwrap();
-	assert_eq!(saved_label.as_deref(), Some("Canonical Home Label"));
+		.unwrap();
+		verify_home.commit().await.unwrap();
+		(text, rev)
+	};
 	assert_eq!(saved_text, "Canonical home policy");
-	assert_ne!(rev_after, rev_before);
+	assert_ne!(rev_after_instructions, rev_after_label);
 
 	home_worker_f.store.control_pool.close().await;
 	home_worker_f.store.pool.close().await;
