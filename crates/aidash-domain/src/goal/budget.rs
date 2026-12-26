@@ -549,6 +549,8 @@ mod tests {
 
 		let legacy = JudgingProgress {
 			consecutive_not_yet: 4,
+			budget: None,
+			pending_goal_request: None,
 			last: None,
 		};
 		let migrated = NotYetBudget::from_legacy_progress(&legacy, GoalRevision(2));

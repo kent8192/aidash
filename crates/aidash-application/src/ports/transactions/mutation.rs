@@ -18,15 +18,16 @@ pub trait MutationScope: Send {
 	async fn lock_task(&mut self, id: Uuid) -> Result<Task>;
 	async fn unfinished_children(&mut self, id: Uuid) -> Result<bool>;
 	async fn delegated_node(&mut self, task: Uuid) -> Result<Option<String>>;
-	/// Update only completion columns, keeping topology and its separate lock intact.
+	/// Publish once with the source Run as producer when present, and update
+	/// only completion columns, keeping topology and its separate lock intact.
 	async fn complete_task(
 		&mut self,
 		task: &Task,
 		text: &str,
 		key: &str,
+		producer: Option<Uuid>,
 	) -> Result<(Task, Message)>;
 	async fn source_run(&mut self, task: Uuid) -> Result<Option<Uuid>>;
-	async fn record_output(&mut self, run: Uuid, thread: Uuid, kind: &str, id: Uuid) -> Result<()>;
 	/// Return undecoded state and the database-clock lease result under the row lock.
 	async fn lock_run(&mut self, id: Uuid) -> Result<(RawRun, bool)>;
 	async fn complete_run(&mut self, id: Uuid) -> Result<()>;

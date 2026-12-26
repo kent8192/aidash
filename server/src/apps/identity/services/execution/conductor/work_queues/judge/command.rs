@@ -226,7 +226,7 @@ pub(crate) async fn run_matches(
 ) -> Result<Value> {
 	match matches.subcommand() {
 		Some(("list", sub)) => run_list(outside, store, sub, now).await,
-		Some(("resolve", sub)) => run_resolve(outside, store, sub).await,
+		Some(("resolve", sub)) => run_resolve(outside, store, sub, now).await,
 		_ => Err(Error::Invalid(
 			"judge-dispatch-recovery requires subcommand 'list' or 'resolve'".into(),
 		)),
@@ -296,6 +296,7 @@ async fn run_resolve(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	sub: &clap::ArgMatches,
+	now: DateTime<Utc>,
 ) -> Result<Value> {
 	let token = sub
 		.get_one::<String>("token")
@@ -394,7 +395,8 @@ async fn run_resolve(
 		})
 		.await?;
 		batch::begin(&mut **access.tx).await?;
-		let result = resolve_unknown_judge_dispatch(&mut access, &target, resolution.clone()).await;
+		let result =
+			resolve_unknown_judge_dispatch(&mut access, &target, resolution.clone(), now).await;
 		let result = batch::finish(&mut **access.tx, result).await;
 		access.finish(result).await
 	})

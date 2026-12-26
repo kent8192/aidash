@@ -3,6 +3,15 @@ use super::*;
 use aidash_server::database::test_root;
 use chrono::{Duration, Utc};
 
+#[rstest::fixture]
+async fn preview_fixture(
+	#[from(capability_fixture)]
+	#[with("aidash://execution-test", async { "http://localhost:19999".into() }.boxed().shared(), FixtureRunner::Preview)]
+	core: CoreFuture,
+) -> CoreFixture {
+	core.await
+}
+
 async fn insert_running(c: &CoreFixture, id: Uuid, run: Uuid, state: &str) {
 	let now = Utc::now();
 	sqlx::query(
@@ -327,7 +336,7 @@ async fn a_live_preview_status_needs_no_working_area_revision(
 #[case::stop_retry_after_failed_start(None)]
 #[tokio::test]
 async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
-	#[future] capability_fixture: CoreFixture,
+	#[future] preview_fixture: CoreFixture,
 	#[case] earlier_stop_proof: Option<bool>,
 ) {
 	use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -341,7 +350,7 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 	let case = "M6 Live preview start racing the cancel";
 	let note =
 		|what: &str, value: &dyn std::fmt::Debug| eprintln!("#781 {case} | {what} | {value:?}");
-	let c = capability_fixture.await;
+	let c = preview_fixture.await;
 	let run = admit(&c).await;
 	let run = aidash_server::database::test_root(async |outside| {
 		c.f.store.run(outside, &TEST_FIXTURE, run.id).await
@@ -877,9 +886,9 @@ async fn wait_for_preview_stop(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_live_preview_reaches_its_pod_only_through_the_gateway_and_stops_when_idle(
-	#[future] capability_fixture: CoreFixture,
+	#[future] preview_fixture: CoreFixture,
 ) {
-	let c = capability_fixture.await;
+	let c = preview_fixture.await;
 	let run = admit(&c).await;
 	let run = aidash_server::database::test_root(async |outside| {
 		c.f.store.run(outside, &TEST_FIXTURE, run.id).await
@@ -1042,9 +1051,9 @@ async fn a_live_preview_reaches_its_pod_only_through_the_gateway_and_stops_when_
 #[rstest::rstest]
 #[tokio::test]
 async fn a_replacement_and_the_absolute_limit_stop_a_live_preview_and_proof_settles_each(
-	#[future] capability_fixture: CoreFixture,
+	#[future] preview_fixture: CoreFixture,
 ) {
-	let c = capability_fixture.await;
+	let c = preview_fixture.await;
 	let run = admit(&c).await;
 	let run = aidash_server::database::test_root(async |outside| {
 		c.f.store.run(outside, &TEST_FIXTURE, run.id).await
@@ -1144,9 +1153,9 @@ async fn a_replacement_and_the_absolute_limit_stop_a_live_preview_and_proof_sett
 #[rstest::rstest]
 #[tokio::test]
 async fn a_viewer_who_loses_read_stops_the_live_preview_at_the_next_request(
-	#[future] capability_fixture: CoreFixture,
+	#[future] preview_fixture: CoreFixture,
 ) {
-	let mut c = capability_fixture.await;
+	let mut c = preview_fixture.await;
 	let run = admit(&c).await;
 	let run = aidash_server::database::test_root(async |outside| {
 		c.f.store.run(outside, &TEST_FIXTURE, run.id).await
@@ -1259,10 +1268,10 @@ async fn hot_reload_server() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_hot_reload_socket_is_tunnelled_and_keeps_its_preview_slot_until_it_closes(
-	#[future] capability_fixture: CoreFixture,
+	#[future] preview_fixture: CoreFixture,
 ) {
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
-	let c = capability_fixture.await;
+	let c = preview_fixture.await;
 	let run = admit(&c).await;
 	let run = aidash_server::database::test_root(async |outside| {
 		c.f.store.run(outside, &TEST_FIXTURE, run.id).await
@@ -1362,11 +1371,11 @@ async fn a_hot_reload_socket_is_tunnelled_and_keeps_its_preview_slot_until_it_cl
 #[rstest::rstest]
 #[tokio::test]
 async fn connection_slots_bound_unsigned_clients_and_each_preview(
-	#[future] capability_fixture: CoreFixture,
+	#[future] preview_fixture: CoreFixture,
 ) {
 	use super::preview_tests::on_connection;
 	use aidash_domain::preview::PreviewLabel;
-	let c = capability_fixture.await;
+	let c = preview_fixture.await;
 	let pod = pod_web_server().await;
 	let port = port_of(&pod);
 	let runner = preview_runner(format!("127.0.0.1:{port}")).await;

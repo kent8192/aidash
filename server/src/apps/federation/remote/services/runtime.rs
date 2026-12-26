@@ -188,6 +188,24 @@ impl Federation {
 		Ok(runtime.bind_in_process())
 	}
 
+	/// Route a Tenant-wide operation to the Tenant's authoritative home Cell
+	/// when running on the API server; workers have only their local Cell pool
+	/// and must verify [`crate::database::cells::Cells::require_local_tenant_home`]
+	/// before mutating Tenant-wide state.
+	pub(crate) async fn tenant_home(&self, tenant: &str) -> Result<Self> {
+		if !self.store.cells.is_directory() {
+			return Ok(self.clone());
+		}
+		let home = crate::database::cells::resolve(
+			&self.store.pool,
+			tenant,
+			crate::database::cells::Data::Tenant,
+		)
+		.await?
+		.cell;
+		self.in_cell(&home).await
+	}
+
 	/// Keep protocol work on the pool available to callers holding Work connections.
 	pub(crate) fn using_control_pool(&self) -> Self {
 		let mut runtime = self.clone();

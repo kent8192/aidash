@@ -1158,8 +1158,31 @@ impl<'a> MediaRequest<'a> {
 	}
 }
 
+/// Hold kept across an admitted external call or Runner write while the step's
+/// database transaction lease is released, so an Authority Change waits for it
+/// without keeping any transaction open (ADR 0010, ADR 0121, ADR 0234).
+#[async_trait]
+pub trait InFlightHold: Send {
+	async fn release(self: Box<Self>);
+}
+
+struct NoopInFlightHold;
+
+#[async_trait]
+impl InFlightHold for NoopInFlightHold {
+	async fn release(self: Box<Self>) {}
+}
+
 #[async_trait]
 pub trait ExecutionAuthority: Send + Sync {
+	/// Resolve every legacy assignment against authorized evidence of the current
+	/// item. No partial result or guess is safe for an isolated reader.
+	async fn independent_page_origins(
+		&self,
+		_run: &Run,
+	) -> Result<Option<Vec<(aidash_domain::media::MediaSourceRef, u32)>>> {
+		Ok(None)
+	}
 	fn is_remote(&self) -> bool;
 	/// The step's authority lease, for children that read or write under it
 	/// (ADR 0010). Keep the value while such children start: it is what lets
@@ -1297,6 +1320,14 @@ pub trait ExecutionAuthority: Send + Sync {
 			None
 		}))
 	}
+	/// Register an admitted external call or Runner write before releasing the
+	/// step's authority lease, so an Authority Change waits for it without
+	/// keeping any database transaction open (ADR 0010, ADR 0121, ADR 0234).
+	/// Returns `Ok(None)` when an Authority Change is already raised for this
+	/// Tenant so the caller yields the lease and waits behind it before sending.
+	async fn begin_in_flight_call(&self) -> Result<Option<Box<dyn InFlightHold>>> {
+		Ok(Some(Box::new(NoopInFlightHold)))
+	}
 	async fn resume(&self, outside: &mut crate::OutsideTx) -> Result<()>;
 }
 #[async_trait]
@@ -1304,6 +1335,12 @@ pub trait ExecutionVisibility: Send {
 	/// Pause visibility checks until the Epoch is resumed.
 	async fn suspend(&mut self) -> Result<()>;
 	async fn resume(&mut self, outside: &mut crate::OutsideTx) -> Result<()>;
+	/// Resume visibility checks while an in-flight call hold is still active,
+	/// skipping the Authority Change entrance wait because any waiting
+	/// Authority Change is already serialized behind that hold (ADR 0121).
+	async fn resume_in_flight(&mut self, outside: &mut crate::OutsideTx) -> Result<()> {
+		self.resume(outside).await
+	}
 	/// Expected Visibility Epoch propagated into parent-correlated child tasks
 	/// (Tool Batch, Decision Judge; ADR 0153, ADR 0234).
 	fn expected_epoch(&self) -> Option<crate::task_group::ExpectedVisibilityEpoch> {

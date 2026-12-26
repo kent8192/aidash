@@ -171,12 +171,19 @@ impl Store {
 										continue;
 									};
 									let WaitingState::FailureDelivery {
-										target, wake_at, ..
+										target,
+										wake_at,
+										last_delivery_error,
 									} = *wait
 									else {
 										continue;
 									};
-									if wake_at > now && raw.control != RunControl::Cancelled {
+									let first_stop =
+										aidash_domain::run_state::failure_delivery_immediate(
+											raw.control,
+											last_delivery_error.as_deref(),
+										);
+									if wake_at > now && !first_stop {
 										continue;
 									}
 									// Lock only the single due candidate and re-check its eligibility and
@@ -462,7 +469,6 @@ row)
 									tx, m.id,
 								)
 								.await?;
-								InferenceUsage::abandon_at_end(tx.as_mut(), m.id).await?;
 								crate::apps::execution::models::HumanRequest::close_for_run(
 									tx.as_mut(),
 									m.id,

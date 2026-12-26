@@ -147,6 +147,15 @@ Responses forbid caching. In the dashboard, a subject who selects that Mapping s
 
 Approvals, rejections, Mapping disables, group changes, policy replacements (`policy.update`), leaving, Tenant creation, deletion and restore, label changes and Invitation issue, revocation and redemption are appended to `dashboard_administration_history`. Each row records the action, the External Identity it concerns (if any), request, Mapping, Tenant, subject and Invitation, the actor kind (`deployment_administrator`, `tenant_administrator` or `identity`), the acting External Identity (absent for the Deployment Administrator bearer token) and the Mapping it acted through. Rows are never updated.
 
+### Replacing a Tenant's policy
+
+Before posting a replacement to `/api/authorization/{tenant}`, read the current
+bundle and merge your changes into it. The write replaces the whole bundle.
+Keep entries your integration does not manage, including the Initial Policy's
+`administrators` and `members` groups and the policies that grant them access.
+Removing a group prevents registration approvals from adding people to it.
+Restore the group and its grants before retrying the approval.
+
 ### Tenant Instructions and Node Instructions
 
 `GET|PUT /api/tenants/{tenant}/instructions` and `GET|PUT /api/tenants/{tenant}/nodes/{node}/instructions` read and write the standing directions for every Agent of a Tenant and of one Node (#1010). Every member reads them in a browser session; reading a Node's needs `node.read` on that Node, as listing it does. Writing needs `tenant.instructions.update` or `node.administer` on that Node, and a browser session: a Subject Credential is refused even when its subject is a Tenant Administrator, so an Agent's chain never changes them. The body is `{"text": "...", "expected_revision": n}`; a stale revision answers 409, and a text over 16,384 bytes or containing NUL answers 400. A Run pins both texts of the Node that executes it when it is claimed or admitted from another Node, so editing them never changes a Run already under way. They reach the model between the Harness Contract and the Agent's own instructions; only the `structured@4` Harness Contract states how they rank.

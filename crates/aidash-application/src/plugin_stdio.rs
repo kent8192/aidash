@@ -1073,6 +1073,7 @@ async fn command(
 				run_id: run.to_string(),
 				code,
 				expected_session_id: None,
+				duty_thread_id: None,
 				cwd: None,
 				timeout_seconds: Some(PREPARE_SECONDS),
 				background: false,

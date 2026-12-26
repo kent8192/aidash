@@ -49,6 +49,7 @@ pub struct Pool {
 	memory_recovery: Option<Arc<dyn aidash_application::ports::memory::MemoryRecovery>>,
 	dashboard_policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
 	journal_cache: Arc<crate::cache::JournalCache>,
+	in_flight: Arc<super::authority_change::InFlightLocks>,
 	#[cfg(debug_assertions)]
 	fixture_driver: Arc<std::sync::OnceLock<sqlx::PgPool>>,
 }
@@ -61,6 +62,7 @@ impl Pool {
 	pub(super) fn new(driver: sqlx::PgPool, name: Option<&'static str>, fair: bool) -> Self {
 		let size = driver.options().get_max_connections() as usize;
 		let fair = fair.then(|| Arc::new(super::fair_share::FairShare::new(size)));
+		let in_flight = super::authority_change::InFlightLocks::new(driver.connect_options());
 		Self {
 			cross_cell: Arc::new(tokio::sync::Semaphore::new(size)),
 			backend: super::limits::pool_backend(
@@ -74,6 +76,7 @@ impl Pool {
 			memory_recovery: None,
 			dashboard_policy: None,
 			journal_cache: Arc::new(crate::cache::JournalCache::in_memory_default()),
+			in_flight,
 			#[cfg(debug_assertions)]
 			fixture_driver: Default::default(),
 		}
@@ -150,6 +153,11 @@ impl Pool {
 	}
 	pub fn driver(&self) -> &sqlx::PgPool {
 		&self.driver
+	}
+	/// Session-level advisory locks for admitted external calls and Runner
+	/// writes that run without an open database transaction (ADR 0010, ADR 0234).
+	pub fn in_flight(&self) -> &Arc<super::authority_change::InFlightLocks> {
+		&self.in_flight
 	}
 	/// How many connections the pool holds, how many of them are idle, and the
 	/// most it may hold. It reaches no database.
@@ -576,6 +584,7 @@ impl Pool {
 		}
 	}
 	pub async fn close(&self) {
+		self.in_flight.close().await;
 		self.driver.close().await;
 		#[cfg(debug_assertions)]
 		if let Some(fixture) = self.fixture_driver.get() {

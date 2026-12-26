@@ -1470,3 +1470,35 @@ async fn bearer_is_required_even_on_localhost() {
 		assert_eq!(status == 401, r.contains("runner_unavailable"), "{r}");
 	}
 }
+
+#[tokio::test]
+async fn a_rejected_body_cannot_be_reused_as_the_next_request() {
+	let (addr, _) = start(Auth::Bearer("local-token".into())).await;
+	for (token, status, sent) in [("wrong", 401, 0), ("local-token", 413, (2 << 20) + 1)] {
+		let mut stream = TcpStream::connect(addr).await.unwrap();
+		// Leave the tail unsent and request HTTP/1.1 persistence. The refusal
+		// and EOF must arrive without the client completing the request.
+		let request = format!(
+			"{TASK}/commands/submit HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: 3145728\r\n\r\n"
+		);
+		stream.write_all(request.as_bytes()).await.unwrap();
+		if sent != 0 {
+			let _ = stream.write_all(&vec![b' '; sent]).await;
+		}
+		let mut response = String::new();
+		timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
+			.await
+			.unwrap()
+			.unwrap();
+		assert!(
+			response.starts_with(&format!("HTTP/1.1 {status}")),
+			"{response}"
+		);
+		assert!(
+			response
+				.to_ascii_lowercase()
+				.contains("\r\nconnection: close\r\n"),
+			"{response}"
+		);
+	}
+}
