@@ -170,16 +170,14 @@ impl Deadline {
 	}
 }
 
-/// Wait here for good when the deadline of the exchange that this task runs has
+/// Wait here when the deadline of the exchange that this task runs has
 /// passed, so that the exchange does not go on to send. The database adapter
 /// calls it after it ended a transaction: work that opened one inside an
 /// exchange goes on in the same poll, before its [`Deadline`] can look again.
 /// A transaction that a sibling task still holds keeps the [`Deadline`] waiting,
 /// but does not let this task send.
 pub async fn exchange_may_continue() {
-	if tracking::exchange_expired(tracking::current()) {
-		std::future::pending::<()>().await;
-	}
+	tracking::wait_for_disposal(tracking::current(), tracking::exchange_expired).await;
 }
 
 /// A root refused an operation because an earlier one ended without proof that
@@ -468,15 +466,13 @@ impl OutsideTx {
 	/// that deadline passed, no further exchange starts: this waits until the
 	/// deadline drops it. See [`Self::deadline_passed`].
 	pub async fn exclusive<T>(&mut self, work: impl AsyncFnOnce() -> T) -> T {
-		let passed = self.deadline_passed();
+		let owner = self.owner;
 		self.hold(
 			Stage::EXCHANGE,
 			"exclusive operation",
 			|| true,
 			async || {
-				if passed {
-					std::future::pending::<()>().await;
-				}
+				tracking::wait_for_disposal(owner, tracking::deadline_passed).await;
 				(work().await, true)
 			},
 		)
@@ -581,6 +577,8 @@ impl OutsideTx {
 	}
 }
 
+pub(crate) use tracking::joining;
+
 mod tracking {
 	use std::{
 		collections::{HashMap, HashSet},
@@ -616,6 +614,7 @@ mod tracking {
 		limits: HashMap<Owner, Vec<Arc<Limited>>>,
 		/// The callers whose deadline covers a child task.
 		callers: HashMap<Owner, Vec<Caller>>,
+		joining: HashMap<Owner, Owner>,
 	}
 
 	/// The open transactions of one owner.
@@ -637,6 +636,19 @@ mod tracking {
 				.collect()
 		}
 
+		fn waits_for(&self, caller: Owner, mut child: Owner) -> bool {
+			for _ in 0..self.joining.len() {
+				let Some(&parent) = self.joining.get(&child) else {
+					break;
+				};
+				if parent == caller {
+					return true;
+				}
+				child = parent;
+			}
+			false
+		}
+
 		/// Whether a deadline over `owner` has passed and `stops` its next exchange.
 		/// `stops` is told whether the deadline is a caller's.
 		fn passed(&self, owner: Owner, stops: impl Fn(&Limited, bool) -> bool) -> bool {
@@ -645,10 +657,51 @@ mod tracking {
 			let mut callers = self.callers.get(&owner).into_iter().flatten();
 			own.any(|limit| limit.until <= now && stops(limit, false))
 				|| callers.any(|caller| {
-					caller
-						.limits()
-						.any(|limit| limit.until <= now && stops(&limit, true))
+					caller.limits().any(|limit| {
+						limit.until <= now
+							&& stops(&limit, true)
+							&& !(limit.stage.disposing() && self.waits_for(caller.owner, owner))
+					})
 				})
+		}
+	}
+
+	static JOINED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+	// A JoinHandle has one waiter. A cancelled select branch must release
+	// its dependency even if the caller continues disposing something else.
+	pub(crate) fn joining(id: tokio::task::Id) -> impl Drop + Send {
+		struct Join(Option<Owner>);
+		impl Drop for Join {
+			fn drop(&mut self) {
+				if let Some(child) = self.0 {
+					lock().joining.remove(&child);
+				}
+			}
+		}
+		let child = Owner::Task(id);
+		let parent = current();
+		let mut state = lock();
+		if (!state.limits.contains_key(&parent) && !state.callers.contains_key(&parent))
+			|| state.joining.contains_key(&child)
+		{
+			return Join(None);
+		}
+		state.joining.insert(child, parent);
+		drop(state);
+		JOINED.notify_waiters();
+		Join(Some(child))
+	}
+
+	// A disposal can join a child after it has already reached the gate.
+	// Subscribe before checking so that even a concurrent join wakes it.
+	pub(super) async fn wait_for_disposal(owner: Owner, expired: fn(Owner) -> bool) {
+		loop {
+			let joined = JOINED.notified();
+			if !expired(owner) {
+				return;
+			}
+			joined.await;
 		}
 	}
 
@@ -738,9 +791,7 @@ mod tracking {
 	}
 
 	pub(super) fn deadline_passed(owner: Owner) -> bool {
-		// A caller that confirms a disposal is not dropped before it is done, so
-		// what a child does for it goes on.
-		lock().passed(owner, |limit, caller| !caller || !limit.stage.disposing())
+		lock().passed(owner, |_, _| true)
 	}
 
 	/// Whether an exchange of `owner` runs past its deadline and `owner` itself
@@ -753,7 +804,7 @@ mod tracking {
 		let own = state.transactions.get(&owner).map_or(0, |open| open.own);
 		state.passed(owner, |limit, caller| {
 			if caller {
-				own == 0 && !limit.stage.disposing()
+				own == 0
 			} else {
 				own <= limit.held && limit.stage.exchanging()
 			}
@@ -1315,6 +1366,41 @@ mod tests {
 					assert_eq!(ended.load(Ordering::SeqCst), 2);
 					assert!(!sent.load(Ordering::SeqCst));
 					assert!(token.is_usable());
+
+					// The child reaches the gate before the disposal starts
+					// waiting for it. Unrelated disposal alone cannot release it.
+					for join in [false, true] {
+						let sent = Arc::new(AtomicBool::new(false));
+						let result = token
+							.deadline(LIMIT)
+							.run(async {
+								let flag = sent.clone();
+								let sent_before_join = sent.clone();
+								let handle = crate::task_group::try_spawn_independent(
+									crate::task_group::CleanupOwner::None,
+									None,
+									async move {
+										tokio::time::sleep(LIMIT * 2).await;
+										exchange_may_continue().await;
+										flag.store(true, Ordering::SeqCst);
+									},
+								)
+								.unwrap();
+								token
+									.exclusive_disposing("cleanup", async move || {
+										tokio::time::sleep(LIMIT * 3).await;
+										assert!(!sent_before_join.load(Ordering::SeqCst));
+										if join {
+											handle.join().await;
+										}
+										((), true)
+									})
+									.await;
+							})
+							.await;
+						assert_eq!(result, Ok(()));
+						assert_eq!(sent.load(Ordering::SeqCst), join);
+					}
 
 					// The caller itself exchanges nothing: it waits for a child root
 					// that does. The child sends in time, but not after the deadline.

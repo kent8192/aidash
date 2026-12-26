@@ -187,6 +187,7 @@ impl<T> IsolatedHandle<T> {
 	/// Wait for the isolated child to finish without consuming the handle so
 	/// `tokio::select!` loops can re-poll it across unrelated branches.
 	pub async fn wait(&mut self) -> IsolatedOutput<T> {
+		let _join = crate::outside_tx::joining(self.handle.id());
 		match (&mut self.handle).await {
 			Ok(output) => {
 				self.finished = true;
@@ -206,6 +207,7 @@ impl<T> IsolatedHandle<T> {
 	/// Wait for the isolated child to finish, reporting unexpected external
 	/// cancellation instead of panicking.
 	pub async fn try_join(mut self) -> Result<IsolatedOutput<T>, TaskCancelled> {
+		let _join = crate::outside_tx::joining(self.handle.id());
 		match (&mut self.handle).await {
 			Ok(output) => {
 				self.finished = true;
@@ -881,6 +883,12 @@ impl<T: 'static> TaskGroup<T> {
 
 	async fn drain_remaining(&mut self) -> Option<Box<dyn Any + Send + 'static>> {
 		let mut first_panic = None;
+		let _joins: Vec<_> = self
+			.children
+			.iter()
+			.filter(|child| !child.done)
+			.map(|child| crate::outside_tx::joining(child.abort.id()))
+			.collect();
 		while let Some(joined) = self.tasks.join_next().await {
 			match joined {
 				Ok((index, _)) => {
@@ -907,6 +915,12 @@ impl<T: 'static> TaskGroup<T> {
 			!self.children.is_empty(),
 			"TaskGroup::join_first requires at least one child"
 		);
+		let _joins: Vec<_> = self
+			.children
+			.iter()
+			.filter(|child| !child.done)
+			.map(|child| crate::outside_tx::joining(child.abort.id()))
+			.collect();
 		let Some(joined) = self.tasks.join_next().await else {
 			unreachable!("non-empty TaskGroup always yields a joined task");
 		};
@@ -1006,6 +1020,12 @@ impl<T: 'static> TaskGroup<T> {
 	where
 		T: Send + 'static,
 	{
+		let _joins: Vec<_> = self
+			.children
+			.iter()
+			.filter(|child| !child.done)
+			.map(|child| crate::outside_tx::joining(child.abort.id()))
+			.collect();
 		let joined = self.tasks.join_next().await?;
 		match joined {
 			Ok((index, output)) => {
@@ -1045,6 +1065,12 @@ impl<T: 'static> TaskGroup<T> {
 		let mut first_panic: Option<Box<dyn Any + Send + 'static>> = None;
 		let mut first_cancelled: Option<String> = None;
 
+		let _joins: Vec<_> = self
+			.children
+			.iter()
+			.filter(|child| !child.done)
+			.map(|child| crate::outside_tx::joining(child.abort.id()))
+			.collect();
 		while let Some(joined) = self.tasks.join_next().await {
 			match joined {
 				Ok((index, output)) => {
@@ -1097,6 +1123,12 @@ impl<V: 'static, E: 'static> TaskGroup<Result<V, E>> {
 		let mut first_failure: Option<TaskGroupError<E>> = None;
 		let mut first_panic: Option<Box<dyn Any + Send + 'static>> = None;
 
+		let _joins: Vec<_> = self
+			.children
+			.iter()
+			.filter(|child| !child.done)
+			.map(|child| crate::outside_tx::joining(child.abort.id()))
+			.collect();
 		while let Some(joined) = self.tasks.join_next().await {
 			match joined {
 				Ok((index, output)) => {
