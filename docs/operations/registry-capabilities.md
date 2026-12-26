@@ -303,10 +303,10 @@ and change only the Run's Exposure set. Identities serialize as
 | `capability_describe` | `alias`                                  | `{alias, kind, identity, digest, detail, bytes}`. For a Tool, `detail` is the exact tool definition `{name, description, parameters}`. For a Skill, it is `{name, description, origin, license, files: [{path, digest, size}]}`. `bytes` counts the Tool definition with its companions, or the resident Skill block.                                                                                                                                                                                                    |
 | `capability_load`     | `alias`, `digest` (from search/describe) | `{"status": "loaded", alias, identity, digest, bytes}`; `{"status": "already_loaded", identity, digest}` for Mandatory exposure, an Eager binding or a loaded capability                                                                                                                                                                                                                                                                                                                                                 |
 
-| Code                 | Returned by    | Meaning                                                     |
-| -------------------- | -------------- | ----------------------------------------------------------- |
-| `capability_unknown` | describe, load | The alias is not a Discoverable capability of the Run       |
-| `capability_changed` | load           | The supplied digest is not the capability's current digest  |
+| Code                 | Returned by    | Meaning                                                    |
+| -------------------- | -------------- | ---------------------------------------------------------- |
+| `capability_unknown` | describe, load | The alias is not a Discoverable capability of the Run      |
+| `capability_changed` | load           | The supplied digest is not the capability's current digest |
 
 Each code is the `error.code` of a refused call: nothing changes, and the Run
 continues.
