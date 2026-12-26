@@ -137,6 +137,11 @@ pub(crate) struct DraftPending {
 }
 
 #[derive(Serialize, JsonSchema)]
+pub(crate) struct TaskCreateError {
+	pub error: String,
+}
+
+#[derive(Serialize, JsonSchema)]
 pub(crate) struct DraftConflict {
 	pub error: String,
 }

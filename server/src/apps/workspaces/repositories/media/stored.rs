@@ -324,8 +324,7 @@ impl Rendered {
 		let update = ChannelAttachment::objects()
 			.filter(ChannelAttachment::field_thread_id().eq(self.thread))
 			.filter(ChannelAttachment::field_id().eq(self.attachment))
-			.update_fields_query(fields)
-			.map_err(reinhardt::core::exception::Error::from)?;
+			.update_fields_query(fields)?;
 		access
 			.tx
 			.execute_generated(update.build(PostgresQueryBuilder), None)

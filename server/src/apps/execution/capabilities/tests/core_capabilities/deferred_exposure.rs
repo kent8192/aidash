@@ -21,6 +21,8 @@ const METADATA_BYTES: usize = 16384;
 // but small enough that the discoverable tool schemas together exceed the exposure budget.
 const SCHEMA_BYTES: usize = 8192;
 const SKILL_BYTES: usize = 2048;
+/// Eager outside the schema budget (ADR 0241).
+const MEMORY_LOOKUP: [&str; 3] = ["memory_grep", "memory_list", "memory_read"];
 const MANDATORY: [&str; 8] = [
 	"capability_describe",
 	"capability_load",
@@ -375,6 +377,7 @@ fn instructions(body: &Value) -> &str {
 fn expected_initial() -> BTreeSet<String> {
 	MANDATORY
 		.iter()
+		.chain(&MEMORY_LOOKUP)
 		.chain(&[EAGER])
 		.map(|name| (*name).to_owned())
 		.collect()
@@ -413,6 +416,37 @@ fn skill_named(context: &Value, name: &str) -> Vec<Value> {
 		.filter(|result| result["kind"] == "skill" && result["name"] == name)
 		.collect()
 }
+/// Total schema or skill definition bytes subject to exposure budgets,
+/// excluding preinstalled Memory Lookup tools (ADR 0241). Every description of
+/// the requested `kind` must carry a valid string `alias` and integer `bytes`.
+fn described_budget_bytes(
+	described: &[Value],
+	kind: &str,
+	exposed: Option<(&BTreeSet<String>, bool)>,
+) -> usize {
+	described
+		.iter()
+		.filter(|detail| detail["kind"] == kind)
+		.filter_map(|detail| {
+			let alias = detail["alias"]
+				.as_str()
+				.unwrap_or_else(|| panic!("capability_describe missing alias: {detail}"));
+			let bytes = detail["bytes"].as_u64().unwrap_or_else(|| {
+				panic!("capability_describe missing bytes for {alias}: {detail}")
+			});
+			if MEMORY_LOOKUP.contains(&alias) {
+				return None;
+			}
+			if let Some((initial, want)) = exposed
+				&& initial.contains(alias) != want
+			{
+				return None;
+			}
+			Some(bytes as usize)
+		})
+		.sum()
+}
+
 /// Page through every Discoverable capability, then describe capabilities of
 /// each kind until their definitions exceed that kind's budget.
 fn discover(context: &Value) -> Option<Reply> {
@@ -422,7 +456,7 @@ fn discover(context: &Value) -> Option<Reply> {
 		.filter(|(call, _)| {
 			call["name"] == "capability_search" && call["arguments"].get("query").is_none()
 		})
-		.map(|(_, result)| *result)
+		.map(|(_, result)| crate::common::tool_receipt(result))
 		.collect::<Vec<_>>();
 	match pages.last() {
 		None => return Some(Reply::Call("capability_search", json!({}))),
@@ -437,16 +471,9 @@ fn discover(context: &Value) -> Option<Reply> {
 	let described = events
 		.iter()
 		.filter(|(call, _)| call["name"] == "capability_describe")
-		.map(|(_, result)| *result)
+		.map(|(_, result)| crate::common::tool_receipt(result))
 		.collect::<Vec<_>>();
-	let full = |kind: &str, budget: usize| {
-		described
-			.iter()
-			.filter(|detail| detail["kind"] == kind)
-			.filter_map(|detail| detail["bytes"].as_u64())
-			.sum::<u64>() as usize
-			> budget
-	};
+	let full = |kind: &str, budget: usize| described_budget_bytes(&described, kind, None) > budget;
 	let (tools_full, skills_full) = (full("tool", SCHEMA_BYTES), full("skill", SKILL_BYTES));
 	pages
 		.iter()
@@ -511,16 +538,7 @@ async fn deferred_first_request_exposes_only_mandatory_and_eager_capabilities(
 		"search paged through every capability"
 	);
 	let bytes = |kind: &str, exposed: Option<bool>| {
-		described
-			.iter()
-			.filter(|detail| detail["kind"] == kind)
-			.filter(|detail| {
-				exposed.is_none_or(|exposed| {
-					initial.contains(detail["alias"].as_str().unwrap()) == exposed
-				})
-			})
-			.map(|detail| detail["bytes"].as_u64().unwrap() as usize)
-			.sum::<usize>()
+		described_budget_bytes(&described, kind, exposed.map(|want| (&initial, want)))
 	};
 	assert!(
 		bytes("tool", None) > SCHEMA_BYTES,
@@ -564,22 +582,248 @@ async fn deferred_first_request_exposes_only_mandatory_and_eager_capabilities(
 	d.close().await;
 }
 
+#[tokio::test]
+async fn discover_exempts_memory_lookup_bytes_between_non_exempt_descriptions() {
+	let provider = MockServiceWorker::new();
+	let count = AtomicUsize::new(0);
+	provider.handle(rest::post(CHAT).respond_with(move |request| {
+		let count = count.fetch_add(1, Ordering::Relaxed) + 1;
+		let body = request.body_json::<Value>().unwrap();
+		let context = crate::common::captured_context(&body);
+		let reply = discover(&context).unwrap_or(Reply::Text("Discovery complete."));
+		chat_response(count, reply)
+	}));
+	provider.start().await;
+
+	let tool_step = |id: &str, name: &str, arguments: Value, data: Value| -> [Value; 2] {
+		let envelope = json!({
+			"source": "tool",
+			"provenance": {"invocation": id},
+			"revision": null,
+			"trust": "data",
+			"content": {"status": "done", "data": data},
+		});
+		[
+			json!({
+				"role": "assistant",
+				"content": null,
+				"tool_calls": [{
+					"id": id,
+					"type": "function",
+					"function": {"name": name, "arguments": arguments.to_string()},
+				}]
+			}),
+			json!({
+				"role": "tool",
+				"tool_call_id": id,
+				"content": envelope.to_string(),
+			}),
+		]
+	};
+
+	let search = tool_step(
+		"call-search",
+		"capability_search",
+		json!({}),
+		json!({
+			"results": [
+				{"kind": "tool", "alias": "tool_a"},
+				{"kind": "tool", "alias": "memory_read"},
+				{"kind": "tool", "alias": "tool_b"},
+				{"kind": "tool", "alias": "tool_c"},
+			]
+		}),
+	);
+	let describe_a = tool_step(
+		"call-a",
+		"capability_describe",
+		json!({"alias": "tool_a"}),
+		json!({"kind": "tool", "alias": "tool_a", "bytes": 5000}),
+	);
+	let describe_exempt = tool_step(
+		"call-exempt",
+		"capability_describe",
+		json!({"alias": "memory_read"}),
+		json!({"kind": "tool", "alias": "memory_read", "bytes": 4000}),
+	);
+	let describe_b = tool_step(
+		"call-b",
+		"capability_describe",
+		json!({"alias": "tool_b"}),
+		json!({"kind": "tool", "alias": "tool_b", "bytes": 4000}),
+	);
+
+	// 5000 + 4000 exceeds SCHEMA_BYTES (8192) only if the budget-exempt lookup
+	// tool is wrongly counted; discovery must continue to `tool_b`.
+	let mut messages = Vec::new();
+	messages.extend(search);
+	messages.extend(describe_a);
+	messages.extend(describe_exempt);
+	let client = reqwest::Client::new();
+	let first: Value = client
+		.post(format!("{}{CHAT}", provider.url()))
+		.json(&json!({"messages": messages}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	let call = &first["choices"][0]["message"]["tool_calls"][0];
+	assert_eq!(call["function"]["name"], "capability_describe");
+	let arguments: Value =
+		serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+	assert_eq!(arguments, json!({"alias": "tool_b"}));
+
+	// Once `tool_b` is described, budgeted bytes reach 9000 > 8192, so discovery
+	// stops before `tool_c`.
+	messages.extend(describe_b);
+	let second: Value = client
+		.post(format!("{}{CHAT}", provider.url()))
+		.json(&json!({"messages": messages}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_eq!(second["choices"][0]["finish_reason"], "stop");
+	assert_eq!(
+		second["choices"][0]["message"]["content"],
+		"Discovery complete."
+	);
+	// Valid mixed exemption control: exposed, exempt, and deferred descriptions
+	// split accurately without counting Memory Lookup bytes.
+	let initial = BTreeSet::from(["tool_a".to_owned(), "memory_read".to_owned()]);
+	let described = vec![
+		json!({"kind": "tool", "alias": "tool_a", "bytes": 5000}),
+		json!({"kind": "tool", "alias": "memory_read", "bytes": 4000}),
+		json!({"kind": "tool", "alias": "tool_b", "bytes": 4000}),
+	];
+	assert_eq!(described_budget_bytes(&described, "tool", None), 9000);
+	assert_eq!(
+		described_budget_bytes(&described, "tool", Some((&initial, true))),
+		5000
+	);
+	assert_eq!(
+		described_budget_bytes(&described, "tool", Some((&initial, false))),
+		4000
+	);
+	provider.verify();
+}
+
+#[test]
+#[should_panic(expected = "capability_describe missing alias")]
+fn described_budget_bytes_rejects_missing_alias() {
+	let context = json!({
+		"history": [
+			{
+				"kind": "tool",
+				"call": {"id": "search", "name": "capability_search", "arguments": {}},
+				"result": {"status": "done", "data": {"results": []}},
+			},
+			{
+				"kind": "tool",
+				"call": {"id": "desc", "name": "capability_describe", "arguments": {}},
+				"result": {"status": "done", "data": {"kind": "tool", "bytes": 100}},
+			},
+		]
+	});
+	let _: MockResponse = chat_response(1, discover(&context).unwrap_or(Reply::Text("done")));
+}
+
+#[test]
+#[should_panic(expected = "capability_describe missing bytes")]
+fn described_budget_bytes_rejects_missing_bytes() {
+	let context = json!({
+		"history": [
+			{
+				"kind": "tool",
+				"call": {"id": "search", "name": "capability_search", "arguments": {}},
+				"result": {"status": "done", "data": {"results": []}},
+			},
+			{
+				"kind": "tool",
+				"call": {"id": "desc", "name": "capability_describe", "arguments": {"alias": "tool_a"}},
+				"result": {"status": "done", "data": {"kind": "tool", "alias": "tool_a"}},
+			},
+		]
+	});
+	let _: MockResponse = chat_response(1, discover(&context).unwrap_or(Reply::Text("done")));
+}
+
 /// Tenants can no longer register memory providers (#1019), so an Agent
 /// without a memory Binding gets Built-in Memory (#852) and its builtins.
+/// Preinstalled tools need `deferred@1`: a legacy Agent has none (ADR 0241).
 #[rstest::rstest]
 #[tokio::test]
 async fn an_agent_without_a_memory_binding_gets_built_in_memory(
 	#[future] deferred_fixture: Deferred,
 ) {
 	let d = Box::pin(deferred_fixture).await;
-	d.script(|_, _| Reply::Text("Done."));
-	let legacy = d.delegate(d.c.task, LEGACY).await;
-	completed(&d.drive(legacy.id).await);
+	d.script(|_, context| {
+		let events = events(context);
+		match events.len() {
+			0 => Reply::Call("capability_describe", json!({"alias":"memory_amend"})),
+			1 => Reply::Call(
+				"capability_load",
+				json!({"alias":"memory_amend","digest":crate::common::tool_receipt(events[0].1)["digest"]}),
+			),
+			_ => Reply::Text("Done."),
+		}
+	});
+	let run = d.delegate(d.c.task, DEFERRED).await;
+	completed(&d.drive(run.id).await);
 	let requests = d.requests();
-	let legacy = tool_names(&requests[0]);
-	for tool in ["memory_list", "memory_grep", "memory_read", "memory_amend"] {
-		assert!(legacy.contains(tool), "{tool} missing from Built-in Memory");
+	assert_eq!(requests.len(), 3, "describe, load, then final answer");
+	let tools = tool_names(&requests[0]);
+	for tool in MEMORY_LOOKUP {
+		assert!(tools.contains(tool), "{tool} missing from Built-in Memory");
 	}
+	// An edit is loaded before its first use, so the first request only lists it.
+	assert!(!tools.contains("memory_amend"), "{tools:?}");
+	assert!(
+		instructions(&requests[0]).contains("memory_amend [tool]"),
+		"{}",
+		instructions(&requests[0])
+	);
+	assert!(
+		!tool_names(&requests[1]).contains("memory_amend"),
+		"describing memory_amend does not expose it before load"
+	);
+	assert!(
+		tool_names(&requests[2]).contains("memory_amend"),
+		"explicit capability_load exposes memory_amend"
+	);
+
+	// Pre-cutover `legacy@1` Agents receive no Built-in Memory tools (ADR 0241).
+	let deferred_requests = requests.len();
+	let (status, thread) = request(
+		&d.c.app,
+		&d.c.token,
+		"POST",
+		"/api/threads",
+		json!({"title":"Legacy memory boundary","request":"Answer directly","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{thread}");
+	let legacy_task = serde_json::from_value(thread["task"]["id"].clone()).unwrap();
+	d.script(|_, _| Reply::Text("Legacy done."));
+	let legacy_run = d.delegate(legacy_task, LEGACY).await;
+	completed(&d.drive(legacy_run.id).await);
+	let all_requests = d.requests();
+	assert!(all_requests.len() > deferred_requests);
+	let legacy_tools = tool_names(&all_requests[deferred_requests]);
+	for tool in MEMORY_LOOKUP.iter().chain(&["memory_amend"]) {
+		assert!(
+			!legacy_tools.contains(*tool),
+			"legacy@1 Agent must not receive Built-in Memory tool {tool}: {legacy_tools:?}"
+		);
+	}
+	assert!(
+		!instructions(&all_requests[deferred_requests]).contains("memory_amend [tool]"),
+		"legacy@1 Agent must not list deferred memory_amend"
+	);
 	d.close().await;
 }
 
@@ -2309,6 +2553,8 @@ async fn conducted_participant_refuses_unbound_or_unapproved_skills(
 	// The fetched definition carries server-owned normalization; a new
 	// registration may not send it back (the Registry rejects it as read-only).
 	plain.binding_normalization = None;
+	// A team member's own tools do not fit the small budget of this fixture.
+	plain.config["exposure"] = json!({"version":"deferred@1"});
 	plain.config["remove_default"] = json!(aidash_domain::registry::bindings::builtin_skills::IDS);
 	plain.config["bindings"] = json!([]);
 	register_approved(&d.c, json!(plain)).await;
@@ -2397,6 +2643,8 @@ async fn conducted_deferred_participant_uses_capability_search_load_and_skill_as
 	// The fetched definition carries server-owned normalization; a new
 	// registration may not send it back (the Registry rejects it as read-only).
 	participant.binding_normalization = None;
+	// A team member's own tools do not fit the small budget of this fixture.
+	participant.config["exposure"] = json!({"version":"deferred@1"});
 	participant.config["remove_default"] = json!([]);
 	register_approved(&d.c, json!(participant)).await;
 	let mut policy = d.c.policy.clone();

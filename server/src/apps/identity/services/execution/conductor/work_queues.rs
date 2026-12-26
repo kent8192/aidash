@@ -21,6 +21,8 @@ mod files;
 #[cfg(test)]
 #[path = "work_queues/fixtures.rs"]
 pub(crate) mod fixtures;
+#[path = "work_queues/image_recovery.rs"]
+pub(super) mod image_recovery;
 #[path = "work_queues/judge.rs"]
 pub(crate) mod judge;
 #[path = "work_queues/migrate.rs"]
@@ -1582,6 +1584,153 @@ async fn record_pass_lineage(
 	.await
 }
 
+fn is_permanent_binding_unavailability(error: &Error) -> bool {
+	matches!(
+		error,
+		Error::NotFound(_)
+			| Error::ForbiddenBecause(_)
+			| Error::AuthorityRefused(_)
+			| Error::Refused(_)
+			| Error::ToolRefused(_)
+			| Error::TaskModel(_)
+			| Error::MediaRouteUnavailable { .. }
+			| Error::Invalid(_)
+			| Error::Unprocessable(_)
+	)
+}
+
+async fn image_reader_gap(
+	access: &mut Access,
+	f: &Federation,
+	reader: &str,
+	binding: Option<&aidash_domain::topology::journal::ParticipantBinding>,
+) -> Result<Option<String>> {
+	let unavailable = || {
+		format!(
+			"Participant {reader} requires original page images. Apply a revision with an image-capable model and a current image/png route."
+		)
+	};
+	let Some(binding) = binding else {
+		return Ok(Some(unavailable()));
+	};
+	if let Err(error) =
+		crate::authorization::catalog::resolve(access, &binding.agent, "agent", "agent.execute")
+			.await
+	{
+		if is_permanent_binding_unavailability(&error) {
+			return Ok(Some(unavailable()));
+		}
+		return Err(error);
+	}
+	if let Some(selection) = &binding.model
+		&& let Err(error) = crate::authorization::catalog::resolve(
+			access,
+			&selection.model,
+			"model",
+			"registry.read",
+		)
+		.await
+	{
+		if is_permanent_binding_unavailability(&error) {
+			return Ok(Some(unavailable()));
+		}
+		return Err(error);
+	}
+	let agent = match crate::apps::registry::models::Definition::read_in_unlocked(
+		&mut **access.tx,
+		&binding.agent.id,
+		&binding.agent.version,
+	)
+	.await
+	{
+		Ok(Some(agent)) => agent,
+		Ok(None) => return Ok(Some(unavailable())),
+		Err(error) if is_permanent_binding_unavailability(&error) => {
+			return Ok(Some(unavailable()));
+		}
+		Err(error) => return Err(error),
+	};
+	let snapshot = match super::bindings::snapshot_mode(
+		&mut access.tx,
+		&access.node_id,
+		&agent,
+		false,
+		false,
+		f.store.provider_credentials.is_some(),
+		binding.model.as_ref(),
+	)
+	.await
+	{
+		Ok(snapshot) => snapshot,
+		Err(error) if is_permanent_binding_unavailability(&error) => {
+			return Ok(Some(unavailable()));
+		}
+		Err(error) => return Err(error),
+	};
+	if !snapshot.model_reads_page_images() {
+		return Ok(Some(unavailable()));
+	}
+	Ok(None)
+}
+
+async fn require_image_reader(
+	access: &mut Access,
+	f: &Federation,
+	reader: &str,
+	binding: Option<&aidash_domain::topology::journal::ParticipantBinding>,
+) -> Result<()> {
+	if let Some(words) = image_reader_gap(access, f, reader, binding).await? {
+		return Err(Error::ToolRefused(
+			QueueRefusal::NotAccepted { words }.refused(),
+		));
+	}
+	Ok(())
+}
+
+async fn image_items_gap(
+	access: &mut Access,
+	f: &Federation,
+	state: &Saved,
+	queue: &aidash_domain::topology::LoadBalancing,
+	specs: &[QueueItemSpec],
+) -> Result<Option<String>> {
+	if specs.is_empty() {
+		return Ok(None);
+	}
+	let readers: BTreeSet<_> = queue
+		.evidence_requirements
+		.iter()
+		.chain(specs.iter().flat_map(|spec| &spec.evidence_requirements))
+		.flat_map(|requirement| requirement.page_image_readers())
+		.collect();
+	for reader in readers {
+		let binding = state
+			.state
+			.topology
+			.as_ref()
+			.and_then(|topology| topology.bindings.get(reader));
+		if let Some(words) = image_reader_gap(access, f, reader, binding).await? {
+			return Ok(Some(words));
+		}
+	}
+	Ok(None)
+}
+
+async fn validate_image_items(
+	access: &mut Access,
+	f: &Federation,
+	state: &Saved,
+	queue: &aidash_domain::topology::LoadBalancing,
+	specs: &[QueueItemSpec],
+) -> Result<()> {
+	if let Some(words) = image_items_gap(access, f, state, queue, specs).await? {
+		return Err(Error::ToolRefused(
+			QueueRefusal::NotAccepted { words }.refused(),
+		));
+	}
+	Ok(())
+}
+
 /// Enqueue a wave into `queue` from an authorized upstream Participant (`queue_enqueue` tool).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn enqueue(
@@ -1631,6 +1780,7 @@ pub(crate) async fn enqueue(
 			.validate_item_evidence(&state.document, spec, ValidationMode::Admission)
 			.map_err(Error::Invalid)?;
 	}
+	validate_image_items(access, f, state, queue, &specs).await?;
 	let entries = enqueue_entries(&state.document, caller, queue_name);
 	if entries.is_empty() {
 		return Err(Error::ForbiddenBecause(
@@ -1827,6 +1977,7 @@ pub(crate) async fn handoff_sources(
 				.map_err(Error::Invalid)?;
 			spec.instruction = format!("{}\n\nContext: {}", spec.instruction, handoff_instruction);
 		}
+		validate_image_items(access, f, state, queue, &specs).await?;
 		if state.stream.is_none() {
 			return Err(Error::Internal("Missing Subnode stream".into()));
 		}
@@ -2122,6 +2273,7 @@ async fn dispatch_queue_batch_at(
 		deliver_pending_item_work(access, f, state, creator_run, queue_name, &item_id).await?;
 		existing_task
 	} else {
+		validate_image_items(access, f, state, &balancing, std::slice::from_ref(spec)).await?;
 		// The Journal pins this same document when it records the dispatch.
 		let pinned_doc = state.document.without_sources();
 		let doc_json = serde_json::to_string(&pinned_doc)?;
@@ -2166,14 +2318,9 @@ async fn dispatch_queue_batch_at(
 				.await?
 		};
 		let bound_rounds = state.runtime.work.bound_rounds(&item_id);
-		let evidence_requirements = balancing.effective_evidence(spec).map_err(|words| {
-			Error::ToolRefused(
-				QueueRefusal::NotAccepted {
-					words: words.into(),
-				}
-				.refused(),
-			)
-		})?;
+		let evidence_requirements = balancing
+			.effective_evidence(spec)
+			.map_err(|words| Error::ToolRefused(QueueRefusal::NotAccepted { words }.refused()))?;
 
 		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 			let corrected = queue_rt.state.items[&item_id].awaiting_correction;
@@ -2376,17 +2523,30 @@ async fn cancel_items_failing_evidence(
 			return Ok(());
 		}
 		let rec = &proposed.items[&item_id];
-		// The queue already accepted this item. Admission-only rules added since
-		// then must not cancel it.
-		let Err(error) =
-			balancing.validate_item_evidence(&state.document, &rec.spec, ValidationMode::Replay)
-		else {
-			return Ok(());
-		};
+		let spec = rec.spec.clone();
 		let entries = if rec.entries.is_empty() {
 			[rec.entry.clone()].into_iter().collect()
 		} else {
 			rec.entries.clone()
+		};
+		// The queue already accepted this item. Admission-only rules added since
+		// then must not cancel it, but replay-invalid evidence or loss of a
+		// required page-image capability cancels only this item durably with an
+		// actionable Conductor notice so unaffected siblings can proceed (#1593).
+		let error = match balancing.validate_item_evidence(
+			&state.document,
+			&spec,
+			ValidationMode::Replay,
+		) {
+			Err(error) => error.to_string(),
+			Ok(()) => {
+				match image_items_gap(access, f, state, balancing, std::slice::from_ref(&spec))
+					.await?
+				{
+					Some(words) => words,
+					None => return Ok(()),
+				}
+			}
 		};
 		if !attempted.insert(item_id.clone()) {
 			// Cancellation left the item runnable; refuse as before rather than loop.
@@ -2484,6 +2644,57 @@ async fn deliver_pending_item_work_inner(
 	let subnode_id = state
 		.subnode
 		.ok_or_else(|| Error::Internal("a Queue has no Subnode".into()))?;
+	// Check all prospective image seats before consuming even the first
+	// pending notice. A mismatch cannot leave half a delivery behind.
+	if f.store.image_hold_recovery_enabled()
+		&& let Some(rt) = state.runtime.queues.get(queue_name)
+		&& rt
+			.state
+			.items
+			.get(item_id)
+			.is_some_and(|row| row.status == QueueItemStatus::Running)
+		&& let Some(exec) = rt.executions.get(item_id)
+		&& exec.phase == ItemPhase::Running
+		&& let Some(pin) = exec.pinned()
+	{
+		let readers: BTreeSet<_> = pin
+			.evidence_requirements
+			.iter()
+			.flat_map(|req| req.page_image_readers())
+			.cloned()
+			.collect();
+		for name in &readers {
+			if exec
+				.pending_notices
+				.iter()
+				.any(|n| n.recipient.as_ref() == Some(name))
+			{
+				let authorized = readings::authorized_image_evidence(access, f, exec, name).await?;
+				if readings::has_unsatisfied_image_evidence_for(
+					exec,
+					exec.evidence_requirements(),
+					&authorized,
+					name,
+				) && image_reader_gap(access, f, name, pin.bindings.get(name))
+					.await?
+					.is_some()
+				{
+					if let Some(fence) = image_recovery::prepare_slot_release_fence(
+						access, state, queue_name, item_id, name,
+					)
+					.await?
+					{
+						let (reader, task) = (name.clone(), pin.item_task_id);
+						image_recovery::hold(
+							access, f, state, queue_name, item_id, &reader, task, fence,
+						)
+						.await?;
+					}
+					return Ok(false);
+				}
+			}
+		}
+	}
 	let (pending, pin, spec_info, criteria) = {
 		let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) else {
 			return Ok(false);
@@ -2538,8 +2749,16 @@ async fn deliver_pending_item_work_inner(
 			continue;
 		};
 		let exec = &state.runtime.queues[queue_name].executions[item_id];
-		let assigned = readings::pages(exec, &recipient);
+		let assigned = readings::remaining(exec, &recipient);
 		let waiting = readings::waiting(exec, &recipient);
+		if waiting && assigned.is_empty() {
+			// The original Reader finished. Only start ordinary successor
+			// work after every replacement has independently committed.
+			if let Some(queue) = state.runtime.queues.get_mut(queue_name) {
+				queue.update_progress(item_id, |prog| prog.deferred_notices.push(notice));
+			}
+			continue;
+		}
 		let maybe_existing = state.runtime.queues[queue_name].executions[item_id]
 			.participants
 			.get(&recipient)
@@ -2700,6 +2919,20 @@ async fn deliver_pending_item_work_inner(
 			}
 			_ => None,
 		};
+		// A replacement belongs to the original attempt, even after a new
+		// topology was applied. Never silently switch to its model. Skip the
+		// gate only if this seat already satisfied every required page image.
+		let exec_ro = &state.runtime.queues[queue_name].executions[item_id];
+		let authorized =
+			readings::authorized_image_evidence(access, f, exec_ro, &recipient).await?;
+		if readings::has_unsatisfied_image_evidence_for(
+			exec_ro,
+			exec_ro.evidence_requirements(),
+			&authorized,
+			&recipient,
+		) {
+			require_image_reader(access, f, &recipient, pin.bindings.get(&recipient)).await?;
+		}
 		let agent_ref = resolve_participant_ref(&pin.document, &recipient)?;
 		let binding = pin.bindings.get(&recipient);
 		let prev_attempts = maybe_existing.as_ref().map_or(0, |p| p.attempts);
@@ -2709,16 +2942,14 @@ async fn deliver_pending_item_work_inner(
 			Uuid::new_v4().simple()
 		);
 		let part_title = format!("{queue_name}/{item_id}/{recipient}");
-		let (incoming, inputs) = if external_seat.is_some() {
-			seat_start(
-				&state.runtime.queues[queue_name].executions[item_id].work,
-				&recipient,
-				notice.messages.clone(),
-				&notice.pieces,
-			)
-		} else {
-			(render_quoted(&notice.messages), Vec::new())
-		};
+		// Both seat kinds receive the authors' texts as separate Run
+		// Inputs. A Task can only name its creator, even after a join.
+		let (incoming, inputs) = seat_start(
+			&state.runtime.queues[queue_name].executions[item_id].work,
+			&recipient,
+			notice.messages.clone(),
+			&notice.pieces,
+		);
 		let mut request_text = participant_request(
 			item_task_instruction(
 				queue_name,
@@ -2922,9 +3153,7 @@ async fn deliver_pending_item_work_inner(
 				)
 				.await?;
 			}
-			if external_seat.is_some() {
-				started.insert(recipient.clone());
-			}
+			started.insert(recipient.clone());
 			files::flush(
 				&f.store,
 				access.tx.native_mut(),
@@ -2996,7 +3225,7 @@ fn seat_input_key(queue: &str, item: &str, recipient: &str, request: Option<&str
 	)
 }
 
-/// A text that a new Run of an External Agent seat gets as an input of its own.
+/// A text that a new Run of an item seat gets as an input of its own.
 #[derive(Debug, PartialEq, Eq)]
 struct StartingInput {
 	/// The Ask the seat still has to answer, or `None` for other work.
@@ -3006,7 +3235,7 @@ struct StartingInput {
 	text: String,
 }
 
-/// What a new Run of an External Agent seat starts with: the host's words for its
+/// What a new Run of an item seat starts with: the host's words for its
 /// Task, and an input for each Ask and each text that another Run wrote.
 ///
 /// An Ask is never a part of the Task, because every turn reads the Task. Another
@@ -3556,7 +3785,7 @@ async fn settle_ended_bound_item_in_tx(
 		&mut **tx, &tenant,
 	)
 	.await?;
-	let content = manifest_content(&manifest)?;
+	let content = manifest_content(state, &manifest)?;
 	let mut settled = state.runtime.work.clone();
 	let pass = settled
 		.settle_queue(&state.document, &item, &content, u64::from(max_rounds))
@@ -3749,7 +3978,8 @@ fn finalize_items<'a>(
 						pilot: false,
 					}
 					.into(),
-					NoticeText::unrecorded(reason.to_string()),
+					NoticeText::unrecorded(reason.to_string())
+						.with_producers(item_authors(state, queue_name, item_id)),
 				];
 				notify_run_caused(store, tx, run, &notice, key, state.cause()).await?;
 			}
@@ -3838,7 +4068,7 @@ async fn missing_result(
 			pilot: false,
 		}
 		.into(),
-		NoticeText::unrecorded(reason.to_string()),
+		NoticeText::unrecorded(reason.to_string()).with_producers(item_authors(state, queue, item)),
 	];
 	for receiver in recipients {
 		notify_run_caused(
@@ -4143,7 +4373,8 @@ async fn after_item_failed_in_tx(
 				pilot: is_pilot,
 			}
 			.into(),
-			NoticeText::unrecorded(reason.to_string()),
+			NoticeText::unrecorded(reason.to_string())
+				.with_producers(item_authors(state, queue_name, item_id)),
 		];
 		notify_run_caused(store, tx, conductor, &notice, key, state.cause()).await?;
 	}
@@ -4160,7 +4391,8 @@ async fn after_item_failed_in_tx(
 				pilot: false,
 			}
 			.into(),
-			NoticeText::unrecorded(reason.to_string()),
+			NoticeText::unrecorded(reason.to_string())
+				.with_producers(item_authors(state, queue_name, item_id)),
 		];
 		notify_run_caused(store, tx, run_id, &notice, key, state.cause()).await?;
 	}
@@ -4539,7 +4771,11 @@ async fn participate_in_item_inner(
 			.ok_or_else(|| Error::Internal("the Queue journal lacks an item execution".into()))?
 			.clone();
 		let current = readings::is_current(access, run, input).await?;
-		let readings::Submitted { receipt, outdated } = state
+		let readings::Submitted {
+			receipt,
+			outdated,
+			page: (withdrawn_source, withdrawn_page),
+		} = state
 			.runtime
 			.queues
 			.get_mut(&queue_name)
@@ -4558,6 +4794,88 @@ async fn participate_in_item_inner(
 			)
 			.await?;
 			for (reader, reader_run) in outdated {
+				if exec_ro
+					.preserved_readers
+					.get(&reader)
+					.is_some_and(|origins| origins.contains_run(reader_run))
+				{
+					// If a live successor Run already started for an earlier
+					// withdrawn page, extend its isolated independent_pages and
+					// notify it directly instead of deferring a notice forever.
+					let live_successor = if let Some(existing) = exec_ro.participants.get(&reader)
+						&& let Some(succ_run) = existing.run
+					{
+						let task_row = goals::task(&mut **access.tx, existing.task, false).await?;
+						if !task_row.status.is_terminal() {
+							let run_row =
+								RunInput::queue_receiver(&mut **access.tx, succ_run).await?;
+							(!run_row.metadata().phase.is_terminal()
+								&& run_row.control != aidash_domain::RunControl::Cancelled)
+								.then_some(succ_run)
+						} else {
+							None
+						}
+					} else {
+						None
+					};
+					if let Some(succ_run) = live_successor {
+						readings::assign_page(access, succ_run, &withdrawn_source, withdrawn_page)
+							.await?;
+						let text = format!(
+							"{}\n\n{}",
+							QueueNotice::PageReadingWithdrawn.notice().render(),
+							readings::instruction(&[(
+								aidash_domain::topology::EvidenceSource::Bound(
+									withdrawn_source.clone(),
+								),
+								withdrawn_page,
+							)])
+						);
+						deliver_item_notice_in(
+							&f.store,
+							access.tx.native_mut(),
+							subnode.thread_id,
+							succ_run,
+							"system",
+							&text,
+							&seat_input_key(&queue_name, &item_id, &reader, None),
+							None,
+							state.cause(),
+						)
+						.await?;
+						journal_item_participant_updated(
+							&f.store,
+							&mut **access.tx,
+							state,
+							&queue_name,
+							&item_id,
+							&reader,
+							ItemParticipantStatus::Working,
+							None,
+							"reading_withdrawn",
+						)
+						.await?;
+						continue;
+					}
+					// The former Run is closed and no successor is live yet.
+					// Re-stage only the withdrawn page under the successor's
+					// own isolation barrier.
+					if let Some(queue) = state.runtime.queues.get_mut(&queue_name) {
+						queue.update_progress(&item_id, |prog| {
+							if !prog.pending_notices.iter().any(|n| {
+								n.recipient.as_ref() == Some(&reader)
+									&& n.messages.is_empty() && n.pieces.is_empty()
+							}) {
+								prog.pending_notices.push(PendingItemNotice {
+									recipient: Some(reader),
+									messages: vec![],
+									pieces: vec![],
+								});
+							}
+						});
+					}
+					continue;
+				}
 				deliver_item_notice_in(
 					&f.store,
 					access.tx.native_mut(),
@@ -4599,6 +4917,10 @@ async fn participate_in_item_inner(
 			.await?;
 		}
 		if receipt == aidash_domain::media::IndependentReadingReceipt::AllReleased {
+			// Clear the submitter's own host-owned isolation fields in DB so
+			// worker Context saves that preserve host-owned `independent_pages`
+			// observe the explicit release even without a deferred notice.
+			readings::release_self(access, run.id).await?;
 			// Readers reached through a later Pass may have no deferred notice yet.
 			// Release those peers too, without manufacturing a work message.
 			let exec = &state.runtime.queues[&queue_name].executions[&item_id];
@@ -5835,6 +6157,7 @@ fn participant_request(mut instruction: String, incoming: &str, replacement: boo
 /// Words of the item, marked because Aidash's notices stand around them.
 fn written(text: &str) -> String {
 	Said {
+		producers: Vec::new(),
 		by: Writer::WorkItem,
 		text: text.to_owned(),
 	}
@@ -6898,7 +7221,10 @@ async fn settle_in_tx_inner(
 		.queues
 		.get(&queue_name)
 		.and_then(|q| q.executions.get(&item_id))
-		.is_some_and(|exec| settlement_already_owned(exec.phase, participant_loc.is_some()));
+		.is_some_and(|exec| {
+			exec.held_image_reader.is_some()
+				|| settlement_already_owned(exec.phase, participant_loc.is_some())
+		});
 	if item_already_terminal || skip_callback {
 		waits::clear(tx, task.id).await?;
 		return Ok(());
@@ -7176,7 +7502,9 @@ async fn settle_in_tx_inner(
 										item: item_id.to_string(),
 									}
 									.into(),
-									NoticeText::unrecorded(reason.to_string()),
+									NoticeText::unrecorded(reason.to_string()).with_producers(
+										item_authors(&state, &queue_name, &item_id),
+									),
 								],
 								format!(
 									"{}reconcile:{}",
@@ -7766,7 +8094,7 @@ async fn settle_in_tx_inner(
 						&mut **tx, tenant,
 					)
 					.await?;
-				let mut content = manifest_content(manifest)?;
+				let mut content = manifest_content(&state, manifest)?;
 				if item.status == QueueItemStatus::Completed
 					&& let Some(pass) = &item.pass
 				{
@@ -7819,8 +8147,7 @@ async fn settle_in_tx_inner(
 							sender: "system",
 							content: &render_texts(&content),
 							key: Some(&pass_key),
-							publisher: pass_producer
-								.map_or(Publisher::System, Publisher::SystemRelay),
+							publisher: Publisher::notice(&content, pass_producer),
 							cause: state.cause(),
 						},
 						teams::card_link_audience(thread),
@@ -8336,7 +8663,7 @@ async fn settle_in_tx_inner(
 				.await?;
 			let item = state.runtime.queues[&queue_name].state.items[&item_id].clone();
 			let mut content = if completion.text.trim().is_empty() {
-				let mut content = manifest_content(manifest)?;
+				let mut content = manifest_content(&state, manifest)?;
 				content.extend(completion.report_delivery());
 				content
 			} else {
@@ -8393,7 +8720,7 @@ async fn settle_in_tx_inner(
 						sender: "system",
 						content: &render_texts(&content),
 						key: Some(&pass_key),
-						publisher: pass_producer.map_or(Publisher::System, Publisher::SystemRelay),
+						publisher: Publisher::notice(&content, pass_producer),
 						cause: state.cause(),
 					},
 					teams::card_link_audience(thread),
@@ -8494,14 +8821,40 @@ async fn settle_in_tx_inner(
 	Ok(())
 }
 
-fn manifest_content(manifest: &AggregatedManifest) -> Result<Vec<NoticeText>> {
+/// A summary or failure may combine several seats' prose. The Journal keeps
+/// every Run of this attempt, even after the seat got a replacement. Include
+/// pinned sources too, since a migrated item can keep earlier results.
+fn item_authors(state: &Saved, queue: &str, item: &str) -> BTreeSet<Uuid> {
+	let mut runs = BTreeSet::new();
+	if let Some(attempt) = state.state.current_attempt(queue, item) {
+		runs.extend(attempt.runs.keys().copied());
+	}
+	if let Some(exec) = state
+		.runtime
+		.queues
+		.get(queue)
+		.and_then(|q| q.executions.get(item))
+	{
+		runs.extend(exec.output_sources.values().map(|source| source.run));
+		runs.extend(exec.participants.values().filter_map(|seat| seat.run));
+		runs.extend(exec.readings.iter().map(|reading| reading.origin.run));
+		runs.extend(exec.routed_replies.values().filter_map(|reply| reply.run));
+	}
+	runs
+}
+
+fn manifest_content(state: &Saved, manifest: &AggregatedManifest) -> Result<Vec<NoticeText>> {
+	let runs = manifest
+		.items
+		.iter()
+		.flat_map(|entry| item_authors(state, &manifest.queue, &entry.item_id));
 	Ok(vec![
 		QueueNotice::WaveSettled {
 			queue: manifest.queue.to_string(),
 			wave: manifest.wave.to_string(),
 		}
 		.into(),
-		NoticeText::unrecorded(serde_json::to_string_pretty(manifest)?),
+		NoticeText::unrecorded(serde_json::to_string_pretty(manifest)?).with_producers(runs),
 	])
 }
 
@@ -8538,7 +8891,7 @@ async fn deliver_manifest_in(
 	let Some(run_id) = target_run else {
 		return Ok(());
 	};
-	let content = manifest_content(manifest)?;
+	let content = manifest_content(state, manifest)?;
 	let key = format!(
 		"{}{}:wq:{}:{}",
 		aidash_domain::run_input::TEAM_NOTICE_PREFIX,
@@ -8603,7 +8956,7 @@ async fn notify_run_if_open(
 			sender: "system",
 			content,
 			key: Some(&key),
-			publisher: Publisher::System,
+			publisher: Publisher::notice(texts, None),
 			cause,
 		},
 		Audience::Run(run_id),
@@ -8718,7 +9071,7 @@ pub(crate) async fn deliver_notice_in(
 			sender: "system",
 			content,
 			key: Some(&key),
-			publisher: producer.map_or(Publisher::System, Publisher::SystemRelay),
+			publisher: Publisher::notice(texts, producer),
 			cause,
 		},
 		Audience::Run(run_id),
@@ -9828,7 +10181,12 @@ async fn notify_breaker_hold(
 			resume,
 		}
 		.into(),
-		NoticeText::unrecorded(format!("{}\nFailed items:\n{failures}", hold.reason)),
+		NoticeText::unrecorded(format!("{}\nFailed items:\n{failures}", hold.reason))
+			.with_producers(
+				hold.failed_items
+					.iter()
+					.flat_map(|id| item_authors(state, queue_name, id)),
+			),
 	];
 	if let Some(conductor) = state.runtime.conductor {
 		let key = format!(
@@ -9855,7 +10213,7 @@ async fn notify_breaker_hold(
 				sender: "system",
 				content: &content,
 				key: Some(&key),
-				publisher: Publisher::System,
+				publisher: Publisher::notice(&notice, None),
 				cause: state.cause(),
 			},
 			teams::card_link_audience(root_thread_id),
@@ -10060,6 +10418,7 @@ mod tests {
 						request_id: "req-1".into(),
 					})],
 					words: vec![aidash_domain::agent_result::Said {
+						producers: Vec::new(),
 						by: aidash_domain::agent_result::Writer::Unrecorded,
 						text: "q1".into(),
 					}],
@@ -10091,6 +10450,10 @@ mod tests {
 		}
 		let (incoming, inputs) = seat_start(&passed, "worker", messages, &pieces);
 		assert!(!incoming.contains("same"));
+		// An Aidash Agent replacement receives the same complete attribution,
+		// even if its pending notice contains no authored pieces.
+		let (_, replay) = seat_start(&passed, "worker", vec![], &[]);
+		assert_eq!(replay, inputs);
 		// A note with that text is no work of the seat, so it stays the host's.
 		let (noted, again) = seat_start(&passed, "worker", vec![NoticeText::agent("same")], &[]);
 		assert_eq!(
@@ -10102,9 +10465,33 @@ mod tests {
 			authors.map(|author| StartingInput {
 				request: None,
 				author: Some(author),
-				text: "same".into(),
+				text: render_quoted(&[NoticeText::agent("same")]),
 			})
 		);
+		// The same per-author starting-input separation and replacement replay
+		// must hold for an Aidash Agent queue seat, never leaking authored text
+		// into the Task description (#2205).
+		let aidash_doc = queued_doc();
+		let mut aidash_work = aidash_domain::topology::team::Work::default();
+		let (mut aidash_messages, mut aidash_pieces) = (Vec::new(), Vec::new());
+		for author in authors {
+			aidash_work.handoff(&aidash_doc, "start").unwrap();
+			let pass = aidash_work
+				.pass(&aidash_doc, "lead", "same", None, 1)
+				.unwrap();
+			aidash_work.record_author(pass.added, author);
+			aidash_messages.extend(pass.notices[0].messages.clone());
+			aidash_pieces.extend(pass.notices[0].pieces.clone());
+		}
+		let (aidash_incoming, aidash_inputs) =
+			seat_start(&aidash_work, "worker", aidash_messages, &aidash_pieces);
+		assert!(
+			!aidash_incoming.contains("same"),
+			"Aidash seat Task description must not contain authored text: {aidash_incoming}"
+		);
+		assert_eq!(aidash_inputs, inputs);
+		let (_, aidash_replay) = seat_start(&aidash_work, "worker", vec![], &[]);
+		assert_eq!(aidash_replay, aidash_inputs);
 		assert!(
 			seat_input_key("pages", "p1", "worker", Some("req-1"))
 				.starts_with("team-notice:seat-ask:req-1:wq:pages:p1:worker:")
@@ -10273,7 +10660,7 @@ mod tests {
 		let ids = |paths: &[&str], pattern: &str| {
 			glob_items(pattern, || paths.iter().copied())
 				.map(|items| items.into_iter().map(|i| i.instruction).collect::<Vec<_>>())
-				.map_err(|error| error.to_string())
+				.map_err(|error| error.words())
 		};
 		let layer = ids(
 			&["shared/b.md", "shared/a.md", "notes.txt"],
@@ -10568,6 +10955,37 @@ mod tests {
 			.enqueue_wave("worker", Some("synthesize".into()), vec![spec("s3")])
 			.unwrap();
 		assert_ne!(wave2, wave1);
+		let authors = [1, 2, 3].map(Uuid::from_u128);
+		for (item, run) in ["s1", "s2", "s3"].into_iter().zip(authors) {
+			let mut exec = ItemExecution::new(item, BTreeSet::new());
+			exec.output_sources.insert(
+				"worker".into(),
+				ItemSource {
+					task: Uuid::new_v4(),
+					run,
+					attempt: 1,
+				},
+			);
+			q.executions.insert(item.into(), exec);
+		}
+		let mut saved = Saved {
+			document: doc,
+			revision: 1,
+			subnode: None,
+			stream: None,
+			state: Default::default(),
+			pending_stop_effects: false,
+			runtime,
+		};
+		let notice = manifest_content(&saved, &manifest).unwrap();
+		assert_eq!(
+			notice
+				.iter()
+				.flat_map(NoticeText::producers)
+				.collect::<Vec<_>>(),
+			authors[..2]
+		);
+		let q = saved.runtime.queues.get_mut("sections").unwrap();
 		assert_eq!(q.state.items["s3"].wave_name.as_deref(), Some("synthesize"));
 		assert_eq!(q.state.next_dispatch_batch(admit()), vec!["s3"]);
 	}
@@ -11017,7 +11435,16 @@ mod tests {
 				assert!(decision.wave_completed.is_none());
 				assert!(runtime.work.holds_item("worker", "only"));
 			} else {
-				let manifest = manifest_content(&decision.wave_completed.unwrap()).unwrap();
+				let saved = Saved {
+					document: doc.clone(),
+					revision: 1,
+					subnode: None,
+					stream: None,
+					state: Default::default(),
+					pending_stop_effects: false,
+					runtime: teams::Runtime::default(),
+				};
+				let manifest = manifest_content(&saved, &decision.wave_completed.unwrap()).unwrap();
 				let result = runtime
 					.work
 					.settle_queue(&doc, &q.state.items["only"], &manifest, 1)

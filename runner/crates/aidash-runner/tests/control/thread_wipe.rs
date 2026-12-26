@@ -50,7 +50,7 @@ fn ran(cluster: &Cluster, operation: &str) -> usize {
 	commands.iter().filter(|c| c.contains(&operation)).count()
 }
 fn cleared(cluster: &Cluster) -> usize {
-	ran(cluster, "clear_thread")
+	ran(cluster, "clear_thread") + ran(cluster, "wipe_thread")
 }
 /// The corpus patch, claimed on the volume that `receipt` names.
 fn patch(receipt: &Value) -> Value {

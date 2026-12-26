@@ -1,12 +1,82 @@
-"""Verify receipt authority in the HTTP crash acceptance scenario."""
+"""Verify the Golden Path diagnostics and HTTP crash acceptance scenarios."""
+from contextlib import redirect_stdout
+import io
+import json
 import pathlib
 import socket
+import sqlite3
 import tempfile
 import threading
 import unittest
+import urllib.error
 from unittest.mock import call, patch
 
 import golden_path
+import scoped_golden_path
+
+
+class RunCauseTests(unittest.TestCase):
+    def test_diagnose_shows_persisted_and_inspected_run_causes(self):
+        causes = {"current_wait": {"kind": "node", "detail": "Home unavailable"},
+                  "last_transient_error": "node", "terminal_cause": None}
+        # Exercise the diagnostic SELECT against the columns left by execution/0310.
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE task_executions (id, agent_id, phase, control, step, causes, "
+                   "pending_human_request_id, updated_at)")
+        db.execute("INSERT INTO task_executions VALUES ('r', 'a', 'THINKING', 'ACTIVE', 3, ?, NULL, 1)",
+                   (json.dumps(causes),))
+
+        def psql(database, query):
+            if "task_executions" in query:
+                return "|".join(str(value) for value in database.execute(query).fetchone())
+            return ""
+
+        replies = [
+            {"tasks": [{"id": "task"}]}, {"items": [], "next_cursor": None},
+            {"items": [{"id": "r"}], "next_cursor": None},
+            {"run": {"id": "r", "causes": causes}}, {},
+            [{"default": True, "name": "default", "address": "aidash://default"}], {}, [],
+        ]
+        output = io.StringIO()
+        with patch.object(golden_path, "api_request", side_effect=replies), redirect_stdout(output):
+            golden_path.diagnose("node", "token", "tenant", "thread", db, psql)
+        lines = dict(line.removeprefix("--- ").split(": ", 1) for line in output.getvalue().splitlines())
+        self.assertIn(json.dumps(causes), json.loads(lines["runs"])[0])
+        self.assertEqual(json.loads(lines["run r"])["causes"], causes)
+
+    def test_peer_recovery_requires_a_503_for_this_grant_and_a_current_node_wait(self):
+        home = scoped_golden_path.PeerProxy("http://unused.invalid", [])
+        self.addCleanup(home.close)
+        home.unavailable.set()
+
+        def reject(grant):
+            with self.assertRaises(urllib.error.HTTPError) as failure:
+                golden_path.api_request(home.url, "/federation/v0.1/scoped/execution/grants/describe",
+                                        {"grant_id": grant}, token="peer", headers={"x-aidash-protocol": "0.6"})
+            self.assertEqual(failure.exception.code, 503)
+            failure.exception.close()
+
+        reject("other")
+        rejected = []
+        snapshots = iter([
+            {"last_transient_error": "node", "current_wait": None},
+            {"last_transient_error": "node", "current_wait": {"kind": "person"}},
+            {"last_transient_error": "node", "current_wait": {"kind": "node"}},
+        ])
+
+        def poll(_):
+            if not rejected:
+                reject("selected")
+                rejected.append("selected")
+
+        def read_run():
+            self.assertEqual(rejected, ["selected"])
+            return {"causes": next(snapshots)}
+
+        with patch.object(golden_path.time, "sleep", side_effect=poll):
+            scoped_golden_path.wait_for_peer_outage(home, "selected", read_run)
+        self.assertEqual(list(snapshots), [])
 
 
 class ResearchCrashFixtureTests(unittest.TestCase):

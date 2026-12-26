@@ -60,7 +60,7 @@ pub struct Message {
 }
 
 /// One decision controls both local authorship and the producer in the Run ledger.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum Publisher {
 	Run(Uuid),
 	Person,
@@ -68,20 +68,39 @@ pub(crate) enum Publisher {
 	/// A system notice carries another Run's provenance without becoming
 	/// a result authored by that Run (e.g. a Work Queue delivery).
 	SystemRelay(Uuid),
+	Combined(Vec<Uuid>),
 }
 
 impl Publisher {
-	fn author(self) -> Option<Uuid> {
-		match self {
-			Self::Run(id) => Some(id),
-			Self::Person | Self::System | Self::SystemRelay(_) => None,
+	pub(crate) fn notice(
+		texts: &[aidash_domain::agent_result::NoticeText],
+		sender: Option<Uuid>,
+	) -> Self {
+		let mut runs: Vec<_> = texts
+			.iter()
+			.flat_map(|text| text.producers())
+			.chain(sender)
+			.collect();
+		runs.sort_unstable();
+		runs.dedup();
+		match runs.as_slice() {
+			[] => Self::System,
+			[run] => Self::SystemRelay(*run),
+			_ => Self::Combined(runs),
 		}
 	}
 
-	fn producer(self) -> Option<Uuid> {
+	fn author(&self) -> Option<Uuid> {
 		match self {
-			Self::Run(id) | Self::SystemRelay(id) => Some(id),
-			Self::Person | Self::System => None,
+			Self::Run(id) => Some(*id),
+			Self::Person | Self::System | Self::SystemRelay(_) | Self::Combined(_) => None,
+		}
+	}
+
+	fn producer(&self) -> Option<Uuid> {
+		match self {
+			Self::Run(id) | Self::SystemRelay(id) => Some(*id),
+			Self::Person | Self::System | Self::Combined(_) => None,
 		}
 	}
 }
@@ -395,7 +414,7 @@ impl Message {
 			sender,
 			content,
 			key,
-			publisher,
+			ref publisher,
 			cause,
 		} = *new;
 		let run = publisher.author();
@@ -491,7 +510,7 @@ impl Message {
 	pub(crate) async fn published(
 		tx: &mut dyn TransactionExecutor,
 		id: Uuid,
-	) -> Result<Option<(MessageContract, Publication)>> {
+	) -> Result<Option<(MessageContract, Publication, Vec<Uuid>)>> {
 		let Some(message) = Self::objects()
 			.filter(Self::field_id().eq(id))
 			.all_with_executor(&mut *tx)
@@ -506,7 +525,7 @@ impl Message {
 			Content::new(ContentKind::Message, id),
 		)
 		.await?;
-		Ok(publication.map(|publication| (message.into(), publication)))
+		Ok(publication.map(|(publication, runs)| (message.into(), publication, runs)))
 	}
 
 	/// Composer posts retain their random IDs, including posts with a replay key.
@@ -591,7 +610,7 @@ impl Message {
 		publisher: Publisher,
 		audience: Audience,
 	) -> Result<()> {
-		crate::apps::identity::services::run_inputs::publish(
+		crate::apps::identity::services::run_inputs::publish_message(
 			tx,
 			message.thread_id,
 			&Publication {
@@ -599,6 +618,10 @@ impl Message {
 				producer: publisher.producer(),
 				audience,
 				subnode_handoff: false,
+			},
+			match &publisher {
+				Publisher::Combined(runs) => runs,
+				_ => &[],
 			},
 		)
 		.await?;

@@ -29,6 +29,28 @@ fn sources(directory: &Path, found: &mut Vec<PathBuf>) {
 	}
 }
 
+#[test]
+fn fold_and_review_migrations_preserve_tenant_scope() {
+	let forward = include_str!(
+		"../../../migrations/execution/sql/forward/0339_fold_verification_and_completion_reviews.sql"
+	);
+	let backward = include_str!(
+		"../../../migrations/execution/sql/backward/0339_fold_verification_and_completion_reviews.sql"
+	);
+	for table in [
+		"execution_fold_verifications",
+		"execution_completion_reviews",
+	] {
+		assert!(forward.contains(&format!(
+			"ALTER TABLE public.{table} FORCE ROW LEVEL SECURITY;"
+		)));
+		assert!(forward.contains(&format!(
+			"CREATE POLICY tenant_isolation ON public.{table} "
+		)));
+		assert!(backward.contains(&format!("DROP POLICY tenant_isolation ON public.{table};")));
+	}
+}
+
 /// Only the code that opens transactions writes the scope settings, so no
 /// statement can widen or switch a transaction's scope after it began.
 #[test]
@@ -96,6 +118,8 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/execution/sql/backward/0317_run_interventions.sql",
 			"migrations/execution/sql/backward/0326_settle_wait_state.sql",
 			"migrations/execution/sql/backward/0327_conductor_request_ledgers.sql",
+			"migrations/execution/sql/backward/0336_cancelled_failure_delivery_backoff.sql",
+			"migrations/execution/sql/backward/0337_pod_heartbeats.sql",
 			"migrations/execution/sql/forward/0089_remove_agent_cluster.sql",
 			"migrations/execution/sql/forward/0090_run_created_at.sql",
 			"migrations/execution/sql/forward/0113_content_object_references_legacy.sql",
@@ -120,6 +144,7 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/execution/sql/forward/0328_blob_deletion_fencing.sql",
 			"migrations/execution/sql/forward/0329_checkpoint_trees.sql",
 			"migrations/execution/sql/forward/0331_activation_wake_schedule.sql",
+			"migrations/execution/sql/forward/0336_cancelled_failure_delivery_backoff.sql",
 			"migrations/federation/sql/forward/0033_retire_artifact_reads.sql",
 			"migrations/federation/sql/forward/0034_completion_settlement_v2.sql",
 			"migrations/identity/sql/backward/0083_data_protection_switches.sql",

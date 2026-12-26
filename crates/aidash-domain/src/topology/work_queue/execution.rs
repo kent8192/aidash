@@ -2,9 +2,10 @@
 use super::QueueEvent;
 use crate::{
 	agent_result::NoticeText,
+	media::MediaSourceRef,
 	role_prompts::Pinned as RolePrompt,
 	topology::{
-		EvidenceRequirement, Topology,
+		EvidenceRequirement, EvidenceSource, Topology,
 		journal::ParticipantBinding,
 		team::{PieceContent, Work},
 	},
@@ -268,6 +269,67 @@ pub struct CarriedText {
 	pub text: NoticeText,
 }
 
+/// Historical `(item_task_id, ItemSource)` provenances preserved for a seat
+/// across one or more image recoveries (ADR 0238 §6). Accepts both the current
+/// sequence format and legacy single-entry tuples during deserialization.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct PreservedOrigins(pub Vec<(Uuid, ItemSource)>);
+
+impl<'de> Deserialize<'de> for PreservedOrigins {
+	fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+	where
+		D: serde::Deserializer<'de>,
+	{
+		#[derive(Deserialize)]
+		#[serde(untagged)]
+		enum Repr {
+			Many(Vec<(Uuid, ItemSource)>),
+			One((Uuid, ItemSource)),
+		}
+		match Repr::deserialize(deserializer)? {
+			Repr::Many(entries) => Ok(Self(entries)),
+			Repr::One(entry) => Ok(Self(vec![entry])),
+		}
+	}
+}
+
+impl PreservedOrigins {
+	pub fn is_empty(&self) -> bool {
+		self.0.is_empty()
+	}
+
+	pub fn len(&self) -> usize {
+		self.0.len()
+	}
+
+	pub fn iter(&self) -> std::slice::Iter<'_, (Uuid, ItemSource)> {
+		self.0.iter()
+	}
+
+	pub fn contains_source(&self, source: &ItemSource) -> bool {
+		self.0.iter().any(|(_, old)| old == source)
+	}
+
+	pub fn contains_run(&self, run: Uuid) -> bool {
+		self.0.iter().any(|(_, old)| old.run == run)
+	}
+
+	pub fn insert(&mut self, task: Uuid, source: ItemSource) {
+		if !self
+			.0
+			.iter()
+			.any(|(old_task, old_source)| *old_task == task && *old_source == source)
+		{
+			self.0.push((task, source));
+		}
+	}
+
+	pub fn retain_sources<F: FnMut(&ItemSource) -> bool>(&mut self, mut keep: F) {
+		self.0.retain(|(_, source)| keep(source));
+	}
+}
+
 /// Isolated durable runtime state for one Work Queue Item's internal Topology (ADR 0209).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ItemExecution {
@@ -301,6 +363,14 @@ pub struct ItemExecution {
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub outcome_warnings: Vec<CarriedText>,
 	pub phase: ItemPhase,
+	/// Only the Journal sets the seat blocking judgment. A release requires
+	/// an explicit Migration to a validated successor revision.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub held_image_reader: Option<String>,
+	/// Original Item Tasks and sources, captured before each Migration releases
+	/// the seats. Progress cannot confer this provenance.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub preserved_readers: BTreeMap<String, PreservedOrigins>,
 	#[serde(default)]
 	pub work: Work,
 	#[serde(default)]
@@ -497,6 +567,8 @@ impl ItemExecution {
 
 	pub fn new(item_id: impl Into<String>, entries: BTreeSet<String>) -> Self {
 		Self {
+			held_image_reader: None,
+			preserved_readers: Default::default(),
 			deliveries: BTreeMap::new(),
 			submitter_task: None,
 			item_id: item_id.into(),
@@ -581,6 +653,179 @@ impl ItemExecution {
 		}
 	}
 
+	pub fn hold_cause(&self) -> Option<crate::goal::machine::HoldCause> {
+		self.held_image_reader
+			.as_ref()
+			.map(|_| crate::goal::machine::HoldCause::CapabilityMismatch)
+	}
+
+	pub fn reading_source(&self, name: &str, source: &ItemSource) -> bool {
+		self.participants
+			.get(name)
+			.and_then(ItemParticipant::source)
+			.as_ref() == Some(source)
+			|| self
+				.preserved_readers
+				.get(name)
+				.is_some_and(|origins| origins.contains_source(source))
+	}
+
+	fn matches_evidence_source(source: &EvidenceSource, target: &MediaSourceRef) -> bool {
+		match source {
+			EvidenceSource::Bound(bound) => bound == target,
+			EvidenceSource::LegacyUnqualified(raw) => MediaSourceRef::legacy_drive(raw)
+				.map_or_else(
+					|| {
+						matches!(target, MediaSourceRef::Drive { .. })
+							&& target.location() == raw.trim_matches('/')
+					},
+					|drive| drive == *target,
+				),
+			EvidenceSource::Input => false,
+		}
+	}
+
+	fn has_unsatisfied_independent_reading_for(
+		&self,
+		requirements: &[EvidenceRequirement],
+		name: &str,
+	) -> bool {
+		requirements.iter().any(|req| match req {
+			EvidenceRequirement::IndependentReading {
+				source,
+				page,
+				participants,
+			} if participants.iter().any(|p| p == name) => !self.readings.iter().any(|r| {
+				r.participant == name
+					&& r.image.page == *page
+					&& Self::matches_evidence_source(source, &r.image.origin.source_ref())
+					&& self.reading_source(name, &r.origin)
+			}),
+			_ => false,
+		})
+	}
+
+	/// Preserve completed first-reading and accepted `PageImage` provenance with
+	/// their original Task and Run identities, never the successor's. Only seats
+	/// that still owe unsatisfied required independent readings under the prior
+	/// pin start blind (ADR 0238 §6).
+	pub(in crate::topology) fn prepare_image_recovery(
+		&mut self,
+		task: Uuid,
+		prior_requirements: &[EvidenceRequirement],
+	) {
+		let Some(held_reader) = self.held_image_reader.take() else {
+			return;
+		};
+		let mut page_image_participants = BTreeSet::new();
+		let mut all_readers = BTreeSet::new();
+		for req in prior_requirements {
+			match req {
+				EvidenceRequirement::IndependentReading { participants, .. } => {
+					all_readers.extend(participants.iter().cloned());
+				}
+				EvidenceRequirement::PageImage { participant, .. } => {
+					page_image_participants.insert(participant.clone());
+					all_readers.insert(participant.clone());
+				}
+				_ => {}
+			}
+		}
+		// Preserve accepted `PageImage` views needed by newly added successor
+		// requirements as well, since `migrate_item` does not restart a finished
+		// seat whose existing accepted view already satisfies the successor pin.
+		for req in self.evidence_requirements() {
+			if let EvidenceRequirement::PageImage { participant, .. } = req {
+				page_image_participants.insert(participant.clone());
+			}
+		}
+		all_readers.insert(held_reader.clone());
+
+		let mut unsatisfied_readers = BTreeSet::new();
+		for name in &all_readers {
+			if self.has_unsatisfied_independent_reading_for(prior_requirements, name) {
+				unsatisfied_readers.insert(name.clone());
+			}
+		}
+		for name in &unsatisfied_readers {
+			let keeps_standalone = page_image_participants.contains(name);
+			let retained_origins: Vec<ItemSource> = self
+				.readings
+				.iter()
+				.filter(|r| {
+					r.participant == *name
+						&& if name == &held_reader {
+							self.preserved_readers
+								.get(name)
+								.is_some_and(|origins| origins.contains_source(&r.origin))
+						} else {
+							self.reading_source(name, &r.origin)
+						}
+				})
+				.map(|r| r.origin.clone())
+				.collect();
+			if retained_origins.is_empty() && !keeps_standalone {
+				self.replace_participant(name);
+				self.preserved_readers.remove(name);
+			} else {
+				// Some prior pages or standalone `PageImage` provenances remain
+				// valid while other pages are unsatisfied. Preserve surviving
+				// readings and standalone `PageImage` origins so authorized
+				// standalone views are never pruned for lacking a `FirstReading`,
+				// while pruning stale non-standalone origins.
+				self.readings
+					.retain(|r| r.participant != *name || retained_origins.contains(&r.origin));
+				if name != &held_reader
+					&& let Some(current) = self
+						.participants
+						.get(name)
+						.and_then(ItemParticipant::source)
+					&& (retained_origins.contains(&current) || keeps_standalone)
+				{
+					self.preserved_readers
+						.entry(name.clone())
+						.or_default()
+						.insert(task, current);
+				}
+				if !keeps_standalone && let Some(origins) = self.preserved_readers.get_mut(name) {
+					origins.retain_sources(|src| retained_origins.contains(src));
+					if origins.is_empty() {
+						self.preserved_readers.remove(name);
+					}
+				}
+				self.replace_participant_keeping_readings(name);
+			}
+		}
+		for reading in &self.readings {
+			let name = &reading.participant;
+			if !unsatisfied_readers.contains(name)
+				&& self
+					.participants
+					.get(name)
+					.and_then(ItemParticipant::source)
+					.as_ref() == Some(&reading.origin)
+			{
+				self.preserved_readers
+					.entry(name.clone())
+					.or_default()
+					.insert(task, reading.origin.clone());
+			}
+		}
+		for name in page_image_participants {
+			if !unsatisfied_readers.contains(&name)
+				&& let Some(source) = self
+					.participants
+					.get(&name)
+					.and_then(ItemParticipant::source)
+			{
+				self.preserved_readers
+					.entry(name)
+					.or_default()
+					.insert(task, source);
+			}
+		}
+	}
+
 	/// Release every seat so a Migration can bind it on the successor
 	/// attempt's Tasks (ADR 0213). Outputs, open Asks and work stay, and
 	/// each seat keeps the attempts it already used.
@@ -614,7 +859,7 @@ impl ItemExecution {
 		self.push_event("retry", None, None, None, None, None, None);
 	}
 
-	pub fn replace_participant(&mut self, name: &str) {
+	fn replace_participant_keeping_readings(&mut self, name: &str) {
 		if let Some(old) = self
 			.participants
 			.get(name)
@@ -634,6 +879,10 @@ impl ItemExecution {
 		}
 		self.participant_outputs.remove(name);
 		self.output_sources.remove(name);
+	}
+
+	pub fn replace_participant(&mut self, name: &str) {
+		self.replace_participant_keeping_readings(name);
 		self.readings.retain(|r| r.participant != name);
 	}
 

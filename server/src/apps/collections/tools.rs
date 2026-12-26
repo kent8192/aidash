@@ -126,8 +126,7 @@ async fn resolve_caller_identity(
 		))?;
 	let person =
 		crate::apps::identity::repositories::oauth_connections::owner_of_run(&f.store, run)
-			.await
-			.map_err(aidash_application::Error::from)?
+			.await?
 			.map(|owner| owner.subject)
 			.ok_or(Stop::Refused(CollectionRefusal::NoPerson))?;
 	Ok(SubjectIdentity {

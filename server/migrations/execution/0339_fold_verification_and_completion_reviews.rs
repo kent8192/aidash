@@ -5,8 +5,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0336_fold_verification_and_completion_reviews", "execution")
-		.add_dependency("execution", "0335_journal_maintenance")
+	Migration::new("0339_fold_verification_and_completion_reviews", "execution")
+		.add_dependency("execution", "0338_staging_claims")
 		.add_dependency("workspaces", "0157_completion_review_overrides")
 		.atomic(true)
 		.add_operation(Operation::CreateTable {
@@ -72,10 +72,10 @@ pub(super) fn migration() -> Migration {
 			partition: None,
 		})
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0336_fold_verification_and_completion_reviews.sql")
+			sql: include_str!("sql/forward/0339_fold_verification_and_completion_reviews.sql")
 				.into(),
 			reverse_sql: Some(
-				include_str!("sql/backward/0336_fold_verification_and_completion_reviews.sql")
+				include_str!("sql/backward/0339_fold_verification_and_completion_reviews.sql")
 					.into(),
 			),
 		})
