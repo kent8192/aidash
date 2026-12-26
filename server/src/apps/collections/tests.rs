@@ -806,6 +806,29 @@ async fn v1_tool_writes_survive_store_restart_and_support_sort_aggregate_and_ref
 		.collect();
 	assert_eq!(codes, vec!["INV-1", "INV-2", "INV-3"]);
 
+	let sorted = env
+		.graphql(
+			&bob,
+			"query($node: String!, $sort: [SortSpecInput!]) { records(node: $node, collectionName: \"invoices\", sort: $sort, offset: 1, limit: 1) { total records { data } } }",
+			json!({
+				"node": node,
+				"sort": [
+					{ "field": "priority", "valueType": "INTEGER", "direction": "DESC" },
+					{ "field": "amount", "valueType": "INTEGER", "direction": "ASC" }
+				]
+			}),
+		)
+		.await;
+	assert!(sorted.get("errors").is_none(), "{sorted}");
+	assert_eq!(sorted["data"]["records"]["total"], 3);
+	let codes: Vec<&str> = sorted["data"]["records"]["records"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|r| r["data"]["code"].as_str().unwrap())
+		.collect();
+	assert_eq!(codes, vec!["INV-2"]);
+
 	// Single-key sort + one-level reference expansion.
 	let refs = env
 		.graphql(
