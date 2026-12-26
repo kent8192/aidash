@@ -6230,8 +6230,8 @@ def check_registry_policies(root):
             if parsed.get("kind") == "agent" and isinstance(parsed.get("config"), dict):
                 config = parsed["config"]
             elif not (parsed.keys() & non_agent_keys) and (
-                "instructions" in parsed
-                or ("model" in parsed and bool(parsed.keys() & (agent_signal_keys | retired_agent_fields)))
+                bool(parsed.keys() & agent_signal_keys)
+                or ("model" in parsed and bool(parsed.keys() & retired_agent_fields))
             ):
                 config = parsed
             else:

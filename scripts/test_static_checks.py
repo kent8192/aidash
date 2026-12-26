@@ -4389,6 +4389,15 @@ const first = query === "accepted-inputs-first@1";
                 self.assertEqual(len(errors), 1)
                 self.assertIn(path, errors[0])
                 self.assertIn(field, errors[0])
+            with self.subTest(form="bindings_only", field=field):
+                errors = self.check(
+                    path,
+                    '{"model": {"id": "model", "version": "1.0.0"}, "instructions": "Read."}',
+                    f'{{"bindings": [], "{field}": 1}}',
+                )
+                self.assertEqual(len(errors), 1)
+                self.assertIn(path, errors[0])
+                self.assertIn(field, errors[0])
 
     def test_docs_cannot_advertise_retired_workspace_read(self):
         path = "docs/features/parallel-read-batches.md"

@@ -232,8 +232,9 @@ tools and `skill_asset_read` cannot be bound at all, since they read the
 deferred catalog and would fail every call.
 
 Mandatory exposure for newly registered Agents is `thread_read`,
-`human_request`, `task_outcome`, the four `capability_*` tools and, when bound,
-`skill_asset_read` (historical pinned definitions keep their recorded bindings).
+`human_request`, `task_outcome`, the four `capability_*` tools, Built-in Memory
+Lookup when Built-in Memory L0 is enabled, and, when bound, `skill_asset_read`
+(historical pinned definitions keep their recorded bindings).
 It is identified by the bound operation, so `skill_asset_read` bound under a
 custom alias is still Mandatory. Registration measures
 Mandatory exposure, Eager tool definitions and eager Skill blocks, plus all
