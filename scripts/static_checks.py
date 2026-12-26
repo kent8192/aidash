@@ -4267,22 +4267,33 @@ def check_outside_deadlines(root):
 
 STOP_SIGNAL = re.compile(r"\bwatch::Receiver\s*<\s*bool\s*>")
 WAITING_LOOP = re.compile(r"\b(?:loop|while\b[^{;]*)\s*\{")
-TOKEN_REFUSAL = re.compile(r"\b(?:require_disposed|is_usable|continue_after)\s*\(")
+# Recognize a propagated error or an explicit return on a refused token.
+# This is a conservative syntactic check, not a proof of every control-flow path.
+TOKEN_REFUSAL = re.compile(
+    r"\.\s*(?:require_disposed|continue_after)\s*\([^;{}]*\)\s*\?"
+    r"|\bif\s*!\s*\w+\s*\.\s*is_usable\s*\(\s*\)\s*\{\s*return\b"
+)
 STOP_ARGUMENT = re.compile(r"\b\w*(?:stopping|shutdown)\b")
 # These start their loops over themselves.
 RESTARTS = re.compile(r"\b(?:run_loop_under_drain_slot|run_worker)\s*\(")
 
 
-def _loops_until_stopped(body):
+def _service_loop_bodies(body, uses_stop_signal):
+    """Yield outermost repeated passes, not checks made before or after them."""
+    covered = -1
     for match in WAITING_LOOP.finditer(body):
+        if match.start() < covered:
+            continue
         depth = 0
         for end in range(match.end() - 1, len(body)):
             depth += {"{": 1, "}": -1}.get(body[end], 0)
             if depth == 0:
                 break
-        if STOP_ARGUMENT.search(body[match.start() : end]):
-            return True
-    return False
+        if depth != 0:
+            continue
+        if not uses_stop_signal or STOP_ARGUMENT.search(body[match.start() : end]):
+            covered = end + 1
+            yield body[match.end() : end]
 
 
 def check_service_loops(root):
@@ -4298,15 +4309,14 @@ def check_service_loops(root):
         for name, start, end in _function_spans(clean):
             header = clean[clean.rfind(f"fn {name}", 0, start) : start]
             body = clean[start:end]
-            if (
-                "OutsideTx" in header
-                and (_loops_until_stopped(body) if STOP_SIGNAL.search(header) else "Passes::new" in body)
-                and not TOKEN_REFUSAL.search(body)
-                and not RESTARTS.search(body)
-            ):
+            uses_stop_signal = bool(STOP_SIGNAL.search(header))
+            if "OutsideTx" not in header or not (uses_stop_signal or "Passes::new" in body):
+                continue
+            passes = _service_loop_bodies(body, uses_stop_signal)
+            if any(not TOKEN_REFUSAL.search(pass_body) for pass_body in passes):
                 line = clean.count("\n", 0, start) + 1
                 errors.append(
-                    f"{rel}:{line}: {name} goes on after its OutsideTx refused further work, so it never works again; "
+                    f"{rel}:{line}: {name} has a repeated pass without a recognizable propagated OutsideTx refusal check; "
                     'end the pass with outside.require_disposed("the next pass")? (#2015, ADR 0234)'
                 )
         for match in OUTSIDE_TX_RUN_ROOT.finditer(clean):
