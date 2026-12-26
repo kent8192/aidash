@@ -2592,3 +2592,743 @@ async fn ending_a_task_waits_for_its_runs_inbox_not_for_the_run_row(
 	assert!(error.has_database_code("55P03"), "{error:?}");
 	cleanup(f, &url, &schema).await;
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn worker_publishes_mixed_text_and_tools_under_active_step_lease(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+
+	let provider = MockServiceWorker::new();
+	let effect_calls = Arc::new(AtomicUsize::new(0));
+	let model_turns = Arc::new(AtomicUsize::new(0));
+	{
+		let effect_calls = effect_calls.clone();
+		provider.handle(rest::post("/effect").respond_with(move |_| {
+			let n = effect_calls.fetch_add(1, Ordering::SeqCst) + 1;
+			MockResponse::json(json!({"status": "ok", "invoked": n}))
+		}));
+	}
+	{
+		let model_turns = model_turns.clone();
+		provider.handle(rest::post("/v1/chat/completions").respond_with(move |_| {
+			let turn = model_turns.fetch_add(1, Ordering::SeqCst);
+			let message = if turn == 0 {
+				json!({
+					"role": "assistant",
+					"content": "Calling the approved tool while publishing interim text.",
+					"tool_calls": [{
+						"id": "call-mixed-1",
+						"type": "function",
+						"function": {
+							"name": "plugin_0",
+							"arguments": json!({"step": 1}).to_string()
+						}
+					}]
+				})
+			} else {
+				json!({
+						"role": "assistant",
+						"content": "Final answer after tool adoption."
+				})
+			};
+			let finish = if message.get("tool_calls").is_some() {
+				"tool_calls"
+			} else {
+				"stop"
+			};
+			MockResponse::json(json!({
+				"choices": [{"index": 0, "finish_reason": finish, "message": message}],
+				"usage": {"prompt_tokens": 2, "completion_tokens": 2}
+			}))
+		}));
+	}
+	provider.start().await;
+
+	let (mut f, url, schema) = fixture.runtime.parts();
+	let mut profile = (*f.store.capabilities.0).clone();
+	profile.admission = true;
+	f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+	let app = fixture.application;
+	app.context.set_singleton(f.clone());
+	let (_, token) = bootstrap_subject(&f, &app, &provider.url()).await;
+
+	let leaf = root_run(
+		&f,
+		&app,
+		&token,
+		"Mixed text and tool",
+		"Run tool and explain",
+	)
+	.await;
+	let worker = Harness {
+		federation: f.clone(),
+	};
+	let mut mixed_epoch = None;
+	for _ in 0..8 {
+		worker.worker_once().await.unwrap();
+		let current = f.store.run(&TEST_FIXTURE, leaf.id).await.unwrap();
+		if let Ok(call) = current.state.tool() {
+			mixed_epoch.get_or_insert(call.response_epoch);
+		}
+		if current.phase().is_terminal() {
+			break;
+		}
+	}
+	let finished_leaf = f.store.run(&TEST_FIXTURE, leaf.id).await.unwrap();
+	assert_eq!(
+		finished_leaf.phase(),
+		aidash_server::domain::RunPhase::Completed,
+		"{:?}",
+		finished_leaf.causes
+	);
+	assert_eq!(
+		effect_calls.load(Ordering::SeqCst),
+		1,
+		"tool call must be adopted under the same step lease after interim text publication"
+	);
+	let expected_key = format!(
+		"{}:{}:output",
+		leaf.id,
+		mixed_epoch.expect("mixed response")
+	);
+	let leaf_messages: Vec<(Uuid, Option<String>, Option<Uuid>, String)> = sqlx::query_as(
+		"SELECT id, idempotency_key, run_id, content FROM messages \
+		 WHERE thread_id = $1 AND content = 'Calling the approved tool while publishing interim text.'",
+	)
+	.bind(leaf.thread_id)
+	.fetch_all(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(leaf_messages.len(), 1, "{leaf_messages:?}");
+	let (msg_id, msg_key, msg_run, _) = &leaf_messages[0];
+	assert_eq!(msg_key.as_deref(), Some(expected_key.as_str()));
+	assert_eq!(*msg_run, Some(leaf.id));
+	let (pub_scope, pub_audience, pub_producer): (String, Uuid, Option<Uuid>) = sqlx::query_as(
+		"SELECT audience_scope, audience_id, producer_run_id \
+		 FROM authorization_publications WHERE resource_kind = 'message' AND resource_id = $1",
+	)
+	.bind(msg_id)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(pub_scope, "thread");
+	assert_eq!(pub_audience, leaf.thread_id);
+	assert_eq!(pub_producer, Some(leaf.id));
+	let output_edges: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM authorization_run_outputs \
+		 WHERE run_id = $1 AND resource_kind = 'message' AND resource_id = $2",
+	)
+	.bind(leaf.id)
+	.bind(msg_id)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(output_edges, 1);
+	let adopted_invocations: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM invocations WHERE run_id = $1 AND status = 'COMPLETED'",
+	)
+	.bind(leaf.id)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(adopted_invocations, 1);
+
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn paused_step_publication_fences_newer_input_and_drains_disposal_before_lease_release(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use reinhardt::query::Expr;
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+
+	let provider = MockServiceWorker::new();
+	let turn = Arc::new(AtomicUsize::new(0));
+	let tool_invocations = Arc::new(AtomicUsize::new(0));
+	{
+		let tool_invocations = tool_invocations.clone();
+		provider.handle(rest::post("/effect").respond_with(move |_| {
+			let n = tool_invocations.fetch_add(1, Ordering::SeqCst) + 1;
+			MockResponse::json(json!({"status": "ok", "n": n}))
+		}));
+	}
+	{
+		let turn = turn.clone();
+		provider.handle(rest::post("/v1/chat/completions").respond_with(move |_| {
+			let n = turn.fetch_add(1, Ordering::SeqCst);
+			let message = if n == 0 {
+				json!({
+					"role": "assistant",
+					"content": "cancelled while paused",
+					"tool_calls": [{
+						"id": "call-paused-1",
+						"type": "function",
+						"function": {
+							"name": "plugin_0",
+							"arguments": json!({"attempt": 1}).to_string()
+						}
+					}]
+				})
+			} else {
+				json!({
+					"role": "assistant",
+					"content": "fresh answer incorporating newer input"
+				})
+			};
+			let finish = if message.get("tool_calls").is_some() {
+				"tool_calls"
+			} else {
+				"stop"
+			};
+			MockResponse::json(json!({
+				"choices": [{"index": 0, "finish_reason": finish, "message": message}],
+				"usage": {"prompt_tokens": 2, "completion_tokens": 2}
+			}))
+		}));
+	}
+	provider.start().await;
+
+	let (mut f, url, schema) = fixture.runtime.parts();
+	let mut profile = (*f.store.capabilities.0).clone();
+	profile.admission = true;
+	f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+	let app = fixture.application;
+	app.context.set_singleton(f.clone());
+	let (_, token) = bootstrap_subject(&f, &app, &provider.url()).await;
+	let run = root_run(
+		&f,
+		&app,
+		&token,
+		"Paused publication fence",
+		"Initial prompt",
+	)
+	.await;
+	let harness = Harness {
+		federation: f.clone(),
+	};
+
+	// Advance from READY/THINKING until mixed text + tool call are saved in `RunState::ToolCall`.
+	for _ in 0..3 {
+		if matches!(
+			f.store.run(&TEST_FIXTURE, run.id).await.unwrap().state,
+			aidash_server::domain::RunState::ToolCall(_)
+		) {
+			break;
+		}
+		assert!(harness.worker_once().await.unwrap());
+	}
+	assert!(matches!(
+		f.store.run(&TEST_FIXTURE, run.id).await.unwrap().state,
+		aidash_server::domain::RunState::ToolCall(_)
+	));
+
+	// Hold `run_inbox_heads` on a separate connection: `lease_run` and `Guard::begin`
+	// succeed, and `NativeHome::response_message` (`beside_step` child) blocks inside
+	// PostgreSQL at `RunInbox::lock_ordered` while the step holds its authority lease.
+	let mut blocker = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let blocker_pid: i32 = aidash_server::database::native::query_scalar("SELECT pg_backend_pid()")
+		.scalar_one(&mut *blocker)
+		.await
+		.unwrap();
+	let seed_inbox = Query::select()
+		.columns(["id", "tenant"])
+		.from("task_executions")
+		.and_where(Expr::col("id").eq(Expr::value(run.id)))
+		.to_owned();
+	aidash_server::database::lock_order::execute_insert_for_mode(
+		&mut *blocker,
+		aidash_server::database::lock_order::LockResource::RunInboxHeads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|insert| {
+			insert
+				.columns(["run_id", "tenant"])
+				.from_subquery(seed_inbox)
+				.on_conflict(
+					reinhardt::query::OnConflict::column("run_id")
+						.update_columns(["tenant"])
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
+
+	let step_harness = harness.clone();
+	let step_handle = tokio::spawn(async move { step_harness.worker_once().await });
+
+	common::wait_for_blocked(&f.store.pool, blocker_pid, 1).await;
+	let run_sup = f
+		.store
+		.run_drains
+		.current_run_supervisor(run.id)
+		.await
+		.expect("worker_once registers the Run's DrainSupervisor");
+	assert!(
+		run_sup.active_count() >= 1,
+		"beside_step publication child must be tracked under the Run's DrainSupervisor"
+	);
+	// Cancel the step while `beside_step` publication is blocked in PostgreSQL.
+	step_handle.abort();
+	let _ = step_handle.await;
+
+	let drain_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let drain_flag = drain_finished.clone();
+	let drain_store = f.store.clone();
+	let drain_task = tokio::spawn(async move {
+		drain_store.run_drains.drain_all().await;
+		drain_flag.store(true, Ordering::SeqCst);
+	});
+	// While `blocker` still holds `run_inbox_heads`, physical rollback/disposal is still draining.
+	tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+	blocker.rollback().await.unwrap();
+	tokio::time::timeout(std::time::Duration::from_secs(10), drain_task)
+		.await
+		.expect("RunDrains waits until child transaction disposal finishes")
+		.unwrap();
+	assert!(drain_finished.load(Ordering::SeqCst));
+	assert_eq!(
+		f.store
+			.run_drains
+			.current_run_supervisor(run.id)
+			.await
+			.unwrap()
+			.active_count(),
+		0
+	);
+	assert_eq!(
+		tool_invocations.load(Ordering::SeqCst),
+		0,
+		"tool call must not execute when mixed-text publication was cancelled"
+	);
+
+	// Release the aborted worker's lease so newer input can be admitted before retry.
+	let aborted_owner: Option<Uuid> =
+		sqlx::query_scalar("SELECT owner FROM run_leases WHERE run_id = $1")
+			.bind(run.id)
+			.fetch_optional(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	if let Some(owner) = aborted_owner {
+		f.store
+			.release_lease(&TEST_FIXTURE, run.id, owner)
+			.await
+			.unwrap();
+	}
+
+	let cancelled_count: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM messages WHERE thread_id = $1 AND content = 'cancelled while paused'",
+	)
+	.bind(run.thread_id)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(cancelled_count, 0, "cancelled publication must not commit");
+
+	// Admit newer human input; verify a revoked worker token cannot bypass the lease fence,
+	// and the worker's next step fences out the stale ToolCall output & tool invocation.
+	let newer_key = format!("human:{}:{}", run.id, Uuid::new_v4());
+	let limit = f.run_message_limit(&run).await.unwrap();
+	f.store
+		.accept_run_message(
+			&TEST_FIXTURE,
+			run.id,
+			"human",
+			"newer human correction",
+			&newer_key,
+			limit,
+		)
+		.await
+		.unwrap();
+
+	let bypassed =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			Home::new(f.clone(), run.clone())
+				.response_message(
+					outside,
+					aborted_owner.unwrap_or_else(Uuid::new_v4),
+					0,
+					&format!("{}:1:output", run.id),
+					"revoked fence bypass",
+				)
+				.await
+		}))
+		.await;
+	assert!(bypassed.is_err(), "{bypassed:?}");
+
+	for _ in 0..8 {
+		let _ = harness.worker_once().await.unwrap();
+		if f.store
+			.run(&TEST_FIXTURE, run.id)
+			.await
+			.unwrap()
+			.phase()
+			.is_terminal()
+		{
+			break;
+		}
+	}
+	assert_eq!(
+		tool_invocations.load(Ordering::SeqCst),
+		0,
+		"stale ToolCall epoch must be discarded without invoking plugin_0 after newer input"
+	);
+	let snapshot = f
+		.store
+		.snapshot(&TEST_FIXTURE, run.thread_id)
+		.await
+		.unwrap();
+	assert!(
+		!snapshot.messages.iter().any(|m| {
+			m.content.contains("cancelled while paused")
+				|| m.content.contains("revoked fence bypass")
+		}),
+		"{:?}",
+		snapshot.messages
+	);
+	assert!(
+		snapshot
+			.messages
+			.iter()
+			.any(|m| m.content.contains("fresh answer incorporating newer input")),
+		"{:?}",
+		snapshot.messages
+	);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn outbound_remote_home_publication_requires_current_authority(
+	#[future]
+	#[from(common::native_peer)]
+	home: common::PeerFixture,
+	#[future]
+	#[from(common::native_peer)]
+	#[with("aidash://receiving-node")]
+	receiver: common::PeerFixture,
+) {
+	use aidash_domain::nodes::NodeAddress;
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+
+	let home = home.await;
+	let receiver = receiver.await;
+	let (mut a, au, aschema) = home.runtime.parts();
+	let (mut b, bu, bschema) = receiver.runtime.parts();
+	let aa = home.application;
+	let ba = receiver.application;
+	for (f, app) in [(&mut a, &aa), (&mut b, &ba)] {
+		let mut profile = (*f.store.capabilities.0).clone();
+		profile.admission = true;
+		f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+		app.context.set_singleton(f.clone());
+	}
+	let an = NodeAddress::derived(a.config.deployment.as_str(), "acme");
+	let bn = NodeAddress::derived(b.config.deployment.as_str(), "acme");
+
+	let provider = MockServiceWorker::new();
+	let remote_turns = Arc::new(AtomicUsize::new(0));
+	{
+		let remote_turns = remote_turns.clone();
+		provider.handle(rest::post("/v1/chat/completions").respond_with(move |_| {
+			let n = remote_turns.fetch_add(1, Ordering::SeqCst);
+			let message = if n == 0 {
+				json!({
+					"role": "assistant",
+					"content": "Outbound remote mixed text before tool.",
+					"tool_calls": [{
+						"id": "remote-tool-1",
+						"type": "function",
+						"function": {
+							"name": "thread_message",
+							"arguments": json!({"content": "Outbound remote tool progress"}).to_string()
+						}
+					}]
+				})
+			} else {
+				json!({
+						"role": "assistant",
+						"content": "Outbound remote final completion."
+				})
+			};
+			let finish = if message.get("tool_calls").is_some() {
+				"tool_calls"
+			} else {
+				"stop"
+			};
+			MockResponse::json(json!({
+				"choices": [{"index": 0, "finish_reason": finish, "message": message}],
+				"usage": {"prompt_tokens": 3, "completion_tokens": 3}
+			}))
+		}));
+	}
+	provider.start().await;
+	let endpoint = provider.url();
+
+	let (mut source_policy, token, task) =
+		common::bootstrap_with_context(&a, &aa, &endpoint, false).await;
+	let (receiver_policy, _bt, _) = common::bootstrap_with_context(&b, &ba, &endpoint, false).await;
+	for f in [&a, &b] {
+		f.store.keyless.declare_hosted_origin_of(&endpoint).unwrap();
+	}
+	source_policy["subjects"][aidash_domain::agent_subject(&bn.to_string(), "research", "1.0.0")] =
+		json!({"kind": "agent", "node": an.node});
+	common::replace_policy(&a.store, "acme", source_policy).await;
+	let mut receiver_bundle = serde_json::from_value(receiver_policy).unwrap();
+	aidash_application::registry::system::install_subjects(&mut receiver_bundle, &bn);
+	common::replace_policy(&b.store, "acme", json!(receiver_bundle)).await;
+
+	common::register_pair((&a, &aa, "acme"), (&b, &ba, "acme")).await;
+	let credential = common::issued_credential(&b.store, "acme", "alice").await;
+	assert_eq!(
+		common::set_peer_mapping(
+			&b,
+			"acme",
+			"alice",
+			json!({
+				"node": bn.node,
+				"source_node": an,
+				"source_subject": "alice",
+				"credential_id": credential["credential"]["id"],
+				"enabled": true,
+				"expected_revision": 0
+			}),
+		)
+		.await
+		.0,
+		200
+	);
+	for (f, local, other) in [(&a, &an, &bn), (&b, &bn, &an)] {
+		let admin = common::BrowserMapping::new(f, "acme", "alice").await;
+		let other_enc = other.to_string().replace(':', "%3A").replace('/', "%2F");
+		let path = format!(
+			"/api/tenants/acme/nodes/{}/registrations/{other_enc}/tool-lists",
+			local.node
+		);
+		let (status, body) = admin
+			.send(
+				"PUT",
+				&path,
+				json!({
+					"revision": 1,
+					"request": {"tools": ["*"], "hosts": []},
+					"allowance": ["*"],
+					"block": []
+				}),
+			)
+			.await;
+		assert_eq!(status, 200, "{body}");
+	}
+
+	// Outbound remote Home: delegate Task on Home A to `research@1.0.0` on Node B.
+	let grant = Uuid::new_v4();
+	let (status, prepared) = common::request(
+		&aa,
+		&token,
+		"POST",
+		&format!("/api/tasks/{task}/remote-grants"),
+		json!({
+			"id": grant,
+			"node_id": bn.to_string(),
+			"agent": {"id": "research", "version": "1.0.0"},
+			"ttl_seconds": 300,
+			"semantic": {"mode": "disabled"}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{prepared}");
+	let (status, activated) = common::request(
+		&aa,
+		&token,
+		"POST",
+		&format!("/api/tasks/{task}/remote-grants/{grant}/activate"),
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 200, "{activated}");
+	let remote_run = b
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|r| r.task_id == task)
+		.expect("admitted Run on Node B");
+
+	let worker_b = Harness {
+		federation: b.clone(),
+	};
+	// Advance READY -> THINKING -> TOOL_CALL on Node B so mixed text + tool call are staged.
+	for _ in 0..3 {
+		if matches!(
+			b.store
+				.run(&TEST_FIXTURE, remote_run.id)
+				.await
+				.unwrap()
+				.state,
+			aidash_server::domain::RunState::ToolCall(_)
+		) {
+			break;
+		}
+		assert!(worker_b.worker_once().await.unwrap());
+	}
+	assert!(matches!(
+		b.store
+			.run(&TEST_FIXTURE, remote_run.id)
+			.await
+			.unwrap()
+			.state,
+		aidash_server::domain::RunState::ToolCall(_)
+	));
+	let response_epoch = b
+		.store
+		.run(&TEST_FIXTURE, remote_run.id)
+		.await
+		.unwrap()
+		.state
+		.tool()
+		.unwrap()
+		.response_epoch;
+	let home_thread = a.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+
+	// Unauthorized lease check: disable the peer mapping on Node B before the ToolCall
+	// step so worker authority is refused; assert zero messages reach Home A.
+	assert_eq!(
+		common::set_peer_mapping(
+			&b,
+			"acme",
+			"alice",
+			json!({
+				"node": bn.node,
+				"source_node": an,
+				"source_subject": "alice",
+				"credential_id": credential["credential"]["id"],
+				"enabled": false,
+				"expected_revision": 1
+			}),
+		)
+		.await
+		.0,
+		200
+	);
+	let _ = worker_b.worker_once().await.unwrap();
+	let unauthorized_home_msgs: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM messages WHERE thread_id = $1 AND content = 'Outbound remote mixed text before tool.'",
+	)
+	.bind(home_thread)
+	.fetch_one(a.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		unauthorized_home_msgs, 0,
+		"no external run_message_output may execute under an unauthorized receiver lease"
+	);
+
+	// Re-enable peer mapping, resume Run on Node B, and drive to completion.
+	assert_eq!(
+		common::set_peer_mapping(
+			&b,
+			"acme",
+			"alice",
+			json!({
+				"node": bn.node,
+				"source_node": an,
+				"source_subject": "alice",
+				"credential_id": credential["credential"]["id"],
+				"enabled": true,
+				"expected_revision": 2
+			}),
+		)
+		.await
+		.0,
+		200
+	);
+	update_test_run(&b.store.pool, remote_run.id, |update| {
+		update.value(Alias::new("control"), "ACTIVE");
+	})
+	.await;
+
+	for _ in 0..10 {
+		let _ = worker_b.worker_once().await.unwrap();
+		if b.store
+			.run(&TEST_FIXTURE, remote_run.id)
+			.await
+			.unwrap()
+			.phase()
+			.is_terminal()
+		{
+			break;
+		}
+	}
+	assert_eq!(
+		b.store
+			.run(&TEST_FIXTURE, remote_run.id)
+			.await
+			.unwrap()
+			.phase(),
+		aidash_server::domain::RunPhase::Completed
+	);
+	let home_mixed: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+		"SELECT id, idempotency_key FROM messages \
+		 WHERE thread_id = $1 AND content = 'Outbound remote mixed text before tool.'",
+	)
+	.bind(home_thread)
+	.fetch_all(a.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(home_mixed.len(), 1, "{home_mixed:?}");
+	assert_eq!(
+		home_mixed[0].1.as_deref(),
+		Some(
+			format!(
+				"scoped:{grant}:run_message_output:{}:{response_epoch}:output",
+				remote_run.id
+			)
+			.as_str()
+		)
+	);
+	let home_tool_msg: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM messages WHERE thread_id = $1 AND content = 'Outbound remote tool progress'",
+	)
+	.bind(home_thread)
+	.fetch_one(a.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(home_tool_msg, 1);
+
+	cleanup(a, &au, &aschema).await;
+	cleanup(b, &bu, &bschema).await;
+}
+
+async fn update_test_run(
+	pool: &aidash_server::database::native::Pool,
+	run_id: Uuid,
+	set: impl FnOnce(&mut reinhardt::query::UpdateStatement),
+) {
+	let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run_id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			set(update);
+			update.and_where(
+				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run_id)),
+			);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+}

@@ -99,20 +99,37 @@ impl StdioHost {
 		))
 	}
 
-	async fn authorize_data(&self, pod: &StdioPod) -> Result<()> {
-		let outer = self.access.read().await;
-		let mut access = Access::under_lease(outer.active_ref()?).await?;
-		let result = async {
-			self.gate(&mut access).await?;
-			let space = self.space(&mut access).await?;
-			if space.to_string() != pod.settings.scratch_space_id {
-				return Err(crate::Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::AuthorityChanged,
-				));
-			}
-			Ok(())
+	async fn check_data_access(&self, access: &mut Access, pod: &StdioPod) -> crate::Result<()> {
+		self.gate(access).await?;
+		let space = self.space(access).await?;
+		if space.to_string() != pod.settings.scratch_space_id {
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
 		}
-		.await;
+		Ok(())
+	}
+
+	async fn authorize_data(&self, pod: &StdioPod) -> Result<()> {
+		{
+			let outer = self.access.read().await;
+			if let Ok(lease) = outer.active_ref() {
+				let mut access = Access::under_lease(lease).await?;
+				let result = self.check_data_access(&mut access, pod).await;
+				return Ok(access.finish(result).await?);
+			}
+		}
+		let mut access = if let Some(remote) = &self.authority.remote {
+			crate::authorization::peer::admission::worker_lease(remote, &self.run.metadata())
+				.await?
+				.map(|(access, _)| access)
+				.ok_or(crate::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?
+		} else {
+			super::required_access_for_run(&self.store, &self.run.metadata(), true).await?
+		};
+		let result = self.check_data_access(&mut access, pod).await;
 		Ok(access.finish(result).await?)
 	}
 }

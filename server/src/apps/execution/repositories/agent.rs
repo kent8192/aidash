@@ -461,7 +461,7 @@ impl ExecutionStore for RunStore {
 	) -> Result<()> {
 		crate::database::contention::operation(
 			"save_run",
-			Store::save_run(&self.store, &self.scope, run, token, event),
+			Store::save_step_run(&self.store, &self.scope, run, token, event),
 		)
 		.await
 		.map(|_| ())
@@ -1021,6 +1021,24 @@ impl ExecutionCatalog for Registry {
 	}
 }
 
+/// Run work of the step itself on a task root of its own. A step that calls
+/// tools holds the Run's authority lease (ADR 0010), so it cannot open a
+/// transaction on its own token, and `work` opens beside that lease instead, as
+/// saving the Run does. The step waits for it, so the lease outlives it.
+async fn beside_step<T: Send + 'static>(
+	work: impl for<'a> FnOnce(
+		&'a mut aidash_application::OutsideTx,
+	) -> futures_util::future::BoxFuture<'a, crate::Result<T>>
+	+ Send
+	+ 'static,
+) -> Result<T> {
+	let output = crate::database::provider_io::try_isolated_root_scoped(work)
+		.await
+		.map_err(|_| aidash_application::Error::Conflict("node is draining".into()))?;
+	output.apply_refusal_note();
+	output.value.map_err(Into::into)
+}
+
 struct NativeHome(Home);
 
 #[async_trait]
@@ -1248,9 +1266,15 @@ impl ExecutionHome for NativeHome {
 		key: &str,
 		text: &str,
 	) -> Result<()> {
-		Home::response_message(&self.0, outside, token, input_sequence, key, text)
-			.await
-			.map_err(Into::into)
+		let _ = outside;
+		let (home, key, text) = (self.0.clone(), key.to_owned(), text.to_owned());
+		beside_step(move |outside| {
+			Box::pin(async move {
+				home.response_message(outside, token, input_sequence, &key, &text)
+					.await
+			})
+		})
+		.await
 	}
 	fn local(&self) -> bool {
 		self.0.local()
@@ -1332,6 +1356,19 @@ impl Authority<'_> {
 			.next_generation(drained)
 			.expect("recheck drain supervisor advances once after draining");
 		*slot = next;
+	}
+	async fn release_if_held(&self) -> Result<bool> {
+		self.drain_recheck().await;
+		let _idle = self.recheck.lock().await;
+		self.guard.release().await.map_err(Into::into)
+	}
+	async fn rejoin(&self) -> Result<()> {
+		self.drain_recheck().await;
+		let _idle = self.recheck.lock().await;
+		self.guard
+			.rejoin(&self.federation.store)
+			.await
+			.map_err(Into::into)
 	}
 }
 
@@ -1579,9 +1616,7 @@ impl ExecutionAuthority for Authority<'_> {
 			.map_err(Into::into)
 	}
 	async fn release(&self) -> Result<()> {
-		self.drain_recheck().await;
-		let _idle = self.recheck.lock().await;
-		self.guard.release().await.map(drop).map_err(Into::into)
+		self.release_if_held().await.map(drop)
 	}
 	/// Hold the authority boundary only for this check so the provider call
 	/// stays suspended, whether or not the Run may still infer.
@@ -2018,11 +2053,17 @@ impl ExecutionEnvironment for Environment<'_> {
 		attachments: &[String],
 	) -> Result<()> {
 		use aidash_application::deliverables::DeliverablePort;
+		let held = match &self.authority {
+			Some(authority) => authority.release_if_held().await?,
+			None => false,
+		};
 		self.federation
 			.store
-			.stdio_sessions
-			.close(outside, run.id)
+			.close_run_sessions(outside, run.id)
 			.await;
+		if held && let Some(authority) = &self.authority {
+			authority.rejoin().await?;
+		}
 		completion.deliverable.outside_versions = self
 			.federation
 			.store
@@ -2071,18 +2112,34 @@ impl ExecutionEnvironment for Environment<'_> {
 		goal: Option<&str>,
 		attachments: &[String],
 	) -> Result<aidash_domain::goal::evidence::Evidence> {
-		super::goal_evidence::collect(
+		let held = match &self.authority {
+			Some(authority) => authority.release_if_held().await?,
+			None => false,
+		};
+		let collected = super::goal_evidence::collect_without_attachments(
 			outside,
 			&self.federation.store,
 			&self.run_store.scope,
-			self.authority
-				.as_ref()
-				.map(|authority| authority.guard.authority()),
 			run,
 			goal,
-			attachments,
 		)
-		.await
+		.await;
+		if held && let Some(authority) = &self.authority {
+			authority.rejoin().await?;
+		}
+		let mut evidence = collected?;
+		if goal.is_some() && !attachments.is_empty() && evidence.veto().is_none() {
+			(evidence.attachments, evidence.attachment_digests) = self
+				.authority
+				.as_ref()
+				.map(|authority| authority.guard.authority())
+				.ok_or(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?
+				.goal_attachments(outside, &self.federation.store, run, attachments)
+				.await?;
+		}
+		Ok(evidence)
 	}
 	async fn goal_judge_model(&self, run: &Run) -> Result<Option<Entry>> {
 		use crate::apps::identity::repositories::goal_judge;
@@ -2407,25 +2464,13 @@ impl ExecutionEnvironment for Environment<'_> {
 		.map(Some)
 	}
 	async fn close_plugin_sessions(&self, outside: &mut aidash_application::OutsideTx, run: Uuid) {
-		use aidash_application::ports::tools::PluginSessions;
-		// The Run's Agent Browser ends with it and its state is saved for the person (ADR 0164).
-		// It closes first: closing stdio sessions stops every Runner MCP session of the Run,
-		// the browser's supervisor included, and its state could no longer be exported.
-		self.federation
-			.store
-			.browser_sessions
-			.close(outside, run)
-			.await;
-		self.federation
-			.store
-			.plugin_sessions
-			.close(outside, run)
-			.await;
-		self.federation
-			.store
-			.stdio_sessions
-			.close(outside, run)
-			.await;
+		if let Some(authority) = &self.authority
+			&& let Err(error) = authority.release_if_held().await
+		{
+			tracing::warn!(%run, %error, "step authority release failed before session teardown");
+			return;
+		}
+		self.federation.store.close_run_sessions(outside, run).await;
 	}
 	async fn approval_decider(
 		&self,
