@@ -427,16 +427,27 @@ async fn a_slow_reclaim_does_not_hold_tool_authority(
 	let rig = &queue.rig;
 	let idle = running(&rig.store, &rig.scope, rig.thread_id, Some(queue.root_task)).await;
 	rig.insert_run(idle.id, "waiting", "WAITING", None).await;
-	let placed = if kind == "budget" {
-		let mut settings = rig.settings.clone();
-		// The holder's volume takes the whole budget of the Node's Space.
-		settings.capacity_bytes =
-			aidash_domain::scratch::ScratchSettings::for_node().capacity_bytes;
-		settings.task_capacity = Some(settings.capacity());
-		rig.place_with(idle.id, &settings).await.unwrap()
-	} else {
-		rig.place_task(idle.id).await.unwrap()
-	};
+	if kind == "budget" {
+		use crate::apps::workspaces::models::ScratchSpaceSettings;
+		use reinhardt::db::orm::Model as _;
+		// The Tool reads the persisted Space budget at placement. Give
+		// it exactly one normal volume, occupied by the idle holder.
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let mut space = ScratchSpaceSettings::objects()
+			.filter(ScratchSpaceSettings::field_space_id().eq(rig.space))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		space.settings.0["capacity_bytes"] = serde_json::json!(rig.settings.capacity_bytes);
+		ScratchSpaceSettings::objects()
+			.save_with_executor(&mut *tx, &space)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
+	let placed = rig.place_task(idle.id).await.unwrap();
 	rig.start_pod(&placed).await;
 	timeout(WATCHDOG, async {
 		tokio::select! {
