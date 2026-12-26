@@ -47,107 +47,216 @@ pub(crate) struct ItemMigration<'a> {
 }
 
 /// Plan and fetch live-Pod / saved-tree file evidence outside any transaction
-/// or worker lease for any held Work Queue item that may recover through
-/// `migrate_item` with unscoped `File` or `ReadBack` requirements (ADR 0211).
+/// or worker lease for the exact held Work Queue item(s) that a non-replayed
+/// recovery call will migrate with unscoped `File` or `ReadBack` requirements
+/// (ADR 0211, ADR 0258).
 pub(in super::super) async fn prefetch_recovery_files(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	run: &Run,
 	op: &str,
 	input: &Value,
+	key: &str,
 ) -> Result<super::judge::storage::FetchedFiles> {
 	if !f.store.image_hold_recovery_enabled() {
 		return Ok(super::judge::storage::FetchedFiles::default());
 	}
-	if matches!(op, "topology_apply" | "task_plan_apply")
-		&& !input["dispositions"]
-			.as_object()
-			.is_some_and(|map| map.values().any(|v| v.as_str() == Some("migrate_item")))
-	{
-		return Ok(super::judge::storage::FetchedFiles::default());
-	}
+	let migrate_request_ids: BTreeSet<String> =
+		if matches!(op, "topology_apply" | "task_plan_apply") {
+			let ids: BTreeSet<String> = input["dispositions"]
+				.as_object()
+				.into_iter()
+				.flatten()
+				.filter_map(|(req_id, disposition)| {
+					(disposition.as_str() == Some("migrate_item")).then(|| req_id.clone())
+				})
+				.collect();
+			if ids.is_empty() {
+				return Ok(super::judge::storage::FetchedFiles::default());
+			}
+			ids
+		} else {
+			BTreeSet::new()
+		};
 	let Some(targets) = crate::authorization::execution::with_run_access(
 		outside,
 		&f.store,
 		&run.metadata(),
 		true,
 		async |access| {
+			// ADR 0258: a committed receipt must return without touching or
+			// requesting storage for any other item that later became held.
+			let tenant = access.identity.tenant.as_str();
+			let signature = crate::registry::digest(&json!([run.id, op, input]));
+			if crate::apps::execution::models::subnodes::SubnodeOperationReceipt::replay(
+				&mut **access.tx,
+				tenant,
+				run.id,
+				key,
+				&signature,
+			)
+			.await?
+			.is_some()
+				|| crate::apps::execution::models::subnodes::SubnodeOperationReceipt::replay(
+					&mut **access.tx,
+					tenant,
+					run.id,
+					&format!("{key}:call"),
+					&signature,
+				)
+				.await?
+				.is_some()
+			{
+				return Ok(Vec::new());
+			}
+
 			let mut roots = plan::subnode_threads(&mut **access.tx, run.thread_id).await?;
 			if !roots.contains(&run.thread_id) {
 				roots.push(run.thread_id);
 			}
-			let applied_doc = (op == "topology_apply")
-				.then(|| input["document"].as_str())
-				.flatten()
-				.and_then(|raw| aidash_domain::topology::decode(raw).ok())
-				.map(|doc| doc.without_sources());
-			let resume_queue = (op == aidash_domain::tool::conductor::BREAKER_RESUME)
-				.then(|| input["queue"].as_str())
-				.flatten();
-			let mut targets = Vec::new();
-			for root in roots {
-				let Some(state) = super::super::saved(access, root).await? else {
-					continue;
+			let mut candidates: Vec<(String, ItemExecution, Vec<EvidenceRequirement>)> = Vec::new();
+			if op == aidash_domain::tool::conductor::BREAKER_RESUME {
+				let Some(queue_name) = input["queue"].as_str() else {
+					return Ok(Vec::new());
 				};
-				let doc = applied_doc
-					.as_ref()
-					.filter(|_| root == run.thread_id)
-					.cloned()
-					.unwrap_or_else(|| state.document.without_sources());
-				for (queue_name, queue) in &state.runtime.queues {
-					if resume_queue.is_some_and(|wanted| wanted != queue_name) {
+				let resume_key = format!("breaker-resume:{key}");
+				let mut matching_states = Vec::new();
+				for root in roots {
+					let Some(state) = super::super::saved(access, root).await? else {
 						continue;
-					}
-					let balancing = doc.load_balancing.iter().find(|lb| lb.queue == *queue_name);
-					for (item_id, exec) in &queue.executions {
-						let Some(row) = queue.state.items.get(item_id) else {
-							continue;
-						};
-						if row.status != QueueItemStatus::Pending
-							|| !row.judgment_hold || exec.held_image_reader.is_none()
-						{
-							continue;
+					};
+					if state.state.queues.contains_key(queue_name) {
+						if state.state.seen.contains_key(&resume_key) {
+							return Ok(Vec::new());
 						}
-						let mut paths = BTreeSet::new();
+						matching_states.push(state);
+					}
+				}
+				if matching_states.len() != 1 {
+					return Ok(Vec::new());
+				}
+				let state = matching_states.pop().unwrap();
+				if let Some(item_id) =
+					super::image_recovery::target_item(&state, queue_name, &resume_key)
+				{
+					let doc = state.document.without_sources();
+					let balancing = doc.load_balancing.iter().find(|lb| lb.queue == queue_name);
+					if let Some(queue) = state.runtime.queues.get(queue_name)
+						&& let Some(row) = queue.state.items.get(item_id)
+						&& let Some(exec) = queue.executions.get(item_id)
+					{
 						let successor_reqs = balancing
 							.and_then(|lb| lb.effective_evidence(&row.spec).ok())
 							.unwrap_or_default();
-						for req in successor_reqs
-							.iter()
-							.chain(exec.evidence_requirements().iter())
-						{
-							if let EvidenceRequirement::File {
-								path,
-								participant: None,
-							}
-							| EvidenceRequirement::ReadBack {
-								path,
-								participant: None,
-							} = req
-							{
-								paths.insert(super::judge::evidence::absolute_path_in(
-									&row.output_dir,
-									path,
-								));
-							}
-						}
-						if paths.is_empty() {
+						candidates.push((row.output_dir.clone(), exec.clone(), successor_reqs));
+					}
+				}
+			} else {
+				let ledger = requests::read(&mut **access.tx, run.thread_id).await?;
+				let mut exact_targets: BTreeSet<(Uuid, String, String, u32)> = BTreeSet::new();
+				for request in ledger.ledger.requests() {
+					if !migrate_request_ids.contains(&request.id().to_string()) {
+						continue;
+					}
+					if let aidash_domain::conductor_request::RequestOrigin::WorkQueueParticipant {
+						subnode,
+						queue,
+						item_id,
+						attempt,
+						..
+					} = request.origin()
+					{
+						exact_targets.insert((*subnode, queue.clone(), item_id.clone(), *attempt));
+					}
+				}
+				if exact_targets.is_empty() {
+					return Ok(Vec::new());
+				}
+				let applied_doc = (op == "topology_apply")
+					.then(|| input["document"].as_str())
+					.flatten()
+					.and_then(|raw| aidash_domain::topology::decode(raw).ok())
+					.map(|doc| doc.without_sources());
+				for root in roots {
+					let Some(state) = super::super::saved(access, root).await? else {
+						continue;
+					};
+					if op == "topology_apply"
+						&& root == run.thread_id
+						&& !input["migration"].is_null()
+						&& super::super::migration::replay(&state, input)
+							.ok()
+							.flatten()
+							.is_some()
+					{
+						return Ok(Vec::new());
+					}
+					let Some(subnode_id) = state.subnode.map(|s| s.0) else {
+						continue;
+					};
+					let doc = applied_doc
+						.as_ref()
+						.filter(|_| root == run.thread_id)
+						.cloned()
+						.unwrap_or_else(|| state.document.without_sources());
+					for (target_subnode, queue_name, item_id, attempt) in &exact_targets {
+						if *target_subnode != subnode_id {
 							continue;
 						}
-						let paths: Vec<String> = paths.into_iter().collect();
-						let eligible = eligible_item_runs(access, f, exec).await?;
-						for (participant_run, _) in eligible.values() {
-							targets.extend(
-								super::judge::storage::plan_files(
-									f,
-									access,
-									participant_run,
-									&paths,
-								)
-								.await?,
-							);
+						let Some(queue) = state.runtime.queues.get(queue_name) else {
+							continue;
+						};
+						let Some(row) = queue.state.items.get(item_id) else {
+							continue;
+						};
+						let Some(exec) = queue.executions.get(item_id) else {
+							continue;
+						};
+						if row.attempts == *attempt
+							&& row.status == QueueItemStatus::Pending
+							&& row.judgment_hold && exec.held_image_reader.is_some()
+						{
+							let balancing =
+								doc.load_balancing.iter().find(|lb| lb.queue == *queue_name);
+							let successor_reqs = balancing
+								.and_then(|lb| lb.effective_evidence(&row.spec).ok())
+								.unwrap_or_default();
+							candidates.push((row.output_dir.clone(), exec.clone(), successor_reqs));
 						}
 					}
+				}
+			}
+
+			let mut targets = Vec::new();
+			for (output_dir, exec, successor_reqs) in candidates {
+				let mut paths = BTreeSet::new();
+				for req in &successor_reqs {
+					if let EvidenceRequirement::File {
+						path,
+						participant: None,
+					}
+					| EvidenceRequirement::ReadBack {
+						path,
+						participant: None,
+					} = req
+					{
+						paths.insert(super::judge::evidence::absolute_path_in(&output_dir, path));
+					}
+				}
+				if paths.is_empty() {
+					continue;
+				}
+				// If any participant fails current authority/revocation checks,
+				// avoid pointless storage I/O; `migrate_item` will refuse fail-closed.
+				let Ok(eligible) = eligible_item_runs(access, f, &exec).await else {
+					continue;
+				};
+				let paths: Vec<String> = paths.into_iter().collect();
+				for (participant_run, _) in eligible.values() {
+					targets.extend(
+						super::judge::storage::plan_files(f, access, participant_run, &paths)
+							.await?,
+					);
 				}
 			}
 			Ok(targets)
@@ -339,7 +448,7 @@ pub(crate) async fn migrate_item(
 		// without wiping its preserved image receipts or forcing an image-route
 		// check when its image evidence is satisfied.
 		let mut unscoped_commands = BTreeSet::new();
-		let mut unscoped_files = Vec::new();
+		let mut unscoped_files = BTreeSet::new();
 		for req in &successor_evidence {
 			match req {
 				EvidenceRequirement::Command {
@@ -366,14 +475,12 @@ pub(crate) async fn migrate_item(
 				EvidenceRequirement::File {
 					path,
 					participant: None,
-				} => {
-					unscoped_files.push((path.as_str(), false));
 				}
-				EvidenceRequirement::ReadBack {
+				| EvidenceRequirement::ReadBack {
 					path,
 					participant: None,
 				} => {
-					unscoped_files.push((path.as_str(), true));
+					unscoped_files.insert(path.as_str());
 				}
 				_ => {}
 			}
@@ -739,83 +846,71 @@ struct VerifiedFileHolder<'a> {
 	participant: &'a str,
 	digest: &'a str,
 	is_terminal: bool,
-	read_back: bool,
 }
 
-/// Mirror `judge::evidence::submitted_file` + read-back provenance: select
-/// finished seats to reassign ONLY when all verified holders agree on the
-/// submitted file digest and no already-carried seat holds the verified file.
+/// Mirror `judge::evidence::submitted_file` (`read && named.is_some()` is
+/// `false` for unscoped `File` and `ReadBack` requirements): reject digest
+/// conflicts fail-closed, and reassign finished verified holders ONLY when no
+/// already-carried seat holds the verified file.
 fn select_verified_file_producers<'a>(
 	holders: &[VerifiedFileHolder<'a>],
-	is_read_back: bool,
 	carried: &BTreeSet<&str>,
-) -> Vec<&'a str> {
+) -> Result<Vec<&'a str>> {
 	let Some(first) = holders.first() else {
-		return Vec::new();
+		return Ok(Vec::new());
 	};
 	if holders.iter().any(|h| h.digest != first.digest) {
-		return Vec::new();
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
-	let read_back_holders: Vec<VerifiedFileHolder<'a>> = if is_read_back {
-		holders.iter().copied().filter(|h| h.read_back).collect()
-	} else {
-		Vec::new()
-	};
-	let effective = if is_read_back && !read_back_holders.is_empty() {
-		read_back_holders.as_slice()
-	} else {
-		holders
-	};
-	if effective.iter().any(|h| carried.contains(h.participant)) {
-		return Vec::new();
+	if holders.iter().any(|h| carried.contains(h.participant)) {
+		return Ok(Vec::new());
 	}
-	effective
+	Ok(holders
 		.iter()
 		.filter(|h| h.is_terminal)
 		.map(|h| h.participant)
-		.collect()
+		.collect())
 }
 
-/// Load every participant Run in `exec.participants` that passes the exact same
-/// provenance, locality, visibility, and revocation checks as
-/// `judge::evidence::assemble` (ADR 0211).
+/// Load every participant Run in `exec.participants` fail-closed under the
+/// exact same provenance, locality, visibility, and revocation checks as
+/// `judge::evidence::assemble` (ADR 0211). Never treat a revoked, invisible,
+/// or invalid participant as absent evidence.
 async fn eligible_item_runs(
 	access: &mut Access,
 	f: &Federation,
 	exec: &ItemExecution,
 ) -> Result<BTreeMap<String, (Run, bool)>> {
-	let Some(pin) = exec.pinned() else {
-		return Ok(BTreeMap::new());
-	};
+	let pin = exec.pinned().ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
 	let mut eligible = BTreeMap::new();
 	for (name, participant) in &exec.participants {
-		let Some(source) = participant.source() else {
-			continue;
-		};
-		let task = match goals::task(&mut **access.tx, source.task, false).await {
-			Ok(task) => task,
-			Err(Error::NotFound(_)) => continue,
-			Err(err) => return Err(err),
-		};
+		let source = participant.source().ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
+		let task = goals::task(&mut **access.tx, source.task, false).await?;
 		if task.parent_id != Some(pin.item_task_id)
 			|| name != &participant.name
 			|| (exec.participant_outputs.contains_key(name)
 				&& exec.output_sources.get(name) != Some(&source))
 		{
-			continue;
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
-		let run = match RunInput::read_run(&mut **access.tx, source.run).await {
-			Ok(run) => run,
-			Err(Error::NotFound(_)) => continue,
-			Err(err) => return Err(err),
-		};
+		let run = RunInput::read_run(&mut **access.tx, source.run).await?;
 		if run.task_id != source.task
 			|| run.id != source.run
 			|| !run.is_local(f.store.deployment.as_str())
 			|| !access.run_visible(run.metadata()).await?
 			|| super::judge::run_revoked(&mut **access.tx, &access.identity.tenant, run.id).await?
 		{
-			continue;
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
 		}
 		eligible.insert(name.clone(), (run, participant.status.is_terminal()));
 	}
@@ -830,7 +925,7 @@ async fn unscoped_evidence_producers(
 	output_dir: &str,
 	seats: &BTreeMap<String, CarriedSeat>,
 	unscoped_commands: &BTreeSet<&str>,
-	unscoped_files: &[(&str, bool)],
+	unscoped_files: &BTreeSet<&str>,
 	recovery_files: &super::judge::storage::FetchedFiles,
 ) -> Result<BTreeSet<String>> {
 	let eligible = eligible_item_runs(access, f, exec).await?;
@@ -850,7 +945,9 @@ async fn unscoped_evidence_producers(
 			)
 			.await?
 			{
-				continue;
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				));
 			}
 			let ops = CoreOperations::objects()
 				.filter(CoreOperations::field_tenant().eq(tenant.clone()))
@@ -909,42 +1006,29 @@ async fn unscoped_evidence_producers(
 
 	if !unscoped_files.is_empty() {
 		let carried_names: BTreeSet<&str> = seats.keys().map(String::as_str).collect();
-		for &(path, is_read_back) in unscoped_files {
+		for &path in unscoped_files {
 			let abs = super::judge::evidence::absolute_path_in(output_dir, path);
-			let mut verified: Vec<(String, String, bool, bool)> = Vec::new();
+			let mut verified: Vec<(String, String, bool)> = Vec::new();
 			for (name, (run, is_terminal)) in &eligible {
+				// Mirror `judge::evidence::submitted_file`: for unscoped File
+				// and ReadBack (`participant: None`), `read && named.is_some()`
+				// is `false` (host verifies the saved version/digest directly).
 				match super::judge::storage::check(f, access, run, &abs, false, recovery_files)
 					.await?
 				{
 					super::judge::storage::Check::Verified(record) => {
-						let Some(digest) = record["digest"].as_str().map(str::to_owned) else {
-							continue;
-						};
-						let read_back = if is_read_back {
-							match super::judge::storage::check(
-								f,
-								access,
-								run,
-								&abs,
-								true,
-								recovery_files,
-							)
-							.await?
-							{
-								super::judge::storage::Check::Verified(_) => true,
-								super::judge::storage::Check::Stale => {
-									return Err(Error::Conflict(
-										super::judge::evidence::STALE_MANIFEST.into(),
-									));
-								}
-								super::judge::storage::Check::Missing
-								| super::judge::storage::Check::Unread
-								| super::judge::storage::Check::Unavailable => false,
-							}
-						} else {
-							false
-						};
-						verified.push((name.clone(), digest, *is_terminal, read_back));
+						let digest = record["digest"]
+							.as_str()
+							.ok_or(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::ReadRecheckFailed,
+							))?
+							.to_owned();
+						verified.push((name.clone(), digest, *is_terminal));
+					}
+					super::judge::storage::Check::Unavailable => {
+						return Err(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::ReadRecheckFailed,
+						));
 					}
 					super::judge::storage::Check::Stale => {
 						return Err(Error::Conflict(
@@ -952,22 +1036,18 @@ async fn unscoped_evidence_producers(
 						));
 					}
 					super::judge::storage::Check::Missing
-					| super::judge::storage::Check::Unread
-					| super::judge::storage::Check::Unavailable => {}
+					| super::judge::storage::Check::Unread => {}
 				}
 			}
 			let holders: Vec<VerifiedFileHolder<'_>> = verified
 				.iter()
-				.map(
-					|(name, digest, is_terminal, read_back)| VerifiedFileHolder {
-						participant: name.as_str(),
-						digest: digest.as_str(),
-						is_terminal: *is_terminal,
-						read_back: *read_back,
-					},
-				)
+				.map(|(name, digest, is_terminal)| VerifiedFileHolder {
+					participant: name.as_str(),
+					digest: digest.as_str(),
+					is_terminal: *is_terminal,
+				})
 				.collect();
-			for producer in select_verified_file_producers(&holders, is_read_back, &carried_names) {
+			for producer in select_verified_file_producers(&holders, &carried_names)? {
 				producers.insert(producer.to_owned());
 			}
 		}
@@ -1647,7 +1727,11 @@ mod tests {
 	#[test]
 	fn unscoped_file_and_readback_selection_matches_judge_provenance() {
 		let carried = BTreeSet::from(["reviewer"]);
-		assert!(select_verified_file_producers(&[], false, &carried).is_empty());
+		assert!(
+			select_verified_file_producers(&[], &carried)
+				.unwrap()
+				.is_empty()
+		);
 
 		// Single finished producer with verified file digest.
 		assert_eq!(
@@ -1656,61 +1740,38 @@ mod tests {
 					participant: "reader_a",
 					digest: "sha256:aaa",
 					is_terminal: true,
-					read_back: false,
 				}],
-				false,
-				&carried,
-			),
-			vec!["reader_a"]
-		);
-
-		// Digest conflict across participants is not verified passing evidence.
-		assert!(
-			select_verified_file_producers(
-				&[
-					VerifiedFileHolder {
-						participant: "reader_a",
-						digest: "sha256:aaa",
-						is_terminal: true,
-						read_back: true,
-					},
-					VerifiedFileHolder {
-						participant: "reader_b",
-						digest: "sha256:bbb",
-						is_terminal: true,
-						read_back: true,
-					},
-				],
-				true,
 				&carried,
 			)
-			.is_empty()
-		);
-
-		// ReadBack prefers the holder that actually performed a verified read-back.
-		assert_eq!(
-			select_verified_file_producers(
-				&[
-					VerifiedFileHolder {
-						participant: "reader_a",
-						digest: "sha256:aaa",
-						is_terminal: true,
-						read_back: true,
-					},
-					VerifiedFileHolder {
-						participant: "reader_b",
-						digest: "sha256:aaa",
-						is_terminal: true,
-						read_back: false,
-					},
-				],
-				true,
-				&carried,
-			),
+			.unwrap(),
 			vec!["reader_a"]
 		);
 
-		// If an already-carried seat holds the verified file, do not restart finished seats.
+		// Digest conflict across participants fails closed with AuthorityChanged.
+		let conflict = select_verified_file_producers(
+			&[
+				VerifiedFileHolder {
+					participant: "reader_a",
+					digest: "sha256:aaa",
+					is_terminal: true,
+				},
+				VerifiedFileHolder {
+					participant: "reader_b",
+					digest: "sha256:bbb",
+					is_terminal: true,
+				},
+			],
+			&carried,
+		)
+		.unwrap_err();
+		assert!(matches!(
+			conflict,
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged)
+		));
+
+		// If an already-carried seat holds the verified file (even for unscoped
+		// ReadBack, where the judge checks host-read `read && named.is_some()`),
+		// do not respawn a duplicate finished holder.
 		assert!(
 			select_verified_file_producers(
 				&[
@@ -1718,18 +1779,16 @@ mod tests {
 						participant: "reader_a",
 						digest: "sha256:aaa",
 						is_terminal: true,
-						read_back: true,
 					},
 					VerifiedFileHolder {
 						participant: "reviewer",
 						digest: "sha256:aaa",
 						is_terminal: false,
-						read_back: true,
 					},
 				],
-				true,
 				&carried,
 			)
+			.unwrap()
 			.is_empty()
 		);
 	}

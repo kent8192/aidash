@@ -489,6 +489,29 @@ async fn notify(
 	Ok(true)
 }
 
+/// Select the single held item that `queue_resume` will recover for `(queue, key)`,
+/// if any. Shared with `migrate::prefetch_recovery_files` so pre-transaction
+/// file prefetch targets the exact item `resume` will migrate.
+pub(super) fn target_item<'a>(state: &'a Saved, queue: &str, key: &str) -> Option<&'a str> {
+	let q = state.state.queues.get(queue)?;
+	if q.state.circuit_breaker.hold.is_some() || state.state.seen.contains_key(key) {
+		return None;
+	}
+	q.executions.iter().find_map(|(id, exec)| {
+		(exec.held_image_reader.is_some()
+			&& exec.phase == ItemPhase::JudgmentHold
+			&& state
+				.runtime
+				.conductor
+				.is_some_and(|conductor| notified(exec, conductor))
+			&& q.state
+				.items
+				.get(id)
+				.is_some_and(|row| row.judgment_hold && !row.status.is_terminal()))
+		.then_some(id.as_str())
+	})
+}
+
 /// An isolated reader cannot ask the Conductor to migrate. Only an explicit
 /// queue_resume can initiate this path, under the same authorization as
 /// topology_apply. A request must still be named in resolves and dispositions.
@@ -501,24 +524,10 @@ pub(crate) async fn resume(
 	recovery_files: &super::judge::storage::FetchedFiles,
 	key: &str,
 ) -> Result<Option<Value>> {
-	let q = &state.state.queues[queue];
-	if q.state.circuit_breaker.hold.is_some() || state.state.seen.contains_key(key) {
-		return Ok(None);
-	}
-	let Some((item, _)) = q.executions.iter().find(|(id, exec)| {
-		exec.held_image_reader.is_some()
-			&& exec.phase == ItemPhase::JudgmentHold
-			&& state
-				.runtime
-				.conductor
-				.is_some_and(|conductor| notified(exec, conductor))
-			&& q.state
-				.items
-				.get(*id)
-				.is_some_and(|row| row.judgment_hold && !row.status.is_terminal())
-	}) else {
+	let Some(item) = target_item(state, queue, key) else {
 		return Ok(None);
 	};
+	let q = &state.state.queues[queue];
 	if !f.store.image_hold_recovery_enabled() {
 		return Err(Error::Conflict(
 			"Image-hold recovery migration is not active for this Deployment yet.".into(),
@@ -537,7 +546,7 @@ pub(crate) async fn resume(
 		.0;
 	let scope = ItemScope {
 		queue: queue.to_owned(),
-		item: item.clone(),
+		item: item.to_owned(),
 		attempt: q.state.items[item].attempts,
 	};
 	let mut ledger = requests::read(&mut **access.tx, run.thread_id).await?;
