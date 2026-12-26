@@ -169,6 +169,24 @@ pub(crate) async fn tool_entry(
 	.map_err(Into::into)
 }
 
+pub(crate) async fn participant_tool_entry(
+	access: &mut Access,
+	reference: &EntityRef,
+	tool: &str,
+	node: &aidash_domain::nodes::NodeAddress,
+	participant: &EntityRef,
+) -> Result<Entry> {
+	aidash_application::authorization::catalog::participant_tool_entry(
+		&mut crate::bootstrap::catalog_scope(access),
+		reference,
+		tool,
+		node,
+		participant,
+	)
+	.await
+	.map_err(Into::into)
+}
+
 /// A pinned dormant Decider still needs readable immutable Registry metadata.
 /// This path neither acquires Catalog Approval nor records an invocation/read
 /// grant; the decision gate must separately authorize every disclosure.
