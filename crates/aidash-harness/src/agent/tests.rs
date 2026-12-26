@@ -8568,6 +8568,9 @@ async fn overflow_recovery_evicts_loaded_capabilities_before_final_retry_even_wh
 	);
 	*state.summary_text.lock().unwrap() = Some(valid_summary());
 	thinking_with_history(&mut fixture, 12);
+	// The helper normally asks for a proactive summary even before a provider
+	// rejection. This test must exercise history reduction within recovery.
+	fixture.run.context.offload_reads.summary_pending = false;
 	deferred_agent(&mut fixture);
 	let catalog = deferred_catalog(&fixture).await;
 	let output = load_output(&catalog, &fixture.run, "tool_05");
@@ -8581,9 +8584,21 @@ async fn overflow_recovery_evicts_loaded_capabilities_before_final_retry_even_wh
 	*fixture.backend.0.overflow_if_tool.lock().unwrap() = Some("tool_05");
 
 	// Act: initial overflow records retry_limit = 1 from configured policy.
-	advance_sources(&mut fixture).await.unwrap();
+	for _ in 0..4 {
+		advance_sources(&mut fixture).await.unwrap();
+		if !fixture.run.context.recovery.is_initial() {
+			break;
+		}
+	}
+	assert_eq!(fixture.run.context.recovery.rejected.len(), 1);
 	assert_eq!(fixture.run.context.recovery.retry_limit, 1);
 	assert_eq!(fixture.run.context.recovery.retries_left(), 1);
+	{
+		let requests = fixture.backend.0.requests.lock().unwrap();
+		assert_eq!(requests.len(), 1, "the first request must be primary");
+		assert!(requests[0].response_format.is_none());
+		assert!(tool_names(&requests[0]).contains(&"tool_05"));
+	}
 
 	// Remaining ticks: offload + valid summary continuation -> durable history reduction
 	// -> final-retry FIFO eviction -> primary retry succeeds.
@@ -8603,7 +8618,8 @@ async fn overflow_recovery_evicts_loaded_capabilities_before_final_retry_even_wh
 	);
 	assert!(fixture.run.context.exposure.loaded.is_empty());
 	assert!(fixture.run.context.exposure.head_generation > initial_generation);
-	assert_eq!(fixture.run.context.recovery.retry_limit, 1);
+	assert!(fixture.run.context.recovery.is_initial());
+	assert_eq!(fixture.run.context.recovery.retry_limit, 0);
 
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	let main_requests: Vec<&ModelRequest> = requests
@@ -8647,6 +8663,9 @@ async fn overflow_recovery_summary_continuation_overflow_falls_through_to_fifo_e
 	);
 	*state.summary_text.lock().unwrap() = Some(valid_summary());
 	thinking_with_history(&mut fixture, 12);
+	// The helper normally asks for a proactive summary even before a provider
+	// rejection. This test must exercise history reduction within recovery.
+	fixture.run.context.offload_reads.summary_pending = false;
 	for entry in &mut fixture.run.context.history {
 		if let ContextEvent::Tool { result, .. } = &mut entry.event {
 			*result = json!("small");
@@ -8666,9 +8685,21 @@ async fn overflow_recovery_summary_continuation_overflow_falls_through_to_fifo_e
 	*fixture.backend.0.summary_overflow_if_tool.lock().unwrap() = Some("tool_05");
 
 	// Tick 1: primary request overflows with `tool_05` loaded.
-	advance_sources(&mut fixture).await.unwrap();
+	for _ in 0..4 {
+		advance_sources(&mut fixture).await.unwrap();
+		if !fixture.run.context.recovery.is_initial() {
+			break;
+		}
+	}
+	assert_eq!(fixture.run.context.recovery.rejected.len(), 1);
 	assert_eq!(fixture.run.context.recovery.retry_limit, 1);
 	assert_eq!(fixture.run.context.recovery.retries_left(), 1);
+	{
+		let requests = fixture.backend.0.requests.lock().unwrap();
+		assert_eq!(requests.len(), 1, "the first request must be primary");
+		assert!(requests[0].response_format.is_none());
+		assert!(tool_names(&requests[0]).contains(&"tool_05"));
+	}
 
 	// Tick 2: summary continuation overflows with `tool_05` in its shared prefix;
 	// instead of terminating on SummaryInvalid, recovery falls through to FIFO eviction.
@@ -8688,7 +8719,8 @@ async fn overflow_recovery_summary_continuation_overflow_falls_through_to_fifo_e
 
 	assert_eq!(fixture.run.phase(), RunPhase::Completed);
 	assert!(fixture.run.context.exposure.head_generation > initial_generation);
-	assert_eq!(fixture.run.context.recovery.retry_limit, 1);
+	assert!(fixture.run.context.recovery.is_initial());
+	assert_eq!(fixture.run.context.recovery.retry_limit, 0);
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	let main_requests: Vec<&ModelRequest> = requests
 		.iter()
