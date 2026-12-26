@@ -831,13 +831,127 @@ fn upgraded(node: &str, mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedB
 	bindings
 }
 
-/// Whether `entry` is the retired built-in `capability_unload` tool (ADR 0272).
-/// Historical `BindingSnapshot` records from before migration 0138 may still
-/// hold it; closure verification, dispatch, and exposure skip it without failing.
+/// Exact canonical Registry `Entry` for the built-in exposure tools across
+/// `1.0.0` (pre-0138) and `1.1.0` (ADR 0272). Used to verify exact historical
+/// identities and digests without accepting arbitrary operation-name metadata.
+pub fn canonical_exposure_entry(node: &str, operation: &str, version: &str) -> Option<Entry> {
+	let (description, schema) = match (operation, version) {
+		("capability_describe", "1.0.0") => (
+			"Describe one Discoverable capability by alias: its exact identity and digest, the full tool definition or Skill file inventory, and the bytes it uses of its exposure budget.",
+			serde_json::json!({
+				"type": "object",
+				"required": ["alias"],
+				"properties": {"alias": {"type": "string"}},
+				"additionalProperties": false
+			}),
+		),
+		("capability_describe", "1.1.0") => (
+			"Describe one Discoverable capability by alias: its exact identity and digest, the full tool definition or Skill file inventory, and its measured byte size.",
+			serde_json::json!({
+				"type": "object",
+				"required": ["alias"],
+				"properties": {"alias": {"type": "string"}},
+				"additionalProperties": false
+			}),
+		),
+		("capability_load", "1.0.0") => (
+			"Load a Discoverable capability by alias and digest. A loaded tool can be called and loaded Skill instructions appear from the next request. Loading never evicts anything; when the budget is exceeded, unload a capability first.",
+			serde_json::json!({
+				"type": "object",
+				"required": ["alias", "digest"],
+				"properties": {"alias": {"type": "string"}, "digest": {"type": "string"}},
+				"additionalProperties": false
+			}),
+		),
+		("capability_load", "1.1.0") => (
+			"Load a Discoverable capability by alias and digest. A loaded tool can be called and loaded Skill instructions appear from the next request.",
+			serde_json::json!({
+				"type": "object",
+				"required": ["alias", "digest"],
+				"properties": {"alias": {"type": "string"}, "digest": {"type": "string"}},
+				"additionalProperties": false
+			}),
+		),
+		("capability_unload", "1.0.0") => (
+			"Unload a loaded or eager capability by alias to free its exposure budget from the next request. Mandatory capabilities cannot be unloaded.",
+			serde_json::json!({
+				"type": "object",
+				"required": ["alias"],
+				"properties": {"alias": {"type": "string"}},
+				"additionalProperties": false
+			}),
+		),
+		_ => return None,
+	};
+	let descriptor = crate::tool::providers::ToolDescriptor {
+		registry_deployment: node.into(),
+		provider: "core.exposure@1".into(),
+		operation: operation.into(),
+		default_alias: operation.into(),
+		tier: crate::tool::providers::ToolTier::Builtin,
+		narrow: Narrowing::default(),
+		transport: None,
+		lifecycle: None,
+	};
+	Some(Entry {
+		binding_normalization: None,
+		installation: None,
+		id: format!("aidash.{operation}"),
+		version: version.into(),
+		kind: "tool".into(),
+		name: BTreeMap::from([("en".into(), operation.into())]),
+		description: BTreeMap::from([("en".into(), description.into())]),
+		capabilities: vec![operation.into()],
+		tags: vec!["system".into()],
+		languages: vec![],
+		schema,
+		config: serde_json::to_value(descriptor).expect("canonical exposure descriptor serializes"),
+	})
+}
+
+/// Exact canonical Registry `Entry` for the retired pre-0138 built-in
+/// `aidash.capability_unload@1.0.0` tool on `node` (ADR 0272).
+pub fn canonical_retired_capability_unload(node: &str) -> Entry {
+	canonical_exposure_entry(node, "capability_unload", "1.0.0")
+		.expect("canonical capability_unload@1.0.0 entry is defined")
+}
+
+/// Exact canonical `ToolContract` digest of the retired pre-0138 built-in
+/// `aidash.capability_unload@1.0.0` tool (ADR 0272).
+pub fn retired_capability_unload_contract_digest() -> String {
+	let mut contract = crate::tool::builtin_contract("capability_load")
+		.expect("capability_load builtin contract is declared");
+	contract.identity = crate::tool::ToolIdentity::Builtin("builtin:capability_unload".into());
+	contract
+		.digest()
+		.expect("canonical capability_unload contract digest serializes")
+}
+
+/// Whether `entry` is the exact canonical retired built-in
+/// `aidash.capability_unload@1.0.0` tool (ADR 0272). Historical
+/// `BindingSnapshot` records from before migration 0138 may still hold it;
+/// closure verification, dispatch, exposure, and authorization skip only this
+/// exact trusted builtin, never arbitrary peer operation-name metadata.
 pub fn is_retired_capability_unload(entry: &Entry) -> bool {
-	entry.kind == "tool"
-		&& entry.config.get("transport").is_none_or(Value::is_null)
-		&& entry.config.get("operation").and_then(Value::as_str) == Some("capability_unload")
+	if entry.kind != "tool" || entry.id != "aidash.capability_unload" || entry.version != "1.0.0" {
+		return false;
+	}
+	let Some(node) = entry
+		.config
+		.get("registry_deployment")
+		.and_then(Value::as_str)
+	else {
+		return false;
+	};
+	crate::nodes::DeploymentId::parse(node).is_ok()
+		&& *entry == canonical_retired_capability_unload(node)
+}
+
+/// [`is_retired_capability_unload`] plus exact canonical digest verification.
+pub fn is_retired_capability_unload_pinned(entry: &Entry, recorded_digest: &str) -> bool {
+	is_retired_capability_unload(entry)
+		&& serde_json::to_value(entry)
+			.is_ok_and(|value| crate::registry::rules::digest(&value) == recorded_digest)
 }
 
 /// Canonical view of a serialized Registry `Entry` for idempotency replay and
@@ -883,8 +997,9 @@ pub fn canonical_registration_value(value: &Value) -> Value {
 /// Applies the exact JSON rewrite of PostgreSQL migration
 /// `registry/0138_retire_exposure_budgets_and_unload` to a serialized Agent
 /// `Entry`: strips the three retired deferred budget keys and any explicit
-/// `aidash.capability_unload` binding, and clears `binding_normalization` only
-/// when `config` actually changed.
+/// `aidash.capability_unload` binding, and clears `binding_normalization` when
+/// `config` changed or when the saved normalization still pinned retired
+/// `aidash.capability_unload`.
 pub(crate) fn retire_exposure_budgets_0138_value(entry: &Value) -> Value {
 	let mut rewritten = entry.clone();
 	let Some(obj) = rewritten.as_object_mut() else {
@@ -912,7 +1027,20 @@ pub(crate) fn retire_exposure_budgets_0138_value(entry: &Value) -> Value {
 				!= Some("aidash.capability_unload")
 		});
 	}
-	if rewritten != *entry
+	let has_retired_norm = rewritten
+		.get("binding_normalization")
+		.and_then(|norm| norm.get("bindings"))
+		.and_then(Value::as_array)
+		.is_some_and(|bindings| {
+			bindings.iter().any(|item| {
+				item.get("binding")
+					.and_then(|binding| binding.get("target"))
+					.and_then(|target| target.get("id"))
+					.and_then(Value::as_str)
+					== Some("aidash.capability_unload")
+			})
+		});
+	if (rewritten != *entry || has_retired_norm)
 		&& let Some(obj) = rewritten.as_object_mut()
 	{
 		obj.remove("binding_normalization");

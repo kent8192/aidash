@@ -13,6 +13,10 @@ BEGIN
      metadata,
      'lax $.binding_normalization.bindings[*].binding.target ? ((@.id == "aidash.capability_describe" || @.id == "aidash.capability_load") && @.version == "1.1.0")'
     )
+    OR jsonb_path_exists(
+     metadata,
+     'lax $.config.bindings[*].target ? ((@.id == "aidash.capability_describe" || @.id == "aidash.capability_load") && @.version == "1.1.0")'
+    )
     OR (
      metadata ? 'binding_normalization'
      AND metadata #>> '{config,exposure,version}' = 'deferred@1'
@@ -35,6 +39,10 @@ BEGIN
      request,
      'lax $.binding_normalization.bindings[*].binding.target ? ((@.id == "aidash.capability_describe" || @.id == "aidash.capability_load") && @.version == "1.1.0")'
     )
+    OR jsonb_path_exists(
+     request,
+     'lax $.config.bindings[*].target ? ((@.id == "aidash.capability_describe" || @.id == "aidash.capability_load") && @.version == "1.1.0")'
+    )
     OR (
      request ? 'binding_normalization'
      AND request #>> '{config,exposure,version}' = 'deferred@1'
@@ -54,6 +62,10 @@ BEGIN
   WHERE jsonb_path_exists(
     entry,
     'lax $.binding_normalization.bindings[*].binding.target ? ((@.id == "aidash.capability_describe" || @.id == "aidash.capability_load") && @.version == "1.1.0")'
+   )
+   OR jsonb_path_exists(
+    entry,
+    'lax $.config.bindings[*].target ? ((@.id == "aidash.capability_describe" || @.id == "aidash.capability_load") && @.version == "1.1.0")'
    )
    OR (
     entry ? 'binding_normalization'

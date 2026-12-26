@@ -128,3 +128,308 @@ fn a_malformed_digest_or_an_unknown_description_field_is_rejected(described: ser
 	unknown["caller_authority"] = json!(true);
 	assert!(Described::from_value(unknown).is_err());
 }
+
+fn deferred_remote_inspection(pre_0138: bool, with_budgets: bool) -> Inspection {
+	use crate::registry::{
+		bindings::{
+			AgentBindings, AgentNormalization, BINDING_SCHEMA, Binding, BindingOrigin,
+			BindingSnapshot, Narrowing, NormalizedBinding, QualifiedRef, ResolvedBinding,
+			ResolvedDefinition, canonical_exposure_entry, canonical_retired_capability_unload,
+			memory_defaults, retired_capability_unload_contract_digest,
+		},
+		rules::digest,
+	};
+	use crate::tool::providers::{core_descriptor, remote_exclusion};
+	use std::collections::BTreeMap;
+
+	let node = "aidash://receiver";
+	let exposure = if pre_0138 && with_budgets {
+		json!({
+			"version": "deferred@1",
+			"metadata_bytes": 4096,
+			"schema_bytes": 16384,
+			"skill_bytes": 32768
+		})
+	} else {
+		json!({"version": "deferred@1"})
+	};
+	let file_read_ver = QualifiedRef::builtin(node, "file_read").version;
+	let config = json!({
+		"model": {"id": "m", "version": "1.0.0"},
+		"instructions": "Work remotely.",
+		"exposure": exposure,
+		"bindings": [{
+			"kind": "tool",
+			"target": {"registry_deployment": node, "id": "aidash.file_read", "version": file_read_ver},
+			"alias": "file_read",
+			"narrow": {}
+		}]
+	});
+	let mut normalized = AgentBindings::from_stored(config.clone())
+		.unwrap()
+		.normalize(node)
+		.unwrap();
+	if pre_0138 {
+		for item in &mut normalized {
+			if matches!(
+				item.binding.target.id.as_str(),
+				"aidash.capability_describe" | "aidash.capability_load"
+			) {
+				item.binding.target.version = "1.0.0".into();
+			}
+		}
+		let load_idx = normalized
+			.iter()
+			.position(|item| item.binding.target.id == "aidash.capability_load")
+			.unwrap();
+		normalized.insert(
+			load_idx + 1,
+			NormalizedBinding {
+				binding: Binding::tool(QualifiedRef {
+					registry_deployment: node.into(),
+					id: "aidash.capability_unload".into(),
+					version: "1.0.0".into(),
+				}),
+				origin: BindingOrigin::Required,
+			},
+		);
+	}
+	let mut agent_entry: Entry = serde_json::from_value(json!({
+		"id": "agent",
+		"version": "1.0.0",
+		"kind": "agent",
+		"name": {"en": "Agent"},
+		"description": {"en": "Remote deferred Agent"},
+		"schema": {},
+		"config": config,
+	}))
+	.unwrap();
+	if pre_0138 {
+		agent_entry.binding_normalization = Some(AgentNormalization {
+			schema_version: BINDING_SCHEMA,
+			registry_deployment: node.into(),
+			bindings: normalized.clone(),
+		});
+	}
+
+	let mut snap_defs: BTreeMap<QualifiedRef, ResolvedDefinition> = BTreeMap::new();
+	let mut snap_binds: BTreeMap<QualifiedRef, ResolvedBinding> = BTreeMap::new();
+	let mut top_defs: BTreeMap<(String, String), Definition> = BTreeMap::new();
+	let mut insert_def = |id: QualifiedRef, entry: Entry| {
+		let d = digest(&serde_json::to_value(&entry).unwrap());
+		top_defs.insert(
+			(entry.id.clone(), entry.version.clone()),
+			Definition {
+				entry: id.local(),
+				kind: entry.kind.clone(),
+				digest: d.clone(),
+				metadata: entry.clone(),
+			},
+		);
+		snap_defs.insert(
+			id.clone(),
+			ResolvedDefinition {
+				identity: id,
+				digest: d,
+				definition: entry,
+			},
+		);
+	};
+
+	let agent_ref = QualifiedRef {
+		registry_deployment: node.into(),
+		id: "agent".into(),
+		version: "1.0.0".into(),
+	};
+	insert_def(agent_ref.clone(), agent_entry.clone());
+
+	let model_ref = QualifiedRef {
+		registry_deployment: node.into(),
+		id: "m".into(),
+		version: "1.0.0".into(),
+	};
+	let model_entry: Entry = serde_json::from_value(json!({
+		"id": "m",
+		"version": "1.0.0",
+		"kind": "model",
+		"name": {"en": "Model"},
+		"description": {"en": "Model"},
+		"schema": {},
+		"config": {}
+	}))
+	.unwrap();
+	insert_def(model_ref, model_entry);
+
+	let memory_ref = memory_defaults::binding(node).binding.target;
+	let memory_entry =
+		memory_defaults::definition(memory_defaults::MEMORY_ID, memory_defaults::VERSION)
+			.unwrap()
+			.unwrap();
+	let memory_digest = digest(&serde_json::to_value(&memory_entry).unwrap());
+	insert_def(memory_ref.clone(), memory_entry.clone());
+	for helper_id in [memory_defaults::RERANKER_ID, memory_defaults::TOKENIZER_ID] {
+		let helper = memory_defaults::definition(helper_id, memory_defaults::VERSION)
+			.unwrap()
+			.unwrap();
+		insert_def(
+			QualifiedRef {
+				registry_deployment: node.into(),
+				id: helper.id.clone(),
+				version: helper.version.clone(),
+			},
+			helper,
+		);
+	}
+	snap_binds.insert(
+		memory_ref.clone(),
+		ResolvedBinding {
+			identity: memory_ref,
+			origin: BindingOrigin::Default,
+			digest: memory_digest,
+			alias: None,
+			narrow: Narrowing::default(),
+			provider_contract_digest: None,
+			provider_implementation: None,
+			excluded_reason: None,
+			installation: None,
+			definition: memory_entry,
+		},
+	);
+
+	for item in &normalized {
+		let target = &item.binding.target;
+		let operation = target.id.trim_start_matches("aidash.");
+		let (entry, contract_digest, excluded_reason) = if operation == "capability_unload" {
+			(
+				canonical_retired_capability_unload(node),
+				retired_capability_unload_contract_digest(),
+				None,
+			)
+		} else {
+			let descriptor = core_descriptor(node, operation).unwrap();
+			let contract = descriptor.declared_contract(target.clone()).unwrap();
+			let excluded = remote_exclusion(item.origin, &contract).unwrap();
+			let entry =
+				canonical_exposure_entry(node, operation, &target.version).unwrap_or_else(|| {
+					serde_json::from_value(json!({
+						"id": target.id,
+						"version": target.version,
+						"kind": "tool",
+						"name": {"en": operation},
+						"description": {"en": operation},
+						"schema": {},
+						"config": serde_json::to_value(&descriptor).unwrap(),
+					}))
+					.unwrap()
+				});
+			(entry, contract.digest().unwrap(), excluded)
+		};
+		let d = digest(&serde_json::to_value(&entry).unwrap());
+		insert_def(target.clone(), entry.clone());
+		snap_binds.insert(
+			target.clone(),
+			ResolvedBinding {
+				identity: target.clone(),
+				origin: item.origin,
+				digest: d,
+				alias: Some(
+					item.binding
+						.alias
+						.clone()
+						.unwrap_or_else(|| operation.into()),
+				),
+				narrow: item.binding.narrow.clone(),
+				provider_contract_digest: Some(contract_digest),
+				provider_implementation: excluded_reason
+					.is_none()
+					.then(|| "core:aidash-0.1.0".into()),
+				excluded_reason,
+				installation: None,
+				definition: entry,
+			},
+		);
+	}
+
+	let snapshot = BindingSnapshot {
+		schema_version: BINDING_SCHEMA,
+		agent: agent_ref,
+		task_model: None,
+		remote: true,
+		bindings: snap_binds.into_values().collect(),
+		definitions: snap_defs.into_values().collect(),
+		agent_plugins: vec![],
+	};
+	snapshot.validate().unwrap();
+	Inspection {
+		task_model: None,
+		binding_snapshot: snapshot,
+		generation: None,
+		lineage: vec![],
+		node_id: node.into(),
+		authority_digest: "sha256:pinned".into(),
+		agent: agent_entry,
+		definitions: top_defs.into_values().collect(),
+		semantic_memory: 1,
+	}
+}
+
+#[rstest]
+#[case::with_retired_budgets(true)]
+#[case::unchanged_config_stale_unload_normalization(false)]
+fn continuing_remote_grant_pinned_by_reconciles_migration_0138_exposure_upgrade(
+	#[case] with_budgets: bool,
+) {
+	let saved = deferred_remote_inspection(true, with_budgets);
+	let fresh = deferred_remote_inspection(false, false);
+
+	// Without reconciliation, the upgraded receiver closure differs on 1.1.0 exposure
+	// tools, omitted capability_unload, and migrated Agent metadata.
+	assert!(!fresh.satisfies(&saved));
+
+	// Continuing grant reconciles only the exact migration-0138 differences.
+	assert!(fresh.clone().pinned_by(&saved).satisfies(&saved));
+
+	// Revoking or altering any real active tool must still fail satisfies.
+	let mut altered_tool = fresh.clone();
+	let file_read_def = altered_tool
+		.definitions
+		.iter_mut()
+		.find(|d| d.entry.id == "aidash.file_read")
+		.unwrap();
+	file_read_def
+		.metadata
+		.description
+		.insert("en".into(), "Tampered".into());
+	file_read_def.digest = crate::registry::rules::digest(&json!(file_read_def.metadata));
+	assert!(!altered_tool.pinned_by(&saved).satisfies(&saved));
+
+	// Altering the Agent's authored instructions must still fail satisfies.
+	let mut altered_agent = fresh.clone();
+	altered_agent.agent.config["instructions"] = json!("Tampered instructions.");
+	assert!(!altered_agent.pinned_by(&saved).satisfies(&saved));
+
+	// Removing or excluding an active exposure tool on the receiver must block reconciliation.
+	let mut excluded_load = fresh.clone();
+	excluded_load
+		.binding_snapshot
+		.bindings
+		.iter_mut()
+		.find(|b| b.identity.id == "aidash.capability_load")
+		.unwrap()
+		.excluded_reason = Some("revoked".into());
+	assert!(!excluded_load.pinned_by(&saved).satisfies(&saved));
+
+	// Spoofing retired capability_unload metadata in the saved inspection must never reconcile.
+	let mut spoofed_saved = saved;
+	let unload_top = spoofed_saved
+		.definitions
+		.iter_mut()
+		.find(|d| d.entry.id == "aidash.capability_unload")
+		.unwrap();
+	unload_top
+		.metadata
+		.description
+		.insert("en".into(), "Spoofed".into());
+	unload_top.digest = crate::registry::rules::digest(&json!(unload_top.metadata));
+	assert!(!fresh.pinned_by(&spoofed_saved).satisfies(&spoofed_saved));
+}

@@ -669,26 +669,11 @@ async fn use_recheck_skips_retired_capability_unload_definition(
 	mut scope: Scope,
 	run: RunMetadata,
 ) {
-	// Pre-0138 deferred Runs pin `aidash.capability_unload@1.0.0` in their
+	// Pre-0138 deferred Runs pin canonical `aidash.capability_unload@1.0.0` in their
 	// immutable BindingSnapshot without an explicit Catalog Approval row.
 	// Use Recheck must skip it so those Runs can resume while dispatch keeps it retired.
-	let unload_entry: aidash_domain::registry::Entry = serde_json::from_value(json!({
-		"id": "aidash.capability_unload",
-		"version": "1.0.0",
-		"kind": "tool",
-		"name": {"en": "Unload capability"},
-		"description": {"en": "Retired pre-0138 builtin"},
-		"schema": {},
-		"config": {
-			"registry_deployment": "aidash://local",
-			"provider": "core.exposure@1",
-			"operation": "capability_unload",
-			"default_alias": "capability_unload",
-			"tier": "builtin",
-			"narrow": {}
-		}
-	}))
-	.unwrap();
+	let unload_entry =
+		aidash_domain::registry::bindings::canonical_retired_capability_unload("aidash://local");
 	let unload_digest =
 		aidash_domain::registry::rules::digest(&serde_json::to_value(&unload_entry).unwrap());
 	scope
@@ -701,7 +686,7 @@ async fn use_recheck_skips_retired_capability_unload_definition(
 				version: "1.0.0".into(),
 			},
 			digest: unload_digest,
-			definition: unload_entry,
+			definition: unload_entry.clone(),
 		});
 	scope.deny = Some("catalog:aidash.capability_unload:registry.read".into());
 
@@ -714,4 +699,13 @@ async fn use_recheck_skips_retired_capability_unload_definition(
 		"retired capability_unload must not be queried in Catalog Approval: {:?}",
 		scope.calls
 	);
+
+	// A tampered digest or altered metadata must NOT be treated as the retired builtin.
+	let mut tampered = unload_entry;
+	tampered.description.insert("en".into(), "Tampered".into());
+	let tampered_digest =
+		aidash_domain::registry::rules::digest(&serde_json::to_value(&tampered).unwrap());
+	scope.snapshot.definitions.last_mut().unwrap().definition = tampered;
+	scope.snapshot.definitions.last_mut().unwrap().digest = tampered_digest;
+	assert!(use_recheck(&mut scope, &run).await.unwrap().is_some());
 }

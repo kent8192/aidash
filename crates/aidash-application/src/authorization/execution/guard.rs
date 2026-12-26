@@ -150,7 +150,12 @@ async fn check_binding(
 		// Pre-0138 deferred Runs pinned `aidash.capability_unload@1.0.0`; dispatch
 		// and exposure skip it, so Use Recheck must not block resume on a Catalog
 		// Approval row for the retired builtin (ADR 0272).
-		if aidash_domain::registry::bindings::is_retired_capability_unload(&saved.definition) {
+		if saved.identity.id == "aidash.capability_unload"
+			&& saved.identity.version == "1.0.0"
+			&& aidash_domain::registry::bindings::is_retired_capability_unload_pinned(
+				&saved.definition,
+				&saved.digest,
+			) {
 			continue;
 		}
 		let is_reference_embedding = agent

@@ -495,7 +495,7 @@ pub(crate) async fn configuration(
 	node: &str,
 ) -> Result<AgentConfig> {
 	use aidash_domain::registry::bindings::BindingKind;
-	let mut settings: AgentConfig = serde_json::from_value(agent.config.clone())?;
+	let mut settings: AgentConfig = AgentConfig::from_stored(agent.config.clone())?;
 	settings.memory = None;
 	for binding in &settings.bindings {
 		let kind = match binding.kind {
