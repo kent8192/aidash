@@ -687,10 +687,20 @@ async fn settle_saved_run(
 	if let RunState::Waiting(wait) = &state
 		&& let WaitingState::FailureDelivery { target, .. } = **wait
 	{
+		let delivery = super::store::run_state::FailureDelivery {
+			metadata: raw.metadata,
+			target,
+		};
+		if f.store
+			.finish_cancelled_declaration(scope, &delivery, token)
+			.await?
+		{
+			return Ok(true);
+		}
 		let result = async {
-			f.deliver_run_message_metadata(&raw.metadata).await?;
+			f.deliver_run_message_metadata(&delivery.metadata).await?;
 			f.transition_terminal_metadata(
-				&raw.metadata,
+				&delivery.metadata,
 				target.task_status(),
 				None,
 				target.reason(),
@@ -701,15 +711,7 @@ async fn settle_saved_run(
 		.await;
 		let settled = result.is_ok();
 		f.store
-			.finish_failure_delivery(
-				scope,
-				&super::store::run_state::FailureDelivery {
-					metadata: raw.metadata,
-					target,
-				},
-				token,
-				result,
-			)
+			.finish_failure_delivery(scope, &delivery, token, result)
 			.await?;
 		return Ok(settled);
 	}

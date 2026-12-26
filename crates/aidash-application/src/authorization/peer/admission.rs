@@ -14,7 +14,7 @@ use aidash_domain::{
 		Described, Description,
 		admission::{
 			Activation, Admission, InspectInput, Message, MessageReceipt, REMOTE_WAIT_SENTENCE,
-			RemoteExecutionControl, RemoteExecutionControlState, RemoteExecutionPhase,
+			Record, RemoteExecutionControl, RemoteExecutionControlState, RemoteExecutionPhase,
 			ToolAskTarget,
 		},
 	},
@@ -72,6 +72,26 @@ pub async fn run_grant<R: PeerAdmissionRecords + ?Sized>(
 	repository: &R,
 	run: &RunMetadata,
 ) -> Result<Option<Uuid>> {
+	Ok(run_record(repository, run)
+		.await?
+		.map(|record| record.grant_id))
+}
+
+/// A permanent receiver stop for this Run. A revoked or unreachable grant
+/// alone does not establish that Home instructed the receiver to stop.
+pub async fn run_cancelled<R: PeerAdmissionRecords + ?Sized>(
+	repository: &R,
+	run: &RunMetadata,
+) -> Result<bool> {
+	Ok(run_record(repository, run)
+		.await?
+		.is_some_and(|record| record.cancelled))
+}
+
+async fn run_record<R: PeerAdmissionRecords + ?Sized>(
+	repository: &R,
+	run: &RunMetadata,
+) -> Result<Option<Record>> {
 	let Some(record) = repository.record(run.id).await? else {
 		return Ok(None);
 	};
@@ -79,7 +99,7 @@ pub async fn run_grant<R: PeerAdmissionRecords + ?Sized>(
 	if !record.matches_run(run, &description) {
 		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	};
-	Ok(Some(record.grant_id))
+	Ok(Some(record))
 }
 pub fn validate_receiver(
 	deployment: &str,

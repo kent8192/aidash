@@ -7336,6 +7336,128 @@ async fn the_executor_recovers_all_pages_of_admitted_home_messages(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn home_cancel_after_a_declaration_settles_the_receiver_without_a_completion(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let reason = "The instrument is offline";
+	p.model.material_calls.lock().await.push_back((
+		"task_outcome".into(),
+		json!({"outcome":"could_not","reason":reason}),
+	));
+	step_to_model_request(&p, 1).await;
+	// Consume the first request's notification before holding the second.
+	tokio::time::timeout(
+		std::time::Duration::from_secs(60),
+		p.model.entered.notified(),
+	)
+	.await
+	.expect("the first request notified the model fixture");
+	for _ in 0..12 {
+		if p.run().await.phase() == aidash_domain::RunPhase::Thinking {
+			break;
+		}
+		p.step().await;
+	}
+	let declared = p.run().await;
+	assert_eq!(declared.phase(), aidash_domain::RunPhase::Thinking);
+	let declaration = declared.context.task_outcome.as_ref().unwrap();
+	assert_eq!(declaration.outcome, aidash_domain::goal::TaskOutcome::CouldNot);
+	assert_eq!(declaration.reason.as_deref(), Some(reason));
+	assert!(declared.context.final_completion.is_none());
+	assert!(declared.context.final_settlement.is_none());
+	assert_eq!(p.requests.lock().await.len(), 1);
+
+	// Stop from Home while the provider still holds the next response.
+	p.model.hold.store(true, Ordering::Release);
+	let worker = Harness {
+		federation: p.b.clone(),
+	};
+	let step = tokio::spawn(async move { worker.worker_once().await.unwrap() });
+	tokio::time::timeout(
+		std::time::Duration::from_secs(60),
+		p.model.entered.notified(),
+	)
+	.await
+	.expect("the second inference reached the provider");
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant),
+		json!({"action":"cancel"}),
+	)
+	.await;
+	p.model.hold.store(false, Ordering::Release);
+	p.model.release.notify_one();
+	assert!(
+		tokio::time::timeout(std::time::Duration::from_secs(60), step)
+			.await
+			.expect("the cancelled inference returned")
+			.unwrap()
+	);
+	assert_eq!(status, 200, "{body}");
+	let pending = p.run().await;
+	assert_eq!(pending.control, aidash_domain::RunControl::Cancelled);
+	assert!(pending.state.failure_delivery(), "{pending:?}");
+	assert_eq!(pending.causes.end_detail(), Some(reason));
+
+	// A fresh delivery worker can close this attempt without another provider call.
+	p.step().await;
+	let ended = p.run().await;
+	assert_eq!(ended.phase(), aidash_domain::RunPhase::Cancelled);
+	assert!(ended.causes.current_wait.is_none());
+	assert_eq!(
+		ended.causes.ended_by(),
+		Some(aidash_domain::run_state::TerminalKind::CouldNot)
+	);
+	assert_eq!(ended.causes.end_detail(), Some(reason));
+	assert_eq!(ended.context.task_outcome, declared.context.task_outcome);
+	assert!(ended.lease_owner.is_none());
+	assert_eq!(p.requests.lock().await.len(), 2);
+	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	assert_eq!(task.status, aidash_domain::TaskStatus::Cancelled);
+	let snapshot =
+		p.a.store
+			.snapshot(&TEST_FIXTURE, task.thread_id)
+			.await
+			.unwrap();
+	assert!(snapshot.messages.iter().all(|m| m.completion.is_none()));
+	let attempt = aidash_domain::settlement::AttemptId::for_run(
+		p.admission,
+		declared.context.completion_attempt,
+	);
+	for node in [&p.a, &p.b] {
+		// orm-query-exception: count all attempts in the same snapshot as the disposition.
+		let settlement: (Uuid, Uuid, String, Option<Uuid>, i64) = sqlx::query_as(
+			&Query::select()
+				.columns(
+					[
+						"run_id",
+						"attempt_id",
+						"disposition_kind",
+						"completion_message_id",
+					]
+					.map(Alias::new),
+				)
+				.expr(Expr::cust("COUNT(*) OVER ()"))
+				.from(Alias::new("execution_task_settlements"))
+				.and_where(Expr::col("task_id").eq(Expr::value(p.task)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(node.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		assert_eq!(
+			settlement,
+			(p.admission, attempt.as_uuid(), "cancelled".to_owned(), None, 1)
+		);
+	}
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn revocation_during_remote_inference_discards_response_and_cancel_closes_both_sides(
 	#[future(awt)] scoped_pair: Pair,
 ) {

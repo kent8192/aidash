@@ -70,6 +70,11 @@ pub(crate) struct FailureDelivery {
 	pub target: FailureTarget,
 }
 
+enum FailureResolution {
+	Delivered(Result<TaskStatus>),
+	CancelledDeclaration,
+}
+
 /// Cancelled Runs can settle even when no worker covers their requirements.
 pub(crate) fn run_unblocked() -> Condition {
 	Condition::all().add(Expr::col(a("control")).eq(Expr::value("CANCELLED")))
@@ -315,7 +320,58 @@ row)
 		worker: Uuid,
 		result: Result<TaskStatus>,
 	) -> Result<()> {
+		self.resolve_failure_delivery(
+			scope,
+			delivery,
+			worker,
+			FailureResolution::Delivered(result),
+		)
+		.await?;
+		Ok(())
+	}
+
+	/// Home cancelled the receiver before the declaration was sent. A failure
+	/// cannot be delivered under that admission. Keep its reason on the Run.
+	pub(crate) async fn finish_cancelled_declaration(
+		&self,
+		scope: &TenancyScope,
+		delivery: &FailureDelivery,
+		worker: Uuid,
+	) -> Result<bool> {
+		let run = &delivery.metadata;
+		if run.control != aidash_domain::RunControl::Cancelled
+			|| delivery.target != FailureTarget::Failed
+			|| run.causes.ended_by() != Some(aidash_domain::run_state::TerminalKind::CouldNot)
+			|| run.is_local(self.deployment.as_str())
+			|| !aidash_application::authorization::peer::admission::run_cancelled(
+				&crate::bootstrap::peer_admission_records(self),
+				run,
+			)
+			.await?
+		{
+			return Ok(false);
+		}
+		self.resolve_failure_delivery(
+			scope,
+			delivery,
+			worker,
+			FailureResolution::CancelledDeclaration,
+		)
+		.await
+	}
+
+	async fn resolve_failure_delivery(
+		&self,
+		scope: &TenancyScope,
+		delivery: &FailureDelivery,
+		worker: Uuid,
+		resolution: FailureResolution,
+	) -> Result<bool> {
 		use aidash_domain::run_state::{CurrentWait, TransientError, WaitKind};
+		let (result, require_unsettled) = match resolution {
+			FailureResolution::Delivered(result) => (result, false),
+			FailureResolution::CancelledDeclaration => (Ok(TaskStatus::Cancelled), true),
+		};
 		let (state, error, kind, causes) = match result {
 			Ok(status) => {
 				let (state, kind) = match status {
@@ -379,17 +435,19 @@ row)
 		let store = self.clone();
 		let scope = scope.clone();
 		let m = delivery.metadata.clone();
-		let (closed, wakes) =
+		let resolved =
 			crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 				Box::pin(async move {
 					store
 						.pool
 						.scoped_with(outside, &scope, async |tx| {
 							let end = if state.phase().is_terminal() {
-								Some(
-									terminal_port::run_end_in(tx.as_mut(), m.id, state.phase())
-										.await?,
-								)
+								let end = terminal_port::run_end_in(tx.as_mut(), m.id, state.phase())
+									.await?;
+								if require_unsettled && !end.has_unsettled_declaration() {
+									return Ok(None);
+								}
+								Some(end)
 							} else {
 								None
 							};
@@ -516,7 +574,7 @@ row)
 							} else {
 								Vec::new()
 							};
-							Ok((closed, wakes))
+							Ok(Some((closed, wakes)))
 						})
 						.await
 				})
@@ -524,9 +582,12 @@ row)
 			.await
 			.map_err(|_| Error::Conflict("node is draining".into()))?
 			.value?;
+		let Some((closed, wakes)) = resolved else {
+			return Ok(false);
+		};
 		wakes.deliver(self);
 		crate::apps::execution::repositories::inference::record_interruptions(&closed);
-		Ok(())
+		Ok(true)
 	}
 	pub async fn inspect_run(&self, scope: &TenancyScope, id: Uuid) -> Result<RunInspection> {
 		let raw: RawRun = aidash_server::database::query_as(
