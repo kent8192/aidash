@@ -15,6 +15,7 @@ use crate::apps::workspaces::models::{
 use crate::apps::workspaces::serializers::tasks::TaskPage;
 use crate::apps::workspaces::services::snapshots;
 use crate::authorization::execution::conductor::settlement;
+use crate::database::leased_settlement::{DEFAULT_POLICY, SettlementPolicy, SettlingPrepared};
 use crate::database::native::Pool;
 use crate::{
 	Error, Result,
@@ -38,6 +39,18 @@ use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use serde_json::{Value, json};
 use std::future::Future;
 use uuid::Uuid;
+
+// A complete provider response can carry a large Context. Use the same
+// bounded retry window as for an already obtained Judge receipt.
+const RESPONSE_SAVE_POLICY: SettlementPolicy = SettlementPolicy {
+	retry: crate::database::retry::Bounded {
+		max_attempts: 8,
+		first: std::time::Duration::from_millis(25),
+		cap: std::time::Duration::from_millis(250),
+		budget: std::time::Duration::from_secs(5),
+	},
+	..DEFAULT_POLICY
+};
 
 /// The Store as one Run's executor sees it: every transaction opens in the
 /// Run's Tenant scope, learned from its authority when the step began.
@@ -4857,19 +4870,53 @@ impl Store {
 		let (saved, closed, wakes) =
 			crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 				Box::pin(async move {
-					match store
-						.pool
-						.scoped_with(outside, &scope, async |tx| {
-							crate::authorization::execution::conductor::requests::observe_replies(
-								&store,
-								&mut **tx,
-								&run_cloned,
-							)
-							.await?;
-							store.save_run_in(tx, &run_cloned, worker, kind).await
-						})
-						.await
-					{
+					let save = async |outside: &mut aidash_application::OutsideTx| {
+						store
+							.pool
+							.scoped_with(outside, &scope, async |tx| {
+								crate::authorization::execution::conductor::requests::observe_replies(
+									&store,
+									&mut **tx,
+									&run_cloned,
+								)
+								.await?;
+								store.save_run_in(tx, &run_cloned, worker, kind).await
+							})
+							.await
+					};
+					let result = if kind == aidash_domain::run_state::RunEventKind::ModelCompleted {
+						// Usage is already recorded. Retry only a rolled-back save of this
+						// reply. Each fresh transaction checks the lease and inbox again.
+						let mut pass =
+							SettlingPrepared::new("model_response_save", RESPONSE_SAVE_POLICY);
+						let mut first = true;
+						loop {
+							let clock = pass.next();
+							// The first save keeps its ordinary database deadline.
+							// Only retries share the short window after a refusal.
+							let result = if first {
+								first = false;
+								save(outside).await
+							} else {
+								clock.start();
+								clock.cover(save(outside)).await
+							};
+							match result {
+								Err(error)
+									if error.has_database_code("55P03") && outside.is_usable() =>
+								{
+									if let Some(end) = pass.failed(&clock, error).await {
+										break Err(end.into_error());
+									}
+								}
+								Err(error) => break Err(error),
+								Ok(saved) => break Ok(pass.settled(saved)),
+							}
+						}
+					} else {
+						save(outside).await
+					};
+					match result {
 						// The stale response's attempt closes as discarded once the save
 						// that would have accepted it is rolled back.
 						Err(Error::StaleInference) => {

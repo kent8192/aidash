@@ -216,8 +216,11 @@ fn is_accepted(frame: &Frame) -> bool {
 }
 
 #[rstest::rstest]
+#[case::normal(false)]
+#[case::first_acceptance_refused(true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_streamed_reply_is_shown_live_and_accepted_once(
+	#[case] refuse_first_save: bool,
 	#[from(super::progress_service)] service: sse::Service,
 	#[from(long_lease_runtime)] _runtime: common::RuntimeFuture,
 	#[future(awt)]
@@ -247,6 +250,25 @@ async fn a_streamed_reply_is_shown_live_and_accepted_once(
 	assert!(harness.worker_once().await.unwrap());
 	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
 	assert_eq!(run.phase().as_str(), "THINKING");
+	let owner = if refuse_first_save {
+		let owner = common::owner_pool(f.store.pool.fixture_driver()).await;
+		// Fixture-only trigger DDL injects a lock refusal after the Run update and
+		// Journal append. The sequence counts even the transaction that rolls back.
+		for ddl in [
+			"CREATE SEQUENCE acceptance_writes",
+			"CREATE FUNCTION refuse_first_acceptance() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN \
+			 IF nextval('acceptance_writes') = 1 THEN \
+			 RAISE EXCEPTION USING ERRCODE = '55P03', MESSAGE = 'busy during response save'; \
+			 END IF; RETURN NEW; END $$",
+			"CREATE TRIGGER refuse_first_acceptance BEFORE UPDATE OF outcome ON inference_attempts \
+			 FOR EACH ROW WHEN (NEW.outcome = 'accepted') EXECUTE FUNCTION refuse_first_acceptance()",
+		] {
+			sqlx::query(ddl).execute(&owner).await.unwrap();
+		}
+		Some(owner)
+	} else {
+		None
+	};
 	let mut workers = JoinSet::new();
 	let worker = harness.clone();
 	workers.spawn(async move { worker.worker_once().await });
@@ -297,6 +319,32 @@ async fn a_streamed_reply_is_shown_live_and_accepted_once(
 	assert_eq!(attempts.len(), 1, "{attempts:?}");
 	let (attempt, accepted) = attempts[0].clone();
 	assert_eq!(accepted.as_deref(), Some("accepted"));
+	if let Some(owner) = owner {
+		let writes: i64 = sqlx::query_scalar(
+			&Query::select()
+				.column("last_value")
+				.from("acceptance_writes")
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(&owner)
+		.await
+		.unwrap();
+		assert_eq!(writes, 2);
+		owner.close().await;
+	}
+	// orm-query-exception: inspect the physical usage rows through the fixture driver.
+	let usage: Vec<(Uuid, String, i64, i64)> = sqlx::query_as(
+		&Query::select()
+			.columns(["attempt_id", "outcome", "input_tokens", "output_tokens"])
+			.from("inference_usage")
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.and_where(Expr::col("purpose").eq("main"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(usage, [(attempt, "completed".to_owned(), 12, 2)]);
 	assert_eq!(started.event, "inference.outcome");
 	assert_eq!(started.data["data"]["kind"], "started");
 	assert_eq!(started.data["data"]["attempt_id"], json!(attempt));
