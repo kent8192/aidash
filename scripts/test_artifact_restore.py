@@ -1,4 +1,4 @@
-"""Regression tests for scripts/restore-server-release.sh and restore-rust-partition.sh (ADR 0264)."""
+"""Verify the release, Rust partition and disposable PostgreSQL artifact contracts."""
 
 import hashlib
 import os
@@ -328,6 +328,61 @@ else:
                     text=True,
                 )
                 self.assertEqual(reverify.returncode, 0, reverify.stderr)
+
+
+class TestPostgresArtifact(unittest.TestCase):
+    def test_only_absence_allows_a_local_build_at_the_matching_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "image"
+            log = root / "commands"
+            docker = root / "docker"
+            docker.write_text("""#!/bin/sh
+echo "$1 $2" >> "$COMMAND_LOG"
+case "$1 $2" in
+  "build --target"|"image inspect") exit 0 ;;
+  "image save") printf 'fixture layer' ;;
+  "image load") test "$(gzip -dc "$4")" = 'fixture layer' ;;
+  *) exit 2 ;;
+esac
+""")
+            docker.chmod(0o755)
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+            env = {**os.environ, "GITHUB_SHA": head, "COMMAND_LOG": str(log),
+                   "PATH": f"{root}{os.pathsep}{os.environ['PATH']}"}
+            env.pop("AIDASH_TEST_POSTGRES_ARCHIVE", None)
+            script = ROOT / "scripts/build-test-postgres.sh"
+            subprocess.run([script, "--export", archive], env=env, check=True)
+            self.assertEqual(log.read_text().splitlines(), ["build --target", "image save"])
+            env["AIDASH_TEST_POSTGRES_ARCHIVE"] = str(archive)
+            layer = archive / "image.tar.gz"
+            original = layer.read_bytes()
+            log.unlink()
+
+            def reject():
+                proc = subprocess.run([script], env=env, capture_output=True, text=True)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout)
+                self.assertFalse(log.exists(), "invalid transfers must never reach Docker")
+
+            layer.write_bytes(original[:-1])
+            reject()
+            layer.unlink()
+            reject()
+            layer.write_bytes(original)
+            (archive / "BUILD_SHA").write_text(SHA_B)
+            reject()
+            (archive / "BUILD_SHA").write_text(head)
+            subprocess.run([script], env=env, check=True)
+            self.assertEqual(log.read_text().splitlines(), ["image load", "image inspect"])
+            self.assertFalse(layer.exists())
+            log.unlink()
+
+            env["AIDASH_TEST_POSTGRES_ARCHIVE"] = str(root / "expired")
+            env["GITHUB_SHA"] = SHA_B
+            reject()
+            env["GITHUB_SHA"] = head
+            subprocess.run([script], env=env, check=True)
+            self.assertEqual(log.read_text().splitlines(), ["build --target"])
 
 
 class RestoreRustPartitionTests(unittest.TestCase):

@@ -52,6 +52,13 @@ selected binary keeps its ordinary shared service fixtures and concurrency.
 `scripts/test-rust.sh --coverage --partition NAME --shard 1` builds the extension-enabled
 PostgreSQL image when required and writes `coverage/rust-NAME-1.lcov`; shard 2
 writes the corresponding `-2.lcov`. Omitting `--shard` runs the complete field.
+In CI, `build-test-postgres` builds the disposable image once alongside the
+Rust archive producer whenever any partition other than foundation is selected.
+The database shards load the same image into separate local Docker daemons.
+Each shard still creates its own containers and databases. A missing artifact
+after expiry triggers a local build at the verified checkout. A partial,
+corrupt or mismatched download fails the shard before the tests run.
+
 Each shard first runs `scripts/free-ci-runner-disk.sh`, which removes preinstalled
 toolchains no Rust test uses. The instrumented target directory and the per-test
 PostgreSQL databases share the runner's root disk, and federation shards had run out

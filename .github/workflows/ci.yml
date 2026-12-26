@@ -54,6 +54,7 @@ jobs:
       run_collaboration_ui: ${{ steps.scope.outputs.run_collaboration_ui || 'false' }}
       run_runner_rust: ${{ steps.scope.outputs.run_runner_rust || 'false' }}
       run_isolated_runner: ${{ steps.scope.outputs.run_isolated_runner || 'false' }}
+      run_build_test_postgres: ${{ steps.scope.outputs.run_build_test_postgres || 'false' }}
       run_build_rust_tests: ${{ steps.scope.outputs.run_build_rust_tests || 'false' }}
       run_rust_tests: ${{ steps.scope.outputs.run_rust_tests || 'false' }}
       run_rust_coverage: ${{ steps.scope.outputs.run_rust_coverage || 'false' }}
@@ -402,6 +403,26 @@ jobs:
       - name: Print setup and test failures
         if: failure()
         run: tail -n 100 private/core-runtime/*/evidence/{controller-tests,setup,runner,runtime,recovery}.log || true
+  build-test-postgres:
+    name: Build shared Rust test database image
+    needs: scope
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_build_test_postgres == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and export the disposable PostgreSQL image
+        run: scripts/build-test-postgres.sh --export "$RUNNER_TEMP/test-postgres"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rust-test-postgres
+          path: ${{ runner.temp }}/test-postgres/
+          compression-level: 0
+          retention-days: 5
+          overwrite: true
+          if-no-files-found: error
   build-rust-tests:
     name: Build shared Rust test archives
     needs: scope
@@ -663,8 +684,14 @@ jobs:
         if: contains(needs.scope.outputs.rust_partitions_csv, ',knowledge-marketplace,')
         run: rm -rf ci-partition-knowledge-marketplace
   rust-tests:
-    needs: [scope, build-rust-tests]
-    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_rust_tests == 'true'
+    needs: [scope, build-rust-tests, build-test-postgres]
+    # Only a foundation-only matrix can run without a database image.
+    if: >-
+      !cancelled() && needs.scope.result == 'success' && needs.build-rust-tests.result == 'success' &&
+      (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') &&
+      needs.scope.outputs.run_rust_tests == 'true' &&
+      (needs.build-test-postgres.result == 'success' ||
+       (needs.build-test-postgres.result == 'skipped' && needs.scope.outputs.rust_partitions_csv == ',foundation,'))
     strategy:
       fail-fast: false
       matrix:
@@ -1242,6 +1269,7 @@ jobs:
         collaboration-ui,
         runner-rust,
         isolated-runner,
+        build-test-postgres,
         build-rust-tests,
         rust-tests,
         rust-coverage,
