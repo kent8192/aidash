@@ -47,7 +47,10 @@ async fn fixture() -> (Server, RunnerHttp, fixture::Fixture) {
             Json(json!({"operation_id":body["operation_id"],"scratch_space_id":SPACE,"run_id":"run-a","status":"queued","background":true}))
         }))
         .route(&task_route("pods/stop"), post(|| async { (StatusCode::CONFLICT, Json(json!({"code":"termination_unconfirmed","message":"guard unavailable"}))) }))
-        .route(&task_route("pods/delete"), post(|| async { Json(json!({"deleted":false})) }))
+        .route(&task_route("pods/delete"), post(|Json(body): Json<Value>| async move {
+            let valid = asked(body) == json!({"scratch_space_id":SPACE,"pod_generation":1});
+            Json(json!({"gone":valid}))
+        }))
         .route(&task_route("runs/cancel"), post(|Json(body): Json<Value>| async move {
             assert_eq!(asked(body), json!({"scratch_space_id":SPACE,"run_id":"run-a"}));
             Json(json!({"cancelled_waiting":true}))
@@ -494,7 +497,7 @@ async fn execution_pod_requests_preserve_identity_and_remote_failure_codes() {
 			assert!(
 				matches!(client.stop(outside, &SPACE.to_string()).await, Err(ExecutionPodError::Remote { code, message, .. }) if code == ExecutionPodErrorCode::TerminationUnconfirmed && message == "guard unavailable")
 			);
-			assert!(client.delete(outside, &SPACE.to_string()).await.is_err());
+			client.delete(outside, &SPACE.to_string()).await.unwrap();
 		},
 	))
 	.await;
