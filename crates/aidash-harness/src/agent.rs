@@ -6049,45 +6049,58 @@ impl<'a> Executor<'a> {
 							}
 						}
 						// Waiting Conductors do not perform quiet `reason: ceiling` LLM
-						// wakes (ADR 0267): re-enter TaskWait through the Card Writer gate,
-						// waking only if the gate denies the wait (e.g. settled or open
-						// Conductor Request).
+						// wakes while awaited work remains open (ADR 0267): re-enter
+						// TaskWait through the Card Writer gate, waking only when the gate
+						// denies the wait or nothing awaited remains running.
 						if is_conductor && !refused_wait && !continuing && !input && events.is_empty() && !remote_changed {
-							let scanned = inputs.last().map_or(observed, |msg| msg.seq.max(observed));
-							if let ResumeState::ToolCall(state) = &mut resume {
-								state.included_input_seq = scanned;
-							}
-							run.observed_input_seq = run.observed_input_seq.max(scanned);
-							if let Some(summary) = &remote {
-								run.recovery.remote_task_fingerprint = Some(summary.fingerprint());
-							}
-							let wake_at = chrono::Utc::now()
-								+ children_ceiling(store, home.as_ref(), run).await?;
-							let cause = if run.recovery.team_wait {
-								TaskWaitCause::TeamStillOut
-							} else if run.recovery.handoff_task.is_some() {
-								TaskWaitCause::HandoffStillOut
-							} else {
-								TaskWaitCause::ChildrenStillRunning
-							};
-							let before = run.clone();
-							let event = enter_task_wait(
-								run,
-								TaskWaitEntry {
-									wake_at,
-									cursor,
-									resume: resume.clone(),
-									cause,
-								},
-							)?;
-							match conductor_gate::save_reentry(store, run, token, event).await? {
-								None => return Ok(()),
-								Some(denial) => {
-									conductor_gate::wake_refused(run, before, &denial);
-									refused_wait = true;
-									if team_was_out {
-										run.recovery.team_wait = false;
-										run.recovery.team_tasks.clear();
+							let awaiting_work = run.recovery.team_wait
+								|| run.recovery.handoff_task.is_some()
+								|| if matches!(resume, ResumeState::ToolCall(_)) {
+									if let Some(summary) = &remote {
+										summary.open_tasks.saturating_sub(summary.unassigned.len() as u64) > 0
+									} else {
+										store.unfinished_owned_tasks(run).await? > 0
+									}
+								} else {
+									false
+								};
+							if awaiting_work {
+								let scanned = inputs.last().map_or(observed, |msg| msg.seq.max(observed));
+								if let ResumeState::ToolCall(state) = &mut resume {
+									state.included_input_seq = scanned;
+								}
+								run.observed_input_seq = run.observed_input_seq.max(scanned);
+								if let Some(summary) = &remote {
+									run.recovery.remote_task_fingerprint = Some(summary.fingerprint());
+								}
+								let wake_at = chrono::Utc::now()
+									+ children_ceiling(store, home.as_ref(), run).await?;
+								let cause = if run.recovery.team_wait {
+									TaskWaitCause::TeamStillOut
+								} else if run.recovery.handoff_task.is_some() {
+									TaskWaitCause::HandoffStillOut
+								} else {
+									TaskWaitCause::ChildrenStillRunning
+								};
+								let before = run.clone();
+								let event = enter_task_wait(
+									run,
+									TaskWaitEntry {
+										wake_at,
+										cursor,
+										resume: resume.clone(),
+										cause,
+									},
+								)?;
+								match conductor_gate::save_reentry(store, run, token, event).await? {
+									None => return Ok(()),
+									Some(denial) => {
+										conductor_gate::wake_refused(run, before, &denial);
+										refused_wait = true;
+										if team_was_out {
+											run.recovery.team_wait = false;
+											run.recovery.team_tasks.clear();
+										}
 									}
 								}
 							}

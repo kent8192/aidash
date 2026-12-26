@@ -1844,6 +1844,7 @@ async fn cache_expiry_and_token_bucket_refill_are_bounded() {
 		output_limit: None,
 		max_output_tokens: Some(10),
 		cache_breakpoints: false,
+		extended_cache_ttl: false,
 		hosts: vec![],
 	};
 	broker.key(&c).await.unwrap();

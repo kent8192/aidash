@@ -12242,3 +12242,41 @@ async fn quiet_conductor_at_wake_at_wakes_immediately_when_gate_denies_wait(mut 
 			.any(|event| matches!(event, ContextEvent::GoalFeedback { .. }))
 	);
 }
+
+#[rstest]
+#[case::still_running(true)]
+#[case::nothing_left(false)]
+#[tokio::test]
+async fn quiet_conductor_tool_wait_renews_only_while_owned_work_remains(
+	mut fixture: Fixture,
+	#[case] pending: bool,
+) {
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+		wake_at: chrono::Utc::now() - chrono::Duration::minutes(1),
+		cursor: 0,
+		resume: ResumeState::ToolCall(Box::default()),
+	}));
+	fixture
+		.backend
+		.0
+		.owned_tasks_pending
+		.store(pending, Ordering::Release);
+
+	advance_sources(&mut fixture).await.unwrap();
+
+	let (_, saved) = last_write(&fixture);
+	if pending {
+		assert!(matches!(&saved.state, RunState::Waiting(wait) if matches!(
+			wait.as_ref(),
+			WaitingState::TaskWait { wake_at, resume: ResumeState::ToolCall(_), .. }
+				if *wake_at > chrono::Utc::now()
+		)));
+	} else {
+		let RunState::ToolCall(state) = &saved.state else {
+			panic!("expected the wait to finish, got {:?}", saved.state);
+		};
+		assert_eq!(state.wait_result.as_ref().unwrap()["open_tasks"], 0);
+	}
+	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+}

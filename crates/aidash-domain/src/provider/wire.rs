@@ -1637,7 +1637,7 @@ mod tests {
 		)
 		.unwrap();
 		let chat_5m_json: Value =
-			serde_json::from_slice(&chat_5m.into_json_bytes().unwrap()).unwrap();
+			serde_json::from_slice(&assemble(&chat_5m, &req_5m.content_parts)).unwrap();
 		assert_eq!(
 			chat_5m_json["messages"][0]["content"][0]["cache_control"],
 			json!({"type":"ephemeral"})
@@ -1661,7 +1661,7 @@ mod tests {
 		)
 		.unwrap();
 		let chat_1h_json: Value =
-			serde_json::from_slice(&chat_1h.into_json_bytes().unwrap()).unwrap();
+			serde_json::from_slice(&assemble(&chat_1h, &req_1h.content_parts)).unwrap();
 		assert_eq!(
 			chat_1h_json["messages"][0]["content"][0]["cache_control"],
 			json!({"type":"ephemeral","ttl":"1h"})

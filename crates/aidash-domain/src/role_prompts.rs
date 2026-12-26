@@ -253,7 +253,7 @@ mod tests {
 		let restored: crate::context::Context = serde_json::from_value(saved.clone()).unwrap();
 		let role = restored.role_prompt.unwrap();
 		assert_eq!(role.text(), format!("{shared}\n\n{origin}"));
-		assert_eq!(serde_json::to_value(role).unwrap(), saved["role_prompt"]);
+		assert_eq!(serde_json::to_value(&role).unwrap(), saved["role_prompt"]);
 		assert!(!role.expects_cross_stint_waits());
 	}
 
