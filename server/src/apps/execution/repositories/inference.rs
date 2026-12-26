@@ -97,6 +97,11 @@ struct PendingAttempt {
 }
 crate::native_record!(PendingAttempt { id });
 
+struct AppendCursor {
+	last_seq: i64,
+}
+crate::native_record!(AppendCursor { last_seq });
+
 struct OrphanedRun {
 	id: Uuid,
 }
@@ -495,14 +500,23 @@ pub(crate) async fn append(
 	attempt: InferenceAttemptId,
 	batch: &[InferenceProgress],
 ) -> Result<()> {
-	let pending = lock_order::queries::query_all_as::<PendingAttempt>(
+	// The caller already fenced the Run. Its sequence cannot advance while
+	// we lock the pending attempt, whose presence guarantees a non-null MAX.
+	// orm-query-exception: Project the Run-wide maximum under the attempt row lock.
+	let last_seq = Query::select()
+		.expr(Func::max(Expr::col("last_seq").into()))
+		.from(Alias::new(InferenceAttempt::table_name()))
+		.and_where(Expr::col("run_id").eq(Expr::value(run)))
+		.to_owned();
+	let pending = lock_order::queries::query_all_as::<AppendCursor>(
 		&mut *tx,
 		LockResource::InferenceAttempts,
 		vec![LockKey::Uuid(attempt.0)],
 		LockMode::Update,
 		None,
+		// orm-query-exception: Lock the pending attempt and read the sequence in one statement.
 		Query::select()
-			.column(Alias::new("id"))
+			.expr_as(Expr::subquery(last_seq), Alias::new("last_seq"))
 			.from(Alias::new(InferenceAttempt::table_name()))
 			.and_where(Expr::col("id").eq(Expr::value(attempt.0)))
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
@@ -511,14 +525,18 @@ pub(crate) async fn append(
 		None,
 	)
 	.await?;
-	if pending.is_empty() {
+	let Some(cursor) = pending.first() else {
 		return Err(Error::Conflict("inference attempt is not pending".into()));
-	}
+	};
 	let items = bounded(batch);
 	if items.is_empty() {
 		return Ok(());
 	}
-	let mut seq = next_seq(tx, run).await?;
+	let mut seq = match cursor.last_seq.checked_add(1) {
+		Some(next) => next,
+		// Preserve PostgreSQL's bigint overflow error only for a nonempty batch.
+		None => next_seq(tx, run).await?,
+	};
 	for (kind, item) in items {
 		insert_row(tx, run, seq, attempt.0, kind, item).await?;
 		seq += 1;
