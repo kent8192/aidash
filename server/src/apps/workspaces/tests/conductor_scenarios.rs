@@ -5511,7 +5511,7 @@ async fn work_handoff_with_a_nil_question_id_is_refused_but_ordinary_handoff_sti
 		vec![
 			call("goal_propose", json!({"goal":"Check the report."})),
 			call("topology_apply", json!({"document":document().to_string()})),
-			handoff(question(nil, &id(), &id())),
+			handoff(question(nil, nil, nil)),
 			handoff(question(&id(), nil, &id())),
 			handoff(question(&id(), &id(), nil)),
 			handoff(Value::Null),
