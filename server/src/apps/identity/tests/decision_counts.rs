@@ -180,17 +180,22 @@ async fn a_walk_over_two_runs_with_one_binding_decides_each_definition_once(
 	.unwrap();
 	assert_eq!(runs.len(), 2);
 	let (read, reader) = (runs[0].id, runs[1].id);
-	// The second Run read the first, so reading the second walks both.
-	sqlx::query(
+	// The second Run read the first, so reading the second walks both. The product records the
+	// delivery with the read; an undelivered read hides the Run's work (ADR 0221).
+	for statement in [
+		"INSERT INTO authorization_run_inputs (run_id, tenant, thread_id, resource_kind, resource_id, walk, created_at) \
+		 VALUES ($1, 'acme', $2, 'run', $3, 'producer', now())",
 		"INSERT INTO authorization_run_reads (run_id, tenant, thread_id, resource_kind, resource_id) \
 		 VALUES ($1, 'acme', $2, 'run', $3)",
-	)
-	.bind(reader)
-	.bind(thread)
-	.bind(read)
-	.execute(f.store.pool.fixture_driver())
-	.await
-	.unwrap();
+	] {
+		sqlx::query(statement)
+			.bind(reader)
+			.bind(thread)
+			.bind(read)
+			.execute(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
 
 	let before = registry_reads(&f).await;
 	let (status, body) = common::request(

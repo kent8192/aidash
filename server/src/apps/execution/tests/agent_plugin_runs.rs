@@ -2215,7 +2215,8 @@ async fn worker_loss_during_a_live_callback_reconciles_the_original_send_once(
 	assert_eq!(completed.input, expected_input);
 	assert_eq!(
 		completed.result,
-		Some(json!({"outcome":"complete","data":confirmed}))
+		// A person's answer is a result Aidash typed itself, not a transport round.
+		Some(json!({"status":"done","data":confirmed}))
 	);
 	let after = step_until(&harness, &world, |run| results(run).len() == 1).await;
 	assert_eq!(results(&after), vec![(alias("update"), confirmed)]);

@@ -1065,8 +1065,9 @@ async fn conducted_skill_author(p: &Pod, bind_skill: bool) -> aidash_server::har
 			)
 			.collect::<Vec<_>>()
 	);
+	// Room for the shell and `file_read` beside a team member's own tools.
 	author.config["exposure"] = json!({
-		"version":"deferred@1","metadata_bytes":12288,"schema_bytes":16384,"skill_bytes":12288
+		"version":"deferred@1","metadata_bytes":12288,"schema_bytes":32768,"skill_bytes":12288
 	});
 	for entry in [
 		guide,

@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -12,10 +13,35 @@ RESTORE_RELEASE = ROOT / "scripts" / "restore-server-release.sh"
 RESTORE_PARTITION = ROOT / "scripts" / "restore-rust-partition.sh"
 SHA_A = "a" * 40
 SHA_B = "b" * 40
+LARGE_ARTIFACT_BYTES = 128 * 1024 * 1024
+RESTORE_MEMORY_KIB = 64 * 1024
+
+
+def make_large_artifact(path: Path) -> None:
+    # Sparse on disk, but read_bytes() still tries to allocate all logical bytes.
+    with path.open("wb") as stream:
+        stream.truncate(LARGE_ARTIFACT_BYTES)
+        stream.seek(-1, os.SEEK_END)
+        stream.write(b"x")
+
+
+def bounded_restore(script: Path, *args: str, **kwargs) -> subprocess.CompletedProcess:
+    # Only cap the restore child, not test setup or the whole test suite.
+    return subprocess.run(
+        ["bash", "-c", 'ulimit -v "$1" && shift && exec bash "$@"',
+         "bounded-restore", str(RESTORE_MEMORY_KIB), str(script), *args],
+        capture_output=True,
+        text=True,
+        **kwargs,
+    )
 
 
 def sha256_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def init_git_commits(repo_dir: Path) -> tuple[str, str]:
@@ -57,6 +83,70 @@ class RestoreServerReleaseTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertTrue(os.access(artifact / "aidash", os.X_OK))
             self.assertTrue(os.access(artifact / "manage", os.X_OK))
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux virtual-memory limits")
+    def test_large_release_verifies_with_bounded_memory_and_detects_tail_corruption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = Path(tmp) / "ci-server-release"
+            self.write_valid_release(artifact)
+            aidash = artifact / "aidash"
+            make_large_artifact(aidash)
+            (artifact / "SHA256SUMS").write_text(
+                f"{sha256_file(aidash)}  aidash\n"
+                f"{sha256_file(artifact / 'manage')}  manage\n"
+            )
+            proc = bounded_restore(RESTORE_RELEASE, str(artifact), SHA_A)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(os.access(aidash, os.X_OK))
+
+            with aidash.open("r+b") as stream:
+                stream.seek(-1, os.SEEK_END)
+                stream.write(b"y")
+            corrupt = bounded_restore(RESTORE_RELEASE, str(artifact), SHA_A)
+            self.assertNotEqual(corrupt.returncode, 0)
+            self.assertIn("SHA-256 mismatch for aidash", corrupt.stderr)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux virtual-memory limits")
+    def test_large_fallback_release_writes_manifest_with_bounded_memory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = tmp_path / "repo"
+            _, sha = init_git_commits(repo_dir)
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            target_dir = tmp_path / "target"
+            release = target_dir / "release"
+            release.mkdir(parents=True)
+            make_large_artifact(release / "aidash")
+            (release / "manage").write_bytes(b"manage")
+            cargo = fake_bin / "cargo"
+            cargo.write_text(f"""#!/usr/bin/env python3
+import json, sys
+if sys.argv[1] == "build":
+    pass  # The fixture contains the outputs of this build.
+elif sys.argv[1] == "metadata":
+    print(json.dumps({{"target_directory": {str(target_dir)!r}}}))
+else:
+    raise SystemExit("unexpected cargo args: " + repr(sys.argv))
+""")
+            cargo.chmod(0o755)
+            artifact = tmp_path / "ci-server-release"
+            env = {
+                **os.environ,
+                "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+                "GITHUB_ACTIONS": "false",
+            }
+            rebuilt = bounded_restore(RESTORE_RELEASE, str(artifact), sha, cwd=repo_dir, env=env)
+            self.assertEqual(rebuilt.returncode, 0, rebuilt.stderr)
+            self.assertEqual((artifact / "BUILD_SHA").read_text().strip(), sha)
+            self.assertEqual((artifact / "aidash").stat().st_size, LARGE_ARTIFACT_BYTES)
+            self.assertEqual(
+                (artifact / "SHA256SUMS").read_text(),
+                f"{sha256_file(release / 'aidash')}  aidash\n"
+                f"{sha256_file(release / 'manage')}  manage\n",
+            )
+            reverify = bounded_restore(RESTORE_RELEASE, str(artifact), sha, cwd=repo_dir, env=env)
+            self.assertEqual(reverify.returncode, 0, reverify.stderr)
 
     def test_sha_mismatch_corruption_and_partial_download_are_fatal(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -274,6 +364,34 @@ class RestoreRustPartitionTests(unittest.TestCase):
             self.assertTrue((work / "rust-tests-persistence.tar.gz").is_file())
             self.assertTrue(os.access(cargo_home / "bin" / "cargo-llvm-cov", os.X_OK))
             self.assertIn("AIDASH_ALLOW_ARCHIVE_REBUILD=0", gh_env.read_text())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux virtual-memory limits")
+    def test_large_partition_restores_with_bounded_memory(self):
+        for coverage in (True, False):
+            with self.subTest(coverage=coverage), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                dl = tmp_path / "dl"
+                work = tmp_path / "work"
+                work.mkdir()
+                cargo_home = tmp_path / "cargo"
+                gh_env = tmp_path / "gh_env"
+                self.write_partition_artifact(dl, "persistence", SHA_A, coverage=coverage)
+                archive = dl / "rust-tests-persistence.tar.gz"
+                make_large_artifact(archive)
+                digest = sha256_file(archive)
+                lines = [f"{digest}  {archive.name}"]
+                if coverage:
+                    lines.append(f"{sha256_file(dl / 'cargo-llvm-cov')}  cargo-llvm-cov")
+                (dl / "rust-tests-persistence.sha256").write_text("\n".join(lines) + "\n")
+                env = {**os.environ, "CARGO_HOME": str(cargo_home), "GITHUB_ENV": str(gh_env)}
+                proc = bounded_restore(
+                    RESTORE_PARTITION, str(dl), "persistence", SHA_A, str(coverage).lower(),
+                    cwd=work, env=env,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(sha256_file(work / archive.name), digest)
+                self.assertEqual((cargo_home / "bin" / "cargo-llvm-cov").exists(), coverage)
+                self.assertIn("AIDASH_ALLOW_ARCHIVE_REBUILD=0", gh_env.read_text())
 
     def test_rejects_truncated_manifest_omitting_archive_or_unexpected_files(self):
         with tempfile.TemporaryDirectory() as tmp:

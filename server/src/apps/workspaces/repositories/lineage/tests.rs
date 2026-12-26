@@ -392,7 +392,7 @@ async fn dispute_wakes_without_blocking_and_scoped_waiver_does_not_hide_second_t
 	)
 	.await
 	.unwrap_err();
-	assert!(unknown.to_string().contains("facts/input.csv"), "{unknown}");
+	assert!(unknown.words().contains("facts/input.csv"), "{unknown:?}");
 	let mut reported = Vec::new();
 	// The same call twice is one report.
 	for _ in 0..2 {

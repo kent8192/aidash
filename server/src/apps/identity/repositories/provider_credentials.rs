@@ -38,6 +38,10 @@ pub(crate) struct AuthorizedRepository {
 	pub native: NativeRepository,
 	pub authority: Authority,
 }
+struct CredentialEvent<'a> {
+	event: &'a str,
+	actor: &'a str,
+}
 fn contract(row: Record) -> Result<ProviderCredential> {
 	Ok(serde_json::from_value(serde_json::to_value(row)?)?)
 }
@@ -186,8 +190,7 @@ impl NativeRepository {
 		claim: Claim,
 		expected_revision: i64,
 		value: &ProviderCredential,
-		event: &str,
-		actor: &str,
+		lifecycle: CredentialEvent<'_>,
 		authority: Option<Authority>,
 	) -> Result<()> {
 		if value.tenant != tenant {
@@ -198,8 +201,8 @@ impl NativeRepository {
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 		let tenant = tenant.to_owned();
 		let value = value.clone();
-		let event = event.to_owned();
-		let actor = actor.to_owned();
+		let event = lifecycle.event.to_owned();
+		let actor = lifecycle.actor.to_owned();
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
 				if let Some(authority) = &authority {
@@ -371,8 +374,7 @@ impl Repository for AuthorizedRepository {
 				claim,
 				expected_revision,
 				value,
-				event,
-				actor,
+				CredentialEvent { event, actor },
 				Some(self.authority.clone()),
 			)
 			.await
@@ -581,8 +583,15 @@ impl Repository for NativeRepository {
 		event: &str,
 		actor: &str,
 	) -> Result<()> {
-		self.save_fenced_with(tenant, claim, expected_revision, value, event, actor, None)
-			.await
+		self.save_fenced_with(
+			tenant,
+			claim,
+			expected_revision,
+			value,
+			CredentialEvent { event, actor },
+			None,
+		)
+		.await
 	}
 	async fn bind_fenced(
 		&self,

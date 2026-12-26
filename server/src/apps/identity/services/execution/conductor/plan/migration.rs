@@ -68,14 +68,10 @@ pub(super) fn check_task(
 		));
 	}
 	let pieces = saved.runtime.work.pieces();
-	let resolved = plan.clone().resolve(&pieces).map_err(|words| {
-		Error::ToolRefused(
-			MigrationRefusal::PlanRejected {
-				words: words.into(),
-			}
-			.refused(),
-		)
-	})?;
+	let resolved = plan
+		.clone()
+		.resolve(&pieces)
+		.map_err(|words| Error::ToolRefused(MigrationRefusal::PlanRejected { words }.refused()))?;
 	let reorganization =
 		crate::registry::digest(&json!([destination, resolved.mappings, resolved.evidence]));
 	if saved
@@ -89,14 +85,8 @@ pub(super) fn check_task(
 		));
 	}
 	let mut work = saved.runtime.work.clone();
-	work.migrate(destination, &resolved).map_err(|words| {
-		Error::ToolRefused(
-			MigrationRefusal::PlanRejected {
-				words: words.into(),
-			}
-			.refused(),
-		)
-	})?;
+	work.migrate(destination, &resolved)
+		.map_err(|words| Error::ToolRefused(MigrationRefusal::PlanRejected { words }.refused()))?;
 	Ok(())
 }
 

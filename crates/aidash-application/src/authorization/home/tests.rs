@@ -728,6 +728,71 @@ async fn changed_initial_task_binding_blocks_receiver_activation() {
 const ACTIVATE: &str = "/activate";
 
 #[rstest]
+#[tokio::test]
+async fn an_unanswered_admission_tells_the_tool_outcome_is_uncertain_while_management_keeps_error()
+{
+	let task_id = task().id;
+	let repository = Repository::default();
+	repository.state.lock().unwrap().rpc_error = Some((
+		"/scoped/execution/admissions",
+		Error::upstream(
+			crate::upstream::Service::Federation,
+			"call receiver",
+			"remote execution authority unavailable",
+		),
+	));
+	let tool_result = activate_as(&repository, task_id, Uuid::from_u128(4), true).await;
+	assert!(
+		matches!(&tool_result, Err(error) if matches!(refusal(error), TaskRefusal::AdmissionUnanswered { task } if *task == task_id)),
+		"{tool_result:?}"
+	);
+
+	let mgmt = Repository::default();
+	mgmt.state.lock().unwrap().rpc_error = Some((
+		"/scoped/execution/admissions",
+		Error::upstream(
+			crate::upstream::Service::Federation,
+			"call receiver",
+			"remote execution authority unavailable",
+		),
+	));
+	let mgmt_result = activate(&mgmt, task_id, Uuid::from_u128(4)).await;
+	assert!(
+		matches!(mgmt_result, Err(Error::Upstream(_))),
+		"{mgmt_result:?}"
+	);
+}
+
+#[rstest]
+#[case::before_effect(false)]
+#[case::after_effect(true)]
+#[tokio::test]
+async fn node_unreachable_during_admission_stays_an_outage_wait_for_reconciliation(
+	#[case] after_effect: bool,
+) {
+	let task_id = task().id;
+	let repository = Repository::default();
+	repository.state.lock().unwrap().rpc_error = Some((
+		"/scoped/execution/admissions",
+		Error::NodeUnreachable {
+			node: "aidash://target/node".into(),
+			after_effect,
+		},
+	));
+	let result = activate_as(&repository, task_id, Uuid::from_u128(4), true).await;
+	assert!(
+		matches!(
+			&result,
+			Err(Error::NodeUnreachable {
+				node,
+				after_effect: observed,
+			}) if node == "aidash://target/node" && *observed == after_effect
+		),
+		"{result:?}"
+	);
+}
+
+#[rstest]
 #[case::not_found(Error::NotFound("the target Node did not find it".into()))]
 #[case::denied(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))]
 #[case::unauthorized(Error::Unauthorized)]
@@ -793,7 +858,44 @@ async fn a_denial_after_admission_names_the_targets_reason_to_the_tool() {
 	})
 	.await;
 	assert!(
-		matches!(&result, Err(error) if matches!(refusal(error), TaskRefusal::DelegationUnrecorded { words, .. } if words.contains("no Catalog Approval"))),
+		matches!(
+			&result,
+			Err(error)
+				if matches!(
+					refusal(error),
+					TaskRefusal::DelegationUnrecorded { words, .. }
+						if words.contains("did not activate it")
+							&& words.contains("no Catalog Approval")
+				)
+		),
+		"{result:?}"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn activation_reply_loss_never_claims_the_target_did_not_activate() {
+	let repository = Repository::default();
+	repository.state.lock().unwrap().rpc_error = Some((
+		ACTIVATE,
+		Error::upstream(
+			crate::upstream::Service::Federation,
+			"call receiver",
+			"remote execution authority unavailable",
+		),
+	));
+	let result = activate_as(&repository, task().id, Uuid::from_u128(4), true).await;
+	assert!(
+		matches!(
+			&result,
+			Err(error)
+				if matches!(
+					refusal(error),
+					TaskRefusal::DelegationUnrecorded { words, .. }
+						if words == "the target Node admitted the task, and this Node could not confirm whether it activated it"
+							&& !words.contains("did not activate it")
+				)
+		),
 		"{result:?}"
 	);
 }

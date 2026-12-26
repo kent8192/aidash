@@ -381,12 +381,12 @@ async fn record(
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.to_owned();
-		crate::database::lock_order::queries::query_optional_model::<DutyRecord>(
+		// A Conductor's wait on a Duty holds its Tasks already.
+		crate::database::lock_order::late::query_optional_model::<DutyRecord>(
 			tx,
 			crate::database::lock_order::LockResource::Duties,
 			vec![crate::database::lock_order::LockKey::Uuid(id)],
 			crate::database::lock_order::LockMode::Update,
-			None,
 			query,
 		)
 		.await
