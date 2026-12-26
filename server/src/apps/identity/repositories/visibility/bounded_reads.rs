@@ -5,7 +5,7 @@ use aidash_application::{
 	authorization::bounded_reads::{HumanState, PAGE_SIZE},
 	ports::authorization::bounded_reads::Scope,
 };
-use aidash_domain::{HumanRequest, RawRun, RunInspection, policy::Resource};
+use aidash_domain::{HumanRequest, RunInspection, RunMetadata, policy::Resource};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reinhardt::query::{
@@ -117,9 +117,10 @@ impl Scope for Reads<'_> {
 		thread: Uuid,
 		live: bool,
 		cursor: Option<Uuid>,
-	) -> Result<Vec<RawRun>> {
+	) -> Result<Vec<RunMetadata>> {
+		// orm-query-exception: keyset page projected into RunMetadata on the authorization transaction.
 		let mut q = Query::select();
-		q.column(Asterisk)
+		q.columns(crate::database::RUN_METADATA_COLUMNS.iter().copied())
 			.from(Alias::new("task_executions"))
 			.and_where(
 				Expr::col(Alias::new("tenant"))
@@ -196,7 +197,7 @@ impl Scope for Reads<'_> {
 			Err(error) => Err(error),
 		}
 	}
-	async fn runs(&mut self, task: Uuid, cursor: Option<Uuid>) -> Result<Vec<RawRun>> {
+	async fn runs(&mut self, task: Uuid, cursor: Option<Uuid>) -> Result<Vec<RunMetadata>> {
 		let threads = [self.task_thread.ok_or_else(|| {
 			Error::Internal("runs were listed before their task was read".into())
 		})?];
@@ -208,9 +209,10 @@ impl Scope for Reads<'_> {
 			)),
 			None => None,
 		};
+		// orm-query-exception: keyset page projected into RunMetadata on the authorization transaction.
 		let mut query = Query::select();
 		query
-			.column(Asterisk)
+			.columns(crate::database::RUN_METADATA_COLUMNS.iter().copied())
 			.from(Alias::new("task_executions"))
 			.and_where(
 				Expr::col(Alias::new("tenant"))
