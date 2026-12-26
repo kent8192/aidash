@@ -194,7 +194,7 @@ impl BindingSnapshot {
 					.members
 					.into_iter()
 					.filter(|r| binding.members.is_empty() || binding.members.contains(&r.id))
-					.map(|r| super::current_skill_tool(&self.agent.registry_deployment, r))
+					.map(|r| super::current_exposure_tool(&self.agent.registry_deployment, r))
 				{
 					let kind = match definitions.get(&member).map(|d| d.definition.kind.as_str()) {
 						Some("tool") => BindingKind::Tool,
@@ -228,7 +228,7 @@ impl BindingSnapshot {
 			}
 			if binding.kind == BindingKind::Tool {
 				let descriptor: ToolDescriptor = serde_json::from_value(entry.config.clone())?;
-				config.exposure_policy().admit_tool(&descriptor)?;
+				config.exposure_policy()?.admit_tool(&descriptor)?;
 				let contract = descriptor.declared_contract(binding.target.clone())?;
 				if !crate::tool::conductor::permits_tool(
 					&self.agent.id,
@@ -339,17 +339,7 @@ impl BindingSnapshot {
 			}
 		}
 		if source_skill_support {
-			let policy = config.exposure_policy();
-			let support: Vec<&str> = if policy.is_deferred() {
-				EXPOSURE_TOOLS
-					.iter()
-					.copied()
-					.chain([SKILL_ASSET_READ])
-					.collect()
-			} else {
-				SKILL_TOOLS.to_vec()
-			};
-			for operation in support {
+			for operation in EXPOSURE_TOOLS.iter().copied().chain([SKILL_ASSET_READ]) {
 				let binding = expected
 					.get_mut(&QualifiedRef::builtin(
 						&self.agent.registry_deployment,

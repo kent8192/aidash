@@ -24,7 +24,7 @@ use aidash_domain::provider::{
 };
 use aidash_domain::registry::bindings::{
 	BindingOrigin, DEFAULT_TOOLS, EXPOSURE_TOOLS, Narrowing, QualifiedRef, REQUIRED_TOOLS,
-	ResolvedBinding, ResolvedDefinition, SKILL_ASSET_READ, SKILL_TOOLS,
+	ResolvedBinding, ResolvedDefinition, SKILL_ASSET_READ,
 };
 use aidash_domain::registry::{EntityRef, Entry, rules};
 use aidash_domain::run_input::RunInput;
@@ -1608,7 +1608,7 @@ impl ExecutionEnvironment for Backend {
 			deferred_exposure(run)?.is_some(),
 			!self.0.skills.is_empty(),
 			self.home(run).has_local_authority()
-				&& (self.0.skill_tool || self.0.tools.contains(&"skill_list")),
+				&& (self.0.skill_tool || self.0.tools.contains(&"skill_asset_read")),
 		);
 		plan.extend(self.0.extra_context_sources.iter().map(|(phase, key, _)| {
 			PlannedContextSource {
@@ -3640,7 +3640,7 @@ impl aidash_application::ports::bindings::BindingResolver for Backend {
 			tools.insert(alias.clone(), tool.clone());
 		}
 		if self.0.skill_tool {
-			tools.insert("skill_list".into(), Arc::new(SkillList));
+			tools.insert("skill_asset_read".into(), Arc::new(SkillAssetReader));
 		}
 		Ok(tools)
 	}
@@ -3699,9 +3699,9 @@ impl ExecutionTool for Advertised {
 		unexpected("ExecutionTool.invoke")
 	}
 }
-struct SkillList;
+struct SkillAssetReader;
 #[async_trait]
-impl ExecutionTool for SkillList {
+impl ExecutionTool for SkillAssetReader {
 	fn agent_result(
 		&self,
 		receipt: Value,
@@ -3711,7 +3711,7 @@ impl ExecutionTool for SkillList {
 	}
 	fn specification(&self) -> aidash_domain::provider::ToolSpec {
 		aidash_domain::provider::ToolSpec {
-			name: "skill_list".into(),
+			name: "skill_asset_read".into(),
 			description: "List pinned Skills".into(),
 			parameters: json!({"type":"object","properties":{}}),
 		}
@@ -3719,11 +3719,11 @@ impl ExecutionTool for SkillList {
 	fn contract(&self) -> aidash_domain::tool::ToolContract {
 		aidash_domain::tool::ToolContract::registry(
 			EntityRef {
-				id: "skill_list".into(),
+				id: "skill_asset_read".into(),
 				version: "1.0.0".into(),
 			},
 			&aidash_domain::tool::ToolConfig::Native {
-				operation: "skill_list".into(),
+				operation: "skill_asset_read".into(),
 				allowed_hosts: vec![],
 			},
 		)
@@ -3738,7 +3738,7 @@ impl ExecutionTool for SkillList {
 		_: Value,
 		_: &str,
 	) -> Result<Value> {
-		unexpected("skill_list.invoke")
+		unexpected("skill_asset_read.invoke")
 	}
 }
 struct RecordReader;
@@ -5842,13 +5842,17 @@ fn registry_skill(fixture: &mut Fixture) {
 }
 fn direct_skill(fixture: &mut Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
-	state.tools = REQUIRED_TOOLS.iter().chain(SKILL_TOOLS).copied().collect();
+	state.tools = REQUIRED_TOOLS
+		.iter()
+		.chain([&SKILL_ASSET_READ])
+		.copied()
+		.collect();
 	state.local_authority = true;
 	// The shape of `capabilities::skills::context`: metadata per pinned Skill,
 	// followed by SKILL.md for each loaded one.
 	state.skill_context = Some(
 		concat!(
-			"\nPinned Skills (select by UUID and origin; use skill_load):\n",
+			"\nResident Skills:\n",
 			r#"{"skill_id":"00000000-0000-0000-0000-000000000031","name":"release-notes","description":"Draft release notes from merged changes.","origin":"area:00000000-0000-0000-0000-000000000030:.agents/skills/release-notes"}"#,
 			"\n---\nname: release-notes\ndescription: Draft release notes from merged changes.\n---\n# Release notes\nGroup changes by user impact.\n\n",
 			r#"{"skill_id":"00000000-0000-0000-0000-000000000032","name":"triage","description":"Classify incoming issues.","origin":"area:00000000-0000-0000-0000-000000000030:.agents/skills/triage"}"#,
@@ -5914,9 +5918,7 @@ fn run_message_catch_up(fixture: &mut Fixture) {
 		"thread_read",
 		"human_request",
 		"task_outcome",
-		"skill_list",
-		"skill_load",
-		"skill_read"
+		"skill_asset_read",
 	]
 )]
 #[case::run_message_catch_up(
@@ -6845,13 +6847,12 @@ fn alias_of(catalog: &[exposure::Capability], identity: &exposure::CapabilityIde
 }
 /// The `capability_load` result for `alias` against the Run's current state.
 fn load_output(catalog: &[exposure::Capability], run: &Run, alias: &str) -> Value {
-	let digest = &catalog.iter().find(|c| c.alias == alias).unwrap().digest;
 	exposure::load(
 		&budgets(run),
 		catalog,
 		&run.context.exposure,
 		alias,
-		digest,
+		None,
 		run.step,
 	)
 	.unwrap()
@@ -8179,11 +8180,7 @@ async fn a_load_exposes_its_capability_only_from_the_next_request(mut fixture: F
 	respond(
 		&mut fixture.run,
 		vec![
-			call(
-				"call-0",
-				"capability_load",
-				json!({"alias":"tool_05","digest":"sha256:fixture"}),
-			),
+			call("call-0", "capability_load", json!({"alias":"tool_05"})),
 			call("call-1", "tool_05", json!({})),
 		],
 	);
@@ -8248,13 +8245,7 @@ async fn an_in_history_load_leaves_the_request_head_and_appends_an_entry(mut fix
 		&mut fixture.run,
 		[("call-0", "tool_05"), ("call-1", skill.as_str())]
 			.iter()
-			.map(|(id, alias)| {
-				call(
-					id,
-					"capability_load",
-					json!({"alias": alias, "digest": "sha256:fixture"}),
-				)
-			})
+			.map(|(id, alias)| call(id, "capability_load", json!({"alias": alias})))
 			.collect(),
 	);
 	// Act: both loads, the step transition, then the next inference.
@@ -8336,7 +8327,7 @@ async fn loads_change_the_next_request_and_skill_bodies_stay_resident_once(mut f
 				call(
 					&format!("call-{index}"),
 					"capability_load",
-					json!({"alias": alias, "digest": "sha256:fixture"}),
+					json!({"alias": alias}),
 				)
 			})
 			.collect(),
@@ -8412,7 +8403,7 @@ async fn replayed_load_and_resumed_run_keep_the_same_exposure(mut fixture: Fixtu
 		vec![call(
 			"call-0",
 			"capability_load",
-			json!({"alias":"tool_05","digest":"sha256:fixture"}),
+			json!({"alias":"tool_05"}),
 		)],
 	);
 	fixture.backend.0.invocations.lock().unwrap().insert(
@@ -8426,6 +8417,7 @@ async fn replayed_load_and_resumed_run_keep_the_same_exposure(mut fixture: Fixtu
 	let (event, saved) = last_write(&fixture);
 	assert_eq!(event, "execution.tool_recorded");
 	assert_eq!(saved.context.exposure, staged);
+	assert!(saved.context.events().any(|event| matches!(event, ContextEvent::Tool { call, result, .. } if call.id == "call-0" && !result.to_string().contains("exposure_update") && !result.to_string().contains(&expected.loaded[0].digest))));
 	// Act: resume from the persisted Run, then infer.
 	fixture.run = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
 	advance_sources(&mut fixture).await.unwrap();
@@ -8621,8 +8613,7 @@ impl ExecutionTool for RefusedEarlyRead {
 #[rstest]
 #[case::thread_read("thread_read", json!({"kind":"message","id":Uuid::new_v4()}))]
 #[case::thread_observe("thread_observe", json!({}))]
-#[case::skill_read("skill_read", json!({"skill":{"id":"testing","version":"1.0.0"},"path":"guide.md"}))]
-#[case::skill_asset_read("skill_asset_read", json!({"alias":"testing","digest":"sha256:fixture","path":"guide.md"}))]
+#[case::skill_asset_read("skill_asset_read", json!({"alias":"testing","path":"guide.md"}))]
 #[case::journal_read("journal_read", json!({"from_seq":1,"through_seq":2}))]
 #[case::journal_search("journal_search", json!({"query":"Correction"}))]
 #[case::capability_search("capability_search", json!({"query":"search"}))]
@@ -8882,7 +8873,7 @@ async fn fitted_thread_read_routes_subnode_and_preserves_unrelated_refusal_witho
 #[rstest]
 #[tokio::test]
 async fn an_early_read_with_a_refusal_note_names_the_stopped_call(mut fixture: Fixture) {
-	let name = "skill_read";
+	let name = "skill_asset_read";
 	Arc::get_mut(&mut fixture.backend.0)
 		.unwrap()
 		.tools_by_alias
@@ -8897,7 +8888,7 @@ async fn an_early_read_with_a_refusal_note_names_the_stopped_call(mut fixture: F
 	let stopped = call(
 		"refused-read",
 		name,
-		json!({"skill":{"id":"testing","version":"1.0.0"},"path":"guide.md"}),
+		json!({"alias":"testing","path":"guide.md"}),
 	);
 	respond(&mut fixture.run, vec![stopped.clone()]);
 	fixture.run.state.tool_mut().unwrap().request_window = 120_000;
@@ -9039,7 +9030,7 @@ async fn skill_asset_reads_fit_the_remaining_request_budget(mut fixture: Fixture
 	);
 	let content = "z".repeat(40_000);
 	*asset.outputs.lock().unwrap() = [json!({
-		"alias": "guide", "path": "guide.md", "digest": "sha256:guide", "offset": 0,
+		"alias": "guide", "path": "guide.md", "offset": 0,
 		"content": content, "next_offset": null, "truncated": false,
 	})]
 	.into();
@@ -9052,7 +9043,7 @@ async fn skill_asset_reads_fit_the_remaining_request_budget(mut fixture: Fixture
 		vec![call(
 			"call-0",
 			SKILL_ASSET_READ,
-			json!({"alias": "guide", "digest": "sha256:guide", "path": "guide.md"}),
+			json!({"alias": "guide", "path": "guide.md"}),
 		)],
 	);
 	let window = 4_000;
@@ -9089,7 +9080,7 @@ async fn a_read_cut_to_fit_is_the_largest_one_that_fits_as_recorded(mut fixture:
 	);
 	let content = "z".repeat(40_000);
 	*asset.outputs.lock().unwrap() = [json!({
-		"alias": "guide", "path": "guide.md", "digest": "sha256:guide", "offset": 0,
+		"alias": "guide", "path": "guide.md", "offset": 0,
 		"content": content, "next_offset": null, "truncated": false,
 	})]
 	.into();
@@ -9102,7 +9093,7 @@ async fn a_read_cut_to_fit_is_the_largest_one_that_fits_as_recorded(mut fixture:
 		vec![call(
 			"call-0",
 			SKILL_ASSET_READ,
-			json!({"alias": "guide", "digest": "sha256:guide", "path": "guide.md"}),
+			json!({"alias": "guide", "path": "guide.md"}),
 		)],
 	);
 	let window = 4_000;
@@ -9360,15 +9351,15 @@ async fn changed_skill_record_revision_reloads_only_the_skill_context(mut canoni
 			.instructions
 			.contains("Pinned Skills: changed")
 	);
-	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 1);
+	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 0);
 
-	// A second load of the same Skill bumps the revision without
+	// Refreshing source metadata can bump the revision without
 	// changing the prompt. The prefix must remain fully protected.
 	*canonical.backend.0.skill_revision.lock().unwrap() = Some(3);
 	canonical.run.step += 1;
 	assert!(advance_sources(&mut canonical).await.is_err());
 	assert_eq!(count(&canonical, "provider.infer"), 3);
-	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 1);
+	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 0);
 }
 
 /// Fixed content that leaves less headroom than the Run-stable quota must
@@ -10967,6 +10958,9 @@ fn pinned_goal_propose(run: &mut Run, schema_kind: &str, schema: Value) -> Arc<S
 		Some("goal_propose"),
 		BindingOrigin::Explicit,
 	);
+	snapshot
+		.agent
+		.push(json!({"kind":"tool","target":identity,"exposure":"eager"}));
 	snapshot.bindings[0].definition.schema = schema.clone();
 	let mut snapshot = snapshot.snapshot();
 	snapshot.agent.id = ID.into();
@@ -10975,12 +10969,6 @@ fn pinned_goal_propose(run: &mut Run, schema_kind: &str, schema: Value) -> Arc<S
 	definition.identity = snapshot.agent.clone();
 	definition.definition.id = ID.into();
 	definition.definition.version = agent.into();
-	definition
-		.definition
-		.config
-		.as_object_mut()
-		.unwrap()
-		.remove("exposure");
 	run.context.binding_snapshot = Some(Box::new(snapshot));
 	Scripted::bound(
 		&descriptor,

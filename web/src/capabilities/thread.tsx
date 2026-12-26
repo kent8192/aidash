@@ -30,7 +30,7 @@ import {
   useThreadApprovalList,
 } from "./approvals";
 import { usePendingApprovalInbox } from "./inbox";
-import { SkillFiles } from "./skills";
+
 import { DisplayFile, panelClass } from "./display";
 import { LivePreviewPanel } from "./live-preview";
 import { registryDeployment } from "../node-selection";
@@ -322,7 +322,7 @@ function ScratchOperations({
           {ja ? "パッチを適用" : "Apply patch"}
         </Button>
       </details>
-      <SkillFiles run={run} />
+
       <CapabilityApprovals area={area.id} inlineIds={inlineIds} />
       {error && <Alert>{error}</Alert>}
     </>

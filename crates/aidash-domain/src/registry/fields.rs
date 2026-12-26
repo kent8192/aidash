@@ -9,6 +9,7 @@
 use super::bindings::AgentBindings;
 use crate::{
 	context::source::{QueryPolicy, RefreshPolicy, SourceDeclaration},
+	exposure::ExposurePolicy,
 	harness_contract::HarnessContract,
 	model::ModelConfig,
 	projection::ProjectionFamily,
@@ -64,7 +65,7 @@ pub const AGENT_REGISTRATION: &[(&str, OnRegister)] = classify!(AgentBindings {
 	instructions: OnRegister::Authored,
 	bindings: OnRegister::Authored,
 	remove_default: OnRegister::Authored,
-	exposure: OnRegister::Unpinned,
+	exposure: OnRegister::Pinned(|| json!(ExposurePolicy::latest())),
 	projection_version: OnRegister::Pinned(|| json!(ProjectionFamily::latest())),
 	harness_contract: OnRegister::Pinned(|| json!(HarnessContract::latest())),
 	prompt_cache: OnRegister::Derived,

@@ -105,8 +105,7 @@ fn a_plugin_tool_is_found_and_loaded_like_a_registry_tool() {
 
 	let before = select(&budget, &catalog, &state).unwrap();
 	let found = search(&catalog, &state, "search", None).unwrap();
-	let digest = capability(&catalog, alias).digest.clone();
-	let output = load(&budget, &catalog, &state, alias, &digest, 1).unwrap();
+	let output = load(&budget, &catalog, &state, alias, None, 1).unwrap();
 	let after = select(&budget, &catalog, &applied(&state, &output)).unwrap();
 
 	assert!(!before.tools.contains(alias));
@@ -137,7 +136,7 @@ fn a_changed_digest_is_refused_when_loading_a_plugin_tool() {
 			&catalog,
 			&ExposureState::default(),
 			"acme-tools__docs__search",
-			&schema_digest(&json!({})),
+			Some(&schema_digest(&json!({}))),
 			1,
 		),
 		Err(Error::ToolRefused(
@@ -174,7 +173,7 @@ fn an_eager_plugin_tool_is_selected_like_an_eager_binding() {
 			.contains(alias)
 	);
 	let digest = capability(&catalog, alias).digest.clone();
-	let reloaded = load(&budget, &catalog, &state, alias, &digest, 2).unwrap();
+	let reloaded = load(&budget, &catalog, &state, alias, Some(&digest), 2).unwrap();
 	let state = applied(&state, &reloaded);
 	assert!(
 		select(&budget, &catalog, &state)

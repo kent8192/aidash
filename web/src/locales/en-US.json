@@ -982,7 +982,7 @@
   "toolRemoteAgentVersion": "Remote agent version",
   "agentSkillsHelp": "Skills provide the working methods. Select the versions you want to use.",
   "agentNoSkills": "No Skills yet. Register a Skill using SKILL.md from the entity kind selector.",
-  "agentNeedsSkill": "Select at least one Skill or enter additional instructions.",
+  "agentNeedsSkill": "Select at least one eager Skill or enter additional instructions.",
   "additionalInstructions": "Additional instructions (optional)",
   "additionalInstructionsHelp": "Your preferences, output format, and constraints",
   "agentDocuments": "Personal reference documents",

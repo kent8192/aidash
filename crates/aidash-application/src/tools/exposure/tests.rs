@@ -309,9 +309,9 @@ fn fixture() -> Fixture {
 				origin: SkillOriginKind::Root,
 				body_bytes: 12,
 				files: vec![
-					json!({"path":"SKILL.md","digest":"sha256:skill","size":12}),
-					json!({"path":"guide.md","digest":"sha256:guide","size":5}),
-					json!({"path":"blob.bin","digest":"sha256:blob","size":4}),
+					json!({"path":"SKILL.md","size":12}),
+					json!({"path":"guide.md","size":5}),
+					json!({"path":"blob.bin","size":4}),
 				],
 			}],
 			files: BTreeMap::from([
@@ -368,11 +368,14 @@ async fn search_and_describe_cover_tools_and_skills_of_the_snapshot(fixture: Fix
 		json!(fixture.operations.specifications["beta_report"])
 	);
 	let skill = fixture.capability("skill_guide").await;
+	assert!(skill.get("digest").is_none());
 	let described = fixture
 		.call("capability_describe", json!({"alias":skill["alias"]}))
 		.await
 		.unwrap();
+	assert!(described.get("digest").is_none());
 	assert_eq!(described["detail"]["files"][0]["path"], "notes.md");
+	assert!(described["detail"]["files"][0].get("digest").is_none());
 	assert!(matches!(
 		fixture.call("capability_describe", json!({"alias":"missing"})).await,
 		Err(error) if refused(&error, KnowledgeRefusal::CapabilityUnknown)
@@ -407,7 +410,6 @@ async fn subnode_intrinsics_are_present_and_mandatory_in_tool_catalog(mut fixtur
 #[rstest]
 #[tokio::test]
 async fn load_and_unload_return_updates_without_mutating_the_run(mut fixture: Fixture) {
-	let beta = fixture.capability("beta_report").await;
 	assert!(matches!(
 		fixture
 			.call("capability_load", json!({"alias":"beta_report","digest":"stale"}))
@@ -415,23 +417,19 @@ async fn load_and_unload_return_updates_without_mutating_the_run(mut fixture: Fi
 		Err(error) if refused(&error, KnowledgeRefusal::CapabilityChanged)
 	));
 	let loaded = fixture
-		.call(
-			"capability_load",
-			json!({"alias":"beta_report","digest":beta["digest"]}),
-		)
+		.call("capability_load", json!({"alias":"beta_report"}))
 		.await
 		.unwrap();
+	assert!(loaded.get("digest").is_none());
 	assert_eq!(loaded["status"], "loaded");
 	assert_eq!(loaded["exposure_update"]["load"]["step"], 3);
 	assert!(fixture.run.context.exposure.is_empty());
 	fixture.apply(&loaded);
 	let again = fixture
-		.call(
-			"capability_load",
-			json!({"alias":"beta_report","digest":beta["digest"]}),
-		)
+		.call("capability_load", json!({"alias":"beta_report"}))
 		.await
 		.unwrap();
+	assert!(again.get("digest").is_none());
 	assert_eq!(again["status"], "already_loaded");
 	assert!(again.get("exposure_update").is_none());
 	assert_eq!(fixture.capability("beta_report").await["loaded"], true);
@@ -459,12 +457,13 @@ async fn load_and_unload_return_updates_without_mutating_the_run(mut fixture: Fi
 #[rstest]
 #[tokio::test]
 async fn a_legacy_run_has_no_discoverable_catalog(mut fixture: Fixture) {
-	let legacy =
+	let mut legacy =
 		crate::test_support::resolve(NODE, &crate::test_support::agent("agent"), false, vec![]);
+	crate::test_support::omit_exposure(&mut legacy);
 	fixture.run = run(legacy);
 	assert!(matches!(
 		fixture.call("capability_search", json!({})).await,
-		Err(Error::Invalid(message)) if message.contains("deferred@1")
+		Err(Error::ExposureRetired(_))
 	));
 }
 
@@ -473,13 +472,14 @@ async fn a_legacy_run_has_no_discoverable_catalog(mut fixture: Fixture) {
 async fn registry_skill_assets_continue_within_the_read_budget(fixture: Fixture) {
 	let skill = fixture.capability("skill_guide").await;
 	let read = |offset: Option<usize>| {
-		let mut input = json!({"alias":skill["alias"],"digest":skill["digest"],"path":"notes.md"});
+		let mut input = json!({"alias":skill["alias"],"path":"notes.md"});
 		if let Some(offset) = offset {
 			input["offset"] = json!(offset);
 		}
 		input
 	};
 	let first = fixture.call("skill_asset_read", read(None)).await.unwrap();
+	assert!(first.get("digest").is_none());
 	assert_eq!(first["content"], "界a");
 	assert_eq!(first["next_offset"], 2);
 	assert_eq!(first["truncated"], true);
@@ -493,18 +493,19 @@ async fn registry_skill_assets_continue_within_the_read_budget(fixture: Fixture)
 	let binary = fixture
 		.call(
 			"skill_asset_read",
-			json!({"alias":skill["alias"],"digest":skill["digest"],"path":"image.bin"}),
+			json!({"alias":skill["alias"],"path":"image.bin"}),
 		)
 		.await
 		.unwrap();
 	assert_eq!(binary["encoding"], "binary");
 	assert_eq!(binary["metadata"]["size"], BINARY.len());
 	assert!(binary.get("content").is_none());
+	assert!(binary["metadata"].get("digest").is_none());
 	// A declared base64 asset stays binary even when it decodes to UTF-8.
 	let declared = fixture
 		.call(
 			"skill_asset_read",
-			json!({"alias":skill["alias"],"digest":skill["digest"],"path":"data.txt"}),
+			json!({"alias":skill["alias"],"path":"data.txt"}),
 		)
 		.await
 		.unwrap();
@@ -523,7 +524,7 @@ async fn registry_skill_assets_continue_within_the_read_budget(fixture: Fixture)
 		fixture
 			.call(
 				"skill_asset_read",
-				json!({"alias":"beta_report","digest":"x","path":"notes.md"}),
+				json!({"alias":"beta_report","path":"notes.md"}),
 			)
 			.await,
 		Err(error) if refused(&error, KnowledgeRefusal::CapabilityUnknown)
@@ -532,7 +533,7 @@ async fn registry_skill_assets_continue_within_the_read_budget(fixture: Fixture)
 		fixture
 			.call(
 				"skill_asset_read",
-				json!({"alias":skill["alias"],"digest":skill["digest"],"path":"missing.md"}),
+				json!({"alias":skill["alias"],"path":"missing.md"}),
 			)
 			.await,
 		Err(error) if refused(&error, KnowledgeRefusal::SkillFileUnavailable)
@@ -551,14 +552,14 @@ fn refused(error: &Error, refusal: KnowledgeRefusal) -> bool {
 #[tokio::test]
 async fn direct_skill_assets_read_through_the_pinned_record(mut fixture: Fixture) {
 	let skill = fixture.capability("skill_field_notes").await;
-	assert_eq!(skill["digest"], "direct-digest");
-	let read = |path: &str, offset: usize| json!({"alias":skill["alias"],"digest":skill["digest"],"path":path,"offset":offset,"max_chars":3});
+	assert!(skill.get("digest").is_none());
+	let read = |path: &str, offset: usize| json!({"alias":skill["alias"],"path":path,"offset":offset,"max_chars":3});
 	let first = fixture
 		.call("skill_asset_read", read("guide.md", 0))
 		.await
 		.unwrap();
 	assert_eq!(first["content"], "hel");
-	assert_eq!(first["digest"], "sha256:guide");
+	assert!(first.get("digest").is_none());
 	assert_eq!(first["next_offset"], 3);
 	let second = fixture
 		.call("skill_asset_read", read("guide.md", 3))
@@ -571,7 +572,7 @@ async fn direct_skill_assets_read_through_the_pinned_record(mut fixture: Fixture
 		.await
 		.unwrap();
 	assert_eq!(binary["encoding"], "binary");
-	assert_eq!(binary["metadata"]["digest"], "sha256:blob");
+	assert!(binary["metadata"].get("digest").is_none());
 	assert!(matches!(
 		fixture
 			.call("skill_asset_read", read("missing.md", 0))
@@ -593,10 +594,7 @@ async fn direct_skill_assets_read_through_the_pinned_record(mut fixture: Fixture
 	);
 	assert!(fixture.operations.reads.lock().unwrap().is_empty());
 	let loaded = fixture
-		.call(
-			"capability_load",
-			json!({"alias":skill["alias"],"digest":skill["digest"]}),
-		)
+		.call("capability_load", json!({"alias":skill["alias"]}))
 		.await
 		.unwrap();
 	fixture
@@ -709,10 +707,7 @@ async fn the_capability_tools_describe_and_load_a_tool_the_run_pinned_from_a_plu
 		Err(error) if refused(&error, KnowledgeRefusal::CapabilityChanged)
 	));
 	let loaded = fixture
-		.call(
-			"capability_load",
-			json!({"alias":"acme__docs__search","digest":found["digest"]}),
-		)
+		.call("capability_load", json!({"alias":"acme__docs__search"}))
 		.await
 		.unwrap();
 	assert_eq!(loaded["status"], "loaded");

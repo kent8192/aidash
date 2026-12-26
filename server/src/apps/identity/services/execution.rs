@@ -1833,7 +1833,7 @@ impl WorkerAuthority {
 					.as_deref()
 					.map(aidash_domain::exposure::ExposurePolicy::of_snapshot)
 					.transpose()?
-					.is_some_and(|policy| policy.is_deferred());
+					.is_some();
 				let begun = if read {
 					HomeOutbound::Settled(
 						aidash_application::capabilities::approvals::prepare_read(
@@ -2332,22 +2332,6 @@ impl WorkerAuthority {
 		key: &str,
 		shared_read: bool,
 	) -> Result<Value> {
-		if matches!(name, "skill_list" | "skill_load" | "skill_read") {
-			let outer = self.access.write().await;
-			let mut access = Access::under_lease(outer.active_ref()?).await?;
-			let result =
-				Self::release_skill_tool(store, &mut access, run, name, input.clone()).await;
-			match access.finish(result).await {
-				Ok(Some(mut result)) => {
-					result["status"] = json!("completed");
-					result["operation_id"] = json!(key);
-					return Ok(result);
-				}
-				Ok(None) => {}
-				Err(error) => return blocked(key, error),
-			}
-		}
-
 		if matches!(name, "live_preview_start" | "live_preview_stop") {
 			return self
 				.live_preview_tool(outside, store, run, name, input)
@@ -2440,28 +2424,6 @@ impl WorkerAuthority {
 			)),
 			Err(error) => blocked(key, error),
 		}
-	}
-
-	fn release_skill_tool<'a>(
-		store: &'a Store,
-		access: &'a mut Access,
-		run: &'a Run,
-		name: &'a str,
-		input: Value,
-	) -> futures_util::future::BoxFuture<'a, Result<Option<Value>>> {
-		Box::pin(async move {
-			if name == "skill_load" {
-				// The Run comes before its Subnode (ADR 0256).
-				crate::apps::execution::models::RunInput::hold_run(access.tx.native_mut(), run.id)
-					.await?;
-			}
-			crate::apps::execution::repositories::subnodes::require_writable(
-				access.tx.native_mut(),
-				run.thread_id,
-			)
-			.await?;
-			crate::capabilities::skills::release_tool(store, access, run, name, input).await
-		})
 	}
 
 	async fn admit_web_request(
@@ -5360,30 +5322,6 @@ impl WorkerAuthority {
 		result
 	}
 
-	pub(crate) async fn release_skill_loaded(
-		&self,
-		run: &Run,
-		binding: &aidash_domain::registry::bindings::ResolvedBinding,
-	) -> Result<bool> {
-		let outer = self.access.read().await;
-		let mut access = Access::under_lease(outer.active_ref()?).await?;
-		access.shared_area = true;
-		let result = crate::capabilities::skills::release_loaded(&mut access, run, binding).await;
-		access.finish(result).await
-	}
-
-	pub async fn skill_context(&self, store: &Store, run: &Run) -> Result<String> {
-		let mut slot = self.access.write().await;
-		crate::capabilities::skills::context(store, slot.active_mut()?, run).await
-	}
-	pub async fn skill_context_items(
-		&self,
-		store: &Store,
-		run: &Run,
-	) -> Result<Vec<aidash_application::capabilities::skills::ContextItem>> {
-		let mut slot = self.access.write().await;
-		crate::capabilities::skills::context_items(store, slot.active_mut()?, run).await
-	}
 	pub async fn direct_skills(
 		&self,
 		store: &Store,
@@ -6290,18 +6228,14 @@ impl Guard {
 		self.inference().await?;
 		let internal_agent = self.internal_agent()?;
 		if internal_agent.core_capabilities.skills {
-			let deferred = internal_agent.exposure_policy().is_deferred();
+			internal_agent.exposure_policy()?;
 			let binding = self
 				.run
 				.context
 				.binding_snapshot
 				.as_ref()
 				.ok_or_else(|| Error::Invalid("Run has no Binding snapshot".into()))?
-				.operation(if deferred {
-					aidash_domain::registry::bindings::SKILL_ASSET_READ
-				} else {
-					"skill_list"
-				})?;
+				.operation(aidash_domain::registry::bindings::SKILL_ASSET_READ)?;
 			let descriptor: aidash_domain::tool::providers::ToolDescriptor =
 				serde_json::from_value(binding.definition.config.clone())?;
 			let contract = descriptor.declared_contract(binding.identity.clone())?;
@@ -6313,11 +6247,7 @@ impl Guard {
 					})?,
 					// Under deferred@1 an alias naming no Registry Skill takes the
 					// direct-Skill authority path that pinned Skill context needs.
-					arguments: if deferred {
-						json!({"alias": ""})
-					} else {
-						json!({})
-					},
+					arguments: json!({"alias": ""}),
 				},
 				&contract,
 			)

@@ -11057,6 +11057,7 @@ async fn retiring_legacy_memory_keeps_dreaming_work_and_agent_choices(
 			("knowledge", "0091_drive_index_relations"),
 			("registry", "0136_retire_memory_tools"),
 			("registry", "0137_retire_memory_providers_and_normalization"),
+			("registry", "0138_deferred_exposure"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
@@ -11206,6 +11207,7 @@ async fn retired_memory_closeout_upgrades_already_migrated_database_and_repairs_
 			("knowledge", "0090_repair_retired_memory_provenance"),
 			("knowledge", "0091_drive_index_relations"),
 			("registry", "0137_retire_memory_providers_and_normalization"),
+			("registry", "0138_deferred_exposure"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
@@ -14664,6 +14666,7 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 			("registry", "0135_extraction_claims"),
 			("registry", "0136_retire_memory_tools"),
 			("registry", "0137_retire_memory_providers_and_normalization"),
+			("registry", "0138_deferred_exposure"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),

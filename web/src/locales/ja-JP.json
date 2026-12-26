@@ -982,7 +982,7 @@
   "toolRemoteAgentVersion": "リモートAgentのバージョン",
   "agentSkillsHelp": "作業の進め方はSkillsに任せます。使用するバージョンを選択してください。",
   "agentNoSkills": "Skillsが未登録です。エンティティの種類をskillに切り替え、SKILL.mdから登録してください。",
-  "agentNeedsSkill": "Skillを1つ以上選択するか、追加の指示を入力してください。",
+  "agentNeedsSkill": "最初から読み込むSkillを1つ以上選択するか、追加の指示を入力してください。",
   "additionalInstructions": "追加の指示（任意）",
   "additionalInstructionsHelp": "好み、出力形式、守ってほしい条件など",
   "agentDocuments": "自分用の参考資料",

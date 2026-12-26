@@ -2557,13 +2557,8 @@ impl ExecutionEnvironment for Environment<'_> {
 		source: &ContextSourceHandle,
 		run: &Run,
 	) -> Result<Option<i64>> {
-		if !matches!(
-			self.planned_context_slot(run, source)?,
-			sources::Slot::Skills
-		) {
-			return Ok(None);
-		}
-		super::skills::revision(&self.federation.store, run.id).await
+		self.planned_context_slot(run, source)?;
+		Ok(None)
 	}
 	async fn source_retrieval_key(
 		&self,
@@ -3014,30 +3009,6 @@ impl Environment<'_> {
 			.automatic_documents(&tenant, snapshot)
 			.await
 			.map_err(Into::into)
-	}
-	async fn skill_context(&self, run: &Run) -> Result<String> {
-		let settings =
-			AgentConfig::automatic_context(run.context.binding_snapshot.as_ref().ok_or_else(
-				|| aidash_application::Error::Invalid("Run has no Binding snapshot".into()),
-			)?)?;
-		// Support-tool availability does not opt in to mounted Skill Sources.
-		if !settings.core_capabilities.skills
-			|| settings.skill_attachments.is_empty() && settings.skill_roots.is_empty()
-		{
-			return Ok(String::new());
-		}
-		if let Some(authority) = self
-			.authority
-			.as_ref()
-			.map(|authority| authority.guard.authority())
-		{
-			authority
-				.skill_context(&self.federation.store, run)
-				.await
-				.map_err(Into::into)
-		} else {
-			Ok(String::new())
-		}
 	}
 	// Keep the native retrieval boundary's admission, query, and budget inputs explicit.
 	#[allow(clippy::too_many_arguments)]

@@ -79,6 +79,8 @@ pub enum Error {
 	ScratchSettings(Box<aidash_domain::scratch::ScratchSettingsRefusal>),
 	#[error("PROJECTION_RETIRED: {0}")]
 	ProjectionRetired(String),
+	#[error("EXPOSURE_RETIRED: {0}")]
+	ExposureRetired(String),
 	#[error("{0}")]
 	Conflict(String),
 	#[error(
@@ -348,6 +350,7 @@ impl Error {
 			}
 			Self::ScratchSettings(refusal) => (StatusCode::BAD_REQUEST, refusal.to_string()),
 			Self::ProjectionRetired(_) => (StatusCode::CONFLICT, self.to_string()),
+			Self::ExposureRetired(_) => (StatusCode::CONFLICT, self.to_string()),
 			Self::Conflict(s) => {
 				tracing::debug!(reason = s, "request conflicts with current state");
 				(StatusCode::CONFLICT, s.clone())
@@ -643,6 +646,7 @@ impl Error {
 				value
 			}
 			Self::ProjectionRetired(_) => json!({"error": message, "code": "projection_retired"}),
+			Self::ExposureRetired(_) => json!({"error": message, "code": "exposure_retired"}),
 			Self::StaleInference => json!({
 				"error": message,
 				"code": crate::database::visibility::VISIBILITY_CHANGED_CODE,
@@ -896,6 +900,7 @@ impl From<aidash_domain::capabilities::faults::PodFault> for Error {
 impl From<aidash_domain::Error> for Error {
 	fn from(error: aidash_domain::Error) -> Self {
 		match error {
+			aidash_domain::Error::ExposureRetired(reason) => Self::ExposureRetired(reason),
 			aidash_domain::Error::Invalid(message) => Self::Invalid(message),
 			aidash_domain::Error::ScratchSettings(refusal) => Self::ScratchSettings(refusal),
 			aidash_domain::Error::Conflict(message) => Self::Conflict(message),
@@ -1000,6 +1005,7 @@ impl From<aidash_application::Error> for Error {
 			}
 			ApplicationError::DeciderOutage => Self::DeciderOutage,
 			ApplicationError::ProjectionRetired(reason) => Self::ProjectionRetired(reason),
+			ApplicationError::ExposureRetired(reason) => Self::ExposureRetired(reason),
 			ApplicationError::SemanticUnavailable => Self::SemanticUnavailable,
 			ApplicationError::ProviderUnbound { provider } => Self::ProviderUnbound { provider },
 			ApplicationError::JournalExpired => Self::JournalExpired,
@@ -1266,6 +1272,7 @@ impl From<Error> for aidash_application::Error {
 				Self::ProviderInputTooLarge { status, reason }
 			}
 			Error::ProjectionRetired(reason) => Self::ProjectionRetired(reason),
+			Error::ExposureRetired(reason) => Self::ExposureRetired(reason),
 			Error::MediaRouteUnavailable { model, candidates } => {
 				Self::MediaRouteUnavailable { model, candidates }
 			}

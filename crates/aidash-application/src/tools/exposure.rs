@@ -27,11 +27,8 @@ pub fn catalog(
 		.as_ref()
 		.ok_or_else(|| Error::Invalid("Run has no admitted Binding snapshot".into()))?;
 	let budgets = *AgentConfig::from_snapshot(snapshot)?
-		.exposure_policy()
-		.budgets()
-		.ok_or_else(|| {
-			Error::Invalid("capability exposure requires the deferred@1 Exposure policy".into())
-		})?;
+		.exposure_policy()?
+		.budgets();
 	Ok((
 		budgets,
 		exposure::catalog(
@@ -83,7 +80,7 @@ pub(super) async fn invoke(name: &str, ctx: &ToolContext<'_>, input: Value) -> R
 			&catalog,
 			state,
 			required(&input, "alias")?,
-			required(&input, "digest")?,
+			optional_digest(&input)?,
 			ctx.run.step,
 		)?,
 		"capability_unload" => exposure::unload(&catalog, state, required(&input, "alias")?)?,
@@ -91,17 +88,27 @@ pub(super) async fn invoke(name: &str, ctx: &ToolContext<'_>, input: Value) -> R
 	})
 }
 
+fn optional_digest(input: &Value) -> Result<Option<&str>> {
+	match input.get("digest") {
+		None | Some(Value::Null) => Ok(None),
+		Some(value) => value
+			.as_str()
+			.map(Some)
+			.ok_or_else(|| Error::Invalid("digest must be a string".into())),
+	}
+}
+
 /// Read one packaged file of a Registry or direct Skill, keyed by its
-/// capability alias and digest. Binary files return metadata only.
+/// capability alias (with optional digest check). Binary files return metadata only.
 async fn asset(ctx: &ToolContext<'_>, catalog: &[Capability], input: &Value) -> Result<Value> {
 	let alias = required(input, "alias")?;
-	let digest = required(input, "digest")?;
+	let digest = optional_digest(input)?;
 	let path = required(input, "path")?;
 	let capability = catalog
 		.iter()
 		.find(|capability| capability.alias == alias && capability.kind == CapabilityKind::Skill)
 		.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::CapabilityUnknown.boxed()))?;
-	if capability.digest != digest {
+	if digest.is_some_and(|digest| capability.digest != digest) {
 		return Err(Error::ToolRefused(
 			KnowledgeRefusal::CapabilityChanged.boxed(),
 		));
@@ -151,7 +158,7 @@ async fn asset(ctx: &ToolContext<'_>, catalog: &[Capability], input: &Value) -> 
 		}
 		CapabilityIdentity::DirectSkill { skill_id, .. } => {
 			ctx.operations
-				.direct_skill_file(*skill_id, digest, path)
+				.direct_skill_file(*skill_id, &capability.digest, path)
 				.await?
 		}
 		CapabilityIdentity::AgentPluginTool { .. } => {
@@ -182,7 +189,6 @@ async fn asset(ctx: &ToolContext<'_>, catalog: &[Capability], input: &Value) -> 
 	Ok(json!({
 		"alias": alias,
 		"path": path,
-		"digest": metadata["digest"],
 		"offset": offset,
 		"content": content,
 		"next_offset": next,

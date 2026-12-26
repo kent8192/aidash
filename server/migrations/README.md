@@ -1,5 +1,10 @@
 # Aidash native migration history
 
+Registry migration `0138_deferred_exposure` follows `0137_retire_memory_providers_and_normalization`.
+It removes retired Skill defaults from saved definitions, requests and drafts,
+and replaces PostgreSQL validators to require deferred exposure and an
+instructional bootstrap (ADR 0268). Rolling back restores validation only.
+
 For #1981 (ADR 0241, ADR 0242), `knowledge/0088_retire_legacy_hindsight` (after
 `knowledge/0087_memory_reconciliation_state` and
 `execution/0335_journal_maintenance`) drops the tables of the retired Hindsight

@@ -2,7 +2,7 @@
 use super::{EntityRef, Entry, Projection};
 use crate::{
 	Error, Result,
-	exposure::{BindingExposure, ExposurePolicy},
+	exposure::{BindingExposure, ExposurePin, ExposurePolicy},
 	nodes::DeploymentId,
 };
 use schemars::JsonSchema;
@@ -32,9 +32,6 @@ pub const DEFAULT_TOOLS: &[&str] = &[
 	"thread_observe",
 	"thread_search",
 	"task_wait",
-	"skill_list",
-	"skill_load",
-	"skill_read",
 	"file_search",
 	"drive_search",
 	"drive_copy",
@@ -49,6 +46,7 @@ pub const DEFAULT_TOOLS: &[&str] = &[
 	"duty_list",
 	"duty_update",
 	"duty_delete",
+	"skill_asset_read",
 ];
 /// The core capability `schedules` (#557): on by default, so its tools are
 /// default tools an Agent definition removes with `remove_default`.
@@ -223,7 +221,8 @@ pub struct AgentBindings {
 	#[serde(default)]
 	pub remove_default: Vec<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub exposure: Option<ExposurePolicy>,
+	#[schemars(with = "Option<ExposurePolicy>")]
+	pub exposure: Option<ExposurePin>,
 	/// Projection family for this Agent version's Runs (ADR 0015).
 	/// Omitted means Native and is not serialized, so existing definitions,
 	/// their digests and Binding snapshots stay byte-identical.
@@ -297,7 +296,7 @@ impl AgentBindings {
 	/// old Hindsight defaults to forbid Personal access, and gets scoped reads.
 	pub fn internal_memory_defaults(&self, agent: &QualifiedRef) -> Vec<NormalizedBinding> {
 		use crate::tool::preinstalled::MemoryGroup;
-		if !self.exposure_policy().is_deferred() {
+		if self.exposure_policy().is_err() {
 			return vec![];
 		}
 		MemoryGroup::ALL
@@ -322,12 +321,12 @@ impl AgentBindings {
 			.iter()
 			.any(|plugin| !plugin.skills.is_empty())
 	}
-	/// The resolved Exposure policy; omitted uses immediate exposure.
-	pub fn exposure_policy(&self) -> ExposurePolicy {
-		self.exposure.unwrap_or_else(ExposurePolicy::from_omitted)
+	/// The resolved Exposure policy; retired or omitted policies fail.
+	pub fn exposure_policy(&self) -> Result<ExposurePolicy> {
+		crate::registry::execution_exposure(self.exposure).map_err(Error::ExposureRetired)
 	}
 	pub fn validate(&self) -> Result<()> {
-		let policy = self.exposure_policy();
+		let policy = self.exposure_policy()?;
 		policy.validate()?;
 		let defaults = policy.default_tools();
 		if self.bindings.len() > MAX_BINDINGS {
@@ -336,13 +335,14 @@ impl AgentBindings {
 			)));
 		}
 		if self.instructions.trim().is_empty()
-			&& !self.has_plugin_skills()
 			&& !self
 				.bindings
 				.iter()
-				.any(|b| matches!(b.kind, BindingKind::Skill | BindingKind::Source))
+				.any(|b| b.kind == BindingKind::Skill && b.exposure == Some(BindingExposure::Eager))
 		{
-			return Err(Error::Invalid("Provide nonempty Agent instructions, an Agent Plugin Skill, or a Skill or Source Binding".into()));
+			return Err(Error::Invalid(
+				"Provide nonempty Agent instructions or an eager Skill Binding".into(),
+			));
 		}
 		// Saved definitions name the Workspace tools the Thread tools replace.
 		if self.remove_default.iter().any(|name| {
@@ -366,14 +366,12 @@ impl AgentBindings {
 				));
 			}
 			if binding.exposure.is_some()
-				&& (!policy.is_deferred()
-					|| !matches!(
-						binding.kind,
-						BindingKind::Tool | BindingKind::Bundle | BindingKind::Skill
-					)) {
+				&& !matches!(
+					binding.kind,
+					BindingKind::Tool | BindingKind::Bundle | BindingKind::Skill
+				) {
 				return Err(Error::Invalid(
-					"Binding exposure requires the deferred@1 policy and a Tool, bundle or Skill"
-						.into(),
+					"Binding exposure requires a Tool, bundle or Skill".into(),
 				));
 			}
 			if !targets.insert(&binding.target) {
@@ -410,13 +408,11 @@ impl AgentBindings {
 		crate::agent_plugin::validate_settings(
 			&self.agent_plugin_settings,
 			&self.agent_plugins,
-			self.exposure_policy().is_deferred(),
+			true,
 		)
 	}
 	pub fn normalize(&self, node: &str) -> Result<Vec<NormalizedBinding>> {
-		let bindings = self.normalize_mode(node, 0, false)?;
-		one_skill_tool_set(node, &bindings)?;
-		Ok(bindings)
+		self.normalize_mode(node, 0, false)
 	}
 	/// `mode % HISTORICAL_DEFAULT_SETS` picks the default Tool set an Agent
 	/// version was normalized with (0 today, 1–7 historical, where 5 is
@@ -453,7 +449,7 @@ impl AgentBindings {
 		crate::nodes::DeploymentId::parse(node)?;
 		let mut result = Vec::new();
 		let has_skills = self.bindings.iter().any(|b| b.kind == BindingKind::Skill);
-		let policy = self.exposure_policy();
+		let policy = self.exposure_policy()?;
 		let required_tools = policy.required_tools();
 		let support = policy.skill_support_tools();
 		for operation in required_tools.iter().chain(&policy.default_tools()) {
@@ -511,8 +507,10 @@ impl AgentBindings {
 				"file_read" => &["1.0.0", "1.0.1", "1.1.0", "1.2.0"],
 				"file_search" | "attachment_copy" => &["1.0.0", "1.0.1"],
 				"agent_discover" => &["1.0.0", "1.1.0", "1.2.0"],
-				"skill_list" | "skill_load" => &["1.0.0"],
-				"skill_read" => &["1.0.0", "1.1.0"],
+				"capability_search"
+				| "capability_describe"
+				| "capability_load"
+				| "skill_asset_read" => &["1.0.0"],
 				"thread_read" | "thread_search" | "thread_message" => &["1.0.0"],
 				"human_request" => &[crate::tool::conductor::LOST_CALL_HUMAN_REQUEST],
 				_ => &[],
@@ -598,6 +596,7 @@ impl Entry {
 				&& !matches!(
 					self.version.as_str(),
 					conductor::VERSION
+						| conductor::REQUESTS_VERSION
 						| conductor::DECISIONS_VERSION
 						| conductor::BREAKER_HOLD_VERSION
 						| conductor::MEDIA_EVIDENCE_VERSION
@@ -707,7 +706,7 @@ impl Entry {
 fn upgraded(node: &str, mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedBinding> {
 	for item in &mut bindings {
 		let target = &mut item.binding.target;
-		*target = current_skill_tool(node, target.clone());
+		*target = current_exposure_tool(node, target.clone());
 		if target.registry_deployment == node
 			&& matches!(
 				(target.id.as_str(), target.version.as_str()),
@@ -749,50 +748,26 @@ fn upgraded(node: &str, mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedB
 	bindings
 }
 
-/// The Skill tool that `target` names, at the version that selects a pinned
-/// Skill by `skill_id` (#1844). Bundle members resolve through this too: a
-/// Bundle published earlier must not bring back a loader that needs a digest
-/// the listing no longer shows.
-pub fn current_skill_tool(node: &str, mut target: QualifiedRef) -> QualifiedRef {
-	if target.registry_deployment == node && takes_skill_digest(&target) {
+/// The exposure tool that `target` names, at the version that selects a
+/// capability by `alias` without requiring a digest (#1856). Bundle members
+/// resolve through this too: a Bundle published earlier must not bring back a
+/// loader that needs a digest the listing no longer shows.
+pub fn current_exposure_tool(node: &str, mut target: QualifiedRef) -> QualifiedRef {
+	if target.registry_deployment == node
+		&& matches!(
+			(target.id.as_str(), target.version.as_str()),
+			(
+				"aidash.capability_search"
+					| "aidash.capability_describe"
+					| "aidash.capability_load"
+					| "aidash.skill_asset_read",
+				"1.0.0"
+			)
+		) {
 		target.version =
 			QualifiedRef::builtin(node, target.id.trim_start_matches("aidash.")).version;
 	}
 	target
-}
-
-/// The Skill tool versions that made the model copy a Skill digest (#1844).
-fn takes_skill_digest(target: &QualifiedRef) -> bool {
-	matches!(
-		(target.id.as_str(), target.version.as_str()),
-		("aidash.skill_list" | "aidash.skill_load", "1.0.0")
-			| ("aidash.skill_read", "1.0.0" | "1.1.0")
-	)
-}
-
-/// `skill_list`, `skill_load` and `skill_read` change versions as one set: a
-/// listing without digests beside a load that needs one could never succeed.
-fn one_skill_tool_set(node: &str, bindings: &[NormalizedBinding]) -> Result<()> {
-	let mut sets = bindings
-		.iter()
-		.map(|item| &item.binding.target)
-		.filter(|target| {
-			target.registry_deployment == node
-				&& target
-					.id
-					.strip_prefix("aidash.")
-					.is_some_and(|tool| SKILL_TOOLS.contains(&tool))
-		})
-		.map(takes_skill_digest);
-	if let Some(first) = sets.next()
-		&& sets.any(|set| set != first)
-	{
-		return Err(Error::Invalid(
-			"SKILL_TOOLS_MIXED: bind skill_list 1.1.0, skill_load 1.1.0 and skill_read 1.2.0 together"
-				.into(),
-		));
-	}
-	Ok(())
 }
 
 fn attachment_selection_tool(identity: &QualifiedRef, narrow: &Narrowing, node: &str) -> bool {
@@ -870,10 +845,22 @@ impl QualifiedRef {
 				"workspace_read" | "task_create" | "task_delegate" | "file_read"
 				| "duty_create" | "duty_update" | "agent_discover" | "goal_propose" => "1.3.0",
 				"workspace_search" | "workspace_message" | "thread_read" | "file_search"
-				| "skill_read" | "work_return" | "queue_enqueue" => "1.2.0",
-				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
-				| "attachment_copy" | "task_assign" | "workspace_wait" | "human_request"
-				| "skill_list" | "skill_load" | "work_handoff" | "pass" | "playbook_read"
+				| "work_return" | "queue_enqueue" => "1.2.0",
+				"workspace_observe"
+				| "thread_observe"
+				| "thread_search"
+				| "thread_message"
+				| "attachment_copy"
+				| "task_assign"
+				| "workspace_wait"
+				| "human_request"
+				| "capability_search"
+				| "capability_describe"
+				| "capability_load"
+				| "skill_asset_read"
+				| "work_handoff"
+				| "pass"
+				| "playbook_read"
 				| "task_plan_reject" => "1.1.0",
 				_ => "1.0.0",
 			}
@@ -1473,22 +1460,16 @@ impl BindingSnapshot {
 			}
 		}
 		if config.instructions.trim().is_empty()
-			&& !config.has_plugin_skills()
-			&& !config.bindings.iter().any(|binding| {
-				binding.kind == BindingKind::Skill
-					|| binding.kind == BindingKind::Source
-						&& definitions.get(&binding.target).is_some_and(|definition| {
-							serde_json::from_value::<sources::NativeContext>(
-								definition.definition.config.clone(),
-							)
-							.is_ok_and(|source| source.requires_skill_support())
-						})
-			}) {
+			&& !config
+				.bindings
+				.iter()
+				.any(|b| b.kind == BindingKind::Skill && b.exposure == Some(BindingExposure::Eager))
+		{
 			return Err(Error::Invalid(
-				"Agent requires instructions or a bound Skill context".into(),
+				"Agent requires instructions or an eager Skill Binding".into(),
 			));
 		}
-		let policy = config.exposure_policy();
+		let policy = config.exposure_policy()?;
 		if let Some(task_model) = &self.task_model {
 			task_model.validate()?;
 			if config.model.is_some() {

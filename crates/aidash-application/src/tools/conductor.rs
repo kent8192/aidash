@@ -213,13 +213,13 @@ pub(super) fn invocation_schema<'a>(
 ) -> &'a serde_json::Value {
 	use aidash_domain::tool::conductor::{
 		ASK_VERIFICATION_VERSION, BREAKER_HOLD_VERSION, DECISIONS_VERSION, DISCOVERY_VERSION, ID,
-		MEDIA_EVIDENCE_VERSION, MIGRATION_VERSION, PLAYBOOK_VERSION, SETTLEMENT_VERSION, VERSION,
+		MEDIA_EVIDENCE_VERSION, MIGRATION_VERSION, PLAYBOOK_VERSION, SETTLEMENT_VERSION,
 		WORK_QUEUE_ITEMS_VERSION, uses_playbooks,
 	};
 	if run.agent_id != ID {
 		return &tool.schema;
 	}
-	if run.agent_version == VERSION {
+	if aidash_domain::tool::conductor::supports_conductor_requests(&run.agent_version) {
 		return if tool.name == "human_request" {
 			&LOST_CALL_SCHEMA
 		} else {

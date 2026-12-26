@@ -7,17 +7,18 @@ use crate::{
 use aidash_domain::exposure::{
 	self, CapabilityIdentity, CapabilityKind, DeferredBudgets, ExposureState,
 };
-use aidash_domain::registry::rules::skill_instructions;
 use aidash_domain::{
 	agent_plugin::McpServer,
 	configuration::validate_endpoint,
 	context::source::QueryPolicy,
+	exposure::ExposurePin,
 	keyless::Destination,
 	model::ModelConfig,
 	nodes::DeploymentId,
 	registry::{
 		AgentConfig, Entry,
 		bindings::{BindingOrigin, builtin_skills},
+		execution_exposure,
 	},
 	tool::ToolConfig,
 };
@@ -74,6 +75,19 @@ pub(crate) fn check_registration_pins(entry: &Entry) -> Result<()> {
 						allowed.join(", ")
 					)));
 				}
+			}
+			if let Some(value) = entry.config.get("exposure") {
+				if value.is_null() {
+					return Err(Error::ExposureRetired(
+						execution_exposure(None).unwrap_err(),
+					));
+				}
+				let pin: ExposurePin = serde_json::from_value(value.clone()).map_err(|_| {
+					Error::Invalid(format!(
+						"exposure value {value} is invalid or retired. Allowed values: deferred@1."
+					))
+				})?;
+				execution_exposure(Some(pin)).map_err(Error::ExposureRetired)?;
 			}
 			Ok(())
 		}
@@ -277,11 +291,6 @@ impl DefinitionValidation {
 		&self,
 	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {
 		self.core_tools.pre_scratch_specifications()
-	}
-	pub fn digest_skill_node_specifications(
-		&self,
-	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {
-		self.core_tools.digest_skill_specifications()
 	}
 	pub fn node_specifications(
 		&self,
@@ -658,66 +667,16 @@ impl DefinitionValidation {
 			config.harness_contract,
 		)
 		.map_err(Error::ProjectionRetired)?;
-		if let Some(budgets) = config.exposure_policy().budgets() {
-			return self.deferred_headroom(
-				snapshot,
-				&config,
-				&model,
-				budgets,
-				private_context,
-				contract,
-				standing,
-			);
-		}
-		let mut fragments: Vec<(&str, String)> = vec![];
-		let mut specifications = vec![];
-		for binding in &snapshot.bindings {
-			if binding.excluded_reason.is_some() {
-				continue;
-			}
-			if binding.definition.kind == "skill" {
-				fragments.push((
-					"registry_skills",
-					format!(
-						"\nSkill {}@{}:\n{}",
-						binding.identity.id,
-						binding.identity.version,
-						if aidash_domain::registry::rules::is_release_skill(&binding.definition) {
-							crate::capabilities::skills::release_summary(&binding.definition)
-						} else {
-							skill_instructions(&binding.definition)?
-						}
-					),
-				));
-			} else if binding.definition.kind == "tool" {
-				let alias = binding
-					.alias
-					.as_deref()
-					.ok_or_else(|| Error::Invalid("Tool has no alias".into()))?;
-				let spec = crate::tools::plugin_specification(&binding.definition, alias);
-				specifications.push(spec);
-			}
-		}
-		let fragments = fragments
-			.iter()
-			.map(|(slot, text)| (*slot, text.as_str()))
-			.collect::<Vec<_>>();
-		let instructions = aidash_domain::harness_contract::system_text(
+		let policy = config.exposure_policy()?;
+		self.deferred_headroom(
+			snapshot,
+			&config,
+			&model,
+			policy.budgets(),
+			private_context,
 			contract,
 			standing,
-			&config.instructions,
-			&fragments,
-			"",
-		);
-		aidash_domain::context::request_context_budget(
-			model.context_window,
-			&instructions,
-			&specifications,
-			private_context,
-			&registration_projection(),
-			aidash_domain::provider::InputFormat::for_model(&model),
 		)
-		.map_err(Into::into)
 	}
 
 	/// `deferred@1`: the request carries Mandatory exposure, eager tools and

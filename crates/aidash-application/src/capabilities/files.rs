@@ -860,10 +860,6 @@ async fn dispatch(
 			.execute(Action::Outbound, area, input, key)
 			.await?
 			.into(),
-		"skill_list" | "skill_load" | "skill_read" => scope
-			.execute(Action::Skill(name), area, input, key)
-			.await?
-			.into(),
 		"shell_poll" | "shell_cancel" | "python_poll" | "python_cancel" | "document_poll"
 		| "document_cancel" => scope
 			.execute(

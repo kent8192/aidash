@@ -62,18 +62,26 @@ fn deferred(schema: usize, skill: usize) -> Option<Value> {
 
 #[rstest]
 fn deferred_registration_reserves_the_full_budgets_after_eager_exposure() {
-	let legacy = validation()
-		.bound_prompt_headroom(&snapshot(None, 10, 10, 200_000), &Value::Null)
-		.unwrap();
-	let headroom = validation()
+	let mut legacy = snapshot(None, 10, 10, 200_000);
+	crate::test_support::omit_exposure(&mut legacy);
+	let retired = validation()
+		.bound_prompt_headroom(&legacy, &Value::Null)
+		.unwrap_err();
+	assert!(matches!(retired, Error::ExposureRetired(_)), "{retired}");
+	let small = validation()
 		.bound_prompt_headroom(
 			&snapshot(deferred(16_384, 32_768), 10, 10, 200_000),
 			&Value::Null,
 		)
 		.unwrap();
-	// The unused schema and Skill budgets and the whole metadata budget stay
-	// reserved, so a deferred Agent keeps less history room than legacy.
-	assert!(headroom + 4096 < legacy, "{headroom} vs {legacy}");
+	let large = validation()
+		.bound_prompt_headroom(
+			&snapshot(deferred(32_768, 49_152), 10, 10, 200_000),
+			&Value::Null,
+		)
+		.unwrap();
+	// Larger deferred budgets reserve more of the context window.
+	assert!(large + 4096 < small, "{small} vs {large}");
 }
 
 #[rstest]

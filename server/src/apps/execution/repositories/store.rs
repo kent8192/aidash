@@ -588,6 +588,8 @@ impl Store {
 		snapshot: &aidash_domain::registry::bindings::BindingSnapshot,
 	) -> Result<()> {
 		let agent = crate::registry::AgentConfig::from_snapshot(snapshot)?;
+		aidash_domain::registry::execution_exposure(agent.exposure)
+			.map_err(Error::ExposureRetired)?;
 		aidash_domain::registry::execution_contract(
 			agent.projection_version,
 			agent.harness_contract,

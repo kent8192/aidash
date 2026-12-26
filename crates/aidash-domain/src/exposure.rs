@@ -14,7 +14,7 @@ use crate::{
 		bindings::{
 			AgentBindings, BindingKind, BindingSnapshot, BundleConfig, DEFAULT_TOOLS,
 			EXPOSURE_TOOLS, QualifiedRef, REQUIRED_TOOLS, SKILL_ASSET_READ, SKILL_TOOLS,
-			current_skill_tool,
+			current_exposure_tool,
 		},
 		rules,
 	},
@@ -38,35 +38,34 @@ const INDEX_HEADER: &str = "Discoverable capabilities that are not loaded. Use c
 
 /// Versioned policy for deferred capability exposure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "version", deny_unknown_fields, from = "PolicyFields")]
-pub enum ExposurePolicy {
-	#[serde(skip)]
-	Legacy,
-	#[serde(rename = "deferred@1")]
-	Deferred(DeferredBudgets),
-}
-/// Serde accepts any field beside the tag of an internally tagged unit
-/// variant; an empty struct variant rejects them.
-#[derive(Deserialize, JsonSchema)]
-#[schemars(rename = "ExposurePolicy")]
 #[serde(tag = "version", deny_unknown_fields)]
-enum PolicyFields {
+pub enum ExposurePolicy {
 	#[serde(rename = "deferred@1")]
 	Deferred(DeferredBudgets),
 }
-impl From<PolicyFields> for ExposurePolicy {
-	fn from(fields: PolicyFields) -> Self {
-		match fields {
-			PolicyFields::Deferred(budgets) => Self::Deferred(budgets),
-		}
+
+/// Stored definitions may still carry a retired `legacy@1` pin in their JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ExposurePin {
+	Active(ExposurePolicy),
+	Retired(RetiredExposure),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "version", deny_unknown_fields)]
+pub enum RetiredExposure {
+	#[serde(rename = "legacy@1")]
+	Legacy {},
+}
+
+impl std::fmt::Display for RetiredExposure {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("legacy@1")
 	}
 }
-impl ExposurePolicy {
-	/// What a definition that names no Exposure policy means.
-	pub const fn from_omitted() -> Self {
-		Self::Legacy
-	}
 
+impl ExposurePolicy {
 	pub fn latest() -> Self {
 		Self::Deferred(DeferredBudgets::default())
 	}
@@ -78,85 +77,47 @@ impl ExposurePolicy {
 			.iter()
 			.find(|definition| definition.identity == snapshot.agent)
 			.ok_or_else(|| Error::Invalid("snapshot lacks its Agent definition".into()))?;
-		Ok(
-			serde_json::from_value::<AgentBindings>(agent.definition.config.clone())?
-				.exposure_policy(),
-		)
+		serde_json::from_value::<AgentBindings>(agent.definition.config.clone())?.exposure_policy()
 	}
 
 	pub fn validate(&self) -> Result<()> {
 		match self {
-			Self::Legacy => Ok(()),
 			Self::Deferred(budgets) => budgets.validate(),
 		}
 	}
-	pub fn budgets(&self) -> Option<&DeferredBudgets> {
+	pub fn budgets(&self) -> &DeferredBudgets {
 		match self {
-			Self::Legacy => None,
-			Self::Deferred(budgets) => Some(budgets),
+			Self::Deferred(budgets) => budgets,
 		}
-	}
-	pub fn is_deferred(&self) -> bool {
-		matches!(self, Self::Deferred(_))
 	}
 	/// Canonical, non-removable operations normalized with origin `Required`.
 	pub fn required_tools(&self) -> Vec<&'static str> {
 		let mut tools = REQUIRED_TOOLS.to_vec();
-		if self.is_deferred() {
-			tools.extend_from_slice(EXPOSURE_TOOLS);
-		}
+		tools.extend_from_slice(EXPOSURE_TOOLS);
 		tools
 	}
 	/// Implicit defaults that `remove_default` may name.
 	pub fn default_tools(&self) -> Vec<&'static str> {
-		if self.is_deferred() {
-			DEFAULT_TOOLS
-				.iter()
-				.copied()
-				.filter(|name| !SKILL_TOOLS.contains(name))
-				.chain([SKILL_ASSET_READ])
-				.collect()
-		} else {
-			DEFAULT_TOOLS.to_vec()
-		}
+		DEFAULT_TOOLS.to_vec()
 	}
 
 	/// Defaults that bound Skills require and that receive origin `SkillSupport`.
 	pub fn skill_support_tools(&self) -> &'static [&'static str] {
-		if self.is_deferred() {
-			&[SKILL_ASSET_READ]
-		} else {
-			SKILL_TOOLS
-		}
+		&[SKILL_ASSET_READ]
 	}
 	/// Builtins bound under this policy must work under it. `deferred@1` makes
 	/// Skill instructions resident only through the Exposure set and reads
-	/// packaged files with `skill_asset_read`; the legacy Skill readers return
+	/// packaged files with `skill_asset_read`; the retired Skill readers return
 	/// instructions directly, bypassing load state and the `skill_bytes`
-	/// budget. Conversely, the `capability_*` tools and `skill_asset_read`
-	/// read the deferred catalog and fail every call under `legacy@1`.
+	/// budget.
 	pub fn admit_tool(&self, descriptor: &ToolDescriptor) -> Result<()> {
-		if descriptor.tier == crate::tool::providers::ToolTier::Preinstalled && !self.is_deferred()
-		{
-			return Err(Error::Invalid(format!(
-				"{} requires the deferred@1 Exposure policy",
-				descriptor.default_alias
-			)));
-		}
 		if descriptor.transport.is_some() {
 			return Ok(());
 		}
 		let operation = descriptor.operation.as_str();
-		if self.is_deferred() && SKILL_TOOLS.contains(&operation) {
+		if SKILL_TOOLS.contains(&operation) {
 			return Err(Error::Invalid(format!(
 				"{operation} cannot be bound under deferred@1; Skills load with capability_load and read files with skill_asset_read"
-			)));
-		}
-		if !self.is_deferred()
-			&& (EXPOSURE_TOOLS.contains(&operation) || operation == SKILL_ASSET_READ)
-		{
-			return Err(Error::Invalid(format!(
-				"{operation} requires the deferred@1 Exposure policy"
 			)));
 		}
 		Ok(())
@@ -663,7 +624,7 @@ pub fn catalog(
 	{
 		let identity = CapabilityIdentity::Registry(binding.identity.clone());
 		let alias = skill_alias(&binding.identity.id, &identity);
-		let body = registry_body(snapshot, &binding.definition, &alias, &binding.digest)?;
+		let body = registry_body(snapshot, &binding.definition, &alias)?;
 		let files = rules::skill_files(&binding.definition)?
 			.iter()
 			.map(file_detail)
@@ -795,10 +756,9 @@ pub fn is_intrinsic(name: &str) -> bool {
 /// The resident instruction block of a Skill whose body is in the request.
 pub fn resident_block(capability: &Capability, body: &str) -> String {
 	format!(
-		"\nSkill {} ({}; digest {}; origin {}):\n{body}\n",
+		"\nSkill {} ({}; origin {}):\n{body}\n",
 		capability.alias,
 		capability.identity,
-		capability.digest,
 		capability.detail["origin"].as_str().unwrap_or_default(),
 	)
 }
@@ -816,23 +776,12 @@ pub fn registry_skill_body(snapshot: &BindingSnapshot, capability: &Capability) 
 		.iter()
 		.find(|binding| &binding.identity == reference && binding.definition.kind == "skill")
 		.ok_or_else(|| Error::Invalid(format!("snapshot lacks Skill {}", capability.alias)))?;
-	registry_body(
-		snapshot,
-		&binding.definition,
-		&capability.alias,
-		&capability.digest,
-	)
+	registry_body(snapshot, &binding.definition, &capability.alias)
 }
 
 /// Skill instructions plus guidance to read packaged files through the bound
-/// `skill_asset_read` tool under this capability's alias and digest. Deferred
-/// Agents never bind the legacy `skill_read` that `rules::skill_instructions` names.
-fn registry_body(
-	snapshot: &BindingSnapshot,
-	definition: &Entry,
-	alias: &str,
-	digest: &str,
-) -> Result<String> {
+/// `skill_asset_read` tool under this capability's alias.
+fn registry_body(snapshot: &BindingSnapshot, definition: &Entry, alias: &str) -> Result<String> {
 	let mut body = rules::skill_body(definition)?.to_owned();
 	let files = rules::skill_files(definition)?;
 	if !files.is_empty() {
@@ -842,7 +791,7 @@ fn registry_body(
 			.and_then(|binding| binding.alias.as_deref())
 			.unwrap_or(SKILL_ASSET_READ);
 		body.push_str(&format!(
-			"\n\nSkill files are available through {tool} with alias {alias} and digest {digest}. Read a listed path only when needed:\n"
+			"\n\nSkill files are available through {tool} with alias {alias}. Read a listed path only when needed:\n"
 		));
 		for file in files {
 			if file.encoding.as_deref() == Some("base64") {
@@ -1040,7 +989,6 @@ pub fn search(
 				"kind": capability.kind,
 				"name": capability.name,
 				"description": summary(&capability.description),
-				"digest": capability.digest,
 				"loaded": is_exposed(capability, state),
 			})
 		})
@@ -1059,7 +1007,6 @@ pub fn describe(catalog: &[Capability], budgets: &DeferredBudgets, alias: &str) 
 		"alias": capability.alias,
 		"kind": capability.kind,
 		"identity": capability.identity,
-		"digest": capability.digest,
 		"detail": capability.detail,
 		"bytes": capability.definition_bytes,
 		"budget": budgets.for_kind(capability.kind),
@@ -1072,11 +1019,11 @@ pub fn load(
 	catalog: &[Capability],
 	state: &ExposureState,
 	alias: &str,
-	expected_digest: &str,
+	expected_digest: Option<&str>,
 	step: i32,
 ) -> Result<Value> {
 	let capability = known(catalog, alias)?;
-	if capability.digest != expected_digest {
+	if expected_digest.is_some_and(|digest| capability.digest != digest) {
 		return Err(Error::ToolRefused(
 			KnowledgeRefusal::CapabilityChanged.boxed(),
 		));
@@ -1085,7 +1032,6 @@ pub fn load(
 		return Ok(json!({
 			"status": "already_loaded",
 			"identity": capability.identity,
-			"digest": capability.digest,
 		}));
 	}
 	let update = ExposureUpdate::Load(Loaded {
@@ -1123,7 +1069,6 @@ pub fn load(
 		"status": "loaded",
 		"alias": capability.alias,
 		"identity": capability.identity,
-		"digest": capability.digest,
 		"bytes": capability.definition_bytes,
 		"exposure_update": update,
 	}))
@@ -1188,7 +1133,7 @@ fn expand_bundle(
 		.members
 		.into_iter()
 		.filter(|member| selected.is_empty() || selected.contains(&member.id))
-		.map(|member| current_skill_tool(node, member))
+		.map(|member| current_exposure_tool(node, member))
 	{
 		if definitions
 			.get(&member)
@@ -1237,7 +1182,7 @@ fn footer(omitted: usize) -> String {
 	format!("{omitted} more — use capability_search\n")
 }
 
-fn skill_alias(name: &str, identity: &CapabilityIdentity) -> String {
+pub fn skill_alias(name: &str, identity: &CapabilityIdentity) -> String {
 	let stem = name
 		.chars()
 		.map(|c| match c.to_ascii_lowercase() {
@@ -1262,7 +1207,6 @@ fn file_detail(file: &SkillFile) -> Result<Value> {
 	};
 	Ok(json!({
 		"path": file.path,
-		"digest": format!("sha256:{:x}", Sha256::digest(&bytes)),
 		"size": bytes.len(),
 	}))
 }

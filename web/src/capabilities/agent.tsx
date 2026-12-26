@@ -72,6 +72,7 @@ export function AgentCapabilities() {
             setAgent(next);
             setSaved("");
             setConfiguration({
+              exposure: next?.config.exposure,
               bindings: next?.config.bindings ?? [],
               remove_default: next?.config.remove_default ?? [],
             });

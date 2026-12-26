@@ -230,11 +230,9 @@ fn allowed_in_subnode(
 	// A conducted Participant reads the Skills its Agent version binds even when
 	// its ordinary tool allowance is narrower (#1339). Only the support operations
 	// of a Skill this Run actually holds are added; an unrelated Skill stays out.
-	use aidash_domain::registry::bindings::{EXPOSURE_TOOLS, SKILL_ASSET_READ, SKILL_TOOLS};
+	use aidash_domain::registry::bindings::{EXPOSURE_TOOLS, SKILL_ASSET_READ};
 	let skill_support = member.conducted
-		&& (SKILL_TOOLS.contains(&name.as_str())
-			|| EXPOSURE_TOOLS.contains(&name.as_str())
-			|| name == SKILL_ASSET_READ)
+		&& (EXPOSURE_TOOLS.contains(&name.as_str()) || name == SKILL_ASSET_READ)
 		&& repository.binding_snapshot().is_some_and(|snapshot| {
 			snapshot
 				.agent_plugins

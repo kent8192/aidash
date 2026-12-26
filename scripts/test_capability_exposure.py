@@ -64,7 +64,7 @@ expected_tool = "lookup"
                                        fixture=fixture, interval=0)
             self.assertEqual(len(answered), 2)
             self.assertEqual(answered[0], {"answer": exposure.NO_HUMAN})
-            self.assertEqual(report["cases"][0]["variants"]["legacy"]["phase"], "COMPLETED")
+            self.assertEqual(report["cases"][0]["variants"]["default"]["phase"], "COMPLETED")
 
 
 if __name__ == "__main__":

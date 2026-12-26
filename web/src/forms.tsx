@@ -63,7 +63,7 @@ import {
 import { ReferenceName } from "./record-view";
 import { AgentDocuments, type DocumentInput } from "./agent-documents";
 import { AgentPluginImport } from "./agent-plugin-import";
-import { agentPlugins } from "./agent-plugins";
+
 import type { ReferenceDocument } from "./generated/models";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -751,7 +751,6 @@ export function EntityForm({
               core.bindings,
               data.registry,
               registryDeployment(data),
-              agentPlugins({ kind, config: pluginConfig }) ?? [],
             )
           )
             throw new Error(t("agentNeedsSkill"));

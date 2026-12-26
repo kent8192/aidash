@@ -262,15 +262,7 @@ fn a_load_over_the_visible_budget_rebases_the_head() {
 	state.stage(unloaded("two"));
 	state.advance(&budgets, &catalog).unwrap();
 	// Visible 1200, exposure set 400: `big` fits only after a rebase.
-	let load = load(
-		&budgets,
-		&catalog,
-		&state.effective(),
-		"big",
-		"sha256:big",
-		5,
-	)
-	.unwrap();
+	let load = load(&budgets, &catalog, &state.effective(), "big", None, 5).unwrap();
 	assert_eq!(load["status"], "loaded");
 	state.stage(loaded(&catalog[3], 5));
 	let advance = state.advance(&budgets, &catalog).unwrap();
@@ -292,7 +284,7 @@ fn a_load_that_never_fits_is_refused_even_with_a_rebase() {
 	let mut state = started(&catalog, &budgets);
 	state.stage(loaded(&catalog[1], 1));
 	state.advance(&budgets, &catalog).unwrap();
-	let refused = load(&budgets, &catalog, &state, "big", "sha256:big", 2).unwrap();
+	let refused = load(&budgets, &catalog, &state, "big", None, 2).unwrap();
 	assert_eq!(
 		refused["refusal"]["knowledge"]["reason"],
 		"capability_budget"
