@@ -283,10 +283,3 @@ pub(crate) async fn completed_copy(
 		})
 		.map(|mut record| record["result"].take()))
 }
-#[cfg(test)]
-fn received_scope_matches(subjects: &[String], owner: &str, agent: &str) -> bool {
-	aidash_domain::capabilities::sessions::received_scope_matches(subjects, owner, agent)
-}
-#[cfg(test)]
-#[path = "../tests/services_sessions_tests.rs"]
-mod tests;

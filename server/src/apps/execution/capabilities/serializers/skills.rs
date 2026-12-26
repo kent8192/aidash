@@ -1,17 +1,4 @@
 use serde::{Deserialize, Serialize};
-// Serializable skills contracts.
-use crate::apps::execution::capabilities::services::core::contracts::*;
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]
-pub(crate) struct Pinned {
-	#[serde(default)]
-	pub(crate) loaded: bool,
-	pub(crate) metadata: SkillMetadata,
-	pub(crate) files: Vec<FileEntry>,
-	/// Escaped SKILL.md length when embedded in a JSON system message.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub(crate) instruction_json_len: Option<usize>,
-}
 
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]
 #[serde(deny_unknown_fields)]

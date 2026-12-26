@@ -2892,11 +2892,7 @@ pub(crate) fn reference_scope<'a>(
 	store: Option<&'a Store>,
 	access: &'a mut crate::authorization::access::Access,
 ) -> crate::apps::execution::repositories::references::Scope<'a> {
-	use crate::apps::execution::repositories::references::{Authority, Scope};
-	Scope {
-		store,
-		authority: Authority::Borrowed(access),
-	}
+	crate::apps::execution::repositories::references::Scope { store, access }
 }
 
 pub(crate) fn approval_scope<'a>(
@@ -2970,9 +2966,7 @@ pub(crate) fn semantic_journal_scope<'a>(
 ) -> crate::apps::knowledge::repositories::remote_journal::Scope<'a> {
 	crate::apps::knowledge::repositories::remote_journal::Scope {
 		store,
-		transaction: crate::apps::knowledge::repositories::remote_journal::Transaction::Borrowed(
-			tx,
-		),
+		transaction: tx,
 		deadline: None,
 	}
 }
