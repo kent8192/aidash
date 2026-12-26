@@ -1582,6 +1582,153 @@ async fn record_pass_lineage(
 	.await
 }
 
+fn is_permanent_binding_unavailability(error: &Error) -> bool {
+	matches!(
+		error,
+		Error::NotFound(_)
+			| Error::ForbiddenBecause(_)
+			| Error::AuthorityRefused(_)
+			| Error::Refused(_)
+			| Error::ToolRefused(_)
+			| Error::TaskModel(_)
+			| Error::MediaRouteUnavailable { .. }
+			| Error::Invalid(_)
+			| Error::Unprocessable(_)
+	)
+}
+
+async fn image_reader_gap(
+	access: &mut Access,
+	f: &Federation,
+	reader: &str,
+	binding: Option<&aidash_domain::topology::journal::ParticipantBinding>,
+) -> Result<Option<String>> {
+	let unavailable = || {
+		format!(
+			"Participant {reader} requires original page images. Apply a revision with an image-capable model and a current image/png route."
+		)
+	};
+	let Some(binding) = binding else {
+		return Ok(Some(unavailable()));
+	};
+	if let Err(error) =
+		crate::authorization::catalog::resolve(access, &binding.agent, "agent", "agent.execute")
+			.await
+	{
+		if is_permanent_binding_unavailability(&error) {
+			return Ok(Some(unavailable()));
+		}
+		return Err(error);
+	}
+	if let Some(selection) = &binding.model
+		&& let Err(error) = crate::authorization::catalog::resolve(
+			access,
+			&selection.model,
+			"model",
+			"registry.read",
+		)
+		.await
+	{
+		if is_permanent_binding_unavailability(&error) {
+			return Ok(Some(unavailable()));
+		}
+		return Err(error);
+	}
+	let agent = match crate::apps::registry::models::Definition::read_in_unlocked(
+		&mut **access.tx,
+		&binding.agent.id,
+		&binding.agent.version,
+	)
+	.await
+	{
+		Ok(Some(agent)) => agent,
+		Ok(None) => return Ok(Some(unavailable())),
+		Err(error) if is_permanent_binding_unavailability(&error) => {
+			return Ok(Some(unavailable()));
+		}
+		Err(error) => return Err(error),
+	};
+	let snapshot = match super::bindings::snapshot_mode(
+		&mut access.tx,
+		&access.node_id,
+		&agent,
+		false,
+		false,
+		f.store.provider_credentials.is_some(),
+		binding.model.as_ref(),
+	)
+	.await
+	{
+		Ok(snapshot) => snapshot,
+		Err(error) if is_permanent_binding_unavailability(&error) => {
+			return Ok(Some(unavailable()));
+		}
+		Err(error) => return Err(error),
+	};
+	if !snapshot.model_reads_page_images() {
+		return Ok(Some(unavailable()));
+	}
+	Ok(None)
+}
+
+async fn require_image_reader(
+	access: &mut Access,
+	f: &Federation,
+	reader: &str,
+	binding: Option<&aidash_domain::topology::journal::ParticipantBinding>,
+) -> Result<()> {
+	if let Some(words) = image_reader_gap(access, f, reader, binding).await? {
+		return Err(Error::ToolRefused(
+			QueueRefusal::NotAccepted { words }.refused(),
+		));
+	}
+	Ok(())
+}
+
+async fn image_items_gap(
+	access: &mut Access,
+	f: &Federation,
+	state: &Saved,
+	queue: &aidash_domain::topology::LoadBalancing,
+	specs: &[QueueItemSpec],
+) -> Result<Option<String>> {
+	if specs.is_empty() {
+		return Ok(None);
+	}
+	let readers: BTreeSet<_> = queue
+		.evidence_requirements
+		.iter()
+		.chain(specs.iter().flat_map(|spec| &spec.evidence_requirements))
+		.flat_map(|requirement| requirement.page_image_readers())
+		.collect();
+	for reader in readers {
+		let binding = state
+			.state
+			.topology
+			.as_ref()
+			.and_then(|topology| topology.bindings.get(reader));
+		if let Some(words) = image_reader_gap(access, f, reader, binding).await? {
+			return Ok(Some(words));
+		}
+	}
+	Ok(None)
+}
+
+async fn validate_image_items(
+	access: &mut Access,
+	f: &Federation,
+	state: &Saved,
+	queue: &aidash_domain::topology::LoadBalancing,
+	specs: &[QueueItemSpec],
+) -> Result<()> {
+	if let Some(words) = image_items_gap(access, f, state, queue, specs).await? {
+		return Err(Error::ToolRefused(
+			QueueRefusal::NotAccepted { words }.refused(),
+		));
+	}
+	Ok(())
+}
+
 /// Enqueue a wave into `queue` from an authorized upstream Participant (`queue_enqueue` tool).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn enqueue(
@@ -1631,6 +1778,7 @@ pub(crate) async fn enqueue(
 			.validate_item_evidence(&state.document, spec, ValidationMode::Admission)
 			.map_err(Error::Invalid)?;
 	}
+	validate_image_items(access, f, state, queue, &specs).await?;
 	let entries = enqueue_entries(&state.document, caller, queue_name);
 	if entries.is_empty() {
 		return Err(Error::ForbiddenBecause(
@@ -1827,6 +1975,7 @@ pub(crate) async fn handoff_sources(
 				.map_err(Error::Invalid)?;
 			spec.instruction = format!("{}\n\nContext: {}", spec.instruction, handoff_instruction);
 		}
+		validate_image_items(access, f, state, queue, &specs).await?;
 		if state.stream.is_none() {
 			return Err(Error::Internal("Missing Subnode stream".into()));
 		}
@@ -2122,6 +2271,7 @@ async fn dispatch_queue_batch_at(
 		deliver_pending_item_work(access, f, state, creator_run, queue_name, &item_id).await?;
 		existing_task
 	} else {
+		validate_image_items(access, f, state, &balancing, std::slice::from_ref(spec)).await?;
 		// The Journal pins this same document when it records the dispatch.
 		let pinned_doc = state.document.without_sources();
 		let doc_json = serde_json::to_string(&pinned_doc)?;
@@ -2371,17 +2521,30 @@ async fn cancel_items_failing_evidence(
 			return Ok(());
 		}
 		let rec = &proposed.items[&item_id];
-		// The queue already accepted this item. Admission-only rules added since
-		// then must not cancel it.
-		let Err(error) =
-			balancing.validate_item_evidence(&state.document, &rec.spec, ValidationMode::Replay)
-		else {
-			return Ok(());
-		};
+		let spec = rec.spec.clone();
 		let entries = if rec.entries.is_empty() {
 			[rec.entry.clone()].into_iter().collect()
 		} else {
 			rec.entries.clone()
+		};
+		// The queue already accepted this item. Admission-only rules added since
+		// then must not cancel it, but replay-invalid evidence or loss of a
+		// required page-image capability cancels only this item durably with an
+		// actionable Conductor notice so unaffected siblings can proceed (#1593).
+		let error = match balancing.validate_item_evidence(
+			&state.document,
+			&spec,
+			ValidationMode::Replay,
+		) {
+			Err(error) => error.to_string(),
+			Ok(()) => {
+				match image_items_gap(access, f, state, balancing, std::slice::from_ref(&spec))
+					.await?
+				{
+					Some(words) => words,
+					None => return Ok(()),
+				}
+			}
 		};
 		if !attempted.insert(item_id.clone()) {
 			// Cancellation left the item runnable; refuse as before rather than loop.
@@ -2695,6 +2858,15 @@ async fn deliver_pending_item_work_inner(
 			}
 			_ => None,
 		};
+		// A replacement belongs to the original attempt, even after a new
+		// topology was applied. Never silently switch to its model.
+		if pin
+			.evidence_requirements
+			.iter()
+			.any(|requirement| requirement.page_image_readers().contains(&recipient))
+		{
+			require_image_reader(access, f, &recipient, pin.bindings.get(&recipient)).await?;
+		}
 		let agent_ref = resolve_participant_ref(&pin.document, &recipient)?;
 		let binding = pin.bindings.get(&recipient);
 		let prev_attempts = maybe_existing.as_ref().map_or(0, |p| p.attempts);

@@ -22,18 +22,20 @@ impl TenantAdministrations {
 		tenant: String,
 		update: Option<Update>,
 	) -> Result<Instructions> {
-		let administrator = self.administrator(actor, origin, &tenant).await?;
-		let store = &self.runtime.store;
-		let pool = store
-			.cells
-			.work(&store.pool, &tenant, crate::database::cells::Data::Tenant)
-			.await?;
-		let result = pool
+		let home = self.home_for(&actor, &tenant).await?;
+		let administrator = home.administrator(actor, origin, &tenant).await?;
+		let store = &home.runtime.store;
+		let result = store
+			.pool
 			.atomic(&administrator.scope()?, async |tx| {
 				let audit = if let Some(update) = update {
 					let (_, audit) = administrator
 						.locked_settings(tx, TENANT_INSTRUCTIONS_UPDATE, true)
 						.await?;
+					if !store.cells.is_directory() {
+						crate::database::cells::Cells::require_local_tenant_home(tx, &tenant)
+							.await?;
+					}
 					let by = AdministrationActor::TenantAdministrator(administrator.clone());
 					repository::set(
 						tx,
@@ -74,7 +76,7 @@ impl TenantAdministrations {
 				Ok(instructions)
 			})
 			.await;
-		self.finish(&administrator, result).await
+		home.finish(&administrator, result).await
 	}
 
 	/// Reading a Node's Instructions needs `node.read` on that Node, as listing

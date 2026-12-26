@@ -39,8 +39,9 @@ impl TenantAdministrations {
 				})
 				.await;
 		}
-		let administrator = self.administrator(actor, origin, &tenant).await?;
-		let result = self
+		let home = self.home_for(&actor, &tenant).await?;
+		let administrator = home.administrator(actor, origin, &tenant).await?;
+		let result = home
 			.runtime
 			.store
 			.pool
@@ -49,11 +50,15 @@ impl TenantAdministrations {
 					let (_, audit) = administrator
 						.locked_settings(tx, TENANT_UPDATE, true)
 						.await?;
+					if !home.runtime.store.cells.is_directory() {
+						crate::database::cells::Cells::require_local_tenant_home(tx, &tenant)
+							.await?;
+					}
 					update.disabled_preinstalled_tools = update
 						.disabled_preinstalled_tools
 						.map(|ids| {
 							crate::bootstrap::validate_disabled_preinstalled_tools(
-								self.runtime.store.deployment.as_str(),
+								home.runtime.store.deployment.as_str(),
 								ids,
 							)
 						})
@@ -80,9 +85,9 @@ impl TenantAdministrations {
 				let settings = read_execution_settings(
 					tx,
 					&tenant,
-					&self.runtime.store.capacity,
+					&home.runtime.store.capacity,
 					policy,
-					self.runtime.store.deployment.as_str(),
+					home.runtime.store.deployment.as_str(),
 				)
 				.await?;
 				if let Some((evaluation, decision)) = audit {
@@ -97,7 +102,7 @@ impl TenantAdministrations {
 				Ok(settings)
 			})
 			.await;
-		self.finish(&administrator, result).await
+		home.finish(&administrator, result).await
 	}
 }
 
@@ -130,8 +135,9 @@ impl TenantAdministrations {
 		update: Option<super::super::serializers::execution_settings::GoalJudgeModel>,
 	) -> Result<super::super::serializers::execution_settings::GoalJudgeModel> {
 		use super::super::repositories::goal_judge;
-		let administrator = self.administrator(actor, origin, &tenant).await?;
-		let result = self
+		let home = self.home_for(&actor, &tenant).await?;
+		let administrator = home.administrator(actor, origin, &tenant).await?;
+		let result = home
 			.runtime
 			.store
 			.pool
@@ -140,6 +146,10 @@ impl TenantAdministrations {
 					let (_, audit) = administrator
 						.locked_authorized(tx, TENANT_UPDATE, true)
 						.await?;
+					if !home.runtime.store.cells.is_directory() {
+						crate::database::cells::Cells::require_local_tenant_home(tx, &tenant)
+							.await?;
+					}
 					goal_judge::set(tx, &tenant, update.model.as_ref()).await?;
 					let by = AdministrationActor::TenantAdministrator(administrator.clone());
 					by.record(
@@ -172,7 +182,7 @@ impl TenantAdministrations {
 				Ok(super::super::serializers::execution_settings::GoalJudgeModel { model })
 			})
 			.await;
-		self.finish(&administrator, result).await
+		home.finish(&administrator, result).await
 	}
 }
 impl TenantAdministrations {
@@ -184,8 +194,9 @@ impl TenantAdministrations {
 		update: Option<super::super::serializers::execution_settings::ConductorModel>,
 	) -> Result<super::super::serializers::execution_settings::ConductorModel> {
 		use super::super::repositories::conductor_model;
-		let administrator = self.administrator(actor, origin, &tenant).await?;
-		let result = self
+		let home = self.home_for(&actor, &tenant).await?;
+		let administrator = home.administrator(actor, origin, &tenant).await?;
+		let result = home
 			.runtime
 			.store
 			.pool
@@ -194,6 +205,10 @@ impl TenantAdministrations {
 					let (_, audit) = administrator
 						.locked_authorized(tx, TENANT_UPDATE, true)
 						.await?;
+					if !home.runtime.store.cells.is_directory() {
+						crate::database::cells::Cells::require_local_tenant_home(tx, &tenant)
+							.await?;
+					}
 					conductor_model::set(tx, &tenant, update.task_model.as_ref()).await?;
 					let by = AdministrationActor::TenantAdministrator(administrator.clone());
 					by.record(
@@ -226,6 +241,6 @@ impl TenantAdministrations {
 				Ok(super::super::serializers::execution_settings::ConductorModel { task_model })
 			})
 			.await;
-		self.finish(&administrator, result).await
+		home.finish(&administrator, result).await
 	}
 }

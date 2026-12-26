@@ -520,3 +520,21 @@ pub struct LayerCapture {
 	#[field]
 	pub captured_at: DateTime<Utc>,
 }
+
+/// One observation renews both the Pod and its attached Layer (#1920).
+#[model(app_label = "execution", table_name = "execution_pod_heartbeats")]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PodHeartbeat {
+	#[field(primary_key = true)]
+	pub pod_id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field]
+	pub scratch_space_id: Uuid,
+	#[field]
+	pub generation: i64,
+	#[field(null = true)]
+	pub observed_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub lease_expires_at: Option<DateTime<Utc>>,
+}

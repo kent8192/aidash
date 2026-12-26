@@ -753,18 +753,37 @@ fn resume_clears_egress_stop_even_without_other_recovery() {
 
 #[test]
 fn cancelled_failure_delivery_is_claimable_immediately() {
-	let wait = all_waiting_states(now())
-		.into_iter()
-		.find(|w| matches!(w, WaitingState::FailureDelivery { .. }))
-		.unwrap();
+	let wake_at = now() + Duration::seconds(5);
+	let first = WaitingState::FailureDelivery {
+		target: FailureTarget::Failed,
+		wake_at,
+		last_delivery_error: None,
+	};
 	assert_eq!(
 		RunActivity::derive(
-			&RunState::Waiting(Box::new(wait)),
+			&RunState::Waiting(Box::new(first)),
 			&RecoveryState::default(),
 			RunControlState::Cancelled,
 			None
 		),
 		RunActivity::Runnable
+	);
+	let retried = WaitingState::FailureDelivery {
+		target: FailureTarget::Failed,
+		wake_at,
+		last_delivery_error: Some("Home unavailable".into()),
+	};
+	assert_eq!(
+		RunActivity::derive(
+			&RunState::Waiting(Box::new(retried)),
+			&RecoveryState::default(),
+			RunControlState::Cancelled,
+			None
+		),
+		RunActivity::Suspended(WaitResolver::Timer {
+			wake_at,
+			timer: TimerWaitKind::FailureDelivery(FailureTarget::Failed),
+		})
 	);
 }
 

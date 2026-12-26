@@ -12,6 +12,7 @@ use tokio::{sync::Notify, task::JoinSet};
 use uuid::Uuid;
 
 struct State {
+	positions: Mutex<Vec<Option<StreamPosition>>>,
 	run: Mutex<Option<Run>>,
 	recoveries: AtomicUsize,
 	visibility: AtomicUsize,
@@ -29,6 +30,7 @@ struct Repository(Arc<State>);
 fn repository() -> Repository {
 	let now = "2026-10-04T00:00:00Z".parse().unwrap();
 	Repository(Arc::new(State {
+		positions: Mutex::default(),
 		run: Mutex::new(Some(Run {
 			node: "brave-otter-k3m9q2xa".parse().unwrap(),
 			id: Uuid::new_v4(),
@@ -140,9 +142,10 @@ impl ActivationRepository for Repository {
 		&self,
 		_: &mut aidash_application::OutsideTx,
 		_: Uuid,
-		_: Option<StreamPosition>,
+		position: Option<StreamPosition>,
 	) -> Result<Vec<Obligation>> {
-		Err(unexpected())
+		self.0.positions.lock().unwrap().push(position);
+		Ok(Vec::new())
 	}
 	async fn published(
 		&self,
@@ -1364,4 +1367,105 @@ async fn the_time_a_scan_took_is_not_added_to_a_known_deadline() {
 
 	stop.send_replace(true);
 	worker.await.unwrap().unwrap();
+}
+
+struct Rotation {
+	connections: AtomicUsize,
+	fail_status: bool,
+}
+
+#[async_trait]
+impl ActivationConnector for Rotation {
+	async fn connect(&self) -> Result<Arc<dyn ActivationTransport>> {
+		Ok(Arc::new(RotatingTransport {
+			first: self.connections.fetch_add(1, Ordering::AcqRel) == 0,
+			read: AtomicBool::new(false),
+			fail_status: self.fail_status,
+		}))
+	}
+}
+
+struct RotatingTransport {
+	first: bool,
+	read: AtomicBool,
+	fail_status: bool,
+}
+
+#[async_trait]
+impl ActivationTransport for RotatingTransport {
+	fn rotation_due(&self) -> bool {
+		self.first && self.read.load(Ordering::Acquire)
+	}
+	fn disconnected(&self) -> bool {
+		false
+	}
+	fn connected(&self) -> bool {
+		true
+	}
+	async fn publish(&self, _: &Envelope, _: i64) -> Result<Publish> {
+		Err(unexpected())
+	}
+	async fn status(&self) -> Result<StreamStatus> {
+		self.read.store(true, Ordering::Release);
+		if !self.first && self.fail_status {
+			return Err(activation::unavailable());
+		}
+		Ok(StreamStatus {
+			position: StreamPosition {
+				created: if self.first {
+					"2026-10-04T00:00:00Z"
+				} else {
+					"2026-10-05T00:00:00Z"
+				}
+				.parse()
+				.unwrap(),
+				first_sequence: if self.first { 80 } else { 1 },
+			},
+			messages: 0,
+			bytes: 0,
+			oldest: None,
+			consumer_pending: None,
+		})
+	}
+	async fn fetch(&self) -> Result<Option<Box<dyn ActivationDelivery>>> {
+		Err(unexpected())
+	}
+}
+
+#[rstest]
+#[case(false, Some(1))]
+#[case(true, None)]
+#[tokio::test(start_paused = true)]
+async fn rotation_reads_the_replacement_stream_before_publication(
+	repository: Repository,
+	#[case] fail_status: bool,
+	#[case] expected: Option<u64>,
+) {
+	let mut runtime = driver(&repository);
+	Arc::get_mut(&mut runtime).unwrap().connector = Arc::new(Rotation {
+		connections: AtomicUsize::new(0),
+		fail_status,
+	});
+	let drains = Arc::new(aidash_application::task_group::RunDrains::new());
+	let slot = drains.service_slot("activation");
+	let (stop, stopping) = watch::channel(false);
+	let publisher = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			aidash_application::task_group::run_under_drain_slot(outside, &slot, move |child| {
+				Box::pin(runtime.run(child, stopping))
+			})
+			.await
+			.unwrap()
+			.unwrap();
+		},
+	));
+	let observe = async {
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		stop.send_replace(true);
+	};
+	tokio::join!(publisher, observe);
+	let positions = repository.0.positions.lock().unwrap();
+	assert_eq!(positions[0].map(|p| p.first_sequence), Some(80));
+	assert_eq!(positions[1].map(|p| p.first_sequence), expected);
 }

@@ -1784,7 +1784,10 @@ impl<'a> Executor<'a> {
 			}
 			// Only cancellation interrupts a summary: no input sequence is newer
 			// than `i64::MAX`, and new input does not change the summarized range.
-			let winner = group.join_first().await;
+			let winner = group
+				.join_first_unless_draining()
+				.await
+				.ok_or(Error::TransactionPending)?;
 			winner.apply_refusal_note();
 			let result = match winner.value {
 				SummaryRace::Interrupted(interrupted) => match interrupted {
@@ -2210,6 +2213,34 @@ impl<'a> Executor<'a> {
 				)
 				.await?;
 			return Ok(());
+		}
+		if !run.context.unresolved_independent_pages.is_empty()
+			&& matches!(
+				run.state,
+				RunState::Ready(_) | RunState::Thinking(_) | RunState::ToolCall(_)
+			) {
+			let resolved = match guard {
+				Some(authority) => authority.independent_page_origins(run).await?,
+				None => None,
+			};
+			let Some(pages) = resolved
+				.filter(|pages| pages.len() == run.context.unresolved_independent_pages.len())
+			else {
+				return Err(Error::AuthorityRefused(Box::new(AuthorityRefusal {
+					tool: "independent_reading".into(),
+					check: RefusalCheck::IndependentPage,
+					action: None,
+					subject: None,
+					call: None,
+				})));
+			};
+			run.context.independent_pages.extend(pages);
+			run.context.unresolved_independent_pages.clear();
+			// Reopen the step with the qualified context before even a tool
+			// already queued by the previous build can be dispatched.
+			return store
+				.save_run(run, token, RunEventKind::IndependentReadingRequired)
+				.await;
 		}
 		// Read before the retry state is cleared: this attempt may degrade an
 		// unavailable thread slot when it is the last one (ADR 0059).
@@ -2992,13 +3023,13 @@ impl<'a> Executor<'a> {
 					}
 				}
 				let mut shorter_batch = false;
-				if let Some(through) = rejected.as_ref().and_then(|last| last.shape.human_through) {
+				if let Some(last) = &rejected && let Some(through) = last.shape.human_through {
 					let supplied = new_messages
 						.iter()
 						.take_while(|(seq, _)| *seq <= through)
 						.count();
 					if supplied > 1 {
-						new_messages.truncate(supplied / 2);
+						new_messages.truncate(last.cause.human_retry_count(supplied));
 						shorter_batch = true;
 					}
 				}
@@ -3600,15 +3631,16 @@ impl<'a> Executor<'a> {
 					let infer_request = request.clone();
 					let mut infer_retry = std::mem::take(&mut plan_retry);
 					let run_id = run.id;
+					let (recheck, refusal) = InferenceRecheck::start(outside, guard, Some(std::sync::Arc::clone(&progress))).await?;
 					let mut group: aidash_application::TaskGroup<StepRace> = aidash_application::TaskGroup::new();
 					if let Err(error) = group.try_spawn_with_context(
 						outside,
 						independent_child_context(),
 						async move { StepRace::Interrupted(interruption_watch.await) },
 					) {
+						recheck.finish().await?;
 						return Err(Error::Conflict(error.to_string()));
 					}
-					let (recheck, refusal) = InferenceRecheck::start(outside, guard, Some(std::sync::Arc::clone(&progress))).await?;
 					if let Some(refusal) = refusal
 						&& let Err(error) = group.try_spawn_with_context(
 							outside,
@@ -3620,6 +3652,7 @@ impl<'a> Executor<'a> {
 						)
 					{
 						group.abort_and_join().await;
+						recheck.finish().await?;
 						return Err(Error::Conflict(error.to_string()));
 					}
 					let provider_scope = std::sync::Arc::clone(&task_scope);
@@ -3642,6 +3675,7 @@ impl<'a> Executor<'a> {
 							},
 						) {
 							group.abort_and_join().await;
+							recheck.finish().await?;
 							return Err(Error::Conflict(error.to_string()));
 						}
 						flush_group = Some(fg);
@@ -3682,14 +3716,18 @@ impl<'a> Executor<'a> {
 						if let Some(fg) = flush_group {
 							fg.abort_and_join().await;
 						}
+						recheck.finish().await?;
 						return Err(Error::Conflict(error.to_string()));
 					}
-					let winner = group.join_first().await;
+					let winner = group.join_first_unless_draining().await;
 					if let Some(fg) = flush_group {
 						fg.abort_and_join().await;
 					}
-					winner.apply_refusal_note()
-;
+					let Some(winner) = winner else {
+						recheck.finish().await?;
+						return Err(Error::TransactionPending);
+					};
+					winner.apply_refusal_note();
 					// Drain only a check that already started, never the next timer.
 					// The provider may have billed this response even if access was revoked.
 					let mut checked = recheck.finish().await;
@@ -4049,7 +4087,6 @@ impl<'a> Executor<'a> {
 					Box::new(budget.request(effective, &pinned).context)
 				});
 				if !result.tool_calls.is_empty() || !result.provider_activity.is_empty() {
-					context.goal_judging.consecutive_not_yet = 0;
 					run.recovery.plan_not_started_told = false;
 				}
 				run.context = context;
@@ -5822,6 +5859,14 @@ impl<'a> Executor<'a> {
                         } else { answer_at_deadline(home.as_ref(), id).await? };
 					}
 					let response = h.response.ok_or_else(||Error::Conflict("human request has not been answered".into()))?;
+					let progress = &mut run.context.goal_judging;
+					if progress.pending_goal_request == Some(id) {
+						progress.pending_goal_request = None;
+						if let Some(budget) = progress.budget.as_mut() {
+							budget.resume_after_human_answer(aidash_domain::goal::budget::HumanRequestId(id));
+							progress.consecutive_not_yet = budget.stalled();
+						}
+					}
 					match &mut waiting {
 						WaitingState::Approval {
 							approval:
@@ -6577,7 +6622,12 @@ impl InferenceRecheck {
 			return Ok(());
 		};
 		let _ = stop.send(());
-		let checked = group.join_first().await;
+		// The worker may have been retired while the check was running.
+		// Cancellation by its supervisor is neither approval nor a child panic.
+		let checked = group
+			.join_first_unless_draining()
+			.await
+			.ok_or(Error::TransactionPending)?;
 		match checked.value {
 			Some(_) => {
 				checked.apply_refusal_note();

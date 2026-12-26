@@ -1220,7 +1220,7 @@ async fn no_handoff_before_goal_and_question_goes_to_the_requester(
 			),
 			call(
 				"human_request",
-				json!({"kind":"QUESTION","prompt":"Which report?"}),
+				json!({"kind":"INFORMATION_REQUEST","prompt":"Which report?"}),
 			),
 		],
 	)
@@ -1252,7 +1252,7 @@ async fn no_handoff_before_goal_and_question_goes_to_the_requester(
 	assert!(
 		scenario.requests.lock().unwrap()[2]["messages"]
 			.to_string()
-			.contains("there is no participant to ask")
+			.contains("Omitting the participant field sends the question to the requester")
 	);
 }
 
@@ -2014,8 +2014,16 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		);
 	}
 
-	if host_return {
-		scenario.respond_with(|request| {
+	if host_return || via_queue {
+		scenario.respond_with(move |request| {
+			if let Some(read) = required_read(request)
+				.or_else(|| catch_up_reply(request, "Reviewing the receipts."))
+			{
+				return Some(read);
+			}
+			if via_queue {
+				return None;
+			}
 			request["tools"]
 				.as_array()
 				.is_some_and(|tools| {
@@ -2203,9 +2211,11 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		}
 		// The asking side may be parked while the grant travels; keep polling
 		// the receiver instead of failing on an idle worker tick.
-		if !source.worker_once().await.unwrap() && via_queue {
-			// The Judge releases the result after this pass's Node dispatches.
-			// Drive the server's next evaluation tick for the pending notice.
+		tick(&source).await;
+		if via_queue || host_return {
+			// Both Host Return and a settled item journal a pending Node
+			// delivery. Drive its post-commit dispatcher even when the
+			// source worker has more runnable work.
 			Box::pin(aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
 				&a, Utc::now(),
 			))
