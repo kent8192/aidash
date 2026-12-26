@@ -341,12 +341,8 @@ impl Invitations {
 				invitations::usable(tx, &input.tenant, &input.secret, false)
 					.await?
 					.ok_or_else(invalid_link)?;
-				let label = Tenant::objects()
-					.filter(Tenant::field_name().eq(input.tenant.clone()))
-					.all_with_db(tx)
-					.await?
-					.pop()
-					.and_then(|tenant| tenant.label);
+				let label =
+					crate::apps::identity::repositories::tenants::label(tx, &input.tenant).await?;
 				Ok(InvitationPreview {
 					tenant: input.tenant.clone(),
 					label,

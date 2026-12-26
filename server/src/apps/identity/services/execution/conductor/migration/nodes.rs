@@ -442,14 +442,8 @@ pub(crate) async fn start_coordination_in(
 		&start.migration_id,
 	)
 	.await?;
-	let record = domain::CoordinatorRecord::new(start, Utc::now()).map_err(|words| {
-		Error::ToolRefused(
-			MigrationRefusal::PlanRejected {
-				words: words.into(),
-			}
-			.refused(),
-		)
-	})?;
+	let record = domain::CoordinatorRecord::new(start, Utc::now())
+		.map_err(|words| Error::ToolRefused(MigrationRefusal::PlanRejected { words }.refused()))?;
 	let key = format!("{COORD_KEY_PREFIX}{}", record.migration_id);
 	let state = append_event(
 		tx,
@@ -1052,12 +1046,7 @@ async fn resolve_affected_node_targets(
 			)
 		})?;
 		let resolved = plan.resolve(&pieces).map_err(|words| {
-			Error::ToolRefused(
-				MigrationRefusal::PlanRejected {
-					words: words.into(),
-				}
-				.refused(),
-			)
+			Error::ToolRefused(MigrationRefusal::PlanRejected { words }.refused())
 		})?;
 		for src in resolved.selected(&pieces) {
 			affected.insert(src.holder);
@@ -1290,20 +1279,10 @@ async fn coordinate_for_topology_inner(
 			));
 		}
 		let plan = plan.resolve(&state.work.pieces()).map_err(|words| {
-			Error::ToolRefused(
-				MigrationRefusal::PlanRejected {
-					words: words.into(),
-				}
-				.refused(),
-			)
+			Error::ToolRefused(MigrationRefusal::PlanRejected { words }.refused())
 		})?;
 		state.work.clone().migrate(&doc, &plan).map_err(|words| {
-			Error::ToolRefused(
-				MigrationRefusal::PlanRejected {
-					words: words.into(),
-				}
-				.refused(),
-			)
+			Error::ToolRefused(MigrationRefusal::PlanRejected { words }.refused())
 		})?;
 		let (targets, stop_tasks) = resolve_affected_node_targets(
 			&mut **access.tx,
@@ -1684,14 +1663,9 @@ pub(super) async fn ensure_coordinated_in(
 			MigrationRefusal::LocalStopOrBudget.refused(),
 		));
 	}
-	record.commit(true, Utc::now()).map_err(|words| {
-		Error::ToolRefused(
-			MigrationRefusal::PlanRejected {
-				words: words.into(),
-			}
-			.refused(),
-		)
-	})?;
+	record
+		.commit(true, Utc::now())
+		.map_err(|words| Error::ToolRefused(MigrationRefusal::PlanRejected { words }.refused()))?;
 	saved
 		.change(
 			tx,

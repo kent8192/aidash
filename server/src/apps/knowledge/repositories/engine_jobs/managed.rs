@@ -894,6 +894,7 @@ async fn enqueue_source(
 			let _ = authorize(access).await?;
 			let mut lease = Lease::Inherited(access);
 			repository::lock_thread(&mut lease, thread, true).await?;
+			repository::bank_id(&mut lease, &bank, true).await?;
 			crate::semantic::native_memory::scope(store, &mut lease, &bank, "memory.write").await?;
 			let source = Evidence::DriveFile {
 				file: proof.clone(),
@@ -1006,6 +1007,7 @@ async fn enqueue_source(
 			true,
 		)
 		.await?;
+		repository::bank_id(&mut lease, &bank, true).await?;
 		crate::semantic::native_memory::scope(store, &mut lease, &bank, "memory.write").await?;
 		let policy =
 			crate::semantic::native_memory::policy(&mut lease, &bank.tenant, &provider).await?;
@@ -1207,6 +1209,52 @@ mod tests {
 			cursor
 		);
 		assert!(sources.is_empty());
+		access.finish(Ok(())).await.unwrap();
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn already_queued_succeeds_after_bank_id_creates_the_shared_bank(
+		#[future] database: DatabaseFixture,
+	) {
+		let db = database.await;
+		db.tenant("acme").await;
+		let store = Store::from_pool(
+			db.connection.clone().into_postgres().unwrap(),
+			aidash_domain::nodes::DeploymentId::parse("aidash://managed-bank").unwrap(),
+		)
+		.await
+		.unwrap();
+		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+		let thread = store
+			.create_thread(&scope, "alice", "Fresh thread")
+			.await
+			.unwrap();
+		let bank = Bank {
+			home: store.deployment.node(thread.node.clone()).to_string(),
+			tenant: "acme".into(),
+			thread: thread.id,
+			participant: None,
+		};
+		let mut access = Access::begin_subject(&store, "acme", "alice", false)
+			.await
+			.unwrap();
+		let mut lease = Lease::Inherited(&mut access);
+		repository::lock_thread(&mut lease, thread.id, true)
+			.await
+			.unwrap();
+		assert!(matches!(
+			already_queued(&mut lease, &bank, "source:fresh").await,
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible
+			))
+		));
+		repository::bank_id(&mut lease, &bank, true).await.unwrap();
+		assert!(
+			!already_queued(&mut lease, &bank, "source:fresh")
+				.await
+				.unwrap()
+		);
 		access.finish(Ok(())).await.unwrap();
 	}
 }
