@@ -4,74 +4,162 @@ use aidash_application::{
 	scratch::space_base::{StagingAction, StagingClaim},
 	tenancy::TenancyScope,
 };
+use chrono::{DateTime, Utc};
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, OnConflict, PostgresQueryBuilder, Query,
-	QueryStatementBuilder as _,
+	QueryStatementBuilder as _, SimpleExpr,
 };
 use sha2::{Digest as _, Sha256};
+use std::time::{Duration, Instant};
 
-pub(super) async fn apply(
-	store: &Store,
-	claim: &StagingClaim,
-	action: StagingAction,
-) -> Result<bool> {
+const CLAIM_TTL_SECS: i32 = 60;
+const CLAIM_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(super) fn claim_id(claim: &StagingClaim) -> Result<String> {
 	let key = serde_json::to_vec(&(
 		&claim.tenant,
 		claim.space,
 		&claim.endpoint,
 		claim.digest.to_string(),
 	))?;
-	let id = format!("{:x}", Sha256::digest(key));
-	let (sql, values) = match action {
-		StagingAction::Take => {
-			let source = Query::select()
-				.expr(Expr::value(id))
-				.expr(Expr::value(claim.tenant.clone()))
-				.expr(Expr::value(claim.space))
-				.expr(Expr::value(claim.owner))
-				.expr(crate::database::lease_deadline(60))
-				.to_owned();
-			// orm-query-exception: atomically replace only a lapsed claim with ON CONFLICT.
-			Query::insert()
-				.into_table(Alias::new("execution_staging_claims"))
-				.columns(["id", "tenant", "scratch_space_id", "owner", "until"].map(Alias::new))
-				.from_subquery(source)
-				.on_conflict(
-					OnConflict::column(Alias::new("id"))
-						.update_columns(["owner", "until"].map(Alias::new))
-						.action_and_where(
-							Expr::col((
-								Alias::new("execution_staging_claims"),
-								Alias::new("until"),
-							))
-							.lte(Expr::current_timestamp()),
-						)
-						.to_owned(),
-				)
-				.build(PostgresQueryBuilder)
-		}
-		// orm-query-exception: use the database clock for both the fence and deadline.
-		StagingAction::Renew => Query::update()
-			.table(Alias::new("execution_staging_claims"))
-			.value_expr(Alias::new("until"), crate::database::lease_deadline(60))
-			.and_where(Expr::col("id").eq(id))
-			.and_where(Expr::col("owner").eq(Expr::value(claim.owner)))
-			.and_where(Expr::col("until").gt(Expr::current_timestamp()))
-			.build(PostgresQueryBuilder),
-		// orm-query-exception: conditional delete fenced by owner with affected row count.
-		StagingAction::Release => Query::delete()
-			.from_table(Alias::new("execution_staging_claims"))
-			.and_where(Expr::col("id").eq(id))
-			.and_where(Expr::col("owner").eq(Expr::value(claim.owner)))
-			.build(PostgresQueryBuilder),
-	};
+	Ok(format!("{:x}", Sha256::digest(key)))
+}
+
+fn clock_deadline(seconds: i32) -> SimpleExpr {
+	SimpleExpr::CustomWithExpr(
+		"clock_timestamp() + make_interval(secs => ?)".into(),
+		vec![Expr::value(seconds).into()],
+	)
+}
+
+fn clock_now() -> SimpleExpr {
+	Expr::cust("clock_timestamp()")
+}
+
+pub(super) async fn apply(
+	store: &Store,
+	claim: &StagingClaim,
+	action: StagingAction,
+) -> Result<Option<Duration>> {
+	apply_with(store, claim, action, CLAIM_TTL_SECS, CLAIM_LOCK_TIMEOUT).await
+}
+
+pub(super) async fn apply_with(
+	store: &Store,
+	claim: &StagingClaim,
+	action: StagingAction,
+	ttl_secs: i32,
+	lock_timeout: Duration,
+) -> Result<Option<Duration>> {
+	let id = claim_id(claim)?;
 	let scope = TenancyScope::tenant(&claim.tenant)?;
-	let params = convert_values(values);
-	store
+	let outcome = store
 		.control_pool
 		.scoped(&scope, async |tx| {
-			Ok(tx.execute(&sql, params).await?.rows_affected == 1)
+			crate::database::authority_change::limit_locks(&mut **tx, lock_timeout).await?;
+			let until_row = match action {
+				StagingAction::Take => {
+					let source = Query::select()
+						.expr(Expr::value(id.clone()))
+						.expr(Expr::value(claim.tenant.clone()))
+						.expr(Expr::value(claim.space))
+						.expr(Expr::value(claim.owner))
+						.expr(clock_deadline(ttl_secs))
+						.to_owned();
+					// orm-query-exception: atomic insert-if-absent with post-lock clock_timestamp() and RETURNING.
+					let (insert_sql, insert_values) = Query::insert()
+						.into_table(Alias::new("execution_staging_claims"))
+						.columns(
+							["id", "tenant", "scratch_space_id", "owner", "until"].map(Alias::new),
+						)
+						.from_subquery(source)
+						.on_conflict(OnConflict::column(Alias::new("id")).do_nothing().to_owned())
+						.returning([Alias::new("until")])
+						.build(PostgresQueryBuilder);
+					if let Some(row) = crate::database::native::Executor::optional(
+						&mut **tx,
+						&insert_sql,
+						convert_values(insert_values),
+					)
+					.await?
+					{
+						Some(row)
+					} else {
+						// orm-query-exception: takeover evaluates clock_timestamp() after acquiring the row lock and returns the new expiry.
+						let (take_sql, take_values) = Query::update()
+							.table(Alias::new("execution_staging_claims"))
+							.value(Alias::new("owner"), claim.owner)
+							.value_expr(Alias::new("until"), clock_deadline(ttl_secs))
+							.and_where(Expr::col("id").eq(id.clone()))
+							.and_where(Expr::col("until").lte(clock_now()))
+							.returning([Alias::new("until")])
+							.build(PostgresQueryBuilder);
+						crate::database::native::Executor::optional(
+							&mut **tx,
+							&take_sql,
+							convert_values(take_values),
+						)
+						.await?
+					}
+				}
+				StagingAction::Renew => {
+					// orm-query-exception: renew evaluates post-lock wall-clock clock_timestamp() for both fence and deadline and returns expiry.
+					let (sql, values) = Query::update()
+						.table(Alias::new("execution_staging_claims"))
+						.value_expr(Alias::new("until"), clock_deadline(ttl_secs))
+						.and_where(Expr::col("id").eq(id.clone()))
+						.and_where(Expr::col("owner").eq(Expr::value(claim.owner)))
+						.and_where(Expr::col("until").gt(clock_now()))
+						.returning([Alias::new("until")])
+						.build(PostgresQueryBuilder);
+					crate::database::native::Executor::optional(
+						&mut **tx,
+						&sql,
+						convert_values(values),
+					)
+					.await?
+				}
+				StagingAction::Release => {
+					// orm-query-exception: conditional delete fenced by owner with affected row count.
+					let (sql, values) = Query::delete()
+						.from_table(Alias::new("execution_staging_claims"))
+						.and_where(Expr::col("id").eq(id.clone()))
+						.and_where(Expr::col("owner").eq(Expr::value(claim.owner)))
+						.build(PostgresQueryBuilder);
+					let removed = tx
+						.execute(&sql, convert_values(values))
+						.await?
+						.rows_affected == 1;
+					return Ok(removed.then(|| (Duration::ZERO, Instant::now())));
+				}
+			};
+			let Some(row) = until_row else {
+				return Ok(None);
+			};
+			let until: DateTime<Utc> = row.try_get("until")?;
+			let clock_sql = Query::select()
+				.expr(clock_now())
+				.to_string(PostgresQueryBuilder);
+			let db_now: DateTime<Utc> = crate::database::native::query_scalar(&clock_sql)
+				.scalar_one(&mut **tx)
+				.await?;
+			let remaining = (until - db_now).to_std().unwrap_or(Duration::ZERO);
+			Ok(Some((remaining, Instant::now())))
 		})
-		.await
+		.await;
+	match outcome {
+		Ok(Some((remaining, measured_at))) => {
+			if matches!(action, StagingAction::Release) {
+				Ok(Some(Duration::ZERO))
+			} else {
+				Ok(remaining
+					.checked_sub(measured_at.elapsed())
+					.filter(|left| !left.is_zero()))
+			}
+		}
+		Ok(None) => Ok(None),
+		Err(error) if error.has_database_code("55P03") => Ok(None),
+		Err(error) => Err(error),
+	}
 }

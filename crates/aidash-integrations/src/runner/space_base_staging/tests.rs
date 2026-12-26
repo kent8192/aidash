@@ -134,25 +134,82 @@ fn hex(bytes: &[u8]) -> String {
 	bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+struct ClaimBehavior {
+	ttl: Duration,
+	renew_override: Option<Duration>,
+	take_delay: Duration,
+	renew_delay: Duration,
+	release_delay: Duration,
+}
+
+impl Default for ClaimBehavior {
+	fn default() -> Self {
+		Self {
+			ttl: Duration::from_secs(60),
+			renew_override: None,
+			take_delay: Duration::ZERO,
+			renew_delay: Duration::ZERO,
+			release_delay: Duration::ZERO,
+		}
+	}
+}
+
 #[derive(Default)]
-struct Leases(AtomicUsize, Mutex<HashMap<String, Uuid>>);
+struct Leases(
+	AtomicUsize,
+	Mutex<HashMap<String, (Uuid, Instant)>>,
+	Mutex<ClaimBehavior>,
+);
+
 #[async_trait::async_trait]
 impl TaskPodDirectory for Leases {
-	async fn staging_claim(&self, claim: &StagingClaim, action: StagingAction) -> Result<bool> {
+	async fn staging_claim(
+		&self,
+		claim: &StagingClaim,
+		action: StagingAction,
+	) -> Result<Option<Duration>> {
+		let (ttl, renew_override, delay) = {
+			let cfg = self.2.lock().unwrap();
+			let delay = match action {
+				StagingAction::Take => cfg.take_delay,
+				StagingAction::Renew => cfg.renew_delay,
+				StagingAction::Release => cfg.release_delay,
+			};
+			(cfg.ttl, cfg.renew_override, delay)
+		};
+		if !delay.is_zero() {
+			tokio::time::sleep(delay).await;
+		}
 		let mut owners = self.1.lock().unwrap();
 		let key = claim.digest.to_string();
+		let now = Instant::now();
 		let current = owners.get(&key).copied();
 		Ok(match action {
-			StagingAction::Take if current.is_none() => {
-				owners.insert(key, claim.owner);
-				true
+			StagingAction::Take => {
+				if current.is_none_or(|(_, until)| until <= now) {
+					owners.insert(key, (claim.owner, now + ttl));
+					Some(ttl)
+				} else {
+					None
+				}
 			}
-			StagingAction::Renew => current == Some(claim.owner),
-			StagingAction::Release if current == Some(claim.owner) => {
-				owners.remove(&key);
-				true
+			StagingAction::Renew => {
+				if current.is_some_and(|(owner, until)| owner == claim.owner && until > now) {
+					let granted = renew_override.unwrap_or(ttl);
+					owners.insert(key, (claim.owner, now + granted));
+					Some(granted)
+				} else {
+					None
+				}
 			}
-			_ => false,
+			StagingAction::Release => {
+				if current.is_some_and(|(owner, _)| owner == claim.owner) {
+					owners.remove(&key);
+					Some(Duration::ZERO)
+				} else {
+					None
+				}
+			}
 		})
 	}
 	async fn lease(
@@ -199,6 +256,7 @@ fn fast() -> StagingConfig {
 		retry_pause: Duration::from_millis(5),
 		renew_every: Duration::ZERO,
 		start_grace: Duration::from_millis(1),
+		claim_release_timeout: Duration::from_millis(80),
 	}
 }
 
@@ -543,4 +601,219 @@ async fn independent_registries_send_each_blob_offset_only_once() {
 		);
 	}
 	assert!(rig.leases.1.lock().unwrap().is_empty());
+}
+
+struct DelayedBlobStore {
+	inner: Arc<dyn BlobStore>,
+	delay: Duration,
+	opens: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for DelayedBlobStore {
+	async fn put_if_absent(
+		&self,
+		tenant: &str,
+		digest: Digest,
+		size: u64,
+		data: aidash_application::ports::blob_store::BlobReader,
+	) -> Result<aidash_application::ports::blob_store::PutResult> {
+		self.inner.put_if_absent(tenant, digest, size, data).await
+	}
+
+	async fn get(
+		&self,
+		tenant: &str,
+		digest: Digest,
+		range: Option<std::ops::Range<u64>>,
+	) -> Result<Option<aidash_application::ports::blob_store::BlobReader>> {
+		self.opens.fetch_add(1, Ordering::SeqCst);
+		tokio::time::sleep(self.delay).await;
+		self.inner.get(tenant, digest, range).await
+	}
+
+	async fn exists(&self, tenant: &str, digest: Digest) -> Result<bool> {
+		self.inner.exists(tenant, digest).await
+	}
+
+	async fn delete(&self, tenant: &str, digest: Digest) -> Result<()> {
+		self.inner.delete(tenant, digest).await
+	}
+
+	async fn delete_tenant(&self, tenant: &str) -> Result<()> {
+		self.inner.delete_tenant(tenant).await
+	}
+
+	async fn put_if_absent_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		digest: Digest,
+		size: u64,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+		input: aidash_application::ports::blob_store::BlobReader,
+	) -> Result<aidash_application::ports::blob_store::PutResult> {
+		self.inner
+			.put_if_absent_at(io, tenant, digest, size, generation, input)
+			.await
+	}
+
+	async fn get_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		digest: Digest,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+		range: Option<std::ops::Range<u64>>,
+	) -> Result<Option<aidash_application::ports::blob_store::BlobReader>> {
+		self.inner
+			.get_at(io, tenant, digest, generation, range)
+			.await
+	}
+
+	async fn exists_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		digest: Digest,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+	) -> Result<bool> {
+		self.inner.exists_at(io, tenant, digest, generation).await
+	}
+
+	async fn delete_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		digest: Digest,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+	) -> Result<()> {
+		self.inner.delete_at(io, tenant, digest, generation).await
+	}
+
+	async fn stage_stream_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		input: aidash_application::ports::blob_store::BlobReader,
+	) -> Result<aidash_application::ports::blob_store::StagedBlob> {
+		self.inner.stage_stream_at(io, tenant, input).await
+	}
+
+	async fn publish_staged_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		staged: aidash_application::ports::blob_store::StagedBlob,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+	) -> Result<aidash_application::ports::blob_store::PutResult> {
+		self.inner.publish_staged_at(io, staged, generation).await
+	}
+
+	async fn abort_staged_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		staged: aidash_application::ports::blob_store::StagedBlob,
+	) -> Result<()> {
+		self.inner.abort_staged_at(io, staged).await
+	}
+}
+
+#[tokio::test]
+async fn slow_source_preparation_past_claim_ttl_completes_without_discarding_segment() {
+	let mut rig = rig_with_files(vec![vec![5; 12]]).await;
+	let delayed = Arc::new(DelayedBlobStore {
+		inner: rig.target.blobs.clone(),
+		delay: Duration::from_millis(140),
+		opens: AtomicUsize::new(0),
+	});
+	rig.target.blobs = delayed.clone();
+	// Claim expires at 90 ms while a single source open takes 140 ms (still under 1500 ms stall).
+	rig.leases.2.lock().unwrap().ttl = Duration::from_millis(90);
+	let staging = Staging::new(StagingConfig {
+		request_timeout: Duration::from_millis(30),
+		stall_after: Duration::from_millis(1500),
+		..fast()
+	});
+	assert_eq!(until_settled(&staging, &rig).await, Status::Complete);
+	// Manifest + 1 file = 2 blob opens total (never discarded and reopened on claim expiry).
+	assert_eq!(delayed.opens.load(Ordering::SeqCst), 2);
+	let file = digest_of(&rig.files[0]);
+	assert_eq!(rig.runner.blobs.lock().unwrap()[&file].data, rig.files[0]);
+}
+
+#[tokio::test]
+async fn insufficient_remaining_lease_refuses_patch_before_sending() {
+	let rig = rig_with_files(vec![vec![9; 12]]).await;
+	{
+		let mut cfg = rig.leases.2.lock().unwrap();
+		// Claim stays valid (60 s), so Take cannot replace it, while Renew returns only 20 ms
+		// (< request_timeout 100 ms + safety margin).
+		cfg.ttl = Duration::from_secs(60);
+		cfg.renew_override = Some(Duration::from_millis(20));
+	}
+	let staging = Staging::new(StagingConfig {
+		request_timeout: Duration::from_millis(100),
+		stall_after: Duration::from_millis(120),
+		..fast()
+	});
+	assert_eq!(until_settled(&staging, &rig).await, Status::Stalled);
+	assert!(rig.runner.patches.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn blocked_claim_take_renew_and_release_respect_progress_deadline() {
+	// 1. Blocked Take stalls within stall_after with zero source opens / PATCHes.
+	let mut take_rig = rig_with_files(vec![vec![3; 12]]).await;
+	let opens = Arc::new(DelayedBlobStore {
+		inner: take_rig.target.blobs.clone(),
+		delay: Duration::ZERO,
+		opens: AtomicUsize::new(0),
+	});
+	take_rig.target.blobs = opens.clone();
+	take_rig.leases.2.lock().unwrap().take_delay = Duration::from_secs(5);
+	let staging = Staging::new(StagingConfig {
+		request_timeout: Duration::from_millis(50),
+		stall_after: Duration::from_millis(120),
+		..fast()
+	});
+	let started = Instant::now();
+	assert_eq!(until_settled(&staging, &take_rig).await, Status::Stalled);
+	assert!(started.elapsed() < Duration::from_secs(2));
+	// Only the manifest was opened before Take blocked on the first file.
+	assert_eq!(opens.opens.load(Ordering::SeqCst), 1);
+	assert!(take_rig.runner.patches.lock().unwrap().is_empty());
+
+	// 2. Blocked Renew stalls within stall_after with zero PATCHes.
+	let renew_rig = rig_with_files(vec![vec![4; 12]]).await;
+	renew_rig.leases.2.lock().unwrap().renew_delay = Duration::from_secs(5);
+	let staging = Staging::new(StagingConfig {
+		request_timeout: Duration::from_millis(50),
+		stall_after: Duration::from_millis(120),
+		..fast()
+	});
+	let started = Instant::now();
+	assert_eq!(until_settled(&staging, &renew_rig).await, Status::Stalled);
+	assert!(started.elapsed() < Duration::from_secs(2));
+	assert!(renew_rig.runner.patches.lock().unwrap().is_empty());
+
+	// 3. Blocked Release after confirmed final PATCH still completes promptly with verified bytes.
+	let release_rig = rig_with_files(vec![vec![6; 12]]).await;
+	release_rig.leases.2.lock().unwrap().release_delay = Duration::from_secs(5);
+	let staging = Staging::new(StagingConfig {
+		request_timeout: Duration::from_millis(50),
+		stall_after: Duration::from_secs(2),
+		claim_release_timeout: Duration::from_millis(60),
+		..fast()
+	});
+	let started = Instant::now();
+	assert_eq!(
+		until_settled(&staging, &release_rig).await,
+		Status::Complete
+	);
+	assert!(started.elapsed() < Duration::from_secs(2));
+	let file = digest_of(&release_rig.files[0]);
+	assert_eq!(
+		release_rig.runner.blobs.lock().unwrap()[&file].data,
+		release_rig.files[0]
+	);
 }

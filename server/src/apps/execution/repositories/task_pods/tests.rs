@@ -2029,12 +2029,265 @@ async fn staging_claim_rejects_a_competing_sender_and_a_late_release(
 		owner: Uuid::new_v4(),
 		..first.clone()
 	};
-	assert!(rig.store.staging_claim(&first, Take).await.unwrap());
-	assert!(!rig.store.staging_claim(&other, Take).await.unwrap());
-	assert!(rig.store.staging_claim(&first, Renew).await.unwrap());
-	assert!(rig.store.staging_claim(&first, Release).await.unwrap());
-	assert!(rig.store.staging_claim(&other, Take).await.unwrap());
-	assert!(!rig.store.staging_claim(&first, Release).await.unwrap());
-	assert!(!rig.store.staging_claim(&first, Renew).await.unwrap());
-	assert!(rig.store.staging_claim(&other, Renew).await.unwrap());
+	assert!(
+		rig.store
+			.staging_claim(&first, Take)
+			.await
+			.unwrap()
+			.is_some()
+	);
+	assert!(
+		rig.store
+			.staging_claim(&other, Take)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	assert!(
+		rig.store
+			.staging_claim(&first, Renew)
+			.await
+			.unwrap()
+			.is_some()
+	);
+	assert!(
+		rig.store
+			.staging_claim(&first, Release)
+			.await
+			.unwrap()
+			.is_some()
+	);
+	assert!(
+		rig.store
+			.staging_claim(&other, Take)
+			.await
+			.unwrap()
+			.is_some()
+	);
+	assert!(
+		rig.store
+			.staging_claim(&first, Release)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	assert!(
+		rig.store
+			.staging_claim(&first, Renew)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	assert!(
+		rig.store
+			.staging_claim(&other, Renew)
+			.await
+			.unwrap()
+			.is_some()
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn staging_claim_renew_uses_post_lock_clock_and_rejects_expired_row_under_contention(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::scratch::space_base::{StagingAction::*, StagingClaim};
+	let db = database.await;
+	let rig = machines::Rig::new(&db, None).await;
+	let first = StagingClaim {
+		tenant: "acme".into(),
+		space: rig.space,
+		endpoint: "https://runner".into(),
+		digest: Digest::from_bytes([2; 32]),
+		owner: Uuid::new_v4(),
+	};
+	let other = StagingClaim {
+		owner: Uuid::new_v4(),
+		..first.clone()
+	};
+	let id = super::staging_claims::claim_id(&first).unwrap();
+	let taken = super::staging_claims::apply_with(
+		&rig.store,
+		&first,
+		Take,
+		1,
+		std::time::Duration::from_secs(2),
+	)
+	.await
+	.unwrap();
+	assert!(taken.is_some());
+
+	// Lock the claim row on a separate PostgreSQL connection before expiry,
+	// start A's Renew so its transaction begins BEFORE expiry, and hold the
+	// lock past expiry so post-lock clock_timestamp() must reject A's Renew.
+	use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
+	let mut locker = rig
+		.store
+		.control_pool
+		.begin(&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	// orm-query-exception: test locks a specific claim row via lock_order::scalar_one(LockMode::Update).
+	let mut lock_query = Query::select();
+	lock_query
+		.column(Alias::new("id"))
+		.from(Alias::new("execution_staging_claims"))
+		.and_where(Expr::col("id").eq(Expr::value(id.clone())));
+	let locked: String = crate::database::lock_order::scalar_one(
+		&mut *locker,
+		crate::database::lock_order::LockResource::ExecutionStagingClaims,
+		vec![crate::database::lock_order::LockKey::Text(id.clone())],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		lock_query,
+	)
+	.await
+	.unwrap();
+	assert_eq!(locked, id);
+
+	let store_a = rig.store.clone();
+	let claim_a = first.clone();
+	let renew_task = tokio::spawn(async move {
+		super::staging_claims::apply_with(
+			&store_a,
+			&claim_a,
+			Renew,
+			60,
+			std::time::Duration::from_secs(5),
+		)
+		.await
+	});
+	// Hold past the 1 s original expiry before releasing the row lock.
+	tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+	locker.commit().await.unwrap();
+
+	let renewed = renew_task.await.unwrap().unwrap();
+	assert!(
+		renewed.is_none(),
+		"post-lock clock_timestamp() must reject Renew after original expiry: {renewed:?}"
+	);
+
+	// Competing sender B now takes ownership with a fresh remaining lease.
+	let taken_b = super::staging_claims::apply_with(
+		&rig.store,
+		&other,
+		Take,
+		60,
+		std::time::Duration::from_secs(2),
+	)
+	.await
+	.unwrap();
+	assert!(
+		taken_b.is_some_and(|rem| rem > std::time::Duration::from_secs(30)),
+		"expected fresh >30s lease for B, got {taken_b:?}"
+	);
+	// Stale owner A cannot release or renew B's claim.
+	assert!(
+		super::staging_claims::apply_with(
+			&rig.store,
+			&first,
+			Release,
+			60,
+			std::time::Duration::from_secs(2),
+		)
+		.await
+		.unwrap()
+		.is_none()
+	);
+	assert!(
+		super::staging_claims::apply_with(
+			&rig.store,
+			&other,
+			Renew,
+			60,
+			std::time::Duration::from_secs(2),
+		)
+		.await
+		.unwrap()
+		.is_some()
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn staging_claim_lock_timeout_bounds_contended_take_renew_and_release(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::scratch::space_base::{StagingAction::*, StagingClaim};
+	let db = database.await;
+	let rig = machines::Rig::new(&db, None).await;
+	let first = StagingClaim {
+		tenant: "acme".into(),
+		space: rig.space,
+		endpoint: "https://runner".into(),
+		digest: Digest::from_bytes([3; 32]),
+		owner: Uuid::new_v4(),
+	};
+	let id = super::staging_claims::claim_id(&first).unwrap();
+	assert!(
+		super::staging_claims::apply_with(
+			&rig.store,
+			&first,
+			Take,
+			60,
+			std::time::Duration::from_secs(2),
+		)
+		.await
+		.unwrap()
+		.is_some()
+	);
+
+	use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
+	let mut locker = rig
+		.store
+		.control_pool
+		.begin(&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	// orm-query-exception: test locks a specific claim row via lock_order::scalar_one(LockMode::Update).
+	let mut lock_query = Query::select();
+	lock_query
+		.column(Alias::new("id"))
+		.from(Alias::new("execution_staging_claims"))
+		.and_where(Expr::col("id").eq(Expr::value(id.clone())));
+	let _: String = crate::database::lock_order::scalar_one(
+		&mut *locker,
+		crate::database::lock_order::LockResource::ExecutionStagingClaims,
+		vec![crate::database::lock_order::LockKey::Text(id.clone())],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		lock_query,
+	)
+	.await
+	.unwrap();
+
+	for action in [Take, Renew, Release] {
+		let started = std::time::Instant::now();
+		let res = super::staging_claims::apply_with(
+			&rig.store,
+			&first,
+			action,
+			60,
+			std::time::Duration::from_millis(120),
+		)
+		.await
+		.unwrap();
+		assert!(res.is_none());
+		assert!(started.elapsed() < std::time::Duration::from_secs(2));
+	}
+
+	locker.commit().await.unwrap();
+	assert!(
+		super::staging_claims::apply_with(
+			&rig.store,
+			&first,
+			Release,
+			60,
+			std::time::Duration::from_secs(2),
+		)
+		.await
+		.unwrap()
+		.is_some()
+	);
 }

@@ -1054,7 +1054,7 @@ impl aidash_application::scratch::space_base::TaskPodDirectory for Store {
 		&self,
 		claim: &aidash_application::scratch::space_base::StagingClaim,
 		action: aidash_application::scratch::space_base::StagingAction,
-	) -> aidash_application::Result<bool> {
+	) -> aidash_application::Result<Option<std::time::Duration>> {
 		staging_claims::apply(self, claim, action)
 			.await
 			.map_err(Into::into)

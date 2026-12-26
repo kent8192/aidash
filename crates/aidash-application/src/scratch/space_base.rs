@@ -95,7 +95,16 @@ pub enum StagingAction {
 #[async_trait::async_trait]
 pub trait TaskPodDirectory: Send + Sync {
 	/// A claim lasts 60 seconds. Only its current owner can renew or release it.
-	async fn staging_claim(&self, claim: &StagingClaim, action: StagingAction) -> Result<bool>;
+	/// On `Take` or `Renew`, returns a conservative lower bound on the remaining
+	/// lease duration after row-lock and commit delays, or `None` when another
+	/// sender owns the claim or lock contention prevented acquiring it.
+	/// On `Release`, returns `Some(Duration::ZERO)` when this owner removed its
+	/// own claim, or `None` when the claim had already lapsed or moved.
+	async fn staging_claim(
+		&self,
+		claim: &StagingClaim,
+		action: StagingAction,
+	) -> Result<Option<std::time::Duration>>;
 
 	/// Check both generations and ownership of this exact Layer in its Scratch
 	/// Space before issuing a lease, including for stopped-Pod cleanup.
