@@ -237,21 +237,23 @@ impl super::StepAuthority {
 				aidash_domain::ForbiddenReason::NotGranted,
 			));
 		}
-		// The harness opens the execution lease again before dispatching a tool.
-		let result = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| {
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				// The harness opens the execution lease again before dispatching a
+				// tool, inside the root its step runs under.
 				{
 					let mut slot = self.0.access.write().await;
 					super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
 				}
-				self.0
+				let result = self
+					.0
 					.conduct_from_tool(outside, f, run, operation, input, key)
-					.await
-			}),
-		)
-		.await;
-		self.0.access.write().await.release().await?;
-		result
+					.await;
+				self.0.access.write().await.release().await?;
+				result
+			},
+		))
+		.await
 	}
 
 	/// Ask a person what became of tool call `call`, as the Conductor's
@@ -305,20 +307,21 @@ impl super::StepAuthority {
 				aidash_domain::ForbiddenReason::NotGranted,
 			));
 		}
-		let result = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| {
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
 				{
 					let mut slot = self.0.access.write().await;
 					super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
 				}
-				self.0
+				let result = self
+					.0
 					.conduct_from_tool(outside, f, run, operation, input, key)
-					.await
-			}),
-		)
-		.await;
-		self.0.access.write().await.release().await?;
-		result
+					.await;
+				self.0.access.write().await.release().await?;
+				result
+			},
+		))
+		.await
 	}
 
 	/// Commit the same local handoff as the worker and lose just the volatile
@@ -470,13 +473,14 @@ impl super::StepAuthority {
 		reason: &str,
 		key: &str,
 	) -> Result<serde_json::Value> {
-		let result = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| {
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
 				{
 					let mut slot = self.0.access.write().await;
 					super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
 				}
-				self.0
+				let result = self
+					.0
 					.conduct_from_tool(
 						outside,
 						f,
@@ -485,12 +489,12 @@ impl super::StepAuthority {
 						serde_json::json!({"reason":reason}),
 						key,
 					)
-					.await
-			}),
-		)
-		.await;
-		self.0.access.write().await.release().await?;
-		result
+					.await;
+				self.0.access.write().await.release().await?;
+				result
+			},
+		))
+		.await
 	}
 }
 
