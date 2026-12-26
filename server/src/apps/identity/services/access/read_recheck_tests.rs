@@ -500,10 +500,16 @@ async fn closing_extraction_releases_only_an_ineligible_pending_journal(
 	let expected = |outcome: &str| ("Closed".to_owned(), outcome.to_owned(), false);
 	assert_eq!(journal().await, expected("pending"));
 	fx.set_policy(1, Some(("reader", "message.read"))).await;
-	assert!(matches!(
-		prepare().await,
-		Err(crate::Error::ForbiddenBecause(_))
-	));
+	let refused = prepare().await;
+	assert!(
+		matches!(
+			refused,
+			Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible
+			))
+		),
+		"{refused:?}"
+	);
 	assert_eq!(journal().await, expected("pending"));
 	fx.set_policy(2, None).await;
 
