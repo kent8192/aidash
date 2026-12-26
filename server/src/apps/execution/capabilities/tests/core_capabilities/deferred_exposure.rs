@@ -417,7 +417,8 @@ fn skill_named(context: &Value, name: &str) -> Vec<Value> {
 		.collect()
 }
 /// Total schema or skill definition bytes subject to exposure budgets,
-/// excluding preinstalled Memory Lookup tools (ADR 0241).
+/// excluding preinstalled Memory Lookup tools (ADR 0241). Every description of
+/// the requested `kind` must carry a valid string `alias` and integer `bytes`.
 fn described_budget_bytes(
 	described: &[Value],
 	kind: &str,
@@ -426,20 +427,24 @@ fn described_budget_bytes(
 	described
 		.iter()
 		.filter(|detail| detail["kind"] == kind)
-		.filter(|detail| {
-			detail["alias"]
+		.filter_map(|detail| {
+			let alias = detail["alias"]
 				.as_str()
-				.is_none_or(|alias| !MEMORY_LOOKUP.contains(&alias))
+				.unwrap_or_else(|| panic!("capability_describe missing alias: {detail}"));
+			let bytes = detail["bytes"].as_u64().unwrap_or_else(|| {
+				panic!("capability_describe missing bytes for {alias}: {detail}")
+			});
+			if MEMORY_LOOKUP.contains(&alias) {
+				return None;
+			}
+			if let Some((initial, want)) = exposed
+				&& initial.contains(alias) != want
+			{
+				return None;
+			}
+			Some(bytes as usize)
 		})
-		.filter(|detail| {
-			exposed.is_none_or(|(initial, want)| {
-				detail["alias"]
-					.as_str()
-					.is_some_and(|alias| initial.contains(alias) == want)
-			})
-		})
-		.filter_map(|detail| detail["bytes"].as_u64())
-		.sum::<u64>() as usize
+		.sum()
 }
 
 /// Page through every Discoverable capability, then describe capabilities of
@@ -687,7 +692,64 @@ async fn discover_exempts_memory_lookup_bytes_between_non_exempt_descriptions() 
 		second["choices"][0]["message"]["content"],
 		"Discovery complete."
 	);
+	// Valid mixed exemption control: exposed, exempt, and deferred descriptions
+	// split accurately without counting Memory Lookup bytes.
+	let initial = BTreeSet::from(["tool_a".to_owned(), "memory_read".to_owned()]);
+	let described = vec![
+		json!({"kind": "tool", "alias": "tool_a", "bytes": 5000}),
+		json!({"kind": "tool", "alias": "memory_read", "bytes": 4000}),
+		json!({"kind": "tool", "alias": "tool_b", "bytes": 4000}),
+	];
+	assert_eq!(described_budget_bytes(&described, "tool", None), 9000);
+	assert_eq!(
+		described_budget_bytes(&described, "tool", Some((&initial, true))),
+		5000
+	);
+	assert_eq!(
+		described_budget_bytes(&described, "tool", Some((&initial, false))),
+		4000
+	);
 	provider.verify();
+}
+
+#[test]
+#[should_panic(expected = "capability_describe missing alias")]
+fn described_budget_bytes_rejects_missing_alias() {
+	let context = json!({
+		"history": [
+			{
+				"kind": "tool",
+				"call": {"id": "search", "name": "capability_search", "arguments": {}},
+				"result": {"status": "done", "data": {"results": []}},
+			},
+			{
+				"kind": "tool",
+				"call": {"id": "desc", "name": "capability_describe", "arguments": {}},
+				"result": {"status": "done", "data": {"kind": "tool", "bytes": 100}},
+			},
+		]
+	});
+	let _: MockResponse = chat_response(1, discover(&context).unwrap_or(Reply::Text("done")));
+}
+
+#[test]
+#[should_panic(expected = "capability_describe missing bytes")]
+fn described_budget_bytes_rejects_missing_bytes() {
+	let context = json!({
+		"history": [
+			{
+				"kind": "tool",
+				"call": {"id": "search", "name": "capability_search", "arguments": {}},
+				"result": {"status": "done", "data": {"results": []}},
+			},
+			{
+				"kind": "tool",
+				"call": {"id": "desc", "name": "capability_describe", "arguments": {"alias": "tool_a"}},
+				"result": {"status": "done", "data": {"kind": "tool", "alias": "tool_a"}},
+			},
+		]
+	});
+	let _: MockResponse = chat_response(1, discover(&context).unwrap_or(Reply::Text("done")));
 }
 
 /// Tenants can no longer register memory providers (#1019), so an Agent
