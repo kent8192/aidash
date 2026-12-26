@@ -66,6 +66,7 @@ async fn file_read_opens_the_path_returned_by_drive_copy_in_the_same_run(#[futur
 	let copy = participant_tool_result(&p, &harness, &run.agent_id, "drive_copy", 0).await;
 	assert_eq!(copy["status"], "completed", "{copy}");
 	assert_eq!(copy["path"], "shared/drive/books/book.txt");
+	assert_eq!(copy["size"], bytes.len(), "{copy}");
 
 	p.runner.script([call(
 		"file_read",

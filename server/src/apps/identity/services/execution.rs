@@ -3785,11 +3785,10 @@ impl WorkerAuthority {
 				let mut placed = None;
 				let mut rounds = 0;
 				loop {
-					let access = Access::under_lease(outer.active_ref()?).await?;
 					match crate::apps::drives::tools::copy(
 						outside,
 						store,
-						access,
+						crate::apps::drives::tools::CopyAuthority::Worker(&mut outer),
 						run,
 						input.clone(),
 						placed.take(),
