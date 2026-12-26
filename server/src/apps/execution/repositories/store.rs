@@ -8676,7 +8676,6 @@ await? == "ACTIVE";
 		if changed == 0 {
 			return Err(Error::Conflict("worker lease lost".into()));
 		}
-		let mut intervention = intervention;
 		let (canonical_intervention_id, wake) = if active {
 			use aidash_domain::intervention::{Kind, Recovery};
 			// The status refresher only enumerates live dashboard origins. A

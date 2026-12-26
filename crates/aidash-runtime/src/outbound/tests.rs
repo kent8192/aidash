@@ -120,6 +120,26 @@ impl OutboundTransport for Repository {
 	}
 }
 
+/// The loop would log every later refusal and never work again.
+#[rstest]
+#[tokio::test]
+async fn the_loop_ends_when_its_token_may_not_go_on() {
+	let repository = Arc::new(Repository::new(0, false));
+	let (_stop, receiver) = watch::channel(false);
+	let ended = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			outside
+				.exclusive_disposing("lost session", async || ((), false))
+				.await;
+			run(outside, repository.clone(), repository.clone(), receiver).await
+		},
+	))
+	.await;
+	assert!(matches!(ended, Err(Error::TemporaryDatabase(_))));
+	assert_eq!(repository.scans.load(Ordering::SeqCst), 1);
+}
+
 #[rstest]
 #[tokio::test]
 async fn stopping_before_admission_does_not_scan_outbound_work() {

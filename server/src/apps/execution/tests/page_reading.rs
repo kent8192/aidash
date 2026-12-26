@@ -646,7 +646,16 @@ async fn web_request_stops_after_ten_redirects() {
 		))
 		.await;
 	assert!(
-		matches!(result, Err(aidash_application::Error::Invalid(_))),
+		matches!(
+			&result,
+			Err(aidash_application::Error::ToolRefused(refusal))
+				if matches!(
+					**refusal,
+					aidash_domain::tool::ReceiptRefusal::Outside(
+						aidash_domain::tool::outside::OutsideRefusal::WebTooManyRedirects
+					)
+				)
+		),
 		"{result:?}"
 	);
 	let last = format!("/hop/{}", hops - 1);
