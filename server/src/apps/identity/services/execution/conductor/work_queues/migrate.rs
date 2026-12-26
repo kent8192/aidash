@@ -61,23 +61,14 @@ pub(in super::super) async fn prefetch_recovery_files(
 	if !f.store.image_hold_recovery_enabled() {
 		return Ok(super::judge::storage::FetchedFiles::default());
 	}
-	let migrate_request_ids: BTreeSet<String> =
-		if matches!(op, "topology_apply" | "task_plan_apply") {
-			let ids: BTreeSet<String> = input["dispositions"]
-				.as_object()
-				.into_iter()
-				.flatten()
-				.filter_map(|(req_id, disposition)| {
-					(disposition.as_str() == Some("migrate_item")).then(|| req_id.clone())
-				})
-				.collect();
-			if ids.is_empty() {
-				return Ok(super::judge::storage::FetchedFiles::default());
-			}
-			ids
-		} else {
-			BTreeSet::new()
-		};
+	if op != aidash_domain::tool::conductor::BREAKER_RESUME {
+		let has_migrate = input["dispositions"]
+			.as_object()
+			.is_some_and(|map| map.values().any(|v| v.as_str() == Some("migrate_item")));
+		if !has_migrate {
+			return Ok(super::judge::storage::FetchedFiles::default());
+		}
+	}
 	let Some(targets) = crate::authorization::execution::with_run_access(
 		outside,
 		&f.store,
@@ -110,119 +101,159 @@ pub(in super::super) async fn prefetch_recovery_files(
 				return Ok(Vec::new());
 			}
 
-			let mut roots = plan::subnode_threads(&mut **access.tx, run.thread_id).await?;
-			if !roots.contains(&run.thread_id) {
-				roots.push(run.thread_id);
-			}
 			let mut candidates: Vec<(String, ItemExecution, Vec<EvidenceRequirement>)> = Vec::new();
 			if op == aidash_domain::tool::conductor::BREAKER_RESUME {
 				let Some(queue_name) = input["queue"].as_str() else {
 					return Ok(Vec::new());
 				};
 				let resume_key = format!("breaker-resume:{key}");
-				let mut matching_states = Vec::new();
-				for root in roots {
-					let Some(state) = super::super::saved(access, root).await? else {
-						continue;
+				// Reuse the exact `queue_team` selector (`seen` and live `works`
+				// precedence) and `image_recovery::preflight_resume` guard so
+				// prefetch picks the same live team as commit and skips storage
+				// I/O whenever the resume is ineligible (e.g. open requests).
+				let state =
+					match super::super::queue_team(access, run, queue_name, &resume_key).await {
+						Ok(state) => state,
+						Err(Error::Conflict(_) | Error::NotFound(_)) => return Ok(Vec::new()),
+						Err(err) => return Err(err),
 					};
-					if state.state.queues.contains_key(queue_name) {
-						if state.state.seen.contains_key(&resume_key) {
-							return Ok(Vec::new());
-						}
-						matching_states.push(state);
-					}
-				}
-				if matching_states.len() != 1 {
-					return Ok(Vec::new());
-				}
-				let state = matching_states.pop().unwrap();
-				if let Some(item_id) =
-					super::image_recovery::target_item(&state, queue_name, &resume_key)
+				let preflight = match super::image_recovery::preflight_resume(
+					access,
+					f,
+					run,
+					&state,
+					queue_name,
+					&resume_key,
+				)
+				.await
 				{
-					let doc = state.document.without_sources();
-					let balancing = doc.load_balancing.iter().find(|lb| lb.queue == queue_name);
-					if let Some(queue) = state.runtime.queues.get(queue_name)
-						&& let Some(row) = queue.state.items.get(item_id)
-						&& let Some(exec) = queue.executions.get(item_id)
-					{
-						let successor_reqs = balancing
-							.and_then(|lb| lb.effective_evidence(&row.spec).ok())
-							.unwrap_or_default();
-						candidates.push((row.output_dir.clone(), exec.clone(), successor_reqs));
-					}
+					Ok(Some(preflight)) => preflight,
+					Ok(None)
+					| Err(
+						Error::Conflict(_)
+						| Error::ToolRefused(_)
+						| Error::NotFound(_)
+						| Error::Invalid(_),
+					) => return Ok(Vec::new()),
+					Err(err) => return Err(err),
+				};
+				let doc = state.document.without_sources();
+				let balancing = doc.load_balancing.iter().find(|lb| lb.queue == queue_name);
+				if let Some(queue) = state.runtime.queues.get(queue_name)
+					&& let Some(row) = queue.state.items.get(&preflight.scope.item)
+					&& let Some(exec) = queue.executions.get(&preflight.scope.item)
+					&& row.attempts == preflight.scope.attempt
+					&& row.status == QueueItemStatus::Pending
+					&& row.judgment_hold
+					&& exec.held_image_reader.is_some()
+					&& exec
+						.pinned()
+						.and_then(|pin| i64::try_from(pin.revision).ok())
+						!= Some(state.revision)
+					&& let Some(Ok(successor_reqs)) =
+						balancing.map(|lb| lb.effective_evidence(&row.spec))
+				{
+					candidates.push((row.output_dir.clone(), exec.clone(), successor_reqs));
 				}
 			} else {
-				let ledger = requests::read(&mut **access.tx, run.thread_id).await?;
-				let mut exact_targets: BTreeSet<(Uuid, String, String, u32)> = BTreeSet::new();
-				for request in ledger.ledger.requests() {
-					if !migrate_request_ids.contains(&request.id().to_string()) {
-						continue;
-					}
-					if let aidash_domain::conductor_request::RequestOrigin::WorkQueueParticipant {
-						subnode,
-						queue,
-						item_id,
-						attempt,
-						..
-					} = request.origin()
-					{
-						exact_targets.insert((*subnode, queue.clone(), item_id.clone(), *attempt));
-					}
-				}
-				if exact_targets.is_empty() {
+				// Validate the exact active request/disposition scope read-only
+				// via `Resolution::prepare_read_only` before touching storage.
+				let resolution = match requests::resolution::Resolution::prepare_read_only(
+					access,
+					run,
+					input,
+					op == "topology_apply",
+				)
+				.await
+				{
+					Ok(Some(resolution)) => resolution,
+					Ok(None)
+					| Err(
+						Error::Conflict(_)
+						| Error::ToolRefused(_)
+						| Error::NotFound(_)
+						| Error::Invalid(_),
+					) => return Ok(Vec::new()),
+					Err(err) => return Err(err),
+				};
+				if resolution.migrate_scopes().is_empty() {
 					return Ok(Vec::new());
 				}
-				let applied_doc = (op == "topology_apply")
-					.then(|| input["document"].as_str())
-					.flatten()
-					.and_then(|raw| aidash_domain::topology::decode(raw).ok())
-					.map(|doc| doc.without_sources());
-				for root in roots {
-					let Some(state) = super::super::saved(access, root).await? else {
-						continue;
+				let root_saved = super::super::saved(access, run.thread_id).await?;
+				if !input["migration"].is_null() {
+					let Some(current) = root_saved.as_ref() else {
+						return Ok(Vec::new());
 					};
-					if op == "topology_apply"
-						&& root == run.thread_id
-						&& !input["migration"].is_null()
-						&& super::super::migration::replay(&state, input)
-							.ok()
-							.flatten()
-							.is_some()
+					if super::super::migration::replay(current, input)
+						.ok()
+						.flatten()
+						.is_some()
 					{
 						return Ok(Vec::new());
 					}
-					let Some(subnode_id) = state.subnode.map(|s| s.0) else {
+				}
+				let Ok(doc) =
+					aidash_domain::topology::decode(input["document"].as_str().unwrap_or(""))
+				else {
+					return Ok(Vec::new());
+				};
+				if let Some(old) = &root_saved
+					&& input["revision"].as_i64() != Some(old.revision)
+				{
+					return Ok(Vec::new());
+				}
+				let applied_doc = doc.without_sources();
+				for (target_subnode, scope, _) in resolution.migrate_scopes() {
+					let Some(thread) =
+						requests::team_card(&mut **access.tx, *target_subnode).await?
+					else {
 						continue;
 					};
-					let doc = applied_doc
-						.as_ref()
-						.filter(|_| root == run.thread_id)
-						.cloned()
-						.unwrap_or_else(|| state.document.without_sources());
-					for (target_subnode, queue_name, item_id, attempt) in &exact_targets {
-						if *target_subnode != subnode_id {
-							continue;
-						}
-						let Some(queue) = state.runtime.queues.get(queue_name) else {
-							continue;
-						};
-						let Some(row) = queue.state.items.get(item_id) else {
-							continue;
-						};
-						let Some(exec) = queue.executions.get(item_id) else {
-							continue;
-						};
-						if row.attempts == *attempt
-							&& row.status == QueueItemStatus::Pending
-							&& row.judgment_hold && exec.held_image_reader.is_some()
-						{
-							let balancing =
-								doc.load_balancing.iter().find(|lb| lb.queue == *queue_name);
-							let successor_reqs = balancing
-								.and_then(|lb| lb.effective_evidence(&row.spec).ok())
-								.unwrap_or_default();
-							candidates.push((row.output_dir.clone(), exec.clone(), successor_reqs));
-						}
+					let Some(state) = super::super::saved(access, thread).await? else {
+						continue;
+					};
+					if state.subnode.map(|s| s.0) != Some(*target_subnode) {
+						continue;
+					}
+					let Some(queue) = state.runtime.queues.get(&scope.queue) else {
+						continue;
+					};
+					let Some(row) = queue.state.items.get(&scope.item) else {
+						continue;
+					};
+					let Some(exec) = queue.executions.get(&scope.item) else {
+						continue;
+					};
+					if row.attempts != scope.attempt
+						|| row.status != QueueItemStatus::Pending
+						|| !row.judgment_hold
+						|| exec.held_image_reader.is_none()
+					{
+						continue;
+					}
+					if thread != run.thread_id
+						&& exec
+							.pinned()
+							.and_then(|pin| i64::try_from(pin.revision).ok())
+							== Some(state.revision)
+					{
+						continue;
+					}
+					let team_doc;
+					let effective_doc = if thread == run.thread_id {
+						&applied_doc
+					} else {
+						team_doc = state.document.without_sources();
+						&team_doc
+					};
+					let balancing = effective_doc
+						.load_balancing
+						.iter()
+						.find(|lb| lb.queue == scope.queue);
+					if let Some(Ok(successor_reqs)) =
+						balancing.map(|lb| lb.effective_evidence(&row.spec))
+					{
+						candidates.push((row.output_dir.clone(), exec.clone(), successor_reqs));
 					}
 				}
 			}

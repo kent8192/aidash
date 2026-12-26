@@ -512,18 +512,27 @@ pub(super) fn target_item<'a>(state: &'a Saved, queue: &str, key: &str) -> Optio
 	})
 }
 
-/// An isolated reader cannot ask the Conductor to migrate. Only an explicit
-/// queue_resume can initiate this path, under the same authorization as
-/// topology_apply. A request must still be named in resolves and dispositions.
-pub(crate) async fn resume(
+/// Validated target and ledger for an image-hold `queue_resume`, shared
+/// between read-only storage prefetch and commit-time [`resume`].
+pub(super) struct ResumePreflight {
+	pub(super) subnode: Uuid,
+	pub(super) scope: ItemScope,
+	pub(super) ledger: requests::CardLedger,
+}
+
+/// Shared read-only eligibility validation for image-hold `queue_resume`.
+/// Called before external storage prefetch so ineligible calls (including
+/// items with unsettled explicit Conductor Requests) never initiate storage
+/// fetches or surface storage errors first, and rechecked on commit inside
+/// [`resume`].
+pub(super) async fn preflight_resume(
 	access: &mut Access,
 	f: &Federation,
 	run: &Run,
 	state: &Saved,
 	queue: &str,
-	recovery_files: &super::judge::storage::FetchedFiles,
 	key: &str,
-) -> Result<Option<Value>> {
+) -> Result<Option<ResumePreflight>> {
 	let Some(item) = target_item(state, queue, key) else {
 		return Ok(None);
 	};
@@ -549,7 +558,7 @@ pub(crate) async fn resume(
 		item: item.to_owned(),
 		attempt: q.state.items[item].attempts,
 	};
-	let mut ledger = requests::read(&mut **access.tx, run.thread_id).await?;
+	let ledger = requests::read(&mut **access.tx, run.thread_id).await?;
 	if ledger
 		.ledger
 		.unsettled_in_item(subnode, &scope)
@@ -560,21 +569,45 @@ pub(crate) async fn resume(
 			"Resolve the item's requests explicitly with migrate_item.".into(),
 		));
 	}
+	Ok(Some(ResumePreflight {
+		subnode,
+		scope,
+		ledger,
+	}))
+}
+
+/// An isolated reader cannot ask the Conductor to migrate. Only an explicit
+/// queue_resume can initiate this path, under the same authorization as
+/// topology_apply. A request must still be named in resolves and dispositions.
+pub(crate) async fn resume(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	state: &Saved,
+	queue: &str,
+	recovery_files: &super::judge::storage::FetchedFiles,
+	key: &str,
+) -> Result<Option<Value>> {
+	let Some(mut preflight) = preflight_resume(access, f, run, state, queue, key).await? else {
+		return Ok(None);
+	};
 	let successor = migrate::migrate_item(
 		access,
 		f,
 		run,
-		&mut ledger,
+		&mut preflight.ledger,
 		migrate::ItemMigration {
-			subnode,
-			scope: &scope,
+			subnode: preflight.subnode,
+			scope: &preflight.scope,
 			migration: "Recover original page image capability",
 			key,
 		},
 		recovery_files,
 	)
 	.await?;
-	Ok(Some(
-		json!({"status":"resumed","item":item,"successor_task":successor}),
-	))
+	Ok(Some(json!({
+		"status": "resumed",
+		"item": preflight.scope.item,
+		"successor_task": successor,
+	})))
 }
