@@ -549,7 +549,15 @@ pub(super) async fn assemble(
 					source,
 					page,
 					participant,
-				} if participant == name => Some((source, *page)),
+				} if participant == name
+					&& !images.iter().any(|existing| {
+						existing.participant == *name
+							&& existing.page == *page
+							&& super::super::readings::matches_source(source, &existing.source)
+					}) =>
+				{
+					Some((source, *page))
+				}
 				_ => None,
 			})
 			.collect();

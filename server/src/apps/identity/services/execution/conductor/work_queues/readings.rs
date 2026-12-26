@@ -84,22 +84,6 @@ pub(super) fn remaining(exec: &ItemExecution, who: &str) -> Vec<(EvidenceSource,
 	assigned
 }
 
-/// Whether `who` still owes any required `IndependentReading` receipt under
-/// the current pin. Used by migration progress reset to stay aligned with
-/// `ItemExecution::prepare_image_recovery` (ADR 0238 §6).
-pub(super) fn has_unsatisfied_independent_reading(exec: &ItemExecution, who: &str) -> bool {
-	exec.evidence_requirements().iter().any(|req| match req {
-		EvidenceRequirement::IndependentReading {
-			source,
-			page,
-			participants,
-		} if participants.iter().any(|p| p == who) => {
-			!committed(exec, &exec.readings, who, source, *page)
-		}
-		_ => false,
-	})
-}
-
 /// Authorized accepted `PageImageSelection` views per verified `ItemSource`
 /// for one seat, unioning live and preserved historical Runs after enforcing
 /// the same original Task/Run, locality, visibility, revocation, and Drive
@@ -110,7 +94,11 @@ pub(super) struct AuthorizedImageEvidence {
 }
 
 impl AuthorizedImageEvidence {
-	fn has_authorized_reading(&self, origin: &ItemSource, image: &PageImageSelection) -> bool {
+	pub(super) fn has_authorized_reading(
+		&self,
+		origin: &ItemSource,
+		image: &PageImageSelection,
+	) -> bool {
 		self.entries
 			.iter()
 			.any(|(seen, images)| seen == origin && images.contains(image))

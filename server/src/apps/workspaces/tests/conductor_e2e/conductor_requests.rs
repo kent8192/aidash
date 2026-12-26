@@ -47,6 +47,8 @@ struct Script {
 	known: Vec<String>,
 	queue_members: BTreeSet<String>,
 	conductor_prompts: Vec<String>,
+	/// Every judge prompt body captured by the scripted provider.
+	judge_prompts: Vec<String>,
 	/// Every request text a Participant (or an item seat, `id/item`) read.
 	prompts: BTreeMap<String, Vec<String>>,
 	/// The tools of a Participant's last request.
@@ -119,7 +121,11 @@ fn install(scenario: &Scenario, script: Shared) {
 			if text.contains("\"previous_item_ids\":") {
 				return execution_summary_reply(body, "The items are summarised.");
 			}
-			return text.contains("You judge whether").then(|| say(MET_JSON));
+			if text.contains("You judge whether") {
+				script.lock().unwrap().judge_prompts.push(text);
+				return Some(say(MET_JSON));
+			}
+			return None;
 		}
 		let mut script = script.lock().unwrap();
 		if tools.iter().any(|name| {
@@ -6575,4 +6581,296 @@ async fn image_hold_recovery_phase_one_flag_refuses_held_migration_until_enabled
 		},
 	)
 	.await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn revoked_preserved_independent_reading_withdraws_only_revoked_page_and_completes_without_revoked_source(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let source = json!({"kind":"reference","path":"books/book.pdf"});
+	let ref_source = MediaSourceRef::Reference {
+		path: "books/book.pdf".into(),
+	};
+	let mut team = ocr_topology();
+	for index in [1, 2] {
+		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
+		team["participants"][index]["model"] = json!("page-model@1.0.0");
+	}
+	team["threads"][1]["ask"] = json!([]);
+	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
+	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
+		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
+		"why":"Reviewer passes the compared pages to collector"});
+	team["load_balancing"][0]["evidence_requirements"] = [1, 2]
+		.map(|page| {
+			json!({"kind":"independent_reading","source":source,"page":page,
+				"participants":["reader","reviewer"]})
+		})
+		.into_iter()
+		.collect();
+	let reading = |page: u32, text: &str| {
+		call(
+			"work_return",
+			json!({"content":text,"independent_reading":{"source":source,"page":page}}),
+		)
+	};
+	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
+	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	script.conductor = opening(&team);
+	script.brain = Some(holding());
+	script.member(
+		"feeder",
+		[
+			call(
+				"queue_enqueue",
+				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
+					{"item_id":"book","instruction":"Read pages 1 and 2."}
+				]}),
+			),
+			say("Queued book."),
+		],
+	);
+	script.seat(
+		"reader",
+		"book",
+		[
+			reading(1, "Reader attempt-1 v1 page 1."),
+			reading(2, "Reader attempt-1 v1 page 2."),
+			reading(2, "Reader attempt-2 v2 page 2."),
+			reading(1, "Reader attempt-3 replacement v1 page 1."),
+			call("pass", json!({"content":"Reader finished pages 1 and 2."})),
+			say("Reader done."),
+		],
+	);
+	script.seat(
+		"reviewer",
+		"book",
+		[
+			reading(2, "Reviewer attempt-2 v2 page 2."),
+			reading(1, "Reviewer attempt-3 v1 page 1."),
+			reading(2, "Reviewer attempt-3 v2 page 2."),
+			call(
+				"pass",
+				json!({"content":"Reviewer finished comparing pages 1 and 2."}),
+			),
+			say("Reviewer done."),
+		],
+	);
+	let (s, shared) = open(&fixture, script).await;
+	super::topology::register_image_reader(&s).await;
+	drive(&s, "both initial readers start", || async {
+		item_seat_runs(&s, "book", "reader").await.len() == 1
+			&& item_seat_runs(&s, "book", "reviewer").await.len() == 1
+	})
+	.await;
+	let reader_run = item_seat_runs(&s, "book", "reader").await.pop().unwrap();
+	let reviewer_run = item_seat_runs(&s, "book", "reviewer").await.pop().unwrap();
+	pause_run_on_media_route(&s, reviewer_run.id).await;
+	show_reference_pages(&s, reader_run.id, &[1, 2], "v1").await;
+	drive(&s, "reader commits v1 pages 1 and 2", || async {
+		receipts(&run(&s, reader_run.id).await, "work_return").len() == 2
+	})
+	.await;
+	until_holding(&s).await;
+
+	// First recovery: upgrade reviewer to page-model@2.0.0.
+	for _ in 0..3 {
+		testing::work_queue_evaluation_pass(&s.runtime, Utc::now())
+			.await
+			.unwrap();
+	}
+	register_page_model_version(&s, "2.0.0").await;
+	let mut repaired_v2 = team.clone();
+	repaired_v2["participants"][2]["model"] = json!("page-model@2.0.0");
+	let (authority, root) = authority(&s).await;
+	authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"topology_apply",
+			json!({"revision":1,"document":repaired_v2.to_string()}),
+			"repair-v2-revoked-independent-reading",
+		)
+		.await
+		.unwrap();
+	authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"queue_resume",
+			json!({"queue":PAGES_QUEUE}),
+			"resume-v2-revoked-independent-reading",
+		)
+		.await
+		.unwrap();
+	drive(&s, "attempt-2 reviewer spawns", || async {
+		item_seat_runs(&s, "book", "reviewer")
+			.await
+			.iter()
+			.any(|r| r.id != reviewer_run.id)
+	})
+	.await;
+	let succ_reviewer = item_seat_runs(&s, "book", "reviewer")
+		.await
+		.into_iter()
+		.find(|r| r.id != reviewer_run.id)
+		.unwrap();
+	// Attempt 2: succ_reviewer submits v2 page 2 (withdrawing only page 2), so
+	// valid_reader commits v2 page 2 while reader_run still owns v1 page 1.
+	show_reference_pages(&s, succ_reviewer.id, &[2], "v2").await;
+	drive(&s, "succ_reviewer withdraws page 2", || async {
+		!receipts(&run(&s, succ_reviewer.id).await, "work_return").is_empty()
+	})
+	.await;
+	set_run_control(&s, succ_reviewer.id, "PAUSED", "tenant").await;
+	testing::work_queue_evaluation_pass(&s.runtime, Utc::now())
+		.await
+		.unwrap();
+	let valid_reader = item_seat_runs(&s, "book", "reader")
+		.await
+		.into_iter()
+		.find(|r| r.id != reader_run.id)
+		.expect("valid_reader must spawn for withdrawn page 2");
+	assert_eq!(
+		valid_reader.context.independent_pages,
+		vec![(ref_source.clone(), 2)]
+	);
+	show_reference_pages(&s, valid_reader.id, &[2], "v2").await;
+	drive(&s, "valid_reader commits v2 page 2", || async {
+		!receipts(&run(&s, valid_reader.id).await, "work_return").is_empty()
+	})
+	.await;
+
+	// Second recovery hold on succ_reviewer before page 1.
+	pause_run_on_media_route(&s, succ_reviewer.id).await;
+	for _ in 0..3 {
+		testing::work_queue_evaluation_pass(&s.runtime, Utc::now())
+			.await
+			.unwrap();
+	}
+	assert_eq!(
+		item_record(&s.card().await, PAGES_QUEUE, "book")["wait_reason"],
+		"Judgment Hold"
+	);
+
+	// Revoke ONLY attempt-1 reader_run (the source of page 1); valid_reader (page 2) stays valid.
+	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query(
+		"INSERT INTO egress_run_revocations (run_id, tenant, revoked_at, reason) \
+		 VALUES ($1, 'acme', now(), 'read_refused')",
+	)
+	.bind(reader_run.id)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	register_page_model_version(&s, "3.0.0").await;
+	let mut repaired_v3 = repaired_v2.clone();
+	repaired_v3["participants"][2]["model"] = json!("page-model@3.0.0");
+	authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"topology_apply",
+			json!({"revision":2,"document":repaired_v3.to_string()}),
+			"repair-v3-revoked-independent-reading",
+		)
+		.await
+		.unwrap();
+	let resumed = authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"queue_resume",
+			json!({"queue":PAGES_QUEUE}),
+			"resume-v3-revoked-independent-reading",
+		)
+		.await
+		.unwrap();
+	assert_eq!(resumed["status"], "resumed", "{resumed}");
+
+	// Attempt 3: replacement_reader spawns assigned ONLY revoked page 1 while
+	// unchanged valid_reader page 2 stays preserved.
+	let replacement_reader = item_seat_runs(&s, "book", "reader")
+		.await
+		.into_iter()
+		.find(|r| r.id != reader_run.id && r.id != valid_reader.id)
+		.expect("replacement_reader must spawn for revoked page 1");
+	assert_eq!(
+		replacement_reader.context.independent_pages,
+		vec![(ref_source.clone(), 1)],
+		"only revoked page 1 must be reassigned; valid page 2 must be preserved"
+	);
+	// No ordinary item input or peer message may reach replacement_reader before
+	// it commits its new page-1 receipt.
+	let pre_receipt_inputs: Vec<String> = s
+		.runtime
+		.store
+		.run_inputs(&TEST_FIXTURE, replacement_reader.id)
+		.await
+		.unwrap()
+		.into_iter()
+		.map(|input| input.content)
+		.collect();
+	assert!(
+		!pre_receipt_inputs.iter().any(|text| {
+			text.contains("Read pages 1 and 2.")
+				|| text.contains("Reviewer attempt-2")
+				|| text.contains("Reader attempt-2")
+		}),
+		"ordinary item or peer input must not leak before replacement_reader commits page 1: {pre_receipt_inputs:?}"
+	);
+
+	let succ_reviewer_2 = item_seat_runs(&s, "book", "reviewer")
+		.await
+		.into_iter()
+		.find(|r| r.id != reviewer_run.id && r.id != succ_reviewer.id)
+		.expect("attempt-3 reviewer must spawn");
+	// Show ONLY page 1 to replacement_reader (proving page 2 is not re-read).
+	show_reference_pages(&s, replacement_reader.id, &[1], "v1").await;
+	show_reference_pages(&s, succ_reviewer_2.id, &[1], "v1").await;
+	show_reference_pages(&s, succ_reviewer_2.id, &[2], "v2").await;
+
+	drive(
+		&s,
+		"book completes using replacement page 1 and preserved valid page 2",
+		|| async {
+			let card = s.card().await;
+			item_record(&card, PAGES_QUEUE, "book")["status"] == "completed"
+		},
+	)
+	.await;
+	assert_eq!(
+		receipts(&run(&s, replacement_reader.id).await, "work_return").len(),
+		1,
+		"replacement_reader must commit only revoked page 1 without re-reading page 2"
+	);
+	let judge_prompts = shared.lock().unwrap().judge_prompts.clone();
+	assert!(
+		!judge_prompts.is_empty(),
+		"judge must evaluate the completed item"
+	);
+	let last_judge_prompt = judge_prompts.last().unwrap();
+	assert!(
+		!last_judge_prompt.contains(&reader_run.id.to_string()),
+		"revoked reader_run {} must not appear in judgment packet: {last_judge_prompt}",
+		reader_run.id
+	);
+	assert!(
+		last_judge_prompt.contains(&replacement_reader.id.to_string())
+			&& last_judge_prompt.contains(&valid_reader.id.to_string()),
+		"judgment packet must include both replacement_reader and preserved valid_reader"
+	);
+	let card = s.card().await;
+	let q = queue_summary(&card, PAGES_QUEUE);
+	assert_eq!(q["circuit_broken"], false, "{q}");
+	assert_eq!(q["failed"], 0, "{q}");
 }

@@ -324,6 +324,10 @@ impl PreservedOrigins {
 			self.0.push((task, source));
 		}
 	}
+
+	pub fn retain_sources<F: FnMut(&ItemSource) -> bool>(&mut self, mut keep: F) {
+		self.0.retain(|(_, source)| keep(source));
+	}
 }
 
 /// Isolated durable runtime state for one Work Queue Item's internal Topology (ADR 0209).
@@ -727,7 +731,7 @@ impl ItemExecution {
 				_ => {}
 			}
 		}
-		all_readers.insert(held_reader);
+		all_readers.insert(held_reader.clone());
 
 		let mut unsatisfied_readers = BTreeSet::new();
 		for name in &all_readers {
@@ -736,8 +740,51 @@ impl ItemExecution {
 			}
 		}
 		for name in &unsatisfied_readers {
-			self.replace_participant(name);
-			self.preserved_readers.remove(name);
+			let retained_origins: Vec<ItemSource> = self
+				.readings
+				.iter()
+				.filter(|r| {
+					r.participant == *name
+						&& if name == &held_reader {
+							self.preserved_readers
+								.get(name)
+								.is_some_and(|origins| origins.contains_source(&r.origin))
+						} else {
+							self.reading_source(name, &r.origin)
+						}
+				})
+				.map(|r| r.origin.clone())
+				.collect();
+			if retained_origins.is_empty() {
+				self.replace_participant(name);
+				self.preserved_readers.remove(name);
+			} else {
+				// Some prior pages remain valid while other pages were
+				// withdrawn (e.g., revoked origin). Keep only the surviving
+				// readings and their origins so revoked provenance is pruned
+				// and the successor starts isolated for the remaining pages.
+				self.readings
+					.retain(|r| r.participant != *name || retained_origins.contains(&r.origin));
+				if name != &held_reader
+					&& let Some(current) = self
+						.participants
+						.get(name)
+						.and_then(ItemParticipant::source)
+					&& retained_origins.contains(&current)
+				{
+					self.preserved_readers
+						.entry(name.clone())
+						.or_default()
+						.insert(task, current);
+				}
+				if let Some(origins) = self.preserved_readers.get_mut(name) {
+					origins.retain_sources(|src| retained_origins.contains(src));
+					if origins.is_empty() {
+						self.preserved_readers.remove(name);
+					}
+				}
+				self.replace_participant_keeping_readings(name);
+			}
 		}
 		for reading in &self.readings {
 			let name = &reading.participant;
@@ -802,7 +849,7 @@ impl ItemExecution {
 		self.push_event("retry", None, None, None, None, None, None);
 	}
 
-	pub fn replace_participant(&mut self, name: &str) {
+	fn replace_participant_keeping_readings(&mut self, name: &str) {
 		if let Some(old) = self
 			.participants
 			.get(name)
@@ -822,6 +869,10 @@ impl ItemExecution {
 		}
 		self.participant_outputs.remove(name);
 		self.output_sources.remove(name);
+	}
+
+	pub fn replace_participant(&mut self, name: &str) {
+		self.replace_participant_keeping_readings(name);
 		self.readings.retain(|r| r.participant != name);
 	}
 

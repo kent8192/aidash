@@ -16,7 +16,11 @@ use aidash_domain::{
 	agent_result::{ConductorNotice, HostNotice, NoticeText, QueueNotice},
 	conductor_request::{ConductorRequestLedger, ItemScope, LedgerCommand},
 	lost_call::ConfirmedOutcome,
-	topology::{EvidenceRequirement, journal::AttemptRecord, work_queue::execution::CarriedText},
+	topology::{
+		EvidenceRequirement,
+		journal::AttemptRecord,
+		work_queue::execution::{CarriedText, ItemSource},
+	},
 };
 
 /// What one seat that carries the item on takes with it.
@@ -140,6 +144,7 @@ pub(crate) async fn migrate_item(
 	let mut seats = carried_seats(&ledger.ledger, subnode_id, scope, &exec);
 	let mut replaced_image_readers = BTreeSet::new();
 	let mut outstanding_image_readers = BTreeSet::new();
+	let mut withdrawn_readings: Vec<(String, ItemSource, u32)> = Vec::new();
 	if recovering {
 		// Validate identity even for a finished reader. A successor may not
 		// inherit a different Agent's receipts under the same seat name.
@@ -156,6 +161,23 @@ pub(crate) async fn migrate_item(
 		for name in &page_readers {
 			holders.entry(name.clone()).or_default();
 			let authorized = readings::authorized_image_evidence(access, f, &exec, name).await?;
+			let mut has_retained_valid_reading = false;
+			for reading in exec.readings.iter().filter(|r| r.participant == *name) {
+				if !authorized.has_authorized_reading(&reading.origin, &reading.image) {
+					withdrawn_readings.push((
+						name.clone(),
+						reading.origin.clone(),
+						reading.image.page,
+					));
+				} else if Some(name.as_str()) != exec.held_image_reader.as_deref()
+					|| exec
+						.preserved_readers
+						.get(name)
+						.is_some_and(|origins| origins.contains_source(&reading.origin))
+				{
+					has_retained_valid_reading = true;
+				}
+			}
 			if readings::has_unsatisfied_image_evidence_for(
 				&exec,
 				&successor_evidence,
@@ -164,20 +186,19 @@ pub(crate) async fn migrate_item(
 			) {
 				outstanding_image_readers.insert(name.clone());
 				seats.entry(name.clone()).or_default();
-				// Only wipe a reader's prior first-reading progress when its
-				// required independent readings were unsatisfied under the old
-				// pin (or it had no independent readings to preserve and owed
-				// old PageImage evidence). A finished reader that gets a new
-				// page requirement in the successor revision keeps its existing
-				// receipts and is restarted solely for the added pages.
-				if readings::has_unsatisfied_independent_reading(&exec, name)
-					|| (readings::pages(&exec, name).is_empty()
-						&& readings::has_unsatisfied_image_evidence_for(
-							&exec,
-							exec.evidence_requirements(),
-							&authorized,
-							name,
-						)) {
+				// Fully wipe a seat's prior progress only when it has no valid
+				// surviving independent reading to preserve and still owed old
+				// image evidence. When some pages remain valid (e.g., an added
+				// page in the successor pin or one revoked page alongside valid
+				// other pages), keep the valid readings and withdraw only the
+				// unauthorized receipts so the successor reads just what is owed.
+				if !has_retained_valid_reading
+					&& readings::has_unsatisfied_image_evidence_for(
+						&exec,
+						exec.evidence_requirements(),
+						&authorized,
+						name,
+					) {
 					replaced_image_readers.insert(name.clone());
 				}
 			}
@@ -372,6 +393,28 @@ pub(crate) async fn migrate_item(
 							.and_then(ItemParticipant::source),
 						name,
 					);
+				}
+				if !withdrawn_readings.is_empty() {
+					prog.readings.retain(|r| {
+						!withdrawn_readings.iter().any(|(who, origin, page)| {
+							r.participant == *who && r.origin == *origin && r.image.page == *page
+						})
+					});
+					for (who, _, _) in &withdrawn_readings {
+						push_progress_event(
+							prog,
+							"reading_withdrawn",
+							Some(who.clone()),
+							None,
+							None,
+							None,
+							None,
+							Some(
+								"A preserved independent reading lost authorization and must be re-read."
+									.into(),
+							),
+						);
+					}
 				}
 				prog.pending_notices.extend(notices);
 				for (seat, texts) in texts {
