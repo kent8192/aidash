@@ -326,6 +326,7 @@ struct State {
 	/// The Duty script the Run executes instead of a model (#1011).
 	duty_script: aidash_domain::duties::scripts::TaskScript,
 	outage_turn: Mutex<aidash_application::ports::activation::OutageTurn>,
+	goal_attachment_digests: Mutex<VecDeque<Vec<aidash_domain::goal::evidence::AttachmentDigest>>>,
 }
 impl Backend {
 	fn record(&self, name: &'static str) {
@@ -1911,6 +1912,40 @@ impl ExecutionEnvironment for Backend {
 		self.0.provider_configs.lock().unwrap().push(model);
 		Ok(Arc::new(self.clone()))
 	}
+	async fn goal_evidence(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		goal: Option<&str>,
+		_attachments: &[String],
+	) -> Result<aidash_domain::goal::evidence::Evidence> {
+		let attachment_digests = self
+			.0
+			.goal_attachment_digests
+			.lock()
+			.unwrap()
+			.pop_front()
+			.unwrap_or_default();
+		let attachments = attachment_digests
+			.iter()
+			.map(|digest| aidash_domain::goal::evidence::Attachment {
+				name: digest.name.clone(),
+				bytes: digest.bytes,
+			})
+			.collect();
+		Ok(aidash_domain::goal::evidence::Evidence {
+			publishes: run.context.publish_failures.iter().rev().cloned().collect(),
+			attachments,
+			attachment_digests,
+			commands: goal
+				.map(aidash_domain::goal::evidence::named_commands)
+				.unwrap_or_default()
+				.into_iter()
+				.map(|command| (command, None))
+				.collect(),
+			..Default::default()
+		})
+	}
 	async fn approval_decider(
 		&self,
 		run: &Run,
@@ -2387,6 +2422,7 @@ fn fixture() -> Fixture {
 		judged_states: Mutex::new(vec![]),
 		duty_script: Default::default(),
 		outage_turn: Mutex::new(aidash_application::ports::activation::OutageTurn::Now),
+		goal_attachment_digests: Mutex::new(VecDeque::new()),
 	}));
 	Fixture { backend, run }
 }

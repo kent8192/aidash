@@ -234,7 +234,7 @@ pub fn judge_input_digest(evidence: &evidence::Evidence, answer: &str) -> Result
 			participant_run_id: None,
 			participant_attempt: None,
 			evidence,
-			attachment_digests: &[],
+			attachment_digests: &evidence.attachment_digests,
 			submitted_content: answer,
 		})
 		.as_str(),

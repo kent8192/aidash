@@ -189,6 +189,7 @@ impl Executor<'_> {
 				},
 				ProgressEvidenceFingerprint::compute(&ProgressFingerprintInput {
 					evidence: Some(evidence),
+					attachment_digests: &evidence.attachment_digests,
 					..Default::default()
 				}),
 			)?;

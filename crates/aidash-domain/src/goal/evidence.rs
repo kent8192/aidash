@@ -336,6 +336,7 @@ pub struct Evidence {
 	pub files: Vec<PublishedFile>,
 	pub publishes: Vec<PublishAttempt>,
 	pub attachments: Vec<Attachment>,
+	pub attachment_digests: Vec<AttachmentDigest>,
 	pub outside_versions: Vec<OutsideVersion>,
 	/// Results aligned with the Goal's named commands, including missing calls.
 	pub commands: Vec<(String, Option<CommandResult>)>,
@@ -563,7 +564,10 @@ fn feed_progress_evidence(hasher: &mut Sha256, input: &ProgressFingerprintInput<
 	} else {
 		hasher.update([0]);
 	}
-	let digests: BTreeSet<_> = input.attachment_digests.iter().collect();
+	let mut digests: BTreeSet<_> = input.attachment_digests.iter().collect();
+	if let Some(evidence) = input.evidence {
+		digests.extend(evidence.attachment_digests.iter());
+	}
 	feed_u64(hasher, digests.len() as u64);
 	for digest in digests {
 		feed_str(hasher, &digest.name);

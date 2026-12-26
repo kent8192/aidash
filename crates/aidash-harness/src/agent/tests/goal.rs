@@ -128,6 +128,98 @@ async fn unrelated_provider_activity_does_not_restart_the_goal_budget() {
 }
 
 #[tokio::test]
+async fn revising_a_completion_attachment_resets_the_stalled_not_yet_budget() {
+	use aidash_domain::goal::evidence::AttachmentDigest;
+
+	let mut fixture = goal_fixture();
+	fixture.backend.0.goal_replies.lock().unwrap().extend([
+		r#"{"verdict":"not_yet","reason":"Revise section 1"}"#.into(),
+		r#"{"verdict":"not_yet","reason":"Revise section 2"}"#.into(),
+		r#"{"verdict":"not_yet","reason":"Revise section 3"}"#.into(),
+		r#"{"verdict":"met","reason":"Attachment satisfies the Goal"}"#.into(),
+	]);
+	fixture
+		.backend
+		.0
+		.goal_attachment_digests
+		.lock()
+		.unwrap()
+		.extend([
+			vec![AttachmentDigest {
+				name: "report.md".into(),
+				bytes: 12,
+				content_digest: "sha256-v1".into(),
+			}],
+			vec![AttachmentDigest {
+				name: "report.md".into(),
+				bytes: 12,
+				content_digest: "sha256-v2".into(),
+			}],
+			vec![AttachmentDigest {
+				name: "report.md".into(),
+				bytes: 12,
+				content_digest: "sha256-v3".into(),
+			}],
+			vec![AttachmentDigest {
+				name: "report.md".into(),
+				bytes: 12,
+				content_digest: "sha256-v4".into(),
+			}],
+		]);
+
+	for attempt in 1..=3 {
+		advance_sources(&mut fixture).await.unwrap();
+		advance_sources(&mut fixture).await.unwrap();
+		let progress = &fixture.run.context.goal_judging;
+		assert_eq!(progress.consecutive_not_yet, 1);
+		assert_eq!(progress.budget.as_ref().unwrap().total(), attempt);
+		assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert_eq!(fixture.backend.0.published.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn unchanged_completion_attachment_still_pauses_after_three_not_yet_verdicts() {
+	use aidash_domain::goal::evidence::AttachmentDigest;
+
+	let mut fixture = goal_fixture();
+	fixture
+		.backend
+		.0
+		.goal_replies
+		.lock()
+		.unwrap()
+		.extend((0..3).map(|_| r#"{"verdict":"not_yet","reason":"Revise the attachment"}"#.into()));
+	fixture
+		.backend
+		.0
+		.goal_attachment_digests
+		.lock()
+		.unwrap()
+		.extend((0..3).map(|_| {
+			vec![AttachmentDigest {
+				name: "report.md".into(),
+				bytes: 12,
+				content_digest: "sha256-same".into(),
+			}]
+		}));
+
+	for attempt in 1..=3 {
+		advance_sources(&mut fixture).await.unwrap();
+		advance_sources(&mut fixture).await.unwrap();
+		let progress = &fixture.run.context.goal_judging;
+		assert_eq!(progress.consecutive_not_yet, attempt);
+		assert_eq!(progress.budget.as_ref().unwrap().total(), attempt);
+	}
+	assert!(matches!(&fixture.run.state, RunState::Waiting(wait)
+		if matches!(wait.as_ref(), WaitingState::Human { .. })));
+	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn impossible_goal_settles_with_a_failed_task_and_one_message() {
 	let mut fixture = goal_fixture();
 	fixture
