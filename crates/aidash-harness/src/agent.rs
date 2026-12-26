@@ -2779,15 +2779,11 @@ impl<'a> Executor<'a> {
 				let has_unprocessed_inputs = inputs.iter().any(|input| input.seq > intake_seq);
 				let run_message_catchup =
 					!isolated && has_unprocessed_inputs && (summary_seq > 0 || initial_page.has_more);
-				let page = if run_message_catchup {
+				let mut page = if run_message_catchup {
 					run_message_page(&inputs, intake_seq, run_message_limit, true)?
 				} else {
 					initial_page
 				};
-				let mut batch_end_seq = page
-					.entries
-					.last()
-					.map_or(intake_seq, |(index, _)| inputs[*index].seq);
 				let mut run_messages = Vec::with_capacity(page.entries.len());
 				let carried_reads = thinking.deferred_run_message_reads.clone();
 				let mut page_reads = Vec::new();
@@ -2853,27 +2849,6 @@ impl<'a> Executor<'a> {
 					})
 					.map(|intent| intent.pages.as_slice())
 					.collect();
-				let mut current: Vec<&[String]> = Vec::new();
-				for (position, (index, _)) in page.entries.iter().enumerate() {
-					let key = inputs[*index].idempotency_key.as_str();
-					let Some(intent) = url_intents
-						.iter()
-						.find(|intent| intent.input_key.as_deref() == Some(key))
-					else {
-						continue;
-					};
-					if inputs[*index].is_data {
-						run_messages[position]["content"]["read_pages"] = json!(intent.pages);
-					} else {
-						run_messages[position]["read_pages"] = json!(intent.pages);
-					}
-					current.push(&intent.pages);
-				}
-				let requested_pages = aidash_domain::research::intent::requested_pages(
-					&task_pages,
-					&carried,
-					&current,
-				);
 				let mut harness_turn_instructions = Vec::new();
 				let mut push_turn_paragraph = |paragraph: &str| {
 					harness_turn_instructions.push(paragraph.trim().to_owned());
@@ -3032,18 +3007,45 @@ impl<'a> Executor<'a> {
 					let through = media.through_seq.ok_or_else(|| {
 						Error::Invalid("run media intake made no progress".into())
 					})?;
-					run_messages.retain(|message| {
-						message["seq"].as_i64().or_else(|| message["content"]["seq"].as_i64()).is_some_and(|seq| seq <= through)
-					});
+					// Keep one ordered prefix for messages, required reads and URL
+					// intents, regardless of how an entry is wrapped on the wire.
+					let accepted = page.entries.iter()
+						.take_while(|(index, _)| inputs[*index].seq <= through)
+						.count();
+					page.entries.truncate(accepted);
+					run_messages.truncate(accepted);
 					page_reads.retain(|id| {
 						page.entries.iter().any(|(index, reference_only)| {
-							*reference_only
-								&& inputs[*index].seq <= through
-								&& inputs[*index].message_id == Some(*id)
+							*reference_only && inputs[*index].message_id == Some(*id)
 						})
 					});
-					batch_end_seq = batch_end_seq.min(through);
 				}
+				let batch_end_seq = page
+					.entries
+					.last()
+					.map_or(intake_seq, |(index, _)| inputs[*index].seq);
+				let mut current: Vec<&[String]> = Vec::new();
+				for ((index, _), message) in page.entries.iter().zip(&mut run_messages) {
+					let input = &inputs[*index];
+					let key = input.idempotency_key.as_str();
+					let Some(intent) = url_intents
+						.iter()
+						.find(|intent| intent.input_key.as_deref() == Some(key))
+					else {
+						continue;
+					};
+					if input.is_data {
+						message["content"]["read_pages"] = json!(intent.pages);
+					} else {
+						message["read_pages"] = json!(intent.pages);
+					}
+					current.push(&intent.pages);
+				}
+				let requested_pages = aidash_domain::research::intent::requested_pages(
+					&task_pages,
+					&carried,
+					&current,
+				);
 				let mut required_run_message_reads = carried_reads.clone();
 				for id in page_reads {
 					if !required_run_message_reads.contains(&id) {
