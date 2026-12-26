@@ -16,7 +16,7 @@ use aidash_domain::{
 	agent_result::{ConductorNotice, HostNotice, NoticeText, QueueNotice},
 	conductor_request::{ConductorRequestLedger, ItemScope, LedgerCommand},
 	lost_call::ConfirmedOutcome,
-	topology::{journal::AttemptRecord, work_queue::execution::CarriedText},
+	topology::{EvidenceRequirement, journal::AttemptRecord, work_queue::execution::CarriedText},
 };
 
 /// What one seat that carries the item on takes with it.
@@ -93,6 +93,11 @@ pub(crate) async fn migrate_item(
 	let recovering = row.status == QueueItemStatus::Pending
 		&& row.judgment_hold
 		&& exec.held_image_reader.is_some();
+	if recovering && !f.store.image_hold_recovery_enabled() {
+		return Err(Error::Conflict(
+			"Image-hold recovery migration is not active for this Deployment yet.".into(),
+		));
+	}
 	if (!recovering && row.status != QueueItemStatus::Running) || row.attempts != scope.attempt {
 		return Err(Error::Conflict(format!(
 			"Item {item_id} is no longer running attempt {}.",
@@ -134,6 +139,7 @@ pub(crate) async fn migrate_item(
 		.map_err(|words| Error::ToolRefused(QueueRefusal::NotAccepted { words }.refused()))?;
 	let mut seats = carried_seats(&ledger.ledger, subnode_id, scope, &exec);
 	let mut replaced_image_readers = BTreeSet::new();
+	let mut outstanding_image_readers = BTreeSet::new();
 	if recovering {
 		// Validate identity even for a finished reader. A successor may not
 		// inherit a different Agent's receipts under the same seat name.
@@ -156,6 +162,7 @@ pub(crate) async fn migrate_item(
 				&authorized,
 				name,
 			) {
+				outstanding_image_readers.insert(name.clone());
 				seats.entry(name.clone()).or_default();
 				// Only wipe a reader's prior first-reading progress when its
 				// required independent readings were unsatisfied under the old
@@ -173,6 +180,30 @@ pub(crate) async fn migrate_item(
 						)) {
 					replaced_image_readers.insert(name.clone());
 				}
+			}
+		}
+		// Non-image evidence (`Command`, `File`, `ReadBack`) is collected only
+		// from the successor attempt's active participants, never from preserved
+		// image origins (`judge::evidence::assemble`). Reassign any seat that
+		// owns a participant-scoped non-image requirement under
+		// `successor_evidence` without wiping its preserved image receipts or
+		// forcing an image-route check when its image evidence is satisfied.
+		for req in &successor_evidence {
+			if let EvidenceRequirement::Command {
+				participant: Some(name),
+				..
+			}
+			| EvidenceRequirement::File {
+				participant: Some(name),
+				..
+			}
+			| EvidenceRequirement::ReadBack {
+				participant: Some(name),
+				..
+			} = req
+			{
+				holders.entry(name.clone()).or_default();
+				seats.entry(name.clone()).or_default();
 			}
 		}
 		check_seats(&pinned_doc, queue_name, &exec, &holders)?;
@@ -202,14 +233,25 @@ pub(crate) async fn migrate_item(
 	}
 	check_seats(&pinned_doc, queue_name, &exec, &seats)?;
 	check_pinned_recipients(&pinned_doc, queue_name, &exec)?;
-	validate_image_items(
-		access,
-		f,
-		&state,
-		&balancing,
-		std::slice::from_ref(&row.spec),
-	)
-	.await?;
+	if recovering {
+		for reader in &outstanding_image_readers {
+			let binding = state
+				.state
+				.topology
+				.as_ref()
+				.and_then(|topology| topology.bindings.get(reader));
+			require_image_reader(access, f, reader, binding).await?;
+		}
+	} else {
+		validate_image_items(
+			access,
+			f,
+			&state,
+			&balancing,
+			std::slice::from_ref(&row.spec),
+		)
+		.await?;
+	}
 
 	let subnode = lock_for_queue(
 		&mut **access.tx,
@@ -382,6 +424,7 @@ pub(crate) async fn migrate_item(
 			now,
 			aidash_domain::topology::journal::AdmissionPolicy {
 				conductor_requests: true,
+				image_hold_recovery: f.store.image_hold_recovery_enabled(),
 			},
 		)
 		.await?;

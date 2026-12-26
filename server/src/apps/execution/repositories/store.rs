@@ -206,6 +206,10 @@ pub struct Store {
 	/// admitting Conductor Requests, Conductor Questions and their Journal
 	/// shapes. Defaults to `false` (phase 1 reader-first rollout).
 	pub(crate) conductor_requests: std::sync::Arc<std::sync::atomic::AtomicBool>,
+	/// Phase-2 rollout gate for image-hold recovery migrations (ADR 0238 §6):
+	/// admitting `ItemMigrated` transitions out of an image-mismatch
+	/// `JudgmentHold`. Defaults to `false` (phase 1 reader-first rollout).
+	pub(crate) image_hold_recovery: std::sync::Arc<std::sync::atomic::AtomicBool>,
 	pub(crate) journal_cache: std::sync::Arc<crate::cache::JournalCache>,
 }
 
@@ -765,6 +769,7 @@ impl Store {
 				role_prompts_enabled(),
 			)),
 			conductor_requests: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+			image_hold_recovery: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 			journal_cache,
 		}
 		.with_memory_recovery(memory_recovery))
@@ -877,6 +882,25 @@ impl Store {
 	/// `request_reply` stays on the legacy contract either way.
 	pub fn conductor_requests_enabled(&self) -> bool {
 		self.conductor_requests
+			.load(std::sync::atomic::Ordering::Relaxed)
+	}
+
+	/// Configure the ADR 0238 §6 phase-2 image-hold recovery switch from `[deployment]`.
+	pub fn with_image_hold_recovery(mut self, enabled: bool) -> Self {
+		self.image_hold_recovery = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(enabled));
+		self
+	}
+
+	/// Toggle the ADR 0238 §6 phase-2 image-hold recovery switch across clones of this Store.
+	pub fn set_image_hold_recovery(&self, enabled: bool) {
+		self.image_hold_recovery
+			.store(enabled, std::sync::atomic::Ordering::Relaxed);
+	}
+
+	/// Whether held-item image-recovery migrations are admitted (ADR 0238 §6).
+	/// Readers always accept replaying them during phase 1.
+	pub fn image_hold_recovery_enabled(&self) -> bool {
+		self.image_hold_recovery
 			.load(std::sync::atomic::Ordering::Relaxed)
 	}
 
@@ -1027,6 +1051,7 @@ impl Store {
 			silent_nodes: self.silent_nodes.clone(),
 			role_prompts: self.role_prompts.clone(),
 			conductor_requests: self.conductor_requests.clone(),
+			image_hold_recovery: self.image_hold_recovery.clone(),
 			journal_cache: self.journal_cache.clone(),
 		})
 	}
@@ -1114,6 +1139,7 @@ impl Store {
 			silent_nodes: self.silent_nodes.clone(),
 			role_prompts: self.role_prompts.clone(),
 			conductor_requests: self.conductor_requests.clone(),
+			image_hold_recovery: self.image_hold_recovery.clone(),
 			journal_cache: self.journal_cache.clone(),
 		})
 	}

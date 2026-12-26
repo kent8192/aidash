@@ -503,6 +503,11 @@ pub(crate) async fn resume(
 	}) else {
 		return Ok(None);
 	};
+	if !f.store.image_hold_recovery_enabled() {
+		return Err(Error::Conflict(
+			"Image-hold recovery migration is not active for this Deployment yet.".into(),
+		));
+	}
 	if !requests::binds_requests(run)
 		|| topology_requests::migration_mode(access, run.thread_id).await? != Mode::Automatic
 	{

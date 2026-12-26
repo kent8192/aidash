@@ -1202,17 +1202,22 @@ pub enum Decision {
 	Duplicate,
 }
 
-/// Compatibility switch of a two-phase rollout. It defaults to phase 1: readers
+/// Compatibility switch of two-phase rollouts. It defaults to phase 1: readers
 /// accept the new shapes while new admissions keep writing the old ones until
 /// the writer is activated.
 ///
-/// `conductor_requests` (ADR 0240 §8) admits routes that carry a Conductor
-/// Request ID, Conductor Questions, Work Queue item senders and stage records.
-/// Until then a Topology Request or Proposal is admitted without an ID, exactly
-/// as before.
+/// - `conductor_requests` (ADR 0240 §8) admits routes that carry a Conductor
+///   Request ID, Conductor Questions, Work Queue item senders and stage records.
+///   Until then a Topology Request or Proposal is admitted without an ID,
+///   exactly as before.
+/// - `image_hold_recovery` (ADR 0238 §6) admits `ItemMigrated` transitions out
+///   of an image-mismatch `JudgmentHold` (`Pending` + `judgment_hold`). Keep
+///   `false` during phase-1 reader-first rollout until every Journal reader on
+///   the deployment replays held-item migrations.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AdmissionPolicy {
 	pub conductor_requests: bool,
+	pub image_hold_recovery: bool,
 }
 
 /// The Topology is the last resolved document in state, or the document
@@ -1250,7 +1255,17 @@ pub fn decide_with(
 		request_id
 			.get_or_insert_with(|| super::team::ask_request_id(event.trace_id, &event.dedup_key));
 	}
-	let admitted = conductor_requests::admit(&mut event.change, policy);
+	let admitted = conductor_requests::admit(&mut event.change, policy).and_then(|()| {
+		if let Change::ItemMigrated { queue, item, .. } = &event.change
+			&& state.is_image_hold_recovery(queue, item)
+			&& !policy.image_hold_recovery
+		{
+			return Err(Refusal::Invalid(
+				"Image-hold recovery migration is not active for this Deployment yet".into(),
+			));
+		}
+		Ok(())
+	});
 	let result = if state.sequence != command.expected_sequence {
 		Err(Refusal::StaleHolder)
 	} else if let Err(reason) = admitted {

@@ -8,9 +8,11 @@ use aidash_domain::topology::team::Notice;
 
 const ACTIVE: AdmissionPolicy = AdmissionPolicy {
 	conductor_requests: true,
+	image_hold_recovery: true,
 };
 const PHASE_ONE: AdmissionPolicy = AdmissionPolicy {
 	conductor_requests: false,
+	image_hold_recovery: false,
 };
 
 fn rid(key: &str) -> ConductorRequestId {
@@ -1633,4 +1635,242 @@ fn image_recovery_adding_new_page_requirement_preserves_prior_receipts() {
 	assert_eq!(exec.readings.len(), 1);
 	assert_eq!(exec.readings[0].image.page, 1);
 	replays(&events, &state);
+}
+
+#[test]
+fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
+	use aidash_domain::media::{MediaSourceRef, PageImageOrigin, PageImageSelection};
+	use topology::{
+		EvidenceRequirement, EvidenceSource,
+		work_queue::execution::{FirstReading, ItemParticipantStatus, ItemSource},
+	};
+	let mut topology = queue_topology(&["a", "b", "c", "d"], "d");
+	topology["load_balancing"][0]["members"] = json!(["b", "d"]);
+	topology["threads"] = json!([
+		{"id":"a-c","participants":["a","c"],"writers":["a","c"],"ask":[["a","c"]],"pass":[],"why":"review"},
+		{"id":"a-d","participants":["a","d"],"writers":["a","d"],"ask":[],"pass":[["a","d"]],"why":"entry"},
+		{"id":"d-b","participants":["d","b"],"writers":["d","b"],"ask":[],"pass":[["d","b"]],"why":"review"},
+		{"id":"b-c","participants":["b","c"],"writers":["b","c"],"ask":[],"pass":[["b","c"]],"why":"exit"}
+	]);
+	let (mut state, mut events) = start_team(topology, &["a", "b", "c", "d"]);
+	let drive_ref = MediaSourceRef::drive("able-oak-abcd1234", "book.pdf").unwrap();
+	let mut add = enqueue(0, 1);
+	let Change::Enqueued { items, .. } = &mut add else {
+		unreachable!()
+	};
+	items[0]
+		.evidence_requirements
+		.push(EvidenceRequirement::IndependentReading {
+			source: EvidenceSource::Bound(drive_ref),
+			page: 1,
+			participants: vec!["b".into(), "d".into()],
+		});
+	events.push(accept(&mut state, add));
+	events.push(accept(&mut state, dispatch(0)));
+	let orig_b_task = Uuid::from_u128(0xb40);
+	let orig_b_run = Uuid::from_u128(0xb41);
+	let orig_d_task = Uuid::from_u128(0xd40);
+	let orig_d_run = Uuid::from_u128(0xd41);
+	events.push(accept(&mut state, bind_seat("b", orig_b_task, orig_b_run)));
+	events.push(accept(&mut state, bind_seat("d", orig_d_task, orig_d_run)));
+	let orig_b = ItemSource {
+		task: orig_b_task,
+		run: orig_b_run,
+		attempt: 1,
+	};
+	let mut exec = state.queues["q"].executions["0"].clone();
+	exec.readings.push(FirstReading {
+		participant: "b".into(),
+		origin: orig_b.clone(),
+		image: PageImageSelection {
+			origin: PageImageOrigin::Drive {
+				node: "able-oak-abcd1234".into(),
+				path: "book.pdf".into(),
+				entry_id: Uuid::nil(),
+			},
+			source_digest: "v1".into(),
+			page_image: "png-1-v1".into(),
+			visual: None,
+			page: 1,
+		},
+		text: "b v1 page 1".into(),
+	});
+	exec.push_event(
+		"page_image_mismatch",
+		Some("d".into()),
+		None,
+		None,
+		None,
+		Some(task(0, 1).to_string()),
+		None,
+	);
+	let revision = state.revision;
+	events.push(accept(
+		&mut state,
+		Change::ItemsAdvanced(Box::new(ItemProgress {
+			revision,
+			queues: BTreeMap::from([(
+				"q".into(),
+				QueueProgress {
+					executions: BTreeMap::from([(
+						"0".into(),
+						ItemExecutionProgress::from_execution(&exec),
+					)]),
+					..Default::default()
+				},
+			)]),
+			work: None,
+			draining: None,
+		})),
+	));
+	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
+		events.push(accept(
+			&mut state,
+			Change::ItemParticipantUpdated {
+				queue: "q".into(),
+				item: "0".into(),
+				attempt: 1,
+				participant: participant.into(),
+				status: ItemParticipantStatus::Waiting,
+				wait_reason,
+			},
+		));
+	}
+	events.push(accept(
+		&mut state,
+		Change::JudgmentHold {
+			queue: "q".into(),
+			item: "0".into(),
+			task: task(0, 1),
+			held: true,
+		},
+	));
+	let applied = state.topology.as_deref().unwrap().clone();
+	events.push(accept(
+		&mut state,
+		Change::TopologyApplied(Box::new(applied)),
+	));
+
+	// Golden old-writer bytes before enabling phase-2 image_hold_recovery:
+	// serialized stream replays cleanly on upgraded readers with preserved_readers omitted.
+	let pre_recovery_bytes = serde_json::to_vec(&events).unwrap();
+	let decoded_old: Vec<Event> = serde_json::from_slice(&pre_recovery_bytes).unwrap();
+	let replayed_old = fold(&decoded_old).unwrap();
+	assert!(replayed_old.queues["q"].state.items["0"].judgment_hold);
+	assert_eq!(
+		replayed_old.queues["q"].executions["0"]
+			.held_image_reader
+			.as_deref(),
+		Some("d")
+	);
+	assert!(
+		replayed_old.queues["q"].executions["0"]
+			.preserved_readers
+			.is_empty()
+	);
+	let state_json = serde_json::to_value(&replayed_old.queues["q"].executions["0"]).unwrap();
+	assert!(
+		state_json.get("preserved_readers").is_none(),
+		"empty preserved_readers must be omitted on phase-1 wire state"
+	);
+
+	// Phase-1 admission policy (image_hold_recovery = false) must refuse held-item
+	// ItemMigrated so old readers never observe an unreplayable event during rollout.
+	let phase_one_writer = AdmissionPolicy {
+		conductor_requests: true,
+		image_hold_recovery: false,
+	};
+	let (refused_event, _, refusal) = send(
+		&mut state,
+		migrate(1, task(0, 2)),
+		Some(None),
+		phase_one_writer,
+	);
+	assert!(
+		matches!(refusal, Some(Refusal::Invalid(_))),
+		"phase-1 policy must refuse held-item migration: {refusal:?}"
+	);
+	events.push(refused_event);
+	assert!(state.queues["q"].state.items["0"].judgment_hold);
+	assert!(
+		state.queues["q"].executions["0"]
+			.preserved_readers
+			.is_empty()
+	);
+
+	// Phase-2 admission policy (image_hold_recovery = true) admits the held-item
+	// migration; capture the exact golden event bytes and verify wire schema and replay.
+	admitted(&mut state, &mut events, migrate(1, task(0, 2)));
+	let migrated_wire = serde_json::to_value(events.last().unwrap()).unwrap();
+	let migrated_obj = migrated_wire["change"]["item_migrated"]
+		.as_object()
+		.expect("ItemMigrated wire payload must keep pre-existing externally-tagged shape");
+	assert_eq!(migrated_obj["queue"], "q");
+	assert_eq!(migrated_obj["item"], "0");
+	assert_eq!(migrated_obj["attempt"], 1);
+	assert_eq!(
+		migrated_obj.len(),
+		5,
+		"ItemMigrated wire payload must contain only pre-existing fields: {migrated_obj:?}"
+	);
+	let post_recovery_bytes = serde_json::to_vec(&events).unwrap();
+	let decoded_new: Vec<Event> = serde_json::from_slice(&post_recovery_bytes).unwrap();
+	let replayed_new = fold(&decoded_new).unwrap();
+	assert_eq!(replayed_new.queues["q"].state.running_count(), 1);
+	assert!(!replayed_new.queues["q"].state.items["0"].judgment_hold);
+	assert!(
+		replayed_new.queues["q"].executions["0"].preserved_readers["b"].contains_source(&orig_b)
+	);
+
+	// Rollback policy: even after flipping the writer gate back to false, upgraded
+	// readers continue replaying committed phase-2 streams while refusing new
+	// held-item migrations.
+	let mut rolled_back = replayed_new;
+	let mut exec = rolled_back.queues["q"].executions["0"].clone();
+	exec.push_event(
+		"page_image_mismatch",
+		Some("d".into()),
+		None,
+		None,
+		None,
+		Some(task(0, 2).to_string()),
+		None,
+	);
+	let rev = rolled_back.revision;
+	accept(
+		&mut rolled_back,
+		Change::ItemsAdvanced(Box::new(ItemProgress {
+			revision: rev,
+			queues: BTreeMap::from([(
+				"q".into(),
+				QueueProgress {
+					executions: BTreeMap::from([(
+						"0".into(),
+						ItemExecutionProgress::from_execution(&exec),
+					)]),
+					..Default::default()
+				},
+			)]),
+			work: None,
+			draining: None,
+		})),
+	);
+	accept(
+		&mut rolled_back,
+		Change::JudgmentHold {
+			queue: "q".into(),
+			item: "0".into(),
+			task: task(0, 2),
+			held: true,
+		},
+	);
+	let applied = rolled_back.topology.as_deref().unwrap().clone();
+	accept(&mut rolled_back, Change::TopologyApplied(Box::new(applied)));
+	let (_, _, rolled_back_refusal) = send(
+		&mut rolled_back,
+		migrate(2, task(0, 3)),
+		Some(None),
+		phase_one_writer,
+	);
+	assert!(matches!(rolled_back_refusal, Some(Refusal::Invalid(_))));
 }

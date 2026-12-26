@@ -1109,6 +1109,18 @@ impl State {
 		Ok((vec![], vec![]))
 	}
 
+	pub(super) fn is_image_hold_recovery(&self, queue_name: &str, item: &str) -> bool {
+		self.queues.get(queue_name).is_some_and(|q| {
+			q.state
+				.items
+				.get(item)
+				.is_some_and(|row| row.status == QueueItemStatus::Pending && row.judgment_hold)
+				&& q.executions
+					.get(item)
+					.is_some_and(|exec| exec.held_image_reader.is_some())
+		})
+	}
+
 	/// Move a running item to its successor attempt (ADR 0213, ADR 0240 §3).
 	/// Unlike a retry, nothing the item produced is reset: the execution keeps
 	/// its files, open Asks, outputs and work, and only the seats are rebound
