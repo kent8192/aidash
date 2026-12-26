@@ -501,6 +501,7 @@ async fn idle_worker_slots_share_one_recovery_scan_per_cadence(repository: Repos
 async fn slow_idle_scan_waits_a_full_cadence_after_completion() {
 	// Arrange: an empty scan that lasts as long as the fallback cadence (1s).
 	let mut state = State {
+		positions: Mutex::default(),
 		run: Mutex::new(None),
 		recoveries: AtomicUsize::new(0),
 		visibility: AtomicUsize::new(0),
