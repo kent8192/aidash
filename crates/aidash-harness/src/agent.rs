@@ -4057,7 +4057,6 @@ impl<'a> Executor<'a> {
 					Box::new(budget.request(effective, &pinned).context)
 				});
 				if !result.tool_calls.is_empty() || !result.provider_activity.is_empty() {
-					context.goal_judging.consecutive_not_yet = 0;
 					run.recovery.plan_not_started_told = false;
 				}
 				run.context = context;
@@ -5830,6 +5829,14 @@ impl<'a> Executor<'a> {
                         } else { answer_at_deadline(home.as_ref(), id).await? };
 					}
 					let response = h.response.ok_or_else(||Error::Conflict("human request has not been answered".into()))?;
+					let progress = &mut run.context.goal_judging;
+					if progress.pending_goal_request == Some(id) {
+						progress.pending_goal_request = None;
+						if let Some(budget) = progress.budget.as_mut() {
+							budget.resume_after_human_answer(aidash_domain::goal::budget::HumanRequestId(id));
+							progress.consecutive_not_yet = budget.stalled();
+						}
+					}
 					match &mut waiting {
 						WaitingState::Approval {
 							approval:
