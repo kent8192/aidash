@@ -5,8 +5,7 @@ use super::{
 };
 use futures_util::FutureExt as _;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, JoinType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	TableRef,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -645,128 +644,105 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 			Some(expected_area_id),
 			"mTLS worker must resolve the real Configurator Run scope binding (upgrade={upgrade})"
 		);
+		cfg_worker_tx.rollback().await.unwrap();
 
-		// #1830: actual conducted join from conductor/journal.rs against the
-		// real Configurator Thread plus key-share event reservation under mTLS worker.
-		type ConductedRow = (
-			Uuid,
-			String,
-			String,
-			Uuid,
-			Option<String>,
-			String,
-			i64,
-			Option<String>,
-			bool,
-		);
-		let head = Query::select()
-			.distinct_on([Alias::new("subnode")])
-			.column(Alias::new("subnode"))
-			.column(Alias::new("sequence"))
-			.column(Alias::new("dedup_key"))
-			.from(Alias::new("subnode_journal_events"))
-			.and_where(Expr::col(Alias::new("subnode")).eq(Expr::value(cfg_thread_id)))
-			.order_by(Alias::new("subnode"), Order::Asc)
-			.order_by(Alias::new("sequence"), Order::Desc)
-			.to_owned();
-		let direct = Query::select()
-			.expr(Expr::value(1_i64))
-			.from_as(Alias::new("subnode_journal_events"), Alias::new("pending"))
-			.and_where(Expr::col(("pending", "subnode")).equals(("t", "id")))
-			.and_where(
-				Expr::col(("pending", "sequence")).gt(Expr::cust("COALESCE(head.sequence, 0)")),
-			)
-			.to_owned();
-		let conducted_join = Query::select()
-			.with_cte("head", head)
-			.column((Alias::new("t"), Alias::new("id")))
-			.column((Alias::new("t"), Alias::new("tenant")))
-			.column((Alias::new("t"), Alias::new("node")))
-			.expr_as(
-				Expr::cust("COALESCE(t.card_thread_id, t.id)"),
-				Alias::new("local_card"),
-			)
-			.expr_as(
-				Expr::cust("(ara.description -> 'node_handoff' ->> 'trace_id')"),
-				Alias::new("remote_trace_id"),
-			)
-			.expr_as(
-				Expr::cust("public.aidash_cache_placement(t.tenant, t.node)"),
-				Alias::new("placement"),
-			)
-			.expr_as(
-				Expr::cust("COALESCE(head.sequence, 0::bigint)"),
-				Alias::new("committed_sequence"),
-			)
-			.column((Alias::new("head"), Alias::new("dedup_key")))
-			.expr_as(Expr::exists(direct), Alias::new("has_direct_appends"))
-			.from_as(Alias::new("threads"), Alias::new("t"))
-			.join(
-				JoinType::LeftJoin,
-				TableRef::table_alias(Alias::new("threads"), Alias::new("lc")),
-				Expr::cust("lc.id = COALESCE(t.card_thread_id, t.id)"),
-			)
-			.join(
-				JoinType::LeftJoin,
-				TableRef::table_alias(
-					Alias::new("authorization_remote_admissions"),
-					Alias::new("ara"),
-				),
-				Expr::col(("ara", "id")).equals(("lc", "incoming_admission")),
-			)
-			.left_join(
-				Alias::new("head"),
-				Expr::col(("head", "subnode")).equals(("t", "id")),
-			)
-			.and_where(
-				Expr::col((Alias::new("t"), Alias::new("id"))).eq(Expr::value(cfg_thread_id)),
-			)
-			.to_string(PostgresQueryBuilder);
-		let conducted_row: ConductedRow = sqlx::query_as(&conducted_join)
-			.fetch_one(&mut *cfg_worker_tx)
-			.await
-			.unwrap();
-		assert_eq!(conducted_row.0, cfg_thread_id);
-		assert_eq!(conducted_row.1, "acme");
-		assert_eq!(conducted_row.2, cfg_node);
-		assert_eq!(conducted_row.3, cfg_thread_id);
-		assert_eq!(conducted_row.4, None);
-		assert!(!conducted_row.5.is_empty());
-		assert_ne!(
-			previous_conducted_placement.as_ref(),
-			Some(&conducted_row.5),
-			"conducted join cache placement must reflect cell_generation across upgrades"
-		);
-		let conducted_reserve = Query::select()
-			.expr(Expr::cust(format!(
-				"{}('acme', '{cfg_node}', '{cfg_thread_id}'::uuid)",
-				concat!("public.aidash", "_lock_event_keys")
-			)))
-			.to_string(PostgresQueryBuilder);
-		cfg_worker_tx
-			.execute(conducted_reserve.as_str())
-			.await
-			.unwrap();
-		let mut server_placement_tx =
-			aidash_server::database::scope::begin_fixture_deployment(&server)
-				.await
-				.unwrap();
-		let server_cfg_placement: String = sqlx::query_scalar(
-			&Query::select()
-				.expr(Expr::cust(format!(
-					"public.aidash_cache_placement('acme', '{cfg_node}')"
-				)))
-				.to_string(PostgresQueryBuilder),
+		// #1830: execute the actual production conducted join
+		// (`conductor::journal::fetch_targets`, including `native::committed_row(None)`
+		// on the head CTE and the `direct` uncommitted-suffix probe) plus production
+		// `lock_order::queries::lock_event_keys` on the mTLS `aidash_worker` pool.
+		use aidash_server::authorization::services::execution::testing::{
+			ConductedEventKeys, ConductedSuffix, probe_conducted_targets,
+		};
+		let mut server_target_tx = server_f.store.pool.begin(&acme_scope).await.unwrap();
+		let (server_target, _) = probe_conducted_targets(
+			&mut server_target_tx,
+			server_f.store.deployment.as_str(),
+			cfg_thread_id,
+			None,
+			None,
 		)
-		.fetch_one(&mut *server_placement_tx)
 		.await
 		.unwrap();
-		assert_eq!(conducted_row.5, server_cfg_placement);
-		server_placement_tx.rollback().await.unwrap();
-		cfg_worker_tx.rollback().await.unwrap();
-		previous_conducted_placement = Some(conducted_row.5);
+		server_target_tx.rollback().await.unwrap();
+		let server_target = server_target
+			.expect("aidash_server must observe the committed Configurator Subnode Journal target");
+		assert!(
+			server_target.committed_sequence >= 1,
+			"install_configurator must commit at least one Subnode Journal event (upgrade={upgrade})"
+		);
+		assert!(
+			server_target.head_dedup_key.is_some(),
+			"committed Subnode Journal head must carry a dedup_key (upgrade={upgrade})"
+		);
+		assert!(!server_target.has_direct_appends);
+		assert_eq!(server_target.identity.deployment, "aidash://worker-test");
+		assert_eq!(server_target.identity.tenant, "acme");
+		assert_eq!(server_target.identity.node, cfg_node);
+		assert_eq!(server_target.identity.card_trace, cfg_thread_id);
+		assert_eq!(server_target.identity.subnode, cfg_thread_id);
+		assert!(!server_target.identity.placement.is_empty());
 
-		// Cross-Tenant denial on the exact same Configurator binding and conducted join.
+		let suffix_seq = i64::try_from(server_target.committed_sequence)
+			.unwrap()
+			.checked_add(1)
+			.unwrap();
+		let suffix_dedup_key = format!("uncommitted-suffix-{upgrade}");
+		let mut worker_target_tx = worker_f.store.pool.begin(&acme_scope).await.unwrap();
+		let (worker_before, worker_after) = probe_conducted_targets(
+			&mut worker_target_tx,
+			worker_f.store.deployment.as_str(),
+			cfg_thread_id,
+			Some(ConductedSuffix {
+				tenant: "acme".into(),
+				node: cfg_node.clone(),
+				card: cfg_thread_id,
+				sequence: suffix_seq,
+				dedup_key: suffix_dedup_key.clone(),
+			}),
+			Some(ConductedEventKeys {
+				tenant: "acme".into(),
+				node: cfg_node.clone(),
+				thread: cfg_thread_id,
+			}),
+		)
+		.await
+		.unwrap();
+		worker_target_tx.rollback().await.unwrap();
+		let worker_before =
+			worker_before.expect("mTLS worker must observe the committed conducted target");
+		assert_eq!(
+			worker_before, server_target,
+			"mTLS worker fetch_targets must match aidash_server placement and committed head (upgrade={upgrade})"
+		);
+		assert_ne!(
+			previous_conducted_placement.as_ref(),
+			Some(&worker_before.identity.placement),
+			"conducted join cache placement must reflect cell_generation across upgrades"
+		);
+		let worker_after = worker_after.expect(
+			"mTLS worker must observe the conducted target after a transaction-local suffix",
+		);
+		assert_eq!(worker_after.identity, server_target.identity);
+		assert_eq!(
+			worker_after.committed_sequence, server_target.committed_sequence,
+			"fetch_targets committed_row predicate must exclude the transaction-local uncommitted suffix (upgrade={upgrade})"
+		);
+		assert_eq!(
+			worker_after.head_dedup_key, server_target.head_dedup_key,
+			"fetch_targets must retain the committed head dedup_key when a suffix is uncommitted (upgrade={upgrade})"
+		);
+		assert_ne!(
+			worker_after.head_dedup_key.as_deref(),
+			Some(suffix_dedup_key.as_str())
+		);
+		assert!(
+			worker_after.has_direct_appends,
+			"fetch_targets direct probe must flag the transaction-local uncommitted suffix (upgrade={upgrade})"
+		);
+		previous_conducted_placement = Some(worker_before.identity.placement);
+
+		// Cross-Tenant denial on the exact same Configurator binding, production
+		// `conductor::journal::fetch_targets`, and `lock_order::queries::lock_event_keys`.
 		let mut other_cfg_tx = own_worker.begin().await.unwrap();
 		other_cfg_tx
 			.execute("SET LOCAL aidash.scope='tenant'; SET LOCAL aidash.tenant='other'")
@@ -793,26 +769,43 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		.await
 		.unwrap();
 		assert_eq!(other_binding_own_filter.flatten(), None);
-		let other_conducted: Option<ConductedRow> = sqlx::query_as(&conducted_join)
-			.fetch_optional(&mut *other_cfg_tx)
-			.await
-			.unwrap();
-		assert!(
-			other_conducted.is_none(),
-			"other Tenant must not observe acme conducted join row"
-		);
-		let other_reserve_err = other_cfg_tx
-			.execute(conducted_reserve.as_str())
-			.await
-			.unwrap_err();
-		assert_eq!(
-			other_reserve_err
-				.as_database_error()
-				.and_then(|e| e.code())
-				.as_deref(),
-			Some("42501")
-		);
 		other_cfg_tx.rollback().await.unwrap();
+
+		let other_scope = aidash_application::tenancy::TenancyScope::tenant("other").unwrap();
+		let mut other_target_tx = worker_f.store.pool.begin(&other_scope).await.unwrap();
+		let (other_target, _) = probe_conducted_targets(
+			&mut other_target_tx,
+			worker_f.store.deployment.as_str(),
+			cfg_thread_id,
+			None,
+			None,
+		)
+		.await
+		.unwrap();
+		other_target_tx.rollback().await.unwrap();
+		assert!(
+			other_target.is_none(),
+			"other Tenant must not observe acme conducted target via fetch_targets (upgrade={upgrade})"
+		);
+		let mut other_reserve_tx = worker_f.store.pool.begin(&other_scope).await.unwrap();
+		let other_reserve_err = probe_conducted_targets(
+			&mut other_reserve_tx,
+			worker_f.store.deployment.as_str(),
+			cfg_thread_id,
+			None,
+			Some(ConductedEventKeys {
+				tenant: "acme".into(),
+				node: cfg_node.clone(),
+				thread: cfg_thread_id,
+			}),
+		)
+		.await
+		.unwrap_err();
+		other_reserve_tx.rollback().await.unwrap();
+		assert!(
+			other_reserve_err.has_database_code("42501"),
+			"other Tenant lock_event_keys must fail with 42501, got: {other_reserve_err:?}"
+		);
 
 		// Drive the actual mTLS worker Harness through session activation to
 		// the controlled local inference boundary (no 42501 failure).

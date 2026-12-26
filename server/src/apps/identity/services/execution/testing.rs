@@ -1244,3 +1244,100 @@ pub async fn check_journal_query(store: &super::Store, run: &Run) -> Result<()> 
 		.finish(Ok(()))
 		.await
 }
+
+/// Transaction-local uncommitted suffix inserted by [`probe_conducted_targets`]
+/// to verify `native::committed_row(None)` and the `direct` suffix probe.
+#[doc(hidden)]
+pub struct ConductedSuffix {
+	pub tenant: String,
+	pub node: String,
+	pub card: Uuid,
+	pub sequence: i64,
+	pub dedup_key: String,
+}
+
+/// Key-share reservation target passed to `lock_order::queries::lock_event_keys`
+/// inside [`probe_conducted_targets`].
+#[doc(hidden)]
+pub struct ConductedEventKeys {
+	pub tenant: String,
+	pub node: String,
+	pub thread: Uuid,
+}
+
+/// Snapshot returned by [`probe_conducted_targets`] from the production
+/// `conductor::journal::fetch_targets` join.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConductedTargetSnapshot {
+	pub identity: crate::cache::JournalIdentity,
+	pub committed_sequence: u64,
+	pub head_dedup_key: Option<String>,
+	pub has_direct_appends: bool,
+}
+
+/// Execute the production `conductor::journal::fetch_targets` join inside the
+/// caller's transaction `tx`, optionally inserting a transaction-local
+/// (uncommitted) suffix row into `subnode_journal_events` before running
+/// `fetch_targets` a second time, and optionally reserving event keys through
+/// `lock_order::queries::lock_event_keys`. The caller owns `tx` and rolls it
+/// back so no transaction-local suffix ever commits.
+#[doc(hidden)]
+pub async fn probe_conducted_targets(
+	tx: &mut crate::database::native::Transaction,
+	deployment: &str,
+	subnode: Uuid,
+	uncommitted_suffix: Option<ConductedSuffix>,
+	reserve_keys: Option<ConductedEventKeys>,
+) -> Result<(
+	Option<ConductedTargetSnapshot>,
+	Option<ConductedTargetSnapshot>,
+)> {
+	use crate::apps::execution::models::subnode_journal::JournalEvent;
+	use reinhardt::db::orm::{Json, Model};
+
+	let map_target = |target: conductor::journal::SubnodeTarget| ConductedTargetSnapshot {
+		identity: target.identity,
+		committed_sequence: target.committed_sequence,
+		head_dedup_key: target.head_dedup_key,
+		has_direct_appends: target.has_direct_appends,
+	};
+	let before = conductor::journal::fetch_targets(&mut **tx, deployment, &[subnode])
+		.await?
+		.remove(&subnode)
+		.map(map_target);
+	let after = if let Some(suffix) = uncommitted_suffix {
+		JournalEvent::objects()
+			.insert_with_executor(
+				&mut **tx,
+				&JournalEvent {
+					subnode,
+					tenant: suffix.tenant,
+					node: suffix.node,
+					card: suffix.card,
+					sequence: suffix.sequence,
+					management_subnode: None,
+					dedup_key: suffix.dedup_key,
+					event: Json(serde_json::json!({"kind": "probe_suffix"})),
+				},
+			)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?;
+		conductor::journal::fetch_targets(&mut **tx, deployment, &[subnode])
+			.await?
+			.remove(&subnode)
+			.map(map_target)
+	} else {
+		None
+	};
+	if let Some(keys) = reserve_keys {
+		crate::database::lock_order::queries::lock_event_keys(
+			&mut **tx,
+			&keys.tenant,
+			Some(&keys.node),
+			Some(keys.thread),
+		)
+		.await?;
+	}
+	Ok((before, after))
+}
