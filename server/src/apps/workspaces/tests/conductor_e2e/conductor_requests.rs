@@ -6519,7 +6519,7 @@ async fn image_hold_recovery_phase_one_flag_refuses_held_migration_until_enabled
 	until_holding(&s).await;
 
 	// Phase 1 must emit NO page_image_mismatch, NO Judgment Hold, and NO
-	// queue_hold_fenced key in persisted task_executions.recovery JSON.
+	// queue_hold_fenced key in persisted task_executions.pending recovery JSON.
 	for _ in 0..3 {
 		testing::work_queue_evaluation_pass(&s.runtime, Utc::now())
 			.await
@@ -6546,12 +6546,13 @@ async fn image_hold_recovery_phase_one_flag_refuses_held_migration_until_enabled
 		.await
 		.unwrap();
 	for run_id in [reader_run.id, reviewer_run.id] {
-		let recovery_json: String =
-			sqlx::query_scalar("SELECT recovery::text FROM task_executions WHERE id = $1")
-				.bind(run_id)
-				.fetch_one(&mut *tx)
-				.await
-				.unwrap();
+		let recovery_json: String = sqlx::query_scalar(
+			"SELECT COALESCE(pending->'recovery', '{}'::jsonb)::text FROM task_executions WHERE id = $1",
+		)
+		.bind(run_id)
+		.fetch_one(&mut *tx)
+		.await
+		.unwrap();
 		assert!(
 			!recovery_json.contains("queue_hold_fenced"),
 			"phase 1 must omit queue_hold_fenced from persisted recovery JSON for {run_id}: {recovery_json}"
