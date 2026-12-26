@@ -8,7 +8,7 @@
 use aidash_application::{
 	Error, Result,
 	ports::blob_store::BlobStore,
-	scratch::space_base::{TaskPodDirectory, read_manifest},
+	scratch::space_base::{StagingAction, StagingClaim, TaskPodDirectory, read_manifest},
 };
 use aidash_domain::{
 	capabilities::Digest,
@@ -93,6 +93,7 @@ enum State {
 
 /// Why a job ended without staging everything.
 enum Stop {
+	LostClaim,
 	Stalled,
 	Failed(String),
 }
@@ -152,7 +153,7 @@ impl Staging {
 					let result = worker.run().await;
 					let _ = sender.send(match result {
 						Ok(()) => State::Complete,
-						Err(Stop::Stalled) => State::Stalled,
+						Err(Stop::Stalled | Stop::LostClaim) => State::Stalled,
 						Err(Stop::Failed(message)) => State::Failed(message),
 					});
 				});
@@ -185,7 +186,12 @@ impl Staging {
 				message,
 			)),
 		};
-		if let Some(entry) = self.jobs.lock().expect("staging registry").remove(&key) {
+		let mut jobs = self.jobs.lock().expect("staging registry");
+		if jobs
+			.get(&key)
+			.is_some_and(|job| job.state.same_channel(&state))
+			&& let Some(entry) = jobs.remove(&key)
+		{
 			entry.task.abort();
 		}
 		outcome
@@ -288,13 +294,17 @@ impl Worker {
 				SpaceBaseManifest::read(b"{}", digest).map_err(|e| Stop::Failed(e.to_string()))?;
 				continue;
 			}
-			let manifest = read_manifest(
-				self.target.blobs.as_ref(),
-				&self.target.tenant,
-				digest,
-				version.size,
+			let manifest = tokio::time::timeout_at(
+				self.last_progress + self.config.stall_after,
+				read_manifest(
+					self.target.blobs.as_ref(),
+					&self.target.tenant,
+					digest,
+					version.size,
+				),
 			)
 			.await
+			.map_err(|_| Stop::Stalled)?
 			.map_err(|e| Stop::Failed(e.to_string()))?;
 			blobs.insert(digest.to_string());
 			blobs.extend(manifest.files().map(|(_, d)| d.to_string()));
@@ -323,6 +333,60 @@ impl Worker {
 	}
 
 	async fn upload(&mut self, digest: Digest) -> std::result::Result<(), Stop> {
+		let Some(directory) = self.target.directory.clone() else {
+			return self.send_blob(digest, None).await;
+		};
+		let claim = StagingClaim {
+			tenant: self.target.tenant.clone(),
+			space: self.target.space,
+			endpoint: self.base.clone(),
+			digest,
+			owner: Uuid::new_v4(),
+		};
+		let mut previous = None;
+		loop {
+			self.check_stall()?;
+			// Another replica may already have finished, or may still be
+			// making progress. A follower never opens its own source reader.
+			if let Some(head) = self.head(digest).await {
+				if head.length == Some(head.offset) {
+					self.last_progress = Instant::now();
+					return Ok(());
+				}
+				if previous.is_some_and(|at| head.offset > at) {
+					self.last_progress = Instant::now();
+				}
+				previous = Some(head.offset);
+			}
+			if !directory
+				.staging_claim(&claim, StagingAction::Take)
+				.await
+				.map_err(|e| Stop::Failed(e.to_string()))?
+			{
+				self.retry_later().await?;
+				continue;
+			}
+			// Read HEAD again under the claim, since another replica may
+			// have advanced the offset before our transaction committed.
+			let result = self.send_blob(digest, Some((&*directory, &claim))).await;
+			if let Err(error) = directory
+				.staging_claim(&claim, StagingAction::Release)
+				.await
+			{
+				tracing::warn!(%error, space = %claim.space, "Space Base claim left to expire");
+			}
+			match result {
+				Err(Stop::LostClaim) => self.retry_later().await?,
+				other => return other,
+			}
+		}
+	}
+
+	async fn send_blob(
+		&mut self,
+		digest: Digest,
+		claim: Option<(&dyn TaskPodDirectory, &StagingClaim)>,
+	) -> std::result::Result<(), Stop> {
 		// One reader serves the segments of an attempt, so a blob is read once.
 		let mut source: Option<Source> = None;
 		loop {
@@ -337,13 +401,25 @@ impl Worker {
 				return Ok(());
 			}
 			if source.as_ref().is_none_or(|s| s.position != head.offset) {
-				source = Some(self.open_at(digest, head.offset).await?);
+				source = Some(
+					tokio::time::timeout_at(
+						self.last_progress + self.config.stall_after,
+						self.open_at(digest, head.offset),
+					)
+					.await
+					.map_err(|_| Stop::Stalled)??,
+				);
 			}
 			let reader = source.as_mut().expect("opened above");
 			let want = head.length.map_or(self.config.segment_bytes, |l| {
 				self.config.segment_bytes.min(l.saturating_sub(head.offset))
 			});
-			let (body, end) = reader.segment(want, head.length.is_none()).await?;
+			let (body, end) = tokio::time::timeout_at(
+				self.last_progress + self.config.stall_after,
+				reader.segment(want, head.length.is_none()),
+			)
+			.await
+			.map_err(|_| Stop::Stalled)??;
 			if head.length.is_some() && end && (body.len() as u64) < want {
 				return Err(Stop::Failed(
 					"Space Base blob is shorter than the Runner expects".into(),
@@ -352,6 +428,17 @@ impl Worker {
 			// The length is declared once the end of the blob is seen.
 			let declared = head.length.or(end.then(|| head.offset + body.len() as u64));
 			let finished = declared.is_some_and(|l| l == head.offset + body.len() as u64);
+			// A slow source may have outlived the 60 s claim. Reserve a
+			// fresh window for this bounded (30 s) PATCH or yield ownership.
+			if let Some((directory, claim)) = claim
+				&& !directory
+					.staging_claim(claim, StagingAction::Renew)
+					.await
+					.map_err(|e| Stop::Failed(e.to_string()))?
+			{
+				return Err(Stop::LostClaim);
+			}
+			self.check_stall()?;
 			match self.patch(digest, &head, declared, body).await {
 				Some(204) => {
 					self.last_progress = Instant::now();

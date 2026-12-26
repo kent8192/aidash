@@ -135,9 +135,26 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[derive(Default)]
-struct Leases(AtomicUsize);
+struct Leases(AtomicUsize, Mutex<HashMap<String, Uuid>>);
 #[async_trait::async_trait]
 impl TaskPodDirectory for Leases {
+	async fn staging_claim(&self, claim: &StagingClaim, action: StagingAction) -> Result<bool> {
+		let mut owners = self.1.lock().unwrap();
+		let key = claim.digest.to_string();
+		let current = owners.get(&key).copied();
+		Ok(match action {
+			StagingAction::Take if current.is_none() => {
+				owners.insert(key, claim.owner);
+				true
+			}
+			StagingAction::Renew => current == Some(claim.owner),
+			StagingAction::Release if current == Some(claim.owner) => {
+				owners.remove(&key);
+				true
+			}
+			_ => false,
+		})
+	}
 	async fn expires_at(
 		&self,
 		_: &aidash_application::scratch::space_base::TaskPlacement,
@@ -507,4 +524,23 @@ async fn a_verified_cache_hit_restarts_the_stall_window_without_a_patch() {
 	assert!(worker.upload(file.parse().unwrap()).await.is_ok());
 	assert!(worker.last_progress >= before);
 	assert!(rig.runner.patches.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn independent_registries_send_each_blob_offset_only_once() {
+	let rig = rig().await;
+	let a = Staging::new(fast());
+	let b = Staging::new(fast());
+	let outcomes = tokio::join!(until_settled(&a, &rig), until_settled(&b, &rig));
+	assert_eq!(outcomes, (Status::Complete, Status::Complete));
+	let patches = rig.runner.patches.lock().unwrap();
+	assert!(!patches.is_empty());
+	let mut seen = BTreeSet::new();
+	for (digest, offset, _, _) in patches.iter() {
+		assert!(
+			seen.insert((digest, offset)),
+			"duplicate PATCH at {digest}:{offset}"
+		);
+	}
+	assert!(rig.leases.1.lock().unwrap().is_empty());
 }

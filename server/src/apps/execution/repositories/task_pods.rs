@@ -1050,6 +1050,16 @@ pub(crate) mod storage;
 
 #[async_trait::async_trait]
 impl aidash_application::scratch::space_base::TaskPodDirectory for Store {
+	async fn staging_claim(
+		&self,
+		claim: &aidash_application::scratch::space_base::StagingClaim,
+		action: aidash_application::scratch::space_base::StagingAction,
+	) -> aidash_application::Result<bool> {
+		staging_claims::apply(self, claim, action)
+			.await
+			.map_err(Into::into)
+	}
+
 	async fn expires_at(
 		&self,
 		placement: &TaskPlacement,
@@ -1283,6 +1293,7 @@ pub(crate) mod inspection;
 pub(crate) mod lifecycle;
 mod locks;
 pub(crate) mod materialize;
+mod staging_claims;
 pub(crate) use locks::lock_for_finalization;
 pub(crate) mod locked;
 /// Hold `space` until the transaction ends, so that nobody publishes a Base in it

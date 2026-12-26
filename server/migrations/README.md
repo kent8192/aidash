@@ -1,5 +1,7 @@
 # Aidash native migration history
 
+`execution/0337_staging_claims` follows `execution/0336_pod_heartbeats`. Short, renewable claims serialize Space Base blob transfers across replicas. Reversal drops the claims. The Runner retains its resumable uploads.
+
 `execution/0336_pod_heartbeats` follows `execution/0335_journal_maintenance`. A trigger prepares a heartbeat when a Pod starts and removes it on retirement. One observation supplies both the Pod deadline and attached Layer activity. Reversal folds the times into the current generation before dropping the table.
 
 For #1981 (ADR 0241, ADR 0242), `knowledge/0088_retire_legacy_hindsight` (after

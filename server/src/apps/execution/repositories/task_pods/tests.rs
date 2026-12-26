@@ -2007,3 +2007,34 @@ async fn acp_signals_count_each_operation_once_and_keep_the_longest_back_off(
 	assert_eq!((other.responses, other.throttle), (0, None));
 	tx.rollback().await.unwrap();
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn staging_claim_rejects_a_competing_sender_and_a_late_release(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::scratch::space_base::{
+		StagingAction::*, StagingClaim, TaskPodDirectory,
+	};
+	let db = database.await;
+	let rig = machines::Rig::new(&db, None).await;
+	let first = StagingClaim {
+		tenant: "acme".into(),
+		space: rig.space,
+		endpoint: "https://runner".into(),
+		digest: Digest::from_bytes([1; 32]),
+		owner: Uuid::new_v4(),
+	};
+	let other = StagingClaim {
+		owner: Uuid::new_v4(),
+		..first.clone()
+	};
+	assert!(rig.store.staging_claim(&first, Take).await.unwrap());
+	assert!(!rig.store.staging_claim(&other, Take).await.unwrap());
+	assert!(rig.store.staging_claim(&first, Renew).await.unwrap());
+	assert!(rig.store.staging_claim(&first, Release).await.unwrap());
+	assert!(rig.store.staging_claim(&other, Take).await.unwrap());
+	assert!(!rig.store.staging_claim(&first, Release).await.unwrap());
+	assert!(!rig.store.staging_claim(&first, Renew).await.unwrap());
+	assert!(rig.store.staging_claim(&other, Renew).await.unwrap());
+}
