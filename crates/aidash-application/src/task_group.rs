@@ -187,8 +187,7 @@ impl<T> IsolatedHandle<T> {
 	/// Wait for the isolated child to finish without consuming the handle so
 	/// `tokio::select!` loops can re-poll it across unrelated branches.
 	pub async fn wait(&mut self) -> IsolatedOutput<T> {
-		let _join = crate::outside_tx::joining(self.handle.id());
-		match (&mut self.handle).await {
+		match crate::outside_tx::join_child(self.handle.id(), &mut self.handle).await {
 			Ok(output) => {
 				self.finished = true;
 				output
@@ -207,8 +206,7 @@ impl<T> IsolatedHandle<T> {
 	/// Wait for the isolated child to finish, reporting unexpected external
 	/// cancellation instead of panicking.
 	pub async fn try_join(mut self) -> Result<IsolatedOutput<T>, TaskCancelled> {
-		let _join = crate::outside_tx::joining(self.handle.id());
-		match (&mut self.handle).await {
+		match crate::outside_tx::join_child(self.handle.id(), &mut self.handle).await {
 			Ok(output) => {
 				self.finished = true;
 				Ok(output)
@@ -881,15 +879,27 @@ impl<T: 'static> TaskGroup<T> {
 		}
 	}
 
-	async fn drain_remaining(&mut self) -> Option<Box<dyn Any + Send + 'static>> {
-		let mut first_panic = None;
-		let _joins: Vec<_> = self
+	async fn next_task(
+		&mut self,
+	) -> Option<Result<(usize, IsolatedOutput<T>), tokio::task::JoinError>>
+	where
+		T: Send + 'static,
+	{
+		let ids: Vec<_> = self
 			.children
 			.iter()
 			.filter(|child| !child.done)
-			.map(|child| crate::outside_tx::joining(child.abort.id()))
+			.map(|child| child.abort.id())
 			.collect();
-		while let Some(joined) = self.tasks.join_next().await {
+		crate::outside_tx::join_children(ids, self.tasks.join_next()).await
+	}
+
+	async fn drain_remaining(&mut self) -> Option<Box<dyn Any + Send + 'static>>
+	where
+		T: Send + 'static,
+	{
+		let mut first_panic = None;
+		while let Some(joined) = self.next_task().await {
 			match joined {
 				Ok((index, _)) => {
 					if let Some(record) = self.children.get_mut(index) {
@@ -915,13 +925,7 @@ impl<T: 'static> TaskGroup<T> {
 			!self.children.is_empty(),
 			"TaskGroup::join_first requires at least one child"
 		);
-		let _joins: Vec<_> = self
-			.children
-			.iter()
-			.filter(|child| !child.done)
-			.map(|child| crate::outside_tx::joining(child.abort.id()))
-			.collect();
-		let Some(joined) = self.tasks.join_next().await else {
+		let Some(joined) = self.next_task().await else {
 			unreachable!("non-empty TaskGroup always yields a joined task");
 		};
 		let (winner, first_panic, first_cancelled) = match joined {
@@ -1020,13 +1024,7 @@ impl<T: 'static> TaskGroup<T> {
 	where
 		T: Send + 'static,
 	{
-		let _joins: Vec<_> = self
-			.children
-			.iter()
-			.filter(|child| !child.done)
-			.map(|child| crate::outside_tx::joining(child.abort.id()))
-			.collect();
-		let joined = self.tasks.join_next().await?;
+		let joined = self.next_task().await?;
 		match joined {
 			Ok((index, output)) => {
 				if let Some(record) = self.children.get_mut(index) {
@@ -1065,13 +1063,7 @@ impl<T: 'static> TaskGroup<T> {
 		let mut first_panic: Option<Box<dyn Any + Send + 'static>> = None;
 		let mut first_cancelled: Option<String> = None;
 
-		let _joins: Vec<_> = self
-			.children
-			.iter()
-			.filter(|child| !child.done)
-			.map(|child| crate::outside_tx::joining(child.abort.id()))
-			.collect();
-		while let Some(joined) = self.tasks.join_next().await {
+		while let Some(joined) = self.next_task().await {
 			match joined {
 				Ok((index, output)) => {
 					if let Some(record) = self.children.get_mut(index) {
@@ -1123,13 +1115,7 @@ impl<V: 'static, E: 'static> TaskGroup<Result<V, E>> {
 		let mut first_failure: Option<TaskGroupError<E>> = None;
 		let mut first_panic: Option<Box<dyn Any + Send + 'static>> = None;
 
-		let _joins: Vec<_> = self
-			.children
-			.iter()
-			.filter(|child| !child.done)
-			.map(|child| crate::outside_tx::joining(child.abort.id()))
-			.collect();
-		while let Some(joined) = self.tasks.join_next().await {
+		while let Some(joined) = self.next_task().await {
 			match joined {
 				Ok((index, output)) => {
 					if let Some(record) = self.children.get_mut(index) {
