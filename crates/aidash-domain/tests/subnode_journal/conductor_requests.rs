@@ -1699,14 +1699,26 @@ fn image_recovery_preserves_provenance_for_newly_added_successor_page_image_requ
 		Some(task(0, 1).to_string()),
 		Some("d cannot read page images".into()),
 	);
-	events.push(accept(
+	let revision = state.revision;
+	admitted(
 		&mut state,
-		Change::ItemProgressRecorded(Box::new(topology::journal::ItemProgressSnapshot {
-			queue: "q".into(),
-			item: "0".into(),
-			progress: exec.progress_snapshot(),
+		&mut events,
+		Change::ItemsAdvanced(Box::new(ItemProgress {
+			revision,
+			queues: BTreeMap::from([(
+				"q".into(),
+				QueueProgress {
+					executions: BTreeMap::from([(
+						"0".into(),
+						ItemExecutionProgress::from_execution(&exec),
+					)]),
+					..Default::default()
+				},
+			)]),
+			work: None,
+			draining: None,
 		})),
-	));
+	);
 	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
 		events.push(accept(
 			&mut state,
