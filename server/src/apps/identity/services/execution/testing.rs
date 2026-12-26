@@ -1236,3 +1236,11 @@ pub async fn run_is_writable(f: &Federation, run: Uuid) -> Result<bool> {
 		Err(error) => Err(error),
 	}
 }
+
+/// Exercise both authorization gates without dispatching to the Runner.
+pub async fn check_journal_query(store: &super::Store, run: &Run) -> Result<()> {
+	super::journal_query_access(store, run)
+		.await?
+		.finish(Ok(()))
+		.await
+}

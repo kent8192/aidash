@@ -220,7 +220,7 @@ pub(crate) async fn run_matches(
 ) -> Result<Value> {
 	match matches.subcommand() {
 		Some(("list", sub)) => run_list(store, sub, now).await,
-		Some(("resolve", sub)) => run_resolve(store, sub).await,
+		Some(("resolve", sub)) => run_resolve(store, sub, now).await,
 		_ => Err(Error::Invalid(
 			"judge-dispatch-recovery requires subcommand 'list' or 'resolve'".into(),
 		)),
@@ -277,7 +277,7 @@ async fn run_list(store: &Store, sub: &clap::ArgMatches, now: DateTime<Utc>) -> 
 	Ok(json!({ "unknown_dispatches": dispatches }))
 }
 
-async fn run_resolve(store: &Store, sub: &clap::ArgMatches) -> Result<Value> {
+async fn run_resolve(store: &Store, sub: &clap::ArgMatches, now: DateTime<Utc>) -> Result<Value> {
 	let token = sub
 		.get_one::<String>("token")
 		.ok_or_else(|| Error::Invalid("judge-dispatch-recovery resolve requires --token".into()))?;
@@ -372,7 +372,8 @@ async fn run_resolve(store: &Store, sub: &clap::ArgMatches) -> Result<Value> {
 	batch::retry!(async {
 		let mut access = Access::begin(store, &identity).await?;
 		batch::begin(&mut **access.tx).await?;
-		let result = resolve_unknown_judge_dispatch(&mut access, &target, resolution.clone()).await;
+		let result =
+			resolve_unknown_judge_dispatch(&mut access, &target, resolution.clone(), now).await;
 		let result = batch::finish(&mut **access.tx, result).await;
 		access.finish(result).await
 	})

@@ -375,7 +375,18 @@ impl Authorization for ChatgptAuthorization {
 			return Err(crate::inference::responses::plan_rejection(status, body.as_ref()).error);
 		}
 		let list: ModelList = crate::response::json(response, MAX_MODELS_BYTES).await?;
-		Ok(listed(list))
+		let (models, excluded) = listed(list);
+		if models.is_empty() {
+			tracing::warn!(
+				received = excluded.received,
+				hidden = excluded.hidden,
+				invalid_id = excluded.invalid_id,
+				missing_output_limit = excluded.missing_output_limit,
+				invalid_output_limit = excluded.invalid_output_limit,
+				"ChatGPT Plan catalog returned no selectable models"
+			);
+		}
+		Ok(models)
 	}
 }
 
@@ -396,14 +407,44 @@ struct ListedModel {
 	max_output_tokens: Option<u64>,
 }
 
+/// Counts only. Keep upstream model IDs, account data and response bodies out of logs.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CatalogExclusions {
+	received: usize,
+	hidden: usize,
+	invalid_id: usize,
+	missing_output_limit: usize,
+	invalid_output_limit: usize,
+}
+
 /// Models offered to pickers: `visibility == "list"` entries in the order
 /// OpenAI returned them, with a reported output maximum.
-fn listed(list: ModelList) -> Vec<PlanModel> {
-	list.models
+fn listed(list: ModelList) -> (Vec<PlanModel>, CatalogExclusions) {
+	let mut excluded = CatalogExclusions {
+		received: list.models.len(),
+		..Default::default()
+	};
+	let models = list
+		.models
 		.into_iter()
-		.filter(|model| model.visibility.as_deref() == Some("list"))
-		.filter(|model| aidash_domain::provider_credentials::validate_model_id(&model.slug).is_ok())
 		.filter_map(|model| {
+			if model.visibility.as_deref() != Some("list") {
+				excluded.hidden += 1;
+				return None;
+			}
+			if aidash_domain::provider_credentials::validate_model_id(&model.slug).is_err() {
+				excluded.invalid_id += 1;
+				return None;
+			}
+			let Some(output) = model.max_output_tokens else {
+				excluded.missing_output_limit += 1;
+				return None;
+			};
+			let Some(max_output_tokens) = u32::try_from(output).ok().filter(|tokens| *tokens > 0)
+			else {
+				excluded.invalid_output_limit += 1;
+				return None;
+			};
 			let context_window = model
 				.context_window
 				.and_then(|tokens| usize::try_from(tokens).ok())
@@ -412,10 +453,6 @@ fn listed(list: ModelList) -> Vec<PlanModel> {
 				.max_context_window
 				.and_then(|tokens| usize::try_from(tokens).ok())
 				.filter(|tokens| *tokens >= 2048);
-			let max_output_tokens = model
-				.max_output_tokens
-				.and_then(|tokens| u32::try_from(tokens).ok())
-				.filter(|tokens| *tokens > 0)?;
 			let defaulted = context_window.is_none();
 			let context_window = context_window.unwrap_or_else(|| {
 				max_context_window.map_or(DEFAULT_CONTEXT_WINDOW, |max| {
@@ -436,7 +473,8 @@ fn listed(list: ModelList) -> Vec<PlanModel> {
 			})
 		})
 		.take(MAX_MODELS)
-		.collect()
+		.collect();
+	(models, excluded)
 }
 
 #[cfg(test)]

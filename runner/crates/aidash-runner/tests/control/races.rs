@@ -57,6 +57,14 @@ fn probes(cluster: &Cluster) -> usize {
 	commands.iter().filter(probe).count()
 }
 
+#[tokio::test]
+async fn the_next_guest_must_keep_its_limit_after_the_fork_probe() {
+	let rig = Rig::new().await;
+	rig.cluster.leak_fork_limit.store(true, Ordering::SeqCst);
+	refused(&rig.server, &request("pod_ensure"), "admission_failed").await;
+	assert_eq!(probes(&rig.cluster), 3);
+}
+
 /// The outbox and every worker repeat an ensure. Taking the admission back while
 /// the same Pod is proven again would refuse the work that runs in it.
 #[tokio::test]
@@ -68,7 +76,7 @@ async fn a_repeated_ensure_keeps_the_admission_of_its_pod() {
 		accepted(&rig.server, &ensure)
 	);
 	assert_eq!(first["pod_uid"], second["pod_uid"]);
-	assert_eq!(probes(&rig.cluster), 2);
+	assert_eq!(probes(&rig.cluster), 3);
 	let pod = first["pod"].as_str().unwrap();
 
 	// A guest that cannot take a command yields no receipt and stays admitted.
@@ -79,7 +87,7 @@ async fn a_repeated_ensure_keeps_the_admission_of_its_pod() {
 
 	ensure["body"]["command_slots"] = json!(7);
 	accepted(&rig.server, &ensure).await;
-	assert_eq!(probes(&rig.cluster), 2);
+	assert_eq!(probes(&rig.cluster), 3);
 	assert_eq!(space_record(rig.root.path(), pod)["command_slots"], 7);
 	accepted(&rig.server, &request("file_manifest")).await;
 }

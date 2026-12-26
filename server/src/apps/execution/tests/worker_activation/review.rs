@@ -337,7 +337,14 @@ async fn completed_dependencies_release_wait_without_expiring_timer(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = f
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == task.id)
+		.expect("claim admitted the dependent Task");
 	{
 		let query_bind_1 = [dependency];
 		sqlx::query(
@@ -366,9 +373,24 @@ async fn completed_dependencies_release_wait_without_expiring_timer(
 	let harness = aidash_server::harness::Harness {
 		federation: f.clone(),
 	};
-	assert!(harness.worker_once().await.unwrap());
-	let waiting = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
-	assert_eq!(waiting.phase().as_str(), "WAITING");
+	// A worker step can settle other work before it leases this Run.
+	let run_id = run.id;
+	let mut waiting = run;
+	for _ in 0..20 {
+		if !matches!(waiting.state, aidash_domain::RunState::Ready(_)) {
+			break;
+		}
+		assert!(harness.worker_once().await.unwrap(), "{waiting:?}");
+		waiting = f.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+	}
+	assert!(
+		matches!(
+			&waiting.state,
+			aidash_domain::RunState::Waiting(reason)
+				if matches!(reason.as_ref(), aidash_domain::WaitingState::Dependencies { .. })
+		),
+		"{waiting:?}"
+	);
 	// Widen the ordinary two-second timer so elapsed test time cannot mask the bug.
 	sqlx::query(
 		&Query::update()
@@ -382,7 +404,7 @@ async fn completed_dependencies_release_wait_without_expiring_timer(
 					},
 				))),
 			)
-			.and_where(Expr::col(a("id")).eq(reinhardt::query::Expr::value(run.id)))
+			.and_where(Expr::col(a("id")).eq(reinhardt::query::Expr::value(run_id)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(f.store.pool.fixture_driver())
@@ -408,7 +430,7 @@ async fn completed_dependencies_release_wait_without_expiring_timer(
 	assert!(
 		count(
 			&f,
-			&format!("run_id = '{}' AND reason = 'dependency_release'", run.id)
+			&format!("run_id = '{run_id}' AND reason = 'dependency_release'")
 		)
 		.await > 0
 	);
@@ -416,7 +438,7 @@ async fn completed_dependencies_release_wait_without_expiring_timer(
 	cleanup(f, &url, &schema).await;
 	assert_eq!(
 		leased.map(|r| r.id),
-		Some(run.id),
+		Some(run_id),
 		"dependency completion must bypass its fallback timer"
 	);
 }

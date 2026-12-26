@@ -230,6 +230,7 @@ impl Task {
 		task: &TaskContract,
 		text: &str,
 		key: &str,
+		producer: Option<Uuid>,
 	) -> Result<(TaskContract, MessageContract)> {
 		if task.goal.is_some() {
 			return Err(Error::Conflict("Completion requires a Goal verdict".into()));
@@ -247,7 +248,7 @@ impl Task {
 			task,
 			sender,
 			key,
-			super::Publisher::System,
+			producer.map_or(super::Publisher::System, super::Publisher::SystemRelay),
 			&completion,
 			&Default::default(),
 			audience,

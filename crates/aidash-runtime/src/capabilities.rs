@@ -26,6 +26,7 @@ pub async fn execution_loop(
 		passes
 			.run(processing::sweep(outside, repository, runner, &mut cursor))
 			.await;
+		outside.require_disposed("the next pass")?;
 		passes.pause(&mut stopping).await;
 	}
 	Ok(())

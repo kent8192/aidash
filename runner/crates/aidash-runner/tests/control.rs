@@ -841,6 +841,26 @@ async fn isolated_pods_are_charged_once_across_a_restart() {
 	let page = recovered.call(receipts, None).await;
 	assert_eq!(page["pending_evidence"], 1, "{page}");
 	assert_eq!(page["receipts"].as_array().unwrap().len(), 2, "{page}");
+
+	// Acknowledge the real document receipt without hiding another incarnation
+	// or the lost evidence, including after the next restart.
+	let receipt = page["receipts"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|r| r["allocation_id"] == first_uid.as_str())
+		.unwrap();
+	let ack = json!({"instance": page["instance"], "digest": receipt["digest"]});
+	let result = recovered
+		.call(&format!("/v1/allocations/{first_uid}/ack"), Some(&ack))
+		.await;
+	assert_eq!(result["acknowledged"], true);
+	recovered.shutdown().await;
+	let restarted = Server::start(&cluster, root.path()).await;
+	let page = restarted.call(receipts, None).await;
+	assert_eq!(page["pending_evidence"], 1, "{page}");
+	assert_eq!(page["receipts"].as_array().unwrap().len(), 1, "{page}");
+	assert_eq!(page["receipts"][0]["allocation_id"], left_uid);
 }
 
 /// The caller learns why a document program left no result (#1529).
@@ -857,7 +877,7 @@ async fn a_failed_document_reports_its_cause() {
 		ended.stderr.data = [vec![b'x'; 5000], b"broken font\n".to_vec()].concat();
 		ended
 	}
-	let cases: [(fn() -> Execution, &str, &str); 2] = [
+	let cases: [(cluster::Ending, &str, &str); 2] = [
 		(late, "DEADLINE_EXPIRED", "time limit"),
 		(broken, "COMMAND_FAILED", "broken font"),
 	];
@@ -1491,6 +1511,91 @@ async fn document_cancel_intent_before_submit_and_restart() {
 			.await["acknowledged"],
 		true
 	);
+}
+
+#[tokio::test]
+async fn legacy_document_journal_survives_startup_and_refuses_all_endpoints_as_unavailable() {
+	let root = tempfile::tempdir().unwrap();
+	let legacy_op = Uuid::new_v4();
+	let legacy_path = root.path().join(format!("{legacy_op}.json"));
+	let legacy_bytes = format!(
+		"{{\"operation_id\":\"{legacy_op}\",\"status\":\"running\",\"termination_confirmed\":false}}\n"
+	);
+	fs::write(&legacy_path, &legacy_bytes).unwrap();
+
+	let cluster = Cluster::default();
+	let server =
+		Server::start_with(&cluster, root.path(), json!({"disk_limit_percent": 100})).await;
+	let health = server.call("/v1/health", None).await;
+	assert_eq!(health["verified"], true);
+	assert_eq!(fs::read_to_string(&legacy_path).unwrap(), legacy_bytes);
+
+	let unavailable = |status: u16, body: &Value, label: &str| {
+		assert_eq!(status, 503, "{label}: {body}");
+		assert_eq!(body["code"], "pod_unavailable", "{label}: {body}");
+	};
+	let (status, body) = server
+		.exchange(&format!("/v2/document-jobs/{legacy_op}"), None)
+		.await;
+	unavailable(status, &body, "lookup");
+	let (status, body) = server
+		.exchange(
+			&format!("/v2/document-jobs/{legacy_op}/cancel"),
+			Some(&json!({})),
+		)
+		.await;
+	unavailable(status, &body, "cancel");
+	let (status, body) = server
+		.exchange(
+			"/v2/document-jobs",
+			Some(&extraction(legacy_op, b"colliding document")),
+		)
+		.await;
+	unavailable(status, &body, "submit");
+	let (status, body) = server
+		.exchange(
+			&format!("/v2/document-jobs/{legacy_op}/ack"),
+			Some(&json!({"result_digest": "proof"})),
+		)
+		.await;
+	unavailable(status, &body, "ack");
+	let (status, body) = server
+		.exchange(
+			&format!("/v2/document-jobs/{legacy_op}/files/extracted.txt?offset=0"),
+			None,
+		)
+		.await;
+	unavailable(status, &body, "output");
+
+	assert_eq!(fs::read_to_string(&legacy_path).unwrap(), legacy_bytes);
+	assert!(
+		!root
+			.path()
+			.join("isolated")
+			.join(format!("document-{legacy_op}.json"))
+			.exists()
+	);
+
+	// An unrelated new Document starts and completes cleanly despite the legacy record.
+	let fresh_op = Uuid::new_v4();
+	let (fresh_status, fresh_receipt) = server
+		.exchange(
+			"/v2/document-jobs",
+			Some(&extraction(fresh_op, b"fresh document")),
+		)
+		.await;
+	assert_eq!(fresh_status, 200, "{fresh_receipt}");
+	assert_eq!(fresh_receipt["operation_id"], json!(fresh_op));
+
+	// Restarting over the same journal keeps the legacy bytes intact and still refuses as unavailable.
+	server.shutdown().await;
+	let restarted =
+		Server::start_with(&cluster, root.path(), json!({"disk_limit_percent": 100})).await;
+	assert_eq!(fs::read_to_string(&legacy_path).unwrap(), legacy_bytes);
+	let (status, body) = restarted
+		.exchange(&format!("/v2/document-jobs/{legacy_op}"), None)
+		.await;
+	unavailable(status, &body, "lookup-after-restart");
 }
 
 /// A 630-page book gets 120 s and 30 s for each page, and its extraction may use
