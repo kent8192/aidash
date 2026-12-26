@@ -2033,6 +2033,90 @@ fn script_is_consumed(scenario: &Scenario) -> bool {
 	scenario.responses.lock().unwrap().is_empty()
 }
 
+/// A Pass parks its sender until the team settles, including when it forwards
+/// another Participant's Ask. A Finished plan entry must leave no such Run waiting.
+#[rstest::rstest]
+#[case::handoff(false)]
+#[case::forwarded_ask(true)]
+#[tokio::test]
+async fn a_settled_plan_ends_members_that_passed_their_work(
+	#[case] asked: bool,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let answer = call("work_return", json!({"content":"The amount is 120 yen."}));
+	let pass = call("pass", json!({"content":"Check the invoice."}));
+	let (first, lead, exit) = if asked {
+		(
+			thread("ab", &["a", "b"], json!([["a", "b"]]), json!([])),
+			vec![
+				call("ask", json!({"thread":"ab","to":"b","content":"Amount?"})),
+				answer.clone(),
+			],
+			"a",
+		)
+	} else {
+		(
+			thread("ab", &["a", "b"], json!([]), json!([["a", "b"]])),
+			vec![pass.clone()],
+			"c",
+		)
+	};
+	let second = thread("bc", &["b", "c"], json!([]), json!([["b", "c"]]));
+	let team = doc(&["a", "b", "c"], json!([first, second]), &["a"], &[exit]);
+	let plan = json!({"revision":0,"operations":[{"operation":"append","task":{
+		"id":"review","deliverable":"Report the amount.","completion_criteria":"Check the invoice.",
+		"topology":team,"dependencies":[]
+	}}]});
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Report the amount."})),
+			call("task_plan_apply", json!({"document":plan.to_string()})),
+			say("The amount is 120 yen."),
+			say(r#"{"verdict":"met","reason":"The amount was reported."}"#),
+		],
+	)
+	.await;
+	script_participants(
+		&scenario,
+		vec![("a", lead), ("b", vec![pass]), ("c", vec![answer])],
+		vec![],
+	);
+
+	until_phase(&scenario, RunPhase::Completed).await;
+	let card = scenario.card().await;
+	assert_eq!(
+		card["task_plan"]["plan"]["entries"]["review"]["execution"],
+		"finished"
+	);
+	let store = &scenario.runtime.store;
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let mut completed = BTreeSet::new();
+	for _ in 0..50 {
+		for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+			if run.id == scenario.run || !run.phase().is_terminal() {
+				continue;
+			}
+			let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+			assert_eq!(task.status, aidash_domain::TaskStatus::Completed, "{task:?}");
+			if task.title == "b" {
+				assert!(root_tool_result(&run, "pass").is_some());
+			}
+			completed.insert(task.title);
+		}
+		if completed.len() == 3 {
+			break;
+		}
+		tick(&worker).await;
+	}
+	assert_eq!(completed, BTreeSet::from(["a".into(), "b".into(), "c".into()]));
+}
+
 /// A Participant that ends its Task with `could_not` wakes the Conductor like a
 /// Participant that returns (decision 16): the Conductor does not wait out its
 /// hour for a team that already failed.
