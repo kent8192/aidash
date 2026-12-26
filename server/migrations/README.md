@@ -16,9 +16,11 @@ array rewrites have no typed Reinhardt operations. Deploy upgraded binaries
 across all workers before admitting new post-0138 `deferred@1` Runs (pre-0138
 binaries still expect `aidash.capability_unload` and `1.0.0` exposure pins in
 `BindingSnapshot::validate()`). Reversal guards against post-0138 `1.1.0` Agent
-normalizations and post-0138 `deferred@1` Runs in `public.runs` with SQLSTATE
-`55000`, and restores the previous Agent validator cleanly before any post-0138
-admissions exist.
+normalizations in `public.registry`, `public.registry_requests`, and
+`public.agent_drafts` and against post-0138 `deferred@1` Runs in
+`public.task_executions` (or pre-0150 `public.runs`) with SQLSTATE `55000`, and
+restores the previous Agent validator cleanly before any post-0138 admissions
+exist.
 
 For #1981 (ADR 0241, ADR 0242), `knowledge/0088_retire_legacy_hindsight` (after
 `knowledge/0087_memory_reconciliation_state` and

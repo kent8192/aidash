@@ -8960,19 +8960,9 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 	);
 
 	// Once post-0138 Runs are removed, rollback also refuses while any post-0138
-	// Agent normalization pins 1.1.0 exposure tools.
-	let mut clear_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
-		.await
-		.unwrap();
-	sqlx::query("DELETE FROM public.runs WHERE id = $1")
-		.bind(post_run)
-		.execute(&mut *clear_tx)
-		.await
-		.unwrap();
-	sqlx::query(
-		"UPDATE public.registry SET metadata = jsonb_set(metadata, '{binding_normalization}', $1) WHERE tenant = 'acme' AND id = 'legacy-agent' AND version = '1.0.0'",
-	)
-	.bind(json!({
+	// Agent normalization in registry, registry_requests, or agent_drafts pins
+	// 1.1.0 exposure tools.
+	let post_0138_norm = json!({
 		"schema_version": 1,
 		"registry_deployment": "aidash://fixture",
 		"bindings": [{
@@ -8983,7 +8973,32 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 				"narrow": {}
 			}
 		}]
-	}))
+	});
+	let mut delete_tx = aidash_server::database::native::Pool::from(pool.clone())
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	let deleted = aidash_server::database::lock_order::execute_delete_for(
+		&mut *delete_tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(post_run)],
+		true,
+		|delete| {
+			delete.and_where(Expr::col("id").eq(Expr::value(post_run)));
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(deleted, 1);
+	delete_tx.commit().await.unwrap();
+
+	let mut clear_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	sqlx::query(
+		"UPDATE public.registry SET metadata = jsonb_set(metadata, '{binding_normalization}', $1) WHERE tenant = 'acme' AND id = 'legacy-agent' AND version = '1.0.0'",
+	)
+	.bind(post_0138_norm.clone())
 	.execute(&mut *clear_tx)
 	.await
 	.unwrap();
@@ -9000,12 +9015,72 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 		"{refused_agent}"
 	);
 
-	// Clearing the post-0138 Agent normalization allows rollback and re-apply to roundtrip cleanly.
-	let mut reset_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+	// Clearing public.registry exposes the registry_requests 1.1.0 guard.
+	let mut req_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
 		.await
 		.unwrap();
 	sqlx::query(
 		"UPDATE public.registry SET metadata = metadata - 'binding_normalization' WHERE tenant = 'acme' AND id = 'legacy-agent' AND version = '1.0.0'",
+	)
+	.execute(&mut *req_tx)
+	.await
+	.unwrap();
+	sqlx::query(
+		"UPDATE public.registry_requests SET request = jsonb_set(request, '{binding_normalization}', $1) WHERE tenant = 'acme' AND entity_id = 'req-agent'",
+	)
+	.bind(post_0138_norm.clone())
+	.execute(&mut *req_tx)
+	.await
+	.unwrap();
+	req_tx.commit().await.unwrap();
+
+	let refused_request = executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap_err();
+	assert!(
+		refused_request
+			.to_string()
+			.contains("registry_requests pin 1.1.0 exposure tools without capability_unload"),
+		"{refused_request}"
+	);
+
+	// Clearing public.registry_requests exposes the agent_drafts 1.1.0 guard.
+	let mut draft_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	sqlx::query(
+		"UPDATE public.registry_requests SET request = request - 'binding_normalization' WHERE tenant = 'acme' AND entity_id = 'req-agent'",
+	)
+	.execute(&mut *draft_tx)
+	.await
+	.unwrap();
+	sqlx::query(
+		"UPDATE public.agent_drafts SET entry = jsonb_set(entry, '{binding_normalization}', $1) WHERE tenant = 'acme' AND entry->>'id' = 'draft-agent'",
+	)
+	.bind(post_0138_norm)
+	.execute(&mut *draft_tx)
+	.await
+	.unwrap();
+	draft_tx.commit().await.unwrap();
+
+	let refused_draft = executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap_err();
+	assert!(
+		refused_draft
+			.to_string()
+			.contains("agent_drafts pin 1.1.0 exposure tools without capability_unload"),
+		"{refused_draft}"
+	);
+
+	// Clearing the remaining post-0138 draft normalization allows rollback and re-apply to roundtrip cleanly.
+	let mut reset_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	sqlx::query(
+		"UPDATE public.agent_drafts SET entry = entry - 'binding_normalization' WHERE tenant = 'acme' AND entry->>'id' = 'draft-agent'",
 	)
 	.execute(&mut *reset_tx)
 	.await
@@ -9029,6 +9104,424 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 		.await
 		.unwrap();
 	assert!(!contract_accepts(&pool, "aidash_agent_bindings_is_valid", vec![budget_agent]).await);
+}
+
+#[rstest]
+#[tokio::test]
+async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_replay(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	let directory = fixture.directory.path();
+	let db = postgres::prepare_database(
+		&fixture.url,
+		"exposure_0138_replay",
+		postgres::PgroongaRecovery::Off,
+	)
+	.await;
+	let pre = deployment_command_excluding(
+		&db.owner_url,
+		directory,
+		&[("registry", "0138_retire_exposure_budgets_and_unload")],
+	)
+	.arg("migrate")
+	.output()
+	.await
+	.unwrap();
+	assert!(
+		pre.status.success(),
+		"{}",
+		String::from_utf8_lossy(&pre.stderr)
+	);
+
+	let owner_pool = PgPool::connect(&db.owner_url).await.unwrap();
+	let deployment = "aidash://manage-fixture";
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let file_read_version =
+		aidash_domain::registry::QualifiedRef::builtin(deployment, "file_read").version;
+
+	// Build a realistic pre-0138 binding_normalization pinning 1.0.0 exposure tools
+	// including retired capability_unload@1.0.0.
+	let pre_0138_normalization = |config: &Value| -> Value {
+		let parsed =
+			aidash_domain::registry::bindings::AgentBindings::from_stored(config.clone()).unwrap();
+		let mut bindings = parsed.normalize(deployment).unwrap();
+		for item in &mut bindings {
+			if matches!(
+				item.binding.target.id.as_str(),
+				"aidash.capability_describe" | "aidash.capability_load"
+			) {
+				item.binding.target.version = "1.0.0".into();
+			}
+		}
+		let load_index = bindings
+			.iter()
+			.position(|item| item.binding.target.id == "aidash.capability_load")
+			.unwrap();
+		bindings.insert(
+			load_index + 1,
+			aidash_domain::registry::bindings::NormalizedBinding {
+				binding: aidash_domain::registry::bindings::Binding::tool(
+					aidash_domain::registry::QualifiedRef {
+						registry_deployment: deployment.into(),
+						id: "aidash.capability_unload".into(),
+						version: "1.0.0".into(),
+					},
+				),
+				origin: aidash_domain::registry::bindings::BindingOrigin::Required,
+			},
+		);
+		serde_json::to_value(aidash_domain::registry::bindings::AgentNormalization {
+			schema_version: aidash_domain::registry::bindings::BINDING_SCHEMA,
+			registry_deployment: deployment.into(),
+			bindings,
+		})
+		.unwrap()
+	};
+
+	let model_entry = |id: &str| {
+		json!({
+			"id": id,
+			"version": "1.0.0",
+			"kind": "model",
+			"name": {"en": id},
+			"description": {"en": "Replay fixture model"},
+			"schema": {},
+			"config": {
+				"provider": "openai_compatible",
+				"model_id": id,
+				"endpoint": "http://127.0.0.1:9/v1",
+				"context_window": 128000,
+				"provider_max_output_tokens": 4096,
+				"modalities": ["text"],
+				"cost": {}
+			}
+		})
+	};
+
+	// Case A: pre-0138 deferred Agent with retired budget keys and explicit capability_unload
+	// binding; migration 0138 rewrites it and strips binding_normalization.
+	let migrated_config_pre = json!({
+		"model": {"id": "fixture-model", "version": "1.0.0"},
+		"instructions": "Coordinate the team cleanly.",
+		"exposure": {
+			"version": "deferred@1",
+			"metadata_bytes": 4096,
+			"schema_bytes": 16384,
+			"skill_bytes": 32768
+		},
+		"bindings": [
+			{
+				"kind": "tool",
+				"target": {"registry_deployment": deployment, "id": "aidash.capability_unload", "version": "1.0.0"},
+				"alias": "capability_unload",
+				"narrow": {}
+			},
+			{
+				"kind": "tool",
+				"target": {"registry_deployment": deployment, "id": "aidash.file_read", "version": file_read_version},
+				"alias": "file_read",
+				"narrow": {}
+			}
+		]
+	});
+	let migrated_agent_pre = json!({
+		"id": "migrated-agent",
+		"version": "1.0.0",
+		"kind": "agent",
+		"name": {"en": "Migrated deferred agent"},
+		"description": {"en": "Pre-0138 keyed registration rewritten by 0138"},
+		"schema": {},
+		"binding_normalization": pre_0138_normalization(&migrated_config_pre),
+		"config": migrated_config_pre
+	});
+
+	// Case B: pre-0138 deferred Agent with no budget keys or explicit unload binding;
+	// migration 0138 leaves its pre-0138 1.0.0 binding_normalization intact while
+	// post-0138 retries normalize against 1.1.0 exposure tools.
+	let unmodified_config = json!({
+		"model": {"id": "fixture-model", "version": "1.0.0"},
+		"instructions": "Keep existing pins across upgrade.",
+		"exposure": {"version": "deferred@1"}
+	});
+	let unmodified_norm = pre_0138_normalization(&unmodified_config);
+	let unmodified_agent_pre = json!({
+		"id": "unmodified-agent",
+		"version": "1.0.0",
+		"kind": "agent",
+		"name": {"en": "Unmodified deferred agent"},
+		"description": {"en": "Pre-0138 keyed registration untouched by 0138"},
+		"schema": {},
+		"binding_normalization": unmodified_norm.clone(),
+		"config": unmodified_config
+	});
+
+	let key_migrated = Uuid::new_v4();
+	let key_unmodified = Uuid::new_v4();
+	let mut seed_tx = aidash_server::database::scope::begin_fixture_deployment(&owner_pool)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO tenants (name,label,created_at,created_by_kind) VALUES ('acme','Acme',now(),'deployment_administrator') ON CONFLICT DO NOTHING")
+		.execute(&mut *seed_tx)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO node_names (name,tenant,created_at) VALUES ($1,'acme',now())")
+		.bind(&node)
+		.execute(&mut *seed_tx)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO nodes (name,tenant,label,is_default,created_at,created_by_kind) VALUES ($1,'acme','Default',true,now(),'deployment_administrator')")
+		.bind(&node)
+		.execute(&mut *seed_tx)
+		.await
+		.unwrap();
+	let bundle = json!({
+		"tenant": "acme",
+		"subjects": {"alice": {"kind": "user"}},
+		"policies": [{
+			"id": "allow-all",
+			"effect": "allow",
+			"subjects": {"any": true},
+			"actions": ["*"],
+			"resources": {"kinds": ["*"]}
+		}]
+	});
+	sqlx::query(
+		"INSERT INTO authorization_bundles (tenant,revision,document) VALUES ('acme',1,$1)",
+	)
+	.bind(&bundle)
+	.execute(&mut *seed_tx)
+	.await
+	.unwrap();
+	sqlx::query("INSERT INTO authorization_revisions (tenant,revision,document,actor) VALUES ('acme',1,$1,'fixture')")
+		.bind(&bundle)
+		.execute(&mut *seed_tx)
+		.await
+		.unwrap();
+	for id in ["fixture-model", "fixture-model-alt"] {
+		sqlx::query("INSERT INTO public.registry (tenant,id,version,kind,metadata) VALUES ('acme',$1,'1.0.0','model',$2)")
+			.bind(id)
+			.bind(model_entry(id))
+			.execute(&mut *seed_tx)
+			.await
+			.unwrap();
+	}
+	for (id, key, entry) in [
+		("migrated-agent", key_migrated, &migrated_agent_pre),
+		("unmodified-agent", key_unmodified, &unmodified_agent_pre),
+	] {
+		sqlx::query("INSERT INTO public.registry (tenant,id,version,kind,metadata) VALUES ('acme',$1,'1.0.0','agent',$2)")
+			.bind(id)
+			.bind(entry)
+			.execute(&mut *seed_tx)
+			.await
+			.unwrap();
+		sqlx::query("INSERT INTO public.registry_requests (tenant,principal,key,request,entity_id) VALUES ('acme','alice',$1,$2,$3)")
+			.bind(key)
+			.bind(entry)
+			.bind(id)
+			.execute(&mut *seed_tx)
+			.await
+			.unwrap();
+	}
+	seed_tx.commit().await.unwrap();
+
+	// Apply migration 0138 on the real PostgreSQL database.
+	let post = deployment_command(&db.owner_url, directory)
+		.arg("migrate")
+		.output()
+		.await
+		.unwrap();
+	assert!(
+		post.status.success(),
+		"{}",
+		String::from_utf8_lossy(&post.stderr)
+	);
+
+	// Confirm 0138 stripped budgets/unload/binding_normalization from migrated-agent
+	// while leaving unmodified-agent's pre-0138 1.0.0 binding_normalization intact.
+	let mut check_tx = aidash_server::database::scope::begin_fixture_deployment(&owner_pool)
+		.await
+		.unwrap();
+	let migrated_stored: Value = sqlx::query_scalar(
+		"SELECT metadata FROM public.registry WHERE tenant = 'acme' AND id = 'migrated-agent' AND version = '1.0.0'",
+	)
+	.fetch_one(&mut *check_tx)
+	.await
+	.unwrap();
+	let unmodified_stored: Value = sqlx::query_scalar(
+		"SELECT metadata FROM public.registry WHERE tenant = 'acme' AND id = 'unmodified-agent' AND version = '1.0.0'",
+	)
+	.fetch_one(&mut *check_tx)
+	.await
+	.unwrap();
+	check_tx.commit().await.unwrap();
+	assert!(migrated_stored.get("binding_normalization").is_none());
+	assert_eq!(
+		unmodified_stored.get("binding_normalization"),
+		Some(&unmodified_norm)
+	);
+
+	// Boot the upgraded server against the migrated database and replay through POST /api/registry.
+	let mut settings = settings::settings_for(&db.server_url);
+	settings.deployment.id = deployment.into();
+	let context = std::sync::Arc::new(reinhardt::test::fixtures::injection_context::default());
+	let runtime = aidash_server::bootstrap::initialize(
+		&context,
+		&settings,
+		BackendConnection::connect_postgres_with_pool_size(&db.server_url, Some(8))
+			.await
+			.unwrap(),
+	)
+	.await
+	.unwrap();
+	runtime
+		.registry
+		.seed(&aidash_domain::tenancy::TenantName::new("acme").unwrap())
+		.await
+		.unwrap();
+	context.set_singleton(runtime.clone());
+	let auth = aidash_server::authorization::Authorization {
+		pool: runtime.store.pool.clone(),
+	};
+	let alice = auth
+		.issue_credential("acme", "alice", 3600, "operator")
+		.await
+		.unwrap();
+	let api = reinhardt::test::fixtures::server::test_server_guard(
+		aidash_server::routes()
+			.with_di_context(context.clone())
+			.into_server(),
+	)
+	.await;
+	let client = reqwest::Client::new();
+	let register = |key: Uuid, body: &Value| {
+		client
+			.post(format!("{}/api/registry", api.url.trim_end_matches('/')))
+			.bearer_auth(&alice.token)
+			.header("idempotency-key", key.to_string())
+			.json(body)
+			.send()
+	};
+
+	// Replay Case A with the canonical post-0138 stripped config, same key, and exact ID/version.
+	let stripped_migrated = json!({
+		"id": "migrated-agent",
+		"version": "1.0.0",
+		"kind": "agent",
+		"name": {"en": "Migrated deferred agent"},
+		"description": {"en": "Pre-0138 keyed registration rewritten by 0138"},
+		"schema": {},
+		"config": {
+			"model": {"id": "fixture-model", "version": "1.0.0"},
+			"instructions": "Coordinate the team cleanly.",
+			"exposure": {"version": "deferred@1"},
+			"bindings": [{
+				"kind": "tool",
+				"target": {"registry_deployment": deployment, "id": "aidash.file_read", "version": file_read_version},
+				"alias": "file_read",
+				"narrow": {}
+			}]
+		}
+	});
+	let replay_a = register(key_migrated, &stripped_migrated).await.unwrap();
+	assert_eq!(replay_a.status().as_u16(), 200);
+	let replay_a_body: Value = replay_a.json().await.unwrap();
+	assert_eq!(replay_a_body["id"], "migrated-agent");
+	assert_eq!(replay_a_body["version"], "1.0.0");
+
+	// Reusing the same key with an altered model or goal (instructions) must conflict.
+	let mut altered_model = stripped_migrated.clone();
+	altered_model["config"]["model"] = json!({"id": "fixture-model-alt", "version": "1.0.0"});
+	assert_eq!(
+		register(key_migrated, &altered_model)
+			.await
+			.unwrap()
+			.status()
+			.as_u16(),
+		409
+	);
+	let mut altered_goal = stripped_migrated.clone();
+	altered_goal["config"]["instructions"] = json!("Altered goal.");
+	assert_eq!(
+		register(key_migrated, &altered_goal)
+			.await
+			.unwrap()
+			.status()
+			.as_u16(),
+		409
+	);
+
+	// Replay Case B (unmodified old deferred Agent whose stored 1.0.0 normalization
+	// differs from the upgraded binary's 1.1.0 normalization).
+	let replay_b_input = json!({
+		"id": "unmodified-agent",
+		"version": "1.0.0",
+		"kind": "agent",
+		"name": {"en": "Unmodified deferred agent"},
+		"description": {"en": "Pre-0138 keyed registration untouched by 0138"},
+		"schema": {},
+		"config": unmodified_config
+	});
+	let replay_b = register(key_unmodified, &replay_b_input).await.unwrap();
+	assert_eq!(replay_b.status().as_u16(), 200);
+	let replay_b_body: Value = replay_b.json().await.unwrap();
+	assert_eq!(replay_b_body["id"], "unmodified-agent");
+	assert_eq!(replay_b_body["version"], "1.0.0");
+	assert_eq!(
+		replay_b_body.get("binding_normalization"),
+		Some(&unmodified_norm),
+		"replay must return the original stored definition without overwriting historical pins"
+	);
+
+	let mut altered_b_goal = replay_b_input.clone();
+	altered_b_goal["config"]["instructions"] = json!("Changed unmodified goal.");
+	assert_eq!(
+		register(key_unmodified, &altered_b_goal)
+			.await
+			.unwrap()
+			.status()
+			.as_u16(),
+		409
+	);
+
+	// Neither replay may create a duplicate registry row or emit a new registry.registered event.
+	let mut verify_tx = aidash_server::database::scope::begin_fixture_deployment(&owner_pool)
+		.await
+		.unwrap();
+	let agent_rows: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM public.registry WHERE tenant = 'acme' AND id IN ('migrated-agent', 'unmodified-agent')",
+	)
+	.fetch_one(&mut *verify_tx)
+	.await
+	.unwrap();
+	let migrated_after: Value = sqlx::query_scalar(
+		"SELECT metadata FROM public.registry WHERE tenant = 'acme' AND id = 'migrated-agent' AND version = '1.0.0'",
+	)
+	.fetch_one(&mut *verify_tx)
+	.await
+	.unwrap();
+	let unmodified_after: Value = sqlx::query_scalar(
+		"SELECT metadata FROM public.registry WHERE tenant = 'acme' AND id = 'unmodified-agent' AND version = '1.0.0'",
+	)
+	.fetch_one(&mut *verify_tx)
+	.await
+	.unwrap();
+	verify_tx.commit().await.unwrap();
+	assert_eq!(agent_rows, 2);
+	assert_eq!(migrated_after, migrated_stored);
+	assert_eq!(unmodified_after, unmodified_stored);
+	assert_eq!(
+		runtime
+			.store
+			.events(&aidash_application::tenancy::TEST_FIXTURE, 0, None, 100)
+			.await
+			.unwrap()
+			.iter()
+			.filter(|event| event.kind == "registry.registered")
+			.count(),
+		0
+	);
 }
 
 #[rstest]

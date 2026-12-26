@@ -17,9 +17,55 @@ BEGIN
    USING ERRCODE = '55000',
          HINT = 'Pre-0138 binaries expect capability_unload and 1.0.0 exposure pins; restore the pre-upgrade database backup instead of reversing this migration.';
  END IF;
- -- PL/pgSQL plans a condition whole, so a query naming a missing public.runs
- -- fails even behind a false to_regclass test. The nested IF is planned only
- -- once the table is known to exist.
+ IF EXISTS (
+  SELECT 1 FROM public.registry_requests
+  WHERE request->>'kind' = 'agent'
+   AND jsonb_path_exists(
+    request,
+    'lax $.binding_normalization.bindings[*].binding.target ? ((@.id == "aidash.capability_describe" || @.id == "aidash.capability_load") && @.version == "1.1.0")'
+   )
+ ) THEN
+  RAISE EXCEPTION 'registry 0138_retire_exposure_budgets_and_unload cannot be reversed: registry_requests pin 1.1.0 exposure tools without capability_unload'
+   USING ERRCODE = '55000',
+         HINT = 'Pre-0138 binaries expect capability_unload and 1.0.0 exposure pins; restore the pre-upgrade database backup instead of reversing this migration.';
+ END IF;
+ IF EXISTS (
+  SELECT 1 FROM public.agent_drafts
+  WHERE jsonb_path_exists(
+   entry,
+   'lax $.binding_normalization.bindings[*].binding.target ? ((@.id == "aidash.capability_describe" || @.id == "aidash.capability_load") && @.version == "1.1.0")'
+  )
+ ) THEN
+  RAISE EXCEPTION 'registry 0138_retire_exposure_budgets_and_unload cannot be reversed: agent_drafts pin 1.1.0 exposure tools without capability_unload'
+   USING ERRCODE = '55000',
+         HINT = 'Pre-0138 binaries expect capability_unload and 1.0.0 exposure pins; restore the pre-upgrade database backup instead of reversing this migration.';
+ END IF;
+ -- PL/pgSQL plans a condition whole, so a query naming an absent table fails
+ -- even behind a false to_regclass test. Execution migration 0150 renamed
+ -- `public.runs` to `public.task_executions`; check whichever exists.
+ IF to_regclass('public.task_executions') IS NOT NULL THEN
+  IF EXISTS (
+   SELECT 1 FROM public.task_executions
+   WHERE jsonb_path_exists(
+     context,
+     'lax $.binding_snapshot.bindings[*].identity ? ((@.id == "aidash.capability_describe" || @.id == "aidash.capability_load") && @.version == "1.1.0")'
+    )
+    OR (
+     jsonb_path_exists(
+      context,
+      'lax $.binding_snapshot.definitions[*].definition ? (@.kind == "agent" && @.config.exposure.version == "deferred@1")'
+     )
+     AND NOT jsonb_path_exists(
+      context,
+      'lax $.binding_snapshot.bindings[*].identity ? (@.id == "aidash.capability_unload")'
+     )
+    )
+  ) THEN
+   RAISE EXCEPTION 'registry 0138_retire_exposure_budgets_and_unload cannot be reversed: Runs pin post-0138 deferred@1 snapshots without capability_unload'
+    USING ERRCODE = '55000',
+          HINT = 'Pre-0138 binaries cannot validate post-0138 deferred@1 BindingSnapshots; drain or restore the pre-upgrade database backup instead of reversing this migration.';
+  END IF;
+ END IF;
  IF to_regclass('public.runs') IS NOT NULL THEN
   IF EXISTS (
    SELECT 1 FROM public.runs

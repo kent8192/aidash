@@ -1307,3 +1307,76 @@ fn stored_pre_0138_binding_snapshot_validates_while_new_registration_rejects_ret
 		}));
 	}
 }
+
+#[test]
+fn canonical_registration_value_ignores_normalization_and_retired_budgets_but_preserves_authored_fields()
+ {
+	let base = json!({
+		"id": "agent-a",
+		"version": "1.0.0",
+		"kind": "agent",
+		"name": {"en": "Agent A"},
+		"description": {"en": "Deferred agent"},
+		"schema": {},
+		"config": {
+			"model": {"id": "model-a", "version": "1.0.0"},
+			"instructions": "Original goal.",
+			"exposure": {"version": "deferred@1"}
+		}
+	});
+	let mut with_retired_and_old_norm = base.clone();
+	with_retired_and_old_norm["binding_normalization"] =
+		json!({"schema_version": 1, "bindings": [{"origin": "required"}]});
+	with_retired_and_old_norm["config"]["exposure"] = json!({
+		"version": "deferred@1",
+		"metadata_bytes": 4096,
+		"schema_bytes": 16384,
+		"skill_bytes": 32768
+	});
+	with_retired_and_old_norm["config"]["bindings"] = json!([]);
+
+	let mut with_new_norm = base.clone();
+	with_new_norm["binding_normalization"] =
+		json!({"schema_version": 1, "bindings": [{"origin": "default"}]});
+
+	assert_eq!(
+		canonical_registration_value(&base),
+		canonical_registration_value(&with_retired_and_old_norm)
+	);
+	assert_eq!(
+		canonical_registration_value(&base),
+		canonical_registration_value(&with_new_norm)
+	);
+
+	// Caller-authored differences must still produce distinct canonical values.
+	let mut changed_model = base.clone();
+	changed_model["config"]["model"] = json!({"id": "model-b", "version": "1.0.0"});
+	assert_ne!(
+		canonical_registration_value(&base),
+		canonical_registration_value(&changed_model)
+	);
+
+	let mut changed_instructions = base.clone();
+	changed_instructions["config"]["instructions"] = json!("Different goal.");
+	assert_ne!(
+		canonical_registration_value(&base),
+		canonical_registration_value(&changed_instructions)
+	);
+
+	let mut unknown_exposure_field = base.clone();
+	unknown_exposure_field["config"]["exposure"]["extra"] = json!(1);
+	assert_ne!(
+		canonical_registration_value(&base),
+		canonical_registration_value(&unknown_exposure_field)
+	);
+
+	// Non-Agent definitions are compared verbatim.
+	let skill_a =
+		json!({"id": "s", "version": "1.0.0", "kind": "skill", "config": {"instructions": "a"}});
+	let skill_b =
+		json!({"id": "s", "version": "1.0.0", "kind": "skill", "config": {"instructions": "b"}});
+	assert_ne!(
+		canonical_registration_value(&skill_a),
+		canonical_registration_value(&skill_b)
+	);
+}

@@ -823,6 +823,37 @@ pub fn is_retired_capability_unload(entry: &Entry) -> bool {
 		&& entry.config.get("operation").and_then(Value::as_str) == Some("capability_unload")
 }
 
+/// Canonical view of a serialized Registry `Entry` for idempotency replay and
+/// immutability checks across server-owned `binding_normalization` migrations
+/// (ADR 0272). Strips the read-only server-derived `binding_normalization` and
+/// retired pre-0138 deferred budget keys on Agents while preserving every
+/// caller-authored field verbatim.
+pub fn canonical_registration_value(value: &Value) -> Value {
+	let mut canonical = value.clone();
+	if let Some(obj) = canonical.as_object_mut()
+		&& obj.get("kind").and_then(Value::as_str) == Some("agent")
+	{
+		obj.remove("binding_normalization");
+		if let Some(config) = obj.get_mut("config").and_then(Value::as_object_mut) {
+			if let Some(exposure) = config.get_mut("exposure").and_then(Value::as_object_mut)
+				&& exposure.get("version").and_then(Value::as_str) == Some("deferred@1")
+			{
+				for retired in ["metadata_bytes", "schema_bytes", "skill_bytes"] {
+					exposure.remove(retired);
+				}
+			}
+			if config
+				.get("bindings")
+				.and_then(Value::as_array)
+				.is_some_and(Vec::is_empty)
+			{
+				config.remove("bindings");
+			}
+		}
+	}
+	canonical
+}
+
 /// The Skill tool that `target` names, at the version that selects a pinned
 /// Skill by `skill_id` (#1844). Bundle members resolve through this too: a
 /// Bundle published earlier must not bring back a loader that needs a digest

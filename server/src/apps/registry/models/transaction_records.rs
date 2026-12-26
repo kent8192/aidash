@@ -207,11 +207,12 @@ pub(crate) async fn insert_definition(
 	// matches `value` and re-locking it after a sorted pre-lock pass inverts
 	// Registry's key order.
 	if !inserted
-		&& definition(tx, &entry.id, &entry.version)
-			.await?
-			.metadata
-			.into_inner()
-			!= value
+		&& aidash_domain::registry::bindings::canonical_registration_value(
+			&definition(tx, &entry.id, &entry.version)
+				.await?
+				.metadata
+				.into_inner(),
+		) != aidash_domain::registry::bindings::canonical_registration_value(&value)
 	{
 		return Err(Error::Conflict(
 			"published versions are immutable; choose a new version".into(),

@@ -289,6 +289,9 @@ pub async fn register(
 			)
 			.await?;
 	}
+	if !inserted {
+		return scope.definition(&entry.id, &entry.version).await;
+	}
 	Ok(entry)
 }
 
