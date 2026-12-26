@@ -775,9 +775,18 @@ impl Saved {
 		&mut self,
 		tx: &mut dyn TransactionExecutor,
 	) -> Result<()> {
+		self.append_item_progress_with_policy(tx, journal::AdmissionPolicy::default())
+			.await
+	}
+
+	pub(super) async fn append_item_progress_with_policy(
+		&mut self,
+		tx: &mut dyn TransactionExecutor,
+		policy: journal::AdmissionPolicy,
+	) -> Result<()> {
 		if let Some(progress) = self.item_progress()? {
 			let key = format!("items:{}:{}", self.state.sequence, Uuid::new_v4());
-			self.change(tx, Change::ItemsAdvanced(Box::new(progress)), key)
+			self.change_with_policy(tx, Change::ItemsAdvanced(Box::new(progress)), key, policy)
 				.await?;
 		}
 		Ok(())
@@ -1218,9 +1227,20 @@ impl Saved {
 		change: Change,
 		key: String,
 	) -> Result<Vec<Notice>> {
+		self.change_with_policy(tx, change, key, journal::AdmissionPolicy::default())
+			.await
+	}
+
+	pub(crate) async fn change_with_policy(
+		&mut self,
+		tx: &mut dyn TransactionExecutor,
+		change: Change,
+		key: String,
+		policy: journal::AdmissionPolicy,
+	) -> Result<Vec<Notice>> {
 		let attempted = change_name(&change);
 		let (event, notices) = self
-			.append(tx, change, key, None, chrono::Utc::now())
+			.append_with_policy(tx, change, key, None, chrono::Utc::now(), policy)
 			.await?;
 		if let Change::Refused(reason) = event.change {
 			tracing::warn!(change = attempted, ?reason, "Subnode transition refused");
@@ -1238,9 +1258,21 @@ impl Saved {
 		change: Change,
 		key: String,
 	) -> Result<Vec<Notice>> {
+		self.change_in_with_policy(store, tx, change, key, journal::AdmissionPolicy::default())
+			.await
+	}
+
+	pub(crate) async fn change_in_with_policy(
+		&mut self,
+		store: &crate::store::Store,
+		tx: &mut dyn TransactionExecutor,
+		change: Change,
+		key: String,
+		policy: journal::AdmissionPolicy,
+	) -> Result<Vec<Notice>> {
 		let attempted = change_name(&change);
 		let (event, notices) = self
-			.append_in(store, tx, change, key, None, chrono::Utc::now())
+			.append_in_with_policy(store, tx, change, key, None, chrono::Utc::now(), policy)
 			.await?;
 		if let Change::Refused(reason) = event.change {
 			tracing::warn!(change = attempted, ?reason, "Subnode transition refused");

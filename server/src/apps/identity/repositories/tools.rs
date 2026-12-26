@@ -247,6 +247,11 @@ impl AgentToolScope for Scope<'_> {
 				&& let Some(saved) =
 					crate::authorization::execution::conductor::saved(access, root).await?
 			{
+				check_page_image_route(
+					&saved,
+					self.run.task_id,
+					self.run.context.binding_snapshot.as_deref(),
+				)?;
 				(allowance, routed) =
 					resolve_conducted_authority(&saved, self.run.id, self.run.task_id, allowance);
 				// `conductor_ask` stands beside `topology_request` only while the
@@ -473,6 +478,32 @@ fn draining_member_tools(
 		}
 	}
 	tools
+}
+
+// The route may expire while this attempt waits. Use the actual Run's
+// snapshot and the attempt's pin, never the latest topology or catalog.
+fn check_page_image_route(
+	saved: &crate::authorization::execution::conductor::Saved,
+	task: Uuid,
+	snapshot: Option<&aidash_domain::registry::bindings::BindingSnapshot>,
+) -> Result<()> {
+	use crate::authorization::execution::conductor::work_queues::participant_location;
+
+	if let Some((queue, item, participant)) = participant_location(&saved.runtime, task)
+		&& saved.runtime.queues[&queue].executions[&item]
+			.evidence_requirements()
+			.iter()
+			.any(|requirement| requirement.page_image_readers().contains(&participant))
+		&& !snapshot.is_some_and(|binding| binding.model_reads_page_images())
+	{
+		return Err(aidash_application::Error::MediaRouteUnavailable {
+			model: snapshot
+				.and_then(|binding| binding.model())
+				.map_or(participant, |model| model.model_id),
+			candidates: Vec::new(),
+		});
+	}
+	Ok(())
 }
 
 fn resolve_conducted_authority(
@@ -766,7 +797,15 @@ mod tests {
 		let slot: QueuedSlot = queued_slots(&v2).into_iter().next().unwrap();
 		let mut q_rt = WorkQueueRuntime::new("pages", Some(2), slot);
 		let mut exec = ItemExecution::new("p1", BTreeSet::from(["reader".into()]));
-		fixtures::start(&mut exec, fixtures::pin(&v1));
+		let mut pin = fixtures::pin(&v1);
+		pin.evidence_requirements.push(
+			serde_json::from_value(serde_json::json!({
+				"kind":"page_image","participant":"reader","page":1,
+				"source":{"kind":"drive","node":"able-oak-abcd1234","path":"books/book.pdf"}
+			}))
+			.unwrap(),
+		);
+		fixtures::start(&mut exec, pin);
 		exec.phase = ItemPhase::Running;
 		exec.participants = BTreeMap::from([(
 			"reader".into(),
@@ -785,6 +824,11 @@ mod tests {
 		q_rt.executions.insert("p1".into(), exec);
 		saved.runtime.queues.insert("pages".into(), q_rt);
 
+		assert!(matches!(
+			check_page_image_route(&saved, reader_task, None),
+			Err(aidash_application::Error::MediaRouteUnavailable { .. })
+		));
+		check_page_image_route(&saved, Uuid::new_v4(), None).unwrap();
 		let (resolved_allowance, routed) =
 			resolve_conducted_authority(&saved, reader_run, reader_task, Allowance::default());
 		assert_eq!(resolved_allowance, revoked_allowance);

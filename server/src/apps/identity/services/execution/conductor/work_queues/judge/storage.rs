@@ -42,7 +42,7 @@ use uuid::Uuid;
 
 /// Outcome of verifying a `File` or `ReadBack` requirement against `/work`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Check {
+pub(in super::super) enum Check {
 	/// File metadata was confirmed (never includes file contents).
 	Verified(Value),
 	/// Confirmed absent, or path is undeclared, directory, symlink, or invalid.
@@ -74,7 +74,7 @@ enum StorageProbe {
 	Retryable(String),
 }
 
-pub(super) struct LivePodTarget {
+pub(in super::super) struct LivePodTarget {
 	tenant: String,
 	binding: aidash_application::scratch::space_base::TaskPlacement,
 	rel: String,
@@ -82,7 +82,7 @@ pub(super) struct LivePodTarget {
 
 /// A read of one Task's files, planned under the judge's authority and made
 /// with no transaction open.
-pub(super) enum FileTarget {
+pub(in super::super) enum FileTarget {
 	/// The Runner answers for a live Pod.
 	Pod(Box<LivePodTarget>),
 	/// The stored tree of a Layer no Pod serves.
@@ -123,7 +123,7 @@ impl ManifestKey {
 
 /// The files read outside the judge's transaction.
 #[derive(Default)]
-pub(super) struct FetchedFiles {
+pub(in crate::apps::identity::services::execution::conductor) struct FetchedFiles {
 	pods: BTreeMap<ManifestKey, StorageProbe>,
 	/// The digest of each path read from a saved tree, `None` when the tree
 	/// has no such file. The whole tree is `None` when it is not readable.
@@ -189,7 +189,7 @@ struct ReadBackSummary {
 
 /// Verify a submitted `/work` file (`participant_read == false`) or participant read-back
 /// (`participant_read == true`) for `run` using the caller's existing judging authority.
-pub(super) async fn check(
+pub(in super::super) async fn check(
 	f: &Federation,
 	access: &mut Access,
 	run: &Run,
@@ -317,7 +317,7 @@ async fn verify_access(f: &Federation, access: &mut Access, run: &Run) -> Result
 	Ok((space.node == run.node && space.may_use(&starter)).then_some(space_id))
 }
 
-pub(super) async fn run_revoked(
+pub(in super::super) async fn run_revoked(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	tenant: &str,
 	run_id: Uuid,
@@ -382,7 +382,7 @@ fn draining(pod: Option<&TaskPod>, layer: &TaskLayer) -> bool {
 }
 
 /// Name the files a judgment reads, using the database alone.
-pub(super) async fn plan_files(
+pub(in super::super) async fn plan_files(
 	f: &Federation,
 	access: &mut Access,
 	run: &Run,
@@ -467,7 +467,7 @@ fn by_tree<T>(
 
 /// Read the planned files from the Runner and the object store. The caller
 /// holds no transaction.
-pub(super) async fn fetch_files(
+pub(in super::super) async fn fetch_files(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	targets: Vec<FileTarget>,

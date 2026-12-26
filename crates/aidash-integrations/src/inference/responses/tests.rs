@@ -539,6 +539,40 @@ fn usage_limits_after_the_stream_opened_keep_the_plan_failure(#[case] event: Val
 	assert!(!error.to_string().contains("canary"));
 }
 
+/// The real built-in, after optional-property projection and ChatGPT
+/// namespacing, must allow strict dispatch without inventing a Node address.
+#[test]
+fn strict_work_handoff_distinguishes_dispatch_from_a_node_reply() {
+	use aidash_application::tools::{builtins, check_call_arguments};
+	let mut request = request();
+	request.tools = vec![builtins()["work_handoff"].specification()];
+	let body = request_body(&config(), &request, None, None).unwrap();
+	let tool = &body["tools"][0]["tools"][0];
+	assert_eq!(tool["name"], "work_handoff");
+	assert_eq!(tool["strict"], true);
+	let schema = &tool["parameters"];
+	assert_eq!(schema["required"], json!(["instruction", "question"]));
+	let dispatch = json!({"instruction":"Review the report.","question":null});
+	let reply = json!({"instruction":"Use yen.","question":{
+		"task":"864a53e1-48fa-4ed0-9220-34ca738ae677",
+		"grant":"e87669c1-648a-43dc-9253-7927a88c5751",
+		"request":"44d216be-a90c-4eae-9578-41ea5237e304"
+	}});
+	for arguments in [dispatch, reply] {
+		check_call_arguments("work_handoff", schema, &arguments).unwrap();
+		let stream = sse(&[completed_event(json!([{
+			"type":"function_call","call_id":"handoff","namespace":"aidash",
+			"name":"work_handoff","arguments":arguments.to_string()
+		}]))]);
+		let calls = assemble(&stream).0.unwrap().tool_calls;
+		assert_eq!(calls.len(), 1);
+		assert_eq!(calls[0].name, "work_handoff");
+		assert_eq!(calls[0].arguments, arguments);
+	}
+	let partial = json!({"instruction":"Review the report.","question":{"task":null}});
+	assert!(check_call_arguments("work_handoff", schema, &partial).is_err());
+}
+
 /// Calls into the Aidash namespace map back to the Aidash tool names.
 #[test]
 fn namespaced_tool_calls_keep_the_aidash_tool_name() {

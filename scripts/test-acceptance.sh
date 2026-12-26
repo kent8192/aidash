@@ -8,11 +8,11 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
 # Two Nodes, their workers, PostgreSQL and Chromium share one CI runner. A
 # debug build spends most of a Tenant subject's request in unoptimized
 # authorization and serialization and misses the Golden Path's budgets (#404),
-# so the run uses the release build that ships.
+# so keep release optimizations even for PRs that omit cross-crate LTO.
 if [[ -n "${AIDASH_RELEASE_DIR:-}" && -x "${AIDASH_RELEASE_DIR}/aidash" && -x "${AIDASH_RELEASE_DIR}/manage" ]]; then
   release="$AIDASH_RELEASE_DIR"
 else
-  cargo build --locked --release -p aidash-server --bin aidash --bin manage
+  scripts/build-ci-server-release.sh
   release=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"] + "/release")')
 fi
 npm ci --prefix web

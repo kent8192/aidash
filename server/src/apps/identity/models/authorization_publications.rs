@@ -18,6 +18,8 @@ pub struct AuthorizationPublication {
 	pub thread_id: uuid::Uuid,
 	#[field(null = true)]
 	pub producer_run_id: Option<uuid::Uuid>,
+	#[field(null = true)]
+	pub relay_runs: Option<reinhardt::db::orm::Json<serde_json::Value>>,
 	#[field(field_type = "text")]
 	pub audience_scope: String,
 	#[field]

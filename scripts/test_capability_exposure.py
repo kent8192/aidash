@@ -1,7 +1,10 @@
 import importlib.util
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 SPEC = importlib.util.spec_from_file_location(
     "evaluate_capability_exposure", Path(__file__).with_name("evaluate-capability-exposure.py")
@@ -46,7 +49,11 @@ expected_tool = "lookup"
                     return 200, {"items": [{"id": "run"}], "next_cursor": None}
                 if path == "/api/executions/run":
                     reads += 1
-                    return 200, {"run": {"id": "run", "phase": "WAITING" if reads % 2 else "COMPLETED"}}
+                    phase = "WAITING" if reads % 2 else "COMPLETED" if reads == 2 else "FAILED"
+                    causes = {"last_transient_error": "provider"}
+                    if phase == "FAILED":
+                        causes["terminal_cause"] = {"kind": "could_not", "message": "completion-id"}
+                    return 200, {"run": {"id": "run", "phase": phase, "causes": causes}}
                 if path == "/api/human-requests?run=run":
                     return 200, {"items": [], "next_cursor": "hidden+/="}
                 if path == "/api/human-requests?run=run&cursor=hidden%2B%2F%3D":
@@ -64,7 +71,10 @@ expected_tool = "lookup"
                                        fixture=fixture, interval=0)
             self.assertEqual(len(answered), 2)
             self.assertEqual(answered[0], {"answer": exposure.NO_HUMAN})
-            self.assertEqual(report["cases"][0]["variants"]["default"]["phase"], "COMPLETED")
+            variants = report["cases"][0]["variants"]
+            self.assertEqual(variants["default"]["phase"], "COMPLETED")
+            self.assertIsNone(variants["default"]["error"])
+            self.assertEqual(variants["deferred"]["error"], "could_not")
 
 
 if __name__ == "__main__":

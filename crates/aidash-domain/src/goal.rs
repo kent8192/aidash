@@ -234,7 +234,7 @@ pub fn judge_input_digest(evidence: &evidence::Evidence, answer: &str) -> Result
 			participant_run_id: None,
 			participant_attempt: None,
 			evidence,
-			attachment_digests: &[],
+			attachment_digests: &evidence.attachment_digests,
 			submitted_content: answer,
 		})
 		.as_str(),
@@ -251,12 +251,22 @@ pub struct Edit {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct JudgingProgress {
 	pub consecutive_not_yet: u8,
+	/// Host checkpoint only. Keep the legacy count readable by older peers.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[schemars(skip)]
+	pub budget: Option<Box<budget::NotYetBudget>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[schemars(skip)]
+	pub pending_goal_request: Option<Uuid>,
 	pub last: Option<Box<VerdictRecord>>,
 }
 
 impl JudgingProgress {
 	pub fn is_empty(&self) -> bool {
-		self.consecutive_not_yet == 0 && self.last.is_none()
+		self.consecutive_not_yet == 0
+			&& self.last.is_none()
+			&& self.budget.is_none()
+			&& self.pending_goal_request.is_none()
 	}
 }
 
