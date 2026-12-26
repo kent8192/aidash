@@ -26,7 +26,6 @@ import {
   taskViolations,
   violationsAt,
   violationsFromError,
-  violationText,
   type Playbook,
   type MissingAgentRow,
   type PlaybookTask,
@@ -34,6 +33,7 @@ import {
   type Seat,
   type Violation,
 } from "./playbook";
+import { ViolationList } from "./violation-list";
 import { StructureFields, TextField, FieldCount, inputStyle } from "./fields";
 import type { Topology } from "./document";
 
@@ -48,25 +48,6 @@ function Count({ value, max }: { value: string; max: number }) {
     >
       {chars(value)} / {max}
     </span>
-  );
-}
-
-function ViolationList({
-  violations,
-  label,
-}: {
-  violations: Violation[];
-  label: string;
-}) {
-  if (!violations.length) return null;
-  return (
-    <ul aria-label={label} className="text-xs text-destructive">
-      {violations.map((violation, index) => (
-        <li key={index}>
-          {violation.path || "/"}: {violationText(violation)}
-        </li>
-      ))}
-    </ul>
   );
 }
 
