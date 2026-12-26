@@ -329,20 +329,26 @@ async fn advance_step(
 		timings::outcome("recovery");
 		let metadata = scope.metadata();
 		// A Run that keeps failing the same way logs it once, then a count (#1428).
-		let subject = format!("{} {}", metadata.id, error.repeat_key());
+		let code = leases.database_sqlstate(&error);
+		let sqlstate = code.as_deref().unwrap_or("unavailable");
+		let subject = format!(
+			"{} {} {lease_lost} {sqlstate}",
+			metadata.id,
+			error.repeat_key()
+		);
 		match STEP_FAILURES
 			.lock()
 			.unwrap_or_else(std::sync::PoisonError::into_inner)
 			.failed("worker_step", &subject, std::time::Instant::now())
 		{
 			Report::First => {
-				tracing::warn!(run = %metadata.id, phase = metadata.phase().as_str(), error = ?error, "worker step requires recovery")
+				tracing::warn!(run = %metadata.id, lease_lost, sqlstate, phase = metadata.phase().as_str(), error = ?error, "worker step requires recovery")
 			}
 			Report::Summary { repeats, since } => {
-				tracing::warn!(run = %metadata.id, phase = metadata.phase().as_str(), repeats, seconds = since.as_secs(), %error, "worker step still requires recovery")
+				tracing::warn!(run = %metadata.id, lease_lost, sqlstate, phase = metadata.phase().as_str(), repeats, seconds = since.as_secs(), %error, "worker step still requires recovery")
 			}
 			Report::Quiet => {
-				tracing::debug!(run = %metadata.id, %error, "worker step requires recovery")
+				tracing::debug!(run = %metadata.id, lease_lost, sqlstate, %error, "worker step requires recovery")
 			}
 		}
 		let failure = if lease_lost {
