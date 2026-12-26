@@ -1099,6 +1099,14 @@
       "reason": "Database work on a task of its own with its own root; the caller lends it no transaction (ADR 0224, ADR 0234)."
     },
     {
+      "path": "server/src/database/authority_change.rs",
+      "site": "impl InFlightLocks::ensure_sentinel",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Spawns one lazy DB-only per-Pool sentinel actor holding session-level shared advisory locks (no open transaction, no provider I/O, closes immediately when held count reaches zero) so Authority Changes and Subnode ends wait for in-flight external calls and Runner writes without keeping any transaction open (ADR 0010, ADR 0121, ADR 0234)."
+    },
+    {
       "path": "server/src/database/disposal.rs",
       "site": "ensure_observer",
       "kind": "raw-spawn",

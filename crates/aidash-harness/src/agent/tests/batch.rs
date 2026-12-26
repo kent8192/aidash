@@ -340,6 +340,10 @@ struct Desk {
 	releases: std::sync::atomic::AtomicBool,
 	/// Whether the Run's authority is withdrawn while its lease is given up.
 	withdrawn: std::sync::atomic::AtomicBool,
+	/// Whether `begin_in_flight_call` and `resume_in_flight` record distinct events.
+	track_in_flight: std::sync::atomic::AtomicBool,
+	/// How many times `begin_in_flight_call` answers `Ok(None)` (Authority Change raised).
+	in_flight_yields: AtomicUsize,
 	/// Expected Visibility Epoch supplied through `ExecutionVisibility::expected_epoch`.
 	expected_epoch: Mutex<Option<aidash_application::task_group::ExpectedVisibilityEpoch>>,
 }
@@ -540,6 +544,8 @@ fn bench(
 		reports: Mutex::new(vec![]),
 		releases: std::sync::atomic::AtomicBool::new(false),
 		withdrawn: std::sync::atomic::AtomicBool::new(false),
+		track_in_flight: std::sync::atomic::AtomicBool::new(false),
+		in_flight_yields: AtomicUsize::new(0),
 		expected_epoch: Mutex::new(None),
 	};
 	(Bench(Arc::new(desk)), run)
@@ -1245,6 +1251,34 @@ impl ExecutionAuthority for Bench {
 	async fn release(&self) -> Result<()> {
 		self.lease("authority.release")
 	}
+	async fn begin_in_flight_call(&self) -> Result<Option<Box<dyn InFlightHold>>> {
+		if !self.0.track_in_flight.load(SeqCst) {
+			struct Quiet;
+			#[async_trait]
+			impl InFlightHold for Quiet {
+				async fn release(self: Box<Self>) {}
+			}
+			return Ok(Some(Box::new(Quiet)));
+		}
+		if self
+			.0
+			.in_flight_yields
+			.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+			.is_ok()
+		{
+			self.lease("in_flight.yield")?;
+			return Ok(None);
+		}
+		self.lease("in_flight.acquire")?;
+		struct Tracked(Bench);
+		#[async_trait]
+		impl InFlightHold for Tracked {
+			async fn release(self: Box<Self>) {
+				let _ = self.0.lease("in_flight.release");
+			}
+		}
+		Ok(Some(Box::new(Tracked(self.clone()))))
+	}
 	async fn recheck_inference(&self) -> Result<()> {
 		unexpected("ExecutionAuthority.recheck_inference")
 	}
@@ -1269,6 +1303,16 @@ impl ExecutionVisibility for Bench {
 	}
 	async fn resume(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.lease("visibility.resume")
+	}
+	async fn resume_in_flight(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<()> {
+		if self.0.track_in_flight.load(SeqCst) {
+			self.lease("visibility.resume_in_flight")
+		} else {
+			self.resume(outside).await
+		}
 	}
 }
 
@@ -3694,4 +3738,86 @@ async fn tool_batch_raises_a_childs_panic_after_its_siblings_have_stopped() {
 	assert_eq!(panic.downcast_ref::<&str>(), Some(&"call 0 failed"));
 	assert_eq!(lab.in_flight.load(SeqCst), 0, "a sibling is still running");
 	assert!(adopted(&run).is_empty());
+}
+
+#[tokio::test]
+async fn an_in_flight_hold_bridges_a_released_external_call_and_hands_back_to_the_lease() {
+	let lab = Lab::echo();
+	let (bench, mut run) = bench(&lab, &["journal_query"], 1, None);
+	deferred(&mut run, &["journal_query"], &["journal_query"]);
+	bench.0.releases.store(true, SeqCst);
+	bench.0.track_in_flight.store(true, SeqCst);
+
+	advance(&bench, &mut run).await.unwrap();
+
+	assert_eq!(
+		lab.events.lock().unwrap().as_slice(),
+		[
+			"lease:in_flight.acquire".to_owned(),
+			"admit:p0".to_owned(),
+			"lease:authority.release".to_owned(),
+			"lease:visibility.suspend".to_owned(),
+			format!("dispatch:{}", key(&run, 0)),
+			"lease:visibility.resume_in_flight".to_owned(),
+			"lease:authority.resume".to_owned(),
+			"lease:in_flight.release".to_owned(),
+		]
+	);
+	assert_eq!(adopted(&run).len(), 1);
+}
+
+#[tokio::test]
+async fn a_raised_authority_change_freezes_an_unsent_external_call_before_admission() {
+	let lab = Lab::echo();
+	let (bench, mut run) = bench(&lab, &["journal_query"], 1, None);
+	deferred(&mut run, &["journal_query"], &["journal_query"]);
+	bench.0.releases.store(true, SeqCst);
+	bench.0.track_in_flight.store(true, SeqCst);
+	bench.0.in_flight_yields.store(1, SeqCst);
+
+	advance(&bench, &mut run).await.unwrap();
+
+	assert_eq!(
+		lab.events.lock().unwrap().as_slice(),
+		[
+			"lease:in_flight.yield".to_owned(),
+			"lease:authority.release".to_owned(),
+			"lease:visibility.suspend".to_owned(),
+			"lease:visibility.resume".to_owned(),
+			"lease:authority.resume".to_owned(),
+			"lease:in_flight.acquire".to_owned(),
+			"admit:p0".to_owned(),
+			"lease:authority.release".to_owned(),
+			"lease:visibility.suspend".to_owned(),
+			format!("dispatch:{}", key(&run, 0)),
+			"lease:visibility.resume_in_flight".to_owned(),
+			"lease:authority.resume".to_owned(),
+			"lease:in_flight.release".to_owned(),
+		]
+	);
+	assert_eq!(lab.attempts(&key(&run, 0)), 1);
+	assert_eq!(adopted(&run).len(), 1);
+}
+
+#[tokio::test]
+async fn an_authority_change_tool_does_not_take_an_in_flight_hold() {
+	let lab = Lab::echo();
+	let (bench, mut run) = bench(&lab, &["authority_test"], 1, None);
+	bench.0.releases.store(true, SeqCst);
+	bench.0.track_in_flight.store(true, SeqCst);
+
+	advance(&bench, &mut run).await.unwrap();
+
+	assert_eq!(
+		lab.events.lock().unwrap().as_slice(),
+		[
+			"admit:p0".to_owned(),
+			"lease:authority.release".to_owned(),
+			"lease:visibility.suspend".to_owned(),
+			format!("dispatch:{}", key(&run, 0)),
+			"lease:visibility.resume".to_owned(),
+			"lease:authority.resume".to_owned(),
+		]
+	);
+	assert_eq!(adopted(&run).len(), 1);
 }

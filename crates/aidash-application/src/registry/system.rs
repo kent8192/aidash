@@ -826,6 +826,7 @@ pub fn pinned_declarations(
 ) -> Result<impl Iterator<Item = Entry>> {
 	Ok(declarations(validation, node)?
 		.into_iter()
+		.chain(conductor::historical_definitions(node)?)
 		.chain(preinstalled_entries(validation, node)?)
 		.chain(offered_entries(validation, node)?)
 		.chain(legacy_tool_entries(validation, node)?)
@@ -993,9 +994,11 @@ pub async fn seed(
 	// Pre-acquire Registry (1300) Share locks in deterministic ascending
 	// "{id}@{version}" order before dependency-ordered writes (ADR 0256).
 	let mut lock_keys: Vec<(String, String)> = scope.prepare_seed(&entries).await?;
+	let historical = conductor::historical_definitions(node)?;
 	lock_keys.extend(
 		entries
 			.iter()
+			.chain(&historical)
 			.map(|entry| (entry.id.clone(), entry.version.clone())),
 	);
 	lock_keys.sort_by(|a, b| format!("{}@{}", a.0, a.1).cmp(&format!("{}@{}", b.0, b.1)));
@@ -1011,6 +1014,14 @@ pub async fn seed(
 		};
 		existing.insert((id, version), saved);
 	}
+	// A supported pin that predates today's installed versions still reads
+	// the build's bytes (ADR 0202). Only repair rows the upgrade actually found.
+	let mut entries = entries;
+	entries.extend(historical.into_iter().filter(|entry| {
+		existing
+			.get(&(entry.id.clone(), entry.version.clone()))
+			.is_some_and(Option::is_some)
+	}));
 	for entry in dependencies_first(entries, node) {
 		match existing
 			.get(&(entry.id.clone(), entry.version.clone()))

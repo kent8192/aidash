@@ -84,8 +84,22 @@ pub(super) async fn copy(
 	placed: Option<OutsideDone>,
 ) -> Result<Value> {
 	let tenant = access.identity.tenant.clone();
-	let checked = check(store, &mut access, run, &input, placed.as_ref()).await;
+	let mut subnode_hold = None;
+	let checked = check(
+		store,
+		&mut access,
+		run,
+		&input,
+		placed.as_ref(),
+		&mut subnode_hold,
+	)
+	.await;
 	let (checked, outside) = access.finish_with(checked).await;
+	if checked.is_err()
+		&& let Some(hold) = subnode_hold.take()
+	{
+		hold.release().await;
+	}
 	let mut phases = Phases {
 		store,
 		checked: Some(checked),
@@ -93,8 +107,13 @@ pub(super) async fn copy(
 		input,
 		placed,
 		tenant,
+		subnode_hold,
 	};
-	three_phases(outside, &mut phases).await
+	let result = three_phases(outside, &mut phases).await;
+	if let Some(hold) = phases.subnode_hold.take() {
+		hold.release().await;
+	}
+	result
 }
 
 /// What phase 1 decided in the caller's transaction.
@@ -110,10 +129,11 @@ async fn check(
 	run: &Run,
 	input: &Copy,
 	placed: Option<&OutsideDone>,
+	subnode_hold: &mut Option<crate::database::authority_change::InFlightHoldGuard>,
 ) -> Result<Checked> {
-	let admitted = match admit(store, access, run, input, placed).await? {
-		Admission::Copy(admitted) => admitted,
-		answer => return Ok(Checked::Admission(answer)),
+	let (admitted, subnode) = match admit(store, access, run, input, placed, false).await? {
+		(Admission::Copy(admitted), subnode) => (admitted, subnode),
+		(answer, _) => return Ok(Checked::Admission(answer)),
 	};
 	let tenant = access.identity.tenant.clone();
 	if let Some(pending) = pods::run_storage_write_hold(store, &tenant, &run.metadata()).await? {
@@ -122,6 +142,9 @@ async fn check(
 	// A copy is a read of the Drive file; the read is recorded before a
 	// byte moves.
 	db::record_reads(access, run, [admitted.entry.id]).await?;
+	if let Some(subnode) = subnode {
+		*subnode_hold = Some(store.pool.in_flight().acquire_subnode(subnode).await?);
+	}
 	Ok(Checked::Admission(Admission::Copy(admitted)))
 }
 
@@ -241,6 +264,9 @@ struct Phases<'a> {
 	/// The Task Pod the lease's owner placed for this copy, if it has.
 	placed: Option<OutsideDone>,
 	tenant: String,
+	/// Shared Subnode in-flight lock held from phase 1 through phase 3 so a
+	/// concurrent Subnode end waits for the Runner write and its settlement.
+	subnode_hold: Option<crate::database::authority_change::InFlightHoldGuard>,
 }
 
 #[async_trait::async_trait]
@@ -315,6 +341,7 @@ impl CopyPhases for Phases<'_> {
 			self.placed.as_ref(),
 			admitted,
 			written,
+			self.subnode_hold.is_some(),
 		)
 		.await
 	}
@@ -332,6 +359,7 @@ impl CopyPhases for Phases<'_> {
 
 /// Admit the finished copy again in a new transaction, on the Run as it is
 /// now rather than as it was when the copy began.
+#[allow(clippy::too_many_arguments)]
 async fn finish(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
@@ -341,6 +369,7 @@ async fn finish(
 	placed: Option<&OutsideDone>,
 	copied: &Admitted,
 	written: u64,
+	subnode_fenced: bool,
 ) -> Result<Value> {
 	let current = store
 		.run(outside, &TenancyScope::tenant(tenant)?, run.id)
@@ -352,7 +381,17 @@ async fn finish(
 		false,
 	)
 	.await?;
-	let result = complete(store, &mut access, &current, input, placed, copied, written).await;
+	let result = complete(
+		store,
+		&mut access,
+		&current,
+		input,
+		placed,
+		copied,
+		written,
+		subnode_fenced,
+	)
+	.await;
 	access.finish(result).await
 }
 
@@ -393,7 +432,8 @@ async fn admit(
 	run: &Run,
 	input: &Copy,
 	placed: Option<&OutsideDone>,
-) -> Result<Admission> {
+	subnode_fenced: bool,
+) -> Result<(Admission, Option<Uuid>)> {
 	use crate::apps::{
 		execution::{capabilities::sessions, repositories::subnodes},
 		workspaces::repositories::scratch,
@@ -410,13 +450,17 @@ async fn admit(
 		} else {
 			DataRefusal::Drive(DriveRefusal::CopyWithheld).receipt()
 		};
-		return Ok(Admission::Answer(answer));
+		return Ok((Admission::Answer(answer), None));
 	}
 	let metadata = run.metadata();
 	if metadata.phase.is_terminal() || run.control != aidash_domain::RunControl::Active {
 		return Err(super::tools::because(DriveReason::RunNotActive));
 	}
-	subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
+	let subnode = if subnode_fenced {
+		None
+	} else {
+		subnodes::require_writable_subnode(access.tx.native_mut(), run.thread_id).await?
+	};
 	let node = store.deployment.parse_tool_node(&input.drive.node)?;
 	let (drive, grant) = db::drive(access, &node, false).await?;
 	let (version, pinned) = super::dependencies::version(
@@ -440,8 +484,9 @@ async fn admit(
 					super::dependencies::record(access, run, &drive, path, version, false, &[])
 						.await?;
 				}
-				return Ok(Admission::Answer(
-					json!({"status":"absent","path":path,"version":version}),
+				return Ok((
+					Admission::Answer(json!({"status":"absent","path":path,"version":version})),
+					None,
 				));
 			}
 			return Err(super::tools::raise(DriveRefusal::NotFound));
@@ -463,7 +508,7 @@ async fn admit(
 		))?;
 	// Everyone who can read the Scratch Space must be able to read the file.
 	let Some(readers) = scratch::copy_audience(access, &space).await? else {
-		return Ok(Admission::Answer(would_disclose()));
+		return Ok((Admission::Answer(would_disclose()), None));
 	};
 	for subject in readers {
 		if !access
@@ -484,7 +529,7 @@ async fn admit(
 		match visible {
 			Ok(true) => {}
 			Ok(false) | Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => {
-				return Ok(Admission::Answer(would_disclose()));
+				return Ok((Admission::Answer(would_disclose()), None));
 			}
 			Err(error) => return Err(error),
 		}
@@ -510,16 +555,19 @@ async fn admit(
 		entry.file.digest
 	]));
 	if let Some(cached) = sessions::cached_copy(access, input.idempotency_key, &digest).await? {
-		return Ok(Admission::Answer(cached));
+		return Ok((Admission::Answer(cached), None));
 	}
-	Ok(Admission::Copy(Box::new(Admitted {
-		node: drive.node.to_string(),
-		grant,
-		entry,
-		pod,
-		path,
-		digest,
-	})))
+	Ok((
+		Admission::Copy(Box::new(Admitted {
+			node: drive.node.to_string(),
+			grant,
+			entry,
+			pod,
+			path,
+			digest,
+		})),
+		subnode,
+	))
 }
 
 /// Whether this call may read the Drive file that a recorded copy describes, at the version
@@ -556,6 +604,7 @@ pub(super) fn copy_call(
 /// Admit the copy again now that its bytes are in place, and record its result.
 /// A copy that would now disclose the file is refused; a Drive file that
 /// changed meanwhile is reported, since the copy holds the old bytes.
+#[allow(clippy::too_many_arguments)]
 async fn complete(
 	store: &Store,
 	access: &mut Access,
@@ -564,13 +613,14 @@ async fn complete(
 	placed: Option<&OutsideDone>,
 	copied: &Admitted,
 	written: u64,
+	subnode_fenced: bool,
 ) -> Result<Value> {
 	use crate::apps::execution::capabilities::sessions;
-	let now = match admit(store, access, run, input, placed).await? {
-		Admission::Copy(now) => now,
+	let now = match admit(store, access, run, input, placed, subnode_fenced).await? {
+		(Admission::Copy(now), _) => now,
 		// Another call with the same key finished first, or the copy would now
 		// disclose the file; the caller empties a refused copy.
-		Admission::Answer(value) => return Ok(value),
+		(Admission::Answer(value), _) => return Ok(value),
 	};
 	if now.entry.id != copied.entry.id || now.digest != copied.digest {
 		return Err(super::tools::because(DriveReason::CopiedFileChanged));

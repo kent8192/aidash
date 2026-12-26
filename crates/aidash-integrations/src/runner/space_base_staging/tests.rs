@@ -138,12 +138,12 @@ fn hex(bytes: &[u8]) -> String {
 struct Leases(AtomicUsize);
 #[async_trait::async_trait]
 impl TaskPodDirectory for Leases {
-	async fn expires_at(
+	async fn lease(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
 		_: &aidash_application::scratch::space_base::TaskPlacement,
 		_: bool,
-	) -> Result<i64> {
+	) -> Result<(i64, Option<String>)> {
 		unreachable!()
 	}
 	async fn placements(

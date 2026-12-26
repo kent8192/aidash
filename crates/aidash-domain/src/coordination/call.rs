@@ -324,7 +324,9 @@ impl Explain for CallRefusal {
 			),
 			Self::NoTopologyToAskFrom => plain(
 				agent_code!("no_topology_to_ask_from"),
-				statement!("No Topology is applied, so there is no participant to ask."),
+				statement!(
+					"No Topology is applied, so there is no participant to ask. Omitting the participant field sends the question to the requester."
+				),
 				FailsAgain,
 			),
 			Self::RejectionUnexplained => plain(
@@ -814,7 +816,7 @@ mod tests {
 	#[case::no_topology_to_ask_from(
 		CallRefusal::NoTopologyToAskFrom,
 		"no_topology_to_ask_from",
-		"No Topology is applied, so there is no participant to ask."
+		"No Topology is applied, so there is no participant to ask. Omitting the participant field sends the question to the requester."
 	)]
 	#[case::rejection_unexplained(
 		CallRefusal::RejectionUnexplained,
