@@ -56,7 +56,8 @@ for name in expected:
     target = directory / name
     if not target.is_file() or target.is_symlink():
         raise SystemExit(f"Expected regular file missing or symlinked: {target}")
-    actual_digest = hashlib.sha256(target.read_bytes()).hexdigest()
+    with target.open("rb") as stream:
+        actual_digest = hashlib.file_digest(stream, "sha256").hexdigest()
     if actual_digest != seen[name]:
         raise SystemExit(
             f"SHA-256 mismatch for {name}: manifest={seen[name]} actual={actual_digest}"
@@ -77,7 +78,8 @@ directory = Path(sys.argv[1])
 manifest = directory / sys.argv[2]
 lines = []
 for name in sys.argv[3:]:
-    digest = hashlib.sha256((directory / name).read_bytes()).hexdigest()
+    with (directory / name).open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
     lines.append(f"{digest}  {name}")
 manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
 PY

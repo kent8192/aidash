@@ -625,6 +625,9 @@ async fn an_in_flight_inventory_cannot_release_a_claim_learned_while_it_waited(
 	earlier.await.unwrap().unwrap();
 	let rows = rig.rows(layer).await;
 	assert_eq!(rows.layer.claim_uid.as_deref(), Some("new-pvc"));
+	// The worker still holds its original placement from before PodStarted.
+	let (_, claim) = current_deadline(&rig.store, &placed, false).await.unwrap();
+	assert_eq!(claim.as_deref(), Some("new-pvc"));
 	assert_eq!(rows.pod.unwrap().storage_bytes, charged);
 }
 

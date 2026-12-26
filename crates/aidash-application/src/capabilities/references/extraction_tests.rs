@@ -15,6 +15,8 @@ enum Runner {
 	Completes,
 	TruncatesSummary,
 	DiskFull,
+	/// Refuses document endpoints with `pod_unavailable` (e.g., legacy cutover evidence).
+	Unavailable,
 	/// Loses its record of this many extractions after accepting them.
 	Loses(u32),
 	/// Accepted the extraction, but its reply never arrived.
@@ -161,6 +163,13 @@ impl ReferenceRepository for Shared {
 		body: Option<Value>,
 	) -> Result<Value> {
 		let mut state = self.0.lock().unwrap();
+		if state.runner == Runner::Unavailable && path.starts_with("/v2/document-jobs/") {
+			return Err(Error::Runner(Box::new(RunnerRefusal {
+				code: ExecutionPodErrorCode::PodUnavailable,
+				message: "legacy document record exists".into(),
+				call: None,
+			})));
+		}
 		match (method, path) {
 			("GET", "/v2/document-jobs/limits") => {
 				Ok(json!({"output_bytes":8388608,"disk_bytes":16777216}))
@@ -519,6 +528,49 @@ async fn a_runner_with_room_again_clears_the_reason_it_waited_for() {
 	let record = drive_until_ready(&shared).await;
 	assert_eq!(record.data["extraction_state"], "ready");
 	assert_eq!(record.data["extraction_reason"], Value::Null);
+}
+
+#[tokio::test]
+async fn an_unavailable_document_retains_reference_bytes_and_operation_identity() {
+	let shared = shared(Runner::Completes);
+	// Pass 1 plans and persists the operation/document_job; pass 2 dispatches it.
+	for _ in 0..2 {
+		pass(&shared).await.unwrap();
+	}
+	let (initial_op, initial_original) = {
+		let state = shared.0.lock().unwrap();
+		assert_eq!(state.sent.len(), 1);
+		(
+			state.record.data["operation_id"].clone(),
+			state.record.data["original"].clone(),
+		)
+	};
+
+	// When the Runner refuses with PodUnavailable (e.g., legacy cutover evidence),
+	// driving the Reference fails transiently without rotating operation_id,
+	// recording a loss, dispatching new work, or dropping original bytes.
+	shared.0.lock().unwrap().runner = Runner::Unavailable;
+	let err = pass(&shared).await.unwrap_err();
+	assert_eq!(
+		err.runner_code(),
+		Some(&ExecutionPodErrorCode::PodUnavailable)
+	);
+	{
+		let state = shared.0.lock().unwrap();
+		assert_eq!(state.record.state, "extracting");
+		assert_eq!(state.record.data["operation_id"], initial_op);
+		assert_eq!(state.record.data["original"], initial_original);
+		assert_eq!(state.record.data["extraction_losses"], Value::Null);
+		assert_eq!(state.sent.len(), 1);
+	}
+
+	// Once available again, the same operation completes cleanly without re-sending.
+	shared.0.lock().unwrap().runner = Runner::Completes;
+	let record = drive_until_ready(&shared).await;
+	assert_eq!(record.state, "ready");
+	assert_eq!(record.data["operation_id"], initial_op);
+	assert_eq!(record.data["original"], initial_original);
+	assert_eq!(shared.0.lock().unwrap().sent.len(), 1);
 }
 
 #[tokio::test]

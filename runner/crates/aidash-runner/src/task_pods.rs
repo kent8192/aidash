@@ -341,37 +341,10 @@ impl Controller {
 		let Ok(found) = serde_json::from_slice::<V>(&result.stdout.data) else {
 			return;
 		};
-		let mut paths = vec![];
-		for section in ["root", "threads", "duties"] {
-			let Some(list) = found[section].as_array() else {
-				return;
-			};
-			if section == "threads" && kind == "duties" {
-				continue;
-			}
-			for entry in list.iter().take(4096) {
-				let Some(n) = entry[0].as_str() else { return };
-				if matches!(
-					n,
-					"node_modules"
-						| "target" | ".venv"
-						| "__pycache__" | "dist"
-						| "build" | ".cache"
-				) || section == "root"
-					&& matches!(n, "threads" | "duties" | "shared" | ".aidash")
-					|| section == kind && n == own
-				{
-					continue;
-				}
-				let prefix = if section == "root" {
-					String::new()
-				} else {
-					format!("{section}/")
-				};
-				let suffix = if entry[1] == true { "/" } else { "" };
-				paths.push(format!("/work/{prefix}{n}{suffix}"));
-			}
-		}
+		let Some(mut paths) = outside_fold_paths(&found, kind, own, r["duty_thread_id"].as_str())
+		else {
+			return;
+		};
 		if paths.is_empty() {
 			return;
 		}
@@ -406,5 +379,63 @@ impl Controller {
 		}
 		let _ = store(&file, &V::Array(warned));
 		r["stdout"] = STANDARD.encode(stdout).into();
+	}
+}
+
+fn outside_fold_paths(
+	found: &V,
+	kind: &str,
+	own: &str,
+	duty_thread: Option<&str>,
+) -> Option<Vec<String>> {
+	let mut paths = vec![];
+	for section in ["root", "threads", "duties"] {
+		let list = found[section].as_array()?;
+		if section == "threads" && kind == "duties" && duty_thread.is_none() {
+			continue;
+		}
+		for entry in list.iter().take(4096) {
+			let n = entry[0].as_str()?;
+			if matches!(
+				n,
+				"node_modules" | "target" | ".venv" | "__pycache__" | "dist" | "build" | ".cache"
+			) || section == "root" && matches!(n, "threads" | "duties" | "shared" | ".aidash")
+				|| section == kind && n == own
+				|| kind == "duties" && section == "threads" && duty_thread == Some(n)
+			{
+				continue;
+			}
+			let prefix = if section == "root" {
+				String::new()
+			} else {
+				format!("{section}/")
+			};
+			let suffix = if entry[1] == true { "/" } else { "" };
+			paths.push(format!("/work/{prefix}{n}{suffix}"));
+		}
+	}
+	Some(paths)
+}
+
+#[cfg(test)]
+mod fold_tests {
+	use super::*;
+
+	#[test]
+	fn a_duty_warns_only_for_another_threads_directory() {
+		let found = json!({
+			"root": [["shared", true]],
+			"duties": [["daily", true]],
+			"threads": [["own", true], ["other", true]]
+		});
+		assert_eq!(
+			outside_fold_paths(&found, "duties", "daily", Some("own")).unwrap(),
+			["/work/threads/other/"]
+		);
+		assert!(
+			outside_fold_paths(&found, "duties", "daily", None)
+				.unwrap()
+				.is_empty()
+		);
 	}
 }

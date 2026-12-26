@@ -389,13 +389,28 @@ async fn only_lost_access_and_missing_sources_become_unavailable() {
 	let mut context = Context::default();
 	read(&mut context, attachment(2));
 	let mut run = async |resolver: Resolver| inference(&mut context, &model(), &[], resolver).await;
-	let missing: [Resolver; 2] = [
+	use aidash_domain::coordination::team::TeamToolRefusal;
+	let missing: [Resolver; 4] = [
 		|_| {
 			Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::AuthorityChanged,
 			))
 		},
 		|_| Err(Error::NotFound("file unavailable".into())),
+		// A page image of an attachment that left the Run's Thread.
+		|_| {
+			Err(Error::ToolRefused(
+				TeamToolRefusal::RecordOutsideThread {
+					words: "The attachment is not in this Thread.".into(),
+				}
+				.refused(),
+			))
+		},
+		|_| {
+			Err(Error::ToolRefused(
+				TeamToolRefusal::RecordInCreatorThread.refused(),
+			))
+		},
 	];
 	for resolver in missing {
 		let messages = run(resolver).await.unwrap();
@@ -414,6 +429,10 @@ async fn only_lost_access_and_missing_sources_become_unavailable() {
 		matches!(run(|_| Err(Error::Unavailable("temporary".into()))).await,
 		Err(Error::Unavailable(reason)) if reason == "temporary")
 	);
+	assert!(matches!(
+		run(|_| Err(Error::ToolRefused(TeamToolRefusal::TeamStopped.refused()))).await,
+		Err(Error::ToolRefused(_))
+	));
 }
 
 #[tokio::test]
