@@ -6,8 +6,14 @@ use aidash_domain::provider::cache::HistoryWindow;
 use aidash_domain::{
 	goal::{
 		Judgment, OutcomeDeclaration, Verdict, VerdictRecord,
-		evidence::{Evidence, PublishAttempt},
+		budget::NotYetBudget,
+		evidence::{
+			Evidence, JudgmentValidityFingerprint, ProgressEvidenceFingerprint,
+			ProgressFingerprintInput, PublishAttempt,
+		},
 		judge_input_digest,
+		scope::GoalRevision,
+		settlement::{JudgmentSubject, LogicalJudgmentKey},
 	},
 	model_call::Purpose,
 	provider::{InputFormat, ModelContext, ModelRequest, ToolCall},
@@ -150,16 +156,45 @@ impl Executor<'_> {
 				return Ok(Some(Some(record.judgment)));
 			}
 			let progress = &mut run.context.goal_judging;
-			if progress
-				.last
+			let revision = record
+				.identity
 				.as_ref()
-				.is_none_or(|last| last.response_epoch != epoch || last.goal != goal)
+				.map_or(GoalRevision::INITIAL, |identity| identity.goal_revision);
+			if progress.last.as_ref().is_some_and(|last| last.goal != goal)
+				|| progress
+					.budget
+					.as_ref()
+					.is_some_and(|budget| budget.goal_revision() != revision)
 			{
-				if progress.last.as_ref().is_some_and(|last| last.goal != goal) {
-					progress.consecutive_not_yet = 0;
-				}
-				progress.consecutive_not_yet += 1;
+				*progress = Default::default();
 			}
+			if progress.budget.is_none() {
+				progress.budget = Some(Box::new(NotYetBudget::from_legacy_progress(
+					progress, revision,
+				)));
+			}
+			let budget = progress.budget.as_mut().expect("initialized above");
+			let digest = match &record.input_digest {
+				Some(digest) => digest.clone(),
+				None => judge_input_digest(evidence, answer)?,
+			};
+			budget.record_not_yet(
+				&LogicalJudgmentKey {
+					subject: JudgmentSubject::StandaloneRun {
+						run_id: record.run_id,
+					},
+					response_epoch: record.response_epoch,
+					goal_revision: revision,
+					validity: JudgmentValidityFingerprint::parse(digest.as_str())?,
+				},
+				ProgressEvidenceFingerprint::compute(&ProgressFingerprintInput {
+					evidence: Some(evidence),
+					..Default::default()
+				}),
+			)?;
+			progress.consecutive_not_yet = budget.stalled();
+			let total_exhausted = budget.total() >= budget.effective_max_total();
+			let stalled = budget.stalled() >= budget.limits().max_stalled;
 			let reason = record.judgment.reason.clone();
 			let source = if record.model.is_none() {
 				"Aidash"
@@ -176,7 +211,7 @@ impl Executor<'_> {
 					reason: reason.clone(),
 				},
 			});
-			if run.context.goal_judging.consecutive_not_yet < 3 {
+			if !stalled && !total_exhausted {
 				run.step += 1;
 				run.state = RunState::Thinking(ThinkingState::default());
 				store
@@ -188,9 +223,12 @@ impl Executor<'_> {
 					.await?;
 				return Ok(None);
 			}
-			format!(
-				"The Goal was judged not yet met three times without an intervening tool call. {reason}\nPlease clarify the Goal or advise how to proceed."
-			)
+			let message = if total_exhausted {
+				"The Goal has reached its total limit for not yet met verdicts."
+			} else {
+				"The Goal was judged not yet met three times without a change in the recorded evidence."
+			};
+			format!("{message} {reason}\nPlease clarify the Goal or advise how to proceed.")
 		} else {
 			let detail = last_error
 				.map(|error| error.to_string())
@@ -210,7 +248,7 @@ impl Executor<'_> {
 				&format!("{}:{epoch}:goal", run.id),
 			)
 			.await?;
-		run.context.goal_judging.consecutive_not_yet = 0;
+		run.context.goal_judging.pending_goal_request = Some(request.id);
 		run.step += 1;
 		run.state = RunState::Waiting(Box::new(WaitingState::Human {
 			request_id: request.id,
