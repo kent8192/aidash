@@ -13,7 +13,6 @@ use aidash_domain::registry::workbench::{
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
-use std::marker::PhantomData;
 use uuid::Uuid;
 impl AdmissionRepository for Repository {
 	fn with_admission<'o>(
@@ -28,34 +27,7 @@ impl AdmissionRepository for Repository {
 				+ 'o,
 		>,
 	) -> BoxFuture<'o, Result<()>> {
-		let pool = &self.store.pool;
-		let actor = self.actor.clone();
-		let tenant_actions = self.tenant_actions.clone();
-		let node_id = self.node_id.clone();
-		let ceilings = self.store.test_limit_ceilings;
-		let tenant_secrets = self.store.tenant_secrets.clone();
-		let capabilities = self.store.capabilities.clone();
-		Box::pin(async move {
-			let tenancy = actor.tenancy()?;
-			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
-				Box::pin(async move {
-					let mut scope = Scope {
-						tx,
-						actor,
-						tenant_actions,
-						node_id,
-						ceilings,
-						tenant_secrets,
-						capabilities,
-					};
-					work(&mut scope, PhantomData)
-						.await
-						.map_err(crate::Error::from)
-				})
-			})
-			.await
-			.map_err(Into::into)
-		})
+		self.with_session_scope(outside, move |scope, within| work(scope, within))
 	}
 }
 #[async_trait]

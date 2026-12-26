@@ -37,6 +37,45 @@ struct Scope<'t> {
 	/// Which outbound origins this Deployment admits, for a test approval.
 	capabilities: crate::capabilities::Runtime,
 }
+impl Repository {
+	fn with_session_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: impl for<'s, 'tx> FnOnce(&'s mut Scope<'tx>, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+	) -> BoxFuture<'o, Result<()>> {
+		let pool = &self.store.pool;
+		let actor = self.actor.clone();
+		let tenant_actions = self.tenant_actions.clone();
+		let node_id = self.node_id.clone();
+		let ceilings = self.store.test_limit_ceilings;
+		let tenant_secrets = self.store.tenant_secrets.clone();
+		let capabilities = self.store.capabilities.clone();
+		Box::pin(async move {
+			let tenancy = actor.tenancy()?;
+			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
+				Box::pin(async move {
+					let mut scope = Scope {
+						tx,
+						actor,
+						tenant_actions,
+						node_id,
+						ceilings,
+						tenant_secrets,
+						capabilities,
+					};
+					work(&mut scope, PhantomData)
+						.await
+						.map_err(crate::Error::from)
+				})
+			})
+			.await
+			.map_err(Into::into)
+		})
+	}
+}
+
 #[async_trait]
 impl SandboxRepository for Repository {
 	fn principal(&self) -> Principal {
@@ -62,34 +101,10 @@ impl SandboxRepository for Repository {
 				+ 'o,
 		>,
 	) -> BoxFuture<'o, Result<()>> {
-		let pool = &self.store.pool;
-		let actor = self.actor.clone();
-		let tenant_actions = self.tenant_actions.clone();
-		let node_id = self.node_id.clone();
-		let ceilings = self.store.test_limit_ceilings;
-		let tenant_secrets = self.store.tenant_secrets.clone();
-		let capabilities = self.store.capabilities.clone();
 		Box::pin(async move {
-			tenant_actions.check_binding(pool).await?;
-			let tenancy = actor.tenancy()?;
-			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
-				Box::pin(async move {
-					let mut scope = Scope {
-						tx,
-						actor,
-						tenant_actions,
-						node_id,
-						ceilings,
-						tenant_secrets,
-						capabilities,
-					};
-					work(&mut scope, PhantomData)
-						.await
-						.map_err(crate::Error::from)
-				})
-			})
-			.await
-			.map_err(Into::into)
+			self.tenant_actions.check_binding(&self.store.pool).await?;
+			self.with_session_scope(outside, move |scope, within| work(scope, within))
+				.await
 		})
 	}
 	async fn purge(&self) -> Result<u64> {
