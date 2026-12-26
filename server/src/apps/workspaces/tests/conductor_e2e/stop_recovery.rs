@@ -1398,6 +1398,54 @@ async fn cancel_member(scenario: &Scenario, task: Uuid) {
 	assert_eq!(status, 200, "{stopped}");
 }
 
+/// Cancelling the sole holder orphans the assignment (ADR 0216).
+/// Only a new Task Plan can take the work from that stopped team.
+#[rstest::rstest]
+#[tokio::test]
+async fn cancelling_the_only_holder_restarts_work_through_the_plan(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":document().to_string()})),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+			call(
+				"topology_apply",
+				json!({"document":document().to_string(),"revision":1}),
+			),
+			call(
+				"task_plan_apply",
+				json!({"document":source_plan().to_string()}),
+			),
+		],
+	)
+	.await;
+	let waiting = scenario.advance_until(|r| r.recovery.team_wait).await;
+	let holder = waiting.recovery.team_tasks[0];
+	cancel_member(&scenario, holder).await;
+	let restarted = scenario
+		.advance_until(|r| {
+			r.recovery.team_wait
+				&& !r.recovery.team_tasks.is_empty()
+				&& !r.recovery.team_tasks.contains(&holder)
+		})
+		.await;
+	let applied = results(&restarted, "topology_apply");
+	assert!(
+		applied
+			.iter()
+			.any(|result| result.to_string().contains("was stopped")),
+		"{applied:?}"
+	);
+	let card = scenario.card().await;
+	assert!(card["task_plan"]["cards"]["source"].is_string(), "{card}");
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn restarting_before_the_first_ask_keeps_only_undelivered_seat_instructions(
@@ -1446,6 +1494,7 @@ async fn restarting_before_the_first_ask_keeps_only_undelivered_seat_instruction
 	.await;
 	let mut read = std::collections::BTreeSet::new();
 	let mut members = VecDeque::from([
+		call("work_return", json!({"content":"First pass complete."})),
 		ask(first_question),
 		call("work_return", json!({"content":"Subtotal checked."})),
 		ask(second_question),
@@ -1471,6 +1520,8 @@ async fn restarting_before_the_first_ask_keeps_only_undelivered_seat_instruction
 			.iter()
 			.any(|input| input.contains(worker_instruction))
 	);
+	// Restart an idle seat here. Cancelling a holder stops the whole team.
+	wait_for_return(&scenario, old_task).await;
 	cancel_member(&scenario, old_task).await;
 	scenario
 		.followup("The worker stopped. Start it again.")
