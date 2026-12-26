@@ -1574,3 +1574,41 @@ async fn pre_dispatch_submit_refusals_keep_dispatch_pending_and_report_unsent(
 	assert_eq!(requests.len(), 2);
 	assert_eq!(requests[0], requests[1]);
 }
+
+#[tokio::test]
+async fn stalled_readmission_fences_a_delayed_send_before_reporting_failure() {
+	for refused in [Some(true), Some(false), None] {
+		let mut pending = operation(SHELL, "submitted");
+		pending.result = json!({"dispatch_pending":true,"pod_admission_pending":true,"runner_acknowledged":true});
+		let (repository, runtime) = repository(pending);
+		*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::SpaceBaseStagingStalled,
+			message: "no progress".into(),
+			call: None,
+		});
+		*runtime.refusal.lock().unwrap() = refused.map(|refused| CommandRefusal {
+			refused,
+			status: None,
+		});
+		if refused == Some(false) {
+			runtime.reply(Ok(reply("running")));
+		}
+		drive(&repository, Uuid::from_u128(7)).await.unwrap();
+		assert!(runtime.requests.lock().unwrap().is_empty());
+		let saved = repository.operation.lock().unwrap();
+		assert!(saved.result.get("pod_admission_pending").is_none());
+		assert!(saved.result.get("dispatch_pending").is_none());
+		match refused {
+			Some(true) => {
+				assert_eq!(saved.state, "failed");
+				assert_eq!(saved.result["error"]["code"], "SPACE_BASE_STAGING_STALLED");
+				assert_eq!(saved.result["effects_may_have_occurred"], false);
+			}
+			Some(false) => assert_eq!(saved.state, "running"),
+			None => {
+				assert_eq!(saved.state, "uncertain");
+				assert_eq!(saved.result["effects_may_have_occurred"], true);
+			}
+		}
+	}
+}

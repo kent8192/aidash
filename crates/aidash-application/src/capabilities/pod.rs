@@ -1071,14 +1071,24 @@ pub async fn drive(
 						code: ExecutionPodErrorCode::StaleGeneration,
 						..
 					} => stale_placement(outside, repository, &operation).await,
-					// The command is already admitted, so it is never refused here.
-					// Staging resumes on the next sweep, with a fresh job after a stall.
 					ExecutionPodError::Remote {
-						code:
-							ExecutionPodErrorCode::SpaceBaseStaging
-							| ExecutionPodErrorCode::SpaceBaseStagingStalled,
+						code: ExecutionPodErrorCode::SpaceBaseStaging,
 						..
 					} => Ok(()),
+					// A previous send may still arrive. Fence it before declaring no effects.
+					ExecutionPodError::Remote {
+						code: ExecutionPodErrorCode::SpaceBaseStagingStalled,
+						..
+					} => {
+						Box::pin(refuse_unsent(
+							outside,
+							repository,
+							&operation,
+							&context,
+							RefusalReason::Stalled,
+						))
+						.await
+					}
 					ExecutionPodError::Remote { code, message, .. }
 						if !matches!(code.wait_class(), WaitClass::Agent(_)) =>
 					{
@@ -1165,7 +1175,11 @@ pub async fn drive(
 					..
 				}) if dispatch_pending => {
 					Box::pin(refuse_unsent(
-						outside, repository, &operation, &context, stopping,
+						outside,
+						repository,
+						&operation,
+						&context,
+						RefusalReason::Missing { stopping },
 					))
 					.await
 				}
@@ -1197,8 +1211,12 @@ pub async fn drive(
 	}
 }
 
-/// A cancelled command whose send is unconfirmed and that the Runner does not
-/// hold. The Runner refuses its id, so a delayed send can never start it: then
+enum RefusalReason {
+	Missing { stopping: bool },
+	Stalled,
+}
+
+/// The Runner refuses the id, so a delayed send can never start it: then
 /// it never ran. If the Runner had accepted it meanwhile, its reported state
 /// is followed. Without an answer nothing is proven and it ends uncertain.
 async fn refuse_unsent(
@@ -1206,7 +1224,7 @@ async fn refuse_unsent(
 	repository: &dyn PodOperationRepository,
 	operation: &PodOperation,
 	context: &PodContext,
-	stopping: bool,
+	reason: RefusalReason,
 ) -> Result<()> {
 	let refusal = context
 		.runtime
@@ -1219,20 +1237,21 @@ async fn refuse_unsent(
 		.await;
 	match refusal {
 		Ok(refusal) if refusal.refused => {
-			let mut result = refused(
-				operation,
-				"CANCELLED",
-				"The command was cancelled before it started.",
-			);
-			result["termination_confirmed"] = json!(true);
-			repository
-				.save(
-					outside,
-					operation.id,
-					&operation.state,
+			let (state, code, message) = match reason {
+				RefusalReason::Missing { .. } => (
 					"cancelled",
-					&result,
-				)
+					"CANCELLED",
+					"The command was cancelled before it started.",
+				),
+				RefusalReason::Stalled => (
+					"failed",
+					"SPACE_BASE_STAGING_STALLED",
+					"The Space Base could not reach the Runner, so the command did not run. Submit it again.",
+				),
+			};
+			let result = refused(operation, code, message);
+			repository
+				.save_attempt(outside, operation, state, &result)
 				.await
 				.map(|_| ())
 		}
@@ -1244,11 +1263,11 @@ async fn refuse_unsent(
 				.await
 				.map_err(tool_error)?;
 			let (mut state, result) = observe(operation, &reply, now());
-			if stopping && active(&state) {
+			if matches!(reason, RefusalReason::Missing { stopping: true }) && active(&state) {
 				state = "cancelling".into();
 			}
 			repository
-				.save(outside, operation.id, &operation.state, &state, &result)
+				.save_attempt(outside, operation, &state, &result)
 				.await
 				.map(|_| ())
 		}
@@ -1256,6 +1275,7 @@ async fn refuse_unsent(
 			let mut result = operation.result.clone();
 			if let Some(object) = result.as_object_mut() {
 				object.remove("dispatch_pending");
+				object.remove("pod_admission_pending");
 				object.remove("runner_acknowledged");
 			}
 			result["termination_confirmed"] = json!(false);
@@ -1265,13 +1285,7 @@ async fn refuse_unsent(
 				"The command may not have reached the Runner, and a delayed send could still start it; its effects are unknown.",
 			);
 			repository
-				.save(
-					outside,
-					operation.id,
-					&operation.state,
-					"uncertain",
-					&result,
-				)
+				.save_attempt(outside, operation, "uncertain", &result)
 				.await
 				.map(|_| ())
 		}
