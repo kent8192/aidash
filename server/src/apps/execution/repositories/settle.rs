@@ -695,7 +695,9 @@ pub(crate) fn retryable(error: &Error) -> bool {
 /// whose Tasks ended, for the caller to dispatch their next work.
 #[cfg(test)]
 pub(crate) async fn drain(store: &Store, scope: &TenancyScope, card: Uuid) -> Vec<Uuid> {
-	run_turn(store, None, scope, card, TURN_TIME).await
+	run_turn(store, None, scope, card, TURN_TIME)
+		.await
+		.unwrap_or_default()
 }
 
 /// Full Card Writer turn across all four queue kinds.
@@ -704,7 +706,7 @@ pub(crate) async fn drain_all(
 	federation: &crate::federation::Federation,
 	scope: &TenancyScope,
 	card: Uuid,
-) -> Vec<Uuid> {
+) -> Result<Vec<Uuid>> {
 	run_turn(
 		&federation.store,
 		Some((outside, federation)),
@@ -727,7 +729,7 @@ async fn run_turn(
 	scope: &TenancyScope,
 	card: Uuid,
 	turn_time: Duration,
-) -> Vec<Uuid> {
+) -> Result<Vec<Uuid>> {
 	let started = Instant::now();
 	let mut scheduler = TurnScheduler::new(take_start_kind(), started, federation.is_some());
 	scheduler.turn_time = turn_time;
@@ -736,6 +738,11 @@ async fn run_turn(
 	let mut awaiting_slot = SetAside::resume(card, QueueKind::Judge);
 	let mut undeliverable = SetAside::resume(card, QueueKind::Intervention);
 	loop {
+		if let Some((outside, _)) = &federation {
+			outside
+				.require_disposed("Card Writer turn")
+				.map_err(crate::database::limits::refused_after_unconfirmed)?;
+		}
 		let now = Instant::now();
 		let kind = match scheduler.pick_next(now) {
 			NextAction::Run(kind) => kind,
@@ -899,11 +906,20 @@ async fn run_turn(
 					route_paid_judge_failure_to_intervention(outside, fed, scope, card, request)
 						.await;
 				let error = match routed {
-					Ok(InterventionRoute::Unreceived) => None,
+					Ok(InterventionRoute::Unreceived) => {
+						outside
+							.require_disposed("Card Writer intervention")
+							.map_err(crate::database::limits::refused_after_unconfirmed)?;
+						None
+					}
 					Ok(_) => {
+						outside
+							.require_disposed("Card Writer intervention")
+							.map_err(crate::database::limits::refused_after_unconfirmed)?;
 						scheduler.record_success(kind);
 						continue;
 					}
+					Err(error) if !outside.is_usable() => return Err(error),
 					Err(error) => Some(error),
 				};
 				// One undeliverable notice must not hold back the others.
@@ -934,6 +950,9 @@ async fn run_turn(
 					.await
 				{
 					Ok(JudgeStepOutcome::Idle) => {
+						outside
+							.require_disposed("Card Writer judge step")
+							.map_err(crate::database::limits::refused_after_unconfirmed)?;
 						let waiting = !awaiting_slot.ids.is_empty();
 						if !awaiting_slot.reached_end() {
 							scheduler.record_idle(kind);
@@ -943,6 +962,9 @@ async fn run_turn(
 						}
 					}
 					Ok(JudgeStepOutcome::Applied { thread }) => {
+						outside
+							.require_disposed("Card Writer judge step")
+							.map_err(crate::database::limits::refused_after_unconfirmed)?;
 						if let Some(thread) = thread {
 							threads.push(thread);
 						}
@@ -954,6 +976,9 @@ async fn run_turn(
 						awaiting_slot.restart();
 					}
 					Ok(JudgeStepOutcome::Deferred { request_id }) => {
+						outside
+							.require_disposed("Card Writer judge step")
+							.map_err(crate::database::limits::refused_after_unconfirmed)?;
 						awaiting_slot.waits(request_id);
 						scheduler.record_deferral(kind);
 						if let Some(elapsed) = record_slow_waiting(card, kind, Instant::now()) {
@@ -971,6 +996,9 @@ async fn run_turn(
 						is_paid,
 						error,
 					}) => {
+						if !outside.is_usable() {
+							return Err(error);
+						}
 						// It is tried again after the requests behind it, so it
 						// keeps neither them nor the ones before it from their turn.
 						awaiting_slot.failed(request_id);
@@ -1006,6 +1034,9 @@ async fn run_turn(
 						scheduler.record_failure(kind, fail_now, wait);
 					}
 					Err(error) => {
+						if !outside.is_usable() {
+							return Err(error);
+						}
 						let fail_now = Instant::now();
 						if let Some(elapsed) = record_slow_waiting(card, kind, fail_now) {
 							tracing::warn!(
@@ -1023,9 +1054,14 @@ async fn run_turn(
 			}
 		}
 	}
+	if let Some((outside, _)) = &federation {
+		outside
+			.require_disposed("Card Writer turn")
+			.map_err(crate::database::limits::refused_after_unconfirmed)?;
+	}
 	awaiting_slot.keep();
 	undeliverable.keep();
-	threads
+	Ok(threads)
 }
 
 /// The oldest failed paid judge request of `card` whose Intervention no
@@ -2066,10 +2102,31 @@ async fn settle_and_dispatch(
 	scope: &TenancyScope,
 	card: Uuid,
 ) {
-	let mut threads = drain_all(outside, federation, scope, card).await;
+	let mut threads = match drain_all(outside, federation, scope, card).await {
+		Ok(threads) => threads,
+		Err(error) => {
+			tracing::warn!(
+				%card,
+				%error,
+				"Card Writer turn stopped before dispatching next Work Queue batch"
+			);
+			return;
+		}
+	};
+	if let Err(error) = outside.require_disposed("Card Writer dispatch") {
+		tracing::warn!(
+			%card,
+			%error,
+			"Card Writer owner unusable after turn; skipping Work Queue dispatch"
+		);
+		return;
+	}
 	threads.sort_unstable();
 	threads.dedup();
 	for thread in threads {
+		if !outside.is_usable() {
+			break;
+		}
 		if let Err(error) =
 			crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
 				outside, federation, scope, thread,
@@ -2077,6 +2134,9 @@ async fn settle_and_dispatch(
 			.await
 		{
 			tracing::warn!(%thread, %error, "failed to dispatch next Work Queue batch");
+			if !outside.is_usable() {
+				break;
+			}
 		}
 	}
 }
@@ -2145,7 +2205,9 @@ pub(crate) async fn drain_for_test(
 	card: Uuid,
 	turn_time: Duration,
 ) -> Vec<Uuid> {
-	run_turn(store, None, scope, card, turn_time).await
+	run_turn(store, None, scope, card, turn_time)
+		.await
+		.unwrap_or_default()
 }
 
 #[cfg(test)]

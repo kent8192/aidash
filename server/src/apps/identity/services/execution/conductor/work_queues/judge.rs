@@ -1606,6 +1606,9 @@ async fn drive_settlement_with_provider(
 	if let Some(error) = deferred.take_if(|_| !outside.is_usable()) {
 		return Err(error);
 	}
+	outside
+		.require_disposed("Work Queue settlement")
+		.map_err(crate::database::limits::refused_after_unconfirmed)?;
 	let creator_run_id = match active_subnode_creator(outside, f, scope, root_thread_id).await {
 		Ok(Some(id)) => id,
 		Ok(None) => return deferred.map_or(Ok(()), Err),
@@ -1617,6 +1620,9 @@ async fn drive_settlement_with_provider(
 	let mut pass = SettlementPass::default();
 	let mut wake_failed = deferred.is_some();
 	for _ in 0..MAX_SETTLE_PASSES {
+		outside
+			.require_disposed("Work Queue settlement")
+			.map_err(crate::database::limits::refused_after_unconfirmed)?;
 		let advanced = super::during_pass(
 			nonblocking_lock,
 			Box::pin(advance_under_lock_inner(
@@ -1940,7 +1946,10 @@ async fn drive_settlement_with_provider(
 									scope,
 									root_thread_id,
 								))
-								.await;
+								.await?;
+								outside
+									.require_disposed("Work Queue settlement")
+									.map_err(crate::database::limits::refused_after_unconfirmed)?;
 							} else {
 								crate::apps::execution::repositories::settle::start(
 									f.clone(),
@@ -1959,9 +1968,11 @@ async fn drive_settlement_with_provider(
 		}
 		// All effects, notices and pending work have committed. The prompt
 		// wake is optional. Periodic evaluation rediscovers the same rows.
-		if pass.wake
-			&& !wake_failed
-			&& let Err(error) = super::during_pass(
+		if pass.wake && !wake_failed {
+			outside
+				.require_disposed("Work Queue settlement wake")
+				.map_err(crate::database::limits::refused_after_unconfirmed)?;
+			if let Err(error) = super::during_pass(
 				nonblocking_lock,
 				Box::pin(super::continue_pending(
 					outside,
@@ -1972,9 +1983,10 @@ async fn drive_settlement_with_provider(
 				)),
 			)
 			.await
-		{
-			defer_error(outside, &mut deferred, error)?;
-			wake_failed = true;
+			{
+				defer_error(outside, &mut deferred, error)?;
+				wake_failed = true;
+			}
 		}
 	}
 	deferred.map_or(Ok(()), Err)
@@ -5375,23 +5387,22 @@ pub(crate) async fn apply_next_card_judge_request(
 	let delivery = discovered.delivery;
 	let is_paid = discovered.is_paid;
 	if closed {
-		return Ok(
-			match discard_judge_request(outside, f, scope, card, &discovered).await {
-				Ok(true) => JudgeStepOutcome::Applied { thread: None },
-				Ok(false) => JudgeStepOutcome::Failed {
-					request_id,
-					delivery,
-					is_paid,
-					error: Error::RunLockContended,
-				},
-				Err(error) => JudgeStepOutcome::Failed {
-					request_id,
-					delivery,
-					is_paid,
-					error,
-				},
-			},
-		);
+		return match discard_judge_request(outside, f, scope, card, &discovered).await {
+			Ok(true) => Ok(JudgeStepOutcome::Applied { thread: None }),
+			Ok(false) => Ok(JudgeStepOutcome::Failed {
+				request_id,
+				delivery,
+				is_paid,
+				error: Error::RunLockContended,
+			}),
+			Err(error) if !outside.is_usable() => Err(error),
+			Err(error) => Ok(JudgeStepOutcome::Failed {
+				request_id,
+				delivery,
+				is_paid,
+				error,
+			}),
+		};
 	}
 	let candidate: JudgeCandidate =
 		match serde_json::from_value(discovered.candidate_snapshot.clone()) {
@@ -5421,7 +5432,10 @@ pub(crate) async fn apply_next_card_judge_request(
 		matches!(payload.outcome, JudgeRequestOutcome::Verdict { .. }) && snapshot.is_some();
 	let outcome_res = batch::retry!(outside; async {
 		let manifests = if needs_prefetch {
-			Some(evidence::prefetch(outside, f, scope, &candidate).await)
+			match evidence::prefetch(outside, f, scope, &candidate).await {
+				Err(error) if !outside.is_usable() => return Err(error),
+				fetched => Some(fetched),
+			}
 		} else {
 			None
 		};
@@ -5559,7 +5573,13 @@ pub(crate) async fn apply_next_card_judge_request(
 	})
 	.await;
 	match outcome_res {
-		Ok(outcome) => Ok(outcome),
+		Ok(outcome) => {
+			outside
+				.require_disposed("Card Writer judge application")
+				.map_err(crate::database::limits::refused_after_unconfirmed)?;
+			Ok(outcome)
+		}
+		Err(error) if !outside.is_usable() => Err(error),
 		Err(error) => Ok(JudgeStepOutcome::Failed {
 			request_id,
 			delivery,
