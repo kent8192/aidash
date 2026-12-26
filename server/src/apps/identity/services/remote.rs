@@ -157,6 +157,20 @@ impl RemoteGrants {
 		.await
 		.map_err(Into::into)
 	}
+	pub async fn prepare_inherited(
+		&self,
+		actor: Actor,
+		task_id: Uuid,
+		input: PrepareInput,
+	) -> Result<Prepared> {
+		aidash_application::authorization::source::grants::prepare_inherited(
+			&crate::bootstrap::home_execution_repository(&self.runtime, actor),
+			task_id,
+			input,
+		)
+		.await
+		.map_err(Into::into)
+	}
 	pub(crate) async fn revoke(
 		&self,
 		actor: Actor,

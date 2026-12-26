@@ -17,6 +17,38 @@ pub struct WriteContext<'a> {
 	pub key: &'a str,
 	pub admission: Uuid,
 }
+
+/// Whether a delegated or assigned Task Model is an explicit override or an
+/// inherited fallback that applies only when the locked Task has none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskModelSelection {
+	/// Explicitly chosen by the caller; replaces any existing selection on an OPEN Task.
+	Explicit(aidash_domain::TaskModel),
+	/// Inherited fallback; fills the Task only when its locked `task_model` is still `None`.
+	Inherited(aidash_domain::TaskModel),
+}
+
+impl TaskModelSelection {
+	pub fn model(&self) -> &aidash_domain::TaskModel {
+		match self {
+			Self::Explicit(model) | Self::Inherited(model) => model,
+		}
+	}
+
+	pub fn is_inherited(&self) -> bool {
+		matches!(self, Self::Inherited(_))
+	}
+
+	pub fn resolve<'a>(
+		&'a self,
+		current: Option<&'a aidash_domain::TaskModel>,
+	) -> &'a aidash_domain::TaskModel {
+		match self {
+			Self::Explicit(model) => model,
+			Self::Inherited(model) => current.unwrap_or(model),
+		}
+	}
+}
 pub enum Effect<'a> {
 	Connection {
 		owner: &'a crate::oauth_connections::Owner,
@@ -63,7 +95,7 @@ pub enum Effect<'a> {
 		task: &'a NewTask,
 	},
 	Delegate {
-		task_model: Option<aidash_domain::TaskModel>,
+		task_model: Option<TaskModelSelection>,
 		child: Uuid,
 		agent: &'a EntityRef,
 	},

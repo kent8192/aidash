@@ -1,5 +1,6 @@
 //! Scoped effects preserve authorization order, durable replay and the final lease check.
 use super::{Admission, Command, Prepared, prepare};
+pub use crate::ports::authorization::commands::effects::TaskModelSelection;
 use crate::{
 	Error, Result,
 	ports::authorization::commands::effects::{
@@ -628,7 +629,7 @@ pub async fn execute(
 				.apply(
 					context(),
 					Effect::Delegate {
-						task_model: delegated_model(data, &child)?,
+						task_model: delegated_model(data)?,
 						child: child.id,
 						agent: &agent,
 					},
@@ -750,7 +751,7 @@ pub async fn execute(
 /// talk to the target Node, and the Home releases its locks before peer calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Onward {
-	pub task_model: Option<aidash_domain::TaskModel>,
+	pub task_model: Option<TaskModelSelection>,
 	pub child: Uuid,
 	pub node: String,
 	pub agent: EntityRef,
@@ -795,21 +796,19 @@ pub fn is_onward(local_node: &str, operation: &str, data: &Value) -> bool {
 /// harness re-executes a replay-safe call under its key after losing its
 /// lease, and by then the target may have claimed the child, which a fresh
 /// check would refuse for a hand-on that happened.
-/// The Task Model a forwarded `task_delegate` gives `child`, as a local
-/// delegation does: the Run's explicit selection, else the child's own, else
-/// the model the delegating Run passes on (`inherited_task_model`).
-fn delegated_model(
-	data: &Value,
-	child: &aidash_domain::Task,
-) -> Result<Option<aidash_domain::TaskModel>> {
+/// The Task Model a forwarded `task_delegate` supplies for `child`, keeping
+/// explicit selection separate from an inherited fallback so precedence
+/// (explicit > locked child's selection > inherited) is resolved under the
+/// child's lock or across the onward lease boundary.
+fn delegated_model(data: &Value) -> Result<Option<TaskModelSelection>> {
 	let explicit: Option<aidash_domain::TaskModel> =
 		serde_json::from_value(data["task_model"].clone())?;
-	if explicit.is_some() || child.task_model.is_some() {
-		return Ok(explicit.or_else(|| child.task_model.clone()));
+	if let Some(model) = explicit {
+		return Ok(Some(TaskModelSelection::Explicit(model)));
 	}
-	Ok(serde_json::from_value(
-		data["inherited_task_model"].clone(),
-	)?)
+	let inherited: Option<aidash_domain::TaskModel> =
+		serde_json::from_value(data["inherited_task_model"].clone())?;
+	Ok(inherited.map(TaskModelSelection::Inherited))
 }
 
 pub async fn onward(
@@ -847,7 +846,7 @@ pub async fn onward(
 		));
 	}
 	Ok(OnwardStep::HandOn(Onward {
-		task_model: delegated_model(data, &child)?,
+		task_model: delegated_model(data)?,
 		child: child.id,
 		node,
 		agent,

@@ -3566,6 +3566,11 @@ impl Store {
 				.extend(aidash_domain::unassigned::abandoned_report(&given_up));
 		}
 		if TaskRecord::unfinished_children(tx.as_mut(), id).await? {
+			// The worker can now distinguish this refused commit from a lost
+			// reply, even if its Run Inputs omit the outstanding child.
+			if publication.run.is_some() || remote_run_fence.is_some() {
+				return Err(Error::UnresolvedChildren);
+			}
 			return Err(Error::Conflict("task has unresolved children".into()));
 		}
 		if let Some((run_id, through_seq)) = remote_run_fence {

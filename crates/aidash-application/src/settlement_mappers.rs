@@ -629,9 +629,10 @@ pub fn map_application_error(error: &Error) -> BoundaryFailure {
 		}
 		// The harness turns a denied wait into Goal Feedback. One that escapes it
 		// conflicts with what the Conductor waits for.
-		Error::Conflict(_) | Error::ApprovalDecided { .. } | Error::ConductorWaitDenied(_) => {
-			BoundaryFailure::Application(ApplicationFailureCode::Conflict)
-		}
+		Error::Conflict(_)
+		| Error::UnresolvedChildren
+		| Error::ApprovalDecided { .. }
+		| Error::ConductorWaitDenied(_) => BoundaryFailure::Application(ApplicationFailureCode::Conflict),
 		Error::NotFound(_) => BoundaryFailure::Application(ApplicationFailureCode::NotFound),
 		Error::Json(_) => BoundaryFailure::Application(ApplicationFailureCode::MalformedData),
 		Error::QueueLimit => BoundaryFailure::Application(ApplicationFailureCode::QueueLimit),
