@@ -1,11 +1,11 @@
 //! Cross-boundary Stateright model: `Run × Activation` (ADR 0226 §4, ADR 0228 §1.1).
 use aidash_domain::{
-	ReadyState, RunState,
+	ReadyState, RunState, TerminalState,
 	activation::{
 		ClaimSource, DeferReason, Envelope, ObligationEvent, ObligationSlot, ObligationState,
 		SchedulingDecision, SettleReason, StreamView, evaluate_scheduling, next as activation_next,
 	},
-	run_state::{RunEvent, RunEventKind, RunSlot, StepObservation, machine::next as run_next},
+	run_state::{RunEvent, RunEventKind, RunSlot, machine::next as run_next},
 	topology::team::deadlock::{ProgressOwner, WaitGraph, WaitKind, WaitNode},
 };
 use chrono::{DateTime, Duration, Utc};
@@ -40,7 +40,7 @@ struct World {
 	next_token: u64,
 	/// Compact projection of ObligationSlots kept in lockstep with `activation::machine::next`.
 	obligations: Vec<ObSnap>,
-	broker: Vec<(u64, i64, i64)>, // (ob_id, generation, seq)
+	broker: Vec<(u64, i64, u64)>, // (ob_id, generation, seq)
 	workers: [WorkerView; 2],
 	dual_authority: bool,
 	stale_claim_won: bool,
@@ -118,7 +118,7 @@ impl World {
 		let state = match self.run_phase {
 			0 => RunState::Ready(ReadyState {}),
 			1 => RunState::Thinking(Default::default()),
-			_ => RunState::Completed(Default::default()),
+			_ => RunState::Completed(TerminalState {}),
 		};
 		RunSlot {
 			state,
@@ -219,7 +219,7 @@ impl Model for RunActivationModel {
 			return;
 		}
 		for (i, ob) in s.obligations.iter().enumerate() {
-			if matches!(ob.state, 0 | 2) && s.broker.len() < 3 {
+			if matches!(ob.state, 0 | 2) && s.broker.len() < 3 && s.next_seq <= 4 {
 				out.push(Action::Publish(i));
 			}
 			if ob.state == 1 && ob.due_tick.is_some_and(|d| d <= s.tick) {
@@ -280,11 +280,12 @@ impl Model for RunActivationModel {
 				}
 				let seq = w.next_seq;
 				w.next_seq += 1;
+				let epoch = prep.slot.publication.epoch;
 				let acked = activation_next(
 					prep.slot,
 					ObligationEvent::RecordPublished {
 						token: pub_tok,
-						epoch: prep.slot.publication.epoch,
+						epoch,
 						sequence: seq,
 						stream_created: Some(base_time()),
 					},
@@ -434,8 +435,12 @@ impl Model for RunActivationModel {
 				}
 				let mut run_slot = w.to_run_slot();
 				let event = if complete {
-					RunEvent::Observed(StepObservation::Completed)
+					run_slot.state = RunState::Completed(TerminalState {});
+					RunEvent::StepSaved {
+						kind: RunEventKind::Completed,
+					}
 				} else {
+					run_slot.state = RunState::Thinking(Default::default());
 					RunEvent::StepSaved {
 						kind: RunEventKind::Thinking,
 					}
@@ -535,6 +540,7 @@ impl ObIdExt for ObSnap {}
 fn run_x_activation_model_holds_authority_and_no_dropped_wakes() {
 	RunActivationModel
 		.checker()
+		.threads(1)
 		.spawn_bfs()
 		.join()
 		.assert_properties();

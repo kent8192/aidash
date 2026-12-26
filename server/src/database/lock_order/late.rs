@@ -73,6 +73,18 @@ pub(crate) async fn query_optional(
 	queries::query_optional(tx, resource, keys, mode, behavior, query, None).await
 }
 
+/// [`query_optional`] for a row read as the ORM model `T`.
+pub(crate) async fn query_optional_model<T: DeserializeOwned>(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	query: SelectStatement,
+) -> Result<Option<T>> {
+	let behavior = late_in(&mut *tx, resource, &keys).await?;
+	queries::query_optional_model(tx, resource, keys, mode, behavior, query).await
+}
+
 pub(crate) async fn query_one(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,

@@ -1649,15 +1649,8 @@ async fn tenant_deletion_sets_explicit_provenance_and_blocks_intervention_delive
 			.unwrap();
 	assert_eq!(after_pause_rev, before_rev + 1);
 
-	// Record Tenant Deletion directly in a Deployment Admin transaction.
-	let mut del_tx = rig
-		.store
-		.pool
-		.begin(&TenancyScope::Deployment(
-			aidash_application::tenancy::DeploymentScopeReason::TenantAdministration,
-		))
-		.await
-		.unwrap();
+	// Record Tenant Deletion directly in a Tenant-scoped transaction.
+	let mut del_tx = rig.store.pool.begin(&rig.scope).await.unwrap();
 	let deletion = tenant_deletions::record(
 		del_tx.as_mut(),
 		"acme",
@@ -1694,14 +1687,7 @@ async fn tenant_deletion_sets_explicit_provenance_and_blocks_intervention_delive
 	// Wipe diagnostic causes.current_wait to prove restore gates strictly on
 	// pending->'tenant_deletion' (ADR 0226 §3, ADR 0227 §3).
 	{
-		let mut wipe_tx = rig
-			.store
-			.pool
-			.begin(&TenancyScope::Deployment(
-				aidash_application::tenancy::DeploymentScopeReason::TenantAdministration,
-			))
-			.await
-			.unwrap();
+		let mut wipe_tx = rig.store.pool.begin(&rig.scope).await.unwrap();
 		let wipe_ids = crate::database::lock_order::SortedIds::new([run, rig.conductor]);
 		crate::database::lock_order::execute_update_for_mode(
 			wipe_tx.as_mut(),
@@ -1730,14 +1716,7 @@ async fn tenant_deletion_sets_explicit_provenance_and_blocks_intervention_delive
 		wipe_tx.commit().await.unwrap();
 	}
 
-	let mut restore_tx = rig
-		.store
-		.pool
-		.begin(&TenancyScope::Deployment(
-			aidash_application::tenancy::DeploymentScopeReason::TenantAdministration,
-		))
-		.await
-		.unwrap();
+	let mut restore_tx = rig.store.pool.begin(&rig.scope).await.unwrap();
 	tenant_deletions::restore(
 		restore_tx.as_mut(),
 		&deletion,
@@ -1773,7 +1752,6 @@ async fn card_writer_fair_dispatch_settles_request_despite_blocked_intervention(
 	#[future(awt)] database: DatabaseFixture,
 ) {
 	let rig = Readers::new(database, 1).await;
-	let pool = rig.store.pool.fixture_driver();
 	let child_id = rig.readers[0].0.id;
 	rig.store
 		.control(&rig.scope, child_id, aidash_domain::RunControlAction::Pause)
@@ -1957,7 +1935,6 @@ async fn non_cyclic_wait_graph_detects_unowned_participant_on_reconcile(
 	use std::collections::BTreeMap;
 
 	let rig = Readers::new(database, 1).await;
-	let pool = rig.store.pool.fixture_driver();
 	let raw = json!({
 		"participants": [
 			{"id": "lead", "agent": "worker@1.0.0", "why": "Leads"},
@@ -2024,7 +2001,7 @@ async fn non_cyclic_wait_graph_detects_unowned_participant_on_reconcile(
 						limits: BTreeMap::new(),
 						bindings: BTreeMap::from([
 							("lead".into(), binding.clone()),
-							("worker".into(), binding),
+							("worker".into(), binding.clone()),
 						]),
 						confirmed_inputs: Default::default(),
 					})),

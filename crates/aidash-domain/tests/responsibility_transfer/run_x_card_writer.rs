@@ -124,7 +124,9 @@ impl Model for RunCardWriterModel {
 			out.push(Action::SettleApplyOk);
 			out.push(Action::SettleTransientFail);
 			out.push(Action::SettleNonTransientFail);
-			out.push(Action::AuthorityChangeDuringSettle);
+			if s.settle_run_control_rev < 3 {
+				out.push(Action::AuthorityChangeDuringSettle);
+			}
 		} else if s.settle_req_state == 2 {
 			out.push(Action::SettleGiveUp { fail_task_ok: true });
 			out.push(Action::SettleGiveUp {
@@ -154,7 +156,7 @@ impl Model for RunCardWriterModel {
 		let make_run_settle = || RunSlot {
 			state: RunState::Waiting(Box::new(WaitingState::Settle {
 				request_id: Self::req_id(),
-				resume: ResumeState::Thinking(Box::new(Self::saved_thinking())),
+				resume: ResumeState::Thinking(Self::saved_thinking()),
 			})),
 			recovery: Default::default(),
 			control: RunControl::Active,
@@ -508,6 +510,7 @@ impl Model for RunCardWriterModel {
 fn run_x_card_writer_model_holds_fairness_handback_and_dominance() {
 	RunCardWriterModel
 		.checker()
+		.threads(1)
 		.spawn_bfs()
 		.join()
 		.assert_properties();

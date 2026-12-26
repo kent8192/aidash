@@ -738,7 +738,7 @@ impl Store {
 		super::super::interventions::apply_effect(tx, run, &transition.effects.intervention)
 			.await?
 			.defer_to_sweep();
-		super::outages::detach(tx, run).await?;
+		super::super::outages::detach(tx, run).await?;
 		event_records::append_run(
 			tx,
 			run,

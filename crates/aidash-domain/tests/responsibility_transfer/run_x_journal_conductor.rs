@@ -7,7 +7,7 @@
 //! 3. Delayed cancellation or resolution never overwrites a newer human stop or decision.
 use aidash_domain::{
 	ControlSource, ReadyState, RunControl, RunControlAction, RunState, intervention,
-	run_state::{RunEvent, RunSlot, StepObservation, machine::next as run_next},
+	run_state::{RunEvent, RunEventKind, RunSlot, StepObservation, machine::next as run_next},
 };
 use chrono::{DateTime, Utc};
 use stateright::{Checker, Model, Property};
@@ -178,8 +178,17 @@ impl Model for RunJournalConductorModel {
 			Action::SystemPause => {
 				let trans = run_next(
 					w.to_run_slot(),
-					RunEvent::Observed(StepObservation::ContextUnreducible {
+					RunEvent::Observed(StepObservation::PauseRequested {
+						kind: intervention::Kind::ContextUnreducible,
+						event_kind: RunEventKind::ContextBlocked,
+						source: ControlSource::System,
 						detail: "ocr context unreducible".into(),
+						identity_refresh_scheduled: false,
+						account_suspension_epoch: None,
+						semantic_reason: None,
+						context_reason: Some(
+							aidash_domain::context::recovery::Failure::ContextUnreducible,
+						),
 					}),
 					now(),
 				)
@@ -362,6 +371,7 @@ impl Model for RunJournalConductorModel {
 fn run_x_journal_x_conductor_holds_adr_0226_properties_1_2_3() {
 	RunJournalConductorModel
 		.checker()
+		.threads(1)
 		.spawn_bfs()
 		.join()
 		.assert_properties();

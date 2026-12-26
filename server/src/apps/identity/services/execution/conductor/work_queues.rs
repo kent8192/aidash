@@ -2166,14 +2166,9 @@ async fn dispatch_queue_batch_at(
 				.await?
 		};
 		let bound_rounds = state.runtime.work.bound_rounds(&item_id);
-		let evidence_requirements = balancing.effective_evidence(spec).map_err(|words| {
-			Error::ToolRefused(
-				QueueRefusal::NotAccepted {
-					words: words.into(),
-				}
-				.refused(),
-			)
-		})?;
+		let evidence_requirements = balancing
+			.effective_evidence(spec)
+			.map_err(|words| Error::ToolRefused(QueueRefusal::NotAccepted { words }.refused()))?;
 
 		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 			let corrected = queue_rt.state.items[&item_id].awaiting_correction;
@@ -10102,7 +10097,7 @@ mod tests {
 			authors.map(|author| StartingInput {
 				request: None,
 				author: Some(author),
-				text: "same".into(),
+				text: render_quoted(&[NoticeText::agent("same")]),
 			})
 		);
 		assert!(
@@ -10273,7 +10268,7 @@ mod tests {
 		let ids = |paths: &[&str], pattern: &str| {
 			glob_items(pattern, || paths.iter().copied())
 				.map(|items| items.into_iter().map(|i| i.instruction).collect::<Vec<_>>())
-				.map_err(|error| error.to_string())
+				.map_err(|error| error.words())
 		};
 		let layer = ids(
 			&["shared/b.md", "shared/a.md", "notes.txt"],

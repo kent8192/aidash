@@ -2,7 +2,7 @@ use super::*;
 use crate::run_state::ActivationTrigger;
 use crate::{
 	activation::{
-		ClaimSource, DeferReason, ObligationEvent, ObligationSlot, ObligationState,
+		ClaimSource, DeferReason, Disposition, ObligationEvent, ObligationSlot, ObligationState,
 		SchedulingDecision, SettleReason, StreamView, evaluate_scheduling, next as activation_next,
 	},
 	run_state::SchedulingContract,
@@ -313,7 +313,7 @@ fn failure_delivery_preserves_target_across_authority_pause_and_cancel() {
 	let mut slot = FailureDeliverySlot::from_settlement(
 		SettlementContract::AwaitingFailureDelivery {
 			target: FailureTarget::Failed,
-			terminal_cause: Some(TerminalCause::new(TerminalKind::HarnessFailure)),
+			terminal_cause: Some(TerminalKind::HarnessFailure),
 		},
 		Uuid::from_u128(99),
 		RunControl::Active,
