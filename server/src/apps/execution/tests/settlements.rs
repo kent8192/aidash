@@ -1497,6 +1497,20 @@ async fn store_status(tx: &mut Transaction, task: Uuid) -> (TaskStatus, i64) {
 	(task.status, task.revision)
 }
 
+// Match the production ResumeSettlement handler: acquire the strongest Run
+// lock and decode that transaction's current row before checking its facts.
+async fn resume_received_locked(
+	tx: &mut Transaction,
+	run: Uuid,
+	settled: &SettlementRecord,
+	request: &goals::RemoteResume,
+) -> crate::Result<aidash_domain::RunInspection> {
+	let raw = goals::locked_execution(tx.as_mut(), run)
+		.await?
+		.expect("the fixture Run exists");
+	goals::resume::resume_received_in(tx.as_mut(), raw.decode()?, settled, request).await
+}
+
 /// The executing Node's side: it checks the record against its own Run and
 /// facts, and answers a repeated request before any of them.
 #[rstest]
@@ -1523,13 +1537,7 @@ async fn the_executing_node_checks_a_resume_again_before_it_restarts(
 
 	let mut tx = w.begin().await;
 	denied(
-		goals::resume::resume_received_in(
-			tx.as_mut(),
-			w.run().await,
-			&settled,
-			&request(400, BTreeSet::new()),
-		)
-		.await,
+		resume_received_locked(&mut tx, w.run, &settled, &request(400, BTreeSet::new())).await,
 		ResumeDenied::UnacknowledgedExternalCalls,
 	);
 	tx.rollback().await.unwrap();
@@ -1556,9 +1564,9 @@ async fn the_executing_node_checks_a_resume_again_before_it_restarts(
 		.unwrap();
 		let mut tx = w.begin().await;
 		denied(
-			goals::resume::resume_received_in(
-				tx.as_mut(),
-				w.run().await,
+			resume_received_locked(
+				&mut tx,
+				w.run,
 				&other,
 				&goals::RemoteResume {
 					settlement_id: other.id().as_uuid(),
@@ -1578,26 +1586,15 @@ async fn the_executing_node_checks_a_resume_again_before_it_restarts(
 		.await
 		.unwrap();
 	denied(
-		goals::resume::resume_received_in(
-			tx.as_mut(),
-			w.run().await,
-			&settled,
-			&request(402, checked.clone()),
-		)
-		.await,
+		resume_received_locked(&mut tx, w.run, &settled, &request(402, checked.clone())).await,
 		ResumeDenied::ResourcesUnavailable,
 	);
 	tx.rollback().await.unwrap();
 
 	let mut tx = w.begin().await;
-	goals::resume::resume_received_in(
-		tx.as_mut(),
-		w.run().await,
-		&settled,
-		&request(403, checked.clone()),
-	)
-	.await
-	.unwrap();
+	resume_received_locked(&mut tx, w.run, &settled, &request(403, checked.clone()))
+		.await
+		.unwrap();
 	tx.commit().await.unwrap();
 	let restarted = w.run().await;
 	assert_eq!(restarted.phase(), aidash_domain::RunPhase::Thinking);
@@ -1610,23 +1607,12 @@ async fn the_executing_node_checks_a_resume_again_before_it_restarts(
 		.execute(&mut *tx)
 		.await
 		.unwrap();
-	let replayed = goals::resume::resume_received_in(
-		tx.as_mut(),
-		w.run().await,
-		&settled,
-		&request(403, checked.clone()),
-	)
-	.await
-	.unwrap();
+	let replayed = resume_received_locked(&mut tx, w.run, &settled, &request(403, checked.clone()))
+		.await
+		.unwrap();
 	assert_eq!(replayed.revision, restarted.revision);
 	assert!(conflicts(
-		goals::resume::resume_received_in(
-			tx.as_mut(),
-			w.run().await,
-			&settled,
-			&request(404, checked),
-		)
-		.await
+		resume_received_locked(&mut tx, w.run, &settled, &request(404, checked)).await
 	));
 	tx.rollback().await.unwrap();
 }
@@ -2044,17 +2030,47 @@ async fn abandon_across_a_crash(database: DatabaseFixture, run: Record) {
 		assert_eq!(recorded, Some(run_id));
 	}
 
-	// Completion Message includes both Early and Late exactly once.
-	let body: String = sqlx::query_scalar(
-		"SELECT content FROM messages WHERE idempotency_key = 'parent:complete'",
+	// The Home's structured report names both children exactly once; the
+	// Agent's own Completion Message text stays unchanged (ADR 0258).
+	let (body, saved): (String, serde_json::Value) = sqlx::query_as(
+		"SELECT content, completion FROM messages WHERE idempotency_key = 'parent:complete'",
 	)
 	.fetch_one(store.pool.fixture_driver())
 	.await
 	.unwrap();
-	assert!(body.contains("\"Early\""), "{body}");
-	assert!(body.contains("\"Late\""), "{body}");
-	assert_eq!(body.matches("\"Early\"").count(), 1, "{body}");
-	assert_eq!(body.matches("\"Late\"").count(), 1, "{body}");
+	assert_eq!(body, "Done.");
+	let details: aidash_domain::deliverable::CompletionDetails =
+		serde_json::from_value(saved).unwrap();
+	assert_eq!(details.task_id, parent.id);
+	let abandonment: Vec<_> = details
+		.report
+		.iter()
+		.filter_map(|notice| match notice {
+			aidash_domain::agent_result::CompletionNotice::Abandoned { titles, more } => {
+				Some((titles, more))
+			}
+			_ => None,
+		})
+		.collect();
+	let [(titles, more)] = abandonment.as_slice() else {
+		panic!("expected one abandonment report: {:?}", details.report);
+	};
+	assert_eq!(**more, 0);
+	assert_eq!(titles.len(), 2);
+	assert_eq!(
+		titles
+			.iter()
+			.filter(|title| title.as_str() == "Early")
+			.count(),
+		1
+	);
+	assert_eq!(
+		titles
+			.iter()
+			.filter(|title| title.as_str() == "Late")
+			.count(),
+		1
+	);
 
 	// SettlementRecord records both children with accurate early_abandonment flags.
 	let repo = SettlementRepository {
