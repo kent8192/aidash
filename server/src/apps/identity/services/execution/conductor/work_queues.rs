@@ -1582,6 +1582,73 @@ async fn record_pass_lineage(
 	.await
 }
 
+async fn require_image_reader(
+	access: &mut Access,
+	f: &Federation,
+	reader: &str,
+	binding: Option<&aidash_domain::topology::journal::ParticipantBinding>,
+) -> Result<()> {
+	let unavailable = || {
+		Error::ToolRefused(
+			QueueRefusal::NotAccepted {
+				words: format!(
+					"Participant {reader} requires original page images. Apply a revision with an image-capable model and a current image/png route."
+				),
+			}
+			.refused(),
+		)
+	};
+	let binding = binding.ok_or_else(unavailable)?;
+	let agent = crate::apps::registry::models::Definition::read_in_unlocked(
+		&mut **access.tx,
+		&binding.agent.id,
+		&binding.agent.version,
+	)
+	.await?
+	.ok_or_else(unavailable)?;
+	let snapshot = super::bindings::snapshot_mode(
+		&mut access.tx,
+		&access.node_id,
+		&agent,
+		false,
+		false,
+		f.store.provider_credentials.is_some(),
+		binding.model.as_ref(),
+	)
+	.await?;
+	if !snapshot.model_reads_page_images() {
+		return Err(unavailable());
+	}
+	Ok(())
+}
+
+async fn validate_image_items(
+	access: &mut Access,
+	f: &Federation,
+	state: &Saved,
+	queue: &aidash_domain::topology::LoadBalancing,
+	specs: &[QueueItemSpec],
+) -> Result<()> {
+	if specs.is_empty() {
+		return Ok(());
+	}
+	let readers: BTreeSet<_> = queue
+		.evidence_requirements
+		.iter()
+		.chain(specs.iter().flat_map(|spec| &spec.evidence_requirements))
+		.flat_map(|requirement| requirement.page_image_readers())
+		.collect();
+	for reader in readers {
+		let binding = state
+			.state
+			.topology
+			.as_ref()
+			.and_then(|topology| topology.bindings.get(reader));
+		require_image_reader(access, f, reader, binding).await?;
+	}
+	Ok(())
+}
+
 /// Enqueue a wave into `queue` from an authorized upstream Participant (`queue_enqueue` tool).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn enqueue(
@@ -1631,6 +1698,7 @@ pub(crate) async fn enqueue(
 			.validate_item_evidence(&state.document, spec, ValidationMode::Admission)
 			.map_err(Error::Invalid)?;
 	}
+	validate_image_items(access, f, state, queue, &specs).await?;
 	let entries = enqueue_entries(&state.document, caller, queue_name);
 	if entries.is_empty() {
 		return Err(Error::ForbiddenBecause(
@@ -1827,6 +1895,7 @@ pub(crate) async fn handoff_sources(
 				.map_err(Error::Invalid)?;
 			spec.instruction = format!("{}\n\nContext: {}", spec.instruction, handoff_instruction);
 		}
+		validate_image_items(access, f, state, queue, &specs).await?;
 		if state.stream.is_none() {
 			return Err(Error::Internal("Missing Subnode stream".into()));
 		}
@@ -2122,6 +2191,7 @@ async fn dispatch_queue_batch_at(
 		deliver_pending_item_work(access, f, state, creator_run, queue_name, &item_id).await?;
 		existing_task
 	} else {
+		validate_image_items(access, f, state, &balancing, std::slice::from_ref(spec)).await?;
 		// The Journal pins this same document when it records the dispatch.
 		let pinned_doc = state.document.without_sources();
 		let doc_json = serde_json::to_string(&pinned_doc)?;
@@ -2695,6 +2765,15 @@ async fn deliver_pending_item_work_inner(
 			}
 			_ => None,
 		};
+		// A replacement belongs to the original attempt, even after a new
+		// topology was applied. Never silently switch to its model.
+		if pin
+			.evidence_requirements
+			.iter()
+			.any(|requirement| requirement.page_image_readers().contains(&recipient))
+		{
+			require_image_reader(access, f, &recipient, pin.bindings.get(&recipient)).await?;
+		}
 		let agent_ref = resolve_participant_ref(&pin.document, &recipient)?;
 		let binding = pin.bindings.get(&recipient);
 		let prev_attempts = maybe_existing.as_ref().map_or(0, |p| p.attempts);

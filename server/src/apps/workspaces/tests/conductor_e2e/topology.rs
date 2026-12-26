@@ -643,6 +643,81 @@ async fn an_agent_with_plugins_cannot_be_a_conducted_participant(
 	);
 }
 
+pub(super) async fn register_image_reader(scenario: &Scenario) {
+	let f = &scenario.runtime;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
+	model.id = "page-model".into();
+	model.config["modalities"] = json!(["text", "image"]);
+	model.config["media_routes"] = json!([{
+		"tag":"fixture/verified", "formats":["image/png"], "source":"fixture",
+		"verified_at":chrono::Utc::now() - chrono::Duration::hours(1),
+		"expires_at":chrono::Utc::now() + chrono::Duration::hours(1)
+	}]);
+	f.registry.register(&tenant, model).await.unwrap();
+	let address = NodeAddress::derived(f.config.deployment.as_str(), "acme");
+	let (status, approved) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/authorization/acme/catalog/approvals",
+		json!({"node":address.node,"approvals":[{"entry":{"id":"page-model","version":"1.0.0"},"expected_revision":0,"enabled":true}]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+	register_agents(scenario, &[("page-reader", json!({"model":null}))]).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn page_image_evidence_checks_only_required_seats_and_their_selected_models(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let fallback = super::work_queue_items::ocr_topology();
+	let mut team = fallback.clone();
+	team["load_balancing"][0]["evidence_requirements"] = json!([{
+		"kind":"page_image","participant":"reviewer","page":1,
+		"source":{"kind":"drive","node":"able-oak-abcd1234","path":"books/book.pdf"}
+	}]);
+	let pinned = team.to_string();
+	team["participants"][2]["agent"] = json!("page-reader@1.0.0");
+	team["participants"][2]["model"] = json!("model@1.0.0");
+	let text = team.to_string();
+	team["participants"][2]["model"] = json!("page-model@1.0.0");
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the original page."})),
+			call("topology_check", json!({"document":fallback.to_string()})),
+			call("topology_check", json!({"document":pinned})),
+			call("topology_apply", json!({"document":text})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			ask_user("Continue with the review?"),
+		],
+	)
+	.await;
+	register_image_reader(&scenario).await;
+	scenario.until(RunPhase::Waiting).await;
+	for index in [2, 3] {
+		assert_violation(
+			&result_of(&scenario, index),
+			"models",
+			"page_image_model_required",
+			"Participant reviewer",
+		);
+	}
+	for index in [1, 4] {
+		let result = result_of(&scenario, index);
+		assert!(
+			violations(&result).is_empty() && result.contains("violations"),
+			"{result}"
+		);
+	}
+	assert_eq!(scenario.card().await["topology"]["revision"], 1);
+}
+
 /// Rule 12 (ADR 0192): a model-less Agent needs a named, approved model; a
 /// pinned Agent refuses one.
 #[rstest::rstest]
