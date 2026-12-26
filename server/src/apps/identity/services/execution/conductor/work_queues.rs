@@ -2646,7 +2646,8 @@ async fn deliver_pending_item_work_inner(
 		.ok_or_else(|| Error::Internal("a Queue has no Subnode".into()))?;
 	// Check all prospective image seats before consuming even the first
 	// pending notice. A mismatch cannot leave half a delivery behind.
-	if let Some(rt) = state.runtime.queues.get(queue_name)
+	if f.store.image_hold_recovery_enabled()
+		&& let Some(rt) = state.runtime.queues.get(queue_name)
 		&& rt
 			.state
 			.items

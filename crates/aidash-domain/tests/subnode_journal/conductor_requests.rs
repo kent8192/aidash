@@ -772,8 +772,9 @@ fn a_migration_hands_the_item_to_its_successor_attempt_and_keeps_its_work() {
 		files: None,
 	});
 	let revision = state.revision;
-	events.push(accept(
+	admitted(
 		&mut state,
+		&mut events,
 		Change::ItemsAdvanced(Box::new(ItemProgress {
 			revision,
 			queues: BTreeMap::from([(
@@ -789,7 +790,7 @@ fn a_migration_hands_the_item_to_its_successor_attempt_and_keeps_its_work() {
 			work: None,
 			draining: None,
 		})),
-	));
+	);
 	let (event, _, refusal) = send(
 		&mut state,
 		ask_in("d", "q1", item(1)),
@@ -1060,8 +1061,9 @@ fn image_mismatch_releases_the_slot_and_only_a_successor_can_readmit_it() {
 		None,
 	);
 	let revision = state.revision;
-	events.push(accept(
+	admitted(
 		&mut state,
+		&mut events,
 		Change::ItemsAdvanced(Box::new(ItemProgress {
 			revision,
 			queues: BTreeMap::from([(
@@ -1077,14 +1079,14 @@ fn image_mismatch_releases_the_slot_and_only_a_successor_can_readmit_it() {
 			work: None,
 			draining: None,
 		})),
-	));
+	);
 	let hold = |held| Change::JudgmentHold {
 		queue: "q".into(),
 		item: "0".into(),
 		task: task(0, 1),
 		held,
 	};
-	events.push(accept(&mut state, hold(true)));
+	admitted(&mut state, &mut events, hold(true));
 	let q = &state.queues["q"];
 	assert_eq!(
 		q.executions["0"].hold_cause(),
@@ -1184,8 +1186,9 @@ fn image_mismatch_keeps_slot_while_sibling_works_and_forbids_double_admission() 
 		None,
 	);
 	let revision = state.revision;
-	events.push(accept(
+	admitted(
 		&mut state,
+		&mut events,
 		Change::ItemsAdvanced(Box::new(ItemProgress {
 			revision,
 			queues: BTreeMap::from([(
@@ -1201,16 +1204,17 @@ fn image_mismatch_keeps_slot_while_sibling_works_and_forbids_double_admission() 
 			work: None,
 			draining: None,
 		})),
-	));
-	events.push(accept(
+	);
+	admitted(
 		&mut state,
+		&mut events,
 		Change::JudgmentHold {
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 1),
 			held: true,
 		},
-	));
+	);
 	// Sibling "b" is still Working, so item "0" keeps its slot and item "1" cannot start.
 	let q = &state.queues["q"];
 	assert!(q.state.items["0"].keeps_slot);
@@ -1338,8 +1342,9 @@ fn repeated_image_recovery_preserves_multiple_historical_origins_per_seat() {
 		None,
 	);
 	let revision = state.revision;
-	events.push(accept(
+	admitted(
 		&mut state,
+		&mut events,
 		Change::ItemsAdvanced(Box::new(ItemProgress {
 			revision,
 			queues: BTreeMap::from([(
@@ -1355,7 +1360,7 @@ fn repeated_image_recovery_preserves_multiple_historical_origins_per_seat() {
 			work: None,
 			draining: None,
 		})),
-	));
+	);
 	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
 		events.push(accept(
 			&mut state,
@@ -1369,15 +1374,16 @@ fn repeated_image_recovery_preserves_multiple_historical_origins_per_seat() {
 			},
 		));
 	}
-	events.push(accept(
+	admitted(
 		&mut state,
+		&mut events,
 		Change::JudgmentHold {
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 1),
 			held: true,
 		},
-	));
+	);
 	// First image recovery: attempt 1 -> attempt 2 preserves (task(0, 1), orig_b).
 	let applied = state.topology.as_deref().unwrap().clone();
 	events.push(accept(
@@ -1435,8 +1441,9 @@ fn repeated_image_recovery_preserves_multiple_historical_origins_per_seat() {
 		None,
 	);
 	let revision = state.revision;
-	events.push(accept(
+	admitted(
 		&mut state,
+		&mut events,
 		Change::ItemsAdvanced(Box::new(ItemProgress {
 			revision,
 			queues: BTreeMap::from([(
@@ -1452,7 +1459,7 @@ fn repeated_image_recovery_preserves_multiple_historical_origins_per_seat() {
 			work: None,
 			draining: None,
 		})),
-	));
+	);
 	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
 		events.push(accept(
 			&mut state,
@@ -1466,15 +1473,16 @@ fn repeated_image_recovery_preserves_multiple_historical_origins_per_seat() {
 			},
 		));
 	}
-	events.push(accept(
+	admitted(
 		&mut state,
+		&mut events,
 		Change::JudgmentHold {
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 2),
 			held: true,
 		},
-	));
+	);
 	// Second image recovery: attempt 2 -> attempt 3 must retain BOTH orig_b and succ_b.
 	let applied = state.topology.as_deref().unwrap().clone();
 	events.push(accept(
@@ -1572,8 +1580,9 @@ fn image_recovery_adding_new_page_requirement_preserves_prior_receipts() {
 		None,
 	);
 	let revision = state.revision;
-	events.push(accept(
+	admitted(
 		&mut state,
+		&mut events,
 		Change::ItemsAdvanced(Box::new(ItemProgress {
 			revision,
 			queues: BTreeMap::from([(
@@ -1589,7 +1598,7 @@ fn image_recovery_adding_new_page_requirement_preserves_prior_receipts() {
 			work: None,
 			draining: None,
 		})),
-	));
+	);
 	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
 		events.push(accept(
 			&mut state,
@@ -1603,15 +1612,16 @@ fn image_recovery_adding_new_page_requirement_preserves_prior_receipts() {
 			},
 		));
 	}
-	events.push(accept(
+	admitted(
 		&mut state,
+		&mut events,
 		Change::JudgmentHold {
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 1),
 			held: true,
 		},
-	));
+	);
 	// Successor revision adds a second IndependentReading page for ["b", "d"].
 	// "b" already satisfied attempt 1's requirements, so its page-1 receipt and
 	// provenance must be preserved instead of wiped by prepare_image_recovery.
@@ -1705,24 +1715,79 @@ fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
 		None,
 	);
 	let revision = state.revision;
-	events.push(accept(
+	let phase_one_writer = AdmissionPolicy {
+		conductor_requests: true,
+		image_hold_recovery: false,
+	};
+
+	// Phase-1 wire compatibility proof before ANY image-hold event is written:
+	// 1. Persisted default RecoveryState omits `queue_hold_fenced` completely so
+	//    base `678dddc5`'s `#[serde(deny_unknown_fields)]` RecoveryState can
+	//    deserialize it, whereas setting `queue_hold_fenced = true` emits the key.
+	let phase_one_recovery = serde_json::to_value(aidash_domain::RecoveryState::default()).unwrap();
+	assert!(
+		phase_one_recovery.get("queue_hold_fenced").is_none(),
+		"phase-1 RecoveryState must omit queue_hold_fenced: {phase_one_recovery}"
+	);
+	let phase_two_recovery = serde_json::to_value(aidash_domain::RecoveryState {
+		queue_hold_fenced: true,
+		..Default::default()
+	})
+	.unwrap();
+	assert_eq!(phase_two_recovery["queue_hold_fenced"], json!(true));
+	// 2. Phase-1 Journal stream bytes contain zero `page_image_mismatch`,
+	//    `held_image_reader`, or `preserved_readers`, and replay cleanly on `fold`.
+	let pre_hold_bytes = serde_json::to_vec(&events).unwrap();
+	let pre_hold_text = std::str::from_utf8(&pre_hold_bytes).unwrap();
+	assert!(!pre_hold_text.contains("page_image_mismatch"));
+	let decoded_pre_hold: Vec<Event> = serde_json::from_slice(&pre_hold_bytes).unwrap();
+	let replayed_pre_hold = fold(&decoded_pre_hold).unwrap();
+	assert!(
+		replayed_pre_hold.queues["q"].executions["0"]
+			.held_image_reader
+			.is_none()
+	);
+	assert!(
+		replayed_pre_hold.queues["q"].executions["0"]
+			.preserved_readers
+			.is_empty()
+	);
+	let pre_hold_exec_json =
+		serde_json::to_value(&replayed_pre_hold.queues["q"].executions["0"]).unwrap();
+	assert!(pre_hold_exec_json.get("held_image_reader").is_none());
+	assert!(pre_hold_exec_json.get("preserved_readers").is_none());
+
+	// Phase-1 writer (image_hold_recovery = false) must refuse emitting
+	// `ItemsAdvanced(page_image_mismatch)` before any JudgmentHold or Migration.
+	let mismatch_progress = Change::ItemsAdvanced(Box::new(ItemProgress {
+		revision,
+		queues: BTreeMap::from([(
+			"q".into(),
+			QueueProgress {
+				executions: BTreeMap::from([(
+					"0".into(),
+					ItemExecutionProgress::from_execution(&exec),
+				)]),
+				..Default::default()
+			},
+		)]),
+		work: None,
+		draining: None,
+	}));
+	let (refused_progress, _, progress_refusal) = send(
 		&mut state,
-		Change::ItemsAdvanced(Box::new(ItemProgress {
-			revision,
-			queues: BTreeMap::from([(
-				"q".into(),
-				QueueProgress {
-					executions: BTreeMap::from([(
-						"0".into(),
-						ItemExecutionProgress::from_execution(&exec),
-					)]),
-					..Default::default()
-				},
-			)]),
-			work: None,
-			draining: None,
-		})),
-	));
+		mismatch_progress.clone(),
+		Some(None),
+		phase_one_writer,
+	);
+	assert!(
+		matches!(progress_refusal, Some(Refusal::Invalid(_))),
+		"phase-1 policy must refuse page_image_mismatch progress: {progress_refusal:?}"
+	);
+	events.push(refused_progress);
+
+	// Phase-2 admits `ItemsAdvanced(page_image_mismatch)`.
+	admitted(&mut state, &mut events, mismatch_progress);
 	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
 		events.push(accept(
 			&mut state,
@@ -1736,50 +1801,52 @@ fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
 			},
 		));
 	}
-	events.push(accept(
+
+	// Phase-1 writer must also refuse `JudgmentHold(true)` for a `page_image_mismatch` item.
+	let hold_change = Change::JudgmentHold {
+		queue: "q".into(),
+		item: "0".into(),
+		task: task(0, 1),
+		held: true,
+	};
+	let (refused_hold, _, hold_refusal) = send(
 		&mut state,
-		Change::JudgmentHold {
-			queue: "q".into(),
-			item: "0".into(),
-			task: task(0, 1),
-			held: true,
-		},
-	));
+		hold_change.clone(),
+		Some(None),
+		phase_one_writer,
+	);
+	assert!(
+		matches!(hold_refusal, Some(Refusal::Invalid(_))),
+		"phase-1 policy must refuse image-mismatch JudgmentHold: {hold_refusal:?}"
+	);
+	events.push(refused_hold);
+
+	// Phase-2 admits `JudgmentHold(true)` and successor TopologyApplied.
+	admitted(&mut state, &mut events, hold_change);
 	let applied = state.topology.as_deref().unwrap().clone();
 	events.push(accept(
 		&mut state,
 		Change::TopologyApplied(Box::new(applied)),
 	));
 
-	// Golden old-writer bytes before enabling phase-2 image_hold_recovery:
-	// serialized stream replays cleanly on upgraded readers with preserved_readers omitted.
+	// Golden event bytes after image hold and before recovery migration:
 	let pre_recovery_bytes = serde_json::to_vec(&events).unwrap();
-	let decoded_old: Vec<Event> = serde_json::from_slice(&pre_recovery_bytes).unwrap();
-	let replayed_old = fold(&decoded_old).unwrap();
-	assert!(replayed_old.queues["q"].state.items["0"].judgment_hold);
+	let decoded_held: Vec<Event> = serde_json::from_slice(&pre_recovery_bytes).unwrap();
+	let replayed_held = fold(&decoded_held).unwrap();
+	assert!(replayed_held.queues["q"].state.items["0"].judgment_hold);
 	assert_eq!(
-		replayed_old.queues["q"].executions["0"]
+		replayed_held.queues["q"].executions["0"]
 			.held_image_reader
 			.as_deref(),
 		Some("d")
 	);
 	assert!(
-		replayed_old.queues["q"].executions["0"]
+		replayed_held.queues["q"].executions["0"]
 			.preserved_readers
 			.is_empty()
 	);
-	let state_json = serde_json::to_value(&replayed_old.queues["q"].executions["0"]).unwrap();
-	assert!(
-		state_json.get("preserved_readers").is_none(),
-		"empty preserved_readers must be omitted on phase-1 wire state"
-	);
 
-	// Phase-1 admission policy (image_hold_recovery = false) must refuse held-item
-	// ItemMigrated so old readers never observe an unreplayable event during rollout.
-	let phase_one_writer = AdmissionPolicy {
-		conductor_requests: true,
-		image_hold_recovery: false,
-	};
+	// Phase-1 writer must also refuse held-item `ItemMigrated`.
 	let (refused_event, _, refusal) = send(
 		&mut state,
 		migrate(1, task(0, 2)),
@@ -1799,7 +1866,7 @@ fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
 	);
 
 	// Phase-2 admission policy (image_hold_recovery = true) admits the held-item
-	// migration; capture the exact golden event bytes and verify wire schema and replay.
+	// migration; capture golden event bytes and verify wire schema and replay.
 	admitted(&mut state, &mut events, migrate(1, task(0, 2)));
 	let migrated_wire = serde_json::to_value(events.last().unwrap()).unwrap();
 	let migrated_obj = migrated_wire["change"]["item_migrated"]
@@ -1822,9 +1889,9 @@ fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
 		replayed_new.queues["q"].executions["0"].preserved_readers["b"].contains_source(&orig_b)
 	);
 
-	// Rollback policy: even after flipping the writer gate back to false, upgraded
-	// readers continue replaying committed phase-2 streams while refusing new
-	// held-item migrations.
+	// Rollback policy: after flipping the writer gate back to false, upgraded
+	// readers continue replaying committed phase-2 streams while refusing any
+	// new `page_image_mismatch` progress, image JudgmentHold, or held migration.
 	let mut rolled_back = replayed_new;
 	let mut exec = rolled_back.queues["q"].executions["0"].clone();
 	exec.push_event(
@@ -1837,25 +1904,32 @@ fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
 		None,
 	);
 	let rev = rolled_back.revision;
-	accept(
+	let second_mismatch = Change::ItemsAdvanced(Box::new(ItemProgress {
+		revision: rev,
+		queues: BTreeMap::from([(
+			"q".into(),
+			QueueProgress {
+				executions: BTreeMap::from([(
+					"0".into(),
+					ItemExecutionProgress::from_execution(&exec),
+				)]),
+				..Default::default()
+			},
+		)]),
+		work: None,
+		draining: None,
+	}));
+	let (_, _, rolled_back_mismatch) = send(
 		&mut rolled_back,
-		Change::ItemsAdvanced(Box::new(ItemProgress {
-			revision: rev,
-			queues: BTreeMap::from([(
-				"q".into(),
-				QueueProgress {
-					executions: BTreeMap::from([(
-						"0".into(),
-						ItemExecutionProgress::from_execution(&exec),
-					)]),
-					..Default::default()
-				},
-			)]),
-			work: None,
-			draining: None,
-		})),
+		second_mismatch.clone(),
+		Some(None),
+		phase_one_writer,
 	);
-	accept(
+	assert!(matches!(rolled_back_mismatch, Some(Refusal::Invalid(_))));
+	// Even if a second hold was admitted before rollback, phase-1 still refuses migrating it.
+	let (_, _, r1) = send(&mut rolled_back, second_mismatch, Some(None), ACTIVE);
+	assert_eq!(r1, None);
+	let (_, _, r2) = send(
 		&mut rolled_back,
 		Change::JudgmentHold {
 			queue: "q".into(),
@@ -1863,7 +1937,10 @@ fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
 			task: task(0, 2),
 			held: true,
 		},
+		Some(None),
+		ACTIVE,
 	);
+	assert_eq!(r2, None);
 	let applied = rolled_back.topology.as_deref().unwrap().clone();
 	accept(&mut rolled_back, Change::TopologyApplied(Box::new(applied)));
 	let (_, _, rolled_back_refusal) = send(
@@ -1949,8 +2026,9 @@ fn partial_reading_withdrawal_prunes_revoked_origin_and_preserves_other_valid_pa
 		None,
 	);
 	let revision = state.revision;
-	events.push(accept(
+	admitted(
 		&mut state,
+		&mut events,
 		Change::ItemsAdvanced(Box::new(ItemProgress {
 			revision,
 			queues: BTreeMap::from([(
@@ -1966,7 +2044,7 @@ fn partial_reading_withdrawal_prunes_revoked_origin_and_preserves_other_valid_pa
 			work: None,
 			draining: None,
 		})),
-	));
+	);
 	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
 		events.push(accept(
 			&mut state,
@@ -1980,15 +2058,16 @@ fn partial_reading_withdrawal_prunes_revoked_origin_and_preserves_other_valid_pa
 			},
 		));
 	}
-	events.push(accept(
+	admitted(
 		&mut state,
+		&mut events,
 		Change::JudgmentHold {
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 1),
 			held: true,
 		},
-	));
+	);
 	let applied = state.topology.as_deref().unwrap().clone();
 	events.push(accept(
 		&mut state,
@@ -2041,8 +2120,9 @@ fn partial_reading_withdrawal_prunes_revoked_origin_and_preserves_other_valid_pa
 		None,
 	);
 	let revision = state.revision;
-	events.push(accept(
+	admitted(
 		&mut state,
+		&mut events,
 		Change::ItemsAdvanced(Box::new(ItemProgress {
 			revision,
 			queues: BTreeMap::from([(
@@ -2058,7 +2138,7 @@ fn partial_reading_withdrawal_prunes_revoked_origin_and_preserves_other_valid_pa
 			work: None,
 			draining: None,
 		})),
-	));
+	);
 	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
 		events.push(accept(
 			&mut state,
@@ -2072,15 +2152,16 @@ fn partial_reading_withdrawal_prunes_revoked_origin_and_preserves_other_valid_pa
 			},
 		));
 	}
-	events.push(accept(
+	admitted(
 		&mut state,
+		&mut events,
 		Change::JudgmentHold {
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 2),
 			held: true,
 		},
-	));
+	);
 	let applied = state.topology.as_deref().unwrap().clone();
 	events.push(accept(
 		&mut state,

@@ -206,6 +206,9 @@ pub(super) async fn hold_one(
 	f: &Federation,
 	state: &mut Saved,
 ) -> Result<Option<(String, String)>> {
+	if !f.store.image_hold_recovery_enabled() {
+		return Ok(None);
+	}
 	for (queue, rt) in &state.runtime.queues {
 		if rt.state.stopped {
 			continue;
@@ -341,6 +344,15 @@ pub(super) async fn hold(
 	task: Uuid,
 	fence: SlotReleaseFence,
 ) -> Result<()> {
+	if !f.store.image_hold_recovery_enabled() {
+		return Err(Error::Conflict(
+			"Image-hold recovery is not active for this Deployment yet.".into(),
+		));
+	}
+	let policy = aidash_domain::topology::journal::AdmissionPolicy {
+		conductor_requests: f.store.conductor_requests_enabled(),
+		image_hold_recovery: true,
+	};
 	let reason = message(name);
 	if !fence.pause_runs.is_empty() {
 		let mut wakes = interventions::PostCommitWakes::empty();
@@ -398,9 +410,11 @@ pub(super) async fn hold(
 			})
 		})
 		.ok_or_else(|| Error::Conflict("The image reader's item changed.".into()))?;
-	state.append_item_progress(&mut **access.tx).await?;
 	state
-		.change_in(
+		.append_item_progress_with_policy(&mut **access.tx, policy)
+		.await?;
+	state
+		.change_in_with_policy(
 			&f.store,
 			&mut **access.tx,
 			JournalChange::JudgmentHold {
@@ -410,6 +424,7 @@ pub(super) async fn hold(
 				held: true,
 			},
 			format!("image-capability-hold:{task}"),
+			policy,
 		)
 		.await?;
 	sync_queue(state, queue)?;

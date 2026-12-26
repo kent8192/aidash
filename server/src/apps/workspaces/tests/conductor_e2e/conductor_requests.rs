@@ -6500,7 +6500,7 @@ async fn image_hold_recovery_phase_one_flag_refuses_held_migration_until_enabled
 	script.seat("reader", "book", [reading("Reader v1 page 1.")]);
 	script.seat("reviewer", "book", [reading("Reviewer v1 page 1.")]);
 	let (s, _shared) = open(&fixture, script).await;
-	// Simulate phase-1 reader-first rollout where held-item recovery writes stay disabled.
+	// Simulate phase-1 reader-first rollout where all image-hold writes stay disabled.
 	s.runtime.store.set_image_hold_recovery(false);
 	super::topology::register_image_reader(&s).await;
 	drive(&s, "both initial readers start", || async {
@@ -6518,11 +6518,61 @@ async fn image_hold_recovery_phase_one_flag_refuses_held_migration_until_enabled
 	.await;
 	until_holding(&s).await;
 
+	// Phase 1 must emit NO page_image_mismatch, NO Judgment Hold, and NO
+	// queue_hold_fenced key in persisted task_executions.recovery JSON.
 	for _ in 0..3 {
 		testing::work_queue_evaluation_pass(&s.runtime, Utc::now())
 			.await
 			.unwrap();
 	}
+	let card = s.card().await;
+	let item = item_record(&card, PAGES_QUEUE, "book");
+	assert_eq!(
+		item["status"], "running",
+		"phase 1 must not enter image hold: {item}"
+	);
+	assert_ne!(item["wait_reason"], "Judgment Hold", "{item}");
+	assert!(
+		!item["history"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|ev| ev["operation"] == "page_image_mismatch"),
+		"phase 1 must not write page_image_mismatch: {item}"
+	);
+	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	for run_id in [reader_run.id, reviewer_run.id] {
+		let recovery_json: String =
+			sqlx::query_scalar("SELECT recovery::text FROM task_executions WHERE id = $1")
+				.bind(run_id)
+				.fetch_one(&mut *tx)
+				.await
+				.unwrap();
+		assert!(
+			!recovery_json.contains("queue_hold_fenced"),
+			"phase 1 must omit queue_hold_fenced from persisted recovery JSON for {run_id}: {recovery_json}"
+		);
+	}
+	tx.commit().await.unwrap();
+
+	// Enable phase 2: evaluation now enters Judgment Hold and durably fences runs.
+	s.runtime.store.set_image_hold_recovery(true);
+	for _ in 0..3 {
+		testing::work_queue_evaluation_pass(&s.runtime, Utc::now())
+			.await
+			.unwrap();
+	}
+	let card = s.card().await;
+	let item = item_record(&card, PAGES_QUEUE, "book");
+	assert_eq!(item["status"], "pending", "{item}");
+	assert_eq!(item["wait_reason"], "Judgment Hold", "{item}");
+	assert!(run(&s, reader_run.id).await.recovery.queue_hold_fenced);
+	assert!(run(&s, reviewer_run.id).await.recovery.queue_hold_fenced);
+
 	register_page_model_version(&s, "2.0.0").await;
 	let mut repaired = team.clone();
 	repaired["participants"][2]["model"] = json!("page-model@2.0.0");
@@ -6538,6 +6588,8 @@ async fn image_hold_recovery_phase_one_flag_refuses_held_migration_until_enabled
 		.await
 		.unwrap();
 
+	// Rolling the writer gate back to false refuses held-item recovery migration cleanly.
+	s.runtime.store.set_image_hold_recovery(false);
 	let refused = authority
 		.team_call(
 			&s.runtime,
@@ -6557,7 +6609,7 @@ async fn image_hold_recovery_phase_one_flag_refuses_held_migration_until_enabled
 	assert_eq!(item["wait_reason"], "Judgment Hold", "{item}");
 	assert_eq!(item_seat_runs(&s, "book", "reviewer").await.len(), 1);
 
-	// Enabling phase 2 allows the exact same recovery migration to proceed cleanly.
+	// Re-enabling phase 2 allows the exact same recovery migration to proceed cleanly.
 	s.runtime.store.set_image_hold_recovery(true);
 	let resumed = authority
 		.team_call(

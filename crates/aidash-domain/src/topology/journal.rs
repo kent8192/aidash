@@ -1256,13 +1256,46 @@ pub fn decide_with(
 			.get_or_insert_with(|| super::team::ask_request_id(event.trace_id, &event.dedup_key));
 	}
 	let admitted = conductor_requests::admit(&mut event.change, policy).and_then(|()| {
-		if let Change::ItemMigrated { queue, item, .. } = &event.change
-			&& state.is_image_hold_recovery(queue, item)
-			&& !policy.image_hold_recovery
-		{
-			return Err(Refusal::Invalid(
-				"Image-hold recovery migration is not active for this Deployment yet".into(),
-			));
+		if !policy.image_hold_recovery {
+			let is_image_hold_write = match &event.change {
+				Change::ItemsAdvanced(progress) => {
+					progress.queues.iter().any(|(q_name, q_prog)| {
+						q_prog.executions.iter().any(|(item_id, exec_prog)| {
+							let existing = state
+								.queues
+								.get(q_name)
+								.and_then(|q| q.executions.get(item_id))
+								.map_or(0, |exec| {
+									exec.history
+										.iter()
+										.filter(|ev| ev.operation == "page_image_mismatch")
+										.count()
+								});
+							let incoming = exec_prog
+								.history
+								.iter()
+								.filter(|ev| ev.operation == "page_image_mismatch")
+								.count();
+							incoming > existing
+						})
+					})
+				}
+				Change::JudgmentHold {
+					queue,
+					item,
+					task,
+					held: true,
+				} => state.is_image_hold_entry(queue, item, *task),
+				Change::ItemMigrated { queue, item, .. } => {
+					state.is_image_hold_recovery(queue, item)
+				}
+				_ => false,
+			};
+			if is_image_hold_write {
+				return Err(Refusal::Invalid(
+					"Image-hold recovery is not active for this Deployment yet".into(),
+				));
+			}
 		}
 		Ok(())
 	});

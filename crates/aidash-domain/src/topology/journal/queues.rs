@@ -1109,6 +1109,21 @@ impl State {
 		Ok((vec![], vec![]))
 	}
 
+	pub(super) fn is_image_hold_entry(&self, queue_name: &str, item: &str, task: Uuid) -> bool {
+		self.queues.get(queue_name).is_some_and(|q| {
+			q.executions.get(item).is_some_and(|exec| {
+				exec.history.last().is_some_and(|event| {
+					event.operation == "page_image_mismatch"
+						&& event
+							.request_id
+							.as_deref()
+							.and_then(|id| Uuid::parse_str(id).ok())
+							== Some(task)
+				})
+			})
+		})
+	}
+
 	pub(super) fn is_image_hold_recovery(&self, queue_name: &str, item: &str) -> bool {
 		self.queues.get(queue_name).is_some_and(|q| {
 			q.state
