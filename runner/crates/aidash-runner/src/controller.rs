@@ -19,6 +19,11 @@ pub(crate) enum IsolatedDiskWait {
 	BeginWork { reason: String },
 	Settling { reason: String },
 }
+#[derive(Clone, Debug)]
+pub(crate) struct ScopedDiskWait {
+	pub(crate) submission_id: Option<String>,
+	pub(crate) wait: IsolatedDiskWait,
+}
 #[derive(Clone)]
 pub struct Controller {
 	pub(crate) kube: Arc<dyn KubeTransport>,
@@ -34,7 +39,7 @@ pub struct Controller {
 	pub(crate) execution_lock: Lock,
 	pub(crate) allocation_lock: Lock,
 	pub(crate) isolated_lock: Lock,
-	pub(crate) isolated_disk_wait: Arc<std::sync::Mutex<HashMap<Uuid, IsolatedDiskWait>>>,
+	pub(crate) isolated_disk_wait: Arc<std::sync::Mutex<HashMap<Uuid, ScopedDiskWait>>>,
 	pub(crate) resolved_image_source: Arc<OnceLock<String>>,
 	pub(crate) storage_samples:
 		Arc<std::sync::Mutex<HashMap<(Uuid, u64), task_pods::StorageSample>>>,

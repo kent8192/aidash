@@ -749,19 +749,6 @@ impl Controller {
 			.map_or(1, |v| v.len());
 		(active.max(live), last)
 	}
-	/// The record of a job this Runner runs. A cancelled one-shot job may have been
-	/// acknowledged meanwhile, and what its worker still wrote goes with it.
-	/// Runs under `isolated_lock`.
-	fn unreleased(&self, operation: Uuid, path: &Path) -> Reply<V> {
-		let record = recorded(path, "the isolated operation was released");
-		if record
-			.as_ref()
-			.is_err_and(|e| *e.code() == ExecutionPodErrorCode::OperationNotFound)
-		{
-			self.drop_isolated_files(operation);
-		}
-		record
-	}
 	/// Stage a chunk. The last one runs the work and answers its receipt.
 	async fn submit_isolated(&self, submission: Submission) -> Reply<IsolatedReceipt> {
 		let Submission {
@@ -886,7 +873,7 @@ impl Controller {
 
 			let mut needs_verify = false;
 			if chunk.is_some()
-				&& let Some(wait) = self.isolated_disk_wait.lock().unwrap().get(&op).cloned()
+				&& let Some(wait) = self.disk_wait_for(op, &record)
 			{
 				let reason = match wait {
 					crate::controller::IsolatedDiskWait::BeginWork { reason }
@@ -920,7 +907,7 @@ impl Controller {
 				}
 			}
 			if !needs_verify {
-				let wait = self.isolated_disk_wait.lock().unwrap().get(&op).cloned();
+				let wait = self.disk_wait_for(op, &record);
 				return receipt_with_disk_wait(&record, wait.as_ref());
 			}
 			record["submission_id"].as_str().map(str::to_owned)
@@ -947,8 +934,9 @@ impl Controller {
 		};
 		let refused = match self.begin_work(op, &active, &verified).await {
 			Err(full) if *full.code() == ExecutionPodErrorCode::RunnerDiskFull => {
-				self.isolated_disk_wait.lock().unwrap().insert(
+				self.set_disk_wait(
 					op,
+					active.submission_id.as_deref(),
 					crate::controller::IsolatedDiskWait::BeginWork {
 						reason: full.message().to_owned(),
 					},
@@ -962,24 +950,20 @@ impl Controller {
 							Err(still_full)
 								if *still_full.code() == ExecutionPodErrorCode::RunnerDiskFull =>
 							{
-								controller.isolated_disk_wait.lock().unwrap().insert(
+								controller.set_disk_wait(
 									op,
+									bg_active.submission_id.as_deref(),
 									crate::controller::IsolatedDiskWait::BeginWork {
 										reason: still_full.message().to_owned(),
 									},
 								);
 							}
 							Ok(Some(_)) | Err(_) => {
-								if !matches!(
-									controller.active_record_state(&bg_active).await,
-									ActiveRecordState::Superseded
-								) {
-									controller.isolated_disk_wait.lock().unwrap().remove(&op);
-								}
+								controller.clear_disk_wait(op, bg_active.submission_id.as_deref());
 								return;
 							}
 							Ok(None) => {
-								controller.isolated_disk_wait.lock().unwrap().remove(&op);
+								controller.clear_disk_wait(op, bg_active.submission_id.as_deref());
 								break;
 							}
 						}
@@ -1001,8 +985,9 @@ impl Controller {
 			.await
 		{
 			IsolatedRun::DiskFull(full) => {
-				self.isolated_disk_wait.lock().unwrap().insert(
+				self.set_disk_wait(
 					op,
+					active.submission_id.as_deref(),
 					crate::controller::IsolatedDiskWait::BeginWork {
 						reason: full.message().to_owned(),
 					},
@@ -1020,10 +1005,11 @@ impl Controller {
 			IsolatedRun::Superseded => match self.active_record_state(&active).await {
 				ActiveRecordState::NeedsCancelSettlement => None,
 				ActiveRecordState::Superseded => {
+					self.clear_disk_wait(op, active.submission_id.as_deref());
 					return Err(conflict("the isolated operation was superseded"));
 				}
 				ActiveRecordState::Inactive | ActiveRecordState::Active => {
-					self.isolated_disk_wait.lock().unwrap().remove(&op);
+					self.clear_disk_wait(op, active.submission_id.as_deref());
 					let _guard = self.isolated_lock.lock().await;
 					let record = recorded(&record_path, ABSENT_JOB)?;
 					return receipt(&record);
@@ -1031,23 +1017,21 @@ impl Controller {
 			},
 			IsolatedRun::Completed(outcome) => outcome,
 		};
-		match self
-			.settle_work(op, sid, &record_path, outcome.as_ref())
-			.await
-		{
+		match self.settle_work(op, sid, &active, outcome.as_ref()).await {
 			Err(full) if *full.code() == ExecutionPodErrorCode::RunnerDiskFull => {
-				self.isolated_disk_wait.lock().unwrap().insert(
+				self.set_disk_wait(
 					op,
+					active.submission_id.as_deref(),
 					crate::controller::IsolatedDiskWait::Settling {
 						reason: full.message().to_owned(),
 					},
 				);
 				let controller = self.clone();
-				let settle_path = record_path.clone();
+				let bg_active = active.clone();
 				tokio::spawn(async move {
 					sleep(SPACE_RETRY).await;
 					controller
-						.settle_in_background(op, sid, &settle_path, outcome.as_ref())
+						.settle_in_background(op, sid, &bg_active, outcome.as_ref())
 						.await;
 				});
 				Err(full)
@@ -1055,14 +1039,61 @@ impl Controller {
 			settled => settled,
 		}
 	}
+	fn set_disk_wait(
+		&self,
+		op: Uuid,
+		submission_id: Option<&str>,
+		wait: crate::controller::IsolatedDiskWait,
+	) {
+		let mut map = self.isolated_disk_wait.lock().unwrap();
+		if let Some(existing) = map.get(&op)
+			&& existing.submission_id.as_deref() != submission_id
+		{
+			return;
+		}
+		map.insert(
+			op,
+			crate::controller::ScopedDiskWait {
+				submission_id: submission_id.map(str::to_owned),
+				wait,
+			},
+		);
+	}
+	fn clear_disk_wait(&self, op: Uuid, submission_id: Option<&str>) {
+		let mut map = self.isolated_disk_wait.lock().unwrap();
+		if map
+			.get(&op)
+			.is_some_and(|entry| entry.submission_id.as_deref() == submission_id)
+		{
+			map.remove(&op);
+		}
+	}
+	fn disk_wait_for(&self, op: Uuid, record: &V) -> Option<crate::controller::IsolatedDiskWait> {
+		let map = self.isolated_disk_wait.lock().unwrap();
+		let entry = map.get(&op)?;
+		if entry.submission_id.as_deref() == record["submission_id"].as_str() {
+			Some(entry.wait.clone())
+		} else {
+			None
+		}
+	}
+	fn matches_active(record: &V, active: &ActiveIsolatedRecord) -> bool {
+		record["digest"].as_str() == Some(active.digest.as_str())
+			&& record["submission_id"].as_str() == active.submission_id.as_deref()
+	}
+	fn read_active_for_settlement(&self, active: &ActiveIsolatedRecord) -> Reply<V> {
+		let record = recorded(&active.path, ABSENT_JOB)?;
+		if !Self::matches_active(&record, active) {
+			return Err(conflict("the isolated operation was superseded"));
+		}
+		Ok(record)
+	}
 	async fn active_record_state(&self, active: &ActiveIsolatedRecord) -> ActiveRecordState {
 		let _guard = self.isolated_lock.lock().await;
 		let Ok(record) = read(&active.path) else {
 			return ActiveRecordState::Inactive;
 		};
-		if record["digest"].as_str() != Some(active.digest.as_str())
-			|| record["submission_id"].as_str() != active.submission_id.as_deref()
-		{
+		if !Self::matches_active(&record, active) {
 			return ActiveRecordState::Superseded;
 		}
 		if record["acknowledged"] == true {
@@ -1090,14 +1121,15 @@ impl Controller {
 		&self,
 		op: Uuid,
 		sid: Option<Uuid>,
-		record_path: &Path,
+		active: &ActiveIsolatedRecord,
 		outcome: Option<&V>,
 	) {
 		loop {
-			match self.settle_work(op, sid, record_path, outcome).await {
+			match self.settle_work(op, sid, active, outcome).await {
 				Err(still_full) if *still_full.code() == ExecutionPodErrorCode::RunnerDiskFull => {
-					self.isolated_disk_wait.lock().unwrap().insert(
+					self.set_disk_wait(
 						op,
+						active.submission_id.as_deref(),
 						crate::controller::IsolatedDiskWait::Settling {
 							reason: still_full.message().to_owned(),
 						},
@@ -1105,7 +1137,7 @@ impl Controller {
 					sleep(SPACE_RETRY).await;
 				}
 				_ => {
-					self.isolated_disk_wait.lock().unwrap().remove(&op);
+					self.clear_disk_wait(op, active.submission_id.as_deref());
 					break;
 				}
 			}
@@ -1121,15 +1153,12 @@ impl Controller {
 	) {
 		let outcome = loop {
 			match self.active_record_state(&active).await {
-				ActiveRecordState::Inactive => {
-					self.isolated_disk_wait.lock().unwrap().remove(&op);
-					return;
-				}
-				ActiveRecordState::Superseded => {
+				ActiveRecordState::Inactive | ActiveRecordState::Superseded => {
+					self.clear_disk_wait(op, active.submission_id.as_deref());
 					return;
 				}
 				ActiveRecordState::NeedsCancelSettlement => {
-					self.isolated_disk_wait.lock().unwrap().remove(&op);
+					self.clear_disk_wait(op, active.submission_id.as_deref());
 					break None;
 				}
 				ActiveRecordState::Active => {}
@@ -1143,8 +1172,9 @@ impl Controller {
 						self.active_record_state(&active).await,
 						ActiveRecordState::Active | ActiveRecordState::NeedsCancelSettlement
 					) {
-						self.isolated_disk_wait.lock().unwrap().insert(
+						self.set_disk_wait(
 							op,
+							active.submission_id.as_deref(),
 							crate::controller::IsolatedDiskWait::BeginWork {
 								reason: still_full.message().to_owned(),
 							},
@@ -1154,22 +1184,23 @@ impl Controller {
 				}
 				IsolatedRun::Superseded => match self.active_record_state(&active).await {
 					ActiveRecordState::NeedsCancelSettlement => {
-						self.isolated_disk_wait.lock().unwrap().remove(&op);
+						self.clear_disk_wait(op, active.submission_id.as_deref());
 						break None;
 					}
-					ActiveRecordState::Superseded => return,
-					ActiveRecordState::Inactive | ActiveRecordState::Active => {
-						self.isolated_disk_wait.lock().unwrap().remove(&op);
+					ActiveRecordState::Inactive
+					| ActiveRecordState::Superseded
+					| ActiveRecordState::Active => {
+						self.clear_disk_wait(op, active.submission_id.as_deref());
 						return;
 					}
 				},
 				IsolatedRun::Completed(outcome) => {
-					self.isolated_disk_wait.lock().unwrap().remove(&op);
+					self.clear_disk_wait(op, active.submission_id.as_deref());
 					break outcome;
 				}
 			}
 		};
-		self.settle_in_background(op, sid, &active.path, outcome.as_ref())
+		self.settle_in_background(op, sid, &active, outcome.as_ref())
 			.await;
 	}
 	async fn run_isolated_ephemeral(
@@ -1262,12 +1293,13 @@ impl Controller {
 		&self,
 		op: Uuid,
 		sid: Option<Uuid>,
-		record_path: &Path,
+		active: &ActiveIsolatedRecord,
 		outcome: Option<&V>,
 	) -> Reply<IsolatedReceipt> {
+		let record_path = &active.path;
 		let cancelled_in_flight = {
 			let _guard = self.isolated_lock.lock().await;
-			self.unreleased(op, record_path)?["cancel"] == true
+			self.read_active_for_settlement(active)?["cancel"] == true
 		};
 		let cancel_retired = if cancelled_in_flight {
 			self.retire_isolated(op).await.is_ok()
@@ -1277,7 +1309,7 @@ impl Controller {
 		#[cfg(test)]
 		tests::pause(Pause::Settle, op).await;
 		let _guard = self.isolated_lock.lock().await;
-		let mut current = self.unreleased(op, record_path)?;
+		let mut current = self.read_active_for_settlement(active)?;
 		// Fence publication: if cancel won while the worker was executing,
 		// discard outputs and never publish a late successful artifact.
 		// Preserve an already confirmed terminal cancellation unchanged, and
@@ -1527,12 +1559,7 @@ impl IsolatedControl for Controller {
 	async fn document(&self, operation: Uuid) -> Reply<IsolatedReceipt> {
 		let _guard = self.isolated_lock.lock().await;
 		let record = recorded(&self.document_path(operation)?, ABSENT_JOB)?;
-		let wait = self
-			.isolated_disk_wait
-			.lock()
-			.unwrap()
-			.get(&operation)
-			.cloned();
+		let wait = self.disk_wait_for(operation, &record);
 		receipt_with_disk_wait(&record, wait.as_ref())
 	}
 
@@ -1604,10 +1631,11 @@ impl IsolatedControl for Controller {
 		self.retire_isolated(op).await?;
 		let _guard = self.isolated_lock.lock().await;
 		let mut record = read(&path).map_err(|_| unavailable())?;
+		let submission_id = record["submission_id"].as_str().map(str::to_owned);
 		self.drop_isolated_files(op);
 		settle(&mut record, "cancelled", V::Null);
 		persist(&path, &record)?;
-		self.isolated_disk_wait.lock().unwrap().remove(&op);
+		self.clear_disk_wait(op, submission_id.as_deref());
 		receipt(&record)
 	}
 
@@ -1623,6 +1651,7 @@ impl IsolatedControl for Controller {
 		{
 			return Err(mismatch());
 		}
+		let submission_id = record["submission_id"].as_str().map(str::to_owned);
 		self.drop_isolated_files(op);
 		if record["release_on_ack"] == true {
 			let _ = fs::remove_file(&path);
@@ -1630,7 +1659,7 @@ impl IsolatedControl for Controller {
 			acknowledge(&mut record);
 			persist(&path, &record)?;
 		}
-		self.isolated_disk_wait.lock().unwrap().remove(&op);
+		self.clear_disk_wait(op, submission_id.as_deref());
 		Ok(IsolatedAcknowledged { acknowledged: true })
 	}
 

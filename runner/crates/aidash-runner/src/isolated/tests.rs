@@ -824,6 +824,117 @@ async fn create_intent_disk_full_cancelled_and_released_never_creates_pod() {
 }
 
 #[tokio::test]
+async fn stale_settlement_after_cancel_ack_and_replacement_does_not_overwrite_replacement() {
+	let root = tempfile::tempdir().unwrap();
+	let kube = RaceKube::default();
+	let controller = admitted(&kube, root.path()).await;
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
+	let server = tokio::spawn(
+		axum::serve(
+			listener,
+			crate::routes(controller.clone()).layer(axum::Extension(crate::listener::Access::Full)),
+		)
+		.into_future(),
+	);
+
+	let op = Uuid::new_v4();
+	let old_payload = b"old-submission-payload";
+	let mut old_job = extraction(op, old_payload, old_payload.len());
+	old_job.release_on_ack = true;
+	let old_body = serde_json::to_value(&old_job).unwrap();
+
+	// 1. Run job 1 through execution and hold its settlement at Pause::Settle.
+	let mut old_settle = Held::new(Pause::Settle, op);
+	let mut old_worker = tokio::spawn(async move {
+		http_exchange(addr, "POST", "/v2/document-jobs", Some(&old_body)).await
+	});
+	old_settle.reached(&mut old_worker).await;
+	assert_eq!(kube.executions.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+	// 2. While job 1 is paused at settlement, cancel + ACK (release_on_ack=true) removes its record.
+	let cancel_path = format!("/v2/document-jobs/{op}/cancel");
+	let ack_path = format!("/v2/document-jobs/{op}/ack");
+	let (cs, cancelled) = http_exchange(addr, "POST", &cancel_path, Some(&json!({}))).await;
+	assert_eq!(cs, 200, "{cancelled}");
+	assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
+	assert_eq!(cancelled["termination_confirmed"], true, "{cancelled}");
+	let (as_, acked) = http_exchange(
+		addr,
+		"POST",
+		&ack_path,
+		Some(&json!({"result_digest": cancelled["result_digest"]})),
+	)
+	.await;
+	assert_eq!(as_, 200, "{acked}");
+	assert!(
+		!root
+			.path()
+			.join("isolated")
+			.join(format!("document-{op}.json"))
+			.exists()
+	);
+
+	// 3. Submit replacement job 2 reusing the same operation ID, held at Pause::Verify
+	// before its own execution begins.
+	let new_payload = b"replacement-submission-payload-bytes";
+	let mut new_job = extraction(op, new_payload, new_payload.len());
+	new_job.release_on_ack = true;
+	let new_body = serde_json::to_value(&new_job).unwrap();
+	let mut new_verify = Held::new(Pause::Verify, op);
+	let mut new_worker = tokio::spawn(async move {
+		http_exchange(addr, "POST", "/v2/document-jobs", Some(&new_body)).await
+	});
+	new_verify.reached(&mut new_worker).await;
+
+	// 4. Release old job 1's settlement: it MUST detect the superseded submission_id/digest,
+	// refuse with 409 conflict, leave job 2 pending with intact staged input and zero old outputs.
+	drop(old_settle);
+	let (old_status, old_reply) = timeout(Duration::from_secs(5), old_worker)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(old_status, 409, "{old_reply}");
+
+	let job_path = format!("/v2/document-jobs/{op}");
+	let (gs, during) = http_exchange(addr, "GET", &job_path, None).await;
+	assert_eq!(gs, 200, "{during}");
+	assert_eq!(during["status"], "running", "{during}");
+	assert_eq!(during["termination_confirmed"], false, "{during}");
+	assert!(during.get("result_digest").is_none(), "{during}");
+	assert_eq!(
+		fs::read(controller.isolated_input_path(op)).unwrap(),
+		new_payload,
+		"stale settlement must not delete or corrupt replacement input"
+	);
+	assert!(
+		!controller.isolated_output_dir(op).exists()
+			|| fs::read_dir(controller.isolated_output_dir(op))
+				.unwrap()
+				.next()
+				.is_none(),
+		"stale settlement must not copy old outputs into replacement"
+	);
+
+	// 5. Release replacement job 2: it executes independently and produces its own receipt.
+	drop(new_verify);
+	let (ns, new_settled) = timeout(Duration::from_secs(5), new_worker)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(ns, 200, "{new_settled}");
+	assert_eq!(new_settled["status"], "completed", "{new_settled}");
+	assert_eq!(new_settled["termination_confirmed"], true, "{new_settled}");
+	assert_ne!(
+		new_settled["result_digest"], cancelled["result_digest"],
+		"replacement must settle with its own independent receipt"
+	);
+	assert_eq!(kube.executions.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+	server.abort();
+}
+
+#[tokio::test]
 async fn a_worker_that_ends_before_its_hook_fails_at_once() {
 	let op = Uuid::new_v4();
 	let mut held = Held::new(Pause::Settle, op);
