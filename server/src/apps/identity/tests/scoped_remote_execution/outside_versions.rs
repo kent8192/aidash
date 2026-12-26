@@ -109,14 +109,13 @@ async fn receiver_notes_reach_the_home_completion_and_both_settlements(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn revoking_before_a_receiver_note_keeps_it_out_of_the_run(
-	#[future(awt)] scoped_pair: Pair,
-) {
+async fn revoking_before_a_receiver_note_keeps_it_out_of_the_run(#[future(awt)] scoped_pair: Pair) {
 	let p = scoped_pair;
-	p.model.material_calls.lock().await.push_back((
-		"deliverable_note".into(),
-		json!(version("revision-1")),
-	));
+	p.model
+		.material_calls
+		.lock()
+		.await
+		.push_back(("deliverable_note".into(), json!(version("revision-1"))));
 	step_to_model_request(&p, 1).await;
 	assert_eq!(p.run().await.phase(), RunPhase::ToolCall);
 	let (status, body) = request(

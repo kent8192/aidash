@@ -461,7 +461,9 @@ impl ToolOperations for Operations {
 		let (store, run) = (&self.0.store, &self.0.run);
 		if !self.0.home.local() {
 			let receiver = self.0.home.receiver.as_ref().ok_or(
-				aidash_application::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted),
+				aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				),
 			)?;
 			return receiver
 				.note_receiver_version(store, run, key, input)
