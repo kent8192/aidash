@@ -330,16 +330,17 @@ pub(crate) async fn poll_with(
 
 async fn candidates(store: &Store) -> Result<(Vec<TaskPod>, Vec<TaskLayer>)> {
 	let mut tx = store.control_pool.begin(&scope()).await?;
-	let pods = TaskPod::objects()
+	let mut pods = TaskPod::objects()
 		.filter(TaskPod::field_id().is_not_null())
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?;
-	let layers = TaskLayer::objects()
+	let mut layers = TaskLayer::objects()
 		.filter(TaskLayer::field_has_volume().eq(true))
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?;
+	heartbeat::overlay(&mut *tx, &mut pods, &mut layers).await?;
 	tx.commit().await?;
 	Ok((pods, layers))
 }
@@ -676,6 +677,35 @@ async fn apply_to(
 	}
 }
 
+#[cfg(test)]
+type VolumeGoneBarrier = (
+	tokio::sync::oneshot::Sender<()>,
+	tokio::sync::oneshot::Receiver<()>,
+);
+
+#[cfg(test)]
+static VOLUME_GONE_BARRIER: std::sync::LazyLock<
+	std::sync::Mutex<HashMap<Uuid, VolumeGoneBarrier>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Hold the next `VolumeGone` ingest for `layer` right after `lifecycle::load`
+/// (first unlocked heartbeat overlay) and before the heartbeat lock/cutoff check.
+#[cfg(test)]
+pub(super) fn hold_volume_gone_after_load(
+	layer: Uuid,
+) -> (
+	tokio::sync::oneshot::Receiver<()>,
+	tokio::sync::oneshot::Sender<()>,
+) {
+	let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+	let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+	VOLUME_GONE_BARRIER
+		.lock()
+		.unwrap()
+		.insert(layer, (entered_tx, release_rx));
+	(entered_rx, release_tx)
+}
+
 /// Apply `report` to the slot of `layer`, or to the Warm Pod `pod`, in `tx`.
 pub(super) async fn ingest(
 	tx: &mut crate::database::native::Transaction,
@@ -685,7 +715,10 @@ pub(super) async fn ingest(
 ) -> Result<()> {
 	let observation = &report.observation;
 	// The lease counts from when the Runner saw the Pod.
-	let now = observation.observed_at.min(Utc::now());
+	let now = lifecycle::clock(observation.observed_at.min(Utc::now()));
+	if heartbeat::renew(tx, layer, pod, report, now).await? {
+		return Ok(());
+	}
 	match layer {
 		Some(layer) => {
 			let Some(mut rows) = lifecycle::load(tx, layer).await? else {
@@ -697,24 +730,45 @@ pub(super) async fn ingest(
 				);
 				return Ok(());
 			};
-			// Recheck the inventory cutoff under the same lock as the UID
-			// and generation checks in next(). A placement or a newer report
-			// may have committed since we collected the candidates.
-			if matches!(observation.kind, ObservationKind::VolumeGone { .. })
-				&& (rows.layer.last_active_at >= observation.observed_at
+			#[cfg(test)]
+			if matches!(observation.kind, ObservationKind::VolumeGone { .. }) {
+				let barrier = VOLUME_GONE_BARRIER.lock().unwrap().remove(&layer);
+				if let Some((entered, release)) = barrier {
+					let _ = entered.send(());
+					let _ = release.await;
+				}
+			}
+			// Lock and re-read the heartbeat before evaluating a negative
+			// inventory decision so a concurrent pure renewal cannot commit
+			// a newer PodStarted observation after the initial unlocked overlay.
+			if matches!(observation.kind, ObservationKind::VolumeGone { .. }) {
+				if let Some(pod_row) = rows.pod.as_mut() {
+					heartbeat::lock_for_decision(&mut **tx, pod_row, Some(&mut rows.layer)).await?;
+				}
+				let stale_generation = observation
+					.task_generation
+					.is_some_and(|g| g.get() != rows.layer.task_generation as u64)
+					|| observation.pod_generation.is_some_and(|g| {
+						rows.pod
+							.as_ref()
+							.is_some_and(|p| g.get() != p.generation as u64)
+					});
+				if stale_generation
+					|| rows.layer.last_active_at >= observation.observed_at
 					|| rows
 						.pod
 						.as_ref()
 						.and_then(|p| p.lease_expires_at)
-						.is_some_and(|end| end - LEASE_DURATION >= observation.observed_at))
-			{
-				lifecycle::count_ignored(
-					Ignored::Stale,
-					&Event::Observed(observation.clone()),
-					Some(layer),
-					pod,
-				);
-				return Ok(());
+						.is_some_and(|end| end - LEASE_DURATION >= observation.observed_at)
+				{
+					lifecycle::count_ignored(
+						Ignored::Stale,
+						&Event::Observed(observation.clone()),
+						Some(layer),
+						pod,
+					);
+					return Ok(());
+				}
 			}
 			let current = rows.pod.as_ref().is_some_and(|p| {
 				Some(p.id) == observation.pod_id
