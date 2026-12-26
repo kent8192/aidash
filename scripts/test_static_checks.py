@@ -4297,6 +4297,15 @@ class SettlementSourceTests(unittest.TestCase):
 class RegistryPolicyTests(unittest.TestCase):
     TOOLS = '"thread_observe",\n  "skill_list",\n  "skill_load",\n  "skill_read",\n'
     FILES = {
+        "docs/features/parallel-read-batches.md": """\
+Set `AIDASH_TOOL_PARALLELISM=4` in the worker environment.
+```json
+{"model": {"id": "model", "version": "1.0.0"}, "instructions": "Read."}
+```
+```json
+{"schema_version": 1, "source": {"adapter": "private_references"}}
+```
+""",
         "crates/aidash-domain/src/projection.rs": """\
 #[derive(Debug, Clone)]
 pub enum QueryPolicy {
@@ -4353,6 +4362,15 @@ const first = query === "accepted-inputs-first@1";
 
     def test_passes_when_every_choice_is_left_to_registration(self):
         self.assertEqual(self.check(), [])
+
+    def test_agent_examples_cannot_set_retired_fields(self):
+        path = "docs/features/parallel-read-batches.md"
+        for field in ("tool_parallelism", "schema_version", "max_steps"):
+            with self.subTest(field=field):
+                errors = self.check(path, '"instructions":', f'"{field}": 1, "instructions":')
+                self.assertEqual(len(errors), 1)
+                self.assertIn(path, errors[0])
+                self.assertIn(field, errors[0])
 
     def test_refuses_each_hardcoded_policy(self):
         rust, fields = "crates/aidash-domain/src/projection.rs", "web/src/fields.tsx"

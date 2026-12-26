@@ -106,31 +106,34 @@ Every digest, revision, provider, dependency kind and lifecycle member is checke
 
 ## Binding-only registration and execution
 
-An Agent submits `schema_version: 1`, its exact `model` reference, `instructions`,
-`bindings`, `remove_default` and an optional `exposure` policy. Each Binding has a
-typed kind (`tool`, `bundle`, `skill`, `memory` or `source`), a Node-qualified
-exact target, narrowing-only restrictions and, under a deferred policy only, an
-optional `exposure`. Tool aliases are stable declaration names; collisions fail
-after bundle expansion. The required `workspace_read` and `human_request` cannot
-be removed. Under the legacy policy, bound Skills and Skill Sources require all
+An Agent configuration can include an exact `model` reference, `instructions`,
+`bindings`, `remove_default` and an `exposure` policy. The Registry rejects
+`schema_version`, `max_steps` and `tool_parallelism` in Agent configurations.
+The process controls [parallel read batches](../features/parallel-read-batches.md).
+
+Each Binding has a typed kind, a Node-qualified exact target and optional
+restrictions that can only narrow access. Only deferred exposure allows a
+Binding to specify `exposure`. Tool aliases must be unique after bundle
+expansion. Agents retain `thread_read`, `human_request` and `task_outcome`.
+With immediate exposure, bound Skills and Skill Sources require all
 three Skill support tools; Skill Sources retain the canonical `skill_list`,
 `skill_load` and `skill_read` aliases at admission and snapshot recovery. Under
 `deferred@1`, bound Skills require `skill_asset_read`, and Skill Sources require
 `capability_search`, `capability_describe`, `capability_load`,
 `capability_unload` and `skill_asset_read`, all with their canonical aliases.
-Cluster coordinators require all three coordination tools.
+
+This example binds a Source already registered as `research-notes`.
 
 ```json
 {
-  "schema_version": 1,
   "model": { "id": "model", "version": "1.0.0" },
   "instructions": "Work within the authorized thread.",
   "bindings": [
     {
-      "kind": "memory",
+      "kind": "source",
       "target": {
         "registry_deployment": "aidash://example",
-        "id": "conversation-memory",
+        "id": "research-notes",
         "version": "1.0.0"
       },
       "narrow": {}

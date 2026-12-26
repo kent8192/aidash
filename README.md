@@ -387,7 +387,7 @@ than the whole byte cap fails at once.
 
 Every Agent retains `workspace_read` and `human_request`. The other Built-in tools are included by default and can be removed through `remove_default`. Cluster coordinators must retain `task_create`, `task_delegate` and `agent_discover`. The model's final text completes its task and publishes a final artifact. A coordinator must wait for its subtasks and synthesize their artifacts. Unresolved children require an explicit, audited abandonment before the parent can finish.
 
-Independent reads in one model response can run concurrently when both the Agent's `tool_parallelism` and the process's `AIDASH_TOOL_PARALLELISM` exceed one. See [parallel read batches](docs/features/parallel-read-batches.md).
+To run eligible independent reads from one model response concurrently, set `AIDASH_TOOL_PARALLELISM` to 2–4 on each server or worker process that executes Runs. The default is 1. Existing Agents need no changes. See [parallel read batches](docs/features/parallel-read-batches.md).
 
 A Task can have a Goal that a separate model judges against the working Agent’s transcript. Its final answer and Deliverable appear in a Completion Message. See [Task Goals and Completion Messages](docs/features/goals.md).
 
@@ -416,7 +416,6 @@ Bind its exact registered identity in the Agent configuration:
 
 ```json
 {
-  "schema_version": 1,
   "model": { "id": "model", "version": "1.0.0" },
   "instructions": "Research and publish findings.",
   "bindings": [
@@ -435,7 +434,7 @@ Bind its exact registered identity in the Agent configuration:
 }
 ```
 
-The alias stays stable across versions. Run admission saves the complete dependency closure; subsequent steps use that snapshot while rechecking current resource authority. Memory and reference context require explicit Memory or Source bindings. Sandboxed tools, including shell and Python, are built-ins that each Tenant approves before use, and the Deployment offers them only when it runs their provider. See the [Registry capability contract](docs/operations/registry-capabilities.md) for approval, lifecycle operations and the drained upgrade procedure.
+The alias stays stable across versions. Run admission saves the complete dependency closure. Subsequent steps use that snapshot while rechecking current resource authority. Agents use Built-in Memory directly and can bind Sources for reference context. Sandboxed tools, including shell and Python, are built-ins that each Tenant approves before use, and the Deployment offers them only when it runs their provider. See the [Registry capability contract](docs/operations/registry-capabilities.md) for approval, lifecycle operations and the drained upgrade procedure.
 
 MCP and Agent integrations use `integration.mcp@1` and `integration.agent@1` with their configuration under `transport`. An Agent integration creates and delegates a child of the invoking task. HTTP tools propagate `Idempotency-Key`, but HTTP/MCP behavior remains `Unsafe` without a verified provider contract: an uncertain effect pauses for reconciliation and is never automatically repeated. Transport replay labels do not weaken that rule. Native echo and native HTTP fetching are unsupported for ordinary new registrations.
 

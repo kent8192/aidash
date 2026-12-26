@@ -6195,6 +6195,21 @@ def _default_tools(root, name, declaration):
 def check_registry_policies(root):
     """New definitions take their policy versions from registration alone (ADR 0249)."""
     errors, enums, found = [], set(), set()
+    # Agent registration refuses these fields (#1022). Other examples, such
+    # as Source definitions, still use schema_version. Leave evidence alone.
+    for name in tracked(root, "README.md", ":(glob)docs/features/*.md", ":(glob)docs/operations/*.md"):
+        text = (root / name).read_text()
+        for block in re.finditer(r"(?ms)^```json[ \t]*\n(.*?)^```", text):
+            try:
+                config = json.loads(block.group(1))
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(config, dict) or not {"model", "instructions"} <= config.keys():
+                continue
+            for field in sorted({"tool_parallelism", "schema_version", "max_steps"} & config.keys()):
+                line = text.count("\n", 0, block.start(1)) + 1
+                errors.append(f"{name}:{line}: Agent configuration example uses retired field {field}")
+
     for name in tracked(root, "crates/aidash-domain/src/*.rs"):
         source = _strip_comments((root / name).read_text())
         for attributes, enum, body in RUST_ENUM.findall(source):
