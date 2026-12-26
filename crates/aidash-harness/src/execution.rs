@@ -316,9 +316,11 @@ async fn advance_step(
 		tracing::info!(
 			run_id = %run,
 			fence_conflict,
-			owner_changed = true,
+			lease_renewed = false,
+			lease_lost = true,
+			lease_loss_reason = "unknown",
 			sqlstate,
-			"worker step failed after another worker took its Run"
+			"worker step failed and lease renewal was refused"
 		);
 		return Ok(());
 	}
@@ -351,13 +353,13 @@ async fn advance_step(
 			.failed("worker_step", &subject, std::time::Instant::now())
 		{
 			Report::First => {
-				tracing::warn!(run = %metadata.id, fence_conflict, owner_changed = false, sqlstate, phase = metadata.phase().as_str(), error = ?error, "worker step requires recovery")
+				tracing::warn!(run = %metadata.id, fence_conflict, lease_renewed = true, lease_lost = false, sqlstate, phase = metadata.phase().as_str(), error = ?error, "worker step requires recovery")
 			}
 			Report::Summary { repeats, since } => {
-				tracing::warn!(run = %metadata.id, fence_conflict, owner_changed = false, sqlstate, phase = metadata.phase().as_str(), repeats, seconds = since.as_secs(), %error, "worker step still requires recovery")
+				tracing::warn!(run = %metadata.id, fence_conflict, lease_renewed = true, lease_lost = false, sqlstate, phase = metadata.phase().as_str(), repeats, seconds = since.as_secs(), %error, "worker step still requires recovery")
 			}
 			Report::Quiet => {
-				tracing::debug!(run = %metadata.id, fence_conflict, owner_changed = false, sqlstate, %error, "worker step requires recovery")
+				tracing::debug!(run = %metadata.id, fence_conflict, lease_renewed = true, lease_lost = false, sqlstate, %error, "worker step requires recovery")
 			}
 		}
 		let failure = if fence_conflict {

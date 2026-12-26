@@ -1633,12 +1633,31 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
 }
 
 #[rstest]
-#[case::sqlstate_owner_changed(true, false, Some("40P01"), false, "40P01", false, true, false)]
-#[case::sqlstate_renew_kept(true, false, Some("55P03"), true, "55P03", false, false, true)]
-#[case::fence_conflict_owner_changed(false, true, None, false, "unavailable", true, true, false)]
-#[case::fence_conflict_renew_kept(false, true, None, true, "unavailable", true, false, true)]
+#[case::sqlstate_renewal_refused_takeover(
+	true,
+	false,
+	Some("40P01"),
+	false,
+	"40P01",
+	false,
+	false,
+	false
+)]
+#[case::sqlstate_renewal_refused_closed_run_or_retired_node(
+	true,
+	false,
+	Some("40001"),
+	false,
+	"40001",
+	false,
+	false,
+	false
+)]
+#[case::sqlstate_renewal_kept(true, false, Some("55P03"), true, "55P03", false, true, true)]
+#[case::fence_conflict_renewal_refused(false, true, None, false, "unavailable", true, false, false)]
+#[case::fence_conflict_renewal_kept(false, true, None, true, "unavailable", true, true, true)]
 #[tokio::test(start_paused = true)]
-async fn worker_step_logs_sqlstate_and_distinguishes_fence_conflict_from_owner_change(
+async fn worker_step_logs_sqlstate_and_lease_renewal_outcome_without_inferring_owner_change(
 	leases: Leases,
 	#[case] outage: bool,
 	#[case] fence_conflict: bool,
@@ -1646,7 +1665,7 @@ async fn worker_step_logs_sqlstate_and_distinguishes_fence_conflict_from_owner_c
 	#[case] renew_ok: bool,
 	#[case] expected_sqlstate: &str,
 	#[case] expected_fence: bool,
-	#[case] expected_owner_changed: bool,
+	#[case] expected_renewed: bool,
 	#[case] expected_save: bool,
 ) {
 	use tracing::instrument::WithSubscriber;
@@ -1683,9 +1702,25 @@ async fn worker_step_logs_sqlstate_and_distinguishes_fence_conflict_from_owner_c
 		"missing fence_conflict={expected_fence} in logs:\n{logs}"
 	);
 	assert!(
-		logs.contains(&format!("owner_changed={expected_owner_changed}")),
-		"missing owner_changed={expected_owner_changed} in logs:\n{logs}"
+		logs.contains(&format!("lease_renewed={expected_renewed}")),
+		"missing lease_renewed={expected_renewed} in logs:\n{logs}"
 	);
+	assert!(
+		logs.contains(&format!("lease_lost={}", !expected_renewed)),
+		"missing lease_lost={} in logs:\n{logs}",
+		!expected_renewed
+	);
+	assert!(
+		!logs.contains("owner_changed") && !logs.contains("another worker"),
+		"must not infer unobserved owner change in logs:\n{logs}"
+	);
+	if !expected_renewed {
+		assert!(
+			logs.contains("lease_loss_reason=\"unknown\"")
+				|| logs.contains("lease_loss_reason=unknown"),
+			"missing lease_loss_reason=unknown in logs:\n{logs}"
+		);
+	}
 	let saved = leases.trace.lock().unwrap().contains(&"save");
 	assert_eq!(
 		saved,
