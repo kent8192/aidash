@@ -332,6 +332,39 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		.seed_system()
 		.await
 		.unwrap();
+		// Check the migrated schema, including columns missing from the ORM.
+		let privileges = sqlx::query_as::<_, (String, bool, bool, bool, bool)>(
+			"SELECT attname::text,
+			        has_column_privilege('aidash_worker', attrelid, attnum, 'SELECT'),
+			        has_column_privilege('aidash_worker', attrelid, attnum, 'UPDATE'),
+			        has_column_privilege('aidash_preview', attrelid, attnum, 'SELECT'),
+			        has_column_privilege('aidash_preview', attrelid, attnum, 'UPDATE')
+			 FROM pg_attribute
+			 WHERE attrelid = 'public.tenants'::regclass AND attnum > 0 AND NOT attisdropped",
+		)
+		.fetch_all(&owner)
+		.await
+		.unwrap();
+		for (column, read, write, preview_read, preview_write) in privileges {
+			let expected = match column.as_str() {
+				"home_cell" => (false, false),
+				"name" | "personal" | "created_at" | "created_by_kind" | "created_by_identity" => {
+					(true, false)
+				}
+				"label"
+				| "credential_max_seconds"
+				| "conductor_model"
+				| "goal_judge_model"
+				| "default_time_zone" => (true, true),
+				_ => panic!("classify tenants.{column} in gateway-grants.sql and this test"),
+			};
+			assert_eq!((read, write), expected, "worker tenants.{column}");
+			assert_eq!(
+				(preview_read, preview_write),
+				(expected.0, false),
+				"preview tenants.{column}"
+			);
+		}
 		for role in [&own_worker, &preview] {
 			let mut tx = aidash_server::database::scope::begin_fixture_deployment(role)
 				.await

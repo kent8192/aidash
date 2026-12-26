@@ -404,6 +404,26 @@ impl<'a> Routes<'a> {
 		home: &mut dyn TransactionExecutor,
 		tenant: &str,
 	) -> Result<()> {
+		// The worker has no Directory pool. Its exclusive policy lock excludes
+		// source retirement (move-node locks the same policy before fencing).
+		// Refuse a local reduction if any Node needs another Cell.
+		if !self.directory.store.cells.is_directory() {
+			let sql = Query::select()
+				.expr(Expr::cust_with_values(
+					"coalesce(bool_and(public.aidash_node_writable(?, name)), true)",
+					[Expr::value(tenant)],
+				))
+				.from(Alias::new("node_names"))
+				.and_where(Expr::col("tenant").eq(tenant))
+				.to_string(PostgresQueryBuilder);
+			if !crate::database::native::query_scalar::<bool>(&sql)
+				.scalar_one(&mut *home)
+				.await?
+			{
+				return Err(placement_changed());
+			}
+			return Ok(());
+		}
 		let directory: &mut dyn TransactionExecutor = if self.home_is_default() {
 			home
 		} else {

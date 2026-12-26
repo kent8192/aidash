@@ -97,9 +97,11 @@ impl TimeZoneSettings {
 	) -> Result<TenantTimeZone> {
 		let zone = TimeZoneName::parse(&input.time_zone)?;
 		aidash_domain::policy::identifier(&tenant)?;
-		let (Actor::Subject(identity), Some(origin)) = (actor, origin) else {
+		let Actor::Subject(identity) = actor else {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		};
+		let (actor_identity, mapping) = super::configurator::mapping(&identity, origin.as_ref())
+			.map_err(|_| Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))?;
 		if identity.tenant != tenant {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
@@ -114,8 +116,8 @@ impl TimeZoneSettings {
 			let tx = access.tx.as_mut();
 			stored::set_tenant(tx, &tenant, &zone).await?;
 			AdministrationActor::Identity {
-				identity: origin.identity_id,
-				mapping: origin.mapping_id,
+				identity: actor_identity,
+				mapping: Some(mapping),
 			}
 			.record(
 				tx,

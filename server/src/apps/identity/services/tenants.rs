@@ -297,11 +297,12 @@ impl Tenants {
 	) -> Result<TenantLabel> {
 		validate(&input)?;
 		aidash_domain::policy::identifier(&tenant)?;
-		let (Actor::Subject(identity), Some(origin)) = (actor, origin) else {
+		let Actor::Subject(identity) = actor else {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::ActorNotAllowed,
 			));
 		};
+		let (actor_identity, mapping) = super::configurator::mapping(&identity, origin.as_ref())?;
 		if identity.tenant != tenant {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::WrongScope,
@@ -322,8 +323,8 @@ impl Tenants {
 				let tx = access.tx.as_mut();
 				let label = tenants::relabel(tx, &tenant, &input.label).await?;
 				AdministrationActor::Identity {
-					identity: origin.identity_id,
-					mapping: origin.mapping_id,
+					identity: actor_identity,
+					mapping: Some(mapping),
 				}
 				.record(
 					tx,

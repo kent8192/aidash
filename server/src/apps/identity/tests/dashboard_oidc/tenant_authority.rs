@@ -3824,5 +3824,221 @@ async fn tenant_configurator_thread_pins_role_prompt_when_enabled(
 	t.finish().await;
 }
 
+/// Run the Configurator routes with a separate worker login and reload the
+/// settings through the server connection (#2285).
+#[rstest::rstest]
+#[tokio::test]
+async fn configurator_executes_tenant_settings_and_overview_under_aidash_worker(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	use aidash_server::{
+		federation::{Federation, Home},
+		registry::{Entry, Registry},
+		store::Store,
+		tool::{ToolContext, builtins},
+	};
+	use reinhardt::Injectable;
+
+	let t = Box::pin(Team::new(runtime)).await;
+	let server_f = Federation::inject(&t.d.app.context).await.unwrap();
+	let tenant_name = aidash_domain::tenancy::TenantName::new(&t.tenant).unwrap();
+	let model_entry: Entry = serde_json::from_value(json!({
+		"id":"worker-config-model","version":"1.0.0","kind":"model",
+		"name":{"en":"Worker config model"},"description":{"en":"Fixture model"},
+		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1",
+			"context_window":262144,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
+	}))
+	.unwrap();
+	server_f
+		.registry
+		.register(&tenant_name, model_entry)
+		.await
+		.unwrap();
+
+	let seeded = Box::pin(configurator_context(&t, &t.alice, &t.alice_context)).await;
+	let worker_url = common::with_login(&t.d.url, "aidash_worker");
+	let worker_pool = sqlx::PgPool::connect(&worker_url).await.unwrap();
+	assert_eq!(
+		sqlx::query_scalar::<_, String>("SELECT current_user::text")
+			.fetch_one(&worker_pool)
+			.await
+			.unwrap(),
+		"aidash_worker"
+	);
+	let mut worker_store = Store::from_pool(worker_pool, server_f.config.deployment.clone())
+		.await
+		.unwrap()
+		.with_dashboard_policy(server_f.config.dashboard_policy())
+		.with_cache_salt(server_f.store.cache_salt.clone())
+		.with_data_protection_floor(server_f.store.data_protection_floor)
+		.with_offering(server_f.store.offering);
+	worker_store.capabilities = server_f.store.capabilities.clone();
+	worker_store.keyless = server_f.store.keyless.clone();
+	worker_store.schedule_tier = server_f.config.tier_limits.clone();
+	let worker_registry =
+		Registry::new(worker_store.pool.clone(), &worker_store.deployment).unwrap();
+	let mut worker_raw = server_f.clone();
+	worker_raw.config.database_url = worker_url;
+	worker_raw.store = worker_store;
+	worker_raw.registry = worker_registry;
+	crate::personal_credentials::configure(&mut worker_raw).await;
+	let oauth = Arc::new(aidash_integrations::oauth::McpOAuth::for_test().unwrap());
+	aidash_server::bootstrap::configure_oauth_connections(
+		&mut worker_raw.store,
+		Some((oauth.clone(), oauth)),
+		&serde_json::from_value(json!({})).unwrap(),
+		aidash_server::bootstrap::ProcessRole::Worker,
+	)
+	.unwrap();
+	let worker_app = common::application(worker_raw).await;
+	let worker_f = Federation::inject(&worker_app.context).await.unwrap();
+	let context = ToolContext {
+		home: Home::new(worker_f.clone(), seeded.run.clone()),
+		store: worker_f.store.clone(),
+		run: seeded.run,
+		scope: seeded.scope,
+	};
+
+	let tools = builtins();
+	let invoke = |tool: &'static str, args: Value, key: &'static str| {
+		let context = &context;
+		let tools = &tools;
+		Box::pin(async move {
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| tools[tool].invoke(outside, context, args, key).await,
+			))
+			.await
+		})
+	};
+
+	let overview = invoke("tenant_overview", json!({}), "overview-initial")
+		.await
+		.unwrap();
+	for section in [
+		"nodes",
+		"members",
+		"catalog",
+		"connections",
+		"providers",
+		"budgets",
+		"approval",
+	] {
+		assert!(
+			overview
+				.get(section)
+				.is_some_and(|value| value.get("error").is_none()),
+			"tenant_overview.{section} failed under aidash_worker: {}",
+			overview[section]
+		);
+	}
+	assert!(
+		overview["members"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|member| member["subject"] == "owner")
+	);
+
+	let model_ref = json!({"id":"worker-config-model","version":"1.0.0"});
+	for (setting, body) in [
+		(
+			"conductor-model",
+			json!({"task_model": {"model": model_ref}}),
+		),
+		("goal-judge-model", json!({"model": model_ref})),
+		("time-zone", json!({"time_zone": "Asia/Tokyo"})),
+		("label", json!({"label": "Worker Configured"})),
+		("credential-maximum", json!({"seconds": 7200})),
+	] {
+		invoke(
+			"aidash_api",
+			json!({
+				"method": "PUT",
+				"path": format!("/api/tenants/{}/{setting}", t.tenant),
+				"body": body,
+			}),
+			setting,
+		)
+		.await
+		.unwrap_or_else(|error| panic!("{setting}: {error:?}"));
+	}
+	let instructions = invoke(
+		"tenant_instructions_set",
+		json!({"text": "Use the shared policy.", "expected_revision": 0}),
+		"instructions",
+	)
+	.await
+	.unwrap();
+	assert_eq!(instructions["revision"], 1);
+
+	let scope = aidash_application::tenancy::TenancyScope::tenant(&t.tenant).unwrap();
+	let mut tx = server_f.store.pool.begin(&scope).await.unwrap();
+	let saved: Value = aidash_server::database::native::query_scalar(
+		"SELECT jsonb_build_array(conductor_model->'model', goal_judge_model,
+			 default_time_zone, label, credential_max_seconds) FROM tenants WHERE name = $1",
+	)
+	.bind(&t.tenant)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(
+		saved,
+		json!([
+			model_ref,
+			model_ref,
+			"Asia/Tokyo",
+			"Worker Configured",
+			7200
+		])
+	);
+	tx.rollback().await.unwrap();
+
+	// A worker cannot shorten credentials owned by another Cell.
+	let mut tx = server_f.store.pool.begin(&scope).await.unwrap();
+	aidash_server::database::native::query(
+		"INSERT INTO public.cell_node_copies (node, tenant, move_key, phase) \
+			 VALUES ($1, $2, 'retired-test', 'retired')",
+	)
+	.bind(&t.node)
+	.bind(&t.tenant)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	let fenced_max = invoke(
+		"aidash_api",
+		json!({
+			"method": "PUT",
+			"path": format!("/api/tenants/{}/credential-maximum", t.tenant),
+			"body": {"seconds": 3600}
+		}),
+		"retired-credential-maximum",
+	)
+	.await
+	.unwrap_err();
+	assert!(
+		refusal_words(&fenced_max).contains("409"),
+		"expected retired credential maximum refusal, got: {fenced_max}"
+	);
+
+	let mut cleanup = server_f.store.pool.begin(&scope).await.unwrap();
+	aidash_server::database::native::query(
+		"DELETE FROM public.cell_node_copies WHERE tenant = $1 AND node = $2",
+	)
+	.bind(&t.tenant)
+	.bind(&t.node)
+	.execute(&mut *cleanup)
+	.await
+	.unwrap();
+	cleanup.commit().await.unwrap();
+
+	worker_f.store.control_pool.close().await;
+	worker_f.store.pool.close().await;
+	drop(worker_app);
+	t.finish().await;
+}
+
 #[path = "tenant_authority/administration.rs"]
 mod administration;

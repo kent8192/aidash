@@ -476,12 +476,20 @@ impl Cells {
 		}
 	}
 
+	pub(crate) fn is_directory(&self) -> bool {
+		self.directory
+	}
+
 	pub(crate) async fn work(
 		&self,
 		directory: &Pool,
 		tenant: &str,
 		data: Data<'_>,
 	) -> Result<Pool> {
+		// A Cell-bound worker has only its local Tenant data (ADR 0198).
+		if !self.directory && matches!(data, Data::Tenant) {
+			return Ok(directory.clone());
+		}
 		Ok(self.work_with_home(directory, tenant, data).await?.0)
 	}
 

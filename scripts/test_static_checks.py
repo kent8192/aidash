@@ -4699,6 +4699,28 @@ class OrmQueryTests(unittest.TestCase):
         self.assertEqual(static_checks.check_orm_queries(tree.root), [])
 
 
+class GatewayGrantsTests(unittest.TestCase):
+    def test_tenant_projection_requires_classification_and_excludes_placement(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        model = "server/src/apps/identity/models/tenants.rs"
+        grants = "deploy/postgres/gateway-grants.sql"
+        tree.write(model, """
+            #[model(app_label = "identity", table_name = "tenants")]
+            pub struct Tenant {
+                #[field(db_column = "default_time_zone")]
+                pub zone: String,
+            }
+        """)
+        def check(columns):
+            tree.write(grants, f"(VALUES {columns}) AS tenant_columns(name, writable)")
+            return static_checks.check_gateway_grants(tree.root)
+
+        self.assertEqual(check("('default_time_zone', true)"), [])
+        self.assertTrue(any("default_time_zone" in e for e in check("('label', true)")))
+        self.assertTrue(any("server-only" in e for e in check("('home_cell', false)")))
+
+
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)
