@@ -143,7 +143,9 @@ impl<'a> Execution<'a> {
 				} else {
 					(name.starts_with("operation-") && container == "execution")
 						|| (container == "stage"
-							&& self.request["action"] == "terminate"
+							&& (self.request["action"] == "terminate"
+								|| (self.request.get("action").is_none()
+									&& self.request["terminated"] == true))
 							&& self.request["container_name"] == "stage"
 							&& name.strip_prefix("operation-") == Some(self.area))
 				},

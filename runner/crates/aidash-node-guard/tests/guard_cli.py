@@ -83,8 +83,31 @@ esac
         with self.assertRaises(RuntimeError):
             self.call('validate', container_name='stage')
         with self.assertRaises(RuntimeError):
+            self.call('validate', container_name='stage', terminated=True)
+        with self.assertRaises(RuntimeError):
             self.call('terminate')
+        # Transient runsc delete failure queues stage cleanup and watchdog drains it cleanly.
+        (self.root / 'fail-delete').write_text('1')
         self.assertTrue(self.call('terminate', container_name='stage')['termination_confirmed'])
+        self.assertFalse((self.root / 'deleted').exists())
+        queued = self.state.parent / 'runtime-cleanup' / f'{self.cid}.json'
+        self.assertTrue(queued.exists())
+        queued_row = json.loads(queued.read_text())
+        self.assertEqual(queued_row.get('action'), 'terminate')
+        self.assertEqual(queued_row.get('container_name'), 'stage')
+
+        (self.root / 'fail-delete').unlink()
+        with subprocess.Popen([BINARY, 'watch']) as watcher:
+            try:
+                for _ in range(100):
+                    if (self.root / 'deleted').exists() and not queued.exists():
+                        break
+                    time.sleep(.05)
+                self.assertTrue((self.root / 'deleted').exists())
+                self.assertFalse(queued.exists())
+            finally:
+                watcher.kill()
+                watcher.wait()
 
     def test_lifecycle(self):
         self.assertEqual(self.call('validate')['status'], 'running')
