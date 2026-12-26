@@ -284,6 +284,7 @@ pub enum RemoteDelegationRefusal {
 	NotVisible,
 	OriginDiffers,
 	DelegatedUnderOtherAuthority,
+	RemoteGoalPinned,
 	TargetRefused {
 		reason: Refusal,
 	},
@@ -306,6 +307,7 @@ impl RemoteDelegationRefusal {
 			TaskRefusal::NotVisible => Some(Self::NotVisible),
 			TaskRefusal::OriginDiffers => Some(Self::OriginDiffers),
 			TaskRefusal::DelegatedUnderOtherAuthority => Some(Self::DelegatedUnderOtherAuthority),
+			TaskRefusal::RemoteGoalPinned => Some(Self::RemoteGoalPinned),
 			TaskRefusal::TargetRefused(reason) => Some(Self::TargetRefused {
 				reason: reason.clone(),
 			}),
@@ -332,6 +334,7 @@ impl RemoteDelegationRefusal {
 			Self::NotVisible => TaskRefusal::NotVisible,
 			Self::OriginDiffers => TaskRefusal::OriginDiffers,
 			Self::DelegatedUnderOtherAuthority => TaskRefusal::DelegatedUnderOtherAuthority,
+			Self::RemoteGoalPinned => TaskRefusal::RemoteGoalPinned,
 			Self::TargetRefused { reason } => TaskRefusal::TargetRefused(reason),
 			Self::AdmissionUnanswered { task } => TaskRefusal::AdmissionUnanswered { task },
 			Self::DelegationUnrecorded {

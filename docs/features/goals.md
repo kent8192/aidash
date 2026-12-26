@@ -5,6 +5,15 @@ when requesting work in a Thread, when defining a Duty that starts Tasks, or
 when creating a child Task. An Agent can update a Goal it wrote by calling
 `task_delegate` with just the child Task's `task_id` and the new `goal`.
 
+Set the Goal before preparing a Remote Grant. An edit before activation
+invalidates the old grant. While the receiver's Run has a live grant, changing
+or clearing the Goal would invalidate the Task revision the receiver holds.
+`PATCH /api/tasks/{id}/goal` returns 409 for such a change, and
+`task_delegate` reports `remote_goal_pinned` to the parent Agent. Sending the
+same Goal leaves the Task revision and edit history unchanged. An eligible
+failed Task can still resume with a rewritten Goal after the usual authority
+and settlement checks.
+
 Aidash asks a separate model to judge the Goal whenever the working Agent
 stops with a final answer and its outstanding waits have settled. The judge
 sees the Goal and the transcript after compaction. A Task without a Goal

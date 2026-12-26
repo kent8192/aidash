@@ -306,15 +306,20 @@ pub(crate) async fn change_under(
 	if task.created_by != actor {
 		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
-	let tenant: String = native::query_scalar(
+	let scope = native::query(
 		&Query::select()
 			.column(Alias::new("tenant"))
+			.expr_as(
+				crate::apps::identity::repositories::remote_grants::task_has_live_receiver(),
+				Alias::new("remote_active"),
+			)
 			.from(Alias::new("tasks"))
 			.and_where(Expr::col("id").eq(Expr::value(task.id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_one(&mut *tx)
+	.fetch_one(&mut *tx)
 	.await?;
+	let tenant: String = scope.try_get("tenant")?;
 	let retry = input.resume
 		&& task.status == TaskStatus::Running
 		&& input.goal == task.goal
@@ -338,6 +343,12 @@ pub(crate) async fn change_under(
 		}
 	} else if task.status.is_terminal() {
 		return Err(Error::Conflict("Task is terminal".into()));
+	} else if input.goal != task.goal && scope.try_get::<bool>("remote_active")? {
+		// Only the authorized resume above can carry a new Goal into an existing
+		// remote execution. Advancing this Task alone would strand its receiver.
+		return Err(Error::ToolRefused(
+			aidash_domain::coordination::task::TaskRefusal::RemoteGoalPinned.refused(),
+		));
 	}
 	if input.goal != task.goal || resumed_task {
 		let edits = if input.goal != task.goal {

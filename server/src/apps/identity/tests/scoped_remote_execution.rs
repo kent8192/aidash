@@ -11,6 +11,8 @@ mod command_refusals;
 mod common;
 #[path = "scoped_remote_execution/connections.rs"]
 mod connections;
+#[path = "scoped_remote_execution/goal_edits.rs"]
+mod goal_edits;
 #[path = "scoped_remote_execution/knowledge_e2e.rs"]
 mod knowledge_e2e;
 #[path = "scoped_remote_execution/parent_lease.rs"]

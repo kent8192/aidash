@@ -159,6 +159,39 @@ pub(crate) fn run_holds_task() -> SimpleExpr {
 	})
 }
 
+/// Correlated with the locked Home Task. A prepared grant or refused activation
+/// has started nothing. A claim under this binding also proves the Run started
+/// if the activation reply was lost (#772). A reopened Task has moved past it.
+pub(crate) fn task_has_live_receiver() -> SimpleExpr {
+	let grant = Alias::new("goal_grant");
+	let binding = Alias::new("goal_binding");
+	let task = Alias::new("tasks");
+	Expr::exists(
+		Query::select()
+			.expr(Expr::constant_true())
+			.from_as(Alias::new("authorization_remote_execution"), binding.clone())
+			.join(
+				JoinType::InnerJoin,
+				TableRef::table_alias(Alias::new("authorization_remote_grants"), grant.clone()),
+				Expr::col(("goal_grant", "id"))
+					.equals(("goal_binding", "grant_id"))
+					.and(Expr::col(("goal_grant", "tenant")).equals(("goal_binding", "tenant")))
+					.and(Expr::col(("goal_grant", "task_id")).equals(("goal_binding", "task_id"))),
+			)
+			.and_where(Expr::col(("goal_binding", "task_id")).equals(("tasks", "id")))
+			.and_where(Expr::col(("goal_binding", "tenant")).equals(("tasks", "tenant")))
+			.and_where(Expr::col(("goal_binding", "task_revision")).equals(("tasks", "revision")))
+			.and_where(
+				Expr::col(("goal_binding", "activated_at"))
+					.is_not_null()
+					.or(Expr::col(("tasks", "owner")).is_not_null()),
+			)
+			.and_where(holds_or_awaits_task(&grant, &binding, &task))
+			.and_where(live_condition("goal_grant"))
+			.to_owned(),
+	)
+}
+
 /// An activated Run whose Task is still at the revision recorded by its binding.
 fn activated_run(task_condition: impl FnOnce(&Alias, &Alias, &Alias) -> SimpleExpr) -> SimpleExpr {
 	let (binding, task) = (Alias::new("b"), Alias::new("t"));

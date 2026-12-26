@@ -592,6 +592,10 @@ fn onward_delegation_refusal_keeps_its_type_and_discards_peer_text() {
 	let task_id = uuid::Uuid::from_u128(0x42);
 	let cases = [
 		(
+			RemoteDelegationRefusal::from_task_refusal(&TaskRefusal::RemoteGoalPinned).unwrap(),
+			TaskRefusal::RemoteGoalPinned,
+		),
+		(
 			RemoteDelegationRefusal::AdmissionUnanswered { task: task_id },
 			TaskRefusal::AdmissionUnanswered { task: task_id },
 		),
