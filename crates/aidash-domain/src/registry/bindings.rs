@@ -528,6 +528,7 @@ impl AgentBindings {
 				"skill_list" | "skill_load" => &["1.0.0"],
 				"skill_read" => &["1.0.0", "1.1.0"],
 				"thread_read" | "thread_search" | "thread_message" => &["1.0.0"],
+				"capability_describe" | "capability_load" => &["1.0.0"],
 				"human_request" => &[crate::tool::conductor::LOST_CALL_HUMAN_REQUEST],
 				_ => &[],
 			};

@@ -1522,3 +1522,66 @@ fn as_pinned_preserves_digest_only_for_exact_0138_migrated_agents() {
 		untouched_changed
 	);
 }
+
+#[test]
+fn explicit_historical_1_0_0_exposure_pins_do_not_duplicate_required_bindings() {
+	let node = "aidash://node-a";
+	let mut config = deferred();
+	for id in ["aidash.capability_describe", "aidash.capability_load"] {
+		config.bindings.push(Binding::tool(QualifiedRef {
+			registry_deployment: node.into(),
+			id: id.into(),
+			version: "1.0.0".into(),
+		}));
+	}
+
+	let normalized = config.normalize(node).unwrap();
+	for id in ["aidash.capability_describe", "aidash.capability_load"] {
+		let matching: Vec<_> = normalized
+			.iter()
+			.filter(|item| item.binding.target.id == id)
+			.collect();
+		assert_eq!(
+			matching.len(),
+			1,
+			"{id} must not be duplicated when explicitly pinned at 1.0.0: {matching:?}"
+		);
+		assert_eq!(matching[0].origin, BindingOrigin::Required);
+		assert_eq!(matching[0].binding.target.version, "1.0.0");
+	}
+
+	// Pre-0138 saved normalization with explicit 1.0.0 exposure pins plus retired
+	// capability_unload@1.0.0 must still reconstruct and match without extra entries.
+	let mut saved = normalized.clone();
+	let load_index = saved
+		.iter()
+		.position(|item| item.binding.target.id == "aidash.capability_load")
+		.unwrap();
+	saved.insert(
+		load_index + 1,
+		NormalizedBinding {
+			binding: Binding::tool(QualifiedRef {
+				registry_deployment: node.into(),
+				id: "aidash.capability_unload".into(),
+				version: "1.0.0".into(),
+			}),
+			origin: BindingOrigin::Required,
+		},
+	);
+	let mut entry: Entry = serde_json::from_value(json!({
+		"id": "explicit-exposure-agent",
+		"version": "1.0.0",
+		"kind": "agent",
+		"name": {"en": "Agent"},
+		"description": {"en": "Explicit 1.0.0 exposure pins"},
+		"schema": {},
+		"config": config,
+	}))
+	.unwrap();
+	entry.binding_normalization = Some(AgentNormalization {
+		schema_version: BINDING_SCHEMA,
+		registry_deployment: node.into(),
+		bindings: saved.clone(),
+	});
+	assert_eq!(entry.normalized_bindings(node).unwrap(), saved);
+}

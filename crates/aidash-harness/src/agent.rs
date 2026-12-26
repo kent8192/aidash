@@ -7064,7 +7064,12 @@ fn validate_call_arguments(
 	call: &aidash_domain::provider::ToolCall,
 	tool: &dyn ExecutionTool,
 ) -> Result<()> {
-	let specification = tool.specification();
+	let specification = if run.context.is_independent_reading() {
+		independent_reading::offered_specification(run, tool)
+			.unwrap_or_else(|| tool.specification())
+	} else {
+		tool.specification()
+	};
 	check_call_arguments(&call.name, &specification.parameters, &call.arguments)?;
 	if is_conductor_goal_propose(run, call, &tool.contract().identity) {
 		aidash_domain::tool::conductor::validate_goal_propose_arguments(run, &call.arguments)
