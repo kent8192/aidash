@@ -928,6 +928,16 @@ async fn retained_drive_bytes_management_list_stays_consistent_during_concurrent
 async fn concurrent_drive_move_reconfirms_locked_destination_identity_without_touching_replacement(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
+	use aidash_server::{
+		apps::drives::models::DrivesRow,
+		database::{
+			lock_order::{self, LockKey, LockMode, LockResource},
+			native,
+		},
+	};
+	use reinhardt::db::orm::Model as _;
+	use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
+
 	let d = Deployment::new(runtime, open_rules()).await;
 	let alice = d.person("alice").await;
 	let (tenant, context) = d.node_tenant(&alice, "Concurrent Move Race").await;
@@ -994,23 +1004,23 @@ async fn concurrent_drive_move_reconfirms_locked_destination_identity_without_to
 		assert_eq!(status, 200, "{deleted}");
 	}
 
-	let driver = d.federation.store.pool.fixture_driver();
-	let mut holder_b = driver.begin().await.unwrap();
-	let holder_b_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-		.fetch_one(&mut *holder_b)
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *holder_b)
-		.await
-		.unwrap();
-	let locked_b = sqlx::query("UPDATE drives SET head = head WHERE tenant = $1 AND id = $2")
-		.bind(&tenant)
-		.bind(drive_b)
-		.execute(&mut *holder_b)
-		.await
-		.unwrap();
-	assert_eq!(locked_b.rows_affected(), 1);
+	let mut holder_b = d.federation.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	// orm-query-exception: Hold source_2 Drive B FOR UPDATE across T2 while recording holder_b's backend PID.
+	let holder_b_pid: i32 = lock_order::scalar_one(
+		holder_b.as_mut(),
+		LockResource::Drives,
+		vec![LockKey::Uuid(drive_b)],
+		LockMode::Update,
+		None,
+		Query::select()
+			.expr(Expr::cust("pg_backend_pid()"))
+			.from(Alias::new("drives"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant.as_str())))
+			.and_where(Expr::col("id").eq(Expr::value(drive_b)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 
 	let t2_path = format!("/api/nodes/{source_2}/drive");
 	let mut t2_fut = Box::pin(common::request(
@@ -1020,19 +1030,25 @@ async fn concurrent_drive_move_reconfirms_locked_destination_identity_without_to
 		&t2_path,
 		json!({"action": "move", "destination": destination, "confirm": true}),
 	));
+	let wait_sql = Query::select()
+		.expr(Expr::cust("count(*)"))
+		.from(Alias::new("pg_stat_activity"))
+		.and_where(Expr::col(Alias::new("datname")).eq(Expr::cust("current_database()")))
+		.and_where(Expr::col(Alias::new("wait_event_type")).eq(Expr::value("Lock")))
+		.and_where(Expr::cust_with_values(
+			"? = ANY(pg_blocking_pids(pid))",
+			[holder_b_pid],
+		))
+		.and_where(Expr::col(Alias::new("query")).like("%drives%"))
+		.to_string(PostgresQueryBuilder);
 	let waiting_on_b = async {
 		loop {
-			let blocked: i64 = sqlx::query_scalar(
-				"SELECT count(*) FROM pg_stat_activity \
-				 WHERE datname = current_database() \
-				   AND wait_event_type = 'Lock' \
-				   AND $1 = ANY(pg_blocking_pids(pid)) \
-				   AND query LIKE '%drives%'",
-			)
-			.bind(holder_b_pid)
-			.fetch_one(driver)
-			.await
-			.unwrap();
+			let mut probe = d.federation.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+			let blocked = native::query_scalar::<i64>(&wait_sql)
+				.scalar_one(probe.as_mut())
+				.await
+				.unwrap();
+			probe.rollback().await.unwrap();
 			if blocked > 0 {
 				break;
 			}
@@ -1060,18 +1076,23 @@ async fn concurrent_drive_move_reconfirms_locked_destination_identity_without_to
 
 	// Hold an exclusive lock on replacement Drive A (still empty) so any attempt
 	// by T2 to lock or delete A without a proof blocks here instead of finishing.
-	let mut holder_a = driver.begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *holder_a)
-		.await
-		.unwrap();
-	let locked_a = sqlx::query("UPDATE drives SET head = head WHERE tenant = $1 AND id = $2")
-		.bind(&tenant)
-		.bind(drive_a)
-		.execute(&mut *holder_a)
-		.await
-		.unwrap();
-	assert_eq!(locked_a.rows_affected(), 1);
+	let mut holder_a = d.federation.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	// orm-query-exception: Hold replacement Drive A FOR UPDATE across T2 wakeup to prove T2 never touches A.
+	lock_order::query_one(
+		holder_a.as_mut(),
+		LockResource::Drives,
+		vec![LockKey::Uuid(drive_a)],
+		LockMode::Update,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("drives"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant.as_str())))
+			.and_where(Expr::col("id").eq(Expr::value(drive_a)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 
 	// Releasing B lets T2 observe the missing D proof and fail before touching A.
 	holder_b.commit().await.unwrap();
@@ -1134,22 +1155,29 @@ async fn concurrent_drive_move_reconfirms_locked_destination_identity_without_to
 		std::collections::BTreeSet::from([1, 2]),
 		"{after}"
 	);
+	let mut check_tx = d.federation.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let source_2_drives = DrivesRow::objects()
+		.filter(DrivesRow::field_tenant().eq(tenant.clone()))
+		.filter(DrivesRow::field_node().eq(source_2.clone()))
+		.all_with_executor(check_tx.as_mut())
+		.await
+		.unwrap();
 	assert_eq!(
-		d.count(&format!(
-			"SELECT count(*) FROM drives WHERE tenant = '{tenant}' AND node = '{source_2}' AND id = '{drive_b}'"
-		))
-		.await,
-		1,
+		source_2_drives.iter().map(|row| row.id).collect::<Vec<_>>(),
+		vec![drive_b],
 		"source_2 must retain Drive B after T2 conflicts"
 	);
-	assert_eq!(
-		d.count(&format!(
-			"SELECT count(*) FROM drives WHERE tenant = '{tenant}' AND id = '{drive_d}'"
-		))
-		.await,
-		0,
+	let deleted_drives = DrivesRow::objects()
+		.filter(DrivesRow::field_tenant().eq(tenant.clone()))
+		.filter(DrivesRow::field_id().eq(drive_d))
+		.all_with_executor(check_tx.as_mut())
+		.await
+		.unwrap();
+	assert!(
+		deleted_drives.is_empty(),
 		"old destination Drive D must remain deleted"
 	);
+	check_tx.rollback().await.unwrap();
 	d.finish().await;
 }
 
