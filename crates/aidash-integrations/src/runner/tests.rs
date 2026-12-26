@@ -47,7 +47,10 @@ async fn fixture() -> (Server, RunnerHttp, fixture::Fixture) {
             Json(json!({"operation_id":body["operation_id"],"scratch_space_id":SPACE,"run_id":"run-a","status":"queued","background":true}))
         }))
         .route(&task_route("pods/stop"), post(|| async { (StatusCode::CONFLICT, Json(json!({"code":"termination_unconfirmed","message":"guard unavailable"}))) }))
-        .route(&task_route("pods/delete"), post(|| async { Json(json!({"deleted":false})) }))
+        .route(&task_route("pods/delete"), post(|Json(body): Json<Value>| async move {
+            let valid = asked(body) == json!({"scratch_space_id":SPACE,"pod_generation":1});
+            Json(json!({"gone":valid}))
+        }))
         .route(&task_route("runs/cancel"), post(|Json(body): Json<Value>| async move {
             assert_eq!(asked(body), json!({"scratch_space_id":SPACE,"run_id":"run-a"}));
             Json(json!({"cancelled_waiting":true}))
@@ -474,6 +477,7 @@ async fn execution_pod_requests_preserve_identity_and_remote_failure_codes() {
 		run_id: "run-a".into(),
 		code: "sleep 10".into(),
 		expected_session_id: None,
+		duty_thread_id: None,
 		cwd: None,
 		timeout_seconds: None,
 		background: true,
@@ -493,7 +497,7 @@ async fn execution_pod_requests_preserve_identity_and_remote_failure_codes() {
 			assert!(
 				matches!(client.stop(outside, &SPACE.to_string()).await, Err(ExecutionPodError::Remote { code, message, .. }) if code == ExecutionPodErrorCode::TerminationUnconfirmed && message == "guard unavailable")
 			);
-			assert!(client.delete(outside, &SPACE.to_string()).await.is_err());
+			client.delete(outside, &SPACE.to_string()).await.unwrap();
 		},
 	))
 	.await;
@@ -1018,6 +1022,21 @@ async fn permanent_control_routes_remain_available() {
 
 #[test]
 fn runner_request_timeouts_match_route_budgets() {
+	let upload = json!({"seconds": 600, "chunk": {"offset": 0, "data": "YQ=="}});
+	for path in ["/v2/document-jobs", "/v2/journal-eval/sessions/one/query"] {
+		assert_eq!(
+			request_timeout(path, Some(&upload)),
+			Duration::from_secs(840)
+		);
+		assert_eq!(
+			request_timeout(path, Some(&json!({"seconds": 600}))),
+			Duration::from_secs(30)
+		);
+	}
+	assert_eq!(
+		request_timeout("/v2/document-jobs/one/cancel", Some(&upload)),
+		Duration::from_secs(30)
+	);
 	for (path, seconds) in [
 		("/v2/pods/health", 1900),
 		("/v2/allocations", 30),
@@ -1031,7 +1050,7 @@ fn runner_request_timeouts_match_route_budgets() {
 		("/v1/health", 10),
 	] {
 		assert_eq!(
-			request_timeout(path),
+			request_timeout(path, None),
 			Duration::from_secs(seconds),
 			"{path}"
 		);

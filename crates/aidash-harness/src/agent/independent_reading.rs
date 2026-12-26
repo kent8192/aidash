@@ -1552,6 +1552,33 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn an_unresolved_stored_page_pauses_before_the_reader_acts() {
+		let (tools, file_read, work_return, shell) = default_tools();
+		let mut run = isolated_run(RunState::Thinking(Default::default()));
+		let mut saved = json!(run.context);
+		saved["independent_pages"] = json!([["docs/scan.pdf", 2]]);
+		run.context = serde_json::from_value(saved).unwrap();
+		let backend = TestBackend::new(&run, tools);
+		let token = run.lease_owner.unwrap();
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					Executor::new(&backend)
+						.advance(outside, &mut run, token, &mut NoVisibility)
+						.await
+				},
+			))
+			.await;
+		assert!(matches!(result, Err(Error::AuthorityRefused(reason))
+			if reason.check == RefusalCheck::IndependentPage && reason.call.is_none()));
+		assert!(run.context.is_independent_reading());
+		assert!(shell.calls.lock().unwrap().is_empty());
+		assert!(file_read.calls.lock().unwrap().is_empty());
+		assert!(work_return.calls.lock().unwrap().is_empty());
+	}
+
+	#[tokio::test]
 	async fn disables_normal_completion_until_independent_reading_is_committed() {
 		let (tools, _, _, _) = default_tools();
 		let mut run = isolated_run(RunState::ToolCall(Box::new(ToolCallState {

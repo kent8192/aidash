@@ -99,7 +99,12 @@ pub trait TaskPodDirectory: Send + Sync {
 
 	/// Check both generations and ownership of this exact Layer in its Scratch
 	/// Space before issuing a lease, including for stopped-Pod cleanup.
-	async fn expires_at(&self, placement: &TaskPlacement, cleanup: bool) -> Result<i64>;
+	/// Return the deadline and the claim UID observed for this Layer at that check.
+	async fn lease(
+		&self,
+		placement: &TaskPlacement,
+		cleanup: bool,
+	) -> Result<(i64, Option<String>)>;
 
 	async fn placements(
 		&self,

@@ -636,7 +636,11 @@ The original is staged on the Runner's state volume and mounted from a
 disk-backed volume in the sandbox, never from memory, so a document's size is
 bounded by disk. A stage that would pass 90 % of the Runner's state volume is
 refused as `runner_disk_full`, naming the volume and its usage; the Reference
-shows it in `extraction_reason` and retries. When the Runner has lost its record
+shows it in `extraction_reason`. Retries start after 10 seconds and double up to
+five minutes, keeping the extraction identity. Compare the logged device and
+journal path with the expected mount using `df -P` on that path inside the Runner.
+Check the usage threshold, incoming bytes and largest staged input in the refusal
+log before freeing space on the reported volume. When the Runner has lost its record
 of an extraction, for example after it lost its state volume, the server sends the
 extraction again under a new operation ID. `extraction_attempt` and the screen
 show which of three attempts runs. After the third loss the Reference fails with

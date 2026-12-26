@@ -155,11 +155,11 @@ impl TaskPodDirectory for Leases {
 			_ => false,
 		})
 	}
-	async fn expires_at(
+	async fn lease(
 		&self,
 		_: &aidash_application::scratch::space_base::TaskPlacement,
 		_: bool,
-	) -> Result<i64> {
+	) -> Result<(i64, Option<String>)> {
 		unreachable!()
 	}
 	async fn placements(

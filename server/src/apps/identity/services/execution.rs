@@ -6889,9 +6889,12 @@ impl WorkerAuthority {
 		store: &Store,
 		run: &Run,
 		paths: &[String],
-	) -> Result<Vec<aidash_domain::goal::evidence::Attachment>> {
+	) -> Result<(
+		Vec<aidash_domain::goal::evidence::Attachment>,
+		Vec<aidash_domain::goal::evidence::AttachmentDigest>,
+	)> {
 		use crate::apps::execution::repositories::{deliverables, operations::pods};
-		use aidash_domain::goal::evidence::Attachment;
+		use aidash_domain::goal::evidence::{Attachment, AttachmentDigest};
 
 		let mut outer = self.access.write().await;
 		let metadata = run.metadata();
@@ -6899,7 +6902,7 @@ impl WorkerAuthority {
 			.task_pod(outside, store, &mut outer, run)
 			.await?
 			.ok_or_else(|| Error::Conflict("Scratch Space Execution Pod is unavailable".into()))?;
-		let (attachments, _visibility) = self
+		let ((attachments, digests), _visibility) = self
 			.without_pod_file_authority(
 				&mut outer,
 				store,
@@ -6907,19 +6910,26 @@ impl WorkerAuthority {
 				|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
 				async {
 					let mut attachments = Vec::with_capacity(paths.len());
+					let mut digests = Vec::with_capacity(paths.len());
 					for path in paths.iter().rev() {
 						let file = deliverables::attachment_file(outside, &pod, path).await?;
+						let name = path.rsplit('/').next().unwrap_or(path).to_owned();
 						attachments.push(Attachment {
-							name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+							name: name.clone(),
 							bytes: file.size,
 						});
+						digests.push(AttachmentDigest {
+							name,
+							bytes: file.size,
+							content_digest: file.sha256,
+						});
 					}
-					Ok(attachments)
+					Ok((attachments, digests))
 				},
 			)
 			.await?;
 		pods::recheck_attachment_space(store, outer.active_mut()?, &metadata, &pod).await?;
-		Ok(attachments)
+		Ok((attachments, digests))
 	}
 
 	pub(crate) async fn completion_attachments(

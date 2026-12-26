@@ -26,11 +26,19 @@ pub(super) fn pages(exec: &ItemExecution, who: &str) -> Vec<(EvidenceSource, u32
 		.collect()
 }
 
-fn canonical_source(source: &EvidenceSource) -> Option<MediaSourceRef> {
+// A historical pin is immutable. Only compare it to a target already bound
+// by the host in the isolated Run, or the resulting committed reading.
+fn matches_target(source: &EvidenceSource, target: &MediaSourceRef) -> bool {
 	match source {
-		EvidenceSource::Bound(target) => Some(target.clone()),
-		EvidenceSource::LegacyUnqualified(raw) => MediaSourceRef::legacy_drive(raw),
-		EvidenceSource::Input => None,
+		EvidenceSource::Bound(bound) => bound == target,
+		EvidenceSource::LegacyUnqualified(raw) => MediaSourceRef::legacy_drive(raw).map_or_else(
+			|| {
+				matches!(target, MediaSourceRef::Drive { .. })
+					&& target.location() == raw.trim_matches('/')
+			},
+			|drive| drive == *target,
+		),
+		EvidenceSource::Input => false,
 	}
 }
 
@@ -41,10 +49,9 @@ fn committed_reading<'a>(
 	source: &EvidenceSource,
 	page: u32,
 ) -> Option<&'a FirstReading> {
-	let target = canonical_source(source)?;
 	readings.iter().rev().find(|r| {
 		r.participant == id
-			&& r.image.origin.source_ref() == target
+			&& matches_target(source, &r.image.origin.source_ref())
 			&& r.image.page == page
 			&& exec
 				.participants
@@ -213,7 +220,7 @@ pub(super) fn submit(
 		.ok_or_else(|| Error::Invalid("the reading needs content".into()))?;
 	let assigned = pages(exec, who)
 		.iter()
-		.any(|(s, p)| *p == page && canonical_source(s).as_ref() == Some(&target));
+		.any(|(s, p)| *p == page && matches_target(s, &target));
 	if !assigned
 		|| !run
 			.context
@@ -342,8 +349,10 @@ mod tests {
 			wait_seconds: aidash_domain::BoundedWaitSeconds::TEAM_CEILING,
 		}
 	}
-	#[test]
-	fn both_readers_must_commit_both_pages_before_release() {
+	#[rstest::rstest]
+	#[case::qualified(false)]
+	#[case::recovered_legacy_assignment(true)]
+	fn both_readers_must_commit_both_pages_before_release(#[case] legacy: bool) {
 		let mut exec = ItemExecution::new("item", BTreeSet::new());
 		let document = serde_json::from_value(json!({
 			"participants": [], "threads": [], "entry_points": [], "exit_points": [],
@@ -356,7 +365,11 @@ mod tests {
 		for page in [1, 2] {
 			pin.evidence_requirements
 				.push(EvidenceRequirement::IndependentReading {
-					source: EvidenceSource::Bound(MediaSourceRef::drive(node, path).unwrap()),
+					source: if legacy {
+						EvidenceSource::LegacyUnqualified(path.into())
+					} else {
+						EvidenceSource::Bound(MediaSourceRef::drive(node, path).unwrap())
+					},
 					participants: vec!["a".into(), "b".into()],
 					page,
 				});

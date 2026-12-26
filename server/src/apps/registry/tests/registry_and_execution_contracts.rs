@@ -487,7 +487,7 @@ fn agent_versions_fit_the_authorization_identity_limit() {
 
 #[rstest::rstest]
 #[tokio::test]
-async fn oversized_agent_instructions_skills_and_tools_are_rejected_at_registration(
+async fn large_agent_context_does_not_gate_registration(
 	#[future(awt)]
 	#[from(common::native_application)]
 	application_fixture: common::ApplicationFixture,
@@ -544,31 +544,26 @@ async fn oversized_agent_instructions_skills_and_tools_are_rejected_at_registrat
 			};
 			agent.config["bindings"] = json!(ids.into_iter().map(|id| json!({"kind":kind,"target":{"registry_deployment":f.config.deployment,"id":id,"version":"1.0.0"},"narrow":{}})).collect::<Vec<_>>());
 		}
-		assert!(
-			f.registry
-				.register(
-					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-					agent.clone()
-				)
-				.await
-				.is_err()
-		);
-		assert_eq!(
-			common::post(&app, &token, "/api/registry", json!(agent))
-				.await
-				.0,
-			400
-		);
-		assert!(
-			f.registry
-				.get(
-					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-					&agent.id,
-					&agent.version
-				)
-				.await
-				.is_err()
-		);
+		// The context estimate limits optional material when building a request.
+		let (status, body) = common::post(&app, &token, "/api/registry", json!(agent)).await;
+		assert_eq!(status, 200, "{source}: {body}");
+		assert_eq!(body["id"], agent.id);
+		let stored = f
+			.registry
+			.get(
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				&agent.id,
+				&agent.version,
+			)
+			.await
+			.unwrap();
+		assert_eq!(stored.config["instructions"], agent.config["instructions"]);
+		if source != "instructions" {
+			assert_eq!(
+				stored.config["bindings"].as_array().unwrap().len(),
+				agent.config["bindings"].as_array().unwrap().len()
+			);
+		}
 	}
 	cleanup(f, &url, &schema).await;
 }

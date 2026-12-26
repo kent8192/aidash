@@ -1,9 +1,5 @@
 # Aidash native migration history
 
-`execution/0337_staging_claims` follows `execution/0336_pod_heartbeats`. Short, renewable claims serialize Space Base blob transfers across replicas. Reversal drops the claims. The Runner retains its resumable uploads.
-
-`execution/0336_pod_heartbeats` follows `execution/0335_journal_maintenance`. A trigger prepares a heartbeat when a Pod starts and removes it on retirement. One observation supplies both the Pod deadline and attached Layer activity. Reversal folds the times into the current generation before dropping the table.
-
 For #1981 (ADR 0241, ADR 0242), `knowledge/0088_retire_legacy_hindsight` (after
 `knowledge/0087_memory_reconciliation_state` and
 `execution/0335_journal_maintenance`) drops the tables of the retired Hindsight
@@ -1847,3 +1843,36 @@ settings on a non-home replica or multi-Cell Tenant without exposing placement t
 and the `cell_notice_tenant_settings` trigger so changes to the five replicated
 `tenants` setting columns advance `cell_home_revisions` for replica refresh
 (ADR 0198). Reversing it drops those triggers and functions.
+
+`identity/0203_decision_counts_state` and `knowledge/0091_drive_index_relations`
+reconcile logical state with the registered models (#1922, #2262). Decision
+counts use the decision stream's sequence and keep their physical guards from 0182. The Drive staging models declare both composite foreign keys installed by 0077. Neither checkpoint changes PostgreSQL tables on apply or rollback.
+
+`execution/0336_cancelled_failure_delivery_backoff` (after
+`execution/0335_journal_maintenance`, #2268) updates
+`public.aidash_compute_task_execution_wake` so a cancelled `FailureDelivery`
+wait with a recorded `last_delivery_error` classifies as `timed` at its
+`wake_at` deadline (agreeing with `derive_scheduling`, `wake_schedule`,
+`activation::due_read_only`, and `claim_failure_delivery`) while an initial
+cancelled `FailureDelivery` (`last_delivery_error` absent/null) and ordinary
+cancelled Runs stay `immediate`, and malformed cancelled rows classify as
+`repair`. It backfills existing rows under Deployment Scope and reverses by
+restoring the `0331` function body and recomputing affected rows.
+
+`execution/0337_pod_heartbeats` (after `execution/0336_cancelled_failure_delivery_backoff`, #1920)
+adds `execution_pod_heartbeats` with its forced row-level policy, physical-only
+`execution_task_pods_heartbeat_key` FK target, and incarnation trigger so pure
+heartbeat renewals stay outside held slot locks. Reversal folds timestamps back
+into the current generation under Deployment Scope before dropping the physical
+FK, unique key, and table.
+
+`identity/0204_relay_runs` (after `identity/0203_decision_counts_state`, #2205)
+records the contributing Runs of combined system notices on their publication.
+Existing rows retain their single producer. Upgrade all readers before enabling
+new writers. Reversing the migration drops this lineage.
+
+`execution/0338_staging_claims` (after `execution/0337_pod_heartbeats`, #1939)
+adds `execution_staging_claims` with a tenant-scoped Space foreign key and
+forced row-level security so short, renewable claims serialize Space Base blob
+transfers across replicas. Reversal drops the claims while the Runner retains
+its resumable uploads.

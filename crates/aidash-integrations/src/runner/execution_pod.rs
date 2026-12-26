@@ -81,6 +81,11 @@ fn refusal(
 	}
 }
 
+fn confirmed(path: &str, field: &str, reply: &Value) -> bool {
+	reply[field] == true
+		|| (matches!(path, "/v2/pods/delete" | "/v2/pods/stop") && reply["gone"] == true)
+}
+
 fn aggregate(path: &str, mut replies: Vec<Value>) -> Result<Value> {
 	if replies.len() == 1 {
 		return Ok(replies.pop().unwrap());
@@ -136,7 +141,7 @@ fn aggregate(path: &str, mut replies: Vec<Value>) -> Result<Value> {
 	if field == "ended" && replies.is_empty() {
 		return Ok(json!({"ended": false}));
 	}
-	Ok(json!({(field):replies.iter().all(|r|r[field]==true)}))
+	Ok(json!({(field):replies.iter().all(|r| confirmed(path, field, r))}))
 }
 
 /// Streaming archive response holding an exclusive borrow of [`aidash_application::OutsideTx`]
@@ -349,6 +354,11 @@ impl RunnerHttp {
 		}
 		// Ownership comes only from the authoritative directory on this request.
 		fields.remove("confirmed_layer_owner");
+		if matches!(path, "/v2/pods/delete" | "/v2/pods/stop") {
+			fields
+				.entry("pod_generation")
+				.or_insert_with(|| json!(binding.fence.pod_generation));
+		}
 		let deadline_at =
 			if let Some(directory) = &self.directory {
 				let cleanup = matches!(
@@ -363,7 +373,23 @@ impl RunnerHttp {
 						| "/v2/layer/prune-chunk"
 						| "/v2/files/usage"
 				);
-				let expires = directory.expires_at(binding, cleanup).await?;
+				let (expires, claim) = directory.lease(binding, cleanup).await?;
+				// Workers hold a placement, which predates the first claim observation.
+				// Only the lifecycle command may authorize creating a new volume.
+				if path == "/v2/pods/ensure" && !fields.contains_key("pod_generation") {
+					let uid = claim.ok_or_else(|| ExecutionPodError::Remote {
+						code: ExecutionPodErrorCode::UnconfirmedLayerVolume,
+						message: "Waiting for the Task Layer claim identity".into(),
+						call: None,
+					})?;
+					fields.insert("pod_generation".into(), json!(binding.fence.pod_generation));
+					fields.insert(
+						"task_generation".into(),
+						json!(binding.fence.task_generation),
+					);
+					fields.insert("claim_uid".into(), json!(uid));
+					fields.insert("fresh".into(), json!(false));
+				}
 				// An ended handed-over Layer is pruned and its replaced Pods are
 				// searched with the same confirmed owner (#1710).
 				if matches!(
@@ -557,7 +583,7 @@ impl RunnerHttp {
 		field: &str,
 	) -> Result<()> {
 		let value: Value = self.pod_call(outside, path, body).await?;
-		if value.get(field) != Some(&Value::Bool(true)) {
+		if !confirmed(path, field, &value) {
 			return Err(ExecutionPodError::Transport(
 				aidash_application::Error::upstream(
 					Service::Runner,
@@ -1245,3 +1271,14 @@ mod timeout_tests {
 
 #[cfg(test)]
 mod contracts;
+
+#[cfg(test)]
+#[test]
+fn cleanup_requires_confirmation_from_every_placement() {
+	let path = "/v2/pods/delete";
+	let gone = json!({"gone":true});
+	for deleted in [false, true] {
+		let replies = vec![gone.clone(), json!({"deleted":deleted})];
+		assert_eq!(aggregate(path, replies).unwrap()["deleted"], deleted);
+	}
+}
