@@ -57,6 +57,22 @@ def default_node(base, tenant, token):
     return node["name"], node["address"]
 
 
+def open_agent_thread(base, token, node, title, request, agent):
+    """Open on the Node by name and claim the returned root Task for the selected Agent."""
+    opened = api_request(
+        base, "/api/threads",
+        {"title": title, "request": request, "target_kind": "node", "target": {"id": node, "version": "1"}},
+        token=token,
+    )
+    task = opened["task"]
+    api_request(
+        base, f"/api/tasks/{task['id']}/claim",
+        {"revision": task["revision"], "agent": {"id": agent, "version": "1.0.0"}},
+        token=token,
+    )
+    return opened
+
+
 def host_credential_issuer(manage, env):
     """An `issue(tenant, subject)` that mints a Subject Credential with `manage issue-subject-credential` (#484).
 
@@ -422,8 +438,16 @@ def native_run_context(body):
     return snapshot, results
 
 
+def researcher_address(discovery):
+    """Select the single research Agent approved for this local journey."""
+    addresses = [agent["node_id"] for agent in discovery["agents"]
+                 if agent["entity"]["id"] == "researcher" and agent["entity"]["version"] == "1.0.0"]
+    assert len(addresses) == 1, f"Expected researcher@1.0.0 on one Node, found {addresses}"
+    return addresses[0]
+
+
 class Fixture:
-    def __init__(self, node_a, node_b):
+    def __init__(self, node_a=None, node_b=None):
         self.node_a = node_a
         self.node_b = node_b
         self.effects = {}
@@ -471,7 +495,11 @@ class Fixture:
                     call("task_create", {"title": framework, "description": f"Research {framework} and cite findings", "requirements": {"capability": "web.search", "language": "ja"}})
             elif pending:
                 for result in pending:
-                    call("task_delegate", {"task_id": result["id"], "node_id": self.node_b if result["title"] == "Actix" else self.node_a, "agent": {"id": "researcher", "version": "1.0.0"}})
+                    node = self.node_b if result["title"] == "Actix" else self.node_a
+                    if node is None:
+                        node = researcher_address(next(value for name, value in tools if name == "agent_discover"))
+                    call("task_delegate", {"task_id": result["id"], "node_id": node,
+                                           "agent": {"id": "researcher", "version": "1.0.0"}})
             elif any(child["status"] != "COMPLETED" for child in children.values()):
                 call("task_wait", {"seconds": 2})
             else:
@@ -1067,20 +1095,10 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
             entity("agent", "researcher", {"model": {"id": "fixture-model", "version": "1.0.0"}, "instructions": "Research one framework and publish your findings.", "bindings": [tool_binding(node_a, "research-http")], "remove_default": []}),
         ])
         register(base_b, [model])
+
         def start_agent(base, title, request, agent):
             node, _ = default_node(base, tenants[base], tokens[base])
-            opened = api_request(
-                base, "/api/threads",
-                {"title": title, "request": request, "target_kind": "node", "target": {"id": node, "version": "1"}},
-                token=tokens[base],
-            )
-            task = opened["task"]
-            api_request(
-                base, f"/api/tasks/{task['id']}/claim",
-                {"revision": task["revision"], "agent": {"id": agent, "version": "1.0.0"}},
-                token=tokens[base],
-            )
-            return opened
+            return open_agent_thread(base, tokens[base], node, title, request, agent)
 
         discovered = api_request(base_a, "/api/discover", {"capability": "web.search", "language": "ja"}, token=tokens[base_a])
         assert {a["node_id"] for a in discovered["agents"]} == {address_a}

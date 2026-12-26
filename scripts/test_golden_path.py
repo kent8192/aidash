@@ -11,6 +11,8 @@ import unittest
 import urllib.error
 from unittest.mock import call, patch
 
+import cluster_acceptance
+import cluster_fixture
 import golden_path
 import scoped_golden_path
 
@@ -77,6 +79,97 @@ class RunCauseTests(unittest.TestCase):
         with patch.object(golden_path.time, "sleep", side_effect=poll):
             scoped_golden_path.wait_for_peer_outage(home, "selected", read_run)
         self.assertEqual(list(snapshots), [])
+
+
+class ClusterResearchTests(unittest.TestCase):
+    def test_subject_registers_discovers_and_claims_the_default_nodes_root_task(self):
+        deployment = "aidash://ops-a"
+        node = "able-oak-abcd1234"
+        address = f"{deployment}/{node}"
+        researcher = {"id": "researcher", "version": "1.0.0"}
+        registered = {}
+        approvals = []
+        calls = []
+
+        def respond(request, timeout):
+            path = request.selector
+            body = json.loads(request.data) if request.data else None
+            self.assertEqual(request.get_header("Authorization"), "Bearer subject-token")
+            if path == "/api/tenants/research/nodes":
+                result = [{"name": "other", "default": False},
+                          {"name": node, "address": address, "default": True}]
+            elif path == "/api/registry":
+                registered[body["id"]] = body
+                result = {}
+            elif path == "/api/authorization/research/catalog/approvals":
+                self.assertEqual(body["node"], node)
+                approvals.extend(body["approvals"])
+                result = {}
+            elif path == "/api/discover":
+                calls.append((path, body))
+                self.assertEqual(len(approvals), 4)
+                result = {"agents": [{"node_id": address, "entity": researcher}]}
+            elif path == "/api/threads":
+                calls.append((path, body["target_kind"], body["target"]))
+                result = {"id": "thread", "task": {"id": "root", "revision": 7}}
+            elif path == "/api/tasks/root/claim":
+                calls.append((path, body["revision"], body["agent"]))
+                result = {"id": "run"}
+            else:
+                self.fail(f"Unexpected API path {path}")
+            return io.BytesIO(json.dumps(result).encode())
+
+        with patch.object(cluster_acceptance, "tenant_subject", return_value=("research", {"token": "subject-token"})), \
+                patch("urllib.request.urlopen", side_effect=respond):
+            token, name = cluster_acceptance.configure_research(
+                "http://server", deployment, "http://fixture:8000", None, "administrator-token")
+            thread = cluster_acceptance.start_research("http://server", token, name)
+
+        self.assertEqual({key: value["kind"] for key, value in registered.items()}, {
+            "fixture-model": "model", "research-http": "tool", "coordinator": "agent", "researcher": "agent",
+        })
+        self.assertCountEqual([item["entry"] for item in approvals if item["enabled"]],
+                              [{"id": identifier, "version": "1.0.0"} for identifier in registered])
+        self.assertEqual(registered["research-http"]["config"]["transport"]["replay"], "unsafe")
+        for name in ("coordinator", "researcher"):
+            config = registered[name]["config"]
+            self.assertEqual(set(config), {"model", "instructions", "bindings", "remove_default"})
+            self.assertEqual(config["bindings"][0]["target"], {
+                "registry_deployment": deployment, "id": "research-http", "version": "1.0.0",
+            })
+        self.assertEqual(calls, [
+            ("/api/discover", {"capability": "web.search", "language": "ja"}),
+            ("/api/threads", "node", {"id": node, "version": "1"}),
+            ("/api/tasks/root/claim", 7, {"id": "coordinator", "version": "1.0.0"}),
+        ])
+        self.assertEqual(thread, "thread")
+
+    def test_cluster_fixture_delegates_to_the_discovered_researcher_address(self):
+        address = "aidash://ops-a/able-oak-abcd1234"
+        task = {"id": "axum", "title": "Axum", "status": "OPEN", "parent_id": "root"}
+        context = {"identity": {"agent_id": "coordinator"}, "task": {"id": "root"},
+                   "thread": {"tasks": [task], "messages": []}}
+        researcher = {"id": "researcher", "version": "1.0.0"}
+        history = [
+            {"call": {"name": "agent_discover"}, "result": {"agents": [
+                {"node_id": "aidash://ops-a/other", "entity": {"id": "another", "version": "1.0.0"}},
+                {"node_id": address, "entity": researcher},
+            ]}},
+            {"call": {"name": "task_create"}, "result": task},
+        ]
+        with patch.object(golden_path, "native_run_context", return_value=(context, history)):
+            [call] = cluster_fixture.fixture.infer({"model": "fixture", "system": ""})["content"]
+        self.assertEqual(call["name"], "task_delegate")
+        self.assertEqual(call["input"], {"task_id": "axum", "node_id": address, "agent": researcher})
+
+    def test_discovery_must_identify_one_researcher_on_the_pinned_version(self):
+        researcher = {"id": "researcher", "version": "1.0.0"}
+        for agents in (
+            [{"node_id": "home", "entity": {"id": "researcher", "version": "2.0.0"}}],
+            [{"node_id": node, "entity": researcher} for node in ("home", "peer")],
+        ):
+            with self.subTest(agents=agents), self.assertRaises(AssertionError):
+                golden_path.researcher_address({"agents": agents})
 
 
 class ResearchCrashFixtureTests(unittest.TestCase):
