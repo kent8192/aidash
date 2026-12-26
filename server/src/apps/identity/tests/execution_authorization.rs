@@ -11651,11 +11651,11 @@ async fn a_duty_tool_writes_nothing_once_the_runs_authority_is_withdrawn(
 	let mut journal = run.clone();
 	journal.context.binding_snapshot = serde_json::from_value(snapshot).unwrap();
 	let query = async || {
-		let access = aidash_server::authorization::services::execution::journal_query_access(
+		aidash_server::authorization::services::execution::testing::check_journal_query(
 			&f.store, &journal,
 		)
-		.await?;
-		access.finish(Ok(Value::Null)).await
+		.await
+		.map(|()| Value::Null)
 	};
 	query().await.unwrap();
 	// Act: the policy takes the Agent's tools away, and the calls go on.

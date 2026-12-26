@@ -331,7 +331,7 @@ pub async fn note_outside_version(
 
 /// Reacquire the Run's authority, including the pinned tool permission,
 /// before preparing or dispatching a Journal Query cell outside the step.
-pub async fn journal_query_access(store: &Store, run: &Run) -> Result<Access> {
+pub(crate) async fn journal_query_access(store: &Store, run: &Run) -> Result<Access> {
 	let mut access = required_access_for_run(store, &run.metadata(), true).await?;
 	if let Err(error) = invoke_run_tool(&mut access, run, "journal_query").await {
 		return access.finish(Err(error)).await;
