@@ -16318,6 +16318,8 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 	fixture
 		.migrate_excluding(&[("execution", "0310_run_causes")])
 		.await;
+	fixture.tenant_root("acme").await;
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
 	let pool = fixture.connection.clone().into_postgres().unwrap();
 	let budget = "Egress Budget Hard Limit reached; raise the limit, then resume the Run";
 	let rows = [
@@ -16382,7 +16384,7 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 				"acme".into(),
 				Uuid::new_v4().into(),
 				Uuid::new_v4().into(),
-				"acme".into(),
+				node.clone().into(),
 				"aidash://migration/acme".into(),
 				"agent".into(),
 				"1".into(),
