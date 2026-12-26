@@ -5275,6 +5275,7 @@ LOCK_ORDER_ALLOWLIST = {
     # Raw non-Remembering connections (migrations & pre-transaction probes).
     "server/src/bootstrap/migrations.rs run pg_advisory_xact_lock": 1,
     "server/src/database/authority_change.rs is_clear pg_try_advisory_xact_lock_shared": 1,
+    "server/src/database/authority_change.rs sentinel_try_acquire_authority pg_try_advisory_xact_lock_shared": 1,
     "server/src/database/visibility.rs share_in pg_try_advisory_xact_lock_shared": 1,
     # Test-only ad-hoc DDL tables / ledger marker locks inside database tests.
     "server/src/database/contention/tests.rs reads_the_relation_of_a_refusal FORUPDATE": 1,

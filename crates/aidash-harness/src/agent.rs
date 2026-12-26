@@ -6961,28 +6961,77 @@ async fn invoke_sequential(
 	let Some(guard) = guard else {
 		return Ok(invoke().await);
 	};
-	let outcome = if dispatches_without_lease(run, contract) {
-		let (admitted, note) =
-			refusal_note::scoped(tool.admit(outside, run, call.arguments.clone())).await;
-		let admitted = match admitted {
-			Ok(input) => input,
-			Err(error) => return Ok((Err(error), note)),
+	let (outcome, in_flight) = if dispatches_without_lease(run, contract) {
+		let (admitted, in_flight) = loop {
+			let hold = if contract.behavior.authority_change {
+				None
+			} else {
+				match guard.begin_in_flight_call().await? {
+					Some(hold) => Some(hold),
+					None => {
+						// An Authority Change is already raised for this Tenant (ADR 0121).
+						// Freeze this unsent call behind the change, then recheck authority.
+						guard.release().await?;
+						visibility.suspend().await?;
+						let resumed = visibility.resume().await;
+						guard.resume().await?;
+						resumed?;
+						continue;
+					}
+				}
+			};
+			let (admitted, note) =
+				refusal_note::scoped(tool.admit(outside, run, call.arguments.clone())).await;
+			match admitted {
+				Ok(input) => break (input, hold),
+				Err(error) => {
+					if let Some(hold) = hold {
+						hold.release().await;
+					}
+					return Ok((Err(error), note));
+				}
+			}
 		};
-		guard.release().await?;
-		visibility.suspend().await?;
-		refusal_note::scoped(timings::tool(tool.dispatch(outside, run, admitted, key))).await
+		if let Err(error) = guard.release().await {
+			if let Some(hold) = in_flight {
+				hold.release().await;
+			}
+			return Err(error);
+		}
+		if let Err(error) = visibility.suspend().await {
+			if let Some(hold) = in_flight {
+				hold.release().await;
+			}
+			return Err(error);
+		}
+		let outcome =
+			refusal_note::scoped(timings::tool(tool.dispatch(outside, run, admitted, key))).await;
+		(outcome, in_flight)
 	} else if contract.is_web_request() || pod_file_call(run, &contract.identity, &call.arguments) {
-		// The file tool releases authority at its Runner boundary and
-		// reacquires it to settle. Drop it before retaking visibility.
+		// The file or web tool releases authority at its Runner/HTTP boundary
+		// and reacquires it to settle. Drop it before retaking visibility; any
+		// in-flight hold parked by the tool keeps an Authority Change waiting
+		// across this brief handoff until `guard.resume()` retakes the lease.
 		visibility.suspend().await?;
 		let outcome = invoke().await;
 		guard.release().await?;
-		outcome
+		(outcome, None)
 	} else {
 		return Ok(invoke().await);
 	};
-	let resumed = visibility.resume().await;
-	guard.resume().await?;
+	let resumed = if in_flight.is_some()
+		|| contract.is_web_request()
+		|| pod_file_call(run, &contract.identity, &call.arguments)
+	{
+		visibility.resume_in_flight().await
+	} else {
+		visibility.resume().await
+	};
+	let guard_resumed = guard.resume().await;
+	if let Some(hold) = in_flight {
+		hold.release().await;
+	}
+	guard_resumed?;
 	resumed?;
 	Ok(outcome)
 }

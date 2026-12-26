@@ -470,6 +470,8 @@ async fn attachment_source(
 enum AttachmentCopy {
 	/// The call is answered without writing.
 	Answer(Value),
+	/// An Authority Change is already raised; yield the lease and retry before writing.
+	YieldForAuthorityChange,
 	/// The file to write once the lease is released.
 	Write(Box<AttachmentWrite>),
 }
@@ -1718,17 +1720,22 @@ impl WorkerAuthority {
 	) -> Result<Option<u64>> {
 		// The step's lease is a transaction, so the call gives it up while the files
 		// move; each phase proves the Run's authority in one of its own.
-		self.outside_transaction(self.send_files_to_home(
-			outside,
-			store,
-			run,
-			home,
-			key,
-			content,
-			paths,
-			descriptions,
-		))
-		.await?
+		let (bytes, auth_hold) = self
+			.outside_transaction(self.send_files_to_home(
+				outside,
+				store,
+				run,
+				home,
+				key,
+				content,
+				paths,
+				descriptions,
+			))
+			.await??;
+		if let Some(hold) = auth_hold {
+			hold.release().await;
+		}
+		Ok(bytes)
 	}
 	#[allow(clippy::too_many_arguments)]
 	async fn send_files_to_home(
@@ -1741,7 +1748,10 @@ impl WorkerAuthority {
 		content: &str,
 		paths: &[String],
 		descriptions: &std::collections::BTreeMap<String, String>,
-	) -> Result<Option<u64>> {
+	) -> Result<(
+		Option<u64>,
+		Option<crate::database::authority_change::InFlightHoldGuard>,
+	)> {
 		use sha2::{Digest, Sha256};
 		let receipt_key = {
 			let mut hash = Sha256::new();
@@ -1796,7 +1806,7 @@ impl WorkerAuthority {
 		let pod = attempted?;
 		// A cached receipt means the message was already sent.
 		let Some(pod) = pod else {
-			return Ok(None);
+			return Ok((None, None));
 		};
 		let snapshots =
 			aidash_application::capabilities::files::snapshot_message_files(outside, pod, paths)
@@ -1814,27 +1824,56 @@ impl WorkerAuthority {
 			.filter(|(path, _)| paths.contains(*path))
 			.map(|(path, text)| (path.clone(), text.clone()))
 			.collect();
-		let receipt = home
-			.deliver(
-				&format!("message:{key}"),
-				&aidash_domain::federation::delivery::Purpose::Message {
-					content: content.to_owned(),
-					descriptions: attached,
-				},
-				&snapshots,
+		let tenant = self.meta().await.identity.tenant;
+		let auth_hold = loop {
+			if let Some(hold) = store
+				.pool
+				.in_flight()
+				.try_acquire_authority(&tenant)
+				.await?
+			{
+				break hold;
+			}
+			crate::database::authority_change::enter(&store.pool, &tenant).await;
+			let mut access = self.under_lease(outside).await?;
+			let writable = crate::apps::execution::repositories::subnodes::require_writable(
+				access.tx.native_mut(),
+				run.thread_id,
 			)
-			.await
-			.map_err(after_effect)?;
-		let mut access = self.under_lease(outside).await?;
-		let cached = crate::apps::execution::capabilities::sessions::cache(
-			&mut access,
-			receipt_key,
-			&receipt_digest,
-			&json!({"sent":true}),
-		)
+			.await;
+			access.finish(writable).await?;
+		};
+		let delivered = async {
+			let receipt = home
+				.deliver(
+					&format!("message:{key}"),
+					&aidash_domain::federation::delivery::Purpose::Message {
+						content: content.to_owned(),
+						descriptions: attached,
+					},
+					&snapshots,
+				)
+				.await
+				.map_err(after_effect)?;
+			let mut access = self.under_lease(outside).await?;
+			let cached = crate::apps::execution::capabilities::sessions::cache(
+				&mut access,
+				receipt_key,
+				&receipt_digest,
+				&json!({"sent":true}),
+			)
+			.await;
+			access.finish(cached).await?;
+			Ok(Home::free_bytes(&receipt))
+		}
 		.await;
-		access.finish(cached).await?;
-		Ok(Home::free_bytes(&receipt))
+		match delivered {
+			Ok(bytes) => Ok((bytes, Some(auth_hold))),
+			Err(error) => {
+				auth_hold.release().await;
+				Err(error)
+			}
+		}
 	}
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn message_with_files(
@@ -1906,12 +1945,17 @@ impl WorkerAuthority {
 			.download_confirmed_attachment(outside, attachment_id)
 			.await?;
 		let mut call = self.call().await?;
+		let mut auth_hold: Option<crate::database::authority_change::InFlightHoldGuard> = None;
+		let mut subnode_hold: Option<crate::database::authority_change::InFlightHoldGuard> = None;
 		let result = async {
 			let mut visibility = VisibilityEpoch::begin_for(store, "tool").await?;
 			// Placing the Task Pod runs with the lease released; the copy is
 			// then checked again under a new fork. So does reading the attachment.
 			// The file is written with the lease released too, and recorded under
-			// a last fork.
+			// a last fork. Whenever a Subnode in-flight lock is held across a
+			// lease release, the Tenant's in-flight authority lock is held beside
+			// it so an Authority Change cannot queue on `authorization_bundles`
+			// behind a waiting Subnode end.
 			let mut placed = None;
 			let mut fetched: Option<(String, bytes::Bytes)> = None;
 			let mut rounds = 0;
@@ -1938,7 +1982,26 @@ impl WorkerAuthority {
 							Err(error) => Err(error),
 						};
 					}
-					subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
+					if subnode_hold.is_none()
+						&& let Some(subnode) = subnodes::require_writable_subnode(
+							access.tx.native_mut(),
+							run.thread_id,
+						)
+						.await?
+					{
+						if auth_hold.is_none() {
+							match store
+								.pool
+								.in_flight()
+								.try_acquire_authority(&access.identity.tenant)
+								.await?
+							{
+								Some(hold) => auth_hold = Some(hold),
+								None => return Ok(AttachmentCopy::YieldForAuthorityChange),
+							}
+						}
+						subnode_hold = Some(store.pool.in_flight().acquire_subnode(subnode).await?);
+					}
 					if metadata.phase.is_terminal()
 						|| run.control != aidash_domain::RunControl::Active
 					{
@@ -2136,7 +2199,38 @@ impl WorkerAuthority {
 					}
 					Err(error) => return Err(error),
 					Ok(AttachmentCopy::Answer(value)) => return Ok(value),
-					Ok(AttachmentCopy::Write(copy)) => break copy,
+					Ok(AttachmentCopy::YieldForAuthorityChange) => {
+						drop(visibility);
+						let tenant = call.identity().tenant.clone();
+						call.release().await?;
+						crate::database::authority_change::enter(&store.pool, &tenant).await;
+						self.retake(&mut call).await?;
+						visibility = VisibilityEpoch::begin_for(store, "tool").await?;
+						continue;
+					}
+					Ok(AttachmentCopy::Write(copy)) => {
+						if auth_hold.is_none() {
+							let tenant = call.identity().tenant.clone();
+							match store
+								.pool
+								.in_flight()
+								.try_acquire_authority(&tenant)
+								.await?
+							{
+								Some(hold) => auth_hold = Some(hold),
+								None => {
+									drop(visibility);
+									call.release().await?;
+									crate::database::authority_change::enter(&store.pool, &tenant)
+										.await;
+									self.retake(&mut call).await?;
+									visibility = VisibilityEpoch::begin_for(store, "tool").await?;
+									continue;
+								}
+							}
+						}
+						break copy;
+					}
 				}
 			};
 			let AttachmentWrite {
@@ -2170,7 +2264,9 @@ impl WorkerAuthority {
 				Self::remember_file_catalog(call.access_mut()?, run, None).await?;
 				let mut access = Access::under_lease(call.access()?).await?;
 				let result = async {
-					subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
+					if subnode_hold.is_none() {
+						subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
+					}
 					let receipt = match sessions::cached_copy(&mut access, key, &digest).await? {
 						Some(first) => first,
 						None => {
@@ -2198,6 +2294,16 @@ impl WorkerAuthority {
 			})
 		}
 		.await;
+		if let Some(hold) = subnode_hold.take() {
+			hold.release().await;
+		}
+		if let Some(hold) = auth_hold.take() {
+			if result.is_ok() && !call.opened() && call.is_held() {
+				call.park_in_flight(hold).await;
+			} else {
+				hold.release().await;
+			}
+		}
 		call.end(result).await
 	}
 	/// Concurrent core tool calls of one Run share the outer authority lease.
@@ -2416,158 +2522,250 @@ impl WorkerAuthority {
 			.as_ref()
 			.and_then(|settings| settings.memory_limit_bytes);
 		let slot = aidash_integrations::egress::web_request_slot(&budget_scope, memory).await?;
-		let mut call = self.call().await?;
-		let admitted = async {
-			let access = call.access_mut()?;
-			Self::remember_file_catalog(access, run, Some(WEB_REQUEST_OPERATION)).await?;
-			let area = Self::admit_web_request(store, access, run, input.clone()).await?;
-			let snapshot = run
-				.context
-				.binding_snapshot
-				.as_ref()
-				.ok_or(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::NotGranted,
-				))?;
-			if web_request_effect(&arguments.method) != aidash_domain::tool::ToolEffect::ReadOnly {
-				let binding = snapshot.operation(WEB_REQUEST_OPERATION)?;
-				let node = access.catalog_node().await?;
-				catalog_approvals::require_current(
-					&mut access.tx,
-					&access.identity.tenant,
-					&node,
-					&binding.identity.local(),
-				)
-				.await?;
+		let (area, free_bytes, auth_hold) = loop {
+			let mut call = self.call().await?;
+			let admitted = async {
+				let access = call.access_mut()?;
+				Self::remember_file_catalog(access, run, Some(WEB_REQUEST_OPERATION)).await?;
+				let area = Self::admit_web_request(store, access, run, input.clone()).await?;
+				let snapshot =
+					run.context
+						.binding_snapshot
+						.as_ref()
+						.ok_or(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotGranted,
+						))?;
+				if web_request_effect(&arguments.method)
+					!= aidash_domain::tool::ToolEffect::ReadOnly
+				{
+					let binding = snapshot.operation(WEB_REQUEST_OPERATION)?;
+					let node = access.catalog_node().await?;
+					catalog_approvals::require_current(
+						&mut access.tx,
+						&access.identity.tenant,
+						&node,
+						&binding.identity.local(),
+					)
+					.await?;
+				}
+				let (gate, _) =
+					budgets::gate(access.tx.as_mut(), run.id, chrono::Utc::now()).await?;
+				budgets::admit(gate)?;
+				let free_bytes = store.capabilities.free_bytes(access).await?;
+				let hold = store
+					.pool
+					.in_flight()
+					.try_acquire_authority(&tenant)
+					.await?;
+				Ok((area, free_bytes, hold))
 			}
-			let (gate, _) = budgets::gate(access.tx.as_mut(), run.id, chrono::Utc::now()).await?;
-			budgets::admit(gate)?;
-			let free_bytes = store.capabilities.free_bytes(access).await?;
-			Ok((area, free_bytes))
-		}
-		.await;
-		let (area, free_bytes) = call.end(admitted).await?;
+			.await;
+			let (area, free_bytes, hold) = call.end(admitted).await?;
+			match hold {
+				Some(hold) => break (area, free_bytes, hold),
+				None => {
+					crate::database::authority_change::enter(&store.pool, &tenant).await;
+				}
+			}
+		};
 		let tenant_name = tenant.as_str();
 		let run_id = run.id;
 		let sent = Ended::sent(
 			web_request_effect(&arguments.method) == aidash_domain::tool::ToolEffect::ReadOnly,
 		);
-		let response = aidash_integrations::web_request::send(
-			outside,
-			&arguments.method,
-			&arguments.url,
-			arguments.body,
-			|previous, total| {
-				post_web_traffic(store, tenant_name, run_id, Direction::Sent, previous, total)
-					.err_into()
+		enum WebStage {
+			Receipt(Result<Value>),
+			Stored {
+				status: u16,
+				final_origin: String,
+				media_type: Option<String>,
+				bytes: u64,
+				preview_bytes: usize,
+				text: Option<String>,
+				stored: crate::apps::execution::repositories::capability_objects::SealedObject,
 			},
-		)
-		.await;
-		let mut response = match response {
-			Ok(response) => response,
-			Err(aidash_application::Error::ToolRefused(refusal))
-				if matches!(
-					OutsideRefusal::named(&refusal),
-					Some(
-						OutsideRefusal::WebRedirectLoop
-							| OutsideRefusal::WebTooManyRedirects
-							| OutsideRefusal::WebRedirectInvalid
-					)
-				) =>
-			{
-				return web_request_receipt(Error::ToolRefused(refusal), sent);
-			}
-			Err(error) => return Err(error.into()),
-		};
-		let status = response.status().as_u16();
-		let final_origin = response.url().origin().ascii_serialization();
-		let media_type = response
-			.headers()
-			.get(reqwest::header::CONTENT_TYPE)
-			.and_then(|value| value.to_str().ok())
-			.map(str::to_owned);
-		tokio::fs::create_dir_all(&store.capabilities.0.storage).await?;
-		let path = store.capabilities.0.storage.clone();
-		let temp = tokio::task::spawn_blocking(move || tempfile::tempfile_in(path))
-			.await
-			.map_err(|error| Error::Internal(error.to_string()))??;
-		let mut body = tokio::fs::File::from_std(temp);
-		let mut bytes = 0u64;
-		let mut charged = 0u64;
-		let download: Result<()> = async {
-			while let Some(chunk) = response
-				.chunk()
-				.await
-				.map_err(aidash_integrations::http_error)?
-			{
-				bytes = bytes
-					.checked_add(chunk.len() as u64)
-					.ok_or_else(|| Error::Internal("the received byte count overflowed".into()))?;
-				if bytes - charged >= aidash_integrations::egress::BATCH_BYTES {
-					let previous = std::mem::replace(&mut charged, bytes);
-					post_web_traffic(store, &tenant, run.id, Direction::Received, previous, bytes)
-						.await?;
-				}
-				if let Some(free) = free_bytes
-					&& bytes > free
-				{
-					return Err(OutsideRefusal::WebStorageExceeded.error().into());
-				}
-				body.write_all(&chunk).await?;
-			}
-			Ok(())
 		}
-		.await;
-		drop(response);
-		if bytes > charged {
-			post_web_traffic(store, &tenant, run.id, Direction::Received, charged, bytes).await?;
-		}
-		if let Err(error) = download {
-			return web_request_receipt(error, sent);
-		}
-		drop(slot);
-		body.rewind().await?;
-		let preview_bytes = crate::apps::execution::repositories::files::run_read_bytes(Some(run));
-		let mut preview = Vec::new();
-		(&mut body)
-			.take(preview_bytes as u64)
-			.read_to_end(&mut preview)
-			.await?;
-		let text = preview_utf8_prefix(preview, bytes > preview_bytes as u64);
-		body.rewind().await?;
-		let mut pending = store
-			.capabilities
-			.stage_object(
+		let staged: Result<WebStage> = async {
+			let response = aidash_integrations::web_request::send(
 				outside,
-				&store.pool,
-				&tenant,
-				NewObject {
-					area: Some(area.id),
-					kind: "network_output",
-					size: bytes,
-					grandfather_existing: false,
+				&arguments.method,
+				&arguments.url,
+				arguments.body,
+				|previous, total| {
+					post_web_traffic(store, tenant_name, run_id, Direction::Sent, previous, total)
+						.err_into()
 				},
 			)
-			.await?;
-		let mut buffer = vec![0; 64 * 1024];
-		loop {
-			let read = body.read(&mut buffer).await?;
-			if read == 0 {
-				break;
+			.await;
+			let mut response = match response {
+				Ok(response) => response,
+				Err(aidash_application::Error::ToolRefused(refusal))
+					if matches!(
+						OutsideRefusal::named(&refusal),
+						Some(
+							OutsideRefusal::WebRedirectLoop
+								| OutsideRefusal::WebTooManyRedirects
+								| OutsideRefusal::WebRedirectInvalid
+						)
+					) =>
+				{
+					return Ok(WebStage::Receipt(web_request_receipt(
+						Error::ToolRefused(refusal),
+						sent,
+					)));
+				}
+				Err(error) => return Err(error.into()),
+			};
+			let status = response.status().as_u16();
+			let final_origin = response.url().origin().ascii_serialization();
+			let media_type = response
+				.headers()
+				.get(reqwest::header::CONTENT_TYPE)
+				.and_then(|value| value.to_str().ok())
+				.map(str::to_owned);
+			tokio::fs::create_dir_all(&store.capabilities.0.storage).await?;
+			let path = store.capabilities.0.storage.clone();
+			let temp = tokio::task::spawn_blocking(move || tempfile::tempfile_in(path))
+				.await
+				.map_err(|error| Error::Internal(error.to_string()))??;
+			let mut body = tokio::fs::File::from_std(temp);
+			let mut bytes = 0u64;
+			let mut charged = 0u64;
+			let download: Result<()> = async {
+				while let Some(chunk) = response
+					.chunk()
+					.await
+					.map_err(aidash_integrations::http_error)?
+				{
+					bytes = bytes.checked_add(chunk.len() as u64).ok_or_else(|| {
+						Error::Internal("the received byte count overflowed".into())
+					})?;
+					if bytes - charged >= aidash_integrations::egress::BATCH_BYTES {
+						let previous = std::mem::replace(&mut charged, bytes);
+						post_web_traffic(
+							store,
+							&tenant,
+							run.id,
+							Direction::Received,
+							previous,
+							bytes,
+						)
+						.await?;
+					}
+					if let Some(free) = free_bytes
+						&& bytes > free
+					{
+						return Err(OutsideRefusal::WebStorageExceeded.error().into());
+					}
+					body.write_all(&chunk).await?;
+				}
+				Ok(())
 			}
-			pending.write_block(&buffer[..read]).await?;
+			.await;
+			drop(response);
+			if bytes > charged {
+				post_web_traffic(store, &tenant, run.id, Direction::Received, charged, bytes)
+					.await?;
+			}
+			if let Err(error) = download {
+				return Ok(WebStage::Receipt(web_request_receipt(error, sent)));
+			}
+			drop(slot);
+			body.rewind().await?;
+			let preview_bytes =
+				crate::apps::execution::repositories::files::run_read_bytes(Some(run));
+			let mut preview = Vec::new();
+			(&mut body)
+				.take(preview_bytes as u64)
+				.read_to_end(&mut preview)
+				.await?;
+			let text = preview_utf8_prefix(preview, bytes > preview_bytes as u64);
+			body.rewind().await?;
+			let mut pending = store
+				.capabilities
+				.stage_object(
+					outside,
+					&store.pool,
+					&tenant,
+					NewObject {
+						area: Some(area.id),
+						kind: "network_output",
+						size: bytes,
+						grandfather_existing: false,
+					},
+				)
+				.await?;
+			let mut buffer = vec![0; 64 * 1024];
+			loop {
+				let read = body.read(&mut buffer).await?;
+				if read == 0 {
+					break;
+				}
+				pending.write_block(&buffer[..read]).await?;
+			}
+			let stored = pending.seal(outside, None).await?;
+			Ok(WebStage::Stored {
+				status,
+				final_origin,
+				media_type,
+				bytes,
+				preview_bytes,
+				text,
+				stored,
+			})
 		}
-		let stored = pending.seal(outside, None).await?;
-		let mut call = self.call().await?;
+		.await;
+		let (status, final_origin, media_type, bytes, preview_bytes, text, stored) = match staged {
+			Ok(WebStage::Stored {
+				status,
+				final_origin,
+				media_type,
+				bytes,
+				preview_bytes,
+				text,
+				stored,
+			}) => (
+				status,
+				final_origin,
+				media_type,
+				bytes,
+				preview_bytes,
+				text,
+				stored,
+			),
+			Ok(WebStage::Receipt(receipt)) => {
+				auth_hold.release().await;
+				return receipt;
+			}
+			Err(error) => {
+				auth_hold.release().await;
+				return Err(error);
+			}
+		};
+		let mut call = match self.call_in_flight().await {
+			Ok(call) => call,
+			Err(error) => {
+				auth_hold.release().await;
+				return Err(error);
+			}
+		};
 		let remembered =
 			Self::remember_file_catalog(call.access_mut()?, run, Some(WEB_REQUEST_OPERATION)).await;
 		if let Err(error) = remembered {
+			auth_hold.release().await;
 			return call.end(Err(error)).await;
 		}
 		if held {
 			// The step held its lease before the request and goes on with this one.
 			call.keep();
 		}
-		let mut access = Access::under_lease(call.access()?).await?;
+		let mut access = match Access::under_lease(call.access()?).await {
+			Ok(access) => access,
+			Err(error) => {
+				auth_hold.release().await;
+				return call.end(Err(error)).await;
+			}
+		};
 		let published = async {
 			let current = Self::admit_web_request(store, &mut access, run, input).await?;
 			if current.id != area.id {
@@ -2585,6 +2783,11 @@ impl WorkerAuthority {
 			Err(error) => web_request_receipt(error, sent),
 			published => published,
 		};
+		if published.is_ok() && held && call.is_held() {
+			call.park_in_flight(auth_hold).await;
+		} else {
+			auth_hold.release().await;
+		}
 		call.end(published).await
 	}
 
@@ -3659,10 +3862,29 @@ impl WorkerAuthority {
 				// between them, so the lease is released first. It places the Task
 				// Pod with none open and copies into what that placed (ADR 0255 §4).
 				let identity = call.identity().clone();
-				call.release().await?;
+				let auth_hold = loop {
+					match store
+						.pool
+						.in_flight()
+						.try_acquire_authority(&identity.tenant)
+						.await?
+					{
+						Some(hold) => break hold,
+						None => {
+							call.release().await?;
+							crate::database::authority_change::enter(&store.pool, &identity.tenant)
+								.await;
+							self.retake(&mut call).await?;
+						}
+					}
+				};
+				if let Err(error) = call.release().await {
+					auth_hold.release().await;
+					return call.end(Err(error)).await;
+				}
 				let mut placed = None;
 				let mut rounds = 0;
-				async {
+				let copied = async {
 					loop {
 						let access = same_run_access(store, run, &identity).await?;
 						match crate::apps::drives::tools::copy(
@@ -3683,7 +3905,26 @@ impl WorkerAuthority {
 						}
 					}
 				}
-				.await
+				.await;
+				let retaken = if !call.opened() && !call.is_held() {
+					self.retake(&mut call).await
+				} else {
+					Ok(())
+				};
+				match retaken {
+					Ok(()) => {
+						if copied.is_ok() && !call.opened() && call.is_held() {
+							call.park_in_flight(auth_hold).await;
+						} else {
+							auth_hold.release().await;
+						}
+						copied
+					}
+					Err(error) => {
+						auth_hold.release().await;
+						Err(error)
+					}
+				}
 			} else {
 				match Access::under_lease(call.access()?).await {
 					Ok(access) => {
@@ -3723,13 +3964,47 @@ impl WorkerAuthority {
 		shared_read: bool,
 		drawn: Option<crate::capabilities::service::Drawn>,
 	) -> Result<crate::capabilities::service::Invocation> {
-		access.shared_area = shared_read;
-		crate::apps::execution::repositories::subnodes::require_writable(
-			access.tx.native_mut(),
-			run.thread_id,
+		Self::prepare_core_tool_subnode(
+			access,
+			store,
+			run,
+			name,
+			input,
+			key,
+			shared_read,
+			drawn,
+			false,
 		)
-		.await?;
-		crate::capabilities::service::invoke(store, access, run, name, input, key, drawn).await
+		.await
+		.map(|(invocation, _)| invocation)
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	async fn prepare_core_tool_subnode(
+		access: &mut Access,
+		store: &Store,
+		run: &Run,
+		name: &str,
+		input: Value,
+		key: &str,
+		shared_read: bool,
+		drawn: Option<crate::capabilities::service::Drawn>,
+		subnode_fenced: bool,
+	) -> Result<(crate::capabilities::service::Invocation, Option<Uuid>)> {
+		access.shared_area = shared_read;
+		let subnode = if subnode_fenced {
+			None
+		} else {
+			crate::apps::execution::repositories::subnodes::require_writable_subnode(
+				access.tx.native_mut(),
+				run.thread_id,
+			)
+			.await?
+		};
+		let invocation =
+			crate::capabilities::service::invoke(store, access, run, name, input, key, drawn)
+				.await?;
+		Ok((invocation, subnode))
 	}
 
 	/// The host's own look at an operation a call of this Run started. The Run
@@ -3983,6 +4258,8 @@ impl WorkerAuthority {
 		// The step usually carries its lease into preparation. Settlement
 		// restores the authority after the Runner call.
 		let mut call = self.call().await?;
+		let mut auth_hold: Option<crate::database::authority_change::InFlightHoldGuard> = None;
+		let mut subnode_hold: Option<crate::database::authority_change::InFlightHoldGuard> = None;
 		let result = async {
 			let mut visibility = VisibilityEpoch::begin_for(store, "tool").await?;
 			if call.opened() {
@@ -3994,7 +4271,7 @@ impl WorkerAuthority {
 			let mut rounds = 0;
 			let request = loop {
 				let mut access = Access::under_lease(call.access()?).await?;
-				let prepared = Self::prepare_core_tool(
+				let prepared = Self::prepare_core_tool_subnode(
 					&mut access,
 					store,
 					run,
@@ -4003,9 +4280,45 @@ impl WorkerAuthority {
 					key,
 					false,
 					drawn.take(),
+					subnode_hold.is_some(),
 				)
 				.await;
+				let mut yielded = false;
+				let prepared = match prepared {
+					Ok((Invocation::Pod(request), subnode)) => {
+						if auth_hold.is_none() {
+							match store
+								.pool
+								.in_flight()
+								.try_acquire_authority(&access.identity.tenant)
+								.await?
+							{
+								Some(hold) => auth_hold = Some(hold),
+								None => yielded = true,
+							}
+						}
+						if !yielded
+							&& subnode_hold.is_none()
+							&& let Some(subnode) = subnode
+						{
+							subnode_hold =
+								Some(store.pool.in_flight().acquire_subnode(subnode).await?);
+						}
+						Ok(Invocation::Pod(request))
+					}
+					Ok((other, _)) => Ok(other),
+					Err(error) => Err(error),
+				};
 				match access.finish(prepared).await? {
+					_ if yielded => {
+						drop(visibility);
+						let tenant = call.identity().tenant.clone();
+						call.release().await?;
+						crate::database::authority_change::enter(&store.pool, &tenant).await;
+						self.retake(&mut call).await?;
+						Self::remember_file_catalog(call.access_mut()?, run, Some(name)).await?;
+						visibility = VisibilityEpoch::begin_for(store, "tool").await?;
+					}
 					Invocation::Complete(result) => return Ok(json!(result)),
 					Invocation::Pod(request) => break request,
 					Invocation::Outside(work) if rounds < OUTSIDE_ROUNDS => {
@@ -4051,7 +4364,9 @@ impl WorkerAuthority {
 			Self::remember_file_catalog(call.access_mut()?, run, Some(name)).await?;
 			let mut access = Access::under_lease(call.access()?).await?;
 			let result = async {
-				subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
+				if subnode_hold.is_none() {
+					subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
+				}
 				if remote_tools::withdrawn(access.tx.as_mut(), run.id, name).await? {
 					return Err(
 						scratch_access_denied(run.id, "the remote tool was withdrawn").into(),
@@ -4067,6 +4382,16 @@ impl WorkerAuthority {
 			access.finish(result).await
 		}
 		.await;
+		if let Some(hold) = subnode_hold.take() {
+			hold.release().await;
+		}
+		if let Some(hold) = auth_hold.take() {
+			if result.is_ok() && !call.opened() && call.is_held() {
+				call.park_in_flight(hold).await;
+			} else {
+				hold.release().await;
+			}
+		}
 		call.end(result).await
 	}
 
@@ -5495,7 +5820,32 @@ impl WorkerAuthority {
 			.or(inherited.as_ref());
 		if !aidash_domain::nodes::names_home(node, &run.home_node) {
 			let identity = self.meta().await.identity;
-			let held = self.release().await?;
+			let auth_hold = loop {
+				match f
+					.store
+					.pool
+					.in_flight()
+					.try_acquire_authority(&identity.tenant)
+					.await?
+				{
+					Some(hold) => break hold,
+					None => {
+						let held = self.release().await?;
+						crate::database::authority_change::enter(&f.store.pool, &identity.tenant)
+							.await;
+						if held {
+							self.take_back().await?;
+						}
+					}
+				}
+			};
+			let held = match self.release().await {
+				Ok(held) => held,
+				Err(error) => {
+					auth_hold.release().await;
+					return Err(error);
+				}
+			};
 			let repository = crate::apps::identity::repositories::home_execution::Repository {
 				runtime: f.clone(),
 				actor: Some(super::identity::Actor::Subject(identity)),
@@ -5514,9 +5864,9 @@ impl WorkerAuthority {
 			.map_err(Into::into);
 			// The delegation has reached the other Node, so a Run whose authority is gone
 			// pauses; the model is not told the call was refused.
-			if held {
-				self.rejoin().await?;
-			}
+			let rejoined = if held { self.rejoin().await } else { Ok(()) };
+			auth_hold.release().await;
+			rejoined?;
 			return result;
 		}
 		let mut phase = self.phase(outside).await?;
@@ -5959,6 +6309,14 @@ impl Guard {
 		.await;
 		phase.finish(open).await
 	}
+	/// Acquire the Tenant's shared in-flight advisory lock for an admitted
+	/// external call or Runner write before releasing the transaction lease.
+	/// Returns `Ok(None)` when an Authority Change is already raised (ADR 0121).
+	pub(crate) async fn begin_in_flight_call(
+		&self,
+	) -> Result<Option<crate::database::authority_change::InFlightHoldGuard>> {
+		self.authority.begin_in_flight_call().await
+	}
 	/// Release the Run's lease for work that holds no transaction of it;
 	/// whether it was held, for [`Self::rejoin`].
 	pub(crate) async fn release(&self) -> Result<bool> {
@@ -5974,7 +6332,13 @@ impl Guard {
 	/// holding it as its lease; any other step ends it here.
 	pub async fn resume(&self, f: &Federation) -> Result<()> {
 		let parent = if !self.is_remote() {
-			Box::pin(super::peer::parent::prepare(f, &self.run)).await?
+			match Box::pin(super::peer::parent::prepare(f, &self.run)).await {
+				Ok(parent) => parent,
+				Err(error) => {
+					self.authority.exclusive().await.release_in_flight().await;
+					return Err(error);
+				}
+			}
 		} else {
 			None
 		};
@@ -5990,16 +6354,33 @@ impl Guard {
 		.await;
 		let mut lease = self.authority.exclusive().await;
 		if let Err(error) = resumed {
-			return lease.finish(Err(error.into())).await;
+			let result = lease.finish(Err(error.into())).await;
+			lease.release_in_flight().await;
+			return result;
 		}
 		if !self.is_remote() {
-			let access = lease.take().await.ok_or_else(|| {
-				Error::Internal("the worker authority slot is already empty".into())
-			})?;
-			let access = Self::require_node_inputs(f, access, &self.run.metadata(), parent).await?;
+			let access = match lease.take().await {
+				Some(access) => access,
+				None => {
+					lease.release_in_flight().await;
+					return Err(Error::Internal(
+						"the worker authority slot is already empty".into(),
+					));
+				}
+			};
+			let access =
+				match Self::require_node_inputs(f, access, &self.run.metadata(), parent).await {
+					Ok(access) => access,
+					Err(error) => {
+						lease.release_in_flight().await;
+						return Err(error);
+					}
+				};
 			lease.install(access);
 		}
-		lease.resumed().await
+		let result = lease.resumed().await;
+		lease.release_in_flight().await;
+		result
 	}
 
 	fn require_node_inputs<'a>(

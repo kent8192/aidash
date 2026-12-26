@@ -1362,6 +1362,18 @@ impl ExecutionVisibility for Visibility<'_> {
 		}
 		self.visibility.resume(self.store).await.map_err(Into::into)
 	}
+	async fn resume_in_flight(&mut self) -> Result<()> {
+		self.visibility.resume(self.store).await.map_err(Into::into)
+	}
+}
+
+struct NativeInFlightHold(crate::database::authority_change::InFlightHoldGuard);
+
+#[async_trait]
+impl InFlightHold for NativeInFlightHold {
+	async fn release(self: Box<Self>) {
+		self.0.release().await;
+	}
 }
 #[cfg(test)]
 #[path = "../tests/agent_recheck.rs"]
@@ -1723,6 +1735,13 @@ impl ExecutionAuthority for Authority<'_> {
 				}
 			}
 		}))
+	}
+	async fn begin_in_flight_call(&self) -> Result<Option<Box<dyn InFlightHold>>> {
+		Ok(self
+			.guard
+			.begin_in_flight_call()
+			.await?
+			.map(|hold| Box::new(NativeInFlightHold(hold)) as Box<dyn InFlightHold>))
 	}
 	async fn resume(&self) -> Result<()> {
 		self.drain_recheck().await;
