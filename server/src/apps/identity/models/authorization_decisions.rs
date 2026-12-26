@@ -382,7 +382,7 @@ impl AuthorizationDecision {
 #[model(app_label = "identity", table_name = "authorization_decision_counts")]
 #[derive(Serialize, Deserialize)]
 pub struct AuthorizationDecisionCount {
-	#[field(primary_key = true)]
+	#[field(primary_key = true, auto_increment = false)]
 	pub sequence: i64,
 	#[field(field_type = "text")]
 	pub tenant: String,

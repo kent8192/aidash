@@ -62,6 +62,11 @@ pub trait WorkerLeases: Send + Sync {
 	async fn current_id(&self, token: Uuid) -> Result<Uuid>;
 	async fn renew(&self, run: Uuid, token: Uuid, seconds: i32) -> Result<bool>;
 	fn transient(&self, error: &Error) -> bool;
+	/// Operator diagnostics only. No inferred code for connection loss or
+	/// a lease fence without an observed database response.
+	fn database_sqlstate(&self, _error: &Error) -> Option<String> {
+		None
+	}
 	/// Read committed control independently of the current authority transaction.
 	async fn control(&self, run: Uuid) -> Result<RunControl>;
 	/// Atomically admit `(claim_revision, claim_token)` for `run` only when

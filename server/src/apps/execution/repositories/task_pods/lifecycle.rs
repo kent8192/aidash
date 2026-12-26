@@ -536,6 +536,9 @@ pub(crate) async fn load(tx: &mut dyn TransactionExecutor, layer_id: Uuid) -> Re
 		)
 		.await?;
 	checkpoints.sort_by_key(|c| c.position);
+	let mut layer = layer;
+	let mut pod = pod;
+	heartbeat::overlay(tx, pod.as_mut_slice(), std::slice::from_mut(&mut layer)).await?;
 	Ok(Some(Rows {
 		layer,
 		pod,
@@ -570,18 +573,10 @@ pub(super) async fn load_for_purge(
 		Some("id"),
 	)
 	.await?;
-	let mut pods_by_layer = std::collections::BTreeMap::<Uuid, TaskPod>::new();
-	let mut warm_pods = Vec::new();
-	for pod in pods.drain(..) {
-		match pod.layer_id {
-			Some(layer_id) => {
-				pods_by_layer.insert(layer_id, pod);
-			}
-			None => warm_pods.push(pod),
-		}
-	}
 	if layer_ids.is_empty() {
-		return Ok((Vec::new(), warm_pods));
+		pods.retain(|p| p.layer_id.is_none());
+		heartbeat::overlay(tx, &mut pods, &mut []).await?;
+		return Ok((Vec::new(), pods));
 	}
 	let sorted = crate::database::lock_order::SortedIds::new(layer_ids.iter().copied());
 	let layers: Vec<TaskLayer> = crate::database::lock_order::queries::query_all_models(
@@ -646,6 +641,18 @@ pub(super) async fn load_for_purge(
 			.or_default()
 			.push(checkpoint);
 	}
+	let mut layers = layers;
+	heartbeat::overlay(tx, &mut pods, &mut layers).await?;
+	let mut pods_by_layer = std::collections::BTreeMap::<Uuid, TaskPod>::new();
+	let mut warm_pods = Vec::new();
+	for pod in pods {
+		match pod.layer_id {
+			Some(layer_id) => {
+				pods_by_layer.insert(layer_id, pod);
+			}
+			None => warm_pods.push(pod),
+		}
+	}
 	let rows = layers
 		.into_iter()
 		.map(|layer| {
@@ -672,6 +679,8 @@ pub(super) async fn apply_warm_row(
 ) -> Result<Option<TaskPod>> {
 	let now = clock(now);
 	let pod_id = row.id;
+	let mut row = row;
+	heartbeat::recheck(tx, &mut row, None, now).await?;
 	let before = pod_of(&row)?;
 	let (pod, commands, ignored) = before.next_warm(observation, now);
 	if let Some(why) = ignored {
@@ -947,6 +956,10 @@ pub(crate) async fn apply_rows(
 	now: DateTime<Utc>,
 ) -> Result<Applied> {
 	let now = clock(now);
+	let mut rows = rows;
+	if let Some(pod) = &mut rows.pod {
+		heartbeat::recheck(tx, pod, Some(&mut rows.layer), now).await?;
+	}
 	let slot = slot_of(&rows)?;
 	let step = lifecycle::next(&slot, event, now).map_err(refused)?;
 	if let Some(why) = step.ignored {
@@ -1449,7 +1462,7 @@ pub(super) async fn load_warm(tx: &mut Transaction, pod_id: Uuid) -> Result<Opti
 	let tx = locked.tx();
 	let behavior = crate::database::sweep::active()
 		.then_some(crate::database::lock_order::NonBlocking::Nowait);
-	crate::database::lock_order::queries::query_optional_model(
+	let mut row: Option<TaskPod> = crate::database::lock_order::queries::query_optional_model(
 		&mut **tx,
 		crate::database::lock_order::LockResource::ExecutionTaskPods,
 		vec![crate::database::lock_order::LockKey::Uuid(pod_id)],
@@ -1463,7 +1476,9 @@ pub(super) async fn load_warm(tx: &mut Transaction, pod_id: Uuid) -> Result<Opti
 			.and_where(reinhardt::query::Expr::col("task_id").is_null())
 			.to_owned(),
 	)
-	.await
+	.await?;
+	heartbeat::overlay(&mut **tx, row.as_mut_slice(), &mut []).await?;
+	Ok(row)
 }
 
 async fn store_warm(
@@ -1487,15 +1502,7 @@ pub(crate) async fn apply_warm(
 	let Some(row) = load_warm(tx, pod_id).await? else {
 		return Ok(None);
 	};
-	let before = pod_of(&row)?;
-	let (pod, commands, ignored) = before.next_warm(observation, now);
-	if let Some(why) = ignored {
-		count_ignored(why, &Event::Tick, None, Some(pod_id));
-	}
-	if pod == before && commands.is_empty() {
-		return Ok(Some(row));
-	}
-	store_warm(tx, row, &pod, &commands, now).await
+	apply_warm_row(&mut **tx, row, observation, now).await
 }
 
 /// Retire a Warm Pod: it drains and is forgotten once it stopped.
@@ -1561,6 +1568,8 @@ pub(crate) async fn adopt_warm(
 	{
 		return Ok(false);
 	}
+	let mut row = row;
+	heartbeat::overlay(&mut **tx, std::slice::from_mut(&mut row), &mut []).await?;
 	rows.pod = Some(row);
 	Ok(true)
 }

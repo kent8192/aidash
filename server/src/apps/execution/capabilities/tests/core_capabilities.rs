@@ -172,10 +172,24 @@ impl CoreFixture {
 			use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 			#[cfg(feature = "capability-runtime-tests")]
 			if let Some(id) = self.runtime_space {
-				use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;
+				use aidash_application::ports::capabilities::execution_pod::{
+					ExecutionPodError, ExecutionPodErrorCode, ExecutionPodRuntime,
+				};
 				let runner = self.task_pod_runner();
 				aidash_server::database::run_owner(aidash_server::database::run_root(
-					async |outside| runner.delete(outside, &id.to_string()).await,
+					async |outside| {
+						let space = id.to_string();
+						for delay in [1, 2, 4, 8, 16] {
+							match runner.delete(outside, &space).await {
+								Err(ExecutionPodError::Remote {
+									code: ExecutionPodErrorCode::PurgeUnconfirmed,
+									..
+								}) => tokio::time::sleep(std::time::Duration::from_secs(delay)).await,
+								result => return result,
+							}
+						}
+						runner.delete(outside, &space).await
+					},
 				))
 				.await
 				.unwrap();

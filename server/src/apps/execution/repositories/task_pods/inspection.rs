@@ -497,8 +497,6 @@ pub(super) async fn purge(
 	task: Uuid,
 	preserve_result: bool,
 ) -> Result<()> {
-	locks::before_delete(&mut **tx, space, task).await?;
-	locks::versions(&mut **tx, space).await?;
 	let Some(found) = TaskLayer::objects()
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
 		.filter(TaskLayer::field_task_id().eq(task))
@@ -509,6 +507,12 @@ pub(super) async fn purge(
 	else {
 		return Ok(());
 	};
+	// Acquire the Scratch Space advisory lock before locking task-pod rows so
+	// lifecycle::load's space lock follows the canonical order even when purge
+	// is called directly without clear_ended.
+	locks::space(&mut **tx, &found.tenant, space).await?;
+	locks::before_delete(&mut **tx, space, task).await?;
+	locks::versions(&mut **tx, space).await?;
 	let Some(mut rows) = lifecycle::load(tx, found.id).await? else {
 		return Ok(());
 	};
