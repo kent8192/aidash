@@ -1142,6 +1142,9 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 	#[case] task_already_failed: bool,
 	#[case] terminal_status: &str,
 ) {
+	use aidash_application::ports::execution::ExecutionStore;
+	use aidash_domain::context::ContextEvent;
+
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
@@ -1220,6 +1223,8 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 	);
 	let saved = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	assert_eq!(saved.state.tool().unwrap().abandoning, abandoning);
+	let reply_seq = saved.context.journal.head + 1;
+	let reply_epoch = saved.state.tool().unwrap().response_epoch;
 	if task_already_failed {
 		// Simulate the worker stopping after committing the Task's message.
 		let result = Home::new(f.clone(), leased)
@@ -1286,6 +1291,21 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 			.as_str(),
 		terminal_status
 	);
+	let journal = ExecutionStore::context_journal(
+		&f.store.for_run(TEST_FIXTURE),
+		run.id,
+		reply_seq,
+		reply_seq + 1,
+	)
+	.await
+	.unwrap();
+	assert_eq!(journal.len(), 1);
+	assert_eq!(journal[0].seq, reply_seq);
+	assert!(matches!(
+		&journal[0].event,
+		ContextEvent::Assistant { epoch, text, calls, .. }
+			if *epoch == reply_epoch && text == "Done." && calls.is_empty()
+	));
 	assert_eq!(
 		f.store
 			.task(&TEST_FIXTURE, run.task_id)

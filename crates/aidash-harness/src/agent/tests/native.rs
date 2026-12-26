@@ -575,6 +575,66 @@ async fn a_native_final_answer_is_a_model_turn_without_calls(mut fixture: Fixtur
 	);
 }
 
+#[rstest]
+#[case::retry(false)]
+#[case::home_already_committed(true)]
+#[tokio::test]
+async fn recovering_a_fenced_completion_journals_one_citable_answer(
+	mut fixture: Fixture,
+	#[case] home_committed: bool,
+) {
+	use aidash_domain::memory::{closing::eligible_ranges, journal_coverage::Coverage};
+
+	// One accepted inference, followed by a temporary refusal at Home.complete.
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	let (_, mut checkpoint) = last_write(&fixture);
+	let epoch = checkpoint.state.tool().unwrap().response_epoch;
+	let seq = checkpoint.context.journal.head + 1;
+	*fixture.backend.0.complete_error.lock().unwrap() =
+		Some(Error::TemporaryDatabase("completion lock timeout".into()));
+	assert!(matches!(
+		advance_sources(&mut fixture).await,
+		Err(Error::TemporaryDatabase(_))
+	));
+
+	// begin_final_completion saved the draft and flag. Drop the first
+	// worker's in-memory history, including its unsaved Assistant event.
+	checkpoint.state.tool_mut().unwrap().finalizing = true;
+	checkpoint.context.final_completion = fixture.run.context.final_completion.take();
+	if home_committed {
+		// A retry reached Home but the worker stopped before saving the Run.
+		fixture
+			.backend
+			.complete(
+				&checkpoint.completion_key(),
+				checkpoint.context.final_completion.as_deref().unwrap(),
+				&[],
+			)
+			.await
+			.unwrap();
+	}
+	fixture.run = checkpoint;
+	advance_sources(&mut fixture).await.unwrap();
+
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 1);
+	assert_eq!(*fixture.backend.0.published.lock().unwrap(), ["Completed task"]);
+	let journal = fixture
+		.backend
+		.context_journal(fixture.run.id, seq, u64::MAX)
+		.await
+		.unwrap();
+	assert_eq!(
+		journal,
+		[aidash_domain::context::HistoryEntry::new(
+			seq,
+			turn(epoch, "Completed task", &[])
+		)]
+	);
+	assert_eq!(eligible_ranges(&journal, &Coverage::default()), [seq..=seq]);
+}
+
 /// The Card Writer reads the Run in Settle Wait, which keeps the final response.
 #[rstest]
 fn the_final_answer_is_found_in_settle_wait(mut fixture: Fixture) {
