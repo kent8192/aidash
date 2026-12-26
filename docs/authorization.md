@@ -232,6 +232,13 @@ Node records have `state` (`live`, `deleted`, `deleting` or `purged`), an option
 `storage_retained_until_purge`. That boolean flags the retention lifecycle before
 physical purge; it is not a byte measurement or a price.
 
+Management lists and lifecycle responses report `retained_storage_bytes`.
+The ordinary selector returns `null` for this field. The total counts logical
+files, so separate files can share a blob and each contribute its size.
+Each retained Drive file version counts once, including history and trash.
+Moving a Drive during the deletion grace period transfers its bytes to the
+receiving Node, even if the original Node is later restored.
+
 `POST /api/tenants/{tenant}/nodes` with `{"label":…}` creates a Node under
 `node.create`, answers 201, and answers 403 `node_limit_reached` when the live
 Node count reaches `nodes_per_tenant` or the Tier's limit, whichever is lower.

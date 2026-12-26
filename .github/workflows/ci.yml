@@ -125,7 +125,7 @@ jobs:
           python3 -m unittest discover -s scripts -p test_e2e_work_queue_stop_settle.py
       - name: Check migrations, crate boundaries, conductor journal rules and file rules without a build or database
         if: steps.release_check.outputs.is_release == 'false'
-        run: python3 scripts/static_checks.py all
+        run: python3 scripts/static_checks.py all --jobs 4
   gcp-infrastructure:
     name: GCP infrastructure
     needs: scope
