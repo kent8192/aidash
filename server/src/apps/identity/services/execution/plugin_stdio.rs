@@ -133,6 +133,13 @@ impl StdioPluginHost for StdioHost {
 				let outer = self.access.read().await;
 				let mut access = Access::under_lease(outer.active_ref()?).await?;
 				let result = async {
+					// `register_stdio` writes the Run, which comes before its
+					// Scratch Space (ADR 0256).
+					crate::apps::execution::models::RunInput::hold_run(
+						&mut **access.tx,
+						self.run.id,
+					)
+					.await?;
 					let context = pods::context_under_lease(
 						&self.store,
 						&mut access,

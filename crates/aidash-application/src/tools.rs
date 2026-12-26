@@ -1260,8 +1260,8 @@ pub fn after_kept_step(
 		other => other,
 	}
 }
-/// The one refusal raised after an effect: a delegation whose later step failed once the target
-/// Node had acted. Its outcome is unknown, so it becomes a receipt rather than "nothing ran".
+/// The refusals a delegation raises once the target Node has acted, or may have. Their outcome
+/// is unknown, so they become a receipt rather than "nothing ran".
 fn after_remote_effect(task: uuid::Uuid, result: Result<Value>) -> Result<Value> {
 	let Err(Error::ToolRefused(refusal)) = result else {
 		return result;
@@ -1276,6 +1276,9 @@ fn after_remote_effect(task: uuid::Uuid, result: Result<Value>) -> Result<Value>
 			})
 			.receipt("uncertain"),
 		),
+		ReceiptRefusal::Coordination(coordination::Refusal::Task(
+			unanswered @ TaskRefusal::AdmissionUnanswered { .. },
+		)) => Ok(coordination::Refusal::Task(unanswered).receipt("uncertain")),
 		other => Err(Error::ToolRefused(Box::new(other))),
 	}
 }
