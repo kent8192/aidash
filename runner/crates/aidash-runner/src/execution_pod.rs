@@ -120,6 +120,12 @@ fn live_incarnation(pod: &Pod, uid: &str) -> Reply<()> {
 	Ok(())
 }
 /// Whether the journal still proves the admission of the Pod `uid`.
+fn guard_matches_command(state: &Value, record: &Value) -> bool {
+	record["pod_uid"].as_str().is_some_and(|uid| {
+		!uid.is_empty() && state["pod_uid"] == uid && state["guard"]["pod_uid"] == uid
+	})
+}
+
 fn already_admitted(state: &Value, uid: &str, claim_uid: Option<&str>) -> bool {
 	state["admitted"] == true
 		&& state["admitted_pod_uid"] == uid
@@ -556,7 +562,25 @@ impl Controller {
 		let uid = field(&record, "pod_uid")?.to_owned();
 		let running = self.pod(&pod).await?.and_then(|p| p.metadata.uid);
 		if running.as_ref() != Some(&uid) {
-			let lost = self.amend(id, |r| self.settle_lost(r)).await?;
+			// API deletion does not prove the sandbox ended. Ask only
+			// the recorded node guard about this exact Pod incarnation.
+			let Ok(state) = read(&self.space_file(&pod)) else {
+				return Ok(Look::Unconfirmed(record));
+			};
+			if !guard_matches_command(&state, &record)
+				|| (state["guard_terminated"] != true
+					&& self.confirm_guard_stop(&state).await.is_err())
+			{
+				return Ok(Look::Unconfirmed(record));
+			}
+			let lost = self
+				.amend(id, |r| {
+					if !guard_matches_command(&state, r) {
+						return Err(fail("termination_unconfirmed"));
+					}
+					self.settle_lost(r)
+				})
+				.await?;
 			return Ok(Look::Recorded(lost));
 		}
 		let mut asked = true;
@@ -1595,6 +1619,19 @@ impl Controller {
 		};
 		tokio::time::timeout(wait, gone).await.is_ok()
 	}
+	async fn confirm_guard_stop(&self, state: &Value) -> Reply<()> {
+		let mut proof = state["guard"].clone();
+		if proof["pod_uid"] != state["pod_uid"] {
+			return Err(fail("termination_unconfirmed"));
+		}
+		let guard = self.guard_name(field(&proof, "cluster_node")?).await?;
+		proof["action"] = json!("terminate");
+		if self.guard_call(&guard, &proof).await?["termination_confirmed"] != true {
+			return Err(fail("termination_unconfirmed"));
+		}
+		Ok(())
+	}
+
 	/// Stop the Pod of `b` with the node guard's proof, and settle its journal.
 	/// Its volume stays.
 	pub(crate) async fn stop_pod(&self, b: &Value) -> Reply<()> {
@@ -1625,15 +1662,7 @@ impl Controller {
 		}
 		if !state["guard"].is_null() && state["guard_terminated"] != true {
 			self.closing(&path, &mut state, b)?;
-			let mut proof = state["guard"].clone();
-			if proof["pod_uid"] != state["pod_uid"] {
-				return Err(fail("termination_unconfirmed"));
-			}
-			let guard = self.guard_name(field(&proof, "cluster_node")?).await?;
-			proof["action"] = json!("terminate");
-			if self.guard_call(&guard, &proof).await?["termination_confirmed"] != true {
-				return Err(fail("termination_unconfirmed"));
-			}
+			self.confirm_guard_stop(&state).await?;
 			state["guard_terminated"] = json!(true);
 			save(&path, &state).map_err(unwritten)?;
 		}
@@ -1649,6 +1678,9 @@ impl Controller {
 		let holder = json!(self.pod(&name).await?.and_then(|p| p.metadata.uid));
 		for mut r in self.records()? {
 			if r["pod"] == name && active(&r) && (holder.is_null() || r["pod_uid"] != holder) {
+				if state["guard_terminated"] != true || !guard_matches_command(&state, &r) {
+					return Err(fail("termination_unconfirmed"));
+				}
 				self.settle_lost(&mut r)?
 			}
 		}
@@ -1941,6 +1973,25 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[test]
+	fn a_missing_or_replaced_pod_is_not_a_command_stop_proof() {
+		let record = json!({"pod_uid":"old"});
+		assert!(!guard_matches_command(&json!({}), &record));
+		assert!(!guard_matches_command(&json!({"pod_uid":"old"}), &record));
+		assert!(!guard_matches_command(
+			&json!({"pod_uid":"old","guard":{"pod_uid":"new"}}),
+			&record
+		));
+		assert!(!guard_matches_command(
+			&json!({"pod_uid":"new","guard":{"pod_uid":"old"}}),
+			&record
+		));
+		assert!(guard_matches_command(
+			&json!({"pod_uid":"old","guard":{"pod_uid":"old"}}),
+			&record
+		));
+	}
+
 	#[test]
 	fn result_requires_authentication_and_matching_operation_and_run() {
 		let key = "secret";
