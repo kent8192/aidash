@@ -546,6 +546,7 @@ fn carried_seats(
 						request: id.to_string(),
 					})],
 					words: vec![aidash_domain::agent_result::Said {
+						producers: Vec::new(),
 						by: aidash_domain::agent_result::Writer::Agent,
 						text: request.text().to_string(),
 					}],

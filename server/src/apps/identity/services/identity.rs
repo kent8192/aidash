@@ -626,6 +626,16 @@ impl HttpSession {
 				)
 				.await?;
 		}
+		self.current_local(tx, lock).await
+	}
+
+	/// The request already checked its upstream session before opening
+	/// the administrator transaction. Serialize only with local changes.
+	pub(crate) async fn current_local(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		lock: bool,
+	) -> Result<()> {
 		let mut query = Query::select();
 		query
 			.column(Alias::new("id"))

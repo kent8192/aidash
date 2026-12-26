@@ -1840,6 +1840,7 @@ pub(super) async fn invoke(
 /// this order (ADR 0240 Section 6).
 async fn hold_card(access: &mut Access, run: &Run) -> Result<()> {
 	let card = requests::call_card(&mut **access.tx, run).await?;
+	teams::hold_policy(access).await?;
 	if !crate::apps::execution::models::CardHead::lock_ordered(&mut **access.tx, card).await? {
 		return Err(Error::NotFound("The Card is gone.".into()));
 	}

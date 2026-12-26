@@ -348,7 +348,7 @@ async fn find_candidates(
 		);
 	}
 	stmt.order_by(("execution_task_pods", "storage_bytes"), Order::Desc)
-		.order_by(("execution_task_layers", "last_active_at"), Order::Asc);
+		.order_by_expr(heartbeat::activity(), Order::Asc);
 	let rows = query(&stmt.to_string(PostgresQueryBuilder))
 		.fetch_all(&mut *tx)
 		.await?;

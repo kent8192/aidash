@@ -1242,6 +1242,7 @@ mod tests {
 						}),
 					],
 					words: vec![crate::agent_result::Said {
+						producers: Vec::new(),
 						by: crate::agent_result::Writer::Unrecorded,
 						text: "Finish part 2".into(),
 					}],

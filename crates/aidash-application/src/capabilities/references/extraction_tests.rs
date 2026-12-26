@@ -15,6 +15,12 @@ enum Runner {
 	Completes,
 	TruncatesSummary,
 	DiskFull,
+	/// Rejects the final staging/start chunk with `runner_disk_full`, simulating ENOSPC at begin_work.
+	DiskFullOnFinalChunk,
+	/// Reports `running` with `disk_wait_reason` on GET, simulating a poll-only client observing BeginWork wait.
+	BeginWorkDiskFullOnPoll,
+	/// Reports `finishing` with `disk_wait_reason` on GET, simulating ENOSPC at settle_work.
+	SettlingDiskFull,
 	/// Refuses document endpoints with `pod_unavailable` (e.g., legacy cutover evidence).
 	Unavailable,
 	/// Loses its record of this many extractions after accepting them.
@@ -203,6 +209,17 @@ impl ReferenceRepository for Shared {
 					body["operation_id"].as_str().unwrap().to_owned(),
 					body.clone(),
 				);
+				if state.runner == Runner::DiskFullOnFinalChunk
+					&& body["operation"]["mode"] != "count"
+					&& end == ORIGINAL.len() as u64
+				{
+					return Err(Error::Runner(Box::new(RunnerRefusal {
+						code: ExecutionPodErrorCode::RunnerDiskFull,
+						message: "the Runner state volume /state has no space left to start work"
+							.into(),
+						call: None,
+					})));
+				}
 				if state.runner == Runner::LosesReply && body["operation"]["mode"] != "count" {
 					state.runner = Runner::Completes;
 					return Err(Error::upstream(
@@ -261,6 +278,24 @@ impl ReferenceRepository for Shared {
 			("GET", _) if matches!(state.runner, Runner::Loses(times) if state.sent.len() <= times as usize) => {
 				Ok(json!({"status":"absent"}))
 			}
+			("GET", path) if state.runner == Runner::BeginWorkDiskFullOnPoll => Ok(json!({
+				"profile": "document",
+				"operation_id": path.rsplit('/').next(),
+				"writer_frozen": false,
+				"acknowledged": false,
+				"status": "running",
+				"termination_confirmed": false,
+				"disk_wait_reason": "the Runner state volume /state has no space left to start work"
+			})),
+			("GET", path) if state.runner == Runner::SettlingDiskFull => Ok(json!({
+				"profile": "document",
+				"operation_id": path.rsplit('/').next(),
+				"writer_frozen": false,
+				"acknowledged": false,
+				"status": "finishing",
+				"termination_confirmed": false,
+				"disk_wait_reason": "the Runner state volume /state has no space left to settle"
+			})),
 			("GET", _) => {
 				let summary = Summary {
 					state: "ready".into(),
@@ -523,11 +558,134 @@ async fn a_runner_with_room_again_clears_the_reason_it_waited_for() {
 	{
 		let mut state = shared.0.lock().unwrap();
 		assert_eq!(state.record.data["extraction_state"], "runner_disk_full");
+		assert!(state.record.data["disk_retry_at"].as_i64().unwrap() > Utc::now().timestamp());
 		state.runner = Runner::Completes;
 	}
+	pass(&shared).await.unwrap();
+	{
+		let mut state = shared.0.lock().unwrap();
+		assert!(state.sent.is_empty());
+		state.record.data["disk_retry_at"] = json!(0);
+	}
 	let record = drive_until_ready(&shared).await;
+	assert_eq!(
+		shared.0.lock().unwrap().sent,
+		vec![Uuid::from_u128(9).to_string()]
+	);
+	assert!(record.data["disk_retry_at"].is_null());
 	assert_eq!(record.data["extraction_state"], "ready");
 	assert_eq!(record.data["extraction_reason"], Value::Null);
+}
+
+#[tokio::test]
+async fn disk_full_at_begin_work_and_settle_work_backs_off_and_completes_once() {
+	// Pass 1 counts pages and commits the immutable DocumentJob intent.
+	let shared = shared(Runner::Completes);
+	pass(&shared).await.unwrap();
+	assert_eq!(
+		shared.0.lock().unwrap().record.data["dispatch_pending"],
+		true
+	);
+
+	// Pass 2 hits RunnerDiskFull on the final chunk (verifying -> running begin_work ENOSPC).
+	shared.0.lock().unwrap().runner = Runner::DiskFullOnFinalChunk;
+	pass(&shared).await.unwrap();
+	{
+		let mut state = shared.0.lock().unwrap();
+		assert_eq!(state.record.data["extraction_state"], "runner_disk_full");
+		assert_eq!(state.record.data["dispatch_pending"], true);
+		assert!(state.record.data["disk_retry_at"].as_i64().unwrap() > Utc::now().timestamp());
+		assert!(
+			state.record.data["extraction_reason"]
+				.as_str()
+				.unwrap()
+				.contains("/state has no space left to start work")
+		);
+		// Re-enable dispatch and expire the backoff timer, but keep settlement disk-full.
+		state.runner = Runner::SettlingDiskFull;
+		state.record.data["disk_retry_at"] = json!(0);
+	}
+
+	// Pass 3 dispatches cleanly (`running`), clearing runner_disk_full and setting dispatch_pending=false.
+	pass(&shared).await.unwrap();
+	assert_eq!(
+		shared.0.lock().unwrap().record.data["dispatch_pending"],
+		false
+	);
+
+	// Pass 4 polls GET and observes status="finishing" with disk_wait_reason -> persists backoff.
+	pass(&shared).await.unwrap();
+	{
+		let mut state = shared.0.lock().unwrap();
+		assert_eq!(state.record.state, "extracting");
+		assert_eq!(state.record.data["extraction_state"], "runner_disk_full");
+		assert_eq!(state.record.data["dispatch_pending"], false);
+		assert!(state.record.data["disk_retry_at"].as_i64().unwrap() > Utc::now().timestamp());
+		assert!(
+			state.record.data["extraction_reason"]
+				.as_str()
+				.unwrap()
+				.contains("/state has no space left to settle")
+		);
+		// While disk_retry_at is in the future, another sweep pass stays backed off.
+		state.runner = Runner::Completes;
+	}
+	pass(&shared).await.unwrap();
+	assert_eq!(shared.0.lock().unwrap().record.state, "extracting");
+
+	// Expire backoff: GET now returns the confirmed completed receipt and clears disk wait state.
+	shared.0.lock().unwrap().record.data["disk_retry_at"] = json!(0);
+	let record = drive_until_ready(&shared).await;
+	assert_eq!(record.state, "ready");
+	assert_eq!(record.data["extraction_state"], "ready");
+	assert_eq!(record.data["extraction_reason"], Value::Null);
+	assert!(record.data["disk_retry_at"].is_null());
+	assert_eq!(record.data["result_digest"], "proof");
+	assert_eq!(
+		shared.0.lock().unwrap().record.data["operation_id"],
+		json!(Uuid::from_u128(9))
+	);
+}
+
+#[tokio::test]
+async fn poll_only_reference_recovers_from_begin_work_disk_wait_without_redispatch() {
+	// Pass 1 plans the operation; Pass 2 simulates an overlapping replay receiving
+	// status="running" which persists dispatch_pending=false (poll-only mode).
+	let shared = shared(Runner::Completes);
+	pass(&shared).await.unwrap();
+	pass(&shared).await.unwrap();
+	assert_eq!(
+		shared.0.lock().unwrap().record.data["dispatch_pending"],
+		false
+	);
+	assert_eq!(shared.0.lock().unwrap().sent.len(), 1);
+
+	// The Runner then enters BeginWork disk wait; GET reports running + disk_wait_reason.
+	shared.0.lock().unwrap().runner = Runner::BeginWorkDiskFullOnPoll;
+	pass(&shared).await.unwrap();
+	{
+		let mut state = shared.0.lock().unwrap();
+		assert_eq!(state.record.state, "extracting");
+		assert_eq!(state.record.data["extraction_state"], "runner_disk_full");
+		assert_eq!(state.record.data["dispatch_pending"], false);
+		assert!(state.record.data["disk_retry_at"].as_i64().unwrap() > Utc::now().timestamp());
+		assert!(
+			state.record.data["extraction_reason"]
+				.as_str()
+				.unwrap()
+				.contains("/state has no space left to start work")
+		);
+		// Disk frees and Runner's own background continuation completes the job.
+		state.runner = Runner::Completes;
+		state.record.data["disk_retry_at"] = json!(0);
+	}
+
+	let record = drive_until_ready(&shared).await;
+	assert_eq!(record.state, "ready");
+	assert_eq!(record.data["extraction_state"], "ready");
+	assert_eq!(record.data["extraction_reason"], Value::Null);
+	assert!(record.data["disk_retry_at"].is_null());
+	assert_eq!(shared.0.lock().unwrap().sent.len(), 1);
 }
 
 #[tokio::test]

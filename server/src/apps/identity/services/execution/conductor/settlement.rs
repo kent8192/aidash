@@ -3,6 +3,7 @@
 //! when every destination is unambiguous; otherwise its work is Orphaned Work
 //! and the team fails.
 use super::*;
+use crate::database::lock_order::LockMode;
 use crate::{
 	apps::execution::{models::RunInput, services::input_ledger::closing},
 	store::Store,
@@ -98,39 +99,70 @@ pub(crate) struct LockedCard {
 	pub(super) team: Saved,
 }
 
-/// Team tools and stops lock the Card before member Tasks and Runs. A
-/// simultaneous cancellation must follow the same order, before any event.
-pub(crate) async fn lock_card(
+async fn lock_card_in_mode(
 	tx: &mut native::Transaction,
 	task: Uuid,
+	mode: LockMode,
 ) -> Result<Option<LockedCard>> {
-	let card: Option<Uuid> = native::query_scalar(
-		&Query::select()
-			.expr(reinhardt::query::Func::coalesce(vec![
-				Expr::col(("tasks", "node_handoff_card_id")).into(),
-				Expr::col(("threads", "card_thread_id")).into(),
-			]))
-			.from("tasks")
-			.inner_join(
-				"threads",
-				Expr::col(("threads", "id")).equals(("tasks", "thread_id")),
-			)
-			.and_where(Expr::col(("tasks", "id")).eq(Expr::value(task)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await?
-	.flatten();
+	let Some((card, thread_id, queue_item_root)) =
+		native::query_as::<(Option<Uuid>, Uuid, Option<Uuid>)>(
+			&Query::select()
+				.expr_as(
+					reinhardt::query::Func::coalesce(vec![
+						Expr::col(("tasks", "node_handoff_card_id")).into(),
+						Expr::col(("threads", "card_thread_id")).into(),
+					]),
+					Alias::new("card"),
+				)
+				.column(("tasks", "thread_id"))
+				.column(("tasks", "work_queue_item_task_id"))
+				.from("tasks")
+				.inner_join(
+					"threads",
+					Expr::col(("threads", "id")).equals(("tasks", "thread_id")),
+				)
+				.and_where(Expr::col(("tasks", "id")).eq(Expr::value(task)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.columns(&["card", "thread_id", "work_queue_item_task_id"])
+		.fetch_optional(&mut **tx)
+		.await?
+	else {
+		return Ok(None);
+	};
+	// An Item Task running in the Card's own Thread has no `card_thread_id`,
+	// so match `work_queues::settle_in_tx_inner` and lock the Card before
+	// `finalization::task` takes `KeyShare` on that Thread row.
+	let card = card.or_else(|| (queue_item_root == Some(task)).then_some(thread_id));
 	let Some(card) = card else {
 		return Ok(None);
 	};
-	let Some(tenant) = lock_card_thread(tx, card).await? else {
+	let Some(tenant) = lock_card_thread_in_mode(tx, card, mode).await? else {
 		return Ok(None);
 	};
 	let Some(team) = super::journal::read(&mut **tx, card).await? else {
 		return Ok(None);
 	};
 	Ok(Some(LockedCard { card, tenant, team }))
+}
+
+/// Team tools and stops lock the Card before member Tasks and Runs. A
+/// simultaneous cancellation must follow the same order, before any event.
+pub(crate) async fn lock_card(
+	tx: &mut native::Transaction,
+	task: Uuid,
+) -> Result<Option<LockedCard>> {
+	lock_card_in_mode(tx, task, LockMode::Share).await
+}
+
+/// A successful Node completion routes its result under lock_open_root in
+/// this same transaction. Take that mode first, before locking the Task,
+/// because a later upgrade from SHARE is forbidden (ADR 0256).
+pub(crate) async fn lock_card_for_node_return(
+	tx: &mut native::Transaction,
+	task: Uuid,
+) -> Result<Option<LockedCard>> {
+	lock_card_in_mode(tx, task, LockMode::NoKeyUpdate).await
 }
 
 /// Waits for the right to write the Card's team state (ADR 0222), then
@@ -144,6 +176,14 @@ pub(crate) async fn lock_card(
 pub(crate) async fn lock_card_thread(
 	tx: &mut native::Transaction,
 	card: Uuid,
+) -> Result<Option<String>> {
+	lock_card_thread_in_mode(tx, card, LockMode::Share).await
+}
+
+async fn lock_card_thread_in_mode(
+	tx: &mut native::Transaction,
+	card: Uuid,
+	mode: LockMode,
 ) -> Result<Option<String>> {
 	let Some(tenant) = crate::apps::workspaces::models::Thread::tenant_in(&mut **tx, card).await?
 	else {
@@ -162,7 +202,7 @@ pub(crate) async fn lock_card_thread(
 			&mut **tx,
 			crate::database::lock_order::LockResource::Threads,
 			vec![crate::database::lock_order::LockKey::Uuid(card)],
-			crate::database::lock_order::LockMode::Share,
+			mode,
 			Query::select()
 				.column(Alias::new("tenant"))
 				.from("threads")

@@ -1202,6 +1202,45 @@ async fn seeding_installs_and_repairs_legacy_agent_discovery() {
 }
 
 #[tokio::test]
+async fn upgraded_conductor_pins_resolve_without_installing_historical_agents_on_fresh_nodes() {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let mut writer = Writer::default();
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	for version in ["0.1.0", "0.1.1", "0.1.2"] {
+		assert!(!agent_subjects().any(|pair| pair == (conductor::ID, version)));
+		for mut old in conductor::definitions_for_version(NODE, version).unwrap() {
+			assert!(matches!(
+				writer.definition(&old.id, version).await,
+				Err(crate::Error::NotFound(_))
+			));
+			old.config["instructions"] = json!("Earlier deployment");
+			writer.insert_definition(&old).await.unwrap();
+		}
+	}
+	let pins: Vec<_> = pinned_declarations(&validation, NODE).unwrap().collect();
+	for _ in 0..2 {
+		seed(&mut writer, &validation, NODE).await.unwrap();
+		for version in ["0.1.0", "0.1.1", "0.1.2"] {
+			for id in [conductor::ID, conductor::GUIDE] {
+				let pinned = pins
+					.iter()
+					.find(|entry| entry.id == id && entry.version == version)
+					.expect("the build can serve this exact historical pin");
+				assert_eq!(&writer.definition(id, version).await.unwrap(), pinned);
+				assert_ne!(pinned.config["instructions"], "Earlier deployment");
+				if id == conductor::ID {
+					assert_eq!(pinned.config["bindings"][0]["target"]["version"], version);
+					assert_eq!(
+						pinned.config["bindings"][0]["target"]["id"],
+						conductor::GUIDE
+					);
+				}
+			}
+		}
+	}
+}
+
+#[tokio::test]
 async fn seeding_replaces_an_old_file_reader_variant_with_the_builds() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let current = pdf_reader_declaration(&validation, NODE).unwrap();

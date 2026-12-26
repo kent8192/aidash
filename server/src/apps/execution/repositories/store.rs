@@ -3385,7 +3385,11 @@ impl Store {
 		received: Option<&SettlementRecord>,
 	) -> Result<(Task, aidash_domain::deliverable::Completion)> {
 		nonempty(key, "idempotency key")?;
-		let card = settlement::lock_card(tx, id).await?;
+		let card = if remote_run_fence.is_some() && !completion.failed() {
+			settlement::lock_card_for_node_return(tx, id).await?
+		} else {
+			settlement::lock_card(tx, id).await?
+		};
 		let t = finalization::task(tx, id).await?;
 		if t.owner.as_deref() != Some(owner) {
 			return Err(Error::Unauthorized);
@@ -3533,11 +3537,7 @@ impl Store {
 				.report
 				.extend(aidash_domain::unassigned::abandoned_report(&given_up));
 		}
-		let unresolved: bool = {
-			let query_bind_1 = id;
-			crate::database::native::query_scalar(&reinhardt::query::Query::select().expr(SimpleExpr::CustomWithExpr("(EXISTS(SELECT 1 FROM tasks WHERE parent_id = ? AND NOT status IN ('COMPLETED', 'ABANDONED')))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()])).to_string(reinhardt::query::PostgresQueryBuilder)).scalar_one(&mut **tx).await?
-		};
-		if unresolved {
+		if TaskRecord::unfinished_children(tx.as_mut(), id).await? {
 			return Err(Error::Conflict("task has unresolved children".into()));
 		}
 		if let Some((run_id, through_seq)) = remote_run_fence {
@@ -4328,6 +4328,12 @@ impl Store {
 						}
 						current.state.tool_mut()?.finalizing = true;
 						current.state.tool_mut()?.abandoning = run.state.tool()?.abandoning.clone();
+						// Freeze and crash recovery read this row before the worker's
+						// next save. The answer alone lacks the Home's verdict identity.
+						current
+							.context
+							.goal_judging
+							.clone_from(&run.context.goal_judging);
 						current.context.final_completion = run.context.final_completion.clone();
 						current.context.final_settlement = None;
 						let changed = {
@@ -5357,7 +5363,6 @@ impl Store {
 		}
 		if effects.close_terminal_resources {
 			super::subnodes::lock_for_end(tx, saved.id).await?;
-			InferenceUsage::abandon_at_end(tx.as_mut(), saved.id).await?;
 			HumanRequestRecord::close_for_run(tx.as_mut(), saved.id).await?;
 			crate::authorization::execution::conductor::journal::record_run_ended_in(
 				&mut **tx,
@@ -5809,7 +5814,6 @@ tx.as_mut(),
 			}
 			crate::apps::execution::models::RunLease::release(tx.as_mut(), run.id, worker).await?;
 		};
-		InferenceUsage::abandon_at_end(tx.as_mut(), run.id).await?;
 		let wakes = super::interventions::transition(
 			&mut **tx,
 			run.id,

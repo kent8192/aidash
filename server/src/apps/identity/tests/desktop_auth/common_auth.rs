@@ -28,6 +28,9 @@ struct AuthenticationPeer {
 	browser_expired: Arc<AtomicBool>,
 	global_logout: Arc<AtomicBool>,
 	method_count_reads: Arc<AtomicUsize>,
+	interactive_calls: Arc<AtomicUsize>,
+	interactive_barrier:
+		Arc<std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
 	lifecycle: Arc<std::sync::Mutex<Lifecycle>>,
 }
 #[derive(Default)]
@@ -48,6 +51,8 @@ impl AuthenticationPeer {
 			browser_expired: Arc::new(false.into()),
 			global_logout: Arc::new(false.into()),
 			method_count_reads: Arc::new(AtomicUsize::new(0)),
+			interactive_calls: Arc::new(AtomicUsize::new(0)),
+			interactive_barrier: Default::default(),
 			lifecycle: Default::default(),
 		}
 	}
@@ -76,6 +81,12 @@ impl AuthenticationValidity for AuthenticationPeer {
 		let session = Uuid::parse_str(&request.product_session_id).unwrap();
 		assert_eq!(request.external_identity_id, self.source.to_string());
 		assert_eq!(request.product_client_id, "fixture");
+		self.interactive_calls.fetch_add(1, Ordering::SeqCst);
+		let barrier = self.interactive_barrier.lock().unwrap().take();
+		if let Some((started, release)) = barrier {
+			started.notify_one();
+			release.notified().await;
+		}
 		let active = !self.global_logout.load(Ordering::SeqCst)
 			&& (session == self.desktop
 				|| (session == self.browser && !self.browser_expired.load(Ordering::SeqCst)));
@@ -327,8 +338,6 @@ async fn common_auth_desktop_keeps_its_own_session_after_browser_logout_and_expi
 	common::cleanup(f, &url, &schema).await;
 }
 
-// The administrator's grant ends while the authentication service restores the
-// source. The restoration must be undone there, also when that fails at first.
 #[rstest::rstest]
 #[case::kept(false)]
 #[case::revoked(true)]
@@ -416,5 +425,327 @@ async fn a_restoration_is_withdrawn_when_its_administrator_is_revoked_meanwhile(
 		};
 		assert_eq!(lifecycle.withdrawn, withdrawn);
 	}
+	common::cleanup(f, &url, &schema).await;
+}
+
+async fn post_admin_invitation(
+	app: &common::TestApplication,
+	tenant: &str,
+	desktop_access_token: Option<&str>,
+) -> reinhardt::test::TestResponse {
+	let path = format!("/api/tenants/{tenant}/invitations");
+	match desktop_access_token {
+		Some(token) => {
+			let authorization = format!("Bearer {token}");
+			request(
+				app,
+				"POST",
+				&path,
+				&[
+					("authorization", authorization.as_str()),
+					("x-aidash-context", "deployment_administrator"),
+					("content-type", "application/json"),
+				],
+				"{}".to_owned(),
+			)
+			.await
+		}
+		None => {
+			request(
+				app,
+				"POST",
+				&path,
+				&[
+					("cookie", COOKIE),
+					("origin", ORIGIN),
+					("x-aidash-csrf", "desktop-csrf"),
+					("x-aidash-context", "deployment_administrator"),
+					("content-type", "application/json"),
+				],
+				"{}".to_owned(),
+			)
+			.await
+		}
+	}
+}
+
+async fn setup_admin_http_route(
+	runtime: common::RuntimeFuture,
+	desktop: bool,
+) -> (
+	aidash_server::federation::Federation,
+	String,
+	String,
+	Uuid,
+	Uuid,
+	String,
+	Option<String>,
+	AuthenticationPeer,
+	RpcServer,
+	common::TestApplication,
+) {
+	let owner = runtime.await;
+	let (mut f, url, schema) = owner.parts();
+	f.config.tenancy.invitations = true;
+	let source: Uuid =
+		sqlx::query_scalar("SELECT identity_id FROM dashboard_sessions WHERE NOT desktop")
+			.fetch_one(f.store.pool.driver())
+			.await
+			.unwrap();
+	let peer = AuthenticationPeer::new(source);
+	let server = attach(&mut f, &peer).await;
+	let mut app = common::application(f.clone()).await;
+	let desktop_access_token = if desktop {
+		let client = reinhardt::test::APIClient::from_handler(app.native_router());
+		client.cleanup().await;
+		app.api_http = Arc::new(client);
+		let tokens = login(&app).await;
+		Some(tokens["access_token"].as_str().unwrap().to_owned())
+	} else {
+		None
+	};
+	let session_id: Uuid = sqlx::query_scalar(
+		"SELECT id FROM dashboard_sessions WHERE desktop = $1 ORDER BY created_at DESC LIMIT 1",
+	)
+	.bind(desktop)
+	.fetch_one(f.store.pool.driver())
+	.await
+	.unwrap();
+	let created = json_response(
+		request(
+			&app,
+			"POST",
+			"/api/tenants",
+			&[
+				("cookie", COOKIE),
+				("origin", ORIGIN),
+				("x-aidash-csrf", "desktop-csrf"),
+				("x-aidash-context", "deployment_administrator"),
+				("content-type", "application/json"),
+			],
+			json!({"label": "Admin Barrier Tenant"}).to_string(),
+		)
+		.await,
+		201,
+	)
+	.await;
+	let tenant = created["name"].as_str().unwrap().to_owned();
+	(
+		f,
+		url,
+		schema,
+		source,
+		session_id,
+		tenant,
+		desktop_access_token,
+		peer,
+		server,
+		app,
+	)
+}
+
+// #2215 + ADR 0234: an authenticated browser or desktop administrator HTTP
+// write runs the upstream session validation RPC outside local DB locks.
+// Revoking the real Deployment Administrator grant on a separate physical DB
+// task while the first RPC is held commits without blocking, and releasing the
+// RPC denies the write with zero persisted side effects and exactly one RPC.
+#[rstest::rstest]
+#[case::browser(false)]
+#[case::desktop(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn administrator_http_write_holds_no_grant_lock_during_upstream_rpc(
+	#[from(desktop_runtime)] runtime: common::RuntimeFuture,
+	#[case] desktop: bool,
+) {
+	use aidash_application::tenancy::TenancyScope;
+	use aidash_server::apps::identity::models::DashboardDeploymentAdministratorGrant as Grant;
+	use reinhardt::db::orm::Model as _;
+
+	let (f, url, schema, source, _session_id, tenant, desktop_token, peer, _server, app) =
+		setup_admin_http_route(runtime, desktop).await;
+
+	// Positive control: the exact same route succeeds and invokes exactly one
+	// interactive upstream RPC (the write transaction does not repeat the RPC).
+	peer.interactive_calls.store(0, Ordering::SeqCst);
+	let baseline = post_admin_invitation(&app, &tenant, desktop_token.as_deref()).await;
+	assert_eq!(baseline.status(), StatusCode::CREATED);
+	assert_eq!(peer.interactive_calls.load(Ordering::SeqCst), 1);
+	let invitations_count = || async {
+		sqlx::query_scalar::<_, i64>("SELECT count(*) FROM tenant_invitations WHERE tenant = $1")
+			.bind(&tenant)
+			.fetch_one(f.store.pool.driver())
+			.await
+			.unwrap()
+	};
+	assert_eq!(invitations_count().await, 1);
+
+	// Hold the first upstream validate_interactive RPC and revoke the real
+	// grant on a separate physical DB task before releasing.
+	peer.interactive_calls.store(0, Ordering::SeqCst);
+	let started = Arc::new(tokio::sync::Notify::new());
+	let release = Arc::new(tokio::sync::Notify::new());
+	*peer.interactive_barrier.lock().unwrap() = Some((Arc::clone(&started), Arc::clone(&release)));
+
+	let req_app = app.clone();
+	let req_tenant = tenant.clone();
+	let req_token = desktop_token.clone();
+	let http_task = tokio::spawn(async move {
+		post_admin_invitation(&req_app, &req_tenant, req_token.as_deref()).await
+	});
+
+	let revoke_pool = f.store.pool.clone();
+	let revoke_task = tokio::spawn(async move {
+		started.notified().await;
+		revoke_pool
+			.atomic(&TenancyScope::NoTenant, async |tx| {
+				Grant::objects()
+					.filter(Grant::field_identity_id().eq(source))
+					.update_fields_with_conn(tx, [(Grant::field_enabled(), false)])
+					.await?;
+				Grant::objects()
+					.filter(Grant::field_identity_id().eq(source))
+					.update_fields_with_conn(tx, [(Grant::field_revision(), 2_i64)])
+					.await?;
+				Ok(())
+			})
+			.await
+			.unwrap();
+		release.notify_one();
+	});
+
+	let response = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		revoke_task.await.unwrap();
+		http_task.await.unwrap()
+	})
+	.await
+	.expect("held upstream RPC and separate grant revocation must not deadlock");
+
+	assert_eq!(response.status(), StatusCode::FORBIDDEN);
+	assert_eq!(invitations_count().await, 1);
+	assert_eq!(peer.interactive_calls.load(Ordering::SeqCst), 1);
+
+	common::cleanup(f, &url, &schema).await;
+}
+
+// #2215 + ADR 0234: after upstream admission and HTTP middleware succeed,
+// BrowserOrigin::require_deployment_administrator still rechecks the local
+// persisted session under lock without repeating the upstream RPC. Holding a
+// FOR UPDATE lock on dashboard_deployment_administrator_grants pauses the
+// write transaction strictly after upstream admission (which only runs plain
+// SELECTs on the grant table) and right before session.current_local(tx, true).
+#[rstest::rstest]
+#[case::browser(false)]
+#[case::desktop(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn administrator_http_write_rechecks_local_session_at_write_gate_without_repeating_rpc(
+	#[from(desktop_runtime)] runtime: common::RuntimeFuture,
+	#[case] desktop: bool,
+) {
+	use aidash_application::tenancy::{TEST_FIXTURE, TenancyScope};
+	use aidash_server::apps::identity::models::DashboardSession;
+	use reinhardt::db::orm::Model as _;
+
+	let (f, url, schema, source, session_id, tenant, desktop_token, peer, _server, app) =
+		setup_admin_http_route(runtime, desktop).await;
+
+	// Positive control: prove the authenticated write succeeds with 1 RPC.
+	peer.interactive_calls.store(0, Ordering::SeqCst);
+	let baseline = post_admin_invitation(&app, &tenant, desktop_token.as_deref()).await;
+	assert_eq!(baseline.status(), StatusCode::CREATED);
+	assert_eq!(peer.interactive_calls.load(Ordering::SeqCst), 1);
+	let invitations_count = || async {
+		sqlx::query_scalar::<_, i64>("SELECT count(*) FROM tenant_invitations WHERE tenant = $1")
+			.bind(&tenant)
+			.fetch_one(f.store.pool.driver())
+			.await
+			.unwrap()
+	};
+	assert_eq!(invitations_count().await, 1);
+
+	// Hold FOR UPDATE on the administrator grant row so upstream admission and
+	// HTTP middleware complete (MVCC SELECTs), then the write transaction
+	// blocks inside BrowserOrigin::require_deployment_administrator right
+	// before session.current_local(tx, true).
+	peer.interactive_calls.store(0, Ordering::SeqCst);
+	let mut barrier_tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let barrier_pid: i32 = aidash_server::database::native::query_scalar("SELECT pg_backend_pid()")
+		.scalar_one(&mut *barrier_tx)
+		.await
+		.unwrap();
+	let locked: Uuid = aidash_server::database::lock_order::scalar_one(
+		&mut *barrier_tx,
+		aidash_server::database::lock_order::LockResource::DashboardDeploymentAdministratorGrants,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(source)],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(Alias::new("identity_id"))
+			.from(Alias::new("dashboard_deployment_administrator_grants"))
+			.and_where(Expr::col("identity_id").eq(Expr::value(source)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(locked, source);
+
+	let req_app = app.clone();
+	let req_tenant = tenant.clone();
+	let req_token = desktop_token.clone();
+	let http_task = tokio::spawn(async move {
+		post_admin_invitation(&req_app, &req_tenant, req_token.as_deref()).await
+	});
+
+	let driver = f.store.pool.driver().clone();
+	tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		loop {
+			let blocked: i64 = sqlx::query_scalar(
+				"SELECT count(*) FROM pg_stat_activity \
+				 WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))",
+			)
+			.bind(barrier_pid)
+			.fetch_one(&driver)
+			.await
+			.unwrap();
+			if blocked > 0 {
+				return;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+		}
+	})
+	.await
+	.expect("write transaction must block at local grant gate after upstream admission");
+
+	// Upstream admission already completed exactly one interactive RPC; now
+	// revoke the persisted local session on a separate DB transaction before
+	// releasing the write-gate barrier.
+	assert_eq!(peer.interactive_calls.load(Ordering::SeqCst), 1);
+	f.store
+		.pool
+		.atomic(&TenancyScope::NoTenant, async |tx| {
+			DashboardSession::objects()
+				.filter(DashboardSession::field_id().eq(session_id))
+				.update_fields_with_conn(
+					tx,
+					[(
+						DashboardSession::field_revoked_at(),
+						Some(chrono::Utc::now()),
+					)],
+				)
+				.await?;
+			Ok(())
+		})
+		.await
+		.unwrap();
+	barrier_tx.rollback().await.unwrap();
+
+	let response = tokio::time::timeout(std::time::Duration::from_secs(10), http_task)
+		.await
+		.expect("administrator write must finish once barrier releases")
+		.unwrap();
+
+	assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+	assert_eq!(invitations_count().await, 1);
+	assert_eq!(peer.interactive_calls.load(Ordering::SeqCst), 1);
+
 	common::cleanup(f, &url, &schema).await;
 }
