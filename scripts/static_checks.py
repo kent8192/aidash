@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|gateway-grants|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR]
 """
 
 import argparse
@@ -6713,7 +6713,35 @@ def check_orm_queries(root):
     return errors
 
 
+def check_gateway_grants(root):
+    """Classify every Tenant ORM field before workers load the full model (#2285).
+
+    gateway_row_locks checks the migrated schema and effective role privileges.
+    """
+    model = "server/src/apps/identity/models/tenants.rs"
+    grants = "deploy/postgres/gateway-grants.sql"
+    raw = (root / model).read_text()
+    models = _orm_models([(model, raw, *_scan_rust_lex(raw))])
+    table, fields = models.get("Tenant", (None, {}))
+    if table != "tenants" or not fields:
+        return [f"{model}: cannot determine the Tenant projection"]
+    sql = re.sub(r"--[^\n]*", "", (root / grants).read_text())
+    policy = re.search(r"VALUES\s+([^;]+?)\)\s+AS tenant_columns\b", sql, re.I)
+    if not policy:
+        return [f"{grants}: missing tenant_columns classification"]
+    columns = re.findall(r"\(\s*'([a-z0-9_]+)'\s*,\s*(?:true|false)\s*\)", policy[1], re.I)
+    errors = []
+    if "home_cell" in fields.values() or "home_cell" in columns:
+        errors.append(f"{grants}: home_cell must stay server-only")
+    if len(columns) != len(set(columns)):
+        errors.append(f"{grants}: duplicate Tenant column classification")
+    for name in sorted(set(fields.values()) ^ set(columns)):
+        errors.append(f"{grants}: Tenant projection and column policy disagree on {name}")
+    return errors
+
+
 CHECKS = {
+    "gateway-grants": check_gateway_grants,
     "da-revocation": check_da_revocation,
     "lent-lease": check_lent_lease,
     "lock-order": check_lock_order,
