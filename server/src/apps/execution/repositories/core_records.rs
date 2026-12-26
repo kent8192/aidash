@@ -87,6 +87,46 @@ pub(crate) async fn get(access: &mut Access, id: Uuid, kind: &str) -> Result<Rec
 	locked(access, id, kind, None).await
 }
 
+/// [`get`] for an approval whose check locks the Run grant it names as well.
+/// Records lock in ID order (ADR 0256), so a grant with the lower ID is locked
+/// first. A grant that the approval names only after the look here is late.
+pub(crate) async fn get_with_grant(access: &mut Access, id: Uuid, kind: &str) -> Result<Record> {
+	let grant: Option<String> = crate::database::native::query_scalar(
+		&sessions::select("core_records")
+			.clear_selects()
+			.expr(Expr::cust("COALESCE(data->>'grant_id', '')"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+			.and_where(
+				Expr::col(Alias::new("tenant")).eq(Expr::value(access.identity.tenant.clone())),
+			)
+			.and_where(Expr::col(Alias::new("kind")).eq(Expr::value(kind)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?;
+	let first = grant
+		.and_then(|grant| grant.parse::<Uuid>().ok())
+		.filter(|grant| *grant < id);
+	if let Some(grant) = first {
+		match late(access, grant, "grant").await {
+			// The check of the approval refuses a grant that is gone.
+			Ok(_) | Err(Error::NotFound(_)) => {}
+			Err(error) => return Err(error),
+		}
+	}
+	late(access, id, kind).await
+}
+
+/// [`get`] for a record that may precede another one the caller holds.
+async fn late(access: &mut Access, id: Uuid, kind: &str) -> Result<Record> {
+	let behavior = crate::database::lock_order::late(
+		&mut access.tx,
+		crate::database::lock_order::LockResource::CoreRecords,
+		&[crate::database::lock_order::LockKey::Uuid(id)],
+	);
+	locked(access, id, kind, behavior).await
+}
+
 async fn locked(
 	access: &mut Access,
 	id: Uuid,
@@ -238,13 +278,7 @@ pub(crate) async fn insert(
 	.await?;
 	// Nobody else sees the new row yet, so its lock never waits, whatever the
 	// caller already holds (ADR 0256).
-	let key = [crate::database::lock_order::LockKey::Uuid(id)];
-	let behavior = crate::database::lock_order::late(
-		&mut access.tx,
-		crate::database::lock_order::LockResource::CoreRecords,
-		&key,
-	);
-	let record = locked(access, id, kind, behavior).await?;
+	let record = late(access, id, kind).await?;
 	sync_receipt_references(access.tx.native_mut(), &record).await?;
 	Ok(record)
 }

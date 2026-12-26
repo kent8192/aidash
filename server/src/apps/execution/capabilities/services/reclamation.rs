@@ -84,21 +84,23 @@ pub(super) async fn run_under(
 	join_isolated_under(
 		&supervisor,
 		[
-			Box::pin(async move {
-				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-					async move |outside| {
+			Box::pin(crate::database::provider_io::run_service(
+				"capabilities.reclamation",
+				move |outside| {
+					let (store, stopping) =
+						(reclamation_store.clone(), reclamation_stopping.clone());
+					Box::pin(async move {
 						aidash_runtime::reclamation::run(
 							outside,
-							&crate::bootstrap::reclamation_repository(&reclamation_store),
-							&crate::bootstrap::runner_transport(&reclamation_store),
-							reclamation_stopping,
+							&crate::bootstrap::reclamation_repository(&store),
+							&crate::bootstrap::runner_transport(&store),
+							stopping,
 						)
 						.await
 						.map_err(crate::Error::from)
-					},
-				))
-				.await
-			}) as IsolatedLoop,
+					})
+				},
+			)) as IsolatedLoop,
 			Box::pin(crate::apps::drives::maintenance::run(
 				drives_store,
 				drives_stopping,

@@ -21,6 +21,20 @@ use aidash_domain::{
 	topology::migration::Mode,
 };
 
+/// A call here may name several Conductor Requests, so the refusal of an unknown
+/// one repeats it.
+fn named_refusal(reason: LedgerRefusal) -> Error {
+	match reason {
+		LedgerRefusal::UnknownRequest(_) => Error::ToolRefused(
+			RequestRefusal::Ledger {
+				words: reason.to_string(),
+			}
+			.refused(),
+		),
+		reason => refusal(reason),
+	}
+}
+
 /// The refusal for a Conductor bound to a tool set without Conductor Requests.
 const UNSUPPORTED: &str = "This Conductor's tools have no Conductor Requests: resolves, dispositions and request_reply need the request_reply tool set.";
 
@@ -187,7 +201,7 @@ pub(crate) async fn request_reply(
 		.await?
 		.ok_or_else(|| Error::Conflict("The Card is closed or unavailable.".into()))?;
 	let existing = entry(&ledger.ledger, request)
-		.ok_or_else(|| Error::NotFound(format!("Conductor Request {request} on this Card")))?;
+		.ok_or_else(|| named_refusal(LedgerRefusal::UnknownRequest(request)))?;
 	if !existing.is_open() {
 		return Err(refusal(LedgerRefusal::AlreadyResolved(request)));
 	}
@@ -296,9 +310,8 @@ impl Resolution {
 			};
 			if let Some(id) = named {
 				request_is_id = true;
-				let found = entry(&ledger.ledger, id).ok_or_else(|| {
-					Error::NotFound(format!("Conductor Request {id} on this Card"))
-				})?;
+				let found = entry(&ledger.ledger, id)
+					.ok_or_else(|| named_refusal(LedgerRefusal::UnknownRequest(id)))?;
 				if found.kind() != ConductorRequestKind::TopologyRequest {
 					return Err(Error::ToolRefused(
 						RequestRefusal::NotAnApproval {
@@ -400,14 +413,13 @@ impl Resolution {
 					resolves: self.by_change.clone(),
 					change: "dry run".into(),
 				})
-				.map_err(refusal)?
+				.map_err(named_refusal)?
 				.0;
 		}
 		for (subnode, scope, ids) in &self.migrate {
 			for id in ids {
-				let request = entry(&next, *id).ok_or(Error::NotFound(format!(
-					"Conductor Request {id} on this Card"
-				)))?;
+				let request = entry(&next, *id)
+					.ok_or_else(|| named_refusal(LedgerRefusal::UnknownRequest(*id)))?;
 				if request.proposal().is_some() {
 					return Err(refusal(LedgerRefusal::ProposalLinked(*id)));
 				}
@@ -443,7 +455,7 @@ impl Resolution {
 					successor_attempt: scope.attempt + 1,
 					migration: "dry run".into(),
 				})
-				.map_err(refusal)?
+				.map_err(named_refusal)?
 				.0;
 		}
 		Ok(())
@@ -722,6 +734,27 @@ mod tests {
 				)],
 				justifies: true,
 			}
+		);
+	}
+
+	#[test]
+	fn an_unknown_request_among_several_is_named_in_the_refusal() {
+		let mut known = ledger();
+		let first = item_request(&mut known, "a", "page-1", 1);
+		let unknown = item_request(&mut ledger(), "z", "page-1", 1);
+		let resolution = Resolution {
+			card: CARD,
+			by_change: vec![first, unknown],
+			migrate: Vec::new(),
+			justifies: true,
+			request_is_id: false,
+		};
+
+		let refused = resolution.dry_run(&known).unwrap_err();
+
+		assert!(
+			matches!(&refused, Error::ToolRefused(refusal) if refusal.words().contains(&unknown.to_string())),
+			"{refused:?}"
 		);
 	}
 

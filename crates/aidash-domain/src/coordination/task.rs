@@ -1,6 +1,7 @@
 //! Why a Task or delegation tool refused a call, or could not settle it.
 use super::Refusal;
 use crate::agent_result::{Explain, Explanation, Quote, QuoteAuthor, SameCall};
+use crate::federation::execution::{self, ReceiverRefusal, ToolListSide};
 use crate::tool::ReceiptRefusal;
 use crate::{agent_code, statement};
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,13 @@ pub enum TaskRefusal {
 	DelegationUnrecorded {
 		task: Option<Uuid>,
 		words: String,
+	},
+	/// Another Node's delegation was refused before that Node admitted anything.
+	TargetRefused(execution::Refusal),
+	/// The call to another Node failed without an answer that settles it, so that Node
+	/// may or may not have admitted `task`.
+	AdmissionUnanswered {
+		task: Uuid,
 	},
 }
 
@@ -79,7 +87,108 @@ impl Explain for TaskRefusal {
 				SameCall::Unknown,
 			)
 			.quoting(Quote::new(QuoteAuthor::Node, words.clone())),
+			Self::TargetRefused(reason) => target_refused(reason),
+			Self::AdmissionUnanswered { task } => Explanation::new(
+				agent_code!("admission_unanswered"),
+				statement!(
+					"The call to the target Node got no answer, so Task {task} may or may not be admitted there.",
+					task = *task
+				),
+				SameCall::Unknown,
+			),
 		}
+	}
+}
+
+fn target_refused(reason: &execution::Refusal) -> Explanation {
+	use execution::Refusal::*;
+	let fails = |code, message| Explanation::new(code, message, SameCall::FailsAgain);
+	let named = |tool: &str| Quote::new(QuoteAuthor::Node, tool.to_owned());
+	match reason {
+		CatalogApproval => fails(
+			agent_code!("target_catalog_approval"),
+			statement!(
+				"The target Node has no Catalog Approval for the Agent or its dependencies."
+			),
+		),
+		Policy => fails(
+			agent_code!("target_policy_denied"),
+			statement!(
+				"The target Node's policy denies federation.execute or an execution dependency."
+			),
+		),
+		PolicyAsk => fails(
+			agent_code!("target_policy_ask"),
+			statement!("The target Node requires authority approval for execution."),
+		),
+		NodeUseDenied => fails(
+			agent_code!("target_node_use_denied"),
+			statement!("The target Node's policy denies node.use."),
+		),
+		NodeUseAsk => fails(
+			agent_code!("target_node_use_ask"),
+			statement!("The target Node requires authority approval for node.use."),
+		),
+		// One wire value covers a Node without a route and a Node that does not answer.
+		NodeUnreachable => Explanation::new(
+			agent_code!("target_node_unreachable"),
+			statement!("The target Node is unreachable. Nothing was delegated."),
+			SameCall::Unknown,
+		),
+		InvalidExecutor => fails(
+			agent_code!("target_executor_invalid"),
+			statement!("The target Agent subject has an incompatible type."),
+		),
+		SubnodeDelegation => fails(
+			agent_code!("subnode_delegation"),
+			statement!("Subnode members can delegate Tasks only to members of their own Subnode."),
+		),
+		InstallationInactive => fails(
+			agent_code!("target_installation_inactive"),
+			statement!("The target Node has no active installation of the Agent."),
+		),
+		ExecutorMismatch => fails(
+			agent_code!("target_executor_mismatch"),
+			statement!("The target Node's Agent does not match the one the Task asked for."),
+		),
+		DefinitionChanged => Explanation::new(
+			agent_code!("target_definition_changed"),
+			statement!(
+				"A dependency of the Agent changed on the target Node since it was inspected."
+			),
+			SameCall::MaySucceed,
+		),
+		ReceiverRefused(ReceiverRefusal::ToolNeverRemote { tool }) => {
+			let explanation = fails(
+				agent_code!("target_tool_never_remote"),
+				statement!("The Agent uses a tool that the receiving Node cannot run remotely."),
+			);
+			match tool {
+				Some(tool) => explanation.quoting(named(tool.as_str())),
+				None => explanation,
+			}
+		}
+		ReceiverRefused(ReceiverRefusal::RequiredToolNotListed { tool, side }) => fails(
+			agent_code!("target_required_tool_not_listed"),
+			match side {
+				ToolListSide::Home => statement!(
+					"A tool the Agent needs, named here, is not in the Home's Federation Tool Request."
+				),
+				ToolListSide::Receiver => statement!(
+					"A tool the Agent needs, named here, is not in the receiving Node's Federation Tool Allowance."
+				),
+			},
+		)
+		.quoting(named(tool.as_str())),
+		ReceiverRefused(ReceiverRefusal::BindingInvalid) => fails(
+			agent_code!("target_binding_invalid"),
+			statement!("The receiving Node did not accept the Agent's configuration."),
+		),
+		ReceiverRefused(ReceiverRefusal::Unclassified) => Explanation::new(
+			agent_code!("target_refused"),
+			statement!("The receiving Node refused without a reason."),
+			SameCall::Unknown,
+		),
 	}
 }
 
