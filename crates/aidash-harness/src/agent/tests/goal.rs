@@ -101,6 +101,379 @@ async fn three_uninterrupted_not_yet_verdicts_ask_for_guidance() {
 }
 
 #[tokio::test]
+async fn unrelated_provider_activity_does_not_restart_the_goal_budget() {
+	let mut fixture = goal_fixture();
+	fixture
+		.backend
+		.0
+		.goal_replies
+		.lock()
+		.unwrap()
+		.extend((0..3).map(|_| r#"{"verdict":"not_yet","reason":"Read the report"}"#.into()));
+	for attempt in 1..=3 {
+		Arc::get_mut(&mut fixture.backend.0)
+			.unwrap()
+			.response_activity = vec![
+			json!({"type":"web_search_call","id":format!("lookup-{attempt}"),"status":"completed"}),
+		];
+		advance_sources(&mut fixture).await.unwrap();
+		advance_sources(&mut fixture).await.unwrap();
+		let progress = &fixture.run.context.goal_judging;
+		assert_eq!(progress.consecutive_not_yet, attempt);
+		assert_eq!(progress.budget.as_ref().unwrap().total(), attempt);
+	}
+	assert!(matches!(&fixture.run.state, RunState::Waiting(wait)
+		if matches!(wait.as_ref(), WaitingState::Human { .. })));
+	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn revising_a_completion_attachment_resets_the_stalled_not_yet_budget() {
+	use aidash_domain::goal::evidence::AttachmentDigest;
+
+	let mut fixture = goal_fixture();
+	fixture.backend.0.goal_replies.lock().unwrap().extend([
+		r#"{"verdict":"not_yet","reason":"Revise section 1"}"#.into(),
+		r#"{"verdict":"not_yet","reason":"Revise section 2"}"#.into(),
+		r#"{"verdict":"not_yet","reason":"Revise section 3"}"#.into(),
+		r#"{"verdict":"met","reason":"Attachment satisfies the Goal"}"#.into(),
+	]);
+	fixture
+		.backend
+		.0
+		.goal_attachment_digests
+		.lock()
+		.unwrap()
+		.extend([
+			vec![AttachmentDigest {
+				name: "report.md".into(),
+				bytes: 12,
+				content_digest: "sha256-v1".into(),
+			}],
+			vec![AttachmentDigest {
+				name: "report.md".into(),
+				bytes: 12,
+				content_digest: "sha256-v2".into(),
+			}],
+			vec![AttachmentDigest {
+				name: "report.md".into(),
+				bytes: 12,
+				content_digest: "sha256-v3".into(),
+			}],
+			vec![AttachmentDigest {
+				name: "report.md".into(),
+				bytes: 12,
+				content_digest: "sha256-v4".into(),
+			}],
+		]);
+
+	for attempt in 1..=3 {
+		advance_sources(&mut fixture).await.unwrap();
+		advance_sources(&mut fixture).await.unwrap();
+		let progress = &fixture.run.context.goal_judging;
+		assert_eq!(progress.consecutive_not_yet, 1);
+		assert_eq!(progress.budget.as_ref().unwrap().total(), attempt);
+		assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert_eq!(fixture.backend.0.published.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn unchanged_completion_attachment_still_pauses_after_three_not_yet_verdicts() {
+	use aidash_domain::goal::evidence::AttachmentDigest;
+
+	let mut fixture = goal_fixture();
+	fixture
+		.backend
+		.0
+		.goal_replies
+		.lock()
+		.unwrap()
+		.extend((0..3).map(|_| r#"{"verdict":"not_yet","reason":"Revise the attachment"}"#.into()));
+	fixture
+		.backend
+		.0
+		.goal_attachment_digests
+		.lock()
+		.unwrap()
+		.extend((0..3).map(|_| {
+			vec![AttachmentDigest {
+				name: "report.md".into(),
+				bytes: 12,
+				content_digest: "sha256-same".into(),
+			}]
+		}));
+
+	for attempt in 1..=3 {
+		advance_sources(&mut fixture).await.unwrap();
+		advance_sources(&mut fixture).await.unwrap();
+		let progress = &fixture.run.context.goal_judging;
+		assert_eq!(progress.consecutive_not_yet, attempt);
+		assert_eq!(progress.budget.as_ref().unwrap().total(), attempt);
+	}
+	assert!(matches!(&fixture.run.state, RunState::Waiting(wait)
+		if matches!(wait.as_ref(), WaitingState::Human { .. })));
+	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn verified_read_and_publication_digests_reset_stalled_budget_and_survive_restart() {
+	use aidash_domain::context::source::{CandidateIdentity, Completeness, SourceDelivery};
+	use aidash_domain::goal::evidence::{AttachmentDigest, VerifiedPublicationDigest};
+
+	let mut fixture = goal_fixture();
+	fixture.backend.0.goal_replies.lock().unwrap().extend([
+		r#"{"verdict":"not_yet","reason":"Check updated source"}"#.into(),
+		r#"{"verdict":"not_yet","reason":"Publish updated bytes"}"#.into(),
+		r#"{"verdict":"not_yet","reason":"Verify publication"}"#.into(),
+		r#"{"verdict":"not_yet","reason":"Still unchanged"}"#.into(),
+		r#"{"verdict":"not_yet","reason":"Still unchanged after restart"}"#.into(),
+	]);
+	let same_attachment = || {
+		vec![AttachmentDigest {
+			name: "summary.md".into(),
+			bytes: 16,
+			content_digest: "sha256-fixed-attachment".into(),
+		}]
+	};
+	fixture
+		.backend
+		.0
+		.goal_attachment_digests
+		.lock()
+		.unwrap()
+		.extend((0..5).map(|_| same_attachment()));
+	fixture
+		.backend
+		.0
+		.goal_verified_publications
+		.lock()
+		.unwrap()
+		.extend([
+			vec![VerifiedPublicationDigest {
+				destination: "reports/out.md".into(),
+				content_digest: "pub-sha-000000000001-v1".into(),
+			}],
+			vec![VerifiedPublicationDigest {
+				destination: "reports/out.md".into(),
+				content_digest: "pub-sha-000000000001-v1".into(),
+			}],
+			vec![VerifiedPublicationDigest {
+				destination: "reports/out.md".into(),
+				content_digest: "pub-sha-000000000001-v2".into(),
+			}],
+			vec![VerifiedPublicationDigest {
+				destination: "reports/out.md".into(),
+				content_digest: "pub-sha-000000000001-v2".into(),
+			}],
+			vec![VerifiedPublicationDigest {
+				destination: "reports/out.md".into(),
+				content_digest: "pub-sha-000000000001-v2".into(),
+			}],
+		]);
+
+	let set_source_read = |run: &mut Run, content_digest: &str| {
+		run.context.source_deliveries = vec![SourceDelivery {
+			identity: CandidateIdentity {
+				source: aidash_domain::registry::bindings::QualifiedRef::builtin(
+					"aidash://node",
+					"drive-file",
+				),
+				item: "reports/source.md".into(),
+				revision: "1".into(),
+				range: None,
+			},
+			request_digest: "a".repeat(64),
+			content_digest: content_digest.into(),
+			completeness: Completeness::Complete,
+			accepted_inference: Uuid::from_u128(1),
+		}];
+	};
+
+	// Round 1: baseline verified read + verified publication.
+	set_source_read(&mut fixture.run, &"1".repeat(64));
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 1);
+	assert_eq!(
+		fixture
+			.run
+			.context
+			.goal_judging
+			.budget
+			.as_ref()
+			.unwrap()
+			.total(),
+		1
+	);
+
+	// Round 2: equal attachments & publication, changed verified source read bytes -> resets stalled.
+	set_source_read(&mut fixture.run, &"2".repeat(64));
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 1);
+	assert_eq!(
+		fixture
+			.run
+			.context
+			.goal_judging
+			.budget
+			.as_ref()
+			.unwrap()
+			.total(),
+		2
+	);
+	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+
+	// Round 3: equal attachments & source read, changed verified publication full digest -> resets stalled.
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 1);
+	assert_eq!(
+		fixture
+			.run
+			.context
+			.goal_judging
+			.budget
+			.as_ref()
+			.unwrap()
+			.total(),
+		3
+	);
+	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+
+	// Round 4: identical replay -> increments stalled to 2.
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 2);
+	assert_eq!(
+		fixture
+			.run
+			.context
+			.goal_judging
+			.budget
+			.as_ref()
+			.unwrap()
+			.total(),
+		4
+	);
+
+	// Restart round-trip: persisted budget and last progress fingerprint survive intact.
+	let persisted = serde_json::to_string(&fixture.run).unwrap();
+	fixture.run = serde_json::from_str(&persisted).unwrap();
+	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 2);
+	assert_eq!(
+		fixture
+			.run
+			.context
+			.goal_judging
+			.budget
+			.as_ref()
+			.unwrap()
+			.total(),
+		4
+	);
+
+	// Round 5: identical replay after restart -> hits stalled limit 3 and pauses for human input.
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 3);
+	assert_eq!(
+		fixture
+			.run
+			.context
+			.goal_judging
+			.budget
+			.as_ref()
+			.unwrap()
+			.total(),
+		5
+	);
+	assert!(matches!(&fixture.run.state, RunState::Waiting(wait)
+		if matches!(wait.as_ref(), WaitingState::Human { .. })));
+	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn opaque_outside_version_note_does_not_reset_stalled_while_verified_publication_digest_does()
+{
+	use aidash_domain::deliverable::OutsideVersion;
+	use aidash_domain::goal::evidence::VerifiedPublicationDigest;
+
+	let mut fixture = goal_fixture();
+	fixture.backend.0.goal_replies.lock().unwrap().extend([
+		r#"{"verdict":"not_yet","reason":"Round 1"}"#.into(),
+		r#"{"verdict":"not_yet","reason":"Round 2 opaque note"}"#.into(),
+		r#"{"verdict":"not_yet","reason":"Round 3 verified publish"}"#.into(),
+	]);
+	let note = |version: &str| {
+		vec![OutsideVersion {
+			system: "github".into(),
+			item: "org/repo#1".into(),
+			version: version.into(),
+			url: None,
+		}]
+	};
+	fixture
+		.backend
+		.0
+		.goal_outside_versions
+		.lock()
+		.unwrap()
+		.extend([note("v1"), note("v2"), note("v2")]);
+	fixture
+		.backend
+		.0
+		.goal_verified_publications
+		.lock()
+		.unwrap()
+		.extend([
+			vec![VerifiedPublicationDigest {
+				destination: "reports/out.md".into(),
+				content_digest: "pub-sha-fixed-1".into(),
+			}],
+			vec![VerifiedPublicationDigest {
+				destination: "reports/out.md".into(),
+				content_digest: "pub-sha-fixed-1".into(),
+			}],
+			vec![VerifiedPublicationDigest {
+				destination: "reports/out.md".into(),
+				content_digest: "pub-sha-updated-2".into(),
+			}],
+		]);
+
+	// Round 1: baseline.
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 1);
+
+	// Round 2: caller changed OutsideVersion.version from v1 to v2 with unchanged verified bytes -> MUST NOT reset stalled.
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 2);
+
+	// Round 3: host-verified publication content digest changed -> resets stalled to 1.
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 1);
+	assert_eq!(
+		fixture
+			.run
+			.context
+			.goal_judging
+			.budget
+			.as_ref()
+			.unwrap()
+			.total(),
+		3
+	);
+	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+}
+
+#[tokio::test]
 async fn impossible_goal_settles_with_a_failed_task_and_one_message() {
 	let mut fixture = goal_fixture();
 	fixture
@@ -860,4 +1233,179 @@ fn repeated_goal_judgments_append_corrections_as_data_and_refresh_the_answer() {
 	);
 	assert!(b.volatile.contains("Missing"));
 	assert!(!b.volatile.contains("Done"));
+}
+
+#[tokio::test]
+async fn resumed_finalizing_conflict_reuses_paid_adopted_verdict_without_redispatch() {
+	use aidash_domain::{
+		goal::scope::GoalRevision, provider::usage::UsagePurpose, settlement::AttemptId,
+	};
+
+	let mut fixture = goal_fixture();
+	fixture
+		.backend
+		.0
+		.goal_replies
+		.lock()
+		.unwrap()
+		.push_back(r#"{"verdict":"met","reason":"Report matches figures."}"#.into());
+	*fixture.backend.0.complete_error.lock().unwrap() =
+		Some(Error::Unavailable("simulated crash after fence".into()));
+
+	// Turn 1: Thinking -> ToolCall (working model answers).
+	advance_sources(&mut fixture).await.unwrap();
+	// Turn 2: ToolCall -> dispatches Goal judge once, saves verdict & draft,
+	// fences completion, then simulates a worker crash on Home.complete.
+	let crash = advance_sources(&mut fixture).await.unwrap_err();
+	assert!(matches!(crash, Error::Unavailable(_)));
+
+	let attempt = AttemptId::for_run(fixture.run.id, 0);
+	let verdict_id = Uuid::from_u128(0x2296_0000_0000_0000_0000_0000_0000_0001);
+	let adopted = fixture
+		.run
+		.context
+		.goal_judging
+		.last
+		.as_deref()
+		.expect("adopted verdict recorded before finalizing")
+		.identified(verdict_id, attempt, GoalRevision::INITIAL)
+		.unwrap();
+	let expected_ref = adopted.adopt(attempt, GoalRevision::INITIAL).unwrap();
+	fixture.run.context.goal_judging.last = Some(Box::new(adopted));
+	fixture.run.state.tool_mut().unwrap().finalizing = true;
+
+	let backend = fixture.backend.clone();
+	let judge_dispatches = || {
+		backend
+			.0
+			.requests
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|req| {
+				req.instructions
+					== aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT
+			})
+			.count()
+	};
+	let auxiliary_debits = || {
+		backend
+			.0
+			.usage
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|(dispatch, _)| dispatch.purpose == UsagePurpose::Auxiliary)
+			.count()
+	};
+	assert_eq!(judge_dispatches(), 1);
+	assert_eq!(auxiliary_debits(), 1);
+	assert!(backend.0.goal_replies.lock().unwrap().is_empty());
+
+	// Force one Home Conflict on the resumed finalizing retry with no unresolved
+	// children and unchanged evidence; the same-epoch fallback must reuse the
+	// paid adopted verdict without dispatching a second judge call.
+	*backend.0.complete_error.lock().unwrap() =
+		Some(Error::Conflict("child settled during retry".into()));
+	advance_sources(&mut fixture).await.unwrap();
+
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert_eq!(judge_dispatches(), 1);
+	assert_eq!(auxiliary_debits(), 1);
+	let settled_ref = fixture
+		.run
+		.context
+		.goal_judging
+		.last
+		.as_deref()
+		.expect("adopted verdict preserved on settlement")
+		.adopt(attempt, GoalRevision::INITIAL)
+		.unwrap();
+	assert_eq!(settled_ref, expected_ref);
+	assert_eq!(backend.0.published.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn resumed_finalizing_conflict_discards_draft_and_verdict_when_new_turn_needed() {
+	use aidash_domain::{
+		goal::scope::GoalRevision, provider::usage::UsagePurpose, settlement::AttemptId,
+		unassigned::UnassignedTask,
+	};
+
+	let mut fixture = goal_fixture();
+	fixture
+		.backend
+		.0
+		.goal_replies
+		.lock()
+		.unwrap()
+		.push_back(r#"{"verdict":"met","reason":"Report matches figures."}"#.into());
+	*fixture.backend.0.complete_error.lock().unwrap() =
+		Some(Error::Unavailable("simulated crash after fence".into()));
+
+	advance_sources(&mut fixture).await.unwrap();
+	let crash = advance_sources(&mut fixture).await.unwrap_err();
+	assert!(matches!(crash, Error::Unavailable(_)));
+
+	let attempt = AttemptId::for_run(fixture.run.id, 0);
+	let verdict_id = Uuid::from_u128(0x2296_0000_0000_0000_0000_0000_0000_0002);
+	let adopted = fixture
+		.run
+		.context
+		.goal_judging
+		.last
+		.as_deref()
+		.expect("adopted verdict recorded before finalizing")
+		.identified(verdict_id, attempt, GoalRevision::INITIAL)
+		.unwrap();
+	fixture.run.context.goal_judging.last = Some(Box::new(adopted));
+	fixture.run.state.tool_mut().unwrap().finalizing = true;
+
+	// Resumed finalizing hits a Conflict and an unassigned child requires a
+	// genuine new Thinking turn: discard both the stale draft and the verdict.
+	*fixture.backend.0.complete_error.lock().unwrap() =
+		Some(Error::Conflict("unassigned child remains open".into()));
+	*fixture.backend.0.child_summary.lock().unwrap() = Some(ChildTaskSummary {
+		unassigned: vec![UnassignedTask {
+			id: Uuid::new_v4(),
+			title: "Follow-up subtask".into(),
+			abandonable: false,
+			handed_over: false,
+		}],
+		..Default::default()
+	});
+
+	advance_sources(&mut fixture).await.unwrap();
+
+	assert_eq!(fixture.run.phase(), RunPhase::Thinking);
+	assert!(fixture.run.context.final_completion.is_none());
+	assert!(fixture.run.context.final_settlement.is_none());
+	assert!(fixture.run.context.goal_judging.last.is_none());
+	assert_eq!(
+		fixture
+			.backend
+			.0
+			.requests
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|req| {
+				req.instructions
+					== aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT
+			})
+			.count(),
+		1
+	);
+	assert_eq!(
+		fixture
+			.backend
+			.0
+			.usage
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|(dispatch, _)| dispatch.purpose == UsagePurpose::Auxiliary)
+			.count(),
+		1
+	);
 }

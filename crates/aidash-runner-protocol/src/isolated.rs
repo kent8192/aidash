@@ -259,6 +259,8 @@ pub struct IsolatedReceipt {
 	pub truncated: Option<bool>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub files: Option<Vec<DocumentOutput>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub disk_wait_reason: Option<String>,
 	pub error: Option<serde_json::Value>,
 }
 

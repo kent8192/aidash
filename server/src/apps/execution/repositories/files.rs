@@ -712,7 +712,6 @@ impl PatchClaims for RequestPatchClaims<'_> {
 					.filter(CoreRequest::field_digest().eq(digest))
 					.all_with_db(&mut *tx)
 					.await
-					.map_err(reinhardt::core::exception::Error::from)
 					.map_err(NativeError::from)?
 					.into_iter()
 					.next()

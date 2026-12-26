@@ -404,6 +404,14 @@ impl<'a> Routes<'a> {
 		home: &mut dyn TransactionExecutor,
 		tenant: &str,
 	) -> Result<()> {
+		// The worker has no Directory pool. Under its exclusive policy lock,
+		// require PostgreSQL proof that this database is the Tenant's sole
+		// authoritative home Cell with all Nodes local and no replica or move
+		// state (ADR 0198, #2285).
+		if !self.directory.store.cells.is_directory() {
+			crate::database::cells::Cells::require_local_tenant_home(&mut *home, tenant).await?;
+			return Ok(());
+		}
 		let directory: &mut dyn TransactionExecutor = if self.home_is_default() {
 			home
 		} else {

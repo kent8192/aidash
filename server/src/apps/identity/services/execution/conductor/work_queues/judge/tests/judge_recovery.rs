@@ -1269,7 +1269,8 @@ async fn paid_failed_at_after_give_up_is_retained_and_routed_to_intervention(
 
 	let ledger = fed.store.run_inputs(&scope, creator).await.unwrap();
 	assert!(ledger.iter().any(|entry| {
-		entry.content.contains("Intervention required") && entry.content.contains(&receipt_key)
+		entry.content.contains("[judge_intervention_required]")
+			&& entry.content.contains(&receipt_key)
 	}));
 }
 
@@ -1746,10 +1747,33 @@ async fn a_closed_card_discards_its_waiting_judgment(
 	.unwrap();
 	tx.commit().await.unwrap();
 
-	rooted(async |outside| {
-		crate::apps::execution::repositories::settle::drain_all(outside, &fed, &scope, card).await
-	})
-	.await;
+	// A concurrent reader protects the same Thread against reopening. It
+	// should not prevent the Card Writer from discarding the judgment.
+	let mut reader = begin_apart(&fed.store, &scope).await;
+	lock_order::query_one(
+		&mut *reader,
+		LockResource::Threads,
+		vec![LockKey::Uuid(card)],
+		LockMode::Share,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(card)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+	tokio::time::timeout(
+		Duration::from_secs(10),
+		rooted(async |outside| {
+			crate::apps::execution::repositories::settle::drain_all(outside, &fed, &scope, card)
+				.await
+		}),
+	)
+	.await
+	.expect("discard must not wait for a shared Thread lock");
+	reader.rollback().await.unwrap();
 	let request = only_request(&fed.store, &scope, candidate.item_task_id)
 		.await
 		.unwrap();
@@ -1777,7 +1801,7 @@ async fn a_closed_card_discards_its_waiting_judgment(
 			.await
 			.unwrap()
 			.iter()
-			.any(|entry| entry.content.contains("Intervention required"))
+			.any(|entry| entry.content.contains("[judge_intervention_required]"))
 	);
 }
 
@@ -2917,6 +2941,87 @@ impl aidash_application::ports::ModelProvider for ParseRetryStub {
 		});
 		Ok(reply)
 	}
+}
+
+/// A crash after charging malformed JSON but before dispatching the retry
+/// leaves a known result. The next evaluator can spend only attempt one.
+#[rstest::rstest]
+#[tokio::test]
+async fn restart_resumes_only_the_unsent_parse_retry(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		first,
+		second_task,
+		mut access,
+		mut saved,
+		..
+	} = judge_pair(&database, Some("Verify the page.")).await;
+	insert_conductor_stint(access.tx.native_mut(), creator).await;
+	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
+	access.finish(Ok(())).await.unwrap();
+	cancel_task_for_test(&fed.store, &scope, second_task).await;
+	insert_active_subnode(&fed.store, &scope, card, creator).await;
+	let snapshot =
+		rooted(async |outside| evidence::collect(outside, &fed, &scope, &candidate, false).await)
+			.await
+			.unwrap();
+	let owner = database.owner_connection.clone().into_postgres().unwrap();
+	// Fixture-only trigger DDL aborts the transaction that would arm attempt 1.
+	let retry = judge_attempt_identity(&candidate, 1).1;
+	sqlx::raw_sql(&format!(
+		r#"
+		CREATE FUNCTION stop_before_parse_retry() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			RAISE EXCEPTION 'simulated stop before sending parse retry';
+		END $$;
+		CREATE TRIGGER stop_before_parse_retry BEFORE INSERT ON inference_usage
+			FOR EACH ROW WHEN (NEW.attempt_id = '{retry}'::uuid)
+			EXECUTE FUNCTION stop_before_parse_retry();
+	"#
+	))
+	.execute(&owner)
+	.await
+	.unwrap();
+	let stub = Arc::new(ParseRetryStub(AtomicUsize::new(0)));
+	assert!(
+		rooted(async |outside| {
+			run_item_goal_judge(outside, &fed, &scope, &candidate, &snapshot, false, &|_| {
+				Ok(stub.clone())
+			})
+			.await
+		})
+		.await
+		.is_err()
+	);
+	assert_eq!(stub.0.load(Ordering::SeqCst), 1);
+	sqlx::raw_sql("DROP TRIGGER stop_before_parse_retry ON inference_usage; DROP FUNCTION stop_before_parse_retry();")
+		.execute(&owner).await.unwrap();
+
+	let restarted = judge_test_federation(fed.store.clone());
+	for _ in 0..2 {
+		rooted(async |outside| {
+			drive_settlement_with_provider(outside, &restarted, &scope, card, false, None, &|_| {
+				Ok(stub.clone())
+			})
+			.await
+		})
+		.await
+		.unwrap();
+	}
+	assert_eq!(stub.0.load(Ordering::SeqCst), 2);
+	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+	let attempts = durable_judge_attempts(&mut *tx, &candidate, creator)
+		.await
+		.unwrap();
+	assert_eq!(attempts.len(), 2);
+	assert_eq!(attempts[1].attempt_id, retry);
+	tx.rollback().await.unwrap();
+	let request = only_request(&fed.store, &scope, first).await.unwrap();
+	assert!(request.is_paid && request.applied && !request.failed);
 }
 
 #[rstest::rstest]

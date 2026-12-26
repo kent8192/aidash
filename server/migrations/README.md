@@ -13,6 +13,17 @@ rewrites saved Agent definitions, Registry Requests and Agent drafts: a removed
 legacy Memory tool becomes its successor, and a Binding to one goes. It is raw SQL
 because Reinhardt Query has no set-returning function in FROM. Reversal changes
 nothing: the rewritten definitions are also valid under the older schema.
+`registry/0137_retire_memory_providers_and_normalization` (after
+`registry/0136_retire_memory_tools`) is an idempotent follow-up that removes
+retired non-Built-in Memory Provider bindings while keeping automatic-context
+bindings (`schema_version`) and Built-in Memory (`aidash.memory@1.0.0`), and
+clears stale `binding_normalization` caches on rewritten Agents.
+`knowledge/0090_repair_retired_memory_provenance` (after
+`knowledge/0089_retire_legacy_hindsight_state`) is an idempotent follow-up that
+backfills fail-closed `restricted_threads` (`[]` when provenance is incomplete
+or malformed) on pre-retirement Personal sources and retroactively repairs or
+withdraws legacy `memory_edit` sources and shared documents tainted by Drive
+prefix read dependencies or missing Run evidence.
 
 For ADR 0262, `knowledge/0086_memory_reconciliation` extends
 `memory_dreaming_routes` (`configured_by`, `configured_node`,
@@ -1823,3 +1834,39 @@ run after `identity/0200_time_zones`, which reached the release branch first (#2
 They add the claim tables that reserve a Saved Site Sign-in, an OAuth Connection, a
 Tenant Secret or a Provider Credential for one worker while it talks to the Secret
 Store or the provider outside a transaction (ADR 0234).
+
+`identity/0202_tenant_home_local` (after `identity/0201_journal_retention`, #2285)
+adds the `SECURITY DEFINER` predicate `public.aidash_tenant_home_local(text)`,
+worker write guards on `tenants`, `tenant_instructions`, and
+`tenant_execution_settings` so a Cell-bound `aidash_worker` never writes Tenant-wide
+settings on a non-home replica or multi-Cell Tenant without exposing placement tables,
+and the `cell_notice_tenant_settings` trigger so changes to the five replicated
+`tenants` setting columns advance `cell_home_revisions` for replica refresh
+(ADR 0198). Reversing it drops those triggers and functions.
+
+`identity/0203_decision_counts_state` and `knowledge/0091_drive_index_relations`
+reconcile logical state with the registered models (#1922, #2262). Decision
+counts use the decision stream's sequence and keep their physical guards from 0182. The Drive staging models declare both composite foreign keys installed by 0077. Neither checkpoint changes PostgreSQL tables on apply or rollback.
+
+`execution/0336_cancelled_failure_delivery_backoff` (after
+`execution/0335_journal_maintenance`, #2268) updates
+`public.aidash_compute_task_execution_wake` so a cancelled `FailureDelivery`
+wait with a recorded `last_delivery_error` classifies as `timed` at its
+`wake_at` deadline (agreeing with `derive_scheduling`, `wake_schedule`,
+`activation::due_read_only`, and `claim_failure_delivery`) while an initial
+cancelled `FailureDelivery` (`last_delivery_error` absent/null) and ordinary
+cancelled Runs stay `immediate`, and malformed cancelled rows classify as
+`repair`. It backfills existing rows under Deployment Scope and reverses by
+restoring the `0331` function body and recomputing affected rows.
+
+`execution/0337_pod_heartbeats` (after `execution/0336_cancelled_failure_delivery_backoff`, #1920)
+adds `execution_pod_heartbeats` with its forced row-level policy, physical-only
+`execution_task_pods_heartbeat_key` FK target, and incarnation trigger so pure
+heartbeat renewals stay outside held slot locks. Reversal folds timestamps back
+into the current generation under Deployment Scope before dropping the physical
+FK, unique key, and table.
+
+`identity/0204_relay_runs` (after `identity/0203_decision_counts_state`, #2205)
+records the contributing Runs of combined system notices on their publication.
+Existing rows retain their single producer. Upgrade all readers before enabling
+new writers. Reversing the migration drops this lineage.

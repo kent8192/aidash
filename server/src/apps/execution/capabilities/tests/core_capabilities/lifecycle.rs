@@ -53,46 +53,6 @@ pub(super) fn blob_path(c: &CoreFixture, digest: &str) -> std::path::PathBuf {
 		.unwrap_or_else(|| key.join("g1"))
 }
 
-/// Holds the Thread row lock that Thread deletion, a Thread run and Task
-/// admission all take, and returns the holding connection's pid.
-pub(super) async fn hold_thread_lock(
-	pool: &aidash_server::database::native::Pool,
-	thread: Uuid,
-) -> (aidash_server::database::native::Transaction, i32) {
-	use reinhardt::query::{Alias, Expr, IntoIden, PostgresQueryBuilder, Query, SimpleExpr};
-	let mut blocker = pool
-		.begin(&aidash_application::tenancy::TEST_FIXTURE)
-		.await
-		.unwrap();
-	let locked: Uuid = aidash_server::database::lock_order::scalar_one(
-		&mut *blocker,
-		aidash_server::database::lock_order::LockResource::Threads,
-		vec![aidash_server::database::lock_order::LockKey::Uuid(thread)],
-		aidash_server::database::lock_order::LockMode::Update,
-		None,
-		Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(thread)))
-			.to_owned(),
-	)
-	.await
-	.unwrap();
-	assert_eq!(locked, thread);
-	let pid: i32 = aidash_server::database::native::query_scalar(
-		&Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				Alias::new("pg_backend_pid").into_iden(),
-				vec![],
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut *blocker)
-	.await
-	.unwrap();
-	(blocker, pid)
-}
-
 pub(super) async fn wait_for_blocked_connection(pool: &sqlx::PgPool, blocker: i32) -> i32 {
 	use reinhardt::query::{Alias, Expr, IntoIden, PostgresQueryBuilder, Query, SimpleExpr};
 	let query = Query::select()

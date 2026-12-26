@@ -103,11 +103,13 @@ export function TaskGoal({
                   call={call}
                   editable={editable}
                   acknowledge={(note) =>
-                    submit(() =>
-                      taskCallAcknowledge(task.id, call.invocation_id, {
-                        settlement_id: stopped.settlement_id,
-                        note,
-                      }),
+                    submit(
+                      () =>
+                        taskCallAcknowledge(task.id, call.invocation_id, {
+                          settlement_id: stopped.settlement_id,
+                          note,
+                        }),
+                      "keepOpen",
                     ).then((saved) => {
                       if (saved) void history.refetch();
                     })

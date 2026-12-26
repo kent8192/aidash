@@ -128,6 +128,14 @@ pub(crate) async fn migrate_item(
 	let seats = carried_seats(&ledger.ledger, subnode_id, scope, &exec);
 	check_seats(&pinned_doc, queue_name, &exec, &seats)?;
 	check_pinned_recipients(&pinned_doc, queue_name, &exec)?;
+	validate_image_items(
+		access,
+		f,
+		&state,
+		&balancing,
+		std::slice::from_ref(&row.spec),
+	)
+	.await?;
 
 	let subnode = lock_for_queue(
 		&mut **access.tx,
@@ -217,14 +225,9 @@ pub(crate) async fn migrate_item(
 	// Asks and its deliveries stay as they are.
 	let revision = state.revision;
 	// The Journal refuses to pin evidence the item cannot give.
-	balancing.effective_evidence(&row.spec).map_err(|words| {
-		Error::ToolRefused(
-			QueueRefusal::NotAccepted {
-				words: words.into(),
-			}
-			.refused(),
-		)
-	})?;
+	balancing
+		.effective_evidence(&row.spec)
+		.map_err(|words| Error::ToolRefused(QueueRefusal::NotAccepted { words }.refused()))?;
 	let notices: Vec<PendingItemNotice> = seats
 		.iter()
 		.map(|(seat, carried)| PendingItemNotice {
@@ -326,7 +329,8 @@ async fn hold_old_seats(
 	attempt: &AttemptRecord,
 ) -> Result<()> {
 	for record in attempt.runs.values().filter(|record| record.is_live()) {
-		let run = RunInput::locked_run(&mut *tx, record.run).await?;
+		// The item's Runs may precede what the Migration holds already.
+		let run = RunInput::late_run(&mut *tx, record.run).await?;
 		if !settled_for_move(&run.state, run.control, run.lease_owner.is_some()) {
 			let seat = seat_of(attempt, record.task).unwrap_or("the item");
 			return Err(Error::ToolRefused(
@@ -470,6 +474,7 @@ fn carried_seats(
 						request: id.to_string(),
 					})],
 					words: vec![aidash_domain::agent_result::Said {
+						producers: Vec::new(),
 						by: aidash_domain::agent_result::Writer::Agent,
 						text: request.text().to_string(),
 					}],
@@ -802,8 +807,8 @@ mod tests {
 		let refused = warned(LostOutcome::Uncertain, &none).unwrap_err();
 		assert!(matches!(refused, Error::ToolRefused(_)), "{refused:?}");
 		assert!(
-			format!("{refused:?}").contains("uncertain_call=\"k1\""),
-			"{refused}"
+			refused.words().contains("uncertain_call=\"k1\""),
+			"{refused:?}"
 		);
 		let confirmed = BTreeMap::from([(
 			"k1".to_owned(),
@@ -831,7 +836,7 @@ mod tests {
 			&confirmed,
 		)
 		.unwrap_err()
-		.to_string();
+		.words();
 		assert!(refused.contains("uncertain_call=\"k2\""), "{refused}");
 		assert!(!refused.contains("k1"), "{refused}");
 	}
