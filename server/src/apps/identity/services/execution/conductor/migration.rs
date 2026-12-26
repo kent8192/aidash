@@ -100,20 +100,10 @@ pub(super) fn preview(
 				})?
 				.resolve(&pieces)
 				.map_err(|words| {
-					Error::ToolRefused(
-						MigrationRefusal::PlanRejected {
-							words: words.into(),
-						}
-						.refused(),
-					)
+					Error::ToolRefused(MigrationRefusal::PlanRejected { words }.refused())
 				})?;
 			work.migrate(doc, &plan).map_err(|words| {
-				Error::ToolRefused(
-					MigrationRefusal::PlanRejected {
-						words: words.into(),
-					}
-					.refused(),
-				)
+				Error::ToolRefused(MigrationRefusal::PlanRejected { words }.refused())
 			})?;
 			resolved = Some(plan);
 			Ok(())
@@ -438,14 +428,9 @@ pub(super) async fn prepare(
 		));
 	}
 	let pieces = saved.runtime.work.pieces();
-	let plan = plan.resolve(&pieces).map_err(|words| {
-		Error::ToolRefused(
-			MigrationRefusal::PlanRejected {
-				words: words.into(),
-			}
-			.refused(),
-		)
-	})?;
+	let plan = plan
+		.resolve(&pieces)
+		.map_err(|words| Error::ToolRefused(MigrationRefusal::PlanRejected { words }.refused()))?;
 	let reorganization = crate::registry::digest(&json!([doc, plan.mappings, plan.evidence]));
 	if saved
 		.state

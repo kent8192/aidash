@@ -5,6 +5,69 @@ use rstest::{fixture, rstest};
 use serde_json::Value;
 
 #[test]
+fn native_error_stays_below_clippy_large_error_threshold() {
+	assert!(
+		std::mem::size_of::<Error>() < 128,
+		"native Error is {} bytes",
+		std::mem::size_of::<Error>()
+	);
+}
+
+#[test]
+fn dependency_wait_keeps_its_recovery_data_and_http_contract_across_ports() {
+	use aidash_application::{
+		Error as ApplicationError,
+		recovery::{DependencyWait, ExecutionFailure, ProviderAdmissionWait},
+	};
+	let started_at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+	let wait = DependencyWait {
+		service: "test-service".into(),
+		reason: "test-outage".into(),
+		asked: Some("test-operator".into()),
+		outage_id: Some("test-id".into()),
+		probes: true,
+		started_at,
+		next_try: started_at + chrono::Duration::seconds(30),
+	};
+	let assert_wait = |actual: &DependencyWait| {
+		assert_eq!(actual.service, wait.service);
+		assert_eq!(actual.reason, wait.reason);
+		assert_eq!(actual.asked, wait.asked);
+		assert_eq!(actual.outage_id, wait.outage_id);
+		assert_eq!(actual.probes, wait.probes);
+		assert_eq!(actual.started_at, wait.started_at);
+		assert_eq!(actual.next_try, wait.next_try);
+	};
+	for application in [
+		ApplicationError::Port(Box::new(wait.clone())),
+		ApplicationError::Port(Box::new(ProviderAdmissionWait(wait.clone()))),
+	] {
+		let native = Error::from(application);
+		let Error::DependencyWait(actual) = &native else {
+			panic!("lost dependency wait: {native}");
+		};
+		assert_wait(actual);
+		let failure = crate::apps::execution::repositories::worker::classify_failure(&native);
+		let ExecutionFailure::DependencyWait(actual) = failure else {
+			panic!("lost dependency wait classification");
+		};
+		assert_wait(&actual);
+		let ApplicationError::Port(port) = ApplicationError::from(native) else {
+			panic!("lost dependency wait port");
+		};
+		assert_wait(
+			port.downcast_ref::<DependencyWait>()
+				.expect("typed dependency wait"),
+		);
+		let response = Error::from(ApplicationError::Port(port)).http_response();
+		assert_eq!(response.status.as_u16(), 503);
+		assert_eq!(response.headers["retry-after"], "1");
+		let body: Value = serde_json::from_slice(&response.body).unwrap();
+		assert_eq!(body["error"], wait.to_string());
+	}
+}
+
+#[test]
 fn credential_refusals_keep_status_and_report_the_reason() {
 	use crate::error::CredentialReason;
 	for (error, status, reason) in [
@@ -608,4 +671,42 @@ fn placement_contention_preserves_the_lock_source_without_signaling_an_atomic_ga
 	let body: Value = serde_json::from_slice(&response.body).unwrap();
 	assert!(!body.to_string().contains("private database diagnostic"));
 	assert!(!body.to_string().contains(&space.to_string()));
+}
+
+/// A step's error becomes a server error and back when its authority ends. The
+/// settlement classifies what comes out, so the kind must survive the way and
+/// preserve its Reinhardt HTTP response contract.
+#[rstest]
+#[case::provider_refusal(
+	aidash_application::Error::ProviderRejected { status: 422, reason: "refused".into() },
+	"provider.model_unavailable",
+	422
+)]
+#[case::orchestration(
+	aidash_application::Error::OrchestrationUnavailable,
+	"runner.sandbox_unavailable",
+	503
+)]
+#[case::oauth_client_secrets(
+	aidash_application::Error::OAuthClientSecretsUnavailable,
+	"identity.credential_store_unavailable",
+	503
+)]
+fn a_failure_keeps_its_settlement_code_through_the_server_error(
+	#[case] error: aidash_application::Error,
+	#[case] code: &str,
+	#[case] expected_status: u16,
+) {
+	use aidash_application::settlement_mappers::map_application_error;
+	assert_eq!(map_application_error(&error).public_code(), code);
+
+	let native = Error::from(error);
+	let expected_message = native.to_string();
+	let returned = aidash_application::Error::from(native);
+	assert_eq!(map_application_error(&returned).public_code(), code);
+
+	let response: reinhardt::Response = Error::from(returned).http_response();
+	assert_eq!(response.status.as_u16(), expected_status);
+	let body: Value = serde_json::from_slice(&response.body).unwrap();
+	assert_eq!(body["error"], expected_message);
 }

@@ -299,10 +299,10 @@ impl Store {
 			// Every journal waits since the time it became due. Neither new ones nor
 			// retries can hold back the others.
 			.order_by_expr(
-				SimpleExpr::from(Func::coalesce(vec![
+				Func::coalesce(vec![
 					Expr::col("maintenance_at").into(),
 					Expr::col("grace_until").into(),
-				])),
+				]),
 				Order::Asc,
 			)
 			.order_by((JOURNALS, "run_id"), Order::Asc)

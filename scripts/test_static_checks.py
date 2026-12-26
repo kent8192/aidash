@@ -3305,6 +3305,47 @@ class OutsideDeadlineTests(unittest.TestCase):
         ])
 
 
+class ServiceLoopTests(unittest.TestCase):
+    def test_a_loop_ends_with_its_token_and_a_service_starts_it_over(self):
+        tree = Tree()
+        tree.write(
+            "server/src/apps/drives/maintenance.rs",
+            "async fn a(outside: &mut OutsideTx, stopping: watch::Receiver<bool>) { while !*stopping.borrow() { sweep(outside).await; } }\n"
+            "async fn b(outside: &mut OutsideTx, stopping: watch::Receiver<bool>) {\n"
+            "    while !*stopping.borrow() { sweep(outside).await; outside.require_disposed(p)?; } }\n"
+            "async fn c(outside: &mut OutsideTx) { let p = Passes::new(n, d); loop { p.run(sweep(outside)).await; } }\n"
+            "async fn d(outside: &mut OutsideTx, stopping: watch::Receiver<bool>) { loop { if read(outside).await? { return; } } }\n"
+            "async fn e() { run_owner(run_root(async |outside| a(outside, stopping).await)).await }\n"
+            "async fn f() { run_owner(run_root(async |outside| sweep(outside).await)).await }\n"
+            "async fn g() { run_root(async |outside| run_loop_under_drain_slot(outside, slot, w(stopping))).await }\n"
+            "async fn h() { run_service(n, move |outside| a(outside, stopping)).await }\n"
+            "#[cfg(test)]\nmod tests { async fn i() { run_root(async |outside| a(outside, stopping)).await } }\n",
+        )
+        errors = static_checks.check_service_loops(tree.root)
+        self.assertEqual([error.split(": ")[0] for error in errors], [
+            "server/src/apps/drives/maintenance.rs:1",
+            "server/src/apps/drives/maintenance.rs:4",
+            "server/src/apps/drives/maintenance.rs:6",
+        ])
+
+    def test_rejects_ignored_preloop_and_disjoint_disposal_checks(self):
+        tree = Tree()
+        path = "server/src/apps/drives/maintenance.rs"
+        fixtures = {
+            "ignored": ("while !*stopping.borrow() { sweep(outside).await; let _ = outside.require_disposed(p); }", True),
+            "preloop": ("outside.require_disposed(p)?; while !*stopping.borrow() { sweep(outside).await; }", True),
+            "nonterminating": ("while !*stopping.borrow() { sweep(outside).await; if !outside.is_usable() { log_error(); } }", True),
+            "two_passes": ("while !*stopping.borrow() { sweep(outside).await; outside.require_disposed(p)?; } while !*stopping.borrow() { sweep(outside).await; }", True),
+            "propagated": ("while !*stopping.borrow() { sweep(outside).await; outside.require_disposed(p)?; }", False),
+            "error_exit": ("while !*stopping.borrow() { if let Err(e) = sweep(outside).await { outside.continue_after(e)?; } }", False),
+            "return_on_refusal": ("while !*stopping.borrow() { let result = sweep(outside).await; if !outside.is_usable() { return result; } }", False),
+        }
+        for name, (body, rejected) in fixtures.items():
+            with self.subTest(name=name):
+                tree.write(path, f"async fn {name}(outside: &mut OutsideTx, stopping: watch::Receiver<bool>) {{ {body} }}")
+                self.assertEqual(bool(static_checks.check_service_loops(tree.root)), rejected)
+
+
 class NoAccessSuspendTests(unittest.TestCase):
     def test_allows_non_access_suspend_comments_and_tests(self):
         tree = Tree()
@@ -4761,6 +4802,28 @@ class OrmQueryTests(unittest.TestCase):
         self.assertEqual(len(errors(f"fn one() {{ let _ = {select}; }}\n", legacy.replace("legacy", "moved"))), 1)
         self.assertTrue(static_checks.write_orm_query_baseline(tree.root))
         self.assertEqual(static_checks.check_orm_queries(tree.root), [])
+
+
+class GatewayGrantsTests(unittest.TestCase):
+    def test_tenant_projection_requires_classification_and_excludes_placement(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        model = "server/src/apps/identity/models/tenants.rs"
+        grants = "deploy/postgres/gateway-grants.sql"
+        tree.write(model, """
+            #[model(app_label = "identity", table_name = "tenants")]
+            pub struct Tenant {
+                #[field(db_column = "default_time_zone")]
+                pub zone: String,
+            }
+        """)
+        def check(columns):
+            tree.write(grants, f"(VALUES {columns}) AS tenant_columns(name, writable)")
+            return static_checks.check_gateway_grants(tree.root)
+
+        self.assertEqual(check("('default_time_zone', true)"), [])
+        self.assertTrue(any("default_time_zone" in e for e in check("('label', true)")))
+        self.assertTrue(any("server-only" in e for e in check("('home_cell', false)")))
 
 
 class CommandTests(unittest.TestCase):
