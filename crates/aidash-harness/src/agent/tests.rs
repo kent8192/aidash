@@ -8792,6 +8792,96 @@ async fn overflow_recovery_summary_continuation_overflow_falls_through_to_fifo_e
 
 #[rstest]
 #[tokio::test]
+async fn overflow_recovery_falls_through_to_fifo_eviction_when_summary_stage_is_exhausted(
+	mut fixture: Fixture,
+) {
+	// Arrange: deferred Run whose Summary Stage allowance is already exhausted
+	// and whose history has no offloadable payloads. After a primary overflow
+	// with `tool_05` loaded, SummaryExhausted must still fall through to FIFO
+	// eviction without granting any extra summary calls.
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.context_policy = Some(
+		serde_json::from_value(json!({
+			"version": "context-recovery/1",
+			"overflow_retries": 1
+		}))
+		.unwrap(),
+	);
+	{
+		let mut attempts = state.compaction_attempts.lock().unwrap();
+		for _ in 0..16 {
+			attempts.push((
+				Attempt {
+					id: Uuid::new_v4(),
+					run_id: fixture.run.id,
+					stage: aidash_domain::context::recovery::Stage::Summary,
+					policy_version: "context-recovery/1".into(),
+					provider: "model@1.0.0#digest".into(),
+					source_from_seq: 1,
+					source_through_seq: 1,
+					base_revision: 0,
+					observed_input_seq: 0,
+					before_tokens: 100,
+				},
+				Some(Outcome::Adopted),
+			));
+		}
+	}
+	thinking_with_history(&mut fixture, 12);
+	fixture.run.context.offload_reads.summary_pending = false;
+	for entry in &mut fixture.run.context.history {
+		if let ContextEvent::Tool { result, .. } = &mut entry.event {
+			*result = json!("small");
+		}
+	}
+	deferred_agent(&mut fixture);
+	let catalog = deferred_catalog(&fixture).await;
+	let output = load_output(&catalog, &fixture.run, "tool_05");
+	let update: ExposureUpdate = serde_json::from_value(output["exposure_update"].clone()).unwrap();
+	fixture.run.context.exposure.apply(&update);
+	fixture.run.context.exposure.delivery = Some(exposure::ExposureDelivery::InHistory);
+	fixture.run.context.exposure.advance(&catalog);
+	let initial_generation = fixture.run.context.exposure.head_generation;
+	*fixture.backend.0.overflow_if_tool.lock().unwrap() = Some("tool_05");
+
+	// Tick 1: primary request overflows with `tool_05` loaded.
+	for _ in 0..4 {
+		advance_sources(&mut fixture).await.unwrap();
+		if !fixture.run.context.recovery.is_initial() {
+			break;
+		}
+	}
+	assert_eq!(fixture.run.context.recovery.rejected.len(), 1);
+	assert_eq!(fixture.run.context.recovery.retries_left(), 1);
+
+	// Tick 2: Summary Stage hits SummaryExhausted before any provider call and
+	// falls through directly to FIFO eviction of `tool_05`.
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(fixture.run.context.exposure.loaded.is_empty());
+
+	// Tick 3: retry succeeds without `tool_05` and with zero summary calls.
+	for _ in 0..4 {
+		if fixture.run.phase() == RunPhase::Completed {
+			break;
+		}
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert!(fixture.run.context.exposure.head_generation > initial_generation);
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert!(
+		requests.iter().all(|req| req.response_format.is_none()),
+		"exhausted Summary Stage must not dispatch any extra summary call"
+	);
+	assert_eq!(requests.len(), 2);
+	assert!(tool_names(&requests[0]).contains(&"tool_05"));
+	assert!(!tool_names(&requests[1]).contains(&"tool_05"));
+	assert!(tool_names(&requests[1]).contains(&"eager_tool"));
+	assert!(tool_names(&requests[1]).contains(&"thread_read"));
+}
+
+#[rstest]
+#[tokio::test]
 async fn deferred_run_message_catch_up_advertises_only_mandatory_and_eager_tools(
 	mut fixture: Fixture,
 ) {

@@ -3427,7 +3427,10 @@ impl<'a> Executor<'a> {
 							Err(
 								Error::SummaryExhausted(_)
 								| Error::Context(context::recovery::Failure::SummaryUnavailable),
-							) if context.recovery.permits(&planning.shape)
+							) if (context.recovery.permits(&planning.shape)
+								|| (deferred
+									&& rejected.is_some()
+									&& !run.context.exposure.loaded.is_empty()))
 								&& run.recovery.manual_summary.is_none() =>
 							{
 								context.offload_reads.release();
