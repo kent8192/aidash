@@ -113,6 +113,7 @@ fn document_dispatch_rejects_command_and_page_injection() {
 #[derive(Clone, Default)]
 struct RaceKube {
 	pods: Arc<Mutex<HashMap<String, Pod>>>,
+	executions: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[async_trait::async_trait]
@@ -240,6 +241,8 @@ impl KubeTransport for RaceKube {
 		} else if cmd.contains("probe.py") {
 			json!({"protocol":"aidash-admission-probe/2","kernel":"gVisor","python":"3.12.0","uid":10000,"process_limit":128,"physical_page_size":4096,"service_account_absent":true,"host_sockets_absent":true,"root_read_only":true,"egress_denied":{"1.1.1.1":true,"169.254.169.254":true},"environment":[],"disk_enforced":{"/work":true,"/tmp":true},"guest_capacity_target":112,"guest_capacity_verified":112,"fork_probe_limit":8,"fork_denied":true,"fork_error":"EAGAIN","children_before_limit":7,"base_packages":{}})
 		} else if cmd.contains("extract.py") {
+			self.executions
+				.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 			json!({"state":"ready","units":1,"output":"extracted.txt"})
 		} else {
 			json!({})
@@ -273,6 +276,7 @@ async fn admitted(kube: &RaceKube, root: &Path) -> Arc<Controller> {
 		"working_bytes": 4096,
 		"temporary_bytes": 4096,
 		"output_bytes": 4096,
+		"disk_limit_percent": 100,
 	});
 	let controller = Arc::new(Controller::new(Arc::new(kube.clone()), root.into(), config));
 	controller.initialize().await.unwrap();
@@ -461,25 +465,159 @@ async fn verify_input_digest_runs_outside_isolated_lock_and_fences_cancel() {
 	);
 }
 
+async fn http_exchange(
+	addr: std::net::SocketAddr,
+	method: &str,
+	path: &str,
+	body: Option<&V>,
+) -> (u16, V) {
+	use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+	let payload = body
+		.map(|v| serde_json::to_vec(v).unwrap())
+		.unwrap_or_default();
+	let request = format!(
+		"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+		payload.len()
+	);
+	let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+	stream.write_all(request.as_bytes()).await.unwrap();
+	stream.write_all(&payload).await.unwrap();
+	let mut raw = Vec::new();
+	stream.read_to_end(&mut raw).await.unwrap();
+	let split = raw
+		.windows(4)
+		.position(|w| w == b"\r\n\r\n")
+		.expect("missing HTTP header terminator");
+	let head = std::str::from_utf8(&raw[..split]).unwrap();
+	let status: u16 = head
+		.lines()
+		.next()
+		.unwrap()
+		.split_whitespace()
+		.nth(1)
+		.unwrap()
+		.parse()
+		.unwrap();
+	let json: V = serde_json::from_slice(&raw[split + 4..]).unwrap();
+	(status, json)
+}
+
 #[tokio::test]
 async fn a_full_state_volume_only_delays_how_an_operation_ends() {
 	for at in [Pause::Verify, Pause::Settle] {
 		let root = tempfile::tempdir().unwrap();
-		let controller = admitted(&RaceKube::default(), root.path()).await;
+		let kube = RaceKube::default();
+		let controller = admitted(&kube, root.path()).await;
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		let server = tokio::spawn(
+			axum::serve(
+				listener,
+				crate::routes(controller.clone())
+					.layer(axum::Extension(crate::listener::Access::Full)),
+			)
+			.into_future(),
+		);
+
 		let op = Uuid::new_v4();
+		let payload = b"hello world";
+		// Multi-chunk submission exercises replay from offset 0 after a Verify ENOSPC.
+		let chunk0 = serde_json::to_value(extraction(op, payload, 5)).unwrap();
+		let mut chunk1 = extraction(op, payload, payload.len());
+		chunk1.chunk = Some(InputChunk {
+			offset: 5,
+			data: STANDARD.encode(&payload[5..]),
+		});
+		let chunk1 = serde_json::to_value(chunk1).unwrap();
+
+		let (s0, r0) = http_exchange(addr, "POST", "/v2/document-jobs", Some(&chunk0)).await;
+		assert_eq!((s0, r0["status"].as_str()), (200, Some("awaiting_files")));
+
 		let mut held = Held::new(at, op);
-		let mut worker = submit(&controller, extraction(op, b"hello", 5));
+		let mut worker = tokio::spawn(async move {
+			http_exchange(addr, "POST", "/v2/document-jobs", Some(&chunk1)).await
+		});
 		held.reached(&mut worker).await;
 		FULL.lock().unwrap().insert(root.path().into());
 		drop(held);
-		let waiting = timeout(Duration::from_millis(1500), &mut worker).await;
-		assert!(waiting.is_err(), "the outcome was dropped: {waiting:?}");
-		assert_eq!(promptly(controller.document(op)).await.status, "running");
+
+		// The HTTP handler must return 507 runner_disk_full immediately instead of blocking.
+		let (status, refusal) = timeout(Duration::from_secs(3), worker)
+			.await
+			.expect("POST /v2/document-jobs blocked on full state volume")
+			.unwrap();
+		assert_eq!(status, 507, "{refusal}");
+		assert_eq!(refusal["code"], "runner_disk_full", "{refusal}");
+
+		// GET reports the non-terminal status together with disk_wait_reason.
+		let job_path = format!("/v2/document-jobs/{op}");
+		let (get_status, receipt) = http_exchange(addr, "GET", &job_path, None).await;
+		assert_eq!(get_status, 200, "{receipt}");
+		assert_eq!(receipt["termination_confirmed"], false, "{receipt}");
+		assert!(
+			receipt["disk_wait_reason"].as_str().is_some(),
+			"expected disk_wait_reason while volume is full: {receipt}"
+		);
+		if at == Pause::Settle {
+			assert_eq!(receipt["status"], "finishing", "{receipt}");
+		} else {
+			assert_eq!(receipt["status"], "running", "{receipt}");
+		}
+
+		// Replaying POST from chunk 0 while disk is still full also returns 507 promptly
+		// and does not re-execute completed work.
+		let (replay_status, replay_body) = timeout(
+			Duration::from_secs(3),
+			http_exchange(addr, "POST", "/v2/document-jobs", Some(&chunk0)),
+		)
+		.await
+		.expect("replay POST blocked on full state volume");
+		assert_eq!(replay_status, 507, "{replay_body}");
+		assert_eq!(replay_body["code"], "runner_disk_full", "{replay_body}");
+		let expected_before_free = usize::from(at == Pause::Settle);
+		assert_eq!(
+			kube.executions.load(std::sync::atomic::Ordering::SeqCst),
+			expected_before_free
+		);
+
+		// Once disk room returns, settlement / retry succeeds with exactly one execution.
 		FULL.lock().unwrap().remove(root.path());
-		let settled = timeout(Duration::from_secs(20), worker).await.unwrap();
-		let settled = settled.unwrap().unwrap();
-		assert!(settled.termination_confirmed, "{settled:?}");
-		assert_eq!(controller.document(op).await.unwrap(), settled);
+		let settled = if at == Pause::Verify {
+			let (ok_status, ok_body) = timeout(
+				Duration::from_secs(10),
+				http_exchange(addr, "POST", "/v2/document-jobs", Some(&chunk0)),
+			)
+			.await
+			.expect("retry POST timed out after disk freed");
+			assert_eq!(ok_status, 200, "{ok_body}");
+			ok_body
+		} else {
+			timeout(Duration::from_secs(10), async {
+				loop {
+					let (s, body) = http_exchange(addr, "GET", &job_path, None).await;
+					assert_eq!(s, 200, "{body}");
+					if body["termination_confirmed"] == true {
+						break body;
+					}
+					tokio::time::sleep(Duration::from_millis(100)).await;
+				}
+			})
+			.await
+			.expect("background settler did not finish after disk freed")
+		};
+		assert_eq!(settled["status"], "completed", "{settled}");
+		assert_eq!(settled["termination_confirmed"], true, "{settled}");
+		assert!(settled.get("disk_wait_reason").is_none(), "{settled}");
+		assert_eq!(
+			kube.executions.load(std::sync::atomic::Ordering::SeqCst),
+			1,
+			"operation must execute exactly once"
+		);
+		let (final_status, final_get) = http_exchange(addr, "GET", &job_path, None).await;
+		assert_eq!(final_status, 200);
+		assert_eq!(final_get, settled);
+
+		server.abort();
 	}
 }
 

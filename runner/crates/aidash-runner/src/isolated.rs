@@ -166,6 +166,26 @@ fn acknowledge(record: &mut V) {
 		fields.remove("stdout");
 	}
 }
+fn receipt_with_disk_wait(
+	record: &V,
+	wait: Option<&crate::controller::IsolatedDiskWait>,
+) -> Reply<IsolatedReceipt> {
+	let mut reply = receipt(record)?;
+	if let Some(wait) = wait {
+		match wait {
+			crate::controller::IsolatedDiskWait::BeginWork { reason } => {
+				reply.disk_wait_reason = Some(reason.clone());
+			}
+			crate::controller::IsolatedDiskWait::Settling { reason } => {
+				if reply.status == "running" {
+					reply.status = "finishing".into();
+				}
+				reply.disk_wait_reason = Some(reason.clone());
+			}
+		}
+	}
+	Ok(reply)
+}
 fn receipt(record: &V) -> Reply<IsolatedReceipt> {
 	let journal = record["profile"] == JOURNAL;
 	let frozen = record["writer_frozen"] == true;
@@ -787,6 +807,16 @@ impl Controller {
 			};
 
 			let mut needs_verify = false;
+			if chunk.is_some()
+				&& let Some(crate::controller::IsolatedDiskWait::Settling { reason }) =
+					self.isolated_disk_wait.lock().unwrap().get(&op).cloned()
+			{
+				return Err(refusal(
+					StatusCode::INSUFFICIENT_STORAGE,
+					ExecutionPodErrorCode::RunnerDiskFull,
+					&reason,
+				));
+			}
 			if record["status"] == "awaiting_files"
 				&& let Some((offset, data)) = chunk
 			{
@@ -807,9 +837,19 @@ impl Controller {
 					persist(&record_path, &record)?;
 					needs_verify = true;
 				}
+			} else if record["status"] == "verifying" && chunk.is_some() {
+				let mut waits = self.isolated_disk_wait.lock().unwrap();
+				if matches!(
+					waits.get(&op),
+					Some(crate::controller::IsolatedDiskWait::BeginWork { .. })
+				) {
+					waits.remove(&op);
+					needs_verify = true;
+				}
 			}
 			if !needs_verify {
-				return receipt(&record);
+				let wait = self.isolated_disk_wait.lock().unwrap().get(&op).cloned();
+				return receipt_with_disk_wait(&record, wait.as_ref());
 			}
 		}
 
@@ -823,13 +863,17 @@ impl Controller {
 		.await
 		.map_err(|_| unavailable())?;
 
-		let refused = loop {
-			match self.begin_work(op, &record_path, &verified).await {
-				Err(full) if *full.code() == ExecutionPodErrorCode::RunnerDiskFull => {
-					sleep(SPACE_RETRY).await;
-				}
-				begun => break begun?,
+		let refused = match self.begin_work(op, &record_path, &verified).await {
+			Err(full) if *full.code() == ExecutionPodErrorCode::RunnerDiskFull => {
+				self.isolated_disk_wait.lock().unwrap().insert(
+					op,
+					crate::controller::IsolatedDiskWait::BeginWork {
+						reason: full.message().to_owned(),
+					},
+				);
+				return Err(full);
 			}
+			begun => begun?,
 		};
 		if let Some(receipt) = refused {
 			return Ok(receipt);
@@ -865,16 +909,46 @@ impl Controller {
 				}
 			}
 		};
-		loop {
-			match self
-				.settle_work(op, sid, &record_path, outcome.as_ref())
-				.await
-			{
-				Err(full) if *full.code() == ExecutionPodErrorCode::RunnerDiskFull => {
-					sleep(SPACE_RETRY).await;
-				}
-				settled => return settled,
+		match self
+			.settle_work(op, sid, &record_path, outcome.as_ref())
+			.await
+		{
+			Err(full) if *full.code() == ExecutionPodErrorCode::RunnerDiskFull => {
+				self.isolated_disk_wait.lock().unwrap().insert(
+					op,
+					crate::controller::IsolatedDiskWait::Settling {
+						reason: full.message().to_owned(),
+					},
+				);
+				let controller = self.clone();
+				let settle_path = record_path.clone();
+				tokio::spawn(async move {
+					loop {
+						sleep(SPACE_RETRY).await;
+						match controller
+							.settle_work(op, sid, &settle_path, outcome.as_ref())
+							.await
+						{
+							Err(still_full)
+								if *still_full.code() == ExecutionPodErrorCode::RunnerDiskFull =>
+							{
+								controller.isolated_disk_wait.lock().unwrap().insert(
+									op,
+									crate::controller::IsolatedDiskWait::Settling {
+										reason: still_full.message().to_owned(),
+									},
+								);
+							}
+							_ => {
+								controller.isolated_disk_wait.lock().unwrap().remove(&op);
+								break;
+							}
+						}
+					}
+				});
+				Err(full)
 			}
+			settled => settled,
 		}
 	}
 	/// Record that the work of a verified input begins, or answer the receipt of
@@ -1179,7 +1253,14 @@ impl IsolatedControl for Controller {
 
 	async fn document(&self, operation: Uuid) -> Reply<IsolatedReceipt> {
 		let _guard = self.isolated_lock.lock().await;
-		receipt(&recorded(&self.document_path(operation)?, ABSENT_JOB)?)
+		let record = recorded(&self.document_path(operation)?, ABSENT_JOB)?;
+		let wait = self
+			.isolated_disk_wait
+			.lock()
+			.unwrap()
+			.get(&operation)
+			.cloned();
+		receipt_with_disk_wait(&record, wait.as_ref())
 	}
 
 	async fn cancel_document(
@@ -1253,6 +1334,7 @@ impl IsolatedControl for Controller {
 		self.drop_isolated_files(op);
 		settle(&mut record, "cancelled", V::Null);
 		persist(&path, &record)?;
+		self.isolated_disk_wait.lock().unwrap().remove(&op);
 		receipt(&record)
 	}
 

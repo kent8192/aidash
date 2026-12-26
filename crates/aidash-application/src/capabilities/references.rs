@@ -715,6 +715,15 @@ pub async fn drive(
 	} else {
 		observed
 	};
+	if let Some(reason) = observed["disk_wait_reason"].as_str() {
+		wait_for_disk(&mut record, reason.to_owned());
+		return scope.update(outside, &mut record).await;
+	}
+	if record.data["extraction_state"] == "runner_disk_full" {
+		record.data["disk_retry_seconds"] = Value::Null;
+		record.data["extraction_state"] = Value::Null;
+		record.data["extraction_reason"] = Value::Null;
+	}
 	if observed["termination_confirmed"] == true {
 		record.data["result_digest"] = observed["result_digest"].clone();
 	}
