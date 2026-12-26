@@ -3,55 +3,60 @@
 `scripts/evaluate-capability-exposure.py` compares the legacy and `deferred@1`
 [Exposure policies](operations/registry-capabilities.md#deferred-capability-exposure)
 on the frozen synthetic cases in
-`tests/fixtures/capability_exposure_evaluation.toml`. For each case it registers
+`tests/fixtures/capability_exposure_evaluation.toml`. The historical evaluation
+design is retained in an injected-call driver for acceptance tests. For each
+case the driver registers
 the same tools and Skills under two new Agents, one without `exposure` and one
 with `{"version": "deferred@1"}` (plus any budgets or Eager bindings the case
-declares). It runs one Task with each Agent and reads the Run inspection.
+declares). The mock tests simulate one Task with each Agent and the Run
+inspection; they do not execute a real Task.
 
 Results are measurements only. The runner makes no accuracy, quality or cost
 claim; a single Run per variant is not a statistical comparison. The report's
 `accuracy_claim_approved`, `cost_claim_approved` and
 `production_quality_approved` flags are always `false`.
 
-## Usage
+## Current status: deterministic/mock acceptance only
 
-Start a server with a worker and register the model to evaluate. The model
-entry carries provider credentials, so the runner does not create it.
+The live CLI deliberately refuses before any HTTP request, Registry write,
+Task admission or provider call. It retains its historical arguments so callers
+receive an explicit error and an exclusive mode-0600 JSON error report instead
+of accidentally starting a live evaluation. Neither supplying a bearer token
+nor selecting `--approve-external-calls` enables live execution.
+
+The retired Agent `max_steps` field no longer provides a Run step cap
+(ADR 0141, #1022), and the retired Entry `skills` metadata is represented by
+`tags` in the current Registry contract. The fixed-task live command has a
+separate fail-closed guard, documented in
+[the native cache runbook](evaluation/native-cache-runbook.md).
+
+[#122](https://github.com/kent8192/aidash/issues/122) requires an opt-in real
+hard spend ceiling before live-model evaluation. Aidash's recorded-spend
+Budget can overshoot when a call is already in flight, and unpriced calls
+cannot reach the limit; a polling timeout or a denied synthetic tool call is
+not a hard model-spend ceiling either. Re-enabling live execution therefore
+requires a verified provider-side or equivalent independently enforced
+ceiling, isolated authorized credentials and Tenant, matched limits across
+both variants, and confirmed cancellation. No such mechanism is asserted by
+this candidate.
+
+Run the injected-call acceptance tests without network or provider credentials:
 
 ```sh
-python3 scripts/evaluate-capability-exposure.py \
-  --base-url http://127.0.0.1:8080 \
-  --model-id evaluation-model --model-version 1.0.0 \
-  --server-revision DEPLOYED_SOURCE_FINGERPRINT \
-  --output /tmp/capability-exposure-evaluation.json
+python3 -m unittest discover -s scripts -p test_capability_exposure.py
 ```
 
-Supply the bearer token in `AIDASH_EVALUATION_TOKEN`, or name another variable
-with `--token-env`. Use a Tenant subject authorized to register the fixtures,
-start Node Threads, and claim their Tasks for the fixture Agents. The runner
-uses the Tenant's default Node unless you supply `--node-name`. The token is
-never copied into the report. The output file is
-created exclusively with mode 0600 and contains raw Task text, tool arguments
-and model-visible results.
+These tests exercise the registration payloads and report behavior with a mock
+API only; they do not verify actual Registry registration, a provider request,
+an exposure comparison, or a Task's completion on a running server.
+The historical comparison must also be updated or retired under
+[ADR 0250](adr/0250-retire-legacy-exposure-policy-in-favor-of-deferred-v1.md)
+and [#2137](https://github.com/kent8192/aidash/issues/2137) when the legacy
+Exposure policy is retired. Neither cutover nor live cost parity is claimed.
 
-Every fixture tool is an `integration.http@1` declaration, and such calls need
-a Tool call approval. By default the runner denies each Tool call approval it
-finds through `scripts/tool_call_approvals.py`, so the declared endpoint
-(`--tool-endpoint`, by default the unresolvable host name `tools.invalid`) is
-never contacted. The model's call is still recorded with a denial result.
-Direct permission (`tool.call_unapproved`) in the evaluated Tenant's policy
-would let such a call proceed without any approval. Use
-`--approve-external-calls` only with an endpoint that the server may reach,
-which must be public or listed in `[keyless_endpoints] permitted_private_origins`,
-and that accepts the fixture arguments. Other human requests receive a fixed
-"no human is available" answer. A Run still running after `--run-timeout`
-seconds (default 600) is cancelled and reported with `timed_out: true`.
+## Historical API call inventory
 
-Each invocation registers new immutable entries under a random `cxe-<hex>`
-prefix: tools, Skills and two Agents per case. Each variant runs in a new
-Thread. Use an isolated deployment.
-
-## API calls
+These describe the original live driver and are not an enabled or independently verified live path.
 
 | Purpose                     | Call                                                                                         | Defined at                                                       |
 | --------------------------- | -------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
@@ -70,12 +75,14 @@ Thread. Use an isolated deployment.
 
 ## Fixture
 
-`version`, `instructions` and `max_steps` apply to every Agent. `[[tools]]`
+`version` and `instructions` describe the fixture. Historical `max_steps` values
+remain in the frozen fixture for comparison provenance; they are not sent to
+the Registry or enforced as a Run cap. `[[tools]]`
 declares an `alias`, a `description` and a JSON Schema string; `[[skills]]`
 declares an `id`, `name`, `description`, `instructions` and optional `files`.
 Each `[[cases]]` entry has an `id`, `language`, `task` and `expected_tool`, and
 selects `tools` (a list of aliases or `"all"`) and optional `skills`. It may
-also set `remove_default`, `max_steps`, `eager` (aliases bound with
+also set `remove_default`, historical `max_steps`, `eager` (aliases bound with
 `"exposure": "eager"` in the deferred variant only) and a `[cases.deferred]`
 table of budgets merged into the deferred policy.
 
@@ -86,7 +93,8 @@ The top level records `fixture`, `fixture_sha256`, the declared `profile`
 `grade: "measurement-only"`, `external_calls` (`denied` or `approved`), the
 approval flags above and `limitations`. `requests[]` lists every API call with
 its phase, path, HTTP status and `round_trip_ms`. On failure, the report keeps
-everything measured so far and adds `error`.
+everything measured so far and adds `error`. The disabled CLI writes only
+that error, because no request or measurement was performed.
 
 Each `cases[]` item has the case inputs, `tool_count`, `skill_count`, the
 registered `registry` identities and `variants.legacy` / `variants.deferred`.
