@@ -149,12 +149,11 @@ pub(crate) async fn migrate_item(
 		}
 		for name in &page_readers {
 			holders.entry(name.clone()).or_default();
-			let existing_runs = readings::load_reader_runs(&mut **access.tx, &exec, name).await?;
-			let existing_refs: Vec<_> = existing_runs.iter().collect();
+			let authorized = readings::authorized_image_evidence(access, f, &exec, name).await?;
 			if readings::has_unsatisfied_image_evidence_for(
 				&exec,
 				&successor_evidence,
-				&existing_refs,
+				&authorized,
 				name,
 			) {
 				seats.entry(name.clone()).or_default();
@@ -169,7 +168,7 @@ pub(crate) async fn migrate_item(
 						&& readings::has_unsatisfied_image_evidence_for(
 							&exec,
 							exec.evidence_requirements(),
-							&existing_refs,
+							&authorized,
 							name,
 						)) {
 					replaced_image_readers.insert(name.clone());

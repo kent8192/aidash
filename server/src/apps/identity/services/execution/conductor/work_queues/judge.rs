@@ -9,6 +9,7 @@ pub(crate) use evidence::independent_page_origins;
 mod packet;
 #[path = "judge/storage.rs"]
 mod storage;
+pub(super) use storage::run_revoked;
 
 use super::super::{Access, Error, Federation, Result, Saved, teams};
 use super::{

@@ -277,13 +277,12 @@ pub(super) async fn hold_one(
 								InterventionKind::MediaRoute,
 							)
 							.await?;
-							let existing_runs =
-								readings::load_reader_runs(&mut **access.tx, exec, name).await?;
-							let existing_refs: Vec<_> = existing_runs.iter().collect();
+							let authorized =
+								readings::authorized_image_evidence(access, f, exec, name).await?;
 							let unsatisfied = readings::has_unsatisfied_image_evidence_for(
 								exec,
 								exec.evidence_requirements(),
-								&existing_refs,
+								&authorized,
 								name,
 							);
 							// Preserve readers that already committed/accepted all
@@ -300,13 +299,12 @@ pub(super) async fn hold_one(
 							.iter()
 							.any(|n| n.recipient.as_ref() == Some(name))
 					{
-						let existing_runs =
-							readings::load_reader_runs(&mut **access.tx, exec, name).await?;
-						let existing_refs: Vec<_> = existing_runs.iter().collect();
+						let authorized =
+							readings::authorized_image_evidence(access, f, exec, name).await?;
 						readings::has_unsatisfied_image_evidence_for(
 							exec,
 							exec.evidence_requirements(),
-							&existing_refs,
+							&authorized,
 							name,
 						) && super::image_reader_gap(access, f, name, pin.bindings.get(name))
 							.await?

@@ -3,7 +3,9 @@ use super::*;
 use aidash_domain::agent_result::{Notify, QueueNotice};
 use aidash_domain::coordination::queue::QueueRefusal;
 use aidash_domain::topology::{
-	EvidenceRequirement, journal::ItemExecutionProgress, work_queue::execution::FirstReading,
+	EvidenceRequirement,
+	journal::ItemExecutionProgress,
+	work_queue::execution::{FirstReading, ItemSource},
 };
 use aidash_domain::{
 	media::{IndependentReadingReceipt, MediaSourceRef, PageImageOrigin, PageImageSelection},
@@ -83,14 +85,10 @@ pub(super) fn remaining(exec: &ItemExecution, who: &str) -> Vec<(EvidenceSource,
 }
 
 /// Whether `who` still owes any required `IndependentReading` receipt under
-/// `requirements`. Already committed independent readings (including preserved
-/// predecessors) survive later unrelated `MediaRoute` recovery (ADR 0238 §6).
-pub(super) fn has_unsatisfied_independent_reading_for(
-	exec: &ItemExecution,
-	requirements: &[EvidenceRequirement],
-	who: &str,
-) -> bool {
-	requirements.iter().any(|req| match req {
+/// the current pin. Used by migration progress reset to stay aligned with
+/// `ItemExecution::prepare_image_recovery` (ADR 0238 §6).
+pub(super) fn has_unsatisfied_independent_reading(exec: &ItemExecution, who: &str) -> bool {
+	exec.evidence_requirements().iter().any(|req| match req {
 		EvidenceRequirement::IndependentReading {
 			source,
 			page,
@@ -102,67 +100,122 @@ pub(super) fn has_unsatisfied_independent_reading_for(
 	})
 }
 
-pub(super) fn has_unsatisfied_independent_reading(exec: &ItemExecution, who: &str) -> bool {
-	has_unsatisfied_independent_reading_for(exec, exec.evidence_requirements(), who)
+/// Authorized accepted `PageImageSelection` views per verified `ItemSource`
+/// for one seat, unioning live and preserved historical Runs after enforcing
+/// the same original Task/Run, locality, visibility, revocation, and Drive
+/// visibility checks as `judge::evidence::assemble` (ADR 0238 §6).
+#[derive(Default)]
+pub(super) struct AuthorizedImageEvidence {
+	entries: Vec<(ItemSource, Vec<PageImageSelection>)>,
+}
+
+impl AuthorizedImageEvidence {
+	fn has_authorized_reading(&self, origin: &ItemSource, image: &PageImageSelection) -> bool {
+		self.entries
+			.iter()
+			.any(|(seen, images)| seen == origin && images.contains(image))
+	}
+
+	fn has_authorized_page_image(&self, source: &EvidenceSource, page: u32) -> bool {
+		self.entries.iter().any(|(_, images)| {
+			images
+				.iter()
+				.any(|img| img.page == page && matches_source(source, &img.origin.source_ref()))
+		})
+	}
+}
+
+/// Load the union of authorized accepted page-image views for `who` across its
+/// live Run and every preserved historical origin using the same Task/Run,
+/// deployment locality, visibility, revocation, and Drive visibility checks as
+/// `judge::evidence::assemble`.
+pub(super) async fn authorized_image_evidence(
+	access: &mut Access,
+	f: &Federation,
+	exec: &ItemExecution,
+	who: &str,
+) -> Result<AuthorizedImageEvidence> {
+	let mut candidates: Vec<(Uuid, ItemSource)> = Vec::new();
+	if let Some(pin) = exec.pinned()
+		&& let Some(source) = exec.participants.get(who).and_then(ItemParticipant::source)
+	{
+		candidates.push((pin.item_task_id, source));
+	}
+	if let Some(origins) = exec.preserved_readers.get(who) {
+		for (parent, source) in origins.iter() {
+			if !candidates
+				.iter()
+				.any(|(seen_parent, seen_source)| seen_parent == parent && seen_source == source)
+			{
+				candidates.push((*parent, source.clone()));
+			}
+		}
+	}
+	let mut entries = Vec::new();
+	for (parent, origin) in candidates {
+		let task = match goals::task(&mut **access.tx, origin.task, false).await {
+			Ok(task) => task,
+			Err(Error::NotFound(_)) => continue,
+			Err(err) => return Err(err),
+		};
+		let run = match RunInput::read_run(&mut **access.tx, origin.run).await {
+			Ok(run) => run,
+			Err(Error::NotFound(_)) => continue,
+			Err(err) => return Err(err),
+		};
+		if task.parent_id != Some(parent)
+			|| run.id != origin.run
+			|| run.task_id != origin.task
+			|| !run.is_local(f.store.deployment.as_str())
+			|| !access.run_visible(run.metadata()).await?
+			|| super::judge::run_revoked(&mut **access.tx, &access.identity.tenant, run.id).await?
+		{
+			continue;
+		}
+		let mut visible_images = Vec::new();
+		for image in run.context.accepted_page_images {
+			if let PageImageOrigin::Drive { entry_id, .. } = image.origin
+				&& !crate::apps::drives::repository::source_visible(access, entry_id).await?
+			{
+				continue;
+			}
+			if !visible_images.contains(&image) {
+				visible_images.push(image);
+			}
+		}
+		entries.push((origin, visible_images));
+	}
+	Ok(AuthorizedImageEvidence { entries })
 }
 
 /// Whether `who` still owes any original page-image delivery under
-/// `requirements`, considering all live and preserved historical Runs of `who`.
+/// `requirements`, considering only verified live and preserved historical
+/// views in `authorized` (#1593, ADR 0238 §6).
 pub(super) fn has_unsatisfied_image_evidence_for(
 	exec: &ItemExecution,
 	requirements: &[EvidenceRequirement],
-	runs: &[&Run],
+	authorized: &AuthorizedImageEvidence,
 	who: &str,
 ) -> bool {
-	has_unsatisfied_independent_reading_for(exec, requirements, who)
-		|| requirements.iter().any(|req| match req {
-			EvidenceRequirement::PageImage {
-				source,
-				page,
-				participant,
-			} if participant == who => !runs.iter().any(|run| {
-				run.context.accepted_page_images.iter().any(|img| {
-					img.page == *page && matches_source(source, &img.origin.source_ref())
-				})
-			}),
-			_ => false,
-		})
-}
-
-/// Load every live and preserved historical Run whose `task_id` matches its
-/// recorded seat source for `who`.
-pub(super) async fn load_reader_runs(
-	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
-	exec: &ItemExecution,
-	who: &str,
-) -> Result<Vec<Run>> {
-	let mut run_tasks = BTreeMap::new();
-	if let Some(source) = exec.participants.get(who).and_then(ItemParticipant::source) {
-		run_tasks.insert(source.run, source.task);
-	}
-	if let Some(origins) = exec.preserved_readers.get(who) {
-		for (_, source) in origins.iter() {
-			run_tasks.entry(source.run).or_insert(source.task);
-		}
-	}
-	let mut runs = Vec::with_capacity(run_tasks.len());
-	for (run_id, task_id) in run_tasks {
-		let run = RunInput::read_run(&mut *tx, run_id).await?;
-		if run.task_id == task_id {
-			runs.push(run);
-		}
-	}
-	Ok(runs)
-}
-
-/// Whether `who` still owes any original page-image delivery on this item.
-/// Already committed independent readings (including preserved predecessors)
-/// and accepted `PageImage` views stay satisfied even if the model's route
-/// expires later (#1593, ADR 0238 §6).
-#[cfg(test)]
-fn has_unsatisfied_image_evidence(exec: &ItemExecution, run: Option<&Run>, who: &str) -> bool {
-	let runs: Vec<&Run> = run.into_iter().collect();
-	has_unsatisfied_image_evidence_for(exec, exec.evidence_requirements(), &runs, who)
+	requirements.iter().any(|req| match req {
+		EvidenceRequirement::IndependentReading {
+			source,
+			page,
+			participants,
+		} if participants.iter().any(|p| p == who) => !exec.readings.iter().rev().any(|r| {
+			r.participant == who
+				&& matches_source(source, &r.image.origin.source_ref())
+				&& r.image.page == *page
+				&& exec.reading_source(who, &r.origin)
+				&& authorized.has_authorized_reading(&r.origin, &r.image)
+		}),
+		EvidenceRequirement::PageImage {
+			source,
+			page,
+			participant,
+		} if participant == who => !authorized.has_authorized_page_image(source, *page),
+		_ => false,
+	})
 }
 
 pub(super) fn waiting(exec: &ItemExecution, who: &str) -> bool {
@@ -777,12 +830,36 @@ mod tests {
 			);
 			run
 		};
-		let run_a = make_run("a");
+		let mut run_a = make_run("a");
 		let run_b = make_run("b");
 		let mut run_c = make_run("c");
-		assert!(has_unsatisfied_image_evidence(&exec, Some(&run_a), "a"));
-		assert!(has_unsatisfied_image_evidence(&exec, Some(&run_b), "b"));
-		assert!(has_unsatisfied_image_evidence(&exec, Some(&run_c), "c"));
+		let auth = |pairs: &[(ItemSource, &Run)]| AuthorizedImageEvidence {
+			entries: pairs
+				.iter()
+				.map(|(origin, run)| (origin.clone(), run.context.accepted_page_images.clone()))
+				.collect(),
+		};
+		let origin_a = exec.participants["a"].source().unwrap();
+		let origin_b = exec.participants["b"].source().unwrap();
+		let origin_c = exec.participants["c"].source().unwrap();
+		assert!(has_unsatisfied_image_evidence_for(
+			&exec,
+			exec.evidence_requirements(),
+			&auth(&[(origin_a.clone(), &run_a)]),
+			"a",
+		));
+		assert!(has_unsatisfied_image_evidence_for(
+			&exec,
+			exec.evidence_requirements(),
+			&auth(&[(origin_b.clone(), &run_b)]),
+			"b",
+		));
+		assert!(has_unsatisfied_image_evidence_for(
+			&exec,
+			exec.evidence_requirements(),
+			&auth(&[(origin_c.clone(), &run_c)]),
+			"c",
+		));
 
 		let image = PageImageSelection {
 			origin: PageImageOrigin::Drive {
@@ -795,7 +872,7 @@ mod tests {
 			visual: None,
 			page: 1,
 		};
-		let origin_a = exec.participants["a"].source().unwrap();
+		run_a.context.record_accepted_page_images(&[image.clone()]);
 		exec.readings.push(FirstReading {
 			origin: origin_a.clone(),
 			participant: "a".into(),
@@ -803,21 +880,67 @@ mod tests {
 			text: "page 1".into(),
 		});
 		// Reader A's required image reading is durably committed; B and C still owe theirs.
-		assert!(!has_unsatisfied_image_evidence(&exec, Some(&run_a), "a"));
-		assert!(has_unsatisfied_image_evidence(&exec, Some(&run_b), "b"));
-		assert!(has_unsatisfied_image_evidence(&exec, Some(&run_c), "c"));
+		assert!(!has_unsatisfied_image_evidence_for(
+			&exec,
+			exec.evidence_requirements(),
+			&auth(&[(origin_a.clone(), &run_a)]),
+			"a",
+		));
+		assert!(has_unsatisfied_image_evidence_for(
+			&exec,
+			exec.evidence_requirements(),
+			&auth(&[(origin_b, &run_b)]),
+			"b",
+		));
+		assert!(has_unsatisfied_image_evidence_for(
+			&exec,
+			exec.evidence_requirements(),
+			&auth(&[(origin_c.clone(), &run_c)]),
+			"c",
+		));
 
-		// Even after migration removes A's active participant row, preserved A stays satisfied.
+		// Even after migration removes A's active participant row, preserved A stays satisfied
+		// when its original Run remains authorized, and fails closed when revoked/excluded.
 		exec.participants.remove("a");
 		exec.preserved_readers
 			.entry("a".into())
 			.or_default()
-			.insert(Uuid::new_v4(), origin_a);
-		assert!(!has_unsatisfied_image_evidence(&exec, None, "a"));
+			.insert(Uuid::new_v4(), origin_a.clone());
+		assert!(!has_unsatisfied_image_evidence_for(
+			&exec,
+			exec.evidence_requirements(),
+			&auth(&[(origin_a, &run_a)]),
+			"a",
+		));
+		assert!(has_unsatisfied_image_evidence_for(
+			&exec,
+			exec.evidence_requirements(),
+			&AuthorizedImageEvidence::default(),
+			"a",
+		));
 
-		// PageImage seat C is satisfied once its Run records the accepted page image.
+		// PageImage seat C stays satisfied across a successor Run with empty accepted views
+		// as long as its preserved origin remains authorized, and fails closed if revoked.
 		run_c.context.record_accepted_page_images(&[image]);
-		assert!(!has_unsatisfied_image_evidence(&exec, Some(&run_c), "c"));
+		exec.participants.remove("c");
+		exec.preserved_readers
+			.entry("c".into())
+			.or_default()
+			.insert(Uuid::new_v4(), origin_c.clone());
+		let succ_c = make_run("c");
+		let succ_origin_c = exec.participants["c"].source().unwrap();
+		assert!(!has_unsatisfied_image_evidence_for(
+			&exec,
+			exec.evidence_requirements(),
+			&auth(&[(succ_origin_c.clone(), &succ_c), (origin_c, &run_c)]),
+			"c",
+		));
+		assert!(has_unsatisfied_image_evidence_for(
+			&exec,
+			exec.evidence_requirements(),
+			&auth(&[(succ_origin_c, &succ_c)]),
+			"c",
+		));
 	}
 
 	#[test]

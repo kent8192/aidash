@@ -5846,3 +5846,301 @@ async fn image_recovery_with_added_independent_page_restarts_finished_reader_for
 	assert_eq!(q["circuit_broken"], false, "{q}");
 	assert_eq!(q["failed"], 0, "{q}");
 }
+
+async fn expire_catalog_page_model_route(scenario: &Scenario, version: &str) {
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let f = &scenario.runtime;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut expired_model = f
+		.registry
+		.get(&tenant, "page-model", version)
+		.await
+		.unwrap();
+	expired_model.config["media_routes"][0]["expires_at"] =
+		json!((chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339());
+	let mut tx =
+		aidash_server::database::scope::begin_fixture_deployment(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	// orm-query-exception: test fixture updates composite-PK registry row metadata directly.
+	let expire_sql = Query::update()
+		.table(Alias::new("registry"))
+		.value(Alias::new("metadata"), json!(expired_model))
+		.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
+		.and_where(Expr::col(Alias::new("id")).eq("page-model"))
+		.and_where(Expr::col(Alias::new("version")).eq(version))
+		.to_string(PostgresQueryBuilder);
+	assert_eq!(
+		sqlx::query(&expire_sql)
+			.execute(&mut *tx)
+			.await
+			.unwrap()
+			.rows_affected(),
+		1
+	);
+	tx.commit().await.unwrap();
+}
+
+#[rstest::rstest]
+#[case::proceeds_when_preserved_source_authorized(false)]
+#[case::fails_closed_when_preserved_source_revoked(true)]
+#[tokio::test]
+async fn standalone_page_image_followup_after_migration_uses_authorized_preserved_view_and_fails_closed_on_revocation(
+	#[case] revoke_preserved: bool,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let source = json!({"kind":"reference","path":"books/book.pdf"});
+	let mut team = ocr_topology();
+	for index in [1, 2] {
+		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
+		team["participants"][index]["model"] = json!("page-model@1.0.0");
+	}
+	team["threads"][1]["ask"] = json!([["reviewer", "reader"]]);
+	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
+	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
+		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
+		"why":"Reviewer passes the reviewed page to collector"});
+	team["load_balancing"][0]["evidence_requirements"] = json!([
+		{"kind":"page_image","source":source,"page":1,"participant":"reader"},
+		{"kind":"page_image","source":source,"page":1,"participant":"reviewer"}
+	]);
+	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
+	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	script.conductor = opening(&team);
+	script.brain = Some(holding());
+	script.member(
+		"feeder",
+		[
+			call(
+				"queue_enqueue",
+				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
+					{"item_id":"book","instruction":"Inspect page 1 image and confirm totals."}
+				]}),
+			),
+			say("Queued book."),
+		],
+	);
+	script.seat(
+		"reader",
+		"book",
+		[
+			call("pass", json!({"content":"Reader inspected page 1."})),
+			say("Reader done."),
+			call(
+				"work_return",
+				json!({"content":"Confirmed invoice total from page 1 is 42."}),
+			),
+			say("Reader follow-up done."),
+		],
+	);
+	script.seat(
+		"reviewer",
+		"book",
+		[
+			call(
+				"ask",
+				json!({
+					"thread":"review",
+					"to":"reader",
+					"content":"Confirm the invoice total you recorded from page 1."
+				}),
+			),
+			call(
+				"pass",
+				json!({"content":"Reviewer finalized page 1 with confirmed total 42."}),
+			),
+			say("Reviewer done."),
+		],
+	);
+	let (s, _shared) = open(&fixture, script).await;
+	super::topology::register_image_reader(&s).await;
+	drive(&s, "reader starts", || async {
+		item_seat_runs(&s, "book", "reader").await.len() == 1
+	})
+	.await;
+	let reader_run = item_seat_runs(&s, "book", "reader").await.pop().unwrap();
+	show_reference_pages(&s, reader_run.id, &[1], "v1").await;
+	drive(&s, "reader passes and reviewer spawns", || async {
+		item_seat_runs(&s, "book", "reviewer").await.len() == 1
+	})
+	.await;
+	let reviewer_run = item_seat_runs(&s, "book", "reviewer").await.pop().unwrap();
+	pause_run_on_media_route(&s, reviewer_run.id).await;
+	drive(&s, "reader completes attempt 1", || async {
+		run(&s, reader_run.id).await.phase().is_terminal()
+	})
+	.await;
+	until_holding(&s).await;
+
+	for _ in 0..3 {
+		testing::work_queue_evaluation_pass(&s.runtime, Utc::now())
+			.await
+			.unwrap();
+	}
+	let card = s.card().await;
+	let item = item_record(&card, PAGES_QUEUE, "book");
+	assert_eq!(item["status"], "pending", "{item}");
+	assert_eq!(item["wait_reason"], "Judgment Hold", "{item}");
+
+	// Upgrade only reviewer to page-model@2.0.0; reader keeps page-model@1.0.0.
+	register_page_model_version(&s, "2.0.0").await;
+	let mut repaired = team.clone();
+	repaired["participants"][2]["model"] = json!("page-model@2.0.0");
+	let (authority, root) = authority(&s).await;
+	authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"topology_apply",
+			json!({"revision":1,"document":repaired.to_string()}),
+			"repair-reviewer-standalone-followup",
+		)
+		.await
+		.unwrap();
+	let resumed = authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"queue_resume",
+			json!({"queue":PAGES_QUEUE}),
+			"resume-standalone-followup",
+		)
+		.await
+		.unwrap();
+	assert_eq!(resumed["status"], "resumed", "{resumed}");
+
+	drive(&s, "attempt-2 reviewer spawns", || async {
+		item_seat_runs(&s, "book", "reviewer")
+			.await
+			.iter()
+			.any(|r| r.id != reviewer_run.id)
+	})
+	.await;
+	assert_eq!(item_seat_runs(&s, "book", "reader").await.len(), 1);
+	let succ_reviewer = item_seat_runs(&s, "book", "reviewer")
+		.await
+		.into_iter()
+		.find(|r| r.id != reviewer_run.id)
+		.unwrap();
+	show_reference_pages(&s, succ_reviewer.id, &[1], "v1").await;
+
+	// Expire reader's page-model@1.0.0 image route in the catalog before reviewer
+	// sends its non-image follow-up ask to reader.
+	expire_catalog_page_model_route(&s, "1.0.0").await;
+
+	if revoke_preserved {
+		let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
+		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		sqlx::query(
+			"INSERT INTO egress_run_revocations (run_id, tenant, revoked_at, reason) \
+			 VALUES ($1, 'acme', now(), 'read_refused')",
+		)
+		.bind(reader_run.id)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+
+		// With reader_run revoked, every outstanding-image gate must treat page 1 as
+		// unsatisfied and fail closed into Judgment Hold instead of spawning succ_reader
+		// on the expired route or completing the item.
+		drive(
+			&s,
+			"revoked preserved PageImage fails closed into Judgment Hold",
+			|| async {
+				let card = s.card().await;
+				let item = item_record(&card, PAGES_QUEUE, "book");
+				item["status"] == "pending" && item["wait_reason"] == "Judgment Hold"
+			},
+		)
+		.await;
+		assert_eq!(
+			item_seat_runs(&s, "book", "reader").await.len(),
+			1,
+			"revoked preserved PageImage must not let successor spawn on an expired route"
+		);
+		let card = s.card().await;
+		let item = item_record(&card, PAGES_QUEUE, "book");
+		assert_ne!(item["status"], "completed", "{item}");
+		assert!(
+			!item["history"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|ev| ev["operation"] == "deliver"),
+			"{item}"
+		);
+	} else {
+		// Preserved reader_run is still authorized, so succ_reader spawns for the
+		// non-image follow-up even with an expired image route, without rereading
+		// page 1 or triggering another Judgment Hold.
+		drive(
+			&s,
+			"successor reader claims and runs non-image follow-up despite expired route",
+			|| async {
+				item_seat_runs(&s, "book", "reader")
+					.await
+					.iter()
+					.any(|r| r.id != reader_run.id && r.context.binding_snapshot.is_some())
+			},
+		)
+		.await;
+		let succ_reader = item_seat_runs(&s, "book", "reader")
+			.await
+			.into_iter()
+			.find(|r| r.id != reader_run.id)
+			.unwrap();
+		assert!(
+			succ_reader.context.accepted_page_images.is_empty(),
+			"successor must not have to re-read page 1"
+		);
+		assert!(
+			succ_reader
+				.context
+				.binding_snapshot
+				.as_ref()
+				.is_some_and(|snapshot| !snapshot.model_reads_page_images()),
+			"successor binding snapshot must reflect the expired page-model@1.0.0 route"
+		);
+		// Explicitly run hold_one via work_queue_evaluation_pass while succ_reader has
+		// an expired binding snapshot; authorized preserved PageImage must prevent hold.
+		testing::work_queue_evaluation_pass(&s.runtime, Utc::now())
+			.await
+			.unwrap();
+		let card = s.card().await;
+		assert_ne!(
+			item_record(&card, PAGES_QUEUE, "book")["wait_reason"],
+			"Judgment Hold",
+			"authorized preserved PageImage must prevent spurious Judgment Hold"
+		);
+
+		drive(
+			&s,
+			"book completes after non-image follow-up without rereading page 1",
+			|| async {
+				let card = s.card().await;
+				item_record(&card, PAGES_QUEUE, "book")["status"] == "completed"
+			},
+		)
+		.await;
+		assert!(
+			run(&s, succ_reader.id)
+				.await
+				.context
+				.accepted_page_images
+				.is_empty(),
+			"successor reader must complete follow-up without re-reading page 1"
+		);
+		let card = s.card().await;
+		let q = queue_summary(&card, PAGES_QUEUE);
+		assert_eq!(q["circuit_broken"], false, "{q}");
+		assert_eq!(q["failed"], 0, "{q}");
+	}
+}

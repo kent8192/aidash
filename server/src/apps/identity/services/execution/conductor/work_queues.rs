@@ -2668,13 +2668,11 @@ async fn deliver_pending_item_work_inner(
 				.iter()
 				.any(|n| n.recipient.as_ref() == Some(name))
 			{
-				let existing_runs =
-					readings::load_reader_runs(&mut **access.tx, exec, name).await?;
-				let existing_refs: Vec<_> = existing_runs.iter().collect();
+				let authorized = readings::authorized_image_evidence(access, f, exec, name).await?;
 				if readings::has_unsatisfied_image_evidence_for(
 					exec,
 					exec.evidence_requirements(),
-					&existing_refs,
+					&authorized,
 					name,
 				) && image_reader_gap(access, f, name, pin.bindings.get(name))
 					.await?
@@ -2924,13 +2922,12 @@ async fn deliver_pending_item_work_inner(
 		// topology was applied. Never silently switch to its model. Skip the
 		// gate only if this seat already satisfied every required page image.
 		let exec_ro = &state.runtime.queues[queue_name].executions[item_id];
-		let existing_runs =
-			readings::load_reader_runs(&mut **access.tx, exec_ro, &recipient).await?;
-		let existing_refs: Vec<_> = existing_runs.iter().collect();
+		let authorized =
+			readings::authorized_image_evidence(access, f, exec_ro, &recipient).await?;
 		if readings::has_unsatisfied_image_evidence_for(
 			exec_ro,
 			exec_ro.evidence_requirements(),
-			&existing_refs,
+			&authorized,
 			&recipient,
 		) {
 			require_image_reader(access, f, &recipient, pin.bindings.get(&recipient)).await?;
