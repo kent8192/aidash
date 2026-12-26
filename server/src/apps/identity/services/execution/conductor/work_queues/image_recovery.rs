@@ -24,20 +24,25 @@ fn notified(exec: &ItemExecution, conductor: Uuid) -> bool {
 	})
 }
 
-fn settled_run_for_slot_release(run: &Run) -> bool {
+/// Row-locked plan for durably fencing every live sibling Run and moving every
+/// safely image-blocked `Working` seat to `Waiting` before `JudgmentHold`
+/// releases the item's Work Queue slot (ADR 0238 acceptance #8).
+pub(super) struct SlotReleaseFence {
+	working_seats: Vec<String>,
+	pause_runs: Vec<Uuid>,
+}
+
+fn pausable_wait_for_slot_release(run: &Run) -> bool {
 	run.lease_owner.is_none()
-		&& (run.state.phase().is_terminal()
-			|| (run.control == RunControl::Active
-				&& matches!(
-					&run.state,
-					RunState::Waiting(wait)
-						if matches!(
-							**wait,
-							WaitingState::TaskWait { .. }
-								| WaitingState::Timer { .. }
-								| WaitingState::Human { .. }
-						)
-				)))
+		&& run.control == RunControl::Active
+		&& matches!(
+			&run.state,
+			RunState::Waiting(wait)
+				if matches!(
+					**wait,
+					WaitingState::TaskWait { .. } | WaitingState::Timer { .. }
+				)
+		)
 }
 
 async fn has_pending_external_operations(
@@ -117,54 +122,78 @@ async fn has_pending_external_operations(
 	Ok(false)
 }
 
-/// Prove that every sibling participant and live Run of `item`'s current
-/// attempt is fenced (no active working sibling, no worker lease, no pending
-/// provider/tool/Runner operation, and no claimable Run) before entering
-/// `JudgmentHold` and returning the Work Queue slot (ADR 0238 acceptance #8).
-pub(super) async fn attempt_fenced_for_slot_release(
+/// Lock every live Run of `item`'s current attempt (`NoKeyUpdate`) and prove
+/// that every sibling participant and live Run is fenced (no unblocked working
+/// sibling, no worker lease, no pending provider/tool/Runner/Human operation,
+/// and no claimable Run left active) before entering `JudgmentHold` and
+/// returning the Work Queue slot (ADR 0238 acceptance #8).
+pub(super) async fn prepare_slot_release_fence(
 	access: &mut Access,
 	state: &Saved,
 	queue: &str,
 	item: &str,
 	blocked_reader: &str,
-) -> Result<bool> {
+) -> Result<Option<SlotReleaseFence>> {
 	let Some(attempt) = state.state.current_attempt(queue, item) else {
-		return Ok(false);
+		return Ok(None);
 	};
-	if attempt.participants.iter().any(|(name, seat)| {
-		name != blocked_reader && !seat.ended && seat.status == ItemParticipantStatus::Working
-	}) {
-		return Ok(false);
-	}
-	let blocked_run = state
-		.runtime
-		.queues
-		.get(queue)
-		.and_then(|rt| rt.executions.get(item))
-		.and_then(|exec| exec.participants.get(blocked_reader))
-		.and_then(ItemParticipant::source)
-		.map(|source| source.run);
+	let mut media_route_paused_runs = BTreeSet::new();
+	let mut pause_runs = Vec::new();
+	// `attempt.runs` is a `BTreeMap<Uuid, _>`, so row locks are acquired in
+	// deterministic ascending Run ID order.
 	for record in attempt.runs.values().filter(|record| record.is_live()) {
-		let run = RunInput::read_run(&mut **access.tx, record.run).await?;
+		let run = RunInput::late_run(&mut **access.tx, record.run).await?;
 		if run.lease_owner.is_some()
 			|| has_pending_external_operations(&mut **access.tx, &run, record.task).await?
 		{
-			return Ok(false);
+			return Ok(None);
 		}
-		if settled_run_for_slot_release(&run) {
+		if run.state.phase().is_terminal() {
 			continue;
 		}
-		let fenced_blocked = Some(run.id) == blocked_run
-			&& run.control == RunControl::Paused
+		let media_route_paused = run.control == RunControl::Paused
 			&& run.control_source == ControlSource::System
 			&& interventions::has_open_kind(&mut **access.tx, run.id, InterventionKind::MediaRoute)
-				.await? && !interventions::protected(&mut **access.tx, &run, false)
-			.await?;
-		if !fenced_blocked {
-			return Ok(false);
+				.await? && !interventions::protected(
+			&mut **access.tx,
+			&run,
+			false,
+		)
+		.await?;
+		if media_route_paused {
+			media_route_paused_runs.insert(run.id);
+			continue;
+		}
+		if pausable_wait_for_slot_release(&run) {
+			pause_runs.push(run.id);
+			continue;
+		}
+		return Ok(None);
+	}
+	let exec = state
+		.runtime
+		.queues
+		.get(queue)
+		.and_then(|rt| rt.executions.get(item));
+	let mut working_seats = Vec::new();
+	for (name, seat) in &attempt.participants {
+		if seat.ended || seat.status != ItemParticipantStatus::Working {
+			continue;
+		}
+		let seat_run_media_blocked = exec
+			.and_then(|e| e.participants.get(name))
+			.and_then(ItemParticipant::source)
+			.is_some_and(|source| media_route_paused_runs.contains(&source.run));
+		if name == blocked_reader || seat_run_media_blocked {
+			working_seats.push(name.clone());
+		} else {
+			return Ok(None);
 		}
 	}
-	Ok(true)
+	Ok(Some(SlotReleaseFence {
+		working_seats,
+		pause_runs,
+	}))
 }
 
 /// Inspect actual bindings, including Task overrides. A Run without a snapshot
@@ -272,12 +301,14 @@ pub(super) async fn hold_one(
 				if !mismatch {
 					continue;
 				}
-				if !attempt_fenced_for_slot_release(access, state, queue, item, name).await? {
+				let Some(fence) =
+					prepare_slot_release_fence(access, state, queue, item, name).await?
+				else {
 					continue;
-				}
+				};
 				let (queue, item, name, task) =
 					(queue.clone(), item.clone(), name.clone(), pin.item_task_id);
-				hold(access, f, state, &queue, &item, &name, task).await?;
+				hold(access, f, state, &queue, &item, &name, task, fence).await?;
 				return Ok(Some((queue, item)));
 			}
 		}
@@ -285,6 +316,7 @@ pub(super) async fn hold_one(
 	Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn hold(
 	access: &mut Access,
 	f: &Federation,
@@ -293,26 +325,40 @@ pub(super) async fn hold(
 	item: &str,
 	name: &str,
 	task: Uuid,
+	fence: SlotReleaseFence,
 ) -> Result<()> {
 	let reason = message(name);
-	if state
-		.state
-		.current_attempt(queue, item)
-		.and_then(|attempt| attempt.participants.get(name))
-		.is_some_and(|seat| !seat.ended && seat.status == ItemParticipantStatus::Working)
-	{
-		journal_item_participant_updated(
-			&f.store,
-			&mut **access.tx,
-			state,
-			queue,
-			item,
-			name,
-			ItemParticipantStatus::Waiting,
-			Some(reason.clone()),
-			"page_image_mismatch",
-		)
-		.await?;
+	if !fence.pause_runs.is_empty() {
+		let mut wakes = interventions::PostCommitWakes::empty();
+		for run_id in fence.pause_runs {
+			wakes.extend(
+				f.store
+					.fence_image_hold_sibling_in(&mut **access.tx, run_id, &reason)
+					.await?,
+			);
+		}
+		wakes.defer_to_sweep();
+	}
+	for seat_name in fence.working_seats {
+		if state
+			.state
+			.current_attempt(queue, item)
+			.and_then(|attempt| attempt.participants.get(&seat_name))
+			.is_some_and(|seat| !seat.ended && seat.status == ItemParticipantStatus::Working)
+		{
+			journal_item_participant_updated(
+				&f.store,
+				&mut **access.tx,
+				state,
+				queue,
+				item,
+				&seat_name,
+				ItemParticipantStatus::Waiting,
+				Some(reason.clone()),
+				"page_image_mismatch",
+			)
+			.await?;
+		}
 	}
 	state
 		.runtime

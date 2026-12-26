@@ -2681,14 +2681,16 @@ async fn deliver_pending_item_work_inner(
 						.await?
 						.is_some()
 				{
-					if image_recovery::attempt_fenced_for_slot_release(
+					if let Some(fence) = image_recovery::prepare_slot_release_fence(
 						access, state, queue_name, item_id, name,
 					)
 					.await?
 					{
 						let (reader, task) = (name.clone(), pin.item_task_id);
-						image_recovery::hold(access, f, state, queue_name, item_id, &reader, task)
-							.await?;
+						image_recovery::hold(
+							access, f, state, queue_name, item_id, &reader, task, fence,
+						)
+						.await?;
 					}
 					return Ok(false);
 				}
@@ -4913,6 +4915,10 @@ async fn participate_in_item_inner(
 			.await?;
 		}
 		if receipt == aidash_domain::media::IndependentReadingReceipt::AllReleased {
+			// Clear the submitter's own host-owned isolation fields in DB so
+			// worker Context saves that preserve host-owned `independent_pages`
+			// observe the explicit release even without a deferred notice.
+			readings::release_self(access, run.id).await?;
 			// Readers reached through a later Pass may have no deferred notice yet.
 			// Release those peers too, without manufacturing a work message.
 			let exec = &state.runtime.queues[&queue_name].executions[&item_id];

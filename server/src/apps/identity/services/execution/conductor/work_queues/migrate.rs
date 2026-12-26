@@ -129,6 +129,7 @@ pub(crate) async fn migrate_item(
 			)
 		})?;
 	let mut seats = carried_seats(&ledger.ledger, subnode_id, scope, &exec);
+	let mut replaced_image_readers = BTreeSet::new();
 	if recovering {
 		// Validate identity even for a finished reader. A successor may not
 		// inherit a different Agent's receipts under the same seat name.
@@ -139,9 +140,23 @@ pub(crate) async fn migrate_item(
 			.flat_map(|req| req.page_image_readers())
 		{
 			holders.entry(name.clone()).or_default();
+			let existing_run = match exec
+				.participants
+				.get(name)
+				.and_then(ItemParticipant::source)
+			{
+				Some(source) => Some(RunInput::read_run(&mut **access.tx, source.run).await?),
+				None => None,
+			};
+			if readings::has_unsatisfied_image_evidence(&exec, existing_run.as_ref(), name) {
+				replaced_image_readers.insert(name.clone());
+			}
 		}
 		check_seats(&pinned_doc, queue_name, &exec, &holders)?;
 		if let Some(name) = &exec.held_image_reader {
+			replaced_image_readers.insert(name.clone());
+		}
+		for name in &replaced_image_readers {
 			seats.entry(name.clone()).or_default();
 		}
 		taint::refresh_holds(access, f, &mut state, queue_name).await?;
@@ -193,12 +208,7 @@ pub(crate) async fn migrate_item(
 	let (attempts, attempt) = attempts
 		.and_then(|attempts| Some((attempts, attempts.get(&scope.attempt)?)))
 		.ok_or_else(|| Error::Conflict(format!("Item {item_id} has no current attempt.")))?;
-	let blocked = exec
-		.held_image_reader
-		.as_ref()
-		.and_then(|name| exec.participants.get(name))
-		.and_then(|seat| seat.run);
-	hold_old_seats(&mut **access.tx, attempt, blocked).await?;
+	hold_old_seats(&mut **access.tx, attempt, exec.held_image_reader.is_some()).await?;
 	let warnings = lost_outcomes(&mut **access.tx, item_id, attempts).await?;
 	let successor_attempt = scope.attempt + 1;
 	let criteria = balancing.effective_criteria(&row.spec).to_owned();
@@ -296,7 +306,7 @@ pub(crate) async fn migrate_item(
 			))?;
 		queue
 			.update_progress(item_id, |prog| {
-				if let Some(name) = &exec.held_image_reader {
+				for name in &replaced_image_readers {
 					replace_progress_participant(
 						prog,
 						exec.participants
@@ -380,14 +390,16 @@ pub(crate) async fn migrate_item(
 async fn hold_old_seats(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	attempt: &AttemptRecord,
-	blocked: Option<Uuid>,
+	recovering_image_hold: bool,
 ) -> Result<()> {
 	for record in attempt.runs.values().filter(|record| record.is_live()) {
 		// The item's Runs may precede what the Migration holds already.
 		let run = RunInput::late_run(&mut *tx, record.run).await?;
-		// A media-route intervention belongs to the Run. End that Run
+		// A media-route intervention belongs to the Run (including additional
+		// image-blocked readers and waiting siblings fenced by
+		// `image_recovery::hold` before releasing the queue slot). End that Run
 		// through the regular cancellation effect, never by editing its pause.
-		if blocked == Some(run.id)
+		if recovering_image_hold
 			&& run.control == RunControl::Paused
 			&& run.control_source == aidash_domain::ControlSource::System
 			&& run.lease_owner.is_none()

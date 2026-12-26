@@ -350,6 +350,14 @@ fn receipt(
 }
 
 pub(super) async fn release(access: &mut Access, run_id: Uuid) -> Result<()> {
+	release_with_wake(access, run_id, true).await
+}
+
+pub(super) async fn release_self(access: &mut Access, run_id: Uuid) -> Result<()> {
+	release_with_wake(access, run_id, false).await
+}
+
+async fn release_with_wake(access: &mut Access, run_id: Uuid, wake: bool) -> Result<()> {
 	let mut run = RunInput::queue_receiver(&mut **access.tx, run_id).await?;
 	if !run.context.is_independent_reading() {
 		return Ok(());
@@ -370,8 +378,10 @@ pub(super) async fn release(access: &mut Access, run_id: Uuid) -> Result<()> {
 		},
 	)
 	.await?;
-	// Wake a peer parked in WaitingForPeers even when it has no deferred notice.
-	RunInput::request_wake(&mut **access.tx, run_id, "independent_reading_released").await?;
+	if wake {
+		// Wake a peer parked in WaitingForPeers even when it has no deferred notice.
+		RunInput::request_wake(&mut **access.tx, run_id, "independent_reading_released").await?;
+	}
 	Ok(())
 }
 
