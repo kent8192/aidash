@@ -619,10 +619,23 @@ pub(super) async fn assemble(
 	}
 	let metadata = json!({"item_task_id":c.item_task_id,"revision":exec.pinned().map(|pin| pin.revision),"round":c.judge_round,"generation":exec.judge_generation,
         "attempt":c.attempt,"superseded_requests":exec.correction_links,"sources":sources,"checks":packet.checks,"omitted":packet.omitted,"page_images":images,"verified_read_backs":read_backs});
-	let data = json!({"goal":c.goal,"item_id":c.item_id,"queue":c.queue_name,"participants":c.participants_summary,
+	let mut data = json!({"goal":c.goal,"item_id":c.item_id,"queue":c.queue_name,"participants":c.participants_summary,
         "transcript":{"answer":c.summary,"first_readings":drafts,"outside_replies":replies},
         "aidash_deliverable_record":packet.deliverable,"aidash_captured_shell_results":packet.commands,
         "aidash_item_evidence":metadata});
+	// Include the precise item projection in the receipt fingerprint. Never
+	// serialize the topology or a source manifest into the model request.
+	if let (Some(goal), Some(spec), Some(pin)) = (&c.goal, &c.item_spec, exec.pinned()) {
+		let queue = pin
+			.document
+			.load_balancing
+			.iter()
+			.find(|queue| queue.queue == c.queue_name)
+			.ok_or_else(|| Error::Internal("Missing pinned Work Queue".into()))?;
+		let task = goals::task(&mut **access.tx, c.item_task_id, false).await?;
+		let revision = goals::detail(&mut **access.tx, &task).await?.revision();
+		data["goal_scope"] = super::item_goal_scope(queue, spec, goal, revision)?;
+	}
 	let fingerprint = digest(&json!([
 		by_content(&data),
 		packet.digest,
