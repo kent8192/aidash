@@ -1019,6 +1019,21 @@ async fn permanent_control_routes_remain_available() {
 
 #[test]
 fn runner_request_timeouts_match_route_budgets() {
+	let upload = json!({"seconds": 600, "chunk": {"offset": 0, "data": "YQ=="}});
+	for path in ["/v2/document-jobs", "/v2/journal-eval/sessions/one/query"] {
+		assert_eq!(
+			request_timeout(path, Some(&upload)),
+			Duration::from_secs(840)
+		);
+		assert_eq!(
+			request_timeout(path, Some(&json!({"seconds": 600}))),
+			Duration::from_secs(30)
+		);
+	}
+	assert_eq!(
+		request_timeout("/v2/document-jobs/one/cancel", Some(&upload)),
+		Duration::from_secs(30)
+	);
 	for (path, seconds) in [
 		("/v2/pods/health", 1900),
 		("/v2/allocations", 30),
@@ -1032,7 +1047,7 @@ fn runner_request_timeouts_match_route_budgets() {
 		("/v1/health", 10),
 	] {
 		assert_eq!(
-			request_timeout(path),
+			request_timeout(path, None),
 			Duration::from_secs(seconds),
 			"{path}"
 		);
