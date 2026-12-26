@@ -1,11 +1,21 @@
 //! PostgreSQL's lock manager and privilege checks with the two gateway logins.
-use super::{MigrationFixture, deployment_command, fresh_database, postgres};
+use super::{
+	BackendConnection, MigrationFixture, deployment_command, fresh_database, moved_channel,
+	postgres, settings,
+};
+use futures_util::FutureExt as _;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, JoinType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	TableRef,
 };
 use rstest::rstest;
+use serde_json::{Value, json};
 use sqlx::{Executor, PgPool};
-use std::time::Duration;
+use std::{
+	sync::{Arc, Mutex},
+	time::Duration,
+};
+use uuid::Uuid;
 
 // Each case describes one existing row, the production function that finds it,
 // and the roles whose request paths use it. All UUID columns below use the same
@@ -238,6 +248,28 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		.to_string(PostgresQueryBuilder);
 	// Same admitted Node, two placement generations. Both processes
 	// must derive the same cache key without exposing Directory columns.
+	// Also seed a real Tenant (`acme`) with a default Node, Scratch Space, and
+	// system subjects so a real Configurator Thread started through the public
+	// HTTP API exercises session activation (`core_run_scopes`), the actual
+	// conducted join (`aidash_cache_placement` + `aidash_lock_event_keys`), and
+	// controlled inference on the mTLS `aidash_worker` in both fresh and
+	// regranted role histories (#1694, #1830).
+	let cfg_node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let cfg_node_addr = aidash_domain::nodes::NodeAddress::derived("aidash://worker-test", "acme");
+	let mut cfg_bundle: aidash_domain::policy::PolicyBundle = serde_json::from_value(json!({
+		"tenant": "acme",
+		"subjects": {"alice": {"kind": "user"}},
+		"policies": [{
+			"id": "allow-all",
+			"effect": "allow",
+			"subjects": {"any": true},
+			"actions": ["*"],
+			"resources": {"kinds": ["*"]}
+		}]
+	}))
+	.unwrap();
+	aidash_application::registry::system::install_subjects(&mut cfg_bundle, &cfg_node_addr);
+	let cfg_space = Uuid::new_v4();
 	let mut seed = aidash_server::database::scope::begin_fixture_deployment(&owner)
 		.await
 		.unwrap();
@@ -252,14 +284,240 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 			])
 			.to_string(PostgresQueryBuilder),
 		Query::insert()
+			.into_table("tenants")
+			.columns(["name", "label", "created_at", "created_by_kind"])
+			.values_panic([
+				"acme",
+				"Acme",
+				"2026-12-16T00:00:00Z",
+				"deployment_administrator",
+			])
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
 			.into_table("node_names")
 			.columns(["name", "tenant", "created_at"])
 			.values_panic(["cachenode", "cachetenant", "2026-12-16T00:00:00Z"])
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table("node_names")
+			.columns(["name", "tenant", "created_at"])
+			.values_panic([cfg_node.as_str(), "acme", "2026-12-16T00:00:00Z"])
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table("nodes")
+			.columns([
+				"name",
+				"tenant",
+				"label",
+				"is_default",
+				"created_at",
+				"created_by_kind",
+			])
+			.values_panic([
+				Expr::value(cfg_node.as_str()),
+				Expr::value("acme"),
+				Expr::value("Primary"),
+				Expr::value(true),
+				Expr::value("2026-12-16T00:00:00Z"),
+				Expr::value("deployment_administrator"),
+			])
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table("scratch_spaces")
+			.columns([
+				"id",
+				"tenant",
+				"node",
+				"name",
+				"creator",
+				"state",
+				"is_default",
+				"created_at",
+				"last_used_at",
+			])
+			.values_panic([
+				Expr::value(cfg_space),
+				Expr::value("acme"),
+				Expr::value(cfg_node.as_str()),
+				Expr::value("Node Scratch Space"),
+				Expr::value(""),
+				Expr::value("active"),
+				Expr::value(true),
+				Expr::value("2026-12-16T00:00:00Z"),
+				Expr::value("2026-12-16T00:00:00Z"),
+			])
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table("scratch_space_settings")
+			.columns(["space_id", "tenant", "settings"])
+			.values_panic([
+				Expr::value(cfg_space),
+				Expr::value("acme"),
+				Expr::value(
+					serde_json::to_value(aidash_domain::scratch::ScratchSettings::for_node())
+						.unwrap(),
+				),
+			])
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table("authorization_bundles")
+			.columns(["tenant", "revision", "document"])
+			.values_panic([
+				Expr::value("acme"),
+				Expr::value(1_i64),
+				Expr::value(json!(cfg_bundle)),
+			])
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table("authorization_revisions")
+			.columns(["tenant", "revision", "document", "actor"])
+			.values_panic([
+				Expr::value("acme"),
+				Expr::value(1_i64),
+				Expr::value(json!(cfg_bundle)),
+				Expr::value("fixture"),
+			])
 			.to_string(PostgresQueryBuilder),
 	] {
 		seed.execute(statement.as_str()).await.unwrap();
 	}
 	seed.commit().await.unwrap();
+
+	// Controlled local inference boundary for verifying that the mTLS worker
+	// passes Configurator session activation all the way to model inference.
+	let inference_requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+	let captured_inference = Arc::clone(&inference_requests);
+	let stub = Arc::new(
+		reinhardt::test::stub::StubRouter::new()
+			.route(
+				"/v1/chat/completions",
+				http::Method::POST,
+				move |request: reinhardt::Request| {
+					let body: Value = request.json().unwrap();
+					captured_inference.lock().unwrap().push(body);
+					async move {
+						reinhardt::Response::ok()
+							.with_json(&json!({
+								"choices": [{
+									"index": 0,
+									"finish_reason": "stop",
+									"message": {"role": "assistant", "content": "Settings inspected."}
+								}],
+								"usage": {"prompt_tokens": 10, "completion_tokens": 3}
+							}))
+							.unwrap()
+					}
+					.map(
+						Ok as fn(
+							reinhardt::Response,
+						) -> reinhardt::http::ViewResult<reinhardt::Response>,
+					)
+				},
+			)
+			.into_server_router(),
+	);
+	let provider = reinhardt::test::fixtures::server::test_server_guard(
+		reinhardt::ServerRouter::new()
+			.handler_arc("/", Arc::clone(&stub))
+			.handler_arc("/{*rest}", stub),
+	)
+	.await;
+
+	// Boot separate `aidash_server` HTTP API and mTLS `aidash_worker` runtimes
+	// against the freshly migrated database (#1694).
+	let mut server_settings = settings::settings_for(&db.server_url);
+	server_settings.deployment.id = "aidash://worker-test".into();
+	let api_ctx = Arc::new(reinhardt::test::fixtures::injection_context::default());
+	let mut server_f = aidash_server::bootstrap::initialize(
+		&api_ctx,
+		&server_settings,
+		BackendConnection::connect_postgres_with_pool_size(&db.server_url, Some(8))
+			.await
+			.unwrap(),
+	)
+	.await
+	.unwrap();
+	let mut profile = (*server_f.store.capabilities.0).clone();
+	profile.admission = true;
+	profile.storage = f.directory.path().join("blobs");
+	profile.blob_storage = Default::default();
+	server_f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+	server_f
+		.store
+		.keyless
+		.permit_origin_of(&provider.url)
+		.unwrap();
+	api_ctx.set_singleton(server_f.clone());
+	server_f.registry.seed_system().await.unwrap();
+	let api = reinhardt::test::fixtures::server::test_server_guard(
+		aidash_server::routes()
+			.with_di_context(api_ctx.clone())
+			.into_server(),
+	)
+	.await;
+	let admin = moved_channel::administrator(&server_f, &api_ctx, &api.url).await;
+	let model_ref = json!({"id": "cfg-model", "version": "1.0.0"});
+	let model_entry: aidash_server::registry::Entry = serde_json::from_value(json!({
+		"id": "cfg-model",
+		"version": "1.0.0",
+		"kind": "model",
+		"name": {"en": "Configurator test model"},
+		"description": {"en": "Controlled inference boundary for #1694"},
+		"config": {
+			"provider": "openai_compatible",
+			"model_id": "fixture",
+			"endpoint": format!("{}/v1", provider.url),
+			"context_window": 262144,
+			"provider_max_output_tokens": 4096,
+			"modalities": ["text"],
+			"cost": {}
+		}
+	}))
+	.unwrap();
+	let acme_tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	server_f
+		.registry
+		.register(&acme_tenant, model_entry)
+		.await
+		.unwrap();
+	let (status, approved) = admin
+		.send(
+			"POST",
+			"/api/authorization/acme/catalog",
+			json!({
+				"node": cfg_node,
+				"entry": model_ref,
+				"scope": "deployment",
+				"enabled": true,
+				"expected_revision": 0
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{approved}");
+
+	let worker_url = postgres::with_login(&db.server_url, "aidash_worker");
+	let mut worker_store = aidash_server::store::Store::from_pool(
+		own_worker.clone(),
+		server_f.config.deployment.clone(),
+	)
+	.await
+	.unwrap()
+	.with_dashboard_policy(server_f.config.dashboard_policy())
+	.with_cache_salt(server_f.store.cache_salt.clone())
+	.with_data_protection_floor(server_f.store.data_protection_floor)
+	.with_offering(server_f.store.offering);
+	worker_store.capabilities = server_f.store.capabilities.clone();
+	worker_store.keyless = server_f.store.keyless.clone();
+	let worker_registry =
+		aidash_server::registry::Registry::new(worker_store.pool.clone(), &worker_store.deployment)
+			.unwrap()
+			.with_keyless_origins(worker_store.keyless.clone());
+	let mut worker_f = server_f.clone();
+	worker_f.config.database_url = worker_url;
+	worker_f.store = worker_store;
+	worker_f.registry = worker_registry;
+	let worker_f = worker_f.bind_in_process();
+
 	let placement = Query::select()
 		.expr(Expr::cust(
 			"public.aidash_cache_placement('cachetenant', 'cachenode')",
@@ -272,6 +530,7 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		)))
 		.to_string(PostgresQueryBuilder);
 	let mut previous = None;
+	let mut previous_conducted_placement = None;
 	for upgrade in [false, true] {
 		if upgrade {
 			// Reverse and reinstall the owner-only DDL before replaying grants.
@@ -305,27 +564,294 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 				.unwrap();
 		}
 		if upgrade {
-			let advance = Query::update()
-				.table("node_names")
-				.value("cell_generation", 1_i64)
-				.and_where(Expr::col("name").eq("cachenode"))
-				.to_string(PostgresQueryBuilder);
-			owner.execute(advance.as_str()).await.unwrap();
+			for node_name in ["cachenode", cfg_node.as_str()] {
+				let advance = Query::update()
+					.table("node_names")
+					.value("cell_generation", 1_i64)
+					.and_where(Expr::col("name").eq(node_name))
+					.to_string(PostgresQueryBuilder);
+				owner.execute(advance.as_str()).await.unwrap();
+			}
 		}
+
+		// #1694 + #1830 E2E acceptance on both fresh and regranted role histories:
+		// open a real Configurator Thread via the public HTTP entry point, verify
+		// its real execution-scope binding resolves on the mTLS worker and is
+		// denied to another Tenant, execute the actual conducted join under the
+		// mTLS worker, and advance the worker through session activation to the
+		// controlled inference boundary.
+		let request_marker = format!("Inspect tenant settings ({upgrade}).");
+		let (status, opened) = admin
+			.send(
+				"POST",
+				"/api/tenants/acme/configurator/threads",
+				json!({
+					"request": request_marker,
+					"task_model": {"model": model_ref}
+				}),
+			)
+			.await;
+		assert_eq!(status, 200, "{opened}");
+		let cfg_thread_id: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
+		let acme_scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+		let cfg_run = server_f
+			.store
+			.runs(&acme_scope)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|run| {
+				run.thread_id == cfg_thread_id && run.agent_id == aidash_domain::tool::conductor::ID
+			})
+			.expect("configurator conductor run");
+		let expected_area_id = {
+			let mut seed_scope = aidash_server::database::scope::begin_fixture_deployment(&owner)
+				.await
+				.unwrap();
+			let existing: Option<Option<Uuid>> = sqlx::query_scalar(
+				&Query::select()
+					.column("area_id")
+					.from("core_run_scopes")
+					.and_where(Expr::col("run_id").eq(Expr::value(cfg_run.id)))
+					.and_where(Expr::col("tenant").eq("acme"))
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_optional(&mut *seed_scope)
+			.await
+			.unwrap();
+			seed_scope.commit().await.unwrap();
+			existing.flatten().expect(
+				"POST /api/tenants/acme/configurator/threads must bind the Conductor Run in core_run_scopes",
+			)
+		};
+
+		let real_binding = Query::select()
+			.column("area_id")
+			.from("core_run_scopes")
+			.and_where(Expr::col("run_id").eq(Expr::value(cfg_run.id)))
+			.and_where(Expr::col("tenant").eq("acme"))
+			.to_string(PostgresQueryBuilder);
+		let mut cfg_worker_tx = own_worker.begin().await.unwrap();
+		cfg_worker_tx
+			.execute("SET LOCAL aidash.scope='tenant'; SET LOCAL aidash.tenant='acme'")
+			.await
+			.unwrap();
+		let resolved_area: Option<Option<Uuid>> = sqlx::query_scalar(&real_binding)
+			.fetch_optional(&mut *cfg_worker_tx)
+			.await
+			.unwrap();
+		assert_eq!(
+			resolved_area.flatten(),
+			Some(expected_area_id),
+			"mTLS worker must resolve the real Configurator Run scope binding (upgrade={upgrade})"
+		);
+
+		// #1830: actual conducted join from conductor/journal.rs against the
+		// real Configurator Thread plus key-share event reservation under mTLS worker.
+		type ConductedRow = (
+			Uuid,
+			String,
+			String,
+			Uuid,
+			Option<String>,
+			String,
+			i64,
+			Option<String>,
+			bool,
+		);
+		let head = Query::select()
+			.distinct_on([Alias::new("subnode")])
+			.column(Alias::new("subnode"))
+			.column(Alias::new("sequence"))
+			.column(Alias::new("dedup_key"))
+			.from(Alias::new("subnode_journal_events"))
+			.and_where(Expr::col(Alias::new("subnode")).eq(Expr::value(cfg_thread_id)))
+			.order_by(Alias::new("subnode"), Order::Asc)
+			.order_by(Alias::new("sequence"), Order::Desc)
+			.to_owned();
+		let direct = Query::select()
+			.expr(Expr::value(1_i64))
+			.from_as(Alias::new("subnode_journal_events"), Alias::new("pending"))
+			.and_where(Expr::col(("pending", "subnode")).equals(("t", "id")))
+			.and_where(
+				Expr::col(("pending", "sequence")).gt(Expr::cust("COALESCE(head.sequence, 0)")),
+			)
+			.to_owned();
+		let conducted_join = Query::select()
+			.with_cte("head", head)
+			.column((Alias::new("t"), Alias::new("id")))
+			.column((Alias::new("t"), Alias::new("tenant")))
+			.column((Alias::new("t"), Alias::new("node")))
+			.expr_as(
+				Expr::cust("COALESCE(t.card_thread_id, t.id)"),
+				Alias::new("local_card"),
+			)
+			.expr_as(
+				Expr::cust("(ara.description -> 'node_handoff' ->> 'trace_id')"),
+				Alias::new("remote_trace_id"),
+			)
+			.expr_as(
+				Expr::cust("public.aidash_cache_placement(t.tenant, t.node)"),
+				Alias::new("placement"),
+			)
+			.expr_as(
+				Expr::cust("COALESCE(head.sequence, 0::bigint)"),
+				Alias::new("committed_sequence"),
+			)
+			.column((Alias::new("head"), Alias::new("dedup_key")))
+			.expr_as(Expr::exists(direct), Alias::new("has_direct_appends"))
+			.from_as(Alias::new("threads"), Alias::new("t"))
+			.join(
+				JoinType::LeftJoin,
+				TableRef::table_alias(Alias::new("threads"), Alias::new("lc")),
+				Expr::cust("lc.id = COALESCE(t.card_thread_id, t.id)"),
+			)
+			.join(
+				JoinType::LeftJoin,
+				TableRef::table_alias(
+					Alias::new("authorization_remote_admissions"),
+					Alias::new("ara"),
+				),
+				Expr::col(("ara", "id")).equals(("lc", "incoming_admission")),
+			)
+			.left_join(
+				Alias::new("head"),
+				Expr::col(("head", "subnode")).equals(("t", "id")),
+			)
+			.and_where(
+				Expr::col((Alias::new("t"), Alias::new("id"))).eq(Expr::value(cfg_thread_id)),
+			)
+			.to_string(PostgresQueryBuilder);
+		let conducted_row: ConductedRow = sqlx::query_as(&conducted_join)
+			.fetch_one(&mut *cfg_worker_tx)
+			.await
+			.unwrap();
+		assert_eq!(conducted_row.0, cfg_thread_id);
+		assert_eq!(conducted_row.1, "acme");
+		assert_eq!(conducted_row.2, cfg_node);
+		assert_eq!(conducted_row.3, cfg_thread_id);
+		assert_eq!(conducted_row.4, None);
+		assert!(!conducted_row.5.is_empty());
+		assert_ne!(
+			previous_conducted_placement.as_ref(),
+			Some(&conducted_row.5),
+			"conducted join cache placement must reflect cell_generation across upgrades"
+		);
+		let conducted_reserve = Query::select()
+			.expr(Expr::cust(format!(
+				"{}('acme', '{cfg_node}', '{cfg_thread_id}'::uuid)",
+				concat!("public.aidash", "_lock_event_keys")
+			)))
+			.to_string(PostgresQueryBuilder);
+		cfg_worker_tx
+			.execute(conducted_reserve.as_str())
+			.await
+			.unwrap();
+		let mut server_placement_tx =
+			aidash_server::database::scope::begin_fixture_deployment(&server)
+				.await
+				.unwrap();
+		let server_cfg_placement: String = sqlx::query_scalar(
+			&Query::select()
+				.expr(Expr::cust(format!(
+					"public.aidash_cache_placement('acme', '{cfg_node}')"
+				)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(&mut *server_placement_tx)
+		.await
+		.unwrap();
+		assert_eq!(conducted_row.5, server_cfg_placement);
+		server_placement_tx.rollback().await.unwrap();
+		cfg_worker_tx.rollback().await.unwrap();
+		previous_conducted_placement = Some(conducted_row.5);
+
+		// Cross-Tenant denial on the exact same Configurator binding and conducted join.
+		let mut other_cfg_tx = own_worker.begin().await.unwrap();
+		other_cfg_tx
+			.execute("SET LOCAL aidash.scope='tenant'; SET LOCAL aidash.tenant='other'")
+			.await
+			.unwrap();
+		let other_binding_same_filter: Option<Option<Uuid>> = sqlx::query_scalar(&real_binding)
+			.fetch_optional(&mut *other_cfg_tx)
+			.await
+			.unwrap();
+		assert_eq!(
+			other_binding_same_filter.flatten(),
+			None,
+			"other Tenant must not resolve acme Configurator binding"
+		);
+		let other_binding_own_filter: Option<Option<Uuid>> = sqlx::query_scalar(
+			&Query::select()
+				.column("area_id")
+				.from("core_run_scopes")
+				.and_where(Expr::col("run_id").eq(Expr::value(cfg_run.id)))
+				.and_where(Expr::col("tenant").eq("other"))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut *other_cfg_tx)
+		.await
+		.unwrap();
+		assert_eq!(other_binding_own_filter.flatten(), None);
+		let other_conducted: Option<ConductedRow> = sqlx::query_as(&conducted_join)
+			.fetch_optional(&mut *other_cfg_tx)
+			.await
+			.unwrap();
+		assert!(
+			other_conducted.is_none(),
+			"other Tenant must not observe acme conducted join row"
+		);
+		let other_reserve_err = other_cfg_tx
+			.execute(conducted_reserve.as_str())
+			.await
+			.unwrap_err();
+		assert_eq!(
+			other_reserve_err
+				.as_database_error()
+				.and_then(|e| e.code())
+				.as_deref(),
+			Some("42501")
+		);
+		other_cfg_tx.rollback().await.unwrap();
+
+		// Drive the actual mTLS worker Harness through session activation to
+		// the controlled local inference boundary (no 42501 failure).
+		let before_inference = inference_requests.lock().unwrap().len();
+		let worker_harness = aidash_server::harness::Harness {
+			federation: worker_f.clone(),
+		};
+		let reached_this_run = || {
+			inference_requests.lock().unwrap()[before_inference..]
+				.iter()
+				.any(|body| body.to_string().contains(&request_marker))
+		};
+		for _ in 0..40 {
+			if reached_this_run() {
+				break;
+			}
+			let progressed = worker_harness.worker_once().await.unwrap();
+			let current = server_f.store.run(&acme_scope, cfg_run.id).await.unwrap();
+			assert_ne!(
+				current.phase(),
+				aidash_domain::RunPhase::Failed,
+				"mTLS worker failed Configurator Run before inference (upgrade={upgrade}): {:?}",
+				current.causes
+			);
+			if !progressed {
+				tokio::time::sleep(Duration::from_millis(50)).await;
+			}
+		}
+		assert!(
+			reached_this_run(),
+			"mTLS worker must pass session activation and reach controlled inference for this Run (upgrade={upgrade})"
+		);
+
 		let mut worker = own_worker.begin().await.unwrap();
 		worker
 			.execute("SET LOCAL aidash.scope='tenant'; SET LOCAL aidash.tenant='cachetenant'")
 			.await
 			.unwrap();
 		worker.execute(reserve.as_str()).await.unwrap();
-		// Session binding filters by Tenant in addition to the preview projection.
-		let binding = Query::select()
-			.column("area_id")
-			.from("core_run_scopes")
-			.and_where(Expr::col("run_id").eq(Expr::value(uuid::Uuid::nil())))
-			.and_where(Expr::col("tenant").eq("cachetenant"))
-			.to_string(PostgresQueryBuilder);
-		worker.execute(binding.as_str()).await.unwrap();
 		let key: String = sqlx::query_scalar(&placement)
 			.fetch_one(&mut *worker)
 			.await
@@ -362,7 +888,7 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 			Some("42501")
 		);
 		other.rollback().await.unwrap();
-		refused(&preview, "deployment", &binding, "42501").await;
+		refused(&preview, "deployment", &real_binding, "42501").await;
 		refused(&preview, "deployment", &placement, "42501").await;
 		refused(&egress, "deployment", &placement, "42501").await;
 		// Run the real worker startup projection on both role histories.
@@ -454,6 +980,7 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		}
 		tx.rollback().await.unwrap();
 	}
+	drop((worker_f, admin, api, server_f, provider));
 	own_worker.close().await;
 	owner.execute("CREATE SCHEMA lock_fixture; GRANT USAGE ON SCHEMA lock_fixture TO aidash_preview, aidash_egress, aidash_dml").await.unwrap();
 	let mut tables = std::collections::BTreeMap::new();
