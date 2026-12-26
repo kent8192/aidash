@@ -155,7 +155,7 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/registry/sql/backward/0130_collection_tools.sql",
 			"migrations/registry/sql/backward/0133_conductor_decision_tools.sql",
 			"migrations/registry/sql/backward/0134_request_reply.sql",
-			"migrations/registry/sql/backward/0137_prompt_cache_ttl.sql",
+			"migrations/registry/sql/backward/0138_prompt_cache_ttl.sql",
 			"migrations/registry/sql/forward/0054_remove_agent_cluster.sql",
 			"migrations/registry/sql/forward/0055_remove_structured_harness_contracts.sql",
 			"migrations/registry/sql/forward/0070_remove_package_index_draft_bindings.sql",

@@ -97,13 +97,17 @@ impl TimeZoneSettings {
 	) -> Result<TenantTimeZone> {
 		let zone = TimeZoneName::parse(&input.time_zone)?;
 		aidash_domain::policy::identifier(&tenant)?;
-		let (Actor::Subject(identity), Some(origin)) = (actor, origin) else {
+		let Actor::Subject(identity) = actor else {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		};
+		let (actor_identity, mapping) = super::configurator::mapping(&identity, origin.as_ref())
+			.map_err(|_| Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))?;
 		if identity.tenant != tenant {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
-		Access::scoped(outside, &self.runtime.store, &identity, async |access| {
+		let home = self.runtime.tenant_home(&tenant).await?;
+		let exclusive = !home.store.cells.is_directory();
+		Access::scoped_exclusive_mode(outside, &home.store, &identity, exclusive, async |access| {
 			let resource = Resource {
 				tenant: tenant.clone(),
 				kind: "tenant".into(),
@@ -112,10 +116,13 @@ impl TimeZoneSettings {
 			};
 			access.require(&resource, TENANT_UPDATE).await?;
 			let tx = access.tx.as_mut();
+			if !home.store.cells.is_directory() {
+				crate::database::cells::Cells::require_local_tenant_home(tx, &tenant).await?;
+			}
 			stored::set_tenant(tx, &tenant, &zone).await?;
 			AdministrationActor::Identity {
-				identity: origin.identity_id,
-				mapping: origin.mapping_id,
+				identity: actor_identity,
+				mapping: Some(mapping),
 			}
 			.record(
 				tx,

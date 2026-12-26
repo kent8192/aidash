@@ -117,15 +117,37 @@ impl CapabilityCommand for Command {
 		Vec::new()
 	}
 	async fn execute(&self, args: &clap::ArgMatches, _: &CapabilityContext) -> CommandResult<()> {
-		check(args, self)
+		execute_command(args, self)
 			.await
 			.map_err(|error| CommandError::ExecutionError(error.to_string()))
 	}
 }
 
-async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
+pub(crate) struct MoveRequest<'a> {
+	pub tenant: &'a str,
+	pub node: &'a NodeName,
+	pub source: &'a str,
+	pub target: &'a str,
+	pub generation: i64,
+	pub deployment: &'a aidash_domain::nodes::DeploymentId,
+	pub directory_url: &'a str,
+}
+
+#[cfg(test)]
+pub(crate) async fn move_node_with_barrier<E, B>(
+	request: MoveRequest<'_>,
+	endpoint: E,
+	before_refresh: B,
+) -> Result<()>
+where
+	E: Fn(&str) -> Result<String>,
+	B: AsyncFnOnce() -> Result<()>,
+{
+	check(request, &Command::Move, endpoint, before_refresh).await
+}
+
+async fn execute_command(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 	let stage = !matches!(command, Command::Check);
-	let moving = matches!(command, Command::Move);
 	let arg = |name| {
 		args.get_one::<String>(name)
 			.expect("required argument")
@@ -150,6 +172,46 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 		));
 	}
 	crate::bootstrap::require_migrated(&settings).await?;
+	check(
+		MoveRequest {
+			tenant,
+			node: &node,
+			source: arg("source"),
+			target: arg("target"),
+			generation: *args
+				.get_one::<i64>("generation")
+				.expect("generation has a default"),
+			deployment: &config.deployment,
+			directory_url: &config.database_url,
+		},
+		command,
+		endpoint,
+		async || Ok(()),
+	)
+	.await
+}
+
+async fn check<E, B>(
+	request: MoveRequest<'_>,
+	command: &Command,
+	endpoint: E,
+	before_refresh: B,
+) -> Result<()>
+where
+	E: Fn(&str) -> Result<String>,
+	B: AsyncFnOnce() -> Result<()>,
+{
+	let stage = !matches!(command, Command::Check);
+	let moving = matches!(command, Command::Move);
+	let tenant = request.tenant;
+	let node = request.node;
+	let source_url = endpoint(request.source)?;
+	let target_url = endpoint(request.target)?;
+	if source_url == target_url {
+		return Err(Error::Invalid(
+			"source and target must be different Cells".into(),
+		));
+	}
 	let open = async |url: &str| -> Result<Pool> {
 		let db = crate::database::runtime::connect_maintenance(url, 1).await?;
 		Ok(Pool::from(db.into_postgres().ok_or_else(|| {
@@ -157,13 +219,14 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 		})?))
 	};
 	let scope = TenancyScope::tenant(tenant)?;
-	let source = open(&source).await?;
-	let target = open(&target).await?;
+	let source = open(&source_url).await?;
+	let target = open(&target_url).await?;
 	let mut left = source.begin_serializable(&scope).await?;
 	let mut right = target.serializable_in_cell(&scope).await?;
 	// Host names, login roles and URL spellings do not identify a physical database.
 	// Two concurrent sessions in one database cannot both own this lock.
-	let probe = uuid::Uuid::new_v4().as_u64_pair().1 as i64;
+	let probe = (uuid::Uuid::new_v4().as_u64_pair().1 as i64).min(i64::MAX - 1);
+	let target_probe = probe + 1;
 	for tx in [&mut left, &mut right] {
 		let acquired = crate::database::lock_order::try_advisory_xact(
 			&mut **tx,
@@ -180,29 +243,54 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 		rows::coverage(&mut **tx).await?;
 		canonical(&mut **tx).await?;
 	}
+	let owns_target_probe = crate::database::lock_order::try_advisory_xact(
+		&mut *right,
+		crate::database::lock_order::LockResource::AdvisoryNodeCopy,
+		crate::database::lock_order::LockKey::Int(target_probe),
+		vec![Expr::value(target_probe).into()],
+	)
+	.await?;
+	if !owns_target_probe {
+		return Err(Error::Conflict(
+			"concurrent Node copy probe collided on target".into(),
+		));
+	}
 	let movement = fence::Move {
 		tenant,
 		node: node.as_str(),
-		source: arg("source"),
-		target: arg("target"),
-		generation: *args
-			.get_one::<i64>("generation")
-			.expect("generation has a default"),
+		source: request.source,
+		target: request.target,
+		generation: request.generation,
 	};
 	let mut directory = None;
 	let mut at_home = false;
 	let mut switched = false;
+	let mut target_is_directory = false;
 	if stage {
-		let db = open(&config.database_url).await?;
+		let db = open(request.directory_url).await?;
 		let mut claim = db.begin_in_cell(&scope).await?;
+		target_is_directory = !crate::database::lock_order::try_advisory_xact(
+			&mut *claim,
+			crate::database::lock_order::LockResource::AdvisoryNodeCopy,
+			crate::database::lock_order::LockKey::Int(target_probe),
+			vec![Expr::value(target_probe).into()],
+		)
+		.await?;
 		// Lock Tenants (160) before NodeNames (170) to match ADR 0256.
+		// When moving to the Directory database itself, take NoKeyUpdate up
+		// front so cutover can mirror replicated Tenant settings inside this
+		// held transaction without waiting on itself or upgrading its lock.
 		let row = crate::database::lock_order::query_one(
 			&mut *claim,
 			crate::database::lock_order::LockResource::Tenants,
 			vec![crate::database::lock_order::LockKey::Text(
 				tenant.to_owned(),
 			)],
-			crate::database::lock_order::LockMode::Share,
+			if moving && target_is_directory {
+				crate::database::lock_order::LockMode::NoKeyUpdate
+			} else {
+				crate::database::lock_order::LockMode::Share
+			},
 			None,
 			Query::select()
 				.column(Alias::new("home_cell"))
@@ -242,7 +330,14 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 		let (claim, home) = directory.expect("a switched move owns its claim");
 		claim.commit().await?;
 		if let Some(home) = home {
-			shared::refresh(&home, &target, tenant, node.as_str()).await?;
+			shared::refresh(
+				&home,
+				&target,
+				tenant,
+				node.as_str(),
+				shared::TenantRow::Local,
+			)
+			.await?;
 		}
 		return Ok(());
 	}
@@ -280,7 +375,7 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 				let snapshot =
 					AuthorizationBundle::lock_snapshot(&mut *left, tenant, false).await?;
 				let mut prior = owners(tenant, node.as_str(), &snapshot);
-				roles::resolve(&mut *left, &config.deployment, &mut prior).await?;
+				roles::resolve(&mut *left, request.deployment, &mut prior).await?;
 				movement.save(&mut *left, "retired").await?;
 				fence::install(&mut *left, &prior).await?;
 			}
@@ -294,13 +389,13 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 	}
 	let snapshot = AuthorizationBundle::lock_snapshot(&mut *left, tenant, false).await?;
 	let mut owner = owners(tenant, node.as_str(), &snapshot);
-	roles::resolve(&mut *left, &config.deployment, &mut owner).await?;
+	roles::resolve(&mut *left, request.deployment, &mut owner).await?;
 	if stage
 		&& (matches!(phase.as_deref(), None | Some("retired"))
 			|| (moving && phase.as_deref() == Some("staged")))
 	{
 		let mut prior = owners(tenant, node.as_str(), &snapshot);
-		roles::resolve(&mut *right, &config.deployment, &mut prior).await?;
+		roles::resolve(&mut *right, request.deployment, &mut prior).await?;
 		stage::transfer(
 			&mut *left,
 			&mut *right,
@@ -310,7 +405,7 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 		.await?;
 	}
 	let mut target_owner = owners(tenant, node.as_str(), &snapshot);
-	roles::resolve(&mut *right, &config.deployment, &mut target_owner).await?;
+	roles::resolve(&mut *right, request.deployment, &mut target_owner).await?;
 	let mut equal = true;
 	for table in crate::bootstrap::build::current().tables() {
 		let Some(predicate) = selection(table.name, &owner)? else {
@@ -344,8 +439,17 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 		if !moving {
 			return claim.commit().await;
 		}
+		before_refresh().await?;
 		if let Some(home) = home {
-			shared::refresh(&home, &target, tenant, node.as_str()).await?;
+			let mode = if target_is_directory {
+				shared::TenantRow::Deferred
+			} else {
+				shared::TenantRow::Local
+			};
+			let settings = shared::refresh(&home, &target, tenant, node.as_str(), mode).await?;
+			if target_is_directory {
+				shared::apply_tenant_settings(&mut *claim, tenant, &settings).await?;
+			}
 		}
 		if !switched {
 			movement.switch(&mut *claim).await?;

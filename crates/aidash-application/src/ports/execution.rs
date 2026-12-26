@@ -1069,6 +1069,14 @@ impl<'a> MediaRequest<'a> {
 
 #[async_trait]
 pub trait ExecutionAuthority: Send + Sync {
+	/// Resolve every legacy assignment against authorized evidence of the current
+	/// item. No partial result or guess is safe for an isolated reader.
+	async fn independent_page_origins(
+		&self,
+		_run: &Run,
+	) -> Result<Option<Vec<(aidash_domain::media::MediaSourceRef, u32)>>> {
+		Ok(None)
+	}
 	fn is_remote(&self) -> bool;
 	/// The step's authority lease, for children that read or write under it
 	/// (ADR 0010). Keep the value while such children start: it is what lets

@@ -462,7 +462,6 @@ row)
 									tx, m.id,
 								)
 								.await?;
-								InferenceUsage::abandon_at_end(tx.as_mut(), m.id).await?;
 								crate::apps::execution::models::HumanRequest::close_for_run(
 									tx.as_mut(),
 									m.id,

@@ -238,6 +238,7 @@ impl Bound {
 			run_id: run.into(),
 			code,
 			expected_session_id: None,
+			duty_thread_id: None,
 			cwd: Some(cwd.unwrap_or_else(|| ".".into())),
 			timeout_seconds: None,
 			background: true,

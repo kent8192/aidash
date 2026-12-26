@@ -117,6 +117,23 @@ impl TenantAdministrations {
 		Ok(input)
 	}
 	/// Bearer Subject Credentials and Deployment Administrators are never Tenant Administrators.
+	pub(crate) async fn home_for(&self, actor: &Actor, tenant: &str) -> Result<Self> {
+		aidash_domain::policy::identifier(tenant)?;
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
+		};
+		if identity.tenant != tenant {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
+		}
+		Ok(Self {
+			runtime: self.runtime.tenant_home(tenant).await?,
+		})
+	}
+
 	pub(crate) async fn administrator(
 		&self,
 		actor: Actor,

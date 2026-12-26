@@ -5587,6 +5587,41 @@ async fn new_input_mid_stream_discards_the_attempt_and_replans_with_it(
 	);
 }
 
+#[tokio::test]
+async fn a_drained_authority_watch_cannot_approve_an_inference() {
+	use aidash_application::task_group::{ChildContext, DrainSupervisor};
+	use aidash_application::{OutsideTx, TaskGroup};
+
+	let result = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			let supervisor = DrainSupervisor::new(1);
+			let (started, checking) = tokio::sync::oneshot::channel();
+			let (stop, stopped) = tokio::sync::oneshot::channel();
+			let mut group = TaskGroup::new();
+			group
+				.try_spawn_with_context(
+					outside,
+					ChildContext::new().abort_under(supervisor.clone()),
+					async move {
+						started.send(()).unwrap();
+						let _ = stopped.await;
+						None
+					},
+				)
+				.unwrap();
+			let watch = InferenceRecheck {
+				watch: Some((group, stop)),
+			};
+			checking.await.unwrap();
+			supervisor.abort_and_drain().await;
+			watch.finish().await
+		},
+	))
+	.await;
+	assert!(matches!(result, Err(Error::TransactionPending)));
+}
+
 #[rstest]
 #[case::permitted(false)]
 #[case::revoked(true)]

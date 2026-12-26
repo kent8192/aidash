@@ -332,16 +332,20 @@ impl TenantAdministrator {
 			.into_iter()
 			.map(|row| row.identity_id())
 			.collect();
-		chose.extend(
-			super::Tenant::objects()
-				.filter(super::Tenant::field_name().eq(self.tenant().to_owned()))
-				.filter(super::Tenant::field_created_by_kind().eq("identity".to_owned()))
-				.all_with_db(tx)
-				.await?
-				.into_iter()
-				.filter_map(|tenant| tenant.created_by_identity_id)
-				.filter(|identity| ids.contains(identity)),
-		);
+		// orm-query-exception: full Tenant reads include server-only home_cell.
+		let sql = Query::select()
+			.column(Alias::new("created_by_identity"))
+			.from(Alias::new(super::Tenant::table_name()))
+			.and_where(Expr::col("name").eq(self.tenant()))
+			.and_where(Expr::col("created_by_kind").eq("identity"))
+			.and_where(Expr::col("created_by_identity").is_not_null())
+			.to_string(PostgresQueryBuilder);
+		if let Some(creator) = crate::database::native::query_scalar::<Uuid>(&sql)
+			.scalar_optional(tx)
+			.await? && ids.contains(&creator)
+		{
+			chose.insert(creator);
+		}
 		Ok(chose)
 	}
 
@@ -783,12 +787,7 @@ impl TenantAdministrator {
 				decisions.push((evaluation, decision));
 			}
 			AuthorizationDecision::append_many(tx, self.tenant(), &decisions).await?;
-			let label = super::Tenant::objects()
-				.filter(super::Tenant::field_name().eq(tenant.as_str()))
-				.all_with_db(tx)
-				.await?
-				.pop()
-				.and_then(|root| root.label);
+			let label = crate::apps::identity::repositories::tenants::label(tx, &tenant).await?;
 
 			let model_call_usage = if self
 				.allowed(tx, &snapshot, rules::BUDGET_MANAGE, &tenant, json!({}))

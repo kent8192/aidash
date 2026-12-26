@@ -540,6 +540,43 @@ async fn the_port_settles_from_the_rows_and_not_from_the_callers_record(
 	let failed = || RunDisposition::Failed {
 		failure: SUMMARY_REJECTED,
 	};
+	let dispatch = aidash_domain::provider::usage::UsageDispatch {
+		attempt: Uuid::now_v7(),
+		lease: w.worker,
+		response_epoch: 0,
+		model_id: "model".into(),
+		model_version: "1.0.0".into(),
+		projection_version: aidash_domain::projection::ProjectionVersion::Native.number(),
+		harness_contract: aidash_domain::harness_contract::HarnessContract::Structured4.number(),
+		upstream_model: "vendor/model".into(),
+		purpose: aidash_domain::provider::usage::UsagePurpose::Main,
+		model_call: None,
+		requested_route: None,
+		cache_identity: None,
+	};
+	w.store
+		.record_usage_dispatch(&w.acme, &run, w.worker, &dispatch)
+		.await
+		.unwrap();
+	let resources = async || {
+		use crate::apps::execution::models::InferenceUsage;
+		let mut tx = w.begin().await;
+		let usage = InferenceUsage::objects()
+			.filter(InferenceUsage::field_attempt_id().eq(dispatch.attempt))
+			.all_with_executor(tx.as_mut())
+			.await
+			.unwrap();
+		let leases = RunLease::objects()
+			.filter(RunLease::field_run_id().eq(w.run))
+			.all_with_executor(tx.as_mut())
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		assert_eq!(usage.len(), 1);
+		let row = &usage[0];
+		assert_eq!((row.input_tokens, row.output_tokens), (None, None));
+		(row.outcome.clone(), row.completed_at, leases.len())
+	};
 	let fence = |run_revision| TerminalFence {
 		task_id: w.task,
 		task_revision: task.revision,
@@ -576,6 +613,7 @@ async fn the_port_settles_from_the_rows_and_not_from_the_callers_record(
 	}
 	assert_eq!(w.task().await.status, TaskStatus::Running);
 
+	assert_eq!(resources().await, ("dispatched".into(), None, 1));
 	let ended = end(current, failed());
 	let settled = repository
 		.settle(&w.acme, &ended, &fence(revision))
@@ -587,11 +625,16 @@ async fn the_port_settles_from_the_rows_and_not_from_the_callers_record(
 	assert_eq!(call.tool, "workspace_write");
 	assert_eq!(w.task().await.status, TaskStatus::Failed);
 	assert_eq!(w.run().await.phase(), aidash_domain::RunPhase::Failed);
+	let closed = resources().await;
+	assert_eq!(closed.0, "unknown");
+	assert!(closed.1.is_some());
+	assert_eq!(closed.2, 0);
 	let replayed = repository
 		.settle(&w.acme, &ended, &fence(revision))
 		.await
 		.unwrap();
 	assert_eq!(replayed, settled);
+	assert_eq!(resources().await, closed);
 }
 
 /// The port refuses what only another caller can prove: a Run of another Node,
@@ -1925,6 +1968,48 @@ async fn abandon_across_a_crash(database: DatabaseFixture, run: Record) {
 		.await
 		.unwrap();
 	assert_eq!(abandoned_early, vec![early.id]);
+
+	// A recovering caller cannot skip the unresolved child by submitting a
+	// completed transition directly, even after another child was abandoned.
+	let attempt = AttemptId::for_run(run_id, 0);
+	let transition = TerminalTransition::from_settlement(
+		SettlementRecord::new(
+			SettlementId::for_attempt(attempt),
+			SettlementOutcome::RunAttempt {
+				task_id: parent.id,
+				run_id,
+				attempt_id: attempt,
+				disposition: RunDisposition::Completed { verdict_ref: None },
+			},
+			vec![],
+			vec![],
+			vec![],
+			None,
+			Utc::now(),
+		)
+		.unwrap(),
+	)
+	.unwrap();
+	let fence = TerminalFence {
+		task_id: parent.id,
+		task_revision: store.task(&acme, parent.id).await.unwrap().revision,
+		run_revision: Some(store.run(&acme, run_id).await.unwrap().revision),
+	};
+	let repository = SettlementRepository {
+		store: store.clone(),
+	};
+	assert!(matches!(
+		repository.settle(&acme, &transition, &fence).await,
+		Err(aidash_application::Error::Conflict(reason)) if reason == "task has unresolved children"
+	));
+	assert_eq!(
+		store.task(&acme, parent.id).await.unwrap().status,
+		TaskStatus::Running
+	);
+	assert_eq!(
+		store.task(&acme, late.id).await.unwrap().status,
+		TaskStatus::Open
+	);
 
 	// Worker crashes and loses early_abandoned_tasks; completion arrives with plain "Done."
 	// and only `late.id` in the completion-time abandon list.

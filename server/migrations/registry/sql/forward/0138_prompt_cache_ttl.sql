@@ -3,11 +3,11 @@
 DO $$
 DECLARE original text; copied text;
 BEGIN
- IF to_regprocedure('public.aidash_agent_before_prompt_cache_ttl_0137(jsonb)') IS NOT NULL THEN
+ IF to_regprocedure('public.aidash_agent_before_prompt_cache_ttl_0138(jsonb)') IS NOT NULL THEN
   RAISE EXCEPTION 'prompt_cache_ttl contract backup already exists';
  END IF;
  original := pg_get_functiondef('public.aidash_agent_bindings_is_valid(jsonb)'::regprocedure);
- copied := replace(original, 'FUNCTION public.aidash_agent_bindings_is_valid(', 'FUNCTION public.aidash_agent_before_prompt_cache_ttl_0137(');
+ copied := replace(original, 'FUNCTION public.aidash_agent_bindings_is_valid(', 'FUNCTION public.aidash_agent_before_prompt_cache_ttl_0138(');
  IF copied = original THEN RAISE EXCEPTION 'Agent contract header missing'; END IF;
  EXECUTE copied;
 END $$;
@@ -22,6 +22,6 @@ BEGIN
   END IF;
   value := value - 'prompt_cache_ttl';
  END IF;
- RETURN public.aidash_agent_before_prompt_cache_ttl_0137(value);
+ RETURN public.aidash_agent_before_prompt_cache_ttl_0138(value);
 EXCEPTION WHEN OTHERS THEN RETURN false;
 END $$;

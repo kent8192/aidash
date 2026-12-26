@@ -779,6 +779,8 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0198_provider_credential_claims"),
 	("identity", "0199_provider_credential_claims_state"),
 	("identity", "0201_journal_retention"),
+	("identity", "0202_tenant_home_local"),
+	("identity", "0203_decision_counts_state"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -1109,6 +1111,8 @@ async fn reverse_task_executions(
 	for name in [
 		"0088_retire_legacy_hindsight",
 		"0089_retire_legacy_hindsight_state",
+		"0090_repair_retired_memory_provenance",
+		"0091_drive_index_relations",
 	] {
 		renamed.push(migration_in(&history, "knowledge", name));
 	}
@@ -1155,8 +1159,7 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0085_memory_hint_sources"),
 	("knowledge", "0086_memory_reconciliation"),
 	("knowledge", "0087_memory_reconciliation_state"),
-	("knowledge", "0088_retire_legacy_hindsight"),
-	("knowledge", "0089_retire_legacy_hindsight_state"),
+	// Later retirement steps are appended after the execution chain in rollback order.
 ];
 
 async fn history_size() -> usize {
@@ -1260,6 +1263,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			"identity",
 			"knowledge",
 			"marketplace",
+			"operations",
 			"registry",
 			"workspaces",
 		])
@@ -3630,6 +3634,33 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 	if apply_schema {
 		// A logical checkpoint must retain the live activation lookup in PostgreSQL.
 		let pool = fixture.connection.clone().into_postgres().unwrap();
+		// Model-only changes must preserve the guards on the physical tables.
+		for (table, constraint) in [
+			("authorization_decision_counts", "decision_counts_valid"),
+			(
+				"authorization_decision_counts",
+				"decision_counts_increment_key",
+			),
+			(
+				"authorization_decision_counts",
+				"decision_counts_tenant_root_fkey",
+			),
+			("drive_index_inputs", "drive_index_inputs_build_id_fkey"),
+			("drive_index_parts", "drive_index_parts_input_id_fkey"),
+		] {
+			let lookup = Query::select()
+				.column("constraint_name")
+				.from((
+					Alias::new("information_schema"),
+					Alias::new("table_constraints"),
+				))
+				.and_where(Expr::col("table_schema").eq("public"))
+				.and_where(Expr::col("table_name").eq(table))
+				.and_where(Expr::col("constraint_name").eq(constraint))
+				.to_string(PostgresQueryBuilder);
+			let found: String = sqlx::query_scalar(&lookup).fetch_one(&pool).await.unwrap();
+			assert_eq!(found, constraint);
+		}
 		let query = Query::select()
 			.column(Alias::new("indexdef"))
 			.from((Alias::new("pg_catalog"), Alias::new("pg_indexes")))
@@ -4261,6 +4292,8 @@ async fn image_policy_migrations_reverse_safely(#[future] fresh_database: Migrat
 		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
 	// The retirement dropped tables that the reversals below read (#1981).
 	for name in [
+		"0091_drive_index_relations",
+		"0090_repair_retired_memory_provenance",
 		"0089_retire_legacy_hindsight_state",
 		"0088_retire_legacy_hindsight",
 		"0057_journal_proofs_without_research_state",
@@ -4963,7 +4996,9 @@ async fn blob_deletion_fencing_round_trips_and_refuses_an_undrained_downgrade(
 		unbound.to_string().contains("core_blob_uploads_staging"),
 		"a generation comes with its digest: {unbound}"
 	);
-	let tus_without_transfer = insert_upload(Some("tus"), None, false).await.unwrap_err();
+	let tus_without_transfer = insert_upload(Some("tus"), Some(4), false)
+		.await
+		.unwrap_err();
 	assert!(
 		tus_without_transfer
 			.to_string()
@@ -11017,7 +11052,11 @@ async fn retiring_legacy_memory_keeps_dreaming_work_and_agent_choices(
 	fixture
 		.migrate_excluding(&[
 			("knowledge", "0088_retire_legacy_hindsight"),
+			("knowledge", "0089_retire_legacy_hindsight_state"),
+			("knowledge", "0090_repair_retired_memory_provenance"),
+			("knowledge", "0091_drive_index_relations"),
 			("registry", "0136_retire_memory_tools"),
+			("registry", "0137_retire_memory_providers_and_normalization"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
@@ -11055,23 +11094,46 @@ async fn retiring_legacy_memory_keeps_dreaming_work_and_agent_choices(
 			("note".to_owned(), false, "keep".to_owned(), false),
 		]
 	);
-	let config: Value =
-		sqlx::query_scalar("SELECT metadata->'config' FROM registry WHERE id = 'agent'")
+	let agent_meta: Value = sqlx::query_scalar("SELECT metadata FROM registry WHERE id = 'agent'")
+		.fetch_one(&pool)
+		.await
+		.unwrap();
+	assert!(agent_meta.get("binding_normalization").is_none());
+	assert_eq!(
+		agent_meta["config"]["remove_default"],
+		json!(["memory_lookup", "task_create", "memory_edit"])
+	);
+	assert_eq!(
+		agent_meta["config"]["bindings"],
+		json!([{"kind": "source", "target": {"registry_deployment": "aidash://fixture", "id": "native-skill-source", "version": "1.0.0"}}])
+	);
+	let auto_ctx_meta: Value =
+		sqlx::query_scalar("SELECT metadata FROM registry WHERE id = 'agent-auto-ctx'")
 			.fetch_one(&pool)
 			.await
 			.unwrap();
 	assert_eq!(
-		config["remove_default"],
-		json!(["memory_lookup", "task_create", "memory_edit"])
+		auto_ctx_meta["config"]["bindings"],
+		json!([{"kind": "memory", "target": {"registry_deployment": "aidash://fixture", "id": "native-conv-source", "version": "1.0.0"}}])
 	);
-	assert_eq!(config["bindings"], json!([]));
-	let installed: Value = sqlx::query_scalar(
-		"SELECT metadata #> '{config,remove_default}' FROM registry WHERE id = 'mkt-agent'",
+	let mkt_meta: Value =
+		sqlx::query_scalar("SELECT metadata FROM registry WHERE id = 'mkt-agent'")
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert_eq!(mkt_meta["config"]["remove_default"], json!(["memory_edit"]));
+	assert_eq!(mkt_meta["config"]["bindings"], json!([]));
+
+	// Verify real Agent admission succeeds on migrated regular + Marketplace Agents.
+	assert_migrated_agents_admit(
+		&pool,
+		&[
+			("agent", &agent_meta),
+			("agent-auto-ctx", &auto_ctx_meta),
+			("mkt-agent", &mkt_meta),
+		],
 	)
-	.fetch_one(&pool)
-	.await
-	.unwrap();
-	assert_eq!(installed, json!(["memory_edit"]));
+	.await;
 	// The Conductor gave up only the retired tools. It still looks up documents.
 	let conductor: Value = sqlx::query_scalar(
 		"SELECT metadata #> '{config,remove_default}' FROM registry WHERE id = 'aidash.conductor' AND version = '0.1.0'",
@@ -11080,13 +11142,368 @@ async fn retiring_legacy_memory_keeps_dreaming_work_and_agent_choices(
 	.await
 	.unwrap();
 	assert_eq!(conductor, json!(["task_create"]));
+	// Pre-retirement Personal sources get restricted_threads backfilled (or stay unset to fail closed).
+	let ep_threads: Value = sqlx::query_scalar(
+		"SELECT metadata->'restricted_threads' FROM memory_sources WHERE id = '00000000-0000-0000-0000-000000000201'::uuid",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		ep_threads,
+		json!([
+			"00000000-0000-0000-0000-000000000103",
+			"00000000-0000-0000-0000-000000000104",
+			"00000000-0000-0000-0000-000000000105"
+		])
+	);
+	let open_threads: Value = sqlx::query_scalar(
+		"SELECT metadata->'restricted_threads' FROM memory_sources WHERE id = '00000000-0000-0000-0000-000000000202'::uuid",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(open_threads, Value::Null);
+	let edit_threads: Value = sqlx::query_scalar(
+		"SELECT metadata->'restricted_threads' FROM memory_sources WHERE id = '00000000-0000-0000-0000-000000000203'::uuid",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		edit_threads,
+		json!([
+			"00000000-0000-0000-0000-000000000105",
+			"00000000-0000-0000-0000-000000000106"
+		])
+	);
+	let unrecoverable_threads: Value = sqlx::query_scalar(
+		"SELECT metadata->'restricted_threads' FROM memory_sources WHERE id = '00000000-0000-0000-0000-000000000204'::uuid",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(unrecoverable_threads, json!([]));
 	let units: Option<String> = sqlx::query_scalar("SELECT to_regclass('memory_units')::text")
 		.fetch_one(&pool)
 		.await
 		.unwrap();
 	assert_eq!(units, None);
 }
+
+/// Databases that already applied `registry/0136` and `knowledge/0088` (#2003)
+/// must receive the provider-retirement, fail-closed provenance backfill, and
+/// Drive-prefix edit repair through the new forward migrations `registry/0137`
+/// and `knowledge/0090` (applied once and idempotent on re-check).
+#[rstest]
+#[tokio::test]
+async fn retired_memory_closeout_upgrades_already_migrated_database_and_repairs_provenance(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[
+			("knowledge", "0090_repair_retired_memory_provenance"),
+			("knowledge", "0091_drive_index_relations"),
+			("registry", "0137_retire_memory_providers_and_normalization"),
+		])
+		.await;
+	fixture.tenant_root("acme").await;
+	let pool = PgPool::connect(&fixture.url).await.unwrap();
+
+	let home_thread = Uuid::parse_str("00000000-0000-0000-0000-000000000301").unwrap();
+	let read_thread = Uuid::parse_str("00000000-0000-0000-0000-000000000302").unwrap();
+	let drive_read_thread = Uuid::parse_str("00000000-0000-0000-0000-000000000309").unwrap();
+	let src_valid = Uuid::parse_str("00000000-0000-0000-0000-000000000311").unwrap();
+	let src_malformed_edit = Uuid::parse_str("00000000-0000-0000-0000-000000000312").unwrap();
+	let src_malformed_scope = Uuid::parse_str("00000000-0000-0000-0000-000000000313").unwrap();
+	let src_prefix_personal = Uuid::parse_str("00000000-0000-0000-0000-000000000314").unwrap();
+	let src_prefix_shared = Uuid::parse_str("00000000-0000-0000-0000-000000000315").unwrap();
+	let src_drive_read_shared = Uuid::parse_str("00000000-0000-0000-0000-000000000316").unwrap();
+	let src_clean_ancestor = Uuid::parse_str("00000000-0000-0000-0000-000000000317").unwrap();
+	let src_tainted_rev2 = Uuid::parse_str("00000000-0000-0000-0000-000000000318").unwrap();
+	let src_descendant_rev3 = Uuid::parse_str("00000000-0000-0000-0000-000000000319").unwrap();
+	let doc_shared = Uuid::parse_str("00000000-0000-0000-0000-000000000322").unwrap();
+	let doc_drive_read_shared = Uuid::parse_str("00000000-0000-0000-0000-000000000323").unwrap();
+	let doc_lineage = Uuid::parse_str("00000000-0000-0000-0000-000000000324").unwrap();
+	let doc_clean_consumer = Uuid::parse_str("00000000-0000-0000-0000-000000000325").unwrap();
+
+	sqlx::raw_sql(RETIRED_MEMORY_UPGRADE_ROWS)
+		.execute(&pool)
+		.await
+		.unwrap();
+
+	// Upgrade applies only the new forward repair migrations, and a second run is a no-op.
+	fixture.migrate().await;
+	fixture.migrate().await;
+
+	let applied_count: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM reinhardt_migrations WHERE (app, name) IN (('registry','0137_retire_memory_providers_and_normalization'),('knowledge','0090_repair_retired_memory_provenance'))",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(applied_count, 2);
+
+	// Retired provider binding and stale binding_normalization are cleared on upgraded Agent.
+	let agent_meta: Value =
+		sqlx::query_scalar("SELECT metadata FROM registry WHERE id = 'upgraded-agent'")
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert!(agent_meta.get("binding_normalization").is_none());
+	assert_eq!(agent_meta["config"]["bindings"], json!([]));
+	assert_migrated_agents_admit(&pool, &[("upgraded-agent", &agent_meta)]).await;
+
+	// Valid source records both home and read Threads; malformed provenance fails closed as `[]` (never a readable subset or null).
+	let valid_threads: Value = sqlx::query_scalar(
+		"SELECT metadata->'restricted_threads' FROM memory_sources WHERE id = $1",
+	)
+	.bind(src_valid)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		valid_threads,
+		json!([home_thread.to_string(), read_thread.to_string()])
+	);
+	for malformed_id in [src_malformed_edit, src_malformed_scope] {
+		let threads: Value = sqlx::query_scalar(
+			"SELECT metadata->'restricted_threads' FROM memory_sources WHERE id = $1",
+		)
+		.bind(malformed_id)
+		.fetch_one(&pool)
+		.await
+		.unwrap();
+		assert_eq!(
+			threads,
+			json!([]),
+			"malformed provenance {malformed_id} must fail closed as []"
+		);
+	}
+
+	// Pre-cutover Drive-prefix Personal edit is reclassified as non-publishable with restricted_threads
+	// including Threads recorded in `drive_run_reads`.
+	let prefix_personal: Value =
+		sqlx::query_scalar("SELECT metadata FROM memory_sources WHERE id = $1")
+			.bind(src_prefix_personal)
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert_eq!(prefix_personal["publishable"], json!(false));
+	assert_eq!(
+		prefix_personal["restricted_threads"],
+		json!([home_thread.to_string(), drive_read_thread.to_string()])
+	);
+
+	// Pre-cutover Drive-prefix shared edit, edits whose Run consumed a tainted
+	// Drive file via `drive_run_reads`, and transitive descendant edits on the
+	// same document are withdrawn and their shared documents queued for rebuild.
+	for src_id in [
+		src_prefix_shared,
+		src_drive_read_shared,
+		src_tainted_rev2,
+		src_descendant_rev3,
+	] {
+		let (shared_status, shared_dnr): (String, bool) =
+			sqlx::query_as("SELECT status, do_not_relearn FROM memory_sources WHERE id = $1")
+				.bind(src_id)
+				.fetch_one(&pool)
+				.await
+				.unwrap();
+		assert_eq!(
+			(shared_status.as_str(), shared_dnr),
+			("revoked", true),
+			"tainted shared edit {src_id} must be revoked"
+		);
+	}
+	for doc_id in [doc_shared, doc_drive_read_shared, doc_lineage] {
+		let (doc_revoked, doc_rebuild): (bool, Option<bool>) = sqlx::query_as(
+			"SELECT revoked, (metadata->>'rebuild')::boolean FROM memory_documents WHERE id = $1",
+		)
+		.bind(doc_id)
+		.fetch_one(&pool)
+		.await
+		.unwrap();
+		assert_eq!(
+			(doc_revoked, doc_rebuild),
+			(true, Some(true)),
+			"shared document {doc_id} must be revoked and queued for rebuild"
+		);
+	}
+
+	// An earlier clean shared edit on the same document (rev 1) must NOT be
+	// retroactively tainted by a later tainted edit (rev 2), and another shared
+	// document depending only on that clean edit must remain intact.
+	let (clean_status, clean_dnr): (String, bool) =
+		sqlx::query_as("SELECT status, do_not_relearn FROM memory_sources WHERE id = $1")
+			.bind(src_clean_ancestor)
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert_eq!((clean_status.as_str(), clean_dnr), ("complete", false));
+	let clean_doc_revoked: bool =
+		sqlx::query_scalar("SELECT revoked FROM memory_documents WHERE id = $1")
+			.bind(doc_clean_consumer)
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert!(!clean_doc_revoked);
+
+	// Deleting the read Thread (distinct from home Thread) matches the
+	// migrated `restricted_threads` containment predicate used by
+	// `phase2::fences::delete_inputs`.
+	let matched_by_read_thread: Vec<Uuid> = sqlx::query_scalar(
+		"SELECT id FROM memory_sources WHERE tenant = 'acme' AND metadata->'restricted_threads' @> jsonb_build_array($1::text)",
+	)
+	.bind(read_thread.to_string())
+	.fetch_all(&pool)
+	.await
+	.unwrap();
+	assert_eq!(matched_by_read_thread, vec![src_valid]);
+}
 const RETIRED_MEMORY_ROWS: &str = include_str!("migrations/retired_memory_rows.sql");
+const RETIRED_MEMORY_UPGRADE_ROWS: &str =
+	include_str!("migrations/retired_memory_upgrade_rows.sql");
+
+async fn assert_migrated_agents_admit(pool: &PgPool, agents: &[(&str, &Value)]) {
+	use aidash_application::ports::bindings::{BindingCatalog, ProviderCatalog};
+	use aidash_domain::registry::{
+		Entry, Projection,
+		bindings::{QualifiedRef, memory_defaults},
+	};
+	use aidash_domain::tool::{
+		ToolContract,
+		providers::{ToolDescriptor, core_descriptor},
+	};
+
+	struct MigratedCatalog {
+		entries: BTreeMap<QualifiedRef, Entry>,
+	}
+	#[async_trait::async_trait]
+	impl BindingCatalog for MigratedCatalog {
+		async fn definition(
+			&mut self,
+			reference: &QualifiedRef,
+		) -> aidash_application::Result<Entry> {
+			self.entries
+				.get(reference)
+				.cloned()
+				.ok_or_else(|| aidash_application::Error::NotFound(reference.id.clone()))
+		}
+		async fn installation(&mut self, _: &Projection) -> aidash_application::Result<()> {
+			Ok(())
+		}
+		async fn source(&mut self, _: &Entry) -> aidash_application::Result<()> {
+			Ok(())
+		}
+	}
+	struct StaticProviders;
+	impl ProviderCatalog for StaticProviders {
+		fn contract(
+			&self,
+			descriptor: &ToolDescriptor,
+			identity: &QualifiedRef,
+		) -> aidash_application::Result<ToolContract> {
+			Ok(descriptor.declared_contract(identity.clone())?)
+		}
+		fn implementation(
+			&self,
+			descriptor: &ToolDescriptor,
+		) -> aidash_application::Result<String> {
+			Ok(format!("test/{}", descriptor.operation))
+		}
+	}
+	let node = "aidash://fixture";
+	let mut entries = BTreeMap::new();
+	let mut insert = |entry: Entry| {
+		entries.insert(
+			QualifiedRef {
+				registry_deployment: node.into(),
+				id: entry.id.clone(),
+				version: entry.version.clone(),
+			},
+			entry,
+		);
+	};
+	for raw in sqlx::query_scalar::<_, Value>("SELECT metadata FROM registry")
+		.fetch_all(pool)
+		.await
+		.unwrap()
+	{
+		insert(serde_json::from_value(raw).unwrap());
+	}
+	insert(aidash_domain::registry::bindings::source_defaults::workspace_observation().unwrap());
+	for def in memory_defaults::definitions().unwrap() {
+		insert(def);
+	}
+	for op in aidash_application::registry::system::operations() {
+		let desc = core_descriptor(node, op).unwrap();
+		let qref = QualifiedRef::builtin(node, op);
+		let def = Entry {
+			binding_normalization: None,
+			installation: None,
+			id: qref.id.clone(),
+			version: qref.version.clone(),
+			kind: "tool".into(),
+			name: BTreeMap::from([("en".into(), op.into())]),
+			description: BTreeMap::from([("en".into(), op.into())]),
+			capabilities: vec![],
+			tags: vec![],
+			languages: vec![],
+			schema: json!({"type": "object"}),
+			config: serde_json::to_value(desc).unwrap(),
+		};
+		if op == "workspace_read" {
+			let mut current = def.clone();
+			current.version = "1.0.1".into();
+			insert(current);
+		}
+		if op == "apply_patch" {
+			let mut current = def.clone();
+			current.version = "1.1.0".into();
+			insert(current);
+		}
+		if matches!(op, "file_read" | "file_search" | "attachment_copy") {
+			let mut previous = def.clone();
+			previous.version = "1.0.0".into();
+			insert(previous);
+		}
+		insert(def);
+	}
+	let mut catalog = MigratedCatalog { entries };
+	for &(id, raw) in agents {
+		let entry: Entry = serde_json::from_value(raw.clone()).unwrap();
+		let qref = QualifiedRef {
+			registry_deployment: node.into(),
+			id: id.into(),
+			version: "1.0.0".into(),
+		};
+		let snapshot = aidash_application::registry::bindings::resolve(
+			&mut catalog,
+			&StaticProviders,
+			qref,
+			&entry,
+			false,
+		)
+		.await
+		.unwrap_or_else(|e| panic!("migrated {id} failed admission: {e}"));
+		assert!(
+			snapshot
+				.bindings
+				.iter()
+				.any(|b| b.identity.id == memory_defaults::MEMORY_ID),
+			"{id} must receive built-in memory"
+		);
+		assert!(
+			snapshot
+				.bindings
+				.iter()
+				.all(|b| b.identity.id != "custom-memory-provider"),
+			"{id} must not retain retired custom memory provider"
+		);
+	}
+}
 
 /// #1205 added `aidash.memory_repl` and `aidash.memory_semantic_search`. Their
 /// rows outlive the tools, so the descriptor validator must accept both, and
@@ -13506,6 +13923,33 @@ async fn provider_usage_rollback_keeps_usage_and_refuses_records_without_estimat
 		.unwrap();
 		tx.commit().await.unwrap();
 	}
+	// Both usage records belong to the same open Stint.
+	let stint = Uuid::new_v4();
+	let insert = Query::insert()
+		.into_table(Alias::new("stints"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"run_id",
+				"agent_id",
+				"agent_version",
+				"node",
+				"started_at",
+			]
+			.map(Alias::new),
+		)
+		.values_panic::<_, reinhardt::query::Value>([
+			stint.into(),
+			tenant.into(),
+			run.into(),
+			"agent".into(),
+			"1".into(),
+			node.clone().into(),
+			chrono::Utc::now().into(),
+		])
+		.to_string(PostgresQueryBuilder);
+	fixture.connection.execute(&insert, vec![]).await.unwrap();
 	sqlx::query(
 		"INSERT INTO inference_usage
 		 (attempt_id, tenant, run_id, lease_token, response_epoch, model_id, model_version,
@@ -14070,51 +14514,27 @@ async fn unrecorded_calls_backfill_only_ended_runs_and_reverse(
 		found
 	};
 
-	// Act
-	fixture.migrate().await;
-
-	// Assert
+	// Apply just the two invocation migrations. Later Task Layer migrations
+	// remove columns required by the reverse of 0252.
+	let source = FilesystemSource::new(fixture.directory.path().join("migrations"));
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
+	let data = source
+		.get_migration("execution", "0250_invocation_unrecorded")
+		.await
+		.unwrap();
+	let state = source
+		.get_migration("execution", "0251_invocation_unrecorded_state")
+		.await
+		.unwrap();
+	executor
+		.apply_migrations(&[data.clone(), state.clone()])
+		.await
+		.unwrap();
 	assert_eq!(
 		statuses(pool.clone(), keys.clone()).await,
 		["UNRECORDED", "STARTED"]
 	);
-
-	// Act: roll 0243 back.
-	let source = FilesystemSource::new(fixture.directory.path().join("migrations"));
-	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
-	executor
-		.rollback_migrations(&[
-			source
-				.get_migration("execution", "0256_subnode_journal")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0255_task_capacity_wait_kind")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0254_task_pod_reservation")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0253_inference_attempt_throttle")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0252_task_layer_unsaved")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0251_invocation_unrecorded_state")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0250_invocation_unrecorded")
-				.await
-				.unwrap(),
-		])
-		.await
-		.unwrap();
+	executor.rollback_migrations(&[state, data]).await.unwrap();
 
 	// Assert
 	assert_eq!(statuses(pool, keys).await, ["STARTED", "STARTED"]);
@@ -14243,6 +14663,7 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 			("registry", "0134_request_reply"),
 			("registry", "0135_extraction_claims"),
 			("registry", "0136_retire_memory_tools"),
+			("registry", "0137_retire_memory_providers_and_normalization"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
@@ -15488,6 +15909,7 @@ async fn placement_downgrade_requires_drain_and_old_command_submission_is_fenced
 					"title",
 					"description",
 					"status",
+					"owner",
 					"revision",
 					"created_by",
 				])
@@ -15498,6 +15920,7 @@ async fn placement_downgrade_requires_drain_and_old_command_submission_is_fenced
 					Expr::value("Placement"),
 					Expr::value("Resume"),
 					Expr::value("RUNNING"),
+					Expr::value("agent"),
 					Expr::value(1_i64),
 					Expr::value("alice"),
 				]);
@@ -15932,6 +16355,8 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 	fixture
 		.migrate_excluding(&[("execution", "0310_run_causes")])
 		.await;
+	fixture.tenant_root("acme").await;
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
 	let pool = fixture.connection.clone().into_postgres().unwrap();
 	let budget = "Egress Budget Hard Limit reached; raise the limit, then resume the Run";
 	let rows = [
@@ -15996,7 +16421,7 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 				"acme".into(),
 				Uuid::new_v4().into(),
 				Uuid::new_v4().into(),
-				"acme".into(),
+				node.clone().into(),
 				"aidash://migration/acme".into(),
 				"agent".into(),
 				"1".into(),
@@ -16532,6 +16957,7 @@ async fn card_judge_requests_migration_applies_enforces_rls_uniqueness_and_rolls
 					"title",
 					"description",
 					"status",
+					"owner",
 					"revision",
 					"created_by",
 				])
@@ -16542,6 +16968,7 @@ async fn card_judge_requests_migration_applies_enforces_rls_uniqueness_and_rolls
 					"Judge item".into(),
 					"Item task".into(),
 					"RUNNING".into(),
+					"agent".into(),
 					1_i64.into(),
 					"alice".into(),
 				]);
