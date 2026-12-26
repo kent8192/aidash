@@ -151,6 +151,22 @@ struct BudgetState {
 }
 
 impl BudgetState {
+	fn snapshot(&self, ceiling_bytes: u64) -> BudgetSnapshot {
+		let mut waiters_by_reason: BTreeMap<String, usize> = BTreeMap::new();
+		for waiter in self.waiters.iter().filter(|w| !w.granted) {
+			*waiters_by_reason
+				.entry(waiter.reason.to_owned())
+				.or_default() += 1;
+		}
+		BudgetSnapshot {
+			used_bytes: self.used_bytes,
+			ceiling_bytes,
+			waiting_count: waiters_by_reason.values().sum(),
+			waiters_by_reason,
+			per_tenant_used: self.per_tenant_used.clone(),
+		}
+	}
+
 	fn try_grant(&mut self, ceiling: u64, tenant: &str, bytes: u64) -> bool {
 		let Some(next) = self.used_bytes.checked_add(bytes) else {
 			return false;
@@ -279,20 +295,7 @@ impl WorkingMemoryBudget {
 	}
 
 	pub fn snapshot(&self) -> BudgetSnapshot {
-		let state = self.lock();
-		let mut waiters_by_reason: BTreeMap<String, usize> = BTreeMap::new();
-		for waiter in state.waiters.iter().filter(|w| !w.granted) {
-			*waiters_by_reason
-				.entry(waiter.reason.to_owned())
-				.or_default() += 1;
-		}
-		BudgetSnapshot {
-			used_bytes: state.used_bytes,
-			ceiling_bytes: self.ceiling_bytes,
-			waiting_count: state.waiters.iter().filter(|w| !w.granted).count(),
-			waiters_by_reason,
-			per_tenant_used: state.per_tenant_used.clone(),
-		}
+		self.lock().snapshot(self.ceiling_bytes)
 	}
 
 	/// Non-blocking permit acquisition safe to call while holding DB connections
@@ -730,10 +733,6 @@ impl WorkerSpool {
 		Self::new(dir, max_bytes)
 	}
 
-	pub fn is_enabled(&self) -> bool {
-		self.dir.is_some() && self.ceiling_bytes > 0
-	}
-
 	pub fn directory(&self) -> Option<&Path> {
 		self.dir.as_deref()
 	}
@@ -743,20 +742,7 @@ impl WorkerSpool {
 	}
 
 	pub fn snapshot(&self) -> BudgetSnapshot {
-		let state = self.lock();
-		let mut waiters_by_reason: BTreeMap<String, usize> = BTreeMap::new();
-		for waiter in state.waiters.iter().filter(|w| !w.granted) {
-			*waiters_by_reason
-				.entry(waiter.reason.to_owned())
-				.or_default() += 1;
-		}
-		BudgetSnapshot {
-			used_bytes: state.used_bytes,
-			ceiling_bytes: self.ceiling_bytes,
-			waiting_count: state.waiters.iter().filter(|w| !w.granted).count(),
-			waiters_by_reason,
-			per_tenant_used: state.per_tenant_used.clone(),
-		}
+		self.lock().snapshot(self.ceiling_bytes)
 	}
 
 	/// Non-blocking spool file reservation. Safe for Closing Extraction capture
