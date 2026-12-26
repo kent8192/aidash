@@ -8,7 +8,13 @@
 //! the new revision (ADR 0260) and ends the old attempt through ADR 0218
 //! effects, which never wake the old Run; and the successor seats start last.
 use super::*;
-use crate::apps::execution::models::{HumanRequest, Invocation, LostCall, LostOutcome};
+use crate::apps::execution::{
+	capabilities::models::CoreOperations,
+	models::{
+		HumanRequest, Invocation, LostCall, LostOutcome,
+		task_pods::{TaskLayer, TaskPod},
+	},
+};
 use crate::apps::identity::services::execution::conductor::requests::{self, CardLedger, HeldTeam};
 use aidash_domain::coordination::queue::QueueRefusal;
 use aidash_domain::{
@@ -211,24 +217,65 @@ pub(crate) async fn migrate_item(
 		// from the successor attempt's active participants, never from preserved
 		// image origins (`judge::evidence::assemble`). Reassign any seat that
 		// owns a participant-scoped non-image requirement under
-		// `successor_evidence` without wiping its preserved image receipts or
-		// forcing an image-route check when its image evidence is satisfied.
+		// `successor_evidence`, and any finished seat whose released Run/Task
+		// supplied evidence for an unscoped (`participant: None`) non-image
+		// requirement, without wiping its preserved image receipts or forcing
+		// an image-route check when its image evidence is satisfied.
+		let mut unscoped_commands = BTreeSet::new();
+		let mut has_unscoped_file = false;
 		for req in &successor_evidence {
-			if let EvidenceRequirement::Command {
-				participant: Some(name),
-				..
+			match req {
+				EvidenceRequirement::Command {
+					participant: Some(name),
+					..
+				}
+				| EvidenceRequirement::File {
+					participant: Some(name),
+					..
+				}
+				| EvidenceRequirement::ReadBack {
+					participant: Some(name),
+					..
+				} => {
+					holders.entry(name.clone()).or_default();
+					seats.entry(name.clone()).or_default();
+				}
+				EvidenceRequirement::Command {
+					command,
+					participant: None,
+				} => {
+					unscoped_commands.insert(command.trim());
+				}
+				EvidenceRequirement::File {
+					participant: None, ..
+				}
+				| EvidenceRequirement::ReadBack {
+					participant: None, ..
+				} => {
+					has_unscoped_file = true;
+				}
+				_ => {}
 			}
-			| EvidenceRequirement::File {
-				participant: Some(name),
-				..
-			}
-			| EvidenceRequirement::ReadBack {
-				participant: Some(name),
-				..
-			} = req
-			{
-				holders.entry(name.clone()).or_default();
-				seats.entry(name.clone()).or_default();
+		}
+		if !unscoped_commands.is_empty() || has_unscoped_file {
+			for (name, participant) in &exec.participants {
+				if !participant.status.is_terminal() || seats.contains_key(name) {
+					continue;
+				}
+				let Some(source) = participant.source() else {
+					continue;
+				};
+				if finished_seat_supplied_unscoped_evidence(
+					access,
+					&source,
+					&unscoped_commands,
+					has_unscoped_file,
+				)
+				.await?
+				{
+					holders.entry(name.clone()).or_default();
+					seats.entry(name.clone()).or_default();
+				}
 			}
 		}
 		check_seats(&pinned_doc, queue_name, &exec, &holders)?;
@@ -428,8 +475,22 @@ pub(crate) async fn migrate_item(
 				// Migration found.
 				prog.outcome_warnings = warnings;
 				// The successor Runs never saw the files the old ones received.
+				// Any previously finished seat being reassigned to a new Task/Run
+				// must also drop stale prior-attempt output provenance so
+				// `judge::evidence::assemble` never rejects a mismatching
+				// `output_sources` entry if the successor finishes without
+				// overwriting `participant_outputs`.
 				for seat in &carrying {
 					requeue_seat_files(prog, seat);
+					if recovering
+						&& exec
+							.participants
+							.get(seat)
+							.is_some_and(|participant| participant.status.is_terminal())
+					{
+						prog.participant_outputs.remove(seat);
+						prog.output_sources.remove(seat);
+					}
 				}
 				push_progress_event(
 					prog,
@@ -487,6 +548,142 @@ pub(crate) async fn migrate_item(
 		state.persist_in(&mut **access.tx, card).await?;
 	}
 	Ok(successor)
+}
+
+#[derive(Clone, Copy)]
+struct ShellOpRecord<'a> {
+	command: &'a str,
+	exit_code: Option<i64>,
+	created_at: DateTime<Utc>,
+	id: Uuid,
+}
+
+#[derive(Clone, Copy)]
+struct LayerStorageRecord {
+	scratch_space_id: Uuid,
+	task_generation: i64,
+	withdrawn: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PodStorageRecord<'a> {
+	scratch_space_id: Uuid,
+	state: &'a str,
+}
+
+fn has_passing_unscoped_command<'a>(
+	ops: impl IntoIterator<Item = ShellOpRecord<'a>>,
+	unscoped_commands: &BTreeSet<&str>,
+) -> bool {
+	let mut latest_by_cmd: BTreeMap<&'a str, (DateTime<Utc>, Uuid, Option<i64>)> = BTreeMap::new();
+	for op in ops {
+		let cmd = op.command.trim();
+		if !unscoped_commands.contains(cmd) {
+			continue;
+		}
+		let key = (op.created_at, op.id);
+		if latest_by_cmd
+			.get(cmd)
+			.is_none_or(|(at, id, _)| key > (*at, *id))
+		{
+			latest_by_cmd.insert(cmd, (op.created_at, op.id, op.exit_code));
+		}
+	}
+	latest_by_cmd
+		.values()
+		.any(|(_, _, exit_code)| *exit_code == Some(0))
+}
+
+fn has_active_work_storage(layers: &[LayerStorageRecord], pods: &[PodStorageRecord<'_>]) -> bool {
+	let mut latest_layer_by_space: BTreeMap<Uuid, LayerStorageRecord> = BTreeMap::new();
+	for &layer in layers {
+		if latest_layer_by_space
+			.get(&layer.scratch_space_id)
+			.is_none_or(|prev| layer.task_generation > prev.task_generation)
+		{
+			latest_layer_by_space.insert(layer.scratch_space_id, layer);
+		}
+	}
+	if latest_layer_by_space.values().any(|layer| !layer.withdrawn) {
+		return true;
+	}
+	pods.iter().any(|pod| {
+		matches!(pod.state, "running" | "provisioning")
+			&& !latest_layer_by_space
+				.get(&pod.scratch_space_id)
+				.is_some_and(|layer| layer.withdrawn)
+	})
+}
+
+async fn finished_seat_supplied_unscoped_evidence(
+	access: &mut Access,
+	source: &ItemSource,
+	unscoped_commands: &BTreeSet<&str>,
+	has_unscoped_file: bool,
+) -> Result<bool> {
+	let tenant = access.identity.tenant.as_str();
+	let db_err = reinhardt::core::exception::Error::from;
+
+	if !unscoped_commands.is_empty() {
+		let ops = CoreOperations::objects()
+			.filter(CoreOperations::field_tenant().eq(tenant.to_owned()))
+			.filter(CoreOperations::field_run_id().eq(source.run))
+			.filter(
+				CoreOperations::field_kind()
+					.eq(aidash_application::capabilities::pod::SHELL.to_owned()),
+			)
+			.all_with_executor(&mut **access.tx)
+			.await
+			.map_err(db_err)?;
+		let matched = has_passing_unscoped_command(
+			ops.iter().filter_map(|op| {
+				Some(ShellOpRecord {
+					command: op.input.0["command"].as_str()?,
+					exit_code: op.result.0["exit_code"].as_i64(),
+					created_at: op.created_at,
+					id: op.id,
+				})
+			}),
+			unscoped_commands,
+		);
+		if matched {
+			return Ok(true);
+		}
+	}
+
+	if has_unscoped_file {
+		let layers: Vec<LayerStorageRecord> = TaskLayer::objects()
+			.filter(TaskLayer::field_tenant().eq(tenant.to_owned()))
+			.filter(TaskLayer::field_task_id().eq(source.task))
+			.all_with_executor(&mut **access.tx)
+			.await
+			.map_err(db_err)?
+			.into_iter()
+			.map(|layer| LayerStorageRecord {
+				scratch_space_id: layer.scratch_space_id,
+				task_generation: layer.task_generation,
+				withdrawn: layer.discarded || layer.discarded_at.is_some() || layer.thread_deleted,
+			})
+			.collect();
+		let pods = TaskPod::objects()
+			.filter(TaskPod::field_tenant().eq(tenant.to_owned()))
+			.filter(TaskPod::field_task_id().eq(Some(source.task)))
+			.all_with_executor(&mut **access.tx)
+			.await
+			.map_err(db_err)?;
+		let pod_records: Vec<PodStorageRecord<'_>> = pods
+			.iter()
+			.map(|pod| PodStorageRecord {
+				scratch_space_id: pod.scratch_space_id,
+				state: pod.state.as_str(),
+			})
+			.collect();
+		if has_active_work_storage(&layers, &pod_records) {
+			return Ok(true);
+		}
+	}
+
+	Ok(false)
 }
 
 /// Lock every live Run of the old attempt and refuse unless each has stopped
@@ -1075,5 +1272,112 @@ mod tests {
 		assert!(!settled_for_move(&parked, RunControl::Active, true));
 		assert!(!settled_for_move(&parked, RunControl::Paused, false));
 		assert!(!settled_for_move(&working, RunControl::Active, false));
+	}
+
+	#[test]
+	fn unscoped_command_producer_matches_only_passing_latest_execution() {
+		let t0 = Utc::now();
+		let t1 = t0 + chrono::Duration::seconds(5);
+		let required = BTreeSet::from(["cargo test"]);
+		let id_a = Uuid::from_u128(1);
+		let id_b = Uuid::from_u128(2);
+
+		assert!(has_passing_unscoped_command(
+			[
+				ShellOpRecord {
+					command: "cargo test",
+					exit_code: Some(1),
+					created_at: t0,
+					id: id_a,
+				},
+				ShellOpRecord {
+					command: "  cargo test \n",
+					exit_code: Some(0),
+					created_at: t1,
+					id: id_b,
+				},
+			],
+			&required,
+		));
+		assert!(!has_passing_unscoped_command(
+			[
+				ShellOpRecord {
+					command: "cargo test",
+					exit_code: Some(0),
+					created_at: t0,
+					id: id_a,
+				},
+				ShellOpRecord {
+					command: "cargo test",
+					exit_code: Some(1),
+					created_at: t1,
+					id: id_b,
+				},
+			],
+			&required,
+		));
+		assert!(!has_passing_unscoped_command(
+			[ShellOpRecord {
+				command: "echo other",
+				exit_code: Some(0),
+				created_at: t0,
+				id: id_a,
+			}],
+			&required,
+		));
+	}
+
+	#[test]
+	fn unscoped_file_producer_requires_active_work_storage() {
+		let space = Uuid::from_u128(0x5a);
+		assert!(!has_active_work_storage(&[], &[]));
+		assert!(has_active_work_storage(
+			&[LayerStorageRecord {
+				scratch_space_id: space,
+				task_generation: 1,
+				withdrawn: false,
+			}],
+			&[],
+		));
+		assert!(!has_active_work_storage(
+			&[LayerStorageRecord {
+				scratch_space_id: space,
+				task_generation: 1,
+				withdrawn: true,
+			}],
+			&[PodStorageRecord {
+				scratch_space_id: space,
+				state: "running",
+			}],
+		));
+		assert!(has_active_work_storage(
+			&[
+				LayerStorageRecord {
+					scratch_space_id: space,
+					task_generation: 1,
+					withdrawn: true,
+				},
+				LayerStorageRecord {
+					scratch_space_id: space,
+					task_generation: 2,
+					withdrawn: false,
+				},
+			],
+			&[],
+		));
+		assert!(has_active_work_storage(
+			&[],
+			&[PodStorageRecord {
+				scratch_space_id: space,
+				state: "running",
+			}],
+		));
+		assert!(!has_active_work_storage(
+			&[],
+			&[PodStorageRecord {
+				scratch_space_id: space,
+				state: "stopped",
+			}],
+		));
 	}
 }

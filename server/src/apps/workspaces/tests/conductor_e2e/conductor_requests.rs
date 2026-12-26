@@ -6453,6 +6453,244 @@ async fn image_recovery_reassigns_seat_with_participant_scoped_non_image_evidenc
 	);
 }
 
+#[derive(Clone, Copy)]
+enum UnscopedProducerFixture {
+	Command,
+	FileLayer,
+	None,
+}
+
+async fn insert_passing_shell_operation(s: &Scenario, run_id: Uuid, command: &str) {
+	let op_id = Uuid::new_v4();
+	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query(
+		"INSERT INTO core_operations (id, area_id, run_id, credential_id, tenant, principal, request_key, digest, kind, state, epoch, generation, revision, policy_revision, subjects, input, result) \
+		 VALUES ($1, $2, $3, $4, 'acme', 'agent', $5, 'fixture', 'shell', 'completed', 1, 1, 1, 1, '[]'::jsonb, $6, $7)",
+	)
+	.bind(op_id)
+	.bind(Uuid::new_v4())
+	.bind(run_id)
+	.bind(Uuid::new_v4())
+	.bind(op_id.to_string())
+	.bind(json!({"command": command}))
+	.bind(json!({"exit_code": 0}))
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+}
+
+async fn insert_released_task_layer(s: &Scenario, task_id: Uuid) {
+	let task = s.runtime.store.task(&TEST_FIXTURE, task_id).await.unwrap();
+	let space = s
+		.runtime
+		.store
+		.thread(&TEST_FIXTURE, task.thread_id)
+		.await
+		.unwrap()
+		.scratch_space_id;
+	let base_id = Uuid::new_v4();
+	let layer_id = Uuid::new_v4();
+	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query(
+		"INSERT INTO execution_space_base_versions (id, tenant, scratch_space_id, digest, manifest_bytes, is_current, created_at) \
+		 VALUES ($1, 'acme', $2, $3, 0, false, now())",
+	)
+	.bind(base_id)
+	.bind(space)
+	.bind(format!("sha256:{}", "ab".repeat(32)))
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO execution_task_layers (id, tenant, scratch_space_id, task_id, task_generation, base_version_id, storage_bytes, last_active_at, state, outcome, has_volume) \
+		 VALUES ($1, 'acme', $2, $3, 1, $4, 1024, now(), 'released', 'empty', false)",
+	)
+	.bind(layer_id)
+	.bind(space)
+	.bind(task_id)
+	.bind(base_id)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+}
+
+#[rstest::rstest]
+#[case::unscoped_command(UnscopedProducerFixture::Command, true)]
+#[case::unscoped_file_with_layer(UnscopedProducerFixture::FileLayer, true)]
+#[case::unscoped_without_finished_producer(UnscopedProducerFixture::None, false)]
+#[tokio::test]
+async fn image_recovery_reassigns_finished_producer_of_unscoped_non_image_evidence(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+	#[case] producer: UnscopedProducerFixture,
+	#[case] expect_reader_reassigned: bool,
+) {
+	let source = json!({"kind":"reference","path":"books/book.pdf"});
+	let mut team = ocr_topology();
+	for index in [1, 2] {
+		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
+		team["participants"][index]["model"] = json!("page-model@1.0.0");
+	}
+	team["threads"][1]["ask"] = json!([]);
+	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
+	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
+		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
+		"why":"Reviewer passes the reviewed page to collector"});
+	let extra_reqs = match producer {
+		UnscopedProducerFixture::Command => {
+			vec![json!({"kind":"command","command":"cargo test --quiet"})]
+		}
+		UnscopedProducerFixture::FileLayer => {
+			vec![json!({"kind":"file","path":"notes/summary.txt"})]
+		}
+		UnscopedProducerFixture::None => vec![
+			json!({"kind":"command","command":"cargo test --quiet"}),
+			json!({"kind":"file","path":"notes/summary.txt"}),
+		],
+	};
+	let mut reqs = vec![
+		json!({"kind":"page_image","source":source,"page":1,"participant":"reader"}),
+		json!({"kind":"page_image","source":source,"page":1,"participant":"reviewer"}),
+	];
+	reqs.extend(extra_reqs);
+	team["load_balancing"][0]["evidence_requirements"] = json!(reqs);
+
+	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
+	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	script.conductor = opening(&team);
+	script.brain = Some(holding());
+	script.member(
+		"feeder",
+		[
+			call(
+				"queue_enqueue",
+				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
+					{"item_id":"book","instruction":"Inspect page 1 and satisfy unscoped checks."}
+				]}),
+			),
+			say("Queued book."),
+		],
+	);
+	script.seat(
+		"reader",
+		"book",
+		[
+			call("pass", json!({"content":"Reader inspected page 1."})),
+			say("Reader attempt 1 done."),
+			say("Reader successor regenerated unscoped evidence."),
+		],
+	);
+	script.seat("reviewer", "book", [say("Reviewer attempt 2 ready.")]);
+	let (s, _shared) = open(&fixture, script).await;
+	super::topology::register_image_reader(&s).await;
+	drive(&s, "reader starts", || async {
+		item_seat_runs(&s, "book", "reader").await.len() == 1
+	})
+	.await;
+	let reader_run = item_seat_runs(&s, "book", "reader").await.pop().unwrap();
+	show_reference_pages(&s, reader_run.id, &[1], "v1").await;
+	match producer {
+		UnscopedProducerFixture::Command => {
+			insert_passing_shell_operation(&s, reader_run.id, "cargo test --quiet").await;
+		}
+		UnscopedProducerFixture::FileLayer => {
+			insert_released_task_layer(&s, reader_run.task_id).await;
+		}
+		UnscopedProducerFixture::None => {}
+	}
+	drive(&s, "reader passes and reviewer spawns", || async {
+		item_seat_runs(&s, "book", "reviewer").await.len() == 1
+	})
+	.await;
+	let reviewer_run = item_seat_runs(&s, "book", "reviewer").await.pop().unwrap();
+	pause_run_on_media_route(&s, reviewer_run.id).await;
+	drive(&s, "reader completes attempt 1", || async {
+		run(&s, reader_run.id).await.phase().is_terminal()
+	})
+	.await;
+	until_holding(&s).await;
+
+	for _ in 0..3 {
+		testing::work_queue_evaluation_pass(&s.runtime, Utc::now())
+			.await
+			.unwrap();
+	}
+	register_page_model_version(&s, "2.0.0").await;
+	let mut repaired = team.clone();
+	repaired["participants"][2]["model"] = json!("page-model@2.0.0");
+	let (authority, root) = authority(&s).await;
+	authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"topology_apply",
+			json!({"revision":1,"document":repaired.to_string()}),
+			"repair-reviewer-with-unscoped-req",
+		)
+		.await
+		.unwrap();
+	expire_catalog_page_model_route(&s, "1.0.0").await;
+	let resumed = authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"queue_resume",
+			json!({"queue":PAGES_QUEUE}),
+			"resume-with-unscoped-req",
+		)
+		.await
+		.unwrap();
+	assert_eq!(resumed["status"], "resumed", "{resumed}");
+
+	drive(&s, "successor reviewer spawns", || async {
+		item_seat_runs(&s, "book", "reviewer")
+			.await
+			.iter()
+			.any(|r| r.id != reviewer_run.id)
+	})
+	.await;
+	if expect_reader_reassigned {
+		drive(
+			&s,
+			"successor reader spawns for unscoped non-image requirement",
+			|| async {
+				item_seat_runs(&s, "book", "reader")
+					.await
+					.iter()
+					.any(|r| r.id != reader_run.id)
+			},
+		)
+		.await;
+		let succ_reader = item_seat_runs(&s, "book", "reader")
+			.await
+			.into_iter()
+			.find(|r| r.id != reader_run.id)
+			.unwrap();
+		assert!(
+			succ_reader.context.independent_pages.is_empty()
+				&& succ_reader.context.accepted_page_images.is_empty(),
+			"reassigned reader must regenerate unscoped evidence without re-reading page 1"
+		);
+	} else {
+		assert_eq!(
+			item_seat_runs(&s, "book", "reader").await.len(),
+			1,
+			"finished reader that did not produce unscoped evidence must not respawn"
+		);
+	}
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn image_hold_recovery_phase_one_flag_refuses_held_migration_until_enabled(
