@@ -731,6 +731,14 @@ impl ItemExecution {
 				_ => {}
 			}
 		}
+		// Preserve accepted `PageImage` views needed by newly added successor
+		// requirements as well, since `migrate_item` does not restart a finished
+		// seat whose existing accepted view already satisfies the successor pin.
+		for req in self.evidence_requirements() {
+			if let EvidenceRequirement::PageImage { participant, .. } = req {
+				page_image_participants.insert(participant.clone());
+			}
+		}
 		all_readers.insert(held_reader.clone());
 
 		let mut unsatisfied_readers = BTreeSet::new();

@@ -1648,6 +1648,117 @@ fn image_recovery_adding_new_page_requirement_preserves_prior_receipts() {
 }
 
 #[test]
+fn image_recovery_preserves_provenance_for_newly_added_successor_page_image_requirement() {
+	use aidash_domain::media::MediaSourceRef;
+	use topology::{
+		EvidenceRequirement, EvidenceSource,
+		work_queue::execution::{ItemParticipantStatus, ItemSource},
+	};
+	let mut topology = queue_topology(&["a", "b", "c", "d"], "d");
+	topology["load_balancing"][0]["members"] = json!(["b", "d"]);
+	topology["threads"] = json!([
+		{"id":"a-c","participants":["a","c"],"writers":["a","c"],"ask":[["a","c"]],"pass":[],"why":"review"},
+		{"id":"a-d","participants":["a","d"],"writers":["a","d"],"ask":[],"pass":[["a","d"]],"why":"entry"},
+		{"id":"d-b","participants":["d","b"],"writers":["d","b"],"ask":[],"pass":[["d","b"]],"why":"review"},
+		{"id":"b-c","participants":["b","c"],"writers":["b","c"],"ask":[],"pass":[["b","c"]],"why":"exit"}
+	]);
+	let (mut state, mut events) = start_team(topology, &["a", "b", "c", "d"]);
+	let drive_ref = MediaSourceRef::drive("able-oak-abcd1234", "book.pdf").unwrap();
+	// Attempt 1 requires a PageImage only from "d"; "b" has no prior image requirement.
+	let mut add = enqueue(0, 1);
+	let Change::Enqueued { items, .. } = &mut add else {
+		unreachable!()
+	};
+	items[0]
+		.evidence_requirements
+		.push(EvidenceRequirement::PageImage {
+			source: EvidenceSource::Bound(drive_ref.clone()),
+			page: 1,
+			participant: "d".into(),
+		});
+	events.push(accept(&mut state, add));
+	events.push(accept(&mut state, dispatch(0)));
+	let orig_b_task = Uuid::from_u128(0xb50);
+	let orig_b_run = Uuid::from_u128(0xb51);
+	let orig_d_task = Uuid::from_u128(0xd50);
+	let orig_d_run = Uuid::from_u128(0xd51);
+	events.push(accept(&mut state, bind_seat("b", orig_b_task, orig_b_run)));
+	events.push(accept(&mut state, bind_seat("d", orig_d_task, orig_d_run)));
+	let orig_b = ItemSource {
+		task: orig_b_task,
+		run: orig_b_run,
+		attempt: 1,
+	};
+	let mut exec = state.queues["q"].executions["0"].clone();
+	exec.push_event(
+		"page_image_mismatch",
+		Some("d".into()),
+		None,
+		None,
+		None,
+		Some(task(0, 1).to_string()),
+		Some("d cannot read page images".into()),
+	);
+	events.push(accept(
+		&mut state,
+		Change::ItemProgressRecorded(Box::new(topology::journal::ItemProgressSnapshot {
+			queue: "q".into(),
+			item: "0".into(),
+			progress: exec.progress_snapshot(),
+		})),
+	));
+	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
+		events.push(accept(
+			&mut state,
+			Change::ItemParticipantUpdated {
+				queue: "q".into(),
+				item: "0".into(),
+				attempt: 1,
+				participant: participant.into(),
+				status: ItemParticipantStatus::Waiting,
+				wait_reason,
+			},
+		));
+	}
+	admitted(
+		&mut state,
+		&mut events,
+		Change::JudgmentHold {
+			queue: "q".into(),
+			item: "0".into(),
+			task: task(0, 1),
+			held: true,
+		},
+	);
+	// Repaired revision adds a PageImage requirement for finished seat "b".
+	// Even though "b" had no prior image requirement, prepare_image_recovery must
+	// preserve "b"'s original binding before release_seats_for_migration clears it.
+	let mut applied = state.topology.as_deref().unwrap().clone();
+	applied.document.load_balancing[0]
+		.evidence_requirements
+		.push(EvidenceRequirement::PageImage {
+			source: EvidenceSource::Bound(drive_ref),
+			page: 1,
+			participant: "b".into(),
+		});
+	events.push(accept(
+		&mut state,
+		Change::TopologyApplied(Box::new(applied)),
+	));
+	admitted(&mut state, &mut events, migrate(1, task(0, 2)));
+	let exec = &state.queues["q"].executions["0"];
+	assert_eq!(exec.evidence_requirements().len(), 2);
+	assert!(
+		exec.preserved_readers
+			.get("b")
+			.is_some_and(|origins| origins.contains_source(&orig_b)),
+		"newly required PageImage seat 'b' must preserve its attempt-1 provenance: {:?}",
+		exec.preserved_readers
+	);
+	replays(&events, &state);
+}
+
+#[test]
 fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
 	use aidash_domain::media::{MediaSourceRef, PageImageOrigin, PageImageSelection};
 	use topology::{

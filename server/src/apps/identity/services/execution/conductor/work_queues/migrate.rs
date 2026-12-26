@@ -288,8 +288,18 @@ pub(in super::super) async fn prefetch_recovery_files(
 						) => return Ok(Vec::new()),
 						Err(err) => return Err(err),
 					}
-					if old.runtime.work.check_replacement(&doc).is_err() {
-						return Ok(Vec::new());
+					if let Err(err) = super::super::migration::preflight_replacement(
+						access, run, old, &doc, input, key,
+					)
+					.await
+					{
+						match err {
+							Error::Conflict(_)
+							| Error::ToolRefused(_)
+							| Error::NotFound(_)
+							| Error::Invalid(_) => return Ok(Vec::new()),
+							other => return Err(other),
+						}
 					}
 				}
 				let ledger = requests::read(&mut **access.tx, run.thread_id).await?;

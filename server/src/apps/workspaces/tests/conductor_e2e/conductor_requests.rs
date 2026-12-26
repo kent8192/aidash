@@ -8403,6 +8403,355 @@ async fn image_recovery_rejects_ineligible_resume_and_resolution_before_storage_
 
 #[rstest::rstest]
 #[tokio::test]
+async fn image_recovery_prefetches_with_explicit_non_queue_work_migration_and_rejects_bad_plan_without_storage_request(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut team =
+		three_seat_recovery_topology(vec![json!({"kind":"file","path":"notes/summary.txt"})]);
+	team["participants"].as_array_mut().unwrap().push(json!({
+		"id": "old_analyst",
+		"agent": "research@1.0.0",
+		"why": "Analyze auxiliary summary alongside the Work Queue."
+	}));
+	team["entry_points"] = json!(["feeder", "old_analyst"]);
+	team["exit_points"] = json!(["collector", "old_analyst"]);
+	team["why_entry_exit"] =
+		json!("Feeder runs the queue while old_analyst performs auxiliary analysis.");
+
+	let mut script = Script::team(&[
+		"feeder",
+		"reader_a",
+		"reader_b",
+		"reviewer",
+		"collector",
+		"old_analyst",
+		"new_analyst",
+	]);
+	script.queue_members = ["reader_a", "reader_b", "reviewer"]
+		.map(String::from)
+		.into();
+	script.conductor = opening(&team);
+	script.brain = Some(holding());
+	script.member(
+		"feeder",
+		[
+			call(
+				"queue_enqueue",
+				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
+					{"item_id":"book","instruction":"Inspect page 1 and save notes/summary.txt."}
+				]}),
+			),
+			say("Queued book."),
+		],
+	);
+	script.member(
+		"old_analyst",
+		[call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"Hold old_analyst with unfinished work."}),
+		)],
+	);
+	script.member("new_analyst", [say("New analyst finished migrated work.")]);
+	script.seat(
+		"reader_a",
+		"book",
+		[
+			call(
+				"pass",
+				json!({"content":"Reader A inspected page 1 and wrote summary.txt."}),
+			),
+			say("Reader A attempt 1 done."),
+			say("Reader A successor regenerated summary.txt."),
+		],
+	);
+	script.seat(
+		"reader_b",
+		"book",
+		[
+			call("pass", json!({"content":"Reader B inspected page 1."})),
+			say("Reader B attempt 1 done."),
+		],
+	);
+	script.seat(
+		"reviewer",
+		"book",
+		[
+			call(
+				"topology_request",
+				json!({"reason":"Reviewer needs an image-capable model for page 1."}),
+			),
+			call(
+				"pass",
+				json!({"content":"Reviewer verified page 1 and passed to collector."}),
+			),
+			say("Reviewer attempt 2 done."),
+		],
+	);
+	script.member("collector", [say("Collector done.")]);
+
+	let (s, _shared) = open(&fixture, script).await;
+	super::topology::register_image_reader(&s).await;
+
+	drive(
+		&s,
+		"old_analyst parks with unfinished work and both readers start",
+		|| async {
+			pending_human_request_matching(&s, "Hold old_analyst with unfinished work.")
+				.await
+				.is_some() && member_runs(&s, "old_analyst")
+				.await
+				.first()
+				.is_some_and(|r| r.phase() == RunPhase::Waiting && r.lease_owner.is_none())
+				&& item_seat_runs(&s, "book", "reader_a").await.len() == 1
+				&& item_seat_runs(&s, "book", "reader_b").await.len() == 1
+		},
+	)
+	.await;
+	let reader_a_run = item_seat_runs(&s, "book", "reader_a").await.pop().unwrap();
+	let reader_b_run = item_seat_runs(&s, "book", "reader_b").await.pop().unwrap();
+	show_reference_pages(&s, reader_a_run.id, &[1], "v1").await;
+	show_reference_pages(&s, reader_b_run.id, &[1], "v1").await;
+
+	drive(
+		&s,
+		"reviewer opens explicit TopologyRequest and parks",
+		|| async {
+			stored(&s).await.is_some_and(|st| st.open_requests == 1)
+				&& item_seat_runs(&s, "book", "reviewer")
+					.await
+					.first()
+					.is_some_and(parked_on_request)
+		},
+	)
+	.await;
+	let req_id = open_ids(&ledger(&s).await).remove(0);
+	let reviewer_run = item_seat_runs(&s, "book", "reviewer").await.pop().unwrap();
+	pause_run_on_media_route(&s, reviewer_run.id).await;
+	drive(&s, "both readers finish attempt 1", || async {
+		run(&s, reader_a_run.id).await.phase().is_terminal()
+			&& run(&s, reader_b_run.id).await.phase().is_terminal()
+	})
+	.await;
+	until_holding(&s).await;
+	for _ in 0..3 {
+		testing::work_queue_evaluation_pass(&s.runtime, Utc::now())
+			.await
+			.unwrap();
+	}
+	assert_eq!(
+		item_record(&s.card().await, PAGES_QUEUE, "book")["wait_reason"],
+		"Judgment Hold"
+	);
+
+	// Discover the live non-queue Work piece owned by old_analyst.
+	let (auth, root) = authority(&s).await;
+	let checked = auth
+		.team_call(
+			&s.runtime,
+			&root,
+			"topology_check",
+			json!({"document": team.to_string()}),
+			"inspect-analyst-work-pieces",
+		)
+		.await
+		.unwrap();
+	let analyst_piece_id = checked["work_pieces"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|p| p["holder"] == "old_analyst")
+		.expect("old_analyst must hold an unfinished non-queue Work piece")["id"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+
+	// Target revision removes old_analyst, adds new_analyst, and repairs reviewer.
+	// Unmigrated Work fails check_replacement on this doc, while the projected
+	// Work after explicit migration passes.
+	register_page_model_version(&s, "2.0.0").await;
+	let mut next_doc = team.clone();
+	next_doc["participants"][3]["model"] = json!("page-model@2.0.0");
+	next_doc["participants"][3]["why"] =
+		json!("Reviewer upgraded to image-capable page-model@2.0.0.");
+	let participants = next_doc["participants"].as_array_mut().unwrap();
+	participants.retain(|p| p["id"] != "old_analyst");
+	participants.push(json!({
+		"id": "new_analyst",
+		"agent": "research@1.0.0",
+		"why": "Take over unfinished auxiliary analysis from old_analyst."
+	}));
+	next_doc["entry_points"] = json!(["feeder", "new_analyst"]);
+	next_doc["exit_points"] = json!(["collector", "new_analyst"]);
+	next_doc["why_entry_exit"] =
+		json!("Migrate auxiliary analysis to new_analyst while upgrading reviewer.");
+
+	// 1. Negative control: an invalid explicit migration plan (nonexistent
+	// destination holder) combined with a valid migrate_item disposition MUST be
+	// refused before touching storage (checkpoint remains not_requested).
+	let (pending_layer_id, pending_checkpoint_id) =
+		insert_pending_stowed_checkpoint(&s, reader_a_run.task_id).await;
+	let bad_plan_err = auth
+		.team_call(
+			&s.runtime,
+			&root,
+			"topology_apply",
+			json!({
+				"revision": 1,
+				"document": next_doc.to_string(),
+				"resolves": [req_id.as_str()],
+				"dispositions": { req_id.as_str(): "migrate_item" },
+				"migration": {
+					"id": "bad-analyst-move",
+					"reason": "Move analyst work to missing seat.",
+					"evidence": "Testing invalid plan preflight rejection.",
+					"mappings": [{
+						"sources": [analyst_piece_id.as_str()],
+						"destinations": [{"holder": "missing_analyst", "instruction": "Continue."}]
+					}]
+				}
+			}),
+			"bad-explicit-work-migration",
+		)
+		.await
+		.expect_err("invalid explicit migration plan must be refused");
+	assert!(
+		bad_plan_err.to_string().contains("missing_analyst")
+			|| refusal_words(&bad_plan_err).contains("missing_analyst"),
+		"unexpected bad-plan refusal: {bad_plan_err}"
+	);
+	assert_eq!(
+		checkpoint_materialization_status(&s, pending_checkpoint_id).await,
+		("not_requested".to_owned(), None),
+		"invalid explicit migration plan must not trigger FileTarget::Request::ask"
+	);
+	assert_eq!(s.card().await["topology"]["revision"], 1);
+	assert_eq!(
+		item_record(&s.card().await, PAGES_QUEUE, "book")["attempts"],
+		1
+	);
+
+	// 2. Positive combined case: replace pending layer with real saved
+	// notes/summary.txt on reader_a and apply the valid explicit non-queue Work
+	// migration + held-item migrate_item disposition together. Prefetch must
+	// project Work::migrate before checking replacement so saved files are
+	// fetched, both transitions commit, and book completes real judgment.
+	let output_dir = item_record(&s.card().await, PAGES_QUEUE, "book")["output_dir"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	let required_rel = format!(
+		"{}notes/summary.txt",
+		output_dir.trim_start_matches("/work/")
+	);
+	let summary_body = "verified summary alongside explicit work migration\n";
+	delete_task_layer(&s, pending_layer_id).await;
+	seed_saved_layer(
+		&s,
+		reader_a_run.task_id,
+		BTreeMap::from([(required_rel.clone(), summary_body.as_bytes().to_vec())]),
+	)
+	.await;
+	seed_saved_layer(&s, reader_b_run.task_id, BTreeMap::new()).await;
+	expire_catalog_page_model_route(&s, "1.0.0").await;
+
+	let applied = auth
+		.team_call(
+			&s.runtime,
+			&root,
+			"topology_apply",
+			json!({
+				"revision": 1,
+				"document": next_doc.to_string(),
+				"resolves": [req_id.as_str()],
+				"dispositions": { req_id.as_str(): "migrate_item" },
+				"migration": {
+					"id": "move-analyst-and-recover-book",
+					"reason": "Move auxiliary analysis to new_analyst and recover held book.",
+					"evidence": "Combined explicit non-queue Work migration with held-item recovery.",
+					"mappings": [{
+						"sources": [analyst_piece_id.as_str()],
+						"destinations": [{"holder": "new_analyst", "instruction": "Continue auxiliary analysis."}]
+					}]
+				}
+			}),
+			"valid-combined-work-and-item-migration",
+		)
+		.await
+		.expect("valid explicit non-queue Work migration + migrate_item must prefetch and commit");
+	assert_eq!(applied["revision"], 2, "{applied}");
+	assert_eq!(
+		applied["migration_id"], "move-analyst-and-recover-book",
+		"{applied}"
+	);
+	assert_eq!(applied["migrated_items"][0]["item"], "book", "{applied}");
+	assert_eq!(applied["migrated_items"][0]["to_attempt"], 2, "{applied}");
+	assert!(open_ids(&ledger(&s).await).is_empty());
+
+	let card = s.card().await;
+	assert_eq!(card["topology"]["revision"], 2, "{card}");
+	assert!(
+		card["migrations"].as_array().is_some_and(|ms| ms
+			.iter()
+			.any(|m| m["id"] == "move-analyst-and-recover-book")),
+		"expected recorded Work migration in Card: {card}"
+	);
+	assert!(
+		!member_runs(&s, "new_analyst").await.is_empty(),
+		"new_analyst must be bound after explicit Work migration"
+	);
+
+	drive(
+		&s,
+		"successor reviewer and verified producer reader_a spawn",
+		|| async {
+			item_seat_runs(&s, "book", "reviewer")
+				.await
+				.iter()
+				.any(|r| r.id != reviewer_run.id)
+				&& item_seat_runs(&s, "book", "reader_a")
+					.await
+					.iter()
+					.any(|r| r.id != reader_a_run.id)
+		},
+	)
+	.await;
+	assert_eq!(item_seat_runs(&s, "book", "reader_b").await.len(), 1);
+	assert_eq!(seat_task_count(&s, "book", "reader_b").await, 1);
+
+	let succ_reader_a = item_seat_runs(&s, "book", "reader_a")
+		.await
+		.into_iter()
+		.find(|r| r.id != reader_a_run.id)
+		.unwrap();
+	let succ_reviewer = item_seat_runs(&s, "book", "reviewer")
+		.await
+		.into_iter()
+		.find(|r| r.id != reviewer_run.id)
+		.unwrap();
+	show_reference_pages(&s, succ_reviewer.id, &[1], "v1").await;
+	seed_saved_layer(
+		&s,
+		succ_reader_a.task_id,
+		BTreeMap::from([(required_rel, summary_body.as_bytes().to_vec())]),
+	)
+	.await;
+
+	drive(&s, "book reaches judgment and completes", || async {
+		let card = s.card().await;
+		item_record(&card, PAGES_QUEUE, "book")["status"] == "completed"
+	})
+	.await;
+	assert_eq!(item_seat_runs(&s, "book", "reader_b").await.len(), 1);
+	let card = s.card().await;
+	let q = queue_summary(&card, PAGES_QUEUE);
+	assert_eq!(q["circuit_broken"], false, "{q}");
+	assert_eq!(q["failed"], 0, "{q}");
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn image_hold_recovery_phase_one_flag_refuses_held_migration_until_enabled(
 	#[future(awt)]
 	#[from(common::native_application)]
