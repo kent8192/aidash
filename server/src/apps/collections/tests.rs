@@ -2949,7 +2949,7 @@ async fn multi_key_sort_paginates_in_postgresql_with_stable_nulls_last_semantics
 	let filter = FilterExpr::Condition(FieldCondition {
 		field: FieldPath::parse("group").unwrap(),
 		value_type: Some(FieldValueType::Text),
-		op: LookupOp::Eq,
+		op: LookupOp::Exact,
 		value: Some(json!("target")),
 		values: None,
 		range: None,
