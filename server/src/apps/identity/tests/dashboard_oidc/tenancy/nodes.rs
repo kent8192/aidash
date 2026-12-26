@@ -560,6 +560,113 @@ async fn tenant_office_preinstalls_are_subject_to_catalog_withdrawal(
 
 #[path = "nodes/purge.rs"]
 mod purge;
+
+#[rstest::rstest]
+#[tokio::test]
+async fn retained_drive_bytes_follow_the_drive_through_node_deletion_and_move(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::new(runtime, open_rules()).await;
+	let alice = d.person("alice").await;
+	let (tenant, context) = d.node_tenant(&alice, "Team").await;
+	let nodes = d.nodes_of(&alice, &context, &tenant).await;
+	let destination = nodes[0]["name"].as_str().unwrap();
+	let (status, created) = d.create_node(&alice, &context, &tenant, "Source").await;
+	assert_eq!(status, 201, "{created}");
+	let source = created["name"].as_str().unwrap();
+	let path = format!("/api/tenants/{tenant}/nodes");
+	let management = format!("{path}?include_deleted=true");
+	let drive = format!("/api/nodes/{source}/drive");
+	let token = common::subject_credential(&d.federation.store, &tenant, "owner").await;
+
+	let assert_managed = async |source_bytes: u64, destination_bytes: u64| {
+		let (status, rows) = d
+			.as_deployment_administrator("GET", &management, Value::Null)
+			.await;
+		assert_eq!(status, 200, "{rows}");
+		let rows = rows.as_array().unwrap();
+		for (name, expected) in [(source, source_bytes), (destination, destination_bytes)] {
+			let row = rows.iter().find(|r| r["name"] == name).unwrap();
+			assert_eq!(row["retained_storage_bytes"], expected, "{row}");
+		}
+	};
+	// A previous version, its replacement and a separate copy of the old
+	// content are three logical files even though only two blobs are stored.
+	for (file, base, content) in [
+		("report.txt", json!("new"), b"old".as_slice()),
+		("report.txt", json!(1), b"latest".as_slice()),
+		("copy.txt", json!("new"), b"old".as_slice()),
+	] {
+		let id = common::tus_upload(&d.app, &token, file, "text/plain", content).await;
+		let (status, receipt) = common::request(
+			&d.app,
+			&token,
+			"POST",
+			&format!("{drive}/uploads"),
+			json!({"upload_id":id, "path":file, "base_version":base, "index":false}),
+		)
+		.await;
+		assert_eq!(status, 200, "{receipt}");
+		assert_eq!(receipt["status"], "published", "{receipt}");
+	}
+	assert_managed(12, 0).await;
+	let (status, trash) = common::request(
+		&d.app,
+		&token,
+		"POST",
+		&drive,
+		json!({"action":"trash", "path":"copy.txt", "base_version":3}),
+	)
+	.await;
+	assert_eq!(status, 200, "{trash}");
+	assert_eq!(trash["status"], "published", "{trash}");
+	let (status, deleted) = d
+		.as_person(
+			&alice,
+			"POST",
+			&format!("{path}/{source}/deletion"),
+			Some(&context),
+			json!({"confirmation":source}),
+		)
+		.await;
+	assert_eq!(status, 200, "{deleted}");
+	assert_eq!(deleted["storage_retained_until_purge"], true);
+	assert_eq!(deleted["retained_storage_bytes"], 12);
+	assert_managed(12, 0).await;
+
+	let bob = d.person("bob").await;
+	let (other, _) = d.node_tenant(&bob, "Other").await;
+	let other_path = format!("/api/tenants/{other}/nodes?include_deleted=true");
+	let (status, other_nodes) = d
+		.as_deployment_administrator("GET", &other_path, Value::Null)
+		.await;
+	assert_eq!(status, 200, "{other_nodes}");
+	assert_eq!(other_nodes[0]["retained_storage_bytes"], 0);
+
+	let (status, moved) = common::request(
+		&d.app,
+		&token,
+		"POST",
+		&drive,
+		json!({"action":"move", "destination":destination, "confirm":true}),
+	)
+	.await;
+	assert_eq!(status, 200, "{moved}");
+	assert_managed(0, 12).await;
+	let (status, restored) = d
+		.as_person(
+			&alice,
+			"POST",
+			&format!("{path}/{source}/restore"),
+			Some(&context),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 200, "{restored}");
+	assert_eq!(restored["retained_storage_bytes"], 0);
+	d.finish().await;
+}
+
 /// The HTTP lifecycle owns default safety, capacity release, and immutable
 /// deletion history. Missing lifecycle routes or counting retained rows breaks
 /// this contract; a pure repository test would miss authorization and routing.

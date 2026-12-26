@@ -490,14 +490,15 @@ pub async fn retained_storage_bytes_in(
 	};
 	let provisional = objects::provisional(tx, &owners).await?;
 	let mut total = 0u64;
-	for (table, field, function) in [
-		("core_objects", "size", false),
-		("channel_attachments", "size_bytes", false),
+	for (table, field) in [
+		("core_objects", "size"),
+		("channel_attachments", "size_bytes"),
+		// Each retained Drive file version has one entry, including history
+		// and trash. References add no bytes. The purge predicate follows the
+		// Drive's current owner even after a move during the grace period.
+		("drive_entries", "size"),
 	] {
-		let mut size = selectors::col(table, field);
-		if function {
-			size = SimpleExpr::FunctionCall("octet_length".into_iden(), vec![size]);
-		}
+		let size = selectors::col(table, field);
 		let sum = SimpleExpr::FunctionCall("sum".into_iden(), vec![size]);
 		let sum =
 			SimpleExpr::FunctionCall("coalesce".into_iden(), vec![sum, Expr::value(0i64).into()])
@@ -517,6 +518,7 @@ pub async fn retained_storage_bytes_in(
 					&provisional.iter().copied().collect::<Vec<_>>(),
 				)));
 		}
+		// orm-query-exception: Sum sizes under the purge ownership subqueries.
 		let (sql, values) = Query::select()
 			.expr_as(sum, Alias::new("bytes"))
 			.from(Alias::new(table))
