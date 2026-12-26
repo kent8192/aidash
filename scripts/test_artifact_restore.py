@@ -261,7 +261,7 @@ else:
             self.assertNotEqual(p_sym.returncode, 0)
 
     def test_fallback_rebuild_verifies_git_head_and_refuses_mismatched_checkout(self):
-        for attempt in ("1", "2"):
+        for attempt, event in (("1", "pull_request"), ("2", "push")):
             with self.subTest(attempt=attempt), tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 repo_dir = tmp_path / "repo"
@@ -274,10 +274,10 @@ else:
                 (target_dir / "release").mkdir(parents=True)
                 cargo = fake_bin / "cargo"
                 cargo.write_text(f"""#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 from pathlib import Path
-Path("{cargo_log}").write_text("invoked\\n")
 if sys.argv[1] == "build":
+    Path("{cargo_log}").write_text(os.environ.get("CARGO_PROFILE_RELEASE_LTO", "default"))
     (Path("{target_dir}/release/aidash")).write_text("#!/bin/sh\\necho rebuilt-aidash\\n")
     (Path("{target_dir}/release/manage")).write_text("#!/bin/sh\\necho rebuilt-manage\\n")
 elif sys.argv[1] == "metadata":
@@ -293,7 +293,10 @@ else:
                     "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
                     "GITHUB_ACTIONS": "false",
                     "GITHUB_RUN_ATTEMPT": attempt,
+                    "GITHUB_EVENT_NAME": event,
                 }
+
+                env.pop("CARGO_PROFILE_RELEASE_LTO", None)
 
                 # Checkout is at sha_2, requesting sha_1 -> must refuse before running cargo!
                 wrong_head = subprocess.run(
@@ -316,7 +319,7 @@ else:
                     text=True,
                 )
                 self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
-                self.assertTrue(cargo_log.exists())
+                self.assertEqual(cargo_log.read_text(), "false" if event == "pull_request" else "default")
                 self.assertEqual((artifact / "BUILD_SHA").read_text().strip(), sha_2)
                 self.assertTrue(os.access(artifact / "aidash", os.X_OK))
                 self.assertTrue(os.access(artifact / "manage", os.X_OK))

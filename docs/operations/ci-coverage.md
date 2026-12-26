@@ -15,6 +15,15 @@ The Rust coverage upload job installs Codecov CLI 11.3.1 from PyPI through the p
 `codecov/codecov-action`'s official `use_pypi` input. OIDC authentication,
 the explicit LCOV input and `fail_ci_if_error: true` remain required.
 
+## Shared acceptance binaries
+
+PRs build `aidash` and `manage` with `--release` and Cargo's local ThinLTO
+(`lto = false`). This avoids running cross-crate optimization separately for
+both executables. The browser, collaboration, federation and Bruno jobs use
+the same verified pair. An expired artifact takes the same build path.
+Release CI on develop retains the shipping profile, including cross-crate
+ThinLTO. It remains the check for regressions specific to that optimization.
+
 ## E2E-only coverage floor
 
 Codecov reports all partitions together. The **Rust coverage upload** job also
