@@ -61,6 +61,7 @@ jobs:
       run_licensing: ${{ steps.scope.outputs.run_licensing || 'false' }}
       run_enterprise: ${{ steps.scope.outputs.run_enterprise || 'false' }}
       run_enterprise_web: ${{ steps.scope.outputs.run_enterprise_web || 'false' }}
+      run_standalone_pages: ${{ steps.scope.outputs.run_standalone_pages || 'false' }}
       run_marketplace_web: ${{ steps.scope.outputs.run_marketplace_web || 'false' }}
       run_authentication_web: ${{ steps.scope.outputs.run_authentication_web || 'false' }}
       run_standalone_services: ${{ steps.scope.outputs.run_standalone_services || 'false' }}
@@ -803,9 +804,55 @@ jobs:
           name: enterprise-web-browser-evidence
           path: enterprise/web/test-results/
           if-no-files-found: ignore
+  standalone-pages:
+    name: Build shared standalone Pages assets
+    needs: scope
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_standalone_pages == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/setup-ci-swap.sh
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+        with:
+          shared-key: standalone-pages-wasm
+          workspaces: "enterprise -> target"
+      - name: Verify swap and disk reserve after cache restore
+        run: scripts/setup-ci-swap.sh --verify
+      - name: Install native framework build prerequisites
+        run: scripts/install-ci-protoc.sh
+      - name: Install Rust Pages build tools
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo install wasm-pack --version 0.15.0 --locked
+      # Both products share the enterprise target directory and wasm-pack install.
+      - name: Build Marketplace Pages
+        working-directory: enterprise/marketplace
+        run: bash scripts/wasm-build-release.sh
+      - name: Build Authentication Pages
+        working-directory: enterprise/auth
+        run: bash scripts/wasm-build-release.sh
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: marketplace-pages-build
+          path: enterprise/marketplace/dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: authentication-pages-build
+          path: enterprise/auth/dist/
+          if-no-files-found: error
   marketplace-web:
     name: Standalone marketplace Pages contracts
-    needs: scope
+    needs: [scope, standalone-pages]
     if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_marketplace_web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 75
@@ -831,12 +878,11 @@ jobs:
         run: ../../scripts/setup-ci-swap.sh --verify
       - name: Install native framework build prerequisites
         run: ../../scripts/install-ci-protoc.sh
-      - name: Install Rust Pages build tools
-        run: |
-          rustup target add wasm32-unknown-unknown
-          cargo install wasm-pack --version 0.15.0 --locked
-      - name: Build this product's WASM and static assets without Node.js
-        run: bash scripts/wasm-build-release.sh
+      - run: rustup target add wasm32-unknown-unknown
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: marketplace-pages-build
+          path: enterprise/marketplace/dist/
       - name: Lint native and WASM targets including browser fixtures
         run: |
           cargo clippy --locked -p aidash-marketplace-server --features browser-e2e --all-targets -- -D warnings
@@ -851,14 +897,9 @@ jobs:
           name: marketplace-pages-browser-evidence
           path: notes/standalone-webdriver.log
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: marketplace-pages-build
-          path: enterprise/marketplace/dist/
-          if-no-files-found: error
   authentication-web:
     name: Standalone auth Pages contracts
-    needs: [scope, marketplace-web]
+    needs: [scope, standalone-pages]
     if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_authentication_web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 75
@@ -884,12 +925,12 @@ jobs:
         run: ../../scripts/setup-ci-swap.sh --verify
       - name: Install native framework build prerequisites
         run: ../../scripts/install-ci-protoc.sh
-      - name: Install Rust Pages build tools
-        run: |
-          rustup target add wasm32-unknown-unknown
-          cargo install wasm-pack --version 0.15.0 --locked
-      - name: Build this product's WASM and static assets without Node.js
-        run: bash scripts/wasm-build-release.sh
+      - run: rustup target add wasm32-unknown-unknown
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: authentication-pages-build
+          path: enterprise/auth/dist/
+      # Auth exercises the Marketplace BFF login against both bundles.
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           name: marketplace-pages-build
@@ -908,14 +949,9 @@ jobs:
           name: auth-pages-browser-evidence
           path: notes/standalone-webdriver.log
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: authentication-pages-build
-          path: enterprise/auth/dist/
-          if-no-files-found: error
   standalone-services:
     name: Standalone native service acceptance
-    needs: [scope, authentication-web, marketplace-web]
+    needs: [scope, standalone-pages]
     if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_standalone_services == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -1249,6 +1285,7 @@ jobs:
         licensing,
         enterprise,
         enterprise-web,
+        standalone-pages,
         marketplace-web,
         authentication-web,
         standalone-services,

@@ -480,6 +480,20 @@ class CIScopeTests(unittest.TestCase):
         self.assertEqual(gcp["mode"], "scoped")
         self.assertEqual(set(json.loads(gcp["required_jobs"])), {"lint", "licensing", "rust-lint", "gcp-infrastructure"})
 
+        for path in ("enterprise/auth/src/lib.rs", "enterprise/marketplace/src/lib.rs", "enterprise/Cargo.lock"):
+            with self.subTest(path=path):
+                scope = ci_scope.compute_scope(
+                    event_name="pull_request",
+                    ref="refs/pull/106/merge",
+                    base_ref="develop/0.1.0",
+                    head_ref="fix/standalone",
+                    changed_files=[path],
+                )
+                required = json.loads(scope["required_jobs"])
+                for job in ("standalone-pages", "authentication-web", "marketplace-web", "standalone-services"):
+                    self.assertIn(job, required)
+                    self.assertEqual(scope["run_" + job.replace("-", "_")], "true")
+
     def test_browser_time_zone_fixture_runs_domain_foundation_tests(self):
         root = Path(__file__).resolve().parents[1]
         consumer = root / "crates/aidash-domain/src/setting_requests/tests.rs"

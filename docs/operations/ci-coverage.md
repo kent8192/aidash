@@ -235,15 +235,19 @@ jobs; keep the deadline and required acceptance assertions.
 
 ## Standalone products
 
-`Standalone Authentication web contracts` and `Standalone Marketplace web
-contracts` build the independent `enterprise/{auth,marketplace}/frontend` Pages
-projects, lint native/WASM targets, and run their Playwright contracts. The
-Authentication job publishes its built static assets for `Standalone native
-service acceptance`. That job builds only the two service packages, verifies
-their production dependency graphs, and runs `scripts/test-standalone-services.py`
-with a disposable PostgreSQL database and production bootstrap/seal scripts.
-It starts no Cloud server, worker, NATS or Cloud migrations. The `CI Success`
-aggregate requires this service acceptance job for full CI.
+The `standalone-pages` job installs wasm-pack once and builds both release
+bundles in the enterprise Cargo workspace. Three required checks run in parallel
+after the uploads finish.
+
+- Marketplace lints native and WASM targets and tests its Pages in Chromium.
+- Authentication runs the same checks for Auth and downloads both bundles
+  because its browser fixture signs in through the Marketplace BFF.
+- Native service acceptance builds the two service binaries and runs
+  `scripts/test-standalone-services.py` with both bundles and disposable PostgreSQL.
+  It starts no Cloud server, worker, NATS or Cloud migrations.
+
+`CI Success` requires the producer and all three consumers on full CI and
+when a scoped change selects the standalone products.
 
 `Standalone container acceptance` uses a separate runner to build all four
 images and run `scripts/test-standalone-compose.py` against the actual Compose

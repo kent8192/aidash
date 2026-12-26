@@ -50,6 +50,7 @@ ALL_FULL_JOBS = (
     "licensing",
     "enterprise",
     "enterprise-web",
+    "standalone-pages",
     "marketplace-web",
     "authentication-web",
     "standalone-services",
@@ -383,6 +384,8 @@ def compute_scope(
         # Unknown path: fail closed to full CI so nothing slips past.
         return full_result()
 
+    if jobs & {"marketplace-web", "authentication-web", "standalone-services"}:
+        jobs.add("standalone-pages")
     if jobs & RELEASE_BIN_CONSUMERS:
         jobs.add("build-server-release")
 
@@ -422,6 +425,7 @@ def _pack(mode: str, required_jobs: list[str], partitions: list[str], *, with_co
         "run_licensing": "true" if "licensing" in job_set else "false",
         "run_enterprise": "true" if "enterprise" in job_set else "false",
         "run_enterprise_web": "true" if "enterprise-web" in job_set else "false",
+        "run_standalone_pages": "true" if "standalone-pages" in job_set else "false",
         "run_marketplace_web": "true" if "marketplace-web" in job_set else "false",
         "run_authentication_web": "true" if "authentication-web" in job_set else "false",
         "run_standalone_services": "true" if "standalone-services" in job_set else "false",
