@@ -810,6 +810,10 @@ _Avoid_: resume count, retry round, cycle (unqualified)
 A model definition's declared prompt-caching behavior: none, automatic or explicit. A Run sends cache breakpoints whenever its effective model declares explicit, unless the Agent definition turns them off (ADR 0115).
 _Avoid_: cache profile, caching support
 
+**Cache TTL**:
+The idle lifetime of an explicit prompt-cache entry without a hit, either five minutes or one hour. Multi-Stint seats such as a Conductor or a board Participant default to one hour on routes that offer it, while single-Stint work and standalone Model Calls default to five minutes unless the Agent definition overrides the choice.
+_Avoid_: cache lifetime, retention window
+
 **Usage Record**:
 The append-only record of one Inference Attempt's provider-reported tokens, cache reads and writes, cost and rejection class. Any value the provider did not report is unknown, never zero.
 _Avoid_: usage (unqualified), billing record
@@ -839,7 +843,7 @@ _Avoid_: stream status, delta state
 ### Capability exposure
 
 **Exposure policy**:
-The versioned rule, fixed with a Run's Binding snapshot, that decides which bound capabilities and Skill bodies a model request carries. An Agent definition that names none uses the legacy policy, which exposes every bound capability. ADR 0250 makes `deferred@1` the only policy after its prerequisites hold and #2136 and #2137 land.
+The versioned rule, fixed with a Run's Binding snapshot, that decides which bound capabilities and Skill bodies a model request carries. `deferred@1` is the only active policy. The legacy immediate-exposure policy and its Skill readers are retired.
 _Avoid_: Tool selection, prompt policy
 
 **Discoverable capability**:
@@ -1156,6 +1160,10 @@ _Avoid_: standing approval, allowlist, allow for this Run (the button, not the r
 
 ### Completion
 
+**Completion Review**:
+An optional human sign-off step on a Card after Goal judgment and any Fold verification pass, before the Task's changes Fold into the Space Base or publish to a Drive. Approval Modes, Approval Rules, Answer Deadlines, and outside harnesses never answer it automatically.
+_Avoid_: merge approval, pre-publish approval, Decision Card
+
 **Working Area** (retired, #1019):
 The former file store and Run queue. Nodes now provide Scratch Space for work in progress and Drive for versioned files.
 
@@ -1382,8 +1390,12 @@ The completion condition of one Task, supplied by its requester, its Duty's proc
 _Avoid_: Completion Condition, Duty Goal, Completion Policy, acceptance criteria
 
 **Goal judge** (ADRs 0161 and 0211):
-The separate model that assesses whether a Goal is met, not yet met or impossible when Aidash's checks pass. It uses the working transcript and Aidash's records for an ordinary Task, or the combined result and Item Evidence for an Item Task.
+The separate model that assesses whether a Goal is met, not yet met or impossible when Aidash's checks pass. It reads the working transcript and Aidash's observed records, including changed Task Layer paths, for an ordinary Task, or the combined result and Item Evidence for an Item Task.
 _Avoid_: Approval Judge, Completion Gate
+
+**Model Family**:
+The vendor or model lineage shared by models that inherit the same training blind spots, derived from a catalog identifier or declared on a Keyless endpoint definition. Goal judgment treats variants within one family as non-independent and treats a Keyless endpoint with no declared family as unverified.
+_Avoid_: model tier, provider route
 
 **Goal Scope** (ADR 0238):
 The typed boundary of what a Goal judge evaluates, either one standalone Task or one Work Queue Item with its own instruction, assigned inputs, and whether its Completion Criteria came from the queue or an item override. A shared queue criterion binds the judge to the target item's own work and never requires sibling items' deliverables.
@@ -1645,8 +1657,8 @@ The view of one Node that shows each top-level Thread a person may read as a Car
 _Avoid_: board (a Thread with three or more Participants), dashboard
 
 **Card** (from stage 1):
-One top-level Thread as the Kanban shows it, with a number that counts up within its Node (`T-123`).
-_Avoid_: ticket, approval card
+One top-level Thread as the Kanban shows it, numbered within its Node as `T-123`. It also presents the human-facing summary of the request's Goal, file changes, verification verdict, spend against its Budget, and rollback target.
+_Avoid_: ticket, approval card, decision card
 
 **Graph View** (#1271; from stage 1, its editor from stage 2; ADR 0213):
 The live view inside a Card that shows the top-level Thread's Conductor, Tasks and Task Dependencies, with each Task's active Topology revisions inside its region. People can inspect a Work Queue Item, trace work across revisions and propose changes to Tasks, dependencies, Topologies and assignments.
@@ -1773,3 +1785,7 @@ _Avoid_: commit, sync, merge (one step of a Fold), publish (that is the Drive)
 **Fold Scope** (#1448):
 The places a Fold carries: the Task's Thread or Duty folder, the Shared Directory and Agent Plugin data, minus regenerable trees such as installed dependencies and build output and paths the Thread folder's `.gitignore` excludes. Anything a Task writes elsewhere in the Scratch Space stays in its Task Layer and is not Folded.
 _Avoid_: fold paths, publish scope
+
+**Fold Verification**:
+An optional serial check on the candidate result of a Fold into a parent Task Layer or a Named Scratch Space Base, using a command, integration criteria judged across combined deliverables, or both. When a check fails, the target layer stays unchanged, the Task Layer keeps all of its produced files, and the Task receives up to two reconciliation Stints before escalating to the Conductor or a person.
+_Avoid_: merge train, post-fold wipe, Completion Gate
