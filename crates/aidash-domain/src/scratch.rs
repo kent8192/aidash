@@ -517,11 +517,6 @@ impl ScratchSpace {
 		}
 	}
 
-	/// Agents inherit the authority of the person who started their conversation.
-	pub fn agent_may_use(&self, conversation_starter: &str) -> bool {
-		self.may_use(conversation_starter)
-	}
-
 	pub fn wipe_pending(&self) -> bool {
 		self.wipe_generation > self.wipe_completed_generation
 	}

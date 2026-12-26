@@ -1304,7 +1304,7 @@ impl BindingSnapshot {
 	pub fn model_reads_page_images(&self) -> bool {
 		self.model().is_some_and(|model| {
 			model.modalities.iter().any(|modality| modality == "image")
-				&& model.has_current_media_route_for_type("image/png")
+				&& model.has_current_media_route(["image/png"])
 		})
 	}
 	/// The Run's model, as the snapshot admitted it: its Task Model when one

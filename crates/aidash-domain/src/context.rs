@@ -850,12 +850,6 @@ pub fn estimated_tokens_for_bytes(bytes: u64) -> usize {
 	usize::try_from(bytes).unwrap_or(usize::MAX)
 }
 
-/// The most bytes [`estimated_tokens`] counts as at most `tokens`. It is that
-/// estimator's inverse, so a change there (#1172) must change this with it.
-pub fn bytes_within_tokens(tokens: usize) -> usize {
-	tokens
-}
-
 /// Measure the encoded growth in bytes for the tool result quota.
 /// Fixed instructions and tools cancel out. Provider activity may also
 /// produce Responses items, so reserve the larger of the two envelopes.

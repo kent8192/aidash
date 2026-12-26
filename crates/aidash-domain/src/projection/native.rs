@@ -1423,12 +1423,7 @@ impl NativeContext {
 				})
 				.collect::<Vec<_>>();
 			match message {
-				NativeMessage::Tool { .. } if inline_tool_media && !parts.is_empty() => {
-					let mut content = vec![json!({"type":"text","text":wire["content"].take()})];
-					content.extend(parts);
-					wire["content"] = Value::Array(content);
-				}
-				NativeMessage::Tool { .. } => tool_media.extend(parts),
+				NativeMessage::Tool { .. } if !inline_tool_media => tool_media.extend(parts),
 				_ if !parts.is_empty() => {
 					let mut content = vec![json!({"type":"text","text":wire["content"].take()})];
 					content.extend(parts);

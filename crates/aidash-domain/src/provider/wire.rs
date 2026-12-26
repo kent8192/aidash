@@ -332,20 +332,7 @@ fn chat_messages_framed(
 			}
 		}
 		match message {
-			NativeMessage::Tool { .. } if inline_tool_media && !attached.is_empty() => {
-				let mut parts = match std::mem::replace(&mut wire.content, FramedContent::Null) {
-					FramedContent::Text(text) => {
-						vec![FramedPart::Json(json!({"type": "text", "text": text}))]
-					}
-					FramedContent::Null => {
-						vec![FramedPart::Json(json!({"type": "text", "text": null}))]
-					}
-					FramedContent::Parts(existing) => existing,
-				};
-				parts.extend(attached);
-				wire.content = FramedContent::Parts(parts);
-			}
-			NativeMessage::Tool { .. } => tool_media.extend(attached),
+			NativeMessage::Tool { .. } if !inline_tool_media => tool_media.extend(attached),
 			_ if !attached.is_empty() => {
 				let mut parts = match std::mem::replace(&mut wire.content, FramedContent::Null) {
 					FramedContent::Text(text) => {
