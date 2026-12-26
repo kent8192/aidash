@@ -813,7 +813,8 @@ async fn settle_attempt(
 	let produced = match (frozen, attempt.id) {
 		(Some(record), _) => record.produced_deliverables().to_vec(),
 		(None, Some(id)) => {
-			if let Some(completion) = attempt.evidence(&ending.evidence, phase).completion {
+			let completion = attempt.evidence(&ending.evidence, phase).completion;
+			if let Some(completion) = completion {
 				outputs::record_completion_in(
 					&mut *tx,
 					&attempt.tenant,
@@ -837,7 +838,7 @@ async fn settle_attempt(
 					.await?;
 				}
 			}
-			outputs::manifest_in(tx, &attempt.tenant, attempt.task, id).await?
+			outputs::manifest_in(tx, &attempt.tenant, attempt.task, id, completion).await?
 		}
 		(None, None) => Vec::new(),
 	};

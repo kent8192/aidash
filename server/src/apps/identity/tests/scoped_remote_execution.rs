@@ -13,6 +13,8 @@ mod common;
 mod connections;
 #[path = "scoped_remote_execution/knowledge_e2e.rs"]
 mod knowledge_e2e;
+#[path = "scoped_remote_execution/outside_versions.rs"]
+mod outside_versions;
 #[path = "scoped_remote_execution/parent_lease.rs"]
 mod parent_lease;
 #[path = "scoped_remote_execution/previews.rs"]

@@ -1364,8 +1364,24 @@ pub(crate) async fn hand_over_completion_in(
 		&completion.deliverable.drive_versions,
 	)
 	.await?;
+	// A received manifest carries the producing identity. Its pinned
+	// location travels on the completion. Link only the exact pair.
+	let mut bindings = Vec::new();
 	for version in &completion.deliverable.outside_versions {
-		handed.insert(Output::outside(version).id(attempt)?);
+		let output = Output::outside(version);
+		let expected = output.produced(attempt, task.id)?;
+		let id = expected.id();
+		if graph.produced().get(&id) != Some(&expected) || !handed.insert(id) {
+			continue;
+		}
+		if let Some(binding) = output.binding(&expected, attempt)
+			&& !graph.bindings_for(id).contains(&binding)
+		{
+			bindings.push(LineageEvent::of_content(KIND_BINDING, Some(id), &binding)?);
+		}
+	}
+	if !bindings.is_empty() {
+		append_events_in(&mut *tx, tenant, root, bindings).await?;
 	}
 	handed.insert(DeliverableId::of_output(attempt, ITEM_RESULT));
 	handed.retain(|id| graph.produced().contains_key(id));
@@ -1437,9 +1453,19 @@ pub(crate) async fn manifest_in(
 	tenant: &str,
 	task: Uuid,
 	attempt: AttemptId,
+	completion: Option<&Completion>,
 ) -> Result<Vec<ProducedDeliverable>> {
 	let Some(task) = local_task(&mut *tx, task).await? else {
-		return Ok(Vec::new());
+		// Only Home has the Task and its lineage graph. Freeze the same
+		// attempt-scoped IDs here before sending the completion to Home.
+		let mut produced = BTreeMap::new();
+		if let Some(completion) = completion {
+			for version in &completion.deliverable.outside_versions {
+				let output = Output::outside(version).produced(attempt, task)?;
+				produced.insert(output.id(), output);
+			}
+		}
+		return Ok(produced.into_values().collect());
 	};
 	let Some(root) = owning_root_task_id_of_thread_in(&mut *tx, tenant, task.thread_id).await?
 	else {
