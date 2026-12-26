@@ -2033,17 +2033,53 @@ async fn abandon_across_a_crash(database: DatabaseFixture, run: Record) {
 		assert_eq!(recorded, Some(run_id));
 	}
 
-	// Completion Message includes both Early and Late exactly once.
-	let body: String = sqlx::query_scalar(
-		"SELECT content FROM messages WHERE idempotency_key = 'parent:complete'",
-	)
-	.fetch_one(store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert!(body.contains("\"Early\""), "{body}");
-	assert!(body.contains("\"Late\""), "{body}");
-	assert_eq!(body.matches("\"Early\"").count(), 1, "{body}");
-	assert_eq!(body.matches("\"Late\"").count(), 1, "{body}");
+	// ADR 0258: Completion Message keeps Agent prose verbatim in `content` and
+	// records Early and Late once each in the typed `Abandoned` completion report.
+	let mut tx = store.pool.begin(&acme).await.unwrap();
+	let mut rows = crate::apps::workspaces::models::Message::objects()
+		.filter(
+			crate::apps::workspaces::models::Message::field_idempotency_key()
+				.eq(Some("parent:complete".to_owned())),
+		)
+		.all_with_executor(tx.as_mut())
+		.await
+		.unwrap();
+	tx.rollback().await.unwrap();
+	assert_eq!(rows.len(), 1);
+	let message = rows.pop().unwrap();
+	assert_eq!(message.content, "Done.");
+	let persisted = message.into_completion(parent.id).unwrap();
+	assert_eq!(persisted.text, "Done.");
+	let abandoned_notices: Vec<_> = persisted
+		.report
+		.iter()
+		.filter_map(|notice| match notice {
+			aidash_domain::agent_result::CompletionNotice::Abandoned { titles, more } => {
+				Some((titles, *more))
+			}
+			_ => None,
+		})
+		.collect();
+	assert_eq!(abandoned_notices.len(), 1, "{:?}", persisted.report);
+	let (titles, more) = abandoned_notices[0];
+	assert_eq!(more, 0);
+	assert_eq!(titles.len(), 2, "{titles:?}");
+	assert_eq!(
+		titles
+			.iter()
+			.filter(|title| title.as_str() == "Early")
+			.count(),
+		1,
+		"{titles:?}"
+	);
+	assert_eq!(
+		titles
+			.iter()
+			.filter(|title| title.as_str() == "Late")
+			.count(),
+		1,
+		"{titles:?}"
+	);
 
 	// SettlementRecord records both children with accurate early_abandonment flags.
 	let repo = SettlementRepository {

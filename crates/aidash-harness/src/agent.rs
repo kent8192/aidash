@@ -1200,6 +1200,7 @@ impl<'a> Executor<'a> {
 		answer: Answer<'_>,
 	) -> Result<()> {
 		use unassigned::ChildrenDecision as Decision;
+		discard_completion(&mut run.context);
 		if let Decision::Tell(tasks) = &decision {
 			// The notice is the model's whole next input: the answer is not
 			// published and no Model Turn is opened, as for a citation correction.
@@ -4178,7 +4179,7 @@ impl<'a> Executor<'a> {
 						}
 						Err(Error::Conflict(_)) | Err(Error::Domain(aidash_domain::Error::Conflict(_))) => {
 							run.state.tool_mut()?.finalizing = false;
-							discard_completion(&mut run.context);
+							clear_completion_draft(&mut run.context);
 						}
 						// The Card Writer ends this Run; the worker no longer holds it.
 						Err(Error::Settling) => return Ok(()),
@@ -4510,6 +4511,7 @@ impl<'a> Executor<'a> {
 								if repeated {
 									return Err(error.into());
 								}
+								discard_completion(&mut run.context);
 								record_model_turn(run, &result.text, &[])?;
 								run.context.push(ContextEvent::GoalFeedback { notice });
 								run.step += 1;
@@ -4525,6 +4527,7 @@ impl<'a> Executor<'a> {
 						}
 						let holding = revision.is_some();
 						if holding && run.recovery.held_work_notices < 2 {
+							discard_completion(&mut run.context);
 							record_model_turn(run, &result.text, &[])?;
 							run.recovery.held_work_notices += 1;
 							let tools = self.environment.binding_resolver().tools(run).await?;
@@ -4549,6 +4552,7 @@ impl<'a> Executor<'a> {
 							// item settling sends the team notice that wakes the Conductor.
 							let running = activity.tasks.iter().any(|task| matches!(task.execution.as_str(), "running" | "stopping"));
 							if !activity.wait_tasks.is_empty() || running {
+								discard_completion(&mut run.context);
 								record_model_turn(run, &result.text, &[])?;
 								if !result.text.is_empty() {
 									self.publish_model_text(outside, home.as_ref(), guard, run, token, &result.text).await?;
@@ -4566,6 +4570,7 @@ impl<'a> Executor<'a> {
 								return conductor_gate::conductor_turn_end_wait(home.as_ref(), store,run, token, entry, &tasks).await;
 							}
 							if !activity.not_started.is_empty() && !run.recovery.plan_not_started_told {
+								discard_completion(&mut run.context);
 								record_model_turn(run, &result.text, &[])?;
 								run.recovery.plan_not_started_told = true;
 								let tools = self.environment.binding_resolver().tools(run).await?;
@@ -4589,6 +4594,7 @@ impl<'a> Executor<'a> {
 							&& conductor_gate::is_conductor(run)
 							&& let Some(denial) = store.conductor_completion_gate(run).await?
 						{
+							discard_completion(&mut run.context);
 							record_model_turn(run, &result.text, &[])?;
 							run.step += 1;
 							return conductor_gate::refuse_turn_end(store, run, token, &denial).await;
@@ -4601,6 +4607,7 @@ impl<'a> Executor<'a> {
 						{
 							let keys = home.pending_playbook_omissions().await?;
 							if !keys.is_empty() {
+								discard_completion(&mut run.context);
 								record_model_turn(run, &result.text, &[])?;
 								let tools = self.environment.binding_resolver().tools(run).await?;
 								run.context.push(ContextEvent::GoalFeedback {
@@ -6305,17 +6312,29 @@ async fn answer_at_deadline(home: &dyn ExecutionHome, request: Uuid) -> Result<H
 	}
 }
 
-/// Once the Run goes on, a later failure must not settle the discarded answer.
-/// Keep the judge's feedback count across turns.
+/// Clear only the persisted completion draft when retrying the same response
+/// epoch (`finalizing` hit a retryable Home conflict). Keep `goal_judging.last`
+/// so a paid, adopted Goal verdict for this epoch is reused rather than
+/// re-dispatched (ADR 0238 §1).
+fn clear_completion_draft(context: &mut Context) {
+	context.final_completion = None;
+	context.final_settlement = None;
+}
+
+/// Once the Run moves on to a genuine new turn or wait, discard the completion
+/// draft and any terminal Goal verdict recorded for the abandoned response so a
+/// later failure cannot settle the discarded answer. Keep the judge's `NotYet`
+/// feedback count across turns.
 fn discard_completion(context: &mut Context) {
+	clear_completion_draft(context);
 	if context
-		.final_completion
-		.take()
-		.is_some_and(|answer| answer.verdict.is_some())
+		.goal_judging
+		.last
+		.as_deref()
+		.is_some_and(|record| record.judgment.verdict != aidash_domain::goal::Verdict::NotYet)
 	{
 		context.goal_judging.last = None;
 	}
-	context.final_settlement = None;
 }
 
 /// Provider activity belongs to the accepted response, even if a later gate
