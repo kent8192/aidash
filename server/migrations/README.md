@@ -5,9 +5,13 @@ For #2299 (ADR 0272), `registry/0138_retire_exposure_budgets_and_unload` (after
 `metadata_bytes`, `schema_bytes`, and `skill_bytes` fields from `deferred@1`
 Agent definitions in `registry`, `registry_requests`, `agent_drafts`,
 `generation_policies`, `generation_policy_history`, and `generation_requests`,
-removes any bindings to `aidash.capability_unload`, clears stale
-`binding_normalization` metadata on rewritten rows, and wraps
-`aidash_agent_bindings_is_valid` to reject those retired exposure budget keys.
+removes any bindings to `aidash.capability_unload`, re-pins explicit `1.0.0`
+exposure tool bindings to `1.1.0` in mutable future-registration inputs
+(`agent_drafts`, `generation_policies`, `generation_policy_history`, and
+`generation_requests`), clears stale `binding_normalization` metadata on
+rewritten rows or rows whose saved normalization still pins retired
+`aidash.capability_unload`, and wraps `aidash_agent_bindings_is_valid` to reject
+those retired exposure budget keys.
 It intentionally leaves `aidash_descriptor_is_valid` permissive for existing
 historical `aidash.capability_unload@1.0.0` tool rows so Cell moves, shared
 refreshes, and backup restores copy them without CHECK violations, while API

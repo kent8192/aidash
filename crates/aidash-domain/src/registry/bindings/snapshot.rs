@@ -29,27 +29,39 @@ impl BindingSnapshot {
 			return Ok(items);
 		}
 		let required_v1 = |id: &str| {
-			let matches = |target: &QualifiedRef| {
-				target.registry_deployment == *node && target.id == id && target.version == "1.0.0"
+			let Some(operation) = id.strip_prefix("aidash.") else {
+				return false;
 			};
-			let operation = id.strip_prefix("aidash.");
-			if agent.identity == self.agent {
-				self.bindings.iter().any(|b| {
-					matches(&b.identity)
-						&& b.origin == BindingOrigin::Required
-						&& b.alias.as_deref() == operation
-						&& b.excluded_reason.is_none()
-						&& b.definition.kind == "tool"
-						&& b.definition.config["operation"].as_str() == operation
-				})
-			} else {
-				// A delegated Agent retains metadata, without root dispatch bindings.
-				self.definitions.iter().any(|d| {
-					matches(&d.identity)
-						&& d.definition.kind == "tool"
-						&& d.definition.config["operation"].as_str() == operation
-				})
+			let mut pins = self
+				.definitions
+				.iter()
+				.filter(|d| d.identity.registry_deployment == *node && d.identity.id == id);
+			let Some(pin) = pins.next() else {
+				return false;
+			};
+			// No mixed historical/current pair, including extra metadata left
+			// outside the root's dispatch list. Search did not change in 0138.
+			if pins.next().is_some() || pin.identity.version != "1.0.0" {
+				return false;
 			}
+			let exact = if operation == "capability_search" {
+				pin.definition.kind == "tool"
+					&& pin.definition.config["operation"] == operation
+					&& pin.definition.config["provider"] == "core.exposure@1"
+			} else {
+				canonical_exposure_entry(node, operation, "1.0.0")
+					.is_some_and(|canonical| pin.definition == canonical)
+			};
+			// A delegated Agent retains metadata, without root dispatch bindings.
+			exact
+				&& (agent.identity != self.agent
+					|| self.bindings.iter().any(|b| {
+						b.identity == pin.identity
+							&& b.origin == BindingOrigin::Required
+							&& b.excluded_reason.is_none()
+							&& b.definition == pin.definition
+							&& b.digest == pin.digest
+					}))
 		};
 		if [
 			"aidash.capability_unload",
@@ -66,7 +78,7 @@ impl BindingSnapshot {
 						"aidash.capability_describe" | "aidash.capability_load"
 					) && b.target.version != "1.0.0"
 			}) {
-			Entry::pin_historical_exposure(node, &mut items, required_v1);
+			Entry::pin_historical_exposure(node, &mut items, |_| true);
 		}
 		Ok(items)
 	}

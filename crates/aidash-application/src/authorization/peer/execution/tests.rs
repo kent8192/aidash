@@ -399,23 +399,8 @@ async fn inspect_retained_preserves_retired_capability_unload_without_catalog_ap
 	let admitted = inspect(&mut Scope::new(), "aidash://home", &input())
 		.await
 		.unwrap();
-	let unload: Entry = serde_json::from_value(json!({
-		"id": "aidash.capability_unload",
-		"version": "1.0.0",
-		"kind": "tool",
-		"name": {"en": "Unload capability"},
-		"description": {"en": "Retired pre-0138 builtin"},
-		"schema": {},
-		"config": {
-			"registry_deployment": "aidash://receiver",
-			"provider": "core.exposure@1",
-			"operation": "capability_unload",
-			"default_alias": "capability_unload",
-			"tier": "builtin",
-			"narrow": {}
-		}
-	}))
-	.unwrap();
+	let unload =
+		aidash_domain::registry::bindings::canonical_retired_capability_unload("aidash://receiver");
 	let unload_digest = digest(&json!(unload));
 	let mut pinned = admitted;
 	pinned.binding_snapshot.definitions.push(
@@ -436,7 +421,7 @@ async fn inspect_retained_preserves_retired_capability_unload_without_catalog_ap
 		},
 		kind: "tool".into(),
 		digest: unload_digest,
-		metadata: unload,
+		metadata: unload.clone(),
 	});
 	// Inspection definitions are ordered by the canonical (id, version) key.
 	pinned
@@ -450,4 +435,23 @@ async fn inspect_retained_preserves_retired_capability_unload_without_catalog_ap
 		.await
 		.unwrap();
 	assert_eq!(inspection.definitions, pinned.definitions);
+
+	// Tampered metadata claiming `operation: "capability_unload"` must NOT bypass catalog checks.
+	let mut spoofed = pinned;
+	let spoof = spoofed
+		.binding_snapshot
+		.definitions
+		.iter_mut()
+		.find(|d| d.identity.id == "aidash.capability_unload")
+		.unwrap();
+	spoof
+		.definition
+		.description
+		.insert("en".into(), "Tampered".into());
+	spoof.digest = digest(&json!(spoof.definition));
+	assert!(
+		inspect_retained(&mut Scope::new(), "aidash://home", &input(), &spoofed)
+			.await
+			.is_err()
+	);
 }

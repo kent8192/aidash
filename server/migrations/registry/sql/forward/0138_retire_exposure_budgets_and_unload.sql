@@ -49,7 +49,11 @@ BEGIN
  END IF;
  config := pg_temp.aidash_retire_exposure_config_0138(entry->'config', repin_v1);
  rewritten := jsonb_set(entry, '{config}', config);
- IF rewritten IS DISTINCT FROM entry THEN
+ IF rewritten IS DISTINCT FROM entry
+  OR jsonb_path_exists(
+   rewritten,
+   'lax $.binding_normalization.bindings[*].binding.target ? (@.id == "aidash.capability_unload")'
+  ) THEN
   rewritten := rewritten - 'binding_normalization';
  END IF;
  RETURN rewritten;
@@ -64,9 +68,11 @@ ALTER TABLE public.registry ENABLE TRIGGER marketplace_registry_fence;
 UPDATE public.registry_requests SET request = pg_temp.aidash_retire_exposure_budgets_0138(request, false)
 WHERE request->>'kind' = 'agent' AND jsonb_typeof(request->'config') = 'object'
  AND request IS DISTINCT FROM pg_temp.aidash_retire_exposure_budgets_0138(request, false);
-UPDATE public.agent_drafts SET entry = pg_temp.aidash_retire_exposure_budgets_0138(entry, false)
+-- Workbench drafts are mutable future registration inputs, not immutable Run snapshots,
+-- so re-pin explicit 1.0.0 exposure tool bindings to 1.1.0 just like generation templates.
+UPDATE public.agent_drafts SET entry = pg_temp.aidash_retire_exposure_budgets_0138(entry, true)
 WHERE jsonb_typeof(entry->'config') = 'object'
- AND entry IS DISTINCT FROM pg_temp.aidash_retire_exposure_budgets_0138(entry, false);
+ AND entry IS DISTINCT FROM pg_temp.aidash_retire_exposure_budgets_0138(entry, true);
 
 -- Generation policies, their immutable revision history, and queued generation
 -- requests store complete Agent Entries (including optional binding_normalization)

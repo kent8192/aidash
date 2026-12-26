@@ -8627,22 +8627,10 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 			"cost": {}
 		}
 	});
-	let legacy_unload_tool = json!({
-		"id": "aidash.capability_unload",
-		"version": "1.0.0",
-		"kind": "tool",
-		"name": {"en": "Unload capability"},
-		"description": {"en": "Pre-0138 retired capability_unload descriptor"},
-		"schema": {},
-		"config": {
-			"registry_deployment": "aidash://fixture",
-			"provider": "core.exposure@1",
-			"operation": "capability_unload",
-			"default_alias": "capability_unload",
-			"tier": "builtin",
-			"narrow": {}
-		}
-	});
+	let legacy_unload_tool = serde_json::to_value(
+		aidash_domain::registry::bindings::canonical_retired_capability_unload("aidash://fixture"),
+	)
+	.unwrap();
 	sqlx::query(
 		"INSERT INTO public.registry (tenant, id, version, kind, metadata) VALUES ('acme', 'aidash.capability_unload', '1.0.0', 'tool', $1)",
 	)
@@ -8688,11 +8676,20 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 	.execute(&mut *tx)
 	.await
 	.unwrap();
+	let mut draft_agent = legacy_agent("draft-agent");
+	draft_agent["config"]["bindings"]
+		.as_array_mut()
+		.unwrap()
+		.push(json!({
+			"kind": "tool",
+			"target": {"registry_deployment": "aidash://fixture", "id": "aidash.capability_load", "version": "1.0.0"},
+			"narrow": {}
+		}));
 	sqlx::query(
 		"INSERT INTO public.agent_drafts (id, tenant, owner, managed_id, entry, documents) VALUES ($1, 'acme', 'alice', 'draft', $2, '[]'::jsonb)",
 	)
 	.bind(uuid::Uuid::now_v7())
-	.bind(legacy_agent("draft-agent"))
+	.bind(draft_agent)
 	.execute(&mut *tx)
 	.await
 	.unwrap();
@@ -8797,7 +8794,7 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 	.unwrap();
 	tx.commit().await.unwrap();
 
-	for row in [&reg_row, &mkt_row, &req_row, &draft_row] {
+	for row in [&reg_row, &mkt_row, &req_row] {
 		assert!(row.get("binding_normalization").is_none(), "{row}");
 		let cfg = &row["config"];
 		assert_eq!(cfg["exposure"], json!({"version": "deferred@1"}));
@@ -8805,7 +8802,12 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 		assert_eq!(bindings.len(), 1, "{cfg}");
 		assert_eq!(bindings[0]["target"]["id"], "aidash.file_read");
 	}
-	for entry_val in [gen_policy_entry, gen_history_entry, gen_req_entry] {
+	for entry_val in [
+		draft_row,
+		gen_policy_entry,
+		gen_history_entry,
+		gen_req_entry,
+	] {
 		assert!(
 			entry_val.get("binding_normalization").is_none(),
 			"entry-level rewrite must clear stale binding_normalization: {entry_val}"
@@ -8818,10 +8820,10 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 		assert_eq!(bindings[1]["target"]["id"], "aidash.capability_load");
 		assert_eq!(
 			bindings[1]["target"]["version"], "1.1.0",
-			"generation templates and queued definitions must re-pin 1.0.0 exposure tools to 1.1.0"
+			"mutable drafts, generation templates, and queued definitions must re-pin 1.0.0 exposure tools to 1.1.0"
 		);
 		let parsed: aidash_domain::registry::AgentConfig =
-			serde_json::from_value(cfg.clone()).expect("migrated generation template must decode");
+			serde_json::from_value(cfg.clone()).expect("migrated template/draft must decode");
 		assert_eq!(
 			parsed.exposure_policy(),
 			aidash_domain::exposure::ExposurePolicy::Deferred
@@ -9244,8 +9246,8 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 		"{refused_draft}"
 	);
 
-	// Clearing the remaining post-0138 draft normalization exposes the generation_requests
-	// / generation_policies / generation_policy_history guards (which already hold re-pinned 1.1.0 bindings).
+	// Clearing the post-0138 draft normalization still leaves draft-agent's re-pinned
+	// explicit 1.1.0 binding, which backward/0138 must also refuse until removed.
 	let mut reset_draft_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
 		.await
 		.unwrap();
@@ -9256,6 +9258,30 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 	.await
 	.unwrap();
 	reset_draft_tx.commit().await.unwrap();
+
+	let refused_draft_repin = executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap_err();
+	assert!(
+		refused_draft_repin
+			.to_string()
+			.contains("agent_drafts pin post-0138 exposure tools without capability_unload"),
+		"{refused_draft_repin}"
+	);
+
+	// Deleting the re-pinned draft exposes the generation_requests / generation_policies /
+	// generation_policy_history guards (which also hold re-pinned 1.1.0 bindings).
+	let mut del_draft_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	sqlx::query(
+		"DELETE FROM public.agent_drafts WHERE tenant = 'acme' AND entry->>'id' = 'draft-agent'",
+	)
+	.execute(&mut *del_draft_tx)
+	.await
+	.unwrap();
+	del_draft_tx.commit().await.unwrap();
 
 	let refused_gen_req = executor
 		.rollback_migrations(std::slice::from_ref(&migration))
@@ -9448,9 +9474,10 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 		"config": migrated_config_pre
 	});
 
-	// Case B: pre-0138 deferred Agent with no budget keys or explicit unload binding;
-	// migration 0138 leaves its pre-0138 1.0.0 binding_normalization intact while
-	// post-0138 retries normalize against 1.1.0 exposure tools.
+	// Case B: pre-0138 deferred Agent with no budget keys or explicit unload binding,
+	// whose saved binding_normalization still pinned retired `aidash.capability_unload`;
+	// migration 0138 clears the stale normalization so fresh Runs bind 1.1.0 without unload
+	// while active/waiting Run digests still align via `as_pinned` and keyed retries replay.
 	let unmodified_config = json!({
 		"model": {"id": "fixture-model", "version": "1.0.0"},
 		"instructions": "Keep existing pins across upgrade.",
@@ -9462,10 +9489,44 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 		"version": "1.0.0",
 		"kind": "agent",
 		"name": {"en": "Unmodified deferred agent"},
-		"description": {"en": "Pre-0138 keyed registration untouched by 0138"},
+		"description": {"en": "Pre-0138 keyed registration whose stale unload normalization is cleared by 0138"},
 		"schema": {},
 		"binding_normalization": unmodified_norm.clone(),
 		"config": unmodified_config
+	});
+
+	// Case C: pre-0138 Workbench draft explicitly pinning 1.0.0 exposure tools;
+	// migration 0138 re-pins it to 1.1.0 so Workbench publication succeeds under
+	// post-0138 strict registration validation.
+	let pre_0138_draft = json!({
+		"id": "published-draft-agent",
+		"version": "1.0.0",
+		"kind": "agent",
+		"name": {"en": "Migrated draft agent"},
+		"description": {"en": "Pre-0138 draft pinning 1.0.0 exposure tools"},
+		"schema": {},
+		"config": {
+			"model": {"id": "fixture-model", "version": "1.0.0"},
+			"instructions": "Publish after migration.",
+			"exposure": {"version": "deferred@1", "schema_bytes": 8192},
+			"bindings": [
+				{
+					"kind": "tool",
+					"target": {"registry_deployment": deployment, "id": "aidash.capability_describe", "version": "1.0.0"},
+					"narrow": {}
+				},
+				{
+					"kind": "tool",
+					"target": {"registry_deployment": deployment, "id": "aidash.capability_load", "version": "1.0.0"},
+					"narrow": {}
+				},
+				{
+					"kind": "tool",
+					"target": {"registry_deployment": deployment, "id": "aidash.capability_unload", "version": "1.0.0"},
+					"narrow": {}
+				}
+			]
+		}
 	});
 
 	let key_migrated = Uuid::new_v4();
@@ -9536,6 +9597,12 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 			.await
 			.unwrap();
 	}
+	sqlx::query("INSERT INTO public.agent_drafts (id,tenant,owner,managed_id,entry,documents) VALUES ($1,'acme','alice','published-draft',$2,'[]'::jsonb)")
+		.bind(Uuid::new_v4())
+		.bind(&pre_0138_draft)
+		.execute(&mut *seed_tx)
+		.await
+		.unwrap();
 	seed_tx.commit().await.unwrap();
 
 	// Apply migration 0138 on the real PostgreSQL database.
@@ -9550,8 +9617,9 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 		String::from_utf8_lossy(&post.stderr)
 	);
 
-	// Confirm 0138 stripped budgets/unload/binding_normalization from migrated-agent
-	// while leaving unmodified-agent's pre-0138 1.0.0 binding_normalization intact.
+	// Confirm 0138 cleared stale pre-0138 unload binding_normalization on BOTH
+	// migrated-agent and unmodified-agent, while preserving unmodified-agent's
+	// pre-0138 Run digest via `as_pinned` and re-pinning the Workbench draft to 1.1.0.
 	let mut check_tx = aidash_server::database::scope::begin_fixture_deployment(&owner_pool)
 		.await
 		.unwrap();
@@ -9567,12 +9635,41 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 	.fetch_one(&mut *check_tx)
 	.await
 	.unwrap();
+	let migrated_draft_stored: Value = sqlx::query_scalar(
+		"SELECT entry FROM public.agent_drafts WHERE tenant = 'acme' AND managed_id = 'published-draft'",
+	)
+	.fetch_one(&mut *check_tx)
+	.await
+	.unwrap();
 	check_tx.commit().await.unwrap();
 	assert!(migrated_stored.get("binding_normalization").is_none());
-	assert_eq!(
-		unmodified_stored.get("binding_normalization"),
-		Some(&unmodified_norm)
+	assert!(
+		unmodified_stored.get("binding_normalization").is_none(),
+		"stale pre-0138 normalization pinning capability_unload must be cleared even when config is unchanged"
 	);
+	let unmodified_saved_entry: aidash_domain::registry::Entry =
+		serde_json::from_value(unmodified_agent_pre.clone()).unwrap();
+	let unmodified_migrated_entry: aidash_domain::registry::Entry =
+		serde_json::from_value(unmodified_stored.clone()).unwrap();
+	assert_eq!(
+		aidash_domain::registry::bindings::memory_defaults::as_pinned(
+			unmodified_migrated_entry.clone(),
+			&unmodified_saved_entry,
+		),
+		unmodified_saved_entry,
+		"active/waiting pre-0138 Runs on unchanged-config deferred Agents must keep matching pinned digests"
+	);
+	let fresh_unmodified_bindings = unmodified_migrated_entry
+		.normalized_bindings(deployment)
+		.unwrap();
+	assert!(
+		fresh_unmodified_bindings
+			.iter()
+			.all(|item| item.binding.target.id != "aidash.capability_unload")
+	);
+	assert!(fresh_unmodified_bindings.iter().any(|item| {
+		item.binding.target.id == "aidash.capability_load" && item.binding.target.version == "1.1.0"
+	}));
 
 	// Boot the upgraded server against the migrated database and replay through POST /api/registry.
 	let mut settings = settings::settings_for(&db.server_url);
@@ -9726,14 +9823,14 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 		409
 	);
 
-	// Replay Case B (unmodified old deferred Agent whose stored 1.0.0 normalization
-	// differs from the upgraded binary's 1.1.0 normalization).
+	// Replay Case B (unchanged-config pre-0138 deferred Agent whose stale unload
+	// normalization was cleared by 0138).
 	let replay_b_input = json!({
 		"id": "unmodified-agent",
 		"version": "1.0.0",
 		"kind": "agent",
 		"name": {"en": "Unmodified deferred agent"},
-		"description": {"en": "Pre-0138 keyed registration untouched by 0138"},
+		"description": {"en": "Pre-0138 keyed registration whose stale unload normalization is cleared by 0138"},
 		"schema": {},
 		"config": unmodified_config
 	});
@@ -9744,8 +9841,8 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 	assert_eq!(replay_b_body["version"], "1.0.0");
 	assert_eq!(
 		replay_b_body.get("binding_normalization"),
-		Some(&unmodified_norm),
-		"replay must return the original stored definition without overwriting historical pins"
+		None,
+		"replay must return the migrated stored definition with stale unload normalization cleared"
 	);
 
 	let mut altered_b_goal = replay_b_input.clone();
@@ -9795,6 +9892,35 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 			.filter(|event| event.kind == "registry.registered")
 			.count(),
 		0
+	);
+
+	// Publishing the migrated pre-0138 Workbench draft succeeds under strict
+	// post-0138 registration validation with 1.1.0 exposure declarations.
+	let publish_draft = register(Uuid::new_v4(), &migrated_draft_stored)
+		.await
+		.unwrap();
+	assert_eq!(
+		publish_draft.status().as_u16(),
+		200,
+		"migrated pre-0138 draft carrying re-pinned 1.1.0 exposure tools must publish cleanly"
+	);
+	let published_body: Value = publish_draft.json().await.unwrap();
+	assert_eq!(published_body["id"], "published-draft-agent");
+	let published_norm = published_body["binding_normalization"]["bindings"]
+		.as_array()
+		.unwrap();
+	assert!(published_norm.iter().any(|item| {
+		item["binding"]["target"]["id"] == "aidash.capability_describe"
+			&& item["binding"]["target"]["version"] == "1.1.0"
+	}));
+	assert!(published_norm.iter().any(|item| {
+		item["binding"]["target"]["id"] == "aidash.capability_load"
+			&& item["binding"]["target"]["version"] == "1.1.0"
+	}));
+	assert!(
+		published_norm
+			.iter()
+			.all(|item| item["binding"]["target"]["id"] != "aidash.capability_unload")
 	);
 }
 

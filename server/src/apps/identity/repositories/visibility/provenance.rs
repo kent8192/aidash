@@ -468,9 +468,12 @@ impl ReadProvenanceScope for Reads<'_> {
 					if definition.identity.registry_deployment != this.node_id {
 						continue;
 					}
-					if aidash_domain::registry::bindings::is_retired_capability_unload(
-						&definition.definition,
-					) {
+					if definition.identity.id == "aidash.capability_unload"
+						&& definition.identity.version == "1.0.0"
+						&& aidash_domain::registry::bindings::is_retired_capability_unload_pinned(
+							&definition.definition,
+							&definition.digest,
+						) {
 						continue;
 					}
 					if aidash_domain::registry::bindings::sources::is_selection_decider(

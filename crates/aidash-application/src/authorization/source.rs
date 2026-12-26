@@ -45,8 +45,13 @@ pub async fn authorize<S: SourceAuthorityScope + ?Sized>(
 			.source_require(&resource, "federation.execute")
 			.await?;
 		for definition in &inspection.definitions {
-			if aidash_domain::registry::bindings::is_retired_capability_unload(&definition.metadata)
-			{
+			if definition.entry.id == "aidash.capability_unload"
+				&& definition.entry.version == "1.0.0"
+				&& definition.kind == "tool"
+				&& aidash_domain::registry::bindings::is_retired_capability_unload_pinned(
+					&definition.metadata,
+					&definition.digest,
+				) {
 				continue;
 			}
 			let id = format!(

@@ -298,23 +298,8 @@ async fn receiver_only_executor_is_excluded_from_generation_authority() {
 async fn retired_capability_unload_definition_is_skipped_by_home_source_authorization() {
 	let mut scope = Scope::new();
 	let mut inspection = inspection("model");
-	let unload: aidash_domain::registry::Entry = serde_json::from_value(json!({
-		"id": "aidash.capability_unload",
-		"version": "1.0.0",
-		"kind": "tool",
-		"name": {"en": "Unload capability"},
-		"description": {"en": "Retired pre-0138 builtin"},
-		"schema": {},
-		"config": {
-			"registry_deployment": "aidash://receiver",
-			"provider": "core.exposure@1",
-			"operation": "capability_unload",
-			"default_alias": "capability_unload",
-			"tier": "builtin",
-			"narrow": {}
-		}
-	}))
-	.unwrap();
+	let unload =
+		aidash_domain::registry::bindings::canonical_retired_capability_unload("aidash://receiver");
 	let unload_digest =
 		aidash_domain::registry::rules::digest(&serde_json::to_value(&unload).unwrap());
 	inspection.definitions.push(Definition {
@@ -324,10 +309,10 @@ async fn retired_capability_unload_definition_is_skipped_by_home_source_authoriz
 		},
 		kind: "tool".into(),
 		digest: unload_digest,
-		metadata: unload,
+		metadata: unload.clone(),
 	});
-	// Even if tool.invoke were denied on the Home, the retired unload tool
-	// is never dispatched and must not block remote continuation.
+	// Even if tool.invoke were denied on the Home, the exact canonical retired unload
+	// tool is never dispatched and must not block remote continuation.
 	scope.denied = Some("tool.invoke");
 	authorize(&mut scope, &task(), "aidash://receiver", &inspection)
 		.await
@@ -339,5 +324,25 @@ async fn retired_capability_unload_definition_is_skipped_by_home_source_authoriz
 			.any(|(_, resource, _)| resource.id.contains("aidash.capability_unload")),
 		"retired capability_unload must not be checked by Home source authorization: {:?}",
 		scope.calls
+	);
+
+	// Tampered metadata or digest must NOT bypass Home source tool.invoke authorization.
+	let mut spoof = unload;
+	spoof.description.insert("en".into(), "Tampered".into());
+	let spoof_digest =
+		aidash_domain::registry::rules::digest(&serde_json::to_value(&spoof).unwrap());
+	let mut spoofed_inspection = inspection;
+	let last = spoofed_inspection.definitions.last_mut().unwrap();
+	last.metadata = spoof;
+	last.digest = spoof_digest;
+	assert!(
+		authorize(
+			&mut scope,
+			&task(),
+			"aidash://receiver",
+			&spoofed_inspection
+		)
+		.await
+		.is_err()
 	);
 }

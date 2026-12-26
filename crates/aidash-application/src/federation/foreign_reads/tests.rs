@@ -676,23 +676,8 @@ async fn retired_capability_unload_definition_does_not_block_foreign_run_read(
 	mut scope: Scope,
 	run: RunMetadata,
 ) {
-	let unload: Entry = serde_json::from_value(json!({
-		"id": "aidash.capability_unload",
-		"version": "1.0.0",
-		"kind": "tool",
-		"name": {"en": "Unload capability"},
-		"description": {"en": "Retired pre-0138 builtin"},
-		"schema": {},
-		"config": {
-			"registry_deployment": "aidash://local",
-			"provider": "core.exposure@1",
-			"operation": "capability_unload",
-			"default_alias": "capability_unload",
-			"tier": "builtin",
-			"narrow": {}
-		}
-	}))
-	.unwrap();
+	let unload =
+		aidash_domain::registry::bindings::canonical_retired_capability_unload("aidash://local");
 	let unload_digest = digest(&json!(unload));
 	scope
 		.record
@@ -708,10 +693,28 @@ async fn retired_capability_unload_definition_does_not_block_foreign_run_read(
 			},
 			kind: "tool".into(),
 			digest: unload_digest,
-			metadata: unload,
+			metadata: unload.clone(),
 		});
-	// Even if tool.invoke is denied for foreign disclosure, retired unload is skipped.
+	// Even if tool.invoke is denied for foreign disclosure, exact canonical retired unload is skipped.
 	scope.source_denied = Some("tool.invoke");
 	assert!(visible(&mut scope, &run).await.unwrap());
+	restored(&scope);
+
+	// Tampered metadata or digest must NOT bypass foreign read authorization.
+	let mut spoof = unload;
+	spoof.description.insert("en".into(), "Tampered".into());
+	let spoof_digest = digest(&json!(spoof));
+	let last = scope
+		.record
+		.as_mut()
+		.unwrap()
+		.description
+		.inspection
+		.definitions
+		.last_mut()
+		.unwrap();
+	last.metadata = spoof;
+	last.digest = spoof_digest;
+	assert!(!visible(&mut scope, &run).await.unwrap());
 	restored(&scope);
 }

@@ -1070,6 +1070,44 @@ fn the_digest_skill_tools_resolve_together_as_the_set_that_selects_by_skill_id()
 	assert!(error.to_string().contains("SKILL_TOOLS_MIXED"), "{error}");
 }
 
+/// Default context entries are not provider operations. Both the local and
+/// federated 0138 fixtures need the typed Source, Memory and its dependencies.
+pub(crate) fn context_fixture(
+	item: &NormalizedBinding,
+) -> Option<(ResolvedBinding, Vec<ResolvedDefinition>)> {
+	let target = &item.binding.target;
+	let context = match item.binding.kind {
+		BindingKind::Source => vec![source_defaults::workspace_observation().unwrap()],
+		BindingKind::Memory => memory_defaults::definitions().unwrap(),
+		_ => return None,
+	};
+	let defs: Vec<_> = context
+		.into_iter()
+		.map(|entry| {
+			let key = QualifiedRef {
+				registry_deployment: target.registry_deployment.clone(),
+				id: entry.id.clone(),
+				version: entry.version.clone(),
+			};
+			ResolvedDefinition::new(key, entry).unwrap()
+		})
+		.collect();
+	let def = defs.iter().find(|d| &d.identity == target).unwrap();
+	let binding = ResolvedBinding {
+		identity: target.clone(),
+		origin: item.origin,
+		digest: def.digest.clone(),
+		alias: None,
+		narrow: Narrowing::default(),
+		provider_contract_digest: None,
+		provider_implementation: None,
+		excluded_reason: None,
+		installation: None,
+		definition: def.definition.clone(),
+	};
+	Some((binding, defs))
+}
+
 #[rstest::rstest]
 #[case::saved(true, true)]
 #[case::implicit_with_budgets(false, true)]
@@ -1196,67 +1234,35 @@ fn stored_pre_0138_binding_snapshot_validates_while_new_registration_rejects_ret
 	push_def(&mut definitions, model_ref, model_entry);
 	for item in &normalized {
 		let target = &item.binding.target;
-		if matches!(item.binding.kind, BindingKind::Source | BindingKind::Memory) {
-			let context = match item.binding.kind {
-				BindingKind::Source => vec![source_defaults::workspace_observation().unwrap()],
-				_ => memory_defaults::definitions().unwrap(),
-			};
-			for entry in context {
-				let key = QualifiedRef {
-					registry_deployment: node.into(),
-					id: entry.id.clone(),
-					version: entry.version.clone(),
-				};
-				let def = ResolvedDefinition::new(key, entry).unwrap();
-				if &def.identity == target {
-					resolved_bindings.push(ResolvedBinding {
-						identity: target.clone(),
-						origin: item.origin,
-						digest: def.digest.clone(),
-						alias: None,
-						narrow: Narrowing::default(),
-						provider_contract_digest: None,
-						provider_implementation: None,
-						excluded_reason: None,
-						installation: None,
-						definition: def.definition.clone(),
-					});
-				}
-				definitions.push(def);
-			}
+		if let Some((binding, context)) = context_fixture(item) {
+			resolved_bindings.push(binding);
+			definitions.extend(context);
 			continue;
 		}
 		assert_eq!(item.binding.kind, BindingKind::Tool);
 		let operation = target.id.trim_start_matches("aidash.");
-		let (config, contract_digest) = if operation == "capability_unload" {
+		let (entry, contract_digest) = if operation == "capability_unload" {
 			(
-				json!({
-					"registry_deployment": node,
-					"provider": "core.exposure@1",
-					"operation": "capability_unload",
-					"default_alias": "capability_unload",
-					"tier": "builtin",
-					"narrow": {},
-				}),
-				"sha256:pre0138-unload".to_owned(),
+				canonical_retired_capability_unload(node),
+				retired_capability_unload_contract_digest(),
 			)
 		} else {
 			let descriptor = crate::tool::providers::core_descriptor(node, operation).unwrap();
 			let contract = descriptor.declared_contract(target.clone()).unwrap();
-			(
-				serde_json::to_value(&descriptor).unwrap(),
-				contract.digest().unwrap(),
-			)
+			let entry =
+				canonical_exposure_entry(node, operation, &target.version).unwrap_or_else(|| {
+					serde_json::from_value(json!({
+						"id": target.id,
+						"version": target.version,
+						"kind": "tool",
+						"name": {"en": operation},
+						"description": {"en": operation},
+						"config": serde_json::to_value(&descriptor).unwrap(),
+					}))
+					.unwrap()
+				});
+			(entry, contract.digest().unwrap())
 		};
-		let entry: Entry = serde_json::from_value(json!({
-			"id": target.id,
-			"version": target.version,
-			"kind": "tool",
-			"name": {"en": operation},
-			"description": {"en": operation},
-			"config": config,
-		}))
-		.unwrap();
 		let entry_digest = super::super::rules::digest(&serde_json::to_value(&entry).unwrap());
 		push_def(&mut definitions, target.clone(), entry.clone());
 		resolved_bindings.push(ResolvedBinding {
@@ -1402,6 +1408,26 @@ fn verify_implicit_exposure(snapshot: &BindingSnapshot) {
 			.unwrap()
 			.origin = BindingOrigin::Explicit;
 		assert!(wrong_origin.validate().is_err(), "{id}");
+		// Consistent replacement digests cannot turn a different definition
+		// into evidence for the historical canonical tool.
+		let mut substituted = snapshot.clone();
+		let def = substituted
+			.definitions
+			.iter_mut()
+			.find(|d| d.identity.id == id)
+			.unwrap();
+		def.definition
+			.description
+			.insert("en".into(), "Different tool".into());
+		def.digest = super::super::rules::digest(&serde_json::to_value(&def.definition).unwrap());
+		let binding = substituted
+			.bindings
+			.iter_mut()
+			.find(|b| b.identity.id == id)
+			.unwrap();
+		binding.definition = def.definition.clone();
+		binding.digest = def.digest.clone();
+		assert!(substituted.validate().is_err(), "{id}");
 		let mut changed = snapshot.clone();
 		changed
 			.definitions
@@ -1763,4 +1789,278 @@ fn explicit_historical_unload_binding_reconstructs_in_required_slot_with_alias_a
 			.alias = Some("tampered_alias".into());
 		assert!(tampered.normalized_bindings(node).is_err());
 	}
+}
+
+#[test]
+fn canonical_exposure_entries_match_exact_pre_0138_digests_and_reject_spoofing() {
+	use sha2::{Digest, Sha256};
+
+	let node = "aidash://local";
+	let sha = |entry: &Entry| format!("{:x}", Sha256::digest(serde_json::to_vec(entry).unwrap()));
+
+	let unload = canonical_retired_capability_unload(node);
+	assert_eq!(
+		sha(&unload),
+		"97fb32dc10315d0af6bf5db300b8ba93588d9c1c240b06d8f46cfdb5030d1ed5"
+	);
+	assert_eq!(
+		sha(&canonical_exposure_entry(node, "capability_describe", "1.0.0").unwrap()),
+		"0f73cdda83850dc543bf67cda4d285056063cf5cc70f9c1cbea7a3da6b8bf7cb"
+	);
+	assert_eq!(
+		sha(&canonical_exposure_entry(node, "capability_load", "1.0.0").unwrap()),
+		"d6d9209e9a923613d81bea660c8ba550c1e8ef81fca99a21e6ec7b2df7f875ba"
+	);
+
+	let unload_digest = super::super::rules::digest(&serde_json::to_value(&unload).unwrap());
+	assert!(is_retired_capability_unload(&unload));
+	assert!(is_retired_capability_unload_pinned(&unload, &unload_digest));
+	assert!(!is_retired_capability_unload_pinned(
+		&unload,
+		"sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	));
+
+	// Spoofed peer metadata carrying `operation: "capability_unload"` must never match.
+	let mut spoof_id = unload.clone();
+	spoof_id.id = "custom.capability_unload".into();
+	assert!(!is_retired_capability_unload(&spoof_id));
+
+	let mut spoof_provider = unload.clone();
+	spoof_provider.config["provider"] = json!("custom.provider@1");
+	assert!(!is_retired_capability_unload(&spoof_provider));
+
+	let mut spoof_desc = unload.clone();
+	spoof_desc
+		.description
+		.insert("en".into(), "Tampered".into());
+	assert!(!is_retired_capability_unload(&spoof_desc));
+
+	let mut spoof_version = unload;
+	spoof_version.version = "1.0.1".into();
+	assert!(!is_retired_capability_unload(&spoof_version));
+}
+
+#[test]
+fn as_pinned_matches_unchanged_config_agent_whose_stale_unload_normalization_was_cleared() {
+	let node = "aidash://fixture";
+	let config = json!({
+		"model": {"id": "model", "version": "1.0.0"},
+		"instructions": "Work.",
+		"exposure": {"version": "deferred@1"}
+	});
+	let mut bindings = AgentBindings::from_stored(config.clone())
+		.unwrap()
+		.normalize(node)
+		.unwrap();
+	for item in &mut bindings {
+		if matches!(
+			item.binding.target.id.as_str(),
+			"aidash.capability_describe" | "aidash.capability_load"
+		) {
+			item.binding.target.version = "1.0.0".into();
+		}
+	}
+	let load_idx = bindings
+		.iter()
+		.position(|item| item.binding.target.id == "aidash.capability_load")
+		.unwrap();
+	bindings.insert(
+		load_idx + 1,
+		NormalizedBinding {
+			binding: Binding::tool(QualifiedRef {
+				registry_deployment: node.into(),
+				id: "aidash.capability_unload".into(),
+				version: "1.0.0".into(),
+			}),
+			origin: BindingOrigin::Required,
+		},
+	);
+	let mut saved: Entry = serde_json::from_value(json!({
+		"id": "unchanged-deferred",
+		"version": "1.0.0",
+		"kind": "agent",
+		"name": {"en": "Unchanged deferred"},
+		"description": {"en": "No budget keys, stale pre-0138 unload normalization"},
+		"schema": {},
+		"config": config,
+	}))
+	.unwrap();
+	saved.binding_normalization = Some(AgentNormalization {
+		schema_version: BINDING_SCHEMA,
+		registry_deployment: node.into(),
+		bindings,
+	});
+
+	let mut migrated = saved.clone();
+	migrated.binding_normalization = None;
+	assert_eq!(memory_defaults::as_pinned(migrated.clone(), &saved), saved);
+
+	let mut altered = migrated;
+	altered.config["instructions"] = json!("Tampered.");
+	assert_ne!(memory_defaults::as_pinned(altered, &saved), saved);
+}
+
+#[test]
+fn unnormalized_pre_0138_deferred_snapshot_validates_exact_v1_exposure_pair() {
+	// System Agents (such as `aidash.conductor`) and Agents whose `binding_normalization`
+	// was cleared by earlier migrations (0137/0190) have `binding_normalization: None`
+	// inside their immutable pre-0138 BindingSnapshots while pinning canonical 1.0.0
+	// describe/load + retired capability_unload@1.0.0 (ADR 0272).
+	let node = "aidash://local";
+	let config = json!({
+		"model": {"id": "m", "version": "1.0.0"},
+		"instructions": "Work.",
+		"exposure": {"version": "deferred@1"}
+	});
+	let mut normalized = AgentBindings::from_stored(config.clone())
+		.unwrap()
+		.normalize(node)
+		.unwrap();
+	for item in &mut normalized {
+		if matches!(
+			item.binding.target.id.as_str(),
+			"aidash.capability_describe" | "aidash.capability_load"
+		) {
+			item.binding.target.version = "1.0.0".into();
+		}
+	}
+	let load_idx = normalized
+		.iter()
+		.position(|item| item.binding.target.id == "aidash.capability_load")
+		.unwrap();
+	normalized.insert(
+		load_idx + 1,
+		NormalizedBinding {
+			binding: Binding::tool(QualifiedRef {
+				registry_deployment: node.into(),
+				id: "aidash.capability_unload".into(),
+				version: "1.0.0".into(),
+			}),
+			origin: BindingOrigin::Required,
+		},
+	);
+	let agent_entry: Entry = serde_json::from_value(json!({
+		"id": "unnormalized-agent",
+		"version": "1.0.0",
+		"kind": "agent",
+		"name": {"en": "Unnormalized"},
+		"description": {"en": "Pre-0138 unnormalized deferred Agent"},
+		"schema": {},
+		"config": config,
+	}))
+	.unwrap();
+	assert!(agent_entry.binding_normalization.is_none());
+
+	let mut definitions = Vec::new();
+	let mut resolved_bindings = Vec::new();
+	let push_def = |defs: &mut Vec<ResolvedDefinition>, id: QualifiedRef, definition: Entry| {
+		let digest = super::super::rules::digest(&serde_json::to_value(&definition).unwrap());
+		defs.push(ResolvedDefinition {
+			identity: id,
+			digest,
+			definition,
+		});
+	};
+	let agent_ref = QualifiedRef {
+		registry_deployment: node.into(),
+		id: "unnormalized-agent".into(),
+		version: "1.0.0".into(),
+	};
+	push_def(&mut definitions, agent_ref.clone(), agent_entry);
+	let model_ref = QualifiedRef {
+		registry_deployment: node.into(),
+		id: "m".into(),
+		version: "1.0.0".into(),
+	};
+	push_def(
+		&mut definitions,
+		model_ref,
+		serde_json::from_value(json!({
+			"id": "m",
+			"version": "1.0.0",
+			"kind": "model",
+			"name": {"en": "Model"},
+			"description": {"en": "Model"},
+			"config": {}
+		}))
+		.unwrap(),
+	);
+	for item in &normalized {
+		let target = &item.binding.target;
+		if let Some((binding, context)) = context_fixture(item) {
+			resolved_bindings.push(binding);
+			definitions.extend(context);
+			continue;
+		}
+		assert_eq!(item.binding.kind, BindingKind::Tool);
+		let operation = target.id.trim_start_matches("aidash.");
+		let (entry, contract_digest) = if operation == "capability_unload" {
+			(
+				canonical_retired_capability_unload(node),
+				retired_capability_unload_contract_digest(),
+			)
+		} else {
+			let descriptor = crate::tool::providers::core_descriptor(node, operation).unwrap();
+			let contract = descriptor.declared_contract(target.clone()).unwrap();
+			let entry =
+				canonical_exposure_entry(node, operation, &target.version).unwrap_or_else(|| {
+					serde_json::from_value(json!({
+						"id": target.id,
+						"version": target.version,
+						"kind": "tool",
+						"name": {"en": operation},
+						"description": {"en": operation},
+						"config": serde_json::to_value(&descriptor).unwrap(),
+					}))
+					.unwrap()
+				});
+			(entry, contract.digest().unwrap())
+		};
+		let entry_digest = super::super::rules::digest(&serde_json::to_value(&entry).unwrap());
+		push_def(&mut definitions, target.clone(), entry.clone());
+		resolved_bindings.push(ResolvedBinding {
+			identity: target.clone(),
+			origin: item.origin,
+			digest: entry_digest,
+			alias: Some(operation.into()),
+			narrow: Narrowing::default(),
+			provider_contract_digest: Some(contract_digest),
+			provider_implementation: Some("core:aidash-0.1.0".into()),
+			excluded_reason: None,
+			installation: None,
+			definition: entry,
+		});
+	}
+	let snapshot = BindingSnapshot {
+		schema_version: BINDING_SCHEMA,
+		agent: agent_ref,
+		task_model: None,
+		remote: false,
+		bindings: resolved_bindings,
+		definitions,
+		agent_plugins: vec![],
+	};
+	snapshot.validate().unwrap();
+
+	// Mixing 1.0.0 describe with 1.1.0 load must NOT be accepted.
+	let mut mixed = snapshot;
+	let load_1_1 = canonical_exposure_entry(node, "capability_load", "1.1.0").unwrap();
+	let load_1_1_digest = super::super::rules::digest(&serde_json::to_value(&load_1_1).unwrap());
+	let load_def = mixed
+		.definitions
+		.iter_mut()
+		.find(|d| d.identity.id == "aidash.capability_load")
+		.unwrap();
+	load_def.identity.version = "1.1.0".into();
+	load_def.definition = load_1_1.clone();
+	load_def.digest = load_1_1_digest.clone();
+	let load_bind = mixed
+		.bindings
+		.iter_mut()
+		.find(|b| b.identity.id == "aidash.capability_load")
+		.unwrap();
+	load_bind.identity.version = "1.1.0".into();
+	load_bind.definition = load_1_1;
+	load_bind.digest = load_1_1_digest;
+	assert!(mixed.validate().is_err());
 }
