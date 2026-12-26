@@ -1806,7 +1806,6 @@ async fn card_writer_fair_dispatch_settles_request_despite_blocked_intervention(
 		)
 		.await
 		.unwrap();
-	drop(db);
 
 	// Block Intervention delivery by holding an exclusive row lock on the Conductor row.
 	let mut blocker = rig.store.pool.begin(&rig.scope).await.unwrap();
@@ -1973,43 +1972,45 @@ async fn non_cyclic_wait_graph_detects_unowned_participant_on_reconcile(
 		card: rig.card,
 		subnode: rig.card,
 	};
-	let mut saved = crate::authorization::execution::conductor::Saved {
-		document: doc.clone(),
-		revision: 1,
-		subnode: Some(aidash_domain::subnodes::SubnodeId(rig.card)),
-		stream: Some(stream),
-		state: Default::default(),
-		pending_stop_effects: false,
-		runtime: Default::default(),
-	};
+	use crate::authorization::execution::conductor::journal;
+	use aidash_domain::topology::journal::Command;
 	let now = chrono::Utc::now();
 	crate::apps::execution::models::subnode_journal::batch::transaction!(
 		&rig.store.pool,
 		&rig.scope,
 		async |tx| {
-			saved
-				.append_in(
-					&rig.store,
+			let apply = Change::TopologyApplied(Box::new(AppliedTopology {
+				document: doc.clone(),
+				conductor: rig.conductor,
+				links: BTreeMap::from([
+					("lead".into(), lead_task.id),
+					("worker".into(), worker_task.id),
+				]),
+				limits: BTreeMap::new(),
+				bindings: BTreeMap::from([
+					("lead".into(), binding.clone()),
+					("worker".into(), binding.clone()),
+				]),
+				confirmed_inputs: Default::default(),
+			}));
+			stream
+				.append(
 					&mut **tx,
-					Change::TopologyApplied(Box::new(AppliedTopology {
-						document: doc.clone(),
-						conductor: rig.conductor,
-						links: BTreeMap::from([
-							("lead".into(), lead_task.id),
-							("worker".into(), worker_task.id),
-						]),
-						limits: BTreeMap::new(),
-						bindings: BTreeMap::from([
-							("lead".into(), binding.clone()),
-							("worker".into(), binding.clone()),
-						]),
-						confirmed_inputs: Default::default(),
-					})),
-					"apply-1".into(),
-					None,
-					now,
+					Command {
+						expected_sequence: 0,
+						sender_task: None,
+						trace_id: rig.card,
+						cause: None,
+						at: now,
+						dedup_key: "apply-1".into(),
+						change: apply,
+					},
+					Some(rig.card),
 				)
 				.await?;
+			let mut saved = journal::read(&mut **tx, rig.card)
+				.await?
+				.expect("applied topology");
 			for (name, task) in [("lead", lead_task.id), ("worker", worker_task.id)] {
 				saved
 					.append_in(
@@ -2040,42 +2041,11 @@ async fn non_cyclic_wait_graph_detects_unowned_participant_on_reconcile(
 					)
 					.await?;
 			}
-			saved.runtime.members.insert(
-				"lead".into(),
-				crate::authorization::execution::conductor::teams::Member {
-					task: lead_task.id,
-					run: Some(rig.conductor),
-					pending: vec![],
-					allowance: aidash_domain::subnodes::Allowance::default(),
-					agent: aidash_domain::registry::EntityRef {
-						id: "worker".into(),
-						version: "1.0.0".into(),
-					},
-					receives_node_inputs: false,
-					model: None,
-					role_prompt: None,
-					returned: false,
-					external_agent: None,
-				},
-			);
-			saved.runtime.members.insert(
-				"worker".into(),
-				crate::authorization::execution::conductor::teams::Member {
-					task: worker_task.id,
-					run: Some(worker_run_id),
-					pending: vec![],
-					allowance: aidash_domain::subnodes::Allowance::default(),
-					agent: aidash_domain::registry::EntityRef {
-						id: "worker".into(),
-						version: "1.0.0".into(),
-					},
-					receives_node_inputs: false,
-					model: None,
-					role_prompt: None,
-					returned: false,
-					external_agent: None,
-				},
-			);
+			// Restore the actual members from the transaction-local Journal.
+			let mut saved = journal::read(&mut **tx, rig.card)
+				.await?
+				.expect("bound participants");
+			assert_eq!(saved.runtime.members["worker"].run, Some(worker_run_id));
 			saved
 				.runtime
 				.work
