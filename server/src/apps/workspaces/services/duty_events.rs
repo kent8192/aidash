@@ -1708,15 +1708,7 @@ pub(super) async fn catch_up_waits(
 		let last_page = page.len() < BATCH as usize;
 		for (tenant, duty, wait) in page {
 			after = Some(wait);
-			let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
-			let caught_up = f
-				.store
-				.pool
-				.scoped_with(outside, &scope, async |tx| {
-					repository::catch_up_wait(&mut *tx, &tenant, duty, wait).await
-				})
-				.await;
-			match caught_up {
+			match catch_up_wait(outside, f, &tenant, duty, wait).await {
 				Ok(woken) => answered |= woken,
 				Err(error) => {
 					tracing::warn!(%error, %wait, "a wait for a Duty's event could not be caught up");
@@ -1728,6 +1720,183 @@ pub(super) async fn catch_up_waits(
 			return Ok(answered);
 		}
 	}
+}
+
+enum CatchUp {
+	Done(bool),
+	Retry,
+}
+
+/// Compares `wait` once with events that were delivered while its document was being
+/// applied, re-checking requester authority and event visibility before locking the
+/// Duty row so live and catch-up paths share the same lock order and visibility fence.
+async fn catch_up_wait(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	tenant: &str,
+	duty_id: Uuid,
+	wait: Uuid,
+) -> Result<bool> {
+	use std::collections::{BTreeMap, BTreeSet};
+
+	for _ in 0..3 {
+		match with_requester_lease(outside, f, tenant, duty_id, async |lease| {
+			let Some((wait_requester, after_seq)) =
+				repository::behind_wait(lease.tx(), tenant, wait).await?
+			else {
+				return Ok(CatchUp::Done(false));
+			};
+			let Some(preview_duty) =
+				duty_repository::load(lease.tx(), tenant, duty_id, false).await?
+			else {
+				return Ok(CatchUp::Done(false));
+			};
+			if preview_duty.requester != lease.access_mut().identity.subject {
+				return Ok(CatchUp::Retry);
+			}
+			let candidates = if preview_duty.halt.is_none()
+				&& preview_duty.requester == wait_requester
+			{
+				repository::observed_events_after(lease.tx(), tenant, duty_id, after_seq).await?
+			} else {
+				Vec::new()
+			};
+
+			// Check Node and Thread permissions in strict rank order (Nodes <
+			// AuthorizationThreads < Duties) before taking the Duty row lock.
+			let mut event_nodes = BTreeMap::<Uuid, Option<String>>::new();
+			let mut nodes = BTreeSet::<String>::new();
+			for event in &candidates {
+				if matches!(
+					event.source,
+					EventSource::Topic | EventSource::Delayed | EventSource::DataChange
+				) {
+					let node = match resolve_trigger(lease.tx(), tenant, &preview_duty, event)
+						.await?
+					{
+						Some((
+							TriggerKind::Topic { node, .. } | TriggerKind::DataChange { node, .. },
+							_,
+						)) => {
+							nodes.insert(node.clone());
+							Some(node)
+						}
+						_ => None,
+					};
+					event_nodes.insert(event.id, node);
+				}
+			}
+			let mut readable_nodes = BTreeMap::<String, bool>::new();
+			for node in nodes {
+				let allowed = match check_node_permission(lease.access_mut(), &node, "node.read")
+					.await
+				{
+					Ok(_) => true,
+					Err(error) if super::duties::refused(&error) || requester_refused(&error) => {
+						false
+					}
+					Err(error) => return Err(error),
+				};
+				readable_nodes.insert(node, allowed);
+			}
+
+			let mut threads = BTreeSet::<Uuid>::new();
+			threads.insert(preview_duty.thread_id);
+			let mut result_threads = BTreeMap::<Uuid, Option<Uuid>>::new();
+			for event in &candidates {
+				if event.source.is_work_result() {
+					let thread: Option<Uuid> =
+						serde_json::from_value(event.payload["thread_id"].clone()).ok();
+					if let Some(thread) = thread {
+						threads.insert(thread);
+					}
+					result_threads.insert(event.id, thread);
+				}
+			}
+			let mut readable_threads = BTreeMap::<Uuid, bool>::new();
+			for thread in threads {
+				let allowed = match lease.access_mut().allowed(thread, "thread.read").await {
+					Ok(allowed) => allowed,
+					Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => false,
+					Err(error) => return Err(error),
+				};
+				readable_threads.insert(thread, allowed);
+			}
+			let duty_readable = readable_threads
+				.get(&preview_duty.thread_id)
+				.copied()
+				.unwrap_or(false);
+			let mut allowed_events = BTreeMap::<Uuid, bool>::new();
+			for event in &candidates {
+				let allowed = if !duty_readable {
+					false
+				} else if event.source.is_work_result() {
+					result_threads
+						.get(&event.id)
+						.copied()
+						.flatten()
+						.and_then(|thread| readable_threads.get(&thread).copied())
+						.unwrap_or(false)
+				} else if let Some(node) = event_nodes.get(&event.id) {
+					node.as_deref()
+						.and_then(|name| readable_nodes.get(name).copied())
+						.unwrap_or(false)
+				} else {
+					true
+				};
+				allowed_events.insert(event.id, allowed);
+			}
+
+			let Some(duty) = duty_repository::load(lease.tx(), tenant, duty_id, true).await? else {
+				return Ok(CatchUp::Done(false));
+			};
+			if duty.thread_id != preview_duty.thread_id || duty.requester != preview_duty.requester
+			{
+				return Ok(CatchUp::Retry);
+			}
+			if duty.halt.is_some() || !duty_readable || duty.requester != wait_requester {
+				repository::claim_wait_catch_up(lease.tx(), tenant, wait).await?;
+				return Ok(CatchUp::Done(false));
+			}
+			let missed =
+				repository::observed_events_after(lease.tx(), tenant, duty.id, after_seq).await?;
+			if missed
+				.iter()
+				.any(|event| !allowed_events.contains_key(&event.id))
+			{
+				return Ok(CatchUp::Retry);
+			}
+			let Some(_) = repository::claim_wait_catch_up(lease.tx(), tenant, wait).await? else {
+				return Ok(CatchUp::Done(false));
+			};
+			for event in missed {
+				if allowed_events.get(&event.id).copied().unwrap_or(false)
+					&& repository::answer_waits(lease.tx(), tenant, &event, Some(wait)).await?
+				{
+					return Ok(CatchUp::Done(true));
+				}
+			}
+			Ok(CatchUp::Done(false))
+		})
+		.await?
+		{
+			RequesterOutcome::Ready(CatchUp::Done(woken)) => return Ok(woken),
+			RequesterOutcome::Ready(CatchUp::Retry) => continue,
+			RequesterOutcome::Gone | RequesterOutcome::Refused(_) => {
+				let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+				f.store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						duty_repository::load(&mut *tx, tenant, duty_id, true).await?;
+						repository::claim_wait_catch_up(&mut *tx, tenant, wait).await?;
+						Ok(())
+					})
+					.await?;
+				return Ok(false);
+			}
+		}
+	}
+	Ok(false)
 }
 
 /// Whether a webhook sender should send an event again: it was not recorded

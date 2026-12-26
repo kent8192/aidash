@@ -382,7 +382,7 @@ async fn register_wait(
 	Ok(Some(id))
 }
 
-/// Lets go of every Duty of `thread`, whose team stops or leaves the plan.
+/// Lets go of every Duty of `thread`, whose team leaves the plan.
 pub(super) async fn end(access: &mut Access, thread: Uuid) -> Result<()> {
 	let tenant = access.identity.tenant.clone();
 	seats::end(&mut **access.tx, &tenant, thread, None).await

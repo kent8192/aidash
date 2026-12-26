@@ -15,7 +15,7 @@ pub(crate) async fn stop_team(
 	reason: &str,
 ) -> Result<Vec<Uuid>> {
 	teams::require_open_root(access, thread).await?;
-	duties::end(access, thread).await?;
+	duty_seats::stop(&mut **access.tx, &access.identity.tenant, thread).await?;
 	let Some(mut team) = saved(access, thread).await? else {
 		return Ok(Vec::new());
 	};

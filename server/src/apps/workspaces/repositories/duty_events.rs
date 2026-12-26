@@ -3013,12 +3013,15 @@ pub(crate) async fn fanout_observation(
 
 /// Gives the event to the waits it matches, or to `only` that one, and wakes their
 /// Runs. Whether any took it.
-async fn answer_waits(
+pub(crate) async fn answer_waits(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	event: &DutyEvent,
 	only: Option<Uuid>,
 ) -> Result<bool> {
+	if matches!(event.outcome, EventOutcome::Failed) || !event.payload_visible {
+		return Ok(false);
+	}
 	// A result carries its Duty's id as its trigger, as a Watcher's event does. A
 	// plan that waits for the Watcher did not ask for results (#1659).
 	let triggers = if event.source.is_work_result() {
@@ -3153,21 +3156,68 @@ pub(crate) async fn waits_behind(
 		.await
 }
 
-/// Compares a wait once with the events that were delivered before it committed, and
-/// whether one answered it. The transaction that writes a wait holds its Task, so it
-/// cannot take the Duty's row, which comes first: an event may be recorded and
-/// delivered after it read `after_seq`, and meet no wait. Whoever delivers an event
-/// holds the Duty's row, so under it each event either has `observed_at` or will meet
-/// the wait.
-pub(crate) async fn catch_up_wait(
+/// Reads an uncaught-up wait whose Root Task is still running, as `(requester, after_seq)`.
+pub(crate) async fn behind_wait(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	wait: Uuid,
+) -> Result<Option<(String, i64)>> {
+	// orm-query-exception: filters by a subquery on another table
+	native::query_as(
+		&Query::select()
+			.columns(["requester", "after_seq"].map(Alias::new))
+			.from(Alias::new("duty_plan_waits"))
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("id").eq(Expr::value(wait)))
+			.and_where(Expr::col("after_seq").is_not_null())
+			.and_where(Expr::col("caught_up_at").is_null())
+			.and_where(Expr::col("event_id").is_null())
+			.and_where(Expr::col("released_at").is_null())
+			.and_where(Expr::col("root_task_id").in_subquery(running_root_tasks()))
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["requester", "after_seq"])
+	.fetch_optional(tx)
+	.await
+}
+
+/// Visible, non-failed events of `duty` after `after_seq` that already went through
+/// observation fan-out, ordered by `seq`.
+pub(crate) async fn observed_events_after(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	duty: Uuid,
+	after_seq: i64,
+) -> Result<Vec<DutyEvent>> {
+	let rows = DutyEventRecord::objects()
+		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyEventRecord::field_duty_id().eq(duty))
+		.filter(DutyEventRecord::field_seq().gt(after_seq))
+		.filter(DutyEventRecord::field_observed_at().is_not_null())
+		.filter(DutyEventRecord::field_payload_visible().eq(true))
+		.order_by(&["seq"])
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?;
+	let mut events = Vec::with_capacity(rows.len());
+	for row in rows {
+		let event = event_of(row)?;
+		if !matches!(event.outcome, EventOutcome::Failed) && event.payload_visible {
+			events.push(event);
+		}
+	}
+	Ok(events)
+}
+
+/// Atomically claims one catch-up pass for `wait` while its Root Task runs and
+/// nothing has resolved or released it.
+pub(crate) async fn claim_wait_catch_up(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
 	wait: Uuid,
-) -> Result<bool> {
-	super::duties::load(&mut *tx, tenant, duty, true).await?;
+) -> Result<Option<i64>> {
 	// orm-query-exception: claims one catch-up pass without undoing a concurrent release
-	let after_seq: Option<i64> = native::query_scalar(
+	native::query_scalar(
 		&Query::update()
 			.table(Alias::new("duty_plan_waits"))
 			.value(Alias::new("caught_up_at"), Utc::now())
@@ -3181,26 +3231,8 @@ pub(crate) async fn catch_up_wait(
 			.returning([Alias::new("after_seq")])
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut *tx)
-	.await?;
-	let Some(after_seq) = after_seq else {
-		return Ok(false);
-	};
-	let missed = DutyEventRecord::objects()
-		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
-		.filter(DutyEventRecord::field_duty_id().eq(duty))
-		.filter(DutyEventRecord::field_seq().gt(after_seq))
-		.filter(DutyEventRecord::field_observed_at().is_not_null())
-		.order_by(&["seq"])
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(framework)?;
-	for event in missed {
-		if answer_waits(&mut *tx, tenant, &event_of(event)?, Some(wait)).await? {
-			return Ok(true);
-		}
-	}
-	Ok(false)
+	.scalar_optional(tx)
+	.await
 }
 
 /// Remove ended waits from delivery and stop only a Duty created for plan observations.

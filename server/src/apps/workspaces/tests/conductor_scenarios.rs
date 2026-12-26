@@ -4715,7 +4715,7 @@ fn receipts_task(duty: Value) -> Value {
 	plan_task("receipts", duty)
 }
 
-async fn complete_task_in_fixture(scenario: &Scenario, task: Uuid) {
+async fn set_task_status_in_fixture(scenario: &Scenario, task: Uuid, status: &str) {
 	let mut tx = scenario
 		.runtime
 		.store
@@ -4730,7 +4730,7 @@ async fn complete_task_in_fixture(scenario: &Scenario, task: Uuid) {
 		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
 		true,
 		|update| {
-			update.value("status", "COMPLETED").and_where(
+			update.value("status", status).and_where(
 				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(task)),
 			);
 		},
@@ -4738,6 +4738,29 @@ async fn complete_task_in_fixture(scenario: &Scenario, task: Uuid) {
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
+}
+
+async fn complete_task_in_fixture(scenario: &Scenario, task: Uuid) {
+	set_task_status_in_fixture(scenario, task, "COMPLETED").await;
+}
+
+async fn deny_thread_read(scenario: &Scenario, thread: Uuid, rule_id: &str) {
+	let (status, current) = common::get(
+		&scenario.app,
+		&common::administrator_token(&scenario.runtime.store.pool).await,
+		"/api/authorization/acme",
+	)
+	.await;
+	assert_eq!(status, 200, "{current}");
+	let mut policy = current["bundle"].clone();
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id": rule_id,
+		"effect": "deny",
+		"subjects": {"ids": ["alice"]},
+		"actions": ["thread.read"],
+		"resources": {"kinds": ["thread"], "ids": [thread]},
+	}));
+	common::replace_policy(&scenario.runtime.store, "acme", policy).await;
 }
 
 /// An event that is recorded and delivered after a document read which events came
@@ -4949,6 +4972,367 @@ async fn the_next_request_keeps_the_result_an_ended_team_owes(
 	let mut expected = vec![(unsubscribed_team, false), (team, true)];
 	expected.sort();
 	assert_eq!(open, expected);
+}
+
+#[derive(Clone, Copy)]
+enum CatchUpBoundary {
+	Authorized,
+	SourceThreadRevoked,
+	DutyThreadRevoked,
+	DutyHalted,
+	EventFailed,
+	EventHidden,
+}
+
+/// Catch-up enforces the same requester authorization, Duty halt, and event
+/// visibility boundary as live observation fan-out (#1659, ADR 0266).
+#[rstest::rstest]
+#[case::authorized(CatchUpBoundary::Authorized, true)]
+#[case::source_thread_revoked(CatchUpBoundary::SourceThreadRevoked, false)]
+#[case::duty_thread_revoked(CatchUpBoundary::DutyThreadRevoked, false)]
+#[case::duty_halted(CatchUpBoundary::DutyHalted, false)]
+#[case::event_failed(CatchUpBoundary::EventFailed, false)]
+#[case::event_hidden(CatchUpBoundary::EventHidden, false)]
+#[tokio::test]
+async fn catch_up_enforces_current_authorization_and_visibility(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+	#[case] case: CatchUpBoundary,
+	#[case] should_wake: bool,
+) {
+	// Arrange: three separate Threads for the Card, the standing Duty, and the
+	// source team whose ThreadResult races with wait registration.
+	enable_duty_webhooks(&fixture.application).await;
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call(
+				"goal_propose",
+				json!({"goal":"Verify the balances from authoritative sources."}),
+			),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Which edition will be published?"}),
+			),
+		],
+	)
+	.await;
+	let root = scenario.until(RunPhase::Waiting).await;
+	let open_thread = async |request: &str| -> (Uuid, Uuid) {
+		let (status, opened) = common::post(
+			&scenario.app,
+			&scenario.token,
+			"/api/threads",
+			json!({
+				"request": request,
+				"node": aidash_domain::nodes::NodeName::derived("acme"),
+				"task_model": {"model": {"id": "model", "version": "1.0.0"}}
+			}),
+		)
+		.await;
+		assert_eq!(status, 200, "{opened}");
+		let thread: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
+		let task: Uuid = sqlx::query_scalar("SELECT id FROM tasks WHERE thread_id = $1")
+			.bind(thread)
+			.fetch_one(scenario.runtime.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		(thread, task)
+	};
+	let (duty_home, _) = open_thread("Standing Duty home.").await;
+	let (status, duty) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{duty_home}/duties"),
+		json!({"title":"Archive receipt","mission":"Collect the unique receipt.",
+			"agent":{"id":"research","version":"1.0.0"},
+			"trigger":{"kind":"interval","every_seconds":3600}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{duty}");
+	let duty_id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let duty_thread: Uuid = serde_json::from_value(duty["thread_id"].clone()).unwrap();
+	let (status, trigger) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/duties/{duty_id}/triggers"),
+		json!({"kind":"webhook","while_busy":"skip"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{trigger}");
+
+	let (source_thread, source_task) = open_thread("Source team thread.").await;
+	let driver = scenario.runtime.store.pool.fixture_driver();
+	sqlx::query(
+		"INSERT INTO duty_seats (id, tenant, thread_id, task_id, root_task_id, name, duty_id, standing, send_result, created_at)
+		 SELECT gen_random_uuid(), t.tenant, t.thread_id, t.id, t.id, 'archive', $1, true, true, clock_timestamp()
+		 FROM tasks t WHERE t.id = $2",
+	)
+	.bind(duty_id)
+	.bind(source_task)
+	.execute(driver)
+	.await
+	.unwrap();
+	complete_task_in_fixture(&scenario, source_task).await;
+
+	// Act: block wait insertion while the source team's ThreadResult is recorded
+	// and delivered under full authority, then apply the revocation or state change
+	// before catch-up runs.
+	let mut barrier = driver.begin().await.unwrap();
+	sqlx::query("LOCK TABLE duty_plan_waits IN SHARE MODE")
+		.execute(&mut *barrier)
+		.await
+		.unwrap();
+	let waited_duty = json!({"kind":"standing","id":"archive","why":"It watches team results.",
+		"duty":duty_id,
+		"wait":{"condition":"The source team completed.","matches":{"status":"completed"}}});
+	let (_, result_event) = tokio::join!(
+		apply_plan(
+			&scenario,
+			&root,
+			0,
+			json!({"operation":"append","task":receipts_task(waited_duty)}),
+			"catch-up-auth-race",
+		),
+		async {
+			tokio::time::timeout(std::time::Duration::from_secs(20), async {
+				while sqlx::query_scalar::<_, i64>(
+					"SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'INSERT INTO \"duty_plan_waits\"%'",
+				)
+				.fetch_one(driver)
+				.await
+				.unwrap() == 0
+				{
+					tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+				}
+			})
+			.await
+			.expect("the document writes its wait");
+			let runtime = scenario.runtime.clone();
+			let pass_task = tokio::spawn(async move { pass(&runtime, Utc::now()).await });
+			let event_id = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+				loop {
+					let row: Option<(Uuid, String, bool)> = sqlx::query_as(
+						"SELECT id, outcome, observed_at IS NOT NULL FROM duty_events WHERE duty_id = $1 AND source = 'thread_result'",
+					)
+					.bind(duty_id)
+					.fetch_optional(driver)
+					.await
+					.unwrap();
+					if let Some((event_id, outcome, observed)) = row
+						&& outcome != "pending"
+						&& observed
+					{
+						return event_id;
+					}
+					tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+				}
+			})
+			.await
+			.expect("the ThreadResult was offered before the wait committed");
+			barrier.commit().await.unwrap();
+			pass_task.await.unwrap().unwrap();
+			event_id
+		}
+	);
+	assert!(
+		scenario.card().await["task_plan"]["observations"][0]["event_id"].is_null(),
+		"nobody saw the wait yet"
+	);
+
+	match case {
+		CatchUpBoundary::Authorized => {}
+		CatchUpBoundary::SourceThreadRevoked => {
+			deny_thread_read(&scenario, source_thread, "deny-source-thread-read").await;
+		}
+		CatchUpBoundary::DutyThreadRevoked => {
+			deny_thread_read(&scenario, duty_thread, "deny-duty-thread-read").await;
+		}
+		CatchUpBoundary::DutyHalted => {
+			let (status, paused) = common::post(
+				&scenario.app,
+				&scenario.token,
+				&format!("/api/duties/{duty_id}/pause"),
+				Value::Null,
+			)
+			.await;
+			assert_eq!(status, 200, "{paused}");
+		}
+		CatchUpBoundary::EventFailed => {
+			sqlx::query("UPDATE duty_events SET outcome = 'failed' WHERE id = $1")
+				.bind(result_event)
+				.execute(driver)
+				.await
+				.unwrap();
+		}
+		CatchUpBoundary::EventHidden => {
+			sqlx::query("UPDATE duty_events SET payload_visible = false WHERE id = $1")
+				.bind(result_event)
+				.execute(driver)
+				.await
+				.unwrap();
+		}
+	}
+
+	for _ in 0..2 {
+		pass(&scenario.runtime, Utc::now()).await.unwrap();
+	}
+
+	// Assert
+	let card_event = scenario.card().await["task_plan"]["observations"][0]["event_id"].clone();
+	let (wait_event, wait_released, wait_caught_up): (Option<Uuid>, bool, bool) = sqlx::query_as(
+		"SELECT event_id, released_at IS NOT NULL, caught_up_at IS NOT NULL FROM duty_plan_waits WHERE duty_id = $1",
+	)
+	.bind(duty_id)
+	.fetch_one(driver)
+	.await
+	.unwrap();
+	let still_awaited: Option<String> = sqlx::query_scalar(
+		"SELECT s.name FROM duty_seats s JOIN duty_plan_waits w ON w.id = s.wait_id \
+		 WHERE w.thread_id = $1 AND w.event_id IS NULL AND w.released_at IS NULL AND s.ended_at IS NULL",
+	)
+	.bind(scenario.thread)
+	.fetch_optional(driver)
+	.await
+	.unwrap();
+	let woken: Vec<String> = sqlx::query_scalar(
+		"SELECT reason FROM run_activations WHERE run_id = $1 AND reason LIKE 'duty_event:%'",
+	)
+	.bind(root.id)
+	.fetch_all(driver)
+	.await
+	.unwrap();
+	assert!(wait_caught_up, "catch-up settled the wait once");
+	assert!(!wait_released);
+	if should_wake {
+		assert_eq!(wait_event, Some(result_event));
+		assert_eq!(card_event, json!(result_event));
+		assert_eq!(still_awaited, None);
+		assert_eq!(woken, [format!("duty_event:{result_event}")]);
+	} else {
+		assert_eq!(wait_event, None);
+		assert!(card_event.is_null(), "{card_event}");
+		assert_eq!(still_awaited.as_deref(), Some("archive"));
+		assert!(woken.is_empty(), "{woken:?}");
+	}
+}
+
+/// An explicit stop of a running team releases its waits and ends created Duty Seats,
+/// while preserving standing Duty `send_result` subscriptions until the team's Task
+/// reaches a terminal status (#1659, ADR 0266).
+#[rstest::rstest]
+#[tokio::test]
+async fn an_explicit_team_stop_keeps_standing_duty_send_result_until_the_task_ends(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// Arrange: a planned task holds both a standing Duty with send_result+wait and a Duty Seat.
+	let (scenario, root, trigger) = parked_with_standing_duty(&fixture).await;
+	let duty_id: Uuid = serde_json::from_value(trigger["duty_id"].clone()).unwrap();
+	let mut team_doc = document();
+	team_doc["duties"] = json!([
+		{
+			"kind": "standing",
+			"id": "archive",
+			"why": "It receives the team's terminal result.",
+			"duty": duty_id,
+			"send_result": true,
+			"wait": {"condition": "The archive was published.", "matches": {"state": "published"}}
+		},
+		{
+			"kind": "seat",
+			"id": "nightly",
+			"why": "It checks while the team runs.",
+			"duty": {
+				"title": "Nightly check",
+				"mission": "Check the ledger.",
+				"agent": {"id": "research", "version": "1.0.0"},
+				"triggers": [{"kind": "interval", "every_seconds": 3600, "instruction": "Every hour."}]
+			}
+		}
+	]);
+	apply_plan(
+		&scenario,
+		&root,
+		0,
+		json!({"operation":"append","task":{
+			"id":"receipts","deliverable":"Accepted receipts",
+			"completion_criteria":"Cites the source.","topology":team_doc,"dependencies":[]}}),
+		"append-stop-target",
+	)
+	.await;
+	let driver = scenario.runtime.store.pool.fixture_driver();
+	let team_task: Uuid =
+		sqlx::query_scalar("SELECT task_id FROM duty_seats WHERE standing = true")
+			.fetch_one(driver)
+			.await
+			.unwrap();
+
+	// Act 1: explicitly stop the still-running team via Task Plan stop.
+	apply_plan(
+		&scenario,
+		&root,
+		1,
+		json!({"operation":"stop","id":"receipts","reason":"Stop explicitly while running."}),
+		"stop-running-team",
+	)
+	.await;
+	pass(&scenario.runtime, Utc::now()).await.unwrap();
+
+	// Assert 1: Duty Seat ended and wait was released, while standing send_result stays open.
+	let seat_ended: (bool, bool) = sqlx::query_as(
+		"SELECT ended_at IS NOT NULL, settled_at IS NOT NULL FROM duty_seats WHERE standing = false",
+	)
+	.fetch_one(driver)
+	.await
+	.unwrap();
+	assert_eq!(seat_ended, (true, true));
+	let wait_released: bool = sqlx::query_scalar(
+		"SELECT released_at IS NOT NULL FROM duty_plan_waits WHERE duty_id = $1",
+	)
+	.bind(duty_id)
+	.fetch_one(driver)
+	.await
+	.unwrap();
+	assert!(wait_released);
+	let standing_before_end: (bool, bool, bool) = sqlx::query_as(
+		"SELECT ended_at IS NULL, settled_at IS NULL, send_result FROM duty_seats WHERE standing = true",
+	)
+	.fetch_one(driver)
+	.await
+	.unwrap();
+	assert_eq!(standing_before_end, (true, true, true));
+	let results_before: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM duty_events WHERE duty_id = $1 AND source = 'thread_result'",
+	)
+	.bind(duty_id)
+	.fetch_one(driver)
+	.await
+	.unwrap();
+	assert_eq!(results_before, 0);
+
+	// Act 2: the team's Task reaches its terminal CANCELLED status.
+	set_task_status_in_fixture(&scenario, team_task, "CANCELLED").await;
+	pass(&scenario.runtime, Utc::now()).await.unwrap();
+
+	// Assert 2: the standing Duty receives the terminal result once and the seat settles.
+	let results: Vec<(Value, Value)> = sqlx::query_as(
+		"SELECT payload->'task_id', payload->'status' FROM duty_events WHERE duty_id = $1 AND source = 'thread_result'",
+	)
+	.bind(duty_id)
+	.fetch_all(driver)
+	.await
+	.unwrap();
+	assert_eq!(results, [(json!(team_task), json!("cancelled"))]);
+	let standing_settled: bool =
+		sqlx::query_scalar("SELECT settled_at IS NOT NULL FROM duty_seats WHERE standing = true")
+			.fetch_one(driver)
+			.await
+			.unwrap();
+	assert!(standing_settled);
 }
 
 /// #1659, ADR 0266: Aidash creates a Duty Seat's Duty as the requester when the
