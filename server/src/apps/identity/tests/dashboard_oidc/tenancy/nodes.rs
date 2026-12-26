@@ -923,6 +923,214 @@ async fn retained_drive_bytes_management_list_stays_consistent_during_concurrent
 	d.finish().await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn concurrent_drive_move_reconfirms_locked_destination_identity_without_touching_replacement(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::new(runtime, open_rules()).await;
+	let alice = d.person("alice").await;
+	let (tenant, context) = d.node_tenant(&alice, "Concurrent Move Race").await;
+	let initial_default = d.nodes_of(&alice, &context, &tenant).await[0]["name"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	let (status, first_extra) = d.create_node(&alice, &context, &tenant, "Source 1").await;
+	assert_eq!(status, 201, "{first_extra}");
+	let (status, second_extra) = d.create_node(&alice, &context, &tenant, "Source 2").await;
+	assert_eq!(status, 201, "{second_extra}");
+	let token = common::subject_credential(&d.federation.store, &tenant, "owner").await;
+
+	// Order the three Drives by UUID so source_2 (B) < source_1 (A) < destination (D).
+	// Holding B parks T2 after it discovers (B, D) and before it reaches D, so T1
+	// can move A onto destination and delete D while T2 still holds stale destination D.
+	let mut drives = Vec::with_capacity(3);
+	for name in [
+		initial_default.clone(),
+		first_extra["name"].as_str().unwrap().to_owned(),
+		second_extra["name"].as_str().unwrap().to_owned(),
+	] {
+		let (status, browse) = common::request(
+			&d.app,
+			&token,
+			"GET",
+			&format!("/api/nodes/{name}/drive"),
+			Value::Null,
+		)
+		.await;
+		assert_eq!(status, 200, "{browse}");
+		let id = Uuid::parse_str(browse["drive"]["id"].as_str().unwrap()).unwrap();
+		drives.push((id, name));
+	}
+	drives.sort_by_key(|(id, _)| *id);
+	let [
+		(drive_b, source_2),
+		(drive_a, source_1),
+		(drive_d, destination),
+	]: [(Uuid, String); 3] = drives.try_into().unwrap();
+	let path = format!("/api/tenants/{tenant}/nodes");
+	if destination != initial_default {
+		let (status, body) = d
+			.as_person(
+				&alice,
+				"POST",
+				&format!("{path}/{destination}/default"),
+				Some(&context),
+				Value::Null,
+			)
+			.await;
+		assert_eq!(status, 200, "{body}");
+	}
+	for name in [&source_1, &source_2] {
+		let (status, deleted) = d
+			.as_person(
+				&alice,
+				"POST",
+				&format!("{path}/{name}/deletion"),
+				Some(&context),
+				json!({"confirmation": name}),
+			)
+			.await;
+		assert_eq!(status, 200, "{deleted}");
+	}
+
+	let driver = d.federation.store.pool.fixture_driver();
+	let mut holder_b = driver.begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *holder_b)
+		.await
+		.unwrap();
+	let locked_b = sqlx::query("UPDATE drives SET head = head WHERE tenant = $1 AND id = $2")
+		.bind(&tenant)
+		.bind(drive_b)
+		.execute(&mut *holder_b)
+		.await
+		.unwrap();
+	assert_eq!(locked_b.rows_affected(), 1);
+
+	let mut t2_fut = Box::pin(common::request(
+		&d.app,
+		&token,
+		"POST",
+		&format!("/api/nodes/{source_2}/drive"),
+		json!({"action": "move", "destination": destination, "confirm": true}),
+	));
+	let waiting_on_b = async {
+		while d
+			.count("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")
+			.await == 0
+		{
+			tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+		}
+	};
+	tokio::select! {
+		() = waiting_on_b => {}
+		early = &mut t2_fut => panic!("T2 did not block on source_2 Drive lock: {early:?}"),
+	}
+
+	// T1 moves empty Drive A onto destination, deleting D while T2 waits on B.
+	let (t1_status, t1_body) = common::request(
+		&d.app,
+		&token,
+		"POST",
+		&format!("/api/nodes/{source_1}/drive"),
+		json!({"action": "move", "destination": destination, "confirm": true}),
+	)
+	.await;
+	assert_eq!(t1_status, 200, "T1 move must succeed: {t1_body}");
+	assert_eq!(t1_body["drive_id"], drive_a.to_string(), "{t1_body}");
+
+	// Hold an exclusive lock on replacement Drive A (still empty) so any attempt
+	// by T2 to lock or delete A without a proof blocks here instead of finishing.
+	let mut holder_a = driver.begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *holder_a)
+		.await
+		.unwrap();
+	let locked_a = sqlx::query("UPDATE drives SET head = head WHERE tenant = $1 AND id = $2")
+		.bind(&tenant)
+		.bind(drive_a)
+		.execute(&mut *holder_a)
+		.await
+		.unwrap();
+	assert_eq!(locked_a.rows_affected(), 1);
+
+	// Releasing B lets T2 observe the missing D proof and fail before touching A.
+	holder_b.commit().await.unwrap();
+	let (t2_status, t2_body) = tokio::time::timeout(std::time::Duration::from_secs(15), t2_fut)
+		.await
+		.expect("T2 must reject stale destination lock proof without touching replacement Drive A");
+	assert_eq!(
+		t2_status, 409,
+		"T2 must conflict after T1 replaced destination Drive D with A: {t2_body}"
+	);
+	holder_a.rollback().await.unwrap();
+
+	// Normal uploads to destination must publish onto Drive A and keep exact file/history.
+	for (base, content) in [
+		(json!("new"), b"first".as_slice()),
+		(json!(1), b"second".as_slice()),
+	] {
+		let upload_id =
+			common::tus_upload(&d.app, &token, "report.txt", "text/plain", content).await;
+		let (status, receipt) = common::request(
+			&d.app,
+			&token,
+			"POST",
+			&format!("/api/nodes/{destination}/drive/uploads"),
+			json!({"upload_id": upload_id, "path": "report.txt", "base_version": base, "index": false}),
+		)
+		.await;
+		assert_eq!(status, 200, "{receipt}");
+		assert_eq!(receipt["status"], "published", "{receipt}");
+	}
+
+	let (status, after) = common::request(
+		&d.app,
+		&token,
+		"GET",
+		&format!("/api/nodes/{destination}/drive"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{after}");
+	assert_eq!(after["drive"]["id"], drive_a.to_string(), "{after}");
+	assert_eq!(after["drive"]["head"], 2, "{after}");
+	let files = after["files"].as_array().unwrap();
+	assert_eq!(files.len(), 1, "{after}");
+	assert_eq!(files[0]["path"], "report.txt", "{after}");
+	assert_eq!(files[0]["size"], 6, "{after}");
+	assert_eq!(files[0]["added_in_version"], 2, "{after}");
+	let versions: std::collections::BTreeSet<i64> = after["versions"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|v| v["version"].as_i64().unwrap())
+		.collect();
+	assert_eq!(
+		versions,
+		std::collections::BTreeSet::from([1, 2]),
+		"{after}"
+	);
+	assert_eq!(
+		d.count(&format!(
+			"SELECT count(*) FROM drives WHERE tenant = '{tenant}' AND node = '{source_2}' AND id = '{drive_b}'"
+		))
+		.await,
+		1,
+		"source_2 must retain Drive B after T2 conflicts"
+	);
+	assert_eq!(
+		d.count(&format!(
+			"SELECT count(*) FROM drives WHERE tenant = '{tenant}' AND id = '{drive_d}'"
+		))
+		.await,
+		0,
+		"old destination Drive D must remain deleted"
+	);
+	d.finish().await;
+}
+
 /// The HTTP lifecycle owns default safety, capacity release, and immutable
 /// deletion history. Missing lifecycle routes or counting retained rows breaks
 /// this contract; a pure repository test would miss authorization and routing.

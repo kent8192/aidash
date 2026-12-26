@@ -619,15 +619,37 @@ async fn move_drive(
 		let dest_drive = db::by_node(access.tx.as_mut(), &tenant, destination, false).await?;
 		(source_drive.id, dest_drive.id)
 	};
-	access
-		.tx
-		.lock_scope()
-		.lock::<crate::database::lock_order::Drives, crate::database::lock_order::Update>(
-			crate::database::lock_order::SortedIds::new([drive_id, other_id]),
-		)
-		.await?;
+	let expected_ids = BTreeSet::from([drive_id, other_id]);
+	if expected_ids.len() != 2 {
+		return Err(Error::Conflict(
+			"Drive changed concurrently; retry the Drive move".into(),
+		));
+	}
+	let locked_ids: BTreeSet<Uuid> = {
+		let (_, proofs) = access
+			.tx
+			.lock_scope()
+			.lock::<crate::database::lock_order::Drives, crate::database::lock_order::Update>(
+				crate::database::lock_order::SortedIds::new(expected_ids.iter().copied()),
+			)
+			.await?;
+		proofs
+			.iter()
+			.map(crate::database::lock_order::LockProof::id)
+			.collect()
+	};
+	if locked_ids != expected_ids {
+		return Err(Error::Conflict(
+			"Drive changed concurrently; retry the Drive move".into(),
+		));
+	}
 	let incoming = db::by_node(access.tx.as_mut(), &tenant, source, false).await?;
 	let current = db::by_node(access.tx.as_mut(), &tenant, destination, false).await?;
+	if incoming.id != drive_id || current.id != other_id {
+		return Err(Error::Conflict(
+			"Drive changed concurrently; retry the Drive move".into(),
+		));
+	}
 	if current.head != 0 {
 		return Err(Error::Conflict(
 			"destination Node Drive already contains work".into(),

@@ -240,9 +240,9 @@ Moving a Drive during the deletion grace period transfers its bytes to the
 receiving Node, even if the original Node is later restored.
 
 A confirmed `move` on `POST /api/nodes/{node}/drive` requires `node.administer`
-on both Nodes. A live source or a nonempty destination returns 409. If a
-concurrent lifecycle change holds the deletion row, the move rolls back
-and returns 503. Retry the request after the change finishes.
+on both Nodes. A live source, a nonempty destination, or a concurrent Drive
+change returns 409. If a concurrent lifecycle change holds the deletion row,
+the move rolls back and returns 503. Retry the request after the change finishes.
 
 `POST /api/tenants/{tenant}/nodes` with `{"label":…}` creates a Node under
 `node.create`, answers 201, and answers 403 `node_limit_reached` when the live
