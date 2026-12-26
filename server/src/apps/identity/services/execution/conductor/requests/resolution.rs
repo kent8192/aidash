@@ -263,16 +263,11 @@ pub(crate) struct Resolution {
 }
 
 impl Resolution {
-	/// Read `request`, `resolves` and (for `topology_apply`) `dispositions`
-	/// and check them against the Card's ledger with nothing written. The
-	/// Card's head stays held for the rest of the transaction. `None` for a
-	/// Conductor whose tools have no Conductor Requests.
-	pub(crate) async fn prepare(
-		access: &mut Access,
+	fn parse_and_check_inputs(
 		run: &Run,
 		input: &Value,
 		dispositions_allowed: bool,
-	) -> Result<Option<Self>> {
+	) -> Result<Option<Vec<ConductorRequestId>>> {
 		let resolves_given = !input["resolves"].is_null();
 		let dispositions_given = !input["dispositions"].is_null();
 		if !binds_requests(run) {
@@ -295,9 +290,18 @@ impl Resolution {
 		if resolves_given && resolves.is_empty() {
 			return Err(Error::ToolRefused(CallRefusal::ResolvesNotChange.refused()));
 		}
-		let ledger = lock(&mut **access.tx, run.thread_id)
-			.await?
-			.ok_or_else(|| Error::Conflict("The Card is closed or unavailable.".into()))?;
+		Ok(Some(resolves))
+	}
+
+	async fn prepare_with_ledger(
+		access: &mut Access,
+		run: &Run,
+		input: &Value,
+		ledger: &CardLedger,
+		resolves: &[ConductorRequestId],
+	) -> Result<Self> {
+		let resolves_given = !input["resolves"].is_null();
+		let dispositions_given = !input["dispositions"].is_null();
 		let mut request_is_id = false;
 		let mut requested = false;
 		if let Some(text) = input["request"].as_str() {
@@ -370,7 +374,7 @@ impl Resolution {
 			by_change,
 			migrate,
 			justifies,
-		} = group(&ledger.ledger, &resolves, &dispositions)?;
+		} = group(&ledger.ledger, resolves, &dispositions)?;
 		let resolution = Self {
 			card: ledger.card(),
 			by_change,
@@ -389,7 +393,53 @@ impl Resolution {
 				RequestRefusal::ItemMoveNotApproved.refused(),
 			));
 		}
-		Ok(Some(resolution))
+		Ok(resolution)
+	}
+
+	/// Read `request`, `resolves` and (for `topology_apply`) `dispositions`
+	/// and check them against the Card's ledger with nothing written. The
+	/// Card's head stays held for the rest of the transaction. `None` for a
+	/// Conductor whose tools have no Conductor Requests.
+	pub(crate) async fn prepare(
+		access: &mut Access,
+		run: &Run,
+		input: &Value,
+		dispositions_allowed: bool,
+	) -> Result<Option<Self>> {
+		let Some(resolves) = Self::parse_and_check_inputs(run, input, dispositions_allowed)? else {
+			return Ok(None);
+		};
+		let ledger = lock(&mut **access.tx, run.thread_id)
+			.await?
+			.ok_or_else(|| Error::Conflict("The Card is closed or unavailable.".into()))?;
+		Self::prepare_with_ledger(access, run, input, &ledger, &resolves)
+			.await
+			.map(Some)
+	}
+
+	/// Read-only preflight equivalent of [`Self::prepare`] without acquiring
+	/// the Card head lock, used before external storage prefetch so ineligible
+	/// calls never trigger storage requests or errors. Commit rechecks via
+	/// [`Self::prepare`].
+	pub(crate) async fn prepare_read_only(
+		access: &mut Access,
+		run: &Run,
+		input: &Value,
+		dispositions_allowed: bool,
+	) -> Result<Option<Self>> {
+		let Some(resolves) = Self::parse_and_check_inputs(run, input, dispositions_allowed)? else {
+			return Ok(None);
+		};
+		let ledger = read(&mut **access.tx, run.thread_id).await?;
+		Self::prepare_with_ledger(access, run, input, &ledger, &resolves)
+			.await
+			.map(Some)
+	}
+
+	/// Validated active `(subnode, scope, request_ids)` targets selected for
+	/// `migrate_item`.
+	pub(crate) fn migrate_scopes(&self) -> &[(Uuid, ItemScope, Vec<ConductorRequestId>)] {
+		&self.migrate
 	}
 
 	/// Refuse duplicate, foreign, already resolved and Proposal-linked IDs as
@@ -478,6 +528,7 @@ impl Resolution {
 
 	/// Commit what the applied change resolves and report it. `change` names
 	/// the change for the requesters; `migration` names an item Migration.
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn commit(
 		self,
 		access: &mut Access,
@@ -485,6 +536,7 @@ impl Resolution {
 		run: &Run,
 		change: &str,
 		migration: &str,
+		recovery_files: &super::super::work_queues::judge::storage::FetchedFiles,
 		key: &str,
 	) -> Result<Value> {
 		// The Card's head is still held; the change itself may have moved
@@ -521,6 +573,7 @@ impl Resolution {
 					migration,
 					key,
 				},
+				recovery_files,
 			)
 			.await?;
 			migrated.push(json!({
@@ -546,12 +599,14 @@ impl Resolution {
 
 	/// Commit the resolution after `topology_apply` applied revision
 	/// `revision`, and record what it resolved in the call's receipt.
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn finish_topology_apply(
 		self,
 		access: &mut Access,
 		f: &Federation,
 		run: &Run,
 		input: &Value,
+		recovery_files: &super::super::work_queues::judge::storage::FetchedFiles,
 		key: &str,
 		mut output: Value,
 	) -> Result<Value> {
@@ -569,7 +624,7 @@ impl Resolution {
 			.map(str::to_owned)
 			.unwrap_or_else(|| format!("topology-revision-{revision}"));
 		let report = self
-			.commit(access, f, run, &change, &migration, key)
+			.commit(access, f, run, &change, &migration, recovery_files, key)
 			.await?;
 		if let (Some(fields), Value::Object(report)) = (output.as_object_mut(), report) {
 			fields.extend(report);

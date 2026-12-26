@@ -1043,7 +1043,7 @@ A contiguous run of tool calls from one model response, kept in the model's orde
 _Avoid_: Parallel group, wave, fan-out
 
 **Tool Parallelism**:
-The number of one Run's tool calls executing at once. It never exceeds the Run's pinned ceiling or the ceiling of the process executing the Run, and both default to one.
+The number of one Run's tool calls executing at once. Runs share the process's slots for batched calls. `AIDASH_TOOL_PARALLELISM` sets the process ceiling from 1 to 4 and defaults to 1. The server fixes the internal Run ceiling at 64.
 _Avoid_: Concurrency (unqualified), worker slots
 
 **Tool call approval**:

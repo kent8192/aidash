@@ -387,6 +387,83 @@ impl Staged {
 	}
 }
 
+/// Seed a released Task Layer backed by real catalogued blobs and a recorded
+/// Space Base version manifest for integration test seams. Not a production
+/// entry point.
+pub(crate) async fn seed_saved_layer(
+	outside: &mut OutsideTx,
+	store: &Store,
+	tenant: &str,
+	space: Uuid,
+	task_id: Uuid,
+	files: std::collections::BTreeMap<String, Vec<u8>>,
+) -> Result<Uuid> {
+	use chrono::Utc;
+	use reinhardt::query::Alias;
+
+	let mut draft = Draft::new(store, tenant).await?;
+	let mut manifest_files = Files::new();
+	for (path, bytes) in files {
+		let digest = draft.add(bytes);
+		manifest_files.insert(path, digest);
+	}
+	let is_empty = manifest_files.is_empty();
+	let next = draft.version(manifest_files)?;
+	let staged = draft
+		.stage(Purpose::SpaceBase, BTreeSet::new(), "fixture saved layer")
+		.await?;
+	let scope = TenancyScope::tenant(tenant)?;
+	let layer_id = Uuid::new_v4();
+	store
+		.control_pool
+		.scoped_with(outside, &scope, async |tx| {
+			super::locks::space(&mut **tx, tenant, space).await?;
+			staged.promote(tx).await?;
+			let version = next.record(tx, tenant, space).await?;
+			// orm-query-exception: test seam inserts execution_task_layers relying on schema defaults for omitted lifecycle columns
+			let mut insert = Query::insert();
+			insert
+				.into_table(Alias::new("execution_task_layers"))
+				.columns(
+					[
+						"id",
+						"tenant",
+						"scratch_space_id",
+						"task_id",
+						"task_generation",
+						"base_version_id",
+						"result_version_id",
+						"storage_bytes",
+						"last_active_at",
+						"state",
+						"outcome",
+						"has_volume",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(layer_id),
+					Expr::value(tenant.to_owned()),
+					Expr::value(space),
+					Expr::value(task_id),
+					Expr::value(1_i64),
+					Expr::value(version.id),
+					Expr::value((!is_empty).then_some(version.id)),
+					Expr::value(1_i64 << 20),
+					Expr::value(Utc::now()),
+					Expr::value("released"),
+					Expr::value(if is_empty { "empty" } else { "saved" }),
+					Expr::value(false),
+				]);
+			native::query(&insert.to_string(PostgresQueryBuilder))
+				.execute(&mut **tx)
+				.await?;
+			Ok(())
+		})
+		.await?;
+	Ok(layer_id)
+}
+
 /// Test fixtures: versions stored the way production stores them.
 #[cfg(test)]
 pub(crate) mod fixtures {

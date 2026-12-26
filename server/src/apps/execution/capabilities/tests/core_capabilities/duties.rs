@@ -2220,6 +2220,46 @@ async fn a_watcher_keeps_32_events_and_is_not_a_trigger(#[future] capability_fix
 	c.close().await;
 }
 
+/// A Run that gives its own Node's real trigger address learns that nothing
+/// was sent, even when that trigger accepts events from any other Node.
+#[rstest::rstest]
+#[tokio::test]
+async fn duty_notify_rejects_the_sending_node_before_delivery(
+	#[future] capability_fixture: CoreFixture,
+) {
+	// Arrange
+	let c = capability_fixture.await;
+	let mut body = definition("Partner events", 3600);
+	body.as_object_mut().unwrap().remove("trigger");
+	let duty = register(&c, thread(&c).await, body).await;
+	let id = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(&c, id, json!({"kind": "node_event"})).await;
+	let run = admit(&c).await;
+	let sender = c.f.config.deployment.node(run.node.clone()).to_string();
+	assert_eq!(trigger["node_id"], sender);
+
+	// Act
+	let error = common::duty_tools::notify(
+		&c.f,
+		&run,
+		json!({"node_id": trigger["node_id"], "trigger_id": trigger["id"], "payload": {}}),
+	)
+	.await
+	.unwrap_err();
+
+	// Assert
+	let aidash_server::Error::ToolRefused(refusal) = error else {
+		panic!("expected a typed refusal, got {error:?}");
+	};
+	let result = serde_json::to_value(refusal.nothing_ran()).unwrap();
+	assert_eq!(result["status"], "rejected");
+	assert_eq!(result["error"]["code"], "duty_notify_same_node");
+	assert_eq!(result["error"]["may_have_run"], false);
+	assert_eq!(result["error"]["same_call"], "fails_again");
+	assert!(events_of(&c, id).await.is_empty());
+	c.close().await;
+}
+
 /// Another Node of the Tenant wakes a Duty through its `node_event` trigger
 /// (#1013, ADR 0142). The Tenant's policy decides for the subject the sender
 /// names; the event reaches the Task as data from the Node its token proved,

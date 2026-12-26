@@ -1495,7 +1495,7 @@ async fn for_update_vs_run_inbox_heads_fk_respects_leaf_rule(
 	.await
 	.unwrap();
 
-	let err = settle::interventions::turn(&rig.store, &rig.scope, rig.card)
+	let err = settle::interventions::turn(&rig.store, None, &rig.scope, rig.card)
 		.await
 		.unwrap_err();
 	assert!(
