@@ -590,7 +590,7 @@ async fn move_drive(
 	destination: &NodeName,
 	confirm: bool,
 ) -> Result<MutationResult> {
-	use crate::apps::identity::{models::NodeDeletion, repositories::nodes};
+	use crate::apps::identity::repositories::{node_deletions, nodes};
 	use aidash_domain::identity::tenant_administration::NODE_ADMINISTER;
 	if !confirm || source == destination {
 		return Err(Error::Invalid("confirm the Drive move to a different Node. Restoring the original Node will not bring the Drive back".into()));
@@ -605,23 +605,10 @@ async fn move_drive(
 	access.require(&resource, NODE_ADMINISTER).await?;
 	let target = access.node_resource(destination).await?;
 	access.require(&target, NODE_ADMINISTER).await?;
-	let deletion = db::select("node_deletions", &tenant)
-		.and_where(db::col("node").eq(Expr::value(source.as_str())))
-		.and_where(db::col("restored_at").is_null())
-		.and_where(db::col("purged_at").is_null())
-		.to_owned();
-	let deletion = crate::database::lock_order::queries::query_optional_model::<NodeDeletion>(
-		access.tx.as_mut(),
-		crate::database::lock_order::LockResource::NodeDeletions,
-		vec![crate::database::lock_order::LockKey::Text(format!(
-			"{tenant}:{source}"
-		))],
-		crate::database::lock_order::LockMode::Update,
-		None,
-		deletion,
-	)
-	.await?
-	.ok_or_else(|| Error::Conflict("Drive move requires an open Node deletion".into()))?;
+	let deletion = node_deletions::current_locked(access.tx.as_mut(), &tenant, source.as_str())
+		.await?
+		.filter(|row| row.purged_at.is_none())
+		.ok_or_else(|| Error::Conflict("Drive move requires an open Node deletion".into()))?;
 	if deletion.purge_step.is_some() || deletion.purge_after <= Utc::now() {
 		return Err(Error::Conflict(
 			"the Node deletion grace period has ended".into(),

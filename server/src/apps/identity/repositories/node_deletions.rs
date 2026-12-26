@@ -29,12 +29,15 @@ pub(crate) async fn current_locked(
 ) -> Result<Option<NodeDeletion>> {
 	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 	use reinhardt::query::{Alias, ColumnRef, Expr, ExprTrait, Query};
-	lock_order::queries::query_optional_model::<NodeDeletion>(
+	// Lifecycle changes reach this row in rank order and can wait. A Drive
+	// move discovers the current deletion after checking both Node grants,
+	// while holding the caller's credential. In that case use NOWAIT and
+	// propagate contention so the whole request rolls back (ADR 0256 §1.8).
+	lock_order::late::query_optional_model::<NodeDeletion>(
 		tx,
 		LockResource::NodeDeletions,
 		vec![LockKey::Text(node.to_owned())],
 		LockMode::Update,
-		None,
 		Query::select()
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new(NodeDeletion::table_name()))

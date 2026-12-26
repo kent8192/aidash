@@ -566,6 +566,9 @@ mod purge;
 async fn retained_drive_bytes_follow_the_drive_through_node_deletion_and_move(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
+	use aidash_server::database::lock_order::{self, LockKey, LockMode, LockResource};
+	use reinhardt::query::ExprTrait;
+
 	let d = Deployment::new(runtime, open_rules()).await;
 	let alice = d.person("alice").await;
 	let (tenant, context) = d.node_tenant(&alice, "Team").await;
@@ -620,6 +623,21 @@ async fn retained_drive_bytes_follow_the_drive_through_node_deletion_and_move(
 	.await;
 	assert_eq!(status, 200, "{trash}");
 	assert_eq!(trash["status"], "published", "{trash}");
+	let (status, before) = common::request(&d.app, &token, "GET", &drive, Value::Null).await;
+	assert_eq!(status, 200, "{before}");
+	let move_to = async |target: &str| {
+		common::request(
+			&d.app,
+			&token,
+			"POST",
+			&drive,
+			json!({"action":"move", "destination":target, "confirm":true}),
+		)
+		.await
+	};
+	let (status, live) = move_to(destination).await;
+	assert_eq!(status, 409, "{live}");
+	assert_managed(12, 0).await;
 	let (status, deleted) = d
 		.as_person(
 			&alice,
@@ -643,15 +661,64 @@ async fn retained_drive_bytes_follow_the_drive_through_node_deletion_and_move(
 	assert_eq!(status, 200, "{other_nodes}");
 	assert_eq!(other_nodes[0]["retained_storage_bytes"], 0);
 
-	let (status, moved) = common::request(
+	let (status, occupied) = d.create_node(&alice, &context, &tenant, "Occupied").await;
+	assert_eq!(status, 201, "{occupied}");
+	let occupied = occupied["name"].as_str().unwrap();
+	let id = common::tus_upload(&d.app, &token, "keep.txt", "text/plain", b"keep").await;
+	let (status, published) = common::request(
 		&d.app,
 		&token,
 		"POST",
-		&drive,
-		json!({"action":"move", "destination":destination, "confirm":true}),
+		&format!("/api/nodes/{occupied}/drive/uploads"),
+		json!({"upload_id":id, "path":"keep.txt", "base_version":"new", "index":false}),
 	)
 	.await;
+	assert_eq!(status, 200, "{published}");
+	assert_eq!(published["status"], "published", "{published}");
+	let (status, conflict) = move_to(occupied).await;
+	assert_eq!(status, 409, "{conflict}");
+
+	// A concurrent lifecycle change holds the deletion row. Move must
+	// yield its credential locks and let the caller retry from scratch.
+	let id = Uuid::parse_str(deleted["deletion"]["id"].as_str().unwrap()).unwrap();
+	let mut holder = d.federation.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	// orm-query-exception: Hold the deletion row FOR UPDATE across the HTTP request.
+	lock_order::query_one(
+		holder.as_mut(),
+		LockResource::NodeDeletions,
+		vec![LockKey::Uuid(id)],
+		LockMode::Update,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("node_deletions"))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+	let (status, busy) = move_to(destination).await;
+	holder.rollback().await.unwrap();
+	assert_eq!(status, 503, "{busy}");
+	assert_managed(12, 0).await;
+
+	let (status, moved) = move_to(destination).await;
 	assert_eq!(status, 200, "{moved}");
+	assert_eq!(moved["drive_id"], before["drive"]["id"]);
+	let (status, after) = common::request(
+		&d.app,
+		&token,
+		"GET",
+		&format!("/api/nodes/{destination}/drive"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{after}");
+	assert_eq!(after["drive"]["id"], before["drive"]["id"]);
+	assert_eq!(after["drive"]["head"], before["drive"]["head"]);
+	assert_eq!(after["versions"], before["versions"]);
+	assert_eq!(after["files"], before["files"]);
+	assert_eq!(after["trash"], before["trash"]);
 	assert_managed(0, 12).await;
 	let (status, restored) = d
 		.as_person(
