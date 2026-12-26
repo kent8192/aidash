@@ -6195,18 +6195,48 @@ def _default_tools(root, name, declaration):
 def check_registry_policies(root):
     """New definitions take their policy versions from registration alone (ADR 0249)."""
     errors, enums, found = [], set(), set()
-    # Agent registration refuses these fields (#1022). Other examples, such
+    # Agent registration refuses these fields (#1022) and uses `thread_read`
+    # instead of the retired `workspace_read` operation. Other examples, such
     # as Source definitions, still use schema_version. Leave evidence alone.
+    retired_agent_fields = {"tool_parallelism", "schema_version", "max_steps"}
+    non_agent_keys = {
+        "source",
+        "adapter",
+        "provider",
+        "operation",
+        "transport",
+        "sandbox",
+        "workbench",
+        "policy",
+        "entries",
+        "participants",
+    }
+    agent_signal_keys = {"instructions", "bindings", "remove_default", "exposure"}
     for name in tracked(root, "README.md", ":(glob)docs/features/*.md", ":(glob)docs/operations/*.md"):
         text = (root / name).read_text()
+        for match in re.finditer(r"`workspace_read`", text):
+            line = text.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{name}:{line}: documentation advertises retired `workspace_read`; "
+                "use `thread_read`, `human_request`, and `task_outcome` for newly registered Agents"
+            )
         for block in re.finditer(r"(?ms)^```json[ \t]*\n(.*?)^```", text):
             try:
-                config = json.loads(block.group(1))
+                parsed = json.loads(block.group(1))
             except json.JSONDecodeError:
                 continue
-            if not isinstance(config, dict) or not {"model", "instructions"} <= config.keys():
+            if not isinstance(parsed, dict):
                 continue
-            for field in sorted({"tool_parallelism", "schema_version", "max_steps"} & config.keys()):
+            if parsed.get("kind") == "agent" and isinstance(parsed.get("config"), dict):
+                config = parsed["config"]
+            elif not (parsed.keys() & non_agent_keys) and (
+                "instructions" in parsed
+                or ("model" in parsed and bool(parsed.keys() & (agent_signal_keys | retired_agent_fields)))
+            ):
+                config = parsed
+            else:
+                continue
+            for field in sorted(retired_agent_fields & config.keys()):
                 line = text.count("\n", 0, block.start(1)) + 1
                 errors.append(f"{name}:{line}: Agent configuration example uses retired field {field}")
 

@@ -4366,11 +4366,39 @@ const first = query === "accepted-inputs-first@1";
     def test_agent_examples_cannot_set_retired_fields(self):
         path = "docs/features/parallel-read-batches.md"
         for field in ("tool_parallelism", "schema_version", "max_steps"):
-            with self.subTest(field=field):
+            with self.subTest(form="direct", field=field):
                 errors = self.check(path, '"instructions":', f'"{field}": 1, "instructions":')
                 self.assertEqual(len(errors), 1)
                 self.assertIn(path, errors[0])
                 self.assertIn(field, errors[0])
+            with self.subTest(form="wrapped", field=field):
+                errors = self.check(
+                    path,
+                    '{"model": {"id": "model", "version": "1.0.0"}, "instructions": "Read."}',
+                    f'{{"kind": "agent", "config": {{"instructions": "Read.", "{field}": 1}}}}',
+                )
+                self.assertEqual(len(errors), 1)
+                self.assertIn(path, errors[0])
+                self.assertIn(field, errors[0])
+            with self.subTest(form="omitted_model", field=field):
+                errors = self.check(
+                    path,
+                    '{"model": {"id": "model", "version": "1.0.0"}, "instructions": "Read."}',
+                    f'{{"instructions": "Read.", "{field}": 1}}',
+                )
+                self.assertEqual(len(errors), 1)
+                self.assertIn(path, errors[0])
+                self.assertIn(field, errors[0])
+
+    def test_docs_cannot_advertise_retired_workspace_read(self):
+        path = "docs/features/parallel-read-batches.md"
+        errors = self.check(
+            path,
+            "Set `AIDASH_TOOL_PARALLELISM=4` in the worker environment.",
+            "Every Agent retains `workspace_read` and `human_request`.",
+        )
+        self.assertEqual(len(errors), 1)
+        self.assertIn("workspace_read", errors[0])
 
     def test_refuses_each_hardcoded_policy(self):
         rust, fields = "crates/aidash-domain/src/projection.rs", "web/src/fields.tsx"

@@ -385,7 +385,7 @@ than the whole byte cap fails at once.
 
 ## Tools and coordination
 
-Every Agent retains `workspace_read` and `human_request`. The other Built-in tools are included by default and can be removed through `remove_default`. Cluster coordinators must retain `task_create`, `task_delegate` and `agent_discover`. The model's final text completes its task and publishes a final artifact. A coordinator must wait for its subtasks and synthesize their artifacts. Unresolved children require an explicit, audited abandonment before the parent can finish.
+Every newly registered Agent retains `thread_read`, `human_request` and `task_outcome` (historical pinned Agent definitions keep their recorded bindings). The other Built-in tools are included by default and can be removed through `remove_default`. Cluster coordinators must retain `task_create`, `task_delegate` and `agent_discover`. The model's final text completes its task and publishes a final artifact. A coordinator must wait for its subtasks and synthesize their artifacts. Unresolved children require an explicit, audited abandonment before the parent can finish.
 
 To run eligible independent reads from one model response concurrently, set `AIDASH_TOOL_PARALLELISM` to 2–4 on each server or worker process that executes Runs. The default is 1. Existing Agents need no changes. See [parallel read batches](docs/features/parallel-read-batches.md).
 

@@ -231,10 +231,11 @@ registration and snapshot recovery reject them. Under the legacy policy,
 tools and `skill_asset_read` cannot be bound at all, since they read the
 deferred catalog and would fail every call.
 
-Mandatory exposure is `workspace_read`, `human_request`, the four
-`capability_*` tools and, when bound, `skill_asset_read`. It is identified by
-the bound operation, so `skill_asset_read` bound under a custom alias is still
-Mandatory. Registration measures
+Mandatory exposure for newly registered Agents is `thread_read`,
+`human_request`, `task_outcome`, the four `capability_*` tools and, when bound,
+`skill_asset_read` (historical pinned definitions keep their recorded bindings).
+It is identified by the bound operation, so `skill_asset_read` bound under a
+custom alias is still Mandatory. Registration measures
 Mandatory exposure, Eager tool definitions and eager Skill blocks, plus all
 three budgets in full, against the selected model window with output and context
 reserves. It also rejects any single tool definition larger than `schema_bytes`
