@@ -106,7 +106,7 @@ async fn a_run_reuses_its_stdio_session_and_stops_it_at_completion(#[future] pod
 	let mut p = pod.await;
 	attach_plugin(&mut p).await;
 	let run = p.admit_version(VERSION).await;
-	let _worker = CapabilityWorker::start(&p);
+	let discovery = CapabilityWorker::start(&p);
 	let space = p.scratch_space(&run).await;
 	serve_notes_plugin(&p);
 
@@ -120,7 +120,7 @@ async fn a_run_reuses_its_stdio_session_and_stops_it_at_completion(#[future] pod
 		call(&alias, json!({"q":"second note"})),
 	]);
 
-	// Transfer the lease after discovery. The old worker's local cancellation
+	// Transfer the lease after discovery. The old worker's local terminal state
 	// must not tear down the session now owned by the recovery worker.
 	let harness = aidash_server::harness::Harness {
 		federation: p.f.clone(),
@@ -142,47 +142,10 @@ async fn a_run_reuses_its_stdio_session_and_stops_it_at_completion(#[future] pod
 	})
 	.await
 	.expect("stdio session was opened");
-	let old = Uuid::new_v4();
-	let mut stale = p.f.store.lease_run(old, 60).await.unwrap().unwrap();
-	assert_eq!(stale.id, run.id);
-	stale.state =
-		aidash_server::domain::RunState::Cancelled(aidash_domain::run_state::TerminalState {});
-	p.f.store
-		.release_lease(&TEST_FIXTURE, run.id, old)
-		.await
-		.unwrap();
-	let recovery = Uuid::new_v4();
-	let recovered = p.f.store.lease_run(recovery, 60).await.unwrap().unwrap();
-	assert_eq!(recovered.id, run.id);
-	let error =
-		p.f.store
-			.save_run(
-				&TEST_FIXTURE,
-				&stale,
-				old,
-				aidash_domain::run_state::RunEventKind::Cancelled,
-			)
-			.await
-			.unwrap_err();
-	assert!(
-		matches!(&error, aidash_server::Error::Conflict(reason) if reason.contains("worker lease lost")),
-		"{error:?}"
-	);
-	assert!(
-		!p.f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.is_terminal()
-	);
-	assert!(p.runner.bodies("/v2/mcp/stop").is_empty());
-	assert!(p.runner.bodies("/v2/mcp/stop_run").is_empty());
-	p.f.store
-		.release_lease(&TEST_FIXTURE, run.id, recovery)
-		.await
-		.unwrap();
-
+	// Stop the Layer machine while the fixture presents a terminal Task.
+	discovery.stop().await;
+	lose_terminal_save(&p, &run, &harness).await;
+	let _worker = CapabilityWorker::start(&p);
 	let current = p.drive(run.id).await;
 
 	assert_eq!(current.phase(), aidash_server::domain::RunPhase::Completed);
@@ -238,6 +201,120 @@ async fn a_run_reuses_its_stdio_session_and_stops_it_at_completion(#[future] pod
 	assert_eq!(stops[0]["operation_id"], start["operation_id"]);
 	assert_eq!(stops[0]["placement"]["task_id"], run.task_id.to_string());
 	p.close().await;
+}
+
+async fn set_home_status(p: &Pod, task: Uuid, status: &str) {
+	use aidash_server::database::lock_order::{self, LockKey, LockMode, LockResource};
+	use reinhardt::query::{Expr, ExprTrait as _};
+	let mut tx = p.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	lock_order::execute_update_for_mode(
+		&mut *tx,
+		LockResource::Tasks,
+		vec![LockKey::Uuid(task)],
+		LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("status", status.to_owned())
+				.and_where(Expr::col("id").eq(Expr::value(task)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+}
+
+async fn lose_terminal_save(
+	p: &Pod,
+	run: &aidash_server::domain::Run,
+	harness: &aidash_server::harness::Harness,
+) {
+	// Simulate a Home whose Task already ended. Executor must reconcile it,
+	// without collecting a deliverable (which would close the session early).
+	let pool = p.f.store.pool.fixture_driver();
+	let prior: String = sqlx::query_scalar("SELECT status FROM tasks WHERE id = $1")
+		.bind(run.task_id)
+		.fetch_one(pool)
+		.await
+		.unwrap();
+	set_home_status(p, run.task_id, "COMPLETED").await;
+
+	// run_end_in reads the settlement after the in-memory terminal mutation
+	// and before the fenced UPDATE. Only the fixture schema is locked.
+	let mut barrier = pool.begin().await.unwrap();
+	sqlx::query("LOCK TABLE execution_task_settlements IN ACCESS EXCLUSIVE MODE")
+		.execute(&mut *barrier)
+		.await
+		.unwrap();
+	let mut worker = Box::pin(harness.worker_once());
+	let revoke = async {
+		loop {
+			// PostgreSQL caches activity snapshots for the transaction.
+			sqlx::query("SELECT pg_stat_clear_snapshot()")
+				.execute(&mut *barrier)
+				.await
+				.unwrap();
+			let saving: bool = sqlx::query_scalar(
+				"SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+				 WHERE l.relation = 'execution_task_settlements'::regclass AND NOT l.granted
+				   AND pg_backend_pid() = ANY(pg_blocking_pids(l.pid))
+				   AND a.query ILIKE '%attempt_id%')",
+			)
+			.fetch_one(&mut *barrier)
+			.await
+			.unwrap();
+			if saving {
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+		// The separate lease clock can be withdrawn while the save holds the Run row.
+		let owner: Uuid =
+			sqlx::query_scalar("DELETE FROM run_leases WHERE run_id = $1 RETURNING owner")
+				.bind(run.id)
+				.fetch_one(&mut *barrier)
+				.await
+				.unwrap();
+		barrier.commit().await.unwrap();
+		owner
+	};
+	let old = tokio::select! {
+		result = &mut worker => panic!("worker skipped the terminal save barrier: {result:?}"),
+		owner = tokio::time::timeout(Duration::from_secs(60), revoke) => owner.expect("worker reached terminal save"),
+	};
+	assert!(
+		tokio::time::timeout(Duration::from_secs(60), worker)
+			.await
+			.unwrap()
+			.unwrap()
+	);
+	// The failed worker has finished authority. Restore the live Home and
+	// claim the same nonterminal Run before inspecting the Runner.
+	set_home_status(p, run.task_id, &prior).await;
+	p.f.store
+		.release_lease(&TEST_FIXTURE, run.id, old)
+		.await
+		.unwrap();
+	let recovery = Uuid::new_v4();
+	let recovered = p.f.store.lease_run(recovery, 60).await.unwrap().unwrap();
+	assert_eq!(recovered.id, run.id);
+	assert!(!recovered.phase().is_terminal());
+	// Wait for any close mistakenly queued by finish_authority. A momentary
+	// empty HTTP log would otherwise race the detached task.
+	let slot = p.f.store.run_drains.service_slot("plugin_session_close");
+	{
+		let mut supervisor = slot.lock().await;
+		let drained = tokio::time::timeout(Duration::from_secs(60), supervisor.drain())
+			.await
+			.unwrap();
+		*supervisor = supervisor.next_generation(drained).unwrap();
+	}
+	assert!(p.runner.bodies("/v2/mcp/stop").is_empty());
+	assert!(p.runner.bodies("/v2/mcp/stop_run").is_empty());
+	p.f.store
+		.release_lease(&TEST_FIXTURE, run.id, recovery)
+		.await
+		.unwrap();
 }
 
 fn cookie_state(value: &str) -> Value {
