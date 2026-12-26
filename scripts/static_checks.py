@@ -4633,16 +4633,6 @@ def check_service_loops(root):
         for name, start, end in _function_spans(clean):
             header = clean[clean.rfind(f"fn {name}", 0, start) : start]
             body = clean[start:end]
-            uses_stop_signal = bool(STOP_SIGNAL.search(header))
-            if "OutsideTx" not in header or not (uses_stop_signal or "Passes::new" in body):
-                continue
-            passes = _service_loop_bodies(body, uses_stop_signal)
-            if any(not TOKEN_REFUSAL.search(pass_body) for pass_body in passes):
-                line = clean.count("\n", 0, start) + 1
-                errors.append(
-                    f"{rel}:{line}: {name} has a repeated pass without a recognizable propagated OutsideTx refusal check; "
-                    'end the pass with outside.require_disposed("the next pass")? (#2015, ADR 0234)'
-                )
             if (
                 rel != OUTSIDE_TX_ROOT_DEF
                 and ASSERT_CURRENT_TASK.search(body)
@@ -4654,6 +4644,16 @@ def check_service_loops(root):
                 errors.append(
                     f"{rel}:{line}: {name} is fallible and calls assert_current_task without require_disposed, "
                     "which panics after an unconfirmed disposal (#2015, ADR 0234)"
+                )
+            uses_stop_signal = bool(STOP_SIGNAL.search(header))
+            if "OutsideTx" not in header or not (uses_stop_signal or "Passes::new" in body):
+                continue
+            passes = _service_loop_bodies(body, uses_stop_signal)
+            if any(not TOKEN_REFUSAL.search(pass_body) for pass_body in passes):
+                line = clean.count("\n", 0, start) + 1
+                errors.append(
+                    f"{rel}:{line}: {name} has a repeated pass without a recognizable propagated OutsideTx refusal check; "
+                    'end the pass with outside.require_disposed("the next pass")? (#2015, ADR 0234)'
                 )
         for match in OUTSIDE_TX_RUN_ROOT.finditer(clean):
             depth, end = 0, match.end()
