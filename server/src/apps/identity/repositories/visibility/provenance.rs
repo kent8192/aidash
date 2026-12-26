@@ -129,13 +129,13 @@ async fn load_journal_producers(
 		for row in tx.fetch_all(&sql, convert_values(values)).await? {
 			let kind: String = row.get("resource_kind").map_err(FrameworkError::from)?;
 			let id: Uuid = row.get("resource_id").map_err(FrameworkError::from)?;
-			let producer: Option<Uuid> =
-				row.get("producer_run_id").map_err(FrameworkError::from)?;
-			let relays: Option<Value> = row.get("relay_runs").map_err(FrameworkError::from)?;
-			let mut runs: Vec<Uuid> = relays
-				.map(serde_json::from_value)
-				.transpose()?
-				.unwrap_or_default();
+			let producer: Option<Uuid> = match row.data.get("producer_run_id") {
+				Some(reinhardt::db::backends::QueryValue::Null) => None,
+				_ => Some(row.get("producer_run_id").map_err(FrameworkError::from)?),
+			};
+			let mut runs: Vec<Uuid> =
+				super::super::node_registrations::optional_json(&row, "relay_runs")?
+					.unwrap_or_default();
 			runs.extend(producer);
 			map.insert((kind, id), runs);
 		}
