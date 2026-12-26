@@ -4035,6 +4035,12 @@ class RunFsmGuardTests(unittest.TestCase):
                 "derive_handoff_readiness",
             ),
             (
+                "server/src/apps/identity/services/execution/conductor/migration.rs",
+                "fn holder_idle(source: &Run) -> bool { source.control == RunControl::Active"
+                " && source.lease_owner.is_none() }\n",
+                "derive_handoff_readiness",
+            ),
+            (
                 "crates/aidash-domain/src/topology/work_queue.rs",
                 "pub fn park_for_intervention(&mut self) { self.circuit_breaker.on_logical_failure(); }\n",
                 "circuit_breaker",

@@ -5685,11 +5685,17 @@ def check_journal_outer_edges(root):
     migration = root / "server/src/apps/identity/services/execution/conductor/migration.rs"
     if migration.is_file():
         cleaned = _strip_comments(_without_test_module(migration.read_text()))
-        for match in re.finditer(r"\bsource\.control\s*!=\s*RunControl::Active\b", cleaned):
+        # A positive predicate gating the whole handoff on Active excludes
+        # eligible system pauses just like an early rejection of non-Active.
+        for match in re.finditer(
+            r"\bsource\.control\s*(?:!=\s*RunControl::Active\b|"
+            r"==\s*RunControl::Active\s*&&\s*source\.lease_owner\.is_none\(\))",
+            cleaned,
+        ):
             line = cleaned.count("\n", 0, match.start()) + 1
             errors.append(
                 f"server/src/apps/identity/services/execution/conductor/migration.rs:{line}: "
-                "do not refuse local migration with blanket source.control != RunControl::Active; "
+                "do not refuse local migration with a blanket Active-only gate; "
                 "use typed derive_handoff_readiness (ADR 0227 §6)"
             )
     domain_wq = root / "crates/aidash-domain/src/topology/work_queue.rs"
