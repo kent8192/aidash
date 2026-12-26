@@ -1119,6 +1119,24 @@ impl StepAuthority {
 	}
 }
 
+/// A Subnode tool names several Agents, so a lookup that found nothing repeats
+/// the one that was named. A refusal of the Catalog stays one: an exact version
+/// without a Catalog Approval pauses the Run, as for any other tool.
+fn member_unavailable(named: &EntityRef, error: Error) -> Error {
+	match error {
+		Error::NotFound(_) => Error::ToolRefused(
+			aidash_domain::coordination::Refusal::Subnode(
+				aidash_domain::subnodes::Refusal::MemberUnavailable(format!(
+					"{}@{}",
+					named.id, named.version
+				)),
+			)
+			.refused(),
+		),
+		error => error,
+	}
+}
+
 /// The exact Agent version a Subnode tool names. An Agent without a usable
 /// stable version is reported like an unregistered one, so the Run can correct
 /// the call instead of pausing.
@@ -2027,6 +2045,8 @@ impl WorkerAuthority {
 		use aidash_domain::capabilities::faults::{PodFault, RuntimeGap};
 		use aidash_domain::registry::rules::validate_path;
 
+		use crate::apps::identity::repositories::visibility::records::hides_record;
+
 		let (attachment_id, key) = attachment_copy_ids(&input)?;
 		let remote_attachment = home.download_confirmed_attachment(attachment_id).await?;
 		let mut outer = self.access.write().await;
@@ -2060,7 +2080,7 @@ impl WorkerAuthority {
 				if let Some(first) = sessions::completed_copy(access, key, &call).await? {
 					return match attachment_source(access, run, shared, attachment_id).await {
 						Ok(_) => Ok(first),
-						Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => {
+						Err(error) if hides_record(&error) => {
 							Ok(withheld_attachment_copy(&key.to_string()))
 						}
 						Err(error) => Err(error),
@@ -2141,7 +2161,7 @@ impl WorkerAuthority {
 						access.audit = audit;
 						match readable {
 							Ok(_) => {}
-							Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => {
+							Err(error) if hides_record(&error) => {
 								return Ok(copy_would_disclose());
 							}
 							Err(error) => return Err(error),
@@ -2400,6 +2420,11 @@ impl WorkerAuthority {
 		input: Value,
 	) -> futures_util::future::BoxFuture<'a, Result<Option<Value>>> {
 		Box::pin(async move {
+			if name == "skill_load" {
+				// The Run comes before its Subnode (ADR 0256).
+				crate::apps::execution::models::RunInput::hold_run(access.tx.native_mut(), run.id)
+					.await?;
+			}
 			crate::apps::execution::repositories::subnodes::require_writable(
 				access.tx.native_mut(),
 				run.thread_id,
@@ -4886,21 +4911,30 @@ impl WorkerAuthority {
 		// Only exact versions are recorded (ADR 0199).
 		let mut resolved = input.clone();
 		if let Some(leader) = &mut resolved.leader {
-			*leader = subnode_agent(lease, leader).await?;
+			*leader = subnode_agent(lease, leader)
+				.await
+				.map_err(|error| member_unavailable(leader, error))?;
 		}
 		for agent in &mut resolved.members {
-			*agent = subnode_agent(lease, agent).await?;
+			let named = agent.clone();
+			*agent = subnode_agent(lease, &named)
+				.await
+				.map_err(|error| member_unavailable(&named, error))?;
 			let agent = &*agent;
-			let entry =
-				catalog::tool_entry(lease, agent, "agent.execute", "subnode_create").await?;
-			crate::marketplace::check_pinned(lease, &entry).await?;
-			let snapshot = crate::apps::registry::repositories::bindings::authorized_child(
-				None,
-				lease,
-				&entry,
-				f.store.provider_credentials.is_some(),
-			)
-			.await?;
+			let looked_up = async {
+				let entry =
+					catalog::tool_entry(lease, agent, "agent.execute", "subnode_create").await?;
+				crate::marketplace::check_pinned(lease, &entry).await?;
+				crate::apps::registry::repositories::bindings::authorized_child(
+					None,
+					lease,
+					&entry,
+					f.store.provider_credentials.is_some(),
+				)
+				.await
+			}
+			.await;
+			let snapshot = looked_up.map_err(|error| member_unavailable(&named, error))?;
 			if !snapshot.agent_plugins.is_empty() {
 				return Err(Error::ToolRefused(
 					aidash_domain::coordination::Refusal::Subnode(
@@ -5012,7 +5046,11 @@ impl WorkerAuthority {
 			creator_bindings = Some(bindings);
 		}
 		let added = match command {
-			Command::Add { agent, .. } => Some(subnode_agent(lease, agent).await?),
+			Command::Add { agent, .. } => Some(
+				subnode_agent(lease, agent)
+					.await
+					.map_err(|error| member_unavailable(agent, error))?,
+			),
 			_ => None,
 		};
 		let candidate = match command {
@@ -5029,21 +5067,33 @@ impl WorkerAuthority {
 		};
 		if let Some((candidate, tool)) = candidate {
 			lease.set_node(run.node.clone());
-			let entry = match tool {
-				Some(tool) => catalog::tool_entry(lease, candidate, "agent.execute", tool).await?,
-				None => catalog::entry(lease, candidate, "agent.execute").await?,
+			let looked_up = async {
+				let entry = match tool {
+					Some(tool) => {
+						catalog::tool_entry(lease, candidate, "agent.execute", tool).await?
+					}
+					None => catalog::entry(lease, candidate, "agent.execute").await?,
+				};
+				crate::marketplace::check_pinned(lease, &entry).await?;
+				crate::apps::registry::repositories::bindings::authorized_child(
+					match command {
+						Command::Task { task_model, .. } => task_model.as_ref(),
+						_ => None,
+					},
+					lease,
+					&entry,
+					f.store.provider_credentials.is_some(),
+				)
+				.await
+			}
+			.await;
+			// Only `subnode_add_member` names this Agent; a Task's leader is stored.
+			let snapshot = match command {
+				Command::Add { agent, .. } => {
+					looked_up.map_err(|error| member_unavailable(agent, error))?
+				}
+				_ => looked_up?,
 			};
-			crate::marketplace::check_pinned(lease, &entry).await?;
-			let snapshot = crate::apps::registry::repositories::bindings::authorized_child(
-				match command {
-					Command::Task { task_model, .. } => task_model.as_ref(),
-					_ => None,
-				},
-				lease,
-				&entry,
-				f.store.provider_credentials.is_some(),
-			)
-			.await?;
 			if !snapshot.agent_plugins.is_empty() {
 				return Err(Error::ToolRefused(
 					aidash_domain::coordination::Refusal::Subnode(
