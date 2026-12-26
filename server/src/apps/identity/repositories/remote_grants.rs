@@ -169,7 +169,10 @@ pub(crate) fn task_has_live_receiver() -> SimpleExpr {
 	Expr::exists(
 		Query::select()
 			.expr(Expr::constant_true())
-			.from_as(Alias::new("authorization_remote_execution"), binding.clone())
+			.from_as(
+				Alias::new("authorization_remote_execution"),
+				binding.clone(),
+			)
 			.join(
 				JoinType::InnerJoin,
 				TableRef::table_alias(Alias::new("authorization_remote_grants"), grant.clone()),
