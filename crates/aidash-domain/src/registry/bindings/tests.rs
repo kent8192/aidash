@@ -1333,11 +1333,21 @@ fn canonical_registration_value_ignores_normalization_and_retired_budgets_but_pr
 		"schema_bytes": 16384,
 		"skill_bytes": 32768
 	});
-	with_retired_and_old_norm["config"]["bindings"] = json!([]);
+	with_retired_and_old_norm["config"]["bindings"] = json!([{
+		"kind": "tool",
+		"target": {
+			"registry_deployment": "aidash://node-a",
+			"id": "aidash.capability_unload",
+			"version": "1.0.0"
+		},
+		"alias": "capability_unload",
+		"narrow": {}
+	}]);
 
 	let mut with_new_norm = base.clone();
 	with_new_norm["binding_normalization"] =
 		json!({"schema_version": 1, "bindings": [{"origin": "default"}]});
+	with_new_norm["config"]["bindings"] = json!([]);
 
 	assert_eq!(
 		canonical_registration_value(&base),
@@ -1346,6 +1356,23 @@ fn canonical_registration_value_ignores_normalization_and_retired_budgets_but_pr
 	assert_eq!(
 		canonical_registration_value(&base),
 		canonical_registration_value(&with_new_norm)
+	);
+
+	// Non-retired bindings must remain significant.
+	let mut with_other_binding = base.clone();
+	with_other_binding["config"]["bindings"] = json!([{
+		"kind": "tool",
+		"target": {
+			"registry_deployment": "aidash://node-a",
+			"id": "aidash.file_read",
+			"version": "1.3.0"
+		},
+		"alias": "file_read",
+		"narrow": {}
+	}]);
+	assert_ne!(
+		canonical_registration_value(&base),
+		canonical_registration_value(&with_other_binding)
 	);
 
 	// Caller-authored differences must still produce distinct canonical values.

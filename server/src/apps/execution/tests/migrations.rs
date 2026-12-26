@@ -9169,12 +9169,14 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 	let file_read_version =
 		aidash_domain::registry::QualifiedRef::builtin(deployment, "file_read").version;
 
-	// Build a realistic pre-0138 binding_normalization pinning 1.0.0 exposure tools
-	// including retired capability_unload@1.0.0.
+	// Build an exact pre-0138 binding_normalization pinning 1.0.0 exposure tools
+	// including a single Required `aidash.capability_unload@1.0.0` (deduplicating
+	// any explicit unload binding just as the pre-0138 normalizer did).
 	let pre_0138_normalization = |config: &Value| -> Value {
 		let parsed =
 			aidash_domain::registry::bindings::AgentBindings::from_stored(config.clone()).unwrap();
 		let mut bindings = parsed.normalize(deployment).unwrap();
+		bindings.retain(|item| item.binding.target.id != "aidash.capability_unload");
 		for item in &mut bindings {
 			if matches!(
 				item.binding.target.id.as_str(),
@@ -9199,6 +9201,14 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 				),
 				origin: aidash_domain::registry::bindings::BindingOrigin::Required,
 			},
+		);
+		assert_eq!(
+			bindings
+				.iter()
+				.filter(|item| item.binding.target.id == "aidash.capability_unload")
+				.count(),
+			1,
+			"pre-0138 normalizer records capability_unload exactly once"
 		);
 		serde_json::to_value(aidash_domain::registry::bindings::AgentNormalization {
 			schema_version: aidash_domain::registry::bindings::BINDING_SCHEMA,
@@ -9433,7 +9443,33 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 			.send()
 	};
 
-	// Replay Case A with the canonical post-0138 stripped config, same key, and exact ID/version.
+	// Replay Case A1: exact byte-identical pre-0138 client retransmission (carrying
+	// retired budget keys and explicit capability_unload binding) after a lost ACK.
+	let mut exact_old_retransmit = migrated_agent_pre.clone();
+	exact_old_retransmit
+		.as_object_mut()
+		.unwrap()
+		.remove("binding_normalization");
+	let replay_a_exact = register(key_migrated, &exact_old_retransmit).await.unwrap();
+	assert_eq!(replay_a_exact.status().as_u16(), 200);
+	let replay_a_exact_body: Value = replay_a_exact.json().await.unwrap();
+	assert_eq!(replay_a_exact_body["id"], "migrated-agent");
+	assert_eq!(replay_a_exact_body["version"], "1.0.0");
+
+	// The exact same pre-0138 payload under a NEW idempotency key must still be
+	// strictly refused (no cross-key relaxation of new admissions).
+	let mut new_key_old_payload = exact_old_retransmit.clone();
+	new_key_old_payload["id"] = json!("rejected-new-agent");
+	assert_eq!(
+		register(Uuid::new_v4(), &new_key_old_payload)
+			.await
+			.unwrap()
+			.status()
+			.as_u16(),
+		400
+	);
+
+	// Replay Case A2: documented canonical post-0138 stripped config, same key, and exact ID/version.
 	let stripped_migrated = json!({
 		"id": "migrated-agent",
 		"version": "1.0.0",

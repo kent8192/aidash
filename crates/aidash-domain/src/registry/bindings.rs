@@ -825,9 +825,13 @@ pub fn is_retired_capability_unload(entry: &Entry) -> bool {
 
 /// Canonical view of a serialized Registry `Entry` for idempotency replay and
 /// immutability checks across server-owned `binding_normalization` migrations
-/// (ADR 0272). Strips the read-only server-derived `binding_normalization` and
-/// retired pre-0138 deferred budget keys on Agents while preserving every
-/// caller-authored field verbatim.
+/// (ADR 0272). Strips only the read-only server-derived `binding_normalization`
+/// and fields retired by migration 0138 (deferred budget keys and explicit
+/// `aidash.capability_unload` bindings, normalizing an empty `bindings` array)
+/// on Agents while preserving every other caller-authored field verbatim.
+/// Used only when comparing against an already-stored matching `(tenant,
+/// principal, key)` or `(tenant, id, version)` record; new admissions remain
+/// strictly validated.
 pub fn canonical_registration_value(value: &Value) -> Value {
 	let mut canonical = value.clone();
 	if let Some(obj) = canonical.as_object_mut()
@@ -842,12 +846,17 @@ pub fn canonical_registration_value(value: &Value) -> Value {
 					exposure.remove(retired);
 				}
 			}
-			if config
-				.get("bindings")
-				.and_then(Value::as_array)
-				.is_some_and(Vec::is_empty)
-			{
-				config.remove("bindings");
+			if let Some(bindings) = config.get_mut("bindings").and_then(Value::as_array_mut) {
+				bindings.retain(|binding| {
+					binding
+						.get("target")
+						.and_then(|target| target.get("id"))
+						.and_then(Value::as_str)
+						!= Some("aidash.capability_unload")
+				});
+				if bindings.is_empty() {
+					config.remove("bindings");
+				}
 			}
 		}
 	}

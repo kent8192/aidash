@@ -15,7 +15,10 @@ because PostgreSQL validation function bodies and ordinality-preserving JSONB
 array rewrites have no typed Reinhardt operations. Deploy upgraded binaries
 across all workers before admitting new post-0138 `deferred@1` Runs (pre-0138
 binaries still expect `aidash.capability_unload` and `1.0.0` exposure pins in
-`BindingSnapshot::validate()`). Reversal guards against post-0138 `1.1.0` Agent
+`BindingSnapshot::validate()`). Reversal is an offline/quiesced operation: stop
+all writers and admissions before reversing, and never restart pre-0138 binaries
+during post-0138 writes, because table scans alone do not fence concurrent
+admissions. Reversal guards against post-0138 `1.1.0` Agent
 normalizations in `public.registry`, `public.registry_requests`, and
 `public.agent_drafts` and against post-0138 `deferred@1` Runs in
 `public.task_executions` (or pre-0150 `public.runs`) with SQLSTATE `55000`, and
