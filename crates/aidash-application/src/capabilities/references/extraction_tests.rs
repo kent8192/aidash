@@ -523,9 +523,21 @@ async fn a_runner_with_room_again_clears_the_reason_it_waited_for() {
 	{
 		let mut state = shared.0.lock().unwrap();
 		assert_eq!(state.record.data["extraction_state"], "runner_disk_full");
+		assert!(state.record.data["disk_retry_at"].as_i64().unwrap() > Utc::now().timestamp());
 		state.runner = Runner::Completes;
 	}
+	pass(&shared).await.unwrap();
+	{
+		let mut state = shared.0.lock().unwrap();
+		assert!(state.sent.is_empty());
+		state.record.data["disk_retry_at"] = json!(0);
+	}
 	let record = drive_until_ready(&shared).await;
+	assert_eq!(
+		shared.0.lock().unwrap().sent,
+		vec![Uuid::from_u128(9).to_string()]
+	);
+	assert!(record.data["disk_retry_at"].is_null());
 	assert_eq!(record.data["extraction_state"], "ready");
 	assert_eq!(record.data["extraction_reason"], Value::Null);
 }

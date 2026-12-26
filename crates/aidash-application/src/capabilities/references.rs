@@ -463,6 +463,19 @@ impl extraction::OneShotPort for ExtractionTarget<'_, '_, '_> {
 
 /// Whether a Runner refusal says its state volume has no room for the
 /// document; the extraction waits and retries, naming the volume.
+fn wait_for_disk(record: &mut Record, reason: String) {
+	// Persist the wait so a new worker does not immediately upload again.
+	let seconds = record.data["disk_retry_seconds"]
+		.as_i64()
+		.unwrap_or(5)
+		.saturating_mul(2)
+		.clamp(10, 300);
+	record.data["disk_retry_seconds"] = json!(seconds);
+	record.data["disk_retry_at"] = json!(Utc::now().timestamp() + seconds);
+	record.data["extraction_state"] = json!("runner_disk_full");
+	record.data["extraction_reason"] = json!(format!("{reason}. Retrying in {seconds} seconds."));
+}
+
 fn disk_full(error: &Error) -> Option<String> {
 	(error.runner_code() == Some(&ExecutionPodErrorCode::RunnerDiskFull)).then(|| error.to_string())
 }
@@ -531,6 +544,15 @@ pub async fn drive(
 		record.data["extraction_state"] = json!("admission_disabled");
 		return scope.update(outside, &mut record).await;
 	}
+	if limits.admission && record.data["extraction_state"] == "runner_disk_full" {
+		if record.data["disk_retry_at"]
+			.as_i64()
+			.is_some_and(|at| at > Utc::now().timestamp())
+		{
+			return Ok(());
+		}
+		record.data["disk_retry_at"] = Value::Null;
+	}
 	let health = if limits.admission {
 		match repository.verified_health(outside).await {
 			Ok(health) => health,
@@ -580,8 +602,7 @@ pub async fn drive(
 				let Some(reason) = disk_full(&error) else {
 					return Err(error);
 				};
-				record.data["extraction_state"] = json!("runner_disk_full");
-				record.data["extraction_reason"] = json!(reason);
+				wait_for_disk(&mut record, reason);
 				return scope.update(outside, &mut record).await;
 			}
 		};
@@ -608,6 +629,10 @@ pub async fn drive(
 		record.data["instance"] = health["instance"].clone();
 		record.data["dispatch_pending"] = json!(true);
 		record.data["document_job"] = json!(job);
+		if record.data["extraction_state"] == "runner_disk_full" {
+			record.data["disk_retry_seconds"] = Value::Null;
+			record.data["extraction_state"] = Value::Null;
+		}
 		record.data["extraction_reason"] = Value::Null;
 		return scope.update(outside, &mut record).await;
 	}
@@ -666,6 +691,7 @@ pub async fn drive(
 			Ok(observed) => {
 				// There is room again, so an earlier wait no longer applies.
 				if record.data["extraction_state"] == "runner_disk_full" {
+					record.data["disk_retry_seconds"] = Value::Null;
 					record.data["extraction_state"] = Value::Null;
 					record.data["extraction_reason"] = Value::Null;
 				}
@@ -677,8 +703,7 @@ pub async fn drive(
 				let Some(reason) = disk_full(&error) else {
 					return Err(error);
 				};
-				record.data["extraction_state"] = json!("runner_disk_full");
-				record.data["extraction_reason"] = json!(reason);
+				wait_for_disk(&mut record, reason);
 				return scope.update(outside, &mut record).await;
 			}
 		}

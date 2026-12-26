@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use std::{
 	fs::{self, File},
 	io::{Read, Seek, SeekFrom, Write},
-	os::unix::fs::OpenOptionsExt,
+	os::unix::fs::{MetadataExt, OpenOptionsExt},
 	path::{Path, PathBuf},
 	time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -419,46 +419,57 @@ impl Controller {
 		}
 		let root = self.isolated_root();
 		mkdir(&root).map_err(unwritten)?;
-		if let Some(limit) = self.config.get("staging_bytes").and_then(V::as_u64) {
-			let mut staged = 0u64;
-			if let Ok(entries) = fs::read_dir(&root) {
-				for entry in entries.flatten() {
-					let path = entry.path();
-					if path
-						.file_name()
-						.and_then(|n| n.to_str())
-						.is_some_and(|n| n.ends_with(".input"))
-						&& let Ok(meta) = fs::metadata(&path)
-					{
-						staged = staged.saturating_add(meta.len());
-					}
-				}
-			}
-			let wanted = staged.saturating_add(incoming);
-			if wanted > limit {
-				let measured = format!("would hold {wanted} staged bytes (limit {limit})");
-				return Err(disk_full_err(&root, &measured));
+		let stat = rustix::fs::statvfs(&root).map_err(|_| unavailable())?;
+		let total = u128::from(stat.f_blocks) * u128::from(stat.f_frsize);
+		if total == 0 {
+			return Err(unavailable());
+		}
+		let used =
+			u128::from(stat.f_blocks.saturating_sub(stat.f_bfree)) * u128::from(stat.f_frsize);
+		let available = u128::from(stat.f_bavail) * u128::from(stat.f_frsize);
+		let limit_pct = u128::from(
+			self.config["disk_limit_percent"]
+				.as_u64()
+				.unwrap_or(RUNNER_DISK_LIMIT_PERCENT),
+		);
+		let wanted = used + u128::from(incoming);
+		let full = wanted * 100 > limit_pct * total || u128::from(incoming) > available;
+		let budget = self.config["staging_bytes"].as_u64();
+		if !full && budget.is_none() {
+			return Ok(());
+		}
+		let mut staged = 0_u64;
+		let mut largest = 0_u64;
+		for entry in fs::read_dir(&root).map_err(|_| unavailable())? {
+			let entry = entry.map_err(|_| unavailable())?;
+			if entry.path().extension().is_some_and(|ext| ext == "input") {
+				let size = match entry.metadata() {
+					Ok(meta) => meta.len(),
+					Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+					Err(_) => return Err(unavailable()),
+				};
+				staged = staged.saturating_add(size);
+				largest = largest.max(size);
 			}
 		}
-		if let Ok(st) = rustix::fs::statvfs(&root) {
-			let total = u128::from(st.f_blocks) * u128::from(st.f_frsize);
-			let used = u128::from(st.f_blocks.saturating_sub(st.f_bfree)) * u128::from(st.f_frsize);
-			let limit_pct = u128::from(
-				self.config
-					.get("disk_limit_percent")
-					.and_then(V::as_u64)
-					.unwrap_or(RUNNER_DISK_LIMIT_PERCENT),
-			);
-			let wanted = used + u128::from(incoming);
-			if total > 0 && wanted * 100 > limit_pct * total {
+		let projected = staged.saturating_add(incoming);
+		if full || budget.is_some_and(|limit| projected > limit) {
+			// Keep other uploads' sizes in operator logs, out of Tenant responses.
+			let device = fs::metadata(&root).map_err(|_| unavailable())?.dev();
+			tracing::warn!(path = %root.display(), device, used = %used, total = %total,
+				available = %available, limit_pct = %limit_pct, incoming, staged, largest,
+				"document staging refused; check the journal mount and free space");
+			let measured = if let Some(limit) = budget.filter(|limit| projected > *limit) {
+				format!("would hold {projected} staged bytes (limit {limit})")
+			} else {
 				let share = wanted * 10_000 / total;
-				let measured = format!(
-					"would be {}.{:02}% used (limit {limit_pct}%)",
+				format!(
+					"would be {}.{:02}% used (limit {limit_pct}%) after adding {incoming} bytes, {available} bytes available. Check the journal mount and free space",
 					share / 100,
 					share % 100
-				);
-				return Err(disk_full_err(&root, &measured));
-			}
+				)
+			};
+			return Err(disk_full_err(&root, &measured));
 		}
 		Ok(())
 	}
