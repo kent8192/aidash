@@ -190,6 +190,7 @@ struct State {
 	/// The agent model's `reasoning_passback`, omitted when `None` (#942).
 	reasoning_passback: Option<bool>,
 	/// Reasoning each ordinary response carries (#942).
+	response_activity: Vec<Value>,
 	response_reasoning: Option<aidash_domain::provider::reasoning::Reasoning>,
 	provider_configs: Mutex<Vec<ModelConfig>>,
 	/// The summarizer is approved at reservation but revoked during its call.
@@ -2156,6 +2157,7 @@ impl ModelProvider for Backend {
 				cache_read_tokens: Some(150),
 				..Default::default()
 			},
+			provider_activity: self.0.response_activity.clone(),
 			reasoning: self.0.response_reasoning.clone(),
 			..Default::default()
 		})
@@ -2290,6 +2292,7 @@ fn fixture() -> Fixture {
 		summary_truncations: Mutex::new(0),
 		model_reasoning: false,
 		reasoning_passback: None,
+		response_activity: Vec::new(),
 		response_reasoning: None,
 		provider_configs: Mutex::new(vec![]),
 		revoke_summarizer: false,
