@@ -130,6 +130,12 @@ pub struct Cluster {
 	/// Force-remove this Pod on `delete()` instead of setting a deletion
 	/// timestamp, simulating disappearance after cleanup intent is recorded.
 	pub evict_on_delete: Arc<Mutex<Option<String>>>,
+	/// Return this Kubernetes API status code on the next isolated `operation-*`
+	/// Pod `create()` without inserting a Pod.
+	pub refuse_isolated_create: Arc<Mutex<Option<u16>>>,
+	/// Return a non-API transport error on the next isolated `operation-*` Pod
+	/// `create()` without inserting a Pod.
+	pub fail_isolated_create_ambiguous: Arc<AtomicBool>,
 	pub claim_deletion: Gate,
 	/// The next Pod patch returns a Pod whose deletion has started.
 	pub delete_on_patch: Arc<AtomicBool>,
@@ -380,6 +386,17 @@ impl KubeTransport for Cluster {
 	}
 	async fn create(&self, pod: &Pod) -> Result<Pod> {
 		pass(&self.pod_creation).await;
+		if pod.name_any().starts_with("operation-") {
+			if let Some(code) = self.refuse_isolated_create.lock().unwrap().take() {
+				return Err(api_error(code));
+			}
+			if self
+				.fail_isolated_create_ambiguous
+				.swap(false, Ordering::SeqCst)
+			{
+				anyhow::bail!("simulated transport failure during isolated Pod create");
+			}
+		}
 		let replaced = self.replace_claim_on_create.lock().unwrap().take();
 		if let Some(claim) = replaced {
 			self.recreate_claim(&claim);

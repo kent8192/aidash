@@ -269,6 +269,58 @@ fn initialize(root: &Path) -> io::Result<Index> {
 	})
 }
 
+/// Kubernetes API status codes on `POST .../pods` that definitively prove
+/// the API server rejected creation before persisting a Pod in etcd.
+///
+/// Explicitly excludes `408` (RequestTimeout), `409` (Conflict/AlreadyExists,
+/// which may indicate an existing Pod), `429`, all `5xx` responses, and all
+/// non-API transport errors so ambiguous outcomes stay fail-closed.
+fn is_definitive_pod_create_refusal_code(code: u16) -> bool {
+	matches!(code, 400 | 401 | 403 | 404 | 405 | 413 | 415 | 422)
+}
+
+pub(crate) fn definitive_pod_create_refusal(error: &anyhow::Error) -> Option<(u16, String)> {
+	match error.downcast_ref::<kube::Error>() {
+		Some(kube::Error::Api(status)) if is_definitive_pod_create_refusal_code(status.code) => {
+			let reason = if !status.reason.is_empty() {
+				status.reason.clone()
+			} else {
+				status.message.clone()
+			};
+			Some((status.code, reason))
+		}
+		_ => None,
+	}
+}
+
+/// An intent file is resolved only when it holds a valid durable
+/// `refused_no_create` proof with a definitive Kubernetes API status code.
+/// Any pending, legacy, corrupt, or mismatched intent fails closed.
+fn intent_file_unresolved(path: &Path, expected_op: Option<Uuid>) -> bool {
+	let Ok(record) = read(path) else {
+		return true;
+	};
+	if record["state"] != "refused_no_create" {
+		return true;
+	}
+	let valid_code = record["kube_status_code"]
+		.as_u64()
+		.and_then(|code| u16::try_from(code).ok())
+		.is_some_and(is_definitive_pod_create_refusal_code);
+	let valid_attempt = record["attempt_id"]
+		.as_str()
+		.and_then(|s| Uuid::parse_str(s).ok())
+		.is_some();
+	let valid_op = match expected_op {
+		Some(op) => record["operation_id"] == op.to_string(),
+		None => record["operation_id"]
+			.as_str()
+			.and_then(|s| Uuid::parse_str(s).ok())
+			.is_some(),
+	};
+	!(valid_code && valid_attempt && valid_op)
+}
+
 fn mismatch() -> Failure {
 	conflict("allocation receipt identity mismatch")
 }
@@ -716,13 +768,62 @@ impl Controller {
 	/// for an isolated Pod, so a crash before `register_allocation()` cannot
 	/// interpret missing allocation + missing Pod as proof that nothing started
 	/// (ADR 0237 / #2194).
-	pub(crate) fn record_isolated_create_intent(&self, operation: Uuid) -> anyhow::Result<()> {
+	///
+	/// Fails closed if an older unresolved intent already exists for this
+	/// operation so a later attempt can never overwrite or clear it.
+	pub(crate) async fn record_isolated_create_intent(
+		&self,
+		operation: Uuid,
+	) -> anyhow::Result<Uuid> {
+		let _lock = self.allocation_lock.lock().await;
 		let path = self.isolated_intent_path(operation);
+		if path.try_exists()? && intent_file_unresolved(&path, Some(operation)) {
+			anyhow::bail!("unresolved isolated create intent already exists for {operation}");
+		}
+		let attempt_id = Uuid::new_v4();
 		save(
 			&path,
 			&json!({
 				"operation_id": operation.to_string(),
+				"attempt_id": attempt_id.to_string(),
 				"pod_name": format!("operation-{operation}"),
+				"state": "pending",
+			}),
+		)?;
+		Ok(attempt_id)
+	}
+
+	/// Persist durable proof that Kubernetes definitively rejected creation
+	/// for this exact create attempt without creating a Pod.
+	pub(crate) async fn record_isolated_create_refusal(
+		&self,
+		operation: Uuid,
+		attempt_id: Uuid,
+		status_code: u16,
+		reason: &str,
+	) -> anyhow::Result<()> {
+		anyhow::ensure!(
+			is_definitive_pod_create_refusal_code(status_code),
+			"HTTP status {status_code} is not a definitive no-create refusal"
+		);
+		let _lock = self.allocation_lock.lock().await;
+		let path = self.isolated_intent_path(operation);
+		let existing = read(&path)?;
+		anyhow::ensure!(
+			existing["operation_id"] == operation.to_string()
+				&& existing["attempt_id"] == attempt_id.to_string()
+				&& existing["state"] == "pending",
+			"isolated create intent does not match active attempt"
+		);
+		save(
+			&path,
+			&json!({
+				"operation_id": operation.to_string(),
+				"attempt_id": attempt_id.to_string(),
+				"pod_name": format!("operation-{operation}"),
+				"state": "refused_no_create",
+				"kube_status_code": status_code,
+				"kube_reason": reason,
 			}),
 		)?;
 		Ok(())
@@ -740,17 +841,18 @@ impl Controller {
 	/// nor for an unresolved isolated create intent.
 	pub(crate) fn isolated_stop_pending(&self, operation: Option<Uuid>) -> Reply<bool> {
 		let intent_pending = match operation {
-			Some(op) => self
-				.isolated_intent_path(op)
-				.try_exists()
-				.map_err(|_| unavailable())?,
+			Some(op) => {
+				let path = self.isolated_intent_path(op);
+				path.try_exists().map_err(|_| unavailable())?
+					&& intent_file_unresolved(&path, Some(op))
+			}
 			None => {
 				let dir = self.isolated_intent_dir();
 				if dir.try_exists().map_err(|_| unavailable())? {
-					files(&dir)
-						.map_err(|_| unavailable())?
-						.iter()
-						.any(|path| path.extension().is_some_and(|ext| ext == "json"))
+					files(&dir).map_err(|_| unavailable())?.iter().any(|path| {
+						path.extension().is_some_and(|ext| ext == "json")
+							&& intent_file_unresolved(path, None)
+					})
 				} else {
 					false
 				}
@@ -1059,5 +1161,59 @@ mod tests {
 		assert_eq!(&result, r);
 		pod["status"]["containerStatuses"][0]["restartCount"] = json!(1);
 		assert!(provider_receipt(r, &pod).is_none());
+	}
+
+	#[tokio::test]
+	async fn older_unresolved_intent_cannot_be_cleared_by_subsequent_refusal() {
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path();
+		let _ = initialize(root).unwrap();
+		let op = Uuid::new_v4();
+		let path = root.join("isolated-intents").join(format!("{op}.json"));
+		let attempt_1 = Uuid::new_v4();
+		save(
+			&path,
+			&json!({
+				"operation_id": op.to_string(),
+				"attempt_id": attempt_1.to_string(),
+				"pod_name": format!("operation-{op}"),
+				"state": "pending",
+			}),
+		)
+		.unwrap();
+		assert!(intent_file_unresolved(&path, Some(op)));
+
+		// A forged or non-definitive status code (409) stays unresolved.
+		let bad_409 = root.join("isolated-intents").join("bad-409.json");
+		save(
+			&bad_409,
+			&json!({
+				"operation_id": op.to_string(),
+				"attempt_id": attempt_1.to_string(),
+				"pod_name": format!("operation-{op}"),
+				"state": "refused_no_create",
+				"kube_status_code": 409,
+				"kube_reason": "AlreadyExists",
+			}),
+		)
+		.unwrap();
+		assert!(intent_file_unresolved(&bad_409, Some(op)));
+
+		// A valid definitive 422 refusal proof resolves only that operation's intent.
+		let good_422 = root.join("isolated-intents").join("good-422.json");
+		save(
+			&good_422,
+			&json!({
+				"operation_id": op.to_string(),
+				"attempt_id": attempt_1.to_string(),
+				"pod_name": format!("operation-{op}"),
+				"state": "refused_no_create",
+				"kube_status_code": 422,
+				"kube_reason": "Invalid",
+			}),
+		)
+		.unwrap();
+		assert!(!intent_file_unresolved(&good_422, Some(op)));
+		assert!(intent_file_unresolved(&good_422, Some(Uuid::new_v4())));
 	}
 }

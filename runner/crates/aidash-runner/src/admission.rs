@@ -328,10 +328,24 @@ impl Controller {
 			let _starting = starting.lock().await;
 			// A stop that found no Pod has already answered that none runs.
 			ensure!(!self.isolated_cancelled(id), "cancelled before its start");
-			if has_origin {
-				self.record_isolated_create_intent(id)?;
-			}
-			let created = self.kube.create(&pod).await?;
+			let attempt_id = if has_origin {
+				Some(self.record_isolated_create_intent(id).await?)
+			} else {
+				None
+			};
+			let created = match self.kube.create(&pod).await {
+				Ok(created) => created,
+				Err(error) => {
+					if let Some(attempt_id) = attempt_id
+						&& let Some((code, reason)) =
+							crate::allocation::definitive_pod_create_refusal(&error)
+					{
+						self.record_isolated_create_refusal(id, attempt_id, code, &reason)
+							.await?;
+					}
+					return Err(error);
+				}
+			};
 			self.register_allocation(&created).await?;
 			created
 		};

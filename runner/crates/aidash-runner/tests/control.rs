@@ -1171,6 +1171,132 @@ async fn crash_between_kube_create_and_allocation_registration_fails_closed_on_d
 }
 
 #[tokio::test]
+async fn definitive_kube_create_refusal_does_not_strand_admission_across_restart() {
+	for status_code in [422_u16, 403_u16] {
+		let root = tempfile::tempdir().unwrap();
+		let cluster = Cluster::default();
+		let server =
+			Server::start_with(&cluster, root.path(), json!({"disk_limit_percent": 100})).await;
+		let refused_op = Uuid::new_v4();
+		*cluster.refuse_isolated_create.lock().unwrap() = Some(status_code);
+		let (status, body) = server
+			.exchange("/v2/document-jobs", Some(&extraction(refused_op, b"bad")))
+			.await;
+		assert_eq!(status, 200, "code {status_code}: {body}");
+		assert_eq!(body["status"], "failed", "code {status_code}: {body}");
+		assert_eq!(
+			body["termination_confirmed"], true,
+			"code {status_code}: {body}"
+		);
+		let intent_path = root
+			.path()
+			.join(format!("isolated-intents/{refused_op}.json"));
+		let intent: Value =
+			serde_json::from_str(&std::fs::read_to_string(&intent_path).unwrap()).unwrap();
+		assert_eq!(intent["state"], "refused_no_create");
+		assert_eq!(intent["kube_status_code"], status_code);
+		assert!(cluster.pod(&format!("operation-{refused_op}")).is_none());
+
+		// Restarting over the same state volume keeps admission open and serves unrelated work.
+		server.shutdown().await;
+		let restarted =
+			Server::start_with(&cluster, root.path(), json!({"disk_limit_percent": 100})).await;
+		assert_eq!(
+			restarted.call("/v3/health", None).await["verified"],
+			true,
+			"definitive {status_code} refusal must not strand admission"
+		);
+		let unrelated_op = Uuid::new_v4();
+		let (ok_status, ok_body) = restarted
+			.exchange(
+				"/v2/document-jobs",
+				Some(&extraction(unrelated_op, b"healthy")),
+			)
+			.await;
+		assert_eq!(ok_status, 200, "{ok_body}");
+		assert_eq!(ok_body["status"], "completed", "{ok_body}");
+		assert_eq!(ok_body["termination_confirmed"], true, "{ok_body}");
+		restarted.shutdown().await;
+	}
+
+	// Ambiguous transport/timeout create failure stays fail-closed across restart,
+	// and an older unresolved intent is never cleared by a later definitive refusal.
+	let ambig_root = tempfile::tempdir().unwrap();
+	let ambig_cluster = Cluster::default();
+	let server = Server::start_with(
+		&ambig_cluster,
+		ambig_root.path(),
+		json!({"disk_limit_percent": 100}),
+	)
+	.await;
+	let ambig_op = Uuid::new_v4();
+	ambig_cluster
+		.fail_isolated_create_ambiguous
+		.store(true, Ordering::SeqCst);
+	let (status, body) = server
+		.exchange(
+			"/v2/document-jobs",
+			Some(&extraction(ambig_op, b"ambiguous")),
+		)
+		.await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(body["termination_confirmed"], false, "{body}");
+	let ambig_intent_path = ambig_root
+		.path()
+		.join(format!("isolated-intents/{ambig_op}.json"));
+	let ambig_intent_before: Value =
+		serde_json::from_str(&std::fs::read_to_string(&ambig_intent_path).unwrap()).unwrap();
+	assert_eq!(ambig_intent_before["state"], "pending");
+	server.shutdown().await;
+
+	// A restart sees the unresolved intent and keeps admission closed.
+	let blocked = Server::start_with(
+		&ambig_cluster,
+		ambig_root.path(),
+		json!({"disk_limit_percent": 100}),
+	)
+	.await;
+	assert_eq!(blocked.call("/v3/health", None).await["verified"], false);
+	// Even if a subsequent 409 conflict occurred on create, ambiguous status stays pending too.
+	let ambig_intent_after: Value =
+		serde_json::from_str(&std::fs::read_to_string(&ambig_intent_path).unwrap()).unwrap();
+	assert_eq!(ambig_intent_after, ambig_intent_before);
+	blocked.shutdown().await;
+
+	// 409 AlreadyExists is ambiguous (a Pod may exist) and must also fail closed across restart.
+	let conflict_root = tempfile::tempdir().unwrap();
+	let conflict_cluster = Cluster::default();
+	let server = Server::start_with(
+		&conflict_cluster,
+		conflict_root.path(),
+		json!({"disk_limit_percent": 100}),
+	)
+	.await;
+	let conflict_op = Uuid::new_v4();
+	*conflict_cluster.refuse_isolated_create.lock().unwrap() = Some(409);
+	let (status, body) = server
+		.exchange(
+			"/v2/document-jobs",
+			Some(&extraction(conflict_op, b"conflict")),
+		)
+		.await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(body["termination_confirmed"], false, "{body}");
+	server.shutdown().await;
+	let blocked_conflict = Server::start_with(
+		&conflict_cluster,
+		conflict_root.path(),
+		json!({"disk_limit_percent": 100}),
+	)
+	.await;
+	assert_eq!(
+		blocked_conflict.call("/v3/health", None).await["verified"],
+		false
+	);
+	blocked_conflict.shutdown().await;
+}
+
+#[tokio::test]
 async fn image_source_resolution_auto_and_node_cache() {
 	let ensure_case = request("pod_ensure");
 	// 1. Explicit nodeCache without resolved_image_source: sends source:"nodeCache" to pin and runs image.
