@@ -18,9 +18,13 @@ Clamp the guest and probe process limits to the inherited finite hard ceiling (#
 
 ## Versions and restarts
 
-Negotiate SemVer and required capabilities independently at five boundaries. The server negotiates with the Runner. The Runner negotiates separately with the Pod helper, Node guard, Sandbox and ACP. Every peer must share the Runner's major version for its boundary. A Pod helper also sends its version in every receipt. Accept additive minor changes and ignore unknown fields. Version durable journal and receipt formats independently of each other and of the wire protocols.
+The server uses the versioned HTTP routes and typed contracts in [ADR 0236](0236-isolate-runner-cargo-workspace-and-retain-python-execution-boundary.md). The Runner advertises a `RunnerManifest` in health responses for diagnostics. The server checks the Task Pod ensure receipt for `aidash-runner/3` and uses the capabilities of the individual API where provided, such as the External Agent profile modes. It does not negotiate the whole Runner manifest before placement (#2233).
 
-Check advertised versions and capabilities before placement. After start, verify the actual peers' evidence against the placement requirements before admitting work. A mismatch blocks new work. Continue supervising accepted commands and honoring stops.
+The Runner negotiates SemVer and required capabilities separately with the Pod helper, Node guard, Sandbox and ACP. Each peer must share the Runner's major version for its boundary. A Pod helper also sends its version in every receipt. Accept additive minor changes to manifests and ignore unknown manifest fields. Version durable journal and receipt formats independently of each other and of the wire protocols.
+
+A request that identifies work must preserve the meaning of every field used to compare retries. The Runner rejects unknown fields in `JobRequest` and its nested job and call. Dropping an unknown field before computing the digest could make two different External Agent requests look identical. Deploy readers that understand a new request field before senders use it. The protocol test `a_job_with_an_unread_part_is_refused` covers this rule.
+
+After start, verify the actual peers' evidence against the placement requirements before admitting work. A mismatch blocks new work. Continue supervising accepted commands and honoring stops.
 
 These rules hold when the Runner restarts or is replaced:
 
