@@ -23,6 +23,7 @@ import urllib.request
 import uuid
 
 import tool_call_approvals
+from run_causes import run_explanation
 
 ROOT = Path(__file__).resolve().parent.parent
 TERMINAL = ("COMPLETED", "FAILED", "CANCELLED")
@@ -184,7 +185,7 @@ def evaluate(call, node, model, profile, fixture=None, report=None, endpoint=Non
         return {
             "variant": variant, "agent": {"id": agent_id, "version": "1.0.0"}, "exposure_policy": policy,
             "thread": thread, "task": task, "run_id": run["id"], "phase": run["phase"],
-            "error": run.get("error"), "state_error": run.get("state_error"), "step": run.get("step"),
+            "error": run_explanation(run), "state_error": run.get("state_error"), "step": run.get("step"),
             "timed_out": timed_out, "compactions": context.get("compactions"),
             "provider_usage": {
                 "observed_requests": len(per_request),

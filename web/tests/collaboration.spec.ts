@@ -3707,7 +3707,7 @@ for (const failMessage of [false, true]) {
       run_id: "829cb342-d2c8-43e4-99c2-0dbe96bc4f70",
       phase: "THINKING",
       control: "PAUSED",
-      error: null,
+      causes: {},
       declinable_call: {
         call: "829cb342-d2c8-43e4-99c2-0dbe96bc4f70:5:0",
         tool: "task_delegate",
@@ -5163,13 +5163,19 @@ for (const locale of ["ja-JP", "en-US"] as const) {
       expires_at: new Date(Date.now() + 3600000).toISOString(),
       revoked: false,
     };
+    const pausedCauses = {
+      current_wait: {
+        kind: "person",
+        detail: "Remote execution requires attention.",
+      },
+    };
     const execution: Record<string, unknown> = {
       grant_id: grant.id,
       admission_id: "829cb342-d2c8-43e4-99c2-0dbe96bc4f70",
       run_id: "829cb342-d2c8-43e4-99c2-0dbe96bc4f70",
       phase: "THINKING",
       control: "PAUSED",
-      error: "The context Summary Allowance is exhausted",
+      causes: pausedCauses,
       context_reason: "summary_allowance_exhausted",
       summary_exhaustion: {
         pause_id: pauseId,
@@ -5236,7 +5242,7 @@ for (const locale of ["ja-JP", "en-US"] as const) {
         execution.control = "ACTIVE";
         execution.context_reason = null;
         execution.summary_exhaustion = null;
-        execution.error = null;
+        execution.causes = {};
         return route.fulfill({ json: execution });
       }
       return route.fallback();
@@ -5288,6 +5294,7 @@ for (const locale of ["ja-JP", "en-US"] as const) {
 
     // 2. Explicit exhaustion: shows diagnostics, offers neither manual recompaction nor resume.
     execution.control = "PAUSED";
+    execution.causes = pausedCauses;
     execution.context_reason = "summary_allowance_exhausted";
     execution.summary_exhaustion = {
       pause_id: pauseId,
@@ -5334,7 +5341,7 @@ for (const locale of ["ja-JP", "en-US"] as const) {
     // 4. Legacy summary_unavailable: preserves ordinary Resume with no recompact action.
     execution.context_reason = "summary_unavailable";
     execution.summary_exhaustion = null;
-    execution.error = null;
+    execution.causes = {};
     await refresh.click();
     await expect(
       panel.getByRole("button", {

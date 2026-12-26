@@ -1796,6 +1796,23 @@ class RunnerTest(unittest.TestCase):
         experiment.token = "subject"
         return experiment
 
+    def test_terminal_cause_classifies_overflow_even_after_a_retry(self):
+        node = FakeNode(["FAILED"])
+        reason = "Mandatory context cannot fit the model window"
+
+        def failed(method, path, body, token, timeout=None):
+            status, payload = node.call(method, path, body, token)
+            if method == "GET" and path == "/api/executions/run-1":
+                payload["run"]["causes"] = {"last_transient_error": "provider",
+                                            "terminal_cause": {"kind": "harness_failure", "detail": reason}}
+            return status, payload
+
+        experiment = self.experiment(node)
+        experiment.api = runner.Api(failed, "deployment-administrator")
+        observed = runner.run_task(experiment.api, experiment, self.planned, 1, {"id": "a", "version": "1.0.0"})
+        self.assertEqual(observed["error"], reason)
+        self.assertEqual(evaluation.classify(self.planned["task"], observed, {}), "overflow_failure")
+
     def test_fixture_step_limit_cancels_a_loop_and_keeps_usage(self):
         node = FakeNode(["THINKING"])
         clock = Clock()
@@ -1951,7 +1968,7 @@ class RunnerTest(unittest.TestCase):
         self.assertTrue(node.cancelled)
         self.assertTrue(observed["interrupted"])
 
-    def blocked_run(self, active_phase, context_reason, reason=""):
+    def blocked_run(self, active_phase, context_reason, reason="", wait=None):
         """Run a Run that reports `recovery.context_reason` while `active_phase`; return node, clock and result."""
         node = FakeNode([active_phase])
 
@@ -1961,6 +1978,8 @@ class RunnerTest(unittest.TestCase):
                 payload["run"]["recovery"] = {"context_reason": context_reason}
                 if reason:
                     payload["run"]["state_error"] = reason
+                if wait:
+                    payload["run"]["causes"] = {"current_wait": {"kind": "person", "detail": wait}}
             return status, payload
 
         clock = Clock()
@@ -1988,6 +2007,11 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(graded["error"], reason, "preserve the authoritative pre-cancellation cause")
         self.assertEqual(graded["outcome"], "unresolved")
         self.assertEqual(graded["context_reason"], "context_unreducible")
+
+    def test_cancel_preserves_the_current_context_wait(self):
+        _, _, graded = self.blocked_run("THINKING", "context_unreducible", wait="Reduce pinned context")
+        self.assertEqual(graded["phase"], "CANCELLED")
+        self.assertEqual(graded["error"], "Reduce pinned context")
 
     def test_a_run_without_a_context_reason_still_times_out(self):
         for recovery in (None, {}, {"context_reason": None}):

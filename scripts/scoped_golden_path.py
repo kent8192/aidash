@@ -59,6 +59,7 @@ class PeerProxy:
         self.commands = collections.defaultdict(list)
         self.timings = collections.defaultdict(list)
         self.unavailable = threading.Event()
+        self.rejected_grants = set()
         self.blocked = threading.Event()
         self.release = threading.Event()
         self.armed = None
@@ -99,6 +100,8 @@ class PeerProxy:
                             proxy.armed = None
                     if proxy.unavailable.is_set():
                         code, payload = 503, b'{"error":"acceptance peer outage"}'
+                        with proxy.lock:
+                            proxy.rejected_grants.add(body.get("grant_id"))
                     else:
                         headers = {key: value for key, value in self.headers.items() if key.lower() not in ("host", "content-length", "connection")}
                         request = urllib.request.Request(proxy.upstream + self.path, data=raw, headers=headers)
@@ -139,6 +142,18 @@ class PeerProxy:
         self.release.set()
         self.server.shutdown()
         self.server.server_close()
+
+
+def wait_for_peer_outage(home, grant, read_run):
+    """A past retry survives recovery. Require this grant's 503 and a current Home wait."""
+    def blocked():
+        with home.lock:
+            if grant not in home.rejected_grants:
+                return False
+        wait = read_run()["causes"].get("current_wait")
+        return wait is not None and wait["kind"] == "node"
+
+    wait_for(blocked, timeout=90, label="scoped Worker fails closed during peer outage")
 
 
 class Providers:
@@ -336,7 +351,7 @@ def verify(base_a, base_b, node_a, node_b, worker, provider_socket, launch_worke
                 stalled = run()
                 commands = {name: len(attempts) for (owner, name), attempts in home.commands.items() if owner == grant}
                 timings = {name: {"total": round(sum(values), 3), "max": max(values)} for (owner, name), values in home.timings.items() if owner == grant}
-                return f"phase={stalled['phase']}, step={stalled['step']}, error={stalled.get('error')}, model_calls={fixture.model_calls[scenario]}, Home commands={commands}, RPC seconds={timings}, peer_errors={home.errors}, provider_errors={fixture.errors}"
+                return f"phase={stalled['phase']}, step={stalled['step']}, causes={stalled['causes']}, model_calls={fixture.model_calls[scenario]}, Home commands={commands}, RPC seconds={timings}, peer_errors={home.errors}, provider_errors={fixture.errors}"
 
             # Completion also includes the external-action approval continuation.
             if not home.blocked.wait(RECOVERY_BUDGET_SECONDS):
@@ -358,7 +373,10 @@ def verify(base_a, base_b, node_a, node_b, worker, provider_socket, launch_worke
             assert worker.pid != old_pid
 
             if scenario == "peer-outage-recovery":
-                wait_for(lambda: run().get("error"), timeout=90, label="scoped Worker fails closed during peer outage")
+                try:
+                    wait_for_peer_outage(home, grant, run)
+                except AssertionError as error:
+                    raise AssertionError(f"{error}; {progress()}") from None
                 assert fixture.model_calls[scenario] == before_calls
                 assert not any(effect["scenario"] == scenario for effect in fixture.effects.values())
                 home.unavailable.clear()

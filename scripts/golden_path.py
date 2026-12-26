@@ -290,7 +290,7 @@ def diagnose(base, token, tenant, thread, database, psql):
 
     # The database answers even when the API is too slow to (#386).
     for label, query in [
-        ("runs", "SELECT id, agent_id, phase, control, step, coalesce(error, ''), pending_human_request_id FROM task_executions ORDER BY updated_at"),
+        ("runs", "SELECT id, agent_id, phase, control, step, causes, pending_human_request_id FROM task_executions ORDER BY updated_at"),
         ("human requests", "SELECT run_id, kind, left(prompt, 160), response IS NOT NULL, coalesce(answered_by, ''), to_char(created_at, 'HH24:MI:SS') FROM human_requests ORDER BY created_at"),
         ("decision count", "SELECT count(*) FROM authorization_decisions"),
         ("decisions by action", "SELECT action, count(*) FROM authorization_decisions GROUP BY action ORDER BY 2 DESC LIMIT 15"),
@@ -313,7 +313,7 @@ def diagnose(base, token, tenant, thread, database, psql):
             for run in page_items(base, f"/api/tasks/{task}/executions", token):
                 detail = api_request(base, f"/api/executions/{run['id']}", token=token)["run"]
                 response = ((detail.get("state") or {}).get("data") or {}).get("response") or {}
-                show(f"run {run['id']}", {**{key: detail.get(key) for key in ("agent_id", "phase", "control", "step", "error")}, "tool_calls": response.get("tool_calls")})
+                show(f"run {run['id']}", {**{key: detail.get(key) for key in ("agent_id", "phase", "control", "step", "causes", "state_error")}, "tool_calls": response.get("tool_calls")})
         show("policy", api_request(base, f"/api/authorization/{tenant}", token=token))
         node, _ = default_node(base, tenant, token=token)
         show("catalog", api_request(base, f"/api/authorization/{tenant}/catalog?node={node}", token=token))
