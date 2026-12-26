@@ -330,6 +330,7 @@ struct State {
 	goal_verified_reads: Mutex<VecDeque<Vec<aidash_domain::goal::evidence::VerifiedReadDigest>>>,
 	goal_verified_publications:
 		Mutex<VecDeque<Vec<aidash_domain::goal::evidence::VerifiedPublicationDigest>>>,
+	goal_outside_versions: Mutex<VecDeque<Vec<aidash_domain::deliverable::OutsideVersion>>>,
 }
 impl Backend {
 	fn record(&self, name: &'static str) {
@@ -1943,6 +1944,13 @@ impl ExecutionEnvironment for Backend {
 			.unwrap()
 			.pop_front()
 			.unwrap_or_default();
+		let outside_versions = self
+			.0
+			.goal_outside_versions
+			.lock()
+			.unwrap()
+			.pop_front()
+			.unwrap_or_default();
 		let attachments = attachment_digests
 			.iter()
 			.map(|digest| aidash_domain::goal::evidence::Attachment {
@@ -1956,6 +1964,7 @@ impl ExecutionEnvironment for Backend {
 			attachment_digests,
 			verified_reads,
 			verified_publications,
+			outside_versions,
 			commands: goal
 				.map(aidash_domain::goal::evidence::named_commands)
 				.unwrap_or_default()
@@ -2444,6 +2453,7 @@ fn fixture() -> Fixture {
 		goal_attachment_digests: Mutex::new(VecDeque::new()),
 		goal_verified_reads: Mutex::new(VecDeque::new()),
 		goal_verified_publications: Mutex::new(VecDeque::new()),
+		goal_outside_versions: Mutex::new(VecDeque::new()),
 	}));
 	Fixture { backend, run }
 }

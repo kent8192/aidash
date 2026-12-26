@@ -191,15 +191,9 @@ impl Executor<'_> {
 					content_digest: format!("{}:{}", image.source_digest, image.page_image),
 				});
 			}
-			let mut verified_publications = evidence.verified_publications.clone();
-			for outside in &evidence.outside_versions {
-				verified_publications.push(
-					aidash_domain::goal::evidence::VerifiedPublicationDigest {
-						destination: format!("{}:{}", outside.system, outside.item),
-						content_digest: outside.version.clone(),
-					},
-				);
-			}
+			// Only host-verified publication content digests count toward
+			// progress (ADR 0238 §4); caller-supplied `OutsideVersion` notes
+			// remain deliverable/validity context only.
 			budget.record_not_yet(
 				&LogicalJudgmentKey {
 					subject: JudgmentSubject::StandaloneRun {
@@ -213,7 +207,7 @@ impl Executor<'_> {
 					evidence: Some(evidence),
 					attachment_digests: &evidence.attachment_digests,
 					verified_reads: &verified_reads,
-					verified_publications: &verified_publications,
+					verified_publications: &evidence.verified_publications,
 				}),
 			)?;
 			progress.consecutive_not_yet = budget.stalled();

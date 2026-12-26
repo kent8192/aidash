@@ -398,6 +398,82 @@ async fn verified_read_and_publication_digests_reset_stalled_budget_and_survive_
 }
 
 #[tokio::test]
+async fn opaque_outside_version_note_does_not_reset_stalled_while_verified_publication_digest_does()
+{
+	use aidash_domain::deliverable::OutsideVersion;
+	use aidash_domain::goal::evidence::VerifiedPublicationDigest;
+
+	let mut fixture = goal_fixture();
+	fixture.backend.0.goal_replies.lock().unwrap().extend([
+		r#"{"verdict":"not_yet","reason":"Round 1"}"#.into(),
+		r#"{"verdict":"not_yet","reason":"Round 2 opaque note"}"#.into(),
+		r#"{"verdict":"not_yet","reason":"Round 3 verified publish"}"#.into(),
+	]);
+	let note = |version: &str| {
+		vec![OutsideVersion {
+			system: "github".into(),
+			item: "org/repo#1".into(),
+			version: version.into(),
+			url: None,
+		}]
+	};
+	fixture
+		.backend
+		.0
+		.goal_outside_versions
+		.lock()
+		.unwrap()
+		.extend([note("v1"), note("v2"), note("v2")]);
+	fixture
+		.backend
+		.0
+		.goal_verified_publications
+		.lock()
+		.unwrap()
+		.extend([
+			vec![VerifiedPublicationDigest {
+				destination: "reports/out.md".into(),
+				content_digest: "pub-sha-fixed-1".into(),
+			}],
+			vec![VerifiedPublicationDigest {
+				destination: "reports/out.md".into(),
+				content_digest: "pub-sha-fixed-1".into(),
+			}],
+			vec![VerifiedPublicationDigest {
+				destination: "reports/out.md".into(),
+				content_digest: "pub-sha-updated-2".into(),
+			}],
+		]);
+
+	// Round 1: baseline.
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 1);
+
+	// Round 2: caller changed OutsideVersion.version from v1 to v2 with unchanged verified bytes -> MUST NOT reset stalled.
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 2);
+
+	// Round 3: host-verified publication content digest changed -> resets stalled to 1.
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 1);
+	assert_eq!(
+		fixture
+			.run
+			.context
+			.goal_judging
+			.budget
+			.as_ref()
+			.unwrap()
+			.total(),
+		3
+	);
+	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+}
+
+#[tokio::test]
 async fn impossible_goal_settles_with_a_failed_task_and_one_message() {
 	let mut fixture = goal_fixture();
 	fixture
