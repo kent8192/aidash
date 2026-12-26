@@ -882,7 +882,11 @@ impl Controller {
 					}),
 				)
 				.map_err(unwritten)?;
-				std::fs::remove_file(expired).map_err(|_| unavailable())?;
+				match std::fs::remove_file(expired) {
+					Ok(()) => {}
+					Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+					Err(_) => return Err(unavailable()),
+				}
 			}
 		}
 		Ok(())

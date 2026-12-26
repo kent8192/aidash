@@ -587,6 +587,90 @@ async fn expired_python_cells_conflict_while_pre_start_refusals_stay_refused() {
 	assert!(!command(rig.root.path(), &py_id).exists());
 }
 
+#[tokio::test]
+async fn expired_python_session_recovers_and_concurrent_expiry_never_fails_fresh_work() {
+	// 1. An ended Python interpreter older than 7 days expires cleanly and lets
+	// a fresh cell without expected_session_id start a new session, while a
+	// cell pinned to the expired session receives `session_reset`.
+	let mut rig = Rig::new().await;
+	rig.running().await;
+	let first = accepted(&rig.server, &request("python_start")).await;
+	let old_session = first["operation_id"].as_str().unwrap().to_owned();
+	rig.cluster.finish(&old_session);
+	ends_as(&rig, &old_session, "stopped").await;
+	end_runner(&mut rig).await;
+	rewrite(rig.root.path(), &old_session, |r| {
+		r["status"] = json!("completed");
+		r["terminal_at"] = json!(1);
+	});
+	rig.server = Server::start(&rig.cluster, rig.root.path()).await;
+
+	let mut pinned = request("python_cell");
+	pinned["body"]["operation_id"] = json!(Uuid::new_v4().to_string());
+	pinned["body"]["expected_session_id"] = json!(old_session);
+	refused(&rig.server, &pinned, "session_reset").await;
+	assert!(
+		command(rig.root.path(), &old_session)
+			.with_extension("expired")
+			.exists()
+	);
+
+	let mut fresh_cell = request("python_cell");
+	let fresh_cell_id = Uuid::new_v4().to_string();
+	fresh_cell["body"]["operation_id"] = json!(fresh_cell_id);
+	fresh_cell["body"]
+		.as_object_mut()
+		.unwrap()
+		.remove("expected_session_id");
+	accepted(&rig.server, &fresh_cell).await;
+	let new_session = command_record(rig.root.path(), &fresh_cell_id)["session_operation_id"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	assert_ne!(new_session, old_session);
+
+	// 2. Concurrent shell + Python submissions observing an aged terminal
+	// record serialize cleanup under `execution_lock`, leaving one durable
+	// tombstone without failing either fresh submission.
+	let (mut rig2, aged_id) = commanded().await;
+	rig2.cluster.finish(&aged_id);
+	ends_as(&rig2, &aged_id, "stopped").await;
+	end_runner(&mut rig2).await;
+	rewrite(rig2.root.path(), &aged_id, |r| {
+		r["status"] = json!("completed");
+		r["terminal_at"] = json!(1);
+	});
+	rig2.server = Server::start(&rig2.cluster, rig2.root.path()).await;
+
+	let mut shell_req = request("command_submit");
+	let shell_new_id = Uuid::new_v4().to_string();
+	shell_req["body"]["operation_id"] = json!(shell_new_id);
+	shell_req["body"]["code"] = json!("echo fresh-shell");
+
+	let mut py_req = request("python_cell");
+	let py_new_id = Uuid::new_v4().to_string();
+	py_req["body"]["operation_id"] = json!(py_new_id);
+	py_req["body"]["run_id"] = json!("run-concurrent-expiry");
+	py_req["body"]
+		.as_object_mut()
+		.unwrap()
+		.remove("expected_session_id");
+
+	let (shell_res, py_res) = tokio::join!(
+		accepted(&rig2.server, &shell_req),
+		accepted(&rig2.server, &py_req),
+	);
+	assert_eq!(shell_res["operation_id"], shell_new_id);
+	assert_eq!(py_res["operation_id"], py_new_id);
+	assert!(!command(rig2.root.path(), &aged_id).exists());
+	assert!(
+		command(rig2.root.path(), &aged_id)
+			.with_extension("expired")
+			.exists()
+	);
+	refused(&rig2.server, &request("command_submit"), "command_conflict").await;
+}
+
 fn stop_of(operation: &str) -> Value {
 	let mut stop = request("command_result");
 	stop["path"] = json!(stop["path"].as_str().unwrap().replace("/result", "/stop"));
