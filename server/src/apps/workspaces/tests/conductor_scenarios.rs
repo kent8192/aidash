@@ -1220,7 +1220,7 @@ async fn no_handoff_before_goal_and_question_goes_to_the_requester(
 			),
 			call(
 				"human_request",
-				json!({"kind":"QUESTION","prompt":"Which report?"}),
+				json!({"kind":"INFORMATION_REQUEST","prompt":"Which report?"}),
 			),
 		],
 	)
@@ -1252,7 +1252,7 @@ async fn no_handoff_before_goal_and_question_goes_to_the_requester(
 	assert!(
 		scenario.requests.lock().unwrap()[2]["messages"]
 			.to_string()
-			.contains("there is no participant to ask")
+			.contains("Omitting the participant field sends the question to the requester")
 	);
 }
 
