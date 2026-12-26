@@ -95,6 +95,10 @@ pub struct Cluster {
 	pub interactive_permission: Arc<AtomicBool>,
 	pub received_permission_answers: Arc<Mutex<Vec<String>>>,
 	pub incompatible_peer: Option<&'static str>,
+	/// What the helper returns for `aidash-pod-helper foldscope`.
+	pub foldscope: Arc<Mutex<Option<Value>>>,
+	/// Operations whose `result` completes with exit code 0 instead of `stopped` (143).
+	pub completed_ok_for: Arc<Mutex<HashSet<String>>>,
 	pub commands: Arc<Mutex<Vec<Vec<String>>>>,
 	/// How long each command run by `exec` may take, in the order they ran.
 	pub deadlines: Arc<Mutex<Vec<Duration>>>,
@@ -783,7 +787,11 @@ impl KubeTransport for Cluster {
 		} else if cmd.contains("usage-layer") {
 			json!({"bytes":4096})
 		} else if cmd.contains("foldscope") {
-			json!({"threads":[],"duties":[],"root":[]})
+			self.foldscope
+				.lock()
+				.unwrap()
+				.clone()
+				.unwrap_or_else(|| json!({"threads":[],"duties":[],"root":[]}))
 		} else if cmd.contains("aidash-acp") {
 			json!({"status":"stopped","reason":"cancelled"})
 		} else if r
@@ -841,6 +849,8 @@ impl KubeTransport for Cluster {
 					json!({"protocol_version":"2.1.0","operation_id":id,"run_id":run,"status":"termination_unconfirmed"})
 				} else if self.leaves_processes.lock().unwrap().as_ref() == Some(id) {
 					json!({"protocol_version":"2.1.0","operation_id":id,"run_id":run,"status":"completed","stdout":"","stderr":"","exit_code":0,"truncated":false,"left_running":format!("{id}.left")})
+				} else if self.completed_ok_for.lock().unwrap().contains(id) {
+					json!({"protocol_version":"2.1.0","operation_id":id,"run_id":run,"status":"completed","stdout":"b2sK","stderr":"","exit_code":0,"truncated":false})
 				} else {
 					json!({"protocol_version":"2.1.0","operation_id":id,"run_id":run,"status":"stopped","stdout":"c2F2ZWQ=","stderr":"","exit_code":143,"truncated":false})
 				};
