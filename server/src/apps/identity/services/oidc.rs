@@ -308,6 +308,23 @@ pub(crate) async fn validate_session_identity(
 	.await
 }
 
+pub(crate) async fn check_browser_session(
+	outside: &mut aidash_application::OutsideTx,
+	authority: &dyn aidash_application::ports::accounts::Authority,
+	identity: Uuid,
+	remote_session: Uuid,
+	recheck: aidash_application::ports::accounts::Recheck,
+) -> Result<()> {
+	outside
+		.exclusive(async || {
+			authority
+				.check_interactive(identity, remote_session, recheck)
+				.await
+		})
+		.await?;
+	Ok(())
+}
+
 async fn validate_session_identity_with_recheck(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
@@ -324,15 +341,19 @@ async fn validate_session_identity_with_recheck(
 	// for the origin's, so the account is checked online as before.
 	let mut account_recheck = aidash_application::ports::accounts::Recheck::Online;
 	if let Some(authority) = &f.config.common_auth {
-		use aidash_application::ports::accounts::Authority as _;
 		let remote_session = session
 			.provider_sid
 			.as_deref()
 			.and_then(|sid| Uuid::parse_str(sid).ok())
 			.ok_or(Error::Unauthorized)?;
-		authority
-			.check_interactive(session.identity_id(), remote_session, recheck)
-			.await?;
+		check_browser_session(
+			outside,
+			authority.as_ref(),
+			session.identity_id(),
+			remote_session,
+			recheck,
+		)
+		.await?;
 		account_recheck = recheck;
 	}
 	crate::bootstrap::dashboard_authority(f)
@@ -1655,7 +1676,7 @@ impl BrowserOrigin {
 				} else {
 					identity::validate_dashboard_status(Some(status))?;
 				}
-				session.current(tx, lock).await
+				session.current_local(tx, lock).await
 			}
 			OriginCredential::HostToken(hash) => {
 				if status.2.is_some() {

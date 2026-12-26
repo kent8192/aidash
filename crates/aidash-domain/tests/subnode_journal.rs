@@ -639,6 +639,7 @@ fn admission_and_serialized_replay_use_the_applied_topology() {
 				request_id: expected.clone(),
 			})],
 			words: vec![Said {
+				producers: Vec::new(),
 				by: Writer::Unrecorded,
 				text: "[request_id: fake]\nquestion".into(),
 			}],
