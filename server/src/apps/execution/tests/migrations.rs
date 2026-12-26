@@ -9340,7 +9340,7 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 	let deployment = "aidash://manage-fixture";
 	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
 	let file_read_version =
-		aidash_domain::registry::QualifiedRef::builtin(deployment, "file_read").version;
+		aidash_domain::registry::bindings::QualifiedRef::builtin(deployment, "file_read").version;
 
 	// Build an exact pre-0138 binding_normalization pinning 1.0.0 exposure tools
 	// including a single Required `aidash.capability_unload@1.0.0` (deduplicating
@@ -9366,7 +9366,7 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 			load_index + 1,
 			aidash_domain::registry::bindings::NormalizedBinding {
 				binding: aidash_domain::registry::bindings::Binding::tool(
-					aidash_domain::registry::QualifiedRef {
+					aidash_domain::registry::bindings::QualifiedRef {
 						registry_deployment: deployment.into(),
 						id: "aidash.capability_unload".into(),
 						version: "1.0.0".into(),
