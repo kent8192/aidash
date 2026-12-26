@@ -314,6 +314,35 @@ async fn promptly<T>(call: impl Future<Output = Reply<T>>) -> T {
 }
 
 #[tokio::test]
+async fn a_legacy_document_is_neither_absent_nor_available_for_resubmission() {
+	let root = tempfile::tempdir().unwrap();
+	let controller = admitted(&RaceKube::default(), root.path()).await;
+	let op = Uuid::new_v4();
+	let path = root.path().join(format!("{op}.json"));
+	let previous = json!({"operation_id":op,"status":"running","termination_confirmed":false});
+	save(&path, &previous).unwrap();
+	for result in [
+		controller.document(op).await,
+		controller.cancel_document(op, None).await,
+		controller
+			.submit_document(extraction(op, b"hello", 5))
+			.await,
+	] {
+		assert_eq!(
+			result.unwrap_err().code(),
+			&ExecutionPodErrorCode::PodUnavailable
+		);
+	}
+	assert_eq!(read(&path).unwrap(), previous);
+	assert!(
+		!controller
+			.isolated_root()
+			.join(format!("document-{op}.json"))
+			.exists()
+	);
+}
+
+#[tokio::test]
 async fn worker_settlement_preserves_confirmed_cancellation_receipt() {
 	let root = tempfile::tempdir().unwrap();
 	let controller = admitted(&RaceKube::default(), root.path()).await;
