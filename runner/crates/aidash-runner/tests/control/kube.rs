@@ -65,6 +65,7 @@ pub struct Cluster {
 	pub fail_probe: Arc<AtomicBool>,
 	pub guest_limit: Arc<Mutex<Option<u64>>>,
 	pub sampled_threads: Arc<Mutex<Option<(u64, u64)>>>,
+	pub leak_fork_limit: Arc<AtomicBool>,
 	pub fail_image_probe: Arc<AtomicBool>,
 	pub fail_stop_for: Arc<Mutex<Option<String>>>,
 	/// The command that ends by itself, leaving processes, just before its stop.
@@ -97,6 +98,10 @@ pub struct Cluster {
 	pub interactive_permission: Arc<AtomicBool>,
 	pub received_permission_answers: Arc<Mutex<Vec<String>>>,
 	pub incompatible_peer: Option<&'static str>,
+	/// Enforce exact `(pod_uid, container_name, container_id, area_id, epoch, image)`
+	/// match against the latest admitted `v2_limits` identity on `terminate` (like real NodeGuard).
+	pub strict_guard_identity: Arc<AtomicBool>,
+	admitted_guards: Arc<Mutex<HashMap<String, Value>>>,
 	/// What the helper returns for `aidash-pod-helper foldscope`.
 	pub foldscope: Arc<Mutex<Option<Value>>>,
 	/// Operations whose `result` completes with exit code 0 instead of `stopped` (143).
@@ -682,6 +687,12 @@ impl KubeTransport for Cluster {
 			self.guard_requests.lock().unwrap().push(payload.clone());
 			match payload["action"].as_str() {
 				Some("v2_limits") => {
+					if let Some(uid) = payload["pod_uid"].as_str() {
+						self.admitted_guards
+							.lock()
+							.unwrap()
+							.insert(uid.to_owned(), payload.clone());
+					}
 					let n = self.guest_limit.lock().unwrap().unwrap_or(128);
 					json!({"host_tasks":64 + n * 3,"guest_processes":n,"swap_bytes":0})
 				}
@@ -696,6 +707,12 @@ impl KubeTransport for Cluster {
 					json!({"capacity_bytes":4294967296_u64,"used_bytes":1073741824_u64,"available_bytes":3221225472_u64})
 				}
 				Some("limits") => {
+					if let Some(uid) = payload["pod_uid"].as_str() {
+						self.admitted_guards
+							.lock()
+							.unwrap()
+							.insert(uid.to_owned(), payload.clone());
+					}
 					payload["swap_bytes"] = json!(0);
 					payload
 				}
@@ -704,7 +721,28 @@ impl KubeTransport for Cluster {
 					payload
 				}
 				Some("read") => json!({"data":"MS4w"}),
-				Some("terminate") => json!({"termination_confirmed":true}),
+				Some("terminate") => {
+					if self.strict_guard_identity.load(Ordering::SeqCst) {
+						let confirmed = payload["pod_uid"]
+							.as_str()
+							.and_then(|uid| self.admitted_guards.lock().unwrap().get(uid).cloned())
+							.is_some_and(|admitted| {
+								[
+									"pod_uid",
+									"container_name",
+									"container_id",
+									"area_id",
+									"epoch",
+									"image",
+								]
+								.iter()
+								.all(|k| admitted[k] == payload[k])
+							});
+						json!({"termination_confirmed": confirmed})
+					} else {
+						json!({"termination_confirmed":true})
+					}
+				}
 				_ => json!({}),
 			}
 		} else if r.command.get(1).is_some_and(|s| s == "supervise") {
@@ -731,7 +769,14 @@ impl KubeTransport for Cluster {
 			json!({"pod_uid":r.command[2],"memory_bytes":4096,"memory_limit":2147483648_u64,"threads":threads,"process_limit":limit})
 		} else if r.command.get(1).is_some_and(|s| s == "probe") {
 			let n = self.guest_limit.lock().unwrap().unwrap_or(128);
-			let ceiling = if r.command.last().unwrap() == "user" {
+			let leaked = self.leak_fork_limit.load(Ordering::SeqCst)
+				&& self
+					.commands
+					.lock()
+					.unwrap()
+					.iter()
+					.any(|cmd| cmd.last().is_some_and(|arg| arg == "user-fork"));
+			let ceiling = if !leaked && r.command.last().unwrap() == "user" {
 				n
 			} else {
 				n.min(64)
@@ -767,7 +812,10 @@ impl KubeTransport for Cluster {
 			}
 			let fenced = {
 				let mut wiped = self.wiped_clears.lock().unwrap();
-				if op == "clear_thread" {
+				if op == "wipe_thread" {
+					assert!(payload["ticket"].is_string());
+				}
+				if matches!(op, "clear_thread" | "wipe_thread") {
 					let counted = payload["clears"].as_u64();
 					*wiped = (*wiped).max(counted.expect("a wipe carries its count"));
 				}
@@ -784,7 +832,7 @@ impl KubeTransport for Cluster {
 					json!({"matches":[{"path":"a","line":1,"text":"needle"}],"truncated":false})
 				}
 				"usage" => json!({"bytes":2048}),
-				"clear_thread" => json!({"cleared":true}),
+				"clear_thread" | "wipe_thread" => json!({"cleared":true}),
 				_ => panic!("unexpected file operation {op}"),
 			};
 			if fenced {

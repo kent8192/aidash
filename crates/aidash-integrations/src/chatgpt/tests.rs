@@ -490,3 +490,28 @@ async fn refresh_discovery_failure_is_safe_to_retry_before_dispatch() {
 		Err(RefreshFailure::Unavailable(_))
 	));
 }
+
+#[test]
+fn empty_picker_distinguishes_missing_limits_from_hidden_and_invalid_models() {
+	let (models, excluded) = listed(
+		serde_json::from_value(json!({"models":[
+			{"slug":"hidden","visibility":"hide"},
+			{"slug":"bad/../slug","visibility":"list"},
+			{"slug":"no-limit","visibility":"list","context_window":272000},
+			{"slug":"zero","visibility":"list","max_output_tokens":0},
+			{"slug":"overflow","visibility":"list","max_output_tokens":4294967296_u64}
+		]}))
+		.unwrap(),
+	);
+	assert!(models.is_empty());
+	assert_eq!(
+		excluded,
+		CatalogExclusions {
+			received: 5,
+			hidden: 1,
+			invalid_id: 1,
+			missing_output_limit: 1,
+			invalid_output_limit: 2,
+		}
+	);
+}
