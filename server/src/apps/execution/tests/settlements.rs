@@ -2498,3 +2498,173 @@ async fn abandon_across_a_crash(database: DatabaseFixture, run: Record) {
 	assert!(early_rec.early_abandonment);
 	assert!(!late_rec.early_abandonment);
 }
+
+/// ADR 0253 Section 3: a continued Task may hand on an Outside Version
+/// from its earlier attempt, but cannot create another producing identity for it.
+#[rstest]
+fn continued_task_hands_over_earlier_outside_version_without_reproducing_it(
+	database: DatabaseFuture,
+	run: Record,
+) {
+	const STACK: usize = 64 * 1024 * 1024;
+	std::thread::Builder::new()
+		.stack_size(STACK)
+		.spawn(move || {
+			tokio::runtime::Builder::new_multi_thread()
+				.worker_threads(2)
+				.thread_stack_size(STACK)
+				.enable_all()
+				.build()
+				.unwrap()
+				.block_on(async move { outside_version_origin(database.await, run).await });
+		})
+		.unwrap()
+		.join()
+		.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn outside_version_origin(database: DatabaseFixture, run: Record) {
+	use crate::apps::execution::repositories::deliverables;
+	use aidash_domain::{
+		deliverable::{Completion, OutsideVersion},
+		run_state::RunEventKind,
+		settlement::DeliverableBinding,
+	};
+	let (store, acme, _blobs) = setup_store(&database).await;
+	let thread = store
+		.create_thread(&acme, "alice", "Outside Origin")
+		.await
+		.unwrap();
+	let task = store
+		.create_task(
+			&acme,
+			thread.id,
+			&new_task("Report", None, None),
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	let worker = Uuid::new_v4();
+	let (run_id, owner) = insert_running_run(&database, &store, run, &task, worker).await;
+	let first = OutsideVersion {
+		system: "Notebook".into(),
+		item: "sample".into(),
+		version: "revision-1".into(),
+		url: None,
+	};
+	let second = OutsideVersion {
+		version: "revision-2".into(),
+		..first.clone()
+	};
+	let repo = SettlementRepository {
+		store: store.clone(),
+	};
+	let mut first_id = None;
+
+	for (index, note) in [first.clone(), second.clone()].into_iter().enumerate() {
+		let run = store.run(&acme, run_id).await.unwrap();
+		let attempt = AttemptId::for_run(run_id, index as u32);
+		assert_eq!(
+			AttemptId::for_run(run_id, run.context.completion_attempt),
+			attempt
+		);
+		let mut tx = store.pool.begin(&acme).await.unwrap();
+		// The production note ledger stores the invocation key and pinned version.
+		deliverables::record(tx.as_mut(), &run, &format!("{run_id}:{index}:0"), &note)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+
+		let key = format!("outside-origin:{index}");
+		let mut completion = Completion::new(task.id, &key, "Done.".into(), None);
+		// The production collector uses this Task-wide read.
+		completion.deliverable.outside_versions =
+			store.outside_versions(&acme, task.id).await.unwrap();
+		assert_eq!(
+			completion.deliverable.outside_versions,
+			if index == 0 {
+				vec![first.clone()]
+			} else {
+				vec![first.clone(), second.clone()]
+			}
+		);
+		let (ended, completion) = store
+			.complete_from_run(
+				&acme,
+				task.id,
+				&owner,
+				&key,
+				&completion,
+				crate::store::Publication::by(run_id, false),
+				None,
+				&[],
+			)
+			.await
+			.unwrap();
+		assert_eq!(ended.status, TaskStatus::Completed);
+		let settlement = repo.latest_for_task(&acme, task.id).await.unwrap().unwrap();
+		assert_eq!(settlement.outcome().attempt_id(), Some(attempt));
+		let mut tx = store.pool.begin(&acme).await.unwrap();
+		let graph = lineage::load_graph_in(tx.as_mut(), "acme", task.id)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		let handed = graph.handed_over(completion.message_id);
+		let output = settlement
+			.produced_deliverables()
+			.iter()
+			.find(|output| {
+				graph
+					.bindings_for(output.id())
+					.contains(&DeliverableBinding::OutsideVersion {
+						deliverable_id: output.id(),
+						version: note.clone(),
+					})
+			})
+			.expect("new note is recorded at its producing attempt");
+		assert_eq!(output.kind(), DeliverableKind::OutsideReference);
+		assert_eq!(output.producer_attempt(), attempt);
+		assert_eq!(graph.produced().get(&output.id()), Some(output));
+		if let Some(first_id) = first_id {
+			assert_eq!(handed, BTreeSet::from([first_id, output.id()]));
+			assert_eq!(
+				settlement.produced_deliverables(),
+				std::slice::from_ref(output)
+			);
+			assert_eq!(
+				graph.bindings_for(first_id),
+				&[DeliverableBinding::OutsideVersion {
+					deliverable_id: first_id,
+					version: first.clone(),
+				}]
+			);
+		} else {
+			assert_eq!(handed, BTreeSet::from([output.id()]));
+			assert_eq!(
+				settlement.produced_deliverables(),
+				std::slice::from_ref(output)
+			);
+			first_id = Some(output.id());
+
+			// End the Run after Home completion, then use the production restart
+			// used by accepted Root continuations. The fixture supplies the
+			// already accepted continuation and reopens its Task, not an HTTP/UI gate.
+			let mut run = store.run(&acme, run_id).await.unwrap();
+			run.state = RunState::Completed(TerminalState {});
+			run.context.final_completion = Some(Box::new(completion));
+			let ended_run = store
+				.save_run(&acme, &run, worker, RunEventKind::Completed)
+				.await
+				.unwrap();
+			start(&store, task.id, &owner).await;
+			let mut tx = store.pool.begin(&acme).await.unwrap();
+			let restarted = goals::restart(tx.as_mut(), ended_run, Uuid::new_v4())
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+			assert_eq!(restarted.id, run_id);
+			assert_eq!(restarted.context.completion_attempt, 1);
+		}
+	}
+}
