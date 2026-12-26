@@ -1244,9 +1244,8 @@ impl WorkerAuthority {
 		let mut slot = self.access.write().await;
 		let lease = slot.active_mut()?;
 		lease.set_node(run.node.clone());
-		// As for task_assign, pin the requester-visible Catalog before the
-		// nested tool transaction inherits its lock and admission set.
-		catalog::list_in(lease, &Default::default()).await?;
+		// The nested transaction admits each Participant under its own restrictions.
+		catalog::pin_for_delegation(lease).await?;
 		use crate::apps::execution::models::subnode_journal::batch;
 		let result = batch::retry!(async {
 			let mut access = Access::under_lease(slot.active_ref()?).await?;

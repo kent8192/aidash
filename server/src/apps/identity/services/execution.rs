@@ -4821,7 +4821,7 @@ impl WorkerAuthority {
 		let mut slot = self.access.write().await;
 		let lease = slot.active_mut()?;
 		// Read potential references under the outer lease before opening the mutation transaction.
-		catalog::list_in(lease, &Search::default()).await?;
+		catalog::pin_for_delegation(lease).await?;
 		let mut access = Access::under_lease(lease).await?;
 		let target = lease.delegation_task_read(task, &run.metadata()).await?;
 		if target.thread_id == run.thread_id && target.task_model.is_none() {

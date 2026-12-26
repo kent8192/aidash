@@ -242,7 +242,24 @@ async fn current_definition(
 	}
 	Ok(entry)
 }
+
 pub async fn list(scope: &mut dyn CatalogScope, search: &Search) -> Result<Vec<Entry>> {
+	walk(scope, Walk::Discover(search)).await
+}
+
+/// Lock the versions a delegated Run may need before opening its transaction. The
+/// delegate may be the only subject named by a restriction (ADR 0095). This returns
+/// no definitions and grants no use: `admit` still checks each actual direct user.
+pub async fn pin_for_delegation(scope: &mut dyn CatalogScope) -> Result<()> {
+	walk(scope, Walk::PinForDelegation).await.map(|_| ())
+}
+
+enum Walk<'a> {
+	Discover(&'a Search),
+	PinForDelegation,
+}
+
+async fn walk(scope: &mut dyn CatalogScope, purpose: Walk<'_>) -> Result<Vec<Entry>> {
 	if !scope.lease_holds_locks() {
 		scope.distribution_lock().await?;
 	}
@@ -257,23 +274,33 @@ pub async fn list(scope: &mut dyn CatalogScope, search: &Search) -> Result<Vec<E
 			id: entry.id.clone(),
 			version: entry.version.clone(),
 		};
+		if scope.inherited_lease()
+			&& !scope.approved(&reference)
+			&& !crate::registry::system::can_admit_without_catalog_approval(&entry)
+		{
+			continue;
+		}
 		let direct_user = scope.direct_user(&reference);
-		if (!scope.inherited_lease()
-			|| scope.approved(&reference)
-			|| crate::registry::system::can_admit_without_catalog_approval(&entry))
-			&& scope.permits_restriction(&reference, &direct_user).await?
-			&& scope.active(&entry).await?
-			&& search.matches(&entry)
-			&& scope
+		let visible = scope.permits_restriction(&reference, &direct_user).await?;
+		if !visible && (scope.inherited_lease() || matches!(purpose, Walk::Discover(_))) {
+			continue;
+		}
+		if !scope.active(&entry).await?
+			|| matches!(purpose, Walk::Discover(search) if !search.matches(&entry))
+			|| !scope
 				.decide(&scope.resource(&entry), "registry.read")
 				.await?
 		{
+			continue;
+		}
+		if visible {
 			scope.remember(&reference);
-			match scope.check_pinned(&entry).await {
-				Ok(()) => entries.push(entry),
-				Err(Error::ForbiddenBecause(_)) => {}
-				Err(error) => return Err(error),
-			}
+		}
+		match scope.check_pinned(&entry).await {
+			Ok(()) if !visible => scope.remember(&reference),
+			Ok(()) if matches!(purpose, Walk::Discover(_)) => entries.push(entry),
+			Ok(()) | Err(Error::ForbiddenBecause(_)) => {}
+			Err(error) => return Err(error),
 		}
 	}
 	Ok(entries)

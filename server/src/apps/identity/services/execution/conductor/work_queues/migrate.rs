@@ -249,11 +249,11 @@ pub(in super::super) async fn prefetch_recovery_files(
 				else {
 					return Ok(Vec::new());
 				};
-				// Pin the requester-visible Catalog and run the same read-only
+				// Pin the Catalog for delegation and run the same read-only
 				// authoritative Topology/Agent/Model/route check as commit so a
 				// semantically invalid revision never schedules storage fetches.
 				access.set_node(run.node.clone());
-				crate::authorization::catalog::list_in(access, &Default::default()).await?;
+				crate::authorization::catalog::pin_for_delegation(access).await?;
 				let (violations, _) =
 					super::super::check(access, &f.store, &mut doc, Some((f, run))).await?;
 				if !violations.is_empty() {

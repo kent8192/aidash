@@ -610,3 +610,112 @@ async fn a_delegated_closure_definition_is_restricted_to_its_nearest_agents() {
 		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 }
+
+#[rstest]
+#[tokio::test]
+async fn a_child_can_use_its_restricted_dependency_without_offering_it_to_its_parent() {
+	let mut scope = Fixture::new();
+	scope.restricted_ids.insert("first".into());
+	scope.restriction_admits.insert("agent:child".into());
+	let dependency = reference("first");
+
+	pin_for_delegation(&mut scope).await.unwrap();
+	scope.inherited = true;
+
+	let admitted = closure_entry(
+		&mut scope,
+		&dependency,
+		"registry.read",
+		&[reference("child")],
+	)
+	.await
+	.expect("the named child uses its own dependency");
+	assert_eq!(admitted.id, dependency.id);
+	assert!(matches!(
+		entry(&mut scope, &dependency, "registry.read").await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
+	assert!(matches!(
+		closure_entry(
+			&mut scope,
+			&dependency,
+			"registry.read",
+			&[reference("child"), reference("other")]
+		)
+		.await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
+	let offered = list(&mut scope, &Search::default()).await.unwrap();
+	assert!(offered.iter().all(|entry| entry.id != dependency.id));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_delegation_pin_does_not_enlarge_an_inherited_catalog() {
+	let mut scope = Fixture::new();
+	scope.inherited = true;
+	scope.restricted_ids.insert("first".into());
+	scope.restriction_admits.insert("agent:child".into());
+
+	pin_for_delegation(&mut scope).await.unwrap();
+
+	assert!(scope.approved.is_empty());
+	assert!(matches!(
+		closure_entry(
+			&mut scope,
+			&reference("first"),
+			"registry.read",
+			&[reference("child")]
+		)
+		.await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
+}
+
+#[rstest]
+#[case::policy(Some("registry.read"), false)]
+#[case::pinned_dependency(Some("pinned"), false)]
+#[case::inactive(None, true)]
+#[tokio::test]
+async fn a_delegation_pin_respects_policy_and_activation(
+	#[case] denied: Option<&str>,
+	#[case] inactive: bool,
+) {
+	let mut scope = Fixture::new();
+	scope.denied = denied.map(str::to_owned);
+	scope.restricted_ids.insert("first".into());
+	scope.restriction_admits.insert("agent:child".into());
+	if inactive {
+		scope.inactive.insert("first".into());
+	}
+
+	pin_for_delegation(&mut scope).await.unwrap();
+
+	assert!(!scope.approved(&reference("first")));
+}
+
+#[rstest]
+#[tokio::test]
+async fn the_child_still_needs_the_current_approval_after_a_delegation_pin() {
+	let mut scope = Fixture::new();
+	scope.restricted_ids.insert("first".into());
+	scope.restriction_admits.insert("agent:child".into());
+	pin_for_delegation(&mut scope).await.unwrap();
+	assert!(scope.approved(&reference("first")));
+	scope.inherited = true;
+	scope.lease_ended = true;
+	scope.unapproved.insert("first".into());
+
+	let result = closure_entry(
+		&mut scope,
+		&reference("first"),
+		"registry.read",
+		&[reference("child")],
+	)
+	.await;
+
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
+}
