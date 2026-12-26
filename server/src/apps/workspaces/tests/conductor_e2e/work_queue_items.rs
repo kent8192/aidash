@@ -4429,6 +4429,7 @@ async fn joined_aidash_queue_seat_isolates_same_text_authors_and_enforces_read_r
 		call("work_handoff", json!({"instruction": "Run joined-1."})),
 		say("Joined item verified."),
 	]);
+	const JOINED_ITEM: &str = "joined-1";
 	plan.members.insert(
 		"feeder".into(),
 		VecDeque::from([
@@ -4438,7 +4439,7 @@ async fn joined_aidash_queue_seat_isolates_same_text_authors_and_enforces_read_r
 					"queue": PAGES_QUEUE,
 					"wave": "join-wave",
 					"final": true,
-					"items": [{"item_id": "joined-1", "instruction": "Run both branches and join."}]
+					"items": [{"item_id": JOINED_ITEM, "instruction": "Run both branches and join."}]
 				}),
 			),
 			say("Feeder finished."),
@@ -4452,18 +4453,18 @@ async fn joined_aidash_queue_seat_isolates_same_text_authors_and_enforces_read_r
 		)]),
 	);
 	plan.item_seats.insert(
-		("joined-1".into(), "left".into()),
+		(JOINED_ITEM.into(), "left".into()),
 		VecDeque::from([call("pass", json!({"content": canary}))]),
 	);
 	plan.item_seats.insert(
-		("joined-1".into(), "right".into()),
+		(JOINED_ITEM.into(), "right".into()),
 		VecDeque::from([call("pass", json!({"content": canary}))]),
 	);
 	// First join attempt hits a recoverable failure to exercise replacement Run replay,
 	// then the replacement pauses on a human_request so we inspect its Task, inputs,
 	// and real read recheck under single-author source revocation.
 	plan.item_seats.insert(
-		("joined-1".into(), "join".into()),
+		(JOINED_ITEM.into(), "join".into()),
 		VecDeque::from([
 			http_failure(503, Some(1)),
 			call(
@@ -4579,13 +4580,8 @@ async fn joined_aidash_queue_seat_isolates_same_text_authors_and_enforces_read_r
 		pending_human_request_matching(&scenario, "Inspect joined Aidash seat inputs.")
 			.await
 			.expect("join human request");
-	let join_calls_before = shared
-		.lock()
-		.unwrap()
-		.calls
-		.get(&("join".into(), Some("join-1".into())))
-		.copied()
-		.unwrap_or(0);
+	let join_key = ("join".to_owned(), Some(JOINED_ITEM.to_owned()));
+	let join_calls_before = shared.lock().unwrap().calls[&join_key];
 	assert!(join_calls_before >= 1);
 
 	let missing_source = Uuid::new_v4();
@@ -4673,13 +4669,7 @@ async fn joined_aidash_queue_seat_isolates_same_text_authors_and_enforces_read_r
 		);
 	}
 	assert_eq!(
-		shared
-			.lock()
-			.unwrap()
-			.calls
-			.get(&("join".into(), Some("join-1".into())))
-			.copied()
-			.unwrap_or(0),
+		shared.lock().unwrap().calls[&join_key],
 		join_calls_before,
 		"join_run must not execute another model inference after left_run source revocation"
 	);
