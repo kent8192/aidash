@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 /// Bounds one display-only append, so a blocked progress write cannot hold an
 /// already completed provider response past the worker lease.
-pub(super) const APPEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub const APPEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Room for the storage encoding's formatting around one serialized item.
 const STORAGE_SLACK: usize = 64;
 /// Escaped text bytes per stored item, leaving room for the item's JSON envelope.

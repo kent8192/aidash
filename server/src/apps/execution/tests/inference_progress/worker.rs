@@ -428,29 +428,32 @@ async fn authority_revocation_during_streaming_disposes_blocked_progress_append_
 	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
 	assert_eq!(run.phase().as_str(), "THINKING");
 
-	// Identify the Run's credential before issuing a separate non-revoked observer
-	// token for the SSE stream so revoking the Run's credential does not close `live`.
-	let administrator = common::BrowserMapping::new(&f, "acme", "alice").await;
-	let (status, credentials) = administrator
-		.send("GET", "/api/authorization/acme/credentials", json!({}))
-		.await;
-	assert_eq!(status, 200, "{credentials}");
-	let run_credential_id = credentials
-		.as_array()
-		.unwrap()
-		.iter()
-		.find(|credential| credential["id"] != json!(administrator.credential))
-		.unwrap()["id"]
-		.as_str()
-		.unwrap()
-		.to_owned();
-	let observer_token = aidash_server::authorization::Authorization {
+	// Select the Run's actual persisted execution credential and issue a
+	// distinct non-revoked observer credential so revoking the Run's credential
+	// does not close `live`.
+	let run_credential_id: Uuid =
+		sqlx::query_scalar("SELECT credential_id FROM authorization_execution WHERE run_id = $1")
+			.bind(run.id)
+			.fetch_one(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	let observer = aidash_server::authorization::Authorization {
 		pool: f.store.pool.clone(),
 	}
 	.issue_credential("acme", "alice", 3600, "fixture")
 	.await
-	.unwrap()
-	.token;
+	.unwrap();
+	assert_ne!(
+		observer.credential.id, run_credential_id,
+		"observer credential must differ from the Run's persisted execution credential"
+	);
+	let administrator = common::BrowserMapping::new(&f, "acme", "alice").await;
+	assert_ne!(
+		administrator.credential,
+		run_credential_id.to_string(),
+		"administrator credential must differ from the Run's persisted execution credential"
+	);
+	let observer_token = observer.token;
 
 	let mut workers = JoinSet::new();
 	let worker = harness.clone();
@@ -469,6 +472,19 @@ async fn authority_revocation_during_streaming_disposes_blocked_progress_append_
 	assert_eq!(
 		first_delta.data["data"]["item"]["text"],
 		"Committed before revocation"
+	);
+
+	// Capture the exact live Run supervisor instance before revocation so we
+	// prove the same instance remains open afterward.
+	let run_sup = f
+		.store
+		.run_drains
+		.current_run_supervisor(run.id)
+		.await
+		.expect("live Run must hold a registered DrainSupervisor during advance_step");
+	assert!(
+		!run_sup.is_draining(),
+		"Run supervisor must be open before revocation"
 	);
 
 	// Hold a real PostgreSQL row lock on task_executions so the next streamed
@@ -494,11 +510,14 @@ async fn authority_revocation_during_streaming_disposes_blocked_progress_append_
 	.unwrap();
 	assert_eq!(locked, run.id);
 
-	// Release the second streamed delta and wait until its DB append blocks on barrier_pid.
+	// Record monotonic start time before triggering the second streamed delta
+	// so we prove physical transaction disposal is driven by authority refusal
+	// strictly before `APPEND_TIMEOUT` (5s).
+	let append_started = tokio::time::Instant::now();
 	second_tx.send(()).unwrap();
 	let pool = f.store.pool.fixture_driver().clone();
 	let (blocked_pid, blocked_xact_start): (i32, chrono::DateTime<chrono::Utc>) =
-		timeout(Duration::from_secs(5), async {
+		timeout(Duration::from_secs(3), async {
 			loop {
 				let row: Option<(i32, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
 					"SELECT pid, xact_start FROM pg_stat_activity \
@@ -530,37 +549,62 @@ async fn authority_revocation_during_streaming_disposes_blocked_progress_append_
 		.await;
 	assert_eq!(status, 200, "{revoked}");
 
-	// While barrier_tx is still held and the Run supervisor remains open, the
-	// exact blocked progress-append PG transaction must physically dispose.
-	timeout(Duration::from_secs(10), async {
+	// While barrier_tx is still held and strictly before APPEND_TIMEOUT, prove
+	// the exact `(blocked_pid, blocked_xact_start)` PostgreSQL transaction
+	// itself is physically absent and holds zero locks (not merely unblocked
+	// while still open/aborted).
+	let append_timeout = aidash_harness::agent::progress::APPEND_TIMEOUT;
+	let remaining = append_timeout
+		.checked_sub(append_started.elapsed())
+		.expect("revocation must start strictly before APPEND_TIMEOUT");
+	timeout(remaining, async {
 		loop {
-			let still_blocked: i64 = sqlx::query_scalar(
-				"SELECT count(*) FROM pg_stat_activity \
-				 WHERE datname = current_database() \
-				   AND pid = $1 \
-				   AND xact_start = $2 \
-				   AND $3 = ANY(pg_blocking_pids(pid))",
+			let (open_xacts, held_locks): (i64, i64) = sqlx::query_as(
+				"SELECT \
+				 (SELECT count(*) FROM pg_stat_activity \
+				  WHERE datname = current_database() \
+				    AND pid = $1 \
+				    AND xact_start = $2), \
+				 (SELECT count(*) FROM pg_locks l \
+				  JOIN pg_stat_activity a ON a.pid = l.pid \
+				  WHERE a.datname = current_database() \
+				    AND a.pid = $1 \
+				    AND a.xact_start = $2)",
 			)
 			.bind(blocked_pid)
 			.bind(blocked_xact_start)
-			.bind(barrier_pid)
 			.fetch_one(&pool)
 			.await
 			.unwrap();
-			if still_blocked == 0 {
+			if open_xacts == 0 && held_locks == 0 {
 				return;
 			}
 			tokio::time::sleep(Duration::from_millis(15)).await;
 		}
 	})
 	.await
-	.expect("revocation must physically dispose blocked progress append before barrier release");
-	if let Some(run_sup) = f.store.run_drains.current_run_supervisor(run.id).await {
-		assert!(
-			!run_sup.is_draining(),
-			"Run supervisor must stay open during normal authority refusal"
-		);
-	}
+	.expect(
+		"refusal must physically dispose blocked progress transaction strictly before APPEND_TIMEOUT",
+	);
+	let disposal_elapsed = append_started.elapsed();
+	assert!(
+		disposal_elapsed < append_timeout,
+		"physical disposal took {disposal_elapsed:?}, must finish strictly before APPEND_TIMEOUT ({append_timeout:?})"
+	);
+	let run_sup_after = f
+		.store
+		.run_drains
+		.current_run_supervisor(run.id)
+		.await
+		.expect("Run supervisor must remain registered while advance_step is active");
+	assert!(
+		run_sup.same_instance(&run_sup_after),
+		"normal authority refusal must keep the exact same Run supervisor instance"
+	);
+	assert!(
+		!run_sup.is_draining(),
+		"Run supervisor must stay open during normal authority refusal"
+	);
 
 	// Release the PG barrier so advance_step records the revoked outcome and pauses the Run.
 	barrier_tx.rollback().await.unwrap();
