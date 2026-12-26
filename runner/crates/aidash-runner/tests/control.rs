@@ -841,6 +841,26 @@ async fn isolated_pods_are_charged_once_across_a_restart() {
 	let page = recovered.call(receipts, None).await;
 	assert_eq!(page["pending_evidence"], 1, "{page}");
 	assert_eq!(page["receipts"].as_array().unwrap().len(), 2, "{page}");
+
+	// Acknowledge the real document receipt without hiding another incarnation
+	// or the lost evidence, including after the next restart.
+	let receipt = page["receipts"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|r| r["allocation_id"] == first_uid.as_str())
+		.unwrap();
+	let ack = json!({"instance": page["instance"], "digest": receipt["digest"]});
+	let result = recovered
+		.call(&format!("/v1/allocations/{first_uid}/ack"), Some(&ack))
+		.await;
+	assert_eq!(result["acknowledged"], true);
+	recovered.shutdown().await;
+	let restarted = Server::start(&cluster, root.path()).await;
+	let page = restarted.call(receipts, None).await;
+	assert_eq!(page["pending_evidence"], 1, "{page}");
+	assert_eq!(page["receipts"].as_array().unwrap().len(), 1, "{page}");
+	assert_eq!(page["receipts"][0]["allocation_id"], left_uid);
 }
 
 /// The caller learns why a document program left no result (#1529).
