@@ -88,11 +88,50 @@ impl BindingSnapshot {
 		definitions: &BTreeMap<&QualifiedRef, &ResolvedDefinition>,
 	) -> Result<()> {
 		self.validate_agent_plugins(config)?;
-		let mut normalized = definitions
+		let agent_entry = &definitions
 			.get(&self.agent)
 			.ok_or_else(|| Error::Invalid("snapshot lacks Agent".into()))?
-			.definition
-			.normalized_bindings(&self.agent.registry_deployment)?;
+			.definition;
+		let mut normalized = agent_entry.normalized_bindings(&self.agent.registry_deployment)?;
+		// Unnormalized pre-0138 deferred Agents (such as built-in Conductors or Agents
+		// whose `binding_normalization` was cleared by an earlier migration like 0137)
+		// admitted Runs pinning canonical `1.0.0` `capability_describe` and
+		// `capability_load` alongside retired `capability_unload@1.0.0` (ADR 0272).
+		// Align ONLY when the Agent has no saved normalization and the snapshot holds
+		// the exact canonical 1.0.0 pair (never mixing 1.0.0 and 1.1.0).
+		if agent_entry.binding_normalization.is_none() && config.exposure_policy().is_deferred() {
+			let node = &self.agent.registry_deployment;
+			let has_exact_v1 = |operation: &str| {
+				let v1 = QualifiedRef {
+					registry_deployment: node.clone(),
+					id: format!("aidash.{operation}"),
+					version: "1.0.0".into(),
+				};
+				let v1_1 = QualifiedRef {
+					registry_deployment: node.clone(),
+					id: format!("aidash.{operation}"),
+					version: "1.1.0".into(),
+				};
+				!definitions.contains_key(&v1_1)
+					&& definitions.get(&v1).is_some_and(|def| {
+						super::canonical_exposure_entry(node, operation, "1.0.0")
+							.is_some_and(|canon| def.definition == canon)
+					})
+			};
+			if has_exact_v1("capability_describe") && has_exact_v1("capability_load") {
+				for item in &mut normalized {
+					if item.origin == BindingOrigin::Required
+						&& item.binding.target.registry_deployment == *node
+						&& matches!(
+							item.binding.target.id.as_str(),
+							"aidash.capability_describe" | "aidash.capability_load"
+						) && item.binding.target.version == "1.1.0"
+					{
+						item.binding.target.version = "1.0.0".into();
+					}
+				}
+			}
+		}
 		if self.agent.id == crate::tool::conductor::ID {
 			normalized.retain(|item| item.binding.kind != BindingKind::Memory);
 		} else {
