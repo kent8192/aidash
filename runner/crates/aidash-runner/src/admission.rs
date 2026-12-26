@@ -14,6 +14,7 @@ use std::time::Duration;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
+#[derive(Clone)]
 pub(crate) enum Profile {
 	Admission,
 	Query {

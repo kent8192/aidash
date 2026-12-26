@@ -504,7 +504,7 @@ async fn http_exchange(
 
 #[tokio::test]
 async fn a_full_state_volume_only_delays_how_an_operation_ends() {
-	for at in [Pause::Verify, Pause::Settle] {
+	for at in [Pause::Verify, Pause::CreateIntent, Pause::Settle] {
 		let root = tempfile::tempdir().unwrap();
 		let kube = RaceKube::default();
 		let controller = admitted(&kube, root.path()).await;
@@ -539,10 +539,10 @@ async fn a_full_state_volume_only_delays_how_an_operation_ends() {
 		});
 		held.reached(&mut worker).await;
 
-		// Simulate a concurrent replay arriving while Pause::Verify is held:
-		// it sees status="running" (no disk_wait_reason) so a Server caller
+		// Simulate a concurrent replay arriving while Pause::Verify or Pause::CreateIntent
+		// is held: it sees status="running" (no disk_wait_reason) so a Server caller
 		// clears dispatch_pending and switches to poll-only GET reconciliation.
-		if at == Pause::Verify {
+		if matches!(at, Pause::Verify | Pause::CreateIntent) {
 			let (ov_status, ov_body) =
 				http_exchange(addr, "POST", "/v2/document-jobs", Some(&chunk0)).await;
 			assert_eq!(ov_status, 200, "{ov_body}");
@@ -591,6 +591,20 @@ async fn a_full_state_volume_only_delays_how_an_operation_ends() {
 			kube.executions.load(std::sync::atomic::Ordering::SeqCst),
 			expected_before_free
 		);
+		if at == Pause::CreateIntent {
+			assert!(
+				kube.pods.lock().unwrap().is_empty(),
+				"no Pod may be created while create-intent write hits ENOSPC"
+			);
+			assert!(
+				!root
+					.path()
+					.join("isolated-intents")
+					.join(format!("{op}.json"))
+					.exists(),
+				"failed create-intent write must not leave an intent file on disk"
+			);
+		}
 
 		// Once disk room returns, poll-only GET (with ZERO additional POSTs)
 		// observes completion from the Runner's own background continuation,

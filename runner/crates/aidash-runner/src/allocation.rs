@@ -33,6 +33,7 @@ const STOPPED_WAIT: Duration = Duration::from_secs(10);
 const DELETE_WAIT: Duration = Duration::from_secs(70);
 
 /// Whom the time of an isolated Pod is charged to.
+#[derive(Clone)]
 pub(crate) struct Origin {
 	pub tenant: String,
 	/// Identifies the request that the Pod runs.
@@ -54,6 +55,19 @@ impl Origin {
 			.push(RECEIPT_FINALIZER.into());
 	}
 }
+
+/// Persisting the durable isolated create-intent failed because the Runner
+/// state volume has no room left (ADR 0146 / #1824 / #2194).
+#[derive(Debug, Clone)]
+pub(crate) struct CreateIntentDiskFull(pub(crate) String);
+
+impl std::fmt::Display for CreateIntentDiskFull {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.0)
+	}
+}
+
+impl std::error::Error for CreateIntentDiskFull {}
 
 pub(crate) struct Index {
 	_owner: File,
@@ -105,6 +119,32 @@ fn legacy(path: &Path) -> bool {
 		.is_some_and(|s| Uuid::parse_str(s).is_ok())
 }
 
+fn has_verified_terminal_receipt(v: &Value, operation: Uuid) -> bool {
+	if v["released"] != true
+		|| v["quarantined"] == true
+		|| v["evidence_lost"] == true
+		|| !v["pending_reason"].is_null()
+	{
+		return false;
+	}
+	let receipt = &v["receipt"];
+	let Ok(id) = identity(&v["allocation_id"]) else {
+		return false;
+	};
+	let Ok(instance) = identity(&v["runner_instance"]) else {
+		return false;
+	};
+	let Ok(parsed) = serde_json::from_value::<AllocationReceipt>(receipt.clone()) else {
+		return false;
+	};
+	parsed.allocation_id == id
+		&& parsed.runner_instance == instance
+		&& parsed.operation_id == operation
+		&& parsed.evidence.pod_uid == id
+		&& parsed.protocol == "aidash-allocation/1"
+		&& parsed.digest == allocation_digest(receipt)
+}
+
 impl State {
 	fn observe(&mut self, path: &Path, v: &Value) -> io::Result<()> {
 		if path.extension().is_none_or(|s| s != "json") {
@@ -118,7 +158,10 @@ impl State {
 			}
 			if let Ok(operation) = identity(&v["operation_id"]) {
 				let key = (operation, id);
-				if v["writer_stopped"] == true || v["unused"] == true {
+				if v["writer_stopped"] == true
+					|| v["unused"] == true
+					|| has_verified_terminal_receipt(v, operation)
+				{
 					self.unconfirmed.remove(&key);
 				} else {
 					self.unconfirmed.insert(key);
@@ -775,21 +818,36 @@ impl Controller {
 		&self,
 		operation: Uuid,
 	) -> anyhow::Result<Uuid> {
+		#[cfg(test)]
+		crate::isolated::pause_create_intent(operation).await;
 		let _lock = self.allocation_lock.lock().await;
 		let path = self.isolated_intent_path(operation);
 		if path.try_exists()? && intent_file_unresolved(&path, Some(operation)) {
 			anyhow::bail!("unresolved isolated create intent already exists for {operation}");
 		}
 		let attempt_id = Uuid::new_v4();
-		save(
-			&path,
-			&json!({
-				"operation_id": operation.to_string(),
-				"attempt_id": attempt_id.to_string(),
-				"pod_name": format!("operation-{operation}"),
-				"state": "pending",
-			}),
-		)?;
+		let write = || -> io::Result<()> {
+			#[cfg(test)]
+			crate::isolated::check_test_space(&path)?;
+			save(
+				&path,
+				&json!({
+					"operation_id": operation.to_string(),
+					"attempt_id": attempt_id.to_string(),
+					"pod_name": format!("operation-{operation}"),
+					"state": "pending",
+				}),
+			)
+		};
+		if let Err(error) = write() {
+			let refusal = crate::refusal::unwritten(error);
+			if *refusal.code() == aidash_runner_protocol::ExecutionPodErrorCode::RunnerDiskFull {
+				return Err(anyhow::Error::new(CreateIntentDiskFull(
+					refusal.message().to_owned(),
+				)));
+			}
+			return Err(anyhow::anyhow!("{}", refusal.message()));
+		}
 		Ok(attempt_id)
 	}
 
@@ -830,11 +888,38 @@ impl Controller {
 	}
 
 	pub(crate) fn clear_isolated_create_intent(&self, operation: Uuid) -> anyhow::Result<()> {
+		let dir = self.isolated_intent_dir();
 		match fs::remove_file(self.isolated_intent_path(operation)) {
-			Ok(()) => Ok(()),
+			Ok(()) => {
+				if let Ok(handle) = File::open(&dir) {
+					handle.sync_all()?;
+				}
+				Ok(())
+			}
 			Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
 			Err(error) => Err(error.into()),
 		}
+	}
+
+	/// Reconcile any stale create-intent file whose Pod already has a durable
+	/// allocation record on disk (e.g. after power loss between saving the
+	/// allocation record and syncing the intent directory unlink).
+	fn allocation_recorded_for_operation(&self, operation: Uuid) -> Reply<bool> {
+		let dir = self.root.join("allocations");
+		if !dir.try_exists().map_err(|_| unavailable())? {
+			return Ok(false);
+		}
+		for path in files(&dir).map_err(|_| unavailable())? {
+			if path.extension().is_none_or(|ext| ext != "json") {
+				continue;
+			}
+			if let Ok(record) = read(&path)
+				&& identity(&record["operation_id"]).ok() == Some(operation)
+			{
+				return Ok(true);
+			}
+		}
+		Ok(false)
 	}
 
 	/// A missing Pod is not a proof for an allocation still awaiting retirement,
@@ -843,16 +928,43 @@ impl Controller {
 		let intent_pending = match operation {
 			Some(op) => {
 				let path = self.isolated_intent_path(op);
-				path.try_exists().map_err(|_| unavailable())?
+				if path.try_exists().map_err(|_| unavailable())?
 					&& intent_file_unresolved(&path, Some(op))
+				{
+					if self.allocation_recorded_for_operation(op)? {
+						let _ = self.clear_isolated_create_intent(op);
+						false
+					} else {
+						true
+					}
+				} else {
+					false
+				}
 			}
 			None => {
 				let dir = self.isolated_intent_dir();
 				if dir.try_exists().map_err(|_| unavailable())? {
-					files(&dir).map_err(|_| unavailable())?.iter().any(|path| {
-						path.extension().is_some_and(|ext| ext == "json")
-							&& intent_file_unresolved(path, None)
-					})
+					let mut any_pending = false;
+					for path in files(&dir).map_err(|_| unavailable())? {
+						if path.extension().is_none_or(|ext| ext != "json") {
+							continue;
+						}
+						if !intent_file_unresolved(&path, None) {
+							continue;
+						}
+						let op = read(&path)
+							.ok()
+							.and_then(|v| identity(&v["operation_id"]).ok());
+						if let Some(op) = op
+							&& self.allocation_recorded_for_operation(op)?
+						{
+							let _ = self.clear_isolated_create_intent(op);
+							continue;
+						}
+						any_pending = true;
+						break;
+					}
+					any_pending
 				} else {
 					false
 				}
@@ -1215,5 +1327,86 @@ mod tests {
 		.unwrap();
 		assert!(!intent_file_unresolved(&good_422, Some(op)));
 		assert!(intent_file_unresolved(&good_422, Some(Uuid::new_v4())));
+	}
+
+	#[test]
+	fn upgraded_released_allocation_with_verified_terminal_receipt_is_confirmed_stopped() {
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path();
+		let index = initialize(root).unwrap();
+		let instance = index.instance;
+		drop(index);
+
+		let id = Uuid::new_v4();
+		let op = Uuid::new_v4();
+		let mut receipt = json!({
+			"protocol": "aidash-allocation/1",
+			"allocation_id": id,
+			"runner_instance": instance,
+			"tenant": "tenant-a",
+			"area_id": op,
+			"epoch": 1,
+			"operation_id": op,
+			"started_at": "2026-12-01T00:00:00Z",
+			"ended_at": "2026-12-01T00:00:07Z",
+			"evidence": {
+				"pod_uid": id,
+				"start_time": "2026-12-01T00:00:00Z",
+				"containers": [{
+					"name": "stage",
+					"finished_at": "2026-12-01T00:00:07Z"
+				}]
+			}
+		});
+		receipt["digest"] = json!(allocation_digest(&receipt));
+
+		// Pre-upgrade released stage-only allocation: no `writer_stopped`, valid receipt.
+		let path = root.join("allocations").join(format!("{id}.json"));
+		save(
+			&path,
+			&json!({
+				"allocation_id": id,
+				"runner_instance": instance,
+				"pod_name": format!("operation-{op}"),
+				"operation_id": op,
+				"released": true,
+				"acknowledged": true,
+				"receipt": receipt,
+			}),
+		)
+		.unwrap();
+
+		let recovered = initialize(root).unwrap();
+		assert!(
+			recovered.state.lock().unwrap().unconfirmed.is_empty(),
+			"verified terminal receipt on released allocation must prove stop on upgrade"
+		);
+		drop(recovered);
+
+		// Without a verified receipt (or if evidence_lost), released allocation stays unconfirmed.
+		let bad_id = Uuid::new_v4();
+		let bad_op = Uuid::new_v4();
+		save(
+			&root.join("allocations").join(format!("{bad_id}.json")),
+			&json!({
+				"allocation_id": bad_id,
+				"runner_instance": instance,
+				"pod_name": format!("operation-{bad_op}"),
+				"operation_id": bad_op,
+				"released": true,
+				"cleanup_ready": true,
+			}),
+		)
+		.unwrap();
+		let recovered_bad = initialize(root).unwrap();
+		assert!(
+			recovered_bad
+				.state
+				.lock()
+				.unwrap()
+				.unconfirmed
+				.contains(&(bad_op, bad_id)),
+			"released allocation without verified receipt or writer_stopped must stay unconfirmed"
+		);
 	}
 }

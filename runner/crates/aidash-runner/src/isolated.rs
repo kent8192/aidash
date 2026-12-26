@@ -49,8 +49,25 @@ const ABSENT_SESSION: &str = "unknown Journal session";
 enum Pause {
 	/// The input is claimed, and its digest is not verified yet.
 	Verify,
+	/// `begin_work` succeeded, and the durable create-intent has not been written yet.
+	CreateIntent,
 	/// The worker saw no cancellation, and its outcome is not recorded yet.
 	Settle,
+}
+
+#[cfg(test)]
+pub(crate) async fn pause_create_intent(operation: Uuid) {
+	tests::pause(Pause::CreateIntent, operation).await;
+}
+
+#[cfg(test)]
+pub(crate) fn check_test_space(path: &Path) -> std::io::Result<()> {
+	tests::space(path)
+}
+
+enum IsolatedRun {
+	Completed(Option<V>),
+	DiskFull(crate::Failure),
 }
 fn now() -> f64 {
 	SystemTime::now()
@@ -917,29 +934,9 @@ impl Controller {
 							}
 						}
 					}
-					let outcome = controller.run_isolated_ephemeral(op, work, origin).await;
-					loop {
-						match controller
-							.settle_work(op, sid, &bg_path, outcome.as_ref())
-							.await
-						{
-							Err(still_full)
-								if *still_full.code() == ExecutionPodErrorCode::RunnerDiskFull =>
-							{
-								controller.isolated_disk_wait.lock().unwrap().insert(
-									op,
-									crate::controller::IsolatedDiskWait::Settling {
-										reason: still_full.message().to_owned(),
-									},
-								);
-								sleep(SPACE_RETRY).await;
-							}
-							_ => {
-								controller.isolated_disk_wait.lock().unwrap().remove(&op);
-								break;
-							}
-						}
-					}
+					controller
+						.run_and_settle_in_background(op, sid, bg_path, work, origin)
+						.await;
 				});
 				return Err(full);
 			}
@@ -949,7 +946,29 @@ impl Controller {
 			return Ok(receipt);
 		}
 
-		let outcome = self.run_isolated_ephemeral(op, work, origin).await;
+		let outcome = match self
+			.run_isolated_ephemeral(op, work.clone(), origin.clone())
+			.await
+		{
+			IsolatedRun::DiskFull(full) => {
+				self.isolated_disk_wait.lock().unwrap().insert(
+					op,
+					crate::controller::IsolatedDiskWait::BeginWork {
+						reason: full.message().to_owned(),
+					},
+				);
+				let controller = self.clone();
+				let bg_path = record_path.clone();
+				tokio::spawn(async move {
+					sleep(SPACE_RETRY).await;
+					controller
+						.run_and_settle_in_background(op, sid, bg_path, work, origin)
+						.await;
+				});
+				return Err(full);
+			}
+			IsolatedRun::Completed(outcome) => outcome,
+		};
 		match self
 			.settle_work(op, sid, &record_path, outcome.as_ref())
 			.await
@@ -964,38 +983,95 @@ impl Controller {
 				let controller = self.clone();
 				let settle_path = record_path.clone();
 				tokio::spawn(async move {
-					loop {
-						sleep(SPACE_RETRY).await;
-						match controller
-							.settle_work(op, sid, &settle_path, outcome.as_ref())
-							.await
-						{
-							Err(still_full)
-								if *still_full.code() == ExecutionPodErrorCode::RunnerDiskFull =>
-							{
-								controller.isolated_disk_wait.lock().unwrap().insert(
-									op,
-									crate::controller::IsolatedDiskWait::Settling {
-										reason: still_full.message().to_owned(),
-									},
-								);
-							}
-							_ => {
-								controller.isolated_disk_wait.lock().unwrap().remove(&op);
-								break;
-							}
-						}
-					}
+					sleep(SPACE_RETRY).await;
+					controller
+						.settle_in_background(op, sid, &settle_path, outcome.as_ref())
+						.await;
 				});
 				Err(full)
 			}
 			settled => settled,
 		}
 	}
-	async fn run_isolated_ephemeral(&self, op: Uuid, work: Profile, origin: Origin) -> Option<V> {
+	async fn isolated_cancelled_on_disk(&self, record_path: &Path) -> bool {
+		let _guard = self.isolated_lock.lock().await;
+		read(record_path)
+			.map(|record| record["cancel"] == true)
+			.unwrap_or(false)
+	}
+	async fn settle_in_background(
+		&self,
+		op: Uuid,
+		sid: Option<Uuid>,
+		record_path: &Path,
+		outcome: Option<&V>,
+	) {
+		loop {
+			match self.settle_work(op, sid, record_path, outcome).await {
+				Err(still_full) if *still_full.code() == ExecutionPodErrorCode::RunnerDiskFull => {
+					self.isolated_disk_wait.lock().unwrap().insert(
+						op,
+						crate::controller::IsolatedDiskWait::Settling {
+							reason: still_full.message().to_owned(),
+						},
+					);
+					sleep(SPACE_RETRY).await;
+				}
+				_ => {
+					self.isolated_disk_wait.lock().unwrap().remove(&op);
+					break;
+				}
+			}
+		}
+	}
+	async fn run_and_settle_in_background(
+		&self,
+		op: Uuid,
+		sid: Option<Uuid>,
+		record_path: PathBuf,
+		work: Profile,
+		origin: Origin,
+	) {
+		let outcome = loop {
+			if self.isolated_cancelled_on_disk(&record_path).await {
+				self.isolated_disk_wait.lock().unwrap().remove(&op);
+				break None;
+			}
+			match self
+				.run_isolated_ephemeral(op, work.clone(), origin.clone())
+				.await
+			{
+				IsolatedRun::DiskFull(still_full) => {
+					self.isolated_disk_wait.lock().unwrap().insert(
+						op,
+						crate::controller::IsolatedDiskWait::BeginWork {
+							reason: still_full.message().to_owned(),
+						},
+					);
+					sleep(SPACE_RETRY).await;
+				}
+				IsolatedRun::Completed(outcome) => {
+					self.isolated_disk_wait.lock().unwrap().remove(&op);
+					break outcome;
+				}
+			}
+		};
+		self.settle_in_background(op, sid, &record_path, outcome.as_ref())
+			.await;
+	}
+	async fn run_isolated_ephemeral(&self, op: Uuid, work: Profile, origin: Origin) -> IsolatedRun {
 		match self.ephemeral(op, work, Some(origin)).await {
-			Ok(value) => Some(value),
+			Ok(value) => IsolatedRun::Completed(Some(value)),
 			Err(failure) => {
+				if let Some(full) =
+					failure.downcast_ref::<crate::allocation::CreateIntentDiskFull>()
+				{
+					return IsolatedRun::DiskFull(refusal(
+						StatusCode::INSUFFICIENT_STORAGE,
+						ExecutionPodErrorCode::RunnerDiskFull,
+						&full.0,
+					));
+				}
 				let error = match failure.downcast_ref::<DocumentFailure>() {
 					Some(cause) => json!({"code": cause.code, "message": cause.message}),
 					None => json!({
@@ -1005,7 +1081,7 @@ impl Controller {
 				};
 				let retired = self.retire_isolated(op).await.is_ok();
 				if retired {
-					Some(json!({
+					IsolatedRun::Completed(Some(json!({
 						"status": "failed",
 						"stdout": "",
 						"truncated": false,
@@ -1013,9 +1089,9 @@ impl Controller {
 						"termination_confirmed": true,
 						"files": [],
 						"error": error,
-					}))
+					})))
 				} else {
-					None
+					IsolatedRun::Completed(None)
 				}
 			}
 		}
