@@ -19,7 +19,43 @@ pub(super) async fn subscribe(home: &Pool, tenant: &str) -> Result<()> {
 	tx.commit().await
 }
 
-pub(crate) async fn refresh(home: &Pool, local: &Pool, tenant: &str, node: &str) -> Result<()> {
+const TENANT_SETTING_COLUMNS: [&str; 5] = [
+	"label",
+	"credential_max_seconds",
+	"conductor_model",
+	"goal_judge_model",
+	"default_time_zone",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TenantRow {
+	/// Mirror replicated `tenants` settings directly in `refresh`'s destination
+	/// transaction at rank 160 before locking `cell_node_copies` (rank 230).
+	Local,
+	/// Leave `public.tenants` untouched so a caller that already holds
+	/// `Tenants` (`FOR NO KEY UPDATE`) on the same physical database (Directory
+	/// `claim` during `move-node` to `default`) can apply the returned
+	/// [`TenantSettings`] inside that held transaction without waiting on itself
+	/// or inverting ADR 0256 lock order.
+	Deferred,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TenantSettings {
+	label: Option<String>,
+	credential_max_seconds: Option<i64>,
+	conductor_model: Option<serde_json::Value>,
+	goal_judge_model: Option<serde_json::Value>,
+	default_time_zone: Option<String>,
+}
+
+pub(crate) async fn refresh(
+	home: &Pool,
+	local: &Pool,
+	tenant: &str,
+	node: &str,
+	tenant_row: TenantRow,
+) -> Result<TenantSettings> {
 	let scope = TenancyScope::tenant(tenant)?;
 	// Start the local clock BEFORE contacting home. A stall cannot rejuvenate
 	// data that was already stale when the snapshot arrived.
@@ -30,27 +66,22 @@ pub(crate) async fn refresh(home: &Pool, local: &Pool, tenant: &str, node: &str)
 			.and(Expr::col("node").eq(node))
 			.and(Expr::col("phase").is_in(["ready", "active"]))
 	};
-	let receipt = Query::select()
+	let receipt_query = Query::select()
 		.column(Alias::new("shared_revision"))
 		.from(Alias::new("cell_node_copies"))
 		.and_where(claim())
 		.to_owned();
-	let Some(receipt) = crate::database::lock_order::query_optional(
-		&mut *dst,
-		crate::database::lock_order::LockResource::CellNodeCopies,
-		vec![crate::database::lock_order::LockKey::Text(node.to_owned())],
-		crate::database::lock_order::LockMode::Update,
-		None,
-		receipt,
-		None,
-	)
-	.await?
+	// Peek unlocked first so any required AuthorizationBundles (140) and
+	// Tenants (160) writes run before locking CellNodeCopies (230) (ADR 0256).
+	let Some(peek) = native::query(&receipt_query.to_string(PostgresQueryBuilder))
+		.fetch_optional(&mut *dst)
+		.await?
 	else {
 		return Err(Error::Unavailable(
 			"Node is not ready for a home update".into(),
 		));
 	};
-	let current: Option<Uuid> = receipt.try_get("shared_revision")?;
+	let current: Option<Uuid> = peek.try_get("shared_revision")?;
 	let mut src = home.serializable_in_cell(&scope).await?;
 	if crate::apps::identity::repositories::tenant_deletions::is_deleted(&mut *src, tenant).await? {
 		return Err(Error::TenantDeleted);
@@ -64,27 +95,86 @@ pub(crate) async fn refresh(home: &Pool, local: &Pool, tenant: &str, node: &str)
 		.fetch_one(&mut *src)
 		.await?
 		.try_get("revision")?;
-	if current != Some(revision) {
+	let home_settings = read_tenant_settings(
+		&mut *src,
+		tenant,
+		Error::Unavailable("Tenant row is missing at home".into()),
+	)
+	.await?;
+	let needs_tables = current != Some(revision);
+	if needs_tables {
 		canonical(&mut *src).await?;
 		canonical(&mut *dst).await?;
-		mirror_tenant_settings(&mut *src, &mut *dst, tenant).await?;
-		for table in [
+		// Rank 140: mirror authorization_bundles before Tenants (160) and
+		// CellNodeCopies (230).
+		mirror(
+			&mut *src,
+			&mut *dst,
+			tenant,
 			"authorization_bundles",
-			"registry",
-			"authorization_catalog",
-			"tenant_instructions",
-			"identity_tenant_approval_settings",
+			Expr::col("tenant").eq(tenant),
+		)
+		.await?;
+	}
+	if tenant_row == TenantRow::Local {
+		// Rank 160: mirror replicated Tenant settings before locking
+		// CellNodeCopies (230). Checking even when `current == Some(revision)`
+		// heals any interrupted move where `claim` rolled back after `dst`.
+		apply_tenant_settings(&mut *dst, tenant, &home_settings).await?;
+	}
+	// Rank 230: lock the local receipt after lower-ranked Tenant updates.
+	let Some(locked_receipt) = crate::database::lock_order::query_optional(
+		&mut *dst,
+		crate::database::lock_order::LockResource::CellNodeCopies,
+		vec![crate::database::lock_order::LockKey::Text(node.to_owned())],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		receipt_query,
+		None,
+	)
+	.await?
+	else {
+		return Err(Error::Unavailable(
+			"Node is not ready for a home update".into(),
+		));
+	};
+	if locked_receipt.try_get::<Option<Uuid>>("shared_revision")? != current {
+		return Err(Error::Conflict(
+			"Cell receipt changed during home refresh".into(),
+		));
+	}
+	if needs_tables {
+		// Mirror remaining shared tables in ascending ADR 0256 rank order:
+		// TenantExecutionSettings (250), TenantInstructions (290),
+		// AuthorizationCatalog (920).
+		for table in [
 			"tenant_execution_settings",
+			"tenant_instructions",
+			"authorization_catalog",
 		] {
 			let mut filter = Expr::col("tenant").eq(tenant);
 			if table == "authorization_catalog" {
 				filter = filter.and(Expr::col("node").eq(node));
 			}
-			mirror(&mut *src, &mut *dst, table, filter).await?;
+			mirror(&mut *src, &mut *dst, tenant, table, filter).await?;
 		}
 	}
-	// Also repair a receipt issued before policy history was recorded locally.
+	// Rank 1040: also repair a receipt issued before policy history was
+	// recorded locally.
 	ensure_policy_revision(&mut *dst, tenant).await?;
+	if needs_tables {
+		// IdentityTenantApprovalSettings (1140), Registry (1300).
+		for table in ["identity_tenant_approval_settings", "registry"] {
+			mirror(
+				&mut *src,
+				&mut *dst,
+				tenant,
+				table,
+				Expr::col("tenant").eq(tenant),
+			)
+			.await?;
+		}
+	}
 	src.commit().await?;
 	let (sql, values) = Query::update()
 		.table(Alias::new("cell_node_copies"))
@@ -93,7 +183,8 @@ pub(crate) async fn refresh(home: &Pool, local: &Pool, tenant: &str, node: &str)
 		.and_where(claim())
 		.build(PostgresQueryBuilder);
 	dst.execute(&sql, convert_values(values)).await?;
-	dst.commit().await
+	dst.commit().await?;
+	Ok(home_settings)
 }
 
 /// Local decisions reference the exact policy revision in this Cell. Keep
@@ -158,6 +249,7 @@ fn key(payload: &str, keys: &[String]) -> Result<Vec<String>> {
 async fn mirror(
 	src: &mut dyn TransactionExecutor,
 	dst: &mut dyn TransactionExecutor,
+	tenant: &str,
 	table: &'static str,
 	filter: SimpleExpr,
 ) -> Result<()> {
@@ -197,6 +289,7 @@ async fn mirror(
 		columns.push(row.try_get::<String>("name")?);
 	}
 	let mut count = 0;
+	let mut locked_bundle = false;
 	loop {
 		let page = rows.next(src).await?;
 		if page.is_empty() {
@@ -208,6 +301,27 @@ async fn mirror(
 				== Some(Sha256::digest(payload.as_bytes()))
 			{
 				continue;
+			}
+			if table == "authorization_bundles" && !locked_bundle {
+				// orm-query-exception: explicit lock_order row lock before generic mirror upsert.
+				let lock_query = Query::select()
+					.column(Alias::new("tenant"))
+					.from(Alias::new("authorization_bundles"))
+					.and_where(filter.clone())
+					.to_owned();
+				let _ = crate::database::lock_order::query_optional(
+					dst,
+					crate::database::lock_order::LockResource::AuthorizationBundles,
+					vec![crate::database::lock_order::LockKey::Text(
+						tenant.to_owned(),
+					)],
+					crate::database::lock_order::LockMode::Update,
+					None,
+					lock_query,
+					None,
+				)
+				.await?;
+				locked_bundle = true;
 			}
 			let decoded = Query::select()
 				.expr_as(
@@ -263,86 +377,93 @@ async fn mirror(
 	Ok(())
 }
 
-/// Mirror only the five replicated Tenant-wide setting columns from home into
-/// the destination Cell's `tenants` row. Placement (`home_cell`) and creation
-/// metadata stay untouched (ADR 0198, #2285).
-async fn mirror_tenant_settings(
-	src: &mut dyn TransactionExecutor,
-	dst: &mut dyn TransactionExecutor,
+async fn read_tenant_settings(
+	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
-) -> Result<()> {
-	let cols = [
-		"label",
-		"credential_max_seconds",
-		"conductor_model",
-		"goal_judge_model",
-		"default_time_zone",
-	];
+	missing: Error,
+) -> Result<TenantSettings> {
 	// orm-query-exception: settings-only projection excludes server-only home_cell.
 	let select = Query::select()
-		.columns(cols.map(Alias::new))
+		.columns(TENANT_SETTING_COLUMNS.map(Alias::new))
 		.from(Alias::new("tenants"))
 		.and_where(Expr::col("name").eq(tenant))
 		.to_string(PostgresQueryBuilder);
-	let home_row = native::query(&select)
-		.fetch_optional(&mut *src)
+	let row = native::query(&select)
+		.fetch_optional(&mut *tx)
 		.await?
-		.ok_or_else(|| Error::Unavailable("Tenant row is missing at home".into()))?;
-	let label: Option<String> = home_row.try_get("label")?;
-	let credential_max_seconds: Option<i64> = home_row.try_get("credential_max_seconds")?;
-	let conductor_model: Option<serde_json::Value> = home_row.try_get("conductor_model")?;
-	let goal_judge_model: Option<serde_json::Value> = home_row.try_get("goal_judge_model")?;
-	let default_time_zone: Option<String> = home_row.try_get("default_time_zone")?;
-	let dst_row = native::query(&select)
-		.fetch_optional(&mut *dst)
-		.await?
-		.ok_or_else(|| Error::Conflict("Tenant row is missing in destination Cell".into()))?;
-	let same = dst_row.try_get::<Option<String>>("label")? == label
-		&& dst_row.try_get::<Option<i64>>("credential_max_seconds")? == credential_max_seconds
-		&& dst_row.try_get::<Option<serde_json::Value>>("conductor_model")? == conductor_model
-		&& dst_row.try_get::<Option<serde_json::Value>>("goal_judge_model")? == goal_judge_model
-		&& dst_row.try_get::<Option<String>>("default_time_zone")? == default_time_zone;
-	if !same {
-		// orm-query-exception: settings-only projection excludes server-only home_cell.
-		let update = Query::update()
-			.table(Alias::new("tenants"))
-			.value_expr(Alias::new("label"), Expr::value(label.clone()))
-			.value_expr(
-				Alias::new("credential_max_seconds"),
-				Expr::value(credential_max_seconds),
-			)
-			.value_expr(
-				Alias::new("conductor_model"),
-				Expr::value(conductor_model.clone()),
-			)
-			.value_expr(
-				Alias::new("goal_judge_model"),
-				Expr::value(goal_judge_model.clone()),
-			)
-			.value_expr(
-				Alias::new("default_time_zone"),
-				Expr::value(default_time_zone.clone()),
-			)
-			.and_where(Expr::col("name").eq(tenant))
-			.to_string(PostgresQueryBuilder);
-		if native::query(&update)
-			.execute(&mut *dst)
-			.await?
-			.rows_affected()
-			!= 1
-		{
+		.ok_or(missing)?;
+	Ok(TenantSettings {
+		label: row.try_get("label")?,
+		credential_max_seconds: row.try_get("credential_max_seconds")?,
+		conductor_model: row.try_get("conductor_model")?,
+		goal_judge_model: row.try_get("goal_judge_model")?,
+		default_time_zone: row.try_get("default_time_zone")?,
+	})
+}
+
+/// Mirror only the five replicated Tenant-wide setting columns from home into
+/// the destination Cell's `tenants` row. Placement (`home_cell`) and creation
+/// metadata stay untouched (ADR 0198, #2285).
+///
+/// Caller must obey ADR 0256 lock order: either `dst` holds no lock above
+/// `Tenants` (rank 160), or `dst` already holds `LockResource::Tenants` at
+/// `LockMode::NoKeyUpdate` (or stronger), such as `copy.rs`'s Directory claim.
+pub(super) async fn apply_tenant_settings(
+	dst: &mut dyn TransactionExecutor,
+	tenant: &str,
+	expected: &TenantSettings,
+) -> Result<()> {
+	let current = read_tenant_settings(
+		&mut *dst,
+		tenant,
+		Error::Conflict("Tenant row is missing in destination Cell".into()),
+	)
+	.await?;
+	if current != *expected {
+		let affected = crate::database::lock_order::execute_update_for_mode(
+			&mut *dst,
+			crate::database::lock_order::LockResource::Tenants,
+			vec![crate::database::lock_order::LockKey::Text(
+				tenant.to_owned(),
+			)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			false,
+			|update| {
+				update
+					.value_expr(Alias::new("label"), Expr::value(expected.label.clone()))
+					.value_expr(
+						Alias::new("credential_max_seconds"),
+						Expr::value(expected.credential_max_seconds),
+					)
+					.value_expr(
+						Alias::new("conductor_model"),
+						Expr::value(expected.conductor_model.clone()),
+					)
+					.value_expr(
+						Alias::new("goal_judge_model"),
+						Expr::value(expected.goal_judge_model.clone()),
+					)
+					.value_expr(
+						Alias::new("default_time_zone"),
+						Expr::value(expected.default_time_zone.clone()),
+					)
+					.and_where(Expr::col("name").eq(tenant));
+			},
+		)
+		.await?;
+		if affected != 1 {
 			return Err(Error::Conflict(
 				"shared snapshot differs for tenants settings".into(),
 			));
 		}
 	}
-	let verified = native::query(&select).fetch_one(&mut *dst).await?;
-	if verified.try_get::<Option<String>>("label")? != label
-		|| verified.try_get::<Option<i64>>("credential_max_seconds")? != credential_max_seconds
-		|| verified.try_get::<Option<serde_json::Value>>("conductor_model")? != conductor_model
-		|| verified.try_get::<Option<serde_json::Value>>("goal_judge_model")? != goal_judge_model
-		|| verified.try_get::<Option<String>>("default_time_zone")? != default_time_zone
-	{
+	let verified = read_tenant_settings(
+		&mut *dst,
+		tenant,
+		Error::Conflict("Tenant row is missing in destination Cell".into()),
+	)
+	.await?;
+	if verified != *expected {
 		return Err(Error::Conflict(
 			"shared snapshot differs for tenants settings".into(),
 		));

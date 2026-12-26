@@ -656,9 +656,14 @@ impl Cells {
 					};
 					let to = cells.pool(&directory, &cell).await?;
 					crate::apps::identity::services::node_purge::copy::shared::refresh(
-						&from, &to, &tenant, &node,
+						&from,
+						&to,
+						&tenant,
+						&node,
+						crate::apps::identity::services::node_purge::copy::shared::TenantRow::Local,
 					)
 					.await
+					.map(|_| ())
 				};
 				match tokio::time::timeout(std::time::Duration::from_secs(2), update).await {
 					Ok(Ok(())) => {}
@@ -1566,6 +1571,394 @@ mod tests {
 					.await
 					.unwrap();
 			assert_eq!(home_cell, "default");
+			tx.commit().await.unwrap();
+		}
+	}
+
+	/// Moving a Node from a named Home Cell (`second`) to the `default` Cell
+	/// (which is also the Directory database) must complete without waiting on
+	/// `move-node`'s own Directory `claim` lock, preserve the Directory claim
+	/// and `home_cell`, and mirror Tenant settings updated at Home across a
+	/// copy-to-refresh barrier (ADR 0198, ADR 0256, #2285).
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn move_node_from_named_home_to_default_mirrors_post_barrier_tenant_settings(
+		#[future] database: DatabaseFixture,
+		#[future]
+		#[from(database)]
+		second: DatabaseFixture,
+	) {
+		use crate::apps::identity::{
+			models::Tenant,
+			repositories::{conductor_model, goal_judge, tenants, time_zones},
+			services::node_purge::copy::{MoveRequest, move_node_with_barrier},
+		};
+		use aidash_domain::{
+			TaskModel, identity::time_zones::TimeZoneName, nodes::DeploymentId, registry::EntityRef,
+		};
+
+		let default_db = database.await;
+		let second_db = second.await;
+		let tenant = "named-home-to-default";
+		let scope = TenancyScope::tenant(tenant).unwrap();
+		let node = NodeName::derived(tenant);
+
+		let model_meta = serde_json::json!({
+			"id": "home-replicated-model",
+			"version": "1.0.0",
+			"kind": "model",
+			"name": {"en": "Home model"},
+			"description": {"en": "Replicated model"},
+			"schema": {"type": "object"},
+			"config": {
+				"provider": "openai_compatible",
+				"model_id": "fixture",
+				"endpoint": "http://127.0.0.1:1/v1",
+				"context_window": 262144,
+				"provider_max_output_tokens": 4096,
+				"modalities": ["text"],
+				"cost": {}
+			}
+		});
+		let model_ref = EntityRef {
+			id: "home-replicated-model".into(),
+			version: "1.0.0".into(),
+		};
+		let task_model = TaskModel {
+			model: model_ref.clone(),
+			reasoning_effort: None,
+		};
+
+		// Provision Directory / destination (`default`) with `home_cell = 'second'`
+		// and stale Tenant settings, plus the Node's permanent name claim (`cell = 'second'`).
+		{
+			let mut tx = default_db.begin_fixture().await;
+			native::query("INSERT INTO cell_directory_cells (name) VALUES ('second')")
+				.execute(&mut *tx)
+				.await
+				.unwrap();
+			native::query(
+				"INSERT INTO tenants (name, label, default_time_zone, credential_max_seconds, home_cell, personal, created_at, created_by_kind)
+				 VALUES ($1, 'Stale Directory Label', 'UTC', 3600, 'second', false, now(), 'deployment_administrator')",
+			)
+			.bind(tenant)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+			native::query(
+				"INSERT INTO node_names (name, tenant, cell, cell_generation, created_at)
+				 VALUES ($1, $2, 'second', 0, now())",
+			)
+			.bind(node.as_str())
+			.bind(tenant)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+			native::query(
+				"INSERT INTO authorization_bundles (tenant, revision, document)
+				 VALUES ($1, 1, $2)",
+			)
+			.bind(tenant)
+			.bind(serde_json::json!({"tenant": tenant, "subjects": {}, "policies": []}))
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
+		}
+
+		// Provision named Home / source (`second`) with different initial Tenant
+		// settings, authoritative policy, registered model, and the Node row.
+		{
+			let mut tx = second_db.begin_fixture().await;
+			native::query(
+				"INSERT INTO tenants (name, label, default_time_zone, credential_max_seconds, personal, created_at, created_by_kind)
+				 VALUES ($1, 'Initial Home Label', 'America/New_York', 1800, false, now(), 'deployment_administrator')",
+			)
+			.bind(tenant)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+			native::query(
+				"INSERT INTO node_names (name, tenant, created_at)
+				 VALUES ($1, $2, now())",
+			)
+			.bind(node.as_str())
+			.bind(tenant)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+			native::query(
+				"INSERT INTO nodes (tenant, name, label, is_default, created_at, created_by_kind)
+				 VALUES ($1, $2, 'Source Node', false, now(), 'deployment_administrator')",
+			)
+			.bind(tenant)
+			.bind(node.as_str())
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+			native::query(
+				"INSERT INTO authorization_bundles (tenant, revision, document)
+				 VALUES ($1, 2, $2)",
+			)
+			.bind(tenant)
+			.bind(serde_json::json!({
+				"tenant": tenant,
+				"subjects": {"alice": {"kind": "user"}},
+				"policies": []
+			}))
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+			native::query(
+				"INSERT INTO authorization_revisions (tenant, revision, document, actor)
+				 SELECT tenant, revision, document, 'fixture'
+				 FROM authorization_bundles
+				 WHERE tenant = $1",
+			)
+			.bind(tenant)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+			native::query(
+				"INSERT INTO registry (tenant, id, version, kind, metadata)
+				 VALUES ($1, 'home-replicated-model', '1.0.0', 'model', $2)",
+			)
+			.bind(tenant)
+			.bind(model_meta)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
+		}
+
+		let deployment = DeploymentId::parse("aidash://cell-move-fixture").unwrap();
+		let default_owner = default_db.owner_url.clone();
+		let second_owner = second_db.owner_url.clone();
+		let endpoint = move |cell: &str| match cell {
+			"default" => Ok(default_owner.clone()),
+			"second" => Ok(second_owner.clone()),
+			_ => Err(Error::Invalid("unknown Cell".into())),
+		};
+
+		let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+		let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+		let request = MoveRequest {
+			tenant,
+			node: &node,
+			source: "second",
+			target: "default",
+			generation: 0,
+			deployment: &deployment,
+			directory_url: &default_db.owner_url,
+		};
+
+		let move_fut = tokio::time::timeout(
+			std::time::Duration::from_secs(15),
+			move_node_with_barrier(request, endpoint, async move || {
+				entered_tx.send(()).unwrap();
+				release_rx.await.unwrap();
+				Ok(())
+			}),
+		);
+
+		let barrier_fut = async {
+			let arrived = tokio::time::timeout(std::time::Duration::from_secs(15), entered_rx)
+				.await
+				.expect("move-node must reach copy-to-refresh barrier");
+			if arrived.is_err() {
+				return;
+			}
+			// Before refresh runs, the Directory claim still points to `second`
+			// and `default`'s Tenant settings remain stale.
+			{
+				let mut check = default_db.begin_fixture().await;
+				let row = native::query(
+					"SELECT cell, cell_generation FROM node_names WHERE tenant = $1 AND name = $2",
+				)
+				.bind(tenant)
+				.bind(node.as_str())
+				.fetch_one(&mut *check)
+				.await
+				.unwrap();
+				assert_eq!(row.try_get::<String>("cell").unwrap(), "second");
+				assert_eq!(row.try_get::<i64>("cell_generation").unwrap(), 0);
+				let stale_label: Option<String> =
+					native::query_scalar("SELECT label FROM tenants WHERE name = $1")
+						.bind(tenant)
+						.scalar_one(&mut *check)
+						.await
+						.unwrap();
+				assert_eq!(stale_label.as_deref(), Some("Stale Directory Label"));
+				check.commit().await.unwrap();
+			}
+			// Mutate all five replicated Tenant settings on named Home Cell
+			// `second` between copy commit and refresh.
+			{
+				let mut tx = second_db.begin_in(&scope).await;
+				tenants::relabel(&mut *tx, tenant, "Post-Barrier Home Label")
+					.await
+					.unwrap();
+				tx.commit().await.unwrap();
+			}
+			{
+				let mut tx = second_db.begin_in(&scope).await;
+				let zone = TimeZoneName::parse("Asia/Tokyo").unwrap();
+				time_zones::set_tenant(&mut *tx, tenant, &zone)
+					.await
+					.unwrap();
+				tx.commit().await.unwrap();
+			}
+			{
+				let mut tx = second_db.begin_in(&scope).await;
+				goal_judge::set(&mut *tx, tenant, Some(&model_ref))
+					.await
+					.unwrap();
+				tx.commit().await.unwrap();
+			}
+			{
+				let mut tx = second_db.begin_in(&scope).await;
+				conductor_model::set(&mut *tx, tenant, Some(&task_model))
+					.await
+					.unwrap();
+				tx.commit().await.unwrap();
+			}
+			{
+				let mut tx = second_db.begin_in(&scope).await;
+				native::query("UPDATE tenants SET credential_max_seconds = 7200 WHERE name = $1")
+					.bind(tenant)
+					.execute(&mut *tx)
+					.await
+					.unwrap();
+				tx.commit().await.unwrap();
+			}
+			let _ = release_tx.send(());
+		};
+
+		let (move_result, ()) = tokio::join!(move_fut, barrier_fut);
+		move_result
+			.expect("move-node to default must complete without waiting on its own Directory claim")
+			.unwrap();
+
+		// Verify Directory claim switched cleanly once, `home_cell` stayed
+		// `second`, and all five post-barrier Home settings are live on `default`.
+		let home_rev: uuid::Uuid = {
+			let mut tx = second_db.begin_in(&scope).await;
+			let rev =
+				native::query_scalar("SELECT revision FROM cell_home_revisions WHERE tenant = $1")
+					.bind(tenant)
+					.scalar_one(&mut *tx)
+					.await
+					.unwrap();
+			tx.commit().await.unwrap();
+			rev
+		};
+		{
+			let mut tx = default_db.begin_fixture().await;
+			let placement = native::query(
+				"SELECT cell, cell_generation FROM node_names WHERE tenant = $1 AND name = $2",
+			)
+			.bind(tenant)
+			.bind(node.as_str())
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+			assert_eq!(placement.try_get::<String>("cell").unwrap(), "default");
+			assert_eq!(placement.try_get::<i64>("cell_generation").unwrap(), 1);
+			let home_cell: String =
+				native::query_scalar("SELECT home_cell FROM tenants WHERE name = $1")
+					.bind(tenant)
+					.scalar_one(&mut *tx)
+					.await
+					.unwrap();
+			assert_eq!(home_cell, "second");
+			let copy_row = native::query(
+				"SELECT phase, shared_revision FROM cell_node_copies WHERE tenant = $1 AND node = $2",
+			)
+			.bind(tenant)
+			.bind(node.as_str())
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+			assert_eq!(copy_row.try_get::<String>("phase").unwrap(), "active");
+			assert_eq!(
+				copy_row
+					.try_get::<Option<uuid::Uuid>>("shared_revision")
+					.unwrap(),
+				Some(home_rev)
+			);
+			let writable: bool = native::query_scalar("SELECT public.aidash_node_writable($1, $2)")
+				.bind(tenant)
+				.bind(node.as_str())
+				.scalar_one(&mut *tx)
+				.await
+				.unwrap();
+			assert!(writable);
+			tx.commit().await.unwrap();
+		}
+		{
+			let mut tx = default_db.begin_in(&scope).await;
+			let replicated_label: Option<String> =
+				native::query_scalar("SELECT label FROM tenants WHERE name = $1")
+					.bind(tenant)
+					.scalar_one(&mut *tx)
+					.await
+					.unwrap();
+			assert_eq!(replicated_label.as_deref(), Some("Post-Barrier Home Label"));
+			assert_eq!(
+				time_zones::tenant(&mut *tx, tenant)
+					.await
+					.unwrap()
+					.as_deref(),
+				Some("Asia/Tokyo")
+			);
+			assert_eq!(
+				goal_judge::read(&mut *tx, tenant).await.unwrap(),
+				Some(model_ref.clone())
+			);
+			assert_eq!(
+				conductor_model::read(&mut *tx, tenant).await.unwrap(),
+				Some(task_model.clone())
+			);
+			assert_eq!(
+				Tenant::credential_maximum(&mut *tx, tenant, 86400, false)
+					.await
+					.unwrap(),
+				7200
+			);
+			tx.commit().await.unwrap();
+		}
+
+		// Subsequent Home setting change also refreshes `default` cleanly via
+		// standalone `Cells::refresh` (strict ADR 0256 order: 140 -> 160 -> 230).
+		{
+			let mut tx = second_db.begin_in(&scope).await;
+			tenants::relabel(&mut *tx, tenant, "Post-Move Refreshed Label")
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+		let directory = default_db.pool().await;
+		let cells = Cells::new([("second".to_owned(), second_db.url.clone())]);
+		cells.refresh(&directory).await.unwrap();
+		{
+			let mut tx = default_db.begin_in(&scope).await;
+			let replicated_label: Option<String> =
+				native::query_scalar("SELECT label FROM tenants WHERE name = $1")
+					.bind(tenant)
+					.scalar_one(&mut *tx)
+					.await
+					.unwrap();
+			assert_eq!(
+				replicated_label.as_deref(),
+				Some("Post-Move Refreshed Label")
+			);
+			let home_cell: String =
+				native::query_scalar("SELECT home_cell FROM tenants WHERE name = $1")
+					.bind(tenant)
+					.scalar_one(&mut *tx)
+					.await
+					.unwrap();
+			assert_eq!(home_cell, "second");
 			tx.commit().await.unwrap();
 		}
 	}
