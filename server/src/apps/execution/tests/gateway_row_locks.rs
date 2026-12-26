@@ -3,6 +3,7 @@ use super::{
 	BackendConnection, MigrationFixture, deployment_command, fresh_database, moved_channel,
 	postgres, settings,
 };
+use aidash_server::database::fixture::PoolFixture as _;
 use futures_util::FutureExt as _;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
