@@ -274,3 +274,126 @@ async fn personal_memory_leaves_only_when_its_origin_run_allows_it(
 	assert!(f.edit(&node()).await.is_err());
 	f.edit(&own()).await.unwrap();
 }
+
+#[rstest]
+#[tokio::test]
+async fn drive_read_dependencies_keep_an_edit_in_personal_memory(
+	#[future] database: DatabaseFixture,
+) {
+	let f = fixture(database.await, 0).await;
+	let file = drive_history(&f, 1).await[0];
+	f.source(
+		"drive",
+		"node",
+		json!({"origin":{"scope":node()},"source":{"file":{"entry_id":file}}}),
+	)
+	.await;
+	f.edit(&node()).await.unwrap();
+	let drive: Uuid = sqlx::query_scalar("SELECT drive_id FROM drive_entries WHERE id=$1")
+		.bind(file)
+		.fetch_one(f.driver())
+		.await
+		.unwrap();
+	sqlx::query(
+		"INSERT INTO drive_read_dependencies(id,tenant,run_id,drive_id,version,path,prefix,observation_hash,members) VALUES ($1,'acme',$2,$3,1,'docs/',true,'hash','[]'::jsonb)",
+	)
+	.bind(Uuid::new_v4())
+	.bind(f.run)
+	.bind(drive)
+	.execute(f.driver())
+	.await
+	.unwrap();
+	assert!(f.edit(&node()).await.is_err());
+	f.edit(&own()).await.unwrap();
+}
+
+/// Pre-cutover `memory_edit` rows persisted `publishable: true` and
+/// `restricted_threads: null` before `drive_read_dependencies` were enforced.
+/// Inheriting such a source in a later Run must still refuse Node/Tenant
+/// publication and honor live `thread.read` restriction on lookup (ADR 0242).
+#[rstest]
+#[tokio::test]
+async fn pre_cutover_publishable_edit_with_drive_prefix_dependency_stays_restricted(
+	#[future] database: DatabaseFixture,
+) {
+	let f = fixture(database.await, 0).await;
+	let file = drive_history(&f, 1).await[0];
+	let drive: Uuid = sqlx::query_scalar("SELECT drive_id FROM drive_entries WHERE id=$1")
+		.bind(file)
+		.fetch_one(f.driver())
+		.await
+		.unwrap();
+	let prior_run = finished_run(&f).await;
+	let restricted = private_fixture_thread(&f).await;
+	sqlx::query(
+		"INSERT INTO drive_read_dependencies(id,tenant,run_id,drive_id,version,path,prefix,observation_hash,members) VALUES ($1,'acme',$2,$3,1,'docs/',true,'hash','[]'::jsonb)",
+	)
+	.bind(Uuid::new_v4())
+	.bind(prior_run)
+	.bind(drive)
+	.execute(f.driver())
+	.await
+	.unwrap();
+	let legacy_edit = f
+		.source(
+			"memory_edit",
+			"personal",
+			json!({
+				"run_id": prior_run,
+				"thread_id": restricted,
+				"owner_subject": "reader",
+				"publishable": true,
+				"read_threads": [],
+				"restricted_threads": null
+			}),
+		)
+		.await;
+	let doc = f
+		.document(99, "topics/legacy-prefix-edit.md", "secret")
+		.await;
+	sqlx::query("UPDATE memory_documents SET scope_kind='personal', owner_kind='subject', owner_id='reader' WHERE id=$1")
+		.bind(doc)
+		.execute(f.driver())
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO memory_document_sources(id,tenant,document_id,document_revision,source_id,source_revision) VALUES ($1,'acme',$2,1,$3,1)")
+		.bind(Uuid::new_v4())
+		.bind(doc)
+		.bind(legacy_edit.source_id)
+		.execute(f.driver())
+		.await
+		.unwrap();
+
+	// Delivering the legacy `publishable: true` edit into a new Run must not
+	// allow republishing to Node or Tenant scopes.
+	f.delivered(98, f.run, &own(), legacy_edit).await;
+	assert!(f.edit(&node()).await.is_err());
+	assert!(f.edit(&MemoryScope::Tenant).await.is_err());
+	f.edit(&own()).await.unwrap();
+
+	// Fresh lookup must also enforce `thread.read` on the tainted edit even
+	// though it carried `restricted_threads: null`.
+	let (revision, allowed): (i64, Value) = sqlx::query_as(
+		"SELECT revision, document FROM authorization_bundles WHERE tenant = 'acme'",
+	)
+	.fetch_one(f.driver())
+	.await
+	.unwrap();
+	let mut denied = allowed.clone();
+	denied["policies"].as_array_mut().unwrap().push(json!({
+		"id": "deny-legacy-prefix-thread",
+		"effect": "deny",
+		"subjects": {"ids": ["reader"]},
+		"actions": ["thread.read"],
+		"resources": {"kinds": ["thread"], "ids": [restricted]},
+	}));
+	f.replace_policy(revision, denied).await;
+	assert!(matches!(
+		f.lookup(
+			"memory_read",
+			json!({"scope":"personal","path":"topics/legacy-prefix-edit.md"})
+		)
+		.await,
+		Err(Error::ForbiddenBecause(_))
+	));
+}

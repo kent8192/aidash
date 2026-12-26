@@ -297,20 +297,24 @@ impl Tenants {
 	) -> Result<TenantLabel> {
 		validate(&input)?;
 		aidash_domain::policy::identifier(&tenant)?;
-		let (Actor::Subject(identity), Some(origin)) = (actor, origin) else {
+		let Actor::Subject(identity) = actor else {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::ActorNotAllowed,
 			));
 		};
+		let (actor_identity, mapping) = super::configurator::mapping(&identity, origin.as_ref())?;
 		if identity.tenant != tenant {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::WrongScope,
 			));
 		}
-		let label = crate::authorization::access::Access::scoped(
+		let home = self.runtime.tenant_home(&tenant).await?;
+		let exclusive = !home.store.cells.is_directory();
+		let label = crate::authorization::access::Access::scoped_exclusive_mode(
 			outside,
-			&self.runtime.store,
+			&home.store,
 			&identity,
+			exclusive,
 			async |access| {
 				let resource = Resource {
 					tenant: tenant.clone(),
@@ -320,10 +324,13 @@ impl Tenants {
 				};
 				access.require(&resource, TENANT_UPDATE).await?;
 				let tx = access.tx.as_mut();
+				if !home.store.cells.is_directory() {
+					crate::database::cells::Cells::require_local_tenant_home(tx, &tenant).await?;
+				}
 				let label = tenants::relabel(tx, &tenant, &input.label).await?;
 				AdministrationActor::Identity {
-					identity: origin.identity_id,
-					mapping: origin.mapping_id,
+					identity: actor_identity,
+					mapping: Some(mapping),
 				}
 				.record(
 					tx,

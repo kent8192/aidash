@@ -42,7 +42,9 @@ impl StdioSession {
 }
 
 /// Register before handing the caller a Pod context. A lost start response or
-/// a worker restart leaves the Task execution visible to the Read Recheck.
+/// a worker restart leaves the Task execution visible to the Read Recheck. The
+/// caller holds the Run since before its Scratch Space
+/// (`RunInput::hold_run`).
 pub(crate) async fn register_stdio(access: &mut Access, run: Uuid, space: &str) -> Result<()> {
 	let evidence = StdioSession {
 		tenant: access.identity.tenant.clone(),

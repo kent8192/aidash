@@ -838,6 +838,11 @@ impl Store {
 		self.offering = offering;
 		self
 	}
+
+	pub fn with_directory(mut self, cells: impl IntoIterator<Item = (String, String)>) -> Self {
+		self.cells = std::sync::Arc::new(crate::database::cells::Cells::new(cells));
+		self
+	}
 	pub fn with_capacity(mut self, capacity: aidash_domain::capacity::DeploymentCapacity) -> Self {
 		self.capacity = capacity;
 		self.capabilities = self.capabilities.with_capacity(capacity);
@@ -8668,7 +8673,6 @@ await? == "ACTIVE";
 		if changed == 0 {
 			return Err(Error::Conflict("worker lease lost".into()));
 		}
-		let mut intervention = intervention;
 		let (canonical_intervention_id, wake) = if active {
 			use aidash_domain::intervention::{Kind, Recovery};
 			// The status refresher only enumerates live dashboard origins. A

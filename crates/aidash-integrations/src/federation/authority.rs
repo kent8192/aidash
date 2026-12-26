@@ -59,7 +59,9 @@ impl Transport for HttpTransport {
 				})
 		} else if status.as_u16() == 422 {
 			crate::response::bytes(response, 8192).await
-		} else if status.as_u16() == 409 && path.starts_with("/scoped/execution/") {
+		} else if (status.as_u16() == 400 && path == "/scoped/execution/commands")
+			|| (status.as_u16() == 409 && path.starts_with("/scoped/execution/"))
+		{
 			Ok(crate::response::bytes(response, 4096)
 				.await
 				.unwrap_or_default())
