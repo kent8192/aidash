@@ -6407,6 +6407,18 @@ async fn remote_inputs_are_durable_and_idempotent_and_controls_remain_scoped(
 		.0,
 		200
 	);
+	let states = request(
+		&p.aa,
+		&p.token,
+		"GET",
+		&format!("/api/tasks/{}/remote-executions", p.task),
+		json!({}),
+	)
+	.await;
+	assert_eq!(states.0, 200, "{}", states.1);
+	let execution = &states.1[0]["execution"];
+	assert_eq!(execution["control"], "ACTIVE", "{execution}");
+	assert!(execution.get("intervention").is_none(), "{execution}");
 	for _ in 0..10 {
 		if p.run().await.phase().as_str() == "COMPLETED" {
 			break;

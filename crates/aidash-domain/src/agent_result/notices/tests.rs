@@ -7,7 +7,7 @@ use uuid::Uuid;
 #[rstest]
 #[case::person(NoticeText::person("Check page 2."))]
 #[case::records(NoticeText::records("Check page 2."))]
-#[case::work_item(NoticeText::Words(Said { by: Writer::WorkItem, text: "Check page 2.".into() }))]
+#[case::work_item(NoticeText::Words(Said { producers: Vec::new(), by: Writer::WorkItem, text: "Check page 2.".into() }))]
 fn words_a_person_or_the_node_wrote_are_delivered_as_written(#[case] text: NoticeText) {
 	assert_eq!(text.render(), "Check page 2.");
 }
@@ -50,6 +50,7 @@ fn held_work_keeps_its_labels_before_its_words() {
 			request_id: "req-1".into(),
 		})],
 		words: vec![Said {
+			producers: Vec::new(),
 			by: Writer::Agent,
 			text: "What is on page 2?".into(),
 		}],

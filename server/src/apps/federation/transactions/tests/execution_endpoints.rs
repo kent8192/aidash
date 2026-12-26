@@ -7,7 +7,10 @@ use aidash_server::apps::{
 		AtomicHistory, AtomicParticipant,
 		states::{AtomicHistoryRole, AtomicParticipantPhase},
 	},
-	identity::models::{AuthorizationRunOutput, AuthorizationRunRead},
+	identity::models::{
+		AuthorizationPublication, AuthorizationRunInput, AuthorizationRunOutput,
+		AuthorizationRunRead,
+	},
 	workspaces::models::{Message, Task},
 };
 use aidash_server::{
@@ -233,13 +236,25 @@ async fn prepared_completion_rolls_back_outputs_and_commit_retains_source_revoca
 		.unwrap();
 	assert_eq!(outputs.len(), 1);
 	assert_eq!(outputs[0].resource_id, completions[0].id);
-	let reads = AuthorizationRunRead::objects()
-		.filter(AuthorizationRunRead::field_run_id().eq(run.id))
-		.filter(AuthorizationRunRead::field_resource_id().eq(completions[0].id))
-		.all_with_db(&mut app.database.lease.handle())
+	// The system relays this result. The source Run is the producer, never
+	// a recipient of its own output (ADR 0221).
+	assert_eq!(completions[0].run_id, None);
+	let publication = AuthorizationPublication::objects()
+		.filter(AuthorizationPublication::field_resource_id().eq(completions[0].id))
+		.get_with_db(&mut app.database.lease.handle())
 		.await
 		.unwrap();
-	assert_eq!(reads.len(), 1);
+	assert_eq!(publication.producer_run_id, Some(run.id));
+	assert_eq!(publication.thread_id, task.thread_id);
+	assert!(
+		AuthorizationRunInput::objects()
+			.filter(AuthorizationRunInput::field_run_id().eq(run.id))
+			.filter(AuthorizationRunInput::field_resource_id().eq(completions[0].id))
+			.all_with_db(&mut app.database.lease.handle())
+			.await
+			.unwrap()
+			.is_empty()
+	);
 	assert_eq!(
 		app.runtime
 			.store

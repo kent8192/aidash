@@ -643,6 +643,630 @@ async fn an_agent_with_plugins_cannot_be_a_conducted_participant(
 	);
 }
 
+pub(super) async fn register_image_reader(scenario: &Scenario) {
+	let f = &scenario.runtime;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
+	model.id = "page-model".into();
+	model.config["modalities"] = json!(["text", "image"]);
+	model.config["media_routes"] = json!([{
+		"tag":"fixture/verified", "formats":["image/png"], "source":"fixture",
+		"verified_at":chrono::Utc::now() - chrono::Duration::hours(1),
+		"expires_at":chrono::Utc::now() + chrono::Duration::hours(1)
+	}]);
+	f.registry.register(&tenant, model).await.unwrap();
+	let address = NodeAddress::derived(f.config.deployment.as_str(), "acme");
+	let (status, approved) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/authorization/acme/catalog/approvals",
+		json!({"node":address.node,"approvals":[{"entry":{"id":"page-model","version":"1.0.0"},"expected_revision":0,"enabled":true}]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+	register_agents(
+		scenario,
+		&[("page-reader", json!({"model": null, "remove_default": []}))],
+	)
+	.await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn page_image_evidence_checks_only_required_seats_and_their_selected_models(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let fallback = super::work_queue_items::ocr_topology();
+	let mut team = fallback.clone();
+	team["load_balancing"][0]["evidence_requirements"] = json!([{
+		"kind":"page_image","participant":"reviewer","page":1,
+		"source":{"kind":"drive","node":"able-oak-abcd1234","path":"books/book.pdf"}
+	}]);
+	let pinned = team.to_string();
+	team["participants"][2]["agent"] = json!("page-reader@1.0.0");
+	team["participants"][2]["model"] = json!("model@1.0.0");
+	let text = team.to_string();
+	team["participants"][2]["model"] = json!("page-model@1.0.0");
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the original page."})),
+			call("topology_check", json!({"document":fallback.to_string()})),
+			call("topology_check", json!({"document":pinned})),
+			call("topology_apply", json!({"document":text})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			ask_user("Continue with the review?"),
+		],
+	)
+	.await;
+	register_image_reader(&scenario).await;
+	scenario.until(RunPhase::Waiting).await;
+	for index in [2, 3] {
+		assert_violation(
+			&result_of(&scenario, index),
+			"models",
+			"page_image_model_required",
+			"Participant reviewer",
+		);
+	}
+	for index in [1, 4] {
+		let result = result_of(&scenario, index);
+		assert!(
+			violations(&result).is_empty() && result.contains("violations"),
+			"{result}"
+		);
+	}
+	assert_eq!(scenario.card().await["topology"]["revision"], 1);
+}
+
+#[derive(Clone, Copy)]
+enum PreStartImageLossMode {
+	ExpiredRoute,
+	RevokedApproval,
+}
+
+#[rstest::rstest]
+#[case::expired_route(PreStartImageLossMode::ExpiredRoute)]
+#[case::revoked_model_approval(PreStartImageLossMode::RevokedApproval)]
+#[tokio::test]
+async fn pre_start_image_capability_loss_cancels_affected_item_while_text_sibling_runs_and_recovers(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+	#[case] loss_mode: PreStartImageLossMode,
+) {
+	use super::work_queue_items::{
+		PAGES_QUEUE, RouterPlan, answer_human, install_router, item_record, ocr_topology,
+		pending_human_request_matching, queue_summary, tick_until_card, tick_until_pred,
+	};
+	use aidash_domain::media::{PageImageOrigin, PageImageSelection};
+	use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
+
+	const MINIMAL_PDF: &[u8] = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n3 0 obj<</Type/Page/MediaBox[0 0 72 72]/Parent 2 0 R>>endobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000052 00000 n \n0000000101 00000 n \ntrailer<</Size 4/Root 1 0 R>>\nstartxref\n169\n%%EOF\n";
+	const PIXEL_PNG: &[u8] = include_bytes!("../../../execution/tests/support/media/pixel.png");
+
+	let drive_node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let pdf_digest = aidash_server::capabilities::objects::digest(MINIMAL_PDF);
+	let png_digest = aidash_server::capabilities::objects::digest(PIXEL_PNG);
+
+	let mut team = ocr_topology();
+	team["participants"][2]["agent"] = json!("page-reader@1.0.0");
+	team["participants"][2]["model"] = json!("page-model@1.0.0");
+
+	let mut repaired_team = team.clone();
+	repaired_team["participants"][2]["model"] = json!("page-model@2.0.0");
+
+	let image_req = json!([{
+		"kind": "page_image",
+		"participant": "reviewer",
+		"page": 1,
+		"source": {"kind": "drive", "node": drive_node, "path": "books/book.pdf"}
+	}]);
+
+	let mut plan = RouterPlan::new(
+		&["reader", "reviewer"],
+		&["feeder", "reader", "reviewer", "collector"],
+	);
+	plan.conductor = VecDeque::from([
+		call(
+			"goal_propose",
+			json!({"goal": "Process image and text pages without stranding text siblings."}),
+		),
+		call("topology_apply", json!({"document": team.to_string()})),
+		call(
+			"human_request",
+			json!({"kind": "QUESTION", "prompt": "Ready to hand off with limit 1?"}),
+		),
+		call(
+			"work_handoff",
+			json!({"instruction": "Enqueue the initial pages."}),
+		),
+		// Woken by actionable QueueNotice::ItemEvidenceRejected after p1-image loses image capability;
+		// supplies exact revision 1 to repair the saved topology.
+		call(
+			"topology_apply",
+			json!({"revision": 1, "document": repaired_team.to_string()}),
+		),
+		call(
+			"work_handoff",
+			json!({"instruction": "Re-enqueue the recovered page-image item."}),
+		),
+		say("All pages processed after model repair."),
+		say("All pages processed after model repair."),
+		say("All pages processed after model repair."),
+	]);
+	plan.members.insert(
+		"feeder".into(),
+		VecDeque::from([
+			call(
+				"queue_enqueue",
+				json!({
+					"queue": PAGES_QUEUE,
+					"wave": "wave-1",
+					"final": false,
+					"items": [
+						{
+							"item_id": "p0-hold",
+							"instruction": "Hold the single queue slot until released."
+						},
+						{
+							"item_id": "p1-image",
+							"instruction": "Review original page 1 image.",
+							"evidence_requirements": image_req
+						},
+						{
+							"item_id": "p2-text",
+							"instruction": "Process text-only page 2."
+						}
+					]
+				}),
+			),
+			say("Wave 1 enqueued."),
+			call(
+				"queue_enqueue",
+				json!({
+					"queue": PAGES_QUEUE,
+					"wave": "wave-2",
+					"final": true,
+					"items": [
+						{
+							"item_id": "p1-image-recovered",
+							"instruction": "Review original page 1 image under repaired model.",
+							"evidence_requirements": image_req
+						}
+					]
+				}),
+			),
+			say("Feeder finished both waves."),
+		]),
+	);
+	plan.members.insert(
+		"collector".into(),
+		VecDeque::from([
+			call("work_return", json!({"content": "Collected p0-hold."})),
+			call("work_return", json!({"content": "Collected p2-text."})),
+			call(
+				"work_return",
+				json!({"content": "Collected p1-image-recovered."}),
+			),
+		]),
+	);
+	plan.item_seats.insert(
+		("p0-hold".into(), "reader".into()),
+		VecDeque::from([
+			call(
+				"human_request",
+				json!({"kind": "QUESTION", "prompt": "Release p0 capacity hold."}),
+			),
+			call("pass", json!({"content": "p0 completed."})),
+		]),
+	);
+	plan.item_seats.insert(
+		("p2-text".into(), "reader".into()),
+		VecDeque::from([call("pass", json!({"content": "p2 text completed."}))]),
+	);
+	plan.item_seats.insert(
+		("p1-image-recovered".into(), "reader".into()),
+		VecDeque::from([
+			call(
+				"ask",
+				json!({
+					"thread": "review",
+					"to": "reviewer",
+					"content": "Verify recovered page 1."
+				}),
+			),
+			call("pass", json!({"content": "p1 recovered completed."})),
+		]),
+	);
+	plan.item_seats.insert(
+		("p1-image-recovered".into(), "reviewer".into()),
+		VecDeque::from([
+			call(
+				"file_read",
+				json!({
+					"drive": {"node": drive_node, "path": "books/book.pdf"},
+					"page": 1,
+					"representation": "page_image"
+				}),
+			),
+			call(
+				"work_return",
+				json!({"content": "Recovered page 1 verified from original image."}),
+			),
+		]),
+	);
+
+	let shared = Arc::new(Mutex::new(plan));
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	register_image_reader(&scenario).await;
+
+	// Seed an authorized Drive PDF (`books/book.pdf`) and cached rendered PNG so
+	// recovered `reviewer` exercises the real `file_read(representation="page_image")`
+	// -> `Drawing::Cached` -> `accepted_page_images` -> Judge evidence pipeline.
+	let pdf_entry_id: Uuid = {
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+		};
+		let pdf_upload = common::tus_upload(
+			&scenario.app,
+			&scenario.token,
+			"book.pdf",
+			"application/pdf",
+			MINIMAL_PDF,
+		)
+		.await;
+		let (status, published) = common::post(
+			&scenario.app,
+			&scenario.token,
+			&format!("/api/nodes/{drive_node}/drive/uploads"),
+			json!({"upload_id": pdf_upload, "path": "books/book.pdf", "base_version": "new", "index": false}),
+		)
+		.await;
+		assert_eq!(status, 200, "{published}");
+
+		let png_upload = common::tus_upload(
+			&scenario.app,
+			&scenario.token,
+			"page-1.png",
+			"image/png",
+			PIXEL_PNG,
+		)
+		.await;
+		let (status, cached_blob) = common::post(
+			&scenario.app,
+			&scenario.token,
+			&format!("/api/nodes/{drive_node}/drive/uploads"),
+			json!({"upload_id": png_upload, "path": "cache/page-1.png", "base_version": "new", "index": false}),
+		)
+		.await;
+		assert_eq!(status, 200, "{cached_blob}");
+
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(
+			scenario.runtime.store.pool.fixture_driver(),
+		)
+		.await
+		.unwrap();
+		// orm-query-exception: test fixture looks up uploaded Drive entry_id for PageImageOrigin assertion.
+		let entry_sql = Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("drive_entries"))
+			.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
+			.and_where(Expr::col(Alias::new("path")).eq("books/book.pdf"))
+			.to_string(PostgresQueryBuilder);
+		let entry_id = sqlx::query_scalar::<_, Uuid>(&entry_sql)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+
+		let cache_id = Uuid::new_v5(
+			&Uuid::NAMESPACE_OID,
+			format!("page_images\0acme\0{pdf_digest}").as_bytes(),
+		);
+		let cached_image = json!({
+			"source": pdf_digest,
+			"page_count": 1,
+			"images": {
+				"1@150": {
+					"file_id": Uuid::new_v4(),
+					"path": "page-1.png",
+					"digest": png_digest,
+					"size": PIXEL_PNG.len() as u64,
+					"media_type": "image/png",
+					"scope": "references",
+					"provenance": {
+						"kind": "page_image",
+						"source": pdf_digest,
+						"page": 1,
+						"visual": {},
+						"page_count": 1,
+						"dpi": 150
+					}
+				}
+			}
+		});
+		// orm-query-exception: test fixture seeds cached page_images row so file_read(representation="page_image") exercises Drawing::Cached without an external Runner.
+		let cache_sql = Query::insert()
+			.into_table(Alias::new("core_records"))
+			.columns(["id", "tenant", "owner", "kind", "state", "data"].map(Alias::new))
+			.values(vec![
+				cache_id.into(),
+				"acme".into(),
+				"alice".into(),
+				"page_images".into(),
+				"ready".into(),
+				cached_image.into(),
+			])
+			.unwrap()
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&cache_sql).execute(&mut *tx).await.unwrap();
+		tx.commit().await.unwrap();
+		entry_id
+	};
+
+	install_router(&scenario, shared.clone());
+
+	// Wait for topology_apply, then cap concurrency to 1 via PUT before handoff
+	// so p1-image and p2-text remain Pending while p0-hold occupies the single slot.
+	tick_until_pred(
+		&scenario,
+		"Conductor pauses after topology_apply before handoff",
+		200,
+		|| async {
+			pending_human_request_matching(&scenario, "Ready to hand off with limit 1?")
+				.await
+				.is_some()
+		},
+	)
+	.await;
+	let (limit_status, limit_body) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"PUT",
+		&format!("/api/threads/{}/queues/{PAGES_QUEUE}/limit", scenario.thread),
+		json!({"expected_revision": 0, "max_concurrency": 1, "why_limit": "Hold capacity while p0 runs."}),
+	)
+	.await;
+	assert_eq!(limit_status, 200, "{limit_body}");
+	let ready_req = pending_human_request_matching(&scenario, "Ready to hand off with limit 1?")
+		.await
+		.expect("handoff limit gate");
+	answer_human(&scenario, ready_req, "Go").await;
+
+	// Wait until p0-hold occupies the single slot while p1-image and p2-text are Pending.
+	tick_until_pred(
+		&scenario,
+		"p0-hold pauses holding queue capacity while p1-image and p2-text wait",
+		300,
+		|| async {
+			pending_human_request_matching(&scenario, "Release p0 capacity hold.")
+				.await
+				.is_some()
+		},
+	)
+	.await;
+	let before_loss = scenario.card().await;
+	assert_eq!(
+		item_record(&before_loss, PAGES_QUEUE, "p0-hold")["status"],
+		"running"
+	);
+	assert_eq!(
+		item_record(&before_loss, PAGES_QUEUE, "p1-image")["status"],
+		"pending"
+	);
+	assert_eq!(
+		item_record(&before_loss, PAGES_QUEUE, "p2-text")["status"],
+		"pending"
+	);
+
+	// Break page-model@1.0.0 before p1-image is admitted: either by expiring its
+	// verified image/png route or by revoking its installed catalog approval.
+	match loss_mode {
+		PreStartImageLossMode::ExpiredRoute => {
+			use reinhardt::query::{
+				Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
+				QueryStatementBuilder as _,
+			};
+			let f = &scenario.runtime;
+			let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+			let mut expired_model = f
+				.registry
+				.get(&tenant, "page-model", "1.0.0")
+				.await
+				.unwrap();
+			expired_model.config["media_routes"][0]["expires_at"] =
+				json!((chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339());
+			let mut tx = aidash_server::database::scope::begin_fixture_deployment(
+				f.store.pool.fixture_driver(),
+			)
+			.await
+			.unwrap();
+			// orm-query-exception: test fixture updates composite-PK registry row metadata directly.
+			let expire_sql = Query::update()
+				.table(Alias::new("registry"))
+				.value(Alias::new("metadata"), json!(expired_model))
+				.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
+				.and_where(Expr::col(Alias::new("id")).eq("page-model"))
+				.and_where(Expr::col(Alias::new("version")).eq("1.0.0"))
+				.to_string(PostgresQueryBuilder);
+			assert_eq!(
+				sqlx::query(&expire_sql)
+					.execute(&mut *tx)
+					.await
+					.unwrap()
+					.rows_affected(),
+				1
+			);
+			tx.commit().await.unwrap();
+		}
+		PreStartImageLossMode::RevokedApproval => {
+			let address = NodeAddress::derived(scenario.runtime.config.deployment.as_str(), "acme");
+			let (status, revoked) = common::post(
+				&scenario.app,
+				&scenario.token,
+				"/api/authorization/acme/catalog/approvals",
+				json!({"node": address.node, "approvals": [{"entry": {"id": "page-model", "version": "1.0.0"}, "expected_revision": 1, "enabled": false}]}),
+			)
+			.await;
+			assert_eq!(status, 200, "{revoked}");
+		}
+	}
+
+	// Register and approve repaired page-model@2.0.0 for Conductor's explicit revision recovery.
+	{
+		let f = &scenario.runtime;
+		let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+		let mut repaired_model = f
+			.registry
+			.get(&tenant, "page-model", "1.0.0")
+			.await
+			.unwrap();
+		repaired_model.version = "2.0.0".into();
+		repaired_model.config["media_routes"] = json!([{
+			"tag": "fixture/verified-v2",
+			"formats": ["image/png"],
+			"source": "fixture",
+			"verified_at": chrono::Utc::now() - chrono::Duration::hours(1),
+			"expires_at": chrono::Utc::now() + chrono::Duration::hours(1)
+		}]);
+		f.registry.register(&tenant, repaired_model).await.unwrap();
+		let address = NodeAddress::derived(f.config.deployment.as_str(), "acme");
+		let (status, approved) = common::post(
+			&scenario.app,
+			&scenario.token,
+			"/api/authorization/acme/catalog/approvals",
+			json!({"node": address.node, "approvals": [{"entry": {"id": "page-model", "version": "2.0.0"}, "expected_revision": 0, "enabled": true}]}),
+		)
+		.await;
+		assert_eq!(status, 200, "{approved}");
+	}
+
+	// Release capacity and advance real scheduler passes.
+	let hold_req = pending_human_request_matching(&scenario, "Release p0 capacity hold.")
+		.await
+		.expect("p0-hold human request");
+	answer_human(&scenario, hold_req, "Proceed.").await;
+	for step in 0..3 {
+		work_queue_evaluation_pass(
+			&scenario.runtime,
+			chrono::Utc::now() + chrono::Duration::seconds(step),
+		)
+		.await
+		.unwrap();
+	}
+
+	// p1-image must be durably cancelled (uncharged) while text sibling p2-text completes,
+	// and Conductor receives the actionable notice, applies topology revision 2, and completes
+	// p1-image-recovered with a real accepted page image witnessed by the Judge.
+	let settled = tick_until_card(
+		&scenario,
+		"p1-image cancelled, p2-text completed, and p1-image-recovered completed",
+		450,
+		|c| {
+			let q = queue_summary(c, PAGES_QUEUE);
+			q["cancelled"] == 1 && q["completed"] == 3 && q["running"] == 0
+		},
+	)
+	.await;
+	assert_eq!(settled["topology"]["revision"], 2, "{settled}");
+	let p1 = item_record(&settled, PAGES_QUEUE, "p1-image");
+	assert_eq!(p1["status"], "cancelled", "{p1}");
+	assert!(
+		p1["child_task_id"].is_null(),
+		"p1-image must not create an Item Task when capability is missing: {p1}"
+	);
+	assert_eq!(
+		item_record(&settled, PAGES_QUEUE, "p2-text")["status"],
+		"completed"
+	);
+	assert_eq!(
+		item_record(&settled, PAGES_QUEUE, "p1-image-recovered")["status"],
+		"completed"
+	);
+
+	let reviewer_run_id: Uuid = {
+		let plan = shared.lock().unwrap();
+		assert!(
+			plan.calls
+				.keys()
+				.all(|(_, item)| item.as_deref() != Some("p1-image")),
+			"p1-image must spend zero inference: {:?}",
+			plan.calls
+		);
+		assert!(
+			plan.conductor_prompts.iter().any(|prompt| {
+				prompt.contains("work_queue_item_cancelled")
+					&& prompt.contains("Participant reviewer requires original page images")
+			}),
+			"Conductor must receive actionable notice for p1-image"
+		);
+		assert!(
+			plan.calls
+				.get(&("reviewer".into(), Some("p1-image-recovered".into())))
+				.copied()
+				.unwrap_or(0)
+				>= 2,
+			"recovered reviewer must call file_read(page_image) and then work_return: {:?}",
+			plan.calls
+		);
+		let judge_evidence = &plan.item_judge_inputs["p1-image-recovered"]["aidash_item_evidence"];
+		let judge_images = judge_evidence["page_images"]
+			.as_array()
+			.expect("judge evidence page_images array");
+		assert!(
+			judge_images.iter().any(|img| {
+				img["participant"] == "reviewer"
+					&& img["page"] == 1
+					&& img["source"]
+						== json!({"kind": "drive", "node": drive_node, "path": "books/book.pdf"})
+					&& img["source_digest"] == pdf_digest
+					&& img["image_digest"] == png_digest
+			}),
+			"judge evidence must witness reviewer's accepted page image: {judge_evidence}"
+		);
+		judge_evidence["sources"]
+			.as_array()
+			.expect("judge evidence sources")
+			.iter()
+			.find(|s| s["participant"] == "reviewer")
+			.and_then(|s| s["run_id"].as_str())
+			.and_then(|s| Uuid::parse_str(s).ok())
+			.expect("reviewer run_id in judge evidence")
+	};
+
+	let reviewer_run = scenario
+		.runtime
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|r| r.id == reviewer_run_id)
+		.expect("recovered reviewer Run");
+	let expected_selection = PageImageSelection {
+		visual: None,
+		origin: PageImageOrigin::Drive {
+			node: drive_node,
+			path: "books/book.pdf".into(),
+			entry_id: pdf_entry_id,
+		},
+		page_image: png_digest,
+		page: 1,
+		source_digest: pdf_digest,
+	};
+	assert!(
+		reviewer_run
+			.context
+			.accepted_page_images
+			.contains(&expected_selection),
+		"reviewer Run must record accepted page image origin/page/digest: {:?}",
+		reviewer_run.context.accepted_page_images
+	);
+}
+
 /// Rule 12 (ADR 0192): a model-less Agent needs a named, approved model; a
 /// pinned Agent refuses one.
 #[rstest::rstest]

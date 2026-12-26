@@ -270,6 +270,7 @@ resources! {
 	ScratchSpaceHeartbeats = 2180 => "scratch_space_heartbeats",
 	ExecutionTaskPods = 2190 => "execution_task_pods",
 	ExecutionTaskLayers = 2200 => "execution_task_layers",
+	ExecutionPodHeartbeats = 2203 => "execution_pod_heartbeats",
 	ExecutionTaskLayerSources = 2205 => "execution_task_layer_sources",
 	ExecutionTaskLayerCommands = 2210 => "execution_task_layer_commands",
 	ExecutionLayerCheckpoints = 2220 => "execution_layer_checkpoints",

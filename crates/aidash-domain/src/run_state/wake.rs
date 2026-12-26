@@ -99,9 +99,6 @@ pub fn wake_schedule(metadata: &RunMetadata, pending: &Value, context: &Value) -
 	{
 		return WakeSchedule::EVENT_ONLY;
 	}
-	if metadata.control == RunControl::Cancelled {
-		return WakeSchedule::IMMEDIATE;
-	}
 	if !pending.is_object() || !context.is_object() {
 		return WakeSchedule::REPAIR;
 	}
@@ -109,6 +106,21 @@ pub fn wake_schedule(metadata: &RunMetadata, pending: &Value, context: &Value) -
 		return WakeSchedule::REPAIR;
 	};
 	let floor = floor_deadline(&recovery);
+	if metadata.control == RunControl::Cancelled {
+		if let RunState::Waiting(wait) = &state
+			&& let WaitingState::FailureDelivery {
+				wake_at,
+				last_delivery_error,
+				..
+			} = wait.as_ref()
+			&& !super::contracts::failure_delivery_immediate(
+				metadata.control,
+				last_delivery_error.as_deref(),
+			) {
+			return with_floor(Some(*wake_at), floor);
+		}
+		return WakeSchedule::IMMEDIATE;
+	}
 	let remote = context["binding_snapshot"]["remote"] == true;
 	let home_poll_at = metadata.updated_at + recovery.home_poll.delay();
 

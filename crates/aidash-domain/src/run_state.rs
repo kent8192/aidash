@@ -20,6 +20,7 @@ pub use contracts::{
 	ActivationTrigger, AutoRecovery, EndingState, ExecutionLifecycle, HandoffBlock, HandoffContext,
 	HandoffReadiness, InputAdmission, InputDeferral, InputRefusal, ProgressContext,
 	ProgressContract, SchedulingContract, SettlementContract, TerminalOutcome,
+	failure_delivery_immediate,
 };
 pub mod machine;
 pub use machine::{

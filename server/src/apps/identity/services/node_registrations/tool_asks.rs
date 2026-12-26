@@ -15,7 +15,7 @@ use crate::authorization::identity::Actor;
 use crate::database::visibility::VisibilityEpoch;
 use crate::{Error, Result};
 use aidash_domain::RunControlAction;
-use aidash_domain::federation::execution::admission::{Activation, RemoteExecutionControlState};
+use aidash_domain::federation::execution::admission::Activation;
 use aidash_domain::federation::tool_lists::{
 	AskChoice, AskSide, FederationToolRequest, ToolPattern, answered_pattern, names_one_tool,
 };
@@ -332,10 +332,7 @@ impl NodeRegistrations {
 		)
 		.await
 		.ok()?;
-		status.ok().flatten().filter(|activation| {
-			matches!(activation.control, RemoteExecutionControlState::Paused)
-				&& activation.recoverable()
-		})
+		status.ok().flatten().filter(Activation::requires_attention)
 	}
 
 	/// Answer one waiting call. `id` is the admission of a receiver ask or the grant of a Home ask;

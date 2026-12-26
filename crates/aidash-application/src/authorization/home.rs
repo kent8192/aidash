@@ -13,7 +13,6 @@ use aidash_domain::{
 			PrepareInput, Refusal,
 			admission::{
 				Activation, Admission, Declined, Message, MessageReceipt, RemoteExecutionControl,
-				RemoteExecutionControlState,
 			},
 			home::{FollowUpInput, Grant, Liveness, Status},
 		},
@@ -750,9 +749,7 @@ pub async fn list<R: HomeRepository + 'static>(
 			// scheduled.
 			match status.as_ref().ok().and_then(Option::as_ref) {
 				_ if ended_admission.is_some() => semantic.recovery = None,
-				Some(activation)
-					if matches!(activation.control, RemoteExecutionControlState::Paused) =>
-				{
+				Some(activation) if activation.requires_attention() => {
 					semantic.recovery = semantic
 						.recovery
 						.map(|recovery| Recovery::new(recovery.cause, false));
@@ -837,9 +834,7 @@ pub async fn list<R: HomeRepository + 'static>(
 			let Ok(Some(activation)) = status else {
 				return Ok(None);
 			};
-			if activation.control != RemoteExecutionControlState::Paused
-				|| !activation.recoverable()
-			{
+			if !activation.requires_attention() {
 				return Ok(None);
 			}
 			if activation.declinable_call.is_none() {
