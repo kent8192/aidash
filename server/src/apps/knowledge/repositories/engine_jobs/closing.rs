@@ -622,12 +622,12 @@ pub(super) async fn schedule_run(
 		})
 	})
 	.await?;
-	leased_settlement::settle!("engine_job_closing_schedule", SETTLE_POLICY, |deadline| {
+	leased_settlement::settle_prepared!("engine_job_closing_schedule", SETTLE_POLICY, |clock| {
 		Access::scoped(outside, store, &identity, async |access| {
 			access.worker();
 			access.use_node(node.clone()).await?;
 			let mut lease = Lease::Inherited(access);
-			prepare(store, &mut lease, id, &node, pin.clone(), &deadline).await
+			prepare(store, &mut lease, id, &node, pin.clone(), &clock).await
 		})
 	})
 	.map_err(SettlementError::into_error)
@@ -651,7 +651,7 @@ async fn prepare(
 	id: Uuid,
 	node: &aidash_domain::nodes::NodeName,
 	duty: DutyPin,
-	deadline: &SettlementDeadline,
+	clock: &leased_settlement::SettlementClock,
 ) -> Result<()> {
 	use aidash_domain::registry::bindings::memory_defaults;
 	use reinhardt::query::{BinOper, types::PgBinOper};
@@ -678,6 +678,10 @@ async fn prepare(
 			aidash_domain::ForbiddenReason::NotVisible,
 		));
 	}
+	// Recheck the full chain of Run reads on every attempt, in this same
+	// transaction. The short settlement covers the first Thread fence through
+	// enqueue or a decision to skip, including publication and commit.
+	let deadline = &clock.start();
 	lock_thread_with_deadline(
 		lease,
 		Some(deadline),
@@ -787,27 +791,39 @@ async fn prepare(
 }
 
 /// Exercise the scheduling settlement through the binding lookup. An unbound
-/// Run needs no enrollment and exits before the Duty is consulted.
+/// Run needs no enrollment and exits before the Duty is consulted. Return
+/// whether the shared deadline was active when preparation returned.
 #[cfg(test)]
 pub(crate) async fn prepare_unbound_run(
 	store: &Store,
 	access: &mut crate::authorization::access::Access,
 	id: Uuid,
 	node: &aidash_domain::nodes::NodeName,
-) -> Result<()> {
-	prepare(
-		store,
-		&mut Lease::Inherited(access),
-		id,
-		node,
-		DutyPin {
-			duty: Uuid::nil(),
-			revision: 0,
-			stage: LearningStage::Extraction,
-		},
-		&SettlementDeadline::from_policy(SETTLE_POLICY),
-	)
-	.await
+) -> (Result<()>, bool) {
+	let clock =
+		leased_settlement::SettlingPrepared::new("engine_job_closing_schedule", SETTLE_POLICY)
+			.next();
+	let mut started = false;
+	let result = clock
+		.cover(async {
+			let result = prepare(
+				store,
+				&mut Lease::Inherited(access),
+				id,
+				node,
+				DutyPin {
+					duty: Uuid::nil(),
+					revision: 0,
+					stage: LearningStage::Extraction,
+				},
+				&clock,
+			)
+			.await;
+			started = leased_settlement::active().is_some();
+			result
+		})
+		.await;
+	(result, started)
 }
 
 #[cfg(test)]
