@@ -101,12 +101,95 @@ class AcceptanceTests(unittest.TestCase):
         groups = arm["cache_breakdown"]
         self.assertEqual(sum(g["attempts"] for g in groups), arm["attempts"] - arm["pre_dispatch"])
         image, = [g for g in groups if g["cause"] == "image_compaction"]
+        self.assertEqual(image["workload"], self.frozen["plan"]["tasks"][row["job"]["task"]]["workload"])
         self.assertEqual(image["route"], first.get("route", row["job"]["route"]))
         self.assertEqual(image["purpose"], "main")
         self.assertEqual(image["attempts"], 1)
         self.assertEqual(image["metrics"]["previous_input"]["denominator"], first["input_tokens"])
         self.assertEqual(image["metrics"]["reuse"]["unknown"], 1)
         self.assertEqual(image["charges"]["actual"], second["cost_nanocredits"])
+
+    def test_cache_breakdown_keeps_workloads_separate_and_reconciles_to_arm(self):
+        arm_name = "candidate"
+        ocr_row = next(r for r in self.rows
+                       if r["job"]["arm"] == arm_name and r["job"]["route"] == "luna"
+                       and self.frozen["plan"]["tasks"][r["job"]["task"]]["workload"] == "ocr")
+        coding_row = next(r for r in self.rows
+                          if r["job"]["arm"] == arm_name and r["job"]["route"] == "luna"
+                          and self.frozen["plan"]["tasks"][r["job"]["task"]]["workload"] == "long_coding")
+
+        def add_pair(row, img_reads, comp_reads, img_cost, comp_cost):
+            first = row["records"][0]
+            first.update(input_tokens=100, cache_read_tokens=95, cache_diagnostic={"cause": "initial"})
+            img_id = f"{first['attempt_id']}-img"
+            comp_id = f"{first['attempt_id']}-comp"
+            img = dict(first, attempt_id=img_id, observation="continuation",
+                       input_tokens=100, cache_read_tokens=img_reads, cost_nanocredits=img_cost,
+                       cache_diagnostic=dict(previous=first["attempt_id"],
+                                             previous_input_tokens=100, cause="image_compaction"))
+            comp = dict(first, attempt_id=comp_id, observation="continuation",
+                        input_tokens=100, cache_read_tokens=comp_reads, cost_nanocredits=comp_cost,
+                        cache_diagnostic=dict(previous=img_id,
+                                              previous_input_tokens=100, cause="compaction"))
+            row["attempts"].extend([img_id, comp_id])
+            row["records"].extend([img, comp])
+            return img, comp
+
+        ocr_img, ocr_comp = add_pair(ocr_row, 95, 5, 11, 29)
+        cod_img, cod_comp = add_pair(coding_row, 5, 95, 31, 13)
+
+        def cohort(arm, workload, cause):
+            match, = [g for g in arm["cache_breakdown"]
+                      if g["workload"] == workload and g["route"] == "luna"
+                      and g["purpose"] == "main" and g["agent"] == "worker"
+                      and g["cause"] == cause]
+            return match
+
+        before = self.score()["arms"][arm_name]
+        self.assertEqual(sum(g["attempts"] for g in before["cache_breakdown"]),
+                         before["attempts"] - before["pre_dispatch"])
+        self.assertEqual(sum(g["charges"]["actual"] for g in before["cache_breakdown"]),
+                         before["charges"]["actual"])
+        ocr_before = cohort(before, "ocr", "image_compaction")
+        cod_before = cohort(before, "long_coding", "image_compaction")
+        self.assertEqual(ocr_before["metrics"]["hit"]["rate"], 0.95)
+        self.assertEqual(cod_before["metrics"]["hit"]["rate"], 0.05)
+        self.assertEqual(ocr_before["metrics"]["previous_input"]["rate"], 0.95)
+        self.assertEqual(cod_before["metrics"]["previous_input"]["rate"], 0.05)
+        self.assertEqual(ocr_before["reuse_limits"]["hit_gap"], 0)
+        self.assertEqual(cod_before["reuse_limits"]["hit_gap"], 90)
+        self.assertEqual(ocr_before["charges"]["actual"], 11)
+        self.assertEqual(cod_before["charges"]["actual"], 31)
+
+        # Swapping reads 95<->5 across workloads must change per-workload cohorts.
+        ocr_img["cache_read_tokens"], cod_img["cache_read_tokens"] = 5, 95
+        ocr_comp["cache_read_tokens"], cod_comp["cache_read_tokens"] = 95, 5
+        after = self.score()["arms"][arm_name]
+        self.assertEqual(cohort(after, "ocr", "image_compaction")["metrics"]["hit"]["rate"], 0.05)
+        self.assertEqual(cohort(after, "long_coding", "image_compaction")["metrics"]["hit"]["rate"], 0.95)
+        self.assertEqual(cohort(after, "ocr", "image_compaction")["reuse_limits"]["hit_gap"], 90)
+        self.assertEqual(cohort(after, "long_coding", "image_compaction")["reuse_limits"]["hit_gap"], 0)
+
+        # Missing cache_diagnostic stays recorded as cause="unknown" without inventing evidence.
+        unk_id = f"{ocr_row['records'][0]['attempt_id']}-unk"
+        ocr_row["attempts"].append(unk_id)
+        ocr_row["records"].append(dict(ocr_row["records"][0], attempt_id=unk_id,
+                                       observation="continuation", cache_diagnostic=None,
+                                       cost_nanocredits=17))
+        with_unknown = self.score()["arms"][arm_name]
+        unk = cohort(with_unknown, "ocr", "unknown")
+        self.assertEqual(unk["attempts"], 1)
+        self.assertEqual(unk["metrics"]["previous_input"]["unknown"], 1)
+        self.assertEqual(unk["charges"]["actual"], 17)
+        self.assertEqual(sum(g["attempts"] for g in with_unknown["cache_breakdown"]),
+                         with_unknown["attempts"] - with_unknown["pre_dispatch"])
+        self.assertEqual(sum(g["charges"]["actual"] for g in with_unknown["cache_breakdown"]),
+                         with_unknown["charges"]["actual"])
+
+        # Previous-input links are still validated against the full ledger before cohort pooling.
+        ocr_img["cache_diagnostic"]["previous"] = "missing-attempt"
+        with self.assertRaisesRegex(ValueError, "previous input"):
+            self.score()
 
     def test_previous_inputs_cross_check_the_dispatch_ledger_before_pooling(self):
         row = self.rows[0]

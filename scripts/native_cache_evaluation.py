@@ -348,7 +348,7 @@ def primary_routes(rows):
 
 
 def cache_breakdown(billed):
-    """Report dispatched attempts by actual route, purpose, Agent and recorded cause.
+    """Report dispatched attempts by workload, actual route, purpose, Agent and recorded cause.
 
     A cause identifies the rewrite the adapter observed. Other causes do
     not prove the absence of image eviction. Keep missing evidence unknown.
@@ -356,18 +356,19 @@ def cache_breakdown(billed):
     """
     groups = defaultdict(list)
     for record, row in billed:
+        workload = row["case"]["workload"]
         agent = row["runs"][record["run_id"]] if record["run_id"] is not None else None
         route = record.get("route", row["job"]["route"])
         cause = settled_cache_evidence(record).get("cause") or "unknown"
-        groups[route, record["purpose"], agent, cause].append((record, row))
+        groups[workload, route, record["purpose"], agent, cause].append((record, row))
 
     result = []
     for key in sorted(groups, key=lambda key: tuple(value or "" for value in key)):
-        route, purpose, agent, cause = key
+        workload, route, purpose, agent, cause = key
         records = [record for record, _ in groups[key]]
         charges = [costs(record, row["route"]["prices"]) for record, row in groups[key]]
-        result.append(dict(route=route, purpose=purpose, agent=agent, cause=cause,
-                           attempts=len(records), metrics=prefix_metrics(records),
+        result.append(dict(workload=workload, route=route, purpose=purpose, agent=agent,
+                           cause=cause, attempts=len(records), metrics=prefix_metrics(records),
                            reuse_limits=reuse_limits(records), charges=charge_totals(charges)))
     return result
 
