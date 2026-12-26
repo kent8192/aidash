@@ -1,6 +1,5 @@
 """Chart contract tests for scheduling, privileges and retained single writers."""
 import hashlib
-import importlib.util
 import ipaddress
 import json
 import os
@@ -9,7 +8,6 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
 
 import yaml
 

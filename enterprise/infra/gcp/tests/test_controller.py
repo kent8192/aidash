@@ -703,7 +703,7 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
                 self.calls.clear()
                 scale = self.kube.scale
 
-                def expire_scale(namespace, target, replicas, stage=stage):
+                def expire_scale(namespace, target, replicas, stage=stage, scale=scale):
                     if stage == "preflight" and namespace == "aidash-test" and target == controller.kube.WORKER and replicas == 0:
                         DEADLINE.set(0)
                         controller.bounded_timeout(1)
