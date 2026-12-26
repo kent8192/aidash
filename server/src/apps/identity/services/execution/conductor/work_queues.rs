@@ -2704,16 +2704,14 @@ async fn deliver_pending_item_work_inner(
 			Uuid::new_v4().simple()
 		);
 		let part_title = format!("{queue_name}/{item_id}/{recipient}");
-		let (incoming, inputs) = if external_seat.is_some() {
-			seat_start(
-				&state.runtime.queues[queue_name].executions[item_id].work,
-				&recipient,
-				notice.messages.clone(),
-				&notice.pieces,
-			)
-		} else {
-			(render_quoted(&notice.messages), Vec::new())
-		};
+		// Both seat kinds receive the authors' texts as separate Run
+		// Inputs. A Task can only name its creator, even after a join.
+		let (incoming, inputs) = seat_start(
+			&state.runtime.queues[queue_name].executions[item_id].work,
+			&recipient,
+			notice.messages.clone(),
+			&notice.pieces,
+		);
 		let mut request_text = participant_request(
 			item_task_instruction(
 				queue_name,
@@ -2917,9 +2915,7 @@ async fn deliver_pending_item_work_inner(
 				)
 				.await?;
 			}
-			if external_seat.is_some() {
-				started.insert(recipient.clone());
-			}
+			started.insert(recipient.clone());
 			files::flush(
 				&f.store,
 				access.tx.native_mut(),
@@ -2991,7 +2987,7 @@ fn seat_input_key(queue: &str, item: &str, recipient: &str, request: Option<&str
 	)
 }
 
-/// A text that a new Run of an External Agent seat gets as an input of its own.
+/// A text that a new Run of an item seat gets as an input of its own.
 #[derive(Debug, PartialEq, Eq)]
 struct StartingInput {
 	/// The Ask the seat still has to answer, or `None` for other work.
@@ -3001,7 +2997,7 @@ struct StartingInput {
 	text: String,
 }
 
-/// What a new Run of an External Agent seat starts with: the host's words for its
+/// What a new Run of an item seat starts with: the host's words for its
 /// Task, and an input for each Ask and each text that another Run wrote.
 ///
 /// An Ask is never a part of the Task, because every turn reads the Task. Another
@@ -10086,6 +10082,10 @@ mod tests {
 		}
 		let (incoming, inputs) = seat_start(&passed, "worker", messages, &pieces);
 		assert!(!incoming.contains("same"));
+		// An Aidash Agent replacement receives the same complete attribution,
+		// even if its pending notice contains no authored pieces.
+		let (_, replay) = seat_start(&passed, "worker", vec![], &[]);
+		assert_eq!(replay, inputs);
 		// A note with that text is no work of the seat, so it stays the host's.
 		let (noted, again) = seat_start(&passed, "worker", vec![NoticeText::agent("same")], &[]);
 		assert_eq!(
