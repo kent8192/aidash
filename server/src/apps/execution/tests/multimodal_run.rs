@@ -1485,8 +1485,13 @@ async fn file_pod(
 						}
 						Some("pods/stop" | "pods/delete") => {
 							let id = input["placement"]["pod_id"].as_str().unwrap();
+							let generation = &input["placement"]["pod_generation"];
+							assert!(
+								!generation.is_null(),
+								"missing placement.pod_generation: {input}"
+							);
 							if let Some(pod) = pods.lock().unwrap().remove(id) {
-								assert_eq!(pod["pod_generation"], input["pod_generation"]);
+								assert_eq!(pod["pod_generation"], *generation);
 							}
 							json!({"gone":true})
 						}
