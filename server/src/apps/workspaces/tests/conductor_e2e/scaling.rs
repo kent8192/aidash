@@ -2217,7 +2217,7 @@ fn two_reader_document() -> Value {
 		"threads":[
 			{"id":"feed-left","participants":["feeder","left"],"writers":["feeder"],"pass":[["feeder","left"]],"ask":[],"why":"Give the original to the left reader"},
 			{"id":"feed-right","participants":["feeder","right"],"writers":["feeder"],"pass":[["feeder","right"]],"ask":[],"why":"Give the original to the right reader"},
-			{"id":"review","participants":["left","right","merger"],"writers":["left","right","merger"],"pass":[["left","merger"],["right","merger"]],"ask":[],"why":"Merge readings for the same page"},
+			{"id":"review","wake":"named","participants":["left","right","merger"],"writers":["left","right","merger"],"pass":[["left","merger"],["right","merger"]],"ask":[],"why":"Merge readings for the same page"},
 			{"id":"result","participants":["merger","collector"],"writers":["merger","collector"],"pass":[["merger","collector"]],"ask":[],"why":"Send the result"}
 		],
 		"load_balancing":[{"queue":QUEUE,"members":["left","right","merger"],"completion_criteria":"Merge both readings.","why":"Isolate review per page"}],
