@@ -4,6 +4,44 @@ use crate::apps::workspaces::repositories::attachment_bytes::AttachmentBytes;
 use aidash_application::authorization::commands::effects;
 use aidash_application::federation::inbound::Admitted;
 use aidash_application::ports::authorization::commands::effects::RemoteCommandEffects as _;
+// Only the opt-in integration-test feature compiles this per-child, one-shot
+// barrier. No request input or production configuration can arm it.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod onward_model_regression {
+	use std::{
+		collections::HashMap,
+		sync::{LazyLock, Mutex},
+	};
+	use tokio::sync::oneshot;
+	use uuid::Uuid;
+
+	type Gate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+	static GATES: LazyLock<Mutex<HashMap<Uuid, Gate>>> =
+		LazyLock::new(|| Mutex::new(HashMap::new()));
+
+	pub fn arm(child: Uuid) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+		let (entered, observed) = oneshot::channel();
+		let (resume, released) = oneshot::channel();
+		assert!(
+			GATES
+				.lock()
+				.unwrap()
+				.insert(child, (entered, released))
+				.is_none()
+		);
+		(observed, resume)
+	}
+
+	pub(super) async fn pause(child: Uuid) {
+		let gate = GATES.lock().unwrap().remove(&child);
+		if let Some((entered, released)) = gate {
+			let _ = entered.send(());
+			let _ = released.await;
+		}
+	}
+}
+
 pub(crate) async fn handle(f: Federation, admitted: Admitted, input: Input) -> Result<Value> {
 	use crate::apps::execution::models::subnode_journal::batch;
 	if matches!(
@@ -255,6 +293,8 @@ async fn handle_once(
 		return match access.finish(next).await? {
 			Next::Replay(result) => Ok(result),
 			Next::HandOn(onward, chain) => {
+				#[cfg(feature = "test-support")]
+				onward_model_regression::pause(onward.child).await;
 				let root = identity.subject.clone();
 				let home = HandOnHome {
 					federation: f.clone(),
