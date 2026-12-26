@@ -63,6 +63,8 @@ pub struct Cluster {
 	pods: Arc<Mutex<HashMap<String, Pod>>>,
 	claims: Arc<Mutex<HashMap<String, PersistentVolumeClaim>>>,
 	pub fail_probe: Arc<AtomicBool>,
+	pub guest_limit: Arc<Mutex<Option<u64>>>,
+	pub sampled_threads: Arc<Mutex<Option<(u64, u64)>>>,
 	pub fail_image_probe: Arc<AtomicBool>,
 	pub fail_stop_for: Arc<Mutex<Option<String>>>,
 	/// The command that ends by itself, leaving processes, just before its stop.
@@ -679,7 +681,10 @@ impl KubeTransport for Cluster {
 			}
 			self.guard_requests.lock().unwrap().push(payload.clone());
 			match payload["action"].as_str() {
-				Some("v2_limits") => json!({"host_tasks":448,"guest_processes":128,"swap_bytes":0}),
+				Some("v2_limits") => {
+					let n = self.guest_limit.lock().unwrap().unwrap_or(128);
+					json!({"host_tasks":64 + n * 3,"guest_processes":n,"swap_bytes":0})
+				}
 				Some("v2_ready") => {
 					let mut pods = self.pods.lock().unwrap();
 					if let Some(pod) = pods.get_mut(payload["pod_name"].as_str().unwrap()) {
@@ -722,9 +727,16 @@ impl KubeTransport for Cluster {
 			}
 			json!({})
 		} else if r.command.get(1).is_some_and(|s| s == "room") {
-			json!({"pod_uid":r.command[2],"memory_bytes":4096,"memory_limit":2147483648_u64,"threads":5,"process_limit":128})
+			let (threads, limit) = self.sampled_threads.lock().unwrap().unwrap_or((5, 128));
+			json!({"pod_uid":r.command[2],"memory_bytes":4096,"memory_limit":2147483648_u64,"threads":threads,"process_limit":limit})
 		} else if r.command.get(1).is_some_and(|s| s == "probe") {
-			json!({"uid":0,"kernel":"gVisor","no_new_privs":1,"caps":{"CapInh":0,"CapPrm":0,"CapEff":0,"CapBnd":0,"CapAmb":0},"process_limit":if r.command.last().unwrap()=="user"{[128,128]}else{[64,64]},"process_limit_locked":true,"process_limit_unraiseable":true,"fork_denied":true,"raw_socket":false,"system_absent":true,"user_namespace_blocked":true,"proc_root_blocked":true,"service_account_absent":true,"root_writable":true,"helpers_read_only":true})
+			let n = self.guest_limit.lock().unwrap().unwrap_or(128);
+			let ceiling = if r.command.last().unwrap() == "user" {
+				n
+			} else {
+				n.min(64)
+			};
+			json!({"uid":0,"kernel":"gVisor","no_new_privs":1,"caps":{"CapInh":0,"CapPrm":0,"CapEff":0,"CapBnd":0,"CapAmb":0},"process_limit":[ceiling,ceiling],"process_limit_locked":true,"process_limit_unraiseable":true,"fork_denied":ceiling <= 64,"raw_socket":false,"system_absent":true,"user_namespace_blocked":true,"proc_root_blocked":true,"service_account_absent":true,"root_writable":true,"helpers_read_only":true})
 		} else if cmd.contains("probe.py") {
 			json!({"protocol":"aidash-admission-probe/2","kernel":"gVisor","python":"3.12.0","uid":10000,"process_limit":128,"physical_page_size":4096,"service_account_absent":true,"host_sockets_absent":true,"root_read_only":true,"egress_denied":{"1.1.1.1":!self.fail_probe.load(Ordering::SeqCst),"169.254.169.254":true},"environment":[],"disk_enforced":{"/work":true,"/tmp":true},"guest_capacity_target":112,"guest_capacity_verified":112,"fork_probe_limit":8,"fork_denied":true,"fork_error":"EAGAIN","children_before_limit":7,"base_packages":{"ipykernel":"1","numpy":"1","pandas":"1","matplotlib":"1","openpyxl":"1","pypdf":"1"}})
 		} else if cmd.contains("/opt/aidash/aidash-sandbox-tools render 1 ") {

@@ -681,3 +681,33 @@ async fn a_stop_during_the_last_look_names_its_reason() {
 	let ended = ends_as(&rig, &id, "stopped").await;
 	assert_eq!(ended["stop_reason"], "run_cancelled");
 }
+
+#[tokio::test]
+async fn admission_uses_the_verified_guest_budget_and_bounds_the_fork_probe() {
+	for limit in [320_u64, 4096, 4903] {
+		let rig = Rig::new().await;
+		*rig.cluster.guest_limit.lock().unwrap() = Some(limit);
+		rig.running().await;
+		let fork_probes = rig
+			.cluster
+			.commands
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|cmd| cmd.last().is_some_and(|s| s == "user-fork"))
+			.count();
+		assert_eq!(fork_probes, 1);
+		let submit = request("command_submit");
+		let busy = (limit * 4).div_ceil(5);
+		*rig.cluster.sampled_threads.lock().unwrap() = Some((busy, 64));
+		let (status, refusal) = send(&rig.server, &submit).await;
+		assert_eq!(status, 409);
+		assert_eq!(refusal["code"], "queue_full");
+		assert_eq!(
+			refusal["message"],
+			format!("Scratch Space busy: threads {busy}/{limit}")
+		);
+		*rig.cluster.sampled_threads.lock().unwrap() = Some((60, 64));
+		accepted(&rig.server, &submit).await;
+	}
+}

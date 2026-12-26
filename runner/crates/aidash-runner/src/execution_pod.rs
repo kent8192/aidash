@@ -947,30 +947,40 @@ impl Controller {
 		if room["pod_uid"] != uid {
 			return Err(fail("admission_unverified"));
 		}
-		for (used, limit) in [
-			("memory_bytes", "memory_limit"),
-			("threads", "process_limit"),
+		let busy = |resource: &str, used: u64, limit: u64| {
+			crate::refusal(
+				StatusCode::CONFLICT,
+				"queue_full".into(),
+				&format!("Scratch Space busy: {resource} {used}/{limit}"),
+			)
+		};
+		// The guard's ceiling was verified by the guest probe for this Pod UID.
+		// PID 1's own rlimit does not describe commands in the guest.
+		for (resource, ceiling) in [
+			("memory_bytes", &room["memory_limit"]),
+			("threads", &state["guard"]["guest_processes"]),
 		] {
-			let used = room[used]
+			let used = room[resource]
 				.as_u64()
 				.ok_or_else(|| fail("admission_unverified"))?;
-			let limit = room[limit]
+			let limit = ceiling
 				.as_u64()
 				.filter(|&n| n > 0)
 				.ok_or_else(|| fail("admission_unverified"))?;
 			if u128::from(used) * 5 >= u128::from(limit) * 4 {
-				return Err(fail("queue_full"));
+				return Err(busy(resource, used, limit));
 			}
 		}
 		let slots = state["command_slots"].as_u64().unwrap_or(8);
-		if self
-			.records()?
-			.iter()
-			.filter(|r| r["pod_uid"] == uid && active(r) && r["background"] == false)
-			.count() as u64
-			>= slots && !req.background
-		{
-			return Err(fail("queue_full"));
+		if !req.background {
+			let running = self
+				.records()?
+				.iter()
+				.filter(|r| r["pod_uid"] == uid && active(r) && r["background"] == false)
+				.count() as u64;
+			if running >= slots {
+				return Err(busy("commands", running, slots));
+			}
 		}
 		let proof = token();
 		let docker = state["docker_enabled"] == true;
