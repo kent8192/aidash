@@ -29,6 +29,27 @@ use std::sync::{
 };
 use uuid::Uuid;
 
+async fn seed_tool_call(pool: &aidash_server::database::native::Pool, run: Uuid, pending: Value) {
+	use aidash_server::database::lock_order::{LockKey, LockResource, execute_update_for};
+	let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
+	let updated = execute_update_for(
+		tx.as_mut(),
+		LockResource::TaskExecutions,
+		vec![LockKey::Uuid(run)],
+		true,
+		|update| {
+			update
+				.value("phase", "TOOL_CALL")
+				.value("pending", pending)
+				.and_where(Expr::col("id").eq(Expr::value(run)));
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(updated, 1);
+	tx.commit().await.unwrap();
+}
+
 /// The first tool result in a Run's history. Run-start memory recall (#852)
 /// may record a history entry before it.
 fn first_result(context: &Value) -> &Value {
@@ -410,35 +431,14 @@ async fn scoped_worker_recovers_from_a_missing_skill_path_and_reads_an_approved_
 		{"id":"read-missing","name":"skill_read","arguments":{"skill":{"id":"guide","version":"1.0.0"},"path":"references/missing.md"}},
 		{"id":"read-guide","name":"skill_read","arguments":{"skill":{"id":"guide","version":"1.0.0"},"path":"references/guide.md"}}
 	],"input_tokens":0,"output_tokens":0});
-	{
-		let query_bind_1 = run.id;
-		let query_bind_2 = common::tool_pending(
+	seed_tool_call(
+		&f.store.pool,
+		run.id,
+		common::tool_pending(
 			json!({"response":response,"cursor":0,"request_window":120000,"request_tokens":0}),
-		);
-		sqlx::query(
-			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("task_executions"))
-				.value_expr(
-					reinhardt::query::Alias::new("phase"),
-					reinhardt::query::Expr::cust("'TOOL_CALL'"),
-				)
-				.value_expr(
-					reinhardt::query::Alias::new("pending"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_2.to_owned()).into()],
-					),
-				)
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(id = ?)".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.to_string(reinhardt::query::PostgresQueryBuilder),
-		)
-		.execute(f.store.pool.fixture_driver())
-		.await
-	}
-	.unwrap();
+		),
+	)
+	.await;
 	assert!(
 		Harness {
 			federation: f.clone()
@@ -1136,8 +1136,10 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 		.into_iter()
 		.find(|r| r.task_id == second_id)
 		.unwrap();
-	{ let query_bind_1 = observer.id; let query_bind_2 = common::tool_pending(json!({"response":{"text":"","tool_calls":[{"id":"observe","name":"thread_observe","arguments":{}}],"input_tokens":0,"output_tokens":0},"cursor":0,"request_window":120000,"request_tokens":0})); sqlx::query(&reinhardt::query::Query::update().table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("phase"), reinhardt::query::Expr::cust("'TOOL_CALL'")).value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_2.to_owned()).into()])).and_where(SimpleExpr::CustomWithExpr("(id = ?)".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()])).to_string(reinhardt::query::PostgresQueryBuilder))
-        .execute(f.store.pool.fixture_driver()).await }.unwrap();
+	seed_tool_call(
+		&f.store.pool,
+		observer.id,
+		common::tool_pending(json!({"response":{"text":"","tool_calls":[{"id":"observe","name":"thread_observe","arguments":{}}],"input_tokens":0,"output_tokens":0},"cursor":0,"request_window":120000,"request_tokens":0}))).await;
 	Harness {
 		federation: f.clone(),
 	}
@@ -1311,33 +1313,12 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	let child_task = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
 	common::deliver_task(&f, parent_run.id, parent_run.thread_id, child_task).await;
 	let response = json!({"text":"","tool_calls":[{"id":"delegate","name":"task_delegate","arguments":{"task_id":child_task,"node_id":aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme").to_string(),"agent":{"id":"child","version":"1.0.0"}}}],"input_tokens":0,"output_tokens":0});
-	{
-		let query_bind_1 = parent_run.id;
-		let query_bind_2 = common::tool_pending(json!({"response":response,"cursor":0}));
-		sqlx::query(
-			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("task_executions"))
-				.value_expr(
-					reinhardt::query::Alias::new("phase"),
-					reinhardt::query::Expr::cust("'TOOL_CALL'"),
-				)
-				.value_expr(
-					reinhardt::query::Alias::new("pending"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_2.to_owned()).into()],
-					),
-				)
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(id = ?)".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.to_string(reinhardt::query::PostgresQueryBuilder),
-		)
-		.execute(f.store.pool.fixture_driver())
-		.await
-	}
-	.unwrap();
+	seed_tool_call(
+		&f.store.pool,
+		parent_run.id,
+		common::tool_pending(json!({"response":response,"cursor":0})),
+	)
+	.await;
 	// Pause the worker at the child's approval so it has its parent lease before
 	// a distribution writer queues. New child definitions must then be checked
 	// on that outer transaction, never by taking another inner shared lease.
@@ -1482,33 +1463,12 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	);
 	harness.worker_once().await.unwrap();
 	let response = json!({"text":"","tool_calls":[{"id":"effect","name":"plugin_0","arguments":{}}],"input_tokens":0,"output_tokens":0});
-	{
-		let query_bind_1 = child_run.id;
-		let query_bind_2 = common::tool_pending(json!({"response":response,"cursor":0}));
-		sqlx::query(
-			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("task_executions"))
-				.value_expr(
-					reinhardt::query::Alias::new("phase"),
-					reinhardt::query::Expr::cust("'TOOL_CALL'"),
-				)
-				.value_expr(
-					reinhardt::query::Alias::new("pending"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_2.to_owned()).into()],
-					),
-				)
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(id = ?)".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.to_string(reinhardt::query::PostgresQueryBuilder),
-		)
-		.execute(f.store.pool.fixture_driver())
-		.await
-	}
-	.unwrap();
+	seed_tool_call(
+		&f.store.pool,
+		child_run.id,
+		common::tool_pending(json!({"response":response,"cursor":0})),
+	)
+	.await;
 	Harness {
 		federation: f.clone(),
 	}
@@ -1765,33 +1725,12 @@ async fn worker_effect_boundary_serializes_revocation_and_persists_audit_before_
 	harness.worker_once().await.unwrap();
 	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
 	let response = json!({"text":"","tool_calls":[{"id":"effect","name":"plugin_0","arguments":{}}],"input_tokens":0,"output_tokens":0});
-	{
-		let query_bind_1 = run.id;
-		let query_bind_2 = common::tool_pending(json!({"response":response,"cursor":0}));
-		sqlx::query(
-			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("task_executions"))
-				.value_expr(
-					reinhardt::query::Alias::new("phase"),
-					reinhardt::query::Expr::cust("'TOOL_CALL'"),
-				)
-				.value_expr(
-					reinhardt::query::Alias::new("pending"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_2.to_owned()).into()],
-					),
-				)
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(id = ?)".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.to_string(reinhardt::query::PostgresQueryBuilder),
-		)
-		.execute(f.store.pool.fixture_driver())
-		.await
-	}
-	.unwrap();
+	seed_tool_call(
+		&f.store.pool,
+		run.id,
+		common::tool_pending(json!({"response":response,"cursor":0})),
+	)
+	.await;
 	// Generic HTTP has no admitted replay guarantee and requires an exact
 	// human decision before the serialization boundary is exercised.
 	harness.worker_once().await.unwrap();
@@ -2306,33 +2245,12 @@ async fn malformed_scoped_delegation_arguments_remain_model_correctable(
 		}],
 		..Default::default()
 	};
-	{
-		let query_bind_1 = run.id;
-		let query_bind_2 = common::tool_pending(json!({"response":response,"cursor":0}));
-		sqlx::query(
-			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("task_executions"))
-				.value_expr(
-					reinhardt::query::Alias::new("phase"),
-					reinhardt::query::Expr::cust("'TOOL_CALL'"),
-				)
-				.value_expr(
-					reinhardt::query::Alias::new("pending"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_2.to_owned()).into()],
-					),
-				)
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(id = ?)".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.to_string(reinhardt::query::PostgresQueryBuilder),
-		)
-		.execute(f.store.pool.fixture_driver())
-		.await
-	}
-	.unwrap();
+	seed_tool_call(
+		&f.store.pool,
+		run.id,
+		common::tool_pending(json!({"response":response,"cursor":0})),
+	)
+	.await;
 	harness.worker_once().await.unwrap();
 	let run = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	assert_eq!(run.phase().as_str(), "TOOL_CALL");
@@ -5974,33 +5892,12 @@ async fn approval_review_approves_a_delegated_model_first_and_the_delegator_then
 	let child_task = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
 	common::deliver_task(&f, parent_run.id, parent_run.thread_id, child_task).await;
 	let response = json!({"text":"","tool_calls":[{"id":"delegate","name":"task_delegate","arguments":{"task_id":child_task,"node_id":aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme").to_string(),"agent":{"id":"delegate","version":"1.0.0"}}}],"input_tokens":0,"output_tokens":0});
-	{
-		let query_bind_1 = parent_run.id;
-		let query_bind_2 = common::tool_pending(json!({"response":response,"cursor":0}));
-		sqlx::query(
-			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("task_executions"))
-				.value_expr(
-					reinhardt::query::Alias::new("phase"),
-					reinhardt::query::Expr::cust("'TOOL_CALL'"),
-				)
-				.value_expr(
-					reinhardt::query::Alias::new("pending"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_2.to_owned()).into()],
-					),
-				)
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(id = ?)".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.to_string(reinhardt::query::PostgresQueryBuilder),
-		)
-		.execute(f.store.pool.fixture_driver())
-		.await
-	}
-	.unwrap();
+	seed_tool_call(
+		&f.store.pool,
+		parent_run.id,
+		common::tool_pending(json!({"response":response,"cursor":0})),
+	)
+	.await;
 	assert!(harness.worker_once().await.unwrap());
 	let parent_after = f.store.run(&TEST_FIXTURE, parent_run.id).await.unwrap();
 	assert_ne!(

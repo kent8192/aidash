@@ -1614,19 +1614,7 @@ mod tests {
 		topology::parse(&raw.to_string(), &topology::ALL_PARTICIPANTS).unwrap()
 	}
 
-	fn test_entry(kind: &str, id: &str, config: serde_json::Value) -> crate::registry::Entry {
-		serde_json::from_value(json!({
-			"id": id,
-			"version": "1.0.0",
-			"kind": kind,
-			"name": {"en": id, "ja": id},
-			"description": {"en": "test fixture"},
-			"capabilities": ["web.search"],
-			"languages": ["en"],
-			"config": config
-		}))
-		.unwrap()
-	}
+	use crate::apps::identity::services::execution::conductor::registry_fixtures::test_entry;
 
 	#[test]
 	fn item_progress_ignores_lifecycle_only_diffs_and_emits_delivery_progress() {

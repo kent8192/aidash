@@ -122,55 +122,11 @@ impl StdioPluginHost for StdioHost {
 	// Each read runs in its own short transaction under the Run's lease, committed before any
 	// Pod call.
 	async fn pod(&self, outside: &mut aidash_application::OutsideTx) -> Result<Option<StdioPod>> {
-		use crate::apps::execution::repositories::operations::{pod_sessions, pods};
-		let tenant = self.access.read().await.identity().tenant.clone();
-		pods::require_app_writable_storage(&self.store, &tenant, self.run.metadata().task_id)
+		let (_, context) = self
+			.authority
+			.session_pod(outside, &self.store, &self.run)
 			.await?;
-		let mut rounds = super::OutsideRounds::default();
-		let attempted = loop {
-			let placed = rounds.take();
-			let attempt = async {
-				let outer = self.access.read().await;
-				let mut access = Access::under_lease(outer.active_ref()?).await?;
-				let result = async {
-					// `register_stdio` writes the Run, which comes before its
-					// Scratch Space (ADR 0256).
-					crate::apps::execution::models::RunInput::hold_run(
-						&mut **access.tx,
-						self.run.id,
-					)
-					.await?;
-					let context = pods::context_under_lease(
-						&self.store,
-						&mut access,
-						&self.run.metadata(),
-						placed.as_ref(),
-						pods::space_refused,
-					)
-					.await?;
-					if let Some(context) = &context {
-						pod_sessions::register_stdio(
-							&mut access,
-							self.run.id,
-							context.scratch_space_id(),
-						)
-						.await?;
-					}
-					Ok(context)
-				}
-				.await;
-				access.finish(result).await
-			}
-			.await;
-			if let std::ops::ControlFlow::Break(attempted) = self
-				.authority
-				.settle_outside(outside, &mut rounds, &self.store, &self.run, None, attempt)
-				.await
-			{
-				break attempted;
-			}
-		};
-		attempted.map_err(Into::into)
+		Ok(context)
 	}
 
 	async fn approved(&self) -> Result<bool> {

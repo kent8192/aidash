@@ -1564,7 +1564,6 @@ async fn project_with_status(
 	))
 }
 
-#[allow(dead_code)]
 async fn visible_cards(
 	access: &mut Access,
 	thread: Uuid,

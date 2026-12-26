@@ -5706,7 +5706,6 @@ mod tests {
 	use super::super::{JournalChange, fixtures, sync_queues};
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
-	use crate::apps::identity::services::execution::conductor::journal::reconcile::tests::test_federation as judge_test_federation;
 	use crate::domain::TaskStatus;
 	use aidash_domain::topology::{
 		self,
@@ -6272,19 +6271,7 @@ mod tests {
 		);
 	}
 
-	fn judge_test_entry(kind: &str, id: &str, config: Value) -> crate::registry::Entry {
-		serde_json::from_value(json!({
-			"id": id,
-			"version": "1.0.0",
-			"kind": kind,
-			"name": {"en": id, "ja": id},
-			"description": {"en": "test fixture"},
-			"capabilities": ["web.search"],
-			"languages": ["en"],
-			"config": config
-		}))
-		.unwrap()
-	}
+	use crate::apps::identity::services::execution::conductor::registry_fixtures::test_entry as judge_test_entry;
 
 	#[test]
 	fn judge_retry_delay_matches_1_2_4_minute_schedule() {

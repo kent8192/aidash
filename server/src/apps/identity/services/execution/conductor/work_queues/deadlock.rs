@@ -520,19 +520,6 @@ pub(crate) fn build_card_liveness_wait_graph<'a>(
 	card
 }
 
-/// Task Plan is loaded separately by conductor::plan::stored. After building
-/// the liveness graph, register task owners and add outstanding (task, prerequisite)
-/// pairs here before calling find_unresolvable_waits.
-#[allow(dead_code)] // Phase 3 Card Writer / 30s reconcile sweep entry point (ADR 0227 §5).
-pub(super) fn add_task_dependencies<'a>(
-	graph: &mut WaitGraph,
-	dependencies: impl IntoIterator<Item = (&'a str, &'a str)>,
-) {
-	for (task, dependency) in dependencies {
-		graph.add_task_dependency(task, dependency);
-	}
-}
-
 /// Diagnostics only. Never feed these paths into cycle cancellation: an
 /// [`aidash_domain::topology::team::deadlock::UnresolvableWait`] names its
 /// items through `items()`, which destructive handling cannot take.
@@ -846,7 +833,7 @@ mod tests {
 			graph.owner(&WaitNode::queue_item("pages", "p1")),
 			Some(&ProgressOwner::Runnable)
 		);
-		add_task_dependencies(&mut graph, [("batch", "input")]);
+		graph.add_task_dependency("batch", "input");
 		assert!(graph.find_unresolvable_waits().iter().any(|wait| wait.node
 			== WaitNode::Task {
 				task_id: "batch".into()

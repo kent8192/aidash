@@ -226,7 +226,7 @@ async fn receipt_refusal_retries_only_accounting(#[future] database: DatabaseFix
 	.unwrap()
 	.unwrap();
 	assert!(matches!(decision, Decision::Verdict(_)), "{decision:?}");
-	let restarted = judge_test_federation(fed.store.clone());
+	let restarted = Federation::fixture(fed.store.clone());
 	rooted(async |outside| {
 		release_unpaid_judge_lease(outside, &restarted, &scope, &candidate, true, true).await
 	})
@@ -331,7 +331,7 @@ async fn missing_result_after_dispatch_blocks_expiry_and_duplicate_dispatch(
 		.await
 		.unwrap();
 	access.finish(Ok(())).await.unwrap();
-	let restarted = judge_test_federation(fed.store.clone());
+	let restarted = Federation::fixture(fed.store.clone());
 	rooted(async |outside| {
 		release_unpaid_judge_lease(outside, &restarted, &scope, &candidate, true, true).await
 	})
@@ -948,7 +948,7 @@ async fn normal_entry_point_retries_55p03_handoff_once_and_settles_via_card_writ
 
 	// Simulated restart and follow-up sweep must never invoke the provider or
 	// charge spend a second time.
-	let restarted = judge_test_federation(fed.store.clone());
+	let restarted = Federation::fixture(fed.store.clone());
 	rooted(async |outside| {
 		drive_settlement_with_provider(outside, &restarted, &scope, card, false, None, &|_| {
 			Ok(stub.clone())
@@ -2144,7 +2144,7 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 	.execute(&owner_pool)
 	.await
 	.unwrap();
-	let restarted = judge_test_federation(fed.store.clone());
+	let restarted = Federation::fixture(fed.store.clone());
 
 	// Cleanup refuses to release a Started generation.
 	rooted(async |outside| {
@@ -2573,7 +2573,7 @@ async fn sibling_cards_sharing_queue_and_item_reconcile_only_selected_card_after
 	.execute(&owner_pool)
 	.await
 	.unwrap();
-	let restarted = judge_test_federation(fed.store.clone());
+	let restarted = Federation::fixture(fed.store.clone());
 	let expired_now = Utc::now() + chrono::Duration::minutes(6);
 	assert!(
 		rooted(async |outside| advance_under_lock_at(
@@ -2832,7 +2832,7 @@ async fn authorized_fresh_attempt_releases_unknown_judge_hold_without_clearing_f
 	.unwrap()
 	.token;
 
-	let restarted = judge_test_federation(fed.store.clone());
+	let restarted = Federation::fixture(fed.store.clone());
 	let expired_now = Utc::now() + chrono::Duration::minutes(6);
 	let mut pass = SettlementPass::default();
 	assert!(
@@ -3001,7 +3001,7 @@ async fn restart_resumes_only_the_unsent_parse_retry(#[future] database: Databas
 	sqlx::raw_sql("DROP TRIGGER stop_before_parse_retry ON inference_usage; DROP FUNCTION stop_before_parse_retry();")
 		.execute(&owner).await.unwrap();
 
-	let restarted = judge_test_federation(fed.store.clone());
+	let restarted = Federation::fixture(fed.store.clone());
 	for _ in 0..2 {
 		rooted(async |outside| {
 			drive_settlement_with_provider(outside, &restarted, &scope, card, false, None, &|_| {
@@ -3148,7 +3148,7 @@ async fn parse_retry_unknown_receipt_reconciles_only_second_attempt_proof_after_
 	.execute(&owner_pool)
 	.await
 	.unwrap();
-	let restarted = judge_test_federation(fed.store.clone());
+	let restarted = Federation::fixture(fed.store.clone());
 	let expired_now = Utc::now() + chrono::Duration::minutes(6);
 	assert!(
 		rooted(async |outside| advance_under_lock_at(
@@ -3463,7 +3463,7 @@ impl ReaderLayer {
 		.unwrap();
 		tx.commit().await.unwrap();
 		Self {
-			fed: judge_test_federation(store),
+			fed: Federation::fixture(store),
 			candidate,
 			id,
 			_blobs: blobs,
@@ -3528,7 +3528,7 @@ async fn a_paid_verdict_waits_for_the_files_it_rests_on(#[future] database: Data
 	// A restarted server defers it too.
 	for fed in [
 		layer.fed.clone(),
-		judge_test_federation(layer.fed.store.clone()),
+		Federation::fixture(layer.fed.store.clone()),
 	] {
 		rooted(async |outside| {
 			crate::apps::execution::repositories::settle::drain_all(outside, &fed, &scope, card)
