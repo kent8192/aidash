@@ -178,8 +178,11 @@ impl Store {
 									else {
 										continue;
 									};
-									let first_stop = raw.control == RunControl::Cancelled
-										&& last_delivery_error.is_none();
+									let first_stop =
+										aidash_domain::run_state::failure_delivery_immediate(
+											raw.control,
+											last_delivery_error.as_deref(),
+										);
 									if wake_at > now && !first_stop {
 										continue;
 									}

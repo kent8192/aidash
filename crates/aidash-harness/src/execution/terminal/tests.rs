@@ -234,6 +234,25 @@ async fn a_denied_delivery_ends_a_stopped_run_but_keeps_a_saved_failure(
 	assert_eq!(scope.finished, finished);
 }
 
+#[rstest]
+#[case::saved_failure(TaskStatus::Failed)]
+#[case::stopped(TaskStatus::Cancelled)]
+#[tokio::test]
+async fn transport_failure_on_stopped_run_schedules_retry_instead_of_pausing_or_cancelling(
+	mut scope: Scope,
+	#[case] target: TaskStatus,
+) {
+	scope.metadata.control = RunControl::Cancelled;
+	scope.target = target;
+	scope.input_failed = true;
+	let result = deliver(&mut scope).await;
+	assert!(matches!(result, Err(Error::Unavailable(_))));
+	settle(&mut scope, result).await.unwrap();
+	assert_eq!(scope.calls, ["admit", "inputs", "authority", "retry"]);
+	assert_eq!(scope.paused, None);
+	assert_eq!(scope.finished, None);
+}
+
 /// A refusal nothing named, reported under the stage of failure delivery.
 fn unnamed_failure() -> AuthorityFailure {
 	AuthorityFailure::Denied(Some(AuthorityRefusal {

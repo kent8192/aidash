@@ -916,6 +916,163 @@ async fn failure_delivery_scan_leaves_future_waits_unlocked_and_claims_due_deliv
 
 #[rstest]
 #[tokio::test]
+async fn stopped_saved_failure_transport_error_persists_backoff_and_releases_lease_without_starving_ready_work(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	use aidash_domain::{FailureTarget, WaitingState};
+
+	let database = database.await;
+	let store = Store::from_pool(
+		database.connection.into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://failure-delivery-transport-test")
+			.unwrap(),
+	)
+	.await
+	.unwrap();
+	database.tenant("acme").await;
+	let mut db = database.lease.handle();
+	let now = Utc::now();
+
+	// 1. Stopped Run with saved Failed target and future initial wake_at is claimed immediately on first attempt.
+	let stopped = Record {
+		control: RunControl::Cancelled,
+		id: Uuid::new_v4(),
+		task_id: Uuid::new_v4(),
+		phase: RunPhase::Waiting,
+		updated_at: now - Duration::minutes(10),
+		pending: aidash_domain::run_state::encode(
+			&RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+				target: FailureTarget::Failed,
+				wake_at: now + Duration::hours(1),
+				last_delivery_error: None,
+			})),
+			&Default::default(),
+		)
+		.unwrap()
+		.into(),
+		..run.clone()
+	};
+	let ready = Record {
+		control: RunControl::Active,
+		id: Uuid::new_v4(),
+		task_id: Uuid::new_v4(),
+		phase: RunPhase::Ready,
+		updated_at: now - Duration::minutes(1),
+		pending: aidash_domain::run_state::encode(
+			&RunState::Ready(ReadyState {}),
+			&Default::default(),
+		)
+		.unwrap()
+		.into(),
+		..run
+	};
+	Record::objects()
+		.create_with_conn(&mut db, &stopped)
+		.await
+		.unwrap();
+	Record::objects()
+		.create_with_conn(&mut db, &ready)
+		.await
+		.unwrap();
+
+	let worker = Uuid::new_v4();
+	let delivery = store
+		.claim_failure_delivery(worker, 30)
+		.await
+		.unwrap()
+		.expect("first cancelled FailureDelivery attempt must be claimed immediately");
+	assert_eq!(delivery.metadata.id, stopped.id);
+
+	// 2. Simulate a transport failure through Store::finish_failure_delivery.
+	store
+		.finish_failure_delivery(
+			&TEST_FIXTURE,
+			&delivery,
+			worker,
+			Err(crate::Error::Unavailable("home transport timeout".into())),
+		)
+		.await
+		.unwrap();
+
+	let persisted = Record::objects()
+		.filter(Record::field_id().eq(stopped.id))
+		.get_with_db(&mut db)
+		.await
+		.unwrap();
+	assert_eq!(persisted.phase, RunPhase::Waiting);
+	assert_eq!(persisted.control, RunControl::Cancelled);
+	assert_eq!(persisted.lease_owner, None);
+	assert_eq!(persisted.wake_kind, "timed");
+	let (RunState::Waiting(wait), _) =
+		aidash_domain::run_state::decode(persisted.phase, persisted.pending.0.clone()).unwrap()
+	else {
+		panic!("expected Waiting FailureDelivery after transport error");
+	};
+	let WaitingState::FailureDelivery {
+		target,
+		wake_at,
+		last_delivery_error,
+	} = *wait
+	else {
+		panic!("expected FailureDelivery wait");
+	};
+	assert_eq!(target, FailureTarget::Failed);
+	assert!(
+		last_delivery_error
+			.as_deref()
+			.is_some_and(|e| e.contains("home transport timeout")),
+		"expected persisted delivery error, got {last_delivery_error:?}"
+	);
+	assert!(wake_at > now);
+	assert!(
+		(persisted.next_wake_at.expect("persisted next_wake_at") - wake_at)
+			.num_milliseconds()
+			.abs() < 5
+	);
+
+	// 3. Immediately scanning must skip the backed-off delivery and claim the ordinary Ready Run.
+	assert!(
+		store
+			.claim_failure_delivery(Uuid::new_v4(), 30)
+			.await
+			.unwrap()
+			.is_none(),
+		"backed-off stopped delivery must not spin before wake_at"
+	);
+	let leased = store
+		.lease_run(Uuid::new_v4(), 30)
+		.await
+		.unwrap()
+		.expect("ordinary Ready Run must be claimed instead of starved");
+	assert_eq!(leased.id, ready.id);
+
+	// 4. Advancing wake_at into the past makes the stopped retry claimable again.
+	let mut due_row = persisted.clone();
+	due_row.pending = aidash_domain::run_state::encode(
+		&RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+			target: FailureTarget::Failed,
+			wake_at: Utc::now() - Duration::seconds(1),
+			last_delivery_error,
+		})),
+		&Default::default(),
+	)
+	.unwrap()
+	.into();
+	Record::objects()
+		.update_with_conn(&mut db, &due_row)
+		.await
+		.unwrap();
+	let retried = store
+		.claim_failure_delivery(Uuid::new_v4(), 30)
+		.await
+		.unwrap()
+		.expect("due stopped FailureDelivery retry must be claimed");
+	assert_eq!(retried.metadata.id, stopped.id);
+}
+
+#[rstest]
+#[tokio::test]
 async fn atomic_completion_cannot_overtake_a_renewal(
 	#[future] database: DatabaseFixture,
 	run: Record,
