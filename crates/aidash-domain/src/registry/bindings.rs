@@ -77,6 +77,16 @@ pub fn definition_references(
 	identity: &QualifiedRef,
 	entry: &Entry,
 ) -> Result<Vec<(QualifiedRef, String)>> {
+	definition_references_with(identity, entry, |_| {
+		entry.normalized_bindings(&identity.registry_deployment)
+	})
+}
+
+fn definition_references_with(
+	identity: &QualifiedRef,
+	entry: &Entry,
+	normalize: impl FnOnce(&AgentBindings) -> Result<Vec<NormalizedBinding>>,
+) -> Result<Vec<(QualifiedRef, String)>> {
 	let mut result = vec![];
 	let local = |reference: &EntityRef| QualifiedRef {
 		registry_deployment: identity.registry_deployment.clone(),
@@ -96,7 +106,7 @@ pub fn definition_references(
 			if let Some(embedding) = &config.reference_embedding {
 				result.push((local(embedding), "embedding".into()));
 			}
-			for normalized in entry.normalized_bindings(&identity.registry_deployment)? {
+			for normalized in normalize(&config)? {
 				let kind = match normalized.binding.kind {
 					BindingKind::Tool => "tool",
 					BindingKind::Bundle => "bundle",
@@ -646,16 +656,10 @@ impl Entry {
 	fn pin_historical_exposure(
 		node: &str,
 		bindings: &mut Vec<NormalizedBinding>,
-		saved: &AgentNormalization,
+		required_v1: impl Fn(&str) -> bool,
 	) {
 		for id in ["aidash.capability_describe", "aidash.capability_load"] {
-			let saved_v1 = saved.bindings.iter().any(|item| {
-				item.origin == BindingOrigin::Required
-					&& item.binding.target.registry_deployment == node
-					&& item.binding.target.id == id
-					&& item.binding.target.version == "1.0.0"
-			});
-			if saved_v1
+			if required_v1(id)
 				&& let Some(item) = bindings.iter_mut().find(|item| {
 					item.origin == BindingOrigin::Required
 						&& item.binding.target.registry_deployment == node
@@ -669,10 +673,7 @@ impl Entry {
 			id: "aidash.capability_unload".into(),
 			version: "1.0.0".into(),
 		};
-		if saved
-			.bindings
-			.iter()
-			.any(|item| item.origin == BindingOrigin::Required && item.binding.target == unload)
+		if required_v1(&unload.id)
 			&& bindings.iter().any(|item| {
 				item.origin == BindingOrigin::Required
 					&& item.binding.target.registry_deployment == node
@@ -741,7 +742,14 @@ impl Entry {
 						.normalize_mode(node, mode, previous_scratch_tools)
 						.is_ok_and(|mut expected| {
 							self.pin_discovery(&mut expected, Some(saved));
-							Self::pin_historical_exposure(node, &mut expected, saved);
+							Self::pin_historical_exposure(node, &mut expected, |id| {
+								saved.bindings.iter().any(|item| {
+									item.origin == BindingOrigin::Required
+										&& item.binding.target.registry_deployment == node
+										&& item.binding.target.id == id
+										&& item.binding.target.version == "1.0.0"
+								})
+							});
 							upgraded(node, expected) == saved_bindings
 						})
 				})
@@ -1638,9 +1646,7 @@ impl BindingSnapshot {
 			}
 		}
 		for definition in &self.definitions {
-			for (reference, kind) in
-				definition_references(&definition.identity, &definition.definition)?
-			{
+			for (reference, kind) in self.references(definition)? {
 				// An unavailable optional tool has no snapshot
 				// definition or dispatch. All retained edges must match their type.
 				if definition.identity == self.agent
@@ -1672,7 +1678,8 @@ impl BindingSnapshot {
 		// An Agent cannot bind an Agent on another Node; work for one is handed
 		// over with a Remote Grant instead.
 		for definition in &self.definitions {
-			if definition_references(&definition.identity, &definition.definition)?
+			if self
+				.references(definition)?
 				.into_iter()
 				.any(|(reference, kind)| {
 					kind == "agent"

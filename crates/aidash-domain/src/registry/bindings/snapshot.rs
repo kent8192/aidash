@@ -5,6 +5,72 @@ use crate::tool::providers::{
 };
 
 impl BindingSnapshot {
+	pub(super) fn references(
+		&self,
+		definition: &ResolvedDefinition,
+	) -> Result<Vec<(QualifiedRef, String)>> {
+		definition_references_with(&definition.identity, &definition.definition, |config| {
+			self.normalized_agent(definition, config)
+		})
+	}
+
+	/// Built-in Agents can omit the saved normalization. Only the retained
+	/// four-tool set proves which implicit defaults applied before 0138.
+	/// Never infer them from budget fields or change an authored version.
+	fn normalized_agent(
+		&self,
+		agent: &ResolvedDefinition,
+		config: &AgentBindings,
+	) -> Result<Vec<NormalizedBinding>> {
+		let node = &agent.identity.registry_deployment;
+		let entry = &agent.definition;
+		let mut items = entry.normalized_bindings(node)?;
+		if entry.binding_normalization.is_some() || !config.exposure_policy().is_deferred() {
+			return Ok(items);
+		}
+		let required_v1 = |id: &str| {
+			let matches = |target: &QualifiedRef| {
+				target.registry_deployment == *node && target.id == id && target.version == "1.0.0"
+			};
+			let operation = id.strip_prefix("aidash.");
+			if agent.identity == self.agent {
+				self.bindings.iter().any(|b| {
+					matches(&b.identity)
+						&& b.origin == BindingOrigin::Required
+						&& b.alias.as_deref() == operation
+						&& b.excluded_reason.is_none()
+						&& b.definition.kind == "tool"
+						&& b.definition.config["operation"].as_str() == operation
+				})
+			} else {
+				// A delegated Agent retains metadata, without root dispatch bindings.
+				self.definitions.iter().any(|d| {
+					matches(&d.identity)
+						&& d.definition.kind == "tool"
+						&& d.definition.config["operation"].as_str() == operation
+				})
+			}
+		};
+		if [
+			"aidash.capability_unload",
+			"aidash.capability_search",
+			"aidash.capability_describe",
+			"aidash.capability_load",
+		]
+		.into_iter()
+		.all(required_v1)
+			&& !config.bindings.iter().any(|b| {
+				b.target.registry_deployment == *node
+					&& matches!(
+						b.target.id.as_str(),
+						"aidash.capability_describe" | "aidash.capability_load"
+					) && b.target.version != "1.0.0"
+			}) {
+			Entry::pin_historical_exposure(node, &mut items, required_v1);
+		}
+		Ok(items)
+	}
+
 	/// Closure definitions that the root Agent does not use directly, each with
 	/// the nearest Agents above it on every closure path (ADR 0095).
 	///
@@ -21,8 +87,7 @@ impl BindingSnapshot {
 			.collect();
 		let mut edges = vec![];
 		for definition in &self.definitions {
-			for (target, _) in definition_references(&definition.identity, &definition.definition)?
-			{
+			for (target, _) in self.references(definition)? {
 				if kinds.contains_key(&target) {
 					edges.push((definition.identity.clone(), target));
 				}
@@ -88,11 +153,10 @@ impl BindingSnapshot {
 		definitions: &BTreeMap<&QualifiedRef, &ResolvedDefinition>,
 	) -> Result<()> {
 		self.validate_agent_plugins(config)?;
-		let mut normalized = definitions
+		let agent = definitions
 			.get(&self.agent)
-			.ok_or_else(|| Error::Invalid("snapshot lacks Agent".into()))?
-			.definition
-			.normalized_bindings(&self.agent.registry_deployment)?;
+			.ok_or_else(|| Error::Invalid("snapshot lacks Agent".into()))?;
+		let mut normalized = self.normalized_agent(agent, config)?;
 		if self.agent.id == crate::tool::conductor::ID {
 			normalized.retain(|item| item.binding.kind != BindingKind::Memory);
 		} else {
