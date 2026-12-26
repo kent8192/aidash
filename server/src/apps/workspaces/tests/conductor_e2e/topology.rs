@@ -4718,6 +4718,19 @@ async fn open_reviews(
 	reviewers: &[&str],
 	reviews: Vec<Value>,
 ) -> (Scenario, String) {
+	open_reviews_with(fixture, leads, reviewers, reviews, |lead| {
+		call("pass", json!({"content": format!("Draft from {lead}.")}))
+	})
+	.await
+}
+
+async fn open_reviews_with(
+	fixture: &common::ApplicationFixture,
+	leads: &[&str],
+	reviewers: &[&str],
+	reviews: Vec<Value>,
+	submit: impl Fn(&str) -> Value,
+) -> (Scenario, String) {
 	let plan = review_plan(leads, reviewers);
 	let scenario = Scenario::open(
 		fixture,
@@ -4732,15 +4745,7 @@ async fn open_reviews(
 	let mut reviews = VecDeque::from(reviews);
 	let mut drafts: HashMap<String, VecDeque<Value>> = leads
 		.iter()
-		.map(|lead| {
-			(
-				(*lead).to_owned(),
-				VecDeque::from([call(
-					"pass",
-					json!({"content": format!("Draft from {lead}.")}),
-				)]),
-			)
-		})
+		.map(|&lead| (lead.to_owned(), VecDeque::from([submit(lead)])))
 		.collect();
 	let mut collect = VecDeque::from([ask_user("Can you supply the reviews?")]);
 	let verdict = say(r#"{"verdict":"met","reason":"The review was checked."}"#);
@@ -4887,6 +4892,101 @@ fn items_with(queue: &Value, status: &str) -> Vec<String> {
 		.filter(|item| item["status"] == status)
 		.map(|item| item["item_id"].as_str().unwrap().to_owned())
 		.collect()
+}
+
+/// A final enqueue leaves one submitter waiting for the whole wave. Closing
+/// sends missing results and the manifest in the same request that checks
+/// which item details the person may see (ADRs 0244 and 0256).
+#[rstest::rstest]
+#[case::close("close")]
+#[case::resume("resume")]
+#[tokio::test]
+async fn a_person_settles_one_enqueued_wave_after_a_breaker_hold(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+	#[case] action: &str,
+) {
+	let drafts: Vec<_> = (1..=6)
+		.map(|i| {
+			json!({"item_id": format!("draft-{i}"), "instruction": format!("Review draft {i}.")})
+		})
+		.collect();
+	let reviews = (0..5)
+		.flat_map(|_| failed_review())
+		.chain((0..6).flat_map(|_| passed_review()))
+		.collect();
+	let (scenario, card_id) = open_reviews_with(&fixture, &["lead-a"], &["a"], reviews, |_| {
+		call(
+			"queue_enqueue",
+			json!({"queue":"reviews","items":drafts,"final":true}),
+		)
+	})
+	.await;
+	tick_until(&scenario, |root| {
+		let q = &root["task_plan"]["activity"][0]["queue"];
+		q["failed"] == 5 && q["left"] == 1 && q["running"] == 0
+	})
+	.await;
+	let card = review_queue(&scenario, &card_id).await;
+	let held = &card["work_queues"][0];
+	assert_eq!(held["max_concurrency"], 1, "{held}");
+	assert_eq!(held["pending"], 1, "{held}");
+	let failed = held["breaker_hold"]["failed_items"].as_array().unwrap();
+	assert_eq!(failed.len(), 5, "{held}");
+	assert_eq!(held["breaker_hold"]["conductor_resumes_left"], 2, "{held}");
+	assert_eq!(held["breaker_hold"]["person_required"], false, "{held}");
+	let items = held["items"].as_array().unwrap();
+	assert_eq!(items.len(), 6, "{held}");
+	let wave = items[0]["wave"].as_str().unwrap();
+	assert!(items.iter().all(|item| item["wave"] == wave), "{held}");
+	assert!(wave_completions(&scenario, &card_id).await.is_empty());
+	let feeder = seat_run(&scenario, "lead-a").await.unwrap();
+
+	let (status, summary) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"POST",
+		&format!("/api/threads/{card_id}/queues/reviews/{action}"),
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 200, "{summary}");
+	assert!(summary["breaker_hold"].is_null(), "{summary}");
+	assert_eq!(summary["circuit_broken"], false, "{summary}");
+	if action == "resume" {
+		assert_eq!(summary["pending"], 6, "{summary}");
+		aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
+			&scenario.runtime,
+			Utc::now(),
+		)
+		.await
+		.unwrap();
+	} else {
+		assert_eq!(summary["failed"], 5, "{summary}");
+		assert_eq!(summary["cancelled"], 1, "{summary}");
+		assert_eq!(items_with(&summary, "cancelled"), items_with(held, "pending"));
+	}
+
+	let root = tick_until(&scenario, |root| {
+		root["task_plan"]["activity"][0]["queue"]["done"] == 6
+	})
+	.await;
+	let progress = &root["task_plan"]["activity"][0]["queue"];
+	if action == "resume" {
+		assert_eq!(progress["completed"], 6, "{progress}");
+	} else {
+		assert_eq!(progress["failed"], 5, "{progress}");
+		assert_eq!(progress["cancelled"], 1, "{progress}");
+	}
+	assert_eq!(
+		wave_completions(&scenario, &card_id).await,
+		BTreeMap::from([(wave.to_owned(), 1)])
+	);
+	let manifest = format!("team-notice:{feeder}:wq:reviews:{wave}");
+	let keys = all_input_keys(&scenario).await;
+	let copies = keys.iter().filter(|key| **key == manifest).count();
+	assert_eq!(copies, 1, "{keys:?}");
 }
 
 /// While nothing has succeeded, a pass-fed item's failure may still join a
