@@ -256,6 +256,50 @@ async fn every_shared_refusal_is_read_by_its_code() {
 	))
 	.await;
 }
+/// A cutover collision on any Document endpoint returns HTTP 503 `pod_unavailable`,
+/// which the transport must classify as `PodUnavailable` and never as absent (#2222).
+#[tokio::test]
+async fn a_503_pod_unavailable_on_document_endpoints_is_not_classified_as_absent() {
+	let app = Router::new().fallback(|| async {
+		(
+			StatusCode::SERVICE_UNAVAILABLE,
+			Json(json!({"code":"pod_unavailable","message":"pod unavailable"})),
+		)
+	});
+	let (_server, client, _keys) = serve(app).await;
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			for (method, path, body) in [
+				("GET", "/v2/document-jobs/one", None),
+				("POST", "/v2/document-jobs/one/cancel", Some(json!({}))),
+				("POST", "/v2/document-jobs", Some(json!({}))),
+				(
+					"POST",
+					"/v2/document-jobs/one/ack",
+					Some(json!({"result_digest":"proof"})),
+				),
+				(
+					"GET",
+					"/v2/document-jobs/one/files/extracted.txt?offset=0",
+					None,
+				),
+			] {
+				let error = client
+					.request(outside, method, path, body.as_ref())
+					.await
+					.unwrap_err();
+				assert_eq!(
+					error.runner_code(),
+					Some(&ExecutionPodErrorCode::PodUnavailable),
+					"{method} {path}: {error:?}"
+				);
+			}
+		},
+	))
+	.await;
+}
+
 /// An External Agent job is cancelled like a Document job.
 #[tokio::test]
 async fn a_cancel_of_an_unknown_external_agent_job_observes_its_absence() {
@@ -430,6 +474,7 @@ async fn execution_pod_requests_preserve_identity_and_remote_failure_codes() {
 		run_id: "run-a".into(),
 		code: "sleep 10".into(),
 		expected_session_id: None,
+		duty_thread_id: None,
 		cwd: None,
 		timeout_seconds: None,
 		background: true,

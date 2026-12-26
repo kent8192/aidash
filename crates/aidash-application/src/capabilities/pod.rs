@@ -94,6 +94,11 @@ pub async fn accept<O: Send>(
 		"maximum_seconds": limits.maximum_seconds,
 		"revision": scope.area().revision,
 	});
+	// Persist the hint with the admitted operation. Old operations replay
+	// without it and keep their original command identity.
+	if working_directory.starts_with("duties/") {
+		value["duty_thread_id"] = json!(run.thread_id);
+	}
 	value
 		.as_object_mut()
 		.expect("object literal")
@@ -133,6 +138,7 @@ pub fn command_request(operation: &PodOperation, context: &PodContext) -> Result
 		expected_session_id: serde_json::from_value(
 			operation.input["expected_session_id"].clone(),
 		)?,
+		duty_thread_id: serde_json::from_value(operation.input["duty_thread_id"].clone())?,
 		cwd: operation.input["working_directory"]
 			.as_str()
 			.map(str::to_owned),

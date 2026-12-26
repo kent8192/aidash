@@ -413,6 +413,160 @@ async fn lost_pod_preserves_old_uid_guard_proof_across_replacement_outage_and_re
 }
 
 #[tokio::test]
+async fn duty_shell_command_carries_thread_hint_and_warns_only_for_foreign_threads() {
+	use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+
+	let ensure = request("pod_ensure");
+	accepted(&server, &ensure).await;
+	let pod_id = ensure["body"]["placement"]["pod_id"].as_str().unwrap();
+
+	let own_thread = Uuid::new_v4();
+	let foreign_thread = Uuid::new_v4();
+	*cluster.foldscope.lock().unwrap() = Some(json!({
+		"root": [["shared", true]],
+		"duties": [["daily", true]],
+		"threads": [[own_thread.to_string(), true], [foreign_thread.to_string(), true]],
+	}));
+
+	let decode_stdout = |receipt: &Value| {
+		String::from_utf8(
+			STANDARD
+				.decode(receipt["stdout"].as_str().unwrap_or_default())
+				.unwrap(),
+		)
+		.unwrap()
+	};
+	let submit_req = |op: &str, duty_thread: Option<Uuid>| {
+		let mut cmd = request("command_submit");
+		cmd["body"]["operation_id"] = json!(op);
+		cmd["body"]["background"] = json!(false);
+		cmd["body"]["cwd"] = json!("duties/daily");
+		if let Some(thread_id) = duty_thread {
+			cmd["body"]["duty_thread_id"] = json!(thread_id);
+		} else {
+			cmd["body"]
+				.as_object_mut()
+				.unwrap()
+				.remove("duty_thread_id");
+		}
+		cmd
+	};
+	let result_req = |op: &str| {
+		let mut req = request("command_result");
+		req["body"]["operation_id"] = json!(op);
+		req
+	};
+
+	// 1. Legacy pre-upgrade Duty command (no `duty_thread_id` on wire) preserves
+	//    prior behavior: no warning for Thread dirs, and retries without the
+	//    hint replay cleanly, while mutating the hint on retry is rejected.
+	let legacy_op = Uuid::new_v4().to_string();
+	let legacy_submit = submit_req(&legacy_op, None);
+	assert_eq!(accepted(&server, &legacy_submit).await["status"], "running");
+	let legacy_journal: Value = serde_json::from_slice(
+		&fs::read(root.path().join(format!(
+			"task-pods/{pod_id}/task-{pod_id}-1/execution-v2/{legacy_op}.json"
+		)))
+		.unwrap(),
+	)
+	.unwrap();
+	assert!(legacy_journal.get("duty_thread_id").is_none());
+
+	// Retry of the already-admitted legacy operation without `duty_thread_id` succeeds.
+	let legacy_retry = accepted(&server, &legacy_submit).await;
+	assert_eq!(legacy_retry["operation_id"], json!(legacy_op));
+	assert_eq!(legacy_retry["status"], "running");
+
+	// Mutating `duty_thread_id` on an already-admitted legacy operation fails as conflict.
+	let legacy_mutated = submit_req(&legacy_op, Some(own_thread));
+	let (conflict_status, _) = send(&server, &legacy_mutated).await;
+	assert_eq!(conflict_status, 409);
+
+	cluster
+		.completed_ok_for
+		.lock()
+		.unwrap()
+		.insert(legacy_op.clone());
+	cluster.finish(&legacy_op);
+	let legacy_done = accepted(&server, &result_req(&legacy_op)).await;
+	assert_eq!(legacy_done["status"], "completed");
+	let legacy_stdout = decode_stdout(&legacy_done);
+	assert!(
+		!legacy_stdout.contains("Fold Scope"),
+		"legacy absent-hint Duty command must not warn on threads: {legacy_stdout}"
+	);
+
+	// 2. New Duty command carrying `duty_thread_id = own_thread`: Runner
+	//    persists `duty_thread_id` in the journal, runs `foldscope` on
+	//    settlement, and appends a notice ONLY for `foreign_thread` once.
+	let duty_op = Uuid::new_v4().to_string();
+	let duty_submit = submit_req(&duty_op, Some(own_thread));
+	assert_eq!(accepted(&server, &duty_submit).await["status"], "running");
+	let duty_journal: Value = serde_json::from_slice(
+		&fs::read(root.path().join(format!(
+			"task-pods/{pod_id}/task-{pod_id}-1/execution-v2/{duty_op}.json"
+		)))
+		.unwrap(),
+	)
+	.unwrap();
+	assert_eq!(duty_journal["duty_thread_id"], json!(own_thread));
+
+	cluster
+		.completed_ok_for
+		.lock()
+		.unwrap()
+		.insert(duty_op.clone());
+	cluster.finish(&duty_op);
+	let duty_done = accepted(&server, &result_req(&duty_op)).await;
+	assert_eq!(duty_done["status"], "completed");
+	let foreign_path = format!("/work/threads/{foreign_thread}/");
+	let own_path = format!("/work/threads/{own_thread}/");
+	let duty_stdout = decode_stdout(&duty_done);
+	assert_eq!(
+		duty_stdout.matches(&foreign_path).count(),
+		1,
+		"expected foreign thread path once in stdout: {duty_stdout}"
+	);
+	assert!(
+		!duty_stdout.contains(&own_path),
+		"own thread must stay in Fold Scope: {duty_stdout}"
+	);
+	assert!(
+		!duty_stdout.contains("/work/duties/daily/") && !duty_stdout.contains("/work/shared/"),
+		"own duty and shared dir must stay in Fold Scope: {duty_stdout}"
+	);
+
+	// 3. Replaying the same completed Duty command or reading its result again
+	//    must NOT duplicate the notice.
+	let replayed_submit = accepted(&server, &duty_submit).await;
+	let replayed_result = accepted(&server, &result_req(&duty_op)).await;
+	assert_eq!(decode_stdout(&replayed_submit), duty_stdout);
+	assert_eq!(decode_stdout(&replayed_result), duty_stdout);
+
+	// 4. A subsequent Duty command on the same Pod does not re-emit the already
+	//    warned foreign Thread path.
+	let duty_op_2 = Uuid::new_v4().to_string();
+	let duty_submit_2 = submit_req(&duty_op_2, Some(own_thread));
+	assert_eq!(accepted(&server, &duty_submit_2).await["status"], "running");
+	cluster
+		.completed_ok_for
+		.lock()
+		.unwrap()
+		.insert(duty_op_2.clone());
+	cluster.finish(&duty_op_2);
+	let duty_done_2 = accepted(&server, &result_req(&duty_op_2)).await;
+	let duty_stdout_2 = decode_stdout(&duty_done_2);
+	assert!(
+		!duty_stdout_2.contains(&foreign_path),
+		"already-warned path must not repeat on subsequent command: {duty_stdout_2}"
+	);
+}
+
+#[tokio::test]
 async fn reused_admitted_helper_missing_stop_command_persists_incompatibility_and_keeps_replay_stop()
  {
 	let incompatible_manifest = || {
