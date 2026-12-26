@@ -3632,16 +3632,24 @@ impl<'a> Executor<'a> {
 						let mut fg = aidash_application::TaskGroup::new();
 						let flush_progress = std::sync::Arc::clone(&progress);
 						let flush_scope = std::sync::Arc::clone(&task_scope);
-						if let Err(error) = fg.try_spawn_with_context(
+						if let Err(error) = fg.try_spawn_root_with_context(
 							outside,
 							independent_child_context(),
-							async move {
-								aidash_application::ports::execution::worker::run_in_task_scope(
-									flush_scope,
-									flush_progress.flush_with(run_id, attempt, writer.as_ref()),
-								)
-								.await;
-								let _ = done_tx.send(());
+							move |flush_outside| {
+								Box::pin(async move {
+									aidash_application::ports::execution::worker::run_in_task_scope(
+										std::sync::Arc::clone(&flush_scope),
+										flush_progress.flush_with(
+											flush_outside,
+											run_id,
+											attempt,
+											writer,
+											Some(flush_scope),
+										),
+									)
+									.await;
+									let _ = done_tx.send(());
+								})
 							},
 						) {
 							group.abort_and_join().await;
@@ -7515,7 +7523,8 @@ mod independent_reading;
 mod mcp;
 mod media_history;
 mod planning;
-mod progress;
+#[doc(hidden)]
+pub mod progress;
 
 /// The names a Run's Agent binds the Thread reader and observer under: the
 /// Thread tools (#1008), or the Workspace tools an Agent version normalized

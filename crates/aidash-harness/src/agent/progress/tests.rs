@@ -131,26 +131,103 @@ fn closing_capture_spools_to_disk_drops_media_and_handles_spool_full_and_abort()
 
 #[tokio::test]
 async fn refusal_stops_a_batch_already_taken_by_the_flusher() {
-	struct WaitingWriter<'a>(&'a ProgressBuffer);
-	#[async_trait::async_trait]
-	impl aidash_application::ports::execution::InferenceProgressWriter for WaitingWriter<'_> {
-		async fn append(&self, _: &[InferenceProgress]) -> aidash_application::Result<()> {
-			self.0.close();
-			tokio::task::yield_now().await;
-			panic!("the closed batch reached storage")
+	use std::sync::atomic::{AtomicBool, Ordering};
+	struct DropFlag(Arc<AtomicBool>);
+	impl Drop for DropFlag {
+		fn drop(&mut self) {
+			self.0.store(true, Ordering::SeqCst);
 		}
 	}
-	let buffer = ProgressBuffer::new(Instant::now());
+	struct WaitingWriter {
+		buffer: Arc<ProgressBuffer>,
+		dropped: Arc<AtomicBool>,
+	}
+	#[async_trait::async_trait]
+	impl aidash_application::ports::execution::InferenceProgressWriter for WaitingWriter {
+		async fn append(&self, _: &[InferenceProgress]) -> aidash_application::Result<()> {
+			let _guard = DropFlag(Arc::clone(&self.dropped));
+			self.buffer.close();
+			std::future::pending::<()>().await;
+			unreachable!("aborted progress append must not resume after refusal close")
+		}
+	}
+	let buffer = Arc::new(ProgressBuffer::new(Instant::now()));
+	let dropped = Arc::new(AtomicBool::new(false));
 	buffer.offer(InferenceProgress::Text {
 		text: "pending".into(),
 	});
 	buffer.finish();
-	buffer
-		.flush_with(
-			Uuid::now_v7(),
-			InferenceAttemptId::new(),
-			&WaitingWriter(&buffer),
-		)
-		.await;
+	let writer: Arc<dyn aidash_application::ports::execution::InferenceProgressWriter> =
+		Arc::new(WaitingWriter {
+			buffer: Arc::clone(&buffer),
+			dropped: Arc::clone(&dropped),
+		});
+	let flush_buf = Arc::clone(&buffer);
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			flush_buf
+				.flush_with(
+					outside,
+					Uuid::now_v7(),
+					InferenceAttemptId::new(),
+					writer,
+					None,
+				)
+				.await;
+		},
+	))
+	.await;
 	assert!(buffer.pending().closed);
+	assert!(
+		dropped.load(Ordering::SeqCst),
+		"aborted append child must be physically joined before flush_with returns"
+	);
+}
+
+#[tokio::test]
+async fn idle_close_ends_flusher_promptly_and_drops_later_offers() {
+	use std::sync::atomic::{AtomicUsize, Ordering};
+	struct CountingWriter(AtomicUsize);
+	#[async_trait::async_trait]
+	impl aidash_application::ports::execution::InferenceProgressWriter for CountingWriter {
+		async fn append(&self, _: &[InferenceProgress]) -> aidash_application::Result<()> {
+			self.0.fetch_add(1, Ordering::SeqCst);
+			Ok(())
+		}
+	}
+	let buffer = Arc::new(ProgressBuffer::new(Instant::now()));
+	let writer = Arc::new(CountingWriter(AtomicUsize::new(0)));
+	let flush_buf = Arc::clone(&buffer);
+	let flush_writer: Arc<dyn aidash_application::ports::execution::InferenceProgressWriter> =
+		Arc::clone(&writer);
+	let handle = tokio::spawn(async move {
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				flush_buf
+					.flush_with(
+						outside,
+						Uuid::now_v7(),
+						InferenceAttemptId::new(),
+						flush_writer,
+						None,
+					)
+					.await;
+			},
+		))
+		.await;
+	});
+	// Give the flusher a moment to enter its idle FLUSH_INTERVAL wait.
+	tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+	buffer.close();
+	tokio::time::timeout(std::time::Duration::from_millis(500), handle)
+		.await
+		.expect("idle flusher must exit promptly on close")
+		.unwrap();
+	buffer.offer(InferenceProgress::Text {
+		text: "after-idle-close".into(),
+	});
+	assert!(buffer.pending().items.is_empty());
+	assert_eq!(writer.0.load(Ordering::SeqCst), 0);
 }
