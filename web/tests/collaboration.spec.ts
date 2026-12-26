@@ -49,6 +49,11 @@ test("the requester can resume an impossible Goal from the Task detail", async (
         edits: [
           { goal: initialGoal, edited_at: task.created_at, edited_by: "alice" },
         ],
+        stopped: {
+          settlement_id: "settlement-0",
+          retry_class: "requires_goal_or_plan_change",
+          unrecorded_calls: [],
+        },
       },
     });
   });
@@ -59,6 +64,9 @@ test("the requester can resume an impossible Goal from the Task detail", async (
     .getByRole("button")
     .filter({ hasText: "Collect evidence" })
     .click();
+  await expect(
+    page.getByRole("button", { name: "Resume with the same Goal" }),
+  ).toHaveCount(0);
   const history = page.getByRole("list", { name: "Verdict history" });
   await expect(history.getByText("The archive was deleted.")).toBeVisible();
   await expect(history.getByText("goal-judge@1.0.0")).toBeVisible();
@@ -73,6 +81,82 @@ test("the requester can resume an impossible Goal from the Task detail", async (
   await expect(page.getByText(rewrittenGoal, { exact: true })).toBeVisible();
   expect(saved).toEqual([
     { goal: rewrittenGoal, expected_revision: task.revision, resume: true },
+  ]);
+  expect(errors).toEqual([]);
+});
+
+test("the requester checks an unrecorded call before resuming the same Goal", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, { subject: true, locale: "en-US" });
+  const { tasks, threads } = fixture();
+  const [task] = tasks;
+  task.status = "FAILED";
+  task.created_by = "alice";
+  const goal = "Send the report to the customer.";
+  let acknowledgement: Record<string, unknown> | null = null;
+  const sent: Record<string, unknown>[] = [];
+  const detail = () => ({
+    goal,
+    verdicts: [],
+    edits: [],
+    stopped: {
+      settlement_id: "settlement-0",
+      retry_class: acknowledgement ? "same_goal_eligible" : "requires_human",
+      unrecorded_calls: [
+        { invocation_id: "call-0", tool: "send_email", acknowledgement },
+      ],
+    },
+  });
+  await page.route("**/api/threads/thread-one", (route) =>
+    route.fulfill({
+      json: { thread: threads[0], tasks: [task], messages: [], events: [] },
+    }),
+  );
+  await page.route(
+    "**/api/tasks/task-0/unrecorded-calls/call-0/acknowledge",
+    (route) => {
+      const body = route.request().postDataJSON();
+      sent.push(body);
+      acknowledgement = {
+        acknowledged_by: "alice",
+        acknowledged_at: "2026-09-22T10:12:00Z",
+        note: body.note,
+      };
+      return route.fulfill({ json: detail() });
+    },
+  );
+  await page.route("**/api/tasks/task-0/goal", (route) => {
+    if (route.request().method() === "PATCH") {
+      sent.push(route.request().postDataJSON());
+      task.status = "RUNNING";
+      return route.fulfill({ json: { ...detail(), stopped: null } });
+    }
+    return route.fulfill({ json: detail() });
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await page.getByRole("button", { name: "Tasks and results" }).click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button")
+    .filter({ hasText: "Collect evidence" })
+    .click();
+  const resume = page.getByRole("button", {
+    name: "Resume with the same Goal",
+  });
+  const check = page.getByRole("button", { name: "Mark as checked" });
+  await expect(check).toBeDisabled();
+  await expect(resume).toHaveCount(0);
+  await page
+    .getByRole("textbox", { name: "What you found for send_email" })
+    .fill("The customer did not get it.");
+  await check.click();
+  await expect(page.getByText("The customer did not get it.")).toBeVisible();
+  await resume.click();
+  await expect(resume).toHaveCount(0);
+  expect(sent).toEqual([
+    { settlement_id: "settlement-0", note: "The customer did not get it." },
+    { goal, expected_revision: task.revision, resume: true },
   ]);
   expect(errors).toEqual([]);
 });
@@ -312,15 +396,6 @@ for (const locale of ["en-US", "ja-JP"] as const) {
               cause: semanticReason,
               actions: ["create_follow_up_task"],
             },
-            memory_cleanup: {
-              state: "failed",
-              invalidated: true,
-              expires_at: "2026-10-06T00:00:00Z",
-              attempts: 2,
-              max_attempts: 2,
-              next_attempt: "2026-10-06T00:00:00Z",
-              last_error: "receiver_storage_unavailable",
-            },
           },
         });
       }
@@ -348,9 +423,6 @@ for (const locale of ["en-US", "ja-JP"] as const) {
     });
     await expect(panel).toContainText(
       ja ? "参照済みのソース" : "A consumed source changed",
-    );
-    await expect(panel).toContainText(
-      ja ? "受信コピーの清掃: 失敗" : "Receiver copy cleanup: Failed",
     );
     await expect(
       page
@@ -801,35 +873,6 @@ for (const locale of ["en-US", "ja-JP"] as const) {
                     agent: null,
                   },
                 ],
-                memory: [
-                  {
-                    bank: {
-                      home: "aidash://home",
-                      tenant: "acme",
-                      thread: "thread-one",
-                      participant: "home-logical-agent",
-                    },
-                    provider: { id: "native-memory", version: "1.0.0" },
-                    state: "ready",
-                    units: [
-                      {
-                        id: "canonical-memory-unit",
-                        revision: 7,
-                        kind: "world",
-                        verification: "unverified",
-                        evidence: [
-                          {
-                            kind: "message",
-                            id: "supporting-message",
-                            revision: 2,
-                            digest: "sha256:source",
-                          },
-                        ],
-                        content_digest: "sha256:unit",
-                      },
-                    ],
-                  },
-                ],
               },
             });
       if (path.endsWith("/follow-up")) {
@@ -871,17 +914,10 @@ for (const locale of ["en-US", "ja-JP"] as const) {
       panel.getByText("origin-allowance", { exact: true }),
     ).toBeVisible();
     await expect(panel).toContainText("1,234");
-    await expect(
-      panel.getByText("canonical-memory-unit", { exact: true }),
-    ).toBeVisible();
-    await expect(panel).toContainText(ja ? "未検証" : "Unverified");
     denied = true;
     await expect(
       panel.getByText("verified-source", { exact: true }),
     ).toHaveCount(0, { timeout: 12000 });
-    await expect(
-      panel.getByText("canonical-memory-unit", { exact: true }),
-    ).toHaveCount(0);
     await expect(panel.getByRole("status")).toContainText(
       ja ? "現在の権限" : "current authority",
     );

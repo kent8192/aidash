@@ -2,12 +2,13 @@
 use crate::{Error, Result};
 use aidash_application::ports::memory::MemoryRecovery;
 use aidash_domain::memory::{
-	Unit,
+	documents::SourceRevocationKind,
 	recovery::{Fence, Ledger},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
+	collections::{BTreeMap, BTreeSet},
 	fs::{File, OpenOptions, TryLockError},
 	io::{Read, Write},
 	path::{Path, PathBuf},
@@ -75,15 +76,20 @@ impl FileRecovery {
 		file.try_lock().map_err(|_| Error::SemanticUnavailable)?;
 		Ok(file)
 	}
-	// A serving transaction may already hold SQL locks. Competing with
-	// restore or another publication must release them before retry. The
-	// management paths can still wait before taking database ownership.
-	fn serving_lock(&self) -> Result<File> {
+	/// Readers of the ledger share it. Only a writer or a restore excludes them.
+	fn read_lock(&self) -> Result<File> {
 		let file = self.lock_file()?;
-		file.try_lock().map_err(|error| match error {
-			TryLockError::WouldBlock => Error::MemoryClosed,
-			TryLockError::Error(error) => storage_error(error),
-		})?;
+		if self.protection_requested()? {
+			file.try_lock_shared()
+				.map_err(|_| Error::SemanticUnavailable)?;
+		} else {
+			file.lock_shared().map_err(storage_error)?;
+		}
+		Ok(file)
+	}
+	fn serving_read_lock(&self) -> Result<File> {
+		let file = self.lock_file()?;
+		file.try_lock_shared().map_err(closed_while_busy)?;
 		Ok(file)
 	}
 	pub fn load(&self) -> Result<Ledger> {
@@ -98,7 +104,9 @@ impl FileRecovery {
 			}
 			let record: UnitFence = read(&path)?;
 			if record.epoch != ledger.epoch || self.unit_path(record.id) != path {
-				return Err(Error::Forbidden);
+				return Err(Error::Internal(
+					"memory recovery ledger is inconsistent".into(),
+				));
 			}
 			ledger.units.insert(record.id, record.fence);
 		}
@@ -108,48 +116,13 @@ impl FileRecovery {
 	fn unit_path(&self, id: uuid::Uuid) -> PathBuf {
 		self.directory.join("units").join(format!("{id}.cbor"))
 	}
-	fn unit_locked(&self, ledger: &Ledger, id: uuid::Uuid) -> Result<Option<Fence>> {
-		let path = self.unit_path(id);
-		if !path.try_exists().map_err(storage_error)? {
-			return Ok(None);
-		}
-		let record: UnitFence = read(&path)?;
-		if record.id != id || record.epoch != ledger.epoch {
-			return Err(Error::Forbidden);
-		}
-		let mut selected = Ledger::new(self.home.clone());
-		selected.units.insert(id, record.fence.clone());
-		selected.validate(&self.home)?;
-		Ok(Some(record.fence))
-	}
-	fn observe_locked(&self, metadata: &Ledger, units: &[Unit]) -> Result<()> {
-		let mut selected = Ledger::new(self.home.clone());
-		selected.epoch = metadata.epoch;
-		for unit in units {
-			if let Some(fence) = self.unit_locked(metadata, unit.id)? {
-				selected.units.insert(unit.id, fence);
-			}
-			selected.observe(unit)?;
-		}
-		// Validate the whole batch first. Every shard is fsynced before SQL commit;
-		// a partial filesystem failure can only leave conservative revision floors.
-		for (id, fence) in selected.units {
-			atomic_write(
-				&self.unit_path(id),
-				&UnitFence {
-					epoch: metadata.epoch,
-					id,
-					fence,
-				},
-			)?;
-		}
-		Ok(())
-	}
 	fn load_locked(&self) -> Result<Ledger> {
 		let ledger: Ledger = read(&self.directory.join("ledger.cbor"))?;
 		let epoch: uuid::Uuid = read(&self.directory.join("epoch.cbor"))?;
 		if ledger.epoch != epoch {
-			return Err(Error::Forbidden);
+			return Err(Error::Internal(
+				"memory recovery ledger is inconsistent".into(),
+			));
 		}
 		ledger.validate(&self.home)?;
 		if !ledger.units.is_empty() {
@@ -160,7 +133,7 @@ impl FileRecovery {
 		}
 		Ok(ledger)
 	}
-	pub async fn initialize(&self, units: &[Unit]) -> Result<()> {
+	pub async fn initialize(&self) -> Result<()> {
 		std::fs::create_dir_all(&self.directory).map_err(storage_error)?;
 		#[cfg(unix)]
 		{
@@ -175,27 +148,21 @@ impl FileRecovery {
 				"external memory ledger already exists; never replace its epoch".into(),
 			));
 		}
-		let mut ledger = Ledger::new(self.home.clone());
-		for unit in units {
-			ledger.observe(unit)?;
-		}
+		let ledger = Ledger::new(self.home.clone());
 		if self.protection_requested()? {
 			self.initialize_publication(&ledger).await?;
 		}
-		let mut metadata = ledger.clone();
-		metadata.units.clear();
 		std::fs::create_dir_all(self.directory.join("units")).map_err(storage_error)?;
 		// A crash after this permanent anchor leaves a closed gate. Initialization
 		// can never replace a prior epoch when its ledger file is missing.
 		atomic_write(&self.directory.join("epoch.cbor"), &ledger.epoch)?;
-		atomic_write(&self.directory.join("ledger.cbor"), &metadata)?;
-		self.observe_locked(&metadata, units)
+		atomic_write(&self.directory.join("ledger.cbor"), &ledger)
 	}
 	pub fn gate(&self, restoring: bool, epoch: uuid::Uuid) -> Result<Ledger> {
 		let _guard = self.lock()?;
 		let mut ledger = self.load_locked()?;
 		if ledger.epoch != epoch {
-			return Err(Error::Forbidden);
+			return Err(Error::Conflict("memory recovery epoch changed".into()));
 		}
 		if !restoring {
 			self.require_publication(epoch)?;
@@ -204,14 +171,11 @@ impl FileRecovery {
 		atomic_write(&self.directory.join("ledger.cbor"), &ledger)?;
 		self.load_units_locked(ledger)
 	}
-	pub async fn advance_restore(&self, epoch: uuid::Uuid, unit: &Unit) -> Result<()> {
-		let _guard = self.waiting_lock().await?;
-		let ledger = self.load_locked()?;
-		if !ledger.restoring || ledger.epoch != epoch {
-			return Err(Error::Forbidden);
-		}
-		self.publish_locked(&ledger, std::slice::from_ref(unit))
-			.await
+}
+fn closed_while_busy(error: TryLockError) -> Error {
+	match error {
+		TryLockError::WouldBlock => Error::MemoryClosed,
+		TryLockError::Error(error) => storage_error(error),
 	}
 }
 #[async_trait::async_trait]
@@ -231,7 +195,7 @@ impl MemoryRecovery for FileRecovery {
 		// they end by themselves (ADR 0083), so they answer `MemoryClosed`
 		// and a Run waits for them (ADR 0129). A ledger that cannot be read is
 		// not something time fixes.
-		let _guard = self.serving_lock()?;
+		let _guard = self.serving_read_lock()?;
 		let ledger = self
 			.load_locked()
 			.map_err(|_| aidash_application::Error::SemanticUnavailable)?;
@@ -240,56 +204,51 @@ impl MemoryRecovery for FileRecovery {
 		if ledger.restoring {
 			return Err(aidash_application::Error::MemoryClosed);
 		}
+		Ok(())
+	}
+	fn withdrawals(
+		&self,
+		sources: &BTreeSet<uuid::Uuid>,
+	) -> aidash_application::Result<BTreeMap<uuid::Uuid, Vec<SourceRevocationKind>>> {
+		let _guard = self.read_lock()?;
+		let mut ledger = self.load_locked()?;
+		self.require_publication(ledger.epoch)?;
+		if ledger.restoring {
+			return Err(aidash_application::Error::MemoryClosed);
+		}
+		Ok(sources
+			.iter()
+			.map(|id| (*id, ledger.withdrawals.remove(id).unwrap_or_default()))
+			.collect())
+	}
+	async fn withdraw(
+		&self,
+		source: uuid::Uuid,
+		prior: &[SourceRevocationKind],
+		kind: &SourceRevocationKind,
+	) -> aidash_application::Result<()> {
+		let _guard = self.waiting_lock().await?;
+		let mut ledger = self.load_locked()?;
+		self.require_publication(ledger.epoch)?;
+		if ledger.restoring {
+			return Err(aidash_application::Error::MemoryClosed);
+		}
+		let log = ledger.withdrawals.entry(source).or_default();
+		if log.as_slice() != prior {
+			// Retry of an uncertain SQL commit can only replay the identical operation.
+			if log.split_last() == Some((kind, prior)) {
+				return Ok(());
+			}
+			return Err(aidash_application::Error::MemoryClosed);
+		}
+		log.push(kind.clone());
+		ledger.validate(&self.home)?;
+		atomic_write(&self.directory.join("ledger.cbor"), &ledger)?;
 		Ok(())
 	}
 	fn epoch(&self) -> aidash_application::Result<uuid::Uuid> {
-		let _guard = self.lock()?;
+		let _guard = self.read_lock()?;
 		Ok(self.load_locked()?.epoch)
-	}
-	fn require_current(&self, unit: &Unit) -> aidash_application::Result<()> {
-		let _guard = self.serving_lock()?;
-		let ledger = self
-			.load_locked()
-			.map_err(|_| aidash_application::Error::SemanticUnavailable)?;
-		self.require_publication(ledger.epoch)
-			.map_err(|_| aidash_application::Error::MemoryClosed)?;
-		if ledger.restoring {
-			return Err(aidash_application::Error::MemoryClosed);
-		}
-		let mut selected = Ledger::new(self.home.clone());
-		if let Some(fence) = self
-			.unit_locked(&ledger, unit.id)
-			.map_err(|_| aidash_application::Error::SemanticUnavailable)?
-		{
-			selected.units.insert(unit.id, fence);
-		}
-		if !selected.matches(unit)? {
-			return Err(aidash_application::Error::SemanticUnavailable);
-		}
-		Ok(())
-	}
-	async fn observe_many(&self, units: &[Unit]) -> aidash_application::Result<()> {
-		let guard = self.serving_lock()?;
-		let held = std::time::Instant::now();
-		let result: Result<()> = async {
-			let ledger = self.load_locked()?;
-			self.require_publication(ledger.epoch)
-				.map_err(|_| Error::MemoryClosed)?;
-			if ledger.restoring {
-				return Err(Error::MemoryClosed);
-			}
-			self.publish_locked(&ledger, units).await
-		}
-		.await;
-		drop(guard);
-		tracing::debug!(
-			target: "aidash::memory_recovery",
-			ledger_hold_us = held.elapsed().as_micros() as u64,
-			units = units.len(),
-			published = result.is_ok(),
-			"memory publication finished"
-		);
-		result.map_err(Into::into)
 	}
 }
 fn storage_error(_: std::io::Error) -> Error {
@@ -344,7 +303,9 @@ pub(crate) fn atomic_write<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 			"memory recovery file exceeds its declared size cap".into(),
 		));
 	}
-	let parent = path.parent().ok_or(Error::Forbidden)?;
+	let parent = path
+		.parent()
+		.ok_or_else(|| Error::Internal("memory recovery path has no parent".into()))?;
 	let temporary = parent.join(format!(".memory-{}.pending", uuid::Uuid::new_v4()));
 	struct Pending(PathBuf);
 	impl Drop for Pending {
@@ -379,3 +340,6 @@ pub(crate) fn atomic_write<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 	);
 	Ok(())
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,4 +1,4 @@
-use reinhardt::query::{Alias, Expr, LockType, PostgresQueryBuilder, Query};
+use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 #[path = "access.rs"]
 pub mod access;
@@ -57,9 +57,20 @@ impl Authorization {
 		bundle: PolicyBundle,
 		actor: &str,
 	) -> Result<Snapshot> {
-		Ok(crate::bootstrap::authorization(self.pool.clone())
-			.replace(tenant, expected_revision, bundle, actor)
-			.await?)
+		let pool = self.pool.clone();
+		let tenant = tenant.to_owned();
+		let actor = actor.to_owned();
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				crate::bootstrap::authorization(pool)
+					.replace(outside, &tenant, expected_revision, bundle, &actor)
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?;
+		output.apply_refusal_note();
+		Ok(output.value?)
 	}
 
 	pub(crate) async fn load(
@@ -69,46 +80,71 @@ impl Authorization {
 		Self::load_with_mode(tx, tenant, false).await
 	}
 
+	/// Holds the policy of `tenant` for a transaction that may check a
+	/// recipient's authority after it wrote a Card. The policy ranks before the
+	/// Card (ADR 0256), so the check itself would come too late to wait for it.
+	pub(crate) async fn hold(
+		tx: &mut crate::database::native::Transaction,
+		tenant: &str,
+	) -> Result<()> {
+		// orm-query-exception: `lock_order` adds the row lock to this query
+		crate::database::lock_order::queries::gateway_select_optional(
+			tx,
+			Query::select()
+				.column(Alias::new("tenant"))
+				.from(Alias::new("authorization_bundles"))
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+				.to_owned(),
+			crate::database::lock_order::GatewayLock::Policy(tenant.to_owned()).late(),
+		)
+		.await?;
+		Ok(())
+	}
+
 	pub(crate) async fn load_with_mode(
 		tx: &mut crate::database::native::Transaction,
 		tenant: &str,
 		exclusive: bool,
 	) -> Result<Snapshot> {
 		identifier(tenant)?;
-		let mut select = Query::select();
-		select
+		let select = Query::select()
 			.columns(["revision", "document"].map(Alias::new))
 			.from(Alias::new("authorization_bundles"))
-			.and_where(Expr::col("tenant").eq(Expr::cust("$1")));
-		if exclusive {
-			select.lock(LockType::Update);
-		} else {
-			select = crate::database::gateway_locks::select(
-				tx,
-				select,
-				LockType::Share,
-				"public.aidash_lock_policy()",
-				vec![],
-			)
-			.await?;
-		}
-		let query = select.to_string(PostgresQueryBuilder);
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.to_owned();
 		let waiting = if exclusive {
 			Some(crate::database::authority_change::raise(&mut **tx, tenant).await?)
 		} else {
 			None
 		};
-		let row = crate::database::native::query_as::<(i64, Value)>(&query)
-			.columns(&["revision", "document"])
-			.bind(tenant)
-			.fetch_optional(&mut **tx)
-			.await;
+		let row = if exclusive {
+			crate::database::lock_order::query_optional(
+				&mut **tx,
+				crate::database::lock_order::LockResource::AuthorizationBundles,
+				vec![crate::database::lock_order::LockKey::Text(
+					tenant.to_owned(),
+				)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				select,
+				None,
+			)
+			.await
+		} else {
+			crate::database::lock_order::queries::gateway_select_optional(
+				tx,
+				select,
+				crate::database::lock_order::GatewayLock::Policy(tenant.to_owned()),
+			)
+			.await
+		};
 		let row = match waiting {
 			Some(waiting) => waiting.settle(&mut **tx, row).await?,
 			None => row?,
 		};
-		let (revision, document) =
-			row.ok_or_else(|| Error::NotFound("authorization policy".into()))?;
+		let row = row.ok_or_else(|| Error::NotFound("authorization policy".into()))?;
+		let (revision, document): (i64, Value) =
+			(row.try_get("revision")?, row.try_get("document")?);
 		// Checked once the policy is held, as `AuthorizationBundle::lock_snapshot` does.
 		let deleted: Option<i32> = crate::database::native::query_scalar(
 			&Query::select()
@@ -183,15 +219,37 @@ impl Authorization {
 	}
 
 	pub async fn evaluate(&self, tenant: &str, input: &Evaluation) -> Result<Decision> {
-		Ok(crate::bootstrap::authorization(self.pool.clone())
-			.evaluate(tenant, input)
-			.await?)
+		let pool = self.pool.clone();
+		let tenant = tenant.to_owned();
+		let input = input.clone();
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				crate::bootstrap::authorization(pool)
+					.evaluate(outside, &tenant, &input)
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?;
+		output.apply_refusal_note();
+		Ok(output.value?)
 	}
 
 	pub async fn simulate(&self, tenant: &str, input: &Evaluation) -> Result<Decision> {
-		Ok(crate::bootstrap::authorization(self.pool.clone())
-			.simulate(tenant, input)
-			.await?)
+		let pool = self.pool.clone();
+		let tenant = tenant.to_owned();
+		let input = input.clone();
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				crate::bootstrap::authorization(pool)
+					.simulate(outside, &tenant, &input)
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?;
+		output.apply_refusal_note();
+		Ok(output.value?)
 	}
 
 	pub async fn revisions(&self, tenant: &str, after: i64, limit: i64) -> Result<Vec<Value>> {

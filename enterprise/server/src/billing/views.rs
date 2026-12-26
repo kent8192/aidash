@@ -220,12 +220,18 @@ pub async fn administrator_consent(
 ) -> ViewResult<Response> {
 	aidash_server::http::json(
 		async {
-			let administrator = authorize_mapping(
-				&runtime,
-				&request.headers,
-				&request.method,
-				&tenant,
-				BILLING_ATTACH,
+			let administrator = aidash_server::database::run_owner(
+				aidash_server::database::run_root(async |outside| {
+					authorize_mapping(
+						outside,
+						&runtime,
+						&request.headers,
+						&request.method,
+						&tenant,
+						BILLING_ATTACH,
+					)
+					.await
+				}),
 			)
 			.await?;
 			let state = super::billing(&runtime)?

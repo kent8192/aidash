@@ -8,7 +8,8 @@ use aidash_application::{
 	provider_access::{Access, Context, MaintenancePurpose, Operation, TokenIssuer},
 };
 use aidash_capability::{
-	Claims, DataProtectionRequirement, Maintenance, TOKEN_TTL_SECS, TokenSigner, TokenSubject,
+	Claims, DataProtectionRequirement, Maintenance, OutputLimit, TOKEN_TTL_SECS, TokenSigner,
+	TokenSubject,
 };
 use aidash_domain::data_protection::Requirement;
 use aidash_domain::provider_credentials::ProviderCredential;
@@ -90,11 +91,17 @@ impl CapabilityIssuer {
 }
 #[async_trait::async_trait]
 impl TokenIssuer for CapabilityIssuer {
-	async fn mint(&self, context: &Context, credential: &ProviderCredential) -> Result<Access> {
+	async fn mint(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		context: &Context,
+		credential: &ProviderCredential,
+	) -> Result<Access> {
 		let request = context.inference.as_ref().ok_or_else(|| {
 			Error::Invalid("Capability Token has no approved inference scope".into())
 		})?;
 		let decision_discovery = request.operations == [Operation::DecisionDiscovery];
+		let generative = request.operations.contains(&Operation::Chat);
 		aidash_domain::provider_credentials::validate_model_id(&request.model)?;
 		if request.operations.is_empty()
 			|| request.operations.len() > 3
@@ -106,16 +113,16 @@ impl TokenIssuer for CapabilityIssuer {
 			// A Decision Attempt is alone in its token and has no completion bound.
 			|| (request.operations.contains(&Operation::Decision)
 				&& (request.operations.len() != 1
-					|| request.max_output_tokens != 0
+					|| request.max_output_tokens.is_some()
 					|| request.cache_breakpoints))
 			|| (request.operations.contains(&Operation::DecisionDiscovery)
 				&& (!decision_discovery
-					|| request.max_output_tokens != 0
+					|| request.max_output_tokens.is_some()
 					|| request.cache_breakpoints
 					|| !request.provider_tools.is_empty()
 					|| request.call.is_none_or(|call| call.is_nil())))
 			|| (!context.is_decision()
-				&& (request.max_output_tokens == 0 || !request.hosts.is_empty()))
+				&& (request.max_output_tokens == Some(0) || (request.max_output_tokens.is_none() && !generative) || !request.hosts.is_empty()))
 			|| context.tenant != credential.tenant
 			|| credential.id.is_nil()
 		{
@@ -179,6 +186,20 @@ impl TokenIssuer for CapabilityIssuer {
 			.duration_since(UNIX_EPOCH)
 			.map_err(|_| Error::Invalid("Capability Token clock unavailable".into()))?
 			.as_secs();
+		// Keep the existing numeric values on non-generative operations.
+		// Decision discovery signs a marker for a GET with an empty body.
+		let (output_limit, max_output_tokens) = if generative {
+			let limit = request
+				.max_output_tokens
+				.map_or(OutputLimit::ModelDefault, |n| OutputLimit::Capped(n.into()));
+			(Some(limit), None)
+		} else if decision_discovery {
+			(None, Some(1))
+		} else if context.is_decision() {
+			(None, Some(0))
+		} else {
+			(None, request.max_output_tokens.map(u64::from))
+		};
 		let claims = Claims {
 			provider_tools: request
 				.provider_tools
@@ -213,11 +234,8 @@ impl TokenIssuer for CapabilityIssuer {
 				})
 				.collect(),
 			model: request.model.clone(),
-			max_output_tokens: if decision_discovery {
-				1
-			} else {
-				u64::from(request.max_output_tokens)
-			},
+			output_limit,
+			max_output_tokens,
 			cache_breakpoints: request.cache_breakpoints,
 			hosts: if decision_discovery {
 				vec![]

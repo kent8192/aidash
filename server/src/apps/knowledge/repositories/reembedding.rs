@@ -22,8 +22,7 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::semantic::indexing::{EntryState, IndexingSpec, SwitchReadiness};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -44,19 +43,23 @@ pub(crate) async fn sweep(store: &Store) -> Result<()> {
 		.columns(&["tenant", "revision"])
 		.fetch_all(store.pool.in_scope(&scope))
 		.await?;
-	// Claim inside each slot. A slow provider must not reserve the other
-	// Tenants' deadlines or block all local activations behind its reply.
-	use futures_util::StreamExt as _;
-	futures_util::stream::iter(tenants)
-		.for_each_concurrent(2, |(tenant, revision)| async move {
-			if let Err(error) = rebuild(store, &tenant, revision).await {
-				tracing::warn!(%tenant, revision, %error, "tenant re-embedding is pending");
-			}
-		})
-		.await;
+	// Claim inside each slot on its own isolated task so concurrent Tenants
+	// never share an OutsideTx root or hold up local activations behind a slow reply.
+	let _ = crate::database::provider_io::map_isolated_roots(tenants, 2, |(tenant, revision)| {
+		let store = store.clone();
+		move |outside| {
+			Box::pin(async move {
+				if let Err(error) = rebuild_with_outside(&store, outside, &tenant, revision).await {
+					tracing::warn!(%tenant, revision, %error, "tenant re-embedding is pending");
+				}
+			})
+		}
+	})
+	.await;
 	Ok(())
 }
 
+#[cfg(test)]
 fn rebuild<'a>(
 	store: &'a Store,
 	tenant: &'a str,
@@ -68,6 +71,18 @@ fn rebuild<'a>(
 		}
 		Ok(())
 	})
+}
+
+async fn rebuild_with_outside(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+	tenant: &str,
+	revision: i64,
+) -> Result<()> {
+	if let Some(build) = prepare_with_outside(store, outside, tenant, revision).await? {
+		build.activate(store).await?;
+	}
+	Ok(())
 }
 
 struct PreparedSwitch {
@@ -87,7 +102,20 @@ impl PreparedSwitch {
 	}
 }
 
+#[cfg(test)]
 async fn prepare(store: &Store, tenant: &str, revision: i64) -> Result<Option<PreparedSwitch>> {
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| prepare_with_outside(store, outside, tenant, revision).await,
+	))
+	.await
+}
+
+async fn prepare_with_outside(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+	tenant: &str,
+	revision: i64,
+) -> Result<Option<PreparedSwitch>> {
 	let scope = TenancyScope::tenant(tenant)?;
 	// This commit must survive every later error, including an unavailable
 	// registry, a blocked build and cancellation while awaiting a provider.
@@ -123,10 +151,7 @@ async fn prepare(store: &Store, tenant: &str, revision: i64) -> Result<Option<Pr
 		mutations::validate_index(store, &spec)?;
 		let entries = store
 			.pool
-			.atomic(&scope, async |tx| {
-				mutations::check_memory_pins(tx, index.thread_id, &spec).await?;
-				sources(tx, &index, false).await
-			})
+			.atomic(&scope, async |tx| sources(tx, &index, false).await)
 			.await?;
 		let mut points = Vec::with_capacity(entries.len());
 		for source in entries {
@@ -140,7 +165,7 @@ async fn prepare(store: &Store, tenant: &str, revision: i64) -> Result<Option<Pr
 				renewed = Instant::now();
 			}
 			let digest = if needs_vector(&spec, &source)? {
-				Some(Box::pin(reembed(store, &claim, &source, &spec)).await?)
+				Some(Box::pin(reembed(store, outside, &claim, &source, &spec)).await?)
 			} else {
 				None
 			};
@@ -227,13 +252,21 @@ async fn sources(
 		.and_where(Expr::col("deleted").eq(false))
 		.order_by(Alias::new("id"), Order::Asc);
 	if lock {
-		query
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::Nowait);
-	}
-	native::query_as(&query.to_string(PostgresQueryBuilder))
-		.fetch_all(tx)
+		crate::database::lock_order::queries::query_all_as(
+			tx,
+			crate::database::lock_order::LockResource::SemanticEntries,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			query,
+			Some("id"),
+		)
 		.await
+	} else {
+		native::query_as(&query.to_string(PostgresQueryBuilder))
+			.fetch_all(tx)
+			.await
+	}
 }
 
 /// Use the authority transaction itself for publication. Never keep a second
@@ -311,18 +344,23 @@ async fn activate(
 
 async fn lock_generation(tx: &mut dyn TransactionExecutor, plan: &Generation) -> Result<()> {
 	let thread = plan.index.thread_id;
-	let sql = Query::select()
+	let mut query = Query::select();
+	query
 		.column(Alias::new("thread_id"))
 		.from(Alias::new("semantic_indexes"))
 		.and_where(Expr::col("tenant").eq(plan.index.tenant.as_str()))
 		.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 		.and_where(Expr::col("revision").eq(plan.index.revision))
-		.and_where(Expr::col("collection").eq(plan.index.collection.as_str()))
-		.lock(LockType::Update)
-		.lock_behavior(LockBehavior::Nowait)
-		.to_string(PostgresQueryBuilder);
-	native::query(&sql).fetch_one(&mut *tx).await?;
-	mutations::check_memory_pins(tx, thread, &plan.spec).await?;
+		.and_where(Expr::col("collection").eq(plan.index.collection.as_str()));
+	crate::database::lock_order::query_one(
+		tx,
+		crate::database::lock_order::LockResource::SemanticIndexes,
+		vec![crate::database::lock_order::LockKey::Uuid(thread)],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		query,
+	)
+	.await?;
 	let entries = sources(tx, &plan.index, true).await?;
 	if entries.len() != plan.points.len() {
 		return Err(Error::Conflict("Thread source set changed".into()));

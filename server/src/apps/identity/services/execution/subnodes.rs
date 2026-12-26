@@ -25,13 +25,13 @@ use reinhardt::{
 use uuid::Uuid;
 
 pub(crate) async fn list(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	creator: Uuid,
 ) -> Result<Vec<SubnodeView>> {
-	let mut access = Access::begin(&f.store, identity).await?;
-	let result = async {
-		details::visible_within(f, &mut access, creator).await?;
+	Access::scoped(outside, &f.store, identity, async |access| {
+		details::visible_within(f, access, creator).await?;
 		let tenant = access.identity.tenant.clone();
 		let records = SubnodeRecord::objects()
 			.filter(SubnodeRecord::field_tenant().eq(tenant))
@@ -119,18 +119,17 @@ pub(crate) async fn list(
 			});
 		}
 		Ok(result)
-	}
-	.await;
-	access.finish(result).await
+	})
+	.await
 }
 
 pub(crate) async fn dissolve(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	id: Uuid,
 ) -> Result<Dissolved> {
-	let mut access = Access::begin(&f.store, identity).await?;
-	let result = async {
+	let result = Access::scoped(outside, &f.store, identity, async |access| {
 		let tenant = access.identity.tenant.clone();
 		let record = SubnodeRecord::objects()
 			.filter(SubnodeRecord::field_tenant().eq(tenant))
@@ -139,31 +138,39 @@ pub(crate) async fn dissolve(
 			.await
 			.map_err(reinhardt::core::exception::Error::from)?
 			.pop()
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		let creator = super::management::authorized(
-			&mut access,
+			access,
 			record.creator_run_id,
 			f.config.deployment.as_str(),
 		)
 		.await?;
 		let mut scope = Management {
-			access: &mut access,
+			access,
 			federation: f,
 			creator_authority: Allowance::default(),
 			candidate_authority: None,
 			message_limit: 0,
 		};
-		let locked = scope.lock(SubnodeId(id)).await?.ok_or(Error::Forbidden)?;
+		let locked = scope
+			.lock(SubnodeId(id))
+			.await?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		if locked.creator_run_id != creator.id {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		if locked.state == State::Active {
 			scope.dissolve(&locked, EndReason::Dissolved).await?;
 		}
 		Ok(Dissolved { dissolved: true })
-	}
-	.await;
-	let result = access.finish(result).await?;
+	})
+	.await?;
 	f.notify.notify_waiters();
 	Ok(result)
 }

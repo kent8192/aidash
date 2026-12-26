@@ -569,7 +569,13 @@ pub(crate) async fn operation(broker: Arc<TenantSecretBroker>, request: Request)
 	} else {
 		None
 	};
-	match connections.perform(&broker, &c, body, &mut audit).await {
+	let performed = crate::broker_root(async |outside| {
+		outside
+			.exclusive(async || connections.perform(&broker, &c, body, &mut audit).await)
+			.await
+	})
+	.await;
+	match performed {
 		Ok(Some(receipt)) => {
 			audit.entry.version = receipt.version.clone();
 			let body = serde_json::to_vec(&receipt).expect("receipt JSON");

@@ -1,5 +1,6 @@
 //! Admission, disclosure and initialization share one transaction across HTTP and workers.
 use crate::{Error, Result, ports::capabilities::sessions::SessionScope};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	RunMetadata, Task,
 	capabilities::sessions::{
@@ -86,13 +87,21 @@ pub async fn authorize_sources(
 			Some(REMOTE_HOME) => {}
 			Some("reference") => references.push(serde_json::from_value(source["id"].clone())?),
 			Some("received_scope") => {
-				let owner = source["owner"].as_str().ok_or(Error::Forbidden)?;
-				let agent = source["agent"].as_str().ok_or(Error::Forbidden)?;
+				let owner = source["owner"].as_str().ok_or_else(|| {
+					Error::Internal("stored received scope source holds no owner".into())
+				})?;
+				let agent = source["agent"].as_str().ok_or_else(|| {
+					Error::Internal("stored received scope source holds no agent".into())
+				})?;
 				if !received_scope_matches(scope.subjects(), owner, agent) {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 				}
 			}
-			_ => return Err(Error::Forbidden),
+			_ => {
+				return Err(Error::Internal(
+					"stored session source has an unknown kind".into(),
+				));
+			}
 		}
 	}
 	// One query: an Area can hold a whole Reference set, and this runs on every file tool call.
@@ -111,7 +120,7 @@ pub async fn for_run(scope: &mut dyn SessionScope, run: &RunMetadata) -> Result<
 		|| area.thread_id != run.thread_id
 		|| area.home_node != run.home_node
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	Ok(area)
 }
@@ -162,6 +171,36 @@ pub async fn admit(
 	area.require_kind(false)?;
 	authorize(scope, &area, "file.read").await?;
 	scope.pin(run_id, &mut area, config).await?;
+	scope.bind(run_id, &area, true).await
+}
+/// Prepare a Working Area thread for a direct External Agent seat without an
+/// internal `AgentConfig` or Aidash model (ADR 0252).
+pub async fn prepare_external_admission(
+	scope: &mut dyn SessionScope,
+	task: &Task,
+) -> Result<Option<Uuid>> {
+	if !scope.admission()? {
+		return Ok(None);
+	}
+	scope.lock_thread(task.thread_id).await?;
+	Ok(Some(task.thread_id))
+}
+/// Bind a Working Area for a direct External Agent seat without pinning Aidash
+/// Reference files or Skills (ADR 0252).
+pub async fn admit_external(
+	scope: &mut dyn SessionScope,
+	task: &Task,
+	run_id: Uuid,
+	thread: Option<Uuid>,
+	agent_id: &str,
+) -> Result<()> {
+	let Some(thread) = thread else {
+		return Ok(());
+	};
+	debug_assert_eq!(thread, task.thread_id);
+	let area = scope.ensure_area(task, agent_id).await?;
+	area.require_kind(false)?;
+	authorize(scope, &area, "file.read").await?;
 	scope.bind(run_id, &area, true).await
 }
 pub async fn initialize(

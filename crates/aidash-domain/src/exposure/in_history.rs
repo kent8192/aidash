@@ -4,6 +4,7 @@
 //! right after the step that made it. The head changes only at a head rewrite:
 //! compaction or a Head Rebase.
 use super::*;
+use crate::agent_result::{CapabilityNotice, Notify};
 use crate::provider::ToolCall;
 
 /// The fixed dispatcher of an in-history route that cannot add a tool
@@ -126,17 +127,15 @@ impl ExposureEntry {
 		for skill in &self.skills {
 			text.push_str(&skill.text);
 		}
-		if !self.withdrawn.is_empty() {
-			text.push_str(&format!(
-				"\nNo longer available; calls are refused until loaded again: {}\n",
-				self.withdrawn.join(", ")
-			));
-		}
-		if !self.available_again.is_empty() {
-			text.push_str(&format!(
-				"\nAvailable again with the definitions shown earlier: {}\n",
-				self.available_again.join(", ")
-			));
+		let withdrawn = (!self.withdrawn.is_empty()).then_some(CapabilityNotice::Withdrawn {
+			names: &self.withdrawn,
+		});
+		let again =
+			(!self.available_again.is_empty()).then_some(CapabilityNotice::AvailableAgain {
+				names: &self.available_again,
+			});
+		for notice in [withdrawn, again].into_iter().flatten() {
+			text.push_str(&format!("\n{}\n", notice.notice().render()));
 		}
 		text
 	}

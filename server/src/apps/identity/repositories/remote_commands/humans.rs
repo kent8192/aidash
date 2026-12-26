@@ -3,7 +3,7 @@ use crate::{Error, Result};
 use aidash_domain::HumanRequest;
 use reinhardt::{
 	db::{backends::TransactionExecutor, orm::execution::convert_values},
-	query::{Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder},
+	query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder},
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -22,7 +22,9 @@ impl Journal {
 				.iter()
 				.any(|record| record.request.run_id != admission)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		Ok(())
 	}
@@ -34,16 +36,27 @@ async fn records(tx: &mut dyn TransactionExecutor, grant: Uuid, lock: bool) -> R
 		.columns([Alias::new("human_requests"), Alias::new("admission_id")])
 		.from(Alias::new("authorization_remote_execution"))
 		.and_where(Expr::col("grant_id").eq(Expr::value(grant)));
-	if lock {
-		query.lock(LockType::Update);
-	}
-	let (sql, values) = query.build(PostgresQueryBuilder);
-	let row = tx
-		.fetch_optional(&sql, convert_values(values))
+	let row = if lock {
+		crate::database::lock_order::late::query_optional(
+			tx,
+			crate::database::lock_order::LockResource::AuthorizationRemoteExecution,
+			vec![crate::database::lock_order::LockKey::Uuid(grant)],
+			crate::database::lock_order::LockMode::Update,
+			query,
+		)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.map(crate::database::native::Row::into_inner)
+	} else {
+		let (sql, values) = query.build(PostgresQueryBuilder);
+		tx.fetch_optional(&sql, convert_values(values)).await?
+	}
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	let row = reinhardt::db::orm::QueryRow::from_backend_row(row);
-	let admission = row.get("admission_id").ok_or(Error::Forbidden)?;
+	let admission = row.get("admission_id").ok_or_else(|| {
+		Error::Internal("the stored human request journal has no admission".into())
+	})?;
 	let entries = row.data["human_requests"]
 		.as_array()
 		.ok_or_else(|| Error::Invalid("invalid Home human-request journal".into()))?;
@@ -98,7 +111,9 @@ pub(crate) async fn create_in(
 	crate::apps::execution::services::human_interaction::validate_request(kind, prompt, admission)?;
 	let mut journal = records(tx, grant, true).await?;
 	if journal.admission != admission {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	if journal.ended {
 		return Err(Error::Conflict("run has ended".into()));
@@ -108,7 +123,9 @@ pub(crate) async fn create_in(
 		.iter()
 		.any(|record| record.request.run_id != admission)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	if let Some(previous) = requests.iter().find(|r| r.key == key) {
 		let previous = &previous.request;
@@ -157,13 +174,17 @@ pub(crate) async fn answer_in(
 	crate::apps::execution::services::human_interaction::validate_response(&response)?;
 	let mut journal = records(tx, grant, true).await?;
 	if journal.admission != admission {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let record = journal
 		.requests
 		.iter_mut()
 		.find(|r| r.request.id == id && r.request.run_id == admission)
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 	let request = &mut record.request;
 	if request.answered_by.as_deref() == Some("system")
 		&& request

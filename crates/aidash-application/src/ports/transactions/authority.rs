@@ -1,10 +1,11 @@
-//! Control scopes retain the same policy, credential and visibility locks until finish.
+//! Control scopes retain the same policy, credential and visibility locks until the closure ends.
 use crate::{Result, ports::transactions::TransactionAuthorityScope};
 use aidash_domain::transactions::{
 	CoordinatorTransition, Manifest,
 	authority::{Binding, Origin, Preflight, Status},
 };
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use uuid::Uuid;
 
 #[async_trait]
@@ -18,10 +19,11 @@ pub trait ControlScope: Send {
 	async fn trusted(&mut self, node: &str) -> Result<()>;
 	async fn insert_attempt(&mut self, id: Uuid, node: &str) -> Result<()>;
 	async fn pending_attempt(&mut self, id: Uuid, node: &str) -> Result<bool>;
-	/// Transfer the existing transaction without releasing its authority locks.
-	fn into_submission(self: Box<Self>) -> Result<Box<dyn SubmissionScope>>;
-	/// Success commits; failure rolls back. Denials retain the adapter's audit behavior.
-	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()>;
+	/// Lock the transaction's row before the checks of a transition, which lock
+	/// later rows.
+	async fn hold(&mut self, id: Uuid) -> Result<()>;
+	/// Continue submission writes on this exact transaction without releasing its authority locks.
+	fn submission(&mut self) -> Result<&mut dyn SubmissionScope>;
 }
 
 #[async_trait]
@@ -37,7 +39,6 @@ pub trait SubmissionScope: Send {
 		detail: &str,
 	) -> Result<()>;
 	async fn status(&mut self, id: Uuid) -> Result<Status>;
-	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()>;
 }
 
 /// Whether the source is accepting new user work or serving an existing protocol step.
@@ -61,12 +62,19 @@ pub trait AuthorityRepository: Send + Sync {
 	fn seed(&self, manifest: &Manifest) -> Result<String>;
 	async fn origin(&self, id: Uuid) -> Result<Option<Origin>>;
 	async fn binding(&self, id: Uuid) -> Result<Option<Binding>>;
-	async fn source(
+	/// Run `work` inside a closure-scoped source authority transaction.
+	async fn with_source(
 		&self,
 		origin: &Origin,
 		purpose: SourcePurpose,
-	) -> Result<Box<dyn ControlScope>>;
-	async fn mapped(&self, input: &Preflight) -> Result<Box<dyn ControlScope>>;
+		work: Box<dyn for<'s> FnOnce(&'s mut dyn ControlScope) -> BoxFuture<'s, Result<()>> + Send>,
+	) -> Result<()>;
+	/// Run `work` inside a closure-scoped mapped authority transaction.
+	async fn with_mapped(
+		&self,
+		input: &Preflight,
+		work: Box<dyn for<'s> FnOnce(&'s mut dyn ControlScope) -> BoxFuture<'s, Result<()>> + Send>,
+	) -> Result<()>;
 	async fn remote_preflight(&self, node: &str, input: &Preflight) -> Result<()>;
 	async fn remote_access(&self, node: &str, input: &Preflight) -> Result<()>;
 	async fn remote_ticket(&self, node: &str, id: Uuid) -> Result<Preflight>;

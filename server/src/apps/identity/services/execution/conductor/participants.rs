@@ -1,5 +1,6 @@
 //! Resolve names under the authority of the person or policy the document names.
 use super::{Access, Error, Federation, Participant, Result, Rule, Violation};
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::{nodes::NodeAddress, policy::SubjectKind};
 use uuid::Uuid;
 
@@ -47,6 +48,16 @@ async fn reader(access: &mut Access, thread: Uuid, person: &str) -> Result<bool>
 	{
 		return Ok(false);
 	}
+	reads_thread(access, thread, subject).await
+}
+
+/// Whether this subject can open the Thread itself, whatever the calling Run or
+/// Agent may do.
+pub(crate) async fn reads_thread(
+	access: &mut Access,
+	thread: Uuid,
+	subject: String,
+) -> Result<bool> {
 	match crate::authorization::identity::require_live_subject(
 		&mut **access.tx,
 		&access.snapshot,
@@ -55,7 +66,7 @@ async fn reader(access: &mut Access, thread: Uuid, person: &str) -> Result<bool>
 	.await
 	{
 		Ok(()) => {}
-		Err(Error::Forbidden | Error::NotFound(_) | Error::AuthorityRefused(_)) => {
+		Err(Error::ForbiddenBecause(_) | Error::NotFound(_) | Error::AuthorityRefused(_)) => {
 			return Ok(false);
 		}
 		Err(error) => return Err(error),
@@ -186,9 +197,10 @@ pub(super) async fn check(
 						}
 						Ok(_) => (),
 						Err(
-							Error::Forbidden
+							Error::ForbiddenBecause(_)
 							| Error::TaskModel(_)
 							| Error::Refused(_)
+							| Error::ToolRefused(_)
 							| Error::AuthorityRefused(_)
 							| Error::RemoteExecutionRefused(_)
 							| Error::NodeUnreachable { .. }
@@ -200,8 +212,9 @@ pub(super) async fn check(
 							"Choose an Agent visible and usable on this Node.",
 						),
 						Err(
-							Error::Forbidden
+							Error::ForbiddenBecause(_)
 							| Error::Refused(_)
+							| Error::ToolRefused(_)
 							| Error::AuthorityRefused(_)
 							| Error::RemoteExecutionRefused(_)
 							| Error::NodeUnreachable { .. }
@@ -237,10 +250,12 @@ impl super::WorkerAuthority {
 				kind,
 				"QUESTION" | "INFORMATION_REQUEST" | "APPROVAL_REQUIRED" | "CONFIRMATION"
 			) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::LocalRunOnly,
+			));
 		}
 		let lease = self.access.read().await;
-		let mut access = Access::under_lease(&lease).await?;
+		let mut access = Access::under_lease(lease.active_ref()?).await?;
 		let result = ask(&mut access, run, participant, kind, prompt, key).await;
 		access.finish(result).await
 	}
@@ -260,12 +275,14 @@ async fn ask(
 		services::human_interaction,
 	};
 	use reinhardt::query::{
-		Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	};
 
 	let bound = remote_tools::bounding_run(access.tx.as_mut(), run.id).await?;
 	if remote_tools::is_admitted(access.tx.as_mut(), bound).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::LocalRunOnly,
+		));
 	}
 	let root: Uuid = crate::database::native::query_scalar(
 		&Query::select()
@@ -277,24 +294,34 @@ async fn ask(
 	)
 	.scalar_optional(&mut **access.tx)
 	.await?
-	.ok_or(Error::Forbidden)?;
-	let saved = super::saved(access, root).await?.ok_or_else(|| {
-		Error::Invalid(
-			"No Topology has been applied. Omit participant to ask the requester directly.".into(),
-		)
-	})?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
+	let saved = super::saved(access, root)
+		.await?
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::NoTopologyToAskFrom.refused()))?;
 	if bound != run.id {
-		let active: Option<Uuid> = crate::database::native::query_scalar(
-			&Query::select()
-				.column(Alias::new("id"))
-				.from(Alias::new("subnodes"))
-				.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
-				.and_where(Expr::col("state").eq("active"))
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut **access.tx)
-		.await?;
+		let active: Option<Uuid> =
+			match subnodes::of_thread(access.tx.as_mut(), run.thread_id).await? {
+				Some(subnode) => {
+					crate::database::lock_order::scalar_optional(
+						&mut **access.tx,
+						crate::database::lock_order::LockResource::Subnodes,
+						vec![crate::database::lock_order::LockKey::Uuid(subnode)],
+						crate::database::lock_order::LockMode::Share,
+						None,
+						// orm-query-exception: `lock_order` adds the row lock to this query
+						Query::select()
+							.column(Alias::new("id"))
+							.from(Alias::new("subnodes"))
+							.and_where(Expr::col("id").eq(Expr::value(subnode)))
+							.and_where(Expr::col("state").eq("active"))
+							.to_owned(),
+					)
+					.await?
+				}
+				None => None,
+			};
 		let caller = format!("{}@{}", run.agent_id, run.agent_version);
 		let doc = super::work_queues::pinned_document_for_task(&saved, run.task_id);
 		let queue_participant =
@@ -326,7 +353,9 @@ async fn ask(
 				})
 		});
 		if active.is_none() || active != saved.subnode.map(|s| s.0) || !permitted {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		}
 	}
 	let Some(Participant::Person { person, .. }) = saved
@@ -335,10 +364,14 @@ async fn ask(
 		.iter()
 		.find(|p| p.id() == participant)
 	else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	};
 	if !reader(access, root, person).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	let subject: &str = if person == "requester" {
 		&access.identity.subject

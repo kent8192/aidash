@@ -42,6 +42,32 @@ impl PublicationState {
 	serde::Deserialize,
 	schemars::JsonSchema,
 )]
+pub enum StagingState {
+	#[serde(rename = "reserved")]
+	Reserved,
+	#[serde(rename = "uploaded")]
+	Uploaded,
+}
+impl StagingState {
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Reserved => "reserved",
+			Self::Uploaded => "uploaded",
+		}
+	}
+}
+
+#[derive(
+	Clone,
+	Copy,
+	Debug,
+	PartialEq,
+	Eq,
+	Hash,
+	serde::Serialize,
+	serde::Deserialize,
+	schemars::JsonSchema,
+)]
 pub enum IndexState {
 	#[serde(rename = "pending")]
 	Pending,

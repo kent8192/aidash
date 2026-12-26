@@ -1,6 +1,7 @@
 //! Unit tests for services::skills.
 use super::*;
 use aidash_domain::capabilities::skills::SkillMetadata;
+use aidash_domain::tool::KnowledgeRefusal;
 
 #[rstest::rstest]
 #[case("abc")]
@@ -29,11 +30,11 @@ fn scalar_quota_and_encoded_byte_cap_are_independent() {
 	assert_eq!(text_chunk("😀界a", 0, 100, 4).unwrap(), ("😀", Some(1)));
 	assert_eq!(text_chunk("😀界a", 1, 100, 4).unwrap(), ("界a", None));
 	assert!(
-		matches!(text_chunk("😀", 0, 1, 3), Err(Error::Invalid(ref code)) if code == "READ_BUDGET")
+		matches!(text_chunk("😀", 0, 1, 3), Err(Error::ToolRefused(ref found)) if **found == *KnowledgeRefusal::SkillReadBudget.boxed())
 	);
 	assert_eq!(text_chunk("😀", 1, 1, 1).unwrap(), ("", None));
 	assert!(
-		matches!(text_chunk("😀", 2, 1, 4), Err(Error::Invalid(ref code)) if code == "INVALID_READ_RANGE")
+		matches!(text_chunk("😀", 2, 1, 4), Err(Error::ToolRefused(ref found)) if **found == *KnowledgeRefusal::SkillReadRangeInvalid.boxed())
 	);
 }
 
@@ -114,7 +115,7 @@ fn loaded_skill_missing_instructions_is_rejected() {
 	};
 	assert!(matches!(
 		pinned_context_reserve(&[pinned]),
-		Err(Error::Forbidden)
+		Err(Error::Internal(_))
 	));
 }
 #[rstest::rstest]
@@ -138,9 +139,9 @@ fn metadata() -> SkillMetadata {
 
 mod exposure {
 	use super::*;
-	use crate::ports::capabilities::files::{
-		Action, FileScopePort, Limits as FileLimits, VerifiedFile,
-	};
+	use crate::capabilities::files::stored::{Attempt, StoredAnswer, StoredQuery};
+	use crate::ports::capabilities::files::{Action, FileScopePort, Limits as FileLimits};
+	use aidash_domain::ForbiddenReason;
 	use aidash_domain::{
 		RunControl, RunPhase,
 		capabilities::records::Record,
@@ -161,6 +162,68 @@ mod exposure {
 		required: Vec<String>,
 		reads: Vec<Uuid>,
 		denied: BTreeSet<Uuid>,
+		/// Whether the owner has read what a call asks for.
+		draws: bool,
+	}
+	impl Scope {
+		fn bytes_of(&mut self, file: &FileEntry) -> Result<Vec<u8>> {
+			self.reads.push(file.file_id);
+			if self.denied.contains(&file.file_id) {
+				return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
+			}
+			Ok(self
+				.stored
+				.get(&file.file_id)
+				.unwrap_or_else(|| &self.files[&file.path])
+				.clone())
+		}
+	}
+	/// A call whose bytes the owner has read.
+	async fn invoke(
+		scope: &mut dyn SkillScope,
+		run: &RunMetadata,
+		name: &str,
+		input: Value,
+	) -> Result<Value> {
+		super::super::invoke(scope, run, name, input)
+			.await
+			.map(done)
+	}
+	fn done<T>(attempt: Attempt<T>) -> T {
+		match attempt {
+			Attempt::Done(value) => value,
+			Attempt::Read(_) => panic!("the bytes were read"),
+		}
+	}
+	async fn context(scope: &mut Scope, run: &RunMetadata) -> Result<String> {
+		super::super::context(scope, run).await.map(done)
+	}
+	async fn context_items(scope: &mut Scope, run: &RunMetadata) -> Result<Vec<ContextItem>> {
+		super::super::context_items(scope, run).await.map(done)
+	}
+	async fn direct(scope: &mut Scope, run: &RunMetadata) -> Result<Vec<DirectSkill>> {
+		super::super::direct(scope, run).await.map(done)
+	}
+	async fn direct_body(
+		scope: &mut Scope,
+		run: &RunMetadata,
+		skill_id: Uuid,
+		digest: &str,
+	) -> Result<Option<String>> {
+		super::super::direct_body(scope, run, skill_id, digest)
+			.await
+			.map(done)
+	}
+	async fn direct_file(
+		scope: &mut Scope,
+		run: &RunMetadata,
+		skill_id: Uuid,
+		digest: &str,
+		path: &str,
+	) -> Result<Option<Vec<u8>>> {
+		super::super::direct_file(scope, run, skill_id, digest, path)
+			.await
+			.map(done)
 	}
 	#[async_trait::async_trait]
 	impl FileScopePort for Scope {
@@ -213,14 +276,22 @@ mod exposure {
 			_: &mut Area,
 			_: Value,
 			_: &str,
-		) -> Result<Value> {
+		) -> Result<Attempt<Value>> {
 			panic!("unexpected execute effect")
 		}
 		async fn output(&mut self, _: &Area, _: Uuid) -> Result<Option<(String, i64, String)>> {
 			panic!("unexpected output effect")
 		}
-		async fn open(&mut self, _: &FileEntry) -> Result<Box<dyn VerifiedFile>> {
-			panic!("unexpected open effect")
+		/// The owner reads what a call asks for before the call is made again.
+		fn stored(&mut self, query: &StoredQuery) -> Result<Option<StoredAnswer>> {
+			if !self.draws {
+				return Ok(None);
+			}
+			let mut files = BTreeMap::new();
+			for file in query.files() {
+				files.insert(file.file_id, self.bytes_of(file)?);
+			}
+			Ok(Some(StoredAnswer::Files(files)))
 		}
 		async fn unusable_references(&mut self, _: &[Uuid]) -> Result<BTreeSet<Uuid>> {
 			panic!("unexpected unusable_references effect")
@@ -235,15 +306,7 @@ mod exposure {
 	#[async_trait::async_trait]
 	impl SkillScope for Scope {
 		async fn read_skill_file(&mut self, file: &FileEntry) -> Result<Vec<u8>> {
-			self.reads.push(file.file_id);
-			if self.denied.contains(&file.file_id) {
-				return Err(Error::Forbidden);
-			}
-			Ok(self
-				.stored
-				.get(&file.file_id)
-				.unwrap_or_else(|| &self.files[&file.path])
-				.clone())
+			self.bytes_of(file)
 		}
 		async fn put_skill(&mut self, _: Uuid, bytes: &[u8]) -> Result<(Uuid, String)> {
 			let id = Uuid::new_v4();
@@ -330,6 +393,7 @@ mod exposure {
 			required: vec![],
 			reads: vec![],
 			denied: BTreeSet::new(),
+			draws: true,
 		}
 	}
 	/// The values two OCR Readers sent on 2026-12-17 (#1844): the first 29 and
@@ -371,13 +435,13 @@ mod exposure {
 			let mut copied = input.clone();
 			copied[field] = json!(sent);
 			assert!(matches!(validate_bound_input(&binding, &copied),
-				Err(Error::Invalid(code)) if code == "INVALID_SKILL_DIGEST"));
+				Err(Error::ToolRefused(found)) if *found == *KnowledgeRefusal::SkillDigestInvalid.boxed()));
 		}
 		let mut stale = input.clone();
 		stale[field] = json!(digest(&json!("stale")));
 		validate_bound_input(&binding, &stale).unwrap();
 		assert!(matches!(invoke(&mut scope, &run, operation, stale).await,
-			Err(Error::Invalid(code)) if code == "SKILL_CONTENT_CHANGED"));
+			Err(Error::ToolRefused(found)) if *found == *KnowledgeRefusal::SkillContentChanged.boxed()));
 		assert!(scope.reads.is_empty());
 
 		validate_bound_input(&binding, &input).unwrap();
@@ -389,6 +453,18 @@ mod exposure {
 			result["content"],
 			std::str::from_utf8(&scope.files[path]).unwrap()
 		);
+		assert!(!result.to_string().contains(r#""digest":"#));
+		if operation == "skill_load" {
+			assert!(matches!(
+				serde_json::from_value::<SkillLoadOutcome>(result.clone()).unwrap(),
+				SkillLoadOutcome::Pinned(_)
+			));
+		} else {
+			assert!(matches!(
+				serde_json::from_value::<SkillReadOutcome>(result.clone()).unwrap(),
+				SkillReadOutcome::Text { release: None, .. }
+			));
+		}
 		assert_eq!(result.get("digest"), None);
 		assert_eq!(result["skill"].get("digest"), None);
 		if let Some(files) = result["files"].as_array() {
@@ -399,6 +475,99 @@ mod exposure {
 		invoke(&mut scope, &run, operation, exact).await.unwrap();
 		assert_eq!(scope.reads.len(), 2);
 		assert_eq!(scope.updates, 2 * updates);
+	}
+
+	#[tokio::test]
+	async fn binary_skill_read_exposes_only_public_file_metadata() {
+		let skill = metadata();
+		let mut scope = scope(false, &skill);
+		scope.files.insert("guide.md".into(), vec![0xff]);
+		let value = invoke(
+			&mut scope,
+			&run(),
+			"skill_read",
+			json!({"skill_id":skill.skill_id,"path":"guide.md"}),
+		)
+		.await
+		.unwrap();
+		assert_eq!(value["metadata"]["path"], "guide.md");
+		assert_eq!(value["encoding"], "binary");
+		assert!(!value.to_string().contains(r#""digest":"#));
+		assert!(scope.pinned.to_string().contains(r#""digest":"#));
+	}
+
+	#[tokio::test]
+	async fn digest_free_pinned_skill_read_is_referenced_in_v5() {
+		use aidash_domain::{
+			context::{Context, ContextEvent},
+			projection::{
+				ProjectionVersion,
+				native::{NativeMessage, native_context},
+				rollout::{Features, Pin},
+			},
+			provider::ToolCall,
+		};
+		let mut ctx = Context {
+			native_revision: ProjectionVersion::NativeV5,
+			cache_pin: Some(Pin {
+				features: Features {
+					tool_results: true,
+					rendering: true,
+					..Default::default()
+				},
+				task_state: false,
+				salt_version: 1,
+			}),
+			..Default::default()
+		};
+		let skill = metadata();
+		let mut scope = scope(false, &skill);
+		let run = run();
+		let args = json!({"skill_id":skill.skill_id,"path":"guide.md"});
+		let full = invoke(&mut scope, &run, "skill_read", args.clone())
+			.await
+			.unwrap();
+		let repeat = invoke(&mut scope, &run, "skill_read", args.clone())
+			.await
+			.unwrap();
+		assert!(!full.to_string().contains("digest"));
+		let mut changed = full.clone();
+		changed["content"] = json!("different".repeat(500));
+		for (id, result) in [
+			("one", full.clone()),
+			("two", repeat),
+			("three", changed.clone()),
+		] {
+			ctx.push(ContextEvent::Assistant {
+				epoch: ctx.history.len() as i64,
+				text: String::new(),
+				calls: vec![id.into()],
+				reasoning: None,
+				provider_activity: vec![],
+			});
+			ctx.push(ContextEvent::tool(
+				ToolCall {
+					id: id.into(),
+					name: "skill_read".into(),
+					arguments: args.clone(),
+				},
+				result,
+			));
+		}
+		let results: Vec<_> = native_context(&ctx, &json!({}))
+			.history
+			.into_iter()
+			.filter_map(|message| match message {
+				NativeMessage::Tool { envelope, .. } => Some(envelope.content),
+				_ => None,
+			})
+			.collect();
+		assert_eq!(results.len(), 3);
+		assert_eq!(results[0], full);
+		assert_eq!(results[1]["same_as_journal_seq"], 2);
+		assert!(results[1].get("content").is_none());
+		assert!(!results[1].to_string().contains("digest"));
+		assert_eq!(results[2], changed);
 	}
 
 	#[tokio::test]
@@ -509,7 +678,7 @@ mod exposure {
 			assert!(
 				matches!(
 					direct_file(&mut scope, &run, skill.skill_id, &skill.digest, path).await,
-					Err(Error::Invalid(code)) if code == "SKILL_FILE_UNAVAILABLE"
+					Err(Error::ToolRefused(found)) if *found == *KnowledgeRefusal::SkillFileUnavailable.boxed()
 				),
 				"{path}"
 			);
@@ -693,6 +862,14 @@ mod exposure {
 			assert_eq!(&item.text, expected);
 		}
 		assert_eq!(text, expected_context);
+		// Nothing is read under the Run's authority, and one request names every
+		// loaded body.
+		scope.draws = false;
+		let Attempt::Read(query) = super::super::context(&mut scope, &run).await.unwrap() else {
+			panic!("the bodies were not read yet")
+		};
+		assert_eq!(query.files().len(), 2);
+		scope.required.pop();
 		assert_eq!(scope.updates, 0);
 		assert_eq!(scope.required.len(), 2);
 		for required in &scope.required {
@@ -871,7 +1048,7 @@ mod exposure {
 			);
 			assert!(scope.reads.is_empty());
 			assert!(
-				matches!(direct_file(&mut scope, &run(), public.skill_id, &public.digest, "SKILL.md").await, Err(Error::Invalid(code)) if code == "SKILL_FILE_UNAVAILABLE")
+				matches!(direct_file(&mut scope, &run(), public.skill_id, &public.digest, "SKILL.md").await, Err(Error::ToolRefused(found)) if *found == *KnowledgeRefusal::SkillFileUnavailable.boxed())
 			);
 			scope.denied.insert(private_file.file_id);
 			assert!(matches!(
@@ -883,7 +1060,7 @@ mod exposure {
 					"SKILL.md"
 				)
 				.await,
-				Err(Error::Forbidden)
+				Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 			));
 			assert_eq!(
 				scope.reads,
@@ -896,7 +1073,7 @@ mod exposure {
 		assert!(
 			matches!(
 				invoke(&mut scope, &run(), "skill_read", read.clone()).await,
-				Err(Error::Forbidden)
+				Err(Error::ForbiddenBecause(_))
 			),
 			"manual read reaches the same denied private object"
 		);

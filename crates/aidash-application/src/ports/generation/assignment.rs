@@ -1,5 +1,5 @@
 //! Admission ports retain the caller's authority, policy lock and atomic reservation.
-use crate::Result;
+use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 use aidash_domain::{
 	Task,
@@ -7,14 +7,16 @@ use aidash_domain::{
 	federation::Delegation,
 	generation::{
 		policy::{Allowances, Policy},
-		requests::{Assignment, Request},
+		requests::Request,
 	},
 	policy::{PolicyBundle, Resource},
 	registry::{EntityRef, Entry, Search},
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures_util::future::BoxFuture;
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 pub struct Creation<'a> {
@@ -79,6 +81,12 @@ pub trait GenerationAssignmentScope: GenerationCreationScope {
 	async fn inherit_task_origin(&mut self, id: Uuid) -> Result<bool>;
 	async fn task_resource(&mut self, task: &Task) -> Result<Resource>;
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool>;
+	/// The policy as it is now, not held. Only [`Self::policy`] may be spent
+	/// from.
+	async fn read_policy(&mut self, id: &str) -> Result<Policy>;
+	/// The policy, held exclusively until the transaction ends. A delegation
+	/// locks rows that rank before it, so take it only once no Agent was found
+	/// to delegate to (ADR 0256).
 	async fn policy(&mut self, id: &str) -> Result<Policy>;
 	async fn existing(&mut self, task_id: Uuid) -> Result<Option<Request>>;
 	async fn existing_run(
@@ -88,20 +96,63 @@ pub trait GenerationAssignmentScope: GenerationCreationScope {
 	async fn catalog(&mut self, search: &Search) -> Result<Vec<Entry>>;
 	async fn generated(&mut self, entry: &Entry) -> Result<bool>;
 	/// Whether a generated `entry` is reused here: a live, local agent that a
-	/// chain of this scope's root person generated (#1012 decision 49). The
-	/// adapter share-locks its generation request until the transaction ends,
-	/// so the agent is not retired while this assignment commits.
-	async fn reusable(&mut self, _entry: &Entry) -> Result<bool> {
-		Ok(false)
-	}
+	/// chain of this scope's root person generated (#1012 decision 49). Nothing
+	/// is held yet, see [`Self::hold_reusable`].
+	async fn reusable(&mut self, entry: &Entry) -> Result<bool>;
+	/// [`Self::reusable`], checked again after the Task was delegated to the
+	/// agent. The adapter share-locks its generation request until the
+	/// transaction ends, so the agent is not retired while this assignment
+	/// commits.
+	async fn hold_reusable(&mut self, entry: &Entry) -> Result<bool>;
 	async fn delegate(&mut self, task_id: Uuid, agent: &EntityRef) -> Result<Delegation>;
 }
-#[async_trait]
-pub trait GenerationAssignmentSession: GenerationAssignmentScope {
-	async fn finish(self: Box<Self>, result: Result<Assignment>) -> Result<Assignment>;
-}
+/// Work that borrows one [`GenerationAssignmentScope`] and leaves the transaction with its scope.
+pub type GenerationAssignmentScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn GenerationAssignmentScope,
+			Within<'s, 'o>,
+		) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 #[async_trait]
 pub trait GenerationAssignments: Send + Sync {
-	async fn begin(&self) -> Result<Box<dyn GenerationAssignmentSession>>;
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: GenerationAssignmentScopeWork<'o>,
+	) -> BoxFuture<'o, Result<()>>;
 	fn notify(&self);
+}
+
+pub async fn in_scope<'o, T: Send + 'static>(
+	repository: &'o dyn GenerationAssignments,
+	outside: &'o mut OutsideTx,
+	work: impl for<'s> FnOnce(
+		&'s mut dyn GenerationAssignmentScope,
+		Within<'s, 'o>,
+	) -> BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = Arc::new(Mutex::new(None::<T>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_scope(
+			outside,
+			Box::new(move |scope, within| {
+				Box::pin(async move {
+					let value = work(scope, within).await?;
+					*slot_for_work.lock().expect("assignment scope slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	Ok(slot
+		.lock()
+		.expect("assignment scope slot")
+		.take()
+		.expect("with_scope returned Ok without running closure"))
 }

@@ -230,6 +230,7 @@ test("searches and selects a model without credential input", async ({
   const config = (await submitted).postDataJSON().config;
   // Omitted, so registration chooses by route.
   expect(config).not.toHaveProperty("cache_mode");
+  expect(config).not.toHaveProperty("wire_api");
   expect(config).not.toHaveProperty("projection_versions");
   expect(config).toMatchObject({
     provider: "openrouter",
@@ -264,6 +265,32 @@ test("prompt caching can be turned off for a model", async ({ page }) => {
     reasoning_effort: null,
   });
 });
+
+for (const [label, wireApi] of [
+  ["Chat Completions", "chat"],
+  ["Responses API", "responses"],
+]) {
+  test(`an explicit ${label} choice is stored`, async ({ page }) => {
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("名前").fill("OpenRouter test model");
+    await dialog.getByLabel("説明").fill("A model for agent execution");
+    const search = await pickModel(page, "FIXTURE", /Fixture Chat/);
+    await search.press("Escape");
+    const select = dialog.getByLabel("Wire API");
+    await expect(select).toHaveValue("");
+    await select.selectOption({ label });
+    const submitted = page.waitForRequest(
+      (r) =>
+        new URL(r.url()).pathname === "/api/registry" && r.method() === "POST",
+    );
+    await dialog
+      .getByRole("button", { name: "エンティティを登録", exact: true })
+      .click();
+    expect((await submitted).postDataJSON().config).toMatchObject({
+      wire_api: wireApi,
+    });
+  });
+}
 
 test("requires a catalog selection and supports keyboard selection", async ({
   page,

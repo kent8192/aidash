@@ -21,7 +21,7 @@ use aidash_domain::federation::tool_lists::{
 };
 use aidash_domain::identity::tenant_administration as rules;
 use aidash_domain::nodes::{NodeAddress, NodeName};
-use futures_util::{StreamExt as _, future, stream};
+use aidash_domain::policy::{Decision, Evaluation};
 use reinhardt::db::backends::TransactionExecutor;
 use serde_json::json;
 use std::sync::Arc;
@@ -59,23 +59,32 @@ fn not_waiting() -> Error {
 /// Decide the administrator's `node.federation_tools.manage` on the registration under the
 /// Tenant's policy lock in `tx`. Every transaction that writes an answer decides it again, as
 /// `set_tool_lists` does, so a permission revoked or a Mapping disabled since the ask was
-/// found stops the write.
-async fn require_manage(
+/// found stops the write. The caller audits the decision returned after its last lock
+/// (ADR 0256).
+async fn authorize_manage(
 	administrator: &TenantAdministrator,
 	tx: &mut dyn TransactionExecutor,
 	(tenant, node, source): (&str, &NodeName, &NodeAddress),
-) -> Result<()> {
+) -> Result<(Evaluation, Decision)> {
 	let snapshot = administrator.lock(tx, false).await?;
-	administrator
-		.require(
-			tx,
-			&snapshot,
-			rules::NODE_FEDERATION_TOOLS_MANAGE,
-			&source.to_string(),
-			attributes(node.as_str(), source),
-		)
-		.await?;
-	require_node(tx, tenant, node).await
+	let decided = administrator.authorize(
+		&snapshot,
+		rules::NODE_FEDERATION_TOOLS_MANAGE,
+		&source.to_string(),
+		attributes(node.as_str(), source),
+	)?;
+	require_node(tx, tenant, node).await?;
+	Ok(decided)
+}
+
+/// [`authorize_manage`] and its audit, for a transaction that locks nothing more.
+async fn require_manage(
+	administrator: &TenantAdministrator,
+	tx: &mut dyn TransactionExecutor,
+	registration: (&str, &NodeName, &NodeAddress),
+) -> Result<()> {
+	let decided = authorize_manage(administrator, tx, registration).await?;
+	administrator.append(tx, vec![decided]).await
 }
 
 fn parse_address(source_node: &str) -> Result<NodeAddress> {
@@ -258,11 +267,17 @@ impl NodeRegistrations {
 			.collect();
 		// Only the receiving Node knows whether a Run waits. Check one page of
 		// candidates in parallel while keeping their expiry order in the response.
-		let waiting = stream::iter(issued)
+		let tasks = issued
+			.into_iter()
 			.map(|grant| {
-				let (tenant, node, source) = (&tenant, &node, &source);
+				let registrations = self.clone();
+				let tenant = tenant.clone();
+				let node = node.clone();
+				let source = source.clone();
 				async move {
-					let activation = self.home_status(tenant, node, source, grant.id).await?;
+					let activation = registrations
+						.home_status(&tenant, &node, &source, grant.id)
+						.await?;
 					let call = activation.declinable_call?;
 					// A key that names no single tool could not be answered (`answer_as_home`).
 					let key = call.home_list_key.filter(|key| names_one_tool(key))?;
@@ -280,11 +295,12 @@ impl NodeRegistrations {
 					})
 				}
 			})
-			.buffered(HOME_GRANT_PAGE)
-			.filter_map(future::ready)
-			.collect::<Vec<_>>()
-			.await;
-		records.extend(waiting);
+			.collect();
+		let waiting =
+			crate::database::provider_io::join_isolated_tasks_ordered(tasks, HOME_GRANT_PAGE)
+				.await
+				.map_err(|_| Error::Unavailable("tool asks lookup interrupted".into()))?;
+		records.extend(waiting.into_iter().flatten());
 		Ok(ToolAsks {
 			asks: records,
 			next_cursor,
@@ -330,6 +346,7 @@ impl NodeRegistrations {
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn answer_tool_ask(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -348,7 +365,9 @@ impl NodeRegistrations {
 					.store
 					.pool
 					.atomic(&administrator.scope()?, async |tx| {
-						require_manage(administrator, tx, registration).await?;
+						// Each answer below decides this again and audits that
+						// decision, so the lookup leaves none behind.
+						authorize_manage(administrator, tx, registration).await?;
 						if asks::admitted_from(tx, &tenant, node.as_str(), &source, id).await? {
 							return Ok(Found::Receiver(id));
 						}
@@ -362,7 +381,7 @@ impl NodeRegistrations {
 					.await?;
 				match found {
 					Found::Receiver(run) => {
-						self.answer_as_receiver(administrator, registration, run, &input)
+						self.answer_as_receiver(outside, administrator, registration, run, &input)
 							.await
 					}
 					Found::Home(grant) => {
@@ -380,6 +399,7 @@ impl NodeRegistrations {
 	/// laid over the ask is lifted only by whoever holds it (ADR 0101, ADR 0118 as amended).
 	async fn answer_as_receiver(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		administrator: &Arc<TenantAdministrator>,
 		registration: (&str, &NodeName, &NodeAddress),
 		run: Uuid,
@@ -397,31 +417,39 @@ impl NodeRegistrations {
 				// decline any other: the call is answered with a Declined Call and the Run goes on.
 				let store = &f.store;
 				// Policy, gate, then the Run, the order a Home's cancel of the admission takes.
-				let mut tx = store.pool.begin(&administrator.scope()?).await?;
-				require_manage(administrator, &mut *tx, registration).await?;
-				crate::transactions::gate::read_in(&mut tx).await?;
-				if !asks::lock_ask(&mut *tx, run, &input.call, &key, AskSide::Receiver).await? {
-					return Err(not_waiting());
-				}
 				let declined = store
-					.decline_call_in(
-						&mut tx,
-						run,
-						&input.call,
-						&administrator.identity.subject,
-						false,
-					)
+					.pool
+					.scoped_with(outside, &administrator.scope()?, async |tx| {
+						let decided =
+							authorize_manage(administrator, &mut **tx, registration).await?;
+						crate::transactions::gate::read_in(tx).await?;
+						if !asks::lock_ask(&mut **tx, run, &input.call, &key, AskSide::Receiver)
+							.await?
+						{
+							return Err(not_waiting());
+						}
+						let declined = store
+							.decline_call_in(
+								tx,
+								run,
+								&input.call,
+								&administrator.identity.subject,
+								false,
+							)
+							.await?;
+						crate::apps::execution::models::event_records::append_run(
+							&mut **tx,
+							run,
+							None,
+							"execution.tool_ask_answered",
+							json!({"run_id": run, "side": "receiver", "choice": "decline", "key": key, "by": administrator.identity.subject}),
+						)
+						.await?;
+						audit(&mut **tx, &by, tenant).await?;
+						administrator.append(&mut **tx, vec![decided]).await?;
+						Ok(declined)
+					})
 					.await?;
-				crate::apps::execution::models::event_records::append_run(
-					&mut *tx,
-					run,
-					None,
-					"execution.tool_ask_answered",
-					json!({"run_id": run, "side": "receiver", "choice": "decline", "key": key, "by": administrator.identity.subject}),
-				)
-				.await?;
-				audit(&mut *tx, &by, tenant).await?;
-				tx.commit().await?;
 				store.run_control_committed(run, declined.run.control);
 			}
 			choice => {
@@ -436,7 +464,7 @@ impl NodeRegistrations {
 				f.store
 					.pool
 					.atomic(&administrator.scope()?, async |tx| {
-						require_manage(administrator, tx, registration).await?;
+						let decided = authorize_manage(administrator, tx, registration).await?;
 						match choice {
 							AskChoice::RunOnly => {
 								asks::allow_run_only_on_receiver(tx, run, pattern.clone()).await?;
@@ -481,7 +509,8 @@ impl NodeRegistrations {
 							json!({"run_id": run, "side": "receiver", "choice": input.choice, "key": key, "pattern": pattern.as_str(), "by": administrator.identity.subject}),
 						)
 						.await?;
-						audit(tx, &by, tenant).await
+						audit(tx, &by, tenant).await?;
+						administrator.append(tx, vec![decided]).await
 					})
 					.await?;
 			}
@@ -576,7 +605,7 @@ impl NodeRegistrations {
 					.pool
 					.atomic(&administrator.scope()?, async |tx| {
 						// Decided again here: the status request ran outside any transaction.
-						require_manage(administrator, tx, registration).await?;
+						let decided = authorize_manage(administrator, tx, registration).await?;
 						if asks::home_grant(tx, tenant, node.as_str(), receiver, grant.id)
 							.await?
 							.is_none()
@@ -595,7 +624,8 @@ impl NodeRegistrations {
 							)
 							.await?;
 						}
-						audit(tx, &by, tenant).await
+						audit(tx, &by, tenant).await?;
+						administrator.append(tx, vec![decided]).await
 					})
 					.await?;
 				// The unit ends with the saved list: telling the Run is a unit of its

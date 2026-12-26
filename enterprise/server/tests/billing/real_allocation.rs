@@ -473,41 +473,6 @@ impl Controller {
 			.map(|pod| only(&pod["metadata"], &["uid", "name", "resourceVersion"]))
 			.collect()
 	}
-	async fn running_uid(
-		&self,
-		runner: &aidash_server::capabilities::RunnerProfile,
-		name: &str,
-	) -> Option<String> {
-		let output = tokio::process::Command::new(runner.kubectl.as_ref().unwrap())
-			.arg("--kubeconfig")
-			.arg(runner.kubeconfig.as_ref().unwrap())
-			.args([
-				"--namespace",
-				&runner.namespace,
-				"get",
-				"pod",
-				name,
-				"--ignore-not-found",
-				"-o",
-				"json",
-			])
-			.output()
-			.await
-			.unwrap();
-		assert!(
-			output.status.success(),
-			"owned provider running query failed"
-		);
-		if output.stdout.is_empty() {
-			return None;
-		}
-		let pod: Value = serde_json::from_slice(&output.stdout).unwrap();
-		pod["status"]["containerStatuses"]
-			.as_array()?
-			.iter()
-			.any(|state| state["name"] == "execution" && state["state"].get("running").is_some())
-			.then(|| pod["metadata"]["uid"].as_str().unwrap().to_owned())
-	}
 }
 
 async fn eventually<T>(
@@ -1344,31 +1309,44 @@ async fn actual_allocation_receipts_reach_frozen_usage_before_independent_ack(
 	let authority_dispatched = tokio::time::Instant::now();
 	let authority = dispatch.call(&d, "shell", json!({"expected_revision":third_done["revision"],"command":"printf 'authority active\\n'; sleep 110"})).await;
 	let authority_id: Uuid = serde_json::from_value(authority["operation_id"].clone()).unwrap();
-	let authority_name = format!("operation-{authority_id}");
-	let authority_uid = eventually(
-		&worker,
-		&recorder,
-		"authority-loss allocation is really running",
-		async || controller.running_uid(runner, &authority_name).await,
-	)
-	.await;
+	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime as _;
+	let commands = std::sync::Arc::new(aidash_integrations::runner::RunnerHttp {
+		directory: Some(std::sync::Arc::new(d.federation.store.clone())),
+		placement: None,
+		endpoint: runner.endpoint.clone(),
+		tls: aidash_integrations::runner::RunnerTls::default(),
+	});
+	// The Runner is asked on a task of its own. This phase holds the capacity
+	// lock while it polls, and a provider call may not start on a task that
+	// holds a transaction (ADR 0224).
+	let command_result = async || {
+		let commands = commands.clone();
+		tokio::spawn(aidash_server::database::run_owner(
+			aidash_server::database::run_root(async move |outside| {
+				commands
+					.result(outside, &authority_id.to_string())
+					.await
+					.ok()
+			}),
+		))
+		.await
+		.unwrap()
+	};
 	let authority_native = eventually(
 		&worker,
 		&recorder,
-		"authority-loss command is executing in the native operation",
+		"authority-loss Task command is running",
 		async || {
-			let native = controller
-				.get(&format!("/v1/operations/{authority_id}"))
-				.await
-				.unwrap();
-			assert_eq!(native["operation_id"], authority_id.to_string());
-			(native["status"] == "running" && native["executed"] == true).then_some(native)
+			let native = command_result().await?;
+			assert_eq!(native.operation_id, authority_id.to_string());
+			(native.status == "running" && native.pod_uid.is_some()).then_some(native)
 		},
 	)
 	.await;
+	let authority_uid = authority_native.pod_uid.clone().unwrap();
 	let authority_binding = only(
-		&authority_native,
-		&["operation_id", "digest", "area_id", "epoch"],
+		&json!(authority_native),
+		&["operation_id", "run_id", "scratch_space_id", "pod_uid"],
 	);
 	assert!(
 		authority_dispatched.elapsed() < Wait::from_secs(60),
@@ -1429,17 +1407,13 @@ async fn actual_allocation_receipts_reach_frozen_usage_before_independent_ack(
 		"authority withdrawal requests cancellation and native writer stops",
 		async || {
 			let row = operation(&d, &dispatch.tenant, authority_id).await;
-			let native = controller
-				.get(&format!("/v1/operations/{authority_id}"))
-				.await
-				.unwrap();
-			assert_eq!(only(&native, &["operation_id", "digest", "area_id", "epoch"]), authority_binding);
-			(matches!(row["state"].as_str(), Some("cancelling" | "withdrawn"))
-				&& row["result"]["error"] == "AUTHORITY_WITHDRAWN"
-				&& native["executed"] == true
-				&& native["cancel_requested"] == true
-				&& native["termination_confirmed"] == true)
-				.then(|| json!({"binding":authority_binding,"state":row["state"],"native":only(&native, &["status", "executed", "cancel_requested", "termination_confirmed"])}))
+			let native = command_result().await?;
+assert_eq!(only(&json!(native), &["operation_id","run_id","scratch_space_id","pod_uid"]),authority_binding);
+(matches!(row["state"].as_str(),Some("cancelling"|"withdrawn"))
+ && row["result"]["error"]=="AUTHORITY_WITHDRAWN"
+ && matches!(native.status.as_str(),"stopped"|"cancelled")
+ && native.stop_pending!=Some(true))
+.then(||json!({"binding":authority_binding,"state":row["state"],"native":only(&json!(native), &["status","stop_reason","stop_pending"])}))
 		},
 	)
 	.await;

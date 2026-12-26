@@ -1,4 +1,6 @@
 use super::*;
+use crate::ports::capabilities::references::Limits;
+use aidash_domain::ForbiddenReason;
 use async_trait::async_trait;
 use serde_json::json;
 use std::sync::Mutex;
@@ -12,13 +14,36 @@ impl ReferenceRepository for Receipts {
 	fn stage_text(&self) -> Result<Box<dyn StagedText>> {
 		unreachable!()
 	}
-	async fn verified_health(&self) -> Result<Value> {
+	async fn verified_health(&self, _outside: &mut crate::OutsideTx) -> Result<Value> {
 		unreachable!()
 	}
 	async fn snapshot(&self, _: Uuid) -> Result<Record> {
 		unreachable!("no active reference work")
 	}
-	async fn begin(&self, _: &Record) -> Result<Box<dyn ReferenceScope + '_>> {
+	async fn read_for_drive(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Record,
+		_: Uuid,
+	) -> Result<(Limits, Record)> {
+		unreachable!("no active reference work")
+	}
+	async fn read_checked_chunk(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Record,
+		_: &FileEntry,
+		_: u64,
+	) -> Result<Vec<u8>> {
+		unreachable!("no active reference work")
+	}
+	async fn update_checked(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Record,
+		_: &mut Record,
+		_: Option<(Box<dyn StagedText>, u64, String)>,
+	) -> Result<()> {
 		unreachable!("no active reference work")
 	}
 	async fn active(&self, _: Uuid) -> Result<Vec<Uuid>> {
@@ -31,9 +56,23 @@ impl ReferenceRepository for Receipts {
 		self.acknowledged.lock().unwrap().push(id);
 		Ok(())
 	}
-	async fn request(&self, _: &str, _: &str, _: Option<Value>) -> Result<Value> {
-		Ok(Value::Null)
+	async fn request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+		_: Option<Value>,
+	) -> Result<Value> {
+		Ok(json!({"acknowledged":true}))
 	}
+}
+
+async fn sweep_once(repository: &dyn ReferenceRepository) -> Result<()> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| sweep(outside, repository, &mut Cursor::default()).await,
+	))
+	.await
 }
 
 /// #728: this row stopped the process, and again after each restart.
@@ -46,15 +85,183 @@ async fn a_receipt_that_cannot_be_read_does_not_hold_back_the_rest_of_the_batch(
 			(unreadable, json!({"operation_id": "not a uuid"})),
 			(
 				readable,
-				json!({"operation_id": Uuid::from_u128(3), "runner_digest": "digest"}),
+				json!({"operation_id": Uuid::from_u128(3), "result_digest": "a".repeat(64)}),
 			),
 		],
 		acknowledged: Mutex::default(),
 	};
 	// Act
-	sweep(&repository, &mut Cursor::default()).await.unwrap();
+	sweep_once(&repository).await.unwrap();
 	// Assert
 	assert_eq!(*repository.acknowledged.lock().unwrap(), [readable]);
+}
+
+/// A Runner whose first acknowledgement of a stopped Document job harvests
+/// output it had not collected, which changes the job's result digest. With
+/// `lose_reply`, the acknowledgement that succeeds loses its reply once.
+struct Harvesting {
+	operation: Uuid,
+	digest: Mutex<&'static str>,
+	acked: Mutex<bool>,
+	lose_reply: Mutex<bool>,
+	calls: Mutex<Vec<(String, String, Option<Value>)>>,
+	acknowledged: Mutex<Vec<Uuid>>,
+}
+impl Harvesting {
+	fn new(lose_reply: bool) -> Self {
+		Self {
+			operation: Uuid::from_u128(3),
+			digest: Mutex::new("a"),
+			acked: Mutex::new(false),
+			lose_reply: Mutex::new(lose_reply),
+			calls: Mutex::default(),
+			acknowledged: Mutex::default(),
+		}
+	}
+	fn path(&self) -> String {
+		format!("/v2/document-jobs/{}", self.operation)
+	}
+	fn ack(&self, digest: &str) -> (String, String, Option<Value>) {
+		(
+			"POST".into(),
+			format!("{}/ack", self.path()),
+			Some(json!({"result_digest": digest.repeat(64)})),
+		)
+	}
+	fn get(&self) -> (String, String, Option<Value>) {
+		("GET".into(), self.path(), None)
+	}
+}
+#[async_trait]
+impl ReferenceRepository for Harvesting {
+	fn stage_text(&self) -> Result<Box<dyn StagedText>> {
+		unreachable!()
+	}
+	async fn verified_health(&self, _outside: &mut crate::OutsideTx) -> Result<Value> {
+		unreachable!()
+	}
+	async fn snapshot(&self, _: Uuid) -> Result<Record> {
+		unreachable!("no active reference work")
+	}
+	async fn read_for_drive(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Record,
+		_: Uuid,
+	) -> Result<(Limits, Record)> {
+		unreachable!("no active reference work")
+	}
+	async fn read_checked_chunk(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Record,
+		_: &FileEntry,
+		_: u64,
+	) -> Result<Vec<u8>> {
+		unreachable!("no active reference work")
+	}
+	async fn update_checked(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Record,
+		_: &mut Record,
+		_: Option<(Box<dyn StagedText>, u64, String)>,
+	) -> Result<()> {
+		unreachable!("no active reference work")
+	}
+	async fn active(&self, _: Uuid) -> Result<Vec<Uuid>> {
+		Ok(vec![])
+	}
+	async fn receipts(&self, _: Uuid) -> Result<Vec<(Uuid, Value)>> {
+		// The settled Reference keeps the proof it persisted before the harvest.
+		Ok(vec![(
+			Uuid::from_u128(1),
+			json!({"operation_id": self.operation, "document_job": {}, "result_digest": "a".repeat(64)}),
+		)])
+	}
+	async fn acknowledge(&self, id: Uuid) -> Result<()> {
+		self.acknowledged.lock().unwrap().push(id);
+		Ok(())
+	}
+	async fn request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<Value>,
+	) -> Result<Value> {
+		self.calls
+			.lock()
+			.unwrap()
+			.push((method.into(), path.into(), body.clone()));
+		let mut digest = self.digest.lock().unwrap();
+		let mut acked = self.acked.lock().unwrap();
+		if method == "GET" {
+			// The Runner's receipt drops the proof once it is acknowledged.
+			let mut receipt = json!({"profile": "document", "operation_id": self.operation,
+				"status": "uncertain", "termination_confirmed": true, "writer_frozen": false,
+				"acknowledged": *acked, "error": null});
+			if !*acked {
+				receipt["result_digest"] = json!(digest.repeat(64));
+			}
+			return Ok(receipt);
+		}
+		if body != Some(json!({"result_digest": digest.repeat(64)})) {
+			return Err(Error::Conflict("document receipt mismatch".into()));
+		}
+		if *digest == "a" {
+			*digest = "b";
+			return Err(Error::Conflict(
+				"harvested output must be persisted before acknowledgement".into(),
+			));
+		}
+		*acked = true;
+		let mut lose_reply = self.lose_reply.lock().unwrap();
+		if *lose_reply {
+			*lose_reply = false;
+			return Err(Error::Conflict("connection reset".into()));
+		}
+		Ok(json!({"acknowledged": true}))
+	}
+}
+
+#[tokio::test]
+async fn a_receipt_changed_by_harvest_at_acknowledgement_is_refreshed_and_acknowledged() {
+	// Arrange
+	let repository = Harvesting::new(false);
+	// Act
+	sweep_once(&repository).await.unwrap();
+	// Assert
+	assert_eq!(
+		*repository.calls.lock().unwrap(),
+		[repository.ack("a"), repository.get(), repository.ack("b")]
+	);
+	assert_eq!(
+		*repository.acknowledged.lock().unwrap(),
+		[Uuid::from_u128(1)]
+	);
+}
+
+#[tokio::test]
+async fn a_lost_reply_to_the_refreshed_acknowledgement_clears_at_the_next_sweep() {
+	// Arrange
+	let repository = Harvesting::new(true);
+	sweep_once(&repository).await.unwrap();
+	assert!(repository.acknowledged.lock().unwrap().is_empty());
+	repository.calls.lock().unwrap().clear();
+	// Act: the process restarted, and the Reference still holds the old proof.
+	sweep_once(&repository).await.unwrap();
+	// Assert: the same operation's acknowledged receipt clears it, with no
+	// further harvest or acknowledgement.
+	assert_eq!(
+		*repository.calls.lock().unwrap(),
+		[repository.ack("a"), repository.get()]
+	);
+	assert_eq!(*repository.digest.lock().unwrap(), "b");
+	assert_eq!(
+		*repository.acknowledged.lock().unwrap(),
+		[Uuid::from_u128(1)]
+	);
 }
 
 /// A scope for one Reference whose uploader is "alice". `principal` is the
@@ -64,8 +271,12 @@ struct One {
 	granted: &'static [&'static str],
 	record: Record,
 	updated: Option<Record>,
-	/// The finished upload `uploaded` answers with.
+	/// The finished upload `uploaded` answers with, and its first bytes. The
+	/// rest of it is spaces.
 	upload: Option<crate::ports::uploads::UploadedFile>,
+	start: Vec<u8>,
+	/// The size of every read of the upload's bytes.
+	reads: Vec<u64>,
 	/// The subject's Reference with the same content, if any.
 	existing: Option<Record>,
 	/// Claims recorded on the upload, and whether its bytes were adopted.
@@ -89,11 +300,13 @@ impl One {
 			},
 			updated: None,
 			upload: None,
+			start: Vec::new(),
+			reads: Vec::new(),
 			existing: None,
 			claims: Vec::new(),
 		}
 	}
-	fn uploading(prefix: &[u8], media_type: &str) -> Self {
+	fn uploading(start: &[u8], media_type: &str) -> Self {
 		let mut scope = Self::new("alice", &["reference.read"]);
 		scope.upload = Some(crate::ports::uploads::UploadedFile {
 			id: Uuid::from_u128(9),
@@ -101,10 +314,19 @@ impl One {
 			media_type: media_type.into(),
 			size: 182 * 1024 * 1024,
 			digest: "d".repeat(64),
-			prefix: prefix.to_vec(),
 			claim: None,
 		});
+		scope.start = start.to_vec();
 		scope
+	}
+	/// Take the upload as the endpoint does: look at its bytes between two
+	/// transactions, if they are needed.
+	async fn take(&mut self, input: FromUpload) -> Result<Added> {
+		let examined = match to_examine(self, input.upload_id).await? {
+			Some(file) => Some(examine(self, &file).await?),
+			None => None,
+		};
+		from_upload(self, input, examined).await
 	}
 }
 #[async_trait]
@@ -136,7 +358,7 @@ impl ReferenceScope for One {
 		if self.granted.contains(&action) {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		}
 	}
 	async fn require_upload(&mut self) -> Result<()> {
@@ -179,30 +401,21 @@ impl ReferenceScope for One {
 		self.updated = Some(record.clone());
 		Ok(())
 	}
-	async fn put(&mut self, _: &str, _: &[u8]) -> Result<(Uuid, String)> {
-		unreachable!()
-	}
-	async fn read(&mut self, _: &FileEntry) -> Result<Vec<u8>> {
-		unreachable!()
-	}
-	async fn read_chunk(&mut self, file: &FileEntry, offset: u64) -> Result<Vec<u8>> {
-		// The rest of an uploaded text file: ASCII, in parts of at most 4 MiB.
-		Ok(vec![
-			b' ';
-			file.size.saturating_sub(offset).min(4 << 20) as usize
-		])
-	}
-	async fn begin_object(&mut self, _: &str, _: u64) -> Result<()> {
-		unreachable!()
-	}
-	async fn write_original(&mut self, _: &[u8]) -> Result<()> {
-		unreachable!()
-	}
-	async fn finish_original(&mut self, _: &str) -> Result<(Uuid, String)> {
-		unreachable!()
-	}
 	async fn finish(self: Box<Self>, _: Result<()>) -> Result<()> {
 		unreachable!()
+	}
+}
+
+#[async_trait]
+impl UploadBytes for One {
+	async fn read(&mut self, offset: u64, limit: u64) -> Result<Vec<u8>> {
+		let size = self.upload.as_ref().unwrap().size;
+		let mut part = vec![b' '; size.saturating_sub(offset).min(limit) as usize];
+		if offset == 0 {
+			part[..self.start.len()].copy_from_slice(&self.start);
+		}
+		self.reads.push(part.len() as u64);
+		Ok(part)
 	}
 }
 
@@ -279,9 +492,7 @@ async fn a_finished_upload_becomes_a_reference_whose_bytes_are_adopted_once() {
 	// Arrange
 	let mut scope = One::uploading(b"%PDF-1.7 ...", "application/octet-stream");
 	// Act
-	let added = from_upload(&mut scope, from(Some("books/plan.pdf")))
-		.await
-		.unwrap();
+	let added = scope.take(from(Some("books/plan.pdf"))).await.unwrap();
 	// Assert
 	assert!(!added.reused);
 	assert_eq!(added.reference.state, "extracting");
@@ -296,17 +507,37 @@ async fn a_finished_upload_becomes_a_reference_whose_bytes_are_adopted_once() {
 			true
 		)]
 	);
-	let original = &scope.updated.unwrap().data["original"];
+	let original = &scope.updated.as_ref().unwrap().data["original"];
 	assert_eq!(original["file_id"], json!(Uuid::from_u128(11)));
+	assert_eq!(scope.reads, [SNIFF_BYTES as u64]);
 }
 
 #[tokio::test]
 async fn a_text_upload_is_ready_at_once_and_defaults_its_path_to_the_file_name() {
 	let mut scope = One::uploading("# 計画\n".as_bytes(), "text/plain");
-	let added = from_upload(&mut scope, from(None)).await.unwrap();
+	let added = scope.take(from(None)).await.unwrap();
 	assert_eq!(added.reference.state, "ready");
 	assert_eq!(added.reference.extraction_state.as_deref(), Some("ready"));
 	assert_eq!(added.attachment.path, "plan.pdf");
+	assert_eq!(scope.reads.iter().sum::<u64>(), 182 * 1024 * 1024);
+	assert!(scope.reads.iter().all(|read| *read <= EXAMINED_PART));
+}
+
+#[tokio::test]
+async fn an_upload_is_not_taken_for_bytes_that_were_not_examined() {
+	let mut scope = One::uploading(b"%PDF-1.7", "application/pdf");
+	let refused = from_upload(&mut scope, from(None), None).await;
+	assert!(matches!(refused, Err(Error::Conflict(code)) if code == "UPLOAD_CHANGED"));
+
+	let file = to_examine(&mut scope, Uuid::from_u128(9))
+		.await
+		.unwrap()
+		.unwrap();
+	let examined = examine(&mut scope, &file).await.unwrap();
+	scope.upload.as_mut().unwrap().digest = "e".repeat(64);
+	let refused = from_upload(&mut scope, from(None), Some(examined)).await;
+	assert!(matches!(refused, Err(Error::Conflict(code)) if code == "UPLOAD_CHANGED"));
+	assert!(scope.claims.is_empty());
 }
 
 #[tokio::test]
@@ -318,9 +549,7 @@ async fn the_same_content_returns_the_existing_reference_without_storing_it_agai
 		"media_type": "application/pdf", "size": 1, "digest": "d".repeat(64)},
 		"uploaded_bytes": 1});
 	scope.existing = Some(existing);
-	let added = from_upload(&mut scope, from(Some("plan.pdf")))
-		.await
-		.unwrap();
+	let added = scope.take(from(Some("plan.pdf"))).await.unwrap();
 	assert!(added.reused);
 	assert_eq!(added.reference.reference_id, Uuid::from_u128(21));
 	assert_eq!(
@@ -330,6 +559,7 @@ async fn the_same_content_returns_the_existing_reference_without_storing_it_agai
 			false
 		)]
 	);
+	assert!(scope.reads.is_empty(), "known content is not read again");
 }
 
 #[tokio::test]
@@ -340,19 +570,19 @@ async fn taking_a_claimed_upload_again_answers_with_its_reference() {
 		"uploaded_bytes": 1});
 	scope.upload.as_mut().unwrap().claim =
 		Some(json!({"reference_id": scope.record.id, "reused": false}));
-	let added = from_upload(&mut scope, from(None)).await.unwrap();
+	let added = scope.take(from(None)).await.unwrap();
 	assert_eq!(added.reference.reference_id, scope.record.id);
 	assert!(scope.claims.is_empty(), "a replay records nothing new");
 
 	scope.upload.as_mut().unwrap().claim = Some(json!({"attachment_id": Uuid::nil()}));
-	let other = from_upload(&mut scope, from(None)).await;
+	let other = scope.take(from(None)).await;
 	assert!(matches!(other, Err(Error::Conflict(code)) if code == "UPLOAD_CLAIMED"));
 }
 
 #[tokio::test]
 async fn a_path_a_source_would_refuse_is_refused_before_the_upload_is_taken() {
 	let mut scope = One::uploading(b"notes", "text/plain");
-	let refused = from_upload(&mut scope, from(Some("plan/api.md.extracted.txt"))).await;
+	let refused = scope.take(from(Some("plan/api.md.extracted.txt"))).await;
 	assert!(matches!(refused, Err(Error::Invalid(code)) if code == "INVALID_PATH"));
 	assert!(scope.claims.is_empty());
 }

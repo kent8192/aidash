@@ -47,10 +47,31 @@ pub(crate) async fn control(tx: &mut crate::database::native::Transaction) -> Re
 	Ok(())
 }
 
-pub(crate) async fn access(f: &Federation, origin: &Origin) -> Result<Access> {
-	let mut access = Access::begin(&f.store, &origin.identity()).await?;
-	control(&mut access.tx).await?;
-	Ok(access)
+pub(crate) async fn with_access_scoped<T: Send + 'static>(
+	f: &Federation,
+	origin: &Origin,
+	work: impl for<'a> FnOnce(&'a mut Access) -> futures_util::future::BoxFuture<'a, Result<T>>
+	+ Send
+	+ 'static,
+) -> Result<T> {
+	let store = f.store.clone();
+	let identity = origin.identity();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			Access::scoped_boxed_with(
+				outside,
+				&store,
+				&identity,
+				|access| Box::pin(async move { control(&mut access.tx).await }),
+				work,
+			)
+			.await
+		})
+	})
+	.await
+	.map_err(|error| Error::Conflict(error.to_string()))?;
+	output.apply_refusal_note();
+	output.value
 }
 
 pub(crate) async fn bind(
@@ -153,7 +174,9 @@ pub(crate) async fn match_origin_with(
 ) -> Result<()> {
 	let stored: Option<Origin> = binding_with(executor, "atomic_subjects", id).await?;
 	if stored.as_ref() != origin {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	Ok(())
 }
@@ -174,35 +197,73 @@ pub(crate) async fn run(access: &mut Access, id: Uuid) -> Result<crate::domain::
 		.fetch_optional(&mut **access.tx)
 		.await?
 	}
-	.ok_or(Error::Forbidden)
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))
 }
 
-pub(crate) async fn mapped(
+pub(crate) async fn with_mapped_scoped<T: Send + 'static>(
 	f: &Federation,
 	admitted: Option<&aidash_application::federation::inbound::Admitted>,
 	input: &Preflight,
-) -> Result<Access> {
+	work: impl for<'a> FnOnce(&'a mut Access) -> futures_util::future::BoxFuture<'a, Result<T>>
+	+ Send
+	+ 'static,
+) -> Result<T> {
 	if aidash_domain::nodes::same_deployment(&input.coordinator, f.config.deployment.as_str()) {
-		return access(&f.using_control_pool(), &input.origin).await;
+		return with_access_scoped(&f.using_control_pool(), &input.origin, work).await;
 	}
-	let admitted = admitted.ok_or(Error::Forbidden)?;
+	let admitted = admitted.cloned().ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
 	let control_runtime = f.using_control_pool();
-	let mut access = match admitted.acting {
-		// A coordinator reserves, prepares and finishes as its Node. The subject
-		// is the one the submission's preflight bound, which its Tenant mapped.
-		Acting::Node => {
-			crate::apps::identity::services::peer::mapped_access(
-				&control_runtime,
-				&admitted.receiver.node,
-				&admitted.sender.to_string(),
-				&input.origin.subject,
-			)
-			.await?
-		}
-		_ => crate::authorization::peer::access(&control_runtime, admitted).await?,
-	};
-	control(&mut access.tx).await?;
-	Ok(access)
+	let origin_subject = input.origin.subject.clone();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			match admitted.acting {
+				// A coordinator reserves, prepares and finishes as its Node. The subject
+				// is the one the submission's preflight bound, which its Tenant mapped.
+				Acting::Node => {
+					let receiver = admitted.receiver.node.clone();
+					let sender = admitted.sender.to_string();
+					crate::apps::identity::services::peer::with_mapped_access(
+						outside,
+						&control_runtime,
+						&receiver,
+						&sender,
+						&origin_subject,
+						false,
+						move |access, _within| {
+							Box::pin(async move {
+								control(&mut access.tx).await?;
+								work(access).await
+							})
+						},
+					)
+					.await
+				}
+				_ => {
+					crate::authorization::peer::with_access(
+						outside,
+						&control_runtime,
+						&admitted,
+						false,
+						move |access, _within| {
+							Box::pin(async move {
+								control(&mut access.tx).await?;
+								work(access).await
+							})
+						},
+					)
+					.await
+				}
+			}
+		})
+	})
+	.await
+	.map_err(|error| Error::Conflict(error.to_string()))?;
+	output.apply_refusal_note();
+	output.value
 }
 
 pub(crate) async fn settle(f: &Federation, id: Uuid, node: &str, outcome: &str) -> Result<()> {
@@ -289,7 +350,9 @@ pub(crate) async fn trusted(f: &Federation, access: &mut Access, node: &str) -> 
 	if route.is_some_and(|route| route.atomic_transactions) {
 		return Ok(());
 	}
-	Err(Error::Forbidden)
+	Err(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))
 }
 
 pub(crate) async fn bind_native(
@@ -347,7 +410,9 @@ pub(crate) async fn match_origin_native(
 		.map(serde_json::from_value)
 		.transpose()?;
 	if stored.as_ref() != origin {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	Ok(())
 }

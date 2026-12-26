@@ -3,9 +3,11 @@ use crate::{
 	Error, Result,
 	ports::authorization::records::{ChildSummaryScope, ThreadRecordScope},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
-	ChildTaskSummary, TaskStatus, ThreadSnapshot,
-	provenance::{Content, ContentKind, shows},
+	ChildTaskSummary, Message, TaskStatus, ThreadSnapshot,
+	media::AttachmentRecord,
+	provenance::{Content, ContentKind, Ledger, shows},
 	unassigned::{PendingChild, classify},
 };
 use serde_json::{Value, json};
@@ -38,10 +40,10 @@ pub async fn record(
 			if let Some(ref ledger) = ledger
 				&& !shows(ledger, &Content::new(ContentKind::Task, task.id))
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 			}
 			if !scope.task_visible(&task).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 			}
 			snapshot.tasks.push(task.clone());
 			json!(task)
@@ -53,10 +55,10 @@ pub async fn record(
 			if let Some(ref ledger) = ledger
 				&& !shows(ledger, &Content::new(ContentKind::Message, message.id))
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 			}
 			if !scope.message_visible(&message).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 			}
 			let attachments = scope.message_attachments(thread_id, &[id]).await?;
 			snapshot.messages.push(message.clone());
@@ -71,32 +73,17 @@ pub async fn record(
 			value
 		}
 		"attachment" => {
-			let Some(attachment) = scope.attachment_record(thread_id, id).await? else {
+			let Some((attachment, message)) =
+				visible_attachment(scope, thread_id, ledger.as_ref(), id).await?
+			else {
 				return Err(scope.missing_record(kind, id).await?);
 			};
-			if let Some(ref ledger) = ledger
-				&& !shows(
-					ledger,
-					&Content::new(ContentKind::Attachment, attachment.attachment.id),
-				) && !shows(
-				ledger,
-				&Content::new(ContentKind::Message, attachment.message_id),
-			) {
-				return Err(Error::Forbidden);
-			}
-			let message = scope
-				.message_record(thread_id, attachment.message_id)
-				.await?
-				.ok_or(Error::Forbidden)?;
-			if !scope.message_visible(&message).await? {
-				return Err(Error::Forbidden);
-			}
 			snapshot.messages.push(message);
 			json!({"attachment": attachment.attachment, "message_id": attachment.message_id, "sha256": attachment.sha256})
 		}
 		"event" => {
 			if !scope.decide(&resource, "thread.events").await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 			}
 			let Some(event) = scope.event_record(thread_id, id).await? else {
 				return Err(scope.missing_record(kind, id).await?);
@@ -104,10 +91,10 @@ pub async fn record(
 			if let Some(ref ledger) = ledger
 				&& !crate::authorization::projection::event_shown_by_ledger(ledger, &event)
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 			}
 			if !scope.event_visible(&event).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 			}
 			snapshot.events.push(event.clone());
 			json!(event)
@@ -116,6 +103,51 @@ pub async fn record(
 	};
 	scope.track(&snapshot).await?;
 	Ok(value)
+}
+/// An attachment with the Message it came in. An attachment is shown only with
+/// its Message, whoever may read the Thread. `None` when the Thread has no such
+/// attachment.
+async fn visible_attachment(
+	scope: &mut dyn ThreadRecordScope,
+	thread_id: Uuid,
+	ledger: Option<&Ledger>,
+	id: Uuid,
+) -> Result<Option<(AttachmentRecord, Message)>> {
+	let Some(attachment) = scope.attachment_record(thread_id, id).await? else {
+		return Ok(None);
+	};
+	if let Some(ledger) = ledger
+		&& !shows(
+			ledger,
+			&Content::new(ContentKind::Attachment, attachment.attachment.id),
+		) && !shows(
+		ledger,
+		&Content::new(ContentKind::Message, attachment.message_id),
+	) {
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
+	}
+	let message = scope
+		.message_record(thread_id, attachment.message_id)
+		.await?
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
+	if !scope.message_visible(&message).await? {
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
+	}
+	Ok(Some((attachment, message)))
+}
+/// The attachment as `record` would show it, without tracking a read. `None`
+/// when it does not exist; one the caller may not read is an error.
+pub async fn readable_attachment(
+	scope: &mut dyn ThreadRecordScope,
+	thread_id: Uuid,
+	id: Uuid,
+) -> Result<Option<AttachmentRecord>> {
+	let resource = scope.thread(thread_id).await?;
+	scope.require(&resource, "thread.read").await?;
+	let ledger = scope.ledger().await?;
+	Ok(visible_attachment(scope, thread_id, ledger.as_ref(), id)
+		.await?
+		.map(|(attachment, _)| attachment))
 }
 /// Recheck that every message is still readable under current authority,
 /// applying the same policy as `record` without disclosing or tracking a read.
@@ -127,7 +159,9 @@ pub async fn messages_readable(
 	let resource = scope.thread(thread_id).await?;
 	match scope.require(&resource, "thread.read").await {
 		Ok(()) => {}
-		Err(Error::Forbidden | Error::Unauthorized) => return Ok(false),
+		Err(Error::ForbiddenBecause(_) | Error::Unauthorized) => {
+			return Ok(false);
+		}
 		Err(error) => return Err(error),
 	}
 	let ledger = scope.ledger().await?;

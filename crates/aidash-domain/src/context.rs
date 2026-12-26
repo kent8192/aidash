@@ -2,6 +2,7 @@
 
 // Serializable contracts for harness.
 
+use crate::agent_result::{GoalNotice, PodNotice};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
@@ -43,7 +44,8 @@ impl HistoryEntry {
 			ContextEvent::Tool { media, result, .. }
 				if !ContextEvent::is_withheld_result(result)
 					&& !ContextEvent::is_elided_result(result)
-					&& result["contract"] != "aidash.context.offloaded-result/1" =>
+					&& crate::agent_result::payload(result)["contract"]
+						!= "aidash.context.offloaded-result/1" =>
 			{
 				media.as_deref()
 			}
@@ -170,7 +172,10 @@ pub struct Context {
 	/// Source `(path, page)` pairs whose first reading must remain isolated
 	/// until the work queue releases this Participant (ADR 0211).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub independent_pages: Vec<(String, u32)>,
+	pub independent_pages: Vec<(crate::media::MediaSourceRef, u32)>,
+	/// Unqualified pre-upgrade assignments remain isolated until the host resolves them.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub unresolved_independent_pages: Vec<(String, u32)>,
 	pub history: Vec<HistoryEntry>,
 	#[serde(default)]
 	pub journal: JournalCursor,
@@ -182,18 +187,32 @@ pub struct Context {
 	pub offloaded: Option<journal_query::Offloaded>,
 	#[serde(default, skip_serializing_if = "recovery::RecoveryState::is_initial")]
 	pub recovery: recovery::RecoveryState,
-	/// Estimate Snapshots (ADR 0017); absent until a step pins a calibrated one.
-	#[serde(
-		default,
-		skip_serializing_if = "crate::provider::estimate::EstimateState::is_initial"
-	)]
-	pub estimate: crate::provider::estimate::EstimateState,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub input_anchor: Option<recovery::InputAnchor>,
+	/// Stable media and route digests survive acceptance of a mandatory-only retry.
+	#[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+	pub rejected_media: std::collections::BTreeSet<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub ineffective_summary: Option<String>,
 	pub usage: Option<ContextUsage>,
 	pub compactions: u32,
 	/// Intake is counted as a compaction for recovery, even if the result
 	/// has never been sent. Such an append cannot exempt an earlier prefix.
 	#[serde(default, skip_serializing_if = "is_zero_u32")]
 	pub intake_compactions: u32,
+	/// Counts authorization- or confidentiality-driven rewrites of sent text
+	/// history (such as revoked summary restoration, withheld reasoning, or
+	/// changed `MemoryRecall` hydration). Advanced only when model-visible
+	/// history actually changes so ADR 0203 `CacheProbe` records
+	/// `Cause::Authorization` instead of `Cause::UnexpectedHistory`.
+	#[serde(default, skip_serializing_if = "is_zero_u64")]
+	pub authorization_rewrites: u64,
+	/// Canonical SHA-256 digests of the last hydrated `MemoryRecall` payload
+	/// sent per Context Journal sequence. Stores no memory text; detects when
+	/// rehydration changes bytes after `content` is skipped on persistence
+	/// (#852, #2024).
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub memory_recall_digests: BTreeMap<u64, String>,
 	// Execution proof stays out of provider context and survives Jev history
 	// compaction, which may remove the tool events that established it.
 	pub message_read_coverage: BTreeMap<uuid::Uuid, MessageReadCoverage>,
@@ -222,6 +241,14 @@ pub struct Context {
 	pub completion_attempt: u32,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub goal_resume_message: Option<uuid::Uuid>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub goal_resume_settlement: Option<uuid::Uuid>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub goal_resume_operation: Option<uuid::Uuid>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	/// What this Node froze about the current attempt before it told the Home.
+	/// Only the row's value counts; a worker may hold an older one.
+	pub final_settlement: Option<Box<crate::federation::execution::settlement::FrozenSettlement>>,
 	/// The plugin tools the Run pinned at its first step (ADR 0073). `None` means not pinned yet;
 	/// a Run without Agent Plugins never sets it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -233,6 +260,14 @@ pub struct Context {
 	pub standing_instructions: Option<crate::standing_instructions::StandingInstructions>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub role_prompt: Option<crate::role_prompts::Pinned>,
+	/// Pinned target for a direct External Agent seat Run (ADR 0252).
+	/// `None` means `RunTarget::InternalAgent`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub external_agent_seat: Option<crate::external_agent::ExternalAgentSnapshot>,
+	/// Caller requested share-intended start mode, omitting Personal L0 so the
+	/// Run carries no Personal read dependencies (ADR 0241).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub share_intended: bool,
 }
 
 /// Stored contexts written before the Context Journal carry bare history
@@ -278,7 +313,9 @@ struct StoredContext {
 	#[serde(default)]
 	accepted_page_images: Vec<crate::media::PageImageSelection>,
 	#[serde(default)]
-	independent_pages: Vec<(String, u32)>,
+	independent_pages: Vec<(crate::topology::EvidenceSource, u32)>,
+	#[serde(default)]
+	unresolved_independent_pages: Vec<(String, u32)>,
 	history: Vec<StoredHistory>,
 	#[serde(default)]
 	journal: Option<JournalCursor>,
@@ -289,11 +326,23 @@ struct StoredContext {
 	#[serde(default)]
 	recovery: recovery::RecoveryState,
 	#[serde(default)]
-	estimate: crate::provider::estimate::EstimateState,
+	input_anchor: Option<recovery::InputAnchor>,
+	#[serde(default)]
+	rejected_media: std::collections::BTreeSet<String>,
+	#[serde(default)]
+	ineffective_summary: Option<String>,
+	#[serde(default, rename = "estimate_diagnostics")]
+	_legacy_diagnostics: Option<serde::de::IgnoredAny>,
+	#[serde(default, rename = "estimate")]
+	_legacy_estimate: Option<serde::de::IgnoredAny>,
 	usage: Option<ContextUsage>,
 	compactions: u32,
 	#[serde(default)]
 	intake_compactions: u32,
+	#[serde(default)]
+	authorization_rewrites: u64,
+	#[serde(default)]
+	memory_recall_digests: BTreeMap<u64, String>,
 	message_read_coverage: BTreeMap<uuid::Uuid, MessageReadCoverage>,
 	message_inference_coverage: BTreeMap<uuid::Uuid, MessageReadCoverage>,
 	#[serde(default)]
@@ -313,11 +362,21 @@ struct StoredContext {
 	#[serde(default)]
 	goal_resume_message: Option<uuid::Uuid>,
 	#[serde(default)]
+	goal_resume_settlement: Option<uuid::Uuid>,
+	#[serde(default)]
+	goal_resume_operation: Option<uuid::Uuid>,
+	#[serde(default)]
+	final_settlement: Option<Box<crate::federation::execution::settlement::FrozenSettlement>>,
+	#[serde(default)]
 	plugin_tools: Option<crate::agent_plugin::PluginTools>,
 	#[serde(default)]
 	standing_instructions: Option<crate::standing_instructions::StandingInstructions>,
 	#[serde(default)]
 	role_prompt: Option<crate::role_prompts::Pinned>,
+	#[serde(default)]
+	external_agent_seat: Option<crate::external_agent::ExternalAgentSnapshot>,
+	#[serde(default)]
+	share_intended: bool,
 }
 
 #[derive(Deserialize)]
@@ -402,6 +461,22 @@ impl<'de> Deserialize<'de> for Context {
 				));
 			}
 		};
+		let mut independent_pages = Vec::new();
+		let mut unresolved_independent_pages = stored.unresolved_independent_pages;
+		for (source, page) in stored.independent_pages {
+			use crate::topology::EvidenceSource;
+			match source {
+				EvidenceSource::Bound(target) => independent_pages.push((target, page)),
+				EvidenceSource::LegacyUnqualified(path) => {
+					if let Some(drive) = crate::media::MediaSourceRef::legacy_drive(&path) {
+						independent_pages.push((drive, page));
+					} else {
+						unresolved_independent_pages.push((path, page));
+					}
+				}
+				EvidenceSource::Input => return Err(D::Error::custom("unbound independent page")),
+			}
+		}
 		Ok(Self {
 			source_observation: stored.source_observation,
 			source_contributions: stored.source_contributions,
@@ -419,16 +494,21 @@ impl<'de> Deserialize<'de> for Context {
 			media_inferred_seq: stored.media_inferred_seq,
 			media_replay: stored.media_replay,
 			accepted_page_images: stored.accepted_page_images,
-			independent_pages: stored.independent_pages,
+			independent_pages,
+			unresolved_independent_pages,
 			history,
 			journal,
 			offload_reads: stored.offload_reads,
 			offloaded: stored.offloaded,
 			recovery: stored.recovery,
-			estimate: stored.estimate,
+			input_anchor: stored.input_anchor,
+			rejected_media: stored.rejected_media,
+			ineffective_summary: stored.ineffective_summary,
 			usage: stored.usage,
 			compactions: stored.compactions,
 			intake_compactions: stored.intake_compactions,
+			authorization_rewrites: stored.authorization_rewrites,
+			memory_recall_digests: stored.memory_recall_digests,
 			message_read_coverage: stored.message_read_coverage,
 			message_inference_coverage: stored.message_inference_coverage,
 			exposure: stored.exposure,
@@ -439,9 +519,14 @@ impl<'de> Deserialize<'de> for Context {
 			final_completion: stored.final_completion,
 			completion_attempt: stored.completion_attempt,
 			goal_resume_message: stored.goal_resume_message,
+			goal_resume_settlement: stored.goal_resume_settlement,
+			goal_resume_operation: stored.goal_resume_operation,
+			final_settlement: stored.final_settlement,
 			plugin_tools: stored.plugin_tools,
 			standing_instructions: stored.standing_instructions,
 			role_prompt: stored.role_prompt,
+			external_agent_seat: stored.external_agent_seat,
+			share_intended: stored.share_intended,
 		})
 	}
 }
@@ -449,6 +534,12 @@ impl<'de> Deserialize<'de> for Context {
 impl Context {
 	pub fn prefix_rewrites(&self) -> u64 {
 		u64::from(self.compactions.saturating_sub(self.intake_compactions))
+	}
+
+	/// Record an authorization- or confidentiality-driven rewrite of sent text
+	/// history so ADR 0203 `CacheProbe` classifies it as `Cause::Authorization`.
+	pub fn record_authorization_rewrite(&mut self) {
+		self.authorization_rewrites = self.authorization_rewrites.saturating_add(1);
 	}
 
 	/// Install a new Run's immutable rendering policy with its capabilities.
@@ -463,6 +554,29 @@ impl Context {
 		};
 		context.install_binding(snapshot);
 		context
+	}
+
+	/// Install a new direct External Agent seat Run without an internal
+	/// `BindingSnapshot` or Aidash model (ADR 0252).
+	pub fn admitted_external_agent(
+		seat: crate::external_agent::ExternalAgentSnapshot,
+		standing: crate::standing_instructions::StandingInstructions,
+	) -> Self {
+		Self {
+			standing_instructions: Some(standing).filter(|standing| !standing.is_empty()),
+			external_agent_seat: Some(seat),
+			..Default::default()
+		}
+	}
+
+	/// Returns the pinned External Agent seat snapshot when this Run targets one.
+	pub fn external_agent_seat(&self) -> Option<&crate::external_agent::ExternalAgentSnapshot> {
+		self.external_agent_seat.as_ref()
+	}
+
+	/// Whether this Run executes directly as an External Agent seat over ACP.
+	pub fn is_external_agent_seat(&self) -> bool {
+		self.external_agent_seat.is_some()
 	}
 
 	pub(crate) fn install_binding(&mut self, snapshot: crate::registry::bindings::BindingSnapshot) {
@@ -519,27 +633,38 @@ impl Context {
 			})
 			.map(|entry| entry.seq)
 			.min();
+		let mut changed = false;
 		if let Some(seq) = earliest {
-			self.reasoning_withheld_from_seq = Some(
+			let updated = Some(
 				self.reasoning_withheld_from_seq
 					.map_or(seq, |kept| kept.min(seq)),
 			);
-		}
-		let Some(from) = self.reasoning_withheld_from_seq else {
-			return;
-		};
-		for entry in self.history.iter_mut().filter(|entry| entry.seq >= from) {
-			if let ContextEvent::Assistant { reasoning, .. } = &mut entry.event
-				&& let Some(recorded) = reasoning.as_ref()
-			{
-				*reasoning = recorded.withheld();
+			if updated != self.reasoning_withheld_from_seq {
+				self.reasoning_withheld_from_seq = updated;
+				changed = true;
 			}
+		}
+		if let Some(from) = self.reasoning_withheld_from_seq {
+			for entry in self.history.iter_mut().filter(|entry| entry.seq >= from) {
+				if let ContextEvent::Assistant { reasoning, .. } = &mut entry.event
+					&& let Some(recorded) = reasoning.as_ref()
+				{
+					let withheld = recorded.withheld();
+					if withheld != *reasoning {
+						*reasoning = withheld;
+						changed = true;
+					}
+				}
+			}
+		}
+		if changed {
+			self.record_authorization_rewrite();
 		}
 	}
 
 	/// Whether this Run is currently confined to isolated first reading (ADR 0211).
 	pub fn is_independent_reading(&self) -> bool {
-		!self.independent_pages.is_empty()
+		!self.independent_pages.is_empty() || !self.unresolved_independent_pages.is_empty()
 	}
 
 	/// Whether `name` refers to `file_read` or `work_return` (never a provider tool)
@@ -579,44 +704,44 @@ impl Context {
 		isolated.legacy_summary.clear();
 		isolated.execution_summary = None;
 		isolated.revoked_summary_dependencies = None;
+		isolated.memory_recall_digests.clear();
 		isolated.run_message_summary.clear();
 		isolated.run_message_summary_seq = 0;
-		isolated.history =
-			self.history
-				.iter()
-				.filter_map(|entry| {
-					let event = match &entry.event {
-						ContextEvent::MemoryRecall { .. }
-						| ContextEvent::MemoryDeletionNotice { .. }
-						| ContextEvent::Human { .. }
-						| ContextEvent::ModelMediaObservation { .. }
-						| ContextEvent::TaskLayerNotice { .. } => return None,
-						ContextEvent::Evidence { items } => {
-							let kept: Vec<_> = items
-								.iter()
-								.filter(|item| item.key == "run_messages")
-								.cloned()
-								.collect();
-							if kept.is_empty() {
-								return None;
-							}
-							ContextEvent::Evidence { items: kept }
+		isolated.history = self
+			.history
+			.iter()
+			.filter_map(|entry| {
+				let event = match &entry.event {
+					ContextEvent::MemoryRecall { .. }
+					| ContextEvent::MemoryDeletionNotice { .. }
+					| ContextEvent::Human { .. }
+					| ContextEvent::ModelMediaObservation { .. }
+					| ContextEvent::TaskLayerNotice { .. } => return None,
+					ContextEvent::Evidence { items } => {
+						let kept: Vec<_> = items
+							.iter()
+							.filter(|item| item.key == "run_messages")
+							.cloned()
+							.collect();
+						if kept.is_empty() {
+							return None;
 						}
-						ContextEvent::Tool { call, result, .. } => {
-							let isolated_refusal =
-								result.get("error").and_then(Value::as_str).is_some_and(
-									|message| message.contains("isolated independent reading"),
-								);
-							if !self.permits_isolated_tool_name(&call.name) && !isolated_refusal {
-								return None;
-							}
-							entry.event.clone()
+						ContextEvent::Evidence { items: kept }
+					}
+					ContextEvent::Tool { call, result, .. } => {
+						let isolated_refusal = crate::agent_result::Recorded::read(result)
+							.and_then(crate::agent_result::Recorded::code)
+							== Some("independent_reading");
+						if !self.permits_isolated_tool_name(&call.name) && !isolated_refusal {
+							return None;
 						}
-						_ => entry.event.clone(),
-					};
-					Some(HistoryEntry::new(entry.seq, event))
-				})
-				.collect();
+						entry.event.clone()
+					}
+					_ => entry.event.clone(),
+				};
+				Some(HistoryEntry::new(entry.seq, event))
+			})
+			.collect();
 		isolated
 	}
 
@@ -667,9 +792,6 @@ pub struct InspectionContext<'a> {
 	pub message_inference_coverage: &'a BTreeMap<uuid::Uuid, MessageReadCoverage>,
 	#[serde(skip_serializing_if = "ExposureState::is_empty")]
 	pub exposure: &'a ExposureState,
-	/// The Run's pinned Estimate Snapshot, without its sample count.
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub estimate: Option<crate::provider::estimate::EstimateView>,
 	/// The most recent Goal verdict and the current no-progress count.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub goal_judging: Option<&'a crate::goal::JudgingProgress>,
@@ -697,7 +819,6 @@ impl Context {
 			message_read_coverage: &self.message_read_coverage,
 			message_inference_coverage: &self.message_inference_coverage,
 			exposure: &self.exposure,
-			estimate: self.estimate.view(),
 			goal_judging: Some(&self.goal_judging).filter(|progress| !progress.is_empty()),
 			plugin_tools: self.plugin_tools.as_ref(),
 			standing_instructions: self.standing_instructions.as_ref(),
@@ -718,8 +839,7 @@ pub fn serialize_inspection_context<S: serde::Serializer>(
 use crate::{Error, Result, exposure::ExposureState};
 use serde_json::{Value, json};
 
-// Conservative upper bound for mixed-language text, not a provider tokenizer.
-// The budget includes system instructions, tools, thread and output reserve.
+/// Legacy text quotas count UTF-8 bytes. They do not predict provider usage.
 pub fn estimated_tokens(value: &str) -> usize {
 	estimated_tokens_for_bytes(value.len() as u64)
 }
@@ -736,11 +856,9 @@ pub fn bytes_within_tokens(tokens: usize) -> usize {
 	tokens
 }
 
-/// Estimate how much one durable event adds to a complete provider request,
-/// in the byte-quota unit of the Run's current Estimate Snapshot. Fixed instructions, tools, and pinned context cancel out, so this probe
-/// measures the same encoded context growth without storing that payload.
-/// Reserve the larger growth when Provider activity can add native Responses
-/// items. The final fitting gate measures the actual provider format.
+/// Measure the encoded growth in bytes for the tool result quota.
+/// Fixed instructions and tools cancel out. Provider activity may also
+/// produce Responses items, so reserve the larger of the two envelopes.
 pub fn tool_event_growth(context: &Context, event: &ContextEvent) -> usize {
 	use crate::provider::{InputFormat, ModelContext, ModelRequest};
 
@@ -752,10 +870,9 @@ pub fn tool_event_growth(context: &Context, event: &ContextEvent) -> usize {
 			)),
 			input_format,
 			// This is growth in the unit of the Run's current byte quotas.
-			estimate: context.estimate.current().quota(),
 			..Default::default()
 		}
-		.estimated_total_tokens()
+		.projection_bytes()
 	};
 	let base = context.isolated_for_independent_reading();
 	let mut after = base.clone();
@@ -782,10 +899,7 @@ pub struct RequestBudget<'a> {
 	pub window: usize,
 	pub instructions: &'a str,
 	pub tools: &'a [crate::provider::ToolSpec],
-	pub reply_room: u32,
 	pub projection: &'a RequestProjection,
-	/// The step's Estimate Snapshot; every request this budget builds carries it.
-	pub estimate: crate::provider::estimate::EstimateSnapshot,
 }
 
 /// The upstream tool a binding pins when it is a provider-owned tool, one the
@@ -875,36 +989,25 @@ impl RequestBudget<'_> {
 			instructions: self.instructions.into(),
 			context,
 			tools,
-			max_output_tokens: self.reply_room,
+			max_output_tokens: None,
 			response_format: None,
 			media_anchors: Default::default(),
 			content_parts: vec![],
 			cache_scope: Some(scope.clone()),
-			// Set per step by the harness; salted estimates count it either way.
+			// Enabled per step by the harness.
 			cache_breakpoints: false,
 			tool_choice_none: false,
 			in_history_exposure,
 			routing_run: None,
-			disable_provider_transforms: false,
 			input_format: self.input_format,
-			estimate: self.estimate,
 		};
 		source::fit_declared(&mut request, context_sources, self.window);
 		request
 	}
 
-	/// The same budget under the conservative byte estimate. Run-fixed quotas
-	/// derive from it, so they never move with calibration (ADR 0017).
-	pub fn conservative(&self) -> Self {
-		Self {
-			estimate: crate::provider::estimate::EstimateSnapshot::conservative(self.estimate.step),
-			..*self
-		}
-	}
-
 	pub fn remaining(&self, context: &Context, pinned: &Value) -> usize {
 		self.window
-			.saturating_sub(self.request(context, pinned).estimated_total_tokens())
+			.saturating_sub(self.request(context, pinned).projection_bytes())
 	}
 }
 
@@ -961,10 +1064,9 @@ pub(crate) fn volatile_part(pinned: &Value, extra: Option<(&str, &Value)>) -> St
 
 /// Byte quota for the Stable Prefix snapshot fields of a Native request. It
 /// depends only on Run-stable model limits, so bounding the same task yields
-/// the same bytes on every step, whatever the history, Exposure set or
-/// estimator does.
-pub fn stable_snapshot_quota(window: usize, reply_room: u32) -> usize {
-	window.saturating_sub(reply_room as usize) / 4
+/// the same bytes on every step regardless of history or Exposure changes.
+pub fn stable_snapshot_quota(window: usize) -> usize {
+	window / 4
 }
 
 /// Bound a Native snapshot: Stable Prefix fields with the Run-stable quota,
@@ -1001,36 +1103,24 @@ pub fn bound_native_snapshot(
 	stable_fit.and(volatile_fit)
 }
 
-/// Reserve room for history using the same complete request estimate as
-/// execution. Registration passes the conservative snapshot.
-// These inputs describe the same fixed request at registration and execution.
-#[allow(clippy::too_many_arguments)]
+/// Run-fixed byte quota for optional context. Never gates inference.
 pub fn request_context_budget(
 	window: usize,
-	reply_room: u32,
 	instructions: &str,
 	specifications: &[crate::provider::ToolSpec],
 	private_context: &Value,
 	projection: &RequestProjection,
 	input_format: crate::provider::InputFormat,
-	estimate: crate::provider::estimate::EstimateSnapshot,
 ) -> Result<usize> {
 	let request = RequestBudget {
 		input_format,
 		window,
 		instructions,
 		tools: specifications,
-		reply_room,
 		projection,
-		estimate,
 	}
 	.request(&Context::default(), private_context);
-	if request.ensure_fits(window).is_err() {
-		return Err(Error::Invalid(
-			"agent instructions, skills, tools and private context cannot fit the model window with its Reply Room".into(),
-		));
-	}
-	Ok(window - request.estimated_total_tokens())
+	Ok(window.saturating_sub(request.projection_bytes()))
 }
 
 /// Strip personal documents before sending pinned context to a compaction
@@ -1046,8 +1136,8 @@ pub fn compaction_snapshot(pinned: &Value) -> Value {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ContextUsage {
-	pub input_tokens: u64,
-	pub output_tokens: u64,
+	pub input_tokens: Option<u64>,
+	pub output_tokens: Option<u64>,
 	pub context_window: usize,
 	pub compactions: u32,
 	/// Exposure accounting of a `deferred@1` request.
@@ -1136,6 +1226,10 @@ pub enum ContextEvent {
 	/// Bounded cross-Run memory recalled from the Task at Run start.
 	MemoryRecall {
 		sources: Vec<crate::memory::Evidence>,
+		/// Delivered L0 Memory Index references (without bodies) for live
+		/// hydration and Read Recheck fidelity (ADR 0241/0242).
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		documents: Vec<crate::memory::l0::DeliveredDocument>,
 		/// Hydrated only for a provider request; never persisted in the Journal.
 		#[serde(skip)]
 		#[schemars(skip)]
@@ -1191,7 +1285,6 @@ pub enum ContextEvent {
 	/// second invalid answer to the same input is withheld.
 	CitationCorrectionRequired {
 		invalid: Vec<String>,
-		instruction: String,
 		through_seq: i64,
 	},
 	/// A final answer was held because the only open subtasks are ones nobody
@@ -1199,14 +1292,13 @@ pub enum ContextEvent {
 	/// those this Run created (#772).
 	UnassignedTasksTold {
 		tasks: Vec<ToldTask>,
-		instruction: String,
 	},
 	TaskLayerNotice {
 		stint: uuid::Uuid,
-		instruction: String,
+		notice: PodNotice,
 	},
 	GoalFeedback {
-		instruction: String,
+		notice: GoalNotice,
 	},
 	/// The bookkeeping of a Native step (#942): the Agent's state, this
 	/// step's instructions and deferred reads, and open markers. It holds no
@@ -1320,6 +1412,7 @@ impl ContextEvent {
 	/// tool may return it too, so only the journaled original tells what the
 	/// call returned.
 	pub fn is_elided_result(result: &Value) -> bool {
+		let result = crate::agent_result::payload(result);
 		result["elided"] == json!(true) && result["invocation"].is_string()
 	}
 
@@ -1337,6 +1430,7 @@ impl ContextEvent {
 	/// Whether this result is already a [`Self::revoked_result`]. Only its
 	/// contract marker counts: any tool may return the other fields.
 	pub fn is_revoked_result(result: &Value) -> bool {
+		let result = crate::agent_result::payload(result);
 		result["contract"] == REVOKED_RESULT_CONTRACT
 			&& result["revoked"] == json!(true)
 			&& result["invocation"].is_string()
@@ -1358,6 +1452,7 @@ impl ContextEvent {
 	/// Whether this result is already an [`Self::expired_result`]. Only its
 	/// contract marker counts: any tool may return the other fields.
 	pub fn is_expired_result(result: &Value) -> bool {
+		let result = crate::agent_result::payload(result);
 		result["contract"] == EXPIRED_RESULT_CONTRACT
 			&& result["expired"] == json!(true)
 			&& result["invocation"].is_string()
@@ -1417,6 +1512,7 @@ pub mod sources;
 
 pub mod journal_export;
 pub mod journal_query;
+pub mod lifecycle;
 pub mod policy;
 pub mod recovery;
 pub mod summary;
@@ -1431,6 +1527,10 @@ mod plugin_tools_tests;
 pub mod source;
 
 fn is_zero_u32(value: &u32) -> bool {
+	*value == 0
+}
+
+fn is_zero_u64(value: &u64) -> bool {
 	*value == 0
 }
 
@@ -1455,8 +1555,104 @@ mod memory_recall_legacy_tests {
 		// Assert
 		assert!(matches!(event, ContextEvent::MemoryRecall { .. }));
 		assert_eq!(written, json!({"kind":"memory_recall","sources":[]}));
-		let schema = serde_json::to_string(&schemars::schema_for!(ContextEvent)).unwrap();
-		assert!(!schema.contains("unavailable"));
+		let schema = json!(schemars::schema_for!(ContextEvent));
+		let recall = schema["oneOf"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|variant| &variant["properties"])
+			.find(|fields| fields["kind"]["const"] == "memory_recall")
+			.unwrap();
+		assert!(recall["sources"].is_object());
+		assert!(recall["unavailable"].is_null());
+	}
+
+	#[rstest]
+	fn authorization_rewrite_fields_default_omitted_and_roundtrip() {
+		use super::Context;
+		let default = Context::default();
+		let encoded = serde_json::to_value(&default).unwrap();
+		assert!(encoded.get("authorization_rewrites").is_none());
+		assert!(encoded.get("memory_recall_digests").is_none());
+		let decoded: Context = serde_json::from_value(encoded).unwrap();
+		assert_eq!(decoded.authorization_rewrites, 0);
+		assert!(decoded.memory_recall_digests.is_empty());
+
+		let mut changed = default;
+		changed.record_authorization_rewrite();
+		changed.memory_recall_digests.insert(1, "sha256:abc".into());
+		let stored = serde_json::to_value(&changed).unwrap();
+		assert_eq!(stored["authorization_rewrites"], json!(1));
+		assert_eq!(stored["memory_recall_digests"], json!({"1": "sha256:abc"}));
+		let roundtripped: Context = serde_json::from_value(stored).unwrap();
+		assert_eq!(roundtripped.authorization_rewrites, 1);
+		assert_eq!(
+			roundtripped
+				.memory_recall_digests
+				.get(&1)
+				.map(String::as_str),
+			Some("sha256:abc")
+		);
+	}
+
+	#[rstest]
+	fn withhold_reasoning_advances_counter_only_when_state_changes() {
+		use super::{Context, ContextEvent};
+		use crate::provider::{
+			ToolCall,
+			reasoning::{ChatTextField, Reasoning},
+		};
+		let call = |id: &str| ToolCall {
+			id: id.into(),
+			name: "workspace_read".into(),
+			arguments: json!({"id": id}),
+		};
+		let mut context = Context::default();
+		context.push(ContextEvent::Assistant {
+			provider_activity: vec![],
+			epoch: 1,
+			text: String::new(),
+			calls: vec!["a".into()],
+			reasoning: Some(Reasoning::ChatText {
+				field: ChatTextField::ReasoningContent,
+				text: "before".into(),
+			}),
+		});
+		context.push(ContextEvent::tool(call("a"), json!({"ok": true})));
+		context.withhold_reasoning_after_withheld_results();
+		assert_eq!(context.authorization_rewrites, 0);
+
+		context.history[1].event = ContextEvent::tool(call("a"), ContextEvent::revoked_result("a"));
+		context.push(ContextEvent::Assistant {
+			provider_activity: vec![],
+			epoch: 2,
+			text: String::new(),
+			calls: vec!["b".into()],
+			reasoning: Some(Reasoning::ChatText {
+				field: ChatTextField::ReasoningContent,
+				text: "secret".into(),
+			}),
+		});
+		context.withhold_reasoning_after_withheld_results();
+		assert_eq!(context.authorization_rewrites, 1);
+		context.withhold_reasoning_after_withheld_results();
+		assert_eq!(context.authorization_rewrites, 1);
+
+		// A newly added turn with reasoning after the withheld mark also advances once.
+		context.push(ContextEvent::Assistant {
+			provider_activity: vec![],
+			epoch: 3,
+			text: String::new(),
+			calls: vec!["c".into()],
+			reasoning: Some(Reasoning::ChatText {
+				field: ChatTextField::ReasoningContent,
+				text: "later secret".into(),
+			}),
+		});
+		context.withhold_reasoning_after_withheld_results();
+		assert_eq!(context.authorization_rewrites, 2);
+		context.withhold_reasoning_after_withheld_results();
+		assert_eq!(context.authorization_rewrites, 2);
 	}
 }
 
@@ -1469,7 +1665,7 @@ mod independent_reading_tests {
 		},
 		memory::{DeletionNotice, Evidence as MemoryEvidence},
 		projection::CacheScope,
-		provider::{InputFormat, ModelContext, ToolCall, ToolSpec, estimate::EstimateSnapshot},
+		provider::{InputFormat, ModelContext, ToolCall, ToolSpec},
 		registry::{
 			Entry,
 			bindings::{BindingOrigin, BindingSnapshot, Narrowing, QualifiedRef, ResolvedBinding},
@@ -1486,16 +1682,30 @@ mod independent_reading_tests {
 		let serialized = serde_json::to_value(&default).unwrap();
 		assert!(serialized.get("independent_pages").is_none());
 
-		let active = Context {
-			independent_pages: vec![("docs/scan.pdf".into(), 2)],
-			..Default::default()
-		};
-		assert!(active.is_independent_reading());
-		let stored = serde_json::to_value(&active).unwrap();
-		assert_eq!(stored["independent_pages"], json!([["docs/scan.pdf", 2]]));
-
+		let mut stored = serialized;
+		stored["independent_pages"] = json!([
+			["docs/scan.pdf", 2],
+			["Drive able-oak-abcd1234:/docs/book.pdf", 3]
+		]);
 		let decoded: Context = serde_json::from_value(stored).unwrap();
-		assert_eq!(decoded.independent_pages, vec![("docs/scan.pdf".into(), 2)]);
+		assert!(decoded.is_independent_reading());
+		assert_eq!(
+			decoded.unresolved_independent_pages,
+			vec![("docs/scan.pdf".into(), 2)]
+		);
+		assert_eq!(
+			decoded.independent_pages,
+			vec![(
+				crate::media::MediaSourceRef::drive("able-oak-abcd1234", "docs/book.pdf").unwrap(),
+				3
+			)]
+		);
+		let again: Context = serde_json::from_value(json!(decoded)).unwrap();
+		assert_eq!(again.independent_pages, decoded.independent_pages);
+		assert_eq!(
+			again.unresolved_independent_pages,
+			decoded.unresolved_independent_pages
+		);
 	}
 
 	#[test]
@@ -1520,7 +1730,10 @@ mod independent_reading_tests {
 			version: "1.0.0".into(),
 		};
 		let mut context = Context {
-			independent_pages: vec![("docs/scan.pdf".into(), 1)],
+			independent_pages: vec![(
+				crate::media::MediaSourceRef::drive("able-oak-abcd1234", "docs/scan.pdf").unwrap(),
+				1,
+			)],
 			legacy_summary: "prior reader summary".into(),
 			run_message_summary: "other participant said hi".into(),
 			run_message_summary_seq: 3,
@@ -1582,6 +1795,7 @@ mod independent_reading_tests {
 				id: Uuid::nil(),
 				revision: 1,
 			}],
+			documents: vec![],
 			content: Some(json!({"facts": ["peer transcription"]})),
 			legacy_unavailable: Default::default(),
 		});
@@ -1662,9 +1876,8 @@ mod independent_reading_tests {
 			window: 128_000,
 			instructions: "sys",
 			tools: &tools,
-			reply_room: 1024,
+
 			projection: &projection,
-			estimate: EstimateSnapshot::conservative(1),
 		};
 
 		let request = budget.request(&context, &pinned);

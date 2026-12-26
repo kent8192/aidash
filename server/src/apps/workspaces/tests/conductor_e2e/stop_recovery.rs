@@ -4,6 +4,7 @@
 //! Most scenarios hand work to one parked member (a `research` Participant
 //! waiting on a person's question), so the Conductor sleeps in a team wait and
 //! nothing else moves until the test acts.
+use super::conductor_requests::quoted_fields;
 use super::*;
 use aidash_domain::{RunState, WaitingState, context::ContextEvent};
 use aidash_server::authorization::services::execution::StepAuthority;
@@ -20,7 +21,7 @@ fn results(run: &Run, name: &str) -> Vec<Value> {
 	run.context
 		.events()
 		.filter_map(|event| match event {
-			ContextEvent::Tool { call, result, .. } if call.name == name => Some(result.clone()),
+			ContextEvent::Tool { call, result, .. } if call.name == name => Some(receipt(result)),
 			_ => None,
 		})
 		.collect()
@@ -231,20 +232,19 @@ fn source_plan() -> Value {
 
 /// A Conductor with an agreed Goal, parked on a question to the requester, so
 /// a test can drive its tools through `StepAuthority`.
+fn parked_script() -> Vec<Value> {
+	vec![
+		call("goal_propose", json!({"goal":"Check the report."})),
+		call("task_plan_read", json!({})),
+		call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"Anything else to add?"}),
+		),
+	]
+}
+
 async fn parked_conductor(fixture: &common::ApplicationFixture) -> (Scenario, Run) {
-	let scenario = Scenario::open(
-		fixture,
-		false,
-		vec![
-			call("goal_propose", json!({"goal":"Check the report."})),
-			call("task_plan_read", json!({})),
-			call(
-				"human_request",
-				json!({"kind":"QUESTION","prompt":"Anything else to add?"}),
-			),
-		],
-	)
-	.await;
+	let scenario = Scenario::open(fixture, false, parked_script()).await;
 	let root = scenario.until(RunPhase::Waiting).await;
 	(scenario, root)
 }
@@ -353,7 +353,15 @@ async fn a_task_plan_waits_for_the_roots_own_team_to_stop(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let (scenario, _child) = handed_over(&fixture, vec![]).await;
+	// The stop wakes the Conductor, which has nothing to do but ask.
+	let (scenario, child) = handed_over(
+		&fixture,
+		vec![call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"Shall I plan this as Tasks?"}),
+		)],
+	)
+	.await;
 	let root = conductor(&scenario).await;
 	let authority = StepAuthority::begin(&scenario.runtime, &root)
 		.await
@@ -370,7 +378,7 @@ async fn a_task_plan_waits_for_the_roots_own_team_to_stop(
 		.await
 		.unwrap_err();
 	assert!(
-		format!("{refused:?}").contains("own team is still running"),
+		refused.to_string().contains("own team is still running"),
 		"{refused:?}"
 	);
 	let stopped = authority
@@ -384,6 +392,12 @@ async fn a_task_plan_waits_for_the_roots_own_team_to_stop(
 		.unwrap();
 	assert_eq!(stopped["stopped"], true, "{stopped}");
 	assert_eq!(stopped["discarded"]["running_members"], 1, "{stopped}");
+	// A team still counts as running until its members' Runs have ended.
+	let probe = &scenario;
+	ticks_until(probe, "the member's Run ends", move || async move {
+		run_of(probe, child).await.phase() == RunPhase::Cancelled
+	})
+	.await;
 	let applied = authority
 		.task_plan_call(
 			&scenario.runtime,
@@ -407,7 +421,9 @@ async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let (scenario, root) = parked_conductor(&fixture).await;
+	enable_duty_webhooks(&fixture.application).await;
+	let scenario = Scenario::open_in_named_space(&fixture, parked_script()).await;
+	let root = scenario.until(RunPhase::Waiting).await;
 	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
 	let (status, mode) = admin
 		.send(
@@ -434,6 +450,17 @@ async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
 	let card: Uuid =
 		serde_json::from_value(scenario.card().await["task_plan"]["cards"]["source"].clone())
 			.unwrap();
+	let (status, detail) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{card}"),
+	)
+	.await;
+	assert_eq!(status, 200, "{detail}");
+	assert_eq!(
+		detail["thread"]["scratch_space_id"],
+		json!(scenario.space.unwrap())
+	);
 	assert_eq!(mode_of(&scenario, card).await.as_deref(), Some("dont_ask"));
 	let members: Vec<Uuid> =
 		sqlx::query_scalar("SELECT id FROM threads WHERE card_thread_id = $1 AND id <> $1")
@@ -442,6 +469,80 @@ async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
 			.await
 			.unwrap();
 	assert!(!members.is_empty(), "the Task's team has a member Thread");
+	// A planned worker has an intermediate Card without its own Conductor.
+	// Its booking must address the root Run, not the worker that books it.
+	let (status,duty)=common::post(&scenario.app,&scenario.token,&format!("/api/threads/{}/duties",scenario.thread),
+        json!({"title":"Plan updates","mission":"Check the report.","procedure":"Read the report.","goal":"Check the report.","agent":{"id":"research","version":"1.0.0"},"trigger":{"kind":"interval","every_seconds":3600}})).await;
+	assert_eq!(status, 200, "{duty}");
+	let (status, trigger) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/duties/{}/triggers", duty["id"].as_str().unwrap()),
+		json!({"kind":"webhook"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{trigger}");
+	let hook = trigger;
+	let trigger: Uuid = serde_json::from_value(hook["id"].clone()).unwrap();
+	let worker = scenario
+		.runtime
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|r| members.contains(&r.thread_id))
+		.unwrap();
+	common::duty_tools::book(&scenario.runtime.store, &worker, trigger)
+		.await
+		.unwrap();
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let target: (Uuid, Uuid) = sqlx::query_as(
+		&Query::select()
+			.columns(["task_id", "run_id"].map(Alias::new))
+			.from(Alias::new("duty_bookings"))
+			.and_where(Expr::col("trigger_id").eq(Expr::value(trigger)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(scenario.runtime.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(target, (root.task_id, root.id));
+	// The event wakes that Conductor, once, although the worker booked it.
+	let deliver = || {
+		send_event(
+			&scenario.app,
+			hook["url"].as_str().unwrap(),
+			hook["secret"].as_str().unwrap(),
+			br#"{"conclusion":"success"}"#,
+		)
+	};
+	let (status, delivered) = deliver().await;
+	assert_eq!(status, 200, "{delivered}");
+	assert_eq!(delivered["outcome"], "delivered", "{delivered}");
+	let wakes = |run: Uuid| {
+		let driver = scenario.runtime.store.pool.fixture_driver();
+		async move {
+			sqlx::query_scalar::<_, String>("SELECT reason FROM run_activations WHERE run_id = $1")
+				.bind(run)
+				.fetch_all(driver)
+				.await
+				.unwrap()
+				.into_iter()
+				.filter(|reason| reason.starts_with("duty_event:"))
+				.collect::<Vec<_>>()
+		}
+	};
+	let wake = format!("duty_event:{}", delivered["event_id"].as_str().unwrap());
+	assert_eq!(wakes(root.id).await, [wake.clone()]);
+	assert!(wakes(worker.id).await.is_empty());
+	// The booking is spent: the same event sent again reaches neither.
+	let (status, again) = deliver().await;
+	assert_eq!(status, 200, "{again}");
+	assert_eq!(wakes(root.id).await, [wake]);
+	assert!(wakes(worker.id).await.is_empty());
 	for member in members {
 		assert_eq!(
 			mode_of(&scenario, member).await.as_deref(),
@@ -491,7 +592,7 @@ async fn an_active_task_plan_refuses_team_work_and_a_local_stop_ends_its_member(
 			.await
 			.unwrap_err();
 		assert!(
-			format!("{refused:?}").contains("Task Plan has active Tasks"),
+			refused.to_string().contains("Task Plan has active Tasks"),
 			"{operation}: {refused:?}"
 		);
 	}
@@ -544,6 +645,10 @@ async fn an_active_task_plan_refuses_team_work_and_a_local_stop_ends_its_member(
 		read["plan"]["entries"]["source"]["execution"], "stopped",
 		"{read}"
 	);
+	assert_eq!(
+		read["plan"]["entries"]["source"]["execution_reason"], "The report was withdrawn.",
+		"{read}"
+	);
 	let tasks: Vec<String> = sqlx::query_scalar(
 		"SELECT tk.status::text FROM tasks tk JOIN threads t ON t.id = tk.thread_id \
 		 WHERE t.card_thread_id = $1 AND t.id <> $1",
@@ -556,6 +661,243 @@ async fn an_active_task_plan_refuses_team_work_and_a_local_stop_ends_its_member(
 }
 
 // --- #1441 through the real worker ---
+
+/// A shared cursor must cover the earlier handoff and the watched team result
+/// even when 58 unrelated cancellations follow both before the lease (#2008).
+#[rstest::rstest]
+#[case::team_only(false)]
+#[case::handoff_then_team(true)]
+#[tokio::test]
+async fn team_wait_events_wake_the_conductor_once_past_the_window(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+	#[case] with_handoff: bool,
+) {
+	use aidash_server::database::native::query_scalar;
+	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+
+	let (scenario, child) = handed_over(&fixture, vec![]).await;
+	let store = &scenario.runtime.store;
+	// Keep the real Entry Point Task for the authorized handoff lookup.
+	let member = if with_handoff {
+		let member = Uuid::new_v4();
+		let pending = common::fixture_json_set(
+			Expr::col("pending").into(),
+			&["recovery", "handoff_task"],
+			json!(child),
+		);
+		let pending =
+			common::fixture_json_set(pending, &["recovery", "team_tasks"], json!([member]));
+		let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		common::update_fixture_pending(&mut tx, scenario.run, pending).await;
+		tx.commit().await.unwrap();
+		member
+	} else {
+		child
+	};
+	let before = conductor(&scenario).await;
+	let (_, cursor) = task_wait(&before).unwrap();
+	assert!(before.recovery.team_wait);
+	assert_eq!(before.recovery.team_tasks, [member]);
+	assert_eq!(before.recovery.handoff_task, with_handoff.then_some(child));
+	assert!(store.lease_run(Uuid::new_v4(), 30).await.unwrap().is_none());
+
+	// Publish the activation burst while both the member and the Conductor are parked.
+	// The scheduler coalesces notifications for two seconds.
+	let created_at = Utc::now() - Span::seconds(5);
+	let mut insert = Query::insert();
+	insert
+		.into_table(Alias::new("run_activations"))
+		.columns(["run_id", "run_revision", "reason", "tenant", "created_at"].map(Alias::new))
+		.returning_col(Alias::new("generation"));
+	let mut watched = Vec::new();
+	if with_handoff {
+		watched.push((child, "COMPLETED"));
+	}
+	watched.push((member, "CANCELLED"));
+	for (task, status) in watched
+		.iter()
+		.copied()
+		.chain((0..58).map(|_| (Uuid::new_v4(), "CANCELLED")))
+	{
+		insert.values_panic([
+			Expr::value(before.id),
+			Expr::value(before.revision),
+			Expr::value(format!("thread_task:{task}:{status}")),
+			Expr::value("acme"),
+			Expr::value(created_at),
+		]);
+	}
+	let mut generations = query_scalar::<i64>(&insert.to_string(PostgresQueryBuilder))
+		.scalar_all(store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	assert_eq!(generations.len(), watched.len() + 58);
+	generations.sort_unstable();
+	assert!(generations[0] > cursor as i64);
+	let last_watched = generations[watched.len() - 1];
+
+	assert!(worker(&scenario).worker_once().await.unwrap());
+	let resumed = conductor(&scenario).await;
+	assert!(
+		!resumed.recovery.team_wait,
+		"the first lease must end the wait"
+	);
+	assert!(resumed.recovery.team_tasks.is_empty());
+	assert_eq!(resumed.recovery.handoff_task, None);
+	assert_eq!(resumed.recovery.thread_event_cursor, Some(last_watched));
+	let wake = resumed.state.tool().unwrap().wait_result.as_ref().unwrap();
+	assert_eq!(wake["reason"], "thread_event");
+	assert_eq!(wake["has_more"], false);
+	let changes = wake["changes"].as_array().unwrap();
+	assert_eq!(changes.len(), watched.len(), "{wake}");
+	for (change, (task, status)) in changes.iter().zip(watched) {
+		assert_eq!(change["task_id"], json!(task));
+		assert_eq!(change["status"], status);
+	}
+
+	// Re-arm the same watch at the cursor saved by the worker. Neither the
+	// consumed event nor the newer siblings should make another lease due.
+	let token = Uuid::new_v4();
+	let mut next = store.lease_run(token, 30).await.unwrap().unwrap();
+	assert_eq!(next.id, before.id);
+	next.recovery.team_wait = true;
+	next.recovery.team_tasks = before.recovery.team_tasks;
+	next.recovery.handoff_task = before.recovery.handoff_task;
+	next.state = before.state;
+	let RunState::Waiting(wait) = &mut next.state else {
+		panic!("expected a wait")
+	};
+	let WaitingState::TaskWait { cursor, .. } = wait.as_mut() else {
+		panic!("expected a Task wait")
+	};
+	*cursor = next.recovery.thread_event_cursor.unwrap();
+	let saved = store
+		.save_run(
+			&TEST_FIXTURE,
+			&next,
+			token,
+			aidash_domain::run_state::RunEventKind::WaitingForTeam,
+		)
+		.await
+		.unwrap();
+	let restarted = worker(&scenario);
+	assert!(!restarted.worker_once().await.unwrap());
+	assert_eq!(conductor(&scenario).await.revision, saved.revision);
+	assert!(store.lease_run(Uuid::new_v4(), 30).await.unwrap().is_none());
+}
+
+/// Repeated terminal activations of a pending handoff must not fill the window
+/// ahead of an older watched member and let `handoff_only` advance past it (#2008).
+#[rstest::rstest]
+#[tokio::test]
+async fn older_member_survives_a_handoff_burst_and_both_deliver_once(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_server::database::native::query_scalar;
+	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+
+	let (scenario, child) = handed_over(&fixture, vec![]).await;
+	let store = &scenario.runtime.store;
+	let member = Uuid::new_v4();
+	let pending = common::fixture_json_set(
+		Expr::col("pending").into(),
+		&["recovery", "handoff_task"],
+		json!(child),
+	);
+	let pending = common::fixture_json_set(pending, &["recovery", "team_tasks"], json!([member]));
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	common::update_fixture_pending(&mut tx, scenario.run, pending).await;
+	tx.commit().await.unwrap();
+
+	let before = conductor(&scenario).await;
+	let (_, cursor) = task_wait(&before).unwrap();
+	assert!(before.recovery.team_wait);
+	assert_eq!(before.recovery.team_tasks, [member]);
+	assert_eq!(before.recovery.handoff_task, Some(child));
+
+	let created_at = Utc::now() - Span::seconds(5);
+	let mut insert = Query::insert();
+	insert
+		.into_table(Alias::new("run_activations"))
+		.columns(["run_id", "run_revision", "reason", "tenant", "created_at"].map(Alias::new))
+		.returning_col(Alias::new("generation"));
+	insert.values_panic([
+		Expr::value(before.id),
+		Expr::value(before.revision),
+		Expr::value(format!("thread_task:{member}:CANCELLED")),
+		Expr::value("acme"),
+		Expr::value(created_at),
+	]);
+	for status in std::iter::repeat_n("FAILED", 34).chain(std::iter::once("COMPLETED")) {
+		insert.values_panic([
+			Expr::value(before.id),
+			Expr::value(before.revision),
+			Expr::value(format!("thread_task:{child}:{status}")),
+			Expr::value("acme"),
+			Expr::value(created_at),
+		]);
+	}
+	let mut generations = query_scalar::<i64>(&insert.to_string(PostgresQueryBuilder))
+		.scalar_all(store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	assert_eq!(generations.len(), 36);
+	generations.sort_unstable();
+	assert!(generations[0] > cursor as i64);
+	let last_handoff = *generations.last().unwrap();
+
+	assert!(worker(&scenario).worker_once().await.unwrap());
+	let resumed = conductor(&scenario).await;
+	assert!(
+		!resumed.recovery.team_wait,
+		"the older watched member must not be left waiting behind the handoff burst"
+	);
+	assert!(resumed.recovery.team_tasks.is_empty());
+	assert_eq!(resumed.recovery.handoff_task, None);
+	assert_eq!(resumed.recovery.thread_event_cursor, Some(last_handoff));
+	let wake = resumed.state.tool().unwrap().wait_result.as_ref().unwrap();
+	assert_eq!(wake["reason"], "thread_event");
+	assert_eq!(wake["has_more"], false);
+	let changes = wake["changes"].as_array().unwrap();
+	assert_eq!(changes.len(), 2, "{wake}");
+	assert_eq!(changes[0]["task_id"], json!(member));
+	assert_eq!(changes[0]["status"], "CANCELLED");
+	assert_eq!(changes[1]["task_id"], json!(child));
+	assert_eq!(changes[1]["status"], "COMPLETED");
+
+	// A fresh Worker at the saved cursor sees no pending member or duplicate delivery.
+	let token = Uuid::new_v4();
+	let mut next = store.lease_run(token, 30).await.unwrap().unwrap();
+	assert_eq!(next.id, before.id);
+	next.recovery.team_wait = true;
+	next.recovery.team_tasks = before.recovery.team_tasks;
+	next.recovery.handoff_task = before.recovery.handoff_task;
+	next.state = before.state;
+	let RunState::Waiting(wait) = &mut next.state else {
+		panic!("expected a wait")
+	};
+	let WaitingState::TaskWait { cursor, .. } = wait.as_mut() else {
+		panic!("expected a Task wait")
+	};
+	*cursor = next.recovery.thread_event_cursor.unwrap();
+	let saved = store
+		.save_run(
+			&TEST_FIXTURE,
+			&next,
+			token,
+			aidash_domain::run_state::RunEventKind::WaitingForTeam,
+		)
+		.await
+		.unwrap();
+	let restarted = worker(&scenario);
+	assert!(!restarted.worker_once().await.unwrap());
+	assert_eq!(conductor(&scenario).await.revision, saved.revision);
+	assert!(store.lease_run(Uuid::new_v4(), 30).await.unwrap().is_none());
+}
 
 /// A team wait that resumes without news is not scheduled again: the first
 /// `wake_at` and cursor stay, no activation row is added, and the Conductor
@@ -961,6 +1303,89 @@ async fn a_conductor_waits_out_a_provider_outage_without_losing_its_team(
 	scenario.until(RunPhase::Completed).await;
 }
 
+/// The reply to a turn that only catches up on Run messages. A return and the
+/// user's restart message can cross a page boundary; that turn has its own reads
+/// and summary and must not consume the next handoff or the Goal verdict.
+fn catch_up_reply(read: &mut std::collections::BTreeSet<String>, body: &Value) -> Option<Value> {
+	let context = common::captured_context(body);
+	let snapshot = &context["snapshot"];
+	if !snapshot["turn_instructions"]
+		.to_string()
+		.contains("Run-message catch-up")
+	{
+		return None;
+	}
+	let page = snapshot["run_messages"].as_array().into_iter().flatten();
+	let references = page
+		.filter(|m| m["requires_thread_read"] == true)
+		.map(|m| &m["record"]["id"])
+		.chain(
+			snapshot["deferred_run_message_reads"]
+				.as_array()
+				.into_iter()
+				.flatten(),
+		);
+	for id in references {
+		if read.insert(id.as_str().expect("message id").to_owned()) {
+			return Some(call("thread_read", json!({"kind":"message","id":id})));
+		}
+	}
+	Some(say(
+		"Check the report again after restarting the stopped worker.",
+	))
+}
+
+/// Whether a member of the team, not its Conductor, asks for this reply.
+fn from_member(body: &Value) -> bool {
+	body["tools"].as_array().is_some_and(|tools| {
+		tools
+			.iter()
+			.any(|tool| tool["function"]["name"] == "work_return")
+	})
+}
+
+pub(super) fn script_restarting_worker(s: &Scenario) {
+	let mut read = std::collections::BTreeSet::new();
+	let mut returned = false;
+	s.respond_with(move |body| {
+		if let Some(reply) = catch_up_reply(&mut read, body) {
+			return Some(reply);
+		}
+		from_member(body).then(|| {
+			let content = if std::mem::replace(&mut returned, true) {
+				"Report checked."
+			} else {
+				"First pass complete."
+			};
+			call("work_return", json!({"content":content}))
+		})
+	});
+}
+
+// An assignment still held at cancellation would stop the whole team (ADR 0216).
+pub(super) async fn wait_for_return(s: &Scenario, task: Uuid) {
+	ticks_until(s, "the worker returned its assignment", || async {
+		let member = run_of(s, task).await;
+		// A successful return parks at the Tool Call. Its context result is
+		// appended only when the next assignment wakes the member.
+		if member.recovery.team_wait
+			&& let RunState::Waiting(wait) = &member.state
+			&& let WaitingState::TaskWait {
+				resume: aidash_domain::run_state::ResumeState::ToolCall(call),
+				..
+			} = wait.as_ref()
+		{
+			call.response
+				.tool_calls
+				.get(call.cursor)
+				.is_some_and(|tool| tool.name == "work_return")
+		} else {
+			false
+		}
+	})
+	.await;
+}
+
 async fn cancel_member(scenario: &Scenario, task: Uuid) {
 	let old_run = run_of(scenario, task).await;
 	let (status, stopped) = common::post(
@@ -1013,17 +1438,24 @@ async fn restarting_before_the_first_ask_keeps_only_undelivered_seat_instruction
 				"work_handoff",
 				json!({"instruction":"Check the report again."}),
 			),
-			ask(first_question),
-			call("work_return", json!({"content":"Subtotal checked."})),
-			ask(second_question),
-			call("work_return", json!({"content":"Grand total checked."})),
-			call("work_return", json!({"content":"Report checked."})),
 			say("The worker checked the report."),
 			say(r#"{"verdict":"met","reason":"The worker checked the report."}"#),
 		],
 		Start::Playbook(book, true),
 	)
 	.await;
+	let mut read = std::collections::BTreeSet::new();
+	let mut members = VecDeque::from([
+		ask(first_question),
+		call("work_return", json!({"content":"Subtotal checked."})),
+		ask(second_question),
+		call("work_return", json!({"content":"Grand total checked."})),
+		call("work_return", json!({"content":"Report checked."})),
+	]);
+	scenario.respond_with(move |body| {
+		catch_up_reply(&mut read, body)
+			.or_else(|| from_member(body).then(|| members.pop_front()).flatten())
+	});
 	scenario.advance_until(|r| r.recovery.team_wait).await;
 	let card = scenario.card().await;
 	let worker = card["participants"]
@@ -1102,14 +1534,15 @@ async fn a_fresh_restart_replaces_the_stopped_worker_with_a_new_task(
 				"work_handoff",
 				json!({"instruction":"Check the report again."}),
 			),
-			call("work_return", json!({"content":"Report checked."})),
 			say("The worker checked the report."),
 			say(r#"{"verdict":"met","reason":"The worker checked the report."}"#),
 		],
 	)
 	.await;
+	script_restarting_worker(&scenario);
 	let first = scenario.advance_until(|r| r.recovery.team_wait).await;
 	let old_task = first.recovery.team_tasks[0];
+	wait_for_return(&scenario, old_task).await;
 	cancel_member(&scenario, old_task).await;
 	scenario
 		.followup("The worker stopped. Start it again from scratch.")
@@ -1247,8 +1680,12 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 		.context
 		.events()
 		.filter(|event| {
-			matches!(event,
-		ContextEvent::GoalFeedback{instruction} if instruction.contains("You still hold work."))
+			matches!(
+				event,
+				ContextEvent::GoalFeedback {
+					notice: aidash_domain::agent_result::GoalNotice::HoldingWork { .. }
+				}
+			)
 		})
 		.count();
 	assert_eq!(notices, 2);
@@ -1267,7 +1704,16 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 			.unwrap()
 			.into_iter()
 			.filter(|input| input.idempotency_key.starts_with(&prefix))
-			.map(|input| serde_json::from_str::<Value>(&input.content).unwrap())
+			.map(|input| {
+				assert!(
+					input
+						.content
+						.contains("Ended without work_return; the host returned its last message."),
+					"{}",
+					input.content
+				);
+				quoted_fields(&input.content, "host_returned").unwrap()
+			})
 			.collect::<Vec<_>>()
 	};
 	if corrected {
@@ -1320,8 +1766,7 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 		host_returns().await,
 		[json!({
 			"returned_by":"host",
-			"completion_message_id":completion,
-			"notice":"Ended without work_return; the host returned its last message."
+			"completion_message_id":completion
 		})]
 	);
 	scenario.responses.lock().unwrap().push_front(call(
@@ -1444,4 +1889,107 @@ async fn orphaned_work_with_an_empty_answer_overrides_a_done_declaration(
 		"ended without work_return and without a final message"
 	);
 	assert_eq!(read["results"], json!([]));
+}
+
+/// A worker stops after `goal_propose` committed its change and before the call's
+/// journal row was written. The next worker answers from Aidash's record: nobody is
+/// asked and the Goal is not proposed twice (ADR 0258).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_stopped_workers_goal_proposal_is_settled_from_aidashs_record(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// Arrange: the write that finishes the journal row does not return.
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			say("The goal is agreed."),
+		],
+	)
+	.await;
+	let pool = scenario.runtime.store.pool.fixture_driver();
+	let owner = common::owner_pool(pool).await;
+	sqlx::raw_sql(
+		"CREATE FUNCTION hold_finished_call() RETURNS trigger LANGUAGE plpgsql AS $$
+		 BEGIN PERFORM pg_sleep(120); RETURN NEW; END $$;
+		 CREATE TRIGGER hold_finished_call BEFORE UPDATE ON invocations FOR EACH ROW
+		 WHEN (NEW.status = 'COMPLETED' AND NEW.tool = 'goal_propose')
+		 EXECUTE FUNCTION hold_finished_call();",
+	)
+	.execute(&owner)
+	.await
+	.unwrap();
+	let held = "SELECT pid FROM pg_stat_activity WHERE datname = current_database() \
+		AND wait_event = 'PgSleep'";
+	let stopping = worker(&scenario);
+
+	// Act: drop the worker while its write waits, and end its connection so that
+	// the write never lands.
+	tokio::select! {
+		() = async { loop { tick(&stopping).await } } => unreachable!(),
+		() = async {
+			for _ in 0..1200 {
+				if sqlx::query_scalar::<_, i32>(held)
+					.fetch_optional(pool)
+					.await
+					.unwrap()
+					.is_some()
+				{
+					return;
+				}
+				tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+			}
+			panic!("the finished call was never written");
+		} => {}
+	}
+	sqlx::query(&format!(
+		"SELECT pg_terminate_backend(pid) FROM ({held}) AS held"
+	))
+	.execute(pool)
+	.await
+	.unwrap();
+	sqlx::raw_sql(
+		"DROP TRIGGER hold_finished_call ON invocations; DROP FUNCTION hold_finished_call();",
+	)
+	.execute(&owner)
+	.await
+	.unwrap();
+	let mut tx = deployment(&scenario).await;
+	sqlx::query("UPDATE run_leases SET until = now() - interval '1 second' WHERE run_id = $1")
+		.bind(scenario.run)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let run = scenario
+		.advance_until(|run| !results(run, "goal_propose").is_empty())
+		.await;
+
+	// Assert
+	assert_eq!(
+		results(&run, "goal_propose"),
+		[json!({"goal":"Check the report."})]
+	);
+	let mut tx = deployment(&scenario).await;
+	let asked: i64 = sqlx::query_scalar("SELECT count(*) FROM human_requests WHERE run_id = $1")
+		.bind(scenario.run)
+		.fetch_one(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(
+		asked, 0,
+		"Aidash's record settled the call without a person"
+	);
+	let records: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM subnode_operation_receipts WHERE run_id = $1 AND call_key LIKE '%:call'",
+	)
+	.bind(scenario.run)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(records, 1, "the change was committed once");
 }

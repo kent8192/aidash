@@ -16,8 +16,8 @@ use aidash_domain::{
 use async_trait::async_trait;
 use reinhardt::query::ColumnRef::Asterisk;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, LockBehavior, LockType, PostgresQueryBuilder, Query,
-	QueryStatementBuilder as _, SimpleExpr,
+	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	SimpleExpr,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -126,6 +126,21 @@ pub(crate) struct GrantSession<'a, const NOWAIT: bool> {
 	pub access: &'a mut Access,
 }
 
+impl<const NOWAIT: bool> GrantSession<'_, NOWAIT> {
+	/// How to ask for the grant of `run`. A Card Writer's pass holds its Card's
+	/// Thread by now, which ranks after the grant, so it must not wait (ADR 0256).
+	fn behavior(&mut self, run: Uuid) -> Option<crate::database::lock_order::NonBlocking> {
+		if NOWAIT {
+			return Some(crate::database::lock_order::NonBlocking::Nowait);
+		}
+		crate::database::lock_order::late(
+			self.access.tx.native_mut(),
+			crate::database::lock_order::LockResource::AuthorizationExecution,
+			&[crate::database::lock_order::LockKey::Uuid(run)],
+		)
+	}
+}
+
 #[async_trait]
 impl ExecutionGrantRepository for Grants<'_> {
 	fn node_id(&self) -> &str {
@@ -142,6 +157,14 @@ impl ExecutionGrantRepository for Grants<'_> {
 		.await
 		.map(|grant| grant.map(Into::into))
 		.map_err(Into::into)
+	}
+	async fn is_external_agent_seat(&self, run: Uuid) -> Result<bool> {
+		let scope = TenancyScope::Deployment(DeploymentScopeReason::RunTenant);
+		let mut tx = self.store.pool.begin(&scope).await?;
+		let is_ext =
+			crate::apps::execution::models::Run::is_external_agent_seat_in(&mut *tx, run).await?;
+		tx.commit().await?;
+		Ok(is_ext)
 	}
 }
 
@@ -187,25 +210,39 @@ impl<const NOWAIT: bool> ExecutionGrantSession for GrantSession<'_, NOWAIT> {
 				aidash_application::ports::accounts::Recheck::Online,
 			)
 			.await?;
-			let mut select = Grant::select(run);
-			select.lock(LockType::Share);
-			if NOWAIT {
-				select.lock_behavior(LockBehavior::Nowait);
-			}
-			crate::database::native::query_as(&select.to_string(PostgresQueryBuilder))
-				.fetch_one(&mut **self.access.tx)
-				.await
+			let select = Grant::select(run);
+			let behavior = self.behavior(run);
+			crate::database::lock_order::queries::query_one_as(
+				&mut **self.access.tx,
+				crate::database::lock_order::LockResource::AuthorizationExecution,
+				vec![crate::database::lock_order::LockKey::Uuid(run)],
+				crate::database::lock_order::LockMode::Share,
+				behavior,
+				select,
+			)
+			.await
 		}
 		.await;
 		result.map(Into::into).map_err(Into::into)
 	}
 	async fn optional_grant(&mut self, run: Uuid) -> Result<Option<ExecutionGrant>> {
-		let mut select = Grant::select(run);
-		select.lock(LockType::Share);
-		crate::database::native::query_as::<Grant>(&select.to_string(PostgresQueryBuilder))
-			.fetch_optional(&mut **self.access.tx)
+		let select = Grant::select(run);
+		let behavior = self.behavior(run);
+		crate::database::lock_order::queries::query_optional_as::<Grant>(
+			&mut **self.access.tx,
+			crate::database::lock_order::LockResource::AuthorizationExecution,
+			vec![crate::database::lock_order::LockKey::Uuid(run)],
+			crate::database::lock_order::LockMode::Share,
+			behavior,
+			select,
+		)
+		.await
+		.map(|grant| grant.map(Into::into))
+		.map_err(Into::into)
+	}
+	async fn is_external_agent_seat(&mut self, run: Uuid) -> Result<bool> {
+		crate::apps::execution::models::Run::is_external_agent_seat_in(&mut **self.access.tx, run)
 			.await
-			.map(|grant| grant.map(Into::into))
 			.map_err(Into::into)
 	}
 	async fn local_origin(&mut self, task: Uuid) -> Result<Option<TaskOrigin>> {

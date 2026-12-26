@@ -2,7 +2,8 @@
 use crate::apps::registry::workbench::models::{AgentDraft, AgentTestLimit, AgentTestSession};
 use crate::{authorization::identity::Actor, store::Store};
 use aidash_application::{
-	Result,
+	OutsideTx, Result,
+	outside_tx::Within,
 	ports::registry::workbench::sandbox::{Approver, SandboxRepository, SandboxScope},
 };
 use aidash_domain::{
@@ -14,7 +15,8 @@ use aidash_domain::{
 	},
 };
 use async_trait::async_trait;
-use reinhardt::db::backends::TransactionExecutor;
+use futures_util::future::BoxFuture;
+use std::marker::PhantomData;
 use uuid::Uuid;
 pub(crate) struct Repository {
 	pub(crate) store: Store,
@@ -24,9 +26,9 @@ pub(crate) struct Repository {
 	/// transaction has rolled back.
 	pub(crate) tenant_actions: super::authority::TenantActions,
 }
-struct Scope {
+struct Scope<'t> {
 	node_id: String,
-	tx: crate::database::native::Transaction,
+	tx: &'t mut crate::database::native::Transaction,
 	actor: Actor,
 	tenant_actions: super::authority::TenantActions,
 	ceilings: TestLimitCeilings,
@@ -48,17 +50,47 @@ impl SandboxRepository for Repository {
 			limits.clone().into();
 		crate::http::validate(&native).map_err(Into::into)
 	}
-	async fn begin(&self) -> Result<Box<dyn SandboxScope + '_>> {
-		self.tenant_actions.check_binding(&self.store.pool).await?;
-		Ok(Box::new(Scope {
-			tx: self.store.pool.begin(&self.actor.tenancy()?).await?,
-			actor: self.actor.clone(),
-			tenant_actions: self.tenant_actions.clone(),
-			node_id: self.node_id.clone(),
-			ceilings: self.store.test_limit_ceilings,
-			tenant_secrets: self.store.tenant_secrets.clone(),
-			capabilities: self.store.capabilities.clone(),
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn SandboxScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		let pool = &self.store.pool;
+		let actor = self.actor.clone();
+		let tenant_actions = self.tenant_actions.clone();
+		let node_id = self.node_id.clone();
+		let ceilings = self.store.test_limit_ceilings;
+		let tenant_secrets = self.store.tenant_secrets.clone();
+		let capabilities = self.store.capabilities.clone();
+		Box::pin(async move {
+			tenant_actions.check_binding(pool).await?;
+			let tenancy = actor.tenancy()?;
+			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
+				Box::pin(async move {
+					let mut scope = Scope {
+						tx,
+						actor,
+						tenant_actions,
+						node_id,
+						ceilings,
+						tenant_secrets,
+						capabilities,
+					};
+					work(&mut scope, PhantomData)
+						.await
+						.map_err(crate::Error::from)
+				})
+			})
+			.await
+			.map_err(Into::into)
+		})
 	}
 	async fn purge(&self) -> Result<u64> {
 		crate::apps::registry::workbench::services::test::purge_expired(&self.store.pool)
@@ -67,14 +99,14 @@ impl SandboxRepository for Repository {
 	}
 }
 #[async_trait]
-impl SandboxScope for Scope {
+impl SandboxScope for Scope<'_> {
 	async fn draft(&mut self, id: Uuid, lock: bool) -> Result<Draft> {
-		Ok(AgentDraft::read(&mut self.tx, id, lock).await?.into())
+		Ok(AgentDraft::read(self.tx, id, lock).await?.into())
 	}
 	async fn authorize_draft(&mut self, draft: &Draft, action: &str, shares: bool) -> Result<()> {
 		let policy = self.tx.pool().dashboard_policy();
 		aidash_application::registry::workbench::authorize(
-			&mut crate::bootstrap::draft_authority_scope(&mut self.tx, &self.actor, policy),
+			&mut crate::bootstrap::draft_authority_scope(self.tx, &self.actor, policy),
 			draft,
 			action,
 			shares,
@@ -84,7 +116,7 @@ impl SandboxScope for Scope {
 	async fn authorize_tenant(&mut self, tenant: &str, action: &str, id: &str) -> Result<()> {
 		let policy = self.tx.pool().dashboard_policy();
 		self.tenant_actions
-			.require(&mut self.tx, policy.as_ref(), tenant, action, id)
+			.require(self.tx, policy.as_ref(), tenant, action, id)
 			.await
 			.map_err(Into::into)
 	}
@@ -93,33 +125,26 @@ impl SandboxScope for Scope {
 		Ok(self.ceilings.effective(stored))
 	}
 	async fn stored_limits(&mut self, tenant: &str) -> Result<TestLimits> {
-		Ok(AgentTestLimit::locked(&mut self.tx, tenant).await?.into())
+		Ok(AgentTestLimit::locked(self.tx, tenant).await?.into())
 	}
 	async fn save_limits(&mut self, limits: &TestLimits) -> Result<TestLimits> {
-		Ok(AgentTestLimit::save(&mut self.tx, &limits.clone().into())
+		Ok(AgentTestLimit::save(self.tx, &limits.clone().into())
 			.await?
 			.into())
 	}
 	async fn session(&mut self, id: Uuid, lock: bool) -> Result<TestSession> {
-		AgentTestSession::read(&mut self.tx, id, lock)
+		AgentTestSession::read(self.tx, id, lock)
 			.await
 			.map_err(Into::into)
 	}
 	async fn sessions(&mut self, draft: Uuid) -> Result<Vec<TestSession>> {
-		AgentTestSession::page(&mut self.tx, draft)
+		AgentTestSession::page(self.tx, draft)
 			.await
 			.map_err(Into::into)
 	}
 	async fn stop(&mut self, id: Uuid) -> Result<TestSession> {
-		AgentTestSession::stop(&mut self.tx, id)
+		AgentTestSession::stop(self.tx, id)
 			.await
-			.map_err(Into::into)
-	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		Box::new(self.tx)
-			.commit()
-			.await
-			.map_err(crate::Error::from)
 			.map_err(Into::into)
 	}
 	fn approver(&self) -> Option<Approver> {
@@ -136,11 +161,13 @@ impl SandboxScope for Scope {
 	}
 	async fn approval_policy(&mut self) -> Result<PolicyBundle> {
 		let Actor::Subject(identity) = &self.actor else {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let policy = self.tx.pool().dashboard_policy();
 		Ok(identity
-			.lock_native(&mut self.tx, false, policy.as_ref())
+			.lock_native(self.tx, false, policy.as_ref())
 			.await?
 			.bundle)
 	}
@@ -158,7 +185,7 @@ impl SandboxScope for Scope {
 		id: Uuid,
 		scenario: serde_json::Value,
 	) -> Result<TestSession> {
-		AgentTestSession::complete_listing(&mut self.tx, id, scenario)
+		AgentTestSession::complete_listing(self.tx, id, scenario)
 			.await
 			.map_err(Into::into)
 	}

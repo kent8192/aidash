@@ -18,11 +18,12 @@ use aidash_domain::{
 	},
 };
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use uuid::Uuid;
 #[async_trait]
-pub trait HomeScope: Send + Sized {
+pub trait HomeScope: Send {
 	fn identity(&self) -> ExecutionPrincipal;
 	/// Whether the acting identity is a human user (`SubjectKind::User`), not an Agent or Service.
 	fn is_human(&self) -> bool;
@@ -56,6 +57,8 @@ pub trait HomeScope: Send + Sized {
 	/// Record on the Task's Thread that a person declined a call of a remote Run.
 	async fn call_declined(&mut self, thread: Uuid, event: Value) -> Result<()>;
 	async fn binding(&mut self, grant: Uuid) -> Result<Option<HomeBinding>>;
+	/// [`Self::binding`] for a caller that goes on to write what the binding keeps.
+	async fn binding_for_update(&mut self, grant: Uuid) -> Result<Option<HomeBinding>>;
 	async fn grants(&mut self, task: Uuid) -> Result<Vec<Grant>>;
 	/// Grants of other requesters, considered only for a content-free decline offer.
 	async fn holder_grants(&mut self, task: Uuid) -> Result<Vec<Grant>>;
@@ -98,18 +101,31 @@ pub trait HomeScope: Send + Sized {
 		subject: &str,
 		key: &str,
 	) -> Result<Task>;
-	/// Rejected effects retain durable denial audit behavior; cancellation drops the physical transaction.
-	async fn finish(self, result: Result<()>) -> Result<()>;
 }
+/// What one scope of [`HomeRepository::with_scope`] does.
+pub type HomeWork =
+	Box<dyn for<'s> FnOnce(&'s mut dyn HomeScope) -> BoxFuture<'s, Result<()>> + Send + 'static>;
+/// What one scope of [`HomeRepository::with_description`] does.
+pub type HomeDescriptionWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn HomeScope, Description) -> BoxFuture<'s, Result<()>> + Send + 'o,
+>;
+
 #[async_trait]
 pub trait HomeRepository: Send + Sync {
-	type Scope: HomeScope;
 	/// The address of the Node Home sends its requests as: the Node the
 	/// Thread belongs to.
 	async fn node_address(&self, thread: Uuid) -> Result<String>;
 	fn identity(&self) -> Option<ExecutionPrincipal>;
-	async fn begin(&self) -> Result<Self::Scope>;
-	async fn description(&self, node: &str, grant: Uuid) -> Result<(Self::Scope, Description)>;
+	/// Runs `work` inside a Home authority scope. Rejected effects retain
+	/// durable denial audit behavior; cancellation drops the physical transaction.
+	fn with_scope<'o>(&'o self, work: HomeWork) -> BoxFuture<'o, Result<()>>;
+	/// Runs `work` inside a described grant lease scope.
+	fn with_description<'o>(
+		&'o self,
+		node: String,
+		grant: Uuid,
+		work: HomeDescriptionWork<'o>,
+	) -> BoxFuture<'o, Result<()>>;
 	/// Deserialize directly from bounded response bytes to preserve strict wire decoding.
 	async fn request<T: DeserializeOwned + Send>(
 		&self,

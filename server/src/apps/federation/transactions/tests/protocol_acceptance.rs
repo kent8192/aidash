@@ -19,6 +19,7 @@ use aidash_server::{
 use chrono::{Duration, Utc};
 use common::{TestEnvironment, test_environment};
 use reinhardt::db::orm::DatabaseConnectionLease;
+use reinhardt::query::Expr;
 use reinhardt::test::fixtures::http_client;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -695,23 +696,22 @@ async fn abort_records_a_durable_decision_while_recovery_owns_the_transition_lea
 	let mut transition =
 		a.f.store
 			.control_pool
-			.fixture_driver()
-			.begin()
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
 			.await
 			.unwrap();
-	{
-		let query_bind_1 = manifest.id.to_string();
-		sqlx::query(
-			&reinhardt::query::Query::select()
-				.expr(SimpleExpr::CustomWithExpr(
-					"(PG_ADVISORY_XACT_LOCK(HASHTEXTEXTENDED('atomic:' || ?, 0)))".to_owned(),
-					vec![reinhardt::query::Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.to_string(reinhardt::query::PostgresQueryBuilder),
-		)
-		.execute(&mut *transition)
-		.await
-	}
+	aidash_server::database::lock_order::advisory_xact(
+		transition.as_mut(),
+		aidash_server::database::lock_order::LockResource::AdvisoryAtomic,
+		aidash_server::database::lock_order::LockKey::Uuid(manifest.id),
+		vec![SimpleExpr::FunctionCall(
+			reinhardt::query::IntoIden::into_iden("hashtextextended"),
+			vec![
+				Expr::value(format!("atomic:{}", manifest.id)).into(),
+				Expr::value(0_i64).into(),
+			],
+		)],
+	)
+	.await
 	.unwrap();
 	// A recovery step can hold this lease during slow peer I/O. A durable abort
 	// must not be lost merely because that step is in flight.
@@ -2446,7 +2446,7 @@ async fn node_closure_preserves_decided_recovery_but_denies_new_or_misbound_requ
 async fn node_closure_fences_a_participant_snapshot_taken_before_deletion(
 	#[future(awt)] pair: Pair,
 ) {
-	use reinhardt::query::{Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query};
+	use reinhardt::query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query};
 	use std::time::Duration as Wait;
 	let (a, b, manifest, _, _) = pair;
 	let (status, sibling) = a
@@ -2471,24 +2471,33 @@ async fn node_closure_fences_a_participant_snapshot_taken_before_deletion(
 
 	// Reserve has read the participant in its SERIALIZABLE snapshot before it
 	// waits for this gate. The fixture holds no policy or Node authority locks.
-	let pool = a.f.store.control_pool.fixture_driver();
-	let mut barrier = pool.begin().await.unwrap();
-	let blocker: i32 = sqlx::query_scalar(
+	let mut barrier =
+		a.f.store
+			.control_pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	let blocker: i32 = aidash_server::database::native::query_scalar(
 		&Query::select()
 			.expr(Expr::cust("pg_backend_pid()"))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(&mut *barrier)
+	.scalar_one(barrier.as_mut())
 	.await
 	.unwrap();
-	sqlx::query(
-		&Query::select()
+	aidash_server::database::lock_order::query_one(
+		barrier.as_mut(),
+		aidash_server::database::lock_order::LockResource::AtomicGate,
+		vec![aidash_server::database::lock_order::LockKey::Text(
+			"singleton".into(),
+		)],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
 			.column(Alias::new("singleton"))
 			.from(Alias::new("atomic_gate"))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.execute(&mut *barrier)
 	.await
 	.unwrap();
 	let attempt = tokio::spawn({
@@ -2511,7 +2520,7 @@ async fn node_closure_fences_a_participant_snapshot_taken_before_deletion(
 	tokio::time::timeout(Wait::from_secs(5), async {
 		loop {
 			if sqlx::query_scalar::<_, i32>(&waiting)
-				.fetch_optional(pool)
+				.fetch_optional(a.f.store.pool.fixture_driver())
 				.await
 				.unwrap()
 				.is_some()
@@ -2550,16 +2559,13 @@ async fn node_closure_fences_a_participant_snapshot_taken_before_deletion(
 		"a pre-deletion snapshot admitted new work: {admitted:?}"
 	);
 	assert!(
-		matches!(
-			participant::reserve(
+		matches!(&participant::reserve(
 				&a.f,
 				None,
 				&a.address,
 				&common::share(&a.f, &manifest, &a.address).await
 			)
-			.await,
-			Err(Error::Forbidden)
-		),
+			.await, Err(error) if error.is_forbidden()),
 		"a fresh retry must observe the closed Node"
 	);
 	a.cleanup().await;

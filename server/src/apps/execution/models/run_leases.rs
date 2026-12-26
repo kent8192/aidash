@@ -10,6 +10,7 @@
 //! is expired ([`RunLease::take`]); a renewal extends it only while it still
 //! names the worker ([`RunLease::renew`]). Whichever commits first wins and
 //! the other matches no row.
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 use crate::{Error, Result};
 use chrono::{DateTime, Utc};
 use reinhardt::core::exception::Error as FrameworkError;
@@ -17,8 +18,8 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model as _, execution::convert_values};
 use reinhardt::model;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	SimpleExpr,
+	Alias, Expr, ExprTrait, IntoIden, OnConflict, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SimpleExpr,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -38,29 +39,63 @@ pub struct RunLease {
 }
 
 impl RunLease {
-	/// SQL that holds when a lease on the Run `run.id` has not expired, where
-	/// `run` names `task_executions` or its alias in the enclosing statement.
-	pub(crate) fn live_sql(run: &str) -> String {
-		format!(
-			"EXISTS (SELECT 1 FROM run_leases WHERE run_leases.run_id = {run}.id AND run_leases.until > CURRENT_TIMESTAMP)"
+	fn live_at(run: &str, clock: SimpleExpr) -> SimpleExpr {
+		Expr::exists(
+			Query::select()
+				.expr(Expr::value(1_i32))
+				.from(Alias::new(Self::table_name()))
+				.and_where(
+					Expr::col(("run_leases", "run_id")).equals((Alias::new(run), Alias::new("id"))),
+				)
+				.and_where(Expr::col(("run_leases", "until")).gt(clock))
+				.to_owned(),
 		)
+		.into()
 	}
 
-	/// As [`Self::live_sql`], measured by `clock_timestamp()` for statements
-	/// that must see time move within their transaction.
-	pub(crate) fn live_now_sql(run: &str) -> String {
-		format!(
-			"EXISTS (SELECT 1 FROM run_leases WHERE run_leases.run_id = {run}.id AND run_leases.until > clock_timestamp())"
+	pub(crate) fn live_now(run: &str) -> SimpleExpr {
+		Self::live_at(
+			run,
+			SimpleExpr::FunctionCall("clock_timestamp".into_iden(), vec![]),
 		)
 	}
 
 	pub(crate) fn live(run: &str) -> SimpleExpr {
-		Expr::cust(Self::live_sql(run)).into()
+		Self::live_at(run, Expr::current_timestamp().into())
 	}
 
-	/// No lease holds the Run, or it expired: a worker may take it.
 	pub(crate) fn open(run: &str) -> SimpleExpr {
-		Expr::cust(format!("NOT {}", Self::live_sql(run))).into()
+		Self::live(run).not()
+	}
+
+	/// The caller holds the Run, excluding new claims. A renewal can still
+	/// reclaim an expired lease, so skip its locked row and recheck expiry
+	/// while holding the clock through orphan closure or atomic completion.
+	pub(crate) async fn lock_quiescent(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+	) -> Result<bool> {
+		let expired: Option<bool> = lock_order::scalar_optional(
+			tx,
+			LockResource::RunLeases,
+			vec![LockKey::Uuid(run)],
+			LockMode::NoKeyUpdate,
+			Some(NonBlocking::SkipLocked),
+			Query::select()
+				.expr_as(
+					Expr::col("until").lte(Expr::current_timestamp()),
+					Alias::new("expired"),
+				)
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("run_id").eq(Expr::value(run)))
+				.to_owned(),
+		)
+		.await?;
+		if let Some(expired) = expired {
+			return Ok(expired);
+		}
+		// SKIP LOCKED and an absent lease both produce an empty result.
+		Ok(Self::deadline(tx, run).await?.is_none())
 	}
 
 	/// Takes the lease for `owner` unless another live lease holds the Run.

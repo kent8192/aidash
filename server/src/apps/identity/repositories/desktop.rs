@@ -5,15 +5,18 @@ use crate::apps::identity::services::identity;
 use crate::apps::identity::services::oidc::{
 	self, BrowserSession, CSRF_COOKIE, cookie_value, digest, random_secret, required_config,
 };
-use crate::database::native::{Transaction, query as execute_query, query_as, query_scalar};
+use crate::database::{
+	lock_order::{self, LockKey, LockMode, LockResource},
+	native::{Transaction, query as execute_query, query_as, query_scalar},
+};
 use crate::{Error, Result, federation::Federation};
-use aidash_application::tenancy::TenancyScope;
+use aidash_application::{OutsideTx, tenancy::TenancyScope};
 use aidash_domain::identity::desktop::{ACCESS_PREFIX, REFRESH_PREFIX, Rotation};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Duration, Utc};
 use http::{HeaderMap, header};
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Condition, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use reinhardt::{Response, StatusCode};
 use sha2::{Digest, Sha256};
@@ -100,61 +103,73 @@ fn callback_url(value: &str) -> Result<reqwest::Url> {
 	Ok(url)
 }
 
-pub(crate) async fn start(f: &Federation, input: Start) -> Result<Started> {
+pub(crate) async fn start(
+	outside: &mut OutsideTx,
+	f: &Federation,
+	input: Start,
+) -> Result<Started> {
 	let config = required_config(f)?;
-	let mut tx = f.store.pool.begin(&TenancyScope::NoTenant).await?;
-	// Serialize bounded admission across replicas using a transaction-owned lock.
-	let lock = Query::select()
-		.expr(Expr::cust("pg_advisory_xact_lock(714234281)"))
-		.to_string(PostgresQueryBuilder);
-	execute_query(&lock).execute(&mut *tx).await?;
-	let prune = Query::delete()
-		.from_table(table("desktop_handoffs"))
-		.and_where(Expr::col(table("expires_at")).lt(Expr::cust("clock_timestamp()")))
-		.to_string(PostgresQueryBuilder);
-	execute_query(&prune).execute(&mut *tx).await?;
-	let count = Query::select()
-		.expr(Expr::cust("count(*)"))
-		.from(table("desktop_handoffs"))
-		.to_string(PostgresQueryBuilder);
-	let count: i64 = query_scalar(&count).scalar_one(&mut *tx).await?;
-	if count >= MAX_PENDING_LOGIN_TRANSACTIONS {
-		return Err(Error::RateLimited);
-	}
-	let id = Uuid::new_v4();
-	let insert = Query::insert()
-		.into_table(table("desktop_handoffs"))
-		.columns(
-			[
-				"id",
-				"state",
-				"challenge",
-				"redirect_uri",
-				"origin",
-				"expires_at",
-			]
-			.map(table),
-		)
-		.from_subquery(
-			Query::select()
-				.expr(Expr::cust("$1"))
-				.expr(Expr::cust("$2"))
-				.expr(Expr::cust("$3"))
-				.expr(Expr::cust("$4"))
-				.expr(Expr::cust("$5"))
-				.expr(Expr::cust("clock_timestamp()+interval '5 minutes'"))
-				.to_owned(),
-		)
-		.to_string(PostgresQueryBuilder);
-	execute_query(&insert)
-		.bind(id)
-		.bind(input.state)
-		.bind(input.code_challenge)
-		.bind(input.redirect_uri)
-		.bind(config.public_origin)
-		.execute(&mut *tx)
+	let id = f
+		.store
+		.pool
+		.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
+			// Serialize bounded admission across replicas using a transaction-owned lock.
+			lock_order::advisory_xact(
+				tx.as_mut(),
+				LockResource::AdvisoryDesktop,
+				LockKey::Int(714_234_281),
+				vec![Expr::value(714_234_281_i64).into()],
+			)
+			.await?;
+			let prune = Query::delete()
+				.from_table(table("desktop_handoffs"))
+				.and_where(Expr::col(table("expires_at")).lt(Expr::cust("clock_timestamp()")))
+				.to_string(PostgresQueryBuilder);
+			execute_query(&prune).execute(&mut **tx).await?;
+			let count = Query::select()
+				.expr(Expr::cust("count(*)"))
+				.from(table("desktop_handoffs"))
+				.to_string(PostgresQueryBuilder);
+			let count: i64 = query_scalar(&count).scalar_one(&mut **tx).await?;
+			if count >= MAX_PENDING_LOGIN_TRANSACTIONS {
+				return Err(Error::RateLimited);
+			}
+			let id = Uuid::new_v4();
+			let insert = Query::insert()
+				.into_table(table("desktop_handoffs"))
+				.columns(
+					[
+						"id",
+						"state",
+						"challenge",
+						"redirect_uri",
+						"origin",
+						"expires_at",
+					]
+					.map(table),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::cust("$1"))
+						.expr(Expr::cust("$2"))
+						.expr(Expr::cust("$3"))
+						.expr(Expr::cust("$4"))
+						.expr(Expr::cust("$5"))
+						.expr(Expr::cust("clock_timestamp()+interval '5 minutes'"))
+						.to_owned(),
+				)
+				.to_string(PostgresQueryBuilder);
+			execute_query(&insert)
+				.bind(id)
+				.bind(input.state)
+				.bind(input.code_challenge)
+				.bind(input.redirect_uri)
+				.bind(config.public_origin)
+				.execute(&mut **tx)
+				.await?;
+			Ok(id)
+		})
 		.await?;
-	tx.commit().await?;
 	Ok(Started {
 		authorization_url: format!(
 			"{}/auth/desktop/authorize?request={id}",
@@ -267,6 +282,7 @@ fn escape(value: &str) -> String {
 		.replace('\'', "&#39;")
 }
 pub(crate) async fn consent(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	headers: HeaderMap,
 	input: Consent,
@@ -276,38 +292,49 @@ pub(crate) async fn consent(
 	if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(config.public_origin)
 		|| digest(&input.csrf) != session.csrf_hash
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	}
-	let mut tx = f.store.pool.begin(&TenancyScope::NoTenant).await?;
-	let code = random_secret();
-	let update = Query::update()
-		.table(table("desktop_handoffs"))
-		.value_expr(table("code_hash"), Expr::value(digest(&code)))
-		.value_expr(
-			table("expires_at"),
-			Expr::cust("clock_timestamp()+interval '60 seconds'"),
-		)
-		.and_where(Expr::col(table("id")).eq(Expr::value(input.request)))
-		.and_where(Expr::col(table("browser_session_id")).eq(Expr::value(session.id)))
-		.and_where(Expr::col(table("code_hash")).is_null())
-		.and_where(Expr::col(table("expires_at")).gt(Expr::cust("clock_timestamp()")))
-		.and_where(Expr::col(table("origin")).eq(Expr::value(config.public_origin)))
-		.returning_all()
-		.to_string(PostgresQueryBuilder);
-	let handoff: Handoff = query_as(&update)
-		.fetch_optional(&mut *tx)
-		.await?
-		.ok_or(Error::Unauthorized)?;
-	let mut callback = callback_url(&handoff.redirect_uri)?;
-	callback
-		.query_pairs_mut()
-		.append_pair("code", &code)
-		.append_pair("state", &handoff.state);
-	tx.commit().await?;
+	let callback = f
+		.store
+		.pool
+		.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
+			let code = random_secret();
+			let update = Query::update()
+				.table(table("desktop_handoffs"))
+				.value_expr(table("code_hash"), Expr::value(digest(&code)))
+				.value_expr(
+					table("expires_at"),
+					Expr::cust("clock_timestamp()+interval '60 seconds'"),
+				)
+				.and_where(Expr::col(table("id")).eq(Expr::value(input.request)))
+				.and_where(Expr::col(table("browser_session_id")).eq(Expr::value(session.id)))
+				.and_where(Expr::col(table("code_hash")).is_null())
+				.and_where(Expr::col(table("expires_at")).gt(Expr::cust("clock_timestamp()")))
+				.and_where(Expr::col(table("origin")).eq(Expr::value(config.public_origin)))
+				.returning_all()
+				.to_string(PostgresQueryBuilder);
+			let handoff: Handoff = query_as(&update)
+				.fetch_optional(&mut **tx)
+				.await?
+				.ok_or(Error::Unauthorized)?;
+			let mut callback = callback_url(&handoff.redirect_uri)?;
+			callback
+				.query_pairs_mut()
+				.append_pair("code", &code)
+				.append_pair("state", &handoff.state);
+			Ok(callback)
+		})
+		.await?;
 	Ok(Response::new(reinhardt::StatusCode::SEE_OTHER).with_location(callback.as_str()))
 }
 
-pub(crate) async fn exchange(f: &Federation, input: Exchange) -> Result<Tokens> {
+pub(crate) async fn exchange(
+	outside: &mut OutsideTx,
+	f: &Federation,
+	input: Exchange,
+) -> Result<Tokens> {
 	let config = required_config(f)?;
 	let policy = Policy::load()?;
 	let proof = Condition::all()
@@ -349,131 +376,150 @@ pub(crate) async fn exchange(f: &Federation, input: Exchange) -> Result<Tokens> 
 	// Provider validation may perform pooled reads and writes. Finish it before
 	// reserving a transaction connection, even when the pool has only one slot.
 	oidc::validate_session_identity(f, browser).await?;
-	let mut tx = f.store.pool.begin(&TenancyScope::NoTenant).await?;
-	lock_identity(&mut tx, identity_id, LockType::Share).await?;
-	// Consume the same proof atomically after preflight; concurrent exchanges
-	// still issue at most one session and rejection rolls back consumption.
-	let take = Query::delete()
-		.from_table(table("desktop_handoffs"))
-		.cond_where(proof)
-		.returning_all()
-		.to_string(PostgresQueryBuilder);
-	let handoff: Handoff = query_as(&take)
-		.fetch_optional(&mut *tx)
-		.await?
-		.ok_or(Error::Unauthorized)?;
-	if handoff.browser_session_id != Some(browser_id) {
-		return Err(Error::Unauthorized);
-	}
-	let query = Query::select()
-		.columns(SESSION_COLUMNS.map(table))
-		.from(table("dashboard_sessions"))
-		.and_where(Expr::col(table("id")).eq(Expr::value(browser_id)))
-		.lock(LockType::Share)
-		.to_string(PostgresQueryBuilder);
-	let browser: BrowserSession = query_as(&query)
-		.fetch_optional(&mut *tx)
-		.await?
-		.ok_or(Error::Unauthorized)?;
-	if browser.desktop
-		|| browser.identity_id() != identity_id
-		|| browser.revoked_at.is_some()
-		|| browser.expires_at <= Utc::now()
-		|| browser.last_activity_at <= Utc::now() - Duration::seconds(config.session_idle_seconds)
-	{
-		return Err(Error::Unauthorized);
-	}
-	let session_id = Uuid::new_v4();
-	let provider_sid = if let Some(authority) = &f.config.common_auth {
-		let browser_session = browser
-			.provider_sid
-			.as_deref()
-			.and_then(|sid| Uuid::parse_str(sid).ok())
-			.ok_or(Error::Unauthorized)?;
-		Some(
-			authority
-				.desktop_session(
-					browser_session,
-					identity_id,
-					session_id,
-					u32::try_from(policy.absolute).map_err(|_| Error::Forbidden)?,
-					u32::try_from(policy.idle).map_err(|_| Error::Forbidden)?,
-				)
+	f.store
+		.pool
+		.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
+			lock_identity(tx, identity_id, LockMode::Share).await?;
+			// Consume the same proof atomically after preflight; concurrent exchanges
+			// still issue at most one session and rejection rolls back consumption.
+			let take = Query::delete()
+				.from_table(table("desktop_handoffs"))
+				.cond_where(proof)
+				.returning_all()
+				.to_string(PostgresQueryBuilder);
+			let handoff: Handoff = query_as(&take)
+				.fetch_optional(&mut **tx)
 				.await?
-				.to_string(),
-		)
-	} else {
-		browser.provider_sid.clone()
-	};
-	let tokens = Tokens {
-		access_token: format!("{ACCESS_PREFIX}{}", random_secret()),
-		refresh_token: format!("{REFRESH_PREFIX}{}", random_secret()),
-		expires_in: policy.access,
-	};
-	let insert = Query::insert()
-		.into_table(table("dashboard_sessions"))
-		.columns(
-			[
-				"id",
-				"identity_id",
-				"token_hash",
-				"csrf_hash",
-				"created_at",
-				"last_activity_at",
-				"expires_at",
-				"desktop",
-				"desktop_idle_seconds",
-				"access_expires_at",
-				"provider_sid",
-				"auth_time",
-			]
-			.map(table),
-		)
-		.from_subquery(
-			Query::select()
-				.expr(Expr::cust("$1"))
-				.expr(Expr::cust("$2"))
-				.expr(Expr::cust("$3"))
-				.expr(Expr::cust("$4"))
-				.expr(Expr::cust("clock_timestamp()"))
-				.expr(Expr::cust("clock_timestamp()"))
-				.expr(Expr::cust("clock_timestamp()+make_interval(secs => $5)"))
-				.expr(Expr::val(true))
-				.expr(Expr::cust("$6"))
-				.expr(Expr::cust("clock_timestamp()+make_interval(secs => $7)"))
-				.expr(Expr::val(provider_sid))
-				.expr(Expr::val(browser.auth_time))
-				.to_owned(),
-		)
-		.to_string(PostgresQueryBuilder);
-	execute_query(&insert)
-		.bind(session_id)
-		.bind(identity_id)
-		.bind(digest(&tokens.access_token))
-		.bind(digest(&random_secret()))
-		.bind(policy.absolute as f64)
-		.bind(policy.idle)
-		.bind(policy.access as f64)
-		.execute(&mut *tx)
-		.await?;
-	insert_refresh(&mut tx, session_id, &tokens.refresh_token).await?;
-	tx.commit().await?;
-	Ok(tokens)
+				.ok_or(Error::Unauthorized)?;
+			if handoff.browser_session_id != Some(browser_id) {
+				return Err(Error::Unauthorized);
+			}
+			let query = Query::select()
+				.columns(SESSION_COLUMNS.map(table))
+				.from(table("dashboard_sessions"))
+				.and_where(Expr::col(table("id")).eq(Expr::value(browser_id)))
+				.to_owned();
+			let browser: BrowserSession = lock_order::queries::query_optional_as(
+				tx.as_mut(),
+				LockResource::DashboardSessions,
+				vec![LockKey::Uuid(browser_id)],
+				LockMode::Share,
+				None,
+				query,
+			)
+			.await?
+			.ok_or(Error::Unauthorized)?;
+			if browser.desktop
+				|| browser.identity_id() != identity_id
+				|| browser.revoked_at.is_some()
+				|| browser.expires_at <= Utc::now()
+				|| browser.last_activity_at
+					<= Utc::now() - Duration::seconds(config.session_idle_seconds)
+			{
+				return Err(Error::Unauthorized);
+			}
+			let session_id = Uuid::new_v4();
+			let provider_sid = if let Some(authority) = &f.config.common_auth {
+				let browser_session = browser
+					.provider_sid
+					.as_deref()
+					.and_then(|sid| Uuid::parse_str(sid).ok())
+					.ok_or(Error::Unauthorized)?;
+				Some(
+					authority
+						.desktop_session(
+							browser_session,
+							identity_id,
+							session_id,
+							u32::try_from(policy.absolute).map_err(|_| {
+								Error::Internal("the sign-in lifetime of the account policy does not fit 32 bits".into())
+							})?,
+							u32::try_from(policy.idle).map_err(|_| {
+								Error::Internal("the sign-in lifetime of the account policy does not fit 32 bits".into())
+							})?,
+						)
+						.await?
+						.to_string(),
+				)
+			} else {
+				browser.provider_sid.clone()
+			};
+			let tokens = Tokens {
+				access_token: format!("{ACCESS_PREFIX}{}", random_secret()),
+				refresh_token: format!("{REFRESH_PREFIX}{}", random_secret()),
+				expires_in: policy.access,
+			};
+			let insert = Query::insert()
+				.into_table(table("dashboard_sessions"))
+				.columns(
+					[
+						"id",
+						"identity_id",
+						"token_hash",
+						"csrf_hash",
+						"created_at",
+						"last_activity_at",
+						"expires_at",
+						"desktop",
+						"desktop_idle_seconds",
+						"access_expires_at",
+						"provider_sid",
+						"auth_time",
+					]
+					.map(table),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::cust("$1"))
+						.expr(Expr::cust("$2"))
+						.expr(Expr::cust("$3"))
+						.expr(Expr::cust("$4"))
+						.expr(Expr::cust("clock_timestamp()"))
+						.expr(Expr::cust("clock_timestamp()"))
+						.expr(Expr::cust("clock_timestamp()+make_interval(secs => $5)"))
+						.expr(Expr::val(true))
+						.expr(Expr::cust("$6"))
+						.expr(Expr::cust("clock_timestamp()+make_interval(secs => $7)"))
+						.expr(Expr::val(provider_sid))
+						.expr(Expr::val(browser.auth_time))
+						.to_owned(),
+				)
+				.to_string(PostgresQueryBuilder);
+			execute_query(&insert)
+				.bind(session_id)
+				.bind(identity_id)
+				.bind(digest(&tokens.access_token))
+				.bind(digest(&random_secret()))
+				.bind(policy.absolute as f64)
+				.bind(policy.idle)
+				.bind(policy.access as f64)
+				.execute(&mut **tx)
+				.await?;
+			insert_refresh(tx, session_id, &tokens.refresh_token).await?;
+			Ok(tokens)
+		})
+		.await
 }
 // Identity-before-session is the shared order with revocation. In particular,
 // all-device logout must finish after a concurrent handoff or prevent its issue.
-pub(super) async fn lock_identity(tx: &mut Transaction, id: Uuid, lock: LockType) -> Result<()> {
+pub(super) async fn lock_identity(tx: &mut Transaction, id: Uuid, lock: LockMode) -> Result<()> {
 	let query = Query::select()
 		.columns(["issuer", "last_valid_at", "disabled_at"].map(table))
 		.from(table("dashboard_identities"))
 		.and_where(Expr::col(table("id")).eq(Expr::value(id)))
-		.lock(lock)
-		.to_string(PostgresQueryBuilder);
-	let validity: Option<identity::IdentityValidity> = query_as(&query)
-		.columns(&["issuer", "last_valid_at", "disabled_at"])
-		.fetch_optional(&mut **tx)
-		.await?;
-	let (issuer, valid, disabled) = validity.ok_or(Error::Forbidden)?;
+		.to_owned();
+	let validity: Option<identity::IdentityValidity> = lock_order::queries::query_optional_columns(
+		&mut **tx,
+		LockResource::DashboardIdentities,
+		vec![LockKey::Uuid(id)],
+		lock,
+		None,
+		query,
+		&["issuer", "last_valid_at", "disabled_at"],
+	)
+	.await?;
+	let (issuer, valid, disabled) = validity
+		.ok_or_else(|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged))?;
 	if let Some(policy) = tx.pool().dashboard_policy() {
 		policy.require_identity(&issuer)?;
 	}
@@ -500,7 +546,11 @@ async fn insert_refresh(tx: &mut Transaction, session: Uuid, token: &str) -> Res
 		.await?;
 	Ok(())
 }
-pub(crate) async fn refresh(f: &Federation, input: Renewal) -> Result<Tokens> {
+pub(crate) async fn refresh(
+	outside: &mut OutsideTx,
+	f: &Federation,
+	input: Renewal,
+) -> Result<Tokens> {
 	required_config(f)?;
 	let policy = Policy::load()?;
 	let lookup = Query::select()
@@ -525,85 +575,102 @@ pub(crate) async fn refresh(f: &Federation, input: Renewal) -> Result<Tokens> {
 		.ok_or(Error::Unauthorized)?;
 	let identity_id = candidate.identity_id();
 	oidc::validate_session_identity(f, candidate).await?;
-	let mut tx = f.store.pool.begin(&TenancyScope::NoTenant).await?;
-	lock_identity(&mut tx, identity_id, LockType::Share).await?;
-	let query = Query::select()
-		.columns(SESSION_COLUMNS.map(table))
-		.from(table("dashboard_sessions"))
-		.and_where(Expr::col(table("id")).eq(Expr::value(id)))
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
-	let session: BrowserSession = query_as(&query)
-		.fetch_optional(&mut *tx)
-		.await?
-		.ok_or(Error::Unauthorized)?;
-	if session.identity_id() != identity_id {
-		return Err(Error::Unauthorized);
-	}
-	valid_session(&session, false)?;
-	let lookup = Query::select()
-		.column(table("next_hash"))
-		.from(table("desktop_refresh_credentials"))
-		.and_where(Expr::col(table("token_hash")).eq(Expr::value(digest(&input.refresh_token))))
-		.and_where(Expr::col(table("session_id")).eq(Expr::value(id)))
-		.to_string(PostgresQueryBuilder);
-	let next: Option<Vec<u8>> = query_scalar(&lookup)
-		.scalar_optional(&mut *tx)
-		.await?
-		.ok_or(Error::Unauthorized)?;
-	if let Some(next) = next {
-		let current = Query::select()
-			.column(table("session_id"))
-			.from(table("desktop_refresh_credentials"))
-			.and_where(Expr::col(table("token_hash")).eq(Expr::value(digest(&input.next_token))))
-			.and_where(Expr::col(table("next_hash")).is_null())
-			.and_where(Expr::col(table("session_id")).eq(Expr::value(id)))
-			.to_string(PostgresQueryBuilder);
-		let current: Option<Uuid> = query_scalar(&current).scalar_optional(&mut *tx).await?;
-		// Recover a lost response only with BOTH secrets from the same prepared
-		// rotation. Reuse with any other successor revokes the complete family.
-		if aidash_domain::identity::desktop::rotation(
-			Some(&next),
-			&digest(&input.next_token),
-			current.is_some(),
-		) == Rotation::Revoke
-		{
-			revoke(&mut tx, id).await?;
-			tx.commit().await?;
-			return Err(Error::Unauthorized);
-		}
-	} else {
-		insert_refresh(&mut tx, id, &input.next_token).await?;
-		let update = Query::update()
-			.table(table("desktop_refresh_credentials"))
-			.value_expr(table("next_hash"), Expr::value(digest(&input.next_token)))
-			.and_where(Expr::col(table("token_hash")).eq(Expr::value(digest(&input.refresh_token))))
-			.to_string(PostgresQueryBuilder);
-		execute_query(&update).execute(&mut *tx).await?;
-	}
-	let tokens = Tokens {
-		access_token: format!("{ACCESS_PREFIX}{}", random_secret()),
-		refresh_token: input.next_token,
-		expires_in: policy.access,
-	};
-	let update = Query::update()
-		.table(table("dashboard_sessions"))
-		.value_expr(
-			table("token_hash"),
-			Expr::value(digest(&tokens.access_token)),
-		)
-		.value_expr(
-			table("access_expires_at"),
-			Expr::cust("clock_timestamp()+make_interval(secs => $1)"),
-		)
-		.and_where(Expr::col(table("id")).eq(Expr::value(id)))
-		.to_string(PostgresQueryBuilder);
-	execute_query(&update)
-		.bind(policy.access as f64)
-		.execute(&mut *tx)
+	let tokens = f
+		.store
+		.pool
+		.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
+			lock_identity(tx, identity_id, LockMode::Share).await?;
+			let query = Query::select()
+				.columns(SESSION_COLUMNS.map(table))
+				.from(table("dashboard_sessions"))
+				.and_where(Expr::col(table("id")).eq(Expr::value(id)))
+				.to_owned();
+			let session: BrowserSession = lock_order::queries::query_optional_as(
+				tx.as_mut(),
+				LockResource::DashboardSessions,
+				vec![LockKey::Uuid(id)],
+				LockMode::Update,
+				None,
+				query,
+			)
+			.await?
+			.ok_or(Error::Unauthorized)?;
+			if session.identity_id() != identity_id {
+				return Err(Error::Unauthorized);
+			}
+			valid_session(&session, false)?;
+			let lookup = Query::select()
+				.column(table("next_hash"))
+				.from(table("desktop_refresh_credentials"))
+				.and_where(
+					Expr::col(table("token_hash")).eq(Expr::value(digest(&input.refresh_token))),
+				)
+				.and_where(Expr::col(table("session_id")).eq(Expr::value(id)))
+				.to_string(PostgresQueryBuilder);
+			let next: Option<Vec<u8>> = query_scalar(&lookup)
+				.scalar_optional(&mut **tx)
+				.await?
+				.ok_or(Error::Unauthorized)?;
+			if let Some(next) = next {
+				let current = Query::select()
+					.column(table("session_id"))
+					.from(table("desktop_refresh_credentials"))
+					.and_where(
+						Expr::col(table("token_hash")).eq(Expr::value(digest(&input.next_token))),
+					)
+					.and_where(Expr::col(table("next_hash")).is_null())
+					.and_where(Expr::col(table("session_id")).eq(Expr::value(id)))
+					.to_string(PostgresQueryBuilder);
+				let current: Option<Uuid> =
+					query_scalar(&current).scalar_optional(&mut **tx).await?;
+				// Recover a lost response only with BOTH secrets from the same prepared
+				// rotation. Reuse with any other successor revokes the complete family.
+				if aidash_domain::identity::desktop::rotation(
+					Some(&next),
+					&digest(&input.next_token),
+					current.is_some(),
+				) == Rotation::Revoke
+				{
+					revoke(tx, id).await?;
+					return Ok(None);
+				}
+			} else {
+				insert_refresh(tx, id, &input.next_token).await?;
+				let update = Query::update()
+					.table(table("desktop_refresh_credentials"))
+					.value_expr(table("next_hash"), Expr::value(digest(&input.next_token)))
+					.and_where(
+						Expr::col(table("token_hash"))
+							.eq(Expr::value(digest(&input.refresh_token))),
+					)
+					.to_string(PostgresQueryBuilder);
+				execute_query(&update).execute(&mut **tx).await?;
+			}
+			let tokens = Tokens {
+				access_token: format!("{ACCESS_PREFIX}{}", random_secret()),
+				refresh_token: input.next_token,
+				expires_in: policy.access,
+			};
+			let update = Query::update()
+				.table(table("dashboard_sessions"))
+				.value_expr(
+					table("token_hash"),
+					Expr::value(digest(&tokens.access_token)),
+				)
+				.value_expr(
+					table("access_expires_at"),
+					Expr::cust("clock_timestamp()+make_interval(secs => $1)"),
+				)
+				.and_where(Expr::col(table("id")).eq(Expr::value(id)))
+				.to_string(PostgresQueryBuilder);
+			execute_query(&update)
+				.bind(policy.access as f64)
+				.execute(&mut **tx)
+				.await?;
+			Ok(Some(tokens))
+		})
 		.await?;
-	tx.commit().await?;
-	Ok(tokens)
+	tokens.ok_or(Error::Unauthorized)
 }
 async fn revoke(tx: &mut Transaction, id: Uuid) -> Result<()> {
 	let query = Query::update()
@@ -614,17 +681,25 @@ async fn revoke(tx: &mut Transaction, id: Uuid) -> Result<()> {
 	execute_query(&query).execute(&mut **tx).await?;
 	Ok(())
 }
-pub(crate) async fn revoke_refresh(f: &Federation, input: Revocation) -> Result<StatusCode> {
+pub(crate) async fn revoke_refresh(
+	outside: &mut OutsideTx,
+	f: &Federation,
+	input: Revocation,
+) -> Result<StatusCode> {
 	let lookup = Query::select()
 		.column(table("session_id"))
 		.from(table("desktop_refresh_credentials"))
 		.and_where(Expr::col(table("token_hash")).eq(Expr::value(digest(&input.refresh_token))))
 		.to_string(PostgresQueryBuilder);
-	let mut tx = f.store.pool.begin(&TenancyScope::NoTenant).await?;
-	if let Some(id) = query_scalar(&lookup).scalar_optional(&mut *tx).await? {
-		revoke(&mut tx, id).await?;
-	}
-	tx.commit().await?;
+	f.store
+		.pool
+		.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
+			if let Some(id) = query_scalar(&lookup).scalar_optional(&mut **tx).await? {
+				revoke(tx, id).await?;
+			}
+			Ok(())
+		})
+		.await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 fn valid_session(session: &BrowserSession, access: bool) -> Result<()> {
@@ -774,17 +849,33 @@ crate::native_record!(Handoff {
 pub(crate) struct Repository(pub(crate) Federation);
 #[async_trait::async_trait]
 impl aidash_application::ports::authorization::desktop::DesktopProtocol for Repository {
-	async fn start(&self, input: Start) -> aidash_application::Result<Started> {
-		Ok(start(&self.0, input).await?)
+	async fn start(
+		&self,
+		outside: &mut OutsideTx,
+		input: Start,
+	) -> aidash_application::Result<Started> {
+		Ok(start(outside, &self.0, input).await?)
 	}
-	async fn exchange(&self, input: Exchange) -> aidash_application::Result<Tokens> {
-		Ok(exchange(&self.0, input).await?)
+	async fn exchange(
+		&self,
+		outside: &mut OutsideTx,
+		input: Exchange,
+	) -> aidash_application::Result<Tokens> {
+		Ok(exchange(outside, &self.0, input).await?)
 	}
-	async fn refresh(&self, input: Renewal) -> aidash_application::Result<Tokens> {
-		Ok(refresh(&self.0, input).await?)
+	async fn refresh(
+		&self,
+		outside: &mut OutsideTx,
+		input: Renewal,
+	) -> aidash_application::Result<Tokens> {
+		Ok(refresh(outside, &self.0, input).await?)
 	}
-	async fn revoke(&self, input: Revocation) -> aidash_application::Result<()> {
-		revoke_refresh(&self.0, input).await?;
+	async fn revoke(
+		&self,
+		outside: &mut OutsideTx,
+		input: Revocation,
+	) -> aidash_application::Result<()> {
+		revoke_refresh(outside, &self.0, input).await?;
 		Ok(())
 	}
 }

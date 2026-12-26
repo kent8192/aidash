@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::federation::authority::{Peers, Reply, Transport},
 };
+use aidash_domain::ForbiddenReason;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
@@ -115,8 +116,11 @@ impl Client {
 			body: &bytes,
 		};
 		let route = self.peers.route(node, &request).await.map_err(|error| {
-			if matches!(error, Error::Forbidden | Error::Unauthorized) {
-				return Error::Forbidden;
+			if error.is_forbidden() {
+				return error;
+			}
+			if matches!(error, Error::Unauthorized) {
+				return Error::ForbiddenBecause(ForbiddenReason::NotVisible);
 			}
 			tracing::warn!(%node, %path, %error, "authority route failed");
 			if connection_call {
@@ -143,8 +147,11 @@ impl Client {
 			request.await
 		}
 		.map_err(|error| {
-			if matches!(error, Error::Forbidden | Error::Unauthorized) {
-				return Error::Forbidden;
+			if error.is_forbidden() {
+				return error;
+			}
+			if matches!(error, Error::Unauthorized) {
+				return Error::ForbiddenBecause(ForbiddenReason::NotVisible);
 			}
 			tracing::warn!(%node, %path, %error, "authority request failed");
 			// A proven non-delivery keeps the invocation eligible for a safe retry.
@@ -248,7 +255,7 @@ fn classify(reply: Reply) -> Result<Vec<u8>> {
 				"invalid remote authority response",
 			)
 		}),
-		401 | 403 => Err(Error::Forbidden),
+		401 | 403 => Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible)),
 		// The receiver did not find it. That is no denial: the model hears it as a Rejected
 		// Call, and an authority refresh maps it back to `Forbidden` itself.
 		404 => Err(Error::NotFound("the target Node did not find it".into())),

@@ -8,7 +8,7 @@ use aidash_application::{
 		catalog::CatalogScope,
 		generation::{
 			reservation::{
-				GenerationReservationRepository, GenerationReservationSession,
+				GenerationReservationRepository, GenerationReservationScope,
 				GenerationUsageAuthority,
 			},
 			settlement::GenerationSettlementScope,
@@ -26,7 +26,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reinhardt::query::ColumnRef::Asterisk;
 use reinhardt::query::{
-	Alias, Expr, LockType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	SimpleExpr,
 };
 use serde_json::Value;
 
@@ -120,47 +121,81 @@ pub(crate) struct NativeReservation {
 	/// The Tenant scope of the requests this repository settles.
 	pub scope: TenancyScope,
 }
-struct Session {
-	transaction: crate::database::native::Transaction,
+struct Session<'a> {
+	transaction: &'a mut crate::database::native::Transaction,
 }
 #[async_trait]
 impl GenerationReservationRepository for NativeReservation {
 	fn node_id(&self) -> &str {
 		self.store.deployment.as_str()
 	}
-	async fn begin(&self) -> Result<Box<dyn GenerationReservationSession>> {
-		Ok(Box::new(Session {
-			transaction: self.store.pool.begin(&self.scope).await?,
-		}))
+	async fn reserve_all(
+		&self,
+		jobs: &[Request],
+		usage: &Usage,
+		digest: &str,
+	) -> Result<Vec<aidash_domain::generation::remote::Reserved>> {
+		let store = self.store.clone();
+		let scope = self.scope.clone();
+		let node = self.store.deployment.to_string();
+		let jobs = jobs.to_vec();
+		let usage = usage.clone();
+		let digest = digest.to_owned();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						let mut session = Session { transaction: tx };
+						aidash_application::generation::reservation::reserve_in(
+							&mut session,
+							&node,
+							&jobs,
+							&usage,
+							&digest,
+						)
+						.await
+						.map_err(crate::Error::from)
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| aidash_application::Error::Conflict("node is draining".into()))?
+		.value
+		.map_err(Into::into)
 	}
 }
 #[async_trait]
-impl GenerationReservationSession for Session {
+impl GenerationReservationScope for Session<'_> {
 	async fn lock_attempt(&mut self, attempt: Uuid, digest: &str) -> Result<Attempt> {
 		NativeSettlementScope {
-			transaction: &mut self.transaction,
+			transaction: self.transaction,
 		}
 		.lock_attempt(attempt, digest)
 		.await
 	}
 	async fn lock_budget(&mut self, job: &Request) -> Result<()> {
 		let tx = &mut self.transaction;
-		let _: Uuid = {
-			let query_bind_1 = job.id;
-			crate::database::native::query_scalar(
-				&Query::select()
-					.column(Alias::new("request_id"))
-					.from(Alias::new("generation_budgets"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(request_id=?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.lock(LockType::Update)
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_one(&mut **tx)
-			.await?
-		};
+		let mut budget_query = Query::select();
+		budget_query
+			.column(Alias::new("request_id"))
+			.from(Alias::new("generation_budgets"))
+			.and_where(Expr::col("request_id").eq(Expr::value(job.id)));
+		// The attempt is locked first, so that a finished one is never charged,
+		// and one attempt charges the budgets of several ancestors.
+		let resource = crate::database::lock_order::LockResource::GenerationBudgets;
+		let keys = vec![crate::database::lock_order::LockKey::Uuid(job.id)];
+		let behavior = crate::database::lock_order::late(tx, resource, &keys);
+		let _: Uuid = crate::database::lock_order::scalar_one(
+			tx.as_mut(),
+			resource,
+			keys,
+			crate::database::lock_order::LockMode::Update,
+			behavior,
+			budget_query,
+		)
+		.await?;
 		Ok(())
 	}
 	async fn existing(
@@ -259,10 +294,6 @@ impl GenerationReservationSession for Session {
 		.bind(digest)
 		.execute(&mut **tx)
 		.await?;
-		Ok(())
-	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		self.transaction.commit().await?;
 		Ok(())
 	}
 }

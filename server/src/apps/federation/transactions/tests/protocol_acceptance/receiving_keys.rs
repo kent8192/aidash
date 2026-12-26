@@ -296,16 +296,30 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 	// The fully verified candidate waits at its real CAS capacity lock.
 	// Ordinary registration updates do not take this lock, so a real disable
 	// can commit before the candidate compares its captured revisions.
-	let pool = b.f.store.pool.fixture_driver();
-	let mut barrier = pool.begin().await.unwrap();
-	let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-		.fetch_one(&mut *barrier)
+	let mut barrier =
+		b.f.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	let blocker: i32 = aidash_server::database::native::query_scalar("SELECT pg_backend_pid()")
+		.scalar_one(barrier.as_mut())
 		.await
 		.unwrap();
-	sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('nodes:acme',24100241))")
-		.execute(&mut *barrier)
-		.await
-		.unwrap();
+	aidash_server::database::lock_order::advisory_xact(
+		barrier.as_mut(),
+		aidash_server::database::lock_order::LockResource::AdvisoryNodeCreation,
+		aidash_server::database::lock_order::LockKey::Text("nodes:acme".into()),
+		vec![reinhardt::query::SimpleExpr::FunctionCall(
+			reinhardt::query::IntoIden::into_iden("hashtextextended"),
+			vec![
+				reinhardt::query::Expr::value("nodes:acme").into(),
+				reinhardt::query::Expr::value(24_100_241_i64).into(),
+			],
+		)],
+	)
+	.await
+	.unwrap();
 	let token = claims.mint(&next).await.unwrap();
 	let queued = request(&a.f, &b.f, &claims.path, token.expose_secret(), &body);
 	let pending = tokio::spawn(response(queued));
@@ -323,7 +337,7 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 		let mut held = initial.keys.clone();
 		held.quarantine();
 		sqlx::query("UPDATE node_registrations SET source_keys=$1,keys_revision=keys_revision+1 WHERE tenant='acme' AND node=$2 AND source_node=$3")
-            .bind(serde_json::to_string(&held).unwrap()).bind(name.as_str()).bind(&a.address).execute(pool).await.unwrap();
+            .bind(serde_json::to_string(&held).unwrap()).bind(name.as_str()).bind(&a.address).execute(b.f.store.pool.fixture_driver()).await.unwrap();
 	}
 	barrier.commit().await.unwrap();
 	assert_eq!(

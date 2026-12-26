@@ -1,8 +1,9 @@
 use super::*;
 use crate::{
 	generation::test_support,
-	ports::{catalog::CatalogScope, generation::reservation::GenerationReservationSession},
+	ports::{catalog::CatalogScope, generation::reservation::GenerationReservationScope},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	generation::{
 		policy::Embedding,
@@ -142,7 +143,7 @@ async fn point(world: &World, name: String) -> Result<()> {
 		)
 	};
 	if denied {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
 	if fail {
 		return Err(Error::Internal("adapter failure".into()));
@@ -266,20 +267,36 @@ impl GenerationReservationRepository for Repository {
 	fn node_id(&self) -> &str {
 		"aidash://origin"
 	}
-	async fn begin(&self) -> Result<Box<dyn GenerationReservationSession>> {
+	async fn reserve_all(
+		&self,
+		jobs: &[Request],
+		usage: &Usage,
+		digest: &str,
+	) -> Result<Vec<Reserved>> {
 		point(&self.0, "begin".into()).await?;
-		let mut state = self.0.0.lock().unwrap();
-		state.active += 1;
-		Ok(Box::new(Session {
-			world: self.0.clone(),
-			existing: state.existing.clone(),
-			effects: vec![],
-			committed: false,
-		}))
+		let mut session = {
+			let mut state = self.0.0.lock().unwrap();
+			state.active += 1;
+			Session {
+				world: self.0.clone(),
+				existing: state.existing.clone(),
+				effects: vec![],
+				committed: false,
+			}
+		};
+		let reserved = reserve_in(&mut session, self.node_id(), jobs, usage, digest).await?;
+		point(&session.world, "commit".into()).await?;
+		{
+			let mut state = session.world.0.lock().unwrap();
+			state.committed.append(&mut session.effects);
+			state.existing = session.existing.clone();
+		}
+		session.committed = true;
+		Ok(reserved)
 	}
 }
 #[async_trait]
-impl GenerationReservationSession for Session {
+impl GenerationReservationScope for Session {
 	async fn lock_attempt(&mut self, attempt: Uuid, _: &str) -> Result<Attempt> {
 		assert_eq!(attempt, Uuid::from_u128(2));
 		point(&self.world, "attempt".into()).await?;
@@ -314,16 +331,6 @@ impl GenerationReservationSession for Session {
 			},
 		);
 		self.effects.push(format!("insert:{}", job.id));
-		Ok(())
-	}
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		point(&self.world, "commit".into()).await?;
-		{
-			let mut state = self.world.0.lock().unwrap();
-			state.committed.append(&mut self.effects);
-			state.existing = self.existing.clone();
-		}
-		self.committed = true;
 		Ok(())
 	}
 }
@@ -495,7 +502,7 @@ async fn both_remote_permissions_are_required_before_begin(
 	let (mut authority, repository) = adapters(&world);
 	assert!(matches!(
 		reserve(&mut authority, &repository, &usage).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert!(!world.calls().contains(&"begin".into()));
 	assert!(!world.calls().contains(&"catalog.document".into()));
@@ -567,7 +574,7 @@ async fn inherited_catalog_approval_is_applied_to_local_worker_usage(
 	let (mut authority, repository) = adapters(&world);
 	assert!(matches!(
 		reserve(&mut authority, &repository, &usage).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert!(!world.calls().contains(&"catalog.document".into()));
 	assert!(!world.calls().contains(&"begin".into()));

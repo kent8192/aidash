@@ -123,3 +123,56 @@ fn invitation_approval_notifications_publish_an_authenticated_typed_contract() {
 	assert_eq!(operation["security"], json!([{"bearer_auth": []}]));
 	assert!(operation["responses"]["200"]["content"]["application/json"]["schema"].is_object());
 }
+
+/// The published contract of a completion report keeps both tags of an entry
+/// about files, and accepts what the Home really sends.
+#[rstest::rstest]
+fn a_completion_report_entry_is_published_with_every_tag_it_is_sent_with() {
+	use aidash_domain::agent_result::{CompletionNotice, PodNotice};
+	// Arrange
+	let document =
+		serde_json::to_value(aidash_server::config::openapi::openapi().unwrap()).unwrap();
+	let validator = jsonschema::validator_for(&json!({
+		"$ref": "#/components/schemas/CompletionNotice",
+		"components": document["components"],
+	}))
+	.unwrap();
+	let child = uuid::Uuid::now_v7();
+	let files = [
+		PodNotice::NotFolded {
+			paths: vec!["target/a".into()],
+			more: 2,
+		},
+		PodNotice::FoldConflicts {
+			child,
+			conflicts: vec!["a.txt: changed by both".into()],
+		},
+		PodNotice::ChildWithheld {
+			child,
+			reason: "its Layer vanished".into(),
+		},
+	];
+	let own = [
+		CompletionNotice::CouldNot {
+			reason: "no access".into(),
+		},
+		CompletionNotice::Abandoned {
+			titles: vec!["Write tests".into()],
+			more: 0,
+		},
+	];
+	// Act and assert: an entry passes as it is sent, and without a tag it does not.
+	for (notice, tags) in files
+		.into_iter()
+		.map(|pod| (CompletionNotice::Files(pod), &["report", "pod"][..]))
+		.chain(own.into_iter().map(|notice| (notice, &["report"][..])))
+	{
+		let sent = serde_json::to_value(&notice).unwrap();
+		assert!(validator.is_valid(&sent), "{sent}");
+		for tag in tags {
+			let mut broken = sent.clone();
+			broken.as_object_mut().unwrap().remove(*tag).unwrap();
+			assert!(!validator.is_valid(&broken), "without {tag}: {broken}");
+		}
+	}
+}

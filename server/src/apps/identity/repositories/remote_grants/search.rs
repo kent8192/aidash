@@ -34,27 +34,33 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use uuid::Uuid;
-pub(crate) struct Repository<'a> {
-	pub(crate) runtime: &'a Federation,
+pub(crate) struct Repository {
+	pub(crate) runtime: Federation,
 	/// The address of the Home Node the search arrived at.
 	pub(crate) home: String,
-	pub(crate) journal: Journal<'a>,
+	pub(crate) journal: Journal<'static>,
 	pub(crate) dispatch: NativeDispatch,
 	pub(crate) settlement: NativeSettlement,
 	pub(crate) transport: crate::apps::knowledge::repositories::postgres_vector::Transport,
 }
-pub(crate) struct Scope {
+pub(crate) struct Scope<'a> {
+	_outside: &'a mut aidash_application::OutsideTx,
 	runtime: Federation,
 	lease: Lease<'static>,
 }
-impl Scope {
+impl Scope<'_> {
 	fn access(&mut self) -> crate::Result<&mut Access> {
-		self.lease.access().ok_or(NativeError::Forbidden)
+		self.lease.access().ok_or_else(|| {
+			NativeError::Internal("the search scope's authority was already released".into())
+		})
 	}
 }
 #[async_trait]
-impl SemanticSearchRepository for Repository<'_> {
-	type Scope = Scope;
+impl SemanticSearchRepository for Repository {
+	type Scope<'a>
+		= Scope<'a>
+	where
+		Self: 'a;
 	fn home_node_id(&self) -> &str {
 		self.runtime.config.deployment.as_str()
 	}
@@ -84,11 +90,18 @@ impl SemanticSearchRepository for Repository<'_> {
 	fn vector(&self) -> &dyn VectorIndex {
 		&self.transport
 	}
-	async fn description(&self, node: &str, grant: Uuid) -> Result<(Self::Scope, Description)> {
+	async fn description<'a>(
+		&'a self,
+		outside: &'a mut aidash_application::OutsideTx,
+		node: &str,
+		grant: Uuid,
+	) -> Result<(Self::Scope<'a>, Description)> {
+		outside.assert_current_task("SemanticSearchRepository::description");
 		let (access, description) =
-			crate::authorization::remote::description_lease(self.runtime, node, grant).await?;
+			crate::authorization::remote::description_lease(&self.runtime, node, grant).await?;
 		Ok((
 			Scope {
+				_outside: outside,
 				runtime: self.runtime.clone(),
 				lease: Lease::Scoped(Box::new(access)),
 			},
@@ -97,14 +110,14 @@ impl SemanticSearchRepository for Repository<'_> {
 	}
 	async fn verify_operation(&self, node: &str, operation: &Operation) -> Result<bool> {
 		let sender = crate::authorization::peer::usage_sender(
-			self.runtime,
+			&self.runtime,
 			operation.admission_id,
 			operation.grant_id,
 			node,
 		)
 		.await?;
 		crate::authorization::peer::authority_request(
-			self.runtime,
+			&self.runtime,
 			&sender,
 			node,
 			"/scoped/semantic/verify-operation",
@@ -115,14 +128,14 @@ impl SemanticSearchRepository for Repository<'_> {
 	}
 	async fn receiver_reservations(&self, node: &str, input: &Input) -> Result<Vec<Reserved>> {
 		let sender = crate::authorization::peer::usage_sender(
-			self.runtime,
+			&self.runtime,
 			input.usage.admission_id,
 			input.usage.grant_id,
 			node,
 		)
 		.await?;
 		crate::authorization::peer::authority_request(
-			self.runtime,
+			&self.runtime,
 			&sender,
 			node,
 			"/scoped/usage/reserve",
@@ -133,7 +146,7 @@ impl SemanticSearchRepository for Repository<'_> {
 	}
 }
 #[async_trait]
-impl SemanticSearchScope for Scope {
+impl SemanticSearchScope for Scope<'_> {
 	async fn admission_binding(&mut self, grant: Uuid) -> Result<Option<HomeBinding>> {
 		super::super::home_execution::binding(self.access()?, grant)
 			.await
@@ -211,6 +224,12 @@ impl SemanticSearchScope for Scope {
 			.await
 			.map_err(Into::into)
 	}
+	async fn finish_phase<T: Send>(self, result: Result<T>) -> Result<T> {
+		self.lease
+			.finish(result.map_err(Into::into))
+			.await
+			.map_err(Into::into)
+	}
 	async fn native_stamp(
 		&mut self,
 		binding: &aidash_domain::semantic::remote::Binding,
@@ -221,31 +240,6 @@ impl SemanticSearchScope for Scope {
 					&self.runtime.store,
 					&mut self.lease,
 					native,
-				)
-				.await?,
-			))
-		} else {
-			Ok(None)
-		}
-	}
-	async fn native_context(
-		&mut self,
-		node: &str,
-		binding: &aidash_domain::semantic::remote::Binding,
-		operation: &Operation,
-		cycle: i32,
-		budget: usize,
-	) -> Result<Option<aidash_domain::semantic::remote::NativeContext>> {
-		if let Some(native) = binding.native() {
-			Ok(Some(
-				crate::apps::knowledge::services::remote_memory::retrieve(
-					&self.runtime,
-					&mut self.lease,
-					node,
-					native,
-					operation,
-					cycle,
-					budget,
 				)
 				.await?,
 			))

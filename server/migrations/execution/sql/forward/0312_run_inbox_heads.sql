@@ -8,7 +8,6 @@
 --
 -- Raw SQL (DDL the framework cannot express): the primary key that is also a
 -- tenant-scoped foreign key, and row level security.
-SET LOCAL aidash.scope = 'deployment';
 
 ALTER TABLE public.run_inbox_heads
     ADD CONSTRAINT run_inbox_heads_task_executions_fkey FOREIGN KEY (tenant, run_id)

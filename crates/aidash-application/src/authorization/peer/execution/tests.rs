@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	generation::remote::Ancestor,
 	identity::execution::ExecutionPrincipal,
@@ -141,7 +142,7 @@ impl PeerInspectionScope for Scope {
 		}
 		if self.denied_action.as_deref() == Some(action) {
 			if action == "decision.invoke" {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 			}
 			return Err(crate::authorization::catalog::policy_refusal(
 				"task_delegate",
@@ -311,6 +312,71 @@ async fn a_missing_dependency_is_refused_like_an_unapproved_one() {
 		"{result:?}"
 	);
 	assert!(!scope.calls.iter().any(|(name, _)| name == "lineage"));
+}
+
+/// The receiver re-authorizes a Run admitted before the built-in Memory changed
+/// under its version with the Run's own canonical bytes (#2135, ADR 0202).
+#[rstest]
+#[case::retired_query(false)]
+#[case::with_per_call_caps(true)]
+#[tokio::test]
+async fn a_retained_run_keeps_the_builtin_memory_of_an_earlier_release(
+	#[case] per_call_caps: bool,
+) {
+	use aidash_domain::registry::bindings::memory_defaults::MEMORY_ID;
+	let admitted = inspect(&mut Scope::new(), "aidash://home", &input())
+		.await
+		.unwrap();
+	let mut memory = admitted
+		.binding_snapshot
+		.definitions
+		.iter()
+		.find(|saved| saved.identity.id == MEMORY_ID)
+		.expect("a remote Run pins the built-in Memory")
+		.definition
+		.clone();
+	let pin = |entry: &Entry| {
+		let mut pinned = admitted.clone();
+		let digest = digest(&json!(entry));
+		for saved in &mut pinned.binding_snapshot.definitions {
+			if saved.identity.id == MEMORY_ID {
+				saved.definition = entry.clone();
+				saved.digest = digest.clone();
+			}
+		}
+		for saved in &mut pinned.binding_snapshot.bindings {
+			if saved.identity.id == MEMORY_ID {
+				saved.definition = entry.clone();
+				saved.digest = digest.clone();
+			}
+		}
+		for saved in &mut pinned.definitions {
+			if saved.entry.id == MEMORY_ID {
+				saved.metadata = entry.clone();
+				saved.digest = digest.clone();
+			}
+		}
+		pinned
+	};
+	memory.config["context_source"]["query"] = json!("task-inputs@1");
+	if per_call_caps {
+		memory.config["policy"]["bounds"]["max_model_tokens"] = json!(65_536);
+		memory.config["policy"]["bounds"]["max_cost_micros"] = json!(1_000_000);
+	}
+	let pinned = pin(&memory);
+	assert_ne!(pinned.definitions, admitted.definitions);
+	let inspection = inspect_retained(&mut Scope::new(), "aidash://home", &input(), &pinned)
+		.await
+		.unwrap();
+	// The Home compares this metadata with the snapshot it saved.
+	assert_eq!(inspection.definitions, pinned.definitions);
+
+	memory.config["policy"]["bounds"]["max_units"] = json!(63);
+	assert!(
+		inspect_retained(&mut Scope::new(), "aidash://home", &input(), &pin(&memory))
+			.await
+			.is_err()
+	);
 }
 
 #[tokio::test]

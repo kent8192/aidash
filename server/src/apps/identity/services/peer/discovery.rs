@@ -16,14 +16,16 @@ use serde_json::json;
 use std::collections::BTreeSet;
 
 pub(crate) async fn discover(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	node: Option<NodeName>,
 	search: &Search,
 ) -> Result<Discovery> {
-	let mut access = Access::begin(&f.store, identity).await?;
-	let result = discover_in(f, &mut access, node, search).await;
-	access.finish(result).await
+	Access::scoped(outside, &f.store, identity, async |access| {
+		discover_in(f, access, node, search).await
+	})
+	.await
 }
 
 /// Discovery from `node` of the caller's Tenant, its default Node when none is
@@ -259,7 +261,10 @@ async fn discover_scoped(
 /// The source has already established that this is a live routed sibling.
 async fn sibling_cards(access: &mut Access, route: &Route, search: &Search) -> Result<Vec<Entry>> {
 	crate::database::held::check_released("peer_request");
-	let subject = route.subject.clone().ok_or(crate::Error::Forbidden)?;
+	let subject = route
+		.subject
+		.clone()
+		.ok_or_else(|| crate::Error::Internal("a routed sibling has no subject".into()))?;
 	let sending = route.sender.node.clone();
 	let mut reader = access.scratch_reader_view(subject.clone()).await?;
 	reader.set_node(route.target.node.clone());
@@ -302,6 +307,7 @@ fn peer_responses<T, F: Future<Output = T>>(
 	request: impl FnMut(String) -> F,
 ) -> impl Stream<Item = T> {
 	// Bound concurrent remote Node requests to one page of 25 Nodes.
+	// allow-same-task-mux: remote peer HTTP fan-out bounded to 25 Nodes; each route lookup runs its DB tx on its own task
 	stream::iter(targets).map(request).buffer_unordered(25)
 }
 

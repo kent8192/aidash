@@ -5,8 +5,10 @@ use reinhardt::db::associations::ForeignKeyField;
 use crate::apps::execution::models::event_records;
 use crate::apps::workspaces::serializers::entities::Message as MessageContract;
 use crate::{Error, Result};
+use aidash_domain::agent_result::CompletionNotice;
 use aidash_domain::deliverable::{Completion, CompletionDetails};
 use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
+use aidash_domain::scratch::fold::FoldResult;
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
@@ -101,6 +103,13 @@ struct StoredCompletion {
 	details: CompletionDetails,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	harness_failure: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	fold: Option<FoldResult>,
+	/// Whether the parent Task was told of a `fold` that withheld files.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	fold_reported: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	external_agent_signal: Option<aidash_domain::external_agent::ExternalAgentSignal>,
 }
 
 impl Message {
@@ -111,6 +120,9 @@ impl Message {
 		let StoredCompletion {
 			details,
 			harness_failure,
+			fold,
+			fold_reported: _,
+			external_agent_signal,
 		} = serde_json::from_value(stored.0)?;
 		if details.task_id != task_id {
 			return Err(Error::Conflict("Completion belongs to another Task".into()));
@@ -118,10 +130,13 @@ impl Message {
 		Ok(Completion {
 			message_id: self.id,
 			text: self.content,
+			report: details.report,
 			verdict: details.verdict,
 			outcome: details.outcome,
 			outcome_reason: details.outcome_reason,
 			harness_failure,
+			fold,
+			external_agent_signal,
 			attachments: details.attachments,
 			deliverable: details.deliverable,
 		})
@@ -151,6 +166,7 @@ impl Message {
 	) -> Result<MessageContract> {
 		let details = CompletionDetails {
 			task_id: task.id,
+			report: completion.report.clone(),
 			verdict: completion.verdict.clone(),
 			outcome: completion.outcome,
 			outcome_reason: completion.outcome_reason.clone(),
@@ -160,6 +176,9 @@ impl Message {
 		let stored = StoredCompletion {
 			details,
 			harness_failure: completion.harness_failure.clone(),
+			fold: completion.fold.clone(),
+			fold_reported: false,
+			external_agent_signal: completion.external_agent_signal.clone(),
 		};
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new("messages"))
@@ -211,31 +230,73 @@ impl Message {
 		Ok(message)
 	}
 
-	/// Append deferred Fold notices to an already-created Task completion
-	/// message once its saved snapshot lands (#1735).
-	pub(crate) async fn extend_completion(
+	/// Record what a deferred Fold came to on the Completion Message `id` that
+	/// is already there, and add what Aidash says about it to the report (#1735).
+	pub(crate) async fn record_fold(
 		tx: &mut dyn TransactionExecutor,
-		thread: Uuid,
-		task: Uuid,
-		addition: &str,
+		id: Uuid,
+		report: &[CompletionNotice],
+		result: &FoldResult,
 	) -> Result<()> {
-		if addition.is_empty() {
-			return Ok(());
-		}
 		let (sql, values) = Query::update()
 			.table(Alias::new("messages"))
 			.value_expr(
-				Alias::new("content"),
-				Expr::cust_with_values("content || ?", [addition.to_owned()]),
+				Alias::new("completion"),
+				Expr::cust_with_values(
+					"jsonb_set(completion || CAST(? AS jsonb), '{report}', \
+					 COALESCE(completion -> 'report', '[]'::jsonb) || CAST(? AS jsonb))",
+					[
+						json!({"fold": result, "fold_reported": false}).to_string(),
+						serde_json::to_string(report)?,
+					],
+				),
 			)
-			.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
-			.and_where(Expr::cust_with_values(
-				"completion ->> 'task_id' = ?",
-				[task.to_string()],
-			))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+			.and_where(Expr::col(Alias::new("completion")).is_not_null())
 			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await?;
+		let updated = tx.execute(&sql, convert_values(values)).await?;
+		if updated.rows_affected != 1 {
+			return Err(Error::Internal(format!(
+				"Completion Message {id} is missing for its Fold's result"
+			)));
+		}
 		Ok(())
+	}
+
+	/// The Tasks among the Completion Messages `ids` whose Fold withheld files,
+	/// with the reason. Each is answered once, to the Task that takes it.
+	pub(crate) async fn take_withheld_folds(
+		tx: &mut dyn TransactionExecutor,
+		ids: &[Uuid],
+	) -> Result<Vec<(Uuid, String)>> {
+		let update = Query::update()
+			.table(Alias::new("messages"))
+			.value_expr(
+				Alias::new("completion"),
+				Expr::cust("completion || '{\"fold_reported\": true}'::jsonb"),
+			)
+			.and_where(Expr::col("id").is_in(ids.iter().map(|id| Expr::value(*id))))
+			.and_where(Expr::cust(
+				"completion #>> '{fold,result}' IN ('conflict', 'refused', 'participant_failed')",
+			))
+			.and_where(Expr::cust(
+				"COALESCE(completion ->> 'fold_reported', 'false') = 'false'",
+			))
+			.returning([Alias::new("id"), Alias::new("completion")])
+			.to_string(PostgresQueryBuilder);
+		let rows = crate::database::native::query_as::<(Uuid, serde_json::Value)>(&update)
+			.columns(&["id", "completion"])
+			.fetch_all(tx)
+			.await?;
+		let mut withheld = Vec::with_capacity(rows.len());
+		for (_, completion) in rows {
+			let stored: StoredCompletion = serde_json::from_value(completion)?;
+			if let Some(reason) = stored.fold.as_ref().and_then(FoldResult::withheld) {
+				withheld.push((stored.details.task_id, reason.to_owned()));
+			}
+		}
+		withheld.sort();
+		Ok(withheld)
 	}
 
 	#[cfg(test)]
@@ -338,9 +399,16 @@ impl Message {
 			.returning_all()
 			.build(PostgresQueryBuilder);
 		if let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? {
-			let message: MessageContract =
-				serde_json::from_value(QueryRow::from_backend_row(row).data)?;
+			let data = QueryRow::from_backend_row(row).data;
+			let tenant = data["tenant"].as_str().unwrap_or_default().to_owned();
+			let message: MessageContract = serde_json::from_value(data)?;
 			event_records::append(tx, Some(thread), "message.created", json!(message)).await?;
+			if let Some(run) = run {
+				crate::apps::workspaces::repositories::lineage::outputs::hand_over_named_in(
+					tx, &tenant, &message, run,
+				)
+				.await?;
+			}
 			Ok((message, true))
 		} else {
 			let key = key.ok_or_else(|| Error::Conflict("unkeyed message conflict".into()))?;
@@ -382,6 +450,28 @@ impl Message {
 			.key
 			.map_or_else(Uuid::new_v4, |key| Self::keyed_id(new.thread, key));
 		Self::publish(tx, id, new, Some(audience), &[]).await
+	}
+
+	/// A stored message with the producer and the audience it was published with.
+	pub(crate) async fn published(
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+	) -> Result<Option<(MessageContract, Publication)>> {
+		let Some(message) = Self::objects()
+			.filter(Self::field_id().eq(id))
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(FrameworkError::from)?
+			.pop()
+		else {
+			return Ok(None);
+		};
+		let publication = crate::apps::identity::services::run_inputs::published(
+			tx,
+			Content::new(ContentKind::Message, id),
+		)
+		.await?;
+		Ok(publication.map(|publication| (message.into(), publication)))
 	}
 
 	/// Composer posts retain their random IDs, including posts with a replay key.

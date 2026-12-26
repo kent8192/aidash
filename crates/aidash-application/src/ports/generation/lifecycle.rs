@@ -59,15 +59,67 @@ pub trait GenerationControlScope: GenerationLifecycleScope {
 	async fn decide(&mut self, job: &Request, action: &str) -> Result<bool>;
 	/// Decide `catalog.approve` on the version the request would publish.
 	async fn decide_catalog(&mut self, job: &Request) -> Result<bool>;
-	async fn finish(self: Box<Self>, result: Result<Request>) -> Result<Request>;
 }
+/// Work that borrows one [`GenerationControlScope`] and leaves the transaction with its scope.
+pub type GenerationControlScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn GenerationControlScope,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 #[async_trait]
 pub trait GenerationControls: Send + Sync {
 	fn principal(&self) -> &Principal;
 	/// Whether the caller may see the request's Task, with the Task's Read
 	/// dependencies checked under a shared lease before the exclusive scope
 	/// begins. A Node that does not answer is `Error::NodeUnreachable`.
-	async fn visible_shared(&self, tenant: &str, id: Uuid) -> Result<bool>;
-	async fn begin(&self, scope: &TenancyScope) -> Result<Box<dyn GenerationControlScope>>;
+	async fn visible_shared(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> Result<bool>;
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		scope: &'o TenancyScope,
+		work: GenerationControlScopeWork<'o>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	fn notify(&self);
+}
+
+pub async fn in_scope<'o, T: Send + 'static>(
+	repository: &'o dyn GenerationControls,
+	outside: &'o mut crate::OutsideTx,
+	scope: &'o TenancyScope,
+	work: impl for<'s> FnOnce(
+		&'s mut dyn GenerationControlScope,
+		crate::outside_tx::Within<'s, 'o>,
+	) -> futures_util::future::BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<T>));
+	let slot_for_work = std::sync::Arc::clone(&slot);
+	repository
+		.with_scope(
+			outside,
+			scope,
+			Box::new(move |control, within| {
+				Box::pin(async move {
+					let value = work(control, within).await?;
+					*slot_for_work.lock().expect("generation control slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	Ok(slot
+		.lock()
+		.expect("generation control slot")
+		.take()
+		.expect("with_scope returned Ok without running closure"))
 }

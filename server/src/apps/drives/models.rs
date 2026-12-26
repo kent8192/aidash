@@ -145,6 +145,38 @@ pub struct DriveJobsRow {
 	pub attempts: i64,
 	#[field(null = true)]
 	pub retry_at: Option<DateTime<Utc>>,
+	/// Immutable token generated per job claim so staging reservations and
+	/// renewals stay fenced to one claim generation across lease extensions.
+	#[field(null = true)]
+	pub owner_token: Option<Uuid>,
+}
+
+#[model(app_label = "execution", table_name = "drive_job_staging")]
+#[derive(Serialize, Deserialize)]
+pub struct DriveJobStagingRow {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "drive_job_staging_drive_jobs_fkey",
+		db_index = false
+	)]
+	pub job: ForeignKeyField<DriveJobsRow>,
+	#[field]
+	pub owner_token: Uuid,
+	#[field(field_type = "text")]
+	pub digest: String,
+	#[field]
+	pub size: i64,
+	#[field(field_type = "text", max_length = 64)]
+	pub state: StagingState,
+	#[field]
+	pub lease_until: DateTime<Utc>,
+	#[field]
+	pub created_at: DateTime<Utc>,
 }
 
 #[model(app_label = "execution", table_name = "drive_job_blobs")]
@@ -430,6 +462,29 @@ pub enum PublicationState {
 	#[model_enum(value = "failed")]
 	#[serde(rename = "failed")]
 	Failed,
+}
+
+#[derive(
+	Clone,
+	Copy,
+	Debug,
+	PartialEq,
+	Eq,
+	Hash,
+	serde::Serialize,
+	serde::Deserialize,
+	Default,
+	reinhardt::ModelEnum,
+)]
+#[model_enum(repr = "string")]
+pub enum StagingState {
+	#[default]
+	#[model_enum(value = "reserved")]
+	#[serde(rename = "reserved")]
+	Reserved,
+	#[model_enum(value = "uploaded")]
+	#[serde(rename = "uploaded")]
+	Uploaded,
 }
 
 #[derive(

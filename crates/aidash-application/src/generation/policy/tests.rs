@@ -1,6 +1,7 @@
 use super::*;
 use crate::ports::registry::CoreToolCatalog;
 use crate::tenancy::TenancyScope;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{capabilities::CoreCapabilities, provider::ToolSpec, registry::EntityRef};
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
@@ -155,7 +156,7 @@ impl Scope {
 			state.commits += 1;
 		} else {
 			state.rollbacks += 1;
-			if matches!(&result, Err(Error::Forbidden)) {
+			if matches!(&result, Err(Error::ForbiddenBecause(_))) {
 				state.denial_audits += self.denial_count;
 			}
 		}
@@ -181,19 +182,62 @@ impl GenerationPolicies for Repository {
 		state.calls.push(format!("ids:{tenant}"));
 		Ok(state.persisted.keys().cloned().collect())
 	}
-	async fn begin(&self, scope: &TenancyScope, exclusive: bool) -> Result<Box<dyn PolicySession>> {
-		let tenant = scope.tenant_name().expect("a Tenant scope").as_str();
-		let mut state = self.state.lock().unwrap();
-		state.calls.push(format!("begin:{tenant}:{exclusive}"));
-		state.active_scopes += 1;
-		Ok(Box::new(Scope {
-			state: self.state.clone(),
-			staged: BTreeMap::new(),
-			history: vec![],
-			denial_count: 0,
-			completed: false,
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		scope: &'o TenancyScope,
+		exclusive: bool,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn PolicySession,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			outside.assert_current_task("GenerationPolicies::with_scope");
+			let tenant = scope.tenant_name().expect("a Tenant scope").as_str();
+			let mut session = {
+				let mut state = self.state.lock().unwrap();
+				state.calls.push(format!("begin:{tenant}:{exclusive}"));
+				state.active_scopes += 1;
+				Scope {
+					state: self.state.clone(),
+					staged: BTreeMap::new(),
+					history: vec![],
+					denial_count: 0,
+					completed: false,
+				}
+			};
+			let result = work(&mut session, std::marker::PhantomData).await;
+			session.finish(result)
+		})
 	}
+}
+async fn set(
+	repository: &dyn GenerationPolicies,
+	tenant: &str,
+	id: &str,
+	expected: i64,
+	spec: &Spec,
+	validation: &DefinitionValidation,
+) -> Result<Policy> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			super::set(outside, repository, tenant, id, expected, spec, validation).await
+		},
+	))
+	.await
+}
+async fn list(repository: &dyn GenerationPolicies, tenant: &str) -> Result<Vec<Policy>> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::list(outside, repository, tenant).await,
+	))
+	.await
 }
 #[async_trait]
 impl PolicySession for Scope {
@@ -303,21 +347,29 @@ impl PolicySession for Scope {
 			.or_else(|| self.state.lock().unwrap().persisted.get(id).cloned())
 			.ok_or_else(|| Error::NotFound("generation policy".into()))
 	}
-	async fn finish_update(mut self: Box<Self>, result: Result<Policy>) -> Result<Policy> {
-		self.finish(result)
-	}
-	async fn finish_list(mut self: Box<Self>, result: Result<Vec<Policy>>) -> Result<Vec<Policy>> {
-		self.finish(result)
-	}
 }
 
 #[rstest]
 #[tokio::test]
 async fn authorized_subject_update_commits_policy_and_history_with_trusted_actor(
-	spec: Spec,
+	mut spec: Spec,
 	validation: DefinitionValidation,
 ) {
 	let repo = Repository::new();
+	// The spec names the model first, but approvals are locked in key order.
+	let embedding = crate::test_support::entry("an-embedding", "embedding", json!({}));
+	spec.embedding = Some(aidash_domain::generation::policy::Embedding {
+		provider: EntityRef {
+			id: embedding.id.clone(),
+			version: embedding.version.clone(),
+		},
+		calls_per_agent: 1,
+		call_budget: 5,
+	});
+	repo.state.lock().unwrap().approved.insert(
+		(embedding.id.clone(), embedding.version.clone()),
+		json!(embedding),
+	);
 	let result = set(&repo, "tenant", "policy", 0, &spec, &validation)
 		.await
 		.unwrap();
@@ -328,6 +380,7 @@ async fn authorized_subject_update_commits_policy_and_history_with_trusted_actor
 			"begin:tenant:true",
 			"decide:policy:generation.manage",
 			"bundle:tenant",
+			"approved:tenant:an-embedding:1.0.0",
 			"approved:tenant:model:1.0.0",
 			"cas:tenant:policy:0",
 			"history:tenant:policy:1:alice",
@@ -355,7 +408,7 @@ async fn cross_tenant_subject_cannot_open_a_mutation_transaction(
 	let repo = Repository::new();
 	assert!(matches!(
 		set(&repo, "other", "policy", 0, &spec, &validation).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert_eq!(repo.calls(), Vec::<String>::new());
 }
@@ -369,7 +422,7 @@ async fn denied_worker_call_preserves_denial_audit_without_bundle_read_or_write(
 	repo.state.lock().unwrap().denied.insert("policy".into());
 	assert!(matches!(
 		set(&repo, "tenant", "policy", 0, &spec, &validation).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(
 		repo.calls(),
@@ -591,7 +644,10 @@ async fn listing_keeps_order_and_shared_authority_while_filtering_subjects(spec:
 #[tokio::test]
 async fn cross_tenant_listing_preserves_discovery_order_but_never_acquires_authority() {
 	let repo = Repository::new();
-	assert!(matches!(list(&repo, "other").await, Err(Error::Forbidden)));
+	assert!(matches!(
+		list(&repo, "other").await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+	));
 	assert_eq!(repo.calls(), vec!["ids:other"]);
 }
 #[rstest]
@@ -738,10 +794,13 @@ async fn a_deployment_administrator_lists_and_sets_no_generation_policy(
 ) {
 	let mut repo = Repository::new();
 	repo.administrator();
-	assert!(matches!(list(&repo, "tenant").await, Err(Error::Forbidden)));
+	assert!(matches!(
+		list(&repo, "tenant").await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
+	));
 	assert!(matches!(
 		set(&repo, "tenant", "policy", 0, &spec, &validation).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
 	assert!(!repo.calls().iter().any(|call| call.starts_with("begin:")));
 }
@@ -823,7 +882,10 @@ async fn a_template_naming_a_shared_plugin_server_secret_needs_secret_use(
 	let personal = secret["owner"] == "personal";
 	assert_eq!(result.is_ok(), written, "{result:?}");
 	if !written {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+		));
 	}
 	assert_eq!(
 		repo.calls().contains(&"secret.use:docs-token".to_owned()),

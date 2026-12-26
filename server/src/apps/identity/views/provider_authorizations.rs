@@ -21,9 +21,22 @@ pub async fn start(
 	Json(input): Json<Start>,
 ) -> ViewResult<Response> {
 	crate::http::response(
-		service
-			.start(actor, origin, request.headers, tenant, provider, input)
-			.await,
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.start(
+						outside,
+						actor,
+						origin,
+						request.headers,
+						tenant,
+						provider,
+						input,
+					)
+					.await
+			},
+		))
+		.await,
 	)
 }
 
@@ -38,5 +51,14 @@ pub async fn callback(
 	Path(provider): Path<String>,
 	Query(query): Query<CallbackQuery>,
 ) -> ViewResult<Response> {
-	crate::http::response(service.callback(request.headers, provider, query).await)
+	crate::http::response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.callback(outside, request.headers, provider, query)
+					.await
+			},
+		))
+		.await,
+	)
 }

@@ -7,6 +7,7 @@ use aidash_domain::{
 	tool::RefusalKind,
 };
 use aidash_server::{federation::Federation, harness::Harness};
+use reinhardt::query::ExprTrait as _;
 use serde_json::{Value, json};
 use uuid::Uuid;
 #[path = "../../execution/tests/support/fixtures.rs"]
@@ -233,22 +234,46 @@ impl World {
 			..Default::default()
 		};
 		let phase = serde_json::to_value(state.phase()).unwrap();
-		sqlx::query(
-			"UPDATE task_executions SET pending = $1, phase = $2, control = 'PAUSED', \
-			 causes = jsonb_set(causes, '{current_wait}', $3, true) WHERE id = $4",
+		let encoded = encode(&state, &recovery).unwrap();
+		let phase_value = phase.as_str().unwrap().to_owned();
+		let wait = serde_json::to_value(aidash_domain::run_state::CurrentWait::paused(
+			"task_delegate: task.delegate was denied",
+		))
+		.unwrap();
+		let mut tx = self
+			.f
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(self.run)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(reinhardt::query::Alias::new("pending"), encoded)
+					.value(reinhardt::query::Alias::new("phase"), phase_value)
+					.value(reinhardt::query::Alias::new("control"), "PAUSED")
+					.value_expr(
+						reinhardt::query::Alias::new("causes"),
+						reinhardt::query::Expr::cust_with_values(
+							"jsonb_set(causes, '{current_wait}', ?, true)",
+							[reinhardt::query::Expr::value(wait)],
+						),
+					)
+					.and_where(
+						reinhardt::query::Expr::col("id")
+							.eq(reinhardt::query::Expr::value(self.run)),
+					);
+			},
 		)
-		.bind(encode(&state, &recovery).unwrap())
-		.bind(phase.as_str().unwrap())
-		.bind(
-			serde_json::to_value(aidash_domain::run_state::CurrentWait::paused(
-				"task_delegate: task.delegate was denied",
-			))
-			.unwrap(),
-		)
-		.bind(self.run)
-		.execute(self.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
 	}
 
 	async fn journal(&self, status: &str) {
@@ -343,9 +368,42 @@ impl World {
 			response_epoch: epoch,
 			..Default::default()
 		}));
-		sqlx::query("WITH released AS (DELETE FROM run_leases WHERE run_id = $2) UPDATE task_executions SET pending = $1, phase = 'TOOL_CALL', control = 'ACTIVE', lease_owner = NULL WHERE id = $2")
-            .bind(encode(&state, &recovery).unwrap()).bind(run_id)
-            .execute(self.f.store.pool.fixture_driver()).await.unwrap();
+		let encoded = encode(&state, &recovery).unwrap();
+		let mut tx = self
+			.f
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run_id)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(reinhardt::query::Alias::new("pending"), encoded)
+					.value(reinhardt::query::Alias::new("phase"), "TOOL_CALL")
+					.value(reinhardt::query::Alias::new("control"), "ACTIVE")
+					.value_expr(
+						reinhardt::query::Alias::new("lease_owner"),
+						reinhardt::query::Expr::value(Option::<Uuid>::None),
+					)
+					.and_where(
+						reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run_id)),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		sqlx::query("DELETE FROM run_leases WHERE run_id = $1")
+			.bind(run_id)
+			.execute(self.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
 		format!("{run_id}:{epoch}:0")
 	}
 
@@ -371,8 +429,14 @@ impl World {
 	}
 }
 
-fn sentence() -> String {
-	RefusalKind::Policy.declined_sentence()
+/// The result a Declined Call of this `kind` records.
+fn declined(kind: RefusalKind) -> Value {
+	aidash_domain::agent_result::AgentReply::new(
+		aidash_domain::agent_result::AgentResult::rejected(&kind),
+		std::time::Duration::ZERO,
+	)
+	.stored()
+	.unwrap()
 }
 
 #[rstest::rstest]
@@ -420,7 +484,7 @@ async fn a_person_can_decline_the_same_refusal_for_the_rest_of_the_run(
 			.unwrap();
 	assert_eq!(
 		row,
-		("COMPLETED".into(), Some(json!({"error": sentence()})))
+		("COMPLETED".into(), Some(declined(RefusalKind::Policy)))
 	);
 	assert!(
 		w.events()
@@ -470,6 +534,7 @@ async fn a_new_child_run_does_not_inherit_the_parent_decision(
 			)
 			.await
 			.unwrap();
+	common::deliver_task(&w.f, w.run, child.thread_id, child.id).await;
 	let parent_call = w.script_call(w.run, EPOCH + 1, child.id).await;
 	w.worker().await;
 	let delegation: (String, Option<Value>) =
@@ -492,11 +557,29 @@ async fn a_new_child_run_does_not_inherit_the_parent_decision(
 			.find(|run| run.task_id == child.id)
 			.expect("parent delegation admitted the child Run");
 	assert!(child_run.recovery.standing_declines.is_empty());
-	sqlx::query("UPDATE task_executions SET control = 'PAUSED' WHERE id = $1")
-		.bind(w.run)
-		.execute(w.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx =
+		w.f.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(w.run)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("control"), "PAUSED")
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(w.run)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	w.deny_delegation().await;
 	let child_key = w.script_call(child_run.id, EPOCH + 2, child.id).await;
 	w.worker().await;
@@ -547,14 +630,14 @@ async fn the_runs_person_declines_the_call_and_the_run_goes_on(
 	let before = w.other_credential().await;
 	w.set_credential(before).await;
 
-	let (status, declined) = w.decline(&alice, &w.key()).await;
-	assert_eq!(status, 200, "{declined}");
-	assert_eq!(declined["control"], "ACTIVE");
+	let (status, answer) = w.decline(&alice, &w.key()).await;
+	assert_eq!(status, 200, "{answer}");
+	assert_eq!(answer["control"], "ACTIVE");
 	assert_ne!(w.credential().await, before);
 
 	let (row, result) = w.row().await.expect("a declined call has a row");
 	assert_eq!(row, "COMPLETED");
-	assert_eq!(result, Some(json!({"error": sentence()})));
+	assert_eq!(result, Some(declined(RefusalKind::Policy)));
 	let events = w.events().await;
 	let kinds: Vec<&str> = events.iter().map(|(kind, _)| kind.as_str()).collect();
 	assert!(kinds.contains(&"execution.call_declined"), "{kinds:?}");
@@ -779,14 +862,14 @@ async fn another_administrator_declines_and_the_runs_credential_is_left_alone(
 	let (status, page) = w.get(&erin).await;
 	assert_eq!(status, 200, "{page}");
 	assert_eq!(page["declinable_call"]["tool"], "task_delegate");
-	let (status, declined) = w.decline(&erin, &w.key()).await;
-	assert_eq!(status, 200, "{declined}");
-	assert_eq!(declined["control"], "ACTIVE");
+	let (status, answer) = w.decline(&erin, &w.key()).await;
+	assert_eq!(status, 200, "{answer}");
+	assert_eq!(answer["control"], "ACTIVE");
 	// The Run goes on in its person's name, with the credential it had.
 	assert_eq!(w.credential().await, before);
 	let (row, result) = w.row().await.expect("a declined call has a row");
 	assert_eq!(row, "COMPLETED");
-	assert_eq!(result, Some(json!({"error": sentence()})));
+	assert_eq!(result, Some(declined(RefusalKind::Policy)));
 	let events = w.events().await;
 	let (_, event) = events
 		.iter()
@@ -885,13 +968,13 @@ async fn an_administrator_declines_a_run_with_a_working_area_though_they_cannot_
 	assert_eq!(status, 403, "{body}");
 	assert!(w.row().await.is_none());
 
-	let (status, declined) = w.decline(&erin, &w.key()).await;
-	assert_eq!(status, 200, "{declined}");
-	assert_eq!(declined["control"], "ACTIVE");
+	let (status, answer) = w.decline(&erin, &w.key()).await;
+	assert_eq!(status, 200, "{answer}");
+	assert_eq!(answer["control"], "ACTIVE");
 	assert_eq!(w.credential().await, before);
 	let (row, result) = w.row().await.expect("a declined call has a row");
 	assert_eq!(row, "COMPLETED");
-	assert_eq!(result, Some(json!({"error": sentence()})));
+	assert_eq!(result, Some(declined(RefusalKind::Policy)));
 	let events = w.events().await;
 	let (_, event) = events
 		.iter()

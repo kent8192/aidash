@@ -1,5 +1,6 @@
 use super::*;
 use crate::{authorization::Snapshot, ports::authorization::lease::AuthorizationLease};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	RunMetadata,
 	policy::{Decision, Evaluation},
@@ -173,7 +174,7 @@ impl RunInteractionScope for Scope {
 		if self.require_allowed {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		}
 	}
 	async fn run_visible(&mut self, run: &RunMetadata) -> Result<bool> {
@@ -222,7 +223,7 @@ async fn inherited_resource_cannot_expand_its_thread_before_any_lookup(
 	scope.context = context;
 	assert!(matches!(
 		resource(&mut scope, Uuid::from_u128(1)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(scope.calls.is_empty());
 }
@@ -241,7 +242,7 @@ async fn inherited_resource_reaches_only_what_a_read_recheck_opened_and_takes_no
 	assert_eq!(scope.owner_lookups, vec![(opened, false)]);
 	assert!(matches!(
 		resource(&mut scope, other).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert_eq!(scope.owner_lookups, vec![(opened, false)]);
 }
@@ -251,7 +252,7 @@ async fn missing_thread_resource_is_a_denial(mut scope: Scope) {
 	scope.owner = None;
 	assert!(matches!(
 		resource(&mut scope, Uuid::from_u128(1)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	assert_eq!(scope.calls, vec!["owner"]);
 }
@@ -358,7 +359,7 @@ async fn selected_missing_thread_records_unavailability_without_disclosing_rows(
 async fn thread_requirement_keeps_the_public_denial_after_auditing(mut scope: Scope) {
 	assert!(matches!(
 		require(&mut scope, Uuid::from_u128(4), "thread.read").await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	assert_eq!(scope.calls, vec!["owner", "audit"]);
 	assert!(!scope.records[0].1.allowed);
@@ -397,7 +398,7 @@ async fn interaction_denial_stops_at_the_original_dependency(
 	};
 	assert!(matches!(
 		run_for_interaction(&mut scope, Uuid::from_u128(9)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(scope.calls, calls);
 }
@@ -423,7 +424,7 @@ async fn an_admitted_run_whose_chain_no_longer_reads_is_refused(mut scope: Scope
 	scope.run_visible = false;
 	assert!(matches!(
 		run_for_action(&mut scope, Uuid::from_u128(9)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	assert_eq!(scope.calls, vec!["run", "admitted", "run_visible"]);
 }
@@ -452,7 +453,7 @@ async fn an_unknown_run_is_refused_before_any_admission_lookup(mut scope: Scope)
 	scope.run = None;
 	assert!(matches!(
 		run_for_action(&mut scope, Uuid::from_u128(9)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	assert_eq!(scope.calls, vec!["run"]);
 }

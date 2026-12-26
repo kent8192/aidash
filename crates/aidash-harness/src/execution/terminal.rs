@@ -33,7 +33,9 @@ pub async fn deliver(scope: &mut dyn FailureScope) -> Result<TaskStatus> {
 
 pub async fn settle(scope: &mut dyn FailureScope, result: Result<TaskStatus>) -> Result<()> {
 	let failure = match &result {
-		Err(Error::Forbidden | Error::Unauthorized) => Some(AuthorityFailure::Denied(None)),
+		Err(Error::ForbiddenBecause(_) | Error::Unauthorized) => {
+			Some(AuthorityFailure::Denied(None))
+		}
 		Err(Error::AuthorityRefused(refusal)) => {
 			Some(AuthorityFailure::Denied(Some((**refusal).clone())))
 		}
@@ -44,6 +46,13 @@ pub async fn settle(scope: &mut dyn FailureScope, result: Result<TaskStatus>) ->
 		_ => None,
 	};
 	if let Some(failure) = failure {
+		// Stopping a Run can also revoke what it ran under. A stopped Run is
+		// always due, so a pause would only have it claimed again at once.
+		if scope.metadata().control == RunControl::Cancelled
+			&& scope.target() == TaskStatus::Cancelled
+		{
+			return scope.cancel().await;
+		}
 		let failure = failure.named("failure delivery", refusal_note::take());
 		scope.pause_authority(&failure).await?;
 		return Ok(());

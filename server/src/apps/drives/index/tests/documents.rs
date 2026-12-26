@@ -30,25 +30,34 @@ impl Documents {
 		let text = format!("{}{}", "a".repeat(1800), "b".repeat(500));
 		let digest = format!("{:x}", sha2::Sha256::digest(text.as_bytes()));
 		let size = text.len();
+		let declared = digest.clone();
+		worker.handle(rest::get("/v2/document-jobs/limits").respond_with(
+			|_: &InterceptedRequest| {
+				MockResponse::json(json!({"output_bytes": 8_388_608, "disk_bytes": 16_777_216}))
+			},
+		));
 		let log = events.clone();
-		worker.handle(rest::post("/v1/operations").respond_with(
+		worker.handle(rest::post("/v2/document-jobs").respond_with(
 			move |request: &InterceptedRequest| {
 				let input = request.body_json::<Value>().unwrap();
 				assert_eq!(input["usage_tenant"], TENANT);
 				assert_eq!(input["release_on_ack"], true);
-				let (operation, summary, files) =
-					if input["code"].as_str().unwrap().ends_with("--count") {
-						("count", json!({"state":"counted","units":1}), json!([]))
-					} else {
-						(
-							"extract",
-							json!({"state":"ready","output":"extracted.txt","bytes":size,"page_count":1}),
-							json!([{"path":"extracted.txt","size":size,"object_id":digest,"digest":digest}]),
-						)
-					};
+				let (operation, summary, files) = if input["operation"]["mode"] == "count" {
+					("count", json!({"state":"counted","units":1}), json!([]))
+				} else {
+					(
+						"extract",
+						json!({"state":"ready","output":"extracted.txt","bytes":size,"page_count":1}),
+						json!([{"path":"extracted.txt","size":size,"object_id":digest,"digest":digest}]),
+					)
+				};
 				log.lock().unwrap().push(operation);
-				MockResponse::json(json!({"status":"completed","termination_confirmed":true,
-				"stdout":STANDARD.encode(summary.to_string()),"truncated":false,"files":files}))
+				MockResponse::json(
+					json!({"profile":"document","operation_id":input["operation_id"],
+				"status":"completed","termination_confirmed":true,"writer_frozen":false,
+				"acknowledged":false,"result_digest":"proof",
+				"stdout":STANDARD.encode(summary.to_string()),"truncated":false,"files":files}),
+				)
 			},
 		));
 		let log = events.clone();
@@ -57,17 +66,20 @@ impl Documents {
 			bytes[0] = b'x';
 		}
 		worker.handle(
-			rest::get(UrlMatcher::regex(r"^/v1/operations/[0-9a-f-]+/files/")).respond_with(
+			rest::get(UrlMatcher::regex(r"^/v2/document-jobs/[0-9a-f-]+/files/")).respond_with(
 				move |_: &InterceptedRequest| {
 					log.lock().unwrap().push("download");
-					MockResponse::json(json!({"data": STANDARD.encode(&bytes)}))
+					MockResponse::json(json!({"offset":0,"size":size,"digest":declared,
+					"data":STANDARD.encode(&bytes)}))
 				},
 			),
 		);
 		let log = events.clone();
 		worker.handle(
-			rest::post(UrlMatcher::regex(r"^/v1/operations/[0-9a-f-]+/ack$")).respond_with(
-				move |_: &InterceptedRequest| {
+			rest::post(UrlMatcher::regex(r"^/v2/document-jobs/[0-9a-f-]+/ack$")).respond_with(
+				move |request: &InterceptedRequest| {
+					let proof = request.body_json::<Value>().unwrap();
+					assert_eq!(proof["result_digest"], "proof");
 					log.lock().unwrap().push("ack");
 					MockResponse::json(json!({"acknowledged": true}))
 				},
@@ -136,7 +148,20 @@ async fn drive_document_is_released_before_estimation_and_paid_admission(
 	let mut tx = f.store.pool.begin(&tenant).await.unwrap();
 	let (_, embedding) = config(tx.as_mut(), TENANT).await.unwrap();
 	tx.commit().await.unwrap();
-	let prepared = prepare_all(&f.store, TENANT, &plan.claim, plan.missing, &embedding).await;
+	let prepared = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			prepare_all(
+				&f.store,
+				outside,
+				TENANT,
+				&plan.claim,
+				plan.missing,
+				&embedding,
+			)
+			.await
+		},
+	))
+	.await;
 	let one_read = ["count", "ack", "extract", "download", "ack"];
 	assert_eq!(runner.events.lock().unwrap().as_slice(), &one_read);
 	assert_idle(&f.store).await;
@@ -153,9 +178,11 @@ async fn drive_document_is_released_before_estimation_and_paid_admission(
 	}
 	let prepared = prepared.unwrap();
 	assert!(
-		confirmed(&f.store, &request, &plan.claim, &prepared)
-			.await
-			.unwrap()
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| confirmed(&f.store, outside, &request, &plan.claim, &prepared).await
+		))
+		.await
+		.unwrap()
 	);
 	match outcome {
 		Outcome::Revoke => {
@@ -186,14 +213,21 @@ async fn drive_document_is_released_before_estimation_and_paid_admission(
 		Outcome::Retry => {}
 		Outcome::Corrupt => unreachable!(),
 	}
-	let result = populate(
-		&f.store,
-		TENANT,
-		&plan.claim,
-		&embedding,
-		&prepared,
-		IndexWork::Personal(&request),
-	)
+	let result = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			populate(
+				&f.store,
+				outside,
+				TENANT,
+				&plan.claim,
+				&embedding,
+				&prepared,
+				IndexWork::Personal(&request),
+				&Arc::new(std::sync::atomic::AtomicBool::new(false)),
+			)
+			.await
+		},
+	))
 	.await;
 	drop(prepared);
 	plan.claim.release(&f.store, TENANT).await.unwrap();
@@ -218,7 +252,11 @@ async fn drive_document_is_released_before_estimation_and_paid_admission(
 	let prompts = f.prompts("alice").await;
 	assert_eq!(prompts.len(), 1);
 	assert_eq!(prompts[0].retry.ordinal, 1);
-	process(&f.store, &request).await.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| process(&f.store, outside, &request).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(runner.events.lock().unwrap().as_slice(), &one_read);
 	assert_eq!(log.lock().unwrap().len(), 2);
 	assert!(f.hits("alice").await.is_empty());

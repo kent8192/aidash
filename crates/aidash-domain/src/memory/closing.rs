@@ -3,8 +3,9 @@ use crate::context::{ContextEvent, HistoryEntry};
 use std::ops::RangeInclusive;
 
 use super::{
-	Bounds, Content, Entity, Evidence, Learning, TimeRange, Verification,
-	extraction::{Dropped, ExtractedKind},
+	Bounds, Content, EntityCanonicalizationCounts, Evidence, Learning, RawEntity, TimeRange,
+	Verification,
+	extraction::{Claim, DropReason, Dropped, ExtractedKind, admit_content},
 	journal_coverage::Coverage,
 };
 use serde::{Deserialize, Serialize};
@@ -23,19 +24,27 @@ pub struct WireRequest {
 
 impl WireRequest {
 	/// Both message content and Responses tool output can carry encoded media.
+	/// A replayed `reasoning` item has parts of its own types; its closed shape
+	/// leaves no field for media.
 	pub fn text_only(body: &serde_json::Value) -> bool {
 		["messages", "input"]
 			.into_iter()
 			.filter_map(|field| body[field].as_array())
 			.flatten()
-			.flat_map(|item| [&item["content"], &item["output"]])
-			.filter_map(serde_json::Value::as_array)
-			.flatten()
-			.all(|part| {
-				matches!(
-					part["type"].as_str(),
-					Some("text" | "input_text" | "output_text")
-				)
+			.all(|item| {
+				if item["type"] == "reasoning" {
+					return crate::provider::reasoning::responses_item_is_closed(item);
+				}
+				[&item["content"], &item["output"]]
+					.into_iter()
+					.filter_map(serde_json::Value::as_array)
+					.flatten()
+					.all(|part| {
+						matches!(
+							part["type"].as_str(),
+							Some("text" | "input_text" | "output_text")
+						)
+					})
 			})
 	}
 
@@ -48,9 +57,9 @@ impl WireRequest {
 		if !Self::text_only(&body) {
 			return false;
 		}
-		let (field, id_field, output_field) = match self.wire {
-			crate::model::WireApi::Chat => ("messages", "tool_call_id", "content"),
-			crate::model::WireApi::Responses => ("input", "call_id", "output"),
+		let (field, id_field, output_field, text_type) = match self.wire {
+			crate::model::WireApi::Chat => ("messages", "tool_call_id", "content", "text"),
+			crate::model::WireApi::Responses => ("input", "call_id", "output", "input_text"),
 		};
 		let Some(items) = body[field].as_array() else {
 			return false;
@@ -60,7 +69,13 @@ impl WireRequest {
 				if item[id_field].as_str() != Some(*id) {
 					return false;
 				}
-				let Some(text) = item[output_field].as_str() else {
+				// A request with cache breakpoints sends a result as one text
+				// part: every result on Responses, the marked one on Chat.
+				let text = match item[output_field].as_array().map(Vec::as_slice) {
+					Some([part]) if part["type"] == text_type => &part["text"],
+					_ => &item[output_field],
+				};
+				let Some(text) = text.as_str() else {
 					return false;
 				};
 				!text.is_empty()
@@ -73,8 +88,8 @@ impl WireRequest {
 	}
 
 	/// Replay the model-visible prefix on a compatible route. Exactly one user
-	/// item is appended; the salt, tools, session and other request fields stay
-	/// as they were. The caller rechecks the original source and route first.
+	/// item is appended. The salt, tools, session and reasoning stay as they
+	/// were. The caller rechecks the original source and route first.
 	pub fn append_user(
 		&self,
 		wire: crate::model::WireApi,
@@ -120,6 +135,27 @@ impl WireRequest {
 			return Ok(None);
 		};
 		messages.push(appended);
+		// Older captures carry a top-level output limit. It applied to the
+		// previous turn, never to Closing Extraction (ADR 0245). Keep all
+		// nested tool policy and model-visible input intact.
+		let fields = body
+			.as_object_mut()
+			.expect("request with a model and input");
+		for key in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
+			fields.remove(key);
+		}
+		// Upgrade missing opt-outs. Existing controls are left for the
+		// transport to compare with the currently authorized route.
+		if provider == "openrouter" {
+			fields
+				.entry("plugins")
+				.or_insert_with(crate::tool::provider_tools::compression_disabled);
+			let (key, value) = match wire {
+				WireApi::Chat => ("transforms", serde_json::json!([])),
+				WireApi::Responses => ("truncation", serde_json::json!("disabled")),
+			};
+			fields.entry(key).or_insert(value);
+		}
 		Ok(Some(body))
 	}
 }
@@ -192,7 +228,7 @@ pub struct Fact {
 	pub kind: ExtractedKind,
 	pub learning: Learning,
 	pub occurred: Option<TimeRange>,
-	pub entities: Vec<Entity>,
+	pub entities: Vec<RawEntity>,
 	pub evidence: Vec<Citation>,
 }
 
@@ -201,12 +237,70 @@ pub struct Fact {
 pub struct Answer {
 	pub facts: Vec<Fact>,
 	pub more: bool,
+	#[serde(default)]
+	pub topic_slug: Option<String>,
+	#[serde(default)]
+	pub title: Option<String>,
+	#[serde(default)]
+	pub summary: Option<String>,
 }
 
 pub struct Admitted {
 	pub facts: Vec<Content>,
-	pub dropped: Vec<Dropped>,
+	dropped: Vec<Dropped>,
+	/// Entity repairs across the admitted facts.
+	pub canonicalization: EntityCanonicalizationCounts,
 	pub more: bool,
+	pub topic_slug: Option<String>,
+	pub title: Option<String>,
+	pub summary: Option<String>,
+}
+
+impl Admitted {
+	pub fn dropped(&self) -> &[Dropped] {
+		&self.dropped
+	}
+}
+
+impl Fact {
+	fn content(
+		self,
+		run: Uuid,
+		ranges: &[RangeInclusive<u64>],
+		bounds: &Bounds,
+	) -> std::result::Result<(Content, EntityCanonicalizationCounts), DropReason> {
+		if self.evidence.is_empty() {
+			return Err(DropReason::MissingEvidence);
+		}
+		// Cite each exact range once. Overlapping and adjacent ranges stay as
+		// the model cited them.
+		let mut evidence = Vec::with_capacity(self.evidence.len());
+		for citation in self.evidence {
+			if !contains(ranges, citation.from_seq, citation.through_seq) {
+				return Err(DropReason::CitationOutOfRange);
+			}
+			let proof = Evidence::JournalRange {
+				run_id: run,
+				from_seq: citation.from_seq,
+				through_seq: citation.through_seq,
+			};
+			if !evidence.contains(&proof) {
+				evidence.push(proof);
+			}
+		}
+		admit_content(
+			Claim {
+				text: self.text,
+				kind: self.kind,
+				learning: self.learning,
+				occurred: self.occurred,
+				entities: self.entities,
+			},
+			Verification::Recorded,
+			evidence,
+			bounds,
+		)
+	}
 }
 
 impl Answer {
@@ -218,7 +312,7 @@ impl Answer {
 		let definition = &mut format["json_schema"];
 		definition["name"] = serde_json::json!("closing_extraction");
 		let schema = &mut definition["schema"];
-		schema["required"] = serde_json::json!(["facts", "more"]);
+		schema["required"] = serde_json::json!(["facts", "more", "topic_slug", "title", "summary"]);
 		schema["properties"]
 			.as_object_mut()
 			.expect("extraction properties")
@@ -242,51 +336,38 @@ impl Answer {
 	pub fn admit(self, run: Uuid, ranges: &[RangeInclusive<u64>], bounds: &Bounds) -> Admitted {
 		let mut facts = Vec::new();
 		let mut dropped = Vec::new();
+		let mut canonicalization = EntityCanonicalizationCounts::default();
 		for (index, fact) in self.facts.into_iter().enumerate() {
-			let reason = if index >= Self::MAX_FACTS.min(bounds.max_units) {
-				"closing extraction fact bound"
-			} else if fact.evidence.is_empty()
-				|| fact
-					.evidence
-					.iter()
-					.any(|citation| !contains(ranges, citation.from_seq, citation.through_seq))
-			{
-				"closing extraction citation is outside retained eligible evidence"
+			let admitted = if index >= Self::MAX_FACTS.min(bounds.max_units) {
+				Err(DropReason::FactBoundExceeded)
 			} else {
-				let content = Content {
-					mental_model: None,
-					text: fact.text,
-					kind: fact.kind.into(),
-					learning: fact.learning,
-					verification: Verification::Recorded,
-					occurred: fact.occurred,
-					entities: fact.entities,
-					evidence: fact
-						.evidence
-						.into_iter()
-						.map(|citation| Evidence::JournalRange {
-							run_id: run,
-							from_seq: citation.from_seq,
-							through_seq: citation.through_seq,
-						})
-						.collect(),
-					links: vec![],
-				};
-				if content.validate(bounds).is_ok() {
-					facts.push(content);
-					continue;
-				}
-				"invalid closing extraction fact"
+				fact.content(run, ranges, bounds)
 			};
-			dropped.push(Dropped {
-				index,
-				reason: reason.to_owned(),
-			});
+			match admitted {
+				Ok((content, counts)) => {
+					canonicalization.merge(counts);
+					facts.push(content);
+				}
+				Err(reason) => dropped.push(Dropped { index, reason }),
+			}
 		}
 		Admitted {
 			facts,
 			dropped,
+			canonicalization,
 			more: self.more,
+			topic_slug: self
+				.topic_slug
+				.as_deref()
+				.and_then(super::dreaming::normalize_slug),
+			title: self
+				.title
+				.as_deref()
+				.and_then(super::dreaming::sanitize_title),
+			summary: self
+				.summary
+				.as_deref()
+				.and_then(super::dreaming::sanitize_summary),
 		}
 	}
 }
@@ -306,7 +387,7 @@ mod tests {
 					name: name.into(),
 					arguments: json!({}),
 				},
-				result,
+				json!(crate::agent_result::AgentResult::from_transport(result)),
 			),
 		)
 	}
@@ -349,6 +430,168 @@ mod tests {
 		assert!(contains(&ranges, 7, 7));
 		assert!(!contains(&ranges, 1, 6));
 		assert!(!contains(&ranges, 3, 3));
+	}
+
+	fn bounds() -> Bounds {
+		serde_json::from_value(json!({
+			"max_unit_bytes":1024, "max_input_bytes":4096, "max_units":32, "max_candidates":8,
+			"max_entities":4, "max_evidence":2, "max_links":4, "max_graph_hops":2,
+			"max_graph_visits":8, "max_results":4, "max_context_tokens":4096,
+			"max_model_calls":4, "max_retries":2, "max_call_seconds":30
+		}))
+		.unwrap()
+	}
+
+	fn fact(text: &str, entities: serde_json::Value, ranges: &[(u64, u64)]) -> Fact {
+		let evidence: Vec<_> = ranges
+			.iter()
+			.map(|(from, through)| json!({"from_seq":from,"through_seq":through}))
+			.collect();
+		serde_json::from_value(json!({
+			"text":text,"kind":"world","learning":"fact","occurred":null,
+			"entities":entities,"evidence":evidence
+		}))
+		.unwrap()
+	}
+
+	fn admit(facts: Vec<Fact>) -> Admitted {
+		Answer {
+			facts,
+			more: false,
+			topic_slug: None,
+			title: None,
+			summary: None,
+		}
+		.admit(Uuid::from_u128(7), &[1..=9], &bounds())
+	}
+
+	#[test]
+	fn a_closing_fact_survives_repairable_entities() {
+		let admitted = admit(vec![fact(
+			"Kestrel is a device",
+			json!([
+				{"name":"Kestrel","category":"device","aliases":["KESTREL"," ","K-1"]},
+				{"name":"","category":"device"}
+			]),
+			&[(1, 2)],
+		)]);
+
+		assert!(admitted.dropped().is_empty());
+		assert_eq!(
+			json!(admitted.facts[0].entities),
+			json!([{"name":"Kestrel","category":"device","aliases":["K-1"]}])
+		);
+		assert_eq!(
+			admitted.canonicalization,
+			EntityCanonicalizationCounts {
+				dropped_empty_entities: 1,
+				dropped_empty_aliases: 1,
+				deduped_aliases: 1,
+				..Default::default()
+			}
+		);
+	}
+
+	/// Each unusable fact is dropped with its own reason, the rest are kept,
+	/// and the drops leave the Episode incomplete.
+	#[test]
+	fn closing_drops_name_their_reason_and_keep_the_other_facts() {
+		use crate::memory::{ContentValidationError as Invalid, dreaming::Episode};
+		let none = || json!([]);
+		let mut inverted = fact("inverted", none(), &[(1, 1)]);
+		inverted.occurred = serde_json::from_value(
+			json!({"start":"2026-01-02T00:00:00Z","end":"2026-01-01T00:00:00Z"}),
+		)
+		.unwrap();
+		let admitted = admit(vec![
+			fact(
+				"kept",
+				json!([{"name":"K","category":"c","aliases":["k"]}]),
+				&[(1, 1)],
+			),
+			fact("no citation", none(), &[]),
+			fact("outside", none(), &[(1, 1), (9, 10)]),
+			fact(" ", none(), &[(1, 1)]),
+			fact(&"x".repeat(1024), none(), &[(1, 1)]),
+			fact("many citations", none(), &[(1, 1), (2, 2), (3, 3)]),
+			inverted,
+			fact("also kept", none(), &[(9, 9)]),
+		]);
+
+		assert_eq!(
+			admitted.dropped(),
+			[
+				(1, DropReason::MissingEvidence),
+				(2, DropReason::CitationOutOfRange),
+				(3, DropReason::Content(Invalid::EmptyText)),
+				(4, DropReason::Content(Invalid::UnitBytesExceeded)),
+				(5, DropReason::Content(Invalid::TooManyEvidence)),
+				(6, DropReason::Content(Invalid::InvertedTimeRange)),
+			]
+			.map(|(index, reason)| Dropped { index, reason })
+		);
+		assert!(
+			admitted
+				.facts
+				.iter()
+				.all(|fact| fact.verification == Verification::Recorded)
+		);
+		let incomplete = !admitted.dropped().is_empty();
+		let mut episode = Episode::default();
+		episode.merge(admitted.facts, incomplete);
+		assert_eq!(episode.status(), "partial");
+		let texts: Vec<_> = episode.facts.iter().map(|fact| &fact.text).collect();
+		assert_eq!(texts, ["kept", "also kept"]);
+
+		let repaired = admit(vec![fact(
+			"kept",
+			json!([{"name":"K","category":"c","aliases":["k"]}]),
+			&[(1, 1)],
+		)]);
+		let incomplete = !repaired.dropped().is_empty();
+		let mut episode = Episode::default();
+		episode.merge(repaired.facts, incomplete);
+		assert_eq!(episode.status(), "complete");
+	}
+
+	#[test]
+	fn facts_beyond_the_closing_bound_are_dropped() {
+		let facts = (0..Answer::MAX_FACTS + 1)
+			.map(|index| fact(&format!("fact {index}"), json!([]), &[(1, 1)]))
+			.collect();
+		let admitted = admit(facts);
+		assert_eq!(admitted.facts.len(), Answer::MAX_FACTS);
+		assert_eq!(
+			admitted.dropped(),
+			[Dropped {
+				index: Answer::MAX_FACTS,
+				reason: DropReason::FactBoundExceeded
+			}]
+		);
+	}
+
+	/// `max_evidence` is 2, so repeated citations must not count against it.
+	#[test]
+	fn only_exactly_repeated_citations_are_removed() {
+		let ranges = |ranges: &[(u64, u64)]| {
+			admit(vec![fact("a fact", json!([]), ranges)])
+				.facts
+				.remove(0)
+				.evidence
+				.into_iter()
+				.map(|evidence| match evidence {
+					Evidence::JournalRange {
+						from_seq,
+						through_seq,
+						..
+					} => (from_seq, through_seq),
+					other => panic!("unexpected evidence {other:?}"),
+				})
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(ranges(&[(3, 4), (1, 2), (3, 4), (1, 2)]), [(3, 4), (1, 2)]);
+		assert_eq!(ranges(&[(1, 3), (2, 4)]), [(1, 3), (2, 4)]);
+		assert_eq!(ranges(&[(1, 2), (3, 4)]), [(1, 2), (3, 4)]);
 	}
 
 	#[test]
@@ -426,7 +669,7 @@ mod tests {
 	#[test]
 	fn replay_inserts_one_message_without_rewriting_the_provider_prefix() {
 		use crate::model::WireApi;
-		let original = json!({
+		let mut original = json!({
 			"model": "example",
 			"messages": [
 				{"role":"system","content":"salted instructions"},
@@ -462,6 +705,121 @@ mod tests {
 			appended["messages"].as_array_mut().unwrap().pop(),
 			Some(json!({"role":"user","content":"extract facts"}))
 		);
+		assert_eq!(wire.body, original.to_string());
+		original.as_object_mut().unwrap().remove("max_tokens");
+		original["transforms"] = json!([]);
+		original["plugins"] = json!([{"id":"context-compression","enabled":false}]);
 		assert_eq!(appended, original);
+	}
+
+	/// A request with cache breakpoints sends a result as one text part; it
+	/// still counts as the result the Journal cites.
+	#[test]
+	fn marked_results_stay_replayable_on_both_wires() {
+		use crate::model::WireApi;
+		for (wire, part) in [
+			(
+				WireApi::Responses,
+				json!({"type":"input_text","text":"data","prompt_cache_breakpoint":{"mode":"explicit"}}),
+			),
+			(
+				WireApi::Chat,
+				json!({"type":"text","text":"data","cache_control":{"type":"ephemeral"}}),
+			),
+		] {
+			let stored = |output: serde_json::Value| WireRequest {
+				provider: "openrouter".into(),
+				wire,
+				body: match wire {
+					WireApi::Responses => json!({"model":"example","input":[
+						{"type":"function_call_output","call_id":"read","output":output}
+					]}),
+					WireApi::Chat => json!({"model":"example","messages":[
+						{"role":"tool","tool_call_id":"read","content":output}
+					]}),
+				}
+				.to_string(),
+				session: None,
+			};
+			let mut empty = part.clone();
+			empty["text"] = json!("");
+			assert!(stored(json!([part])).has_tool_results(&["read"]));
+			assert!(!stored(json!([part, part])).has_tool_results(&["read"]));
+			assert!(!stored(json!([])).has_tool_results(&["read"]));
+			assert!(!stored(json!([empty])).has_tool_results(&["read"]));
+		}
+	}
+
+	/// Claude and Gemini return reasoning items whose parts are not message
+	/// text. They replay as they are; anything outside their shape does not.
+	#[test]
+	fn replayed_reasoning_items_keep_the_prefix_and_carry_no_media() {
+		use crate::model::WireApi;
+		let stored = |reasoning: &serde_json::Value| WireRequest {
+			provider: "openrouter".into(),
+			wire: WireApi::Responses,
+			body: json!({"model":"example","input":[
+				reasoning,
+				{"type":"function_call","call_id":"read","name":"file_read","arguments":"{}"},
+				{"type":"function_call_output","call_id":"read","output":"data"}
+			]})
+			.to_string(),
+			session: None,
+		};
+		for reasoning in [
+			json!({"type":"reasoning","id":"rs_1","summary":[],"content":[{"type":"reasoning_text","text":"thought"}],"signature":"sig","format":"anthropic-claude-v1"}),
+			json!({"type":"reasoning","id":"rs_2","summary":[{"type":"summary_text","text":"summary"}],"encrypted_content":"opaque","format":"google-gemini-v1"}),
+		] {
+			let wire = stored(&reasoning);
+			assert!(wire.has_tool_results(&["read"]), "{reasoning}");
+			let replay = wire
+				.append_user(WireApi::Responses, "openrouter", "example", "extract")
+				.unwrap()
+				.unwrap();
+			assert_eq!(replay["input"][0], reasoning);
+		}
+		for (field, value) in [
+			(
+				"content",
+				json!([{"type":"input_image","image_url":"data:image/png;base64,AA=="}]),
+			),
+			("image_url", json!("data:image/png;base64,AA==")),
+		] {
+			let mut open = json!({"type":"reasoning","id":"rs_1","summary":[]});
+			open[field] = value;
+			assert!(!stored(&open).has_tool_results(&["read"]), "{open}");
+		}
+	}
+
+	#[test]
+	fn legacy_responses_replay_preserves_reasoning_and_drops_the_output_cap() {
+		use crate::model::WireApi;
+		for provider in ["openrouter", "chatgpt"] {
+			let captured = json!({
+				"model":"example", "input":[{"role":"developer","content":"original"}],
+				"max_output_tokens": 8192, "reasoning":{"effort":"high"}
+			});
+			let wire: WireRequest = serde_json::from_value(json!({
+				"provider":provider, "wire":"responses", "body":captured.to_string(), "session":"saved"
+			}))
+			.unwrap();
+			let replay = wire
+				.append_user(WireApi::Responses, provider, "example", "extract facts")
+				.unwrap()
+				.unwrap();
+			assert!(replay.get("max_output_tokens").is_none());
+			assert_eq!(replay["input"][0], captured["input"][0]);
+			assert_eq!(replay["input"][1]["content"][0]["text"], "extract facts");
+			assert_eq!(replay["reasoning"], captured["reasoning"]);
+			if provider == "openrouter" {
+				assert_eq!(replay["truncation"], "disabled");
+				assert_eq!(
+					replay["plugins"],
+					json!([{"id":"context-compression","enabled":false}])
+				);
+			} else {
+				assert!(replay.get("plugins").is_none() && replay.get("truncation").is_none());
+			}
+		}
 	}
 }

@@ -5,31 +5,38 @@ use super::{
 	policy::{Decision, Effect, Evaluation, PolicyBundle, Resource},
 };
 use crate::apps::identity::models::{AuthorizationDecision, DecisionOwner, DecisionRow};
+use crate::apps::identity::repositories::visibility::journals::RegistryReads;
 use crate::database::native::{Pool, SavepointMark};
 use crate::{Error, Result, store::Store};
 use aidash_application::authorization::refusal_note;
 use aidash_domain::tool::RefusalCheck;
+use futures_util::future::BoxFuture;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use uuid::Uuid;
 
 #[path = "access/auxiliary.rs"]
 mod auxiliary;
-pub(crate) use auxiliary::{audit_worker_step, before_effect as before_worker_effect};
+pub(crate) use auxiliary::{StepHandle, audit_worker_step, before_effect as before_worker_effect};
 
 #[path = "access/drive.rs"]
 mod drive;
 
+#[path = "access/pinned.rs"]
+mod pinned;
+pub(crate) use pinned::PinnedAuthority;
+
 #[path = "visibility.rs"]
 mod visibility;
 
-pub(super) fn subnode_thread_write(action: &str) -> bool {
+pub(crate) fn subnode_thread_write(action: &str) -> bool {
 	matches!(
 		action,
 		"thread.update"
@@ -121,11 +128,15 @@ pub(super) struct RunThreads {
 	pub(super) delivered: Arc<[Uuid]>,
 }
 
-#[derive(Default)]
+type QueueStarts = Box<crate::authorization::execution::conductor::work_queues::PendingStarts>;
+
+/// Tells rustc that a borrow of `'o` outlives `'a`, so a closure that is given
+/// an `Access` for any `'a` can also use what it captured by reference.
+pub(crate) type Within<'a, 'o> = PhantomData<&'a &'o ()>;
+
 pub(crate) struct AccessTransaction {
-	pub(crate) queue_starts:
-		Option<Box<crate::authorization::execution::conductor::work_queues::PendingStarts>>,
-	transaction: Option<crate::database::native::Transaction>,
+	pub(crate) queue_starts: Option<QueueStarts>,
+	transaction: crate::database::native::Transaction,
 	/// Admissions proven on this physical transaction. Their distribution, catalog and
 	/// policy locks last exactly as long, so the record ends with the transaction or
 	/// with a savepoint rollback that may have released them (its lock epoch).
@@ -152,7 +163,7 @@ pub(crate) struct AccessTransaction {
 impl AccessTransaction {
 	fn new(transaction: crate::database::native::Transaction) -> Self {
 		Self {
-			transaction: Some(transaction),
+			transaction,
 			queue_starts: None,
 			admissions: Default::default(),
 			admissions_epoch: 0,
@@ -166,47 +177,36 @@ impl AccessTransaction {
 		}
 	}
 
-	pub(crate) fn is_active(&self) -> bool {
-		self.transaction.is_some()
-	}
-
-	/// Independent evidence is a prerequisite of any effect on a live owner.
-	/// A suspended authority has no business transaction left to invalidate.
+	/// Independent evidence is a prerequisite of any effect on this transaction.
 	async fn audit_dependency(&mut self, write: impl Future<Output = Result<()>>) -> Result<()> {
-		match self.transaction.as_mut() {
-			Some(tx) => tx.require_audit(write).await,
-			None => write.await,
-		}
+		self.transaction.require_audit(write).await
 	}
 
-	/// A lease boundary may hand us a suspended transaction.
-	pub(crate) fn try_native_mut(&mut self) -> Result<&mut crate::database::native::Transaction> {
-		self.transaction
-			.as_mut()
-			.ok_or_else(|| Error::Conflict("authorization transaction is suspended".into()))
-	}
-
-	/// The distribution lock this physical transaction holds, read when asked. A
-	/// suspended transaction holds none.
+	/// The distribution lock this physical transaction holds.
 	pub(crate) fn distribution_hold(&self) -> crate::database::native::distribution::Hold {
-		self.transaction
-			.as_ref()
-			.map(|transaction| transaction.distribution().clone())
-			.unwrap_or_default()
+		self.transaction.distribution().clone()
 	}
 
 	/// The native transaction, for a trait object that cannot use the wrapper's
 	/// `Deref` coercion directly.
 	pub(crate) fn native_mut(&mut self) -> &mut crate::database::native::Transaction {
-		self
+		&mut self.transaction
 	}
 
-	fn install(&mut self, transaction: crate::database::native::Transaction) {
-		debug_assert!(self.transaction.is_none());
+	#[cfg(test)]
+	fn replace(
+		&mut self,
+		transaction: crate::database::native::Transaction,
+	) -> crate::database::native::Transaction {
+		self.queue_starts = None;
 		self.admissions.clear();
 		self.live_nodes.clear();
 		self.forget_threads();
-		self.transaction = Some(transaction);
+		std::mem::replace(&mut self.transaction, transaction)
+	}
+
+	fn into_transaction(self) -> (crate::database::native::Transaction, Option<QueueStarts>) {
+		(self.transaction, self.queue_starts)
 	}
 
 	fn forget_threads(&mut self) {
@@ -218,10 +218,7 @@ impl AccessTransaction {
 
 	/// A savepoint rollback may have released the locks these facts rest on.
 	fn current_threads(&mut self) {
-		let epoch = self
-			.transaction
-			.as_ref()
-			.map_or(0, |transaction| transaction.lock_epoch());
+		let epoch = self.transaction.lock_epoch();
 		if epoch != self.threads_epoch {
 			self.forget_threads();
 			self.threads_epoch = epoch;
@@ -266,6 +263,7 @@ impl AccessTransaction {
 		self.subnode_creators.insert(thread, Some(run));
 	}
 
+	#[cfg(test)]
 	pub(super) async fn subnode_creator(
 		&mut self,
 		tenant: &str,
@@ -318,16 +316,8 @@ impl AccessTransaction {
 		self.thread_owners.remove(&(id, true));
 	}
 
-	fn take(&mut self) -> Option<crate::database::native::Transaction> {
-		self.queue_starts = None;
-		self.admissions.clear();
-		self.live_nodes.clear();
-		self.forget_threads();
-		self.transaction.take()
-	}
-
 	async fn require_live_node(&mut self, tenant: &str, node: &str) -> Result<()> {
-		let epoch = self.try_native_mut()?.lock_epoch();
+		let epoch = self.transaction.lock_epoch();
 		if epoch != self.live_nodes_epoch {
 			self.live_nodes.clear();
 			self.live_nodes_epoch = epoch;
@@ -342,18 +332,14 @@ impl AccessTransaction {
 	}
 
 	pub(crate) fn admitted(&self, admission: &CatalogAdmission) -> Option<crate::registry::Entry> {
-		let transaction = self.transaction.as_ref()?;
-		if transaction.lock_epoch() != self.admissions_epoch {
+		if self.transaction.lock_epoch() != self.admissions_epoch {
 			return None;
 		}
 		self.admissions.get(admission).cloned()
 	}
 
 	pub(crate) fn admit(&mut self, admission: CatalogAdmission, entry: crate::registry::Entry) {
-		let Some(transaction) = &self.transaction else {
-			return;
-		};
-		let epoch = transaction.lock_epoch();
+		let epoch = self.transaction.lock_epoch();
 		if epoch != self.admissions_epoch {
 			self.admissions.clear();
 			self.admissions_epoch = epoch;
@@ -365,7 +351,7 @@ impl AccessTransaction {
 /// Scoped transfer to an authority adapter. Dropping a cancelled lookup
 /// also returns the executor, including any interrupted statement status.
 pub(crate) struct BorrowedAccess<'a> {
-	access: Access,
+	access: Option<Access>,
 	finished: bool,
 	owner: &'a mut crate::database::native::Transaction,
 	audit_owner: Option<&'a mut Vec<(DecisionRow, SavepointMark)>>,
@@ -374,23 +360,31 @@ pub(crate) struct BorrowedAccess<'a> {
 impl Deref for BorrowedAccess<'_> {
 	type Target = Access;
 	fn deref(&self) -> &Access {
-		&self.access
+		self.access
+			.as_ref()
+			.expect("borrowed access remains active until drop")
 	}
 }
 impl DerefMut for BorrowedAccess<'_> {
 	fn deref_mut(&mut self) -> &mut Access {
-		&mut self.access
+		self.access
+			.as_mut()
+			.expect("borrowed access remains active until drop")
 	}
 }
 impl BorrowedAccess<'_> {
 	/// Finish the loan only after its pending audit reaches the owner.
 	pub(crate) async fn finish_borrow(mut self) -> Result<()> {
+		let access = self
+			.access
+			.as_mut()
+			.expect("borrowed access remains active until drop");
 		if let Some(owner) = self.audit_owner.take() {
 			// Keep the original subject, Run and savepoint mark. The owner
 			// records denials even if it has to roll back a later delivery.
-			owner.append(&mut self.access.pending_decisions);
+			owner.append(&mut access.pending_decisions);
 		} else {
-			self.access.flush_audit().await?;
+			access.flush_audit().await?;
 		}
 		self.finished = true;
 		Ok(())
@@ -399,21 +393,25 @@ impl BorrowedAccess<'_> {
 
 impl Drop for BorrowedAccess<'_> {
 	fn drop(&mut self) {
-		if let Some(mut lent) = self.access.tx.take() {
+		if let Some(mut access) = self.access.take() {
 			if !self.finished {
 				// An interrupted reader cannot authorize any further work. Its
 				// completed refusals still belong to the owner's failure audit.
 				if let Some(owner) = self.audit_owner.take() {
 					owner.extend(
-						self.access
+						access
 							.pending_decisions
 							.drain(..)
 							.filter(|(row, _)| !row.decision.allowed),
 					);
 				}
+				let (mut lent, _starts) = access.tx.into_transaction();
 				lent.cancel_borrow();
+				self.owner.restore(lent);
+			} else {
+				let (lent, _starts) = access.tx.into_transaction();
+				self.owner.restore(lent);
 			}
-			self.owner.restore(lent);
 		}
 	}
 }
@@ -422,17 +420,13 @@ impl Deref for AccessTransaction {
 	type Target = crate::database::native::Transaction;
 
 	fn deref(&self) -> &Self::Target {
-		self.transaction
-			.as_ref()
-			.expect("authorization transaction is suspended")
+		&self.transaction
 	}
 }
 
 impl DerefMut for AccessTransaction {
 	fn deref_mut(&mut self) -> &mut Self::Target {
-		self.transaction
-			.as_mut()
-			.expect("authorization transaction is suspended")
+		&mut self.transaction
 	}
 }
 
@@ -491,9 +485,6 @@ pub(crate) struct Access {
 	/// a Node alone for a while after it did not answer (#770). A single read, a
 	/// Read Recheck and an inference stream always ask.
 	pub(crate) lists: bool,
-	/// Items a native read loop left out because a Node did not answer, until its
-	/// caller takes them (#770). Loops in the application crate count their own.
-	pub(crate) unconfirmed: aidash_domain::unconfirmed::Tally,
 	/// Whether a `require` of this authority has denied. Such a denial is a
 	/// real refusal, so it is never reported as a Node that could not answer.
 	pub(super) denied: bool,
@@ -509,12 +500,9 @@ pub(crate) struct Access {
 	/// The first read that stopped a walk in this authority boundary.
 	pub(crate) read_block:
 		Option<aidash_application::authorization::visibility::provenance::ReadBlock>,
-	/// Why the Built-in Memory check that just refused did. The walk takes it right after
-	/// that check and turns it into a `ReadBlock::Memory` naming the Run (#1449).
-	pub(crate) memory_cause:
-		Option<aidash_application::ports::authorization::visibility::provenance::MemoryCause>,
-	/// Remaining visits while checking recalled sources, including nested Run walks.
-	pub(crate) memory_source_budget: Option<usize>,
+	/// Live Deployment gate for the ADR 0240 Conductor Request contract, shared
+	/// with `Store` so `conductor_ask` exposure matches intake admission.
+	pub(crate) conductor_requests: std::sync::Arc<std::sync::atomic::AtomicBool>,
 	/// How this authority's reads reach other Nodes. A transaction lent to a
 	/// disclosure check holds none, so its remote proofs are unavailable.
 	pub(crate) wire: Option<crate::apps::federation::remote::services::wire::Wire>,
@@ -528,6 +516,14 @@ pub(crate) struct Access {
 	pub(crate) dependency_frontier: Option<Vec<super::peer::dependencies::Reference>>,
 	/// Each open Run lends only its own Threads to the current walk.
 	pub(crate) recheck_threads: Vec<Arc<BTreeSet<Uuid>>>,
+	/// Threads confirmed non-conducted in this transaction so repeated checks
+	/// skip re-locking `threads` after higher-ranked locks are held.
+	plain_threads: BTreeSet<Uuid>,
+	/// The checks answer what a page shows and no write follows, so they lock
+	/// neither the Thread nor its Subnode.
+	shown: bool,
+	/// The check begins a claim, which holds the Subnode itself.
+	claiming: bool,
 	pub tx: AccessTransaction,
 	pub identity: SubjectIdentity,
 	pub snapshot: PolicySnapshot,
@@ -539,10 +535,20 @@ pub(crate) struct Access {
 	pub audit: bool,
 	pub context: Value,
 	pub inherited_lease: bool,
+	/// The lease this authority inherited has ended. The lease still confines the
+	/// catalog, but its locks are gone, so this authority takes its own.
+	lease_ended: bool,
 	pub approved_catalog: std::collections::BTreeSet<(String, String)>,
 	pub cached_runs: std::collections::BTreeMap<(Uuid, Uuid), bool>,
 	pub cached_humans: std::collections::BTreeMap<Uuid, bool>,
 	pending_decisions: Vec<(DecisionRow, SavepointMark)>,
+	/// Whether what this authority decides is used only after its transaction
+	/// ended. Its audit then waits for that end and never needs a second
+	/// connection: it commits with the transaction, or alone after a rollback
+	/// (ADR 0220, ADR 0234).
+	audit_at_end: bool,
+	/// Registry reads that wait for the end of an [`Self::audit_at_end`] authority.
+	pending_reads: Vec<RegistryReads>,
 	/// Rows this Access has queued or written, so a repeat adds none.
 	recorded_decisions: std::collections::BTreeMap<RecordedKey, SavepointMark>,
 	/// The Run a Continuation Check or the loop's Read Recheck is made for, while
@@ -574,6 +580,20 @@ pub(crate) struct Access {
 	pub(super) environment: Value,
 }
 
+/// How an authority is used, beyond whose it is. An operation that ends its
+/// transaction around each provider call carries this to its next one: the
+/// transport its policies are asked for, and the Run or Remote Grant whose
+/// inputs limit its reads and whose journal records them (ADR 0116, ADR 0234).
+#[derive(Clone)]
+pub(crate) struct Posture {
+	environment: Value,
+	context: Value,
+	pub(crate) lists: bool,
+	pub(crate) durable_audit: bool,
+	read_run: Option<Uuid>,
+	read_grant: Option<Uuid>,
+}
+
 /// All identity-sensitive caches are isolated across selected-disclosure checks.
 pub(crate) struct PublicationContext {
 	identity: SubjectIdentity,
@@ -601,9 +621,6 @@ pub(crate) struct PublicationContext {
 	checking_reads: aidash_application::authorization::visits::ReadVisits,
 	read_verdicts: aidash_application::authorization::visits::ReadVerdicts,
 	read_block: Option<aidash_application::authorization::visibility::provenance::ReadBlock>,
-	memory_cause:
-		Option<aidash_application::ports::authorization::visibility::provenance::MemoryCause>,
-	memory_source_budget: Option<usize>,
 	dependency_frontier: Option<Vec<super::peer::dependencies::Reference>>,
 	recheck_owner: Option<DecisionOwner>,
 	walk_root: Option<DecisionOwner>,
@@ -659,7 +676,31 @@ impl Drop for Rechecking<'_> {
 	}
 }
 
+/// When a new authority transaction proves its identity.
+pub(crate) enum Proof {
+	/// Lock the policy, the credential and the session as it opens.
+	Now { exclusive: bool },
+	/// Leave every lock to [`Access::refresh_execution`], which follows at once.
+	AtRefresh,
+}
+
 impl Access {
+	/// Refuses every Subject but a User, for what only a person may do.
+	pub(crate) fn require_user(&self) -> Result<()> {
+		if self
+			.snapshot
+			.bundle
+			.subjects
+			.get(&self.identity.subject)
+			.is_none_or(|subject| subject.kind != aidash_domain::policy::SubjectKind::User)
+		{
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
+		}
+		Ok(())
+	}
+
 	/// Check `run` as its Continuation Check or Read Recheck until the guard drops.
 	pub(crate) fn rechecking(&mut self, run: Uuid) -> Rechecking<'_> {
 		let previous = self.recheck_owner.replace(DecisionOwner::Run(run));
@@ -697,7 +738,7 @@ impl Access {
 		let scope = self.tenancy()?;
 		let pool = &self.pool;
 		self.tx
-			.try_native_mut()?
+			.native_mut()
 			.require_audit(async {
 				let mut journal = pool.begin_audit(&scope).await?;
 				crate::database::native::borrowed(write(&mut journal)).await?;
@@ -705,13 +746,30 @@ impl Access {
 			})
 			.await
 	}
+
+	/// Use this authority only for a transaction that ends before its answer is
+	/// used; see [`Self::audit_at_end`].
+	pub(in crate::apps::identity) fn defer_audit(&mut self) {
+		self.audit_at_end = true;
+	}
+
+	/// Record the registry entries a Run read, before anyone can use them.
+	pub(crate) async fn record_registry_reads(&mut self, reads: RegistryReads) -> Result<()> {
+		if self.audit_at_end {
+			self.pending_reads.push(reads);
+			return Ok(());
+		}
+		self.commit_read_membership(async |tx| reads.write(tx).await)
+			.await
+	}
+
 	// The same compound operation can narrow its subject chain or change the
 	// thread context. Never reuse a read decision from its earlier authority.
 	pub(crate) fn authority_context(&self) -> String {
 		crate::registry::digest(
 			&json!({"subjects":self.subjects,"context":self.context,"environment":self.environment,
 			"tenant":self.identity.tenant, "subject":self.identity.subject, "revision":self.snapshot.revision,
-			"epoch":self.tx.transaction.as_ref().map(|tx| tx.lock_epoch()),
+			"epoch":self.tx.transaction.lock_epoch(),
 			"discovery_reader":self.discovery_reader().and_then(|owner| match owner {
 				DecisionOwner::Run(run) => Some(run),
 				DecisionOwner::RemoteGrant(_) => None,
@@ -737,6 +795,561 @@ impl Access {
 			action: action.into(),
 		}
 	}
+	/// Open an `Access` transaction under `outside`, returning `Ok(None)` when
+	/// opening fails without an unconfirmed physical disposal (ADR 0234).
+	pub(crate) async fn scoped_if_available<T>(
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		work: impl for<'a> AsyncFnOnce(&'a mut Self) -> Result<T>,
+	) -> Result<Option<T>> {
+		Self::scoped_with_setup(
+			outside,
+			async || match Self::begin_with_lock(store, identity, false).await {
+				Ok(access) => Ok(Some(access)),
+				Err(error) if crate::database::native::is_unconfirmed_disposal(&error) => {
+					Err(error)
+				}
+				Err(_) => Ok(None),
+			},
+			work,
+		)
+		.await
+	}
+
+	/// Open an `Access` transaction under `outside`, run `work`, commit on `Ok`
+	/// or roll back (preserving durable denials) on `Err`, and confirm physical
+	/// transaction disposal before running any post-commit hooks on `outside`
+	/// (ADR 0234).
+	pub async fn scoped<T>(
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		work: impl for<'a> AsyncFnOnce(&'a mut Self) -> Result<T>,
+	) -> Result<T> {
+		Self::scoped_with_setup(
+			outside,
+			async || Ok(Some(Self::begin_with_lock(store, identity, false).await?)),
+			work,
+		)
+		.await
+		.map(|value| value.expect("ordinary Access::scoped always opens"))
+	}
+
+	/// Open an ordinary or exclusive `Access` transaction under `outside` (ADR 0234).
+	pub(crate) async fn scoped_exclusive_mode<T>(
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		exclusive: bool,
+		work: impl for<'a> AsyncFnOnce(&'a mut Self) -> Result<T>,
+	) -> Result<T> {
+		Self::scoped_with_setup(
+			outside,
+			async || {
+				Ok(Some(
+					Self::begin_with_lock(store, identity, exclusive).await?,
+				))
+			},
+			work,
+		)
+		.await
+		.map(|value| value.expect("mode Access::scoped always opens"))
+	}
+
+	/// Open an Authority Change `Access` transaction under `outside` (ADR 0121, ADR 0234).
+	pub(crate) async fn scoped_change<T>(
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		actions: &[&str],
+		work: impl for<'a> AsyncFnOnce(&'a mut Self) -> Result<T>,
+	) -> Result<T> {
+		Self::scoped_with_setup(
+			outside,
+			async || Ok(Some(Self::begin_change(store, identity, actions).await?)),
+			work,
+		)
+		.await
+		.map(|value| value.expect("change Access::scoped always opens"))
+	}
+
+	/// Open a credential-less Tenant subject `Access` transaction under `outside` (ADR 0064, ADR 0234).
+	pub(crate) async fn scoped_subject<T>(
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		tenant: &str,
+		subject: &str,
+		exclusive: bool,
+		work: impl for<'a> AsyncFnOnce(&'a mut Self) -> Result<T>,
+	) -> Result<T> {
+		Self::scoped_with_setup(
+			outside,
+			async || {
+				Ok(Some(
+					Self::begin_subject(store, tenant, subject, exclusive).await?,
+				))
+			},
+			work,
+		)
+		.await
+		.map(|value| value.expect("subject Access::scoped always opens"))
+	}
+
+	/// Open a read-only recovery-proof `Access` transaction under `outside` (ADR 0234).
+	pub(crate) async fn scoped_proof<T>(
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		work: impl for<'a> AsyncFnOnce(&'a mut Self) -> Result<T>,
+	) -> Result<T> {
+		Self::scoped_with_setup(
+			outside,
+			async || Ok(Some(Self::begin_proof(store, identity).await?)),
+			work,
+		)
+		.await
+		.map(|value| value.expect("proof Access::scoped always opens"))
+	}
+
+	/// Open an `Access` transaction (ordinary or recovery-proof) under `outside`
+	/// with a boxed `Send` future whose borrow ends at the closure boundary (ADR 0234).
+	pub(crate) fn scoped_boxed_mode<'o, T: Send + 'o>(
+		outside: &'o mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		proof: bool,
+		work: impl for<'a> FnOnce(&'a mut Self, Within<'a, 'o>) -> BoxFuture<'a, Result<T>> + Send + 'o,
+	) -> BoxFuture<'o, Result<T>> {
+		let setup_store = store.clone();
+		let setup_identity = identity.clone();
+		let operation: BoxFuture<'o, _> = Box::pin(async move {
+			let opened = if proof {
+				Self::begin_proof(&setup_store, &setup_identity).await
+			} else {
+				Self::begin_with_lock(&setup_store, &setup_identity, false).await
+			};
+			let mut access = match opened {
+				Ok(access) => access,
+				Err(error) => {
+					let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+					return (Err(error), disposed);
+				}
+			};
+			let outcome = work(&mut access, PhantomData).await;
+			access.settle(outcome).await
+		});
+		Box::pin(async move {
+			let (value, starts) = crate::database::native::with_disposal_fence(
+				outside,
+				if proof {
+					"Access::scoped_proof"
+				} else {
+					"Access::scoped"
+				},
+				async move || operation.await,
+			)
+			.await?;
+			if let Some(starts) = starts {
+				starts.after_commit(outside).await;
+			}
+			Ok(value.expect("mode Access::scoped_boxed_mode always opens"))
+		})
+	}
+
+	/// Open an `Access` transaction (ordinary or exclusive) under `outside`
+	/// with a boxed `Send` future whose borrow ends at the closure boundary (ADR 0234).
+	pub(crate) fn scoped_boxed_exclusive<'o, T: Send + 'o>(
+		outside: &'o mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		exclusive: bool,
+		work: impl for<'a> FnOnce(&'a mut Self, Within<'a, 'o>) -> BoxFuture<'a, Result<T>> + Send + 'o,
+	) -> BoxFuture<'o, Result<T>> {
+		let setup_store = store.clone();
+		let setup_identity = identity.clone();
+		let operation: BoxFuture<'o, _> = Box::pin(async move {
+			let mut access =
+				match Self::begin_with_lock(&setup_store, &setup_identity, exclusive).await {
+					Ok(access) => access,
+					Err(error) => {
+						let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+						return (Err(error), disposed);
+					}
+				};
+			let outcome = work(&mut access, PhantomData).await;
+			access.settle(outcome).await
+		});
+		Box::pin(async move {
+			let (value, starts) = crate::database::native::with_disposal_fence(
+				outside,
+				if exclusive {
+					"Access::scoped_exclusive"
+				} else {
+					"Access::scoped"
+				},
+				async move || operation.await,
+			)
+			.await?;
+			if let Some(starts) = starts {
+				starts.after_commit(outside).await;
+			}
+			Ok(value.expect("Access::scoped_boxed_exclusive always opens"))
+		})
+	}
+
+	/// Open a credential-less Tenant subject `Access` transaction under `outside`
+	/// with a boxed `Send` future whose borrow ends at the closure boundary (ADR 0064, ADR 0234).
+	pub(crate) fn scoped_boxed_subject<'o, T: Send + 'o>(
+		outside: &'o mut aidash_application::OutsideTx,
+		store: &Store,
+		tenant: &str,
+		subject: &str,
+		exclusive: bool,
+		work: impl for<'a> FnOnce(&'a mut Self, Within<'a, 'o>) -> BoxFuture<'a, Result<T>> + Send + 'o,
+	) -> BoxFuture<'o, Result<T>> {
+		let setup_store = store.clone();
+		let setup_tenant = tenant.to_owned();
+		let setup_subject = subject.to_owned();
+		let operation: BoxFuture<'o, _> = Box::pin(async move {
+			let mut access =
+				match Self::begin_subject(&setup_store, &setup_tenant, &setup_subject, exclusive)
+					.await
+				{
+					Ok(access) => access,
+					Err(error) => {
+						let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+						return (Err(error), disposed);
+					}
+				};
+			let outcome = work(&mut access, PhantomData).await;
+			access.settle(outcome).await
+		});
+		Box::pin(async move {
+			let (value, starts) = crate::database::native::with_disposal_fence(
+				outside,
+				"Access::scoped_subject",
+				async move || operation.await,
+			)
+			.await?;
+			if let Some(starts) = starts {
+				starts.after_commit(outside).await;
+			}
+			Ok(value.expect("Access::scoped_boxed_subject always opens"))
+		})
+	}
+
+	/// Open an ordinary or exclusive `Access` transaction on a peer's mapped
+	/// credential under an already-held outer `Access` lease (ADR 0234 Under-lease).
+	pub(crate) async fn scoped_on_under_lease<T>(
+		lease: &mut Self,
+		store: &Store,
+		identity: &SubjectIdentity,
+		exclusive: bool,
+		work: impl for<'a, 'b> AsyncFnOnce(&'a mut Self, &'b mut Self) -> Result<T>,
+	) -> Result<T> {
+		lease.tx.ensure_usable()?;
+		identity.check_binding(&store.pool).await?;
+		let mut tx = store.pool.begin_under_lease(&identity.tenancy()?).await?;
+		tx.inherit_distribution(lease.tx.distribution_hold());
+		let snapshot = match identity.lock_with_mode(&mut tx, exclusive).await {
+			Ok(snapshot) => snapshot,
+			Err(error) => return Err(tx.abandon(error).await),
+		};
+		let mut access = Self::from_transaction(
+			tx,
+			&store.pool,
+			store.deployment.as_str(),
+			Some(Self::wire_for(store, exclusive)),
+			identity,
+			snapshot,
+		);
+		let outcome = work(lease, &mut access).await;
+		access.finish(outcome).await
+	}
+
+	/// Open a credential-less Tenant subject `Access` transaction under an
+	/// already-held outer `Access` lease (ADR 0064, ADR 0234 Under-lease).
+	pub(crate) async fn scoped_subject_under_lease<T>(
+		lease: &mut Self,
+		store: &Store,
+		tenant: &str,
+		subject: &str,
+		exclusive: bool,
+		work: impl for<'a, 'b> AsyncFnOnce(&'a mut Self, &'b mut Self) -> Result<T>,
+	) -> Result<T> {
+		lease.tx.ensure_usable()?;
+		let identity = SubjectIdentity {
+			http_session: None,
+			credential_id: Uuid::nil(),
+			tenant: tenant.into(),
+			subject: subject.into(),
+		};
+		let mut tx = store.pool.begin_under_lease(&identity.tenancy()?).await?;
+		tx.inherit_distribution(lease.tx.distribution_hold());
+		let snapshot = match Authorization::load_with_mode(&mut tx, tenant, exclusive).await {
+			Ok(snapshot) => snapshot,
+			Err(error) => return Err(tx.abandon(error).await),
+		};
+		if let Err(error) =
+			super::identity::require_live_subject(&mut *tx, &snapshot, subject).await
+		{
+			return Err(tx.abandon(error).await);
+		}
+		let mut access = Self::from_transaction(
+			tx,
+			&store.pool,
+			store.deployment.as_str(),
+			Some(Self::wire_for(store, exclusive)),
+			&identity,
+			snapshot,
+		);
+		let outcome = work(lease, &mut access).await;
+		access.finish(outcome).await
+	}
+
+	/// Open an `Access` transaction (ordinary or Authority Change for `actions`)
+	/// under `outside` with a boxed `Send` future whose borrow ends at the closure
+	/// boundary (ADR 0234).
+	pub(crate) fn scoped_boxed_change<'o, T: Send + 'o>(
+		outside: &'o mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		actions: Option<&[&str]>,
+		work: impl for<'a> FnOnce(&'a mut Self, Within<'a, 'o>) -> BoxFuture<'a, Result<T>> + Send + 'o,
+	) -> BoxFuture<'o, Result<T>> {
+		let setup_store = store.clone();
+		let setup_identity = identity.clone();
+		let actions: Option<Vec<String>> =
+			actions.map(|items| items.iter().map(|item| (*item).to_owned()).collect());
+		let label = if actions.is_some() {
+			"Access::scoped_change"
+		} else {
+			"Access::scoped"
+		};
+		let operation: BoxFuture<'o, _> = Box::pin(async move {
+			let opened = match actions.as_deref() {
+				Some(actions) => {
+					let refs: Vec<&str> = actions.iter().map(String::as_str).collect();
+					Self::begin_change(&setup_store, &setup_identity, &refs).await
+				}
+				None => Self::begin_with_lock(&setup_store, &setup_identity, false).await,
+			};
+			let mut access = match opened {
+				Ok(access) => access,
+				Err(error) => {
+					let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+					return (Err(error), disposed);
+				}
+			};
+			let outcome = work(&mut access, PhantomData).await;
+			access.settle(outcome).await
+		});
+		Box::pin(async move {
+			let (value, starts) =
+				crate::database::native::with_disposal_fence(outside, label, async move || {
+					operation.await
+				})
+				.await?;
+			if let Some(starts) = starts {
+				starts.after_commit(outside).await;
+			}
+			Ok(value.expect("Access::scoped_boxed_change always opens"))
+		})
+	}
+
+	/// [`Self::scoped`] for a yes/no answer to one person's request: a `false`
+	/// reached while a Node did not answer is that Node's silence, so it is
+	/// `Error::NodeUnreachable` and not a refusal (#751).
+	pub(crate) async fn scoped_deciding(
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		work: impl for<'a> AsyncFnOnce(&'a mut Self) -> Result<bool>,
+	) -> Result<bool> {
+		let (value, starts) = crate::database::native::with_disposal_fence(
+			outside,
+			"Access::scoped_deciding",
+			async || {
+				let mut access = match Self::begin_with_lock(store, identity, false).await {
+					Ok(access) => access,
+					Err(error) => {
+						let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+						return (Err(error), disposed);
+					}
+				};
+				let outcome = work(&mut access).await;
+				let silent = match (
+					&outcome,
+					access.named(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::PolicyDenied,
+					)),
+				) {
+					(Ok(false), Error::NodeUnreachable { node, .. }) => Some(node),
+					_ => None,
+				};
+				let (settled, disposed) = access.settle(outcome).await;
+				let settled = match (settled, silent) {
+					(Ok((Some(_), _)), Some(node)) => Err(Error::NodeUnreachable {
+						node,
+						after_effect: false,
+					}),
+					(other, _) => other,
+				};
+				(settled, disposed)
+			},
+		)
+		.await?;
+		if let Some(starts) = starts {
+			starts.after_commit(outside).await;
+		}
+		Ok(value.expect("Access::scoped_deciding always opens"))
+	}
+
+	/// Variant of [`Self::scoped`] allowing a caller-supplied setup phase (for
+	/// example `access_for_run` binding a worker grant or proof mode) while
+	/// guaranteeing disposal and post-commit hook ordering on `outside`.
+	pub(crate) async fn scoped_with_setup<T>(
+		outside: &mut aidash_application::OutsideTx,
+		setup: impl AsyncFnOnce() -> Result<Option<Self>>,
+		work: impl for<'a> AsyncFnOnce(&'a mut Self) -> Result<T>,
+	) -> Result<Option<T>> {
+		let (value, starts) =
+			crate::database::native::with_disposal_fence(outside, "Access::scoped", async || {
+				let mut access = match setup().await {
+					Ok(Some(access)) => access,
+					Ok(None) => return (Ok((None, None)), true),
+					Err(error) => {
+						let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+						return (Err(error), disposed);
+					}
+				};
+				let outcome = work(&mut access).await;
+				access.settle(outcome).await
+			})
+			.await?;
+		if let Some(starts) = starts {
+			starts.after_commit(outside).await;
+		}
+		Ok(value)
+	}
+
+	/// Open a transaction on `pool` under `scope`, let `prepare` build an
+	/// [`Access`] (and an optional transaction whose locks are held until
+	/// `access.settle` completes), and run `work` inside the disposal fence.
+	/// `work` learns whether such a transaction is held.
+	pub(crate) async fn scoped_with_opened_tx<T>(
+		outside: &mut aidash_application::OutsideTx,
+		pool: &crate::database::native::Pool,
+		scope: &aidash_application::tenancy::TenancyScope,
+		prepare: impl AsyncFnOnce(
+			crate::database::native::Transaction,
+		) -> Result<(Self, Option<crate::database::native::Transaction>)>,
+		work: impl for<'a> AsyncFnOnce(&'a mut Self, bool) -> Result<T>,
+	) -> Result<T> {
+		let (value, starts) =
+			crate::database::native::with_disposal_fence(outside, "Access::scoped", async || {
+				let tx = match pool.begin(scope).await {
+					Ok(tx) => tx,
+					Err(error) => {
+						let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+						return (Err(error), disposed);
+					}
+				};
+				let (mut access, held) = match prepare(tx).await {
+					Ok(pair) => pair,
+					Err(error) => {
+						let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+						return (Err(error), disposed);
+					}
+				};
+				let outcome = work(&mut access, held.is_some()).await;
+				let (settled, mut disposed) = access.settle(outcome).await;
+				if let Some(held) = held
+					&& let Err(error) = held.rollback().await
+				{
+					tracing::warn!(%error, "releasing a held authority failed");
+					disposed = false;
+				}
+				(settled, disposed)
+			})
+			.await?;
+		if let Some(starts) = starts {
+			starts.after_commit(outside).await;
+		}
+		Ok(value.expect("Access::scoped_with_opened_tx always opens"))
+	}
+
+	/// [`Self::scoped_with_setup`] for a caller whose own future must be
+	/// `Send`. Both phases come boxed, so that proof ends at each of them and
+	/// does not go through async closures nested over a borrowed `Access`.
+	pub(crate) fn scoped_boxed<'o, T: Send + 'o>(
+		outside: &'o mut aidash_application::OutsideTx,
+		setup: BoxFuture<'o, Result<Option<Self>>>,
+		work: impl for<'a> FnOnce(&'a mut Self, Within<'a, 'o>) -> BoxFuture<'a, Result<T>> + Send + 'o,
+	) -> BoxFuture<'o, Result<Option<T>>> {
+		let operation: BoxFuture<'o, _> = Box::pin(async move {
+			let mut access = match setup.await {
+				Ok(Some(access)) => access,
+				Ok(None) => return (Ok((None, None)), true),
+				Err(error) => {
+					let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+					return (Err(error), disposed);
+				}
+			};
+			let outcome = work(&mut access, PhantomData).await;
+			access.settle(outcome).await
+		});
+		Box::pin(async move {
+			let (value, starts) = crate::database::native::with_disposal_fence(
+				outside,
+				"Access::scoped",
+				async move || operation.await,
+			)
+			.await?;
+			if let Some(starts) = starts {
+				starts.after_commit(outside).await;
+			}
+			Ok(value)
+		})
+	}
+
+	/// Open an ordinary `Access` transaction under `outside`, run `prepare`
+	/// before `work`, and complete with `Send` futures (ADR 0234).
+	pub(crate) async fn scoped_boxed_with<T: Send + 'static>(
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		prepare: impl for<'a> FnOnce(&'a mut Self) -> BoxFuture<'a, Result<()>> + Send + 'static,
+		work: impl for<'a> FnOnce(&'a mut Self) -> BoxFuture<'a, Result<T>> + Send + 'static,
+	) -> Result<T> {
+		let setup_store = store.clone();
+		let setup_identity = identity.clone();
+		let setup = Box::pin(async move {
+			let mut access = Self::begin_with_lock(&setup_store, &setup_identity, false).await?;
+			if let Err(error) = prepare(&mut access).await {
+				return Err(access.abandon(error).await);
+			}
+			Ok(Some(access))
+		});
+		Self::scoped_boxed(outside, setup, move |access, _within| work(access))
+			.await
+			.map(|value| value.expect("ordinary Access::scoped_boxed_with always opens"))
+	}
+
+	/// End a scoped transaction by its outcome. The queue starts it leaves run
+	/// only after a commit whose disposal is confirmed.
+	async fn settle<T>(
+		self,
+		outcome: Result<T>,
+	) -> (Result<(Option<T>, Option<QueueStarts>)>, bool) {
+		let (tx, starts, finisher) = self.into_disposal();
+		let starts = starts.filter(|_| outcome.is_ok());
+		let (completed, disposed) = Self::complete_disposing(tx, finisher, outcome).await;
+		let starts = starts.filter(|_| completed.is_ok() && disposed);
+		(completed.map(|value| (Some(value), starts)), disposed)
+	}
+
 	pub async fn begin(store: &Store, identity: &SubjectIdentity) -> Result<Self> {
 		Self::begin_with_lock(store, identity, false).await
 	}
@@ -745,7 +1358,10 @@ impl Access {
 	pub(crate) async fn begin_proof(store: &Store, identity: &SubjectIdentity) -> Result<Self> {
 		identity.check_binding_read_only(&store.pool).await?;
 		let mut tx = store.pool.begin(&identity.tenancy()?).await?;
-		let snapshot = identity.lock_with_mode(&mut tx, false).await?;
+		let snapshot = match identity.lock_with_mode(&mut tx, false).await {
+			Ok(snapshot) => snapshot,
+			Err(error) => return Err(tx.abandon(error).await),
+		};
 		let mut access = Self::from_transaction(
 			tx,
 			&store.pool,
@@ -758,8 +1374,21 @@ impl Access {
 		Ok(access)
 	}
 
-	pub async fn begin_exclusive(store: &Store, identity: &SubjectIdentity) -> Result<Self> {
-		Self::begin_with_lock(store, identity, true).await
+	/// A new transaction for `identity` that proves nothing yet: it holds no
+	/// policy or credential lock, and its empty policy allows nothing.
+	/// [`Self::refresh_execution`] takes the locks and loads the policy.
+	pub(in crate::apps::identity) async fn begin_unproven(
+		store: &Store,
+		identity: &SubjectIdentity,
+	) -> Result<Self> {
+		Self::begin_on(
+			&store.pool,
+			store.deployment.as_str(),
+			Some(Self::wire_for(store, false)),
+			identity,
+			Proof::AtRefresh,
+		)
+		.await
 	}
 
 	/// The authority of an Authority Change that needs one of `actions`. A
@@ -796,7 +1425,9 @@ impl Access {
 		let exclusive = may_allow(read);
 		let access = Self::begin_with_lock(store, identity, exclusive).await?;
 		if !exclusive && may_allow(&access.snapshot.bundle) {
-			return Err(Error::Conflict("authorization revision changed".into()));
+			return Err(access
+				.abandon(Error::Conflict("authorization revision changed".into()))
+				.await);
 		}
 		Ok(access)
 	}
@@ -811,7 +1442,7 @@ impl Access {
 			store.deployment.as_str(),
 			Some(Self::wire_for(store, exclusive)),
 			identity,
-			exclusive,
+			Proof::Now { exclusive },
 		)
 		.await
 	}
@@ -849,8 +1480,15 @@ impl Access {
 			subject: subject.into(),
 		};
 		let mut tx = store.pool.begin(&identity.tenancy()?).await?;
-		let snapshot = Authorization::load_with_mode(&mut tx, tenant, exclusive).await?;
-		super::identity::require_live_subject(&mut *tx, &snapshot, subject).await?;
+		let snapshot = match Authorization::load_with_mode(&mut tx, tenant, exclusive).await {
+			Ok(snapshot) => snapshot,
+			Err(error) => return Err(tx.abandon(error).await),
+		};
+		if let Err(error) =
+			super::identity::require_live_subject(&mut *tx, &snapshot, subject).await
+		{
+			return Err(tx.abandon(error).await);
+		}
 		Ok(Self::from_transaction(
 			tx,
 			&store.pool,
@@ -862,19 +1500,40 @@ impl Access {
 	}
 
 	/// Revalidate another saved disclosure authority using existing pool capacity.
-	pub(crate) async fn begin_on(
-		pool: &Pool,
-		node: &str,
+	pub(crate) fn begin_on<'a>(
+		pool: &'a Pool,
+		node: &'a str,
 		wire: Option<crate::apps::federation::remote::services::wire::Wire>,
-		identity: &SubjectIdentity,
-		exclusive: bool,
-	) -> Result<Self> {
-		identity.check_binding(pool).await?;
-		let mut tx = pool.begin(&identity.tenancy()?).await?;
-		let snapshot = identity.lock_with_mode(&mut tx, exclusive).await?;
-		Ok(Self::from_transaction(
-			tx, pool, node, wire, identity, snapshot,
-		))
+		identity: &'a SubjectIdentity,
+		proof: Proof,
+	) -> BoxFuture<'a, Result<Self>> {
+		Box::pin(async move {
+			if matches!(proof, Proof::Now { .. }) {
+				identity.check_binding(pool).await?;
+			}
+			let mut tx = pool.begin(&identity.tenancy()?).await?;
+			let snapshot = match proof {
+				Proof::Now { exclusive } => match identity.lock_with_mode(&mut tx, exclusive).await
+				{
+					Ok(snapshot) => snapshot,
+					Err(error) => return Err(tx.abandon(error).await),
+				},
+				Proof::AtRefresh => PolicySnapshot {
+					revision: 0,
+					bundle: PolicyBundle {
+						evaluation_chain: None,
+						tenant: identity.tenant.clone(),
+						subjects: Default::default(),
+						groups: Default::default(),
+						roles: Default::default(),
+						policies: vec![],
+					},
+				},
+			};
+			Ok(Self::from_transaction(
+				tx, pool, node, wire, identity, snapshot,
+			))
+		})
 	}
 
 	pub(crate) fn from_transaction(
@@ -898,7 +1557,6 @@ impl Access {
 			unavailable_peers: Default::default(),
 			row_silence: None,
 			lists: false,
-			unconfirmed: Default::default(),
 			denied: false,
 			silent_events: 0,
 			silent_last: None,
@@ -906,11 +1564,13 @@ impl Access {
 			checking_reads: Default::default(),
 			read_verdicts: Default::default(),
 			read_block: None,
-			memory_cause: None,
-			memory_source_budget: None,
+			conductor_requests: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 			walking_run: None,
 			dependency_frontier: None,
 			recheck_threads: Default::default(),
+			plain_threads: Default::default(),
+			shown: false,
+			claiming: false,
 			wire,
 			node_id: node.to_owned(),
 			node: None,
@@ -923,9 +1583,12 @@ impl Access {
 				.unwrap_or_else(|| vec![identity.subject.clone()]),
 			delegated_subject: None,
 			durable_audit: false,
+			audit_at_end: false,
+			pending_reads: vec![],
 			audit: true,
 			context: json!({}),
 			inherited_lease: false,
+			lease_ended: false,
 			approved_catalog: Default::default(),
 			cached_runs: Default::default(),
 			cached_humans: Default::default(),
@@ -970,7 +1633,7 @@ impl Access {
 		let access =
 			Self::from_transaction(owner.lend(), owner.pool(), node, wire, identity, snapshot);
 		BorrowedAccess {
-			access,
+			access: Some(access),
 			owner,
 			finished: false,
 			audit_owner: None,
@@ -985,10 +1648,12 @@ impl Access {
 		snapshot: PolicySnapshot,
 	) -> Result<BorrowedAccess<'_>> {
 		if identity.tenant != self.identity.tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let mut reader = Self::borrow(
-			self.tx.try_native_mut()?,
+			self.tx.native_mut(),
 			&self.node_id,
 			self.wire.clone(),
 			identity,
@@ -1009,7 +1674,9 @@ impl Access {
 				.iter()
 				.any(|s| !super::identity::enabled(&self.snapshot, s))
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		for subject in &subjects {
 			for node in super::identity::subject_nodes(&self.snapshot, subject)? {
@@ -1025,7 +1692,9 @@ impl Access {
 				.map_err(|error| match error {
 					// A publisher's suspension is not this Run's: it stays a plain
 					// refusal rather than a pause that waits on another Account.
-					Error::AccountSuspended { .. } => Error::Forbidden,
+					Error::AccountSuspended { .. } => {
+						Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged)
+					}
 					error => error,
 				})?;
 		}
@@ -1085,8 +1754,6 @@ impl Access {
 			checking_reads: std::mem::take(&mut self.checking_reads),
 			read_verdicts: std::mem::take(&mut self.read_verdicts),
 			read_block: self.read_block.take(),
-			memory_cause: self.memory_cause.take(),
-			memory_source_budget: self.memory_source_budget.take(),
 			dependency_frontier: self.dependency_frontier.take(),
 			recheck_owner: self.recheck_owner.take(),
 			walk_root: self.walk_root.take(),
@@ -1128,8 +1795,6 @@ impl Access {
 		self.checking_reads = old.checking_reads;
 		self.read_verdicts = old.read_verdicts;
 		self.read_block = old.read_block;
-		self.memory_cause = old.memory_cause;
-		self.memory_source_budget = old.memory_source_budget;
 		self.dependency_frontier = old.dependency_frontier;
 		self.recheck_owner = old.recheck_owner;
 		self.walk_root = old.walk_root;
@@ -1142,23 +1807,31 @@ impl Access {
 		Self::under_lease_on(lease, &lease.pool).await
 	}
 	pub(crate) async fn under_lease_on(lease: &Self, pool: &Pool) -> Result<Self> {
-		if !lease.tx.is_active() {
-			return Err(Error::Conflict(
-				"authorization transaction is suspended".into(),
-			));
-		}
 		lease.tx.ensure_usable()?;
-		let mut tx = pool.begin_under_lease(&lease.identity.tenancy()?).await?;
+		let tx = pool.begin_under_lease(&lease.identity.tenancy()?).await?;
+		Self::under_lease_with(lease, pool, tx)
+	}
+	/// [`Self::under_lease_on`] with a transaction of `pool` that the caller's
+	/// Cross-Cell plan opened before the lease was taken.
+	pub(crate) fn under_lease_with(
+		lease: &Self,
+		pool: &Pool,
+		mut tx: crate::database::native::Transaction,
+	) -> Result<Self> {
+		lease.tx.ensure_usable()?;
 		// The lease retains its distribution lock until this authority is done with it.
 		tx.inherit_distribution(lease.tx.distribution_hold());
-		Ok(Self {
+		Ok(Self::fork(lease, pool, AccessTransaction::new(tx), true))
+	}
+
+	fn fork(lease: &Self, pool: &Pool, tx: AccessTransaction, inherited_lease: bool) -> Self {
+		Self {
 			marketplace_audit: None,
 			core_gc_complete: false,
 			remote_read_cache: Default::default(),
 			unavailable_peers: Default::default(),
 			row_silence: None,
 			lists: false,
-			unconfirmed: Default::default(),
 			denied: false,
 			silent_events: 0,
 			silent_last: None,
@@ -1166,24 +1839,29 @@ impl Access {
 			checking_reads: Default::default(),
 			read_verdicts: Default::default(),
 			read_block: None,
-			memory_cause: None,
-			memory_source_budget: None,
+			conductor_requests: lease.conductor_requests.clone(),
 			walking_run: None,
 			dependency_frontier: None,
 			recheck_threads: Default::default(),
+			plain_threads: Default::default(),
+			shown: false,
+			claiming: false,
 			wire: lease.wire.clone(),
 			node_id: lease.node_id.clone(),
 			node: lease.node.clone(),
 			node_address: lease.node_address.clone(),
-			tx: AccessTransaction::new(tx),
+			tx,
 			identity: lease.identity.clone(),
 			snapshot: lease.snapshot.clone(),
 			subjects: lease.subjects.clone(),
 			delegated_subject: None,
 			durable_audit: false,
+			audit_at_end: false,
+			pending_reads: vec![],
 			audit: true,
 			context: lease.context.clone(),
-			inherited_lease: true,
+			inherited_lease,
+			lease_ended: lease.lease_ended,
 			approved_catalog: lease.approved_catalog.clone(),
 			cached_runs: Default::default(),
 			cached_humans: Default::default(),
@@ -1203,59 +1881,19 @@ impl Access {
 			home_corpus_digest: None,
 			home_tool_request: None,
 			environment: lease.environment.clone(),
-		})
-	}
-
-	pub(crate) async fn resume_inherited(&mut self) -> Result<()> {
-		if !self.inherited_lease {
-			return Err(Error::Forbidden);
 		}
-		if !self.tx.is_active() {
-			self.identity.check_binding(&self.pool).await?;
-			self.tx
-				.install(self.pool.begin(&self.identity.tenancy()?).await?);
-		}
-		Ok(())
-	}
-
-	/// Commit the completed authorization checks and release their row locks
-	/// while the worker waits on an external provider.
-	pub async fn suspend(&mut self) -> Result<()> {
-		let tx = self.tx.try_native_mut()?;
-		let rows = Self::take_decisions(&mut self.pending_decisions);
-		Authorization::record_rows(tx, &self.identity.tenant, rows).await?;
-		let starts = self.tx.queue_starts.take();
-		let previous = self
-			.tx
-			.take()
-			.ok_or_else(|| Error::Conflict("authorization transaction is suspended".into()))?;
-		previous.commit().await?;
-		self.written_decisions();
-		if let Some(starts) = starts {
-			starts.after_commit().await;
-		}
-		Ok(())
 	}
 
 	/// Drop all writes of a conflicting worker transaction before obtaining a fresh lease.
-	pub(crate) async fn rollback_attempt(&mut self) -> Result<()> {
-		self.pending_decisions.clear();
-		self.recorded_decisions.clear();
-		self.tx
-			.take()
-			.ok_or_else(|| Error::Conflict("authorization transaction is suspended".into()))?
-			.rollback()
-			.await
+	pub(crate) async fn rollback_attempt(self) -> Result<()> {
+		let (tx, _starts) = self.tx.into_transaction();
+		tx.rollback().await
 	}
 
-	/// Start a fresh execution authorization boundary after an external wait.
+	/// Start a fresh execution authorization boundary on this live transaction.
 	pub async fn refresh_execution(&mut self, run_id: Uuid) -> Result<()> {
 		if self.durable_audit {
 			self.commit_durable(vec![]).await?;
-		}
-		if !self.tx.is_active() {
-			self.tx
-				.install(self.pool.begin(&self.identity.tenancy()?).await?);
 		}
 		self.snapshot = self.identity.lock_with_mode(&mut self.tx, false).await?;
 		self.tx.live_nodes.clear();
@@ -1285,6 +1923,8 @@ impl Access {
 		// worker check must use its own item and only the Threads it opens.
 		self.walking_run = None;
 		self.recheck_threads.clear();
+		self.plain_threads.clear();
+		self.shown = false;
 		self.walk_root = None;
 		self.recheck_owner = None;
 		self.dependency_frontier = None;
@@ -1294,6 +1934,7 @@ impl Access {
 		self.audit = true;
 		self.context = json!({});
 		self.inherited_lease = false;
+		self.lease_ended = false;
 		self.approved_catalog.clear();
 		self.cached_runs.clear();
 		self.cached_humans.clear();
@@ -1306,14 +1947,11 @@ impl Access {
 		Ok(())
 	}
 
-	pub(in crate::apps::identity) async fn discard_failed_execution_refresh(&mut self) {
-		if let Some(transaction) = self.tx.take()
-			&& let Err(error) = transaction.rollback().await
-		{
+	pub(in crate::apps::identity) async fn discard_failed_execution_refresh(self) {
+		let (tx, _starts) = self.tx.into_transaction();
+		if let Err(error) = tx.rollback().await {
 			tracing::debug!(%error, "failed execution-refresh transaction rollback");
 		}
-		self.pending_decisions.clear();
-		self.recorded_decisions.clear();
 	}
 
 	pub fn resource(&self, kind: &str, id: impl ToString, attributes: Value) -> Resource {
@@ -1324,6 +1962,45 @@ impl Access {
 			&id.to_string(),
 			attributes,
 		)
+	}
+
+	/// Whether a live outer lease holds the catalog and distribution locks that
+	/// this authority relies on.
+	pub(crate) fn lease_holds_locks(&self) -> bool {
+		self.inherited_lease && !self.lease_ended
+	}
+
+	pub(crate) fn posture(&self) -> Posture {
+		Posture {
+			environment: self.environment.clone(),
+			context: self.context.clone(),
+			lists: self.lists,
+			durable_audit: self.durable_audit,
+			read_run: self.read_run,
+			read_grant: self.read_grant,
+		}
+	}
+
+	/// Go on as `posture` in this new transaction. A Run may have lost the
+	/// sign-in it was started from since the last one.
+	pub(crate) async fn resume_posture(&mut self, posture: &Posture) -> Result<()> {
+		if let Some(run) = posture.read_run {
+			let policy = self.pool.dashboard_policy();
+			crate::apps::identity::models::DashboardExecutionOrigin::require_current(
+				&mut **self.tx,
+				run,
+				policy.as_ref(),
+				aidash_application::ports::accounts::Recheck::WithinT,
+			)
+			.await?;
+		}
+		self.environment = posture.environment.clone();
+		self.context = posture.context.clone();
+		self.lists = posture.lists;
+		self.durable_audit = posture.durable_audit;
+		self.read_run = posture.read_run;
+		self.read_grant = posture.read_grant;
+		Ok(())
 	}
 
 	pub fn worker(&mut self) {
@@ -1379,7 +2056,9 @@ impl Access {
 			.node_resource(&name)
 			.await
 			.map_err(|error| match error {
-				Error::NotFound(_) => Error::Forbidden,
+				Error::NotFound(_) => {
+					Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
+				}
 				other => other,
 			})?;
 		self.require(
@@ -1461,37 +2140,167 @@ impl Access {
 	/// User mutations hold a shared Subnode lock until their transaction commits;
 	/// dissolution takes the exclusive lock. A Run's writes are not checked here
 	/// (see `decide`): each path that writes for a Run must call
-	/// `subnodes::require_writable` first in its own transaction.
+	/// `subnodes::require_writable` first in its own transaction. `work` is the
+	/// Task or Run written to, which ranks before the Subnode (ADR 0256).
 	pub(crate) async fn ensure_thread_writable(
 		&mut self,
 		thread: Uuid,
 		action: &str,
+		work: Option<&Resource>,
 	) -> Result<()> {
-		use reinhardt::db::orm::{QueryRow, execution::convert_values};
-		use reinhardt::query::LockType;
-		if crate::apps::workspaces::repositories::conducted::closed(&mut self.tx, thread).await?
-			&& (action != "message.create" || self.read_run.is_some() || self.inherited_lease)
-		{
-			return Err(crate::Error::Conflict("thread is closed".into()));
-		}
-		let (sql, values) = Query::select()
-			.column(Alias::new("state"))
-			.from(Alias::new("subnodes"))
-			.and_where(Expr::col("tenant").eq(self.identity.tenant.clone()))
-			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-			.lock(LockType::Share)
-			.build(PostgresQueryBuilder);
-		if let Some(row) = self
-			.tx
-			.native_mut()
-			.fetch_optional(&sql, convert_values(values))
-			.await?
-		{
-			let row = QueryRow::from_backend_row(row);
-			let state: String = row.get("state").ok_or(crate::Error::Forbidden)?;
-			if state != "active" {
-				return Err(Error::Forbidden);
+		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+		if !self.plain_threads.contains(&thread) {
+			let state = if self.shown {
+				crate::apps::workspaces::repositories::conducted::shown(&mut self.tx, thread)
+					.await?
+			} else {
+				crate::apps::workspaces::repositories::conducted::check(&mut self.tx, thread)
+					.await?
+			};
+			match state {
+				crate::apps::workspaces::repositories::conducted::ThreadState::Plain => {
+					self.plain_threads.insert(thread);
+				}
+				crate::apps::workspaces::repositories::conducted::ThreadState::Closed
+					if action != "message.create"
+						|| self.read_run.is_some()
+						|| self.inherited_lease =>
+				{
+					return Err(crate::Error::Conflict("thread is closed".into()));
+				}
+				crate::apps::workspaces::repositories::conducted::ThreadState::Open
+				| crate::apps::workspaces::repositories::conducted::ThreadState::Closed => {}
 			}
+		}
+		let subnode_id: Option<Uuid> = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("subnodes"))
+				.and_where(Expr::col("tenant").eq(self.identity.tenant.clone()))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(self.tx.native_mut())
+		.await?;
+		if let Some(subnode_id) = subnode_id {
+			// orm-query-exception: the same statement also locks the row
+			let state = Query::select()
+				.column(Alias::new("state"))
+				.from(Alias::new("subnodes"))
+				.and_where(Expr::col("tenant").eq(self.identity.tenant.clone()))
+				.and_where(Expr::col("id").eq(Expr::value(subnode_id)))
+				.to_owned();
+			// A claim holds the Subnode itself, in its place among its own locks,
+			// and checks the state and the members again there.
+			let row = if self.shown || self.claiming {
+				crate::database::native::query(&state.to_string(PostgresQueryBuilder))
+					.fetch_optional(self.tx.native_mut())
+					.await?
+			} else {
+				if let Some(work) = work {
+					self.hold_work(work).await?;
+				}
+				lock_order::late::query_optional(
+					self.tx.native_mut(),
+					LockResource::Subnodes,
+					vec![LockKey::Uuid(subnode_id)],
+					LockMode::Share,
+					state,
+				)
+				.await?
+			};
+			if let Some(row) = row
+				&& row.try_get::<String>("state")? != "active"
+			{
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				));
+			}
+		}
+		Ok(())
+	}
+
+	/// Locks the Task that a write works on, or whose Run it works on, and then
+	/// the Runs of that Task. The write locks some of them after its permission
+	/// check, which holds the Subnode by then (ADR 0256). Rows this transaction
+	/// holds already keep the lock they have.
+	async fn hold_work(&mut self, work: &Resource) -> Result<()> {
+		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+		use reinhardt::query::Order;
+		let Ok(id) = Uuid::parse_str(&work.id) else {
+			return Ok(());
+		};
+		let tenant = self.identity.tenant.clone();
+		let tx = self.tx.native_mut();
+		let task = match work.kind.as_str() {
+			"task" => id,
+			"run" => {
+				let task: Option<Uuid> = crate::database::native::query_scalar(
+					// orm-query-exception: a model would load the Run's context
+					&Query::select()
+						.column(Alias::new("task_id"))
+						.from(Alias::new("task_executions"))
+						.and_where(Expr::col("tenant").eq(tenant.clone()))
+						.and_where(Expr::col("id").eq(Expr::value(id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut **tx)
+				.await?;
+				let Some(task) = task else {
+					return Ok(());
+				};
+				task
+			}
+			_ => return Ok(()),
+		};
+		let key = LockKey::Uuid(task);
+		if !lock_order::is_held(tx, LockResource::Tasks, &key, LockMode::KeyShare) {
+			lock_order::late::query_optional(
+				&mut **tx,
+				LockResource::Tasks,
+				vec![key],
+				LockMode::Update,
+				// orm-query-exception: `lock_order` adds the row lock to this query
+				Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("tasks"))
+					.and_where(Expr::col("tenant").eq(tenant.clone()))
+					.and_where(Expr::col("id").eq(Expr::value(task)))
+					.to_owned(),
+			)
+			.await?;
+		}
+		let runs: Vec<Uuid> = crate::database::native::query_scalar(
+			// orm-query-exception: a model would load the context of every Run
+			&Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("tenant").eq(tenant.clone()))
+				.and_where(Expr::col("task_id").eq(Expr::value(task)))
+				.order_by(Alias::new("id"), Order::Asc)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut **tx)
+		.await?;
+		for run in runs {
+			let key = LockKey::Uuid(run);
+			if lock_order::is_held(tx, LockResource::TaskExecutions, &key, LockMode::KeyShare) {
+				continue;
+			}
+			lock_order::late::query_optional(
+				&mut **tx,
+				LockResource::TaskExecutions,
+				vec![key],
+				LockMode::Update,
+				// orm-query-exception: `lock_order` adds the row lock to this query
+				Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("tenant").eq(tenant.clone()))
+					.and_where(Expr::col("id").eq(Expr::value(run)))
+					.to_owned(),
+			)
+			.await?;
 		}
 		Ok(())
 	}
@@ -1505,9 +2314,53 @@ impl Access {
 	/// Evaluate a display hint with the current authority and no decision audit.
 	pub(crate) async fn decide_hint(&mut self, resource: &Resource, action: &str) -> Result<bool> {
 		let audit = std::mem::replace(&mut self.audit, false);
-		let result = self.decide(resource, action).await;
+		let result = self.decide_shown(resource, action).await;
 		self.audit = audit;
 		result
+	}
+
+	/// [`Self::decide`] for what a page shows: it waits for no writer of the
+	/// Thread. A write must decide again with [`Self::decide`] or
+	/// [`Self::require`].
+	pub(crate) async fn decide_shown(&mut self, resource: &Resource, action: &str) -> Result<bool> {
+		let shown = std::mem::replace(&mut self.shown, true);
+		let result = self.decide(resource, action).await;
+		self.shown = shown;
+		result
+	}
+
+	/// [`Self::allowed`] in the manner of [`Self::decide_shown`].
+	pub(crate) async fn allowed_shown(&mut self, thread: Uuid, action: &str) -> Result<bool> {
+		let shown = std::mem::replace(&mut self.shown, true);
+		let result = self.allowed(thread, action).await;
+		self.shown = shown;
+		result
+	}
+
+	/// [`Self::require`] for the check before a claim. It reads the Subnode of
+	/// the Thread without a lock, because the claim locks and checks it again
+	/// after the Task and its Runs. Nothing else may rely on this answer.
+	pub(crate) async fn require_before_claim(
+		&mut self,
+		resource: &Resource,
+		action: &str,
+	) -> Result<()> {
+		let claiming = std::mem::replace(&mut self.claiming, true);
+		let result = self.require(resource, action).await;
+		self.claiming = claiming;
+		result
+	}
+
+	/// Requires again, in the transaction that acts on it, what an earlier one
+	/// allowed and recorded. Only a refusal is recorded anew.
+	pub(crate) async fn recheck(&mut self, resource: &Resource, action: &str) -> Result<()> {
+		let audit = std::mem::replace(&mut self.audit, false);
+		let allowed = self.decide(resource, action).await;
+		self.audit = audit;
+		if allowed? {
+			return Ok(());
+		}
+		self.require(resource, action).await
 	}
 
 	async fn require_live_subjects(&mut self) -> Result<()> {
@@ -1601,7 +2454,8 @@ impl Access {
 				.or_else(|| (resource.kind == "thread").then_some(resource.id.as_str()))
 				.and_then(|id| Uuid::parse_str(id).ok());
 			if let Some(thread) = thread {
-				self.ensure_thread_writable(thread, action).await?;
+				self.ensure_thread_writable(thread, action, Some(resource))
+					.await?;
 			}
 		}
 		if allowed && let Some(key) = repeat {
@@ -1681,7 +2535,9 @@ impl Access {
 			if self.durable_audit && result.is_ok() {
 				self.commit_durable(vec![]).await?;
 			}
-			if result.is_ok() {
+			if self.audit_at_end {
+				// The end of this authority finishes the increments.
+			} else if result.is_ok() {
 				self.tx.audit_dependency(auxiliary::before_effect()).await?;
 			} else {
 				// A failed business statement may already have poisoned the owner.
@@ -1713,11 +2569,8 @@ impl Access {
 			self.pending_decisions.clear();
 			return Ok(());
 		}
-		let rows = if self.tx.is_active() {
-			AuthorizationDecision::unrecorded(&mut **self.tx, &self.identity.tenant, rows).await?
-		} else {
-			rows
-		};
+		let rows =
+			AuthorizationDecision::unrecorded(&mut **self.tx, &self.identity.tenant, rows).await?;
 		if !rows.is_empty() {
 			self.tx
 				.audit_dependency(auxiliary::commit_rows(
@@ -1781,12 +2634,11 @@ impl Access {
 			// writes one row per subject, action, resource and outcome.
 			// Savepoint rollback discards pending allows and their repeat
 			// keys. Denials and independent commits survive business rollback.
-			let mark =
-				if decision.allowed && (coalesced || !self.durable_audit) && self.tx.is_active() {
-					self.tx.savepoint_mark()
-				} else {
-					SavepointMark::default()
-				};
+			let mark = if decision.allowed && (coalesced || !self.durable_audit) {
+				self.tx.savepoint_mark()
+			} else {
+				SavepointMark::default()
+			};
 			if coalesced || !self.durable_audit {
 				let key = RecordedKey::new(owner, coalesced, input, decision);
 				if self
@@ -1830,64 +2682,19 @@ impl Access {
 			Verdict::SubnodeReadOnly => {
 				self.denied = true;
 				self.denial_events += 1;
-				Err(Error::Forbidden)
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::SubnodeThreadReadOnly,
+				))
 			}
 			Verdict::Denied => {
 				self.denied = true;
 				self.denial_events += 1;
 				self.note_denial(resource, action);
-				Err(Error::Forbidden)
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				))
 			}
 		}
-	}
-
-	/// [`Self::finish`] for a yes/no answer to one person's request. A `false`
-	/// reached while a Node did not answer is that Node's silence, so it is
-	/// `NodeUnreachable` and not a refusal (#751).
-	pub(crate) async fn finish_deciding(self, result: Result<bool>) -> Result<bool> {
-		let silent = match (&result, self.named(Error::Forbidden)) {
-			(Ok(false), Error::NodeUnreachable { node, .. }) => Some(node),
-			_ => None,
-		};
-		let decided = self.finish(result).await?;
-		match silent {
-			Some(node) => Err(Error::NodeUnreachable {
-				node,
-				after_effect: false,
-			}),
-			None => Ok(decided),
-		}
-	}
-
-	/// The Nodes this authority found silent, taken so that a publisher view
-	/// can hand them back to the reader it ran for (#751).
-	pub(crate) fn take_peer_marks(&mut self) -> std::collections::BTreeSet<String> {
-		std::mem::take(&mut self.unavailable_peers)
-	}
-
-	/// Preserve discoverable peer marks from the publisher for retries. Only
-	/// its final row outcome may identify an unconfirmed row to the reader.
-	pub(crate) async fn adopt_silent_peers(
-		&mut self,
-		nodes: impl IntoIterator<Item = String>,
-		row_silence: Option<String>,
-	) -> Result<()> {
-		let mut nodes: std::collections::BTreeSet<String> = nodes.into_iter().collect();
-		if let Some(node) = &row_silence {
-			nodes.insert(node.clone());
-		}
-		for node in nodes {
-			let resource = self.resource("node", &node, json!({"remote_node":node}));
-			if self.decide(&resource, "federation.discover").await? {
-				let earlier = self.row_silence.take();
-				self.skip_peer(&node);
-				self.row_silence = earlier;
-				if row_silence.as_deref() == Some(node.as_str()) {
-					self.row_silence.get_or_insert(node);
-				}
-			}
-		}
-		Ok(())
 	}
 
 	/// The error for a Run whose graph a memory step found invalid, for the call
@@ -1903,8 +2710,14 @@ impl Access {
 	) -> Error {
 		use aidash_domain::semantic::Failure;
 		match reason {
-			Failure::Authority => self.named_since(mark, Error::Forbidden),
-			Failure::Invalidated => match self.named_since(mark, Error::Forbidden) {
+			Failure::Authority => self.named_since(
+				mark,
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
+			),
+			Failure::Invalidated => match self.named_since(
+				mark,
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
+			) {
 				silent @ Error::NodeUnreachable { .. } => silent,
 				_ => Error::RemoteSemantic(Failure::Invalidated),
 			},
@@ -1949,7 +2762,7 @@ impl Access {
 				.flatten(),
 		};
 		match (&error, silent) {
-			(Error::Forbidden, Some(node)) => Error::NodeUnreachable {
+			(Error::ForbiddenBecause(_), Some(node)) => Error::NodeUnreachable {
 				node: node.clone(),
 				after_effect: false,
 			},
@@ -2010,96 +2823,215 @@ impl Access {
 		self.pending_decisions.clear();
 	}
 
-	pub async fn finish<T>(mut self, result: Result<T>) -> Result<T> {
-		let starts = self.tx.queue_starts.take();
-		let tx = self.tx.take();
-		let value = self.complete(tx, result).await?;
-		if let Some(starts) = starts {
-			starts.after_commit().await;
+	fn into_disposal(
+		self,
+	) -> (
+		crate::database::native::Transaction,
+		Option<QueueStarts>,
+		AuditFinisher,
+	) {
+		let (tx, starts) = self.tx.into_transaction();
+		let finisher = AuditFinisher {
+			identity: self.identity,
+			pool: self.pool,
+			pending_decisions: self.pending_decisions,
+			pending_reads: self.pending_reads,
+			audit_at_end: self.audit_at_end,
+			denied: self.denied,
+			unavailable_peers: self.unavailable_peers,
+		};
+		(tx, starts, finisher)
+	}
+
+	/// Dispose of an authority whose setup failed before any work began. A
+	/// refusal the setup met is still recorded.
+	pub(crate) async fn abandon(self, cause: Error) -> Error {
+		let (tx, _starts, mut finisher) = self.into_disposal();
+		let cause = tx.abandon(cause).await;
+		if !finisher.denied() || crate::database::native::is_unconfirmed_disposal(&cause) {
+			return cause;
+		}
+		match finisher.write_alone(true).await {
+			(Ok(()), _) => cause,
+			(Err(error), _) => error,
+		}
+	}
+
+	pub async fn finish<T>(self, result: Result<T>) -> Result<T> {
+		let (tx, starts, finisher) = self.into_disposal();
+		let (value, disposed) = Self::complete_disposing(tx, finisher, result).await;
+		let value = value?;
+		if disposed
+			&& let Some(starts) = starts
+			&& let Err(error) = crate::database::provider_io::try_isolated_root(move |outside| {
+				starts.after_commit(outside)
+			})
+			.await
+		{
+			tracing::warn!(%error, "post-commit queue starts deferred because supervisor is draining");
 		}
 		Ok(value)
 	}
 
-	/// A failed parent recheck cannot leave the child active for a later
-	/// suspend to commit. Apply the same rollback and denial rules as finish.
-	pub(super) async fn reject_worker(&mut self, error: Error) -> Result<()> {
-		let tx = self.tx.take();
-		let rejected = self.complete(tx, Err(error)).await;
-		// Unlike finish, a failed resume leaves this Access in the Guard.
-		// A later attempt must not reuse decisions from the rejected lease.
-		self.pending_decisions.clear();
-		self.recorded_decisions.clear();
-		rejected
+	/// A failed parent recheck consumes this Access so no rejected transaction
+	/// can linger for a later commit. Applies the same rollback and denial rules as finish.
+	pub(super) async fn reject_worker(self, error: Error) -> Result<()> {
+		let (tx, _starts, finisher) = self.into_disposal();
+		Self::complete_disposing(tx, finisher, Err(error)).await.0
 	}
 
 	/// Keep the policy and credential locks while transferring the same physical
 	/// transaction to Reinhardt for the protected mutation and its audit.
 	pub fn into_native(self) -> Result<NativeAccess> {
-		if !self.tx.is_active() {
-			return Err(Error::Conflict(
-				"authorization transaction is suspended".into(),
-			));
-		}
 		Ok(NativeAccess { access: self })
 	}
 
-	async fn complete<T>(
-		&mut self,
-		tx: Option<crate::database::native::Transaction>,
+	async fn complete_disposing<T>(
+		mut tx: crate::database::native::Transaction,
+		mut finisher: AuditFinisher,
 		result: Result<T>,
-	) -> Result<T> {
+	) -> (Result<T>, bool) {
 		// An abandoned reader may already have denied an operation. Detect
 		// its poison before taking the rows for a commit that cannot succeed.
 		let result = result.and_then(|value| {
-			if let Some(owner) = &tx {
-				owner.ensure_usable()?;
-			}
+			tx.ensure_usable()?;
 			Ok(value)
 		});
+		let mut disposed = true;
 		if result.is_ok() {
-			let mut tx =
-				tx.ok_or_else(|| Error::Conflict("authorization transaction is suspended".into()))?;
-			let rows = Self::take_decisions(&mut self.pending_decisions);
-			AuthorizationDecision::append_unrecorded(tx.as_mut(), &self.identity.tenant, rows)
-				.await?;
-			tx.commit().await?;
+			if let Err(error) = finisher.write(&mut tx, true).await {
+				disposed = match erased(tx.rollback()).await {
+					Ok(()) => true,
+					Err(rollback_error) => {
+						tracing::warn!(%rollback_error, "rolling back after audit append failure failed");
+						false
+					}
+				};
+				return (Err(error), disposed);
+			}
+			if let Err(error) = erased(tx.commit()).await {
+				disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+				return (Err(error), disposed);
+			}
 		} else {
-			if let Some(tx) = tx
-				&& let Err(error) = tx.rollback().await
-			{
+			if let Err(error) = erased(tx.rollback()).await {
 				// Keep the operation's cause and still attempt a durable denial.
+				disposed = false;
 				tracing::warn!(%error, "rolling back a failed authority operation failed");
 			}
 			// A denied decision survives whatever error the caller ends with, so a refusal that
 			// reached the caller as another error can still be explained afterwards.
-			let denied = self
-				.pending_decisions
-				.iter()
-				.any(|(row, _)| !row.decision.allowed);
-			if denied
+			let refused = finisher.denied()
 				|| matches!(
 					result,
-					Err(Error::Forbidden
+					Err(Error::ForbiddenBecause(_)
 						| Error::AuthorityRefused(_)
 						| Error::RemoteExecutionRefused(_)
 						| Error::ResumeBlocked(_)
 						| Error::RunHidden(_))
-				) {
+				);
+			if refused || !finisher.pending_reads.is_empty() {
 				// Denials survive rollback with the evaluated policy revision.
-				let mut audit = self.pool.begin_audit(&self.identity.tenancy()?).await?;
-				let rows = Self::take_decisions(&mut self.pending_decisions);
-				AuthorizationDecision::append_unrecorded(
-					audit.as_mut(),
-					&self.identity.tenant,
-					rows,
-				)
-				.await?;
-				audit.commit().await?;
+				let (written, confirmed) = finisher.write_alone(refused).await;
+				disposed &= confirmed;
+				if let Err(error) = written {
+					return (Err(error), disposed);
+				}
 			}
+		}
+		if finisher.audit_at_end
+			&& disposed
+			&& let Err(error) = erased(auxiliary::before_effect()).await
+		{
+			disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+			if result.is_ok() {
+				return (Err(error), disposed);
+			}
+			tracing::warn!(%error, "counting the checks of a refused authority failed");
 		}
 		// The audit rule above looked at the original error; the caller sees
 		// which Node could not answer.
-		result.map_err(|error| self.named(error))
+		(result.map_err(|error| finisher.named(error)), disposed)
+	}
+}
+
+/// End a step's concrete type here, so that the generic
+/// [`Access::complete_disposing`] does not repeat it for every `T` (#2245).
+fn erased<'a, T>(step: impl Future<Output = T> + Send + 'a) -> BoxFuture<'a, T> {
+	Box::pin(step)
+}
+
+struct AuditFinisher {
+	identity: SubjectIdentity,
+	pool: Pool,
+	pending_decisions: Vec<(DecisionRow, SavepointMark)>,
+	pending_reads: Vec<RegistryReads>,
+	audit_at_end: bool,
+	denied: bool,
+	unavailable_peers: std::collections::BTreeSet<String>,
+}
+
+impl AuditFinisher {
+	fn denied(&self) -> bool {
+		self.pending_decisions
+			.iter()
+			.any(|(row, _)| !row.decision.allowed)
+	}
+
+	/// Write what waited in a transaction of its own, once the authority's
+	/// transaction was rolled back. Also returns whether that transaction ended.
+	fn write_alone(&mut self, decisions: bool) -> BoxFuture<'_, (Result<()>, bool)> {
+		Box::pin(async move {
+			let mut rolled_back = true;
+			let written: Result<()> = async {
+				let scope = self.identity.tenancy()?;
+				let mut audit = self.pool.begin_audit(&scope).await?;
+				if let Err(error) = self.write(&mut audit, decisions).await {
+					rolled_back = audit.rollback().await.is_ok();
+					return Err(error);
+				}
+				audit.commit().await
+			}
+			.await;
+			let confirmed = rolled_back
+				&& written
+					.as_ref()
+					.err()
+					.is_none_or(|error| !crate::database::native::is_unconfirmed_disposal(error));
+			(written, confirmed)
+		})
+	}
+
+	/// Write the audit rows that waited for the end of the authority in `tx`.
+	fn write<'a>(
+		&'a mut self,
+		tx: &'a mut crate::database::native::Transaction,
+		decisions: bool,
+	) -> BoxFuture<'a, Result<()>> {
+		Box::pin(async move {
+			for reads in std::mem::take(&mut self.pending_reads) {
+				reads.write(tx).await?;
+			}
+			if decisions {
+				let rows = Access::take_decisions(&mut self.pending_decisions);
+				AuthorizationDecision::append_unrecorded(tx.as_mut(), &self.identity.tenant, rows)
+					.await?;
+			}
+			Ok(())
+		})
+	}
+
+	fn named(&self, error: Error) -> Error {
+		let silent = (!self.denied)
+			.then(|| self.unavailable_peers.first())
+			.flatten();
+		match (&error, silent) {
+			(Error::ForbiddenBecause(_), Some(node)) => Error::NodeUnreachable {
+				node: node.clone(),
+				after_effect: false,
+			},
+			_ => error,
+		}
 	}
 }
 
@@ -2138,8 +3070,43 @@ impl NativeAccess {
 	pub fn set_context(&mut self, context: Value) {
 		self.access.context = context;
 	}
-	pub async fn begin(store: &Store, identity: &SubjectIdentity) -> Result<Self> {
-		Access::begin(store, identity).await?.into_native()
+
+	/// Open an ordinary `NativeAccess` transaction under `outside` with a
+	/// boxed `Send` future whose borrow ends at the closure boundary (ADR 0234).
+	pub(crate) fn scoped_boxed_ordinary<'o, T: Send + 'o>(
+		outside: &'o mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		work: impl for<'a> FnOnce(&'a mut Self, Within<'a, 'o>) -> BoxFuture<'a, Result<T>> + Send + 'o,
+	) -> BoxFuture<'o, Result<T>> {
+		let setup_store = store.clone();
+		let setup_identity = identity.clone();
+		let operation: BoxFuture<'o, _> = Box::pin(async move {
+			let mut access = match Access::begin_with_lock(&setup_store, &setup_identity, false)
+				.await
+				.and_then(Access::into_native)
+			{
+				Ok(access) => access,
+				Err(error) => {
+					let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+					return (Err(error), disposed);
+				}
+			};
+			let outcome = work(&mut access, PhantomData).await;
+			access.access.settle(outcome).await
+		});
+		Box::pin(async move {
+			let (value, starts) = crate::database::native::with_disposal_fence(
+				outside,
+				"NativeAccess::scoped",
+				async move || operation.await,
+			)
+			.await?;
+			if let Some(starts) = starts {
+				starts.after_commit(outside).await;
+			}
+			Ok(value.expect("ordinary NativeAccess::scoped_boxed_ordinary always opens"))
+		})
 	}
 
 	pub fn resource(&self, kind: &str, id: impl ToString, attributes: Value) -> Resource {
@@ -2153,13 +3120,9 @@ impl NativeAccess {
 	pub async fn finish<T>(self, result: Result<T>) -> Result<T> {
 		self.access.finish(result).await
 	}
-	pub(crate) async fn rollback(mut self) -> Result<()> {
-		self.access
-			.tx
-			.take()
-			.ok_or_else(|| Error::Conflict("authorization transaction is suspended".into()))?
-			.rollback()
-			.await
+	pub(crate) async fn rollback(self) -> Result<()> {
+		let (tx, _starts) = self.access.tx.into_transaction();
+		tx.rollback().await
 	}
 }
 
@@ -2299,24 +3262,11 @@ impl Access {
 				.silence_memory()
 				.is_some_and(|silent| silent.recent(&self.identity.tenant, node))
 	}
-	/// A native read loop leaves one item out because `node` did not answer.
-	pub(crate) fn leave_out(
-		&mut self,
-		node: &str,
-		kind: aidash_domain::unconfirmed::Kind,
-		thread: Uuid,
-	) {
-		self.unconfirmed.record(node, kind, thread);
-	}
-	/// What native read loops have left out since the last call.
-	pub(crate) fn take_unconfirmed(&mut self) -> aidash_domain::unconfirmed::Tally {
-		std::mem::take(&mut self.unconfirmed)
-	}
 	/// A list loop's row begins.
 	pub(crate) async fn classify_row(&mut self, outcome: Result<bool>) -> Result<RowVisibility> {
 		match outcome {
 			Ok(true) => Ok(RowVisibility::Visible),
-			Ok(false) | Err(Error::Forbidden | Error::NotFound(_)) => {
+			Ok(false) | Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 				Ok(match self.take_row_silence() {
 					Some(node) => RowVisibility::Unconfirmed(node),
 					None => RowVisibility::Hidden,

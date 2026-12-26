@@ -66,11 +66,30 @@ async fn bind_remote(f: &Federation, task: &Task, activated: bool, stale_revisio
 /// refuses a Task whose dependencies are unfinished, so this state is only
 /// reached by hand; the summary must still read it as handed over.
 async fn force_claimed(f: &Federation, task: &Task) {
-	sqlx::query("UPDATE tasks SET status = 'CLAIMED', owner = 'node/agent@1', revision = revision + 1 WHERE id = $1")
-		.bind(task.id)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(task.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("status", "CLAIMED")
+				.value("owner", "node/agent@1")
+				.value_expr(
+					reinhardt::query::Alias::new("revision"),
+					reinhardt::query::Expr::col("revision")
+						.add(reinhardt::query::Expr::value(1_i64)),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(task.id)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 }
 
 fn owner_of(task: &Task) -> String {
@@ -468,7 +487,15 @@ async fn a_finishing_run_tells_the_model_once_then_abandons_and_completes(
 		.filter(|message| message.completion.is_some())
 		.collect::<Vec<_>>();
 	assert_eq!(artifacts.len(), 1);
-	assert!(artifacts[0].content.contains("Nobody's"));
+	let report = &artifacts[0].completion.as_ref().unwrap().report;
+	assert!(
+		matches!(
+			report.as_slice(),
+			[aidash_domain::agent_result::CompletionNotice::Abandoned { titles, .. }]
+				if titles.iter().any(|title| title.contains("Nobody's"))
+		),
+		"{report:?}"
+	);
 	cleanup(store, &url, &schema).await;
 }
 

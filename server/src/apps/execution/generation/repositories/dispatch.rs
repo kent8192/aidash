@@ -4,8 +4,7 @@ use aidash_application::tenancy::TenancyScope;
 use aidash_application::{
 	Result,
 	ports::generation::dispatch::{
-		DispatchPreparation, DispatchVisibility, GenerationDispatchRepository,
-		GenerationDispatchSettlement,
+		DispatchVisibility, GenerationDispatchRepository, GenerationDispatchSettlement,
 	},
 };
 use aidash_domain::generation::{
@@ -15,7 +14,7 @@ use aidash_domain::generation::{
 use async_trait::async_trait;
 use reinhardt::query::ColumnRef::Asterisk;
 use reinhardt::query::{
-	Alias, Expr, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::{Value, json};
 
@@ -62,79 +61,9 @@ pub(crate) struct NativeDispatch {
 pub(crate) struct NativeSettlement {
 	pub runtime: Federation,
 }
-struct Preparation {
-	transaction: crate::database::native::Transaction,
-}
 struct Visibility {
 	store: Store,
 	_visibility: VisibilityEpoch,
-}
-
-#[async_trait]
-impl DispatchPreparation for Preparation {
-	async fn insert(&mut self, input: &Input, peer: &str, digest: &str) -> Result<()> {
-		let tx = &mut self.transaction;
-		crate::database::native::query(&format!(
-			"{} ON CONFLICT DO NOTHING",
-			Query::insert()
-				.into_table(Alias::new("generation_remote_dispatches"))
-				.columns(
-					[
-						"attempt_id",
-						"usage",
-						"digest",
-						"peer_node",
-						"boundary",
-						"tenant"
-					]
-					.map(Alias::new)
-				)
-				.from_subquery(
-					Query::select()
-						.expr(Expr::cust("$1"))
-						.expr(Expr::cust("$2"))
-						.expr(Expr::cust("$3"))
-						.expr(Expr::cust("$4"))
-						.expr(Expr::cust("$5"))
-						.expr(crate::database::scope::tenant())
-						.to_owned()
-				)
-				.to_owned()
-				.to_string(PostgresQueryBuilder)
-		))
-		.bind(input.usage.attempt_id)
-		.bind(json!(input.usage))
-		.bind(digest)
-		.bind(peer)
-		.bind(&input.boundary)
-		.execute(&mut **tx)
-		.await?;
-		Ok(())
-	}
-	async fn record(&mut self, attempt: Uuid) -> Result<Record> {
-		let tx = &mut self.transaction;
-		let record: StoredDispatch = {
-			let query_bind_1 = attempt;
-			crate::database::native::query_as(
-				&Query::select()
-					.column(Asterisk)
-					.from(Alias::new("generation_remote_dispatches"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(attempt_id=?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.lock(LockType::Share)
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_one(&mut **tx)
-			.await?
-		};
-		Ok(record.into())
-	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		self.transaction.commit().await?;
-		Ok(())
-	}
 }
 
 #[async_trait]
@@ -142,10 +71,84 @@ impl GenerationDispatchRepository for NativeDispatch {
 	fn node_id(&self) -> &str {
 		self.store.deployment.as_str()
 	}
-	async fn begin_preparation(&self) -> Result<Box<dyn DispatchPreparation>> {
-		Ok(Box::new(Preparation {
-			transaction: self.store.pool.begin(&self.scope).await?,
-		}))
+	async fn prepare(&self, input: &Input, peer: &str, digest: &str) -> Result<()> {
+		let store = self.store.clone();
+		let scope = self.scope.clone();
+		let input = input.clone();
+		let peer = peer.to_owned();
+		let digest = digest.to_owned();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						crate::database::native::query(&format!(
+							"{} ON CONFLICT DO NOTHING",
+							Query::insert()
+								.into_table(Alias::new("generation_remote_dispatches"))
+								.columns(
+									[
+										"attempt_id",
+										"usage",
+										"digest",
+										"peer_node",
+										"boundary",
+										"tenant"
+									]
+									.map(Alias::new)
+								)
+								.from_subquery(
+									Query::select()
+										.expr(Expr::cust("$1"))
+										.expr(Expr::cust("$2"))
+										.expr(Expr::cust("$3"))
+										.expr(Expr::cust("$4"))
+										.expr(Expr::cust("$5"))
+										.expr(crate::database::scope::tenant())
+										.to_owned()
+								)
+								.to_owned()
+								.to_string(PostgresQueryBuilder)
+						))
+						.bind(input.usage.attempt_id)
+						.bind(json!(input.usage))
+						.bind(&digest)
+						.bind(&peer)
+						.bind(&input.boundary)
+						.execute(&mut **tx)
+						.await?;
+						let record: StoredDispatch = {
+							let mut query =
+Query::select()
+									;
+			query
+				.column(Asterisk)
+									.from(Alias::new("generation_remote_dispatches"))
+									.and_where(Expr::col("attempt_id").eq(Expr::value(input.usage.attempt_id)));
+			let row = crate::database::lock_order::query_one(tx.as_mut(),
+				crate::database::lock_order::LockResource::GenerationRemoteDispatches, vec![crate::database::lock_order::LockKey::Uuid(input.usage.attempt_id)],
+									crate::database::lock_order::LockMode::Share,
+				None,
+				query,
+							)
+							.await?;
+			crate::database::native::Decode::decode(&row, &[])
+							?
+						};
+						let record: Record = record.into();
+						aidash_application::generation::dispatch::verify_prepared(
+							&record, &input, &peer, &digest,
+						)
+						.map_err(crate::Error::from)?;
+						Ok(())
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| aidash_application::Error::Conflict("node is draining".into()))?
+		.value
+		.map_err(Into::into)
 	}
 	async fn record(&self, attempt: Uuid) -> Result<Option<Record>> {
 		let record: Option<StoredDispatch> = {

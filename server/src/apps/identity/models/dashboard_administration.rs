@@ -5,7 +5,7 @@ use super::{
 	AdministrationActor, AuthorizationBundle, AuthorizationCredential,
 	DashboardDeploymentAdministratorGrant, DashboardIdentity, DashboardMapping,
 	DashboardRegistrationRequest, DashboardSession, PersonalTenantLink, TenantAdministrator,
-	TenantInvitation,
+	TenantInvitation, deferred,
 };
 use crate::apps::identity::serializers::oidc::{
 	AdminMapping, Approval, ApprovedMapping, DeploymentAdministratorGrant, IdentityView,
@@ -13,6 +13,7 @@ use crate::apps::identity::serializers::oidc::{
 };
 use crate::apps::identity::services::dashboard_rules;
 use crate::authorization::Snapshot;
+use crate::database::lock_order::LockMode;
 use crate::database::native::Pool;
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
@@ -25,7 +26,7 @@ use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::orm::query::FieldAssignment;
 use reinhardt::db::orm::{AtomicTransaction, Model, OrmExecutor};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, Func, LockType, OnConflict, Order, PostgresQueryBuilder, Query,
+	Alias, Expr, ExprTrait, Func, OnConflict, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::json;
@@ -143,16 +144,25 @@ impl DashboardRegistrationRequest {
 		// The identity lock serializes requests, as `submit` does. A
 		// disablement that committed since the holder was checked is seen
 		// here, before the Invitation is spent.
-		let account = DashboardIdentity::objects()
-			.filter(DashboardIdentity::field_id().eq(identity))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?
-			.pop()
+		let account =
+			crate::database::lock_order::queries::query_optional_model::<DashboardIdentity>(
+				tx,
+				crate::database::lock_order::LockResource::DashboardIdentities,
+				vec![crate::database::lock_order::LockKey::Uuid(identity)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(reinhardt::query::ColumnRef::Asterisk)
+					.from(Alias::new(DashboardIdentity::table_name()))
+					.and_where(Expr::col("id").eq(Expr::value(identity)))
+					.to_owned(),
+			)
+			.await?
 			.ok_or(Error::Unauthorized)?;
 		if account.disabled_at.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		let now = database_time(tx).await?;
 		if Self::objects()
@@ -196,13 +206,21 @@ impl DashboardRegistrationRequest {
 		db.atomic(&scope, async |tx| {
 			// One identity lock serializes duplicate submissions without extending
 			// the original seven-day deadline.
-			let identities = DashboardIdentity::objects()
-				.filter(DashboardIdentity::field_id().eq(identity))
-				.select_for_update()
-				.all_with_executor(tx)
-				.await
-				.map_err(FrameworkError::from)?;
-			if identities.is_empty() {
+			let identities = crate::database::lock_order::query_optional(
+				tx,
+				crate::database::lock_order::LockResource::DashboardIdentities,
+				vec![crate::database::lock_order::LockKey::Uuid(identity)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new(DashboardIdentity::table_name()))
+					.and_where(Expr::col("id").eq(Expr::value(identity)))
+					.to_owned(),
+				None,
+			)
+			.await?;
+			if identities.is_none() {
 				return Err(Error::Unauthorized);
 			}
 			let now = database_time(tx).await?;
@@ -320,12 +338,14 @@ impl DashboardRegistrationRequest {
 	/// approves only into its own Tenant, and only a Registration Request it may
 	/// see; it creates the subject with `groups` or re-approves
 	/// the subject that External Identity was previously mapped to.
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn approve(
 		db: &Pool,
 		id: Uuid,
 		input: Approval,
 		groups: BTreeSet<String>,
 		actor: &AdministrationActor,
+		origin: Option<&crate::dashboard_auth::BrowserOrigin>,
 		token_hash: Vec<u8>,
 		policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
 	) -> Result<ApprovedMapping> {
@@ -339,117 +359,160 @@ impl DashboardRegistrationRequest {
 			None => true,
 		};
 		db.atomic(&scope, async |tx| {
-			Self::approve_in(
-				tx, id, input, groups, actor, token_hash, policy, exclusive, None,
+			let administrator = actor.tenant_administrator();
+			// This read only names the rows to lock, which every check below
+			// needs before the administrator's own rows (ADR 0256).
+			let request = Self::objects()
+				.filter(Self::field_id().eq(id))
+				.all_with_db(tx)
+				.await?
+				.pop();
+			let snapshot = deferred(match administrator {
+				Some(administrator) => administrator.lock_policy(tx, exclusive).await,
+				None => {
+					// An invited person who was mapped before may rejoin, which
+					// rewrites the policy too.
+					let invited = request
+						.as_ref()
+						.is_some_and(|request| request.invitation_id.is_some());
+					let lock = if input.groups.is_some() || invited {
+						LockMode::Update
+					} else {
+						LockMode::Share
+					};
+					lock_policy(tx, &input.tenant, lock).await
+				}
+			})?;
+			// Without `exclusive` the decision below is a refusal.
+			let applicant = request
+				.as_ref()
+				.filter(|_| exclusive)
+				.map(|request| (request.identity_id(), LockMode::Update));
+			DashboardIdentity::lock_each(
+				tx,
+				applicant
+					.into_iter()
+					.chain(actor_identity(administrator, origin)),
 			)
-			.await
+			.await?;
+			let missing = || Error::NotFound("registration".into());
+			let (identity, snapshot, audit) = match administrator {
+				Some(administrator) => {
+					let snapshot = administrator
+						.hold_change(
+							tx,
+							snapshot?,
+							exclusive,
+							tenant_administration::REGISTRATION_APPROVE,
+						)
+						.await?;
+					let request = request.ok_or_else(missing)?;
+					let identity = DashboardIdentity::find(tx, request.identity_id()).await?;
+					visible_to(administrator, &request, &identity)?;
+					let audit = administrator.authorize(
+						&snapshot,
+						tenant_administration::REGISTRATION_APPROVE,
+						&id.to_string(),
+						json!({
+							"identity_id": identity.id,
+							"subject": input.subject,
+							"groups": groups,
+						}),
+					)?;
+					(identity, Ok(snapshot), Some((administrator, audit)))
+				}
+				None => {
+					if let Some(origin) = origin {
+						origin.require_deployment_administrator(tx, true).await?;
+					}
+					let request = request.ok_or_else(missing)?;
+					let identity = DashboardIdentity::find(tx, request.identity_id()).await?;
+					(identity, snapshot, None)
+				}
+			};
+			crate::authorization::identity::require_dashboard_mapping(
+				policy.as_ref(),
+				&identity.issuer,
+				&input.tenant,
+			)?;
+			let snapshot = snapshot?;
+			// Nobody joins a deleted Tenant, a Deployment Administrator included.
+			if crate::apps::identity::repositories::tenant_deletions::is_deleted(tx, &input.tenant)
+				.await?
+			{
+				return Err(Error::TenantDeleted);
+			}
+			let registration = Self::lock(tx, id).await?.ok_or_else(missing)?;
+			let mapped = Self::approve_in(
+				tx,
+				registration,
+				&identity,
+				input,
+				groups,
+				actor,
+				token_hash,
+				policy.as_ref(),
+				snapshot,
+				false,
+			)
+			.await?;
+			if let Some((administrator, audit)) = audit {
+				administrator.append(tx, vec![audit]).await?;
+			}
+			Ok(mapped)
 		})
 		.await
 	}
 
-	/// Approves using the caller's transaction. Authority and policy locks must
-	/// precede identity and registration locks, as in the public approval path.
-	/// A supplied snapshot means the caller already authorized and recorded the
-	/// exact action, identity, request ID, subject and groups under that lock.
-	#[allow(clippy::too_many_arguments)] // The existing inputs and the caller's authority lease stay explicit.
+	/// The request `id`, locked for its decision.
+	async fn lock(tx: &mut AtomicTransaction, id: Uuid) -> Result<Option<Self>> {
+		crate::database::lock_order::queries::query_optional_model::<Self>(
+			tx,
+			crate::database::lock_order::LockResource::DashboardRegistrationRequests,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_owned(),
+		)
+		.await
+	}
+
+	/// Approves `registration` of `identity` in the caller's transaction, which
+	/// authorized the exact action, holds the policy in `snapshot`, and holds the
+	/// identity for update. It also holds the request, or has just created it, as
+	/// a direct join through an Invitation (`direct_join`) does.
+	#[allow(clippy::too_many_arguments)] // The existing inputs and the caller's locked rows stay explicit.
 	pub(crate) async fn approve_in(
 		tx: &mut AtomicTransaction,
-		id: Uuid,
+		mut registration: Self,
+		identity: &DashboardIdentity,
 		input: Approval,
 		groups: BTreeSet<String>,
 		actor: &AdministrationActor,
 		token_hash: Vec<u8>,
-		policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
-		exclusive: bool,
-		locked_snapshot: Option<crate::authorization::Snapshot>,
+		policy: Option<&aidash_application::ports::authorization::dashboard::AccountPolicy>,
+		mut snapshot: Snapshot,
+		direct_join: bool,
 	) -> Result<ApprovedMapping> {
-		let invitation_direct_join = locked_snapshot.is_some();
 		let administrator = actor.tenant_administrator();
-		// Authority, including its exclusive policy lock, precedes every
-		// identity lock, as at execution boundaries.
-		let mut snapshot = match (locked_snapshot, administrator) {
-			(Some(snapshot), _) => Some(snapshot),
-			(None, Some(administrator)) => Some(
-				administrator
-					.lock_change(tx, exclusive, tenant_administration::REGISTRATION_APPROVE)
-					.await?,
-			),
-			(None, None) => None,
-		};
-		let preliminary = Self::objects()
-			.filter(Self::field_id().eq(id))
-			.all_with_db(tx)
-			.await?
-			.pop()
-			.ok_or_else(|| Error::NotFound("registration".into()))?;
-		if invitation_direct_join && preliminary.invitation_id.is_none() {
+		if direct_join && registration.invitation_id.is_none() {
 			return Err(Error::Invalid(
 				"direct approval requires an Invitation".into(),
 			));
 		}
-		let candidate = DashboardIdentity::find(tx, preliminary.identity_id()).await?;
-		if let (Some(administrator), Some(snapshot)) = (administrator, &snapshot) {
-			visible_to(administrator, &preliminary, &candidate)?;
-			if !invitation_direct_join {
-				administrator
-					.require(
-						tx,
-						snapshot,
-						tenant_administration::REGISTRATION_APPROVE,
-						&id.to_string(),
-						json!({
-							"identity_id": candidate.id,
-							"subject": input.subject,
-							"groups": groups,
-						}),
-					)
-					.await?;
-			}
+		if let Some(administrator) = administrator {
+			visible_to(administrator, &registration, identity)?;
 		}
-		crate::authorization::identity::require_dashboard_mapping(
-			policy.as_ref(),
-			&candidate.issuer,
-			&input.tenant,
-		)?;
-		let mut snapshot = match snapshot.take() {
-			Some(snapshot) => snapshot,
-			// An invited person who was mapped before may rejoin, which rewrites
-			// the policy too.
-			None => {
-				let lock = if input.groups.is_some() || preliminary.invitation_id.is_some() {
-					LockType::Update
-				} else {
-					LockType::Share
-				};
-				lock_policy(tx, &input.tenant, lock).await?
-			}
-		};
-		// Nobody joins a deleted Tenant, a Deployment Administrator included.
-		if crate::apps::identity::repositories::tenant_deletions::is_deleted(tx, &input.tenant)
-			.await?
-		{
-			return Err(Error::TenantDeleted);
-		}
-		let identity = DashboardIdentity::objects()
-			.filter(DashboardIdentity::field_id().eq(preliminary.identity_id()))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?
-			.pop()
-			.ok_or(Error::Forbidden)?;
-		let mut registration = Self::objects()
-			.filter(Self::field_id().eq(id))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?
-			.pop()
-			.ok_or_else(|| Error::NotFound("registration".into()))?;
 		let now = database_time(tx).await?;
 		dashboard_rules::require_pending(&registration.status, registration.expires_at, now)?;
 		if identity.disabled_at.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::Conflict(
+				"the identity of this registration is disabled".into(),
+			));
 		}
 		if registration
 			.tenant
@@ -497,7 +560,7 @@ impl DashboardRegistrationRequest {
 			.await?;
 		}
 		crate::authorization::identity::require_dashboard_mapping(
-			policy.as_ref(),
+			policy,
 			&identity.issuer,
 			&input.tenant,
 		)?;
@@ -586,14 +649,14 @@ impl DashboardRegistrationRequest {
 		let event = AdministrationEvent {
 			action: tenant_administration::REGISTRATION_APPROVE,
 			identity: Some(identity_id),
-			registration: Some(id),
+			registration: Some(registration.id),
 			mapping: Some(mapping_id),
 			tenant: Some(&input.tenant),
 			subject: Some(&input.subject),
 			// Correlates the decision with the Invitation it came from.
 			invitation: registration.invitation_id,
 		};
-		if invitation_direct_join {
+		if direct_join {
 			actor.record_invitation_approval(tx, event, &groups).await?;
 			// A distinct immutable event feeds the Tenant notification center;
 			// ordinary manual approvals may also record groups in future.
@@ -603,7 +666,7 @@ impl DashboardRegistrationRequest {
 					AdministrationEvent {
 						action: "invitation.direct_join",
 						identity: Some(identity_id),
-						registration: Some(id),
+						registration: Some(registration.id),
 						mapping: Some(mapping_id),
 						tenant: Some(&input.tenant),
 						subject: Some(&input.subject),
@@ -630,6 +693,7 @@ impl DashboardRegistrationRequest {
 		db: &Pool,
 		id: Uuid,
 		actor: &AdministrationActor,
+		origin: Option<&crate::dashboard_auth::BrowserOrigin>,
 		idle_seconds: Option<i64>,
 	) -> Result<Registration> {
 		let scope = match actor.tenant_administrator() {
@@ -639,43 +703,55 @@ impl DashboardRegistrationRequest {
 		let (registration, identity) = db
 			.atomic(&scope, async |tx| {
 				let administrator = actor.tenant_administrator();
-				let snapshot = match administrator {
-					Some(administrator) => Some(administrator.lock(tx, false).await?),
+				let policy = match administrator {
+					Some(administrator) => Some(administrator.lock_policy(tx, false).await?),
 					None => None,
 				};
-				let preliminary = Self::objects()
+				// This read only names the identity to lock, which ranks before
+				// the administrator's own rows (ADR 0256).
+				let request = Self::objects()
 					.filter(Self::field_id().eq(id))
 					.all_with_db(tx)
 					.await?
-					.pop()
-					.ok_or_else(|| Error::Conflict("registration is no longer pending".into()))?;
-				if let (Some(administrator), Some(snapshot)) = (administrator, &snapshot) {
-					let candidate = DashboardIdentity::find(tx, preliminary.identity_id()).await?;
-					visible_to(administrator, &preliminary, &candidate)?;
-					administrator
-						.require(
-							tx,
-							snapshot,
-							tenant_administration::REGISTRATION_REJECT,
-							&id.to_string(),
-							json!({"identity_id": candidate.id}),
-						)
-						.await?;
+					.pop();
+				let applicant = request
+					.as_ref()
+					.map(|request| (request.identity_id(), LockMode::Update));
+				DashboardIdentity::lock_each(
+					tx,
+					applicant
+						.into_iter()
+						.chain(actor_identity(administrator, origin)),
+				)
+				.await?;
+				if let Some(origin) = origin {
+					origin.require_deployment_administrator(tx, true).await?;
 				}
-				DashboardIdentity::objects()
-					.filter(DashboardIdentity::field_id().eq(preliminary.identity_id()))
-					.select_for_update()
-					.all_with_executor(tx)
-					.await
-					.map_err(FrameworkError::from)?;
-				let mut row = Self::objects()
-					.filter(Self::field_id().eq(id))
-					.select_for_update()
-					.all_with_executor(tx)
-					.await
-					.map_err(FrameworkError::from)?
-					.pop()
-					.ok_or_else(|| Error::Conflict("registration is no longer pending".into()))?;
+				let held = match (administrator, policy) {
+					(Some(administrator), Some(policy)) => {
+						Some((administrator, administrator.hold(tx, policy).await?))
+					}
+					_ => None,
+				};
+				let missing = || Error::Conflict("registration is no longer pending".into());
+				let request = request.ok_or_else(missing)?;
+				let audit = match held {
+					Some((administrator, snapshot)) => {
+						let candidate = DashboardIdentity::find(tx, request.identity_id()).await?;
+						visible_to(administrator, &request, &candidate)?;
+						Some((
+							administrator,
+							administrator.authorize(
+								&snapshot,
+								tenant_administration::REGISTRATION_REJECT,
+								&id.to_string(),
+								json!({"identity_id": candidate.id}),
+							)?,
+						))
+					}
+					None => None,
+				};
+				let mut row = Self::lock(tx, id).await?.ok_or_else(missing)?;
 				let now = database_time(tx).await?;
 				dashboard_rules::require_pending(&row.status, row.expires_at, now)?;
 				row.status = "rejected".into();
@@ -700,6 +776,9 @@ impl DashboardRegistrationRequest {
 						},
 					)
 					.await?;
+				if let Some((administrator, audit)) = audit {
+					administrator.append(tx, vec![audit]).await?;
+				}
 				let identity = row.identity_id();
 				Ok((row.contract(), identity))
 			})
@@ -715,10 +794,10 @@ impl DashboardRegistrationRequest {
 pub(super) async fn lock_policy(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
-	lock: LockType,
+	lock: LockMode,
 ) -> Result<Snapshot> {
-	let exclusive = matches!(lock, LockType::Update);
-	let (sql, values) = Query::select()
+	let exclusive = matches!(lock, LockMode::Update);
+	let query = Query::select()
 		.column(Alias::new("revision"))
 		.expr_as(
 			Expr::col(Alias::new("document")).cast_as("text"),
@@ -728,28 +807,36 @@ pub(super) async fn lock_policy(
 		.and_where(
 			Expr::col(Alias::new("tenant")).eq(reinhardt::query::Expr::value(tenant.to_owned())),
 		)
-		.lock(lock)
-		.build(PostgresQueryBuilder);
+		.to_owned();
 	let waiting = if exclusive {
 		Some(crate::database::authority_change::raise(tx, tenant).await?)
 	} else {
 		None
 	};
-	let row = tx
-		.fetch_optional(&sql, convert_values(values))
-		.await
-		.map_err(Error::from);
+	let row = crate::database::lock_order::query_optional(
+		tx,
+		crate::database::lock_order::LockResource::AuthorizationBundles,
+		vec![crate::database::lock_order::LockKey::Text(
+			tenant.to_owned(),
+		)],
+		if exclusive {
+			crate::database::lock_order::LockMode::Update
+		} else {
+			crate::database::lock_order::LockMode::Share
+		},
+		None,
+		query,
+		None,
+	)
+	.await;
 	let row = match waiting {
 		Some(waiting) => waiting.settle(tx, row).await?,
 		None => row?,
 	}
 	.ok_or_else(|| Error::NotFound("authorization policy".into()))?;
 	Ok(Snapshot {
-		revision: row.get("revision").map_err(FrameworkError::from)?,
-		bundle: serde_json::from_str(
-			&row.get::<String>("document")
-				.map_err(FrameworkError::from)?,
-		)?,
+		revision: row.try_get("revision")?,
+		bundle: serde_json::from_str(&row.try_get::<String>("document")?)?,
 	})
 }
 
@@ -847,6 +934,17 @@ pub(super) async fn issue_mapping(
 	Ok(mapping_id)
 }
 
+/// The External Identity an administrator acts as, and the mode in which the
+/// check of its authority holds it.
+fn actor_identity(
+	administrator: Option<&TenantAdministrator>,
+	origin: Option<&crate::dashboard_auth::BrowserOrigin>,
+) -> Option<(Uuid, LockMode)> {
+	administrator
+		.map(|administrator| (administrator.identity_id, LockMode::KeyShare))
+		.or_else(|| origin.map(|origin| (origin.identity_id, LockMode::Share)))
+}
+
 /// A Tenant Administrator sees only Registration Requests addressed to its
 /// Tenant from identities that may be mapped into it, and never acts on its own
 /// External Identity.
@@ -862,6 +960,41 @@ pub(super) fn visible_to(
 }
 
 impl DashboardIdentity {
+	/// Locks several identities in the one order that cannot deadlock, each in
+	/// the strongest mode asked for it, and returns those that exist. A caller
+	/// locks the administrator with the person it decides about, because the
+	/// administrator's own check locks its identity again (ADR 0256).
+	pub(crate) async fn lock_each(
+		tx: &mut AtomicTransaction,
+		wanted: impl IntoIterator<Item = (Uuid, LockMode)>,
+	) -> Result<BTreeMap<Uuid, Self>> {
+		let mut modes = BTreeMap::new();
+		for (id, mode) in wanted {
+			let strongest = modes.entry(id).or_insert(mode);
+			*strongest = mode.max(*strongest);
+		}
+		let mut locked = BTreeMap::new();
+		for (id, mode) in modes {
+			let row = crate::database::lock_order::queries::query_optional_model::<Self>(
+				tx,
+				crate::database::lock_order::LockResource::DashboardIdentities,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				mode,
+				None,
+				Query::select()
+					.column(reinhardt::query::ColumnRef::Asterisk)
+					.from(Alias::new(Self::table_name()))
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.to_owned(),
+			)
+			.await?;
+			if let Some(row) = row {
+				locked.insert(id, row);
+			}
+		}
+		Ok(locked)
+	}
+
 	/// Clears Display Attributes once the External Identity has no retention basis.
 	///
 	/// Authority (an enabled Mapping or Deployment Administrator grant) or an unexpired pending
@@ -878,13 +1011,19 @@ impl DashboardIdentity {
 		identity: Uuid,
 		idle_seconds: Option<i64>,
 	) -> Result<()> {
-		let Some(row) = Self::objects()
-			.filter(Self::field_id().eq(identity))
-			.select_for_update()
-			.all_with_executor(db)
-			.await
-			.map_err(FrameworkError::from)?
-			.pop()
+		let Some(row) = crate::database::lock_order::queries::query_optional_model::<Self>(
+			db,
+			crate::database::lock_order::LockResource::DashboardIdentities,
+			vec![crate::database::lock_order::LockKey::Uuid(identity)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(identity)))
+				.to_owned(),
+		)
+		.await?
 		else {
 			return Ok(());
 		};
@@ -1067,12 +1206,20 @@ impl DashboardIdentity {
 			}
 			// Expiry and erasure are rechecked under the existing exclusive lock.
 			let lock_started = std::time::Instant::now();
-			Self::objects()
-				.filter(Self::field_id().eq(identity))
-				.select_for_update()
-				.all_with_executor(tx)
-				.await
-				.map_err(FrameworkError::from)?;
+			crate::database::lock_order::query_optional(
+				tx,
+				crate::database::lock_order::LockResource::DashboardIdentities,
+				vec![crate::database::lock_order::LockKey::Uuid(identity)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new(Self::table_name()))
+					.and_where(Expr::col("id").eq(Expr::value(identity)))
+					.to_owned(),
+				None,
+			)
+			.await?;
 			tracing::debug!(
 				wait_ms = lock_started.elapsed().as_millis() as u64,
 				"dashboard identity retention lock acquired"
@@ -1096,15 +1243,23 @@ impl DashboardIdentity {
 	}
 
 	/// Performs a Deployment Administrator's Display Erasure, keeping the first erasure's trace.
-	pub(crate) async fn erase_display(db: &Pool, id: Uuid, actor: String) -> Result<IdentityView> {
+	pub(crate) async fn erase_display(
+		db: &Pool,
+		id: Uuid,
+		origin: Option<&crate::dashboard_auth::BrowserOrigin>,
+		actor: String,
+	) -> Result<IdentityView> {
 		db.atomic(&TenancyScope::NoTenant, async |tx| {
-			let mut row = Self::objects()
-				.filter(Self::field_id().eq(id))
-				.select_for_update()
-				.all_with_executor(tx)
-				.await
-				.map_err(FrameworkError::from)?
-				.pop()
+			let mut locked = Self::lock_each(
+				tx,
+				std::iter::once((id, LockMode::Update)).chain(actor_identity(None, origin)),
+			)
+			.await?;
+			if let Some(origin) = origin {
+				origin.require_deployment_administrator(tx, true).await?;
+			}
+			let mut row = locked
+				.remove(&id)
 				.ok_or_else(|| Error::NotFound("identity".into()))?;
 			if row.display_erased_at.is_none() {
 				row.display_erased_at = Some(database_time(tx).await?);
@@ -1239,6 +1394,7 @@ impl DashboardMapping {
 		id: Uuid,
 		revision: i64,
 		actor: &AdministrationActor,
+		origin: Option<&crate::dashboard_auth::BrowserOrigin>,
 	) -> Result<()> {
 		let tenant = match actor.tenant_administrator() {
 			Some(administrator) => administrator.tenant().to_owned(),
@@ -1256,89 +1412,161 @@ impl DashboardMapping {
 			None => true,
 		};
 		db.atomic(&scope, async |tx| {
-			if let Some(administrator) = actor.tenant_administrator() {
-				// Each administrator holds a shared lock on its own credential, so
-				// two administrators disabling each other's Mappings would deadlock
-				// on the target credential below. The exclusive policy lock
-				// serializes them before any credential lock is taken.
-				let snapshot = administrator
-					.lock_change(tx, exclusive, tenant_administration::MAPPING_DISABLE)
-					.await?;
-				let target = Self::find(tx, id)
-					.await?
-					.filter(|mapping| mapping.tenant == administrator.tenant())
-					.ok_or_else(|| Error::NotFound("mapping".into()))?;
-				if target.identity_id() == administrator.identity_id {
-					return Err(Error::Forbidden);
+			let administrator = actor.tenant_administrator();
+			// A Tenant Administrator raises the flag of an Authority Change with
+			// its exclusive policy lock, which also serializes two administrators
+			// disabling each other's Mappings. A Deployment Administrator takes no
+			// policy lock, but the credentials it waits for are held by running
+			// work all the same (Subject Credential revocation is an Authority
+			// Change, ADR 0121).
+			let (policy, waiting) = match administrator {
+				Some(administrator) => {
+					(Some(administrator.lock_policy(tx, exclusive).await?), None)
 				}
-				administrator
-					.require(
+				None => (
+					None,
+					Some(crate::database::authority_change::raise(tx, &tenant).await?),
+				),
+			};
+			let target = Self::find(tx, id)
+				.await?
+				.filter(|mapping| mapping.tenant == tenant);
+			// The rows to change come before the administrator's own, and its
+			// own credential in one ascending set with theirs (ADR 0256).
+			let locked = async {
+				DashboardIdentity::lock_each(tx, actor_identity(administrator, origin)).await?;
+				match &target {
+					// Without `exclusive` the decision below is a refusal.
+					Some(target) if exclusive && target.enabled && target.revision == revision => {
+						let own =
+							administrator.map(|administrator| administrator.identity.credential_id);
+						target.lock_credentials(tx, own).await.map(Some)
+					}
+					_ => Ok(None),
+				}
+			}
+			.await;
+			let credentials = match waiting {
+				Some(waiting) => waiting.settle(tx, locked).await?,
+				None => locked?,
+			};
+			if let Some(origin) = origin {
+				origin.require_deployment_administrator(tx, true).await?;
+			}
+			let mut audit = None;
+			if let (Some(administrator), Some(policy)) = (administrator, policy) {
+				let snapshot = administrator
+					.hold_change(
 						tx,
-						&snapshot,
+						policy,
+						exclusive,
 						tenant_administration::MAPPING_DISABLE,
-						&id.to_string(),
-						json!({"identity_id": target.identity_id(), "subject": target.subject}),
 					)
 					.await?;
+				let target = target
+					.as_ref()
+					.ok_or_else(|| Error::NotFound("mapping".into()))?;
+				if target.identity_id() == administrator.identity_id {
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::ActorNotAllowed,
+					));
+				}
+				let decided = administrator.authorize(
+					&snapshot,
+					tenant_administration::MAPPING_DISABLE,
+					&id.to_string(),
+					json!({"identity_id": target.identity_id(), "subject": target.subject}),
+				)?;
 				administrator
 					.require_remaining_administrator(tx, &snapshot.bundle, Some(id))
 					.await?;
+				audit = Some((administrator, decided));
 			}
-			let mapping = Self::objects()
-				.filter(Self::field_id().eq(id))
-				.filter(Self::field_tenant().eq(tenant.clone()))
-				.filter(Self::field_enabled().eq(true))
-				.filter(Self::field_revision().eq(revision))
-				.all_with_db(tx)
-				.await?
-				.pop()
-				.ok_or_else(|| Error::Conflict("mapping revision changed".into()))?;
-			// A Tenant Administrator raised the flag with its exclusive policy lock
-			// above. A Deployment Administrator takes no policy lock, but the
-			// credentials it waits for on are held by running work all the same
-			// (Subject Credential revocation is an Authority Change, ADR 0121).
-			let waiting = match actor.tenant_administrator() {
-				Some(_) => None,
-				None => Some(crate::database::authority_change::raise(tx, &tenant).await?),
+			let (Some(mapping), Some(credentials)) = (target, credentials) else {
+				return Err(Error::Conflict("mapping revision changed".into()));
 			};
-			let disabled = mapping
-				.disable_in(tx, tenant_administration::MAPPING_DISABLE, actor)
-				.await;
-			match waiting {
-				Some(waiting) => waiting.settle(tx, disabled).await,
-				None => disabled,
+			mapping
+				.disable_in(
+					tx,
+					credentials,
+					tenant_administration::MAPPING_DISABLE,
+					actor,
+				)
+				.await?;
+			if let Some((administrator, audit)) = audit {
+				administrator.append(tx, vec![audit]).await?;
 			}
+			Ok(())
 		})
 		.await
 	}
 
-	/// Disables this enabled Mapping, revokes its credential and records
-	/// `action`, in the caller's transaction, which has checked the authority.
+	/// Locks this Mapping's credential, the ones issued through it and `own`,
+	/// the credential of whoever disables it. Execution leases always lock the
+	/// credential before the Mapping, and credentials lock in ascending order,
+	/// so they are collected unlocked first.
+	pub(crate) async fn lock_credentials(
+		&self,
+		tx: &mut AtomicTransaction,
+		own: Option<Uuid>,
+	) -> Result<Vec<AuthorizationCredential>> {
+		let issued: Vec<Uuid> = AuthorizationCredential::objects()
+			.filter(AuthorizationCredential::field_mapping_id().eq(Some(self.id)))
+			.filter(AuthorizationCredential::field_revoked_at().is_null())
+			.all_with_executor(tx)
+			.await
+			.map_err(FrameworkError::from)?
+			.into_iter()
+			.map(|row| row.id)
+			.collect();
+		let ids = crate::database::lock_order::SortedIds::new(
+			std::iter::once(self.credential_id())
+				.chain(issued)
+				.chain(own),
+		);
+		crate::database::lock_order::queries::query_all_models::<AuthorizationCredential>(
+			tx,
+			crate::database::lock_order::LockResource::AuthorizationCredentials,
+			ids.iter()
+				.copied()
+				.map(crate::database::lock_order::LockKey::Uuid)
+				.collect(),
+			crate::database::lock_order::LockMode::Update,
+			None,
+			// orm-query-exception: locks the rows in key order
+			Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(Alias::new(AuthorizationCredential::table_name()))
+				.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+				.order_by(Alias::new("id"), Order::Asc)
+				.to_owned(),
+			Some("id"),
+		)
+		.await
+	}
+
+	/// Disables this enabled Mapping, revokes its `credentials`, which the
+	/// caller took with [`Self::lock_credentials`], and records `action`, in the
+	/// caller's transaction, which has checked the authority.
 	pub(crate) async fn disable_in(
 		self,
 		tx: &mut AtomicTransaction,
+		credentials: Vec<AuthorizationCredential>,
 		action: &str,
 		actor: &AdministrationActor,
 	) -> Result<()> {
 		let (id, revision) = (self.id, self.revision);
-		// Execution leases always lock the credential before the mapping.
-		let credential = AuthorizationCredential::objects()
-			.filter(AuthorizationCredential::field_id().eq(self.credential_id()))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?
-			.pop()
-			.ok_or_else(|| Error::NotFound("credential".into()))?;
-		// The credentials a member issued for itself end with this Mapping
-		// (ADR 0063); they are locked before the Mapping, like its own.
-		let issued = AuthorizationCredential::objects()
-			.filter(AuthorizationCredential::field_mapping_id().eq(Some(id)))
-			.filter(AuthorizationCredential::field_revoked_at().is_null())
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?;
+		let own_id = self.credential_id();
+		let mut credential = None;
+		let mut issued = Vec::new();
+		for row in credentials {
+			if row.id == own_id {
+				credential = Some(row);
+			} else if row.mapping_id == Some(id) && row.revoked_at.is_none() {
+				issued.push(row);
+			}
+		}
+		let credential = credential.ok_or_else(|| Error::NotFound("credential".into()))?;
 		let assignments: Vec<FieldAssignment> = vec![
 			(Self::field_enabled(), false).into(),
 			(
@@ -1416,31 +1644,52 @@ impl DashboardDeploymentAdministratorGrant {
 	pub(crate) async fn change_enabled(
 		db: &Pool,
 		identity: Uuid,
+		origin: Option<&crate::dashboard_auth::BrowserOrigin>,
 		enabled: bool,
 		revision: i64,
 	) -> Result<DeploymentAdministratorGrant> {
 		db.atomic(&TenancyScope::NoTenant, async |tx| {
-			Self::change_enabled_in(tx, identity, enabled, revision).await
+			let mut locked = DashboardIdentity::lock_each(
+				tx,
+				std::iter::once((identity, LockMode::Update)).chain(actor_identity(None, origin)),
+			)
+			.await?;
+			if let Some(origin) = origin {
+				origin.require_deployment_administrator(tx, true).await?;
+			}
+			let identity = locked
+				.remove(&identity)
+				.ok_or_else(|| Error::NotFound("identity".into()))?;
+			Self::apply_enabled(tx, identity, enabled, revision).await
 		})
 		.await
 	}
 
+	/// [`Self::change_enabled`] for Host Access, in the caller's transaction.
 	pub(crate) async fn change_enabled_in(
 		tx: &mut AtomicTransaction,
 		identity: Uuid,
 		enabled: bool,
 		revision: i64,
 	) -> Result<DeploymentAdministratorGrant> {
-		let identity = DashboardIdentity::objects()
-			.filter(DashboardIdentity::field_id().eq(identity))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?
-			.pop()
+		let identity = DashboardIdentity::lock_each(tx, [(identity, LockMode::Update)])
+			.await?
+			.remove(&identity)
 			.ok_or_else(|| Error::NotFound("identity".into()))?;
+		Self::apply_enabled(tx, identity, enabled, revision).await
+	}
+
+	/// Changes the grant of an identity the caller holds for update.
+	async fn apply_enabled(
+		tx: &mut AtomicTransaction,
+		identity: DashboardIdentity,
+		enabled: bool,
+		revision: i64,
+	) -> Result<DeploymentAdministratorGrant> {
 		if enabled && identity.disabled_at.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::Conflict(
+				"the identity of this grant is disabled".into(),
+			));
 		}
 		let existing = Self::objects()
 			.filter(Self::field_identity_id().eq(identity.id))

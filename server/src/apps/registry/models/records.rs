@@ -227,16 +227,18 @@ pub(crate) async fn texts<E: OrmExecutor>(
 	db.fetch_all(&sql, convert_values(values))
 		.await?
 		.into_iter()
-		.map(|row| {
-			let row = QueryRow::from_backend_row(row).data;
-			let index = row["document_index"]
-				.as_u64()
-				.and_then(|index| usize::try_from(index).ok())
-				.ok_or_else(|| Error::Invalid("invalid private text index".into()))?;
-			let text = row["text"]
-				.as_str()
-				.ok_or_else(|| Error::Invalid("invalid private text".into()))?;
-			Ok((index, text.to_owned()))
-		})
+		.map(|row| text_row(&QueryRow::from_backend_row(row).data))
 		.collect()
+}
+
+/// One stored text with its document index.
+pub(super) fn text_row(row: &Value) -> Result<(usize, String)> {
+	let index = row["document_index"]
+		.as_u64()
+		.and_then(|index| usize::try_from(index).ok())
+		.ok_or_else(|| Error::Invalid("invalid private text index".into()))?;
+	let text = row["text"]
+		.as_str()
+		.ok_or_else(|| Error::Invalid("invalid private text".into()))?;
+	Ok((index, text.to_owned()))
 }

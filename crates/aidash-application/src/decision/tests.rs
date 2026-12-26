@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 use super::*;
+use aidash_domain::ForbiddenReason;
 use async_trait::async_trait;
 use std::sync::{
 	Mutex,
@@ -205,7 +206,7 @@ impl DecisionAuthority for Fixture {
 			});
 		}
 		if self.denied.load(Ordering::SeqCst) || self.deny_after_initial && check > 0 {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		if let Some(approval) = &self.invalid_final_approval
 			&& self.calls.load(Ordering::SeqCst) > 0
@@ -243,7 +244,12 @@ impl DecisionJournal for Fixture {
 			}
 		})
 	}
-	async fn recover(&self, decision: Uuid, _: &Boundary) -> Result<Vec<RecoveredAttempt>> {
+	async fn recover(
+		&self,
+		_: &mut crate::OutsideTx,
+		decision: Uuid,
+		_: &Boundary,
+	) -> Result<Vec<RecoveredAttempt>> {
 		if self.omit_recovery {
 			return Ok(vec![]);
 		}
@@ -267,7 +273,11 @@ impl DecisionJournal for Fixture {
 			})
 			.collect())
 	}
-	async fn reserve(&self, record: &DispatchRecord) -> Result<Reservation> {
+	async fn reserve(
+		&self,
+		_: &mut crate::OutsideTx,
+		record: &DispatchRecord,
+	) -> Result<Reservation> {
 		assert!(self.preparations.load(Ordering::SeqCst) > 0);
 		if let Some(kind) = self.setup_error {
 			if kind == 1 {
@@ -296,7 +306,7 @@ impl DecisionJournal for Fixture {
 			}));
 		}
 		if saved.permits.len() >= self.budget {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		assert!(
 			!saved
@@ -325,6 +335,7 @@ impl DecisionJournal for Fixture {
 	}
 	async fn finish_attempt(
 		&self,
+		_: &mut crate::OutsideTx,
 		permit: &DispatchPermit,
 		answers: Option<&BTreeMap<String, Probability>>,
 		status: AttemptStatus,
@@ -352,7 +363,7 @@ impl DecisionJournal for Fixture {
 		Ok(())
 	}
 
-	async fn commit_approval(&self, _: &ApprovalEvidence) -> Result<()> {
+	async fn commit_approval(&self, _: &mut crate::OutsideTx, _: &ApprovalEvidence) -> Result<()> {
 		unreachable!("source selection commits no approval evidence")
 	}
 }
@@ -389,6 +400,7 @@ impl DecisionProvider for Fixture {
 	}
 	async fn prepare(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		route: usize,
 		request: &PreparedRequest,
 		_: Uuid,
@@ -413,6 +425,7 @@ struct FixtureDispatch<'a> {
 impl PreparedDispatch for FixtureDispatch<'_> {
 	async fn dispatch(
 		self: Box<Self>,
+		_outside: &mut crate::OutsideTx,
 	) -> std::result::Result<BTreeMap<String, Probability>, DispatchError> {
 		let fixture = self.fixture;
 		let request = &self.request;

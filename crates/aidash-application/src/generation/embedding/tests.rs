@@ -1,11 +1,9 @@
 use super::*;
 use crate::{
 	generation::test_support,
-	ports::{
-		catalog::CatalogScope,
-		generation::{embedding::GenerationEmbeddingSession, publication::GenerationLive},
-	},
+	ports::{catalog::CatalogScope, generation::publication::GenerationLive},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	generation::{
 		policy::{Embedding, Spec},
@@ -161,14 +159,21 @@ async fn overlapping_origins_validate_every_lease_and_charge_one_ancestor_union(
 	}
 	let mut a = Authority(world.clone());
 	let mut b = Authority(secondary.clone());
-	let result = reserve_many(
-		&mut [&mut a, &mut b],
-		Arc::new(Repository(world.clone())),
-		Uuid::from_u128(3),
-		&config(),
-		"日本",
-		Origin::Index(Uuid::from_u128(77)),
-	)
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			reserve_many(
+				outside,
+				&mut [&mut a, &mut b],
+				Arc::new(Repository(world.clone())),
+				Uuid::from_u128(3),
+				&config(),
+				"日本",
+				Origin::Index(Uuid::from_u128(77)),
+			)
+			.await
+		},
+	))
 	.await;
 	if failure != "success" {
 		assert!(result.is_err());
@@ -196,7 +201,12 @@ async fn overlapping_origins_validate_every_lease_and_charge_one_ancestor_union(
 				.collect::<Vec<_>>(),
 			vec![1; 3]
 		);
-		receipt.settle(Some(2)).await.unwrap();
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| receipt.settle(outside, Some(2)).await,
+		))
+		.await
+		.unwrap();
 		let state = world.0.lock().unwrap();
 		assert_eq!(
 			state.ledger.balances.values().copied().collect::<Vec<_>>(),
@@ -298,7 +308,7 @@ impl CatalogScope for Authority {
 		assert_eq!((&*resource.tenant, &*resource.id), ("tenant", "embedding"));
 		point(&self.0, format!("catalog.require:{action}")).await?;
 		if self.0.0.lock().unwrap().denied.as_deref() == Some(action) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(())
 	}
@@ -332,56 +342,88 @@ impl GenerationEmbeddingRepository for Repository {
 	fn node_id(&self) -> &str {
 		"aidash://origin"
 	}
-	async fn begin(&self) -> Result<Box<dyn GenerationEmbeddingSession>> {
+	async fn reserve_all(
+		&self,
+		outside: &mut crate::OutsideTx,
+		requests: &[Uuid],
+		attempt: &Attempt,
+	) -> Result<()> {
+		outside.assert_current_task("GenerationEmbeddingRepository::reserve_all");
 		point(&self.0, "begin".into()).await?;
-		let mut state = self.0.0.lock().unwrap();
-		state.active += 1;
-		Ok(Box::new(Session {
-			world: self.0.clone(),
-			ledger: state.ledger.clone(),
-			committed: false,
-		}))
-	}
-}
-#[async_trait]
-impl GenerationEmbeddingSession for Session {
-	async fn charge(&mut self, request: Uuid) -> Result<()> {
-		point(&self.world, format!("charge:{}", request.as_u128())).await?;
-		*self.ledger.balances.get_mut(&request).unwrap() += 1;
-		Ok(())
-	}
-	async fn reserve(&mut self, request: Uuid, attempt: &Attempt) -> Result<()> {
-		point(&self.world, format!("reserve:{}", request.as_u128())).await?;
-		self.ledger.attempts.insert(request, attempt.clone());
-		self.ledger.reports.insert(request, None);
-		Ok(())
-	}
-	async fn report(&mut self, request: Uuid, attempt: Uuid, reported: Option<i64>) -> Result<()> {
-		assert_eq!(attempt, self.ledger.attempts[&request].id);
-		point(&self.world, format!("report:{}", request.as_u128())).await?;
-		*self.ledger.reports.get_mut(&request).unwrap() = reported;
-		Ok(())
-	}
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		point(&self.world, "commit".into()).await?;
+		let mut session = {
+			let mut state = self.0.0.lock().unwrap();
+			state.active += 1;
+			Session {
+				world: self.0.clone(),
+				ledger: state.ledger.clone(),
+				committed: false,
+			}
+		};
+		for request in requests {
+			point(&self.0, format!("charge:{}", request.as_u128())).await?;
+			*session.ledger.balances.get_mut(request).unwrap() += 1;
+			point(&self.0, format!("reserve:{}", request.as_u128())).await?;
+			session.ledger.attempts.insert(*request, attempt.clone());
+			session.ledger.reports.insert(*request, None);
+		}
+		point(&self.0, "commit".into()).await?;
 		{
-			let mut state = self.world.0.lock().unwrap();
-			state.ledger = self.ledger.clone();
+			let mut state = self.0.0.lock().unwrap();
+			state.ledger = session.ledger.clone();
 			state.commits += 1;
 		}
-		self.committed = true;
+		session.committed = true;
+		Ok(())
+	}
+	async fn report_all(
+		&self,
+		outside: &mut crate::OutsideTx,
+		requests: &[Uuid],
+		attempt: Uuid,
+		reported: Option<i64>,
+	) -> Result<()> {
+		outside.assert_current_task("GenerationEmbeddingRepository::report_all");
+		point(&self.0, "begin".into()).await?;
+		let mut session = {
+			let mut state = self.0.0.lock().unwrap();
+			state.active += 1;
+			Session {
+				world: self.0.clone(),
+				ledger: state.ledger.clone(),
+				committed: false,
+			}
+		};
+		for request in requests {
+			assert_eq!(attempt, session.ledger.attempts[request].id);
+			point(&self.0, format!("report:{}", request.as_u128())).await?;
+			*session.ledger.reports.get_mut(request).unwrap() = reported;
+		}
+		point(&self.0, "commit".into()).await?;
+		{
+			let mut state = self.0.0.lock().unwrap();
+			state.ledger = session.ledger.clone();
+			state.commits += 1;
+		}
+		session.committed = true;
 		Ok(())
 	}
 }
 async fn reserve_from(world: &World, origin: Origin) -> Result<Option<Reservation>> {
-	reserve(
-		&mut Authority(world.clone()),
-		Arc::new(Repository(world.clone())),
-		Uuid::from_u128(3),
-		&config(),
-		"日本",
-		origin,
-	)
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			reserve(
+				outside,
+				&mut Authority(world.clone()),
+				Arc::new(Repository(world.clone())),
+				Uuid::from_u128(3),
+				&config(),
+				"日本",
+				origin,
+			)
+			.await
+		},
+	))
 	.await
 }
 async fn receipt(world: &World) -> Reservation {
@@ -589,7 +631,7 @@ async fn rejected_authority_or_provider_pins_never_charge_ancestors(
 			matches!(result,Err(Error::Invalid(message)) if message=="generated semantic memory requires an approved embedding provider")
 		);
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
 	}
 	let optional = authorize_for_search(
 		&mut Authority(world.clone()),
@@ -607,7 +649,7 @@ async fn rejected_authority_or_provider_pins_never_charge_ancestors(
 	) {
 		assert!(matches!(optional, Err(Error::SemanticUnavailable)));
 	} else {
-		assert!(matches!(optional, Err(Error::Forbidden)));
+		assert!(matches!(optional, Err(Error::ForbiddenBecause(_))));
 	}
 	assert_empty(&world);
 	assert!(
@@ -632,7 +674,13 @@ async fn settlement_records_reported_usage(
 	#[case] reported: Option<u64>,
 	#[case] stored: Option<i64>,
 ) {
-	receipt(&world).await.settle(reported).await.unwrap();
+	let receipt = receipt(&world).await;
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| receipt.settle(outside, reported).await,
+	))
+	.await
+	.unwrap();
 	assert_settled(&world, 1, stored, 2);
 }
 
@@ -666,7 +714,11 @@ async fn settlement_faults_keep_the_original_charge_and_unreported_receipt(
 	let receipt = receipt(&world).await;
 	world.0.lock().unwrap().fail = Some(fault.into());
 	assert!(matches!(
-		receipt.settle(Some(10)).await,
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| { receipt.settle(outside, Some(10)).await }
+		))
+		.await,
 		Err(Error::Internal(_))
 	));
 	assert_settled(&world, 1, None, 1);
@@ -695,7 +747,10 @@ async fn cancelled_settlement_retains_the_durable_charge(world: World, #[case] p
 	let receipt = receipt(&world).await;
 	world.0.lock().unwrap().pause = Some(pause.into());
 	{
-		let mut future = Box::pin(receipt.settle(Some(10)));
+		let mut future = Box::pin(crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| receipt.settle(outside, Some(10)).await,
+		)));
 		assert!(futures_util::poll!(&mut future).is_pending());
 		assert_eq!(world.0.lock().unwrap().active, 1);
 	}

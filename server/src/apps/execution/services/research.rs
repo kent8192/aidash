@@ -9,6 +9,7 @@ use crate::{
 use aidash_application::ports::research::PageProvider;
 use aidash_domain::tool::{
 	ToolContract,
+	outside::OutsideRefusal,
 	providers::{ToolDescriptor, research_contract, research_operation},
 };
 use aidash_integrations::research::page::PageReader;
@@ -51,10 +52,15 @@ impl Providers {
 				.pages
 				.clone()
 				.map(|pages| pages as Arc<dyn PageProvider>)
-				.ok_or_else(|| unavailable(provider)),
-			_ => Err(unavailable(provider)),
+				.ok_or_else(uncomposed),
+			_ => Err(uncomposed()),
 		}
 	}
+}
+
+/// A call that reached a Node without the provider it names; nothing was sent.
+fn uncomposed() -> Error {
+	OutsideRefusal::NativeProviderUnavailable.error().into()
 }
 
 fn unavailable(provider: &str) -> Error {
@@ -110,6 +116,13 @@ impl ResearchTool {
 
 #[async_trait]
 impl Tool for ResearchTool {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		_replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		aidash_domain::research::result(receipt)
+	}
 	fn specification(&self) -> ToolSpec {
 		aidash_application::research::specification()
 	}
@@ -119,9 +132,15 @@ impl Tool for ResearchTool {
 	fn replay_safe(&self) -> bool {
 		self.contract().replay_safe()
 	}
-	async fn invoke(&self, _context: &ToolContext, input: Value, _key: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		_context: &ToolContext,
+		input: Value,
+		_key: &str,
+	) -> Result<Value> {
 		let pages = providers().pages(&self.provider)?;
-		aidash_application::research::read(pages.as_ref(), &input)
+		aidash_application::research::read(outside, pages.as_ref(), &input)
 			.await
 			.map_err(Into::into)
 	}

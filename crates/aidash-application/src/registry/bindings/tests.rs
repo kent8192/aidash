@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::bindings::StoredAgentPlugin;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::tool::{ToolContract, providers::*};
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -58,7 +59,6 @@ impl Catalog {
 				"workspace_read"
 					| "workspace_observe"
 					| "workspace_message"
-					| "memory_mutate"
 					| "subnode_task"
 					| "skill_read" | "agent_discover"
 					| "task_create" | "task_delegate"
@@ -124,7 +124,7 @@ impl BindingCatalog for Catalog {
 	}
 	async fn installation(&mut self, _: &aidash_domain::registry::Projection) -> Result<()> {
 		if self.reject_installations {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}
@@ -296,10 +296,7 @@ async fn develop_normalization_keeps_legacy_tool_versions() {
 	let mut agent = agent_entry(&config);
 	agent.normalize_agent(NODE).unwrap();
 	for binding in &mut agent.binding_normalization.as_mut().unwrap().bindings {
-		if matches!(
-			binding.binding.target.id.as_str(),
-			"aidash.memory_mutate" | "aidash.subnode_task"
-		) {
+		if binding.binding.target.id.as_str() == "aidash.subnode_task" {
 			binding.binding.target.version = "1.0.0".into();
 		}
 	}
@@ -323,14 +320,13 @@ async fn develop_normalization_keeps_legacy_tool_versions() {
 			.binding_normalization,
 		original
 	);
-	for id in ["aidash.memory_mutate", "aidash.subnode_task"] {
-		assert!(
-			resolved
-				.bindings
-				.iter()
-				.any(|binding| binding.identity.id == id && binding.identity.version == "1.0.0")
-		);
-	}
+	assert!(
+		resolved
+			.bindings
+			.iter()
+			.any(|binding| binding.identity.id == "aidash.subnode_task"
+				&& binding.identity.version == "1.0.0")
+	);
 }
 
 #[tokio::test]
@@ -375,7 +371,6 @@ async fn previously_normalized_agent_resolves_without_rewriting_its_builtin_bind
 				| "aidash.task_delegate"
 				| "aidash.workspace_observe"
 				| "aidash.workspace_message"
-				| "aidash.memory_mutate"
 				| "aidash.subnode_task"
 				| "aidash.file_read"
 				| "aidash.file_search"
@@ -650,12 +645,13 @@ async fn alias_collisions_are_checked_after_expansion() {
 fn memory_builtins_use_the_default_provider_without_an_explicit_provider() {
 	use crate::test_support::{agent, binding, entry, resolve, try_resolve};
 	let node = "aidash://node-a";
+	let built_in_memory = ["memory_list", "memory_grep", "memory_read", "memory_amend"];
 	let memory_tools = |saved: &BindingSnapshot| -> Vec<Option<String>> {
 		saved
 			.bindings
 			.iter()
 			.filter(|b| {
-				MEMORY_TOOLS
+				built_in_memory
 					.iter()
 					.any(|tool| b.identity.id == format!("aidash.{tool}"))
 			})
@@ -670,13 +666,20 @@ fn memory_builtins_use_the_default_provider_without_an_explicit_provider() {
 			.collect()
 	};
 	let entries = crate::test_support::builtin_entries(node);
-	let saved = resolve(node, &agent("agent"), false, entries.clone());
+	let deferred = serde_json::to_value(aidash_domain::exposure::ExposurePolicy::Deferred(
+		Default::default(),
+	))
+	.unwrap();
+	let mut default_agent = agent("agent");
+	default_agent.config["exposure"] = deferred.clone();
+	let saved = resolve(node, &default_agent, false, entries.clone());
 	let reasons = memory_tools(&saved);
-	assert_eq!(reasons, vec![None; 3]);
-	saved.operation("memory_recall").unwrap();
+	assert_eq!(reasons, vec![None; 4]);
+	saved.operation("memory_read").unwrap();
 
 	let mut root = agent("agent");
-	root.config["bindings"] = json!([binding("tool", node, "aidash.memory_recall")]);
+	root.config["exposure"] = deferred;
+	root.config["bindings"] = json!([binding("tool", node, "aidash.memory_read")]);
 	let saved = resolve(node, &root, false, entries.clone());
 	assert_eq!(
 		aidash_domain::registry::AgentConfig::from_snapshot(&saved)
@@ -686,7 +689,7 @@ fn memory_builtins_use_the_default_provider_without_an_explicit_provider() {
 			.id,
 		"aidash.memory"
 	);
-	assert!(saved.operation("memory_recall").is_ok());
+	assert!(saved.operation("memory_read").is_ok());
 	for adapter in ["semantic_memory", "conversation_memory"] {
 		let mut entries = entries.clone();
 		entries.push(entry(
@@ -764,7 +767,6 @@ async fn recovered_remote_snapshots_preserve_exclusions_and_provider_evidence_at
 	let tools = resolver.tools(&run).await.unwrap();
 	// A Never tool stays out; a listable one stays a candidate (ADR 0139).
 	assert!(!tools.contains_key("duty_list"));
-	assert!(tools.contains_key("memory_mutate"));
 	// A remote Run hands work on through its Home, so these stay candidates (#1013).
 	assert!(tools.contains_key("agent_discover"));
 	assert!(tools.contains_key("task_delegate"));
@@ -1024,7 +1026,7 @@ async fn root_installation_and_unselected_recursive_bundle_members_are_checked()
 	catalog.reject_installations = true;
 	assert!(matches!(
 		resolve(&mut catalog, &providers(), reference("agent"), &root, false).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	catalog.reject_installations = false;
 	let first = catalog.bundle("cycle-first", vec![reference("cycle-second")]);
@@ -1485,6 +1487,7 @@ use std::sync::{
 	atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 struct Live {
+	disable_lookup: AtomicBool,
 	available: AtomicBool,
 	authorized: AtomicBool,
 	invocations: Arc<AtomicUsize>,
@@ -1492,6 +1495,7 @@ struct Live {
 impl Live {
 	fn new() -> Self {
 		Self {
+			disable_lookup: AtomicBool::new(false),
 			available: AtomicBool::new(true),
 			authorized: AtomicBool::new(true),
 			invocations: Arc::new(AtomicUsize::new(0)),
@@ -1525,11 +1529,18 @@ impl ProviderSet for Live {
 }
 #[async_trait]
 impl BindingAuthority for Live {
-	async fn check(&self, _: &Run, _: &ResolvedBinding) -> Result<()> {
+	async fn check(&self, _: &Run, binding: &ResolvedBinding) -> Result<()> {
+		if self.disable_lookup.load(Ordering::SeqCst)
+			&& aidash_domain::tool::preinstalled::disabled(
+				&binding.identity.id,
+				&["aidash.memory_lookup".into()],
+			) {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
+		}
 		if self.authorized.load(Ordering::SeqCst) {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		}
 	}
 }
@@ -1539,6 +1550,13 @@ struct Echo {
 }
 #[async_trait]
 impl ExecutionTool for Echo {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		_replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		aidash_domain::agent_result::AgentResult::Done { data: receipt }
+	}
 	fn specification(&self) -> ToolSpec {
 		ToolSpec {
 			name: "unstable-provider-name".into(),
@@ -1552,7 +1570,13 @@ impl ExecutionTool for Echo {
 	fn replay_safe(&self) -> bool {
 		self.contract.replay_safe()
 	}
-	async fn invoke(&self, _: &Run, input: Value, _: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Run,
+		input: Value,
+		_: &str,
+	) -> Result<Value> {
 		self.invocations.fetch_add(1, Ordering::SeqCst);
 		Ok(input)
 	}
@@ -1654,24 +1678,61 @@ async fn pinned_skill_digest_refusal_precedes_dispatch(
 		format!("sha256:{}?", "a".repeat(63)),
 	] {
 		input[field] = json!(malformed);
-		let result = tools[operation].invoke(&run, input.clone(), "bad").await;
-		let Err(Error::Invalid(code)) = result else {
-			panic!("expected a correctable digest refusal, got {result:?}");
-		};
-		let guidance = crate::capabilities::input_correction::guidance(&code).unwrap();
-		assert!(guidance.contains("skill_list") && guidance.contains(field));
-		assert!(!guidance.contains(&malformed));
+		let result = invoke_tool(tools[operation].as_ref(), &run, input.clone(), "bad").await;
+		// The typed refusal carries none of the malformed text.
+		assert!(
+			matches!(result, Err(Error::ToolRefused(ref refusal)) if matches!(
+				**refusal,
+				aidash_domain::tool::ReceiptRefusal::Knowledge(
+					aidash_domain::tool::knowledge_refusal::KnowledgeRefusal::SkillDigestInvalid
+				)
+			)),
+			"{result:?}"
+		);
 	}
 	assert_eq!(live.invocations.load(Ordering::SeqCst), 0);
 	input[field] = json!(aidash_domain::registry::rules::digest(
 		&json!({"skill": "PDF"})
 	));
-	let answer = tools[operation]
-		.invoke(&run, input.clone(), "corrected")
+	let answer = invoke_tool(tools[operation].as_ref(), &run, input.clone(), "corrected")
 		.await
 		.unwrap();
 	assert_eq!(answer, input);
 	assert_eq!(live.invocations.load(Ordering::SeqCst), 1);
+}
+
+async fn admit_tool(tool: &dyn ExecutionTool, run: &Run, input: Value) -> Result<Value> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| tool.admit(outside, run, input).await,
+	))
+	.await
+}
+
+async fn dispatch_tool(
+	tool: &dyn ExecutionTool,
+	run: &Run,
+	admitted: Value,
+	key: &str,
+) -> Result<Value> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| tool.dispatch(outside, run, admitted, key).await,
+	))
+	.await
+}
+
+async fn invoke_tool(
+	tool: &dyn ExecutionTool,
+	run: &Run,
+	input: Value,
+	key: &str,
+) -> Result<Value> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| tool.invoke(outside, run, input, key).await,
+	))
+	.await
 }
 
 #[rstest::rstest]
@@ -1722,7 +1783,7 @@ async fn pinned_workspace_tool_validates_its_declared_arguments(
 	let implementations = crate::tools::builtins();
 	crate::tools::validate_arguments(&implementations[operation].schema, &input).unwrap();
 
-	let result = tools[operation].invoke(&run, input.clone(), "call").await;
+	let result = invoke_tool(tools[operation].as_ref(), &run, input.clone(), "call").await;
 
 	if let Some(argument) = rejected {
 		let Err(Error::Invalid(message)) = result else {
@@ -1755,22 +1816,36 @@ async fn saved_dispatch_enforces_narrowing_and_rechecks_revocation_and_provider_
 	assert_eq!(read.specification().name, "workspace_read");
 	assert_eq!(read.specification().parameters, json!({"type":"object"}));
 	let input = json!({"kind":"task","id":run.task_id});
-	let output = read.invoke(&run, input.clone(), "one").await.unwrap();
+	let output = invoke_tool(read.as_ref(), &run, input.clone(), "one")
+		.await
+		.unwrap();
 	assert_eq!(output["max_chars"], 128);
 	assert!(
-		read.invoke(&run, json!({"max_chars":129}), "two")
+		invoke_tool(read.as_ref(), &run, json!({"max_chars":129}), "two")
 			.await
 			.is_err()
 	);
 	live.authorized.store(false, Ordering::SeqCst);
-	assert!(read.invoke(&run, input.clone(), "three").await.is_err());
+	assert!(
+		invoke_tool(read.as_ref(), &run, input.clone(), "three")
+			.await
+			.is_err()
+	);
 	live.authorized.store(true, Ordering::SeqCst);
 	live.available.store(false, Ordering::SeqCst);
-	assert!(read.invoke(&run, input.clone(), "four").await.is_err());
+	assert!(
+		invoke_tool(read.as_ref(), &run, input.clone(), "four")
+			.await
+			.is_err()
+	);
 	live.available.store(true, Ordering::SeqCst);
 	let mut other = run.clone();
 	other.id = uuid::Uuid::new_v4();
-	assert!(read.invoke(&other, input, "five").await.is_err());
+	assert!(
+		invoke_tool(read.as_ref(), &other, input, "five")
+			.await
+			.is_err()
+	);
 	assert_eq!(live.invocations.load(Ordering::SeqCst), 1);
 }
 #[tokio::test]
@@ -1851,7 +1926,7 @@ async fn another_nodes_valid_snapshot_cannot_be_admitted_or_dispatch_for_the_sam
 async fn recovered_snapshots_must_match_the_agent_binding_closure_before_run_admission() {
 	let mut catalog = Catalog::new();
 	let mut config = agent_config();
-	config.remove_default.push("memory_mutate".into());
+	config.remove_default.push("memory_amend".into());
 	let mut get = Binding::tool(catalog.core("outbound_get"));
 	get.alias = Some("lookup".into());
 	get.narrow.allowed_hosts = Some(BTreeSet::from(["example.com".into()]));
@@ -2134,7 +2209,7 @@ async fn aggregate_reference_mounts_require_files_and_unique_identities() {
 #[test]
 fn builtin_memory_respects_removed_read_operations() {
 	let mut root = crate::test_support::agent("memory-read-disabled");
-	root.config["remove_default"] = json!(["memory_recall", "memory_reflect"]);
+	root.config["remove_default"] = json!(["memory_list", "memory_grep", "memory_read"]);
 	let admitted = crate::test_support::resolve(
 		NODE,
 		&root,
@@ -2147,8 +2222,9 @@ fn builtin_memory_respects_removed_read_operations() {
 		aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
 	);
 	assert!(!aidash_domain::tool::contract::AgentFlag::MemoryRead.permitted(&settings));
-	assert!(admitted.operation("memory_recall").is_err());
-	assert!(admitted.operation("memory_reflect").is_err());
+	assert!(admitted.operation("memory_list").is_err());
+	assert!(admitted.operation("memory_grep").is_err());
+	assert!(admitted.operation("memory_read").is_err());
 }
 
 #[tokio::test]
@@ -2238,6 +2314,13 @@ struct SharedReader {
 }
 #[async_trait]
 impl ExecutionTool for SharedReader {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		_replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		aidash_domain::agent_result::AgentResult::Done { data: receipt }
+	}
 	fn specification(&self) -> ToolSpec {
 		ToolSpec {
 			name: self.operation.clone(),
@@ -2258,7 +2341,13 @@ impl ExecutionTool for SharedReader {
 			output: OutputKind::Text,
 		})
 	}
-	async fn invoke(&self, _: &Run, input: Value, _: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Run,
+		input: Value,
+		_: &str,
+	) -> Result<Value> {
 		Ok(input)
 	}
 }
@@ -2322,7 +2411,7 @@ async fn file_read_tool(run: &Run) -> (ToolContract, Option<ConcurrentCall>) {
 	let tools = resolver.tools(run).await.unwrap();
 	let read = &tools["file_read"];
 	let input = json!({"file_id":uuid::Uuid::new_v4()});
-	read.invoke(run, input.clone(), "pinned-read")
+	invoke_tool(read.as_ref(), run, input.clone(), "pinned-read")
 		.await
 		.unwrap();
 	(read.contract(), read.concurrent_call(&input))
@@ -2375,10 +2464,14 @@ async fn pinned_drive_reader_distinguishes_read_and_search_scope(#[case] drive: 
 		let input = json!({"drive":{"node":"books","path":"volume.pdf"},"scope":null});
 		crate::tools::check_call_arguments("file_read", &read.parameters, &input).unwrap();
 		assert_eq!(
-			tools["file_read"]
-				.invoke(&run, input.clone(), "read-drive")
-				.await
-				.unwrap(),
+			invoke_tool(
+				tools["file_read"].as_ref(),
+				&run,
+				input.clone(),
+				"read-drive"
+			)
+			.await
+			.unwrap(),
 			input
 		);
 	}
@@ -2598,29 +2691,19 @@ async fn remote_home_receipt_obligation_rejects_on_demand_despite_false_declarat
 }
 
 #[rstest::rstest]
-#[case::implicit_defaults(None, None, true)]
-#[case::one_explicit_correction_first(
-	Some(aidash_domain::context::source::QueryPolicy::AcceptedInputsFirstV1),
-	None,
-	false
-)]
-#[case::second_source_correction_first(
-	None,
-	Some(aidash_domain::context::source::QueryPolicy::AcceptedInputsFirstV1),
-	false
-)]
-#[case::matching_explicit_corrections(
-	Some(aidash_domain::context::source::QueryPolicy::AcceptedInputsFirstV1),
-	Some(aidash_domain::context::source::QueryPolicy::AcceptedInputsFirstV1),
-	true
-)]
+#[case::undeclared(None, None, true)]
+#[case::one_explicit(Some(json!("accepted-inputs-first@1")), None, true)]
+#[case::both_explicit(Some(json!("accepted-inputs-first@1")), Some(json!("accepted-inputs-first@1")), true)]
+#[case::retired(Some(json!("task-inputs@1")), None, false)]
+#[case::stored_omission(Some(Value::Null), None, false)]
+#[case::stored_omission_beside_the_current_policy(Some(json!("accepted-inputs-first@1")), Some(Value::Null), false)]
 #[tokio::test]
-async fn semantic_query_policy_agrees_including_implicit_defaults(
-	#[case] first_query: Option<aidash_domain::context::source::QueryPolicy>,
-	#[case] second_query: Option<aidash_domain::context::source::QueryPolicy>,
+async fn a_run_binds_semantic_sources_only_under_the_current_query_policy(
+	// `None` declares no Context Source; `null` declares one without a policy.
+	#[case] first_query: Option<Value>,
+	#[case] second_query: Option<Value>,
 	#[case] accepted: bool,
 ) {
-	use aidash_domain::registry::bindings::sources::{NativeContext, NativeSource, OnUnavailable};
 	let mut catalog = Catalog::new();
 	let mut config = agent_config();
 	config
@@ -2630,32 +2713,22 @@ async fn semantic_query_policy_agrees_including_implicit_defaults(
 		("first-query-source", first_query),
 		("second-query-source", second_query),
 	] {
-		let mut native = NativeContext {
-			schema_version: 1,
-			source: NativeSource::WorkspaceRetrieval {
-				on_unavailable: OnUnavailable::Pause,
-			},
-			context_source: None,
-		};
+		let mut source = json!({"schema_version":1,"source":{"adapter":"workspace_retrieval","on_unavailable":"pause"}});
 		if let Some(query) = query {
-			let mut declaration = native.declaration(&reference(id));
-			declaration.query = query;
-			native.context_source = Some(declaration);
+			source["context_source"] = json!({"provider":"aidash.native-context/1","operation":"workspace_retrieval","tools":{"read":[],"write":[],"detail":null}});
+			if !query.is_null() {
+				source["context_source"]["query"] = query;
+			}
 		}
-		catalog.insert(entry(id, "source", serde_json::to_value(native).unwrap()));
+		catalog.insert(entry(id, "source", source));
 		config
 			.bindings
 			.push(serde_json::from_value(json!({"kind":"source","target":reference(id)})).unwrap());
 	}
 	let result = snapshot(&mut catalog, &config, false).await;
 	assert_eq!(result.is_ok(), accepted, "{result:?}");
-	if let Ok(snapshot) = result {
-		assert_eq!(
-			aidash_domain::registry::bindings::sources::semantic_query_policy(&snapshot).unwrap(),
-			first_query.unwrap_or_default()
-		);
-	} else if let Err(error) = result {
-		assert!(error.to_string().contains("query policy"), "{error}");
+	if let Err(error) = result {
+		assert!(error.to_string().contains("task-inputs@1"), "{error}");
 	}
 }
 
@@ -2715,11 +2788,10 @@ async fn provider_tools_bind_pinned_caps_and_only_loaded_tools_reach_requests() 
 	let budget = aidash_domain::context::RequestBudget {
 		instructions: "Test",
 		tools: &specs,
-		reply_room: 100,
+
 		window: 100000,
 		projection: &projection,
 		input_format: Default::default(),
-		estimate: Default::default(),
 	};
 	let request = budget.request(&context, &json!({}));
 	assert!(request.tools.is_empty());
@@ -2893,6 +2965,9 @@ async fn conductor_snapshot_has_only_its_operations_and_no_memory_provider() {
 	let [guide, agent] = conductor::definitions(NODE).unwrap();
 	let mut catalog = Catalog::new();
 	catalog.insert(guide);
+	for op in ["memory_list", "memory_read", "memory_grep", "memory_amend"] {
+		catalog.core(op);
+	}
 	let page = aidash_domain::registry::bindings::builtin_agents::page_target(NODE);
 	let mut reader = entry(
 		&page.id,
@@ -2908,6 +2983,10 @@ async fn conductor_snapshot_has_only_its_operations_and_no_memory_provider() {
 	for &operation in aidash_domain::tool::conductor::TOOLS {
 		catalog.core(operation);
 	}
+	let asking = catalog.core("human_request");
+	let mut lost_call = catalog.entries[&asking].clone();
+	lost_call.version = aidash_domain::tool::conductor::LOST_CALL_HUMAN_REQUEST.into();
+	catalog.insert(lost_call);
 	let root = QualifiedRef {
 		registry_deployment: NODE.into(),
 		id: agent.id.clone(),
@@ -2928,6 +3007,26 @@ async fn conductor_snapshot_has_only_its_operations_and_no_memory_provider() {
 			.bindings
 			.iter()
 			.any(|binding| binding.identity == page && binding.excluded_reason.is_none())
+	);
+	for op in ["memory_list", "memory_read", "memory_grep"] {
+		let lookup = snapshot
+			.bindings
+			.iter()
+			.find(|binding| binding.alias.as_deref() == Some(op))
+			.unwrap();
+		assert!(
+			lookup
+				.narrow
+				.apply(&mut json!({"scope":"personal"}))
+				.is_err()
+		);
+		assert!(lookup.narrow.apply(&mut json!({"scope":"node"})).is_ok());
+	}
+	assert!(
+		!snapshot
+			.bindings
+			.iter()
+			.any(|binding| binding.identity.id == "aidash.memory_amend")
 	);
 	for binding in snapshot.bindings {
 		assert_ne!(binding.definition.kind, "memory");
@@ -2993,4 +3092,91 @@ async fn admitted_runs_keep_cached_history_across_summary_refresh_and_restart() 
 		old["messages"][1]["content"][1],
 		before["messages"][3]["content"][0]
 	);
+}
+
+#[tokio::test]
+async fn preinstalled_memory_switch_rechecks_an_already_admitted_call() {
+	let mut config = agent_config();
+	config.exposure = Some(aidash_domain::exposure::ExposurePolicy::Deferred(
+		Default::default(),
+	));
+	let mut catalog = Catalog::new();
+	for op in ["memory_list", "memory_grep", "memory_read", "memory_amend"] {
+		catalog.core(op);
+	}
+	let run = snapshot_run(snapshot(&mut catalog, &config, false).await.unwrap());
+	let live = Arc::new(Live::new());
+	let resolver = execution::PinnedResolver {
+		providers: live.clone(),
+		authority: live.clone(),
+		sessions: None,
+	};
+	let tools = resolver.tools(&run).await.unwrap();
+	let read = &tools["memory_read"];
+	let input = admit_tool(&**read, &run, json!({"query":"project"}))
+		.await
+		.unwrap();
+	live.authorized.store(false, Ordering::SeqCst);
+	assert!(matches!(
+		dispatch_tool(&**read, &run, input, "loaded").await,
+		Err(Error::ForbiddenBecause(_))
+	));
+	assert_eq!(live.invocations.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn preinstalled_lookup_disappears_from_discovery_and_loaded_aliases_stop_dispatching() {
+	use aidash_domain::exposure::{self, BindingExposure, ExposurePolicy};
+	let mut config = agent_config();
+	config.exposure = Some(ExposurePolicy::Deferred(Default::default()));
+	let mut catalog = Catalog::new();
+	let mut aliased = Binding::tool(catalog.core("memory_read"));
+	aliased.alias = Some("notes_read".into());
+	aliased.exposure = Some(BindingExposure::Eager);
+	config.bindings.push(aliased);
+	for op in ["memory_list", "memory_grep", "memory_amend"] {
+		catalog.core(op);
+	}
+	let run = snapshot_run(snapshot(&mut catalog, &config, false).await.unwrap());
+	let live = Arc::new(Live::new());
+	let resolver = execution::PinnedResolver {
+		providers: live.clone(),
+		authority: live.clone(),
+		sessions: None,
+	};
+	let tools = resolver.tools(&run).await.unwrap();
+	let discover = |tools: &crate::ports::execution::Tools| {
+		let specs = tools
+			.iter()
+			.map(|(name, tool)| (name.clone(), tool.specification()))
+			.collect();
+		exposure::catalog(
+			run.context.binding_snapshot.as_ref().unwrap(),
+			&specs,
+			&[],
+			None,
+		)
+		.unwrap()
+	};
+	assert!(
+		discover(&tools)
+			.iter()
+			.any(|cap| cap.alias == "notes_read" && !cap.eager)
+	);
+	let read = &tools["notes_read"];
+	let input = admit_tool(&**read, &run, json!({"scope":"node","path":"topic"}))
+		.await
+		.unwrap();
+	live.disable_lookup.store(true, Ordering::SeqCst);
+	assert!(matches!(
+		dispatch_tool(&**read, &run, input, "lookup").await,
+		Err(Error::ForbiddenBecause(_))
+	));
+	assert_eq!(live.invocations.load(Ordering::SeqCst), 0);
+	let visible = discover(&resolver.tools(&run).await.unwrap());
+	assert!(visible.iter().any(|cap| cap.alias == "memory_amend"));
+	assert!(!visible.iter().any(|cap| matches!(
+		cap.alias.as_str(),
+		"notes_read" | "memory_list" | "memory_grep"
+	)));
 }

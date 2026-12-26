@@ -9,6 +9,7 @@ use crate::{
 		pod_operations::PodContext,
 	},
 };
+use aidash_domain::capabilities::faults::PodFault;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -40,10 +41,17 @@ fn view(process: &CommandResult) -> Value {
 	})
 }
 
-async fn owned(context: &PodContext, run_id: &str) -> Result<Vec<CommandResult>> {
+async fn owned(
+	outside: &mut crate::OutsideTx,
+	context: &PodContext,
+	run_id: &str,
+) -> Result<Vec<CommandResult>> {
 	let listed = in_pod!(
+		outside,
 		context,
-		context.runtime.backgrounds(context.scratch_space_id())
+		context
+			.runtime
+			.backgrounds(outside, context.scratch_space_id())
 	)?;
 	Ok(listed
 		.processes
@@ -53,46 +61,66 @@ async fn owned(context: &PodContext, run_id: &str) -> Result<Vec<CommandResult>>
 }
 
 /// This Run's Background processes in the Scratch Space's Pod.
-pub async fn list(context: &PodContext, run_id: &str) -> Result<Value> {
-	let processes = owned(context, run_id).await?;
+pub async fn list(
+	outside: &mut crate::OutsideTx,
+	context: &PodContext,
+	run_id: &str,
+) -> Result<Value> {
+	let processes = owned(outside, context, run_id).await?;
 	Ok(json!({"processes": processes.iter().map(view).collect::<Vec<_>>()}))
 }
 
-async fn require_owned(context: &PodContext, run_id: &str, operation_id: &str) -> Result<()> {
-	if owned(context, run_id)
+async fn require_owned(
+	outside: &mut crate::OutsideTx,
+	context: &PodContext,
+	run_id: &str,
+	operation_id: &str,
+) -> Result<()> {
+	if owned(outside, context, run_id)
 		.await?
 		.iter()
 		.any(|process| process.operation_id == operation_id)
 	{
 		Ok(())
 	} else {
-		Err(Error::NotFound(format!(
-			"Background process unavailable: {operation_id}"
-		)))
+		Err(PodFault::ProcessUnavailable {
+			id: operation_id.into(),
+		}
+		.into())
 	}
 }
 
 /// Read a bounded part of a Background process's output. Without `offset` it
 /// returns the last `limit` bytes.
-pub async fn log(context: &PodContext, run_id: &str, input: ProcessLog) -> Result<Value> {
+pub async fn log(
+	outside: &mut crate::OutsideTx,
+	context: &PodContext,
+	run_id: &str,
+	input: ProcessLog,
+) -> Result<Value> {
 	let stream = input.stream.unwrap_or_else(|| "stdout".into());
 	if !matches!(stream.as_str(), "stdout" | "stderr") {
-		return Err(Error::Invalid("stream must be stdout or stderr".into()));
+		return Err(PodFault::InvalidLogStream.into());
 	}
 	let limit = input.limit.unwrap_or(65_536);
 	if limit == 0 || limit > LOG_BYTES {
-		return Err(Error::Invalid(format!(
-			"limit must be between 1 and {LOG_BYTES}"
-		)));
+		return Err(PodFault::InvalidLogLimit {
+			maximum: LOG_BYTES as u64,
+		}
+		.into());
 	}
-	require_owned(context, run_id, &input.operation_id).await?;
+	require_owned(outside, context, run_id, &input.operation_id).await?;
 	let request = LogRequest {
 		operation_id: input.operation_id.clone(),
 		stream,
 		offset: input.offset,
 		limit,
 	};
-	let chunk = in_pod!(context, context.runtime.background_log(&request))?;
+	let chunk = in_pod!(
+		outside,
+		context,
+		context.runtime.background_log(outside, &request)
+	)?;
 	let bytes = STANDARD.decode(&chunk.data).map_err(|_| {
 		Error::upstream(
 			crate::upstream::Service::Runner,
@@ -110,11 +138,19 @@ pub async fn log(context: &PodContext, run_id: &str, input: ProcessLog) -> Resul
 }
 
 /// Stop one of this Run's Background processes.
-pub async fn stop(context: &PodContext, run_id: &str, input: ProcessStop) -> Result<Value> {
-	require_owned(context, run_id, &input.operation_id).await?;
+pub async fn stop(
+	outside: &mut crate::OutsideTx,
+	context: &PodContext,
+	run_id: &str,
+	input: ProcessStop,
+) -> Result<Value> {
+	require_owned(outside, context, run_id, &input.operation_id).await?;
 	let stopped = in_pod!(
+		outside,
 		context,
-		context.runtime.stop_background(&input.operation_id)
+		context
+			.runtime
+			.stop_background(outside, &input.operation_id)
 	)?;
 	Ok(view(&stopped))
 }

@@ -1,7 +1,8 @@
 //! Requester-only OAuth loopback relay for External Agent sign-in (ADR 0187).
 
 use aidash_application::ports::{
-	authorization::ExecutionGrantRepository as _, capabilities::runner::RunnerTransport as _,
+	authorization::ExecutionGrantRepository as _,
+	capabilities::{execution_pod::ExecutionPodErrorCode as Code, runner::RunnerTransport as _},
 };
 use aidash_domain::external_agent::{
 	ClaudeAuthMode, Harness, JOBS_PATH, SIGN_IN_REQUEST_KIND, SIGN_IN_SECONDS, TOOL,
@@ -30,15 +31,17 @@ use crate::{
 };
 
 async fn authorize_request(
+	outside: &mut aidash_application::OutsideTx,
 	runtime: &Federation,
 	actor: Actor,
 	request_id: Uuid,
 ) -> Result<ExternalAgentSignInFacts> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
-	let mut access = Access::begin(&runtime.store, &identity).await?;
-	let result = async {
+	Access::scoped(outside, &runtime.store, &identity, async |access| {
 		let row = HumanRequest::read_in(access.tx.as_mut(), request_id, false)
 			.await?
 			.filter(|row| row.kind == SIGN_IN_REQUEST_KIND)
@@ -54,7 +57,9 @@ async fn authorize_request(
 			.as_deref()
 			!= Some(identity.subject.as_str())
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		if row.response.is_some() {
 			return Err(Error::Conflict("EXTERNAL_AGENT_SIGN_IN_ANSWERED".into()));
@@ -65,7 +70,9 @@ async fn authorize_request(
 		let facts = human_interaction::external_agent_sign_in(&row.prompt)?;
 		require_sign_in_allowed(facts.harness, runtime.store.offering)?;
 		if facts.run_id != row.run_id.to_string() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let operation = CoreOperations::objects()
 			.filter(CoreOperations::field_id().eq(facts.external_agent_operation))
@@ -86,22 +93,22 @@ async fn authorize_request(
 			return Err(Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()));
 		}
 		Ok(facts)
-	}
-	.await;
-	access.finish(result).await
+	})
+	.await
 }
 
 async fn fetch_challenge(
+	outside: &mut aidash_application::OutsideTx,
 	runtime: &Federation,
 	facts: &ExternalAgentSignInFacts,
 ) -> Result<Challenge> {
 	let runner = crate::bootstrap::operation_runner(&runtime.store)?;
 	let path = format!("{JOBS_PATH}/{}/auth", facts.external_agent_job);
 	let raw = runner
-		.request("GET", &path, None)
+		.request(outside, "GET", &path, None)
 		.await
-		.map_err(|error| match error {
-			aidash_application::Error::Conflict(_) => {
+		.map_err(|error| match error.runner_code() {
+			Some(Code::OperationConflict) => {
 				Error::Conflict("EXTERNAL_AGENT_SIGN_IN_ALREADY_DELIVERED".into())
 			}
 			_ => Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()),
@@ -114,32 +121,33 @@ async fn fetch_challenge(
 }
 
 pub(crate) async fn challenge(
+	outside: &mut aidash_application::OutsideTx,
 	runtime: &Federation,
 	actor: Actor,
 	request_id: Uuid,
 ) -> Result<SignInChallenge> {
-	let facts = authorize_request(runtime, actor, request_id).await?;
-	fetch_challenge(runtime, &facts).await
+	let facts = authorize_request(outside, runtime, actor, request_id).await?;
+	fetch_challenge(outside, runtime, &facts).await
 }
 
 pub(crate) async fn deliver_callback(
+	outside: &mut aidash_application::OutsideTx,
 	runtime: &Federation,
 	actor: Actor,
 	request_id: Uuid,
 	input: CallbackInput,
 ) -> Result<CallbackAccepted> {
-	let facts = authorize_request(runtime, actor, request_id).await?;
-	let challenge = fetch_challenge(runtime, &facts).await?;
+	let facts = authorize_request(outside, runtime, actor, request_id).await?;
+	let challenge = fetch_challenge(outside, runtime, &facts).await?;
 	validate_callback_url(&challenge, &input.callback_url)?;
 	let runner = crate::bootstrap::operation_runner(&runtime.store)?;
 	let path = format!("{JOBS_PATH}/{}/auth/callback", facts.external_agent_job);
 	let body = json!({ "callback_url": input.callback_url });
 	runner
-		.request("POST", &path, Some(&body))
+		.request(outside, "POST", &path, Some(&body))
 		.await
-		.map_err(|error| match error {
-			aidash_application::Error::Invalid(message) => Error::Invalid(message),
-			aidash_application::Error::Conflict(_) => {
+		.map_err(|error| match error.runner_code() {
+			Some(Code::OperationConflict) => {
 				Error::Conflict("EXTERNAL_AGENT_SIGN_IN_ALREADY_DELIVERED".into())
 			}
 			_ => Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()),

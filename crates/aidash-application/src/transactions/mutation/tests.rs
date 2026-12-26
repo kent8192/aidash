@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	Message, RecoveryState, RunControl, RunPhase, RunState, Task, Thread,
 	context::{Context, ContextUsage},
@@ -20,8 +21,8 @@ fn task() -> Task {
 fn run() -> RawRun {
 	let context = Context {
 		usage: Some(ContextUsage {
-			input_tokens: 11,
-			output_tokens: 4,
+			input_tokens: Some(11),
+			output_tokens: Some(4),
 			context_window: 128000,
 			compactions: 2,
 			exposure: None,
@@ -183,6 +184,10 @@ impl MutationScope for Scope {
 		self.call("run")?;
 		assert_eq!(id, self.run.id);
 		Ok((self.run.clone(), self.leased))
+	}
+	async fn hold_targets(&mut self, _: &aidash_domain::transactions::share::Share) -> Result<()> {
+		assert!(self.end_locks.is_empty() && self.events.is_empty());
+		Ok(())
 	}
 	async fn lock_subnode_end(&mut self, run: Uuid) -> Result<()> {
 		self.end_locks.push((run, self.events.len()));
@@ -540,7 +545,7 @@ async fn a_share_whose_part_is_for_another_node_is_refused(mut scope: Scope) {
 	);
 	assert!(matches!(
 		apply(&mut scope, HOME, &sealed(&manifest, WORKER)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(scope.calls.is_empty());
 	assert!(scope.end_locks.is_empty());

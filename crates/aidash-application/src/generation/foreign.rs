@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::generation::foreign::{ForeignGenerationBinding, ForeignGenerationGuard},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	Task,
 	federation::execution::Description,
@@ -52,7 +53,7 @@ pub async fn inspect(
 		return Ok(None);
 	};
 	if !guards::inspection_matches(&job, &scope.authority(), source, task, scope.now()) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	Ok(job.foreign_intent)
 }
@@ -71,7 +72,7 @@ pub async fn bind(
 		.prepared(&description.source_node, description.task.id)
 		.await?;
 	if !guards::binding_matches(&job, value, &intent, description, admission, scope.now()) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	scope.bind(job.id, description.grant_id, admission).await?;
 	if activate
@@ -92,7 +93,10 @@ pub async fn check_home(
 		return Ok(());
 	};
 	let intent: Intent = serde_json::from_value(generation.clone())?;
-	let record = scope.intent(intent.id).await?.ok_or(Error::Forbidden)?;
+	let record = scope
+		.intent(intent.id)
+		.await?
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	if !guards::home_matches(
 		&record,
 		generation,
@@ -102,14 +106,14 @@ pub async fn check_home(
 		&scope.authority(),
 		scope.now(),
 	) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 	}
 	if scope
 		.lineage(aidash_domain::nodes::deployment_of(&intent.home_node))
 		.await?
 		!= intent.lineage
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 	}
 	home_authority(scope, task, node, &intent.policy_id).await
 }
@@ -123,7 +127,7 @@ pub async fn require_active(
 		return Ok(());
 	}
 	if !scope.active(description, run).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 	}
 	Ok(())
 }

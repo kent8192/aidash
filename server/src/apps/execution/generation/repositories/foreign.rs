@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reinhardt::query::QueryStatementBuilder as _;
 use reinhardt::query::{
-	Alias, ColumnRef::Asterisk, Expr, LockType, PostgresQueryBuilder, Query, SimpleExpr,
+	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, PostgresQueryBuilder, Query, SimpleExpr,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -97,20 +97,23 @@ impl ForeignGenerationGuard for NativeForeignGuard<'_> {
 	async fn intent(&mut self, id: Uuid) -> Result<Option<Record>> {
 		let access = &mut *self.access;
 		let record: Option<StoredIntent> = {
-			let query_bind_1 = id;
-			crate::database::native::query_as(
-				&Query::select()
-					.column(Asterisk)
-					.from(Alias::new("generation_remote_intents"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id=?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.lock(LockType::Share)
-					.to_string(PostgresQueryBuilder),
+			let mut query = Query::select();
+			query
+				.column(Asterisk)
+				.from(Alias::new("generation_remote_intents"))
+				.and_where(Expr::col("id").eq(Expr::value(id)));
+			crate::database::lock_order::query_optional(
+				access.tx.as_mut(),
+				crate::database::lock_order::LockResource::GenerationRemoteIntents,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				query,
+				None,
 			)
-			.fetch_optional(&mut **access.tx)
 			.await?
+			.map(|row| crate::database::native::Decode::decode(&row, &[]))
+			.transpose()?
 		};
 		Ok(record.map(Into::into))
 	}
@@ -159,16 +162,24 @@ impl ForeignGenerationBinding for NativeForeignBinding<'_> {
 	async fn prepared(&mut self, home: &str, task: Uuid) -> Result<Request> {
 		let access = &mut *self.access;
 		let job: Request = {
-			let query_bind_1 = home;
-			let query_bind_2 = task;
-			crate::database::query_as(&Query::select()
-			.column(Asterisk)
-			.from(Alias::new("generation_requests"))
-			.and_where(SimpleExpr::CustomWithExpr("(home_node=? AND task_id=? AND status IN ('PENDING_APPROVAL','QUEUED','ACTIVE'))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into()]))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder))
-	.fetch_one(&mut **access.tx)
-	.await?
+			let mut query = Query::select();
+			query
+				.column(Asterisk)
+				.from(Alias::new("generation_requests"))
+				.and_where(SimpleExpr::CustomWithExpr(
+					"(home_node=? AND task_id=? AND status IN ('PENDING_APPROVAL','QUEUED','ACTIVE'))".to_owned(),
+					vec![Expr::value(home.to_owned()).into(), Expr::value(task).into()],
+				));
+			let row = crate::database::lock_order::query_one(
+				access.tx.as_mut(),
+				crate::database::lock_order::LockResource::GenerationRequests,
+				vec![crate::database::lock_order::LockKey::Uuid(task)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				query,
+			)
+			.await?;
+			crate::database::Record::decode(&row)?
 		};
 		Ok(job)
 	}

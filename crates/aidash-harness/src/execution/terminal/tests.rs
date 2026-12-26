@@ -91,7 +91,9 @@ impl FailureScope for Scope {
 	async fn admit(&mut self) -> Result<()> {
 		self.calls.push("admit");
 		if self.denied {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			))
 		} else {
 			Ok(())
 		}
@@ -119,6 +121,11 @@ impl FailureScope for Scope {
 	async fn pause_authority(&mut self, failure: &AuthorityFailure) -> Result<()> {
 		self.calls.push("pause");
 		self.paused = Some(failure.clone());
+		Ok(())
+	}
+	async fn cancel(&mut self) -> Result<()> {
+		self.calls.push("cancel");
+		self.finished = Some(TaskStatus::Cancelled);
 		Ok(())
 	}
 	async fn finish(&mut self, result: Result<TaskStatus>) -> Result<()> {
@@ -204,6 +211,25 @@ async fn denied_background_delivery_has_no_remote_or_task_effects(mut scope: Sco
 	assert_eq!(scope.finished, None);
 }
 
+#[rstest]
+#[case::stopped(TaskStatus::Cancelled, &["admit", "cancel"], Some(TaskStatus::Cancelled))]
+#[case::saved_failure(TaskStatus::Failed, &["admit", "pause"], None)]
+#[tokio::test]
+async fn a_denied_delivery_ends_a_stopped_run_but_keeps_a_saved_failure(
+	mut scope: Scope,
+	#[case] target: TaskStatus,
+	#[case] calls: &[&str],
+	#[case] finished: Option<TaskStatus>,
+) {
+	scope.metadata.control = RunControl::Cancelled;
+	scope.target = target;
+	scope.denied = true;
+	let result = deliver(&mut scope).await;
+	settle(&mut scope, result).await.unwrap();
+	assert_eq!(scope.calls, calls);
+	assert_eq!(scope.finished, finished);
+}
+
 /// A refusal nothing named, reported under the stage of failure delivery.
 fn unnamed_failure() -> AuthorityFailure {
 	AuthorityFailure::Denied(Some(AuthorityRefusal {
@@ -226,7 +252,10 @@ fn refusal() -> AuthorityRefusal {
 }
 
 #[rstest]
-#[case(Error::Forbidden, unnamed_failure())]
+#[case(
+	Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
+	unnamed_failure()
+)]
 #[case(Error::Unauthorized, unnamed_failure())]
 #[case(
 	Error::IdentityStatusUnavailable,

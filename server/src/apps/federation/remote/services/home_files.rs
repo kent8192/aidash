@@ -28,7 +28,9 @@ impl Home {
 		let grant =
 			crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 		let sender = self
 			.admitted_sender("home_delivery", &json!({"key":key}))
 			.await?;
@@ -63,7 +65,12 @@ impl Home {
 		for (index, (file, _)) in files.files.iter().enumerate() {
 			let mut offset = 0_u64;
 			while offset < file.size {
-				let bytes = files.part(index, offset).await?;
+				let bytes = crate::database::provider_io::run_owner(
+					crate::database::provider_io::run_root(async |outside| {
+						files.part(outside, index, offset).await
+					}),
+				)
+				.await?;
 				if bytes.len() as u64 > CHUNK_BYTES {
 					return Err(Error::Conflict("DELIVERY_PART_TOO_LARGE".into()));
 				}
@@ -145,7 +152,9 @@ impl Home {
 		let grant =
 			crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 		let sender = self
 			.admitted_sender("home_delivery", &json!({"key":key}))
 			.await?;
@@ -173,6 +182,7 @@ impl Home {
 			if staged["state"] != "staging" || staged["transfer_id"] != json!(id) {
 				return Err(Error::Conflict("DELIVERY_NOT_STAGING".into()));
 			}
+			crate::database::provider_io::require_no_transaction("completion attachment read");
 			let blobs = self.federation.store.capabilities.blob_store().await?;
 			let mut bytes = vec![0; CHUNK_BYTES as usize];
 			for (index, file) in manifest.iter().enumerate() {
@@ -183,7 +193,9 @@ impl Home {
 				let mut source = blobs
 					.get(tenant, digest, None)
 					.await?
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::Internal(
+						"a delivered attachment has no stored blob".into(),
+					))?;
 				let mut offset = 0;
 				while offset < file.size {
 					let length = (file.size - offset).min(CHUNK_BYTES) as usize;
@@ -214,7 +226,7 @@ impl Home {
 		}
 		let ids = receipt["receipt"]["files"]
 			.as_array()
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Conflict("INVALID_DELIVERY_RECEIPT".into()))?;
 		ids.iter()
 			.map(|file| serde_json::from_value(file["attachment_id"].clone()).map_err(Into::into))
 			.collect()

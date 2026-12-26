@@ -45,7 +45,7 @@ fn plan_provider(provider: &str) -> Result<Provider> {
 /// The owner is the subject of the caller's own Mapping in the path's Tenant,
 /// acting through a dashboard or desktop session.
 fn owner(actor: &Actor, origin: Option<&BrowserOrigin>, tenant: &str) -> Result<Owner> {
-	let origin = origin.ok_or(Error::Forbidden)?;
+	let origin = crate::dashboard_auth::required_origin(origin)?;
 	match actor {
 		Actor::Subject(identity) if identity.tenant == tenant && origin.mapping_id.is_some() => {
 			Ok(Owner {
@@ -53,7 +53,9 @@ fn owner(actor: &Actor, origin: Option<&BrowserOrigin>, tenant: &str) -> Result<
 				subject: identity.subject.clone(),
 			})
 		}
-		_ => Err(Error::Forbidden),
+		_ => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		)),
 	}
 }
 
@@ -118,11 +120,13 @@ impl PlanConnections {
 			.store
 			.plan_service()
 			.map_err(domain::Failure::from)?;
-		let origin = origin.ok_or(Error::Forbidden)?;
+		let origin = crate::dashboard_auth::required_origin(origin)?;
 		let context = headers
 			.get("x-aidash-context")
 			.and_then(|value| value.to_str().ok())
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			))?
 			.to_owned();
 		// Refuses a shared subject before OpenAI issues anything.
 		let saved_client = service.check(&owner, origin.identity_id).await?;
@@ -156,14 +160,21 @@ impl PlanConnections {
 			.await
 			.map_err(|_| PlanAuthorization::ended())??;
 		let pool = pool.clone();
-		let listening = loopback::install(
-			key,
-			state_hash.clone(),
-			listener,
-			deadline,
-			dashboard,
-			move |key, id| key.check_pending(pool.clone(), id),
-		);
+		let install_id = state_hash.clone();
+		let listening = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async move |outside| {
+				loopback::install(
+					outside,
+					key,
+					install_id,
+					listener,
+					deadline,
+					dashboard,
+					move |key, id| key.check_pending(pool.clone(), id),
+				)
+			}),
+		)
+		.await;
 		let mut response = Response::ok().with_json(&Started {
 			attempt_id: state_hash,
 			expires_at,
@@ -188,7 +199,7 @@ impl PlanConnections {
 	) -> Result<Response> {
 		let provider = plan_provider(&provider)?;
 		let owner = owner(&actor, origin.as_ref(), &tenant)?;
-		let origin = origin.ok_or(Error::Forbidden)?;
+		let origin = crate::dashboard_auth::required_origin(origin)?;
 		let completed = self
 			.finish(
 				&owner,
@@ -214,7 +225,7 @@ impl PlanConnections {
 	) -> Result<Response> {
 		let provider = plan_provider(&provider)?;
 		let owner = owner(&actor, origin.as_ref(), &tenant)?;
-		let origin = origin.ok_or(Error::Forbidden)?;
+		let origin = crate::dashboard_auth::required_origin(origin)?;
 		let key = listener_key(&origin, &owner, provider)?;
 		let captured = input
 			.receipt
@@ -313,7 +324,7 @@ impl PlanConnections {
 	) -> Result<Disconnection> {
 		plan_provider(&provider)?;
 		let owner = owner(&actor, origin.as_ref(), &tenant)?;
-		let origin = origin.ok_or(Error::Forbidden)?;
+		let origin = crate::dashboard_auth::required_origin(origin)?;
 		Ok(self
 			.runtime
 			.store

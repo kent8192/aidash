@@ -10,6 +10,7 @@ pub struct OutboundHttp;
 impl OutboundTransport for OutboundHttp {
 	async fn fetch(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		url: &str,
 		targets: &Value,
 		policy: &FetchPolicy,
@@ -21,9 +22,13 @@ impl OutboundTransport for OutboundHttp {
 				.as_array()
 				.is_some_and(|a| a.contains(&json!(origin)))
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				));
 			}
-			let host = parsed.host_str().ok_or(Error::Forbidden)?;
+			let host = parsed
+				.host_str()
+				.ok_or(Error::Invalid("the fetched URL has no host".into()))?;
 			let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, 443))
 				.await
 				.map_err(|error| Error::Port(Box::new(error)))?
@@ -32,7 +37,9 @@ impl OutboundTransport for OutboundHttp {
 				|| addresses.len() > 32
 				|| addresses.iter().any(|a| !public_ip(a.ip()))
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				));
 			}
 			let client = reqwest::Client::builder()
 				.no_proxy()
@@ -42,34 +49,43 @@ impl OutboundTransport for OutboundHttp {
 				.resolve_to_addrs(host, &addresses)
 				.build()
 				.map_err(crate::http_error)?;
-			let mut response = client
-				.get(parsed)
-				.header("Accept", "text/plain, application/json;q=0.9, */*;q=0.1")
-				.send()
-				.await
-				.map_err(crate::http_error)?;
-			if response.status().is_redirection() {
-				let next = response
-					.headers()
-					.get(reqwest::header::LOCATION)
-					.and_then(|h| h.to_str().ok())
-					.ok_or_else(|| Error::Invalid("INVALID_REDIRECT".into()))?;
-				url = response
-					.url()
-					.join(next)
-					.map_err(|_| Error::Invalid("INVALID_REDIRECT".into()))?
-					.to_string();
-				continue;
+			let outcome = outside
+				.exclusive(async || {
+					let response = client
+						.get(parsed)
+						.header("Accept", "text/plain, application/json;q=0.9, */*;q=0.1")
+						.send()
+						.await
+						.map_err(crate::http_error)?;
+					if response.status().is_redirection() {
+						let next = response
+							.headers()
+							.get(reqwest::header::LOCATION)
+							.and_then(|h| h.to_str().ok())
+							.ok_or_else(|| Error::Invalid("INVALID_REDIRECT".into()))?;
+						let next_url = response
+							.url()
+							.join(next)
+							.map_err(|_| Error::Invalid("INVALID_REDIRECT".into()))?
+							.to_string();
+						return Ok::<_, Error>(Err(next_url));
+					}
+					let status = response.status().as_u16();
+					let mut response = response;
+					let mut bytes = vec![];
+					while let Some(chunk) = response.chunk().await.map_err(crate::http_error)? {
+						if (bytes.len() + chunk.len()) as u64 > policy.output_bytes {
+							return Err(Error::Invalid("OUTBOUND_RESPONSE_LIMIT".into()));
+						}
+						bytes.extend_from_slice(&chunk);
+					}
+					Ok(Ok((status, bytes, url.clone())))
+				})
+				.await?;
+			match outcome {
+				Ok(done) => return Ok(done),
+				Err(next) => url = next,
 			}
-			let status = response.status().as_u16();
-			let mut bytes = vec![];
-			while let Some(chunk) = response.chunk().await.map_err(crate::http_error)? {
-				if (bytes.len() + chunk.len()) as u64 > policy.output_bytes {
-					return Err(Error::Invalid("OUTBOUND_RESPONSE_LIMIT".into()));
-				}
-				bytes.extend_from_slice(&chunk);
-			}
-			return Ok((status, bytes, url));
 		}
 		Err(Error::Invalid("OUTBOUND_REDIRECT_LIMIT".into()))
 	}

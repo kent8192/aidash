@@ -1012,6 +1012,27 @@ def render():
             add(endpoint, "Typed Send Hold IDs reject non-integers", 400,
                 path=path.replace("{id}", "{{thread_id}}").replace("{hold}", "invalid"), headers=SUBJECT)
             continue
+        if route["name"] == "thread-correct":
+            uri = path.replace("{id}", MISSING)
+            body = json.dumps({"reason": "The total in row 12 is wrong", "deliverable_ids": [MISSING]})
+            add(endpoint, "Anonymous correction is rejected", 401, path=uri, body=body)
+            add(endpoint, "An unavailable Thread takes no correction", 404,
+                path=uri, headers=SUBJECT, body=body)
+            add(endpoint, "A correction names what it corrects", 400,
+                path=uri, headers=SUBJECT, body='{"reason": "The total in row 12 is wrong"}')
+            continue
+        if route["name"] == "task-call-acknowledge":
+            uri = path.replace("{id}", MISSING).replace("{call}", MISSING)
+            body = json.dumps({"settlement_id": MISSING, "note": "Checked by hand"})
+            add(endpoint, "Anonymous call check is rejected", 401, path=uri, body=body)
+            add(endpoint, "An unavailable Task has no calls to check", 404,
+                path=uri, headers=SUBJECT, body=body)
+            add(endpoint, "Typed call IDs reject invalid UUIDs", 400,
+                path=path.replace("{id}", MISSING).replace("{call}", "not-a-uuid"),
+                headers=SUBJECT, body=body)
+            add(endpoint, "A call check requires the settlement and a note", 422,
+                path=uri, headers=SUBJECT, body="{}")
+            continue
         if route["name"] == "thread-topology-history":
             uri = path.replace("{id}", "{{thread_id}}")
             add(endpoint, "Anonymous replay is rejected", 401, path=uri)
@@ -1048,6 +1069,24 @@ def render():
             add(endpoint, "A queue ceiling must be positive", 400, path=uri, headers=SUBJECT,
                 body='{"expected_revision":0,"max_concurrency":0,"why_limit":"Protect capacity"}')
             continue
+        if route["name"] == "thread-queue-pilot":
+            uri = path.replace("{id}", "{{thread_id}}").replace("{queue}", "missing")
+            body = '{"epoch":1,"decision":"retry","reason":"The input was corrected."}'
+            add(endpoint, "Anonymous Pilot Gate decisions are rejected", 401, path=uri, body=body)
+            add(endpoint, "A direct Thread does not have a Pilot Gate", 404,
+                path=uri, headers=SUBJECT, body=body)
+            add(endpoint, "Closing a queue is not a Pilot Gate decision", 400, path=uri,
+                headers=SUBJECT, body='{"epoch":1,"decision":"close","reason":"Stop here."}')
+            continue
+        if route["name"] in {"thread-queue-resume", "thread-queue-close"}:
+            uri = path.replace("{id}", "{{thread_id}}").replace("{queue}", "missing")
+            add(endpoint, "Anonymous queue resume or close is rejected", 401, path=uri)
+            add(endpoint, "A direct Thread does not have a Work Queue", 404,
+                path=uri, headers=SUBJECT)
+            add(endpoint, "Queue resume or close requires a valid Thread UUID", 400,
+                path=path.replace("{id}", "not-a-uuid").replace("{queue}", "missing"),
+                headers=SUBJECT)
+            continue
         if route["name"] == "thread-topology":
             uri = path.replace("{id}", MISSING)
             add(endpoint, "Anonymous Card read is rejected", 401, path=uri)
@@ -1056,15 +1095,18 @@ def render():
                 path=path.replace("{id}", "{{thread_id}}"), headers=SUBJECT,
                 checks="expect(res.getBody().conducted).to.equal(false); expect(res.getBody().conductor).to.equal(null); expect(res.getBody().participants).to.deep.equal([]);")
             continue
-        if route["name"] in {"node-kanban", "node-thread-visibility-update"}:
+        if route["name"] in {"node-kanban", "node-reports", "node-thread-visibility-update"}:
             uri = path.replace("{node}", "{{tenant_node}}")
             body = '{"node_readable":false}' if method == "PUT" else None
             add(endpoint, "Anonymous request is rejected", 401, path=uri, body=body)
             add(endpoint, "Deployment credentials cannot read Tenant content or change its visibility",
                 403, path=uri, headers=DEPLOYMENT_ADMINISTRATOR, body=body)
-            if method == "GET":
+            if route["name"] == "node-kanban":
                 add(endpoint, "Members can read a page in every column", 200, path=uri, headers=SUBJECT,
                     checks='for(const column of ["planning","your_turn","doing","stuck","ended"]){expect(res.getBody()[column].cards).to.be.an("array");}')
+            elif route["name"] == "node-reports":
+                add(endpoint, "Members can read the viewer-scoped Node report snapshot", 200, path=uri, headers=SUBJECT,
+                    checks='expect(res.getBody().rollup).to.be.an("object"); expect(res.getBody().kanban_columns).to.be.an("object"); expect(res.getBody().stopped).to.be.an("array");')
             else:
                 add(endpoint, "An incomplete visibility setting is refused", 422,
                     path=uri, headers=SUBJECT, body="{}")
@@ -1745,6 +1787,32 @@ def render():
                 path=enrollment, headers=DEPLOYMENT_ADMINISTRATOR)
             add(endpoint, "Invalid Thread IDs cannot reach the enrollment reader", 400,
                 path="/api/threads/not-a-uuid/memory/learning", headers=SUBJECT)
+            continue
+        if endpoint == "POST /api/app":
+            query = json.dumps({"query": "{ me { tenant subject } }"})
+            add(endpoint, "Anonymous GraphQL request is rejected", 401, body=query)
+            add(endpoint, "Deployment Administrator cannot query collections", 403,
+                headers=DEPLOYMENT_ADMINISTRATOR, body=query)
+            add(endpoint, "Malformed JSON cannot reach the GraphQL schema", 400,
+                headers=SUBJECT, body="{")
+            add(endpoint, "Missing query field is rejected", 400,
+                headers=SUBJECT, body="{}")
+            add(endpoint, "Authenticated subject queries me", 200,
+                headers=SUBJECT, body=query,
+                checks='expect(res.getBody().data.me.tenant).to.equal(bru.getEnvVar("tenant"));expect(res.getBody().data.me.subject).to.be.a("string");')
+            continue
+        if endpoint == "GET /api/app/drive/content":
+            add(endpoint, "Anonymous Drive content request is rejected", 401,
+                path="/api/app/drive/content?node=calm-river-abcd1234&path=report.txt")
+            add(endpoint, "Deployment Administrator cannot stream Drive content", 403,
+                path="/api/app/drive/content?node=calm-river-abcd1234&path=report.txt",
+                headers=DEPLOYMENT_ADMINISTRATOR)
+            add(endpoint, "Invalid Node name is rejected", 400,
+                path="/api/app/drive/content?node=INVALID&path=report.txt",
+                headers=SUBJECT)
+            add(endpoint, "Missing Drive file returns not found", 404,
+                path="/api/app/drive/content?node=calm-river-abcd1234&path=missing.txt",
+                headers=SUBJECT)
             continue
         if route["json"]:
             add(

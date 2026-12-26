@@ -1,6 +1,7 @@
 use super::*;
 use crate::Error;
-use aidash_domain::{RawRun, context::Context};
+use aidash_domain::ForbiddenReason;
+use aidash_domain::{RawRun, context::Context, registry::AgentConfig};
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
 use serde_json::json;
@@ -77,7 +78,7 @@ impl Repository {
 			std::future::pending::<()>().await;
 		}
 		if failure {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(())
 	}
@@ -111,7 +112,7 @@ impl WorkerEntryRepository<Scope> for Repository {
 		scope: &mut Scope,
 		run: &RunMetadata,
 		read_context: bool,
-	) -> Result<AgentConfig> {
+	) -> Result<crate::authorization::execution::guard::AuthorizedRunTarget> {
 		assert!(!scope.remote);
 		assert_eq!(run.thread_id, Uuid::from_u128(3));
 		self.step(if read_context {
@@ -120,7 +121,11 @@ impl WorkerEntryRepository<Scope> for Repository {
 			"authorize_delivery"
 		})
 		.await?;
-		Ok(agent(self.0.lock().unwrap().files))
+		Ok(
+			crate::authorization::execution::guard::AuthorizedRunTarget::Internal(Box::new(agent(
+				self.0.lock().unwrap().files,
+			))),
+		)
 	}
 	async fn initialize(&self, scope: &Scope, run: &Run, config: &AgentConfig) -> Result<()> {
 		assert!(!scope.remote);
@@ -165,7 +170,12 @@ async fn local_execution_authorizes_before_optional_initialization(
 	run.control = control;
 	let entry = execution(&repository, &run).await.unwrap();
 	assert!(!entry.remote);
-	assert_eq!(entry.agent.core_capabilities.enabled(), files);
+	let crate::authorization::execution::guard::AuthorizedRunTarget::Internal(admitted) =
+		&entry.agent
+	else {
+		panic!("expected internal agent target");
+	};
+	assert_eq!(admitted.core_capabilities.enabled(), files);
 	let mut expected = vec!["receiver", "local", "authorize_execution", "scratch"];
 	assert_eq!(entry.scratch_space_id, Some(Uuid::from_u128(42)));
 	if initialized {
@@ -240,7 +250,7 @@ async fn a_refused_receiving_area_stops_the_remote_run_before_it_works(
 	}
 	assert!(matches!(
 		execution(&repository, &run).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(repository.0.lock().unwrap().alive, 0);
 }
@@ -312,7 +322,10 @@ async fn every_entry_denial_stops_before_effects_and_releases_owned_authority(
 			matches!(result, Err(Error::AuthorityRefused(ref refusal)) if refusal.tool == "scratch_space")
 		);
 	} else if failure == "receiver" {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+		));
 	} else {
 		// Every other refusal names its check instead of reaching the harness as a bare
 		// `Forbidden`.
@@ -348,7 +361,7 @@ async fn a_receiver_error_never_falls_back_to_local_delivery(repository: Reposit
 	repository.0.lock().unwrap().failure = Some("receiver");
 	assert!(matches!(
 		delivery(&repository, &run.metadata()).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(repository.0.lock().unwrap().calls, vec!["receiver"]);
 }

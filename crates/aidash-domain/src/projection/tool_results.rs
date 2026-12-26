@@ -38,6 +38,10 @@ impl VisibleReads {
 		) {
 			return;
 		}
+		if crate::agent_result::is_error(data) {
+			return;
+		}
+		let data = crate::agent_result::payload_mut(data);
 		if data.get("error").is_some_and(|v| !v.is_null())
 			|| data.get("ok") == Some(&Value::Bool(false))
 			|| data.get("truncated") == Some(&Value::Bool(true))
@@ -55,12 +59,29 @@ impl VisibleReads {
 		{
 			return;
 		}
-		let Some(version) = ["version", "version_id", "revision", "sha256", "digest"]
-			.iter()
-			.filter_map(|k| data.get(k))
-			.chain(read_metadata(name, data).and_then(|m| m.get("digest")))
-			.find(|v| v.is_u64() || v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 256))
-		else {
+		// A pinned Skill is immutable within the Run. Bind the reference to
+		// the handler's resolved path even when the caller omitted it.
+		let pinned = if name == "skill_read"
+			&& let Some(id) = data
+				.pointer("/skill/skill_id")
+				.and_then(Value::as_str)
+				.filter(|s| !s.is_empty())
+			&& let Some(path) = data
+				.get("path")
+				.and_then(Value::as_str)
+				.filter(|s| !s.is_empty())
+		{
+			Some(json!({"skill_id":id,"path":path}))
+		} else {
+			None
+		};
+		let Some(version) = pinned.as_ref().or_else(|| {
+			["version", "version_id", "revision", "sha256", "digest"]
+				.iter()
+				.filter_map(|k| data.get(k))
+				.chain(read_metadata(name, data).and_then(|m| m.get("digest")))
+				.find(|v| v.is_u64() || v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 256))
+		}) else {
 			return;
 		};
 		let identity = (
@@ -72,7 +93,7 @@ impl VisibleReads {
 			&& let NativeMessage::Tool {
 				envelope: first, ..
 			} = &earlier[previous]
-			&& first.content == *data
+			&& crate::agent_result::payload(&first.content) == data
 			&& let Some(seq) = first.revision
 		{
 			let reference = json!({

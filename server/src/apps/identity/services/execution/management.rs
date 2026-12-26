@@ -35,9 +35,6 @@ pub struct RunManagement {
 	/// content: the tool and the kind of refusal.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub declinable_call: Option<aidash_domain::run_state::DeclinableCall>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub memory_cleanup:
-		Option<crate::apps::knowledge::repositories::receiver_caches::CleanupStatus>,
 }
 impl From<RunInspection> for RunManagement {
 	fn from(run: RunInspection) -> Self {
@@ -71,7 +68,6 @@ impl From<RunInspection> for RunManagement {
 				.filter(|_| paused_for_exhaustion)
 				.and_then(|r| r.summary_exhaustion),
 			declinable_call: None,
-			memory_cleanup: None,
 		}
 	}
 }
@@ -183,7 +179,9 @@ pub(crate) async fn readable(
 		.fetch_optional(&mut **access.tx)
 		.await?
 	}
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	let run = raw.inspect();
 	let thread = if run.is_local(node) {
 		access.thread(run.thread_id).await?
@@ -210,7 +208,9 @@ pub(crate) async fn readable(
 			.await?
 		};
 		if tenant.as_deref() != Some(&access.identity.tenant) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		access.resource(
 			"thread",
@@ -224,32 +224,38 @@ pub(crate) async fn readable(
 }
 
 pub(crate) async fn authorized(access: &mut Access, id: Uuid, node: &str) -> Result<RunInspection> {
+	crate::apps::workspaces::repositories::conducted::hold_of_run(&mut access.tx, id).await?;
 	let (run, resource) = readable(access, id, node).await?;
 	access.require(&resource, "run.control").await?;
 	Ok(run)
 }
 
-pub(crate) async fn get(f: Federation, actor: Actor, id: Uuid) -> Result<RunManagement> {
+pub(crate) async fn get(
+	outside: &mut aidash_application::OutsideTx,
+	f: Federation,
+	actor: Actor,
+	id: Uuid,
+) -> Result<RunManagement> {
 	// A Deployment Administrator's stop has its own content-free route handlers
 	// (`safety_stop`); it never reaches the Subject diagnostics below.
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
-	let mut access = Access::begin(&f.store, &identity).await?;
-	let result = async {
-		let (mut run, resource) = readable(&mut access, id, f.config.deployment.as_str()).await?;
-		let may_control = access.decide(&resource, "run.control").await?;
+	Access::scoped(outside, &f.store, &identity, async |access| {
+		let (mut run, resource) = readable(access, id, f.config.deployment.as_str()).await?;
+		let may_control = access.decide_shown(&resource, "run.control").await?;
 		let may_decline = if run.is_local(f.config.deployment.as_str()) {
-			crate::apps::identity::repositories::execution::details::may_decline_run(
-				&mut access,
-				&run,
-			)
-			.await?
+			crate::apps::identity::repositories::execution::details::may_decline_run(access, &run)
+				.await?
 		} else {
 			false
 		};
 		if !may_control && !may_decline {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		// Offered only to someone who may decline it, decided without writing a denial.
 		let offered = run.declinable_call.take();
@@ -266,16 +272,13 @@ pub(crate) async fn get(f: Federation, actor: Actor, id: Uuid) -> Result<RunMana
 		let mut result: RunManagement = run.into();
 		result.may_control = may_control;
 		result.declinable_call = declinable_call;
-		result.memory_cleanup =
-			crate::apps::knowledge::repositories::receiver_caches::status(&mut access.tx, id)
-				.await?;
 		Ok(result)
-	}
-	.await;
-	access.finish(result).await
+	})
+	.await
 }
 
 pub(crate) async fn control(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
@@ -286,24 +289,27 @@ pub(crate) async fn control(
 		ManagementAction::Cancel => RunControlAction::Cancel,
 	};
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
 	use crate::apps::execution::models::subnode_journal::batch;
-	let result: RunManagement = batch::retry!(async {
-		let mut access = Access::begin(&f.store, &identity).await?;
-		batch::begin(&mut **access.tx).await?;
-		let result = async {
-			let run = authorized(&mut access, id, f.config.deployment.as_str()).await?;
-			let run = if run.control == RunControl::Cancelled {
-				run
-			} else {
-				f.store.control_in(&mut access.tx, id, action).await?
-			};
-			Ok(run.into())
-		}
-		.await;
-		let result = batch::finish(&mut **access.tx, result).await;
-		access.finish(result).await
+	let result: RunManagement = batch::retry!(outside; async {
+		Access::scoped(&mut *outside, &f.store, &identity, async |access| {
+			batch::begin(&mut **access.tx).await?;
+			let result = async {
+				let run = authorized(access, id, f.config.deployment.as_str()).await?;
+				let run = if run.control == RunControl::Cancelled {
+					run
+				} else {
+					f.store.control_in(&mut access.tx, id, action).await?
+				};
+				Ok(run.into())
+			}
+			.await;
+			batch::finish(&mut **access.tx, result).await
+		})
+		.await
 	})
 	.await?;
 	f.store.run_control_committed(result.id, result.control);

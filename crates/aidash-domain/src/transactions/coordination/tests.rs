@@ -3,7 +3,7 @@ use crate::transactions::{Isolation, Manifest, Participant};
 use rstest::{fixture, rstest};
 
 #[fixture]
-fn manifest() -> Manifest {
+pub(super) fn manifest() -> Manifest {
 	Manifest {
 		id: Uuid::from_u128(1),
 		coordinator: "aidash://home".into(),
@@ -18,11 +18,11 @@ fn manifest() -> Manifest {
 
 const SEED: &str = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
 
-fn share(manifest: &Manifest) -> Share {
+pub(super) fn share(manifest: &Manifest) -> Share {
 	manifest.share(SEED, "aidash://home").unwrap()
 }
 
-fn state(manifest: &Manifest, decision: Option<&str>, visible: bool) -> Status {
+pub(super) fn state(manifest: &Manifest, decision: Option<&str>, visible: bool) -> Status {
 	Status {
 		id: manifest.id,
 		digest: manifest.sealed_digest(SEED).unwrap(),
@@ -65,7 +65,7 @@ fn vote_order_preserves_reservation_and_visibility_barriers(
 ) {
 	let state = state(&manifest, decision, visible);
 	let votes = votes(phases);
-	let selected = next_participant(&state, &votes);
+	let selected = next_participant(&state, &votes).unwrap();
 	assert_eq!(
 		selected.map(|(vote, operation)| (vote.node_id.as_str(), operation)),
 		expected.map(|(index, operation)| (votes[index].node_id.as_str(), operation)),
@@ -282,7 +282,7 @@ fn recover_commit_barriers(manifest: Manifest) {
 					phase,
 				})
 				.collect();
-			if let Some((vote, operation)) = next_participant(&status, &votes) {
+			if let Some((vote, operation)) = next_participant(&status, &votes).unwrap() {
 				assert!(next_transition(&status, &votes).is_err());
 				assert_eq!(operation, ParticipantOperation::Finish);
 				let i = vote.node_id.parse::<usize>().unwrap();

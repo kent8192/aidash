@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::capabilities::thread_lifecycle::{DeletionAuthority, ThreadScope},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::capabilities::thread_lifecycle::DeleteThread;
 use aidash_domain::policy::Resource;
 use serde_json::{Value, json};
@@ -49,7 +50,7 @@ pub async fn delete(
 	scope.require(&resource, "thread.read").await?;
 	let principal = scope.principal().to_owned();
 	if !may_delete(scope, &principal, &resource, thread).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
 	scope.lock_for_deletion(thread).await?;
 	scope.visible_thread(thread).await?;
@@ -61,13 +62,16 @@ pub async fn delete(
 
 /// Apply deletion after the caller has locked and authorized the live Thread or verified archive expiry.
 pub async fn erase(scope: &mut dyn ThreadScope, thread: Uuid) -> Result<()> {
-	scope.delete_attachments(thread).await?;
+	// Duties come before the search index of the attachments (ADR 0256).
 	scope.stop_schedules(thread).await?;
-	scope.mark_deleted(thread).await?;
-	// The Thread is gone for everyone, so is its work: another person's Run
+	scope.delete_attachments(thread).await?;
+	// The Thread is going for everyone, so is its work: another person's Run
 	// left running would find its Thread refused and pause where nobody can
-	// see or stop it (#1008).
+	// see or stop it (#1008). Stopping a Conductor writes its Card's Journal,
+	// which needs a Card that is not deleted yet. The locks taken for the
+	// deletion keep new work out until the mark commits.
 	scope.stop_work(thread).await?;
+	scope.mark_deleted(thread).await?;
 	// The tombstone hides the Thread everywhere (#1008, ADR 0140).
 	scope.record_tombstone(thread).await?;
 	scope

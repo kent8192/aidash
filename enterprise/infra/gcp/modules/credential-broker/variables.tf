@@ -35,6 +35,39 @@ variable "role" {
     error_message = "A broker role is key-material or tenant-secrets."
   }
 }
+variable "h2c_inference_spool_gib" {
+  description = "Opt the Key Material broker into end-to-end HTTP/2 and this many GiB of per-instance ephemeral disk. Leave null (HTTP/1) until the reviewed image passes the dual-protocol and spool checks in ADR 0229."
+  type        = number
+  default     = null
+  validation {
+    condition = var.h2c_inference_spool_gib == null ? true : (
+      var.role == "key-material" &&
+      var.h2c_inference_spool_gib >= 1 &&
+      var.h2c_inference_spool_gib <= var.ephemeral_disk_instance_quota_gib &&
+      floor(var.h2c_inference_spool_gib) == var.h2c_inference_spool_gib &&
+      var.h2c_inference_spool_gib * var.max_instances <= var.ephemeral_disk_region_quota_gib
+    )
+    error_message = "Only the Key Material broker can enable h2c inference. Specify a whole number of GiB within ephemeral_disk_instance_quota_gib (default 10 GiB) such that h2c_inference_spool_gib * max_instances <= ephemeral_disk_region_quota_gib (default 100 GiB)."
+  }
+}
+variable "ephemeral_disk_instance_quota_gib" {
+  description = "Confirmed Cloud Run per-instance ephemeral disk quota in GiB (Cloud Run default: 10 GiB). Raise only after confirming project quota."
+  type        = number
+  default     = 10
+  validation {
+    condition     = var.ephemeral_disk_instance_quota_gib >= 1 && var.ephemeral_disk_instance_quota_gib <= 100 && floor(var.ephemeral_disk_instance_quota_gib) == var.ephemeral_disk_instance_quota_gib
+    error_message = "Per-instance ephemeral disk quota must be a whole number of GiB from 1 to 100."
+  }
+}
+variable "ephemeral_disk_region_quota_gib" {
+  description = "Confirmed Cloud Run regional ephemeral disk quota in GiB (Cloud Run default: 100 GiB). Raise only after confirming project quota."
+  type        = number
+  default     = 100
+  validation {
+    condition     = var.ephemeral_disk_region_quota_gib >= 1 && floor(var.ephemeral_disk_region_quota_gib) == var.ephemeral_disk_region_quota_gib
+    error_message = "Regional ephemeral disk quota must be a positive whole number of GiB."
+  }
+}
 variable "enabled" {
   type    = bool
   default = false

@@ -341,6 +341,45 @@ pub(crate) async fn record_run_read(
 	.await
 }
 
+/// Deliver the records of `thread` that `reader` was just shown under its own
+/// authority, and record that it depends on them. A read that is only recorded
+/// never counts as delivered, and hides what the Run makes of it (ADR 0221).
+pub(crate) async fn record_reads(
+	tx: &mut dyn TransactionExecutor,
+	reader: Uuid,
+	thread: Uuid,
+	contents: &[Content],
+) -> Result<()> {
+	if contents.is_empty() {
+		return Ok(());
+	}
+	let tenant = parent_tenant(tx, "threads", "id", thread).await?;
+	let publications: Vec<_> = contents
+		.iter()
+		.map(|&content| Publication {
+			content,
+			producer: None,
+			audience: Audience::Run(reader),
+			subnode_handoff: false,
+		})
+		.collect();
+	insert_publications(tx, &tenant, thread, &publications).await?;
+	let edges = publications
+		.iter()
+		.flat_map(|publication| provenance::deliver(publication, &BTreeSet::new()))
+		.map(|edge| (edge, thread))
+		.collect();
+	insert_edges(tx, &tenant, edges).await?;
+	let sources: Vec<_> = contents
+		.iter()
+		.map(|content| (content.kind.as_str().to_owned(), content.id))
+		.collect();
+	crate::apps::identity::models::AuthorizationRunRead::record_sources(
+		tx, reader, thread, &sources,
+	)
+	.await
+}
+
 /// The stream has no single producer. Its events are filtered by each
 /// record's own delivery and by thread.events before disclosure.
 fn event_stream(thread: Uuid) -> Publication {
@@ -390,6 +429,23 @@ pub(crate) async fn publish_peer_task(
 	Ok(())
 }
 
+// Transaction scoped, independent of the compatible locks on threads.
+// Acquire before publication inserts and before the admission history snapshot.
+// A pass that tells several Runs reaches a later Thread after an inbox head.
+pub(crate) async fn guard_thread(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
+	let key = format!("aidash:thread-audience:{thread}");
+	crate::database::lock_order::queries::advisory_xact_late(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryRunInput,
+		crate::database::lock_order::LockKey::Uuid(thread),
+		vec![reinhardt::query::SimpleExpr::FunctionCall(
+			reinhardt::query::IntoIden::into_iden("hashtextextended"),
+			vec![Expr::value(key).into(), Expr::value(71_500_221_i64).into()],
+		)],
+	)
+	.await
+}
+
 async fn publish_in_tenant(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -403,6 +459,11 @@ async fn publish_in_tenant(
 			ContentKind::Message | ContentKind::Task
 		))
 	.then(|| event_stream(thread));
+	if let Audience::Thread(id) = publication.audience {
+		guard_thread(tx, id).await?;
+	} else if stream.is_some() {
+		guard_thread(tx, thread).await?;
+	}
 	if let Some(ref events) = stream {
 		insert_publications(tx, tenant, thread, &[publication.clone(), events.clone()]).await?;
 	} else {
@@ -481,6 +542,39 @@ async fn require_peer_publication(
 	}
 }
 
+/// How `content` was published, or `None` when it never was.
+pub(crate) async fn published(
+	tx: &mut dyn TransactionExecutor,
+	content: Content,
+) -> Result<Option<Publication>> {
+	let (sql, values) = Query::select()
+		.columns(
+			[
+				"producer_run_id",
+				"audience_scope",
+				"audience_id",
+				"subnode_handoff",
+			]
+			.map(Alias::new),
+		)
+		.from(Alias::new(AuthorizationPublication::table_name()))
+		.and_where(Expr::col("resource_kind").eq(Expr::value(content.kind.as_str())))
+		.and_where(Expr::col("resource_id").eq(Expr::value(content.id)))
+		.build(PostgresQueryBuilder);
+	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
+		return Ok(None);
+	};
+	let scope: String = row.get("audience_scope").map_err(FrameworkError::from)?;
+	let audience: Uuid = row.get("audience_id").map_err(FrameworkError::from)?;
+	let subnode_handoff: bool = row.get("subnode_handoff").map_err(FrameworkError::from)?;
+	Ok(Some(Publication {
+		content,
+		producer: QueryRow::from_backend_row(row).get("producer_run_id"),
+		audience: parse_audience(&scope, audience)?,
+		subnode_handoff,
+	}))
+}
+
 async fn stored_producer(
 	tx: &mut dyn TransactionExecutor,
 	content: Content,
@@ -519,6 +613,11 @@ async fn admit_history(
 		return Ok(Vec::new());
 	}
 	let tenant = parent_tenant(tx, "task_executions", "id", run).await?;
+	for &audience in audiences {
+		if let Audience::Thread(id) = audience {
+			guard_thread(tx, id).await?;
+		}
+	}
 	let mut any_audience = Condition::any();
 	for &audience in audiences {
 		let (scope, id) = audience_scope_and_id(audience);

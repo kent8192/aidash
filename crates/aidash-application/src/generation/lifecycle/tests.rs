@@ -4,6 +4,7 @@ use crate::{
 	authorization::Snapshot, generation::test_support,
 	ports::generation::lifecycle::GenerationControlScope,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 use aidash_domain::policy::{PolicyBundle, Subject, SubjectKind};
 use async_trait::async_trait;
@@ -121,7 +122,7 @@ impl Scope {
 		}
 		Ok(())
 	}
-	fn finish(&mut self, result: Result<Request>) -> Result<Request> {
+	fn finish<T>(&mut self, result: Result<T>) -> Result<T> {
 		let mut state = self.state.lock().unwrap();
 		state.calls.push("finish".into());
 		state.active -= 1;
@@ -160,7 +161,12 @@ impl GenerationControls for Repository {
 	fn principal(&self) -> &Principal {
 		&self.principal
 	}
-	async fn visible_shared(&self, _tenant: &str, _id: Uuid) -> Result<bool> {
+	async fn visible_shared(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_tenant: &str,
+		_id: Uuid,
+	) -> Result<bool> {
 		let mut state = self.state.lock().unwrap();
 		state.calls.push("visible_shared".into());
 		match &state.silent {
@@ -171,18 +177,37 @@ impl GenerationControls for Repository {
 			None => Ok(state.shared_visible),
 		}
 	}
-	async fn begin(&self, scope: &TenancyScope) -> Result<Box<dyn GenerationControlScope>> {
-		assert!(scope.tenant_name().is_some());
-		let mut state = self.state.lock().unwrap();
-		state.calls.push("begin".into());
-		state.active += 1;
-		Ok(Box::new(Scope {
-			state: self.state.clone(),
-			effects: vec![],
-			job: None,
-			authority: None,
-			completed: false,
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		scope: &'o TenancyScope,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn GenerationControlScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			outside.assert_current_task("GenerationControls::with_scope");
+			assert!(scope.tenant_name().is_some());
+			let mut control_scope = {
+				let mut state = self.state.lock().unwrap();
+				state.calls.push("begin".into());
+				state.active += 1;
+				Scope {
+					state: self.state.clone(),
+					effects: vec![],
+					job: None,
+					authority: None,
+					completed: false,
+				}
+			};
+			let result = work(&mut control_scope, std::marker::PhantomData).await;
+			control_scope.finish(result)
+		})
 	}
 	fn notify(&self) {
 		let mut state = self.state.lock().unwrap();
@@ -190,6 +215,18 @@ impl GenerationControls for Repository {
 		state.calls.push("notify".into());
 		state.notifications += 1;
 	}
+}
+async fn control(
+	repository: &dyn GenerationControls,
+	tenant: &str,
+	id: Uuid,
+	input: &Control,
+) -> Result<Request> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::control(outside, repository, tenant, id, input).await,
+	))
+	.await
 }
 #[async_trait]
 impl GenerationControlScope for Scope {
@@ -207,9 +244,6 @@ impl GenerationControlScope for Scope {
 		let mut state = self.state.lock().unwrap();
 		state.calls.push("catalog.approve".into());
 		Ok(state.catalog)
-	}
-	async fn finish(mut self: Box<Self>, result: Result<Request>) -> Result<Request> {
-		Scope::finish(self.as_mut(), result)
 	}
 }
 #[async_trait]
@@ -415,7 +449,13 @@ async fn only_approval_needs_catalog_approve_on_the_published_version(
 	match expected {
 		Ok(status) => assert_eq!(result.unwrap().status.as_str(), status),
 		Err(()) => {
-			assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+			assert!(
+				matches!(
+					result,
+					Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+				),
+				"{result:?}"
+			);
 			let state = repo.state.lock().unwrap();
 			assert!(state.calls.contains(&"catalog.approve".into()));
 			assert!(!state.calls.contains(&"replay".into()));
@@ -442,7 +482,13 @@ async fn a_deployment_administrator_cannot_control_a_generation_request(#[case] 
 		},
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
+		),
+		"{result:?}"
+	);
 	assert!(repo.calls().is_empty());
 	assert!(repo.state.lock().unwrap().effects.is_empty());
 }
@@ -452,7 +498,7 @@ async fn cross_tenant_subject_cannot_load_or_mutate_a_request() {
 	let repo = Repository::new(true);
 	assert!(matches!(
 		control(&repo, "other", Uuid::from_u128(1), &stop()).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(repo.calls().is_empty());
 }
@@ -473,7 +519,7 @@ async fn current_subject_denial_precedes_saved_replay_and_every_mutation(
 	}
 	assert!(matches!(
 		control(&repo, "tenant", Uuid::from_u128(1), &stop()).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	let state = repo.state.lock().unwrap();
 	assert!(!state.calls.contains(&"replay".into()));
@@ -732,7 +778,7 @@ async fn a_refusal_under_the_shared_lease_is_forbidden_and_never_takes_the_exclu
 	repo.state.lock().unwrap().shared_visible = false;
 	assert!(matches!(
 		control(&repo, "tenant", Uuid::from_u128(1), &stop()).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	assert_eq!(repo.calls(), ["visible_shared"]);
 }

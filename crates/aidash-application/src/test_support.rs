@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::bindings::{BindingCatalog, ProviderCatalog, StoredAgentPlugin},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	agent_plugin::{AgentPluginRef, MCP_SCHEMA, PLUGIN_SCHEMA, PluginFile},
 	registry::{
@@ -96,7 +97,7 @@ impl BindingCatalog for Catalog {
 	}
 	async fn definition(&mut self, reference: &QualifiedRef) -> Result<Entry> {
 		if reference.registry_deployment != self.node {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		if let Some(entry) = self
 			.entries
@@ -134,7 +135,7 @@ impl BindingCatalog for Catalog {
 		Err(Error::NotFound(reference.id.clone()))
 	}
 	async fn installation(&mut self, _: &Projection) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	async fn source(&mut self, _: &Entry) -> Result<()> {
 		Ok(())
@@ -483,6 +484,7 @@ impl FakeSessions {
 impl crate::ports::tools::PluginSessions for FakeSessions {
 	async fn list(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		run: uuid::Uuid,
 		server: &crate::ports::tools::PluginServer,
 		_: &aidash_domain::agent_plugin::RemoteServer,
@@ -499,12 +501,14 @@ impl crate::ports::tools::PluginSessions for FakeSessions {
 			.get(server.server.as_str())
 			.cloned();
 		let result = match scripted {
-			None => Err(Error::Forbidden),
+			None => Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)),
 			Some((delay, listed)) => {
 				tokio::time::sleep(delay).await;
 				match &*listed {
 					Listed::Tools(tools) => Ok(tools.clone()),
-					Listed::Forbidden => Err(Error::Forbidden),
+					Listed::Forbidden => {
+						Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+					}
 					Listed::Failed(failure) => Err((*failure).into()),
 					Listed::Invalid => Err(Error::Invalid("not a tool list".into())),
 					Listed::Connection(cause) => Err(Error::Connection(cause.clone())),
@@ -516,10 +520,11 @@ impl crate::ports::tools::PluginSessions for FakeSessions {
 					Listed::SecretUnavailable(None) => Err(Error::Invalid(
 						aidash_domain::tenant_secrets::UNAVAILABLE.into(),
 					)),
-					Listed::SecretRejected => Err(Error::Invalid(
-						serde_json::json!({"error": aidash_domain::tenant_secrets::REJECTED})
-							.to_string(),
-					)),
+					Listed::SecretRejected => {
+						Err(aidash_domain::tool::outside::OutsideRefusal::SecretRejected
+							.error()
+							.into())
+					}
 					Listed::SecretUnavailable(Some(name)) => {
 						Err(crate::tenant_secrets::personal_required(name))
 					}
@@ -532,6 +537,7 @@ impl crate::ports::tools::PluginSessions for FakeSessions {
 	}
 	async fn call(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		run: uuid::Uuid,
 		server: &crate::ports::tools::PluginServer,
 		config: &aidash_domain::agent_plugin::RemoteServer,
@@ -557,7 +563,7 @@ impl crate::ports::tools::PluginSessions for FakeSessions {
 			.pop_front()
 			.unwrap_or_else(|| Ok(json!({"content": []})))
 	}
-	async fn close(&self, run: uuid::Uuid) {
+	async fn close(&self, _outside: &mut crate::OutsideTx, run: uuid::Uuid) {
 		self.closed.lock().unwrap().push(run);
 	}
 	fn stdio(&self) -> Option<std::sync::Arc<dyn crate::ports::tools::StdioPluginSessions>> {

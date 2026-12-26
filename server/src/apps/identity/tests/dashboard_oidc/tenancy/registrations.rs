@@ -841,6 +841,17 @@ async fn manual_registration_keys_require_record_authority_and_independent_confi
 	assert_eq!(state["quarantined"], true);
 	assert_eq!(state["keys_revision"], 2);
 	assert_eq!(state["authorization_revision"], 1);
+	// A source without a registration is not found, to its administrator only (#2243).
+	let mut unknown = quarantine.clone();
+	unknown["source_node"] = json!("aidash://calm-heron/lost-elm-5678dcba");
+	let (status, body) = d
+		.as_person(&alice, "POST", &route, Some(&context), unknown.clone())
+		.await;
+	assert_eq!(status, 404, "{body}");
+	let (status, body) = d
+		.as_person(&bob, "POST", &route, Some(&member), unknown)
+		.await;
+	assert_eq!(status, 403, "{body}");
 	for (person, acting) in [(&bob, &member), (&eve, &foreign)] {
 		let (status, body) = d
 			.as_person(person, "POST", &route, Some(acting), quarantine.clone())
@@ -954,21 +965,30 @@ async fn manual_registration_keys_require_record_authority_and_independent_confi
 			.federation
 			.store
 			.pool
-			.fixture_driver()
-			.begin()
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
 			.await
 			.unwrap();
-		let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-			.fetch_one(&mut *blocker)
+		let pid: i32 = aidash_server::database::native::query_scalar("SELECT pg_backend_pid()")
+			.scalar_one(&mut *blocker)
 			.await
 			.unwrap();
-		sqlx::query(
-			"SELECT 1 FROM node_registrations WHERE tenant=$1 AND node=$2 AND source_node=$3 FOR UPDATE",
+		use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
+		aidash_server::database::lock_order::scalar_one::<i32>(
+			blocker.as_mut(),
+			aidash_server::database::lock_order::LockResource::NodeRegistrations,
+			vec![aidash_server::database::lock_order::LockKey::Text(format!(
+				"{node}:{racing_source}"
+			))],
+			aidash_server::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.expr(Expr::value(1_i32))
+				.from(Alias::new("node_registrations"))
+				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant.as_str())))
+				.and_where(Expr::col(Alias::new("node")).eq(Expr::value(node.as_str())))
+				.and_where(Expr::col(Alias::new("source_node")).eq(Expr::value(racing_source)))
+				.to_owned(),
 		)
-		.bind(&tenant)
-		.bind(&node)
-		.bind(racing_source)
-		.fetch_one(&mut *blocker)
 		.await
 		.unwrap();
 		let manual = d.as_person(&alice, "POST", &route, Some(&context),
@@ -994,17 +1014,9 @@ async fn manual_registration_keys_require_record_authority_and_independent_confi
 		assert_eq!(manual_status, 200, "{confirmed}");
 		assert_eq!(confirmed["keys_revision"], 2);
 		assert_eq!(confirmed["authorization_revision"], 1);
-		// A Tenant Administrator's edit takes the policy and Tenant locks before
-		// it reads the pin, so it waits behind the confirmation and then refuses
-		// to replace the newly confirmed pin with the key it named.
-		assert_eq!(permission_status, 409, "{edited}");
-		assert_eq!(
-			edited,
-			json!({"error":"use independent key confirmation to replace an existing pin"})
-		);
-		// Naming the confirmed key keeps the pin and changes only permission.
-		let (permission_status, edited) = d.as_person(&racer, "POST", &registration_path, Some(&racer_context),
-			json!({"source_node":racing_source,"endpoint":endpoint,"key_id":new_id.as_str(),"atomic_transactions":true,"enabled":true,"expected_revision":1})).await;
+		// The edit read the pin before the confirmation replaced it, and waits
+		// for the registration itself. It changes only permission, so it keeps
+		// the newly confirmed key and must not deadlock on the audit cursor.
 		assert_eq!(permission_status, 200, "{edited}");
 		assert_eq!(edited["revision"], 2);
 		assert_eq!(
@@ -1229,9 +1241,11 @@ async fn manual_registration_keys_require_record_authority_and_independent_confi
 		.into_iter()
 		.find(|row| row.node == node)
 		.unwrap();
-	node_purge::purge_node(&d.federation.store, deletion)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		node_purge::purge_node(outside, &d.federation.store, deletion).await
+	}))
+	.await
+	.unwrap();
 	sqlx::query("UPDATE node_deletions SET purged_at=clock_timestamp()-interval '366 days' WHERE tenant=$1 AND node=$2 AND restored_at IS NULL")
 		.bind(&tenant).bind(&node).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
 	node_purge::erase_audit(&d.federation.store, 365)

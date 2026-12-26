@@ -2,6 +2,7 @@ use super::*;
 use crate::{
 	generation::test_support, ports::generation::foreign::receiver::ForeignGenerationReceiverScope,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	Task, TaskStatus,
 	generation::{
@@ -143,18 +144,42 @@ impl ForeignGenerationReceiver for Repository {
 		point(&self.0, "describe").await?;
 		Ok(self.0.lock().unwrap().intent.clone())
 	}
-	async fn begin(
-		&self,
-		source: &str,
-		subject: &str,
-	) -> Result<Box<dyn ForeignGenerationReceiverScope>> {
-		assert_eq!(
-			(source, subject),
-			("aidash://home/brave-otter-k3m9q2xa", "root")
-		);
-		point(&self.0, "begin").await?;
-		self.0.lock().unwrap().leases += 1;
-		Ok(Box::new(Scope(self.0.clone())))
+	fn with_scope<'o>(
+		&'o self,
+		_outside: &'o mut crate::OutsideTx,
+		source: String,
+		subject: String,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn ForeignGenerationReceiverScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			assert_eq!(
+				(source.as_str(), subject.as_str()),
+				("aidash://home/brave-otter-k3m9q2xa", "root")
+			);
+			point(&self.0, "begin").await?;
+			self.0.lock().unwrap().leases += 1;
+			let mut scope = Scope(self.0.clone());
+			let result = work(&mut scope, std::marker::PhantomData).await;
+			if result.is_ok() {
+				match point(&self.0, "commit").await {
+					Ok(()) => {
+						self.0.lock().unwrap().committed += 1;
+						Ok(())
+					}
+					Err(error) => Err(error),
+				}
+			} else {
+				self.0.lock().unwrap().events.push("rollback".into());
+				result
+			}
+		})
 	}
 }
 #[async_trait]
@@ -192,7 +217,7 @@ impl ForeignGenerationReceiverScope for Scope {
 			_ => assert_eq!(resource.id, "policy"),
 		};
 		if w.denied == Some(action) {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}
@@ -251,20 +276,18 @@ impl ForeignGenerationReceiverScope for Scope {
 		assert_eq!(id, Uuid::from_u128(9));
 		point(&self.0, "mark_prepared").await
 	}
-	async fn finish(self: Box<Self>, result: Result<Prepared>) -> Result<Prepared> {
-		if result.is_ok() {
-			point(&self.0, "commit").await?;
-			self.0.lock().unwrap().committed += 1;
-		} else {
-			self.0.lock().unwrap().events.push("rollback".into());
-		}
-		result
-	}
+}
+async fn run_prepare(repository: &Repository, source: &str, id: Uuid) -> Result<Prepared> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| prepare(outside, repository, source, id).await,
+	))
+	.await
 }
 #[rstest]
 #[tokio::test]
 async fn prepared_foreign_executor_is_published_once_inside_its_scope(repository: Repository) {
-	let prepared = prepare(
+	let prepared = run_prepare(
 		&repository,
 		"aidash://home/brave-otter-k3m9q2xa",
 		Uuid::from_u128(4),
@@ -314,13 +337,13 @@ async fn invalid_home_description_is_rejected_before_mapped_authority(
 		w.intent = serde_json::from_value(intent).unwrap();
 	}
 	assert!(matches!(
-		prepare(
+		run_prepare(
 			&repository,
 			"aidash://home/brave-otter-k3m9q2xa",
 			Uuid::from_u128(4)
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(repository.0.lock().unwrap().events, vec!["describe"]);
 }
@@ -336,13 +359,13 @@ async fn current_receiver_denial_prevents_request_and_publication(
 ) {
 	repository.0.lock().unwrap().denied = Some(action);
 	assert!(matches!(
-		prepare(
+		run_prepare(
 			&repository,
 			"aidash://home/brave-otter-k3m9q2xa",
 			Uuid::from_u128(4)
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.committed, 0);
@@ -365,7 +388,7 @@ async fn policy_must_remain_enabled_at_the_exact_revision(
 		w.policy.revision = revision;
 	}
 	assert!(
-		matches!(prepare(&repository,"aidash://home/brave-otter-k3m9q2xa",Uuid::from_u128(4)).await,Err(Error::Conflict(message)) if message=="generation policy revision changed")
+		matches!(run_prepare(&repository,"aidash://home/brave-otter-k3m9q2xa",Uuid::from_u128(4)).await,Err(Error::Conflict(message)) if message=="generation policy revision changed")
 	);
 	let w = repository.0.lock().unwrap();
 	assert!(!w.events.contains(&"existing".into()));
@@ -394,7 +417,7 @@ async fn existing_request_requires_the_exact_mapped_binding(
 		w.existing = Some(job);
 	}
 	assert!(
-		matches!(prepare(&repository,"aidash://home/brave-otter-k3m9q2xa",Uuid::from_u128(4)).await,Err(Error::Conflict(message)) if message=="foreign generation already has a different binding")
+		matches!(run_prepare(&repository,"aidash://home/brave-otter-k3m9q2xa",Uuid::from_u128(4)).await,Err(Error::Conflict(message)) if message=="foreign generation already has a different binding")
 	);
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.committed, 0);
@@ -418,7 +441,7 @@ async fn idempotent_pending_and_prepared_replies_skip_publication(
 		job.prepared = prepared;
 		w.existing = Some(job);
 	}
-	let reply = prepare(
+	let reply = run_prepare(
 		&repository,
 		"aidash://home/brave-otter-k3m9q2xa",
 		Uuid::from_u128(4),
@@ -438,7 +461,7 @@ async fn idempotent_pending_and_prepared_replies_skip_publication(
 async fn terminal_intent_cannot_create_a_second_executor(repository: Repository) {
 	repository.0.lock().unwrap().replayed = true;
 	assert!(
-		matches!(prepare(&repository,"aidash://home/brave-otter-k3m9q2xa",Uuid::from_u128(4)).await,Err(Error::Conflict(message)) if message=="foreign generation intent already finished")
+		matches!(run_prepare(&repository,"aidash://home/brave-otter-k3m9q2xa",Uuid::from_u128(4)).await,Err(Error::Conflict(message)) if message=="foreign generation intent already finished")
 	);
 	assert!(
 		!repository
@@ -454,13 +477,13 @@ async fn terminal_intent_cannot_create_a_second_executor(repository: Repository)
 async fn preparation_requires_a_generated_assignment(repository: Repository) {
 	repository.0.lock().unwrap().wrong_assignment = true;
 	assert!(matches!(
-		prepare(
+		run_prepare(
 			&repository,
 			"aidash://home/brave-otter-k3m9q2xa",
 			Uuid::from_u128(4)
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	));
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.committed, 0);
@@ -481,7 +504,7 @@ async fn preparation_failure_preserves_error_and_does_not_commit(
 ) {
 	repository.0.lock().unwrap().failure = Some(operation);
 	assert!(
-		matches!(prepare(&repository,"aidash://home/brave-otter-k3m9q2xa",Uuid::from_u128(4)).await,Err(Error::Internal(message)) if message==format!("{operation} failed"))
+		matches!(run_prepare(&repository,"aidash://home/brave-otter-k3m9q2xa",Uuid::from_u128(4)).await,Err(Error::Internal(message)) if message==format!("{operation} failed"))
 	);
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.committed, 0);
@@ -500,7 +523,7 @@ async fn cancelled_preparation_releases_its_uncommitted_scope(
 	assert!(
 		tokio::time::timeout(
 			std::time::Duration::from_millis(20),
-			prepare(
+			run_prepare(
 				&repository,
 				"aidash://home/brave-otter-k3m9q2xa",
 				Uuid::from_u128(4)

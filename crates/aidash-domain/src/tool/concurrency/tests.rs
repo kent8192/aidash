@@ -39,15 +39,18 @@ fn only_exclusive_access_to_the_same_resource_conflicts(
 
 #[test]
 fn only_provider_verified_reads_declare_shared_read() {
-	let shared = [
+	let mut shared = Vec::new();
+	let mut memory_edits = Vec::new();
+	for name in [
 		"task_create",
 		"task_assign",
 		"task_delegate",
 		"deliverable_note",
 		"workspace_message",
-		"memory_mutate",
-		"memory_recall",
-		"memory_reflect",
+		"memory_list",
+		"memory_grep",
+		"memory_read",
+		"memory_amend",
 		"human_request",
 		"agent_discover",
 		"workspace_read",
@@ -67,27 +70,49 @@ fn only_provider_verified_reads_declare_shared_read() {
 		"apply_patch",
 		"file_share",
 		"outbound_get",
-	]
-	.into_iter()
-	.filter(|name| {
+	] {
 		let behavior = builtin_contract(name).unwrap().behavior;
-		assert_eq!(
-			batchable(&behavior),
-			behavior.concurrency == Concurrency::SharedRead,
-			"{name} declares shared reads without a batchable behavior"
-		);
-		batchable(&behavior)
-	})
-	.collect::<Vec<_>>();
+		match behavior.concurrency {
+			Concurrency::SharedRead => {
+				assert!(
+					batchable(&behavior),
+					"{name} declares shared reads without a batchable behavior"
+				);
+				shared.push(name);
+			}
+			Concurrency::MemoryEdit => {
+				assert!(
+					batchable(&behavior) && matches!(behavior.effect, ToolEffect::Idempotent(_)),
+					"{name} declares memory edit without an idempotent batchable behavior"
+				);
+				memory_edits.push(name);
+			}
+			Concurrency::Sequential => {
+				assert!(
+					!batchable(&behavior),
+					"{name} is sequential but marked batchable"
+				);
+			}
+		}
+	}
 	assert_eq!(
 		shared,
-		["skill_list", "skill_load", "file_read", "file_search"]
+		[
+			"memory_list",
+			"memory_grep",
+			"memory_read",
+			"skill_list",
+			"skill_load",
+			"file_read",
+			"file_search"
+		]
 	);
+	assert_eq!(memory_edits, ["memory_amend"]);
 }
 
 #[test]
 fn sequential_contracts_keep_their_pinned_serialization() {
-	let mut behavior = builtin_contract("memory_recall").unwrap().behavior;
+	let mut behavior = builtin_contract("workspace_read").unwrap().behavior;
 	assert!(
 		serde_json::to_value(&behavior)
 			.unwrap()

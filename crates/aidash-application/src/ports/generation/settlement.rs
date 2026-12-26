@@ -1,7 +1,7 @@
 //! Usage settlement retains the same owned attempt and budget transaction.
 use crate::Result;
 use aidash_domain::generation::{
-	remote::{Attempt, Purpose, ReservedCharge},
+	remote::{Attempt, Purpose, ReservedCharge, Usage},
 	requests::Request,
 };
 use async_trait::async_trait;
@@ -40,13 +40,13 @@ pub trait GenerationSettlementScope: Send {
 	async fn save_finalization(&mut self, attempt: Uuid, result: &Value) -> Result<()>;
 }
 
-/// Drop rolls back every provisional refund and decision on error/cancellation.
-#[async_trait]
-pub trait GenerationSettlementSession: GenerationSettlementScope {
-	async fn commit(self: Box<Self>) -> Result<()>;
-}
-
 #[async_trait]
 pub trait GenerationSettlementRepository: Send + Sync {
-	async fn begin(&self) -> Result<Box<dyn GenerationSettlementSession>>;
+	async fn finalize_all(
+		&self,
+		usage: &Usage,
+		result: &aidash_domain::generation::remote::Finalization,
+		digest: &str,
+		decision: &aidash_domain::generation::remote::Settlement,
+	) -> Result<()>;
 }

@@ -45,6 +45,7 @@ pub mod tenant_purge;
 pub mod tenant_secret_readiness;
 pub mod tenant_secrets;
 pub mod tenants;
+pub mod time_zones;
 
 pub mod node_purge;
 pub mod remote_renewal;
@@ -55,9 +56,10 @@ pub(crate) mod data_protection;
 pub(crate) mod execution_settings;
 pub(crate) mod flows;
 pub(crate) mod manual_keys;
-pub(crate) mod memory_scope;
 pub mod oauth_clients;
 pub(crate) mod org_chart;
+pub mod reports;
+pub(crate) mod secret_authority;
 pub(crate) mod standing_instructions;
 
 pub mod oauth_connections;

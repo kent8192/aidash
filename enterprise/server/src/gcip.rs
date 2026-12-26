@@ -12,6 +12,7 @@ mod views;
 pub use settings::{AuthHelper, GcipConfig, ManagedGcipSource, PoolStatus};
 
 use aidash_application::ports::authorization::dashboard::{AccountStatus, Issuers};
+use aidash_domain::ForbiddenReason;
 use aidash_gcp::gcip::{Services, issuer, tenant};
 use aidash_server::authorization::sign_in::{self, LoginDiscovery, LoginQuery, SignInProvider};
 use aidash_server::config::SessionConfig;
@@ -221,7 +222,7 @@ impl SignInProvider for Gcip {
 	) -> Result<Response> {
 		let (_, tenant) = self.pending(f, &headers, &state).await?;
 		if self.config.status(&tenant).is_none() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 		}
 		let client = ClientConfig {
 			project_id: &self.config.project_id,
@@ -268,14 +269,14 @@ impl SignInProvider for Gcip {
 		let status = self.config.status(&tenant);
 		if let Some(status) = &status {
 			if !self.providers(&tenant).contains(&method) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 			}
 			// An identity first admitted under another status is disabled
 			// before the authority could apply this one's Tenancy Rules.
 			if let Some(existing) = sign_in::existing_identity(f, &signed_in).await?
 				&& admission::reconcile(f, Some(existing), |pool| self.config.status(pool)).await?
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended));
 			}
 			let identity = sign_in::admit(f, &signed_in).await?;
 			admission::record(f, identity.id, &tenant, status.tenant()).await?;
@@ -283,7 +284,7 @@ impl SignInProvider for Gcip {
 				.await;
 		}
 		sign_in::admit(f, &signed_in).await?;
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	}
 }
 

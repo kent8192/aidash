@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::authorization::ExecutionGrantSession;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	identity::execution::{ExecutionPrincipal, TaskOrigin},
 	policy::{PolicyBundle, Resource},
@@ -60,7 +61,7 @@ impl Scope {
 			))));
 		}
 		if self.deny == Some(name) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(())
 	}
@@ -190,6 +191,21 @@ impl ExecutionAdmissionSession for Scope {
 		task.owner = Some(subject.into());
 		Ok(task)
 	}
+	async fn claim_external(
+		&mut self,
+		task: &Task,
+		revision: i64,
+		owner: &str,
+		_: &Entry,
+		_: &ExternalAgentSnapshot,
+	) -> Result<Task> {
+		self.call("claim_external")?;
+		self.claim_args = Some((revision, owner.into()));
+		let mut task = task.clone();
+		task.status = TaskStatus::Claimed;
+		task.owner = Some(owner.into());
+		Ok(task)
+	}
 	async fn claimed_run(&mut self, _: Uuid) -> Result<Uuid> {
 		self.call("run")?;
 		Ok(Uuid::from_u128(3))
@@ -313,6 +329,40 @@ async fn admitted_task_retains_credential_chain_revision_and_browser_origin(
 		2
 	);
 }
+/// The Task must name the seat as its executor, because the Run's Home compares
+/// every later claim, transition and completion with `executor_subject`. The
+/// grant still carries only the requester's chain (ADR 0252 §1).
+#[tokio::test]
+async fn an_external_seat_owns_its_task_without_joining_the_subject_chain() {
+	let mut s = Scope::new();
+	s.entry = serde_json::from_value(json!({
+		"id":"claude-ext","version":"1.0.0","kind":"external_agent","name":{},"description":{},
+		"config":{"harness":"claude_code"}
+	}))
+	.unwrap();
+	s.subjects = vec!["root".into(), "delegator".into()];
+	let seat = ExternalAgentSnapshot {
+		entry: EntityRef {
+			id: "claude-ext".into(),
+			version: "1.0.0".into(),
+		},
+		harness: aidash_domain::external_agent::Harness::ClaudeCode,
+		model: None,
+		guidance: None,
+		auth_mode: aidash_domain::external_agent::ExternalAgentAuthMode::SubscriptionOAuth,
+		authorization: aidash_domain::external_agent::ExternalAgentAuthorizationBasis::DirectSeat {
+			seat_id: "worker".into(),
+			topology_revision: 1,
+		},
+	};
+	let task = admit_external_seat(&mut s, Uuid::from_u128(1), None, &seat, false)
+		.await
+		.unwrap();
+	let executor = qualified_agent(&node(), "claude-ext", "1.0.0");
+	assert_eq!(task.owner.as_deref(), Some(executor.as_str()));
+	assert_eq!(s.claim_args, Some((7, executor)));
+	assert_eq!(s.grants[0].subject_chain, ["root", "delegator"]);
+}
 #[rstest]
 #[case(TaskStatus::Claimed)]
 #[case(TaskStatus::Running)]
@@ -345,7 +395,7 @@ async fn denied_admission_never_claims_or_binds_a_run(#[case] denial: &'static s
 	s.deny = Some(denial);
 	assert!(matches!(
 		admit(&mut s, Uuid::from_u128(1), None, &agent(), true).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert!(s.claim_args.is_none());
 	assert!(s.grants.is_empty());
@@ -379,11 +429,14 @@ async fn adapter_failure_is_preserved_and_stops_following_effects(#[case] bounda
 	assert_eq!(s.calls.last().map(String::as_str), Some(boundary));
 }
 #[rstest]
-#[case("missing_task")]
-#[case("agent_subject")]
-#[case("inactive")]
+#[case("missing_task", ForbiddenReason::ThreadVisibilityDenied)]
+#[case("agent_subject", ForbiddenReason::CapabilityUnapproved)]
+#[case("inactive", ForbiddenReason::CapabilityUnapproved)]
 #[tokio::test]
-async fn missing_authority_cannot_allocate_work(#[case] kind: &str) {
+async fn missing_authority_cannot_allocate_work(
+	#[case] kind: &str,
+	#[case] expected: ForbiddenReason,
+) {
 	let mut s = Scope::new();
 	match kind {
 		"missing_task" => s.task = None,
@@ -393,7 +446,7 @@ async fn missing_authority_cannot_allocate_work(#[case] kind: &str) {
 	};
 	assert!(matches!(
 		admit(&mut s, Uuid::from_u128(1), None, &agent(), false).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(reason)) if reason == expected
 	));
 	assert!(s.grants.is_empty());
 	assert!(s.claim_args.is_none());

@@ -15,6 +15,7 @@ use uuid::Uuid;
 pub trait PodAdmission: Send + Sync {
 	async fn ensure(
 		&self,
+		outside: &mut crate::OutsideTx,
 		context: &PodContext,
 	) -> super::execution_pod::Result<super::execution_pod::PodReceipt>;
 
@@ -37,17 +38,23 @@ pub struct PodContext {
 	pub admission: Option<Arc<dyn PodAdmission>>,
 	/// Recomputed from the Scratch Space's current settings, never stored.
 	pub settings: ExecutionPodSettings,
-	/// An egress credential issued for this Run and Scratch Space (ADR 0136).
+	/// The Run Credential for this Run and Scratch Space (ADR 0136). A server
+	/// process reuses one per Run, but another process or a later call may
+	/// carry another, so it never identifies a command (#1822).
 	pub credential: Option<EgressCredential>,
 	/// The Run's Agent Browser credential (ADR 0163): the same Run, but every
-	/// host the Deployment and Tenant allow. Only the browser process gets it.
+	/// host the Deployment and Tenant allow. Only the browser process gets it;
+	/// empty in every other context (#1822).
 	pub browser_credential: String,
 }
 impl PodContext {
-	pub async fn ensure(&self) -> super::execution_pod::Result<super::execution_pod::PodReceipt> {
+	pub async fn ensure(
+		&self,
+		outside: &mut crate::OutsideTx,
+	) -> super::execution_pod::Result<super::execution_pod::PodReceipt> {
 		match &self.admission {
-			Some(admission) => admission.ensure(self).await,
-			None => self.runtime.ensure(&self.settings).await,
+			Some(admission) => admission.ensure(outside, self).await,
+			None => self.runtime.ensure(outside, &self.settings).await,
 		}
 	}
 
@@ -95,6 +102,8 @@ pub struct PodOperation {
 }
 
 /// The capability worker's view of Pod operations. Every call commits on its own.
+/// The calls that open a transaction borrow the worker's token: a sweep already
+/// runs under a root, and one task holds one token (ADR 0234).
 #[async_trait]
 pub trait PodOperationRepository: Send + Sync {
 	/// Active Pod operations, oldest update first, at most a small batch.
@@ -110,10 +119,15 @@ pub trait PodOperationRepository: Send + Sync {
 		))
 	}
 	/// The Pod this operation runs in, with its Run's credential.
-	async fn context(&self, operation: &PodOperation) -> Result<PodContext>;
+	async fn context(
+		&self,
+		outside: &mut crate::OutsideTx,
+		operation: &PodOperation,
+	) -> Result<PodContext>;
 	/// Recover a previously admitted Background receipt after its Space or authority ended.
 	async fn background_after_context_lost(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_operation: &PodOperation,
 	) -> Result<Option<CommandResult>> {
 		Ok(None)
@@ -122,14 +136,22 @@ pub trait PodOperationRepository: Send + Sync {
 	/// admission seen by the caller. This includes refusals and cancellation.
 	async fn save_attempt(
 		&self,
+		outside: &mut crate::OutsideTx,
 		operation: &PodOperation,
 		state: &str,
 		result: &Value,
 	) -> Result<bool> {
-		self.save(operation.id, &operation.state, state, result)
+		self.save(outside, operation.id, &operation.state, state, result)
 			.await
 	}
 	/// Record a new state and result, only while the row is still in `expected`.
 	/// Returns whether it was written.
-	async fn save(&self, id: Uuid, expected: &str, state: &str, result: &Value) -> Result<bool>;
+	async fn save(
+		&self,
+		outside: &mut crate::OutsideTx,
+		id: Uuid,
+		expected: &str,
+		state: &str,
+		result: &Value,
+	) -> Result<bool>;
 }

@@ -3,6 +3,9 @@
 //! takes it, keyed by the Task's Thread.
 use crate::native_database::{DatabaseFixture, database};
 use aidash_server::{database::native, domain::NewTask, store::Store};
+use reinhardt::query::{
+	Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+};
 use rstest::rstest;
 use serde_json::json;
 use std::time::Duration;
@@ -57,30 +60,56 @@ async fn insert_copy(
 		.collect::<Vec<_>>()
 		.join(",");
 	let parent = parent.map_or("NULL".to_owned(), |parent| format!("'{parent}'"));
-	native::query(&format!(
-		"INSERT INTO tasks SELECT (jsonb_populate_record(t, jsonb_build_object(\
-		 'id', '{id}'::uuid, 'parent_id', {parent}::uuid, \
-		 'dependencies', ARRAY[{list}]::uuid[], 'idempotency_key', NULL))).* \
-		 FROM tasks AS t WHERE t.id = '{source}'"
-	))
-	.execute(&mut **tx)
+	let source_query = reinhardt::query::Query::select()
+		.expr(reinhardt::query::Expr::cust(format!(
+			"(jsonb_populate_record(t, jsonb_build_object(\
+			 'id', '{id}'::uuid, 'parent_id', {parent}::uuid, \
+			 'dependencies', ARRAY[{list}]::uuid[], 'idempotency_key', NULL))).*"
+		)))
+		.from_as(
+			reinhardt::query::Alias::new("tasks"),
+			reinhardt::query::Alias::new("t"),
+		)
+		.and_where(
+			reinhardt::query::Expr::col((
+				reinhardt::query::Alias::new("t"),
+				reinhardt::query::Alias::new("id"),
+			))
+			.eq(reinhardt::query::Expr::value(source)),
+		)
+		.to_owned();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut **tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		aidash_server::database::lock_order::LockKey::Uuid(id),
+		None,
+		|insert| {
+			insert.from_subquery(source_query);
+		},
+	)
 	.await
 	.unwrap();
 	id
 }
 
-/// Waits until some statement waits for a lock.
-async fn blocked(store: &Store) {
+async fn blocked_by_insert(inserting: &mut native::Transaction, updater: i32) {
+	let blockers = SimpleExpr::FunctionCall(
+		"pg_blocking_pids".into_iden(),
+		vec![Expr::value(updater).into()],
+	);
+	let query = Query::select()
+		.expr(
+			SimpleExpr::FunctionCall("pg_backend_pid".into_iden(), vec![])
+				.eq(SimpleExpr::FunctionCall("ANY".into_iden(), vec![blockers])),
+		)
+		.to_string(PostgresQueryBuilder);
 	tokio::time::timeout(Duration::from_secs(10), async {
 		loop {
-			let waiting: i64 = sqlx::query_scalar(
-				"SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
-				 AND datname = current_database()",
-			)
-			.fetch_one(store.pool.fixture_driver())
-			.await
-			.unwrap();
-			if waiting > 0 {
+			if native::query_scalar::<bool>(&query)
+				.scalar_one(&mut **inserting)
+				.await
+				.unwrap()
+			{
 				return;
 			}
 			tokio::time::sleep(Duration::from_millis(20)).await;
@@ -110,12 +139,35 @@ async fn a_new_task_and_a_save_that_keeps_its_edges_take_no_hierarchy_key(
 	// Act: a new Task, then a save that rewrites every edge column unchanged.
 	insert_copy(&mut tx, first.id, None, &[first.id]).await;
 	let inserted = hierarchy_keys(&mut tx).await;
-	native::query(&format!(
-		"UPDATE tasks SET parent_id = parent_id, dependencies = dependencies, \
-		 thread_id = thread_id, title = title WHERE id = '{}'",
-		first.id
-	))
-	.execute(&mut *tx)
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(first.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("parent_id"),
+					reinhardt::query::Expr::col("parent_id"),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("dependencies"),
+					reinhardt::query::Expr::col("dependencies"),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("thread_id"),
+					reinhardt::query::Expr::col("thread_id"),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("title"),
+					reinhardt::query::Expr::col("title"),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(first.id)),
+				);
+		},
+	)
 	.await
 	.unwrap();
 	let unchanged = hierarchy_keys(&mut tx).await;
@@ -123,16 +175,28 @@ async fn a_new_task_and_a_save_that_keeps_its_edges_take_no_hierarchy_key(
 		.create_task(&scope, thread.id, &task(), "deployment_administrator", None)
 		.await
 		.unwrap();
-	native::query(&format!(
-		"UPDATE tasks SET dependencies = ARRAY['{}']::uuid[] WHERE id = '{}'",
-		second.id, first.id
-	))
-	.execute(&mut *tx)
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(first.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("dependencies"),
+					reinhardt::query::Expr::cust(format!("ARRAY['{}']::uuid[]", second.id)),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(first.id)),
+				);
+		},
+	)
 	.await
 	.unwrap();
 	let changed = hierarchy_keys(&mut tx).await;
 	// Assert
-	assert_eq!(inserted, 0, "an INSERT takes no hierarchy key");
+	assert_eq!(inserted, 0, "a parentless INSERT takes no hierarchy key");
 	assert_eq!(unchanged, 0, "an unchanged edge takes no hierarchy key");
 	assert_eq!(changed, 1, "a changed edge takes its Thread's key");
 	tx.rollback().await.unwrap();
@@ -167,10 +231,23 @@ async fn hierarchy_keys_of_two_threads_do_not_wait_for_each_other(
 		.await
 		.unwrap();
 	for (tx, (a, b)) in [(&mut first, changed[0]), (&mut second, changed[1])] {
-		native::query(&format!(
-			"UPDATE tasks SET dependencies = ARRAY['{b}']::uuid[] WHERE id = '{a}'"
-		))
-		.execute(&mut **tx)
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut **tx,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(a)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(
+						reinhardt::query::Alias::new("dependencies"),
+						reinhardt::query::Expr::cust(format!("ARRAY['{b}']::uuid[]")),
+					)
+					.and_where(
+						reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(a)),
+					);
+			},
+		)
 		.await
 		.unwrap();
 	}
@@ -196,11 +273,23 @@ async fn an_edge_to_an_uncommitted_task_is_refused(#[future] database: DatabaseF
 	let mut updating = database.begin_in(&scope).await;
 	let edge = tokio::time::timeout(
 		Duration::from_secs(5),
-		native::query(&format!(
-			"UPDATE tasks SET dependencies = ARRAY['{n}']::uuid[] WHERE id = '{}'",
-			x.id
-		))
-		.execute(&mut *updating),
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *updating,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(x.id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(
+						reinhardt::query::Alias::new("dependencies"),
+						reinhardt::query::Expr::cust(format!("ARRAY['{n}']::uuid[]")),
+					)
+					.and_where(
+						reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(x.id)),
+					);
+			},
+		),
 	)
 	.await
 	.expect("an edge to an uncommitted row does not wait");
@@ -242,18 +331,44 @@ async fn a_new_task_with_a_parent_and_dependencies_serializes_with_a_closing_edg
 	let keys = hierarchy_keys(&mut inserting).await;
 	// Act: the closing edge D -> P, while the INSERT is open.
 	let mut updating = database.begin_in(&scope).await;
+	let updater = native::query_scalar::<i32>(
+		&Query::select()
+			.expr(SimpleExpr::FunctionCall(
+				"pg_backend_pid".into_iden(),
+				vec![],
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *updating)
+	.await
+	.unwrap();
 	let edge = async {
-		native::query(&format!(
-			"UPDATE tasks SET dependencies = ARRAY['{}']::uuid[] WHERE id = '{}'",
-			parent.id, dependency.id
-		))
-		.execute(&mut *updating)
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *updating,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				dependency.id,
+			)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(
+						reinhardt::query::Alias::new("dependencies"),
+						reinhardt::query::Expr::cust(format!("ARRAY['{}']::uuid[]", parent.id)),
+					)
+					.and_where(
+						reinhardt::query::Expr::col("id")
+							.eq(reinhardt::query::Expr::value(dependency.id)),
+					);
+			},
+		)
 		.await
 		.map_err(|error| error.to_string())?;
 		updating.commit().await.map_err(|error| error.to_string())
 	};
 	let insert = async {
-		blocked(&store).await;
+		blocked_by_insert(&mut inserting, updater).await;
 		inserting.commit().await.unwrap();
 	};
 	let (edge, ()) = tokio::time::timeout(Duration::from_secs(20), async {

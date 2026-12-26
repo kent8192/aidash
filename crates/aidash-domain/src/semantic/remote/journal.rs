@@ -131,7 +131,11 @@ pub struct Attempt {
 }
 pub enum Claim {
 	Attempt(Attempt),
-	Ready(Box<super::Receipt>),
+	Ready {
+		receipt: Box<super::Receipt>,
+		/// The fence of the attempt that stored the receipt.
+		fence: i64,
+	},
 }
 pub fn reason(value: Option<&str>) -> Failure {
 	value

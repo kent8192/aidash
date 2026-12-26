@@ -355,6 +355,7 @@ fn delivered_evidence_leaves_out_offloaded_items() {
 fn run_start_memory_is_projected_as_data() {
 	let context = context(vec![ContextEvent::MemoryRecall {
 		sources: vec![],
+		documents: vec![],
 		content: Some(json!({"facts":["prior fact"]})),
 		legacy_unavailable: Default::default(),
 	}]);
@@ -561,7 +562,6 @@ fn a_citation_correction_is_a_marker_until_the_corrected_answer() {
 	// Arrange
 	let correction = ContextEvent::CitationCorrectionRequired {
 		invalid: vec!["ev_unknown".into()],
-		instruction: "Correct the answer once.".into(),
 		through_seq: 3,
 	};
 	let pending = context(vec![
@@ -579,7 +579,7 @@ fn a_citation_correction_is_a_marker_until_the_corrected_answer() {
 	assert_eq!(shape(&pending.history), ["assistant[a]", "tool:a", "state"]);
 	assert_eq!(
 		last_state(&pending),
-		json!({"agent_state": {"step": 3}, "markers": [correction]})
+		json!({"agent_state": {"step": 3}, "markers": [marker_value(&correction)]})
 	);
 	assert_eq!(
 		shape(&corrected.history),
@@ -598,7 +598,6 @@ fn a_citation_correction_survives_turns_that_gather_evidence() {
 	// Arrange: the model reads more evidence before it answers again.
 	let correction = ContextEvent::CitationCorrectionRequired {
 		invalid: vec!["ev_unknown".into()],
-		instruction: "Correct the answer once.".into(),
 		through_seq: 3,
 	};
 	let read = ContextEvent::RunMessageReadRequired {
@@ -620,7 +619,7 @@ fn a_citation_correction_survives_turns_that_gather_evidence() {
 	// correction; the answer without calls answers both.
 	assert_eq!(
 		last_state(&gathering),
-		json!({"agent_state": {"step": 4}, "markers": [correction]})
+		json!({"agent_state": {"step": 4}, "markers": [marker_value(&correction)]})
 	);
 	assert_eq!(last_state(&answered), pinned);
 }
@@ -640,7 +639,6 @@ fn the_unassigned_notice_survives_turns_that_delegate_some_of_the_tasks() {
 				title: "Second".into(),
 			},
 		],
-		instruction: "Hand them over or answer again.".into(),
 	};
 	let delegating = context(vec![
 		assistant(1, "", &["a"]),
@@ -659,7 +657,7 @@ fn the_unassigned_notice_survives_turns_that_delegate_some_of_the_tasks() {
 	// without calls.
 	assert_eq!(
 		last_state(&delegating),
-		json!({"agent_state": {"step": 4}, "markers": [notice]})
+		json!({"agent_state": {"step": 4}, "markers": [marker_value(&notice)]})
 	);
 	assert_eq!(last_state(&answered), pinned);
 }
@@ -669,7 +667,9 @@ fn goal_feedback_survives_turns_with_tools() {
 	// Arrange: the refused candidate opened no Model Turn; the model edits
 	// files before it answers again.
 	let repair = ContextEvent::GoalFeedback {
-		instruction: "Repair the files, then answer again.".into(),
+		notice: crate::agent_result::GoalNotice::AnswerInvalid {
+			error: "attachments is not an array".into(),
+		},
 	};
 	let repairing = context(vec![
 		assistant(1, "", &["a"]),
@@ -698,7 +698,7 @@ fn goal_feedback_survives_turns_with_tools() {
 	);
 	assert_eq!(
 		last_state(&repairing),
-		json!({"agent_state": {"step": 5}, "markers": [repair]})
+		json!({"agent_state": {"step": 5}, "markers": [marker_value(&repair)]})
 	);
 	assert_eq!(last_state(&answered), pinned);
 }
@@ -897,7 +897,7 @@ fn request(native: NativeContext, breakpoints: bool) -> crate::provider::ModelRe
 	crate::provider::ModelRequest {
 		instructions: "Do the task".into(),
 		context: crate::provider::ModelContext::Native(native),
-		max_output_tokens: 100,
+		max_output_tokens: Some(100),
 		cache_breakpoints: breakpoints,
 		..Default::default()
 	}
@@ -1213,14 +1213,14 @@ fn responses_reasoning_items_lead_their_turn_and_stay_off_chat() {
 	assert_eq!(input[2]["role"], "assistant");
 	assert_eq!(input[3]["type"], "function_call");
 	assert!(!request.input_body().to_string().contains("enc-1"));
-	// The request estimate counts the replayed items.
+	// The projection includes the replayed items.
 	let mut without = request.clone();
 	if let crate::provider::ModelContext::Native(native) = &mut without.context
 		&& let NativeMessage::Assistant { reasoning, .. } = &mut native.history[0]
 	{
 		*reasoning = None;
 	}
-	assert!(request.byte_estimate().basis > without.byte_estimate().basis + 60);
+	assert!(request.projection_bytes() > without.projection_bytes() + 60);
 }
 
 /// Contexts recorded before #942 have no reasoning field and still load;
@@ -1606,16 +1606,17 @@ fn page_images_replay_at_their_tool_result_in_all_transports() {
 	*media = Some(Box::new(MediaReference {
 		selection: ModelMedia::PageImage(PageImageSelection {
 			visual: None,
-			thread_attachment: None,
 			page_image: "a".repeat(64),
 			page: 12,
-			source_path: "books/x.pdf".into(),
+			origin: crate::media::PageImageOrigin::Reference {
+				path: "books/x.pdf".into(),
+			},
 			source_digest: "b".repeat(64),
-			drive_entry: None,
-			reference_document: None,
 		}),
 		name: "Page 12 of books/x.pdf".into(),
 		audio: false,
+		unavailable: false,
+		format: None,
 	}));
 	let key = run.history[1].media().next().unwrap().key;
 	let build = |run: &Context| ModelRequest {
@@ -1706,6 +1707,8 @@ fn run_message_attachment_stays_inside_its_evidence_message() {
 				}),
 				name: "capture.png".into(),
 				audio: false,
+				unavailable: false,
+				format: None,
 			},
 		)],
 	);

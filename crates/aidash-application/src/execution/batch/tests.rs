@@ -20,6 +20,13 @@ struct Fake {
 }
 #[async_trait]
 impl ExecutionTool for Fake {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		_replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		aidash_domain::agent_result::AgentResult::Done { data: receipt }
+	}
 	fn specification(&self) -> ToolSpec {
 		unreachable!("planning never reads specifications")
 	}
@@ -29,10 +36,29 @@ impl ExecutionTool for Fake {
 	fn replay_safe(&self) -> bool {
 		self.contract.replay_safe()
 	}
-	async fn invoke(&self, _: &Run, _: Value, _: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Run,
+		_: Value,
+		_: &str,
+	) -> Result<Value> {
 		unreachable!("planning never dispatches")
 	}
-	fn concurrent_call(&self, _: &Value) -> Option<ConcurrentCall> {
+	fn concurrent_call(&self, input: &Value) -> Option<ConcurrentCall> {
+		if self.contract.behavior.concurrency
+			== aidash_domain::tool::concurrency::Concurrency::MemoryEdit
+		{
+			use aidash_domain::tool::concurrency::{ReadCeilings, core_call};
+			return core_call(
+				"memory_amend",
+				input,
+				ReadCeilings {
+					read_bytes: 1024,
+					search_bytes: 1024,
+				},
+			);
+		}
 		self.claims.clone().map(|claims| ConcurrentCall {
 			claims,
 			output_bytes: self.output_bytes,
@@ -71,6 +97,7 @@ fn tools() -> Tools {
 			ResourceClaim::exclusive(Resource::PinnedSkills),
 		]),
 	);
+	add("edit", "memory_amend", None);
 	add("media", "file_read", None);
 	add(
 		"patch",
@@ -238,4 +265,43 @@ fn calls_whose_arguments_did_not_parse_end_the_batch(#[case] broken: usize, #[ca
 	assert!(calls[broken].unparsed_arguments().is_some());
 	let planned = plan_tool_batch(&Context::default(), &calls, 0, &tools(), None, 8, ROOMY);
 	assert_eq!(planned, end);
+}
+
+#[test]
+fn memory_amend_batches_distinct_paths_and_stops_before_confirmation() {
+	let mut edits = calls(&["edit", "edit", "edit"]);
+	for (call, path) in edits.iter_mut().zip(["a", "b", "a"]) {
+		call.arguments = json!({"scope":"personal","path":path,"operation":"append_amendment"});
+	}
+	let plan = |calls: &[ToolCall]| {
+		plan_tool_batch(&Context::default(), calls, 0, &tools(), None, 8, ROOMY)
+	};
+	assert_eq!(plan(&edits), 2);
+	let mut mixed = calls(&["read", "edit"]);
+	mixed[1].arguments = edits[0].arguments.clone();
+	assert_eq!(plan(&mixed), 0);
+	mixed.reverse();
+	assert_eq!(plan(&mixed), 0);
+	edits[1].arguments["operation"] = json!("propose_verification");
+	assert_eq!(plan(&edits), 0);
+	use aidash_domain::{registry::bindings::QualifiedRef, tool::ToolIdentity};
+	let builtin = builtin_contract("memory_amend").unwrap();
+	let mut descriptor = builtin.clone();
+	descriptor.identity = ToolIdentity::Descriptor(QualifiedRef::builtin("home", "memory_amend"));
+	for contract in [builtin, descriptor] {
+		let contract = contract.for_call(&edits[1].arguments);
+		let id = uuid::Uuid::new_v4();
+		let output = json!({"human_request_id":id});
+		let result = crate::execution::decode_continuation(
+			&contract,
+			&output,
+			&edits[1].arguments,
+			aidash_domain::WaitReceipt::for_call(false, "memory_amend"),
+		)
+		.unwrap();
+		assert_eq!(
+			result,
+			aidash_domain::ToolContinuation::AwaitHuman { request_id: id }
+		);
+	}
 }

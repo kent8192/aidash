@@ -15,7 +15,7 @@ use crate::apps::identity::serializers::tenants::{
 };
 use crate::apps::identity::services::http_auth::bearer;
 use crate::apps::workspaces::serializers::tasks::PageQuery;
-use crate::authorization::{access::NativeAccess, identity::Actor};
+use crate::authorization::identity::Actor;
 use crate::database::native::Pool;
 use crate::federation::Federation;
 use crate::http::validate;
@@ -113,7 +113,9 @@ impl Tenants {
 		let desktop = crate::apps::identity::repositories::desktop::access_token(headers).is_some();
 		if !desktop && let Some(token) = bearer(headers) {
 			if !super::deployment_administrator_token::recognizes(token) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			}
 			let origin = super::deployment_administrator_token::origin(f, token).await?;
 			return Ok((Creator::DeploymentAdministrator(origin.identity_id), origin));
@@ -121,7 +123,9 @@ impl Tenants {
 		let config = required_config(f)?;
 		let session = session_from_headers(f, headers).await?;
 		if !csrf_allowed(config, headers, &session, &Method::POST) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		let identity = session.identity_id();
 		let context = headers
@@ -163,21 +167,34 @@ impl Tenants {
 					tenants::lock_creator(tx, identity).await?;
 					// Locked as Personal Tenant provisioning locks it: a
 					// disablement committing meanwhile waits, or is seen here.
-					let account = DashboardIdentity::objects()
-						.filter(DashboardIdentity::field_id().eq(identity))
-						.select_for_update()
-						.all_with_executor(tx)
-						.await
-						.map_err(reinhardt::core::exception::Error::from)?
-						.pop()
-						.ok_or(Error::Unauthorized)?;
+					let account = crate::database::lock_order::queries::query_optional_model::<
+						DashboardIdentity,
+					>(
+						tx,
+						crate::database::lock_order::LockResource::DashboardIdentities,
+						vec![crate::database::lock_order::LockKey::Uuid(identity)],
+						crate::database::lock_order::LockMode::Update,
+						None,
+						reinhardt::query::Query::select()
+							.column(reinhardt::query::ColumnRef::Asterisk)
+							.from(reinhardt::query::Alias::new(DashboardIdentity::table_name()))
+							.and_where(reinhardt::query::ExprTrait::eq(
+								reinhardt::query::Expr::col("id"),
+								reinhardt::query::Expr::value(identity),
+							))
+							.to_owned(),
+					)
+					.await?
+					.ok_or(Error::Unauthorized)?;
 					if account.disabled_at.is_some()
 						|| !f
 							.config
 							.dashboard_policy()
 							.is_some_and(|policy| policy.unrestricted(&account.issuer))
 					{
-						return Err(Error::Forbidden);
+						return Err(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::ActorNotAllowed,
+						));
 					}
 					// The session, after the identity as at the write boundary:
 					// a logout committing meanwhile waits, or is seen here.
@@ -197,7 +214,9 @@ impl Tenants {
 	/// a subject of one Tenant never enumerates the others.
 	pub(crate) async fn list(&self, actor: Actor, page: PageQuery) -> Result<Vec<TenantRecord>> {
 		if !matches!(actor, Actor::DeploymentAdministrator) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::DeploymentAdministratorList);
 		let (tenants, mut deletions, now) = self
@@ -233,7 +252,9 @@ impl Tenants {
 		// A desktop session is accepted as by ordinary Tenant creation;
 		// `csrf_allowed` requires its access token.
 		if !csrf_allowed(config, &headers, &session, &Method::POST) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		let origin = BrowserOrigin::unmapped(config, &session);
 		let identity = session.identity_id();
@@ -250,7 +271,9 @@ impl Tenants {
 				.dashboard_policy()
 				.is_some_and(|policy| policy.provisions_personal(&account.issuer))
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		Ok(personal_tenant::recreate(
 			&f.store.pool,
@@ -266,6 +289,7 @@ impl Tenants {
 	/// a browser Mapping, in the transaction that checks the authority.
 	pub(crate) async fn relabel(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -274,46 +298,51 @@ impl Tenants {
 		validate(&input)?;
 		aidash_domain::policy::identifier(&tenant)?;
 		let (Actor::Subject(identity), Some(origin)) = (actor, origin) else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		if identity.tenant != tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
-		let mut access = NativeAccess::begin(&self.runtime.store, &identity).await?;
-		let resource = Resource {
-			tenant: tenant.clone(),
-			kind: "tenant".into(),
-			id: tenant.clone(),
-			attributes: json!({}),
-		};
-		if let Err(error) = access.require(&resource, TENANT_UPDATE).await {
-			return access.finish(Err(error)).await;
-		}
-		let result = async {
-			let (tx, _) = access.tenant_transaction();
-			let label = tenants::relabel(tx, &tenant, &input.label).await?;
-			AdministrationActor::Identity {
-				identity: origin.identity_id,
-				mapping: origin.mapping_id,
-			}
-			.record(
-				tx,
-				AdministrationEvent {
-					action: TENANT_UPDATE,
-					identity: None,
-					registration: None,
-					mapping: None,
-					tenant: Some(&tenant),
-					// The event concerns the Tenant; who acted is in the actor.
-					subject: None,
-					invitation: None,
-				},
-			)
-			.await?;
-			Ok::<_, Error>(label)
-		}
-		.await;
-		let label = access.finish(result).await?;
+		let label = crate::authorization::access::Access::scoped(
+			outside,
+			&self.runtime.store,
+			&identity,
+			async |access| {
+				let resource = Resource {
+					tenant: tenant.clone(),
+					kind: "tenant".into(),
+					id: tenant.clone(),
+					attributes: json!({}),
+				};
+				access.require(&resource, TENANT_UPDATE).await?;
+				let tx = access.tx.as_mut();
+				let label = tenants::relabel(tx, &tenant, &input.label).await?;
+				AdministrationActor::Identity {
+					identity: origin.identity_id,
+					mapping: origin.mapping_id,
+				}
+				.record(
+					tx,
+					AdministrationEvent {
+						action: TENANT_UPDATE,
+						identity: None,
+						registration: None,
+						mapping: None,
+						tenant: Some(&tenant),
+						// The event concerns the Tenant; who acted is in the actor.
+						subject: None,
+						invitation: None,
+					},
+				)
+				.await?;
+				Ok(label)
+			},
+		)
+		.await?;
 		Ok(TenantLabel {
 			name: tenant,
 			label,
