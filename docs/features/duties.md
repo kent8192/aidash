@@ -368,6 +368,11 @@ skipped with the reason "caused by the Duty's own Task", and no event past
 depth 8. An event to another Tenant carries no cause, so a loop across Tenants
 is bounded only by each Duty's Budget.
 
+If `node_id` names the Run's own Node, `duty_notify` rejects the call before
+sending an event. The Agent receives `duty_notify_same_node` with
+`may_have_run: false`. The address includes the Deployment, so a Node with
+the same name in another Deployment is a different destination.
+
 `event_emit` and `event_cancel` (under `core.duties@1`, bound explicitly like
 `duty_notify`) emit durable `topic` or `delayed` events inside the Tenant after
 verifying `node.use` on the target Node (#1656). Calls keep `replay_safe = false`
