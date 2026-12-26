@@ -1,6 +1,6 @@
 //! Strict add/update/delete grammar frozen against openai/codex
 //! b35a7afbe83d72af4607c67732ab4dade38bacb7 (codex-rs/apply-patch/src/parser.rs).
-use crate::{Error, Result};
+use crate::{Error, Result, capabilities::faults::PodFault};
 use std::collections::BTreeSet;
 pub struct Edit {
 	pub path: String,
@@ -19,7 +19,7 @@ pub struct Chunk {
 	pub eof: bool,
 }
 fn malformed() -> Error {
-	Error::Invalid("INVALID_PATCH_GRAMMAR".into())
+	PodFault::PatchGrammar.into()
 }
 pub fn parse(text: &str) -> Result<Vec<Edit>> {
 	let lines: Vec<_> = text.lines().collect();
@@ -43,7 +43,7 @@ pub fn parse(text: &str) -> Result<Vec<Edit>> {
 		};
 		crate::registry::rules::validate_path(path)?;
 		if !seen.insert(path) {
-			return Err(Error::Invalid("DUPLICATE_PATCH_PATH".into()));
+			return Err(PodFault::DuplicatePatchPath { path: path.into() }.into());
 		}
 		let change = match mode {
 			0 => {
@@ -127,10 +127,7 @@ pub fn parse_delete_only(text: &str) -> Result<Vec<String>> {
 		match edit.change {
 			Change::Delete => paths.push(edit.path),
 			Change::Add(_) | Change::Update(_) => {
-				return Err(Error::Invalid(format!(
-					"PATCH_DELETE_ONLY_REQUIRED: {} cannot add or modify files during a storage write hold",
-					edit.path
-				)));
+				return Err(PodFault::PatchDeleteOnlyRequired { path: edit.path }.into());
 			}
 		}
 	}

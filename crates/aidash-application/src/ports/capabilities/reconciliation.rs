@@ -80,7 +80,9 @@ pub trait OperationReconciliationRepository: Send + Sync {
 		_source: &crate::external_agent::ResolvedMaterial,
 		_offset: u64,
 	) -> Result<Vec<u8>> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn retain_external_artifacts(
 		&self,
@@ -90,7 +92,9 @@ pub trait OperationReconciliationRepository: Send + Sync {
 		_job: Uuid,
 		_files: &[crate::external_agent::TransferFile],
 	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// Pre-validate the Claude API key Tenant Secret outside any database
 	/// transaction (ADR 0234).
@@ -190,7 +194,9 @@ pub trait OperationReconciliationScope: Send {
 	/// Verify active `agent.execute` Catalog Approval and pinned installation for
 	/// a direct External Agent seat without requiring `permits(TOOL)` (ADR 0252).
 	async fn require_external_agent_seat(&mut self) -> Result<()> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn set_area(&mut self, state: &str) -> Result<()>;
 	async fn persist(&mut self, operation: &Snapshot) -> Result<()>;
@@ -204,7 +210,9 @@ pub trait OperationReconciliationScope: Send {
 		_exchange: Uuid,
 		_records: Vec<Value>,
 	) -> Result<()> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn open_external_agent_sign_in(
 		&mut self,
@@ -212,7 +220,9 @@ pub trait OperationReconciliationScope: Send {
 		_job: Uuid,
 		_harness: &str,
 	) -> Result<Uuid> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// Claim the account's one sign-in for `job`. A sign-in that another job
 	/// already drives serves this Operation too, so only its owner asks a person.

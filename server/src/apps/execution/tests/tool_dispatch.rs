@@ -15,6 +15,7 @@ mod personal_credentials;
 
 use aidash_application::tenancy::TenancyScope;
 use aidash_application::tenant_secrets::{Put, SecretCallGrant, SecretCalls, SecretRoute};
+use aidash_domain::agent_result::{AgentResult, AgentStatus, outside_body};
 use aidash_server::{
 	domain::{NewTask, Run},
 	federation::Home,
@@ -197,6 +198,15 @@ fn failed_status(result: aidash_server::Result<Value>, status: u16) -> Value {
 	value
 }
 
+/// What the model is told for a transport's receipt: its status and its code (#2199).
+fn told(value: &Value) -> (AgentStatus, String) {
+	let result = AgentResult::from_transport(value.clone());
+	let code = result
+		.explanation()
+		.map(|explanation| explanation.code().as_str().to_owned());
+	(result.status(), code.unwrap_or_default())
+}
+
 /// Not delivered: the harness retries the call under the same key.
 fn not_delivered(result: aidash_server::Result<Value>) -> Option<Duration> {
 	match result {
@@ -247,7 +257,7 @@ async fn an_http_tool_sends_its_tenant_secret_as_a_bearer_only_to_its_endpoint(
 		.call(&moved, json!({"order":"o-2"}), "secret-call-2")
 		.await;
 	// Assert
-	assert_eq!(result, json!({"done":true}));
+	assert_eq!(result, outside_body(json!({"done":true})));
 	let call = &server.calls_to("/effect").all()[0];
 	assert_eq!(call.headers["authorization"], format!("Bearer {CANARY}"));
 	assert_eq!(call.headers["idempotency-key"], "secret-call-1");
@@ -506,6 +516,10 @@ async fn http_outcomes_split_failed_not_delivered_and_uncertain_calls(
 		"the model reads the tool's own refusal: {value}"
 	);
 	assert_eq!(
+		told(&value),
+		(AgentStatus::Failed, "tool_http_status".into())
+	);
+	assert_eq!(
 		not_delivered(call("/busy", "unsafe", "busy").await),
 		Some(Duration::from_secs(7)),
 		"429 is retried at the time the tool asks for"
@@ -519,6 +533,10 @@ async fn http_outcomes_split_failed_not_delivered_and_uncertain_calls(
 	assert_eq!(
 		value["error"]["message"], MAY_HAVE_STARTED,
 		"a 5xx of an Unsafe tool fails at once and says the change may have started"
+	);
+	assert_eq!(
+		told(&value),
+		(AgentStatus::Uncertain, "tool_http_status".into())
 	);
 	assert_eq!(
 		not_delivered(call("/broken", "idempotent", "broken-idempotent").await),
@@ -544,10 +562,14 @@ async fn http_outcomes_split_failed_not_delivered_and_uncertain_calls(
 			.unwrap(),
 		..private
 	};
+	let value = d.call(&unpermitted, json!({}), "private").await.unwrap();
 	assert_eq!(
-		d.call(&unpermitted, json!({}), "private").await.unwrap()["error"]["kind"],
-		"outbound_policy",
+		value["error"]["kind"], "outbound_policy",
 		"a non-public address the Deployment does not permit is a Failed call"
+	);
+	assert_eq!(
+		told(&value),
+		(AgentStatus::Rejected, "outbound_policy".into())
 	);
 	assert_eq!(
 		calls_to(&server, "/busy"),
@@ -699,6 +721,11 @@ async fn mcp_outcomes_split_failed_not_delivered_and_uncertain_calls(
 			.unwrap()
 			.contains("lookup refused this query")
 	);
+	// Code -32000 does not say the request was not run, and the tool is unsafe to replay.
+	assert_eq!(
+		told(&value),
+		(AgentStatus::Uncertain, "tool_protocol_error".into())
+	);
 	let value = d
 		.call(&unsafe_tool, json!({"mode":"tool_error"}), "tool-error")
 		.await
@@ -706,6 +733,10 @@ async fn mcp_outcomes_split_failed_not_delivered_and_uncertain_calls(
 	assert!(
 		value.to_string().contains("no such record"),
 		"a tool's own error result reaches the model: {value}"
+	);
+	assert_eq!(
+		told(&value),
+		(AgentStatus::Failed, "tool_reported_error".into())
 	);
 	assert_eq!(
 		not_delivered(d.call(&unsafe_tool, json!({"mode":"busy"}), "busy").await),
@@ -717,6 +748,10 @@ async fn mcp_outcomes_split_failed_not_delivered_and_uncertain_calls(
 		500,
 	);
 	assert_eq!(value["error"]["message"], MAY_HAVE_STARTED);
+	assert_eq!(
+		told(&value),
+		(AgentStatus::Uncertain, "tool_http_status".into())
+	);
 	not_delivered(
 		d.call(&idempotent, json!({"mode":"broken"}), "broken-idempotent")
 			.await,

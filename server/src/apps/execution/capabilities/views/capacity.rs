@@ -35,7 +35,7 @@ pub async fn outages(
 ) -> ViewResult<Response> {
 	if !matches!(actor, Actor::DeploymentAdministrator) {
 		return crate::http::json::<Vec<super::super::serializers::capacity::OutageRow>>(Err(
-			crate::Error::Forbidden,
+			crate::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ActorNotAllowed),
 		));
 	}
 	crate::http::json(
@@ -67,7 +67,9 @@ pub async fn allocations(
 	crate::http::json::<Vec<AllocationHealth>>(
 		async {
 			if !matches!(actor, Actor::DeploymentAdministrator) {
-				return Err(crate::Error::Forbidden);
+				return Err(crate::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			}
 			let store = &service.runtime.store;
 			if store.capabilities.0.runner.is_none() {

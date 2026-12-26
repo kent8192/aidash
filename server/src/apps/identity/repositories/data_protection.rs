@@ -94,7 +94,7 @@ pub(crate) async fn current(
 				.get("tenant")
 				.map_err(reinhardt::core::exception::Error::from)?;
 			if visited.len() == 1 && !context.tenant.is_empty() && tenant != context.tenant {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::WrongScope));
 			}
 			tenants.insert(tenant);
 			let task: uuid::Uuid = row
@@ -405,7 +405,9 @@ pub(crate) async fn record_plan_connection(
 	context: &Context,
 ) -> Result<()> {
 	let Some(run) = context.run else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
 	crate::database::labels::work(
 		"plan_disclosure",

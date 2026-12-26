@@ -103,7 +103,9 @@ impl Client {
 const MAX_RESPONSE_BYTES: usize = 12 * 1024 * 1024;
 async fn bounded(mut response: reqwest::Response) -> Result<Vec<u8>> {
 	if matches!(response.status().as_u16(), 401 | 403) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	if !response.status().is_success() {
 		return Err(Error::upstream(
@@ -220,7 +222,9 @@ impl AgentPluginSource for Sources {
 		if request.url.starts_with("marketplace://") {
 			self.marketplace
 				.as_ref()
-				.ok_or(Error::Forbidden)?
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?
 				.fetch(request)
 				.await
 		} else {

@@ -1,5 +1,6 @@
 //! Admission, disclosure and initialization share one transaction across HTTP and workers.
 use crate::{Error, Result, ports::capabilities::sessions::SessionScope};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	RunMetadata, Task,
 	capabilities::sessions::{
@@ -86,13 +87,21 @@ pub async fn authorize_sources(
 			Some(REMOTE_HOME) => {}
 			Some("reference") => references.push(serde_json::from_value(source["id"].clone())?),
 			Some("received_scope") => {
-				let owner = source["owner"].as_str().ok_or(Error::Forbidden)?;
-				let agent = source["agent"].as_str().ok_or(Error::Forbidden)?;
+				let owner = source["owner"].as_str().ok_or_else(|| {
+					Error::Internal("stored received scope source holds no owner".into())
+				})?;
+				let agent = source["agent"].as_str().ok_or_else(|| {
+					Error::Internal("stored received scope source holds no agent".into())
+				})?;
 				if !received_scope_matches(scope.subjects(), owner, agent) {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 				}
 			}
-			_ => return Err(Error::Forbidden),
+			_ => {
+				return Err(Error::Internal(
+					"stored session source has an unknown kind".into(),
+				));
+			}
 		}
 	}
 	// One query: an Area can hold a whole Reference set, and this runs on every file tool call.
@@ -111,7 +120,7 @@ pub async fn for_run(scope: &mut dyn SessionScope, run: &RunMetadata) -> Result<
 		|| area.thread_id != run.thread_id
 		|| area.home_node != run.home_node
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	Ok(area)
 }

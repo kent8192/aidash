@@ -488,7 +488,7 @@ async fn a_busy_event_writer_rolls_back_the_entire_recovery_claim(
 	mut run: Run,
 ) {
 	use aidash_server::apps::execution::models::Event;
-	use reinhardt::query::{Expr, Query};
+	use reinhardt::query::Expr;
 
 	let database = database.await;
 	database.tenant("acme").await;

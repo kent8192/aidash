@@ -715,22 +715,24 @@ impl RuntimeTasks {
 			use aidash_application::ports::capabilities::processing::CapabilityBackgroundJobs as _;
 			let store = operations.store;
 			let (jobs, stopping) = (store.clone(), receiver.clone());
-			tasks.spawn_service("capabilities.execution", async move {
-				let repository = operation_processing_repository(&jobs);
-				let runner = runner_transport(&jobs);
-				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-					async move |outside| {
-						aidash_runtime::capabilities::execution_loop(
-							outside,
-							&repository,
-							&runner,
-							stopping,
-						)
-						.await
+			tasks.spawn_service(
+				"capabilities.execution",
+				crate::database::provider_io::run_service(
+					"capabilities.execution",
+					move |outside| {
+						let (jobs, stopping) = (jobs.clone(), stopping.clone());
+						Box::pin(async move {
+							aidash_runtime::capabilities::execution_loop(
+								outside,
+								&operation_processing_repository(&jobs),
+								&runner_transport(&jobs),
+								stopping,
+							)
+							.await
+						})
 					},
-				))
-				.await
-			});
+				),
+			);
 			let (jobs, stopping) = (store.clone(), receiver.clone());
 			tasks.spawn_service("capabilities.read_recheck", async move {
 				let repository = operation_processing_repository(&jobs);

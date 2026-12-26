@@ -63,6 +63,12 @@ impl Script {
 		// every step the seam would store.
 		for checkpoint in &self.slot.checkpoints {
 			assert!(checkpoint.consistent(), "{checkpoint:?} after {event:?}");
+			// The rows give a request's generation back only while it is outstanding.
+			assert_eq!(
+				checkpoint.requested,
+				checkpoint.request_generation.is_some(),
+				"{checkpoint:?} after {event:?}"
+			);
 		}
 		step.ignored
 	}

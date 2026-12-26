@@ -56,6 +56,8 @@ pub struct ReferenceAttachment {
 }
 
 pub mod extraction;
+/// Why a file or Pod tool call did not succeed, as closed types (#2199).
+pub mod faults;
 pub mod references;
 pub mod skills;
 

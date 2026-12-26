@@ -11,6 +11,10 @@ mod walk;
 const MB: u64 = 1 << 20;
 const INVALID: &str = "invalid path component";
 const UNCERTAIN: &str = "patch receipt unavailable; effect is uncertain";
+/// A receipt saved before the files changed and never completed.
+const INCOMPLETE: &str = "patch receipt incomplete; the patch may be partly applied";
+/// The patch was claimed before a Thread was wiped from the volume.
+const WIPED: &str = "a Thread was wiped after this patch was claimed";
 fn string(v: &Value) -> Result<&str> {
 	v.as_str().context("expected string")
 }
@@ -214,6 +218,8 @@ fn dispatch(root: &File, state: &Path, op: &str, q: &Value) -> Result<Value> {
 				uuid::Uuid::parse_str(id).is_ok_and(|u| u.to_string() == id),
 				INVALID
 			);
+			// No patch runs while the files go, and none claimed before runs after.
+			let _guard = patch::fence(state, number(&q["clears"])?)?;
 			match dir(root, "threads", false) {
 				Ok(d) => clear(&d, &std::ffi::CString::new(id)?)?,
 				Err(e) if errno(&e) == Some(libc::ENOENT) => (),
@@ -280,6 +286,8 @@ fn error(e: anyhow::Error) -> Value {
 		Some(_) => "runner_internal_error",
 		None if message == INVALID => "invalid_path",
 		None if message == UNCERTAIN => "patch_receipt_unavailable",
+		None if message == INCOMPLETE => "patch_receipt_incomplete",
+		None if message == WIPED => "layer_gone",
 		None if message.contains("time budget") => "file_time_limit",
 		None if message.starts_with("expected ") => "file_protocol_mismatch",
 		None => "invalid_file_request",
@@ -398,14 +406,98 @@ mod tests {
 		let d = File::open(temp.path())?;
 		let state = temp.path().join("state");
 		fs::write(temp.path().join("a"), b"old")?;
-		let mut q = json!({"run_id":"r","claim_id":"00000000-0000-0000-0000-000000000001","apply":true,"patch":"*** Begin Patch\n*** Delete File: a\n*** Update File: missing\n@@\n-old\n+new\n*** End Patch"});
+		let q = json!({"run_id":"r","claim_id":"00000000-0000-0000-0000-000000000001","apply":true,"patch":"*** Begin Patch\n*** Delete File: a\n*** Update File: missing\n@@\n-old\n+new\n*** End Patch"});
 		assert!(patch::apply(&d, &state, &q).is_err());
-		q["apply"] = json!(false);
+		assert_eq!(
+			error(patch::apply(&d, &state, &q).unwrap_err())["code"],
+			"patch_receipt_incomplete"
+		);
+		assert_eq!(fs::read(temp.path().join("a"))?, b"old");
+		Ok(())
+	}
+	#[test]
+	fn a_missing_receipt_and_an_unfinished_one_have_different_codes() -> Result<()> {
+		let temp = tempfile::tempdir()?;
+		let d = File::open(temp.path())?;
+		let state = temp.path().join("state");
+		let mut q = json!({"run_id":"r","claim_id":"00000000-0000-0000-0000-000000000002","apply":false,"patch":"*** Begin Patch\n*** Add File: b\n+new\n*** End Patch"});
 		assert_eq!(
 			error(patch::apply(&d, &state, &q).unwrap_err())["code"],
 			"patch_receipt_unavailable"
 		);
-		assert_eq!(fs::read(temp.path().join("a"))?, b"old");
+		// A helper stopped midway leaves the receipt it saved before changing files.
+		q["apply"] = json!(true);
+		patch::apply(&d, &state, &q)?;
+		let receipt = state.join("patch-00000000-0000-0000-0000-000000000002.json");
+		let mut saved: Value = serde_json::from_slice(&fs::read(&receipt)?)?;
+		saved["result"] = Value::Null;
+		fs::write(&receipt, saved.to_string())?;
+		assert_eq!(
+			error(patch::apply(&d, &state, &q).unwrap_err())["code"],
+			"patch_receipt_incomplete"
+		);
+		Ok(())
+	}
+	#[test]
+	fn a_patch_claimed_before_a_thread_wipe_is_neither_applied_nor_replayed() -> Result<()> {
+		let temp = tempfile::tempdir()?;
+		let d = File::open(temp.path())?;
+		let state = temp.path().join("state");
+		let thread = "00000000-0000-0000-0000-0000000000aa";
+		let patch = |claim: u8, clears: u64, apply: bool, file: &str| {
+			let mut q = json!({"run_id":"r","claim_id":format!("00000000-0000-0000-0000-0000000000{claim:02}"),"apply":apply,"patch":format!("*** Begin Patch\n*** Add File: {file}\n+new\n*** End Patch")});
+			// The wire leaves an unwiped volume's count out.
+			if clears > 0 {
+				q["clears"] = json!(clears);
+			}
+			patch::apply(&d, &state, &q)
+		};
+		patch(1, 0, true, "applied")?;
+		let wipe = json!({"thread_id":thread,"clears":1});
+		dispatch(&d, &state, "clear_thread", &wipe)?;
+		for (claim, apply, file) in [
+			(1, false, "applied"),
+			(1, true, "applied"),
+			(2, true, "late"),
+		] {
+			assert_eq!(
+				error(patch(claim, 0, apply, file).unwrap_err())["code"],
+				"layer_gone"
+			);
+		}
+		assert!(!temp.path().join("late").exists());
+		// A claim counted after the wipe applies once and replays its receipt.
+		let first = patch(3, 1, true, "after")?;
+		assert_eq!(patch(3, 1, true, "after")?, first);
+		// A repeated or delayed wipe never lowers the stored count.
+		dispatch(&d, &state, "clear_thread", &wipe)?;
+		dispatch(
+			&d,
+			&state,
+			"clear_thread",
+			&json!({"thread_id":thread,"clears":3}),
+		)?;
+		dispatch(&d, &state, "clear_thread", &wipe)?;
+		assert_eq!(
+			error(patch(3, 1, false, "after").unwrap_err())["code"],
+			"layer_gone"
+		);
+		patch(4, 3, true, "later")?;
+		// The wipe is counted before it reaches the volume: a claim made in between is
+		// applied, its files are then wiped, and its receipt is not replayed.
+		patch(5, 4, true, "early")?;
+		dispatch(
+			&d,
+			&state,
+			"clear_thread",
+			&json!({"thread_id":thread,"clears":4}),
+		)?;
+		for apply in [false, true] {
+			assert_eq!(
+				error(patch(5, 4, apply, "early").unwrap_err())["code"],
+				"layer_gone"
+			);
+		}
 		Ok(())
 	}
 	#[test]

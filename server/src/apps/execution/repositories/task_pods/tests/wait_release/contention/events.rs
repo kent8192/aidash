@@ -59,7 +59,9 @@ impl Queue {
 			&self.rig.store,
 			queue.tx.native_mut(),
 			receiver,
-			"Waiting for review",
+			&[aidash_domain::agent_result::NoticeText::agent(
+				"Waiting for review",
+			)],
 			format!("{TEAM_NOTICE_PREFIX}{receiver}:wq:pages:1"),
 		)
 		.await
@@ -105,7 +107,7 @@ impl Queue {
 					.await
 					.map(|_| ())
 				}
-				Dependency::Card => settlement::lock_card(&mut **queue.tx, self.sibling)
+				Dependency::Card => settlement::lock_card(queue.tx.native_mut(), self.sibling)
 					.await
 					.map(|_| ()),
 			};

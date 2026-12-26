@@ -1452,7 +1452,9 @@ impl aidash_application::ports::accounts::Authority for OnlineAuthority {
 		self.calls.lock().unwrap().push((source, Some(session)));
 		match self.state.load(Ordering::SeqCst) {
 			0 => Ok(()),
-			1 => Err(aidash_application::Error::Forbidden),
+			1 => Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			)),
 			_ => Err(aidash_application::Error::IdentityStatusUnavailable),
 		}
 	}
@@ -1460,7 +1462,9 @@ impl aidash_application::ports::accounts::Authority for OnlineAuthority {
 		self.calls.lock().unwrap().push((source, None));
 		match self.state.load(Ordering::SeqCst) {
 			0 => Ok(()),
-			1 => Err(aidash_application::Error::Forbidden),
+			1 => Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			)),
 			_ => Err(aidash_application::Error::IdentityStatusUnavailable),
 		}
 	}

@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::semantic::Embedding;
 use rstest::rstest;
 use std::sync::{Arc, Mutex};
@@ -66,7 +67,7 @@ impl SemanticEmbeddingScope for Scope {
 		);
 		assert!(matches!(origin, Origin::Query(Some(run)) if run==Uuid::from_u128(2)));
 		if self.reservation_fails {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(self.reservation.then(|| {
 			Box::new(Allowance {
@@ -209,7 +210,7 @@ async fn refused_allowance_stops_before_provider_effects() {
 			Origin::Query(Some(Uuid::from_u128(2)))
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(*calls.lock().unwrap(), ["reserve"]);
 	assert!(scope.reported.lock().unwrap().is_empty());
@@ -287,7 +288,7 @@ async fn provider_rejection_and_contract_violation_keep_their_typed_reason(
 	assert!(scope.reported.lock().unwrap().is_empty());
 }
 #[rstest]
-#[case::network(|| Error::Forbidden)]
+#[case::network(|| Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))]
 #[case::data_protection(|| {
 	use aidash_domain::data_protection::{DataProtection, Destination};
 	DataProtection { forbid_keyless_endpoints: true, ..Default::default() }
@@ -310,7 +311,10 @@ async fn a_refused_keyless_destination_is_not_an_outage(#[case] failure: fn() ->
 	.await
 	.unwrap_err();
 	assert_eq!(error.to_string(), reason);
-	assert!(matches!(error, Error::Forbidden | Error::Domain(_)));
+	assert!(matches!(
+		error,
+		Error::ForbiddenBecause(_) | Error::Domain(_)
+	));
 	assert_eq!(*calls.lock().unwrap(), ["reserve", "provider"]);
 }
 /// A Run without a pin for the provider keeps the typed outcome, so Drive

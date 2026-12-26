@@ -83,7 +83,9 @@ impl Management {
 		aidash_domain::policy::identifier(tenant)?;
 		match actor {
 			Actor::Subject(identity) if identity.tenant == tenant => Ok(identity),
-			_ => Err(Error::Forbidden),
+			_ => Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			)),
 		}
 	}
 	/// The decision on `name` for any of `actions`, recorded with the Tenant's
@@ -104,7 +106,9 @@ impl Management {
 					return Ok(());
 				}
 			}
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			))
 		})
 		.await
 	}

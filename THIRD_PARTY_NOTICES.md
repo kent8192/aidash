@@ -36,13 +36,10 @@ engine, not a copy of its Python API.
 Files that contain adapted material:
 
 - `crates/aidash-domain/src/memory.rs`: memory unit, evidence and link contracts (lineage)
-- `crates/aidash-domain/src/memory/recall.rs`: four-arm fusion, graph and temporal recall (lineage)
-- `crates/aidash-domain/src/memory/graph.rs`: causal and semantic link creation (lineage)
 - `crates/aidash-domain/src/memory/extraction.rs`: batch-local link resolution (lineage)
 - `crates/aidash-domain/src/memory/consolidation.rs`: observation groups (lineage)
 - `crates/aidash-application/src/memory.rs`: retain, recall, consolidate, maintain and reflect (lineage)
 - `server/src/apps/knowledge/repositories/engine_jobs.rs`: durable consolidation jobs (lineage)
-- `server/src/apps/knowledge/repositories/engine_jobs/consolidation.rs`: observation regeneration (lineage)
 - `server/src/apps/knowledge/repositories/learning.rs`: Run learning candidates (lineage)
 - `server/src/apps/knowledge/services/memory_models.rs`: engine model calls (lineage)
 - `server/src/apps/knowledge/repositories/native_memory.rs`: canonical unit storage (lineage)
@@ -52,9 +49,15 @@ Files that contain adapted material:
 
 The revision and the file mapping come from
 `crates/aidash-domain/src/memory/UPSTREAM.md`. That file was added in
-`c7aec0ed4` (#125) and removed in `8d9465051`. Every Rust surface it mapped is
-listed above, and each one still exists at `68c27f135`. The notice at the
-pinned revision matches `third_party/hindsight/LICENSE` byte for byte.
+`c7aec0ed4` (#125) and removed in `8d9465051`. The original mapping was
+verified at `68c27f135`. The legacy engine retirement in `c99b2df7f` (#1981)
+deleted `crates/aidash-domain/src/memory/recall.rs` (four-arm fusion, graph and
+temporal recall), `crates/aidash-domain/src/memory/graph.rs` (causal and
+semantic link creation), and
+`server/src/apps/knowledge/repositories/engine_jobs/consolidation.rs`
+(observation regeneration). The remaining tracked files retain their MIT
+attribution above. The notice at the pinned revision matches
+`third_party/hindsight/LICENSE` byte for byte.
 
 The content search looked for "Hindsight" across the tree and found no further
 adapted material. The other matches name the `hindsight_rust` engine or label

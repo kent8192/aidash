@@ -91,7 +91,9 @@ impl PinnedAuthority {
 			.and_then(|scope| scope.tenant_name())
 			.is_none_or(|tenant| tenant.as_str() != self.identity.tenant)
 		{
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let snapshot = self.identity.lock_with_mode(tx, false).await?;
 		let mut access = Access::borrow(

@@ -295,18 +295,18 @@ async fn open_provider_outage_does_not_record_dispatch_or_consume_summary_allowa
 ) {
 	use aidash_server::domain::{RunState, WaitingState};
 
-	let l = LongRun::new(runtime, json!({})).await;
+	let l = LongRun::new(runtime, json!({"compaction_threshold":10_000})).await;
 	let run_b = l.delegate().await;
-	// Queue 2 large assistant turns (~22 KB each): turn 2 still fits under the
-	// ~33.6k compaction threshold, and after turn 2's tool result the next
-	// `Thinking` step enters the Summary Stage to fold turn 1.
-	for n in 0..2 {
+	// Queue 2 large assistant turns (~22 KB, or 5,500 estimated tokens, each):
+	// the first stays under the threshold. The second reports the 6,000 tokens
+	// it was sent, so the next `Thinking` step is over it and enters the Summary
+	// Stage to fold turn 1.
+	for (n, prompt_tokens) in [(0, 1), (1, 6_000)] {
 		let text = format!("reasoning{n} ").repeat(2000);
-		l.call(
-			&format!("call-{n}"),
-			"plugin_0",
-			json!({"n":n}),
-			Some(&text),
+		l.reply(
+			json!({"role":"assistant","content":text,"tool_calls":[{"id":format!("call-{n}"),
+				"type":"function","function":{"name":"plugin_0","arguments":json!({"n":n}).to_string()}}]}),
+			prompt_tokens,
 		);
 		l.tool_result(json!({"n":n}));
 	}
@@ -346,27 +346,23 @@ async fn open_provider_outage_does_not_record_dispatch_or_consume_summary_allowa
 
 	// Open a shared Provider Outage on the same `small` model via a second Run A.
 	l.replies.lock().unwrap().push_back(Reply::Limited);
-	let (status, created_a) = common::post(
+	let task_a = common::start_agent_version_on_node(
 		&l.app,
 		&l.token,
-		"/api/threads",
-		json!({
-			"title":"Summary outage opener",
-			"request":"Reply",
-			"target":{"id":"research","version":AGENT_VERSION},
-			"target_kind":"agent"
-		}),
+		"acme",
+		"Summary outage opener",
+		"Reply",
+		None,
+		("research", AGENT_VERSION),
 	)
 	.await;
-	assert_eq!(status, 200, "{created_a}");
-	let thread_a = Uuid::parse_str(created_a["id"].as_str().unwrap()).unwrap();
 	let run_a_id =
 		l.f.store
 			.runs(&TEST_FIXTURE)
 			.await
 			.unwrap()
 			.into_iter()
-			.find(|r| r.thread_id == thread_a)
+			.find(|r| r.task_id == task_a)
 			.unwrap()
 			.id;
 	let worker = Harness {

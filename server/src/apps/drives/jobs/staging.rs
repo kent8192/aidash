@@ -133,7 +133,9 @@ impl<'a> Staging<'a> {
 				.await?
 				.is_none()
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					));
 				}
 				owner.require(tx.as_mut()).await?;
 				let now = ownership::now(tx.as_mut()).await?;
@@ -415,7 +417,9 @@ impl<'a> Staging<'a> {
 					|| access.identity.tenant != self.identity.tenant
 					|| access.identity.subject != self.identity.subject
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::AuthorityChanged,
+					));
 				}
 				authorize(access, self.run, owner.job).await?;
 				owner.lock_staging(access.tx.as_mut(), digests).await?;
@@ -486,6 +490,8 @@ impl<'a> Staging<'a> {
 			},
 		)
 		.await?
-		.ok_or(Error::Forbidden)
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))
 	}
 }

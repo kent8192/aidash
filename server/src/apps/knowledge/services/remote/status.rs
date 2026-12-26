@@ -28,7 +28,9 @@ pub(crate) async fn run_receipt(
 	id: Uuid,
 ) -> Result<Option<Provenance>> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
 	let result = Access::scoped(outside, &f.store, &identity, async |access| {
 		aidash_application::semantic::remote_status::run_receipt(
@@ -45,7 +47,7 @@ pub(crate) async fn run_receipt(
 	.await;
 	if matches!(
 		&result,
-		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::RemoteSemantic(_))
+		Err(Error::ForbiddenBecause(_) | Error::RemoteSemantic(_))
 	) {
 		// A denied reader cannot erase another subject's valid cache. Recheck the
 		// original worker authority after releasing the reader's transaction.

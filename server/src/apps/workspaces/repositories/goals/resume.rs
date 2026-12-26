@@ -103,17 +103,33 @@ async fn binding_in(
 	task: Uuid,
 	run: Uuid,
 ) -> Result<Option<Binding>> {
+	// orm-query-exception: the same predicate finds the row and then locks it.
+	let mut query = Query::select();
+	query
+		.from(Alias::new("authorization_remote_execution"))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+		.and_where(Expr::col("task_id").eq(Expr::value(task)))
+		.and_where(Expr::col("admission_id").eq(Expr::value(run)));
+	// Every other lock of this row names it by its grant.
+	let Some(grant) = native::query_scalar::<Uuid>(
+		&query
+			.clone()
+			.column(Alias::new("grant_id"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?
+	else {
+		return Ok(None);
+	};
 	let Some(bound) = crate::database::lock_order::late::query_optional(
 		&mut *tx,
 		crate::database::lock_order::LockResource::AuthorizationRemoteExecution,
-		vec![crate::database::lock_order::LockKey::Uuid(run)],
+		vec![crate::database::lock_order::LockKey::Uuid(grant)],
 		crate::database::lock_order::LockMode::Update,
-		Query::select()
+		query
 			.columns(["grant_id", "activated_at", "resume"].map(Alias::new))
-			.from(Alias::new("authorization_remote_execution"))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-			.and_where(Expr::col("task_id").eq(Expr::value(task)))
-			.and_where(Expr::col("admission_id").eq(Expr::value(run)))
+			.and_where(Expr::col("grant_id").eq(Expr::value(grant)))
 			.to_owned(),
 	)
 	.await?

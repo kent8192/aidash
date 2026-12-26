@@ -1,5 +1,6 @@
 use super::*;
 use crate::generation::test_support;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	TaskStatus,
 	federation::execution::Inspection,
@@ -204,7 +205,7 @@ impl ForeignGenerationGuard for Scope {
 		self.required.push((resource.clone(), action.into()));
 		self.point("require").await?;
 		if self.denied.as_deref() == Some(action) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(())
 	}
@@ -293,7 +294,7 @@ async fn each_executor_authority_or_liveness_change_is_forbidden(
 	let task = scope.task.id;
 	assert!(matches!(
 		inspect(&mut scope, "aidash://home", Some(task), &agent()).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(scope.events, ["job"]);
 }
@@ -313,7 +314,7 @@ async fn ordinary_agents_and_missing_foreign_tasks_preserve_their_existing_bound
 	let mut scope = crate::generation::foreign::tests::scope();
 	assert!(matches!(
 		inspect(&mut scope, "aidash://home", None, &agent()).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 }
 #[rstest]
@@ -382,7 +383,7 @@ async fn foreign_binding_fences_precede_every_mutation(mut scope: Scope, #[case]
 	let description = scope.description.clone();
 	assert!(matches!(
 		bind(&mut scope, &description, Uuid::from_u128(6), true).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert_eq!(scope.events, ["prepared"]);
 	assert!(scope.bound.is_empty());
@@ -486,7 +487,7 @@ async fn changed_home_binding_cannot_reach_lineage_or_permission_queries(
 	let task = scope.task.clone();
 	assert!(matches!(
 		check_home(&mut scope, &task, "aidash://executor", Some(&generation)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(scope.events, ["intent"]);
 	assert_eq!(scope.required.len(), 0);
@@ -499,7 +500,7 @@ async fn missing_or_changed_home_lineage_never_uses_current_permissions(mut scop
 	scope.record = None;
 	assert!(matches!(
 		check_home(&mut scope, &task, "aidash://executor", Some(&generation)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(scope.events, ["intent"]);
 	let mut scope = crate::generation::foreign::tests::scope();
@@ -514,7 +515,7 @@ async fn missing_or_changed_home_lineage_never_uses_current_permissions(mut scop
 	});
 	assert!(matches!(
 		check_home(&mut scope, &task, "aidash://executor", Some(&generation)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(scope.events, ["intent", "lineage"]);
 	assert_eq!(scope.required.len(), 0);
@@ -537,7 +538,7 @@ async fn current_home_denial_stops_at_the_exact_action(
 	let generation = json!(scope.intent);
 	assert!(matches!(
 		check_home(&mut scope, &task, "aidash://executor", Some(&generation)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(scope.required.len(), count);
 	assert_eq!(scope.required.last().unwrap().1, action);
@@ -556,7 +557,10 @@ async fn active_generation_uses_the_exact_database_liveness_predicate(
 	if live {
 		result.unwrap();
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
+		));
 	}
 	assert_eq!(scope.events, ["active"]);
 }

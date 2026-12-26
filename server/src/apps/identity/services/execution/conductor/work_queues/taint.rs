@@ -9,6 +9,7 @@ use super::{
 	sync_queue,
 };
 use crate::apps::workspaces::repositories::lineage;
+use aidash_domain::agent_result::QueueNotice;
 use aidash_domain::settlement::PilotGateInput;
 use chrono::Utc;
 use std::collections::BTreeSet;
@@ -99,10 +100,12 @@ pub(super) async fn refresh_holds(
 			&f.store,
 			access.tx.native_mut(),
 			conductor,
-			&format!(
-				"Work Queue {queue_name:?} item {item:?} held by confirmed Deliverable Taint \
-				 {taint} (unstarted item blocked; running items continue)."
-			),
+			&[QueueNotice::TaintHold {
+				queue: queue_name.to_string(),
+				item: item.to_string(),
+				taint,
+			}
+			.into()],
 			format!("wq-taint-hold:{subnode}:{queue_name}:{item}:{taint}"),
 			state.cause(),
 		)

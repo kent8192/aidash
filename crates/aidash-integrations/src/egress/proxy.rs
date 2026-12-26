@@ -262,7 +262,7 @@ fn stopped_by(
 		Ok(Err(Error::Refused(code))) if code == "egress_budget_exhausted" => {
 			Some((StatusCode::TOO_MANY_REQUESTS, "egress_budget_exhausted"))
 		}
-		Ok(Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized)) => {
+		Ok(Err(Error::ForbiddenBecause(_) | Error::Unauthorized)) => {
 			Some((StatusCode::FORBIDDEN, "egress_credential_revoked"))
 		}
 		_ => None,
@@ -726,7 +726,7 @@ fn debit_failed(error: aidash_application::Error) -> io::Error {
 	use aidash_application::Error;
 	match error {
 		Error::Refused(code) => io::Error::other(code),
-		Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized => {
+		Error::ForbiddenBecause(_) | Error::Unauthorized => {
 			io::Error::other("egress_credential_revoked")
 		}
 		error => io::Error::other(format!("egress_authority_unavailable: {error}")),
@@ -806,10 +806,11 @@ impl Batch {
 			metrics::histogram!("aidash_egress_debit_seconds"),
 			tokio::time::Instant::now(),
 		);
-		let target = self
-			.cumulative
-			.checked_add(amount)
-			.ok_or(aidash_application::Error::Forbidden)?;
+		let target = self.cumulative.checked_add(amount).ok_or(
+			aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			),
+		)?;
 		let mut pause = DEBIT_RETRY;
 		let result = loop {
 			match self
@@ -1134,8 +1135,7 @@ where
 						break io::Error::other(code);
 					}
 					Ok(Err(
-						aidash_application::Error::Forbidden
-						| aidash_application::Error::ForbiddenBecause(_)
+						aidash_application::Error::ForbiddenBecause(_)
 						| aidash_application::Error::Unauthorized,
 					)) => break io::Error::other("egress_credential_revoked"),
 					Ok(Err(error)) => error.to_string().replace(&credential, "[token]"),
@@ -1467,6 +1467,15 @@ fn admission_refusal(
 	if refused.0 == hyper::StatusCode::SERVICE_UNAVAILABLE {
 		let cause = error.to_string().replace(token, "[token]");
 		failures.internal("admission", None, &cause);
+	} else if refused.0 == hyper::StatusCode::FORBIDDEN
+		&& let Some(failures) = failures.due("admission_forbidden")
+	{
+		tracing::warn!(
+			kind = "admission_forbidden",
+			failures,
+			status = 403,
+			"Egress connection admission refused"
+		);
 	}
 	refused
 }
@@ -1478,9 +1487,7 @@ fn refusal(error: &aidash_application::Error) -> (hyper::StatusCode, &'static st
 			hyper::StatusCode::PROXY_AUTHENTICATION_REQUIRED,
 			"proxy_auth_required",
 		),
-		Error::Forbidden | Error::ForbiddenBecause(_) => {
-			(hyper::StatusCode::FORBIDDEN, "egress_forbidden")
-		}
+		Error::ForbiddenBecause(_) => (hyper::StatusCode::FORBIDDEN, "egress_forbidden"),
 		Error::Refused(code) if code == "egress_budget_exhausted" => (
 			hyper::StatusCode::TOO_MANY_REQUESTS,
 			"egress_budget_exhausted",
@@ -1522,7 +1529,7 @@ async fn still_active(
 		Ok(Err(Error::Refused(code))) if code == "egress_budget_exhausted" => {
 			Err((StatusCode::TOO_MANY_REQUESTS, "egress_budget_exhausted"))
 		}
-		Ok(Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized)) => {
+		Ok(Err(Error::ForbiddenBecause(_) | Error::Unauthorized)) => {
 			Err((StatusCode::FORBIDDEN, "egress_credential_revoked"))
 		}
 		_ => Err((
@@ -3921,6 +3928,7 @@ mod tests {
 	struct FaultyScopes {
 		memory: Arc<MemoryScopes>,
 		resolve_fails: bool,
+		credential_revoked: bool,
 		debit_fails: bool,
 		/// The number of debits still to fail before the store answers again.
 		debit_failures: std::sync::atomic::AtomicU32,
@@ -3937,6 +3945,7 @@ mod tests {
 			Self {
 				memory: Arc::new(MemoryScopes::new(CREDENTIAL.into(), settings.clone())),
 				resolve_fails: false,
+				credential_revoked: false,
 				debit_fails: false,
 				debit_failures: Default::default(),
 				debit_targets: Default::default(),
@@ -3950,6 +3959,11 @@ mod tests {
 	#[async_trait::async_trait]
 	impl EgressScopes for FaultyScopes {
 		async fn resolve(&self, c: &str) -> aidash_application::Result<ScopeSettings> {
+			if self.credential_revoked {
+				return Err(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				));
+			}
 			if self.resolve_fails {
 				return Err(aidash_application::Error::upstream(
 					Service::Egress,
@@ -4435,6 +4449,31 @@ mod tests {
 			observed.count(r#"aidash_egress_refused_total{reason="egress_unavailable"}"#),
 			1
 		);
+	}
+
+	#[tokio::test]
+	async fn revoked_credentials_are_observable_without_a_connection_record() {
+		let observed = super::super::tests::Observed::start();
+		let mut scopes = FaultyScopes::new(&test_settings());
+		scopes.credential_revoked = true;
+		let scopes = Arc::new(scopes);
+		let response = proxy_response(
+			scopes.clone(),
+			format!("CONNECT {HOST}:443 HTTP/1.1\r\nHost: {HOST}:443\r\nProxy-Authorization: Bearer {CREDENTIAL}\r\nConnection: close\r\n\r\n"),
+		).await;
+		assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+		assert_eq!(
+			observed.count(r#"aidash_egress_refused_total{reason="egress_forbidden"}"#),
+			1
+		);
+		let logs = observed.logs();
+		assert_eq!(
+			lines_at(&logs, "WARN", "admission_forbidden").len(),
+			1,
+			"{logs}"
+		);
+		assert_private(&logs);
+		assert!(scopes.memory.records().is_empty());
 	}
 
 	#[tokio::test]

@@ -903,6 +903,6 @@ async fn keyless_inference_to_an_unpermitted_private_origin_sends_nothing(
 		))
 		.await;
 	// Assert
-	assert!(matches!(result, Err(aidash_application::Error::Forbidden)));
+	assert!(matches!(&result, Err(error) if error.is_forbidden()));
 	assert!(fixture.received.try_recv().is_err());
 }

@@ -1,5 +1,6 @@
 //! Exact current trust dependencies of retained atomic journals and terminal receipts.
 //! This is recovery state, not audit retention or permission to admit fresh work.
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result};
 use aidash_domain::{
 	nodes::{DeploymentId, NodeAddress, NodeName},
@@ -44,12 +45,12 @@ pub(crate) async fn registration_sources_with_planned_in(
 	node: &str,
 	planned: &[String],
 ) -> Result<Vec<String>> {
-	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 	let name = NodeName::parse(node).map_err(|_| blocked())?;
 	let owner = deployment.node(name);
 	// Discover sources unlocked first so blocking locks follow ADR 0256 order:
 	// NodeNames (170) -> NodeRegistrations (190) -> AtomicCoordinators (840)
-	// -> AtomicParticipants (860) -> AuthorizationRemoteTerminalReceipts (1030).
+	// -> AuthorizationRemoteTerminalReceipts (1339). AtomicParticipants (35) rank
+	// before all of them, so those are taken only when they are free.
 	let mut sources = discover_sources(tx, deployment, &owner, tenant, false).await?;
 	let receipt_sources: Vec<String> = crate::database::native::query_scalar(
 		&Query::select()
@@ -80,23 +81,7 @@ pub(crate) async fn registration_sources_with_planned_in(
 	if sources.is_empty() {
 		return Ok(Vec::new());
 	}
-	if lock_order::query_optional(
-		tx,
-		LockResource::NodeNames,
-		vec![LockKey::Text(node.to_owned())],
-		LockMode::KeyShare,
-		None,
-		Query::select()
-			.expr(Expr::value(1_i32))
-			.from(Alias::new("node_names"))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-			.and_where(Expr::col("name").eq(Expr::value(node)))
-			.to_owned(),
-		None,
-	)
-	.await?
-	.is_none()
-	{
+	if !hold_name(tx, tenant, node).await? {
 		return Err(blocked());
 	}
 	for source in &sources {
@@ -174,7 +159,6 @@ async fn discover_sources(
 	tenant: &str,
 	lock: bool,
 ) -> Result<BTreeSet<String>> {
-	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 	let mut sources = BTreeSet::new();
 	for (resource, table) in [
 		(LockResource::AtomicCoordinators, "atomic_coordinators"),
@@ -290,4 +274,30 @@ async fn discover_sources(
 		}
 	}
 	Ok(sources)
+}
+
+/// Holds the permanent claim of `tenant` on the Node name `node` until the
+/// transaction ends. A caller that also locks the Node's deletion takes it
+/// before that row (ADR 0256).
+pub(crate) async fn hold_name(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+) -> Result<bool> {
+	Ok(lock_order::query_optional(
+		tx,
+		LockResource::NodeNames,
+		vec![LockKey::Text(node.to_owned())],
+		LockMode::KeyShare,
+		None,
+		Query::select()
+			.expr(Expr::value(1_i32))
+			.from(Alias::new("node_names"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("name").eq(Expr::value(node)))
+			.to_owned(),
+		None,
+	)
+	.await?
+	.is_some())
 }

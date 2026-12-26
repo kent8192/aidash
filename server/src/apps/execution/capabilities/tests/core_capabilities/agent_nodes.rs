@@ -327,27 +327,28 @@ async fn stopping_a_flow_cancels_a_tick_that_commits_while_the_stop_waits(
 	.await
 	.unwrap();
 	let id = serde_json::from_value(duty["duty_id"].clone()).unwrap();
-	let thread = serde_json::from_value(duty["thread_id"].clone()).unwrap();
 	super::duty_tests::make_due(&c, id).await;
 	let browser = common::BrowserMapping::new(&c.f, "acme", "alice").await;
 	let pool = c.f.store.pool.fixture_driver();
-	let (thread_lock, blocker) =
-		super::lifecycle_tests::hold_thread_lock(&c.f.store.pool, thread).await;
-	let scheduler =
-		aidash_server::apps::workspaces::services::duties::pass(&c.f, chrono::Utc::now());
+	// A busy Thread refuses a tick at once (ADR 0256), so the tick stops where it
+	// publishes its events instead. It holds the Duty and the Thread by then.
+	let (publication, blocker) = super::lifecycle_tests::hold_event_publication(pool).await;
+	let f = c.f.clone();
+	let scheduler = tokio::spawn(async move {
+		aidash_server::apps::workspaces::services::duties::pass(&f, chrono::Utc::now()).await
+	});
 	let stop = async {
-		// The tick holds the Duty and is waiting to start work in its Thread.
 		let tick = super::lifecycle_tests::wait_for_blocked_connection(pool, blocker).await;
 		let path = format!("/api/tenants/acme/flows/{}/stop", c.task);
 		let (response, ()) = tokio::join!(browser.send("POST", &path, Value::Null), async {
 			super::lifecycle_tests::wait_for_blocked_connection(pool, tick).await;
-			thread_lock.commit().await.unwrap();
+			publication.commit().await.unwrap();
 		});
 		response
 	};
 
 	let (pass, (status, stopped)) = tokio::join!(scheduler, stop);
-	let pass = pass.unwrap();
+	let pass = pass.unwrap().unwrap();
 	assert_eq!(status, 200, "{stopped}");
 	assert_eq!(pass.started.len(), 1, "{pass:?}");
 	let run =

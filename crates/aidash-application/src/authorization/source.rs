@@ -1,5 +1,6 @@
 //! Source policy independently authorizes every actor and exact receiver dependency.
 use crate::{Error, Result, ports::authorization::source::SourceAuthorityScope};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{Task, federation::execution::Inspection, policy::SubjectKind};
 use serde_json::json;
 pub async fn authorize<S: SourceAuthorityScope + ?Sized>(
@@ -66,7 +67,7 @@ pub async fn authorize<S: SourceAuthorityScope + ?Sized>(
 				// model/effect calls retain the separate runtime authorization checks.
 				"source" | "memory" | "bundle" | "embedding" | "reranker" | "tokenizer"
 				| "external_service" => continue,
-				_ => return Err(Error::Forbidden),
+				_ => return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted)),
 			};
 			access.source_require(&resource, action).await?;
 		}

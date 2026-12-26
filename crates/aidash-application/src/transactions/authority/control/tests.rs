@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::transactions::authority::{AuthorityRepository, ControlScope, SubmissionScope};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	RunMetadata, Task,
 	policy::Resource,
@@ -147,7 +148,7 @@ impl Repository {
 		let mut state = self.state.lock().unwrap();
 		state.log.push(event.clone());
 		if state.denial.as_ref() == Some(&event) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		if state.failure.as_ref() == Some(&event) {
 			return Err(Error::Internal(event));
@@ -222,7 +223,7 @@ impl Control {
 		}
 		self.repository.event(if result.is_ok() {
 			"commit:control"
-		} else if matches!(&result, Err(Error::Forbidden)) {
+		} else if matches!(&result, Err(Error::ForbiddenBecause(_))) {
 			"rollback:denied"
 		} else {
 			"rollback:control"
@@ -242,10 +243,11 @@ impl Control {
 
 #[async_trait]
 impl TransactionAuthorityScope for Control {
-	async fn require_target_node(
+	async fn hold_targets(
 		&mut self,
 		_: &str,
-		_: &aidash_domain::transactions::authority::Target,
+		_: &[aidash_domain::transactions::authority::Target],
+		_: bool,
 	) -> Result<()> {
 		Ok(())
 	}
@@ -283,29 +285,29 @@ impl TransactionAuthorityScope for Control {
 			.event(format!("require:{action}:{}", resource.kind))
 	}
 	async fn inherit_task(&mut self, _: Uuid) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	async fn inherit_local_run(&mut self, _: &RunMetadata) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	async fn source_admission(
 		&mut self,
 		_: &RunMetadata,
 		_: &str,
 	) -> Result<Option<SourceAdmission>> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	async fn run(&mut self, _: Uuid) -> Result<RunMetadata> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	async fn thread(&mut self, id: Uuid) -> Result<Resource> {
 		Ok(self.resource("thread", id, json!({})))
 	}
 	async fn task(&mut self, _: Uuid) -> Result<Task> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	async fn task_resource(&mut self, _: &Task) -> Result<Resource> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 }
 
@@ -338,7 +340,7 @@ impl ControlScope for Control {
 	async fn match_origin(&mut self, _: Uuid, origin: &Origin) -> Result<()> {
 		self.repository.event("match-origin")?;
 		if self.repository.state.lock().unwrap().origin.as_ref() != Some(origin) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		Ok(())
 	}
@@ -371,6 +373,9 @@ impl ControlScope for Control {
 	async fn pending_attempt(&mut self, _: Uuid, _: &str) -> Result<bool> {
 		self.repository.event("pending-attempt")?;
 		Ok(self.repository.state.lock().unwrap().pending)
+	}
+	async fn hold(&mut self, _: Uuid) -> Result<()> {
+		self.repository.event("hold")
 	}
 	fn submission(&mut self) -> Result<&mut dyn SubmissionScope> {
 		self.repository.event("transfer")?;
@@ -654,7 +659,7 @@ async fn replay_rechecks_current_permissions_and_never_sends_another_preflight(
 	}
 	assert!(matches!(
 		submit(Arc::new(repository.clone()), &principal(&origin), &manifest).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert!(!repository.log().iter().any(|call| call == "status"));
 	assert_eq!(
@@ -692,7 +697,7 @@ async fn preflight_reservation_is_immutable_and_denials_do_not_replace_it(
 	repository.state.lock().unwrap().log.clear();
 	assert!(matches!(
 		preflight(Arc::new(repository.clone()), "aidash://untrusted", &input).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(repository.log(), Vec::<String>::new());
 }
@@ -723,7 +728,7 @@ async fn ticket_requires_an_undecided_record_and_a_pending_attempt(
 			"aidash://peer/airy-hawk-2lu4as22"
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	let calls = repository.log();
 	assert_eq!(
@@ -789,7 +794,7 @@ async fn deployment_administrator_recovery_does_not_invent_subject_authority(
 	});
 	assert!(matches!(
 		prepare_admission(&repository, &manifest.coordinator, &share).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 }
 
@@ -872,7 +877,7 @@ async fn admission_requires_the_reserved_subject_chain_and_exact_remote_proof(
 	let mut scope = repository.control(&origin);
 	assert!(matches!(
 		check_admission(&mut scope, &repository, &prepared, &manifest.coordinator).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(
 		repository.log().iter().any(|call| call == "remote-ticket"),
@@ -905,7 +910,7 @@ async fn read_access_rejects_current_local_identity_changes_before_policy_checks
 	}
 	assert!(matches!(
 		read_access(Arc::new(repository.clone()), &manifest.coordinator, &input).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(
 		repository.log(),
@@ -1008,7 +1013,7 @@ async fn live_trust_revocation_blocks_ticket_even_when_an_attempt_remains_pendin
 			"aidash://peer/airy-hawk-2lu4as22"
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(repository.log(), ["source", "trusted", "rollback:denied"]);
 }
@@ -1086,6 +1091,10 @@ async fn abort_requires_both_live_subject_permission_and_remote_read_access(
 			.as_deref(),
 		Some("ABORT")
 	);
+	let calls = repository.log();
+	let held = calls.iter().position(|call| call == "hold");
+	let checked = calls.iter().position(|call| call.starts_with("require:"));
+	assert!(held.is_some() && held < checked, "{calls:?}");
 	assert_eq!(
 		&repository.log()[repository.log().len() - 5..],
 		[
@@ -1253,7 +1262,7 @@ async fn a_participant_admits_only_the_binding_made_for_its_own_targets(
 	repository.state.lock().unwrap().binding = Some(binding(&manifest.coordinator));
 	assert!(matches!(
 		prepare_admission(&repository, &manifest.coordinator, &own).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 }
 
@@ -1275,7 +1284,7 @@ async fn a_participant_refuses_a_share_whose_part_is_for_another_node(
 	});
 	assert!(matches!(
 		prepare_admission(&repository, &manifest.coordinator, &other).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 }
 

@@ -172,7 +172,7 @@ pub(crate) async fn require_current(
 		.and_where(Expr::col("entry_version").eq(reference.version.as_str()))
 		.and_where(Expr::col("enabled").eq(true))
 		.to_owned();
-	if lock_order::query_optional(
+	if lock_order::late::query_optional(
 		&mut **tx,
 		LockResource::AuthorizationCatalog,
 		vec![LockKey::Text(format!(
@@ -182,14 +182,14 @@ pub(crate) async fn require_current(
 			reference.version
 		))],
 		LockMode::Share,
-		None,
 		query,
-		None,
 	)
 	.await?
 	.is_none()
 	{
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	Ok(())
 }

@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::capabilities::thread_lifecycle::{DeletionAuthority, ThreadScope},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::capabilities::thread_lifecycle::DeleteThread;
 use aidash_domain::policy::Resource;
 use serde_json::{Value, json};
@@ -49,7 +50,7 @@ pub async fn delete(
 	scope.require(&resource, "thread.read").await?;
 	let principal = scope.principal().to_owned();
 	if !may_delete(scope, &principal, &resource, thread).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
 	scope.lock_for_deletion(thread).await?;
 	scope.visible_thread(thread).await?;

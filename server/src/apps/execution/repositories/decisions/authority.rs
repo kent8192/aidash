@@ -24,14 +24,18 @@ impl DecisionAuthority for ApprovalAuthority {
 	) -> aidash_application::Result<Approval> {
 		// No context source is declared for a Decider yet (#110).
 		if !sources.is_empty() {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		}
 		let builtin = aidash_application::registry::system::approval_decider()?;
 		if decider.identity.id != builtin.id
 			|| decider.identity.version != builtin.version
 			|| digest(&serde_json::to_value(&builtin)?) != decider.definition_digest
 		{
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
 		}
 		Ok(Approval {
 			restrictions: Restrictions::default(),

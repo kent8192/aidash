@@ -3,6 +3,7 @@ use crate::{
 	authorization::Snapshot,
 	ports::federation::foreign_reads::{AdmissionEvidence, ForeignSourceAuthority},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	RunPhase, Task, TaskStatus,
 	federation::execution::{Definition, Description, Inspection},
@@ -26,7 +27,7 @@ enum Fault {
 impl Fault {
 	fn error(self) -> Error {
 		match self {
-			Self::Forbidden => Error::Forbidden,
+			Self::Forbidden => Error::ForbiddenBecause(ForbiddenReason::PolicyDenied),
 			Self::Unauthorized => Error::Unauthorized,
 			Self::Missing => Error::NotFound("definition".into()),
 			Self::Storage => Error::Internal("storage failed".into()),

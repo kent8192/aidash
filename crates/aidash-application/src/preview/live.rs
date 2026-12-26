@@ -1,7 +1,8 @@
 //! Live previews serve directly from their Run's Execution Pod.
 use crate::{Error, Result};
+use aidash_domain::capabilities::faults::PodFault;
 use aidash_domain::preview::live::{
-	Limits, LivePreview, START_SECONDS, State, StopReason, startup_tail,
+	Limits, LivePreview, START_SECONDS, State, StopReason, admit_start, startup_tail,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -90,16 +91,14 @@ pub async fn effective(scope: &mut dyn Scope, tenant: &str) -> Result<Limits> {
 /// Record a preview before dispatching its process to the Execution Pod.
 pub async fn start(scope: &mut dyn Scope, request: &Start) -> Result<LivePreview> {
 	if scope.domain().is_none() {
-		return Err(Error::Conflict("PREVIEW_UNAVAILABLE".into()));
+		return Err(PodFault::PreviewUnavailable.into());
 	}
 	let run = scope.run().await?;
 	let limits = effective(scope, &run.tenant).await?;
 	let id = Uuid::new_v4();
 	let now = Utc::now();
+	admit_start(&request.command, request.port)?;
 	let preview = LivePreview::starting(id, run.tenant.clone(), run.id, request.port, limits, now)?;
-	if request.command.trim().is_empty() {
-		return Err(Error::Invalid("live preview command is empty".into()));
-	}
 	scope.insert(&preview).await?;
 	Ok(preview)
 }

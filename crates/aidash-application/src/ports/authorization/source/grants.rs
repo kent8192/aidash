@@ -70,7 +70,8 @@ pub trait GrantScope: HomeScope + SourceAuthorityScope + SourcePeerScope + Sized
 	async fn command_lock(&mut self, id: Uuid) -> Result<()>;
 	async fn current_grant(&mut self, id: Uuid) -> Result<Grant>;
 	async fn live(&mut self, id: Uuid) -> Result<bool>;
-	async fn locked_task(&mut self, id: Uuid) -> Result<Task>;
+	/// `exclusive` for a caller that goes on to write the Task.
+	async fn locked_task(&mut self, id: Uuid, exclusive: bool) -> Result<Task>;
 	/// Limit dependency traversal to evidence already fetched outside this scope.
 	fn set_dependency_checks(&mut self, checks: Option<DependencyChecks>);
 	/// Roll back a read-only pass and release its locks before contacting a peer.
@@ -91,6 +92,7 @@ pub trait GrantScope: HomeScope + SourceAuthorityScope + SourcePeerScope + Sized
 		metadata: &Value,
 	) -> Result<u64>;
 	async fn persist_semantic(&mut self, id: Uuid, semantic: &Value) -> Result<()>;
+	/// The grant `id` of `task` that the caller made itself, locked.
 	async fn revocation_grant(&mut self, task: Uuid, id: Uuid) -> Result<Option<Grant>>;
 	async fn revoke_locked(&mut self, id: Uuid) -> Result<()>;
 	async fn event(&mut self, thread: Uuid, kind: &str, data: Value) -> Result<()>;

@@ -4,6 +4,7 @@ use crate::marketplace::installations::{
 	tests::{Fixture, input, published, validation},
 };
 use crate::ports::{marketplace::StagingScope, registry::PrivateKnowledgeRead};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::marketplace::Version;
 use aidash_domain::{
 	identity::Principal,
@@ -129,7 +130,7 @@ impl DeploymentAdministratorScope for DeploymentAdministratorFixture {
 			.revisions
 			.get(&format!("{id}:{revision}"))
 			.cloned()
-			.ok_or(Error::Forbidden)
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	}
 	async fn approved(&mut self, _: &str, reference: &EntityRef) -> Result<bool> {
 		Ok(self
@@ -194,7 +195,7 @@ impl DeploymentAdministratorScope for DeploymentAdministratorFixture {
 			.entries
 			.get(&reference.id)
 			.cloned()
-			.ok_or(Error::Forbidden)
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	}
 	async fn provenance(&mut self, entry: &Entry, _: &str) -> Result<BTreeSet<ConsentEdge>> {
 		Ok(self
@@ -281,7 +282,7 @@ async fn activation_needs_the_approving_tenant_and_administration_a_deployment_a
 		_ => panic!("unknown fixture operation"),
 	};
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
 	assert_eq!(scope.inner.calls, Vec::<String>::new());
 	assert_eq!(scope.events.len(), 0);
 }
@@ -338,7 +339,7 @@ async fn revoked_dependency_prevents_catalog_and_pointer_changes() {
 			version: "1.0.0".into(),
 		});
 	let result = activate(&mut scope, &id, &activation_input(true)).await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
 	assert_eq!(scope.approvals.len(), 0);
 	assert_eq!(scope.inner.installations[&id].active_revision, None);
 	assert_eq!(scope.events.len(), 0);
@@ -349,7 +350,10 @@ async fn denied_catalog_write_cannot_advance_the_active_pointer_or_emit_an_event
 	let (mut scope, id) = DeploymentAdministratorFixture::installed().await;
 	scope.inner.denied = Some("set_approval".into());
 	let result = activate(&mut scope, &id, &activation_input(true)).await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
 	assert_eq!(scope.inner.installations[&id].activation_revision, 0);
 	assert_eq!(scope.events.len(), 0);
 }

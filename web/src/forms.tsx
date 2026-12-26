@@ -83,7 +83,10 @@ import {
   personalAgentCreate,
   taskDelegate,
 } from "./generated/aidash";
-export type Submit = (request: () => Promise<unknown>) => Promise<boolean>;
+export type Submit = (
+  request: () => Promise<unknown>,
+  onSuccess?: "close" | "keepOpen",
+) => Promise<boolean>;
 /**
  * Where a new Thread goes: the Node the person works in, unless the Tenant
  * has others to choose from. `field` is that choice (absent while there is

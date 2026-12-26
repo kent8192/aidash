@@ -11,6 +11,8 @@ use crate::{
 	database::native,
 	store::Store,
 };
+use aidash_domain::agent_result::{NoticeText, QueueNotice};
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::{
 	ForbiddenReason, Run,
 	settlement::{
@@ -183,14 +185,14 @@ pub(crate) async fn wake_root(
 	tx: &mut native::Transaction,
 	store: &Store,
 	root_task: Uuid,
-	text: &str,
+	texts: &[NoticeText],
 	key: String,
 ) -> Result<()> {
 	let Some(conductor) = conductor_of_root(&mut **tx, root_task).await? else {
 		return Ok(());
 	};
 	let key = format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX);
-	super::work_queues::notify_run_caused(store, tx, conductor, text, key, None).await
+	super::work_queues::notify_run_caused(store, tx, conductor, texts, key, None).await
 }
 
 /// The Root whose Deliverables `run` works with.
@@ -221,7 +223,7 @@ fn conductor_name(run: &Run) -> String {
 
 fn reason(input: &Value) -> Result<NonEmptyReason> {
 	NonEmptyReason::parse(input["reason"].as_str().unwrap_or_default())
-		.map_err(|_| Error::Invalid("Give a reason.".into()))
+		.map_err(|_| Error::ToolRefused(CallRefusal::ReasonMissing.refused()))
 }
 
 /// The names under which a consumer knows one of its inputs.
@@ -265,19 +267,18 @@ fn named_input(
 		.collect();
 	match matches.as_slice() {
 		[one] => Ok(*one),
-		[] if inputs.is_empty() => Err(Error::Invalid(
-			"No recorded input was handed to this Task. Tell the Conductor with topology_request."
-				.into(),
-		)),
+		[] if inputs.is_empty() => Err(Error::ToolRefused(CallRefusal::NoRecordedInput.refused())),
 		_ => {
 			let known: Vec<String> = inputs
 				.iter()
 				.map(|id| names_of(graph, *id).join(" = "))
 				.collect();
-			Err(Error::Invalid(format!(
-				"Name exactly one of this Task's inputs: {}",
-				known.join("; ")
-			)))
+			Err(Error::ToolRefused(
+				CallRefusal::InputNotExactlyOne {
+					words: known.join("; "),
+				}
+				.refused(),
+			))
 		}
 	}
 }
@@ -331,14 +332,13 @@ pub(crate) async fn report_invalid_input(
 			access.tx.native_mut(),
 			store,
 			root,
-			&format!(
-				"Task {:?} reports that its input {} is invalid: {}\nDispute {}. Nothing is held \
-				 until you confirm it with taint_confirm.",
-				task.title,
-				names_of(&graph, deliverable_id).join(" = "),
-				dispute.reason.as_str(),
-				dispute.dispute_id,
-			),
+			&[QueueNotice::TaintDisputed {
+				task_title: task.title.to_string(),
+				inputs: names_of(&graph, deliverable_id).join(" = "),
+				dispute: dispute.dispute_id,
+				reason: dispute.reason.as_str().to_owned(),
+			}
+			.into()],
 			format!("taint-dispute:{}", dispute.dispute_id),
 		)
 		.await?;
@@ -356,7 +356,7 @@ pub(crate) async fn confirm(
 ) -> Result<Value> {
 	let root = conducted_root(access, run).await?;
 	let dispute_id: Uuid = serde_json::from_value(input["dispute_id"].clone())
-		.map_err(|_| Error::Invalid("Name the dispute_id of the report.".into()))?;
+		.map_err(|_| Error::ToolRefused(CallRefusal::DisputeIdMissing.refused()))?;
 	let tenant = access.identity.tenant.clone();
 	let record = lineage::confirm_dispute_in(
 		&mut **access.tx,
@@ -429,11 +429,7 @@ async fn consumer_of(
 	graph: &LineageGraph,
 	used: &WaivedUse,
 ) -> Result<(String, BTreeSet<DeliverableId>)> {
-	let incomplete = || {
-		Error::Invalid(
-			"Name the consumer: task, or queue with item. complete_parent takes neither.".into(),
-		)
-	};
+	let incomplete = || Error::ToolRefused(CallRefusal::ConsumerNotNamed.refused());
 	if used.operation == WaiverOperation::CompleteParent {
 		if used.task.is_some() || used.queue.is_some() || used.item.is_some() {
 			return Err(incomplete());
@@ -486,9 +482,7 @@ async fn consumer_of(
 				[thread] => (*thread, queue, item),
 				[] => return Err(Error::NotFound("Work Queue Item not found".into())),
 				_ => {
-					return Err(Error::Invalid(
-						"Several teams have this Work Queue Item. Name its task too.".into(),
-					));
+					return Err(Error::ToolRefused(CallRefusal::ItemTeamAmbiguous.refused()));
 				}
 			}
 		}
@@ -522,10 +516,16 @@ pub(crate) async fn waive(
 ) -> Result<Value> {
 	let root = conducted_root(access, run).await?;
 	let reason = reason(input)?;
-	let uses: Vec<WaivedUse> = serde_json::from_value(input["uses"].clone())
-		.map_err(|error| Error::Invalid(format!("uses: {error}")))?;
+	let uses: Vec<WaivedUse> = serde_json::from_value(input["uses"].clone()).map_err(|error| {
+		Error::ToolRefused(
+			CallRefusal::UsesUnreadable {
+				words: error.to_string(),
+			}
+			.refused(),
+		)
+	})?;
 	if uses.is_empty() {
-		return Err(Error::Invalid("Name at least one use.".into()));
+		return Err(Error::ToolRefused(CallRefusal::UsesEmpty.refused()));
 	}
 	let tenant = access.identity.tenant.clone();
 	let graph = lineage::load_graph_in(&mut **access.tx, &tenant, root).await?;
@@ -538,9 +538,12 @@ pub(crate) async fn waive(
 			// so the lineage check of the waiver is the one that counts here.
 			Some(pinned) if inputs.is_empty() || inputs.contains(&pinned) => vec![pinned],
 			Some(_) => {
-				return Err(Error::Invalid(format!(
-					"{consumer} does not take in this pinned_input now."
-				)));
+				return Err(Error::ToolRefused(
+					CallRefusal::InputNotTakenNow {
+						words: consumer.to_string(),
+					}
+					.refused(),
+				));
 			}
 			None => inputs
 				.into_iter()
@@ -548,10 +551,12 @@ pub(crate) async fn waive(
 				.collect(),
 		};
 		if pinned.is_empty() {
-			return Err(Error::Invalid(format!(
-				"Taint {} reaches no current input of {consumer}. Name pinned_input for work that has not started.",
-				used.taint_id.as_uuid()
-			)));
+			return Err(Error::ToolRefused(
+				CallRefusal::TaintReachesNoInput {
+					words: format!("{} {consumer}", used.taint_id.as_uuid()),
+				}
+				.refused(),
+			));
 		}
 		waivers.extend(pinned.into_iter().map(|pinned_input| TaintWaiver {
 			taint_id: used.taint_id,

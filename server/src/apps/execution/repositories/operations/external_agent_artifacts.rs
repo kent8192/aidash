@@ -6,6 +6,7 @@ use aidash_application::{
 	ports::capabilities::{pod_operations::PodContext, runner::RunnerTransport},
 };
 use aidash_domain::{
+	capabilities::faults::PodEnd,
 	external_agent::{JOBS_PATH, Material},
 	registry::rules::validate_path,
 };
@@ -43,7 +44,7 @@ pub(super) async fn retain(
 	let destinations = destinations(files, materials, job, output_prefix)?;
 	// Everything is fetched and checked before the first write. A write that fails
 	// part way leaves no receipt, and the next pass writes the same bytes to the
-	// same paths again.
+	// same paths again; a full disk is recorded on the job instead.
 	let mut spool = tokio::fs::File::from_std(tempfile::tempfile().map_err(io_error)?);
 	for file in files {
 		download(outside, runner, job, file, &mut spool).await?;
@@ -52,7 +53,7 @@ pub(super) async fn retain(
 	let mut retained = Vec::with_capacity(files.len());
 	for (file, path) in files.iter().zip(destinations) {
 		let bytes = (&mut spool).take(file.size);
-		scratch::write_stream(
+		let written = scratch::write_stream(
 			outside,
 			pod,
 			&run.to_string(),
@@ -62,6 +63,15 @@ pub(super) async fn retain(
 			None,
 		)
 		.await?;
+		if let scratch::Written::Unfinished(end) = written {
+			return Err(if matches!(end, PodEnd::WriteDiskFull { .. }) {
+				Error::Invalid(format!(
+					"saving stopped midway, so some of the files may have been written: {end}"
+				))
+			} else {
+				Error::Conflict(end.to_string())
+			});
+		}
 		retained.push(json!({"path":path,"digest":file.digest,"size":file.size}));
 	}
 	Ok(json!(retained))

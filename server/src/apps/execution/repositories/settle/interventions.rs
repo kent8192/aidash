@@ -4,6 +4,7 @@
 use super::super::interventions;
 use super::{CardHead, Store, TenancyScope, native};
 use crate::{Error, Result};
+use aidash_domain::agent_result::{NoticeText, TeamNotice};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
@@ -31,7 +32,9 @@ pub(super) fn recipient_run(
 pub(super) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Result<()> {
 	let mut tx = store.pool.begin(scope).await?;
 	let Some(tenant) = scope.tenant_name() else {
-		return Err(Error::Forbidden);
+		return Err(Error::Internal(
+			"a settling Card has no Tenant scope".into(),
+		));
 	};
 	crate::authorization::Authorization::load(&mut tx, tenant.as_str()).await?;
 	crate::transactions::gate::read_in(&mut tx).await?;
@@ -199,10 +202,10 @@ pub(super) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Res
 			"team-notice:intervention:{recipient}:{}",
 			batch[0].intervention_id
 		);
-		let content = format!(
-			"Open interventions. Read task_plan_read for affected participants. {}",
-			serde_json::to_string(&batch)?
-		);
+		let content: [NoticeText; 2] = [
+			TeamNotice::InterventionsOpen.into(),
+			NoticeText::records(serde_json::to_string(&batch)?),
+		];
 		crate::authorization::execution::conductor::work_queues::deliver_notice_in(
 			store, &mut *tx, recipient, &content, key, None, None,
 		)

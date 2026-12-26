@@ -5,6 +5,7 @@ use super::*;
 use crate::apps::execution::models::RunInput;
 use aidash_domain::{
 	Message,
+	coordination::team::TeamToolRefusal,
 	topology::{
 		EntryPoint,
 		journal::{ConfirmedPlanInput, State},
@@ -62,7 +63,13 @@ impl EntryAuthOutcome {
 	pub(super) fn require(self) -> Result<()> {
 		match self {
 			Self::Allowed => Ok(()),
-			Self::Revoked(refusal) => Err(Error::Refused(refusal.to_string())),
+			Self::Revoked(refusal) => Err(Error::ToolRefused(
+				TeamToolRefusal::ResultUnreadable {
+					message: refusal.input.message_id,
+					words: refusal.entry,
+				}
+				.refused(),
+			)),
 			Self::Unconfirmed(error) => Err(error),
 		}
 	}
@@ -180,8 +187,9 @@ async fn readable(reader: &mut Access, message: &Message) -> Result<bool> {
 	.await;
 	match allowed {
 		Ok(true) => Ok(true),
-		Ok(false) | Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
-			match reader.named_since(mark, Error::Forbidden) {
+		Ok(false) | Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+			let refused = Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible);
+			match reader.named_since(mark, refused) {
 				unanswered @ Error::NodeUnreachable { .. } => Err(unanswered),
 				_ => Ok(false),
 			}

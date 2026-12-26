@@ -54,7 +54,10 @@ async fn a_run_cannot_stop_or_read_another_runs_process() {
 	))
 	.await
 	.unwrap_err();
-	assert!(matches!(stop_error, Error::NotFound(_)));
+	let unowned = PodFault::ProcessUnavailable {
+		id: "theirs.left".into(),
+	};
+	assert_eq!(stop_error.pod_fault(), Some(&unowned));
 	let log_error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 		|_| {},
 		async |outside| {
@@ -74,7 +77,7 @@ async fn a_run_cannot_stop_or_read_another_runs_process() {
 	))
 	.await
 	.unwrap_err();
-	assert!(matches!(log_error, Error::NotFound(_)));
+	assert_eq!(log_error.pod_fault(), Some(&unowned));
 	assert!(runtime.stopped.lock().unwrap().is_empty());
 	assert!(runtime.logs.lock().unwrap().is_empty());
 }
@@ -124,7 +127,11 @@ async fn a_log_read_is_bounded_and_decoded() {
 		},
 	))
 	.await;
-	assert!(matches!(too_much, Err(Error::Invalid(_))));
+	assert!(matches!(
+		too_much,
+		Err(error) if error.pod_fault()
+			== Some(&PodFault::InvalidLogLimit { maximum: LOG_BYTES as u64 })
+	));
 	let read = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 		|_| {},
 		async |outside| {

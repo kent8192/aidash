@@ -6,6 +6,7 @@ use aidash_application::{
 	Result,
 	ports::authorization::records::{ChildSummaryScope, ChildTaskRecord, ThreadRecordScope},
 };
+use aidash_domain::coordination::team::TeamToolRefusal;
 use aidash_domain::{Event, Message, Task, Thread, ThreadSnapshot, policy::Resource};
 use async_trait::async_trait;
 use reinhardt::query::{
@@ -37,12 +38,13 @@ crate::native_record!(AttachmentRecordRow {
 	sha256,
 	description
 });
-const CREATOR_THREAD_BOUNDARY: &str = "That record is in the Thread of the Agent that created this Subnode, which members cannot read. Ask the creator to put what you need in the Task or the Subnode Workspace. Do not repeat this call.";
-
 pub(crate) fn wrong_thread(kind: &str, id: Uuid) -> crate::Error {
-	crate::Error::Invalid(format!(
-		"{kind} {id} is not in the Thread this call reads. Pass the thread_id of a Subnode this Run created or a member of your Task Plan. Do not repeat this call unchanged."
-	))
+	crate::Error::ToolRefused(
+		TeamToolRefusal::RecordOutsideThread {
+			words: format!("{kind} {id}"),
+		}
+		.refused(),
+	)
 }
 
 /// Describe the immediate creator boundary using only the existence of the
@@ -93,7 +95,17 @@ pub(crate) async fn in_creator_thread(
 }
 
 pub(crate) fn creator_thread_boundary() -> crate::Error {
-	crate::Error::Invalid(CREATOR_THREAD_BOUNDARY.into())
+	crate::Error::ToolRefused(TeamToolRefusal::RecordInCreatorThread.refused())
+}
+
+/// Whether `error` is an answer to a reader who may not see the record, or for
+/// whom it does not exist: a tool's read explains that with a refusal of its own.
+pub(crate) fn hides_record(error: &crate::Error) -> bool {
+	match error {
+		crate::Error::NotFound(_) | crate::Error::ForbiddenBecause(_) => true,
+		crate::Error::ToolRefused(refusal) => refusal.hides_record(),
+		_ => false,
+	}
 }
 
 #[async_trait]
@@ -147,7 +159,9 @@ impl ThreadRecordScope for Reads<'_> {
 	}
 	async fn missing_record(&mut self, kind: &str, id: Uuid) -> Result<aidash_application::Error> {
 		let Some(member_thread) = self.tool_thread else {
-			return Ok(aidash_application::Error::Forbidden);
+			return Ok(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		};
 		let error = if in_creator_thread(self.access, member_thread, kind, id).await? {
 			creator_thread_boundary()
@@ -518,5 +532,49 @@ impl ChildSummaryScope for Reads<'_> {
 		}
 		.await;
 		result.map_err(Into::into)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A tool that answers a hidden record with a refusal of its own must know every
+	/// form the read answers in, and must not take another refusal for one.
+	#[rstest::rstest]
+	#[case::missing(crate::Error::NotFound("Message".into()), true, 404, false)]
+	#[case::not_visible(
+		crate::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
+		true,
+		403,
+		false
+	)]
+	#[case::outside_thread(wrong_thread("attachment", Uuid::nil()), true, 400, true)]
+	#[case::creator_thread(creator_thread_boundary(), true, 400, true)]
+	#[case::another_refusal(
+		crate::Error::ToolRefused(TeamToolRefusal::TeamStopped.refused()),
+		false,
+		400,
+		true
+	)]
+	#[case::fault(crate::Error::Internal("a broken read".into()), false, 500, false)]
+	fn hidden_records_are_recognised(
+		#[case] error: crate::Error,
+		#[case] hidden: bool,
+		#[case] expected_status: u16,
+		#[case] is_tool_refusal: bool,
+	) {
+		let message = error.to_string();
+		assert_eq!(hides_record(&error), hidden, "{message}");
+		let response: reinhardt::Response = error.http_response();
+		assert_eq!(response.status.as_u16(), expected_status, "{message}");
+		let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+		assert_eq!(
+			body.get("tool_refusal")
+				.and_then(serde_json::Value::as_bool)
+				.unwrap_or(false),
+			is_tool_refusal,
+			"{body}"
+		);
 	}
 }

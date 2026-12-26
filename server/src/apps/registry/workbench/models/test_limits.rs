@@ -67,14 +67,16 @@ impl AgentTestLimit {
 			)
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;
-		let row = crate::database::lock_order::query_one(
+		// An allowed request has written its audit record by now, and the cursor
+		// of those ranks last (ADR 0256). Two such requests of one Tenant queue
+		// there, so asking for this row without waiting rarely refuses one.
+		let row = crate::database::lock_order::late::query_one(
 			tx,
 			crate::database::lock_order::LockResource::AgentTestLimits,
 			vec![crate::database::lock_order::LockKey::Text(
 				tenant.to_owned(),
 			)],
 			crate::database::lock_order::LockMode::Update,
-			None,
 			Query::select()
 				.column(ColumnRef::Asterisk)
 				.from(Alias::new(Self::table_name()))

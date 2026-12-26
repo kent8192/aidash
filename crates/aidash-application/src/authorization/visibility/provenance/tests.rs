@@ -2,6 +2,7 @@ use super::*;
 use crate::ports::authorization::visibility::{
 	provenance::RecordedRead, resources::ResourceVisibilityScope,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	Conversation, HumanRequest, Message, RunMetadata, Task,
 	generation::requests::Request,
@@ -165,7 +166,7 @@ impl ReadProvenanceScope for Scope {
 		self.calls
 			.push(format!("catalog:{}:{}", reference.id, reference.version));
 		if self.denied == Some("catalog") {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 		}
 		Ok(())
 	}

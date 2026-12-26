@@ -430,6 +430,7 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 					thread: "to-worker".into(),
 					named: vec![],
 					text: "Update the review".into(),
+					delegated: false,
 				}),
 			),
 			(
@@ -629,7 +630,7 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 			delivery: Some(Box::new(journal::PendingNode::Notice {
 				seat: "remote".into(),
 				target,
-				content: "Review".into(),
+				content: vec![aidash_domain::agent_result::NoticeText::agent("Review")],
 			})),
 		},
 		Change::QueuesClosed {
@@ -906,7 +907,9 @@ async fn conductor_replays_a_corrected_item_and_its_stop_read_only(
 	let mut item = ItemExecutionProgress::from_execution(&queue.executions["p1"]);
 	item.pending_notices = vec![PendingItemNotice {
 		recipient: Some("worker".into()),
-		messages: vec!["Correct p1".into()],
+		messages: vec![aidash_domain::agent_result::NoticeText::unrecorded(
+			"Correct p1",
+		)],
 		pieces: vec![],
 	}];
 	for (key, change) in [
@@ -973,7 +976,9 @@ async fn conductor_replays_a_corrected_item_and_its_stop_read_only(
 		);
 		assert_eq!(
 			reloaded.executions["p1"].pending_notices[0].messages,
-			["Correct p1"]
+			[aidash_domain::agent_result::NoticeText::unrecorded(
+				"Correct p1"
+			)]
 		);
 		assert_eq!(
 			reloaded.executions["p1"].pinned().unwrap().item_task_id,
@@ -1147,7 +1152,9 @@ async fn failed_item_notification_is_recoverable_without_readmitting_the_task(
 		item.pending_notices = if pending {
 			vec![PendingItemNotice {
 				recipient: Some("collector".into()),
-				messages: vec!["Unreadable".into()],
+				messages: vec![aidash_domain::agent_result::NoticeText::unrecorded(
+					"Unreadable",
+				)],
 				pieces: Vec::new(),
 			}]
 		} else {

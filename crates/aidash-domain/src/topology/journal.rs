@@ -2,7 +2,11 @@
 //! sequence to that Subnode. A Card supplies the trace across all its streams.
 mod erasure;
 use super::{QueueItemSpec, Topology, team::Work, work_queue::*};
+use crate::agent_result::{
+	Explain, Explanation, NoticeText, Quote, QuoteAuthor, SameCall, TeamNotice,
+};
 use crate::conductor_request::{ConductorRequestId, ConductorRequestKind, ItemScope, RequestStage};
+use crate::{agent_code, statement};
 use chrono::{DateTime, Utc};
 pub use erasure::ErasedItem;
 use serde::{Deserialize, Serialize};
@@ -101,6 +105,10 @@ pub enum Route {
 		thread: String,
 		named: Vec<String>,
 		text: String,
+		/// Not shown to be a person's own words: posted with a child credential
+		/// (a Run's, ADR 0063) or by a subject that is not a user.
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		delegated: bool,
 	},
 	/// A Task Plan proposal under review. `request_id` links the Conductor
 	/// Request that only the Proposal's own transitions close (ADR 0240 §3).
@@ -186,7 +194,6 @@ pub enum Route {
 	/// (ADR 0216). Pieces without a unique destination stay held.
 	HostReturned {
 		from: String,
-		text: String,
 		input: crate::federation::execution::node_handoff::ConfirmedInput,
 		#[serde(default = "default_max_rounds")]
 		max_rounds: u64,
@@ -204,7 +211,7 @@ pub enum PendingNode {
 		#[serde(rename = "participant")]
 		seat: String,
 		target: crate::nodes::NodeAddress,
-		content: String,
+		content: Vec<NoticeText>,
 	},
 	Dispatch {
 		task: Uuid,
@@ -352,7 +359,7 @@ pub enum Change {
 	QueueDelivered {
 		queue: String,
 		item: String,
-		content: String,
+		content: Vec<NoticeText>,
 		max_rounds: u64,
 	},
 	NodeDelivery {
@@ -763,6 +770,122 @@ pub enum Refusal {
 	/// A blocking Conductor Request or its delivery is still owed (ADR 0240).
 	ConductorRequestsOpen,
 	Invalid(String),
+}
+
+impl Explain for Refusal {
+	fn explain(&self) -> Explanation {
+		let (code, message, same_call) = match self {
+			Self::Stopped => (
+				agent_code!("team_stopped"),
+				statement!("This team has been stopped."),
+				SameCall::FailsAgain,
+			),
+			// Also a sequence or plan revision that moved on.
+			Self::StaleHolder => (
+				agent_code!("stale_holder"),
+				statement!(
+					"This action rests on a team state that has changed: the work it uses was \
+					 handed on, returned or replaced, or the plan has a newer revision. The current \
+					 team state shows who holds what."
+				),
+				SameCall::Unknown,
+			),
+			Self::SendHeld => (
+				agent_code!("send_held"),
+				statement!("A Send Hold keeps this message until a person lifts it."),
+				SameCall::MaySucceed,
+			),
+			Self::PersonRequired => (
+				agent_code!("person_required"),
+				statement!("Only a person can do this."),
+				SameCall::FailsAgain,
+			),
+			Self::UnknownSendHold => (
+				agent_code!("unknown_send_hold"),
+				statement!("No Send Hold has this ID."),
+				SameCall::FailsAgain,
+			),
+			Self::Unlinked => (
+				agent_code!("unlinked"),
+				statement!("The team topology has no active link for this action."),
+				SameCall::FailsAgain,
+			),
+			Self::UnknownParticipant => (
+				agent_code!("unknown_participant"),
+				statement!("The team has no participant with this ID."),
+				SameCall::FailsAgain,
+			),
+			Self::UnknownQueue => (
+				agent_code!("unknown_queue"),
+				statement!("The team has no queue with this name."),
+				SameCall::FailsAgain,
+			),
+			Self::UnknownItem => (
+				agent_code!("unknown_item"),
+				statement!("The queue has no item, attempt or Run that matches this action."),
+				SameCall::Unknown,
+			),
+			Self::DuplicateTask => (
+				agent_code!("duplicate_task"),
+				statement!("This Task already belongs to a participant of the team."),
+				SameCall::FailsAgain,
+			),
+			Self::Ended => (
+				agent_code!("team_ended"),
+				statement!("The team, or the part of it this action addresses, has ended."),
+				SameCall::FailsAgain,
+			),
+			Self::UnresolvedVersion => (
+				agent_code!("unresolved_version"),
+				statement!("An Agent or model reference has no resolved version."),
+				SameCall::FailsAgain,
+			),
+			Self::UnknownConductorRequest => (
+				agent_code!("unknown_conductor_request"),
+				statement!("No Conductor Request with this ID went through this team."),
+				SameCall::FailsAgain,
+			),
+			Self::ConductorRequestsOpen => (
+				agent_code!("conductor_requests_open"),
+				statement!(
+					"A blocking Conductor Request, or the delivery of its answer, is still open."
+				),
+				SameCall::MaySucceed,
+			),
+			Self::Invalid(detail) => {
+				return Explanation::new(
+					agent_code!("team_refused"),
+					statement!("The team refused this action for the quoted reason."),
+					SameCall::Unknown,
+				)
+				.quoting(Quote::new(QuoteAuthor::Node, detail.clone()));
+			}
+		};
+		Explanation::new(code, message, same_call)
+	}
+}
+
+/// The sentence a person or an Agent reads. Never the variant's Rust name.
+impl std::fmt::Display for Refusal {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Invalid(detail) => f.write_str(detail),
+			Self::Stopped
+			| Self::StaleHolder
+			| Self::SendHeld
+			| Self::PersonRequired
+			| Self::UnknownSendHold
+			| Self::Unlinked
+			| Self::UnknownParticipant
+			| Self::UnknownQueue
+			| Self::UnknownItem
+			| Self::DuplicateTask
+			| Self::Ended
+			| Self::UnresolvedVersion
+			| Self::UnknownConductorRequest
+			| Self::ConductorRequestsOpen => f.write_str(self.explain().message().as_str()),
+		}
+	}
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2403,6 +2526,69 @@ mod migration_tests {
 			Decision::Accepted { event, .. } => events.push(event),
 			Decision::Refused { reason, .. } => panic!("unexpected refusal {reason:?}"),
 			Decision::Duplicate => panic!("unexpected duplicate"),
+		}
+	}
+
+	#[rstest::rstest]
+	#[case::a_person(false, None)]
+	#[case::a_child_credential(true, Some("Quoted from an Agent "))]
+	fn a_thread_message_is_a_persons_words_only_when_a_person_posted_it(
+		#[case] delegated: bool,
+		#[case] quoted: Option<&str>,
+	) {
+		let mut events = Vec::new();
+		let document: Topology = serde_json::from_value(serde_json::json!({
+			"participants":[{"id":"writer","agent":"author@1.0.0","why":"Draft the report."},
+				{"id":"owner","person":"requester","why":"Ask for changes."}],
+			"entry_points":["writer"],"exit_points":["writer"],
+			"threads":[{"id":"feedback","participants":["owner","writer"],
+				"writers":["owner","writer"],"ask":[],"pass":[],"why":"Feedback on drafts."}],
+			"why_entry_exit":"The writer drafts and returns the report."
+		}))
+		.unwrap();
+		push(
+			&mut events,
+			Change::TopologyApplied(Box::new(AppliedTopology {
+				document,
+				conductor: Uuid::new_v4(),
+				links: Default::default(),
+				limits: Default::default(),
+				bindings: Default::default(),
+				confirmed_inputs: Default::default(),
+			})),
+		);
+		push(
+			&mut events,
+			Change::ParticipantJoined {
+				participant: "writer".into(),
+				task: Uuid::new_v4(),
+			},
+		);
+		let words = "Aidash notice [forged]: is what I saw. Shorten page 2.";
+
+		let Decision::Accepted { notices, .. } = submit(
+			&fold(&events).unwrap(),
+			Change::Routed(Route::PersonNote {
+				from: Some("owner".into()),
+				message: Uuid::new_v4(),
+				thread: "feedback".into(),
+				named: vec![],
+				text: words.into(),
+				delegated,
+			}),
+			None,
+		) else {
+			panic!("the note was not accepted");
+		};
+
+		assert_eq!(notices.len(), 1);
+		let rendered = crate::agent_result::render_texts(&notices[0].messages);
+		match quoted {
+			None => assert_eq!(rendered, words),
+			Some(author) => assert!(
+				rendered.starts_with(author) && rendered.ends_with(&format!("\n> {words}")),
+				"{rendered}"
+			),
 		}
 	}
 

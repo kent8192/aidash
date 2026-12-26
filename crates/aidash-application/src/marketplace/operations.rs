@@ -3,6 +3,7 @@ use super::definitions;
 use crate::{
 	Error, Result, ports::marketplace::DeploymentAdministratorScope, registry::DefinitionValidation,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	marketplace::definitions::{key, reference},
 	marketplace::installations::activation,
@@ -38,7 +39,7 @@ pub fn require_approving(scope: &dyn DeploymentAdministratorScope, tenant: &str)
 	if scope.approving_tenant() == Some(tenant) {
 		Ok(())
 	} else {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	}
 }
 
@@ -51,9 +52,12 @@ pub async fn activate(
 	scope.load_tenant(&input.tenant).await?;
 	scope.distribution_lock(true).await?;
 	scope.enable_writer().await?;
-	let install = scope.installation(id).await?.ok_or(Error::Forbidden)?;
+	let install = scope
+		.installation(id)
+		.await?
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	if install.tenant != input.tenant {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	if install.activation_revision != input.expected_activation_revision {
 		return Err(conflict());
@@ -62,7 +66,9 @@ pub async fn activate(
 	if input.enabled {
 		for dependency in &revision.dependencies {
 			if !scope.approved(&input.tenant, dependency).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					ForbiddenReason::CapabilityUnapproved,
+				));
 			}
 		}
 	}

@@ -56,6 +56,15 @@ fn patch_runner(patch_dispatch: PatchDispatch) -> Arc<reinhardt::ServerRouter> {
 	let receipt = std::sync::Mutex::new(None);
 	Arc::new(
 		reinhardt::test::stub::StubRouter::new()
+			// The patch is claimed for the volume this receipt names.
+			.post("/v3/tasks/{task}/pods/ensure", |_| async {
+				Ok(reinhardt::Response::ok()
+					.with_json(&json!({
+						"protocol":"aidash-runner/3", "pod":"pod", "claim":"claim",
+						"claim_uid":"volume-1",
+					}))
+					.unwrap())
+			})
 			.post(
 				"/v3/tasks/{task}/files/patch",
 				move |request: reinhardt::Request| {
@@ -67,17 +76,17 @@ fn patch_runner(patch_dispatch: PatchDispatch) -> Arc<reinhardt::ServerRouter> {
 							input["placement"]["task_id"].as_str().unwrap()
 						)
 					);
-					let apply = input["apply"].as_bool().expect("Runner patch mode");
+					assert_eq!(input["apply"], true);
+					assert_eq!(input["claim_uid"], "volume-1");
 					let claim: Uuid = serde_json::from_value(input["claim_id"].clone()).unwrap();
-					let mut saved = receipt.lock().unwrap();
-					if apply {
-						assert!(saved.replace(claim).is_none(), "patch was dispatched twice");
-					} else {
-						assert_eq!(*saved, Some(claim));
-					}
+					// Like the helper, a claim with a receipt is answered from it.
+					let first = receipt.lock().unwrap().replace(claim).is_none_or(|saved| {
+						assert_eq!(saved, claim, "the retry names another claim");
+						false
+					});
 					let (entered, release) = (entered.clone(), release.clone());
 					async move {
-						if apply {
+						if first {
 							entered.notify_one();
 							release.notified().await;
 							// The helper applied the patch and retained its receipt, but

@@ -211,11 +211,15 @@ async fn prepare_closing(
 		Box::pin(async move {
 			let record = run_record(lease, run).await?;
 			if !unchanged(&record, revision, bank) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				));
 			}
 			let access = lease.require_access()?;
 			if !access.run_visible(&record).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				));
 			}
 			if ranges.is_empty() {
 				return Ok(None);
@@ -540,8 +544,7 @@ pub(crate) fn scheduled_after_terminal(store: &Store, run: &Run) {
 				let _permit = permit;
 				if let Err(error) = schedule_run(outside, &store, id).await {
 					match error {
-						Error::Forbidden
-						| Error::ForbiddenBecause(_)
+						Error::ForbiddenBecause(_)
 						| Error::CredentialForbidden(_)
 						| Error::Conflict(_) => {}
 						_ => {
@@ -649,12 +652,19 @@ async fn prepare(
 	)
 	.fetch_one(&mut **lease.tx())
 	.await?;
-	if !terminal(&run) || !run.is_local(store.deployment.as_str()) {
-		return Err(Error::Forbidden);
+	if !terminal(&run) {
+		return Err(Error::Conflict("Run has not ended".into()));
+	}
+	if !run.is_local(store.deployment.as_str()) {
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::LocalRunOnly,
+		));
 	}
 	let access = lease.require_access()?;
 	if !access.run_visible(&run).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	lock_thread_with_deadline(
 		lease,

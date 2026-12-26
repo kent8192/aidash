@@ -245,7 +245,11 @@ const WRITER_RETRY: Duration = Duration::from_millis(200);
 /// transactions under a unit are refused. Only if the lock stays taken that
 /// long does it queue, so that a steady stream of overlapping transactions
 /// cannot keep a commit out for ever (ADR 0153).
-pub(crate) async fn exclude_in(tx: &mut dyn TransactionExecutor) -> DriverResult<()> {
+///
+/// A participant that already holds later locks, such as the caller's authority
+/// while it reserves, must not queue behind work that may want those (ADR 0256).
+/// It is refused after the five seconds, and its coordinator asks again.
+pub(crate) async fn exclude_in(tx: &mut dyn TransactionExecutor) -> Result<()> {
 	let started = std::time::Instant::now();
 	while started.elapsed() < WRITER_TRIES {
 		if super::lock_order::try_advisory_xact(
@@ -254,22 +258,20 @@ pub(crate) async fn exclude_in(tx: &mut dyn TransactionExecutor) -> DriverResult
 			super::lock_order::LockKey::Int(GATE_KEY),
 			vec![Expr::value(GATE_KEY).into()],
 		)
-		.await
-		.map_err(|error| DatabaseError::new(DatabaseErrorKind::Transaction, error.to_string()))?
+		.await?
 		{
 			return Ok(());
 		}
 		tokio::time::sleep(WRITER_RETRY).await;
 	}
 	metrics::counter!("aidash_visibility_writer_queued_total").increment(1);
-	super::lock_order::advisory_xact(
+	super::lock_order::advisory_xact_late(
 		tx,
 		super::lock_order::LockResource::AdvisoryVisibility,
 		super::lock_order::LockKey::Int(GATE_KEY),
 		vec![Expr::value(GATE_KEY).into()],
 	)
 	.await
-	.map_err(|error| DatabaseError::new(DatabaseErrorKind::Transaction, error.to_string()).into())
 }
 
 /// The check a transaction opened under a unit runs first (ADR 0153).

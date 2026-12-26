@@ -1,24 +1,11 @@
 //! #1846, #1849 E2E: the Pilot Gate of a queue with more than ten items, driven
 //! by the real worker, evaluation loop and HTTP API (ADR 0253 Section 4).
+use super::super::conductor_requests::delivery_refs;
 use super::*;
 use std::{
 	collections::BTreeSet,
 	sync::atomic::{AtomicBool, Ordering},
 };
-
-/// The results a recipient was told of, in the order of their notices.
-fn delivery_refs(body: &Value) -> Vec<Uuid> {
-	let text = body["messages"].to_string();
-	let mut found = Vec::new();
-	for tail in text.split("delivery_ref: ").skip(1) {
-		if let Some(id) = tail.get(..36).and_then(|id| Uuid::parse_str(id).ok())
-			&& !found.contains(&id)
-		{
-			found.push(id);
-		}
-	}
-	found
-}
 
 /// Answer the boundary, the recipient of every result: once `accepts` is set, it
 /// reads and accepts each result it was told of. Everything else is `serve`d.
@@ -43,7 +30,7 @@ fn accepting(
 		{
 			return Some(reply);
 		}
-		for id in delivery_refs(body) {
+		for id in delivery_refs(&body["messages"].to_string()) {
 			if read.insert(id) {
 				return Some(call("queue_delivery_read", json!({"delivery_ref": id})));
 			}

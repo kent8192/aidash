@@ -25,6 +25,7 @@ use reinhardt::query::{
 };
 use uuid::Uuid;
 
+use aidash_domain::agent_result::{NoticeText, PodNotice, render_texts};
 use aidash_domain::run_input::BACKGROUND_EXIT_PREFIX;
 
 enum Publication {
@@ -190,11 +191,46 @@ impl RunInput {
 		Ok((inputs, used))
 	}
 
+	/// Holds and reads a Run that comes next in the lock order. Production
+	/// callers use [`Self::hold_run`] or [`Self::late_run`].
+	#[cfg(test)]
 	pub(crate) async fn locked_run(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
 	) -> Result<RunContract> {
 		Self::locked_run_with(tx, run, crate::database::sweep::active()).await
+	}
+
+	/// Holds the Run without reading it, for a caller that writes the Run after
+	/// rows that follow it (ADR 0256).
+	pub(crate) async fn hold_run(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<()> {
+		lock_order::scalar_optional::<Uuid>(
+			tx,
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(run)],
+			LockMode::NoKeyUpdate,
+			None,
+			Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(run)))
+				.to_owned(),
+		)
+		.await?
+		.map(|_| ())
+		.ok_or_else(|| Error::NotFound("run".into()))
+	}
+
+	/// Holds and reads a Run that may precede what the caller holds. Only such
+	/// a Run is refused instead of waited for (ADR 0256).
+	pub(crate) async fn late_run(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+	) -> Result<RunContract> {
+		let keys = [LockKey::Uuid(run)];
+		let late = lock_order::late_in(&mut *tx, LockResource::TaskExecutions, &keys).await?;
+		let nowait = late.is_some() || crate::database::sweep::active();
+		Self::locked_run_with(tx, run, nowait).await
 	}
 
 	/// A Work Queue may already hold another Run or the global event lock.
@@ -530,13 +566,26 @@ impl RunInput {
 		}
 		// The controller bounds the notice before it reaches the ledger. Like
 		// other execution results, it uses the normal context assembly limits.
+		// What the command printed is not the Node's record of how it ended.
+		let mut record = notice.clone();
+		let output = record
+			.as_object_mut()
+			.and_then(|fields| fields.remove("output_tail"));
+		let mut texts = vec![
+			PodNotice::BackgroundExit { operation }.into(),
+			NoticeText::records(record.to_string()),
+		];
+		if let Some(output) = output.as_ref().and_then(serde_json::Value::as_str) {
+			texts.push(NoticeText::process(output));
+		}
+		let content = render_texts(&texts);
 		Self::admit_with_media(
 			tx,
 			node,
 			run_id,
 			(
 				"aidash:background",
-				&notice.to_string(),
+				&content,
 				&format!("{BACKGROUND_EXIT_PREFIX}{operation}"),
 			),
 			usize::MAX,

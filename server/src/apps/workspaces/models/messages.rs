@@ -5,6 +5,7 @@ use reinhardt::db::associations::ForeignKeyField;
 use crate::apps::execution::models::event_records;
 use crate::apps::workspaces::serializers::entities::Message as MessageContract;
 use crate::{Error, Result};
+use aidash_domain::agent_result::CompletionNotice;
 use aidash_domain::deliverable::{Completion, CompletionDetails};
 use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
 use aidash_domain::scratch::fold::FoldResult;
@@ -129,6 +130,7 @@ impl Message {
 		Ok(Completion {
 			message_id: self.id,
 			text: self.content,
+			report: details.report,
 			verdict: details.verdict,
 			outcome: details.outcome,
 			outcome_reason: details.outcome_reason,
@@ -164,6 +166,7 @@ impl Message {
 	) -> Result<MessageContract> {
 		let details = CompletionDetails {
 			task_id: task.id,
+			report: completion.report.clone(),
 			verdict: completion.verdict.clone(),
 			outcome: completion.outcome,
 			outcome_reason: completion.outcome_reason.clone(),
@@ -228,24 +231,24 @@ impl Message {
 	}
 
 	/// Record what a deferred Fold came to on the Completion Message `id` that
-	/// is already there, and append what it says to the message (#1735).
+	/// is already there, and add what Aidash says about it to the report (#1735).
 	pub(crate) async fn record_fold(
 		tx: &mut dyn TransactionExecutor,
 		id: Uuid,
-		addition: &str,
+		report: &[CompletionNotice],
 		result: &FoldResult,
 	) -> Result<()> {
 		let (sql, values) = Query::update()
 			.table(Alias::new("messages"))
 			.value_expr(
-				Alias::new("content"),
-				Expr::cust_with_values("content || ?", [addition.to_owned()]),
-			)
-			.value_expr(
 				Alias::new("completion"),
 				Expr::cust_with_values(
-					"completion || CAST(? AS jsonb)",
-					[json!({"fold": result, "fold_reported": false}).to_string()],
+					"jsonb_set(completion || CAST(? AS jsonb), '{report}', \
+					 COALESCE(completion -> 'report', '[]'::jsonb) || CAST(? AS jsonb))",
+					[
+						json!({"fold": result, "fold_reported": false}).to_string(),
+						serde_json::to_string(report)?,
+					],
 				),
 			)
 			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))

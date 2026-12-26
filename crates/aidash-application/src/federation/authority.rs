@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::federation::authority::{Peers, Reply, Transport},
 };
+use aidash_domain::ForbiddenReason;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
@@ -119,7 +120,7 @@ impl Client {
 				return error;
 			}
 			if matches!(error, Error::Unauthorized) {
-				return Error::Forbidden;
+				return Error::ForbiddenBecause(ForbiddenReason::NotVisible);
 			}
 			tracing::warn!(%node, %path, %error, "authority route failed");
 			if connection_call {
@@ -150,7 +151,7 @@ impl Client {
 				return error;
 			}
 			if matches!(error, Error::Unauthorized) {
-				return Error::Forbidden;
+				return Error::ForbiddenBecause(ForbiddenReason::NotVisible);
 			}
 			tracing::warn!(%node, %path, %error, "authority request failed");
 			// A proven non-delivery keeps the invocation eligible for a safe retry.
@@ -192,6 +193,17 @@ impl Client {
 	}
 }
 fn classify_request(path: &str, reply: Reply) -> Result<Vec<u8>> {
+	if reply.status == 400
+		&& path == "/scoped/execution/commands"
+		&& let Ok(body) = &reply.body
+		&& let Ok(envelope) = serde_json::from_slice::<Value>(body)
+		&& let Some(raw) = envelope.get("delegation_refusal")
+		&& let Ok(wire) = serde_json::from_value::<
+			aidash_domain::federation::execution::RemoteDelegationRefusal,
+		>(raw.clone())
+	{
+		return Err(Error::ToolRefused(wire.into_task_refusal().refused()));
+	}
 	if reply.status == 422
 		&& let Ok(body) = &reply.body
 		&& let Ok(refusal) = serde_json::from_slice::<aidash_domain::TaskModelRefusal>(body)
@@ -254,7 +266,7 @@ fn classify(reply: Reply) -> Result<Vec<u8>> {
 				"invalid remote authority response",
 			)
 		}),
-		401 | 403 => Err(Error::Forbidden),
+		401 | 403 => Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible)),
 		// The receiver did not find it. That is no denial: the model hears it as a Rejected
 		// Call, and an authority refresh maps it back to `Forbidden` itself.
 		404 => Err(Error::NotFound("the target Node did not find it".into())),

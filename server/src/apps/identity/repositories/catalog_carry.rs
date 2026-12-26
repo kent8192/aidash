@@ -161,7 +161,8 @@ pub(crate) async fn carry_best_effort(
 impl CarryScope for TenantCarry<'_> {
 	async fn nodes(&mut self) -> Result<Vec<NodeAddress>> {
 		let tenant = self.tenant.to_owned();
-		nodes::lock_tenant(&mut **self.tx, &tenant).await?;
+		// The definition is written by now, so this lock can come late.
+		nodes::lock_tenant_late(&mut **self.tx, &tenant).await?;
 		Ok(nodes::list_live(&mut **self.tx, &tenant)
 			.await?
 			.into_iter()

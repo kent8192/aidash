@@ -31,6 +31,7 @@ import {
 } from "../generated/aidash";
 import type { ChannelAttachment, ChannelCitation } from "../generated/models";
 import { AttachmentCard } from "./attachments";
+import { CompletionReport } from "./completion-report";
 import type { State, Discovery } from "../types";
 import { useI18n, useAgentLabel } from "../ui";
 import { cn } from "../lib/utils";
@@ -592,6 +593,12 @@ function ConversationFeed({
                       <p className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-foreground">
                         <MessageText text={message.content} />
                       </p>
+                      {message.completion?.report && (
+                        <CompletionReport
+                          report={message.completion.report}
+                          locale={locale}
+                        />
+                      )}
                       {message.completion && (
                         <div className="mt-2 grid gap-1 rounded-md border border-border px-3 py-2 text-xs">
                           <strong>

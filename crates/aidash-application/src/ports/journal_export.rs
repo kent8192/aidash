@@ -18,7 +18,7 @@ pub fn snapshot_from_lines(lines: Vec<JournalLine>, range: Option<(u64, u64)>) -
 	let withdrawn: Vec<_> = lines
 		.iter()
 		.filter_map(|line| {
-			let result = line.result.as_ref()?;
+			let result = aidash_domain::agent_result::payload(line.result.as_ref()?);
 			// Placeholders of withdrawn research results, which only a Context
 			// Journal recorded before #987 may hold.
 			let unavailable = result["contract"] == "aidash.research.unavailable/1";

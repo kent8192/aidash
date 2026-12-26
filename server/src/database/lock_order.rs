@@ -5,14 +5,16 @@
 pub(crate) mod late;
 pub(crate) mod queries;
 mod resources;
+#[cfg(any(test, debug_assertions))]
+mod survey;
 use super::native::{SavepointMark, Transaction};
 use crate::{Error, Result};
 pub(crate) use queries::{
-	GatewayLock, execute_built_row_update, execute_checked_insert_for,
-	execute_fresh_row_returning_optional, execute_insert_returning_optional,
-	execute_ordered_update, execute_ordered_update_ids, execute_row_update, execute_table_dml,
-	execute_update_returning_optional, gateway_found_late, gateway_rows, lock_event_keys,
-	locked_ids, query_all_models, query_optional_columns,
+	GatewayLock, advisory_xact_late, execute_built_row_update, execute_checked_child_insert_for,
+	execute_checked_insert_for, execute_fresh_row_returning_optional,
+	execute_insert_returning_optional, execute_ordered_update, execute_ordered_update_ids,
+	execute_row_update, execute_table_dml, execute_update_returning_optional, gateway_found_late,
+	gateway_rows, lock_event_keys, locked_ids, query_all_models, query_optional_columns,
 };
 pub use queries::{
 	advisory_xact, advisory_xact_shared, execute_delete_for, execute_fresh_row,
@@ -222,13 +224,23 @@ pub(crate) fn is_held(
 	key: &LockKey,
 	required: LockMode,
 ) -> bool {
-	let history = &tx.lock_tracker().history;
-	let pair = (resource, key.clone());
-	history.created.contains(&pair)
-		|| history
-			.held
-			.get(&pair)
-			.is_some_and(|mode| mode.covers(required))
+	tx.lock_tracker().history.holds(resource, key, required)
+}
+
+/// [`is_held`] for a caller that has only the erased executor of its
+/// transaction: the `keys` whose lock does not cover `required` yet.
+pub(crate) async fn not_held_in(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	required: LockMode,
+) -> Result<Vec<LockKey>> {
+	ask(tx, move |history| {
+		keys.into_iter()
+			.filter(|key| !history.holds(resource, key, required))
+			.collect()
+	})
+	.await
 }
 
 /// Read-only inspection of whether this transaction inserted `key` as a new
@@ -320,12 +332,23 @@ async fn late_entries(
 	tx: &mut dyn TransactionExecutor,
 	entries: Vec<(LockResource, LockKey)>,
 ) -> Result<Option<NonBlocking>> {
+	ask(tx, move |history| {
+		history.late(entries.iter().map(|(resource, key)| (*resource, key)))
+	})
+	.await
+}
+
+/// Asks the tracker behind an erased executor what the transaction holds.
+async fn ask<T: Send + Sync + 'static>(
+	tx: &mut dyn TransactionExecutor,
+	question: impl FnOnce(&History) -> T + Send + 'static,
+) -> Result<T> {
 	use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
 	let answer = Arc::new(std::sync::OnceLock::new());
-	let question = Question {
-		entries,
-		answer: answer.clone(),
-	};
+	let reply = answer.clone();
+	let question = Question(Box::new(move |history| {
+		let _ = reply.set(question(history));
+	}));
 	// The statement never reaches PostgreSQL: the tracker answers for it.
 	let unsent = Query::select()
 		.expr(Expr::value(1))
@@ -336,7 +359,9 @@ async fn late_entries(
 			tx.fetch_optional(&unsent, vec![]),
 		)
 		.await?;
-	answer.get().copied().ok_or(Error::LockOrderViolation)
+	Arc::into_inner(answer)
+		.and_then(std::sync::OnceLock::into_inner)
+		.ok_or(Error::LockOrderViolation)
 }
 
 /// Refuse an executor that no tracker watches, before any lock statement is
@@ -415,16 +440,12 @@ tokio::task_local! {
 tokio::task_local! {
 	static QUESTION: RefCell<Option<Question>>;
 }
-/// What [`late_in`] asks the tracker behind an erased executor. The executor
+/// What [`ask`] sends to the tracker behind an erased executor. The executor
 /// answers it and sends no statement.
-pub(super) struct Question {
-	entries: Vec<(LockResource, LockKey)>,
-	answer: Arc<std::sync::OnceLock<Option<NonBlocking>>>,
-}
+pub(super) struct Question(Box<dyn FnOnce(&History) + Send>);
 impl Question {
 	pub(super) fn answer(self, history: &History) {
-		let behavior = history.late(self.entries.iter().map(|(resource, key)| (*resource, key)));
-		let _ = self.answer.set(behavior);
+		(self.0)(history);
 	}
 }
 pub(super) fn question() -> Option<Question> {
@@ -561,6 +582,15 @@ impl History {
 			.map(|((res, key), _)| (res, key))
 	}
 
+	fn holds(&self, resource: LockResource, key: &LockKey, required: LockMode) -> bool {
+		let pair = (resource, key.clone());
+		self.created.contains(&pair)
+			|| self
+				.held
+				.get(&pair)
+				.is_some_and(|mode| mode.covers(required))
+	}
+
 	/// The same order `Tracker::check` enforces for a waiting request.
 	fn late<'a>(
 		&self,
@@ -671,6 +701,14 @@ impl Tracker {
 				}
 			};
 			if !allowed {
+				#[cfg(test)]
+				let surveyed = !self.production;
+				#[cfg(all(not(test), debug_assertions))]
+				let surveyed = true;
+				#[cfg(any(test, debug_assertions))]
+				if surveyed && survey::note(entry.resource, &self.history) {
+					continue;
+				}
 				let _ = request.reply.set(Err(Error::LockOrderViolation));
 				return self.reject(entry.resource);
 			}

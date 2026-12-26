@@ -1,5 +1,6 @@
 use super::*;
 use crate::{Error, ports::semantic::mutations::SemanticEntriesSession};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::semantic::{
 	EmbeddingConfig, Source, VectorConfig,
 	indexing::IndexingSpec,
@@ -114,7 +115,7 @@ impl SemanticEntriesSession for Scope {
 	async fn thread(&mut self, _thread: Uuid, action: &str) -> Result<()> {
 		self.touch("thread")?;
 		if self.denied.contains(action) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(())
 	}

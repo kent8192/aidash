@@ -16,11 +16,14 @@ pub trait TransactionAuthorityScope: Send {
 	fn resource(&self, kind: &str, id: Uuid, attributes: Value) -> Resource;
 	fn qualified_resource(&self, kind: &str, node: &str, id: Uuid) -> Resource;
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()>;
-	/// Validate stored ownership in the same authority transaction before any disclosure.
-	async fn require_target_node(
+	/// Validate stored ownership in the same authority transaction before any
+	/// disclosure, and hold all targets in one order. `write` holds them for the
+	/// checks of a write.
+	async fn hold_targets(
 		&mut self,
 		node: &str,
-		target: &aidash_domain::transactions::authority::Target,
+		targets: &[aidash_domain::transactions::authority::Target],
+		write: bool,
 	) -> Result<()>;
 	async fn inherit_task(&mut self, task: Uuid) -> Result<()>;
 	async fn inherit_local_run(&mut self, run: &RunMetadata) -> Result<()>;

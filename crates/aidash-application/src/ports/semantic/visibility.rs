@@ -7,7 +7,9 @@ use uuid::Uuid;
 #[async_trait]
 pub trait SemanticDisclosureScope: Send {
 	async fn unit(&mut self, _id: Uuid, _thread: Uuid) -> Result<Option<String>> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	fn scoped(&self) -> bool;
 	async fn deployment_administrator_visible(&mut self, thread: Uuid) -> Result<bool>;

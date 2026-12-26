@@ -126,6 +126,21 @@ pub(crate) struct GrantSession<'a, const NOWAIT: bool> {
 	pub access: &'a mut Access,
 }
 
+impl<const NOWAIT: bool> GrantSession<'_, NOWAIT> {
+	/// How to ask for the grant of `run`. A Card Writer's pass holds its Card's
+	/// Thread by now, which ranks after the grant, so it must not wait (ADR 0256).
+	fn behavior(&mut self, run: Uuid) -> Option<crate::database::lock_order::NonBlocking> {
+		if NOWAIT {
+			return Some(crate::database::lock_order::NonBlocking::Nowait);
+		}
+		crate::database::lock_order::late(
+			self.access.tx.native_mut(),
+			crate::database::lock_order::LockResource::AuthorizationExecution,
+			&[crate::database::lock_order::LockKey::Uuid(run)],
+		)
+	}
+}
+
 #[async_trait]
 impl ExecutionGrantRepository for Grants<'_> {
 	fn node_id(&self) -> &str {
@@ -196,12 +211,13 @@ impl<const NOWAIT: bool> ExecutionGrantSession for GrantSession<'_, NOWAIT> {
 			)
 			.await?;
 			let select = Grant::select(run);
+			let behavior = self.behavior(run);
 			crate::database::lock_order::queries::query_one_as(
 				&mut **self.access.tx,
 				crate::database::lock_order::LockResource::AuthorizationExecution,
 				vec![crate::database::lock_order::LockKey::Uuid(run)],
 				crate::database::lock_order::LockMode::Share,
-				NOWAIT.then_some(crate::database::lock_order::NonBlocking::Nowait),
+				behavior,
 				select,
 			)
 			.await
@@ -211,12 +227,13 @@ impl<const NOWAIT: bool> ExecutionGrantSession for GrantSession<'_, NOWAIT> {
 	}
 	async fn optional_grant(&mut self, run: Uuid) -> Result<Option<ExecutionGrant>> {
 		let select = Grant::select(run);
+		let behavior = self.behavior(run);
 		crate::database::lock_order::queries::query_optional_as::<Grant>(
 			&mut **self.access.tx,
 			crate::database::lock_order::LockResource::AuthorizationExecution,
 			vec![crate::database::lock_order::LockKey::Uuid(run)],
 			crate::database::lock_order::LockMode::Share,
-			None,
+			behavior,
 			select,
 		)
 		.await

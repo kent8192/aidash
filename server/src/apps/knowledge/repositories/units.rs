@@ -1,8 +1,9 @@
 //! Native memory unit projections borrow the caller's authority transaction.
 use super::access::Lease;
+use crate::apps::execution::models::invocation_records::result_uncertain;
 use crate::apps::{execution::models::HumanRequest, workspaces::models::Message};
 use crate::database::lock_order::{self, GatewayLock, LockKey, LockMode, LockResource};
-use crate::{Error, Result, authorization::access::Access};
+use crate::{Error, Result, authorization::access::Access, database::native};
 use aidash_domain::memory::Bank;
 use reinhardt::{
 	core::exception::Error as FrameworkError,
@@ -99,7 +100,9 @@ pub(crate) async fn authorize(lease: &mut Lease<'_>, bank: &Bank, action: &str) 
 				|| bank.tenant != access.identity.tenant
 				|| home.node != access.thread_node(bank.thread).await?
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			access.use_node(home.node).await?;
 			// The Topology's private Cards and conducted Threads stay hidden
@@ -113,7 +116,9 @@ pub(crate) async fn authorize(lease: &mut Lease<'_>, bank: &Bank, action: &str) 
 				Some(&subject),
 			)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 			let mut attributes =
 				aidash_application::authorization::threads::attributes(bank.thread, &owner);
 			attributes["participant_id"] = serde_json::Value::Null;
@@ -131,7 +136,9 @@ pub(crate) async fn authorize(lease: &mut Lease<'_>, bank: &Bank, action: &str) 
 			|| bank.tenant != thread.tenant
 			|| bank.tenant != access.identity.tenant
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		access.require(&thread, "thread.read").await?;
 		let mut attributes = thread.attributes;
@@ -149,13 +156,17 @@ pub(crate) async fn authorize(lease: &mut Lease<'_>, bank: &Bank, action: &str) 
 				GatewayLock::Participant(id).late(),
 			)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 			if row.try_get::<bool>("deleted")?
 				|| row.try_get::<String>("home")? != bank.home
 				|| row.try_get::<String>("tenant")? != bank.tenant
 				|| row.try_get::<Uuid>("thread_id")? != bank.thread
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				));
 			}
 			attributes["created_by"] = json!(row.try_get::<String>("principal")?);
 			attributes["agent_id"] = json!(row.try_get::<String>("agent_id")?);
@@ -184,13 +195,17 @@ pub(crate) async fn authorize(lease: &mut Lease<'_>, bank: &Bank, action: &str) 
 				GatewayLock::Participant(id).late(),
 			)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 			if row.try_get::<bool>("deleted")?
 				|| row.try_get::<String>("home")? != bank.home
 				|| row.try_get::<String>("tenant")? != bank.tenant
 				|| row.try_get::<Uuid>("thread_id")? != bank.thread
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				));
 			}
 		}
 		Ok(())
@@ -448,7 +463,9 @@ pub(super) async fn require_run_visible(
 	if let Some(access) = access
 		&& !Box::pin(access.run_visible(run)).await?
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	Ok(())
 }
@@ -485,7 +502,7 @@ pub(crate) fn current<'a>(
 		}
 		let reader = lease.access().and_then(|access| access.read_run);
 		let sources: std::collections::BTreeSet<_> = evidence.iter().cloned().collect();
-		let mut held: Option<String> = None;
+		let mut held: Option<(String, Error)> = None;
 		for source in sources {
 			// A silent Node stops one piece of evidence, not the walk: the rest is
 			// judged too, so a source another check refuses is not counted (#770).
@@ -533,7 +550,9 @@ pub(crate) fn current<'a>(
 						}
 						.ok_or_else(|| Error::Conflict("memory Journal Run removed".into()))?;
 						if run.thread_id != thread {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
 						}
 						// An active Run's facts are available to that Run only. At a
 						// terminal state the same evidence becomes cross-Run memory.
@@ -545,7 +564,9 @@ pub(crate) fn current<'a>(
 						);
 						require_run_visible(lease.access(), run).await?;
 						if !run_memory_visible(reader, run_id, terminal) {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::NotVisible,
+							));
 						}
 						let from = i64::try_from(from_seq).map_err(|_| {
 							Error::Invalid("Journal range exceeds storage bounds".into())
@@ -625,14 +646,18 @@ pub(crate) fn current<'a>(
 						if disclosure.scoped() {
 							let thread_resource = disclosure.thread_resource(thread).await?;
 							if !disclosure.decide(&thread_resource, "thread.read").await? {
-								return Err(Error::Forbidden);
+								return Err(Error::ForbiddenBecause(
+									aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
+								));
 							}
 						}
 						let message = disclosure.message(id, thread).await?.ok_or_else(|| {
 							Error::Conflict("memory message source removed".into())
 						})?;
 						if disclosure.scoped() && !disclosure.message_visible(&message).await? {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::NotVisible,
+							));
 						}
 						// Message bodies are immutable version 1; Run input sequence is tracked separately.
 						let text = if deliverable {
@@ -728,7 +753,9 @@ pub(crate) fn current<'a>(
 							.await?
 							.has_external_invocation
 						{
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::PolicyDenied,
+							));
 						}
 						let direct = Query::select()
 							.column(Alias::new("status"))
@@ -747,12 +774,26 @@ pub(crate) fn current<'a>(
 							Some("status"),
 						)
 						.await?;
+						// A finished call whose outcome is unknown is still an uncertain
+						// effect. The lock above holds these rows.
+						let unknown: Option<String> = native::query_scalar(
+							// orm-query-exception: `result_uncertain` is a JSONB condition
+							&Query::select()
+								.column(Alias::new("status"))
+								.from(Alias::new("invocations"))
+								.and_where(Expr::col("run_id").eq(Expr::value(id)))
+								.and_where(result_uncertain())
+								.limit(1)
+								.to_string(PostgresQueryBuilder),
+						)
+						.scalar_optional(&mut *lease.tx())
+						.await?;
 						if effects.len() > max_visits
-							|| effects.iter().any(|effect| {
-								effect
-									.try_get::<String>("status")
-									.map_or(true, |state| state != "COMPLETED")
-							}) {
+							|| unknown.is_some() || effects.iter().any(|effect| {
+							effect
+								.try_get::<String>("status")
+								.map_or(true, |state| state != "COMPLETED")
+						}) {
 							return Err(Error::Conflict(
 								"memory Run evidence contains incomplete or uncertain effects"
 									.into(),
@@ -771,20 +812,18 @@ pub(crate) fn current<'a>(
 			.await;
 			match step {
 				Ok(()) => {}
-				Err(error @ (Error::Forbidden | Error::ForbiddenBecause(_))) => {
-					match lease.take_row_silence() {
-						Some(node) => {
-							held.get_or_insert(node);
-						}
-						None => return Err(error),
+				Err(error @ Error::ForbiddenBecause(_)) => match lease.take_row_silence() {
+					Some(node) => {
+						held.get_or_insert((node, error));
 					}
-				}
+					None => return Err(error),
+				},
 				Err(error) => return Err(error),
 			}
 		}
-		if let Some(node) = held {
+		if let Some((node, error)) = held {
 			lease.set_row_silence(Some(node));
-			return Err(Error::Forbidden);
+			return Err(error);
 		}
 		Ok(())
 	})

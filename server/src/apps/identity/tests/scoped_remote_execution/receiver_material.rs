@@ -193,7 +193,7 @@ pub(super) async fn read_result(p: &Pair, round: usize) -> Value {
 	for _ in 0..20 {
 		let run = p.run().await;
 		if let Some(found) = result(&run, round) {
-			return found;
+			return super::common::tool_receipt(&found);
 		}
 		assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.causes);
 		assert!(!run.phase().is_terminal(), "{:?}", run.causes);
@@ -202,11 +202,13 @@ pub(super) async fn read_result(p: &Pair, round: usize) -> Value {
 	panic!("tool result not recorded: {:?}", p.run().await);
 }
 
-fn assert_unavailable(result: &Value, message: &str) {
-	assert_eq!(result["status"], "blocked", "{result}");
-	assert_eq!(
-		result["error"],
-		json!({"code":"NOT_FOUND","message":message,"retryable":false}),
+/// `result` is the stored error of a resource that does not exist, which quotes nothing.
+fn assert_unavailable(result: &Value) {
+	assert_eq!(result["error"]["code"], "not_found", "{result}");
+	assert!(
+		result["error"]["quotes"]
+			.as_array()
+			.is_none_or(Vec::is_empty),
 		"{result}"
 	);
 }
@@ -310,7 +312,7 @@ async fn remote_librarian_reads_only_its_pinned_references_and_stops_on_withdraw
 	let read = read_result(&p, 2).await;
 	assert_eq!(read["content"], "receiver-only index");
 	for round in [3, 4] {
-		assert_unavailable(&read_result(&p, round).await, "file unavailable");
+		assert_unavailable(&read_result(&p, round).await);
 	}
 
 	let inferences = p.requests.lock().await.len();
@@ -387,7 +389,7 @@ async fn a_remote_legacy_run_lists_and_loads_only_its_bound_skill(
 	assert_eq!(sourced[0]["skill_id"], json!(skill.skill_id));
 	let loaded = read_result(&p, 2).await;
 	assert_eq!(loaded["content"], skill.instructions);
-	assert_unavailable(&read_result(&p, 3).await, "skill unavailable");
+	assert_unavailable(&read_result(&p, 3).await);
 	p.close().await;
 }
 
@@ -925,9 +927,13 @@ async fn completion_attachment_retries_keep_one_planned_file_for_the_admitted_me
 	changed["data"] = json!(STANDARD.encode(vec![0; bytes.len()]));
 	let (status, body) = send("chunks", changed).await;
 	assert_eq!(status, 409, "{body}");
-	let (status, replayed) = send("chunks", chunk).await;
+	let (status, replayed) = send("chunks", chunk.clone()).await;
 	assert_eq!(status, 200, "{replayed}");
 	assert_eq!(replayed, first);
+	let mut unsupported = chunk.clone();
+	unsupported["tool"] = json!("web_search");
+	let (status, body) = send("chunks", unsupported).await;
+	assert_eq!(status, 400, "{body}");
 	let (status, stored) = send("commit", open.clone()).await;
 	assert_eq!(status, 200, "{stored}");
 	assert_eq!(stored["state"], "committed");

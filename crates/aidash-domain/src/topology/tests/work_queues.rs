@@ -1,5 +1,6 @@
 use super::work_queue::{MAX_LIMIT_REASON, QueueLimit};
 use super::*;
+use crate::agent_result::NoticeText;
 use serde_json::json;
 
 #[test]
@@ -307,12 +308,22 @@ fn queue_settlement_forwards_only_its_own_piece_through_the_written_members() {
 	assert!(work.pass(&doc, "a", "early", None, 32).is_err());
 	for (id, other_pending) in [("second", true), ("first", false)] {
 		let step = work
-			.settle_queue(&doc, &completed_item("a", id, None), "author done", 32)
+			.settle_queue(
+				&doc,
+				&completed_item("a", id, None),
+				&["author done".into()],
+				32,
+			)
 			.unwrap();
 		assert_eq!(step.notices[0].recipient.as_deref(), Some("b"));
 		work.bind_queue("b", id).unwrap();
 		let step = work
-			.settle_queue(&doc, &completed_item("b", id, None), "review done", 32)
+			.settle_queue(
+				&doc,
+				&completed_item("b", id, None),
+				&["review done".into()],
+				32,
+			)
 			.unwrap();
 		assert_eq!(step.notices[0].recipient.as_deref(), Some("finish"));
 		assert_eq!(work.unfinished("a"), other_pending);
@@ -324,7 +335,7 @@ fn queue_settlement_forwards_only_its_own_piece_through_the_written_members() {
 				replies,
 				[team::Notice {
 					recipient: None,
-					messages: vec!["second".into(), "first".into()],
+					messages: vec![NoticeText::agent("second"), NoticeText::agent("first")],
 					pieces: Vec::new(),
 				}]
 			);
@@ -390,9 +401,13 @@ fn failed_review_releases_its_slot_and_reports_once_without_a_pass() {
 	queue.bind_child_task("first", uuid::Uuid::from_u128(1), None);
 	assert!(queue.next_dispatch_batch(admit()).is_empty());
 	queue.record_logical_failure("first", "No source.".into());
-	let manifest = serde_json::to_string(&queue.manifest(&queue.items["first"].wave)).unwrap();
+	let manifest: NoticeText = serde_json::to_string(&queue.manifest(&queue.items["first"].wave))
+		.unwrap()
+		.into();
 	let item = &queue.items["first"];
-	let result = work.settle_queue(&doc, item, &manifest, 1).unwrap();
+	let result = work
+		.settle_queue(&doc, item, std::slice::from_ref(&manifest), 1)
+		.unwrap();
 	assert_eq!(
 		result.notices,
 		[team::Notice {
@@ -403,7 +418,10 @@ fn failed_review_releases_its_slot_and_reports_once_without_a_pass() {
 	);
 	assert!(result.destinations.is_empty() && result.ceilings_reached.is_empty());
 	assert!(!work.holds_item("a", "first"));
-	assert!(work.settle_queue(&doc, item, &manifest, 1).is_err());
+	assert!(
+		work.settle_queue(&doc, item, std::slice::from_ref(&manifest), 1)
+			.is_err()
+	);
 	assert!(work.holds_item("a", "second"));
 	assert!(!work.unfinished("lead") && !work.unfinished("b"));
 	assert_eq!(queue.running_count(), 0);
@@ -416,7 +434,7 @@ fn failed_review_releases_its_slot_and_reports_once_without_a_pass() {
 	});
 	queue.record_logical_failure("second", "Review failed.".into());
 	let second = work
-		.settle_queue(&doc, &queue.items["second"], "Review failed.", 1)
+		.settle_queue(&doc, &queue.items["second"], &["Review failed.".into()], 1)
 		.unwrap();
 	assert_eq!(
 		second.notices,
@@ -438,7 +456,12 @@ fn queued_loop_cannot_settle_without_the_holders_choice() {
 	work.pass(&doc, "lead", "draft", None, 1).unwrap();
 	work.bind_queue("a", "first").unwrap();
 	let refusal = work
-		.settle_queue(&doc, &completed_item("a", "first", None), "review", 1)
+		.settle_queue(
+			&doc,
+			&completed_item("a", "first", None),
+			&["review".into()],
+			1,
+		)
 		.unwrap_err();
 	assert!(refusal.contains("continue") && refusal.contains("break"));
 	assert!(work.holds_item("a", "first"));
@@ -453,7 +476,7 @@ fn queued_loop_cannot_settle_without_the_holders_choice() {
 		.settle_queue(
 			&doc,
 			&completed_item("a", "first", Some(Break)),
-			"approved",
+			&["approved".into()],
 			1,
 		)
 		.unwrap();
@@ -467,7 +490,7 @@ fn queued_loop_cannot_settle_without_the_holders_choice() {
 		.settle_queue(
 			&doc,
 			&completed_item("a", "first", Some(Continue)),
-			"revise",
+			&["revise".into()],
 			1,
 		)
 		.unwrap();
@@ -483,14 +506,19 @@ fn queued_loop_cannot_settle_without_the_holders_choice() {
 		work.settle_queue(
 			&doc,
 			&completed_item("a", "second", Some(Continue)),
-			"again",
+			&["again".into()],
 			1
 		)
 		.unwrap_err(),
 		error
 	);
 	let done = work
-		.settle_queue(&doc, &completed_item("a", "second", None), "finished", 1)
+		.settle_queue(
+			&doc,
+			&completed_item("a", "second", None),
+			&["finished".into()],
+			1,
+		)
 		.unwrap();
 	assert_eq!(done.notices[0].recipient.as_deref(), Some("b"));
 	assert!(done.ceilings_reached.is_empty());
@@ -506,11 +534,11 @@ fn concurrent_manifests_bind_only_the_work_for_their_node_task() {
 		work.handoff(&doc, item).unwrap();
 		work.pass(&doc, "lead", item, None, 32).unwrap();
 		work.bind_queue("a", item).unwrap();
-		work.settle_queue(&doc, &completed_item("a", item, None), item, 32)
+		work.settle_queue(&doc, &completed_item("a", item, None), &[item.into()], 32)
 			.unwrap();
 		work.bind_queue("b", item).unwrap();
 		let result = work
-			.settle_queue(&doc, &completed_item("b", item, None), item, 32)
+			.settle_queue(&doc, &completed_item("b", item, None), &[item.into()], 32)
 			.unwrap();
 		assert_eq!(
 			result.notices,
@@ -542,7 +570,7 @@ fn concurrent_manifests_bind_only_the_work_for_their_node_task() {
 		work.answer_node(&doc, "finish", second, "ok 2").unwrap(),
 		[team::Notice {
 			recipient: None,
-			messages: vec!["ok 1".into(), "ok 2".into()],
+			messages: vec![NoticeText::agent("ok 1"), NoticeText::agent("ok 2")],
 			pieces: Vec::new(),
 		}]
 	);

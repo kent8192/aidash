@@ -10,8 +10,7 @@ use aidash_domain::{Run, RunControl, RunMetadata};
 /// A Scratch Space authority denial is a named, fail-closed worker refusal.
 pub fn scratch_refusal(error: Error) -> Error {
 	match error {
-		Error::Forbidden
-		| Error::ForbiddenBecause(_)
+		Error::ForbiddenBecause(_)
 		| Error::Unauthorized
 		| Error::NotFound(_)
 		| Error::Domain(aidash_domain::Error::Invalid(_)) => {
@@ -51,7 +50,7 @@ pub fn unliftable_refusal(check: &str, why: &str) -> Error {
 /// says; any other bare refusal is named after `check`.
 fn named(check: &str, error: Error) -> Error {
 	match error {
-		Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized => {
+		Error::ForbiddenBecause(_) | Error::Unauthorized => {
 			let Some(note) = refusal_note::take() else {
 				return policy_refusal(check);
 			};

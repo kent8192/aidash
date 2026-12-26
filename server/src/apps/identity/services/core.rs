@@ -80,6 +80,27 @@ impl Authorization {
 		Self::load_with_mode(tx, tenant, false).await
 	}
 
+	/// Holds the policy of `tenant` for a transaction that may check a
+	/// recipient's authority after it wrote a Card. The policy ranks before the
+	/// Card (ADR 0256), so the check itself would come too late to wait for it.
+	pub(crate) async fn hold(
+		tx: &mut crate::database::native::Transaction,
+		tenant: &str,
+	) -> Result<()> {
+		// orm-query-exception: `lock_order` adds the row lock to this query
+		crate::database::lock_order::queries::gateway_select_optional(
+			tx,
+			Query::select()
+				.column(Alias::new("tenant"))
+				.from(Alias::new("authorization_bundles"))
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+				.to_owned(),
+			crate::database::lock_order::GatewayLock::Policy(tenant.to_owned()).late(),
+		)
+		.await?;
+		Ok(())
+	}
+
 	pub(crate) async fn load_with_mode(
 		tx: &mut crate::database::native::Transaction,
 		tenant: &str,

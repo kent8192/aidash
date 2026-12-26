@@ -41,7 +41,10 @@ pub(crate) async fn raw(
 		.scalar_optional(&mut **tx)
 		.await?
 	};
-	serde_json::from_value(value.ok_or(crate::Error::Forbidden)?).map_err(Into::into)
+	serde_json::from_value(value.ok_or(crate::Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?)
+	.map_err(Into::into)
 }
 #[async_trait]
 impl<Events: Send> DefinitionScope for NativeDefinitions<'_, Events> {

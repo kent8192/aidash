@@ -75,9 +75,7 @@ impl Model {
 			}
 			Some(_) if !results.iter().any(|item| item["call"]["id"] == "load") => {
 				let description = &described.unwrap()["result"];
-				let digest = description["digest"].as_str().unwrap_or_else(|| {
-					panic!("capability_describe did not return a digest: {description}")
-				});
+				let digest = described_digest(description);
 				json!({"role":"assistant","content":null,"tool_calls":[{
 					"id":"load","type":"function","function":{"name":"capability_load","arguments":json!({"alias":alias,"digest":digest}).to_string()}
 				}]})
@@ -98,6 +96,112 @@ impl Model {
 			"usage":{"prompt_tokens":1,"completion_tokens":1}
 		}))
 	}
+}
+
+fn described_digest(description: &Value) -> &str {
+	assert_eq!(
+		description["status"], "done",
+		"capability_describe did not complete: {description}"
+	);
+	description["data"]["digest"]
+		.as_str()
+		.unwrap_or_else(|| panic!("capability_describe did not return a digest: {description}"))
+}
+
+fn describe_chat_request(alias: &str, description: Value) -> Value {
+	let envelope = json!({
+		"source": "tool",
+		"provenance": {"invocation": "describe"},
+		"revision": null,
+		"trust": "data",
+		"content": description,
+	});
+	json!({
+		"messages": [
+			{
+				"role": "assistant",
+				"content": null,
+				"tool_calls": [{
+					"id": "describe",
+					"type": "function",
+					"function": {
+						"name": "capability_describe",
+						"arguments": json!({"alias": alias}).to_string(),
+					}
+				}]
+			},
+			{
+				"role": "tool",
+				"tool_call_id": "describe",
+				"content": envelope.to_string(),
+			}
+		]
+	})
+}
+
+fn scripted_describe_model(alias: &str) -> Model {
+	let model = Model::default();
+	*model.plan.lock().unwrap() = vec![json!({"url": "https://example.test/page"})];
+	*model.web_request.lock().unwrap() = alias == "web_request";
+	model
+}
+
+#[tokio::test]
+async fn a_described_capability_uses_its_typed_result_digest() {
+	let client = reqwest::Client::new();
+	for (alias, digest) in [
+		(
+			"research_fetch",
+			"sha256:159fd5823ed855eeb0d0d455b6831e92cfb032f9d140e2a73f3a617e501ea1dc",
+		),
+		(
+			"web_request",
+			"sha256:96498141b12eb4183395a28d6b56d79f07e2037cec0641f5a24df93f41039f2f",
+		),
+	] {
+		let model = scripted_describe_model(alias);
+		let server = MockServiceWorker::new();
+		{
+			let model = model.clone();
+			server.handle(
+				rest::post("/v1/chat/completions")
+					.respond_with(move |request| model.reply(request.body_json().unwrap())),
+			);
+		}
+		server.start().await;
+		let description = json!({"status":"done","data":{"alias":alias,"digest":digest}});
+		let response = client
+			.post(format!("{}/v1/chat/completions", server.url()))
+			.json(&describe_chat_request(alias, description))
+			.send()
+			.await
+			.unwrap();
+		assert_eq!(response.status(), reqwest::StatusCode::OK);
+		let body: Value = response.json().await.unwrap();
+		let call = &body["choices"][0]["message"]["tool_calls"][0];
+		assert_eq!(call["id"], "load");
+		assert_eq!(call["function"]["name"], "capability_load");
+		let arguments: Value =
+			serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+		assert_eq!(arguments, json!({"alias": alias, "digest": digest}));
+		server.verify();
+	}
+}
+
+#[test]
+#[should_panic(expected = "capability_describe did not complete")]
+fn a_waiting_description_does_not_supply_a_load_digest() {
+	let model = scripted_describe_model("research_fetch");
+	let description = json!({"status":"waiting","data":{"digest":"sha256:not-complete"}});
+	let _: MockResponse = model.reply(describe_chat_request("research_fetch", description));
+}
+
+#[test]
+#[should_panic(expected = "capability_describe did not return a digest")]
+fn a_completed_description_without_digest_is_not_loaded() {
+	let model = scripted_describe_model("research_fetch");
+	let description = json!({"status":"done","data":{}});
+	let _: MockResponse = model.reply(describe_chat_request("research_fetch", description));
 }
 
 struct World {
@@ -309,7 +413,7 @@ fn page_results(run: &Run) -> Vec<Value> {
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == PAGE_TOOL =>
 			{
-				Some(result.clone())
+				Some(common::tool_receipt(result))
 			}
 			_ => None,
 		})
@@ -519,7 +623,7 @@ async fn web_request_uses_method_approval_and_stores_the_response(
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == "web_request" =>
 			{
-				Some(result)
+				Some(common::tool_receipt(result))
 			}
 			_ => None,
 		})
@@ -570,7 +674,7 @@ async fn web_request_rechecks_the_destination_before_a_redirect_connection() {
 		))
 		.await;
 	assert!(
-		matches!(result, Err(aidash_application::Error::Forbidden)),
+		matches!(&result, Err(error) if error.is_forbidden()),
 		"{result:?}"
 	);
 	first.calls_to("/redirect").assert_count(1);
@@ -607,7 +711,16 @@ async fn web_request_stops_after_ten_redirects() {
 		))
 		.await;
 	assert!(
-		matches!(result, Err(aidash_application::Error::Invalid(_))),
+		matches!(
+			&result,
+			Err(aidash_application::Error::ToolRefused(refusal))
+				if matches!(
+					**refusal,
+					aidash_domain::tool::ReceiptRefusal::Outside(
+						aidash_domain::tool::outside::OutsideRefusal::WebTooManyRedirects
+					)
+				)
+		),
 		"{result:?}"
 	);
 	let last = format!("/hop/{}", hops - 1);
@@ -981,7 +1094,7 @@ async fn web_request_truncates_multibyte_utf8_preview_at_character_boundary(
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == "web_request" =>
 			{
-				Some(result)
+				Some(common::tool_receipt(result))
 			}
 			_ => None,
 		})

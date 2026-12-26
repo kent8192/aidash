@@ -168,7 +168,9 @@ impl DraftRepository for Repository {
 	) -> BoxFuture<'o, Result<(Entry, Vec<Vec<f32>>)>> {
 		Box::pin(async move {
 			let Actor::Subject(identity) = &self.actor else {
-				return Err(aidash_application::Error::Forbidden);
+				return Err(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			};
 			crate::apps::registry::services::knowledge::embed_before_registration(
 				&self.runtime.store,
@@ -186,7 +188,9 @@ impl DraftRepository for Repository {
 impl DefinitionLookup for Scope<'_> {
 	async fn latest_version(&mut self, reference: &EntityRef, kind: &str) -> Result<String> {
 		let Actor::Subject(identity) = &self.actor else {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let snapshot = identity.lock_with_mode(self.tx, false).await?;
 		let store = &self.runtime.store;
@@ -339,7 +343,9 @@ impl DefinitionWriter for Scope<'_> {
 		let inserted = NativeScope(self.tx).insert_definition(entry).await?;
 		if inserted {
 			let Actor::Subject(identity) = &self.actor else {
-				return Err(aidash_application::Error::Forbidden);
+				return Err(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			};
 			let mut snapshot = identity.lock_with_mode(self.tx, false).await?;
 			let results = crate::apps::identity::repositories::catalog_carry::carry_best_effort(
@@ -372,7 +378,9 @@ impl PublicationScope for Scope<'_> {
 	}
 	async fn validate_prepared_embedding(&mut self, entry: &Entry) -> Result<()> {
 		let Actor::Subject(identity) = &self.actor else {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let snapshot = identity.lock_with_mode(self.tx, false).await?;
 		let store = &self.runtime.store;

@@ -10,7 +10,7 @@ use crate::database::{Record, gateway_locks, native};
 use crate::{Error, Result};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, DeleteStatement, Expr, ExprTrait, InsertStatement, LockBehavior, Order,
+	Alias, DeleteStatement, Expr, ExprTrait, InsertStatement, IntoIden, LockBehavior, Order,
 	PostgresQueryBuilder, Query, QueryStatementBuilder, SelectStatement, SimpleExpr,
 	UpdateStatement,
 };
@@ -539,13 +539,54 @@ async fn found_as(
 	lock: GatewayLock,
 	behavior: Option<NonBlocking>,
 ) -> Result<bool> {
-	if behavior.is_none() {
-		return found(tx, lock, true).await;
-	}
-	let previous = refuse_waits(tx).await?;
-	let locked = found(tx, lock, false).await?;
-	restore_waits(tx, previous).await?;
-	Ok(locked)
+	found(tx, lock, behavior.is_none()).await
+}
+
+/// `held`, a call of a gateway function, with waiting refused only while it
+/// runs. One statement does what [`refuse_waits`], the call and
+/// [`restore_waits`] do in four: a worker step takes over 150 of these locks.
+/// PostgreSQL finishes a subquery with an `OFFSET` before the one around it,
+/// and a `CASE` evaluates its condition first, so the order is fixed.
+fn without_waiting(held: SimpleExpr) -> SelectStatement {
+	let setting = |value: SimpleExpr| {
+		SimpleExpr::FunctionCall(
+			"set_config".into_iden(),
+			vec![
+				Expr::value("lock_timeout").into(),
+				value,
+				Expr::value(true).into(),
+			],
+		)
+	};
+	let before = Query::select()
+		.expr_as(
+			SimpleExpr::FunctionCall(
+				"current_setting".into_iden(),
+				vec![Expr::value("lock_timeout").into()],
+			),
+			Alias::new("previous"),
+		)
+		.offset(0)
+		.to_owned();
+	let locked = Query::select()
+		.column(Alias::new("previous"))
+		.expr_as(
+			Expr::case()
+				.when(setting(Expr::value("1ms").into()).is_not_null(), held)
+				.else_result(Expr::value(false)),
+			Alias::new("locked_ok"),
+		)
+		.from_subquery(before, Alias::new("before"))
+		.offset(0)
+		.to_owned();
+	Query::select()
+		.column(Alias::new("locked_ok"))
+		.expr_as(
+			setting(Expr::col(Alias::new("previous")).into()),
+			Alias::new("restored"),
+		)
+		.from_subquery(locked, Alias::new("held"))
+		.to_owned()
 }
 
 async fn refuse_waits(tx: &mut dyn TransactionExecutor) -> Result<String> {
@@ -565,12 +606,15 @@ async fn found(
 	blocking: bool,
 ) -> Result<bool> {
 	let (function, args) = lock.sql_call();
-	let sql = Query::select()
-		.expr_as(
-			SimpleExpr::CustomWithExpr(function.into(), args),
-			Alias::new("locked_ok"),
-		)
-		.to_string(PostgresQueryBuilder);
+	let held = SimpleExpr::CustomWithExpr(function.into(), args);
+	let sql = if blocking {
+		Query::select()
+			.expr_as(held, Alias::new("locked_ok"))
+			.to_owned()
+	} else {
+		without_waiting(held)
+	}
+	.to_string(PostgresQueryBuilder);
 	let (request, reply) = make_request(lock.entries(), blocking, None, true, false);
 	super::require_tracker(tx).await?;
 	let result = super::REQUEST
@@ -1560,8 +1604,10 @@ pub(crate) async fn execute_fresh_row_returning_optional(
 }
 
 /// Build and execute a tracked `INSERT` for a fresh uncommitted row (either a
-/// root table with a fresh UUID v7 key and no secondary unique index, or a
-/// child row whose immutable parent was inserted in this same transaction).
+/// root table with a fresh UUID key, or a child row whose immutable parent was
+/// inserted in this same transaction). A secondary unique index of a root table
+/// is allowed only when no other transaction can insert the same value: it is
+/// new as well, or a lock already held protects it.
 pub async fn execute_fresh_row(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
@@ -1600,6 +1646,31 @@ pub(crate) async fn execute_checked_insert_for(
 	key: LockKey,
 	build: impl FnOnce(&mut InsertStatement),
 ) -> Result<u64> {
+	execute_checked_insert_as(tx, resource, key, FreshInsert::Checked, build).await
+}
+
+/// [`execute_checked_insert_for`] for a row that only another child of `parent`
+/// could conflict with. It is never late when this transaction created the
+/// parent: nobody else can name an uncommitted parent, so no conflicting child
+/// is in progress and the insert has nothing to wait for.
+pub(crate) async fn execute_checked_child_insert_for(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	key: LockKey,
+	parent: (LockResource, LockKey),
+	build: impl FnOnce(&mut InsertStatement),
+) -> Result<u64> {
+	let fresh = FreshInsert::ChildOf(parent.0, parent.1);
+	execute_checked_insert_as(tx, resource, key, fresh, build).await
+}
+
+async fn execute_checked_insert_as(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	key: LockKey,
+	fresh: FreshInsert,
+	build: impl FnOnce(&mut InsertStatement),
+) -> Result<u64> {
 	let mut insert = Query::insert();
 	insert.into_table(Alias::new(table_name(resource)?));
 	build(&mut insert);
@@ -1610,7 +1681,7 @@ pub(crate) async fn execute_checked_insert_for(
 		None,
 		false,
 		true,
-		Some(FreshInsert::Checked),
+		Some(fresh),
 	);
 	super::require_tracker(tx).await?;
 	let (result, receipt) = run_scoped(request, reply, tx.execute(&sql, vec![])).await?;

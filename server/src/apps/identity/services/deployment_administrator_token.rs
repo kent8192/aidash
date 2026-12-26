@@ -177,7 +177,9 @@ impl reinhardt::commands::CapabilityCommand for Command {
 			let config = crate::config::Config::from_settings(&settings)?;
 			let database =
 				crate::database::runtime::connect_command(&config.database_url, 4).await?;
-			let pool = Pool::from(database.into_postgres().ok_or(Error::Forbidden)?);
+			let pool = Pool::from(database.into_postgres().ok_or_else(|| {
+				Error::Internal("the command's database connection is not PostgreSQL".into())
+			})?);
 			let issued = issue(&pool, identity, lifetime).await;
 			pool.close().await;
 			println!("{}", serde_json::to_string(&issued?)?);

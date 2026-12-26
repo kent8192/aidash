@@ -10,27 +10,27 @@ human request, which these helpers never see.
 import uuid
 
 PENDING = "/api/capabilities/approvals?state=pending&role=approver"
-# What the model is told when a call is refused before it runs: `Refusal::message` in
-# crates/aidash-application/src/ports/capabilities/approvals.rs, and the unscoped and Home
-# Node cases in crates/aidash-harness/src/agent.rs. test_fixed_task_evaluation.py checks them.
-REFUSALS = (
-    "tool call was refused by the Tenant's policy",
-    "tool call was refused by an Approval Rule",
-    "tool call was refused: the person asked not to be asked",
-    "tool call was blocked by Auto: data_exfiltration",
-    "tool call was blocked by Auto: destructive",
-    "tool call was blocked by Auto: beyond_request",
-    "tool call was blocked by Auto: injected",
-    "tool call was blocked by Auto: boundary",
-    "tool call was blocked by Auto: unavailable",
-    "tool call approval was refused: no person is eligible to approve it",
-    "tool call approval was denied",
-    "tool call approval expired",
-    "tool call approval was revoked",
-    "tool call approval was closed",
-    "tool call approval is unavailable without scoped authority",
-    "tool call approval was denied or expired",
-)
+# The `error.code` of the refusals that stop a call before its tool runs (ADR 0258).
+# test_fixed_task_evaluation.py checks them against the Rust definitions.
+UNOFFERED = ("tool_unavailable", "capability_not_loaded", "capability_not_loaded_yet")
+UNAPPROVED = ("approval_refused", "blocked_by_auto", "approval_unavailable", "approval_denied", "person_not_asked")
+ERRORED = ("rejected", "failed", "uncertain")
+
+
+def outcome(result):
+    """`(data, error message, refusal code)` of a stored Tool result.
+
+    The refusal code is set only for `rejected`, the one status that proves nothing ran.
+    """
+    if not isinstance(result, dict):
+        return None, None, None
+    status, error = result.get("status"), result.get("error")
+    if status in ("done", "waiting"):
+        return result.get("data"), None, None
+    if status not in ERRORED or not isinstance(error, dict):
+        return None, None, None
+    code = error.get("code")
+    return None, error.get("message") or code, code if status == "rejected" else None
 
 
 def pending(get, run_id=None):

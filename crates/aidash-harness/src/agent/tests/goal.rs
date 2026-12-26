@@ -56,13 +56,10 @@ async fn goal_must_be_judged_before_a_task_completes() {
 		.iter()
 		.find(|marker| marker["kind"] == "goal_feedback")
 		.expect("the next Agent request must carry the judge's feedback");
-	let instruction = feedback["instruction"].as_str().unwrap();
-	assert!(instruction.contains("The Goal judge: Read the report"));
-	assert!(instruction.contains("Continue the remaining work with your tools now."));
-	assert!(instruction.contains(concat!(
-		"Do not answer with a progress or status report until the Goal is met ",
-		"or a blocker outside your control stops you; then name that blocker."
-	)));
+	let notice = feedback["notice"].as_str().unwrap();
+	assert!(notice.contains("Aidash notice [goal_not_yet_met]"));
+	assert!(notice.contains("The Goal judge") && notice.contains("Read the report"));
+	assert!(notice.contains("A progress report alone does not release it."));
 	assert_eq!(fixture.backend.0.published.lock().unwrap().len(), 1);
 }
 
@@ -350,10 +347,16 @@ async fn declared_could_not_publishes_failed_completion_without_judging() {
 		Some("The requested file is missing.")
 	);
 	let published = fixture.backend.0.published.lock().unwrap();
-	assert_eq!(published.len(), 1);
-	assert!(
-		published[0].contains("could not")
-			&& published[0].contains("The requested file is missing.")
+	// The message holds the Agent's words. Aidash's account of the failure travels on the
+	// completion, and the Home writes its report from that.
+	assert_eq!(*published, ["Completed task"]);
+	let mut completion = *fixture.run.context.final_completion.clone().unwrap();
+	completion.begin_report();
+	assert_eq!(
+		completion.report,
+		[aidash_domain::agent_result::CompletionNotice::CouldNot {
+			reason: "The requested file is missing.".into()
+		}]
 	);
 }
 
@@ -470,9 +473,9 @@ async fn unresolved_publish_fails_a_task_without_a_goal_instead_of_erroring() {
 			.as_deref()
 			.is_some_and(|reason| reason.contains("reports/top.csv"))
 	);
+	// What Aidash says is not written into the Agent's words.
 	assert!(
-		completion.text.contains("Aidash ended the Task as failed")
-			&& completion.text.contains("reports/top.csv"),
+		!completion.text.contains("Aidash ended the Task as failed"),
 		"{}",
 		completion.text
 	);
@@ -503,12 +506,22 @@ async fn unresolved_publish_fails_a_could_not_task_and_keeps_the_declaration() {
 		Some("The requested file is missing.")
 	);
 	let completion = fixture.run.context.final_completion.as_ref().unwrap();
-	assert!(completion.harness_failure.is_some());
+	let failure = completion.harness_failure.clone().unwrap();
+	let mut reported = completion.as_ref().clone();
+	reported.begin_report();
+	assert_eq!(
+		reported.report,
+		vec![
+			aidash_domain::agent_result::CompletionNotice::EndedFailed { reason: failure },
+			aidash_domain::agent_result::CompletionNotice::CouldNot {
+				reason: "The requested file is missing.".into()
+			},
+		]
+	);
+	// What Aidash says is not written into the Agent's words.
+	assert_eq!(reported.text, completion.text);
 	assert!(
-		completion.text.contains("Aidash ended the Task as failed")
-			&& completion
-				.text
-				.contains("The Agent could not complete the Task. The requested file is missing."),
+		!completion.text.contains("Aidash ended"),
 		"{}",
 		completion.text
 	);
@@ -606,6 +619,124 @@ fn publication_receipts_record_only_trusted_pre_job_failures() {
 	let failure = second.failure.as_ref().unwrap();
 	assert_eq!(failure.code, "legacy");
 	assert_eq!(failure.message, "字".repeat(300));
+}
+
+/// The receipt `drive_publish` answers a finished job with: the job's stored result, with its
+/// refusal named beside it.
+fn job_receipt(result: Value, refusal: aidash_domain::drive::refusal::DriveRefusal) -> Value {
+	use aidash_domain::drive::refusal::DataRefusal;
+	let mut result = result;
+	result["refusal"] = json!(aidash_domain::tool::ReceiptRefusal::Data(
+		DataRefusal::Drive(refusal)
+	));
+	result
+}
+
+fn failed_job() -> Value {
+	use aidash_domain::drive::refusal::{DriveRefusal, PublicationFailure};
+	job_receipt(
+		json!(aidash_domain::tool::receipts::PublishJobReceipt::Failed {
+			job_id: Uuid::nil(),
+			error: "stale".into(),
+			error_code: "conflict".into(),
+		}),
+		DriveRefusal::PublicationFailed {
+			job: Uuid::nil(),
+			failure: PublicationFailure::Conflict,
+			detail: "stale".into(),
+		},
+	)
+}
+
+fn conflicting_job() -> Value {
+	job_receipt(
+		json!({"status":"conflict","paths":["a.txt"]}),
+		aidash_domain::drive::refusal::DriveRefusal::PublicationConflict {
+			detail: r#"{"paths":["a.txt"]}"#.into(),
+		},
+	)
+}
+
+fn unread_job() -> Value {
+	use aidash_domain::drive::refusal::{DataRefusal, DriveRefusal};
+	let mut receipt = DataRefusal::Drive(DriveRefusal::PublicationUnread {
+		job: Uuid::nil(),
+		detail: "database".into(),
+	})
+	.receipt();
+	receipt["job_id"] = json!(Uuid::nil());
+	receipt
+}
+
+fn refused_before_the_job() -> Value {
+	use aidash_domain::drive::refusal::{DataRefusal, DriveRefusal};
+	DataRefusal::Drive(DriveRefusal::Conflict {
+		detail: "stale".into(),
+	})
+	.receipt()
+}
+
+/// What a `drive_publish` call answered with `receipt` leaves as completion evidence, and
+/// with `stop` the same after the Run stopped between storing the result and saving the event.
+async fn publication_evidence(receipt: Value, stop: bool) -> Vec<(String, String, String)> {
+	let mut fixture = fixture();
+	let publish = Scripted::new(
+		ToolSpec {
+			name: "drive_publish".into(),
+			description: "Publish".into(),
+			parameters: json!({"type":"object"}),
+		},
+		"drive_publish",
+	);
+	*publish.outputs.lock().unwrap() = [receipt].into();
+	Arc::get_mut(&mut fixture.backend.0)
+		.expect("sole owner")
+		.custom
+		.insert("drive_publish".into(), publish.clone());
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"publish",
+			"drive_publish",
+			json!({"destination":"/reports/"}),
+		)],
+	);
+	if stop {
+		let before = fixture.run.clone();
+		*fixture.backend.0.failing_save.lock().unwrap() = Some("execution.tool_recorded");
+		advance_sources(&mut fixture).await.unwrap_err();
+		fixture.run = before;
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(publish.invocations(), 1);
+	last_write(&fixture)
+		.1
+		.context
+		.publish_failures
+		.into_iter()
+		.map(|attempt| {
+			let failure = attempt.failure.expect("a recorded failure");
+			(attempt.destination, failure.code, failure.message)
+		})
+		.collect()
+}
+
+#[rstest]
+#[case::failed_job(failed_job(), None)]
+#[case::conflicting_job(conflicting_job(), None)]
+#[case::unread_job(unread_job(), None)]
+#[case::refused_before_the_job(refused_before_the_job(), Some(("drive_conflict", "stale")))]
+#[tokio::test]
+async fn a_replayed_publication_records_what_the_live_call_records(
+	#[case] receipt: Value,
+	#[case] expected: Option<(&str, &str)>,
+) {
+	let expected: Vec<_> = expected
+		.into_iter()
+		.map(|(code, message)| ("reports".to_owned(), code.to_owned(), message.to_owned()))
+		.collect();
+	assert_eq!(publication_evidence(receipt.clone(), false).await, expected);
+	assert_eq!(publication_evidence(receipt, true).await, expected);
 }
 
 #[rstest]

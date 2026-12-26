@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 use super::*;
+use aidash_domain::ForbiddenReason;
 use async_trait::async_trait;
 use std::sync::{
 	Mutex,
@@ -205,7 +206,7 @@ impl DecisionAuthority for Fixture {
 			});
 		}
 		if self.denied.load(Ordering::SeqCst) || self.deny_after_initial && check > 0 {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		if let Some(approval) = &self.invalid_final_approval
 			&& self.calls.load(Ordering::SeqCst) > 0
@@ -305,7 +306,7 @@ impl DecisionJournal for Fixture {
 			}));
 		}
 		if saved.permits.len() >= self.budget {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		assert!(
 			!saved

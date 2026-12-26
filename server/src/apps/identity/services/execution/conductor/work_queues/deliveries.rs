@@ -2,6 +2,8 @@
 //! never capabilities. Reads use the live authority, including on retry.
 use super::*;
 use crate::apps::workspaces::repositories::topology_history::filter_current_queues;
+use aidash_domain::agent_result::{BlockCause, DeliveryUpdate, QueueNotice, UpdateStatus};
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::topology::work_queue::delivery::{
 	Counts, Decision, DecisionState, Delivery, Destination, Evidence, EvidenceStatus,
 };
@@ -184,7 +186,7 @@ fn reference(input: &Value) -> Result<Uuid> {
 	input["delivery_ref"]
 		.as_str()
 		.and_then(|s| Uuid::parse_str(s).ok())
-		.ok_or_else(|| Error::Invalid("Provide the delivery_ref from the notice.".into()))
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::DeliveryRefMissing.refused()))
 }
 
 fn recipient(runtime: &teams::Runtime, run: &Run, who: &str, d: &Delivery) -> bool {
@@ -220,9 +222,13 @@ pub(super) fn locate(runtime: &teams::Runtime, id: Uuid) -> Option<(&str, &str, 
 }
 
 pub(crate) fn authorize(state: &Saved, run: &Run, who: &str, input: &Value) -> Result<()> {
-	let (_, _, d) = locate(&state.runtime, reference(input)?).ok_or(Error::Forbidden)?;
+	let (_, _, d) = locate(&state.runtime, reference(input)?).ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	if !recipient(&state.runtime, run, who, d) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	Ok(())
 }
@@ -236,7 +242,9 @@ pub(super) async fn collect_proof_threads(
 	let mut tasks = BTreeSet::new();
 	let mut threads = BTreeSet::<Uuid>::new();
 	for &item in items {
-		let exec = q.executions.get(item).ok_or(Error::Forbidden)?;
+		let exec = q.executions.get(item).ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 		tasks.extend(
 			q.state
 				.items
@@ -411,12 +419,9 @@ async fn evidence(
 	let result = check_evidence(access, q, item, d).await;
 	access.context = previous;
 	match result {
-		Err(
-			Error::Forbidden
-			| Error::ForbiddenBecause(_)
-			| Error::NotFound(_)
-			| Error::NodeUnreachable { .. },
-		) => Ok(Evidence::unavailable()),
+		Err(Error::ForbiddenBecause(_) | Error::NotFound(_) | Error::NodeUnreachable { .. }) => {
+			Ok(Evidence::unavailable())
+		}
 		other => other,
 	}
 }
@@ -449,7 +454,7 @@ async fn check_evidence(
 		};
 		let resource = match access.thread(*id).await {
 			Ok(resource) => resource,
-			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+			Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 				return Ok(Evidence::unavailable());
 			}
 			Err(e) => return Err(e),
@@ -479,12 +484,16 @@ pub(crate) async fn read(
 		return legacy(access, &state.runtime, run, who, id).await;
 	};
 	if !recipient(&state.runtime, run, who, d) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	if let Destination::Member { task, message } = &d.destination
 		&& !super::outbox::ledger_has_member_delivery(&mut **access.tx, *task, *message).await?
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	let q = &state.runtime.queues[queue];
 	Ok(response(
@@ -538,7 +547,9 @@ async fn legacy(
 				.fetch_optional(&mut **access.tx)
 				.await?;
 				if found.is_none() {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotVisible,
+					));
 				}
 				let d = Delivery::new(who.to_owned(), legacy_requests(exec, who));
 				return Ok(response(
@@ -551,7 +562,9 @@ async fn legacy(
 			}
 		}
 	}
-	Err(Error::Forbidden)
+	Err(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))
 }
 
 pub(super) fn legacy_requests(exec: &ItemExecution, who: &str) -> Option<BTreeSet<String>> {
@@ -601,12 +614,12 @@ pub(super) fn legacy_requests(exec: &ItemExecution, who: &str) -> Option<BTreeSe
 fn decision(input: &Value) -> Result<(u64, Decision)> {
 	let expected = input["expected_version"]
 		.as_u64()
-		.ok_or_else(|| Error::Invalid("Provide the current decision version.".into()))?;
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::DecisionVersionMissing.refused()))?;
 	let next = serde_json::from_value(
 		json!({"decision":input["decision"],"reason":input["reason"],
         "explanation":input["explanation"]}),
 	)
-	.map_err(|_| Error::Invalid("Invalid delivery decision or reason.".into()))?;
+	.map_err(|_| Error::ToolRefused(CallRefusal::DeliveryDecisionInvalid.refused()))?;
 	Ok((expected, next))
 }
 
@@ -642,7 +655,9 @@ pub(crate) async fn decide(
 		&& let Destination::Member { task, message } = &d.destination
 		&& !super::outbox::ledger_has_member_delivery(&mut **access.tx, *task, *message).await?
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	apply_decision(access, None, f, state, input).await
 }
@@ -655,7 +670,9 @@ pub(crate) async fn apply_decision(
 	input: &Value,
 ) -> Result<Value> {
 	let id = reference(input)?;
-	let (queue, item, d) = locate(&state.runtime, id).ok_or(Error::Forbidden)?;
+	let (queue, item, d) = locate(&state.runtime, id).ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	let (expected, next) = decision(input)?;
 	let prior = d.state();
 	let mut updated = d.clone();
@@ -693,13 +710,21 @@ pub(crate) async fn apply_decision(
 		recipients.extend(state.runtime.conductor);
 	}
 	for target in recipients {
-		let notice = json!({"queue":queue,"wave":q.state.items[item].wave,"item_id":item,"recipient":who,"plan_change_required":blocked,
-            "state":updated.state(),"version":updated.version(),"reason":updated.decisions.last().and_then(|v|v.reason)});
+		let notice = QueueNotice::Decision {
+			queue: queue.to_string(),
+			wave: q.state.items[item].wave.clone(),
+			item: item.to_string(),
+			recipient: who.clone(),
+			state: updated.state(),
+			version: updated.version(),
+			plan_change_required: blocked,
+		}
+		.with_reason(updated.decisions.last().and_then(|v| v.reason));
 		notify_run_caused(
 			&f.store,
 			access.tx.native_mut(),
 			target,
-			&format!("Work Queue decision\n{notice}"),
+			&notice,
 			format!(
 				"{}decision:{id}:{}",
 				aidash_domain::run_input::TEAM_NOTICE_PREFIX,
@@ -719,7 +744,7 @@ pub(crate) async fn apply_decision(
 				prog.deliveries.insert(id, updated);
 			})
 		})
-		.ok_or(Error::Forbidden)?;
+		.ok_or_else(|| Error::Internal("a located delivery is missing from its Queue".into()))?;
 	// A decision is a new version of the delivery, so a proof of the earlier one
 	// no longer clears the queue.
 	pilot::refresh_delivery_in(
@@ -737,7 +762,7 @@ fn wave_key(input: &Value) -> Result<(&str, &str)> {
 	input["queue"]
 		.as_str()
 		.zip(input["wave"].as_str())
-		.ok_or_else(|| Error::Invalid("Name the queue and its host-assigned wave ID.".into()))
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::WaveNotNamed.refused()))
 }
 
 pub(crate) async fn wave(
@@ -748,13 +773,23 @@ pub(crate) async fn wave(
 	input: &Value,
 ) -> Result<Value> {
 	let (queue, wave) = wave_key(input)?;
-	let q = state.runtime.queues.get(queue).ok_or(Error::Forbidden)?;
+	let q = state
+		.runtime
+		.queues
+		.get(queue)
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 	if let Some(who) = caller {
 		if q.wave_waiters.get(wave).and_then(|w| w.as_deref()) != Some(who) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 	} else if state.runtime.conductor != Some(run.id) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	}
 	let selected: BTreeSet<String> = serde_json::from_value(
 		input
@@ -770,7 +805,9 @@ pub(crate) async fn wave(
 	let mut summary = q.summary();
 	summary.items.retain(|e| e.wave == wave);
 	if summary.items.is_empty() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	let ids: Vec<_> = summary
 		.items
@@ -782,7 +819,9 @@ pub(crate) async fn wave(
 			.iter()
 			.any(|id| q.executions.get(*id).and_then(|e| e.submitter_task) != Some(run.task_id))
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	}
 	let context = proof_context(access, q, &ids, Some(&state.runtime)).await?;
 	let previous = std::mem::replace(&mut access.context, context);
@@ -791,7 +830,10 @@ pub(crate) async fn wave(
 	filtered?;
 	let mut total_outstanding = Vec::new();
 	for entry in summary.items {
-		let exec = q.executions.get(&entry.item_id).ok_or(Error::Forbidden)?;
+		let exec = q
+			.executions
+			.get(&entry.item_id)
+			.ok_or_else(|| Error::Internal("a summarized work item has no execution".into()))?;
 		let mut deliveries = Vec::new();
 		let mut item_outstanding = Vec::new();
 		if exec.phase == ItemPhase::Completed {
@@ -862,7 +904,9 @@ pub(crate) async fn conductor_wave(access: &mut Access, run: &Run, input: &Value
 			return wave(access, &state, run, None, input).await;
 		}
 	}
-	Err(Error::Forbidden)
+	Err(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))
 }
 
 pub(super) fn current_run(runtime: &teams::Runtime, d: &Delivery) -> Option<Uuid> {
@@ -899,7 +943,7 @@ pub(super) async fn recheck(
 	state: &mut Saved,
 ) -> Result<()> {
 	prelock_recheck_threads(&mut **access.tx, &state.runtime, &[]).await?;
-	let mut notices = BTreeMap::<Uuid, Vec<Value>>::new();
+	let mut notices = BTreeMap::<Uuid, Vec<DeliveryUpdate>>::new();
 	let mut changes = Vec::new();
 	for (name, q) in &state.runtime.queues {
 		for (item, exec) in &q.executions {
@@ -926,7 +970,7 @@ pub(super) async fn recheck(
 				let mut cause = None;
 				if run.phase().is_terminal() {
 					if required && !d.reported_block {
-						cause = Some("recipient_ended");
+						cause = Some(BlockCause::RecipientEnded);
 					}
 					changed.waiting_for_evidence = false;
 				} else if d.waiting_for_evidence && recipient(&state.runtime, &run, &d.recipient, d)
@@ -936,8 +980,7 @@ pub(super) async fn recheck(
 						.await
 					{
 						Ok(Some(a)) => a,
-						Ok(None)
-						| Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => continue,
+						Ok(None) | Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => continue,
 						Err(e) => return Err(e),
 					};
 					let check = evidence(&mut reader, q, item, d)
@@ -952,12 +995,17 @@ pub(super) async fn recheck(
 					if d.state() == DecisionState::Accepted {
 						changed.verified_at_acceptance = check.status == EvidenceStatus::Verified;
 						if !changed.verified_at_acceptance {
-							cause = Some("required_reply_absent");
+							cause = Some(BlockCause::RequiredReplyAbsent);
 						}
 					}
-					notices.entry(run_id).or_default().push(
-						json!({"delivery_ref":id,"status":"verification_available","version":d.version()}),
-					);
+					notices
+						.entry(run_id)
+						.or_default()
+						.push(DeliveryUpdate::Verification {
+							delivery_ref: id.to_owned(),
+							status: UpdateStatus::VerificationAvailable,
+							version: d.version(),
+						});
 				} else {
 					continue;
 				}
@@ -967,8 +1015,17 @@ pub(super) async fn recheck(
 					targets.extend(state.runtime.conductor);
 					targets.extend(submitter(&state.runtime, name, item));
 					for target in targets {
-						notices.entry(target).or_default().push(json!({"queue":name,"wave":q.state.items[item].wave,
-                            "item_id":item,"recipient":d.recipient,"plan_change_required":true,"reason":reason}));
+						notices
+							.entry(target)
+							.or_default()
+							.push(DeliveryUpdate::Blocked {
+								queue: name.to_string(),
+								wave: q.state.items[item].wave.clone(),
+								item_id: item.to_string(),
+								recipient: d.recipient.clone(),
+								plan_change_required: true,
+								reason,
+							});
 					}
 				}
 				changes.push((name.clone(), item.clone(), *id, changed));
@@ -985,10 +1042,12 @@ pub(super) async fn recheck(
 					prog.deliveries.insert(id, d);
 				})
 			})
-			.ok_or(Error::Forbidden)?;
+			.ok_or_else(|| {
+				Error::Internal("a located delivery is missing from its Queue".into())
+			})?;
 	}
 	for (target, updates) in notices {
-		let content = json!({"delivery_updates":updates});
+		let content = json!({"delivery_updates":&updates});
 		let key = format!(
 			"{}delivery-check:{}",
 			aidash_domain::run_input::TEAM_NOTICE_PREFIX,
@@ -998,7 +1057,7 @@ pub(super) async fn recheck(
 			&f.store,
 			access.tx.native_mut(),
 			target,
-			&content.to_string(),
+			&[QueueNotice::DeliveryUpdates { updates }.into()],
 			key,
 			state.cause(),
 		)
@@ -1036,7 +1095,9 @@ pub(crate) async fn remote_state(
 	)
 	.scalar_one(&mut **access.tx)
 	.await?;
-	let card = card.ok_or(Error::Forbidden)?;
+	let card = card.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	if read_only {
 		teams::require_delivery_history(access, card).await?;
 	} else {
@@ -1044,11 +1105,17 @@ pub(crate) async fn remote_state(
 	}
 	let state = super::super::saved(access, card)
 		.await?
-		.ok_or(Error::Forbidden)?;
-	let (_, _, d) = locate(&state.runtime, id).ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
+	let (_, _, d) = locate(&state.runtime, id).ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	if !matches!(d.destination,Destination::Node{task:Some(bound),delivered:true,..} if bound==task)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	Ok((card, state))
 }
@@ -1074,7 +1141,9 @@ pub(crate) async fn remote_read(
 	state: &Saved,
 	id: Uuid,
 ) -> Result<Value> {
-	let (queue, item, d) = locate(&state.runtime, id).ok_or(Error::Forbidden)?;
+	let (queue, item, d) = locate(&state.runtime, id).ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	let q = &state.runtime.queues[queue];
 	let result = remote_evidence(home, mapped, q, item, d).await?;
 	Ok(response(id, q, item, d, result))

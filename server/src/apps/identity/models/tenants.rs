@@ -51,14 +51,16 @@ use reinhardt::query::{
 };
 
 impl Tenant {
-	/// Serialize lifetime changes with issuance, including when no override exists.
+	/// Serialize lifetime changes with issuance, including when no override
+	/// exists. A change takes this before the rows of whoever asks (ADR 0256);
+	/// an issuance that is late is refused instead of waiting.
 	pub(crate) async fn credential_maximum(
 		tx: &mut dyn TransactionExecutor,
 		tenant: &str,
 		deployment: i64,
 		exclusive: bool,
 	) -> Result<i64> {
-		let row = crate::database::lock_order::query_optional(
+		let row = crate::database::lock_order::late::query_optional(
 			tx,
 			crate::database::lock_order::LockResource::Tenants,
 			vec![crate::database::lock_order::LockKey::Text(
@@ -69,16 +71,16 @@ impl Tenant {
 			} else {
 				crate::database::lock_order::LockMode::Share
 			},
-			None,
 			Query::select()
 				.column(Alias::new("credential_max_seconds"))
 				.from(Alias::new(Self::table_name()))
 				.and_where(Expr::col("name").eq(tenant.to_owned()))
 				.to_owned(),
-			None,
 		)
 		.await?
-		.ok_or(crate::Error::Forbidden)?;
+		.ok_or(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 		// A NULL maximum reads as `None` through `QueryRow`: the Deployment's applies.
 		let configured: Option<i64> =
 			reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner())

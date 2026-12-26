@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::identity::commands::Binding;
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
@@ -162,11 +163,15 @@ async fn a_replay_key_cannot_be_rebound_to_changed_input(mut scope: Scope) {
 	);
 }
 #[rstest]
-#[case::missing("missing")]
-#[case::admission("admission")]
-#[case::run("run")]
+#[case::missing("missing", ForbiddenReason::NotVisible)]
+#[case::admission("admission", ForbiddenReason::WrongScope)]
+#[case::run("run", ForbiddenReason::WrongScope)]
 #[tokio::test]
-async fn binding_mismatches_fail_before_task_reads(mut scope: Scope, #[case] change: &str) {
+async fn binding_mismatches_fail_before_task_reads(
+	mut scope: Scope,
+	#[case] change: &str,
+	#[case] reason: ForbiddenReason,
+) {
 	let mut data = json!({"key":"id"});
 	match change {
 		"missing" => scope.binding = None,
@@ -176,7 +181,7 @@ async fn binding_mismatches_fail_before_task_reads(mut scope: Scope, #[case] cha
 	}
 	assert!(matches!(
 		prepare(&mut scope, input(&data)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(found)) if found == reason
 	));
 	assert_eq!(scope.calls, vec!["binding"]);
 }
@@ -196,7 +201,10 @@ async fn fresh_mutations_cannot_replace_an_owner_or_change_terminal_tasks(
 	}
 	let result = prepare(&mut scope, input(&data)).await;
 	if change == "owner" {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+		));
 	} else {
 		assert!(
 			matches!(result,Err(Error::Conflict(message)) if message=="remote task is terminal")

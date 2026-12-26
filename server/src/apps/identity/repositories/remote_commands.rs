@@ -107,7 +107,9 @@ impl RemoteCommandScope for Scope<'_> {
 				&self.access.resource(
 					"tool",
 					self.bindings
-						.ok_or(aidash_application::Error::Forbidden)?
+						.ok_or(aidash_application::Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotGranted,
+						))?
 						.operation(tool)?
 						.identity
 						.resource_id(),

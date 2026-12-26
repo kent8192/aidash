@@ -103,6 +103,8 @@ impl TaskLayerControl for Controller {
 			claim: request.request.scratch_space_id,
 			reset: false,
 			image_changed: false,
+			claim_uid: None,
+			clears: 0,
 		})
 	}
 	async fn stop(&self, task: Uuid, request: TaskRequest<PodLifecycle>) -> Reply<PodEnded> {

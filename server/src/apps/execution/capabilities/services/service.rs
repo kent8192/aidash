@@ -96,9 +96,11 @@ pub(crate) async fn invoke(
 		None => {}
 	}
 	match application::invoke(&mut scope, &run.metadata(), name, input, key).await {
-		Ok(application::Invocation::DrawPage) => Ok(Invocation::Outside(Outside::Page(
-			scope.draw.ok_or(crate::Error::Forbidden)?,
-		))),
+		Ok(application::Invocation::DrawPage) => {
+			Ok(Invocation::Outside(Outside::Page(scope.draw.ok_or(
+				crate::Error::Internal("a page draw has no drawing port".into()),
+			)?)))
+		}
 		Ok(application::Invocation::Read(query)) => {
 			Ok(Invocation::Outside(Outside::Stored { tenant, query }))
 		}

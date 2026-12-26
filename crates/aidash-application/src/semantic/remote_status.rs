@@ -4,6 +4,7 @@ use crate::{
 	generation::visibility,
 	ports::semantic::remote_status::{StatusRepository, StatusScope},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::semantic::{
 	Failure,
 	remote::{
@@ -48,7 +49,7 @@ pub async fn provenance(
 }
 pub async fn run_receipt(scope: &mut dyn StatusScope, id: Uuid) -> Result<Option<Provenance>> {
 	if !scope.run_visible(id).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 	}
 	let receipt = scope.receipt(id).await?;
 	provenance(scope, receipt).await

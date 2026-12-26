@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::subnodes::{CreateScope, EndScope},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	ControlSource, RunControlAction, RunMetadata,
 	policy::Evaluation,
@@ -23,7 +24,7 @@ pub struct Create {
 }
 
 fn refused(error: subnodes::Refusal) -> Error {
-	Error::Refused(error.to_string())
+	Error::ToolRefused(aidash_domain::coordination::Refusal::Subnode(error).refused())
 }
 
 /// Create under the creator's policy. A receiving Conductor also needs its mapped person's permission.
@@ -45,7 +46,7 @@ pub async fn create(
 			[person, executor] if !run.is_local(node.deployment.as_str()) && executor == &agent => {
 				person
 			}
-			_ => return Err(Error::Forbidden),
+			_ => return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope)),
 		};
 		if scope
 			.snapshot()
@@ -54,12 +55,12 @@ pub async fn create(
 			.get(requester)
 			.is_none_or(|s| s.kind != aidash_domain::policy::SubjectKind::User)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 		}
 		subjects.to_vec()
 	} else {
 		if scope.subjects().last() != Some(&agent) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		vec![agent]
 	};
@@ -86,7 +87,7 @@ pub async fn create(
 			aidash_domain::tool::RefusalCheck::Policy,
 			Some(aidash_domain::identity::tenant_administration::SUBNODE_CREATE),
 		));
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
 	// Subnodes nest, and neither their number nor their members are capped
 	// (#1012, ADR 0143). A Run a Remote Grant started needs no setting of its
@@ -141,9 +142,9 @@ pub fn within_federation_lists(
 		// Only a Registry tool, or a descriptor of another provider, has no builtin name.
 		let reach = builtin_reach(key).unwrap_or(ToolReach::ExternalServices);
 		if !matches!(lists.lists().decide(reach, key), ToolVerdict::Usable) {
-			return Err(Error::Refused(format!(
-				"member needs a tool the creating Run may not use under the Federation tool lists: {key}"
-			)));
+			return Err(refused(
+				subnodes::Refusal::MemberToolOutsideFederationLists(key.clone()),
+			));
 		}
 	}
 	Ok(())
@@ -161,7 +162,7 @@ async fn active(
 		.await?
 		.ok_or_else(|| Error::NotFound("Subnode not found".into()))?;
 	if subnode.state != subnodes::State::Active {
-		return Err(Error::Refused("Subnode has ended".into()));
+		return Err(refused(subnodes::Refusal::Ended));
 	}
 	Ok(subnode)
 }
@@ -170,7 +171,7 @@ fn creator(subnode: &Subnode, run: &RunMetadata) -> Result<()> {
 	if subnode.creator_run_id == run.id {
 		Ok(())
 	} else {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	}
 }
 
@@ -185,7 +186,7 @@ fn participant(subnode: &Subnode, run: &RunMetadata) -> Result<()> {
 	if subnode.creator_run_id == run.id || member(subnode, run) {
 		Ok(())
 	} else {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	}
 }
 
@@ -273,7 +274,7 @@ pub async fn dissolve(
 			.await?;
 		let flow = roots.get(&run.task_id);
 		if !same_agent || flow.is_none() || flow != roots.get(&subnode.creator_task_id) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 	}
 	scope
@@ -290,7 +291,7 @@ pub async fn message(
 ) -> Result<()> {
 	let subnode = active(scope, id).await?;
 	if !member(&subnode, run) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	aidash_domain::nonempty(content, "content")?;
 	scope.message_creator(&subnode, run, key, content).await

@@ -125,15 +125,23 @@ impl AuthorizationCatalog {
 			.and_where(Expr::col("entry_id").eq(Expr::value(&entry.id)))
 			.and_where(Expr::col("entry_version").eq(Expr::value(&entry.version)));
 		let row = if lock {
+			let keys = [crate::database::lock_order::LockKey::Text(format!(
+				"{node}:{}@{}",
+				entry.id, entry.version
+			))];
+			// A guard asks after it locked its Run: it does not wait then.
+			let behavior = crate::database::lock_order::late_in(
+				tx,
+				crate::database::lock_order::LockResource::AuthorizationCatalog,
+				&keys,
+			)
+			.await?;
 			crate::database::lock_order::query_optional(
 				tx,
 				crate::database::lock_order::LockResource::AuthorizationCatalog,
-				vec![crate::database::lock_order::LockKey::Text(format!(
-					"{node}:{}@{}",
-					entry.id, entry.version
-				))],
+				keys.into(),
 				crate::database::lock_order::LockMode::Share,
-				None,
+				behavior,
 				query,
 				None,
 			)
@@ -179,7 +187,9 @@ impl AuthorizationRunRead {
 		)
 		.await?;
 		if found.is_none() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		Ok(tenant)
 	}
@@ -282,7 +292,9 @@ impl AuthorizationRunOutput {
 			.await
 			.map_err(FrameworkError::from)?;
 		if valid.is_empty() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		AuthorizationRunRead::record_sources(tx, run, thread, &[(kind.into(), id)]).await?;
 		let (sql, values) = Query::insert()

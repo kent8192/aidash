@@ -12,7 +12,6 @@ use crate::apps::knowledge::models::memory_documents::{
 use aidash_application::memory::reconciliation::{
 	DEFAULT_MAX_RECONCILIATION_PAIRS, OpenPair, ReconciliationBatchInput, ReconciliationOutcome,
 };
-use aidash_domain::forbidden::ForbiddenReason;
 use aidash_domain::memory::{
 	Learning,
 	reconciliation::{
@@ -1273,8 +1272,8 @@ pub(super) fn parse_scope_cols(
 	home_node: Option<&str>,
 	thread_generation: Option<i64>,
 ) -> Result<MemoryScope> {
-	const DENIED: Error = Error::ForbiddenBecause(ForbiddenReason::PolicyDenied);
-	let required = |s: Option<&str>| s.map(str::to_owned).ok_or(DENIED);
+	let invalid = || Error::Internal("stored memory document scope is invalid".into());
+	let required = |s: Option<&str>| s.map(str::to_owned).ok_or_else(invalid);
 	Ok(match scope_kind {
 		"node" => MemoryScope::Node(NodeName::parse(&required(node)?)?),
 		"personal" => MemoryScope::Personal(match owner_kind {
@@ -1284,13 +1283,13 @@ pub(super) fn parse_scope_cols(
 				participant: required(owner_id)?,
 			},
 			Some("duty") => PersonalOwner::Duty {
-				duty_id: required(owner_id)?.parse().map_err(|_| DENIED)?,
-				thread_generation: thread_generation.ok_or(DENIED)?,
+				duty_id: required(owner_id)?.parse().map_err(|_| invalid())?,
+				thread_generation: thread_generation.ok_or_else(invalid)?,
 			},
-			_ => return Err(DENIED),
+			_ => return Err(invalid()),
 		}),
 		"tenant" => MemoryScope::Tenant,
-		_ => return Err(DENIED),
+		_ => return Err(invalid()),
 	})
 }
 

@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	RunControl, RunMetadata, RunPhase, TaskStatus, context::Context, policy::Resource,
 	run_state::RawRun,
@@ -113,7 +114,9 @@ impl crate::ports::authorization::visibility::RowOutcome for Scope {
 impl ThreadListingScope for Scope {
 	async fn visible(&mut self, _: &str) -> Result<Vec<Uuid>> {
 		if self.listing_fails {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::ForbiddenBecause(
+				ForbiddenReason::PolicyDenied,
+			));
 		}
 		Ok(vec![id(1)])
 	}
@@ -213,7 +216,9 @@ impl ThreadStateScope for Scope {
 	}
 	async fn decide(&mut self, resource: &Resource, _: &str) -> Result<bool> {
 		if self.policy_fails {
-			Err(crate::Error::Forbidden)
+			Err(crate::Error::ForbiddenBecause(
+				ForbiddenReason::PolicyDenied,
+			))
 		} else {
 			Ok(resource.attributes["hidden"] != json!(true))
 		}
@@ -284,7 +289,9 @@ async fn policy_failure_does_not_return_partial_state() {
 	};
 	assert!(matches!(
 		state(&mut scope, None, None).await,
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::ForbiddenBecause(
+			ForbiddenReason::PolicyDenied
+		))
 	));
 }
 
@@ -319,7 +326,9 @@ async fn standalone_task_page_preserves_cursor_and_stops_on_authority_failure() 
 	};
 	assert!(matches!(
 		task_page(&mut denied, 400).await,
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::ForbiddenBecause(
+			ForbiddenReason::PolicyDenied
+		))
 	));
 	assert!(!denied.listing_called);
 }

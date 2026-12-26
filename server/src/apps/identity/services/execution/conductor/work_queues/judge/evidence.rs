@@ -29,7 +29,9 @@ struct AcceptedImage {
 fn resolve(source: &EvidenceSource, page: u32, images: &[AcceptedImage]) -> Result<MediaSourceRef> {
 	match source {
 		EvidenceSource::Bound(target) => Ok(target.clone()),
-		EvidenceSource::Input => Err(Error::Forbidden),
+		EvidenceSource::Input => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		)),
 		EvidenceSource::LegacyUnqualified(path) => {
 			let drive = MediaSourceRef::legacy_drive(path);
 			let mut candidates = images.iter().filter(|i| {
@@ -39,9 +41,13 @@ fn resolve(source: &EvidenceSource, page: u32, images: &[AcceptedImage]) -> Resu
 						|d| d == &i.source,
 					)
 			});
-			let first = candidates.next().ok_or(Error::Forbidden)?;
+			let first = candidates.next().ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 			if candidates.any(|other| other.selection.origin != first.selection.origin) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				));
 			}
 			Ok(first.source.clone())
 		}
@@ -219,14 +225,20 @@ async fn submitted_file(
 					.as_ref()
 					.is_some_and(|v: &Value| v["file"]["digest"] != record["digest"])
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::AuthorityChanged,
+					));
 				}
 				verified = Some(
 					json!({"file":record,"participant":name,"read_by":if read {Some(named.unwrap_or("host"))} else {None}}),
 				);
 			}
 			storage::Check::Missing | storage::Check::Unread => {}
-			storage::Check::Unavailable => return Err(Error::Forbidden),
+			storage::Check::Unavailable => {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ReadRecheckFailed,
+				));
+			}
 			storage::Check::Stale => return Err(Error::Conflict(STALE_MANIFEST.into())),
 		}
 	}
@@ -276,10 +288,14 @@ pub(super) async fn prefetch(
 ) -> Result<storage::FetchedFiles> {
 	let mut runs = BTreeMap::new();
 	for (name, p) in &c.exec.participants {
-		let source = p.source().ok_or(Error::Forbidden)?;
+		let source = p.source().ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		let run = f.store.run(scope, source.run).await?;
 		if run.task_id != source.task || run.id != source.run {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		runs.insert(name.clone(), run);
 	}
@@ -322,7 +338,9 @@ pub(super) async fn prefetch(
 		},
 	)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
 	storage::fetch_files(outside, f, targets).await
 }
 
@@ -353,7 +371,9 @@ pub(super) async fn collect(
 		},
 	)
 	.await?
-	.ok_or(Error::Forbidden)
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))
 }
 
 pub(super) async fn assemble(
@@ -370,14 +390,18 @@ pub(super) async fn assemble(
 	let mut sources = Vec::new();
 	let mut images = Vec::new();
 	for (name, p) in &exec.participants {
-		let source = p.source().ok_or(Error::Forbidden)?;
+		let source = p.source().ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		let task = goals::task(&mut **access.tx, source.task, false).await?;
 		if task.parent_id != Some(c.item_task_id)
 			|| name != &p.name
 			|| (exec.participant_outputs.contains_key(name)
 				&& exec.output_sources.get(name) != Some(&source))
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let run = RunInput::read_run(&mut **access.tx, source.run).await?;
 		if run.task_id != source.task
@@ -386,7 +410,9 @@ pub(super) async fn assemble(
 			|| !access.run_visible(run.metadata()).await?
 			|| storage::run_revoked(&mut **access.tx, &access.identity.tenant, run.id).await?
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
 		}
 		let commands: Vec<_> = exec
 			.evidence_requirements()
@@ -413,7 +439,9 @@ pub(super) async fn assemble(
 			if let aidash_domain::media::PageImageOrigin::Drive { entry_id, .. } = image.origin
 				&& !crate::apps::drives::repository::source_visible(access, entry_id).await?
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::DriveAccessDenied,
+				));
 			}
 			images.push(AcceptedImage {
 				participant: name.clone(),
@@ -440,12 +468,16 @@ pub(super) async fn assemble(
 		}
 		let task = goals::task(&mut **access.tx, reply.task, false).await?;
 		if !access.task_visible(&task).await? {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
 		}
 		if let Some(source) = reply.run {
 			let run = RunInput::read_run(&mut **access.tx, source).await?;
 			if run.task_id != reply.task || !access.run_visible(run.metadata()).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ReadRecheckFailed,
+				));
 			}
 		}
 		replies.push(
@@ -454,7 +486,9 @@ pub(super) async fn assemble(
 	}
 	let mut packet = packet::assemble(&records, exec.evidence_requirements(), &order)?;
 	if packet.ambiguous {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	// Preserve the existing queues' ability to prove a read-back without asking
 	// the model to infer a file requirement or shell command from written prose.
@@ -470,7 +504,7 @@ pub(super) async fn assemble(
 				return Err(Error::Conflict(STALE_MANIFEST.into()));
 			}
 			Ok(storage::Check::Unavailable)
-			| Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => packet.omitted += 1,
+			| Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => packet.omitted += 1,
 			Err(e) => return Err(e),
 		}
 	}
@@ -536,7 +570,9 @@ pub(super) async fn assemble(
 				let mut original = None;
 				let mut ids = BTreeSet::new();
 				for id in participants {
-					let run = runs.get(id).ok_or(Error::Forbidden)?;
+					let run = runs.get(id).ok_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotVisible,
+					))?;
 					let reading = exec
 						.readings
 						.iter()
@@ -549,12 +585,16 @@ pub(super) async fn assemble(
 								.and_then(|p| p.source())
 								.as_ref() == Some(&r.origin)
 						})
-						.ok_or(Error::Forbidden)?;
+						.ok_or(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotVisible,
+						))?;
 					if !ids.insert(run.id)
 						|| !run.context.accepted_page_images.contains(&reading.image)
 						|| original.is_some_and(|other| !same_page(other, &reading.image))
 					{
-						return Err(Error::Forbidden);
+						return Err(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::WrongScope,
+						));
 					}
 					original = Some(&reading.image);
 					drafts.push(

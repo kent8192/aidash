@@ -38,7 +38,9 @@ pub(super) async fn refused(tx: &mut Transaction, scope: &ScopeId, run: Uuid) ->
 		return Ok(false);
 	};
 	if charge.tenant != scope.tenant {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	Ok(!matches!(gate(tx, &charge).await?, Gate::Open))
 }
@@ -90,6 +92,29 @@ impl std::ops::BitOrAssign for Posted {
 		self.stop |= other.stop;
 		self.paused |= other.paused;
 	}
+}
+
+/// Lock the Run whose traffic [`Traffic::post`] counts, before the row that
+/// carries its byte checkpoint: the Run comes first (ADR 0256).
+pub(super) async fn hold_run(tx: &mut Transaction, tenant: &str, run: Option<Uuid>) -> Result<()> {
+	let Some(run) = run else {
+		return Ok(());
+	};
+	lock_order::scalar_optional::<Uuid>(
+		tx.as_mut(),
+		LockResource::TaskExecutions,
+		vec![LockKey::Uuid(run)],
+		LockMode::NoKeyUpdate,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run)))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.to_owned(),
+	)
+	.await?;
+	Ok(())
 }
 
 pub(super) struct Traffic {
@@ -191,12 +216,12 @@ impl Traffic {
 		let Some(run) = run else {
 			return Ok(Posted::default());
 		};
-		let active = lock_order::scalar_optional::<String>(
+		// Held since `hold_run`, unless the Run is gone.
+		let active = lock_order::late::scalar_optional::<String>(
 			tx.as_mut(),
 			LockResource::TaskExecutions,
 			vec![LockKey::Uuid(run)],
 			LockMode::NoKeyUpdate,
-			None,
 			Query::select()
 				.column(Alias::new("control"))
 				.from(Alias::new("task_executions"))
@@ -214,7 +239,9 @@ impl Traffic {
 			return Ok(Posted::default());
 		};
 		if charge.tenant != tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let spent_at = self
 			.day

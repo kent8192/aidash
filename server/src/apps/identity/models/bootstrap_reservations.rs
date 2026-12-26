@@ -90,7 +90,9 @@ impl BootstrapDeploymentAdministratorReservation {
 						.pop()
 						.ok_or(crate::Error::Unauthorized)?;
 					if account.disabled_at.is_some() {
-						return Err(crate::Error::Forbidden);
+						return Err(crate::Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::ActorNotAllowed,
+						));
 					}
 					// The address belongs to an identity of a Tenant-bound
 					// issuer: grant nothing, and hold nothing it could claim.

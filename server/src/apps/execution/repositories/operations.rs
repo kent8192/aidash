@@ -55,12 +55,16 @@ pub(crate) async fn get(access: &mut Access, id: Uuid) -> Result<Operation> {
 	{
 		let query_bind_1 = id;
 		let query_bind_2 = &access.identity.tenant;
+		// An accepted operation is read back after its Scratch Space was locked,
+		// which ranks later (ADR 0256). Nobody else sees that row yet.
+		let key = [LockKey::Uuid(query_bind_1)];
+		let behavior = lock_order::late(&mut access.tx, LockResource::CoreOperations, &key);
 		lock_order::queries::query_optional_as(
 			&mut **access.tx,
 			LockResource::CoreOperations,
-			vec![LockKey::Uuid(query_bind_1)],
+			key.into(),
 			LockMode::NoKeyUpdate,
-			None,
+			behavior,
 			sessions::select("core_operations")
 				.and_where(
 					reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(

@@ -32,7 +32,15 @@ fn node_of<'a>(snapshot: &'a Snapshot, subject: &str) -> Result<Option<&'a str>>
 	if entry.kind == SubjectKind::User {
 		return Ok(None);
 	}
-	Ok(Some(entry.node.as_ref().ok_or(Error::Forbidden)?.as_str()))
+	Ok(Some(
+		entry
+			.node
+			.as_ref()
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?
+			.as_str(),
+	))
 }
 
 fn placement<'a>(
@@ -314,7 +322,9 @@ pub(crate) struct Routes<'a> {
 impl<'a> Routes<'a> {
 	pub async fn load(directory: &'a Federation, actor: &Actor, tenant: &str) -> Result<Self> {
 		if !matches!(actor, Actor::Subject(identity) if identity.tenant == tenant) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let layout = directory
 			.store
@@ -394,6 +404,14 @@ impl<'a> Routes<'a> {
 		home: &mut dyn TransactionExecutor,
 		tenant: &str,
 	) -> Result<()> {
+		// The worker has no Directory pool. Under its exclusive policy lock,
+		// require PostgreSQL proof that this database is the Tenant's sole
+		// authoritative home Cell with all Nodes local and no replica or move
+		// state (ADR 0198, #2285).
+		if !self.directory.store.cells.is_directory() {
+			crate::database::cells::Cells::require_local_tenant_home(&mut *home, tenant).await?;
+			return Ok(());
+		}
 		let directory: &mut dyn TransactionExecutor = if self.home_is_default() {
 			home
 		} else {

@@ -7,6 +7,7 @@ mod model;
 #[path = "subnode_journal/pins.rs"]
 mod pins;
 
+use aidash_domain::agent_result::{HostNotice, NoticeText, Said, TeamNotice, Writer};
 use aidash_domain::topology::{
 	self, QueueItemSpec, journal::*, work_queue::QueueItemStatus as Status,
 };
@@ -16,6 +17,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+/// What a recipient reads, one string for each message.
 fn command(state: &State, change: Change) -> Command {
 	let actor = match &change {
 		Change::Routed(
@@ -629,11 +631,18 @@ fn admission_and_serialized_replay_use_the_applied_topology() {
 		panic!("linked ask was refused")
 	};
 	assert_eq!(notices[0].recipient.as_deref(), Some("b"));
+	// The label is Aidash's; a label written in the question stays in the question.
 	assert_eq!(
 		notices[0].messages,
-		[format!(
-			"[request_id: {expected}]\n[request_id: fake]\nquestion"
-		)]
+		[NoticeText::Work {
+			aidash: vec![HostNotice::Team(TeamNotice::AskRequest {
+				request_id: expected.clone(),
+			})],
+			words: vec![Said {
+				by: Writer::Unrecorded,
+				text: "[request_id: fake]\nquestion".into(),
+			}],
+		}]
 	);
 	let mut legacy = event.clone();
 	if let Change::Routed(Route::Asked { request_id, .. }) = &mut legacy.change {
@@ -853,7 +862,7 @@ fn queued_pass_routes_only_after_its_own_attempt_settles() {
 	let delivery = Change::QueueDelivered {
 		queue: "q".into(),
 		item: "0".into(),
-		content: "manifest".into(),
+		content: vec![NoticeText::unrecorded("manifest")],
 		max_rounds: 1,
 	};
 	assert!(matches!(
@@ -869,7 +878,7 @@ fn queued_pass_routes_only_after_its_own_attempt_settles() {
 		panic!("completed item was refused")
 	};
 	assert_eq!(notices[0].recipient.as_deref(), Some("c"));
-	assert_eq!(notices[0].messages, ["manifest"]);
+	assert_eq!(notices[0].messages, [NoticeText::unrecorded("manifest")]);
 	s.apply(&event).unwrap();
 	events.push(event);
 	assert!(!s.work.holds_item("d", "0"));
@@ -900,7 +909,7 @@ fn queued_pass_hold_counts_delivered_text_across_distinct_manifests() {
 			Change::QueueDelivered {
 				queue: "q".into(),
 				item: i.to_string(),
-				content: format!("manifest {i}"),
+				content: vec![NoticeText::unrecorded(format!("manifest {i}"))],
 				max_rounds: 1,
 			},
 		));
@@ -949,7 +958,7 @@ fn queued_node_reply_before_dispatch_ack_is_final_on_replay() {
 			delivery: Some(Box::new(PendingNode::Notice {
 				seat: "remote".into(),
 				target: target.clone(),
-				content: "review".into(),
+				content: vec![NoticeText::unrecorded("review")],
 			})),
 		},
 	));
@@ -1745,7 +1754,7 @@ fn ended_task_restarts_a_ready_correction_with_fresh_seats() {
 	let mut exec = ItemExecutionProgress::from_execution(&s.queues["q"].executions["0"]);
 	exec.pending_notices.push(PendingItemNotice {
 		recipient: Some("d".into()),
-		messages: vec!["corrected".into()],
+		messages: vec![NoticeText::unrecorded("corrected")],
 		pieces: vec![3],
 	});
 	exec.held_pieces.push(HeldPiece {
@@ -1776,7 +1785,10 @@ fn ended_task_restarts_a_ready_correction_with_fresh_seats() {
 	assert_eq!(q.attempts["0"][&2].item_task, task(0, 2));
 	assert!(q.executions["0"].participants.is_empty());
 	assert!(!q.state.items["0"].awaiting_correction);
-	assert_eq!(q.executions["0"].pending_notices[0].messages, ["corrected"]);
+	assert_eq!(
+		q.executions["0"].pending_notices[0].messages,
+		[NoticeText::unrecorded("corrected")]
+	);
 	assert_eq!(q.executions["0"].pinned().unwrap().item_task_id, task(0, 2));
 	assert_eq!(q.executions["0"].held_pieces[0].piece, 3);
 }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::capabilities::outbound::FetchPolicy;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::capabilities::{
 	outbound::{attempted, completed, failure_disclosure},
 	records::Record,
@@ -98,7 +99,7 @@ impl Repository {
 			state.pause("monitor_begin_temporary")?;
 		}
 		if state.failure == "begin" || (state.failure == "begin_after_fetch" && state.fetched) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		state.scopes += 1;
 		Ok(Scope {
@@ -269,7 +270,7 @@ impl Scope {
 			|| ((state.failure == "publish_authorize" || state.failure == "monitor_authorize")
 				&& state.fetched)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 		}
 		Ok(AuthorizedRun {
 			id: Uuid::from_u128(4),
@@ -483,7 +484,10 @@ async fn publication_failures_roll_back_and_leave_the_attempt_retryable_for_unce
 #[tokio::test]
 async fn authority_is_checked_again_after_fetch_before_any_output_is_saved(repository: Repository) {
 	repository.0.lock().unwrap().failure = "publish_authorize";
-	assert!(matches!(execute(&repository).await, Err(Error::Forbidden)));
+	assert!(matches!(
+		execute(&repository).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
+	));
 	let state = repository.0.lock().unwrap();
 	assert!(state.fetched);
 	assert!(!state.calls.contains(&"put".into()));

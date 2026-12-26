@@ -562,7 +562,6 @@ fn a_citation_correction_is_a_marker_until_the_corrected_answer() {
 	// Arrange
 	let correction = ContextEvent::CitationCorrectionRequired {
 		invalid: vec!["ev_unknown".into()],
-		instruction: "Correct the answer once.".into(),
 		through_seq: 3,
 	};
 	let pending = context(vec![
@@ -580,7 +579,7 @@ fn a_citation_correction_is_a_marker_until_the_corrected_answer() {
 	assert_eq!(shape(&pending.history), ["assistant[a]", "tool:a", "state"]);
 	assert_eq!(
 		last_state(&pending),
-		json!({"agent_state": {"step": 3}, "markers": [correction]})
+		json!({"agent_state": {"step": 3}, "markers": [marker_value(&correction)]})
 	);
 	assert_eq!(
 		shape(&corrected.history),
@@ -599,7 +598,6 @@ fn a_citation_correction_survives_turns_that_gather_evidence() {
 	// Arrange: the model reads more evidence before it answers again.
 	let correction = ContextEvent::CitationCorrectionRequired {
 		invalid: vec!["ev_unknown".into()],
-		instruction: "Correct the answer once.".into(),
 		through_seq: 3,
 	};
 	let read = ContextEvent::RunMessageReadRequired {
@@ -621,7 +619,7 @@ fn a_citation_correction_survives_turns_that_gather_evidence() {
 	// correction; the answer without calls answers both.
 	assert_eq!(
 		last_state(&gathering),
-		json!({"agent_state": {"step": 4}, "markers": [correction]})
+		json!({"agent_state": {"step": 4}, "markers": [marker_value(&correction)]})
 	);
 	assert_eq!(last_state(&answered), pinned);
 }
@@ -641,7 +639,6 @@ fn the_unassigned_notice_survives_turns_that_delegate_some_of_the_tasks() {
 				title: "Second".into(),
 			},
 		],
-		instruction: "Hand them over or answer again.".into(),
 	};
 	let delegating = context(vec![
 		assistant(1, "", &["a"]),
@@ -660,7 +657,7 @@ fn the_unassigned_notice_survives_turns_that_delegate_some_of_the_tasks() {
 	// without calls.
 	assert_eq!(
 		last_state(&delegating),
-		json!({"agent_state": {"step": 4}, "markers": [notice]})
+		json!({"agent_state": {"step": 4}, "markers": [marker_value(&notice)]})
 	);
 	assert_eq!(last_state(&answered), pinned);
 }
@@ -670,7 +667,9 @@ fn goal_feedback_survives_turns_with_tools() {
 	// Arrange: the refused candidate opened no Model Turn; the model edits
 	// files before it answers again.
 	let repair = ContextEvent::GoalFeedback {
-		instruction: "Repair the files, then answer again.".into(),
+		notice: crate::agent_result::GoalNotice::AnswerInvalid {
+			error: "attachments is not an array".into(),
+		},
 	};
 	let repairing = context(vec![
 		assistant(1, "", &["a"]),
@@ -699,7 +698,7 @@ fn goal_feedback_survives_turns_with_tools() {
 	);
 	assert_eq!(
 		last_state(&repairing),
-		json!({"agent_state": {"step": 5}, "markers": [repair]})
+		json!({"agent_state": {"step": 5}, "markers": [marker_value(&repair)]})
 	);
 	assert_eq!(last_state(&answered), pinned);
 }

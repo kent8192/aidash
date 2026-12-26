@@ -713,15 +713,21 @@ async fn production_refuses_private_destinations_before_any_request() {
 		let server = discovered(&origin);
 		assert!(matches!(
 			adapter.protected_resource(&format!("{origin}/mcp")).await,
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied
+			))
 		));
 		assert!(matches!(
 			adapter.authorization_server(&origin).await,
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied
+			))
 		));
 		assert!(matches!(
 			adapter.register(&server, &redirect, "Aidash").await,
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied
+			))
 		));
 		assert!(matches!(
 			adapter
@@ -734,7 +740,9 @@ async fn production_refuses_private_destinations_before_any_request() {
 					"https://mcp.example/mcp"
 				)
 				.await,
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied
+			))
 		));
 		assert!(matches!(
 			adapter
@@ -745,11 +753,15 @@ async fn production_refuses_private_destinations_before_any_request() {
 					"https://mcp.example/mcp"
 				)
 				.await,
-			Err(RefreshFailure::Unavailable(Error::Forbidden))
+			Err(RefreshFailure::Unavailable(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied
+			)))
 		));
 		assert!(matches!(
 			adapter.revoke(&server, &client(None), &verifier()).await,
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied
+			))
 		));
 	}
 	assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);

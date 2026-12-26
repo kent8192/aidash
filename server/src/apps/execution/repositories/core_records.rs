@@ -84,6 +84,55 @@ async fn sync_receipt_references(
 }
 
 pub(crate) async fn get(access: &mut Access, id: Uuid, kind: &str) -> Result<Record> {
+	locked(access, id, kind, None).await
+}
+
+/// [`get`] for an approval whose check locks the Run grant it names as well.
+/// Records lock in ID order (ADR 0256), so a grant with the lower ID is locked
+/// first. A grant that the approval names only after the look here is late.
+pub(crate) async fn get_with_grant(access: &mut Access, id: Uuid, kind: &str) -> Result<Record> {
+	let grant: Option<String> = crate::database::native::query_scalar(
+		&sessions::select("core_records")
+			.clear_selects()
+			.expr(Expr::cust("COALESCE(data->>'grant_id', '')"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+			.and_where(
+				Expr::col(Alias::new("tenant")).eq(Expr::value(access.identity.tenant.clone())),
+			)
+			.and_where(Expr::col(Alias::new("kind")).eq(Expr::value(kind)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?;
+	let first = grant
+		.and_then(|grant| grant.parse::<Uuid>().ok())
+		.filter(|grant| *grant < id);
+	if let Some(grant) = first {
+		match late(access, grant, "grant").await {
+			// The check of the approval refuses a grant that is gone.
+			Ok(_) | Err(Error::NotFound(_)) => {}
+			Err(error) => return Err(error),
+		}
+	}
+	late(access, id, kind).await
+}
+
+/// [`get`] for a record that may precede another one the caller holds.
+async fn late(access: &mut Access, id: Uuid, kind: &str) -> Result<Record> {
+	let behavior = crate::database::lock_order::late(
+		&mut access.tx,
+		crate::database::lock_order::LockResource::CoreRecords,
+		&[crate::database::lock_order::LockKey::Uuid(id)],
+	);
+	locked(access, id, kind, behavior).await
+}
+
+async fn locked(
+	access: &mut Access,
+	id: Uuid,
+	kind: &str,
+	behavior: Option<crate::database::lock_order::NonBlocking>,
+) -> Result<Record> {
 	// Shared reads such as batched skill_list calls must not exclude each other.
 	let mode = if access.shared_area {
 		crate::database::lock_order::LockMode::Share
@@ -100,7 +149,7 @@ pub(crate) async fn get(access: &mut Access, id: Uuid, kind: &str) -> Result<Rec
 		crate::database::lock_order::LockResource::CoreRecords,
 		vec![crate::database::lock_order::LockKey::Uuid(id)],
 		mode,
-		None,
+		behavior,
 		query,
 		None,
 	)
@@ -122,7 +171,8 @@ pub(crate) async fn get_many(access: &mut Access, ids: &[Uuid], kind: &str) -> R
 		.and_where(Expr::col(Alias::new("kind")).eq(Expr::value(kind)))
 		.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
 		.to_owned();
-	crate::database::lock_order::query_all(
+	// The caller may hold another record already, such as the Agent's own.
+	crate::database::lock_order::late::query_all(
 		access.tx.as_mut(),
 		crate::database::lock_order::LockResource::CoreRecords,
 		sorted
@@ -131,9 +181,7 @@ pub(crate) async fn get_many(access: &mut Access, ids: &[Uuid], kind: &str) -> R
 			.map(crate::database::lock_order::LockKey::Uuid)
 			.collect(),
 		crate::database::lock_order::LockMode::Share,
-		None,
 		query,
-		None,
 		None,
 	)
 	.await?
@@ -228,7 +276,9 @@ pub(crate) async fn insert(
 	)
 	.execute(&mut **access.tx)
 	.await?;
-	let record = get(access, id, kind).await?;
+	// Nobody else sees the new row yet, so its lock never waits, whatever the
+	// caller already holds (ADR 0256).
+	let record = late(access, id, kind).await?;
 	sync_receipt_references(access.tx.native_mut(), &record).await?;
 	Ok(record)
 }

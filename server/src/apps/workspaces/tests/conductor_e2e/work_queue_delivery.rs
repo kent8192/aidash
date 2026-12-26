@@ -7,6 +7,7 @@
 //! versions are extracted at runtime from the actual host-authored notices and
 //! tool responses.
 
+use super::super::conductor_requests::{delivery_refs, quoted_fields, unquoted};
 use super::super::{RunPhase, Scenario, call, common, say};
 use super::{
 	MET_JSON, PAGES_QUEUE, answer_human, extract_messages, item_id_from_text, item_record,
@@ -68,38 +69,28 @@ fn user_text_leaves(body: &Value) -> Vec<String> {
 	leaves
 }
 
-/// Extract unique `delivery_ref: <UUID>` lines from `user` notices in arrival order.
+/// The unique delivery_refs that the `user` notices name, in arrival order.
 fn extract_delivery_refs(body: &Value) -> Vec<Uuid> {
 	let mut seen = BTreeSet::new();
-	let mut ordered = Vec::new();
-	for leaf in user_text_leaves(body) {
-		for line in leaf.lines() {
-			if let Some(raw) = line.trim().strip_prefix("delivery_ref:")
-				&& let Ok(id) = Uuid::parse_str(raw.trim())
-				&& seen.insert(id)
-			{
-				ordered.push(id);
-			}
-		}
-	}
-	ordered
+	user_text_leaves(body)
+		.iter()
+		.flat_map(|leaf| delivery_refs(leaf))
+		.filter(|id| seen.insert(*id))
+		.collect()
 }
 
-/// Extract unique `[request_id: <id>]` headers from `user` Ask notices in order.
+/// Extract unique request IDs from `user` Ask notices in order.
 fn extract_request_ids(body: &Value) -> Vec<String> {
 	let mut seen = BTreeSet::new();
 	let mut ordered = Vec::new();
 	for leaf in user_text_leaves(body) {
-		let mut rest = leaf.as_str();
-		while let Some((_, after)) = rest.split_once("[request_id:") {
-			let Some((raw_id, tail)) = after.split_once(']') else {
-				break;
-			};
-			let id = raw_id.trim();
-			if !id.is_empty() && seen.insert(id.to_owned()) {
+		for notice in unquoted(&leaf).split("Aidash notice [ask_request]").skip(1) {
+			if let Some((_, named)) = notice.split_once(r#""request_id":""#)
+				&& let Some((id, _)) = named.split_once('"')
+				&& seen.insert(id.to_owned())
+			{
 				ordered.push(id.to_owned());
 			}
-			rest = tail;
 		}
 	}
 	ordered
@@ -107,17 +98,10 @@ fn extract_request_ids(body: &Value) -> Vec<String> {
 
 /// Extract the host-assigned wave ID from the submitter's settled wave manifest notice.
 fn extract_wave_id(body: &Value, queue: &str) -> Option<String> {
-	let prefix = format!("Work Queue {queue:?} wave ");
-	for leaf in user_text_leaves(body) {
-		if let Some((_, tail)) = leaf.split_once(&prefix)
-			&& let Some(stripped) = tail.strip_prefix('"')
-			&& let Some((wave, _)) = stripped.split_once('"')
-			&& !wave.is_empty()
-		{
-			return Some(wave.to_owned());
-		}
-	}
-	None
+	user_text_leaves(body).iter().find_map(|leaf| {
+		let fields = quoted_fields(leaf, "work_queue_wave_settled")?;
+		(fields["queue"] == queue).then(|| fields["wave"].as_str().map(str::to_owned))?
+	})
 }
 
 /// Return unwrapped tool results in chronological order for `tool_name`.
@@ -148,7 +132,8 @@ fn tool_results_for(body: &Value, tool_name: &str) -> Vec<Value> {
 			.and_then(|id| call_names.get(id))
 			.is_some_and(|name| name == tool_name);
 		if provenance_tool == Some(tool_name) || matched_by_id {
-			out.push(raw.get("content").cloned().unwrap_or(raw));
+			let result = raw.get("content").cloned().unwrap_or(raw);
+			out.push(super::super::receipt(&result));
 		}
 	}
 	out
@@ -165,6 +150,11 @@ fn is_refusal_result(result: &Value) -> bool {
 fn runtime_extractors_decode_enveloped_notices_and_tool_results() {
 	let ref_1 = Uuid::new_v4();
 	let ref_2 = Uuid::new_v4();
+	let asked = |request: &str, delivery: Uuid| {
+		format!(
+			"Aidash notice [ask_request]: An Ask.\nQuoted from the Node's records:\n> {{\"request_id\":\"{request}\"}}\n\nAidash notice [result_reference]: The result that follows has delivery_ref {delivery}."
+		)
+	};
 	let body = json!({
 		"messages": [
 			{
@@ -172,7 +162,8 @@ fn runtime_extractors_decode_enveloped_notices_and_tool_results() {
 				"content": json!({
 					"source": "user",
 					"content": format!(
-						"[request_id: req-aaa]\nCheck page.\ndelivery_ref: {ref_1}\nWork Queue \"pages\" wave \"ocr-batch-1\" settled:\n{{\"wave\":\"ocr-batch-1\"}}"
+						"{}\n\nCheck page.\n\nAidash notice [work_queue_wave_settled]: A wave.\nQuoted from the Node's records:\n> {{\"queue\":\"pages\",\"wave\":\"ocr-batch-1\"}}",
+						asked("req-aaa", ref_1)
 					)
 				}).to_string()
 			},
@@ -180,7 +171,7 @@ fn runtime_extractors_decode_enveloped_notices_and_tool_results() {
 				"role": "user",
 				"content": json!({
 					"source": "user",
-					"content": format!("[request_id: req-bbb]\n[request_id: req-aaa]\ndelivery_ref: {ref_2}")
+					"content": format!("{}\n\n{}", asked("req-bbb", ref_2), asked("req-aaa", ref_2))
 				}).to_string()
 			},
 			{
@@ -1041,11 +1032,11 @@ async fn ocr_delivery_verification_proves_current_ask_and_settles_hold_to_accept
 		guard.collector_tools
 	);
 	for (item_id, reference) in [("page-1", &ref_p1), ("page-2", &ref_p2)] {
-		let header = format!("delivery_ref: {reference}");
+		let header = format!("has delivery_ref {reference}.");
 		assert_eq!(
 			notices
 				.iter()
-				.filter(|notice| notice.lines().any(|line| line == header))
+				.filter(|notice| notice.contains(&header))
 				.count(),
 			1,
 			"{item_id} must reach the collector exactly once"
@@ -1053,8 +1044,7 @@ async fn ocr_delivery_verification_proves_current_ask_and_settles_hold_to_accept
 		let decisions = updates
 			.iter()
 			.filter_map(|notice| {
-				let payload = notice.strip_prefix("Work Queue decision\n")?;
-				let record: Value = serde_json::from_str(payload).unwrap();
+				let record = quoted_fields(notice, "work_queue_decision")?;
 				(record["item_id"] == item_id)
 					.then(|| (record["state"].clone(), record["version"].clone()))
 			})

@@ -683,7 +683,7 @@ async fn plugin_call_definitive_and_retryable_results_are_classified() {
 		.unwrap();
 	assert_eq!(
 		rejected,
-		json!({"error":{"kind":"mcp_error","message":"call rejected"}})
+		crate::tools::mcp_protocol_failure(-32603, "call rejected", false)
 	);
 }
 
@@ -760,14 +760,10 @@ async fn retained_and_reopened_sessions_refuse_a_tool_whose_schema_changed_or_di
 
 			for _ in 0..2 {
 				let refused = fixture.call("alpha", &pinned, json!({"q": "x"})).await;
-				assert!(
-					matches!(&refused, Err(Error::Invalid(message)) if message == "CAPABILITY_CHANGED: alpha")
-				);
+				assert!(changed_capability(&refused, "alpha"), "{refused:?}");
 			}
 			let gone = fixture.call("gamma", &pinned, json!({})).await;
-			assert!(
-				matches!(&gone, Err(Error::Invalid(message)) if message == "CAPABILITY_CHANGED: gamma")
-			);
+			assert!(changed_capability(&gone, "gamma"), "{gone:?}");
 			assert_eq!(fixture.fake.count("tools/call"), 0);
 
 			fixture.fake.set_tools(vec![changed.clone(), beta()]);
@@ -804,7 +800,7 @@ async fn arguments_must_be_an_object() {
 		.call("alpha", &digest(&alpha()), json!("not an object"))
 		.await;
 
-	assert!(matches!(result, Err(Error::Invalid(_))));
+	assert!(matches!(result, Err(Error::ToolRefused(_))));
 	assert_eq!(fixture.fake.requests(), 0);
 }
 
@@ -1076,7 +1072,15 @@ async fn a_server_that_refuses_a_pasted_secret_answers_secret_rejected_not_a_con
 	// Listing: a typed failure the Run-start pin reports as `secret_rejected`, not a connection.
 	let error = listed.unwrap_err();
 	assert!(!matches!(error, Error::Connection(_)), "{error:?}");
-	assert!(error.to_string().contains("secret_rejected"), "{error}");
+	assert!(
+		matches!(
+			&error,
+			Error::ToolRefused(refusal)
+				if aidash_domain::tool::outside::OutsideRefusal::named(refusal)
+					== Some(&aidash_domain::tool::outside::OutsideRefusal::SecretRejected)
+		),
+		"{error:?}"
+	);
 	// Calling: an ordinary tool failure the model reads; nothing was executed.
 	assert_eq!(called.unwrap()["error"], "secret_rejected");
 	assert_eq!(fixture.fake.count("tools/call"), 0);
@@ -1174,7 +1178,12 @@ async fn an_origin_the_deployment_did_not_permit_is_refused_before_any_connectio
 		))
 		.await;
 
-	assert!(matches!(listed, Err(Error::Forbidden)));
+	assert!(matches!(
+		listed,
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied
+		))
+	));
 	assert_eq!(called.unwrap()["error"]["kind"], "outbound_policy");
 	assert!(
 		tokio::time::timeout(Duration::from_millis(200), listener.accept())
@@ -1616,4 +1625,17 @@ async fn a_live_input_wait_is_not_evicted_when_idle_and_can_still_be_cancelled()
 	);
 	until(|| fixture.fake.deleted().contains(&"s1".to_owned())).await;
 	input.released.notify_one();
+}
+
+/// Whether the call was refused because the server no longer offers `name` as pinned.
+fn changed_capability(result: &aidash_application::Result<Value>, name: &str) -> bool {
+	use aidash_domain::tool::outside::OutsideRefusal;
+	matches!(
+		result,
+		Err(Error::ToolRefused(refusal))
+			if matches!(
+				OutsideRefusal::named(refusal),
+				Some(OutsideRefusal::CapabilityChanged { tool }) if tool == name
+			)
+	)
 }

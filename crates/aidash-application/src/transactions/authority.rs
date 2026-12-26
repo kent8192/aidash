@@ -1,5 +1,6 @@
 //! Complete inherited authority before evaluating ordered mutations.
 use crate::{Error, Result, ports::transactions::TransactionAuthorityScope};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	RunMetadata,
 	transactions::{
@@ -29,7 +30,9 @@ pub fn sealed_request(
 	origin: &Origin,
 	node: &str,
 ) -> Result<Preflight> {
-	manifest.local(node).map_err(|_| Error::Forbidden)?;
+	manifest
+		.local(node)
+		.map_err(|_| Error::ForbiddenBecause(ForbiddenReason::WrongScope))?;
 	request(&manifest.share(seed, node)?, origin)
 }
 
@@ -69,14 +72,14 @@ pub async fn inherit_run(
 		let admission = scope
 			.source_admission(run, &input.coordinator)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 		if !admission.matches(&scope.identity(), &input.origin, run) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		scope.set_subjects(admission.subject_chain);
 	}
 	if !chain_compatible(&previous, scope.subjects()) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	Ok(())
 }
@@ -92,15 +95,17 @@ pub async fn checks(
 		json!({"coordinator":input.coordinator,"participants":input.recipients}),
 	);
 	scope.require(&transaction, action).await?;
+	scope
+		.hold_targets(node, &input.targets, action != "transaction.read")
+		.await?;
 	// Establish every stored origin before evaluating any mutation.
 	for target in &input.targets {
-		scope.require_target_node(node, target).await?;
 		match target.kind.as_str() {
 			"task" => scope.inherit_task(target.id).await?,
 			"run" => {
 				let run = scope.run(target.id).await?;
 				if Some(run.task_id) != target.task_id {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 				}
 				inherit_run(scope, &run, input).await?;
 			}
@@ -137,7 +142,7 @@ pub async fn checks(
 					scope.require(&resource, "run.finish").await?;
 				}
 			}
-			_ => return Err(Error::Forbidden),
+			_ => return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope)),
 		}
 	}
 	Ok(())

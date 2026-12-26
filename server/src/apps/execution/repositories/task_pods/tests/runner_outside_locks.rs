@@ -4,6 +4,7 @@ use super::machines::{Gate, Rig, observed, started};
 use super::*;
 use crate::apps::execution::repositories::task_pods::publication::fixtures;
 use crate::{apps::execution::models::task_pods::TaskLayerCommand, database::sweep};
+use aidash_domain::agent_result::Notify;
 use aidash_domain::scratch::lifecycle::{Command, Outcome};
 use bytes::Bytes;
 use futures_util::{StreamExt as _, stream};
@@ -378,9 +379,10 @@ async fn stint_start_when_space_base_moved_pins_and_records_idle_stop_and_take_s
 		control.calls()
 	);
 	assert!(
-		notices
-			.iter()
-			.any(|n| n.contains("pinned to its previous Space Base")),
+		notices.iter().any(|n| n
+			.notice()
+			.render()
+			.contains("pinned to its previous Space Base")),
 		"expected pin notice when Space Base moved, got {notices:?}"
 	);
 	let after = rig.rows(layer).await.layer;
@@ -702,15 +704,35 @@ async fn delayed_checkpoint_cannot_acknowledge_a_retired_generation(
 		committed.pod.as_ref().unwrap().storage_bytes
 	);
 	assert_eq!(control.calls().len(), 1);
-	assert!(
-		!rig.commands(layer)
-			.await
-			.iter()
-			.any(|command| matches!(command, Command::TakeSnapshot { .. }))
+	// With a retained volume, HandedOver immediately reissues the
+	// pending Stint snapshot. Only the successor command may survive.
+	let previous = lifecycle::slot_of(&before).unwrap();
+	let successor = lifecycle::slot_of(&committed).unwrap();
+	assert_eq!(previous.checkpoints.len(), 1);
+	assert_eq!(successor.checkpoints.len(), 1);
+	let checkpoint = previous.checkpoints[0].key;
+	assert_eq!(successor.checkpoints[0].key, checkpoint);
+	assert_eq!(
+		committed.checkpoints[0].task_generation,
+		committed.layer.task_generation
 	);
-	// Handover alone issues no new snapshot. Keep the old request's
-	// provenance until the actual retry gets a command of its own.
-	assert_eq!(committed.checkpoints, before.checkpoints);
+	assert_eq!(
+		committed.checkpoints[0].pod_generation,
+		committed.pod.as_ref().map(|p| p.generation)
+	);
+	let snapshots: Vec<_> = rig
+		.commands(layer)
+		.await
+		.into_iter()
+		.filter(|command| matches!(command, Command::TakeSnapshot { .. }))
+		.collect();
+	assert_eq!(
+		snapshots,
+		[Command::TakeSnapshot {
+			checkpoint,
+			task_generation: successor.layer.task_generation,
+		}]
+	);
 	assert_eq!(after.checkpoints, committed.checkpoints);
 	assert!(after.checkpoints.iter().all(|c| c.digest.is_none()));
 	assert_eq!(after.layer.stint_delta, None);

@@ -204,7 +204,7 @@ fn phase_two_routes_only_admitted_requests_and_keeps_finished_open() {
 		notices
 			.iter()
 			.flat_map(|notice| &notice.messages)
-			.any(|message| message.contains(&rid("q1").to_string())),
+			.any(|message| message.render().contains(&rid("q1").to_string())),
 		"{notices:?}"
 	);
 	// One route per request, and a question needs its text.

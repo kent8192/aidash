@@ -1,5 +1,6 @@
 use super::*;
 use crate::Error;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{RawRun, context::Context, registry::AgentConfig};
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
@@ -77,7 +78,7 @@ impl Repository {
 			std::future::pending::<()>().await;
 		}
 		if failure {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(())
 	}
@@ -249,7 +250,7 @@ async fn a_refused_receiving_area_stops_the_remote_run_before_it_works(
 	}
 	assert!(matches!(
 		execution(&repository, &run).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(repository.0.lock().unwrap().alive, 0);
 }
@@ -321,7 +322,10 @@ async fn every_entry_denial_stops_before_effects_and_releases_owned_authority(
 			matches!(result, Err(Error::AuthorityRefused(ref refusal)) if refusal.tool == "scratch_space")
 		);
 	} else if failure == "receiver" {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+		));
 	} else {
 		// Every other refusal names its check instead of reaching the harness as a bare
 		// `Forbidden`.
@@ -357,7 +361,7 @@ async fn a_receiver_error_never_falls_back_to_local_delivery(repository: Reposit
 	repository.0.lock().unwrap().failure = Some("receiver");
 	assert!(matches!(
 		delivery(&repository, &run.metadata()).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(repository.0.lock().unwrap().calls, vec!["receiver"]);
 }

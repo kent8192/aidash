@@ -33,8 +33,7 @@ pub(crate) async fn binding(
 pub(crate) fn failure(error: &Error) -> Failure {
 	match error {
 		Error::RemoteSemantic(reason) => *reason,
-		Error::Forbidden
-		| Error::ForbiddenBecause(_)
+		Error::ForbiddenBecause(_)
 		| Error::Unauthorized
 		| Error::AccountSuspended { .. }
 		| Error::CredentialForbidden(_)

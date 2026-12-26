@@ -4,6 +4,7 @@ use crate::{
 	authorization::catalog,
 	ports::generation::embedding::{GenerationEmbeddingAuthority, GenerationEmbeddingRepository},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	generation::embedding::Attempt,
 	registry::EntityRef,
@@ -101,13 +102,13 @@ pub fn charged(
 	} in approved
 	{
 		if node != deployment {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		if reference
 			.as_ref()
 			.is_some_and(|approved| approved != &provider)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		reference = Some(provider);
 		requests.extend(jobs);
@@ -193,17 +194,21 @@ pub async fn authorize_for_search(
 			.as_ref()
 			.is_some_and(|reference| reference != &approved.provider)
 		{
-			return Err(refusal(Error::Forbidden));
+			return Err(refusal(Error::ForbiddenBecause(
+				ForbiddenReason::WrongScope,
+			)));
 		}
 		reference = Some(approved.provider);
 	}
-	let reference = reference.ok_or(Error::Forbidden)?;
+	let reference = reference.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
 	catalog::entry(scope.catalog(), &reference, "registry.read").await?;
 	let entry = catalog::entry(scope.catalog(), &reference, "embedding.invoke").await?;
 	if entry.kind != "embedding"
 		|| serde_json::from_value::<EmbeddingConfig>(entry.config)? != *config
 	{
-		return Err(refusal(Error::Forbidden));
+		return Err(refusal(Error::ForbiddenBecause(
+			ForbiddenReason::AuthorityChanged,
+		)));
 	}
 	Ok(Some(Approved {
 		node: node.to_owned(),

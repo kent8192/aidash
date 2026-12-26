@@ -126,11 +126,11 @@ pub(super) fn work_return_address_error(input: &Value) -> Option<&'static str> {
 	let question = &input["question"];
 	if !question.is_null() && !input["request_id"].is_null() {
 		return Some(
-			"Choose one reply address. For an ordinary Ask use its current request_id and question = null. For a receiving Node question use question and request_id = null.",
+			"The call gives two reply addresses: request_id, which answers an ordinary Ask, and question, which answers a receiving Node question.",
 		);
 	}
 	question["request"].as_str().filter(|id| id.starts_with("req-")).map(|_|
-		"For an ordinary Ask use question = null and put the current Ask's identifier in request_id. Only a receiving Node question uses a UUID in question.request."
+		"question.request holds the identifier of an ordinary Ask, which request_id answers. Only a receiving Node question has a UUID in question.request."
 	)
 }
 

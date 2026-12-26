@@ -90,7 +90,9 @@ impl McpOAuth {
 			_ => None,
 		};
 		if ip.is_some_and(|ip| !aidash_domain::capabilities::outbound::public_ip(ip)) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		Ok(self.client.request(method, url.clone()))
 	}
@@ -326,7 +328,9 @@ impl OAuthTokens for McpOAuth {
 			Ok(response) => response,
 			// A refused destination never reached the server.
 			Err(error) if crate::keyless::refused(&error) => {
-				return Err(RefreshFailure::Unavailable(Error::Forbidden));
+				return Err(RefreshFailure::Unavailable(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				)));
 			}
 			// The connection was never established, so nothing was sent.
 			Err(error) if error.is_connect() => {
@@ -667,7 +671,7 @@ async fn body(response: reqwest::Response) -> Result<Vec<u8>> {
 
 fn send_error(error: reqwest::Error) -> Error {
 	if crate::keyless::refused(&error) {
-		Error::Forbidden
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
 	} else {
 		external("OAuth endpoint is unavailable")
 	}

@@ -754,7 +754,7 @@ async fn human_request_list_filters_answered_and_reports_waiting_deadline(
 		resume: ResumeState::Ready(ReadyState {}),
 	}));
 	execution.app.database.fixture(async |tx| {
-		let mut row = aidash_server::apps::execution::models::Run::objects()
+		let row = aidash_server::apps::execution::models::Run::objects()
 			.filter(aidash_server::apps::execution::models::Run::field_id().eq(run.id))
 			.get_with_db(tx).await?;
 		let pending = DbJson(json!({"state_version": 1, "data": json!(state)["data"], "recovery": {"retry": null, "lease_recovered": false}}));

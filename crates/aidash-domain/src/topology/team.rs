@@ -5,6 +5,7 @@ mod migration;
 
 use super::work_queue::{QueueItemRecord, QueueItemStatus};
 use super::{BackPass, LoopControl, Pair, ParticipantKind, Topology, Wake};
+use crate::agent_result::{HostNotice, NoticeText, Said, TeamNotice, Writer};
 use crate::federation::execution::node_handoff::ConfirmedInput;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,7 @@ pub fn ask_request_id(scope: uuid::Uuid, operation: &str) -> String {
 pub struct Work {
 	pieces: Vec<Piece>,
 	waiting: BTreeSet<String>,
-	answers: BTreeMap<String, Vec<String>>,
+	answers: BTreeMap<String, Vec<NoticeText>>,
 	/// Moves of each holder's delivered work. A turn-end reminder counts
 	/// only against one delivery of the held pieces (ADR 0216).
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -39,13 +40,11 @@ fn is_zero(value: &u64) -> bool {
 impl Work {
 	/// Every text that this work carries. An empty one says that the holder has
 	/// already received it, so a caller must not fill it.
-	pub(crate) fn texts_mut(&mut self) -> impl Iterator<Item = &mut String> {
+	pub(crate) fn texts_mut(&mut self) -> impl Iterator<Item = &mut NoticeText> {
 		self.pieces
 			.iter_mut()
-			.flat_map(|piece| [Some(&mut piece.message), piece.given.as_mut()])
-			.flatten()
+			.flat_map(|piece| piece.message.iter_mut().chain(piece.given.as_mut()))
 			.chain(self.answers.values_mut().flatten())
-			.filter(|text| !text.is_empty())
 	}
 }
 
@@ -75,11 +74,13 @@ struct Piece {
 	#[serde(default)]
 	ask_thread: Option<String>,
 	rounds: BTreeMap<String, u64>,
-	message: String,
+	/// What waits for the holder, and empty once delivered: the words that hand the work
+	/// over, with what Aidash says about them.
+	message: Vec<NoticeText>,
 	/// The delivered text, kept for an External Agent seat only. A replacement Run
 	/// of that seat has no tool to read what its predecessor was sent (ADR 0252).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	given: Option<String>,
+	given: Option<NoticeText>,
 	/// The Run that wrote `message`, or `None` when the host did. The text can wait at
 	/// a join or be sent again, and its reads must stay with that Run (ADR 0221).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,15 +123,48 @@ impl Piece {
 			None => PieceOrigin::Handoff,
 		}
 	}
-	fn take_delivery(&mut self, keep: bool) -> String {
-		let body = std::mem::take(&mut self.message);
-		// Work Queue progress stored before keyed Asks kept the rendered
-		// header in the message. Deliver it once.
-		let header = self.origin().render("");
-		let text = if !header.is_empty() && body.starts_with(&header) {
-			body
+	/// The one text this piece delivers, labelled with its Ask and its result reference.
+	fn take_delivery(&mut self, keep: bool) -> NoticeText {
+		let mut aidash = Vec::new();
+		if let PieceOrigin::Ask {
+			request_id: Some(id),
+			..
+		} = self.origin()
+		{
+			aidash.push(HostNotice::Team(TeamNotice::AskRequest {
+				request_id: id.to_owned(),
+			}));
+		}
+		if let Some(delivery) = self.delivery {
+			aidash.push(HostNotice::Team(TeamNotice::ResultReference { delivery }));
+		}
+		let mut words = Vec::new();
+		for part in std::mem::take(&mut self.message) {
+			match part {
+				NoticeText::Words(said) => words.push(said),
+				NoticeText::Aidash(notice) => aidash.push(*notice),
+				NoticeText::Work {
+					aidash: said,
+					words: text,
+				} => {
+					aidash.extend(said);
+					words.extend(text);
+				}
+			}
+		}
+		// Words that no notice labels stay one text while one writer wrote them
+		// all; otherwise each keeps its own writer.
+		let mixed = words.windows(2).any(|pair| pair[0].by != pair[1].by);
+		let text = if aidash.is_empty() && !mixed {
+			let by = words.first().map_or(Writer::Unrecorded, |first| first.by);
+			let text = words
+				.into_iter()
+				.map(|said| said.text)
+				.collect::<Vec<_>>()
+				.join("\n\n");
+			NoticeText::Words(Said { by, text })
 		} else {
-			self.origin().render(&body)
+			NoticeText::Work { aidash, words }
 		};
 		self.given = keep.then(|| text.clone());
 		text
@@ -166,7 +200,7 @@ impl ReplyRefusal {
 		match self {
 			Self::Stale => "No matching handoff is ready for this return.",
 			Self::Unknown => {
-				"No matching request is ready for this return. Check the current Ask header [request_id: ...]. Copy only its identifier into request_id and retry work_return with question set to null. Each new Ask has its own identifier."
+				"No matching request is ready for this return. Check the request_id of the current ask_request notice. Copy only its identifier into request_id and retry work_return with question set to null. Each new Ask has its own identifier."
 			}
 			Self::Unkeyed => {
 				"The request waiting for this reply has no request ID. Retry work_return with both request_id and question set to null."
@@ -175,6 +209,21 @@ impl ReplyRefusal {
 		}
 	}
 }
+/// What a piece still has to deliver. Blank words are nothing to deliver: a piece
+/// with no message holds work that was delivered and waits for its reply.
+fn to_deliver(texts: impl IntoIterator<Item = NoticeText>) -> Vec<NoticeText> {
+	texts
+		.into_iter()
+		.filter(|text| !matches!(text, NoticeText::Words(said) if said.text.is_empty()))
+		.collect()
+}
+fn host_returned(input: &ConfirmedInput) -> NoticeText {
+	TeamNotice::HostReturned {
+		message: input.message,
+	}
+	.into()
+}
+
 /// Count matching logical addresses after filtering by the supplied key.
 pub fn resolve_reply<'a>(
 	provided: Option<&str>,
@@ -234,7 +283,7 @@ pub struct HeldRequest {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Notice {
 	pub recipient: Option<String>,
-	pub messages: Vec<String>,
+	pub messages: Vec<NoticeText>,
 	/// The released work whose texts are in `messages`, by [`Given::piece`]: all of it
 	/// for an External Agent seat, and only the results of Work Queue items for every
 	/// other recipient. Empty for a note and an answer.
@@ -250,7 +299,7 @@ pub struct Given<'a> {
 	pub request: Option<&'a str>,
 	/// The Run that wrote the text, or `None` when the host did.
 	pub author: Option<uuid::Uuid>,
-	pub text: &'a str,
+	pub text: &'a NoticeText,
 }
 
 /// What the host knows about a piece that a [`Notice`] names. A piece without this record
@@ -270,7 +319,7 @@ pub struct NoticePart {
 	pub request: Option<String>,
 	/// The Run that wrote the texts, or `None` for a note and for the host's words.
 	pub author: Option<uuid::Uuid>,
-	pub messages: Vec<String>,
+	pub messages: Vec<NoticeText>,
 	/// The held work these texts belong to, as in [`Notice::pieces`].
 	pub pieces: Vec<u64>,
 }
@@ -290,12 +339,14 @@ pub struct RoundCeilingReached {
 }
 
 impl RoundCeilingReached {
-	pub fn message(&self) -> String {
+	pub fn notice(&self) -> TeamNotice {
 		let [from, to] = &self.pair;
-		format!(
-			"The loop on Thread {:?} ({from} → {to}) stopped at the Tenant round limit ({}). Continue the work on the break path.",
-			self.thread, self.ceiling
-		)
+		TeamNotice::RoundCeiling {
+			thread: self.thread.clone(),
+			from: from.clone(),
+			to: to.clone(),
+			ceiling: self.ceiling,
+		}
 	}
 }
 
@@ -534,7 +585,6 @@ impl Work {
 		&self,
 		doc: &Topology,
 		from: &str,
-		text: &str,
 		input: &ConfirmedInput,
 		max_rounds: u64,
 	) -> Option<(Self, Vec<Notice>)> {
@@ -586,7 +636,7 @@ impl Work {
 			let mut copy = piece.clone();
 			copy.holder = to.into();
 			copy.delivery = None;
-			copy.message = text.into();
+			copy.message = vec![host_returned(input)];
 			copy.posted_by = None;
 			copy.host_message = doc
 				.participants
@@ -617,7 +667,7 @@ impl Work {
 			}
 		}
 		next.moved(from);
-		let notices = next.complete_answers(doc, text, addresses);
+		let notices = next.complete_answers(doc, &[host_returned(input)], addresses);
 		Some((next, notices))
 	}
 
@@ -756,11 +806,18 @@ impl Work {
 				return true;
 			}
 			let mut output = piece.clone();
-			output.message = text.to_owned();
+			output.message = to_deliver([NoticeText::agent(text)]);
 			staged.pieces.push(output);
 			false
 		});
 		staged
+	}
+
+	/// Add what Aidash says about the completion whose words these pieces carry.
+	pub fn annotate(&mut self, notice: &NoticeText) {
+		for piece in &mut self.pieces {
+			piece.message.push(notice.clone());
+		}
 	}
 
 	/// Assign references before merging with the parent. Delayed joins keep the
@@ -772,7 +829,6 @@ impl Work {
 		for piece in &mut self.pieces {
 			let id = assign(&piece.holder, piece.answered.as_ref());
 			piece.delivery = Some(id);
-			piece.message = format!("delivery_ref: {id}\n{}", piece.message);
 			piece.answered = Some(BTreeSet::new());
 		}
 	}
@@ -900,7 +956,7 @@ impl Work {
 		for mut piece in other.pieces {
 			piece.queue_item = None;
 			if piece.message.is_empty() {
-				piece.message = "Delivered.".into();
+				piece.message = vec![TeamNotice::DeliveredEarlier.into()];
 				piece.posted_by = None;
 			}
 			self.pieces.push(piece);
@@ -949,7 +1005,7 @@ impl Work {
 			asker,
 			ask_thread,
 			rounds,
-			message: text.into(),
+			message: to_deliver([NoticeText::unrecorded(text)]),
 			given: None,
 			posted_by: None,
 			release: None,
@@ -1092,14 +1148,21 @@ impl Work {
 		max_rounds: u64,
 	) -> Result<PassResult, &'static str> {
 		self.can_act(from)?;
-		self.pass_held(doc, from, text, choice, max_rounds, None)
+		self.pass_held(
+			doc,
+			from,
+			&[NoticeText::agent(text)],
+			choice,
+			max_rounds,
+			None,
+		)
 	}
 
 	fn pass_held(
 		&mut self,
 		doc: &Topology,
 		from: &str,
-		text: &str,
+		text: &[NoticeText],
 		choice: Option<LoopChoice>,
 		max_rounds: u64,
 		item: Option<&str>,
@@ -1163,7 +1226,7 @@ impl Work {
 				copy.holder = target.into();
 				copy.delivery = None;
 				copy.queue_item = None;
-				copy.message = text.into();
+				copy.message = to_deliver(text.iter().cloned());
 				copy.posted_by = None;
 				requests
 					.entry(target.into())
@@ -1254,7 +1317,7 @@ impl Work {
 					piece: piece.release?,
 					request: piece.asker.as_ref().and(piece.request_id.as_deref()),
 					author: piece.posted_by,
-					text: piece.given.as_deref()?,
+					text: piece.given.as_ref()?,
 				})
 			})
 	}
@@ -1278,7 +1341,7 @@ impl Work {
 	pub fn split_by_request(
 		&self,
 		seat: &str,
-		mut messages: Vec<String>,
+		mut messages: Vec<NoticeText>,
 		pieces: &[u64],
 	) -> Vec<NoticePart> {
 		let mut parts = Vec::<NoticePart>::new();
@@ -1489,7 +1552,7 @@ impl Work {
 		&mut self,
 		doc: &Topology,
 		item: &QueueItemRecord,
-		manifest: &str,
+		manifest: &[NoticeText],
 		max_rounds: u64,
 	) -> Result<PassResult, &'static str> {
 		if item.status == QueueItemStatus::Completed {
@@ -1530,7 +1593,7 @@ impl Work {
 		if siblings {
 			notices.push(Notice {
 				recipient: None,
-				messages: vec![manifest.into()],
+				messages: manifest.to_vec(),
 				pieces: Vec::new(),
 			});
 		}
@@ -1733,13 +1796,13 @@ impl Work {
 				}
 			}
 		}
-		Ok(self.complete_answers(doc, text, addresses))
+		Ok(self.complete_answers(doc, &[NoticeText::agent(text)], addresses))
 	}
 
 	fn complete_answers(
 		&mut self,
 		doc: &Topology,
-		text: &str,
+		text: &[NoticeText],
 		addresses: BTreeSet<Option<String>>,
 	) -> Vec<Notice> {
 		let mut notices = Vec::new();
@@ -1748,7 +1811,7 @@ impl Work {
 			self.answers
 				.entry(key.clone())
 				.or_default()
-				.push(text.into());
+				.extend_from_slice(text);
 			if !self.pieces.iter().any(|p| p.asker == address) {
 				self.waiting.remove(&key);
 				notices.push(Notice {

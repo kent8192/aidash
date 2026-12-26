@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent_result::NoticeText;
 use team::{LoopChoice, Work};
 
 fn loop_document() -> Value {
@@ -151,7 +152,7 @@ fn an_exit_point_returns_work_when_its_only_pass_is_back() {
 			result.notices,
 			[team::Notice {
 				recipient: None,
-				messages: vec!["done".into()],
+				messages: vec![NoticeText::agent("done")],
 				pieces: Vec::new(),
 			}]
 		);
@@ -188,7 +189,7 @@ fn breaking_at_an_exit_point_returns_an_ask_on_its_original_thread() {
 		returned.notices,
 		[team::Notice {
 			recipient: Some("asker".into()),
-			messages: vec!["checked".into()],
+			messages: vec![NoticeText::agent("checked")],
 			pieces: Vec::new(),
 		}]
 	);
@@ -408,7 +409,10 @@ fn fixed_ring_keeps_only_the_exit_fork_after_the_last_lap() {
 		work.answer(&doc, "c", "final result").unwrap(),
 		[team::Notice {
 			recipient: None,
-			messages: vec!["first result".into(), "final result".into()],
+			messages: vec![
+				NoticeText::agent("first result"),
+				NoticeText::agent("final result")
+			],
 			pieces: Vec::new(),
 		}]
 	);

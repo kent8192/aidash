@@ -2473,11 +2473,9 @@ async fn coverage_moves_share_one_half_open_boundary(
 		(claimed.id, claimed.tenant.as_str(), claimed.node.as_str()),
 		(deletion, tenant.as_str(), target.node.as_str())
 	);
-	aidash_server::database::provider_io::run_owner(
-		aidash_server::database::provider_io::run_root(async |outside| {
-			node_purge::purge_node(outside, &d.federation.store, claimed).await
-		}),
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		node_purge::purge_node(outside, &d.federation.store, claimed).await
+	}))
 	.await
 	.unwrap();
 	assert!(!target.path.exists());

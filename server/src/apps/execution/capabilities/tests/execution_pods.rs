@@ -394,7 +394,7 @@ fn tool_results(run: &aidash_server::domain::Run) -> Vec<(String, Value)> {
 		.events()
 		.filter_map(|event| match event {
 			aidash_server::context::ContextEvent::Tool { call, result, .. } => {
-				Some((call.name.clone(), result.clone()))
+				Some((call.name.clone(), common::tool_receipt(result)))
 			}
 			_ => None,
 		})

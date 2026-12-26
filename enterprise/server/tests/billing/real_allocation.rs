@@ -1310,18 +1310,34 @@ async fn actual_allocation_receipts_reach_frozen_usage_before_independent_ack(
 	let authority = dispatch.call(&d, "shell", json!({"expected_revision":third_done["revision"],"command":"printf 'authority active\\n'; sleep 110"})).await;
 	let authority_id: Uuid = serde_json::from_value(authority["operation_id"].clone()).unwrap();
 	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime as _;
-	let commands = aidash_integrations::runner::RunnerHttp {
+	let commands = std::sync::Arc::new(aidash_integrations::runner::RunnerHttp {
 		directory: Some(std::sync::Arc::new(d.federation.store.clone())),
 		placement: None,
 		endpoint: runner.endpoint.clone(),
 		tls: aidash_integrations::runner::RunnerTls::default(),
+	});
+	// The Runner is asked on a task of its own. This phase holds the capacity
+	// lock while it polls, and a provider call may not start on a task that
+	// holds a transaction (ADR 0224).
+	let command_result = async || {
+		let commands = commands.clone();
+		tokio::spawn(aidash_server::database::run_owner(
+			aidash_server::database::run_root(async move |outside| {
+				commands
+					.result(outside, &authority_id.to_string())
+					.await
+					.ok()
+			}),
+		))
+		.await
+		.unwrap()
 	};
 	let authority_native = eventually(
 		&worker,
 		&recorder,
 		"authority-loss Task command is running",
 		async || {
-			let native = commands.result(&authority_id.to_string()).await.ok()?;
+			let native = command_result().await?;
 			assert_eq!(native.operation_id, authority_id.to_string());
 			(native.status == "running" && native.pod_uid.is_some()).then_some(native)
 		},
@@ -1391,7 +1407,7 @@ async fn actual_allocation_receipts_reach_frozen_usage_before_independent_ack(
 		"authority withdrawal requests cancellation and native writer stops",
 		async || {
 			let row = operation(&d, &dispatch.tenant, authority_id).await;
-			let native=commands.result(&authority_id.to_string()).await.ok()?;
+			let native = command_result().await?;
 assert_eq!(only(&json!(native), &["operation_id","run_id","scratch_space_id","pod_uid"]),authority_binding);
 (matches!(row["state"].as_str(),Some("cancelling"|"withdrawn"))
  && row["result"]["error"]=="AUTHORITY_WITHDRAWN"

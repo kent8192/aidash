@@ -109,7 +109,7 @@ pub(crate) async fn active(
 					.iter()
 					.any(|part| !phase2::confirmed_sections(part).is_empty()))
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Conflict("memory document is out of date".into()));
 		}
 		return Ok(vec![]);
 	}
@@ -150,7 +150,7 @@ pub(crate) async fn active(
 	if sections.is_empty() {
 		Ok(found)
 	} else {
-		Err(Error::Forbidden)
+		Err(Error::Conflict("memory document is out of date".into()))
 	}
 }
 
@@ -174,7 +174,9 @@ pub(crate) async fn ensure_interactive(
 		.map_err(FrameworkError::from)?
 		.is_empty()
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	}
 	if let Some(id) = task
 		&& Task::objects()
@@ -185,7 +187,9 @@ pub(crate) async fn ensure_interactive(
 			.pop()
 			.is_none_or(|t| t.started_by_duty.is_some())
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	}
 	Ok(())
 }
@@ -203,9 +207,13 @@ async fn thread_boundary(
 		.await
 		.map_err(FrameworkError::from)?
 		.pop()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 	if row.deleted_at.is_some() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	if row.node_readable {
 		return Ok(Publication::Node(NodeName::parse(&row.node)?));
@@ -240,17 +248,27 @@ async fn thread_boundary(
 	})
 }
 
-/// Whether a Run called an external service or read app data. No one recorded
-/// who may see such content, so it never leaves the reader's own memory. The
-/// same rule blocks Episode Promotion.
+/// Whether a Run called an external service, read app data, or recorded Drive
+/// prefix/snapshot dependencies. No one recorded who may see such content, so
+/// it never leaves the reader's own memory. The same rule blocks Episode
+/// Promotion.
 async fn read_outside(tx: &mut native::Transaction, tenant: &str, run: Uuid) -> Result<bool> {
 	let Some(record) = load_run(tx, tenant, run).await? else {
 		return Ok(true);
 	};
+	let has_drive_prefix_dep = !crate::apps::drives::models::DriveReadDependenciesRow::objects()
+		.filter(crate::apps::drives::models::DriveReadDependenciesRow::field_tenant().eq(tenant))
+		.filter(crate::apps::drives::models::DriveReadDependenciesRow::field_run_id().eq(run))
+		.limit(1)
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(FrameworkError::from)?
+		.is_empty();
 	Ok(
 		external_memory::RunSources::load_with_tx(&mut **tx, &record)
 			.await?
 			.has_external_invocation
+			|| has_drive_prefix_dep
 			|| native::query(
 				&Query::select()
 					.column(Alias::new("id"))
@@ -285,6 +303,15 @@ pub(crate) struct Inputs {
 /// The Run that a source in the reader's own memory was learned from. What that
 /// Run had read is not part of the source, so its boundary has to be derived.
 fn origin_run(subject: &str, source: &Source) -> Result<Option<Uuid>> {
+	if source.source_kind == "memory_edit"
+		&& source.scope_kind == "personal"
+		&& source.metadata.0["owner_subject"] == subject
+		&& source.metadata.0["publishable"] == true
+	{
+		let run: Uuid = serde_json::from_value(source.metadata.0["run_id"].clone())
+			.map_err(|_| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible))?;
+		return Ok(Some(run));
+	}
 	let origin = &source.metadata.0["origin"];
 	if source.source_kind == "drive"
 		|| origin["scope"]
@@ -293,11 +320,13 @@ fn origin_run(subject: &str, source: &Source) -> Result<Option<Uuid>> {
 			))) {
 		return Ok(None);
 	}
-	let run: Option<Uuid> =
-		serde_json::from_value(origin["origin_run_id"].clone()).map_err(|_| Error::Forbidden)?;
+	let run: Option<Uuid> = serde_json::from_value(origin["origin_run_id"].clone())
+		.map_err(|_| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible))?;
 	// Only a message or an answer that a person wrote has no Run behind it.
 	if run.is_none() && !matches!(source.source_kind.as_str(), "message" | "response") {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	Ok(run)
 }
@@ -323,8 +352,9 @@ async fn publication(
 			MemoryScope::Personal(PersonalOwner::Subject(owner))
 				if owner == subject && source.source_kind != "drive" =>
 			{
-				let thread = serde_json::from_value(meta["thread_id"].clone())
-					.map_err(|_| Error::Forbidden)?;
+				let thread = serde_json::from_value(meta["thread_id"].clone()).map_err(|_| {
+					Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
+				})?;
 				thread_boundary(tx, tenant, thread, subject).await?
 			}
 			_ => Publication::Restricted,
@@ -332,9 +362,9 @@ async fn publication(
 	}
 	Ok(match source.scope_kind.as_str() {
 		"tenant" => Publication::Tenant,
-		"node" => Publication::Node(NodeName::parse(
-			meta["node"].as_str().ok_or(Error::Forbidden)?,
-		)?),
+		"node" => Publication::Node(NodeName::parse(meta["node"].as_str().ok_or(
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
+		)?)?),
 		"personal" if meta["owner_subject"] == subject && meta["publishable"] == true => {
 			Publication::Own
 		}
@@ -419,7 +449,9 @@ impl Inputs {
 				.map_err(FrameworkError::from)?
 			{
 				if source.do_not_relearn {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotVisible,
+					));
 				}
 				if source.status == "revoked" {
 					continue;
@@ -507,7 +539,9 @@ impl Inputs {
 				.is_none_or(|d| {
 					d.revision < revision || d.revoked && (d.doc_kind != "index" || refs.is_empty())
 				}) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				));
 			}
 			self.record_delivery(subject, scope, refs);
 		}
@@ -544,7 +578,9 @@ impl Inputs {
 				continue;
 			}
 			if self.origin && self.runs.len() > MAX_RUN_WALK {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				));
 			}
 			self.direct(&mut **tx, tenant, subject, "run", run).await?;
 			self.delivered(&mut **tx, tenant, subject, run, false)
@@ -569,7 +605,9 @@ impl Inputs {
 						let file = drives::load_sources(&mut **tx, tenant, &[id])
 							.await?
 							.pop()
-							.ok_or(Error::Forbidden)?;
+							.ok_or(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::NotVisible,
+							))?;
 						runs.extend(file.producer());
 					}
 					_ => {}
@@ -606,7 +644,9 @@ impl Inputs {
 			.scalar_all(&mut **tx)
 			.await?;
 		if found.len() != threads.len() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		// A deletion takes the full row lock. Ordinary updates of a Thread go on.
 		let held = lock_order::locked_ids(
@@ -624,7 +664,9 @@ impl Inputs {
 		}
 		match drives::hold_files(tx, tenant, &self.drive_entries).await? {
 			drives::Hold::Held => Ok(()),
-			drives::Hold::Deleted => Err(Error::Forbidden),
+			drives::Hold::Deleted => Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			)),
 			drives::Hold::Busy => Err(busy()),
 		}
 	}
@@ -696,7 +738,9 @@ impl Inputs {
 		let reader = [subject.to_owned()];
 		let mut authority = Authority::load(tx, tenant, &refs, false).await?;
 		if !authority.permits(&reader, None, &refs) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
 		}
 		if !self.origin {
 			authority = Authority::try_hold(tx, tenant, &refs).await?;
@@ -717,13 +761,21 @@ impl Inputs {
 		let mut origins = vec![];
 		for r in refs {
 			let boundary = if let Some(id) = r.grant_id {
-				match authority.grant_scope(id).ok_or(Error::Forbidden)? {
+				match authority.grant_scope(id).ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))? {
 					("tenant", _) => Publication::Tenant,
 					("node", Some(node)) => Publication::Node(NodeName::parse(node)?),
-					_ => return Err(Error::Forbidden),
+					_ => {
+						return Err(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotVisible,
+						));
+					}
 				}
 			} else {
-				let source = stored.get(&r.source_id).ok_or(Error::Forbidden)?;
+				let source = stored.get(&r.source_id).ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))?;
 				match publication(&mut **tx, tenant, subject, source).await? {
 					Publication::Restricted => Publication::Restricted,
 					own => match origin_run(subject, source) {
@@ -753,7 +805,7 @@ impl Inputs {
 				Ok(()) => self.boundaries.extend(behind.boundaries),
 				// Gone, withdrawn or no longer readable. The reader keeps the
 				// source, but nobody can show that it may be published.
-				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+				Err(Error::ForbiddenBecause(_)) => {
 					self.boundaries.push(Publication::Restricted);
 				}
 				Err(error) => return Err(error),
@@ -888,7 +940,9 @@ pub(crate) async fn persist(
 				document_id: replaced.first().map_or(doc.id, |a| a.row.document_id),
 				stable_section_id: section.clone(),
 				exact_wording: edit.wording(&doc.body)?.into(),
-				applicability: edit.applicability.clone().ok_or(Error::Forbidden)?,
+				applicability: edit.applicability.clone().ok_or_else(|| {
+					Error::Invalid("memory edit applicability is required".into())
+				})?,
 				author_subject: reader.subject.into(),
 				confirmed_by: actor.into(),
 				confirmed_at: now,

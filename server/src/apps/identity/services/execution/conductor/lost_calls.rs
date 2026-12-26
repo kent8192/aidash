@@ -3,6 +3,7 @@
 //! its request key, so a Migration reads the answer for exactly that call.
 use super::{Access, Error, Federation, Result, Run, WorkerAuthority, requests};
 use crate::apps::execution::models::{HumanRequest, Invocation, LostOutcome, RunInput};
+use aidash_domain::coordination::request::RequestRefusal;
 use aidash_domain::lost_call::ANSWER_FORMAT;
 
 impl WorkerAuthority {
@@ -36,11 +37,8 @@ async fn ask(
 	prompt: &str,
 	key: &str,
 ) -> Result<aidash_domain::HumanRequest> {
-	let unknown = || {
-		Error::Refused(format!(
-			"{call} is no call of this Card that waits for a person: name the uncertain_call exactly as migrate_item listed it."
-		))
-	};
+	let unknown =
+		|| Error::ToolRefused(RequestRefusal::NotAwaitingPerson { words: call.into() }.refused());
 	let caller = Invocation::run_of(&mut **access.tx, call)
 		.await?
 		.ok_or_else(unknown)?;
@@ -58,14 +56,14 @@ async fn ask(
 	// A repeat of this very call returns the request it opened.
 	if !asked.iter().any(|question| question.key == request_key) {
 		if asked.iter().any(|question| question.confirmed().is_some()) {
-			return Err(Error::Refused(format!(
-				"A person already confirmed what became of call {call}. Go on with migrate_item."
-			)));
+			return Err(Error::ToolRefused(
+				RequestRefusal::AlreadyConfirmed { words: call.into() }.refused(),
+			));
 		}
 		if asked.iter().any(|question| question.response.is_none()) {
-			return Err(Error::Refused(format!(
-				"A person is already asked what became of call {call}. Wait for that answer."
-			)));
+			return Err(Error::ToolRefused(
+				RequestRefusal::AlreadyAsked { words: call.into() }.refused(),
+			));
 		}
 	}
 	let prompt = format!(

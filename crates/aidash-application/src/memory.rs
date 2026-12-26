@@ -134,7 +134,9 @@ impl Engine<'_> {
 			|| self.provider.version != memory_defaults::VERSION
 			|| !source.is_versioned_learning_source()
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let bounds = &self.policy.bounds;
 		if text.trim().is_empty() || text.len() > bounds.max_input_bytes {

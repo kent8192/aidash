@@ -1,5 +1,9 @@
 //! Channel use cases preserve admission, visibility, replay, and write ordering.
-use crate::{Error, Result, ports::channels::ChannelScope};
+use crate::{
+	Error, Result,
+	ports::channels::{AttachmentLink, ChannelScope},
+};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	nonempty,
 	threads::channels::*,
@@ -52,6 +56,16 @@ pub async fn post(
 		nonempty(input.content, "message")?;
 	}
 	let attachment_digest = digest_ids(input.attachment_ids)?;
+	// The files are locked before the message takes the Thread's audience lock,
+	// which ranks after them (ADR 0256); `attach` judges them.
+	let records = if input.attachment_ids.is_empty() {
+		Vec::new()
+	} else {
+		let principal = scope.principal();
+		scope
+			.attachment_links(thread, input.attachment_ids, &principal)
+			.await?
+	};
 	let sender = scope.sender();
 	let key = format!(
 		"channel:{thread}:{}:{}",
@@ -90,7 +104,7 @@ pub async fn post(
 			.record_citations(thread, message.id, input.citations)
 			.await?
 	};
-	let attachments = attach(scope, thread, message.id, input.attachment_ids).await?;
+	let attachments = attach(scope, thread, message.id, input.attachment_ids, records).await?;
 	// A posted image enters the Thread index with the message, under the
 	// poster's authority (#622 decision 2).
 	if attachments
@@ -112,12 +126,12 @@ async fn attach(
 	thread: Uuid,
 	message: Uuid,
 	ids: &[Uuid],
+	records: Vec<AttachmentLink>,
 ) -> Result<Vec<ChannelAttachment>> {
 	if ids.is_empty() {
 		return Ok(vec![]);
 	}
 	let principal = scope.principal();
-	let records = scope.attachment_links(thread, ids, &principal).await?;
 	if records.len() != ids.len() {
 		return Err(Error::NotFound("attachment unavailable".into()));
 	}
@@ -260,7 +274,7 @@ pub async fn describe(
 	}
 	if attachment.uploaded_by != scope.principal() {
 		return Err(if attachment.message_id.is_some() {
-			Error::Forbidden
+			Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)
 		} else {
 			Error::NotFound("attachment unavailable".into())
 		});

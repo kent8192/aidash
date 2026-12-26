@@ -89,8 +89,7 @@ pub async fn output_visible<S: SourceReadScope + ?Sized>(scope: &mut S, id: Uuid
 	}
 	match result {
 		Err(
-			Error::Forbidden
-			| Error::ForbiddenBecause(_)
+			Error::ForbiddenBecause(_)
 			| Error::Unauthorized
 			| Error::NotFound(_)
 			| Error::RemoteSemantic(_),

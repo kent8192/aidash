@@ -5,6 +5,7 @@ use aidash_capability::{
 	InMemorySigner,
 	federation::{FederationClaims, body_digest},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	identity::peer_mapping::Mapping,
 	nodes::{
@@ -451,11 +452,23 @@ async fn another_tenant_inside_the_deployment_needs_a_registration_and_a_mapping
 
 	world.register(sender.clone(), Counterpart::SameDeployment, true);
 	let unmapped = accept(local(sender.clone(), "alice"), &digest(), &world).await;
-	assert!(matches!(unmapped, Err(Error::Forbidden)), "{unmapped:?}");
+	assert!(
+		matches!(
+			unmapped,
+			Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+		),
+		"{unmapped:?}"
+	);
 
 	world.map(sender.clone(), "alice", false);
 	let disabled = accept(local(sender.clone(), "alice"), &digest(), &world).await;
-	assert!(matches!(disabled, Err(Error::Forbidden)), "{disabled:?}");
+	assert!(
+		matches!(
+			disabled,
+			Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+		),
+		"{disabled:?}"
+	);
 
 	world.mappings.clear();
 	world.map(sender.clone(), "alice", true);
@@ -518,7 +531,7 @@ async fn within_a_tenant_the_policy_decides_and_nothing_is_registered() {
 	world.may_use = false;
 	assert!(matches!(
 		accept(local(sender, "alice"), &digest(), &world).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 }
 
@@ -677,7 +690,10 @@ async fn an_unregistered_sender_and_a_missing_mapping_differ_only_after_the_sign
 		&world,
 	)
 	.await;
-	assert!(matches!(unmapped, Err(Error::Forbidden)));
+	assert!(matches!(
+		unmapped,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+	));
 }
 
 // Owner-boundary regression: a valid successor request must reach admission
@@ -768,7 +784,10 @@ async fn rejected_successor_requests_never_replace_receiving_trust() {
 		let result = accept(inbound, &digest(), &world).await;
 		if refusal == "mapping" {
 			assert!(
-				matches!(result, Err(Error::Forbidden)),
+				matches!(
+					result,
+					Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+				),
 				"{refusal}: {result:?}"
 			);
 		} else {
@@ -854,7 +873,13 @@ async fn a_request_refused_for_another_reason_records_no_jti() {
 		&world,
 	)
 	.await;
-	assert!(matches!(unmapped, Err(Error::Forbidden)), "{unmapped:?}");
+	assert!(
+		matches!(
+			unmapped,
+			Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+		),
+		"{unmapped:?}"
+	);
 	// A token for another audience fails its claims binding before any record.
 	let wrong_audience = accept(
 		token(&signer, &sender, "alice", |claims| {

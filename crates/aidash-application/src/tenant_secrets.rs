@@ -7,6 +7,7 @@ use crate::{
 	provider_credentials::{Store, settle_versions},
 };
 use aidash_capability::tenant_secret::{Attach, Destination, SecretSubject};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::tenant_secrets::{self, State, TenantSecret, UNAVAILABLE};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -269,7 +270,7 @@ pub fn forward_rest(endpoint: &str) -> Result<String> {
 pub fn connection_forward_rest(resource: &str, destination: &Destination) -> Result<String> {
 	let url = Url::parse(resource).map_err(|_| Error::Invalid("invalid MCP resource".into()))?;
 	if url.origin().ascii_serialization() != destination.origin {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
 	let prefix = &destination.path_prefix;
 	if url.path().trim_end_matches('/') == prefix.trim_end_matches('/') {
@@ -278,7 +279,7 @@ pub fn connection_forward_rest(resource: &str, destination: &Destination) -> Res
 	url.path()
 		.strip_prefix(prefix)
 		.map(str::to_owned)
-		.ok_or(Error::Forbidden)
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 }
 
 /// What an invocation records about the Tenant Secret it carried. The value
@@ -369,7 +370,14 @@ pub fn personal_error_value(error: &Error) -> Option<serde_json::Value> {
 		return None;
 	};
 	let value: serde_json::Value = serde_json::from_str(message).ok()?;
-	(value["error"] == UNAVAILABLE && value["hint"].is_string()).then_some(value)
+	if value["error"] != UNAVAILABLE {
+		return None;
+	}
+	let hint = value["hint"].as_str()?.to_owned();
+	Some(
+		aidash_domain::tool::outside::OutsideRefusal::SecretUnavailable { hint: Some(hint) }
+			.mark(aidash_domain::tool::outside::Ended::Refused, value),
+	)
 }
 
 pub struct Service {
@@ -557,7 +565,10 @@ impl Service {
 		result
 	}
 	fn fingerprint(&self, tenant: &str, value: &SecretString) -> Result<(String, String)> {
-		let key = self.fingerprint_key.as_ref().ok_or(Error::Forbidden)?;
+		let key = self
+			.fingerprint_key
+			.as_ref()
+			.ok_or_else(|| Error::Internal("no fingerprint key is configured".into()))?;
 		// Independent Tenant keys, and a domain separator of their own, so a
 		// Tenant Secret never shares a Fingerprint with Key Material.
 		let mut tenant_key = Hmac::<Sha256>::new_from_slice(key.expose_secret().as_bytes())

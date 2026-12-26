@@ -3,6 +3,7 @@
 //! A delivery is bound to a Remote Grant and the admission that grant started, exactly as a Home
 //! command is. The Home checks the grant, Binding and Task before staging files for the Thread.
 use crate::{Error, Result, ports::authorization::commands::RemoteCommandScope};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	Task, TaskStatus,
 	federation::{
@@ -50,9 +51,12 @@ pub async fn verify(
 	if !matches!(tool, "thread_message" | "completion_attachments") {
 		return Err(Error::Invalid("unknown delivery tool".into()));
 	}
-	let bound = scope.binding(who.grant_id).await?.ok_or(Error::Forbidden)?;
+	let bound = scope
+		.binding(who.grant_id)
+		.await?
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	if bound.admission_id != who.admission_id {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	// The Home stores what a delivery carries itself, so its own Request must name the tool the
 	// Run called, whatever the receiving Node checked (ADR 0139, decision 1).
@@ -74,7 +78,7 @@ pub async fn verify(
 	let task = scope.task(bound.task_id).await?;
 	let owner = aidash_domain::agent_subject(who.node, who.agent, who.version);
 	if task.owner.as_deref().is_some_and(|saved| saved != owner) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	if matches!(
 		task.status,
@@ -98,7 +102,7 @@ pub fn require_home(home_node: &str, recipient: &str) -> Result<()> {
 	if home_node == recipient {
 		Ok(())
 	} else {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	}
 }
 #[cfg(test)]

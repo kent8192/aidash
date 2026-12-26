@@ -2192,7 +2192,8 @@ test("an uncertain Drive upload receipt refreshes the open folder without anothe
     }),
   ).toBeVisible();
   await expect(page.getByText("page.txt", { exact: true })).toBeVisible();
-  expect(transfers).toEqual(["POST", "PATCH"]);
+  // The last, empty PATCH waits until the server has assembled the file.
+  expect(transfers).toEqual(["POST", "PATCH", "PATCH"]);
   expect(publications).toEqual([
     { upload_id: id, path: "page.txt", base_version: "new", index: true },
   ]);

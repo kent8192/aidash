@@ -36,9 +36,19 @@ impl Passes {
 
 	/// Run one pass and record its outcome. A slow pass is reported, never cancelled:
 	/// a pass may legitimately hold a long Runner call or an unbounded batch.
-	pub async fn run<T>(&mut self, pass: impl Future<Output = Result<T>>) {
-		let result = self.watched(pass).await;
-		self.record(result.map(drop));
+	///
+	/// The pass goes on the heap before the first wait. Inside the future of its
+	/// loop it would lie on the startup stack several times while that loop is
+	/// spawned (#1665).
+	pub fn run<'a, T: 'a>(
+		&'a mut self,
+		pass: impl Future<Output = Result<T>> + 'a,
+	) -> impl Future<Output = ()> + 'a {
+		let pass = Box::pin(pass);
+		async move {
+			let result = self.watched(pass).await;
+			self.record(result.map(drop));
+		}
 	}
 
 	/// Wait for the next pass, or until the loop is asked to stop.

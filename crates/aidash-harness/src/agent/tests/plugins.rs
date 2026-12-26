@@ -302,6 +302,7 @@ fn plugin_call(fixture: &mut Fixture, read_only: bool) -> ToolCall {
 		outputs: Mutex::new([json!({"content": []})].into()),
 		invocations: Mutex::new(0),
 		keys: Mutex::new(vec![]),
+		record: Mutex::new(CallRecord::Unknown),
 	});
 	let state = state(fixture);
 	state.custom = BTreeMap::from([(ALIAS.to_owned(), tool)]);
@@ -354,7 +355,7 @@ async fn a_rejected_call_returns_to_the_model_and_the_run_goes_on(mut fixture: F
 	assert!(matches!(
 		saved.context.events().last(),
 		Some(ContextEvent::Tool { result, .. })
-			if *result == json!({"error":"node_id \"x\" does not name this Node"})
+			if *result == refused_with("node_id \"x\" does not name this Node")
 	));
 	assert!(matches!(&saved.state, RunState::ToolCall(state) if state.cursor == 1));
 	assert_ne!(fixture.run.control, RunControl::Paused);

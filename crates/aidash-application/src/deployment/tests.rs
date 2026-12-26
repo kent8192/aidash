@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::deployment::DeploymentInventory;
 use async_trait::async_trait;
 use rstest::rstest;
@@ -32,7 +33,10 @@ async fn subject_authority_is_rejected_before_any_external_observation(#[case] e
 	// Act
 	let result = service.status(&principal).await;
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
+	));
 	assert_eq!(observer.0.load(Ordering::SeqCst), 0);
 }
 

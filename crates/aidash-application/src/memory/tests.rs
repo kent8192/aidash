@@ -97,7 +97,9 @@ async fn learn(
 			if self.0 {
 				Ok(())
 			} else {
-				Err(Error::Forbidden)
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				))
 			}
 		}
 	}
@@ -238,7 +240,7 @@ async fn learning_refuses_unauthorized_input_before_the_model_call() {
 		(memory_defaults::MEMORY_ID, run, true),
 	] {
 		let (learned, calls) = learn(provider, source, authorized, false).await;
-		assert!(matches!(learned, Err(Error::Forbidden)));
+		assert!(matches!(learned, Err(Error::ForbiddenBecause(_))));
 		assert_eq!(calls, 0);
 	}
 }

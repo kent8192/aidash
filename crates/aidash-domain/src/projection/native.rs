@@ -4,6 +4,7 @@
 //!
 //! The harness builds this IR; `ModelRequest::input_body` gives it its
 //! canonical chat serialization, which transport and request budgeting share.
+use crate::agent_result::{CapabilityNotice, GoalNotice, Notify};
 use crate::context::{Context, ContextEvent, EvidenceItem, HistoryEntry, STABLE_KEYS};
 use crate::provider::ToolCall;
 use crate::{Error, Result};
@@ -709,6 +710,29 @@ pub fn record_step_state(context: &mut Context, pinned: &Value) -> bool {
 	true
 }
 
+/// How an open marker reads. A requirement Aidash enforces is its notice, rendered here
+/// from the typed value the history holds.
+fn marker_value(marker: &ContextEvent) -> Value {
+	let mut value = serde_json::to_value(marker).expect("serializable marker");
+	let notice = match marker {
+		ContextEvent::CitationCorrectionRequired { invalid, .. } => {
+			GoalNotice::CitationsNotReceived {
+				invalid: invalid.clone(),
+			}
+			.notice()
+		}
+		ContextEvent::UnassignedTasksTold { tasks } => GoalNotice::TasksUnassigned {
+			tasks: tasks.clone(),
+		}
+		.notice(),
+		ContextEvent::TaskLayerNotice { notice, .. } => notice.notice(),
+		ContextEvent::GoalFeedback { notice } => notice.notice(),
+		_ => return value,
+	};
+	value["notice"] = Value::String(notice.render());
+	value
+}
+
 /// The step state of `pinned` with the open `markers`, or `None` when it has
 /// nothing to say.
 fn step_state(
@@ -728,7 +752,7 @@ fn step_state(
 					if *through_seq <= summarized_through
 			)
 		})
-		.map(|marker| serde_json::to_value(marker).expect("serializable marker"))
+		.map(|marker| marker_value(marker))
 		.collect::<Vec<_>>();
 	let mut state = serde_json::Map::new();
 	if let Some(task) = pinned.get("task")
@@ -1122,7 +1146,7 @@ fn single<'a>(
 					Some(entry.seq),
 					json!({
 						"notice": notice,
-						"check_before_use": "A person deleted the quoted fact as wrong. Re-check work that relied on it. Use a marked fact only if it does not depend on the deleted fact.",
+						"aidash": CapabilityNotice::MemoryDeleted.notice().render(),
 					}),
 				),
 			});

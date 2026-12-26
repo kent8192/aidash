@@ -602,7 +602,8 @@ impl RemoteToolLists<'_> {
 /// as soon as any of its tools is blocked, so the card never offers more than
 /// `scoped/tools/discover` does. Sorted, without duplicates.
 pub fn blocked_core_capabilities(block: &ToolList) -> Vec<&'static str> {
-	use crate::tool::contract::{ALL_BUILTINS, CorePermission, builtin_contract};
+	use crate::tool::ALL_BUILTINS;
+	use crate::tool::contract::{CorePermission, builtin_contract};
 	let mut flags: Vec<&'static str> = ALL_BUILTINS
 		.iter()
 		.filter(|name| block.matches(name))

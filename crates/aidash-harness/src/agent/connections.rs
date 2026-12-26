@@ -3,6 +3,43 @@ use super::*;
 use aidash_application::connection_wait::{Need, Policy};
 use aidash_domain::run_state::{ConnectionCallState, ConnectionWait};
 
+/// A call refused for want of a connection. It offers `connection_request` when the Run has it
+/// and has a person to ask; without one that call cannot succeed (ADR 0258).
+pub(super) async fn refused(
+	run: &Run,
+	tools: &Tools,
+	guard: Option<&dyn ExecutionAuthority>,
+	cause: &aidash_domain::agent_plugin::ConnectionCause,
+) -> Result<Outcome> {
+	let mut request = boundary::means(run, tools, BuiltinTool::ConnectionRequest);
+	if request.is_some() {
+		let person = match guard {
+			Some(guard) => guard.connection_mode(run).await?.is_some(),
+			None => false,
+		};
+		request = request.filter(|_| person);
+	}
+	Ok(Outcome::Refused(boundary::connection_refused(
+		cause, request,
+	)))
+}
+
+/// The refusal the journal row holds, read back from the checkpoint.
+pub(super) async fn checkpointed(
+	run: &Run,
+	tools: &Tools,
+	guard: Option<&dyn ExecutionAuthority>,
+) -> Result<Outcome> {
+	let cause = run
+		.state
+		.tool()?
+		.connection
+		.as_ref()
+		.and_then(|state| state.cause.as_ref())
+		.ok_or_else(|| Error::Conflict("typed connection refusal was not checkpointed".into()))?;
+	refused(run, tools, guard, cause).await
+}
+
 pub(super) struct RefusedCall<'a> {
 	pub call: &'a aidash_domain::provider::ToolCall,
 	pub tool: &'a dyn ExecutionTool,
@@ -65,8 +102,7 @@ impl Executor<'_> {
 		run: &mut Run,
 		token: Uuid,
 		refused: RefusedCall<'_>,
-		mut output: Value,
-	) -> Result<Option<Value>> {
+	) -> Result<bool> {
 		let RefusedCall {
 			call,
 			tool,
@@ -75,7 +111,7 @@ impl Executor<'_> {
 		} = refused;
 		// Only the trusted external-tool contract can turn these codes into a replay.
 		if !tool.contract().behavior.tenant_tool_call() {
-			return Ok(Some(output));
+			return Ok(false);
 		}
 		let Some(cause) = run
 			.state
@@ -84,24 +120,24 @@ impl Executor<'_> {
 			.as_ref()
 			.and_then(|state| state.cause.as_ref())
 		else {
-			return Ok(Some(output));
+			return Ok(false);
 		};
 		let Some(mut need) = Need::from_cause(cause, &call.name) else {
-			return Ok(Some(output));
+			return Ok(false);
 		};
 		need.scopes.extend(tool.connection_scopes());
 		need.scopes.sort();
 		need.scopes.dedup();
 		let Some(guard) = guard else {
-			return Ok(Some(output));
+			return Ok(false);
 		};
 		let Some(mode) = guard.connection_mode(run).await? else {
-			return Ok(Some(output));
+			return Ok(false);
 		};
+		// A person who is not asked leaves the refusal as the call's result, which offers
+		// `connection_request`.
 		if matches!(mode, ApprovalMode::DontAsk | ApprovalMode::Bypass) {
-			output["hint"] =
-				json!("call connection_request if the task cannot continue without it");
-			return Ok(Some(output));
+			return Ok(false);
 		}
 		if run
 			.state
@@ -110,7 +146,7 @@ impl Executor<'_> {
 			.as_ref()
 			.is_some_and(|state| state.resolved)
 		{
-			return Ok(Some(output));
+			return Ok(false);
 		}
 		guard.action("human.request", "run", run.id).await?;
 		let home = self.environment.home(run);
@@ -127,7 +163,6 @@ impl Executor<'_> {
 			.tool_mut()?
 			.connection
 			.get_or_insert_with(ConnectionCallState::default);
-		state.refused = Some(output.clone());
 		let waited = state.waited_millis.max(
 			run.state
 				.tool()?
@@ -158,7 +193,7 @@ impl Executor<'_> {
 		run.state = RunState::Waiting(Box::new(WaitingState::Human {
 			request_id: request.id,
 			answer_by: Some(deadline),
-			resume: ResumeState::ToolCall(Box::new(run.state.tool()?.clone())),
+			resume: ResumeState::ToolCall(boundary::suspended(run)?),
 		}));
 		self.environment
 			.store()
@@ -168,7 +203,7 @@ impl Executor<'_> {
 				aidash_domain::run_state::RunEventKind::ConnectionWaiting,
 			)
 			.await?;
-		Ok(None)
+		Ok(true)
 	}
 
 	pub(super) async fn builtin_connection_wait(
@@ -303,8 +338,13 @@ impl Executor<'_> {
 			}
 		}
 		if let Some(call) = pending.call {
-			run.context
-				.push(ContextEvent::tool(call, json!({"connected":connected})));
+			let answer = AgentResult::Done {
+				data: json!({"connected":connected}),
+			};
+			run.context.push(ContextEvent::tool(
+				call,
+				boundary::sealed(answer, false, boundary::waited(run))?,
+			));
 		} else if !matches!(
 			waiting,
 			WaitingState::Human {

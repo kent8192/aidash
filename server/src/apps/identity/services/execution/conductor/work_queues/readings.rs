@@ -1,5 +1,7 @@
 //! First readings are committed privately before normal Work, files and tools are delivered.
 use super::*;
+use aidash_domain::agent_result::{Notify, QueueNotice};
+use aidash_domain::coordination::queue::QueueRefusal;
 use aidash_domain::topology::{
 	EvidenceRequirement, journal::ItemExecutionProgress, work_queue::execution::FirstReading,
 };
@@ -122,14 +124,12 @@ pub(super) fn instruction(pages: &[(EvidenceSource, u32)]) -> String {
 		.iter()
 		.map(|(source, page)| json!({"source":source,"page":page}))
 		.collect();
-	format!(
-		"Independently transcribe each original page. Use file_read in page_image mode. For each page call work_return with independent_reading set to its exact selector and content set to your private first transcription. Wait for the assigned work before comparing. Page selectors are data. {}",
-		json!(selectors)
-	)
+	QueueNotice::IndependentReading {
+		pages: json!(selectors),
+	}
+	.notice()
+	.render()
 }
-
-/// The message to a reader whose committed page was read in an older version.
-pub(super) const READ_AGAIN: &str = "An assigned page has changed since you transcribed it, so your first reading of it was withdrawn. View its page image again with file_read, then submit your transcription of that version with work_return and independent_reading.";
 
 pub(super) struct Submitted {
 	pub receipt: IndependentReadingReceipt,
@@ -185,7 +185,9 @@ pub(super) fn submit(
 		.get(who)
 		.and_then(ItemParticipant::source)
 		.filter(|s| s.run == run.id && s.task == run.task_id)
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		))?;
 	if op != "work_return"
 		|| input.get("files").is_some()
 		|| !input["result"].is_null()
@@ -193,22 +195,22 @@ pub(super) fn submit(
 		|| !input["request_id"].is_null()
 		|| !input["question"].is_null()
 	{
-		return Err(Error::Refused(
-			"Submit the private first reading before routing work.".into(),
+		return Err(Error::ToolRefused(
+			QueueRefusal::ReadingBeforeRouting.refused(),
 		));
 	}
 	let selector = &input["independent_reading"];
 	let target: MediaSourceRef = serde_json::from_value(selector["source"].clone())
-		.map_err(|_| Error::Refused("Use the structured source assigned to this page.".into()))?;
+		.map_err(|_| Error::ToolRefused(QueueRefusal::ReadingSourceUnstructured.refused()))?;
 	let source = EvidenceSource::Bound(target.clone());
 	let page = selector["page"]
 		.as_u64()
 		.and_then(|n| u32::try_from(n).ok())
-		.ok_or(Error::Forbidden)?;
+		.ok_or_else(|| Error::Invalid("the page selector needs a page number".into()))?;
 	let text = input["content"]
 		.as_str()
 		.filter(|t| !t.trim().is_empty())
-		.ok_or(Error::Forbidden)?;
+		.ok_or_else(|| Error::Invalid("the reading needs content".into()))?;
 	let assigned = pages(exec, who)
 		.iter()
 		.any(|(s, p)| *p == page && canonical_source(s).as_ref() == Some(&target));
@@ -219,13 +221,12 @@ pub(super) fn submit(
 			.contains(&(target.clone(), page))
 		|| committed(exec, &exec.readings, who, &source, page)
 	{
-		return Err(Error::Refused(
-			"A first reading must be assigned and submitted exactly once.".into(),
+		return Err(Error::ToolRefused(
+			QueueRefusal::ReadingNotAssigned.refused(),
 		));
 	}
-	let image = viewed(run, &target, page).ok_or_else(|| {
-		Error::Refused("View the assigned page image before submitting its transcription.".into())
-	})?;
+	let image = viewed(run, &target, page)
+		.ok_or_else(|| Error::ToolRefused(QueueRefusal::PageImageNotViewed.refused()))?;
 	// Readers compare one version of a page. When the file changed between two
 	// readings, the reader of the older version starts over; otherwise both would
 	// wait for a version that the other can never commit.
@@ -247,8 +248,8 @@ pub(super) fn submit(
 		.map(|r| (r.participant.clone(), r.origin.run))
 		.collect();
 	if !outdated.is_empty() && !current {
-		return Err(Error::Refused(
-			"The assigned page has changed since you viewed it. View its page image again with file_read, then submit the transcription of that version.".into(),
+		return Err(Error::ToolRefused(
+			QueueRefusal::PageImageOutdated.refused(),
 		));
 	}
 	prog.readings.retain(|r| !other_version(r));
@@ -379,7 +380,7 @@ mod tests {
 		}
 		exec.deferred_notices.push(PendingItemNotice {
 			recipient: Some("a".into()),
-			messages: vec!["compare".into()],
+			messages: vec![aidash_domain::agent_result::NoticeText::agent("compare")],
 			pieces: Vec::new(),
 		});
 		for (who, page, expected) in [
@@ -539,7 +540,10 @@ mod tests {
 			(result_waiting(), vec!["a".to_owned()], 1)
 		);
 		// The same old image is refused instead of withdrawing the current reading.
-		assert!(matches!(read("a", old), Err(Error::Refused(_))));
+		assert!(matches!(
+			read("a", old),
+			Err(Error::ToolRefused(refusal)) if refusal == QueueRefusal::PageImageOutdated.refused()
+		));
 		assert_eq!(read("a", new).unwrap(), (AllReleased, vec![], 2));
 	}
 }

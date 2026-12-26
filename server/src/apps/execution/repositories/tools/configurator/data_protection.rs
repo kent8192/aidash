@@ -1,13 +1,15 @@
 use super::Api;
 use crate::{Error, Result, apps::identity::serializers::data_protection::Settings};
-use aidash_domain::data_protection::DataProtection;
+use aidash_domain::{
+	coordination::configuration::ConfiguratorRefusal, data_protection::DataProtection,
+};
 use serde_json::{Value, json};
 
 fn proposed(input: &Value, current: DataProtection) -> Result<DataProtection> {
 	if let Some(policy) = input.get("policy") {
 		if input.as_object().is_none_or(|args| args.len() != 1) {
-			return Err(Error::Invalid(
-				"supply a policy document or individual settings".into(),
+			return Err(Error::ToolRefused(
+				ConfiguratorRefusal::PolicyOrSettingsMissing.refused(),
 			));
 		}
 		return Ok(serde_json::from_value(policy.clone())?);
@@ -25,9 +27,12 @@ fn proposed(input: &Value, current: DataProtection) -> Result<DataProtection> {
 			input[format!("forbid_{setting}")].as_bool(),
 		) {
 			(Some(allow), Some(block)) if allow == block => {
-				return Err(Error::Invalid(format!(
-					"conflicting switches for {setting}"
-				)));
+				return Err(Error::ToolRefused(
+					ConfiguratorRefusal::ConflictingSwitches {
+						words: setting.to_string(),
+					}
+					.refused(),
+				));
 			}
 			(Some(allow), _) => *forbid = !allow,
 			(_, Some(block)) => *forbid = block,
@@ -44,10 +49,12 @@ impl Api<'_> {
 			serde_json::from_value(self.call("GET", &path, Value::Null).await?)?;
 		let policy = proposed(&input, current.policy)?;
 		if policy.level < current.deployment_floor {
-			return Err(Error::Invalid(format!(
-				"Data Protection Level {:?} is below the Deployment floor {:?}",
-				policy.level, current.deployment_floor
-			)));
+			return Err(Error::ToolRefused(
+				ConfiguratorRefusal::LevelBelowFloor {
+					words: format!("{:?} {:?}", policy.level, current.deployment_floor),
+				}
+				.refused(),
+			));
 		}
 		let mut body = serde_json::to_value(policy)?;
 		let preview = format!(

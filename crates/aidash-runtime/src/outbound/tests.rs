@@ -73,7 +73,9 @@ impl OutboundRepository for Repository {
 		})
 	}
 	async fn check_withdrawn(&self, _outside: &mut OutsideTx, _: &Record) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn admit_attempt(
 		&self,
@@ -82,7 +84,9 @@ impl OutboundRepository for Repository {
 		_: chrono::DateTime<chrono::Utc>,
 		_: chrono::DateTime<chrono::Utc>,
 	) -> Result<Option<Record>> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn complete_attempt(
 		&self,
@@ -92,7 +96,9 @@ impl OutboundRepository for Repository {
 		_: &[u8],
 		_: &str,
 	) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn fail(&self, _: Uuid, message: &str) -> Result<()> {
 		assert_eq!(message, "OUTBOUND_EFFECT_UNCERTAIN");
@@ -108,8 +114,30 @@ impl OutboundTransport for Repository {
 		_: &Value,
 		_: &FetchPolicy,
 	) -> Result<(u16, Vec<u8>, String)> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
+}
+
+/// The loop would log every later refusal and never work again.
+#[rstest]
+#[tokio::test]
+async fn the_loop_ends_when_its_token_may_not_go_on() {
+	let repository = Arc::new(Repository::new(0, false));
+	let (_stop, receiver) = watch::channel(false);
+	let ended = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			outside
+				.exclusive_disposing("lost session", async || ((), false))
+				.await;
+			run(outside, repository.clone(), repository.clone(), receiver).await
+		},
+	))
+	.await;
+	assert!(matches!(ended, Err(Error::TemporaryDatabase(_))));
+	assert_eq!(repository.scans.load(Ordering::SeqCst), 1);
 }
 
 #[rstest]

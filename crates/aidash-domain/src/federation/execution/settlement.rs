@@ -485,8 +485,10 @@ mod tests {
 		let ids = vec![Uuid::from_u128(5), Uuid::from_u128(6)];
 		assert!(complete(&completion("Done.", Some(ids.clone()))));
 		// The Home names the Tasks; the executing Node may not add that itself.
-		let named = crate::unassigned::answer_with_abandoned("Done.", &saved);
-		assert!(!complete(&completion(&named, Some(ids.clone()))));
+		let mut named = completion("Done.", Some(ids.clone()));
+		named["completion"]["report"] =
+			json!([crate::unassigned::abandoned_report(&saved).unwrap()]);
+		assert!(!complete(&named));
 		// Neither is a missing list, a wrong list, an extra Task or another order.
 		assert!(!complete(&completion("Done.", None)));
 		assert!(!complete(&completion(

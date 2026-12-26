@@ -53,6 +53,8 @@ async fn pass(gate: &Gate) {
 	}
 }
 
+/// How a program ends, made when it runs.
+pub type Ending = fn() -> Execution;
 type HeldResult = Arc<Mutex<Option<(String, Arc<Hold>)>>>;
 type Proofs = Arc<Mutex<HashMap<String, (String, String, bool)>>>;
 #[derive(Clone, Default)]
@@ -88,11 +90,17 @@ pub struct Cluster {
 	pub break_copy: Arc<Mutex<Option<usize>>>,
 	pub hold_document: Arc<Mutex<Option<Arc<Hold>>>>,
 	/// How the next document programs end instead of succeeding.
-	pub document_failure: Arc<Mutex<Option<fn() -> Execution>>>,
+	pub document_failure: Arc<Mutex<Option<Ending>>>,
 	pub hold_journal: Arc<Mutex<Option<Arc<Hold>>>>,
 	pub interactive_permission: Arc<AtomicBool>,
 	pub received_permission_answers: Arc<Mutex<Vec<String>>>,
 	pub incompatible_peer: Option<&'static str>,
+	/// Override the helper manifest returned by `aidash-pod-helper manifest`.
+	pub helper_manifest: Arc<Mutex<Option<Value>>>,
+	/// Fail `aidash-pod-helper manifest` as a transient RPC outage.
+	pub fail_helper_manifest: Arc<AtomicBool>,
+	/// Replace the Pod UID when `aidash-pod-helper manifest` runs.
+	pub replace_on_helper_manifest: Arc<Mutex<Option<String>>>,
 	pub commands: Arc<Mutex<Vec<Vec<String>>>>,
 	/// How long each command run by `exec` may take, in the order they ran.
 	pub deadlines: Arc<Mutex<Vec<Duration>>>,
@@ -107,6 +115,10 @@ pub struct Cluster {
 	pub not_ready: Arc<AtomicBool>,
 	/// An ensure that checks the image of its running Pod.
 	pub image_status: Gate,
+	/// A patch in its exec, after the Runner checked the volume.
+	pub patch_exec: Gate,
+	/// The Thread wipe count the helper keeps beside its patch receipts.
+	wiped_clears: Arc<Mutex<u64>>,
 	pub pod_deletion: Gate,
 	pub pod_creation: Gate,
 	pub claim_deletion: Gate,
@@ -734,6 +746,17 @@ impl KubeTransport for Cluster {
 				.split_whitespace()
 				.next()
 				.unwrap();
+			if op == "patch" {
+				pass(&self.patch_exec).await;
+			}
+			let fenced = {
+				let mut wiped = self.wiped_clears.lock().unwrap();
+				if op == "clear_thread" {
+					let counted = payload["clears"].as_u64();
+					*wiped = (*wiped).max(counted.expect("a wipe carries its count"));
+				}
+				op == "patch" && *wiped > payload["clears"].as_u64().unwrap_or(0)
+			};
 			let result = match op {
 				"write" => json!({"size":2}),
 				"read" => json!({"data":"AP8=","size":2,"next_offset":2,"eof":true}),
@@ -748,7 +771,11 @@ impl KubeTransport for Cluster {
 				"clear_thread" => json!({"cleared":true}),
 				_ => panic!("unexpected file operation {op}"),
 			};
-			json!({"result":result})
+			if fenced {
+				json!({"error":{"code":"layer_gone"}})
+			} else {
+				json!({"result":result})
+			}
 		} else if cmd.contains("port-check") {
 			json!({"ready":self.port_busy.load(Ordering::SeqCst)})
 		} else if cmd.contains("/opt/aidash/aidash-sandbox-tools browser ctl ") {
@@ -756,7 +783,20 @@ impl KubeTransport for Cluster {
 		} else if cmd.contains(" mcp ") {
 			json!({"ready":true,"message":{"jsonrpc":"2.0","id":1,"result":{}}})
 		} else if r.command.get(1).is_some_and(|v| v == "manifest") {
-			json!({"protocol_version":"2.1.0","capabilities":["bootstrap","checkpoint","files","guest-exec","mcp_session","network-canary","prepare","probe","stop","stop-command","supervise"]})
+			if self.fail_helper_manifest.load(Ordering::SeqCst) {
+				return failed();
+			}
+			if let Some(replacement) = self.replace_on_helper_manifest.lock().unwrap().take() {
+				let mut pods = self.pods.lock().unwrap();
+				if let Some(pod) = pods.get_mut(&r.pod) {
+					pod.metadata.uid = Some(replacement);
+				}
+			}
+			self.helper_manifest
+				.lock()
+				.unwrap()
+				.clone()
+				.unwrap_or_else(|| json!({"protocol_version":"2.1.0","capabilities":["bootstrap","checkpoint","files","guest-exec","mcp_session","network-canary","prepare","probe","stop","stop-command","supervise"]}))
 		} else if cmd.contains("prune-layer") {
 			json!(true)
 		} else if cmd.contains("usage-layer") {

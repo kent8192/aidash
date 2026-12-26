@@ -2,6 +2,7 @@
 
 // Serializable contracts for harness.
 
+use crate::agent_result::{GoalNotice, PodNotice};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
@@ -43,7 +44,8 @@ impl HistoryEntry {
 			ContextEvent::Tool { media, result, .. }
 				if !ContextEvent::is_withheld_result(result)
 					&& !ContextEvent::is_elided_result(result)
-					&& result["contract"] != "aidash.context.offloaded-result/1" =>
+					&& crate::agent_result::payload(result)["contract"]
+						!= "aidash.context.offloaded-result/1" =>
 			{
 				media.as_deref()
 			}
@@ -705,42 +707,41 @@ impl Context {
 		isolated.memory_recall_digests.clear();
 		isolated.run_message_summary.clear();
 		isolated.run_message_summary_seq = 0;
-		isolated.history =
-			self.history
-				.iter()
-				.filter_map(|entry| {
-					let event = match &entry.event {
-						ContextEvent::MemoryRecall { .. }
-						| ContextEvent::MemoryDeletionNotice { .. }
-						| ContextEvent::Human { .. }
-						| ContextEvent::ModelMediaObservation { .. }
-						| ContextEvent::TaskLayerNotice { .. } => return None,
-						ContextEvent::Evidence { items } => {
-							let kept: Vec<_> = items
-								.iter()
-								.filter(|item| item.key == "run_messages")
-								.cloned()
-								.collect();
-							if kept.is_empty() {
-								return None;
-							}
-							ContextEvent::Evidence { items: kept }
+		isolated.history = self
+			.history
+			.iter()
+			.filter_map(|entry| {
+				let event = match &entry.event {
+					ContextEvent::MemoryRecall { .. }
+					| ContextEvent::MemoryDeletionNotice { .. }
+					| ContextEvent::Human { .. }
+					| ContextEvent::ModelMediaObservation { .. }
+					| ContextEvent::TaskLayerNotice { .. } => return None,
+					ContextEvent::Evidence { items } => {
+						let kept: Vec<_> = items
+							.iter()
+							.filter(|item| item.key == "run_messages")
+							.cloned()
+							.collect();
+						if kept.is_empty() {
+							return None;
 						}
-						ContextEvent::Tool { call, result, .. } => {
-							let isolated_refusal =
-								result.get("error").and_then(Value::as_str).is_some_and(
-									|message| message.contains("isolated independent reading"),
-								);
-							if !self.permits_isolated_tool_name(&call.name) && !isolated_refusal {
-								return None;
-							}
-							entry.event.clone()
+						ContextEvent::Evidence { items: kept }
+					}
+					ContextEvent::Tool { call, result, .. } => {
+						let isolated_refusal = crate::agent_result::Recorded::read(result)
+							.and_then(crate::agent_result::Recorded::code)
+							== Some("independent_reading");
+						if !self.permits_isolated_tool_name(&call.name) && !isolated_refusal {
+							return None;
 						}
-						_ => entry.event.clone(),
-					};
-					Some(HistoryEntry::new(entry.seq, event))
-				})
-				.collect();
+						entry.event.clone()
+					}
+					_ => entry.event.clone(),
+				};
+				Some(HistoryEntry::new(entry.seq, event))
+			})
+			.collect();
 		isolated
 	}
 
@@ -1284,7 +1285,6 @@ pub enum ContextEvent {
 	/// second invalid answer to the same input is withheld.
 	CitationCorrectionRequired {
 		invalid: Vec<String>,
-		instruction: String,
 		through_seq: i64,
 	},
 	/// A final answer was held because the only open subtasks are ones nobody
@@ -1292,14 +1292,13 @@ pub enum ContextEvent {
 	/// those this Run created (#772).
 	UnassignedTasksTold {
 		tasks: Vec<ToldTask>,
-		instruction: String,
 	},
 	TaskLayerNotice {
 		stint: uuid::Uuid,
-		instruction: String,
+		notice: PodNotice,
 	},
 	GoalFeedback {
-		instruction: String,
+		notice: GoalNotice,
 	},
 	/// The bookkeeping of a Native step (#942): the Agent's state, this
 	/// step's instructions and deferred reads, and open markers. It holds no
@@ -1413,6 +1412,7 @@ impl ContextEvent {
 	/// tool may return it too, so only the journaled original tells what the
 	/// call returned.
 	pub fn is_elided_result(result: &Value) -> bool {
+		let result = crate::agent_result::payload(result);
 		result["elided"] == json!(true) && result["invocation"].is_string()
 	}
 
@@ -1430,6 +1430,7 @@ impl ContextEvent {
 	/// Whether this result is already a [`Self::revoked_result`]. Only its
 	/// contract marker counts: any tool may return the other fields.
 	pub fn is_revoked_result(result: &Value) -> bool {
+		let result = crate::agent_result::payload(result);
 		result["contract"] == REVOKED_RESULT_CONTRACT
 			&& result["revoked"] == json!(true)
 			&& result["invocation"].is_string()
@@ -1451,6 +1452,7 @@ impl ContextEvent {
 	/// Whether this result is already an [`Self::expired_result`]. Only its
 	/// contract marker counts: any tool may return the other fields.
 	pub fn is_expired_result(result: &Value) -> bool {
+		let result = crate::agent_result::payload(result);
 		result["contract"] == EXPIRED_RESULT_CONTRACT
 			&& result["expired"] == json!(true)
 			&& result["invocation"].is_string()

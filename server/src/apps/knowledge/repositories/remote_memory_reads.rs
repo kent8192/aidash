@@ -187,7 +187,9 @@ pub(crate) async fn visible(access: &mut Access, grant: Uuid) -> Result<()> {
 	.await?
 	.map(|row| row.try_get("semantic"))
 	.transpose()?;
-	let semantic: Binding = serde_json::from_value(semantic.ok_or(Error::Forbidden)?)?;
+	let semantic: Binding = serde_json::from_value(semantic.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?)?;
 	if !crate::apps::knowledge::services::memory_lookup::visible(
 		access,
 		super::memory_lookup::Reader::Grant(grant),

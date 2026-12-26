@@ -70,9 +70,10 @@ impl Access {
 		match result {
 			Ok(Ok(task)) => Ok(Ok(task)),
 			Ok(Err(refusal)) => {
-				if let silent @ crate::Error::NodeUnreachable { .. } =
-					self.named_since(mark, crate::Error::Forbidden)
-				{
+				if let silent @ crate::Error::NodeUnreachable { .. } = self.named_since(
+					mark,
+					crate::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
+				) {
 					return Err(silent);
 				}
 				Ok(Err(match (refusal, block) {
@@ -259,7 +260,9 @@ impl Access {
 			binding
 				.bank
 				.participant
-				.ok_or(crate::Error::Forbidden)?
+				.ok_or(crate::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))?
 				.to_string()
 		} else {
 			run.agent_id.clone()

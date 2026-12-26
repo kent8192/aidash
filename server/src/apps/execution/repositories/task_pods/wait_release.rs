@@ -20,6 +20,7 @@ use crate::database::native::{Transaction, query, query_scalar};
 use crate::database::sweep;
 use aidash_application::ports::capabilities::execution_pod::ExecutionPodSettings;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+use aidash_domain::agent_result::{Notify as _, TeamNotice};
 use aidash_domain::capabilities::operations::projection::ACTIVE_OPERATION_STATES;
 use aidash_domain::run_input::TEAM_NOTICE_PREFIX;
 use chrono::{DateTime, Utc};
@@ -925,9 +926,12 @@ pub(crate) async fn notify_unresolvable(
 	if closing(&receiver) {
 		return Ok(());
 	}
-	let content = format!(
-		"Task Pod capacity wait for Task {waiting_task} cannot resolve automatically: {reason}"
-	);
+	let content = TeamNotice::PodCapacityStuck {
+		task: waiting_task,
+		reason: reason.to_string(),
+	}
+	.notice()
+	.render();
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
 	let message = crate::apps::workspaces::models::Message::publish_message(
 		&mut *tx,

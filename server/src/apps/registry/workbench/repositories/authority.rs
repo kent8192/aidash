@@ -149,7 +149,9 @@ impl TenantActions {
 			return Ok(());
 		}
 		*self.denial.lock().expect("denial lock") = Some((evaluation, decision));
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 
 	/// Commits a denial kept by `require` once its transaction has ended.

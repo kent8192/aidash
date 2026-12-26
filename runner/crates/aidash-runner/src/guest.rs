@@ -270,6 +270,15 @@ impl Bound {
 		request: &impl serde::Serialize,
 	) -> Reply<T> {
 		let target = self.target().await?;
+		self.files_in(&target, operation, request).await
+	}
+	/// [`Self::files`] in a Pod the caller already checked, so the call reaches no other.
+	async fn files_in<T: DeserializeOwned>(
+		&self,
+		target: &Target<'_>,
+		operation: &str,
+		request: &impl serde::Serialize,
+	) -> Reply<T> {
 		let mut request = json!(request);
 		request["scratch_space_id"] = json!(self.allocation);
 		let response = target
@@ -740,8 +749,27 @@ impl GuestControl for Controller {
 		task: Uuid,
 		call: TaskRequest<FilePatchRequest>,
 	) -> Reply<FilePatchResult> {
+		let layer = call.placement.layer_id;
 		let (at, request) = self.bind(task, call, Gate::Admission).await?;
-		at.agent_files("patch", &request).await
+		// A patch names the volume its claim was first sent to. Another volume
+		// holds no receipt of it, and a wiped one has lost files the receipt
+		// answers for, so nothing is applied or replayed there (#2188).
+		let target = at.target().await?;
+		let mounted = read(&at.scope.space_file(&target.pod)).map_err(|_| unavailable())?;
+		let uid = &request.claim_uid;
+		if mounted["claim_uid"] != json!(uid)
+			|| !at.scope.same_volume(layer, uid, request.clears).await?
+		{
+			return Err(failure(Code::LayerGone));
+		}
+		// The check above answers early. A wipe that lands after it is refused by the
+		// helper under its receipt lock, so no lock of the Runner spans the call, and the
+		// call goes to the Pod that was checked (#2199).
+		{
+			let _lock = at.scope.execution_lock.lock().await;
+			at.scope.touch(&target.pod, &target.uid)?;
+		}
+		at.files_in(&target, "patch", &request).await
 	}
 	async fn search_files(
 		&self,

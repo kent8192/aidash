@@ -1,16 +1,17 @@
 //! Transactional primitives for authorized document scopes. Callers supply
 //! an admitted scope and commit provenance in the same Tenant transaction.
+#[cfg(test)]
+use crate::Error;
+use crate::Result;
 use crate::apps::knowledge::models::memory_documents::{
 	MemoryDocument as Document, MemoryDocumentVersion as Version,
 };
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
-use crate::{Error, Result};
 use aidash_domain::memory::documents::{DocumentKind, DocumentPath, MemoryScope, PersonalOwner};
 use chrono::Utc;
-use reinhardt::db::{
-	associations::ForeignKeyField,
-	orm::{AtomicTransaction, Model, query::FieldAssignment},
-};
+#[cfg(test)]
+use reinhardt::db::orm::{AtomicTransaction, query::FieldAssignment};
+use reinhardt::db::{associations::ForeignKeyField, orm::Model};
 use reinhardt::{
 	core::exception::Error as FrameworkError,
 	db::{backends::TransactionExecutor, orm::execution::convert_values},
@@ -221,6 +222,7 @@ pub(crate) async fn snapshot(
 
 /// Hide a loaded document without deleting its history or affecting a new
 /// document at the same path. A concurrent revision change requires a retry.
+#[cfg(test)]
 pub(crate) async fn revoke(tx: &mut AtomicTransaction, row: &Document) -> Result<()> {
 	let changed = Document::objects()
 		.filter(Document::field_tenant().eq(&row.tenant))

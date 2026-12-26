@@ -1,5 +1,6 @@
 //! Apply local manifest mutations and their events in the caller's original scope.
 use crate::{Error, Result, ports::transactions::mutation::MutationScope};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::transactions::{Mutation, mutation as rules, share::Share};
 use serde_json::json;
 
@@ -8,8 +9,9 @@ use serde_json::json;
 pub async fn apply(scope: &mut dyn MutationScope, node: &str, share: &Share) -> Result<()> {
 	// A participant holds only its own part (ADR 0151).
 	if share.part.node_id != node {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
+	scope.hold_targets(share).await?;
 	// A finished Run ends its Subnodes, and an event appended by an earlier
 	// mutation must not come before the locks that end takes.
 	for mutation in &share.part.mutations {

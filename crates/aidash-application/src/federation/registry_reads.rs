@@ -165,7 +165,7 @@ pub async fn verify(
 	for reference in references {
 		let entry = match scope.entry(&reference.entry).await {
 			Ok(entry) => entry,
-			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+			Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 				return Ok(false);
 			}
 			Err(error) => return Err(error),

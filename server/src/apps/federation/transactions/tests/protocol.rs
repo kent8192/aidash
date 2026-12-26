@@ -613,16 +613,13 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 		let mut fresh = manifest.clone();
 		fresh.id = Uuid::new_v4();
 		assert!(
-			matches!(
-				participant::reserve(
+			matches!(&participant::reserve(
 					&b.f,
 					None,
 					a.address.as_str(),
 					&share_for(&a.f, &fresh, &b.address).await
 				)
-				.await,
-				Err(aidash_server::Error::Forbidden)
-			),
+				.await, Err(error) if error.is_forbidden()),
 			"retiring the queue must not restore old Run authority"
 		);
 	}
@@ -885,7 +882,9 @@ async fn actual_worker_sigkill_after_commit_recovers_without_replaying_effects(
 	b.stop().await;
 	// Act: start recovery after submitting the committed transaction and partitioning its peer.
 	let mut worker = WorkerProcess::start(&a, worker_directory).await;
-	tokio::time::timeout(std::time::Duration::from_secs(15), async {
+	// The worker is a debug build of the whole server, which alone can take most
+	// of this time to start.
+	tokio::time::timeout(std::time::Duration::from_secs(90), async {
 		loop {
 			worker.assert_running();
 			let state = AtomicParticipant::objects()
@@ -916,7 +915,7 @@ async fn actual_worker_sigkill_after_commit_recovers_without_replaying_effects(
 	// Act: replace killed workers with fresh declared process directories.
 	let mut restarted_a = WorkerProcess::start(&a, restart_a_directory).await;
 	let mut restarted_b = WorkerProcess::start(&b, restart_b_directory).await;
-	tokio::time::timeout(std::time::Duration::from_secs(15), async {
+	tokio::time::timeout(std::time::Duration::from_secs(90), async {
 		loop {
 			restarted_a.assert_running();
 			restarted_b.assert_running();

@@ -11,12 +11,13 @@ use aidash_application::{
 	},
 	recovery::{ExecutionFailure, StepFailure},
 	repeats::{Repeats, Report},
-	task_group::{AdmittedRun, ChildContext, RunDrains},
+	task_group::{AdmittedRun, ChildContext, DrainSupervisor, RunDrains},
 };
 use futures_util::FutureExt as _;
 use std::{
 	future::Future,
 	panic::{AssertUnwindSafe, resume_unwind},
+	pin::Pin,
 	sync::{Arc, Mutex},
 	time::Duration,
 };
@@ -489,7 +490,9 @@ pub async fn run_worker(
 	if let Err(error) = background.try_spawn_root_with_context(
 		outside,
 		ChildContext::new().abort_under(activation_sup.clone()),
-		move |child| Box::pin(run_activation.run(child, run_stopping)),
+		restarting(activation_sup.clone(), move |child| {
+			Box::pin(run_activation.clone().run(child, run_stopping.clone()))
+		}),
 	) {
 		RunDrains::drain_if_current(&activation_drain, &activation_sup).await;
 		RunDrains::drain_if_current(&terminal_drain, &terminal_sup).await;
@@ -499,15 +502,15 @@ pub async fn run_worker(
 	if let Err(error) = background.try_spawn_root_with_context(
 		outside,
 		ChildContext::new().abort_under(terminal_sup.clone()),
-		move |child| {
+		restarting(terminal_sup.clone(), move |child| {
 			Box::pin(deliver_terminal_until(
 				child,
-				terminal,
-				leases,
+				terminal.clone(),
+				leases.clone(),
 				seconds,
-				term_stopping,
+				term_stopping.clone(),
 			))
-		},
+		}),
 	) {
 		background.abort_and_join().await;
 		RunDrains::drain_if_current(&activation_drain, &activation_sup).await;
@@ -532,6 +535,49 @@ pub async fn run_worker(
 	RunDrains::drain_if_current(&terminal_drain, &terminal_sup).await;
 	result
 }
+
+/// Child work that starts over on a task and token of its own when a database
+/// session of the last one ended unconfirmed. Each task is under `supervisor`,
+/// which the caller drains.
+fn restarting(
+	supervisor: DrainSupervisor,
+	work: impl for<'a> Fn(&'a mut OutsideTx) -> ChildWork<'a, Result<()>> + Send + Sync + 'static,
+) -> impl for<'a> FnOnce(&'a mut OutsideTx) -> ChildWork<'a, Result<()>> + Send + 'static {
+	let work = Arc::new(work);
+	move |outside| {
+		Box::pin(async move {
+			loop {
+				let work = Arc::clone(&work);
+				let mut group = TaskGroup::new();
+				group
+					.try_spawn_root_with_context(
+						outside,
+						ChildContext::new().abort_under(supervisor.clone()),
+						move |child| {
+							Box::pin(async move {
+								let ended = work(&mut *child).await;
+								(ended, child.is_usable())
+							})
+						},
+					)
+					.map_err(|error| Error::Conflict(error.to_string()))?;
+				let Some(output) = group.join_first_unless_draining().await else {
+					return Ok(());
+				};
+				output.apply_refusal_note();
+				match output.value {
+					(Err(error), false) => {
+						tracing::warn!(%error, "a database session ended unconfirmed; its loop starts over");
+						tokio::time::sleep(Duration::from_secs(1)).await;
+					}
+					(ended, _) => return ended,
+				}
+			}
+		})
+	}
+}
+
+type ChildWork<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 async fn stopped(receiver: &mut watch::Receiver<bool>) {
 	while !*receiver.borrow_and_update() {

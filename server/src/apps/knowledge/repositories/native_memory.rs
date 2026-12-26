@@ -44,9 +44,20 @@ pub(crate) async fn lock_thread(
 	)
 	.await?;
 	if found.is_none() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	Ok(())
+}
+
+/// [`bank_id`] for a bank the caller names: an absent one reads like a hidden one.
+pub(crate) async fn require_bank_id(lease: &mut Lease<'_>, bank: &Bank) -> Result<Uuid> {
+	bank_id(lease, bank, false)
+		.await?
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))
 }
 
 pub(crate) async fn bank_id(
@@ -119,7 +130,9 @@ pub(crate) async fn bank_id(
 pub(crate) async fn claim_bank_by_id(lease: &mut Lease<'_>, id: Uuid) -> Result<()> {
 	lock_order::lock_one_held::<lock_order::MemoryBanks, lock_order::Update>(lease.tx(), id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 	Ok(())
 }
 

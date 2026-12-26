@@ -1036,7 +1036,7 @@ async fn a_grant_that_ends_during_a_request_refuses_the_write(
 		(
 			"POST",
 			format!("/api/authorization/{tenant}/evaluate"),
-			json!({"subject":"alice","action":"thread.read","resource":{"kind":"thread","id":"one","attributes":{}}}),
+			json!({"subject":"alice","action":"thread.read","resource":{"tenant":tenant,"kind":"thread","id":"one","attributes":{}}}),
 		),
 		(
 			"POST",

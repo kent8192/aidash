@@ -1114,6 +1114,7 @@ async fn a_closed_card_in_a_named_space_is_listed_as_ended_with_its_duty(
 	.execute(&mut *tx)
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 	let mut tx = app
 		.runtime
 		.store
@@ -2288,5 +2289,44 @@ async fn direct_threads_are_archived_and_deleted_on_the_same_horizons(
 		.await
 		.is_err(),
 		"the Tenant's shorter retention applies to a Thread already archived"
+	);
+}
+
+// The caller can see the Card, so a missing Conductor Run is its state, not a refusal.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_topology_edit_without_a_conductor_run_is_a_conflict(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let token = tenant_token(&app.runtime.store, "acme").await;
+	let threads = service(&app, &token).await;
+	let (thread, _) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(
+					outside,
+					"Trip",
+					"Plan the trip",
+					None,
+					&app.runtime.config.scratch_policy,
+				)
+				.await
+		}))
+		.await
+		.unwrap();
+	let (status, body) = request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/threads/{}/topology/requests", thread.id),
+		json!({"expected_revision":0,"document":{},"changes":[],"reason":"Edit","summary":"Change the team"}),
+	)
+	.await;
+	assert_eq!(status, 409, "{body}");
+	assert!(
+		body.to_string()
+			.contains("this Thread has no Conductor Run"),
+		"{body}"
 	);
 }

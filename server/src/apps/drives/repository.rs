@@ -183,7 +183,9 @@ pub(crate) async fn drive(
 	let grant = grant(access, node).await?;
 	let drive = by_node(access.tx.as_mut(), &grant.tenant, node, write).await?;
 	if !grant.authority().reads(drive.closed, "") {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::DriveAccessDenied,
+		));
 	}
 	Ok((drive, grant))
 }
@@ -307,19 +309,47 @@ pub(super) async fn find_file(
 	path: &str,
 	version: Option<i64>,
 ) -> Result<Option<Entry>> {
+	match named_file(access, drive, grant, path, version).await? {
+		Named::Absent => Ok(None),
+		Named::Hidden => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::DriveAccessDenied,
+		)),
+		Named::Found(entry) => Ok(Some(*entry)),
+	}
+}
+
+/// What a file's name leads to for this caller.
+pub(super) enum Named {
+	Absent,
+	/// The caller cannot read what the file's producer read. Listings and searches leave the
+	/// file out, so a Run that asks for it by name is answered as for an absent one, without
+	/// learning that it is there (ADR 0258).
+	Hidden,
+	Found(Box<Entry>),
+}
+
+pub(super) async fn named_file(
+	access: &mut Access,
+	drive: &Drive,
+	grant: &Grant,
+	path: &str,
+	version: Option<i64>,
+) -> Result<Named> {
 	let path = drive::path(path)?;
 	if !grant.authority().reads(drive.closed, path) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::DriveAccessDenied,
+		));
 	}
 	let mut query = snapshot(drive, &grant.tenant, version.unwrap_or(drive.head))?;
 	query.and_where(col("path").eq(Expr::value(path)));
 	let Some(entry) = rows::<Entry>(access.tx.as_mut(), &query).await?.pop() else {
-		return Ok(None);
+		return Ok(Named::Absent);
 	};
 	if !producer_readable(access, &grant.tenant, drive.id, entry.file.added_in_version).await? {
-		return Err(Error::Forbidden);
+		return Ok(Named::Hidden);
 	}
-	Ok(Some(entry))
+	Ok(Named::Found(Box::new(entry)))
 }
 
 /// Authorize reading a specific Drive file under the caller's live `Access`
@@ -480,7 +510,9 @@ pub(super) async fn publish_checked(
 			));
 		}
 		if !grant.authority().writes(path) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::DriveAccessDenied,
+			));
 		}
 	}
 	let tenant = &grant.tenant;
@@ -945,7 +977,9 @@ pub(crate) async fn memory_file(
 		result => result?,
 	};
 	if proof.drive_id != drive.id || !proof.valid() || proof.version > drive.head {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	let version = |number: i64| {
 		select("drive_versions", &grant.tenant)
@@ -1005,7 +1039,9 @@ pub(crate) async fn memory_file(
 		return Err(gone());
 	}
 	if !grant.authority().reads(drive.closed, &entry.file.path) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::DriveAccessDenied,
+		));
 	}
 	if let Some(removed) = entry.removed_in_version {
 		// Replacing a file keeps its earlier revisions. A deletion closes the
@@ -1026,7 +1062,9 @@ pub(crate) async fn memory_file(
 	if let Some(run) = origin.run_id
 		&& !Box::pin(access.run_reads_visible(run)).await?
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed,
+		));
 	}
 	Ok((origin, entry.file))
 }
@@ -1230,9 +1268,7 @@ pub(crate) async fn source_visible(access: &mut Access, file: Uuid) -> Result<bo
 			Some(run) => Box::pin(access.run_reads_visible(run)).await,
 			None => Ok(true),
 		},
-		Ok(false) | Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
-			Ok(false)
-		}
+		Ok(false) | Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => Ok(false),
 		Err(error) => Err(error),
 	}
 }

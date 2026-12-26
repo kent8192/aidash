@@ -55,6 +55,12 @@ pub(crate) async fn recreate(
 		{
 			return Err(Error::Conflict("the Personal Tenant is not deleted".into()));
 		}
+		// The identity `create` locks ranks before the session (ADR 0256).
+		DashboardIdentity::lock_each(
+			tx,
+			[(identity, crate::database::lock_order::LockMode::Update)],
+		)
+		.await?;
 		// The session at the write boundary: a logout committing meanwhile
 		// waits, or is seen here.
 		session.current(tx, true).await?;
@@ -94,7 +100,9 @@ async fn create(
 		.disabled_at
 		.is_some()
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	}
 	use reinhardt::query::ExprTrait;
 	let created =
@@ -114,7 +122,9 @@ async fn create(
 	.await?
 	.ok_or(Error::Unauthorized)?;
 	if account.disabled_at.is_some() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	}
 	let now = database_time(tx).await?;
 	match link {

@@ -319,6 +319,6 @@ async fn a_confirmed_section_stays_protected_in_another_part_of_its_topic(
 		.unwrap();
 	assert!(matches!(
 		active(&mut tx, &parts[1], false).await,
-		Err(Error::Forbidden)
+		Err(Error::Conflict(_))
 	));
 }

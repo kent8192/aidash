@@ -105,11 +105,11 @@ async fn oversized_final_result_on_get_stream_keeps_its_request_identity() {
 	assert_eq!(synthetic["id"], 42);
 	let message = synthetic["error"]["message"].as_str().unwrap();
 	assert_eq!(
-		crate::tools::mcp_protocol_result(message).unwrap(),
+		crate::tools::mcp_protocol_result(-32603, message, false).unwrap(),
 		json!({"message":"The call succeeded but its result could not be read."})
 	);
 	assert!(matches!(
-		crate::tools::mcp_protocol_result(message),
+		crate::tools::mcp_protocol_result(-32603, message, false),
 		Err(Error::Upstream(_))
 	));
 	server.abort();

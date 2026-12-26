@@ -428,7 +428,9 @@ class Fixture:
         if not isinstance(data, dict) or not isinstance(data.get("content"), dict):
             return None
         tool = data.get("provenance", {}).get("tool")
-        content = data["content"]
+        content = data["content"].get("data")
+        if data["content"].get("status") != "done" or not isinstance(content, dict):
+            return None
         if not probe.called and tool == "journal_search":
             probe.called = True
             hits = [hit for hit in content.get("results", []) if "Correction:" in hit.get("snippet", "")]

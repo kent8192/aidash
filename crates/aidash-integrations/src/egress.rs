@@ -1342,9 +1342,7 @@ async fn forward_service(
 	let scope = match manager.resolve(&*scopes, token).await {
 		Ok(scope) => scope,
 		Err(aidash_application::Error::Unauthorized) => return proxy::auth_required(),
-		Err(
-			aidash_application::Error::Forbidden | aidash_application::Error::ForbiddenBecause(_),
-		) => {
+		Err(aidash_application::Error::ForbiddenBecause(_)) => {
 			return refuse(StatusCode::FORBIDDEN, "egress_forbidden");
 		}
 		Err(_) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "egress_unavailable"),
@@ -1384,9 +1382,7 @@ async fn forward_service(
 		}
 		Ok(ExternalAdmission::Refused(refusal)) => return service_refused(&refusal),
 		Err(aidash_application::Error::Unauthorized) => return proxy::auth_required(),
-		Err(
-			aidash_application::Error::Forbidden | aidash_application::Error::ForbiddenBecause(_),
-		) => {
+		Err(aidash_application::Error::ForbiddenBecause(_)) => {
 			return refuse(StatusCode::FORBIDDEN, "egress_forbidden");
 		}
 		Err(aidash_application::Error::Refused(message))
@@ -1961,9 +1957,7 @@ async fn forward_external_agent_gateway(
 		Err(aidash_application::Error::Unauthorized) => {
 			return refuse(StatusCode::UNAUTHORIZED, "gateway_token_invalid");
 		}
-		Err(
-			aidash_application::Error::Forbidden | aidash_application::Error::ForbiddenBecause(_),
-		) => {
+		Err(aidash_application::Error::ForbiddenBecause(_)) => {
 			return refuse(StatusCode::FORBIDDEN, "gateway_forbidden");
 		}
 		Err(aidash_application::Error::Invalid(message)) if message == "secret_unavailable" => {

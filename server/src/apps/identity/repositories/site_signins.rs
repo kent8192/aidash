@@ -141,7 +141,9 @@ impl NativeRepository {
 		authority: Option<Authority>,
 	) -> Result<()> {
 		if row.tenant != tenant || row.subject != subject {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let tenant_owned = tenant.to_owned();
 		let subject_owned = subject.to_owned();
@@ -208,7 +210,7 @@ impl NativeRepository {
 				for id in ids {
 					let Some(row) = rows.iter().find(|r| r.id == id) else {
 						return Err(crate::Error::ForbiddenBecause(
-							aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
+							aidash_domain::ForbiddenReason::NotVisible,
 						));
 					};
 					let record = Record::build()
@@ -481,13 +483,15 @@ impl Repository for NativeRepository {
 					.map_err(crate::Error::from)?;
 				let Some(row) = rows.iter().find(|r| r.id == id) else {
 					return Err(crate::Error::ForbiddenBecause(
-						aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
+						aidash_domain::ForbiddenReason::NotVisible,
 					));
 				};
 				// Only tombstones marked through mark_deleted_fenced (which checks
 				// authority) may be deleted here.
 				if !row.pinned_version.is_empty() {
-					return Err(crate::Error::Forbidden);
+					return Err(crate::Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::AuthorityChanged,
+					));
 				}
 				Record::objects()
 					.delete_with_executor(tx.as_mut(), id)

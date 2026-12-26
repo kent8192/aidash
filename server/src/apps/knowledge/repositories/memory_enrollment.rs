@@ -176,7 +176,9 @@ pub(crate) async fn attach(
 	duty: Uuid,
 	payer: Option<Payer>,
 ) -> Result<()> {
-	let chosen = current.selection.as_ref().ok_or(Error::Forbidden)?;
+	let chosen = current.selection.as_ref().ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
 	if current.duty.is_some_and(|id| id != duty)
 		|| payer
 			.as_ref()

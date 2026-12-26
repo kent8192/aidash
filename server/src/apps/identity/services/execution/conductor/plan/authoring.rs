@@ -14,6 +14,8 @@ use crate::{
 	database::native,
 	federation::Federation,
 };
+use aidash_domain::agent_result::{NoticeText, TeamNotice};
+use aidash_domain::tool::KnowledgeRefusal;
 use aidash_domain::{
 	Run,
 	playbook::{DraftStructure, copied_draft_text, draft_structure, merge_draft},
@@ -71,7 +73,9 @@ pub(crate) async fn request(
 	let owner = access.thread(thread).await?.attributes["owner"] == access.identity.subject;
 	if !owner && visible_cards(access, thread, &state.subnodes).await?.len() != state.subnodes.len()
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	let (run, task) = channels::root_execution_in(access, thread)
 		.await?
@@ -142,10 +146,13 @@ pub(crate) async fn request(
 	if !violations.is_empty() {
 		return Err(Error::InvalidDocument(violations));
 	}
-	let notice = format!(
-		"A person asked to save this Task Plan as a reusable Playbook. Call playbook_draft once with generalized text.\n{}",
-		json!({"name":name,"goal":task.goal,"structure":structure})
-	);
+	let notice: [NoticeText; 2] = [
+		TeamNotice::PlaybookSaveRequested.into(),
+		// The Goal and the structure hold words of a person or an Agent.
+		NoticeText::unrecorded(
+			json!({"name":name,"goal":task.goal,"structure":structure}).to_string(),
+		),
+	];
 	work_queues::deliver_notice_in(
 		&f.store,
 		&mut **access.tx,
@@ -188,21 +195,23 @@ pub(crate) async fn complete(
 	if !aidash_domain::tool::conductor::uses_playbooks(&run.agent_version)
 		|| !run.is_local(f.config.deployment.as_str())
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::LocalRunOnly,
+		));
 	}
 	let mut state = read(&mut **access.tx, run.thread_id).await?;
 	let pending = state
 		.draft
 		.take()
-		.ok_or_else(|| Error::Refused("No Playbook draft is pending.".into()))?;
+		.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::PlaybookDraftNotPending.boxed()))?;
 	// Only a turn that saw the draft request can complete it.
 	let turn = run.state.tool()?;
 	let seen = turn
 		.media_inferred_through_seq
 		.unwrap_or(turn.included_input_seq);
 	if pending.run != run.id || seen < pending.notice_seq {
-		return Err(Error::Refused(
-			"Read the latest Playbook draft request before calling this tool.".into(),
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::PlaybookDraftRequestUnread.boxed(),
 		));
 	}
 	let messages = person_messages(access, run.thread_id).await?;
@@ -245,7 +254,9 @@ pub(crate) async fn complete(
 				.await?
 				.len() != state.subnodes.len()
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		let mut scope = TenantRegistration {
 			access: &mut requester,

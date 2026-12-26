@@ -114,17 +114,14 @@ pub enum Error {
 	Unauthorized,
 	#[error("unauthorized")]
 	CredentialUnauthorized(CredentialReason),
-	#[error("forbidden")]
-	Forbidden,
-	/// See [`aidash_application::Error::ForbiddenBecause`]. The API answers it exactly like
-	/// [`Error::Forbidden`]: the reason is never in the response.
+	/// See [`aidash_application::Error::ForbiddenBecause`]. The reason is never in the response.
 	#[error("forbidden")]
 	ForbiddenBecause(aidash_domain::ForbiddenReason),
 	#[error("SCRATCH_ACCESS_DENIED: {0}")]
 	ScratchAccessDenied(&'static str),
 	#[error("forbidden")]
 	CredentialForbidden(CredentialReason),
-	/// A tool call the Run's authority refused; the API answers it like [`Error::Forbidden`].
+	/// A tool call the Run's authority refused; the API answers it like [`Error::ForbiddenBecause`].
 	#[error("forbidden")]
 	AuthorityRefused(Box<aidash_domain::tool::AuthorityRefusal>),
 	#[error("{0}")]
@@ -136,6 +133,10 @@ pub enum Error {
 	/// The Card Writer refused a Conductor's wait or completion (ADR 0240 §6).
 	#[error(transparent)]
 	ConductorWaitDenied(Box<aidash_domain::conductor_wait::ConductorWaitDenial>),
+	/// See [`aidash_domain::Error::ToolRefused`]. The API answers it with the refusal's
+	/// message and code (400).
+	#[error("{}", .0.message())]
+	ToolRefused(Box<aidash_domain::tool::ReceiptRefusal>),
 	/// The build's admission gate refused new work (402); the code is stable.
 	#[error("{0}")]
 	Refused(String),
@@ -164,7 +165,7 @@ pub enum Error {
 	#[error("{0}")]
 	ReadTimeout(String),
 	#[error(transparent)]
-	DependencyWait(aidash_application::recovery::DependencyWait),
+	DependencyWait(Box<aidash_application::recovery::DependencyWait>),
 	#[error(transparent)]
 	ProviderThrottle(aidash_application::recovery::ProviderThrottle),
 	#[error(transparent)]
@@ -368,8 +369,7 @@ impl Error {
 			}
 			Self::Connection(cause) => (StatusCode::CONFLICT, cause.code().into()),
 			Self::ScratchAccessDenied(_) => (StatusCode::FORBIDDEN, self.to_string()),
-			Self::Forbidden
-			| Self::ForbiddenBecause(_)
+			Self::ForbiddenBecause(_)
 			| Self::CredentialForbidden(_)
 			| Self::AuthorityRefused(_)
 			| Self::RunHidden(_)
@@ -377,6 +377,7 @@ impl Error {
 			Self::ResumeBlocked(block) => (StatusCode::CONFLICT, block.to_string()),
 			Self::RemoteExecutionRefused(reason) => (StatusCode::FORBIDDEN, reason.to_string()),
 			Self::Refused(code) => (StatusCode::PAYMENT_REQUIRED, code.clone()),
+			Self::ToolRefused(_) => (StatusCode::BAD_REQUEST, self.to_string()),
 			Self::ConductorWaitDenied(denial) => (StatusCode::CONFLICT, denial.message()),
 			Self::RateLimited => (StatusCode::TOO_MANY_REQUESTS, self.to_string()),
 			Self::TenantDeleted => (StatusCode::GONE, self.to_string()),
@@ -581,6 +582,26 @@ impl Error {
 				json!({"error": message, "code": aidash_application::ports::capabilities::execution_pod::RunnerTimeout::CODE})
 			}
 			Self::McpListing(failure) => json!({"error": message, "code": failure.code()}),
+			Self::ToolRefused(refusal) => {
+				use aidash_domain::agent_result::Explain as _;
+				let mut body = json!({
+					"error": message,
+					"code": refusal.explain().code().as_str(),
+					"tool_refusal": true,
+				});
+				if let aidash_domain::tool::ReceiptRefusal::Coordination(
+					aidash_domain::coordination::Refusal::Task(task_refusal),
+				) = refusal.as_ref()
+					&& let Some(wire) =
+						aidash_domain::federation::execution::RemoteDelegationRefusal::from_task_refusal(
+							task_refusal,
+						)
+				{
+					body["delegation_refusal"] =
+						serde_json::to_value(wire).expect("delegation refusal serializes");
+				}
+				body
+			}
 			Self::McpSessionMemoryShort(_) => {
 				json!({"error": message, "code": aidash_application::ports::tools::McpSessionMemoryShort::CODE})
 			}
@@ -865,6 +886,13 @@ impl From<reqwest::Error> for Error {
 	}
 }
 
+/// Nothing ran, so the harness answers the call as `rejected`.
+impl From<aidash_domain::capabilities::faults::PodFault> for Error {
+	fn from(fault: aidash_domain::capabilities::faults::PodFault) -> Self {
+		Self::ToolRefused(Box::new(fault.refusal()))
+	}
+}
+
 impl From<aidash_domain::Error> for Error {
 	fn from(error: aidash_domain::Error) -> Self {
 		match error {
@@ -873,6 +901,7 @@ impl From<aidash_domain::Error> for Error {
 			aidash_domain::Error::Conflict(message) => Self::Conflict(message),
 			error @ aidash_domain::Error::UnsupportedState(_) => Self::Conflict(error.to_string()),
 			aidash_domain::Error::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
+			aidash_domain::Error::ToolRefused(refusal) => Self::ToolRefused(refusal),
 		}
 	}
 }
@@ -906,9 +935,9 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Unprocessable(message) => Self::Unprocessable(message),
 			ApplicationError::FederationDisabled => Self::FederationDisabled,
 			ApplicationError::Refused(code) => Self::Refused(code),
+			ApplicationError::ToolRefused(refusal) => Self::ToolRefused(refusal),
 			ApplicationError::ConductorWaitDenied(denial) => Self::ConductorWaitDenied(denial),
 			ApplicationError::Unauthorized => Self::Unauthorized,
-			ApplicationError::Forbidden => Self::Forbidden,
 			ApplicationError::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
 			ApplicationError::ScratchAccessDenied(check) => Self::ScratchAccessDenied(check),
 			ApplicationError::IdentityDisabled => {
@@ -1020,12 +1049,12 @@ impl From<aidash_application::Error> for Error {
 				let wait = error
 					.downcast::<aidash_application::recovery::ProviderAdmissionWait>()
 					.expect("checked ProviderAdmissionWait type");
-				Self::DependencyWait(wait.0)
+				Self::DependencyWait(Box::new(wait.0))
 			}
 			ApplicationError::Port(error)
 				if error.is::<aidash_application::recovery::DependencyWait>() =>
 			{
-				Self::DependencyWait(*error.downcast().expect("checked DependencyWait type"))
+				Self::DependencyWait(error.downcast().expect("checked DependencyWait type"))
 			}
 			ApplicationError::Port(error)
 				if error
@@ -1088,16 +1117,28 @@ impl From<aidash_application::ports::capabilities::execution_pod::ExecutionPodEr
 }
 
 impl Error {
-	/// [`Error::Forbidden`], with or without a reason. Refusals that callers see differently,
+	/// [`Error::ForbiddenBecause`]. Refusals that callers see differently,
 	/// such as [`Error::CredentialForbidden`], are not included.
 	pub fn is_forbidden(&self) -> bool {
-		matches!(self, Self::Forbidden | Self::ForbiddenBecause(_))
+		matches!(self, Self::ForbiddenBecause(_))
 	}
 
 	pub fn forbidden_reason(&self) -> Option<aidash_domain::ForbiddenReason> {
 		match self {
 			Self::ForbiddenBecause(reason) => Some(*reason),
 			_ => None,
+		}
+	}
+
+	/// What this error says, for a receipt or record that carries it. `to_string` leaves out
+	/// the quotes of a typed refusal and the reason of an authority one.
+	pub(crate) fn words(&self) -> String {
+		match self {
+			Self::ToolRefused(refusal) => refusal.words(),
+			Self::ForbiddenBecause(reason) => aidash_domain::agent_result::Explain::explain(reason)
+				.message()
+				.to_string(),
+			_ => self.to_string(),
 		}
 	}
 
@@ -1173,12 +1214,13 @@ impl From<Error> for aidash_application::Error {
 			Error::TaskModel(reason) => Self::TaskModel(reason),
 			Error::Unprocessable(message) => Self::Unprocessable(message),
 			Error::FederationDisabled => Self::FederationDisabled,
-			Error::Forbidden => Self::Forbidden,
 			Error::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
 			Error::ScratchAccessDenied(check) => Self::ScratchAccessDenied(check),
 			// The reason is for the HTTP caller; work refused by a credential pauses
 			// like any other refused authority (ADR 0131).
-			Error::CredentialForbidden(_) => Self::Forbidden,
+			Error::CredentialForbidden(_) => {
+				Self::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged)
+			}
 			Error::CredentialUnauthorized(_) => Self::Unauthorized,
 			// Work stopped by a Tenant Deletion pauses like any refused authority. The note
 			// names the check where it reaches the application, so every source of the error
@@ -1190,13 +1232,14 @@ impl From<Error> for aidash_application::Error {
 						None,
 					),
 				);
-				Self::Forbidden
+				Self::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged)
 			}
 			Error::AuthorityRefused(refusal) => Self::AuthorityRefused(refusal),
 			Error::ResumeBlocked(block) => Self::ResumeBlocked(block),
 			Error::RunHidden(block) => Self::RunHidden(block),
 			Error::RemoteExecutionRefused(reason) => Self::RemoteExecutionRefused(reason),
 			Error::Refused(code) => Self::Refused(code),
+			Error::ToolRefused(refusal) => Self::ToolRefused(refusal),
 			Error::ConductorWaitDenied(denial) => Self::ConductorWaitDenied(denial),
 			Error::Unauthorized => Self::Unauthorized,
 			Error::Upstream(failure) => Self::Upstream(failure),
@@ -1205,7 +1248,7 @@ impl From<Error> for aidash_application::Error {
 			Error::RunLockContended => Self::RunLockContended,
 			Error::Runner(refusal) => Self::Runner(refusal),
 			Error::ProviderThrottle(error) => Self::Port(Box::new(error)),
-			Error::DependencyWait(error) => Self::Port(Box::new(error)),
+			Error::DependencyWait(error) => Self::Port(error),
 			Error::PodOutage(error) => Self::Port(Box::new(error)),
 			Error::OutsideTransaction(work) => Self::Port(Box::new(work)),
 			Error::RunnerTimeout(error) => Self::Port(Box::new(error)),
@@ -1227,7 +1270,12 @@ impl From<Error> for aidash_application::Error {
 				Self::MediaRouteUnavailable { model, candidates }
 			}
 			Error::SemanticUnavailable => Self::SemanticUnavailable,
+			Error::OrchestrationUnavailable => Self::OrchestrationUnavailable,
+			Error::OAuthClientSecretsUnavailable => Self::OAuthClientSecretsUnavailable,
 			Error::ProviderUnbound { provider } => Self::ProviderUnbound { provider },
+			// A step's error passes through here when its authority ends, and its
+			// settlement names the Provider only while the refusal keeps its type.
+			Error::ProviderRejected { status, reason } => Self::ProviderRejected { status, reason },
 			Error::JournalExpired => Self::JournalExpired,
 			Error::MemoryClosed => Self::MemoryClosed,
 			Error::BudgetExhausted { stop, message } => Self::BudgetExhausted { stop, message },
@@ -1278,6 +1326,6 @@ impl From<aidash_domain::semantic::remote::ContractError> for Error {
 
 impl From<aidash_domain::transactions::MissingParticipant> for Error {
 	fn from(_: aidash_domain::transactions::MissingParticipant) -> Self {
-		Self::Forbidden
+		Self::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
 	}
 }

@@ -83,7 +83,15 @@ async fn a_background_exit_reaches_the_waiting_run_as_an_input(#[future] pod: Po
 	let inputs = p.f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
 	assert_eq!(inputs.len(), 1, "{inputs:?}");
 	assert!(inputs[0].is_data);
-	let notice: Value = serde_json::from_str(&inputs[0].content).unwrap();
+	// Aidash's notice comes first, then the record, then what the command printed.
+	let (told, rest) = inputs[0]
+		.content
+		.split_once("\n\nQuoted from the Node's records:\n> ")
+		.unwrap();
+	let (report, output) = rest.split_once("\n\nQuoted from a command ").unwrap();
+	assert!(output.contains("\n> bye"), "{output}");
+	assert!(told.contains("Aidash notice [background_exit]"), "{told}");
+	let notice: Value = serde_json::from_str(report).unwrap();
 	assert_eq!(notice["operation_id"], operation);
 	assert_eq!(notice["status"], "completed");
 	assert_eq!(notice["exit_code"], 3);

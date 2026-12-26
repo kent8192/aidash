@@ -550,7 +550,7 @@ async fn task_pod_routes_exchange_their_wire_contracts() {
 			"background/log" => { assert_eq!(asked(body), json!({"operation_id":"op","stream":"stderr","offset":null,"limit":4})); json!({"data":"AP8=","next_offset":2,"eof":true,"size":2}) },
 			"files/read" => { assert_eq!(asked(body), json!({"scratch_space_id":SPACE,"path":"a","offset":1,"limit":4})); json!({"data":"/w==","size":2,"next_offset":2,"eof":true}) },
 			"files/search" => { assert_eq!(asked(body), json!({"scratch_space_id":SPACE,"pattern":"needle","path":null,"glob":null,"regex":false,"max_results":5,"after":{"path":"a","line":1},"seconds":5})); json!({"matches":[{"path":"a","line":2,"text":"needle"}],"truncated":true,"next":{"path":"a","line":2}}) },
-			"files/patch" => { assert_eq!(asked(body), json!({"scratch_space_id":SPACE,"run_id":"r","patch":"patch","claim_id":uuid::Uuid::nil(),"apply":true})); json!({"changed":["a"]}) },
+			"files/patch" => { assert_eq!(asked(body), json!({"scratch_space_id":SPACE,"run_id":"r","patch":"patch","claim_id":uuid::Uuid::nil(),"apply":true,"claim_uid":"volume-1"})); json!({"changed":["a"]}) },
 			"files/manifest" => { assert_eq!(asked(body), json!({"scratch_space_id":SPACE,"root":".","ignore_files":[".gitignore"],"exclude":[],"include":[],"max_files":4})); json!({"files":[{"path":"a","size":2,"sha256":"digest"}],"skipped_symlinks":["b"],"truncated":false}) },
 			"previews/start" => { assert_eq!(asked(body), json!({"operation_id":"op","scratch_space_id":SPACE,"run_id":"r","code":"serve","port":8080,"proxy_credential":"secret"})); json!({"operation_id":"op","address":"10.0.0.1:8080"}) },
 			// A stop answers as soon as it signals; the end shows in the result.
@@ -598,7 +598,7 @@ async fn task_pod_routes_exchange_their_wire_contracts() {
 			let found = client.file_search(outside, &search).await.unwrap();
 			assert_eq!(found.matches[0].line, 2);
 			assert_eq!(found.next.unwrap().line, 2);
-			let patch: FilePatchRequest = serde_json::from_value(json!({"scratch_space_id":SPACE,"run_id":"r","patch":"patch","claim_id":uuid::Uuid::nil(),"apply":true})).unwrap();
+			let patch: FilePatchRequest = serde_json::from_value(json!({"scratch_space_id":SPACE,"run_id":"r","patch":"patch","claim_id":uuid::Uuid::nil(),"apply":true,"claim_uid":"volume-1"})).unwrap();
 			assert_eq!(
 				client.file_patch(outside, &patch).await.unwrap().changed,
 				vec!["a"]
@@ -936,7 +936,7 @@ async fn legacy_dispatch_and_staging_are_blocked_before_transport() {
 				] {
 					assert!(matches!(
 						client.request(outside, method, path, None).await,
-						Err(Error::Forbidden)
+						Err(Error::Internal(_))
 					));
 				}
 			}

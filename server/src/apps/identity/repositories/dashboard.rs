@@ -272,8 +272,7 @@ impl StatusRecovery for Recovery {
 								let refusal = match allowed {
 									Ok(()) => None,
 									Err(error) => match access.named(error.into()) {
-										error @ (crate::Error::Forbidden
-										| crate::Error::ForbiddenBecause(_)
+										error @ (crate::Error::ForbiddenBecause(_)
 						| crate::Error::Unauthorized
 										| crate::Error::CredentialForbidden(_)
 										| crate::Error::AccountSuspended { .. }
@@ -381,7 +380,7 @@ impl StatusRecovery for Recovery {
 						.await
 						{
 							Ok(()) => {}
-							Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_)
+							Err(crate::Error::ForbiddenBecause(_)
 				| crate::Error::Unauthorized,) => {
 								Run::mark_identity_disabled(&mut **access.tx, vec![run])
 									.await?;

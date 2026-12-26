@@ -10,11 +10,13 @@ use crate::{
 };
 use aidash_domain::{
 	capabilities::{
+		faults::{OversizedResult, PodCause, PodFault, SearchSource},
 		files::{FileRead, FileSearch, Representation, SearchMode},
 		operations::FileScope,
 		sessions::Area,
 	},
 	provider::ContentPart,
+	tool::ReceiptRefusal,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
@@ -103,15 +105,17 @@ impl StoredQuery {
 		match &self.0 {
 			Query::Text(plan) => Some((
 				Duration::from_secs(plan.seconds),
-				Error::Invalid("READ_TIME_LIMIT".into()),
+				PodFault::ReadTimeLimit.into(),
 			)),
 			Query::Search(plan) => {
 				let stalled = 2 * plan.limits.search_seconds;
 				Some((
 					Duration::from_secs(stalled),
-					Error::Invalid(format!(
-						"SEARCH_STALLED: a Reference file did not answer within {stalled} s; retry"
-					)),
+					PodFault::SearchStalled {
+						source: SearchSource::ReferenceFile,
+						seconds: stalled,
+					}
+					.into(),
 				))
 			}
 			Query::Whole(_) => None,
@@ -152,7 +156,7 @@ impl StoredQuery {
 	pub(super) async fn run_in(&self, scope: &mut dyn FileScopePort) -> Result<Value> {
 		match self.run(&mut Documents { scope, open: None }).await? {
 			StoredAnswer::Value(value) => Ok(value),
-			StoredAnswer::Files(_) => Err(Error::Conflict("FILE_CHANGED".into())),
+			StoredAnswer::Files(_) => Err(PodFault::FileChanged.into()),
 		}
 	}
 }
@@ -215,23 +219,21 @@ pub(super) async fn read(
 	let file = files(area)?
 		.into_iter()
 		.find(|f| f.file_id == input.file_id)
-		.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
+		.ok_or(PodFault::FileUnavailable)?;
 	require_usable(scope, &file).await?;
 	if input
 		.expected_digest
 		.as_ref()
 		.is_some_and(|digest| digest != &file.digest)
 	{
-		return Err(Error::Conflict("FILE_CHANGED".into()));
+		return Err(PodFault::FileChanged.into());
 	}
 	if matches!(input.representation, Representation::ModelInput) {
 		if input.expected_digest.as_deref() != Some(file.digest.as_str())
 			|| input.offset.is_some()
 			|| input.max_bytes.is_some()
 		{
-			return Err(Error::Invalid(
-				"model input requires an exact digest and no read range".into(),
-			));
+			return Err(PodFault::ModelInputNeedsDigest.into());
 		}
 		// No size is checked beforehand: a provider that refuses the size says so
 		// as `provider_input_too_large` (#1168 decision 12).
@@ -249,9 +251,7 @@ pub(super) async fn read(
 		|| input.page.is_some()
 		|| input.visual.is_some()
 	{
-		return Err(Error::Invalid(
-			"PAGE_IMAGE_UNSUPPORTED: page images are drawn from Reference files".into(),
-		));
+		return Err(PodFault::PageImageFromOtherSource.into());
 	}
 	let requested = input.offset.unwrap_or(0);
 	let offset = requested.min(usize::try_from(file.size).unwrap_or(usize::MAX));
@@ -261,7 +261,7 @@ pub(super) async fn read(
 	let read_bytes = scope.limits()?.read_bytes;
 	let limit = input.max_bytes.unwrap_or(read_bytes).min(read_bytes);
 	if limit == 0 {
-		return Err(Error::Invalid("INVALID_READ_RANGE".into()));
+		return Err(PodFault::InvalidReadRange.into());
 	}
 	let plan = Text {
 		file,
@@ -309,7 +309,7 @@ impl Text {
 		let (requested, offset, read_start, limit) = (*requested, *offset, *read_start, *limit);
 		let mut start = offset - read_start;
 		if start > bytes.len() {
-			return Err(Error::Conflict("FILE_CHANGED".into()));
+			return Err(PodFault::FileChanged.into());
 		}
 		while !super::super::projection::boundary(&bytes, start) {
 			start -= 1;
@@ -319,19 +319,17 @@ impl Text {
 		let text = match std::str::from_utf8(bytes) {
 			Ok(text) => text,
 			Err(error) if error.error_len().is_none() => {
-				std::str::from_utf8(&bytes[..error.valid_up_to()]).map_err(|_| Error::Forbidden)?
+				std::str::from_utf8(&bytes[..error.valid_up_to()]).map_err(|_| {
+					Error::Internal("file text did not decode up to its valid length".into())
+				})?
 			}
 			Err(_) => {
-				return Err(Error::Invalid(
-					"REPRESENTATION_UNAVAILABLE_OR_INVALID_UTF8_OFFSET".into(),
-				));
+				return Err(PodFault::NotUtf8AtOffset.into());
 			}
 		};
 		let end = offset + text.len();
 		if end == offset && (offset as u64) < file.size {
-			return Err(Error::Invalid(
-				"READ_BUDGET: max_bytes cannot contain the next UTF-8 character".into(),
-			));
+			return Err(PodFault::ReadBudget.into());
 		}
 		let mut result = json!({"content":text,"metadata":file,"digest":file.digest,"encoding":"utf8","next_offset":((end as u64)<file.size).then_some(end),"truncated":(end as u64)<file.size});
 		if offset != requested {
@@ -355,7 +353,7 @@ pub(super) async fn search(
 		|| input.query.len() > 1024
 		|| limit == 0
 	{
-		return Err(Error::Invalid("INVALID_SEARCH_BUDGET".into()));
+		return Err(PodFault::InvalidSearchBudget.into());
 	}
 	if let Some(path) = &input.path {
 		aidash_domain::registry::rules::validate_path(path)?;
@@ -377,10 +375,10 @@ pub(super) async fn search(
 		Some(encoded) if encoded.len() <= 2048 => serde_json::from_slice::<Cursor>(
 			&URL_SAFE_NO_PAD
 				.decode(encoded)
-				.map_err(|_| Error::Invalid("INVALID_CURSOR".into()))?,
+				.map_err(|_| PodFault::InvalidCursor)?,
 		)
-		.map_err(|_| Error::Invalid("INVALID_CURSOR".into()))?,
-		Some(_) => return Err(Error::Invalid("INVALID_CURSOR".into())),
+		.map_err(|_| PodFault::InvalidCursor)?,
+		Some(_) => return Err(PodFault::InvalidCursor.into()),
 		None => Cursor {
 			area: area.id,
 			generation: area.generation,
@@ -395,7 +393,7 @@ pub(super) async fn search(
 		|| cursor.revision != area.revision
 		|| cursor.query != hash
 	{
-		return Err(Error::Conflict("STALE_CURSOR".into()));
+		return Err(PodFault::StaleCursor.into());
 	}
 	let files = files(area)?;
 	// A Reference file revoked after the Area was given it drops out of the search
@@ -493,9 +491,11 @@ impl Search {
 					Ok(None) => break,
 					// A file with a very long line, such as minified JSON, must not
 					// stop a search of everything else.
-					Err(Error::Invalid(message))
-						if message.starts_with("SEARCH_LINE_LIMIT")
-							&& input.path.as_deref() != Some(&file.path) =>
+					Err(Error::ToolRefused(refusal))
+						if matches!(
+							*refusal,
+							ReceiptRefusal::Pod(PodCause::Refused(PodFault::SearchLineLimit))
+						) && input.path.as_deref() != Some(&file.path) =>
 					{
 						// A full page must not lose what it found: stop here with a cursor, and
 						// the next page, which starts empty, reports this file and moves on.
@@ -523,9 +523,7 @@ impl Search {
 				}
 				let Ok(line) = std::str::from_utf8(&line) else {
 					if input.path.as_deref() == Some(&file.path) {
-						return Err(Error::Invalid(
-							"REPRESENTATION_UNAVAILABLE: invalid UTF-8".into(),
-						));
+						return Err(PodFault::SearchedFileNotUtf8.into());
 					}
 					let item = json!({"file_id":file.file_id,"error":"REPRESENTATION_UNAVAILABLE"});
 					let bytes = page_bytes + item.to_string().len() + 1;
@@ -556,10 +554,10 @@ impl Search {
 					let byte_count = page_bytes + item.to_string().len() + 1;
 					if matches.len() + unavailable.len() >= limit || byte_count > page_budget {
 						if matches.is_empty() && unavailable.is_empty() {
-							return Err(Error::Invalid(
-								"SEARCH_RESULT_LIMIT: one match exceeds the configured page budget"
-									.into(),
-							));
+							return Err(PodFault::SearchResultTooLarge {
+								result: OversizedResult::ConfiguredMatch,
+							}
+							.into());
 						}
 						cursor.line = index;
 						exhausted = false;
@@ -591,7 +589,7 @@ fn pattern(input: &FileSearch) -> Result<Option<regex::Regex>> {
 			.size_limit(65536)
 			.build()
 			.map(Some)
-			.map_err(|_| Error::Invalid("INVALID_REGEX".into())),
+			.map_err(|_| PodFault::InvalidRegex.into()),
 		_ => Ok(None),
 	}
 }
@@ -649,9 +647,7 @@ impl<'a> Lines<'a> {
 			let end = bytes.iter().position(|b| *b == b'\n');
 			let count = end.map_or(bytes.len(), |n| n + 1);
 			if output.len() + count > 65536 {
-				return Err(Error::Invalid(
-					"SEARCH_LINE_LIMIT: select a smaller text representation".into(),
-				));
+				return Err(PodFault::SearchLineLimit.into());
 			}
 			output.extend_from_slice(&bytes[..count]);
 			self.at += count;

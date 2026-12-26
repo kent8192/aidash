@@ -75,12 +75,20 @@ impl PlacementContention {
 	}
 }
 
+/// Nothing ran, so the harness answers the call as `rejected`.
+impl From<aidash_domain::capabilities::faults::PodFault> for Error {
+	fn from(fault: aidash_domain::capabilities::faults::PodFault) -> Self {
+		Self::ToolRefused(Box::new(fault.refusal()))
+	}
+}
+
 /// A domain refusal becomes this layer's own, so a branch on a refusal need not look inside
 /// [`Error::Domain`].
 impl From<aidash_domain::Error> for Error {
 	fn from(error: aidash_domain::Error) -> Self {
 		match error {
 			aidash_domain::Error::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
+			aidash_domain::Error::ToolRefused(refusal) => Self::ToolRefused(refusal),
 			error => Self::Domain(error),
 		}
 	}
@@ -148,28 +156,30 @@ pub enum Error {
 	/// The Conductor thinks again with the denial as Goal feedback.
 	#[error(transparent)]
 	ConductorWaitDenied(Box<aidash_domain::conductor_wait::ConductorWaitDenial>),
+	/// See [`aidash_domain::Error::ToolRefused`]. Nothing ran, so the harness answers the call
+	/// with a `rejected` result.
+	#[error("{}", .0.message())]
+	ToolRefused(Box<aidash_domain::tool::ReceiptRefusal>),
 	/// The build's admission gate refused new work; the code is shown to the caller.
 	#[error("{0}")]
 	Refused(String),
 	#[error("unauthorized")]
 	Unauthorized,
-	#[error("forbidden")]
-	Forbidden,
-	/// A refusal that knows why. Callers read it exactly like [`Error::Forbidden`]; only code and
-	/// logs inside this Node see the reason. A branch on `Forbidden` takes both variants.
+	/// A refusal and why it was made. HTTP callers and other Nodes read plain `forbidden`; only
+	/// code and logs inside this Node see the reason.
 	#[error("forbidden")]
 	ForbiddenBecause(aidash_domain::ForbiddenReason),
 	#[error("SCRATCH_ACCESS_DENIED: {0}")]
 	ScratchAccessDenied(&'static str),
 	/// The Run's authority refused a tool call; it pauses naming the tool and
-	/// the check. Everywhere else it is a [`Error::Forbidden`].
+	/// the check. Everywhere else it is a [`Error::ForbiddenBecause`].
 	#[error("forbidden")]
 	AuthorityRefused(Box<aidash_domain::tool::AuthorityRefusal>),
 	/// A person may resume the Run, but something it read stands in the way.
 	#[error("{0}")]
 	ResumeBlocked(aidash_domain::run_state::RunReadsBlock),
 	/// A person's policy allows the Run, but something it read hides it. It says
-	/// why; everywhere else a hidden Run is a plain [`Error::Forbidden`].
+	/// why; everywhere else a hidden Run is refused like any other.
 	#[error("forbidden")]
 	RunHidden(aidash_domain::run_state::RunReadsBlock),
 	#[error("{0}")]
@@ -354,13 +364,118 @@ pub enum Error {
 }
 
 impl Error {
-	/// [`Error::Forbidden`], with or without a reason. Refusals that callers see differently,
+	/// [`Error::ForbiddenBecause`], here or in the domain. Refusals that callers see differently,
 	/// such as [`Error::AuthorityRefused`], are not included.
 	pub fn is_forbidden(&self) -> bool {
 		match self {
-			Self::Forbidden | Self::ForbiddenBecause(_) => true,
+			Self::ForbiddenBecause(_) => true,
 			Self::Domain(error) => error.is_forbidden(),
 			_ => false,
+		}
+	}
+
+	/// The typed fault of a file or Pod tool call that was refused.
+	pub fn pod_fault(&self) -> Option<&aidash_domain::capabilities::faults::PodFault> {
+		match self {
+			Self::ToolRefused(refusal) => refusal.pod_fault(),
+			_ => None,
+		}
+	}
+
+	/// What this error says, for a receipt or record that carries it. `to_string` leaves out
+	/// the quotes of a typed refusal and the reason of an authority one.
+	pub fn words(&self) -> String {
+		match self {
+			Self::ToolRefused(refusal) => refusal.words(),
+			Self::ForbiddenBecause(reason) => aidash_domain::agent_result::Explain::explain(reason)
+				.message()
+				.to_string(),
+			_ => self.to_string(),
+		}
+	}
+
+	/// Whether a tool call that ends with this error can be recorded as `rejected`, which tells
+	/// the Agent that nothing ran. The harness records no other error that way. A call that has
+	/// already kept a part of its work answers with a receipt for these instead.
+	#[deny(clippy::wildcard_enum_match_arm)]
+	pub fn reads_as_nothing_ran(&self) -> bool {
+		match self {
+			Self::Invalid(_)
+			| Self::Refused(_)
+			| Self::ToolRefused(_)
+			| Self::Json(_)
+			| Self::NotFound(_)
+			| Self::ForbiddenBecause(_)
+			| Self::Unauthorized
+			| Self::AuthorityRefused(_)
+			| Self::Connection(_)
+			| Self::StaleTaskPodRead
+			| Self::RecipientInputLimit(_)
+			| Self::TaskModel(_) => true,
+			Self::Domain(error) => match error {
+				aidash_domain::Error::Invalid(_)
+				| aidash_domain::Error::ForbiddenBecause(_)
+				| aidash_domain::Error::ToolRefused(_) => true,
+				aidash_domain::Error::ScratchSettings(_)
+				| aidash_domain::Error::Conflict(_)
+				| aidash_domain::Error::UnsupportedState(_) => false,
+			},
+			Self::InvalidDocument(_)
+			| Self::Conflict(_)
+			| Self::QueueLimit
+			| Self::TaskPodCapacityPending(_)
+			| Self::Settling
+			| Self::ApprovalDecided { .. }
+			| Self::Unprocessable(_)
+			| Self::FederationDisabled
+			| Self::ConductorWaitDenied(_)
+			| Self::ScratchAccessDenied(_)
+			| Self::ResumeBlocked(_)
+			| Self::RunHidden(_)
+			| Self::RemoteExecutionRefused(_)
+			| Self::Upstream(_)
+			| Self::Internal(_)
+			| Self::Unavailable(_)
+			| Self::Runner(_)
+			| Self::OAuthClientSecretsUnavailable
+			| Self::ConnectionStoreUnavailable
+			| Self::ToolNotDelivered { .. }
+			| Self::NodeUnreachable { .. }
+			| Self::ToolServiceStatus { .. }
+			| Self::ToolRetry { .. }
+			| Self::ProviderRouteUnavailable { .. }
+			| Self::DataProtectionRoute { .. }
+			| Self::MediaRouteUnavailable { .. }
+			| Self::OrchestrationUnavailable
+			| Self::ProviderRejected { .. }
+			| Self::InferenceStalled
+			| Self::SemanticUnavailable
+			| Self::ProviderUnbound { .. }
+			| Self::MemoryClosed
+			| Self::JournalExpired
+			| Self::BudgetExhausted { .. }
+			| Self::IdentityStatusUnavailable
+			| Self::IdentityDisabled
+			| Self::AccountSuspended { .. }
+			| Self::RemoteSemantic(_)
+			| Self::Context(_)
+			| Self::SummaryExhausted(_)
+			| Self::DeciderOutage
+			| Self::TerminalResponse(..)
+			| Self::Plan(_)
+			| Self::ContextOverflow
+			| Self::BrokerRequestBodyTooLarge
+			| Self::ProviderInputTooLarge { .. }
+			| Self::ProjectionRetired(_)
+			| Self::TransactionPending
+			| Self::VisibilityChanged
+			| Self::PolicyBusy { .. }
+			| Self::RunLockContended
+			| Self::ActivationObligationBusy
+			| Self::BrokerUnavailable { .. }
+			| Self::BrokerRejected { .. }
+			| Self::Port(_)
+			| Self::TemporaryDatabase(_) => false,
 		}
 	}
 
@@ -371,7 +486,11 @@ impl Error {
 		self.is_forbidden()
 			|| matches!(
 				self,
-				Self::Conflict(_) | Self::Invalid(_) | Self::NotFound(_) | Self::Unauthorized
+				Self::Conflict(_)
+					| Self::Invalid(_)
+					| Self::NotFound(_)
+					| Self::ToolRefused(_)
+					| Self::Unauthorized
 			)
 	}
 	pub fn forbidden_reason(&self) -> Option<aidash_domain::ForbiddenReason> {

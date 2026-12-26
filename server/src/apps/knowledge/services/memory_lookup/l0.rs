@@ -221,10 +221,14 @@ async fn classify_local_shape(
 		Some(&subject),
 	)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	let meta = db::thread_l0_meta(&mut **access.tx, &tenant, run.thread_id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 	// Incoming federated Thread must never leak this host's Personal L0.
 	if meta.incoming_admission.is_some() {
 		return Ok(RunMemoryShape::Collaborative {
@@ -236,7 +240,9 @@ async fn classify_local_shape(
 	if let Some(duty_id) = current.duty_id {
 		let duty_thread = db::duty_thread_id(&mut **access.tx, &tenant, duty_id)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		return Ok(RunMemoryShape::Duty {
 			node: run.node.clone(),
 			duty_id,

@@ -28,7 +28,9 @@ pub async fn import(
 	request: PluginImportRequest,
 ) -> Result<AgentPluginImportResult> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async |outside| {
@@ -128,7 +130,9 @@ async fn require_library(runtime: &Federation, access: &mut Access, source: &str
 		.config
 		.marketplace
 		.connection(&access.identity.tenant)
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	if connection.owner_tenant_id.as_deref() == Some(&access.identity.tenant) {
 		return Ok(());
 	}
@@ -188,7 +192,9 @@ async fn require_library(runtime: &Federation, access: &mut Access, source: &str
 	if allowed {
 		Ok(())
 	} else {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 }
 
@@ -212,7 +218,9 @@ pub async fn list_tools(
 	};
 	use aidash_capability::tenant_secret::{Attach, SecretSubject};
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
 	if let Some(secret) = &request.secret {
 		secret.validate()?;

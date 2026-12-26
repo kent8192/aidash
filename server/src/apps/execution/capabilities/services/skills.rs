@@ -17,6 +17,7 @@ use aidash_domain::capabilities::skills::{
 	PublicSkillMetadata, ReleaseSkillLoad, ReleaseText, SkillCorrection, SkillLoadCall,
 	SkillLoadOutcome, SkillReadOutcome, release_skill_id,
 };
+use aidash_domain::tool::KnowledgeRefusal;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -191,6 +192,8 @@ pub(crate) async fn release_loaded(
 
 /// Legacy Skill readers expose release Skills without mounting their packages
 /// or requiring a Runner or Working Area. Existing mounted Skills share the list.
+/// For `skill_load` the caller holds the Run row, which serializes a first load
+/// and its retry.
 pub(crate) async fn release_tool(
 	store: &Store,
 	access: &mut Access,
@@ -278,7 +281,9 @@ pub(crate) async fn release_tool(
 					.digest
 					.is_some_and(|digest| digest != binding.digest)
 			{
-				return Err(crate::Error::Invalid("SKILL_CONTENT_CHANGED".into()));
+				return Err(crate::Error::ToolRefused(
+					KnowledgeRefusal::SkillContentChanged.boxed(),
+				));
 			}
 			crate::authorization::catalog::entry(access, &binding.identity.local(), "skill.use")
 				.await?;
@@ -291,7 +296,11 @@ pub(crate) async fn release_tool(
 				None if request.path == "SKILL.md" => {
 					(skill_body(&binding.definition)?.to_owned(), None)
 				}
-				None => return Err(crate::Error::NotFound("skill file unavailable".into())),
+				None => {
+					return Err(crate::Error::ToolRefused(
+						KnowledgeRefusal::SkillFileUnavailable.boxed(),
+					));
+				}
 			};
 			if encoding.as_deref() == Some("base64") {
 				return Ok(Some(json!(SkillReadOutcome::ReleaseBinary {
@@ -329,12 +338,11 @@ pub(crate) async fn release_tool(
 				.expected_digest
 				.is_some_and(|digest| digest != binding.digest)
 		{
-			return Err(crate::Error::Invalid("SKILL_CONTENT_CHANGED".into()));
+			return Err(crate::Error::ToolRefused(
+				KnowledgeRefusal::SkillContentChanged.boxed(),
+			));
 		}
 		crate::authorization::catalog::entry(access, &binding.identity.local(), "skill.use")
-			.await?;
-		// Serialize a first load and its retry on the existing Run record.
-		crate::apps::execution::models::RunInput::locked_run(access.tx.native_mut(), run.id)
 			.await?;
 		if !release_loaded(access, run, binding).await? {
 			super::records::insert(

@@ -321,8 +321,16 @@ pub(super) async fn manifest(
 			size: original.size,
 			digest: original.digest.clone(),
 		},
-		output_bytes: positive(limits["output_bytes"].as_u64().ok_or(Error::Forbidden)?)?,
-		disk_bytes: positive(limits["disk_bytes"].as_u64().ok_or(Error::Forbidden)?)?,
+		output_bytes: positive(
+			limits["output_bytes"]
+				.as_u64()
+				.ok_or_else(|| Error::Internal("capability limits hold no output_bytes".into()))?,
+		)?,
+		disk_bytes: positive(
+			limits["disk_bytes"]
+				.as_u64()
+				.ok_or_else(|| Error::Internal("capability limits hold no disk_bytes".into()))?,
+		)?,
 		release_on_ack: false,
 	})
 }
@@ -331,18 +339,27 @@ pub(super) async fn manifest(
 /// a cancelled outcome the Runner keeps, never as an untyped 404.
 pub(super) fn cancel_body(data: &Value) -> Result<Value> {
 	Ok(json!(CancelDocumentJob {
-		instance: serde_json::from_value(data["instance"].clone())?,
-		job: serde_json::from_value(data["document_job"].clone())?,
+		instance: serde_json::from_value(data["instance"].clone()).map_err(|_| Error::Internal(
+			"stored extraction holds an unreadable instance".into()
+		))?,
+		job: serde_json::from_value(data["document_job"].clone()).map_err(|_| Error::Internal(
+			"stored extraction holds an unreadable document_job".into()
+		))?,
 	}))
 }
 pub(super) fn verify(op: Uuid, reply: Value) -> Result<Value> {
-	let receipt: IsolatedReceipt = serde_json::from_value(reply.clone())?;
+	// `Error::Json` would tell the Agent that its own input is unreadable.
+	let receipt: IsolatedReceipt = serde_json::from_value(reply.clone()).map_err(|error| {
+		Error::Internal(format!("one-shot Runner receipt is unreadable: {error}"))
+	})?;
 	if receipt.operation_id != op
 		|| receipt.profile != IsolatedProfile::Document
 		|| receipt.acknowledged
 		|| (terminal(&reply) && receipt.result_digest.is_none())
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Internal(
+			"one-shot Runner receipt does not match its operation".into(),
+		));
 	}
 	Ok(reply)
 }
@@ -510,7 +527,9 @@ pub async fn count(port: &mut dyn OneShotPort, original: &Original) -> Result<Co
 	acknowledge(
 		port,
 		id,
-		observed["result_digest"].as_str().ok_or(Error::Forbidden)?,
+		observed["result_digest"]
+			.as_str()
+			.ok_or_else(|| Error::Internal("Runner reply holds no result digest".into()))?,
 	)
 	.await;
 	if observed["status"] != "completed" {
@@ -588,7 +607,7 @@ pub async fn extract_held(
 	let observed = run(&mut port, original, id, extract(seconds)?, seconds).await?;
 	let digest = observed["result_digest"]
 		.as_str()
-		.ok_or(Error::Forbidden)?
+		.ok_or_else(|| Error::Internal("Runner reply holds no result digest".into()))?
 		.to_owned();
 	if observed["status"] != "completed" {
 		acknowledge(&mut port, id, &digest).await;
@@ -723,7 +742,9 @@ pub async fn render_once(
 		rules::document_seconds(1),
 	)
 	.await?;
-	let digest = observed["result_digest"].as_str().ok_or(Error::Forbidden)?;
+	let digest = observed["result_digest"]
+		.as_str()
+		.ok_or_else(|| Error::Internal("Runner reply holds no result digest".into()))?;
 	let result = async {
 		if observed["status"] != "completed" {
             let cause = &observed["error"];

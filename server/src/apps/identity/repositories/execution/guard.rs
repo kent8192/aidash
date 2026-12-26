@@ -248,7 +248,9 @@ impl UseRecheckScope for RunGuard<'_> {
 	) -> Result<aidash_domain::registry::bindings::BindingSnapshot> {
 		let row = crate::apps::execution::models::Run::read_in(&mut **self.access.tx, run.id, None)
 			.await?
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		row.context
 			.binding_snapshot
 			.map(|snapshot| *snapshot)

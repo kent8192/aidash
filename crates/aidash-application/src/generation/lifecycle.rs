@@ -4,6 +4,7 @@ use crate::{
 	Error, Result,
 	ports::generation::lifecycle::{GenerationControls, GenerationLifecycleScope},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	generation::requests::{Action, Control, Request},
 	identity::Principal,
@@ -26,15 +27,15 @@ pub async fn control(
 		..
 	} = repository.principal()
 	else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 	};
 	if caller != tenant {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	// The Task's Read dependencies may need other Nodes, which cannot be asked
 	// under the exclusive lock; a shared lease checks them first (#751).
 	if !repository.visible_shared(outside, tenant, id).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 	}
 	let scope = TenancyScope::tenant(tenant)?;
 	let job = crate::ports::generation::lifecycle::in_scope(
@@ -45,13 +46,13 @@ pub async fn control(
 			Box::pin(async move {
 				let job = control.load(tenant, id).await?;
 				if !control.visible_row(&job).await? {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 				}
 				if !control.decide(&job, input.action.authorization()).await? {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 				}
 				if matches!(input.action, Action::Approve) && !control.decide_catalog(&job).await? {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 				}
 				control_in(control, &job, input, actor).await
 			})
@@ -130,6 +131,29 @@ pub async fn transition(
 	}
 	let updated = scope.update_status(job, status).await?;
 	scope.history(job, status, actor, reason).await?;
+	announce(scope, job, status).await?;
+	Ok(updated)
+}
+
+/// Makes a request `ACTIVE` without its event. The delegation of its Task needs
+/// the new status and takes locks that precede those of an event (ADR 0256), so
+/// the caller sends the event with [`announce`] once it has delegated.
+pub async fn activate(
+	scope: &mut dyn GenerationLifecycleScope,
+	job: &Request,
+	actor: &str,
+	reason: &str,
+) -> Result<()> {
+	scope.update_status(job, "ACTIVE").await?;
+	scope.history(job, "ACTIVE", actor, reason).await
+}
+
+/// Sends the event of a status that a request has reached.
+pub async fn announce(
+	scope: &mut dyn GenerationLifecycleScope,
+	job: &Request,
+	status: &str,
+) -> Result<()> {
 	if job.is_local() {
 		scope
 			.event(
@@ -139,7 +163,7 @@ pub async fn transition(
 			)
 			.await?;
 	}
-	Ok(updated)
+	Ok(())
 }
 #[cfg(test)]
 mod tests;

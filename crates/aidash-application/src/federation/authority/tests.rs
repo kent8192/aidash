@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::federation::authority::Unreachable;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{federation::route::Route, semantic::Failure};
 use async_trait::async_trait;
 use rstest::rstest;
@@ -20,7 +21,10 @@ fn reply(status: u16) -> Reply {
 #[case(401)]
 #[case(403)]
 fn permanent_denials_never_reflect_peer_body(#[case] status: u16) {
-	assert!(matches!(classify(reply(status)), Err(Error::Forbidden)));
+	assert!(matches!(
+		classify(reply(status)),
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
 }
 #[rstest]
 fn a_receiver_that_did_not_find_it_is_no_denial() {
@@ -126,7 +130,7 @@ impl Peers for Sources {
 		);
 		self.log.lock().unwrap().push(format!("trust:{node}"));
 		if self.denied {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(crate::test_support::foreign_route(node))
 	}
@@ -518,7 +522,10 @@ async fn home_authority_waits_out_transport_and_gateway_failures(
 		("/scoped/execution/inspect", _) | (_, Some(500)) => {
 			assert!(matches!(result, Err(Error::Upstream(_))));
 		}
-		(_, Some(403)) => assert!(matches!(result, Err(Error::Forbidden))),
+		(_, Some(403)) => assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+		)),
 		(_, Some(404)) => assert!(matches!(result, Err(Error::NotFound(_)))),
 		(_, Some(409)) => assert!(matches!(result, Err(Error::Conflict(_)))),
 		_ => {
@@ -571,5 +578,86 @@ fn remote_retirement_keeps_its_type_and_discards_peer_text(#[case] path: &str) {
 	assert!(
 		matches!(classify_request(path, response), Err(Error::ProjectionRetired(message))
 		if message == "the receiver's execution pin has been retired")
+	);
+}
+
+#[test]
+fn onward_delegation_refusal_keeps_its_type_and_discards_peer_text() {
+	use aidash_domain::coordination::{self, task::TaskRefusal};
+	use aidash_domain::federation::execution::{
+		Refusal, RemoteDelegationRefusal, UnrecordedDelegationStep,
+	};
+	use aidash_domain::tool::ReceiptRefusal;
+
+	let task_id = uuid::Uuid::from_u128(0x42);
+	let cases = [
+		(
+			RemoteDelegationRefusal::AdmissionUnanswered { task: task_id },
+			TaskRefusal::AdmissionUnanswered { task: task_id },
+		),
+		(
+			RemoteDelegationRefusal::DelegationUnrecorded {
+				task: Some(task_id),
+				step: UnrecordedDelegationStep::ActivationFailed,
+				target_refusal: Some(Refusal::CatalogApproval),
+			},
+			TaskRefusal::DelegationUnrecorded {
+				task: Some(task_id),
+				words: "the target Node admitted the task, but did not activate it: the target Node has no Catalog Approval for the agent or its dependencies".into(),
+			},
+		),
+		(
+			RemoteDelegationRefusal::DelegationUnrecorded {
+				task: Some(task_id),
+				step: UnrecordedDelegationStep::ActivationUnanswered,
+				target_refusal: None,
+			},
+			TaskRefusal::DelegationUnrecorded {
+				task: Some(task_id),
+				words: "the target Node admitted the task, and this Node could not confirm whether it activated it".into(),
+			},
+		),
+		(
+			RemoteDelegationRefusal::TargetRefused {
+				reason: Refusal::CatalogApproval,
+			},
+			TaskRefusal::TargetRefused(Refusal::CatalogApproval),
+		),
+	];
+
+	for (wire, expected) in cases {
+		let mut response = reply(400);
+		response.body = Ok(serde_json::to_vec(&json!({
+			"code": "delegation_unrecorded",
+			"tool_refusal": true,
+			"error": "private home detail that must not cross nodes",
+			"delegation_refusal": wire,
+		}))
+		.unwrap());
+		let err = classify_request("/scoped/execution/commands", response).unwrap_err();
+		match err {
+			Error::ToolRefused(boxed) => assert_eq!(
+				*boxed,
+				ReceiptRefusal::Coordination(coordination::Refusal::Task(expected)),
+			),
+			other => panic!("expected typed ToolRefused, got {other:?}"),
+		}
+	}
+
+	// Sanitization check: arbitrary internal text inside DelegationUnrecorded
+	// never enters the wire type.
+	let sanitized =
+		RemoteDelegationRefusal::from_task_refusal(&TaskRefusal::DelegationUnrecorded {
+			task: Some(task_id),
+			words: "postgres://secret-internal-host/db".into(),
+		})
+		.unwrap();
+	assert_eq!(
+		sanitized,
+		RemoteDelegationRefusal::DelegationUnrecorded {
+			task: Some(task_id),
+			step: UnrecordedDelegationStep::RecordFailed,
+			target_refusal: None,
+		}
 	);
 }

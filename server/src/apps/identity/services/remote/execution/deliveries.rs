@@ -49,7 +49,9 @@ async fn admit(
 	tool: &str,
 ) -> Result<Admission> {
 	if !matches!(tool, "thread_message" | "completion_attachments") {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::Invalid(
+			"this tool cannot deliver to another Node".into(),
+		));
 	}
 	use aidash_application::ports::authorization::source::grants::GrantRepository as _;
 	let node = admitted.sender.to_string();
@@ -84,7 +86,9 @@ async fn admit(
 		let row = crate::bootstrap::peer_home_execution_repository(f)
 			.source_grant(grant, &node)
 			.await?
-			.ok_or(crate::Error::Forbidden)?;
+			.ok_or(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		let node_id = f
 			.config
 			.deployment
@@ -279,7 +283,9 @@ pub(crate) async fn commit(
 		.await?
 		.ok_or_else(|| crate::Error::NotFound("transfer unavailable".into()))?;
 	if description.input_digest != digest {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let node = admitted.sender.to_string();
 	let repository = repository(&f, &admitted, input.grant_id, description);
@@ -313,7 +319,9 @@ pub(crate) async fn commit(
 		descriptions,
 	} = &input.purpose
 	else {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	};
 	let (description, files) =
 		match receiver::staged_parts(&repository, &node, identity.clone()).await? {
@@ -518,12 +526,11 @@ async fn stage_completion(
 		let mut credit = 0_i64;
 		for (file, parts) in description.files.iter().zip(parts) {
 			let id = Uuid::new_v5(&message, file.path.as_bytes());
-			let saved: Option<Uuid> = crate::database::lock_order::scalar_optional(
+			let saved: Option<Uuid> = crate::database::lock_order::late::scalar_optional(
 				&mut **access.tx,
 				crate::database::lock_order::LockResource::ChannelAttachments,
 				vec![crate::database::lock_order::LockKey::Uuid(id)],
 				crate::database::lock_order::LockMode::Update,
-				None,
 				Query::select()
 					.column(Alias::new("id"))
 					.from(Alias::new("channel_attachments"))

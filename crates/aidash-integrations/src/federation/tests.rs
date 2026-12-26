@@ -339,7 +339,9 @@ async fn a_private_endpoint_the_deployment_does_not_permit_receives_nothing() {
 	*endpoint = "http://127.0.0.1:1".into();
 	assert!(matches!(
 		client.send(&route, "GET", "/observe", None).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied
+		))
 	));
 }
 

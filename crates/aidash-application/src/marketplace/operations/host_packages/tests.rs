@@ -189,7 +189,7 @@ async fn untrusted_deployment_administrator_spelling_and_stale_source_bytes_fail
 			"aidash://node"
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert!(scope.inner.calls.is_empty());
 	scope.principal = aidash_domain::identity::Principal::DeploymentAdministrator;

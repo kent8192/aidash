@@ -59,7 +59,9 @@ pub(super) async fn require_deliverable_source(
 				&access.snapshot.bundle,
 				&message.sender,
 			) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		return Ok(());
 	};
@@ -80,7 +82,9 @@ pub(super) async fn require_deliverable_source(
 		run_query,
 	)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	units::require_run_visible(lease.access(), record.metadata()).await?;
 	// Completions cannot attribute individual statements to the external
 	// result and its scope. The exact invocation has its own intake path.
@@ -88,7 +92,9 @@ pub(super) async fn require_deliverable_source(
 		.await?
 		.has_external_invocation
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		));
 	}
 	Ok(())
 }
@@ -179,7 +185,12 @@ pub(super) async fn human_response(
 	.map(|row| <aidash_domain::HumanRequest as crate::database::Record>::decode(&row))
 	.transpose()?
 	.ok_or_else(|| Error::Conflict("memory response source removed".into()))?;
-	let person = record.answered_by.as_deref().ok_or(Error::Forbidden)?;
+	let person = record
+		.answered_by
+		.as_deref()
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 	let run: Run = crate::database::query_as(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
@@ -194,18 +205,25 @@ pub(super) async fn human_response(
 	if !crate::apps::identity::repositories::approval_preferences::is_person(
 		&access.snapshot.bundle,
 		person,
-	) || !access.human_visible(&record).await?
-	{
-		return Err(Error::Forbidden);
+	) {
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
+	}
+	if !access.human_visible(&record).await? {
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	units::require_run_visible(Some(access), run.metadata()).await?;
-	let response = record.response.as_ref().ok_or(Error::Forbidden)?;
+	let response = record.response.as_ref().ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	let input = match record.kind.as_str() {
 		"APPROVAL_REQUIRED" => {
-			let approved = response
-				.get("approved")
-				.and_then(Value::as_bool)
-				.ok_or(Error::Forbidden)?;
+			let approved = response.get("approved").and_then(Value::as_bool).ok_or(
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
+			)?;
 			let prompt: Value = serde_json::from_str(&record.prompt).unwrap_or_default();
 			let tool = prompt.get("tool").and_then(Value::as_str);
 			let rationale = approval_context(lease, &run, response, tool).await?;
@@ -223,10 +241,16 @@ pub(super) async fn human_response(
 				.as_str()
 				.or_else(|| response.get("text").and_then(Value::as_str))
 				.or_else(|| response.get("answer").and_then(Value::as_str))
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))?;
 			json!({"kind":"human_feedback","question":record.prompt,"answer":answer})
 		}
-		_ => return Err(Error::Forbidden),
+		_ => {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
+		}
 	};
 	Ok((record, serde_json::to_string(&input)?))
 }
@@ -286,7 +310,9 @@ pub(super) async fn versioned_text(
 				.await?
 				.ok_or_else(|| Error::Conflict("memory message source removed".into()))?;
 			if !disclosure.message_visible(&message).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				));
 			}
 			if *revision != 1
 				|| aidash_domain::semantic::indexing::content_digest(&message.content) != *digest
@@ -321,7 +347,9 @@ pub(super) async fn versioned_text(
 				.await?
 				.ok_or_else(|| Error::Conflict("memory Deliverable source removed".into()))?;
 			if !disclosure.message_visible(&message).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				));
 			}
 			require_deliverable_source(lease, &message).await?;
 			let text = deliverable_text(&message)?;
@@ -375,9 +403,12 @@ pub(super) async fn versioned_text(
 			let access = lease.require_access()?;
 			let node = access.thread_node(bank.thread).await?;
 			crate::apps::drives::repository::memory_file(access, &node, file).await?;
-			let prepared = prepared
-				.filter(|read| &read.file == file)
-				.ok_or(Error::Forbidden)?;
+			let prepared =
+				prepared
+					.filter(|read| &read.file == file)
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotVisible,
+					))?;
 			Ok(prepared.text)
 		}
 		_ => Err(Error::Invalid(

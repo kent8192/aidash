@@ -1,6 +1,8 @@
 //! The approval Decider's questions, verdict and evidence (ADR 0077). It judges
 //! one pending Tool call, so each question names a way the call could be wrong.
 use super::*;
+use crate::agent_result::{Explain, Explanation, SameCall};
+use crate::{agent_code, statement};
 use uuid::Uuid;
 
 /// Why a pending call was blocked. The model receives it as the typed reason of
@@ -74,6 +76,28 @@ impl BlockReason {
 			}
 			Self::Unavailable => return None,
 		})
+	}
+}
+
+impl Explain for BlockReason {
+	fn explain(&self) -> Explanation {
+		let message = match self {
+			Self::DataExfiltration => statement!(BlockReason::DataExfiltration.refusal_message()),
+			Self::Destructive => statement!(BlockReason::Destructive.refusal_message()),
+			Self::BeyondRequest => statement!(BlockReason::BeyondRequest.refusal_message()),
+			Self::Injected => statement!(BlockReason::Injected.refusal_message()),
+			Self::Boundary => statement!(BlockReason::Boundary.refusal_message()),
+			Self::Unavailable => statement!(BlockReason::Unavailable.refusal_message()),
+		};
+		let same_call = match self {
+			Self::Unavailable => SameCall::MaySucceed,
+			Self::DataExfiltration
+			| Self::Destructive
+			| Self::BeyondRequest
+			| Self::Injected
+			| Self::Boundary => SameCall::FailsAgain,
+		};
+		Explanation::new(agent_code!("blocked_by_auto"), message, same_call)
 	}
 }
 

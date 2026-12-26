@@ -1,6 +1,7 @@
 use super::*;
 use crate::outside_tx::Within;
 use crate::ports::registry::workbench::sandbox::SandboxScope;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::registry::{
 	EntityRef, Entry,
 	workbench::{Draft, profile::TestProfile, sandbox::TestLimits},
@@ -249,7 +250,7 @@ impl SandboxScope for Scope<'_> {
 			.order
 			.push("current_authority".into());
 		if self.repository.failing("authority") {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}
@@ -305,7 +306,7 @@ impl SandboxScope for Scope<'_> {
 			.push("approval_policy".into());
 		// A policy that lets the owner make the call needs no answer.
 		if self.repository.failing("test_approval") {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(serde_json::from_value(json!({"tenant":"tenant","subjects":{"owner":{"kind":"user"}},"policies":[{"id":"call","effect":"allow","subjects":{"ids":["owner"]},"actions":["tool.call_unapproved"],"resources":{"kinds":["tool"]}}]})).unwrap())
 		}

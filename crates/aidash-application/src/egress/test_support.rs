@@ -1,6 +1,7 @@
 //! An in-memory scope authority for gateway tests, never for deployment.
 use super::{ConnectionRecord, Direction, EgressScopes, RefusalTally, ScopeSettings};
 use crate::{Error, Result};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::egress::ScopeId;
 use async_trait::async_trait;
 use chrono::NaiveDate;
@@ -65,7 +66,7 @@ impl MemoryScopes {
 	}
 	fn check(&self, id: &ScopeId) -> Result<()> {
 		if id != &self.settings.id {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		Ok(())
 	}

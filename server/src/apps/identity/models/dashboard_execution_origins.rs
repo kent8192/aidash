@@ -269,7 +269,9 @@ impl DashboardExecutionOrigin {
 			return Ok(None);
 		};
 		if tenant != mapping_tenant || subject != mapping_subject {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		Ok(Some((
 			Self::build()
@@ -303,12 +305,16 @@ impl DashboardExecutionOrigin {
 			.suspension_epoch
 			.map(u64::try_from)
 			.transpose()
-			.map_err(|_| crate::Error::Forbidden)?;
+			.map_err(|_| {
+				crate::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged)
+			})?;
 		let source_epoch = origin
 			.source_disable_epoch
 			.map(u64::try_from)
 			.transpose()
-			.map_err(|_| crate::Error::Forbidden)?;
+			.map_err(|_| {
+				crate::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged)
+			})?;
 		let binding = aidash_domain::accounts::DurableOrigin {
 			identity_id: origin.identity_id(),
 			account_id: origin.account_id,
@@ -343,9 +349,13 @@ impl DashboardExecutionOrigin {
 		let session = identity
 			.http_session
 			.as_ref()
-			.ok_or(crate::Error::Forbidden)?;
+			.ok_or(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			))?;
 		if session.identity_id != origin.identity_id() {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		authority
 			.validate_interactive(
@@ -490,12 +500,20 @@ impl DashboardExecutionOrigin {
 			.suspension_epoch
 			.map(i64::try_from)
 			.transpose()
-			.map_err(|_| crate::Error::Forbidden)?;
+			.map_err(|_| {
+				crate::Error::Internal(
+					"a suspension epoch of this Run's origin does not fit its column".into(),
+				)
+			})?;
 		let source_epoch = fresh
 			.source_disable_epoch
 			.map(i64::try_from)
 			.transpose()
-			.map_err(|_| crate::Error::Forbidden)?;
+			.map_err(|_| {
+				crate::Error::Internal(
+					"a suspension epoch of this Run's origin does not fit its column".into(),
+				)
+			})?;
 		let query = Query::update()
 			.table(Alias::new("dashboard_execution_origins"))
 			.value(Alias::new("account_id"), fresh.account_id)
@@ -527,12 +545,20 @@ impl DashboardExecutionOrigin {
 				.suspension_epoch
 				.map(u64::try_from)
 				.transpose()
-				.map_err(|_| crate::Error::Forbidden)?,
+				.map_err(|_| {
+					crate::Error::Internal(
+						"a stored suspension epoch of this Run's origin is negative".into(),
+					)
+				})?,
 			source_disable_epoch: origin
 				.source_disable_epoch
 				.map(u64::try_from)
 				.transpose()
-				.map_err(|_| crate::Error::Forbidden)?,
+				.map_err(|_| {
+					crate::Error::Internal(
+						"a stored suspension epoch of this Run's origin is negative".into(),
+					)
+				})?,
 		};
 		authority
 			.resume_suspended_origin(&bound, epoch)
@@ -566,7 +592,9 @@ impl DashboardExecutionOrigin {
 			return Ok(None);
 		};
 		if original.tenant != mapping.tenant || original.root_subject != mapping.subject {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		Ok(Some(SubjectIdentity {
 			http_session: None,

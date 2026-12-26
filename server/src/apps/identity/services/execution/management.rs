@@ -179,7 +179,9 @@ pub(crate) async fn readable(
 		.fetch_optional(&mut **access.tx)
 		.await?
 	}
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	let run = raw.inspect();
 	let thread = if run.is_local(node) {
 		access.thread(run.thread_id).await?
@@ -206,7 +208,9 @@ pub(crate) async fn readable(
 			.await?
 		};
 		if tenant.as_deref() != Some(&access.identity.tenant) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		access.resource(
 			"thread",
@@ -220,6 +224,7 @@ pub(crate) async fn readable(
 }
 
 pub(crate) async fn authorized(access: &mut Access, id: Uuid, node: &str) -> Result<RunInspection> {
+	crate::apps::workspaces::repositories::conducted::hold_of_run(&mut access.tx, id).await?;
 	let (run, resource) = readable(access, id, node).await?;
 	access.require(&resource, "run.control").await?;
 	Ok(run)
@@ -234,11 +239,13 @@ pub(crate) async fn get(
 	// A Deployment Administrator's stop has its own content-free route handlers
 	// (`safety_stop`); it never reaches the Subject diagnostics below.
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
 	Access::scoped(outside, &f.store, &identity, async |access| {
 		let (mut run, resource) = readable(access, id, f.config.deployment.as_str()).await?;
-		let may_control = access.decide(&resource, "run.control").await?;
+		let may_control = access.decide_shown(&resource, "run.control").await?;
 		let may_decline = if run.is_local(f.config.deployment.as_str()) {
 			crate::apps::identity::repositories::execution::details::may_decline_run(access, &run)
 				.await?
@@ -246,7 +253,9 @@ pub(crate) async fn get(
 			false
 		};
 		if !may_control && !may_decline {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		// Offered only to someone who may decline it, decided without writing a denial.
 		let offered = run.declinable_call.take();
@@ -280,7 +289,9 @@ pub(crate) async fn control(
 		ManagementAction::Cancel => RunControlAction::Cancel,
 	};
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
 	use crate::apps::execution::models::subnode_journal::batch;
 	let result: RunManagement = batch::retry!(outside; async {

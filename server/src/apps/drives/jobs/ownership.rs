@@ -517,7 +517,9 @@ impl<'a> Claim<'a> {
 		.await?
 		.is_none()
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		}
 		self.require(tx).await?;
 		if digests.is_empty() {

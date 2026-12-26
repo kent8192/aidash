@@ -248,8 +248,7 @@ impl CanonicalFreshnessPort for StoreCanonicalFreshness {
 			// The person cannot have it extracted now. Discovery may still do it
 			// for somebody else.
 			Err(
-				Error::Forbidden
-				| Error::ForbiddenBecause(_)
+				Error::ForbiddenBecause(_)
 				| Error::CredentialForbidden(_)
 				| Error::Conflict(_)
 				| Error::BudgetExhausted { .. },
@@ -328,8 +327,7 @@ pub(crate) async fn sweep(outside: &mut OutsideTx, store: &Store) -> Result<usiz
 			Ok(count) => reconciled += count,
 			// The scope waits for its next turn.
 			Err(
-				Error::Forbidden
-				| Error::ForbiddenBecause(_)
+				Error::ForbiddenBecause(_)
 				| Error::Conflict(_)
 				| Error::BudgetExhausted { .. }
 				| Error::CredentialForbidden(_),
@@ -532,9 +530,7 @@ impl<'a> ScopeGate<'a> {
 				}
 				let allowed = match node_access(access, &NodeName::parse(node)?, self.write).await {
 					Ok(()) => true,
-					Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
-						false
-					}
+					Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => false,
 					Err(error) => return Err(error),
 				};
 				self.nodes.insert(node.to_owned(), allowed);

@@ -72,7 +72,9 @@ fn rpc_error(status: tonic::Status) -> Error {
 		tonic::Code::PermissionDenied
 		| tonic::Code::NotFound
 		| tonic::Code::InvalidArgument
-		| tonic::Code::FailedPrecondition => Error::Forbidden,
+		| tonic::Code::FailedPrecondition => {
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
+		}
 		_ => Error::IdentityStatusUnavailable,
 	}
 }
@@ -99,9 +101,13 @@ impl Client {
 		if Uuid::parse_str(&response.source_identity_id).ok() != Some(source)
 			|| Uuid::parse_str(&response.account_id).is_err()
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
-		Uuid::parse_str(&response.product_session_id).map_err(|_| Error::Forbidden)
+		Uuid::parse_str(&response.product_session_id).map_err(|_| {
+			Error::Internal("Authentication Server returned a malformed product session id".into())
+		})
 	}
 	/// Enables a source again. `restoration` names this call, so that
 	/// [`Self::withdraw_restoration`] can undo or prevent exactly it.
@@ -123,7 +129,9 @@ impl Client {
 		if result.completed {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))
 		}
 	}
 	/// Disables a source again if `restoration` is what enabled it.
@@ -204,7 +212,7 @@ impl Client {
 			Ok(response) => response,
 			// A definite refusal ends the reuse at once, so open streams of the
 			// session stop at their next frame instead of up to T later.
-			Err(error @ (Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized)) => {
+			Err(error @ (Error::ForbiddenBecause(_) | Error::Unauthorized)) => {
 				*last = None;
 				return Err(error);
 			}
@@ -322,7 +330,9 @@ impl Client {
 			|| origin.suspension_epoch.unwrap_or(0) != response.suspension_epoch.unwrap_or(0)
 			|| origin.source_disable_epoch.unwrap_or(0) != response.source_disable_epoch
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
 		}
 		Ok(())
 	}
@@ -342,10 +352,7 @@ fn origin_key(origin: &aidash_domain::accounts::DurableOrigin) -> OriginKey {
 fn definite_refusal(error: &Error) -> bool {
 	matches!(
 		error,
-		Error::Forbidden
-			| Error::ForbiddenBecause(_)
-			| Error::Unauthorized
-			| Error::AccountSuspended { .. }
+		Error::ForbiddenBecause(_) | Error::Unauthorized | Error::AccountSuspended { .. }
 	)
 }
 
@@ -354,7 +361,9 @@ fn require_validity(identity: Uuid, response: &ValidityResponse, interactive: bo
 		return if response.reason == "unavailable" {
 			Err(Error::IdentityStatusUnavailable)
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			))
 		};
 	}
 	if Uuid::parse_str(&response.source_identity_id).ok() != Some(identity)
@@ -362,7 +371,9 @@ fn require_validity(identity: Uuid, response: &ValidityResponse, interactive: bo
 			&& Uuid::parse_str(&response.account_id).is_err())
 		|| (!interactive && !response.account_id.is_empty() && response.suspension_epoch.is_none())
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	Ok(())
 }
@@ -443,7 +454,9 @@ impl Authority for Client {
 			account_id: if response.account_id.is_empty() {
 				None
 			} else {
-				Some(Uuid::parse_str(&response.account_id).map_err(|_| Error::Forbidden)?)
+				Some(Uuid::parse_str(&response.account_id).map_err(|_| {
+					Error::Internal("the validated account id stopped parsing".into())
+				})?)
 			},
 			suspension_epoch: response.suspension_epoch,
 			source_disable_epoch: Some(response.source_disable_epoch),
@@ -523,7 +536,9 @@ impl Authority for Client {
 		{
 			return Ok(None);
 		}
-		let account_id = Uuid::parse_str(&response.account_id).map_err(|_| Error::Forbidden)?;
+		let account_id = Uuid::parse_str(&response.account_id).map_err(|_| {
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged)
+		})?;
 		Ok(Some(aidash_domain::accounts::DurableOrigin {
 			identity_id: origin.identity_id,
 			account_id: Some(account_id),

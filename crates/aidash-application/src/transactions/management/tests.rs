@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::transactions::{
 	Isolation, Participant, coordination::Vote, management::History,
 };
@@ -51,7 +52,7 @@ fn status(id: Uuid) -> Status {
 }
 fn failure(category: &str) -> Error {
 	match category {
-		"forbidden" => Error::Forbidden,
+		"forbidden" => Error::ForbiddenBecause(ForbiddenReason::PolicyDenied),
 		"unauthorized" => Error::Unauthorized,
 		"not_found" => Error::NotFound("transaction".into()),
 		"external" => Error::upstream(
@@ -403,7 +404,10 @@ async fn immutable_decision_is_disclosed_only_to_a_named_participant(
 ) {
 	let result = decision(&repository, caller, Uuid::from_u128(1)).await;
 	if rejected {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+		));
 	} else {
 		// The participant sees the decision bound to the digest, never the
 		// manifest or the seed.

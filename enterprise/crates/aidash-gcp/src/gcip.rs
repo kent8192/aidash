@@ -203,7 +203,9 @@ struct User {
 #[async_trait]
 impl aidash_application::ports::authorization::dashboard::AccountStatus for AccountLookup {
 	async fn lookup(&self, issuer: &str, subject: &str) -> Result<AccountState> {
-		let tenant = tenant(&self.project, issuer).ok_or(Error::Forbidden)?;
+		let tenant = tenant(&self.project, issuer).ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		))?;
 		tokio::time::timeout(IO_TIMEOUT, async {
 			let token = self.credentials.token().await?;
 			let mut url = reqwest::Url::parse(&self.endpoint)

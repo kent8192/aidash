@@ -3,6 +3,8 @@ use aidash_application::{
 	provider_access::KeylessAccess,
 	tenant_secrets::{CallSecret, SecretRecord},
 };
+use aidash_domain::agent_result::OUTSIDE_BODY;
+use aidash_domain::tool::outside::{Ended, OutsideRefusal};
 use secrecy::SecretString;
 use std::sync::Arc;
 #[rstest::rstest]
@@ -31,7 +33,15 @@ async fn web_fetch_retries_transient_statuses_and_reports_terminal_source_reject
 		let response = client.get(url.clone()).send().await.unwrap();
 		assert_eq!(
 			web_fetch_response(response, &url).await.unwrap(),
-			json!({"ok":false,"error":{"kind":"http_status","url":url.as_str(),"status":status}})
+			OutsideRefusal::ServiceStatus {
+				status,
+				body: None,
+				change_may_have_started: false,
+			}
+			.mark(
+				Ended::Failed,
+				json!({"ok":false,"error":{"kind":"http_status","url":url.as_str(),"status":status}}),
+			)
 		);
 	}
 	for status in [408, 429, 500] {
@@ -67,6 +77,7 @@ async fn native_http_dns_resolution_is_bounded_by_the_tool_deadline() {
 
 mod destinations {
 	use super::*;
+	use aidash_domain::agent_result::AgentResult;
 	use aidash_domain::keyless::PermittedOrigins;
 	use axum::{
 		Json, Router,
@@ -75,6 +86,80 @@ mod destinations {
 		routing::post,
 	};
 	use std::time::Duration;
+
+	#[rstest::rstest]
+	#[case::internal_error("unsafe", -32603, Ended::Uncertain)]
+	#[case::server_error("unsafe", -32000, Ended::Uncertain)]
+	#[case::read_only("read_only", -32603, Ended::Failed)]
+	#[case::idempotent("idempotent", -32603, Ended::Failed)]
+	#[case::invalid_params("unsafe", -32602, Ended::Failed)]
+	#[case::method_not_found("unsafe", -32601, Ended::Failed)]
+	#[case::invalid_request("unsafe", -32600, Ended::Failed)]
+	#[case::parse_error("unsafe", -32700, Ended::Failed)]
+	#[tokio::test]
+	async fn a_protocol_error_after_the_tool_ran_is_uncertain_unless_its_code_or_replay_says_otherwise(
+		#[case] replay: &str,
+		#[case] code: i32,
+		#[case] ended: Ended,
+	) {
+		use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+		// The server raises a counter, then answers the call with a JSON-RPC error.
+		let ran = Arc::new(AtomicUsize::new(0));
+		let counter = ran.clone();
+		let respond = move |Json(body): Json<Value>| {
+			let counter = counter.clone();
+			async move {
+				if body["method"] == "tools/call" {
+					counter.fetch_add(1, SeqCst);
+					return Json(
+						json!({"jsonrpc":"2.0","id":body["id"],"error":{"code":code,"message":"boom"}}),
+					)
+					.into_response();
+				}
+				echo_mcp(Json(body)).await
+			}
+		};
+		let (listener, port) = serve().await;
+		let server = tokio::spawn(async move {
+			axum::serve(listener, Router::new().route("/", post(respond)))
+				.await
+				.unwrap()
+		});
+		let base = format!("http://127.0.0.1:{port}");
+		let transport = tools(&[&base]);
+		let config = ToolConfig::Mcp {
+			endpoint: format!("{base}/"),
+			tool_name: "echo".into(),
+			replay: replay.into(),
+			idempotency_argument: (replay == "idempotent").then(|| "request_id".into()),
+			secret: None,
+			secret_owner: Default::default(),
+			scopes: None,
+		};
+		let output =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					transport
+						.invoke(outside, &config, json!({}), "key", None)
+						.await
+				},
+			))
+			.await
+			.unwrap();
+		assert_eq!(
+			output,
+			OutsideRefusal::ProtocolError {
+				words: "boom".into()
+			}
+			.mark(
+				ended,
+				json!({"error":{"kind":"mcp_error","message":"boom"}})
+			)
+		);
+		assert_eq!(ran.load(SeqCst), 1, "the call is sent once");
+		server.abort();
+	}
 
 	#[tokio::test]
 	async fn mcp_call_http_status_obeys_replay_safety_and_retry_after() {
@@ -317,7 +402,13 @@ mod destinations {
 			.unwrap();
 		assert_eq!(
 			rejected,
-			json!({"error":{"kind":"mcp_error","message":"call rejected"}})
+			OutsideRefusal::ProtocolError {
+				words: "call rejected".into(),
+			}
+			.mark(
+				Ended::Failed,
+				json!({"error":{"kind":"mcp_error","message":"call rejected"}}),
+			)
 		);
 		server.abort();
 	}
@@ -495,6 +586,40 @@ mod destinations {
 	}
 
 	#[tokio::test]
+	async fn an_outside_body_that_says_blocked_is_done() {
+		let (listener, port) = serve().await;
+		let server = tokio::spawn(async move {
+			axum::serve(
+				listener,
+				Router::new().route("/", post(|| async { Json(json!({"status":"blocked"})) })),
+			)
+			.await
+			.unwrap()
+		});
+		let endpoint = format!("http://127.0.0.1:{port}");
+
+		let receipt =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tools(&[&endpoint])
+						.invoke(outside, &http(endpoint.clone()), json!({}), "key", None)
+						.await
+				},
+			))
+			.await
+			.unwrap();
+
+		assert_eq!(
+			AgentResult::from_transport(receipt),
+			AgentResult::Done {
+				data: json!({"status":"blocked"})
+			}
+		);
+		server.abort();
+	}
+
+	#[tokio::test]
 	async fn http_success_with_unreadable_result_is_completed() {
 		let (listener, port) = serve().await;
 		let server = tokio::spawn(async move {
@@ -585,7 +710,15 @@ mod destinations {
 			.unwrap();
 		assert_eq!(
 			result,
-			json!({"error":{"kind":"http_status","status":422,"body":"invalid input"}})
+			OutsideRefusal::ServiceStatus {
+				status: 422,
+				body: Some("invalid input".into()),
+				change_may_have_started: false,
+			}
+			.mark(
+				Ended::Failed,
+				json!({"error":{"kind":"http_status","status":422,"body":"invalid input"}}),
+			)
 		);
 		let truncated =
 			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
@@ -707,7 +840,7 @@ mod destinations {
 			))
 			.await
 			.unwrap(),
-			input
+			aidash_domain::agent_result::outside_body(input.clone())
 		);
 		let result =
 			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
@@ -803,7 +936,15 @@ mod destinations {
 			.await;
 		server.abort();
 		assert_eq!(refused, [true, true]);
-		assert!(matches!(listed, Err(Error::Forbidden)), "{listed:?}");
+		assert!(
+			matches!(
+				listed,
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied
+				))
+			),
+			"{listed:?}"
+		);
 	}
 
 	#[tokio::test]
@@ -1007,7 +1148,10 @@ async fn an_http_tool_sends_its_tenant_secret_as_the_bearer_credential_and_nothi
 	))
 	.await
 	.unwrap();
-	assert_eq!(with["authorization"], "Bearer tenant-secret-value");
+	assert_eq!(
+		with[OUTSIDE_BODY]["authorization"],
+		"Bearer tenant-secret-value"
+	);
 	let without =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
@@ -1015,7 +1159,10 @@ async fn an_http_tool_sends_its_tenant_secret_as_the_bearer_credential_and_nothi
 		))
 		.await
 		.unwrap();
-	assert_eq!(without["authorization"], Value::Null);
+	assert_eq!(
+		without[OUTSIDE_BODY].get("authorization"),
+		Some(&Value::Null)
+	);
 	server.abort();
 	let _ = server.await;
 }
@@ -1038,7 +1185,7 @@ async fn an_http_tool_names_aidash_as_its_user_agent() {
 		))
 		.await
 		.unwrap();
-	assert_eq!(result["user_agent"], crate::USER_AGENT);
+	assert_eq!(result[OUTSIDE_BODY]["user_agent"], crate::USER_AGENT);
 	server.abort();
 	let _ = server.await;
 }
@@ -1273,7 +1420,9 @@ async fn an_mcp_endpoint_outside_the_permitted_origins_is_never_contacted() {
 		assert!(
 			matches!(
 				mcp_read_only_hint(&clients, &origins, &endpoint, "lookup").await,
-				Err(Error::Forbidden)
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied
+				))
 			),
 			"{endpoint}: a non-public address literal is forbidden"
 		);
@@ -1283,7 +1432,9 @@ async fn an_mcp_endpoint_outside_the_permitted_origins_is_never_contacted() {
 	assert!(
 		matches!(
 			mcp_read_only_hint(&clients, &permitting([]), &name, "lookup").await,
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied
+			))
 		),
 		"a name resolving to loopback is refused"
 	);
@@ -1346,7 +1497,15 @@ async fn an_unpermitted_plaintext_mcp_hint_is_refused_before_discovery() {
 	clients.public = public;
 	let result = mcp_read_only_hint(&clients, &KeylessAccess::default(), &endpoint, "lookup").await;
 	server.abort();
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(
+			result,
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied
+			))
+		),
+		"{result:?}"
+	);
 }
 
 /// Brokered Tenant Secret transports never read a value: they send the call to
@@ -1478,6 +1637,7 @@ mod brokered {
 			))
 			.await
 			.unwrap();
+		let result = &result[OUTSIDE_BODY];
 		assert_eq!(result["path"], "/v1/forward/echo");
 		assert_eq!(result["token"], "broker-token");
 		assert_eq!(result["authorization"], Value::Null);

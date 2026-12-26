@@ -3,6 +3,7 @@ use crate::{
 	generation::test_support, ports::generation::assignment::GenerationAssignmentScope,
 	ports::registry::CoreToolCatalog,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	approval_rules::{ApprovalKind, ApprovalMode, ApprovalRule, RuleEffect, RuleTarget, Settings},
 	capabilities::CoreCapabilities,
@@ -57,6 +58,8 @@ struct Scope {
 	generated: BTreeSet<String>,
 	/// Generated agents a chain of this scope's root person generated.
 	reusable: BTreeSet<String>,
+	/// The generated agent is retired after it was chosen.
+	retired_meanwhile: bool,
 	depth: Option<i32>,
 	active: i64,
 	visible: bool,
@@ -113,6 +116,7 @@ impl Scope {
 			catalog: vec![],
 			generated: BTreeSet::new(),
 			reusable: BTreeSet::new(),
+			retired_meanwhile: false,
 			depth: None,
 			active: 0,
 			visible: true,
@@ -423,6 +427,11 @@ impl GenerationAssignmentScope for Scope {
 		self.point(&point).await?;
 		Ok(!self.state.lock().unwrap().denied.contains(&point))
 	}
+	async fn read_policy(&mut self, id: &str) -> Result<Policy> {
+		assert_eq!(id, self.policy.id);
+		self.point("policy.read").await?;
+		Ok(self.policy.clone())
+	}
 	async fn policy(&mut self, id: &str) -> Result<Policy> {
 		assert_eq!(id, self.policy.id);
 		self.point("policy.lock").await?;
@@ -451,6 +460,10 @@ impl GenerationAssignmentScope for Scope {
 	async fn reusable(&mut self, entry: &Entry) -> Result<bool> {
 		self.point(format!("reusable:{}", entry.id)).await?;
 		Ok(self.reusable.contains(&entry.id))
+	}
+	async fn hold_reusable(&mut self, entry: &Entry) -> Result<bool> {
+		self.point(format!("reusable.lock:{}", entry.id)).await?;
+		Ok(self.reusable.contains(&entry.id) && !self.retired_meanwhile)
 	}
 	async fn delegate(&mut self, task_id: Uuid, agent: &EntityRef) -> Result<Delegation> {
 		self.point("delegate").await?;
@@ -541,10 +554,10 @@ async fn local_creation_locks_before_reservation_and_notifies_after_commit(
 			"decide:generation.read:alice"
 		]
 	);
-	assert!(
-		state.calls.iter().position(|c| c == "policy.lock")
-			< state.calls.iter().position(|c| c == "existing")
-	);
+	let position = |call: &str| state.calls.iter().position(|c| c == call).unwrap();
+	assert!(position("policy.read") < position("existing"));
+	assert!(position("existing") < position("policy.lock"));
+	assert!(position("policy.lock") < position("insert"));
 	assert_eq!(
 		&state.calls[state.calls.len() - 3..],
 		["visible", "finish", "notify"]
@@ -596,7 +609,10 @@ async fn task_origin_rejects_wrong_creator_or_unproven_chain(
 	)
 	.await;
 	if wrong_creator || narrowed {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+		));
 		assert!(!scope.calls().iter().any(|c| c == "policy.lock"));
 	} else {
 		assert!(result.is_ok())
@@ -656,7 +672,7 @@ async fn current_admission_denials_prevent_policy_and_quota_access(
 			}
 		))
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	let state = repo.scope.state.lock().unwrap();
 	assert_eq!(
@@ -728,7 +744,10 @@ async fn exact_generation_retry_checks_current_visibility_without_spending_quota
 	if visible {
 		assert_eq!(generated(result.unwrap()).id, Uuid::from_u128(1));
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+		));
 	}
 	assert_eq!(scope.calls().last().unwrap(), "visible");
 	assert!(scope.effects.is_empty());
@@ -833,6 +852,33 @@ async fn a_generated_agent_is_reused_only_in_its_root_persons_chains(
 	assert_eq!(delegation.agent_id, expected);
 	assert!(scope.calls().iter().any(|c| c == "reusable:generated"));
 	assert!(!scope.calls().iter().any(|c| c == "insert"));
+	// The delegation locks rows that rank before the policy and the request.
+	assert!(!scope.calls().iter().any(|c| c == "policy.lock"));
+	let position = |call: &str| scope.calls().iter().position(|c| c == call);
+	let held = position("reusable.lock:generated");
+	assert_eq!(held.is_some(), same_person);
+	assert!(held.is_none_or(|held| position("delegate").unwrap() < held));
+}
+#[rstest]
+#[tokio::test]
+async fn an_agent_retired_during_the_assignment_is_a_conflict(validation: DefinitionValidation) {
+	// Arrange
+	let mut scope = Scope::new();
+	scope.ordinary("generated", true, SubjectKind::Agent);
+	scope.generated.insert("generated".into());
+	scope.reusable.insert("generated".into());
+	scope.retired_meanwhile = true;
+	// Act
+	let result = assign_in(
+		&mut scope,
+		Uuid::from_u128(2),
+		"policy",
+		"work",
+		&validation,
+	)
+	.await;
+	// Assert
+	assert!(matches!(result, Err(Error::Conflict(_))));
 }
 #[rstest]
 #[tokio::test]
@@ -1098,7 +1144,7 @@ async fn disabled_policy_cannot_create_after_live_checks(validation: DefinitionV
 			&validation
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert!(!scope.calls().iter().any(|c| c == "depth" || c == "insert"));
 }
@@ -1293,7 +1339,10 @@ async fn a_deny_rule_or_dont_ask_refuses_the_request_without_reserving_anything(
 	)
 	.await;
 
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
 	assert!(scope.effects.is_empty());
 }
 #[rstest]
@@ -1384,7 +1433,7 @@ async fn subnode_assignment_reuses_only_members_and_never_generates(
 			Some(&members)
 		)
 		.await,
-		Err(Error::Refused(_))
+		Err(Error::ToolRefused(ref refusal)) if *refusal == aidash_domain::coordination::task::TaskRefusal::NoMemberMatches.refused()
 	));
 	assert!(no_match.effects.is_empty());
 }
@@ -1466,7 +1515,7 @@ async fn a_draft_cannot_pick_a_component_the_policy_does_not_allow(
 			Some(&draft(vec![outside])),
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert!(!scope.effects.contains(&"insert".to_owned()));
 }
@@ -1517,7 +1566,13 @@ async fn a_remote_runs_assignment_never_selects_another_node(
 	.await;
 	// `names_home` also accepts the bare Deployment of the Thread's Node, which is
 	// still the Home's own Deployment.
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+		),
+		"{result:?}"
+	);
 }
 
 #[rstest]

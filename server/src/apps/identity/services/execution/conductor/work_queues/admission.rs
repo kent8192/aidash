@@ -119,7 +119,11 @@ impl PendingStarts {
 		let Some(creator) = state.runtime.conductor else {
 			return Ok(());
 		};
-		let root = state.stream.as_ref().ok_or(Error::Forbidden)?.subnode;
+		let root = state
+			.stream
+			.as_ref()
+			.ok_or_else(|| Error::Internal("a Queue with a Conductor has no work stream".into()))?
+			.subnode;
 		let scope = access.tenancy()?;
 		let pending = access.tx.queue_starts.get_or_insert_with(|| {
 			Box::new(Self {

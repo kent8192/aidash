@@ -11,6 +11,7 @@ fn completion(
 	Completion {
 		message_id: Uuid::from_u128(7),
 		text: "answer".into(),
+		report: Vec::new(),
 		verdict: verdict.map(|verdict| Judgment {
 			verdict,
 			reason: "judged".into(),

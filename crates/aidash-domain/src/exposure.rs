@@ -2,6 +2,7 @@
 //! Discoverable capabilities, per-request selection with a deterministic
 //! three-tier 16 KiB unloaded index, and the durable Load state. Everything
 //! here is pure and deterministic; ties are broken by alias.
+use crate::tool::KnowledgeRefusal;
 use crate::{
 	Error, Result,
 	agent_plugin::{PluginName, PluginTools, ServerName},
@@ -996,7 +997,9 @@ pub fn search(
 			.parse::<usize>()
 			.ok()
 			.filter(|offset| *offset <= scored.len())
-			.ok_or_else(|| Error::Invalid("invalid capability_search cursor".into()))?,
+			.ok_or_else(|| {
+				Error::ToolRefused(KnowledgeRefusal::CapabilitySearchCursorInvalid.boxed())
+			})?,
 	};
 	let end = scored.len().min(offset + SEARCH_PAGE_SIZE);
 	let truncated = end < scored.len();
@@ -1043,7 +1046,9 @@ pub fn load(
 ) -> Result<Value> {
 	let capability = known(catalog, alias)?;
 	if capability.digest != expected_digest {
-		return Err(Error::Invalid("CAPABILITY_CHANGED".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::CapabilityChanged.boxed(),
+		));
 	}
 	if is_exposed(capability, state) {
 		return Ok(json!({
@@ -1073,7 +1078,8 @@ fn find<'a>(catalog: &'a [Capability], alias: &str) -> Option<&'a Capability> {
 	catalog.iter().find(|capability| capability.alias == alias)
 }
 fn known<'a>(catalog: &'a [Capability], alias: &str) -> Result<&'a Capability> {
-	find(catalog, alias).ok_or_else(|| Error::Invalid("UNKNOWN_CAPABILITY".into()))
+	find(catalog, alias)
+		.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::CapabilityUnknown.boxed()))
 }
 fn current(capability: &Capability, loaded: &Loaded) -> bool {
 	capability.kind == loaded.kind

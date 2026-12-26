@@ -235,6 +235,178 @@ async fn task_pod_observations_report_a_helper_this_runner_cannot_drive() {
 }
 
 #[tokio::test]
+async fn reused_admitted_helper_missing_stop_command_persists_incompatibility_and_keeps_replay_stop()
+ {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+
+	// Initial admission with a compatible helper and a live timed background command.
+	let ensure = request("pod_ensure");
+	let ensured = accepted(&server, &ensure).await;
+	let name = ensured["pod"].as_str().unwrap().to_owned();
+	let uid = cluster
+		.pod(&name)
+		.unwrap()
+		.metadata
+		.uid
+		.clone()
+		.expect("admitted Pod UID");
+	let mut bg = request("command_submit");
+	let bg_op = Uuid::new_v4().to_string();
+	bg["body"]["operation_id"] = json!(bg_op);
+	bg["body"]["background"] = json!(true);
+	bg["body"]["timeout_seconds"] = json!(600);
+	let accepted_bg = accepted(&server, &bg).await;
+	assert_eq!(accepted_bg["status"], "running");
+
+	let pod_id = ensure["body"]["placement"]["pod_id"].as_str().unwrap();
+	let space_path = root.path().join(format!(
+		"task-pods/{pod_id}/task-{pod_id}-1/execution-v2-spaces/{name}.json"
+	));
+
+	// Simulate an older Runner's admission receipt (compatible=true, no cached
+	// admitted_helper) with the same image digest on an upgraded Runner whose
+	// helper lacks `stop-command`.
+	let strip_cached_helper = || {
+		let mut saved: Value = serde_json::from_slice(&fs::read(&space_path).unwrap()).unwrap();
+		saved.as_object_mut().unwrap().remove("admitted_helper");
+		saved["compatible"] = json!(true);
+		saved["admitted"] = json!(true);
+		saved["admitted_pod_uid"] = json!(uid);
+		fs::write(&space_path, saved.to_string()).unwrap();
+	};
+	strip_cached_helper();
+	*cluster.helper_manifest.lock().unwrap() = Some(json!({
+		"protocol_version": "2.1.0",
+		"capabilities": [
+			"bootstrap",
+			"checkpoint",
+			"files",
+			"guest-exec",
+			"mcp_session",
+			"network-canary",
+			"prepare",
+			"probe",
+			"stop",
+			"supervise"
+		]
+	}));
+
+	// 1. A transient manifest RPC outage must NOT mark the admitted UID incompatible.
+	cluster.fail_helper_manifest.store(true, Ordering::SeqCst);
+	let (status, outage) = send(&server, &ensure).await;
+	assert_eq!(status, 503, "{outage}");
+	let poll = server.call(OBSERVATIONS, None).await;
+	assert_eq!(poll["snapshot"]["pods"][0]["base"]["compatible"], true);
+	assert_eq!(poll["snapshot"]["pods"][0]["ready"], true);
+	cluster.fail_helper_manifest.store(false, Ordering::SeqCst);
+
+	// 2. If Kubernetes replaces the Pod while reading its manifest, refuse as
+	//    stale without writing an incompatibility verdict onto the replacement.
+	let replacement_uid = Uuid::new_v4().to_string();
+	*cluster.replace_on_helper_manifest.lock().unwrap() = Some(replacement_uid.clone());
+	let mut next_cmd = request("command_submit");
+	next_cmd["body"]["operation_id"] = json!(Uuid::new_v4().to_string());
+	refused(&server, &next_cmd, "stale_generation").await;
+	let saved_after_race: Value = serde_json::from_slice(&fs::read(&space_path).unwrap()).unwrap();
+	assert_eq!(saved_after_race["pod_uid"], json!(uid));
+	assert_eq!(saved_after_race["compatible"], true);
+	// Restore the original Pod UID in the fake cluster for the real mismatch check.
+	let mut pod_obj = cluster.pod(&name).unwrap();
+	pod_obj.metadata.uid = Some(uid.clone());
+	cluster.evict(&name);
+	let mut restored = cluster.create(&pod_obj).await.unwrap();
+	// `create` assigns a new UID; match the space file's UID to the restored Pod.
+	let active_uid = restored.metadata.uid.take().unwrap();
+	let mut saved: Value = serde_json::from_slice(&fs::read(&space_path).unwrap()).unwrap();
+	saved["pod_uid"] = json!(active_uid);
+	saved["admitted_pod_uid"] = json!(active_uid);
+	saved["guard"]["pod_uid"] = json!(active_uid);
+	saved.as_object_mut().unwrap().remove("admitted_helper");
+	fs::write(&space_path, saved.to_string()).unwrap();
+	// Also update the accepted background record to match `active_uid`.
+	let bg_record_path = root.path().join(format!(
+		"task-pods/{pod_id}/task-{pod_id}-1/execution-v2/{bg_op}.json"
+	));
+	let mut bg_record: Value = serde_json::from_slice(&fs::read(&bg_record_path).unwrap()).unwrap();
+	bg_record["pod_uid"] = json!(active_uid);
+	fs::write(&bg_record_path, bg_record.to_string()).unwrap();
+
+	// 3. Reusing the admitted Pod with a real old manifest (missing stop-command)
+	//    must refuse reuse AND new commands, persist compatible=false for this
+	//    exact UID without running guest probes, and publish incompatible in
+	//    observations even with the same image digest and a live timed background.
+	let probes_before = cluster
+		.commands
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|cmd| cmd.iter().any(|arg| arg == "probe"))
+		.count();
+	refused(&server, &ensure, "runner_protocol_mismatch").await;
+	refused(&server, &next_cmd, "runner_protocol_mismatch").await;
+	let probes_after = cluster
+		.commands
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|cmd| cmd.iter().any(|arg| arg == "probe"))
+		.count();
+	assert_eq!(
+		probes_after, probes_before,
+		"busy Pod must not be re-probed"
+	);
+
+	let poll = server.call(OBSERVATIONS, None).await;
+	let observed = &poll["snapshot"]["pods"][0];
+	assert_eq!(observed["uid"], json!(active_uid));
+	assert_eq!(observed["ready"], false);
+	assert_eq!(observed["base"]["compatible"], false);
+	assert_eq!(observed["base"]["compatibility_status"], "incompatible");
+	assert_eq!(observed["base"]["update_pending"], false);
+	let live = observed["base"]["live_processes"].as_array().unwrap();
+	assert!(
+		live.iter().any(|p| p["background"] == true
+			&& p["deadline"]
+				.as_i64()
+				.is_some_and(|d| d > poll["observed_at"].as_i64().unwrap())),
+		"timed background process must remain visible on the incompatible observation: {live:?}"
+	);
+
+	// 4. Already-accepted command replay and stop still succeed after incompatibility.
+	let replayed = accepted(&server, &bg).await;
+	assert_eq!(replayed["operation_id"], json!(bg_op));
+	assert_eq!(replayed["status"], "running");
+	let mut stop_bg = request("command_result");
+	stop_bg["path"] = json!(format!(
+		"/v3/tasks/{}/background/stop",
+		ensure["body"]["placement"]["task_id"].as_str().unwrap()
+	));
+	stop_bg["body"]["operation_id"] = json!(bg_op);
+	let stopped = accepted(&server, &stop_bg).await;
+	assert_eq!(stopped["status"], "stopped");
+
+	// 5. Triggering the recheck through command submission first (from a cached
+	//    incompatible manifest) also persists incompatibility and blocks reuse.
+	let mut saved: Value = serde_json::from_slice(&fs::read(&space_path).unwrap()).unwrap();
+	saved["compatible"] = json!(true);
+	saved["admitted"] = json!(true);
+	saved["admitted_pod_uid"] = json!(active_uid);
+	fs::write(&space_path, saved.to_string()).unwrap();
+	let mut third_cmd = request("command_submit");
+	third_cmd["body"]["operation_id"] = json!(Uuid::new_v4().to_string());
+	refused(&server, &third_cmd, "runner_protocol_mismatch").await;
+	refused(&server, &ensure, "runner_protocol_mismatch").await;
+	let poll_again = server.call(OBSERVATIONS, None).await;
+	assert_eq!(
+		poll_again["snapshot"]["pods"][0]["base"]["compatible"],
+		false
+	);
+	assert_eq!(poll_again["snapshot"]["pods"][0]["ready"], false);
+}
+
+#[tokio::test]
 async fn the_monitor_stops_neither_an_idle_nor_an_unknown_pod() {
 	let cluster = Cluster::default();
 	let elsewhere = tempfile::tempdir().unwrap();

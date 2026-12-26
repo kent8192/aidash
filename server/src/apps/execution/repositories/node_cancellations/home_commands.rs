@@ -30,7 +30,9 @@ pub(crate) async fn require_in(
 		|| raw.metadata.task_id != cached.task_id
 		|| raw.metadata.thread_id != cached.thread_id
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let cancelled: bool = crate::database::native::query_scalar(
 		&Query::select()
@@ -76,6 +78,8 @@ pub(crate) async fn require_in(
 	if aidash_domain::federation::execution::settlement::allows(&raw, &inputs, operation, data) {
 		Ok(())
 	} else {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		))
 	}
 }

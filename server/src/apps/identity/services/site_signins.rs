@@ -35,7 +35,9 @@ impl SiteSignins {
 	/// must still have when it destroys the first value.
 	fn authorized_service(&self, actor: &Actor, check: Check) -> Result<(Service, Authority)> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let store = &self.runtime.store;
 		let authority = Authority::new(store, identity, check);
@@ -86,7 +88,9 @@ impl SiteSignins {
 				)
 				.await?
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				));
 			}
 			Ok(())
 		})

@@ -2,6 +2,8 @@
 //! in bounded parts. Nothing is kept beyond the Run's Context Journal (#987).
 //! The module keeps the `research` name only because the built-in it serves,
 //! `research.page@1`, keeps its stored identifier.
+use crate::agent_result::{AgentResult, Explain, Explanation, SameCall};
+use crate::{agent_code, statement};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -85,7 +87,7 @@ impl Failure {
 			Self::Refused => "refused",
 		}
 	}
-	fn explanation(self) -> &'static str {
+	const fn explanation(self) -> &'static str {
 		match self {
 			Self::InvalidInput => {
 				"The request needs an http(s) url and, optionally, a part of 1 or more."
@@ -104,9 +106,7 @@ impl Failure {
 			Self::ExtractionNotPermitted => {
 				"The document's permissions forbid extracting its text."
 			}
-			Self::CrossHostRedirect => {
-				"The page redirected to another host; request that address in a new call."
-			}
+			Self::CrossHostRedirect => "The page redirected to another host.",
 			Self::InsecureRedirect => "The page redirected from https to an unencrypted address.",
 			Self::Timeout => "The deadline expired before the page answered.",
 			Self::TransportError => "The connection to the site failed.",
@@ -119,6 +119,95 @@ impl Failure {
 			self,
 			Self::RateLimited | Self::ProviderUnavailable | Self::Timeout | Self::TransportError
 		)
+	}
+}
+
+impl Explain for Failure {
+	fn explain(&self) -> Explanation {
+		macro_rules! named {
+			($failure:ident, $code:literal) => {
+				(
+					agent_code!($code),
+					statement!(Failure::$failure.explanation()),
+				)
+			};
+		}
+		let (code, message) = match self {
+			Self::InvalidInput => named!(InvalidInput, "page_invalid_input"),
+			Self::NoSuchPart => named!(NoSuchPart, "page_no_such_part"),
+			Self::NonPublicDestination => {
+				named!(NonPublicDestination, "page_non_public_destination")
+			}
+			Self::ProviderAuth => named!(ProviderAuth, "page_provider_auth"),
+			Self::RateLimited => named!(RateLimited, "page_rate_limited"),
+			Self::ProviderUnavailable => {
+				named!(ProviderUnavailable, "page_provider_unavailable")
+			}
+			Self::ProviderRequestRejected => {
+				named!(ProviderRequestRejected, "page_provider_request_rejected")
+			}
+			Self::ProviderResponseInvalid => {
+				named!(ProviderResponseInvalid, "page_provider_response_invalid")
+			}
+			Self::ResponseTooLarge => named!(ResponseTooLarge, "page_response_too_large"),
+			Self::UnsupportedMedia => named!(UnsupportedMedia, "page_unsupported_media"),
+			Self::ExtractionFailed => named!(ExtractionFailed, "page_extraction_failed"),
+			Self::EncryptedDocument => named!(EncryptedDocument, "page_encrypted_document"),
+			Self::ExtractionNotPermitted => {
+				named!(ExtractionNotPermitted, "page_extraction_not_permitted")
+			}
+			Self::CrossHostRedirect => named!(CrossHostRedirect, "page_cross_host_redirect"),
+			Self::InsecureRedirect => named!(InsecureRedirect, "page_insecure_redirect"),
+			Self::Timeout => named!(Timeout, "page_timeout"),
+			Self::TransportError => named!(TransportError, "page_transport_error"),
+			Self::ResponseStreamError => {
+				named!(ResponseStreamError, "page_response_stream_error")
+			}
+			Self::Refused => named!(Refused, "page_refused"),
+		};
+		let same_call = if self.retryable() {
+			SameCall::MaySucceed
+		} else {
+			SameCall::FailsAgain
+		};
+		Explanation::new(code, message, same_call)
+	}
+}
+
+/// What the Agent is told about a page reading receipt. A page that was not read is named by
+/// its [`Failure`]; the site's words are not part of it.
+pub fn result(receipt: Value) -> AgentResult {
+	let not_read = receipt.get("contract").and_then(Value::as_str) == Some(RESULT_CONTRACT)
+		&& receipt.get("status").and_then(Value::as_str) == Some("error");
+	if !not_read {
+		return AgentResult::Done { data: receipt };
+	}
+	// Aidash wrote the code; one that cannot be read back is still not a success.
+	let failure = receipt
+		.get("error")
+		.and_then(|error| error.get("code"))
+		.and_then(|code| Failure::deserialize(code).ok())
+		.unwrap_or(Failure::ProviderResponseInvalid);
+	match failure {
+		Failure::InvalidInput | Failure::NonPublicDestination | Failure::Refused => {
+			AgentResult::rejected(&failure)
+		}
+		Failure::NoSuchPart
+		| Failure::ProviderAuth
+		| Failure::RateLimited
+		| Failure::ProviderUnavailable
+		| Failure::ProviderRequestRejected
+		| Failure::ProviderResponseInvalid
+		| Failure::ResponseTooLarge
+		| Failure::UnsupportedMedia
+		| Failure::ExtractionFailed
+		| Failure::EncryptedDocument
+		| Failure::ExtractionNotPermitted
+		| Failure::CrossHostRedirect
+		| Failure::InsecureRedirect
+		| Failure::Timeout
+		| Failure::TransportError
+		| Failure::ResponseStreamError => AgentResult::failed(&failure, true),
 	}
 }
 

@@ -1,5 +1,8 @@
 //! Core tool wire formats. A decoded receipt conveys no tool authority.
-use crate::{capabilities::errors::CapabilityError, goal::evidence::PublishFailure};
+use crate::{
+	capabilities::errors::CapabilityError, drive::refusal::DriveRefusal,
+	goal::evidence::PublishFailure,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -20,7 +23,15 @@ pub enum ReceiptError {
 		code: Option<String>,
 		kind: Option<String>,
 		message: Option<String>,
+		/// The words a typed error was refused with.
+		#[serde(default)]
+		quotes: Vec<QuotedWords>,
 	},
+}
+
+#[derive(Deserialize)]
+pub struct QuotedWords {
+	text: Option<String>,
 }
 
 impl From<CapabilityError> for ReceiptError {
@@ -29,6 +40,7 @@ impl From<CapabilityError> for ReceiptError {
 			code: Some(value.code),
 			kind: None,
 			message: Some(value.message),
+			quotes: Vec::new(),
 		}
 	}
 }
@@ -66,7 +78,9 @@ pub enum PublishJobReceipt {
 }
 
 /// Job failures are collected from the durable job by the evidence repository.
-/// Only a refusal before job creation belongs in the Run's own history.
+/// Only a refusal before job creation belongs in the Run's own history. A tool's receipt
+/// names the job beside the refusal; the typed result of that receipt names it by the
+/// refusal's code alone.
 #[derive(Deserialize)]
 pub struct PublishReceipt {
 	job_id: Option<Uuid>,
@@ -84,8 +98,18 @@ impl PublishReceipt {
 				code,
 				kind,
 				message,
-			} => (code.or(kind), message),
+				quotes,
+			} => {
+				let quoted = quotes.into_iter().next().and_then(|quote| quote.text);
+				(code.or(kind), quoted.or(message))
+			}
 		};
+		if code
+			.as_deref()
+			.is_some_and(DriveRefusal::is_publication_job_code)
+		{
+			return None;
+		}
 		Some(PublishFailure {
 			code: code.unwrap_or_else(|| "drive_publish_failed".into()),
 			message: message
@@ -112,6 +136,15 @@ mod tests {
 		});
 		let decoded: PublishReceipt = serde_json::from_value(receipt).unwrap();
 		assert!(decoded.immediate_failure().is_none());
+	}
+
+	#[test]
+	fn a_typed_refusal_keeps_the_words_it_quotes() {
+		let receipt = json!({"status": "rejected", "error": {
+			"code": "conflict", "message": "general", "quotes": [{"text": "stale"}]
+		}});
+		let decoded: PublishReceipt = serde_json::from_value(receipt).unwrap();
+		assert_eq!(decoded.immediate_failure().unwrap().message, "stale");
 	}
 
 	#[test]

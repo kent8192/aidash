@@ -2,6 +2,7 @@
 //! Generation requests are Tenant content: a Deployment Administrator reads none (#484).
 use super::visibility;
 use crate::{Error, Result, ports::generation::reads::GenerationReads};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	generation::{
 		policy::Spec,
@@ -13,7 +14,8 @@ use uuid::Uuid;
 fn same_tenant(principal: &Principal, tenant: &str) -> Result<()> {
 	match principal {
 		Principal::Subject { tenant: caller, .. } if caller == tenant => Ok(()),
-		_ => Err(Error::Forbidden),
+		Principal::Subject { .. } => Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope)),
+		_ => Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed)),
 	}
 }
 pub async fn list(
@@ -59,9 +61,12 @@ pub async fn history(
 	same_tenant(repository.principal(), tenant)?;
 	crate::ports::generation::reads::in_scope(repository, outside, move |scope, _| {
 		Box::pin(async move {
-			let job = scope.job(tenant, id).await?.ok_or(Error::Forbidden)?;
+			let job = scope
+				.job(tenant, id)
+				.await?
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 			if !visibility::visible(scope, &job).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 			}
 			scope.history(tenant, id).await
 		})
@@ -77,9 +82,12 @@ pub async fn usage(
 	same_tenant(repository.principal(), tenant)?;
 	crate::ports::generation::reads::in_scope(repository, outside, move |scope, _| {
 		Box::pin(async move {
-			let job = scope.job(tenant, id).await?.ok_or(Error::Forbidden)?;
+			let job = scope
+				.job(tenant, id)
+				.await?
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 			if !visibility::visible(scope, &job).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 			}
 			scope.usage(tenant, id).await
 		})
@@ -95,9 +103,12 @@ pub async fn specification(
 	same_tenant(repository.principal(), tenant)?;
 	crate::ports::generation::reads::in_scope(repository, outside, move |scope, _| {
 		Box::pin(async move {
-			let job = scope.job(tenant, id).await?.ok_or(Error::Forbidden)?;
+			let job = scope
+				.job(tenant, id)
+				.await?
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 			if !visibility::visible(scope, &job).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 			}
 			Ok(serde_json::from_value(
 				scope.specification(tenant, id).await?,

@@ -53,7 +53,7 @@ fn correction_and_fresh_start_replay_across_a_window_change() {
 		&mut events,
 		progress(json!({
 			"item_id":"0","entries":["d"],
-			"pending_notices":[{"recipient":"d","messages":["Revise the page"]}]
+			"pending_notices":[{"recipient":"d","messages":[{"words":{"by":"unrecorded","text":"Revise the page"}}]}]
 		})),
 	);
 	let waiting = fold(&events).unwrap();
@@ -71,7 +71,7 @@ fn correction_and_fresh_start_replay_across_a_window_change() {
 	assert_eq!(q.executions["0"].phase, ItemPhase::Running);
 	assert_eq!(
 		q.executions["0"].pending_notices[0].messages,
-		["Revise the page"]
+		[NoticeText::unrecorded("Revise the page")]
 	);
 	assert_eq!(q.state.items["1"].attempts, 0);
 	let mut capped = events.clone();

@@ -487,7 +487,9 @@ impl Service {
 			.ok_or_else(|| Error::Invalid("The OAuth Client needs provider endpoints.".into()))?;
 		let resource = domain::canonical_resource(resource)?;
 		if resource != domain::canonical_resource(&provider.resource)? {
-			return Err(Error::Forbidden);
+			return Err(Error::Invalid(
+				"OAuth resource does not match the provider".into(),
+			));
 		}
 		let ceiling = self.policy.scope_ceiling(&owner.tenant, &resource).await?;
 		let scopes = domain::admissible_scopes(

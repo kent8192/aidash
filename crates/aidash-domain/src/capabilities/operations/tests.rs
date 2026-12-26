@@ -117,6 +117,14 @@ fn valid_shell_requests_keep_default_and_explicit_seconds(
 	input.timeout_seconds = seconds;
 	assert_eq!(input.seconds(limits).unwrap(), expected);
 }
+fn fault(error: Error) -> PodFault {
+	match &error {
+		Error::ToolRefused(refusal) => refusal.pod_fault().cloned(),
+		_ => None,
+	}
+	.expect("a typed shell limit fault")
+}
+
 #[rstest]
 #[case::empty("", None)]
 #[case::zero("ok", Some(0))]
@@ -129,8 +137,11 @@ fn invalid_shell_bounds_keep_the_same_contract_code(
 ) {
 	input.command = command.into();
 	input.timeout_seconds = seconds;
-	assert!(
-		matches!(input.seconds(limits),Err(Error::Invalid(code)) if code=="INVALID_SHELL_LIMIT")
+	assert_eq!(
+		fault(input.seconds(limits).unwrap_err()),
+		PodFault::InvalidShellLimit {
+			maximum_seconds: limits.maximum_seconds
+		}
 	);
 }
 #[rstest]
@@ -138,8 +149,12 @@ fn oversized_shell_command_names_the_argv_limit(mut input: ShellRequest, limits:
 	input.command = "x".repeat(COMMAND_BYTES);
 	assert!(input.seconds(limits).is_ok());
 	input.command.push('x');
-	assert!(matches!(input.seconds(limits), Err(Error::Invalid(message))
-		if message.contains("65536 bytes") && message.contains("MAX_ARG_STRLEN")));
+	assert_eq!(
+		fault(input.seconds(limits).unwrap_err()),
+		PodFault::ShellCommandTooLong {
+			maximum_bytes: 65_536
+		}
+	);
 }
 #[rstest]
 fn command_limit_follows_the_kernel_argv_limit() {

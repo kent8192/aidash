@@ -57,6 +57,8 @@ pub trait HomeScope: Send {
 	/// Record on the Task's Thread that a person declined a call of a remote Run.
 	async fn call_declined(&mut self, thread: Uuid, event: Value) -> Result<()>;
 	async fn binding(&mut self, grant: Uuid) -> Result<Option<HomeBinding>>;
+	/// [`Self::binding`] for a caller that goes on to write what the binding keeps.
+	async fn binding_for_update(&mut self, grant: Uuid) -> Result<Option<HomeBinding>>;
 	async fn grants(&mut self, task: Uuid) -> Result<Vec<Grant>>;
 	/// Grants of other requesters, considered only for a content-free decline offer.
 	async fn holder_grants(&mut self, task: Uuid) -> Result<Vec<Grant>>;

@@ -1,5 +1,8 @@
 //! Operations available to the built-in Conductor of a conducted Thread.
 pub const ID: &str = "aidash.conductor";
+/// The calls that leave a call record in the transaction of their change, so that a
+/// stopped worker reads there whether anything was committed (ADR 0258).
+pub const RECORDED_CALLS: [&str; 2] = ["goal_propose", "topology_apply"];
 pub const VERSION: &str = "0.1.17";
 /// Decisions about Deliverable Taints and Pilot Gates (ADR 0253), before
 /// Conductor Requests (ADR 0240) added `request_reply` and `resolves`.
@@ -737,7 +740,7 @@ mod tests {
 		let mut contract = research_contract(crate::research::Operation::Fetch);
 		assert!(permits_tool(ID, VERSION, &descriptor, &contract));
 		assert!(!permits_tool(ID, TOPOLOGY_VERSION, &descriptor, &contract));
-		contract.behavior.effect = ToolEffect::Unsafe;
+		contract.behavior.effect = ToolEffect::Unsafe(crate::tool::Settles::Person);
 		assert!(!permits_tool(ID, VERSION, &descriptor, &contract));
 	}
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::tool::KnowledgeRefusal;
 use crate::{
 	context::{Context, ContextUsage},
 	registry::bindings::{BindingOrigin, Narrowing, ResolvedBinding, ResolvedDefinition},
@@ -362,11 +363,15 @@ fn load_rejects_unknown_and_changed_capabilities_and_loads_without_byte_caps() {
 	let state = ExposureState::default();
 	assert_eq!(
 		load(&catalog, &state, "missing", "sha256:x", 1),
-		Err(Error::Invalid("UNKNOWN_CAPABILITY".into()))
+		Err(Error::ToolRefused(
+			KnowledgeRefusal::CapabilityUnknown.boxed()
+		))
 	);
 	assert_eq!(
 		load(&catalog, &state, "first", "sha256:stale", 1),
-		Err(Error::Invalid("CAPABILITY_CHANGED".into()))
+		Err(Error::ToolRefused(
+			KnowledgeRefusal::CapabilityChanged.boxed()
+		))
 	);
 	let digest = capability(&catalog, "first").digest.clone();
 	let loaded = load(&catalog, &state, "first", &digest, 3).unwrap();
@@ -810,7 +815,9 @@ fn describe_returns_detail_and_measured_bytes_without_budget() {
 	assert_eq!(described["identity"]["registry"]["id"], "lookup");
 	assert_eq!(
 		describe(&catalog, "missing"),
-		Err(Error::Invalid("UNKNOWN_CAPABILITY".into()))
+		Err(Error::ToolRefused(
+			KnowledgeRefusal::CapabilityUnknown.boxed()
+		))
 	);
 }
 

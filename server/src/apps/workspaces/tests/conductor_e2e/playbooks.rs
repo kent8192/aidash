@@ -1,5 +1,6 @@
 //! Playbook admission and execution through Thread, Duty and Marketplace APIs.
 #![allow(unused_imports)]
+use super::conductor_requests::unquoted;
 use super::*;
 
 // ---------------------------------------------------------------- helpers
@@ -590,7 +591,7 @@ async fn the_plan_view_and_kanban_card_pin_the_playbooks_object(
 	assert!(run.context.events().any(|event| {
 		matches!(event, aidash_domain::context::ContextEvent::Tool { call, result, .. }
 			if call.name == "task_plan_apply"
-				&& result["violations"][0]["path"] == "/departure_reasons/seat_replaced:main/worker")
+				&& super::receipt(result)["violations"][0]["path"] == "/departure_reasons/seat_replaced:main/worker")
 	}));
 	let card = scenario.card().await;
 	assert_eq!(card["task_plan"]["plan"]["revision"], 1, "{card}");
@@ -845,7 +846,7 @@ async fn a_three_task_playbook_runs_in_order_without_a_task_plan_apply(
 			requests.iter().any(|request| {
 				let messages = request["messages"].to_string();
 				messages.contains(&format!("Check stage {id}."))
-					&& messages.contains("Playbook instruction for seat worker")
+					&& unquoted(&messages).contains(r#"{"seat":"worker"}"#)
 			}),
 			"first delivery to {id} lost the seat instruction"
 		);
@@ -982,8 +983,8 @@ async fn taking_over_a_thread_running_as_written_needs_left_as_written(
 	let first = run.context.events().any(|event| {
 		matches!(event, aidash_domain::context::ContextEvent::Tool { call, result, .. }
 			if call.name == "task_plan_apply"
-				&& result["violations"][0]["code"] == "departure_reason_required"
-				&& result["violations"][0]["path"] == "/departure_reasons/left_as_written")
+				&& super::receipt(result)["violations"][0]["code"] == "departure_reason_required"
+				&& super::receipt(result)["violations"][0]["path"] == "/departure_reasons/left_as_written")
 	});
 	assert!(first, "the first refusal named left_as_written");
 	assert!(used_tool(&run, "task_plan_apply"));
@@ -1182,9 +1183,7 @@ async fn apply_team(scenario: &Scenario, input: Value) -> Value {
 	let applied = scenario
 		.advance_until(|run| count(run) > count(&previous))
 		.await;
-	super::root_tool_result(&applied, "topology_apply")
-		.unwrap()
-		.clone()
+	super::root_tool_result(&applied, "topology_apply").unwrap()
 }
 
 #[rstest::rstest]
@@ -1220,7 +1219,7 @@ async fn a_direct_team_must_explain_replacing_the_recommended_agent(
 	assert!(run.context.events().any(|event| matches!(event,
 		aidash_domain::context::ContextEvent::Tool { call, result, .. }
 			if call.name == "topology_apply"
-				&& result["violations"][0]["path"] == "/departure_reasons/seat_replaced:main/worker"
+				&& super::receipt(result)["violations"][0]["path"] == "/departure_reasons/seat_replaced:main/worker"
 	)));
 	let card = scenario.card().await;
 	assert_eq!(card["topology"]["revision"], 1, "{card}");
@@ -1485,7 +1484,7 @@ async fn an_adapted_playbook_needs_reasons_for_omissions_before_finishing(
 	)
 	.await;
 	let run=scenario.advance_until(|run|run.context.events().filter(|event|matches!(event,aidash_domain::context::ContextEvent::Tool{call,..} if call.name=="task_plan_apply")).count()==2).await;
-	assert!(run.context.events().any(|event|matches!(event,aidash_domain::context::ContextEvent::GoalFeedback{instruction} if instruction.contains("task_removed:report-team.main") && instruction.contains("task_removed:report-team.check"))));
+	assert!(run.context.events().any(|event|matches!(event,aidash_domain::context::ContextEvent::GoalFeedback{notice: aidash_domain::agent_result::GoalNotice::PlaybookReasonsOwed{keys,..}} if ["task_removed:report-team.main","task_removed:report-team.check"].iter().all(|owed|keys.iter().any(|key|key==owed)))));
 	assert!(run.context.events().any(|event|matches!(event,aidash_domain::context::ContextEvent::Tool{result,..} if result.to_string().contains("500"))));
 	let card = scenario.card().await;
 	let view = &card["task_plan"]["playbooks"];

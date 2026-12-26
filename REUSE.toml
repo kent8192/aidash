@@ -78,13 +78,10 @@ SPDX-License-Identifier = "BUSL-1.1"
 [[annotations]]
 path = [
   "crates/aidash-domain/src/memory.rs",
-  "crates/aidash-domain/src/memory/recall.rs",
-  "crates/aidash-domain/src/memory/graph.rs",
   "crates/aidash-domain/src/memory/extraction.rs",
   "crates/aidash-domain/src/memory/consolidation.rs",
   "crates/aidash-application/src/memory.rs",
   "server/src/apps/knowledge/repositories/engine_jobs.rs",
-  "server/src/apps/knowledge/repositories/engine_jobs/consolidation.rs",
   "server/src/apps/knowledge/repositories/learning.rs",
   "server/src/apps/knowledge/services/memory_models.rs",
   "server/src/apps/knowledge/repositories/native_memory.rs",

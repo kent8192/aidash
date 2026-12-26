@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use rstest::rstest;
 use std::collections::BTreeMap;
 
@@ -33,7 +34,7 @@ impl Ledger for Fake {
 	async fn tenant_available(&mut self) -> Result<()> {
 		self.log.push("tenant");
 		if self.deleted {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(())
 	}

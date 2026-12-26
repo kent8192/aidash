@@ -2,6 +2,7 @@
 use crate::Result;
 use aidash_domain::{
 	RunMetadata,
+	agent_result::{Explain, Explanation, SameCall},
 	approval_rules::{ApprovalKind, ApprovalRule, AutoBlocks, Settings},
 	capabilities::{operations::MountedFile, records::Record},
 	decision::BlockReason,
@@ -11,6 +12,7 @@ use aidash_domain::{
 	run_input::RunInput,
 	tool::AgentPluginTool,
 };
+use aidash_domain::{agent_code, statement};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -156,7 +158,7 @@ pub enum Refusal {
 }
 impl Refusal {
 	/// What the model is told when the call is refused.
-	pub fn message(self) -> &'static str {
+	pub const fn message(self) -> &'static str {
 		match self {
 			Self::Forbidden => "tool call was refused by the Tenant's policy",
 			Self::Rule => "tool call was refused by an Approval Rule",
@@ -168,6 +170,26 @@ impl Refusal {
 			Self::Closed => "tool call approval was closed",
 			Self::Auto(reason) => reason.refusal_message(),
 		}
+	}
+}
+
+impl Explain for Refusal {
+	fn explain(&self) -> Explanation {
+		let (message, same_call) = match self {
+			Self::Forbidden => (
+				statement!(Refusal::Forbidden.message()),
+				SameCall::FailsAgain,
+			),
+			Self::Rule => (statement!(Refusal::Rule.message()), SameCall::FailsAgain),
+			Self::DontAsk => (statement!(Refusal::DontAsk.message()), SameCall::FailsAgain),
+			Self::Blocked => (statement!(Refusal::Blocked.message()), SameCall::Unknown),
+			Self::Denied => (statement!(Refusal::Denied.message()), SameCall::Unknown),
+			Self::Expired => (statement!(Refusal::Expired.message()), SameCall::Unknown),
+			Self::Revoked => (statement!(Refusal::Revoked.message()), SameCall::Unknown),
+			Self::Closed => (statement!(Refusal::Closed.message()), SameCall::Unknown),
+			Self::Auto(reason) => return reason.explain(),
+		};
+		Explanation::new(agent_code!("approval_refused"), message, same_call)
 	}
 }
 
@@ -235,7 +257,9 @@ pub trait ApprovalScope: Send {
 		_thread: Uuid,
 		_assignments: &[aidash_domain::tool::conductor::PersonAssignment],
 	) -> Result<bool> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// The person confirmed this exact revision and document when sending a Graph View edit.
 	async fn confirmed_team_edit(&mut self, _run: &RunMetadata, _input: &Value) -> Result<bool> {

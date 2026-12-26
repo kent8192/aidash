@@ -75,6 +75,20 @@ pub enum Reason {
 	Other,
 }
 
+impl Reason {
+	/// The code as it is written.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::UnconfirmedReply => "unconfirmed_reply",
+			Self::Access => "access",
+			Self::MissingOutput => "missing_output",
+			Self::Mismatch => "mismatch",
+			Self::HumanReview => "human_review",
+			Self::Other => "other",
+		}
+	}
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {

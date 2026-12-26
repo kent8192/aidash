@@ -106,13 +106,17 @@ impl ConversationScope for NativeConversation<'_> {
 			.fetch_optional(&sql, reinhardt::db::orm::execution::convert_values(values))
 			.await
 			.map_err(crate::Error::from)?
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		let id: Uuid = row
 			.get("scratch_space_id")
 			.map_err(reinhardt::core::exception::Error::from)
 			.map_err(crate::Error::from)?;
 		if requested.is_some_and(|requested| requested != id) {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		Ok(id)
 	}
@@ -128,12 +132,6 @@ impl ConversationScope for NativeConversation<'_> {
 		{
 			use crate::apps::identity::repositories::approval_preferences;
 			let identity = &self.access.identity;
-			approval_preferences::lock_owner(
-				&mut *self.access.tx,
-				&identity.tenant,
-				&identity.subject,
-			)
-			.await?;
 			approval_preferences::set_thread_mode(
 				&mut *self.access.tx,
 				&identity.tenant,

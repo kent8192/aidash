@@ -969,6 +969,58 @@ async fn pending_authorizations(fixture: &Fixture) -> i64 {
 
 #[rstest::rstest]
 #[tokio::test]
+async fn a_registration_of_a_disabled_identity_is_not_approved(
+	#[from(parts)] parts: Parts,
+	#[future(awt)]
+	#[from(authorization_application)]
+	#[with(parts.clone())]
+	application: common::ApplicationFixture,
+) {
+	let fixture = Fixture::new(application, parts);
+	let registration = send(
+		&fixture.app,
+		"POST",
+		"/auth/registration",
+		&[
+			("cookie", "__Host-aidash-session=browser-a"),
+			("origin", ORIGIN),
+			("x-aidash-csrf", "csrf-a"),
+		],
+		Value::Null,
+	)
+	.await;
+	let registration: Value = serde_json::from_slice(registration.body()).unwrap();
+	let id: Uuid = registration["id"].as_str().unwrap().parse().unwrap();
+	sqlx::query("UPDATE dashboard_identities SET disabled_at=clock_timestamp() WHERE id=(SELECT identity_id FROM dashboard_registration_requests WHERE id=$1)")
+		.bind(id)
+		.execute(fixture.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+	let refused = send(
+		&fixture.app,
+		"POST",
+		&format!("/api/dashboard/registrations/{id}/approve"),
+		&[
+			("content-type", "application/json"),
+			(
+				"authorization",
+				&format!(
+					"Bearer {}",
+					common::administrator_token(&fixture.f.store.pool).await
+				),
+			),
+		],
+		json!({"tenant":"alpha","subject":"alice"}),
+	)
+	.await;
+
+	assert_eq!(refused.status(), 409);
+	common::cleanup(fixture.f, &fixture.url, &fixture.schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn mapped_subjects_need_the_provider_credential_management_permission(
 	#[from(parts)] parts: Parts,
 	#[future(awt)]

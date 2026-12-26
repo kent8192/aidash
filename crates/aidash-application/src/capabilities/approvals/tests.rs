@@ -2,6 +2,7 @@
 //! decisions and grants, with their own resource kinds and actions.
 use super::*;
 use crate::ports::capabilities::approvals::{ApprovalScope, Creation, Limits};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	RunPhase,
 	approval_rules::{ApprovalMode, AutoBlocks, MODE_AUTO, MODE_BYPASS, MODE_RESOURCE},
@@ -90,7 +91,7 @@ impl ApprovalScope for Fake {
 	}
 	async fn run_context(&mut self, _: Uuid) -> Result<Run> {
 		if self.thread_gone {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 		}
 		Ok(self.run.clone())
 	}
@@ -105,7 +106,7 @@ impl ApprovalScope for Fake {
 		if self.bundle.evaluate(&evaluation).allowed {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		}
 	}
 	async fn load(&mut self, id: Uuid, kind: &str) -> Result<Record> {
@@ -2095,7 +2096,10 @@ async fn always_allow_needs_advance_authority_not_only_the_right_to_approve_once
 	)
 	.await;
 
-	assert!(matches!(refused, Err(Error::Forbidden)));
+	assert!(matches!(
+		refused,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
 	assert!(scope.created_rules.is_empty());
 	assert_eq!(scope.records[&approval_id].state, "pending");
 	// Allowing this call once remains available.
@@ -2147,7 +2151,10 @@ async fn always_allow_is_offered_only_to_the_person_the_chain_starts_at() {
 
 	let refused = decide_as(&mut scope, "bob", approval_id, ApprovalChoice::AllowAlways).await;
 
-	assert!(matches!(refused, Err(Error::Forbidden)));
+	assert!(matches!(
+		refused,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
 	assert!(scope.created_rules.is_empty());
 	assert_eq!(scope.records[&approval_id].state, "pending");
 	// Bob may still allow it once.
@@ -2615,6 +2622,7 @@ async fn a_decided_approval_leaves_the_approvers_who_did_not_decide_it() {
 // An outbound read of a Run executing for another Home waits for the Home's person (ADR 0139).
 mod home {
 	use super::*;
+	use aidash_domain::ForbiddenReason;
 	use aidash_domain::capabilities::approvals::HomeVerdict;
 
 	fn outbound_scope() -> Fake {
@@ -2670,7 +2678,9 @@ mod home {
 		};
 		assert!(matches!(
 			home_begin(&mut scope, &run, Uuid::nil(), other).await,
-			Err(Error::Domain(aidash_domain::Error::Conflict(code))) if code == "OUTBOUND_ORIGIN_DENIED"
+			Err(Error::ToolRefused(refusal))
+				if aidash_domain::tool::outside::OutsideRefusal::named(&refusal)
+					== Some(&aidash_domain::tool::outside::OutsideRefusal::OutboundOriginDenied)
 		));
 		assert!(scope.records.is_empty());
 		// No policy of this Node lets the Run request it.
@@ -2679,7 +2689,7 @@ mod home {
 		let run = denied.run.clone();
 		assert!(matches!(
 			home_begin(&mut denied, &run, Uuid::nil(), read(Uuid::new_v4())).await,
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(_))
 		));
 		assert!(denied.records.is_empty());
 		scope.admission = false;
@@ -2801,7 +2811,7 @@ mod home {
 		attempted.data["approver"] = json!("home-person");
 		assert!(matches!(
 			authorize(&mut scope, &attempted).await,
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
 		));
 		// And this Node's own checks still bind a Home-approved read: its origins.
 		let mut elsewhere = scope.records[&asked.record].clone();
@@ -2814,7 +2824,7 @@ mod home {
 		again.state = "attempted".into();
 		assert!(matches!(
 			authorize(&mut scope, &again).await,
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(_))
 		));
 	}
 	#[tokio::test]
@@ -2860,7 +2870,7 @@ mod home {
 				},
 			)
 			.await,
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 		));
 		assert_eq!(scope.records[&asked.record].state, AWAITING_HOME);
 	}

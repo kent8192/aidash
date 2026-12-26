@@ -75,12 +75,14 @@ fn request(command: &str, port: u16) -> Start {
 async fn a_deployment_without_a_preview_domain_starts_nothing() {
 	let mut scope = Fake::new();
 	scope.domain = None;
-	assert!(matches!(
-		start(&mut scope, &request("python3 -m http.server 3000", 3000))
-			.await
-			.unwrap_err(),
-		Error::Conflict(message) if message == "PREVIEW_UNAVAILABLE"
-	));
+	let error = start(&mut scope, &request("python3 -m http.server 3000", 3000))
+		.await
+		.unwrap_err();
+	assert_eq!(
+		error.pod_fault(),
+		Some(&aidash_domain::capabilities::faults::PodFault::PreviewUnavailable),
+		"{error}"
+	);
 }
 
 #[tokio::test]

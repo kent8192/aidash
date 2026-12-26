@@ -5,13 +5,15 @@
 //! decisions: save it again, or discard it. Nothing deletes it on a timer.
 use super::*;
 use crate::authorization::access::Access;
+use aidash_domain::agent_result::PodNotice;
 
 /// What a Task Layer read answers once a person discarded the Layer.
-pub(crate) fn discarded_notice(task: Uuid, by: &str, at: DateTime<Utc>) -> String {
-	format!(
-		"The Task Layer of Task {task} was discarded by {by} at {}; no copy exists.",
-		at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-	)
+pub(crate) fn discarded_notice(task: Uuid, by: &str, at: DateTime<Utc>) -> PodNotice {
+	PodNotice::Discarded {
+		task,
+		by: by.to_owned(),
+		at,
+	}
 }
 
 /// Whether a person may discard the Layer: its Task ended, the Layer could
@@ -47,7 +49,9 @@ async fn decide(
 	// Locked, so the Task cannot resume while the decision commits.
 	let (thread, status) = inspection::task_info(&mut **access.tx, layer.task_id, true)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 	if !administrator {
 		access.require_thread(thread, "thread.read").await?;
 		access.require_thread(thread, "message.create").await?;
@@ -112,17 +116,15 @@ pub(crate) async fn save_again(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use aidash_domain::agent_result::Notify as _;
 
 	#[test]
 	fn a_read_of_a_discarded_layer_names_who_and_when() {
 		let task = Uuid::nil();
 		let at = DateTime::<Utc>::from_timestamp(1_796_700_000, 0).unwrap();
-		assert_eq!(
-			discarded_notice(task, "alice", at),
-			format!(
-				"The Task Layer of Task {task} was discarded by alice at {}; no copy exists.",
-				at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-			)
-		);
+		let text = discarded_notice(task, "alice", at).notice().render();
+		assert!(text.contains(&format!("The Task Layer of Task {task} was discarded")));
+		assert!(text.contains("\"alice\""));
+		assert!(text.contains(&at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)));
 	}
 }

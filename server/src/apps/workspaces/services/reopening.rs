@@ -156,7 +156,11 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 			return access.finish(Ok(())).await;
 		};
 		if !access.message_visible(&message).await? {
-			return access.finish(Err(Error::Forbidden)).await;
+			return access
+				.finish(Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				)))
+				.await;
 		}
 		let task = goals::task(&mut **access.tx, m.task_id, false).await?;
 		if !task.status.is_terminal() || task.parent_id.is_some() {
@@ -227,7 +231,7 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 			.context
 			.binding_snapshot
 			.as_ref()
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Internal("a Run has no Binding snapshot".into()))?;
 		let agent = AgentConfig::from_snapshot(snapshot)?;
 		aidash_application::authorization::inference::authorize(
 			&mut crate::bootstrap::inference_approval_scope(&mut access, &run, false),

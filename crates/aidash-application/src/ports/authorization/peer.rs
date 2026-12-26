@@ -50,7 +50,9 @@ pub trait PeerInspectionScope: Send {
 	async fn generation(&mut self, source: &str, input: &InspectInput) -> Result<Option<Value>>;
 	async fn entry(&mut self, reference: &EntityRef, action: &str) -> Result<Entry>;
 	async fn latest_agent(&mut self, _reference: &EntityRef) -> Result<EntityRef> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 
 	/// [`Self::entry`] for a closure definition that only the closure agents

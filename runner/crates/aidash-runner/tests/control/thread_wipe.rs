@@ -44,10 +44,27 @@ fn clear_now(thread: Uuid) -> Value {
 		json!({"thread_id":thread,"settings":settings}),
 	)
 }
-fn cleared(cluster: &Cluster) -> usize {
+fn ran(cluster: &Cluster, operation: &str) -> usize {
 	let commands = cluster.commands.lock().unwrap();
-	let clear = "clear_thread".to_owned();
-	commands.iter().filter(|c| c.contains(&clear)).count()
+	let operation = operation.to_owned();
+	commands.iter().filter(|c| c.contains(&operation)).count()
+}
+fn cleared(cluster: &Cluster) -> usize {
+	ran(cluster, "clear_thread")
+}
+/// The corpus patch, claimed on the volume that `receipt` names.
+fn patch(receipt: &Value) -> Value {
+	let mut case = request("file_patch");
+	case["body"]["claim_uid"] = receipt["claim_uid"].clone();
+	if let Some(clears) = receipt.get("clears") {
+		case["body"]["clears"] = clears.clone();
+	}
+	case
+}
+/// The Thread wipes counted on the volume.
+fn counted(cluster: &Cluster, claim: &str) -> String {
+	let annotations = cluster.claim(claim).unwrap().metadata.annotations;
+	annotations.unwrap()["aidash.run/thread-clears"].clone()
 }
 
 /// The server repeats a wipe until it is answered. The receipt is on the volume,
@@ -67,6 +84,7 @@ async fn a_thread_is_wiped_once_from_the_volume_the_server_probed() {
 		let answer = accepted(&rig.server, &clear(thread, "1", &before)).await;
 		assert_eq!(answer, json!({"cleared":true}));
 		assert_eq!(cleared(&rig.cluster), 1);
+		assert_eq!(counted(&rig.cluster, &claim), "1");
 	}
 	let after = accepted(&rig.server, &status(thread, "1")).await;
 	assert_eq!(
@@ -102,6 +120,63 @@ async fn a_thread_is_wiped_once_from_the_volume_the_server_probed() {
 	assert_eq!(cleared(&rig.cluster), 1);
 	accepted(&fresh, &at(clear(thread, "2", &probe), 2, 1)).await;
 	assert_eq!(cleared(&rig.cluster), 2);
+}
+
+/// A patch names the volume it was claimed for. A restored or recreated volume
+/// holds no receipt of it, so applying it there could apply it twice (#2188).
+#[tokio::test]
+async fn a_patch_claimed_for_another_volume_never_reaches_the_guest() {
+	let rig = Rig::new().await;
+	let receipt = accepted(&rig.server, &request("pod_ensure")).await;
+	let uid = rig.claim_uid(receipt["claim"].as_str().unwrap());
+	assert_eq!(receipt["claim_uid"], json!(uid));
+
+	let other = json!({"claim_uid":Uuid::new_v4()});
+	refused(&rig.server, &patch(&other), "layer_gone").await;
+	assert_eq!(ran(&rig.cluster, "patch"), 0);
+}
+
+/// A Thread wipe removes files from the same volume and keeps the patch
+/// receipts, so the volume's identity counts wipes beside the claim UID. The
+/// count is on the claim, so a Runner with a new journal reads it too (#2188).
+#[tokio::test]
+async fn a_patch_claimed_before_a_thread_wipe_never_reaches_the_guest() {
+	let rig = Rig::new().await;
+	let first = accepted(&rig.server, &request("pod_ensure")).await;
+	assert_eq!(first["clears"], Value::Null);
+	let claim = first["claim"].as_str().unwrap();
+	accepted(&rig.server, &patch(&first)).await;
+
+	accepted(&rig.server, &clear_now(Uuid::new_v4())).await;
+	refused(&rig.server, &patch(&first), "layer_gone").await;
+	assert_eq!(ran(&rig.cluster, "patch"), 1);
+
+	accepted(&rig.server, &request("pod_stop")).await;
+	let root = tempfile::tempdir().unwrap();
+	let fresh = Server::start(&rig.cluster, root.path()).await;
+	let replaced = accepted(&fresh, &successor(&rig.cluster, claim)).await;
+	assert_eq!(replaced["claim_uid"], first["claim_uid"]);
+	assert_eq!(replaced["clears"], 1);
+	accepted(&fresh, &at(patch(&replaced), 2, 1)).await;
+}
+
+/// The Runner's check and the patch are two steps, and no lock spans them. A wipe that
+/// falls between them is refused by the helper, which keeps its count (#2199).
+#[tokio::test]
+async fn a_patch_checked_before_a_thread_wipe_is_refused_by_the_helper() {
+	let rig = Rig::new().await;
+	let first = accepted(&rig.server, &request("pod_ensure")).await;
+	let hold = Cluster::arm(&rig.cluster.patch_exec);
+	let case = patch(&first);
+	let (answered, ()) = tokio::join!(send(&rig.server, &case), async {
+		hold.entered().await;
+		accepted(&rig.server, &clear_now(Uuid::new_v4())).await;
+		hold.release();
+	});
+	assert_eq!(
+		(answered.0, &answered.1["code"]),
+		(409, &json!("layer_gone"))
+	);
 }
 
 /// Without its receipt a wipe is not proven, so the server must send it again.

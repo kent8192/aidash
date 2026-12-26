@@ -304,7 +304,11 @@ async fn drive_job_renews_during_copy_and_yields_on_contention(database: Databas
 	heartbeat(&f.store, &mut active).await.unwrap();
 	assert_eq!(
 		with_outside(async |outside| before
-			.settle_error(outside, &f.store, Error::Forbidden)
+			.settle_error(
+				outside,
+				&f.store,
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::DriveAccessDenied)
+			)
 			.await)
 		.await
 		.unwrap(),
@@ -359,9 +363,15 @@ async fn drive_job_restart_fences_late_failure_and_backoff(database: DatabaseFut
 	// release callback is required to take over.
 	expire(&database, id).await;
 	assert_eq!(
-		with_outside(async |outside| old.settle_error(outside, &store, Error::Forbidden).await)
-			.await
-			.unwrap(),
+		with_outside(async |outside| old
+			.settle_error(
+				outside,
+				&store,
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::DriveAccessDenied)
+			)
+			.await)
+		.await
+		.unwrap(),
 		None
 	);
 	let (next, next_token, deadline) = with_outside(async |outside| {
@@ -374,7 +384,10 @@ async fn drive_job_restart_fences_late_failure_and_backoff(database: DatabaseFut
 	assert_ne!(next_token, first_token);
 	assert_eq!(next.attempts, 0);
 	assert!(deadline > until);
-	for late in [Error::Internal("late copy error".into()), Error::Forbidden] {
+	for late in [
+		Error::Internal("late copy error".into()),
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::DriveAccessDenied),
+	] {
 		assert_eq!(
 			with_outside(async |outside| old.settle_error(outside, &store, late).await)
 				.await
@@ -541,9 +554,15 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 	let owner = Claim::new(&current, current_token, deadline);
 	let scope = TenancyScope::tenant(TENANT).unwrap();
 	assert_eq!(
-		with_outside(async |outside| stale.settle_error(outside, &store, Error::Forbidden).await)
-			.await
-			.unwrap(),
+		with_outside(async |outside| stale
+			.settle_error(
+				outside,
+				&store,
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::DriveAccessDenied)
+			)
+			.await)
+		.await
+		.unwrap(),
 		None
 	);
 	assert!(store.run_inputs(&scope, root.id).await.unwrap().is_empty());
@@ -558,7 +577,15 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 					.unwrap();
 			})
 		},
-		with_outside(async |outside| owner.settle_error(outside, &store, Error::Forbidden).await),
+		with_outside(async |outside| {
+			owner
+				.settle_error(
+					outside,
+					&store,
+					Error::ForbiddenBecause(aidash_domain::ForbiddenReason::DriveAccessDenied),
+				)
+				.await
+		}),
 	)
 	.await
 	.unwrap_err();
@@ -566,11 +593,18 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 	assert_eq!(saved(&database, job.id).await.state, "pending");
 	assert!(store.run_inputs(&scope, root.id).await.unwrap().is_empty());
 
-	let failure =
-		with_outside(async |outside| owner.settle_error(outside, &store, Error::Forbidden).await)
+	let failure = with_outside(async |outside| {
+		owner
+			.settle_error(
+				outside,
+				&store,
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::DriveAccessDenied),
+			)
 			.await
-			.unwrap()
-			.unwrap();
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	assert_eq!(failure["error_code"], "forbidden");
 	assert_eq!(
 		with_outside(async |outside| {
@@ -743,9 +777,29 @@ impl Publication {
 	}
 
 	async fn publish(&self, staging: &Staging<'_>, owner: &mut Claim<'_>) -> Result<Value> {
+		self.publish_with(staging, owner, vec![]).await
+	}
+
+	/// Publish as if the merge of `proposal` had changed its content.
+	async fn publish_merged(
+		&self,
+		staging: &Staging<'_>,
+		owner: &mut Claim<'_>,
+		proposal: dependencies::Evidence,
+	) -> Result<Value> {
+		self.publish_with(staging, owner, vec![proposal]).await
+	}
+
+	async fn publish_with(
+		&self,
+		staging: &Staging<'_>,
+		owner: &mut Claim<'_>,
+		changed_proposals: Vec<dependencies::Evidence>,
+	) -> Result<Value> {
 		let metadata = self.run.metadata();
 		with_outside(async |outside| {
 			let mut prepared = reconcile::prepare(outside, staging, owner).await?;
+			prepared.changed_proposals = changed_proposals;
 			crate::apps::identity::services::execution::with_run_access(
 				outside,
 				&self.store,
@@ -756,7 +810,9 @@ impl Publication {
 				},
 			)
 			.await?
-			.ok_or(Error::Forbidden)
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))
 		})
 		.await
 	}
@@ -958,9 +1014,15 @@ async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFu
 		Err(Error::Unavailable(_))
 	));
 	assert_eq!(
-		with_outside(async |outside| old.settle_error(outside, &f.store, Error::Forbidden).await)
-			.await
-			.unwrap(),
+		with_outside(async |outside| old
+			.settle_error(
+				outside,
+				&f.store,
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::DriveAccessDenied)
+			)
+			.await)
+		.await
+		.unwrap(),
 		None
 	);
 	assert_eq!(f.inspect().await, (0, vec![f.digest.clone()]));
@@ -986,6 +1048,100 @@ async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFu
 	.unwrap()
 	.unwrap();
 	assert_eq!(polled, receipt);
+	assert_eq!(f.inspect().await, (1, vec![]));
+}
+
+/// A merged proposal makes the publication lock the Task and the Run as well as
+/// the Subnode, and recording the outputs reads the attempt of the Run after the
+/// Drive. The lock order tracker panics if one of them comes too late.
+#[rstest::rstest]
+#[tokio::test]
+async fn drive_job_publishes_a_merged_proposal_from_a_subnode(database: DatabaseFuture) {
+	let database = database.await;
+	let f = Publication::new(&database).await;
+	let mut tx = database.begin_fixture().await;
+	db::insert(
+		tx.as_mut(),
+		"subnodes",
+		[
+			"id",
+			"tenant",
+			"node",
+			"creator_run_id",
+			"creator_task_id",
+			"creator_agent_id",
+			"creator_agent_version",
+			"allowance",
+			"thread_id",
+			"state",
+			"created_at",
+			"creation_key",
+			"creation_fingerprint",
+		],
+		[
+			Uuid::new_v4().into(),
+			TENANT.into(),
+			f.store
+				.deployment
+				.node(f.run.node.clone())
+				.to_string()
+				.into(),
+			f.run.id.into(),
+			f.run.task_id.into(),
+			f.run.agent_id.clone().into(),
+			f.run.agent_version.clone().into(),
+			json!({}).into(),
+			f.run.thread_id.into(),
+			"active".into(),
+			chrono::Utc::now().into(),
+			"publication".into(),
+			"publication".into(),
+		],
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let (job, token, until) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let mut owner = Claim::new(&job, token, until);
+	let staging = f.staging().await;
+	f.adopt(&staging, &owner).await.unwrap();
+	let merged = dependencies::Evidence {
+		drive_id: job.drive_id,
+		path: "page.txt".into(),
+		kind: dependencies::Reason::GoalEvidenceRequired,
+		expected_version: None,
+		current_version: 0,
+		expected_digest: None,
+		current_digest: None,
+		proposed_digest: Some(f.digest.clone()),
+		mergeable: true,
+	};
+
+	// A worker that holds the Run delays the publication, and nothing is published.
+	let run = db::select("task_executions", TENANT)
+		.and_where(db::col("id").eq(Expr::value(f.run.id)))
+		.to_owned();
+	let busy = while_held(
+		&f.store,
+		row_lock(LockResource::TaskExecutions, LockKey::Uuid(f.run.id), run),
+		f.publish_merged(&staging, &mut owner, merged.clone()),
+	)
+	.await
+	.unwrap_err();
+	assert!(busy.has_database_code("55P03"), "{busy:?}");
+	assert_eq!(f.inspect().await.0, 0);
+
+	let receipt = f
+		.publish_merged(&staging, &mut owner, merged)
+		.await
+		.unwrap();
+	assert_eq!(receipt["status"], "published");
 	assert_eq!(f.inspect().await, (1, vec![]));
 }
 
@@ -1533,7 +1689,11 @@ async fn drive_job_fences_staging_and_finalization_on_claim_loss(database: Datab
 	assert_eq!(
 		with_outside(async |outside| {
 			old_owner
-				.settle_error(outside, &f.store, Error::Forbidden)
+				.settle_error(
+					outside,
+					&f.store,
+					Error::ForbiddenBecause(aidash_domain::ForbiddenReason::DriveAccessDenied),
+				)
 				.await
 		})
 		.await

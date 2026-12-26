@@ -1,5 +1,26 @@
 use super::*;
+use rstest::rstest;
 use std::sync::Arc;
+
+/// Neither fault is a refusal of the caller: one is a stale request, the
+/// other a damaged ledger (#2199).
+#[rstest]
+#[tokio::test]
+async fn an_epoch_mismatch_is_not_reported_as_a_refusal() {
+	// Arrange
+	let directory = tempfile::tempdir().unwrap();
+	let recovery = FileRecovery::new(directory.path().to_owned(), "aidash://home".into()).unwrap();
+	recovery.initialize().await.unwrap();
+
+	// Act
+	let stale = recovery.gate(true, uuid::Uuid::new_v4());
+	atomic_write(&directory.path().join("epoch.cbor"), &uuid::Uuid::new_v4()).unwrap();
+	let damaged = recovery.load();
+
+	// Assert
+	assert!(matches!(stale, Err(Error::Conflict(_))));
+	assert!(matches!(damaged, Err(Error::Internal(_))));
+}
 
 #[tokio::test]
 async fn a_busy_ledger_or_an_open_restore_closes_serving_without_waiting() {

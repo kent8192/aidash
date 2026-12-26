@@ -16,6 +16,8 @@ use std::sync::{
 
 const DEFERRED: &str = "2.0.0";
 const LEGACY: &str = "2.0.1";
+/// Mandatory eager preinstalled Memory Lookup tools when Built-in Memory L0 is enabled (ADR 0241, ADR 0263).
+const MEMORY_LOOKUP: [&str; 3] = ["memory_grep", "memory_list", "memory_read"];
 const MANDATORY: [&str; 7] = [
 	"capability_describe",
 	"capability_load",
@@ -369,6 +371,7 @@ fn instructions(body: &Value) -> &str {
 fn expected_initial() -> BTreeSet<String> {
 	MANDATORY
 		.iter()
+		.chain(&MEMORY_LOOKUP)
 		.chain(&[EAGER])
 		.map(|name| (*name).to_owned())
 		.collect()
@@ -384,11 +387,11 @@ pub(super) fn events(context: &Value) -> Vec<(&Value, &Value)> {
 		.map(|event| (&event["call"], &event["result"]))
 		.collect()
 }
-fn results<'a>(context: &'a Value, name: &str) -> Vec<&'a Value> {
+fn results(context: &Value, name: &str) -> Vec<Value> {
 	events(context)
 		.into_iter()
 		.filter(|(call, _)| call["name"] == name)
-		.map(|(_, result)| result)
+		.map(|(_, result)| crate::common::tool_receipt(result))
 		.collect()
 }
 pub(super) fn durable(run: &Run) -> Value {
@@ -416,7 +419,7 @@ fn discover(context: &Value) -> Option<Reply> {
 		.filter(|(call, _)| {
 			call["name"] == "capability_search" && call["arguments"].get("query").is_none()
 		})
-		.map(|(_, result)| *result)
+		.map(|(_, result)| crate::common::tool_receipt(result))
 		.collect::<Vec<_>>();
 	match pages.last() {
 		None => return Some(Reply::Call("capability_search", json!({}))),
@@ -431,7 +434,7 @@ fn discover(context: &Value) -> Option<Reply> {
 	let described = events
 		.iter()
 		.filter(|(call, _)| call["name"] == "capability_describe")
-		.map(|(_, result)| *result)
+		.map(|(_, result)| crate::common::tool_receipt(result))
 		.collect::<Vec<_>>();
 	let described_tools = described
 		.iter()
@@ -539,20 +542,76 @@ async fn deferred_first_request_exposes_only_mandatory_and_eager_capabilities(
 
 /// Tenants can no longer register memory providers (#1019), so an Agent
 /// without a memory Binding gets Built-in Memory (#852) and its builtins.
+/// Preinstalled tools need `deferred@1`: a legacy Agent has none (ADR 0241).
 #[rstest::rstest]
 #[tokio::test]
 async fn an_agent_without_a_memory_binding_gets_built_in_memory(
 	#[future] deferred_fixture: Deferred,
 ) {
 	let d = Box::pin(deferred_fixture).await;
-	d.script(|_, _| Reply::Text("Done."));
-	let legacy = d.delegate(d.c.task, LEGACY).await;
-	completed(&d.drive(legacy.id).await);
+	d.script(|_, context| {
+		let events = events(context);
+		match events.len() {
+			0 => Reply::Call("capability_describe", json!({"alias":"memory_amend"})),
+			1 => Reply::Call(
+				"capability_load",
+				json!({"alias":"memory_amend","digest":crate::common::tool_receipt(events[0].1)["digest"]}),
+			),
+			_ => Reply::Text("Done."),
+		}
+	});
+	let run = d.delegate(d.c.task, DEFERRED).await;
+	completed(&d.drive(run.id).await);
 	let requests = d.requests();
-	let legacy = tool_names(&requests[0]);
-	for tool in ["memory_list", "memory_grep", "memory_read", "memory_amend"] {
-		assert!(legacy.contains(tool), "{tool} missing from Built-in Memory");
+	assert_eq!(requests.len(), 3, "describe, load, then final answer");
+	let tools = tool_names(&requests[0]);
+	for tool in MEMORY_LOOKUP {
+		assert!(tools.contains(tool), "{tool} missing from Built-in Memory");
 	}
+	// An edit is loaded before its first use, so the first request only lists it.
+	assert!(!tools.contains("memory_amend"), "{tools:?}");
+	assert!(
+		instructions(&requests[0]).contains("memory_amend [tool]"),
+		"{}",
+		instructions(&requests[0])
+	);
+	assert!(
+		!tool_names(&requests[1]).contains("memory_amend"),
+		"describing memory_amend does not expose it before load"
+	);
+	assert!(
+		tool_names(&requests[2]).contains("memory_amend"),
+		"explicit capability_load exposes memory_amend"
+	);
+
+	// Pre-cutover `legacy@1` Agents receive no Built-in Memory tools (ADR 0241).
+	let deferred_requests = requests.len();
+	let (status, thread) = request(
+		&d.c.app,
+		&d.c.token,
+		"POST",
+		"/api/threads",
+		json!({"title":"Legacy memory boundary","request":"Answer directly","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{thread}");
+	let legacy_task = serde_json::from_value(thread["task"]["id"].clone()).unwrap();
+	d.script(|_, _| Reply::Text("Legacy done."));
+	let legacy_run = d.delegate(legacy_task, LEGACY).await;
+	completed(&d.drive(legacy_run.id).await);
+	let all_requests = d.requests();
+	assert!(all_requests.len() > deferred_requests);
+	let legacy_tools = tool_names(&all_requests[deferred_requests]);
+	for tool in MEMORY_LOOKUP.iter().chain(&["memory_amend"]) {
+		assert!(
+			!legacy_tools.contains(*tool),
+			"legacy@1 Agent must not receive Built-in Memory tool {tool}: {legacy_tools:?}"
+		);
+	}
+	assert!(
+		!instructions(&all_requests[deferred_requests]).contains("memory_amend [tool]"),
+		"legacy@1 Agent must not list deferred memory_amend"
+	);
 	d.close().await;
 }
 
@@ -569,7 +628,7 @@ async fn deferred_journey_searches_describes_loads_and_invokes_a_tool(
 			1 => Reply::Call("capability_describe", json!({"alias":"file_search"})),
 			2 => Reply::Call(
 				"capability_load",
-				json!({"alias":"file_search","digest":events[1].1["digest"]}),
+				json!({"alias":"file_search","digest":crate::common::tool_receipt(events[1].1)["digest"]}),
 			),
 			3 => Reply::Call(
 				"file_search",
@@ -600,14 +659,14 @@ async fn deferred_journey_searches_describes_loads_and_invokes_a_tool(
 		.unwrap();
 	assert_eq!(hit["kind"], "tool");
 	assert_eq!(hit["loaded"], false);
-	let described = results(&context, "capability_describe")[0];
+	let described = &results(&context, "capability_describe")[0];
 	assert_eq!(described["digest"], hit["digest"]);
 	assert_eq!(described["detail"]["name"], "file_search");
 	assert!(described["identity"]["registry"].is_object(), "{described}");
-	let loaded = results(&context, "capability_load")[0];
+	let loaded = &results(&context, "capability_load")[0];
 	assert_eq!(loaded["status"], "loaded", "{loaded}");
 	assert_eq!(loaded["identity"], described["identity"]);
-	let searched = results(&context, "file_search")[0];
+	let searched = &results(&context, "file_search")[0];
 	assert!(
 		searched["error"].is_null() && searched["status"] != "blocked",
 		"{searched}"
@@ -664,19 +723,34 @@ async fn deferred_invocation_rejections_keep_unloaded_capabilities_unavailable(
 	let context = durable(&finished);
 	let outcomes = events(&context)
 		.into_iter()
-		.map(|(call, result)| (call["name"].as_str().unwrap(), result.clone()))
+		.map(|(call, result)| {
+			(
+				call["name"].as_str().unwrap(),
+				crate::common::tool_receipt(result),
+			)
+		})
 		.collect::<Vec<_>>();
 	assert_eq!(outcomes.len(), 6, "{outcomes:?}");
-	let error = |index: usize| outcomes[index].1["error"].as_str().unwrap_or_default();
-	assert_eq!(error(0), "UNKNOWN_CAPABILITY", "{outcomes:?}");
-	assert_eq!(error(1), "UNKNOWN_CAPABILITY", "{outcomes:?}");
+	let error = |index: usize| {
+		outcomes[index].1["error"]["code"]
+			.as_str()
+			.unwrap_or_default()
+	};
+	assert_eq!(error(0), "capability_unknown", "{outcomes:?}");
+	assert_eq!(error(1), "capability_unknown", "{outcomes:?}");
 	assert_eq!(
-		error(2),
-		"capability file_read is not loaded; use capability_load"
+		outcomes[2].1["error"]["code"], "capability_not_loaded",
+		"{outcomes:?}"
 	);
-	assert_eq!(error(3), "unavailable tool skill_load");
-	assert_eq!(error(4), "unavailable tool capability_unload");
-	assert!(error(5).contains("CAPABILITY_CHANGED"), "{outcomes:?}");
+	assert_eq!(
+		outcomes[3].1["error"]["message"], "This Run has no tool named skill_load.",
+		"{outcomes:?}"
+	);
+	assert_eq!(
+		outcomes[4].1["error"]["message"], "This Run has no tool named capability_unload.",
+		"{outcomes:?}"
+	);
+	assert_eq!(error(5), "capability_changed", "{outcomes:?}");
 	assert!(finished.context.exposure.is_empty());
 	for body in d.requests() {
 		let names = tool_names(&body);
@@ -896,7 +970,7 @@ async fn deferred_discovery_never_reveals_foreign_unbound_or_unapproved_entries(
 			"capability_describe"
 				if FORGED.contains(&call["arguments"]["alias"].as_str().unwrap()) =>
 			{
-				assert_eq!(result["error"], "UNKNOWN_CAPABILITY", "{result}");
+				assert_eq!(result["error"]["code"], "capability_unknown", "{result}");
 			}
 			"capability_describe" => assert!(!leaked(result), "{result}"),
 			name => panic!("unexpected call {name}"),
@@ -905,8 +979,8 @@ async fn deferred_discovery_never_reveals_foreign_unbound_or_unapproved_entries(
 	let zebra_page = events(&context)
 		.into_iter()
 		.find(|(call, _)| call["arguments"]["query"] == "zebra ledger")
-		.unwrap()
-		.1;
+		.map(|(_, result)| crate::common::tool_receipt(result))
+		.unwrap();
 	assert_eq!(zebra_page["results"], json!([]), "{zebra_page}");
 	for body in d.requests() {
 		let text = instructions(&body);
@@ -957,7 +1031,7 @@ async fn deferred_skills_load_once_and_read_assets_in_chunks(#[future] deferred_
 			),
 			7 => read(
 				&guide[0],
-				json!({"path":"references/long.md","offset":events[6].1["next_offset"]}),
+				json!({"path":"references/long.md","offset":crate::common::tool_receipt(events[6].1)["next_offset"]}),
 			),
 			8 => read(
 				&direct[0],
@@ -987,7 +1061,7 @@ async fn deferred_skills_load_once_and_read_assets_in_chunks(#[future] deferred_
 		["loaded", "already_loaded", "loaded", "already_loaded"],
 		"{loads:?}"
 	);
-	for repeated in [loads[1], loads[3]] {
+	for repeated in [&loads[1], &loads[3]] {
 		assert!(repeated.get("exposure_update").is_none());
 	}
 	assert!(
@@ -1387,7 +1461,7 @@ async fn legacy_agent_beside_deferred_keeps_legacy_tools_and_skill_record(
 		assert!(!text.contains(INDEX_HEADER));
 	}
 	let context = durable(&finished);
-	let loaded = results(&context, "skill_load")[0];
+	let loaded = &results(&context, "skill_load")[0];
 	assert!(
 		loaded["content"]
 			.as_str()
@@ -1453,14 +1527,9 @@ async fn legacy_skill_load_selects_by_skill_id_and_resumes_after_a_repeat_pause(
 	let refused = results(&context, "skill_load");
 	assert_eq!(refused.len(), 3, "{context}");
 	for result in &refused {
-		let error = result["error"].as_str().unwrap_or_default();
-		assert!(
-			error.starts_with("INVALID_SKILL_DIGEST")
-				&& error.contains("leave out expected_digest"),
-			"{result}"
-		);
+		assert_eq!(result["error"]["code"], "skill_digest_invalid", "{result}");
 	}
-	assert!(refused[1]["warning"].is_string(), "{}", refused[1]);
+	assert!(refused[1]["notice"].is_string(), "{}", refused[1]);
 
 	let (status, resumed) = request(
 		&d.c.app,
@@ -1476,7 +1545,7 @@ async fn legacy_skill_load_selects_by_skill_id_and_resumes_after_a_repeat_pause(
 	let context = durable(&finished);
 	let loads = results(&context, "skill_load");
 	assert_eq!(loads.len(), 4, "{context}");
-	let loaded = loads[3];
+	let loaded = &loads[3];
 	assert!(
 		loaded["content"]
 			.as_str()
@@ -2233,7 +2302,7 @@ async fn legacy_skill_read_supports_skill_id_and_digest_for_release_skills(
 	completed(&finished);
 	let context = durable(&finished);
 	for tool in ["skill_list", "skill_load", "skill_read"] {
-		let output = results(&context, tool)[0];
+		let output = &results(&context, tool)[0];
 		assert!(!output.to_string().contains(r#""digest":"#), "{tool}");
 	}
 	let load: SkillLoadOutcome =
@@ -2275,6 +2344,8 @@ async fn conducted_participant_refuses_unbound_or_unapproved_skills(
 	// The fetched definition carries server-owned normalization; a new
 	// registration may not send it back (the Registry rejects it as read-only).
 	plain.binding_normalization = None;
+	// A team member's own tools do not fit the small budget of this fixture.
+	plain.config["exposure"] = json!({"version":"deferred@1"});
 	plain.config["remove_default"] = json!(aidash_domain::registry::bindings::builtin_skills::IDS);
 	plain.config["bindings"] = json!([]);
 	register_approved(&d.c, json!(plain)).await;
@@ -2335,7 +2406,7 @@ async fn conducted_participant_refuses_unbound_or_unapproved_skills(
 	let loaded = results(&context, "capability_load");
 	assert_eq!(loaded.len(), 1);
 	assert!(
-		loaded[0]["error"].is_string(),
+		loaded[0]["status"] == "rejected",
 		"unbound capability_load must be refused: {loaded:?}"
 	);
 	d.close().await;
@@ -2363,6 +2434,8 @@ async fn conducted_deferred_participant_uses_capability_search_load_and_skill_as
 	// The fetched definition carries server-owned normalization; a new
 	// registration may not send it back (the Registry rejects it as read-only).
 	participant.binding_normalization = None;
+	// A team member's own tools do not fit the small budget of this fixture.
+	participant.config["exposure"] = json!({"version":"deferred@1"});
 	participant.config["remove_default"] = json!([]);
 	register_approved(&d.c, json!(participant)).await;
 	let mut policy = d.c.policy.clone();

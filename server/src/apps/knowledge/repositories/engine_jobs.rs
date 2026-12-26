@@ -161,7 +161,9 @@ impl Input {
 			_ => return Ok(None),
 		};
 		if episodes::describe(lease, bank, run, proof).await? != *source {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		Ok(Some(source))
 	}
@@ -191,9 +193,7 @@ async fn enqueue_with_deadline(
 	error: Option<&str>,
 	deadline: Option<&SettlementDeadline>,
 ) -> Result<()> {
-	let bank_id = repository::bank_id(lease, bank, false)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let bank_id = repository::require_bank_id(lease, bank).await?;
 	let mut job_query = Query::select();
 	job_query
 		.column(ColumnRef::Asterisk)
@@ -835,12 +835,9 @@ fn settled(outcome: &Result<()>, last: bool) -> (&'static str, Option<&'static s
 				("pending", Some("sources_changed_during_call"), true)
 			}
 		}
-		Err(
-			Error::Forbidden
-			| Error::ForbiddenBecause(_)
-			| Error::CredentialForbidden(_)
-			| Error::Conflict(_),
-		) => ("blocked", Some("authority_or_source_changed"), true),
+		Err(Error::ForbiddenBecause(_) | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
+			("blocked", Some("authority_or_source_changed"), true)
+		}
 		// A model call whose retry ledger is spent cannot succeed on a later claim.
 		Err(
 			Error::Invalid(_)
@@ -1066,12 +1063,9 @@ impl Claimed<'_> {
 			memory_learning::duty_authority(self.store, access, &node, duty).await
 		};
 		match authorized {
-			Err(
-				Error::Forbidden
-				| Error::ForbiddenBecause(_)
-				| Error::CredentialForbidden(_)
-				| Error::Plan(_),
-			) => Err(Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into())),
+			Err(Error::ForbiddenBecause(_) | Error::CredentialForbidden(_) | Error::Plan(_)) => {
+				Err(Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into()))
+			}
 			result => result,
 		}
 	}
@@ -1229,7 +1223,9 @@ async fn execute(
 			duty
 		}
 		Input::VersionedSource { .. } | Input::ClosingRun { .. } => {
-			return Err(Error::Forbidden);
+			return Err(Error::Internal(
+				"engine job stage does not match its input".into(),
+			));
 		}
 	};
 	let claimed = Claimed {
@@ -1319,7 +1315,9 @@ async fn execute(
 				..
 			} => {
 				if !policy.learn_from_runs {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					));
 				}
 				let hints = claimed
 					.with_read(outside, async |lease| {
@@ -1356,7 +1354,9 @@ async fn execute(
 					scope: external, ..
 				} = source && !models.may_learn_external(external)
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					));
 				}
 				let text = claimed
 					.with_read(outside, async |lease| {
@@ -1407,7 +1407,9 @@ async fn execute(
 				claimed
 					.with_write(outside, async |lease| {
 						let Some(episode) = input.checked_episode(lease, bank).await? else {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::AuthorityChanged,
+							));
 						};
 						units::current(
 							lease,

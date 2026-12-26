@@ -373,7 +373,9 @@ impl Service {
 		let observation = self.register(thread);
 		// The event stream is Tenant content: an administrator reads none (#484).
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let tenancy = identity.tenancy()?;
 		let scope = Threads {

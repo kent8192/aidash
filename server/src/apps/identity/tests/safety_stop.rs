@@ -160,13 +160,6 @@ impl World {
 			.unwrap()
 	}
 
-	async fn execute(&self, sql: &str) {
-		sqlx::query(sql)
-			.execute(self.f.store.pool.fixture_driver())
-			.await
-			.unwrap();
-	}
-
 	/// DDL, which only the schema owner may run.
 	async fn alter(&self, sql: &str) {
 		let owner = common::owner_pool(self.f.store.pool.fixture_driver()).await;

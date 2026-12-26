@@ -137,7 +137,9 @@ impl Transactions {
 /// principal here (#484).
 fn principal(actor: &Actor) -> Result<ExecutionPrincipal> {
 	match actor {
-		Actor::DeploymentAdministrator => Err(Error::Forbidden),
+		Actor::DeploymentAdministrator => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		)),
 		Actor::Subject(identity) => Ok(ExecutionPrincipal {
 			credential_id: identity.credential_id,
 			tenant: identity.tenant.clone(),
@@ -177,6 +179,8 @@ async fn require_atomic(f: &Federation, admitted: &Admitted) -> Result<()> {
 	if allowed {
 		Ok(())
 	} else {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 }

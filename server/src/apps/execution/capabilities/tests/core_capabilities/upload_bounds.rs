@@ -282,7 +282,8 @@ async fn an_assembly_that_publishes_nothing_returns_the_tenants_turn(
 	#[future] capability_fixture: CoreFixture,
 ) {
 	let c = Box::pin(capability_fixture).await;
-	let driver = c.f.store.pool.fixture_driver();
+	// Only the owner may change the schema.
+	let owner = common::owner_pool(c.f.store.pool.fixture_driver()).await;
 	for statement in [
 		"CREATE FUNCTION expire_assembled() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
 		 UPDATE core_tus_uploads SET expires_at = created_at + interval '1 microsecond' \
@@ -291,8 +292,9 @@ async fn an_assembly_that_publishes_nothing_returns_the_tenants_turn(
 		 FOR EACH ROW WHEN (NEW.assembling AND NEW.digest IS NOT NULL) \
 		 EXECUTE FUNCTION expire_assembled()",
 	] {
-		sqlx::query(statement).execute(driver).await.unwrap();
+		sqlx::query(statement).execute(&owner).await.unwrap();
 	}
+	owner.close().await;
 	let metadata = tus_metadata("late.txt", "text/plain", b"abcd");
 	let created = tus_request(
 		&c.app,

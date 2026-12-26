@@ -162,7 +162,7 @@ pub(crate) async fn may_read(
 	};
 	match crate::authorization::identity::require_live_subject(&mut **tx, &policy, &subject).await {
 		Ok(()) => {}
-		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+		Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 			return Ok(false);
 		}
 		Err(error) => return Err(error),

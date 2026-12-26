@@ -1,5 +1,5 @@
 //! Admit and reconcile a single external exchange through the Runner journal.
-use super::observations::RunnerCapabilities;
+use super::{observations::RunnerCapabilities, refused};
 use crate::{
 	Error, Result,
 	ports::capabilities::{
@@ -12,6 +12,7 @@ use crate::{
 		runner::RunnerTransport,
 	},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	RunControl, RunMetadata,
 	capabilities::operations::reconciliation::Snapshot,
@@ -22,6 +23,7 @@ use aidash_domain::{
 	},
 	registry::rules::digest,
 	tenant_secrets::UNAVAILABLE,
+	tool::outside::external_agent::{Admission, CAUSE, MATERIAL_CHANGED},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -85,11 +87,9 @@ pub async fn admit<O: Send>(
 	input: Value,
 ) -> Result<Value> {
 	let delegation: Delegation = serde_json::from_value(input.clone())
-		.map_err(|_| Error::Invalid("invalid External Agent delegation arguments".into()))?;
+		.map_err(|_| Error::from(refused(Admission::ArgumentsInvalid)))?;
 	if delegation.prompt.trim().is_empty() {
-		return Err(Error::Invalid(
-			"External Agent delegation requires a prompt".into(),
-		));
+		return Err(refused(Admission::PromptRequired).into());
 	}
 	let fingerprint = digest(&json!([TOOL, run.id, profile, input]));
 	if let Some((previous, expected)) = scope.previous(key).await? {
@@ -116,7 +116,7 @@ pub async fn admit<O: Send>(
 		for prior in prior.materials {
 			let current = scope.resolve_external_material(prior.source).await?;
 			if current.file.digest != prior.file.digest || current.file.size != prior.file.size {
-				return Err(Error::Conflict("FILE_CHANGED".into()));
+				return Err(refused(Admission::ContinuedMaterialChanged).into());
 			}
 			materials.push(ResolvedMaterial {
 				source: current.source,
@@ -133,9 +133,7 @@ pub async fn admit<O: Send>(
 	};
 	let inherited_count = materials.len();
 	if !delegation.materials.iter().all(Material::selectable) {
-		return Err(Error::Invalid(
-			"External Agent materials must be of kind file or scratch".into(),
-		));
+		return Err(refused(Admission::MaterialKind).into());
 	}
 	for source in delegation.materials {
 		if materials[..inherited_count]
@@ -158,10 +156,7 @@ pub async fn admit<O: Send>(
 			})
 			.is_none_or(|size| size > limits.working_bytes.min(1 << 30))
 	{
-		return Err(Error::Invalid(
-			"External Agent material selection exceeds the workspace limits or repeats a file"
-				.into(),
-		));
+		return Err(refused(Admission::MaterialLimits).into());
 	}
 	let mut prompt = delegation.prompt;
 	if !materials.is_empty() {
@@ -179,9 +174,7 @@ pub async fn admit<O: Send>(
 		job["request"]["session"] = json!(session);
 	}
 	if serde_json::to_vec(&job)?.len() > 1024 * 1024 {
-		return Err(Error::Invalid(
-			"External Agent job exceeds the Runner limit".into(),
-		));
+		return Err(refused(Admission::JobTooLarge).into());
 	}
 	scope.admit_sandboxed_tool().await?;
 	let credential_generation = scope
@@ -666,18 +659,18 @@ pub(super) async fn authorize_scope(
 		let requested_basis = match loaded.operation.input.get("authorization_basis") {
 			Some(value) if !value.is_null() => {
 				serde_json::from_value::<ExternalAgentAuthorizationBasis>(value.clone())
-					.map_err(|_| Error::Forbidden)?
+					.map_err(|_| Error::ForbiddenBecause(ForbiddenReason::WrongScope))?
 			}
 			_ => ExternalAgentAuthorizationBasis::ToolDelegation,
 		};
 		let actual_basis = scope.external_agent_authorization_basis().await?;
 		if requested_basis != actual_basis {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 		}
 		match actual_basis {
 			ExternalAgentAuthorizationBasis::ToolDelegation => {
 				if !scope.configuration().await?.permits(TOOL) {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 				}
 				scope.require_builtin(TOOL).await?;
 			}
@@ -1173,6 +1166,7 @@ pub(crate) async fn reconcile(
 							StagingOutcome::FileChanged => {
 								settled(&mut operation, "failed", true);
 								operation.result["error"] = json!("FILE_CHANGED");
+								operation.result[CAUSE] = json!(MATERIAL_CHANGED);
 							}
 						},
 						State::Completed => {
@@ -1505,7 +1499,7 @@ async fn answer_permissions(
 				let verdict = match scope.external_agent_permission(request).await {
 					Ok(verdict) => verdict,
 					// Authority is gone or the Run ended: nothing is allowed.
-					Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => {
+					Err(Error::ForbiddenBecause(_) | Error::Conflict(_)) => {
 						PermissionVerdict::Reject
 					}
 					Err(error) => return Err(error),

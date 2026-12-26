@@ -11,8 +11,8 @@ use reinhardt::db::migrations::{FilesystemSource, MigrationSource};
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use reinhardt::test::fixtures::http_client;
 use serde_json::{Value, json};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use std::{path::PathBuf, str::FromStr, sync::Arc};
+use sqlx::postgres::PgPoolOptions;
+use std::{path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
 /// A loaded runner stretches correct requests past the shipped 30 s budget, and
@@ -24,6 +24,26 @@ fn relax_the_request_budget() {
 	unsafe { std::env::set_var("AIDASH_HTTP_TIMEOUT_SECONDS", "300") };
 	// A covered build runs slower, so give a Home command the same room.
 	unsafe { std::env::set_var("AIDASH_FEDERATION_HOME_TIMEOUT_SECONDS", "120") };
+}
+
+/// What a tool itself said in a stored result: the `data` of a success, or the words an
+/// error quotes (an object when a refused receipt was quoted whole, `{"error": …}`
+/// otherwise). An error that quotes nothing is returned as stored.
+#[allow(dead_code)] // Only suites that read a Run's tool results use it.
+pub fn tool_receipt(stored: &Value) -> Value {
+	if !aidash_domain::agent_result::is_error(stored) {
+		return aidash_domain::agent_result::payload(stored).clone();
+	}
+	let error = &stored["error"];
+	let Some(text) = error["quotes"][0]["text"].as_str() else {
+		return stored.clone();
+	};
+	match serde_json::from_str::<Value>(text) {
+		Ok(violations @ Value::Array(_)) if error["code"] == "change_not_applied" => {
+			json!({"violations": violations})
+		}
+		_ => json!({"error": text}),
+	}
 }
 
 /// Put an HTTP protocol stub behind the same mutual TLS boundary as a Runner.
@@ -164,6 +184,9 @@ pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run,
 	if at_bound {
 		*started_at = now - aidash_domain::run_state::OUTAGE_BOUND;
 	}
+	let (started_at, cause) = (*started_at, cause.clone());
+	// The Run's row comes before its Outage in the lock order.
+	save_outage_wait(&mut tx, run).await;
 	let row = aidash_server::database::lock_order::query_one(
 		&mut *tx,
 		aidash_server::database::lock_order::LockResource::DependencyOutages,
@@ -201,8 +224,6 @@ pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run,
 	.await
 	.unwrap();
 	assert_eq!(updated.rows_affected(), 1);
-
-	save_outage_wait(&mut tx, run).await;
 	tx.commit().await.unwrap();
 }
 
@@ -422,9 +443,9 @@ mod tenant_roots;
 pub use tenant_roots::issued_credential;
 #[allow(unused_imports)] // Only suites that create Tenants under fixed names use these.
 pub use tenant_roots::{
-	admitted_run, approve_agent, approve_agent_on, default_node, local_run, remote_run,
-	remote_run_in, replace_policy, second_node_in, subject_claim, subject_credential, tenant_root,
-	tenant_root_in, tenant_scope, tenant_token,
+	admitted_run, approve_agent, approve_agent_on, default_node, deliver_task, local_run,
+	remote_run, remote_run_in, replace_policy, second_node_in, subject_claim, subject_credential,
+	tenant_root, tenant_root_in, tenant_scope, tenant_token,
 };
 
 #[allow(dead_code)] // Header-sensitive browser and peer tests share this request dispatcher.
@@ -1313,6 +1334,20 @@ pub async fn start_agent_on_node(
 	goal: Option<&str>,
 	agent: &str,
 ) -> Uuid {
+	start_agent_version_on_node(app, token, tenant, title, request, goal, (agent, "1.0.0")).await
+}
+
+/// [`start_agent_on_node`] for the version of an Agent that a test registered.
+#[allow(dead_code)]
+pub async fn start_agent_version_on_node(
+	app: &TestApplication,
+	token: &str,
+	tenant: &str,
+	title: &str,
+	request: &str,
+	goal: Option<&str>,
+	(agent, version): (&str, &str),
+) -> Uuid {
 	let node = aidash_domain::nodes::NodeName::derived(tenant);
 	let (status, opened) = post(
 		app,
@@ -1331,7 +1366,7 @@ pub async fn start_agent_on_node(
 		app,
 		token,
 		&format!("/api/tasks/{task_id}/claim"),
-		json!({"revision":task["revision"],"agent":{"id":agent,"version":"1.0.0"}}),
+		json!({"revision":task["revision"],"agent":{"id":agent,"version":version}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{claimed}");
@@ -1852,19 +1887,20 @@ pub fn execution_database(
 			})
 			.await;
 		let url = logins.server_url;
-		let options = PgConnectOptions::from_str(&url)
-			.unwrap()
-			.application_name(&database);
+		// The server's own pool: it confirms that a cancelled step's transaction
+		// has ended when the connection comes back, which the step waits for.
+		let mut named = reqwest::Url::parse(&url).unwrap();
+		named
+			.query_pairs_mut()
+			.append_pair("application_name", &database);
 		let pool = environment
 			.bounded_setup(
 				format!("connect the server pool to {database}"),
-				PgPoolOptions::new()
-					.max_connections(max_connections)
-					// Match the server pool so its timeout precedes the HTTP deadline.
-					.acquire_timeout(std::time::Duration::from_secs(10))
-					.connect_with(options),
+				aidash_server::database::runtime::connect(named.as_str(), max_connections),
 			)
 			.await
+			.unwrap()
+			.into_postgres()
 			.unwrap();
 		Arc::new(ExecutionDatabase {
 			storage: tempfile::tempdir().unwrap(),
@@ -2014,11 +2050,7 @@ pub async fn update_fixture_pending(
 	run: Uuid,
 	pending: reinhardt::query::SimpleExpr,
 ) {
-	use aidash_server::database::native;
-	use reinhardt::query::{
-		Expr, ExprTrait as _, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-		SimpleExpr,
-	};
+	use reinhardt::query::{Expr, ExprTrait as _, IntoIden, SimpleExpr};
 	let worker = SimpleExpr::FunctionCall(
 		"set_config".into_iden(),
 		vec![

@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::semantic::{EmbeddingConfig, Source, VectorConfig};
 use async_trait::async_trait;
 use rstest::rstest;
@@ -135,7 +136,7 @@ impl SemanticEntriesSession for Scope {
 	async fn thread(&mut self, _: Uuid, action: &str) -> Result<()> {
 		self.touch("thread")?;
 		if self.denied.contains(action) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(())
 	}

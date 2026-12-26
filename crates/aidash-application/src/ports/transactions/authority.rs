@@ -19,6 +19,9 @@ pub trait ControlScope: Send {
 	async fn trusted(&mut self, node: &str) -> Result<()>;
 	async fn insert_attempt(&mut self, id: Uuid, node: &str) -> Result<()>;
 	async fn pending_attempt(&mut self, id: Uuid, node: &str) -> Result<bool>;
+	/// Lock the transaction's row before the checks of a transition, which lock
+	/// later rows.
+	async fn hold(&mut self, id: Uuid) -> Result<()>;
 	/// Continue submission writes on this exact transaction without releasing its authority locks.
 	fn submission(&mut self) -> Result<&mut dyn SubmissionScope>;
 }

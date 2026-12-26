@@ -46,7 +46,9 @@ pub async fn drive_content(
 ) -> ViewResult<Response> {
 	let result = async {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let scope = request
 			.extensions
@@ -59,7 +61,11 @@ pub async fn drive_content(
 		let policy_revision = access.snapshot.revision;
 
 		if scope.require_aidash(AidashDataKind::Drive).is_err() {
-			let _ = access.finish::<()>(Err(Error::Forbidden)).await;
+			let _ = access
+				.finish::<()>(Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				)))
+				.await;
 			audit_denial(
 				&f.store,
 				&tenant,
@@ -71,10 +77,16 @@ pub async fn drive_content(
 				"undeclared_effect",
 			)
 			.await;
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		}
 		if scope.require_node(&node_name).is_err() {
-			let _ = access.finish::<()>(Err(Error::Forbidden)).await;
+			let _ = access
+				.finish::<()>(Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				)))
+				.await;
 			audit_denial(
 				&f.store,
 				&tenant,
@@ -86,7 +98,9 @@ pub async fn drive_content(
 				"placement_scope",
 			)
 			.await;
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		}
 
 		let inner = async {
@@ -102,7 +116,7 @@ pub async fn drive_content(
 			}
 			let (drive, grant) = match drive_repo::drive(&mut access, &node_name, false).await {
 				Ok(pair) => pair,
-				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => return Ok(Err("forbidden")),
+				Err(Error::ForbiddenBecause(_)) => return Ok(Err("forbidden")),
 				Err(err) => return Err(err),
 			};
 			let entry =
@@ -110,7 +124,7 @@ pub async fn drive_content(
 					.await
 				{
 					Ok(entry) => entry,
-					Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+					Err(Error::ForbiddenBecause(_)) => {
 						return Ok(Err("forbidden"));
 					}
 					Err(err) => return Err(err),
@@ -155,7 +169,11 @@ pub async fn drive_content(
 		let outcome = match inner {
 			Ok(Ok(value)) => access.finish(Ok(value)).await?,
 			Ok(Err(reason)) => {
-				let _ = access.finish::<()>(Err(Error::Forbidden)).await;
+				let _ = access
+					.finish::<()>(Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotVisible,
+					)))
+					.await;
 				audit_denial(
 					&f.store,
 					&tenant,
@@ -167,7 +185,9 @@ pub async fn drive_content(
 					reason,
 				)
 				.await;
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				));
 			}
 			Err(err) => {
 				let _ = access

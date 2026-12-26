@@ -38,6 +38,10 @@ pub(crate) struct AuthorizedRepository {
 	pub native: NativeRepository,
 	pub authority: Authority,
 }
+struct CredentialEvent<'a> {
+	event: &'a str,
+	actor: &'a str,
+}
 fn contract(row: Record) -> Result<ProviderCredential> {
 	Ok(serde_json::from_value(serde_json::to_value(row)?)?)
 }
@@ -145,7 +149,7 @@ impl NativeRepository {
 	) -> Result<()> {
 		if value.tenant != tenant {
 			return Err(Error::ForbiddenBecause(
-				aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
+				aidash_domain::ForbiddenReason::WrongScope,
 			));
 		}
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
@@ -186,20 +190,19 @@ impl NativeRepository {
 		claim: Claim,
 		expected_revision: i64,
 		value: &ProviderCredential,
-		event: &str,
-		actor: &str,
+		lifecycle: CredentialEvent<'_>,
 		authority: Option<Authority>,
 	) -> Result<()> {
 		if value.tenant != tenant {
 			return Err(Error::ForbiddenBecause(
-				aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
+				aidash_domain::ForbiddenReason::WrongScope,
 			));
 		}
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 		let tenant = tenant.to_owned();
 		let value = value.clone();
-		let event = event.to_owned();
-		let actor = actor.to_owned();
+		let event = lifecycle.event.to_owned();
+		let actor = lifecycle.actor.to_owned();
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
 				if let Some(authority) = &authority {
@@ -253,7 +256,9 @@ impl NativeRepository {
 		authority: Option<Authority>,
 	) -> Result<()> {
 		if value.tenant != tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 		let tenant = tenant.to_owned();
@@ -369,8 +374,7 @@ impl Repository for AuthorizedRepository {
 				claim,
 				expected_revision,
 				value,
-				event,
-				actor,
+				CredentialEvent { event, actor },
 				Some(self.authority.clone()),
 			)
 			.await
@@ -579,8 +583,15 @@ impl Repository for NativeRepository {
 		event: &str,
 		actor: &str,
 	) -> Result<()> {
-		self.save_fenced_with(tenant, claim, expected_revision, value, event, actor, None)
-			.await
+		self.save_fenced_with(
+			tenant,
+			claim,
+			expected_revision,
+			value,
+			CredentialEvent { event, actor },
+			None,
+		)
+		.await
 	}
 	async fn bind_fenced(
 		&self,
@@ -1088,7 +1099,9 @@ pub(crate) async fn pinned_credential_id(
 		.map_err(reinhardt::core::exception::Error::from)?
 		.pop();
 	match pin {
-		Some(pin) if pin.tenant != tenant => Err(crate::Error::Forbidden),
+		Some(pin) if pin.tenant != tenant => Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		)),
 		Some(pin) => Ok(Some(pin.provider_credential_id)),
 		None => Ok(None),
 	}
@@ -1129,7 +1142,9 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 	) -> Result<String> {
 		outside.assert_current_task("AdmittedAccess::provider_container");
 		if context.observation.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		super::data_protection::current(outside, &self.store, context)
 			.await?
@@ -1163,7 +1178,9 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 	) -> Result<aidash_application::provider_access::Access> {
 		outside.assert_current_task("AdmittedAccess::resolve");
 		if context.observation.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		use aidash_application::provider_access::Source;
 		let policy = self
@@ -1217,7 +1234,9 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 	) -> Result<()> {
 		outside.assert_current_task("AdmittedAccess::check");
 		if context.observation.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		use aidash_application::provider_access::Source;
 		let policy = self
@@ -1451,8 +1470,9 @@ pub(crate) async fn admit_thread_with_preloaded(
 	// Thread retrieval is another admitted provider consumer, even when the
 	// Agent's own Model uses an environment source. Lock the index generation
 	// with the Run admission so configuration cannot change while pins are made.
+	// A transaction that hands out a second Task finds it late.
 	if let Some(index) =
-		crate::apps::knowledge::models::SemanticIndexe::locked(tx, thread, false).await?
+		crate::apps::knowledge::models::SemanticIndexe::locked_late(tx, thread, false).await?
 	{
 		let spec = index.configuration()?;
 		let built_in = spec.embedding == aidash_application::embedding::default_embedding_config();
@@ -1460,7 +1480,9 @@ pub(crate) async fn admit_thread_with_preloaded(
 			&& let Some(provider) = spec.embedding.provider_credential
 		{
 			if index.tenant != tenant {
-				return Err(crate::Error::Forbidden);
+				return Err(crate::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			aidash_domain::provider_credentials::validate_source(
 				&spec.embedding.endpoint,

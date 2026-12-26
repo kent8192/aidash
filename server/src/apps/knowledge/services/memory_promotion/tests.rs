@@ -420,6 +420,7 @@ impl Fixture {
 			thread,
 			run,
 			&MemoryScope::Node(self.node_a.clone()),
+			&BTreeSet::new(),
 		)
 		.await
 		.unwrap()
@@ -722,7 +723,9 @@ async fn promotion_preview_edit_independent_grants_and_deterministic_unshare(
 	// Secondary episode carrying grant_a is revoked.
 	assert!(matches!(
 		fences::read_revision(&mut tx, TENANT, "other", secondary_id, 1, None).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible
+		))
 	));
 	// Original Personal episode (grant_id = None) stays intact and readable.
 	let personal_doc = MemoryDocument::objects()
@@ -1092,7 +1095,9 @@ async fn promotion_enforces_multi_party_block_and_target_authorization(
 			},
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed
+		))
 	));
 
 	// Multi-party thread (other holds thread.read) blocks direct promotion even for Node scope.
@@ -1125,7 +1130,7 @@ async fn promotion_enforces_multi_party_block_and_target_authorization(
 			},
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 }
 
@@ -1164,7 +1169,9 @@ async fn tenant_admin_can_promote_to_tenant_and_unshare(#[future] database: Data
 			tenant_promoted.grant_id
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed
+		))
 	));
 	let res = unshare(
 		&f_clean.store,
@@ -1232,5 +1239,121 @@ async fn promotion_follows_the_producer_of_a_message_and_a_task(
 		f.blocks(thread, reader)
 			.await
 			.contains(&PromotionBlockReason::ExternalCallDependency)
+	);
+}
+
+/// ADR 0242 (#1981): revoking `thread.read` on a Thread referenced by a
+/// restricted Personal source blocks promotion preview and confirm even without
+/// a recorded withdrawal fence, including for pre-retirement `memory_edit` rows
+/// without `restricted_threads`.
+#[rstest]
+#[tokio::test]
+async fn promotion_refuses_personal_memory_source_after_thread_read_revocation(
+	#[future] database: DatabaseFixture,
+) {
+	let f = setup(database.await, false).await;
+	let Actor::Subject(alice) = &f.alice else {
+		unreachable!()
+	};
+	let (thread, run, _) = f.create_run("alice", alice.credential_id, true).await;
+	let other_scope = TenancyScope::tenant(TENANT).unwrap();
+	let restricted_thread = f
+		.store
+		.create_thread(&other_scope, "other", "Restricted")
+		.await
+		.unwrap()
+		.id;
+
+	// Seed a pre-retirement `memory_edit` Personal source with no `restricted_threads`
+	// field and a delivered Personal document read by `run`.
+	let source_id = Uuid::new_v4();
+	sqlx::query(
+		"INSERT INTO memory_sources(id,tenant,source_kind,source_key,source_revision,scope_kind,status,do_not_relearn,fence_epoch,metadata) VALUES ($1,$2,'memory_edit',$3,1,'personal','complete',false,0,$4)",
+	)
+	.bind(source_id)
+	.bind(TENANT)
+	.bind(source_id.to_string())
+	.bind(json!({
+		"run_id": Uuid::new_v4(),
+		"thread_id": thread,
+		"owner_subject": "alice",
+		"publishable": false,
+		"read_threads": [restricted_thread]
+	}))
+	.execute(f.driver())
+	.await
+	.unwrap();
+
+	let doc_scope = MemoryScope::Personal(PersonalOwner::Subject("alice".into()));
+	let doc_path = DocumentPath::parse("topics/personal-note.md").unwrap();
+	let doc = Address {
+		tenant: TENANT,
+		scope: &doc_scope,
+		path: &doc_path,
+	}
+	.row(DocumentKind::Topic, "Personal note", "Personal text");
+	{
+		let mut tx = f.store.pool.begin(&other_scope).await.unwrap();
+		MemoryDocument::objects()
+			.insert_with_executor(&mut *tx, &doc)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
+	let provenance = vec![ProvenanceRef {
+		source_id,
+		source_revision: 1,
+		grant_id: None,
+	}];
+	sqlx::query(
+		"INSERT INTO memory_document_reads(tenant,run_id,document_id,revision,scope,provenance) VALUES ($1,$2,$3,1,$4,$5)",
+	)
+	.bind(TENANT)
+	.bind(run)
+	.bind(doc.id)
+	.bind(serde_json::to_value(&doc_scope).unwrap())
+	.bind(serde_json::to_value(&provenance).unwrap())
+	.execute(f.driver())
+	.await
+	.unwrap();
+
+	// Alice cannot read `other`'s restricted Thread, so preview & promote refuse
+	// with MemoryDocumentSourceUnavailable even without any withdrawal fence.
+	let blocked = preview(
+		&f.store,
+		f.alice.clone(),
+		thread,
+		PromotionPreviewRequest {
+			source: PromotionSource::Run { run_id: run },
+			target: PromotionTarget::default(),
+		},
+	)
+	.await
+	.unwrap();
+	assert!(!blocked.promotable);
+	assert!(
+		blocked
+			.blocked_reasons
+			.contains(&PromotionBlockReason::MemoryDocumentSourceUnavailable),
+		"expected MemoryDocumentSourceUnavailable, got {:?}",
+		blocked.blocked_reasons
+	);
+	assert!(
+		promote(
+			&f.store,
+			f.alice.clone(),
+			thread,
+			PromoteRequest {
+				source: PromotionSource::Run { run_id: run },
+				target: PromotionTarget::default(),
+				title: Some("Should fail".into()),
+				markdown: "# Should fail\n\nDenied.".into(),
+				topic: Some("denied".into()),
+				expected_source_revision: None,
+				idempotency_key: Some("revoked-thread".into()),
+			},
+		)
+		.await
+		.is_err()
 	);
 }

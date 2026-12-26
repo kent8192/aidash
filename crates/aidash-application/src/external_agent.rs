@@ -5,6 +5,7 @@ use crate::{Error, Result, ports::authorization::tools::AgentToolScope};
 use aidash_domain::{
 	external_agent::{Delegation, TOOL, direction},
 	provider::ToolSpec,
+	tool::outside::{OutsideRefusal, external_agent::Admission},
 };
 
 pub fn specification() -> ToolSpec {
@@ -20,12 +21,17 @@ pub fn specification() -> ToolSpec {
 	}
 }
 
+/// A job that was refused before anything was started.
+fn refused(admission: Admission) -> aidash_domain::Error {
+	OutsideRefusal::ExternalAgent(admission).error()
+}
+
 pub(crate) async fn authorize_direction(
 	scope: &mut dyn AgentToolScope,
 	arguments: &serde_json::Value,
 ) -> Result<()> {
 	let request: Delegation = serde_json::from_value(arguments.clone())
-		.map_err(|_| Error::Invalid("invalid External Agent delegation arguments".into()))?;
+		.map_err(|_| Error::from(refused(Admission::ArgumentsInvalid)))?;
 	if scope
 		.external_agent_direction(&request.source)
 		.await?
@@ -33,9 +39,7 @@ pub(crate) async fn authorize_direction(
 	{
 		return Ok(());
 	}
-	Err(Error::Invalid(
-		"External Agent delegation requires an explicit direction from the requester or Agent Instruction for the selected harness".into(),
-	))
+	Err(refused(Admission::DirectionRequired).into())
 }
 
 pub mod findings;

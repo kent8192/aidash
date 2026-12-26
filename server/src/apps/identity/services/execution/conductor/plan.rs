@@ -15,6 +15,9 @@ use crate::authorization::access::{RowVisibility, read_lookups::PlanSources};
 use aidash_application::ports::execution::{
 	PlanActivity, PlanFailure, PlanSettlement, PlanTaskActivity, QueueProgress,
 };
+use aidash_domain::agent_result::TeamNotice;
+use aidash_domain::coordination::call::CallRefusal;
+use aidash_domain::coordination::plan::PlanRefusal;
 use aidash_domain::threads::playbooks::{
 	FilledSeat, PendingTask, PendingTaskStatus, PlaybookItem, PlaybookUse, PlaybookView,
 	SeatAssignment,
@@ -669,9 +672,12 @@ pub(crate) async fn require_finished(
 		entry.retired.is_none()
 			&& !matches!(entry.execution, Execution::Finished | Execution::Stopped)
 	}) {
-		return Err(Error::Refused(format!(
-			"Task {id} is still active in the committed plan."
-		)));
+		return Err(Error::ToolRefused(
+			PlanRefusal::TaskStillActive {
+				words: id.to_string(),
+			}
+			.refused(),
+		));
 	}
 	let setups = setup_waits(&state);
 	let observed = setup_events(&mut *tx, &setups).await?;
@@ -679,9 +685,12 @@ pub(crate) async fn require_finished(
 		.iter()
 		.find(|(_, wait)| !observed.get(*wait).is_some_and(Option::is_some))
 	{
-		return Err(Error::Refused(format!(
-			"Task {id} still needs its declared Duty observation."
-		)));
+		return Err(Error::ToolRefused(
+			PlanRefusal::ObservationOwed {
+				words: id.to_string(),
+			}
+			.refused(),
+		));
 	}
 	let tenant: Option<String> = native::query_scalar(
 		&Query::select()
@@ -709,10 +718,12 @@ pub(crate) async fn require_finished(
 		)
 		.await?;
 		if let aidash_domain::settlement::TaintEvaluation::Blocked { unresolved_taints } = eval {
-			return Err(Error::Refused(format!(
-				"Parent completion blocked by {} unresolved confirmed Deliverable Taint(s).",
-				unresolved_taints.len()
-			)));
+			return Err(Error::ToolRefused(
+				PlanRefusal::UnresolvedTaint {
+					count: unresolved_taints.len(),
+				}
+				.refused(),
+			));
 		}
 	}
 	let required = state
@@ -739,7 +750,10 @@ pub(crate) async fn require_finished(
 		.fetch_one(&mut *tx)
 		.await?;
 		for (id, entry) in required {
-			let subnode = state.subnodes.get(id).copied().ok_or(Error::Forbidden)?;
+			let subnode =
+				state.subnodes.get(id).copied().ok_or_else(|| {
+					Error::Internal("a required plan entry has no Subnode".into())
+				})?;
 			let team = &teams[&subnode];
 			let producers = team
 				.runtime
@@ -867,7 +881,9 @@ async fn member_details(
 		.filter(|(_, _, run)| run.is_some_and(|id| interventions.contains_key(&id)));
 	let mut details = Vec::new();
 	for (index, (id, agent, member_run_id)) in local.chain(nodes).chain(internal).enumerate() {
-		let (task, completion) = attempts.get(&id).ok_or(Error::Forbidden)?;
+		let (task, completion) = attempts
+			.get(&id)
+			.ok_or_else(|| Error::Internal("a plan participant has no recorded attempt".into()))?;
 		let member_run = member_run_id.and_then(|rid| runs.get(&rid));
 		let read_threads: Vec<Uuid> = member_run
 			.map(|run| run.thread_id)
@@ -1495,8 +1511,7 @@ async fn project_with_status(
 			}
 			Ok(_) => {}
 			Err(
-				error @ (Error::Forbidden
-				| Error::ForbiddenBecause(_)
+				error @ (Error::ForbiddenBecause(_)
 				| Error::NotFound(_)
 				| Error::NodeUnreachable { .. }),
 			) => {
@@ -1831,7 +1846,14 @@ pub(crate) async fn propose(
 		&serde_json::to_string(&change)?,
 	) {
 		Ok(decoded) => decoded,
-		Err(violations) => return Ok(json!({"status":"refused","violations":violations})),
+		Err(violations) => {
+			let refusal = aidash_domain::coordination::Refusal::PlanChangeUnreadable {
+				words: serde_json::to_string(&violations)?,
+			};
+			let mut output = refusal.receipt("refused");
+			output["violations"] = json!(violations);
+			return Ok(output);
+		}
 	};
 	if change.revision != state.plan.revision {
 		return Err(Error::Conflict("The Task Plan revision changed.".into()));
@@ -1844,12 +1866,13 @@ pub(crate) async fn propose(
 	if let Some(current) = reviewing
 		&& conflict == ProposalConflict::Refuse
 	{
-		return Ok(json!({
-			"status":"refused",
-			"code":"proposal_under_review",
-			"reviewing":current,
-			"reason":format!("Proposal {current} is already under review. Resubmit once the Conductor decides it."),
-		}));
+		let mut output =
+			aidash_domain::coordination::Refusal::ProposalUnderReview { proposal: current }
+				.receipt("refused");
+		output["code"] = json!("proposal_under_review");
+		output["reviewing"] = json!(current);
+		output["reason"] = json!(format!("Proposal {current} is already under review."));
+		return Ok(output);
 	}
 	let status = if reviewing.is_some() {
 		ProposalStatus::Draft
@@ -1910,8 +1933,8 @@ pub(super) async fn reject(
 	// (ADR 0240 §3); an older binding's schema has no reason.
 	let requests_contract = super::requests::binds_requests(run);
 	if requests_contract && reason.is_empty() {
-		return Err(Error::Invalid(
-			"Say why the proposal is rejected; the proposer reads it.".into(),
+		return Err(Error::ToolRefused(
+			CallRefusal::RejectionUnexplained.refused(),
 		));
 	}
 	// Take the Card's head before mutating the Task Plan so lock ordering
@@ -1934,7 +1957,11 @@ pub(super) async fn reject(
 			return Ok(json!({"proposal":id,"status":"rejected",
 				"request_id":request.map(|request| request.to_string())}));
 		}
-		_ => return Err(Error::Refused("This proposal is not under review.".into())),
+		_ => {
+			return Err(Error::ToolRefused(
+				PlanRefusal::ProposalNotUnderReview.refused(),
+			));
+		}
 	}
 	write(access, run.thread_id, &state).await?;
 	if request.is_some() {
@@ -1983,7 +2010,7 @@ pub(crate) async fn withdraw(
 			proposal.reviewer = None;
 		}
 		ProposalStatus::Withdrawn => return Ok(()),
-		_ => return Err(Error::Refused("This proposal is no longer open.".into())),
+		_ => return Err(Error::ToolRefused(PlanRefusal::ProposalNotOpen.refused())),
 	}
 	write(access, thread, &state).await?;
 	if request.is_some() {
@@ -2086,8 +2113,8 @@ pub(super) async fn confirm(
 			aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
 		))?;
 	if entry.execution == Execution::Ready {
-		return Err(Error::Refused(
-			"Choose a result from a Task that has started.".into(),
+		return Err(Error::ToolRefused(
+			PlanRefusal::ResultOfUnstartedTask.refused(),
 		));
 	}
 	let message = source(access, input.message).await?;
@@ -2117,8 +2144,8 @@ pub(super) async fn confirm(
 				.is_some_and(|completion| completion.task_id == task)
 	});
 	if !local_result && !node_result && !item_result {
-		return Err(Error::Refused(
-			"The result must have been published by the producing Task.".into(),
+		return Err(Error::ToolRefused(
+			PlanRefusal::ResultNotPublishedByProducer.refused(),
 		));
 	}
 	if !matches!(
@@ -2191,9 +2218,7 @@ pub(super) async fn confirm_exit(
 		))?;
 	let entry = &state.plan.entries[task];
 	if entry.retired.is_some() || entry.stop_reason.is_some() {
-		return Err(Error::Refused(
-			"The producing Task is stopping or retired.".into(),
-		));
+		return Err(Error::ToolRefused(PlanRefusal::ProducerStopping.refused()));
 	}
 	state.results.push(Confirmed {
 		task: task.clone(),
@@ -2329,10 +2354,12 @@ async fn require_approvals(access: &mut Access, root: Uuid, tasks: &[&PlannedTas
 	}
 	for task in tasks {
 		if let Some(approval) = task.approvals.iter().find(|id| !approved.contains(*id)) {
-			return Err(Error::Refused(format!(
-				"Task {} requires current approval {approval} on this Card.",
-				task.id
-			)));
+			return Err(Error::ToolRefused(
+				PlanRefusal::ApprovalRequired {
+					words: format!("Task {}, approval {approval}", task.id),
+				}
+				.refused(),
+			));
 		}
 	}
 	Ok(())
@@ -2350,10 +2377,15 @@ async fn evidence(
 			.version
 			.and_then(|_| confirmed.find(dependency))
 			.ok_or_else(|| {
-				Error::Refused(format!(
-					"Task {} requires a confirmed version of {} from {}.",
-					task.id, dependency.result, dependency.producer
-				))
+				Error::ToolRefused(
+					PlanRefusal::ResultRequired {
+						words: format!(
+							"Task {}: {} from {}",
+							task.id, dependency.result, dependency.producer
+						),
+					}
+					.refused(),
+				)
 			})?;
 		let message = source(access, record.version).await?;
 		if message.thread_id != record.thread
@@ -2464,7 +2496,6 @@ async fn inherit_approval_mode(access: &mut Access, parent: Uuid, subnode: &Task
 	else {
 		return Ok(());
 	};
-	approval_preferences::lock_owner(&mut *access.tx, &tenant, &subject).await?;
 	approval_preferences::set_thread_mode(
 		&mut *access.tx,
 		&tenant,
@@ -2648,12 +2679,12 @@ async fn apply_next_group(
 	use crate::apps::execution::models::subnodes::SubnodeOperationReceipt;
 	let document = input["document"]
 		.as_str()
-		.ok_or_else(|| Error::Invalid("A Task Plan change is required.".into()))?;
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::PlanChangeMissing.refused()))?;
 	// The host builds the change from a validated Playbook, which has
 	// its own size limit. The smaller tool budget applies to model input.
 	if origin == ApplyOrigin::Conductor && document.len() > topology::MAX_DOCUMENT_BYTES {
-		return Err(Error::Invalid(
-			"The Task Plan change exceeds 256 KiB.".into(),
+		return Err(Error::ToolRefused(
+			CallRefusal::PlanChangeTooLarge.refused(),
 		));
 	}
 	let signature = crate::registry::digest(&json!([run.id, "task_plan_apply", input]));
@@ -2687,20 +2718,20 @@ async fn apply_next_group(
 			return Err(Error::Conflict("The Task Plan revision changed.".into()));
 		}
 		if resolution.as_ref().is_some_and(|r| !r.is_empty()) {
-			return Err(Error::Invalid(
-				"resolves names what a change settles; this call changes nothing. Reply with request_reply instead.".into(),
+			return Err(Error::ToolRefused(
+				CallRefusal::ResolvesWithoutChange.refused(),
 			));
 		}
 		// A final omission changes only the Thread's reasons. No Task
 		// operation, new plan revision or team wait is needed.
 		if !departure_reasons.is_empty() {
 			let Some(view) = playbooks_view(access, run.thread_id, &state.plan, true).await? else {
-				return Err(Error::Refused("This Thread has no Playbooks.".into()));
+				return Err(Error::ToolRefused(PlanRefusal::NoPlaybooks.refused()));
 			};
 			let missing = omission_keys(view);
 			if departure_reasons.keys().any(|key| !missing.contains(key)) {
-				return Err(Error::Refused(
-					"Only pending Playbook Tasks may be omitted.".into(),
+				return Err(Error::ToolRefused(
+					PlanRefusal::OmissionNotPending.refused(),
 				));
 			}
 			let super::PlaybookChoice::Chosen(mut record) =
@@ -2744,13 +2775,14 @@ async fn apply_next_group(
 				.iter()
 				.find(|(_, wait)| !registered.contains_key(*wait))
 			{
-				return Err(Error::Refused(format!(
-					"Task {id} ended without starting its declared Duty observation."
-				)));
+				return Err(Error::ToolRefused(
+					PlanRefusal::EndedWithoutObservation {
+						words: id.to_string(),
+					}
+					.refused(),
+				));
 			}
-			return Err(Error::Refused(
-				"There is no active work or Duty observation to wait on.".into(),
-			));
+			return Err(Error::ToolRefused(PlanRefusal::NothingToWaitOn.refused()));
 		}
 		let recoveries = super::work_queues::expert::plan_recoveries(
 			access,
@@ -2778,10 +2810,12 @@ async fn apply_next_group(
 		)
 		.await?
 		{
-			return Err(Error::Refused(format!(
-				"{} Open Conductor Requests: {open}",
-				denial.message()
-			)));
+			return Err(Error::ToolRefused(
+				PlanRefusal::OpenConductorRequests {
+					words: format!("{} {open}", denial.message()),
+				}
+				.refused(),
+			));
 		}
 		let mut response = ToolOutcome::Handoff(HandoffOutcome::Team {
 			tasks,
@@ -2817,9 +2851,7 @@ async fn apply_next_group(
 		&& !state.proposals.iter().any(|p| {
 			p.id == id && matches!(p.status, ProposalStatus::Reviewing | ProposalStatus::Draft)
 		}) {
-		return Err(Error::Refused(
-			"This Task Plan proposal is no longer open.".into(),
-		));
+		return Err(Error::ToolRefused(PlanRefusal::ProposalNotOpen.refused()));
 	}
 	// Adopting a Proposal applies what it holds, nothing else (ADR 0240 §3),
 	// whether or not it opened a Conductor Request.
@@ -2827,10 +2859,12 @@ async fn apply_next_group(
 	if let Some(stored) = adopted
 		&& !stored.holds(&change, &migrations)?
 	{
-		return Err(Error::Refused(format!(
-			"task_plan_apply(proposal={}) applies the Proposal as it was written, which this change differs from. Apply its stored change, or reject it with task_plan_reject and apply your own.",
-			stored.id
-		)));
+		return Err(Error::ToolRefused(
+			PlanRefusal::StoredChangeDiffers {
+				proposal: stored.id,
+			}
+			.refused(),
+		));
 	}
 	let adopted_request = adopted.and_then(|stored| stored.request);
 	let migrated_tasks: BTreeSet<String> = migrations.keys().cloned().collect();
@@ -2894,15 +2928,16 @@ async fn apply_next_group(
 	// Work runs either in the Task Plan or in this Thread's own team, never in
 	// both, or the same work is done twice (#1408).
 	if !transition.admit.is_empty() && Box::pin(stops::team_running(access, run.thread_id)).await? {
-		return Err(Error::Refused(
-			"This Thread's own team is still running. Stop it with team_stop, or add its work to the Task Plan, before starting Tasks.".into(),
-		));
+		return Err(Error::ToolRefused(PlanRefusal::OwnTeamRunning.refused()));
 	}
 	for id in migrations.keys() {
 		if !transition.reconfigure.contains(id) {
-			return Err(Error::Refused(format!(
-				"Task {id} is not eligible for migration."
-			)));
+			return Err(Error::ToolRefused(
+				PlanRefusal::NotEligibleForMigration {
+					words: id.to_string(),
+				}
+				.refused(),
+			));
 		}
 	}
 	let mut checked = BTreeMap::new();
@@ -3038,9 +3073,12 @@ async fn apply_next_group(
 		}));
 		if let Some(plan) = migrations.get(id.as_str()) {
 			if transition.admit.contains(id) {
-				return Err(Error::Refused(format!(
-					"Task {id} has not started yet and cannot migrate work."
-				)));
+				return Err(Error::ToolRefused(
+					PlanRefusal::NotStarted {
+						words: id.to_string(),
+					}
+					.refused(),
+				));
 			}
 			if valid {
 				migration::check_task(id, previous.as_ref(), &topology, plan)?;
@@ -3104,10 +3142,10 @@ async fn apply_next_group(
 				&f.store,
 				access.tx.native_mut(),
 				run.id,
-				&format!(
-					"Task Plan Replace raised {} confirmed Deliverable Taint(s); unstarted consumers are held and running tasks continue.",
-					replace_taints.len()
-				),
+				&[TeamNotice::PlanReplaceTainted {
+					count: replace_taints.len(),
+				}
+				.into()],
 				format!(
 					"plan-replace-taint:{}:{}:{key}",
 					run.thread_id, state.plan.revision
@@ -3159,7 +3197,11 @@ async fn apply_next_group(
 	for (id, (mut document, team, messages, node_inputs, previous)) in checked {
 		access.context.clone_from(&root_context);
 		access.subjects.clone_from(&root_subjects);
-		let entry = state.plan.entries.get_mut(id).ok_or(Error::Forbidden)?;
+		let entry = state
+			.plan
+			.entries
+			.get_mut(id)
+			.ok_or_else(|| Error::Internal("an applied plan entry is missing".into()))?;
 		entry.task.topology = Some(document.clone());
 		let subnode = if let Some(subnode) = state.subnodes.get(id) {
 			teams::require_open_root(access, *subnode).await?;
@@ -3244,7 +3286,12 @@ async fn apply_next_group(
 		let applied = read_team(&mut **access.tx, subnode.thread_id).await?;
 		let (errors, workers) = check(access, &f.store, &mut document, Some((f, run))).await?;
 		if !errors.is_empty() {
-			return Err(Error::Refused(json!(errors).to_string()));
+			return Err(Error::ToolRefused(
+				PlanRefusal::DocumentInvalid {
+					words: json!(errors).to_string(),
+				}
+				.refused(),
+			));
 		}
 		entry_inputs::require_entry_inputs(access, f, &applied).await?;
 		let handoff = teams::conduct(
@@ -3477,7 +3524,9 @@ pub(crate) async fn commit_playbook_tasks(
 		}
 		if operations.is_empty() {
 			if state.plan.entries.is_empty() {
-				return Err(Error::Refused("No Task in this Playbook can start.".into()));
+				return Err(Error::ToolRefused(
+					PlanRefusal::NoPlaybookTaskCanStart.refused(),
+				));
 			}
 			break;
 		}
@@ -3499,7 +3548,12 @@ pub(crate) async fn commit_playbook_tasks(
 			.as_u64()
 			.is_none_or(|revision| revision <= state.plan.revision)
 		{
-			return Err(Error::Refused(output.to_string()));
+			return Err(Error::ToolRefused(
+				PlanRefusal::NotApplied {
+					words: output.to_string(),
+				}
+				.refused(),
+			));
 		}
 		if let Some(group) = output.get_mut("dispatch").and_then(Value::as_array_mut) {
 			dispatch.append(group);
@@ -3838,8 +3892,8 @@ pub(super) async fn observe(
 
 	let input: Observation = serde_json::from_value(input)?;
 	if !DutyObservation::valid(&input.condition, &input.matches) {
-		return Err(Error::Invalid(
-			"Provide a wait condition and a bounded object of exact payload matches.".into(),
+		return Err(Error::ToolRefused(
+			CallRefusal::WaitConditionMissing.refused(),
 		));
 	}
 	let tenant = access.identity.tenant.clone();
@@ -3858,7 +3912,9 @@ pub(super) async fn observe(
 			&access.journal_cache,
 		)
 		.await?;
-		let creator = duty.created_by_run_id.ok_or(Error::Forbidden)?;
+		let creator = duty.created_by_run_id.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		let owned = teams.values().any(|team| {
 			team.runtime
 				.members
@@ -3866,8 +3922,8 @@ pub(super) async fn observe(
 				.any(|member| member.run == Some(creator))
 		});
 		if !owned {
-			return Err(Error::Refused(
-				"Only a Duty created by this Task Plan may stop when its observations end.".into(),
+			return Err(Error::ToolRefused(
+				PlanRefusal::ObservationStopNotOwnDuty.refused(),
 			));
 		}
 	}

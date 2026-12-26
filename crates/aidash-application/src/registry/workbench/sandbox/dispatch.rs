@@ -11,6 +11,7 @@ use crate::{
 	tenant_secrets::{SecretCall, endpoint_destination},
 };
 use aidash_capability::tenant_secret::{Attach, SecretSubject};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	provider::ToolCall,
 	registry::workbench::{
@@ -73,7 +74,7 @@ async fn prepare(
 				&& binding.alias.as_deref() == Some(&call.name)
 				&& binding.excluded_reason.is_none()
 		})
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
 	let tool = scope.effective(&rule.tool).await?;
 	if aidash_domain::registry::rules::digest(&serde_json::to_value(&tool)?) != binding.digest {
 		return Err(Error::Conflict(
@@ -175,7 +176,7 @@ pub async fn invoke(
 			.iter()
 			.any(|allowed| allowed == resource)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 	}
 	with_real(repository, outside, |scope, _within| {
 		Box::pin(async move {

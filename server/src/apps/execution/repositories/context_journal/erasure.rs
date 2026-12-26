@@ -383,7 +383,7 @@ async fn redact(tx: &mut Transaction, run: Uuid) -> Result<()> {
 		.map(|item| item.stream.card)
 		.collect::<BTreeSet<_>>()
 	{
-		settlement::lock_card_thread(&mut **tx, card).await?;
+		settlement::lock_card_thread(tx, card).await?;
 	}
 	for task in item.into_iter().chain([task]).collect::<BTreeSet<_>>() {
 		lock_order::execute_update_for_mode(

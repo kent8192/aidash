@@ -92,18 +92,9 @@ impl SendHold {
 	}
 
 	pub fn notice(&self) -> Notice {
-		let item = self.item.as_ref().map_or_else(String::new, |scope| {
-			format!(
-				" (item {}/{}, attempt {})",
-				scope.queue, scope.item, scope.attempt
-			)
-		});
 		Notice {
 			recipient: None,
-			messages: vec![format!(
-				"Send Hold {} for {}{item}: {}. You can replace the Participant or stop the Task.",
-				self.id, self.participant, self.reason
-			)],
+			messages: vec![TeamNotice::SendHold(self.clone()).into()],
 			pieces: Vec::new(),
 		}
 	}

@@ -29,6 +29,8 @@ pub enum Pause {
 	Budget,
 	MediaRoute,
 	Service,
+	/// The bounded retries of a refusal only a person can end are spent.
+	OperatorNeeded,
 	PlanAllowance,
 	Node,
 }
@@ -42,7 +44,9 @@ impl Pause {
 			Self::AccountSuspended(_) => Kind::AccountSuspended,
 			Self::Budget => Kind::BudgetStop,
 			Self::MediaRoute => Kind::MediaRoute,
-			Self::Service | Self::PlanAllowance | Self::Node => Kind::OutageExhausted,
+			Self::Service | Self::OperatorNeeded | Self::PlanAllowance | Self::Node => {
+				Kind::OutageExhausted
+			}
 		}
 	}
 	pub fn event(self) -> aidash_domain::run_state::RunEventKind {
@@ -53,7 +57,7 @@ impl Pause {
 			}
 			Self::Budget => RunEventKind::BudgetExhausted,
 			Self::MediaRoute => RunEventKind::MediaRouteBlocked,
-			Self::Service => RunEventKind::ServiceUnavailable,
+			Self::Service | Self::OperatorNeeded => RunEventKind::ServiceUnavailable,
 			Self::PlanAllowance => RunEventKind::PlanAllowanceExhausted,
 			Self::Node => RunEventKind::NodeUnreachable,
 		}
@@ -171,6 +175,9 @@ pub enum ExecutionFailure {
 	/// The step is retried a bounded number of times, then waits out the
 	/// outage (ADR 0129).
 	ServiceOutage(String),
+	/// A refusal only a person can end, or one whose code is unknown. The step
+	/// is retried a bounded number of times, then the Run pauses (#2188).
+	OperatorNeeded(String),
 	DependencyWait(DependencyWait),
 	/// The ChatGPT plan's usage limit is reached. OpenAI gives no reset time, so
 	/// the Run waits and tries again every hour (ADR 0129, amending ADR 0007).
@@ -252,7 +259,9 @@ impl ExecutionFailure {
 			Self::ToolRetry { .. } => TransientError::ToolEndpoint,
 			Self::DeciderOutage => TransientError::Decider,
 			Self::NodeUnreachable { .. } => TransientError::Node,
-			Self::ServiceOutage(_) | Self::DependencyWait(_) => TransientError::Service,
+			Self::ServiceOutage(_) | Self::OperatorNeeded(_) | Self::DependencyWait(_) => {
+				TransientError::Service
+			}
 			Self::Semantic(_) => TransientError::Semantic,
 			_ => return None,
 		})
@@ -270,7 +279,9 @@ impl ExecutionFailure {
 			Self::ToolRetry { .. } => WaitKind::ToolEndpoint,
 			Self::DeciderOutage => WaitKind::Decider,
 			Self::NodeUnreachable { .. } => WaitKind::Node,
-			Self::ServiceOutage(_) | Self::DependencyWait(_) => WaitKind::Service,
+			Self::ServiceOutage(_) | Self::OperatorNeeded(_) | Self::DependencyWait(_) => {
+				WaitKind::Service
+			}
 			Self::Semantic(_) => WaitKind::Semantic,
 			Self::PlanAllowance(_) => WaitKind::PlanAllowance,
 			Self::Budget { .. } => WaitKind::Budget,
@@ -326,6 +337,7 @@ impl ExecutionFailure {
 			Self::DeciderOutage => "every Decider Route is unavailable".into(),
 			Self::DependencyWait(wait) => wait.to_string(),
 			Self::ServiceOutage(service) => format!("{service} is unavailable"),
+			Self::OperatorNeeded(refusal) => refusal.clone(),
 			Self::NodeUnreachable { node, .. } => {
 				format!("Node {node} could not be reached to confirm this. Try again.")
 			}

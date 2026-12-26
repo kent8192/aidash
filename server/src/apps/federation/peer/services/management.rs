@@ -29,7 +29,9 @@ impl PeerManagement {
 	) -> Result<Discovery> {
 		let f = self.runtime.clone();
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let node = node.as_deref().map(NodeName::parse).transpose()?;
 		execution::discover(outside, &f, &identity, node, &query).await

@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::capabilities::execution_pod::RunnerRefusal;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::settlement::RetryClass;
 use std::collections::BTreeSet;
 
@@ -131,6 +132,8 @@ fn all_authority_reasons_collapse_to_authority_denied_public_code() {
 		ForbiddenReason::DriveAccessDenied,
 		ForbiddenReason::AccountSuspended,
 		ForbiddenReason::HandoffProvenanceDenied,
+		ForbiddenReason::SubnodeThreadReadOnly,
+		ForbiddenReason::ThreadNotConducted,
 	];
 	for reason in reasons {
 		let failure = map_authority_reason(reason);
@@ -282,7 +285,7 @@ fn every_origin_keeps_its_own_code() {
 			RetryClass::SameGoalEligible,
 		),
 		(
-			Error::Forbidden,
+			Error::ForbiddenBecause(ForbiddenReason::PolicyDenied),
 			"authority.denied",
 			RetryClass::RequiresHuman,
 		),

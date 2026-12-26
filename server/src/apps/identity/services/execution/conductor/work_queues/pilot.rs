@@ -25,6 +25,8 @@ use crate::{
 	database::{native, provider_io},
 	store::Store,
 };
+use aidash_domain::agent_result::{NoticeText, PilotCause, QueueNotice, render_texts};
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::{
 	ForbiddenReason, Run,
 	settlement::{
@@ -216,7 +218,12 @@ fn mismatch_source_event_id(check: &PilotCheck, observed: &Sha256Digest) -> Uuid
 fn refused(refusal: GateRefusal) -> Error {
 	match refusal {
 		GateRefusal::Unauthorized => Error::ForbiddenBecause(ForbiddenReason::PolicyDenied),
-		GateRefusal::Invalid => Error::Invalid(refusal.to_string()),
+		GateRefusal::Invalid => Error::ToolRefused(
+			CallRefusal::PilotNotAccepted {
+				words: refusal.to_string(),
+			}
+			.refused(),
+		),
 		_ => Error::Conflict(refusal.to_string()),
 	}
 }
@@ -394,7 +401,7 @@ fn consumer_of(state: &Saved, check: &PilotCheck, result: Option<&ItemResult>) -
 			},
 			Some(_) => Consumer::NotYet {
 				reason: UnverifiableReason::PublicationPending,
-				detail: "The pilot item handed over no file, so nothing proves its result. Read its Item Output Folder. If the text alone is the result you want, waive the gate with pilot_decide once it asks you for a decision.",
+				detail: "The pilot item handed over no file, so nothing proves its result. Its Item Output Folder holds what it wrote. Where the text alone is the wanted result, pilot_decide waives the gate once the gate asks for a decision.",
 			},
 			None => Consumer::NotYet {
 				reason: UnverifiableReason::PublicationPending,
@@ -512,13 +519,19 @@ async fn notify_conductor(
 	let Some(conductor) = state.runtime.conductor else {
 		return Ok(());
 	};
-	let msg = format!("Work Queue {queue_name:?} pilot item {item_id:?} {status_label}: {detail}");
+	let notice: [NoticeText; 1] = [QueueNotice::PilotStatus {
+		queue: queue_name.to_owned(),
+		item: item_id.to_owned(),
+		status: status_label.to_owned(),
+		detail: detail.to_owned(),
+	}
+	.into()];
 	let key = format!(
 		"{}wq-pilot:{root_thread_id}:{queue_name}:{occasion}:{}",
 		aidash_domain::run_input::TEAM_NOTICE_PREFIX,
-		crate::registry::digest(&json!(msg)),
+		crate::registry::digest(&json!(render_texts(&notice))),
 	);
-	notify_run_caused(store, tx, conductor, &msg, key, state.cause()).await
+	notify_run_caused(store, tx, conductor, &notice, key, state.cause()).await
 }
 
 /// The gate's epoch when `item_id` is the current sample. Ask before the change
@@ -573,29 +586,26 @@ async fn notify_intervention(
 	let (Some(reason), Some(conductor)) = (view.intervention, state.runtime.conductor) else {
 		return Ok(());
 	};
-	let why = match reason {
-		PilotInterventionReason::RepairBudgetExhausted => format!(
-			"{} pilot samples ended without a verified result",
-			view.repair_attempts_used
-		),
-		PilotInterventionReason::UnverifiableDeadlineExceeded => {
-			"the pilot result could not be verified in time".into()
-		}
+	let cause = match reason {
+		PilotInterventionReason::RepairBudgetExhausted => PilotCause::RepairBudgetExhausted {
+			samples: view.repair_attempts_used,
+		},
+		PilotInterventionReason::UnverifiableDeadlineExceeded => PilotCause::Unverifiable,
 	};
-	let last = view
-		.reason
-		.map(|reason| format!("\nLast failure: {reason}"))
-		.unwrap_or_default();
-	let msg = format!(
-		"The Pilot Gate of Work Queue {queue_name:?} needs a decision: {why}. No further item starts.{last}\nCall pilot_decide with team {root_thread_id}, this queue and epoch {}: retry starts a new round, waive starts the waiting items without proof. Only a person can close the queue.",
-		view.epoch
-	);
+	let notice: [NoticeText; 1] = [QueueNotice::PilotIntervention {
+		queue: queue_name.to_owned(),
+		team: root_thread_id,
+		epoch: view.epoch,
+		cause,
+		last_failure: view.reason.map(|reason| reason.to_string()),
+	}
+	.into()];
 	let key = format!(
 		"{}wq-pilot-intervention:{root_thread_id}:{queue_name}:{}",
 		aidash_domain::run_input::TEAM_NOTICE_PREFIX,
 		view.epoch
 	);
-	notify_run_caused(store, tx, conductor, &msg, key, state.cause()).await
+	notify_run_caused(store, tx, conductor, &notice, key, state.cause()).await
 }
 
 /// Run `$work` on the Card's journaled state in one retried transaction of the
@@ -1335,14 +1345,18 @@ impl Decision {
 	/// The exits that do not end the queue. Closing it is the queue's own
 	/// operation, and only a person has it (ADR 0244).
 	pub(crate) fn parse(decision: &str, reason: &str) -> Result<Self> {
-		let reason =
-			NonEmptyReason::parse(reason).map_err(|_| Error::Invalid("Give a reason.".into()))?;
+		let reason = NonEmptyReason::parse(reason)
+			.map_err(|_| Error::ToolRefused(CallRefusal::ReasonMissing.refused()))?;
 		let exit = match decision {
 			"retry" => PilotExit::Retry,
 			"waive" => PilotExit::Waive {
 				reason: reason.clone(),
 			},
-			_ => return Err(Error::Invalid("Choose retry or waive.".into())),
+			_ => {
+				return Err(Error::ToolRefused(
+					CallRefusal::PilotChoiceMissing.refused(),
+				));
+			}
 		};
 		Ok(Self { exit, reason })
 	}
@@ -1412,14 +1426,14 @@ pub(crate) async fn decide_as_conductor(
 ) -> Result<serde_json::Value> {
 	let queue = input["queue"]
 		.as_str()
-		.ok_or_else(|| Error::Invalid("Name the Work Queue.".into()))?;
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::WorkQueueNameMissing.refused()))?;
 	let team = input["team"]
 		.as_str()
 		.and_then(|team| Uuid::parse_str(team).ok())
-		.ok_or_else(|| Error::Invalid("Name the team that the notice gives.".into()))?;
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::PilotTeamMissing.refused()))?;
 	let epoch = input["epoch"]
 		.as_u64()
-		.ok_or_else(|| Error::Invalid("Name the epoch of the gate you decide about.".into()))?;
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::PilotEpochMissing.refused()))?;
 	let decision = Decision::parse(
 		input["decision"].as_str().unwrap_or_default(),
 		input["reason"].as_str().unwrap_or_default(),
@@ -1438,7 +1452,14 @@ pub(crate) async fn decide_as_conductor(
 	{
 		Ok(summary) => Ok(json!({"status":"recorded","queue":summary})),
 		// The Conductor reads why, as for a Breaker Hold it may not resume.
-		Err(Error::Conflict(reason)) => Ok(json!({"status":"refused","reason":reason})),
+		Err(Error::Conflict(reason)) => {
+			let refusal = aidash_domain::coordination::Refusal::PilotDecisionRefused {
+				words: reason.clone(),
+			};
+			let mut output = refusal.receipt("refused");
+			output["reason"] = json!(reason);
+			Ok(output)
+		}
 		Err(error) => Err(error),
 	}
 }
@@ -1467,6 +1488,7 @@ pub(crate) async fn decide_as_person(
 		let result = native::borrowed(async {
 			let access = lease.access_mut();
 			crate::apps::identity::services::person::require_person(access).await?;
+			let own_words = crate::apps::identity::services::person::wrote_as_person(access).await?;
 			teams::require_open_root(access, root_thread_id).await?;
 			let mut state = super::super::saved(access, root_thread_id)
 				.await?
@@ -1498,10 +1520,19 @@ pub(crate) async fn decide_as_person(
 					&f.store,
 					access.tx.native_mut(),
 					conductor,
-					&format!(
-						"{subject} {taken} the Pilot Gate of Work Queue {queue_name:?}: {}",
-						decision.reason.as_str()
-					),
+					&[
+						QueueNotice::PilotDecided {
+							queue: queue_name.to_string(),
+							by: subject.to_string(),
+							exit: taken.to_owned(),
+						}
+						.into(),
+						if own_words {
+							NoticeText::person(decision.reason.as_str().to_owned())
+						} else {
+							NoticeText::unrecorded(decision.reason.as_str().to_owned())
+						},
+					],
 					format!(
 						"{}wq-pilot-exit:{root_thread_id}:{queue_name}:e{expected_epoch}",
 						aidash_domain::run_input::TEAM_NOTICE_PREFIX

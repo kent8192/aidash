@@ -164,6 +164,7 @@ pub fn selected_attachment(
 		let crate::context::ContextEvent::Tool { call, result, .. } = &entry.event else {
 			return None;
 		};
+		let result = crate::agent_result::payload(result);
 		if !crate::tool::thread_tools::is(&call.name, "thread_read")
 			|| call.arguments["kind"] != "attachment"
 			|| call.arguments["representation"] != "model_input"

@@ -855,9 +855,11 @@ async fn a_refused_invocation_is_accepted_and_resume_starts_it_again(
 		let (status, result) = invocation_status(&store, key).await;
 		// Assert
 		assert_eq!(status, "REFUSED");
+		let error = result.unwrap()["error"].take();
+		assert_eq!(error["code"], "authority_refused", "{error}");
 		assert_eq!(
-			result.unwrap()["error"]["message"],
-			"task_delegate: task.delegate was denied"
+			error["quotes"][0]["text"], "task_delegate: task.delegate was denied",
+			"{error}"
 		);
 		// Act: resuming starts the same key again.
 		let resumed = store
@@ -1930,6 +1932,8 @@ async fn skill_reads_fit_the_pending_request_budget_before_recording(
 			_ => None,
 		})
 		.expect("skill_read records its Tool result");
+	assert_eq!(result["status"], "done", "{result}");
+	let result = &result["data"];
 	let text = result["text"].as_str().unwrap();
 	assert!(!text.is_empty() && text.len() < 8000);
 	assert_eq!(result["budget_limited"], true);
@@ -2026,7 +2030,11 @@ async fn unavailable_tools_are_results_and_child_gating_advances_step(
 			_ => None,
 		})
 		.expect("the unavailable Tool still records a result");
-	assert!(result["error"].as_str().unwrap().contains("missing_tool"));
+	assert_eq!(result["status"], "rejected", "{result}");
+	assert!(
+		result["error"].to_string().contains("missing_tool"),
+		"{result}"
+	);
 	let mut input = new_task();
 	input.parent_id = Some(parent.id);
 	let child = store
@@ -2698,21 +2706,21 @@ let forbidden_host = format!("http://localhost:{}/blocked", reqwest::Url::parse(
 				let next = match history.len() {
 					0 => Some(format!("{endpoint}/blocked")),
 					1 => {
-						assert_eq!(history[0]["result"]["ok"], false);
-						assert_eq!(history[0]["result"]["error"]["kind"], "source_status");
-						assert_eq!(history[0]["result"]["error"]["status"], 403);
+						assert_eq!(history[0]["result"]["data"]["ok"], false);
+						assert_eq!(history[0]["result"]["data"]["error"]["kind"], "source_status");
+						assert_eq!(history[0]["result"]["data"]["error"]["status"], 403);
 						Some(format!("{endpoint}/missing"))
 					}
 					2 => {
-						assert_eq!(history[1]["result"], json!({"ok":false,"error":{"kind":"source_status","status":404}}));
+						assert_eq!(history[1]["result"], json!({"status":"done","data":{"ok":false,"error":{"kind":"source_status","status":404}}}));
 						Some(format!("{endpoint}/alternate"))
 					}
 					3 => {
-						assert_eq!(history[2]["result"]["text"], "Alternate evidence");
+						assert_eq!(history[2]["result"]["data"]["text"], "Alternate evidence");
 						Some(forbidden_host)
 					}
 					4 => {
-						assert!(history[3]["result"]["error"].as_str().unwrap().contains("expected a string matching"));
+						assert!(history[3]["result"]["error"]["quotes"][0]["text"].as_str().unwrap().contains("expected a string matching"));
 						None
 					}
 					_ => panic!("unexpected inference after final response"),
@@ -2793,7 +2801,7 @@ async fn local_run_admission_yields_to_an_uncommitted_terminal_transition(
 	#[from(store)]
 	_store_fixture: StoreFixture,
 ) {
-	use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
+	use reinhardt::query::ExprTrait as _;
 	use tokio::time::{Duration, timeout};
 
 	let (store, url, schema) = _store_fixture.parts();

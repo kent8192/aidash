@@ -4,6 +4,11 @@
 
 //! The Enterprise build's server. It composes the Community server library
 //! and runs only the Cloud and Dedicated Offerings.
+
+// The views that hold a database owner across an await nest futures deeply.
+// The Community server library raises the limit for the same reason.
+#![recursion_limit = "256"]
+
 use aidash_application::federation::key::DeploymentKey;
 use aidash_domain::offering::Offering;
 use aidash_gcp::capability::{MetadataTokenSource, deployment_key::KmsDeploymentKey};

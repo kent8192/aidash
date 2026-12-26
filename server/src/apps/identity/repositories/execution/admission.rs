@@ -34,7 +34,9 @@ impl InferenceAdmissionRepository<InferenceReservation> for Admissions<'_> {
 		digest: String,
 		summary: bool,
 	) -> Result<InferenceReservation> {
-		let federation = self.remote.ok_or(Error::Forbidden)?;
+		let federation = self.remote.ok_or_else(|| {
+			Error::Internal("a remote reservation was asked for a Run that is not remote".into())
+		})?;
 		self.access.write().await.release().await?;
 		protocol::admit(
 			federation,

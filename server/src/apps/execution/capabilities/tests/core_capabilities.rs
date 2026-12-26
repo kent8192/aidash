@@ -242,6 +242,7 @@ enum FixtureRunner {
 	#[cfg(feature = "capability-runtime-tests")]
 	Profile,
 	Stub(EndpointFuture),
+	Preview,
 }
 
 struct WorkerControl {
@@ -318,6 +319,15 @@ fn core_runtime(
 		f.registry = aidash_server::registry::Registry::new(f.store.pool.clone(), &node)
 			.unwrap()
 			.with_keyless_origins(f.store.keyless.clone());
+		// Register the Agent with preview support before admission. Each
+		// preview scenario supplies its own Runner for the actual start.
+		let runner = match runner {
+			FixtureRunner::Preview => {
+				f.store.preview_domain = Some("localhost".into());
+				FixtureRunner::Stub(async { "http://127.0.0.1:19999".into() }.boxed().shared())
+			}
+			other => other,
+		};
 		let mut profile = match runner {
 			#[cfg(feature = "capability-runtime-tests")]
 			FixtureRunner::Profile => {
@@ -326,7 +336,7 @@ fn core_runtime(
 				f.config.scratch_policy.task_pods.capacity_wait_minutes = Some(1);
 				(*Runtime::from_env().unwrap().0).clone()
 			}
-			FixtureRunner::Disabled | FixtureRunner::Stub(_) => Profile {
+			FixtureRunner::Disabled | FixtureRunner::Stub(_) | FixtureRunner::Preview => Profile {
 				admission: true,
 				outbound_origins: vec!["https://example.com".into()],
 				storage: core_storage.path().to_owned(),

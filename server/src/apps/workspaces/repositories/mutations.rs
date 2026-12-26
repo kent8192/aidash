@@ -115,7 +115,9 @@ impl ThreadMutations for NativeMutations<'_> {
 					&self.access.snapshot.bundle,
 					&self.access.identity.subject,
 				)) {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		if let Some(correction) = correction {
 			super::corrections::admit(self.access, thread, input, &correction).await?;

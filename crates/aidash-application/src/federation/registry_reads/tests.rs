@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::federation::registry_reads::RegistryJournalRow;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{federation::route::Route, policy::Resource};
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
@@ -182,7 +183,7 @@ impl RegistryVerificationScope for Scope {
 		self.touch("require")?;
 		self.decisions.push((resource.clone(), action.into()));
 		if self.denied == Some(action) {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}
@@ -193,7 +194,7 @@ impl RegistryVerificationScope for Scope {
 	async fn entry(&mut self, reference: &EntityRef) -> Result<Entry> {
 		self.touch("entry")?;
 		match self.entry_error {
-			Some("forbidden") => Err(Error::Forbidden),
+			Some("forbidden") => Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)),
 			Some("missing") => Err(Error::NotFound("definition".into())),
 			Some("opaque") => Err(Error::Port(Box::new(std::io::Error::other(
 				"catalog fault",
@@ -626,7 +627,7 @@ async fn inbound_discovery_denial_is_an_outer_error_and_execution_is_not_asked(m
 	let references = references(&scope);
 	assert!(matches!(
 		verify(&mut scope, &references).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(scope.calls, vec!["require"]);
 }

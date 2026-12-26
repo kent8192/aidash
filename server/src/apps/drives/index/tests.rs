@@ -576,10 +576,14 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 		TENANT,
 		build,
 		part(&entry, &owner, 0),
-		|_| async { Err(aidash_application::Error::Forbidden) },
+		|_| async {
+			Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			))
+		},
 	)
 	.await;
-	assert!(matches!(refused, Err(aidash_application::Error::Forbidden)));
+	assert!(matches!(&refused, Err(error) if error.is_forbidden()));
 	assert!(f.records("embedding_attempts").await.is_empty());
 
 	// Drop the sender just beyond the durable dispatch boundary, without
@@ -670,12 +674,13 @@ async fn a_receipt_that_ended_without_confirmation_is_not_followed_by_a_write(
 	#[from(test_database::database)] database: test_database::DatabaseFuture,
 ) {
 	let database = database.await;
-	let owner_pool = database.owner_connection.clone().into_postgres().unwrap();
 	let f = Fixture::new(database, "http://127.0.0.1:9").await;
+	// Only the superuser may end the server role's connection.
+	let admin = test_database::admin_pool(f.store.pool.fixture_driver()).await;
 	let request = f.publish("severed", 1).await;
 	let entry = f.entry(&request).await;
 	let owner = f.claim(&request).await.claim.owner;
-	let pool = &owner_pool;
+	let pool = &admin;
 	let result = paid::run(
 		&f.store,
 		TENANT,
@@ -781,11 +786,13 @@ async fn competing_senders_cannot_spend_the_same_approval_twice(
 		|dispatch| async move {
 			dispatch.begin(None).await?;
 			dispatch.withdraw(None).await?;
-			Err(aidash_application::Error::Forbidden)
+			Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			))
 		},
 	)
 	.await;
-	assert!(matches!(refused, Err(aidash_application::Error::Forbidden)));
+	assert!(matches!(&refused, Err(error) if error.is_forbidden()));
 	let after = f.records("embedding_attempts").await;
 	assert_eq!(after.len(), before.len());
 	assert!(before.iter().all(|row| after.contains(row)), "{after:?}");
