@@ -1226,7 +1226,7 @@ mod tests {
 		);
 
 		let builtins = aidash_application::tools::builtins();
-		let narrowed = aidash_application::tools::conductor::narrow_team_specification(
+		let narrowed = aidash_application::tools::narrow_team_specification(
 			builtins["work_return"].specification(),
 			Some(shape),
 		);
@@ -1584,7 +1584,7 @@ mod tests {
 		let item1_shape = item1_shape.unwrap();
 		assert!(item1_shape.can_be_asked);
 		let builtins = aidash_application::tools::builtins();
-		let item1_spec = aidash_application::tools::conductor::narrow_team_specification(
+		let item1_spec = aidash_application::tools::narrow_team_specification(
 			builtins["work_return"].specification(),
 			Some(item1_shape),
 		);
