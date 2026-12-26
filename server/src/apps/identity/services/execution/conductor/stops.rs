@@ -3,6 +3,7 @@
 //! a cancelled Conductor Run closes the queues of every team it conducts
 //! (#1396).
 use super::*;
+use crate::apps::workspaces::repositories::duty_seats;
 use reinhardt::db::backends::TransactionExecutor;
 
 /// Stop the team on `thread`. Returns the Runs that have not ended yet.
@@ -14,6 +15,7 @@ pub(crate) async fn stop_team(
 	reason: &str,
 ) -> Result<Vec<Uuid>> {
 	teams::require_open_root(access, thread).await?;
+	duty_seats::stop(&mut **access.tx, &access.identity.tenant, thread).await?;
 	let Some(mut team) = saved(access, thread).await? else {
 		return Ok(Vec::new());
 	};
@@ -41,13 +43,14 @@ pub(crate) async fn stop_team(
 pub(super) async fn stop_locked(
 	tx: &mut crate::database::native::Transaction,
 	store: &crate::store::Store,
-	_tenant: &str,
+	tenant: &str,
 	thread: Uuid,
 	_conductor: Uuid,
 	team: &mut Saved,
 	reason: &str,
 	orphan: Option<Uuid>,
 ) -> Result<()> {
+	duty_seats::stop(&mut **tx, tenant, thread).await?;
 	if team.state.stopped.is_none() {
 		team.change_in(
 			store,
@@ -296,7 +299,8 @@ pub(crate) async fn stop_thread_and_planned_subnodes(
 			)
 			.scalar_optional(&mut *tx)
 			.await?;
-			live.ok_or_else(|| Error::NotFound("Card".into()))?;
+			let tenant = live.ok_or_else(|| Error::NotFound("Card".into()))?;
+			duty_seats::stop(&mut *tx, &tenant, thread).await?;
 			subnode
 				.change_in(
 					store,

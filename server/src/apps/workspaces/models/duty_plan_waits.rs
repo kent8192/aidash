@@ -33,4 +33,12 @@ pub(crate) struct DutyPlanWait {
 	pub released_at: Option<DateTime<Utc>>,
 	#[field]
 	pub observation_only: bool,
+	/// The last event of the Duty when a document wrote this wait; only a later one
+	/// answers it. None when any event does (`task_plan_observe`).
+	#[field(null = true)]
+	pub after_seq: Option<i64>,
+	/// When Aidash looked for events that were delivered while the document that wrote
+	/// this wait was being applied. Only a wait with `after_seq` needs it.
+	#[field(null = true)]
+	pub caught_up_at: Option<DateTime<Utc>>,
 }

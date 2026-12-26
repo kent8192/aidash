@@ -549,6 +549,7 @@ fn halts_and_tick_statuses_round_trip() {
 		Halt::RequesterLeft,
 		Halt::AgentVersionUnusable,
 		Halt::ThreadDeleted,
+		Halt::ThreadEnded,
 		Halt::ScratchSpaceUnusable,
 		Halt::TenantDeleted,
 	] {
@@ -565,7 +566,49 @@ fn halts_and_tick_statuses_round_trip() {
 		assert_eq!(TickStatus::parse(status.as_str()).unwrap(), status);
 	}
 	assert!(!Halt::Paused.notifies());
+	assert!(!Halt::ThreadEnded.notifies());
 	assert!(Halt::RequesterLeft.notifies());
+}
+
+#[rstest]
+fn an_ended_duty_seat_only_gets_deleted() {
+	let ended = standing(Some(Halt::ThreadEnded), Some("alice"));
+	for change in [
+		Change::Edit,
+		Change::Resume,
+		Change::TakeOver,
+		Change::NameSuccessor,
+	] {
+		assert!(
+			matches!(
+				permit(person("alice", true), ended, change),
+				Err(Error::Conflict(_))
+			),
+			"{change:?}"
+		);
+	}
+	assert!(permit(person("alice", false), ended, Change::Delete).is_ok());
+}
+
+#[rstest]
+#[case(Halt::ThreadEnded, None, true)]
+#[case(Halt::ThreadEnded, Some(Halt::Paused), true)]
+#[case(Halt::ThreadEnded, Some(Halt::RequesterLeft), true)]
+#[case(Halt::ThreadEnded, Some(Halt::ThreadEnded), false)]
+#[case(Halt::RequesterLeft, Some(Halt::ThreadEnded), false)]
+#[case(Halt::RequesterLeft, Some(Halt::Paused), true)]
+#[case(Halt::RequesterLeft, Some(Halt::TenantDeleted), false)]
+#[case(Halt::ThreadDeleted, None, true)]
+#[case(Halt::ThreadDeleted, Some(Halt::Paused), false)]
+#[case(Halt::ScratchSpaceUnusable, Some(Halt::Paused), false)]
+#[case(Halt::TenantDeleted, Some(Halt::RequesterLeft), false)]
+#[case(Halt::Paused, Some(Halt::Failures), false)]
+fn only_the_end_of_its_thread_replaces_another_stop(
+	#[case] next: Halt,
+	#[case] current: Option<Halt>,
+	#[case] replaces: bool,
+) {
+	assert_eq!(next.replaces(current), replaces);
 }
 
 #[rstest]

@@ -10,7 +10,8 @@
 use super::access::Lease;
 use super::duties::{Work, requester_refused, start_with};
 use crate::apps::workspaces::repositories::{
-	duties as duty_repository, duty_events as event_repository, duty_scripts as repository, goals,
+	duties as duty_repository, duty_events as event_repository, duty_scripts as repository,
+	duty_seats, goals,
 };
 use crate::{
 	Error, Result,
@@ -709,6 +710,9 @@ async fn decide(
 				}
 			} else if duty.halt.is_some() {
 				let reason = format!("the Duty is {}", duty.status());
+				(EventOutcome::Skipped, Some(reason), None, None)
+			} else if duty_seats::is_over(lease.tx(), &tenant, duty.id).await? {
+				let reason = aidash_domain::duties::skip::THREAD_ENDED.to_owned();
 				(EventOutcome::Skipped, Some(reason), None, None)
 			} else if let Some(reason) =
 				super::duties::budget_skip(lease, &tenant, duty, now).await?

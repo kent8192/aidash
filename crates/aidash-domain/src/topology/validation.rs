@@ -10,6 +10,8 @@ pub struct Support<'a> {
 	pub participants: &'a [ParticipantKind],
 	/// The Tenant ceiling for bounded and unbounded Back Passes.
 	pub max_rounds: u64,
+	/// Whether a standing Duty may be left for the user of a Playbook to choose.
+	pub open_duties: bool,
 }
 
 /// The rounds ceiling a Tenant uses until a person sets another one.
@@ -19,6 +21,7 @@ pub const MAX_ROUNDS_LIMIT: u64 = 1000;
 
 pub const ALL_PARTICIPANTS: Support<'static> = Support {
 	max_rounds: DEFAULT_MAX_ROUNDS,
+	open_duties: false,
 	participants: &[
 		ParticipantKind::Agent,
 		ParticipantKind::ExternalAgent,
@@ -167,7 +170,7 @@ impl<'a> Check<'a> {
 			format!("{name} is not supported yet. This host supports [{supported}]."),
 		);
 	}
-	fn why(&mut self, why: &str, path: String) {
+	pub fn why(&mut self, why: &str, path: String) {
 		if why.trim().is_empty() || why.chars().count() > 500 {
 			self.error(
 				Rule::Form,
@@ -532,6 +535,7 @@ fn form<'a>(doc: &'a Topology, host: &Support<'_>, mode: ValidationMode) -> Chec
 			c.wake(wake, &format!("{path}/wake"));
 		}
 	}
+	super::duties::form(doc, host.open_duties, &mut ids, &mut c);
 	c
 }
 fn structure(doc: &Topology, c: &mut Check<'_>) {

@@ -716,6 +716,14 @@ pub(crate) async fn count(tx: &mut dyn TransactionExecutor, tenant: &str) -> Res
 			.expr(reinhardt::query::Func::count(Expr::col("id").into()))
 			.from(Alias::new("duties"))
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			// A Duty Seat that ended never runs again; it is only history. One the
+			// same document lets go makes room before the scheduler ends it.
+			.and_where(super::duty_seats::over().not())
+			.and_where(
+				Expr::col("halt")
+					.is_null()
+					.or(Expr::col("halt").ne(Halt::ThreadEnded.as_str())),
+			)
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_one(&mut *tx)
@@ -1088,6 +1096,7 @@ fn due_query(now: DateTime<Utc>, after: Option<(DateTime<Utc>, Uuid)>, limit: u6
 		.from(Alias::new("duties"))
 		.and_where(Expr::col("halt").is_null())
 		.and_where(Expr::col("next_fire_at").lte(Expr::value(now)))
+		.and_where(super::duty_seats::over().not())
 		// A deleted Tenant's Duties are stopped with it; never start one
 		// in the moment between the deletion and that stop.
 		.and_where(
@@ -1136,6 +1145,7 @@ pub(crate) async fn claim(
 		vec![crate::database::lock_order::LockKey::Uuid(id)],
 		crate::database::lock_order::LockMode::Update,
 		Some(crate::database::lock_order::NonBlocking::SkipLocked),
+		// orm-query-exception: takes a row lock and filters by a correlated subquery
 		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("duties"))
@@ -1143,6 +1153,7 @@ pub(crate) async fn claim(
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.and_where(Expr::col("halt").is_null())
 			.and_where(Expr::col("next_fire_at").lte(Expr::value(now)))
+			.and_where(super::duty_seats::over().not())
 			.to_owned(),
 		"id",
 	)
@@ -1168,18 +1179,6 @@ pub(crate) enum Stop<'a> {
 	ScratchSpace(Uuid, &'a str),
 	/// The Tenant was deleted.
 	Tenant,
-}
-
-fn keeps_existing_halt(target: Halt, current: Option<Halt>) -> bool {
-	match target {
-		// A paused Duty stays paused when its Thread or space goes;
-		// resuming it then refuses until that is changed.
-		Halt::ThreadDeleted | Halt::ScratchSpaceUnusable => current.is_some(),
-		Halt::RequesterLeft => matches!(current, Some(Halt::RequesterLeft | Halt::TenantDeleted)),
-		// A Duty already stopped keeps its reason through a Tenant
-		// Deletion and its restore, such as one waiting for a successor.
-		_ => current.is_some(),
-	}
 }
 
 /// Limits `query` to the Duties `stop` reaches. Discovery and the lock both use
@@ -1262,7 +1261,7 @@ pub(crate) async fn stop(
 	let mut pending = Vec::new();
 	for (id, raw_halt) in discovered {
 		let current = raw_halt.as_deref().map(Halt::parse).transpose()?;
-		if !keeps_existing_halt(halt, current) {
+		if halt.replaces(current) {
 			pending.push(id);
 		}
 	}
@@ -1293,7 +1292,7 @@ pub(crate) async fn stop(
 			continue;
 		};
 		let current = row.halt.as_deref().map(Halt::parse).transpose()?;
-		if keeps_existing_halt(halt, current) {
+		if !halt.replaces(current) {
 			continue;
 		}
 		row.halt = Some(halt.as_str().to_owned());

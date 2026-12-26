@@ -9,7 +9,6 @@ fn task(id: &str) -> PlannedTask {
 		completion_criteria: "The report includes references.".into(),
 		required_byproducts: vec![],
 		approvals: vec![],
-		duty_observation: None,
 		topology: None,
 		dependencies: vec![],
 	}
@@ -242,27 +241,6 @@ fn running_work_can_change_its_team_without_changing_its_input_contract() {
 	assert_eq!(
 		base.transition(decision(revised)).err().unwrap()[0].code,
 		"task_already_started"
-	);
-}
-
-#[test]
-fn duty_setup_states_a_condition_and_exact_payload_matches() {
-	assert!(serde_json::from_value::<DutyObservation>(json!({"condition":"Published."})).is_err());
-	let mut setup = task("availability");
-	setup.duty_observation = Some(DutyObservation {
-		condition: "Wait for the release API to report a published archive.".into(),
-		matches: json!({ "state": "published" }),
-	});
-	assert!(
-		validate(&TaskPlan {
-			tasks: vec![setup.clone()]
-		})
-		.is_empty()
-	);
-	setup.duty_observation.as_mut().unwrap().matches = json!(["published"]);
-	assert_eq!(
-		validate(&TaskPlan { tasks: vec![setup] })[0].code,
-		"invalid_duty_observation"
 	);
 }
 

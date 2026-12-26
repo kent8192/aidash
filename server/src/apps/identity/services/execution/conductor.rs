@@ -1,5 +1,7 @@
 //! Conductor tools execute under the requester's live lease. The Root Task row
 //! serializes Goal edits, team revisions and the creation of Entry Point work.
+#[path = "conductor/duties.rs"]
+mod duties;
 #[path = "conductor/entry_inputs.rs"]
 mod entry_inputs;
 #[path = "conductor/journal.rs"]
@@ -185,9 +187,13 @@ pub(crate) async fn choose_playbooks(
 ) -> Result<ThreadPlaybooks> {
 	let mut pinned = record.clone();
 	for reference in &mut pinned.items {
-		let (entry, _) = approved_playbook(access, reference).await?;
+		let (entry, mut playbook) = approved_playbook(access, reference).await?;
+		record
+			.fill(reference, &mut playbook)
+			.map_err(Error::InvalidDocument)?;
 		*reference = EntityRef::from(&entry);
 	}
+	duties::check_choices(access, &pinned).await?;
 	write_playbooks(access, thread, &pinned).await?;
 	Ok(pinned)
 }
@@ -725,6 +731,7 @@ async fn check(
 			_ => {}
 		}
 	}
+	duties::check(access, store, doc, &mut violations).await?;
 	Ok((violations, team))
 }
 
@@ -865,16 +872,27 @@ pub(crate) async fn validated_playbook(
 	store: &crate::store::Store,
 	reference: &EntityRef,
 ) -> Result<Playbook> {
-	let (_, playbook) = checked_playbook(access, store, reference).await?;
+	let (_, playbook) = checked_playbook(
+		access,
+		store,
+		&ThreadPlaybooks::as_written(reference.clone()),
+	)
+	.await?;
 	Ok(playbook)
 }
 
 async fn checked_playbook(
 	access: &mut Access,
 	store: &crate::store::Store,
-	reference: &EntityRef,
+	record: &ThreadPlaybooks,
 ) -> Result<(EntityRef, Playbook)> {
-	let (entry, playbook) = approved_playbook(access, reference).await?;
+	let reference = record
+		.as_written_item()
+		.ok_or_else(|| Error::Internal("a checked Playbook is used as written".into()))?;
+	let (entry, mut playbook) = approved_playbook(access, reference).await?;
+	record
+		.fill(reference, &mut playbook)
+		.map_err(Error::InvalidDocument)?;
 	let pinned = EntityRef::from(&entry);
 	if let Some(mut document) = playbook.single_topology() {
 		let (errors, _) = check(access, store, &mut document, None).await?;
@@ -902,20 +920,17 @@ async fn checked_playbook(
 	}
 }
 
-/// Pin `reference` as the Thread's Playbook, used as written, and return it.
+/// Pin the one Playbook of `record`, used as written, as the Thread's, and
+/// return it with the standing Duties the person chose.
 pub(crate) async fn pin(
 	access: &mut Access,
 	f: &Federation,
 	thread: Uuid,
-	reference: &EntityRef,
+	mut record: ThreadPlaybooks,
 ) -> Result<(Playbook, EntityRef)> {
-	let (reference, playbook) = checked_playbook(access, &f.store, reference).await?;
-	write_playbooks(
-		access,
-		thread,
-		&ThreadPlaybooks::as_written(reference.clone()),
-	)
-	.await?;
+	let (reference, playbook) = checked_playbook(access, &f.store, &record).await?;
+	record.items = vec![reference.clone()];
+	write_playbooks(access, thread, &record).await?;
 	Ok((playbook, reference))
 }
 
@@ -1569,6 +1584,7 @@ pub(super) async fn invoke(
 						"deliverable": task.deliverable
 					})).collect::<Vec<_>>(),
 					"open_seats": playbook.open_seats().len(),
+					"open_duties": playbook.open_duties().len(),
 				}));
 			}
 			if results.len() == 5 {
@@ -1634,7 +1650,9 @@ pub(super) async fn invoke(
 							TeamToolRefusal::PlaybooksChosen.refused(),
 						));
 					}
-					let (reference, book) = checked_playbook(access, &f.store, &requested).await?;
+					let (reference, book) =
+						checked_playbook(access, &f.store, &ThreadPlaybooks::as_written(requested))
+							.await?;
 					if book.single_topology().is_none() {
 						return Err(Error::ToolRefused(
 							TeamToolRefusal::SavedTeamNotSingle.refused(),
@@ -1710,7 +1728,12 @@ pub(super) async fn invoke(
 			return Ok(output);
 		}
 		if let Some(reference) = selected {
-			let (_, playbook) = playbook_document(access, &reference).await?;
+			let (_, mut playbook) = playbook_document(access, &reference).await?;
+			if let PlaybookChoice::Chosen(record) = &picked {
+				record
+					.fill(&reference, &mut playbook)
+					.map_err(Error::InvalidDocument)?;
+			}
 			let mut output = if let Some(document) = playbook.single_topology() {
 				let task = goals::task(&mut **access.tx, task.id, false).await?;
 				handoff_document(

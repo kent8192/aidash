@@ -2,8 +2,14 @@
 // in the Registry. A Playbook holds several Tasks in Task Plan form, each with
 // its own team written as seats. This module is pure: it parses, checks, and
 // turns seats into placeholders so the existing Topology checks can run.
-import { checkDocument } from "./edit-model.ts";
-import type { LoadBalancing, Link, Topology, Member } from "./document.ts";
+import { checkDocument, validDuty } from "./edit-model.ts";
+import type {
+  DocumentDuty,
+  LoadBalancing,
+  Link,
+  Topology,
+  Member,
+} from "./document.ts";
 
 export const MAX_DOCUMENT_BYTES = 1024 * 1024;
 export const DESCRIPTION_MAX = 4000;
@@ -45,6 +51,7 @@ export type PlaybookTopology = {
   exit_points: string[];
   why_entry_exit: string;
   load_balancing?: LoadBalancing[];
+  duties?: DocumentDuty[];
 };
 export type Confirmation = "conductor" | { exit_point: string };
 export type TaskDependency = {
@@ -149,6 +156,9 @@ function editableTopology(value: unknown): PlaybookTopology | null {
     why_entry_exit: text(value.why_entry_exit),
     ...(Array.isArray(value.load_balancing)
       ? { load_balancing: value.load_balancing as LoadBalancing[] }
+      : {}),
+    ...(Array.isArray(value.duties)
+      ? { duties: value.duties.filter(validDuty) }
       : {}),
   };
 }
@@ -320,6 +330,7 @@ export function playbookTopology(task: PlaybookTask): Topology {
     exit_points: team.exit_points,
     why_entry_exit: team.why_entry_exit,
     ...(team.load_balancing ? { load_balancing: team.load_balancing } : {}),
+    ...(team.duties ? { duties: team.duties } : {}),
   };
 }
 
@@ -512,6 +523,26 @@ export function openSeats(playbook: Playbook): [string, string][] {
   );
 }
 
+/** The `task/duty` key the server reads (#1659), each id written as a JSON
+ *  Pointer token so that no two pairs share a key. */
+function dutyKey(task: string, duty: string): string {
+  const token = (id: string) => id.replaceAll("~", "~0").replaceAll("/", "~1");
+  return token(task) + "/" + token(duty);
+}
+
+/** The standing Duties a Playbook leaves for whoever uses it to choose. */
+export function openDuties(
+  playbook: Playbook,
+): { key: string; duty: DocumentDuty & { kind: "standing" } }[] {
+  return playbook.tasks.flatMap((task) =>
+    (task.topology?.duties ?? []).flatMap((duty) =>
+      duty.kind === "standing" && !duty.duty
+        ? [{ key: dutyKey(task.id, duty.id), duty }]
+        : [],
+    ),
+  );
+}
+
 /** Each seat's instruction for a Task, by seat id. */
 export function seatInstructions(
   playbook: Playbook,
@@ -656,7 +687,10 @@ function invalidUploadPath(
             team.load_balancing,
             path + "/topology/load_balancing",
             record,
-          ));
+          )) ??
+      (team.duties === undefined
+        ? undefined
+        : invalidList(team.duties, path + "/topology/duties", validDuty));
     if (invalid) return invalid;
     if (!Array.isArray(team.participants))
       return path + "/topology/participants";

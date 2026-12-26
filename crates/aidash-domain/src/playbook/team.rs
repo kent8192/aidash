@@ -7,7 +7,8 @@
 //! a caller builds; a placeholder never leaves [`crate::playbook`].
 use super::Seat;
 use crate::topology::{
-	ALL_PARTICIPANTS, MAX_ROUNDS_LIMIT, Participant, Rule, Support, Topology, Violation,
+	ALL_PARTICIPANTS, DocumentDuty, MAX_ROUNDS_LIMIT, Participant, Rule, Support, Topology,
+	Violation,
 };
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -21,6 +22,7 @@ use std::borrow::Cow;
 const SUPPORT: Support<'static> = Support {
 	participants: ALL_PARTICIPANTS.participants,
 	max_rounds: MAX_ROUNDS_LIMIT,
+	open_duties: true,
 };
 
 /// A declaration a Playbook refuses while it decodes, remembered so that
@@ -49,6 +51,15 @@ impl Team {
 	/// The seats as written, in document order.
 	pub fn seats(&self) -> &[Seat] {
 		&self.seats
+	}
+
+	/// The Duties the team works with, as written.
+	pub fn duties(&self) -> &[DocumentDuty] {
+		&self.placeholders.duties
+	}
+
+	pub(super) fn duties_mut(&mut self) -> &mut [DocumentDuty] {
+		&mut self.placeholders.duties
 	}
 
 	/// The rest of the document with a placeholder Participant for each seat.
@@ -108,6 +119,20 @@ impl Team {
 		for queue in &mut clean.load_balancing {
 			queue.why = "Process the supplied work items.".into();
 			queue.completion_criteria = "Each item meets the Task's completion criteria.".into();
+		}
+		// A standing Duty belongs to the person whose work this was; whoever uses
+		// the Playbook chooses their own.
+		for written in &mut clean.duties {
+			if let DocumentDuty::Standing {
+				why,
+				duty,
+				description,
+				..
+			} = written
+			{
+				*duty = None;
+				description.get_or_insert_with(|| why.clone());
+			}
 		}
 		team.refresh_draft_participants();
 		team

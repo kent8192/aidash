@@ -1333,6 +1333,10 @@ _Avoid_: Run (its former name), session, shift, activation
 A standing responsibility in a Node that one Agent, one Playbook or the Conductor carries out for the person who set it up, with its mission, procedure, triggers, routing, budget, memory and its own Thread. It never completes and has no authority of its own: every Task it starts acts for its requester, and it stops when that person leaves until its named successor takes it over, becoming its requester while it stays stopped. Deleting its Thread stops it too; its requester's next edit or resume opens a new Thread for it, without the old Thread's memory. Its Tasks work in the Node's Scratch Space unless it names one of the Node's named spaces its requester may use (#1274). Deleting that named space stops it, as does its requester no longer being allowed to use it; it resumes only once it names a space its requester may use. A Node may hold any number of Duties.
 _Avoid_: post, role, standing task, routine, watcher (one of its parts)
 
+**Duty Seat** (#1659; ADR 0266):
+A Duty a Topology holds as part of a team. Aidash creates it when the team starts, for the person the Thread works for, and ends it for good with the Thread. A Topology may also name a standing Duty, one that person already has, which outlives the Thread.
+_Avoid_: temporary Duty, setup Task, Duty observation, Participant (a Duty Seat has no place in the team's Threads)
+
 **Root Task**:
 The topmost Task of one request, which a person's request in a Thread or a Duty's trigger creates; the Tasks an Agent splits it into hang below it and use the Scratch Space it chose.
 _Avoid_: Workspace, goal, project
@@ -1486,7 +1490,7 @@ The ordered history of one Subnode. It records who joined or left, how work move
 A pause on a Participant's subsequent sends in one Subnode after repeated identical sends or spending far more than the rest of the team. It does not retroactively cancel the triggering send that already succeeded. The Conductor can replace the Participant or stop the Task; a person can lift the hold to restore send rights without recreating prior requests.
 
 **Topology** (from stage 1 for one Agent; any structure from #1513, ADR 0207):
-The structure of one Subnode: its Participants, the Threads that link them, who may ask or pass work to whom, the Back Passes that close its intended cycles, its Entry Points and Exit Points, and any Work Queues bound to their members by `load_balancing` declarations. The Conductor writes it as one document, and the written Threads are the whole structure: it names no shape, and the host validates the whole document without checking it against any shape.
+The structure of one Subnode: its Participants, the Threads that link them, who may ask or pass work to whom, the Back Passes that close its intended cycles, its Entry Points and Exit Points, any Work Queues bound to their members by `load_balancing` declarations, and the Duties the team works with. The Conductor writes it as one document, and the written Threads are the whole structure: it names no shape, and the host validates the whole document without checking it against any shape.
 _Avoid_: team structure, Graph View (the picture of it), Cluster Node topology
 
 **Topology Migration** (ADR 0213):
@@ -1665,7 +1669,7 @@ A reusable way of doing one kind of work, kept in the Registry: several Tasks wi
 _Avoid_: Saved Topology (replaced), template (a Duty template), Cluster, preset, Blueprint, workflow
 
 **Open Seat** (#1497; ADR 0205):
-A seat of a Playbook that describes what it does and recommends no one. The Conductor fills it from the Agents approved in the Tenant. A Playbook with an Open Seat cannot be run as written.
+A seat of a Playbook that describes what it does and recommends no one. The Conductor fills it from the Agents approved in the Tenant. A Playbook with an Open Seat cannot be run as written. A Playbook may leave a standing Duty open in the same way; the person who uses the Playbook chooses it.
 _Avoid_: empty seat, slot, placeholder, role
 
 **Kanban** (from stage 1):

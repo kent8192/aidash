@@ -125,7 +125,6 @@ fn a_plan_task_that_no_playbook_task_names_is_added() {
 				completion_criteria: "The review is done.".into(),
 				required_byproducts: Vec::new(),
 				approvals: Vec::new(),
-				duty_observation: None,
 				topology: None,
 				dependencies: Vec::new(),
 			},

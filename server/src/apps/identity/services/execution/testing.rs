@@ -64,6 +64,7 @@ pub async fn start_conducted_handoff(
 					playbooks: interaction::StartPlaybooks::Chosen {
 						items: std::slice::from_ref(reference),
 						use_: aidash_domain::threads::playbooks::PlaybookUse::AsWritten,
+						standing_duties: Default::default(),
 					},
 					scratch_space_id: None,
 					correction: None,
@@ -237,21 +238,23 @@ impl super::StepAuthority {
 				aidash_domain::ForbiddenReason::NotGranted,
 			));
 		}
-		// The harness opens the execution lease again before dispatching a tool.
-		{
-			let mut slot = self.0.access.write().await;
-			super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
-		}
-		let result = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| {
-				self.0
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				// The harness opens the execution lease again before dispatching a
+				// tool, inside the root its step runs under.
+				{
+					let mut slot = self.0.access.write().await;
+					super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
+				}
+				let result = self
+					.0
 					.conduct_from_tool(outside, f, run, operation, input, key)
-					.await
-			}),
-		)
-		.await;
-		self.0.access.write().await.release().await?;
-		result
+					.await;
+				self.0.access.write().await.release().await?;
+				result
+			},
+		))
+		.await
 	}
 
 	/// Ask a person what became of tool call `call`, as the Conductor's

@@ -1939,5 +1939,14 @@
   "playbookImportedRegistered": "プレイブックを Registry に読み込みました",
   "playbookNotApproved": "未承認",
   "planEmpty": "このプランにはまだタスクがありません。",
-  "planUnconfirmedWarning": "一部の情報を確認できませんでした。このプランは不完全な可能性があります。"
+  "planUnconfirmedWarning": "一部の情報を確認できませんでした。このプランは不完全な可能性があります。",
+  "topDuties": "このチームが使う職務",
+  "topDutySeat": "Duty Seat（スレッドとともに終了）",
+  "topStandingDuty": "常設の職務",
+  "topOpenDuty": "職務を開く",
+  "topDutyNotChosen": "未選択",
+  "topDutySendsResult": "チームの作業が終わると結果を受け取ります。",
+  "playbookChooseDuty": "使う職務",
+  "playbookDutyLater": "あとで Conductor に確認させる",
+  "playbookAsWrittenOpenDuty": "書かれたとおりに実行するには、次の職務を選んでください"
 }

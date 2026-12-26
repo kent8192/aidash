@@ -699,12 +699,14 @@ pub(crate) async fn due_watchers(
 ) -> Result<Vec<(String, Uuid)>> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
 	native::query_as(
+		// orm-query-exception: filters by a correlated subquery
 		&Query::select()
 			.columns([Alias::new("tenant"), Alias::new("id")])
 			.from(Alias::new("duties"))
 			.and_where(Expr::col("halt").is_null())
 			.and_where(Expr::col("watcher").is_not_null())
 			.and_where(Expr::col("watcher_next_at").lte(Expr::value(now)))
+			.and_where(super::duty_seats::over().not())
 			.order_by(Alias::new("watcher_next_at"), Order::Asc)
 			.limit(limit)
 			.to_string(PostgresQueryBuilder),
@@ -727,6 +729,7 @@ pub(crate) async fn claim_watcher(
 		vec![crate::database::lock_order::LockKey::Uuid(id)],
 		crate::database::lock_order::LockMode::Update,
 		Some(crate::database::lock_order::NonBlocking::SkipLocked),
+		// orm-query-exception: filters by a correlated subquery
 		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("duties"))
@@ -735,6 +738,7 @@ pub(crate) async fn claim_watcher(
 			.and_where(Expr::col("halt").is_null())
 			.and_where(Expr::col("watcher").is_not_null())
 			.and_where(Expr::col("watcher_next_at").lte(Expr::value(now)))
+			.and_where(super::duty_seats::over().not())
 			.to_owned(),
 		"id",
 	)

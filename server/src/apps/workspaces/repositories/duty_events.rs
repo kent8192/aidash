@@ -23,6 +23,10 @@ use crate::apps::workspaces::models::{
 use crate::database::native::{self, Pool};
 use crate::{Error, Result};
 
+/// The trigger of a wait that takes an event of any of the Duty's triggers, as
+/// a Topology document's wait for a standing Duty does (#1659).
+pub(crate) const ANY_TRIGGER: Uuid = Uuid::nil();
+
 fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
 	Error::from(error.into())
 }
@@ -305,10 +309,9 @@ pub(crate) async fn insert_trigger(
 				"a Watcher is part of its Duty, not a trigger row".into(),
 			));
 		}
-		TriggerKind::ConductorResult => {
+		TriggerKind::ConductorResult | TriggerKind::ThreadResult => {
 			return Err(Error::Invalid(
-				"the Conductor's results reach the Duty that asked for them without a trigger"
-					.into(),
+				"a Thread's results reach the Duty that asked for them without a trigger".into(),
 			));
 		}
 	};
@@ -2410,6 +2413,9 @@ async fn kind_of(
 	if row.source == EventSource::ConductorResult.as_str() {
 		return Ok(Some(TriggerKind::ConductorResult));
 	}
+	if row.source == EventSource::ThreadResult.as_str() {
+		return Ok(Some(TriggerKind::ThreadResult));
+	}
 	if row.trigger_id == row.duty_id {
 		return Ok(Some(TriggerKind::Watcher));
 	}
@@ -2927,6 +2933,60 @@ pub(crate) async fn drop_bookings(
 	Ok(())
 }
 
+/// Locks the waits that an event of `duty` may resolve, before the event starts
+/// work: starting work takes locks that come after them.
+pub(crate) async fn lock_open_waits(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+) -> Result<()> {
+	// orm-query-exception: takes row locks
+	let query = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("duty_plan_waits"))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+		.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+		.and_where(Expr::col("event_id").is_null())
+		.and_where(Expr::col("released_at").is_null())
+		.order_by(Alias::new("id"), Order::Asc)
+		.to_owned();
+	crate::database::lock_order::query_all(
+		tx,
+		crate::database::lock_order::LockResource::DutyPlanWaits,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
+		None,
+		None,
+	)
+	.await?;
+	Ok(())
+}
+
+/// The last event recorded for the Duty; 0 without one. Whoever records an event
+/// holds the Duty's row, so a later one has a higher number.
+pub(crate) async fn last_seq(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+) -> Result<i64> {
+	let last: Option<i64> = native::query_scalar(
+		// orm-query-exception: reads one column of the newest row
+		&Query::select()
+			.column(Alias::new("seq"))
+			.from(Alias::new("duty_events"))
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+			.order_by(Alias::new("seq"), Order::Desc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await?;
+	Ok(last.unwrap_or_default())
+}
+
 /// Independent of the work-delivery booking. One matching event can resolve
 /// several Root Tasks' observations in the same transaction.
 pub(crate) async fn fanout_observation(
@@ -2937,11 +2997,38 @@ pub(crate) async fn fanout_observation(
 	if matches!(event.outcome, EventOutcome::Failed) || !event.payload_visible {
 		return Ok(());
 	}
+	// orm-query-exception: the caller holds the row, and only this column may change
+	native::query(
+		&Query::update()
+			.table(Alias::new("duty_events"))
+			.value(Alias::new("observed_at"), Utc::now())
+			.and_where(Expr::col("id").eq(Expr::value(event.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await?;
+	answer_waits(tx, tenant, event, None).await?;
+	Ok(())
+}
+
+/// Gives the event to the waits it matches, or to `only` that one, and wakes their
+/// Runs. Whether any took it.
+pub(crate) async fn answer_waits(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	event: &DutyEvent,
+	only: Option<Uuid>,
+) -> Result<bool> {
+	if matches!(event.outcome, EventOutcome::Failed) || !event.payload_visible {
+		return Ok(false);
+	}
 	// A result carries its Duty's id as its trigger, as a Watcher's event does. A
 	// plan that waits for the Watcher did not ask for results (#1659).
-	if event.source.is_work_result() {
-		return Ok(());
-	}
+	let triggers = if event.source.is_work_result() {
+		vec![ANY_TRIGGER]
+	} else {
+		vec![event.trigger_id, ANY_TRIGGER]
+	};
 	let requester: Option<String> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("requester"))
@@ -2953,15 +3040,20 @@ pub(crate) async fn fanout_observation(
 	.scalar_optional(&mut *tx)
 	.await?;
 	let Some(requester) = requester else {
-		return Ok(());
+		return Ok(false);
 	};
-	let query = Query::select()
+	let mut query = Query::select()
 		.columns(["id", "run_id", "matches"].map(Alias::new))
 		.from(Alias::new("duty_plan_waits"))
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 		.and_where(Expr::col("requester").eq(Expr::value(&requester)))
 		.and_where(Expr::col("duty_id").eq(Expr::value(event.duty_id)))
-		.and_where(Expr::col("trigger_id").eq(Expr::value(event.trigger_id)))
+		.and_where(Expr::col("trigger_id").is_in(triggers.into_iter().map(Expr::value)))
+		.and_where(
+			Expr::col("after_seq")
+				.is_null()
+				.or(Expr::col("after_seq").lt(event.seq)),
+		)
 		.and_where(Expr::col("event_id").is_null())
 		.and_where(Expr::col("released_at").is_null())
 		.and_where(
@@ -2976,6 +3068,9 @@ pub(crate) async fn fanout_observation(
 		.order_by(Alias::new("run_id"), Order::Asc)
 		.order_by(Alias::new("id"), Order::Asc)
 		.to_owned();
+	if let Some(wait) = only {
+		query.and_where(Expr::col("id").eq(Expr::value(wait)));
+	}
 	// Delivering the event may have started work already, which ranks later
 	// (ADR 0256). A busy wait then undoes this pass, and the next one tries again.
 	let all = [crate::database::lock_order::LockKey::All];
@@ -3018,7 +3113,126 @@ pub(crate) async fn fanout_observation(
 	for run in woken {
 		wake(&mut *tx, run, event.id).await?;
 	}
-	Ok(())
+	Ok(!matched.is_empty())
+}
+
+/// The Root Tasks that currently run, as a subquery.
+fn running_root_tasks() -> reinhardt::query::SelectStatement {
+	// orm-query-exception: used as a subquery
+	Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("tasks"))
+		.and_where(Expr::col("status").eq(Expr::value("RUNNING")))
+		.to_owned()
+}
+
+/// Waits a document wrote that nobody compared yet with the events delivered while it
+/// was being applied, as `(tenant, duty, wait)`, across Tenants from past the wait
+/// `after`. One whose Root Task does not run takes no event now.
+pub(crate) async fn waits_behind(
+	pool: &Pool,
+	after: Option<Uuid>,
+	limit: u64,
+) -> Result<Vec<(String, Uuid, Uuid)>> {
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
+	// orm-query-exception: filters by a subquery on another table
+	let mut behind = Query::select();
+	behind
+		.columns(["tenant", "duty_id", "id"].map(Alias::new))
+		.from(Alias::new("duty_plan_waits"))
+		.and_where(Expr::col("after_seq").is_not_null())
+		.and_where(Expr::col("caught_up_at").is_null())
+		.and_where(Expr::col("event_id").is_null())
+		.and_where(Expr::col("released_at").is_null())
+		.and_where(Expr::col("root_task_id").in_subquery(running_root_tasks()))
+		.order_by(Alias::new("id"), Order::Asc)
+		.limit(limit);
+	if let Some(after) = after {
+		behind.and_where(Expr::col("id").gt(Expr::value(after)));
+	}
+	native::query_as(&behind.to_string(PostgresQueryBuilder))
+		.columns(&["tenant", "duty_id", "id"])
+		.fetch_all(pool.in_scope(&scope))
+		.await
+}
+
+/// Reads an uncaught-up wait whose Root Task is still running, as `(requester, after_seq)`.
+pub(crate) async fn behind_wait(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	wait: Uuid,
+) -> Result<Option<(String, i64)>> {
+	// orm-query-exception: filters by a subquery on another table
+	native::query_as(
+		&Query::select()
+			.columns(["requester", "after_seq"].map(Alias::new))
+			.from(Alias::new("duty_plan_waits"))
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("id").eq(Expr::value(wait)))
+			.and_where(Expr::col("after_seq").is_not_null())
+			.and_where(Expr::col("caught_up_at").is_null())
+			.and_where(Expr::col("event_id").is_null())
+			.and_where(Expr::col("released_at").is_null())
+			.and_where(Expr::col("root_task_id").in_subquery(running_root_tasks()))
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["requester", "after_seq"])
+	.fetch_optional(tx)
+	.await
+}
+
+/// Visible, non-failed events of `duty` after `after_seq` that already went through
+/// observation fan-out, ordered by `seq`.
+pub(crate) async fn observed_events_after(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+	after_seq: i64,
+) -> Result<Vec<DutyEvent>> {
+	let rows = DutyEventRecord::objects()
+		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyEventRecord::field_duty_id().eq(duty))
+		.filter(DutyEventRecord::field_seq().gt(after_seq))
+		.filter(DutyEventRecord::field_observed_at().is_not_null())
+		.filter(DutyEventRecord::field_payload_visible().eq(true))
+		.order_by(&["seq"])
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?;
+	let mut events = Vec::with_capacity(rows.len());
+	for row in rows {
+		let event = event_of(row)?;
+		if !matches!(event.outcome, EventOutcome::Failed) && event.payload_visible {
+			events.push(event);
+		}
+	}
+	Ok(events)
+}
+
+/// Atomically claims one catch-up pass for `wait` while its Root Task runs and
+/// nothing has resolved or released it.
+pub(crate) async fn claim_wait_catch_up(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	wait: Uuid,
+) -> Result<Option<i64>> {
+	// orm-query-exception: claims one catch-up pass without undoing a concurrent release
+	native::query_scalar(
+		&Query::update()
+			.table(Alias::new("duty_plan_waits"))
+			.value(Alias::new("caught_up_at"), Utc::now())
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("id").eq(Expr::value(wait)))
+			.and_where(Expr::col("after_seq").is_not_null())
+			.and_where(Expr::col("caught_up_at").is_null())
+			.and_where(Expr::col("event_id").is_null())
+			.and_where(Expr::col("released_at").is_null())
+			.and_where(Expr::col("root_task_id").in_subquery(running_root_tasks()))
+			.returning([Alias::new("after_seq")])
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await
 }
 
 /// Remove ended waits from delivery and stop only a Duty created for plan observations.

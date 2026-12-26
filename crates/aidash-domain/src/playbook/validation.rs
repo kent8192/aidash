@@ -249,7 +249,6 @@ fn planned(task: &Task) -> task_plan::PlannedTask {
 		completion_criteria: task.completion_criteria.clone(),
 		required_byproducts: task.required_byproducts.clone(),
 		approvals: Vec::new(),
-		duty_observation: None,
 		topology: Some(task.topology.placeholders().clone()),
 		dependencies: task
 			.dependencies

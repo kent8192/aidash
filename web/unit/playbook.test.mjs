@@ -12,6 +12,7 @@ import {
   emptyPlaybook,
   isBuiltinAgent,
   missingAgents,
+  openDuties,
   openSeats,
   playbookTopology,
   playbookViolations,
@@ -568,4 +569,86 @@ test("review and import reject fields that an editable draft would drop", () => 
     assert.equal(result.ok, false, path);
     assert.ok(result.message.includes(path), result.message);
   }
+});
+
+test("a Playbook keeps its Duties and names the standing ones to choose", () => {
+  const duties = [
+    {
+      kind: "seat",
+      id: "nightly",
+      why: "It runs every night",
+      duty: { title: "Nightly", mission: "Check the ledger." },
+    },
+    { kind: "standing", id: "inbox", why: "It reads the mail" },
+    {
+      kind: "standing",
+      id: "archive",
+      why: "It watches the archive",
+      duty: "0198c1a4-0000-7000-8000-000000000001",
+      wait: { condition: "The archive is published", matches: {} },
+    },
+  ];
+  const source = {
+    description: "Checks a Skill.",
+    tasks: [
+      {
+        id: "check",
+        deliverable: "A checked Skill",
+        completion_criteria: "It works.",
+        topology: { ...team(), duties },
+      },
+    ],
+  };
+  const playbook = decodePlaybook(JSON.stringify(source));
+  assert.deepEqual(playbook.tasks[0].topology.duties, duties);
+  assert.deepEqual(playbookTopology(playbook.tasks[0]).duties, duties);
+  assert.deepEqual(
+    openDuties(playbook).map(({ key }) => key),
+    ["check/inbox"],
+  );
+  // The same keys the server writes, so that no two Duties share one.
+  const keys = [
+    ["a/b", "c"],
+    ["a", "b/c"],
+    ["a~1b", "c"],
+  ].map(([task, duty]) => {
+    const [first] = playbook.tasks;
+    const [open] = duties.filter((duty) => duty.kind === "standing");
+    const renamed = { ...open, id: duty };
+    delete renamed.duty;
+    return openDuties({
+      ...playbook,
+      tasks: [
+        {
+          ...first,
+          id: task,
+          topology: { ...first.topology, duties: [renamed] },
+        },
+      ],
+    }).map(({ key }) => key);
+  });
+  assert.deepEqual(keys, [["a~1b/c"], ["a/b~1c"], ["a~01b/c"]]);
+});
+
+test("an uploaded Playbook names the Duty it cannot read", () => {
+  const upload = readPlaybookUpload(
+    JSON.stringify({
+      id: "p",
+      version: "1.0.0",
+      name: { en: "P" },
+      description: { en: "P" },
+      config: {
+        description: "Checks a Skill.",
+        tasks: [
+          {
+            id: "check",
+            deliverable: "A checked Skill",
+            completion_criteria: "It works.",
+            topology: { ...team(), duties: [{ kind: "seat", id: "x" }] },
+          },
+        ],
+      },
+    }),
+  );
+  assert.match(JSON.stringify(upload), /topology\/duties\/0/);
 });

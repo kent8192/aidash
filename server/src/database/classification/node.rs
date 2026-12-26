@@ -172,7 +172,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"app_notifications" => Subject("recipient"),
 		"app_run_reads" => Link("run_id", Run),
 		"app_read_audit" => Audit,
-		"duty_plan_waits" => Either("thread_id", Thread, "duty_id", Duty),
+		"duty_plan_waits" | "duty_seats" => Either("thread_id", Thread, "duty_id", Duty),
 		"core_operations" => Link("area_id", Area),
 		"core_runs" | "egress_run_revocations" | "stints" => Link("run_id", Run),
 		"model_calls" => Node("node"),

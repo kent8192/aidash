@@ -329,12 +329,6 @@ export function TaskPlanGraph({
             <p className="mb-2 mt-3 whitespace-pre-wrap text-sm">
               {task.completion_criteria}
             </p>
-            {task.duty_observation && (
-              <p className="mb-2 text-sm">
-                <strong>{t("planDutyCondition")}</strong>{" "}
-                {task.duty_observation.condition}
-              </p>
-            )}
             {stop_reason && <p className="mb-2 text-sm">{stop_reason}</p>}
             {task.topology && <TopologyPicture doc={task.topology} />}
             {open.has(task.id) && (

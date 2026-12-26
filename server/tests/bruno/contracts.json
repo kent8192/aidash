@@ -77315,6 +77315,11 @@
                 "type": "string"
               },
               {
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
+                "enum": ["thread_ended"],
+                "type": "string"
+              },
+              {
                 "description": "The named Scratch Space it works in was deleted, or its Requester may\nno longer use it (#1377). The reason names the space.",
                 "enum": ["scratch_space_unusable"],
                 "type": "string"
@@ -77879,6 +77884,11 @@
                 "type": "string"
               },
               {
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
+                "enum": ["thread_ended"],
+                "type": "string"
+              },
+              {
                 "description": "The named Scratch Space it works in was deleted, or its Requester may\nno longer use it (#1377). The reason names the space.",
                 "enum": ["scratch_space_unusable"],
                 "type": "string"
@@ -78440,6 +78450,11 @@
                 "type": "string"
               },
               {
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
+                "enum": ["thread_ended"],
+                "type": "string"
+              },
+              {
                 "description": "The named Scratch Space it works in was deleted, or its Requester may\nno longer use it (#1377). The reason names the space.",
                 "enum": ["scratch_space_unusable"],
                 "type": "string"
@@ -78695,6 +78710,11 @@
               {
                 "description": "Its Thread was deleted.",
                 "enum": ["thread_deleted"],
+                "type": "string"
+              },
+              {
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
+                "enum": ["thread_ended"],
                 "type": "string"
               },
               {
@@ -79193,6 +79213,11 @@
               {
                 "description": "Its Thread was deleted.",
                 "enum": ["thread_deleted"],
+                "type": "string"
+              },
+              {
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
+                "enum": ["thread_ended"],
                 "type": "string"
               },
               {
@@ -79890,6 +79915,11 @@
                 "type": "string"
               },
               {
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
+                "enum": ["thread_ended"],
+                "type": "string"
+              },
+              {
                 "description": "The named Scratch Space it works in was deleted, or its Requester may\nno longer use it (#1377). The reason names the space.",
                 "enum": ["scratch_space_unusable"],
                 "type": "string"
@@ -80448,6 +80478,11 @@
               {
                 "description": "Its Thread was deleted.",
                 "enum": ["thread_deleted"],
+                "type": "string"
+              },
+              {
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
+                "enum": ["thread_ended"],
                 "type": "string"
               },
               {
@@ -81012,6 +81047,11 @@
                 "type": "string"
               },
               {
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
+                "enum": ["thread_ended"],
+                "type": "string"
+              },
+              {
                 "description": "The named Scratch Space it works in was deleted, or its Requester may\nno longer use it (#1377). The reason names the space.",
                 "enum": ["scratch_space_unusable"],
                 "type": "string"
@@ -81570,6 +81610,11 @@
               {
                 "description": "Its Thread was deleted.",
                 "enum": ["thread_deleted"],
+                "type": "string"
+              },
+              {
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
+                "enum": ["thread_ended"],
                 "type": "string"
               },
               {
@@ -82801,6 +82846,17 @@
                     "type": "object"
                   },
                   {
+                    "description": "A Thread whose team names this Duty sent the team's result (#1659, ADR\n0264). The document that names the Duty sets it up, never the trigger API.",
+                    "properties": {
+                      "kind": {
+                        "enum": ["thread_result"],
+                        "type": "string"
+                      }
+                    },
+                    "required": ["kind"],
+                    "type": "object"
+                  },
+                  {
                     "description": "An event another Node sends (#1013): a Node of the same Tenant when\nthe Tenant's policy lets its sender use this Duty's Node, a Node of\nanother Tenant only when this Tenant registered it. `from_node`, when\nset, admits only that Node's events.",
                     "properties": {
                       "from_node": {
@@ -83121,6 +83177,17 @@
                     "properties": {
                       "kind": {
                         "enum": ["conductor_result"],
+                        "type": "string"
+                      }
+                    },
+                    "required": ["kind"],
+                    "type": "object"
+                  },
+                  {
+                    "description": "A Thread whose team names this Duty sent the team's result (#1659, ADR\n0264). The document that names the Duty sets it up, never the trigger API.",
+                    "properties": {
+                      "kind": {
+                        "enum": ["thread_result"],
                         "type": "string"
                       }
                     },
@@ -83480,6 +83547,17 @@
                     "type": "object"
                   },
                   {
+                    "description": "A Thread whose team names this Duty sent the team's result (#1659, ADR\n0264). The document that names the Duty sets it up, never the trigger API.",
+                    "properties": {
+                      "kind": {
+                        "enum": ["thread_result"],
+                        "type": "string"
+                      }
+                    },
+                    "required": ["kind"],
+                    "type": "object"
+                  },
+                  {
                     "description": "An event another Node sends (#1013): a Node of the same Tenant when\nthe Tenant's policy lets its sender use this Duty's Node, a Node of\nanother Tenant only when this Tenant registered it. `from_node`, when\nset, admits only that Node's events.",
                     "properties": {
                       "from_node": {
@@ -83823,6 +83901,11 @@
               {
                 "description": "What the Conductor reached with work this Duty handed to it (#1659).",
                 "enum": ["conductor_result"],
+                "type": "string"
+              },
+              {
+                "description": "What a team that names this Duty reached (#1659, ADR 0266).",
+                "enum": ["thread_result"],
                 "type": "string"
               }
             ]
@@ -85907,6 +85990,11 @@
                 "type": "string"
               },
               {
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
+                "enum": ["thread_ended"],
+                "type": "string"
+              },
+              {
                 "description": "The named Scratch Space it works in was deleted, or its Requester may\nno longer use it (#1377). The reason names the space.",
                 "enum": ["scratch_space_unusable"],
                 "type": "string"
@@ -86575,6 +86663,11 @@
                 "type": "string"
               },
               {
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
+                "enum": ["thread_ended"],
+                "type": "string"
+              },
+              {
                 "description": "The named Scratch Space it works in was deleted, or its Requester may\nno longer use it (#1377). The reason names the space.",
                 "enum": ["scratch_space_unusable"],
                 "type": "string"
@@ -87175,6 +87268,11 @@
               {
                 "description": "Its Thread was deleted.",
                 "enum": ["thread_deleted"],
+                "type": "string"
+              },
+              {
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
+                "enum": ["thread_ended"],
                 "type": "string"
               },
               {
@@ -92088,6 +92186,194 @@
             "required": ["key", "playbook", "description", "reason"],
             "type": "object"
           },
+          "DutyTemplate": {
+            "additionalProperties": false,
+            "description": "A ready-made Duty, as a Marketplace package carries it.",
+            "properties": {
+              "agent": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DutyTemplateAgent"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The Agent the publisher staffed it with, suggested to whoever installs\nit when their Node has approved it."
+              },
+              "allowed_script_tools": {
+                "description": "The exact Script tool versions its inline scripts may call.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "conductor": {
+                "description": "The Conductor carries the Duty out, unless whoever installs it chooses\nan Agent (#1659).",
+                "type": "boolean"
+              },
+              "goal": {
+                "type": ["string", "null"]
+              },
+              "mission": {
+                "description": "What the Duty is for; every Task it starts is asked this.",
+                "type": "string"
+              },
+              "procedure": {
+                "default": "",
+                "description": "The checklist its Agent follows on every Task.",
+                "type": "string"
+              },
+              "router": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Script"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The script that decides what each event no Task booked does."
+              },
+              "router_tool": {
+                "description": "The exact Script tool version that is its Router (#1657).",
+                "type": ["string", "null"]
+              },
+              "title": {
+                "description": "The title the installed Duty starts with.",
+                "type": "string"
+              },
+              "triggers": {
+                "default": [],
+                "description": "The Duty Triggers the template expects, each with what to set up.",
+                "items": {
+                  "$ref": "#/components/schemas/DutyTemplateTrigger"
+                },
+                "type": "array"
+              },
+              "watcher": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Watcher"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The script that polls an outside service on its own interval."
+              },
+              "watcher_tool": {
+                "description": "The exact Script tool version its Watcher runs.",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["title", "mission", "procedure", "triggers"],
+            "type": "object"
+          },
+          "DutyTemplateAgent": {
+            "additionalProperties": false,
+            "description": "An Agent a template suggests, by the id and version it had where it was\npublished.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "DutyTemplateTrigger": {
+            "description": "A Duty Trigger a template expects, and a short instruction for whoever\ninstalls it. A time trigger is set up as given; the others are listed for\nthe person to create, since only a person's own trigger may carry a\nwebhook secret or name a Duty or Node of their Tenant.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "description": "The Duty's time trigger: a five-field cron expression in an IANA time\nzone.",
+                "properties": {
+                  "expression": {
+                    "type": "string"
+                  },
+                  "instruction": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["cron"],
+                    "type": "string"
+                  },
+                  "time_zone": {
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "expression", "time_zone", "instruction"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "The Duty's time trigger: a fixed gap in seconds.",
+                "properties": {
+                  "every_seconds": {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  "instruction": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["interval"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "every_seconds", "instruction"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A signed webhook, such as a GitHub `workflow_run` hook.",
+                "properties": {
+                  "instruction": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["webhook"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "instruction"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A Task of another Duty of the installing Tenant ends.",
+                "properties": {
+                  "instruction": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["duty_completed"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "instruction"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "An event another Node sends.",
+                "properties": {
+                  "instruction": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["node_event"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "instruction"],
+                "type": "object"
+              }
+            ]
+          },
           "Edit": {
             "properties": {
               "edited_at": {
@@ -92348,6 +92634,11 @@
             },
             "required": ["verdict", "reason"],
             "type": "object"
+          },
+          "Language": {
+            "description": "The language a script is written in.",
+            "enum": ["python", "shell", "typescript"],
+            "type": "string"
           },
           "Limit": {
             "description": "One person-set limit, as the Graph View reads it back.",
@@ -93008,6 +93299,21 @@
             "enum": ["dynamic"],
             "type": "string"
           },
+          "Script": {
+            "additionalProperties": false,
+            "description": "A Router's or Watcher's code.",
+            "properties": {
+              "language": {
+                "$ref": "#/components/schemas/Language"
+              },
+              "source": {
+                "description": "At most 64 KiB, without NUL.",
+                "type": "string"
+              }
+            },
+            "required": ["language", "source"],
+            "type": "object"
+          },
           "SeatAssignment": {
             "properties": {
               "kind": {
@@ -93268,6 +93574,13 @@
                   }
                 ]
               },
+              "duties": {
+                "description": "The Duties the current document holds, until they end (#1659).",
+                "items": {
+                  "$ref": "#/components/schemas/ThreadDutySeat"
+                },
+                "type": "array"
+              },
               "migration_mode": {
                 "anyOf": [
                   {
@@ -93390,6 +93703,21 @@
               }
             },
             "required": ["model", "state", "cost_nanocredits", "goal"],
+            "type": "object"
+          },
+          "ThreadDutySeat": {
+            "description": "Which Duty stands behind an entry of the document.",
+            "properties": {
+              "duty_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "id": {
+                "description": "The entry's id in the document.",
+                "type": "string"
+              }
+            },
+            "required": ["id", "duty_id"],
             "type": "object"
           },
           "ThreadParticipant": {
@@ -93536,6 +93864,13 @@
           "Topology": {
             "additionalProperties": false,
             "properties": {
+              "duties": {
+                "description": "Duties the team works with: created and ended with the Thread, or\nexisting ones it waits for or sends its result to.",
+                "items": {
+                  "$ref": "#/components/schemas/TopologyDuty"
+                },
+                "type": "array"
+              },
               "entry_points": {
                 "items": {
                   "type": "string"
@@ -93579,6 +93914,116 @@
               "exit_points",
               "why_entry_exit"
             ],
+            "type": "object"
+          },
+          "TopologyDuty": {
+            "description": "A Duty a team works with.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "description": "A Duty Seat: Aidash creates this Duty when the team starts, acting as the\nperson the Thread works for, and ends it with the Thread.",
+                "properties": {
+                  "duty": {
+                    "$ref": "#/components/schemas/DutyTemplate",
+                    "description": "The Duty, as a Duty template writes one. Only a time trigger may be\nlisted: a trigger a person sets up belongs to a standing Duty."
+                  },
+                  "id": {
+                    "description": "Unique among the document's Participants, Threads and Duties.",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["seat"],
+                    "type": "string"
+                  },
+                  "model": {
+                    "description": "The model its Agent uses, only when that Agent names none.",
+                    "type": ["string", "null"]
+                  },
+                  "wait": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/TopologyDutyWait"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "What the Conductor waits for from its Watcher."
+                  },
+                  "why": {
+                    "description": "Why the team needs it, in 1 to 500 characters.",
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "id", "why", "duty"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A Duty that already exists and outlives the Thread.",
+                "properties": {
+                  "description": {
+                    "description": "What the Duty must do, for whoever chooses it.",
+                    "type": ["string", "null"]
+                  },
+                  "duty": {
+                    "description": "The Duty's id. Only a Playbook may leave it out: whoever uses the\nPlaybook then chooses one.",
+                    "format": "uuid",
+                    "type": ["string", "null"]
+                  },
+                  "id": {
+                    "description": "Unique among the document's Participants, Threads and Duties.",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["standing"],
+                    "type": "string"
+                  },
+                  "send_result": {
+                    "description": "Send the Duty this team's result as an event when its Task ends.",
+                    "type": "boolean"
+                  },
+                  "wait": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/TopologyDutyWait"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "What the Conductor waits for from its events."
+                  },
+                  "why": {
+                    "description": "Why the team needs it, in 1 to 500 characters.",
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "id", "why"],
+                "type": "object"
+              }
+            ]
+          },
+          "TopologyDutyWait": {
+            "additionalProperties": false,
+            "description": "The event of a Duty that makes another decision possible.",
+            "properties": {
+              "condition": {
+                "description": "The condition in words, as the Graph View shows it.",
+                "type": "string"
+              },
+              "matches": {
+                "additionalProperties": true,
+                "default": {},
+                "description": "Exact values of the event's payload fields. An empty object takes any event.",
+                "type": "object"
+              }
+            },
+            "required": ["condition", "matches"],
             "type": "object"
           },
           "TopologyMigrationMode": {
@@ -93866,6 +94311,81 @@
                 },
                 "required": ["moderator"],
                 "type": "object"
+              }
+            ]
+          },
+          "Watcher": {
+            "additionalProperties": false,
+            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its output is a JSON array of events.",
+            "properties": {
+              "cron": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WatcherCron"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The clock times it runs at, in place of a fixed gap: after its first run,\nthe next of them that is at least `every_seconds` later."
+              },
+              "every_seconds": {
+                "description": "Seconds between two runs: one minute to one year. With `cron`, the\nshortest gap between two runs.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "script": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Script"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Its code. None when the Duty's `watcher_tool` names a Script tool."
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
+              }
+            },
+            "required": ["every_seconds", "while_busy"],
+            "type": "object"
+          },
+          "WatcherCron": {
+            "additionalProperties": false,
+            "description": "Clock times of a [`Watcher`].",
+            "properties": {
+              "expression": {
+                "description": "Five fields: minute, hour, day of month, month and day of week.",
+                "type": "string"
+              },
+              "time_zone": {
+                "description": "An IANA time zone.",
+                "type": "string"
+              }
+            },
+            "required": ["expression", "time_zone"],
+            "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
               }
             ]
           },
@@ -94370,6 +94890,194 @@
             "required": ["key", "playbook", "description", "reason"],
             "type": "object"
           },
+          "DutyTemplate": {
+            "additionalProperties": false,
+            "description": "A ready-made Duty, as a Marketplace package carries it.",
+            "properties": {
+              "agent": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DutyTemplateAgent"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The Agent the publisher staffed it with, suggested to whoever installs\nit when their Node has approved it."
+              },
+              "allowed_script_tools": {
+                "description": "The exact Script tool versions its inline scripts may call.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "conductor": {
+                "description": "The Conductor carries the Duty out, unless whoever installs it chooses\nan Agent (#1659).",
+                "type": "boolean"
+              },
+              "goal": {
+                "type": ["string", "null"]
+              },
+              "mission": {
+                "description": "What the Duty is for; every Task it starts is asked this.",
+                "type": "string"
+              },
+              "procedure": {
+                "default": "",
+                "description": "The checklist its Agent follows on every Task.",
+                "type": "string"
+              },
+              "router": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Script"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The script that decides what each event no Task booked does."
+              },
+              "router_tool": {
+                "description": "The exact Script tool version that is its Router (#1657).",
+                "type": ["string", "null"]
+              },
+              "title": {
+                "description": "The title the installed Duty starts with.",
+                "type": "string"
+              },
+              "triggers": {
+                "default": [],
+                "description": "The Duty Triggers the template expects, each with what to set up.",
+                "items": {
+                  "$ref": "#/components/schemas/DutyTemplateTrigger"
+                },
+                "type": "array"
+              },
+              "watcher": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Watcher"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The script that polls an outside service on its own interval."
+              },
+              "watcher_tool": {
+                "description": "The exact Script tool version its Watcher runs.",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["title", "mission", "procedure", "triggers"],
+            "type": "object"
+          },
+          "DutyTemplateAgent": {
+            "additionalProperties": false,
+            "description": "An Agent a template suggests, by the id and version it had where it was\npublished.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "DutyTemplateTrigger": {
+            "description": "A Duty Trigger a template expects, and a short instruction for whoever\ninstalls it. A time trigger is set up as given; the others are listed for\nthe person to create, since only a person's own trigger may carry a\nwebhook secret or name a Duty or Node of their Tenant.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "description": "The Duty's time trigger: a five-field cron expression in an IANA time\nzone.",
+                "properties": {
+                  "expression": {
+                    "type": "string"
+                  },
+                  "instruction": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["cron"],
+                    "type": "string"
+                  },
+                  "time_zone": {
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "expression", "time_zone", "instruction"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "The Duty's time trigger: a fixed gap in seconds.",
+                "properties": {
+                  "every_seconds": {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  "instruction": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["interval"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "every_seconds", "instruction"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A signed webhook, such as a GitHub `workflow_run` hook.",
+                "properties": {
+                  "instruction": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["webhook"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "instruction"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A Task of another Duty of the installing Tenant ends.",
+                "properties": {
+                  "instruction": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["duty_completed"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "instruction"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "An event another Node sends.",
+                "properties": {
+                  "instruction": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["node_event"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "instruction"],
+                "type": "object"
+              }
+            ]
+          },
           "Edit": {
             "properties": {
               "edited_at": {
@@ -94652,6 +95360,11 @@
             },
             "required": ["verdict", "reason"],
             "type": "object"
+          },
+          "Language": {
+            "description": "The language a script is written in.",
+            "enum": ["python", "shell", "typescript"],
+            "type": "string"
           },
           "Limit": {
             "description": "One person-set limit, as the Graph View reads it back.",
@@ -95354,6 +96067,21 @@
             "enum": ["dynamic"],
             "type": "string"
           },
+          "Script": {
+            "additionalProperties": false,
+            "description": "A Router's or Watcher's code.",
+            "properties": {
+              "language": {
+                "$ref": "#/components/schemas/Language"
+              },
+              "source": {
+                "description": "At most 64 KiB, without NUL.",
+                "type": "string"
+              }
+            },
+            "required": ["language", "source"],
+            "type": "object"
+          },
           "SeatAssignment": {
             "properties": {
               "kind": {
@@ -95614,6 +96342,13 @@
                   }
                 ]
               },
+              "duties": {
+                "description": "The Duties the current document holds, until they end (#1659).",
+                "items": {
+                  "$ref": "#/components/schemas/ThreadDutySeat"
+                },
+                "type": "array"
+              },
               "migration_mode": {
                 "anyOf": [
                   {
@@ -95736,6 +96471,21 @@
               }
             },
             "required": ["model", "state", "cost_nanocredits", "goal"],
+            "type": "object"
+          },
+          "ThreadDutySeat": {
+            "description": "Which Duty stands behind an entry of the document.",
+            "properties": {
+              "duty_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "id": {
+                "description": "The entry's id in the document.",
+                "type": "string"
+              }
+            },
+            "required": ["id", "duty_id"],
             "type": "object"
           },
           "ThreadParticipant": {
@@ -95882,6 +96632,13 @@
           "Topology": {
             "additionalProperties": false,
             "properties": {
+              "duties": {
+                "description": "Duties the team works with: created and ended with the Thread, or\nexisting ones it waits for or sends its result to.",
+                "items": {
+                  "$ref": "#/components/schemas/TopologyDuty"
+                },
+                "type": "array"
+              },
               "entry_points": {
                 "items": {
                   "type": "string"
@@ -95925,6 +96682,116 @@
               "exit_points",
               "why_entry_exit"
             ],
+            "type": "object"
+          },
+          "TopologyDuty": {
+            "description": "A Duty a team works with.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "description": "A Duty Seat: Aidash creates this Duty when the team starts, acting as the\nperson the Thread works for, and ends it with the Thread.",
+                "properties": {
+                  "duty": {
+                    "$ref": "#/components/schemas/DutyTemplate",
+                    "description": "The Duty, as a Duty template writes one. Only a time trigger may be\nlisted: a trigger a person sets up belongs to a standing Duty."
+                  },
+                  "id": {
+                    "description": "Unique among the document's Participants, Threads and Duties.",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["seat"],
+                    "type": "string"
+                  },
+                  "model": {
+                    "description": "The model its Agent uses, only when that Agent names none.",
+                    "type": ["string", "null"]
+                  },
+                  "wait": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/TopologyDutyWait"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "What the Conductor waits for from its Watcher."
+                  },
+                  "why": {
+                    "description": "Why the team needs it, in 1 to 500 characters.",
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "id", "why", "duty"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A Duty that already exists and outlives the Thread.",
+                "properties": {
+                  "description": {
+                    "description": "What the Duty must do, for whoever chooses it.",
+                    "type": ["string", "null"]
+                  },
+                  "duty": {
+                    "description": "The Duty's id. Only a Playbook may leave it out: whoever uses the\nPlaybook then chooses one.",
+                    "format": "uuid",
+                    "type": ["string", "null"]
+                  },
+                  "id": {
+                    "description": "Unique among the document's Participants, Threads and Duties.",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["standing"],
+                    "type": "string"
+                  },
+                  "send_result": {
+                    "description": "Send the Duty this team's result as an event when its Task ends.",
+                    "type": "boolean"
+                  },
+                  "wait": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/TopologyDutyWait"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "What the Conductor waits for from its events."
+                  },
+                  "why": {
+                    "description": "Why the team needs it, in 1 to 500 characters.",
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "id", "why"],
+                "type": "object"
+              }
+            ]
+          },
+          "TopologyDutyWait": {
+            "additionalProperties": false,
+            "description": "The event of a Duty that makes another decision possible.",
+            "properties": {
+              "condition": {
+                "description": "The condition in words, as the Graph View shows it.",
+                "type": "string"
+              },
+              "matches": {
+                "additionalProperties": true,
+                "default": {},
+                "description": "Exact values of the event's payload fields. An empty object takes any event.",
+                "type": "object"
+              }
+            },
+            "required": ["condition", "matches"],
             "type": "object"
           },
           "TopologyMigrationMode": {
@@ -96212,6 +97079,81 @@
                 },
                 "required": ["moderator"],
                 "type": "object"
+              }
+            ]
+          },
+          "Watcher": {
+            "additionalProperties": false,
+            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its output is a JSON array of events.",
+            "properties": {
+              "cron": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WatcherCron"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The clock times it runs at, in place of a fixed gap: after its first run,\nthe next of them that is at least `every_seconds` later."
+              },
+              "every_seconds": {
+                "description": "Seconds between two runs: one minute to one year. With `cron`, the\nshortest gap between two runs.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "script": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Script"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Its code. None when the Duty's `watcher_tool` names a Script tool."
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
+              }
+            },
+            "required": ["every_seconds", "while_busy"],
+            "type": "object"
+          },
+          "WatcherCron": {
+            "additionalProperties": false,
+            "description": "Clock times of a [`Watcher`].",
+            "properties": {
+              "expression": {
+                "description": "Five fields: minute, hour, day of month, month and day of week.",
+                "type": "string"
+              },
+              "time_zone": {
+                "description": "An IANA time zone.",
+                "type": "string"
+              }
+            },
+            "required": ["expression", "time_zone"],
+            "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
               }
             ]
           },
@@ -100864,6 +101806,11 @@
               {
                 "description": "What the Conductor reached with work this Duty handed to it (#1659).",
                 "enum": ["conductor_result"],
+                "type": "string"
+              },
+              {
+                "description": "What a team that names this Duty reached (#1659, ADR 0266).",
+                "enum": ["thread_result"],
                 "type": "string"
               }
             ]

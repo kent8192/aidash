@@ -19,7 +19,9 @@ export type EventSource =
   | "data_change"
   | "delayed"
   /** What a Task handed to the Conductor reached (#1659). */
-  | "conductor_result";
+  | "conductor_result"
+  /** What a team that names this Duty reached (#1659, ADR 0266). */
+  | "thread_result";
 /** A Router's or Watcher's code (#1011): it runs without a model. */
 export type ScriptLanguage = "python" | "shell" | "typescript";
 export type Script = { language: ScriptLanguage; source: string };
@@ -98,6 +100,7 @@ export type Halt =
   | "agent_version_unusable"
   | "playbook_unusable"
   | "thread_deleted"
+  | "thread_ended"
   | "scratch_space_unusable"
   | "tenant_deleted";
 /** Who carries out a Duty's work: exactly one of the three (#1659). */
@@ -144,7 +147,8 @@ export type Duty = DutyTarget & {
    *  space (#1274). */
   scratch_space_id?: string | null;
   watcher_next_at?: string | null;
-  status: "active" | "paused" | "stopped";
+  /** `ended`: the Thread that created it ended, so it never starts again. */
+  status: "active" | "paused" | "stopped" | "ended";
   halt: Halt | null;
   halted_at: string | null;
   halt_reason: string | null;
@@ -733,6 +737,10 @@ export const haltCopy: Record<Halt, { ja: string; en: string }> = {
   thread_deleted: {
     ja: "職務のスレッドが削除されたため停止しました",
     en: "Stopped: its Thread was deleted",
+  },
+  thread_ended: {
+    ja: "この職務を作ったスレッドが終わったため、終了しました",
+    en: "Ended with the Thread that created it",
   },
   scratch_space_unusable: {
     ja: "職務のスクラッチスペースが使えなくなったため停止しました",

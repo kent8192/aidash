@@ -321,7 +321,10 @@ impl AppDutyTemplate {
 				// a Watcher is part of the Duty.
 				if matches!(
 					trigger.kind,
-					TriggerKind::Webhook | TriggerKind::Watcher | TriggerKind::ConductorResult
+					TriggerKind::Webhook
+						| TriggerKind::Watcher
+						| TriggerKind::ConductorResult
+						| TriggerKind::ThreadResult
 				) {
 					return Err(Error::Invalid(
 						"a template cannot set up a webhook or a watcher trigger".into(),

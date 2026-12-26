@@ -1844,6 +1844,91 @@ async fn cancelling_a_holder_records_orphaned_work_without_host_return(
 	assert_eq!(read["results"], json!([]));
 }
 
+/// A team Aidash stops because its holder ended lets go of its Duties as one the
+/// Conductor stops does, while the Root Task goes on (#1659, ADR 0266).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_team_that_loses_its_holder_ends_its_duty_seats(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// Arrange: a team that waits for the Watcher of its own Duty.
+	let (scenario, root) = parked_conductor(&fixture).await;
+	let mut plan = source_plan();
+	plan["operations"][0]["task"]["topology"]["duties"] = json!([{
+		"kind":"seat","id":"arrivals","why":"It watches for the report.","duty":{
+			"title":"Report watch","mission":"Watch for the report.",
+			"agent":{"id":"research","version":"1.0.0"},
+			"watcher":{"script":{"language":"python","source":"print('{}')"},"every_seconds":3600}},
+		"wait":{"condition":"The report arrived.","matches":{"state":"arrived"}},
+	}]);
+	let applied = StepAuthority::begin(&scenario.runtime, &root)
+		.await
+		.unwrap()
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_apply",
+			json!({"document":plan.to_string()}),
+			"plan-with-a-duty",
+		)
+		.await
+		.unwrap();
+	assert_eq!(applied["violations"], json!([]), "{applied}");
+	let card = scenario.card().await;
+	let wait = &card["task_plan"]["observations"][0];
+	assert_eq!(wait["released"], false, "{card}");
+	let duty = wait["duty_id"].as_str().unwrap().to_owned();
+
+	// Act: the holder ends without returning its work.
+	let holder: Uuid = serde_json::from_value(applied["team_tasks"][0].clone()).unwrap();
+	let holder = run_of(&scenario, holder).await;
+	let (status, stopped) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/executions/{}/control", holder.id),
+		json!({"action":"cancel"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{stopped}");
+	let harness = worker(&scenario);
+	for _ in 0..50 {
+		let card = scenario.card().await;
+		if card["task_plan"]["plan"]["entries"]["source"]["execution"] == "failed" {
+			break;
+		}
+		tick(&harness).await;
+	}
+	pass(&scenario.runtime, Utc::now()).await.unwrap();
+
+	// Assert
+	let card = scenario.card().await;
+	assert_eq!(
+		card["task_plan"]["plan"]["entries"]["source"]["execution"], "failed",
+		"{card}"
+	);
+	assert_eq!(
+		card["task_plan"]["observations"][0]["released"], true,
+		"{card}"
+	);
+	let (status, ended) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/duties/{duty}"),
+	)
+	.await;
+	assert_eq!(status, 200, "{ended}");
+	assert_eq!(ended["duty"]["halt"], "thread_ended", "{ended}");
+	let task = scenario
+		.runtime
+		.store
+		.task(&TEST_FIXTURE, root.task_id)
+		.await
+		.unwrap();
+	assert!(!task.status.is_terminal(), "{:?}", task.status);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn orphaned_work_with_an_empty_answer_overrides_a_done_declaration(

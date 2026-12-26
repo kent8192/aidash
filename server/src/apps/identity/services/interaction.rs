@@ -170,6 +170,8 @@ pub(crate) enum StartPlaybooks<'a> {
 	Chosen {
 		items: &'a [aidash_domain::registry::EntityRef],
 		use_: aidash_domain::threads::playbooks::PlaybookUse,
+		/// Their choice for each standing Duty a Playbook leaves open (#1659).
+		standing_duties: aidash_domain::threads::playbooks::StandingDuties,
 	},
 	/// The Tenant Configurator's fixed team.
 	Configurator,
@@ -217,7 +219,7 @@ pub(crate) async fn conducted(
 	use aidash_domain::threads::playbooks::{PlaybookUse, ThreadPlaybooks};
 	// The choice's shape is checked before anything is written: a Thread runs
 	// one Playbook as written or one to three adapted.
-	if let StartPlaybooks::Chosen { items, use_ } = &playbooks {
+	if let StartPlaybooks::Chosen { items, use_, .. } = &playbooks {
 		match use_ {
 			PlaybookUse::AsWritten if items.len() != 1 => {
 				return Err(Error::Invalid(
@@ -280,17 +282,21 @@ pub(crate) async fn conducted(
 			StartPlaybooks::Chosen {
 				items,
 				use_: PlaybookUse::AsWritten,
+				standing_duties,
 			} => {
-				super::execution::conductor::pin(access, f, thread.id, &items[0]).await?;
+				let record =
+					ThreadPlaybooks::as_written(items[0].clone()).choosing(standing_duties.clone());
+				super::execution::conductor::pin(access, f, thread.id, record).await?;
 			}
 			StartPlaybooks::Chosen {
 				items,
 				use_: PlaybookUse::Adapted,
+				standing_duties,
 			} => {
 				super::execution::conductor::choose_playbooks(
 					access,
 					thread.id,
-					&ThreadPlaybooks::adapted(items.to_vec()),
+					&ThreadPlaybooks::adapted(items.to_vec()).choosing(standing_duties.clone()),
 				)
 				.await?;
 			}

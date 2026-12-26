@@ -1,8 +1,10 @@
+import type { Duty } from "./duties-model";
 import { PlaybookAuthoringField } from "./topology/playbook-editor";
 import { PlaybookReading } from "./topology/playbook-view";
 import { startThread } from "./topology/api";
 import {
   editablePlaybook,
+  openDuties,
   openSeats,
   playbookViolations,
   violationsFromError,
@@ -165,6 +167,33 @@ export function RequestForm({
       ? editablePlaybook(chosenEntries[0].config)
       : null;
   const openSeatList = chosenDoc ? openSeats(chosenDoc) : [];
+  // A Playbook may leave a standing Duty for its user to choose (#1659).
+  const dutyChoices = chosenEntries.flatMap((entry) => {
+    const doc = editablePlaybook(entry.config);
+    return doc
+      ? openDuties(doc).map(({ key, duty }) => ({
+          playbook: entry.id,
+          key,
+          duty,
+        }))
+      : [];
+  });
+  const [standing, setStanding] = useState<Record<string, string>>({});
+  const standingKey = (playbook: string, key: string) =>
+    JSON.stringify([playbook, key]);
+  const standingDuties: Record<string, Record<string, string>> = {};
+  for (const { playbook, key } of dutyChoices) {
+    const duty = standing[standingKey(playbook, key)];
+    if (duty) (standingDuties[playbook] ??= {})[key] = duty;
+  }
+  const ownDuties = useQuery({
+    queryKey: ["duties", { kind: "mine" }, "choose", transportGeneration()],
+    enabled: !configurator && dutyChoices.length > 0,
+    queryFn: () => apiFetch<Duty[]>("/api/duties?scope=mine"),
+  });
+  const unchosenDuties = dutyChoices.filter(
+    ({ playbook, key }) => !standing[standingKey(playbook, key)],
+  );
   // "As written" is a person's choice, and only for one Playbook the host can
   // run without filling a seat (contract §3).
   const asWrittenBlocked =
@@ -178,7 +207,11 @@ export function RequestForm({
             ? t("playbookAsWrittenOpenSeat") +
               ": " +
               openSeatList.map(([task, seat]) => task + "/" + seat).join(", ")
-            : "";
+            : unchosenDuties.length
+              ? t("playbookAsWrittenOpenDuty") +
+                ": " +
+                unchosenDuties.map(({ key }) => key).join(", ")
+              : "";
   const useMode =
     playbookUse === "as_written" && !asWrittenBlocked
       ? "as_written"
@@ -225,6 +258,9 @@ export function RequestForm({
                         ? {
                             playbooks: chosen.map(ref),
                             playbook_use: useMode,
+                            ...(Object.keys(standingDuties).length
+                              ? { standing_duties: standingDuties }
+                              : {}),
                           }
                         : {}),
                       scratch_space_id:
@@ -288,6 +324,32 @@ export function RequestForm({
           })}
         </fieldset>
       )}
+      {!configurator &&
+        dutyChoices.map(({ playbook, key, duty }) => (
+          <div key={standingKey(playbook, key)} className="grid gap-1">
+            <Field label={t("playbookChooseDuty") + " · " + key}>
+              <NativeSelect
+                value={standing[standingKey(playbook, key)] ?? ""}
+                onChange={(event) =>
+                  setStanding({
+                    ...standing,
+                    [standingKey(playbook, key)]: event.target.value,
+                  })
+                }
+              >
+                <option value="">{t("playbookDutyLater")}</option>
+                {(ownDuties.data ?? [])
+                  .filter((own) => own.status === "active")
+                  .map((own) => (
+                    <option key={own.id} value={own.id}>
+                      {own.title}
+                    </option>
+                  ))}
+              </NativeSelect>
+            </Field>
+            <Hint>{duty.description || duty.why}</Hint>
+          </div>
+        ))}
       {chosen.length > 0 && (
         <fieldset className="grid gap-1">
           <legend>{t("playbookUse")}</legend>
