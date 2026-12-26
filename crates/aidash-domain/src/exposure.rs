@@ -407,6 +407,18 @@ impl ExposureState {
 		self.rewrite_head();
 		dropped
 	}
+	/// Apply a persisted `"exposure_update"` value from a saved session or
+	/// conversation, tolerating retired pre-0138 `{"unload":{"alias":...}}`
+	/// receipts (ADR 0272) while still rejecting unknown variants or malformed data.
+	pub fn apply_stored_update(&mut self, value: serde_json::Value) -> Result<()> {
+		match serde_json::from_value::<PendingUpdateCompat>(value)? {
+			PendingUpdateCompat::Load(loaded) => self.apply(&ExposureUpdate::Load(loaded)),
+			PendingUpdateCompat::Unload { alias } => {
+				self.loaded.retain(|item| item.alias != alias);
+			}
+		}
+		Ok(())
+	}
 	/// Record a Load result of the current response for the next request.
 	pub fn stage(&mut self, update: ExposureUpdate) {
 		self.pending.push(update);

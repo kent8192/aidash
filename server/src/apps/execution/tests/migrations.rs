@@ -8576,7 +8576,11 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 			"name": {"en": "Legacy deferred agent"},
 			"description": {"en": "Carries pre-0138 budgets and unload binding"},
 			"schema": {},
-			"binding_normalization": {"bindings": []},
+			"binding_normalization": {
+				"schema_version": 1,
+				"registry_deployment": "aidash://fixture",
+				"bindings": []
+			},
 			"config": {
 				"model": {"id": "fixture-model", "version": "1.0.0"},
 				"instructions": "Assist.",
@@ -8723,7 +8727,7 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 	.unwrap();
 	tx.commit().await.unwrap();
 
-	for row in [reg_row, mkt_row, req_row, draft_row] {
+	for row in [&reg_row, &mkt_row, &req_row, &draft_row] {
 		assert!(row.get("binding_normalization").is_none(), "{row}");
 		let cfg = &row["config"];
 		assert_eq!(cfg["exposure"], json!({"version": "deferred@1"}));
@@ -8731,6 +8735,31 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 		assert_eq!(bindings.len(), 1, "{cfg}");
 		assert_eq!(bindings[0]["target"]["id"], "aidash.file_read");
 	}
+
+	// Active/waiting Run digest preservation (ADR 0272): feeding the exact row
+	// rewritten by PostgreSQL migration 0138 through `as_pinned` preserves the
+	// pre-0138 pinned digest across execution guard and federation rechecks.
+	let saved_legacy: aidash_domain::registry::Entry =
+		serde_json::from_value(legacy_agent("legacy-agent")).unwrap();
+	let migrated_legacy: aidash_domain::registry::Entry = serde_json::from_value(reg_row).unwrap();
+	let saved_digest =
+		aidash_domain::registry::rules::digest(&serde_json::to_value(&saved_legacy).unwrap());
+	let aligned = aidash_domain::registry::bindings::memory_defaults::as_pinned(
+		migrated_legacy.clone(),
+		&saved_legacy,
+	);
+	assert_eq!(
+		aidash_domain::registry::rules::digest(&serde_json::to_value(&aligned).unwrap()),
+		saved_digest
+	);
+	let mut copied_norm = migrated_legacy;
+	copied_norm.binding_normalization = saved_legacy.binding_normalization.clone();
+	let aligned_guard =
+		aidash_domain::registry::bindings::memory_defaults::as_pinned(copied_norm, &saved_legacy);
+	assert_eq!(
+		aidash_domain::registry::rules::digest(&serde_json::to_value(&aligned_guard).unwrap()),
+		saved_digest
+	);
 
 	// Cell move / shared refresh / restore compatibility (ADR 0272): copying a
 	// pre-0138 Tenant's existing `aidash.capability_unload@1.0.0` tool row into a

@@ -854,6 +854,74 @@ pub fn canonical_registration_value(value: &Value) -> Value {
 	canonical
 }
 
+/// Applies the exact JSON rewrite of PostgreSQL migration
+/// `registry/0138_retire_exposure_budgets_and_unload` to a serialized Agent
+/// `Entry`: strips the three retired deferred budget keys and any explicit
+/// `aidash.capability_unload` binding, and clears `binding_normalization` only
+/// when `config` actually changed.
+pub(crate) fn retire_exposure_budgets_0138_value(entry: &Value) -> Value {
+	let mut rewritten = entry.clone();
+	let Some(obj) = rewritten.as_object_mut() else {
+		return rewritten;
+	};
+	if obj.get("kind").and_then(Value::as_str) != Some("agent") {
+		return rewritten;
+	}
+	let Some(config) = obj.get_mut("config").and_then(Value::as_object_mut) else {
+		return rewritten;
+	};
+	if let Some(exposure) = config.get_mut("exposure").and_then(Value::as_object_mut)
+		&& exposure.get("version").and_then(Value::as_str) == Some("deferred@1")
+	{
+		for retired in ["metadata_bytes", "schema_bytes", "skill_bytes"] {
+			exposure.remove(retired);
+		}
+	}
+	if let Some(bindings) = config.get_mut("bindings").and_then(Value::as_array_mut) {
+		bindings.retain(|binding| {
+			binding
+				.get("target")
+				.and_then(|target| target.get("id"))
+				.and_then(Value::as_str)
+				!= Some("aidash.capability_unload")
+		});
+	}
+	if rewritten != *entry
+		&& let Some(obj) = rewritten.as_object_mut()
+	{
+		obj.remove("binding_normalization");
+	}
+	rewritten
+}
+
+/// Whether `current` is the exact result of migration 0138 rewriting `saved`
+/// (with `binding_normalization` either cleared by 0138 or copied back from
+/// `saved` by `authorization::execution::guard::check_binding`). Any other
+/// difference in `current` returns `false`, preserving tamper detection.
+pub(crate) fn is_migrated_0138_agent(current: &Entry, saved: &Entry) -> bool {
+	if current.kind != "agent" || saved.kind != "agent" || current == saved {
+		return false;
+	}
+	if current.binding_normalization.is_some()
+		&& current.binding_normalization != saved.binding_normalization
+	{
+		return false;
+	}
+	let (Ok(saved_val), Ok(mut current_val)) =
+		(serde_json::to_value(saved), serde_json::to_value(current))
+	else {
+		return false;
+	};
+	let expected = retire_exposure_budgets_0138_value(&saved_val);
+	if expected == saved_val {
+		return false;
+	}
+	if let Some(obj) = current_val.as_object_mut() {
+		obj.remove("binding_normalization");
+	}
+	current_val == expected
+}
+
 /// The Skill tool that `target` names, at the version that selects a pinned
 /// Skill by `skill_id` (#1844). Bundle members resolve through this too: a
 /// Bundle published earlier must not bring back a loader that needs a digest

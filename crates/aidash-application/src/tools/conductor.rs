@@ -450,23 +450,6 @@ pub(super) fn builtins() -> impl Iterator<Item = Builtin> {
 pub(super) fn team_tools() -> impl Iterator<Item = Builtin> {
 	aidash_domain::topology::team::TOOLS.iter().map(|&name|{
         let text=json!({"type":"string","minLength":1});
-        let item_spec = json!({
-            "oneOf": [
-                {"type": "string", "minLength": 1},
-                {
-                    "type": "object",
-                    "required": ["item_id", "instruction"],
-                    "properties": {
-                        "item_id": {"type": "string", "minLength": 1, "maxLength": 128},
-                        "instruction": {"type": "string", "minLength": 1},
-                        "inputs": {"type": "array", "items": inline_schema::<aidash_domain::topology::QueueItemInputValue>()},
-                        "completion_criteria": {"type": "string", "minLength": 1},
-                        "evidence_requirements": {"type":"array","items":inline_schema::<aidash_domain::topology::EvidenceRequirement>()}
-                    },
-                    "additionalProperties": false
-                }
-            ]
-        });
         let (description,mut properties,required)=match name {
             "ask"=>("Ask a Participant on a declared Thread and wait for the result. An outside Ask into a Work Queue is forbidden; use pass or queue_enqueue instead.",json!({"thread":text,"to":text,"content":text}),vec!["thread","to","content"]),
             "pass"=>("Pass held work along its declared routes. If you close a break/continue loop, set loop to continue to take its Back Passes or break to take its forward passes. Once its rounds are used up, only break is available and loop may be omitted. Omit loop elsewhere.",json!({"content":text,"loop":schemars::schema_for!(aidash_domain::topology::team::LoopChoice)}),vec!["content"]),
@@ -474,18 +457,7 @@ pub(super) fn team_tools() -> impl Iterator<Item = Builtin> {
             "write_note"=>("Write in a team Thread. Name the recipients on a named board.",json!({"thread":text,"named":{"type":"array","items":text},"content":text}),vec!["thread","content"]),
             "topology_request"=>("Ask the Conductor to change the Topology. To propose a Task Plan change, include the current revision and operations as JSON in task_plan.",json!({"reason":text,"task_plan":{"type":"object"}}),vec!["reason"]),
             "conductor_ask"=>("Ask the Conductor a question about your work that needs no change to the team, and wait for the answer. Use topology_request to ask for a change.",json!({"question":text}),vec!["question"]),
-            "queue_enqueue"=>("Enqueue a wave of structured Task items into a named Work Queue you feed and wait for its aggregated manifest. Set final to true to hand off held work on admission instead of keeping it for another wave (default false). Not available inside a Work Queue Item.",json!({
-                "queue":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,63}$"},
-                "wave":{"type":"string","minLength":1,"maxLength":64},
-                "items":{"type":"array","minItems":1,"items":item_spec},
-                "source":{
-                    "oneOf":[
-                        {"type":"object","required":["manifest_path"],"properties":{"manifest_path":text},"additionalProperties":false},
-                        {"type":"object","required":["glob"],"properties":{"glob":text},"additionalProperties":false}
-                    ]
-                },
-                "final":{"type":"boolean","default":false,"description":"Default false: keep held work to submit additional waves. Set true to relinquish held work atomically on admission while still receiving its manifest."}
-            }),vec!["queue"]),
+            "queue_enqueue"=>("Enqueue a wave of structured Task items into a named Work Queue you feed and wait for its aggregated manifest. Set final to true to hand off held work on admission instead of keeping it for another wave (default false). Not available inside a Work Queue Item.",queue_enqueue_properties(),vec!["queue"]),
             "queue_delivery_read"=>("Read the Ask Evidence, decision state, and version for one Work Queue delivery reference. Returns authorized Ask verification status and replies without exposing private transcripts.",json!({
                 "delivery_ref":{"type":"string","format":"uuid","pattern":"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$","description":"UUID delivery_ref from the Work Queue delivery notice."}
             }),vec!["delivery_ref"]),
@@ -564,7 +536,9 @@ pub fn narrow_team_specification(
 			}
 		}
 		"queue_enqueue" => {
-			spec.parameters = compact_queue_enqueue_parameters();
+			if spec.parameters == current_queue_enqueue_parameters() {
+				spec.parameters = compact_queue_enqueue_parameters();
+			}
 		}
 		"queue_delivery_read" | "queue_delivery_decide" => {
 			if let Some(delivery_ref) =
@@ -576,6 +550,52 @@ pub fn narrow_team_specification(
 		_ => {}
 	}
 	spec
+}
+
+fn queue_enqueue_properties() -> serde_json::Value {
+	let text = json!({"type":"string","minLength":1});
+	let item_spec = json!({
+		"oneOf": [
+			{"type": "string", "minLength": 1},
+			{
+				"type": "object",
+				"required": ["item_id", "instruction"],
+				"properties": {
+					"item_id": {"type": "string", "minLength": 1, "maxLength": 128},
+					"instruction": {"type": "string", "minLength": 1},
+					"inputs": {"type": "array", "items": inline_schema::<aidash_domain::topology::QueueItemInputValue>()},
+					"completion_criteria": {"type": "string", "minLength": 1},
+					"evidence_requirements": {"type": "array", "items": inline_schema::<aidash_domain::topology::EvidenceRequirement>()}
+				},
+				"additionalProperties": false
+			}
+		]
+	});
+	json!({
+		"queue": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
+		"wave": {"type": "string", "minLength": 1, "maxLength": 64},
+		"items": {"type": "array", "minItems": 1, "items": item_spec},
+		"source": {
+			"oneOf": [
+				{"type": "object", "required": ["manifest_path"], "properties": {"manifest_path": text}, "additionalProperties": false},
+				{"type": "object", "required": ["glob"], "properties": {"glob": text}, "additionalProperties": false}
+			]
+		},
+		"final": {"type": "boolean", "default": false, "description": "Default false: keep held work to submit additional waves. Set true to relinquish held work atomically on admission while still receiving its manifest."}
+	})
+}
+
+/// Exact current (`1.2.0`) `queue_enqueue` declaration parameters before `$defs`
+/// compaction. Legacy pinned versions (such as `1.1.0` with string-only `inputs`)
+/// have a different parameter schema and are left untouched so model-facing specs
+/// never diverge from pinned dispatch validation.
+fn current_queue_enqueue_parameters() -> serde_json::Value {
+	json!({
+		"type": "object",
+		"properties": queue_enqueue_properties(),
+		"required": ["queue"],
+		"additionalProperties": false
+	})
 }
 
 /// Model-facing `queue_enqueue` parameters with shared `$defs` so
@@ -786,6 +806,18 @@ mod tests {
 			}),
 		)
 		.unwrap();
+
+		// Legacy pinned `queue_enqueue@1.1.0` (string-only inputs) must NOT be replaced
+		// with the current typed-input `$defs` schema.
+		let legacy_specs: std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> =
+			serde_json::from_str(include_str!(
+				"../registry/system/legacy/conducted_tool_specs.json"
+			))
+			.unwrap();
+		let legacy_enqueue = legacy_specs["queue_enqueue"].clone();
+		let narrowed_legacy = narrow_team_specification(legacy_enqueue.clone(), None);
+		assert_eq!(narrowed_legacy.parameters, legacy_enqueue.parameters);
+		assert!(narrowed_legacy.parameters.get("$defs").is_none());
 
 		for name in ["queue_delivery_read", "queue_delivery_decide"] {
 			let narrowed = narrow_team_specification(team[name].specification(), None);

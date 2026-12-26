@@ -259,7 +259,7 @@ pub fn replayed(conversation: &[Value]) -> Result<ExposureState> {
 		.filter(|content| content["outcome"] == EVALUATED)
 	{
 		if let Some(update) = content["result"].get("exposure_update") {
-			state.apply(&serde_json::from_value(update.clone())?);
+			state.apply_stored_update(update.clone())?;
 		}
 	}
 	Ok(state)

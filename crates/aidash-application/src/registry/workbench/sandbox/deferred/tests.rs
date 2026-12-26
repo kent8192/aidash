@@ -186,6 +186,30 @@ fn replay_uses_only_results_the_session_evaluated() {
 		["evaluated", "again"]
 	);
 	assert!(state.pending.is_empty());
+
+	// Pre-0138 sessions that called retired `capability_unload` remain continuable:
+	// unloading a previously loaded dynamic alias removes it from `loaded`, while
+	// unloading an eager/untracked alias is a no-op; unknown variants still error.
+	let with_historical_unloads = [
+		json!({"role":"tool","content":{"outcome":EVALUATED,"result":{"exposure_update":update("evaluated")}}}),
+		json!({"role":"tool","content":{"outcome":EVALUATED,"result":{"exposure_update":update("kept")}}}),
+		json!({"role":"tool","content":{"outcome":EVALUATED,"result":{"exposure_update":{"unload":{"alias":"evaluated"}}}}}),
+		json!({"role":"tool","content":{"outcome":EVALUATED,"result":{"exposure_update":{"unload":{"alias":"eager_tool"}}}}}),
+	];
+	let replayed_after_unload = replayed(&with_historical_unloads).unwrap();
+	assert_eq!(
+		replayed_after_unload
+			.loaded
+			.iter()
+			.map(|loaded| loaded.alias.as_str())
+			.collect::<Vec<_>>(),
+		["kept"]
+	);
+
+	let bogus = [
+		json!({"role":"tool","content":{"outcome":EVALUATED,"result":{"exposure_update":{"bogus":{"alias":"x"}}}}}),
+	];
+	assert!(replayed(&bogus).is_err());
 }
 
 #[test]

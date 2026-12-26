@@ -1380,3 +1380,118 @@ fn canonical_registration_value_ignores_normalization_and_retired_budgets_but_pr
 		canonical_registration_value(&skill_b)
 	);
 }
+
+#[test]
+fn as_pinned_preserves_digest_only_for_exact_0138_migrated_agents() {
+	use super::super::rules::digest;
+	let node = "aidash://node-a";
+	let saved_config = json!({
+		"model": {"id": "m", "version": "1.0.0"},
+		"instructions": "Work",
+		"exposure": {
+			"version": "deferred@1",
+			"metadata_bytes": 4096,
+			"schema_bytes": 16384,
+			"skill_bytes": 32768
+		},
+		"bindings": [
+			{
+				"kind": "tool",
+				"target": {"registry_deployment": node, "id": "aidash.capability_unload", "version": "1.0.0"},
+				"alias": "capability_unload",
+				"narrow": {}
+			},
+			{
+				"kind": "tool",
+				"target": {"registry_deployment": node, "id": "aidash.file_read", "version": "1.3.0"},
+				"alias": "file_read",
+				"narrow": {}
+			}
+		]
+	});
+	let mut saved: Entry = serde_json::from_value(json!({
+		"id": "agent",
+		"version": "1.0.0",
+		"kind": "agent",
+		"name": {"en": "Agent"},
+		"description": {"en": "Pre-0138 pinned agent"},
+		"schema": {},
+		"config": saved_config,
+	}))
+	.unwrap();
+	let normalized = AgentBindings::from_stored(saved.config.clone())
+		.unwrap()
+		.normalize(node)
+		.unwrap();
+	saved.binding_normalization = Some(AgentNormalization {
+		schema_version: BINDING_SCHEMA,
+		registry_deployment: node.into(),
+		bindings: normalized,
+	});
+	let saved_digest = digest(&serde_json::to_value(&saved).unwrap());
+
+	// Exact migration 0138 rewrite (binding_normalization cleared): matches saved digest.
+	let migrated_value = retire_exposure_budgets_0138_value(&serde_json::to_value(&saved).unwrap());
+	let migrated: Entry = serde_json::from_value(migrated_value).unwrap();
+	assert!(migrated.binding_normalization.is_none());
+	let aligned = memory_defaults::as_pinned(migrated.clone(), &saved);
+	assert_eq!(
+		digest(&serde_json::to_value(&aligned).unwrap()),
+		saved_digest
+	);
+
+	// Guard path (`check_binding` copies saved.binding_normalization back before calling as_pinned).
+	let mut with_copied_norm = migrated.clone();
+	with_copied_norm.binding_normalization = saved.binding_normalization.clone();
+	let aligned_guard = memory_defaults::as_pinned(with_copied_norm, &saved);
+	assert_eq!(
+		digest(&serde_json::to_value(&aligned_guard).unwrap()),
+		saved_digest
+	);
+
+	// Any caller-authored mutation (e.g. instructions or model) must NOT match saved digest.
+	let mut tampered = migrated.clone();
+	tampered.config["instructions"] = json!("Tampered instructions");
+	let unaligned = memory_defaults::as_pinned(tampered.clone(), &saved);
+	assert_eq!(unaligned, tampered);
+	assert_ne!(
+		digest(&serde_json::to_value(&unaligned).unwrap()),
+		saved_digest
+	);
+
+	// A different binding_normalization must also NOT match.
+	let mut tampered_norm = migrated.clone();
+	tampered_norm.binding_normalization = Some(AgentNormalization {
+		schema_version: BINDING_SCHEMA,
+		registry_deployment: node.into(),
+		bindings: vec![],
+	});
+	assert_eq!(
+		memory_defaults::as_pinned(tampered_norm.clone(), &saved),
+		tampered_norm
+	);
+
+	// An Agent untouched by 0138 (no budgets/unload) must not bypass digest verification.
+	let untouched_saved: Entry = serde_json::from_value(json!({
+		"id": "clean",
+		"version": "1.0.0",
+		"kind": "agent",
+		"name": {"en": "Clean"},
+		"description": {"en": "Untouched"},
+		"schema": {},
+		"config": {
+			"model": {"id": "m", "version": "1.0.0"},
+			"instructions": "Work",
+			"exposure": {"version": "deferred@1"}
+		}
+	}))
+	.unwrap();
+	let mut untouched_changed = untouched_saved.clone();
+	untouched_changed
+		.description
+		.insert("en".into(), "Changed".into());
+	assert_eq!(
+		memory_defaults::as_pinned(untouched_changed.clone(), &untouched_saved),
+		untouched_changed
+	);
+}
