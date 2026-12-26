@@ -87,6 +87,27 @@ class AcceptanceTests(unittest.TestCase):
             self.assertIsNone(limits["previous_input_ceiling"])
             self.assertIsNone(limits["reads_needed_beyond_previous_input"])
 
+    def test_cache_breakdown_keeps_image_rewrites_separate_from_other_work(self):
+        row = self.rows[0]
+        first = row["records"][0]
+        first.update(cache_diagnostic={"cause": "initial"})
+        second = dict(first, attempt_id="next", observation="continuation",
+                      cache_diagnostic=dict(previous=first["attempt_id"],
+                                            previous_input_tokens=first["input_tokens"],
+                                            cause="image_compaction"))
+        row["attempts"].append("next")
+        row["records"].append(second)
+        arm = self.score()["arms"][row["job"]["arm"]]
+        groups = arm["cache_breakdown"]
+        self.assertEqual(sum(g["attempts"] for g in groups), arm["attempts"] - arm["pre_dispatch"])
+        image, = [g for g in groups if g["cause"] == "image_compaction"]
+        self.assertEqual(image["route"], first.get("route", row["job"]["route"]))
+        self.assertEqual(image["purpose"], "main")
+        self.assertEqual(image["attempts"], 1)
+        self.assertEqual(image["metrics"]["previous_input"]["denominator"], first["input_tokens"])
+        self.assertEqual(image["metrics"]["reuse"]["unknown"], 1)
+        self.assertEqual(image["charges"]["actual"], second["cost_nanocredits"])
+
     def test_previous_inputs_cross_check_the_dispatch_ledger_before_pooling(self):
         row = self.rows[0]
         first = row["records"][0]

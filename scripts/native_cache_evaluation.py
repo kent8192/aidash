@@ -347,6 +347,31 @@ def primary_routes(rows):
     return results
 
 
+def cache_breakdown(billed):
+    """Report dispatched attempts by actual route, purpose, Agent and recorded cause.
+
+    A cause identifies the rewrite the adapter observed. Other causes do
+    not prove the absence of image eviction. Keep missing evidence unknown.
+    Previous-input links were validated against the full ledger before grouping.
+    """
+    groups = defaultdict(list)
+    for record, row in billed:
+        agent = row["runs"][record["run_id"]] if record["run_id"] is not None else None
+        route = record.get("route", row["job"]["route"])
+        cause = settled_cache_evidence(record).get("cause") or "unknown"
+        groups[route, record["purpose"], agent, cause].append((record, row))
+
+    result = []
+    for key in sorted(groups, key=lambda key: tuple(value or "" for value in key)):
+        route, purpose, agent, cause = key
+        records = [record for record, _ in groups[key]]
+        charges = [costs(record, row["route"]["prices"]) for record, row in groups[key]]
+        result.append(dict(route=route, purpose=purpose, agent=agent, cause=cause,
+                           attempts=len(records), metrics=prefix_metrics(records),
+                           reuse_limits=reuse_limits(records), charges=charge_totals(charges)))
+    return result
+
+
 def summarize(rows):
     entries = [(r, dict(row, route=row["routes"][r.get("route", row["job"]["route"])]))
                for row in rows for r in row["records"]]
@@ -391,6 +416,7 @@ def summarize(rows):
                 unsupported=prefix_metrics([r for r, _ in unsupported]), by_workload=workloads,
                 by_route=all_routes, by_supported_model=models, by_primary_route=primary_routes(rows),
                 by_model=metric_groups(entries, lambda e: model_key(e[0]), map(model_key, routes.values())),
+                cache_breakdown=cache_breakdown(billed),
                 by_purpose=metric_groups(entries, lambda e: e[0]["purpose"]),
                 by_agent=metric_groups(owned, lambda e: e[1]["runs"][e[0]["run_id"]]),
                 by_run=metric_groups(owned, lambda e: e[0]["run_id"]),
