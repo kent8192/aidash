@@ -2736,12 +2736,29 @@ async fn multi_key_sort_paginates_in_postgresql_with_stable_nulls_last_semantics
 		.await
 		.unwrap();
 		let ts = base_time + Duration::seconds(offset_secs);
-		sqlx::query("UPDATE collection_records SET created_at = $2 WHERE id = $1")
-			.bind(rec.id)
-			.bind(ts)
-			.execute(env.driver())
+		let mut tx = env
+			.federation
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap())
 			.await
 			.unwrap();
+		let mut row = super::models::RecordRow::objects()
+			.filter(super::models::RecordRow::field_tenant().eq("acme".to_owned()))
+			.filter(super::models::RecordRow::field_node().eq(node.clone()))
+			.filter(super::models::RecordRow::field_collection_id().eq(ledger.id))
+			.filter(super::models::RecordRow::field_id().eq(rec.id))
+			.all_with_executor(tx.as_mut())
+			.await
+			.unwrap()
+			.pop()
+			.expect("inserted RecordRow");
+		row.created_at = ts;
+		super::models::RecordRow::objects()
+			.save_with_executor(tx.as_mut(), &row)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
 		rec.id
 	};
 
