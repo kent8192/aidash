@@ -586,7 +586,7 @@ async fn authority_refusal_cancels_blocked_progress_append_at_db_boundary_and_wa
 	});
 	let flusher1 = {
 		let buf = Arc::clone(&buf1);
-		let writer: Arc<dyn InferenceProgressWriter> = Arc::clone(&writer1);
+		let writer: Arc<dyn InferenceProgressWriter> = writer1.clone();
 		let run_id = c.run.id;
 		try_spawn_independent(CleanupOwner::AbortUnder(sup1.clone()), None, async move {
 			aidash_server::database::run_owner(aidash_server::database::run_root(
@@ -610,10 +610,11 @@ async fn authority_refusal_cancels_blocked_progress_append_at_db_boundary_and_wa
 		"committed-before-refusal"
 	);
 
-	// 2. Hold a real PostgreSQL row lock on task_executions so the isolated child DB
-	// append blocks inside Store::append_inference_progress -> fence(), independently
-	// close on authority refusal while blocked, await actual child disposal, then
-	// release the PG barrier: the uncommitted append must never commit or stream.
+	// 2. Hold a real PostgreSQL row lock on task_executions so the nested DB
+	// append blocks inside Store::append_inference_progress -> fence(), close
+	// on authority refusal while blocked, and require physical DB disposal to
+	// complete on `flusher1.join()` while `sup1` remains OPEN (without calling
+	// `sup1.abort_and_drain()`), BEFORE releasing the PG barrier.
 	let (barrier1, barrier1_pid) = lock_run_row(c.f.store.clone(), c.run.id).await;
 	buf1.offer(InferenceProgress::Text {
 		text: "blocked-uncommitted-canary".into(),
@@ -621,18 +622,75 @@ async fn authority_refusal_cancels_blocked_progress_append_at_db_boundary_and_wa
 	wait_blocked_on(pool.clone(), barrier1_pid, true).await;
 
 	buf1.close();
-	timeout(Duration::from_secs(2), flusher1.join())
+	timeout(Duration::from_secs(5), flusher1.join())
 		.await
-		.expect("flusher must exit promptly on refusal close");
-	// Wait for actual physical disposal of the aborted isolated DB child task.
-	timeout(Duration::from_secs(5), sup1.abort_and_drain())
-		.await
-		.expect("isolated DB child must dispose promptly");
+		.expect("flusher must exit and dispose nested DB append promptly on refusal close");
+	assert!(
+		!sup1.is_draining(),
+		"normal authority refusal must not require draining the Run supervisor"
+	);
 	wait_blocked_on(pool.clone(), barrier1_pid, false).await;
+	assert_eq!(
+		sup1.active_count(),
+		0,
+		"no nested DB child or disposal hold may remain after flusher1 joins"
+	);
 	barrier1.rollback().await.unwrap();
 
 	let texts_after_refusal = stored_texts(pool.clone(), c.run.id).await;
 	assert_eq!(texts_after_refusal, vec!["committed-before-refusal"]);
+	live.quiet(Duration::from_millis(400)).await;
+
+	// 2b. Deterministic pre-append barrier: pause after the parent takes the
+	// batch and before the append child polls the writer, close at the barrier,
+	// and verify zero DB row / zero SSE delta while prior committed output stays.
+	let sup_barrier = DrainSupervisor::new(11);
+	let buf_barrier = Arc::new(ProgressBuffer::withholding_text(Instant::now(), false));
+	let entered = Arc::new(tokio::sync::Notify::new());
+	let release = Arc::new(tokio::sync::Notify::new());
+	buf_barrier.pause_before_append_once(Arc::clone(&entered), Arc::clone(&release));
+	let writer_barrier = Arc::new(StoreWriter {
+		store: c.f.store.clone(),
+		run_id: c.run.id,
+		worker,
+		attempt: attempt1,
+	});
+	let flusher_barrier = {
+		let buf = Arc::clone(&buf_barrier);
+		let writer: Arc<dyn InferenceProgressWriter> = writer_barrier.clone();
+		let run_id = c.run.id;
+		try_spawn_independent(
+			CleanupOwner::AbortUnder(sup_barrier.clone()),
+			None,
+			async move {
+				aidash_server::database::run_owner(aidash_server::database::run_root(
+					async move |outside| {
+						buf.flush_with(outside, run_id, attempt1, writer, None)
+							.await;
+					},
+				))
+				.await;
+			},
+		)
+		.expect("spawn barrier flusher")
+	};
+	buf_barrier.offer(InferenceProgress::Text {
+		text: "pre-append-barrier-canary".into(),
+	});
+	timeout(Duration::from_secs(2), entered.notified())
+		.await
+		.expect("append child must reach pre-append barrier");
+	buf_barrier.close();
+	release.notify_one();
+	timeout(Duration::from_secs(2), flusher_barrier.join())
+		.await
+		.expect("flusher must exit promptly after pre-append refusal");
+	assert!(!sup_barrier.is_draining());
+	assert_eq!(sup_barrier.active_count(), 0);
+	assert_eq!(
+		stored_texts(pool.clone(), c.run.id).await,
+		vec!["committed-before-refusal"]
+	);
 	live.quiet(Duration::from_millis(400)).await;
 
 	// 3. Linearization point check: release the PG barrier BEFORE close() so the
@@ -659,7 +717,7 @@ async fn authority_refusal_cancels_blocked_progress_append_at_db_boundary_and_wa
 	});
 	let flusher2 = {
 		let buf = Arc::clone(&buf2);
-		let writer: Arc<dyn InferenceProgressWriter> = Arc::clone(&writer2);
+		let writer: Arc<dyn InferenceProgressWriter> = writer2.clone();
 		let run_id = c.run.id;
 		try_spawn_independent(CleanupOwner::AbortUnder(sup2.clone()), None, async move {
 			aidash_server::database::run_owner(aidash_server::database::run_root(
@@ -712,7 +770,7 @@ async fn authority_refusal_cancels_blocked_progress_append_at_db_boundary_and_wa
 	});
 	let flusher3 = {
 		let buf = Arc::clone(&buf3);
-		let writer: Arc<dyn InferenceProgressWriter> = Arc::clone(&writer3);
+		let writer: Arc<dyn InferenceProgressWriter> = writer3.clone();
 		let run_id = c.run.id;
 		try_spawn_independent(CleanupOwner::AbortUnder(sup3.clone()), None, async move {
 			aidash_server::database::run_owner(aidash_server::database::run_root(
@@ -744,7 +802,7 @@ async fn authority_refusal_cancels_blocked_progress_append_at_db_boundary_and_wa
 	});
 	let _flusher4 = {
 		let buf = Arc::clone(&buf4);
-		let writer: Arc<dyn InferenceProgressWriter> = Arc::clone(&writer4);
+		let writer: Arc<dyn InferenceProgressWriter> = writer4.clone();
 		let run_id = c.run.id;
 		try_spawn_independent(CleanupOwner::AbortUnder(sup4.clone()), None, async move {
 			aidash_server::database::run_owner(aidash_server::database::run_root(

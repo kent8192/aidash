@@ -92,6 +92,13 @@ struct Pending {
 	offered: bool,
 	finished: bool,
 	closed: bool,
+	/// Active scoped drain supervisor for the in-flight storage append. Sealed
+	/// synchronously by [`ProgressBuffer::close`] under this mutex so no append
+	/// admitted after refusal can reach storage or leave a nested DB task alive.
+	active_append: Option<aidash_application::task_group::DrainSupervisor>,
+	/// Optional one-shot test barrier fired at the start of the append child
+	/// task before checking closure or calling the writer.
+	before_append_barrier: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
 impl ProgressBuffer {
@@ -171,14 +178,27 @@ impl ProgressBuffer {
 		self.wake.notify_one();
 	}
 
+	/// Arm a one-shot barrier inside the append child task between taking a
+	/// batch in [`Self::flush_with`] and invoking the writer (tests only).
+	#[doc(hidden)]
+	pub fn pause_before_append_once(&self, entered: Arc<Notify>, release: Arc<Notify>) {
+		self.pending().before_append_barrier = Some((entered, release));
+	}
+
 	/// The Run may no longer publish this attempt's output. Drops what is
-	/// pending and every later offer, so the flusher stores nothing more.
+	/// pending and every later offer, and synchronously cancels/seals any
+	/// active append supervisor so no pending or nested DB write survives.
 	pub fn close(&self) {
-		let mut pending = self.pending();
-		pending.closed = true;
-		pending.items = Vec::new();
-		pending.bytes = 0;
-		drop(pending);
+		let active = {
+			let mut pending = self.pending();
+			pending.closed = true;
+			pending.items = Vec::new();
+			pending.bytes = 0;
+			pending.active_append.take()
+		};
+		if let Some(supervisor) = active {
+			supervisor.request_cancel_all();
+		}
 		self.closed.notify_waiters();
 		self.wake.notify_waiters();
 	}
@@ -238,6 +258,26 @@ impl ProgressBuffer {
 			Closed,
 			Appended(Result<()>),
 		}
+		struct CancelAppendOnDrop(Option<aidash_application::task_group::DrainSupervisor>);
+		impl Drop for CancelAppendOnDrop {
+			fn drop(&mut self) {
+				if let Some(supervisor) = self.0.take() {
+					supervisor.request_cancel_all();
+				}
+			}
+		}
+
+		let clear_active =
+			|this: &Self, expected: &aidash_application::task_group::DrainSupervisor| {
+				let mut pending = this.pending();
+				if pending
+					.active_append
+					.as_ref()
+					.is_some_and(|current| current.same_instance(expected))
+				{
+					pending.active_append = None;
+				}
+			};
 
 		let mut first = true;
 		loop {
@@ -255,31 +295,54 @@ impl ProgressBuffer {
 					return;
 				}
 			}
-			let (items, finished) = {
+			let (items, finished, barrier) = {
 				let mut pending = self.pending();
 				if pending.closed {
 					return;
 				}
 				pending.bytes = 0;
-				(std::mem::take(&mut pending.items), pending.finished)
+				let items = std::mem::take(&mut pending.items);
+				let barrier = if items.is_empty() {
+					None
+				} else {
+					pending.before_append_barrier.take()
+				};
+				(items, pending.finished, barrier)
 			};
 			let batch = bounded(items);
-			if self.pending().closed {
-				return;
-			}
 			let appended = if batch.is_empty() {
+				if self.pending().closed {
+					return;
+				}
 				Ok(())
 			} else {
-				let mut context = aidash_application::task_group::ChildContext::new();
+				// Linearize batch admission with `close()` under the buffer
+				// mutex. A `close()` before registration exits here without
+				// spawning; a `close()` after registration synchronously seals
+				// and cancels `append_sup`, preventing or aborting both the
+				// append child and any nested DB task (e.g. `try_isolated_root_scoped`)
+				// before `flush_with` returns while leaving the Run supervisor open.
+				let append_sup = aidash_application::task_group::DrainSupervisor::new(1);
+				{
+					let mut pending = self.pending();
+					if pending.closed {
+						return;
+					}
+					pending.active_append = Some(append_sup.clone());
+				}
+				let mut cancel_guard = CancelAppendOnDrop(Some(append_sup.clone()));
+				let mut watch_context = aidash_application::task_group::ChildContext::new();
 				if let Some(supervisor) = aidash_application::task_group::current_drain_supervisor()
 				{
-					context = context.abort_under(supervisor);
+					watch_context = watch_context.abort_under(supervisor);
 				}
+				let append_context = aidash_application::task_group::ChildContext::new()
+					.abort_under(append_sup.clone());
 				let mut race: aidash_application::TaskGroup<AppendRace> =
 					aidash_application::TaskGroup::new();
 				let watch_buf = Arc::clone(self);
 				if race
-					.try_spawn_with_context(outside, context.clone(), async move {
+					.try_spawn_with_context(outside, watch_context, async move {
 						let closed = watch_buf.closed.notified();
 						tokio::pin!(closed);
 						closed.as_mut().enable();
@@ -291,12 +354,23 @@ impl ProgressBuffer {
 					})
 					.is_err()
 				{
+					append_sup.abort_and_drain().await;
+					cancel_guard.0 = None;
+					clear_active(self, &append_sup);
 					return;
 				}
+				let append_buf = Arc::clone(self);
 				let append_writer = Arc::clone(&writer);
 				let append_scope = task_scope.clone();
 				if race
-					.try_spawn_with_context(outside, context, async move {
+					.try_spawn_with_context(outside, append_context, async move {
+						if let Some((entered, release)) = barrier {
+							entered.notify_one();
+							release.notified().await;
+						}
+						if append_buf.pending().closed {
+							return AppendRace::Closed;
+						}
 						let work = async move {
 							tokio::time::timeout(APPEND_TIMEOUT, append_writer.append(&batch))
 								.await
@@ -320,9 +394,18 @@ impl ProgressBuffer {
 					.is_err()
 				{
 					race.abort_and_join().await;
+					append_sup.abort_and_drain().await;
+					cancel_guard.0 = None;
+					clear_active(self, &append_sup);
 					return;
 				}
-				match race.join_first_unless_draining().await {
+				let outcome = race.join_first_unless_draining().await;
+				// Await physical disposal of the append child and any nested
+				// isolated DB tasks before clearing or returning.
+				append_sup.abort_and_drain().await;
+				cancel_guard.0 = None;
+				clear_active(self, &append_sup);
+				match outcome {
 					None => return,
 					Some(winner) => match winner.value {
 						AppendRace::Closed => return,

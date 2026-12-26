@@ -3692,6 +3692,7 @@ impl<'a> Executor<'a> {
 					) {
 						group.abort_and_join().await;
 						if let Some(fg) = flush_group {
+							progress.close();
 							fg.abort_and_join().await;
 						}
 						recheck.finish().await?;
@@ -3699,7 +3700,15 @@ impl<'a> Executor<'a> {
 					}
 					let winner = group.join_first_unless_draining().await;
 					if let Some(fg) = flush_group {
-						fg.abort_and_join().await;
+						// Close the buffer before joining so authority refusal and
+						// interruption run `flush_with`'s orderly close and nested
+						// DB disposal barrier instead of hard-aborting the flusher.
+						progress.close();
+						if winner.is_some() {
+							let _ = fg.join_first_unless_draining().await;
+						} else {
+							fg.abort_and_join().await;
+						}
 					}
 					let Some(winner) = winner else {
 						recheck.finish().await?;
