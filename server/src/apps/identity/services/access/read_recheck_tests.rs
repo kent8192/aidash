@@ -210,7 +210,8 @@ async fn fixture(database: DatabaseFixture, reads: usize) -> Fixture {
 	.unwrap()
 	.with_memory_recovery(Some(std::sync::Arc::new(ledger)));
 	let driver = store.pool.fixture_driver().clone();
-	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let home = aidash_domain::nodes::NodeAddress::derived(DEPLOYMENT, "acme");
+	let node = home.node.to_string();
 	sqlx::query("INSERT INTO tenants (name,personal,created_at,created_by_kind) VALUES ('acme',false,clock_timestamp(),'deployment_administrator')").execute(&driver).await.unwrap();
 	sqlx::query(
 		"INSERT INTO node_names (name,tenant,created_at) VALUES ($1,'acme',clock_timestamp())",
@@ -367,7 +368,7 @@ async fn fixture(database: DatabaseFixture, reads: usize) -> Fixture {
 					Expr::value(task),
 					Expr::value(thread),
 					Expr::value(node.as_str()),
-					Expr::value(DEPLOYMENT),
+					Expr::value(home.to_string()),
 					Expr::value("fixture"),
 					Expr::value("1.0.0"),
 					Expr::value("COMPLETED"),
