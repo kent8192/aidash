@@ -4078,6 +4078,74 @@ async fn conductor_that_read_a_members_notice(fixture: &Fixture) -> (Uuid, Uuid)
 	(member, publication)
 }
 
+/// Neither contributor owns the system's combined notice. A read missing from
+/// either contributor's ledger must stop the receiver's walk.
+#[rstest]
+#[tokio::test]
+async fn combined_notice_walks_each_contributor(#[future] database: DatabaseFixture) {
+	use crate::apps::workspaces::models::{Message as MessageRow, NewMessage, Publisher};
+	use aidash_domain::{agent_result::NoticeText, provenance::Audience};
+	let fixture = fixture(database.await, 1).await;
+	let authors = [finished_run(&fixture).await, finished_run(&fixture).await];
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	let texts = [NoticeText::unrecorded("wave").with_producers(authors)];
+	let message = MessageRow::publish_message(
+		&mut *tx,
+		NewMessage {
+			thread: fixture.thread,
+			sender: "system",
+			content: &texts[0].render(),
+			key: None,
+			publisher: Publisher::notice(&texts, None),
+			cause: None,
+		},
+		Audience::Run(fixture.run),
+	)
+	.await
+	.unwrap();
+	crate::apps::identity::models::AuthorizationRunRead::record_sources(
+		&mut *tx,
+		fixture.run,
+		fixture.thread,
+		&[("message".to_owned(), message.id)],
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert!(
+		fixture
+			.access()
+			.await
+			.run_reads_visible(fixture.run)
+			.await
+			.unwrap()
+	);
+	for author in authors {
+		let missing = Uuid::new_v4();
+		sqlx::query("INSERT INTO authorization_run_reads (run_id,tenant,thread_id,resource_kind,resource_id) VALUES ($1,'acme',$2,'message',$3)")
+			.bind(author).bind(fixture.thread).bind(missing).execute(fixture.driver()).await.unwrap();
+		assert!(
+			!fixture
+				.access()
+				.await
+				.run_reads_visible(fixture.run)
+				.await
+				.unwrap()
+		);
+		sqlx::query("DELETE FROM authorization_run_reads WHERE run_id=$1 AND resource_id=$2")
+			.bind(author)
+			.bind(missing)
+			.execute(fixture.driver())
+			.await
+			.unwrap();
+	}
+}
+
 #[rstest]
 #[tokio::test]
 async fn refresh_drops_an_interrupted_members_read_walk(#[future] database: DatabaseFixture) {

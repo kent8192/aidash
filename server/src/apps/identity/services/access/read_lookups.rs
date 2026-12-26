@@ -140,7 +140,7 @@ struct StateRows {
 	/// Each page Run's Run Inputs and outputs, so a walk of the page asks once.
 	ledgers: BTreeMap<Uuid, aidash_domain::provenance::Ledger>,
 	/// Recorded producers of every source a page Run read.
-	publication_producers: BTreeMap<(String, Uuid), Uuid>,
+	publication_producers: BTreeMap<(String, Uuid), Vec<Uuid>>,
 	registry_reads: BTreeMap<Uuid, Vec<StateRegistryRead>>,
 	definitions: Loaded<(String, String), Value>,
 	catalog_restrictions: Option<NodeEntries<Option<Value>>>,
@@ -495,7 +495,8 @@ struct StateRunInput {
 struct StatePublication {
 	resource_kind: String,
 	resource_id: Uuid,
-	producer_run_id: Uuid,
+	producer_run_id: Option<Uuid>,
+	relay_runs: Option<Vec<Uuid>>,
 }
 
 #[derive(Deserialize)]
@@ -766,7 +767,7 @@ impl Access {
 		&mut self,
 		run: Uuid,
 		sources: &[RecordedRead],
-	) -> Option<BTreeMap<(String, Uuid), Uuid>> {
+	) -> Option<BTreeMap<(String, Uuid), Vec<Uuid>>> {
 		let rows = self.current_state_rows()?;
 		rows.ledgers.get(&run)?;
 		Some(
@@ -776,7 +777,7 @@ impl Access {
 					let key = (kind.clone(), *id);
 					rows.publication_producers
 						.get(&key)
-						.map(|producer| (key, *producer))
+						.map(|runs| (key, runs.clone()))
 				})
 				.collect(),
 		)
@@ -1380,7 +1381,6 @@ impl Access {
 				Expr::col((Alias::new("item"), Alias::new("tenant")))
 					.eq(Expr::value(&self.identity.tenant)),
 			)
-			.and_where(Expr::col((Alias::new("item"), Alias::new("producer_run_id"))).is_not_null())
 			.and_where(
 				Expr::col((Alias::new("item"), Alias::new("resource_id"))).in_subquery(
 					Query::select()
@@ -1558,8 +1558,9 @@ impl Access {
 				StateBatchRow::RunInput(row) => run_inputs.push(row),
 				StateBatchRow::OwnOutput(row) => own_outputs.push(row),
 				StateBatchRow::Publication(row) => {
-					publication_producers
-						.insert((row.resource_kind, row.resource_id), row.producer_run_id);
+					let mut runs = row.relay_runs.unwrap_or_default();
+					runs.extend(row.producer_run_id);
+					publication_producers.insert((row.resource_kind, row.resource_id), runs);
 				}
 				StateBatchRow::DriveSource(row) => sources.push(StateSource {
 					run_id: row.run_id,

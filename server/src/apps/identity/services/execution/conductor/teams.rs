@@ -2179,7 +2179,7 @@ async fn deliver_queue_part(
 				sender: "system",
 				content: &content,
 				key: Some(&key),
-				publisher: producer.map_or(Publisher::System, Publisher::SystemRelay),
+				publisher: Publisher::notice(&texts, producer),
 				cause: state.cause(),
 			},
 			aidash_domain::provenance::Audience::Thread(thread),

@@ -157,12 +157,20 @@ impl Piece {
 		let mixed = words.windows(2).any(|pair| pair[0].by != pair[1].by);
 		let text = if aidash.is_empty() && !mixed {
 			let by = words.first().map_or(Writer::Unrecorded, |first| first.by);
+			let producers = words
+				.iter()
+				.flat_map(|said| said.producers.iter().copied())
+				.collect();
 			let text = words
 				.into_iter()
 				.map(|said| said.text)
 				.collect::<Vec<_>>()
 				.join("\n\n");
-			NoticeText::Words(Said { by, text })
+			NoticeText::Words(Said {
+				by,
+				text,
+				producers,
+			})
 		} else {
 			NoticeText::Work { aidash, words }
 		};
@@ -742,7 +750,7 @@ impl Work {
 			return Err("No delivered work is ready for this Participant.");
 		}
 		self.pieces.retain(|p| !ordinary(p));
-		Ok(self.wake(doc))
+		Ok(self.wake_after(doc, true))
 	}
 
 	pub fn handoff_to(&mut self, doc: &Topology, who: &str, text: &str) -> Vec<Notice> {
@@ -1826,6 +1834,10 @@ impl Work {
 	}
 
 	fn wake(&mut self, doc: &Topology) -> Vec<Notice> {
+		self.wake_after(doc, false)
+	}
+
+	fn wake_after(&mut self, doc: &Topology, released: bool) -> Vec<Notice> {
 		let edges = routes(doc);
 		let mut notices = vec![];
 		for p in &doc.participants {
@@ -1859,7 +1871,14 @@ impl Work {
 				.iter_mut()
 				.filter(|p| p.holder == id && !p.message.is_empty())
 			{
-				messages.push(piece.take_delivery(keep));
+				let text = piece.take_delivery(keep);
+				// A release has no posting Run. External seats split by the kept
+				// piece, other recipients need the authors in the released text.
+				messages.push(if released && !keep {
+					text.with_producers(piece.posted_by)
+				} else {
+					text
+				});
 				piece.release = None;
 				if keep || piece.delivery.is_some() {
 					self.releases += 1;

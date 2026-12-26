@@ -98,7 +98,7 @@ async fn load_journal_producers(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	tenant: &str,
 	sources: &[RecordedRead],
-) -> NativeResult<std::collections::BTreeMap<(String, Uuid), Uuid>> {
+) -> NativeResult<std::collections::BTreeMap<(String, Uuid), Vec<Uuid>>> {
 	let mut map = std::collections::BTreeMap::new();
 	if sources.is_empty() {
 		return Ok(map);
@@ -112,17 +112,31 @@ async fn load_journal_producers(
 		.collect();
 	for chunk in ids.chunks(CHUNK) {
 		let (sql, values) = Query::select()
-			.columns(["resource_kind", "resource_id", "producer_run_id"].map(Alias::new))
+			.columns(
+				[
+					"resource_kind",
+					"resource_id",
+					"producer_run_id",
+					"relay_runs",
+				]
+				.map(Alias::new),
+			)
 			.from(Alias::new(AuthorizationPublication::table_name()))
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 			.and_where(Expr::col("resource_id").is_in(chunk.iter().copied().map(Expr::value)))
-			.and_where(Expr::col("producer_run_id").is_not_null())
 			.build(PostgresQueryBuilder);
 		for row in tx.fetch_all(&sql, convert_values(values)).await? {
 			let kind: String = row.get("resource_kind").map_err(FrameworkError::from)?;
 			let id: Uuid = row.get("resource_id").map_err(FrameworkError::from)?;
-			let producer: Uuid = row.get("producer_run_id").map_err(FrameworkError::from)?;
-			map.insert((kind, id), producer);
+			let producer: Option<Uuid> =
+				row.get("producer_run_id").map_err(FrameworkError::from)?;
+			let relays: Option<Value> = row.get("relay_runs").map_err(FrameworkError::from)?;
+			let mut runs: Vec<Uuid> = relays
+				.map(serde_json::from_value)
+				.transpose()?
+				.unwrap_or_default();
+			runs.extend(producer);
+			map.insert((kind, id), runs);
 		}
 	}
 	Ok(map)
@@ -225,11 +239,7 @@ async fn build_scope_journal<S: JournalAccess>(scope: &mut S, run: Uuid) -> Resu
 			let walk_producer = !revoked
 				&& ledger.inputs.get(&content) == Some(&aidash_domain::provenance::Walk::Producer);
 			let mut producers: Vec<Uuid> = if walk_producer {
-				producers_map
-					.get(&(kind, id))
-					.copied()
-					.into_iter()
-					.collect()
+				producers_map.get(&(kind, id)).cloned().unwrap_or_default()
 			} else {
 				Vec::new()
 			};

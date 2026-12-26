@@ -241,6 +241,16 @@ async fn insert_publications(
 	thread: Uuid,
 	publications: &[Publication],
 ) -> Result<()> {
+	insert_with_relays(tx, tenant, thread, publications, &[]).await
+}
+
+async fn insert_with_relays(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	thread: Uuid,
+	publications: &[Publication],
+	relays: &[Uuid],
+) -> Result<()> {
 	let now = Utc::now();
 	for chunk in publications.chunks(256) {
 		let mut query = Query::insert();
@@ -253,6 +263,7 @@ async fn insert_publications(
 					"tenant",
 					"thread_id",
 					"producer_run_id",
+					"relay_runs",
 					"audience_scope",
 					"audience_id",
 					"subnode_handoff",
@@ -273,6 +284,10 @@ async fn insert_publications(
 				IntoValue::into_value(tenant),
 				IntoValue::into_value(thread),
 				IntoValue::into_value(publication.producer),
+				IntoValue::into_value(
+					(publication.content.kind == ContentKind::Message && !relays.is_empty())
+						.then(|| serde_json::json!(relays)),
+				),
 				IntoValue::into_value(scope),
 				IntoValue::into_value(audience),
 				IntoValue::into_value(publication.subnode_handoff),
@@ -398,7 +413,19 @@ pub(crate) async fn publish(
 	publication: &Publication,
 ) -> Result<Vec<InputEdge>> {
 	let tenant = parent_tenant(tx, "threads", "id", thread).await?;
-	publish_in_tenant(tx, &tenant, thread, publication, true).await
+	publish_in_tenant(tx, &tenant, thread, publication, true, &[]).await
+}
+
+/// A system message combining several Runs is no individual Run's own output.
+/// Every recipient must walk all contributors, including on later admission.
+pub(crate) async fn publish_message(
+	tx: &mut dyn TransactionExecutor,
+	thread: Uuid,
+	publication: &Publication,
+	relays: &[Uuid],
+) -> Result<Vec<InputEdge>> {
+	let tenant = parent_tenant(tx, "threads", "id", thread).await?;
+	publish_in_tenant(tx, &tenant, thread, publication, true, relays).await
 }
 
 /// A peer Task and Thread live at Home. Only the admitted Run and its Tenant
@@ -421,6 +448,7 @@ pub(crate) async fn publish_peer_task(
 			subnode_handoff: false,
 		},
 		false,
+		&[],
 	)
 	.await?;
 	// Only Run-addressed history can belong to a peer admission. Its Thread is
@@ -452,6 +480,7 @@ async fn publish_in_tenant(
 	thread: Uuid,
 	publication: &Publication,
 	local_thread: bool,
+	relays: &[Uuid],
 ) -> Result<Vec<InputEdge>> {
 	let stream = (local_thread
 		&& matches!(
@@ -465,9 +494,23 @@ async fn publish_in_tenant(
 		guard_thread(tx, thread).await?;
 	}
 	if let Some(ref events) = stream {
-		insert_publications(tx, tenant, thread, &[publication.clone(), events.clone()]).await?;
+		insert_with_relays(
+			tx,
+			tenant,
+			thread,
+			&[publication.clone(), events.clone()],
+			relays,
+		)
+		.await?;
 	} else {
-		insert_publications(tx, tenant, thread, std::slice::from_ref(publication)).await?;
+		insert_with_relays(
+			tx,
+			tenant,
+			thread,
+			std::slice::from_ref(publication),
+			relays,
+		)
+		.await?;
 	}
 	if !local_thread {
 		require_peer_publication(tx, tenant, thread, publication.content).await?;
@@ -546,11 +589,12 @@ async fn require_peer_publication(
 pub(crate) async fn published(
 	tx: &mut dyn TransactionExecutor,
 	content: Content,
-) -> Result<Option<Publication>> {
+) -> Result<Option<(Publication, Vec<Uuid>)>> {
 	let (sql, values) = Query::select()
 		.columns(
 			[
 				"producer_run_id",
+				"relay_runs",
 				"audience_scope",
 				"audience_id",
 				"subnode_handoff",
@@ -567,12 +611,20 @@ pub(crate) async fn published(
 	let scope: String = row.get("audience_scope").map_err(FrameworkError::from)?;
 	let audience: Uuid = row.get("audience_id").map_err(FrameworkError::from)?;
 	let subnode_handoff: bool = row.get("subnode_handoff").map_err(FrameworkError::from)?;
-	Ok(Some(Publication {
-		content,
-		producer: QueryRow::from_backend_row(row).get("producer_run_id"),
-		audience: parse_audience(&scope, audience)?,
-		subnode_handoff,
-	}))
+	let relays: Option<serde_json::Value> = row.get("relay_runs").map_err(FrameworkError::from)?;
+	let relays = relays
+		.map(serde_json::from_value)
+		.transpose()?
+		.unwrap_or_default();
+	Ok(Some((
+		Publication {
+			content,
+			producer: QueryRow::from_backend_row(row).get("producer_run_id"),
+			audience: parse_audience(&scope, audience)?,
+			subnode_handoff,
+		},
+		relays,
+	)))
 }
 
 async fn stored_producer(

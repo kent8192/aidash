@@ -1843,3 +1843,8 @@ settings on a non-home replica or multi-Cell Tenant without exposing placement t
 and the `cell_notice_tenant_settings` trigger so changes to the five replicated
 `tenants` setting columns advance `cell_home_revisions` for replica refresh
 (ADR 0198). Reversing it drops those triggers and functions.
+
+`identity/0203_relay_runs` (after `identity/0202_tenant_home_local`, #2205)
+records the contributing Runs of combined system notices on their publication.
+Existing rows retain their single producer. Upgrade all readers before enabling
+new writers. Reversing the migration drops this lineage.

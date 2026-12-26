@@ -321,6 +321,44 @@ fn an_external_agent_seat_gets_each_ask_apart_and_can_be_asked_again() {
 	);
 }
 
+#[test]
+fn final_enqueue_releases_every_waiting_author_at_a_join() {
+	let doc = flow(
+		&["hub", "a", "b", "feeder", "join"],
+		&["hub"],
+		&["join"],
+		&[],
+		&[
+			("hub", "a"),
+			("hub", "b"),
+			("hub", "feeder"),
+			("a", "join"),
+			("b", "join"),
+			("feeder", "join"),
+		],
+	);
+	let mut work = Work::default();
+	work.handoff(&doc, "start").unwrap();
+	work.pass(&doc, "hub", "fork", None, 32).unwrap();
+	let authors = [7, 8].map(uuid::Uuid::from_u128);
+	for (who, author) in ["a", "b"].into_iter().zip(authors) {
+		let pass = work.pass(&doc, who, "same", None, 32).unwrap();
+		assert!(pass.notices.is_empty());
+		work.record_author(pass.added, author);
+	}
+	let notices = work.release(&doc, "feeder").unwrap();
+	assert_eq!(notices.len(), 1);
+	assert_eq!(notices[0].recipient.as_deref(), Some("join"));
+	assert_eq!(
+		notices[0]
+			.messages
+			.iter()
+			.flat_map(crate::agent_result::NoticeText::producers)
+			.collect::<Vec<_>>(),
+		authors
+	);
+}
+
 /// Two seats can pass the same work on with the same text. Each text stays with the Run
 /// that wrote it, whoever sends the work to the seat, and however often.
 #[rstest::rstest]
