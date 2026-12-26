@@ -665,6 +665,62 @@ mod scoped_pair_composition {
 }
 use scoped_pair_composition::scoped_pair;
 
+#[rstest::rstest]
+#[tokio::test]
+async fn home_resume_releases_a_media_pause_before_the_receiver_runs_again(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	use aidash_application::{ports::ExecutionRecoveryStore, recovery::Pause};
+	use aidash_server::apps::execution::repositories::RecoveryRepository;
+
+	let p = scoped_pair;
+	p.step().await;
+	let lease = Uuid::new_v4();
+	let run = p.b.store.lease_run(lease, 180).await.unwrap().unwrap();
+	assert_eq!(run.id, p.admission);
+	assert_eq!(run.phase().as_str(), "THINKING");
+	let recovery = RecoveryRepository {
+		store: p.b.store.clone(),
+	};
+	recovery
+		.pause(&run, lease, "no verified media route", Pause::MediaRoute, None)
+		.await
+		.unwrap();
+	let paused = p.run().await;
+	assert_eq!(paused.control.as_str(), "PAUSED");
+	assert_eq!(paused.causes.wait_detail(), Some("no verified media route"));
+
+	// No worker can save another step between Resume and these reads.
+	let (status, resumed) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant),
+		json!({"action":"resume"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{resumed}");
+	let (status, listed) = request(
+		&p.aa,
+		&p.token,
+		"GET",
+		&format!("/api/tasks/{}/remote-executions", p.task),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{listed}");
+	for execution in [&resumed, &listed[0]["execution"]] {
+		assert_eq!(execution["control"], "ACTIVE", "{execution}");
+		assert_eq!(execution["phase"], "THINKING", "{execution}");
+		assert!(execution["causes"]["current_wait"].is_null(), "{execution}");
+	}
+	let stored = p.run().await;
+	assert_eq!(stored.control.as_str(), "ACTIVE");
+	assert!(stored.causes.current_wait.is_none());
+	assert_eq!(stored.stored_pending().unwrap(), paused.stored_pending().unwrap());
+	p.close().await;
+}
+
 /// The receiving Node starts a second Run while the first still holds its lease.
 #[rstest::rstest]
 #[tokio::test]

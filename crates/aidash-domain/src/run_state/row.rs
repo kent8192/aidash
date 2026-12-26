@@ -251,6 +251,15 @@ impl RunMetadata {
 	}
 }
 
+/// The independent changes to persist under the Run lock. A pause may end
+/// without changing the continuation, and a rewritten continuation may still wait.
+#[derive(Debug, Default)]
+pub struct ResumeUpdate {
+	pub pending: Option<Value>,
+	pub clear_current_wait: bool,
+	pub semantic_retry: Option<crate::semantic::Failure>,
+}
+
 impl RawRun {
 	/// Manual retry of a semantic or context pause clears its typed reason and
 	/// retry schedule while retaining the execution state. A pause after a Node
@@ -264,6 +273,11 @@ impl RawRun {
 		&self,
 		pause_id: Option<Uuid>,
 	) -> crate::Result<Option<Value>> {
+		Ok(self.resume_update(pause_id)?.pending)
+	}
+
+	/// Compute the entire control update before exposing the resumed Run.
+	pub fn resume_update(&self, pause_id: Option<Uuid>) -> crate::Result<ResumeUpdate> {
 		use crate::context::recovery::{Failure, SummaryScope};
 		let (state, mut recovery) = decode(self.phase, self.pending.clone())?;
 		if recovery.queue_hold_fenced {
@@ -292,36 +306,70 @@ impl RawRun {
 			recovery.manual_summary = Some(grant);
 		}
 		if self.control != RunControl::Paused {
-			return Ok(None);
+			return Ok(ResumeUpdate::default());
 		}
+		let semantic_retry = recovery.semantic_reason;
+		let released = recovery.release_pause(&state, &self.causes);
+		Ok(ResumeUpdate {
+			pending: released
+				.rewrite_pending
+				.then(|| encode(&state, &recovery))
+				.transpose()?,
+			clear_current_wait: released.clear_current_wait,
+			semantic_retry,
+		})
+	}
+}
+
+#[derive(Default)]
+pub(super) struct ReleasedPause {
+	pub rewrite_pending: bool,
+	pub clear_current_wait: bool,
+}
+
+impl RecoveryState {
+	/// Apply the recovery changes shared by the control writer and state machine.
+	pub(super) fn release_pause(&mut self, state: &RunState, causes: &RunCauses) -> ReleasedPause {
 		// Resuming lifts the refusal, so the call is paused on no longer. Declined calls stay
 		// until the worker has answered them.
-		let egress = std::mem::take(&mut recovery.egress_budget_paused);
-		let repeated = recovery.repeated_refusal.take().is_some();
-		let had_call = recovery.paused_call.take().is_some();
-		let had_outage = recovery.outage.take().is_some();
-		let had_suspension = recovery.account_suspension_epoch.take().is_some();
-		if recovery.semantic_reason.is_some() || recovery.context_reason.is_some() {
-			recovery.retry = None;
-			recovery.semantic_reason = None;
-			recovery.context_reason = None;
-			recovery.context_retry_intervention = None;
-			recovery.summary_exhaustion = None;
-			recovery.decision_cycle = recovery.decision_cycle.saturating_add(1);
-			recovery.decider_retry = 0;
-			recovery.node_retry = 0;
-			Ok(Some(encode(&state, &recovery)?))
-		} else if self.control == RunControl::Paused && recovery.node_retry > 0 {
+		let egress = std::mem::take(&mut self.egress_budget_paused);
+		let repeated = self.repeated_refusal.take().is_some();
+		let had_call = self.paused_call.take().is_some();
+		let had_outage = self.outage.take().is_some();
+		let had_suspension = self.account_suspension_epoch.take().is_some();
+		let rewrite_pending = if self.semantic_reason.is_some() || self.context_reason.is_some() {
+			self.retry = None;
+			self.semantic_reason = None;
+			self.context_reason = None;
+			self.context_retry_intervention = None;
+			self.summary_exhaustion = None;
+			self.decision_cycle = self.decision_cycle.saturating_add(1);
+			self.decider_retry = 0;
+			self.node_retry = 0;
+			true
+		} else if self.node_retry > 0 {
 			// A pause after a Node did not answer (#751): resuming checks again
 			// with a fresh set of retries. It is not a Decider pause, so
 			// the decision cycle stays where it was.
-			recovery.retry = None;
-			recovery.node_retry = 0;
-			Ok(Some(encode(&state, &recovery)?))
-		} else if egress || repeated || had_call || had_outage || had_suspension {
-			Ok(Some(encode(&state, &recovery)?))
+			self.retry = None;
+			self.node_retry = 0;
+			true
 		} else {
-			Ok(None)
+			egress || repeated || had_call || had_outage || had_suspension
+		};
+		// A manual pause can overlay an independent wait, including a retry
+		// in THINKING. Consult its resolver after applying any retry reset.
+		let clear_current_wait = causes.current_wait.as_ref().is_some_and(|wait| match wait.kind {
+			WaitKind::IdentityStatus | WaitKind::AccountSuspended => true,
+			WaitKind::Budget if egress => true,
+			_ => matches!(
+				RunActivity::derive(state, self, RunControlState::Active, None),
+				RunActivity::Runnable
+			),
+		});
+		ReleasedPause {
+			rewrite_pending,
+			clear_current_wait,
 		}
 	}
 }

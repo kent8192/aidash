@@ -666,6 +666,76 @@ fn safety_stop_supersedes_system_pause_and_preserves_generation_transition() {
 }
 
 #[test]
+fn resume_drops_only_the_released_wait_and_retains_live_resolvers() {
+	let resume = |mut slot: RunSlot| {
+		slot.control = RunControl::Paused;
+		slot.lease_owner = None;
+		next(
+			slot,
+			RunEvent::ControlApplied {
+				action: RunControlAction::Resume,
+				source: ControlSource::Tenant,
+				detail: None,
+			},
+			now(),
+		)
+		.unwrap()
+	};
+	let mut slot = initial_slot();
+	slot.causes.wait(WaitKind::Person, "route unavailable", None);
+	slot.causes.last_transient_error = Some(TransientError::Provider);
+	slot.causes.terminal_cause = Some(TerminalCause::new(TerminalKind::CouldNot));
+	let resumed = resume(slot.clone());
+	assert!(resumed.effects.clear_current_wait);
+	assert!(resumed.slot.causes.current_wait.is_none());
+	assert_eq!(
+		resumed.slot.causes.last_transient_error,
+		slot.causes.last_transient_error
+	);
+	assert_eq!(resumed.slot.causes.terminal_cause, slot.causes.terminal_cause);
+
+	let mut retry = initial_slot();
+	retry
+		.causes
+		.wait(WaitKind::Provider, "retry", Some(TransientError::Provider));
+	retry.recovery.retry = Some(RetryState {
+		count: 1,
+		at: now(),
+		waits: 0,
+	});
+	let resumed = resume(retry.clone());
+	assert!(!resumed.effects.clear_current_wait);
+	assert!(!resumed.effects.clear_retry);
+	assert_eq!(resumed.slot.causes, retry.causes);
+	assert!(resumed.slot.recovery.retry.is_some());
+
+	for wait in [
+		WaitingState::Human {
+			request_id: Uuid::from_u128(2),
+			answer_by: None,
+			resume: ResumeState::Ready(Default::default()),
+		},
+		WaitingState::Approval {
+			approval: crate::run_state::ApprovalRef::Capability {
+				approval_id: Uuid::from_u128(3),
+			},
+			resume: Default::default(),
+		},
+		WaitingState::Timer {
+			wake_at: now(),
+			resume: ResumeState::Ready(Default::default()),
+		},
+	] {
+		let mut held = initial_slot();
+		held.causes.wait(WaitKind::Person, wait.reason(), None);
+		held.state = RunState::Waiting(Box::new(wait));
+		let resumed = resume(held.clone());
+		assert!(!resumed.effects.clear_current_wait);
+		assert_eq!(resumed.slot.causes, held.causes);
+	}
+}
+
+#[test]
 fn only_tenant_authority_lifts_a_safety_stop() {
 	let control = |slot: &RunSlot, action, source| {
 		next(

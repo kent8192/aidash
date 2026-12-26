@@ -6197,8 +6197,7 @@ tx.as_mut(),
 			)?;
 		}
 		let control = action.control();
-		let mut resumed_pending = None;
-		let mut semantic_retry = None;
+		let mut resume = aidash_domain::run_state::ResumeUpdate::default();
 		if action == RunControlAction::Resume {
 			let raw_row = {
 				let mut run_query = reinhardt::query::Query::select();
@@ -6217,13 +6216,12 @@ tx.as_mut(),
 				.await?
 			};
 			let raw: RawRun = crate::database::Record::decode(&raw_row)?;
-			resumed_pending = raw.resumed_pending_with_recompaction(manual_recompaction)?;
-			if manual_recompaction.is_some() && resumed_pending.is_none() {
+			resume = raw.resume_update(manual_recompaction)?;
+			if manual_recompaction.is_some() && resume.pending.is_none() {
 				return Err(Error::Conflict(
 					"run is not paused for manual recompaction".into(),
 				));
 			}
-			semantic_retry = raw.manual_semantic_retry()?;
 		}
 		// Control-plane updates are emitted by upgraded code and must remain
 		// available while a pre-upgrade worker lease is fenced by run_inputs.
@@ -6241,11 +6239,11 @@ tx.as_mut(),
 			vec![crate::database::lock_order::LockKey::Uuid(id)],
 			crate::database::lock_order::LockMode::NoKeyUpdate,
 			|update| {
-				update.value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(COALESCE(?::jsonb, pending))".to_owned(), vec![Expr::value(resumed_pending.clone()).into()],
+				update.value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(COALESCE(?::jsonb, pending))".to_owned(), vec![Expr::value(resume.pending).into()],
 						),
 					).value_expr(reinhardt::query::Alias::new("control"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(control.as_str()).into()],
 						),
-					).value_expr(reinhardt::query::Alias::new("causes"), SimpleExpr::CustomWithExpr("(CASE WHEN ?::jsonb IS NOT NULL OR (? = 'PAUSED' AND causes->'current_wait'->>'kind' = 'identity_status') THEN causes - 'current_wait' ELSE causes END)".to_owned(), vec![Expr::value(resumed_pending).into(), Expr::value(control.as_str()).into(),
+					).value_expr(reinhardt::query::Alias::new("causes"), SimpleExpr::CustomWithExpr("(CASE WHEN ? OR (? = 'PAUSED' AND causes->'current_wait'->>'kind' = 'identity_status') THEN causes - 'current_wait' ELSE causes END)".to_owned(), vec![Expr::value(resume.clear_current_wait).into(), Expr::value(control.as_str()).into(),
 							],
 						),
 					).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1"),
@@ -6307,7 +6305,7 @@ tx.as_mut(),
 		}
 		let thread =
 			(r.metadata.is_local(self.deployment.as_str())).then_some(r.metadata.thread_id);
-		if let Some(reason) = semantic_retry {
+		if let Some(reason) = resume.semantic_retry {
 			// An authorized manual retry of a semantic pause opens the Run's next
 			// Retry Cycle, so its memory operations get a fresh retry ledger while
 			// keeping their operation IDs and durable budgets (ADR 0057).
