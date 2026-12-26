@@ -6432,7 +6432,11 @@ async fn media_intake_keeps_task_carried_and_admitted_reference_pages(
 	let state = step_state(request);
 	assert_eq!(
 		state["url_intents"]["pages"],
-		json!(["https://example.org/task", "https://example.org/1", "https://example.org/2"])
+		json!([
+			"https://example.org/task",
+			"https://example.org/1",
+			"https://example.org/2"
+		])
 	);
 	let messages = state["run_messages"].as_array().unwrap();
 	assert_eq!(messages.len(), 1);
