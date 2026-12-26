@@ -961,7 +961,8 @@ async fn a_missing_isolated_pod_does_not_prove_cancellation() {
 	let cluster = Cluster::default();
 	let hold = Arc::new(Hold::default());
 	*cluster.hold_document.lock().unwrap() = Some(hold.clone());
-	let server = Server::start(&cluster, root.path()).await;
+	let server =
+		Server::start_with(&cluster, root.path(), json!({"disk_limit_percent": 100})).await;
 	let op = Uuid::new_v4();
 	let submission = extraction(op, b"document");
 	let worker = server.send("/v2/document-jobs", Some(&submission)).await;
@@ -973,13 +974,200 @@ async fn a_missing_isolated_pod_does_not_prove_cancellation() {
 	server.shutdown().await;
 	drop(worker);
 	hold.release();
-	let restarted = Server::start(&cluster, root.path()).await;
+	let restarted =
+		Server::start_with(&cluster, root.path(), json!({"disk_limit_percent": 100})).await;
 	assert_eq!(restarted.call("/v3/health", None).await["verified"], false);
 	assert_eq!(restarted.exchange(&cancel, Some(&json!({}))).await.0, 503);
 	assert_eq!(
 		restarted.call(&job, None).await["termination_confirmed"],
 		false
 	);
+}
+
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) {
+	std::fs::create_dir_all(dst).unwrap();
+	for entry in std::fs::read_dir(src).unwrap() {
+		let entry = entry.unwrap();
+		let from = entry.path();
+		let to = dst.join(entry.file_name());
+		if from.is_dir() {
+			copy_dir_recursive(&from, &to);
+		} else {
+			std::fs::copy(&from, &to).unwrap();
+		}
+	}
+}
+
+#[tokio::test]
+async fn scheduled_unstarted_pod_disappearance_after_cleanup_stays_unconfirmed_until_real_proof() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server =
+		Server::start_with(&cluster, root.path(), json!({"disk_limit_percent": 100})).await;
+	cluster.unstarted_isolated.store(true, Ordering::SeqCst);
+	let op = Uuid::new_v4();
+	let pod_name = format!("operation-{op}");
+	let submission = extraction(op, b"document");
+	let worker = server.send("/v2/document-jobs", Some(&submission)).await;
+
+	// Wait until the scheduled Pod (no container IDs, Pending) is registered.
+	let alloc_path = timeout(Duration::from_secs(5), async {
+		loop {
+			let dir = root.path().join("allocations");
+			if let Ok(entries) = std::fs::read_dir(&dir) {
+				for entry in entries.flatten() {
+					let path = entry.path();
+					if path.extension().is_some_and(|e| e == "json")
+						&& let Ok(text) = std::fs::read_to_string(&path)
+						&& let Ok(v) = serde_json::from_str::<Value>(&text)
+						&& v["operation_id"] == op.to_string()
+					{
+						return path;
+					}
+				}
+			}
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("allocation should be registered for scheduled unstarted Pod");
+	cluster.unstarted_isolated.store(false, Ordering::SeqCst);
+
+	// Force-delete the Pod between cleanup_ready write and the next GET.
+	*cluster.evict_on_delete.lock().unwrap() = Some(pod_name.clone());
+	let job = format!("/v2/document-jobs/{op}");
+	let cancel = format!("{job}/cancel");
+	assert_eq!(server.exchange(&cancel, Some(&json!({}))).await.0, 503);
+	let record: Value =
+		serde_json::from_str(&std::fs::read_to_string(&alloc_path).unwrap()).unwrap();
+	assert_eq!(record["cleanup_ready"], true);
+	assert_eq!(record["writer_stopped"], false);
+	assert_eq!(
+		server.call(&job, None).await["termination_confirmed"],
+		false
+	);
+
+	server.shutdown().await;
+	drop(worker);
+
+	// Restart must remain unconfirmed and keep admission closed.
+	let restarted =
+		Server::start_with(&cluster, root.path(), json!({"disk_limit_percent": 100})).await;
+	assert_eq!(restarted.call("/v3/health", None).await["verified"], false);
+	assert_eq!(restarted.exchange(&cancel, Some(&json!({}))).await.0, 503);
+	assert_eq!(
+		restarted.call(&job, None).await["termination_confirmed"],
+		false
+	);
+	restarted.shutdown().await;
+
+	// Once a real durable stop proof arrives, restart recovers admission and confirms cancel.
+	let mut proven: Value =
+		serde_json::from_str(&std::fs::read_to_string(&alloc_path).unwrap()).unwrap();
+	proven["writer_stopped"] = json!(true);
+	std::fs::write(&alloc_path, serde_json::to_vec(&proven).unwrap()).unwrap();
+	let recovered =
+		Server::start_with(&cluster, root.path(), json!({"disk_limit_percent": 100})).await;
+	assert_eq!(recovered.call("/v3/health", None).await["verified"], true);
+	let (status, body) = recovered.exchange(&cancel, Some(&json!({}))).await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(body["termination_confirmed"], true);
+	recovered.shutdown().await;
+}
+
+#[tokio::test]
+async fn crash_between_kube_create_and_allocation_registration_fails_closed_on_disappearance() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server =
+		Server::start_with(&cluster, root.path(), json!({"disk_limit_percent": 100})).await;
+	let hold = Cluster::arm(&cluster.pod_created);
+	let op = Uuid::new_v4();
+	let pod_name = format!("operation-{op}");
+	let submission = extraction(op, b"document");
+	let worker = server.send("/v2/document-jobs", Some(&submission)).await;
+
+	// Pause right after kube.create() succeeded and before register_allocation().
+	hold.entered().await;
+	assert!(cluster.pod(&pod_name).is_some());
+	assert!(
+		root.path()
+			.join(format!("isolated-intents/{op}.json"))
+			.exists(),
+		"create intent must be persisted before kube.create()"
+	);
+	let allocs = root.path().join("allocations");
+	let registered = std::fs::read_dir(&allocs)
+		.into_iter()
+		.flatten()
+		.flatten()
+		.any(|entry| {
+			std::fs::read_to_string(entry.path())
+				.ok()
+				.and_then(|text| serde_json::from_str::<Value>(&text).ok())
+				.is_some_and(|v| v["operation_id"] == op.to_string())
+		});
+	assert!(!registered, "allocation must not be registered yet");
+
+	// Snapshot disk state at crash point, then force-disappear the Pod.
+	let crash_root = tempfile::tempdir().unwrap();
+	copy_dir_recursive(root.path(), crash_root.path());
+	cluster.evict(&pod_name);
+	server.shutdown().await;
+	drop(worker);
+	hold.release();
+
+	let job = format!("/v2/document-jobs/{op}");
+	let cancel = format!("{job}/cancel");
+	let restarted = Server::start_with(
+		&cluster,
+		crash_root.path(),
+		json!({"disk_limit_percent": 100}),
+	)
+	.await;
+	assert_eq!(restarted.call("/v3/health", None).await["verified"], false);
+	assert_eq!(restarted.exchange(&cancel, Some(&json!({}))).await.0, 503);
+	let receipt = restarted.call(&job, None).await;
+	assert_eq!(receipt["termination_confirmed"], false);
+	assert_ne!(receipt["status"], "cancelled");
+	restarted.shutdown().await;
+
+	// Cancel before any create intent remains safely confirmed.
+	use base64::Engine as _;
+	let clean_root = tempfile::tempdir().unwrap();
+	let clean_cluster = Cluster::default();
+	let clean = Server::start_with(
+		&clean_cluster,
+		clean_root.path(),
+		json!({"disk_limit_percent": 100}),
+	)
+	.await;
+	let pre_op = Uuid::new_v4();
+	let mut staged = extraction(pre_op, b"hello world");
+	staged["chunk"] =
+		json!({"offset": 0, "data": base64::engine::general_purpose::STANDARD.encode(b"hello")});
+	let (status, body) = clean.exchange("/v2/document-jobs", Some(&staged)).await;
+	assert_eq!(status, 200, "{body}");
+	assert!(
+		!clean_root
+			.path()
+			.join(format!("isolated-intents/{pre_op}.json"))
+			.exists()
+	);
+	let pre_cancel = format!("/v2/document-jobs/{pre_op}/cancel");
+	let (status, cancelled) = clean.exchange(&pre_cancel, Some(&json!({}))).await;
+	assert_eq!(status, 200, "{cancelled}");
+	assert_eq!(cancelled["status"], "cancelled");
+	assert_eq!(cancelled["termination_confirmed"], true);
+	clean.shutdown().await;
+	let verified = Server::start_with(
+		&clean_cluster,
+		clean_root.path(),
+		json!({"disk_limit_percent": 100}),
+	)
+	.await;
+	assert_eq!(verified.call("/v3/health", None).await["verified"], true);
+	verified.shutdown().await;
 }
 
 #[tokio::test]

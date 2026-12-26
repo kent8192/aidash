@@ -118,8 +118,7 @@ impl State {
 			}
 			if let Ok(operation) = identity(&v["operation_id"]) {
 				let key = (operation, id);
-				if v["writer_stopped"] == true || v["unused"] == true || v["cleanup_ready"] == true
-				{
+				if v["writer_stopped"] == true || v["unused"] == true {
 					self.unconfirmed.remove(&key);
 				} else {
 					self.unconfirmed.insert(key);
@@ -696,11 +695,70 @@ impl Controller {
 			});
 			save(&path, &record)?;
 		}
+		if let Some(op) = name
+			.strip_prefix("operation-")
+			.and_then(|s| Uuid::parse_str(s).ok())
+		{
+			self.clear_isolated_create_intent(op)?;
+		}
 		Ok(Some(id))
 	}
 
-	/// A missing Pod is not a proof for an allocation still awaiting retirement.
+	fn isolated_intent_dir(&self) -> PathBuf {
+		self.root.join("isolated-intents")
+	}
+
+	fn isolated_intent_path(&self, operation: Uuid) -> PathBuf {
+		self.isolated_intent_dir().join(format!("{operation}.json"))
+	}
+
+	/// Persist a durable may-create intent before issuing Kubernetes `create()`
+	/// for an isolated Pod, so a crash before `register_allocation()` cannot
+	/// interpret missing allocation + missing Pod as proof that nothing started
+	/// (ADR 0237 / #2194).
+	pub(crate) fn record_isolated_create_intent(&self, operation: Uuid) -> anyhow::Result<()> {
+		let path = self.isolated_intent_path(operation);
+		save(
+			&path,
+			&json!({
+				"operation_id": operation.to_string(),
+				"pod_name": format!("operation-{operation}"),
+			}),
+		)?;
+		Ok(())
+	}
+
+	pub(crate) fn clear_isolated_create_intent(&self, operation: Uuid) -> anyhow::Result<()> {
+		match fs::remove_file(self.isolated_intent_path(operation)) {
+			Ok(()) => Ok(()),
+			Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+			Err(error) => Err(error.into()),
+		}
+	}
+
+	/// A missing Pod is not a proof for an allocation still awaiting retirement,
+	/// nor for an unresolved isolated create intent.
 	pub(crate) fn isolated_stop_pending(&self, operation: Option<Uuid>) -> Reply<bool> {
+		let intent_pending = match operation {
+			Some(op) => self
+				.isolated_intent_path(op)
+				.try_exists()
+				.map_err(|_| unavailable())?,
+			None => {
+				let dir = self.isolated_intent_dir();
+				if dir.try_exists().map_err(|_| unavailable())? {
+					files(&dir)
+						.map_err(|_| unavailable())?
+						.iter()
+						.any(|path| path.extension().is_some_and(|ext| ext == "json"))
+				} else {
+					false
+				}
+			}
+		};
+		if intent_pending {
+			return Ok(true);
+		}
 		let state = self.index()?.state.lock().map_err(|_| unavailable())?;
 		Ok(match operation {
 			Some(op) => state
@@ -773,6 +831,10 @@ impl Controller {
 				tracing::warn!(%id, %error, "allocation provider unavailable");
 			}
 			if held.is_none() {
+				let confirmed = stopped
+					|| read(&self.allocation_path(id))
+						.is_ok_and(|r| r["writer_stopped"] == true || r["unused"] == true);
+				anyhow::ensure!(confirmed, "isolated Pod disappeared without stop proof");
 				return Ok(());
 			}
 			if tokio::time::Instant::now() >= deadline {
@@ -850,6 +912,9 @@ impl Controller {
 		}
 		if let Some(receipt) = observed {
 			v["receipt"] = receipt;
+			if over(&pod) {
+				v["writer_stopped"] = json!(true);
+			}
 			v.as_object_mut()
 				.ok_or_else(invalid)?
 				.remove("pending_reason");

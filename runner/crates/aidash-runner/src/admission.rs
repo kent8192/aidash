@@ -316,6 +316,7 @@ impl Controller {
 			.labels
 			.get_or_insert_default()
 			.insert("aidash-instance".into(), instance.to_string());
+		let has_origin = origin.is_some();
 		if let Some(origin) = origin {
 			origin.mark(id, &mut pod);
 		}
@@ -327,6 +328,9 @@ impl Controller {
 			let _starting = starting.lock().await;
 			// A stop that found no Pod has already answered that none runs.
 			ensure!(!self.isolated_cancelled(id), "cancelled before its start");
+			if has_origin {
+				self.record_isolated_create_intent(id)?;
+			}
 			let created = self.kube.create(&pod).await?;
 			self.register_allocation(&created).await?;
 			created
