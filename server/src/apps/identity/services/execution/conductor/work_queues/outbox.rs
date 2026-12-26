@@ -14,7 +14,6 @@ use super::{
 use crate::{
 	apps::{
 		execution::models::{RunInput, subnode_journal::batch},
-		execution::services::input_ledger,
 		workspaces::{
 			models::{ChannelAttachment, Message, NewMessage, Publisher},
 			repositories::goals,
@@ -28,8 +27,13 @@ use aidash_domain::agent_result::{
 	CompletionNotice, HostNotice, NoticeText, QueueNotice, TeamNotice, render_texts,
 };
 use aidash_domain::{
-	Run, RunControl,
+	Run,
+	intervention::{Kind as InterventionKind, Protection, Summary as InterventionSummary},
 	run_input::{TEAM_FILE_EXCHANGE_SUFFIX, TEAM_NOTICE_PREFIX},
+	run_state::contracts::{
+		InputAdmission, InputDeferral, InputRefusal, ProgressContext, ProgressContract,
+		derive_progress,
+	},
 	topology::{
 		Participant,
 		team::{Notice, PieceContent},
@@ -463,16 +467,117 @@ fn verify_item_against_ledger(
 	})
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecipientIntervention {
+	marker: String,
+	kind: InterventionKind,
+	origin: aidash_domain::ControlSource,
+	protection: Protection,
+	resolvers: Vec<aidash_domain::intervention::Resolver>,
+	summary: Option<InterventionSummary>,
+}
+
 enum RecipientCheck {
 	Ready {
 		task_id: Uuid,
 		thread_id: Uuid,
 		run: Box<Run>,
+		intervention: Option<RecipientIntervention>,
 	},
 	Hold {
 		code: &'static str,
 		notify_conductor: bool,
+		intervention: Option<RecipientIntervention>,
 	},
+}
+
+/// Classifies recipient input admission exclusively through PR 2's six-axis
+/// typed contracts (ADR 0227 §2, §6). Locally paused Runs return `Ok(())`
+/// (`InputAdmission::Accept`, preserving ADR 0118) and are never classified
+/// as `BLOCKER_ENDED`.
+pub(super) fn classify_recipient_admission(
+	run: &Run,
+	task_terminal: bool,
+) -> std::result::Result<(), &'static str> {
+	match run.input_admission(
+		task_terminal,
+		run.ledger_worker_ready,
+		run.lease_owner.is_some(),
+	) {
+		InputAdmission::Accept => Ok(()),
+		InputAdmission::Defer(InputDeferral::UnfencedWorkerLease) => Err(BLOCKER_LEASED),
+		InputAdmission::Refuse(
+			InputRefusal::TaskTerminal
+			| InputRefusal::RunTerminal
+			| InputRefusal::CancelRequested
+			| InputRefusal::FailureDelivery,
+		) => Err(BLOCKER_ENDED),
+		InputAdmission::Refuse(InputRefusal::Finalizing | InputRefusal::SettleWait) => {
+			Err(BLOCKER_CLOSING)
+		}
+	}
+}
+
+fn classify_recipient_intervention(
+	run: &Run,
+	open_intervention: Option<&InterventionSummary>,
+	tenant_deletion: Option<Uuid>,
+) -> Option<RecipientIntervention> {
+	let progress = derive_progress(
+		&run.state,
+		&run.recovery,
+		run.control,
+		run.control_source,
+		tenant_deletion,
+		open_intervention.map(|s| s.kind),
+		ProgressContext::default(),
+	);
+	match progress {
+		ProgressContract::NeedsIntervention {
+			kind,
+			origin,
+			protection,
+			resolvers,
+		} => {
+			let marker = match open_intervention {
+				Some(summary) => format!("intervention:{}", summary.intervention_id),
+				None => {
+					let label = serde_json::to_value(kind)
+						.ok()
+						.and_then(|v| v.as_str().map(str::to_owned))
+						.unwrap_or_else(|| "paused".into());
+					format!("paused:{}:{label}", run.id)
+				}
+			};
+			Some(RecipientIntervention {
+				marker,
+				kind,
+				origin,
+				protection,
+				resolvers,
+				summary: open_intervention.cloned(),
+			})
+		}
+		_ => None,
+	}
+}
+
+async fn read_tenant_deletion_marker(
+	tx: &mut dyn TransactionExecutor,
+	run_id: Uuid,
+) -> Result<Option<Uuid>> {
+	let raw: Option<Option<String>> = native::query_scalar(
+		&Query::select()
+			.expr(Expr::cust("pending->>'tenant_deletion'"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await?;
+	Ok(raw
+		.flatten()
+		.and_then(|value| Uuid::parse_str(value.trim()).ok()))
 }
 
 fn seat_member<'a>(runtime: &'a teams::Runtime, who: &str) -> Option<&'a teams::Member> {
@@ -796,6 +901,7 @@ async fn inspect_recipient(
 		return Ok(RecipientCheck::Hold {
 			code: BLOCKER_NOT_RESENDABLE,
 			notify_conductor: true,
+			intervention: None,
 		});
 	}
 	if !contents
@@ -806,12 +912,14 @@ async fn inspect_recipient(
 		return Ok(RecipientCheck::Hold {
 			code: BLOCKER_NOT_IN_TOPOLOGY,
 			notify_conductor: true,
+			intervention: None,
 		});
 	}
 	let Some(member) = seat_member(&state.runtime, who).cloned() else {
 		return Ok(RecipientCheck::Hold {
 			code: BLOCKER_MISSING,
 			notify_conductor: true,
+			intervention: None,
 		});
 	};
 	let task = match goals::task(&mut **tx, member.task, false).await {
@@ -820,6 +928,7 @@ async fn inspect_recipient(
 			return Ok(RecipientCheck::Hold {
 				code: BLOCKER_ENDED,
 				notify_conductor: true,
+				intervention: None,
 			});
 		}
 		Err(err) => return Err(err),
@@ -828,12 +937,14 @@ async fn inspect_recipient(
 		return Ok(RecipientCheck::Hold {
 			code: BLOCKER_ENDED,
 			notify_conductor: true,
+			intervention: None,
 		});
 	}
 	let Some(run_id) = member.run else {
 		return Ok(RecipientCheck::Hold {
 			code: BLOCKER_AWAITING_RUN,
 			notify_conductor: false,
+			intervention: None,
 		});
 	};
 	let run = match RunInput::read_run(&mut **tx, run_id).await {
@@ -842,48 +953,42 @@ async fn inspect_recipient(
 			return Ok(RecipientCheck::Hold {
 				code: BLOCKER_ENDED,
 				notify_conductor: true,
+				intervention: None,
 			});
 		}
 		Err(err) => return Err(err),
 	};
-	if let Some((code, notify_conductor)) = recipient_run_blocker(&run) {
+	if let Err(code) = classify_recipient_admission(&run, task.status.is_terminal()) {
 		return Ok(RecipientCheck::Hold {
 			code,
-			notify_conductor,
+			notify_conductor: code != BLOCKER_LEASED,
+			intervention: None,
 		});
 	}
 	// Verify recipient authority (AuthorizationBundles 140 .. AuthorizationThreads 1570)
-	// before delivery publishes the notice (AdvisoryRunInput 2035) and locks
-	// RunInboxHeads (3500) inside `RunInput::team_message` (ADR 0256).
-	if let Some(denied_or_pending) =
-		verify_recipient_permissions(store, tx, state, contents, &run).await?
-	{
+	// before inspecting RunInterventions (1815) and publishing the notice (AdvisoryRunInput
+	// 2035 .. RunInboxHeads 3500) (ADR 0256).
+	let permission_blocker = verify_recipient_permissions(store, tx, state, contents, &run).await?;
+	let open_intervention =
+		crate::apps::execution::repositories::interventions::summaries(&mut **tx, &[run.id])
+			.await?
+			.remove(&run.id);
+	let tenant_deletion = read_tenant_deletion_marker(&mut **tx, run.id).await?;
+	let intervention =
+		classify_recipient_intervention(&run, open_intervention.as_ref(), tenant_deletion);
+	if let Some(denied_or_pending) = permission_blocker {
 		return Ok(RecipientCheck::Hold {
 			code: denied_or_pending,
 			notify_conductor: denied_or_pending == BLOCKER_DENIED,
+			intervention,
 		});
 	}
 	Ok(RecipientCheck::Ready {
 		task_id: member.task,
 		thread_id: task.thread_id,
 		run: Box::new(run),
+		intervention,
 	})
-}
-
-fn recipient_run_blocker(run: &Run) -> Option<(&'static str, bool)> {
-	if run.phase().is_terminal()
-		|| run.control == RunControl::Cancelled
-		|| run.state.failure_delivery()
-	{
-		return Some((BLOCKER_ENDED, true));
-	}
-	if input_ledger::closing(run) {
-		return Some((BLOCKER_CLOSING, true));
-	}
-	if !run.ledger_worker_ready && run.lease_owner.is_some() {
-		return Some((BLOCKER_LEASED, false));
-	}
-	None
 }
 
 fn push_unique_event(
@@ -1092,6 +1197,68 @@ async fn notify_conductor_blocker(
 	}
 }
 
+/// Notifies the Conductor once when a Collector recipient enters an Intervention
+/// (separating processing progress from `InputAdmission::Accept`, ADR 0227 §6).
+async fn notify_conductor_intervention_once(
+	store: &Store,
+	tx: &mut native::Transaction,
+	state: &Saved,
+	queue_name: &str,
+	item_id: Option<&str>,
+	recipient: &str,
+	info: &RecipientIntervention,
+) -> Result<()> {
+	let Some(conductor) = state.runtime.conductor else {
+		return Ok(());
+	};
+	let key = format!(
+		"{TEAM_NOTICE_PREFIX}collector-intervention:{queue_name}:{recipient}:{}:c{conductor}",
+		info.marker
+	);
+	let already: Option<i32> = native::query_scalar(
+		&Query::select()
+			.expr(Expr::val(1))
+			.from(Alias::new("run_inputs"))
+			.and_where(Expr::col("run_id").eq(Expr::value(conductor)))
+			.and_where(Expr::col("idempotency_key").eq(Expr::value(key.clone())))
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?;
+	if already.is_some() {
+		return Ok(());
+	}
+	let fields = json!({
+		"queue": queue_name,
+		"item_id": item_id,
+		"recipient": recipient,
+		"intervention_kind": info.kind,
+		"origin": info.origin,
+		"protection": info.protection,
+		"resolvers": info.resolvers,
+		"intervention": info.summary,
+		"input_admission": "accept",
+	});
+	let notice: [NoticeText; 1] = [QueueNotice::CollectorIntervention { fields }.into()];
+	tx.savepoint("wq_outbox_intervention").await?;
+	let outcome = notify_run_caused(store, tx, conductor, &notice, key, state.cause()).await;
+	match outcome {
+		Ok(()) => {
+			tx.release_savepoint("wq_outbox_intervention").await?;
+			Ok(())
+		}
+		Err(err) if batch::requires_rollback(&err) => {
+			let _ = tx.rollback_to_savepoint("wq_outbox_intervention").await;
+			Err(err)
+		}
+		Err(_) => {
+			let _ = tx.rollback_to_savepoint("wq_outbox_intervention").await;
+			Ok(())
+		}
+	}
+}
+
 #[derive(Clone, Copy)]
 struct DeliveryScope<'a> {
 	root_thread_id: Uuid,
@@ -1235,14 +1402,8 @@ async fn try_deliver_conductor_notice(
 		Err(Error::NotFound(_)) => return Ok(Some(BLOCKER_ENDED)),
 		Err(err) => return Err(err),
 	};
-	if run.phase().is_terminal()
-		|| run.control == RunControl::Cancelled
-		|| run.state.failure_delivery()
-	{
-		return Ok(Some(BLOCKER_ENDED));
-	}
-	if input_ledger::closing(&run) {
-		return Ok(Some(BLOCKER_CLOSING));
+	if let Err(code) = classify_recipient_admission(&run, false) {
+		return Ok(Some(code));
 	}
 	let prior = state.state.clone();
 	tx.savepoint("wq_outbox_conductor").await?;
@@ -1412,6 +1573,7 @@ async fn process_one_item_notice(
 			task_id,
 			thread_id,
 			run,
+			intervention,
 		} => {
 			let messages = notice.messages.clone();
 			let pieces = notice.pieces.clone();
@@ -1437,7 +1599,27 @@ async fn process_one_item_notice(
 						queue_rt.update_progress(item_id, |prog| {
 							remove_pending_notice(prog, Some(&who), &messages, &pieces);
 							push_unique_event(prog, "deliver", Some(&who), None);
+							if let Some(info) = &intervention {
+								push_unique_event(
+									prog,
+									"recipient_intervention",
+									Some(&who),
+									Some(&info.marker),
+								);
+							}
 						});
+					}
+					if let Some(info) = &intervention {
+						notify_conductor_intervention_once(
+							store,
+							tx,
+							state,
+							queue_name,
+							Some(item_id),
+							&who,
+							info,
+						)
+						.await?;
 					}
 					Ok(true)
 				}
@@ -1469,6 +1651,7 @@ async fn process_one_item_notice(
 		RecipientCheck::Hold {
 			code,
 			notify_conductor,
+			intervention,
 		} => {
 			let changed = hold_pending_notice(
 				state,
@@ -1479,6 +1662,18 @@ async fn process_one_item_notice(
 				&notice.pieces,
 				code,
 			);
+			if let Some(info) = &intervention {
+				notify_conductor_intervention_once(
+					store,
+					tx,
+					state,
+					queue_name,
+					Some(item_id),
+					&who,
+					info,
+				)
+				.await?;
+			}
 			if notify_conductor {
 				notify_conductor_blocker(
 					store,
@@ -1657,6 +1852,7 @@ async fn deliver_or_defer_pass_notices_inner(
 				task_id,
 				thread_id,
 				run,
+				intervention,
 			} => {
 				match deliver_member_notice_with_attachments(
 					store,
@@ -1679,7 +1875,20 @@ async fn deliver_or_defer_pass_notices_inner(
 				)
 				.await
 				{
-					Ok(_) => {}
+					Ok(_) => {
+						if let Some(info) = &intervention {
+							notify_conductor_intervention_once(
+								store,
+								tx,
+								state,
+								queue_name,
+								Some(item_id),
+								&who,
+								info,
+							)
+							.await?;
+						}
+					}
 					Err(err) if batch::requires_rollback(&err) => return Err(err),
 					Err(_) => {
 						notify_conductor_blocker(
@@ -1698,7 +1907,20 @@ async fn deliver_or_defer_pass_notices_inner(
 			RecipientCheck::Hold {
 				code,
 				notify_conductor,
+				intervention,
 			} => {
+				if let Some(info) = &intervention {
+					notify_conductor_intervention_once(
+						store,
+						tx,
+						state,
+						queue_name,
+						Some(item_id),
+						&who,
+						info,
+					)
+					.await?;
+				}
 				if notify_conductor {
 					notify_conductor_blocker(
 						store,
@@ -1974,21 +2196,23 @@ async fn resend_message(
 		.all(|(queue, _)| !state.runtime.queues[queue].state.stopped);
 	let attached = files::attached(tx, original.thread_id, original.id).await?;
 
-	let (code, notify_conductor) = 'held: {
+	let (code, notify_conductor, held_intervention) = 'held: {
 		let Some(body) = text_before_files(&key, &original.content, &attached) else {
-			break 'held (BLOCKER_NOT_RESENDABLE, true);
+			break 'held (BLOCKER_NOT_RESENDABLE, true, None);
 		};
-		let (task_id, thread_id, run) =
+		let (task_id, thread_id, run, ready_intervention) =
 			match inspect_recipient(store, tx, state, who, &contents).await? {
 				RecipientCheck::Ready {
 					task_id,
 					thread_id,
 					run,
-				} => (task_id, thread_id, run),
+					intervention,
+				} => (task_id, thread_id, run, intervention),
 				RecipientCheck::Hold {
 					code,
 					notify_conductor,
-				} => break 'held (code, notify_conductor),
+					intervention,
+				} => break 'held (code, notify_conductor, intervention),
 			};
 		use aidash_domain::provenance::Audience;
 		// A post on a Card link is for its whole Thread, so another Run there may have it.
@@ -1999,7 +2223,7 @@ async fn resend_message(
 		} else {
 			match copy_for_run(&key, body, &attached, run.id) {
 				Some(copy) => Some(copy),
-				None => break 'held (BLOCKER_NOT_RESENDABLE, true),
+				None => break 'held (BLOCKER_NOT_RESENDABLE, true, None),
 			}
 		};
 		let receives_node_inputs =
@@ -2070,7 +2294,27 @@ async fn resend_message(
 							}
 							mark_files_sent(prog, who, held);
 							push_unique_event(prog, "deliver", Some(who), None);
+							if let Some(info) = &ready_intervention {
+								push_unique_event(
+									prog,
+									"recipient_intervention",
+									Some(who),
+									Some(&info.marker),
+								);
+							}
 						});
+					}
+					if let Some(info) = &ready_intervention {
+						notify_conductor_intervention_once(
+							store,
+							tx,
+							state,
+							queue,
+							Some(item),
+							who,
+							info,
+						)
+						.await?;
 					}
 				}
 				// The other items of this message come later in the same pass.
@@ -2083,7 +2327,7 @@ async fn resend_message(
 				if batch::requires_rollback(&err) {
 					return Err(err);
 				}
-				(BLOCKER_LEDGER_REJECTED, true)
+				(BLOCKER_LEDGER_REJECTED, true, None)
 			}
 		}
 	};
@@ -2093,6 +2337,10 @@ async fn resend_message(
 	for (queue, item, _) in &carried {
 		if state.runtime.queues[queue].state.stopped {
 			continue;
+		}
+		if let Some(info) = &held_intervention {
+			notify_conductor_intervention_once(store, tx, state, queue, Some(item), who, info)
+				.await?;
 		}
 		changed |= report_held(store, tx, state, queue, item, who, code, notify_conductor).await?;
 	}
@@ -2133,55 +2381,82 @@ async fn send_held_files(
 		return Ok(false);
 	};
 	let contents = Contents::of_item(queue_name, item_id, files);
-	let (code, notify_conductor) = match inspect_recipient(store, tx, state, who, &contents).await?
-	{
-		RecipientCheck::Hold {
-			code,
-			notify_conductor,
-		} => (code, notify_conductor),
-		RecipientCheck::Ready { run, .. } => {
-			let receives_node_inputs =
-				seat_member(&state.runtime, who).is_some_and(|m| m.receives_node_inputs);
-			let prior = state.state.clone();
-			tx.savepoint("wq_outbox_files").await?;
-			let attempt = async {
-				for exchange in &contents.files {
-					files::deliver(store, tx, run.id, exchange, state.cause()).await?;
-				}
-				teams::wake(
-					tx,
-					state,
-					who.to_owned(),
-					None,
-					receives_node_inputs,
-					format!("wake-files:{first}:{}", run.id),
-				)
-				.await?;
-				Ok::<_, Error>(())
-			}
-			.await;
-			match attempt {
-				Ok(()) => {
-					tx.release_savepoint("wq_outbox_files").await?;
-					if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
-						queue_rt.update_progress(item_id, |prog| {
-							mark_files_sent(prog, who, &contents.files);
-							push_unique_event(prog, "deliver", Some(who), None);
-						});
+	let (code, notify_conductor, held_intervention) =
+		match inspect_recipient(store, tx, state, who, &contents).await? {
+			RecipientCheck::Hold {
+				code,
+				notify_conductor,
+				intervention,
+			} => (code, notify_conductor, intervention),
+			RecipientCheck::Ready {
+				run, intervention, ..
+			} => {
+				let receives_node_inputs =
+					seat_member(&state.runtime, who).is_some_and(|m| m.receives_node_inputs);
+				let prior = state.state.clone();
+				tx.savepoint("wq_outbox_files").await?;
+				let attempt = async {
+					for exchange in &contents.files {
+						files::deliver(store, tx, run.id, exchange, state.cause()).await?;
 					}
-					return Ok(true);
+					teams::wake(
+						tx,
+						state,
+						who.to_owned(),
+						None,
+						receives_node_inputs,
+						format!("wake-files:{first}:{}", run.id),
+					)
+					.await?;
+					Ok::<_, Error>(())
 				}
-				Err(err) => {
-					let _ = tx.rollback_to_savepoint("wq_outbox_files").await;
-					state.state = prior;
-					if batch::requires_rollback(&err) {
-						return Err(err);
+				.await;
+				match attempt {
+					Ok(()) => {
+						tx.release_savepoint("wq_outbox_files").await?;
+						if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
+							queue_rt.update_progress(item_id, |prog| {
+								mark_files_sent(prog, who, &contents.files);
+								push_unique_event(prog, "deliver", Some(who), None);
+								if let Some(info) = &intervention {
+									push_unique_event(
+										prog,
+										"recipient_intervention",
+										Some(who),
+										Some(&info.marker),
+									);
+								}
+							});
+						}
+						if let Some(info) = &intervention {
+							notify_conductor_intervention_once(
+								store,
+								tx,
+								state,
+								queue_name,
+								Some(item_id),
+								who,
+								info,
+							)
+							.await?;
+						}
+						return Ok(true);
 					}
-					(BLOCKER_LEDGER_REJECTED, true)
+					Err(err) => {
+						let _ = tx.rollback_to_savepoint("wq_outbox_files").await;
+						state.state = prior;
+						if batch::requires_rollback(&err) {
+							return Err(err);
+						}
+						(BLOCKER_LEDGER_REJECTED, true, None)
+					}
 				}
 			}
-		}
-	};
+		};
+	if let Some(info) = &held_intervention {
+		notify_conductor_intervention_once(store, tx, state, queue_name, Some(item_id), who, info)
+			.await?;
+	}
 	report_held(
 		store,
 		tx,
@@ -5799,6 +6074,116 @@ mod tests {
 			super::super::item_notice_key(first, "pages", "page-1", "queue", 0)
 		);
 		assert_ne!(card_notice_key(first, &raw), card_notice_key(second, &raw));
+	}
+
+	#[test]
+	fn paused_collector_accepts_input_and_reports_intervention_without_ending() {
+		use aidash_domain::{
+			ControlSource, RecoveryState, RunControl, RunState,
+			run_state::{TerminalState, ThinkingState, ToolCallState, WaitingState},
+		};
+		let make_run = |state: RunState,
+		                control: RunControl,
+		                control_source: ControlSource,
+		                ledger_worker_ready: bool,
+		                lease_owner: Option<Uuid>| Run {
+			id: Uuid::new_v4(),
+			task_id: Uuid::new_v4(),
+			thread_id: Uuid::new_v4(),
+			node: aidash_domain::nodes::NodeName::parse("brave-otter-k3m9q2xa").unwrap(),
+			home_node: "aidash://home/brave-otter-k3m9q2xa".into(),
+			agent_id: "collector".into(),
+			agent_version: "1.0.0".into(),
+			state_version: Default::default(),
+			state,
+			recovery: RecoveryState::default(),
+			control,
+			control_revision: 0,
+			control_source,
+			context: aidash_domain::context::Context::default(),
+			step: 1,
+			revision: 1,
+			observed_input_seq: 0,
+			ledger_worker_ready,
+			causes: Default::default(),
+			lease_owner,
+			updated_at: chrono::Utc::now(),
+		};
+
+		let paused = make_run(
+			RunState::Thinking(ThinkingState::default()),
+			RunControl::Paused,
+			ControlSource::System,
+			true,
+			None,
+		);
+		assert_eq!(classify_recipient_admission(&paused, false), Ok(()));
+		let summary = InterventionKind::ContextUnreducible.summary(Uuid::new_v4(), true);
+		let info = classify_recipient_intervention(&paused, Some(&summary), None).unwrap();
+		assert_eq!(info.kind, InterventionKind::ContextUnreducible);
+		assert_eq!(
+			info.marker,
+			format!("intervention:{}", summary.intervention_id)
+		);
+		// Tenant deletion owns progress responsibility during grace period (ADR 0060).
+		assert!(
+			classify_recipient_intervention(&paused, Some(&summary), Some(Uuid::new_v4()))
+				.is_none()
+		);
+
+		let allowance_wait = make_run(
+			RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance {
+				resets_at: None,
+				resume: Default::default(),
+			})),
+			RunControl::Active,
+			ControlSource::System,
+			true,
+			None,
+		);
+		assert_eq!(classify_recipient_admission(&allowance_wait, false), Ok(()));
+		assert_eq!(
+			classify_recipient_intervention(&allowance_wait, None, None)
+				.unwrap()
+				.kind,
+			InterventionKind::ExternalAgentAllowance
+		);
+
+		let completed = make_run(
+			RunState::Completed(TerminalState {}),
+			RunControl::Active,
+			ControlSource::System,
+			true,
+			None,
+		);
+		assert_eq!(
+			classify_recipient_admission(&completed, false),
+			Err(BLOCKER_ENDED)
+		);
+		let mut finalizing = ToolCallState::default();
+		finalizing.finalizing = true;
+		let closing = make_run(
+			RunState::ToolCall(Box::new(finalizing)),
+			RunControl::Active,
+			ControlSource::System,
+			true,
+			None,
+		);
+		assert_eq!(
+			classify_recipient_admission(&closing, false),
+			Err(BLOCKER_CLOSING)
+		);
+		let leased = make_run(
+			RunState::Thinking(ThinkingState::default()),
+			RunControl::Active,
+			ControlSource::System,
+			false,
+			Some(Uuid::new_v4()),
+		);
+		assert_eq!(
+			classify_recipient_admission(&leased, false),
+			Err(BLOCKER_LEASED)
+		);
 	}
 
 	#[rstest::rstest]

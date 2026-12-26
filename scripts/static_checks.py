@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|gateway-grants|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|gateway-grants|journal-replay|journal-outer-edges|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR]
 """
 
 import argparse
@@ -5634,6 +5634,91 @@ def check_run_fsm_guards(root):
     return errors
 
 
+def check_journal_outer_edges(root):
+    """Enforce PR 4 outer-edge invariants (ADR 0227 §6): no ACP string heuristics, no PAUSED-as-terminal, no blanket migration refusal, no Intervention->circuit_breaker coupling."""
+    errors = []
+    wq = root / "server/src/apps/identity/services/execution/conductor/work_queues.rs"
+    if wq.is_file():
+        cleaned = _strip_comments(_without_test_module(wq.read_text()))
+        for token in (
+            "EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED",
+            "EXTERNAL_AGENT_SIGN_IN",
+            "EXTERNAL_AGENT_UNKNOWN_DISCONNECT",
+        ):
+            for match in re.finditer(re.escape(token), cleaned):
+                line = cleaned.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"server/src/apps/identity/services/execution/conductor/work_queues.rs:{line}: "
+                    f"do not sniff {token} in Completion strings; drive SharedOutageHold from typed "
+                    "WaitingState::ExternalAgentAllowance transitions (ADR 0227 §6)"
+                )
+    expert = root / "server/src/apps/identity/services/execution/conductor/work_queues/expert.rs"
+    if expert.is_file():
+        cleaned = _strip_comments(_without_test_module(expert.read_text()))
+        for match in re.finditer(r"\bfn\s+run_is_terminal\s*\(", cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"server/src/apps/identity/services/execution/conductor/work_queues/expert.rs:{line}: "
+                "do not use raw-string run_is_terminal; classify seats with six-axis ExecutionLifecycle / "
+                "InputAdmission / ProgressContract (ADR 0227 §2, §6)"
+            )
+    outbox = root / "server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs"
+    if outbox.is_file():
+        cleaned = _strip_comments(_without_test_module(outbox.read_text()))
+        for pattern, message in (
+            (
+                r"\brun\.phase\(\)\.is_terminal\(\)|\brun\.control\s*==\s*RunControl::Cancelled|\brun\.state\.failure_delivery\(\)|\binput_ledger::closing\(&run\)",
+                "use six-axis run.input_admission(...) / derive_progress(...) instead of raw phase/control checks (ADR 0227 §2, §6)",
+            ),
+            (
+                r"RunControl::Paused[^;]{0,80}BLOCKER_ENDED",
+                "do not classify PAUSED as BLOCKER_ENDED in outbox.rs (ADR 0227 §6)",
+            ),
+        ):
+            for match in re.finditer(pattern, cleaned):
+                line = cleaned.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs:{line}: {message}"
+                )
+    migration = root / "server/src/apps/identity/services/execution/conductor/migration.rs"
+    if migration.is_file():
+        cleaned = _strip_comments(_without_test_module(migration.read_text()))
+        for match in re.finditer(r"\bsource\.control\s*!=\s*RunControl::Active\b", cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"server/src/apps/identity/services/execution/conductor/migration.rs:{line}: "
+                "do not refuse local migration with blanket source.control != RunControl::Active; "
+                "use typed derive_handoff_readiness (ADR 0227 §6)"
+            )
+    domain_wq = root / "crates/aidash-domain/src/topology/work_queue.rs"
+    if domain_wq.is_file():
+        cleaned = _strip_comments(_without_test_module(domain_wq.read_text()))
+        for fn_name in ("park_for_intervention", "record_acp_allowance_exhausted"):
+            m = re.search(rf"\bpub\s+fn\s+{fn_name}\s*\(", cleaned)
+            if not m:
+                continue
+            body_start = cleaned.find("{", m.end())
+            if body_start == -1:
+                continue
+            depth, i = 0, body_start
+            while i < len(cleaned):
+                if cleaned[i] == "{":
+                    depth += 1
+                elif cleaned[i] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                i += 1
+            body = cleaned[body_start : i + 1]
+            if "circuit_breaker" in body:
+                line = cleaned.count("\n", 0, m.start()) + 1
+                errors.append(
+                    f"crates/aidash-domain/src/topology/work_queue.rs:{line}: "
+                    f"{fn_name} must not feed into circuit_breaker; use separate InterventionHold (ADR 0227 §6)"
+                )
+    return errors
+
+
 def check_wait_resolvers(root):
     """ADR 0231. Forbid diagnostic current_wait.detail gates and unauthorized direct PAUSED writes."""
     allowed_paused_writers = {
@@ -6748,6 +6833,7 @@ CHECKS = {
     "runtime-table-dml": check_runtime_tables,
     "purge-settlement-exclusion": check_purge_settlement_exclusion,
     "run-fsm-guards": check_run_fsm_guards,
+    "journal-outer-edges": check_journal_outer_edges,
     "task-wait-entry": check_task_wait_entry,
     "no-completion-message-retry": check_no_completion_message_retry,
     "boundary-mapper-wildcards": check_boundary_mapper_wildcards,

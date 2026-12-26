@@ -28,16 +28,22 @@ use crate::database::native;
 use crate::store::Store;
 use aidash_domain::Run;
 use aidash_domain::agent_result::{NoticeText, QueueNotice};
+use aidash_domain::intervention::{Kind as InterventionKind, Summary as InterventionSummary};
 use aidash_domain::run_input::{
 	EXTERNAL_ASK_AGAIN_KEY as REDELIVER_KEY_PART, EXTERNAL_ASK_KEY,
 	EXTERNAL_ASK_REMINDER_KEY as REMINDER_KEY_PART, TEAM_NOTICE_PREFIX,
 };
+use aidash_domain::run_state::contracts::{
+	EndingState, ExecutionLifecycle, InputAdmission, ProgressContext, ProgressContract,
+	derive_progress,
+};
 use aidash_domain::topology::work_queue::QueueEvent;
 use aidash_domain::topology::work_queue::delivery::EvidenceStatus;
+use reinhardt::Model;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::QueryStatementBuilder;
 use reinhardt::query::{
-	Alias, ColumnRef, Condition, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query,
+	Alias, ColumnRef, Condition, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -45,21 +51,31 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 const ENDED_KEY_PART: &str = "wq-expert-ended";
+const INTERVENTION_KEY_PART: &str = "wq-expert-intervention";
 const REFUSED_KEY_PART: &str = "wq-expert-refused";
 const OP_EXPERT_ENDED: &str = "expert_ended";
+const OP_EXPERT_INTERVENTION: &str = "expert_intervention";
 const OP_EXPERT_REDELIVERED: &str = "expert_redelivered";
 const OP_EXPERT_REDELIVERY_REFUSED: &str = "expert_redelivery_refused";
 const MAX_NOTICE_LIMIT: usize = 1_048_576;
 
 /// Liveness classification of a persistent external seat (`OpenRequestKind::ExternalMember`).
 ///
-/// Leases (`lease_owner` and its `run_leases` clock) are intentionally ignored so an
-/// expired lease awaiting recovery is never misclassified as ended.
+/// Derived from PR 2's six-axis typed contracts (`ExecutionLifecycle`, `InputAdmission`,
+/// `ProgressContract`). A `PAUSED` Run stays non-terminal with open Asks intact and
+/// without re-delivery. Leases (`lease_owner` and `run_leases`) are intentionally ignored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SeatLiveness {
 	Live {
 		task_id: Uuid,
 		run_id: Uuid,
+	},
+	Paused {
+		task_id: Uuid,
+		run_id: Uuid,
+		kind: InterventionKind,
+		intervention: Option<InterventionSummary>,
+		input_admission: InputAdmission,
 	},
 	Pending {
 		task_id: Uuid,
@@ -83,6 +99,17 @@ impl SeatLiveness {
 				..
 			} => format!("task:{task}"),
 			Self::Ended { .. } => "removed".to_owned(),
+			Self::Paused {
+				intervention: Some(summary),
+				..
+			} => format!("intervention:{}", summary.intervention_id),
+			Self::Paused { run_id, kind, .. } => {
+				let label = serde_json::to_value(kind)
+					.ok()
+					.and_then(|v| v.as_str().map(str::to_owned))
+					.unwrap_or_else(|| "paused".into());
+				format!("paused:{run_id}:{label}")
+			}
 			Self::Live { run_id, .. } => format!("live:{run_id}"),
 			Self::Pending { task_id } => format!("pending:{task_id}"),
 		}
@@ -98,6 +125,7 @@ impl SeatLiveness {
 				..
 			} => control.as_str(),
 			Self::Ended { .. } => "ENDED",
+			Self::Paused { .. } => "PAUSED",
 			Self::Live { .. } => "LIVE",
 			Self::Pending { .. } => "PENDING",
 		}
@@ -127,6 +155,10 @@ pub(crate) struct ExpertRecovery {
 	pub control: Option<String>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub refused_run: Option<Uuid>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub intervention: Option<InterventionSummary>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub input_admission: Option<String>,
 	pub reason: String,
 }
 
@@ -159,23 +191,187 @@ enum RedeliveryReadCheck {
 	Refused(String),
 }
 
-struct RunRow {
-	id: Uuid,
-	task_id: Uuid,
-	phase: String,
-	control: String,
+struct RunSnapshot {
+	run: Run,
+	tenant_deletion: Option<Uuid>,
 }
 
-/// Returns `true` only when the Run reached an actual terminal phase or cancelled control.
-///
-/// An expired lease on a non-terminal phase (`READY`, `THINKING`, `TOOL_CALL`, `WAITING`)
-/// stays non-terminal so live lease recovery can reclaim the Run without failing requests.
-pub(crate) fn run_is_terminal(phase: &str, control: &str) -> bool {
-	matches!(phase, "COMPLETED" | "FAILED" | "CANCELLED") || control == "CANCELLED"
+/// Returns `true` only when `ExecutionLifecycle` reached a terminal outcome or
+/// an explicit cancellation request. A `PAUSED` Run stays `ExecutionLifecycle::Active`
+/// and is never classified as terminal (ADR 0227 §2, §6).
+pub(crate) fn seat_lifecycle_ended(lifecycle: ExecutionLifecycle) -> bool {
+	matches!(
+		lifecycle,
+		ExecutionLifecycle::Terminal(_) | ExecutionLifecycle::Ending(EndingState::CancelRequested)
+	)
+}
+
+fn input_admission_label(admission: InputAdmission) -> &'static str {
+	match admission {
+		InputAdmission::Accept => "accept",
+		InputAdmission::Defer(_) => "defer",
+		InputAdmission::Refuse(_) => "refuse",
+	}
+}
+
+/// Classifies an expert seat Run via PR 2's six-axis typed contracts, separating
+/// `ExecutionLifecycle` (liveness), `InputAdmission` (message acceptance), and
+/// `ProgressContract` (processing progress / Intervention).
+pub(crate) fn classify_seat_run(
+	run: &Run,
+	task_terminal: bool,
+	open_intervention: Option<&InterventionSummary>,
+	tenant_deletion: Option<Uuid>,
+	conducted_child: bool,
+) -> SeatLiveness {
+	if seat_lifecycle_ended(run.execution_lifecycle()) {
+		return SeatLiveness::Ended {
+			task_id: Some(run.task_id),
+			run_id: Some(run.id),
+			phase: Some(run.phase().as_str().to_owned()),
+			control: Some(run.control.as_str().to_owned()),
+		};
+	}
+	let input_admission = run.input_admission(
+		task_terminal,
+		run.ledger_worker_ready,
+		run.lease_owner.is_some(),
+	);
+	let progress = derive_progress(
+		&run.state,
+		&run.recovery,
+		run.control,
+		run.control_source,
+		tenant_deletion,
+		open_intervention.map(|s| s.kind),
+		ProgressContext {
+			conducted_child,
+			..ProgressContext::default()
+		},
+	);
+	if let ProgressContract::NeedsIntervention { kind, .. } = progress {
+		return SeatLiveness::Paused {
+			task_id: run.task_id,
+			run_id: run.id,
+			kind,
+			intervention: open_intervention.cloned(),
+			input_admission,
+		};
+	}
+	SeatLiveness::Live {
+		task_id: run.task_id,
+		run_id: run.id,
+	}
 }
 
 fn task_status_is_terminal(status: &str) -> bool {
 	matches!(status, "COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED")
+}
+
+fn intervention_wake_key(
+	queue: &str,
+	item_id: &str,
+	seat: &str,
+	request_id: &str,
+	marker: &str,
+) -> String {
+	format!(
+		"{TEAM_NOTICE_PREFIX}{INTERVENTION_KEY_PART}:{queue}:{item_id}:{seat}:{request_id}:{marker}"
+	)
+}
+
+fn paused_wait_reason(
+	queue: &str,
+	item_id: &str,
+	req: &OpenRequest,
+	kind: InterventionKind,
+	input_admission: InputAdmission,
+) -> String {
+	let kind_label = serde_json::to_value(kind)
+		.ok()
+		.and_then(|v| v.as_str().map(str::to_owned))
+		.unwrap_or_else(|| "paused".into());
+	let admission_note = if input_admission == InputAdmission::Accept {
+		"input admission remains open"
+	} else {
+		"input admission currently deferred or refused"
+	};
+	format!(
+		"External expert seat `{}` is paused pending Intervention ({kind_label}; {admission_note}) before answering request `{}` on queue `{}` item `{}`; open Ask kept intact without re-delivery.",
+		req.target, req.request_id, queue, item_id
+	)
+}
+
+fn event_has_intervention_marker(history: &[QueueEvent], request_id: &str, marker: &str) -> bool {
+	let marker_prefix = format!("marker={marker};");
+	history.iter().any(|e| {
+		e.operation == OP_EXPERT_INTERVENTION
+			&& e.request_id.as_deref() == Some(request_id)
+			&& e.reason
+				.as_deref()
+				.is_some_and(|r| r.starts_with(&marker_prefix))
+	})
+}
+
+/// Records an idempotent Intervention observation for a paused external expert seat.
+/// Keeps open Asks intact, never re-delivers them, and wakes the Conductor once per Intervention.
+fn apply_paused_expert_to_item(
+	card: Uuid,
+	queue: &str,
+	item_id: &str,
+	participants: &BTreeMap<String, ItemParticipant>,
+	prog: &mut super::ItemExecutionProgress,
+	req: &OpenRequest,
+	liveness: &SeatLiveness,
+) -> (bool, Option<(String, String)>, Option<PendingWake>) {
+	let SeatLiveness::Paused {
+		run_id,
+		kind,
+		intervention,
+		input_admission,
+		..
+	} = liveness
+	else {
+		return (false, None, None);
+	};
+	let wait = paused_wait_reason(queue, item_id, req, *kind, *input_admission);
+	let wait_update = pending_asker_wait_reason(participants, &req.asker, wait.clone());
+	let marker = liveness.marker();
+	if event_has_intervention_marker(&prog.history, &req.request_id, &marker) {
+		return (false, wait_update, None);
+	}
+	super::push_progress_event(
+		prog,
+		OP_EXPERT_INTERVENTION,
+		Some(req.asker.clone()),
+		Some(req.target.clone()),
+		Some(req.thread.clone()),
+		None,
+		Some(req.request_id.clone()),
+		Some(ended_event_reason(&marker, &wait)),
+	);
+	let fields = json!({
+		"card": card,
+		"queue": queue,
+		"item_id": item_id,
+		"seat": req.target,
+		"request_id": req.request_id,
+		"asker": req.asker,
+		"asker_task": req.asker_task,
+		"thread": req.thread,
+		"run_id": run_id,
+		"intervention_kind": kind,
+		"intervention": intervention,
+		"input_admission": input_admission_label(*input_admission),
+	});
+	let wake = PendingWake {
+		key: intervention_wake_key(queue, item_id, &req.target, &req.request_id, &marker),
+		notice: QueueNotice::ExpertIntervention {
+			fields,
+			state: wait,
+		},
+	};
+	(true, wait_update, Some(wake))
 }
 
 fn reminder_key(run_id: Uuid, request_id: &str) -> String {
@@ -553,8 +749,44 @@ fn collect_recoveries_from_runtime(
 							phase: phase.clone(),
 							control: control.clone(),
 							refused_run: None,
+							intervention: None,
+							input_admission: None,
 							reason: ended_wait_reason(queue_name, item_id, req, liveness),
 						});
+					}
+					SeatLiveness::Paused {
+						task_id,
+						run_id,
+						kind,
+						intervention,
+						input_admission,
+					} => {
+						recoveries.push(ExpertRecovery {
+							entry_id: entry_id.map(str::to_owned),
+							card,
+							queue: queue_name.clone(),
+							item_id: item_id.clone(),
+							seat: req.target.clone(),
+							request_id: req.request_id.clone(),
+							asker: req.asker.clone(),
+							asker_task: req.asker_task,
+							thread: req.thread.clone(),
+							ended_run: None,
+							ended_task: Some(*task_id),
+							phase: Some("PAUSED".into()),
+							control: Some("PAUSED".into()),
+							refused_run: None,
+							intervention: intervention.clone(),
+							input_admission: Some(input_admission_label(*input_admission).into()),
+							reason: paused_wait_reason(
+								queue_name,
+								item_id,
+								req,
+								*kind,
+								*input_admission,
+							),
+						});
+						let _ = run_id;
 					}
 					SeatLiveness::Live { run_id, .. } => {
 						if let Some(why) =
@@ -578,6 +810,8 @@ fn collect_recoveries_from_runtime(
 								phase: None,
 								control: None,
 								refused_run: Some(*run_id),
+								intervention: None,
+								input_admission: None,
 								reason: refused_wait_reason(
 									queue_name, item_id, req, *run_id, &why,
 								),
@@ -792,48 +1026,51 @@ async fn request_missing_replies_inner(
 	Ok(true)
 }
 
-async fn load_run_row(tx: &mut dyn TransactionExecutor, run_id: Uuid) -> Result<Option<RunRow>> {
-	let row = native::query(
-		&Query::select()
-			.columns(["id", "task_id", "phase", "control"].map(Alias::new))
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(run_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut *tx)
-	.await?;
-	row.map(|r| {
-		Ok(RunRow {
-			id: r.try_get("id")?,
-			task_id: r.try_get("task_id")?,
-			phase: r.try_get("phase")?,
-			control: r.try_get("control")?,
-		})
-	})
-	.transpose()
+async fn load_run_snapshot(
+	tx: &mut dyn TransactionExecutor,
+	run_id: Uuid,
+) -> Result<Option<RunSnapshot>> {
+	let Some(model) = crate::apps::execution::models::Run::objects()
+		.filter(crate::apps::execution::models::Run::field_id().eq(run_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?
+		.pop()
+	else {
+		return Ok(None);
+	};
+	let pending = model.pending.0.clone();
+	let run: Run = model.try_into()?;
+	let (_, _, tenant_deletion) =
+		aidash_domain::run_state::decode_with_deletion(run.phase(), pending)?;
+	Ok(Some(RunSnapshot {
+		run,
+		tenant_deletion,
+	}))
 }
 
-async fn load_task_runs(tx: &mut dyn TransactionExecutor, task_id: Uuid) -> Result<Vec<RunRow>> {
-	let rows = native::query(
-		&Query::select()
-			.columns(["id", "task_id", "phase", "control"].map(Alias::new))
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
-			.order_by(Alias::new("id"), Order::Desc)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_all(&mut *tx)
-	.await?;
-	rows.into_iter()
-		.map(|r| {
-			Ok(RunRow {
-				id: r.try_get("id")?,
-				task_id: r.try_get("task_id")?,
-				phase: r.try_get("phase")?,
-				control: r.try_get("control")?,
-			})
-		})
-		.collect()
+async fn load_task_runs(
+	tx: &mut dyn TransactionExecutor,
+	task_id: Uuid,
+) -> Result<Vec<RunSnapshot>> {
+	let models = crate::apps::execution::models::Run::objects()
+		.filter(crate::apps::execution::models::Run::field_task_id().eq(task_id))
+		.order_by(&["-id"])
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?;
+	let mut snapshots = Vec::with_capacity(models.len());
+	for model in models {
+		let pending = model.pending.0.clone();
+		let run: Run = model.try_into()?;
+		let (_, _, tenant_deletion) =
+			aidash_domain::run_state::decode_with_deletion(run.phase(), pending)?;
+		snapshots.push(RunSnapshot {
+			run,
+			tenant_deletion,
+		});
+	}
+	Ok(snapshots)
 }
 
 async fn generation_pending_for_task(
@@ -889,32 +1126,41 @@ async fn inspect_seat_liveness(
 		});
 	};
 
+	let task_terminal = task_terminal_status(tx, member.task)
+		.await?
+		.is_some_and(|status| task_status_is_terminal(&status));
 	if let Some(run_id) = member.run
-		&& let Some(row) = load_run_row(tx, run_id).await?
+		&& let Some(snapshot) = load_run_snapshot(tx, run_id).await?
 	{
-		if run_is_terminal(&row.phase, &row.control) {
-			return Ok(SeatLiveness::Ended {
-				task_id: Some(row.task_id),
-				run_id: Some(row.id),
-				phase: Some(row.phase),
-				control: Some(row.control),
-			});
-		}
-		return Ok(SeatLiveness::Live {
-			task_id: row.task_id,
-			run_id: row.id,
-		});
+		let open_intervention =
+			crate::apps::execution::repositories::interventions::summaries(tx, &[snapshot.run.id])
+				.await?
+				.remove(&snapshot.run.id);
+		return Ok(classify_seat_run(
+			&snapshot.run,
+			task_terminal,
+			open_intervention.as_ref(),
+			snapshot.tenant_deletion,
+			true,
+		));
 	}
 
 	let task_runs = load_task_runs(tx, member.task).await?;
 	if let Some(live) = task_runs
 		.iter()
-		.find(|row| !run_is_terminal(&row.phase, &row.control))
+		.find(|snap| !seat_lifecycle_ended(snap.run.execution_lifecycle()))
 	{
-		return Ok(SeatLiveness::Live {
-			task_id: live.task_id,
-			run_id: live.id,
-		});
+		let open_intervention =
+			crate::apps::execution::repositories::interventions::summaries(tx, &[live.run.id])
+				.await?
+				.remove(&live.run.id);
+		return Ok(classify_seat_run(
+			&live.run,
+			task_terminal,
+			open_intervention.as_ref(),
+			live.tenant_deletion,
+			true,
+		));
 	}
 	if generation_pending_for_task(tx, member.task).await? {
 		return Ok(SeatLiveness::Pending {
@@ -923,19 +1169,18 @@ async fn inspect_seat_liveness(
 	}
 	if let Some(ended) = task_runs.first() {
 		return Ok(SeatLiveness::Ended {
-			task_id: Some(ended.task_id),
-			run_id: Some(ended.id),
-			phase: Some(ended.phase.clone()),
-			control: Some(ended.control.clone()),
+			task_id: Some(ended.run.task_id),
+			run_id: Some(ended.run.id),
+			phase: Some(ended.run.phase().as_str().to_owned()),
+			control: Some(ended.run.control.as_str().to_owned()),
 		});
 	}
-	if let Some(status) = task_terminal_status(tx, member.task).await?
-		&& task_status_is_terminal(&status)
-	{
+	if task_terminal {
+		let status = task_terminal_status(tx, member.task).await?;
 		return Ok(SeatLiveness::Ended {
 			task_id: Some(member.task),
 			run_id: None,
-			phase: Some(status),
+			phase: status,
 			control: None,
 		});
 	}
@@ -1134,18 +1379,18 @@ async fn delivery_proof(
 	let askers: Vec<Uuid> = load_task_runs(tx, req.asker_task)
 		.await?
 		.into_iter()
-		.map(|run| run.id)
+		.map(|run| run.run.id)
 		.collect();
 	for run in load_task_runs(tx, task).await? {
-		for (key, data, message) in RunInput::ask_deliveries(tx, run.id).await? {
+		for (key, data, message) in RunInput::ask_deliveries(tx, run.run.id).await? {
 			if let Some(data) = data {
 				let delivery: AskDelivery = serde_json::from_value(data)?;
-				proof.observe(&delivery, run.id == current, queue, item, req, task);
+				proof.observe(&delivery, run.run.id == current, queue, item, req, task);
 			} else if let Some(source) =
-				legacy_source(&key, message, queue, item, req, run.id, &askers, link)
+				legacy_source(&key, message, queue, item, req, run.run.id, &askers, link)
 			{
 				proof.sources.insert(source);
-				proof.received |= run.id == current;
+				proof.received |= run.run.id == current;
 			} else if key.starts_with(&format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:")) {
 				proof.legacy = true;
 			}
@@ -1225,8 +1470,8 @@ async fn verify_redelivery_reads(
 		None => load_task_runs(&mut **access.tx, req.asker_task)
 			.await?
 			.into_iter()
-			.find(|row| row.id != new_run_id)
-			.map(|row| row.id),
+			.find(|snap| snap.run.id != new_run_id)
+			.map(|snap| snap.run.id),
 	};
 
 	let identity = access.identity.clone();
@@ -1347,6 +1592,7 @@ async fn recheck_inner(
 	let mut wakes = Vec::new();
 	let mut wait_updates: Vec<(String, String, String, String)> = Vec::new();
 	let mut ended_ops: Vec<(String, String, OpenRequest, SeatLiveness)> = Vec::new();
+	let mut paused_ops: Vec<(String, String, OpenRequest, SeatLiveness)> = Vec::new();
 	let mut live_candidates: Vec<(String, String, OpenRequest, Option<Uuid>, Uuid, Uuid)> =
 		Vec::new();
 
@@ -1374,6 +1620,15 @@ async fn recheck_inner(
 							liveness.clone(),
 						));
 					}
+					SeatLiveness::Paused { .. } => {
+						// Keep open Asks intact without re-delivery; notify Conductor once per Intervention.
+						paused_ops.push((
+							queue_name.clone(),
+							item_id.clone(),
+							req,
+							liveness.clone(),
+						));
+					}
 					SeatLiveness::Live { task_id, run_id } => {
 						let link = exec
 							.links
@@ -1391,6 +1646,38 @@ async fn recheck_inner(
 					}
 					SeatLiveness::Pending { .. } => {}
 				}
+			}
+		}
+	}
+
+	for (queue_name, item_id, req, liveness) in paused_ops {
+		let participants = state
+			.runtime
+			.queues
+			.get(&queue_name)
+			.and_then(|q| q.executions.get(&item_id))
+			.map(|e| e.participants.clone())
+			.unwrap_or_default();
+		if let Some((changed, wait_update, wake)) =
+			state.runtime.queues.get_mut(&queue_name).and_then(|q| {
+				q.update_progress(&item_id, |prog| {
+					apply_paused_expert_to_item(
+						root_thread_id,
+						&queue_name,
+						&item_id,
+						&participants,
+						prog,
+						&req,
+						&liveness,
+					)
+				})
+			}) {
+			mutated |= changed;
+			if let Some((asker, reason)) = wait_update {
+				wait_updates.push((queue_name.clone(), item_id.clone(), asker, reason));
+			}
+			if let Some(wake) = wake {
+				wakes.push(wake);
 			}
 		}
 	}
@@ -2229,14 +2516,113 @@ mod tests {
 
 	#[test]
 	fn live_lease_expiry_is_never_treated_as_terminal() {
+		use aidash_domain::{
+			ControlSource, RecoveryState, RunControl, RunState,
+			run_state::{ReadyState, TerminalState, ThinkingState, ToolCallState, WaitingState},
+		};
+		let sample_run =
+			|state: RunState, control: RunControl, control_source: ControlSource| Run {
+				id: Uuid::new_v4(),
+				task_id: Uuid::new_v4(),
+				thread_id: Uuid::new_v4(),
+				node: aidash_domain::nodes::NodeName::parse("brave-otter-k3m9q2xa").unwrap(),
+				home_node: "aidash://home/brave-otter-k3m9q2xa".into(),
+				agent_id: "expert".into(),
+				agent_version: "1.0.0".into(),
+				state_version: Default::default(),
+				state,
+				recovery: RecoveryState::default(),
+				control,
+				control_revision: 0,
+				control_source,
+				context: aidash_domain::context::Context::default(),
+				step: 0,
+				revision: 0,
+				observed_input_seq: 0,
+				ledger_worker_ready: true,
+				causes: Default::default(),
+				lease_owner: Some(Uuid::new_v4()),
+				updated_at: chrono::Utc::now(),
+			};
 		// Active control + non-terminal phases remain live regardless of lease timestamps.
-		for phase in ["READY", "THINKING", "TOOL_CALL", "WAITING"] {
-			assert!(!run_is_terminal(phase, "ACTIVE"));
+		for state in [
+			RunState::Ready(ReadyState::default()),
+			RunState::Thinking(ThinkingState::default()),
+			RunState::ToolCall(Box::new(ToolCallState::default())),
+			RunState::Waiting(Box::new(WaitingState::Timer {
+				wake_at: chrono::Utc::now(),
+				resume: aidash_domain::ResumeState::Ready(ReadyState::default()),
+			})),
+		] {
+			let run = sample_run(state, RunControl::Active, ControlSource::System);
+			assert!(!seat_lifecycle_ended(run.execution_lifecycle()));
 		}
-		for phase in ["COMPLETED", "FAILED", "CANCELLED"] {
-			assert!(run_is_terminal(phase, "ACTIVE"));
+		for state in [
+			RunState::Completed(TerminalState {}),
+			RunState::Failed(TerminalState {}),
+			RunState::Cancelled(TerminalState {}),
+		] {
+			let run = sample_run(state, RunControl::Active, ControlSource::System);
+			assert!(seat_lifecycle_ended(run.execution_lifecycle()));
 		}
-		assert!(run_is_terminal("THINKING", "CANCELLED"));
+		let cancelled = sample_run(
+			RunState::Thinking(ThinkingState::default()),
+			RunControl::Cancelled,
+			ControlSource::Tenant,
+		);
+		assert!(seat_lifecycle_ended(cancelled.execution_lifecycle()));
+
+		// PAUSED is NOT terminal, accepts input per ADR 0118, keeps open Asks intact,
+		// and notifies Conductor once per Intervention.
+		let paused_run = sample_run(
+			RunState::Thinking(ThinkingState::default()),
+			RunControl::Paused,
+			ControlSource::System,
+		);
+		assert!(!seat_lifecycle_ended(paused_run.execution_lifecycle()));
+		let intervention = InterventionKind::ContextUnreducible.summary(Uuid::new_v4(), true);
+		let liveness = classify_seat_run(&paused_run, false, Some(&intervention), None, true);
+		assert!(matches!(
+			liveness,
+			SeatLiveness::Paused {
+				input_admission: InputAdmission::Accept,
+				..
+			}
+		));
+		let mut paused_exec =
+			sample_exec("page-p", "reader", Uuid::new_v4(), "ocr-expert", "req-p");
+		let paused_req = paused_exec.open_requests[0].clone();
+		let mut prog = super::super::ItemExecutionProgress::from_execution(&paused_exec);
+		let (first_changed, _, first_wake) = apply_paused_expert_to_item(
+			Uuid::new_v4(),
+			"ocr",
+			"page-p",
+			&paused_exec.participants,
+			&mut prog,
+			&paused_req,
+			&liveness,
+		);
+		assert!(first_changed);
+		assert!(first_wake.is_some());
+		let (second_changed, _, second_wake) = apply_paused_expert_to_item(
+			Uuid::new_v4(),
+			"ocr",
+			"page-p",
+			&paused_exec.participants,
+			&mut prog,
+			&paused_req,
+			&liveness,
+		);
+		assert!(!second_changed);
+		assert!(second_wake.is_none());
+		prog.apply_to(&mut paused_exec);
+		assert_eq!(paused_exec.open_requests.len(), 1);
+		assert!(
+			!paused_exec
+				.history
+				.iter()
+				.any(|e| e.operation == OP_EXPERT_ENDED)
+		);
 
 		let card = Uuid::new_v4();
 		let run_id = Uuid::new_v4();

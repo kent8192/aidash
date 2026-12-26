@@ -14,6 +14,9 @@ impl Change {
 			| ItemDispatched { .. }
 			| RunEnded { .. }
 			| Readmitted { .. }
+			| InterventionParked { .. }
+			| InterventionResumeAuthorized { .. }
+			| InterventionHoldCleared { .. }
 			| ItemMigrated { .. }
 			| JudgeLease { .. }
 			| JudgeFailed { .. }
