@@ -445,6 +445,15 @@ fn short(text: &str, limit: usize) -> String {
 	}
 }
 
+/// The end of `text`, where a program says what stopped it.
+fn ending(text: &str, limit: usize) -> String {
+	let text = text.trim();
+	match text.char_indices().rev().nth(limit) {
+		Some((start, first)) => format!("…{}", &text[start + first.len_utf8()..]),
+		None => text.to_owned(),
+	}
+}
+
 /// Reads a Router's stdout: exactly one JSON object naming its action.
 /// Anything else is refused with a short reason the event records.
 pub fn parse_router(stdout: &str) -> std::result::Result<RouterAction, String> {
@@ -694,7 +703,7 @@ pub fn script_output(output: &str) -> std::result::Result<String, String> {
 				format!(
 					"the script exited with code {}: {}",
 					code.trim(),
-					short(stderr, 500)
+					ending(stderr, 500)
 				)
 			})
 		}

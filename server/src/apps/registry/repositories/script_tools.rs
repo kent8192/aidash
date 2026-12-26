@@ -853,14 +853,44 @@ async fn task_parent(
 	tenant: &str,
 	task: Uuid,
 ) -> Result<Option<Uuid>> {
-	Ok(TaskRecord::objects()
+	if let Some(parent) = TaskRecord::objects()
 		.filter(TaskRecord::field_tenant().eq(tenant.to_owned()))
 		.filter(TaskRecord::field_id().eq(task))
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(framework)?
 		.pop()
-		.and_then(|task| task.parent_id))
+		.and_then(|task| task.parent_id)
+	{
+		return Ok(Some(parent));
+	}
+	// When a script inside a Subnode Thread starts an Agent or Script tool in a
+	// fresh Thread, `tasks.parent_id` is None; trace back through the call rows.
+	if let Some(caller) = ScriptToolAgentCallRow::objects()
+		.filter(ScriptToolAgentCallRow::field_tenant().eq(tenant.to_owned()))
+		.filter(ScriptToolAgentCallRow::field_task_id().eq(task))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.and_then(|call| call.caller_task_id)
+	{
+		return Ok(Some(caller));
+	}
+	let parent_invocation = ScriptToolInvocationRow::objects()
+		.filter(ScriptToolInvocationRow::field_tenant().eq(tenant.to_owned()))
+		.filter(ScriptToolInvocationRow::field_task_id().eq(Some(task)))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.and_then(|call| call.parent_invocation_id);
+	match parent_invocation {
+		Some(id) => Ok(get_invocation(tx, tenant, id)
+			.await?
+			.and_then(|c| c.task_id)),
+		None => Ok(None),
+	}
 }
 
 /// The Script tool call a Task works under, looked up through the Tasks above

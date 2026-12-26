@@ -1,4 +1,4 @@
-//! Script tool requests and receipts (#1657, ADR 0249). An example test runs in
+//! Script tool requests and receipts (#1657, ADR 0266). An example test runs in
 //! an isolated Pod without a network ([`ScriptTest`], [`TEST_PATH`]). A call runs
 //! in the Run's own Task Pod ([`ScriptRun`], [`RUN_PATH`]).
 //!

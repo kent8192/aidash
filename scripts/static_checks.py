@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|gateway-grants|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR]
 """
 
 import argparse
@@ -106,10 +106,38 @@ def check_migrations(root):
                 f"{app} has {len(names)} heads ({', '.join(names)}): two branches added migrations "
                 "on the same parent. Renumber the later one onto the other's head."
             )
+    errors += check_state_only_migrations(root, graph)
     errors += check_migrations_test(root, graph, by_app)
     errors += check_tenant_references(root)
     errors += check_migration_sql_comments(root)
     errors += check_migration_sources_are_literal(root)
+    return errors
+
+
+# Historical state-only migration predating the naming convention (ADR 0265).
+LEGACY_STATE_ONLY_NAMES = frozenset({
+    ("identity", "0009_desktop_sessions"),
+})
+STATE_ONLY_SUFFIXES = ("_state", "_merge", "_relation", "_relations")
+
+
+def check_state_only_migrations(root, graph):
+    """Enforce naming and no-RunSQL discipline on .state_only(true) migrations (ADR 0265)."""
+    errors = []
+    for (app, name), (_, is_state_only) in sorted(graph.items()):
+        if not is_state_only:
+            continue
+        if (app, name) not in LEGACY_STATE_ONLY_NAMES and not name.endswith(STATE_ONLY_SUFFIXES):
+            errors.append(
+                f"server/migrations/{app}/{name}.rs: .state_only(true) migration must end with "
+                f"{', '.join(STATE_ONLY_SUFFIXES)} (ADR 0265)"
+            )
+        path = root / "server" / "migrations" / app / f"{name}.rs"
+        if path.exists() and re.search(r"\bOperation\s*::\s*RunSQL\b", _scan_rust_lex(path.read_text())[1]):
+            errors.append(
+                f"server/migrations/{app}/{name}.rs: .state_only(true) migration must not contain "
+                "Operation::RunSQL (ADR 0265)"
+            )
     return errors
 
 
@@ -185,39 +213,108 @@ def check_tenant_references(root):
 
 
 def check_migrations_test(root, graph, by_app):
-    """Compares the literals the migrations test pins with the files."""
+    """Reject merge-colliding global literal pins in migrations.rs (ADR 0265)."""
     path = root / MIGRATIONS_TEST
     if not path.exists():
         return []
     text, errors = path.read_text(), []
     for app, name in re.findall(r'assert_eq!\(head\("(\w+)"\),\s*\["([^"]+)"\]\);', text):
-        actual = by_app.get(app, [])
-        if actual != [name]:
-            errors.append(f'{MIGRATIONS_TEST}: head("{app}") pins {name}, but the files give {", ".join(actual)}')
-    state_only = sum(1 for _, flag in graph.values() if flag)
-    counts = re.findall(r"\.filter\(\|migration\| migration\.state_only\)\s*\.count\(\),\s*(\d+)\s*\)", text)
-    for count in counts:
-        if int(count) != state_only:
-            errors.append(
-                f"{MIGRATIONS_TEST}: pins {count} state-only migrations, but {state_only} files call "
-                ".state_only(true). Both sides of a merge may have raised the same number."
-            )
-    probe = re.search(r'get_migration\("execution",\s*"(\d{4})_policy_probe"\)', text)
-    execution = by_app.get("execution", [])
-    if probe and len(execution) == 1:
-        expected = f"{int(execution[0][:4]) + 1:04d}"
-        if probe.group(1) != expected:
-            errors.append(
-                f"{MIGRATIONS_TEST}: the policy probe is {probe.group(1)}_policy_probe; after "
-                f"execution/{execution[0]} it must be {expected}_policy_probe"
-            )
-        parent = re.search(
-            r'"execution"\.to_owned\(\),\s*"([^"]+)"\.to_owned\(\)', text[probe.end() : probe.end() + 400]
+        errors.append(
+            f'{MIGRATIONS_TEST}: do not pin literal head("{app}") == "{name}"; '
+            "assert single linear heads per app structurally (ADR 0265)"
         )
-        if parent and parent.group(1) != execution[0]:
+    for count in re.findall(
+        r"assert_eq!\(\s*migrations\s*\.iter\(\)\s*\.filter\(\|migration\| migration\.state_only\)\s*\.count\(\),\s*(\d+)\s*,?\s*\)",
+        text,
+    ):
+        errors.append(
+            f"{MIGRATIONS_TEST}: do not pin an exact state_only count ({count}); "
+            "use a floor (>=) and structural migration invariants (ADR 0265)"
+        )
+    for probe in re.findall(r'get_migration\("execution",\s*"(\d{4})_policy_probe"\)', text):
+        errors.append(
+            f"{MIGRATIONS_TEST}: do not hardcode {probe}_policy_probe; "
+            "derive the next execution migration number dynamically (ADR 0265)"
+        )
+    for probe in re.findall(r'migrations/marketplace/(\d{4})_reversible_probe\.rs', text):
+        errors.append(
+            f"{MIGRATIONS_TEST}: do not hardcode {probe}_reversible_probe; "
+            "derive the next marketplace migration number dynamically (ADR 0265)"
+        )
+    return errors
+
+
+# Pre-existing duplicate ADR filenames predating ADR 0264 (frozen; no new collisions allowed).
+LEGACY_DUPLICATE_ADR_FILES = frozenset({
+    "0010-loaded-capabilities-are-native-tools.md",
+    "0010-staged-context-recovery.md",
+    "0010-tool-batches-share-one-authority-lease.md",
+    "0014-inference-progress-is-stored-apart-from-the-event-journal.md",
+    "0014-load-state-source-follows-exposure-policy.md",
+    "0021-gcip-auth-helper-proxied-at-the-edge.md",
+    "0021-tenant-administrators-are-a-policy-permission.md",
+    "0083-aidash-accounts-share-authentication-while-product-authority-stays-local.md",
+    "0083-chatgpt-native-turns-do-not-retain-provider-reasoning.md",
+    "0083-home-recovery-ledger-loss-preserves-the-never-rewind-guarantee.md",
+    "0083-node-deletion-is-recoverable-and-releases-capacity-before-purge.md",
+    "0083-research-journals-retain-content-addressed-references-and-purges-remove-the-owned-bytes.md",
+    "0084-default-compaction-bindings-cut-over-with-the-undeployed-schema.md",
+    "0084-linked-sign-in-methods-retain-their-own-authority.md",
+    "0084-normal-deployment-key-rollover-is-proven-by-the-currently-trusted-key.md",
+    "0085-live-preview-pods-use-the-execution-pod-time-meter-until-they-stop.md",
+    "0085-product-sessions-have-local-logout-and-online-revocation-checks.md",
+    "0085-shadow-approval-observation-is-independent-of-auto-enforcement.md",
+    "0086-context-selection-uses-bounded-noul-candidates-and-explicit-enforcement.md",
+    "0086-identity-links-and-upstream-disablement-have-separate-scopes.md",
+    "0095-catalog-approval-restrictions-name-the-direct-user-and-never-deny.md",
+    "0095-cloud-tenant-secret-calls-pass-an-in-cluster-gateway-and-a-separate-broker-identity.md",
+    "0095-referenced-file-versions-are-retained-by-hold-not-copied.md",
+    "0096-a-catalog-approval-request-grants-its-requester-nothing.md",
+    "0096-on-cloud-a-tenant-secrets-hosts-are-sealed-with-its-value.md",
+    "0102-a-deployment-administrators-role-grants-no-tenant-content-authority.md",
+    "0102-a-run-starts-only-once-its-compaction-decider-is-approved.md",
+    "0108-image-retrieval-uses-versioned-pointers.md",
+    "0108-thread-attachments-reach-a-model-only-when-its-agent-selects-them.md",
+    "0137-a-scratch-space-reaches-its-external-services-through-its-proxy.md",
+    "0137-the-data-protection-level-is-what-aidash-asks-of-openrouter.md",
+    "0151-each-transaction-participant-receives-only-its-own-part.md",
+    "0151-the-tenant-configurator-acts-with-its-tenant-administrators-full-authority.md",
+    "0152-oauth-connections-for-external-services-and-http-tools.md",
+    "0152-tenant-work-shares-database-connections-during-a-shortage.md",
+    "0169-agents-can-read-worksheets-by-cell-range-or-printed-page.md",
+    "0169-reply-room-and-provider-output.md",
+    "0187-aidash-agents-call-external-harnesses-over-acp.md",
+    "0187-preinstalled-tools-reach-outside-and-only-their-effects-need-approval.md",
+    "0188-a-preinstalled-tool-asks-for-sign-in-only-when-a-call-is-refused.md",
+    "0188-exposure-changes-are-appended-in-the-conversation-not-in-the-request-head.md",
+    "0195-a-waiting-conductor-wakes-only-for-its-tasks.md",
+    "0195-space-base-staging-counts-as-a-runner-observation.md",
+    "0195-telemetry-leaves-through-otlp.md",
+    "0196-built-in-memory-learns-from-versioned-sources-and-shares-facts-within-a-node.md",
+    "0196-outside-failures-are-typed-not-flattened.md",
+    "0201-scope-conductor-discovery-to-the-searching-run.md",
+    "0201-the-server-receives-plan-connection-callbacks-on-its-own-loopback.md",
+    "0202-native-keeps-the-run-message-summary-after-history.md",
+    "0202-system-declarations-follow-the-running-build.md",
+})
+
+
+def check_adr_numbers(root):
+    """Forbid new duplicate 4-digit ADR numbers across docs/adr/ (ADR 0264)."""
+    adr_dir = root / "docs" / "adr"
+    if not adr_dir.is_dir():
+        return []
+    by_number = {}
+    for entry in sorted(adr_dir.glob("*.md")):
+        match = re.match(r"^(\d{4})-", entry.name)
+        if match:
+            by_number.setdefault(match.group(1), []).append(entry.name)
+    errors = []
+    for number, names in sorted(by_number.items()):
+        if len(names) > 1 and not all(name in LEGACY_DUPLICATE_ADR_FILES for name in names):
             errors.append(
-                f"{MIGRATIONS_TEST}: the policy probe depends on {parent.group(1)}; it must depend on "
-                f"the execution head {execution[0]}"
+                f"docs/adr/: duplicate ADR number {number} ({', '.join(names)}); "
+                "allocate a unique 4-digit ADR number"
             )
     return errors
 
@@ -2608,11 +2705,7 @@ OUTSIDE_TX_RUN_ROOT_REEXPORTS = {
     "server/src/database.rs": 1,
 }
 OUTSIDE_TX_RUN_ROOT_SITES = {
-    ("server/src/apps/execution/capabilities/services/network.rs", "run"): 1,
-    ("server/src/apps/execution/capabilities/services/operations.rs", "run"): 1,
     ("server/src/apps/execution/capabilities/services/reclamation.rs", "join_isolated_under"): 1,
-    ("server/src/apps/execution/capabilities/services/reclamation.rs", "run_under"): 1,
-    ("server/src/apps/execution/capabilities/services/references.rs", "run"): 1,
     ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_operation"): 1,
     ("server/src/apps/execution/repositories/settle.rs", "start"): 1,
     ("server/src/apps/execution/repositories/settle.rs", "sweep"): 1,
@@ -2648,7 +2741,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/registry/views/script_tools.rs", "data_flows"): 1,
     ("server/src/apps/registry/views/script_tools.rs", "decide_data_flow"): 1,
     ("server/src/apps/registry/views/script_tools.rs", "try_script"): 1,
-    ("server/src/bootstrap.rs", "start"): 7,
+    ("server/src/bootstrap.rs", "start"): 6,
     ("server/src/bootstrap.rs", "spawn_activation_service"): 1,
     ("server/src/bootstrap.rs", "spawn_activation_workers"): 1,
     ("server/src/apps/identity/services/execution.rs", "operation_may_act"): 1,
@@ -4238,6 +4331,76 @@ def check_outside_deadlines(root):
                 line = clean.count("\n", 0, match.start()) + 1
                 errors.append(
                     f"{rel}:{line}: a timeout around borrowed OutsideTx work poisons it; use OutsideTx::deadline(limit).run(..) (#2015, ADR 0234)"
+                )
+    return errors
+
+
+STOP_SIGNAL = re.compile(r"\bwatch::Receiver\s*<\s*bool\s*>")
+WAITING_LOOP = re.compile(r"\b(?:loop|while\b[^{;]*)\s*\{")
+# Recognize a propagated error or an explicit return on a refused token.
+# This is a conservative syntactic check, not a proof of every control-flow path.
+TOKEN_REFUSAL = re.compile(
+    r"\.\s*(?:require_disposed|continue_after)\s*\([^;{}]*\)\s*\?"
+    r"|\bif\s*!\s*\w+\s*\.\s*is_usable\s*\(\s*\)\s*\{\s*return\b"
+)
+STOP_ARGUMENT = re.compile(r"\b\w*(?:stopping|shutdown)\b")
+# These start their loops over themselves.
+RESTARTS = re.compile(r"\b(?:run_loop_under_drain_slot|run_worker)\s*\(")
+
+
+def _service_loop_bodies(body, uses_stop_signal):
+    """Yield outermost repeated passes, not checks made before or after them."""
+    covered = -1
+    for match in WAITING_LOOP.finditer(body):
+        if match.start() < covered:
+            continue
+        depth = 0
+        for end in range(match.end() - 1, len(body)):
+            depth += {"{": 1, "}": -1}.get(body[end], 0)
+            if depth == 0:
+                break
+        if depth != 0:
+            continue
+        if not uses_stop_signal or STOP_ARGUMENT.search(body[match.start() : end]):
+            covered = end + 1
+            yield body[match.end() : end]
+
+
+def check_service_loops(root):
+    """A process-long loop does not outlive its refused OutsideTx (#2015, ADR 0234)."""
+    errors = []
+    for rel, path in rust_files_under(root, *_outside_tx_scan_roots(root)):
+        if is_test_rs(rel):
+            continue
+        raw = path.read_text()
+        if "OutsideTx" not in raw and "run_root" not in raw:
+            continue
+        _, clean = _strip_test_items(*_scan_rust_lex(raw))
+        for name, start, end in _function_spans(clean):
+            header = clean[clean.rfind(f"fn {name}", 0, start) : start]
+            body = clean[start:end]
+            uses_stop_signal = bool(STOP_SIGNAL.search(header))
+            if "OutsideTx" not in header or not (uses_stop_signal or "Passes::new" in body):
+                continue
+            passes = _service_loop_bodies(body, uses_stop_signal)
+            if any(not TOKEN_REFUSAL.search(pass_body) for pass_body in passes):
+                line = clean.count("\n", 0, start) + 1
+                errors.append(
+                    f"{rel}:{line}: {name} has a repeated pass without a recognizable propagated OutsideTx refusal check; "
+                    'end the pass with outside.require_disposed("the next pass")? (#2015, ADR 0234)'
+                )
+        for match in OUTSIDE_TX_RUN_ROOT.finditer(clean):
+            depth, end = 0, match.end()
+            for end in range(clean.index("(", match.start()), len(clean)):
+                depth += {"(": 1, ")": -1}.get(clean[end], 0)
+                if depth == 0:
+                    break
+            work = clean[match.end() : end]
+            if STOP_ARGUMENT.search(work) and not RESTARTS.search(work):
+                line = clean.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{rel}:{line}: a service on one root ends the process when a database session is lost; "
+                    "use provider_io::run_service (#2015, ADR 0234)"
                 )
     return errors
 
@@ -6272,20 +6435,112 @@ def check_tenant_apps(root):
 SCRIPT_TRANSPORT = "crates/aidash-domain/src/tool.rs"
 
 
+# This is a deliberately narrow static recognizer, not a SQL interpreter.
+# Pin the executable token shapes of the two known migrations (including the
+# backup/delegation statements). Only the real 0137 rejection guard's array may
+# vary. A change to the validator's control flow must update this checker.
+SCRIPT_DESCRIPTOR_BASE = "0137_script_tools_descriptor.sql"
+SCRIPT_DESCRIPTOR_WRAPPER = "0141_app_kind_and_tools.sql"
+SCRIPT_DESCRIPTOR_BASE_SHAPE = "2974a0f2f612ec68151f4b816b7ffb6089c7c34477c1fbd025f897d2af43c440"
+SCRIPT_DESCRIPTOR_WRAPPER_SHAPE = "7306bc589675a53ef7482698929792a707dbf7c70281b2af0382b292276f03bb"
+_SQL_TOKEN = re.compile(r"""'(?:''|[^'])*'|"(?:""|[^"])*"|[A-Za-z_]\w*|\$\w*\$|[^\s]""")
+_SQL_DOLLAR_TAG = re.compile(r"\$\w*\$")
+_SCRIPT_GUARD = re.compile(
+    r"\bOR \( transport - ARRAY \[ ((?:'[a-z_]+' , )*'[a-z_]+') \] : : text \[ \] \) < > '\{\}' : : jsonb\b"
+)
+
+
+def _descriptor_sql_tokens(sql):
+    """Preserve literals and executable tokens; discard actual SQL comments.
+
+    Recurse into dollar-quoted PL/pgSQL bodies, whose comments are SQL too.
+    Quoted values remain indivisible, so an arbitrary SELECT or literal cannot
+    masquerade as the rejection guard.
+    """
+    tokens = []
+    i = 0
+    while i < len(sql):
+        if sql[i].isspace():
+            i += 1
+        elif sql.startswith("--", i):
+            end = sql.find("\n", i)
+            i = len(sql) if end < 0 else end + 1
+        elif sql.startswith("/*", i):
+            depth = 1
+            i += 2
+            while depth:
+                if i >= len(sql):
+                    raise ValueError("unterminated SQL comment")
+                if sql.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif sql.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+        else:
+            match = _SQL_TOKEN.match(sql, i)
+            if match is None:
+                raise ValueError("unknown SQL token")
+            token = match[0]
+            i = match.end()
+            if _SQL_DOLLAR_TAG.fullmatch(token):
+                end = sql.find(token, i)
+                if end < 0:
+                    raise ValueError("unterminated SQL body")
+                tokens.extend([token, *_descriptor_sql_tokens(sql[i:end]), token])
+                i = end + len(token)
+            elif token in {"'", '"'}:
+                raise ValueError("unterminated SQL quote")
+            else:
+                tokens.append(token)
+    return tokens
+
+
+def _descriptor_shape(tokens):
+    return hashlib.sha256(tokens.encode()).hexdigest()
+
+
 def check_script_descriptor(root):
-    """The Registry's PostgreSQL check refuses a Script tool with a key it does
-    not name. A built-in app's tool with one stops every Tenant's creation."""
+    """Check keys accepted by the current, recognized Script validator chain."""
     path = root / SCRIPT_TRANSPORT
     source = path.read_text(encoding="utf-8") if path.is_file() else ""
     variant = re.search(r"^\tScript \{\n(.*?)^\t\},", source, re.M | re.S)
     if variant is None:
         return [f"{SCRIPT_TRANSPORT}: the Script transport is no longer here; update this check"]
     known = set()
-    for sql in sorted((root / "server/migrations/registry/sql/forward").glob("*.sql")):
-        text = sql.read_text(encoding="utf-8")
-        if "integration.script@1" in text:
-            known |= set(re.findall(r"[a-z_]+", " ".join(re.findall(r"'[^'\n]*'", text))))
-    return [
+    failures = []
+    forward = root / "server/migrations/registry/sql/forward"
+    for sql in sorted(forward.glob("*.sql")):
+        if sql.name < SCRIPT_DESCRIPTOR_BASE:
+            continue
+        try:
+            tokens = " ".join(_descriptor_sql_tokens(sql.read_text(encoding="utf-8")))
+        except ValueError as error:
+            failures.append(f"{sql.name}: cannot recognize descriptor SQL: {error}")
+            continue
+        if sql.name == SCRIPT_DESCRIPTOR_BASE:
+            guards = list(_SCRIPT_GUARD.finditer(tokens))
+            if len(guards) == 1:
+                guard = guards[0]
+                shape = tokens[:guard.start(1)] + "<allowed_keys>" + tokens[guard.end(1):]
+                if _descriptor_shape(shape) == SCRIPT_DESCRIPTOR_BASE_SHAPE:
+                    known = set(re.findall(r"'([a-z_]+)'", guard[1]))
+                    continue
+            failures.append(f"{sql.name}: unrecognized Script descriptor rejection guard; update this check")
+        elif sql.name == SCRIPT_DESCRIPTOR_WRAPPER:
+            if _descriptor_shape(tokens) == SCRIPT_DESCRIPTOR_WRAPPER_SHAPE and known:
+                # 0141 checks that data_flows is an array, strips that key, and
+                # delegates to a backup of the preceding validator.
+                known.add("data_flows")
+            else:
+                failures.append(f"{sql.name}: unrecognized Script descriptor strip/delegate chain; update this check")
+        elif re.search(r"\baidash_descriptor_\w+\b|\bEXECUTE\b", tokens, re.I):
+            # Later changes to the validator or opaque dynamic SQL may override
+            # or bypass the checked chain. Do not credit any older allowlist.
+            failures.append(f"{sql.name}: unrecognized later descriptor SQL; update this check")
+    return failures + [
         f"{SCRIPT_TRANSPORT}: no registry migration lets aidash_descriptor_is_valid accept"
         f" the Script transport key `{field}`"
         for field in re.findall(r"^\t\t([a-z_]+):", variant[1], re.M)
@@ -6759,7 +7014,161 @@ def check_orm_queries(root):
     return errors
 
 
+def check_gateway_grants(root):
+    """Classify every Tenant ORM field before workers load the full model (#2285).
+
+    gateway_row_locks checks the migrated schema and effective role privileges.
+    """
+    model = "server/src/apps/identity/models/tenants.rs"
+    grants = "deploy/postgres/gateway-grants.sql"
+    raw = (root / model).read_text()
+    models = _orm_models([(model, raw, *_scan_rust_lex(raw))])
+    table, fields = models.get("Tenant", (None, {}))
+    if table != "tenants" or not fields:
+        return [f"{model}: cannot determine the Tenant projection"]
+    sql = re.sub(r"--[^\n]*", "", (root / grants).read_text())
+    policy = re.search(r"VALUES\s+([^;]+?)\)\s+AS tenant_columns\b", sql, re.I)
+    if not policy:
+        return [f"{grants}: missing tenant_columns classification"]
+    columns = re.findall(r"\(\s*'([a-z0-9_]+)'\s*,\s*(?:true|false)\s*\)", policy[1], re.I)
+    errors = []
+    if "home_cell" in fields.values() or "home_cell" in columns:
+        errors.append(f"{grants}: home_cell must stay server-only")
+    if len(columns) != len(set(columns)):
+        errors.append(f"{grants}: duplicate Tenant column classification")
+    for name in sorted(set(fields.values()) ^ set(columns)):
+        errors.append(f"{grants}: Tenant projection and column policy disagree on {name}")
+    return errors
+
+
+def _brace_block(lexed, start_brace):
+    """Return slice inside balanced `{ ... }` starting at `start_brace`, or None."""
+    if start_brace < 0 or start_brace >= len(lexed) or lexed[start_brace] != "{":
+        return None
+    depth = 0
+    for idx in range(start_brace, len(lexed)):
+        ch = lexed[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return lexed[start_brace + 1 : idx]
+    return None
+
+
+def _extract_async_fns(block):
+    return set(re.findall(r"\basync\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*[<(]", block))
+
+
+def check_egress_scope_forwarding(root):
+    """Every EgressScopes and Meter method must be forwarded by its own-task wrapper.
+
+    DurableScopes and ScopedMeter delegate every method onto an isolated Tokio task
+    (ADR 0234). Because EgressScopes and Meter carry default methods for test mocks,
+    omitting one silently routes production gateway calls to the deny-all default.
+    """
+    trait_path = "crates/aidash-application/src/egress.rs"
+    own_task_path = "server/src/apps/execution/repositories/scope_egress/own_task.rs"
+    scope_egress_path = "server/src/apps/execution/repositories/scope_egress.rs"
+    errors = []
+
+    def body_of(rel_path, header_re, label):
+        path = root / rel_path
+        if not path.exists():
+            errors.append(f"{rel_path}: missing file for {label}")
+            return None
+        _, lexed = _scan_rust_lex(path.read_text())
+        match = re.search(header_re, lexed)
+        if not match:
+            errors.append(f"{rel_path}: missing `{label}`")
+            return None
+        brace = lexed.find("{", match.end() - 1)
+        body = _brace_block(lexed, brace)
+        if body is None:
+            errors.append(f"{rel_path}: unbalanced braces in `{label}`")
+        return body
+
+    pairs = [
+        (
+            r"\bpub\s+trait\s+EgressScopes\b[^{]*\{",
+            "pub trait EgressScopes",
+            [
+                (own_task_path, r"\bimpl\s+EgressScopes\s+for\s+DurableScopes\s*\{", "impl EgressScopes for DurableScopes"),
+                (scope_egress_path, r"\bimpl\s+EgressScopes\s+for\s+CallerTask\s*\{", "impl EgressScopes for CallerTask"),
+            ],
+        ),
+        (
+            r"\bpub\s+trait\s+Meter\b[^{]*\{",
+            "pub trait Meter",
+            [
+                (scope_egress_path, r"\bimpl\s+Meter\s+for\s+ScopedMeter\s*\{", "impl Meter for ScopedMeter"),
+            ],
+        ),
+    ]
+    for trait_re, trait_label, impls in pairs:
+        trait_body = body_of(trait_path, trait_re, trait_label)
+        if trait_body is None:
+            continue
+        expected = _extract_async_fns(trait_body)
+        if not expected:
+            errors.append(f"{trait_path}: found no async methods in `{trait_label}`")
+            continue
+        for impl_path, impl_re, impl_label in impls:
+            impl_body = body_of(impl_path, impl_re, impl_label)
+            if impl_body is None:
+                continue
+            missing = sorted(expected - _extract_async_fns(impl_body))
+            for method in missing:
+                errors.append(
+                    f"{impl_path}: `{impl_label}` omits `{method}`; forward it explicitly "
+                    f"instead of inheriting `{trait_label}`'s default"
+                )
+    return errors
+
+
+def check_graphql_serial_resolvers(root):
+    """App API GraphQL resolvers must not open concurrent DB transactions on one task (#1853).
+
+    QueryRoot must use `#[Object(serial)]` so multi-alias queries execute sequentially,
+    and every async method inside a `#[ComplexObject]` impl must acquire `db_serial.lock()`
+    so list-element fan-out cannot overlap database transactions on the same Tokio task.
+    """
+    rel_path = "server/src/apps/collections/graphql.rs"
+    path = root / rel_path
+    if not path.exists():
+        return [f"{rel_path}: missing GraphQL schema file"]
+    _, lexed = _scan_rust_lex(path.read_text())
+    errors = []
+    if not re.search(r"#\[\s*Object\s*\(\s*[^]]*\bserial\b[^]]*\)\s*\]\s*impl\s+QueryRoot\b", lexed):
+        errors.append(
+            f"{rel_path}: `impl QueryRoot` must use `#[Object(serial)]` so multi-alias queries "
+            "cannot nest database transactions on one Tokio task (#1853)"
+        )
+    for match in re.finditer(r"#\[\s*ComplexObject(?:\s*\([^]]*\))?\s*\]\s*impl\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{", lexed):
+        struct_name = match.group(1)
+        body = _brace_block(lexed, match.end() - 1)
+        if body is None:
+            errors.append(f"{rel_path}: unbalanced braces in `#[ComplexObject] impl {struct_name}`")
+            continue
+        for fn_match in re.finditer(r"\basync\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)\b", body):
+            fn_name = fn_match.group(1)
+            brace = body.find("{", fn_match.end())
+            fn_body = _brace_block(body, brace)
+            if fn_body is None:
+                continue
+            if not re.search(r"\bdb_serial\s*\.\s*lock\s*\(\s*\)", fn_body):
+                errors.append(
+                    f"{rel_path}: `#[ComplexObject] impl {struct_name}::{fn_name}` must acquire "
+                    "`gql.db_serial.lock().await` before database I/O (#1853)"
+                )
+    return errors
+
+
 CHECKS = {
+    "gateway-grants": check_gateway_grants,
+    "egress-scope-forwarding": check_egress_scope_forwarding,
+    "graphql-serial-resolvers": check_graphql_serial_resolvers,
     "da-revocation": check_da_revocation,
     "lent-lease": check_lent_lease,
     "lock-order": check_lock_order,
@@ -6780,6 +7189,7 @@ CHECKS = {
     "outside-tx-roots": check_outside_tx_roots,
     "held-blob-io": check_held_blob_io,
     "outside-deadlines": check_outside_deadlines,
+    "service-loops": check_service_loops,
     "no-access-suspend": check_no_access_suspend,
     "drive-index-single-send": check_drive_index_single_send_sole_callers,
     "conductor-queue-writes": check_conductor_queue_writes,
@@ -6818,6 +7228,7 @@ CHECKS = {
     "insert-values": check_insert_values,
     "terminal-writes": check_terminal_writes,
     "migrations": check_migrations,
+    "adr-numbers": check_adr_numbers,
     "boundaries": check_boundaries,
     "model-fields": check_model_fields,
     "orm-queries": check_orm_queries,

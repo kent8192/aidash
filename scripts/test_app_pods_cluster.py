@@ -138,6 +138,26 @@ class Cluster:
         self.kubectl("apply", "-f", "-", data=documents[0])
 
 
+def withdraw_within_minute(cluster, named, pods):
+    before = pods()
+    assert len(before) == 1, before
+    asked = time.monotonic()
+    reply = cluster.post("/v3/app-pods/stop", named)
+    ending = reply["ending"]
+    assert type(ending) is int and 0 <= ending <= len(before), reply
+    remaining = pods()
+    # Zero means the Runner confirmed deletion within its reply budget, not
+    # that it asked to stop no Pods. A pending deletion may finish later.
+    assert ending != 0 or not remaining, (reply, remaining)
+    while remaining:
+        assert time.monotonic() - asked < 60, (reply, remaining)
+        time.sleep(1)
+        remaining = pods()
+    elapsed = time.monotonic() - asked
+    assert elapsed < 60, (reply, elapsed)
+    return elapsed
+
+
 def main():
     cluster = Cluster(Path(sys.argv[1]).resolve())
     cluster.policy()
@@ -172,21 +192,17 @@ def main():
 
     # A withdrawn version is gone within a minute (#1658 d13).
     named = {field: key[field] for field in ("tenant", "app", "version")}
-    asked = time.monotonic()
-    assert cluster.post("/v3/app-pods/stop", named)["ending"] == 1
-    while pods():
-        assert time.monotonic() - asked < 60, "the withdrawn app still runs"
-        time.sleep(1)
-    ended = time.monotonic() - asked
+    ended = withdraw_within_minute(cluster, named, pods)
 
-    # The shipped Reports app starts too. Its Report passes on the 404 of the stub (#1868).
+    # The shipped Reports app starts too. The stub Egress gateway (python3 -m http.server)
+    # answers POST /api/app with 501, which Reports surfaces in an alert (#1868).
     archive = shipped("reports")
     key = {"tenant": "acme", "app": "aidash.reports", "version": "1.0.0", "package": hashlib.sha256(archive).hexdigest()}
     address, reports = cluster.opened(key, archive)
     page = cluster.fetch("preview", address)
     assert page and 'id="app-content"' in page, page
     page = cluster.fetch("preview", address, "/view")
-    assert page and 'class="rp-alert"' in page and "404" in page, page
+    assert page and 'class="rp-alert"' in page and "501" in page, page
     reply = cluster.post("/v3/app-pods/tools/call", dict(
         key, tool="report-clock", input={}, token="aidash_app_check", seconds=30))
     assert reply == {"outcome": "succeeded", "output": [{"kind": "daily_pace_check"}]}, reply

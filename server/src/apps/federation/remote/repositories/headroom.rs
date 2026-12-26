@@ -78,6 +78,13 @@ impl Definitions for Context<'_> {
 
 #[async_trait]
 impl PromptSources for Context<'_> {
+	async fn external_agent_seat(&self, run: &RunMetadata) -> Result<bool> {
+		Ok(self
+			.execution(run.id)
+			.await?
+			.context
+			.is_external_agent_seat())
+	}
 	async fn snapshot(&self, run: &RunMetadata) -> Result<BindingSnapshot> {
 		binding_snapshot(&*self.execution(run.id).await?)
 	}
@@ -140,6 +147,9 @@ impl<'a> Borrowed<'a> {
 
 #[async_trait]
 impl PromptSources for Borrowed<'_> {
+	async fn external_agent_seat(&self, _: &RunMetadata) -> Result<bool> {
+		Ok(self.run.context.is_external_agent_seat())
+	}
 	async fn snapshot(&self, _: &RunMetadata) -> Result<BindingSnapshot> {
 		binding_snapshot(self.run)
 	}

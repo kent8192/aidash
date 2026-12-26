@@ -204,6 +204,10 @@ pub enum Refusal {
 	MemberBindingUnlistable(String),
 	#[error("creating Run has ended")]
 	CreatorRunEnded,
+	/// The reference the call passed. An unregistered Agent and one this Run may
+	/// not see are this same refusal (ADR 0258).
+	#[error("member was not found or cannot be used: {0}")]
+	MemberUnavailable(String),
 }
 
 impl Explain for Refusal {
@@ -305,6 +309,13 @@ impl Explain for Refusal {
 				statement!("The creating Run has ended."),
 				SameCall::FailsAgain,
 			),
+			// The words are the Agent's: it passed this reference.
+			Self::MemberUnavailable(member) => Explanation::new(
+				agent_code!("subnode_member_unavailable"),
+				statement!("The Agent named here was not found, or this Run cannot use it."),
+				SameCall::FailsAgain,
+			)
+			.quoting(Quote::new(QuoteAuthor::Agent, member.clone())),
 		}
 	}
 }

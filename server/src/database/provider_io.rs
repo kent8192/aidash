@@ -166,6 +166,50 @@ where
 	}
 }
 
+/// Run a loop that lasts as long as the process on a token of its own. A token
+/// refuses all further work once one database session ended without a confirmed
+/// cleanup, so a loop that logged the refusals and went on would never work
+/// again. It returns the error instead, and `work` starts over on a new task
+/// and token. Any other end of `work` ends the service.
+pub(crate) async fn run_service<E>(
+	name: &'static str,
+	work: impl for<'a> Fn(
+		&'a mut OutsideTx,
+	) -> Pin<Box<dyn Future<Output = std::result::Result<(), E>> + Send + 'a>>
+	+ Send
+	+ Sync
+	+ 'static,
+) -> std::result::Result<(), E>
+where
+	E: From<aidash_application::Error> + std::fmt::Display + Send + 'static,
+{
+	/// Keeps a loop that cannot confirm its cleanup from starting over in a hurry.
+	const RESTART_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+	let work = std::sync::Arc::new(work);
+	loop {
+		let work = std::sync::Arc::clone(&work);
+		let (ended, usable) = try_isolated_root(move |outside| {
+			Box::pin(async move {
+				let ended = work(&mut *outside).await;
+				(ended, outside.is_usable())
+			})
+		})
+		.await
+		.map_err(|_| {
+			E::from(aidash_application::Error::Unavailable(format!(
+				"{name} draining"
+			)))
+		})?;
+		match ended {
+			Err(error) if !usable => {
+				tracing::warn!(service = name, %error, "a database session ended unconfirmed; the service starts over");
+				tokio::time::sleep(RESTART_DELAY).await;
+			}
+			ended => return ended,
+		}
+	}
+}
+
 /// Run closure-scoped work registered with a surviving [`DrainSupervisor`] so
 /// parent cancellation keeps the recovery/authority fence held until the child
 /// finishes unwinding and dropping its transactions (ADR 0234, #1967). The
@@ -1091,6 +1135,35 @@ mod tests {
 		}))
 		.await;
 		assert!(matches!(refused, Err(DrainError::Draining { .. })));
+	}
+
+	/// A loop whose token was refused goes on with a new one, and any other end
+	/// of the loop reaches the caller.
+	#[tokio::test(start_paused = true)]
+	async fn a_service_starts_over_only_after_an_unconfirmed_cleanup() {
+		use std::sync::{
+			Arc,
+			atomic::{AtomicUsize, Ordering},
+		};
+		let starts = Arc::new(AtomicUsize::new(0));
+		let seen = starts.clone();
+		let ended = run_service("test service", move |outside| {
+			let seen = seen.clone();
+			Box::pin(async move {
+				if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+					outside
+						.exclusive_disposing("lost session", async || ((), false))
+						.await;
+				}
+				outside.require_disposed("the next pass")?;
+				Err::<(), _>(aidash_application::Error::Invalid("ends it".into()))
+			})
+		})
+		.await;
+		assert!(
+			matches!(ended, Err(aidash_application::Error::Invalid(message)) if message == "ends it")
+		);
+		assert_eq!(starts.load(Ordering::SeqCst), 2);
 	}
 
 	/// A bridge child does part of its caller's work, so it is held to the

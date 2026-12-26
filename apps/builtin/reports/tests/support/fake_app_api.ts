@@ -155,7 +155,7 @@ export interface FakeCaller {
   runId?: string;
   /**
    * The Node of the Run a Script tool's token works in: it changes nothing
-   * elsewhere, and reads elsewhere only what an approved flow names (ADR 0249).
+   * elsewhere, and reads elsewhere only what an approved flow names (ADR 0266).
    */
   runNode?: string;
   /** What the server recorded of this Run's reads. */
@@ -1260,7 +1260,7 @@ export function createFakeTenant(
     api.callers.set(`router-${subject}`, {
       subject,
       scriptToolVersion: "aidash.reports.report-router@1.0.0",
-      // Report Duties live in the Tenant's default Node (ADR 0251).
+      // Report Duties live in the Tenant's default Node (ADR 0268).
       runNode: "default",
     });
   }

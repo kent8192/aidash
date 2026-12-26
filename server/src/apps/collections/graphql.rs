@@ -47,7 +47,8 @@ use async_graphql::{
 use reinhardt::{Request, Response, StatusCode, http::ViewResult, post};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 /// Per-request context injected into every GraphQL execution.
@@ -59,6 +60,9 @@ pub struct GraphqlContext {
 	pub scope: AppCallerScope,
 	pub call_context: CallContext,
 	pub request_locale: Option<String>,
+	/// Serializes `ComplexObject` resolvers across list elements on this Tokio task so
+	/// one GraphQL request never holds two database transactions at once (#1853).
+	db_serial: Arc<Mutex<()>>,
 }
 
 async fn audit_records_denial(gql: &GraphqlContext, kind: &str, node: &str, reason: &str) {
@@ -1173,6 +1177,7 @@ impl CollectionObject {
 			return Ok(Vec::new());
 		}
 		let gql = ctx.data::<GraphqlContext>()?;
+		let _db_serial = gql.db_serial.lock().await;
 		let caller = enforce_records_read(gql, &self.node).await?;
 		let id = parse_uuid(&self.id, "collection id")?;
 		let rules = service::list_rules(&gql.federation, caller, &self.node, id)
@@ -1342,6 +1347,7 @@ impl RecordVersionObject {
 			return Ok(None);
 		};
 		let gql = ctx.data::<GraphqlContext>()?;
+		let _db_serial = gql.db_serial.lock().await;
 		let value =
 			aidash_data::load_run_for_version(&gql.federation, &gql.identity, &gql.scope, run_id)
 				.await
@@ -1355,6 +1361,7 @@ impl RecordVersionObject {
 		ctx: &Context<'_>,
 	) -> async_graphql::Result<Vec<AidashDriveVersionObject>> {
 		let gql = ctx.data::<GraphqlContext>()?;
+		let _db_serial = gql.db_serial.lock().await;
 		let items = aidash_data::load_evidence_drive_versions(
 			&gql.federation,
 			&gql.identity,
@@ -1450,7 +1457,9 @@ pub struct PlacementSettingsObject {
 
 pub struct QueryRoot;
 
-#[Object]
+// Sibling root fields run serially on the request's Tokio task so multi-alias
+// queries never open concurrent database transactions on one task (#1853).
+#[Object(serial)]
 impl QueryRoot {
 	async fn me(&self, ctx: &Context<'_>) -> async_graphql::Result<MeObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
@@ -2687,6 +2696,7 @@ pub async fn graphql(
 		scope,
 		call_context,
 		request_locale,
+		db_serial: Arc::new(Mutex::new(())),
 	};
 	let is_mutation =
 		graphql_operation_is_mutation(&gql_request.query, gql_request.operation_name.as_deref());

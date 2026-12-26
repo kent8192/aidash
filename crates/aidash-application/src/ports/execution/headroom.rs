@@ -9,6 +9,9 @@ use uuid::Uuid;
 /// transaction answers these from it (ADR 0260).
 #[async_trait]
 pub trait PromptSources: Send + Sync {
+	/// Whether the Run is an External Agent seat, which has no Binding snapshot
+	/// and no prompt that Aidash builds (ADR 0252).
+	async fn external_agent_seat(&self, run: &RunMetadata) -> Result<bool>;
 	async fn snapshot(
 		&self,
 		run: &RunMetadata,

@@ -576,16 +576,15 @@ async function boardHandlers(main: unknown, form: unknown = null) {
   const script = await Deno.readTextFile(
     new URL("../static/board.js", import.meta.url),
   );
-  // deno-lint-ignore no-explicit-any
-  const handlers: Record<string, (event: any) => void> = {};
+  type BoardHandler = (event: unknown) => void;
+  const handlers: Record<string, BoardHandler> = {};
   class Form {
     constructor(private inputs: unknown[]) {}
     querySelectorAll = () => this.inputs;
   }
   new Function("document", "HTMLFormElement", script)(
     {
-      // deno-lint-ignore no-explicit-any
-      addEventListener: (name: string, run: (event: any) => void) =>
+      addEventListener: (name: string, run: BoardHandler) =>
         (handlers[name] = run),
       getElementById: () => main,
       querySelector: () => form,
