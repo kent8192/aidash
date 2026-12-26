@@ -373,7 +373,23 @@ impl RunnerHttp {
 						| "/v2/layer/prune-chunk"
 						| "/v2/files/usage"
 				);
-				let expires = directory.expires_at(binding, cleanup).await?;
+				let (expires, claim) = directory.lease(binding, cleanup).await?;
+				// Workers hold a placement, which predates the first claim observation.
+				// Only the lifecycle command may authorize creating a new volume.
+				if path == "/v2/pods/ensure" && !fields.contains_key("pod_generation") {
+					let uid = claim.ok_or_else(|| ExecutionPodError::Remote {
+						code: ExecutionPodErrorCode::UnconfirmedLayerVolume,
+						message: "Waiting for the Task Layer claim identity".into(),
+						call: None,
+					})?;
+					fields.insert("pod_generation".into(), json!(binding.fence.pod_generation));
+					fields.insert(
+						"task_generation".into(),
+						json!(binding.fence.task_generation),
+					);
+					fields.insert("claim_uid".into(), json!(uid));
+					fields.insert("fresh".into(), json!(false));
+				}
 				// An ended handed-over Layer is pruned and its replaced Pods are
 				// searched with the same confirmed owner (#1710).
 				if matches!(
