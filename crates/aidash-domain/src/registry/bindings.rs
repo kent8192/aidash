@@ -315,6 +315,39 @@ impl AgentBindings {
 			.collect()
 	}
 
+	/// Candidate lookups for a Home participant, before checking installation.
+	/// A participant mapping includes the Personal bank and the shared bank.
+	/// It cannot carry a Tool's argument restrictions or the Conductor's
+	/// shared-only access. An alias does not change the operation or its switch.
+	pub fn participant_lookups(
+		&self,
+		agent: &QualifiedRef,
+		disabled: &[String],
+	) -> Vec<QualifiedRef> {
+		use crate::tool::{conductor, preinstalled::MEMORY_LOOKUP};
+		if agent.id == conductor::ID
+			|| !self.exposure_policy().is_deferred()
+			|| self.memory_lookup_disabled(disabled)
+		{
+			return vec![];
+		}
+		let defaults = self.internal_memory_defaults(agent);
+		defaults
+			.iter()
+			.map(|item| &item.binding)
+			.chain(&self.bindings)
+			.filter(|binding| {
+				binding.kind == BindingKind::Tool
+					&& binding.narrow.scope.is_empty()
+					&& binding.narrow.limits.is_empty()
+					&& MEMORY_LOOKUP.iter().any(|operation| {
+						binding.target == QualifiedRef::builtin(&agent.registry_deployment, operation)
+					})
+			})
+			.map(|binding| binding.target.clone())
+			.collect()
+	}
+
 	/// Whether some Agent Plugin carries a Skill, which makes it a Skill context like a Skill
 	/// Source.
 	pub fn has_plugin_skills(&self) -> bool {

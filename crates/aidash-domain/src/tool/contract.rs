@@ -159,7 +159,7 @@ impl AgentFlag {
 				.iter()
 				.any(|name| config.operations.contains(*name)),
 			Self::MemoryWrite => config.operations.contains("memory_amend"),
-			Self::MemoryRead => ["memory_list", "memory_grep", "memory_read"]
+			Self::MemoryRead => super::preinstalled::MEMORY_LOOKUP
 				.iter()
 				.any(|name| config.operations.contains(*name)),
 			Self::WorkspaceRetrieval => config.operations.contains("thread_read"),
