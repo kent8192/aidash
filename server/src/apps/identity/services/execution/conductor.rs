@@ -2196,6 +2196,61 @@ pub(super) enum TeamCall<'a> {
 	Handoff,
 }
 
+/// Shared revision, queue-mapping, stale-reason, and request-justification
+/// checks for `topology_apply`, invoked both during read-only pre-transaction
+/// storage prefetch and again on commit inside
+/// [`team_operation_with_recovery_files`].
+async fn validate_topology_apply_against_saved(
+	access: &mut Access,
+	run: &Run,
+	old: &Saved,
+	doc: &Topology,
+	input: &Value,
+	same_document: bool,
+	resolution: Option<&requests::resolution::Resolution>,
+) -> Result<Option<Violation>> {
+	if input["revision"].as_i64() != Some(old.revision) {
+		return Err(Error::Conflict("The Topology revision changed.".into()));
+	}
+	if !same_document {
+		// Report a correctable mapping error before starting any handoff.
+		// sync_queues repeats this check against the locked runtime.
+		if let Some(violation) = migration::queue_violation(old, doc) {
+			return Ok(Some(violation));
+		}
+		if let Some(path) = topology::team::stale_reason(&old.document, doc) {
+			return Err(Error::ToolRefused(
+				TeamToolRefusal::WhyNotRewritten {
+					words: path.to_string(),
+				}
+				.refused(),
+			));
+		}
+		let resolved_request = resolution.is_some_and(requests::resolution::Resolution::justifies);
+		if input["request"].is_null() {
+			if input["migration"].is_null() && !resolved_request {
+				return Err(Error::ToolRefused(
+					TeamToolRefusal::RequestOrEvidenceMissing.refused(),
+				));
+			}
+		} else if !resolution.is_some_and(requests::resolution::Resolution::request_is_id) {
+			let request = input["request"]
+				.as_str()
+				.and_then(|v| v.parse::<Uuid>().ok())
+				.ok_or_else(|| Error::ToolRefused(TeamToolRefusal::RequestMissing.refused()))?;
+			if teams::request_message(access, run.thread_id, request)
+				.await?
+				.is_none()
+			{
+				return Err(Error::ToolRefused(
+					TeamToolRefusal::RequestUnavailable.refused(),
+				));
+			}
+		}
+	}
+	Ok(None)
+}
+
 pub(super) async fn team_operation(
 	access: &mut Access,
 	f: &Federation,
@@ -2316,51 +2371,18 @@ async fn team_operation_with_recovery_files(
 	};
 	if op == "topology_apply"
 		&& let Some(old) = &saved
+		&& let Some(violation) = validate_topology_apply_against_saved(
+			access,
+			run,
+			old,
+			&doc,
+			&input,
+			same_document,
+			resolution.as_ref(),
+		)
+		.await?
 	{
-		if input["revision"].as_i64() != Some(old.revision) {
-			return Err(Error::Conflict("The Topology revision changed.".into()));
-		}
-		if !same_document {
-			// Report a correctable mapping error before starting any handoff.
-			// sync_queues repeats this check against the locked runtime.
-			if let Some(violation) = migration::queue_violation(old, &doc) {
-				return Ok(json!({"violations":[violation]}));
-			}
-			if let Some(path) = topology::team::stale_reason(&old.document, &doc) {
-				return Err(Error::ToolRefused(
-					TeamToolRefusal::WhyNotRewritten {
-						words: path.to_string(),
-					}
-					.refused(),
-				));
-			}
-			let resolved_request = resolution
-				.as_ref()
-				.is_some_and(requests::resolution::Resolution::justifies);
-			if input["request"].is_null() {
-				if input["migration"].is_null() && !resolved_request {
-					return Err(Error::ToolRefused(
-						TeamToolRefusal::RequestOrEvidenceMissing.refused(),
-					));
-				}
-			} else if !resolution
-				.as_ref()
-				.is_some_and(requests::resolution::Resolution::request_is_id)
-			{
-				let request = input["request"]
-					.as_str()
-					.and_then(|v| v.parse::<Uuid>().ok())
-					.ok_or_else(|| Error::ToolRefused(TeamToolRefusal::RequestMissing.refused()))?;
-				if teams::request_message(access, run.thread_id, request)
-					.await?
-					.is_none()
-				{
-					return Err(Error::ToolRefused(
-						TeamToolRefusal::RequestUnavailable.refused(),
-					));
-				}
-			}
-		}
+		return Ok(json!({"violations":[violation]}));
 	}
 	let update = if let TeamCall::PlaybookApply { mut record, legacy } = call
 		&& let [reference] = record.items.as_slice()

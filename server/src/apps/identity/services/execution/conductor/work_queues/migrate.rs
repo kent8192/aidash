@@ -46,6 +46,47 @@ pub(crate) struct ItemMigration<'a> {
 	pub(crate) key: &'a str,
 }
 
+fn preflight_holders(
+	ledger: &ConductorRequestLedger,
+	subnode_id: Uuid,
+	scope: &ItemScope,
+	exec: &ItemExecution,
+	successor_evidence: &[EvidenceRequirement],
+) -> BTreeMap<String, CarriedSeat> {
+	let mut holders = carried_seats(ledger, subnode_id, scope, exec);
+	for name in exec
+		.evidence_requirements()
+		.iter()
+		.chain(successor_evidence.iter())
+		.flat_map(|req| req.page_image_readers())
+	{
+		holders.entry(name.clone()).or_default();
+	}
+	for req in successor_evidence {
+		match req {
+			EvidenceRequirement::Command {
+				participant: Some(name),
+				..
+			}
+			| EvidenceRequirement::File {
+				participant: Some(name),
+				..
+			}
+			| EvidenceRequirement::ReadBack {
+				participant: Some(name),
+				..
+			} => {
+				holders.entry(name.clone()).or_default();
+			}
+			_ => {}
+		}
+	}
+	if let Some(name) = &exec.held_image_reader {
+		holders.entry(name.clone()).or_default();
+	}
+	holders
+}
+
 /// Plan and fetch live-Pod / saved-tree file evidence outside any transaction
 /// or worker lease for the exact held Work Queue item(s) that a non-replayed
 /// recovery call will migrate with unscoped `File` or `ReadBack` requirements
@@ -139,7 +180,9 @@ pub(in super::super) async fn prefetch_recovery_files(
 				};
 				let doc = state.document.without_sources();
 				let balancing = doc.load_balancing.iter().find(|lb| lb.queue == queue_name);
-				if let Some(queue) = state.runtime.queues.get(queue_name)
+				if state.state.orphaned_by.is_none()
+					&& state.runtime.stopped.is_none()
+					&& let Some(queue) = state.runtime.queues.get(queue_name)
 					&& let Some(row) = queue.state.items.get(&preflight.scope.item)
 					&& let Some(exec) = queue.executions.get(&preflight.scope.item)
 					&& row.attempts == preflight.scope.attempt
@@ -153,7 +196,16 @@ pub(in super::super) async fn prefetch_recovery_files(
 					&& let Some(Ok(successor_reqs)) =
 						balancing.map(|lb| lb.effective_evidence(&row.spec))
 				{
-					candidates.push((row.output_dir.clone(), exec.clone(), successor_reqs));
+					let holders = preflight_holders(
+						&preflight.ledger.ledger,
+						preflight.subnode,
+						&preflight.scope,
+						exec,
+						&successor_reqs,
+					);
+					if check_seats(&doc, queue_name, exec, &holders).is_ok() {
+						candidates.push((row.output_dir.clone(), exec.clone(), successor_reqs));
+					}
 				}
 			} else {
 				// Validate the exact active request/disposition scope read-only
@@ -192,16 +244,55 @@ pub(in super::super) async fn prefetch_recovery_files(
 						return Ok(Vec::new());
 					}
 				}
-				let Ok(doc) =
+				let Ok(mut doc) =
 					aidash_domain::topology::decode(input["document"].as_str().unwrap_or(""))
 				else {
 					return Ok(Vec::new());
 				};
-				if let Some(old) = &root_saved
-					&& input["revision"].as_i64() != Some(old.revision)
-				{
+				// Pin the requester-visible Catalog and run the same read-only
+				// authoritative Topology/Agent/Model/route check as commit so a
+				// semantically invalid revision never schedules storage fetches.
+				access.set_node(run.node.clone());
+				crate::authorization::catalog::list_in(access, &Default::default()).await?;
+				let (violations, _) =
+					super::super::check(access, &f.store, &mut doc, Some((f, run))).await?;
+				if !violations.is_empty() {
 					return Ok(Vec::new());
 				}
+				let same_document = root_saved
+					.as_ref()
+					.map(|old| -> Result<bool> {
+						Ok(serde_json::to_value(&doc)? == serde_json::to_value(&old.document)?)
+					})
+					.transpose()?
+					.unwrap_or(false);
+				if let Some(old) = &root_saved {
+					match super::super::validate_topology_apply_against_saved(
+						access,
+						run,
+						old,
+						&doc,
+						input,
+						same_document,
+						Some(&resolution),
+					)
+					.await
+					{
+						Ok(None) => {}
+						Ok(Some(_))
+						| Err(
+							Error::Conflict(_)
+							| Error::ToolRefused(_)
+							| Error::NotFound(_)
+							| Error::Invalid(_),
+						) => return Ok(Vec::new()),
+						Err(err) => return Err(err),
+					}
+					if old.runtime.work.check_replacement(&doc).is_err() {
+						return Ok(Vec::new());
+					}
+				}
+				let ledger = requests::read(&mut **access.tx, run.thread_id).await?;
 				let applied_doc = doc.without_sources();
 				for (target_subnode, scope, _) in resolution.migrate_scopes() {
 					let Some(thread) =
@@ -212,7 +303,10 @@ pub(in super::super) async fn prefetch_recovery_files(
 					let Some(state) = super::super::saved(access, thread).await? else {
 						continue;
 					};
-					if state.subnode.map(|s| s.0) != Some(*target_subnode) {
+					if state.subnode.map(|s| s.0) != Some(*target_subnode)
+						|| state.state.orphaned_by.is_some()
+						|| state.runtime.stopped.is_some()
+					{
 						continue;
 					}
 					let Some(queue) = state.runtime.queues.get(&scope.queue) else {
@@ -231,7 +325,7 @@ pub(in super::super) async fn prefetch_recovery_files(
 					{
 						continue;
 					}
-					if thread != run.thread_id
+					if (thread != run.thread_id || same_document)
 						&& exec
 							.pinned()
 							.and_then(|pin| i64::try_from(pin.revision).ok())
@@ -253,7 +347,16 @@ pub(in super::super) async fn prefetch_recovery_files(
 					if let Some(Ok(successor_reqs)) =
 						balancing.map(|lb| lb.effective_evidence(&row.spec))
 					{
-						candidates.push((row.output_dir.clone(), exec.clone(), successor_reqs));
+						let holders = preflight_holders(
+							&ledger.ledger,
+							*target_subnode,
+							scope,
+							exec,
+							&successor_reqs,
+						);
+						if check_seats(effective_doc, &scope.queue, exec, &holders).is_ok() {
+							candidates.push((row.output_dir.clone(), exec.clone(), successor_reqs));
+						}
 					}
 				}
 			}

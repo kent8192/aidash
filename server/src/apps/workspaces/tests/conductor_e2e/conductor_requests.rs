@@ -8234,6 +8234,50 @@ async fn image_recovery_rejects_ineligible_resume_and_resolution_before_storage_
 		"ineligible topology_apply resolution must not trigger FileTarget::Request::ask"
 	);
 
+	// 2b. An otherwise valid resolves/dispositions request with a syntactically
+	// decodable, current-revision document that declares an unavailable Agent
+	// (while retaining the required unscoped File evidence) MUST return the
+	// intended violation without initiating any storage request or changing
+	// the item attempt.
+	let mut invalid_agent_doc = repaired.clone();
+	invalid_agent_doc["participants"][3]["agent"] = json!("nonexistent-agent@9.9.9");
+	invalid_agent_doc["participants"][3]["why"] =
+		json!("Try unavailable agent while retaining required file evidence.");
+	let invalid_agent_resp = auth
+		.team_call(
+			&s.runtime,
+			&root,
+			"topology_apply",
+			json!({
+				"revision": 2,
+				"document": invalid_agent_doc.to_string(),
+				"resolves": [req_id.as_str()],
+				"dispositions": { req_id.as_str(): "migrate_item" }
+			}),
+			"invalid-agent-with-valid-migrate-item",
+		)
+		.await
+		.expect("invalid Agent declaration must return a violations payload, not a storage error");
+	let violations = invalid_agent_resp["violations"]
+		.as_array()
+		.expect("expected violations array for invalid Agent declaration");
+	assert!(
+		violations
+			.iter()
+			.any(|v| v["code"] == "agent_unavailable" && v["path"] == "/participants/3/agent"),
+		"expected agent_unavailable violation on /participants/3/agent: {invalid_agent_resp}"
+	);
+	assert_eq!(
+		checkpoint_materialization_status(&s, pending_checkpoint_id).await,
+		("not_requested".to_owned(), None),
+		"semantically invalid topology_apply must not trigger FileTarget::Request::ask"
+	);
+	assert_eq!(
+		item_record(&s.card().await, PAGES_QUEUE, "book")["attempts"],
+		1
+	);
+	assert_eq!(open_ids(&ledger(&s).await), vec![req_id.clone()]);
+
 	// 3. Control: a valid explicit migrate_item while the stowed layer is still
 	// pending DOES initiate the saved-layer tree request and fails closed as Stale.
 	let mut migrate_doc = repaired.clone();
