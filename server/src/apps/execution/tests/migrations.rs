@@ -8841,6 +8841,177 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 		)
 		.await
 	);
+	// Guarded rollback (ADR 0272): reversing 0138 is refused with SQLSTATE 55000
+	// once any post-0138 deferred@1 Run snapshot or 1.1.0 Agent normalization exists,
+	// because pre-0138 binaries require `aidash.capability_unload` and 1.0.0 pins.
+	let scratch = fixture.scratch_space("acme").await;
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let thread = Uuid::new_v4();
+	let post_run = Uuid::new_v4();
+	let mut run_seed_tx = aidash_server::database::native::Pool::from(pool.clone())
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *run_seed_tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		aidash_server::database::lock_order::LockKey::Uuid(thread),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"node",
+						"title",
+						"revision",
+						"scratch_space_id",
+						"created_by",
+					]
+					.map(Alias::new),
+				)
+				.values_panic::<_, reinhardt::query::Value>([
+					thread.into(),
+					"acme".into(),
+					node.clone().into(),
+					"Post-0138 Run".into(),
+					0_i64.into(),
+					scratch.into(),
+					"alice".into(),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	let post_0138_context = json!({
+		"binding_snapshot": {
+			"schema_version": 1,
+			"agent": {"registry_deployment": "aidash://fixture", "id": "legacy-agent", "version": "1.0.0"},
+			"remote": false,
+			"definitions": [{
+				"identity": {"registry_deployment": "aidash://fixture", "id": "legacy-agent", "version": "1.0.0"},
+				"digest": "sha256:post",
+				"definition": {
+					"id": "legacy-agent",
+					"version": "1.0.0",
+					"kind": "agent",
+					"config": {"exposure": {"version": "deferred@1"}}
+				}
+			}],
+			"bindings": [{
+				"identity": {"registry_deployment": "aidash://fixture", "id": "aidash.capability_load", "version": "1.1.0"},
+				"alias": "capability_load"
+			}]
+		}
+	});
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *run_seed_tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::LockKey::Uuid(post_run),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"control",
+					"context",
+					"pending",
+				])
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(post_run))
+						.expr(Expr::value("acme"))
+						.expr(Expr::value(Uuid::new_v4()))
+						.expr(Expr::value(thread))
+						.expr(Expr::value(node.as_str()))
+						.expr(Expr::value("aidash://fixture"))
+						.expr(Expr::value("legacy-agent"))
+						.expr(Expr::value("1.0.0"))
+						.expr(Expr::value("READY"))
+						.expr(Expr::value("ACTIVE"))
+						.expr(Expr::value(post_0138_context))
+						.expr(Expr::value(json!({"state_version": 1})))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	run_seed_tx.commit().await.unwrap();
+
+	let refused_run = executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap_err();
+	assert!(
+		refused_run
+			.to_string()
+			.contains("Runs pin post-0138 deferred@1 snapshots without capability_unload"),
+		"{refused_run}"
+	);
+
+	// Once post-0138 Runs are removed, rollback also refuses while any post-0138
+	// Agent normalization pins 1.1.0 exposure tools.
+	let mut clear_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	sqlx::query("DELETE FROM public.runs WHERE id = $1")
+		.bind(post_run)
+		.execute(&mut *clear_tx)
+		.await
+		.unwrap();
+	sqlx::query(
+		"UPDATE public.registry SET metadata = jsonb_set(metadata, '{binding_normalization}', $1) WHERE tenant = 'acme' AND id = 'legacy-agent' AND version = '1.0.0'",
+	)
+	.bind(json!({
+		"schema_version": 1,
+		"registry_deployment": "aidash://fixture",
+		"bindings": [{
+			"origin": "required",
+			"binding": {
+				"kind": "tool",
+				"target": {"registry_deployment": "aidash://fixture", "id": "aidash.capability_load", "version": "1.1.0"},
+				"narrow": {}
+			}
+		}]
+	}))
+	.execute(&mut *clear_tx)
+	.await
+	.unwrap();
+	clear_tx.commit().await.unwrap();
+
+	let refused_agent = executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap_err();
+	assert!(
+		refused_agent
+			.to_string()
+			.contains("Agent definitions pin 1.1.0 exposure tools without capability_unload"),
+		"{refused_agent}"
+	);
+
+	// Clearing the post-0138 Agent normalization allows rollback and re-apply to roundtrip cleanly.
+	let mut reset_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	sqlx::query(
+		"UPDATE public.registry SET metadata = metadata - 'binding_normalization' WHERE tenant = 'acme' AND id = 'legacy-agent' AND version = '1.0.0'",
+	)
+	.execute(&mut *reset_tx)
+	.await
+	.unwrap();
+	reset_tx.commit().await.unwrap();
+
 	executor
 		.rollback_migrations(std::slice::from_ref(&migration))
 		.await

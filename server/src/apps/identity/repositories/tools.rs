@@ -1265,36 +1265,44 @@ mod tests {
 			&json!({
 				"participants": [
 					{"id": "feeder", "agent": "worker@1", "why": "submits items"},
-					{"id": "q_entry", "agent": "worker@1", "why": "queue entry"},
+					{"id": "q_entry_a", "agent": "worker@1", "why": "first queue entry"},
+					{"id": "q_entry_b", "agent": "worker@1", "why": "second queue entry"},
 					{"id": "q_target", "agent": "worker@1", "why": "queue ask target"},
 					{"id": "collector", "agent": "worker@1", "why": "collects outputs"}
 				],
 				"threads": [
 					{
 						"id": "intake",
-						"participants": ["feeder", "q_entry"],
+						"participants": ["feeder", "q_entry_a", "q_entry_b"],
 						"writers": ["feeder"],
-						"pass": [["feeder", "q_entry"]],
+						"pass": [["feeder", "q_entry_a"], ["feeder", "q_entry_b"]],
 						"why": "submit into queue."
 					},
 					{
-						"id": "item_ask",
-						"participants": ["q_entry", "q_target"],
-						"writers": ["q_entry"],
-						"ask": [["q_entry", "q_target"]],
-						"why": "q_entry asks q_target."
+						"id": "item_ask_a",
+						"participants": ["q_entry_a", "q_target"],
+						"writers": ["q_entry_a"],
+						"ask": [["q_entry_a", "q_target"]],
+						"why": "q_entry_a asks q_target."
+					},
+					{
+						"id": "item_ask_b",
+						"participants": ["q_entry_b", "q_target"],
+						"writers": ["q_entry_b"],
+						"ask": [["q_entry_b", "q_target"]],
+						"why": "q_entry_b asks q_target."
 					},
 					{
 						"id": "out",
-						"participants": ["q_entry", "collector"],
-						"writers": ["q_entry"],
-						"pass": [["q_entry", "collector"]],
+						"participants": ["q_entry_a", "q_entry_b", "collector"],
+						"writers": ["q_entry_a", "q_entry_b"],
+						"pass": [["q_entry_a", "collector"], ["q_entry_b", "collector"]],
 						"why": "finish item."
 					}
 				],
 				"load_balancing": [{
 					"queue": "items",
-					"members": ["q_entry", "q_target"],
+					"members": ["q_entry_a", "q_entry_b", "q_target"],
 					"completion_criteria": "Finish item."
 				}],
 				"entry_points": ["feeder"],
@@ -1310,7 +1318,8 @@ mod tests {
 			&json!({
 				"participants": [
 					{"id": "feeder", "agent": "worker@1", "why": "submits items"},
-					{"id": "q_entry", "agent": "worker@1", "why": "queue entry"},
+					{"id": "q_entry_a", "agent": "worker@1", "why": "first queue entry"},
+					{"id": "q_entry_b", "agent": "worker@1", "why": "second queue entry"},
 					{"id": "q_target", "agent": "worker@1", "why": "original target"},
 					{"id": "migrated_seat", "agent": "worker@1", "why": "successor holder"},
 					{"id": "collector", "agent": "worker@1", "why": "collects outputs"}
@@ -1318,29 +1327,36 @@ mod tests {
 				"threads": [
 					{
 						"id": "intake",
-						"participants": ["feeder", "q_entry", "migrated_seat"],
+						"participants": ["feeder", "q_entry_a", "q_entry_b", "migrated_seat"],
 						"writers": ["feeder"],
-						"pass": [["feeder", "q_entry"], ["feeder", "migrated_seat"]],
+						"pass": [["feeder", "q_entry_a"], ["feeder", "q_entry_b"], ["feeder", "migrated_seat"]],
 						"why": "submit into queue."
 					},
 					{
-						"id": "item_ask",
-						"participants": ["q_entry", "q_target"],
-						"writers": ["q_entry"],
-						"ask": [["q_entry", "q_target"]],
-						"why": "retained ask thread."
+						"id": "item_ask_a",
+						"participants": ["q_entry_a", "q_target"],
+						"writers": ["q_entry_a"],
+						"ask": [["q_entry_a", "q_target"]],
+						"why": "retained ask thread a."
+					},
+					{
+						"id": "item_ask_b",
+						"participants": ["q_entry_b", "q_target"],
+						"writers": ["q_entry_b"],
+						"ask": [["q_entry_b", "q_target"]],
+						"why": "retained ask thread b."
 					},
 					{
 						"id": "out",
-						"participants": ["q_entry", "migrated_seat", "collector"],
-						"writers": ["q_entry", "migrated_seat"],
-						"pass": [["q_entry", "collector"], ["migrated_seat", "collector"]],
+						"participants": ["q_entry_a", "q_entry_b", "migrated_seat", "collector"],
+						"writers": ["q_entry_a", "q_entry_b", "migrated_seat"],
+						"pass": [["q_entry_a", "collector"], ["q_entry_b", "collector"], ["migrated_seat", "collector"]],
 						"why": "finish item."
 					}
 				],
 				"load_balancing": [{
 					"queue": "items",
-					"members": ["q_entry", "q_target", "migrated_seat"],
+					"members": ["q_entry_a", "q_entry_b", "q_target", "migrated_seat"],
 					"completion_criteria": "Finish item."
 				}],
 				"entry_points": ["feeder"],
@@ -1354,13 +1370,17 @@ mod tests {
 
 		let mut item1_work = Work::default();
 		item1_work
-			.start_item(&before_item, &BTreeSet::from(["q_entry".into()]), "Item 1")
+			.start_item(
+				&before_item,
+				&BTreeSet::from(["q_entry_a".into(), "q_entry_b".into()]),
+				"Item 1",
+			)
 			.unwrap();
 		item1_work
 			.ask_request(
 				&before_item,
-				"q_entry",
-				"item_ask",
+				"q_entry_a",
+				"item_ask_a",
 				"q_target",
 				"Q1",
 				"req-q1",
@@ -1369,8 +1389,8 @@ mod tests {
 		item1_work
 			.ask_request(
 				&before_item,
-				"q_entry",
-				"item_ask",
+				"q_entry_b",
+				"item_ask_b",
 				"q_target",
 				"Q2",
 				"req-q2",
@@ -1414,7 +1434,11 @@ mod tests {
 		item2_work
 			.start_item(
 				&after_item,
-				&BTreeSet::from(["q_entry".into(), "migrated_seat".into()]),
+				&BTreeSet::from([
+					"q_entry_a".into(),
+					"q_entry_b".into(),
+					"migrated_seat".into(),
+				]),
 				"Item 2",
 			)
 			.unwrap();
@@ -1427,7 +1451,11 @@ mod tests {
 		let item1_run = Uuid::new_v4();
 		let mut exec1 = ItemExecution::new(
 			"item-1",
-			BTreeSet::from(["q_entry".into(), "migrated_seat".into()]),
+			BTreeSet::from([
+				"q_entry_a".into(),
+				"q_entry_b".into(),
+				"migrated_seat".into(),
+			]),
 		);
 		fixtures::start(&mut exec1, fixtures::pin(&after_item));
 		exec1.phase = ItemPhase::Running;
@@ -1451,7 +1479,11 @@ mod tests {
 		let item2_run = Uuid::new_v4();
 		let mut exec2 = ItemExecution::new(
 			"item-2",
-			BTreeSet::from(["q_entry".into(), "migrated_seat".into()]),
+			BTreeSet::from([
+				"q_entry_a".into(),
+				"q_entry_b".into(),
+				"migrated_seat".into(),
+			]),
 		);
 		fixtures::start(&mut exec2, fixtures::pin(&after_item));
 		exec2.phase = ItemPhase::Running;

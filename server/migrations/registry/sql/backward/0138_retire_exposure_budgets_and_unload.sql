@@ -1,8 +1,49 @@
--- Restores the pre-0138 Agent validator; rewritten Agent rows remain valid
--- under the widened validator.
+-- Restores the pre-0138 Agent validator once no post-0138 deferred@1
+-- admissions remain (ADR 0272). Pre-0138 binaries expect `aidash.capability_unload`
+-- and `1.0.0` exposure pins in `BindingSnapshot::validate()`.
 DO $$
 DECLARE original text; restored text;
 BEGIN
+ SET LOCAL aidash.scope = 'deployment';
+ IF EXISTS (
+  SELECT 1 FROM public.registry
+  WHERE kind = 'agent'
+   AND jsonb_path_exists(
+    metadata,
+    'lax $.binding_normalization.bindings[*].binding.target ? ((@.id == "aidash.capability_describe" || @.id == "aidash.capability_load") && @.version == "1.1.0")'
+   )
+ ) THEN
+  RAISE EXCEPTION 'registry 0138_retire_exposure_budgets_and_unload cannot be reversed: Agent definitions pin 1.1.0 exposure tools without capability_unload'
+   USING ERRCODE = '55000',
+         HINT = 'Pre-0138 binaries expect capability_unload and 1.0.0 exposure pins; restore the pre-upgrade database backup instead of reversing this migration.';
+ END IF;
+ -- PL/pgSQL plans a condition whole, so a query naming a missing public.runs
+ -- fails even behind a false to_regclass test. The nested IF is planned only
+ -- once the table is known to exist.
+ IF to_regclass('public.runs') IS NOT NULL THEN
+  IF EXISTS (
+   SELECT 1 FROM public.runs
+   WHERE jsonb_path_exists(
+     context,
+     'lax $.binding_snapshot.bindings[*].identity ? ((@.id == "aidash.capability_describe" || @.id == "aidash.capability_load") && @.version == "1.1.0")'
+    )
+    OR (
+     jsonb_path_exists(
+      context,
+      'lax $.binding_snapshot.definitions[*].definition ? (@.kind == "agent" && @.config.exposure.version == "deferred@1")'
+     )
+     AND NOT jsonb_path_exists(
+      context,
+      'lax $.binding_snapshot.bindings[*].identity ? (@.id == "aidash.capability_unload")'
+     )
+    )
+  ) THEN
+   RAISE EXCEPTION 'registry 0138_retire_exposure_budgets_and_unload cannot be reversed: Runs pin post-0138 deferred@1 snapshots without capability_unload'
+    USING ERRCODE = '55000',
+          HINT = 'Pre-0138 binaries cannot validate post-0138 deferred@1 BindingSnapshots; drain or restore the pre-upgrade database backup instead of reversing this migration.';
+  END IF;
+ END IF;
+
  original := pg_get_functiondef('public.aidash_agent_before_exposure_retire_0138(jsonb)'::regprocedure);
  restored := replace(original, 'FUNCTION public.aidash_agent_before_exposure_retire_0138(', 'FUNCTION public.aidash_agent_bindings_is_valid(');
  IF restored = original THEN RAISE EXCEPTION 'Agent contract backup header missing'; END IF;

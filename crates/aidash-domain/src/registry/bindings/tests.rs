@@ -1286,4 +1286,24 @@ fn stored_pre_0138_binding_snapshot_validates_while_new_registration_rejects_ret
 	);
 	assert!(catalog.iter().any(|cap| cap.alias == "capability_describe"));
 	assert!(catalog.iter().any(|cap| cap.alias == "capability_load"));
+
+	// Post-0138 admissions omit `capability_unload` and pin `1.1.0` exposure
+	// declarations, which pre-0138 readers expecting 4 EXPOSURE_TOOLS at 1.0.0
+	// cannot validate — motivating the coordinated cutover and 0138 rollback guard (ADR 0272).
+	let post_0138_normalized = decoded.normalize(node).unwrap();
+	assert!(
+		post_0138_normalized
+			.iter()
+			.all(|item| item.binding.target.id != "aidash.capability_unload")
+	);
+	for (id, version) in [
+		("aidash.capability_describe", "1.1.0"),
+		("aidash.capability_load", "1.1.0"),
+	] {
+		assert!(post_0138_normalized.iter().any(|item| {
+			item.origin == BindingOrigin::Required
+				&& item.binding.target.id == id
+				&& item.binding.target.version == version
+		}));
+	}
 }
