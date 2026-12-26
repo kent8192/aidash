@@ -633,6 +633,18 @@ pub(super) async fn schedule_run(
 	.map_err(SettlementError::into_error)
 }
 
+async fn finish_without_extraction(
+	lease: &mut Lease<'_>,
+	id: Uuid,
+	deadline: &SettlementDeadline,
+) -> Result<()> {
+	let guard = deadline
+		.begin_lock("engine_job_closing_journal", lease.tx().as_mut())
+		.await?;
+	let result = Store::journal_not_extracted(lease.tx().as_mut(), id).await;
+	guard.settle(lease.tx().as_mut(), result).await
+}
+
 async fn prepare(
 	store: &Store,
 	lease: &mut Lease<'_>,
@@ -674,14 +686,15 @@ async fn prepare(
 		true,
 	)
 	.await?;
-	let Some(binding) = super::super::bindings::for_run(store, lease, &run).await? else {
-		return Ok(());
+	// ADR 0243 distinguishes an ineligible Run from a failed extraction.
+	// Binding errors must still abort the settlement so discovery can retry.
+	let binding = super::super::bindings::for_run(store, lease, &run).await?;
+	let Some(binding) = binding.filter(|binding| {
+		binding.provider.id == memory_defaults::MEMORY_ID
+			&& binding.provider.version == memory_defaults::VERSION
+	}) else {
+		return finish_without_extraction(lease, id, deadline).await;
 	};
-	if binding.provider.id != memory_defaults::MEMORY_ID
-		|| binding.provider.version != memory_defaults::VERSION
-	{
-		return Ok(());
-	}
 	let job = crate::semantic::native_memory::request_id(
 		id,
 		&format!("closing:{}:{}", duty.duty, duty.revision),
@@ -734,8 +747,7 @@ async fn prepare(
 		crate::semantic::native_memory::policy(lease, &binding.bank.tenant, &binding.provider)
 			.await?;
 	if !policy.learn_from_runs {
-		// Nothing will be extracted, so retention does not wait for it.
-		return Store::journal_not_extracted(lease.tx().as_mut(), id).await;
+		return finish_without_extraction(lease, id, deadline).await;
 	}
 	let ranges = eligible(lease, &run, deadline).await?;
 	let bank = Bank {

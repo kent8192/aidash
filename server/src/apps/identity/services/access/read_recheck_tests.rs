@@ -467,6 +467,86 @@ async fn insert_fixture_model(fixture: &Fixture) {
 		.unwrap();
 }
 
+/// An unreadable Run or a busy Journal must remain retryable. Once the
+/// authorized lookup proves there is no binding, no extraction can start.
+#[rstest]
+#[tokio::test]
+async fn closing_extraction_releases_only_an_ineligible_pending_journal(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::knowledge::repositories::engine_jobs::closing;
+	let fx = fixture(database.await, 0).await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let prepare = async || {
+		let mut access = fx.access().await;
+		access.worker();
+		access.use_node(node.clone()).await.unwrap();
+		let result = closing::prepare_unbound_run(&fx.store, &mut access, fx.run, &node).await;
+		access.finish(result).await
+	};
+	let journal = async || {
+		sqlx::query_as::<_, (String, String, bool)>(
+			"SELECT journal_state, extraction_outcome, EXISTS (
+			    SELECT 1 FROM memory_engine_jobs
+			    WHERE input->>'kind'='closing_run' AND input->>'run'=j.run_id::text
+			 ) FROM run_context_journals j WHERE run_id=$1",
+		)
+		.bind(fx.run)
+		.fetch_one(fx.driver())
+		.await
+		.unwrap()
+	};
+	let expected = |outcome: &str| ("Closed".to_owned(), outcome.to_owned(), false);
+	assert_eq!(journal().await, expected("pending"));
+	fx.set_policy(1, Some(("reader", "message.read"))).await;
+	assert!(matches!(
+		prepare().await,
+		Err(crate::Error::ForbiddenBecause(_))
+	));
+	assert_eq!(journal().await, expected("pending"));
+	fx.set_policy(2, None).await;
+
+	let mut held = fx
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	crate::apps::execution::models::context_journal::RunContextJournal::require_events(
+		held.as_mut(),
+		fx.run,
+		crate::database::lock_order::LockMode::Update,
+	)
+	.await
+	.unwrap();
+	let busy = tokio::time::timeout(Duration::from_secs(5), prepare())
+		.await
+		.expect("a busy Journal must not hold the worker")
+		.unwrap_err();
+	held.rollback().await.unwrap();
+	assert!(
+		busy.is_transient_database() || matches!(busy, crate::Error::SweepBusy(_)),
+		"{busy}"
+	);
+	assert_eq!(journal().await, expected("pending"));
+
+	prepare().await.unwrap();
+	assert_eq!(journal().await, expected("not_applicable"));
+	prepare().await.unwrap();
+	assert_eq!(journal().await, expected("not_applicable"));
+	// A stale scheduling attempt cannot erase Phase 1 progress.
+	for outcome in ["partial", "complete"] {
+		sqlx::query("UPDATE run_context_journals SET extraction_outcome=$2 WHERE run_id=$1")
+			.bind(fx.run)
+			.bind(outcome)
+			.execute(fx.driver())
+			.await
+			.unwrap();
+		prepare().await.unwrap();
+		assert_eq!(journal().await, expected(outcome));
+	}
+}
+
 /// A closing settlement must retain the same round-trip cost even for a
 /// Run that recorded a large binding closure (#2298).
 #[rstest]
