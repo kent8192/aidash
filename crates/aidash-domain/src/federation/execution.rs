@@ -222,6 +222,7 @@ pub enum UnrecordedDelegationStep {
 	AdmissionMismatch,
 	RecordFailed,
 	ActivationFailed,
+	ActivationUnanswered,
 	ActivationMismatch,
 }
 
@@ -235,6 +236,9 @@ impl UnrecordedDelegationStep {
 				"the target Node admitted the task, but this Node could not record the admission"
 			}
 			Self::ActivationFailed => "the target Node admitted the task, but did not activate it",
+			Self::ActivationUnanswered => {
+				"the target Node admitted the task, and this Node could not confirm whether it activated it"
+			}
 			Self::ActivationMismatch => {
 				"the target Node activated the task, but its activation did not match this request"
 			}
@@ -255,6 +259,7 @@ impl UnrecordedDelegationStep {
 			Self::AdmissionMismatch,
 			Self::RecordFailed,
 			Self::ActivationFailed,
+			Self::ActivationUnanswered,
 			Self::ActivationMismatch,
 		] {
 			if words == step.message() {

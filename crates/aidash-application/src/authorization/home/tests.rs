@@ -818,7 +818,44 @@ async fn a_denial_after_admission_names_the_targets_reason_to_the_tool() {
 	));
 	let result = activate_as(&repository, task().id, Uuid::from_u128(4), true).await;
 	assert!(
-		matches!(&result, Err(error) if matches!(refusal(error), TaskRefusal::DelegationUnrecorded { words, .. } if words.contains("no Catalog Approval"))),
+		matches!(
+			&result,
+			Err(error)
+				if matches!(
+					refusal(error),
+					TaskRefusal::DelegationUnrecorded { words, .. }
+						if words.contains("did not activate it")
+							&& words.contains("no Catalog Approval")
+				)
+		),
+		"{result:?}"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn activation_reply_loss_never_claims_the_target_did_not_activate() {
+	let repository = Repository::default();
+	repository.state.lock().unwrap().rpc_error = Some((
+		ACTIVATE,
+		Error::upstream(
+			crate::upstream::Service::Federation,
+			"call receiver",
+			"remote execution authority unavailable",
+		),
+	));
+	let result = activate_as(&repository, task().id, Uuid::from_u128(4), true).await;
+	assert!(
+		matches!(
+			&result,
+			Err(error)
+				if matches!(
+					refusal(error),
+					TaskRefusal::DelegationUnrecorded { words, .. }
+						if words == "the target Node admitted the task, and this Node could not confirm whether it activated it"
+							&& !words.contains("did not activate it")
+				)
+		),
 		"{result:?}"
 	);
 }

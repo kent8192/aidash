@@ -607,6 +607,17 @@ fn onward_delegation_refusal_keeps_its_type_and_discards_peer_text() {
 			},
 		),
 		(
+			RemoteDelegationRefusal::DelegationUnrecorded {
+				task: Some(task_id),
+				step: UnrecordedDelegationStep::ActivationUnanswered,
+				target_refusal: None,
+			},
+			TaskRefusal::DelegationUnrecorded {
+				task: Some(task_id),
+				words: "the target Node admitted the task, and this Node could not confirm whether it activated it".into(),
+			},
+		),
+		(
 			RemoteDelegationRefusal::TargetRefused {
 				reason: Refusal::CatalogApproval,
 			},

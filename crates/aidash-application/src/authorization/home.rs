@@ -1041,12 +1041,13 @@ async fn activate_as<R: HomeRepository>(
 		)
 		.await
 		.map_err(|error| {
-			refused_after_effect(
-				by_tool,
-				task,
-				"the target Node admitted the task, but did not activate it",
-				error,
-			)
+			let what = match &error {
+				Error::Upstream(_) | Error::Internal(_) | Error::Unavailable(_) => {
+					"the target Node admitted the task, and this Node could not confirm whether it activated it"
+				}
+				_ => "the target Node admitted the task, but did not activate it",
+			};
+			refused_after_effect(by_tool, task, what, error)
 		})?;
 	if activation.run_id != admission_id
 		|| activation.admission_id != admission_id
