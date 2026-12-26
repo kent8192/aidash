@@ -1008,11 +1008,12 @@ async fn concurrent_drive_move_reconfirms_locked_destination_identity_without_to
 		.unwrap();
 	assert_eq!(locked_b.rows_affected(), 1);
 
+	let t2_path = format!("/api/nodes/{source_2}/drive");
 	let mut t2_fut = Box::pin(common::request(
 		&d.app,
 		&token,
 		"POST",
-		&format!("/api/nodes/{source_2}/drive"),
+		&t2_path,
 		json!({"action": "move", "destination": destination, "confirm": true}),
 	));
 	let waiting_on_b = async {
