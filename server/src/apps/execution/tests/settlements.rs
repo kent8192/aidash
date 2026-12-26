@@ -154,6 +154,98 @@ async fn start(store: &Store, task: Uuid, owner: &str) {
 	tx.commit().await.unwrap();
 }
 
+/// Outside Version evidence belongs to the qualified Home Task, not a bare
+/// UUID that another registered Home can independently use (ADR 0139/0253).
+#[rstest]
+fn outside_versions_do_not_cross_home_task_identity(database: DatabaseFuture, run: Record) {
+	const STACK: usize = 64 * 1024 * 1024;
+	std::thread::Builder::new()
+		.stack_size(STACK)
+		.spawn(move || {
+			tokio::runtime::Builder::new_multi_thread()
+				.worker_threads(2)
+				.thread_stack_size(STACK)
+				.enable_all()
+				.build()
+				.unwrap()
+				.block_on(async move { outside_versions_home_scope(database.await, run).await });
+		})
+		.unwrap()
+		.join()
+		.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn outside_versions_home_scope(database: DatabaseFixture, template: Record) {
+	use crate::apps::execution::repositories::deliverables;
+	use aidash_domain::{deliverable::OutsideVersion, nodes::NodeAddress};
+
+	let (store, acme, _blobs) = setup_store(&database).await;
+	let thread = store
+		.create_thread(&acme, "alice", "Local outside note")
+		.await
+		.unwrap();
+	let task = store
+		.create_task(
+			&acme,
+			thread.id,
+			&new_task("Report", None, None),
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	let (local_id, _) =
+		insert_running_run(&database, &store, template.clone(), &task, Uuid::new_v4()).await;
+	let local = store.run(&acme, local_id).await.unwrap();
+	assert!(local.is_local(store.deployment.as_str()));
+	let note = OutsideVersion {
+		system: "Notebook".into(),
+		item: "local-home-canary".into(),
+		version: "revision-1".into(),
+		url: None,
+	};
+	let mut tx = store.pool.begin(&acme).await.unwrap();
+	deliverables::record(tx.as_mut(), &local, &format!("{local_id}:1:0"), &note)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(
+		store.outside_versions(&acme, local.task_id).await.unwrap(),
+		vec![note]
+	);
+
+	// Represent a distinct, already admitted foreign Home Run in the same
+	// receiver Tenant. The exact schema permits both qualified Task IDs.
+	// No foreign deliverable_note call is needed to expose the local note.
+	let remote_record = Record {
+		id: Uuid::new_v4(),
+		task_id: task.id,
+		thread_id: Uuid::new_v4(),
+		home_node: NodeAddress::derived("aidash://other-home", "acme").to_string(),
+		..template
+	};
+	Record::objects()
+		.create_with_conn(&mut database.lease.handle(), &remote_record)
+		.await
+		.unwrap();
+	let remote = store.run(&acme, remote_record.id).await.unwrap();
+	assert!(!remote.is_local(store.deployment.as_str()));
+	assert_eq!(remote.task_id, local.task_id);
+	assert_ne!(remote.home_node, local.home_node);
+
+	// Exactly the unqualified repository lookup used by the production
+	// Completion collector in agent.rs before its local-vs-remote branch.
+	// When the repository takes qualified Run metadata, pass remote.metadata().
+	assert!(
+		store
+			.outside_versions(&acme, remote.task_id)
+			.await
+			.unwrap()
+			.is_empty(),
+		"a receiver must not collect a different Home's Outside Versions"
+	);
+}
+
 /// A Task whose Run is under way with one call of a tool that is not
 /// replay-safe still open.
 struct World {
