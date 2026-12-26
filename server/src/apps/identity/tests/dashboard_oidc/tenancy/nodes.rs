@@ -996,6 +996,10 @@ async fn concurrent_drive_move_reconfirms_locked_destination_identity_without_to
 
 	let driver = d.federation.store.pool.fixture_driver();
 	let mut holder_b = driver.begin().await.unwrap();
+	let holder_b_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+		.fetch_one(&mut *holder_b)
+		.await
+		.unwrap();
 	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
 		.execute(&mut *holder_b)
 		.await
@@ -1017,15 +1021,28 @@ async fn concurrent_drive_move_reconfirms_locked_destination_identity_without_to
 		json!({"action": "move", "destination": destination, "confirm": true}),
 	));
 	let waiting_on_b = async {
-		while d
-			.count("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")
-			.await == 0
-		{
+		loop {
+			let blocked: i64 = sqlx::query_scalar(
+				"SELECT count(*) FROM pg_stat_activity \
+				 WHERE datname = current_database() \
+				   AND wait_event_type = 'Lock' \
+				   AND $1 = ANY(pg_blocking_pids(pid)) \
+				   AND query LIKE '%drives%'",
+			)
+			.bind(holder_b_pid)
+			.fetch_one(driver)
+			.await
+			.unwrap();
+			if blocked > 0 {
+				break;
+			}
 			tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 		}
 	};
 	tokio::select! {
-		() = waiting_on_b => {}
+		waited = tokio::time::timeout(std::time::Duration::from_secs(15), waiting_on_b) => {
+			waited.expect("timed out waiting for T2 to block on holder_b's Drive B row lock");
+		}
 		early = &mut t2_fut => panic!("T2 did not block on source_2 Drive lock: {early:?}"),
 	}
 
@@ -1064,6 +1081,10 @@ async fn concurrent_drive_move_reconfirms_locked_destination_identity_without_to
 	assert_eq!(
 		t2_status, 409,
 		"T2 must conflict after T1 replaced destination Drive D with A: {t2_body}"
+	);
+	assert_eq!(
+		t2_body["error"], "Drive changed concurrently; retry the Drive move",
+		"T2 must fail on stale locked Drive identity, not another 409: {t2_body}"
 	);
 	holder_a.rollback().await.unwrap();
 
