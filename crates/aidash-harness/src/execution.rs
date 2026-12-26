@@ -308,22 +308,27 @@ async fn advance_step(
 		.and_then(|error| leases.database_sqlstate(error));
 	let sqlstate = observed_sqlstate.as_deref().unwrap_or("unavailable");
 	let placement = result.as_ref().err().and_then(Error::placement_contention);
-	if placement.is_none()
+	let lease_renewal = if placement.is_none()
 		&& (result.as_ref().is_err_and(|error| leases.transient(error)) || fence_conflict)
-		&& !renew(leases.as_ref(), run, token, seconds).await?
 	{
-		timings::outcome("lease_lost");
-		tracing::info!(
-			run_id = %run,
-			fence_conflict,
-			lease_renewed = false,
-			lease_lost = true,
-			lease_loss_reason = "unknown",
-			sqlstate,
-			"worker step failed and lease renewal was refused"
-		);
-		return Ok(());
-	}
+		if renew(leases.as_ref(), run, token, seconds).await? {
+			"renewed"
+		} else {
+			timings::outcome("lease_lost");
+			tracing::info!(
+				run_id = %run,
+				fence_conflict,
+				lease_renewal = "refused",
+				lease_lost = true,
+				lease_loss_reason = "unknown",
+				sqlstate,
+				"worker step failed and lease renewal was refused"
+			);
+			return Ok(());
+		}
+	} else {
+		"not_attempted"
+	};
 	// A commit during the step has already failed it with Stale, or is reported
 	// here: either way the step's own result says what happened, and its
 	// recovery below must run from the fresh epoch (ADR 0153).
@@ -353,13 +358,13 @@ async fn advance_step(
 			.failed("worker_step", &subject, std::time::Instant::now())
 		{
 			Report::First => {
-				tracing::warn!(run = %metadata.id, fence_conflict, lease_renewed = true, lease_lost = false, sqlstate, phase = metadata.phase().as_str(), error = ?error, "worker step requires recovery")
+				tracing::warn!(run = %metadata.id, fence_conflict, lease_renewal, lease_lost = false, sqlstate, phase = metadata.phase().as_str(), error = ?error, "worker step requires recovery")
 			}
 			Report::Summary { repeats, since } => {
-				tracing::warn!(run = %metadata.id, fence_conflict, lease_renewed = true, lease_lost = false, sqlstate, phase = metadata.phase().as_str(), repeats, seconds = since.as_secs(), %error, "worker step still requires recovery")
+				tracing::warn!(run = %metadata.id, fence_conflict, lease_renewal, lease_lost = false, sqlstate, phase = metadata.phase().as_str(), repeats, seconds = since.as_secs(), %error, "worker step still requires recovery")
 			}
 			Report::Quiet => {
-				tracing::debug!(run = %metadata.id, fence_conflict, lease_renewed = true, lease_lost = false, sqlstate, %error, "worker step requires recovery")
+				tracing::debug!(run = %metadata.id, fence_conflict, lease_renewal, lease_lost = false, sqlstate, %error, "worker step requires recovery")
 			}
 		}
 		let failure = if fence_conflict {
