@@ -991,3 +991,60 @@ async fn a_copy_stored_again_during_its_check_is_not_missing(
 	assert_eq!(slot.layer.state, LayerState::Stowed);
 	assert_eq!(slot.layer.restore, Some(digest.to_string()));
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn renewal_passes_a_held_slot_and_cannot_cross_generations(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let task = rig.task().await;
+	let (layer, placed) = rig.place(task).await;
+	let now = lifecycle::clock(Utc::now());
+	let first = now - chrono::Duration::seconds(15);
+	rig.step(
+		layer,
+		observed(&placed, machine_started("claim"), first),
+		first,
+	)
+	.await;
+	let mut owner = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let before = lifecycle::load(&mut owner, layer).await.unwrap().unwrap();
+	let Event::Observed(event) = observed(&placed, machine_started("claim"), now) else {
+		unreachable!()
+	};
+	let mut report = observations::Report::of(event);
+	let pod = Some(placed.fence.pod_id);
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	crate::database::sweep::bounded(observations::ingest(&mut tx, Some(layer), pod, &report))
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let deadline = now + LEASE_DURATION;
+	assert!(before.pod.unwrap().lease_expires_at.unwrap() < deadline);
+	assert_eq!(
+		current_deadline(&rig.store, &placed, false).await.unwrap(),
+		deadline.timestamp()
+	);
+	owner.commit().await.unwrap();
+	let renewed = rig.rows(layer).await;
+	assert_eq!(renewed.pod.unwrap().lease_expires_at, Some(deadline));
+	assert!(renewed.layer.last_active_at >= now);
+	let after = rig.step(layer, Event::Tick, deadline).await;
+	assert_eq!(after.step.slot.pod.unwrap().state, PodState::Lost);
+	report.observation.observed_at = Utc::now();
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	observations::ingest(&mut tx, Some(layer), pod, &report)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	assert!(
+		rig.slot(layer)
+			.await
+			.pod
+			.unwrap()
+			.lease_expires_at
+			.is_none()
+	);
+}

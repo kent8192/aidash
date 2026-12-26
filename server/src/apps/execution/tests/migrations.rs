@@ -382,6 +382,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0333_drive_job_staging"),
 	("execution", "0334_drive_job_staging_state"),
 	("execution", "0335_journal_maintenance"),
+	("execution", "0336_pod_heartbeats"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -683,6 +684,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0333_drive_job_staging"),
 	("execution", "0334_drive_job_staging_state"),
 	("execution", "0335_journal_maintenance"),
+	("execution", "0336_pod_heartbeats"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -1029,6 +1031,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0333_drive_job_staging"),
 	("execution", "0334_drive_job_staging_state"),
 	("execution", "0335_journal_maintenance"),
+	("execution", "0336_pod_heartbeats"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -3076,6 +3079,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_pod_heartbeats"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -5965,6 +5969,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_pod_heartbeats"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9832,6 +9837,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_pod_heartbeats"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -10132,6 +10138,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_pod_heartbeats"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -10440,6 +10447,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_pod_heartbeats"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -11699,6 +11707,7 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_pod_heartbeats"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -11904,6 +11913,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_pod_heartbeats"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -12141,6 +12151,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_pod_heartbeats"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -12323,6 +12334,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_pod_heartbeats"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -12629,6 +12641,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_pod_heartbeats"),
 		])
 		.await;
 
@@ -12838,6 +12851,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_pod_heartbeats"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -13585,6 +13599,7 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_pod_heartbeats"),
 		])
 		.await;
 	let tenant = "call-owner";

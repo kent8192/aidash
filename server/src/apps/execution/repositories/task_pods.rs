@@ -548,6 +548,7 @@ async fn place_locked(
 		)
 		.await?
 	};
+	heartbeat::overlay(&mut **tx, &mut pods, &mut []).await?;
 	// An expired sibling is still charged until its retirement is observed.
 	// Fence it through the same reducer and roll back the entire attempt on
 	// a busy Layer, including any earlier ticks in this ledger.
@@ -1276,6 +1277,7 @@ mod bases;
 pub(crate) mod cluster;
 pub(crate) mod events;
 pub(crate) mod fold;
+mod heartbeat;
 pub(crate) mod inherit;
 pub(crate) mod inspection;
 pub(crate) mod lifecycle;
@@ -1495,7 +1497,7 @@ async fn current_deadline(store: &Store, placement: &TaskPlacement, cleanup: boo
 	let stale = || Error::Conflict("stale Task Pod generation".into());
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
 	let mut tx = store.control_pool.begin(&scope).await?;
-	let pod = TaskPod::objects()
+	let mut pod = TaskPod::objects()
 		.filter(TaskPod::field_id().eq(fence.pod_id))
 		.filter(TaskPod::field_scratch_space_id().eq(placement.scratch_space_id))
 		.filter(TaskPod::field_task_id().eq(Some(fence.task_id)))
@@ -1516,6 +1518,7 @@ async fn current_deadline(store: &Store, placement: &TaskPlacement, cleanup: boo
 		.await
 		.map_err(DbError::from)?
 		.pop();
+	heartbeat::overlay(&mut *tx, pod.as_mut_slice(), &mut []).await?;
 	tx.commit().await?;
 	let (Some(pod), Some(_)) = (pod, layer) else {
 		return Err(stale());

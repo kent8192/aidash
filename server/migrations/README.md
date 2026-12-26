@@ -1,5 +1,7 @@
 # Aidash native migration history
 
+`execution/0336_pod_heartbeats` follows `execution/0335_journal_maintenance`. A trigger prepares a heartbeat when a Pod starts and removes it on retirement. One observation supplies both the Pod deadline and attached Layer activity. Reversal folds the times into the current generation before dropping the table.
+
 For #1981 (ADR 0241, ADR 0242), `knowledge/0088_retire_legacy_hindsight` (after
 `knowledge/0087_memory_reconciliation_state` and
 `execution/0335_journal_maintenance`) drops the tables of the retired Hindsight

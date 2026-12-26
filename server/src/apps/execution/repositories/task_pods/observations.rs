@@ -330,16 +330,17 @@ pub(crate) async fn poll_with(
 
 async fn candidates(store: &Store) -> Result<(Vec<TaskPod>, Vec<TaskLayer>)> {
 	let mut tx = store.control_pool.begin(&scope()).await?;
-	let pods = TaskPod::objects()
+	let mut pods = TaskPod::objects()
 		.filter(TaskPod::field_id().is_not_null())
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?;
-	let layers = TaskLayer::objects()
+	let mut layers = TaskLayer::objects()
 		.filter(TaskLayer::field_has_volume().eq(true))
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?;
+	heartbeat::overlay(&mut *tx, &mut pods, &mut layers).await?;
 	tx.commit().await?;
 	Ok((pods, layers))
 }
@@ -685,7 +686,10 @@ pub(super) async fn ingest(
 ) -> Result<()> {
 	let observation = &report.observation;
 	// The lease counts from when the Runner saw the Pod.
-	let now = observation.observed_at.min(Utc::now());
+	let now = lifecycle::clock(observation.observed_at.min(Utc::now()));
+	if heartbeat::renew(tx, layer, pod, report, now).await? {
+		return Ok(());
+	}
 	match layer {
 		Some(layer) => {
 			let Some(mut rows) = lifecycle::load(tx, layer).await? else {

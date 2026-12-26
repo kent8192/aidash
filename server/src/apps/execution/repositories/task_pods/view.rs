@@ -624,7 +624,7 @@ async fn resolve(
 					.and_where(Expr::col("card_number").eq(Expr::value(number)))
 					.to_owned(),
 			))
-			.order_by(("execution_task_layers", "last_active_at"), Order::Desc)
+			.order_by_expr(heartbeat::activity(), Order::Desc)
 			.order_by(("execution_task_layers", "task_id"), Order::Desc)
 			.to_string(PostgresQueryBuilder),
 	)
@@ -666,7 +666,7 @@ async fn unfolded(
 			.column(("tasks", "thread_id"))
 			.column(("tasks", "title"))
 			.column(("threads", "card_number"))
-			.column(("execution_task_layers", "last_active_at"))
+			.expr_as(heartbeat::activity(), "last_active_at")
 			.from("execution_task_layers")
 			.join(
 				JoinType::InnerJoin,
@@ -690,7 +690,7 @@ async fn unfolded(
 				"FAILED",
 			]))
 			.and_where(card_tree(root))
-			.order_by(("execution_task_layers", "last_active_at"), Order::Desc)
+			.order_by_expr(heartbeat::activity(), Order::Desc)
 			.limit((UNFOLDED * 2) as u64)
 			.to_string(PostgresQueryBuilder),
 	)
