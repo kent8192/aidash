@@ -1965,7 +1965,7 @@ pub(crate) fn marketplace_provenance_scope<'a>(
 pub(crate) fn catalog_scope(
 	access: &mut crate::authorization::access::Access,
 ) -> crate::apps::identity::repositories::catalog::NativeCatalog<'_> {
-	crate::apps::identity::repositories::catalog::NativeCatalog(access)
+	crate::apps::identity::repositories::catalog::NativeCatalog::new(access)
 }
 
 pub(crate) fn catalog_mutation_scope<'a>(
