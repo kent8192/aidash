@@ -8228,7 +8228,11 @@ async fn subnode_add_member_reports_a_missing_version_without_pausing_the_run(
 		)
 		.await
 	);
-	let run = f.store.run(&TEST_FIXTURE, rig.creator_run).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, rig.creator_run).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		run.control,
 		aidash_domain::RunControl::Paused,
