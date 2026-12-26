@@ -957,8 +957,8 @@ async fn pre_start_image_capability_loss_cancels_affected_item_while_text_siblin
 			.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
 			.and_where(Expr::col(Alias::new("path")).eq("books/book.pdf"))
 			.to_string(PostgresQueryBuilder);
-		let entry_id = aidash_server::database::native::query_scalar::<Uuid>(&entry_sql)
-			.scalar_one(&mut *tx)
+		let entry_id = sqlx::query_scalar::<_, Uuid>(&entry_sql)
+			.fetch_one(&mut *tx)
 			.await
 			.unwrap();
 
@@ -1002,10 +1002,7 @@ async fn pre_start_image_capability_loss_cancels_affected_item_while_text_siblin
 			])
 			.unwrap()
 			.to_string(PostgresQueryBuilder);
-		aidash_server::database::native::query(&cache_sql)
-			.execute(&mut *tx)
-			.await
-			.unwrap();
+		sqlx::query(&cache_sql).execute(&mut *tx).await.unwrap();
 		tx.commit().await.unwrap();
 		entry_id
 	};
@@ -1096,7 +1093,7 @@ async fn pre_start_image_capability_loss_cancels_affected_item_while_text_siblin
 				.and_where(Expr::col(Alias::new("version")).eq("1.0.0"))
 				.to_string(PostgresQueryBuilder);
 			assert_eq!(
-				aidash_server::database::native::query(&expire_sql)
+				sqlx::query(&expire_sql)
 					.execute(&mut *tx)
 					.await
 					.unwrap()
