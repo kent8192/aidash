@@ -547,6 +547,26 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 		"/api/dashboard/registrations/{}/approve",
 		fresh["id"].as_str().unwrap()
 	);
+	// A missing group leaves the registration pending for a corrected approval.
+	let (status, refusal) = call(
+		&app,
+		"POST",
+		&path,
+		false,
+		false,
+		None,
+		true,
+		json!({"tenant":"acme","subject":"new-user","groups":["absent"]}),
+	)
+	.await;
+	assert_eq!(status, 400, "{refusal}");
+	let message = refusal.to_string();
+	assert!(
+		message.contains("Tenant acme has no group absent in its policy"),
+		"{message}"
+	);
+	assert!(message.contains("then approve again"), "{message}");
+	assert!(message.contains("docs/authorization.md"), "{message}");
 	let (status, mapping) = call(
 		&app,
 		"POST",

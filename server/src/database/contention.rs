@@ -301,6 +301,9 @@ async fn activity(
 	};
 	let sql = Query::select()
 		.distinct()
+		// Cross-role samples lack state and xact_start. Keep separate backends
+		// distinct even when the same operation acquired both locks.
+		.column((Alias::new("l"), Alias::new("pid")))
 		.column((Alias::new("a"), Alias::new("application_name")))
 		.column((Alias::new("a"), Alias::new("state")))
 		.expr_as(

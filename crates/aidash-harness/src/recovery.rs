@@ -787,6 +787,15 @@ pub async fn recover(
 			now,
 		)
 		.await?;
+		if matches!(failure, ExecutionFailure::DatabaseUnavailable) {
+			tracing::debug!(
+				run = %current.id,
+				waits,
+				retry_count = attempts - 1,
+				retry_at = %(now + delay),
+				"worker database wait saved without spending a retry"
+			);
+		}
 		return Ok(true);
 	} else if current.state.failure_delivery() {
 		retry_failure_delivery(store, &mut current, token, &failure, now).await?;

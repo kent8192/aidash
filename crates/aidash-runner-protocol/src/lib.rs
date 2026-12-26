@@ -44,6 +44,9 @@ pub struct CommandRequest {
 	pub expected_session_id: Option<uuid::Uuid>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub cwd: Option<String>,
+	/// The Duty also owns this Thread directory for Fold notifications.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub duty_thread_id: Option<uuid::Uuid>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub timeout_seconds: Option<u32>,
 	#[serde(default)]

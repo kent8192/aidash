@@ -437,6 +437,15 @@ async fn drive(port: &mut dyn OneShotPort, job: DocumentJob) -> Result<Value> {
 			));
 		}
 		observed = verify(id, reply)?;
+		if let Some(reason) = observed["disk_wait_reason"].as_str() {
+			return Err(Error::Runner(Box::new(
+				crate::ports::capabilities::execution_pod::RunnerRefusal {
+					code: aidash_runner_protocol::ExecutionPodErrorCode::RunnerDiskFull,
+					message: reason.to_owned(),
+					call: None,
+				},
+			)));
+		}
 	}
 	Ok(observed)
 }
