@@ -2189,7 +2189,7 @@ async fn deliver_queue_part(
 				sender: "system",
 				content: &content,
 				key: Some(&key),
-				publisher: producer.map_or(Publisher::System, Publisher::SystemRelay),
+				publisher: Publisher::notice(&texts, producer),
 				cause: state.cause(),
 			},
 			aidash_domain::provenance::Audience::Thread(thread),
@@ -2458,10 +2458,17 @@ async fn deliver_local_part(
 		append_exchange_summary(&mut content, files, &key);
 	}
 
+	// A normal Pass can release a queue manifest that waited at a join.
+	// The final sender alone cannot own those earlier authors' words.
 	let publisher = match origin {
-		NoticeOrigin::Run(run) | NoticeOrigin::Exchange(run, ..) => Publisher::Run(run),
+		NoticeOrigin::Run(run) | NoticeOrigin::Exchange(run, ..) => {
+			match Publisher::notice(&notice.messages, Some(run)) {
+				combined @ Publisher::Combined(_) => combined,
+				_ => Publisher::Run(run),
+			}
+		}
 		NoticeOrigin::Requester(_) => Publisher::Person,
-		NoticeOrigin::System => Publisher::System,
+		NoticeOrigin::System => Publisher::notice(&notice.messages, None),
 	};
 	let audience = id
 		.map(aidash_domain::provenance::Audience::Run)
