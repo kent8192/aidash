@@ -1,9 +1,5 @@
 //! Revoked scoped cancellation precedes fresh worker admission and agent effects.
-use aidash_application::{
-	Result,
-	ports::execution::worker::{WorkerLeases, WorkerStep},
-};
-use aidash_domain::RunControl;
+use aidash_application::{Result, ports::execution::worker::WorkerStep};
 use uuid::Uuid;
 
 pub async fn advance(
@@ -18,10 +14,6 @@ pub async fn advance(
 	scope.admit().await?;
 	let result = scope.invoke(outside, token).await;
 	scope.finish_authority(result).await
-}
-
-pub async fn cancellation_requested(leases: &dyn WorkerLeases, run: Uuid) -> Result<bool> {
-	Ok(leases.control(run).await? == RunControl::Cancelled)
 }
 
 #[cfg(test)]

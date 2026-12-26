@@ -1,7 +1,7 @@
 use super::*;
 use aidash_application::OutsideTx;
 use aidash_application::{Error, ports::ExecutionRecoveryStore, recovery::ExecutionFailure};
-use aidash_domain::{Run, RunMetadata, RunPhase};
+use aidash_domain::{Run, RunControl, RunMetadata, RunPhase};
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
 
