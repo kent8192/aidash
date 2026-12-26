@@ -546,11 +546,6 @@ impl WorkerStep for Step {
 		} else {
 			result
 		};
-		if self.run.phase().is_terminal() {
-			self.federation
-				.store
-				.close_plugin_sessions_soon(self.run.id);
-		}
 		if std::mem::take(&mut self.receipt_due) && result.is_ok() {
 			let store = self.federation.store.clone();
 			let run = self.run.clone();

@@ -120,6 +120,69 @@ async fn a_run_reuses_its_stdio_session_and_stops_it_at_completion(#[future] pod
 		call(&alias, json!({"q":"second note"})),
 	]);
 
+	// Transfer the lease after discovery. The old worker's local cancellation
+	// must not tear down the session now owned by the recovery worker.
+	let harness = aidash_server::harness::Harness {
+		federation: p.f.clone(),
+	};
+	tokio::time::timeout(Duration::from_secs(180), async {
+		while p.runner.bodies("/v2/mcp/start").is_empty() {
+			if !harness.worker_once().await.unwrap() {
+				tokio::time::sleep(Duration::from_millis(100)).await;
+			}
+			assert!(
+				!p.f.store
+					.run(&TEST_FIXTURE, run.id)
+					.await
+					.unwrap()
+					.phase()
+					.is_terminal()
+			);
+		}
+	})
+	.await
+	.expect("stdio session was opened");
+	let old = Uuid::new_v4();
+	let mut stale = p.f.store.lease_run(old, 60).await.unwrap().unwrap();
+	assert_eq!(stale.id, run.id);
+	stale.state =
+		aidash_server::domain::RunState::Cancelled(aidash_domain::run_state::TerminalState {});
+	p.f.store
+		.release_lease(&TEST_FIXTURE, run.id, old)
+		.await
+		.unwrap();
+	let recovery = Uuid::new_v4();
+	let recovered = p.f.store.lease_run(recovery, 60).await.unwrap().unwrap();
+	assert_eq!(recovered.id, run.id);
+	let error =
+		p.f.store
+			.save_run(
+				&TEST_FIXTURE,
+				&stale,
+				old,
+				aidash_domain::run_state::RunEventKind::Cancelled,
+			)
+			.await
+			.unwrap_err();
+	assert!(
+		matches!(&error, aidash_server::Error::Conflict(reason) if reason.contains("worker lease lost")),
+		"{error:?}"
+	);
+	assert!(
+		!p.f.store
+			.run(&TEST_FIXTURE, run.id)
+			.await
+			.unwrap()
+			.phase()
+			.is_terminal()
+	);
+	assert!(p.runner.bodies("/v2/mcp/stop").is_empty());
+	assert!(p.runner.bodies("/v2/mcp/stop_run").is_empty());
+	p.f.store
+		.release_lease(&TEST_FIXTURE, run.id, recovery)
+		.await
+		.unwrap();
+
 	let current = p.drive(run.id).await;
 
 	assert_eq!(current.phase(), aidash_server::domain::RunPhase::Completed);

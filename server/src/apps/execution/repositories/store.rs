@@ -4855,6 +4855,8 @@ impl Store {
 			.await
 	}
 
+	/// Executor::advance closes sessions after a successful terminal step. Never
+	/// schedule a second close from the worker's uncommitted in-memory phase.
 	pub(crate) async fn save_step_run(
 		&self,
 		scope: &TenancyScope,
@@ -5916,7 +5918,7 @@ tx.as_mut(),
 	/// Ends the Run's MCP sessions with its plugin servers without making the caller wait for
 	/// them. A Run that pauses, fails, expires or is cancelled may not reach the harness's close, and
 	/// a session closed too early reopens on the next call.
-	pub(crate) fn close_plugin_sessions_soon(&self, run: Uuid) {
+	fn close_plugin_sessions_soon(&self, run: Uuid) {
 		let store = self.clone();
 		let _ = crate::database::provider_io::spawn_detached_under(
 			self.run_drains.service_slot("plugin_session_close"),
