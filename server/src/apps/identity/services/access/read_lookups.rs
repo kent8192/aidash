@@ -822,21 +822,12 @@ impl Access {
 			humans: BTreeMap::new(),
 		});
 	}
-	pub(crate) async fn prepare_state_builtin_definitions(&mut self) -> Result<()> {
-		let wanted: BTreeSet<_> = aidash_application::registry::system::declarations(
-			&crate::bootstrap::registry_validation(),
-			&self.node_id,
-		)?
-		.into_iter()
-		.map(|entry| (entry.id, entry.version))
-		.collect();
-		// One preload reads them once, whichever of its loads comes first.
-		if self
-			.current_state_rows()
-			.is_some_and(|rows| wanted.is_subset(&rows.definitions.asked))
-		{
-			return Ok(());
-		}
+	// Separate IN predicates can return extra pairs. Each caller filters by
+	// the exact keys it requested before populating its own cache.
+	async fn load_state_definitions(
+		&mut self,
+		wanted: &BTreeSet<EntryKey>,
+	) -> Result<Vec<StateDefinition>> {
 		let ids: BTreeSet<_> = wanted.iter().map(|(id, _)| id.as_str()).collect();
 		let versions: BTreeSet<_> = wanted.iter().map(|(_, version)| version.as_str()).collect();
 		let query = Query::select()
@@ -854,7 +845,7 @@ impl Access {
 			crate::database::lock_order::LockResource::Registry,
 			&keys,
 		);
-		let entries: Vec<StateDefinition> = crate::database::lock_order::query_all(
+		crate::database::lock_order::query_all(
 			self.tx.native_mut(),
 			crate::database::lock_order::LockResource::Registry,
 			keys,
@@ -872,7 +863,25 @@ impl Access {
 			)
 			.map_err(Into::into)
 		})
-		.collect::<Result<Vec<_>>>()?;
+		.collect()
+	}
+
+	pub(crate) async fn prepare_state_builtin_definitions(&mut self) -> Result<()> {
+		let wanted: BTreeSet<_> = aidash_application::registry::system::declarations(
+			&crate::bootstrap::registry_validation(),
+			&self.node_id,
+		)?
+		.into_iter()
+		.map(|entry| (entry.id, entry.version))
+		.collect();
+		// One preload reads them once, whichever of its loads comes first.
+		if self
+			.current_state_rows()
+			.is_some_and(|rows| wanted.is_subset(&rows.definitions.asked))
+		{
+			return Ok(());
+		}
+		let entries = self.load_state_definitions(&wanted).await?;
 		if let Some(rows) = self.read_lookups.state.as_mut() {
 			rows.definitions.asked.extend(wanted.iter().cloned());
 			for entry in entries {
@@ -1664,45 +1673,7 @@ impl Access {
 			}
 		}
 		if !missing.is_empty() {
-			let ids: BTreeSet<_> = missing.iter().map(|(id, _)| id.as_str()).collect();
-			let versions: BTreeSet<_> = missing
-				.iter()
-				.map(|(_, version)| version.as_str())
-				.collect();
-			let query = Query::select()
-				.columns(["id", "version", "metadata"].map(Alias::new))
-				.from(Alias::new("registry"))
-				.and_where(Expr::col("tenant").eq(Expr::value(&self.identity.tenant)))
-				.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)))
-				.and_where(Expr::col("version").is_in(versions.into_iter().map(Expr::value)))
-				.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
-				.order_by(Alias::new("version"), reinhardt::query::Order::Asc)
-				.to_owned();
-			let keys = vec![crate::database::lock_order::LockKey::All];
-			let behavior = crate::database::lock_order::late(
-				self.tx.native_mut(),
-				crate::database::lock_order::LockResource::Registry,
-				&keys,
-			);
-			let entries: Vec<StateDefinition> = crate::database::lock_order::query_all(
-				self.tx.native_mut(),
-				crate::database::lock_order::LockResource::Registry,
-				keys,
-				crate::database::lock_order::LockMode::Share,
-				behavior,
-				query,
-				None,
-				None,
-			)
-			.await?
-			.into_iter()
-			.map(|row| {
-				serde_json::from_value(
-					reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
-				)
-				.map_err(Into::into)
-			})
-			.collect::<Result<Vec<_>>>()?;
+			let entries = self.load_state_definitions(&missing).await?;
 			for entry in entries {
 				let key = (entry.id, entry.version);
 				if missing.contains(&key) {
