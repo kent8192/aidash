@@ -740,6 +740,7 @@ impl ItemExecution {
 			}
 		}
 		for name in &unsatisfied_readers {
+			let keeps_standalone = page_image_participants.contains(name);
 			let retained_origins: Vec<ItemSource> = self
 				.readings
 				.iter()
@@ -755,14 +756,15 @@ impl ItemExecution {
 				})
 				.map(|r| r.origin.clone())
 				.collect();
-			if retained_origins.is_empty() {
+			if retained_origins.is_empty() && !keeps_standalone {
 				self.replace_participant(name);
 				self.preserved_readers.remove(name);
 			} else {
-				// Some prior pages remain valid while other pages were
-				// withdrawn (e.g., revoked origin). Keep only the surviving
-				// readings and their origins so revoked provenance is pruned
-				// and the successor starts isolated for the remaining pages.
+				// Some prior pages or standalone `PageImage` provenances remain
+				// valid while other pages are unsatisfied. Preserve surviving
+				// readings and standalone `PageImage` origins so authorized
+				// standalone views are never pruned for lacking a `FirstReading`,
+				// while pruning stale non-standalone origins.
 				self.readings
 					.retain(|r| r.participant != *name || retained_origins.contains(&r.origin));
 				if name != &held_reader
@@ -770,14 +772,14 @@ impl ItemExecution {
 						.participants
 						.get(name)
 						.and_then(ItemParticipant::source)
-					&& retained_origins.contains(&current)
+					&& (retained_origins.contains(&current) || keeps_standalone)
 				{
 					self.preserved_readers
 						.entry(name.clone())
 						.or_default()
 						.insert(task, current);
 				}
-				if let Some(origins) = self.preserved_readers.get_mut(name) {
+				if !keeps_standalone && let Some(origins) = self.preserved_readers.get_mut(name) {
 					origins.retain_sources(|src| retained_origins.contains(src));
 					if origins.is_empty() {
 						self.preserved_readers.remove(name);

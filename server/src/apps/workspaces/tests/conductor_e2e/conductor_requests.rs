@@ -6927,3 +6927,871 @@ async fn revoked_preserved_independent_reading_withdraws_only_revoked_page_and_c
 	assert_eq!(q["circuit_broken"], false, "{q}");
 	assert_eq!(q["failed"], 0, "{q}");
 }
+
+async fn show_reference_path_pages(
+	s: &Scenario,
+	run_id: Uuid,
+	path: &str,
+	pages: &[u32],
+	version: &str,
+) {
+	let current = run(s, run_id).await;
+	let images: Vec<PageImageSelection> = pages
+		.iter()
+		.map(|page| PageImageSelection {
+			visual: None,
+			origin: PageImageOrigin::Reference { path: path.into() },
+			page_image: format!("png-{path}-{page}-{version}"),
+			page: *page,
+			source_digest: version.into(),
+		})
+		.collect();
+	let mut context = current.context.clone();
+	context.record_accepted_page_images(&images);
+	update_run_context(s, run_id, &context).await;
+}
+
+async fn seed_drive_entry(s: &Scenario, path: &str, digest_hex_char: char) -> (String, Uuid) {
+	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let node: String = sqlx::query_scalar(
+		"SELECT name FROM nodes WHERE tenant = 'acme' AND is_default = true LIMIT 1",
+	)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	let existing: Option<(Uuid, i64)> =
+		sqlx::query_as("SELECT id, head FROM drives WHERE tenant = 'acme' AND node = $1 LIMIT 1")
+			.bind(&node)
+			.fetch_optional(&mut *tx)
+			.await
+			.unwrap();
+	let (drive_id, version) = match existing {
+		Some((id, head)) => {
+			let next = head + 1;
+			sqlx::query("UPDATE drives SET closed = false, head = $2 WHERE id = $1")
+				.bind(id)
+				.bind(next)
+				.execute(&mut *tx)
+				.await
+				.unwrap();
+			(id, next)
+		}
+		None => {
+			let id = Uuid::new_v4();
+			sqlx::query(
+				"INSERT INTO drives (id,tenant,node,closed,head) VALUES ($1,'acme',$2,false,1)",
+			)
+			.bind(id)
+			.bind(&node)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+			(id, 1)
+		}
+	};
+	sqlx::query(
+		"INSERT INTO drive_versions (id,tenant,drive_id,version,author,created_at,change_count) \
+		 VALUES ($1,'acme',$2,$3,'person:owner',clock_timestamp(),1)",
+	)
+	.bind(Uuid::new_v4())
+	.bind(drive_id)
+	.bind(version)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	let digest: String = std::iter::repeat_n(digest_hex_char, 64).collect();
+	sqlx::query(
+		"INSERT INTO core_blobs (tenant,digest,size,storage_generation) VALUES ('acme',$1,4,1) ON CONFLICT DO NOTHING",
+	)
+	.bind(&digest)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	let entry_id = Uuid::new_v4();
+	sqlx::query(
+		"INSERT INTO drive_entries \
+		 (id,tenant,drive_id,path,digest,size,media_type,added_in_version,indexed) \
+		 VALUES ($1,'acme',$2,$3,$4,4,'application/pdf',$5,false)",
+	)
+	.bind(entry_id)
+	.bind(drive_id)
+	.bind(path)
+	.bind(&digest)
+	.bind(version)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	(node, entry_id)
+}
+
+async fn show_drive_page(
+	s: &Scenario,
+	run_id: Uuid,
+	node: &str,
+	path: &str,
+	entry_id: Uuid,
+	page: u32,
+	version: &str,
+) {
+	let current = run(s, run_id).await;
+	let mut context = current.context.clone();
+	context.record_accepted_page_images(&[PageImageSelection {
+		visual: None,
+		origin: PageImageOrigin::Drive {
+			node: node.into(),
+			path: path.into(),
+			entry_id,
+		},
+		page_image: format!("png-{path}-{page}-{version}"),
+		page,
+		source_digest: version.into(),
+	}]);
+	update_run_context(s, run_id, &context).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn revoking_one_drive_source_withdraws_only_that_sources_page_on_same_run(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// Open a dummy scenario first? No: seed Drive entries right after open, before
+	// topology_apply runs, or read default node after open and apply topology with it!
+	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
+	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	script.conductor = replies([call(
+		"goal_propose",
+		json!({"goal":"Read two Drive files."}),
+	)]);
+	script.brain = Some(holding());
+	let (s, shared) = open(&fixture, script).await;
+	super::topology::register_image_reader(&s).await;
+	until_holding(&s).await;
+
+	let (node, entry_a) = seed_drive_entry(&s, "books/a.pdf", 'a').await;
+	let (_, entry_b) = seed_drive_entry(&s, "books/b.pdf", 'b').await;
+	let src_a_json = json!({"kind":"drive","node":node,"path":"books/a.pdf"});
+	let src_b_json = json!({"kind":"drive","node":node,"path":"books/b.pdf"});
+	let src_a_ref = MediaSourceRef::drive(&node, "books/a.pdf").unwrap();
+	let reading = |src: &Value, text: &str| {
+		call(
+			"work_return",
+			json!({"content":text,"independent_reading":{"source":src,"page":1}}),
+		)
+	};
+	{
+		let mut guard = shared.lock().unwrap();
+		guard.member(
+			"feeder",
+			[
+				call(
+					"queue_enqueue",
+					json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
+						{"item_id":"book","instruction":"Read page 1 of a.pdf and b.pdf."}
+					]}),
+				),
+				say("Queued book."),
+			],
+		);
+		guard.seat(
+			"reader",
+			"book",
+			[
+				reading(&src_a_json, "Reader v1 a.pdf page 1."),
+				reading(&src_b_json, "Reader v1 b.pdf page 1."),
+				reading(&src_a_json, "Reader replacement v2 a.pdf page 1."),
+				call(
+					"pass",
+					json!({"content":"Reader finished a.pdf and b.pdf."}),
+				),
+				say("Reader done."),
+			],
+		);
+		guard.seat(
+			"reviewer",
+			"book",
+			[
+				reading(&src_a_json, "Reviewer v2 a.pdf page 1."),
+				reading(&src_b_json, "Reviewer v1 b.pdf page 1."),
+				call(
+					"pass",
+					json!({"content":"Reviewer finished comparing a.pdf and b.pdf."}),
+				),
+				say("Reviewer done."),
+			],
+		);
+	}
+
+	let mut team = ocr_topology();
+	for index in [1, 2] {
+		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
+		team["participants"][index]["model"] = json!("page-model@1.0.0");
+	}
+	team["threads"][1]["ask"] = json!([]);
+	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
+	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
+		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
+		"why":"Reviewer passes compared files to collector"});
+	team["load_balancing"][0]["evidence_requirements"] = json!([
+		{"kind":"independent_reading","source":src_a_json,"page":1,"participants":["reader","reviewer"]},
+		{"kind":"independent_reading","source":src_b_json,"page":1,"participants":["reader","reviewer"]}
+	]);
+	let (authority, root) = authority(&s).await;
+	authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"topology_apply",
+			json!({"document":team.to_string()}),
+			"apply-two-drive-sources",
+		)
+		.await
+		.unwrap();
+	authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"work_handoff",
+			json!({"instruction":"Enqueue book."}),
+			"handoff-two-drive-sources",
+		)
+		.await
+		.unwrap();
+
+	drive(&s, "both initial readers start", || async {
+		item_seat_runs(&s, "book", "reader").await.len() == 1
+			&& item_seat_runs(&s, "book", "reviewer").await.len() == 1
+	})
+	.await;
+	let reader_run = item_seat_runs(&s, "book", "reader").await.pop().unwrap();
+	let reviewer_run = item_seat_runs(&s, "book", "reviewer").await.pop().unwrap();
+	pause_run_on_media_route(&s, reviewer_run.id).await;
+	show_drive_page(&s, reader_run.id, &node, "books/a.pdf", entry_a, 1, "v1-a").await;
+	show_drive_page(&s, reader_run.id, &node, "books/b.pdf", entry_b, 1, "v1-b").await;
+	drive(
+		&s,
+		"single reader Run commits page 1 for both Drive sources a.pdf and b.pdf",
+		|| async { receipts(&run(&s, reader_run.id).await, "work_return").len() == 2 },
+	)
+	.await;
+
+	for _ in 0..3 {
+		testing::work_queue_evaluation_pass(&s.runtime, Utc::now())
+			.await
+			.unwrap();
+	}
+	assert_eq!(
+		item_record(&s.card().await, PAGES_QUEUE, "book")["wait_reason"],
+		"Judgment Hold"
+	);
+
+	// Revoke ONLY Drive source a.pdf's entry; b.pdf on the SAME reader_run and SAME page 1 remains valid.
+	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(
+		sqlx::query("DELETE FROM drive_entries WHERE id = $1")
+			.bind(entry_a)
+			.execute(&mut *tx)
+			.await
+			.unwrap()
+			.rows_affected(),
+		1
+	);
+	tx.commit().await.unwrap();
+
+	register_page_model_version(&s, "2.0.0").await;
+	let mut repaired = team.clone();
+	repaired["participants"][2]["model"] = json!("page-model@2.0.0");
+	authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"topology_apply",
+			json!({"revision":1,"document":repaired.to_string()}),
+			"repair-reviewer-two-drive-sources",
+		)
+		.await
+		.unwrap();
+	let resumed = authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"queue_resume",
+			json!({"queue":PAGES_QUEUE}),
+			"resume-two-drive-sources",
+		)
+		.await
+		.unwrap();
+	assert_eq!(resumed["status"], "resumed", "{resumed}");
+
+	let replacement_reader = item_seat_runs(&s, "book", "reader")
+		.await
+		.into_iter()
+		.find(|r| r.id != reader_run.id)
+		.expect("replacement_reader must spawn for revoked a.pdf p1");
+	// ONLY a.pdf p1 must be assigned; b.pdf p1 on the same Run and same page number must stay preserved!
+	assert_eq!(
+		replacement_reader.context.independent_pages,
+		vec![(src_a_ref, 1)],
+		"revoking a.pdf must withdraw only a.pdf p1 and preserve b.pdf p1"
+	);
+	let succ_reviewer = item_seat_runs(&s, "book", "reviewer")
+		.await
+		.into_iter()
+		.find(|r| r.id != reviewer_run.id)
+		.unwrap();
+
+	// Repair Drive authority for a.pdf with a fresh entry, show ONLY a.pdf to
+	// replacement_reader, and verify completion preserves b.pdf's original receipt/digest.
+	let (_, entry_a2) = seed_drive_entry(&s, "books/a.pdf", 'c').await;
+	show_drive_page(
+		&s,
+		replacement_reader.id,
+		&node,
+		"books/a.pdf",
+		entry_a2,
+		1,
+		"v2-a",
+	)
+	.await;
+	show_drive_page(
+		&s,
+		succ_reviewer.id,
+		&node,
+		"books/a.pdf",
+		entry_a2,
+		1,
+		"v2-a",
+	)
+	.await;
+	show_drive_page(
+		&s,
+		succ_reviewer.id,
+		&node,
+		"books/b.pdf",
+		entry_b,
+		1,
+		"v1-b",
+	)
+	.await;
+	drive(
+		&s,
+		"book completes with replacement a.pdf and preserved b.pdf",
+		|| async {
+			let card = s.card().await;
+			item_record(&card, PAGES_QUEUE, "book")["status"] == "completed"
+		},
+	)
+	.await;
+	assert_eq!(
+		receipts(&run(&s, replacement_reader.id).await, "work_return").len(),
+		1,
+		"replacement_reader must re-read only a.pdf p1 without duplicating b.pdf p1"
+	);
+	let last_judge_prompt = shared
+		.lock()
+		.unwrap()
+		.judge_prompts
+		.last()
+		.cloned()
+		.unwrap();
+	assert!(
+		last_judge_prompt.contains(&reader_run.id.to_string())
+			&& last_judge_prompt.contains("v1-b")
+			&& last_judge_prompt.contains(&replacement_reader.id.to_string()),
+		"judgment packet must preserve b.pdf original receipt/digest alongside replacement a.pdf"
+	);
+}
+
+#[rstest::rstest]
+#[case::valid_standalone_preserved(false)]
+#[case::revoked_standalone_reallocated(true)]
+#[tokio::test]
+async fn mixed_standalone_page_image_and_independent_reading_across_two_recoveries(
+	#[case] revoke_standalone: bool,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let standalone_src = json!({"kind":"reference","path":"books/standalone.pdf"});
+	let book_src = json!({"kind":"reference","path":"books/book.pdf"});
+	let book_ref = MediaSourceRef::Reference {
+		path: "books/book.pdf".into(),
+	};
+	let mut team = ocr_topology();
+	for index in [1, 2] {
+		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
+		team["participants"][index]["model"] = json!("page-model@1.0.0");
+	}
+	team["threads"][1]["ask"] = json!([]);
+	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
+	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
+		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
+		"why":"Reviewer passes reviewed pages to collector"});
+	team["load_balancing"][0]["evidence_requirements"] = json!([
+		{"kind":"page_image","source":standalone_src,"page":1,"participant":"reader"},
+		{"kind":"independent_reading","source":book_src,"page":1,"participants":["reader","reviewer"]},
+		{"kind":"independent_reading","source":book_src,"page":2,"participants":["reader","reviewer"]}
+	]);
+	let reading = |page: u32, text: &str| {
+		call(
+			"work_return",
+			json!({"content":text,"independent_reading":{"source":book_src,"page":page}}),
+		)
+	};
+	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
+	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	script.conductor = opening(&team);
+	script.brain = Some(holding());
+	script.member(
+		"feeder",
+		[
+			call(
+				"queue_enqueue",
+				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
+					{"item_id":"book","instruction":"Inspect standalone.pdf and read book.pdf p1+p2."}
+				]}),
+			),
+			say("Queued book."),
+		],
+	);
+	script.seat(
+		"reader",
+		"book",
+		[
+			reading(1, "Reader A0 v1 book p1."),
+			reading(2, "Reader A0 v1 book p2."),
+			reading(1, "Reader A1 v2 book p1."),
+			reading(2, "Reader A2 v2 book p2."),
+			call("pass", json!({"content":"Reader finished all pages."})),
+			say("Reader done."),
+		],
+	);
+	script.seat(
+		"reviewer",
+		"book",
+		[
+			reading(1, "Reviewer B1 v2 book p1."),
+			reading(2, "Reviewer B1 v2 book p2 (withdraws p2)."),
+			reading(1, "Reviewer B2 v2 book p1."),
+			reading(2, "Reviewer B2 v2 book p2."),
+			call("pass", json!({"content":"Reviewer finished all pages."})),
+			say("Reviewer done."),
+		],
+	);
+	let (s, shared) = open(&fixture, script).await;
+	super::topology::register_image_reader(&s).await;
+	drive(&s, "both initial readers start", || async {
+		item_seat_runs(&s, "book", "reader").await.len() == 1
+			&& item_seat_runs(&s, "book", "reviewer").await.len() == 1
+	})
+	.await;
+	let a0 = item_seat_runs(&s, "book", "reader").await.pop().unwrap();
+	let b0 = item_seat_runs(&s, "book", "reviewer").await.pop().unwrap();
+	pause_run_on_media_route(&s, b0.id).await;
+	// A0 accepts standalone.pdf p1 + book.pdf p1 & p2.
+	show_reference_path_pages(&s, a0.id, "books/standalone.pdf", &[1], "v1").await;
+	show_reference_pages(&s, a0.id, &[1, 2], "v1").await;
+	drive(&s, "A0 commits book.pdf p1 and p2", || async {
+		receipts(&run(&s, a0.id).await, "work_return").len() == 2
+	})
+	.await;
+	until_holding(&s).await;
+
+	// First recovery: B0 -> B1 (page-model@2.0.0); A0 preserved.
+	for _ in 0..3 {
+		testing::work_queue_evaluation_pass(&s.runtime, Utc::now())
+			.await
+			.unwrap();
+	}
+	register_page_model_version(&s, "2.0.0").await;
+	let mut repaired_v2 = team.clone();
+	repaired_v2["participants"][2]["model"] = json!("page-model@2.0.0");
+	let (authority, root) = authority(&s).await;
+	authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"topology_apply",
+			json!({"revision":1,"document":repaired_v2.to_string()}),
+			"repair-v2-mixed-standalone",
+		)
+		.await
+		.unwrap();
+	authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"queue_resume",
+			json!({"queue":PAGES_QUEUE}),
+			"resume-v2-mixed-standalone",
+		)
+		.await
+		.unwrap();
+	let b1 = item_seat_runs(&s, "book", "reviewer")
+		.await
+		.into_iter()
+		.find(|r| r.id != b0.id)
+		.unwrap();
+	// B1 withdraws book p1 -> A1 spawns for book p1 ONLY and commits v2 book p1.
+	show_reference_pages(&s, b1.id, &[1, 2], "v2").await;
+	drive(&s, "B1 submits v2 book p1", || async {
+		!receipts(&run(&s, b1.id).await, "work_return").is_empty()
+	})
+	.await;
+	set_run_control(&s, b1.id, "PAUSED", "tenant").await;
+	testing::work_queue_evaluation_pass(&s.runtime, Utc::now())
+		.await
+		.unwrap();
+	let a1 = item_seat_runs(&s, "book", "reader")
+		.await
+		.into_iter()
+		.find(|r| r.id != a0.id)
+		.unwrap();
+	show_reference_pages(&s, a1.id, &[1], "v2").await;
+	drive(&s, "A1 commits v2 book p1", || async {
+		!receipts(&run(&s, a1.id).await, "work_return").is_empty()
+	})
+	.await;
+	// Now B1 submits v2 book p2 (withdrawing A0's book p2 so book p2 is outstanding
+	// while A1 holds valid book p1 and A0 still holds standalone.pdf p1), then hits MediaRoute.
+	set_run_control(&s, a1.id, "PAUSED", "tenant").await;
+	set_run_control(&s, b1.id, "ACTIVE", "tenant").await;
+	drive(&s, "B1 withdraws book p2", || async {
+		receipts(&run(&s, b1.id).await, "work_return").len() == 2
+	})
+	.await;
+	set_run_control(&s, a1.id, "ACTIVE", "tenant").await;
+	pause_run_on_media_route(&s, b1.id).await;
+	for _ in 0..3 {
+		testing::work_queue_evaluation_pass(&s.runtime, Utc::now())
+			.await
+			.unwrap();
+	}
+	assert_eq!(
+		item_record(&s.card().await, PAGES_QUEUE, "book")["wait_reason"],
+		"Judgment Hold"
+	);
+
+	if revoke_standalone {
+		// Revoke A0 (the standalone.pdf p1 source) and expire reader's route so
+		// recovery refuses rather than silently dropping standalone.pdf p1.
+		let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
+		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		sqlx::query(
+			"INSERT INTO egress_run_revocations (run_id, tenant, revoked_at, reason) \
+			 VALUES ($1, 'acme', now(), 'read_refused')",
+		)
+		.bind(a0.id)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	register_page_model_version(&s, "3.0.0").await;
+	let mut repaired_v3 = repaired_v2.clone();
+	repaired_v3["participants"][2]["model"] = json!("page-model@3.0.0");
+	authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"topology_apply",
+			json!({"revision":2,"document":repaired_v3.to_string()}),
+			"repair-v3-mixed-standalone",
+		)
+		.await
+		.unwrap();
+	if revoke_standalone {
+		expire_catalog_page_model_route(&s, "1.0.0").await;
+		let refused = authority
+			.team_call(
+				&s.runtime,
+				&root,
+				"queue_resume",
+				json!({"queue":PAGES_QUEUE}),
+				"resume-v3-revoked-standalone",
+			)
+			.await;
+		assert!(
+			refused.is_err(),
+			"revoked standalone source with expired reader route must refuse recovery: {refused:?}"
+		);
+		assert_eq!(
+			item_record(&s.card().await, PAGES_QUEUE, "book")["wait_reason"],
+			"Judgment Hold"
+		);
+		return;
+	}
+
+	let resumed = authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"queue_resume",
+			json!({"queue":PAGES_QUEUE}),
+			"resume-v3-mixed-standalone",
+		)
+		.await
+		.unwrap();
+	assert_eq!(resumed["status"], "resumed", "{resumed}");
+
+	let a2 = item_seat_runs(&s, "book", "reader")
+		.await
+		.into_iter()
+		.find(|r| r.id != a0.id && r.id != a1.id)
+		.expect("A2 must spawn for outstanding book p2");
+	assert_eq!(
+		a2.context.independent_pages,
+		vec![(book_ref, 2)],
+		"A2 must be assigned ONLY book p2 while A1's book p1 and A0's standalone.pdf p1 stay preserved"
+	);
+	let b2 = item_seat_runs(&s, "book", "reviewer")
+		.await
+		.into_iter()
+		.find(|r| r.id != b0.id && r.id != b1.id)
+		.unwrap();
+	// Show ONLY book p2 to A2 (NOT standalone.pdf and NOT book p1!).
+	show_reference_pages(&s, a2.id, &[2], "v2").await;
+	show_reference_pages(&s, b2.id, &[1, 2], "v2").await;
+	drive(
+		&s,
+		"book completes assembling A0 standalone.pdf, A1 book p1, and A2 book p2",
+		|| async {
+			let card = s.card().await;
+			item_record(&card, PAGES_QUEUE, "book")["status"] == "completed"
+		},
+	)
+	.await;
+	let last_judge_prompt = shared
+		.lock()
+		.unwrap()
+		.judge_prompts
+		.last()
+		.cloned()
+		.unwrap();
+	assert!(
+		last_judge_prompt.contains(&a0.id.to_string())
+			&& last_judge_prompt.contains(&a1.id.to_string())
+			&& last_judge_prompt.contains(&a2.id.to_string()),
+		"judgment packet must include A0 (standalone), A1 (book p1), and A2 (book p2)"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn superseded_revoked_standalone_page_image_origin_does_not_block_judgment_after_replacement(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let source = json!({"kind":"reference","path":"books/book.pdf"});
+	let mut team = ocr_topology();
+	for index in [1, 2] {
+		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
+		team["participants"][index]["model"] = json!("page-model@1.0.0");
+	}
+	team["threads"][1]["ask"] = json!([]);
+	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
+	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
+		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
+		"why":"Reviewer passes the reviewed page to collector"});
+	team["load_balancing"][0]["evidence_requirements"] = json!([
+		{"kind":"page_image","source":source,"page":1,"participant":"reader"},
+		{"kind":"page_image","source":source,"page":1,"participant":"reviewer"}
+	]);
+	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
+	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	script.conductor = opening(&team);
+	script.brain = Some(holding());
+	script.member(
+		"feeder",
+		[
+			call(
+				"queue_enqueue",
+				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
+					{"item_id":"book","instruction":"Inspect page 1 image."}
+				]}),
+			),
+			say("Queued book."),
+		],
+	);
+	script.seat(
+		"reader",
+		"book",
+		[
+			call("pass", json!({"content":"Reader A0 inspected page 1."})),
+			say("Reader A0 done."),
+			call("pass", json!({"content":"Reader A1 re-inspected page 1."})),
+			say("Reader A1 done."),
+		],
+	);
+	script.seat(
+		"reviewer",
+		"book",
+		[
+			call("pass", json!({"content":"Reviewer B2 inspected page 1."})),
+			say("Reviewer B2 done."),
+		],
+	);
+	let (s, shared) = open(&fixture, script).await;
+	super::topology::register_image_reader(&s).await;
+	drive(&s, "A0 starts", || async {
+		item_seat_runs(&s, "book", "reader").await.len() == 1
+	})
+	.await;
+	let a0 = item_seat_runs(&s, "book", "reader").await.pop().unwrap();
+	show_reference_pages(&s, a0.id, &[1], "v1").await;
+	drive(&s, "A0 passes and B0 spawns", || async {
+		item_seat_runs(&s, "book", "reviewer").await.len() == 1
+	})
+	.await;
+	let b0 = item_seat_runs(&s, "book", "reviewer").await.pop().unwrap();
+	pause_run_on_media_route(&s, b0.id).await;
+	drive(&s, "A0 completes", || async {
+		run(&s, a0.id).await.phase().is_terminal()
+	})
+	.await;
+	until_holding(&s).await;
+
+	// First recovery hold; revoke A0 BEFORE migration 1 so A1 spawns to replace A0.
+	for _ in 0..3 {
+		testing::work_queue_evaluation_pass(&s.runtime, Utc::now())
+			.await
+			.unwrap();
+	}
+	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query(
+		"INSERT INTO egress_run_revocations (run_id, tenant, revoked_at, reason) \
+		 VALUES ($1, 'acme', now(), 'read_refused')",
+	)
+	.bind(a0.id)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	register_page_model_version(&s, "2.0.0").await;
+	let mut repaired_v2 = team.clone();
+	repaired_v2["participants"][2]["model"] = json!("page-model@2.0.0");
+	let (authority, root) = authority(&s).await;
+	authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"topology_apply",
+			json!({"revision":1,"document":repaired_v2.to_string()}),
+			"repair-v2-superseded-standalone",
+		)
+		.await
+		.unwrap();
+	authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"queue_resume",
+			json!({"queue":PAGES_QUEUE}),
+			"resume-v2-superseded-standalone",
+		)
+		.await
+		.unwrap();
+
+	// Attempt 2: both A1 (replacing revoked A0) and B1 spawn. A1 accepts page 1 and
+	// finishes while B1 hits a second MediaRoute pause before completing.
+	let a1 = item_seat_runs(&s, "book", "reader")
+		.await
+		.into_iter()
+		.find(|r| r.id != a0.id)
+		.expect("A1 must spawn to replace revoked A0");
+	let b1 = item_seat_runs(&s, "book", "reviewer")
+		.await
+		.into_iter()
+		.find(|r| r.id != b0.id)
+		.unwrap();
+	pause_run_on_media_route(&s, b1.id).await;
+	show_reference_pages(&s, a1.id, &[1], "v2").await;
+	drive(&s, "A1 completes with replacement PageImage", || async {
+		run(&s, a1.id).await.phase().is_terminal()
+	})
+	.await;
+
+	// Second recovery: A1 moves into preserved_readers alongside older revoked A0!
+	for _ in 0..3 {
+		testing::work_queue_evaluation_pass(&s.runtime, Utc::now())
+			.await
+			.unwrap();
+	}
+	register_page_model_version(&s, "3.0.0").await;
+	let mut repaired_v3 = repaired_v2.clone();
+	repaired_v3["participants"][2]["model"] = json!("page-model@3.0.0");
+	authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"topology_apply",
+			json!({"revision":2,"document":repaired_v3.to_string()}),
+			"repair-v3-superseded-standalone",
+		)
+		.await
+		.unwrap();
+	authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"queue_resume",
+			json!({"queue":PAGES_QUEUE}),
+			"resume-v3-superseded-standalone",
+		)
+		.await
+		.unwrap();
+
+	// Attempt 3: reader does not respawn (A1 is authorized in preserved_readers),
+	// B2 spawns and completes, and judge succeeds using A1 while excluding revoked A0.
+	assert_eq!(item_seat_runs(&s, "book", "reader").await.len(), 2);
+	let b2 = item_seat_runs(&s, "book", "reviewer")
+		.await
+		.into_iter()
+		.find(|r| r.id != b0.id && r.id != b1.id)
+		.unwrap();
+	show_reference_pages(&s, b2.id, &[1], "v2").await;
+	drive(
+		&s,
+		"book completes excluding superseded revoked standalone origin A0",
+		|| async {
+			let card = s.card().await;
+			item_record(&card, PAGES_QUEUE, "book")["status"] == "completed"
+		},
+	)
+	.await;
+	let last_judge_prompt = shared
+		.lock()
+		.unwrap()
+		.judge_prompts
+		.last()
+		.cloned()
+		.unwrap();
+	assert!(
+		!last_judge_prompt.contains(&a0.id.to_string()),
+		"superseded revoked A0 must be excluded from judgment packet"
+	);
+	assert!(
+		last_judge_prompt.contains(&a1.id.to_string()),
+		"verified replacement A1 must be included in judgment packet"
+	);
+}

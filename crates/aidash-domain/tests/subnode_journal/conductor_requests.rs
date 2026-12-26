@@ -2185,3 +2185,239 @@ fn partial_reading_withdrawal_prunes_revoked_origin_and_preserves_other_valid_pa
 	assert_eq!(exec.readings[0].image.page, 2);
 	replays(&events, &state);
 }
+
+#[test]
+fn mixed_standalone_page_image_and_independent_reading_survives_second_recovery() {
+	use aidash_domain::media::{MediaSourceRef, PageImageOrigin, PageImageSelection};
+	use topology::{
+		EvidenceRequirement, EvidenceSource,
+		work_queue::execution::{FirstReading, ItemParticipantStatus, ItemSource},
+	};
+	let mut topology = queue_topology(&["a", "b", "c", "d"], "d");
+	topology["load_balancing"][0]["members"] = json!(["b", "d"]);
+	topology["threads"] = json!([
+		{"id":"a-c","participants":["a","c"],"writers":["a","c"],"ask":[["a","c"]],"pass":[],"why":"review"},
+		{"id":"a-d","participants":["a","d"],"writers":["a","d"],"ask":[],"pass":[["a","d"]],"why":"entry"},
+		{"id":"d-b","participants":["d","b"],"writers":["d","b"],"ask":[],"pass":[["d","b"]],"why":"review"},
+		{"id":"b-c","participants":["b","c"],"writers":["b","c"],"ask":[],"pass":[["b","c"]],"why":"exit"}
+	]);
+	let (mut state, mut events) = start_team(topology, &["a", "b", "c", "d"]);
+	let standalone_ref = MediaSourceRef::drive("able-oak-abcd1234", "standalone.pdf").unwrap();
+	let book_ref = MediaSourceRef::drive("able-oak-abcd1234", "book.pdf").unwrap();
+	let mut add = enqueue(0, 1);
+	let Change::Enqueued { items, .. } = &mut add else {
+		unreachable!()
+	};
+	items[0]
+		.evidence_requirements
+		.push(EvidenceRequirement::PageImage {
+			source: EvidenceSource::Bound(standalone_ref),
+			page: 1,
+			participant: "b".into(),
+		});
+	for page in [1, 2] {
+		items[0]
+			.evidence_requirements
+			.push(EvidenceRequirement::IndependentReading {
+				source: EvidenceSource::Bound(book_ref.clone()),
+				page,
+				participants: vec!["b".into(), "d".into()],
+			});
+	}
+	events.push(accept(&mut state, add));
+	events.push(accept(&mut state, dispatch(0)));
+	let b0_task = Uuid::from_u128(0xb70);
+	let b0_run = Uuid::from_u128(0xb71);
+	let d0_task = Uuid::from_u128(0xd70);
+	let d0_run = Uuid::from_u128(0xd71);
+	events.push(accept(&mut state, bind_seat("b", b0_task, b0_run)));
+	events.push(accept(&mut state, bind_seat("d", d0_task, d0_run)));
+	let b0 = ItemSource {
+		task: b0_task,
+		run: b0_run,
+		attempt: 1,
+	};
+	let page_image = |page: u32, version: &str| PageImageSelection {
+		origin: PageImageOrigin::Drive {
+			node: "able-oak-abcd1234".into(),
+			path: "book.pdf".into(),
+			entry_id: Uuid::nil(),
+		},
+		source_digest: version.into(),
+		page_image: format!("png-{page}-{version}"),
+		visual: None,
+		page,
+	};
+	// Attempt 1: b0 accepts standalone.pdf p1 and commits book.pdf p1 + p2; d holds.
+	let mut exec = state.queues["q"].executions["0"].clone();
+	for page in [1, 2] {
+		exec.readings.push(FirstReading {
+			participant: "b".into(),
+			origin: b0.clone(),
+			image: page_image(page, "v1"),
+			text: format!("b0 v1 page {page}"),
+		});
+	}
+	exec.push_event(
+		"page_image_mismatch",
+		Some("d".into()),
+		None,
+		None,
+		None,
+		Some(task(0, 1).to_string()),
+		None,
+	);
+	let revision = state.revision;
+	admitted(
+		&mut state,
+		&mut events,
+		Change::ItemsAdvanced(Box::new(ItemProgress {
+			revision,
+			queues: BTreeMap::from([(
+				"q".into(),
+				QueueProgress {
+					executions: BTreeMap::from([(
+						"0".into(),
+						ItemExecutionProgress::from_execution(&exec),
+					)]),
+					..Default::default()
+				},
+			)]),
+			work: None,
+			draining: None,
+		})),
+	);
+	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
+		events.push(accept(
+			&mut state,
+			Change::ItemParticipantUpdated {
+				queue: "q".into(),
+				item: "0".into(),
+				attempt: 1,
+				participant: participant.into(),
+				status: ItemParticipantStatus::Waiting,
+				wait_reason,
+			},
+		));
+	}
+	admitted(
+		&mut state,
+		&mut events,
+		Change::JudgmentHold {
+			queue: "q".into(),
+			item: "0".into(),
+			task: task(0, 1),
+			held: true,
+		},
+	);
+	let applied = state.topology.as_deref().unwrap().clone();
+	events.push(accept(
+		&mut state,
+		Change::TopologyApplied(Box::new(applied)),
+	));
+	admitted(&mut state, &mut events, migrate(1, task(0, 2)));
+
+	// Attempt 2: b1 commits new independent p2 while independent p1 is missing
+	// (withdrawn), and b0's separate standalone.pdf p1 view stays authorized.
+	let b1_task = Uuid::from_u128(0xb80);
+	let b1_run = Uuid::from_u128(0xb81);
+	let d1_task = Uuid::from_u128(0xd80);
+	let d1_run = Uuid::from_u128(0xd81);
+	for (participant, seat_task, seat_run) in [("b", b1_task, b1_run), ("d", d1_task, d1_run)] {
+		events.push(accept(
+			&mut state,
+			Change::ItemParticipantBound {
+				queue: "q".into(),
+				item: "0".into(),
+				attempt: 2,
+				participant: participant.into(),
+				task: seat_task,
+				run: Some(seat_run),
+				external_agent: None,
+			},
+		));
+	}
+	let b1 = state.queues["q"].executions["0"].participants["b"]
+		.source()
+		.unwrap();
+	let mut exec = state.queues["q"].executions["0"].clone();
+	exec.readings.retain(|r| r.participant != "b");
+	exec.readings.push(FirstReading {
+		participant: "b".into(),
+		origin: b1.clone(),
+		image: page_image(2, "v2"),
+		text: "b1 v2 page 2".into(),
+	});
+	exec.push_event(
+		"page_image_mismatch",
+		Some("d".into()),
+		None,
+		None,
+		None,
+		Some(task(0, 2).to_string()),
+		None,
+	);
+	let revision = state.revision;
+	admitted(
+		&mut state,
+		&mut events,
+		Change::ItemsAdvanced(Box::new(ItemProgress {
+			revision,
+			queues: BTreeMap::from([(
+				"q".into(),
+				QueueProgress {
+					executions: BTreeMap::from([(
+						"0".into(),
+						ItemExecutionProgress::from_execution(&exec),
+					)]),
+					..Default::default()
+				},
+			)]),
+			work: None,
+			draining: None,
+		})),
+	);
+	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
+		events.push(accept(
+			&mut state,
+			Change::ItemParticipantUpdated {
+				queue: "q".into(),
+				item: "0".into(),
+				attempt: 2,
+				participant: participant.into(),
+				status: ItemParticipantStatus::Waiting,
+				wait_reason,
+			},
+		));
+	}
+	admitted(
+		&mut state,
+		&mut events,
+		Change::JudgmentHold {
+			queue: "q".into(),
+			item: "0".into(),
+			task: task(0, 2),
+			held: true,
+		},
+	);
+	let applied = state.topology.as_deref().unwrap().clone();
+	events.push(accept(
+		&mut state,
+		Change::TopologyApplied(Box::new(applied)),
+	));
+	admitted(&mut state, &mut events, migrate(2, task(0, 3)));
+
+	// Both historical standalone origin b0 AND independent origin b1 must survive!
+	let exec = &state.queues["q"].executions["0"];
+	let origins = &exec.preserved_readers["b"];
+	assert_eq!(
+		origins.len(),
+		2,
+		"valid standalone image source b0 and independent source b1 must both survive: {origins:?}"
+	);
+	assert!(origins.contains_source(&b0));
+	assert!(origins.contains_source(&b1));
+	assert_eq!(exec.readings.len(), 1);
+	assert_eq!(exec.readings[0].image.page, 2);
+	replays(&events, &state);
+}

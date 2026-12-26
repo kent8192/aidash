@@ -144,7 +144,11 @@ pub(crate) async fn migrate_item(
 	let mut seats = carried_seats(&ledger.ledger, subnode_id, scope, &exec);
 	let mut replaced_image_readers = BTreeSet::new();
 	let mut outstanding_image_readers = BTreeSet::new();
-	let mut withdrawn_readings: Vec<(String, ItemSource, u32)> = Vec::new();
+	let mut withdrawn_readings: Vec<(
+		String,
+		ItemSource,
+		aidash_domain::media::PageImageSelection,
+	)> = Vec::new();
 	if recovering {
 		// Validate identity even for a finished reader. A successor may not
 		// inherit a different Agent's receipts under the same seat name.
@@ -167,7 +171,7 @@ pub(crate) async fn migrate_item(
 					withdrawn_readings.push((
 						name.clone(),
 						reading.origin.clone(),
-						reading.image.page,
+						reading.image.clone(),
 					));
 				} else if Some(name.as_str()) != exec.held_image_reader.as_deref()
 					|| exec
@@ -396,8 +400,8 @@ pub(crate) async fn migrate_item(
 				}
 				if !withdrawn_readings.is_empty() {
 					prog.readings.retain(|r| {
-						!withdrawn_readings.iter().any(|(who, origin, page)| {
-							r.participant == *who && r.origin == *origin && r.image.page == *page
+						!withdrawn_readings.iter().any(|(who, origin, image)| {
+							r.participant == *who && r.origin == *origin && r.image == *image
 						})
 					});
 					for (who, _, _) in &withdrawn_readings {
