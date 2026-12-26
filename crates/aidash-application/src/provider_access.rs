@@ -46,6 +46,8 @@ pub struct Inference {
 	pub max_output_tokens: Option<u32>,
 	/// Requests the signed authority to send explicit `cache_control` breakpoints.
 	pub cache_breakpoints: bool,
+	/// Requests signed authority for `"ttl":"1h"` on explicit breakpoints (ADR 0267).
+	pub extended_cache_ttl: bool,
 	/// The caller's identifier for this provider call, such as a Decision
 	/// Attempt's; the token issuer generates one when it is unset.
 	pub call: Option<Uuid>,

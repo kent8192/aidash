@@ -331,12 +331,13 @@ impl Executor<'_> {
 			run.context.goal_transcript.as_ref().ok_or_else(|| {
 				Error::Invalid("The working model transcript is unavailable".into())
 			})?;
+		let cache_ttl = config.resolve_standalone_prompt_cache_ttl(agent.prompt_cache);
 		let cache = if run.context.cache_features().model_calls {
 			Some(JudgeCache {
 				scope: self.environment.cache_scope(run).await?,
 				run: run.id,
-				explicit: config.resolve_prompt_cache(agent.prompt_cache)
-					== CacheResolution::Markers,
+				explicit: cache_ttl.is_some(),
+				ttl: cache_ttl,
 			})
 		} else {
 			None
@@ -400,6 +401,7 @@ pub(super) struct JudgeCache {
 	pub scope: aidash_domain::projection::CacheScope,
 	pub run: Uuid,
 	pub explicit: bool,
+	pub ttl: Option<aidash_domain::provider::cache::ResolvedCacheTtl>,
 }
 
 /// Transfer evidence as quoted data. The judge never inherits a system
@@ -525,6 +527,7 @@ pub(super) fn build_judge_request(
 					cache_scope: Some(cache.scope.clone()),
 					routing_run: Some(cache.run),
 					cache_breakpoints: cache.explicit,
+					cache_ttl: cache.ttl.filter(|_| cache.explicit),
 					input_format,
 					..Default::default()
 				},

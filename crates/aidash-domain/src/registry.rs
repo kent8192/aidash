@@ -228,6 +228,8 @@ pub struct AgentConfig {
 	pub harness_contract: Option<crate::harness_contract::HarnessContractPin>,
 	/// As written in the definition; `None` means enabled (ADR 0115).
 	pub prompt_cache: Option<crate::projection::PromptCache>,
+	/// As written in the definition; `None` means `auto` (ADR 0267).
+	pub prompt_cache_ttl: Option<crate::projection::PromptCacheTtl>,
 	pub agent_plugins: Vec<crate::agent_plugin::AgentPluginRef>,
 	pub agent_plugin_settings: crate::agent_plugin::PluginSettings,
 	pub core_capabilities: crate::capabilities::CoreCapabilities,

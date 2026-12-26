@@ -1124,6 +1124,7 @@ mod tests {
 				tool_parallelism: 2,
 				harness_contract: aidash_domain::harness_contract::HarnessContract::from_omitted(),
 				prompt_cache: Default::default(),
+				prompt_cache_ttl: Default::default(),
 			})
 		}
 		fn provider(&self, _: ModelConfig) -> Result<Arc<dyn ModelProvider>> {

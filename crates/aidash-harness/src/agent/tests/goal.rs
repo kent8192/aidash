@@ -563,6 +563,7 @@ fn a_long_transcript_is_cut_from_the_oldest_messages_to_fit_the_judge() {
 		},
 		run: Uuid::new_v4(),
 		explicit: false,
+		ttl: None,
 	};
 	for window in [64_000, 1_000_000] {
 		let (request, selection) = crate::agent::completion::build_judge_request(
@@ -1157,6 +1158,7 @@ fn repeated_goal_judgments_append_corrections_as_data_and_refresh_the_answer() {
 		},
 		run: Uuid::new_v4(),
 		explicit: false,
+		ttl: None,
 	};
 	let config = ModelConfig::from_stored(json!({
 		"provider":"openrouter","model_id":"judge","endpoint":"http://fixture.invalid/v1",

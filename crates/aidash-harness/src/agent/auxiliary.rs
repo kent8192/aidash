@@ -140,6 +140,9 @@ impl Executor<'_> {
 				CacheDecision {
 					resolution: config.resolve_prompt_cache(prompt_cache),
 					breakpoints: request.cache_breakpoints,
+					cache_ttl: config
+						.resolve_standalone_prompt_cache_ttl(prompt_cache)
+						.filter(|_| request.cache_breakpoints),
 				},
 			)
 			.await;

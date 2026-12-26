@@ -1078,3 +1078,32 @@ fn the_digest_skill_tools_resolve_together_as_the_set_that_selects_by_skill_id()
 	let error = mixed.normalize(node).unwrap_err();
 	assert!(error.to_string().contains("SKILL_TOOLS_MIXED"), "{error}");
 }
+
+#[test]
+fn prompt_cache_ttl_round_trips_and_omission_keeps_digest_identical() {
+	let base = agent();
+	let base_json = serde_json::to_value(&base).unwrap();
+	assert!(base_json.get("prompt_cache_ttl").is_none());
+	let base_digest = crate::registry::rules::digest(&base_json);
+
+	for (wire, expected) in [
+		("auto", crate::projection::PromptCacheTtl::Auto),
+		("5m", crate::projection::PromptCacheTtl::FiveMinutes),
+		("1h", crate::projection::PromptCacheTtl::OneHour),
+	] {
+		let mut value = base_json.clone();
+		value["prompt_cache_ttl"] = json!(wire);
+		let decoded: AgentBindings = serde_json::from_value(value.clone()).unwrap();
+		assert_eq!(decoded.prompt_cache_ttl, Some(expected));
+		let round_tripped = crate::registry::AgentConfig::from_definition(decoded).definition();
+		assert_eq!(serde_json::to_value(&round_tripped).unwrap(), value);
+	}
+
+	let mut invalid = base_json.clone();
+	invalid["prompt_cache_ttl"] = json!("2h");
+	assert!(serde_json::from_value::<AgentBindings>(invalid).is_err());
+	assert_eq!(
+		crate::registry::rules::digest(&serde_json::to_value(&base).unwrap()),
+		base_digest
+	);
+}

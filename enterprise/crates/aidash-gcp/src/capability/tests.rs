@@ -294,11 +294,17 @@ fn production_constructors_reject_resource_traversal_and_latest_versions() {
 }
 
 #[rstest::rstest]
-#[case::requested(true)]
-#[case::not_requested(false)]
+#[case::requested("anthropic/claude-fixture", true, false, true)]
+#[case::not_requested("anthropic/claude-fixture", false, false, true)]
+#[case::extended("anthropic/claude-fixture", true, true, true)]
+#[case::unsupported("openai/gpt-6", true, true, false)]
+#[case::without_markers("anthropic/claude-fixture", false, true, false)]
 #[tokio::test]
 async fn issuer_copies_the_cache_breakpoint_request_into_the_signed_claims(
+	#[case] model: &str,
 	#[case] requested: bool,
+	#[case] extended: bool,
+	#[case] allowed: bool,
 ) {
 	use aidash_application::provider_access::{Context, Inference, Operation, TokenIssuer};
 	use aidash_domain::provider_credentials::{Provider, ProviderCredential, State};
@@ -327,10 +333,11 @@ async fn issuer_copies_the_cache_breakpoint_request_into_the_signed_claims(
 		run: Some(uuid::Uuid::from_u128(7)),
 		inference: Some(Inference {
 			provider_tools: vec![],
-			model: "anthropic/claude-fixture".into(),
+			model: model.into(),
 			operations: vec![Operation::Chat],
 			max_output_tokens: Some(64),
 			cache_breakpoints: requested,
+			extended_cache_ttl: extended,
 			call: None,
 			hosts: vec![],
 		}),
@@ -354,9 +361,17 @@ async fn issuer_copies_the_cache_breakpoint_request_into_the_signed_claims(
 			|_| {},
 			async |outside| issuer.mint(outside, &context, &credential).await,
 		))
-		.await
-		.unwrap();
+		.await;
 	// Assert
+	if !allowed {
+		let err = access.unwrap_err();
+		assert!(
+			matches!(err, aidash_application::Error::Invalid(_)),
+			"{err:?}"
+		);
+		return;
+	}
+	let access = access.unwrap();
 	let mut keys = aidash_capability::PublicKeys::default();
 	keys.insert(KID.into(), signer.public_key());
 	let now = std::time::SystemTime::now()
@@ -367,6 +382,7 @@ async fn issuer_copies_the_cache_breakpoint_request_into_the_signed_claims(
 		.verify(access.bearer.expose_secret(), "worker", "test", now)
 		.unwrap();
 	assert_eq!(claims.cache_breakpoints, requested);
+	assert_eq!(claims.extended_cache_ttl, extended);
 	let payload = access.bearer.expose_secret().split('.').nth(1).unwrap();
 	let payload: serde_json::Value = serde_json::from_slice(
 		&base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -375,4 +391,5 @@ async fn issuer_copies_the_cache_breakpoint_request_into_the_signed_claims(
 	)
 	.unwrap();
 	assert_eq!(payload.get("cache_breakpoints").is_some(), requested);
+	assert_eq!(payload.get("extended_cache_ttl").is_some(), extended);
 }

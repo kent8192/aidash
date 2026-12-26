@@ -1105,6 +1105,7 @@ async fn provider_tokens_and_server_key_worker_issuers_are_refused() {
 		output_limit: None,
 		max_output_tokens: Some(10),
 		cache_breakpoints: false,
+		extended_cache_ttl: false,
 		hosts: vec![],
 	};
 	let token = mint(&provider, &f.server_signer).await.unwrap();

@@ -13,7 +13,7 @@ use aidash_domain::context::sources::{RetrievalKey, RetrievalScope};
 use aidash_domain::exposure::{
 	CapabilityKind, DirectSkill, ExposureState, ExposureUpdate, Loaded, SkillOriginKind,
 };
-use aidash_domain::projection::{ProjectionVersion, PromptCache};
+use aidash_domain::projection::{ProjectionVersion, PromptCache, PromptCacheTtl};
 use aidash_domain::provider::ModelContext;
 use aidash_domain::provider::progress::{
 	FLUSH_INTERVAL, InferenceProgress, MAX_PENDING_BYTES, MAX_PROGRESS_ITEM_BYTES,
@@ -264,10 +264,12 @@ struct State {
 	media_resolver: Option<media::Resolver>,
 	scratch: Option<media::Scratch>,
 	prompt_cache: Option<PromptCache>,
+	prompt_cache_ttl: Option<PromptCacheTtl>,
 	/// The caching decision each provider request was witnessed with.
 	cache_decisions: Mutex<Vec<CacheDecision>>,
 	/// Serve an `anthropic/` model that declares explicit prompt caching.
 	explicit_cache_model: bool,
+	explicit_cache_model_id: Option<&'static str>,
 	plan_connection: bool,
 	goal_replies: Mutex<VecDeque<String>>,
 	goal_verdicts: Mutex<Vec<aidash_domain::goal::VerdictRecord>>,
@@ -416,7 +418,11 @@ impl Backend {
 			// breakpoints; `openrouter` without a grant reads as a Keyless
 			// endpoint and drops `cache_mode` (#1169).
 			config["provider_credential"] = json!("openrouter");
-			config["model_id"] = json!("anthropic/fixture");
+			config["model_id"] = json!(
+				self.0
+					.explicit_cache_model_id
+					.unwrap_or("anthropic/fixture")
+			);
 			config["cache_mode"] = json!("explicit");
 		}
 		serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"config":config})).unwrap()
@@ -1910,6 +1916,7 @@ impl ExecutionEnvironment for Backend {
 			tool_parallelism: 1,
 			harness_contract: self.0.harness_contract,
 			prompt_cache: self.0.prompt_cache,
+			prompt_cache_ttl: self.0.prompt_cache_ttl,
 		})
 	}
 	fn provider(&self, model: ModelConfig) -> Result<Arc<dyn ModelProvider>> {
@@ -2418,8 +2425,10 @@ fn fixture() -> Fixture {
 		media_resolver: None,
 		scratch: None,
 		prompt_cache: None,
+		prompt_cache_ttl: None,
 		cache_decisions: Mutex::new(vec![]),
 		explicit_cache_model: false,
+		explicit_cache_model_id: None,
 		plan_connection: false,
 		goal_replies: Mutex::new(VecDeque::new()),
 		goal_verdicts: Mutex::new(Vec::new()),
@@ -9570,6 +9579,8 @@ async fn requests_carry_breakpoints_unless_the_agent_opts_out(
 				CacheResolution::Off
 			},
 			breakpoints: expected,
+			cache_ttl: expected
+				.then_some(aidash_domain::provider::cache::ResolvedCacheTtl::FiveMinutes),
 		}]
 	);
 	// The opt-out keeps the Tenant Cache Salt and the Sticky-routing id.
@@ -9626,6 +9637,7 @@ async fn other_routes_run_without_breakpoints_and_record_why(
 		[CacheDecision {
 			resolution,
 			breakpoints: false,
+			cache_ttl: None,
 		}]
 	);
 }
@@ -9643,9 +9655,11 @@ async fn catch_up_steps_carry_no_breakpoints() {
 	// Assert
 	assert!(plain.cache_breakpoints);
 	assert!(!catch_up.cache_breakpoints);
-	let marked = |breakpoints| CacheDecision {
+	let marked = |breakpoints: bool| CacheDecision {
 		resolution: CacheResolution::Markers,
 		breakpoints,
+		cache_ttl: breakpoints
+			.then_some(aidash_domain::provider::cache::ResolvedCacheTtl::FiveMinutes),
 	};
 	assert_eq!(
 		*backend.0.cache_decisions.lock().unwrap(),
@@ -11988,4 +12002,366 @@ async fn pre_dispatch_persistence_failure_releases_admission_permit_and_aborts_r
 	assert!(calls.contains(&"reservation.abort"), "{calls:?}");
 	assert!(!calls.contains(&"inference.start"), "{calls:?}");
 	assert!(!calls.contains(&"provider.infer"), "{calls:?}");
+}
+
+#[rstest]
+#[case::conductor_auto(
+	"aidash.conductor",
+	None,
+	None,
+	false,
+	false,
+	false,
+	false,
+	aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
+)]
+#[case::conductor_override_5m(
+	"aidash.conductor",
+	Some(PromptCacheTtl::FiveMinutes),
+	None,
+	false,
+	false,
+	false,
+	false,
+	aidash_domain::provider::cache::ResolvedCacheTtl::FiveMinutes
+)]
+#[case::board_participant(
+	"agent",
+	None,
+	None,
+	true,
+	false,
+	false,
+	false,
+	aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
+)]
+#[case::moderator_participant(
+	"agent",
+	None,
+	None,
+	false,
+	true,
+	false,
+	false,
+	aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
+)]
+#[case::asking_participant_role(
+	"agent",
+	None,
+	None,
+	false,
+	false,
+	true,
+	false,
+	aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
+)]
+#[case::asking_participant_tool(
+	"agent",
+	None,
+	None,
+	false,
+	false,
+	false,
+	true,
+	aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
+)]
+#[case::single_stint_worker(
+	"agent",
+	None,
+	None,
+	false,
+	false,
+	false,
+	false,
+	aidash_domain::provider::cache::ResolvedCacheTtl::FiveMinutes
+)]
+#[case::worker_override_1h(
+	"agent",
+	Some(PromptCacheTtl::OneHour),
+	None,
+	false,
+	false,
+	false,
+	false,
+	aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
+)]
+#[case::openai_gpt6_clamps_conductor_1h_to_5m(
+	"aidash.conductor",
+	Some(PromptCacheTtl::OneHour),
+	Some("openai/gpt-6.1-terra"),
+	false,
+	false,
+	false,
+	false,
+	aidash_domain::provider::cache::ResolvedCacheTtl::FiveMinutes
+)]
+#[tokio::test]
+async fn role_aware_prompt_cache_ttl_resolves_across_roles_and_routes(
+	mut canonical: Fixture,
+	#[case] agent_id: &str,
+	#[case] ttl: Option<PromptCacheTtl>,
+	#[case] model_id: Option<&'static str>,
+	#[case] board: bool,
+	#[case] moderator: bool,
+	#[case] asks: bool,
+	#[case] ask_tool: bool,
+	#[case] expected: aidash_domain::provider::cache::ResolvedCacheTtl,
+) {
+	use aidash_domain::provider::cache::ResolvedCacheTtl;
+	use aidash_domain::role_prompts::{Participant, Pinned, Position, Requester};
+
+	explicit_cache(&mut canonical);
+	canonical.run.agent_id = agent_id.into();
+	let state = Arc::get_mut(&mut canonical.backend.0).unwrap();
+	state.prompt_cache_ttl = ttl;
+	state.explicit_cache_model_id = model_id;
+	if ask_tool {
+		state.tools.push("ask");
+	}
+	if board || moderator || asks {
+		canonical.run.context.role_prompt = Some(Pinned::new(
+			Requester::PersonThroughConductor,
+			Position::Participant(Participant {
+				board,
+				moderator,
+				asks,
+				..Default::default()
+			}),
+		));
+	} else if agent_id != aidash_domain::tool::conductor::ID {
+		canonical.run.context.role_prompt = Some(Pinned::new(
+			Requester::PersonThroughConductor,
+			Position::Participant(Participant {
+				entry: true,
+				exit: true,
+				..Default::default()
+			}),
+		));
+	}
+
+	let _ = advance_sources(&mut canonical).await;
+
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 1);
+	assert!(requests[0].cache_breakpoints);
+	assert_eq!(requests[0].cache_ttl, Some(expected));
+	let body = requests[0].input_body();
+	match expected {
+		ResolvedCacheTtl::OneHour => {
+			assert_eq!(
+				body["messages"][0]["content"][0]["cache_control"],
+				json!({"type":"ephemeral","ttl":"1h"})
+			);
+		}
+		ResolvedCacheTtl::FiveMinutes => {
+			assert_eq!(
+				body["messages"][0]["content"][0]["cache_control"],
+				json!({"type":"ephemeral"})
+			);
+		}
+	}
+	assert_eq!(
+		*canonical.backend.0.cache_decisions.lock().unwrap(),
+		[CacheDecision {
+			resolution: CacheResolution::Markers,
+			breakpoints: true,
+			cache_ttl: Some(expected),
+		}]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn standalone_goal_judge_and_compaction_summary_always_use_5m_ttl(mut canonical: Fixture) {
+	use aidash_domain::projection::rollout::{Features, Pin};
+	use aidash_domain::provider::cache::ResolvedCacheTtl;
+
+	// Even on a Conductor with an explicit 1h setting, standalone Model Calls use 5m.
+	explicit_cache(&mut canonical);
+	canonical.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	canonical.run.context.cache_pin = Some(Pin {
+		features: Features {
+			model_calls: true,
+			..Default::default()
+		},
+		salt_version: 1,
+		task_state: false,
+	});
+	{
+		let state = Arc::get_mut(&mut canonical.backend.0).unwrap();
+		state.prompt_cache_ttl = Some(PromptCacheTtl::OneHour);
+		state.context_policy = Some(recovery_policy(true));
+		*state.summary_text.lock().unwrap() =
+			Some(json!({"retained":[],"labels":[],"prose":"Continue the task."}).to_string());
+		state
+			.goal_replies
+			.lock()
+			.unwrap()
+			.push_back(json!({"verdict":"met","reason":"All goals met."}).to_string());
+	}
+	thinking_with_history(&mut canonical, 40);
+
+	// Compaction summary continuation fires on step 1 -> must use 5m, not 1h.
+	let _ = advance_sources(&mut canonical).await;
+	{
+		let decisions = canonical.backend.0.cache_decisions.lock().unwrap();
+		let summary_decision = decisions.first().expect("summary cache decision");
+		assert_eq!(
+			*summary_decision,
+			CacheDecision {
+				resolution: CacheResolution::Markers,
+				breakpoints: true,
+				cache_ttl: Some(ResolvedCacheTtl::FiveMinutes),
+			}
+		);
+		let requests = canonical.backend.0.requests.lock().unwrap();
+		assert_eq!(requests[0].cache_ttl, Some(ResolvedCacheTtl::FiveMinutes));
+	}
+
+	// Clear recorded requests and run GoalJudge -> must also use 5m, not 1h.
+	canonical.backend.0.requests.lock().unwrap().clear();
+	canonical.backend.0.cache_decisions.lock().unwrap().clear();
+	canonical.backend.0.task.lock().unwrap().goal = Some("Complete the task.".into());
+	canonical.run.context.offload_reads.summary_pending = false;
+	canonical.run.context.goal_transcript = Some(Box::new(ModelContext::Native(
+		aidash_domain::projection::native::native_context(&canonical.run.context, &json!({})),
+	)));
+	respond(&mut canonical.run, vec![]);
+	advance_sources(&mut canonical).await.unwrap();
+
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 1);
+	assert_eq!(
+		requests[0].instructions,
+		aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT
+	);
+	assert!(requests[0].cache_breakpoints);
+	assert_eq!(requests[0].cache_ttl, Some(ResolvedCacheTtl::FiveMinutes));
+	assert_eq!(
+		*canonical.backend.0.cache_decisions.lock().unwrap(),
+		[CacheDecision {
+			resolution: CacheResolution::Markers,
+			breakpoints: true,
+			cache_ttl: Some(ResolvedCacheTtl::FiveMinutes),
+		}]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn quiet_conductor_at_wake_at_reenters_wait_without_llm_call(mut fixture: Fixture) {
+	let member = Uuid::new_v4();
+	let past = chrono::Utc::now() - chrono::Duration::minutes(1);
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	fixture.run.recovery.team_wait = true;
+	fixture.run.recovery.team_tasks = vec![member];
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+		wake_at: past,
+		cursor: 0,
+		resume: ResumeState::Thinking(ThinkingState::default()),
+	}));
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.owned_tasks_pending
+		.store(true, Ordering::Release);
+	let step = fixture.run.step;
+
+	advance_sources(&mut fixture).await.unwrap();
+
+	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.waiting_for_team");
+	assert_eq!(saved.step, step);
+	assert!(saved.recovery.team_wait);
+	assert_eq!(saved.recovery.team_tasks, vec![member]);
+	let RunState::Waiting(waiting) = &saved.state else {
+		panic!("Conductor should remain waiting: {:?}", saved.state);
+	};
+	let WaitingState::TaskWait { wake_at, .. } = **waiting else {
+		panic!("expected TaskWait");
+	};
+	assert!(wake_at > chrono::Utc::now() + chrono::Duration::minutes(50));
+}
+
+#[rstest]
+#[tokio::test]
+async fn quiet_conductor_at_wake_at_wakes_immediately_when_gate_denies_wait(mut fixture: Fixture) {
+	use aidash_domain::conductor_wait::{AbandoningWait, ConductorWaitIntent};
+	use aidash_domain::topology::team::deadlock::WaitNode;
+
+	let member = Uuid::new_v4();
+	let past = chrono::Utc::now() - chrono::Duration::minutes(1);
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	fixture.run.recovery.team_wait = true;
+	fixture.run.recovery.team_tasks = vec![member];
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+		wake_at: past,
+		cursor: 0,
+		resume: ResumeState::Thinking(ThinkingState::default()),
+	}));
+	fixture
+		.backend
+		.0
+		.wait_denials
+		.lock()
+		.unwrap()
+		.push_back(card_denial(
+			0,
+			ConductorWaitIntent::Abandon {
+				wait: AbandoningWait::TeamWait,
+				awaits: vec![WaitNode::task(member.to_string())],
+			},
+		));
+
+	advance_sources(&mut fixture).await.unwrap();
+
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.resumed");
+	assert!(matches!(saved.state, RunState::Thinking(_)));
+	assert!(!saved.recovery.team_wait);
+	assert!(saved.recovery.team_tasks.is_empty());
+	assert!(
+		saved
+			.context
+			.events()
+			.any(|event| matches!(event, ContextEvent::GoalFeedback { .. }))
+	);
+}
+
+#[rstest]
+#[case::still_running(true)]
+#[case::nothing_left(false)]
+#[tokio::test]
+async fn quiet_conductor_tool_wait_renews_only_while_owned_work_remains(
+	mut fixture: Fixture,
+	#[case] pending: bool,
+) {
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+		wake_at: chrono::Utc::now() - chrono::Duration::minutes(1),
+		cursor: 0,
+		resume: ResumeState::ToolCall(Box::default()),
+	}));
+	fixture
+		.backend
+		.0
+		.owned_tasks_pending
+		.store(pending, Ordering::Release);
+
+	advance_sources(&mut fixture).await.unwrap();
+
+	let (_, saved) = last_write(&fixture);
+	if pending {
+		assert!(matches!(&saved.state, RunState::Waiting(wait) if matches!(
+			wait.as_ref(),
+			WaitingState::TaskWait { wake_at, resume: ResumeState::ToolCall(_), .. }
+				if *wake_at > chrono::Utc::now()
+		)));
+	} else {
+		let RunState::ToolCall(state) = &saved.state else {
+			panic!("expected the wait to finish, got {:?}", saved.state);
+		};
+		assert_eq!(state.wait_result.as_ref().unwrap()["open_tasks"], 0);
+	}
+	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }

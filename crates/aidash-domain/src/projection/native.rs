@@ -1377,12 +1377,13 @@ impl NativeContext {
 	/// `breakpoint` marks the end of the Stable Prefix, the last history
 	/// message or, without history, the last attachment (ADR 0019); the
 	/// trailing summary and volatile message are never marked.
-	pub(crate) fn chat_messages(
+	pub(crate) fn chat_messages_with_ttl(
 		&self,
 		media: impl Iterator<Item = Value>,
 		anchors: &std::collections::BTreeMap<crate::media::MediaKey, std::ops::Range<usize>>,
 		breakpoint: bool,
 		inline_tool_media: bool,
+		ttl: Option<crate::provider::cache::ResolvedCacheTtl>,
 	) -> Vec<Value> {
 		let mut messages = Vec::with_capacity(
 			self.history.len() + 2 + usize::from(self.run_message_summary.is_some()),
@@ -1453,7 +1454,7 @@ impl NativeContext {
 			}
 		}
 		if breakpoint {
-			mark_last_text(&mut messages);
+			mark_last_text_with_ttl(&mut messages, ttl);
 		}
 		if let Some(summary) = &self.run_message_summary {
 			let parts = std::iter::once(&summary.data)
@@ -1490,6 +1491,14 @@ impl NativeContext {
 
 /// Mark the same text block when writing a history prefix and reading it back.
 pub fn mark_last_text(messages: &mut [Value]) {
+	mark_last_text_with_ttl(messages, None);
+}
+
+/// Mark the same text block with an optional explicit cache TTL (ADR 0267).
+pub fn mark_last_text_with_ttl(
+	messages: &mut [Value],
+	ttl: Option<crate::provider::cache::ResolvedCacheTtl>,
+) {
 	for message in messages.iter_mut().rev() {
 		let Some(content) = message.get_mut("content") else {
 			continue;
@@ -1503,7 +1512,7 @@ pub fn mark_last_text(messages: &mut [Value]) {
 			_ => None,
 		};
 		if let Some(part) = part {
-			part["cache_control"] = crate::provider::cache_control();
+			part["cache_control"] = crate::provider::cache_control_for(ttl);
 			return;
 		}
 	}

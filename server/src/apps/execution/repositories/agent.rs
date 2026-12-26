@@ -2005,6 +2005,7 @@ impl ExecutionEnvironment for Environment<'_> {
 			)
 			.map_err(aidash_application::Error::ProjectionRetired)?,
 			prompt_cache: config.prompt_cache,
+			prompt_cache_ttl: config.prompt_cache_ttl,
 		})
 	}
 	fn tool_slots(&self) -> Option<&ToolSlots> {
