@@ -4558,6 +4558,16 @@ async fn onward_delegation_preserves_target_refusal_and_uncertain_admission_acro
 		.await
 		.unwrap();
 
+	// Count the target's Run rows independently of its admissions. An admission
+	// join can hide a wrongly created Run when there is no admission yet.
+	let target_run_ids = async |task: Uuid| -> Vec<Uuid> {
+		sqlx::query_scalar("SELECT id FROM task_executions WHERE task_id = $1 AND home_node = $2")
+			.bind(task)
+			.bind(node_of(&p.a))
+			.fetch_all(c.store.pool.fixture_driver())
+			.await
+			.unwrap()
+	};
 	let finish_tool_round = async || {
 		let before_requests = p.requests.lock().await.len();
 		for _ in 0..12 {
@@ -4607,6 +4617,7 @@ async fn onward_delegation_preserves_target_refusal_and_uncertain_admission_acro
 	.await
 	.unwrap();
 	assert_eq!((denied_grants, denied_admissions), (0, 0));
+	assert!(target_run_ids(child_denied.id).await.is_empty());
 
 	// 2. Approve research@1.0.0 on Target C and verify proven pre-commit non-delivery
 	//    separately from post-commit reply loss.
@@ -4638,19 +4649,9 @@ async fn onward_delegation_preserves_target_refusal_and_uncertain_admission_acro
 	.fetch_one(c.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	let nondelivered_runs_before_retry: i64 = sqlx::query_scalar(
-		"SELECT COUNT(*) FROM task_executions WHERE id IN (SELECT id FROM authorization_remote_admissions WHERE task_id = $1)",
-	)
-	.bind(child_nondelivered.id)
-	.fetch_one(c.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(
-		(
-			nondelivered_admissions_before_retry,
-			nondelivered_runs_before_retry
-		),
-		(0, 0),
+	assert_eq!(nondelivered_admissions_before_retry, 0);
+	assert!(
+		target_run_ids(child_nondelivered.id).await.is_empty(),
 		"proven non-delivery must commit neither an admission nor a Run on Target C"
 	);
 	assert_eq!(
@@ -4658,37 +4659,54 @@ async fn onward_delegation_preserves_target_refusal_and_uncertain_admission_acro
 		"TOOL_CALL",
 		"proven non-delivery must schedule automatic ToolRetry rather than emitting uncertain"
 	);
-	while p.run().await.phase().as_str() != "THINKING" {
+	let requests_before_retry = p.requests.lock().await.len();
+	for _ in 0..12 {
+		let current = p.run().await;
+		assert_eq!(
+			current.control.as_str(),
+			"ACTIVE",
+			"Run paused during non-delivery retry: {:?}",
+			current.causes
+		);
+		if current.phase().as_str() == "THINKING" {
+			break;
+		}
+		assert!(
+			!current.phase().is_terminal(),
+			"Run ended during retry: {current:?}"
+		);
 		p.step().await;
+		assert_eq!(
+			p.requests.lock().await.len(),
+			requests_before_retry,
+			"automatic retry must not require another model call"
+		);
 	}
+	let after_nondelivered = p.run().await;
+	assert_eq!(after_nondelivered.control.as_str(), "ACTIVE");
+	assert_eq!(
+		after_nondelivered.phase().as_str(),
+		"THINKING",
+		"same invocation did not recover within the bounded steps: {after_nondelivered:?}"
+	);
 	let nondelivered_grants: i64 =
 		sqlx::query_scalar("SELECT COUNT(*) FROM authorization_remote_grants WHERE task_id = $1")
 			.bind(child_nondelivered.id)
 			.fetch_one(p.a.store.pool.fixture_driver())
 			.await
 			.unwrap();
-	let nondelivered_admissions: i64 = sqlx::query_scalar(
-		"SELECT COUNT(*) FROM authorization_remote_admissions WHERE task_id = $1",
-	)
-	.bind(child_nondelivered.id)
-	.fetch_one(c.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	let nondelivered_runs: i64 = sqlx::query_scalar(
-		"SELECT COUNT(*) FROM task_executions WHERE id IN (SELECT id FROM authorization_remote_admissions WHERE task_id = $1)",
-	)
-	.bind(child_nondelivered.id)
-	.fetch_one(c.store.pool.fixture_driver())
-	.await
-	.unwrap();
+	let nondelivered_admissions: Vec<Uuid> =
+		sqlx::query_scalar("SELECT id FROM authorization_remote_admissions WHERE task_id = $1")
+			.bind(child_nondelivered.id)
+			.fetch_all(c.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(nondelivered_grants, 1);
+	assert_eq!(nondelivered_admissions.len(), 1);
 	assert_eq!(
-		(
-			nondelivered_grants,
-			nondelivered_admissions,
-			nondelivered_runs
-		),
-		(1, 1, 1),
-		"automatic retry after proven non-delivery must converge to one grant, one admission, and one Run"
+		target_run_ids(child_nondelivered.id).await,
+		nondelivered_admissions,
+		"automatic retry after proven non-delivery must converge to the same one admission and Run"
 	);
 
 	// 3. Genuine post-commit `/scoped/execution/admissions` reply loss on `child_uncertain`.
@@ -4738,14 +4756,8 @@ async fn onward_delegation_preserves_target_refusal_and_uncertain_admission_acro
 	let (saved_admission_id, bound_grant_id) = initial_admissions[0];
 	assert_eq!(bound_grant_id, saved_grant_id);
 
-	let pre_recovery_runs: i64 =
-		sqlx::query_scalar("SELECT COUNT(*) FROM task_executions WHERE id = $1")
-			.bind(saved_admission_id)
-			.fetch_one(c.store.pool.fixture_driver())
-			.await
-			.unwrap();
-	assert_eq!(
-		pre_recovery_runs, 0,
+	assert!(
+		target_run_ids(child_uncertain.id).await.is_empty(),
 		"Target C Run must not be activated yet when `/admissions` reply was lost"
 	);
 
@@ -4773,12 +4785,7 @@ async fn onward_delegation_preserves_target_refusal_and_uncertain_admission_acro
 			.fetch_all(c.store.pool.fixture_driver())
 			.await
 			.unwrap();
-	let runs_after_recovery: Vec<Uuid> =
-		sqlx::query_scalar("SELECT id FROM task_executions WHERE id = $1")
-			.bind(saved_admission_id)
-			.fetch_all(c.store.pool.fixture_driver())
-			.await
-			.unwrap();
+	let runs_after_recovery = target_run_ids(child_uncertain.id).await;
 	assert_eq!(
 		grants_after_recovery,
 		vec![saved_grant_id],
@@ -4884,12 +4891,7 @@ async fn onward_delegation_preserves_target_refusal_and_uncertain_admission_acro
 			.await
 			.unwrap();
 	assert_eq!(activate_lost_admissions.len(), 1);
-	let activate_lost_runs: Vec<Uuid> =
-		sqlx::query_scalar("SELECT id FROM task_executions WHERE id = $1")
-			.bind(activate_lost_admissions[0])
-			.fetch_all(c.store.pool.fixture_driver())
-			.await
-			.unwrap();
+	let activate_lost_runs = target_run_ids(child_activate_lost.id).await;
 	assert_eq!(
 		activate_lost_runs,
 		vec![activate_lost_admissions[0]],
