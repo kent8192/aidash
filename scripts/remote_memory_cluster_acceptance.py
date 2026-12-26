@@ -17,6 +17,7 @@ import uuid
 
 from transaction_cluster_acceptance import ADMINISTRATOR, MODEL_FIXTURE_ORIGIN, PEER_SUBJECT, Cluster, ROOT, now
 from cluster_runtime import fixture_runtime
+from remote_memory_fixture import native_context
 
 
 def digest(value):
@@ -234,20 +235,42 @@ class RemoteMemory(Cluster):
             message = self.ok(self.user(0, f"/api/threads/{thread}/channel-messages", {
                 "content": text, "idempotency_key": str(uuid.uuid4()),
             }))["message"]
-            entries.append(self.ok(self.user(0, f"/api/threads/{thread}/semantic/entries", {
-                "key": key, "expected_revision": 0, "source": {"kind": "message", "id": message["id"]},
+            source = {"kind": "message", "id": message["id"]}
+            entry = self.ok(self.user(0, f"/api/threads/{thread}/semantic/entries", {
+                "key": key, "expected_revision": 0, "source": source,
                 "agent": owner, "metadata": {},
-            })))
+            }))
+            assert entry["agent"] == owner and entry["source"] == source, entry
+            entries.append(entry)
         expected = {entry["id"] for entry in entries}
         assert len(expected) == len(entries)
 
+        ready = {}
+
         def indexed():
             listed = self.ok(self.user(0, f"/api/threads/{thread}/semantic/entries"))["entries"]
-            return (expected <= {entry["id"] for entry in listed}
-                    and all(entry["state"] == "READY" for entry in listed))
+            ready.clear()
+            ready.update((entry["id"], entry) for entry in listed if entry["state"] == "READY")
+            return expected <= ready.keys() and all(entry["state"] == "READY" for entry in listed)
 
         self.until(indexed, "all four scoped Home entries ready")
-        return opened, entries[0]
+        # Check the independently read, authoritative READY identities and revisions.
+        for entry in entries:
+            observed = ready[entry["id"]]
+            assert observed["revision"] > 0 and observed["agent"] == entry["agent"], observed
+            assert observed["source"] == entry["source"], observed
+        return opened, [ready[entry["id"]] for entry in entries]
+
+    def expect_receipt(self, task, agent, thread, entries, grant, run):
+        executor = f"{self.nodes[1]['address']}/agents/{agent['id']}@{agent['version']}"
+        markers = {None: "ochre falcon", f"{self.nodes[1]['address']}/agents/research@1.0.0": "silver fern"}
+        selected = [{"entry_id": entry["id"], "revision": entry["revision"], "agent": entry["agent"],
+                     "marker": markers[entry["agent"]]}
+                    for entry in entries if entry["agent"] is None or entry["agent"] == executor]
+        assert len(selected) == (2 if executor in markers else 1), selected
+        expected = {"kind": "inference", "executor": executor, "thread_id": thread,
+                    "grant_id": grant, "admission_id": run, "entries": selected}
+        self.provider({"expect": {"task": task, "receipt": expected}})
 
     def activate(self, task, agent):
         grant = str(uuid.uuid4())
@@ -274,9 +297,11 @@ class RemoteMemory(Cluster):
     def ordinary(self):
         record = {"name": "ordinary-worker-sigkill", "started_at": now(), "result": "failed"}
         self.evidence["cases"].append(record)
-        opened, _ = self.thread()
+        opened, entries = self.thread()
         task = opened["task"]["id"]
-        grant, run = self.activate(task, {"id": "research", "version": "1.0.0"})
+        agent = {"id": "research", "version": "1.0.0"}
+        grant, run = self.activate(task, agent)
+        self.expect_receipt(task, agent, opened["id"], entries, grant, run)
         record.update(task=task, grant=grant, run=run)
         embeddings = len(self.captured("embedding"))
         self.provider({"hold_inference": True})
@@ -284,6 +309,7 @@ class RemoteMemory(Cluster):
         self.until(lambda: len(self.captured("inference", task)) == 1, "ordinary inference dispatched")
         receipt = self.db(1, "receipts", task, run)
         assert len(receipt) == 1 and len(receipt[0]["receipt"]["sources"]) == 2, receipt
+        assert native_context(self.captured("inference", task)[0]["body"])[1] == receipt[0]["receipt"]
         record["cut"] = self.snapshot(task, run)
         record["killed"] = self.kill(1, "worker")
         self.provider({"hold_inference": False})
@@ -292,6 +318,8 @@ class RemoteMemory(Cluster):
         assert len(self.captured("embedding")) == embeddings + 1, "durable receipt replay must avoid another embedding"
         assert len(self.captured("inference", task)) == 2, self.captured("inference", task)
         assert self.db(1, "receipts", task, run) == receipt
+        assert all(native_context(item["body"])[1] == receipt[0]["receipt"]
+                   for item in self.captured("inference", task))
         record["recovered"] = self.snapshot(task, run)
         record["result"] = "passed"
 
@@ -314,6 +342,7 @@ class RemoteMemory(Cluster):
         self.ok(self.user(0, f"/api/generation/{self.tenants[0]}/policies/{parent_policy}", {"expected_revision": 0, "spec": parent}))
         parent_task = self.ok(self.user(0, f"/api/threads/{thread}/tasks", {"title": "Generated origin", "description": "Delegate scoped memory research",
             "parent_id": opened["task"]["id"], "requirements": {"capability": capability}}))["id"]
+        self.provider({"expect": {"task": parent_task, "receipt": {"kind": "parent"}}})
         assigned = self.ok(self.user(0, f"/api/generation/{self.tenants[0]}/tasks/{parent_task}/assign", {"policy_id": parent_policy, "reason": "Generated ancestor acceptance"}))
         assert assigned["kind"] == "generated", assigned
         self.scale(0, "worker", 1)
@@ -350,7 +379,8 @@ class RemoteMemory(Cluster):
     def generated(self):
         record = {"name": "generated-home-sigkill-link-outage-and-restart", "started_at": now(), "result": "failed"}
         self.evidence["cases"].append(record)
-        opened, source = self.thread()
+        opened, entries = self.thread()
+        source = entries[0]
         thread = opened["id"]
         child, agent, parent = self.generated_task(opened)
         task = child["id"]
@@ -358,6 +388,7 @@ class RemoteMemory(Cluster):
         # Count this task's query input so those calls cannot imitate a resend.
         embedding_input = f"{child['title']}\n{child['description']}"
         grant, run = self.activate(task, agent)
+        self.expect_receipt(task, agent, thread, entries, grant, run)
         record.update(task=task, grant=grant, run=run, parent=parent, agent=agent)
         baseline = len(self.captured("embedding", embedding_input=embedding_input))
         self.provider({"hold_embedding": True, "hold_inference": True})
@@ -390,6 +421,9 @@ class RemoteMemory(Cluster):
         self.scale(1, "worker", 1)
         self.until(lambda: len(self.captured("inference", task)) == 1, "fresh generated inference after recovery")
         recovered = self.snapshot(task, run)
+        receipts = recovered["1"]["receipts"]
+        assert len(receipts) == 1, receipts
+        assert native_context(self.captured("inference", task)[0]["body"])[1] == receipts[0]["receipt"]
         for node in ("0", "1"):
             usage = recovered[node]["usage"]
             original = next(u for u in usage if u["attempt_id"] == old["attempt_id"])

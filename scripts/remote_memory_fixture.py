@@ -6,7 +6,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LOCK = threading.Condition()
-STATE = {"hold_embedding": False, "hold_inference": False, "requests": [], "errors": []}
+STATE = {"hold_embedding": False, "hold_inference": False, "requests": [], "errors": [], "expected": {}}
 
 
 def native_context(body):
@@ -61,6 +61,11 @@ class Handler(BaseHTTPRequestHandler):
                 for key in ("hold_embedding", "hold_inference"):
                     if key in body:
                         STATE[key] = bool(body[key])
+                if "expect" in body:
+                    task_id, expected = body["expect"]["task"], body["expect"]["receipt"]
+                    if task_id in STATE["expected"] and STATE["expected"][task_id] != expected:
+                        return self.reply(409, {"error": "task expectation cannot be rebound"})
+                    STATE["expected"][task_id] = expected
                 LOCK.notify_all()
             return self.reply(200, {"ok": True})
         try:
@@ -70,6 +75,7 @@ class Handler(BaseHTTPRequestHandler):
                     # key exists, so no caller credential may arrive here.
                     if self.headers.get("Authorization"):
                         STATE["requests"].append({"kind": "embedding_rejected"})
+                        STATE["errors"].append("unexpected credential for a keyless embedding endpoint")
                         return self.reply(401, {"error": "unexpected credential for a keyless endpoint"})
                     STATE["requests"].append({"kind": "embedding", "keyless": True, "body": body})
                     LOCK.wait_for(lambda: not STATE["hold_embedding"], timeout=300)
@@ -78,25 +84,30 @@ class Handler(BaseHTTPRequestHandler):
             assert self.path == "/v1/chat/completions", self.path
             assert not self.headers.get("Authorization"), "subject/peer/provider credentials must not be forwarded to the unsigned model"
             task, semantic = native_context(body)
-            parent = task["title"] == "Generated origin"
-            if not parent:
+            with LOCK:
+                expected = STATE["expected"].get(task["id"])
+            assert expected is not None, "unregistered fixture task"
+            parent = expected["kind"] == "parent"
+            if parent:
+                assert task["title"] == "Generated origin", task
+            else:
                 assert semantic, "missing required Home receipt"
                 assert semantic["home_node"] == self.server.home_node, semantic
                 assert "DO NOT DISCLOSE" not in json.dumps(semantic), semantic
-                assert semantic["executor"].startswith(self.server.executor_node + "/agents/"), semantic
-                ordinary = semantic["executor"] == self.server.executor_node + "/agents/research@1.0.0"
-                # Thread previews also contain the markers. Only the matches
-                # bound to this receipt's exact source revisions count.
-                markers = {None: "ochre falcon"}
-                if ordinary:
-                    markers[semantic["executor"]] = "silver fern"
+                assert expected["executor"].startswith(self.server.executor_node + "/agents/"), expected
+                for key in ("executor", "thread_id", "grant_id", "admission_id"):
+                    assert semantic[key] == expected[key], (key, semantic)
+                assert semantic["result"]["thread_id"] == expected["thread_id"], semantic
                 matches = semantic["result"]["matches"]
-                assert len(semantic["sources"]) == len(matches) == len(markers), semantic
-                assert all(item["revision"] > 0 for item in semantic["sources"]), semantic
+                entries = {entry["entry_id"]: entry for entry in expected["entries"]}
+                assert len(semantic["sources"]) == len(matches) == len(entries), semantic
                 reads = {(item["entry_id"], item["revision"]) for item in semantic["sources"]}
-                assert reads == {(item["entry_id"], item["revision"]) for item in matches}, semantic
-                assert {item["agent"] for item in matches} == markers.keys(), semantic
-                assert all(markers[item["agent"]] in item["text"] for item in matches), semantic
+                authoritative = {(item["entry_id"], item["revision"]) for item in entries.values()}
+                assert reads == authoritative, semantic
+                assert {(item["entry_id"], item["revision"]) for item in matches} == authoritative, semantic
+                for item in matches:
+                    entry = entries[item["entry_id"]]
+                    assert item["agent"] == entry["agent"] and entry["marker"] in item["text"], semantic
             with LOCK:
                 previous = sum(r["kind"] == "parent" and r["task"] == task["id"] for r in STATE["requests"])
                 STATE["requests"].append({"kind": "parent" if parent else "inference", "task": task["id"], "body": body})

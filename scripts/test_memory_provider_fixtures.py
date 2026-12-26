@@ -48,7 +48,7 @@ class MemoryProviderFixtureTests(unittest.TestCase):
         for handler in (Handler,):
             with self.subTest(handler=handler.__name__):
                 with LOCK:
-                    STATE.update(hold_embedding=False, hold_inference=False, requests=[], errors=[])
+                    STATE.update(hold_embedding=False, hold_inference=False, requests=[], errors=[], expected={})
                 server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
                 server.home_node, server.executor_node = HOME, EXECUTOR
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -56,37 +56,86 @@ class MemoryProviderFixtureTests(unittest.TestCase):
                 try:
                     shared_entry = {"entry_id": "shared", "revision": 1}
                     exact_entry = {"entry_id": "exact", "revision": 2}
+                    ordinary_agent = EXECUTOR + "/agents/research@1.0.0"
+                    generated_agent = EXECUTOR + "/agents/generated-child@1.0.0"
                     shared_match = {**shared_entry, "text": "ochre falcon", "agent": None}
-                    exact_match = {**exact_entry, "text": "silver fern", "agent": EXECUTOR + "/agents/research@1.0.0"}
-                    semantic = {"sources": [shared_entry, exact_entry], "result": {"matches": [shared_match, exact_match]}}
-                    shared = {"sources": [shared_entry], "result": {"matches": [shared_match]}}
-                    stale = {"sources": [shared_entry], "result": {"matches": [{**shared_match, "revision": 2}]}}
-                    for home, executor, agent, result, expected in (
-                        (HOME, EXECUTOR, "research", semantic, 200),
-                        (HOME, EXECUTOR, "generated-child", shared, 200),
-                        (HOME, EXECUTOR, "generated-child", stale, 400),
-                        (HOME, EXECUTOR, "generated-child", semantic, 400),
-                        (HOME, EXECUTOR, "research", shared, 400),
-                        ("aidash://tx-00", EXECUTOR, "research", semantic, 400),
-                        ("aidash://tx-00/calm-hawk-p7r4t6yu", EXECUTOR, "research", semantic, 400),
-                        (HOME, "aidash://tx-01/brave-otter-k3m9q2xa", "research", semantic, 400),
+                    exact_match = {**exact_entry, "text": "silver fern", "agent": ordinary_agent}
+                    semantic = {"sources": [shared_entry, exact_entry], "result": {"matches": [shared_match, exact_match], "thread_id": "thread"}}
+                    shared = {"sources": [shared_entry], "result": {"matches": [shared_match], "thread_id": "thread"}}
+                    stale = {**shared, "result": {"matches": [{**shared_match, "revision": 2}], "thread_id": "thread"}}
+                    forged = {"sources": [{"entry_id": "invented", "revision": 77}],
+                              "result": {"matches": [{**shared_match, "entry_id": "invented", "revision": 77}], "thread_id": "thread"}}
+                    both_stale = {"sources": [{**shared_entry, "revision": 77}],
+                                  "result": {"matches": [{**shared_match, "revision": 77}], "thread_id": "thread"}}
+                    def send(path, body):
+                        client = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                        try:
+                            client.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+                            response = client.getresponse()
+                            status = response.status
+                            response.read()
+                            return status
+                        finally:
+                            client.close()
+                    for task, agent, entries in (
+                        ("ordinary", ordinary_agent, [
+                            {**shared_entry, "agent": None, "marker": "ochre falcon"},
+                            {**exact_entry, "agent": ordinary_agent, "marker": "silver fern"},
+                        ]),
+                        ("generated", generated_agent, [{**shared_entry, "agent": None, "marker": "ochre falcon"}]),
                     ):
-                        task = {"source": "task", "content": {"id": "synthetic-task", "title": "Remote work"}}
-                        receipt = {**result, "home_node": home, "executor": f"{executor}/agents/{agent}@1.0.0"}
+                        self.assertEqual(send("/control", {"expect": {"task": task, "receipt": {
+                            "kind": "inference", "executor": agent, "thread_id": "thread", "grant_id": "grant-" + task,
+                            "admission_id": "admission-" + task, "entries": entries,
+                        }}}), 200)
+                    for task_id, home, executor, result, expected in (
+                        ("ordinary", HOME, ordinary_agent, semantic, 200),
+                        ("generated", HOME, generated_agent, shared, 200),
+                        ("generated", HOME, generated_agent, stale, 400),
+                        ("generated", HOME, generated_agent, forged, 400),
+                        ("generated", HOME, generated_agent, both_stale, 400),
+                        ("generated", HOME, EXECUTOR + "/agents/wrong-generated@1.0.0", shared, 400),
+                        ("generated", HOME, EXECUTOR + "/agents/generated-child@2.0.0", shared, 400),
+                        ("ordinary", HOME, EXECUTOR + "/agents/research@1.0.1", shared, 400),
+                        ("generated", HOME, generated_agent, semantic, 400),
+                        ("ordinary", HOME, ordinary_agent, shared, 400),
+                        ("ordinary", "aidash://tx-00", ordinary_agent, semantic, 400),
+                        ("ordinary", "aidash://tx-00/calm-hawk-p7r4t6yu", ordinary_agent, semantic, 400),
+                        ("ordinary", HOME, "aidash://tx-01/brave-otter-k3m9q2xa/agents/research@1.0.0", semantic, 400),
+                        ("unregistered", HOME, generated_agent, shared, 400),
+                    ):
+                        task = {"source": "task", "content": {"id": task_id, "title": "Remote work"}}
+                        receipt = {**result, "home_node": home, "executor": executor, "thread_id": "thread",
+                                   "grant_id": "grant-" + task_id, "admission_id": "admission-" + task_id}
                         step = {"source": "step", "provenance": {"scope": "request"},
                                 "content": {"semantic_memory": receipt}}
                         body = {"messages": [{"role": "system", "content": "Synthetic fixture"},
                                              {"role": "user", "content": [{"type": "text", "text": json.dumps(task)}]},
                                              {"role": "user", "content": json.dumps(step)}]}
-                        client = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
-                        try:
-                            client.request("POST", "/v1/chat/completions", json.dumps(body),
-                                           {"Content-Type": "application/json"})
-                            response = client.getresponse()
-                            self.assertEqual(response.status, expected, (home, executor, agent, result))
-                            response.read()
-                        finally:
-                            client.close()
+                        self.assertEqual(send("/v1/chat/completions", body), expected, (task_id, home, executor, result))
+                    for key, forged_value in (("thread_id", "wrong-thread"), ("grant_id", "wrong-grant"),
+                                              ("admission_id", "wrong-admission")):
+                        task = {"source": "task", "content": {"id": "generated", "title": "Remote work"}}
+                        receipt = {**shared, "home_node": HOME, "executor": generated_agent, "thread_id": "thread",
+                                   "grant_id": "grant-generated", "admission_id": "admission-generated"}
+                        receipt[key] = forged_value
+                        step = {"source": "step", "provenance": {"scope": "request"}, "content": {"semantic_memory": receipt}}
+                        body = {"messages": [{"role": "user", "content": json.dumps(task)},
+                                             {"role": "user", "content": json.dumps(step)}]}
+                        self.assertEqual(send("/v1/chat/completions", body), 400, key)
+                    self.assertEqual(send("/control", {"expect": {"task": "generated", "receipt": {"kind": "parent"}}}), 409)
+                    client = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                    try:
+                        client.request("POST", "/v1/embeddings", json.dumps({"model": "fixture", "input": "query"}),
+                                       {"Content-Type": "application/json", "Authorization": "Bearer synthetic-credential"})
+                        response = client.getresponse()
+                        self.assertEqual(response.status, 401)
+                        response.read()
+                    finally:
+                        client.close()
+                    with LOCK:
+                        self.assertTrue(any(item["kind"] == "embedding_rejected" for item in STATE["requests"]))
+                        self.assertIn("unexpected credential for a keyless embedding endpoint", STATE["errors"])
                 finally:
                     server.shutdown()
                     server.server_close()

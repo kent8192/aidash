@@ -267,7 +267,7 @@ class MemoryNodeContractTests(unittest.TestCase):
                         return 200, {"entries": []}
                     return 200, {"entries": entries}
                 self.assertEqual(body["source"], {"kind": "message", "id": f"record-{len(entries) + 1}"})
-                entries.append({**body, "id": body["key"], "state": "READY"})
+                entries.append({**body, "id": body["key"], "state": "READY", "revision": len(entries) + 1})
                 return 200, entries[-1]
             if path == "/api/tasks/task/remote-grants":
                 self.assertEqual(body["node_id"], "aidash://receiver/node-b")
@@ -282,14 +282,32 @@ class MemoryNodeContractTests(unittest.TestCase):
 
         fixture.user = user
         fixture.until = await_index
-        thread, shared = fixture.thread()
+        thread, indexed = fixture.thread()
         self.assertEqual(len(messages), 4)
-        self.assertEqual(shared["id"], "shared")
+        self.assertEqual(indexed[0]["id"], "shared")
+        self.assertEqual(indexed, entries)
         self.assertEqual([entry["agent"] for entry in entries], [
             None, "aidash://receiver/node-b/agents/research@1.0.0",
             "aidash://home/node-a/agents/research@1.0.0", "aidash://receiver/node-b/agents/research@1.0.1",
         ])
-        fixture.activate(thread["task"]["id"], {"id": "research", "version": "1.0.0"})
+        agent = {"id": "research", "version": "1.0.0"}
+        grant, run = fixture.activate(thread["task"]["id"], agent)
+        fixture.provider = Mock()
+        fixture.expect_receipt(thread["task"]["id"], agent, thread["id"], indexed, grant, run)
+        fixture.provider.assert_called_once_with({"expect": {"task": "task", "receipt": {
+            "kind": "inference", "executor": "aidash://receiver/node-b/agents/research@1.0.0",
+            "thread_id": "thread", "grant_id": grant, "admission_id": "run", "entries": [
+                {"entry_id": "shared", "revision": 1, "agent": None, "marker": "ochre falcon"},
+                {"entry_id": "exact", "revision": 2, "agent": "aidash://receiver/node-b/agents/research@1.0.0", "marker": "silver fern"},
+            ],
+        }}})
+        fixture.provider.reset_mock()
+        fixture.expect_receipt("generated", {"id": "generated-child", "version": "1.0.0"}, "thread", indexed, "gen-grant", "gen-run")
+        fixture.provider.assert_called_once_with({"expect": {"task": "generated", "receipt": {
+            "kind": "inference", "executor": "aidash://receiver/node-b/agents/generated-child@1.0.0",
+            "thread_id": "thread", "grant_id": "gen-grant", "admission_id": "gen-run",
+            "entries": [{"entry_id": "shared", "revision": 1, "agent": None, "marker": "ochre falcon"}],
+        }}})
 
     def test_generation_approvals_use_the_provider_deployment(self):
         fixture = object.__new__(RemoteMemory)
