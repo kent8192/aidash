@@ -16,6 +16,7 @@ use std::sync::{
 };
 
 struct Online {
+	delay: Option<(tokio::sync::Notify, tokio::sync::Notify)>,
 	current: Mutex<DurableOrigin>,
 	unavailable: AtomicBool,
 	session: Uuid,
@@ -31,6 +32,10 @@ impl Authority for Online {
 			return Err(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::AuthorityChanged,
 			));
+		}
+		if let Some((started, release)) = &self.delay {
+			started.notify_one();
+			release.notified().await;
 		}
 		self.validate_origin(identity).await
 	}
@@ -199,6 +204,7 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 		.unwrap();
 	tx.commit().await.unwrap();
 	let online = Arc::new(Online {
+		delay: None,
 		current: Mutex::new(DurableOrigin {
 			identity_id: source,
 			account_id: Some(account),
@@ -506,4 +512,95 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 	assert_eq!(restored.disabled_at, None);
 	assert_eq!(online.current.lock().unwrap().suspension_epoch, Some(1));
 	assert_eq!(online.current.lock().unwrap().source_disable_epoch, Some(1));
+}
+
+#[rstest]
+#[tokio::test]
+async fn delayed_browser_check_does_not_hold_the_administrator_grant(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::identity::models::DashboardDeploymentAdministratorGrant as Grant;
+	let database = database.await;
+	let scope = database.tenant("acme").await;
+	let source = Uuid::new_v4();
+
+	let now = Utc::now();
+	database
+		.fixture(async |tx| {
+			let identity = DashboardIdentity::build()
+				.id(source)
+				.issuer("upstream")
+				.subject("original")
+				.valid_since(None)
+				.verified_email(None)
+				.display_name(None)
+				.last_valid_at(Some(now))
+				.disabled_at(None)
+				.approval_request_mail(true)
+				.display_observed_at(None)
+				.display_erased_at(None)
+				.display_erased_by(None)
+				.time_zone(None)
+				.finish();
+			DashboardIdentity::objects()
+				.create_with_conn(tx, &identity)
+				.await?;
+			let grant = Grant::build()
+				.identity_id(source)
+				.enabled(true)
+				.revision(1)
+				.finish();
+			Grant::objects().create_with_conn(tx, &grant).await?;
+			Ok(())
+		})
+		.await;
+	let online = Online {
+		delay: Some(Default::default()),
+		current: Mutex::new(DurableOrigin {
+			identity_id: source,
+			account_id: None,
+			suspension_epoch: None,
+			source_disable_epoch: None,
+		}),
+		unavailable: false.into(),
+		session: Uuid::new_v4(),
+	};
+	let (started, release) = online.delay.as_ref().unwrap();
+	let check = crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::dashboard_auth::check_browser_session(
+			outside,
+			&online,
+			source,
+			online.session,
+			aidash_application::ports::accounts::Recheck::Online,
+		)
+		.await
+		.unwrap();
+		let mut tx = database.begin_in(&scope).await;
+		assert!(
+			crate::dashboard_auth::deployment_administrator_grant(&mut *tx, source, true)
+				.await
+				.is_err()
+		);
+	}));
+	let revoke = async {
+		started.notified().await;
+		let mut tx = database.begin_in(&scope).await;
+		let update = Query::update()
+			.table(Alias::new("dashboard_deployment_administrator_grants"))
+			.value(Alias::new("enabled"), false)
+			.and_where(Expr::col("identity_id").eq(Expr::value(source)))
+			.to_string(PostgresQueryBuilder);
+		crate::database::native::query(&update)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		release.notify_one();
+	};
+	tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		tokio::join!(check, revoke);
+	})
+	.await
+	.unwrap();
 }
