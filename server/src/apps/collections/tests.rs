@@ -2677,23 +2677,31 @@ async fn multi_alias_graphql_query_never_nests_database_transactions(
 	}
 
 	let before = crate::database::provider_io::nested();
-	let body = env
-		.graphql(
-			&alice,
-			r#"
-			query Batched($node: String!) {
-				c0: records(node: $node, collectionName: "alpha") { records { id data } total }
-				c1: records(node: $node, collectionName: "beta") { records { id data } total }
-				cols: collections(node: $node) { id name rules { id fieldPath kind } }
-			}
-			"#,
-			json!({ "node": node }),
-		)
-		.await;
+	// Execute directly on this Tokio task so `provider_io::nested()` observes
+	// any concurrent database transactions opened by GraphQL resolvers.
+	let request = async_graphql::Request::new(
+		r#"
+		query Batched($node: String!) {
+			c0: records(node: $node, collectionName: "alpha") { records { id data } total }
+			c1: records(node: $node, collectionName: "beta") { records { id data } total }
+			cols: collections(node: $node) { id name rules { id fieldPath kind } }
+		}
+		"#,
+	)
+	.variables(async_graphql::Variables::from_json(json!({ "node": node })))
+	.data(super::graphql::GraphqlContext::new(
+		env.federation.clone(),
+		alice.identity.clone(),
+		aidash_domain::app_api::AppCallerScope::browser_session(),
+		None,
+	));
+	let response = super::graphql::schema().execute(request).await;
 	assert!(
-		body["errors"].is_null(),
-		"unexpected GraphQL errors: {body}"
+		response.errors.is_empty(),
+		"unexpected GraphQL errors: {:?}",
+		response.errors
 	);
+	let body = serde_json::to_value(&response).unwrap();
 	assert_eq!(body["data"]["c0"]["total"], 1);
 	assert_eq!(body["data"]["c1"]["total"], 1);
 	let cols = body["data"]["cols"].as_array().unwrap();
@@ -2716,11 +2724,8 @@ async fn durable_scopes_admits_inline_duty_script_from_script_run_row(
 ) {
 	use crate::apps::execution::repositories::scope_egress::{DurableScopes, ScratchAuthority};
 	use crate::apps::execution::repositories::tools::script::verify_app_token;
-	use crate::apps::workspaces::repositories::scratch;
 	use aidash_application::egress::EgressScopes;
-	use aidash_application::tenancy::TenancyScope;
 	use aidash_domain::app_api::AppCallerKind;
-	use aidash_domain::scratch::{ScratchSettings, ScratchSpace, ScratchState};
 
 	let env = TestEnv::new(database.await).await;
 	let (node, auth) = env
@@ -2742,33 +2747,11 @@ async fn durable_scopes_admits_inline_duty_script_from_script_run_row(
 			.unwrap();
 	assert_eq!(started_by, None);
 
-	let now = Utc::now();
-	let space = ScratchSpace {
-		is_default: false,
-		id: Uuid::new_v4(),
-		node: NodeName::parse(&node).unwrap(),
-		name: "inline-script-scope".to_owned(),
-		creator: alice.identity.subject.clone(),
-		state: ScratchState::Active,
-		revision: 0,
-		wipe_generation: 0,
-		wipe_completed_generation: 0,
-		settings: ScratchSettings::default(),
-		members: Default::default(),
-		created_at: now,
-		last_used_at: now,
-	};
-	{
-		let mut tx = env
-			.federation
-			.store
-			.pool
-			.begin(&TenancyScope::tenant("acme").unwrap())
-			.await
-			.unwrap();
-		scratch::insert(&mut *tx, "acme", &space).await.unwrap();
-		tx.commit().await.unwrap();
-	}
+	let space_id: Uuid = sqlx::query_scalar("SELECT scratch_space_id FROM threads WHERE id = $1")
+		.bind(thread_id)
+		.fetch_one(env.driver())
+		.await
+		.unwrap();
 
 	sqlx::query(
 		"INSERT INTO duty_script_runs (task_id, tenant, duty_id, role, language, source, stdin, created_at) \
@@ -2785,7 +2768,7 @@ async fn durable_scopes_admits_inline_duty_script_from_script_run_row(
 		env.federation.config.scratch_policy.clone(),
 	));
 	let credential = authority
-		.inline_script_credential("acme", space.id, run.id)
+		.inline_script_credential("acme", space_id, run.id)
 		.await
 		.unwrap();
 	let signing_key = [42_u8; 32];
