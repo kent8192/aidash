@@ -227,6 +227,7 @@ fn record_holds_survive_absent_execution_and_terminal_status_wins() {
 	assert_eq!(
 		activity(&q, &item, None),
 		Suspended(Wait::JudgmentHold {
+			cause: None,
 			judge_until: None,
 			generation: 0
 		})
@@ -254,6 +255,7 @@ fn phase_witnesses_advance_through_judgment_routing_and_fold() {
 		(
 			JudgmentHold,
 			Wait::JudgmentHold {
+				cause: None,
 				judge_until: Some(NOW),
 				generation: 7,
 			},

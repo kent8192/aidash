@@ -1365,15 +1365,18 @@ async fn resumed_finalizing_conflict_discards_draft_and_verdict_when_new_turn_ne
 	// genuine new Thinking turn: discard both the stale draft and the verdict.
 	*fixture.backend.0.complete_error.lock().unwrap() =
 		Some(Error::Conflict("unassigned child remains open".into()));
-	*fixture.backend.0.child_summary.lock().unwrap() = Some(ChildTaskSummary {
+	let child = Uuid::new_v4();
+	let mut summary = ChildTaskSummary {
 		unassigned: vec![UnassignedTask {
-			id: Uuid::new_v4(),
+			id: child,
 			title: "Follow-up subtask".into(),
 			abandonable: false,
 			handed_over: false,
 		}],
 		..Default::default()
-	});
+	};
+	summary.include_task(child, TaskStatus::Open, 1);
+	*fixture.backend.0.child_summary.lock().unwrap() = Some(summary);
 
 	advance_sources(&mut fixture).await.unwrap();
 

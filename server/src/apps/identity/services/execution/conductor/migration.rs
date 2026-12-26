@@ -14,7 +14,7 @@ use aidash_domain::{
 	run_state::contracts::{
 		HandoffBlock, HandoffContext, HandoffReadiness, derive_handoff_readiness,
 	},
-	topology::migration::{Mode, Plan, Record},
+	topology::migration::{Mode, PieceRef, Plan, Record},
 };
 use std::collections::BTreeSet;
 
@@ -381,18 +381,44 @@ async fn read_tenant_deletion_marker(
 		.and_then(|value| Uuid::parse_str(value.trim()).ok()))
 }
 
-pub(super) async fn prepare(
+// Preflight reads a snapshot. Preparation checks the same conditions again
+// while holding the source Run lock.
+async fn check_holder(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	holder: &str,
+	source: &Run,
+) -> Result<()> {
+	let open = crate::apps::execution::repositories::interventions::summaries(tx, &[source.id])
+		.await?
+		.remove(&source.id)
+		.map(|summary| summary.kind);
+	let deletion = read_tenant_deletion_marker(tx, source.id).await?;
+	let pending = has_pending_external_operation(tx, source.id).await?;
+	check_local_handoff_readiness(holder, source, open, deletion, pending)
+}
+
+struct ValidatedMigration {
+	plan: Plan,
+	reorganization: String,
+	sources: Vec<PieceRef>,
+	holders: BTreeSet<String>,
+}
+
+/// Shared read-only migration plan parsing, approval, resolution, and
+/// evidence-reuse validation used by both [`preflight_replacement`] and
+/// [`prepare`].
+async fn validate_plan(
 	access: &mut Access,
 	run: &Run,
-	saved: &mut Saved,
+	saved: &Saved,
 	doc: &Topology,
 	input: &Value,
 	key: &str,
-) -> Result<Handoff> {
+) -> Result<Option<ValidatedMigration>> {
 	let explicit = parse(input)?;
 	let changed = serde_json::to_value(doc)? != serde_json::to_value(&saved.document)?;
 	if !changed && explicit.is_none() && input["from"] != "fresh" {
-		return Ok(Handoff::default());
+		return Ok(None);
 	}
 	let mode = topology_requests::migration_mode(access, run.thread_id).await?;
 	topology_requests::require_proposed_mappings(access, &run.metadata(), input).await?;
@@ -443,8 +469,77 @@ pub(super) async fn prepare(
 		));
 	}
 	let sources = plan.selected(&pieces);
-	let mut runs = BTreeMap::new();
 	let holders: BTreeSet<String> = sources.iter().map(|p| p.holder.clone()).collect();
+	Ok(Some(ValidatedMigration {
+		plan,
+		reorganization,
+		sources,
+		holders,
+	}))
+}
+
+/// Read-only preflight matching `teams::conduct`'s `migration::prepare` +
+/// `runtime.work.check_replacement(doc)` ordering: resolves and validates any
+/// explicit migration plan, checks holder readiness read-only, projects
+/// `Work::migrate` onto a cloned `Work`, and checks `check_replacement` on the
+/// projected `Work` without writing or locking rows.
+pub(super) async fn preflight_replacement(
+	access: &mut Access,
+	run: &Run,
+	saved: &Saved,
+	doc: &Topology,
+	input: &Value,
+	key: &str,
+) -> Result<()> {
+	let mut projected = saved.runtime.work.clone();
+	if let Some(validated) = validate_plan(access, run, saved, doc, input, key).await? {
+		for holder in &validated.holders {
+			let member = saved.runtime.members.get(holder).ok_or_else(|| {
+				Error::ToolRefused(
+					MigrationRefusal::NoLocalHolder {
+						words: holder.clone(),
+					}
+					.refused(),
+				)
+			})?;
+			let id = member.run.ok_or_else(|| {
+				Error::ToolRefused(
+					MigrationRefusal::HolderNotStarted {
+						words: holder.clone(),
+					}
+					.refused(),
+				)
+			})?;
+			let source = RunInput::read_run(&mut **access.tx, id).await?;
+			check_holder(&mut **access.tx, holder, &source).await?;
+		}
+		projected.migrate(doc, &validated.plan).map_err(|words| {
+			Error::ToolRefused(MigrationRefusal::PlanRejected { words }.refused())
+		})?;
+	}
+	projected
+		.check_replacement(doc)
+		.map_err(|reason| Error::Conflict(reason.into()))
+}
+
+pub(super) async fn prepare(
+	access: &mut Access,
+	run: &Run,
+	saved: &mut Saved,
+	doc: &Topology,
+	input: &Value,
+	key: &str,
+) -> Result<Handoff> {
+	let Some(ValidatedMigration {
+		plan,
+		reorganization,
+		sources,
+		holders,
+	}) = validate_plan(access, run, saved, doc, input, key).await?
+	else {
+		return Ok(Handoff::default());
+	};
+	let mut runs = BTreeMap::new();
 	for holder in holders {
 		let member = saved.runtime.members.get(&holder).ok_or_else(|| {
 			Error::ToolRefused(
@@ -467,23 +562,7 @@ pub(super) async fn prepare(
 		let source = RunInput::late_run(&mut **access.tx, id).await?;
 		// The row lock keeps a new worker from claiming the source before
 		// either the decision commits or rollback releases the preparation.
-		let open_intervention = crate::apps::execution::repositories::interventions::summaries(
-			&mut **access.tx,
-			&[source.id],
-		)
-		.await?
-		.remove(&source.id)
-		.map(|summary| summary.kind);
-		let tenant_deletion = read_tenant_deletion_marker(&mut **access.tx, source.id).await?;
-		let external_operation_pending =
-			has_pending_external_operation(&mut **access.tx, source.id).await?;
-		check_local_handoff_readiness(
-			&holder,
-			&source,
-			open_intervention,
-			tenant_deletion,
-			external_operation_pending,
-		)?;
+		check_holder(&mut **access.tx, &holder, &source).await?;
 		runs.insert(holder, source);
 	}
 	nodes::ensure_coordinated_in(access, run, saved, doc, input).await?;
