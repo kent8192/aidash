@@ -783,6 +783,11 @@ async fn settle_attempt(
 			if ending.evidence.orphaned.is_some() {
 				own
 			} else if record.outcome().verdict_ref() != own.verdict_ref() {
+				log_verdict_refusal(
+					attempt.run(),
+					record.outcome().verdict_ref(),
+					own.verdict_ref(),
+				);
 				return Err(Error::Conflict(
 					"The received settlement cites a verdict that was not adopted".into(),
 				));
@@ -1465,6 +1470,7 @@ async fn require_proof_in(
 			if adopted.as_ref() == Some(given) {
 				Ok(())
 			} else {
+				log_verdict_refusal(attempt.run(), Some(given), adopted.as_ref());
 				Err(Error::Conflict(
 					"The settlement cites a verdict that was not adopted".into(),
 				))
@@ -1484,4 +1490,43 @@ pub(crate) fn ended_state(phase: RunPhase) -> Result<aidash_domain::RunState> {
 			Err(Error::Invalid("The Run has not ended".into()))
 		}
 	}
+}
+
+/// Report the differing dimensions without disclosing either side's evidence
+/// to the peer or copying the Goal, verdict ID or content digest into logs.
+fn verdict_differences(
+	received: Option<&AdoptedVerdictRef>,
+	adopted: Option<&AdoptedVerdictRef>,
+) -> Vec<&'static str> {
+	let (received, adopted) = match (received, adopted) {
+		(Some(left), Some(right)) => (left, right),
+		(None, None) => return vec![],
+		(None, Some(_)) => return vec!["missing_received"],
+		(Some(_), None) => return vec!["missing_adopted"],
+	};
+	let mut differences = Vec::new();
+	if received.verdict_id() != adopted.verdict_id() {
+		differences.push("verdict_id");
+	}
+	if received.attempt_id() != adopted.attempt_id() {
+		differences.push("attempt_id");
+	}
+	if received.goal_revision() != adopted.goal_revision() {
+		differences.push("goal_revision");
+	}
+	if received.evidence_fingerprint() != adopted.evidence_fingerprint() {
+		differences.push("evidence_fingerprint");
+	}
+	differences
+}
+
+fn log_verdict_refusal(
+	run: Option<Uuid>,
+	received: Option<&AdoptedVerdictRef>,
+	adopted: Option<&AdoptedVerdictRef>,
+) {
+	tracing::warn!(
+		?run, differences = ?verdict_differences(received, adopted),
+		"settlement refused a different Goal verdict"
+	);
 }

@@ -637,6 +637,329 @@ async fn the_port_settles_from_the_rows_and_not_from_the_callers_record(
 	assert_eq!(resources().await, closed);
 }
 
+/// Both settlement refusal sites (`require_proof_in` via `SettlementRepository::settle`
+/// and `settle_attempt` via `Store::transition_in`) report only the Run ID and differing
+/// verdict reference field names without disclosing Goal text, verdict IDs, or digests (#2296).
+#[rstest]
+#[tokio::test]
+async fn refused_verdict_settlements_log_differing_dimensions_without_disclosing_values(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	use aidash_domain::{
+		goal::{Judgment, Verdict, VerdictRecord},
+		settlement::{AdoptedVerdictRef, EvidenceFingerprint},
+	};
+	use std::{
+		fmt::{Debug, Write as _},
+		sync::{Arc, Mutex, OnceLock},
+	};
+	use tracing::{
+		Dispatch, Event, Level, Metadata, Subscriber,
+		field::{Field, Visit},
+		instrument::WithSubscriber,
+		level_filters::LevelFilter,
+		span::{Attributes, Id, Record as SpanRecord},
+		subscriber::Interest,
+	};
+
+	#[derive(Clone, Default)]
+	struct RefusalRecorder(Arc<Mutex<Vec<String>>>);
+	struct Fields(String);
+	impl Visit for Fields {
+		fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+			let _ = write!(self.0, "{}={value:?} ", field.name());
+		}
+	}
+	impl Subscriber for RefusalRecorder {
+		fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+			Interest::sometimes()
+		}
+		fn max_level_hint(&self) -> Option<LevelFilter> {
+			Some(LevelFilter::TRACE)
+		}
+		fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+			*metadata.level() <= Level::WARN && metadata.target().contains("settlement::terminal")
+		}
+		fn new_span(&self, _: &Attributes<'_>) -> Id {
+			Id::from_u64(1)
+		}
+		fn record(&self, _: &Id, _: &SpanRecord<'_>) {}
+		fn record_follows_from(&self, _: &Id, _: &Id) {}
+		fn event(&self, event: &Event<'_>) {
+			let mut text = Fields(String::new());
+			event.record(&mut text);
+			self.0.lock().unwrap().push(text.0);
+		}
+		fn enter(&self, _: &Id) {}
+		fn exit(&self, _: &Id) {}
+	}
+	async fn capture_warnings<T>(future: impl std::future::Future<Output = T>) -> (T, Vec<String>) {
+		static ALWAYS_TRACE: OnceLock<Dispatch> = OnceLock::new();
+		ALWAYS_TRACE.get_or_init(|| Dispatch::new(RefusalRecorder::default()));
+		let recorder = RefusalRecorder::default();
+		let value = future
+			.with_subscriber(Dispatch::new(recorder.clone()))
+			.await;
+		let events = recorder.0.lock().unwrap().clone();
+		(value, events)
+	}
+
+	let w = World::new(database.await, run).await;
+	let (task, run_row) = (w.task().await, w.run().await);
+	let current = AttemptId::for_run(w.run, 0);
+	let fence = TerminalFence {
+		task_id: w.task,
+		task_revision: task.revision,
+		run_revision: Some(run_row.revision),
+	};
+	let repository = w.repository();
+	let make_ref = |id: Uuid, attempt: AttemptId, goal_revision: u64, digit: &str| {
+		AdoptedVerdictRef::new(
+			id,
+			attempt,
+			goal_revision,
+			EvidenceFingerprint::new(Sha256Digest::parse(&digit.repeat(64)).unwrap()),
+		)
+		.unwrap()
+	};
+	let make_record = |disposition: RunDisposition| {
+		SettlementRecord::new(
+			SettlementId::for_attempt(current),
+			SettlementOutcome::RunAttempt {
+				task_id: w.task,
+				run_id: w.run,
+				attempt_id: current,
+				disposition,
+			},
+			vec![],
+			vec![],
+			vec![],
+			None,
+			Utc::now(),
+		)
+		.unwrap()
+	};
+	let assert_refusal_log = |events: &[String], expected_diff: &str, secret_values: &[&str]| {
+		assert_eq!(events.len(), 1, "expected one refusal warning: {events:?}");
+		let line = &events[0];
+		assert!(
+			line.contains("settlement refused a different Goal verdict"),
+			"{line}"
+		);
+		assert!(line.contains(&w.run.to_string()), "{line}");
+		assert!(
+			line.contains(&format!("differences={expected_diff}")),
+			"expected differences={expected_diff}, got: {line}"
+		);
+		assert!(!line.contains("Produce quarterly report"), "{line}");
+		for secret in secret_values {
+			assert!(
+				!line.contains(secret),
+				"log must not disclose {secret}: {line}"
+			);
+		}
+	};
+
+	// 1. require_proof_in: no adopted Goal verdict yet -> missing_adopted.
+	let fabricated_id = Uuid::from_u128(0x0011_2233_4455_6677_8899_aabb_ccdd_eeff);
+	let fabricated_digest = "f".repeat(64);
+	let fabricated = make_ref(fabricated_id, current, 1, "f");
+	let missing_adopted_transition =
+		TerminalTransition::from_settlement(make_record(RunDisposition::Completed {
+			verdict_ref: Some(fabricated),
+		}))
+		.unwrap();
+	let (result, events) =
+		capture_warnings(repository.settle(&w.acme, &missing_adopted_transition, &fence)).await;
+	assert!(matches!(
+		result,
+		Err(aidash_application::Error::Conflict(_))
+	));
+	assert_refusal_log(
+		&events,
+		r#"["missing_adopted"]"#,
+		&[&fabricated_id.to_string(), &fabricated_digest],
+	);
+
+	// Persist a real adopted Goal verdict through the Reinhardt-backed goals repository.
+	let mut tx = w.begin().await;
+	let recorded = goals::record(
+		tx.as_mut(),
+		w.task,
+		&VerdictRecord {
+			run_id: w.run,
+			response_epoch: 1,
+			goal: "Produce quarterly report".into(),
+			judgment: Judgment {
+				verdict: Verdict::Met,
+				reason: "Verified against quarterly figures".into(),
+			},
+			model: None,
+			cost_nanocredits: None,
+			judged_at: Utc::now(),
+			input_digest: Some("a".repeat(64)),
+			identity: None,
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let goal_revision = recorded.identity.as_ref().unwrap().goal_revision;
+	let adopted = recorded.adopt(current, goal_revision).unwrap();
+	let adopted_id = adopted.verdict_id().to_string();
+	let adopted_digest = adopted
+		.evidence_fingerprint()
+		.as_digest()
+		.as_str()
+		.to_owned();
+	let task = w.task().await;
+
+	// 2. require_proof_in: evidence_fingerprint mismatch only.
+	let bad_digest_ref = make_ref(
+		adopted.verdict_id(),
+		adopted.attempt_id(),
+		adopted.goal_revision(),
+		"b",
+	);
+	let bad_digest_record = make_record(RunDisposition::Completed {
+		verdict_ref: Some(bad_digest_ref),
+	});
+	let (result, events) = capture_warnings(repository.settle(
+		&w.acme,
+		&TerminalTransition::from_settlement(bad_digest_record).unwrap(),
+		&fence,
+	))
+	.await;
+	assert!(matches!(
+		result,
+		Err(aidash_application::Error::Conflict(_))
+	));
+	assert_refusal_log(
+		&events,
+		r#"["evidence_fingerprint"]"#,
+		&[&adopted_id, &adopted_digest, &"b".repeat(64)],
+	);
+
+	// 3. require_proof_in: verdict_id, goal_revision, and evidence_fingerprint mismatch.
+	let other_verdict_id = Uuid::from_u128(0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00);
+	let different_ref = make_ref(other_verdict_id, current, adopted.goal_revision() + 1, "c");
+	let different_verdict_record = make_record(RunDisposition::Completed {
+		verdict_ref: Some(different_ref.clone()),
+	});
+	let (result, events) = capture_warnings(repository.settle(
+		&w.acme,
+		&TerminalTransition::from_settlement(different_verdict_record).unwrap(),
+		&fence,
+	))
+	.await;
+	assert!(matches!(
+		result,
+		Err(aidash_application::Error::Conflict(_))
+	));
+	assert_refusal_log(
+		&events,
+		r#"["verdict_id", "goal_revision", "evidence_fingerprint"]"#,
+		&[
+			&adopted_id,
+			&other_verdict_id.to_string(),
+			&adopted_digest,
+			&"c".repeat(64),
+		],
+	);
+
+	// 4. settle_attempt via Store::transition_in: missing_received.
+	let mut impossible_causes = RunCauses::default();
+	impossible_causes.end(TerminalCause::failed(
+		TerminalKind::GoalImpossible,
+		"goal impossible",
+	));
+	let failed_without_verdict = make_record(RunDisposition::Failed {
+		failure: SUMMARY_REJECTED,
+	});
+	let mut tx = w.begin().await;
+	let (result, events) = capture_warnings(w.store.transition_in(
+		&mut tx,
+		w.task,
+		task.revision,
+		&w.owner,
+		TaskStatus::Failed,
+		&Ending {
+			evidence: AttemptEvidence {
+				causes: Some(&impossible_causes),
+				adopted: Some(adopted.clone()),
+				..AttemptEvidence::default()
+			},
+			received: Some(&failed_without_verdict),
+			..Ending::default()
+		},
+	))
+	.await;
+	tx.rollback().await.unwrap();
+	assert!(matches!(result, Err(crate::Error::Conflict(_))));
+	assert_refusal_log(
+		&events,
+		r#"["missing_received"]"#,
+		&[&adopted_id, &adopted_digest],
+	);
+
+	// 5. settle_attempt via Store::transition_in: all four fields differing
+	// (including attempt_id against the adopted verdict).
+	let other_attempt = AttemptId::for_run(w.run, 1);
+	let other_attempt_adopted = make_ref(
+		adopted.verdict_id(),
+		other_attempt,
+		adopted.goal_revision(),
+		"d",
+	);
+	let different_impossible_record = make_record(RunDisposition::GoalImpossible {
+		verdict_ref: different_ref,
+	});
+	let mut tx = w.begin().await;
+	let (result, events) = capture_warnings(w.store.transition_in(
+		&mut tx,
+		w.task,
+		task.revision,
+		&w.owner,
+		TaskStatus::Failed,
+		&Ending {
+			evidence: AttemptEvidence {
+				causes: Some(&impossible_causes),
+				adopted: Some(other_attempt_adopted),
+				..AttemptEvidence::default()
+			},
+			received: Some(&different_impossible_record),
+			..Ending::default()
+		},
+	))
+	.await;
+	tx.rollback().await.unwrap();
+	assert!(matches!(result, Err(crate::Error::Conflict(_))));
+	assert_refusal_log(
+		&events,
+		r#"["verdict_id", "attempt_id", "goal_revision", "evidence_fingerprint"]"#,
+		&[
+			&adopted_id,
+			&other_verdict_id.to_string(),
+			&"c".repeat(64),
+			&"d".repeat(64),
+		],
+	);
+
+	// 6. Positive control: settling with the exact adopted verdict succeeds with no refusal warning.
+	let valid_transition =
+		TerminalTransition::from_settlement(make_record(RunDisposition::Completed {
+			verdict_ref: Some(adopted.clone()),
+		}))
+		.unwrap();
+	let (settled, events) =
+		capture_warnings(repository.settle(&w.acme, &valid_transition, &fence)).await;
+	let settled = settled.unwrap();
+	assert!(events.is_empty(), "unexpected refusal warning: {events:?}");
+	assert_eq!(settled.outcome().verdict_ref(), Some(&adopted));
+	assert_eq!(w.task().await.status, TaskStatus::Completed);
+}
+
 /// The port refuses what only another caller can prove: a Run of another Node,
 /// started or not, and a Queue Item, whose Fold is not in the caller's hands.
 #[rstest]
