@@ -123,14 +123,17 @@ pub(super) async fn warm_settings(
 
 async fn reconcile_space(store: &Store, tenant: &str, space: Uuid, target: u8) -> Result<()> {
 	let scope = TenancyScope::tenant(tenant)?;
-	let mut tx = store.control_pool.begin(&scope).await?;
-	let Some(object) =
-		crate::apps::workspaces::repositories::scratch::hold_for_use(&mut *tx, tenant, space)
-			.await?
+	let tx = store.control_pool.begin(&scope).await?;
+	let mut locked = Locked::space(tx, tenant, space).await?;
+	let Some(object) = crate::apps::workspaces::repositories::scratch::hold_for_use(
+		&mut **locked.tx(),
+		tenant,
+		space,
+	)
+	.await?
 	else {
 		return Ok(());
 	};
-	let mut locked = Locked::space(tx, tenant, space).await?;
 	let settings = warm_from(store, locked.tx(), tenant, &object).await?;
 	use reinhardt::query::{Expr, ExprTrait as _};
 	let mut pods: Vec<TaskPod> = crate::database::lock_order::queries::query_all_models(
@@ -280,4 +283,46 @@ async fn has_waiter(tx: &mut dyn TransactionExecutor, space: Uuid) -> Result<boo
 	.fetch_optional(tx)
 	.await?
 	.is_some())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use aidash_domain::nodes::DeploymentId;
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn warm_pool_yields_to_the_slot_before_reading_space_settings(
+		#[future] database: DatabaseFixture,
+	) {
+		let db = database.await;
+		db.tenant("acme").await;
+		let store = Store::from_pool(
+			db.connection.clone().into_postgres().unwrap(),
+			DeploymentId::parse("aidash://pool-locks").unwrap(),
+		)
+		.await
+		.unwrap();
+		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+		let space = store
+			.create_thread(&scope, "alice", "Warm pool")
+			.await
+			.unwrap()
+			.scratch_space_id;
+		let mut owner = store.control_pool.begin(&scope).await.unwrap();
+		Locked::slot_in(&mut *owner, "acme", space).await.unwrap();
+		crate::apps::workspaces::repositories::scratch::load(&mut *owner, "acme", space)
+			.await
+			.unwrap()
+			.unwrap();
+
+		// Both resources are busy. Reading settings first would return SQLSTATE 55P03.
+		let result = sweep::bounded(reconcile_space(&store, "acme", space, 1)).await;
+		assert!(matches!(
+			result,
+			Err(Error::SweepBusy("Space capacity ledger"))
+		));
+		owner.commit().await.unwrap();
+	}
 }
