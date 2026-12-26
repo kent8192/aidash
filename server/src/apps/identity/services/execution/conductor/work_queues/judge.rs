@@ -558,7 +558,9 @@ async fn card_closed(
 			tx,
 			LockResource::Threads,
 			vec![LockKey::Uuid(card)],
-			LockMode::NoKeyUpdate,
+			// The Card head serializes writers. Discard changes only the
+			// request, so share the Thread while guarding against reopening.
+			LockMode::Share,
 			None,
 			query,
 			None,
