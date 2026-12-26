@@ -928,20 +928,38 @@ async fn pre_start_image_capability_loss_cancels_affected_item_while_text_siblin
 
 	// Expire page-model@1.0.0's image/png route before p1-image is admitted.
 	{
-		let mut tx = aidash_server::database::scope::begin_fixture_deployment(
-			scenario.runtime.store.pool.fixture_driver(),
-		)
-		.await
-		.unwrap();
-		sqlx::query(
-			"UPDATE registry
-			 SET metadata = jsonb_set(metadata, '{config,media_routes,0,expires_at}', to_jsonb($1::text))
-			 WHERE tenant = 'acme' AND id = 'page-model' AND version = '1.0.0'",
-		)
-		.bind((chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339())
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+		};
+		let f = &scenario.runtime;
+		let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+		let mut expired_model = f
+			.registry
+			.get(&tenant, "page-model", "1.0.0")
+			.await
+			.unwrap();
+		expired_model.config["media_routes"][0]["expires_at"] =
+			json!((chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339());
+		let mut tx =
+			aidash_server::database::scope::begin_fixture_deployment(f.store.pool.fixture_driver())
+				.await
+				.unwrap();
+		// orm-query-exception: test fixture updates composite-PK registry row metadata directly.
+		let expire_sql = Query::update()
+			.table(Alias::new("registry"))
+			.value(Alias::new("metadata"), json!(expired_model))
+			.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
+			.and_where(Expr::col(Alias::new("id")).eq("page-model"))
+			.and_where(Expr::col(Alias::new("version")).eq("1.0.0"))
+			.to_string(PostgresQueryBuilder);
+		assert_eq!(
+			aidash_server::database::native::query(&expire_sql)
+				.execute(&mut *tx)
+				.await
+				.unwrap()
+				.rows_affected(),
+			1
+		);
 		tx.commit().await.unwrap();
 	}
 
