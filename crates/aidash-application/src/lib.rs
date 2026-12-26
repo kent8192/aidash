@@ -387,6 +387,7 @@ impl Error {
 	pub fn words(&self) -> String {
 		match self {
 			Self::ToolRefused(refusal) => refusal.words(),
+			Self::NotFound(_) => aidash_domain::forbidden::not_found().message().to_string(),
 			Self::ForbiddenBecause(reason) => aidash_domain::agent_result::Explain::explain(reason)
 				.message()
 				.to_string(),

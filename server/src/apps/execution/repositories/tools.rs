@@ -31,21 +31,11 @@ impl Operations {
 		}
 	}
 }
-/// [`operation_error`] for an error that follows a kept part of the call: an authority refusal
-/// keeps its reason, which the receipt says.
-pub(crate) fn kept_step_error(error: crate::Error) -> aidash_application::Error {
+/// Only a conflict is an input refusal here. The harness needs the typed authority reason
+/// and distinguishes missing resources from invalid input (ADR 0258).
+pub(crate) fn operation_error(error: crate::Error) -> aidash_application::Error {
 	match error {
-		crate::Error::ForbiddenBecause(reason) => {
-			aidash_application::Error::ForbiddenBecause(reason)
-		}
-		other => operation_error(other),
-	}
-}
-fn operation_error(error: crate::Error) -> aidash_application::Error {
-	match error {
-		crate::Error::NotFound(_)
-		| crate::Error::Conflict(_)
-		| crate::Error::ForbiddenBecause(_) => aidash_application::Error::Invalid(error.to_string()),
+		crate::Error::Conflict(_) => aidash_application::Error::Invalid(error.to_string()),
 		other => other.into(),
 	}
 }
@@ -610,10 +600,7 @@ impl ToolOperations for Operations {
 		authority
 			.copy_thread_attachment(outside, &self.0.store, &self.0.run, &self.0.home, input)
 			.await
-			.map_err(|error| match error {
-				crate::Error::ForbiddenBecause(_) => error.into(),
-				other => operation_error(other),
-			})
+			.map_err(operation_error)
 	}
 	async fn observation(&self, offset: usize, limit: usize) -> Result<Value> {
 		self.0
@@ -1032,4 +1019,85 @@ pub(crate) async fn run_secret(
 			call,
 		)
 		.await
+}
+
+#[cfg(test)]
+mod tests {
+	use super::operation_error;
+	use aidash_application::{Error, tools::after_kept_step};
+	use aidash_domain::{ForbiddenReason, agent_result::PART_COMMITTED, coordination::Refusal};
+
+	#[rstest::rstest]
+	fn a_native_operation_keeps_a_visible_authority_reason() {
+		let denied = crate::Error::ForbiddenBecause(ForbiddenReason::PolicyDenied);
+
+		let error = operation_error(denied);
+
+		assert!(matches!(
+			error,
+			Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)
+		));
+	}
+
+	#[rstest::rstest]
+	fn a_native_operation_keeps_absence_distinct_from_invalid_input() {
+		let absent = crate::Error::NotFound("internal lookup detail".into());
+
+		let error = operation_error(absent);
+
+		assert!(matches!(error, Error::NotFound(_)));
+	}
+
+	#[rstest::rstest]
+	fn a_native_conflict_is_still_an_input_refusal() {
+		let conflict = crate::Error::Conflict("stale revision".into());
+		let message = conflict.to_string();
+
+		let error = operation_error(conflict);
+
+		assert!(matches!(error, Error::Invalid(words) if words == message));
+	}
+
+	#[rstest::rstest]
+	fn a_kept_step_keeps_the_reason_for_a_visible_follow_up() {
+		use aidash_domain::agent_result::Explain;
+		let reason = ForbiddenReason::PolicyDenied;
+		let error = operation_error(crate::Error::ForbiddenBecause(reason));
+
+		let receipt = after_kept_step(Err(error), |words| Refusal::FollowUpRefused { words })
+			.expect("the earlier step was committed");
+
+		assert_eq!(receipt[PART_COMMITTED], true);
+		assert!(
+			receipt
+				.to_string()
+				.contains(reason.explain().message().as_str())
+		);
+	}
+
+	#[rstest::rstest]
+	#[case(ForbiddenReason::NotVisible)]
+	#[case(ForbiddenReason::WrongScope)]
+	#[case(ForbiddenReason::ThreadVisibilityDenied)]
+	fn a_kept_step_reports_hidden_and_missing_follow_ups_identically(
+		#[case] reason: ForbiddenReason,
+	) {
+		let receipt = |error| {
+			after_kept_step(Err(operation_error(error)), |words| {
+				Refusal::FollowUpRefused { words }
+			})
+			.expect("the earlier step was committed")
+		};
+
+		let hidden = receipt(crate::Error::ForbiddenBecause(reason));
+		let missing = receipt(crate::Error::NotFound("internal lookup detail".into()));
+
+		assert_eq!(hidden[PART_COMMITTED], true);
+		assert_eq!(hidden, missing);
+		assert!(
+			hidden
+				.to_string()
+				.contains(aidash_domain::forbidden::not_found().message().as_str())
+		);
+	}
 }
