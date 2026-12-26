@@ -1620,9 +1620,10 @@ impl Store {
 				.await?
 			};
 		}
-		if let Some(parent) = input.parent_id {
-			// Completion takes the same row lock before testing its children.
-			let status = finalization::task(tx, parent).await?.status;
+		// Completion takes the same row lock before testing its children.
+		if let Some(parent) = input.parent_id
+			&& finalization::task(tx, parent).await?.status.is_terminal()
+		{
 			let replay: bool = {
 				let query_bind_1 = key;
 				crate::database::native::query_scalar(
@@ -1636,7 +1637,7 @@ impl Store {
 				.scalar_one(&mut **tx)
 				.await?
 			};
-			if status.is_terminal() && !replay {
+			if !replay {
 				return Err(Error::Conflict(
 					"cannot add a child to a terminal parent".into(),
 				));
