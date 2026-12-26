@@ -19,7 +19,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::apps::workspaces::models::{
-	ScratchSpace as SpaceRecord, ScratchSpaceMember as MemberRecord,
+	ScratchSpace as SpaceRecord, ScratchSpaceHeartbeat, ScratchSpaceMember as MemberRecord,
 	ScratchSpaceSettings as SettingsRecord,
 };
 use crate::{
@@ -477,10 +477,20 @@ async fn touch(
 			return Ok(());
 		}
 	}
-	// The first use inserts the row. Any heartbeat, fresh or held by
-	// another use, means there is nothing to insert, so only two first uses
-	// at once meet here; the later one would wait for the earlier Tool to
-	// finish. It may wait 1 ms, then skips, as a busy heartbeat above does.
+	// A fresh or busy heartbeat needs no insert. A plain read sees the
+	// committed row even when another Tool holds its update lock.
+	if !ScratchSpaceHeartbeat::objects()
+		.filter(ScratchSpaceHeartbeat::field_tenant().eq(tenant))
+		.filter(ScratchSpaceHeartbeat::field_space_id().eq(id))
+		.values(&["space_id"])
+		.rows_with_executor(tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?
+		.is_empty()
+	{
+		return Ok(());
+	}
+	// Another Tool's first insert may still be invisible. Wait at most 1 ms.
 	// The savepoint keeps the refusal from aborting the Tool's transaction,
 	// and rolling back to it also restores `lock_timeout`.
 	let existing = Query::select()
