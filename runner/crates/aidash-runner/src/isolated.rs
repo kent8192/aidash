@@ -8,7 +8,7 @@ use crate::{
 	allocation::Origin,
 	bad, changed, conflict,
 	journal::{mkdir, read, save},
-	refusal,
+	now, refusal,
 	refusal::unwritten,
 	unavailable,
 };
@@ -27,7 +27,7 @@ use std::{
 	io::{Read, Seek, SeekFrom, Write},
 	os::unix::fs::{MetadataExt, OpenOptionsExt},
 	path::{Path, PathBuf},
-	time::{Duration, SystemTime, UNIX_EPOCH},
+	time::Duration,
 };
 use tokio::time::sleep;
 use uuid::Uuid;
@@ -133,12 +133,6 @@ enum IsolatedRun {
 	Completed(Option<V>, CreatedAttempt),
 	DiskFull(crate::Failure),
 	Superseded,
-}
-fn now() -> f64 {
-	SystemTime::now()
-		.duration_since(UNIX_EPOCH)
-		.unwrap_or_default()
-		.as_secs_f64()
 }
 fn persist(path: &Path, value: &V) -> Reply<()> {
 	#[cfg(test)]
