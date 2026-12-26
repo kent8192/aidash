@@ -128,41 +128,50 @@ pub(crate) async fn migrate_item(
 				.refused(),
 			)
 		})?;
+	// The Journal refuses to pin evidence the item cannot give.
+	let successor_evidence = balancing
+		.effective_evidence(&row.spec)
+		.map_err(|words| Error::ToolRefused(QueueRefusal::NotAccepted { words }.refused()))?;
 	let mut seats = carried_seats(&ledger.ledger, subnode_id, scope, &exec);
 	let mut replaced_image_readers = BTreeSet::new();
 	if recovering {
 		// Validate identity even for a finished reader. A successor may not
 		// inherit a different Agent's receipts under the same seat name.
 		let mut holders = seats.clone();
+		let mut page_readers = BTreeSet::new();
 		for name in exec
 			.evidence_requirements()
 			.iter()
+			.chain(successor_evidence.iter())
 			.flat_map(|req| req.page_image_readers())
 		{
+			page_readers.insert(name.clone());
+		}
+		for name in &page_readers {
 			holders.entry(name.clone()).or_default();
-			let existing_run = match exec
-				.participants
-				.get(name)
-				.and_then(ItemParticipant::source)
-				.or_else(|| {
-					exec.preserved_readers
-						.get(name)
-						.map(|(_, source)| source.clone())
-				}) {
-				Some(source) => Some(RunInput::read_run(&mut **access.tx, source.run).await?),
-				None => None,
-			};
-			if readings::has_unsatisfied_image_evidence(&exec, existing_run.as_ref(), name) {
+			let existing_runs = readings::load_reader_runs(&mut **access.tx, &exec, name).await?;
+			let existing_refs: Vec<_> = existing_runs.iter().collect();
+			if readings::has_unsatisfied_image_evidence_for(
+				&exec,
+				&successor_evidence,
+				&existing_refs,
+				name,
+			) {
 				seats.entry(name.clone()).or_default();
 				// Only wipe a reader's prior first-reading progress when its
-				// required independent readings are actually unsatisfied (or it
-				// has no independent readings to preserve). A reader that already
-				// committed required pages and later hit an unrelated MediaRoute
-				// continues on a successor while preserving its first-read receipt
-				// (ADR 0238 §6).
+				// required independent readings were unsatisfied under the old
+				// pin (or it had no independent readings to preserve and owed
+				// old PageImage evidence). A finished reader that gets a new
+				// page requirement in the successor revision keeps its existing
+				// receipts and is restarted solely for the added pages.
 				if readings::has_unsatisfied_independent_reading(&exec, name)
-					|| readings::pages(&exec, name).is_empty()
-				{
+					|| (readings::pages(&exec, name).is_empty()
+						&& readings::has_unsatisfied_image_evidence_for(
+							&exec,
+							exec.evidence_requirements(),
+							&existing_refs,
+							name,
+						)) {
 					replaced_image_readers.insert(name.clone());
 				}
 			}
@@ -290,10 +299,6 @@ pub(crate) async fn migrate_item(
 	// 2. Queue the successor seats' notices. What the item produced, its open
 	// Asks and its deliveries stay as they are.
 	let revision = state.revision;
-	// The Journal refuses to pin evidence the item cannot give.
-	balancing
-		.effective_evidence(&row.spec)
-		.map_err(|words| Error::ToolRefused(QueueRefusal::NotAccepted { words }.refused()))?;
 	let notices: Vec<PendingItemNotice> = seats
 		.iter()
 		.map(|(seat, carried)| PendingItemNotice {

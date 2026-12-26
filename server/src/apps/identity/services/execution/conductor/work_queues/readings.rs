@@ -71,17 +71,26 @@ fn committed(
 /// An ordinary retry still has to establish its own independent reading.
 pub(super) fn remaining(exec: &ItemExecution, who: &str) -> Vec<(EvidenceSource, u32)> {
 	let mut assigned = pages(exec, who);
-	if exec.preserved_readers.contains_key(who) && !exec.participants.contains_key(who) {
+	if exec
+		.preserved_readers
+		.get(who)
+		.is_some_and(|origins| !origins.is_empty())
+		&& !exec.participants.contains_key(who)
+	{
 		assigned.retain(|(source, page)| !committed(exec, &exec.readings, who, source, *page));
 	}
 	assigned
 }
 
-/// Whether `who` still owes any required `IndependentReading` receipt on this
-/// item. Already committed independent readings (including preserved
+/// Whether `who` still owes any required `IndependentReading` receipt under
+/// `requirements`. Already committed independent readings (including preserved
 /// predecessors) survive later unrelated `MediaRoute` recovery (ADR 0238 §6).
-pub(super) fn has_unsatisfied_independent_reading(exec: &ItemExecution, who: &str) -> bool {
-	exec.evidence_requirements().iter().any(|req| match req {
+pub(super) fn has_unsatisfied_independent_reading_for(
+	exec: &ItemExecution,
+	requirements: &[EvidenceRequirement],
+	who: &str,
+) -> bool {
+	requirements.iter().any(|req| match req {
 		EvidenceRequirement::IndependentReading {
 			source,
 			page,
@@ -93,28 +102,67 @@ pub(super) fn has_unsatisfied_independent_reading(exec: &ItemExecution, who: &st
 	})
 }
 
-/// Whether `who` still owes any original page-image delivery on this item.
-/// Already committed independent readings (including preserved predecessors)
-/// and accepted `PageImage` views stay satisfied even if the model's route
-/// expires later (#1593, ADR 0238 §6).
-pub(super) fn has_unsatisfied_image_evidence(
+pub(super) fn has_unsatisfied_independent_reading(exec: &ItemExecution, who: &str) -> bool {
+	has_unsatisfied_independent_reading_for(exec, exec.evidence_requirements(), who)
+}
+
+/// Whether `who` still owes any original page-image delivery under
+/// `requirements`, considering all live and preserved historical Runs of `who`.
+pub(super) fn has_unsatisfied_image_evidence_for(
 	exec: &ItemExecution,
-	run: Option<&Run>,
+	requirements: &[EvidenceRequirement],
+	runs: &[&Run],
 	who: &str,
 ) -> bool {
-	has_unsatisfied_independent_reading(exec, who)
-		|| exec.evidence_requirements().iter().any(|req| match req {
+	has_unsatisfied_independent_reading_for(exec, requirements, who)
+		|| requirements.iter().any(|req| match req {
 			EvidenceRequirement::PageImage {
 				source,
 				page,
 				participant,
-			} if participant == who => run.is_none_or(|run| {
-				!run.context.accepted_page_images.iter().any(|img| {
+			} if participant == who => !runs.iter().any(|run| {
+				run.context.accepted_page_images.iter().any(|img| {
 					img.page == *page && matches_source(source, &img.origin.source_ref())
 				})
 			}),
 			_ => false,
 		})
+}
+
+/// Load every live and preserved historical Run whose `task_id` matches its
+/// recorded seat source for `who`.
+pub(super) async fn load_reader_runs(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	exec: &ItemExecution,
+	who: &str,
+) -> Result<Vec<Run>> {
+	let mut run_tasks = BTreeMap::new();
+	if let Some(source) = exec.participants.get(who).and_then(ItemParticipant::source) {
+		run_tasks.insert(source.run, source.task);
+	}
+	if let Some(origins) = exec.preserved_readers.get(who) {
+		for (_, source) in origins.iter() {
+			run_tasks.entry(source.run).or_insert(source.task);
+		}
+	}
+	let mut runs = Vec::with_capacity(run_tasks.len());
+	for (run_id, task_id) in run_tasks {
+		let run = RunInput::read_run(&mut *tx, run_id).await?;
+		if run.task_id == task_id {
+			runs.push(run);
+		}
+	}
+	Ok(runs)
+}
+
+/// Whether `who` still owes any original page-image delivery on this item.
+/// Already committed independent readings (including preserved predecessors)
+/// and accepted `PageImage` views stay satisfied even if the model's route
+/// expires later (#1593, ADR 0238 §6).
+#[cfg(test)]
+fn has_unsatisfied_image_evidence(exec: &ItemExecution, run: Option<&Run>, who: &str) -> bool {
+	let runs: Vec<&Run> = run.into_iter().collect();
+	has_unsatisfied_image_evidence_for(exec, exec.evidence_requirements(), &runs, who)
 }
 
 pub(super) fn waiting(exec: &ItemExecution, who: &str) -> bool {
@@ -268,7 +316,7 @@ pub(super) fn submit(
 		.ok_or_else(|| Error::Invalid("the reading needs content".into()))?;
 	let assigned = pages(exec, who)
 		.iter()
-		.any(|(s, p)| *p == page && matches_target(s, &target));
+		.any(|(s, p)| *p == page && matches_source(s, &target));
 	if !assigned
 		|| !run
 			.context
@@ -539,7 +587,9 @@ mod tests {
 		// obsolete receipts are still in a replayed progress projection.
 		let origin = exec.participants.remove("a").unwrap().source().unwrap();
 		exec.preserved_readers
-			.insert("a".into(), (Uuid::new_v4(), origin));
+			.entry("a".into())
+			.or_default()
+			.insert(Uuid::new_v4(), origin);
 		exec.participants.get_mut("b").unwrap().run = Some(Uuid::new_v4());
 		assert!(remaining(&exec, "a").is_empty());
 		assert_eq!(remaining(&exec, "b").len(), 2);
@@ -760,7 +810,9 @@ mod tests {
 		// Even after migration removes A's active participant row, preserved A stays satisfied.
 		exec.participants.remove("a");
 		exec.preserved_readers
-			.insert("a".into(), (Uuid::new_v4(), origin_a));
+			.entry("a".into())
+			.or_default()
+			.insert(Uuid::new_v4(), origin_a);
 		assert!(!has_unsatisfied_image_evidence(&exec, None, "a"));
 
 		// PageImage seat C is satisfied once its Run records the accepted page image.
@@ -795,7 +847,9 @@ mod tests {
 			attempt: 1,
 		};
 		exec.preserved_readers
-			.insert("a".into(), (Uuid::new_v4(), old_a.clone()));
+			.entry("a".into())
+			.or_default()
+			.insert(Uuid::new_v4(), old_a.clone());
 		for page in [1, 2] {
 			exec.readings.push(FirstReading {
 				origin: old_a.clone(),

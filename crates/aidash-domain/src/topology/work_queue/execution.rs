@@ -269,6 +269,63 @@ pub struct CarriedText {
 	pub text: NoticeText,
 }
 
+/// Historical `(item_task_id, ItemSource)` provenances preserved for a seat
+/// across one or more image recoveries (ADR 0238 §6). Accepts both the current
+/// sequence format and legacy single-entry tuples during deserialization.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct PreservedOrigins(pub Vec<(Uuid, ItemSource)>);
+
+impl<'de> Deserialize<'de> for PreservedOrigins {
+	fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+	where
+		D: serde::Deserializer<'de>,
+	{
+		#[derive(Deserialize)]
+		#[serde(untagged)]
+		enum Repr {
+			Many(Vec<(Uuid, ItemSource)>),
+			One((Uuid, ItemSource)),
+		}
+		match Repr::deserialize(deserializer)? {
+			Repr::Many(entries) => Ok(Self(entries)),
+			Repr::One(entry) => Ok(Self(vec![entry])),
+		}
+	}
+}
+
+impl PreservedOrigins {
+	pub fn is_empty(&self) -> bool {
+		self.0.is_empty()
+	}
+
+	pub fn len(&self) -> usize {
+		self.0.len()
+	}
+
+	pub fn iter(&self) -> std::slice::Iter<'_, (Uuid, ItemSource)> {
+		self.0.iter()
+	}
+
+	pub fn contains_source(&self, source: &ItemSource) -> bool {
+		self.0.iter().any(|(_, old)| old == source)
+	}
+
+	pub fn contains_run(&self, run: Uuid) -> bool {
+		self.0.iter().any(|(_, old)| old.run == run)
+	}
+
+	pub fn insert(&mut self, task: Uuid, source: ItemSource) {
+		if !self
+			.0
+			.iter()
+			.any(|(old_task, old_source)| *old_task == task && *old_source == source)
+		{
+			self.0.push((task, source));
+		}
+	}
+}
+
 /// Isolated durable runtime state for one Work Queue Item's internal Topology (ADR 0209).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ItemExecution {
@@ -306,10 +363,10 @@ pub struct ItemExecution {
 	/// an explicit Migration to a validated successor revision.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub held_image_reader: Option<String>,
-	/// Original Item Task and source, captured before a Migration releases
+	/// Original Item Tasks and sources, captured before each Migration releases
 	/// the seats. Progress cannot confer this provenance.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-	pub preserved_readers: BTreeMap<String, (Uuid, ItemSource)>,
+	pub preserved_readers: BTreeMap<String, PreservedOrigins>,
 	#[serde(default)]
 	pub work: Work,
 	#[serde(default)]
@@ -606,7 +663,7 @@ impl ItemExecution {
 			|| self
 				.preserved_readers
 				.get(name)
-				.is_some_and(|(_, old)| old == source)
+				.is_some_and(|origins| origins.contains_source(source))
 	}
 
 	fn matches_evidence_source(source: &EvidenceSource, target: &MediaSourceRef) -> bool {
@@ -624,8 +681,12 @@ impl ItemExecution {
 		}
 	}
 
-	fn has_unsatisfied_independent_reading(&self, name: &str) -> bool {
-		self.evidence_requirements().iter().any(|req| match req {
+	fn has_unsatisfied_independent_reading_for(
+		&self,
+		requirements: &[EvidenceRequirement],
+		name: &str,
+	) -> bool {
+		requirements.iter().any(|req| match req {
 			EvidenceRequirement::IndependentReading {
 				source,
 				page,
@@ -642,15 +703,19 @@ impl ItemExecution {
 
 	/// Preserve completed first-reading and accepted `PageImage` provenance with
 	/// their original Task and Run identities, never the successor's. Only seats
-	/// that still owe unsatisfied required independent readings start blind
-	/// (ADR 0238 §6).
-	pub(in crate::topology) fn prepare_image_recovery(&mut self, task: Uuid) {
+	/// that still owe unsatisfied required independent readings under the prior
+	/// pin start blind (ADR 0238 §6).
+	pub(in crate::topology) fn prepare_image_recovery(
+		&mut self,
+		task: Uuid,
+		prior_requirements: &[EvidenceRequirement],
+	) {
 		let Some(held_reader) = self.held_image_reader.take() else {
 			return;
 		};
 		let mut page_image_participants = BTreeSet::new();
 		let mut all_readers = BTreeSet::new();
-		for req in self.evidence_requirements() {
+		for req in prior_requirements {
 			match req {
 				EvidenceRequirement::IndependentReading { participants, .. } => {
 					all_readers.extend(participants.iter().cloned());
@@ -666,7 +731,7 @@ impl ItemExecution {
 
 		let mut unsatisfied_readers = BTreeSet::new();
 		for name in &all_readers {
-			if self.has_unsatisfied_independent_reading(name) {
+			if self.has_unsatisfied_independent_reading_for(prior_requirements, name) {
 				unsatisfied_readers.insert(name.clone());
 			}
 		}
@@ -684,7 +749,9 @@ impl ItemExecution {
 					.as_ref() == Some(&reading.origin)
 			{
 				self.preserved_readers
-					.insert(name.clone(), (task, reading.origin.clone()));
+					.entry(name.clone())
+					.or_default()
+					.insert(task, reading.origin.clone());
 			}
 		}
 		for name in page_image_participants {
@@ -694,7 +761,10 @@ impl ItemExecution {
 					.get(&name)
 					.and_then(ItemParticipant::source)
 			{
-				self.preserved_readers.entry(name).or_insert((task, source));
+				self.preserved_readers
+					.entry(name)
+					.or_default()
+					.insert(task, source);
 			}
 		}
 	}

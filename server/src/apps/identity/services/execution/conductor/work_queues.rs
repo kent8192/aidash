@@ -2668,18 +2668,17 @@ async fn deliver_pending_item_work_inner(
 				.iter()
 				.any(|n| n.recipient.as_ref() == Some(name))
 			{
-				let existing_run = match exec
-					.participants
-					.get(name)
-					.and_then(ItemParticipant::source)
-				{
-					Some(source) => Some(RunInput::read_run(&mut **access.tx, source.run).await?),
-					None => None,
-				};
-				if readings::has_unsatisfied_image_evidence(exec, existing_run.as_ref(), name)
-					&& image_reader_gap(access, f, name, pin.bindings.get(name))
-						.await?
-						.is_some()
+				let existing_runs =
+					readings::load_reader_runs(&mut **access.tx, exec, name).await?;
+				let existing_refs: Vec<_> = existing_runs.iter().collect();
+				if readings::has_unsatisfied_image_evidence_for(
+					exec,
+					exec.evidence_requirements(),
+					&existing_refs,
+					name,
+				) && image_reader_gap(access, f, name, pin.bindings.get(name))
+					.await?
+					.is_some()
 				{
 					if let Some(fence) = image_recovery::prepare_slot_release_fence(
 						access, state, queue_name, item_id, name,
@@ -2924,9 +2923,14 @@ async fn deliver_pending_item_work_inner(
 		// A replacement belongs to the original attempt, even after a new
 		// topology was applied. Never silently switch to its model. Skip the
 		// gate only if this seat already satisfied every required page image.
-		if readings::has_unsatisfied_image_evidence(
-			&state.runtime.queues[queue_name].executions[item_id],
-			None,
+		let exec_ro = &state.runtime.queues[queue_name].executions[item_id];
+		let existing_runs =
+			readings::load_reader_runs(&mut **access.tx, exec_ro, &recipient).await?;
+		let existing_refs: Vec<_> = existing_runs.iter().collect();
+		if readings::has_unsatisfied_image_evidence_for(
+			exec_ro,
+			exec_ro.evidence_requirements(),
+			&existing_refs,
 			&recipient,
 		) {
 			require_image_reader(access, f, &recipient, pin.bindings.get(&recipient)).await?;
@@ -4795,7 +4799,7 @@ async fn participate_in_item_inner(
 				if exec_ro
 					.preserved_readers
 					.get(&reader)
-					.is_some_and(|(_, source)| source.run == reader_run)
+					.is_some_and(|origins| origins.contains_run(reader_run))
 				{
 					// If a live successor Run already started for an earlier
 					// withdrawn page, extend its isolated independent_pages and

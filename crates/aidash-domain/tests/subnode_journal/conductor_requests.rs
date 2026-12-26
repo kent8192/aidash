@@ -1259,3 +1259,378 @@ fn image_mismatch_keeps_slot_while_sibling_works_and_forbids_double_admission() 
 	assert_eq!(q.state.circuit_breaker.consecutive_logical_failures, 0);
 	replays(&events, &state);
 }
+
+#[test]
+fn repeated_image_recovery_preserves_multiple_historical_origins_per_seat() {
+	use aidash_domain::media::{MediaSourceRef, PageImageOrigin, PageImageSelection};
+	use topology::{
+		EvidenceRequirement, EvidenceSource,
+		work_queue::execution::{
+			FirstReading, ItemParticipantStatus, ItemSource, PreservedOrigins,
+		},
+	};
+	let mut topology = queue_topology(&["a", "b", "c", "d"], "d");
+	topology["load_balancing"][0]["members"] = json!(["b", "d"]);
+	topology["threads"] = json!([
+		{"id":"a-c","participants":["a","c"],"writers":["a","c"],"ask":[["a","c"]],"pass":[],"why":"review"},
+		{"id":"a-d","participants":["a","d"],"writers":["a","d"],"ask":[],"pass":[["a","d"]],"why":"entry"},
+		{"id":"d-b","participants":["d","b"],"writers":["d","b"],"ask":[],"pass":[["d","b"]],"why":"review"},
+		{"id":"b-c","participants":["b","c"],"writers":["b","c"],"ask":[],"pass":[["b","c"]],"why":"exit"}
+	]);
+	let (mut state, mut events) = start_team(topology, &["a", "b", "c", "d"]);
+	let drive_ref = MediaSourceRef::drive("able-oak-abcd1234", "book.pdf").unwrap();
+	let mut add = enqueue(0, 1);
+	let Change::Enqueued { items, .. } = &mut add else {
+		unreachable!()
+	};
+	for page in [1, 2] {
+		items[0]
+			.evidence_requirements
+			.push(EvidenceRequirement::IndependentReading {
+				source: EvidenceSource::Bound(drive_ref.clone()),
+				page,
+				participants: vec!["b".into(), "d".into()],
+			});
+	}
+	events.push(accept(&mut state, add));
+	events.push(accept(&mut state, dispatch(0)));
+	let orig_b_task = Uuid::from_u128(0xb10);
+	let orig_b_run = Uuid::from_u128(0xb11);
+	let orig_d_task = Uuid::from_u128(0xd10);
+	let orig_d_run = Uuid::from_u128(0xd11);
+	events.push(accept(&mut state, bind_seat("b", orig_b_task, orig_b_run)));
+	events.push(accept(&mut state, bind_seat("d", orig_d_task, orig_d_run)));
+	let orig_b = ItemSource {
+		task: orig_b_task,
+		run: orig_b_run,
+		attempt: 1,
+	};
+	let page_image = |page: u32, version: &str| PageImageSelection {
+		origin: PageImageOrigin::Drive {
+			node: "able-oak-abcd1234".into(),
+			path: "book.pdf".into(),
+			entry_id: Uuid::nil(),
+		},
+		source_digest: version.into(),
+		page_image: format!("png-{page}-{version}"),
+		visual: None,
+		page,
+	};
+	// Attempt 1: seat "b" commits v1 pages 1 and 2, while seat "d" hits a MediaRoute hold.
+	let mut exec = state.queues["q"].executions["0"].clone();
+	for page in [1, 2] {
+		exec.readings.push(FirstReading {
+			participant: "b".into(),
+			origin: orig_b.clone(),
+			image: page_image(page, "v1"),
+			text: format!("b v1 page {page}"),
+		});
+	}
+	exec.push_event(
+		"page_image_mismatch",
+		Some("d".into()),
+		None,
+		None,
+		None,
+		Some(task(0, 1).to_string()),
+		None,
+	);
+	let revision = state.revision;
+	events.push(accept(
+		&mut state,
+		Change::ItemsAdvanced(Box::new(ItemProgress {
+			revision,
+			queues: BTreeMap::from([(
+				"q".into(),
+				QueueProgress {
+					executions: BTreeMap::from([(
+						"0".into(),
+						ItemExecutionProgress::from_execution(&exec),
+					)]),
+					..Default::default()
+				},
+			)]),
+			work: None,
+			draining: None,
+		})),
+	));
+	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
+		events.push(accept(
+			&mut state,
+			Change::ItemParticipantUpdated {
+				queue: "q".into(),
+				item: "0".into(),
+				attempt: 1,
+				participant: participant.into(),
+				status: ItemParticipantStatus::Waiting,
+				wait_reason,
+			},
+		));
+	}
+	events.push(accept(
+		&mut state,
+		Change::JudgmentHold {
+			queue: "q".into(),
+			item: "0".into(),
+			task: task(0, 1),
+			held: true,
+		},
+	));
+	// First image recovery: attempt 1 -> attempt 2 preserves (task(0, 1), orig_b).
+	let applied = state.topology.as_deref().unwrap().clone();
+	events.push(accept(
+		&mut state,
+		Change::TopologyApplied(Box::new(applied)),
+	));
+	admitted(&mut state, &mut events, migrate(1, task(0, 2)));
+	assert!(
+		state.queues["q"].executions["0"].preserved_readers["b"].contains_source(&orig_b),
+		"first recovery must preserve attempt-1 reader origin"
+	);
+
+	// Attempt 2: page 1 is withdrawn and re-read on succ_b while orig_b's page 2 stays;
+	// then seat "d" hits a second MediaRoute hold.
+	let succ_b_task = Uuid::from_u128(0xb20);
+	let succ_b_run = Uuid::from_u128(0xb21);
+	let succ_d_task = Uuid::from_u128(0xd20);
+	let succ_d_run = Uuid::from_u128(0xd21);
+	for (participant, seat_task, seat_run) in [
+		("b", succ_b_task, succ_b_run),
+		("d", succ_d_task, succ_d_run),
+	] {
+		events.push(accept(
+			&mut state,
+			Change::ItemParticipantBound {
+				queue: "q".into(),
+				item: "0".into(),
+				attempt: 2,
+				participant: participant.into(),
+				task: seat_task,
+				run: Some(seat_run),
+				external_agent: None,
+			},
+		));
+	}
+	let succ_b = state.queues["q"].executions["0"].participants["b"]
+		.source()
+		.unwrap();
+	let mut exec = state.queues["q"].executions["0"].clone();
+	exec.readings
+		.retain(|r| !(r.participant == "b" && r.image.page == 1));
+	exec.readings.push(FirstReading {
+		participant: "b".into(),
+		origin: succ_b.clone(),
+		image: page_image(1, "v2"),
+		text: "b v2 page 1".into(),
+	});
+	exec.push_event(
+		"page_image_mismatch",
+		Some("d".into()),
+		None,
+		None,
+		None,
+		Some(task(0, 2).to_string()),
+		None,
+	);
+	let revision = state.revision;
+	events.push(accept(
+		&mut state,
+		Change::ItemsAdvanced(Box::new(ItemProgress {
+			revision,
+			queues: BTreeMap::from([(
+				"q".into(),
+				QueueProgress {
+					executions: BTreeMap::from([(
+						"0".into(),
+						ItemExecutionProgress::from_execution(&exec),
+					)]),
+					..Default::default()
+				},
+			)]),
+			work: None,
+			draining: None,
+		})),
+	));
+	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
+		events.push(accept(
+			&mut state,
+			Change::ItemParticipantUpdated {
+				queue: "q".into(),
+				item: "0".into(),
+				attempt: 2,
+				participant: participant.into(),
+				status: ItemParticipantStatus::Waiting,
+				wait_reason,
+			},
+		));
+	}
+	events.push(accept(
+		&mut state,
+		Change::JudgmentHold {
+			queue: "q".into(),
+			item: "0".into(),
+			task: task(0, 2),
+			held: true,
+		},
+	));
+	// Second image recovery: attempt 2 -> attempt 3 must retain BOTH orig_b and succ_b.
+	let applied = state.topology.as_deref().unwrap().clone();
+	events.push(accept(
+		&mut state,
+		Change::TopologyApplied(Box::new(applied)),
+	));
+	admitted(&mut state, &mut events, migrate(2, task(0, 3)));
+	let exec = &state.queues["q"].executions["0"];
+	let origins = &exec.preserved_readers["b"];
+	assert_eq!(
+		origins.len(),
+		2,
+		"both historical origins must stay: {origins:?}"
+	);
+	assert!(origins.contains_source(&orig_b));
+	assert!(origins.contains_source(&succ_b));
+	assert!(origins.contains_run(orig_b_run));
+	assert!(origins.contains_run(succ_b_run));
+	assert!(exec.reading_source("b", &orig_b));
+	assert!(exec.reading_source("b", &succ_b));
+	assert_eq!(exec.readings.len(), 2);
+
+	// Legacy single-entry persisted tuples must still deserialize cleanly.
+	let legacy_json = serde_json::to_string(&(task(0, 1), orig_b.clone())).unwrap();
+	let decoded: PreservedOrigins = serde_json::from_str(&legacy_json).unwrap();
+	assert_eq!(decoded, PreservedOrigins(vec![(task(0, 1), orig_b)]));
+	replays(&events, &state);
+}
+
+#[test]
+fn image_recovery_adding_new_page_requirement_preserves_prior_receipts() {
+	use aidash_domain::media::{MediaSourceRef, PageImageOrigin, PageImageSelection};
+	use topology::{
+		EvidenceRequirement, EvidenceSource,
+		work_queue::execution::{FirstReading, ItemParticipantStatus, ItemSource},
+	};
+	let mut topology = queue_topology(&["a", "b", "c", "d"], "d");
+	topology["load_balancing"][0]["members"] = json!(["b", "d"]);
+	topology["threads"] = json!([
+		{"id":"a-c","participants":["a","c"],"writers":["a","c"],"ask":[["a","c"]],"pass":[],"why":"review"},
+		{"id":"a-d","participants":["a","d"],"writers":["a","d"],"ask":[],"pass":[["a","d"]],"why":"entry"},
+		{"id":"d-b","participants":["d","b"],"writers":["d","b"],"ask":[],"pass":[["d","b"]],"why":"review"},
+		{"id":"b-c","participants":["b","c"],"writers":["b","c"],"ask":[],"pass":[["b","c"]],"why":"exit"}
+	]);
+	let (mut state, mut events) = start_team(topology, &["a", "b", "c", "d"]);
+	let drive_ref = MediaSourceRef::drive("able-oak-abcd1234", "book.pdf").unwrap();
+	let mut add = enqueue(0, 1);
+	let Change::Enqueued { items, .. } = &mut add else {
+		unreachable!()
+	};
+	items[0]
+		.evidence_requirements
+		.push(EvidenceRequirement::IndependentReading {
+			source: EvidenceSource::Bound(drive_ref.clone()),
+			page: 1,
+			participants: vec!["b".into(), "d".into()],
+		});
+	events.push(accept(&mut state, add));
+	events.push(accept(&mut state, dispatch(0)));
+	let orig_b_task = Uuid::from_u128(0xb30);
+	let orig_b_run = Uuid::from_u128(0xb31);
+	let orig_d_task = Uuid::from_u128(0xd30);
+	let orig_d_run = Uuid::from_u128(0xd31);
+	events.push(accept(&mut state, bind_seat("b", orig_b_task, orig_b_run)));
+	events.push(accept(&mut state, bind_seat("d", orig_d_task, orig_d_run)));
+	let orig_b = ItemSource {
+		task: orig_b_task,
+		run: orig_b_run,
+		attempt: 1,
+	};
+	let mut exec = state.queues["q"].executions["0"].clone();
+	exec.readings.push(FirstReading {
+		participant: "b".into(),
+		origin: orig_b.clone(),
+		image: PageImageSelection {
+			origin: PageImageOrigin::Drive {
+				node: "able-oak-abcd1234".into(),
+				path: "book.pdf".into(),
+				entry_id: Uuid::nil(),
+			},
+			source_digest: "v1".into(),
+			page_image: "png-1-v1".into(),
+			visual: None,
+			page: 1,
+		},
+		text: "b v1 page 1".into(),
+	});
+	exec.push_event(
+		"page_image_mismatch",
+		Some("d".into()),
+		None,
+		None,
+		None,
+		Some(task(0, 1).to_string()),
+		None,
+	);
+	let revision = state.revision;
+	events.push(accept(
+		&mut state,
+		Change::ItemsAdvanced(Box::new(ItemProgress {
+			revision,
+			queues: BTreeMap::from([(
+				"q".into(),
+				QueueProgress {
+					executions: BTreeMap::from([(
+						"0".into(),
+						ItemExecutionProgress::from_execution(&exec),
+					)]),
+					..Default::default()
+				},
+			)]),
+			work: None,
+			draining: None,
+		})),
+	));
+	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
+		events.push(accept(
+			&mut state,
+			Change::ItemParticipantUpdated {
+				queue: "q".into(),
+				item: "0".into(),
+				attempt: 1,
+				participant: participant.into(),
+				status: ItemParticipantStatus::Waiting,
+				wait_reason,
+			},
+		));
+	}
+	events.push(accept(
+		&mut state,
+		Change::JudgmentHold {
+			queue: "q".into(),
+			item: "0".into(),
+			task: task(0, 1),
+			held: true,
+		},
+	));
+	// Successor revision adds a second IndependentReading page for ["b", "d"].
+	// "b" already satisfied attempt 1's requirements, so its page-1 receipt and
+	// provenance must be preserved instead of wiped by prepare_image_recovery.
+	let mut applied = state.topology.as_deref().unwrap().clone();
+	applied.document.load_balancing[0]
+		.evidence_requirements
+		.push(EvidenceRequirement::IndependentReading {
+			source: EvidenceSource::Bound(drive_ref),
+			page: 2,
+			participants: vec!["b".into(), "d".into()],
+		});
+	events.push(accept(
+		&mut state,
+		Change::TopologyApplied(Box::new(applied)),
+	));
+	admitted(&mut state, &mut events, migrate(1, task(0, 2)));
+	let exec = &state.queues["q"].executions["0"];
+	assert_eq!(exec.evidence_requirements().len(), 2);
+	assert!(exec.preserved_readers["b"].contains_source(&orig_b));
+	assert!(exec.reading_source("b", &orig_b));
+	assert_eq!(exec.readings.len(), 1);
+	assert_eq!(exec.readings[0].image.page, 1);
+	replays(&events, &state);
+}

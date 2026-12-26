@@ -1234,13 +1234,18 @@ impl State {
 			}
 			row.attempts = row.attempts.saturating_add(1);
 		}
+		let prior_requirements = q
+			.executions
+			.get(item)
+			.map(|exec| exec.evidence_requirements().to_vec())
+			.unwrap_or_default();
 		// The successor works in the same Item Output Folder.
 		q.state.bind_child_task(item, task, None);
 		start_attempt(q, item, pin);
 		if let Some(exec) = q.executions.get_mut(item) {
 			// Seats bind again on the successor's Tasks; what they produced stays.
 			if recovering {
-				exec.prepare_image_recovery(old_task);
+				exec.prepare_image_recovery(old_task, &prior_requirements);
 			}
 			exec.release_seats_for_migration();
 			exec.judge_until = None;
