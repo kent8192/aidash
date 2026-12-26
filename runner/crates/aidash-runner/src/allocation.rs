@@ -915,7 +915,7 @@ impl Controller {
 	/// Clear a create-intent file only when the registered allocation's
 	/// `attempt_id` matches the pending intent's `attempt_id`, preventing an
 	/// older Pod from clearing a newer attempt's create intent.
-	fn clear_isolated_create_intent_for_attempt(
+	pub(crate) fn clear_isolated_create_intent_for_attempt(
 		&self,
 		operation: Uuid,
 		attempt_id: Option<Uuid>,

@@ -362,12 +362,32 @@ impl Controller {
 			let created = match self.kube.create(&pod).await {
 				Ok(created) => created,
 				Err(error) => {
-					if let Some(attempt_id) = attempt_id
-						&& let Some((code, reason)) =
+					if let Some(attempt_id) = attempt_id {
+						if let Some((code, reason)) =
 							crate::allocation::definitive_pod_create_refusal(&error)
-					{
-						self.record_isolated_create_refusal(id, attempt_id, code, &reason)
-							.await?;
+						{
+							self.record_isolated_create_refusal(id, attempt_id, code, &reason)
+								.await?;
+						} else if matches!(
+							error.downcast_ref::<kube::Error>(),
+							Some(kube::Error::Api(status)) if status.code == 409
+						) {
+							let want_attempt = attempt_id.to_string();
+							if let Ok(Some(existing)) = self.kube.get(&name).await {
+								let existing_attempt = existing
+									.metadata
+									.annotations
+									.as_ref()
+									.and_then(|notes| notes.get("aidash/attempt"))
+									.map(String::as_str);
+								if existing_attempt != Some(want_attempt.as_str()) {
+									self.clear_isolated_create_intent_for_attempt(
+										id,
+										Some(attempt_id),
+									)?;
+								}
+							}
+						}
 					}
 					return Err(error);
 				}

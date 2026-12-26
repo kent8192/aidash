@@ -123,6 +123,19 @@ impl KubeTransport for RaceKube {
 		Some(Arc::new(self.clone()))
 	}
 	async fn create(&self, pod: &Pod) -> anyhow::Result<Pod> {
+		let name = pod.metadata.name.clone().unwrap();
+		{
+			let pods = self.pods.lock().unwrap();
+			if pods.contains_key(&name) {
+				return Err(kube::Error::Api(Box::new(kube::core::Status {
+					code: 409,
+					reason: "AlreadyExists".into(),
+					message: format!("pods \"{name}\" already exists"),
+					..Default::default()
+				}))
+				.into());
+			}
+		}
 		let mut p = pod.clone();
 		p.metadata.uid = Some(Uuid::new_v4().to_string());
 		p.metadata.resource_version = Some("1".into());
@@ -140,10 +153,7 @@ impl KubeTransport for RaceKube {
 				"state": {"running": {}}
 			}]
 		}))?);
-		self.pods
-			.lock()
-			.unwrap()
-			.insert(p.metadata.name.clone().unwrap(), p.clone());
+		self.pods.lock().unwrap().insert(name, p.clone());
 		Ok(p)
 	}
 	async fn get(&self, name: &str) -> anyhow::Result<Option<Pod>> {
@@ -1165,6 +1175,112 @@ async fn stale_cancel_settler_and_cancel_request_do_not_retire_live_replacement_
 	assert_eq!(r2_settled["status"], "completed", "{r2_settled}");
 	assert_eq!(r2_settled["termination_confirmed"], true, "{r2_settled}");
 	let _ = job_path;
+
+	server.abort();
+}
+
+#[tokio::test]
+async fn replayed_release_on_ack_while_previous_pod_is_terminating_does_not_strand_intent() {
+	let root = tempfile::tempdir().unwrap();
+	let kube = RaceKube::default();
+	let controller = admitted(&kube, root.path()).await;
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
+	let server = tokio::spawn(
+		axum::serve(
+			listener,
+			crate::routes(controller.clone()).layer(axum::Extension(crate::listener::Access::Full)),
+		)
+		.into_future(),
+	);
+
+	let op = Uuid::new_v4();
+	let pod_name = format!("operation-{op}");
+	let ack_path = format!("/v2/document-jobs/{op}/ack");
+	let cancel_path = format!("/v2/document-jobs/{op}/cancel");
+
+	// 1. Run job 1 (release_on_ack=true) to completion and capture its Pod manifest before ACK.
+	let first_payload = b"first-completed-payload";
+	let mut first_job = extraction(op, first_payload, first_payload.len());
+	first_job.release_on_ack = true;
+	let first_body = serde_json::to_value(&first_job).unwrap();
+	let mut first_sandbox = Held::new(Pause::InSandbox, op);
+	let mut first_worker = tokio::spawn(async move {
+		http_exchange(addr, "POST", "/v2/document-jobs", Some(&first_body)).await
+	});
+	first_sandbox.reached(&mut first_worker).await;
+	let mut lingering_old_pod = kube
+		.pods
+		.lock()
+		.unwrap()
+		.get(&pod_name)
+		.cloned()
+		.expect("first pod live");
+	drop(first_sandbox);
+	let (s1, done1) = timeout(Duration::from_secs(5), first_worker)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(s1, 200, "{done1}");
+	assert_eq!(done1["status"], "completed", "{done1}");
+
+	let (a1, acked1) = http_exchange(
+		addr,
+		"POST",
+		&ack_path,
+		Some(&json!({"result_digest": done1["result_digest"]})),
+	)
+	.await;
+	assert_eq!(a1, 200, "{acked1}");
+
+	// 2. Simulate the prior Pod still terminating in Kubernetes after dispose(..., true) returned.
+	lingering_old_pod.metadata.deletion_timestamp =
+		Some(serde_json::from_value(json!("2026-12-01T00:00:05Z")).unwrap());
+	let old_uid = lingering_old_pod.metadata.uid.clone().unwrap();
+	kube.pods
+		.lock()
+		.unwrap()
+		.insert(pod_name.clone(), lingering_old_pod);
+
+	// 3. Replay with the same operation ID while the old Pod still lingers: kube.create gets 409,
+	// retirement sees the older Pod's attempt/submission (NOT a superseded durable submission!),
+	// clears the new attempt's create-intent, leaves the old Pod untouched, and keeps job 2
+	// unconfirmed rather than stranding it with an unresolved intent.
+	let second_payload = b"second-replay-while-old-pod-terminates";
+	let mut second_job = extraction(op, second_payload, second_payload.len());
+	second_job.release_on_ack = true;
+	let second_body = serde_json::to_value(&second_job).unwrap();
+	let (s2, reply2) = http_exchange(addr, "POST", "/v2/document-jobs", Some(&second_body)).await;
+	assert_eq!(
+		s2, 200,
+		"active submission must not return 409 Superseded: {reply2}"
+	);
+	assert_eq!(reply2["termination_confirmed"], false, "{reply2}");
+	assert!(
+		!root
+			.path()
+			.join("isolated-intents")
+			.join(format!("{op}.json"))
+			.exists(),
+		"409 against an older attempt's Pod must not strand a pending create-intent"
+	);
+	assert_eq!(
+		kube.pods
+			.lock()
+			.unwrap()
+			.get(&pod_name)
+			.and_then(|p| p.metadata.uid.as_deref()),
+		Some(old_uid.as_str()),
+		"old terminating Pod must remain untouched"
+	);
+
+	// 4. Once the old terminating Pod disappears, cancellation and stop-pending succeed cleanly.
+	kube.pods.lock().unwrap().remove(&pod_name);
+	assert!(!controller.isolated_stop_pending(Some(op)).unwrap());
+	let (cs, cancelled) = http_exchange(addr, "POST", &cancel_path, Some(&json!({}))).await;
+	assert_eq!(cs, 200, "{cancelled}");
+	assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
+	assert_eq!(cancelled["termination_confirmed"], true, "{cancelled}");
 
 	server.abort();
 }

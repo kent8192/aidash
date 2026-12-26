@@ -730,7 +730,7 @@ impl Controller {
 		if let Some(want_uid) = target.pod_uid
 			&& pod.metadata.uid.as_deref() != Some(want_uid)
 		{
-			return Err(conflict("the isolated pod was replaced"));
+			return Err(unavailable());
 		}
 		if let Some(want_attempt) = target.attempt_id {
 			let want_attempt = want_attempt.to_string();
@@ -741,7 +741,7 @@ impl Controller {
 				.and_then(|notes| notes.get("aidash/attempt"))
 				.map(String::as_str);
 			if pod_attempt != Some(want_attempt.as_str()) {
-				return Err(conflict("the isolated pod belongs to another attempt"));
+				return Err(unavailable());
 			}
 		}
 		if let Some(active) = target.active {
@@ -752,7 +752,7 @@ impl Controller {
 				.and_then(|notes| notes.get("aidash/submission"))
 				.map(String::as_str);
 			if pod_sub != active.submission_id.as_deref() {
-				return Err(conflict("the isolated pod belongs to another submission"));
+				return Err(unavailable());
 			}
 		}
 		self.stop_isolated_pod(&pod).await?;
