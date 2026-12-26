@@ -293,7 +293,7 @@ impl Controller {
 		}))?;
 		self.kube.apply_policy(&policy).await?;
 		let resources = serde_json::from_value(
-			self.ephemeral(Uuid::new_v4(), Profile::Admission, None, None)
+			self.ephemeral(Uuid::new_v4(), Profile::Admission, None, None, None)
 				.await?,
 		)?;
 		self.probe
@@ -308,6 +308,7 @@ impl Controller {
 		profile: Profile,
 		origin: Option<Origin>,
 		active: Option<&crate::isolated::ActiveIsolatedRecord>,
+		mut attempt_slot: Option<&mut crate::isolated::CreatedAttempt>,
 	) -> Result<V> {
 		let mut pod = manifest(&self.config, id, &profile)?;
 		let instance = self
@@ -322,12 +323,18 @@ impl Controller {
 		if let Some(origin) = origin {
 			origin.mark(id, &mut pod);
 		}
+		if let Some(sub) = active.and_then(|a| a.submission_id.as_deref()) {
+			pod.metadata
+				.annotations
+				.get_or_insert_default()
+				.insert("aidash/submission".into(), sub.to_owned());
+		}
 		let name = format!("operation-{id}");
 		#[cfg(test)]
 		if active.is_some() {
 			crate::isolated::pause_before_create_fence(id).await;
 		}
-		let created = {
+		let (attempt_id, created) = {
 			let starting = self
 				.isolated_start(id)
 				.map_err(|_| anyhow::anyhow!("sandbox start unavailable"))?;
@@ -341,6 +348,9 @@ impl Controller {
 			}
 			let attempt_id = if has_origin {
 				let attempt = self.record_isolated_create_intent(id).await?;
+				if let Some(slot) = attempt_slot.as_deref_mut() {
+					slot.attempt_id = Some(attempt);
+				}
 				pod.metadata
 					.annotations
 					.get_or_insert_default()
@@ -362,8 +372,11 @@ impl Controller {
 					return Err(error);
 				}
 			};
+			if let Some(slot) = attempt_slot.as_deref_mut() {
+				slot.pod_uid = created.metadata.uid.clone();
+			}
 			self.register_allocation(&created).await?;
-			created
+			(attempt_id, created)
 		};
 		let uid = created.metadata.uid.clone().context("pod uid")?;
 		let result = async {
@@ -378,6 +391,10 @@ impl Controller {
 				}
 			})
 			.await??;
+			#[cfg(test)]
+			if active.is_some() {
+				crate::isolated::pause_in_sandbox(id).await;
+			}
 			self.run_profile(id, &live, &name, profile).await
 		}
 		.await;
@@ -385,9 +402,29 @@ impl Controller {
 			// `run_profile` succeeds only with the guard's stop proof.
 			self.dispose(&created, true).await?;
 		} else {
-			self.retire_isolated(id)
+			match self
+				.retire_isolated_for(
+					id,
+					crate::isolated::RetireTarget {
+						active,
+						attempt_id,
+						pod_uid: Some(uid.as_str()),
+					},
+				)
 				.await
-				.map_err(|_| anyhow::anyhow!("sandbox stop unconfirmed"))?;
+			{
+				Ok(()) => {}
+				Err(err)
+					if matches!(
+						err.code(),
+						aidash_runner_protocol::ExecutionPodErrorCode::OperationConflict
+							| aidash_runner_protocol::ExecutionPodErrorCode::OperationNotFound
+					) =>
+				{
+					return Err(anyhow::Error::new(crate::isolated::IsolatedRecordInactive));
+				}
+				Err(_) => return Err(anyhow::anyhow!("sandbox stop unconfirmed")),
+			}
 		}
 		result
 	}

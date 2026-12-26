@@ -114,6 +114,7 @@ fn document_dispatch_rejects_command_and_page_injection() {
 struct RaceKube {
 	pods: Arc<Mutex<HashMap<String, Pod>>>,
 	executions: Arc<std::sync::atomic::AtomicUsize>,
+	terminated_uids: Arc<Mutex<Vec<String>>>,
 }
 
 #[async_trait::async_trait]
@@ -159,11 +160,14 @@ impl KubeTransport for RaceKube {
 		}
 		Ok(self.pods.lock().unwrap().values().cloned().collect())
 	}
-	async fn delete(&self, name: &str, _: &str, _: Duration) -> anyhow::Result<()> {
+	async fn delete(&self, name: &str, uid: &str, _: Duration) -> anyhow::Result<()> {
 		let mut pods = self.pods.lock().unwrap();
 		let Some(pod) = pods.get_mut(name) else {
 			return Ok(());
 		};
+		if !uid.is_empty() && pod.metadata.uid.as_deref() != Some(uid) {
+			return Ok(());
+		}
 		if pod.metadata.finalizers.iter().flatten().next().is_none() {
 			pods.remove(name);
 			return Ok(());
@@ -235,7 +239,12 @@ impl KubeTransport for RaceKube {
 				}
 				// Admission reads a frozen writer's clock; an extraction, its text.
 				"read" => json!({"data": STANDARD.encode(b"1")}),
-				"terminate" => json!({"termination_confirmed":true}),
+				"terminate" => {
+					if let Some(uid) = req["pod_uid"].as_str() {
+						self.terminated_uids.lock().unwrap().push(uid.to_owned());
+					}
+					json!({"termination_confirmed":true})
+				}
 				_ => json!({}),
 			}
 		} else if cmd.contains("probe.py") {
@@ -930,6 +939,232 @@ async fn stale_settlement_after_cancel_ack_and_replacement_does_not_overwrite_re
 		"replacement must settle with its own independent receipt"
 	);
 	assert_eq!(kube.executions.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+	server.abort();
+}
+
+#[tokio::test]
+async fn stale_cancel_settler_and_cancel_request_do_not_retire_live_replacement_pod() {
+	// Scenario A: old worker enters settle_work, sees cancel=true under isolated_lock,
+	// pauses immediately after the cancelled-in-flight check (before retire_isolated_for).
+	// Meanwhile cancel+ACK removes the old record and a replacement submission starts a live Pod.
+	// Releasing the old settler must NOT retire the replacement Pod; replacement completes cleanly.
+	let root = tempfile::tempdir().unwrap();
+	let kube = RaceKube::default();
+	let controller = admitted(&kube, root.path()).await;
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
+	let server = tokio::spawn(
+		axum::serve(
+			listener,
+			crate::routes(controller.clone()).layer(axum::Extension(crate::listener::Access::Full)),
+		)
+		.into_future(),
+	);
+
+	let op = Uuid::new_v4();
+	let pod_name = format!("operation-{op}");
+	let cancel_path = format!("/v2/document-jobs/{op}/cancel");
+	let ack_path = format!("/v2/document-jobs/{op}/ack");
+	let job_path = format!("/v2/document-jobs/{op}");
+
+	// 1. Start old job 1 (release_on_ack=true) and hold it with its Pod live.
+	let old_payload = b"old-cancel-retire-payload";
+	let mut old_job = extraction(op, old_payload, old_payload.len());
+	old_job.release_on_ack = true;
+	let old_body = serde_json::to_value(&old_job).unwrap();
+	let mut old_sandbox = Held::new(Pause::InSandbox, op);
+	let mut old_worker = tokio::spawn(async move {
+		http_exchange(addr, "POST", "/v2/document-jobs", Some(&old_body)).await
+	});
+	old_sandbox.reached(&mut old_worker).await;
+	let old_uid = kube
+		.pods
+		.lock()
+		.unwrap()
+		.get(&pod_name)
+		.and_then(|p| p.metadata.uid.clone())
+		.expect("old pod live");
+
+	// 2. Real cancel finishes retiring Pod 1 and publishes confirmed cancellation (not yet ACKed).
+	let (cs, cancelled) = http_exchange(addr, "POST", &cancel_path, Some(&json!({}))).await;
+	assert_eq!(cs, 200, "{cancelled}");
+	assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
+	assert_eq!(cancelled["termination_confirmed"], true, "{cancelled}");
+
+	// 3. Release old worker from sandbox and pause its settler immediately after its
+	// cancelled-in-flight check (before retirement).
+	let mut old_cancel_retire = Held::new(Pause::CancelRetire, op);
+	drop(old_sandbox);
+	old_cancel_retire.reached(&mut old_worker).await;
+
+	// 4. ACK removes old record (release_on_ack=true) and replacement starts a LIVE Pod.
+	let (as_, acked) = http_exchange(
+		addr,
+		"POST",
+		&ack_path,
+		Some(&json!({"result_digest": cancelled["result_digest"]})),
+	)
+	.await;
+	assert_eq!(as_, 200, "{acked}");
+	assert!(
+		!root
+			.path()
+			.join("isolated")
+			.join(format!("document-{op}.json"))
+			.exists()
+	);
+
+	let rep_payload = b"replacement-live-pod-payload-bytes";
+	let mut rep_job = extraction(op, rep_payload, rep_payload.len());
+	rep_job.release_on_ack = true;
+	let rep_body = serde_json::to_value(&rep_job).unwrap();
+	let mut rep_sandbox = Held::new(Pause::InSandbox, op);
+	let mut rep_worker = tokio::spawn(async move {
+		http_exchange(addr, "POST", "/v2/document-jobs", Some(&rep_body)).await
+	});
+	rep_sandbox.reached(&mut rep_worker).await;
+	let rep_uid = kube
+		.pods
+		.lock()
+		.unwrap()
+		.get(&pod_name)
+		.and_then(|p| p.metadata.uid.clone())
+		.expect("replacement pod live");
+	assert_ne!(rep_uid, old_uid);
+
+	// 5. Release old cancellation settler: MUST fail with 409 conflict and leave the
+	// replacement Pod UID untouched and running.
+	drop(old_cancel_retire);
+	let (old_status, old_reply) = timeout(Duration::from_secs(5), old_worker)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(old_status, 409, "{old_reply}");
+	{
+		let pods = kube.pods.lock().unwrap();
+		let live = pods
+			.get(&pod_name)
+			.expect("replacement pod must still exist");
+		assert_eq!(live.metadata.uid.as_deref(), Some(rep_uid.as_str()));
+		assert!(
+			live.metadata.deletion_timestamp.is_none(),
+			"old settler must not request deletion of replacement pod"
+		);
+	}
+	assert!(
+		!kube.terminated_uids.lock().unwrap().contains(&rep_uid),
+		"old settler must never terminate replacement pod UID"
+	);
+
+	// 6. Release replacement job: settles independently with its own receipt.
+	drop(rep_sandbox);
+	let (rs, rep_settled) = timeout(Duration::from_secs(5), rep_worker)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(rs, 200, "{rep_settled}");
+	assert_eq!(rep_settled["status"], "completed", "{rep_settled}");
+	assert_eq!(rep_settled["termination_confirmed"], true, "{rep_settled}");
+	assert_ne!(rep_settled["result_digest"], cancelled["result_digest"]);
+	let (ra, rep_acked) = http_exchange(
+		addr,
+		"POST",
+		&ack_path,
+		Some(&json!({"result_digest": rep_settled["result_digest"]})),
+	)
+	.await;
+	assert_eq!(ra, 200, "{rep_acked}");
+
+	// Scenario B: a stale cancel_document request paused before retirement must also
+	// neither stop a replacement Pod nor overwrite the replacement record.
+	let op2 = Uuid::new_v4();
+	let pod2_name = format!("operation-{op2}");
+	let cancel2_path = format!("/v2/document-jobs/{op2}/cancel");
+	let ack2_path = format!("/v2/document-jobs/{op2}/ack");
+	let job2_path = format!("/v2/document-jobs/{op2}");
+
+	let p1 = b"cancel-race-old-payload";
+	let mut j1 = extraction(op2, p1, p1.len());
+	j1.release_on_ack = true;
+	let j1_body = serde_json::to_value(&j1).unwrap();
+	let mut j1_sandbox = Held::new(Pause::InSandbox, op2);
+	let mut j1_worker = tokio::spawn(async move {
+		http_exchange(addr, "POST", "/v2/document-jobs", Some(&j1_body)).await
+	});
+	j1_sandbox.reached(&mut j1_worker).await;
+
+	// Hold stale cancel_1 right before its retirement step.
+	let mut stale_cancel_pause = Held::new(Pause::CancelDocumentRetire, op2);
+	let cancel2_path_clone = cancel2_path.clone();
+	let mut stale_cancel = tokio::spawn(async move {
+		http_exchange(addr, "POST", &cancel2_path_clone, Some(&json!({}))).await
+	});
+	stale_cancel_pause.reached(&mut stale_cancel).await;
+
+	// A second cancel completes retirement + settlement and ACK removes job 1.
+	let (cs2, cancelled2) = http_exchange(addr, "POST", &cancel2_path, Some(&json!({}))).await;
+	assert_eq!(cs2, 200, "{cancelled2}");
+	let (as2, acked2) = http_exchange(
+		addr,
+		"POST",
+		&ack2_path,
+		Some(&json!({"result_digest": cancelled2["result_digest"]})),
+	)
+	.await;
+	assert_eq!(as2, 200, "{acked2}");
+	drop(j1_sandbox);
+	let _ = timeout(Duration::from_secs(5), j1_worker)
+		.await
+		.unwrap()
+		.unwrap();
+
+	// Replacement job 2 starts and holds a LIVE Pod.
+	let p2 = b"cancel-race-replacement-payload-bytes";
+	let mut j2 = extraction(op2, p2, p2.len());
+	j2.release_on_ack = true;
+	let j2_body = serde_json::to_value(&j2).unwrap();
+	let mut j2_sandbox = Held::new(Pause::InSandbox, op2);
+	let mut j2_worker = tokio::spawn(async move {
+		http_exchange(addr, "POST", "/v2/document-jobs", Some(&j2_body)).await
+	});
+	j2_sandbox.reached(&mut j2_worker).await;
+	let j2_uid = kube
+		.pods
+		.lock()
+		.unwrap()
+		.get(&pod2_name)
+		.and_then(|p| p.metadata.uid.clone())
+		.expect("j2 pod live");
+
+	// Releasing stale cancel_1 must get 409 and leave j2's live Pod and running record intact.
+	drop(stale_cancel_pause);
+	let (sc_status, sc_body) = timeout(Duration::from_secs(5), stale_cancel)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(sc_status, 409, "{sc_body}");
+	{
+		let pods = kube.pods.lock().unwrap();
+		let live = pods.get(&pod2_name).expect("j2 pod must stay live");
+		assert_eq!(live.metadata.uid.as_deref(), Some(j2_uid.as_str()));
+		assert!(live.metadata.deletion_timestamp.is_none());
+	}
+	assert!(!kube.terminated_uids.lock().unwrap().contains(&j2_uid));
+	let (gs2, state2) = http_exchange(addr, "GET", &job2_path, None).await;
+	assert_eq!(gs2, 200, "{state2}");
+	assert_eq!(state2["status"], "running", "{state2}");
+	assert_eq!(state2["termination_confirmed"], false, "{state2}");
+
+	drop(j2_sandbox);
+	let (r2s, r2_settled) = timeout(Duration::from_secs(5), j2_worker)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(r2s, 200, "{r2_settled}");
+	assert_eq!(r2_settled["status"], "completed", "{r2_settled}");
+	assert_eq!(r2_settled["termination_confirmed"], true, "{r2_settled}");
+	let _ = job_path;
 
 	server.abort();
 }
