@@ -343,18 +343,20 @@ async fn a_relayed_text_keeps_the_run_that_wrote_it(#[future] database: Database
 		}
 	}
 	tx.rollback().await.unwrap();
+	// Agents wrote these, so they are delivered marked as quoted (ADR 0258).
+	let quoted = |text: &str| aidash_domain::agent_result::NoticeText::agent(text).render();
 	assert_eq!(
 		producers,
 		[
 			(
 				conductor,
-				"Topology Request: a wider review.".to_owned(),
+				quoted("Topology Request: a wider review."),
 				Some(participant)
 			),
-			(successor, "Which format?".to_owned(), Some(participant)),
-			(successor, "Use Markdown.".to_owned(), Some(conductor)),
-			(next, "Which format?".to_owned(), Some(participant)),
-			(next, "Use Markdown.".to_owned(), Some(conductor)),
+			(successor, quoted("Which format?"), Some(participant)),
+			(successor, quoted("Use Markdown."), Some(conductor)),
+			(next, quoted("Which format?"), Some(participant)),
+			(next, quoted("Use Markdown."), Some(conductor)),
 		]
 	);
 }

@@ -448,7 +448,7 @@ async fn authorize_commit(
 	Ok(AuthorizedCall {
 		target: prepared.target.clone(),
 		expires_at,
-		destination: prepared.destination.clone(),
+		destination: prepared.destination,
 		attach,
 		value,
 	})

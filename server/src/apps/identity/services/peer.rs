@@ -147,7 +147,6 @@ pub(crate) async fn mapped_access(
 		})
 		.await
 		.map(crate::database::native::Open::detach)
-		.map_err(crate::Error::from)
 		.map_err(|error| authority_error(error.into()))?;
 		let prepared = {
 			let mut scope = crate::apps::identity::repositories::peer_mappings::AccessScope {

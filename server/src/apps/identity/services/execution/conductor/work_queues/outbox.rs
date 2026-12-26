@@ -4499,7 +4499,8 @@ mod tests {
 			assert!(blocked_by(exec, BLOCKER_NOT_RESENDABLE));
 		} else {
 			assert_eq!(inputs.len(), 1);
-			assert!(inputs[0].content.contains(&quote));
+			// An Agent wrote it, so every line is delivered marked (ADR 0258).
+			assert!(inputs[0].content.contains(&quote.replace('\n', "\n> ")));
 			assert_ne!(merged.message(), lost);
 		}
 	}

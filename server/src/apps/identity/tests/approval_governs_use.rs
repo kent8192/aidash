@@ -23,6 +23,26 @@ fn entity(id: &str, version: &str) -> EntityRef {
 	}
 }
 
+/// The read a Run records after it was shown `kind`/`id`, with the delivery that showed it: the
+/// product records no read without one, and an undelivered read hides the Run's work (ADR 0221).
+async fn record_delivered_read(f: &Federation, reader: Uuid, thread: Uuid, kind: &str, id: Uuid) {
+	for statement in [
+		"INSERT INTO authorization_run_inputs (run_id, tenant, thread_id, resource_kind, resource_id, walk, created_at) \
+		 VALUES ($1, 'acme', $2, $3, $4, 'producer', now())",
+		"INSERT INTO authorization_run_reads (run_id, tenant, thread_id, resource_kind, resource_id) \
+		 VALUES ($1, 'acme', $2, $3, $4)",
+	] {
+		sqlx::query(statement)
+			.bind(reader)
+			.bind(thread)
+			.bind(kind)
+			.bind(id)
+			.execute(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+}
+
 struct World {
 	f: Federation,
 	app: common::TestApplication,
@@ -106,16 +126,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		runs.push(common::admitted_run(&f, "acme", &task, &registered[agent]).await);
 	}
 	// `reviewer` read `planner`, as a Run reads the Run it follows.
-	sqlx::query(
-		"INSERT INTO authorization_run_reads (run_id, tenant, thread_id, resource_kind, resource_id) \
-		 VALUES ($1, 'acme', $2, 'run', $3)",
-	)
-	.bind(runs[1].id)
-	.bind(thread.id)
-	.bind(runs[0].id)
-	.execute(f.store.pool.fixture_driver())
-	.await
-	.unwrap();
+	record_delivered_read(&f, runs[1].id, thread.id, "run", runs[0].id).await;
 	World {
 		f,
 		app,
@@ -913,16 +924,7 @@ async fn a_run_that_read_from_a_run_of_the_withdrawn_version_is_not_paused_at_it
 	.unwrap();
 	let planner = common::admitted_run(&f, "acme", &first, &research).await;
 	let reader = common::admitted_run(&f, "acme", &second, &other).await;
-	sqlx::query(
-		"INSERT INTO authorization_run_reads (run_id, tenant, thread_id, resource_kind, resource_id) \
-		 VALUES ($1, 'acme', $2, 'run', $3)",
-	)
-	.bind(reader.id)
-	.bind(thread)
-	.bind(planner.id)
-	.execute(f.store.pool.fixture_driver())
-	.await
-	.unwrap();
+	record_delivered_read(&f, reader.id, thread, "run", planner.id).await;
 	let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.0.0"},"enabled":false,"expected_revision":1}))
 	.await;
 	assert_eq!(status, 200, "{body}");

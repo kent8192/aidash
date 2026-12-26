@@ -146,13 +146,16 @@ pub(super) enum Lower {
 	},
 	/// A released Layer's base with its saved patch and then its retained
 	/// archive over it.
-	Recovered {
-		base: SpaceBaseVersion,
-		patch: Option<SpaceBaseVersion>,
-		archive: Option<SpaceBaseVersion>,
-	},
+	Recovered(Box<RecoveredLower>),
 	/// A recorded version placement can use as it is.
 	Stored(SpaceBaseVersion),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct RecoveredLower {
+	base: SpaceBaseVersion,
+	patch: Option<SpaceBaseVersion>,
+	archive: Option<SpaceBaseVersion>,
 }
 
 impl Preparation {
@@ -178,7 +181,7 @@ impl Preparation {
 	pub(crate) fn checkpoint(&self) -> Option<Uuid> {
 		match &self.lower {
 			Lower::Tree { checkpoint, .. } => Some(*checkpoint),
-			Lower::Empty | Lower::Recovered { .. } | Lower::Stored(_) => None,
+			Lower::Empty | Lower::Recovered(_) | Lower::Stored(_) => None,
 		}
 	}
 }
@@ -447,14 +450,11 @@ pub(super) async fn recovered(
 	let work = locked
 		.prepared()
 		.and_then(|prepared| match (&prepared.lower, &prepared.adoption) {
-			(
-				Lower::Recovered {
-					base: from,
-					patch: laid,
-					archive: over,
-				},
-				Adoption::Patched { work, .. },
-			) if from.id == base.id && id(laid) == id(&patch) && id(over) == id(&archive) => {
+			(Lower::Recovered(lower), Adoption::Patched { work, .. })
+				if lower.base.id == base.id
+					&& id(&lower.patch) == id(&patch)
+					&& id(&lower.archive) == id(&archive) =>
+			{
 				Some(work.clone())
 			}
 			_ => None,
@@ -463,11 +463,11 @@ pub(super) async fn recovered(
 		return Ok(Err(PlacementWait::Prepare(Preparation::new(
 			tenant,
 			space,
-			Lower::Recovered {
+			Lower::Recovered(Box::new(RecoveredLower {
 				base,
 				patch,
 				archive,
-			},
+			})),
 		))));
 	};
 	locked.promote_prepared().await?;
@@ -504,11 +504,12 @@ pub(crate) async fn prepare(
 			let adoption = prepare_tree(&mut draft, tree, patch.as_ref(), &mut pins).await?;
 			(adoption, tree.effective_work.clone())
 		}
-		Lower::Recovered {
-			base,
-			patch,
-			archive,
-		} => {
+		Lower::Recovered(lower) => {
+			let RecoveredLower {
+				base,
+				patch,
+				archive,
+			} = lower.as_ref();
 			let mut files = draft.files(base).await?;
 			if let Some(patch) = patch {
 				fold::apply_patch(&draft, patch, &mut files).await?;
@@ -731,4 +732,12 @@ pub(super) async fn stowed_work(
 	let lower = draft.files(base).await?;
 	let upper = read::upper_manifest(draft.blobs(), tenant, tree).await?;
 	fold::effective_work(&draft, &lower, inherited, &upper, patch).await
+}
+
+#[cfg(test)]
+mod layout_tests {
+	#[test]
+	fn recovered_lower_does_not_enlarge_all_placement_variants() {
+		assert!(std::mem::size_of::<super::Lower>() < 256);
+	}
 }

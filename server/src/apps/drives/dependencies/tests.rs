@@ -7,7 +7,7 @@ use crate::{
 	store::Store,
 };
 use aidash_application::drive::Change;
-use aidash_domain::drive::{BaseVersion, NewFile, PublishBase};
+use aidash_domain::drive::{BaseVersion, NewFile, PublishBase, refusal::DriveRefusal};
 use serde_json::{Value as Json, json};
 
 // The execution store tests load the same fixtures privately.
@@ -666,7 +666,10 @@ async fn a_search_revision_must_identify_the_same_file_in_the_pinned_snapshot(
 			if path == "book" {
 				assert_eq!(result.unwrap()["added_in_version"], first);
 			} else {
-				assert!(matches!(result, Err(Error::Conflict(_))));
+				assert_eq!(
+					tools::refusal_of(&result.unwrap_err()),
+					Some(DriveRefusal::Reason(DriveReason::VersionPinned))
+				);
 			}
 		}
 	}
@@ -804,6 +807,7 @@ async fn a_recorded_drive_copy_is_withheld_once_its_file_cannot_be_read(
 		.unwrap();
 	let kept = sessions::cache_copy(&mut access, key, "digest", &call, &recorded).await;
 	access.finish(kept).await.unwrap();
+	// A worker opens its step lease inside its root, never around it.
 	let retry = async || {
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {

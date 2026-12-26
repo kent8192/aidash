@@ -923,9 +923,11 @@ async fn a_refused_invocation_is_accepted_and_resume_starts_it_again(
 		let (status, result) = invocation_status(&store, key).await;
 		// Assert
 		assert_eq!(status, "REFUSED");
+		let error = result.unwrap()["error"].take();
+		assert_eq!(error["code"], "authority_refused", "{error}");
 		assert_eq!(
-			result.unwrap()["error"]["message"],
-			"task_delegate: task.delegate was denied"
+			error["quotes"][0]["text"], "task_delegate: task.delegate was denied",
+			"{error}"
 		);
 		// Act: resuming starts the same key again.
 		let resumed = store
@@ -2093,6 +2095,8 @@ async fn skill_reads_fit_the_pending_request_budget_before_recording(
 			_ => None,
 		})
 		.expect("skill_read records its Tool result");
+	assert_eq!(result["status"], "done", "{result}");
+	let result = &result["data"];
 	let text = result["text"].as_str().unwrap();
 	assert!(!text.is_empty() && text.len() < 8000);
 	assert_eq!(result["budget_limited"], true);
@@ -2189,7 +2193,11 @@ async fn unavailable_tools_are_results_and_child_gating_advances_step(
 			_ => None,
 		})
 		.expect("the unavailable Tool still records a result");
-	assert!(result["error"].as_str().unwrap().contains("missing_tool"));
+	assert_eq!(result["status"], "rejected", "{result}");
+	assert!(
+		result["error"].to_string().contains("missing_tool"),
+		"{result}"
+	);
 	let mut input = new_task();
 	input.parent_id = Some(parent.id);
 	let child = store

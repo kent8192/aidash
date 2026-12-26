@@ -53,6 +53,8 @@ async fn pass(gate: &Gate) {
 	}
 }
 
+/// How a program ends, made when it runs.
+pub type Ending = fn() -> Execution;
 type HeldResult = Arc<Mutex<Option<(String, Arc<Hold>)>>>;
 type Proofs = Arc<Mutex<HashMap<String, (String, String, bool)>>>;
 #[derive(Clone, Default)]
@@ -88,7 +90,7 @@ pub struct Cluster {
 	pub break_copy: Arc<Mutex<Option<usize>>>,
 	pub hold_document: Arc<Mutex<Option<Arc<Hold>>>>,
 	/// How the next document programs end instead of succeeding.
-	pub document_failure: Arc<Mutex<Option<fn() -> Execution>>>,
+	pub document_failure: Arc<Mutex<Option<Ending>>>,
 	pub hold_journal: Arc<Mutex<Option<Arc<Hold>>>>,
 	pub interactive_permission: Arc<AtomicBool>,
 	pub received_permission_answers: Arc<Mutex<Vec<String>>>,
