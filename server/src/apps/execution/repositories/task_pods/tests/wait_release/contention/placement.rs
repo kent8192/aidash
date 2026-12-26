@@ -189,8 +189,7 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 				early = &mut stale => panic!("expected an in-flight CSI read: {early:?}"),
 				reply = refresh => reply.unwrap(),
 			};
-			super::super::stopped(rig, placed).await;
-			for _ in 0..3 {
+			for _ in 0..4 {
 				task_pods::outbox::run_layer_now(&rig.store, placed.layer_id)
 					.await
 					.unwrap();
@@ -445,7 +444,6 @@ async fn a_slow_reclaim_does_not_hold_tool_authority(
 		}
 		task_pods::wait_release::maintain(&rig.store).await.unwrap();
 		rig.assert_stowing(idle.id).await;
-		super::super::stopped(rig, &placed).await;
 		let mut maintenance = std::pin::pin!(task_pods::outbox::run_layer_now(
 			&rig.store,
 			placed.layer_id

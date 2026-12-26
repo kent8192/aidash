@@ -238,15 +238,21 @@ fn claim_storage_bytes(claim: &PersistentVolumeClaim) -> Option<(u64, u64)> {
 	Some((requested, provisioned))
 }
 
-pub(super) fn pod_claim_name(pod: &Pod) -> Option<&str> {
-	pod.spec
+pub(super) fn pod_claim_name(pod: &Pod) -> Option<String> {
+	let volume = pod
+		.spec
 		.as_ref()?
 		.volumes
 		.as_ref()?
 		.iter()
-		.find(|v| v.name == "scratch")
-		.and_then(|v| v.persistent_volume_claim.as_ref())
-		.map(|p| p.claim_name.as_str())
+		.find(|v| v.name == "scratch")?;
+	if let Some(pvc) = volume.persistent_volume_claim.as_ref() {
+		return Some(pvc.claim_name.clone());
+	}
+	if volume.ephemeral.is_some() {
+		return pod.metadata.name.as_deref().map(live::claim_name);
+	}
+	None
 }
 
 impl Controller {
@@ -291,7 +297,9 @@ impl Controller {
 			};
 			let key = (pod_id, gen_id);
 			seen.insert(key);
-			let claim_name = live::claim_name(&layer_id.to_string());
+			let Some(claim_name) = pod_claim_name(&pod) else {
+				continue;
+			};
 			let Some(claim) = claims_by_name.get(&claim_name) else {
 				continue;
 			};
@@ -502,7 +510,7 @@ impl Controller {
 		let mut layers = Vec::new();
 		for ((pod_id, generation), sample) in samples {
 			let pod_name = name(&json!({"pod_id": pod_id, "pod_generation": generation}));
-			let claim_name = live::claim_name(&sample.layer_id.to_string());
+			let claim_name = live::claim_name(&pod_name);
 			let (Some(pod), Some(claim)) = (pods.get(&pod_name), claims.get(&claim_name)) else {
 				continue;
 			};
@@ -559,8 +567,9 @@ impl Controller {
 			return Err(bad());
 		}
 		let pod_id = request.pod_id.to_string();
-		let claim_name = live::claim_name(&request.layer_id.to_string());
 		let incarnation = json!({"pod_id":pod_id,"pod_generation":generation});
+		let pod_name = name(&incarnation);
+		let claim_name = live::claim_name(&pod_name);
 		self.refuse_retired(&incarnation)?;
 		let _lock = self.task_lock.lock().await;
 		// The Pod and claim below prove the rest. A lease file would fail here for
@@ -568,7 +577,6 @@ impl Controller {
 		if self.stop_recorded(&incarnation)? {
 			return Err(stale());
 		}
-		let pod_name = name(&incarnation);
 		let (pod, claim) =
 			tokio::try_join!(self.kube.get(&pod_name), self.kube.get_claim(&claim_name))
 				.map_err(|_| unavailable())?;
@@ -581,7 +589,7 @@ impl Controller {
 			|| placement["pod_id"] != incarnation["pod_id"]
 			|| placement["pod_generation"] != incarnation["pod_generation"]
 			|| placement["layer_id"] != json!(request.layer_id)
-			|| pod_claim_name(&pod) != Some(&claim_name)
+			|| pod_claim_name(&pod).as_deref() != Some(claim_name.as_str())
 			|| claim.metadata.deletion_timestamp.is_some()
 			|| claim.metadata.uid.as_ref() != Some(&request.claim_uid)
 		{

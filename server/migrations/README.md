@@ -1,5 +1,13 @@
 # Aidash native migration history
 
+For ADR 0268, `execution/0336_runner_journal_schema` (after
+`execution/0335_journal_maintenance`) creates the dedicated `runner` schema,
+revokes public schema access, and creates `runner.leader_leases`,
+`runner.journal_entries`, and `runner.allocation_receipts` with partial indexes
+for pending and active receipts. The step uses raw SQL because Reinhardt has no
+typed operation for creating a schema outside `public` or revoking `PUBLIC`
+schema privileges. Reversal drops the indexes, tables, and `runner` schema.
+
 For #1981 (ADR 0241, ADR 0242), `knowledge/0088_retire_legacy_hindsight` (after
 `knowledge/0087_memory_reconciliation_state` and
 `execution/0335_journal_maintenance`) drops the tables of the retired Hindsight

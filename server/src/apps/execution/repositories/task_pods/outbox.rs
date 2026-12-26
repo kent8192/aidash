@@ -261,6 +261,21 @@ async fn snapshot_head(tx: &mut dyn TransactionExecutor, slot: &Slot) -> Result<
 			outstanding.entry(checkpoint).or_insert(peer.id);
 		}
 	}
+	if slot.layer.state == LayerState::Saving {
+		let final_key = CheckpointKey::Final(slot.layer.task_generation);
+		if let Some(id) = slot
+			.checkpoints
+			.iter()
+			.find(|c| {
+				c.key == final_key
+					&& c.requested && c.state
+					== aidash_domain::scratch::lifecycle::CheckpointState::Pending
+			})
+			.and_then(|c| outstanding.get(&c.key).copied())
+		{
+			return Ok(Some(id));
+		}
+	}
 	Ok(slot
 		.checkpoints
 		.iter()
@@ -453,6 +468,7 @@ async fn settle(store: &Store, row: &TaskLayerCommand, outcome: Outcome) -> Resu
 	}
 	let Some(mut current) = owned(&mut *tx, row).await? else {
 		// A late answer must not complete another worker's delivery.
+		tx.rollback().await?;
 		return Ok(settled);
 	};
 	match outcome {
@@ -845,19 +861,14 @@ async fn run_layer_with_outside(
 			};
 			let runner = crate::bootstrap::operation_runner(store)?;
 			match runner.quiesce_layer(outside, &placement).await {
+				// Under ADR 0268, quiescing freezes command admission on the idle
+				// live Pod without deleting its ephemeral volume. Transitioning
+				// to Wait drives the pre-stop checkpoint guard (Final snapshot
+				// from the live Pod -> StopPod -> DeleteVolume -> Stowed) so the
+				// next Stint rebases from the saved Checkpoint Tree.
 				Ok(true) => Ok(Outcome::Answered(Some(Answer::Layer(
 					layer_id,
-					Event::Observed(Observation {
-						pod_id: pod.map(|p| p.id),
-						task_layer_id: Some(layer_id),
-						pod_generation: Some(*pod_generation),
-						task_generation: Some(slot.layer.task_generation),
-						observed_at: Utc::now(),
-						kind: ObservationKind::PodGone {
-							uid: pod.and_then(|p| p.uid.clone()).unwrap_or_default(),
-							reason: PodEndReason::Stopped,
-						},
-					}),
+					Event::Wait,
 				)))),
 				Ok(false) => Ok(Outcome::Answered(None)),
 				Err(error) if refused(&error, ExecutionPodErrorCode::StaleGeneration) => {

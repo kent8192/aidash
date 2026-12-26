@@ -53,7 +53,15 @@ async fn missing_volume_runner(
 					.next()
 					.and_then(|line| line.split_whitespace().nth(1))
 					.unwrap_or("");
-				let mode = if path.contains("/layer/checkpoint") {
+				let mode = if path.contains("/pods/stop") {
+					let body = json!({"stopped": true, "gone": true}).to_string();
+					let response = format!(
+						"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+						body.len()
+					);
+					let _ = stream.write_all(response.as_bytes()).await;
+					return;
+				} else if path.contains("/layer/checkpoint") {
 					*checkpoint_mode.lock().unwrap()
 				} else if path.contains("/layer/release") {
 					*release_mode.lock().unwrap()
@@ -137,24 +145,11 @@ async fn ended_layer_with_saved_stint_recovers_missing_volume_and_keeps_blob_unt
 	assert_eq!(stint_cp.state, CheckpointState::Saved);
 	let saved_digest = stint_cp.digest.unwrap().parse::<Digest>().unwrap();
 
-	// Now the volume vanishes while ending and taking the Final snapshot.
+	// Now the volume vanishes while ending and taking the Final snapshot from the live Pod.
 	*checkpoint_mode.lock().unwrap() = MissingVolumeReply::LayerGone;
 	rig.end_task(task).await;
 	rig.step(layer, Event::TaskEnded { stop_at: now }, now)
 		.await;
-	rig.step(
-		layer,
-		observed(
-			&placed,
-			ObservationKind::PodGone {
-				uid: "uid-1".into(),
-				reason: PodEndReason::Stopped,
-			},
-			now,
-		),
-		now,
-	)
-	.await;
 	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Saving);
 
 	// Pass 1: TakeSnapshot hits 409 layer_gone -> Recovering + VerifyCopy.
@@ -167,7 +162,8 @@ async fn ended_layer_with_saved_stint_recovers_missing_volume_and_keeps_blob_unt
 			.any(|c| matches!(c, Command::VerifyCopy { .. }))
 	);
 
-	// Pass 2: VerifyCopy sees saved_digest present -> Released(Saved) + ReturnReservation.
+	// Pass 2: StopPod + VerifyCopy see saved_digest present -> Released(Saved) + ReturnReservation.
+	outbox::run(&rig.store).await.unwrap();
 	outbox::run(&rig.store).await.unwrap();
 	let slot = rig.slot(layer).await;
 	assert_eq!(slot.layer.state, LayerState::Released);
@@ -213,6 +209,10 @@ async fn ended_layer_with_saved_stint_recovers_missing_volume_and_keeps_blob_unt
 			.render();
 		assert!(notice.contains("The Task Layer volume is missing."));
 		assert!(notice.contains("No saved tree is readable."));
+		tx.commit().await.unwrap();
+	}
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		inspection::purge(&mut tx, rig.space, task, false)
 			.await
 			.unwrap();
@@ -270,19 +270,6 @@ async fn runner_unavailability_on_snapshot_keeps_reservation_and_saved_checkpoin
 	rig.end_task(task).await;
 	rig.step(layer, Event::TaskEnded { stop_at: now }, now)
 		.await;
-	rig.step(
-		layer,
-		observed(
-			&placed,
-			ObservationKind::PodGone {
-				uid: "uid-1".into(),
-				reason: PodEndReason::Stopped,
-			},
-			now,
-		),
-		now,
-	)
-	.await;
 
 	outbox::run(&rig.store).await.unwrap();
 	let slot = rig.slot(layer).await;
@@ -499,24 +486,20 @@ async fn delete_volume_returning_layer_gone_completes_release(#[future] database
 	rig.end_task(task).await;
 	rig.step(layer, Event::TaskEnded { stop_at: now }, now)
 		.await;
-	rig.step(
-		layer,
-		observed(
-			&placed,
-			ObservationKind::PodGone {
-				uid: "uid-1".into(),
-				reason: PodEndReason::Stopped,
-			},
-			now,
-		),
-		now,
-	)
-	.await;
 	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Saving);
 
-	// Pass 1: Final TakeSnapshot succeeds -> Releasing with DeleteVolume.
+	// Pass 1: Final TakeSnapshot succeeds -> Releasing with StopPod.
 	outbox::run(&rig.store).await.unwrap();
 	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Releasing);
+	assert!(
+		rig.commands(layer)
+			.await
+			.iter()
+			.any(|c| matches!(c, Command::StopPod { .. }))
+	);
+
+	// Pass 2: StopPod confirms PodGone -> DeleteVolume queued.
+	outbox::run(&rig.store).await.unwrap();
 	assert!(
 		rig.commands(layer)
 			.await
@@ -524,7 +507,7 @@ async fn delete_volume_returning_layer_gone_completes_release(#[future] database
 			.any(|c| matches!(c, Command::DeleteVolume { .. }))
 	);
 
-	// Pass 2: DeleteVolume hits 409 layer_gone -> Released(Saved), reservation freed.
+	// Pass 3: DeleteVolume hits 409 layer_gone -> Released(Saved), reservation freed.
 	outbox::run(&rig.store).await.unwrap();
 	let released = rig.slot(layer).await;
 	assert_eq!(released.layer.state, LayerState::Released);

@@ -107,5 +107,13 @@ BEGIN
     END IF;
     EXECUTE format('GRANT %s ON TABLE public.%I TO %I', g.privileges, g.rel, g.role_name);
   END LOOP;
+  -- Least-privilege access for aidash-runner restricted strictly to schema runner
+  -- (ADR 0268): zero grants on public or tenant tables.
+  IF to_regnamespace('runner') IS NOT NULL
+     AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aidash_runner') THEN
+    REVOKE ALL ON SCHEMA runner FROM PUBLIC;
+    GRANT USAGE ON SCHEMA runner TO aidash_runner;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA runner TO aidash_runner;
+  END IF;
 END
 $grants$;

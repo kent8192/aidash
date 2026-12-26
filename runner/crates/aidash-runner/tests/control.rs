@@ -296,9 +296,12 @@ async fn server_requests_through_tcp() {
 	journal_receipt(root.path());
 	let cluster = Cluster::default();
 	let server = Server::start(&cluster, root.path()).await;
-	// The corpus names one claim that no Pod has mounted yet.
+	// The corpus names one Pod-owned ephemeral claim UID (`...0015`) for both
+	// generation 1 and generation 2 in the fixture choreography.
 	let claim = wire(&response("pod_ensure"))["claim"].clone();
 	let claim = claim.as_str().unwrap();
+	let next_claim = wire(&response("pod_ensure_next_generation"))["claim"].clone();
+	let next_claim = next_claim.as_str().unwrap();
 	let release = &request("layer_release")["body"];
 	cluster.put_claim(
 		serde_json::from_value(json!({
@@ -348,11 +351,22 @@ async fn server_requests_through_tcp() {
 				}
 			}
 			"layer_prune" => cluster.bind(claim),
-			"layer_release" => mounted = cluster.claim(claim),
-			// The next generation names the claim the corpus released before.
+			"pod_stop" => mounted = cluster.claim(claim),
+			// Simulate a claim still awaiting CSI finalizer cleanup after pod_stop
+			// so the corpus exercises explicit layer_release confirmation.
+			"layer_release" => {
+				assert!(cluster.claim(claim).is_none());
+				let mut lingering = mounted.clone().unwrap();
+				lingering.metadata.owner_references = None;
+				cluster.put_claim(lingering);
+			}
+			// The next generation runs on its own Pod-owned ephemeral claim.
 			"pod_ensure_next_generation" => {
 				assert!(cluster.claim(claim).is_none());
-				cluster.put_claim(mounted.take().unwrap());
+				let mut next = mounted.take().unwrap();
+				next.metadata.name = Some(next_claim.to_owned());
+				next.metadata.owner_references = None;
+				cluster.put_claim(next);
 			}
 			_ => {}
 		}
@@ -2012,13 +2026,14 @@ async fn task_pod_observations_reports_snapshot_generations_and_pod_gone() {
 		assert!(relisted["base"][key].is_null(), "{key}");
 	}
 
-	// The end of the Pod is an event that names its UID and generations.
+	// The end of the Pod is an event that names its UID and generations, and
+	// Kubernetes garbage-collects its Pod-owned ephemeral claim (ADR 0268).
 	cluster.evict(pod_name);
 	let third = restarted
 		.call(&since(&second["boot"], &second["next"]), None)
 		.await;
 	assert_eq!(third["snapshot"]["pods"], json!([]));
-	assert_eq!(third["snapshot"]["volumes"][0]["claim_uid"], claim_uid);
+	assert_eq!(third["snapshot"]["volumes"], json!([]));
 	let events = third["observations"].as_array().unwrap();
 	assert_eq!(events.len(), 1, "{events:?}");
 	assert_eq!(events[0]["kind"], "pod_gone");

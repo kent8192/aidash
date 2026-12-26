@@ -1,4 +1,7 @@
-use aidash_runner::{Auth, Controller, kube_transport::Pods, serve, telemetry};
+use aidash_runner::{
+	Auth, Controller, PostgresJournal, PostgresJournalConfig, kube_transport::Pods, serve,
+	telemetry,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{env, fs, path::PathBuf, sync::Arc};
@@ -48,7 +51,12 @@ fn configuration() -> Result<Value> {
 
 async fn run() -> Result<()> {
 	let config = configuration()?;
-	let root = PathBuf::from(config["journal"].as_str().context("missing journal")?);
+	let pg_config = PostgresJournalConfig::from_env()?;
+	let root = match config["journal"].as_str() {
+		Some(path) if !path.is_empty() => PathBuf::from(path),
+		_ if pg_config.is_some() => PathBuf::from("/tmp/aidash-runner-journal"),
+		_ => anyhow::bail!("missing journal (or DATABASE_URL for PostgreSQL Runner journal)"),
+	};
 	let host = config["listen_host"]
 		.as_str()
 		.context("missing listen_host")?;
@@ -60,12 +68,25 @@ async fn run() -> Result<()> {
 	let namespace = config["namespace"].as_str().context("missing namespace")?;
 	let kube = Pods::new(kube::Client::try_default().await?, namespace);
 	let listener = tokio::net::TcpListener::bind((host, port)).await?;
-	let controller = Arc::new(Controller::new(Arc::new(kube), root, config));
+	let mut controller = Controller::new(Arc::new(kube), root, config);
+	let pg_store = match pg_config {
+		Some(pg_cfg) => {
+			let store = PostgresJournal::start(pg_cfg)?;
+			controller = controller.with_postgres_journal(store.clone());
+			Some(store)
+		}
+		None => None,
+	};
+	let controller = Arc::new(controller);
 	controller.initialize().await?;
 	let watcher = controller.clone();
 	tokio::spawn(async move { watcher.monitor().await });
 	let dir = env::var_os("AIDASH_WORKLOAD_DIR").unwrap_or_else(|| "/run/aidash/workload".into());
-	serve(listener, Auth::Workload(dir.into()), controller).await
+	let served = serve(listener, Auth::Workload(dir.into()), controller).await;
+	if let Some(store) = pg_store {
+		store.release_lease();
+	}
+	served
 }
 
 fn main() -> Result<std::process::ExitCode> {

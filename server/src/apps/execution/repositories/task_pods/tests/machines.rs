@@ -612,12 +612,48 @@ async fn task_end_drains_the_pod_at_its_stop_time_and_every_step_round_trips(
 	.await;
 	let at = rig.step(layer, Event::Tick, stop_at).await;
 	assert_eq!(at.step.slot.pod.as_ref().unwrap().state, PodState::Draining);
+	assert_eq!(at.step.slot.layer.state, LayerState::Saving);
+	assert!(
+		!rig.commands(layer)
+			.await
+			.iter()
+			.any(|c| matches!(c, Command::StopPod { .. })),
+		"pre-stop checkpoint guard holds the live Pod until Final saves (ADR 0268)"
+	);
+	let key = at
+		.step
+		.commands
+		.iter()
+		.find_map(|c| match c {
+			Command::TakeSnapshot { checkpoint, .. } => Some(*checkpoint),
+			_ => None,
+		})
+		.expect("the final copy is taken from the live Draining Pod");
+	let saved = rig
+		.step(
+			layer,
+			Event::Observed(Observation {
+				pod_id: None,
+				task_layer_id: Some(layer),
+				pod_generation: None,
+				task_generation: Some(at.step.slot.layer.task_generation),
+				observed_at: stop_at,
+				kind: ObservationKind::SnapshotUploaded {
+					checkpoint: key,
+					digest: Digest::from_bytes([3; 32]).to_string(),
+					bytes: 10,
+				},
+			}),
+			stop_at,
+		)
+		.await;
+	assert_eq!(saved.step.slot.layer.state, LayerState::Releasing);
 	assert!(
 		rig.commands(layer)
 			.await
 			.iter()
 			.any(|c| matches!(c, Command::StopPod { .. })),
-		"the drain stops the Pod from the outbox"
+		"StopPod fires once the final checkpoint is saved"
 	);
 	let gone = rig
 		.step(
@@ -633,35 +669,6 @@ async fn task_end_drains_the_pod_at_its_stop_time_and_every_step_round_trips(
 			stop_at,
 		)
 		.await;
-	assert_eq!(gone.step.slot.layer.state, LayerState::Saving);
-	let key = gone
-		.step
-		.commands
-		.iter()
-		.find_map(|c| match c {
-			Command::TakeSnapshot { checkpoint, .. } => Some(*checkpoint),
-			_ => None,
-		})
-		.expect("the final copy is taken once no sandbox writes");
-	let saved = rig
-		.step(
-			layer,
-			Event::Observed(Observation {
-				pod_id: None,
-				task_layer_id: Some(layer),
-				pod_generation: None,
-				task_generation: Some(gone.step.slot.layer.task_generation),
-				observed_at: stop_at,
-				kind: ObservationKind::SnapshotUploaded {
-					checkpoint: key,
-					digest: Digest::from_bytes([3; 32]).to_string(),
-					bytes: 10,
-				},
-			}),
-			stop_at,
-		)
-		.await;
-	assert_eq!(saved.step.slot.layer.state, LayerState::Releasing);
 	let released = rig
 		.step(
 			layer,
@@ -669,7 +676,7 @@ async fn task_end_drains_the_pod_at_its_stop_time_and_every_step_round_trips(
 				pod_id: None,
 				task_layer_id: Some(layer),
 				pod_generation: None,
-				task_generation: Some(saved.step.slot.layer.task_generation),
+				task_generation: Some(gone.step.slot.layer.task_generation),
 				observed_at: stop_at,
 				kind: ObservationKind::VolumeGone {
 					claim_uid: Some("claim-1".into()),
@@ -1324,6 +1331,33 @@ async fn a_thread_wipe_waits_for_a_saving_volume_and_a_stowed_copy(
 	let error = wipe().await;
 	assert!(error.contains("is saving with its volume"), "{error}");
 
+	let key = saving
+		.step
+		.commands
+		.iter()
+		.find_map(|c| match c {
+			Command::TakeSnapshot { checkpoint, .. } => Some(*checkpoint),
+			_ => None,
+		})
+		.expect("the stow copy is taken from the live Draining Pod");
+	let saved = rig
+		.step(
+			layer,
+			Event::Observed(Observation {
+				pod_id: None,
+				task_layer_id: Some(layer),
+				pod_generation: None,
+				task_generation: Some(saving.step.slot.layer.task_generation),
+				observed_at: now,
+				kind: ObservationKind::SnapshotUploaded {
+					checkpoint: key,
+					digest: Digest::from_bytes([4; 32]).to_string(),
+					bytes: 10,
+				},
+			}),
+			now,
+		)
+		.await;
 	let gone = rig
 		.step(
 			layer,
@@ -1338,36 +1372,10 @@ async fn a_thread_wipe_waits_for_a_saving_volume_and_a_stowed_copy(
 			now,
 		)
 		.await;
-	let key = gone
-		.step
-		.commands
-		.iter()
-		.find_map(|c| match c {
-			Command::TakeSnapshot { checkpoint, .. } => Some(*checkpoint),
-			_ => None,
-		})
-		.expect("the stow copy is taken once no sandbox writes");
-	let stowed = rig
-		.step(
-			layer,
-			Event::Observed(Observation {
-				pod_id: None,
-				task_layer_id: Some(layer),
-				pod_generation: None,
-				task_generation: Some(gone.step.slot.layer.task_generation),
-				observed_at: now,
-				kind: ObservationKind::SnapshotUploaded {
-					checkpoint: key,
-					digest: Digest::from_bytes([4; 32]).to_string(),
-					bytes: 10,
-				},
-			}),
-			now,
-		)
-		.await;
-	// The volume goes once the copy is saved; the copy stays.
-	let stowed = if stowed.step.slot.layer.state == LayerState::Stowed {
-		stowed
+	// The volume goes once the copy is saved and the Pod stops; the copy stays.
+	let _ = saved;
+	let stowed = if gone.step.slot.layer.state == LayerState::Stowed {
+		gone
 	} else {
 		rig.step(
 			layer,
@@ -1375,7 +1383,7 @@ async fn a_thread_wipe_waits_for_a_saving_volume_and_a_stowed_copy(
 				pod_id: None,
 				task_layer_id: Some(layer),
 				pod_generation: None,
-				task_generation: Some(stowed.step.slot.layer.task_generation),
+				task_generation: Some(gone.step.slot.layer.task_generation),
 				observed_at: now,
 				kind: ObservationKind::VolumeGone {
 					claim_uid: Some("claim-1".into()),

@@ -1,10 +1,11 @@
-//! Real PostgreSQL contract: independent native replicas cannot silently repin a lost journal.
+//! Real PostgreSQL contract: Active-Standby Runner failover updates the
+//! recorded Deployment runner instance without blocking receipt delivery (ADR 0268).
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 
 #[rstest::rstest]
 #[tokio::test]
-async fn two_native_replicas_and_a_restart_retain_the_first_trusted_runner_instance(
+async fn runner_failover_updates_the_recorded_instance_across_replicas(
 	#[future] database: DatabaseFixture,
 ) {
 	let database = database.await;
@@ -18,24 +19,20 @@ async fn two_native_replicas_and_a_restart_retain_the_first_trusted_runner_insta
 		confirm(&first_replica, &deployment, one),
 		confirm(&second_replica, &deployment, two),
 	);
-	assert_ne!(
-		first.is_ok(),
-		second.is_ok(),
-		"exactly one first pin wins CAS"
-	);
-	let (winner, rejected) = if first.is_ok() {
-		(one, two)
-	} else {
-		(two, one)
-	};
+	assert!(first.is_ok(), "first replica records runner instance");
+	assert!(second.is_ok(), "second replica records runner instance");
 	drop(first_replica);
 	drop(second_replica);
 	let restarted = database.pool().await;
-	confirm(&restarted, &deployment, winner).await.unwrap();
-	assert!(matches!(
-		confirm(&restarted, &deployment, rejected).await,
-		Err(Error::Internal(_))
-	));
-	// A failure cannot mutate the first pin; it remains recoverable by restoring that journal.
-	confirm(&restarted, &deployment, winner).await.unwrap();
+	confirm(&restarted, &deployment, two).await.unwrap();
+	let replacement = Uuid::new_v4();
+	confirm(&restarted, &deployment, replacement).await.unwrap();
+	let stored: Uuid = sqlx::query_scalar(
+		"SELECT runner_instance FROM runner_allocation_journals WHERE deployment = $1",
+	)
+	.bind(deployment.as_str())
+	.fetch_one(database.pool().await.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(stored, replacement);
 }

@@ -21,7 +21,8 @@ pub struct Controller {
 	pub(crate) global_root: PathBuf,
 	pub(crate) config: Value,
 	pub(crate) probe: Arc<OnceLock<Probe>>,
-	pub(crate) index: Arc<OnceLock<allocation::Index>>,
+	pub(crate) index: Arc<std::sync::Mutex<Option<Arc<allocation::Index>>>>,
+	pub(crate) postgres_journal: Option<Arc<crate::journal::postgres::PostgresJournal>>,
 	pub(crate) external_state: Arc<external_agent::State>,
 	pub(crate) external_lock: Lock,
 	pub(crate) disposable_profiles: bool,
@@ -57,6 +58,7 @@ impl Controller {
 			config,
 			probe: Default::default(),
 			index: Default::default(),
+			postgres_journal: None,
 			external_state: Default::default(),
 			external_lock: Default::default(),
 			disposable_profiles: false,
@@ -73,6 +75,7 @@ impl Controller {
 			verified: Default::default(),
 		}
 	}
+
 	/// Let External Agent jobs run on copies of a profile, which lose the sessions
 	/// made on them. Only the tests of the copy mechanism call this: no setting
 	/// reaches it, so a deployment keeps every session (ADR 0252).
@@ -80,6 +83,22 @@ impl Controller {
 	pub fn with_disposable_profiles(mut self) -> Self {
 		self.disposable_profiles = true;
 		self
+	}
+	/// Attach the PostgreSQL-backed journal and Active-Standby leader lease
+	/// (ADR 0268).
+	pub fn with_postgres_journal(
+		mut self,
+		postgres: Arc<crate::journal::postgres::PostgresJournal>,
+	) -> Self {
+		crate::journal::register_postgres(&self.global_root, &postgres);
+		self.postgres_journal = Some(postgres);
+		self
+	}
+
+	pub fn is_leader_active(&self) -> bool {
+		self.postgres_journal
+			.as_ref()
+			.is_none_or(|pg| pg.is_leader())
 	}
 	pub(crate) fn image_source(&self) -> Reply<&str> {
 		self.resolved_image_source
@@ -194,9 +213,10 @@ impl Controller {
 		})
 	}
 	pub(crate) fn admitted(&self) -> bool {
-		self.verified.get() == Some(&true)
+		self.is_leader_active() && self.verified.get() == Some(&true)
 	}
-	pub async fn initialize(&self) -> anyhow::Result<()> {
+
+	async fn activate_leader(&self) -> anyhow::Result<()> {
 		self.index()
 			.map_err(|_| anyhow::anyhow!("cannot acquire Runner journal"))?;
 		self.verified
@@ -216,13 +236,70 @@ impl Controller {
 				supervised && recovered && proven
 			})
 			.await;
+		self.recover_finalized_allocations().await;
 		Ok(())
 	}
+
+	pub async fn initialize(&self) -> anyhow::Result<()> {
+		if let Some(pg) = &self.postgres_journal {
+			match pg.acquire_or_renew_lease() {
+				Ok(lease) if lease.acquired => {
+					pg.hydrate_into(&self.global_root)?;
+					self.reset_index();
+					self.activate_leader().await?;
+				}
+				Ok(_) => {
+					tracing::info!(
+						"aidash-runner starting in standby mode; leader lease held by peer"
+					);
+				}
+				Err(err) => {
+					tracing::warn!(%err, "aidash-runner initial leader lease check deferred; staying standby");
+				}
+			}
+			return Ok(());
+		}
+		self.activate_leader().await
+	}
+
 	pub async fn monitor(&self) {
-		let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+		let period = if self.postgres_journal.is_some() {
+			std::time::Duration::from_secs(5)
+		} else {
+			std::time::Duration::from_secs(10)
+		};
+		let mut interval = tokio::time::interval(period);
 		interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 		loop {
 			interval.tick().await;
+			if let Some(pg) = &self.postgres_journal {
+				match pg.acquire_or_renew_lease() {
+					Ok(lease) if lease.acquired => {
+						if lease.newly_acquired {
+							tracing::info!(
+								epoch = lease.epoch,
+								instance = %lease.runner_instance,
+								"aidash-runner acquired leader lease"
+							);
+							if let Err(err) = pg.hydrate_into(&self.global_root) {
+								tracing::warn!(%err, "runner journal hydration failed; stepping down");
+								pg.release_lease();
+								continue;
+							}
+							self.reset_index();
+							if let Err(err) = self.activate_leader().await {
+								tracing::warn!(%err, "runner leader activation failed");
+								continue;
+							}
+						}
+					}
+					Ok(_) => continue,
+					Err(err) => {
+						tracing::warn!(%err, "runner leader lease renewal failed; waiting in standby");
+						continue;
+					}
+				}
+			}
 			tokio::join!(
 				self.monitor_tasks(),
 				self.observe_allocations(),
@@ -329,7 +406,18 @@ impl CapacityControl for Controller {
 }
 #[async_trait::async_trait]
 impl ControlPlane for Controller {
+	fn is_leader(&self) -> bool {
+		self.is_leader_active()
+	}
 	async fn health(&self) -> Reply<RunnerHealth> {
+		let instance = if self.is_leader_active() {
+			self.index()?.instance
+		} else {
+			self.postgres_journal
+				.as_ref()
+				.and_then(|pg| pg.runner_instance())
+				.unwrap_or_else(Uuid::nil)
+		};
 		Ok(RunnerHealth {
 			protocol: "aidash-runner/1".into(),
 			runtime_class: self.config["runtime_class"]
@@ -338,7 +426,7 @@ impl ControlPlane for Controller {
 				.into(),
 			image: self.config["image"].as_str().unwrap_or_default().into(),
 			maximum_seconds: self.config["maximum_seconds"].as_u64().unwrap_or(60),
-			instance: self.index()?.instance,
+			instance,
 			verified: self.admitted(),
 			probe: self.probe.get().cloned(),
 			python_verified: self.admitted(),

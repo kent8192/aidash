@@ -281,11 +281,11 @@ fn newer_checkpoints_and_pod_stops_leave_a_pending_tree_alone() {
 	assert_eq!(script.tree_state(C1), MaterializationState::Pending);
 	assert_eq!(script.tree_state(C2), MaterializationState::NotRequested);
 
-	// The parent Pod stops and the Layer is stowed.
+	// The parent Pod saves before stopping, and the Layer is stowed.
 	script.run(Event::Wait, 6);
-	script.stopped(7);
 	let key = script.final_key();
-	script.see(uploaded(key, "f1"), 8);
+	script.see(uploaded(key, "f1"), 7);
+	script.stopped(8);
 	script.see(ObservationKind::VolumeGone { claim_uid: None }, 9);
 	assert_eq!(script.slot.layer.state, LayerState::Stowed);
 	assert_eq!(script.tree_state(C1), MaterializationState::Pending);
@@ -327,9 +327,9 @@ fn a_hand_over_and_a_release_keep_a_pending_tree() {
 	let mut released = Script::running();
 	released.pending_tree(C1, 2);
 	released.run(Event::TaskEnded { stop_at: at(3) }, 3);
-	released.stopped(4);
 	let key = released.final_key();
-	released.see(uploaded(key, "f1"), 5);
+	released.see(uploaded(key, "f1"), 4);
+	released.stopped(5);
 	released.see(
 		ObservationKind::VolumeGone {
 			claim_uid: Some("c1".into()),
@@ -398,7 +398,13 @@ fn recovering_with_pending_tree() -> (Script, CheckpointKey, Uuid) {
 	let stint = script.id_of(key);
 	assert_eq!(script.request(stint, 3), None);
 	script.run(Event::TaskEnded { stop_at: at(4) }, 4);
-	script.stopped(5);
+	script.see(
+		ObservationKind::PodGone {
+			uid: "u1".into(),
+			reason: PodEndReason::Oom,
+		},
+		5,
+	);
 	script.see(
 		ObservationKind::VolumeGone {
 			claim_uid: Some("c1".into()),
@@ -513,27 +519,16 @@ fn maintenance_requeues_only_a_pending_tree() {
 #[test]
 fn a_final_copy_materializes_once_the_seam_names_it() {
 	let mut script = Script::running();
-	script.run(Event::TaskEnded { stop_at: at(2) }, 2);
-	script.run(Event::Tick, 2);
-	// The reducer creates a final copy unnamed; the seam gives it its row id.
-	let stopped = next(
-		&script.slot,
-		&observed(
-			&script.slot,
-			ObservationKind::TerminationConfirmed { uid: "u1".into() },
-		),
-		at(3),
-	)
-	.unwrap();
-	// The stop advances the Task generation, so the final copy is keyed by
-	// the new one.
-	let key = CheckpointKey::Final(stopped.slot.layer.task_generation);
-	let created = stopped.slot.checkpoints.iter().find(|c| c.key == key);
+	// The reducer creates a final copy unnamed as soon as the Pod enters
+	// Draining for the pre-stop checkpoint guard; the seam gives it its row id.
+	let saving = next(&script.slot, &Event::TaskEnded { stop_at: at(2) }, at(2)).unwrap();
+	let key = CheckpointKey::Final(saving.slot.layer.task_generation);
+	let created = saving.slot.checkpoints.iter().find(|c| c.key == key);
 	assert_eq!(created.map(|c| c.id), Some(None));
-	script.stopped(3);
-	script.see(uploaded(key, "f1"), 4);
+	script.run(Event::TaskEnded { stop_at: at(2) }, 2);
+	script.see(uploaded(key, "f1"), 3);
 	let id = script.id_of(key);
-	assert_eq!(script.request(id, 5), None);
+	assert_eq!(script.request(id, 4), None);
 	assert_eq!(
 		script.commands,
 		[Command::MaterializeCheckpoint { checkpoint_id: id }]

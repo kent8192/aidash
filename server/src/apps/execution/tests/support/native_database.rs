@@ -293,10 +293,12 @@ pub fn database(postgres_container: PostgresFuture, temp_dir: TempDir) -> Databa
 				.await
 				.expect("migrations are idempotent");
 		assert!(repeated.applied.is_empty());
-		let connection =
-			BackendConnection::connect_postgres_with_pool_size(&logins.server_url, Some(12))
-				.await
-				.expect("connect Reinhardt to the isolated test database as the server");
+		// The server's own pool: its `after_release` hook confirms that a
+		// dropped or cancelled transaction has ended when the connection
+		// returns to the pool, which `DrainSupervisor` waits for (ADR 0234).
+		let connection = aidash_server::database::runtime::connect(&logins.server_url, 12)
+			.await
+			.expect("connect Reinhardt to the isolated test database as the server");
 		// The lease is the fixture's own handle for seeding and inspecting rows of
 		// every Tenant, so its sessions hold the test-fixture Deployment Scope.
 		// The connection stays strict: server code under test opens its own scopes.
