@@ -15,9 +15,10 @@ import time
 import uuid
 
 from golden_path import (
-    ROOT, api_request, approve, approve_fixture_external_requests, completed_run, default_node, latest_task_run,
-    approve_fixture_tool_calls, completion_messages, entity, open_agent_thread, reconcile_uncertain_http,
-    researcher_address, tenant_subject, tool_binding, tool_descriptor, wait_for,
+    ROOT, api_request, approve, approve_fixture_external_requests, approve_fixture_tool_calls,
+    capture_pre_interruption_actix, completion_messages, default_node, entity, open_agent_thread,
+    reconcile_uncertain_http, researcher_address, tenant_subject, tool_binding, tool_descriptor,
+    verify_actix_recovery, wait_for,
 )
 from administrator_fixture import administrator_command, administrator_identity, token_from_output
 from cluster_runtime import fixture_runtime
@@ -65,6 +66,37 @@ def start_research(base, token, node):
     opened = open_agent_thread(base, token, node, "Cluster recovery acceptance",
                                "Compare Rust web frameworks", "coordinator")
     return opened["id"]
+
+
+def interrupt_and_recover_actix(base, thread, token, fixture_status, interrupt_worker):
+    """Capture the original Actix Run and completed siblings while held, interrupt the worker, then verify recovery."""
+    # The fixture holds the Actix HTTP response unboundedly until the worker is killed,
+    # so capture both completed siblings and the original Actix Run ID before interruption.
+    before_status = wait_for(
+        lambda: status if (status := fixture_status())["remote_effect_started"] else None,
+        timeout=300,
+        label="Actix external effect",
+    )
+    actix, before, before_actix_key = capture_pre_interruption_actix(
+        base, thread, before_status["effects"], token
+    )
+    interrupt_worker()
+    reconciled_key = reconcile_uncertain_http(
+        base, before["id"], lambda: fixture_status()["effects"], token
+    )
+
+    def complete():
+        value = api_request(base, f"/api/threads/{thread}", token=token)
+        return value if len(value["tasks"]) == 4 and all(t["status"] == "COMPLETED" for t in value["tasks"]) else False
+
+    snapshot = wait_for(complete, timeout=600, label="cluster golden path")
+    after_status = fixture_status()
+    recovered = verify_actix_recovery(
+        base, actix["id"], before["id"], before_actix_key, reconciled_key,
+        after_status["effects"], after_status["requests"], token,
+    )
+    assert len(completion_messages(snapshot)) == 4
+    return snapshot, recovered
 
 
 def main():
@@ -186,34 +218,18 @@ def main():
         approval_thread = threading.Thread(target=approve_calls, daemon=True)
         approval_thread.start()
         thread = start_research(base_a, token, node_name)
-        # Poll the fixture independently of subject state reads: those can take
-        # longer than the held HTTP result, so kill before looking up the Run.
-        wait_for(lambda: api_request(fixture_url, "/status")["remote_effect_started"], timeout=300, label="Actix external effect")
-        pods = json.loads(kube("get", "pods", "-l", "app.kubernetes.io/instance=ops-a,app.kubernetes.io/component=worker", "-o", "json"))["items"]
-        assert len(pods) == 1
-        kube("delete", "pod", pods[0]["metadata"]["name"], "--grace-period=0", "--force", "--wait=false")
-        kube("scale", "deployment/ops-a-aidash-worker", "--replicas=3")
-        kube("scale", "deployment/ops-a-aidash-server", "--replicas=2")
-        print("Killed Node A worker after effect; scaled workers to three and servers to two", flush=True)
-        tasks = api_request(base_a, f"/api/threads/{thread}", token=token)["tasks"]
-        assert {"Axum", "Rocket"} <= {task["title"] for task in tasks if task["status"] == "COMPLETED"}
-        actix = next(task for task in tasks if task["title"] == "Actix")
-        before = latest_task_run(base_a, actix["id"], token)
-        assert before is not None, "The Actix task must have a Run"
-        reconciled_key = reconcile_uncertain_http(base_a, before["id"], lambda: api_request(fixture_url, "/status")["effects"], token)
 
-        def complete():
-            value = api_request(base_a, f"/api/threads/{thread}", token=token)
-            return value if len(value["tasks"]) == 4 and all(t["status"] == "COMPLETED" for t in value["tasks"]) else False
+        def interrupt_worker():
+            pods = json.loads(kube("get", "pods", "-l", "app.kubernetes.io/instance=ops-a,app.kubernetes.io/component=worker", "-o", "json"))["items"]
+            assert len(pods) == 1
+            kube("delete", "pod", pods[0]["metadata"]["name"], "--grace-period=0", "--force", "--wait=false")
+            kube("scale", "deployment/ops-a-aidash-worker", "--replicas=3")
+            kube("scale", "deployment/ops-a-aidash-server", "--replicas=2")
+            print("Killed Node A worker after effect; scaled workers to three and servers to two", flush=True)
 
-        snapshot = wait_for(complete, timeout=600, label="cluster golden path")
-        recovered = wait_for(lambda: completed_run(base_a, before["id"], token), label="same research run")
-        assert recovered["id"] == before["id"]
-        assert len(completion_messages(snapshot)) == 4
-        effects = api_request(fixture_url, "/status")
-        assert len(effects["effects"]) == 3
-        assert effects["requests"][reconciled_key] == 1, "An uncertain Unsafe HTTP invocation must not be replayed automatically"
-        assert any(e["kind"] == "execution.recovered" and e["data"].get("run_id") == recovered["id"] for e in api_request(base_a, "/api/events", token=token)["events"])
+        snapshot, recovered = interrupt_and_recover_actix(
+            base_a, thread, token, lambda: api_request(fixture_url, "/status"), interrupt_worker
+        )
         assert not approval_errors, approval_errors
         approval_stop.set()
         approval_thread.join(timeout=5)

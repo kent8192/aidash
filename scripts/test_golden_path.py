@@ -171,6 +171,123 @@ class ClusterResearchTests(unittest.TestCase):
             with self.subTest(agents=agents), self.assertRaises(AssertionError):
                 golden_path.researcher_address({"agents": agents})
 
+    def test_cluster_interruption_captures_original_run_and_siblings_before_worker_kill(self):
+        events = []
+        interrupted = False
+        effects = {
+            "axum-k": {"topic": "Axum", "finding": "axum"},
+            "rocket-k": {"topic": "Rocket", "finding": "rocket"},
+            "actix-k": {"topic": "Actix", "finding": "actix"},
+        }
+        requests = {"axum-k": 1, "rocket-k": 1, "actix-k": 1}
+        status_polls = [
+            {"remote_effect_started": False, "effects": {"axum-k": effects["axum-k"], "rocket-k": effects["rocket-k"]}, "requests": {"axum-k": 1, "rocket-k": 1}},
+            {"remote_effect_started": True, "effects": dict(effects), "requests": dict(requests)},
+        ]
+
+        def fixture_status():
+            if status_polls:
+                return status_polls.pop(0)
+            return {"remote_effect_started": True, "effects": dict(effects), "requests": dict(requests)}
+
+        def interrupt_worker():
+            nonlocal interrupted
+            events.append("interrupt_worker")
+            interrupted = True
+
+        def fake_api(base, path, body=None, token=None):
+            events.append((path, interrupted))
+            if path == "/api/threads/thread-1":
+                if not interrupted:
+                    return {"tasks": [
+                        {"id": "root", "title": "Root", "status": "RUNNING"},
+                        {"id": "axum", "title": "Axum", "status": "COMPLETED"},
+                        {"id": "rocket", "title": "Rocket", "status": "COMPLETED"},
+                        {"id": "actix", "title": "Actix", "status": "RUNNING"},
+                    ], "messages": []}
+                return {
+                    "tasks": [
+                        {"id": task_id, "title": title, "status": "COMPLETED"}
+                        for task_id, title in (("root", "Root"), ("axum", "Axum"), ("rocket", "Rocket"), ("actix", "Actix"))
+                    ],
+                    "messages": [{"id": f"m-{i}", "completion": {"task_id": t}} for i, t in enumerate(("root", "axum", "rocket", "actix"))],
+                }
+            if path == "/api/tasks/actix/executions":
+                return {"items": [{"id": "orig-actix-run"}], "next_cursor": None}
+            if path == "/api/executions/orig-actix-run":
+                return {"run": {"id": "orig-actix-run", "phase": "COMPLETED"}}
+            if path == "/api/events":
+                return {"events": [{"kind": "execution.recovered", "data": {"run_id": "orig-actix-run"}}]}
+            self.fail(f"Unexpected path {path}")
+
+        with patch.object(golden_path, "api_request", side_effect=fake_api), \
+                patch.object(cluster_acceptance, "api_request", side_effect=fake_api), \
+                patch.object(cluster_acceptance, "reconcile_uncertain_http", return_value="actix-k") as reconcile, \
+                patch.object(golden_path.time, "sleep"):
+            snapshot, recovered = cluster_acceptance.interrupt_and_recover_actix(
+                "http://server", "thread-1", "subject-token", fixture_status, interrupt_worker
+            )
+
+        self.assertEqual(recovered["id"], "orig-actix-run")
+        self.assertEqual(len(snapshot["tasks"]), 4)
+        reconcile.assert_called_once()
+        self.assertEqual(reconcile.call_args.args[1], "orig-actix-run")
+        kill_index = events.index("interrupt_worker")
+        self.assertEqual(events[:kill_index], [
+            ("/api/threads/thread-1", False),
+            ("/api/tasks/actix/executions", False),
+        ])
+
+    def test_cluster_interruption_rejects_replacement_run_or_incomplete_siblings(self):
+        effects = {
+            "axum-k": {"topic": "Axum"},
+            "rocket-k": {"topic": "Rocket"},
+            "actix-k": {"topic": "Actix"},
+        }
+        requests = {"axum-k": 1, "rocket-k": 1, "actix-k": 1}
+
+        with self.subTest("incomplete siblings before interruption"):
+            with patch.object(golden_path, "api_request", return_value={"tasks": [
+                {"id": "axum", "title": "Axum", "status": "COMPLETED"},
+                {"id": "rocket", "title": "Rocket", "status": "RUNNING"},
+                {"id": "actix", "title": "Actix", "status": "RUNNING"},
+            ]}):
+                with self.assertRaisesRegex(AssertionError, "Axum and Rocket completed"):
+                    golden_path.capture_pre_interruption_actix("http://server", "thread-1", effects, "tok")
+
+        with self.subTest("replacement execution created during interruption"):
+            def fake_api(_base, path, body=None, token=None):
+                if path == "/api/executions/orig-run":
+                    return {"run": {"id": "orig-run", "phase": "COMPLETED"}}
+                if path == "/api/tasks/actix/executions":
+                    return {"items": [{"id": "replacement-run"}, {"id": "orig-run"}], "next_cursor": None}
+                if path == "/api/events":
+                    return {"events": [{"kind": "execution.recovered", "data": {"run_id": "orig-run"}}]}
+                self.fail(f"Unexpected path {path}")
+
+            with patch.object(golden_path, "api_request", side_effect=fake_api):
+                with self.assertRaisesRegex(AssertionError, "replacement Actix execution"):
+                    golden_path.verify_actix_recovery(
+                        "http://server", "actix", "orig-run", "actix-k", "actix-k", effects, requests, "tok"
+                    )
+
+        with self.subTest("replayed external effect"):
+            def fake_api(_base, path, body=None, token=None):
+                if path == "/api/executions/orig-run":
+                    return {"run": {"id": "orig-run", "phase": "COMPLETED"}}
+                if path == "/api/tasks/actix/executions":
+                    return {"items": [{"id": "orig-run"}], "next_cursor": None}
+                if path == "/api/events":
+                    return {"events": [{"kind": "execution.recovered", "data": {"run_id": "orig-run"}}]}
+                self.fail(f"Unexpected path {path}")
+
+            with patch.object(golden_path, "api_request", side_effect=fake_api):
+                with self.assertRaisesRegex(AssertionError, "must not be replayed"):
+                    golden_path.verify_actix_recovery(
+                        "http://server", "actix", "orig-run", "actix-k", "actix-k",
+                        effects, {**requests, "actix-k": 2}, "tok",
+                    )
+
 
 class ResearchCrashFixtureTests(unittest.TestCase):
     def test_delegates_actix_only_after_both_sibling_tasks_complete(self):
