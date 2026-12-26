@@ -78,10 +78,14 @@ test("the requester can resume an impossible Goal from the Task detail", async (
     .getByRole("textbox", { name: "Goal", exact: true })
     .fill(rewrittenGoal);
   await page.getByRole("button", { name: "Save and resume" }).click();
-  await expect(page.getByText(rewrittenGoal, { exact: true })).toBeVisible();
-  expect(saved).toEqual([
-    { goal: rewrittenGoal, expected_revision: task.revision, resume: true },
-  ]);
+  await expect
+    .poll(() => saved)
+    .toEqual([
+      { goal: rewrittenGoal, expected_revision: task.revision, resume: true },
+    ]);
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByText(rewrittenGoal, { exact: true })).toBeVisible();
   expect(errors).toEqual([]);
 });
 
