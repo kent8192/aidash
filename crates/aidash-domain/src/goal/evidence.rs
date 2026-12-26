@@ -331,6 +331,30 @@ pub struct CommandResult {
 	pub runner_output_incomplete: bool,
 }
 
+#[derive(
+	Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PathChangeKind {
+	Added,
+	Modified,
+	Deleted,
+}
+
+#[derive(
+	Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+pub struct ChangedPath {
+	pub path: String,
+	pub change: PathChangeKind,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub added_lines: Option<u64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub deleted_lines: Option<u64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub byte_delta: Option<i64>,
+}
+
 #[derive(Default)]
 pub struct Evidence {
 	pub files: Vec<PublishedFile>,
@@ -339,6 +363,8 @@ pub struct Evidence {
 	pub outside_versions: Vec<OutsideVersion>,
 	/// Results aligned with the Goal's named commands, including missing calls.
 	pub commands: Vec<(String, Option<CommandResult>)>,
+	pub changed_paths: Vec<ChangedPath>,
+	pub omitted_changed_paths: usize,
 }
 
 impl Evidence {
@@ -405,11 +431,19 @@ impl Evidence {
 			("failed_publishes", failures),
 			("completion_attachments", serialize(&self.attachments)?),
 			("outside_versions", serialize(&self.outside_versions)?),
+			("changed_paths", serialize(&self.changed_paths)?),
 		];
-		let total: usize = lists.iter().map(|(_, entries)| entries.len()).sum();
+		let total: usize = lists
+			.iter()
+			.map(|(_, entries)| entries.len())
+			.sum::<usize>()
+			.saturating_add(self.omitted_changed_paths);
 		let mut block = json!({"and_more": format!("and {total} more")});
 		for (key, _) in &lists {
 			block[*key] = json!([]);
+		}
+		if self.omitted_changed_paths > 0 {
+			block["omitted_changed_paths"] = json!(self.omitted_changed_paths);
 		}
 		let mut included = 0;
 		'lists: for (key, entries) in lists {
@@ -542,6 +576,11 @@ fn feed_evidence_full(
 		}
 	}
 	feed_commands(hasher, &evidence.commands);
+	feed_changed_paths(
+		hasher,
+		&evidence.changed_paths,
+		evidence.omitted_changed_paths,
+	);
 }
 
 fn feed_progress_evidence(hasher: &mut Sha256, input: &ProgressFingerprintInput<'_>) {
@@ -560,6 +599,11 @@ fn feed_progress_evidence(hasher: &mut Sha256, input: &ProgressFingerprintInput<
 			feed_str(hasher, &file.digest);
 		}
 		feed_commands(hasher, &evidence.commands);
+		feed_changed_paths(
+			hasher,
+			&evidence.changed_paths,
+			evidence.omitted_changed_paths,
+		);
 	} else {
 		hasher.update([0]);
 	}
@@ -697,6 +741,36 @@ impl CommandResult {
 			cut_after_bytes: Some(head.len()),
 			runner_output_incomplete: false,
 		}
+	}
+}
+
+fn feed_changed_paths(hasher: &mut Sha256, changed_paths: &[ChangedPath], omitted: usize) {
+	let mut sorted: Vec<_> = changed_paths.iter().collect();
+	sorted.sort();
+	feed_u64(hasher, sorted.len() as u64);
+	feed_u64(hasher, omitted as u64);
+	for entry in sorted {
+		feed_str(hasher, &entry.path);
+		hasher.update([match entry.change {
+			PathChangeKind::Added => 0,
+			PathChangeKind::Modified => 1,
+			PathChangeKind::Deleted => 2,
+		}]);
+		match entry.added_lines {
+			Some(n) => {
+				hasher.update([1]);
+				feed_u64(hasher, n);
+			}
+			None => hasher.update([0]),
+		}
+		match entry.deleted_lines {
+			Some(n) => {
+				hasher.update([1]);
+				feed_u64(hasher, n);
+			}
+			None => hasher.update([0]),
+		}
+		feed_opt_i64(hasher, entry.byte_delta);
 	}
 }
 
@@ -871,5 +945,51 @@ mod tests {
 			submitted_content: "draft",
 		});
 		assert_ne!(val1, val2);
+	}
+
+	#[test]
+	fn changed_paths_fit_deliverable_block_and_affect_fingerprints() {
+		let evidence = Evidence {
+			changed_paths: (0..120)
+				.map(|i| ChangedPath {
+					path: format!("src/very/long/module/path/number_{i}/implementation.rs"),
+					change: PathChangeKind::Modified,
+					added_lines: Some(10),
+					deleted_lines: Some(2),
+					byte_delta: Some(42),
+				})
+				.collect(),
+			omitted_changed_paths: 5,
+			..Default::default()
+		};
+		let block = evidence.deliverable_block().unwrap();
+		assert!(serde_json::to_vec(&block).unwrap().len() <= 16 * 1024);
+		assert_eq!(block["omitted_changed_paths"], 5);
+		assert!(block["changed_paths"].as_array().unwrap().len() < 120);
+		assert!(block["and_more"].as_str().is_some());
+
+		let mut modified_evidence = Evidence {
+			changed_paths: vec![ChangedPath {
+				path: "src/lib.rs".into(),
+				change: PathChangeKind::Added,
+				added_lines: None,
+				deleted_lines: None,
+				byte_delta: Some(12),
+			}],
+			omitted_changed_paths: 0,
+			..Default::default()
+		};
+		let fp_added = ProgressEvidenceFingerprint::compute(&ProgressFingerprintInput {
+			evidence: Some(&modified_evidence),
+			attachment_digests: &[],
+			..Default::default()
+		});
+		modified_evidence.changed_paths[0].byte_delta = Some(99);
+		let fp_edited = ProgressEvidenceFingerprint::compute(&ProgressFingerprintInput {
+			evidence: Some(&modified_evidence),
+			attachment_digests: &[],
+			..Default::default()
+		});
+		assert_ne!(fp_added, fp_edited);
 	}
 }

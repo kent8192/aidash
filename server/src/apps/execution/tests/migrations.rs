@@ -14664,6 +14664,7 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 			("registry", "0135_extraction_claims"),
 			("registry", "0136_retire_memory_tools"),
 			("registry", "0137_retire_memory_providers_and_normalization"),
+			("registry", "0138_model_family"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),

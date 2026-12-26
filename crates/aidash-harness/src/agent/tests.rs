@@ -270,6 +270,8 @@ struct State {
 	plan_connection: bool,
 	goal_replies: Mutex<VecDeque<String>>,
 	goal_verdicts: Mutex<Vec<aidash_domain::goal::VerdictRecord>>,
+	goal_judge_config: Mutex<aidash_application::ports::execution::TenantGoalJudgeConfig>,
+	working_model_override: Mutex<Option<Value>>,
 	/// Input tokens the provider reports; 200 when unset.
 	reported_input_tokens: Option<u64>,
 	/// URL intents recorded beside the Run's Task and inputs.
@@ -386,9 +388,15 @@ impl Backend {
 		} else {
 			("agent", 128_000, 4096)
 		};
-		let mut config = json!({
-			"provider":"openrouter","model_id":"fixture","endpoint":"http://fixture.invalid/v1","context_window":window,"provider_max_output_tokens":output,"modalities":["text"],"cost":{}
-		});
+		let mut config = if id == "model"
+			&& let Some(override_cfg) = self.0.working_model_override.lock().unwrap().clone()
+		{
+			override_cfg
+		} else {
+			json!({
+				"provider":"openrouter","model_id":"fixture","endpoint":"http://fixture.invalid/v1","context_window":window,"provider_max_output_tokens":output,"modalities":["text"],"cost":{}
+			})
+		};
 		if id == "model"
 			&& let Some(threshold) = &self.0.compaction_threshold
 		{
@@ -1906,6 +1914,12 @@ impl ExecutionEnvironment for Backend {
 			prompt_cache: self.0.prompt_cache,
 		})
 	}
+	async fn goal_judge_config(
+		&self,
+		_run: &Run,
+	) -> Result<aidash_application::ports::execution::TenantGoalJudgeConfig> {
+		Ok(self.0.goal_judge_config.lock().unwrap().clone())
+	}
 	fn provider(&self, model: ModelConfig) -> Result<Arc<dyn ModelProvider>> {
 		self.0.provider_configs.lock().unwrap().push(model);
 		Ok(Arc::new(self.clone()))
@@ -2357,6 +2371,8 @@ fn fixture() -> Fixture {
 		plan_connection: false,
 		goal_replies: Mutex::new(VecDeque::new()),
 		goal_verdicts: Mutex::new(Vec::new()),
+		goal_judge_config: Mutex::new(Default::default()),
+		working_model_override: Mutex::new(None),
 		reported_input_tokens: None,
 		url_intents: vec![],
 		plugin_listing: None,

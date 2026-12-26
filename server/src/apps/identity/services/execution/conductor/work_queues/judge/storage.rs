@@ -92,6 +92,11 @@ pub(super) enum FileTarget {
 	},
 	/// The tree of a saved copy that has to be built before it can be read.
 	Request(TreeRequest),
+	/// Observed Task Layer diff against its baseline Space Base version.
+	Diff {
+		run_id: Uuid,
+		plan: Box<task_pods::view::LayerDiffPlan>,
+	},
 }
 
 // This is read-only evidence, never a Task Layer transition. A new placement
@@ -128,6 +133,8 @@ pub(super) struct FetchedFiles {
 	/// The digest of each path read from a saved tree, `None` when the tree
 	/// has no such file. The whole tree is `None` when it is not readable.
 	saved: BTreeMap<SavedTreeKey, Option<BTreeMap<String, Option<Digest>>>>,
+	/// Observed Task Layer changed paths per Run ID.
+	diffs: BTreeMap<Uuid, (Vec<aidash_domain::goal::evidence::ChangedPath>, usize)>,
 }
 
 /// What a saved tree holds at a path.
@@ -165,6 +172,15 @@ impl FetchedFiles {
 				Some(Some(digest)) => SavedFile::Found(*digest),
 			},
 		}
+	}
+
+	pub(super) fn changed_paths(
+		&self,
+		run_id: Uuid,
+	) -> (&[aidash_domain::goal::evidence::ChangedPath], usize) {
+		self.diffs
+			.get(&run_id)
+			.map_or((&[], 0), |(paths, omitted)| (paths.as_slice(), *omitted))
 	}
 }
 
@@ -381,6 +397,32 @@ fn draining(pod: Option<&TaskPod>, layer: &TaskLayer) -> bool {
 		&& layer.retained_version_id.is_none()
 }
 
+pub(super) async fn plan_run_diff(
+	f: &Federation,
+	access: &mut Access,
+	run: &Run,
+) -> Result<Option<FileTarget>> {
+	let Some(space_id) = verify_access(f, access, run).await? else {
+		return Ok(None);
+	};
+	let tenant = access.identity.tenant.clone();
+	let Some(plan) = task_pods::view::plan_layer_diff(
+		access.tx.native_mut(),
+		&f.store,
+		&tenant,
+		space_id,
+		run.task_id,
+	)
+	.await?
+	else {
+		return Ok(None);
+	};
+	Ok(Some(FileTarget::Diff {
+		run_id: run.id,
+		plan: Box::new(plan),
+	}))
+}
+
 /// Name the files a judgment reads, using the database alone.
 pub(super) async fn plan_files(
 	f: &Federation,
@@ -485,6 +527,10 @@ pub(super) async fn fetch_files(
 			}
 			FileTarget::Saved { tree, paths } => saved.push((tree.key(), tree, paths)),
 			FileTarget::Request(request) => request.ask(&f.store).await?,
+			FileTarget::Diff { run_id, plan } => {
+				let diff = task_pods::view::compute_layer_diff(outside, &f.store, *plan).await?;
+				fetched.diffs.insert(run_id, diff);
+			}
 		}
 	}
 	for (key, (tree, paths)) in by_tree(saved) {

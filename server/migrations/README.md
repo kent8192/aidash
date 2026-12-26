@@ -1,5 +1,13 @@
 # Aidash native migration history
 
+For ADR 0270, `registry/0138_model_family` (after `registry/0137_retire_memory_providers_and_normalization`)
+extends the `registry_model_config` key allowlist with `model_family` and adds
+the `registry_model_family` CHECK constraint allowing optional lowercase family
+identifiers on `openai_compatible` Keyless models. It is database-only raw SQL
+because Reinhardt migrations cannot edit catalog-derived JSONB CHECK
+constraints. Reversal refuses while any Definition carries `model_family`, drops
+`registry_model_family`, and removes `model_family` from `registry_model_config`.
+
 For #1981 (ADR 0241, ADR 0242), `knowledge/0088_retire_legacy_hindsight` (after
 `knowledge/0087_memory_reconciliation_state` and
 `execution/0335_journal_maintenance`) drops the tables of the retired Hindsight

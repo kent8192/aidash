@@ -20,11 +20,12 @@ const DELIVERABLE_LIST_LIMIT: usize = 100;
 const DELIVERABLE_BLOCK_BYTES: usize = 16 * 1024;
 const MAX_COMMAND_OUTPUTS: usize = 8;
 const MAX_PUBLISH_FAILURE_MESSAGE_CHARS: usize = 300;
-const DELIVERABLE_KEYS: [&str; 4] = [
+const DELIVERABLE_KEYS: [&str; 5] = [
 	"drive_files",
 	"failed_publishes",
 	"completion_attachments",
 	"outside_versions",
+	"changed_paths",
 ];
 
 /// Bounded evidence packet assembled from per-participant Item Task records.
@@ -127,6 +128,8 @@ fn compute_full_digest(
 				"publishes": &evidence.publishes,
 				"attachments": &evidence.attachments,
 				"outside_versions": &evidence.outside_versions,
+				"changed_paths": &evidence.changed_paths,
+				"omitted_changed_paths": evidence.omitted_changed_paths,
 				"commands": commands,
 			})
 		})
@@ -463,8 +466,8 @@ fn build_fair_deliverable(records: &[(String, Evidence)]) -> crate::Result<(Valu
 	// Group queues by distinct participant name in first-seen order so a
 	// participant cannot multiply its share by appearing in multiple records.
 	let mut participant_index: BTreeMap<&str, usize> = BTreeMap::new();
-	let mut queues: Vec<[VecDeque<Value>; 4]> = Vec::new();
-	let mut total_per_list = [0usize; 4];
+	let mut queues: Vec<[VecDeque<Value>; 5]> = Vec::new();
+	let mut total_per_list = [0usize; 5];
 
 	for (participant, evidence) in records {
 		let p_idx = match participant_index.get(participant.as_str()) {
@@ -473,6 +476,7 @@ fn build_fair_deliverable(records: &[(String, Evidence)]) -> crate::Result<(Valu
 				let idx = queues.len();
 				participant_index.insert(participant.as_str(), idx);
 				queues.push([
+					VecDeque::new(),
 					VecDeque::new(),
 					VecDeque::new(),
 					VecDeque::new(),
@@ -526,6 +530,14 @@ fn build_fair_deliverable(records: &[(String, Evidence)]) -> crate::Result<(Valu
 			queues[p_idx][3].push_back(entry);
 			total_per_list[3] += 1;
 		}
+
+		for changed in &evidence.changed_paths {
+			let mut entry = serde_json::to_value(changed)?;
+			attach_participant(&mut entry, participant);
+			queues[p_idx][4].push_back(entry);
+			total_per_list[4] += 1;
+		}
+		total_per_list[4] += evidence.omitted_changed_paths;
 	}
 
 	let total_entries: usize = total_per_list.iter().sum();
@@ -534,6 +546,7 @@ fn build_fair_deliverable(records: &[(String, Evidence)]) -> crate::Result<(Valu
 		"failed_publishes": [],
 		"completion_attachments": [],
 		"outside_versions": [],
+		"changed_paths": [],
 		"shortened": true,
 		"and_more": format!("and {total_entries} more"),
 		"omitted_counts": {
@@ -542,16 +555,17 @@ fn build_fair_deliverable(records: &[(String, Evidence)]) -> crate::Result<(Valu
 			"failed_publishes": total_per_list[1],
 			"completion_attachments": total_per_list[2],
 			"outside_versions": total_per_list[3],
+			"changed_paths": total_per_list[4],
 		},
 	});
 
-	let mut blocked = vec![[false; 4]; queues.len()];
-	let mut included_per_list = [0usize; 4];
+	let mut blocked = vec![[false; 5]; queues.len()];
+	let mut included_per_list = [0usize; 5];
 
 	loop {
 		let mut progressed = false;
 		for p_idx in 0..queues.len() {
-			for list_idx in 0..4 {
+			for list_idx in 0..5 {
 				if blocked[p_idx][list_idx] || included_per_list[list_idx] >= DELIVERABLE_LIST_LIMIT
 				{
 					continue;
@@ -595,6 +609,7 @@ fn build_fair_deliverable(records: &[(String, Evidence)]) -> crate::Result<(Valu
 			"failed_publishes": total_per_list[1].saturating_sub(included_per_list[1]),
 			"completion_attachments": total_per_list[2].saturating_sub(included_per_list[2]),
 			"outside_versions": total_per_list[3].saturating_sub(included_per_list[3]),
+			"changed_paths": total_per_list[4].saturating_sub(included_per_list[4]),
 		});
 	}
 
@@ -1010,6 +1025,38 @@ mod tests {
 		assert_eq!(
 			cmds[0]["output"].as_str().expect("output string"),
 			format!("{head}{tail}")
+		);
+		assert_ne!(packet_a.digest, packet_b.digest);
+	}
+
+	#[test]
+	fn changed_paths_bound_to_16kib_and_mutate_full_digest() {
+		let make_changed = |delta: i64| Evidence {
+			changed_paths: (0..110)
+				.map(|i| aidash_domain::goal::evidence::ChangedPath {
+					path: format!("src/long/path/segment_{i}/mod.rs"),
+					change: aidash_domain::goal::evidence::PathChangeKind::Modified,
+					added_lines: None,
+					deleted_lines: None,
+					byte_delta: Some(delta),
+				})
+				.collect(),
+			omitted_changed_paths: 3,
+			..Default::default()
+		};
+		let records_a = vec![("worker".to_owned(), make_changed(10))];
+		let records_b = vec![("worker".to_owned(), make_changed(20))];
+
+		let packet_a = assemble(&records_a, &[], &[]).expect("assemble packet a");
+		let packet_b = assemble(&records_b, &[], &[]).expect("assemble packet b");
+		assert!(
+			serde_json::to_vec(&packet_a.deliverable).unwrap().len() <= DELIVERABLE_BLOCK_BYTES
+		);
+		let paths = packet_a.deliverable["changed_paths"].as_array().unwrap();
+		assert!(!paths.is_empty() && paths.len() < 110);
+		assert_eq!(
+			packet_a.deliverable["omitted_counts"]["changed_paths"],
+			113 - paths.len()
 		);
 		assert_ne!(packet_a.digest, packet_b.digest);
 	}

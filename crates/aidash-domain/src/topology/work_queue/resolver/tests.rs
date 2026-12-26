@@ -227,7 +227,8 @@ fn record_holds_survive_absent_execution_and_terminal_status_wins() {
 		activity(&q, &item, None),
 		Suspended(Wait::JudgmentHold {
 			judge_until: None,
-			generation: 0
+			generation: 0,
+			cause: None,
 		})
 	);
 	use QueueItemStatus::*;
@@ -255,6 +256,7 @@ fn phase_witnesses_advance_through_judgment_routing_and_fold() {
 			Wait::JudgmentHold {
 				judge_until: Some(NOW),
 				generation: 7,
+				cause: None,
 			},
 		),
 		(

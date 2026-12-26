@@ -372,6 +372,8 @@ pub enum Change {
 		item: String,
 		task: Uuid,
 		held: bool,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		cause: Option<crate::goal::machine::HoldCause>,
 	},
 	/// One eligible item, replayed against the queue at this position (ADR 0215).
 	ItemDispatched {

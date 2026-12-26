@@ -2084,11 +2084,14 @@ impl ExecutionEnvironment for Environment<'_> {
 		)
 		.await
 	}
-	async fn goal_judge_model(&self, run: &Run) -> Result<Option<Entry>> {
+	async fn goal_judge_config(
+		&self,
+		run: &Run,
+	) -> Result<aidash_application::ports::execution::TenantGoalJudgeConfig> {
 		use crate::apps::identity::repositories::goal_judge;
 		let scope = self.federation.store.run_tenancy(run.id).await?;
 		let Some(tenant) = scope.tenant_name().map(|name| name.as_str().to_owned()) else {
-			return Ok(None);
+			return Ok(Default::default());
 		};
 		let store = self.federation.store.clone();
 		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
@@ -2096,10 +2099,19 @@ impl ExecutionEnvironment for Environment<'_> {
 				store
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
-						match goal_judge::read(tx, &tenant).await? {
-							Some(reference) => goal_judge::registered(tx, &reference).await,
-							None => Ok(None),
+						let policy = goal_judge::read_policy(tx, &tenant).await?;
+						let mut models = Vec::with_capacity(policy.models.len());
+						for reference in &policy.models {
+							if let Some(entry) = goal_judge::registered(tx, reference).await? {
+								models.push(entry);
+							}
 						}
+						Ok(
+							aidash_application::ports::execution::TenantGoalJudgeConfig {
+								models,
+								require_distinct_judge_family: policy.require_distinct_judge_family,
+							},
+						)
 					})
 					.await
 			})

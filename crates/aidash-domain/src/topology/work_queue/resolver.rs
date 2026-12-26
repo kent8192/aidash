@@ -179,6 +179,7 @@ pub enum ItemWaitResolver {
 	JudgmentHold {
 		judge_until: Option<DateTime<Utc>>,
 		generation: u64,
+		cause: Option<crate::goal::machine::HoldCause>,
 	},
 	/// No attempt holds the item. The next judge pass reserves a generation.
 	ReadyToJudge {
@@ -284,6 +285,9 @@ impl WorkQueueState {
 			return Suspended(Wait::JudgmentHold {
 				judge_until: exec.and_then(|e| e.judge_until),
 				generation,
+				cause: item
+					.judgment_hold_cause
+					.or_else(|| exec.and_then(|e| e.judgment_hold_cause)),
 			});
 		}
 		if item.awaiting_correction {
@@ -325,6 +329,7 @@ impl WorkQueueState {
 			ItemPhase::JudgmentHold => Suspended(Wait::JudgmentHold {
 				judge_until: exec.judge_until,
 				generation,
+				cause: exec.judgment_hold_cause.or(item.judgment_hold_cause),
 			}),
 			ItemPhase::Completed | ItemPhase::Failed | ItemPhase::Cancelled => Terminal,
 		}

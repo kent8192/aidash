@@ -413,7 +413,7 @@ pub(super) async fn prefetch(
 			}
 		}
 	}
-	if paths_by_run.is_empty() {
+	if paths_by_run.is_empty() && runs.is_empty() {
 		return Ok(storage::FetchedFiles::default());
 	}
 	let creator = f.store.run(scope, c.creator_run_id).await?;
@@ -427,6 +427,11 @@ pub(super) async fn prefetch(
 			for (name, paths) in &paths_by_run {
 				if let Some(run) = runs.get(name) {
 					targets.extend(storage::plan_files(f, access, run, paths).await?);
+				}
+			}
+			for run in runs.values() {
+				if let Some(diff) = storage::plan_run_diff(f, access, run).await? {
+					targets.push(diff);
 				}
 			}
 			Ok(targets)
@@ -525,8 +530,11 @@ pub(super) async fn assemble(
 				_ => None,
 			})
 			.collect();
-		let (record, positions) =
+		let (mut record, positions) =
 			goal_evidence::item_record(&f.store, scope, access, &run, &commands).await?;
+		let (changed_paths, omitted_changed_paths) = files.changed_paths(run.id);
+		record.changed_paths = changed_paths.to_vec();
+		record.omitted_changed_paths = omitted_changed_paths;
 		sources.push(
 			json!({"participant":name,"task_id":source.task,"run_id":source.run,"attempt":source.attempt}),
 		);

@@ -403,6 +403,9 @@ async fn give_up_paid_request(
 			error: "provider busy".into(),
 		},
 		evidence: None,
+		model: None,
+		same_family_judge: false,
+		hold_cause: None,
 	};
 	let id = enqueue_judge_request_in_tx(
 		tx,
@@ -601,7 +604,7 @@ async fn a_stale_paid_judgment_frees_its_item_for_a_new_generation(
 		verdict: Verdict::Met,
 		reason: "Verified.".into(),
 	});
-	record_outcome_in_tx(&mut **access.tx, &candidate, &snapshot, &met)
+	record_outcome_in_tx(&mut **access.tx, &candidate, &snapshot, &met, None, false)
 		.await
 		.unwrap();
 	// The item records more progress while its paid judgment waits.
@@ -1542,6 +1545,7 @@ async fn a_full_queue_does_not_hide_a_lost_outcome(#[future] database: DatabaseF
 				item: "p1".into(),
 				task: first,
 				held: true,
+				cause: None,
 			},
 			"park-p1".into(),
 		)
@@ -3519,7 +3523,7 @@ async fn a_paid_verdict_waits_for_the_files_it_rests_on(#[future] database: Data
 	});
 	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
 	candidate.fence(&mut *tx, Dispatch::Started).await.unwrap();
-	record_outcome_in_tx(&mut *tx, candidate, &snapshot, &met)
+	record_outcome_in_tx(&mut *tx, candidate, &snapshot, &met, None, false)
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();

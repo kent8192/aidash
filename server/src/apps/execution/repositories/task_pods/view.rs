@@ -22,6 +22,7 @@ use aidash_application::{
 	tenancy::TenancyScope,
 };
 use aidash_domain::agent_result::Notify;
+use aidash_domain::goal::evidence::{ChangedPath, PathChangeKind};
 use aidash_domain::{RunMetadata, capabilities::Digest};
 use materialize::read::ReadyTree;
 use reinhardt::query::{
@@ -743,6 +744,295 @@ async fn sized(
 		.collect())
 }
 
+const MAX_CHANGED_PATHS: usize = 100;
+
+pub(crate) struct LayerDiffPlan {
+	tenant: String,
+	space: Uuid,
+	base: SpaceBaseVersion,
+	source: LayerDiffSource,
+}
+
+enum LayerDiffSource {
+	LivePod {
+		binding: aidash_application::scratch::space_base::TaskPlacement,
+	},
+	Saved(Box<SavedTree>),
+}
+
+/// Plan a read-only comparison between `task_id`'s current Task Layer tree
+/// and its starting `SpaceBaseVersion` using the database alone.
+pub(crate) async fn plan_layer_diff(
+	tx: &mut crate::database::native::Transaction,
+	store: &Store,
+	tenant: &str,
+	space: Uuid,
+	task_id: Uuid,
+) -> Result<Option<LayerDiffPlan>> {
+	let Some(layer) = task_layer(&mut **tx, space, task_id).await? else {
+		return Ok(None);
+	};
+	if layer.discarded || layer.discarded_at.is_some() || layer.thread_deleted {
+		return Ok(None);
+	}
+	let pod = TaskPod::objects()
+		.filter(TaskPod::field_tenant().eq(tenant.to_owned()))
+		.filter(TaskPod::field_scratch_space_id().eq(space))
+		.filter(TaskPod::field_task_id().eq(Some(task_id)))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.into_iter()
+		.max_by_key(|p| {
+			(
+				matches!(p.state.as_str(), "running" | "provisioning"),
+				p.generation,
+			)
+		});
+	let base = stint::version(tx, layer.base_version_id).await?;
+	let live = pod
+		.as_ref()
+		.is_some_and(|p| matches!(p.state.as_str(), "running" | "provisioning"));
+	if live && store.capabilities.0.runner.is_some() {
+		let binding = match super::existing(&mut **tx, space, task_id).await {
+			Ok(binding) => binding,
+			Err(
+				Error::NotFound(_)
+				| Error::Conflict(_)
+				| Error::ForbiddenBecause(_)
+				| Error::Unavailable(_),
+			) => return Ok(None),
+			Err(error) => return Err(error),
+		};
+		return Ok(Some(LayerDiffPlan {
+			tenant: tenant.to_owned(),
+			space,
+			base,
+			source: LayerDiffSource::LivePod { binding },
+		}));
+	}
+	let draining_pod = pod.as_ref().is_some_and(|pod| {
+		pod.state == aidash_domain::scratch::lifecycle::PodState::Draining.as_str()
+	}) && layer.has_volume
+		&& !layer.lost
+		&& layer.state != LayerState::Unsaved.as_str()
+		&& layer.result_version_id.is_none()
+		&& layer.retained_version_id.is_none();
+	if draining_pod {
+		return Ok(None);
+	}
+	match saved_tree(tx, &layer).await? {
+		Ok(tree) => Ok(Some(LayerDiffPlan {
+			tenant: tenant.to_owned(),
+			space,
+			base,
+			source: LayerDiffSource::Saved(Box::new(tree)),
+		})),
+		Err(_) => Ok(None),
+	}
+}
+
+/// Compare the Task Layer against its baseline outside any transaction,
+/// returning up to 100 sorted [`ChangedPath`] entries and the omitted count.
+pub(crate) async fn compute_layer_diff(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	plan: LayerDiffPlan,
+) -> Result<(Vec<ChangedPath>, usize)> {
+	use aidash_application::ports::capabilities::execution_pod::{
+		ExecutionPodRuntime, FileManifestRequest,
+	};
+
+	crate::database::provider_io::require_no_transaction("Goal evidence Task Layer diff");
+	let baseline = match fold::load_base(
+		store,
+		&plan.tenant,
+		&plan.base.digest,
+		plan.base.manifest_bytes as u64,
+	)
+	.await
+	{
+		Ok(files) => files,
+		Err(Error::NotFound(_)) => return Ok((Vec::new(), 0)),
+		Err(error) => return Err(error),
+	};
+
+	let mut current: BTreeMap<String, (Option<Digest>, Option<u64>)> = BTreeMap::new();
+	match plan.source {
+		LayerDiffSource::LivePod { binding } => {
+			let runner = match super::bound_runner(store, &plan.tenant, binding).await {
+				Ok(runner) => runner,
+				Err(
+					Error::NotFound(_)
+					| Error::Conflict(_)
+					| Error::ForbiddenBecause(_)
+					| Error::Unavailable(_)
+					| Error::Invalid(_),
+				) => return Ok((Vec::new(), 0)),
+				Err(error) => return Err(error),
+			};
+			let mut request = FileManifestRequest {
+				scratch_space_id: plan.space.to_string(),
+				root: ".".into(),
+				ignore_files: Vec::new(),
+				exclude: Vec::new(),
+				include: Vec::new(),
+				max_files: Some(800),
+				after: Some(String::new()),
+				missing_ok: true,
+			};
+			loop {
+				let result = match runner.file_manifest(outside, &request).await {
+					Ok(result) => result,
+					Err(_) => return Ok((Vec::new(), 0)),
+				};
+				let next = result.files.last().map(|file| file.path.clone());
+				for file in result.files {
+					let digest = file.sha256.parse::<Digest>().ok();
+					current.insert(file.path, (digest, Some(file.size)));
+				}
+				if !result.truncated {
+					break;
+				}
+				// An incomplete inventory cannot establish which files were deleted.
+				if next.is_none() || next == request.after {
+					return Ok((Vec::new(), 0));
+				}
+				request.after = next;
+			}
+		}
+		LayerDiffSource::Saved(tree) => {
+			let (files, _special) = match tree.draw(store).await {
+				Ok(drawn) => drawn,
+				Err(Error::NotFound(_)) => return Ok((Vec::new(), 0)),
+				Err(error) => return Err(error),
+			};
+			for (path, digest) in files {
+				current.insert(path, (Some(digest), None));
+			}
+		}
+	}
+
+	let (pending, omitted) = build_pending_layer_diff(&baseline, &current);
+	if pending.is_empty() {
+		return Ok((Vec::new(), 0));
+	}
+	let needed_digests = needed_layer_diff_digests(&pending);
+	let sizes = if needed_digests.is_empty() {
+		BTreeMap::new()
+	} else {
+		let keys: Vec<String> = needed_digests.into_iter().collect();
+		blob_sizes_in_scope(&store.control_pool, &plan.tenant, &keys).await?
+	};
+	Ok((finalize_layer_diff(pending, &sizes), omitted))
+}
+
+struct PendingLayerChange {
+	path: String,
+	kind: PathChangeKind,
+	old_digest: Option<Digest>,
+	new_digest: Option<Digest>,
+	new_size: Option<u64>,
+}
+
+fn build_pending_layer_diff(
+	baseline: &BTreeMap<String, Digest>,
+	current: &BTreeMap<String, (Option<Digest>, Option<u64>)>,
+) -> (Vec<PendingLayerChange>, usize) {
+	let mut pending = Vec::new();
+	for (path, (new_digest, new_size)) in current {
+		match baseline.get(path) {
+			None => pending.push(PendingLayerChange {
+				path: path.clone(),
+				kind: PathChangeKind::Added,
+				old_digest: None,
+				new_digest: *new_digest,
+				new_size: *new_size,
+			}),
+			Some(old_digest) if Some(*old_digest) != *new_digest => {
+				pending.push(PendingLayerChange {
+					path: path.clone(),
+					kind: PathChangeKind::Modified,
+					old_digest: Some(*old_digest),
+					new_digest: *new_digest,
+					new_size: *new_size,
+				})
+			}
+			Some(_) => {}
+		}
+	}
+	for (path, old_digest) in baseline {
+		if !current.contains_key(path) {
+			pending.push(PendingLayerChange {
+				path: path.clone(),
+				kind: PathChangeKind::Deleted,
+				old_digest: Some(*old_digest),
+				new_digest: None,
+				new_size: None,
+			});
+		}
+	}
+	pending.sort_by(|a, b| a.path.cmp(&b.path));
+	let total = pending.len();
+	let omitted = total.saturating_sub(MAX_CHANGED_PATHS);
+	pending.truncate(MAX_CHANGED_PATHS);
+	(pending, omitted)
+}
+
+fn needed_layer_diff_digests(pending: &[PendingLayerChange]) -> BTreeSet<String> {
+	let mut needed_digests = BTreeSet::new();
+	for change in pending {
+		if let Some(old) = change.old_digest {
+			needed_digests.insert(old.to_string());
+		}
+		if change.new_size.is_none()
+			&& let Some(new) = change.new_digest
+		{
+			needed_digests.insert(new.to_string());
+		}
+	}
+	needed_digests
+}
+
+fn finalize_layer_diff(
+	pending: Vec<PendingLayerChange>,
+	sizes: &BTreeMap<String, i64>,
+) -> Vec<ChangedPath> {
+	let size_of = |digest: Option<Digest>, known: Option<u64>| -> Option<u64> {
+		known.or_else(|| {
+			digest.and_then(|d| {
+				sizes
+					.get(&d.to_string())
+					.and_then(|&sz| u64::try_from(sz).ok())
+			})
+		})
+	};
+	pending
+		.into_iter()
+		.map(|change| {
+			let old_size = size_of(change.old_digest, None);
+			let new_size = size_of(change.new_digest, change.new_size);
+			let byte_delta = match change.kind {
+				PathChangeKind::Added => new_size.and_then(|s| i64::try_from(s).ok()),
+				PathChangeKind::Modified => match (new_size, old_size) {
+					(Some(n), Some(o)) => i64::try_from(n)
+						.ok()
+						.and_then(|n| i64::try_from(o).ok().map(|o| n - o)),
+					_ => None,
+				},
+				PathChangeKind::Deleted => old_size.and_then(|s| i64::try_from(s).ok().map(|s| -s)),
+			};
+			ChangedPath {
+				path: change.path,
+				change: change.kind,
+				added_lines: None,
+				deleted_lines: None,
+				byte_delta,
+			}
+		})
+		.collect()
+}
+
 /// Snapshot metadata for one regular file inside a persisted [`TaskLayer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TaskLayerFileLookup {
@@ -755,6 +1045,15 @@ pub(crate) enum TaskLayerFileLookup {
 	Unavailable,
 }
 
+fn blob_sizes_query(tenant: &str, batch: &[String]) -> String {
+	Query::select()
+		.columns(["digest", "size"])
+		.from("core_blobs")
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("digest").is_in(batch.iter().cloned()))
+		.to_string(PostgresQueryBuilder)
+}
+
 async fn blob_sizes(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -762,16 +1061,27 @@ async fn blob_sizes(
 ) -> Result<BTreeMap<String, i64>> {
 	let mut sizes: BTreeMap<String, i64> = BTreeMap::new();
 	for batch in keys.chunks(512) {
-		let rows = crate::database::native::query(
-			&Query::select()
-				.columns(["digest", "size"])
-				.from("core_blobs")
-				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-				.and_where(Expr::col("digest").is_in(batch.iter().cloned()))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_all(&mut *tx)
-		.await?;
+		let rows = crate::database::native::query(&blob_sizes_query(tenant, batch))
+			.fetch_all(&mut *tx)
+			.await?;
+		for row in rows {
+			sizes.insert(row.try_get("digest")?, row.try_get("size")?);
+		}
+	}
+	Ok(sizes)
+}
+
+async fn blob_sizes_in_scope(
+	pool: &crate::database::native::Pool,
+	tenant: &str,
+	keys: &[String],
+) -> Result<BTreeMap<String, i64>> {
+	let scope = TenancyScope::tenant(tenant)?;
+	let mut sizes: BTreeMap<String, i64> = BTreeMap::new();
+	for batch in keys.chunks(512) {
+		let rows = crate::database::native::query(&blob_sizes_query(tenant, batch))
+			.fetch_all(pool.in_scope(&scope))
+			.await?;
 		for row in rows {
 			sizes.insert(row.try_get("digest")?, row.try_get("size")?);
 		}
@@ -1202,4 +1512,75 @@ async fn stored(
 		credential: None,
 		browser_credential: String::new(),
 	})
+}
+
+#[cfg(test)]
+mod layer_diff_tests {
+	use super::*;
+
+	fn digest(hex_char: char) -> Digest {
+		hex_char.to_string().repeat(64).parse().unwrap()
+	}
+
+	#[test]
+	fn layer_diff_classifies_added_modified_deleted_and_caps_at_100() {
+		let d_old = digest('a');
+		let d_same = digest('b');
+		let d_new = digest('c');
+		let d_del = digest('d');
+
+		let mut baseline = BTreeMap::from([
+			("kept.txt".into(), d_same),
+			("modified.rs".into(), d_old),
+			("removed.txt".into(), d_del),
+		]);
+		let mut current = BTreeMap::from([
+			("kept.txt".into(), (Some(d_same), Some(10))),
+			("modified.rs".into(), (Some(d_new), Some(250))),
+			("added.rs".into(), (Some(d_new), Some(80))),
+		]);
+		let sizes = BTreeMap::from([
+			(d_old.to_string(), 100),
+			(d_del.to_string(), 40),
+			(d_new.to_string(), 250),
+		]);
+		let (pending, omitted) = build_pending_layer_diff(&baseline, &current);
+		assert_eq!(omitted, 0);
+		let paths = finalize_layer_diff(pending, &sizes);
+		assert_eq!(
+			paths,
+			vec![
+				ChangedPath {
+					path: "added.rs".into(),
+					change: PathChangeKind::Added,
+					added_lines: None,
+					deleted_lines: None,
+					byte_delta: Some(80),
+				},
+				ChangedPath {
+					path: "modified.rs".into(),
+					change: PathChangeKind::Modified,
+					added_lines: None,
+					deleted_lines: None,
+					byte_delta: Some(150),
+				},
+				ChangedPath {
+					path: "removed.txt".into(),
+					change: PathChangeKind::Deleted,
+					added_lines: None,
+					deleted_lines: None,
+					byte_delta: Some(-40),
+				},
+			]
+		);
+
+		for i in 0..105 {
+			let name = format!("extra_{i:03}.txt");
+			current.insert(name, (Some(d_new), Some(10)));
+		}
+		baseline.insert("z_removed.txt".into(), d_del);
+		let (capped, omitted) = build_pending_layer_diff(&baseline, &current);
+		assert_eq!(capped.len(), MAX_CHANGED_PATHS);
+		assert_eq!(omitted, 9);
+	}
 }

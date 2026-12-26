@@ -5,9 +5,9 @@ use aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT;
 use aidash_domain::provider::cache::HistoryWindow;
 use aidash_domain::{
 	goal::{
-		Judgment, OutcomeDeclaration, Verdict, VerdictRecord,
+		JudgeCandidateModel, JudgeSelection, Judgment, OutcomeDeclaration, Verdict, VerdictRecord,
 		evidence::{Evidence, PublishAttempt},
-		judge_input_digest,
+		judge_input_digest, select_goal_judge,
 	},
 	model_call::Purpose,
 	provider::{InputFormat, ModelContext, ModelRequest, ToolCall},
@@ -53,6 +53,7 @@ impl Executor<'_> {
 		let store = self.environment.store();
 		let epoch = run.state.tool()?.response_epoch;
 		let mut last_error = None;
+		let mut hold_reason = None;
 		let mut record = run
 			.context
 			.goal_judging
@@ -76,6 +77,7 @@ impl Executor<'_> {
 							reason,
 						},
 						model: None,
+						same_family_judge: false,
 						cost_nanocredits: None,
 						judged_at: chrono::Utc::now(),
 						input_digest: Some(judge_input_digest(evidence, answer)?),
@@ -99,18 +101,28 @@ impl Executor<'_> {
 					)
 					.await
 				{
-					Ok((judgment, model, cost_nanocredits)) => {
+					Ok(JudgeCallOutcome::Verdict {
+						judgment,
+						model,
+						same_family_judge,
+						cost_nanocredits,
+					}) => {
 						record = Some(VerdictRecord {
 							run_id: run.id,
 							response_epoch: epoch,
 							goal: goal.clone(),
 							judgment,
 							model: Some(model),
+							same_family_judge,
 							cost_nanocredits,
 							judged_at: chrono::Utc::now(),
 							input_digest: Some(judge_input_digest(evidence, answer)?),
 							identity: None,
 						});
+						break;
+					}
+					Ok(JudgeCallOutcome::Hold(reason)) => {
+						hold_reason = Some(reason);
 						break;
 					}
 					Err(
@@ -191,6 +203,10 @@ impl Executor<'_> {
 			format!(
 				"The Goal was judged not yet met three times without an intervening tool call. {reason}\nPlease clarify the Goal or advise how to proceed."
 			)
+		} else if let Some(reason) = hold_reason {
+			format!(
+				"Goal judgment is on hold: {reason}\nPlease update the Tenant Goal judge settings or advise how to proceed."
+			)
 		} else {
 			let detail = last_error
 				.map(|error| error.to_string())
@@ -227,35 +243,38 @@ impl Executor<'_> {
 		Ok(None)
 	}
 
-	async fn judge_model(
-		&self,
-		run: &Run,
-		agent: &ExecutionAgent,
-	) -> Result<(EntityRef, ModelConfig)> {
-		let remote = self
+	async fn judge_model(&self, run: &Run, agent: &ExecutionAgent) -> Result<JudgeSelection> {
+		let working_entry = self
 			.environment
-			.authority()
-			.is_some_and(|authority| authority.is_remote());
-		let judge = if remote {
-			None
-		} else {
-			self.environment.goal_judge_model(run).await?
+			.catalog()
+			.get_for_run(run, &agent.model.id, &agent.model.version)
+			.await?;
+		let working_candidate = JudgeCandidateModel {
+			reference: EntityRef {
+				id: working_entry.id,
+				version: working_entry.version,
+			},
+			config: ModelConfig::from_stored(working_entry.config)?,
 		};
-		let definition = match judge {
-			Some(definition) => definition,
-			None => {
-				self.environment
-					.catalog()
-					.get_for_run(run, &agent.model.id, &agent.model.version)
-					.await?
-			}
-		};
-		let reference = EntityRef {
-			id: definition.id,
-			version: definition.version,
-		};
-		let config = ModelConfig::from_stored(definition.config)?;
-		Ok((reference, config))
+		let working_family = working_candidate.config.model_family();
+		// Resolve in the executing Tenant for both local and remote Runs (ADR 0270).
+		let policy = self.environment.goal_judge_config(run).await?;
+		let mut candidates = Vec::with_capacity(policy.models.len());
+		for definition in policy.models {
+			let reference = EntityRef {
+				id: definition.id,
+				version: definition.version,
+			};
+			let config = ModelConfig::from_stored(definition.config)?;
+			candidates.push(JudgeCandidateModel { reference, config });
+		}
+		select_goal_judge(
+			&[working_family],
+			&candidates,
+			Some(&working_candidate),
+			policy.require_distinct_judge_family,
+		)
+		.ok_or_else(|| Error::Invalid("No Goal judge model available".into()))
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -269,8 +288,15 @@ impl Executor<'_> {
 		goal: &str,
 		answer: &str,
 		evidence: &Evidence,
-	) -> Result<(Judgment, EntityRef, Option<i64>)> {
-		let (reference, config) = self.judge_model(run, agent).await?;
+	) -> Result<JudgeCallOutcome> {
+		let (reference, config, same_family_judge) = match self.judge_model(run, agent).await? {
+			JudgeSelection::Selected {
+				reference,
+				config,
+				same_family_judge,
+			} => (reference, config, same_family_judge),
+			JudgeSelection::Hold { reason } => return Ok(JudgeCallOutcome::Hold(reason)),
+		};
 		let transcript =
 			run.context.goal_transcript.as_ref().ok_or_else(|| {
 				Error::Invalid("The working model transcript is unavailable".into())
@@ -307,8 +333,23 @@ impl Executor<'_> {
 				"The Goal judge returned invalid JSON",
 			)
 			.await?;
-		Ok((judgment, reference, cost_nanocredits))
+		Ok(JudgeCallOutcome::Verdict {
+			judgment,
+			model: reference,
+			same_family_judge,
+			cost_nanocredits,
+		})
 	}
+}
+
+enum JudgeCallOutcome {
+	Verdict {
+		judgment: Judgment,
+		model: EntityRef,
+		same_family_judge: bool,
+		cost_nanocredits: Option<i64>,
+	},
+	Hold(&'static str),
 }
 
 /// Counts the exact UTF-8 byte length a JSON string acquires when serialized

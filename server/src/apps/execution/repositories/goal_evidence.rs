@@ -78,19 +78,28 @@ pub(super) async fn collect(
 	evidence.outside_versions = store.outside_versions(scope, run.task_id).await?;
 	evidence.outside_versions.reverse();
 	let named = evidence::named_commands(goal);
-	if !named.is_empty() {
-		let mut access = required_access_for_run(store, &run.metadata(), false).await?;
-		let result = async {
+	let mut access = required_access_for_run(store, &run.metadata(), false).await?;
+	let result = async {
+		if !named.is_empty() {
 			let evidence_runs = command_runs(store, &mut access, run).await?;
 			for (index, span) in named.into_iter().enumerate() {
 				let result =
 					shell_result(store, &mut access, run, &evidence_runs, &span, index < 8).await?;
 				evidence.commands.push((span, result));
 			}
-			Ok(())
 		}
-		.await;
-		access.finish(result).await?;
+		plan_run_layer_diff(store, &mut access, run).await
+	}
+	.await;
+	let layer_diff_plan = access.finish(result).await?;
+	if let Some(plan) = layer_diff_plan {
+		let (changed_paths, omitted_changed_paths) =
+			crate::apps::execution::repositories::task_pods::view::compute_layer_diff(
+				outside, store, plan,
+			)
+			.await?;
+		evidence.changed_paths = changed_paths;
+		evidence.omitted_changed_paths = omitted_changed_paths;
 	}
 	if !attachments.is_empty() && evidence.veto().is_none() {
 		evidence.attachments = authority
@@ -101,6 +110,32 @@ pub(super) async fn collect(
 			.await?;
 	}
 	Ok(evidence)
+}
+
+async fn plan_run_layer_diff(
+	store: &Store,
+	access: &mut Access,
+	run: &Run,
+) -> Result<Option<crate::apps::execution::repositories::task_pods::view::LayerDiffPlan>> {
+	use crate::apps::workspaces::repositories::scratch;
+	let Ok((space_id, starter)) = scratch::run_binding(access, &run.metadata()).await else {
+		return Ok(None);
+	};
+	let tenant = &access.identity.tenant;
+	let Some(space) = scratch::hold_for_use(&mut **access.tx, tenant, space_id).await? else {
+		return Ok(None);
+	};
+	if space.node != run.node || !space.may_use(&starter) {
+		return Ok(None);
+	}
+	crate::apps::execution::repositories::task_pods::view::plan_layer_diff(
+		access.tx.native_mut(),
+		store,
+		tenant,
+		space_id,
+		run.task_id,
+	)
+	.await
 }
 
 type CommandPositions = Vec<Option<(DateTime<Utc>, Uuid)>>;
