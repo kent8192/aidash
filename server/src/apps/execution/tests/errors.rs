@@ -672,3 +672,41 @@ fn placement_contention_preserves_the_lock_source_without_signaling_an_atomic_ga
 	assert!(!body.to_string().contains("private database diagnostic"));
 	assert!(!body.to_string().contains(&space.to_string()));
 }
+
+/// A step's error becomes a server error and back when its authority ends. The
+/// settlement classifies what comes out, so the kind must survive the way and
+/// preserve its Reinhardt HTTP response contract.
+#[rstest]
+#[case::provider_refusal(
+	aidash_application::Error::ProviderRejected { status: 422, reason: "refused".into() },
+	"provider.model_unavailable",
+	422
+)]
+#[case::orchestration(
+	aidash_application::Error::OrchestrationUnavailable,
+	"runner.sandbox_unavailable",
+	503
+)]
+#[case::oauth_client_secrets(
+	aidash_application::Error::OAuthClientSecretsUnavailable,
+	"identity.credential_store_unavailable",
+	503
+)]
+fn a_failure_keeps_its_settlement_code_through_the_server_error(
+	#[case] error: aidash_application::Error,
+	#[case] code: &str,
+	#[case] expected_status: u16,
+) {
+	use aidash_application::settlement_mappers::map_application_error;
+	assert_eq!(map_application_error(&error).public_code(), code);
+
+	let native = Error::from(error);
+	let expected_message = native.to_string();
+	let returned = aidash_application::Error::from(native);
+	assert_eq!(map_application_error(&returned).public_code(), code);
+
+	let response: reinhardt::Response = Error::from(returned).http_response();
+	assert_eq!(response.status.as_u16(), expected_status);
+	let body: Value = serde_json::from_slice(&response.body).unwrap();
+	assert_eq!(body["error"], expected_message);
+}

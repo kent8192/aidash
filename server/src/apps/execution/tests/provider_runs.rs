@@ -15,7 +15,6 @@ use reinhardt::query::{
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
-use uuid::Uuid;
 
 /// How the fake provider answers the next completion.
 #[derive(Clone, Copy, Debug)]
@@ -1228,24 +1227,23 @@ async fn open_provider_outage_skips_usage_and_attempts_during_main_inference(
 	};
 
 	// Start Run A and let it open the shared Provider outage via a real probe.
-	let (status, created_a) = common::post(
+	let task_a = common::start_agent_on_node(
 		&app,
 		&token,
-		"/api/threads",
-		json!({
-			"title":"Outage opener","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
-		}),
+		"acme",
+		"Outage opener",
+		"Reply",
+		None,
+		"research",
 	)
 	.await;
-	assert_eq!(status, 200, "{created_a}");
-	let thread_a = Uuid::parse_str(created_a["id"].as_str().unwrap()).unwrap();
 	let run_a_id = f
 		.store
 		.runs(&TEST_FIXTURE)
 		.await
 		.unwrap()
 		.into_iter()
-		.find(|r| r.thread_id == thread_a)
+		.find(|r| r.task_id == task_a)
 		.unwrap()
 		.id;
 	for _ in 0..5 {
@@ -1262,24 +1260,23 @@ async fn open_provider_outage_skips_usage_and_attempts_during_main_inference(
 	);
 
 	// Start Run B while the shared Provider outage is already open.
-	let (status, created_b) = common::post(
+	let task_b = common::start_agent_on_node(
 		&app,
 		&token,
-		"/api/threads",
-		json!({
-			"title":"Outage waiter","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
-		}),
+		"acme",
+		"Outage waiter",
+		"Reply",
+		None,
+		"research",
 	)
 	.await;
-	assert_eq!(status, 200, "{created_b}");
-	let thread_b = Uuid::parse_str(created_b["id"].as_str().unwrap()).unwrap();
 	let run_b_id = f
 		.store
 		.runs(&TEST_FIXTURE)
 		.await
 		.unwrap()
 		.into_iter()
-		.find(|r| r.thread_id == thread_b)
+		.find(|r| r.task_id == task_b)
 		.unwrap()
 		.id;
 
