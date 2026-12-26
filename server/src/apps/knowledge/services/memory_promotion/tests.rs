@@ -1385,15 +1385,19 @@ async fn promotion_refuses_personal_memory_source_after_thread_read_revocation(
 
 	// Alice cannot read `other`'s restricted Thread, so preview & promote refuse
 	// with MemoryDocumentSourceUnavailable even without any withdrawal fence.
-	let blocked = preview(
-		&f.store,
-		f.alice.clone(),
-		thread,
-		PromotionPreviewRequest {
-			source: PromotionSource::Run { run_id: run },
-			target: PromotionTarget::default(),
-		},
-	)
+	let blocked = test_root(async |outside| {
+		preview(
+			outside,
+			&f.store,
+			f.alice.clone(),
+			thread,
+			PromotionPreviewRequest {
+				source: PromotionSource::Run { run_id: run },
+				target: PromotionTarget::default(),
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(!blocked.promotable);
@@ -1405,20 +1409,24 @@ async fn promotion_refuses_personal_memory_source_after_thread_read_revocation(
 		blocked.blocked_reasons
 	);
 	assert!(
-		promote(
-			&f.store,
-			f.alice.clone(),
-			thread,
-			PromoteRequest {
-				source: PromotionSource::Run { run_id: run },
-				target: PromotionTarget::default(),
-				title: Some("Should fail".into()),
-				markdown: "# Should fail\n\nDenied.".into(),
-				topic: Some("denied".into()),
-				expected_source_revision: None,
-				idempotency_key: Some("revoked-thread".into()),
-			},
-		)
+		test_root(async |outside| {
+			promote(
+				outside,
+				&f.store,
+				f.alice.clone(),
+				thread,
+				PromoteRequest {
+					source: PromotionSource::Run { run_id: run },
+					target: PromotionTarget::default(),
+					title: Some("Should fail".into()),
+					markdown: "# Should fail\n\nDenied.".into(),
+					topic: Some("denied".into()),
+					expected_source_revision: None,
+					idempotency_key: Some("revoked-thread".into()),
+				},
+			)
+			.await
+		})
 		.await
 		.is_err()
 	);
