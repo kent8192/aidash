@@ -45,6 +45,9 @@ pub(super) struct StagingConfig {
 	pub start_grace: Duration,
 	/// Best-effort bound for releasing a Space Base claim once the transfer ends.
 	pub claim_release_timeout: Duration,
+	/// Safety margin kept between a PATCH request bound and conservative local
+	/// claim expiry so no competing replica can take over mid-PATCH.
+	pub claim_safety_margin: Duration,
 }
 
 impl Default for StagingConfig {
@@ -57,6 +60,7 @@ impl Default for StagingConfig {
 			renew_every: RENEW_INTERVAL.to_std().expect("positive interval"),
 			start_grace: Duration::from_secs(1),
 			claim_release_timeout: Duration::from_secs(2),
+			claim_safety_margin: Duration::from_secs(2),
 		}
 	}
 }
@@ -224,6 +228,7 @@ struct ClaimLease<'a> {
 	directory: &'a dyn TaskPodDirectory,
 	claim: &'a StagingClaim,
 	renew_at: Instant,
+	expires_at: Instant,
 }
 
 impl Source {
@@ -339,7 +344,7 @@ impl Worker {
 	/// Minimum conservative lease duration required before starting one bounded
 	/// PATCH request so no competing replica can take over mid-request.
 	fn min_patch_lease(&self) -> Duration {
-		self.config.request_timeout + self.config.request_timeout.min(Duration::from_secs(2))
+		self.config.request_timeout + self.config.claim_safety_margin
 	}
 
 	fn check_stall(&self) -> std::result::Result<(), Stop> {
@@ -379,10 +384,13 @@ impl Worker {
 			.claim_action(active.directory, active.claim, StagingAction::Renew)
 			.await?
 		{
-			active.renew_at = Instant::now() + remaining / 2;
+			let now = Instant::now();
+			active.expires_at = now + remaining;
+			active.renew_at = now + remaining / 2;
 		} else {
 			// Defer ownership resolution to the pre-PATCH gate so any bytes
 			// already prepared can still be revalidated if no peer took over.
+			active.expires_at = Instant::now();
 			active.renew_at = self.stall_deadline();
 		}
 		Ok(())
@@ -469,10 +477,12 @@ impl Worker {
 			};
 			// Read HEAD again under the claim, since another replica may
 			// have advanced the offset before our transaction committed.
+			let now = Instant::now();
 			let lease = ClaimLease {
 				directory: &*directory,
 				claim: &claim,
-				renew_at: Instant::now() + remaining / 2,
+				renew_at: now + remaining / 2,
+				expires_at: now + remaining,
 			};
 			let result = self.send_blob(digest, Some(lease)).await;
 			self.release_claim_best_effort(&*directory, &claim, result.is_ok())
@@ -520,27 +530,51 @@ impl Worker {
 			// The length is declared once the end of the blob is seen.
 			let declared = head.length.or(end.then(|| head.offset + body.len() as u64));
 			let finished = declared.is_some_and(|l| l == head.offset + body.len() as u64);
+			// Prepare the TLS client before verifying the final lease budget so
+			// client setup cannot consume the verified PATCH window.
+			self.check_stall()?;
+			let client = match tokio::time::timeout_at(
+				self.stall_deadline(),
+				self.target.tls.client(&self.target.endpoint),
+			)
+			.await
+			{
+				Ok(Ok(client)) => client,
+				Ok(Err(_)) => {
+					source = None;
+					self.retry_later().await?;
+					continue;
+				}
+				Err(_) => return Err(Stop::Stalled),
+			};
 			// Before sending the bounded PATCH, prove a fresh remaining lease
 			// that covers request_timeout plus safety margin. If a slow single
 			// read outlived the claim, reacquire and revalidate HEAD before
-			// discarding the already-prepared segment.
+			// discarding the already-prepared segment, then recheck/refresh the
+			// remaining local lease budget immediately before PATCH.
 			let mut patch_head = head;
-			if let Some(active) = lease.as_mut() {
+			let patch_timeout = if let Some(active) = lease.as_mut() {
 				let renewed = self
 					.claim_action(active.directory, active.claim, StagingAction::Renew)
 					.await?;
-				if let Some(remaining) = renewed.filter(|rem| *rem >= self.min_patch_lease()) {
-					active.renew_at = Instant::now() + remaining / 2;
+				if let Some(remaining) = renewed {
+					let now = Instant::now();
+					active.expires_at = now + remaining;
+					active.renew_at = now + remaining / 2;
+					if remaining < self.min_patch_lease() {
+						return Err(Stop::LostClaim);
+					}
 				} else {
-					let reacquired = self
+					let Some(remaining) = self
 						.claim_action(active.directory, active.claim, StagingAction::Take)
 						.await?
-						.filter(|rem| *rem >= self.min_patch_lease());
-					let Some(remaining) = reacquired else {
+					else {
 						return Err(Stop::LostClaim);
 					};
-					active.renew_at = Instant::now() + remaining / 2;
-					let Some(fresh_head) = self.head(digest).await else {
+					let now = Instant::now();
+					active.expires_at = now + remaining;
+					active.renew_at = now + remaining / 2;
+					let Some(fresh_head) = self.head_with(&client, digest).await else {
 						source = None;
 						self.retry_later().await?;
 						continue;
@@ -557,10 +591,41 @@ impl Worker {
 						continue;
 					}
 					patch_head = fresh_head;
+					let remaining_after_head =
+						active.expires_at.saturating_duration_since(Instant::now());
+					if remaining_after_head < self.min_patch_lease() {
+						let Some(refreshed) = self
+							.claim_action(active.directory, active.claim, StagingAction::Renew)
+							.await?
+							.filter(|rem| *rem >= self.min_patch_lease())
+						else {
+							return Err(Stop::LostClaim);
+						};
+						let now = Instant::now();
+						active.expires_at = now + refreshed;
+						active.renew_at = now + refreshed / 2;
+					}
 				}
-			}
-			self.check_stall()?;
-			match self.patch(digest, &patch_head, declared, body).await {
+				self.check_stall()?;
+				let Some(budget) = active
+					.expires_at
+					.saturating_duration_since(Instant::now())
+					.checked_sub(self.config.claim_safety_margin)
+				else {
+					return Err(Stop::LostClaim);
+				};
+				if budget.is_zero() {
+					return Err(Stop::LostClaim);
+				}
+				self.config.request_timeout.min(budget)
+			} else {
+				self.check_stall()?;
+				self.config.request_timeout
+			};
+			match self
+				.patch(&client, digest, &patch_head, declared, body, patch_timeout)
+				.await
+			{
 				Some(204) => {
 					self.last_progress = Instant::now();
 					self.extend_leases().await;
@@ -604,18 +669,22 @@ impl Worker {
 	}
 
 	async fn head(&self, digest: Digest) -> Option<Head> {
-		let response = self
-			.target
-			.tls
-			.client(&self.target.endpoint)
-			.await
-			.ok()?
-			.head(self.url(digest))
-			.header("Tus-Resumable", TUS_VERSION)
-			.timeout(self.config.request_timeout)
-			.send()
-			.await
-			.ok()?;
+		let client = self.target.tls.client(&self.target.endpoint).await.ok()?;
+		self.head_with(&client, digest).await
+	}
+
+	async fn head_with(&self, client: &reqwest::Client, digest: Digest) -> Option<Head> {
+		let response = tokio::time::timeout(
+			self.config.request_timeout,
+			client
+				.head(self.url(digest))
+				.header("Tus-Resumable", TUS_VERSION)
+				.timeout(self.config.request_timeout)
+				.send(),
+		)
+		.await
+		.ok()?
+		.ok()?;
 		if response.status() != reqwest::StatusCode::OK {
 			return None;
 		}
@@ -637,24 +706,21 @@ impl Worker {
 	/// The status of one PATCH, or `None` when it could not be sent.
 	async fn patch(
 		&self,
+		client: &reqwest::Client,
 		digest: Digest,
 		head: &Head,
 		declared: Option<u64>,
 		body: Vec<u8>,
+		timeout: Duration,
 	) -> Option<u16> {
-		let mut request = self
-			.target
-			.tls
-			.client(&self.target.endpoint)
-			.await
-			.ok()?
+		let mut request = client
 			.patch(self.url(digest))
 			.header("Tus-Resumable", TUS_VERSION)
 			.header("Content-Type", OFFSET_STREAM)
 			// The Runner also requires the segment length for an empty final PATCH.
 			.header("Content-Length", body.len())
 			.header("Upload-Offset", head.offset)
-			.timeout(self.config.request_timeout);
+			.timeout(timeout);
 		// While the Runner does not know the length, it is declared on the PATCH
 		// that reaches the end of the blob.
 		if head.length.is_none()
@@ -662,7 +728,10 @@ impl Worker {
 		{
 			request = request.header("Upload-Length", total);
 		}
-		let response = request.body(body).send().await.ok()?;
+		let response = tokio::time::timeout(timeout, request.body(body).send())
+			.await
+			.ok()?
+			.ok()?;
 		Some(response.status().as_u16())
 	}
 

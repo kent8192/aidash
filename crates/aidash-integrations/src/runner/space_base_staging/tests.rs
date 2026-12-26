@@ -10,6 +10,7 @@ use axum::{
 };
 use sha2::{Digest as _, Sha256};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use tokio::io::AsyncReadExt as _;
 
 #[derive(Default)]
 struct Blob {
@@ -26,6 +27,18 @@ struct Runner {
 	conflicts: AtomicU32,
 	corrupt_once: AtomicBool,
 	failing: AtomicBool,
+	head_delays: Mutex<HashMap<String, std::collections::VecDeque<Duration>>>,
+	patch_delay: Mutex<Duration>,
+	in_flight_patches: AtomicUsize,
+	max_in_flight_patches: AtomicUsize,
+	patch_started: Mutex<Option<watch::Sender<bool>>>,
+	events: Mutex<Option<Arc<Mutex<Vec<String>>>>>,
+}
+
+fn record_event(events: &Mutex<Option<Arc<Mutex<Vec<String>>>>>, entry: String) {
+	if let Some(log) = events.lock().unwrap().as_ref() {
+		log.lock().unwrap().push(entry);
+	}
 }
 
 fn tus(mut response: Response) -> Response {
@@ -42,6 +55,18 @@ async fn head_blob(
 ) -> Response {
 	assert!(!headers.contains_key("authorization"));
 	assert_eq!(headers["tus-resumable"], "1.0.0");
+	let delay = runner
+		.head_delays
+		.lock()
+		.unwrap()
+		.get_mut(&digest)
+		.and_then(std::collections::VecDeque::pop_front);
+	if let Some(delay) = delay
+		&& !delay.is_zero()
+	{
+		tokio::time::sleep(delay).await;
+	}
+	record_event(&runner.events, format!("head:{digest}"));
 	let blobs = runner.blobs.lock().unwrap();
 	let mut response = StatusCode::OK.into_response();
 	match blobs.get(&digest) {
@@ -89,6 +114,20 @@ async fn patch_blob(
 	let declared = headers
 		.get("upload-length")
 		.map(|v| v.to_str().unwrap().parse::<u64>().unwrap());
+	let active = runner.in_flight_patches.fetch_add(1, Ordering::SeqCst) + 1;
+	runner
+		.max_in_flight_patches
+		.fetch_max(active, Ordering::SeqCst);
+	record_event(&runner.events, format!("patch_start:{digest}"));
+	if let Some(tx) = runner.patch_started.lock().unwrap().as_ref() {
+		let _ = tx.send(true);
+	}
+	let patch_delay = *runner.patch_delay.lock().unwrap();
+	if !patch_delay.is_zero() {
+		tokio::time::sleep(patch_delay).await;
+	}
+	runner.in_flight_patches.fetch_sub(1, Ordering::SeqCst);
+	record_event(&runner.events, format!("patch_end:{digest}"));
 	runner
 		.patches
 		.lock()
@@ -136,20 +175,30 @@ fn hex(bytes: &[u8]) -> String {
 
 struct ClaimBehavior {
 	ttl: Duration,
+	take_ttls: std::collections::VecDeque<Duration>,
 	renew_override: Option<Duration>,
 	take_delay: Duration,
 	renew_delay: Duration,
 	release_delay: Duration,
+	take_count: usize,
+	take_notify_at: Option<(usize, watch::Sender<bool>)>,
+	renew_wait_once: Option<watch::Receiver<bool>>,
+	events: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 impl Default for ClaimBehavior {
 	fn default() -> Self {
 		Self {
 			ttl: Duration::from_secs(60),
+			take_ttls: std::collections::VecDeque::new(),
 			renew_override: None,
 			take_delay: Duration::ZERO,
 			renew_delay: Duration::ZERO,
 			release_delay: Duration::ZERO,
+			take_count: 0,
+			take_notify_at: None,
+			renew_wait_once: None,
+			events: None,
 		}
 	}
 }
@@ -168,27 +217,58 @@ impl TaskPodDirectory for Leases {
 		claim: &StagingClaim,
 		action: StagingAction,
 	) -> Result<Option<Duration>> {
-		let (ttl, renew_override, delay) = {
+		let (ttl, renew_override, delay, events) = {
 			let cfg = self.2.lock().unwrap();
 			let delay = match action {
 				StagingAction::Take => cfg.take_delay,
 				StagingAction::Renew => cfg.renew_delay,
 				StagingAction::Release => cfg.release_delay,
 			};
-			(cfg.ttl, cfg.renew_override, delay)
+			(cfg.ttl, cfg.renew_override, delay, cfg.events.clone())
 		};
 		if !delay.is_zero() {
 			tokio::time::sleep(delay).await;
 		}
-		let mut owners = self.1.lock().unwrap();
 		let key = claim.digest.to_string();
+		if matches!(action, StagingAction::Renew) {
+			let wait_rx = {
+				let now = Instant::now();
+				let owns_live = self
+					.1
+					.lock()
+					.unwrap()
+					.get(&key)
+					.copied()
+					.is_some_and(|(owner, until)| owner == claim.owner && until > now);
+				if owns_live {
+					self.2.lock().unwrap().renew_wait_once.take()
+				} else {
+					None
+				}
+			};
+			if let Some(mut rx) = wait_rx {
+				let _ = rx.wait_for(|started| *started).await;
+			}
+		}
+		let mut owners = self.1.lock().unwrap();
 		let now = Instant::now();
 		let current = owners.get(&key).copied();
-		Ok(match action {
+		let outcome = match action {
 			StagingAction::Take => {
 				if current.is_none_or(|(_, until)| until <= now) {
-					owners.insert(key, (claim.owner, now + ttl));
-					Some(ttl)
+					let mut cfg = self.2.lock().unwrap();
+					let granted = cfg.take_ttls.pop_front().unwrap_or(ttl);
+					cfg.take_count += 1;
+					if let Some((target, tx)) = &cfg.take_notify_at
+						&& cfg.take_count == *target
+					{
+						let _ = tx.send(true);
+					}
+					owners.insert(key.clone(), (claim.owner, now + granted));
+					if let Some(log) = &events {
+						log.lock().unwrap().push(format!("take:{key}"));
+					}
+					Some(granted)
 				} else {
 					None
 				}
@@ -196,9 +276,15 @@ impl TaskPodDirectory for Leases {
 			StagingAction::Renew => {
 				if current.is_some_and(|(owner, until)| owner == claim.owner && until > now) {
 					let granted = renew_override.unwrap_or(ttl);
-					owners.insert(key, (claim.owner, now + granted));
+					owners.insert(key.clone(), (claim.owner, now + granted));
+					if let Some(log) = &events {
+						log.lock().unwrap().push(format!("renew:{key}:ok"));
+					}
 					Some(granted)
 				} else {
+					if let Some(log) = &events {
+						log.lock().unwrap().push(format!("renew:{key}:none"));
+					}
 					None
 				}
 			}
@@ -210,7 +296,8 @@ impl TaskPodDirectory for Leases {
 					None
 				}
 			}
-		})
+		};
+		Ok(outcome)
 	}
 	async fn lease(
 		&self,
@@ -257,6 +344,7 @@ fn fast() -> StagingConfig {
 		renew_every: Duration::ZERO,
 		start_grace: Duration::from_millis(1),
 		claim_release_timeout: Duration::from_millis(80),
+		claim_safety_margin: Duration::from_millis(20),
 	}
 }
 
@@ -606,7 +694,28 @@ async fn independent_registries_send_each_blob_offset_only_once() {
 struct DelayedBlobStore {
 	inner: Arc<dyn BlobStore>,
 	delay: Duration,
-	opens: AtomicUsize,
+	delay_digest: Option<String>,
+	opens_by_digest: Mutex<HashMap<String, usize>>,
+}
+
+impl DelayedBlobStore {
+	fn new(inner: Arc<dyn BlobStore>, delay: Duration, delay_digest: Option<String>) -> Self {
+		Self {
+			inner,
+			delay,
+			delay_digest,
+			opens_by_digest: Mutex::new(HashMap::new()),
+		}
+	}
+
+	fn opens(&self, digest: &str) -> usize {
+		self.opens_by_digest
+			.lock()
+			.unwrap()
+			.get(digest)
+			.copied()
+			.unwrap_or(0)
+	}
 }
 
 #[async_trait::async_trait]
@@ -627,8 +736,21 @@ impl BlobStore for DelayedBlobStore {
 		digest: Digest,
 		range: Option<std::ops::Range<u64>>,
 	) -> Result<Option<aidash_application::ports::blob_store::BlobReader>> {
-		self.opens.fetch_add(1, Ordering::SeqCst);
-		tokio::time::sleep(self.delay).await;
+		let key = digest.to_string();
+		*self
+			.opens_by_digest
+			.lock()
+			.unwrap()
+			.entry(key.clone())
+			.or_default() += 1;
+		if !self.delay.is_zero()
+			&& self
+				.delay_digest
+				.as_ref()
+				.is_none_or(|target| target == &key)
+		{
+			tokio::time::sleep(self.delay).await;
+		}
 		self.inner.get(tenant, digest, range).await
 	}
 
@@ -721,11 +843,13 @@ impl BlobStore for DelayedBlobStore {
 #[tokio::test]
 async fn slow_source_preparation_past_claim_ttl_completes_without_discarding_segment() {
 	let mut rig = rig_with_files(vec![vec![5; 12]]).await;
-	let delayed = Arc::new(DelayedBlobStore {
-		inner: rig.target.blobs.clone(),
-		delay: Duration::from_millis(140),
-		opens: AtomicUsize::new(0),
-	});
+	let manifest_digest = rig.versions[0].digest.clone();
+	let file_digest = digest_of(&rig.files[0]);
+	let delayed = Arc::new(DelayedBlobStore::new(
+		rig.target.blobs.clone(),
+		Duration::from_millis(140),
+		None,
+	));
 	rig.target.blobs = delayed.clone();
 	// Claim expires at 90 ms while a single source open takes 140 ms (still under 1500 ms stall).
 	rig.leases.2.lock().unwrap().ttl = Duration::from_millis(90);
@@ -735,10 +859,221 @@ async fn slow_source_preparation_past_claim_ttl_completes_without_discarding_seg
 		..fast()
 	});
 	assert_eq!(until_settled(&staging, &rig).await, Status::Complete);
-	// Manifest + 1 file = 2 blob opens total (never discarded and reopened on claim expiry).
-	assert_eq!(delayed.opens.load(Ordering::SeqCst), 2);
-	let file = digest_of(&rig.files[0]);
-	assert_eq!(rig.runner.blobs.lock().unwrap()[&file].data, rig.files[0]);
+	// Manifest is opened once for `read_manifest` discovery and once for staging transfer;
+	// the file blob is opened once for staging transfer (neither is reopened after claim expiry).
+	assert_eq!(delayed.opens(&manifest_digest), 2);
+	assert_eq!(delayed.opens(&file_digest), 1);
+	let blobs = rig.runner.blobs.lock().unwrap();
+	let staged_manifest = &blobs[&manifest_digest];
+	assert_eq!(staged_manifest.length, Some(rig.versions[0].size));
+	assert_eq!(digest_of(&staged_manifest.data), manifest_digest);
+	assert_eq!(blobs[&file_digest].data, rig.files[0]);
+}
+
+#[tokio::test]
+async fn reacquisition_head_consuming_lease_requires_post_head_renew_before_patch() {
+	let mut rig = rig_with_files(vec![vec![11; 12]]).await;
+	let manifest_digest = rig.versions[0].digest.clone();
+	let file_digest = digest_of(&rig.files[0]);
+	// Pre-stage the manifest so only the file blob exercises the claim lifecycle.
+	let mut manifest_bytes = Vec::new();
+	rig.target
+		.blobs
+		.get("acme", manifest_digest.parse().unwrap(), None)
+		.await
+		.unwrap()
+		.unwrap()
+		.read_to_end(&mut manifest_bytes)
+		.await
+		.unwrap();
+	rig.runner.blobs.lock().unwrap().insert(
+		manifest_digest.clone(),
+		Blob {
+			data: manifest_bytes,
+			length: Some(rig.versions[0].size),
+		},
+	);
+	let events = Arc::new(Mutex::new(Vec::new()));
+	*rig.runner.events.lock().unwrap() = Some(events.clone());
+	// Initial upload HEAD (0 ms), send_blob HEAD (0 ms), reacquisition HEAD (290 ms).
+	rig.runner.head_delays.lock().unwrap().insert(
+		file_digest.clone(),
+		std::collections::VecDeque::from([
+			Duration::ZERO,
+			Duration::ZERO,
+			Duration::from_millis(290),
+		]),
+	);
+	rig.target.blobs = Arc::new(DelayedBlobStore::new(
+		rig.target.blobs.clone(),
+		Duration::from_millis(110),
+		Some(file_digest.clone()),
+	));
+	{
+		let mut cfg = rig.leases.2.lock().unwrap();
+		// First Take (70 ms) expires during the 110 ms open; reacquisition Take returns 350 ms,
+		// leaving ~60 ms (< 320 ms min_patch_lease) after the 290 ms HEAD.
+		cfg.take_ttls = std::collections::VecDeque::from([
+			Duration::from_millis(70),
+			Duration::from_millis(350),
+		]);
+		cfg.ttl = Duration::from_millis(600);
+		cfg.events = Some(events.clone());
+	}
+	let staging = Staging::new(StagingConfig {
+		request_timeout: Duration::from_millis(300),
+		claim_safety_margin: Duration::from_millis(20),
+		stall_after: Duration::from_secs(3),
+		..fast()
+	});
+	assert_eq!(until_settled(&staging, &rig).await, Status::Complete);
+	assert_eq!(
+		rig.runner.blobs.lock().unwrap()[&file_digest].data,
+		rig.files[0]
+	);
+	let log = events.lock().unwrap().clone();
+	let take_event = format!("take:{file_digest}");
+	let head_event = format!("head:{file_digest}");
+	let renew_ok_event = format!("renew:{file_digest}:ok");
+	let patch_start_event = format!("patch_start:{file_digest}");
+	let take_positions: Vec<usize> = log
+		.iter()
+		.enumerate()
+		.filter_map(|(idx, entry)| (entry == &take_event).then_some(idx))
+		.collect();
+	assert!(
+		take_positions.len() >= 2,
+		"expected initial + reacquisition Take: {log:?}"
+	);
+	let reacquire_take = take_positions[1];
+	let tail = &log[reacquire_take..];
+	let head_idx = tail
+		.iter()
+		.position(|entry| entry == &head_event)
+		.expect("reacquisition HEAD recorded");
+	let renew_idx = tail
+		.iter()
+		.enumerate()
+		.skip(head_idx + 1)
+		.find_map(|(idx, entry)| (entry == &renew_ok_event).then_some(idx))
+		.expect("post-HEAD Renew must succeed before PATCH");
+	let patch_idx = tail
+		.iter()
+		.position(|entry| entry == &patch_start_event)
+		.expect("PATCH recorded");
+	assert!(
+		head_idx < renew_idx && renew_idx < patch_idx,
+		"PATCH must wait for a fresh full Renew after slow HEAD: {tail:?}"
+	);
+}
+
+#[tokio::test]
+async fn reacquisition_head_expiry_with_competing_owner_emits_no_simultaneous_patch() {
+	let mut rig = rig_with_files(vec![vec![13; 12]]).await;
+	let manifest_digest = rig.versions[0].digest.clone();
+	let file_digest = digest_of(&rig.files[0]);
+	let fast_blobs = rig.target.blobs.clone();
+	let mut manifest_bytes = Vec::new();
+	fast_blobs
+		.get("acme", manifest_digest.parse().unwrap(), None)
+		.await
+		.unwrap()
+		.unwrap()
+		.read_to_end(&mut manifest_bytes)
+		.await
+		.unwrap();
+	rig.runner.blobs.lock().unwrap().insert(
+		manifest_digest.clone(),
+		Blob {
+			data: manifest_bytes,
+			length: Some(rig.versions[0].size),
+		},
+	);
+	let (reacquired_tx, mut reacquired_rx) = watch::channel(false);
+	let (patch_started_tx, patch_started_rx) = watch::channel(false);
+	*rig.runner.patch_started.lock().unwrap() = Some(patch_started_tx);
+	*rig.runner.patch_delay.lock().unwrap() = Duration::from_millis(100);
+	rig.runner.head_delays.lock().unwrap().insert(
+		file_digest.clone(),
+		std::collections::VecDeque::from([
+			Duration::ZERO,
+			Duration::ZERO,
+			Duration::from_millis(290),
+		]),
+	);
+	rig.target.blobs = Arc::new(DelayedBlobStore::new(
+		fast_blobs.clone(),
+		Duration::from_millis(110),
+		Some(file_digest.clone()),
+	));
+	{
+		let mut cfg = rig.leases.2.lock().unwrap();
+		// Worker A takes 70 ms (expires during 110 ms open), then reacquires for 350 ms;
+		// after its 290 ms HEAD, its post-HEAD Renew waits until competitor B takes over
+		// upon expiry and enters PATCH, proving A does not emit a simultaneous body.
+		cfg.take_ttls = std::collections::VecDeque::from([
+			Duration::from_millis(70),
+			Duration::from_millis(350),
+		]);
+		cfg.ttl = Duration::from_millis(600);
+		cfg.take_notify_at = Some((2, reacquired_tx));
+		cfg.renew_wait_once = Some(patch_started_rx);
+	}
+	let competitor_target = Target {
+		blobs: fast_blobs,
+		..rig.target.clone()
+	};
+	let competitor_versions = rig.versions.clone();
+	let competitor = tokio::spawn(async move {
+		reacquired_rx.wait_for(|taken| *taken).await.unwrap();
+		// Wait until worker A's 350 ms reacquisition claim expires, then take and PATCH.
+		tokio::time::sleep(Duration::from_millis(370)).await;
+		let staging = Staging::new(StagingConfig {
+			request_timeout: Duration::from_millis(300),
+			claim_safety_margin: Duration::from_millis(20),
+			stall_after: Duration::from_secs(3),
+			..fast()
+		});
+		for _ in 0..400 {
+			let status = staging
+				.status(&competitor_target, &competitor_versions)
+				.await
+				.unwrap();
+			if status != Status::Running {
+				return status;
+			}
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+		panic!("competitor staging never settled");
+	});
+	let staging = Staging::new(StagingConfig {
+		request_timeout: Duration::from_millis(300),
+		claim_safety_margin: Duration::from_millis(20),
+		stall_after: Duration::from_secs(3),
+		..fast()
+	});
+	let (status_a, status_b) = tokio::join!(until_settled(&staging, &rig), competitor);
+	assert_eq!(status_a, Status::Complete);
+	assert_eq!(status_b.unwrap(), Status::Complete);
+	assert_eq!(
+		rig.runner.max_in_flight_patches.load(Ordering::SeqCst),
+		1,
+		"competing replicas must never send PATCH bodies simultaneously"
+	);
+	let file_patches: Vec<_> = rig
+		.runner
+		.patches
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|p| p.0 == file_digest)
+		.cloned()
+		.collect();
+	assert_eq!(file_patches.len(), 1, "only the winning owner sends PATCH");
+	assert_eq!(
+		rig.runner.blobs.lock().unwrap()[&file_digest].data,
+		rig.files[0]
+	);
 }
 
 #[tokio::test]
@@ -764,11 +1099,11 @@ async fn insufficient_remaining_lease_refuses_patch_before_sending() {
 async fn blocked_claim_take_renew_and_release_respect_progress_deadline() {
 	// 1. Blocked Take stalls within stall_after with zero source opens / PATCHes.
 	let mut take_rig = rig_with_files(vec![vec![3; 12]]).await;
-	let opens = Arc::new(DelayedBlobStore {
-		inner: take_rig.target.blobs.clone(),
-		delay: Duration::ZERO,
-		opens: AtomicUsize::new(0),
-	});
+	let opens = Arc::new(DelayedBlobStore::new(
+		take_rig.target.blobs.clone(),
+		Duration::ZERO,
+		None,
+	));
 	take_rig.target.blobs = opens.clone();
 	take_rig.leases.2.lock().unwrap().take_delay = Duration::from_secs(5);
 	let staging = Staging::new(StagingConfig {
@@ -779,8 +1114,9 @@ async fn blocked_claim_take_renew_and_release_respect_progress_deadline() {
 	let started = Instant::now();
 	assert_eq!(until_settled(&staging, &take_rig).await, Status::Stalled);
 	assert!(started.elapsed() < Duration::from_secs(2));
-	// Only the manifest was opened before Take blocked on the first file.
-	assert_eq!(opens.opens.load(Ordering::SeqCst), 1);
+	// Only the manifest was opened for discovery before Take blocked on the first blob.
+	assert_eq!(opens.opens(&take_rig.versions[0].digest), 1);
+	assert_eq!(opens.opens(&digest_of(&take_rig.files[0])), 0);
 	assert!(take_rig.runner.patches.lock().unwrap().is_empty());
 
 	// 2. Blocked Renew stalls within stall_after with zero PATCHes.
