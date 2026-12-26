@@ -1432,6 +1432,13 @@ async fn require_proof_in(
 			"A Fold failure is settled with the Fold that failed".into(),
 		));
 	}
+	// The direct settlement port does not go through Store::complete_in.
+	// A terminal failure still needs resolution or explicit abandonment (ADR 0119).
+	if outcome.is_completed()
+		&& crate::apps::workspaces::models::Task::unfinished_children(tx, task.id).await?
+	{
+		return Err(Error::Conflict("task has unresolved children".into()));
+	}
 	let wanted = if outcome.is_completed() {
 		Verdict::Met
 	} else {
