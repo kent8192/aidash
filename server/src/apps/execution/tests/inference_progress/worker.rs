@@ -349,3 +349,300 @@ async fn a_streamed_reply_is_shown_live_and_accepted_once(
 	until(|| service.snapshot().registered_scopes == 0).await;
 	cleanup(f, &url, &schema).await;
 }
+
+/// Real `advance_step` + `InferenceRecheck` authority-refusal path:
+/// streams an initial delta (committed), holds a PostgreSQL row lock on
+/// `task_executions` so a second streamed delta blocks at the real DB append
+/// boundary, revokes the Run's credential while blocked, and proves that
+/// `advance_step` orderly closes and disposes the blocked progress DB
+/// transaction BEFORE releasing the PG barrier and while the Run's
+/// `DrainSupervisor` stays open — leaving no late progress row or SSE frame.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authority_revocation_during_streaming_disposes_blocked_progress_append_without_draining_run(
+	#[from(super::progress_service)] service: sse::Service,
+	#[from(long_lease_runtime)] _runtime: common::RuntimeFuture,
+	#[future(awt)]
+	#[from(common::native_application)]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(), service.clone(), Arc::new(|router| router), _runtime.clone())]
+	fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application.clone();
+
+	let (entered_tx, mut entered_rx) = oneshot::channel::<Value>();
+	let (second_tx, second_rx) = oneshot::channel::<()>();
+	let (finish_tx, finish_rx) = oneshot::channel::<()>();
+	let gates = Arc::new(Mutex::new(Some((entered_tx, second_rx, finish_rx))));
+	let router = Arc::new(
+		reinhardt::test::stub::StubRouter::new()
+			.route(
+				"/v1/chat/completions",
+				http::Method::POST,
+				reply(move |request: reinhardt::Request| {
+					let body = request.json::<Value>().unwrap();
+					let (entered_tx, second_rx, finish_rx) = gates
+						.lock()
+						.unwrap()
+						.take()
+						.expect("exactly one provider call");
+					async move {
+						let _ = entered_tx.send(body);
+						let stream = async_stream::stream! {
+							yield delta(json!({"role":"assistant"}));
+							yield delta(json!({"content":"Committed before revocation"}));
+							if second_rx.await.is_ok() {
+								yield delta(json!({"content":"blocked-revoked-canary"}));
+							}
+							let _ = finish_rx.await;
+							yield chunk(json!({
+								"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
+								"usage":{"prompt_tokens":12,"completion_tokens":2}
+							}));
+							yield Ok(bytes::Bytes::from_static(b"data: [DONE]\n\n"));
+						};
+						Response::ok()
+							.with_stream(stream)
+							.with_header("Content-Type", "text/event-stream")
+					}
+				}),
+			)
+			.into_server_router(),
+	);
+	let server = upstream(router).await;
+	let (policy, token, task_id) = bootstrap(&f, &app, &server.url).await;
+	admit_streaming_agent(&f, &app, &token, policy).await;
+	let (status, claimed) = request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/tasks/{task_id}/claim"),
+		json!({"revision":0,"agent":{"id":"research","version":"1.0.1"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{claimed}");
+	let harness = Harness {
+		federation: f.clone(),
+	};
+	assert!(harness.worker_once().await.unwrap());
+	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	assert_eq!(run.phase().as_str(), "THINKING");
+
+	// Select the Run's actual persisted execution credential and issue a
+	// distinct non-revoked observer credential so revoking the Run's credential
+	// does not close `live`.
+	let run_credential_id: Uuid =
+		sqlx::query_scalar("SELECT credential_id FROM authorization_execution WHERE run_id = $1")
+			.bind(run.id)
+			.fetch_one(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	let observer = aidash_server::authorization::Authorization {
+		pool: f.store.pool.clone(),
+	}
+	.issue_credential("acme", "alice", 3600, "fixture")
+	.await
+	.unwrap();
+	assert_ne!(
+		observer.credential.id, run_credential_id,
+		"observer credential must differ from the Run's persisted execution credential"
+	);
+	let administrator = common::BrowserMapping::new(&f, "acme", "alice").await;
+	assert_ne!(
+		administrator.credential,
+		run_credential_id.to_string(),
+		"administrator credential must differ from the Run's persisted execution credential"
+	);
+	let observer_token = observer.token;
+
+	let mut workers = JoinSet::new();
+	let worker = harness.clone();
+	workers.spawn(async move { worker.worker_once().await });
+	let sent = timeout(Duration::from_secs(10), &mut entered_rx)
+		.await
+		.expect("worker must reach the streaming provider")
+		.unwrap();
+	assert_eq!(sent["stream"], true);
+
+	let mut live = Stream::open(&app, &observer_token, run.id, None, None).await;
+	let started = live.frame().await;
+	assert_eq!(started.event, "inference.outcome");
+	let first_delta = live.frame().await;
+	assert_eq!(first_delta.event, "inference.delta");
+	assert_eq!(
+		first_delta.data["data"]["item"]["text"],
+		"Committed before revocation"
+	);
+
+	// Capture the exact live Run supervisor instance before revocation so we
+	// prove the same instance remains open afterward.
+	let run_sup = f
+		.store
+		.run_drains
+		.current_run_supervisor(run.id)
+		.await
+		.expect("live Run must hold a registered DrainSupervisor during advance_step");
+	assert!(
+		!run_sup.is_draining(),
+		"Run supervisor must be open before revocation"
+	);
+
+	// Hold a real PostgreSQL row lock on task_executions so the next streamed
+	// progress batch blocks inside Store::append_inference_progress -> fence().
+	let mut barrier_tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let barrier_pid: i32 = aidash_server::database::native::query_scalar("SELECT pg_backend_pid()")
+		.scalar_one(&mut *barrier_tx)
+		.await
+		.unwrap();
+	let locked: Uuid = aidash_server::database::lock_order::scalar_one(
+		&mut *barrier_tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run.id)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(locked, run.id);
+
+	// Record monotonic start time before triggering the second streamed delta
+	// so we prove physical transaction disposal is driven by authority refusal
+	// strictly before `APPEND_TIMEOUT` (5s).
+	let append_started = tokio::time::Instant::now();
+	second_tx.send(()).unwrap();
+	let pool = f.store.pool.fixture_driver().clone();
+	let (blocked_pid, blocked_xact_start): (i32, chrono::DateTime<chrono::Utc>) =
+		timeout(Duration::from_secs(3), async {
+			loop {
+				let row: Option<(i32, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+					"SELECT pid, xact_start FROM pg_stat_activity \
+					 WHERE datname = current_database() \
+					   AND xact_start IS NOT NULL \
+					   AND $1 = ANY(pg_blocking_pids(pid)) \
+					 LIMIT 1",
+				)
+				.bind(barrier_pid)
+				.fetch_optional(&pool)
+				.await
+				.unwrap();
+				if let Some(found) = row {
+					return found;
+				}
+				tokio::time::sleep(Duration::from_millis(15)).await;
+			}
+		})
+		.await
+		.expect("streaming progress append must block on task_executions row lock");
+
+	// Trigger real authority revocation while the progress append is blocked.
+	let (status, revoked) = administrator
+		.send(
+			"POST",
+			&format!("/api/authorization/acme/credentials/{run_credential_id}/revoke"),
+			json!({}),
+		)
+		.await;
+	assert_eq!(status, 200, "{revoked}");
+
+	// While barrier_tx is still held and strictly before APPEND_TIMEOUT, prove
+	// the exact `(blocked_pid, blocked_xact_start)` PostgreSQL transaction
+	// itself is physically absent and holds zero locks (not merely unblocked
+	// while still open/aborted).
+	let append_timeout = aidash_harness::agent::progress::APPEND_TIMEOUT;
+	let remaining = append_timeout
+		.checked_sub(append_started.elapsed())
+		.expect("revocation must start strictly before APPEND_TIMEOUT");
+	timeout(remaining, async {
+		loop {
+			let (open_xacts, held_locks): (i64, i64) = sqlx::query_as(
+				"SELECT \
+				 (SELECT count(*) FROM pg_stat_activity \
+				  WHERE datname = current_database() \
+				    AND pid = $1 \
+				    AND xact_start = $2), \
+				 (SELECT count(*) FROM pg_locks l \
+				  JOIN pg_stat_activity a ON a.pid = l.pid \
+				  WHERE a.datname = current_database() \
+				    AND a.pid = $1 \
+				    AND a.xact_start = $2)",
+			)
+			.bind(blocked_pid)
+			.bind(blocked_xact_start)
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+			if open_xacts == 0 && held_locks == 0 {
+				return;
+			}
+			tokio::time::sleep(Duration::from_millis(15)).await;
+		}
+	})
+	.await
+	.expect(
+		"refusal must physically dispose blocked progress transaction strictly before APPEND_TIMEOUT",
+	);
+	let disposal_elapsed = append_started.elapsed();
+	assert!(
+		disposal_elapsed < append_timeout,
+		"physical disposal took {disposal_elapsed:?}, must finish strictly before APPEND_TIMEOUT ({append_timeout:?})"
+	);
+	let run_sup_after = f
+		.store
+		.run_drains
+		.current_run_supervisor(run.id)
+		.await
+		.expect("Run supervisor must remain registered while advance_step is active");
+	assert!(
+		run_sup.same_instance(&run_sup_after),
+		"normal authority refusal must keep the exact same Run supervisor instance"
+	);
+	assert!(
+		!run_sup.is_draining(),
+		"Run supervisor must stay open during normal authority refusal"
+	);
+
+	// Release the PG barrier so advance_step records the revoked outcome and pauses the Run.
+	barrier_tx.rollback().await.unwrap();
+	let _ = finish_tx.send(());
+	let stepped = timeout(Duration::from_secs(10), workers.join_next())
+		.await
+		.expect("worker must finish recording revoked outcome once barrier releases")
+		.unwrap()
+		.unwrap()
+		.unwrap();
+	assert!(stepped);
+
+	let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	assert_eq!(current.control.as_str(), "PAUSED");
+	assert_eq!(current.phase().as_str(), "THINKING");
+	assert!(json!(current.state)["data"].get("response").is_none());
+
+	let stored_texts: Vec<String> = sqlx::query_scalar(
+		"SELECT item->>'text' FROM inference_progress \
+		 WHERE run_id = $1 AND kind = 'text' AND item ? 'text' ORDER BY seq ASC",
+	)
+	.bind(run.id)
+	.fetch_all(&pool)
+	.await
+	.unwrap();
+	assert_eq!(stored_texts, vec!["Committed before revocation"]);
+
+	let outcome = live.frame().await;
+	assert_eq!(outcome.event, "inference.outcome", "{outcome:?}");
+	assert_eq!(
+		outcome.data["data"]["item"],
+		json!({"outcome": "interrupted", "reason": "revoked"})
+	);
+	live.quiet(Duration::from_millis(400)).await;
+
+	drop(live);
+	drop(server);
+	service.shutdown();
+	until(|| service.snapshot().registered_scopes == 0).await;
+	cleanup(f, &url, &schema).await;
+}

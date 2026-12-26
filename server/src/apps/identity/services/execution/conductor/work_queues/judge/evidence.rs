@@ -151,7 +151,7 @@ fn bind_assignments(
 
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) const STALE_MANIFEST: &str = "STORAGE_MANIFEST_STALE";
+pub(in super::super) const STALE_MANIFEST: &str = "STORAGE_MANIFEST_STALE";
 
 /// The files changed since they were read, or are still being saved.
 pub(super) fn is_stale(error: &Error) -> bool {
@@ -365,12 +365,16 @@ fn read_back_paths(
 	(selected, remaining)
 }
 
-fn absolute_path(c: &JudgeCandidate, path: &str) -> String {
+pub(in super::super) fn absolute_path_in(output_dir: &str, path: &str) -> String {
 	if path.starts_with('/') {
 		path.to_owned()
 	} else {
-		format!("{}{path}", c.output_dir)
+		format!("{output_dir}{path}")
 	}
+}
+
+fn absolute_path(c: &JudgeCandidate, path: &str) -> String {
+	absolute_path_in(&c.output_dir, path)
 }
 
 /// Read the candidate's file evidence, from live Pods and saved trees, outside any database
@@ -543,6 +547,228 @@ pub(super) async fn assemble(
 		order.push(positions);
 		runs.insert(name.clone(), run);
 	}
+	// A Migration can carry finished first readings or accepted `PageImage`
+	// provenances across repeated recoveries, never a Run's other authority.
+	// Verify every original parent, Run, current grant and image individually.
+	// Do not let that Run satisfy new command/file requirements.
+	let mut previous = BTreeMap::new();
+	for (name, origins) in &exec.preserved_readers {
+		let page_image_reqs: Vec<_> = exec
+			.evidence_requirements()
+			.iter()
+			.filter_map(|req| match req {
+				Requirement::PageImage {
+					source,
+					page,
+					participant,
+				} if participant == name
+					&& !images.iter().any(|existing| {
+						existing.participant == *name
+							&& existing.page == *page
+							&& super::super::readings::matches_source(source, &existing.source)
+					}) =>
+				{
+					Some((source, *page))
+				}
+				_ => None,
+			})
+			.collect();
+		let mut verified_origins = BTreeSet::new();
+		// Pass 1: every origin referenced by an active FirstReading must pass all
+		// provenance, locality, visibility, revocation, and Drive checks fail-closed.
+		for (parent, origin) in origins.iter() {
+			let has_readings = exec
+				.readings
+				.iter()
+				.any(|r| r.participant == *name && r.origin == *origin);
+			if !has_readings {
+				continue;
+			}
+			let task = goals::task(&mut **access.tx, origin.task, false).await?;
+			let run = RunInput::read_run(&mut **access.tx, origin.run).await?;
+			if task.parent_id != Some(*parent)
+				|| run.id != origin.run
+				|| run.task_id != origin.task
+				|| !run.is_local(f.store.deployment.as_str())
+				|| !access.run_visible(run.metadata()).await?
+				|| storage::run_revoked(&mut **access.tx, &access.identity.tenant, run.id).await?
+			{
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ReadRecheckFailed,
+				));
+			}
+			for reading in exec
+				.readings
+				.iter()
+				.filter(|r| r.participant == *name && r.origin == *origin)
+			{
+				let image = &reading.image;
+				if !run.context.accepted_page_images.contains(image) {
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::WrongScope,
+					));
+				}
+				if let aidash_domain::media::PageImageOrigin::Drive { entry_id, .. } = image.origin
+					&& !crate::apps::drives::repository::source_visible(access, entry_id).await?
+				{
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::DriveAccessDenied,
+					));
+				}
+				images.push(AcceptedImage {
+					participant: name.clone(),
+					source: image.origin.source_ref(),
+					page: image.page,
+					source_digest: image.source_digest.clone(),
+					image_digest: image.page_image.clone(),
+					selection: image.clone(),
+				});
+			}
+			for &(req_source, req_page) in &page_image_reqs {
+				for image in run.context.accepted_page_images.iter().filter(|img| {
+					img.page == req_page
+						&& super::super::readings::matches_source(
+							req_source,
+							&img.origin.source_ref(),
+						)
+				}) {
+					if let aidash_domain::media::PageImageOrigin::Drive { entry_id, .. } =
+						image.origin && !crate::apps::drives::repository::source_visible(
+						access, entry_id,
+					)
+					.await?
+					{
+						continue;
+					}
+					let already_recorded = images.iter().any(|existing| {
+						existing.participant == *name && existing.selection == *image
+					});
+					if !already_recorded {
+						images.push(AcceptedImage {
+							participant: name.clone(),
+							source: image.origin.source_ref(),
+							page: image.page,
+							source_digest: image.source_digest.clone(),
+							image_digest: image.page_image.clone(),
+							selection: image.clone(),
+						});
+					}
+				}
+			}
+			sources.push(json!({"participant":name, "task_id":origin.task, "run_id":origin.run, "attempt":origin.attempt, "original_item_task":parent}));
+			previous.insert(run.id, run);
+			verified_origins.insert(origin.run);
+		}
+
+		// Pass 2: satisfy any remaining standalone PageImage requirements from
+		// verified historical origins, excluding superseded revoked/unauthorized
+		// origins when a verified replacement satisfies the requirement, while
+		// still failing closed if any requirement remains unsatisfied.
+		if !page_image_reqs.is_empty() {
+			let mut first_page_image_err: Option<Error> = None;
+			for (parent, origin) in origins.iter() {
+				if verified_origins.contains(&origin.run) {
+					continue;
+				}
+				let remaining_reqs: Vec<_> = page_image_reqs
+					.iter()
+					.copied()
+					.filter(|&(req_source, req_page)| {
+						!images.iter().any(|existing| {
+							existing.participant == *name
+								&& existing.page == req_page
+								&& super::super::readings::matches_source(
+									req_source,
+									&existing.source,
+								)
+						})
+					})
+					.collect();
+				if remaining_reqs.is_empty() {
+					break;
+				}
+				let task = goals::task(&mut **access.tx, origin.task, false).await?;
+				let run = RunInput::read_run(&mut **access.tx, origin.run).await?;
+				let has_matching_page_image =
+					remaining_reqs.iter().any(|&(req_source, req_page)| {
+						run.context.accepted_page_images.iter().any(|img| {
+							img.page == req_page
+								&& super::super::readings::matches_source(
+									req_source,
+									&img.origin.source_ref(),
+								)
+						})
+					});
+				if !has_matching_page_image {
+					continue;
+				}
+				if task.parent_id != Some(*parent)
+					|| run.id != origin.run
+					|| run.task_id != origin.task
+					|| !run.is_local(f.store.deployment.as_str())
+					|| !access.run_visible(run.metadata()).await?
+					|| storage::run_revoked(&mut **access.tx, &access.identity.tenant, run.id)
+						.await?
+				{
+					first_page_image_err.get_or_insert(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::ReadRecheckFailed,
+					));
+					continue;
+				}
+				let mut contributed = false;
+				for &(req_source, req_page) in &remaining_reqs {
+					for image in run.context.accepted_page_images.iter().filter(|img| {
+						img.page == req_page
+							&& super::super::readings::matches_source(
+								req_source,
+								&img.origin.source_ref(),
+							)
+					}) {
+						if let aidash_domain::media::PageImageOrigin::Drive { entry_id, .. } =
+							image.origin && !crate::apps::drives::repository::source_visible(
+							access, entry_id,
+						)
+						.await?
+						{
+							first_page_image_err.get_or_insert(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::DriveAccessDenied,
+							));
+							continue;
+						}
+						let already_recorded = images.iter().any(|existing| {
+							existing.participant == *name && existing.selection == *image
+						});
+						if !already_recorded {
+							images.push(AcceptedImage {
+								participant: name.clone(),
+								source: image.origin.source_ref(),
+								page: image.page,
+								source_digest: image.source_digest.clone(),
+								image_digest: image.page_image.clone(),
+								selection: image.clone(),
+							});
+						}
+						contributed = true;
+					}
+				}
+				if contributed {
+					sources.push(json!({"participant":name, "task_id":origin.task, "run_id":origin.run, "attempt":origin.attempt, "original_item_task":parent}));
+					previous.insert(run.id, run);
+					verified_origins.insert(origin.run);
+				}
+			}
+			let still_unsatisfied = page_image_reqs.iter().any(|&(req_source, req_page)| {
+				!images.iter().any(|existing| {
+					existing.participant == *name
+						&& existing.page == req_page
+						&& super::super::readings::matches_source(req_source, &existing.source)
+				})
+			});
+			if still_unsatisfied && let Some(err) = first_page_image_err {
+				return Err(err);
+			}
+		}
+	}
 	let mut replies = Vec::new();
 	for (id, reply) in &exec.routed_replies {
 		if !exec
@@ -657,21 +883,21 @@ pub(super) async fn assemble(
 				let mut original = None;
 				let mut ids = BTreeSet::new();
 				for id in participants {
-					let run = runs.get(id).ok_or(Error::ForbiddenBecause(
-						aidash_domain::ForbiddenReason::NotVisible,
-					))?;
 					let reading = exec
 						.readings
 						.iter()
 						.find(|r| {
 							r.participant == *id
 								&& r.image.origin.source_ref() == source
-								&& r.image.page == *page && exec
-								.participants
-								.get(id)
-								.and_then(|p| p.source())
-								.as_ref() == Some(&r.origin)
+								&& r.image.page == *page && exec.reading_source(id, &r.origin)
 						})
+						.ok_or(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotVisible,
+						))?;
+					let run = runs
+						.get(id)
+						.filter(|run| run.id == reading.origin.run)
+						.or_else(|| previous.get(&reading.origin.run))
 						.ok_or(Error::ForbiddenBecause(
 							aidash_domain::ForbiddenReason::NotVisible,
 						))?;
@@ -685,7 +911,7 @@ pub(super) async fn assemble(
 					}
 					original = Some(&reading.image);
 					drafts.push(
-						json!({"participant":id,"source":source,"page":page,"text":reading.text}),
+						json!({"participant":id,"source":source,"page":page,"text":reading.text,"run_id":reading.origin.run,"task_id":reading.origin.task}),
 					);
 				}
 				(

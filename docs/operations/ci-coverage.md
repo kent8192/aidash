@@ -15,6 +15,15 @@ The Rust coverage upload job installs Codecov CLI 11.3.1 from PyPI through the p
 `codecov/codecov-action`'s official `use_pypi` input. OIDC authentication,
 the explicit LCOV input and `fail_ci_if_error: true` remain required.
 
+## Shared acceptance binaries
+
+PRs build `aidash` and `manage` with `--release` and Cargo's local ThinLTO
+(`lto = false`). This avoids running cross-crate optimization separately for
+both executables. The browser, collaboration, federation and Bruno jobs use
+the same verified pair. An expired artifact takes the same build path.
+Release CI on develop retains the shipping profile, including cross-crate
+ThinLTO. It remains the check for regressions specific to that optimization.
+
 ## E2E-only coverage floor
 
 Codecov reports all partitions together. The **Rust coverage upload** job also
@@ -52,6 +61,13 @@ selected binary keeps its ordinary shared service fixtures and concurrency.
 `scripts/test-rust.sh --coverage --partition NAME --shard 1` builds the extension-enabled
 PostgreSQL image when required and writes `coverage/rust-NAME-1.lcov`; shard 2
 writes the corresponding `-2.lcov`. Omitting `--shard` runs the complete field.
+In CI, `build-test-postgres` builds the disposable image once alongside the
+Rust archive producer whenever any partition other than foundation is selected.
+The database shards load the same image into separate local Docker daemons.
+Each shard still creates its own containers and databases. A missing artifact
+after expiry triggers a local build at the verified checkout. A partial,
+corrupt or mismatched download fails the shard before the tests run.
+
 Each shard first runs `scripts/free-ci-runner-disk.sh`, which removes preinstalled
 toolchains no Rust test uses. The instrumented target directory and the per-test
 PostgreSQL databases share the runner's root disk, and federation shards had run out
@@ -235,15 +251,19 @@ jobs; keep the deadline and required acceptance assertions.
 
 ## Standalone products
 
-`Standalone Authentication web contracts` and `Standalone Marketplace web
-contracts` build the independent `enterprise/{auth,marketplace}/frontend` Pages
-projects, lint native/WASM targets, and run their Playwright contracts. The
-Authentication job publishes its built static assets for `Standalone native
-service acceptance`. That job builds only the two service packages, verifies
-their production dependency graphs, and runs `scripts/test-standalone-services.py`
-with a disposable PostgreSQL database and production bootstrap/seal scripts.
-It starts no Cloud server, worker, NATS or Cloud migrations. The `CI Success`
-aggregate requires this service acceptance job for full CI.
+The `standalone-pages` job installs wasm-pack once and builds both release
+bundles in the enterprise Cargo workspace. Three required checks run in parallel
+after the uploads finish.
+
+- Marketplace lints native and WASM targets and tests its Pages in Chromium.
+- Authentication runs the same checks for Auth and downloads both bundles
+  because its browser fixture signs in through the Marketplace BFF.
+- Native service acceptance builds the two service binaries and runs
+  `scripts/test-standalone-services.py` with both bundles and disposable PostgreSQL.
+  It starts no Cloud server, worker, NATS or Cloud migrations.
+
+`CI Success` requires the producer and all three consumers on full CI and
+when a scoped change selects the standalone products.
 
 `Standalone container acceptance` uses a separate runner to build all four
 images and run `scripts/test-standalone-compose.py` against the actual Compose

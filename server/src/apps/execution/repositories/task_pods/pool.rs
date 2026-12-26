@@ -24,6 +24,15 @@ pub(crate) async fn reconcile(
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
 			let mut spaces = BTreeSet::new();
+			use crate::apps::execution::models::task_pods::PodHeartbeat;
+			for h in PodHeartbeat::objects()
+				.filter(PodHeartbeat::field_observed_at().gt(Some(cutoff)))
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(DbError::from)?
+			{
+				spaces.insert((h.tenant, h.scratch_space_id));
+			}
 			for row in TaskPod::objects()
 				.filter(TaskPod::field_last_active_at().gt(cutoff))
 				.all_with_executor(&mut **tx)
@@ -152,6 +161,7 @@ async fn reconcile_space(store: &Store, tenant: &str, space: Uuid, target: u8) -
 	)
 	.await?;
 	let now = Utc::now();
+	heartbeat::overlay(&mut **locked.tx(), &mut pods, &mut []).await?;
 	let active = pods
 		.iter()
 		.any(|p| p.task_id.is_some() && live(p) && p.last_active_at > now - ACTIVE_SPACE_WINDOW);

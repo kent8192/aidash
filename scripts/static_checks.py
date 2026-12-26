@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|gateway-grants|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|gateway-grants|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR] [--jobs N]
 """
 
 import argparse
@@ -19,7 +19,9 @@ import re
 import subprocess
 import sys
 import tomllib
+from concurrent.futures import ProcessPoolExecutor
 from http import HTTPStatus
+from itertools import repeat
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -6812,6 +6814,11 @@ CHECKS = {
 }
 
 
+def run_check(name, root):
+    # Two pinned literals can fail for one reason. Report each message once.
+    return list(dict.fromkeys(CHECKS[name](root)))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("check", nargs="?", default="all", choices=["all", *CHECKS])
@@ -6819,14 +6826,22 @@ def main(argv=None):
     parser.add_argument(
         "--write-baseline", action="store_true", help="record removed and moved queries before `orm-queries` runs"
     )
+    parser.add_argument("--jobs", type=int, default=1, help="maximum number of concurrent checks")
     args = parser.parse_args(argv)
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     if args.write_baseline and not write_orm_query_baseline(args.root.resolve()):
         print("the baseline does not take new queries")
     names = list(CHECKS) if args.check == "all" else [args.check]
+    root = args.root.resolve()
+    if args.jobs == 1:
+        results = map(run_check, names, repeat(root))
+    else:
+        # Preserve the serial diagnostic order, including when several checks fail.
+        with ProcessPoolExecutor(max_workers=min(args.jobs, len(names))) as pool:
+            results = pool.map(run_check, names, repeat(root))
     failed = False
-    for name in names:
-        # Two pinned literals can fail for one reason; report each message once.
-        errors = list(dict.fromkeys(CHECKS[name](args.root.resolve())))
+    for name, errors in zip(names, results, strict=True):
         print(f"{'FAIL' if errors else 'ok  '} {name}")
         for error in errors:
             print(f"  {error}")

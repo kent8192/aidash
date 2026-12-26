@@ -206,6 +206,10 @@ pub struct Store {
 	/// admitting Conductor Requests, Conductor Questions and their Journal
 	/// shapes. Defaults to `false` (phase 1 reader-first rollout).
 	pub(crate) conductor_requests: std::sync::Arc<std::sync::atomic::AtomicBool>,
+	/// Phase-2 rollout gate for image-hold recovery migrations (ADR 0238 §6):
+	/// admitting `ItemMigrated` transitions out of an image-mismatch
+	/// `JudgmentHold`. Defaults to `false` (phase 1 reader-first rollout).
+	pub(crate) image_hold_recovery: std::sync::Arc<std::sync::atomic::AtomicBool>,
 	pub(crate) journal_cache: std::sync::Arc<crate::cache::JournalCache>,
 }
 
@@ -765,6 +769,7 @@ impl Store {
 				role_prompts_enabled(),
 			)),
 			conductor_requests: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+			image_hold_recovery: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 			journal_cache,
 		}
 		.with_memory_recovery(memory_recovery))
@@ -877,6 +882,25 @@ impl Store {
 	/// `request_reply` stays on the legacy contract either way.
 	pub fn conductor_requests_enabled(&self) -> bool {
 		self.conductor_requests
+			.load(std::sync::atomic::Ordering::Relaxed)
+	}
+
+	/// Configure the ADR 0238 §6 phase-2 image-hold recovery switch from `[deployment]`.
+	pub fn with_image_hold_recovery(mut self, enabled: bool) -> Self {
+		self.image_hold_recovery = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(enabled));
+		self
+	}
+
+	/// Toggle the ADR 0238 §6 phase-2 image-hold recovery switch across clones of this Store.
+	pub fn set_image_hold_recovery(&self, enabled: bool) {
+		self.image_hold_recovery
+			.store(enabled, std::sync::atomic::Ordering::Relaxed);
+	}
+
+	/// Whether held-item image-recovery migrations are admitted (ADR 0238 §6).
+	/// Readers always accept replaying them during phase 1.
+	pub fn image_hold_recovery_enabled(&self) -> bool {
+		self.image_hold_recovery
 			.load(std::sync::atomic::Ordering::Relaxed)
 	}
 
@@ -1027,6 +1051,7 @@ impl Store {
 			silent_nodes: self.silent_nodes.clone(),
 			role_prompts: self.role_prompts.clone(),
 			conductor_requests: self.conductor_requests.clone(),
+			image_hold_recovery: self.image_hold_recovery.clone(),
 			journal_cache: self.journal_cache.clone(),
 		})
 	}
@@ -1114,6 +1139,7 @@ impl Store {
 			silent_nodes: self.silent_nodes.clone(),
 			role_prompts: self.role_prompts.clone(),
 			conductor_requests: self.conductor_requests.clone(),
+			image_hold_recovery: self.image_hold_recovery.clone(),
 			journal_cache: self.journal_cache.clone(),
 		})
 	}
@@ -3385,7 +3411,11 @@ impl Store {
 		received: Option<&SettlementRecord>,
 	) -> Result<(Task, aidash_domain::deliverable::Completion)> {
 		nonempty(key, "idempotency key")?;
-		let card = settlement::lock_card(tx, id).await?;
+		let card = if remote_run_fence.is_some() && !completion.failed() {
+			settlement::lock_card_for_node_return(tx, id).await?
+		} else {
+			settlement::lock_card(tx, id).await?
+		};
 		let t = finalization::task(tx, id).await?;
 		if t.owner.as_deref() != Some(owner) {
 			return Err(Error::Unauthorized);
@@ -4324,6 +4354,12 @@ impl Store {
 						}
 						current.state.tool_mut()?.finalizing = true;
 						current.state.tool_mut()?.abandoning = run.state.tool()?.abandoning.clone();
+						// Freeze and crash recovery read this row before the worker's
+						// next save. The answer alone lacks the Home's verdict identity.
+						current
+							.context
+							.goal_judging
+							.clone_from(&run.context.goal_judging);
 						current.context.final_completion = run.context.final_completion.clone();
 						current.context.final_settlement = None;
 						let changed = {
@@ -5172,28 +5208,56 @@ impl Store {
 		let ending_under_way = slot.state.phase().is_terminal()
 			|| slot.state.failure_delivery()
 			|| slot.state.tool().is_ok_and(|tool| tool.finalizing);
-		let context = serde_json::to_value(&safe_context)?;
-		let context: SimpleExpr = if ending_under_way {
-			SimpleExpr::CustomWithExpr(
-				"(CASE WHEN context->'final_settlement' IS NULL THEN ?::jsonb ELSE jsonb_set(?::jsonb, '{final_settlement}', context->'final_settlement', true) END)".to_owned(),
+		let context_json = serde_json::to_value(&safe_context)?;
+		let worker_resolved_legacy = run.context.unresolved_independent_pages.is_empty()
+			&& !run.context.independent_pages.is_empty();
+		// Host-owned `independent_pages` / `unresolved_independent_pages` may be
+		// extended by `readings::assign_page` or cleared by `readings::release`
+		// while a live worker still holds an older in-memory Context (#1593).
+		// Preserve those host-owned fields from the locked DB row unless the DB
+		// row still holds pre-upgrade unresolved entries that this worker save
+		// just resolved into bound MediaSourceRef entries (`agent.rs`).
+		let context: SimpleExpr = match (ending_under_way, worker_resolved_legacy) {
+			(true, true) => SimpleExpr::CustomWithExpr(
+				"((CASE WHEN context->'final_settlement' IS NULL THEN ?::jsonb ELSE jsonb_set(?::jsonb, '{final_settlement}', context->'final_settlement', true) END - 'independent_pages' - 'unresolved_independent_pages') || CASE WHEN (jsonb_typeof(context->'unresolved_independent_pages') = 'array' AND jsonb_array_length(context->'unresolved_independent_pages') > 0) OR EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(context->'independent_pages', '[]'::jsonb)) AS elem WHERE jsonb_typeof(elem->0) = 'string') THEN jsonb_strip_nulls(jsonb_build_object('independent_pages', (SELECT jsonb_agg(elem) FROM (SELECT DISTINCT elem FROM (SELECT elem FROM jsonb_array_elements(COALESCE(context->'independent_pages', '[]'::jsonb)) AS elem WHERE jsonb_typeof(elem->0) <> 'string' UNION ALL SELECT elem FROM jsonb_array_elements(COALESCE(?::jsonb->'independent_pages', '[]'::jsonb)) AS elem) AS merged) AS dedup))) ELSE jsonb_strip_nulls(jsonb_build_object('independent_pages', context->'independent_pages', 'unresolved_independent_pages', context->'unresolved_independent_pages')) END)".to_owned(),
 				vec![
-					Expr::value(context.clone()).into(),
-					Expr::value(context).into(),
+					Expr::value(context_json.clone()).into(),
+					Expr::value(context_json.clone()).into(),
+					Expr::value(context_json).into(),
 				],
-			)
-		} else {
-			Expr::value(context).into()
+			),
+			(true, false) => SimpleExpr::CustomWithExpr(
+				"((CASE WHEN context->'final_settlement' IS NULL THEN ?::jsonb ELSE jsonb_set(?::jsonb, '{final_settlement}', context->'final_settlement', true) END - 'independent_pages' - 'unresolved_independent_pages') || jsonb_strip_nulls(jsonb_build_object('independent_pages', context->'independent_pages', 'unresolved_independent_pages', context->'unresolved_independent_pages')))".to_owned(),
+				vec![
+					Expr::value(context_json.clone()).into(),
+					Expr::value(context_json).into(),
+				],
+			),
+			(false, true) => SimpleExpr::CustomWithExpr(
+				"((?::jsonb - 'independent_pages' - 'unresolved_independent_pages') || CASE WHEN (jsonb_typeof(context->'unresolved_independent_pages') = 'array' AND jsonb_array_length(context->'unresolved_independent_pages') > 0) OR EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(context->'independent_pages', '[]'::jsonb)) AS elem WHERE jsonb_typeof(elem->0) = 'string') THEN jsonb_strip_nulls(jsonb_build_object('independent_pages', (SELECT jsonb_agg(elem) FROM (SELECT DISTINCT elem FROM (SELECT elem FROM jsonb_array_elements(COALESCE(context->'independent_pages', '[]'::jsonb)) AS elem WHERE jsonb_typeof(elem->0) <> 'string' UNION ALL SELECT elem FROM jsonb_array_elements(COALESCE(?::jsonb->'independent_pages', '[]'::jsonb)) AS elem) AS merged) AS dedup))) ELSE jsonb_strip_nulls(jsonb_build_object('independent_pages', context->'independent_pages', 'unresolved_independent_pages', context->'unresolved_independent_pages')) END)".to_owned(),
+				vec![
+					Expr::value(context_json.clone()).into(),
+					Expr::value(context_json).into(),
+				],
+			),
+			(false, false) => SimpleExpr::CustomWithExpr(
+				"((?::jsonb - 'independent_pages' - 'unresolved_independent_pages') || jsonb_strip_nulls(jsonb_build_object('independent_pages', context->'independent_pages', 'unresolved_independent_pages', context->'unresolved_independent_pages')))".to_owned(),
+				vec![Expr::value(context_json).into()],
+			),
 		};
-		// A gateway Pause or a Resume can commit after the worker read pending.
-		// Keep the control-owned Egress flag from the locked row in either case.
+		// A gateway Pause, Work Queue Judgment Hold fence, or Resume can commit
+		// after the worker read pending. Keep control-owned recovery flags from
+		// the locked row in either case.
 		let mut update = Query::update();
 		update
 			.value_expr(Alias::new("context"), context)
 			.value_expr(
 				Alias::new("pending"),
 				SimpleExpr::CustomWithExpr(
-					"(CASE WHEN pending #>> '{recovery,egress_budget_paused}' = 'true' THEN jsonb_set(?::jsonb, '{recovery,egress_budget_paused}', 'true'::jsonb, true) ELSE ?::jsonb #- '{recovery,egress_budget_paused}' END)".to_owned(),
+					"(CASE WHEN pending #>> '{recovery,queue_hold_fenced}' = 'true' THEN jsonb_set(CASE WHEN pending #>> '{recovery,egress_budget_paused}' = 'true' THEN jsonb_set(?::jsonb, '{recovery,egress_budget_paused}', 'true'::jsonb, true) ELSE ?::jsonb #- '{recovery,egress_budget_paused}' END, '{recovery,queue_hold_fenced}', 'true'::jsonb, true) ELSE (CASE WHEN pending #>> '{recovery,egress_budget_paused}' = 'true' THEN jsonb_set(?::jsonb, '{recovery,egress_budget_paused}', 'true'::jsonb, true) ELSE ?::jsonb #- '{recovery,egress_budget_paused}' END) #- '{recovery,queue_hold_fenced}' END)".to_owned(),
 					vec![
+						Expr::value(pending.clone()).into(),
+						Expr::value(pending.clone()).into(),
 						Expr::value(pending.clone()).into(),
 						Expr::value(pending).into(),
 					],
@@ -6293,6 +6357,141 @@ tx.as_mut(),
 		)
 		.await?;
 		Ok((r.inspect(), wakes))
+	}
+
+	/// Durably pause an active, unleased waiting sibling Run (`TaskWait`/`Timer`)
+	/// under an already-held `NoKeyUpdate` lock before `JudgmentHold` releases
+	/// the item's Work Queue slot (ADR 0238 acceptance #8, ADR 0231).
+	pub(crate) async fn fence_image_hold_sibling_in(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+		detail: &str,
+	) -> Result<super::interventions::PostCommitWakes> {
+		crate::database::native::query_scalar::<String>(
+			&reinhardt::query::Query::select()
+				.expr(reinhardt::query::Expr::cust(
+					"set_config('aidash.input_ledger_worker', 'true', true)",
+				))
+				.to_string(reinhardt::query::PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *tx)
+		.await?;
+		let current_wait = serde_json::to_value(aidash_domain::run_state::CurrentWait {
+			kind: aidash_domain::run_state::WaitKind::Person,
+			detail: detail.to_owned(),
+		})?;
+		let row = crate::database::lock_order::execute_update_returning_optional(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			|update| {
+				update
+					.value(Alias::new("control"), "PAUSED")
+					.value(Alias::new("control_source"), ControlSource::System.as_str())
+					.value_expr(
+						Alias::new("pending"),
+						Expr::cust(
+							"jsonb_set(COALESCE(pending, '{}'::jsonb), '{recovery}', COALESCE(pending->'recovery', '{}'::jsonb) || '{\"queue_hold_fenced\":true}'::jsonb, true)",
+						),
+					)
+					.value_expr(
+						Alias::new("causes"),
+						SimpleExpr::CustomWithExpr(
+							"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".to_owned(),
+							vec![Expr::value(current_wait).into()],
+						),
+					)
+					.value_expr(
+						Alias::new("revision"),
+						Expr::col("revision").add(Expr::value(1_i64)),
+					)
+					.value_expr(
+						Alias::new("control_revision"),
+						Expr::col("control_revision").add(Expr::value(1_i64)),
+					)
+					.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.and_where(Expr::col("phase").eq("WAITING"))
+					.and_where(Expr::col("control").eq("ACTIVE"))
+					.and_where(Expr::col("lease_owner").is_null())
+					.returning_all();
+			},
+		)
+		.await?
+		.ok_or_else(|| {
+			Error::Conflict("waiting sibling Run changed before image-hold fence".into())
+		})?;
+		let saved: Run = crate::database::Record::decode(&row)?;
+		let wakes = super::interventions::transition(
+			&mut *tx,
+			id,
+			aidash_domain::intervention::Recovery::NeedsDecision(
+				aidash_domain::intervention::Kind::MediaRoute,
+			),
+			detail,
+		)
+		.await?;
+		super::outages::detach(&mut *tx, id).await?;
+		super::interventions::verify_wait_resolver(
+			&mut *tx,
+			&saved,
+			self.deployment.as_str(),
+			self.pool.dashboard_policy().is_some(),
+		)
+		.await?;
+		Ok(wakes)
+	}
+
+	/// Mark an already-paused Run of a held Work Queue attempt as
+	/// `queue_hold_fenced` under an already-held `NoKeyUpdate` lock so ordinary
+	/// Run `Resume` cannot reactivate it without item readmission / migration.
+	pub(crate) async fn mark_image_hold_fenced_in(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+	) -> Result<()> {
+		crate::database::native::query_scalar::<String>(
+			&reinhardt::query::Query::select()
+				.expr(reinhardt::query::Expr::cust(
+					"set_config('aidash.input_ledger_worker', 'true', true)",
+				))
+				.to_string(reinhardt::query::PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *tx)
+		.await?;
+		let changed = crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(
+						Alias::new("pending"),
+						Expr::cust(
+							"jsonb_set(COALESCE(pending, '{}'::jsonb), '{recovery}', COALESCE(pending->'recovery', '{}'::jsonb) || '{\"queue_hold_fenced\":true}'::jsonb, true)",
+						),
+					)
+					.value_expr(
+						Alias::new("revision"),
+						Expr::col("revision").add(Expr::value(1_i64)),
+					)
+					.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.and_where(Expr::col("control").eq("PAUSED"))
+					.and_where(Expr::col("lease_owner").is_null());
+			},
+		)
+		.await?;
+		if changed != 1 {
+			return Err(Error::Conflict(
+				"paused Run changed before image-hold fence".into(),
+			));
+		}
+		Ok(())
 	}
 
 	/// Run the cascade in the creator's transaction after locking the creator.

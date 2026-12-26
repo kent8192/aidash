@@ -268,11 +268,9 @@ async fn task_dependencies_are_projected_once_and_cycles_are_rejected_over_http(
 	let cycle = member.post(&path, &json!({"title":"Cycle","description":"Reject","parent_id":ancestor["id"],"dependencies":[dependent["id"]]}), "json").await.unwrap();
 	// Assert
 	assert_eq!(assert_json(repeated, 200)["id"], dependent["id"]);
-	// The development baseline enforces combined cycles with a DB trigger.
-	// Keep its public error envelope while checking the atomic rollback below.
 	assert_eq!(
-		assert_json(cycle, 500)["error"],
-		"operation failed; see server logs"
+		assert_json(cycle, 400),
+		json!({"error":"Task parents and dependencies must not form a cycle."})
 	);
 	let id = serde_json::from_value::<Uuid>(dependent["id"].clone()).unwrap();
 	let links = TaskDependency::objects()

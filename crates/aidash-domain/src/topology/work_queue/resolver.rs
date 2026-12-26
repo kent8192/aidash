@@ -177,9 +177,10 @@ pub enum ItemWaitResolver {
 	AwaitingCorrection,
 	AwaitingRecovery,
 	JudgmentHold {
+		/// Older holds carry no proven cause.
+		cause: Option<crate::goal::machine::HoldCause>,
 		judge_until: Option<DateTime<Utc>>,
 		generation: u64,
-		cause: Option<crate::goal::machine::HoldCause>,
 	},
 	/// No attempt holds the item. The next judge pass reserves a generation.
 	ReadyToJudge {
@@ -283,11 +284,11 @@ impl WorkQueueState {
 		let generation = exec.map_or(0, |e| e.judge_generation);
 		if item.judgment_hold {
 			return Suspended(Wait::JudgmentHold {
+				cause: exec
+					.and_then(ItemExecution::hold_cause)
+					.or(item.judgment_hold_cause),
 				judge_until: exec.and_then(|e| e.judge_until),
 				generation,
-				cause: item
-					.judgment_hold_cause
-					.or_else(|| exec.and_then(|e| e.judgment_hold_cause)),
 			});
 		}
 		if item.awaiting_correction {
@@ -327,9 +328,9 @@ impl WorkQueueState {
 			}),
 			ItemPhase::WaitingForCorrection => Suspended(Wait::AwaitingCorrection),
 			ItemPhase::JudgmentHold => Suspended(Wait::JudgmentHold {
+				cause: exec.hold_cause().or(item.judgment_hold_cause),
 				judge_until: exec.judge_until,
 				generation,
-				cause: exec.judgment_hold_cause.or(item.judgment_hold_cause),
 			}),
 			ItemPhase::Completed | ItemPhase::Failed | ItemPhase::Cancelled => Terminal,
 		}

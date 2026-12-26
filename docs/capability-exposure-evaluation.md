@@ -94,7 +94,10 @@ Each variant has these fields:
 
 - `agent`, `exposure_policy` (`null` for legacy), `thread`, `task`,
   `run_id`, final `phase`, `error`, `state_error`, `step`, `timed_out`,
-  `compactions`.
+  `compactions`. The report's `error` gives the current wait or terminal
+  cause from `run.causes`, using its kind when no detail is available.
+  A past retry alone leaves it null. `state_error` records a separate
+  problem reading the Run's state.
 - `provider_usage`: provider token counts from `context.usage`.
   - `input_tokens` and `output_tokens` are sums over the `model.completed`
     events the runner observed; `observed_requests` is how many there were.

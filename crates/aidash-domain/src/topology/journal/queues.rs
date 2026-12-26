@@ -249,6 +249,34 @@ impl State {
 				{
 					return Err(Refusal::StaleHolder);
 				}
+				if let Some(exec) = q.executions.get_mut(item) {
+					if exec.held_image_reader.is_some() {
+						return Err(Refusal::StaleHolder);
+					}
+					// Use the existing progress event and JudgmentHold wire shapes
+					// together. Only the adjacent task-bound observation qualifies.
+					if *held
+						&& let Some(event) = exec.history.last()
+						&& event.operation == "page_image_mismatch"
+						&& event
+							.request_id
+							.as_deref()
+							.and_then(|id| Uuid::parse_str(id).ok())
+							== Some(*task)
+					{
+						let reader = event.from.as_ref().ok_or(Refusal::UnknownParticipant)?;
+						if exec.judge_until.is_some()
+							|| !exec
+								.evidence_requirements()
+								.iter()
+								.any(|req| req.page_image_readers().contains(reader))
+						{
+							return Err(Refusal::StaleHolder);
+						}
+						exec.held_image_reader = Some(reader.clone());
+						i.error.clone_from(&event.reason);
+					}
+				}
 				i.judgment_hold = *held;
 				i.judgment_hold_cause = if *held { *cause } else { None };
 				i.status = if *held {
@@ -422,10 +450,11 @@ impl State {
 				}
 				// A lease can always end, even after its item left the judgeable
 				// phases, or it would block the item when it comes back.
-				let judgeable = matches!(
-					exec.phase,
-					execution::ItemPhase::ReadyToJudge | execution::ItemPhase::JudgmentHold
-				);
+				let judgeable = exec.held_image_reader.is_none()
+					&& matches!(
+						exec.phase,
+						execution::ItemPhase::ReadyToJudge | execution::ItemPhase::JudgmentHold
+					);
 				if !judgeable
 					&& !matches!(action, JudgeAction::Release | JudgeAction::HandoffCommitted)
 				{
@@ -808,6 +837,9 @@ impl State {
 					return Err(Refusal::StaleHolder);
 				}
 				let exec = q.executions.get_mut(item).ok_or(Refusal::StaleHolder)?;
+				if exec.held_image_reader.is_some() {
+					return Err(Refusal::StaleHolder);
+				}
 				exec.phase = *phase;
 				if *phase == execution::ItemPhase::WaitingForCorrection {
 					if let Some(row) = q.state.items.get_mut(item) {
@@ -1087,6 +1119,33 @@ impl State {
 		Ok((vec![], vec![]))
 	}
 
+	pub(super) fn is_image_hold_entry(&self, queue_name: &str, item: &str, task: Uuid) -> bool {
+		self.queues.get(queue_name).is_some_and(|q| {
+			q.executions.get(item).is_some_and(|exec| {
+				exec.history.last().is_some_and(|event| {
+					event.operation == "page_image_mismatch"
+						&& event
+							.request_id
+							.as_deref()
+							.and_then(|id| Uuid::parse_str(id).ok())
+							== Some(task)
+				})
+			})
+		})
+	}
+
+	pub(super) fn is_image_hold_recovery(&self, queue_name: &str, item: &str) -> bool {
+		self.queues.get(queue_name).is_some_and(|q| {
+			q.state
+				.items
+				.get(item)
+				.is_some_and(|row| row.status == QueueItemStatus::Pending && row.judgment_hold)
+				&& q.executions
+					.get(item)
+					.is_some_and(|exec| exec.held_image_reader.is_some())
+		})
+	}
+
 	/// Move a running item to its successor attempt (ADR 0213, ADR 0240 §3).
 	/// Unlike a retry, nothing the item produced is reset: the execution keeps
 	/// its files, open Asks, outputs and work, and only the seats are rebound
@@ -1108,8 +1167,21 @@ impl State {
 		if row.status.is_terminal() {
 			return Err(Refusal::Ended);
 		}
-		if row.status != QueueItemStatus::Running
-			|| row.judgment_hold
+		let recovering = row.status == QueueItemStatus::Pending
+			&& row.judgment_hold
+			&& q.executions
+				.get(item)
+				.is_some_and(|e| e.held_image_reader.is_some());
+		if recovering
+			&& (q.capacity_waiting
+				|| q.state.admission_wait_at(now).is_some()
+				|| !q.state.item_admitted(item, now)
+				|| (!row.keeps_slot
+					&& q.state.running_count() >= q.state.scaler.effective_limit() as usize))
+		{
+			return Err(Refusal::StaleHolder);
+		}
+		if (!recovering && (row.status != QueueItemStatus::Running || row.judgment_hold))
 			|| row.attempts != attempt
 			|| row.child_task_id.is_none()
 		{
@@ -1140,6 +1212,19 @@ impl State {
 			queue_name,
 			task,
 		)?;
+		if recovering {
+			let exec = &q.executions[item];
+			if record.judge_dispatch_state.is_some()
+				|| exec.pinned().is_none_or(|old| old.revision >= pin.revision)
+				|| !exec
+					.evidence_requirements()
+					.iter()
+					.all(|req| pin.evidence_requirements.contains(req))
+			{
+				return Err(Refusal::StaleHolder);
+			}
+		}
+		let old_task = record.item_task;
 		if !self.used_tasks.insert(task) {
 			return Err(Refusal::DuplicateTask);
 		}
@@ -1179,16 +1264,32 @@ impl State {
 			}
 		}
 		if let Some(row) = q.state.items.get_mut(item) {
+			if recovering {
+				row.judgment_hold = false;
+				row.judgment_hold_cause = None;
+				row.status = QueueItemStatus::Running;
+				row.error = None;
+			}
 			row.attempts = row.attempts.saturating_add(1);
 		}
+		let prior_requirements = q
+			.executions
+			.get(item)
+			.map(|exec| exec.evidence_requirements().to_vec())
+			.unwrap_or_default();
 		// The successor works in the same Item Output Folder.
 		q.state.bind_child_task(item, task, None);
 		start_attempt(q, item, pin);
 		if let Some(exec) = q.executions.get_mut(item) {
 			// Seats bind again on the successor's Tasks; what they produced stays.
+			if recovering {
+				exec.prepare_image_recovery(old_task, &prior_requirements);
+			}
 			exec.release_seats_for_migration();
 			exec.judge_until = None;
-			exec.judge_not_yet_attempts = 0;
+			if !recovering {
+				exec.judge_not_yet_attempts = 0;
+			}
 			exec.last_error = None;
 		}
 		for (run, run_task) in runs_to_cancel {
@@ -1547,13 +1648,16 @@ impl Queue {
 				row.keeps_slot = true;
 				continue;
 			}
+			let attempt = self.attempts.get(id).and_then(|m| m.get(&row.attempts));
+			let image_hold = self
+				.executions
+				.get(id)
+				.is_some_and(|exec| exec.held_image_reader.is_some());
 			row.keeps_slot = row.keeps_slot
-				&& row.parked()
-				&& self
-					.attempts
-					.get(id)
-					.and_then(|m| m.get(&row.attempts))
-					.is_some_and(AttemptRecord::has_working_participant);
+				&& ((row.parked() && attempt.is_some_and(AttemptRecord::has_working_participant))
+					|| (row.judgment_hold
+						&& image_hold && attempt
+						.is_some_and(AttemptRecord::has_active_working_seat)));
 		}
 	}
 
