@@ -274,6 +274,20 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 	let mut previous = None;
 	for upgrade in [false, true] {
 		if upgrade {
+			// Reverse and reinstall the owner-only DDL before replaying grants.
+			owner
+				.execute(include_str!(
+					"../../../../migrations/identity/sql/backward/0185_cache_placement.sql"
+				))
+				.await
+				.unwrap();
+			refused(&own_worker, "deployment", &placement, "42883").await;
+			owner
+				.execute(include_str!(
+					"../../../../migrations/identity/sql/forward/0185_cache_placement.sql"
+				))
+				.await
+				.unwrap();
 			owner.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON tenants, node_names, cell_directory_cells, cell_node_copies, cell_home_revisions, deployment_administrator_tokens TO aidash_dml; GRANT SELECT ON tenants TO aidash_preview").await.unwrap();
 			let admin = postgres::admin_pool(&owner).await;
 			admin
@@ -298,10 +312,20 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 				.to_string(PostgresQueryBuilder);
 			owner.execute(advance.as_str()).await.unwrap();
 		}
-		let mut worker = aidash_server::database::scope::begin_fixture_deployment(&own_worker)
+		let mut worker = own_worker.begin().await.unwrap();
+		worker
+			.execute("SET LOCAL aidash.scope='tenant'; SET LOCAL aidash.tenant='cachetenant'")
 			.await
 			.unwrap();
 		worker.execute(reserve.as_str()).await.unwrap();
+		// Session binding filters by Tenant in addition to the preview projection.
+		let binding = Query::select()
+			.column("area_id")
+			.from("core_run_scopes")
+			.and_where(Expr::col("run_id").eq(Expr::value(uuid::Uuid::nil())))
+			.and_where(Expr::col("tenant").eq("cachetenant"))
+			.to_string(PostgresQueryBuilder);
+		worker.execute(binding.as_str()).await.unwrap();
 		let key: String = sqlx::query_scalar(&placement)
 			.fetch_one(&mut *worker)
 			.await
@@ -320,6 +344,25 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		api.rollback().await.unwrap();
 		worker.rollback().await.unwrap();
 		previous = Some(key);
+		let mut other = own_worker.begin().await.unwrap();
+		other
+			.execute("SET LOCAL aidash.scope='tenant'; SET LOCAL aidash.tenant='other'")
+			.await
+			.unwrap();
+		assert_eq!(
+			sqlx::query_scalar::<_, Option<String>>(&placement)
+				.fetch_one(&mut *other)
+				.await
+				.unwrap(),
+			None
+		);
+		let denied = other.execute(reserve.as_str()).await.unwrap_err();
+		assert_eq!(
+			denied.as_database_error().and_then(|e| e.code()).as_deref(),
+			Some("42501")
+		);
+		other.rollback().await.unwrap();
+		refused(&preview, "deployment", &binding, "42501").await;
 		refused(&preview, "deployment", &placement, "42501").await;
 		refused(&egress, "deployment", &placement, "42501").await;
 		// Run the real worker startup projection on both role histories.
@@ -377,6 +420,7 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 			tx.rollback().await.unwrap();
 			for denied in [
 				read_column("tenants", "home_cell"),
+				read_column("core_run_scopes", "initialized"),
 				read_column("node_names", "cell"),
 				read_column("node_names", "cell_generation"),
 				write_column("tenants", "home_cell"),
