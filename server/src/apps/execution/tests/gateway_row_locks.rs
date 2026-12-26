@@ -59,6 +59,11 @@ const CASES: &[(&str, &str, &str)] = &[
 		"node, entry_id, entry_version, enabled",
 	),
 	("registry", "definition('item', '1')", "id, version, kind"),
+	(
+		"registry",
+		r#"definitions('[["item","1"],["item","1"],["item","2"]]'::jsonb)"#,
+		"id, version, kind",
+	),
 	("memory_banks", "bank(ID)", "id"),
 	("memory_participants", "participant(ID)", "id"),
 	("memory_run_bindings", "run_binding(ID)", "run_id"),
@@ -1005,6 +1010,15 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		include_str!(
 			"../../../../migrations/registry/sql/forward/0125_playbook_definition_lock.sql"
 		),
+		include_str!(
+			"../../../../migrations/execution/sql/forward/0339_pinned_definition_locks.sql"
+		),
+		include_str!(
+			"../../../../migrations/execution/sql/backward/0339_pinned_definition_locks.sql"
+		),
+		include_str!(
+			"../../../../migrations/execution/sql/forward/0339_pinned_definition_locks.sql"
+		),
 	] {
 		let functions = functions.replace("public.", "lock_fixture.").replace(
 			"lock_fixture.aidash_scope_tenant()",
@@ -1051,7 +1065,7 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		let call = function.replace("ID", ID);
 		let set = matches!(
 			function.split('(').next().unwrap(),
-			"journal_range" | "run_reads" | "invocation_statuses"
+			"journal_range" | "run_reads" | "invocation_statuses" | "definitions"
 		);
 		let select = if set {
 			format!("SELECT count(*) = 1 FROM lock_fixture.aidash_lock_{call}")
@@ -1060,7 +1074,10 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		};
 		refused(&preview, "", &select, "TS001").await;
 		refused(&preview, "none", &select, "TS001").await;
-		let both = function.starts_with("policy(") || function.starts_with("definition(");
+		let both = matches!(
+			function.split('(').next().unwrap(),
+			"policy" | "definition" | "definitions"
+		);
 		if !both {
 			refused(&egress, "tenant", &select, "42501").await;
 		}
