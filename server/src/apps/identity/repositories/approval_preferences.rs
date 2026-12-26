@@ -37,21 +37,17 @@ pub(crate) async fn lock_owner(
 	tenant: &str,
 	subject: &str,
 ) -> crate::Result<()> {
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![
-					// A JSON pair names one owner unambiguously.
-					Expr::value(json!([tenant, subject]).to_string()).into(),
-					Expr::value(OWNER_LOCK).into(),
-				],
-			)],
-		))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
-	Ok(())
+	let key = json!([tenant, subject]).to_string();
+	crate::database::lock_order::advisory_xact(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryApprovalPreference,
+		crate::database::lock_order::LockKey::Text(key.clone()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(key).into(), Expr::value(OWNER_LOCK).into()],
+		)],
+	)
+	.await
 }
 
 /// Reads a snake case enum stored as text.
@@ -410,8 +406,9 @@ pub(crate) async fn thread_mode(
 		.transpose()
 }
 
-/// Sets, or with `None` clears, the owner's mode for one Thread. The caller
-/// holds [`lock_owner`].
+/// Sets, or with `None` clears, the owner's mode for one Thread. Each statement
+/// decides on the stored row, so a concurrent writer needs no owner lock, which
+/// a Card or a Duty would otherwise take in the middle of its own locks.
 pub(crate) async fn set_thread_mode(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -419,58 +416,73 @@ pub(crate) async fn set_thread_mode(
 	thread: Uuid,
 	mode: Option<ApprovalMode>,
 ) -> crate::Result<()> {
-	let held = thread_mode(tx, tenant, subject, thread).await?.is_some();
-	let (sql, values) = match (mode, held) {
-		(None, _) => Query::delete()
+	let Some(mode) = mode else {
+		let (sql, values) = Query::delete()
 			.from_table(Alias::new(ThreadApprovalMode::table_name()))
 			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant.to_owned())))
 			.and_where(Expr::col(Alias::new("subject")).eq(Expr::value(subject.to_owned())))
 			.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
-			.build(PostgresQueryBuilder),
-		(Some(mode), true) => Query::update()
-			.table(Alias::new(ThreadApprovalMode::table_name()))
-			.value_expr(Alias::new("mode"), Expr::value(text(&mode)?))
-			.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
-			.value_expr(
-				Alias::new("updated_at"),
-				Expr::value(database_time(tx).await?),
-			)
-			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant.to_owned())))
-			.and_where(Expr::col(Alias::new("subject")).eq(Expr::value(subject.to_owned())))
-			.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
-			.build(PostgresQueryBuilder),
-		(Some(mode), false) => {
-			let sql = Query::insert()
-				.into_table(Alias::new(ThreadApprovalMode::table_name()))
-				.columns(
-					[
-						"tenant",
-						"thread_id",
-						"subject",
-						"mode",
-						"revision",
-						"updated_at",
-					]
-					.map(Alias::new),
-				)
-				.from_subquery(
-					Query::select()
-						.expr(crate::database::scope::tenant())
-						.expr(Expr::value(thread))
-						.expr(Expr::value(subject.to_owned()))
-						.expr(Expr::value(text(&mode)?))
-						.expr(Expr::value(1_i64))
-						.expr(Expr::value(database_time(tx).await?))
-						.to_owned(),
-				)
-				.to_string(PostgresQueryBuilder);
-			crate::database::native::query(&sql)
-				.execute(&mut *tx)
-				.await?;
-			return Ok(());
-		}
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
+		return Ok(());
 	};
-	tx.execute(&sql, convert_values(values)).await?;
+	let mode = text(&mode)?;
+	let now = database_time(tx).await?;
+	let update = Query::update()
+		.table(Alias::new(ThreadApprovalMode::table_name()))
+		.value_expr(Alias::new("mode"), Expr::value(mode.clone()))
+		.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
+		.value_expr(Alias::new("updated_at"), Expr::value(now))
+		.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant.to_owned())))
+		.and_where(Expr::col(Alias::new("subject")).eq(Expr::value(subject.to_owned())))
+		.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
+		.to_string(PostgresQueryBuilder);
+	let updated = crate::database::native::query(&update)
+		.execute(&mut *tx)
+		.await?
+		.rows_affected();
+	if updated == 1 {
+		return Ok(());
+	}
+	let insert = Query::insert()
+		.into_table(Alias::new(ThreadApprovalMode::table_name()))
+		.columns(
+			[
+				"tenant",
+				"thread_id",
+				"subject",
+				"mode",
+				"revision",
+				"updated_at",
+			]
+			.map(Alias::new),
+		)
+		.from_subquery(
+			Query::select()
+				.expr(crate::database::scope::tenant())
+				.expr(Expr::value(thread))
+				.expr(Expr::value(subject.to_owned()))
+				.expr(Expr::value(mode))
+				.expr(Expr::value(1_i64))
+				.expr(Expr::value(now))
+				.to_owned(),
+		)
+		.on_conflict(
+			OnConflict::columns(["tenant", "thread_id", "subject"].map(Alias::new))
+				.do_nothing()
+				.to_owned(),
+		)
+		.to_string(PostgresQueryBuilder);
+	let inserted = crate::database::native::query(&insert)
+		.execute(&mut *tx)
+		.await?
+		.rows_affected();
+	if inserted == 0 {
+		// Another writer stored the first mode in between; this one comes later.
+		crate::database::native::query(&update)
+			.execute(&mut *tx)
+			.await?;
+	}
 	Ok(())
 }
 

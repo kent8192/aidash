@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 mod candidates;
 pub(crate) mod monitor;
-pub(crate) use candidates::{annotate, turn};
+pub(crate) use candidates::{admit, annotate, unlocked_turn};
 pub(crate) use monitor::watch_releases;
 
 pub(crate) const REASON: &str =
@@ -68,7 +68,7 @@ pub(super) async fn unsent(
 		.await
 }
 
-async fn clock(tx: &mut dyn TransactionExecutor) -> Result<DateTime<Utc>> {
+pub(crate) async fn clock(tx: &mut dyn TransactionExecutor) -> Result<DateTime<Utc>> {
 	query_scalar(
 		&Query::select()
 			.expr(Expr::current_timestamp())
@@ -249,7 +249,7 @@ pub(crate) async fn command_ready(store: &Store, op: &PodOperation) -> Result<bo
 			)
 			.scalar_optional(&mut **tx)
 			.await?;
-			Ok(current.is_some() && turn(tx.as_mut(), op.id, wait.space, now).await?)
+			Ok(current.is_some() && admit(tx.as_mut(), op.id, true, wait.space, now).await?)
 		})
 		.await
 }

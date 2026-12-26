@@ -15,8 +15,7 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	SimpleExpr,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::{Value, json};
 
@@ -32,7 +31,7 @@ pub(crate) struct NativeStaging<'a> {
 impl<Events: Send> InstallationRead for NativeDefinitions<'_, Events> {
 	async fn installation_lease(&mut self) -> aidash_application::Result<()> {
 		// Inherited transactions already hold the outer distribution lease.
-		if !self.access.inherited_lease {
+		if !self.access.lease_holds_locks() {
 			crate::apps::marketplace::services::storage::lock(&mut self.access.tx, false).await?;
 		}
 		Ok(())
@@ -46,18 +45,23 @@ impl<Events: Send> InstallationRead for NativeDefinitions<'_, Events> {
 		}
 		let doc: Option<Value> = {
 			let query_bind_1 = &id;
-			crate::database::native::query_scalar(
-				&Query::select()
+			// A caller that read the Registry first may not wait here (ADR 0256).
+			crate::database::lock_order::late::scalar_optional(
+				&mut **self.access.tx,
+				crate::database::lock_order::LockResource::MarketplaceInstallations,
+				vec![crate::database::lock_order::LockKey::Text(
+					(*query_bind_1).to_owned(),
+				)],
+				crate::database::lock_order::LockMode::Share,
+				Query::select()
 					.column(Alias::new("document"))
 					.from(Alias::new("marketplace_installations"))
 					.and_where(SimpleExpr::CustomWithExpr(
 						"(key=?)".to_owned(),
 						vec![Expr::value(query_bind_1.to_owned()).into()],
 					))
-					.lock(LockType::Share)
-					.to_string(PostgresQueryBuilder),
+					.to_owned(),
 			)
-			.scalar_optional(&mut **self.access.tx)
 			.await?
 		};
 		doc.map(serde_json::from_value)
@@ -543,8 +547,15 @@ pub(crate) async fn approved(
 		let query_bind_2 = &entry.id;
 		let query_bind_3 = &entry.version;
 		let query_bind_4 = node.as_str();
-		crate::database::native::query_scalar(
-			&Query::select()
+		// An install and a review have read the Registry by now, so this can come late.
+		crate::database::lock_order::late::scalar_optional(
+			&mut **tx,
+			crate::database::lock_order::LockResource::AuthorizationCatalog,
+			vec![crate::database::lock_order::LockKey::Text(format!(
+				"{query_bind_4}:{query_bind_2}@{query_bind_3}"
+			))],
+			crate::database::lock_order::LockMode::Share,
+			Query::select()
 				.column(Alias::new("enabled"))
 				.from(Alias::new("authorization_catalog"))
 				.and_where(SimpleExpr::CustomWithExpr(
@@ -556,10 +567,8 @@ pub(crate) async fn approved(
 						Expr::value(query_bind_4.to_owned()).into(),
 					],
 				))
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.scalar_optional(&mut **tx)
 		.await?
 	};
 	Ok(approved == Some(true))
@@ -572,7 +581,9 @@ pub(crate) async fn revision(
 ) -> Result<Revision> {
 	get(tx, "marketplace_revisions", &key(&(id, revision)))
 		.await?
-		.ok_or(Error::Forbidden)
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))
 }
 pub(crate) async fn provenance(
 	tx: &mut crate::database::native::Transaction,

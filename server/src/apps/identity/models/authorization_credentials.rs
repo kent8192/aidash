@@ -41,7 +41,7 @@ use crate::{Error, Result};
 use aidash_application::tenancy::TenancyScope;
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::db::orm::{AtomicTransaction, Model, OrmExecutor};
+use reinhardt::db::orm::{Model, OrmExecutor};
 
 impl AuthorizationCredential {
 	pub(crate) fn contract(self) -> Credential {
@@ -61,8 +61,8 @@ impl AuthorizationCredential {
 
 	/// One page of the Tenant's exportable credentials, or only those issued
 	/// through `issued_through`.
-	pub(crate) async fn visible_page<E: OrmExecutor + TransactionExecutor>(
-		db: &mut E,
+	pub(crate) async fn visible_page(
+		db: &mut dyn TransactionExecutor,
 		tenant: &str,
 		issued_through: Option<Uuid>,
 		offset: u64,
@@ -84,8 +84,9 @@ impl AuthorizationCredential {
 			.order_by(&["-created_at", "id"])
 			.limit(200)
 			.offset(offset as usize)
-			.all_with_db(db)
-			.await?
+			.all_with_executor(db)
+			.await
+			.map_err(FrameworkError::from)?
 			.into_iter()
 			.map(Self::contract)
 			.collect())
@@ -151,39 +152,61 @@ impl AuthorizationCredential {
 		tenant: &str,
 		id: Uuid,
 	) -> Result<Option<Self>> {
-		Ok(Self::objects()
-			.filter(Self::field_id().eq(id))
-			.filter(Self::field_tenant().eq(tenant))
-			.filter(Self::field_issued_by().ne("dashboard-oidc"))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?
-			.pop())
+		use reinhardt::query::{Alias, ColumnRef, Expr, ExprTrait, Query};
+		let keys = vec![crate::database::lock_order::LockKey::Uuid(id)];
+		let behavior = crate::database::lock_order::late_in(
+			&mut *tx,
+			crate::database::lock_order::LockResource::AuthorizationCredentials,
+			&keys,
+		)
+		.await?;
+		crate::database::lock_order::queries::query_optional_model::<Self>(
+			tx,
+			crate::database::lock_order::LockResource::AuthorizationCredentials,
+			keys,
+			crate::database::lock_order::LockMode::Update,
+			behavior,
+			Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(Expr::col("issued_by").ne("dashboard-oidc"))
+				.to_owned(),
+		)
+		.await
 	}
 
 	/// Idempotently revokes an exportable credential in the caller's transaction.
 	pub(crate) async fn revoke_in(
-		tx: &mut AtomicTransaction,
+		tx: &mut dyn TransactionExecutor,
 		tenant: &str,
 		id: Uuid,
 	) -> Result<Credential> {
+		use reinhardt::query::{Alias, ColumnRef, Expr, ExprTrait, Query};
 		super::authority::authority_control(tx).await?;
-		let row = Self::objects()
-			.filter(Self::field_id().eq(id))
-			.filter(Self::field_tenant().eq(tenant))
-			.filter(Self::field_issued_by().ne("dashboard-oidc"))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?;
-		let mut row = row
-			.into_iter()
-			.next()
-			.ok_or_else(|| Error::NotFound("credential".into()))?;
+		let mut row = crate::database::lock_order::queries::query_optional_model::<Self>(
+			tx,
+			crate::database::lock_order::LockResource::AuthorizationCredentials,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(Expr::col("issued_by").ne("dashboard-oidc"))
+				.to_owned(),
+		)
+		.await?
+		.ok_or_else(|| Error::NotFound("credential".into()))?;
 		if row.revoked_at.is_none() {
 			row.revoked_at = Some(Utc::now());
-			Self::objects().update_with_conn(tx, &row).await?;
+			Self::objects()
+				.save_with_executor(tx, &row)
+				.await
+				.map_err(FrameworkError::from)?;
 		}
 		Ok(row.contract())
 	}

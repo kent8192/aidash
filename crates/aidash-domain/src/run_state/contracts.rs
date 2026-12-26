@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// 1. Execution lifecycle: active, ending (Settle Wait / Failure Delivery / Cancel requested),
-/// or terminal.
+///    or terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExecutionLifecycle {
 	Active,
@@ -70,6 +70,18 @@ pub enum ActivationTrigger {
 	ExternalAgentAllowance {
 		resets_at: Option<DateTime<Utc>>,
 	},
+	/// The shared Outage says whose turn it is; `wake_at` is only the safety net (#1709).
+	Outage {
+		outage_id: String,
+		started_at: DateTime<Utc>,
+		wake_at: DateTime<Utc>,
+	},
+	/// The Run's own subscription to a profile hold decides, never a clock
+	/// (ADR 0252 §6).
+	ProfileHold {
+		hold_id: Uuid,
+		hold_generation: u64,
+	},
 	Dependencies {
 		wake_at: DateTime<Utc>,
 	},
@@ -88,7 +100,7 @@ pub enum ActivationTrigger {
 }
 
 /// 3. Input admission: accept, defer, or refuse new `RunInput`
-/// (preserving ADR 0118: locally paused Runs accept messages).
+///    (preserving ADR 0118: locally paused Runs accept messages).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputAdmission {
 	Accept,
@@ -124,7 +136,7 @@ pub struct ProgressContext {
 }
 
 /// 4. Progress / intervention: whether an active automatic recovery condition
-/// currently holds, or which resolvers can act (not mutually exclusive).
+///    currently holds, or which resolvers can act (not mutually exclusive).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProgressContract {
 	AutoRecovering(AutoRecovery),
@@ -172,7 +184,7 @@ impl ProgressContract {
 }
 
 /// 5. Settlement: whether a `Terminal Cause` is fixed and held work awaits
-/// Settle or Failure Delivery.
+///    Settle or Failure Delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettlementContract {
 	None,
@@ -360,6 +372,16 @@ pub fn derive_scheduling(
 	}
 	match state {
 		RunState::Waiting(wait) => match wait.as_ref() {
+			WaitingState::Outage {
+				outage_id: Some(outage_id),
+				started_at,
+				wake_at,
+				..
+			} => SchedulingContract::Activation(ActivationTrigger::Outage {
+				outage_id: outage_id.clone(),
+				started_at: *started_at,
+				wake_at: *wake_at,
+			}),
 			WaitingState::Outage { wake_at, .. }
 			| WaitingState::Timer { wake_at, .. }
 			| WaitingState::FailureDelivery { wake_at, .. } => {
@@ -385,6 +407,14 @@ pub fn derive_scheduling(
 					resets_at: *resets_at,
 				})
 			}
+			WaitingState::ProfileHold {
+				hold_id,
+				hold_generation,
+				..
+			} => SchedulingContract::Activation(ActivationTrigger::ProfileHold {
+				hold_id: *hold_id,
+				hold_generation: *hold_generation,
+			}),
 			WaitingState::Dependencies { wake_at, .. } => {
 				SchedulingContract::Activation(ActivationTrigger::Dependencies {
 					wake_at: *wake_at,
@@ -490,6 +520,13 @@ pub fn infer_paused_kind(
 				.is_some_and(|refusal| refusal.count >= 3)
 			{
 				intervention::Kind::RepeatPause
+			} else if recovery
+				.conductor_refusals
+				.as_ref()
+				.is_some_and(|refusals| {
+					refusals.count >= crate::conductor_request::REFUSALS_BEFORE_INTERVENTION
+				}) {
+				intervention::Kind::ConductorRequestsUnresolved
 			} else {
 				intervention::Kind::BudgetStop
 			}

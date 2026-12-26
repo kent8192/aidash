@@ -4,6 +4,7 @@ use crate::{
 	Error, Result,
 	ports::generation::lifecycle::{GenerationControls, GenerationLifecycleScope},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	generation::requests::{Action, Control, Request},
 	identity::Principal,
@@ -12,6 +13,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 pub async fn control(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn GenerationControls,
 	tenant: &str,
 	id: Uuid,
@@ -25,32 +27,38 @@ pub async fn control(
 		..
 	} = repository.principal()
 	else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 	};
 	if caller != tenant {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	// The Task's Read dependencies may need other Nodes, which cannot be asked
 	// under the exclusive lock; a shared lease checks them first (#751).
-	if !repository.visible_shared(tenant, id).await? {
-		return Err(Error::Forbidden);
+	if !repository.visible_shared(outside, tenant, id).await? {
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 	}
-	let mut scope = repository.begin(&TenancyScope::tenant(tenant)?).await?;
-	let result = async {
-		let job = scope.load(tenant, id).await?;
-		if !scope.visible_row(&job).await? {
-			return Err(Error::Forbidden);
-		}
-		if !scope.decide(&job, input.action.authorization()).await? {
-			return Err(Error::Forbidden);
-		}
-		if matches!(input.action, Action::Approve) && !scope.decide_catalog(&job).await? {
-			return Err(Error::Forbidden);
-		}
-		control_in(scope.as_mut(), &job, input, actor).await
-	}
-	.await;
-	let job = scope.finish(result).await?;
+	let scope = TenancyScope::tenant(tenant)?;
+	let job = crate::ports::generation::lifecycle::in_scope(
+		repository,
+		outside,
+		&scope,
+		move |control, _| {
+			Box::pin(async move {
+				let job = control.load(tenant, id).await?;
+				if !control.visible_row(&job).await? {
+					return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
+				}
+				if !control.decide(&job, input.action.authorization()).await? {
+					return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
+				}
+				if matches!(input.action, Action::Approve) && !control.decide_catalog(&job).await? {
+					return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
+				}
+				control_in(control, &job, input, actor).await
+			})
+		},
+	)
+	.await?;
 	repository.notify();
 	Ok(job)
 }
@@ -123,6 +131,29 @@ pub async fn transition(
 	}
 	let updated = scope.update_status(job, status).await?;
 	scope.history(job, status, actor, reason).await?;
+	announce(scope, job, status).await?;
+	Ok(updated)
+}
+
+/// Makes a request `ACTIVE` without its event. The delegation of its Task needs
+/// the new status and takes locks that precede those of an event (ADR 0256), so
+/// the caller sends the event with [`announce`] once it has delegated.
+pub async fn activate(
+	scope: &mut dyn GenerationLifecycleScope,
+	job: &Request,
+	actor: &str,
+	reason: &str,
+) -> Result<()> {
+	scope.update_status(job, "ACTIVE").await?;
+	scope.history(job, "ACTIVE", actor, reason).await
+}
+
+/// Sends the event of a status that a request has reached.
+pub async fn announce(
+	scope: &mut dyn GenerationLifecycleScope,
+	job: &Request,
+	status: &str,
+) -> Result<()> {
 	if job.is_local() {
 		scope
 			.event(
@@ -132,7 +163,7 @@ pub async fn transition(
 			)
 			.await?;
 	}
-	Ok(updated)
+	Ok(())
 }
 #[cfg(test)]
 mod tests;

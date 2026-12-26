@@ -1,7 +1,7 @@
 //! Rebuild the Agent's capability closure from pinned definitions at durable boundaries.
 use super::*;
 use crate::tool::providers::{
-	ToolDescriptor, memory_exclusion, remote_exclusion, reserved_aliases, validate_restrictions,
+	ToolDescriptor, remote_exclusion, reserved_aliases, validate_restrictions,
 };
 
 impl BindingSnapshot {
@@ -95,20 +95,43 @@ impl BindingSnapshot {
 			.normalized_bindings(&self.agent.registry_deployment)?;
 		if self.agent.id == crate::tool::conductor::ID {
 			normalized.retain(|item| item.binding.kind != BindingKind::Memory);
-		} else if !normalized.iter().any(|binding| {
-			binding.binding.kind == BindingKind::Memory
-				&& definitions
-					.get(&binding.binding.target)
-					.is_some_and(|entry| {
-						super::memory_provider(&entry.definition.kind, &entry.definition.config)
-					})
-		}) {
-			normalized.push(super::memory_defaults::binding(
-				&self.agent.registry_deployment,
-			));
+		} else {
+			let has_non_builtin = normalized.iter().any(|binding| {
+				binding.binding.kind == BindingKind::Memory
+					&& (binding.binding.target.id != super::memory_defaults::MEMORY_ID
+						|| binding.binding.target.version != super::memory_defaults::VERSION)
+					&& definitions
+						.get(&binding.binding.target)
+						.is_some_and(|entry| {
+							super::memory_provider(&entry.definition.kind, &entry.definition.config)
+						})
+			});
+			if has_non_builtin {
+				return Err(Error::Invalid(
+					"non-built-in memory provider bindings are retired".into(),
+				));
+			}
+			if !normalized.iter().any(|binding| {
+				binding.binding.kind == BindingKind::Memory
+					&& definitions
+						.get(&binding.binding.target)
+						.is_some_and(|entry| {
+							super::memory_provider(&entry.definition.kind, &entry.definition.config)
+						})
+			}) {
+				normalized.push(super::memory_defaults::binding(
+					&self.agent.registry_deployment,
+				));
+			}
 		}
 		normalized.extend(
 			super::builtin_skills::bindings(config, &self.agent.registry_deployment)
+				.filter(|binding| definitions.contains_key(&binding.binding.target)),
+		);
+		normalized.extend(
+			config
+				.internal_memory_defaults(&self.agent)
+				.into_iter()
 				.filter(|binding| definitions.contains_key(&binding.binding.target)),
 		);
 		let overrides = NormalizedBinding::member_overrides(&normalized);
@@ -219,6 +242,11 @@ impl BindingSnapshot {
 				}
 				validate_restrictions(&descriptor.operation, &binding.narrow)?;
 				binding.narrow = descriptor.narrow.intersect(&binding.narrow)?;
+				crate::tool::conductor::restrict_memory(
+					&self.agent.id,
+					&descriptor.operation,
+					&mut binding.narrow,
+				)?;
 				if let Some((provider, operation)) = lifecycle
 					&& (descriptor.provider != provider
 						|| descriptor.operation != operation
@@ -338,9 +366,6 @@ impl BindingSnapshot {
 				}
 			}
 		}
-		let memory_provider = self.bindings.iter().any(|binding| {
-			super::memory_provider(&binding.definition.kind, &binding.definition.config)
-		});
 		let mut seen = BTreeSet::new();
 		// A Run admitted before #738 may still hold one; it grants nothing now.
 		let saved_bindings = self
@@ -377,8 +402,7 @@ impl BindingSnapshot {
 				.ok_or_else(|| {
 					Error::Invalid("Tool snapshot differs from its Provider contract".into())
 				})?;
-				let mut excluded_reason =
-					memory_exclusion(expected.origin, &descriptor.operation, memory_provider)?;
+				let mut excluded_reason: Option<String> = None;
 				if self.remote && excluded_reason.is_none() {
 					let conductor = (self.agent.id == crate::tool::conductor::ID)
 						.then(|| crate::tool::conductor::remote_exclusion(&descriptor.operation))
@@ -433,7 +457,6 @@ impl BindingSnapshot {
 			.collect::<std::result::Result<Vec<_>, _>>()?;
 		sources::validate_mounts(contexts)?;
 		sources::validate_dependencies(self)?;
-		sources::semantic_query_policy(self)?;
 		Ok(())
 	}
 }

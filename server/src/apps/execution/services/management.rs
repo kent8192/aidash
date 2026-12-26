@@ -1,4 +1,5 @@
 //! Management use cases.
+use crate::apps::workspaces::repositories::media::stored::CheckedMedia;
 use crate::{
 	Error, Result,
 	apps::execution::serializers::runs::{RunDetails, RunDetailsQuery},
@@ -79,12 +80,15 @@ pub async fn provide(
 impl HarnessManagement {
 	pub(crate) async fn thread_runs(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		id: Uuid,
 		q: crate::apps::execution::serializers::management::ThreadRunListQuery,
 	) -> Result<aidash_application::authorization::bounded_reads::RunPage> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let cursor = q
 			.cursor
@@ -92,43 +96,47 @@ impl HarnessManagement {
 			.map(Uuid::parse_str)
 			.transpose()
 			.map_err(|_| Error::Invalid("invalid cursor".into()))?;
-		let mut access =
-			crate::authorization::access::Access::begin(&self.runtime.store, &identity).await?;
-		// A list: a silent Node leaves its Runs unconfirmed instead of failing it (#770).
-		access.lists = true;
-		let result = aidash_application::authorization::bounded_reads::thread_runs(
-			&mut crate::apps::identity::repositories::visibility::bounded_reads::Reads {
-				federation: &self.runtime,
-				access: &mut access,
-				task_thread: None,
-				selected_run: None,
-				node: None,
+		crate::authorization::access::Access::scoped(
+			outside,
+			&self.runtime.store,
+			&identity,
+			async |access| {
+				// A list: a silent Node leaves its Runs unconfirmed instead of failing it (#770).
+				access.lists = true;
+				let mut page = aidash_application::authorization::bounded_reads::thread_runs(
+					&mut crate::apps::identity::repositories::visibility::bounded_reads::Reads {
+						federation: &self.runtime,
+						access,
+						task_thread: None,
+						selected_run: None,
+						node: None,
+					},
+					id,
+					q.live,
+					cursor,
+				)
+				.await?;
+				crate::apps::execution::repositories::interventions::listed(
+					&mut **access.tx,
+					&mut page.items,
+				)
+				.await?;
+				Ok(page)
 			},
-			id,
-			q.live,
-			cursor,
 		)
 		.await
-		.map_err(Into::into);
-		let result = match result {
-			Ok(mut page) => crate::apps::execution::repositories::interventions::listed(
-				&mut **access.tx,
-				&mut page.items,
-			)
-			.await
-			.map(|()| page),
-			Err(error) => Err(error),
-		};
-		access.finish(result).await
 	}
 	pub(crate) async fn task_runs(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		id: Uuid,
 		q: crate::apps::execution::serializers::management::RunListQuery,
 	) -> Result<aidash_application::authorization::bounded_reads::RunPage> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let cursor = q
 			.cursor
@@ -136,40 +144,44 @@ impl HarnessManagement {
 			.map(Uuid::parse_str)
 			.transpose()
 			.map_err(|_| Error::Invalid("invalid cursor".into()))?;
-		let mut access =
-			crate::authorization::access::Access::begin(&self.runtime.store, &identity).await?;
-		access.lists = true;
-		let result = aidash_application::authorization::bounded_reads::runs(
-			&mut crate::apps::identity::repositories::visibility::bounded_reads::Reads {
-				federation: &self.runtime,
-				access: &mut access,
-				task_thread: None,
-				selected_run: None,
-				node: None,
+		crate::authorization::access::Access::scoped(
+			outside,
+			&self.runtime.store,
+			&identity,
+			async |access| {
+				access.lists = true;
+				let mut page = aidash_application::authorization::bounded_reads::runs(
+					&mut crate::apps::identity::repositories::visibility::bounded_reads::Reads {
+						federation: &self.runtime,
+						access,
+						task_thread: None,
+						selected_run: None,
+						node: None,
+					},
+					id,
+					cursor,
+				)
+				.await?;
+				crate::apps::execution::repositories::interventions::listed(
+					&mut **access.tx,
+					&mut page.items,
+				)
+				.await?;
+				Ok(page)
 			},
-			id,
-			cursor,
 		)
 		.await
-		.map_err(Into::into);
-		let result = match result {
-			Ok(mut page) => crate::apps::execution::repositories::interventions::listed(
-				&mut **access.tx,
-				&mut page.items,
-			)
-			.await
-			.map(|()| page),
-			Err(error) => Err(error),
-		};
-		access.finish(result).await
 	}
 	pub(crate) async fn human_requests(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		q: crate::apps::execution::serializers::management::HumanListQuery,
 	) -> Result<aidash_application::authorization::bounded_reads::HumanPage> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let cursor = q
 			.cursor
@@ -177,24 +189,29 @@ impl HarnessManagement {
 			.map(Uuid::parse_str)
 			.transpose()
 			.map_err(|_| Error::Invalid("invalid cursor".into()))?;
-		let mut access =
-			crate::authorization::access::Access::begin(&self.runtime.store, &identity).await?;
-		access.lists = true;
-		let result = aidash_application::authorization::bounded_reads::humans(
-			&mut crate::apps::identity::repositories::visibility::bounded_reads::Reads {
-				federation: &self.runtime,
-				access: &mut access,
-				task_thread: None,
-				selected_run: None,
-				node: q.node.as_deref(),
+		crate::authorization::access::Access::scoped(
+			outside,
+			&self.runtime.store,
+			&identity,
+			async |access| {
+				access.lists = true;
+				aidash_application::authorization::bounded_reads::humans(
+					&mut crate::apps::identity::repositories::visibility::bounded_reads::Reads {
+						federation: &self.runtime,
+						access,
+						task_thread: None,
+						selected_run: None,
+						node: q.node.as_deref(),
+					},
+					q.run,
+					q.state,
+					cursor,
+				)
+				.await
+				.map_err(Into::into)
 			},
-			q.run,
-			q.state,
-			cursor,
 		)
 		.await
-		.map_err(Into::into);
-		access.finish(result).await
 	}
 	pub(crate) async fn state(
 		&self,
@@ -204,14 +221,22 @@ impl HarnessManagement {
 		let f = self.runtime.clone();
 
 		if let Some(scope) = scoped(&f, actor) {
-			let state = scope
-				.state(
-					crate::apps::federation::peer::services::identity::publication(&f).await?,
-					&f,
-					query.node.as_deref(),
-					query.events_before,
-				)
-				.await?;
+			let deployment =
+				crate::apps::federation::peer::services::identity::publication(&f).await?;
+			let state = crate::database::provider_io::run_owner(
+				crate::database::provider_io::run_root(async |outside| {
+					scope
+						.state(
+							outside,
+							deployment,
+							&f,
+							query.node.as_deref(),
+							query.events_before,
+						)
+						.await
+				}),
+			)
+			.await?;
 			return crate::marketplace::state_response(&scope.store, &scope.identity, state).await;
 		}
 		// A Deployment Administrator holds no Tenant authority (#484, #301): the
@@ -235,12 +260,15 @@ impl HarnessManagement {
 	}
 	pub(crate) async fn thread_page(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		query: crate::apps::execution::serializers::state::ThreadPageQuery,
 	) -> Result<crate::apps::execution::serializers::state::ThreadPage> {
 		use aidash_application::ports::authorization::state::ThreadStateScope;
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let cursor = query
 			.cursor
@@ -248,32 +276,35 @@ impl HarnessManagement {
 			.map(Uuid::parse_str)
 			.transpose()
 			.map_err(|_| Error::Invalid("invalid cursor".into()))?;
-		let mut access =
-			crate::authorization::access::Access::begin(&self.runtime.store, &identity).await?;
-		let result: Result<_> = async {
-			let mut scope = crate::apps::identity::repositories::visibility::state::StateReads {
-				access: &mut access,
-				federation: &self.runtime,
-			};
-			let ids = scope
-				.thread_candidates(query.node.as_deref(), cursor)
-				.await?;
-			let next_cursor = (ids.len()
-				== aidash_application::authorization::bounded_reads::PAGE_SIZE)
-				.then(|| ids.last().unwrap().to_string());
-			let mut visible = Vec::new();
-			for id in ids {
-				if scope.allowed(id, "thread.read").await? {
-					visible.push(id);
+		crate::authorization::access::Access::scoped(
+			outside,
+			&self.runtime.store,
+			&identity,
+			async |access| {
+				let mut scope =
+					crate::apps::identity::repositories::visibility::state::StateReads {
+						access,
+						federation: &self.runtime,
+					};
+				let ids = scope
+					.thread_candidates(query.node.as_deref(), cursor)
+					.await?;
+				let next_cursor = (ids.len()
+					== aidash_application::authorization::bounded_reads::PAGE_SIZE)
+					.then(|| ids.last().unwrap().to_string());
+				let mut visible = Vec::new();
+				for id in ids {
+					if scope.allowed(id, "thread.read").await? {
+						visible.push(id);
+					}
 				}
-			}
-			Ok(crate::apps::execution::serializers::state::ThreadPage {
-				items: scope.thread_rows(&visible).await?,
-				next_cursor,
-			})
-		}
-		.await;
-		access.finish(result).await
+				Ok(crate::apps::execution::serializers::state::ThreadPage {
+					items: scope.thread_rows(&visible).await?,
+					next_cursor,
+				})
+			},
+		)
+		.await
 	}
 	/// The OpenRouter catalog for model definitions, which any member may
 	/// read, from one process-wide copy (#362).
@@ -298,7 +329,9 @@ impl HarnessManagement {
 	) -> Result<Task> {
 		let f = self.runtime.clone();
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		execution::claim(&f, &identity, id, input.revision, &input.agent).await
 	}
@@ -311,34 +344,53 @@ impl HarnessManagement {
 		let f = self.runtime.clone();
 		// Run details are Tenant content: an administrator reads none (#484).
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		execution::details_page(&f, &identity, id, page.into_page()?).await
 	}
 	pub(crate) async fn run_subnodes(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		id: Uuid,
 	) -> Result<Vec<crate::apps::execution::serializers::subnodes::SubnodeView>> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
-		crate::apps::identity::services::execution::subnodes::list(&self.runtime, &identity, id)
-			.await
+		crate::apps::identity::services::execution::subnodes::list(
+			outside,
+			&self.runtime,
+			&identity,
+			id,
+		)
+		.await
 	}
 	pub(crate) async fn dissolve_subnode(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		id: Uuid,
 	) -> Result<crate::apps::execution::serializers::subnodes::Dissolved> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
-		crate::apps::identity::services::execution::subnodes::dissolve(&self.runtime, &identity, id)
-			.await
+		crate::apps::identity::services::execution::subnodes::dissolve(
+			outside,
+			&self.runtime,
+			&identity,
+			id,
+		)
+		.await
 	}
 	pub(crate) async fn run_control(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		id: Uuid,
 		input: ControlInput,
@@ -349,7 +401,9 @@ impl HarnessManagement {
 		// (`/management`, ADR 0101): no resume, and no content returned.
 		// The refusal comes before any mutation or serialization.
 		let Actor::Subject(identity) = &actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		// Stopping never depends on what the Run has read, and there is one
 		// check for it. Resuming depends on what the Run has read and waits
@@ -380,7 +434,7 @@ impl HarnessManagement {
 				ManagementAction::Cancel
 			}
 		};
-		management::control(f, actor, id, RunManagementInput { action }).await
+		management::control(outside, f, actor, id, RunManagementInput { action }).await
 	}
 	/// The caller's Runs that an Account suspension paused. A Deployment
 	/// Administrator has no Runs of its own and is refused, as on resume.
@@ -389,7 +443,9 @@ impl HarnessManagement {
 		actor: Actor,
 	) -> Result<crate::apps::execution::serializers::management::SuspendedRuns> {
 		let Actor::Subject(identity) = &actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		Ok(
 			crate::apps::execution::serializers::management::SuspendedRuns {
@@ -409,7 +465,9 @@ impl HarnessManagement {
 			SuspendedRunResume, SuspendedRunsResume,
 		};
 		let Actor::Subject(identity) = &actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let f = &self.runtime;
 		let mut runs = Vec::new();
@@ -433,7 +491,9 @@ impl HarnessManagement {
 		input: crate::apps::execution::serializers::management::DeclineCallInput,
 	) -> Result<execution::management::RunManagement> {
 		let Actor::Subject(identity) = &actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		Ok(
 			execution::decline_call(&self.runtime, identity, id, &input.call, input.rest_of_run)
@@ -453,10 +513,24 @@ impl HarnessManagement {
 		}
 
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
-		interaction::message_keyed(&f, &identity, id, &input.content, input.idempotency_key)
-			.await?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				interaction::message_keyed(
+					outside,
+					&f,
+					&identity,
+					id,
+					&input.content,
+					input.idempotency_key,
+				)
+				.await
+			},
+		))
+		.await?;
 		Ok(SentResponse { sent: true })
 	}
 	pub(crate) async fn human_answer(
@@ -467,9 +541,14 @@ impl HarnessManagement {
 	) -> Result<HumanRequest> {
 		let f = self.runtime.clone();
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
-		interaction::answer(&f, &identity, id, response).await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| interaction::answer(outside, &f, &identity, id, response).await,
+		))
+		.await
 	}
 	pub(crate) async fn setting_answer(
 		&self,
@@ -478,17 +557,33 @@ impl HarnessManagement {
 		input: aidash_domain::setting_requests::Answer,
 	) -> Result<HumanRequest> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
-		interaction::setting_answer(&self.runtime, &identity, id, input).await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				interaction::setting_answer(outside, &self.runtime, &identity, id, input).await
+			},
+		))
+		.await
 	}
 	pub(crate) async fn events(&self, actor: Actor, q: EventQuery) -> Result<Response> {
 		let f = self.runtime.clone();
 		// Events are Tenant content: an administrator reads none (#484).
 		let Some(scope) = scoped(&f, actor) else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
-		let page = scope.events_with_cursor(q.after, q.thread_id, 500).await?;
+		let page = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				scope
+					.events_with_cursor(outside, q.after, q.thread_id, 500)
+					.await
+			},
+		))
+		.await?;
 		let cursor = page.cursor;
 		let mut response =
 			crate::marketplace::events::response(&scope.store, &scope.identity, page).await?;
@@ -578,136 +673,200 @@ impl HarnessManagement {
 	) -> Result<SentResponse> {
 		let f = self.runtime.clone();
 		let Actor::Subject(identity) = &actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
-		let run = {
-			let mut access =
-				crate::authorization::access::Access::begin(&f.store, identity).await?;
-			let result = access.run_for_interaction(id).await;
-			access.finish(result).await?
-		};
-		let external = input.idempotency_key.unwrap_or_else(Uuid::new_v4);
-		let key = interaction::run_message_key(identity, id, external);
-		let mut lease = crate::collaboration::access::Lease::begin_message_create(
-			&f.store,
-			actor,
-			run.thread_id,
-		)
-		.await?;
-		let preflight = async {
-			let access = lease.access_mut();
-			let visible = access.run_for_interaction(id).await?;
-			if visible.thread_id != run.thread_id {
-				return Err(Error::Forbidden);
-			}
-			access
-				.require(&access.resource("run", id, json!({})), "run.message")
-				.await?;
-			if !run.is_local(f.config.deployment.as_str()) {
-				return Err(Error::Invalid(
-					"media run messages require a local run".into(),
-				));
-			}
-			let snapshot = visible
-				.context
-				.binding_snapshot
-				.as_ref()
-				.ok_or_else(|| Error::Invalid("Run has no admitted Binding snapshot".into()))?;
-			f.store.require_run_projection(snapshot)?;
-			Ok(())
-		}
-		.await;
-		if let Err(error) = preflight {
-			return lease.finish(Err(error)).await;
-		}
-		let sender = lease.sender();
-		let principal = lease.principal();
-		let limit = f.run_message_limit(&run).await?;
-		let mut lease = lease.into_native().await?;
-		let result = async {
-			let (existing, record) = crate::apps::execution::models::RunInput::admit_media(
-				lease.tx(),
-				f.config.deployment.as_str(),
-				id,
-				&sender,
-				&input.content,
-				&key,
-				limit,
-			)
-			.await?;
-			let message = record
-				.message_id
-				.ok_or_else(|| Error::Conflict("media input has no local message".into()))?;
-			if existing {
-				crate::apps::workspaces::models::ChannelAttachment::attach_run_media_in(
-					lease.tx(),
-					run.thread_id,
-					message,
-					&principal,
-					&input.attachment_ids,
+		let identity = identity.clone();
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				let run = crate::authorization::access::Access::scoped(
+					outside,
+					&f.store,
+					&identity,
+					async |access| access.run_for_interaction(id).await,
 				)
 				.await?;
-				return Ok(());
-			}
-			let tenant = f.store.run_tenant(run.id).await?;
-			let snapshot = run
-				.context
-				.binding_snapshot
-				.as_ref()
-				.ok_or(Error::Forbidden)?;
-			let agent = crate::registry::AgentConfig::from_snapshot(snapshot)?;
-			let reference = agent.required_model()?;
-			let model = f
-				.registry
-				.get_for_run(&tenant, &run, &reference.id, &reference.version)
-				.await?;
-			let model: crate::registry::ModelConfig =
-				crate::registry::ModelConfig::from_stored(model.config)?;
-			let headroom = f.run_request_headroom(&run).await?;
-			let batch = aidash_application::execution::media::load(
-				&mut crate::apps::workspaces::repositories::media::ScopedMedia {
-					access: lease.access_mut(),
-					store: &f.store,
-					pending: Some((message, input.attachment_ids.clone(), principal.clone())),
-				},
-				run.thread_id,
-				&[(record.seq, message, headroom)],
-				&model,
-			)
-			.await
-			.map_err(|error| match error {
-				aidash_application::Error::MediaRouteUnavailable {
-					model: _,
-					candidates,
-				} => Error::Invalid(format!(
-					"recipient model {} has no current media route for every selected format: {candidates:?}",
-					model.model_id
-				)),
-				other => other.into(),
-			})?;
-			crate::apps::workspaces::models::ChannelAttachment::attach_run_media_in(
-				lease.tx(),
-				run.thread_id,
-				message,
-				&principal,
-				&input.attachment_ids,
-			)
-			.await?;
-			let parts = batch.parts;
-			let request = aidash_application::execution::media::admission_request(
-				&model,
-				json!({"run_message":input.content}),
-				parts,
-			);
-			request.validate()?;
-			request.ensure_fits(headroom)?;
-			Ok(())
-		}
-		.await;
-		lease.finish(result).await?;
+				let external = input.idempotency_key.unwrap_or_else(Uuid::new_v4);
+				let key = interaction::run_message_key(&identity, id, external);
+				let f_ref = &f;
+				let input_ref = &input;
+				let key_ref = &key;
+				let run_ref = &run;
+				let mut checked = CheckedMedia::default();
+				// What the message's media still need of the blob store. The
+				// message is then rolled back and sent again.
+				let needs = std::sync::Mutex::new(None);
+				let needs_ref = &needs;
+				loop {
+					let checked_ref = &checked;
+					let sent = crate::collaboration::access::Lease::scoped_message_create_boxed(
+						outside,
+						&f.store,
+						actor.clone(),
+						run.thread_id,
+						move |access, _within| {
+							Box::pin(async move {
+								let visible = access.run_for_interaction(id).await?;
+								if visible.thread_id != run_ref.thread_id {
+									return Err(Error::ForbiddenBecause(
+										aidash_domain::ForbiddenReason::WrongScope,
+									));
+								}
+								access
+									.require(&access.resource("run", id, json!({})), "run.message")
+									.await?;
+								if !run_ref.is_local(f_ref.config.deployment.as_str()) {
+									return Err(Error::Invalid(
+										"media run messages require a local run".into(),
+									));
+								}
+								let snapshot =
+									visible.context.binding_snapshot.as_ref().ok_or_else(|| {
+										Error::Invalid(
+											"Run has no admitted Binding snapshot".into(),
+										)
+									})?;
+								f_ref.store.require_run_projection(snapshot)?;
+								let sender = access.identity.subject.clone();
+								let principal = crate::registry::digest(&json!({
+									"tenant": access.identity.tenant,
+									"subject": access.identity.subject,
+								}));
+								let limit = f_ref.run_message_limit(run_ref).await?;
+								let (existing, record) =
+									crate::apps::execution::models::RunInput::admit_media(
+										access.tx.as_mut(),
+										f_ref.config.deployment.as_str(),
+										id,
+										&sender,
+										&input_ref.content,
+										key_ref,
+										limit,
+									)
+									.await?;
+								let message = record.message_id.ok_or_else(|| {
+									Error::Conflict("media input has no local message".into())
+								})?;
+								if existing {
+									crate::apps::workspaces::models::ChannelAttachment::attach_run_media_in(
+									access.tx.as_mut(),
+									run_ref.thread_id,
+									message,
+									&principal,
+									&input_ref.attachment_ids,
+								)
+								.await?;
+									return Ok(());
+								}
+								let tenant = f_ref.store.run_tenant(run_ref.id).await?;
+								let snapshot = run_ref.context.binding_snapshot.as_ref().ok_or(
+									Error::Internal("a Run has no Binding snapshot".into()),
+								)?;
+								let agent = crate::registry::AgentConfig::from_snapshot(snapshot)?;
+								let reference = agent.required_model()?;
+								let model = f_ref
+									.registry
+									.get_for_run(
+										&tenant,
+										run_ref,
+										&reference.id,
+										&reference.version,
+									)
+									.await?;
+								let model: crate::registry::ModelConfig =
+									crate::registry::ModelConfig::from_stored(model.config)?;
+								let mut render = None;
+								let batch = aidash_application::execution::media::load(
+								&mut crate::apps::workspaces::repositories::media::ScopedMedia {
+									access,
+									store: &f_ref.store,
+									pending: Some((
+										message,
+										input_ref.attachment_ids.clone(),
+										principal.clone(),
+									)),
+									render: &mut render,
+								},
+								run_ref.thread_id,
+								&[(record.seq, message)],
+								&model,
+							)
+							.await;
+								if let Some(render) = render {
+									*needs_ref.lock().expect("media needs") =
+										Some(Needs::Render(render));
+									return Err(Error::Conflict("MEDIA_NOT_READY".into()));
+								}
+								let batch = batch.map_err(|error| match error {
+									aidash_application::Error::MediaRouteUnavailable {
+										model: _,
+										candidates,
+									} => Error::Invalid(format!(
+										"recipient model {} has no current media route for every selected format: {candidates:?}",
+										model.model_id
+									)),
+									other => other.into(),
+								})?;
+								let unchecked = checked_ref.unchecked_batch(&batch);
+								if !unchecked.is_empty() {
+									*needs_ref.lock().expect("media needs") =
+										Some(Needs::Check(unchecked));
+									return Err(Error::Conflict("MEDIA_NOT_READY".into()));
+								}
+								crate::apps::workspaces::models::ChannelAttachment::attach_run_media_in(
+								access.tx.as_mut(),
+								run_ref.thread_id,
+								message,
+								&principal,
+								&input_ref.attachment_ids,
+							)
+							.await?;
+								let parts = batch.parts;
+								let request =
+									aidash_application::execution::media::admission_request(
+										&model,
+										json!({"run_message": input_ref.content}),
+										parts,
+									);
+								request.validate()?;
+								Ok(())
+							})
+						},
+					)
+					.await;
+					let needed = needs.lock().expect("media needs").take();
+					match needed {
+						None => break sent,
+						Some(Needs::Render(render)) => {
+							let rendered = render.run(&f.store, outside, &identity.tenant).await?;
+							crate::authorization::access::Access::scoped(
+								outside,
+								&f.store,
+								&identity,
+								async |access| rendered.publish(access).await,
+							)
+							.await?;
+						}
+						Some(Needs::Check(handles)) => {
+							checked
+								.check(&f.store, outside, &identity.tenant, handles)
+								.await?;
+						}
+					}
+				}
+			},
+		))
+		.await?;
 		f.notify.notify_waiters();
 		Ok(SentResponse { sent: true })
 	}
+}
+
+/// What a Run message's media need of the blob store before it can be sent.
+enum Needs {
+	Render(crate::apps::workspaces::repositories::media::stored::Render),
+	Check(Vec<aidash_domain::media::MediaHandle>),
 }
 
 use reinhardt::Response;
@@ -716,17 +875,12 @@ use reinhardt::Response;
 fn keepalive<T: Send + 'static>(mut stream: crate::sse::EventStream<T>) -> StreamBody {
 	Box::pin(async_stream::stream! {
 		let interval = std::time::Duration::from_secs(15);
-		let mut keepalive = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-		keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 		loop {
-			tokio::select! {
-				biased;
-				frame = stream.next() => match frame {
-					Some(Ok(frame)) => yield Ok(frame.into_bytes()),
-					Some(Err(error)) => match error {},
-					None => return,
-				},
-				_ = keepalive.tick() => yield Ok(bytes::Bytes::from_static(b":\n\n")),
+			match tokio::time::timeout(interval, stream.next()).await {
+				Ok(Some(Ok(frame))) => yield Ok(frame.into_bytes()),
+				Ok(Some(Err(error))) => match error {},
+				Ok(None) => return,
+				Err(_) => yield Ok(bytes::Bytes::from_static(b":\n\n")),
 			}
 		}
 	})

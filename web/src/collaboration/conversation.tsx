@@ -31,6 +31,7 @@ import {
 } from "../generated/aidash";
 import type { ChannelAttachment, ChannelCitation } from "../generated/models";
 import { AttachmentCard } from "./attachments";
+import { CompletionReport } from "./completion-report";
 import type { State, Discovery } from "../types";
 import { useI18n, useAgentLabel } from "../ui";
 import { cn } from "../lib/utils";
@@ -40,6 +41,7 @@ import { collaborationCopy } from "./copy";
 import { threadCopy } from "./thread-copy";
 import { senderLabel } from "./model";
 import { DeliverableCorrection } from "./deliverable-correction";
+import { PromoteEpisodeButton } from "../memory-promotion";
 import {
   mergeMessagePages,
   attachmentWarningKey,
@@ -591,6 +593,12 @@ function ConversationFeed({
                       <p className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-foreground">
                         <MessageText text={message.content} />
                       </p>
+                      {message.completion?.report && (
+                        <CompletionReport
+                          report={message.completion.report}
+                          locale={locale}
+                        />
+                      )}
                       {message.completion && (
                         <div className="mt-2 grid gap-1 rounded-md border border-border px-3 py-2 text-xs">
                           <strong>
@@ -628,6 +636,17 @@ function ConversationFeed({
                               (version) => version.paths.length > 0,
                             )}
                           />
+                          {data.access.kind === "subject" && (
+                            <div className="pt-1">
+                              <PromoteEpisodeButton
+                                thread={thread}
+                                source={{
+                                  kind: "deliverable",
+                                  message_id: message.id,
+                                }}
+                              />
+                            </div>
+                          )}
                         </div>
                       )}
                       {entry.citations && entry.citations.length > 0 && (

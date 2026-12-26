@@ -1,5 +1,5 @@
 //! Leaf receiver checks. These handlers do not call Home or acquire its locks.
-use crate::semantic::remote::{Boundary, InputRead, Receipt, bounded_query};
+use crate::semantic::remote::{Boundary, InputRead, Receipt};
 use crate::{
 	Error, Result,
 	federation::Federation,
@@ -37,11 +37,15 @@ pub(crate) async fn admission(
 		.scalar_optional(f.store.pool.in_scope(tenancy))
 		.await?
 	}
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	Ok(serde_json::from_value(description)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn context(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	run: &crate::domain::Run,
 	tenancy: &TenancyScope,
@@ -75,7 +79,7 @@ pub(crate) async fn context(
 			inputs_digest: crate::registry::digest(&json!(refs)),
 		},
 		inputs: refs,
-		query: bounded_query(query, 32768).0,
+		query: query.to_owned(),
 		max_tokens: budget.min(32768),
 		metadata: json!({}),
 	};
@@ -95,7 +99,6 @@ pub(crate) async fn context(
 	.map_err(|error| {
 		Error::RemoteSemantic(crate::authorization::remote::semantic::failure(&error))
 	})?;
-	receipt.validate_native()?;
 	if receipt.operation_id != operation.id
 		|| receipt.operation_digest != operation.digest()?
 		|| receipt.home_node != run.home_node
@@ -122,17 +125,13 @@ pub(crate) async fn context(
 	{
 		return Err(Error::RemoteSemantic(Failure::ProviderContract));
 	}
-	let mut tx = f.store.pool.begin(tenancy).await?;
-	let value = persist_reply_in(
-		&f.store,
-		&mut tx,
-		run.id,
-		&operation,
-		&receipt,
-		prepared.fence,
-	)
-	.await?;
-	tx.commit().await?;
+	let value = f
+		.store
+		.pool
+		.scoped_with(outside, tenancy, async |tx| {
+			persist_reply_in(&f.store, tx, run.id, &operation, &receipt, prepared.fence).await
+		})
+		.await?;
 	Ok(Some(value))
 }
 
@@ -148,7 +147,7 @@ pub(crate) async fn persist_reply_in(
 	prepared_fence: i64,
 ) -> Result<Value> {
 	use crate::database::native;
-	use reinhardt::query::{ExprTrait, LockType};
+	use reinhardt::query::ExprTrait;
 	let tenant =
 		crate::database::scope::parent_tenant(&mut **tx, "task_executions", "id", run).await?;
 	let digest = operation.digest()?;
@@ -162,8 +161,31 @@ pub(crate) async fn persist_reply_in(
 		return Err(Error::RemoteSemantic(Failure::ProviderContract));
 	}
 	let value = serde_json::to_value(receipt)?;
-	let row = native::query(
-		&Query::select()
+	// Lock AuthorizationRemoteGrants (960) before SemanticRemoteOperations (3020)
+	// so the READY fence fallback never inverts 3020 -> 960.
+	let node: Option<String> = crate::database::lock_order::scalar_optional(
+		&mut **tx,
+		crate::database::lock_order::LockResource::AuthorizationRemoteGrants,
+		vec![crate::database::lock_order::LockKey::Uuid(
+			operation.grant_id,
+		)],
+		crate::database::lock_order::LockMode::KeyShare,
+		None,
+		Query::select()
+			.column(Alias::new("node"))
+			.from(Alias::new("authorization_remote_grants"))
+			.and_where(Expr::col("tenant").eq(Expr::value(&tenant)))
+			.and_where(Expr::col("id").eq(Expr::value(operation.grant_id)))
+			.to_owned(),
+	)
+	.await?;
+	let row = crate::database::lock_order::query_optional(
+		&mut **tx,
+		crate::database::lock_order::LockResource::SemanticRemoteOperations,
+		vec![crate::database::lock_order::LockKey::Uuid(operation.id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
 			.columns(["state", "fence", "receipt", "error"].map(Alias::new))
 			.from(Alias::new("semantic_remote_operations"))
 			.and_where(Expr::col("tenant").eq(Expr::value(&tenant)))
@@ -172,10 +194,9 @@ pub(crate) async fn persist_reply_in(
 			.and_where(Expr::col("admission_id").eq(Expr::value(run)))
 			.and_where(Expr::col("home_node").eq(Expr::value(&operation.home_node)))
 			.and_where(Expr::col("digest").eq(Expr::value(&digest)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		None,
 	)
-	.fetch_optional(&mut **tx)
 	.await?
 	.ok_or(Error::RemoteSemantic(Failure::Invalidated))?;
 	let state: String = row.try_get("state")?;
@@ -199,17 +220,6 @@ pub(crate) async fn persist_reply_in(
 				// A local Home claim advances the shared operation fence. Only
 				// its already-completed exact reply with verified Home authority
 				// can satisfy this exception; READY alone is never enough.
-				let node: Option<String> = native::query_scalar(
-					&Query::select()
-						.column(Alias::new("node"))
-						.from(Alias::new("authorization_remote_grants"))
-						.and_where(Expr::col("tenant").eq(Expr::value(&tenant)))
-						.and_where(Expr::col("id").eq(Expr::value(operation.grant_id)))
-						.lock(LockType::KeyShare)
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **tx)
-				.await?;
 				let home = node
 					.and_then(|node| aidash_domain::nodes::NodeName::parse(&node).ok())
 					.map(|node| store.deployment.node(node).to_string());
@@ -221,7 +231,6 @@ pub(crate) async fn persist_reply_in(
 		_ => return Err(Error::RemoteSemantic(Failure::Pending)),
 	}
 
-	crate::apps::knowledge::repositories::receiver_caches::record(tx, run, receipt).await?;
 	native::query(
 		&Query::insert()
 			.into_table(Alias::new("semantic_remote_receipts"))
@@ -265,7 +274,9 @@ pub(crate) async fn verify_operation(
 ) -> Result<bool> {
 	let source = admitted.sender.to_string();
 	if input.home_node != source {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	input.validate()?;
 	let (access, description) = super::admission::leaf_lease(
@@ -297,11 +308,15 @@ pub(crate) async fn verify_in(
 	let scope = f.store.run_tenancy(input.admission_id).await?;
 	let record = journal::bound(&f.store, &scope, input, &description.semantic).await?;
 	if record.digest != input.digest()? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let run = f.store.run(&scope, input.admission_id).await?;
 	if run.step != input.boundary.step {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	let inputs = f.store.run_inputs(&scope, run.id).await?;
 	for required in &input.inputs {
@@ -310,7 +325,9 @@ pub(crate) async fn verify_in(
 				&& i.message_id == Some(required.id)
 				&& crate::semantic::service::content_digest(&i.content) == required.digest
 		}) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 	}
 	Ok(())

@@ -6,14 +6,8 @@ use crate::database::native::Pool;
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::identity::tenancy::PERSONAL_LABEL;
-use reinhardt::core::exception::Error as FrameworkError;
-use reinhardt::db::{
-	backends::TransactionExecutor,
-	orm::{AtomicTransaction, Model, OrmExecutor, execution::convert_values},
-};
-use reinhardt::query::{
-	Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
-};
+use reinhardt::db::orm::{AtomicTransaction, Model, OrmExecutor};
+use reinhardt::query::{Expr, IntoIden, Query, SimpleExpr};
 use uuid::Uuid;
 
 /// Creates the identity's Personal Tenant unless it ever had one. The link is
@@ -61,6 +55,12 @@ pub(crate) async fn recreate(
 		{
 			return Err(Error::Conflict("the Personal Tenant is not deleted".into()));
 		}
+		// The identity `create` locks ranks before the session (ADR 0256).
+		DashboardIdentity::lock_each(
+			tx,
+			[(identity, crate::database::lock_order::LockMode::Update)],
+		)
+		.await?;
 		// The session at the write boundary: a logout committing meanwhile
 		// waits, or is seen here.
 		session.current(tx, true).await?;
@@ -73,20 +73,19 @@ pub(crate) async fn recreate(
 /// identity row lock before policy authority. Approval and revocation retain
 /// policy -> identity order.
 async fn lock(tx: &mut AtomicTransaction, identity: Uuid) -> Result<()> {
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![
-					Expr::value(identity.to_string()).into(),
-					Expr::value(71003248_i64).into(),
-				],
-			)],
-		))
-		.build(PostgresQueryBuilder);
-	TransactionExecutor::execute(tx, &sql, convert_values(values)).await?;
-	Ok(())
+	crate::database::lock_order::advisory_xact(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryPersonalTenant,
+		crate::database::lock_order::LockKey::Uuid(identity),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![
+				Expr::value(identity.to_string()).into(),
+				Expr::value(71003248_i64).into(),
+			],
+		)],
+	)
+	.await
 }
 
 /// Creates a Personal Tenant and links the identity to it, replacing `link`.
@@ -101,20 +100,31 @@ async fn create(
 		.disabled_at
 		.is_some()
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	}
+	use reinhardt::query::ExprTrait;
 	let created =
 		tenants::create(tx, node, PERSONAL_LABEL, true, Creator::Identity(identity)).await?;
-	let account = DashboardIdentity::objects()
-		.filter(DashboardIdentity::field_id().eq(identity))
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(FrameworkError::from)?
-		.pop()
-		.ok_or(Error::Unauthorized)?;
+	let account = crate::database::lock_order::queries::query_optional_model::<DashboardIdentity>(
+		tx,
+		crate::database::lock_order::LockResource::DashboardIdentities,
+		vec![crate::database::lock_order::LockKey::Uuid(identity)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(DashboardIdentity::table_name()))
+			.and_where(Expr::col("id").eq(Expr::value(identity)))
+			.to_owned(),
+	)
+	.await?
+	.ok_or(Error::Unauthorized)?;
 	if account.disabled_at.is_some() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	}
 	let now = database_time(tx).await?;
 	match link {

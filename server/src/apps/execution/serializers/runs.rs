@@ -52,6 +52,10 @@ pub struct RunDetails {
 	/// A memory deletion notice reached the Run's Context Journal.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub memory_notice_received: Option<bool>,
+	/// Why the Context Journal can no longer be inspected here, after its events
+	/// were archived, expired or erased. An erased Run shows no context or calls.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub journal_state: Option<aidash_domain::context::lifecycle::JournalState>,
 	/// Original provider-owned activity, newest first, paged by inspection offset.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub provider_tool_activity: Vec<aidash_domain::tool::provider_tools::Activity>,

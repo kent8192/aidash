@@ -155,17 +155,31 @@ impl AgentDraft {
 		id: Uuid,
 		lock: bool,
 	) -> Result<Draft> {
-		let query = Self::objects().filter(Self::field_id().eq(id));
-		let rows = if lock {
-			query.select_for_update().all_with_executor(tx).await
+		if lock {
+			crate::database::lock_order::queries::query_optional_model::<Self>(
+				tx,
+				crate::database::lock_order::LockResource::AgentDrafts,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(ColumnRef::Asterisk)
+					.from(Alias::new(Self::table_name()))
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.to_owned(),
+			)
+			.await?
 		} else {
-			query.all_with_executor(tx).await
+			Self::objects()
+				.filter(Self::field_id().eq(id))
+				.all_with_executor(tx)
+				.await
+				.map_err(FrameworkError::from)?
+				.into_iter()
+				.next()
 		}
-		.map_err(FrameworkError::from)?;
-		rows.into_iter()
-			.next()
-			.map(Into::into)
-			.ok_or_else(|| Error::NotFound("agent draft".into()))
+		.map(Into::into)
+		.ok_or_else(|| Error::NotFound("agent draft".into()))
 	}
 }
 

@@ -9,8 +9,7 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::orm::{Model, QueryRow};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, OnConflict, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -20,18 +19,21 @@ impl AuthorizationThread {
 		tx: &mut dyn TransactionExecutor,
 		thread: Uuid,
 	) -> Result<Option<String>> {
-		let (sql, values) = Query::select()
-			.column(Alias::new("tenant"))
-			.from(Alias::new(Self::table_name()))
-			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-			.lock(LockType::Share)
-			.build(PostgresQueryBuilder);
-		Ok(tx
-			.fetch_optional(&sql, convert_values(values))
-			.await?
-			.map(|row| row.get("tenant"))
-			.transpose()
-			.map_err(FrameworkError::from)?)
+		let row = crate::database::lock_order::query_optional(
+			tx,
+			crate::database::lock_order::LockResource::AuthorizationThreads,
+			vec![crate::database::lock_order::LockKey::Uuid(thread)],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
+				.column(Alias::new("tenant"))
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+				.to_owned(),
+			None,
+		)
+		.await?;
+		row.map(|row| row.try_get("tenant")).transpose()
 	}
 
 	/// The live Thread's owner and, for a Duty's own Thread, its Duty, from one
@@ -69,11 +71,27 @@ impl AuthorizationThread {
 			)
 			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant)));
-		if lock {
-			query.lock(LockType::Share);
-		}
-		let (sql, values) = query.build(PostgresQueryBuilder);
-		let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
+		let row = if lock {
+			use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+			let keys = vec![LockKey::Uuid(thread)];
+			let behavior =
+				lock_order::late_in(tx, LockResource::AuthorizationThreads, &keys).await?;
+			lock_order::query_optional(
+				tx,
+				LockResource::AuthorizationThreads,
+				keys,
+				LockMode::Share,
+				behavior,
+				query,
+				None,
+			)
+			.await?
+			.map(crate::database::native::Row::into_inner)
+		} else {
+			let (sql, values) = query.build(PostgresQueryBuilder);
+			tx.fetch_optional(&sql, convert_values(values)).await?
+		};
+		let Some(row) = row else {
 			return Ok(None);
 		};
 		let owner: String = row.get("owner_subject").map_err(FrameworkError::from)?;
@@ -106,13 +124,34 @@ impl AuthorizationCatalog {
 			.and_where(Expr::col("node").eq(Expr::value(node)))
 			.and_where(Expr::col("entry_id").eq(Expr::value(&entry.id)))
 			.and_where(Expr::col("entry_version").eq(Expr::value(&entry.version)));
-		if lock {
-			query.lock(LockType::Share);
-		}
-		let (sql, values) = query.build(PostgresQueryBuilder);
-		Ok(tx
-			.fetch_optional(&sql, convert_values(values))
+		let row = if lock {
+			let keys = [crate::database::lock_order::LockKey::Text(format!(
+				"{node}:{}@{}",
+				entry.id, entry.version
+			))];
+			// A guard asks after it locked its Run: it does not wait then.
+			let behavior = crate::database::lock_order::late_in(
+				tx,
+				crate::database::lock_order::LockResource::AuthorizationCatalog,
+				&keys,
+			)
+			.await?;
+			crate::database::lock_order::query_optional(
+				tx,
+				crate::database::lock_order::LockResource::AuthorizationCatalog,
+				keys.into(),
+				crate::database::lock_order::LockMode::Share,
+				behavior,
+				query,
+				None,
+			)
 			.await?
+			.map(crate::database::native::Row::into_inner)
+		} else {
+			let (sql, values) = query.build(PostgresQueryBuilder);
+			tx.fetch_optional(&sql, convert_values(values)).await?
+		};
+		Ok(row
 			.map(|row| row.get("enabled"))
 			.transpose()
 			.map_err(FrameworkError::from)?)
@@ -129,19 +168,28 @@ impl AuthorizationRunRead {
 	) -> Result<String> {
 		let tenant =
 			crate::database::scope::parent_tenant(tx, "task_executions", "id", run).await?;
-		let (sql, values) = Query::select()
-			.column(Alias::new("thread_id"))
-			.from(Alias::new("authorization_threads"))
-			.and_where(Expr::col("tenant").eq(Expr::value(&tenant)))
-			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-			.lock(LockType::KeyShare)
-			.build(PostgresQueryBuilder);
-		if tx
-			.fetch_optional(&sql, convert_values(values))
-			.await?
-			.is_none()
-		{
-			return Err(Error::Forbidden);
+		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+		let keys = vec![LockKey::Uuid(thread)];
+		let behavior = lock_order::late_in(tx, LockResource::AuthorizationThreads, &keys).await?;
+		let found = lock_order::query_optional(
+			tx,
+			LockResource::AuthorizationThreads,
+			keys,
+			LockMode::KeyShare,
+			behavior,
+			Query::select()
+				.column(Alias::new("thread_id"))
+				.from(Alias::new("authorization_threads"))
+				.and_where(Expr::col("tenant").eq(Expr::value(&tenant)))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+				.to_owned(),
+			None,
+		)
+		.await?;
+		if found.is_none() {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		Ok(tenant)
 	}
@@ -244,7 +292,9 @@ impl AuthorizationRunOutput {
 			.await
 			.map_err(FrameworkError::from)?;
 		if valid.is_empty() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		AuthorizationRunRead::record_sources(tx, run, thread, &[(kind.into(), id)]).await?;
 		let (sql, values) = Query::insert()

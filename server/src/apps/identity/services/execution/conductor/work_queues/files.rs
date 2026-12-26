@@ -3,8 +3,8 @@
 use super::*;
 use crate::apps::workspaces::models::ChannelAttachment;
 use crate::apps::workspaces::models::Publisher;
+use aidash_domain::agent_result::{ExchangedFile, Notify, TeamNotice};
 use reinhardt::core::exception::Error as FrameworkError;
-use std::fmt::Write as _;
 
 use aidash_domain::topology::work_queue::execution::Exchange;
 
@@ -70,7 +70,68 @@ pub(super) async fn archive(
 		thread: message.thread_id,
 		publisher: run.id,
 		sender,
+		request_id: None,
+		files: files.len(),
 	})
+}
+
+/// The copies of `exchange` that go with a Pass to `recipient`. An External Agent
+/// seat gets one for each Ask whose work the Pass moved there, so that no Ask reads
+/// the files of another one. Everyone else gets one.
+pub(super) fn addressed(
+	doc: &Topology,
+	pass: &aidash_domain::topology::team::PassResult,
+	recipient: &str,
+	exchange: &Exchange,
+) -> Vec<Exchange> {
+	match pass.requests.get(recipient) {
+		Some(requests) if is_external_seat(doc, recipient) => requests
+			.iter()
+			.map(|request_id| Exchange {
+				request_id: request_id.clone(),
+				..exchange.clone()
+			})
+			.collect(),
+		_ => vec![exchange.clone()],
+	}
+}
+
+pub(super) fn is_external_seat(doc: &Topology, id: &str) -> bool {
+	doc.participants
+		.iter()
+		.any(|p| p.id() == id && matches!(p, Participant::ExternalAgent { .. }))
+}
+
+/// The archived files of `exchange`, in the order the sender gave them.
+async fn sources(
+	tx: &mut crate::database::native::Transaction,
+	exchange: &Exchange,
+) -> Result<Vec<ChannelAttachment>> {
+	attached(tx, exchange.thread, exchange.source).await
+}
+
+/// The files of a stored message, in the order its sender gave them.
+pub(super) async fn attached(
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+	message: Uuid,
+) -> Result<Vec<ChannelAttachment>> {
+	let mut files = ChannelAttachment::objects()
+		.filter(ChannelAttachment::field_thread_id().eq(thread))
+		.filter(ChannelAttachment::field_message_key().eq(Some(message)))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(FrameworkError::from)?;
+	files.sort_by_key(|file| file.position);
+	Ok(files)
+}
+
+/// Whether the files can still be sent again.
+pub(super) async fn available(
+	tx: &mut crate::database::native::Transaction,
+	exchange: &Exchange,
+) -> Result<bool> {
+	Ok(!sources(tx, exchange).await?.is_empty())
 }
 
 pub(super) async fn deliver(
@@ -80,34 +141,43 @@ pub(super) async fn deliver(
 	exchange: &Exchange,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let run = RunInput::inbox_receiver(&mut **tx, receiver).await?;
-	let key = format!(
-		"{}item-files:{}:{receiver}{}",
-		aidash_domain::run_input::TEAM_NOTICE_PREFIX,
-		exchange.source,
-		aidash_domain::run_input::TEAM_FILE_EXCHANGE_SUFFIX
+	let run = RunInput::read_run(&mut **tx, receiver).await?;
+	// Lock AuthorizationThreads (1570) before publishing (AdvisoryRunInput 2035)
+	// and before `RunInput::team_message` locks RunInboxHeads (3500) (ADR 0256).
+	crate::apps::identity::models::AuthorizationRunRead::lock_source_in(
+		&mut **tx,
+		receiver,
+		run.thread_id,
+	)
+	.await?;
+	let key = aidash_domain::run_input::ask_notice_key(
+		&format!(
+			"{}item-files:{}:{receiver}{}",
+			aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+			exchange.source,
+			aidash_domain::run_input::TEAM_FILE_EXCHANGE_SUFFIX
+		),
+		exchange.request_id.as_deref(),
 	);
-	let mut files = ChannelAttachment::objects()
-		.filter(ChannelAttachment::field_thread_id().eq(exchange.thread))
-		.filter(ChannelAttachment::field_message_key().eq(Some(exchange.source)))
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(FrameworkError::from)?;
-	if files.is_empty() {
+	let files = sources(tx, exchange).await?;
+	if files.is_empty() || (exchange.files != 0 && files.len() != exchange.files) {
 		return Err(Error::Conflict(
 			"The source attachments are no longer available.".into(),
 		));
 	}
-	files.sort_by_key(|file| file.position);
-	let mut content = String::from("Thread Attachments:");
-	for file in &files {
-		let id = ChannelAttachment::exchanged_id(file.id, &key);
-		let _ = write!(
-			content,
-			"\n- {:?} · attachment {id} · SHA-256 {} ({} bytes)",
-			file.filename, file.sha256, file.size_bytes
-		);
+	let content = TeamNotice::ThreadAttachments {
+		files: files
+			.iter()
+			.map(|file| ExchangedFile {
+				filename: file.filename.clone(),
+				attachment: ChannelAttachment::exchanged_id(file.id, &key),
+				sha256: file.sha256.clone(),
+				bytes: file.size_bytes,
+			})
+			.collect(),
 	}
+	.notice()
+	.render();
 	let (message, inserted) = crate::apps::workspaces::models::Message::publish_message_keyed(
 		&mut **tx,
 		crate::apps::workspaces::models::NewMessage {
@@ -123,6 +193,10 @@ pub(super) async fn deliver(
 	.await?;
 	if inserted {
 		ChannelAttachment::copy_exchange(&mut **tx, &files, &message, &key).await?;
+	} else if attached(tx, message.thread_id, message.id).await?.len() != files.len() {
+		return Err(Error::Conflict(
+			"The delivered attachments are no longer complete.".into(),
+		));
 	}
 	RunInput::team_message(
 		&mut **tx,

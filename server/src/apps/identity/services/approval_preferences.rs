@@ -496,22 +496,17 @@ impl ApprovalPreferences {
 			.atomic(&administrator.scope()?, async |tx| {
 				let snapshot = &administrator.lock(tx, false).await?;
 				let node = selected_node(tx, &tenant, node.as_ref()).await?;
-				administrator
-					.require(
-						tx,
-						snapshot,
-						NODE_USE,
-						node.name.as_str(),
-						json!({"label": &node.label, "default": node.default}),
-					)
-					.await?;
+				let mut audits = vec![administrator.authorize(
+					snapshot,
+					NODE_USE,
+					node.name.as_str(),
+					json!({"label": &node.label, "default": node.default}),
+				)?];
 				let subject = &administrator.identity.subject;
 				repository::lock_owner(tx, &tenant, subject).await?;
 				// A mode the policy does not name is refused, and the refusal recorded.
 				if let Some((action, id)) = input.default_mode.policy_requirement() {
-					administrator
-						.require(tx, snapshot, action, id, json!({}))
-						.await?;
+					audits.push(administrator.authorize(snapshot, action, id, json!({}))?);
 				}
 				let row = repository::save_preference(
 					tx,
@@ -526,6 +521,7 @@ impl ApprovalPreferences {
 				)
 				.await?;
 				let auto = auto_availability(tx, &tenant, &node.name).await?;
+				administrator.append(tx, audits).await?;
 				view_preferences(&snapshot.bundle, subject, Some(&row), auto)
 			})
 			.await;
@@ -682,46 +678,54 @@ impl ApprovalPreferences {
 	/// The Tenant's approval Decider, for any member.
 	pub(crate) async fn decider(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 		node: Option<NodeName>,
 	) -> Result<ApprovalDecider> {
 		identifier(&tenant)?;
-		let mut access = self.session(actor, origin).await?;
-		let result = async {
+		self.with_session(outside, actor, origin, async |access| {
 			if access.identity.tenant != tenant {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
-			let node = access_node(&mut access, node.as_ref()).await?;
+			let node = access_node(access, node.as_ref()).await?;
 			view_decider(&mut *access.tx, &tenant, &node).await
-		}
-		.await;
-		access.finish(result).await
+		})
+		.await
 	}
 
 	/// The caller's own session: a dashboard or desktop session of their Mapping.
-	async fn session(&self, actor: Actor, origin: Option<BrowserOrigin>) -> Result<Access> {
+	async fn with_session<T>(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		origin: Option<BrowserOrigin>,
+		work: impl for<'a> AsyncFnOnce(&'a mut Access) -> Result<T>,
+	) -> Result<T> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		super::configurator::mapping(&identity, origin.as_ref())?;
 		identity.check_binding(&self.runtime.store.pool).await?;
-		Access::begin(&self.runtime.store, &identity).await
+		Access::scoped(outside, &self.runtime.store, &identity, work).await
 	}
 
 	/// The caller's mode for one Thread, when they can read the Thread.
 	pub(crate) async fn thread_mode(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		thread: Uuid,
 	) -> Result<ThreadMode> {
-		let mut access = self.session(actor, origin).await?;
-		let result = async {
+		self.with_session(outside, actor, origin, async |access| {
 			crate::apps::execution::capabilities::services::endpoints::readable_thread(
-				&mut access,
-				thread,
+				access, thread,
 			)
 			.await?;
 			let (tenant, subject) = (
@@ -752,32 +756,29 @@ impl ApprovalPreferences {
 					configurator,
 				),
 			})
-		}
-		.await;
-		access.finish(result).await
+		})
+		.await
 	}
 
 	/// Sets, or with `null` clears, the caller's mode for one Thread. A running
 	/// Run of the caller in that Thread uses it at its next approval.
 	pub(crate) async fn set_thread_mode(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		thread: Uuid,
 		input: ThreadModeUpdate,
 	) -> Result<ThreadMode> {
-		let mut access = self.session(actor, origin).await?;
-		let result = async {
+		self.with_session(outside, actor, origin, async |access| {
 			crate::apps::execution::capabilities::services::endpoints::readable_thread(
-				&mut access,
-				thread,
+				access, thread,
 			)
 			.await?;
 			let (tenant, subject) = (
 				access.identity.tenant.clone(),
 				access.identity.subject.clone(),
 			);
-			repository::lock_owner(&mut *access.tx, &tenant, &subject).await?;
 			let row = repository::preference(&mut *access.tx, &tenant, &subject).await?;
 			let configurator =
 				repository::configurator_thread(&mut *access.tx, &tenant, &subject, thread).await?
@@ -819,9 +820,8 @@ impl ApprovalPreferences {
 					configurator,
 				),
 			})
-		}
-		.await;
-		access.finish(result).await
+		})
+		.await
 	}
 }
 

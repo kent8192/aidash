@@ -253,6 +253,29 @@ impl Registry {
 			})
 			.await
 	}
+	/// The definition an External Agent seat's Run pins, in the Tenant of that Run.
+	pub(crate) async fn seat_definition(
+		&self,
+		run: Uuid,
+		seat: &aidash_domain::registry::EntityRef,
+	) -> Result<Entry> {
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+		};
+		let lookup = TenancyScope::Deployment(DeploymentScopeReason::RunTenant);
+		let tenant: Option<String> = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("tenant"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(self.pool.in_scope(&lookup))
+		.await?;
+		let tenant = tenant.ok_or_else(|| crate::Error::NotFound("run".into()))?;
+		self.get(&TenantName::new(tenant)?, &seat.id, &seat.version)
+			.await
+	}
 	pub(crate) async fn get_for_run(
 		&self,
 		tenant: &TenantName,
@@ -426,6 +449,29 @@ impl DefinitionLookup for CarryingSeed<'_> {
 
 #[async_trait]
 impl DefinitionWriter for CarryingSeed<'_> {
+	async fn prepare_seed(
+		&mut self,
+		entries: &[Entry],
+	) -> aidash_application::Result<Vec<(String, String)>> {
+		let mut sources = Vec::new();
+		for entry in entries {
+			sources.extend(
+				crate::apps::identity::repositories::catalog_carry::source_keys(
+					self.tx,
+					self.tenant,
+					entry,
+				)
+				.await?,
+			);
+		}
+		// Lock Node inventory (150) before Registry (1300) whenever carry-over
+		// may run; entries without a source leave the inventory lock untouched.
+		if !sources.is_empty() {
+			crate::apps::identity::repositories::nodes::lock_tenant(&mut **self.tx, self.tenant)
+				.await?;
+		}
+		Ok(sources)
+	}
 	async fn insert_definition(&mut self, entry: &Entry) -> aidash_application::Result<bool> {
 		let inserted = sql::SqlScope(self.tx).insert_definition(entry).await?;
 		if inserted {
@@ -519,14 +565,18 @@ impl<E: OrmExecutor + TransactionExecutor> RegistrationScope for OrmScope<'_, E>
 		key: Option<Uuid>,
 	) -> aidash_application::Result<()> {
 		if key.is_some() {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Internal(
+				"the node-local registry takes no registration key".into(),
+			));
 		}
 		records::assign_id(self.db, self.tenant, "", entry, None)
 			.await
 			.map_err(Into::into)
 	}
 	async fn authorize(&mut self, _: &Entry) -> aidash_application::Result<()> {
-		Err(aidash_application::Error::Forbidden)
+		Err(aidash_application::Error::Internal(
+			"the node-local registry authorizes no registration".into(),
+		))
 	}
 	async fn append_event(&mut self, kind: &str, payload: Value) -> aidash_application::Result<()> {
 		event_records::append(self.db, None, kind, payload)
@@ -724,7 +774,9 @@ async fn private_documents<E: OrmExecutor>(
 			.filter(|b| b.kind == aidash_domain::registry::bindings::BindingKind::Source)
 		{
 			if binding.target.registry_deployment != node {
-				return Err(crate::Error::Forbidden);
+				return Err(crate::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			let source = records::definition(
 				&mut *connection,

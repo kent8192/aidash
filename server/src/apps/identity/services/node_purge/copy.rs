@@ -152,7 +152,9 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 	crate::bootstrap::require_migrated(&settings).await?;
 	let open = async |url: &str| -> Result<Pool> {
 		let db = crate::database::runtime::connect_maintenance(url, 1).await?;
-		Ok(Pool::from(db.into_postgres().ok_or(Error::Forbidden)?))
+		Ok(Pool::from(db.into_postgres().ok_or_else(|| {
+			Error::Internal("the command's database connection is not PostgreSQL".into())
+		})?))
 	};
 	let scope = TenancyScope::tenant(tenant)?;
 	let source = open(&source).await?;
@@ -162,18 +164,14 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 	// Host names, login roles and URL spellings do not identify a physical database.
 	// Two concurrent sessions in one database cannot both own this lock.
 	let probe = uuid::Uuid::new_v4().as_u64_pair().1 as i64;
-	let (lock_probe, lock_values) = Query::select()
-		.expr_as(
-			Expr::cust_with_values("pg_try_advisory_xact_lock(?)", [Expr::value(probe)]),
-			Alias::new("acquired"),
-		)
-		.build(PostgresQueryBuilder);
 	for tx in [&mut left, &mut right] {
-		let acquired = tx
-			.fetch_one(&lock_probe, convert_values(lock_values.clone()))
-			.await?
-			.get::<bool>("acquired")
-			.map_err(reinhardt::core::exception::Error::from)?;
+		let acquired = crate::database::lock_order::try_advisory_xact(
+			&mut **tx,
+			crate::database::lock_order::LockResource::AdvisoryNodeCopy,
+			crate::database::lock_order::LockKey::Int(probe),
+			vec![Expr::value(probe).into()],
+		)
+		.await?;
 		if !acquired {
 			return Err(Error::Invalid(
 				"source and target must be independent databases".into(),
@@ -197,17 +195,24 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 	if stage {
 		let db = open(&config.database_url).await?;
 		let mut claim = db.begin_in_cell(&scope).await?;
+		// Lock Tenants (160) before NodeNames (170) to match ADR 0256.
+		let row = crate::database::lock_order::query_one(
+			&mut *claim,
+			crate::database::lock_order::LockResource::Tenants,
+			vec![crate::database::lock_order::LockKey::Text(
+				tenant.to_owned(),
+			)],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
+				.column(Alias::new("home_cell"))
+				.from(Alias::new("tenants"))
+				.and_where(Expr::col("name").eq(tenant))
+				.to_owned(),
+		)
+		.await?;
+		let name: String = row.try_get("home_cell")?;
 		switched = movement.placement(&mut *claim).await?;
-		let home_sql = Query::select()
-			.column(Alias::new("home_cell"))
-			.from(Alias::new("tenants"))
-			.and_where(Expr::col("name").eq(tenant))
-			.lock(reinhardt::query::LockType::Share)
-			.to_string(PostgresQueryBuilder);
-		let name: String = crate::database::native::query(&home_sql)
-			.fetch_one(&mut *claim)
-			.await?
-			.try_get("home_cell")?;
 		if switched && !moving {
 			return Err(Error::Conflict("destination already in use".into()));
 		}
@@ -390,10 +395,10 @@ async fn verify_search(
 ) -> Result<()> {
 	use reinhardt::query::Order;
 	let (sql, values) = Query::select()
-		.column(Alias::new("text"))
-		.from(Alias::new("memory_units"))
-		.and_where(owner.predicate("memory_units")?)
-		.and_where(Expr::cust("length(btrim(text)) > 0"))
+		.column(Alias::new("body"))
+		.from(Alias::new("memory_documents"))
+		.and_where(owner.predicate("memory_documents")?)
+		.and_where(Expr::cust("length(btrim(body)) > 0"))
 		.order_by("id", Order::Asc)
 		.limit(1)
 		.build(PostgresQueryBuilder);
@@ -401,7 +406,7 @@ async fn verify_search(
 		return Ok(());
 	};
 	let text = row
-		.get::<String>("text")
+		.get::<String>("body")
 		.map_err(reinhardt::core::exception::Error::from)?;
 	let term: String = text
 		.split_whitespace()
@@ -420,12 +425,12 @@ async fn verify_search(
 				.build(PostgresQueryBuilder);
 			tx.execute(&sql, convert_values(values)).await?;
 			let predicate = owners
-				.predicate("memory_units")?
+				.predicate("memory_documents")?
 				.and(Expr::cust_with_values(
-					"text &@ ?",
+					"body &@ ?",
 					[Expr::value(term.clone())],
 				));
-			digest(tx, "memory_units", predicate).await
+			digest(tx, "memory_documents", predicate).await
 		};
 	let expected = matches(source, owner).await?;
 	if expected.rows == 0 || expected != matches(target, copy).await? {

@@ -32,18 +32,24 @@ pub async fn provide(#[inject] runtime: Federation) -> TenantAdministrations {
 impl TenantAdministrations {
 	pub(crate) async fn configurator_thread(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 		input: super::super::serializers::execution_settings::ConfiguratorThread,
 	) -> Result<aidash_domain::threads::ThreadOpened> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		if identity.tenant != tenant || origin.and_then(|o| o.mapping_id).is_none() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		super::interaction::conducted(
+			outside,
 			&self.runtime,
 			&identity,
 			super::interaction::ConductedStart {
@@ -53,6 +59,8 @@ impl TenantAdministrations {
 				task_model: input.task_model,
 				playbooks: super::interaction::StartPlaybooks::Configurator,
 				scratch_space_id: None,
+				correction: None,
+				share_intended: false,
 			},
 		)
 		.await
@@ -74,11 +82,12 @@ impl TenantAdministrations {
 				.store
 				.pool
 				.atomic(&administrator.scope()?, async |tx| {
-					administrator.lock(tx, false).await?;
+					let snapshot = administrator.lock_policy(tx, false).await?;
 					let seconds = crate::apps::identity::models::Tenant::credential_maximum(
 						tx, &tenant, maximum, false,
 					)
 					.await?;
+					administrator.hold(tx, snapshot).await?;
 					Ok(crate::apps::identity::serializers::tenant_administration::CredentialMaximum { seconds })
 				})
 				.await
@@ -116,11 +125,15 @@ impl TenantAdministrations {
 	) -> Result<Arc<TenantAdministrator>> {
 		aidash_domain::policy::identifier(tenant)?;
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let (identity_id, mapping) = super::configurator::mapping(&identity, origin.as_ref())?;
 		if identity.tenant != tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		// Persist a removed Tenant Binding's disablement before any lease.
 		identity.check_binding(&self.runtime.store.pool).await?;
@@ -139,7 +152,7 @@ impl TenantAdministrations {
 		administrator: &TenantAdministrator,
 		result: Result<T>,
 	) -> Result<T> {
-		if matches!(result, Err(Error::Forbidden)) {
+		if matches!(result, Err(Error::ForbiddenBecause(_))) {
 			administrator
 				.record_denial(&self.runtime.store.pool)
 				.await?;
@@ -219,8 +232,12 @@ impl TenantAdministrations {
 			.store
 			.pool
 			.atomic(&administrator.scope()?, async |tx| {
-				administrator.lock(tx, false).await?;
-				crate::apps::execution::models::subnodes::SubnodeLimitRecord::get(tx, &tenant).await
+				use crate::apps::execution::models::subnodes::SubnodeLimitRecord;
+				let snapshot = administrator.lock_policy(tx, false).await?;
+				// The Tenant ranks between the policy and the identity (ADR 0256).
+				SubnodeLimitRecord::lock_tenant(tx, &tenant, false).await?;
+				administrator.hold(tx, snapshot).await?;
+				SubnodeLimitRecord::get(tx, &tenant).await
 			})
 			.await;
 		self.finish(&administrator, result).await
@@ -239,23 +256,23 @@ impl TenantAdministrations {
 			.store
 			.pool
 			.atomic(&administrator.scope()?, async |tx| {
-				let snapshot = administrator.lock(tx, false).await?;
-				administrator
-					.require(
-						tx,
-						&snapshot,
-						aidash_domain::identity::tenant_administration::SUBNODE_LIMITS_UPDATE,
-						&tenant,
-						serde_json::json!({}),
-					)
-					.await?;
-				crate::apps::execution::models::subnodes::SubnodeLimitRecord::put(
-					tx,
+				use crate::apps::execution::models::subnodes::SubnodeLimitRecord;
+				let snapshot = administrator.lock_policy(tx, false).await?;
+				// The Tenant ranks between the policy and the identity, and the
+				// audit cursor after every row (ADR 0256).
+				SubnodeLimitRecord::lock_tenant(tx, &tenant, true).await?;
+				let snapshot = administrator.hold(tx, snapshot).await?;
+				let audit = administrator.authorize(
+					&snapshot,
+					aidash_domain::identity::tenant_administration::SUBNODE_LIMITS_UPDATE,
 					&tenant,
-					&administrator.identity.subject,
-					input,
-				)
-				.await
+					serde_json::json!({}),
+				)?;
+				let limits =
+					SubnodeLimitRecord::put(tx, &tenant, &administrator.identity.subject, input)
+						.await?;
+				administrator.append(tx, vec![audit]).await?;
+				Ok(limits)
 			})
 			.await;
 		self.finish(&administrator, result).await
@@ -304,6 +321,7 @@ impl TenantAdministrations {
 				},
 				input.groups.clone(),
 				&actor,
+				None,
 				digest(&random_secret()),
 				policy.clone(),
 			)
@@ -345,6 +363,7 @@ impl TenantAdministrations {
 			&self.runtime.store.pool,
 			id,
 			&AdministrationActor::TenantAdministrator(administrator.clone()),
+			None,
 			idle_seconds,
 		)
 		.await;
@@ -381,6 +400,7 @@ impl TenantAdministrations {
 			id,
 			input.expected_revision,
 			&actor,
+			None,
 		)
 		.await;
 		self.finish(&administrator, result).await?;
@@ -410,7 +430,29 @@ impl TenantAdministrations {
 		let pool = &self.runtime.store.pool;
 		let result = pool
 			.atomic(&administrator.scope()?, async |tx| {
-				let snapshot = administrator.lock(tx, true).await?;
+				let policy = administrator.lock_policy(tx, true).await?;
+				crate::apps::identity::models::DashboardIdentity::lock_each(
+					tx,
+					[(
+						administrator.identity_id,
+						crate::database::lock_order::LockMode::KeyShare,
+					)],
+				)
+				.await?;
+				let mapping = DashboardMapping::find(tx, administrator.mapping_id)
+					.await?
+					.filter(|mapping| mapping.enabled);
+				// The credentials to revoke include the caller's own, which its
+				// check below holds in a weaker mode (ADR 0256).
+				let credentials = match &mapping {
+					Some(mapping) => {
+						mapping
+							.lock_credentials(tx, Some(administrator.identity.credential_id))
+							.await?
+					}
+					None => Vec::new(),
+				};
+				let snapshot = administrator.hold(tx, policy).await?;
 				let member = crate::apps::identity::models::DashboardIdentity::find(
 					tx,
 					administrator.identity_id,
@@ -437,11 +479,9 @@ impl TenantAdministrations {
 								.into(),
 						)
 					})?;
-				DashboardMapping::find(tx, administrator.mapping_id)
-					.await?
-					.filter(|mapping| mapping.enabled)
+				mapping
 					.ok_or_else(|| Error::Conflict("mapping revision changed".into()))?
-					.disable_in(tx, "tenant.leave", &actor)
+					.disable_in(tx, credentials, "tenant.leave", &actor)
 					.await
 			})
 			.await;

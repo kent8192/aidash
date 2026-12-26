@@ -20,6 +20,7 @@ use common::{
 	upstream_fixtures::{self, reply},
 };
 use reinhardt::ServerRouter as Router;
+use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
 use reinhardt::test::fixtures::server::TestServerGuard;
 use serde_json::{Value, json};
 use std::{
@@ -176,6 +177,20 @@ async fn registry_contract_bounds_tool_parallelism_and_concurrency_narrowing(
 type Responses = Arc<Mutex<VecDeque<Value>>>;
 type Requests = Arc<Mutex<Vec<Value>>>;
 
+/// Holds back a scripted answer marked `"hold": true` until the test
+/// releases it, so a test can look at the database while the call is open.
+#[derive(Default)]
+struct ModelGate {
+	entered: tokio::sync::Notify,
+	release: tokio::sync::Notify,
+}
+type Gate = Arc<ModelGate>;
+
+#[rstest::fixture]
+fn model_gate() -> Gate {
+	Arc::default()
+}
+
 #[rstest::fixture]
 fn scripted_responses() -> Responses {
 	Arc::new(Mutex::new(VecDeque::new()))
@@ -191,6 +206,7 @@ fn captured_requests() -> Requests {
 fn scripted_model_router(
 	scripted_responses: Responses,
 	captured_requests: Requests,
+	model_gate: Gate,
 ) -> Arc<Router> {
 	Arc::new(
 		reinhardt::test::stub::StubRouter::new()
@@ -201,7 +217,7 @@ fn scripted_model_router(
 					let body = request.json::<Value>().unwrap();
 					let input = body.to_string();
 					captured_requests.lock().unwrap().push(body);
-					let message = {
+					let mut message = {
 						let mut responses = scripted_responses.lock().unwrap();
 						let next = responses.iter().position(|response| {
 							response["when_request_contains"].as_array().is_none_or(|terms| {
@@ -215,12 +231,18 @@ fn scripted_model_router(
 							})
 							.unwrap_or_else(|| json!({"role":"assistant","content":"Done"}))
 					};
+					let hold = message.as_object_mut().unwrap().remove("hold").is_some();
+					let gate = model_gate.clone();
 					let finish = if message.get("tool_calls").is_some() {
 						"tool_calls"
 					} else {
 						"stop"
 					};
 					async move {
+						if hold {
+							gate.entered.notify_one();
+							gate.release.notified().await;
+						}
 						reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":finish,"message":message}],"usage":{"prompt_tokens":1,"completion_tokens":1}})).unwrap()
 					}
 				}),
@@ -254,14 +276,16 @@ struct ScriptedModel {
 	server: TestServerGuard,
 	responses: Responses,
 	requests: Requests,
+	gate: Gate,
 }
 
 #[rstest::fixture]
 async fn scripted_model(
 	scripted_responses: Responses,
 	captured_requests: Requests,
+	model_gate: Gate,
 	#[from(scripted_model_router)]
-	#[with(scripted_responses.clone(), captured_requests.clone())]
+	#[with(scripted_responses.clone(), captured_requests.clone(), model_gate.clone())]
 	_router: Arc<Router>,
 	#[future(awt)]
 	#[from(upstream_fixtures::upstream)]
@@ -272,6 +296,7 @@ async fn scripted_model(
 		server,
 		responses: scripted_responses,
 		requests: captured_requests,
+		gate: model_gate,
 	}
 }
 
@@ -290,6 +315,7 @@ struct Batching {
 	root: tempfile::TempDir,
 	responses: Arc<Mutex<VecDeque<Value>>>,
 	requests: Arc<Mutex<Vec<Value>>>,
+	gate: Gate,
 }
 
 const AGENT_VERSION: &str = "1.0.1";
@@ -313,10 +339,21 @@ impl Batching {
 		texts: &[String],
 		images: bool,
 	) -> Self {
+		Self::configured(runtime, model, slots, texts, images, false).await
+	}
+	async fn configured(
+		runtime: RuntimeFixture,
+		model: ScriptedModel,
+		slots: usize,
+		texts: &[String],
+		images: bool,
+		deferred: bool,
+	) -> Self {
 		let ScriptedModel {
 			server: provider,
 			responses,
 			requests,
+			gate,
 		} = model;
 		let endpoint = provider.url.clone();
 		let (mut f, url, schema) = runtime.parts();
@@ -333,6 +370,12 @@ impl Batching {
 		};
 		f.store.capabilities = Runtime::new(profile).unwrap();
 		f.store.tool_slots = ToolSlots::new(slots);
+		f.store = aidash_server::semantic::services::memory_recovery::initialize(
+			&f.store,
+			root.path().join("recovery"),
+		)
+		.await
+		.unwrap();
 		let app = common::application(f.clone()).await;
 		let (mut policy, token, task) =
 			common::bootstrap_unassigned(&f, &app, &endpoint, false, true).await;
@@ -347,6 +390,9 @@ impl Batching {
 			.unwrap();
 		agent.version = AGENT_VERSION.into();
 		agent.binding_normalization = None;
+		if deferred {
+			agent.config = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Look up documents","exposure":{"version":"deferred@1"},"bindings":[]});
+		}
 		if images {
 			let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 			let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
@@ -428,6 +474,7 @@ impl Batching {
 			root,
 			responses,
 			requests,
+			gate,
 		}
 	}
 	async fn close(self) {
@@ -548,9 +595,11 @@ fn tool_events(run: &Run) -> Vec<(String, String, Value)> {
 	run.context
 		.events()
 		.filter_map(|event| match event {
-			ContextEvent::Tool { call, result, .. } => {
-				Some((call.id.clone(), call.name.clone(), result.clone()))
-			}
+			ContextEvent::Tool { call, result, .. } => Some((
+				call.id.clone(),
+				call.name.clone(),
+				common::tool_receipt(result),
+			)),
 			_ => None,
 		})
 		.collect()
@@ -707,7 +756,11 @@ async fn model_response_reads_run_as_one_batch_and_are_adopted_in_call_order(
 		assert!(result["revision"].is_i64(), "{result}");
 		assert!(result["generation"].is_i64(), "{result}");
 		assert_eq!(
-			journal[index].result.as_ref(),
+			journal[index]
+				.result
+				.as_ref()
+				.map(common::tool_receipt)
+				.as_ref(),
 			Some(result),
 			"the journal holds the adopted result"
 		);
@@ -734,10 +787,7 @@ async fn batched_reads_share_the_working_area_row(
 	runtime: RuntimeFixture,
 	#[future(awt)] scripted_model: ScriptedModel,
 ) {
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
-		QueryStatementBuilder as _,
-	};
+	use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
 	// Arrange: a Run positioned at a search plus read response. The search page
 	// is JSON-bounded and the read is bounded, so both share one batch.
 	let b = Batching::with_files(runtime, scripted_model, 2, &["東京\n".to_owned()]).await;
@@ -763,17 +813,19 @@ async fn batched_reads_share_the_working_area_row(
 	}
 	// Another reader holds a shared lock on the Working Area row.
 	let area: Uuid = serde_json::from_value(run_area(&b, &run).await).unwrap();
-	let pool = b.f.store.pool.fixture_driver().clone();
-	let mut reader = pool.begin().await.unwrap();
-	sqlx::query(
-		&Query::select()
+	let mut reader = b.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::scalar_one::<Uuid>(
+		&mut *reader,
+		aidash_server::database::lock_order::LockResource::CoreExecutionScopes,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(area)],
+		aidash_server::database::lock_order::LockMode::Share,
+		None,
+		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("core_execution_scopes"))
 			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(area)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.execute(&mut *reader)
 	.await
 	.unwrap();
 	// Act: the batch runs while the shared lock is held.
@@ -796,23 +848,40 @@ async fn hold_batch_row(
 	table: &'static str,
 	row: reinhardt::query::SimpleExpr,
 ) -> (aidash_server::database::native::Transaction, i32) {
-	use reinhardt::query::{
-		IntoIden, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
+	use reinhardt::query::{IntoIden, Query, SimpleExpr};
+	let resource = match table {
+		"authorization_bundles" => {
+			aidash_server::database::lock_order::LockResource::AuthorizationBundles
+		}
+		"authorization_execution" => {
+			aidash_server::database::lock_order::LockResource::AuthorizationExecution
+		}
+		"core_execution_scopes" => {
+			aidash_server::database::lock_order::LockResource::CoreExecutionScopes
+		}
+		"tasks" => aidash_server::database::lock_order::LockResource::Tasks,
+		"task_executions" => aidash_server::database::lock_order::LockResource::TaskExecutions,
+		"threads" => aidash_server::database::lock_order::LockResource::Threads,
+		other => panic!("unexpected table in hold_batch_row: {other}"),
 	};
 	let mut holder = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	let query = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_backend_pid".into_iden(),
-			vec![],
-		))
-		.from(table)
-		.and_where(row)
-		.lock(LockType::NoKeyUpdate)
-		.to_string(PostgresQueryBuilder);
-	let pid = aidash_server::database::native::query_scalar(&query)
-		.scalar_one(&mut holder)
-		.await
-		.unwrap();
+	let pid: i32 = aidash_server::database::lock_order::scalar_one(
+		&mut holder,
+		resource,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		None,
+		Query::select()
+			.expr(SimpleExpr::FunctionCall(
+				"pg_backend_pid".into_iden(),
+				vec![],
+			))
+			.from(table)
+			.and_where(row)
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	(holder, pid)
 }
 
@@ -974,7 +1043,14 @@ async fn a_policy_change_must_wait_for_the_running_batch_and_fence_the_next_one(
 		assert_eq!(id, ids[index]);
 		assert_eq!(journal[index].idempotency_key, keys[index]);
 		assert_eq!(journal[index].status, "COMPLETED");
-		assert_eq!(journal[index].result.as_ref(), Some(result));
+		assert_eq!(
+			journal[index]
+				.result
+				.as_ref()
+				.map(common::tool_receipt)
+				.as_ref(),
+			Some(result)
+		);
 		assert_eq!(result["policy_revision"], before.revision);
 		assert_eq!(result["content"], &text[..64 + 16 * index]);
 	}
@@ -1447,13 +1523,34 @@ async fn tool_batch_latency_benchmark(
 				.unwrap();
 		}
 		separate.push(started.elapsed());
-		sqlx::query(
-			"WITH released AS (DELETE FROM run_leases WHERE run_id = $1) UPDATE task_executions SET phase = 'COMPLETED', lease_owner = NULL WHERE id = $1",
+		let mut release = b.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *release,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("phase"), "COMPLETED")
+					.value(Alias::new("lease_owner"), Option::<Uuid>::None)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
+			},
 		)
-		.bind(run.id)
-		.execute(b.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
+		aidash_server::database::lock_order::execute_delete_for(
+			&mut *release,
+			aidash_server::database::lock_order::LockResource::RunLeases,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+			true,
+			|delete| {
+				delete.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(run.id)));
+			},
+		)
+		.await
+		.unwrap();
+		release.commit().await.unwrap();
 	}
 	report(
 		&format!("admission of {READS} calls (one batch tx)"),
@@ -1517,7 +1614,7 @@ async fn an_invocation_records_the_tenant_secret_it_carried_and_others_stay_null
 
 #[rstest::rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn offloaded_result_enqueues_while_the_next_worker_step_runs(
+async fn offloaded_result_remains_in_the_journal_without_an_extraction_job(
 	#[future(awt)]
 	#[from(common::runtime)]
 	runtime: RuntimeFixture,
@@ -1587,44 +1684,33 @@ async fn offloaded_result_enqueues_while_the_next_worker_step_runs(
 						.await
 						.expect("the next worker step must run");
 					};
-					let enqueued = async {
-						tokio::time::timeout(Duration::from_secs(30), async {
-							loop {
-								let jobs: Vec<Value> = sqlx::query_scalar(
-									"SELECT input FROM memory_engine_jobs WHERE provider_id = 'aidash.memory'",
-								)
-								.fetch_all(&pool)
-								.await
-								.unwrap();
-								let mut range_parts: Vec<_> = jobs
-									.iter()
-									.filter(|job| {
-										job["kind"] == "offloaded_range"
-											&& job["run"] == run.id.to_string()
-											&& job["from"] == from && job["through"] == from
-									})
-									.collect();
-								if !range_parts.is_empty() {
-									// The range and its parts are enqueued in one transaction.
-									assert!(range_parts.len() > 1, "{range_parts:?}");
-									range_parts
-										.sort_by_key(|job| job["part"].as_u64().unwrap_or(0));
-									let version = &range_parts[0]["version"];
-									assert_eq!(version["part_count"], range_parts.len());
-									assert!(version["digest"].as_str().is_some());
-									for (index, job) in range_parts.iter().enumerate() {
-										assert_eq!(job["part"].as_u64().unwrap_or(0), index as u64);
-										assert_eq!(&job["version"], version);
-									}
-									break;
-								}
-								tokio::time::sleep(Duration::from_millis(50)).await;
-							}
-						})
-						.await
-						.expect("background extraction must be enqueued");
-					};
-					tokio::join!(next, enqueued);
+					next.await;
+					let event: Value = sqlx::query_scalar(
+						"SELECT event FROM run_context_events WHERE run_id=$1 AND seq=$2",
+					)
+					.bind(run.id)
+					.bind(from)
+					.fetch_one(&pool)
+					.await
+					.unwrap();
+					assert!(event.to_string().contains("large-read"));
+					assert!(
+						!event
+							.to_string()
+							.contains("aidash.context.offloaded-result/1")
+					);
+					let jobs: Vec<Value> = sqlx::query_scalar(
+						"SELECT input FROM memory_engine_jobs WHERE provider_id = 'aidash.memory'",
+					)
+					.fetch_all(&pool)
+					.await
+					.unwrap();
+					assert!(
+						!jobs
+							.iter()
+							.any(|job| job["kind"] == "offloaded_range"
+								&& job["run"] == json!(run.id))
+					);
 					let after = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 					assert_ne!(after.phase(), RunPhase::Failed, "{:?}", after.causes);
 					b.close().await;
@@ -1770,281 +1856,1244 @@ async fn closing_extraction_rebuilds_text_after_an_image_and_a_text_tool(
 	b.close().await;
 }
 
+/// Names as `gpt-6-luna` returned them in #2143: the entity's own name again,
+/// spelling variants of it, a blank and one real alias.
+fn unnormalized_entities() -> Value {
+	json!([{
+		"name":" Kestrel","category":"device",
+		"aliases":["Kestrel","KESTREL ","","Common  Kestrel","common kestrel"]
+	}])
+}
+
+/// A Run that read the Batching file and a message posted after it, both
+/// waiting for Memory Extraction.
+struct Unlearned {
+	run: Run,
+	read_seq: i64,
+	message: Uuid,
+}
+
+const RUN_FACT: &str = "The calibration threshold for Kestrel is 37 millivolts.";
+const MESSAGE_FACT: &str = "The inspection interval for Kestrel is eleven months.";
+
+impl Unlearned {
+	async fn new(b: &Batching) -> Self {
+		let task = b.f.store.task(&TEST_FIXTURE, b.task).await.unwrap();
+		b.enable_hosted_memory(task.thread_id).await;
+		let run = b.delegate(b.task).await;
+		let (read_seq, _) = read_and_close(b, run.id).await;
+		let run = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let message = post_memory_source(b, &b.token, task.thread_id, MESSAGE_FACT).await;
+		Self {
+			run,
+			read_seq,
+			message,
+		}
+	}
+
+	/// Script the answers to both extractions, each with one fact about
+	/// `entities` and optionally one whose time range is inverted. `hold`
+	/// keeps the answer of one extraction back until the gate is released.
+	fn script(&self, b: &Batching, inverted: bool, hold: Option<Extraction>) {
+		let facts = |text: &str, evidence: Value| {
+			let mut facts = vec![json!({
+				"text":text,"kind":"world","learning":"fact","occurred":null,
+				"entities":unnormalized_entities(),"evidence":[evidence]
+			})];
+			if inverted {
+				let mut fact = facts[0].clone();
+				fact["text"] = json!("Kestrel was inspected backwards.");
+				fact["occurred"] =
+					json!({"start":"2026-01-02T00:00:00Z","end":"2026-01-01T00:00:00Z"});
+				facts.push(fact);
+			}
+			facts
+		};
+		let citation = json!({"from_seq":self.read_seq,"through_seq":self.read_seq});
+		for (extraction, answer, conditions) in [
+			(
+				Some(Extraction::Closing),
+				json!({"facts":facts(RUN_FACT, citation),"more":false}),
+				json!(["eligible_tool_results"]),
+			),
+			(
+				Some(Extraction::VersionedSource),
+				json!({"facts":facts(MESSAGE_FACT, json!(0)),"causal":[]}),
+				json!(["versioned_source mode", MESSAGE_FACT]),
+			),
+			// The Run's Completion Message holds nothing to learn.
+			(
+				None,
+				json!({"facts":[],"causal":[]}),
+				json!(["versioned_source mode", self.run.task_id]),
+			),
+		] {
+			let mut response = json!({
+				"role":"assistant",
+				"content":answer.to_string(),
+				"when_request_contains":conditions
+			});
+			if hold.is_some() && hold == extraction {
+				response["hold"] = json!(true);
+			}
+			b.responses.lock().unwrap().push_back(response);
+		}
+	}
+
+	/// The id, state and dropped fact count of an extraction's job.
+	async fn job(&self, pool: &sqlx::PgPool, extraction: Extraction) -> (Uuid, String, i32) {
+		let source = match extraction {
+			Extraction::Closing => self.run.id,
+			Extraction::VersionedSource => self.message,
+		};
+		sqlx::query_as(
+			"SELECT id, state, dropped_facts FROM memory_engine_jobs \
+			 WHERE input->>'kind' = 'closing_run' AND input->>'run' = $1 \
+			 OR input->>'kind' = 'versioned_source' AND input->'source'->>'id' = $1",
+		)
+		.bind(source.to_string())
+		.fetch_one(pool)
+		.await
+		.unwrap()
+	}
+
+	/// The status of an extraction's source and the metadata of its Episode.
+	async fn episode(
+		&self,
+		pool: &sqlx::PgPool,
+		extraction: Extraction,
+	) -> (String, Option<Value>) {
+		let (kind, path, id) = match extraction {
+			Extraction::Closing => ("run", ["origin", "origin_run_id"], self.run.id),
+			Extraction::VersionedSource => ("message", ["source", "id"], self.message),
+		};
+		sqlx::query_as(
+			"SELECT s.status, d.metadata FROM memory_sources s LEFT JOIN ( \
+			 memory_document_sources ds JOIN memory_documents d ON d.id = ds.document_id \
+			 AND d.revision = ds.document_revision AND d.doc_kind = 'episode' \
+			 ) ON ds.source_id = s.id AND ds.source_revision = s.source_revision \
+			 WHERE s.source_kind = $1 AND s.metadata #>> $2 = $3",
+		)
+		.bind(kind)
+		.bind(path.map(str::to_owned).to_vec())
+		.bind(id.to_string())
+		.fetch_one(pool)
+		.await
+		.unwrap()
+	}
+}
+
+/// The two callers of extraction admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Extraction {
+	Closing,
+	VersionedSource,
+}
+
+/// #2143: names the host can repair cost neither a fact nor the Episode. A
+/// fact it cannot repair is dropped alone and logged with its reason. The source
+/// stays `partial`, and its Episode keeps the other facts.
 #[rstest::rstest]
-#[case::native_deliverable(false)]
-#[case::external_result_summary(true)]
+#[case::repairable_names(false)]
+#[case::with_an_unrepairable_fact(true)]
 #[tokio::test]
-async fn completed_run_queues_learning_for_a_tool_result_that_never_offloaded(
-	#[case] used_external_tool: bool,
+async fn unnormalized_entity_names_do_not_withhold_an_episode(
+	#[case] inverted: bool,
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	#[derive(Clone, Default)]
+	struct Log(Arc<Mutex<Vec<u8>>>);
+	impl std::io::Write for Log {
+		fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+			self.0.lock().unwrap().extend_from_slice(bytes);
+			Ok(bytes.len())
+		}
+		fn flush(&mut self) -> std::io::Result<()> {
+			Ok(())
+		}
+	}
+	// Arrange
+	let b = Batching::with_files(runtime, scripted_model, 1, &[RUN_FACT.to_owned()]).await;
+	let pool = b.f.store.pool.fixture_driver().clone();
+	let unlearned = Unlearned::new(&b).await;
+	unlearned.script(&b, inverted, None);
+	let log = Log::default();
+	let writer = log.clone();
+	let capture = tracing::subscriber::set_default(
+		tracing_subscriber::fmt()
+			.with_ansi(false)
+			.with_env_filter("aidash_application::memory=debug")
+			.with_writer(move || writer.clone())
+			.finish(),
+	);
+
+	// Act
+	aidash_server::semantic::worker::sweep(&b.f.store)
+		.await
+		.unwrap();
+	drop(capture);
+
+	// Assert
+	let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+	assert_eq!(episode_facts(&pool).await, [RUN_FACT, MESSAGE_FACT]);
+	for (extraction, mode) in [
+		(Extraction::Closing, "mode=ClosingExtraction"),
+		(Extraction::VersionedSource, "mode=VersionedSource"),
+	] {
+		let (_, state, dropped) = unlearned.job(&pool, extraction).await;
+		assert_eq!((state.as_str(), dropped), ("complete", i32::from(inverted)));
+		let (status, episode) = unlearned.episode(&pool, extraction).await;
+		let logged = |text: &str| {
+			log.lines()
+				.any(|line| line.contains(mode) && line.contains(text))
+		};
+		assert!(
+			logged("dropped_empty_aliases=1 deduped_aliases=3"),
+			"{extraction:?}: {log}"
+		);
+		assert_eq!(
+			logged("fact=1 reason=memory time range ends before it starts"),
+			inverted,
+			"{extraction:?}: {log}"
+		);
+		assert_eq!(
+			status,
+			if inverted { "partial" } else { "complete" },
+			"{extraction:?}"
+		);
+		let episode = episode.expect("a source with an admitted fact publishes its Episode");
+		assert_eq!(episode["aliases"], json!(["Common Kestrel", "Kestrel"]));
+		assert_eq!(episode["domain"], json!(["device"]));
+	}
+	let log = log.to_lowercase();
+	assert!(!log.contains("kestrel"), "names are Tenant memory: {log}");
+	b.close().await;
+}
+
+/// #2143: a saved attempt keeps the names as the model wrote them, and a job
+/// that lost its worker repairs them on replay without another model call.
+#[rstest::rstest]
+#[case::closing(Extraction::Closing)]
+#[case::versioned_source(Extraction::VersionedSource)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_saved_attempt_with_unnormalized_entity_names_replays(
+	#[case] extraction: Extraction,
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	// Arrange
+	let b = Batching::with_files(runtime, scripted_model, 1, &[RUN_FACT.to_owned()]).await;
+	let pool = b.f.store.pool.fixture_driver().clone();
+	let unlearned = Unlearned::new(&b).await;
+	unlearned.script(&b, false, Some(extraction));
+	let (probe, fact) = match extraction {
+		Extraction::Closing => ("eligible_tool_results", RUN_FACT),
+		Extraction::VersionedSource => ("versioned_source mode", MESSAGE_FACT),
+	};
+	let calls = || {
+		b.requests
+			.lock()
+			.unwrap()
+			.iter()
+			.map(Value::to_string)
+			.filter(|request| request.contains(probe) && request.contains(fact))
+			.count()
+	};
+	let store = b.f.store.clone();
+	let sweep = tokio::spawn(async move { aidash_server::semantic::worker::sweep(&store).await });
+	tokio::time::timeout(Duration::from_secs(60), b.gate.entered.notified())
+		.await
+		.expect("the extraction must call its model");
+	let (job, state, _) = unlearned.job(&pool, extraction).await;
+	assert_eq!(state, "running");
+	// Another worker takes the job over while the model answers.
+	sqlx::query("UPDATE memory_engine_jobs SET claim = $2 WHERE id = $1")
+		.bind(job)
+		.bind(Uuid::now_v7())
+		.execute(&pool)
+		.await
+		.unwrap();
+	b.gate.release.notify_one();
+	sweep.await.unwrap().unwrap();
+	assert_eq!(unlearned.job(&pool, extraction).await.1, "running");
+	let saved: Vec<Value> = sqlx::query_scalar(
+		"SELECT output FROM memory_model_attempts WHERE state = 'complete' \
+		 AND output->'output'->'facts'->0->>'text' = $1",
+	)
+	.bind(fact)
+	.fetch_all(&pool)
+	.await
+	.unwrap();
+	assert_eq!(saved.len(), 1);
+	assert_eq!(
+		saved[0]["output"]["facts"][0]["entities"],
+		unnormalized_entities()
+	);
+	let sent = calls();
+
+	// Act
+	sqlx::query("UPDATE memory_engine_jobs SET next_attempt = now() WHERE id = $1")
+		.bind(job)
+		.execute(&pool)
+		.await
+		.unwrap();
+	aidash_server::semantic::worker::sweep(&b.f.store)
+		.await
+		.unwrap();
+
+	// Assert
+	assert_eq!(calls(), sent, "a replay sends no provider request");
+	let (_, state, dropped) = unlearned.job(&pool, extraction).await;
+	assert_eq!((state.as_str(), dropped), ("complete", 0));
+	let (status, episode) = unlearned.episode(&pool, extraction).await;
+	assert_eq!(status, "complete");
+	assert_eq!(
+		episode.expect("the replay publishes the Episode")["aliases"],
+		json!(["Common Kestrel", "Kestrel"])
+	);
+	b.close().await;
+}
+
+/// The sorted texts of the facts in every readable Episode about Kestrel.
+async fn episode_facts(pool: &sqlx::PgPool) -> Vec<String> {
+	let bodies: Vec<String> = sqlx::query_scalar(
+		"SELECT body FROM memory_documents WHERE doc_kind = 'episode' AND NOT revoked",
+	)
+	.fetch_all(pool)
+	.await
+	.unwrap();
+	let mut facts: Vec<String> = bodies
+		.iter()
+		.flat_map(|body| body.lines())
+		.filter_map(|line| line.strip_prefix("- ")?.split_once(" — "))
+		.map(|(_, text)| text.to_owned())
+		.filter(|text| text.contains("Kestrel"))
+		.collect();
+	facts.sort();
+	facts
+}
+
+/// A memory engine job's state and the claim that holds it.
+async fn job_claim(pool: &sqlx::PgPool, job: Uuid) -> (String, Option<Uuid>) {
+	sqlx::query_as("SELECT state, claim FROM memory_engine_jobs WHERE id = $1")
+		.bind(job)
+		.fetch_one(pool)
+		.await
+		.unwrap()
+}
+
+/// #2079. Hold both jobs inside Claimed::read, then let only B reach
+/// MemoryModels::extract while A still owns its transaction.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dreaming_sweep_isolates_provider_dispatch_from_a_sibling_read(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	use reinhardt::query::{
+		Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	};
+	async fn hold(
+		pool: &aidash_server::database::native::Pool,
+		thread: Uuid,
+	) -> (aidash_server::database::native::Transaction, i32) {
+		let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
+		let pid = aidash_server::database::lock_order::scalar_one::<i32>(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Threads,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(thread)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			None,
+			Query::select()
+				.expr(Expr::cust("pg_backend_pid()"))
+				.from("threads")
+				.and_where(Expr::col("id").eq(Expr::value(thread)))
+				.to_owned(),
+		)
+		.await
+		.unwrap();
+		(tx, pid)
+	}
+	async fn blocked(pool: &sqlx::PgPool, pid: i32) {
+		let query = Query::select()
+			.expr(Expr::value(1))
+			.from("pg_stat_activity")
+			.and_where(SimpleExpr::CustomWithExpr(
+				"? = ANY(pg_blocking_pids(pid))".into(),
+				vec![Expr::value(pid).into()],
+			))
+			.to_string(PostgresQueryBuilder);
+		while sqlx::query(&query)
+			.fetch_optional(pool)
+			.await
+			.unwrap()
+			.is_none()
+		{
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	}
+	let b = Batching::new(runtime, scripted_model, 1).await;
+	let pool = b.f.store.pool.fixture_driver().clone();
+	let thread = async |id| b.f.store.task(&TEST_FIXTURE, id).await.unwrap().thread_id;
+	let a = thread(b.task).await;
+	let second = thread(b.new_task().await).await;
+	let stop = thread(b.new_task().await).await;
+	let duty = b.enable_hosted_memory(a).await;
+	let cursor: i64 = sqlx::query_scalar(
+		&Query::select()
+			.expr(Expr::cust("COALESCE(MAX(sequence), 0)"))
+			.from("events")
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	let scan = Query::update()
+		.table("memory_learning_enrollments")
+		.value("source_event_cursor", cursor)
+		.value("next_scan", chrono::Utc::now())
+		.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&scan).execute(&pool).await.unwrap();
+	let first_text = "The alpha release uses the blue channel.";
+	let second_text = "The beta release uses the green channel.";
+	let first = post_memory_source(&b, &b.token, a, first_text).await;
+	let other = post_memory_source(&b, &b.token, second, second_text).await;
+	post_memory_source(&b, &b.token, stop, "End of discovery page.").await;
+
+	// Interrupt discovery at the third source after both target enqueues
+	// commit. The next sweep recovers the persisted jobs.
+	let mut sweeps = tokio::task::JoinSet::new();
+	let sweep = || {
+		let store = b.f.store.clone();
+		async move { aidash_server::semantic::worker::sweep(&store).await }
+	};
+	tokio::time::timeout(Duration::from_secs(60), async {
+		let (gate, pid) = hold(&b.f.store.pool, stop).await;
+		sweeps.spawn(sweep());
+		blocked(&pool, pid).await;
+		sweeps.shutdown().await;
+		gate.rollback().await.unwrap();
+		let jobs = Query::select()
+			.columns(["id", "input"])
+			.from("memory_engine_jobs")
+			.and_where(Expr::col("state").eq("pending"))
+			.to_string(PostgresQueryBuilder);
+		let rows: Vec<(Uuid, Value)> = sqlx::query_as(&jobs).fetch_all(&pool).await.unwrap();
+		let job = |source: Uuid| {
+			rows.iter()
+				.find(|(_, input)| input["source"]["id"] == json!(source))
+				.unwrap_or_else(|| panic!("missing queued message {source}: {rows:?}"))
+				.0
+		};
+		let a_job = job(first);
+		let b_job = job(other);
+		for text in [first_text, second_text] {
+			b.responses.lock().unwrap().push_back(json!({
+				"role":"assistant","content":json!({"facts":[],"causal":[]}).to_string(),
+				"when_request_contains":["versioned_source mode",text]
+			}));
+		}
+		let calls = |text: &str| {
+			b.requests
+				.lock()
+				.unwrap()
+				.iter()
+				.filter(|request| {
+					let body = request.to_string();
+					body.contains("versioned_source mode") && body.contains(text)
+				})
+				.count()
+		};
+		let (a_lock, a_pid) = hold(&b.f.store.pool, a).await;
+		let (b_lock, b_pid) = hold(&b.f.store.pool, second).await;
+		sweeps.spawn(sweep());
+		blocked(&pool, a_pid).await;
+		blocked(&pool, b_pid).await;
+		for id in [a_job, b_job] {
+			assert_eq!(job_claim(&pool, id).await.0, "running");
+		}
+		b_lock.rollback().await.unwrap();
+		while job_claim(&pool, b_job).await.0 == "running" {
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+		assert_eq!(job_claim(&pool, b_job).await.0, "complete");
+		assert_eq!((calls(first_text), calls(second_text)), (0, 1));
+		assert_eq!(job_claim(&pool, a_job).await.0, "running");
+		a_lock.rollback().await.unwrap();
+		sweeps.join_next().await.unwrap().unwrap().unwrap();
+		assert_eq!(job_claim(&pool, a_job).await.0, "complete");
+		assert_eq!((calls(first_text), calls(second_text)), (1, 1));
+	})
+	.await
+	.expect("the independent dispatch and both settlements must finish");
+	b.close().await;
+}
+
+/// #1823, ADR 0224: Closing Extraction holds no database transaction while
+/// its model answers, so a Run step can lock the Run and its Thread
+/// meanwhile. A worker that lost its claim during the call publishes nothing
+/// more, and the next claimant replays the recorded answers without another
+/// provider request or a duplicate fact. If the Run moved on during the call,
+/// the stale answer is not published: the job retries, and its next attempt
+/// checks the Run again before any model call.
+#[rstest::rstest]
+#[case::claim_kept(false, false, false)]
+#[case::claim_lost(true, false, false)]
+#[case::claim_lost_on_a_later_part(true, true, false)]
+#[case::run_changed(false, false, true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_extraction_calls_its_model_outside_any_transaction(
+	#[case] lose_claim: bool,
+	#[case] two_parts: bool,
+	#[case] change_run: bool,
 	#[future(awt)]
 	#[from(common::runtime)]
 	runtime: RuntimeFixture,
 	#[future(awt)] scripted_model: ScriptedModel,
 ) {
 	let fact = "The calibration threshold for Kestrel is 37 millivolts.";
-	let deliverable_fact = "Kestrel must be recalibrated in room B16.";
+	let later = "Kestrel is calibrated against the reference cell.";
 	let b = Batching::with_files(runtime, scripted_model, 1, &[fact.to_owned()]).await;
 	let task = b.f.store.task(&TEST_FIXTURE, b.task).await.unwrap();
-	let duty = b.enable_hosted_memory(task.thread_id).await;
-
+	b.enable_hosted_memory(task.thread_id).await;
 	let run = b.delegate(b.task).await;
-	let pool = b.f.store.pool.fixture_driver();
-	if used_external_tool {
-		// Reproduce a previous Plugin MCP round whose Journal text is absent.
-		// Only the durable invocation can identify the completion's provenance.
-		sqlx::query(
-			"INSERT INTO invocations (idempotency_key, tenant, run_id, tool, input, status, result, replay_safe) \
-			 VALUES ($1, 'acme', $2, 'mcp.round', $3, 'COMPLETED', $4, true)",
-		)
-		.bind(format!("{}:plugin-read:round:0", run.id))
-		.bind(run.id)
-		.bind(json!({"call":{"name":"plugin_read"}}))
-		.bind(json!({"outcome":"complete","data":{"text":deliverable_fact}}))
-		.execute(pool)
-		.await
-		.unwrap();
-	}
+	let pool = b.f.store.pool.fixture_driver().clone();
 	b.script(&[(
 		"small-read",
 		"file_read",
 		json!({"file_id":b.files[0]["file_id"],"representation":"text","max_bytes":512}),
 	)]);
-	b.responses.lock().unwrap().push_back(json!({
-		"role":"assistant",
-		"content":deliverable_fact,
-		"when_request_contains":["small-read"]
-	}));
 	complete(&b.f, run.id).await;
-	let finished = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
-	let (_, _, read) = tool_events(&finished)
-		.into_iter()
-		.find(|(id, _, _)| id == "small-read")
-		.expect("the Run retained the read result");
-	assert_eq!(read["content"], fact, "{read}");
-
-	let completion: String = sqlx::query_scalar(
-		"SELECT content FROM messages WHERE run_id = $1 AND completion IS NOT NULL",
-	)
-	.bind(run.id)
-	.fetch_one(pool)
-	.await
-	.unwrap();
-	assert_eq!(completion, deliverable_fact);
 	let read_seq: i64 = sqlx::query_scalar(
 		"SELECT seq FROM run_context_events WHERE run_id = $1 AND event->'call'->>'id' = 'small-read'",
 	)
 	.bind(run.id)
-	.fetch_one(pool)
+	.fetch_one(&pool)
 	.await
 	.unwrap();
-	let closing = wait_for_closing_job(pool, run.id).await;
-	assert_eq!(closing["duty"]["duty"], json!(duty));
-	assert!(
-		closing["ranges"]
-			.as_array()
+	wait_for_closing_job(&pool, run.id).await;
+	let parts: Vec<&str> = if two_parts {
+		vec![fact, later]
+	} else {
+		vec![fact]
+	};
+	for (index, text) in parts.iter().enumerate() {
+		let more = index + 1 < parts.len();
+		let answer = json!({
+			"facts":[{
+				"text":text,"kind":"world","learning":"fact","occurred":null,"entities":[],
+				"evidence":[{"from_seq":read_seq,"through_seq":read_seq}]
+			}],
+			"more":more
+		});
+		let mut response = json!({
+			"role":"assistant",
+			"content":answer.to_string(),
+			"when_request_contains":["eligible_tool_results"]
+		});
+		if !more {
+			response["hold"] = json!(true);
+		}
+		b.responses.lock().unwrap().push_back(response);
+	}
+	let extraction_requests = || {
+		b.requests
+			.lock()
 			.unwrap()
 			.iter()
-			.any(|range| (range["from_seq"].as_i64().unwrap()
-				..=range["through_seq"].as_i64().unwrap())
-				.contains(&read_seq)),
-		"{closing}"
-	);
-	let citation = json!({"from_seq":read_seq,"through_seq":read_seq});
-	let closing_extraction = json!({
-		"facts":[{
-			"text":fact,"kind":"world","learning":"fact","occurred":null,
-			"entities":[],"evidence":[citation]
-		}],
-		"more":false
-	});
-	let thread_fact = "The inspection interval for Kestrel is eleven months.";
-	let message = post_memory_source(&b, &b.token, task.thread_id, thread_fact).await;
-	let source_extraction = json!({
-		"facts":[{
-			"text":thread_fact,"kind":"world","learning":"fact","occurred":null,
-			"entities":[],"evidence":[0]
-		}],
-		"causal":[]
-	});
-	let deliverable = json!({
-		"facts":[{
-			"text":deliverable_fact,"kind":"world","learning":"fact","occurred":null,
-			"entities":[],"evidence":[0]
-		}],
-		"causal":[]
-	});
-	for (extraction, conditions) in [
-		(closing_extraction, json!(["eligible_tool_results"])),
-		(source_extraction, json!([thread_fact])),
-		(deliverable, json!(["versioned_source mode", run.task_id])),
-	] {
-		b.responses.lock().unwrap().push_back(json!({
-			"role":"assistant",
-			"content":extraction.to_string(),
-			"when_request_contains":conditions
-		}));
-	}
-	aidash_server::semantic::worker::sweep(&b.f.store)
-		.await
-		.unwrap();
-	let (status, listed) = common::post(
-		&b.app,
-		&b.token,
-		&format!("/api/threads/{}/memory/units/query", task.thread_id),
-		json!({
-			"provider":{"id":"aidash.memory","version":"1.0.0"},
-			"bank":{"home":finished.home_node,"tenant":"acme","workspace":task.thread_id}
-		}),
+			.filter(|request| request.to_string().contains("eligible_tool_results"))
+			.count()
+	};
+	let job: Uuid = sqlx::query_scalar(
+		"SELECT id FROM memory_engine_jobs WHERE input->>'kind' = 'closing_run' AND input->>'run' = $1",
 	)
-	.await;
-	assert_eq!(status, 200, "{listed}");
-	let learned = listed["units"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.find(|unit| unit["content"]["text"] == fact)
-		.expect("the extracted fact is available in the Built-in Memory bank");
-	assert_eq!(
-		learned["content"]["evidence"],
-		json!([{"kind":"journal_range","run_id":run.id,"from_seq":read_seq,"through_seq":read_seq}])
-	);
-	let from_message = listed["units"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.find(|unit| unit["content"]["text"] == thread_fact)
-		.expect("the Duty also learned the message posted after the Run's final inference");
-	assert_eq!(from_message["content"]["evidence"][0]["kind"], "message");
-	assert_eq!(from_message["content"]["evidence"][0]["id"], json!(message));
-	let from_deliverable = listed["units"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.find(|unit| unit["content"]["text"] == deliverable_fact);
-	if used_external_tool {
-		assert!(from_deliverable.is_none(), "{listed}");
-		assert!(!b.requests.lock().unwrap().iter().any(|request| {
-			let request = request.to_string();
-			request.contains("versioned_source mode") && request.contains(deliverable_fact)
-		}));
-	} else {
-		let unit = from_deliverable.expect("a native completion is eligible for learning");
-		assert_eq!(unit["content"]["evidence"][0]["kind"], "deliverable");
-	}
+	.bind(run.id.to_string())
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	let store = b.f.store.clone();
+	let sweep = tokio::spawn(async move { aidash_server::semantic::worker::sweep(&store).await });
+	tokio::time::timeout(Duration::from_secs(60), b.gate.entered.notified())
+		.await
+		.expect("Closing Extraction must call its model");
 
-	// Submit a later correction in a different Thread. The earlier wording
-	// matches more search terms, so merging the banks must preserve priority.
-	let correction = if used_external_tool {
-		None
-	} else {
-		let text = "Kestrel now stops at 42 mV.";
-		let review = b
-			.delegate(task_in_new_thread(&b, "Review Kestrel", "Check the latest reading.").await)
-			.await;
-		let (status, sent) = common::post(
-			&b.app,
-			&b.token,
-			&format!("/api/executions/{}/message", review.id),
-			json!({"content":text}),
+	// While the model answers, a Run step takes the locks it needs at once.
+	let mut step = b.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::scalar_one::<i32>(
+		&mut *step,
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			task.thread_id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		Some(aidash_server::database::lock_order::NonBlocking::Nowait),
+		Query::select()
+			.expr(reinhardt::query::Expr::value(1_i32))
+			.from(reinhardt::query::Alias::new("threads"))
+			.and_where(
+				reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+					.eq(reinhardt::query::Expr::value(task.thread_id)),
+			)
+			.to_owned(),
+	)
+	.await
+	.expect("the Thread row is free during the model call");
+	aidash_server::database::lock_order::scalar_one::<i32>(
+		&mut *step,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::Update,
+		Some(aidash_server::database::lock_order::NonBlocking::Nowait),
+		Query::select()
+			.expr(reinhardt::query::Expr::value(1_i32))
+			.from(reinhardt::query::Alias::new("task_executions"))
+			.and_where(
+				reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+					.eq(reinhardt::query::Expr::value(run.id)),
+			)
+			.to_owned(),
+	)
+	.await
+	.expect("the Run row is free during the model call");
+	step.rollback().await.unwrap();
+	// A transaction held across the call would be idle for longer than the
+	// check's 500 ms threshold by now.
+	tokio::time::sleep(Duration::from_millis(700)).await;
+	let idle: Vec<Option<String>> = sqlx::query_scalar(
+		"SELECT application_name FROM pg_stat_activity WHERE datname = $1 \
+		 AND state = 'idle in transaction' AND state_change < now() - interval '500 milliseconds'",
+	)
+	.bind(&b.schema)
+	.fetch_all(&pool)
+	.await
+	.unwrap();
+	assert!(
+		idle.is_empty(),
+		"no transaction waits on the model: {idle:?}"
+	);
+	// A concurrent charge exhausts the covering Budget after admission.
+	if !lose_claim && !change_run {
+		use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+		let now = chrono::Utc::now();
+		let budget = Query::insert()
+			.into_table("budgets")
+			.columns([
+				"id",
+				"tenant",
+				"scope_kind",
+				"scope_key",
+				"period",
+				"hard_limit_nanocredits",
+				"on_hard_limit",
+				"recipients",
+				"revision",
+				"created_at",
+				"created_by",
+				"updated_at",
+			])
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(Uuid::now_v7()))
+					.expr(Expr::value("acme"))
+					.expr(Expr::value("tenant"))
+					.expr(Expr::value(""))
+					.expr(Expr::value("monthly"))
+					.expr(Expr::value(1_i64))
+					.expr(Expr::value("stop"))
+					.expr(Expr::value("{}"))
+					.expr(Expr::value(1))
+					.expr(Expr::value(now))
+					.expr(Expr::value("alice"))
+					.expr(Expr::value(now))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&budget).execute(&pool).await.unwrap();
+		let spend = Query::insert()
+			.into_table("budget_spend")
+			.columns([
+				"tenant",
+				"day",
+				"node",
+				"root_subject",
+				"duty_id",
+				"spent_nanocredits",
+				"unpriced_calls",
+			])
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value("acme"))
+					.expr(Expr::value(
+						now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc(),
+					))
+					.expr(Expr::value("elsewhere"))
+					.expr(Expr::value(""))
+					.expr(Expr::value(Uuid::nil()))
+					.expr(Expr::value(1_i64))
+					.expr(Expr::value(0_i64))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&spend).execute(&pool).await.unwrap();
+	}
+	let taken_over = Uuid::now_v7();
+	if lose_claim {
+		// Another worker reclaimed the job, as after an expired claim.
+		tokio::time::timeout(
+			Duration::from_secs(10),
+			sqlx::query(
+				"UPDATE memory_engine_jobs SET claim = $2 WHERE id = $1 AND state = 'running'",
+			)
+			.bind(job)
+			.bind(taken_over)
+			.execute(&pool),
 		)
-		.await;
-		assert_eq!(status, 200, "{sent}");
-		complete(&b.f, review.id).await;
-		let message: Uuid = sqlx::query_scalar(
-			"SELECT message_id FROM run_inputs WHERE run_id = $1 AND content = $2",
+		.await
+		.expect("the job row is free during the model call")
+		.unwrap();
+	}
+	if change_run {
+		// The Run moved on while the model answered.
+		let mut advance = b.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *advance,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(
+						reinhardt::query::Alias::new("revision"),
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("revision"))
+							.add(1_i64),
+					)
+					.and_where(
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+							.eq(reinhardt::query::Expr::value(run.id)),
+					);
+			},
 		)
-		.bind(review.id)
-		.bind(text)
-		.fetch_one(pool)
 		.await
 		.unwrap();
-		let extraction = json!({
-			"facts":[{"text":text,"kind":"world","learning":"fact","occurred":null,"entities":[],"evidence":[0]}],
-			"causal":[]
-		});
-		b.responses.lock().unwrap().push_back(json!({
-			"role":"assistant", "content":extraction.to_string(),
-			"when_request_contains":["versioned_source mode", text]
-		}));
-		// Wake the periodic scan without waiting for another full interval.
-		sqlx::query("UPDATE memory_learning_enrollments SET next_scan = now() WHERE duty_id = $1")
-			.bind(duty)
-			.execute(pool)
+		advance.commit().await.unwrap();
+	}
+	b.gate.release.notify_one();
+	sweep.await.unwrap().unwrap();
+	let mut all: Vec<String> = parts.iter().map(|text| (*text).to_owned()).collect();
+	all.sort();
+	if change_run {
+		let state = || {
+			let pool = pool.clone();
+			async move {
+				sqlx::query_as::<_, (String, Option<String>)>(
+					"SELECT state, last_error FROM memory_engine_jobs WHERE id = $1",
+				)
+				.bind(job)
+				.fetch_one(&pool)
+				.await
+				.unwrap()
+			}
+		};
+		assert_eq!(
+			state().await,
+			(
+				"pending".to_owned(),
+				Some("sources_changed_during_call".to_owned())
+			),
+			"a stale answer is retried, not settled"
+		);
+		assert!(episode_facts(&pool).await.is_empty());
+		// The next attempt reads the Run again, finds it no longer the
+		// revision the job was scheduled for, and stops before any call.
+		let sent = extraction_requests();
+		sqlx::query("UPDATE memory_engine_jobs SET next_attempt = now() WHERE id = $1")
+			.bind(job)
+			.execute(&pool)
 			.await
 			.unwrap();
 		aidash_server::semantic::worker::sweep(&b.f.store)
 			.await
 			.unwrap();
-		let (status, result) = common::post(
-			&b.app,
-			&b.token,
-			&format!("/api/threads/{}/memory/units/query", review.thread_id),
-			json!({
-				"provider":{"id":"aidash.memory","version":"1.0.0"},
-				"bank":{"home":review.home_node,"tenant":"acme","workspace":review.thread_id}
-			}),
-		)
-		.await;
-		assert_eq!(status, 200, "{result}");
-		let unit = result["units"]
-			.as_array()
+		assert_eq!(extraction_requests(), sent);
+		assert_eq!(state().await.0, "blocked");
+		assert!(episode_facts(&pool).await.is_empty());
+		b.close().await;
+		return;
+	}
+	if !lose_claim {
+		assert_eq!(job_claim(&pool, job).await.0, "complete");
+		assert_eq!(episode_facts(&pool).await, all);
+		b.close().await;
+		return;
+	}
+	assert_eq!(
+		job_claim(&pool, job).await,
+		("running".to_owned(), Some(taken_over)),
+		"a worker without the claim settles nothing"
+	);
+	// The Episode is published once, with every part, or not at all.
+	assert!(episode_facts(&pool).await.is_empty());
+
+	// The next claimant replays every recorded answer.
+	let sent = extraction_requests();
+	sqlx::query("UPDATE memory_engine_jobs SET next_attempt = now() WHERE id = $1")
+		.bind(job)
+		.execute(&pool)
+		.await
+		.unwrap();
+	aidash_server::semantic::worker::sweep(&b.f.store)
+		.await
+		.unwrap();
+	assert_eq!(
+		extraction_requests(),
+		sent,
+		"a replay sends no provider request"
+	);
+	assert_eq!(job_claim(&pool, job).await.0, "complete");
+	assert_eq!(
+		episode_facts(&pool).await,
+		all,
+		"each fact is published once"
+	);
+	b.close().await;
+}
+
+/// List one topic in the index of `scope`, resting on a source of its own.
+/// Returns that source.
+async fn list_topic(pool: &sqlx::PgPool, scope: &Value, slug: &str, title: &str) -> Uuid {
+	use aidash_domain::memory::documents::{MemoryScope, PersonalOwner};
+	let (mut node, mut owner, mut generation) = (None, (None, None), None);
+	let kind = match serde_json::from_value(scope.clone()).unwrap() {
+		MemoryScope::Tenant => "tenant",
+		MemoryScope::Node(name) => {
+			node = Some(name.to_string());
+			"node"
+		}
+		MemoryScope::Personal(PersonalOwner::Subject(id)) => {
+			owner = (Some("subject"), Some(id));
+			"personal"
+		}
+		MemoryScope::Personal(PersonalOwner::Duty {
+			duty_id,
+			thread_generation,
+		}) => {
+			owner = (Some("duty"), Some(duty_id.to_string()));
+			generation = Some(thread_generation);
+			"personal"
+		}
+		other => panic!("unexpected scope {other:?}"),
+	};
+	let (index, source) = (Uuid::new_v4(), Uuid::new_v4());
+	let path = format!("topics/{slug}.md");
+	sqlx::query("INSERT INTO memory_documents(id,tenant,scope_kind,node,owner_kind,owner_id,thread_generation,virtual_path,doc_kind,title,body,maturity,verification,revision,revoked,metadata,created_at,updated_at) VALUES ($1,'acme',$2,$3,$4,$5,$6,'INDEX.md','index','Memory Index',$7,'episode','unverified',1,false,'{\"processed\":1}',now(),now())")
+		.bind(index)
+		.bind(kind)
+		.bind(node)
+		.bind(owner.0)
+		.bind(owner.1)
+		.bind(generation)
+		.bind(format!("- [{title}]({path})\n"))
+		.execute(pool)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO memory_sources(id,tenant,source_kind,source_key,source_revision,scope_kind,status,do_not_relearn,fence_epoch,metadata) VALUES ($1,'acme','run',$2,1,'personal','complete',false,0,'{}')")
+		.bind(source)
+		.bind(source.to_string())
+		.execute(pool)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO memory_document_sources(id,tenant,document_id,document_revision,index_entry_key,source_id,source_revision) VALUES ($1,'acme',$2,1,$3,$4,1)")
+		.bind(Uuid::new_v4())
+		.bind(index)
+		.bind(path)
+		.bind(source)
+		.execute(pool)
+		.await
+		.unwrap();
+	source
+}
+
+/// What a deletion of the source leaves behind for its readers.
+async fn delete_source(pool: &sqlx::PgPool, source: Uuid) {
+	sqlx::query("UPDATE memory_sources SET do_not_relearn=true, status='revoked', revocation_kind='deletion' WHERE id=$1")
+		.bind(source)
+		.execute(pool)
+		.await
+		.unwrap();
+}
+
+/// Run one more memory sweep in which every waiting job is due.
+async fn sweep_again(b: &Batching) {
+	for due in [
+		"UPDATE memory_engine_jobs SET next_attempt = now() WHERE state = 'pending'",
+		"UPDATE memory_learning_enrollments SET next_scan = now()",
+	] {
+		sqlx::query(due)
+			.execute(b.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+	aidash_server::semantic::worker::sweep(&b.f.store)
+		.await
+		.unwrap();
+}
+
+/// An extraction request names existing topics. When the source behind one is
+/// withdrawn before publication, nothing of the answer may be published, and
+/// the recorded answer may not be replayed either. When it is withdrawn before
+/// the call is reserved, the request may not leave at all. A reservation that has
+/// checked the source holds it, so the withdrawal comes after the reservation.
+#[rstest::rstest]
+#[case::before_the_call(Some("memory_model_operations"), 0)]
+#[case::while_the_call_is_reserved(Some("memory_model_attempts"), 1)]
+#[case::during_the_call(None, 1)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_that_saw_a_withdrawn_hint_is_asked_for_again(
+	#[case] reservation_waits_for: Option<&str>,
+	#[case] sent: usize,
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	let fact = "The calibration threshold for Kestrel is 37 millivolts.";
+	let b = Batching::with_files(runtime, scripted_model, 1, &[fact.to_owned()]).await;
+	let task = b.f.store.task(&TEST_FIXTURE, b.task).await.unwrap();
+	b.enable_hosted_memory(task.thread_id).await;
+	let run = b.delegate(b.task).await;
+	let pool = b.f.store.pool.fixture_driver().clone();
+	let (seq, job) = read_and_close(&b, run.id).await;
+	let input: Value = sqlx::query_scalar("SELECT input FROM memory_engine_jobs WHERE id = $1")
+		.bind(job)
+		.fetch_one(&pool)
+		.await
+		.unwrap();
+	let hinted = list_topic(
+		&pool,
+		&input["episode"]["origin"]["scope"],
+		"project-osprey",
+		"Project Osprey",
+	)
+	.await;
+	let answer = |title: Option<&str>| {
+		let mut answer = kestrel_facts(seq, &[fact]);
+		let mut content: Value = serde_json::from_str(answer["content"].as_str().unwrap()).unwrap();
+		content["topic_slug"] = json!(title.map(|_| "project-osprey"));
+		content["title"] = json!(title);
+		answer["content"] = json!(content.to_string());
+		answer
+	};
+	let mut first = answer(Some("Project Osprey"));
+	first["hold"] = json!(true);
+	if sent == 1 {
+		b.responses.lock().unwrap().push_back(first);
+	}
+	let requests = || -> Vec<String> {
+		b.requests
+			.lock()
 			.unwrap()
 			.iter()
-			.find(|unit| unit["content"]["text"] == text)
-			.expect("the Duty learned the authorized correction");
-		assert_eq!(unit["content"]["evidence"][0]["kind"], "message");
-		assert_eq!(unit["content"]["evidence"][0]["id"], json!(message));
-		Some(serde_json::from_value::<Uuid>(unit["id"].clone()).unwrap())
+			.map(Value::to_string)
+			.filter(|request| request.contains("eligible_tool_results"))
+			.collect()
 	};
-
-	let reader = b
-		.delegate(
-			task_in_new_thread(
-				&b,
-				"Kestrel calibration and inspection",
-				"Retrieve the calibration threshold in millivolts and the inspection interval from memory.",
-			)
-			.await,
+	let episodes = async || -> Vec<Value> {
+		sqlx::query_scalar("SELECT metadata FROM memory_documents WHERE doc_kind = 'episode' AND metadata->>'origin_run_id' = $1")
+			.bind(run.id.to_string())
+			.fetch_all(&pool)
+			.await
+			.unwrap()
+			.into_iter()
+			.filter(|metadata: &Value| metadata["action"] == "run")
+			.collect()
+	};
+	// The job has its hints when it reserves the call, and stops there. It checks
+	// them between the writes to the two tables.
+	let mut reservation = pool.begin().await.unwrap();
+	let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+		.fetch_one(&mut *reservation)
+		.await
+		.unwrap();
+	if let Some(table) = reservation_waits_for {
+		sqlx::query(&format!("LOCK TABLE {table} IN SHARE MODE"))
+			.execute(&mut *reservation)
+			.await
+			.unwrap();
+	}
+	let store = b.f.store.clone();
+	let sweep = tokio::spawn(async move { aidash_server::semantic::worker::sweep(&store).await });
+	tokio::time::timeout(Duration::from_secs(60), async {
+		if reservation_waits_for.is_none() {
+			b.gate.entered.notified().await;
+			return;
+		}
+		while !sqlx::query_scalar::<_, bool>(
+			"SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
 		)
-		.await;
-	// The channel post may have started a successor Run. Only the
-	// designated reader should consume this scripted recall.
-	b.responses.lock().unwrap().push_back(json!({
-		"role":"assistant","content":null,
-		"when_request_contains":["Retrieve the calibration threshold in millivolts"],
-		"tool_calls":[{"id":"recall-kestrel","type":"function","function":{
-			"name":"memory_recall",
-			"arguments":json!({"text":"Kestrel","time":null,"kinds":[],"max_tokens":8192}).to_string()
-		}}]
-	}));
-	complete(&b.f, reader.id).await;
-	let reader = b.f.store.run(&TEST_FIXTURE, reader.id).await.unwrap();
-	assert_ne!(reader.thread_id, task.thread_id);
-	if let Some(correction) = correction {
-		let original: Uuid = serde_json::from_value(learned["id"].clone()).unwrap();
-		let start = start_recall_units(&reader);
-		let corrected_at = start
-			.iter()
-			.position(|id| *id == correction)
-			.expect("the next Run received the corrected value");
-		let original_at = start
-			.iter()
-			.position(|id| *id == original)
-			.expect("the original citation remains traceable");
-		assert!(corrected_at < original_at, "{start:?}");
-	}
-	let (_, _, recalled) = tool_events(&reader)
-		.into_iter()
-		.find(|(id, _, _)| id == "recall-kestrel")
-		.expect("the later Run read Built-in Memory");
-	let recalled = recalled.to_string();
-	for unit in [learned, from_message] {
+		.bind(pid)
+		.fetch_one(&pool)
+		.await
+		.unwrap()
+		{
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("Closing Extraction must reserve and call its model");
+	assert_eq!(
+		requests().len(),
+		usize::from(reservation_waits_for.is_none())
+	);
+	let mut withdrawal = tokio::spawn({
+		let pool = pool.clone();
+		async move { delete_source(&pool, hinted).await }
+	});
+	let checked = reservation_waits_for == Some("memory_model_attempts");
+	if checked {
 		assert!(
-			recalled.contains(unit["id"].as_str().unwrap()),
-			"{recalled}"
+			tokio::time::timeout(Duration::from_secs(1), &mut withdrawal)
+				.await
+				.is_err(),
+			"the reservation holds the source that it has checked"
 		);
+		reservation.rollback().await.unwrap();
+		tokio::time::timeout(Duration::from_secs(60), b.gate.entered.notified())
+			.await
+			.expect("the reserved call is sent");
+		withdrawal.await.unwrap();
+	} else {
+		withdrawal.await.unwrap();
+		reservation.rollback().await.unwrap();
 	}
+	assert!(
+		requests()
+			.iter()
+			.all(|request| request.contains("project-osprey"))
+	);
+	b.gate.release.notify_one();
+	sweep.await.unwrap().unwrap();
+	assert_eq!(requests().len(), sent, "a withdrawn hint is never sent");
+	let settled: (String, Option<String>) =
+		sqlx::query_as("SELECT state, last_error FROM memory_engine_jobs WHERE id = $1")
+			.bind(job)
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert_eq!(
+		settled,
+		(
+			"pending".to_owned(),
+			Some("sources_changed_during_call".to_owned())
+		)
+	);
+	assert!(episodes().await.is_empty());
+	assert!(!episode_facts(&pool).await.contains(&fact.to_owned()));
+
+	b.responses.lock().unwrap().push_back(answer(None));
+	sweep_again(&b).await;
+	assert_eq!(job_claim(&pool, job).await.0, "complete");
+	let requests = requests();
+	assert_eq!(
+		requests.len(),
+		sent + 1,
+		"the recorded answer is not replayed"
+	);
+	assert!(!requests[sent].contains("project-osprey"));
+	let episodes = episodes().await;
+	assert_eq!(episodes.len(), 1);
+	assert!(
+		!episodes[0].to_string().to_lowercase().contains("osprey"),
+		"{}",
+		episodes[0]
+	);
 	b.close().await;
+}
+
+/// Parts of one source answer in separate jobs. A part that was stored earlier
+/// also has to answer again once a hint that it saw was withdrawn.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_part_that_saw_a_withdrawn_hint_answers_again(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	let b = Batching::new(runtime, scripted_model, 1).await;
+	let thread =
+		b.f.store
+			.task(&TEST_FIXTURE, b.task)
+			.await
+			.unwrap()
+			.thread_id;
+	b.enable_hosted_memory(thread).await;
+	let pool = b.f.store.pool.fixture_driver().clone();
+	let answer = |facts: &[&str], title: Option<&str>, seen: &str| {
+		let facts: Vec<Value> = facts
+			.iter()
+			.map(|text| {
+				json!({
+					"text":text,"kind":"world","learning":"fact","occurred":null,
+					"entities":[],"evidence":[0]
+				})
+			})
+			.collect();
+		json!({
+			"role":"assistant",
+			"content":json!({
+				"facts":facts,"causal":[],"title":title,"topic_slug":title.map(|_| "project-osprey")
+			})
+			.to_string(),
+			"when_request_contains":["versioned_source mode",seen]
+		})
+	};
+	let jobs = async |source: Uuid| -> Vec<(String, Value)> {
+		sqlx::query_as(
+			"SELECT state, input FROM memory_engine_jobs WHERE input->'source'->>'id' = $1 \
+			 ORDER BY (input->>'part')::int",
+		)
+		.bind(source.to_string())
+		.fetch_all(&pool)
+		.await
+		.unwrap()
+	};
+	// A first message only shows which index the jobs of this Thread use.
+	let probe = post_memory_source(&b, &b.token, thread, "Nothing to keep.").await;
+	b.responses
+		.lock()
+		.unwrap()
+		.push_back(answer(&[], None, "Nothing to keep."));
+	sweep_again(&b).await;
+	let scope = jobs(probe).await[0].1["episode"]["origin"]["scope"].clone();
+	let hinted = list_topic(&pool, &scope, "project-osprey", "Project Osprey").await;
+
+	let (one, two) = (
+		"Kestrel is calibrated in May.",
+		"Kestrel is inspected in June.",
+	);
+	let reworded = "Kestrel gets its calibration in May.";
+	let text = format!("{one}{}{two}", ".".repeat(17_000));
+	let mut second = answer(&[two], None, two);
+	second["hold"] = json!(true);
+	b.responses
+		.lock()
+		.unwrap()
+		.extend([answer(&[one], Some("Project Osprey"), one), second]);
+	let source = post_memory_source(&b, &b.token, thread, &text).await;
+	let sweep = {
+		sqlx::query("UPDATE memory_learning_enrollments SET next_scan = now()")
+			.execute(&pool)
+			.await
+			.unwrap();
+		let store = b.f.store.clone();
+		tokio::spawn(async move { aidash_server::semantic::worker::sweep(&store).await })
+	};
+	tokio::time::timeout(Duration::from_secs(60), async {
+		b.gate.entered.notified().await;
+		while jobs(source).await[0].0 != "complete" {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("the first part is stored while the second one is still away");
+	delete_source(&pool, hinted).await;
+	b.gate.release.notify_one();
+	sweep.await.unwrap().unwrap();
+	let states = |jobs: Vec<(String, Value)>| -> Vec<String> {
+		jobs.into_iter().map(|(state, _)| state).collect()
+	};
+	assert_eq!(states(jobs(source).await), ["complete", "pending"]);
+	assert!(
+		episode_facts(&pool).await.is_empty(),
+		"no answer is authorized yet"
+	);
+
+	// The second part would finish the source, but the first one is stale.
+	b.responses
+		.lock()
+		.unwrap()
+		.push_back(answer(&[two], None, two));
+	sweep_again(&b).await;
+	assert_eq!(states(jobs(source).await), ["pending", "complete"]);
+	b.responses
+		.lock()
+		.unwrap()
+		.push_back(answer(&[reworded], None, one));
+	sweep_again(&b).await;
+	assert_eq!(states(jobs(source).await), ["complete", "complete"]);
+	assert_eq!(episode_facts(&pool).await, [reworded, two]);
+	let published: Vec<(String, Value)> = sqlx::query_as(
+		"SELECT d.body, d.metadata FROM memory_documents d \
+		 JOIN memory_document_sources s ON s.document_id = d.id \
+		 JOIN memory_sources m ON m.id = s.source_id \
+		 WHERE d.doc_kind = 'episode' AND m.metadata->'source'->>'id' = $1",
+	)
+	.bind(source.to_string())
+	.fetch_all(&pool)
+	.await
+	.unwrap();
+	assert_eq!(published.len(), 1);
+	let (body, metadata) = &published[0];
+	assert!(body.contains(reworded) && body.contains(two), "{body}");
+	assert!(!body.contains(one), "{body}");
+	assert!(!metadata.to_string().to_lowercase().contains("osprey"));
+	b.close().await;
+}
+
+/// Complete `run` after one read of the Batching file and wait for its
+/// Closing Extraction job. Returns the read's Journal position and the job.
+async fn read_and_close(b: &Batching, run: Uuid) -> (i64, Uuid) {
+	let pool = b.f.store.pool.fixture_driver().clone();
+	b.script(&[(
+		"small-read",
+		"file_read",
+		json!({"file_id":b.files[0]["file_id"],"representation":"text","max_bytes":512}),
+	)]);
+	complete(&b.f, run).await;
+	let read_seq: i64 = sqlx::query_scalar(
+		"SELECT seq FROM run_context_events WHERE run_id = $1 AND event->'call'->>'id' = 'small-read'",
+	)
+	.bind(run)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	wait_for_closing_job(&pool, run).await;
+	let job: Uuid = sqlx::query_scalar(
+		"SELECT id FROM memory_engine_jobs WHERE input->>'kind' = 'closing_run' AND input->>'run' = $1",
+	)
+	.bind(run.to_string())
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	(read_seq, job)
+}
+
+/// A Closing Extraction answer with `facts` about Kestrel, cited at `seq`.
+fn kestrel_facts(seq: i64, facts: &[&str]) -> Value {
+	let facts: Vec<Value> = facts
+		.iter()
+		.map(|text| {
+			json!({
+				"text":text,"kind":"world","learning":"fact","occurred":null,
+				"entities":[{"name":"Kestrel","category":"device"}],
+				"evidence":[{"from_seq":seq,"through_seq":seq}]
+			})
+		})
+		.collect();
+	json!({
+		"role":"assistant",
+		"content":json!({"facts":facts,"more":false}).to_string(),
+		"when_request_contains":["eligible_tool_results"]
+	})
 }
 
 #[rstest::rstest]
@@ -2104,6 +3153,12 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 		.await
 		.unwrap()
 		.with_cache_salt(b.f.store.cache_salt.clone());
+	worker = aidash_server::semantic::services::memory_recovery::attach(
+		worker,
+		b.root.path().join("recovery"),
+	)
+	.await
+	.unwrap();
 	worker.capabilities = b.f.store.capabilities.clone();
 	worker.keyless = b.f.store.keyless.clone();
 	{
@@ -2144,28 +3199,40 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 		.unwrap();
 	worker.control_pool.close().await;
 	worker.pool.close().await;
-	let list_path = format!("/api/threads/{thread}/memory/units/query");
-	let bank = json!({
-		"provider":{"id":"aidash.memory","version":"1.0.0"},
-		"bank":{"home":b.f.config.deployment.node(node).to_string(),"tenant":"acme","workspace":thread}
-	});
-	let (status, listed) = common::post(&b.app, &b.token, &list_path, bank.clone()).await;
-	assert_eq!(status, 200, "{listed}");
-	let fact_unit = listed["units"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.find(|unit| unit["content"]["text"] == fact)
-		.expect("the Drive fact is available without any originating Run");
-	let source = &fact_unit["content"]["evidence"][0];
+	let pool = b.f.store.pool.fixture_driver();
+	let active_episodes = || {
+		sqlx::query_as::<_, (Uuid, i64, String, Value)>(
+			"SELECT d.id, d.revision, d.body, s.metadata \
+			 FROM memory_documents d \
+			 JOIN memory_document_sources l \
+			   ON l.tenant = d.tenant AND l.document_id = d.id AND l.document_revision = d.revision \
+			 JOIN memory_sources s \
+			   ON s.tenant = l.tenant AND s.id = l.source_id \
+			 WHERE d.doc_kind = 'episode' AND NOT d.revoked AND position($1 in d.body) > 0 \
+			   AND s.source_kind = 'drive' \
+			 ORDER BY d.id",
+		)
+		.bind(fact)
+		.fetch_all(pool)
+	};
+	let listed = active_episodes().await.unwrap();
+	assert_eq!(
+		listed.len(),
+		1,
+		"expected one active Drive episode: {listed:?}"
+	);
+	let source = &listed[0].3["source"];
 	assert_eq!(source["kind"], "drive_file", "{source}");
 	assert_eq!(source["file"]["drive_id"], published["version"]["drive_id"]);
 	assert_eq!(source["file"]["version"], published["version"]["version"]);
 	assert!(b.f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
 
-	// Model usage and Unit admission are durable before the worker settles a
+	// Model usage and episode publication are durable before the worker settles a
 	// claim. Recreate that crash boundary and let the normal sweep reclaim it.
-	let pool = b.f.store.pool.fixture_driver();
+	let synthesized = || {
+		sqlx::query_scalar::<_,i64>("SELECT count(*) FROM memory_documents WHERE doc_kind='topic' AND NOT revoked AND position($1 in body)>0").bind(fact).fetch_one(pool)
+	};
+	assert_eq!(synthesized().await.unwrap(), 1);
 	let (job,): (Uuid,) = sqlx::query_as(
 		"UPDATE memory_engine_jobs SET state = 'running', next_attempt = now() \
 		 WHERE input->>'kind' = 'versioned_source' AND input->'source'->>'kind' = 'drive_file' \
@@ -2174,12 +3241,6 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 	.fetch_one(pool)
 	.await
 	.unwrap();
-	// Consolidation is a separate model operation. Leave it pending while
-	// observing the charge for this extraction retry.
-	sqlx::query("UPDATE memory_engine_jobs SET next_attempt = now() + interval '1 hour' WHERE kind = 'observation'")
-		.execute(pool)
-		.await
-		.unwrap();
 	let charges = || {
 		sqlx::query_as::<_, (i64, i64)>(
 			"SELECT coalesce(sum(spent_nanocredits), 0)::bigint, coalesce(sum(unpriced_calls), 0)::bigint \
@@ -2203,9 +3264,8 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 	assert_eq!(retried, ("complete".into(), 2));
 	assert_eq!(b.requests.lock().unwrap().len(), request_count);
 	assert_eq!(charges().await.unwrap(), charged);
-	let (status, replayed) = common::post(&b.app, &b.token, &list_path, bank.clone()).await;
-	assert_eq!(status, 200, "{replayed}");
-	assert_eq!(replayed["units"], listed["units"]);
+	let replayed = active_episodes().await.unwrap();
+	assert_eq!(replayed, listed);
 
 	let mut policy = common::policy(b.f.config.deployment.as_str());
 	policy["subjects"]["reader"] = json!({"kind":"user"});
@@ -2219,16 +3279,6 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 	let (status, private_thread) =
 		common::get(&b.app, &reader, &format!("/api/threads/{thread}")).await;
 	assert!(matches!(status, 403 | 404), "{private_thread}");
-	let (status, shared) = common::post(&b.app, &reader, &list_path, bank.clone()).await;
-	assert_eq!(status, 200, "{shared}");
-	assert!(
-		shared["units"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.any(|unit| unit["id"] == fact_unit["id"]),
-		"{shared}"
-	);
 
 	let (status, trashed) = common::post(
 		&b.app,
@@ -2239,365 +3289,30 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 	.await;
 	assert_eq!(status, 200, "{trashed}");
 	assert_eq!(trashed["status"], "published", "{trashed}");
-	let (status, after) = common::post(&b.app, &b.token, &list_path, bank).await;
-	assert_eq!(status, 200, "{after}");
+	assert_eq!(
+		synthesized().await.unwrap(),
+		0,
+		"a deletion must hide the topic before another worker sweep"
+	);
+	let after = active_episodes().await.unwrap();
 	assert!(
-		after["units"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.all(|unit| unit["id"] != fact_unit["id"]),
-		"{after}"
+		after.is_empty(),
+		"a deletion must revoke the episode before another worker sweep: {after:?}"
 	);
 	b.close().await;
 }
 
-#[rstest::rstest]
-#[tokio::test]
-async fn explicit_memory_tools_apply_node_and_source_authority_to_another_persons_memory(
-	#[future(awt)]
-	#[from(common::runtime)]
-	runtime: RuntimeFixture,
-	#[future(awt)] scripted_model: ScriptedModel,
-) {
-	use aidash_domain::nodes::NodeName;
-	let b = Batching::new(runtime, scripted_model, 2).await;
-	let home = NodeName::derived("acme");
-	let (status, sibling) = common::administer_node(
-		&b.f,
-		"acme",
-		"/api/tenants/acme/nodes",
-		json!({"label":"Sibling"}),
+async fn task_in_new_thread(b: &Batching, title: &str, description: &str) -> Uuid {
+	let (status, opened) = common::post(
+		&b.app,
+		&b.token,
+		"/api/threads",
+		json!({"title":title,"request":description,"target_kind":"node",
+			"target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
 	.await;
-	assert_eq!(status, 201, "{sibling}");
-	let sibling = NodeName::parse(sibling["name"].as_str().unwrap()).unwrap();
-	let mut entry =
-		b.f.registry
-			.get(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"research",
-				AGENT_VERSION,
-			)
-			.await
-			.unwrap();
-	let source_model = entry.config["model"].clone();
-	let mut dependencies = vec![source_model];
-	if let Some(bindings) = entry.config["bindings"].as_array() {
-		dependencies.extend(bindings.iter().filter_map(|binding| {
-			let target = binding.get("target")?;
-			Some(
-				json!({"id": target.get("id")?.clone(), "version": target.get("version")?.clone()}),
-			)
-		}));
-	}
-	dependencies.push(json!({"id":"research","version":AGENT_VERSION}));
-	// A new Node already carries Deployment-scoped approvals copied at its
-	// creation, while Node-scoped bootstrap approvals (such as http@1.0.0) stay
-	// on home only. Approve every missing dependency on each Node at its
-	// current revision before approving research@1.0.2 Deployment-wide.
-	for node in [&home, &sibling] {
-		let (status, catalog) = common::get(
-			&b.app,
-			&b.token,
-			&format!("/api/authorization/acme/catalog?node={node}"),
-		)
-		.await;
-		assert_eq!(status, 200, "{catalog}");
-		for dependency in &dependencies {
-			let current = catalog.as_array().unwrap().iter().find(|approval| {
-				approval["entry_id"] == dependency["id"]
-					&& approval["entry_version"] == dependency["version"]
-			});
-			if current.is_some_and(|approval| approval["enabled"] == true) {
-				continue;
-			}
-			let revision = current.map_or(json!(0), |approval| approval["revision"].clone());
-			let (status, approved) = common::post(
-				&b.app,
-				&b.token,
-				"/api/authorization/acme/catalog",
-				json!({"node":node,"entry":dependency,"expected_revision":revision,"enabled":true}),
-			)
-			.await;
-			assert_eq!(status, 200, "{approved}");
-		}
-	}
-	let reader_version = "1.0.2";
-	entry.version = reader_version.into();
-	entry.binding_normalization = None;
-	for name in ["memory_repl", "memory_semantic_search"] {
-		entry.config["bindings"].as_array_mut().unwrap().push(json!({
-			"kind":"tool","alias":name,"narrow":{},
-			"target":{"registry_deployment":b.f.config.deployment,"id":format!("aidash.{name}"),"version":"1.0.0"}
-		}));
-	}
-	let (status, registered) = common::post(&b.app, &b.token, "/api/registry", json!(entry)).await;
-	assert_eq!(status, 200, "{registered}");
-	let (status, approved) = common::post(
-		&b.app, &b.token, "/api/authorization/acme/catalog",
-		json!({"node":home,"entry":{"id":"research","version":reader_version},"expected_revision":0,"enabled":true}),
-	).await;
-	assert_eq!(status, 200, "{approved}");
-
-	let mut policy = common::policy(b.f.config.deployment.as_str());
-	policy["subjects"]["bob"] = json!({"kind":"user"});
-	for node in [&home, &sibling] {
-		policy["subjects"][aidash_server::domain::qualified_agent(
-			&b.f.config.deployment.node(node.clone()),
-			"research",
-			AGENT_VERSION,
-		)] = json!({"kind":"agent","node":node});
-	}
-
-	policy["subjects"][aidash_server::domain::qualified_agent(
-		&b.f.config.deployment.node(home.clone()),
-		"research",
-		reader_version,
-	)] = json!({"kind":"agent","node":home});
-	common::replace_policy(&b.f.store, "acme", policy.clone()).await;
-	let bob = common::subject_credential(&b.f.store, "acme", "bob").await;
-	b.f.store.keyless.permit_origin_of(&b.provider.url).unwrap();
-	b.f.store
-		.keyless
-		.declare_hosted_origin_of(&b.provider.url)
-		.unwrap();
-	let actor = aidash_server::authorization::Authorization {
-		pool: b.f.store.pool.clone(),
-	}
-	.authenticate(&b.token)
-	.await
-	.unwrap();
-	let provider = json!({"id":"aidash.memory","version":"1.0.0"});
-	// These readable banks exceed the query's model-call allowance with Bob's bank.
-	// Each has no matching source and should require no embedding.
-	for _ in 0..4 {
-		let (status, opened) = common::post(
-			&b.app,
-			&b.token,
-			"/api/threads",
-			json!({"title":"Unrelated memory","request":"Unrelated memory","target_kind":"node","target":{"id":home,"version":"1"}}),
-		)
-		.await;
-		assert_eq!(status, 200, "{opened}");
-		let thread: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
-		let bank = json!({"home":b.f.config.deployment.node(home.clone()),"tenant":"acme","workspace":thread});
-		let (status, configured) = common::post(
-			&b.app,
-			&b.token,
-			&format!("/api/threads/{thread}/memory/operate"),
-			json!({
-				"operation_id":Uuid::now_v7(),"provider":provider,"bank":bank,
-				"action":{"action":"configure_bank","expected_revision":0}
-			}),
-		)
-		.await;
-		assert_eq!(status, 200, "{configured}");
-	}
-
-	let shared_text = "I prefer weekly incident digests on Friday.";
-	let sibling_text = "The Sibling Node archives incident digests every Monday.";
-	let mut sources = Vec::new();
-	let mut duties = Vec::new();
-	for (node, title, text, learning, start_duty) in [
-		(&home, "Shared preference", shared_text, "preference", true),
-		(
-			&home,
-			"Restricted source",
-			"The restricted digest password is violet.",
-			"fact",
-			false,
-		),
-		(&sibling, "Sibling source", sibling_text, "fact", true),
-	] {
-		let (status, opened) = common::post(
-			&b.app,
-			&bob,
-			"/api/threads",
-			json!({"title":title,"request":title,"target_kind":"node","target":{"id":node,"version":"1"}}),
-		)
-		.await;
-		assert_eq!(status, 200, "{opened}");
-		let thread: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
-		if start_duty {
-			duties.push(b.enable_hosted_memory(thread).await);
-		}
-		let bank = json!({"home":b.f.config.deployment.node(node.clone()),"tenant":"acme","workspace":thread});
-		let (status, configured) = common::post(&b.app, &b.token, &format!("/api/threads/{thread}/memory/operate"), json!({
-			"operation_id":Uuid::now_v7(),"provider":provider,"bank":bank,"action":{"action":"configure_bank","expected_revision":0}
-		})).await;
-		assert_eq!(status, 200, "{configured}");
-		aidash_server::semantic::service::configure(&b.f.store, &actor, thread, serde_json::from_value(json!({
-			"expected_revision":0,"spec":{
-				"embedding":{"provider":"openai_compatible","endpoint":format!("{}/v1", b.provider.url),"model":"fixture","model_version":"1","dimensions":3},
-				"vector":{"provider":"postgres","endpoint":"local"},"enabled":true,"auto_context":false,
-				"max_sources":64,"max_results":4,"max_result_tokens":8192,"max_input_bytes":16384
-			}
-		})).unwrap()).await.unwrap();
-		let extraction = json!({
-			"facts":[{"text":text,"kind":"world","learning":learning,"occurred":null,"entities":[],"evidence":[0]}],
-			"causal":[]
-		});
-		b.responses.lock().unwrap().push_back(json!({
-			"role":"assistant",
-			"content":extraction.to_string(),
-			"when_request_contains":["versioned_source mode",text]
-		}));
-		let message = post_memory_source(&b, &bob, thread, text).await;
-		sources.push((thread, message, bank));
-	}
-	let pool = b.f.store.pool.fixture_driver();
-	sqlx::query("UPDATE memory_learning_enrollments SET next_scan = now() WHERE duty_id = ANY($1)")
-		.bind(&duties)
-		.execute(pool)
-		.await
-		.unwrap();
-	let learned = tokio::time::timeout(Duration::from_secs(15), async {
-		loop {
-			aidash_server::semantic::worker::sweep(&b.f.store)
-				.await
-				.unwrap();
-			let mut units = Vec::new();
-			for (thread, message, bank) in &sources {
-				let (status, rows) = common::post(
-					&b.app,
-					&b.token,
-					&format!("/api/threads/{thread}/memory/units/query"),
-					json!({"provider":provider,"bank":bank}),
-				)
-				.await;
-				assert_eq!(status, 200, "{rows}");
-				if let Some(unit) = rows["units"].as_array().unwrap().iter().find(|unit| {
-					unit["content"]["evidence"]
-						.as_array()
-						.unwrap()
-						.iter()
-						.any(|source| source["kind"] == "message" && source["id"] == json!(message))
-				}) {
-					units.push((
-						*thread,
-						serde_json::from_value::<Uuid>(unit["id"].clone()).unwrap(),
-					));
-				}
-			}
-			if units.len() == sources.len() {
-				let ready: i64 = sqlx::query_scalar(
-					"SELECT count(*) FROM semantic_entries WHERE id = ANY($1) AND state = 'READY'",
-				)
-				.bind(units.iter().map(|(_, id)| *id).collect::<Vec<_>>())
-				.fetch_one(pool)
-				.await
-				.unwrap();
-				if ready == units.len() as i64 {
-					break units;
-				}
-			}
-			tokio::time::sleep(Duration::from_millis(50)).await;
-		}
-	})
-	.await
-	.expect("all three learned source messages must have real vector projections");
-	let [
-		(shared_thread, shared),
-		(private_thread, _),
-		(sibling_thread, remote),
-	] = learned.as_slice()
-	else {
-		unreachable!("the fixture publishes three sources");
-	};
-	policy["policies"].as_array_mut().unwrap().push(json!({
-		"id":"restricted-thread","effect":"deny","subjects":{"ids":["alice"]},
-		"actions":["thread.read"],"resources":{"kinds":["thread"],"ids":[private_thread]}
-	}));
-	common::replace_policy(&b.f.store, "acme", policy).await;
-	let reader = b
-		.delegate_as(
-			task_in_new_thread(
-				&b,
-				"Incident digests",
-				"Inspect incident digest preferences.",
-			)
-			.await,
-			reader_version,
-		)
-		.await;
-	let cases = [
-		(
-			"current",
-			None,
-			json!({"user":"bob","role":"author"}),
-			Some(shared),
-		),
-		(
-			"restricted",
-			None,
-			json!({"thread":private_thread,"user":"bob","role":"author"}),
-			None,
-		),
-		(
-			"other-author",
-			None,
-			json!({"thread":shared_thread,"user":"alice","role":"author"}),
-			None,
-		),
-		(
-			"sibling",
-			Some(&sibling),
-			json!({"thread":sibling_thread,"user":"bob","role":"author"}),
-			Some(remote),
-		),
-		(
-			"implicit-node",
-			None,
-			json!({"thread":sibling_thread,"user":"bob","role":"author"}),
-			None,
-		),
-	];
-	let mut expected = Vec::new();
-	for (label, node, source, unit) in cases {
-		let repl = format!("repl-{label}");
-		let semantic = format!("semantic-{label}");
-		b.script(&[
-			(
-				&repl,
-				"memory_repl",
-				json!({"node":node,"source":source,"code":"list()","max_tokens":8192}),
-			),
-			(
-				&semantic,
-				"memory_semantic_search",
-				json!({"node":node,"source":source,"text":"cadence","max_tokens":8192}),
-			),
-		]);
-		expected.extend([(repl, unit), (semantic, unit)]);
-	}
-	complete(&b.f, reader.id).await;
-	let completed = b.f.store.run(&TEST_FIXTURE, reader.id).await.unwrap();
-	assert!(
-		!start_recall_units(&completed).contains(shared),
-		"Bob's preference is not automatic for Alice"
-	);
-	let results = tool_events(&completed);
-	for (label, unit) in expected {
-		let (_, _, result) = results
-			.iter()
-			.find(|(id, _, _)| id == &label)
-			.unwrap_or_else(|| panic!("missing tool receipt {label}: {results:?}"));
-		assert_eq!(result["result"], "recall", "{label}: {result}");
-		if let Some(unit) = unit {
-			assert_eq!(result["value"]["status"], "ready", "{label}: {result}");
-			let ids: Vec<_> = result["value"]["units"]
-				.as_array()
-				.unwrap()
-				.iter()
-				.map(|unit| unit["id"].clone())
-				.collect();
-			assert_eq!(ids, [json!(unit)], "{label}: {result}");
-		} else {
-			assert_eq!(result["value"]["status"], "empty", "{label}: {result}");
-		}
-	}
-	b.close().await;
+	assert_eq!(status, 200, "{opened}");
+	serde_json::from_value(opened["task"]["id"].clone()).unwrap()
 }
 
 /// Post through the normal Thread API and look up the committed source identity.
@@ -2636,993 +3351,66 @@ async fn post_memory_source(b: &Batching, token: &str, thread: Uuid, content: &s
 	serde_json::from_value(source["id"].clone()).unwrap()
 }
 
-/// Leave the Root Task active for subsequent recall Tasks in the same Thread.
-async fn learn_under_root(b: &Batching, root: Uuid) -> Run {
-	let task = b.f.store.task(&TEST_FIXTURE, root).await.unwrap();
-	let child = task_in_thread(b, task.thread_id, &task.title, &task.description).await;
-	b.delegate(child).await
-}
-
-/// Create a task in a fresh Thread and return its id.
-async fn task_in_new_thread(b: &Batching, title: &str, description: &str) -> Uuid {
-	let (status, opened) = common::post(
-		&b.app,
-		&b.token,
-		"/api/threads",
-		json!({"title":title,"request":description,"target_kind":"node",
-			"target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
-	)
-	.await;
-	assert_eq!(status, 200, "{opened}");
-	serde_json::from_value(opened["task"]["id"].clone()).unwrap()
-}
-
-async fn task_in_thread(b: &Batching, thread: Uuid, title: &str, description: &str) -> Uuid {
-	let snapshot = b.f.store.snapshot(&TEST_FIXTURE, thread).await.unwrap();
-	let root = snapshot
-		.tasks
-		.iter()
-		.find(|task| task.parent_id.is_none())
-		.expect("the Node conversation has a Root Task");
-	let (status, task) = common::post(
-		&b.app,
-		&b.token,
-		&format!("/api/threads/{thread}/tasks"),
-		json!({"title":title,"description":description,"parent_id":root.id}),
-	)
-	.await;
-	assert_eq!(status, 200, "{task}");
-	serde_json::from_value(task["id"].clone()).unwrap()
-}
-
-/// The Unit identities Run-start recall put into a Run's context.
-fn start_recall_units(run: &Run) -> Vec<Uuid> {
-	run.context
-		.history
-		.iter()
-		.filter_map(|entry| match &entry.event {
-			ContextEvent::MemoryRecall { sources, .. } => Some(sources),
-			_ => None,
-		})
-		.flatten()
-		.filter_map(|source| match source {
-			aidash_domain::memory::Evidence::Unit { id, .. } => Some(*id),
-			_ => None,
-		})
-		.collect()
-}
-
-/// Have `run` add each of `facts` to its built-in memory through the model's
-/// `memory_mutate`, citing the Run's first Journal event, and finish the Run.
-async fn learn(b: &Batching, run: &Run, facts: &[&str], probe: &str) -> Vec<Uuid> {
-	let pool = b.f.store.pool.fixture_driver().clone();
-	b.script(&[(
-		"probe",
-		"memory_recall",
-		json!({"text":probe,"time":null,"kinds":[],"max_tokens":8192}),
-	)]);
-	let worker = Harness {
-		federation: b.f.clone(),
-	};
-	while b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap().phase() != RunPhase::ToolCall {
-		assert!(worker.worker_once().await.unwrap());
+#[rstest::rstest]
+#[tokio::test]
+async fn memory_lookup_loads_and_adopts_three_reads_in_one_batch(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	let b = Batching::configured(runtime, scripted_model, 3, &[], false, true).await;
+	let id = Uuid::new_v4();
+	sqlx::query("INSERT INTO memory_documents(id,tenant,scope_kind,virtual_path,doc_kind,title,body,maturity,verification,revision,revoked,metadata,created_at,updated_at) VALUES ($1,'acme','tenant','guide.md','topic','Guide',$2,'pattern','unverified',1,false,'{}',now(),now())")
+ .bind(id).bind("Title\n東京の手順").execute(b.f.store.pool.fixture_driver()).await.unwrap();
+	let run = b.delegate(b.task).await;
+	let snapshot = run.context.binding_snapshot.as_ref().unwrap();
+	for name in ["memory_list", "memory_grep", "memory_read"] {
+		let binding = snapshot.operation(name).unwrap();
+		b.script(&[(
+			&format!("load-{name}"),
+			"capability_load",
+			json!({"alias":name,"digest":binding.digest}),
+		)]);
 	}
-	assert!(worker.worker_once().await.unwrap());
-	let seq: i64 = sqlx::query_scalar("SELECT min(seq) FROM run_context_events WHERE run_id = $1")
-		.bind(run.id)
-		.fetch_one(&pool)
-		.await
-		.unwrap();
-	let units: Vec<Uuid> = facts.iter().map(|_| Uuid::now_v7()).collect();
-	let changes: Vec<_> = facts
+	b.script(&[
+		("list", "memory_list", json!({"scope":"tenant"})),
+		(
+			"grep",
+			"memory_grep",
+			json!({"scope":"tenant","query":"東京"}),
+		),
+		(
+			"read",
+			"memory_read",
+			json!({"scope":"tenant","path":"guide.md","from_line":2}),
+		),
+	]);
+	let steps = complete(&b.f, run.id).await;
+	let batch = steps
 		.iter()
-		.zip(&units)
-		.map(|(fact, id)| aidash_domain::memory::Change::Add {
-			id: *id,
-			content: aidash_domain::memory::Content {
-				mental_model: None,
-				text: (*fact).into(),
-				kind: aidash_domain::memory::Kind::World,
-				learning: aidash_domain::memory::Learning::Fact,
-				verification: aidash_domain::memory::Verification::Recorded,
-				occurred: None,
-				entities: vec![],
-				evidence: vec![aidash_domain::memory::Evidence::JournalRange {
-					run_id: run.id,
-					from_seq: seq as u64,
-					through_seq: seq as u64,
-				}],
-				links: vec![],
-			},
+		.find(|step| {
+			step.before
+				.state
+				.tool()
+				.is_ok_and(|t| t.response.tool_calls.len() == 3 && t.cursor == 0)
 		})
-		.collect();
-	b.script(&[("learn", "memory_mutate", json!({"changes":changes}))]);
-	complete(&b.f, run.id).await;
-	let learned: i64 =
-		sqlx::query_scalar("SELECT count(*) FROM memory_units WHERE id = ANY($1) AND NOT deleted")
-			.bind(&units)
-			.fetch_one(&pool)
-			.await
-			.unwrap();
-	assert_eq!(
-		learned as usize,
-		facts.len(),
-		"the Run must have learned every fact"
-	);
-	units
-}
-
-/// #852 decision 8: a Unit a Run recalled at start is deleted mid-Run (as
-/// eviction, correction or reconciliation would do). The Run goes on, and
-/// later inferences still carry the other short facts selected within the
-/// 1024-byte budget.
-#[rstest::rstest]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_recalled_builtin_unit_leaving_the_bank_does_not_stop_the_run(
-	#[future(awt)]
-	#[from(common::runtime)]
-	runtime: RuntimeFixture,
-	#[future(awt)] scripted_model: ScriptedModel,
-) {
-	std::thread::Builder::new()
-		.stack_size(16 * 1024 * 1024)
-		.spawn(move || {
-			tokio::runtime::Builder::new_multi_thread()
-				.worker_threads(4)
-				.thread_stack_size(16 * 1024 * 1024)
-				.enable_all()
-				.build()
-				.unwrap()
-				.block_on(async move {
-					// Arrange: a fact learned in the Thread, recalled by a new Run.
-					let b = Batching::new(runtime, scripted_model, 1).await;
-					let pool = b.f.store.pool.fixture_driver().clone();
-					let gone = "The staging deploy key rotates every quarter.";
-					let source = learn_under_root(&b, b.task).await;
-					let retained = [
-						"The staging deploy key is held in the vault.",
-						"本番デプロイは金曜に禁止。",
-					];
-					let oversized: Vec<_> = (1..=8)
-						.map(|audit| {
-							format!(
-								"Staging deploy key audit recorded {audit}: {}",
-								"鍵".repeat(310)
-							)
-						})
-						.collect();
-					let mut facts = vec![gone, retained[0], retained[1]];
-					facts.extend(oversized.iter().map(String::as_str));
-					let units = learn(&b, &source, &facts, "staging deploy key").await;
-					let reader = b
-						.delegate(
-							task_in_thread(
-								&b,
-								source.thread_id,
-								"Staging deploy key audit recorded",
-								"本番デプロイの手順を確認してください。",
-							)
-							.await,
-						)
-						.await;
-					let before = b.requests.lock().unwrap().len();
-					b.script(&[(
-						"before",
-						"file_search",
-						json!({"query":"absent","mode":"literal","scope":"references"}),
-					)]);
-					let worker = Harness {
-						federation: b.f.clone(),
-					};
-					while b
-						.f
-						.store
-						.run(&TEST_FIXTURE, reader.id)
-						.await
-						.unwrap()
-						.phase() != RunPhase::ToolCall
-					{
-						assert!(worker.worker_once().await.unwrap());
-					}
-					assert!(worker.worker_once().await.unwrap());
-					let state = b.f.store.run(&TEST_FIXTURE, reader.id).await.unwrap();
-					let recalled = start_recall_units(&state);
-					assert_eq!(
-						recalled.len(),
-						3,
-						"start recall must hold all three short facts"
-					);
-					assert!(units[..3].iter().all(|unit| recalled.contains(unit)));
-					assert!(
-						units[3..].iter().all(|unit| !recalled.contains(unit)),
-						"the eight higher-ranked oversized facts must be skipped"
-					);
-					let request = b.requests.lock().unwrap()[before].clone();
-					let context = common::captured_context(&request);
-					let recall = &context["snapshot"]["memory_recall"];
-					assert_eq!(recall["status"], "ready", "{recall}");
-					let recall_json = recall.to_string();
-					assert!(recall_json.len() <= 1024, "{recall}");
-					for fact in [gone, retained[0], retained[1]] {
-						assert!(recall_json.contains(fact), "{recall}");
-					}
-
-					// Act: the first fact leaves the bank, then the Run uses a tool, whose
-					// result never carries memory text.
-					sqlx::query("UPDATE memory_units SET deleted = true WHERE id = $1")
-						.bind(units[0])
-						.execute(&pool)
-						.await
-						.unwrap();
-					let seen = b.requests.lock().unwrap().len();
-					b.script(&[(
-						"after",
-						"file_search",
-						json!({"query":"absent","mode":"literal","scope":"references"}),
-					)]);
-					complete(&b.f, reader.id).await;
-
-					// Assert
-					let reader = b.f.store.run(&TEST_FIXTURE, reader.id).await.unwrap();
-					assert_eq!(reader.phase(), RunPhase::Completed, "{:?}", reader.causes);
-					let requests = b.requests.lock().unwrap()[seen..].to_vec();
-					assert!(!requests.is_empty());
-					for request in &requests {
-						let request = request.to_string();
-						assert!(!request.contains(gone), "the gone fact leaves the context");
-						for fact in retained {
-							assert!(
-								request.contains(fact),
-								"a retained fact must reach the model"
-							);
-						}
-					}
-					b.close().await;
-				});
-		})
-		.unwrap()
-		.join()
-		.unwrap();
-}
-
-/// Run-start recall ranks the Agent's accessible facts across Threads.
-/// Legacy Units follow the pre-migration Tenant setting.
-#[rstest::rstest]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
-	#[future(awt)]
-	#[from(common::runtime)]
-	runtime: RuntimeFixture,
-	#[future(awt)] scripted_model: ScriptedModel,
-) {
-	std::thread::Builder::new()
-		.stack_size(16 * 1024 * 1024)
-		.spawn(move || {
-			tokio::runtime::Builder::new_multi_thread()
-				.worker_threads(4)
-				.thread_stack_size(16 * 1024 * 1024)
-				.enable_all()
-				.build()
-				.unwrap()
-				.block_on(async move {
-					// Arrange: the research Agent learns a fact in its first Thread.
-					let b = Batching::new(runtime, scripted_model, 1).await;
-					let pool = b.f.store.pool.fixture_driver().clone();
-					let fact = "The staging deploy key rotates every quarter.";
-					let weaker = "Deploy jobs use rolling restarts.";
-					let unrelated = "Mercury orbits Sol.";
-					let printer = format!(
-						"The printer uses the toner in the cabinet under the desk by the window. The manual is in the drawer. {}",
-						"Toner inventory updated. ".repeat(28)
-					);
-					let source = learn_under_root(&b, b.task).await;
-					let units = learn(
-						&b,
-						&source,
-						&[weaker, fact, unrelated, &printer],
-						"staging deploy key",
-					)
-					.await;
-					let title = "Rotate the staging deploy key";
-					let description = "Check who can handle this before Friday.";
-
-					// Retain the pre-migration local scope while seeding a weak local match.
-					sqlx::query(
-						"INSERT INTO memory_tenant_scope (tenant,scope,revision,updated_at) VALUES ('acme','workspace',1,now())",
-					)
-					.execute(&pool)
-					.await
-					.unwrap();
-					// Seed a weak local match and confirm it fits by itself.
-					let local = learn_under_root(&b, task_in_new_thread(&b, title, description).await).await;
-					let local_units = learn(&b, &local, &[&printer], "staging deploy key").await;
-					let local_only = b
-						.delegate(task_in_thread(&b, local.thread_id, title, description).await)
-						.await;
-					complete(&b.f, local_only.id).await;
-					let local_only = b.f.store.run(&TEST_FIXTURE, local_only.id).await.unwrap();
-					assert_eq!(start_recall_units(&local_only), local_units);
-
-					sqlx::query("DELETE FROM memory_tenant_scope WHERE tenant='acme'")
-						.execute(&pool)
-						.await
-						.unwrap();
-					let seen = b.requests.lock().unwrap().len();
-					let widened = b
-						.delegate(task_in_thread(&b, local.thread_id, title, description).await)
-						.await;
-					complete(&b.f, widened.id).await;
-
-					// Assert
-					let local = b.f.store.run(&TEST_FIXTURE, local.id).await.unwrap();
-					assert!(
-						start_recall_units(&local).is_empty(),
-						"the explicit Thread scope stays within one Thread"
-					);
-					let widened = b.f.store.run(&TEST_FIXTURE, widened.id).await.unwrap();
-					assert_eq!(widened.phase(), RunPhase::Completed, "{:?}", widened.causes);
-					assert_eq!(
-						start_recall_units(&widened),
-						vec![units[1], units[0]],
-						"distinct matches outrank repeated boilerplate in both banks"
-					);
-					let requests = b.requests.lock().unwrap()[seen..].to_vec();
-					assert!(
-						requests
-							.iter()
-							.any(|request| request.to_string().contains(fact)),
-						"the recalled fact must reach the model"
-					);
-					// A row written before the migration has the column default. Keep
-					// its local audience and an existing explicit opt-in to Agent sharing.
-					upgrade_existing_facts(&b).await;
-					let hidden = recall_task(
-						&b,
-						task_in_thread(&b, local.thread_id, title, description).await,
-					)
-					.await;
-					assert_eq!(hidden, local_units);
-					let visible_here = recall_task(
-						&b,
-						task_in_thread(&b, source.thread_id, title, description).await,
-					)
-					.await;
-					assert!(visible_here.contains(&units[1]));
-					sqlx::query(
-						"INSERT INTO memory_tenant_scope (tenant,scope,revision,updated_at) VALUES ('acme','tenant_agent',1,now())",
-					)
-					.execute(&pool)
-					.await
-					.unwrap();
-					let visible_again = recall_task(
-						&b,
-						task_in_thread(&b, local.thread_id, title, description).await,
-					)
-					.await;
-					assert_eq!(visible_again, vec![units[1], units[0]]);
-					b.close().await;
-				});
-		})
-		.unwrap()
-		.join()
-		.unwrap();
-}
-
-/// Replay the actual migration over populated banks in the disposable database.
-async fn upgrade_existing_facts(b: &Batching) {
-	use reinhardt::db::{
-		backends::DatabaseConnection,
-		migrations::{DatabaseMigrationExecutor, FilesystemSource, MigrationSource},
-	};
-	let connection =
-		DatabaseConnection::connect_postgres_with_pool_size(b._runtime.owner_url(), Some(2))
-			.await
-			.unwrap();
-	let mut executor = DatabaseMigrationExecutor::new(connection);
-	let source =
-		FilesystemSource::new(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations"));
-	let migration = source
-		.get_migration("knowledge", "0069_memory_request_scope")
-		.await
-		.unwrap();
-	executor
-		.rollback_migrations(std::slice::from_ref(&migration))
-		.await
-		.unwrap();
-	executor.apply_migrations(&[migration]).await.unwrap();
-}
-
-async fn recall_task(b: &Batching, task: Uuid) -> Vec<Uuid> {
-	let reader = b.delegate(task).await;
-	complete(&b.f, reader.id).await;
-	start_recall_units(&b.f.store.run(&TEST_FIXTURE, reader.id).await.unwrap())
-}
-
-/// Run the `memory_recall` tool once and return the recalled text it handed
-/// back to the model.
-async fn tool_recall(b: &Batching, task: Uuid, text: &str) -> String {
-	let run = b.delegate(task).await;
-	b.script(&[(
-		"probe",
-		"memory_recall",
-		json!({"text":text,"time":null,"kinds":[],"max_tokens":8192}),
-	)]);
-	let worker = Harness {
-		federation: b.f.clone(),
-	};
-	while b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap().phase() != RunPhase::ToolCall {
-		assert!(worker.worker_once().await.unwrap());
-	}
-	assert!(worker.worker_once().await.unwrap());
-	let run = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
-	let recalled = run
-		.context
-		.history
-		.iter()
-		.filter_map(|entry| match &entry.event {
-			ContextEvent::Tool { call, result, .. } if call.name == "memory_recall" => {
-				Some(result.to_string())
-			}
-			_ => None,
-		})
-		.collect::<Vec<_>>()
-		.join("\n");
-	complete(&b.f, run.id).await;
-	recalled
-}
-
-/// Create a Task in `thread` and place it under `owner`'s Duty.
-async fn duty_task_in(
-	b: &Batching,
-	pool: &sqlx::PgPool,
-	thread: Uuid,
-	owner: Option<Uuid>,
-	title: &str,
-	description: &str,
-) -> Uuid {
-	// The Thread is made straight in the store, with no request and no Root
-	// Task; each case runs its own top-level Task there, which the API would
-	// refuse (a top-level Thread starts from a request).
-	let input: aidash_domain::NewTask =
-		serde_json::from_value(json!({"title":title,"description":description,"parent_id":null}))
-			.unwrap();
-	let task =
-		b.f.store
-			.create_task(&TEST_FIXTURE, thread, &input, "alice", None)
-			.await
-			.unwrap()
-			.id;
-	sqlx::query("UPDATE tasks SET duty_id=$1 WHERE id=$2")
-		.bind(owner)
-		.bind(task)
-		.execute(pool)
-		.await
-		.unwrap();
-	task
-}
-
-/// The execution identity stays the same throughout. Only the requester,
-/// source visibility and Duty of the requesting Task change.
-#[rstest::rstest]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn tenant_agent_scope_checks_requester_deletion_and_duty(
-	#[future(awt)]
-	#[from(common::runtime)]
-	runtime: RuntimeFixture,
-	#[future(awt)] scripted_model: ScriptedModel,
-) {
-	std::thread::Builder::new()
-		.stack_size(16 * 1024 * 1024)
-		.spawn(move || {
-			tokio::runtime::Builder::new_multi_thread()
-				.worker_threads(4)
-				.thread_stack_size(16 * 1024 * 1024)
-				.enable_all()
-				.build()
-				.unwrap()
-				.block_on(requester_and_duty(runtime, scripted_model));
-		})
-		.unwrap()
-		.join()
-		.unwrap();
-}
-async fn requester_and_duty(runtime: RuntimeFixture, scripted_model: ScriptedModel) {
-	let b = Batching::new(runtime, scripted_model, 1).await;
-	let pool = b.f.store.pool.fixture_driver().clone();
-	let thread =
-		b.f.store
-			.task(&TEST_FIXTURE, b.task)
-			.await
-			.unwrap()
-			.thread_id;
-	let register = |title: &'static str| {
-		let b = &b;
-		async move {
-			let (status, duty) = common::post(
-				&b.app,
-				&b.token,
-				&format!("/api/threads/{thread}/duties"),
-				json!({
-					"title": title,
-					"mission": "Check the staging deploy key",
-					"agent": {"id": "research", "version": AGENT_VERSION},
-				}),
-			)
-			.await;
-			assert_eq!(status, 200, "{duty}");
-			serde_json::from_value::<Uuid>(duty["id"].clone()).unwrap()
-		}
-	};
-	let duty = register("Key rotation").await;
-	let other = register("Release checks").await;
-	// Place the source Task under the Duty so its facts belong to the Duty.
-	sqlx::query("UPDATE tasks SET duty_id=$1 WHERE id=$2")
-		.bind(duty)
-		.bind(b.task)
-		.execute(&pool)
-		.await
-		.unwrap();
-	let source = b.delegate(b.task).await;
-	let title = "Rotate the staging deploy key";
-	let description = "Find the staging deploy key schedule";
-	let fact_text = "The staging deploy key rotates every quarter.";
-	let fact = learn(&b, &source, &[fact_text], "staging deploy key").await[0];
-	let mut policy: Value =
-		sqlx::query_scalar("SELECT document FROM authorization_bundles WHERE tenant='acme'")
-			.fetch_one(&pool)
-			.await
-			.unwrap();
-	policy["subjects"]["bob"] = json!({"kind": "user"});
-	common::replace_policy(&b.f.store, "acme", policy.clone()).await;
-	let bob =
-		b.f.store
-			.create_thread(
-				&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
-				"bob",
-				"Duty follow-up",
-			)
-			.await
-			.unwrap()
-			.id;
-	let duty_task_id = |owner: Option<Uuid>| {
-		let b = &b;
-		let pool = &pool;
-		async move { duty_task_in(b, pool, bob, owner, title, description).await }
-	};
-	let duty_task = |owner: Option<Uuid>| {
-		let b = &b;
-		let pool = &pool;
-		async move {
-			let task = duty_task_in(b, pool, bob, owner, title, description).await;
-			recall_task(b, task).await
-		}
-	};
-	assert!(duty_task(Some(duty)).await.contains(&fact));
-	assert!(!duty_task(None).await.contains(&fact));
-	assert!(!duty_task(Some(other)).await.contains(&fact));
-	let mut denied = policy.clone();
-	denied["policies"].as_array_mut().unwrap().push(json!({
-		"id": "hide-source",
-		"effect": "deny",
-		"subjects": {"ids": ["bob"]},
-		"actions": ["thread.read"],
-		"resources": {"kinds": ["thread"], "ids": [source.thread_id]},
-	}));
-	common::replace_policy(&b.f.store, "acme", denied).await;
-	assert!(!duty_task(Some(duty)).await.contains(&fact));
-	common::replace_policy(&b.f.store, "acme", policy).await;
-	assert!(duty_task(Some(duty)).await.contains(&fact));
-	// Decision 37: a Duty's facts cross its Threads even under an explicit
-	// per-Thread Tenant scope. A non-Duty requester still does not see them.
-	sqlx::query(
-		"INSERT INTO memory_tenant_scope (tenant,scope,revision,updated_at) VALUES ('acme','workspace',1,now())",
+		.expect("three lookups");
+	assert_eq!(batch.after.state.tool().unwrap().cursor, 3);
+	let finished = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let events = tool_events(&finished);
+	let data = |name: &str| events.iter().find(|(_, op, _)| op == name).unwrap().2["data"].clone();
+	assert_eq!(data("memory_list")["entries"][0]["title"], "Guide");
+	assert_eq!(data("memory_grep")["entries"][0]["from_line"], 2);
+	assert_eq!(data("memory_read")["text"], "東京の手順");
+	let count: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM memory_document_reads WHERE run_id=$1 AND document_id=$2 AND revision=1",
 	)
-	.execute(&pool)
+	.bind(run.id)
+	.bind(id)
+	.fetch_one(b.f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	assert!(duty_task(Some(duty)).await.contains(&fact));
-	assert!(!duty_task(None).await.contains(&fact));
-	assert!(!duty_task(Some(other)).await.contains(&fact));
-	assert!(
-		tool_recall(&b, duty_task_id(Some(duty)).await, "staging deploy key")
-			.await
-			.contains(fact_text)
-	);
-	assert!(
-		!tool_recall(&b, duty_task_id(None).await, "staging deploy key")
-			.await
-			.contains(fact_text)
-	);
-	sqlx::query("UPDATE threads SET deleted_at=now() WHERE id=$1")
-		.bind(source.thread_id)
-		.execute(&pool)
-		.await
-		.unwrap();
-	assert!(!duty_task(Some(duty)).await.contains(&fact));
+	assert_eq!(count, 1);
 	b.close().await;
-}
-
-/// #852 decision 8 keeps lost authority as the one memory failure. A Run that
-/// recalled another Thread's fact under the Tenant's `tenant_agent` scope
-/// must stop when the Tenant narrows the scope again, even though that fact
-/// also left the bank (a change that alone would not stop it).
-#[rstest::rstest]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn narrowing_the_scope_stops_a_run_that_recalled_a_changed_foreign_fact(
-	#[future(awt)]
-	#[from(common::runtime)]
-	runtime: RuntimeFixture,
-	#[future(awt)] scripted_model: ScriptedModel,
-) {
-	std::thread::Builder::new()
-		.stack_size(16 * 1024 * 1024)
-		.spawn(move || {
-			tokio::runtime::Builder::new_multi_thread()
-				.worker_threads(4)
-				.thread_stack_size(16 * 1024 * 1024)
-				.enable_all()
-				.build()
-				.unwrap()
-				.block_on(async move {
-					// Arrange: a fact from another Thread, recalled at start.
-					let b = Batching::new(runtime, scripted_model, 1).await;
-					let pool = b.f.store.pool.fixture_driver().clone();
-					let source = b.delegate(b.task).await;
-					let unit = learn(
-						&b,
-						&source,
-						&["The staging deploy key rotates every quarter."],
-						"staging deploy key",
-					)
-					.await[0];
-					sqlx::query(
-						"INSERT INTO memory_tenant_scope (tenant, scope, revision, updated_at) \
-						 VALUES ('acme', 'tenant_agent', 1, now())",
-					)
-					.execute(&pool)
-					.await
-					.unwrap();
-					let reader = b
-						.delegate(
-							task_in_new_thread(
-								&b,
-								"Prepare the staging rollout",
-								"Find out who owns the deploy key for this change.",
-							)
-							.await,
-						)
-						.await;
-					b.script(&[(
-						"before",
-						"file_search",
-						json!({"query":"absent","mode":"literal","scope":"references"}),
-					)]);
-					let worker = Harness {
-						federation: b.f.clone(),
-					};
-					while b
-						.f
-						.store
-						.run(&TEST_FIXTURE, reader.id)
-						.await
-						.unwrap()
-						.phase() != RunPhase::ToolCall
-					{
-						assert!(worker.worker_once().await.unwrap());
-					}
-					assert!(worker.worker_once().await.unwrap());
-					assert!(
-						start_recall_units(&b.f.store.run(&TEST_FIXTURE, reader.id).await.unwrap())
-							.contains(&unit)
-					);
-
-					// Act: the fact leaves its bank and the Tenant narrows the scope.
-					sqlx::query("UPDATE memory_units SET deleted = true WHERE id = $1")
-						.bind(unit)
-						.execute(&pool)
-						.await
-						.unwrap();
-					sqlx::query(
-						"UPDATE memory_tenant_scope SET scope = 'workspace', revision = 2 \
-						 WHERE tenant = 'acme'",
-					)
-					.execute(&pool)
-					.await
-					.unwrap();
-					b.script(&[(
-						"after",
-						"file_search",
-						json!({"query":"absent","mode":"literal","scope":"references"}),
-					)]);
-					for _ in 0..16 {
-						let phase =
-							b.f.store
-								.run(&TEST_FIXTURE, reader.id)
-								.await
-								.unwrap()
-								.phase();
-						if phase == RunPhase::Completed || !worker.worker_once().await.unwrap() {
-							break;
-						}
-					}
-
-					// Assert
-					let reader = b.f.store.run(&TEST_FIXTURE, reader.id).await.unwrap();
-					assert_ne!(
-						reader.phase(),
-						RunPhase::Completed,
-						"lost authority must stop the Run: {:?}",
-						reader.state
-					);
-					b.close().await;
-				});
-		})
-		.unwrap()
-		.join()
-		.unwrap();
-}
-
-/// Exercise the person-facing deletion, the Run's read journal and the next
-/// provider request together. The learned facts cite the reader's Journal.
-#[rstest::rstest]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn person_deletion_marks_transitive_facts_and_notifies_the_active_reader(
-	#[future(awt)]
-	#[from(common::runtime)]
-	runtime: RuntimeFixture,
-	#[future(awt)] scripted_model: ScriptedModel,
-) {
-	std::thread::Builder::new()
-		.stack_size(16 * 1024 * 1024)
-		.spawn(move || {
-			tokio::runtime::Builder::new_multi_thread()
-				.worker_threads(4)
-				.thread_stack_size(16 * 1024 * 1024)
-				.enable_all()
-				.build()
-				.unwrap()
-				.block_on(async move {
-					let b = Batching::new(runtime, scripted_model, 1).await;
-					// Learn under a child: finishing the Root Task would close the
-					// Thread to the children added below.
-					let thread =
-						b.f.store
-							.task(&TEST_FIXTURE, b.task)
-							.await
-							.unwrap()
-							.thread_id;
-					let source = b
-						.delegate(
-							task_in_thread(&b, thread, "Staging deploy key", "Note the rotation.")
-								.await,
-						)
-						.await;
-					let deleted = "The staging deploy key rotates every quarter.";
-					let first = learn(&b, &source, &[deleted], "staging deploy key").await[0];
-					let reader = b
-						.delegate(
-							task_in_thread(
-								&b,
-								thread,
-								"Staging deploy key",
-								"Check this before Friday.",
-							)
-							.await,
-						)
-						.await;
-					let quote = "The warehouse dispatch schedule allows same-day orders.";
-					let unrelated = "Invoices are settled by bank transfer.";
-					let learned =
-						learn(&b, &reader, &[quote, unrelated], "staging deploy key").await;
-					let reader = b.f.store.run(&TEST_FIXTURE, reader.id).await.unwrap();
-					assert!(start_recall_units(&reader).contains(&first));
-
-					let downstream = b
-						.delegate(
-							task_in_thread(
-								&b,
-								thread,
-								"Warehouse dispatch schedule",
-								"Check this before Friday.",
-							)
-							.await,
-						)
-						.await;
-					let invoice = "Warehouse dispatch logs use consecutive numbers.";
-					let downstream_id =
-						learn(&b, &downstream, &[invoice], "warehouse dispatch schedule").await[0];
-					let downstream = b.f.store.run(&TEST_FIXTURE, downstream.id).await.unwrap();
-					assert!(start_recall_units(&downstream).contains(&learned[0]));
-					assert!(!start_recall_units(&downstream).contains(&first));
-
-					let active = b
-						.delegate(
-							task_in_thread(
-								&b,
-								thread,
-								"Warehouse dispatch schedule",
-								"Check this before Friday.",
-							)
-							.await,
-						)
-						.await;
-					let worker = Harness {
-						federation: b.f.clone(),
-					};
-					assert!(worker.worker_once().await.unwrap());
-					let active = b.f.store.run(&TEST_FIXTURE, active.id).await.unwrap();
-					assert_eq!(active.phase(), RunPhase::Thinking);
-					assert!(start_recall_units(&active).contains(&learned[0]));
-
-					let bank = reader
-						.context
-						.history
-						.iter()
-						.find_map(|entry| {
-							let ContextEvent::MemoryRecall { sources, .. } = &entry.event else {
-								return None;
-							};
-							sources.iter().find_map(|source| match source {
-								aidash_domain::memory::Evidence::Unit { id, bank, .. }
-									if *id == first =>
-								{
-									Some(bank)
-								}
-								_ => None,
-							})
-						})
-						.unwrap();
-					let provider = json!({"id":"aidash.memory","version":"1.0.0"});
-					let (status, preview) = common::post(
-						&b.app,
-						&b.token,
-						&format!("/api/threads/{thread}/memory/units/impact"),
-						json!({"bank":bank,"provider":provider,"units":[first]}),
-					)
-					.await;
-					assert_eq!(status, 200, "{preview}");
-					assert_eq!(
-						preview["units"][0]["person_deletion"],
-						json!({"facts_to_mark":3,"runs_to_notify":1})
-					);
-					assert!(!preview.to_string().contains(deleted));
-
-					let (status, outcome) = common::post(
-						&b.app,
-						&b.token,
-						&format!("/api/threads/{thread}/memory/units/mutate"),
-						json!({"operation_id":Uuid::now_v7(),"bank":bank,"provider":provider,"changes":[
-							{"operation":"delete","id":first,"expected_revision":1}
-						]}),
-					)
-					.await;
-					assert_eq!(status, 200, "{outcome}");
-
-					let request_start = b.requests.lock().unwrap().len();
-					complete(&b.f, active.id).await;
-					let active = b.f.store.run(&TEST_FIXTURE, active.id).await.unwrap();
-					assert_eq!(active.phase(), RunPhase::Completed, "{:?}", active.causes);
-					let notices: Vec<_> = active
-						.context
-						.events()
-						.map(|event| serde_json::to_value(event).unwrap())
-						.filter(|event| event["kind"] == "memory_deletion_notice")
-						.collect();
-					assert_eq!(notices.len(), 1);
-					assert_eq!(notices[0]["notice"]["deleted_text"], deleted);
-					assert_eq!(notices[0]["notice"]["read_deleted_unit"], false);
-					let (status, details) =
-						common::get(&b.app, &b.token, &format!("/api/executions/{}", active.id))
-							.await;
-					assert_eq!(status, 200, "{details}");
-					assert_eq!(details["memory_notice_received"], true);
-					assert!(
-						notices[0]["notice"]["marked_facts"]
-							.as_array()
-							.unwrap()
-							.contains(&json!({"id":learned[0],"text":quote}))
-					);
-					assert!(
-						b.requests.lock().unwrap()[request_start]
-							.to_string()
-							.contains(deleted)
-					);
-
-					let (status, listed) = common::post(
-						&b.app,
-						&b.token,
-						&format!("/api/threads/{thread}/memory/units/query"),
-						json!({"bank":bank,"provider":provider}),
-					)
-					.await;
-					assert_eq!(status, 200, "{listed}");
-					for id in [learned[0], learned[1], downstream_id] {
-						let fact = listed["units"]
-							.as_array()
-							.unwrap()
-							.iter()
-							.find(|fact| fact["id"] == id.to_string())
-							.unwrap();
-						assert_eq!(fact["revision"], 1);
-						assert_eq!(fact["stale"], false);
-						assert_eq!(fact["deletion_marks"][0]["deleted_text"], deleted);
-					}
-
-					// Purging the deleted Unit drops its quote everywhere it was
-					// copied, but keeps each mark and queued notice.
-					use reinhardt::query::{
-						Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
-						QueryStatementBuilder as _,
-					};
-					let pool = b.f.store.pool.fixture_driver().clone();
-					sqlx::query(
-						&Query::update()
-							.table(Alias::new("memory_purge_jobs"))
-							.value(
-								Alias::new("purge_after"),
-								chrono::Utc::now() - chrono::Duration::seconds(1),
-							)
-							.and_where(Expr::col("unit_id").eq(Expr::value(first)))
-							.to_string(PostgresQueryBuilder),
-					)
-					.execute(&pool)
-					.await
-					.unwrap();
-					aidash_server::semantic::worker::sweep(&b.f.store)
-						.await
-						.unwrap();
-					let state: String = sqlx::query_scalar(
-						&Query::select()
-							.column(Alias::new("state"))
-							.from(Alias::new("memory_purge_jobs"))
-							.and_where(Expr::col("unit_id").eq(Expr::value(first)))
-							.to_string(PostgresQueryBuilder),
-					)
-					.fetch_one(&pool)
-					.await
-					.unwrap();
-					assert_eq!(state, "purged");
-					let quote: Option<String> = sqlx::query_scalar(
-						&Query::select()
-							.column(Alias::new("deleted_quote"))
-							.from(Alias::new("memory_units"))
-							.and_where(Expr::col("id").eq(Expr::value(first)))
-							.to_string(PostgresQueryBuilder),
-					)
-					.fetch_one(&pool)
-					.await
-					.unwrap();
-					assert_eq!(
-						quote.as_deref(),
-						Some(aidash_domain::memory::DeletionMark::PURGED_TEXT)
-					);
-					for (table, column) in [
-						("memory_units", "deletion_marks"),
-						("memory_run_read_gates", "deletion_notices"),
-						("memory_remote_read_gates", "deletion_notices"),
-					] {
-						let copies: Vec<Option<Value>> = sqlx::query_scalar(
-							&Query::select()
-								.column(Alias::new(column))
-								.from(Alias::new(table))
-								.to_string(PostgresQueryBuilder),
-						)
-						.fetch_all(&pool)
-						.await
-						.unwrap();
-						let copies = serde_json::to_string(&copies).unwrap();
-						assert!(!copies.contains(deleted), "{table} kept the quote");
-						if table != "memory_remote_read_gates" {
-							assert!(
-								copies.contains(&json!(first).to_string()),
-								"{table} must keep the mark or notice"
-							);
-						}
-					}
-					b.close().await;
-				});
-		})
-		.unwrap()
-		.join()
-		.unwrap();
 }

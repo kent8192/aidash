@@ -98,6 +98,7 @@ pub async fn run(
 				.await
 				.map(|_| output)
 		};
+		// allow-same-task-mux: pure OS child-process stdin/stdout pipe pump; no DB transaction, provider call, or Runner call
 		let ((), output) = tokio::join!(write, read);
 		let output = output.map_err(Failure::Io)?;
 		if output.len() > limits.max_output {

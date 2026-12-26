@@ -1,4 +1,9 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
+use aidash_domain::{
+	coordination::{self, task::TaskRefusal},
+	tool::ReceiptRefusal,
+};
 use aidash_domain::{
 	federation::execution::{
 		Description, Inspection, Prepared, Refusal,
@@ -11,10 +16,23 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
+use futures_util::future::BoxFuture;
 use rstest::rstest;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
+/// The Task refusal of a call that ran nothing.
+fn refusal(error: &Error) -> &TaskRefusal {
+	let Error::ToolRefused(refusal) = error else {
+		panic!("not a tool refusal: {error:?}");
+	};
+	let ReceiptRefusal::Coordination(coordination::Refusal::Task(refusal)) = refusal.as_ref()
+	else {
+		panic!("not a Task refusal: {refusal:?}");
+	};
+	refusal
+}
+
 #[derive(Default)]
 struct State {
 	mark_activated_fails: bool,
@@ -162,34 +180,67 @@ impl Repository {
 }
 #[async_trait]
 impl HomeRepository for Repository {
-	type Scope = Scope;
 	async fn node_address(&self, _: Uuid) -> Result<String> {
 		Ok("aidash://home/airy-hawk-2lu4as22".into())
 	}
 	fn identity(&self) -> Option<ExecutionPrincipal> {
 		(!self.deployment_administrator).then(principal)
 	}
-	async fn begin(&self) -> Result<Scope> {
-		self.call("begin");
-		let slow = {
-			let state = self.state.lock().unwrap();
-			state.delay_recheck
-				&& state
-					.calls
-					.iter()
-					.any(|c| c == "rpc:/scoped/execution/status")
-		};
-		if slow {
-			tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-		}
-		Ok(self.scope())
+	fn with_scope<'o>(
+		&'o self,
+		work: Box<
+			dyn for<'s> FnOnce(&'s mut dyn HomeScope) -> BoxFuture<'s, Result<()>> + Send + 'static,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.call("begin");
+			let slow = {
+				let state = self.state.lock().unwrap();
+				state.delay_recheck
+					&& state
+						.calls
+						.iter()
+						.any(|c| c == "rpc:/scoped/execution/status")
+			};
+			if slow {
+				tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+			}
+			let mut scope = self.scope();
+			let result = work(&mut scope).await;
+			drop(scope);
+			self.call(if result.is_ok() {
+				"commit"
+			} else {
+				"rollback_with_denial_audit"
+			});
+			result
+		})
 	}
-	async fn description(&self, _: &str, _: Uuid) -> Result<(Scope, Description)> {
-		self.call("description");
-		if self.state.lock().unwrap().description_denied {
-			return Err(Error::Forbidden);
-		}
-		Ok((self.scope(), description()))
+	fn with_description<'o>(
+		&'o self,
+		_: String,
+		_: Uuid,
+		work: Box<
+			dyn for<'s> FnOnce(&'s mut dyn HomeScope, Description) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.call("description");
+			if self.state.lock().unwrap().description_denied {
+				return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
+			}
+			let mut scope = self.scope();
+			let result = work(&mut scope, description()).await;
+			drop(scope);
+			self.call(if result.is_ok() {
+				"commit"
+			} else {
+				"rollback_with_denial_audit"
+			});
+			result
+		})
 	}
 	async fn request<T: DeserializeOwned + Send>(
 		&self,
@@ -300,7 +351,7 @@ impl HomeScope for Scope {
 		_: Value,
 	) -> Result<aidash_domain::HumanRequest> {
 		self.repository.call("answer_human");
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 
 	fn identity(&self) -> ExecutionPrincipal {
@@ -326,7 +377,7 @@ impl HomeScope for Scope {
 			});
 		}
 		if self.repository.state.lock().unwrap().denied == Some("task.read") {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		let mut read = task();
 		if let Some(status) = self.repository.state.lock().unwrap().task_status {
@@ -351,7 +402,7 @@ impl HomeScope for Scope {
 	async fn require(&mut self, _: &Resource, action: &str) -> Result<()> {
 		self.repository.call(action);
 		if self.repository.state.lock().unwrap().denied == Some(action) {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}
@@ -387,6 +438,10 @@ impl HomeScope for Scope {
 			.grant_root
 			.is_none_or(|root| root == "requester")
 			.then(|| grant(state.semantic)))
+	}
+	async fn binding_for_update(&mut self, grant: Uuid) -> Result<Option<HomeBinding>> {
+		self.repository.call("binding_for_update");
+		self.binding(grant).await
 	}
 	async fn binding(&mut self, grant: Uuid) -> Result<Option<HomeBinding>> {
 		let changed = self.repository.state.lock().unwrap().binding_changed;
@@ -494,14 +549,6 @@ impl HomeScope for Scope {
 			Some((input.clone(), subject.into(), key.into()));
 		Ok(task())
 	}
-	async fn finish(self, result: Result<()>) -> Result<()> {
-		self.repository.call(if result.is_ok() {
-			"commit"
-		} else {
-			"rollback_with_denial_audit"
-		});
-		result
-	}
 }
 #[rstest]
 #[tokio::test]
@@ -518,7 +565,10 @@ async fn denied_message_authority_prevents_peer_call() {
 		},
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
 	assert!(!repository.calls().iter().any(|c| c.starts_with("rpc:")));
 	assert_eq!(
 		repository.calls().last().unwrap(),
@@ -546,7 +596,10 @@ async fn message_requires_matching_positive_receipt(#[case] field: &str, #[case]
 		},
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+	));
 }
 #[rstest]
 #[tokio::test]
@@ -645,7 +698,7 @@ const ACTIVATE: &str = "/activate";
 
 #[rstest]
 #[case::not_found(Error::NotFound("the target Node did not find it".into()))]
-#[case::denied(Error::Forbidden)]
+#[case::denied(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))]
 #[case::unauthorized(Error::Unauthorized)]
 #[case::refused(Error::RemoteExecutionRefused(
 	aidash_domain::federation::execution::Refusal::Policy
@@ -666,8 +719,7 @@ async fn a_refused_activation_after_admission_tells_the_tool_the_delegation_may_
 	let result = activate_as(&repository, task().id, Uuid::from_u128(4), true).await;
 	// Assert
 	assert!(
-		matches!(&result, Err(Error::Refused(message))
-			if message.contains("may have partly happened") && message.contains("Do not repeat")),
+		matches!(&result, Err(error) if matches!(refusal(error), TaskRefusal::DelegationUnrecorded { .. })),
 		"{result:?}"
 	);
 	assert!(repository.calls().contains(&"insert_binding".into()));
@@ -701,8 +753,7 @@ async fn a_denial_after_admission_names_the_targets_reason_to_the_tool() {
 	));
 	let result = activate_as(&repository, task().id, Uuid::from_u128(4), true).await;
 	assert!(
-		matches!(&result, Err(Error::Refused(message))
-			if message.contains("no Catalog Approval") && message.contains("may have partly happened")),
+		matches!(&result, Err(error) if matches!(refusal(error), TaskRefusal::DelegationUnrecorded { words, .. } if words.contains("no Catalog Approval"))),
 		"{result:?}"
 	);
 }
@@ -727,7 +778,7 @@ async fn a_denied_description_after_admission_tells_the_tool_the_delegation_may_
 	repository.state.lock().unwrap().description_denied = true;
 	let result = activate_as(&repository, task().id, Uuid::from_u128(4), true).await;
 	assert!(
-		matches!(&result, Err(Error::Refused(message)) if message.contains("may have partly happened")),
+		matches!(&result, Err(error) if matches!(refusal(error), TaskRefusal::DelegationUnrecorded { .. })),
 		"{result:?}"
 	);
 }
@@ -749,7 +800,7 @@ async fn a_conflict_after_admission_still_fails_the_tools_run() {
 
 #[rstest]
 #[case::not_found(Error::NotFound("the target Node did not find it".into()))]
-#[case::denied(Error::Forbidden)]
+#[case::denied(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))]
 #[tokio::test]
 async fn the_management_endpoint_keeps_the_error_of_a_refused_activation(#[case] error: Error) {
 	// Arrange
@@ -776,7 +827,7 @@ async fn delegating_a_task_the_caller_cannot_read_says_it_is_not_found_or_not_vi
 	let result = delegate(&repository, task().id, "aidash://receiver", &agent, true).await;
 	// Assert
 	assert!(
-		matches!(&result, Err(Error::Refused(message)) if message.contains("was not found or is not visible")),
+		matches!(&result, Err(error) if *refusal(error) == TaskRefusal::NotVisible),
 		"{result:?}"
 	);
 }
@@ -794,7 +845,13 @@ async fn a_person_delegating_a_task_they_cannot_read_gets_the_plain_refusal() {
 	// Act
 	let result = delegate(&repository, task().id, "aidash://receiver", &agent, false).await;
 	// Assert: the API answers as it does for any read it refuses, in no Run's words.
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+		),
+		"{result:?}"
+	);
 }
 
 #[rstest]
@@ -920,7 +977,7 @@ async fn unrelated_admission_is_rejected_before_creating_home_binding(#[case] fi
 	repository.state.lock().unwrap().replies.push(value);
 	assert!(matches!(
 		activate(&repository, task().id, Uuid::from_u128(4)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(!repository.calls().contains(&"description".into()));
 }
@@ -969,7 +1026,14 @@ async fn status_fanout_is_bounded_and_preserves_grant_order() {
 		state.grants = GRANTS;
 		state.delay_status = true;
 	}
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let repo = Arc::clone(&repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repo, task().id).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(
 		statuses.iter().map(|s| s.grant.id).collect::<Vec<_>>(),
 		(4..4 + GRANTS as u128)
@@ -1001,7 +1065,14 @@ async fn slow_peer_status_preserves_home_owned_human_continuations() {
 		state.human_requests = vec![request.clone()];
 	}
 	let start = tokio::time::Instant::now();
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let repo = Arc::clone(&repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repo, task().id).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(start.elapsed(), std::time::Duration::from_secs(2));
 	assert!(statuses[0].unavailable);
 	assert_eq!(statuses[0].human_requests.len(), 1);
@@ -1029,7 +1100,14 @@ async fn authority_recheck_uses_the_same_status_deadline() {
 		state.delay_recheck = true;
 	}
 	let start = tokio::time::Instant::now();
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let repo = Arc::clone(&repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repo, task().id).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(start.elapsed(), std::time::Duration::from_secs(2));
 	assert!(statuses[0].unavailable);
 	assert_eq!(statuses[0].semantic.reason, Some(Failure::Unavailable));
@@ -1061,7 +1139,14 @@ async fn ended_grant_cleanup_failure_is_isolated(
 		state.replies = vec![activation(), ended];
 	}
 
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let repo = Arc::clone(&repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repo, task().id).await,
+	))
+	.await
+	.unwrap();
 
 	assert_eq!(statuses.len(), 2);
 	assert!(!statuses[0].unavailable);
@@ -1118,7 +1203,13 @@ async fn terminal_remote_run_reports_its_cause_without_recovery(
 	}
 
 	// Act
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repository, task().id).await,
+	))
+	.await
+	.unwrap();
 
 	// Assert
 	assert_eq!(statuses[0].semantic.reason, Some(Failure::Unavailable));
@@ -1151,7 +1242,13 @@ async fn paused_remote_run_never_waits_on_a_scheduled_semantic_retry(
 	}
 
 	// Act
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repository, task().id).await,
+	))
+	.await
+	.unwrap();
 
 	// Assert
 	assert_eq!(
@@ -1169,7 +1266,7 @@ async fn hidden_grant_output_prevents_provenance_reads() {
 	repository.state.lock().unwrap().output_hidden = true;
 	assert!(matches!(
 		provenance(&repository, task().id, Uuid::from_u128(4)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	assert!(!repository.calls().contains(&"receipt".into()));
 }
@@ -1182,7 +1279,7 @@ async fn deployment_administrator_cannot_create_subject_remote_work() {
 	};
 	assert!(matches!(
 		activate(&repository, task().id, Uuid::from_u128(4)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
 	assert_eq!(repository.calls(), Vec::<String>::new());
 }
@@ -1344,7 +1441,10 @@ async fn nobody_declines_without_the_right_for_their_relation(
 		state.denied = Some(denied);
 	}
 	let result = decline_call(&repository, task().id, Uuid::from_u128(4), "run:7:0", false).await;
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(result, Err(Error::ForbiddenBecause(_))),
+		"{result:?}"
+	);
 	assert!(!repository.calls().iter().any(|c| c.starts_with("rpc:")));
 }
 #[rstest]
@@ -1361,7 +1461,13 @@ async fn a_list_shows_the_paused_call_only_to_someone_who_may_decline_it() {
 			state.replies = vec![paused.clone()];
 			state.denied = denied;
 		}
-		let statuses = list(&repository, task().id).await.unwrap();
+		let repository = Arc::new(repository);
+		let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async move |outside| list(outside, repository, task().id).await,
+		))
+		.await
+		.unwrap();
 		let call = statuses[0]
 			.execution
 			.as_ref()
@@ -1374,7 +1480,13 @@ async fn a_list_shows_the_paused_call_only_to_someone_who_may_decline_it() {
 async fn requester_list_survives_unreachable_holder_task_read() {
 	let repository = Repository::default();
 	repository.state.lock().unwrap().task_read_unreachable = true;
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repository, task().id).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(statuses.len(), 1);
 	assert!(statuses[0].requester);
 }
@@ -1445,7 +1557,10 @@ async fn a_person_answers_a_sleeping_remote_run_after_its_grants_lifetime() {
 		json!({"answer":"yes"}),
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(result, Err(Error::ForbiddenBecause(_))),
+		"{result:?}"
+	);
 	assert!(!repository.calls().contains(&"answer_human".to_owned()));
 }
 
@@ -1527,6 +1642,9 @@ async fn recompact_rejects_agents_administrators_and_non_requesters_before_peer_
 		},
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(result, Err(Error::ForbiddenBecause(_))),
+		"{result:?}"
+	);
 	assert!(repository.state.lock().unwrap().requests.is_empty());
 }

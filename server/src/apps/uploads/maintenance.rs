@@ -3,6 +3,10 @@
 //! an abandoned upload stops counting against Tenant storage. It also resumes
 //! the assembly of every fully received upload no assembly finished, such as
 //! one whose replica stopped while it copied.
+//!
+//! Expired blob reservations are released by a loop of their own ([`release`]),
+//! because that one deletes objects and the sweeps here must not wait for the
+//! object store.
 use super::repository::{UPLOADS, col, idle};
 use crate::{Result, store::Store};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
@@ -10,8 +14,7 @@ use chrono::Utc;
 use reinhardt::db::backends::TransactionExecutor as _;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockBehavior, LockType, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use std::time::Duration;
 
@@ -19,29 +22,57 @@ const MAINTENANCE: TenancyScope =
 	TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
 /// Uploads removed per statement, so one sweep never holds a long lock.
 const BATCH: u64 = 256;
-/// Expired uploads are swept at this interval once their transfers end.
+/// Both loops run at this interval. Expired uploads are swept once their
+/// transfers end.
 const SWEEP: Duration = Duration::from_secs(60);
+/// How long after its start one page of expired reservations may still start to
+/// delete an object. The next page is released after that.
+const DELETES: Duration = Duration::from_secs(60);
 
-pub(crate) async fn run(
+/// Releases expired blob reservations, every page of them in one pass: a
+/// writer that gives up expires a whole chunk at once, far more than one page.
+pub(crate) async fn release(
 	store: Store,
 	mut stopping: tokio::sync::watch::Receiver<bool>,
 ) -> crate::Result<()> {
 	let mut after = None;
 	while !*stopping.borrow() {
-		match store.capabilities.reap_transfers(&store.pool, after).await {
-			Ok(next) => after = next,
-			Err(error) => tracing::warn!(%error, "expired blob transfer sweep failed"),
+		loop {
+			match store
+				.capabilities
+				.reap_transfers(&store.pool, after, DELETES)
+				.await
+			{
+				Ok(next) => after = next,
+				Err(error) => {
+					tracing::warn!(%error, "expired blob transfer sweep failed");
+					break;
+				}
+			}
+			if after.is_none() || *stopping.borrow() {
+				break;
+			}
 		}
+		tokio::select! {
+			_ = stopping.changed() => {},
+			_ = tokio::time::sleep(SWEEP) => {},
+		}
+	}
+	Ok(())
+}
+
+pub(crate) async fn run(
+	store: Store,
+	mut stopping: tokio::sync::watch::Receiver<bool>,
+) -> crate::Result<()> {
+	while !*stopping.borrow() {
 		if let Err(error) = sweep(&store).await {
 			tracing::warn!(%error, "expired upload sweep failed");
 		}
 		if let Err(error) = resume_assemblies(&store).await {
 			tracing::warn!(%error, "unassembled upload sweep failed");
 		}
-		tokio::select! {
-			_ = stopping.changed() => {},
-			_ = tokio::time::sleep(SWEEP) => {},
-		}
+		let _ = tokio::time::timeout(SWEEP, stopping.changed()).await;
 	}
 	Ok(())
 }
@@ -59,27 +90,28 @@ pub(crate) async fn sweep(store: &Store) -> Result<u64> {
 			.and_where(col("expires_at").lte(Expr::value(now)))
 			.and_where(idle())
 			.limit(BATCH)
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked)
 			.to_owned();
 		// Recheck after locking, in a fresh statement snapshot. A transfer
 		// admitted just before the lock may now protect the parts.
 		let count = store
 			.pool
 			.atomic(&MAINTENANCE, async |tx| {
-				#[derive(serde::Deserialize)]
-				struct Candidate {
-					id: uuid::Uuid,
-				}
-				let candidates = super::repository::rows::<Candidate>(tx, &expired).await?;
+				let candidates = crate::database::lock_order::locked_ids(
+					tx,
+					crate::database::lock_order::LockResource::CoreTusUploads,
+					vec![crate::database::lock_order::LockKey::All],
+					crate::database::lock_order::LockMode::Update,
+					Some(crate::database::lock_order::NonBlocking::SkipLocked),
+					expired,
+					"id",
+				)
+				.await?;
 				if candidates.is_empty() {
 					return Ok(0);
 				}
 				let (sql, values) = Query::delete()
 					.from_table(Alias::new(UPLOADS))
-					.and_where(
-						col("id").is_in(candidates.into_iter().map(|row| Expr::value(row.id))),
-					)
+					.and_where(col("id").is_in(candidates.into_iter().map(Expr::value)))
 					.and_where(col("expires_at").lte(Expr::value(now)))
 					.and_where(idle())
 					.build(PostgresQueryBuilder);

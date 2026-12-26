@@ -212,8 +212,12 @@ pub fn settle_next(
 				let reason = HandBackReason::RunLeftSettleWait;
 				slot.state = SettleRequestState::HandedBack { reason };
 				SettleRequestEffect::ForgetRequest
-			} else if run_control == RunControl::Cancelled {
-				let reason = HandBackReason::ControlCancelled;
+			} else if run_control != RunControl::Active {
+				let reason = if run_control == RunControl::Cancelled {
+					HandBackReason::ControlCancelled
+				} else {
+					HandBackReason::AuthorityChanged
+				};
 				slot.state = SettleRequestState::HandedBack { reason };
 				SettleRequestEffect::HandBackToWorker {
 					request_id: slot.request_id,

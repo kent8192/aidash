@@ -1,5 +1,14 @@
 use super::*;
 use rstest::rstest;
+
+fn fault(error: Error) -> PodFault {
+	match &error {
+		Error::ToolRefused(refusal) => refusal.pod_fault().cloned(),
+		_ => None,
+	}
+	.expect("a typed patch fault")
+}
+
 #[test]
 fn strict_grammar_accepts_add_update_and_delete_in_one_batch() {
 	let edits=parse("*** Begin Patch\n*** Add File: new.txt\n+new\n*** Update File: existing.txt\n@@\n-old\n+changed\n*** Delete File: obsolete.txt\n*** End Patch").unwrap();
@@ -21,10 +30,7 @@ fn strict_grammar_accepts_add_update_and_delete_in_one_batch() {
 #[case("*** Begin Patch\n*** Add File: file.txt\ntext\n*** End Patch")]
 #[case("*** Begin Patch\n*** Update File: file.txt\n@@\n*** End Patch")]
 fn malformed_grammar_is_rejected(#[case] input: &str) {
-	assert_eq!(
-		parse(input).err().unwrap().to_string(),
-		"INVALID_PATCH_GRAMMAR"
-	);
+	assert_eq!(fault(parse(input).err().unwrap()), PodFault::PatchGrammar);
 }
 #[test]
 fn repeated_paths_cannot_bypass_batch_preconditions() {
@@ -33,7 +39,12 @@ fn repeated_paths_cannot_bypass_batch_preconditions() {
 	)
 	.err()
 	.unwrap();
-	assert_eq!(error.to_string(), "DUPLICATE_PATCH_PATH");
+	assert_eq!(
+		fault(error),
+		PodFault::DuplicatePatchPath {
+			path: "file.txt".into()
+		}
+	);
 }
 #[test]
 fn unmatched_hunks_reject_the_whole_update() {
@@ -66,8 +77,8 @@ fn parse_delete_only_accepts_single_and_multiple_deletes() {
 #[case("*** Begin Patch\n*** Delete File: dead.bin\n*** Add File: sneaked.txt\n+x\n*** End Patch")]
 fn parse_delete_only_rejects_any_add_or_update(#[case] input: &str) {
 	let error = parse_delete_only(input).unwrap_err();
-	assert!(
-		error.to_string().starts_with("PATCH_DELETE_ONLY_REQUIRED:"),
-		"{error}"
-	);
+	assert!(matches!(
+		fault(error),
+		PodFault::PatchDeleteOnlyRequired { .. }
+	));
 }

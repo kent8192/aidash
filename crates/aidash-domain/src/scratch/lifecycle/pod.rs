@@ -149,6 +149,7 @@ impl Pod {
 		self.node = None;
 		self.ready = false;
 		self.lease_expires_at = None;
+		self.stop_at = None;
 		effects.ended = true;
 	}
 
@@ -175,6 +176,26 @@ impl Pod {
 			effects.commands.push(Command::StopPod {
 				pod_generation: self.generation,
 			});
+		}
+	}
+
+	/// Bind a base-update stop deadline to the live incarnation without ever
+	/// extending an earlier deadline, and drain immediately when due.
+	pub(super) fn schedule_stop(
+		&mut self,
+		stop_at: DateTime<Utc>,
+		now: DateTime<Utc>,
+		effects: &mut PodEffects,
+	) {
+		if !self.state.live() {
+			return;
+		}
+		self.stop_at = Some(match self.stop_at {
+			Some(existing) => existing.min(stop_at),
+			None => stop_at,
+		});
+		if self.stop_at.is_some_and(|at| at <= now) {
+			self.drain(effects);
 		}
 	}
 
@@ -312,6 +333,20 @@ impl Pod {
 		let mut effects = PodEffects::default();
 		if pod.task_id.is_none() {
 			pod.drain(&mut effects);
+		}
+		(pod, effects.commands)
+	}
+
+	/// Schedule or immediately start a base-update drain for a Warm Pod.
+	pub fn schedule_warm_stop(
+		&self,
+		stop_at: DateTime<Utc>,
+		now: DateTime<Utc>,
+	) -> (Self, Vec<Command>) {
+		let mut pod = self.clone();
+		let mut effects = PodEffects::default();
+		if pod.task_id.is_none() {
+			pod.schedule_stop(stop_at, now, &mut effects);
 		}
 		(pod, effects.commands)
 	}
@@ -457,5 +492,55 @@ mod tests {
 		);
 		assert_eq!(pod.state, PodState::Stopped);
 		assert!(matches!(commands[..], [Command::ForgetPod]));
+	}
+
+	#[test]
+	fn base_update_deadline_cannot_extend_and_requires_confirmed_stop_before_replacement() {
+		let mut pod = running();
+		let start = DateTime::UNIX_EPOCH;
+		let deadline = start + Duration::seconds(86400);
+		let mut effects = PodEffects::default();
+		pod.schedule_stop(deadline, start, &mut effects);
+		assert_eq!(pod.state, PodState::Running);
+		assert_eq!(pod.stop_at, Some(deadline));
+		assert!(effects.commands.is_empty());
+
+		// A later publish cannot push the scheduled stop past the original deadline.
+		let mut effects = PodEffects::default();
+		pod.schedule_stop(
+			deadline + Duration::seconds(3600),
+			start + Duration::seconds(60),
+			&mut effects,
+		);
+		assert_eq!(pod.stop_at, Some(deadline));
+		assert!(effects.commands.is_empty());
+
+		// Reaching the original deadline drains a Pod whose lease still runs and
+		// emits StopPod.
+		pod.lease_expires_at = Some(deadline + Duration::seconds(60));
+		let mut effects = PodEffects::default();
+		pod.tick(deadline, &mut effects);
+		assert_eq!(pod.state, PodState::Draining);
+		assert!(matches!(
+			effects.commands[..],
+			[Command::StopPod { pod_generation }] if pod_generation == NonZeroU64::MIN
+		));
+		assert!(!pod.quiet());
+		assert!(pod.place(Uuid::nil()).is_err());
+
+		// Only confirmed termination completes the stop and allows replacement.
+		let mut effects = PodEffects::default();
+		pod.observe(
+			Some(pod.generation),
+			&ObservationKind::TerminationConfirmed { uid: "u1".into() },
+			deadline,
+			&mut effects,
+		);
+		assert_eq!(pod.state, PodState::Stopped);
+		assert_eq!(pod.stop_at, None);
+		assert!(pod.quiet());
+		assert_eq!(pod.generation.get(), 2);
+		assert!(pod.place(Uuid::nil()).is_ok());
+		assert_eq!(pod.state, PodState::Provisioning);
 	}
 }

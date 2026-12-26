@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{Event, Message, Task, TaskStatus, Thread};
 use async_trait::async_trait;
 use chrono::Utc;
@@ -64,12 +65,6 @@ fn event(kind: &str, data: Value) -> Event {
 		created_at: Utc::now(),
 	}
 }
-fn entry(id: &str, version: &str) -> Entry {
-	serde_json::from_value(
-		json!({"id":id,"version":version,"kind":"agent","name":{},"description":{}}),
-	)
-	.unwrap()
-}
 type LegacyLookup = (Option<Uuid>, Option<String>, Option<String>);
 type RecordedSources = (ReadMembership, Uuid, Vec<(String, Uuid)>);
 struct Scope {
@@ -81,7 +76,6 @@ struct Scope {
 	thread_runs: Vec<Uuid>,
 	lookups: Vec<LegacyLookup>,
 	records: Vec<RecordedSources>,
-	registry: Vec<(Uuid, Vec<String>, Vec<String>)>,
 	fail: Option<&'static str>,
 	semantic_failure: Option<Failure>,
 	semantic_denied: bool,
@@ -106,7 +100,6 @@ fn scope() -> Scope {
 		thread_runs: vec![],
 		lookups: vec![],
 		records: vec![],
-		registry: vec![],
 		fail: None,
 		semantic_failure: None,
 		semantic_denied: false,
@@ -181,16 +174,6 @@ impl ReadJournalScope for Scope {
 		self.records.push((membership, thread, sources.to_vec()));
 		Ok(())
 	}
-	async fn record_registry(
-		&mut self,
-		run: Uuid,
-		ids: Vec<String>,
-		versions: Vec<String>,
-	) -> Result<()> {
-		self.touch("registry_commit")?;
-		self.registry.push((run, ids, versions));
-		Ok(())
-	}
 }
 #[async_trait]
 impl GrantJournalScope for Scope {
@@ -198,7 +181,7 @@ impl GrantJournalScope for Scope {
 		assert_eq!(grant, Uuid::from_u128(8));
 		self.touch("semantic")?;
 		if self.semantic_denied {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		if let Some(failure) = self.semantic_failure {
 			return Err(Error::RemoteSemantic(failure));
@@ -284,7 +267,7 @@ async fn conflicting_local_and_remote_membership_denies_before_any_journal_io(mu
 	scope.grant = Some(Uuid::from_u128(8));
 	assert!(matches!(
 		track_snapshot(&mut scope, &snapshot()).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(scope.calls.is_empty());
 }
@@ -569,55 +552,6 @@ async fn membership_errors_cannot_return_a_completed_disclosure(
 	assert_eq!(scope.calls.last(), Some(&fail));
 }
 #[rstest]
-#[tokio::test]
-async fn registry_membership_keeps_id_version_pairs_and_duplicate_input_order(mut scope: Scope) {
-	let entries = vec![
-		entry("z", "2.0.0"),
-		entry("a", "1.0.0"),
-		entry("z", "2.0.0"),
-	];
-	track_registry(&mut scope, &entries).await.unwrap();
-	assert_eq!(
-		scope.registry,
-		vec![(
-			Uuid::from_u128(42),
-			vec!["z".into(), "a".into(), "z".into()],
-			vec!["2.0.0".into(), "1.0.0".into(), "2.0.0".into()]
-		)]
-	);
-}
-#[rstest]
-#[case::deployment_administrator(None, None, false)]
-#[case::grant(None, Some(Uuid::from_u128(8)), false)]
-#[case::run(Some(Uuid::from_u128(42)), None, true)]
-#[case::both(Some(Uuid::from_u128(42)), Some(Uuid::from_u128(8)), true)]
-#[tokio::test]
-async fn registry_tracking_preserves_its_local_run_only_contract(
-	mut scope: Scope,
-	#[case] run: Option<Uuid>,
-	#[case] grant: Option<Uuid>,
-	#[case] committed: bool,
-) {
-	scope.run = run;
-	scope.grant = grant;
-	track_registry(&mut scope, &[]).await.unwrap();
-	assert_eq!(scope.registry.len(), usize::from(committed));
-	assert_eq!(scope.calls.len(), usize::from(committed));
-}
-#[rstest]
-#[tokio::test]
-async fn registry_write_failure_retains_its_error_identity(mut scope: Scope) {
-	scope.fail = Some("registry_commit");
-	let Error::Port(error) = track_registry(&mut scope, &[entry("a", "1.0.0")])
-		.await
-		.unwrap_err()
-	else {
-		panic!("expected opaque error");
-	};
-	assert!(error.is::<std::io::Error>());
-	assert!(scope.registry.is_empty());
-}
-#[rstest]
 #[case::policy(true, None)]
 #[case::invalidated(false, Some(Failure::Invalidated))]
 #[tokio::test]
@@ -800,7 +734,7 @@ async fn empty_child_page_keeps_the_existing_no_commit_boundary_even_with_confli
 	assert!(scope.calls.is_empty());
 	assert!(matches!(
 		track_tasks(&mut scope, Uuid::from_u128(1), &[Uuid::from_u128(2)]).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(scope.calls.is_empty());
 }

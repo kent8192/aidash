@@ -4,9 +4,9 @@
 use super::super::interventions;
 use super::{CardHead, Store, TenancyScope, native};
 use crate::{Error, Result};
+use aidash_domain::agent_result::{NoticeText, TeamNotice};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -32,13 +32,20 @@ pub(super) fn recipient_run(
 pub(crate) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Result<bool> {
 	let mut tx = store.pool.begin(scope).await?;
 	let Some(tenant) = scope.tenant_name() else {
-		return Err(Error::Forbidden);
+		return Err(Error::Internal(
+			"a settling Card has no Tenant scope".into(),
+		));
 	};
 	crate::authorization::Authorization::load(&mut tx, tenant.as_str()).await?;
 	crate::transactions::gate::read_in(&mut tx).await?;
-	let open = CardHead::lock(&mut *tx, card).await?
-		&& native::query_scalar::<bool>(
-			&Query::select()
+	let open = CardHead::lock_ordered(&mut *tx, card).await?
+		&& crate::database::lock_order::scalar_optional::<bool>(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(card)],
+			crate::database::lock_order::LockMode::Share,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			Query::select()
 				.expr(
 					Expr::col("closed_at")
 						.is_null()
@@ -46,15 +53,17 @@ pub(crate) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Res
 				)
 				.from("threads")
 				.and_where(Expr::col("id").eq(Expr::value(card)))
-				.lock(LockType::Share)
-				.lock_behavior(LockBehavior::Nowait)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.scalar_optional(&mut *tx)
 		.await?
 		.unwrap_or(false);
-	let rows = native::query(
-		&Query::select()
+	let rows = crate::database::lock_order::query_all(
+		&mut *tx,
+		crate::database::lock_order::LockResource::CardInterventionRequests,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		Query::select()
 			.columns(
 				[
 					"id",
@@ -72,11 +81,10 @@ pub(crate) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Res
 			.order_by("run_id", Order::Asc)
 			.order_by("generation", Order::Desc)
 			.order_by("change_kind", Order::Desc)
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		None,
+		None,
 	)
-	.fetch_all(&mut *tx)
 	.await?;
 	if rows.is_empty() {
 		return Ok(false);
@@ -174,7 +182,12 @@ pub(crate) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Res
 	{
 		// Reserve the FK parent before inbox admission. Any conflict rolls the
 		// entire turn back, including provisional receipts.
-		crate::apps::execution::models::RunInput::reserve_recipient(&mut *tx, recipient).await?;
+		crate::apps::execution::models::RunInput::reserve_recipient(
+			&mut *tx,
+			recipient,
+			crate::database::lock_order::LockMode::KeyShare,
+		)
+		.await?;
 		crate::apps::identity::models::AuthorizationRunRead::lock_source_in(
 			&mut *tx, recipient, card,
 		)
@@ -192,10 +205,10 @@ pub(crate) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Res
 			"team-notice:intervention:{recipient}:{}",
 			batch[0].intervention_id
 		);
-		let content = format!(
-			"Open interventions. Read task_plan_read for affected participants. {}",
-			serde_json::to_string(&batch)?
-		);
+		let content: [NoticeText; 2] = [
+			TeamNotice::InterventionsOpen.into(),
+			NoticeText::records(serde_json::to_string(&batch)?),
+		];
 		crate::authorization::execution::conductor::work_queues::deliver_notice_in(
 			store, &mut *tx, recipient, &content, key, None, None,
 		)

@@ -316,7 +316,7 @@ impl Model for RunJournalConductorModel {
 
 	fn properties(&self) -> Vec<Property<Self>> {
 		vec![
-			Property::always(
+			Property::<Self>::always(
 				"Property 1: no resolvable Intervention remains unnotified in quiescent states",
 				|_, s| {
 					if s.has_undelivered_open() {
@@ -330,15 +330,15 @@ impl Model for RunJournalConductorModel {
 					}
 				},
 			),
-			Property::always(
+			Property::<Self>::always(
 				"Property 2: same unresolved Intervention never repeatedly wakes Conductor",
 				|_, s| !s.duplicate_wake && s.wake_counts.iter().all(|(_, count)| *count <= 1),
 			),
-			Property::always(
+			Property::<Self>::always(
 				"Property 3: delayed cancel or resolution never overwrites newer human stop",
 				|_, s| !s.overwrote_human_stop && !s.stale_resolve_cleared_newer,
 			),
-			Property::sometimes(
+			Property::<Self>::sometimes(
 				"successor Conductor receives open Intervention summary exactly once",
 				|_, s| {
 					s.conductor == 1
@@ -346,7 +346,7 @@ impl Model for RunJournalConductorModel {
 							.is_some_and(|g| s.delivered_notices.contains(&(1, g)))
 				},
 			),
-			Property::sometimes(
+			Property::<Self>::sometimes(
 				"human SafetyStop survives delayed subnode cancellation",
 				|_, s| {
 					s.control_source == 2

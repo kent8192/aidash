@@ -24,6 +24,9 @@ impl Ending {
 	}
 }
 
+/// How long the board keeps an ended Card.
+pub const RECENT_DAYS: i64 = 30;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "KanbanColumn")]
@@ -129,6 +132,11 @@ pub struct Card {
 	/// How the Thread uses its Playbooks, or `null` when it uses none
 	/// (contract section 8). It is the same object the plan view carries.
 	pub playbooks: Option<super::playbooks::PlaybookView>,
+	/// True when any Deliverable produced under this Card's Root Task has a
+	/// confirmed Deliverable Taint, including on already-closed Roots
+	/// (ADR 0173, ADR 0253, #1510). Never auto-reopens the closed Thread.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub has_tainted_deliverables: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]

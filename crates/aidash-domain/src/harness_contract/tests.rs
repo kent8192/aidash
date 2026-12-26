@@ -37,7 +37,7 @@ fn structured3_matches_the_specified_text_without_instructions() {
 		&[],
 		"",
 	);
-	assert_eq!(text, STRUCTURED3_EXPECTED);
+	assert_eq!(text, format!("{STRUCTURED3_EXPECTED}\n\n{RESULT_STATUSES}"));
 }
 
 #[test]
@@ -51,7 +51,7 @@ fn structured3_places_agent_instructions_after_the_contract() {
 	);
 	assert_eq!(
 		text,
-		format!("{STRUCTURED3_EXPECTED}\n\n# Agent instructions\n\nWork")
+		format!("{STRUCTURED3_EXPECTED}\n\n{RESULT_STATUSES}\n\n# Agent instructions\n\nWork")
 	);
 }
 
@@ -64,7 +64,7 @@ fn structured_omits_the_heading_for_whitespace_instructions() {
 		&[],
 		"",
 	);
-	assert_eq!(text, STRUCTURED3_EXPECTED);
+	assert_eq!(text, format!("{STRUCTURED3_EXPECTED}\n\n{RESULT_STATUSES}"));
 }
 
 #[test]
@@ -86,7 +86,7 @@ fn structured3_puts_agent_instructions_before_skill_bodies_and_index() {
 		index,
 	);
 	let expected = format!(
-		"{STRUCTURED3_EXPECTED}\n\n# Agent instructions\n\nWork\n{}\n{}\n\n{index}{}",
+		"{STRUCTURED3_EXPECTED}\n\n{RESULT_STATUSES}\n\n# Agent instructions\n\nWork\n{}\n{}\n\n{index}{}",
 		fragments[1].1, fragments[2].1, fragments[0].1
 	);
 	assert_eq!(text, expected);
@@ -106,7 +106,10 @@ fn versions_serialize_as_plain_strings_and_reject_unknown() {
 	assert!(serde_json::from_str::<HarnessContract>("\"structured@1\"").is_err());
 	assert!(serde_json::from_str::<HarnessContract>("\"structured@2\"").is_err());
 	assert!(serde_json::from_str::<HarnessContract>("\"2\"").is_err());
-	assert_eq!(HarnessContract::default(), HarnessContract::Structured4);
+	assert_eq!(
+		HarnessContract::from_omitted(),
+		HarnessContract::Structured4
+	);
 }
 
 #[test]
@@ -181,7 +184,7 @@ fn empty_standing_keeps_every_version_byte_identical() {
 			&[],
 			"",
 		),
-		STRUCTURED3_EXPECTED
+		format!("{STRUCTURED3_EXPECTED}\n\n{RESULT_STATUSES}")
 	);
 }
 
@@ -197,7 +200,7 @@ fn structured3_renders_nonempty_standing_before_agent_instructions() {
 	assert_eq!(
 		text,
 		format!(
-			"{STRUCTURED3_EXPECTED}\n\n# Tenant instructions\n\nT-RULE\n\n# Agent instructions\n\nWork"
+			"{STRUCTURED3_EXPECTED}\n\n{RESULT_STATUSES}\n\n# Tenant instructions\n\nT-RULE\n\n# Agent instructions\n\nWork"
 		)
 	);
 }

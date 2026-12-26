@@ -1,8 +1,12 @@
 //! Operation records and fenced updates retain the original database expressions.
 use crate::apps::execution::capabilities::services::sessions;
-use crate::{Error, Result, authorization::access::Access};
+use crate::{
+	Error, Result,
+	authorization::access::Access,
+	database::lock_order::{self, LockKey, LockMode, LockResource},
+};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	SimpleExpr,
 };
 use serde_json::Value;
@@ -51,8 +55,17 @@ pub(crate) async fn get(access: &mut Access, id: Uuid) -> Result<Operation> {
 	{
 		let query_bind_1 = id;
 		let query_bind_2 = &access.identity.tenant;
-		crate::database::native::query_as(
-			&sessions::select("core_operations")
+		// An accepted operation is read back after its Scratch Space was locked,
+		// which ranks later (ADR 0256). Nobody else sees that row yet.
+		let key = [LockKey::Uuid(query_bind_1)];
+		let behavior = lock_order::late(&mut access.tx, LockResource::CoreOperations, &key);
+		lock_order::queries::query_optional_as(
+			&mut **access.tx,
+			LockResource::CoreOperations,
+			key.into(),
+			LockMode::NoKeyUpdate,
+			behavior,
+			sessions::select("core_operations")
 				.and_where(
 					reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
 						SimpleExpr::CustomWithExpr(
@@ -69,10 +82,8 @@ pub(crate) async fn get(access: &mut Access, id: Uuid) -> Result<Operation> {
 						),
 					),
 				)
-				.lock(LockType::NoKeyUpdate)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.fetch_optional(&mut **access.tx)
 		.await?
 	}
 	.ok_or_else(|| Error::NotFound("operation unavailable".into()))
@@ -177,10 +188,9 @@ pub(crate) mod reconciliation;
 pub(crate) mod pod_sessions;
 pub(crate) mod pods;
 mod processing;
-mod read_recheck;
+pub(crate) mod read_recheck;
 pub(crate) mod remote_tools;
 #[cfg(test)]
 pub(crate) use read_recheck::stop_pending_run_with_runner;
-mod stopped_logs;
 
 mod pod_usage;

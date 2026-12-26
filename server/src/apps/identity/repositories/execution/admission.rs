@@ -1,7 +1,7 @@
 //! Inference admission and usage attribution under the current execution authority.
 use crate::{
-	Error, Result as NativeResult,
-	apps::identity::services::access::Access,
+	Error,
+	apps::identity::services::execution::AuthoritySlot,
 	domain::Run,
 	federation::Federation,
 	generation::{
@@ -18,7 +18,7 @@ use uuid::Uuid;
 pub(crate) struct Admissions<'a> {
 	pub(crate) store: &'a Store,
 	pub(crate) remote: Option<&'a Federation>,
-	pub(crate) access: &'a Arc<RwLock<Access>>,
+	pub(crate) access: &'a Arc<RwLock<AuthoritySlot>>,
 	pub(crate) run: &'a Run,
 	/// Home admission purpose; local calls capture their generated ancestors.
 	pub(crate) purpose: Purpose,
@@ -28,24 +28,16 @@ impl InferenceAdmissionRepository<InferenceReservation> for Admissions<'_> {
 	fn remote(&self) -> bool {
 		self.remote.is_some()
 	}
-	async fn suspend(&self) -> Result<()> {
-		let result: NativeResult<()> = async {
-			let mut access = self.access.write().await;
-			if access.tx.is_active() {
-				access.suspend().await?;
-			}
-			Ok(())
-		}
-		.await;
-		result.map_err(Into::into)
-	}
 	async fn admit_remote(
 		&self,
 		attempt: Uuid,
 		digest: String,
 		summary: bool,
 	) -> Result<InferenceReservation> {
-		let federation = self.remote.ok_or(Error::Forbidden)?;
+		let federation = self.remote.ok_or_else(|| {
+			Error::Internal("a remote reservation was asked for a Run that is not remote".into())
+		})?;
+		self.access.write().await.release().await?;
 		protocol::admit(
 			federation,
 			self.run,
@@ -62,8 +54,9 @@ impl InferenceAdmissionRepository<InferenceReservation> for Admissions<'_> {
 		.map_err(Into::into)
 	}
 	async fn local_attribution(&self, attempt: Uuid) -> Result<Option<InferenceReservation>> {
-		let mut access = self.access.write().await;
-		crate::generation::budget::capture(&mut access, self.store, self.run.id, attempt)
+		let mut slot = self.access.write().await;
+		let access = slot.active_mut()?;
+		crate::generation::budget::capture(access, self.store, self.run.id, attempt)
 			.await
 			.map(|reservation| reservation.map(InferenceReservation::Local))
 			.map_err(Into::into)

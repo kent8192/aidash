@@ -1,12 +1,23 @@
 use super::*;
+use crate::outside_tx::Within;
 use crate::ports::registry::workbench::profile::ProfileDraftScope;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::registry::{EntityRef, workbench::Draft};
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
+use futures_util::future::BoxFuture;
 use rstest::rstest;
 use serde_json::{Value, json};
-use std::sync::Mutex;
+use std::{marker::PhantomData, sync::Mutex};
 use uuid::Uuid;
+
+async fn list(repository: &Repository, query: ProfileQuery) -> Result<Vec<ProfileSummary>> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::list(repository, outside, query).await,
+	))
+	.await
+}
 #[derive(Default)]
 struct State {
 	active: bool,
@@ -117,11 +128,34 @@ impl ProfileRepository for Repository {
 	fn principal(&self) -> Principal {
 		self.principal.clone()
 	}
-	async fn begin_draft(&self) -> Result<Box<dyn ProfileDraftScope + '_>> {
-		let mut s = self.state.lock().unwrap();
-		s.active = true;
-		s.calls.push("begin");
-		Ok(Box::new(Scope(self)))
+	fn with_draft<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn ProfileDraftScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			{
+				let mut s = self.state.lock().unwrap();
+				s.active = true;
+				s.calls.push("begin");
+			}
+			let mut scope = Scope(self);
+			let result = work(&mut scope, PhantomData).await;
+			if result.is_ok() {
+				let mut s = self.state.lock().unwrap();
+				s.committed = true;
+				s.calls.push("commit");
+			}
+			drop(scope);
+			result
+		})
 	}
 	async fn page(&self, tenant: &str) -> Result<Vec<TestProfile>> {
 		assert_eq!(tenant, "tenant");
@@ -144,7 +178,7 @@ impl ProfileRepository for Repository {
 		assert_eq!(tenant, "tenant");
 		self.state.lock().unwrap().calls.push("administered");
 		if !self.authorized {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(vec![profile("allowed", true, json!([rule()]))])
 	}
@@ -152,7 +186,7 @@ impl ProfileRepository for Repository {
 		assert_eq!((tenant, id), ("tenant", "profile"));
 		self.state.lock().unwrap().calls.push("authorize");
 		if !self.authorized {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(())
 	}
@@ -173,7 +207,7 @@ impl ProfileRepository for Repository {
 		s.calls.push("save");
 		// The repository decides `workbench.test_profile.update` with the write.
 		if !self.authorized {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		if input.expected_revision != self.revision {
 			return Err(Error::Conflict("test profile changed".into()));
@@ -227,14 +261,8 @@ impl ProfileDraftScope for Scope<'_> {
 		if self.0.authorized {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		}
-	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		let mut s = self.0.state.lock().unwrap();
-		s.committed = true;
-		s.calls.push("commit");
-		Ok(())
 	}
 }
 #[rstest]
@@ -275,11 +303,11 @@ async fn a_deployment_administrator_reads_and_writes_no_test_profile() {
 			}
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
 	assert!(matches!(
 		administered(&r, "tenant".into(), None).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
 	assert!(matches!(
 		put(
@@ -290,7 +318,7 @@ async fn a_deployment_administrator_reads_and_writes_no_test_profile() {
 			input()
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
 	assert!(r.state.lock().unwrap().calls.is_empty());
 }
@@ -327,7 +355,7 @@ async fn a_subject_writes_no_other_tenants_profile_and_reads_nothing_first() {
 	let config = Configuration::new();
 	assert!(matches!(
 		put(&r, &config, "tenant".into(), "profile".into(), input()).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(r.state.lock().unwrap().calls.is_empty());
 	assert!(config.reads.lock().unwrap().is_empty());

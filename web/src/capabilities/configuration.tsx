@@ -72,6 +72,7 @@ type Reference = Omit<ReferenceBinding, "path"> & {
   pages_without_text?: number[];
   skipped_pages?: number[];
   extraction_reason?: string | null;
+  extraction_attempt?: number | null;
   page_count?: number | null;
 };
 export function OriginalReferences({
@@ -176,6 +177,13 @@ export function OriginalReferences({
           {pagesWithoutTextNotice(r.pages_without_text, r.page_count, ja) && (
             <Hint role="status">
               {pagesWithoutTextNotice(r.pages_without_text, r.page_count, ja)}
+            </Hint>
+          )}
+          {r.extraction_attempt && (
+            <Hint role="status">
+              {ja
+                ? `読み取りをやり直しています（${r.extraction_attempt}/3）`
+                : `Reading the document again (${r.extraction_attempt}/3)`}
             </Hint>
           )}
           {r.extraction_reason && (

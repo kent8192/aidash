@@ -6,6 +6,7 @@ use crate::{
 		visibility::GenerationVisibility,
 	},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{entities::Task, policy::Resource};
 use async_trait::async_trait;
 use rstest::rstest;
@@ -174,15 +175,61 @@ impl GenerationReads for Repository {
 			subject: matches!(self.principal, Principal::Subject { .. }),
 		}))
 	}
-	async fn begin_subject(&self) -> Result<Box<dyn GenerationReadScope>> {
-		let mut state = self.state.lock().unwrap();
-		state.calls.push("begin".into());
-		state.active += 1;
-		Ok(Box::new(Scope {
-			state: self.state.clone(),
-			completed: false,
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn GenerationReadScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			outside.assert_current_task("GenerationReads::with_scope");
+			let mut scope = {
+				let mut state = self.state.lock().unwrap();
+				state.calls.push("begin".into());
+				state.active += 1;
+				Scope {
+					state: self.state.clone(),
+					completed: false,
+				}
+			};
+			let result = work(&mut scope, std::marker::PhantomData).await;
+			scope.finish(result)
+		})
 	}
+}
+async fn list(repository: &dyn GenerationReads, tenant: &str) -> Result<Vec<Request>> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::list(outside, repository, tenant).await,
+	))
+	.await
+}
+async fn history(repository: &dyn GenerationReads, tenant: &str, id: Uuid) -> Result<Vec<History>> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::history(outside, repository, tenant, id).await,
+	))
+	.await
+}
+async fn usage(repository: &dyn GenerationReads, tenant: &str, id: Uuid) -> Result<Usage> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::usage(outside, repository, tenant, id).await,
+	))
+	.await
+}
+async fn specification(repository: &dyn GenerationReads, tenant: &str, id: Uuid) -> Result<Spec> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::specification(outside, repository, tenant, id).await,
+	))
+	.await
 }
 #[async_trait]
 impl GenerationVisibility for Scope {
@@ -235,24 +282,6 @@ impl GenerationReadScope for Scope {
 		self.point("specification")?;
 		Ok(self.state.lock().unwrap().document.clone())
 	}
-	async fn finish_requests(
-		mut self: Box<Self>,
-		result: Result<Vec<Request>>,
-	) -> Result<Vec<Request>> {
-		self.finish(result)
-	}
-	async fn finish_history(
-		mut self: Box<Self>,
-		result: Result<Vec<History>>,
-	) -> Result<Vec<History>> {
-		self.finish(result)
-	}
-	async fn finish_usage(mut self: Box<Self>, result: Result<Usage>) -> Result<Usage> {
-		self.finish(result)
-	}
-	async fn finish_specification(mut self: Box<Self>, result: Result<Spec>) -> Result<Spec> {
-		self.finish(result)
-	}
 }
 
 #[rstest]
@@ -275,7 +304,7 @@ async fn subject_scan_skips_denied_rows_and_stops_after_200_visible_requests_und
 	);
 	let calls = repo.calls();
 	assert_eq!(&calls[..2], ["pages", "begin"]);
-	assert_eq!(&calls[calls.len() - 2..], ["finish", "pages.drop"]);
+	assert_eq!(&calls[calls.len() - 2..], ["pages.drop", "finish"]);
 	let state = repo.state.lock().unwrap();
 	assert_eq!((state.active, state.commits, state.rollbacks), (0, 1, 0));
 }
@@ -284,11 +313,14 @@ async fn subject_scan_skips_denied_rows_and_stops_after_200_visible_requests_und
 async fn a_deployment_administrator_reads_no_generation_request() {
 	let repo = Repository::new(false);
 	repo.seed(5);
-	assert!(matches!(list(&repo, "tenant").await, Err(Error::Forbidden)));
+	assert!(matches!(
+		list(&repo, "tenant").await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
+	));
 	for operation in ["history", "usage", "specification"] {
 		assert!(matches!(
 			detail(&repo, "tenant", operation).await,
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 		));
 	}
 	assert!(!repo.calls().contains(&"begin".into()));
@@ -313,7 +345,10 @@ async fn all_denied_pages_exhaust_without_repeating_or_skipping_a_cursor() {
 #[tokio::test]
 async fn cross_tenant_list_acquires_the_existing_page_owner_without_querying_rows_or_authority() {
 	let repo = Repository::new(true);
-	assert!(matches!(list(&repo, "other").await, Err(Error::Forbidden)));
+	assert!(matches!(
+		list(&repo, "other").await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+	));
 	assert_eq!(repo.calls(), vec!["pages", "pages.drop"]);
 }
 #[rstest]
@@ -336,7 +371,7 @@ async fn page_failure_finishes_and_rolls_back_the_same_subject_scope() {
 	);
 	assert_eq!(
 		repo.calls(),
-		vec!["pages", "begin", "page:0", "finish", "pages.drop"]
+		vec!["pages", "begin", "page:0", "pages.drop", "finish"]
 	);
 	let state = repo.state.lock().unwrap();
 	assert_eq!((state.active, state.commits, state.rollbacks), (0, 0, 1));
@@ -355,7 +390,7 @@ async fn cancellation_releases_page_owner_and_subject_scope_without_success_audi
 	assert_eq!((state.active, state.commits, state.rollbacks), (0, 0, 1));
 	assert_eq!(
 		&state.calls[state.calls.len() - 2..],
-		["scope.drop", "pages.drop"]
+		["pages.drop", "scope.drop"]
 	);
 }
 async fn detail(repo: &Repository, tenant: &str, operation: &str) -> Result<()> {
@@ -380,7 +415,7 @@ async fn direct_subject_detail_requires_current_visibility_before_any_ledger_rea
 	repo.state.lock().unwrap().denied.insert(Uuid::from_u128(1));
 	assert!(matches!(
 		detail(&repo, "tenant", operation).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	assert!(!repo.calls().iter().any(|c| c == operation));
 	assert_eq!(repo.calls().last().unwrap(), "finish");
@@ -396,7 +431,7 @@ async fn missing_subject_request_returns_forbidden_and_never_reads_detail(#[case
 	repo.state.lock().unwrap().job = None;
 	assert!(matches!(
 		detail(&repo, "tenant", operation).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	assert_eq!(repo.calls(), vec!["begin", "job", "finish"]);
 }
@@ -409,7 +444,7 @@ async fn cross_tenant_detail_rejects_before_authority_or_ledger_query(#[case] op
 	let repo = Repository::new(true);
 	assert!(matches!(
 		detail(&repo, "other", operation).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(repo.calls().is_empty());
 }

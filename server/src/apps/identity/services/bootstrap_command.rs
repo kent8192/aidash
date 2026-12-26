@@ -11,12 +11,8 @@ use crate::{Error, Result};
 use aidash_application::ports::authorization::dashboard::AccountPolicy;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::identity::tenancy;
-use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::orm::{Model, query::FieldAssignment};
-use reinhardt::query::{
-	Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
-};
+use reinhardt::query::Expr;
 use uuid::Uuid;
 
 /// The issuer, source and actor name of everything Host Access does here.
@@ -119,13 +115,13 @@ async fn recover_tenant(
 	let (tenant, created) = pool
 		.atomic(&scope, async |tx| {
 			// Serialize all bootstrap selectors, including a name and its label.
-			let (sql, values) = Query::select()
-				.expr(SimpleExpr::FunctionCall(
-					"pg_advisory_xact_lock".into_iden(),
-					vec![Expr::value(892_895_i64).into()],
-				))
-				.build(PostgresQueryBuilder);
-			TransactionExecutor::execute(tx, &sql, convert_values(values)).await?;
+			crate::database::lock_order::advisory_xact(
+				tx,
+				crate::database::lock_order::LockResource::AdvisoryBootstrap,
+				crate::database::lock_order::LockKey::Int(892_895),
+				vec![Expr::value(892_895_i64).into()],
+			)
+			.await?;
 			let named = Tenant::objects()
 				.filter(Tenant::field_name().eq(selector.to_owned()))
 				.all_with_db(tx)
@@ -343,7 +339,7 @@ impl reinhardt::commands::CapabilityCommand for Command {
 			let config = Config::from_settings(&settings)?;
 			let connection =
 				crate::database::runtime::connect_command(&config.database_url, 4).await?;
-			let pool = Pool::from(connection.into_postgres().ok_or(Error::Forbidden)?)
+			let pool = Pool::from(connection.into_postgres().ok_or_else(|| Error::Internal("the command's database connection is not PostgreSQL".into()))?)
 				.with_dashboard_policy(config.dashboard_policy());
 			let outcome = bootstrap(&pool, &config, email, tenant).await;
 			pool.close().await;

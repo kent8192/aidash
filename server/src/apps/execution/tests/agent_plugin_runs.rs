@@ -295,20 +295,24 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 			.register(&tenant, serde_json::from_value(entry).unwrap())
 			.await
 			.unwrap();
-		authorization
-			.set_catalog(
-				"acme",
-				&aidash_domain::nodes::NodeName::derived("acme"),
-				&EntityRef {
-					id: id.into(),
-					version: "1.0.0".into(),
-				},
-				0,
-				true,
-				"deployment_administrator",
-			)
-			.await
-			.unwrap();
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					&aidash_domain::nodes::NodeName::derived("acme"),
+					&EntityRef {
+						id: id.into(),
+						version: "1.0.0".into(),
+					},
+					0,
+					true,
+					"deployment_administrator",
+				)
+				.await
+		}))
+		.await
+		.unwrap();
 	}
 
 	let token = common::subject_credential(&f.store, "acme", "alice").await;
@@ -412,7 +416,7 @@ fn results(run: &Run) -> Vec<(String, Value)> {
 		.events()
 		.filter_map(|event| match event {
 			aidash_server::context::ContextEvent::Tool { call, result, .. } => {
-				Some((call.name.clone(), result.clone()))
+				Some((call.name.clone(), common::tool_receipt(result)))
 			}
 			_ => None,
 		})
@@ -1485,11 +1489,33 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 				.get_with_db(tx)
 				.await?;
 			record.phase = serde_json::from_value(json!(waiting.phase()))?;
-			record.pending = waiting.stored_pending().unwrap().into();
-			record.context = serde_json::to_value(&waiting.context)?.into();
-			record.lease_owner = None;
-			record.ledger_worker_ready = true;
-			RunRecord::objects().update_with_conn(tx, &record).await?;
+			let pending = waiting.stored_pending().unwrap();
+			let context = serde_json::to_value(&waiting.context)?;
+			aidash_server::database::lock_order::execute_update_for_mode(
+				tx,
+				aidash_server::database::lock_order::LockResource::TaskExecutions,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(
+					record.id,
+				)],
+				aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value("phase", waiting.phase().as_str())
+						.value("pending", pending)
+						.value("context", context)
+						.value_expr(
+							reinhardt::query::Alias::new("lease_owner"),
+							reinhardt::query::Expr::null(),
+						)
+						.value("ledger_worker_ready", true)
+						.and_where(
+							reinhardt::query::Expr::col("id")
+								.eq(reinhardt::query::Expr::value(record.id)),
+						);
+				},
+			)
+			.await?;
 			{
 				use aidash_server::apps::execution::models::RunLease;
 				RunLease::objects()
@@ -1785,8 +1811,8 @@ async fn new_user_input_during_a_modern_wait_does_not_discard_the_admitted_call(
 }
 
 #[rstest::rstest]
-#[case::denied("deny", "MCP_SAMPLING_REFUSED", 0)]
-#[case::provider_unavailable("allow_once", "MCP_SAMPLING_FAILED", 1)]
+#[case::denied("deny", "mcp_sampling_refused", 0)]
+#[case::provider_unavailable("allow_once", "mcp_sampling_failed", 1)]
 #[tokio::test]
 async fn a_failed_modern_sample_ends_the_call_without_a_continuation(
 	#[future(awt)]
@@ -1822,7 +1848,7 @@ async fn a_failed_modern_sample_ends_the_call_without_a_continuation(
 	let (status, value) = request(&world.app, &world.token, "POST", &format!("/api/capabilities/approvals/{approval}/decide"), json!({"idempotency_key":uuid::Uuid::new_v4(),"expected_revision":card["revision"],"choice":choice})).await;
 	assert_eq!(status, 200, "{value}");
 	let after = step_until(&harness, &world, |run| results(run).len() == 1).await;
-	assert_eq!(results(&after)[0].1["error"], error);
+	assert_eq!(results(&after)[0].1["error"]["code"], error);
 	assert_eq!(world.model.sampling.lock().unwrap().len(), sample_requests);
 	assert_eq!(world.mcp.calls().len(), 1);
 	let persisted: Vec<(String, bool)> = sqlx::query_as(
@@ -1862,7 +1888,10 @@ async fn an_invalid_sampling_message_never_opens_an_approval_or_reaches_the_prov
 		federation: world.f.clone(),
 	};
 	let after = step_until(&harness, &world, |run| results(run).len() == 1).await;
-	assert_eq!(results(&after)[0].1["error"], "MCP_SAMPLING_INVALID");
+	assert_eq!(
+		results(&after)[0].1["error"]["code"],
+		"mcp_sampling_invalid"
+	);
 	assert_eq!(world.mcp.calls().len(), 1);
 	assert!(world.model.sampling.lock().unwrap().is_empty());
 	let approvals: i64 =
@@ -1889,7 +1918,10 @@ async fn state_only_modern_rounds_exhaust_the_continuation_limit_without_resetti
 		federation: world.f.clone(),
 	};
 	let after = step_until(&harness, &world, |run| results(run).len() == 1).await;
-	assert_eq!(results(&after)[0].1["error"], "MCP_CONTINUATION_LIMIT");
+	assert_eq!(
+		results(&after)[0].1["error"]["code"],
+		"mcp_continuation_limit"
+	);
 	assert_eq!(
 		world.mcp.calls().len(),
 		11,
@@ -1983,7 +2015,15 @@ async fn worker_loss_during_a_live_callback_reconciles_the_original_send_once(
 	});
 	assert_eq!(original_send.input, expected_input);
 	worker.stop().await;
-	world.f.store.plugin_sessions.close(world.run.id).await;
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		world
+			.f
+			.store
+			.plugin_sessions
+			.close(outside, world.run.id)
+			.await;
+	}))
+	.await;
 	let consumed_at = expire_worker_lease_and_admitted_approval(&world, tool_approval).await;
 
 	if modern_sampling {

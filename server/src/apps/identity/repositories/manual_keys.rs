@@ -1,13 +1,16 @@
 //! Crypto-only administration of an existing receiving record. The service
 //! retains current policy and catalog ownership locks before entering here.
 use super::super::serializers::manual_keys::{KeyChange, ReceivingKeyStatus};
-use crate::{Error, Result};
+use crate::{
+	Error, Result,
+	database::lock_order::{self, LockKey, LockMode, LockResource},
+};
 use aidash_application::ports::federation::inbound::ReceivingKeyOwner;
 use aidash_domain::nodes::keys::TrustedDeploymentKeys;
-use reinhardt::db::backends::TransactionExecutor;
+use reinhardt::db::backends::{Row, TransactionExecutor};
 use reinhardt::db::orm::{QueryRow, execution::convert_values};
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Condition, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 
 fn selector(owner: &ReceivingKeyOwner) -> (&'static str, Condition) {
@@ -26,25 +29,50 @@ fn selector(owner: &ReceivingKeyOwner) -> (&'static str, Condition) {
 	}
 }
 
-pub(crate) async fn control(
+/// The record as stored, which [`control`] judges, or none. A change locks it.
+/// That ranks before the rows of whoever asks (ADR 0256), so this refuses
+/// nothing: nobody has been authorized yet.
+pub(crate) async fn record(
 	tx: &mut dyn TransactionExecutor,
 	owner: &ReceivingKeyOwner,
-	change: Option<&KeyChange>,
-) -> Result<ReceivingKeyStatus> {
+	lock: bool,
+) -> Result<Option<Row>> {
 	let (table, condition) = selector(owner);
 	let mut query = Query::select();
 	query
 		.columns(["source_keys", "keys_revision", "revision", "enabled"].map(Alias::new))
 		.from(Alias::new(table))
-		.cond_where(condition.clone());
-	if change.is_some() {
-		query.lock(LockType::Update);
-	}
-	let (sql, values) = query.build(PostgresQueryBuilder);
-	let row = tx
-		.fetch_optional(&sql, convert_values(values))
+		.cond_where(condition);
+	Ok(if lock {
+		let ReceivingKeyOwner::Registration {
+			node, source_node, ..
+		} = owner;
+		lock_order::query_optional(
+			tx,
+			LockResource::NodeRegistrations,
+			vec![LockKey::Text(format!("{node}:{source_node}"))],
+			LockMode::Update,
+			None,
+			query,
+			None,
+		)
 		.await?
-		.ok_or_else(|| Error::NotFound("receiving record not found".into()))?;
+		.map(crate::database::native::Row::into_inner)
+	} else {
+		let (sql, values) = query.build(PostgresQueryBuilder);
+		tx.fetch_optional(&sql, convert_values(values)).await?
+	})
+}
+
+/// Applies `change` to the [`record`] read before, or only describes it.
+pub(crate) async fn control(
+	tx: &mut dyn TransactionExecutor,
+	owner: &ReceivingKeyOwner,
+	record: Option<Row>,
+	change: Option<&KeyChange>,
+) -> Result<ReceivingKeyStatus> {
+	let (table, condition) = selector(owner);
+	let row = record.ok_or_else(|| Error::NotFound("receiving record not found".into()))?;
 	let row = QueryRow::from_backend_row(row).data;
 	let encoded: Option<String> = serde_json::from_value(row["source_keys"].clone())?;
 	let mut keys: TrustedDeploymentKeys = serde_json::from_str(&encoded.ok_or_else(|| {

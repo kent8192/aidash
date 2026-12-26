@@ -8,6 +8,7 @@ use aidash_application::{
 use std::time::Duration;
 use tokio::sync::watch;
 pub async fn run(
+	outside: &mut aidash_application::OutsideTx,
 	repository: &dyn ReclamationRepository,
 	runner: &dyn RunnerTransport,
 	mut stopping: watch::Receiver<bool>,
@@ -16,7 +17,7 @@ pub async fn run(
 	let mut passes = Passes::new("capabilities.reclamation", Duration::from_secs(1));
 	while !*stopping.borrow() {
 		passes
-			.run(reclamation::sweep(repository, runner, &mut cursor))
+			.run(reclamation::sweep(outside, repository, runner, &mut cursor))
 			.await;
 		passes.pause(&mut stopping).await;
 	}

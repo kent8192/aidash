@@ -9,86 +9,32 @@ use uuid::Uuid;
 
 pub mod closing;
 pub mod consolidation;
-pub mod decay;
+pub mod documents;
+pub mod dreaming;
+pub mod edit;
 pub mod enrollment;
+pub mod ere;
 pub mod extraction;
-pub mod graph;
-pub mod impact;
 pub mod journal_coverage;
+pub mod l0;
 pub mod learning_roles;
-pub mod recall;
+pub mod lookup;
+pub mod promotion;
+pub mod reconciliation;
 pub mod recovery;
+pub mod synthesis;
+pub mod tacit;
 
 /// Only an available, successful Tool result can support a memory fact.
 pub fn citable_tool_result(result: &serde_json::Value) -> bool {
 	use crate::context::ContextEvent;
-	use serde_json::Value;
-	!result.is_null()
-		&& result.get("error").is_none_or(Value::is_null)
-		// MCP exposes failures as data, so the invocation itself can be completed.
-		&& result.get("is_error").and_then(Value::as_bool) != Some(true)
-		&& result.get("isError").and_then(Value::as_bool) != Some(true)
-		&& !ContextEvent::is_elided_result(result)
-		&& !ContextEvent::is_withheld_result(result)
-}
-
-/// Where built-in memory may be recalled across Runs.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SharingScope {
-	Thread,
-	#[default]
-	TenantAgent,
-}
-impl SharingScope {
-	pub fn permits(self, same_tenant: bool, same_thread: bool, same_agent: bool) -> bool {
-		same_tenant && (same_thread || self == Self::TenantAgent && same_agent)
-	}
-}
-
-/// Audience of a Built-in Memory fact after proving live access to its Thread.
-#[derive(Debug, Clone, Copy)]
-pub struct RecallAudience {
-	pub scope: SharingScope,
-	pub same_thread: bool,
-	/// The Tenant explicitly selected Agent sharing and the Run is at the
-	/// same Home as the source, the boundary in force before decision 38.
-	pub legacy_agent_sharing: bool,
-	pub duty: Option<Uuid>,
-}
-impl RecallAudience {
-	pub fn admits_legacy(self) -> bool {
-		self.same_thread || (self.scope == SharingScope::TenantAgent && self.legacy_agent_sharing)
-	}
-	pub fn permits(
-		self,
-		request_scoped: bool,
-		same_agent: bool,
-		source_duty: Option<Uuid>,
-	) -> bool {
-		// A fact in the requester's own Thread is one the requester may read,
-		// whatever the Tenant's sharing scope says.
-		if self.same_thread {
-			return true;
-		}
-		// A Duty's facts belong to the Duty across all of its Threads.
-		if let Some(duty) = source_duty {
-			return self.duty == Some(duty);
-		}
-		if self.scope == SharingScope::Thread {
-			return false;
-		}
-		if !request_scoped {
-			return self.legacy_agent_sharing && same_agent;
-		}
-		self.scope.permits(true, false, same_agent)
-	}
-	/// A fact in a Node's shared bank (ADR 0196) reaches every Agent on the
-	/// Node whatever the scope, but one from a Duty's Run stays with that Duty
-	/// across all of its Threads (ADR 0173), as in [`Self::permits`].
-	pub fn permits_node_shared(self, source_duty: Option<Uuid>) -> bool {
-		self.same_thread || source_duty.is_none_or(|duty| self.duty == Some(duty))
-	}
+	crate::agent_result::Recorded::read(result)
+		.and_then(crate::agent_result::Recorded::data)
+		.is_some_and(|data| {
+			!data.is_null()
+				&& !ContextEvent::is_elided_result(data)
+				&& !ContextEvent::is_withheld_result(data)
+		})
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -250,6 +196,41 @@ pub enum Verification {
 	Recorded,
 	Supported,
 	Contradicted,
+	/// Only a host-confirmed human amendment can confer this state.
+	Verified,
+}
+
+/// Writable verification vocabulary. Use this type at model input boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelVerification {
+	Unverified,
+	Recorded,
+	Supported,
+	Contradicted,
+}
+
+impl From<ModelVerification> for Verification {
+	fn from(value: ModelVerification) -> Self {
+		match value {
+			ModelVerification::Unverified => Self::Unverified,
+			ModelVerification::Recorded => Self::Recorded,
+			ModelVerification::Supported => Self::Supported,
+			ModelVerification::Contradicted => Self::Contradicted,
+		}
+	}
+}
+
+impl Verification {
+	pub fn is_host_only(self) -> bool {
+		self == Self::Verified
+	}
+
+	fn from_model<'de, D: serde::Deserializer<'de>>(
+		input: D,
+	) -> std::result::Result<Self, D::Error> {
+		ModelVerification::deserialize(input).map(Into::into)
+	}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -331,23 +312,6 @@ impl Evidence {
 			| Self::DriveFile { .. } => None,
 		}
 	}
-	/// A source outside every Thread. Other sources are in the Thread whose
-	/// bank holds the fact, which the requester must be able to read (ADR
-	/// 0173). A Drive file's own access decides instead (ADR 0196). A Unit
-	/// stands for its own sources.
-	pub fn threadless(&self) -> bool {
-		match self {
-			Self::DriveFile { .. } => true,
-			Self::Publication { .. }
-			| Self::Unit { .. }
-			| Self::Message { .. }
-			| Self::Deliverable { .. }
-			| Self::HumanResponse { .. }
-			| Self::ExternalCall { .. }
-			| Self::Run { .. }
-			| Self::JournalRange { .. } => false,
-		}
-	}
 	pub fn is_versioned_learning_source(&self) -> bool {
 		matches!(
 			self,
@@ -369,33 +333,117 @@ pub struct Entity {
 	#[serde(default)]
 	pub aliases: Vec<String>,
 }
+
+/// An [`Entity`] as an extraction model writes it. Its names may repeat or be
+/// blank, which stored content forbids; [`Entity::canonicalize_batch`] turns
+/// it into stored entities. The wire format is that of [`Entity`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RawEntity {
+	pub name: String,
+	pub category: String,
+	#[serde(default)]
+	pub aliases: Vec<String>,
+}
+
+/// What canonicalization changed, as counts only: names are Tenant memory and
+/// must not reach a log.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EntityCanonicalizationCounts {
+	/// Entities without a name or category.
+	pub dropped_empty_entities: usize,
+	pub dropped_empty_aliases: usize,
+	/// Aliases equal to the entity's name or to an earlier alias.
+	pub deduped_aliases: usize,
+	/// Entities and aliases beyond the declared bound.
+	pub truncated_entities: usize,
+	pub truncated_aliases: usize,
+}
+impl EntityCanonicalizationCounts {
+	pub fn is_empty(&self) -> bool {
+		*self == Self::default()
+	}
+	/// Whether a usable name was lost to a bound, not only a redundant one.
+	pub fn has_truncation(&self) -> bool {
+		self.truncated_entities > 0 || self.truncated_aliases > 0
+	}
+	pub fn merge(&mut self, other: Self) {
+		self.dropped_empty_entities += other.dropped_empty_entities;
+		self.dropped_empty_aliases += other.dropped_empty_aliases;
+		self.deduped_aliases += other.deduped_aliases;
+		self.truncated_entities += other.truncated_entities;
+		self.truncated_aliases += other.truncated_aliases;
+	}
+}
+
+fn collapse_whitespace(text: &str) -> String {
+	text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 impl Entity {
 	/// Unicode letters are retained; equality does not depend on an English tokenizer.
-	pub fn key(&self) -> String {
+	fn normalized_name(name: &str) -> String {
+		collapse_whitespace(name).to_lowercase()
+	}
+	fn key_of(&self, name: &str) -> String {
 		format!(
 			"{}:{}",
 			self.category.trim().to_lowercase(),
-			self.name
-				.split_whitespace()
-				.collect::<Vec<_>>()
-				.join(" ")
-				.to_lowercase()
+			Self::normalized_name(name)
 		)
+	}
+	pub fn key(&self) -> String {
+		self.key_of(&self.name)
 	}
 	pub fn keys(&self) -> std::collections::BTreeSet<String> {
 		std::iter::once(&self.name)
 			.chain(&self.aliases)
-			.map(|name| {
-				format!(
-					"{}:{}",
-					self.category.trim().to_lowercase(),
-					name.split_whitespace()
-						.collect::<Vec<_>>()
-						.join(" ")
-						.to_lowercase()
-				)
-			})
+			.map(|name| self.key_of(name))
 			.collect()
+	}
+
+	/// Repair the entities of one extracted fact so that redundant names do
+	/// not cost the fact (#2143). Whitespace is collapsed, blank entities and
+	/// aliases are skipped, and an alias that [`Self::keys`] cannot tell from
+	/// the name or an earlier alias is removed. Both bounds apply to what is
+	/// left. The first spelling is kept, and distinct entities are never merged.
+	pub fn canonicalize_batch(
+		raw: Vec<RawEntity>,
+		max_entities: usize,
+	) -> (Vec<Self>, EntityCanonicalizationCounts) {
+		let mut counts = EntityCanonicalizationCounts::default();
+		let mut entities = Vec::with_capacity(raw.len());
+		for entity in raw {
+			let name = collapse_whitespace(&entity.name);
+			let category = collapse_whitespace(&entity.category);
+			if name.is_empty() || category.is_empty() {
+				counts.dropped_empty_entities += 1;
+				continue;
+			}
+			// One entity has one category, so its keys differ only by name.
+			let mut seen = std::collections::BTreeSet::from([Self::normalized_name(&name)]);
+			let mut aliases = Vec::with_capacity(entity.aliases.len());
+			for alias in entity.aliases {
+				let alias = collapse_whitespace(&alias);
+				if alias.is_empty() {
+					counts.dropped_empty_aliases += 1;
+				} else if !seen.insert(Self::normalized_name(&alias)) {
+					counts.deduped_aliases += 1;
+				} else {
+					aliases.push(alias);
+				}
+			}
+			counts.truncated_aliases += aliases.len().saturating_sub(max_entities);
+			aliases.truncate(max_entities);
+			entities.push(Self {
+				name,
+				category,
+				aliases,
+			});
+		}
+		counts.truncated_entities += entities.len().saturating_sub(max_entities);
+		entities.truncate(max_entities);
+		(entities, counts)
 	}
 }
 
@@ -434,7 +482,8 @@ pub struct Content {
 	pub text: String,
 	pub kind: Kind,
 	pub learning: Learning,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "Verification::from_model")]
+	#[schemars(with = "ModelVerification")]
 	pub verification: Verification,
 	pub occurred: Option<TimeRange>,
 	pub entities: Vec<Entity>,
@@ -448,45 +497,128 @@ pub struct MentalModel {
 	pub automatic_refresh: bool,
 }
 
+/// The rule of [`Content::validate_detailed`] a content breaks. It names the
+/// rule only: the content is Tenant memory and must not reach a log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentValidationError {
+	MentalModelQuestionInvalid,
+	EmptyText,
+	UnitBytesExceeded,
+	TooManyEntities,
+	TooManyEntityAliases,
+	TooManyEvidence,
+	TooManyLinks,
+	InvertedTimeRange,
+	EmptyEntityName,
+	EmptyEntityCategory,
+	EmptyEntityAlias,
+	DuplicateEntityAlias,
+	InvalidLink,
+	InvalidEvidence,
+	DerivedSupportInvalid,
+	Serialization,
+}
+impl std::fmt::Display for ContentValidationError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(match self {
+			Self::MentalModelQuestionInvalid => {
+				"mental models require a bounded recurring question"
+			}
+			Self::EmptyText => "memory text is empty",
+			Self::UnitBytesExceeded => "memory content exceeds its byte bound",
+			Self::TooManyEntities => "memory content exceeds its entity bound",
+			Self::TooManyEntityAliases => "a memory entity exceeds its alias bound",
+			Self::TooManyEvidence => "memory content exceeds its evidence bound",
+			Self::TooManyLinks => "memory content exceeds its link bound",
+			Self::InvertedTimeRange => "memory time range ends before it starts",
+			Self::EmptyEntityName => "a memory entity has an empty name",
+			Self::EmptyEntityCategory => "a memory entity has an empty category",
+			Self::EmptyEntityAlias => "a memory entity has an empty alias",
+			Self::DuplicateEntityAlias => {
+				"a memory entity repeats its name or an alias, ignoring case and whitespace"
+			}
+			Self::InvalidLink => "invalid memory link",
+			Self::InvalidEvidence => "invalid memory evidence revision",
+			Self::DerivedSupportInvalid => {
+				"derived memory must be unverified and supported by admitted units"
+			}
+			Self::Serialization => "memory content cannot be serialized",
+		})
+	}
+}
+impl std::error::Error for ContentValidationError {}
+
+impl Entity {
+	fn validate(&self, bounds: &Bounds) -> std::result::Result<(), ContentValidationError> {
+		if self.name.trim().is_empty() {
+			return Err(ContentValidationError::EmptyEntityName);
+		}
+		if self.category.trim().is_empty() {
+			return Err(ContentValidationError::EmptyEntityCategory);
+		}
+		if self.aliases.len() > bounds.max_entities {
+			return Err(ContentValidationError::TooManyEntityAliases);
+		}
+		if self.aliases.iter().any(|alias| alias.trim().is_empty()) {
+			return Err(ContentValidationError::EmptyEntityAlias);
+		}
+		if self.keys().len() != self.aliases.len() + 1 {
+			return Err(ContentValidationError::DuplicateEntityAlias);
+		}
+		Ok(())
+	}
+}
+
 impl Content {
 	pub fn validate(&self, bounds: &Bounds) -> Result<()> {
+		self.validate_detailed(bounds)
+			.map_err(|error| Error::Invalid(error.to_string()))
+	}
+
+	/// Check every rule of stored content and name the first one broken.
+	pub fn validate_detailed(
+		&self,
+		bounds: &Bounds,
+	) -> std::result::Result<(), ContentValidationError> {
 		if (self.kind == Kind::MentalModel) != self.mental_model.is_some()
 			|| self.mental_model.as_ref().is_some_and(|m| {
 				m.question.trim().is_empty() || m.question.len() > bounds.max_input_bytes
 			}) {
-			return Err(Error::Invalid(
-				"mental models require a bounded recurring question".into(),
-			));
+			return Err(ContentValidationError::MentalModelQuestionInvalid);
 		}
-		if self.text.trim().is_empty()
-			|| serde_json::to_vec(self)?.len() > bounds.max_unit_bytes
-			|| self.entities.len() > bounds.max_entities
-			|| self.evidence.len() > bounds.max_evidence
-			|| self.links.len() > bounds.max_links
-		{
-			return Err(Error::Invalid(
-				"memory content exceeds its declared bounds".into(),
-			));
+		if self.text.trim().is_empty() {
+			return Err(ContentValidationError::EmptyText);
+		}
+		let bytes = serde_json::to_vec(self).map_err(|_| ContentValidationError::Serialization)?;
+		if bytes.len() > bounds.max_unit_bytes {
+			return Err(ContentValidationError::UnitBytesExceeded);
+		}
+		if self.entities.len() > bounds.max_entities {
+			return Err(ContentValidationError::TooManyEntities);
+		}
+		if self.evidence.len() > bounds.max_evidence {
+			return Err(ContentValidationError::TooManyEvidence);
+		}
+		if self.links.len() > bounds.max_links {
+			return Err(ContentValidationError::TooManyLinks);
 		}
 		if self
 			.occurred
 			.as_ref()
 			.is_some_and(|time| time.start > time.end)
-			|| self.entities.iter().any(|entity| {
-				entity.name.trim().is_empty()
-					|| entity.category.trim().is_empty()
-					|| entity.aliases.len() > bounds.max_entities
-					|| entity.aliases.iter().any(|alias| alias.trim().is_empty())
-					|| entity.keys().len() != entity.aliases.len() + 1
-			}) || self.links.iter().any(|link| {
+		{
+			return Err(ContentValidationError::InvertedTimeRange);
+		}
+		for entity in &self.entities {
+			entity.validate(bounds)?;
+		}
+		if self.links.iter().any(|link| {
 			link.target.is_nil()
 				|| link.revision < 1
 				|| !link.weight.is_finite()
 				|| !(0.0..=1.0).contains(&link.weight)
 		}) {
-			return Err(Error::Invalid(
-				"invalid memory time, entity, or link".into(),
-			));
+			return Err(ContentValidationError::InvalidLink);
 		}
 		for evidence in &self.evidence {
 			let valid = match evidence {
@@ -539,7 +671,7 @@ impl Content {
 				}
 			};
 			if !valid {
-				return Err(Error::Invalid("invalid memory evidence revision".into()));
+				return Err(ContentValidationError::InvalidEvidence);
 			}
 		}
 		if self.kind.derived()
@@ -552,9 +684,7 @@ impl Content {
 					.iter()
 					.any(|e| !matches!(e, Evidence::Unit { .. } | Evidence::Publication { .. })))
 		{
-			return Err(Error::Invalid(
-				"derived memory must be unverified and supported by admitted units".into(),
-			));
+			return Err(ContentValidationError::DerivedSupportInvalid);
 		}
 		Ok(())
 	}
@@ -572,10 +702,6 @@ pub enum DeletionMark {
 }
 
 impl DeletionMark {
-	/// Replaces the deleted Unit's quote in marks, notices, and its tombstone
-	/// once the purge job erases that Unit's body. The mark itself remains.
-	pub const PURGED_TEXT: &str = "[Purged: the text of the deleted fact is no longer kept.]";
-
 	pub fn new(deleted_unit: Uuid, deleted_bank: Bank, deleted_text: String) -> Self {
 		Self::PersonDeleted {
 			deleted_unit,
@@ -638,35 +764,6 @@ impl Unit {
 	}
 	pub fn visible(&self) -> bool {
 		!self.deleted && !self.stale && self.content.verification != Verification::Contradicted
-	}
-}
-
-/// One Unit as a mutation returned it, with every field of [`Unit`].
-/// `unchanged` marks a correction identical to the current revision (#127
-/// decision 2): the revision stayed, no history was recorded and no Run that
-/// read the Unit stopped.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct Mutated {
-	#[serde(flatten)]
-	pub unit: Unit,
-	pub unchanged: bool,
-}
-impl Mutated {
-	/// Pair each returned Unit with the change that produced it. A changed
-	/// `Correct` or `Delete` always moves the revision past `expected_revision`,
-	/// so a `Correct` that kept it was identical. This holds for a first write
-	/// and for the receipt replay that rebuilds the same result.
-	pub fn of(changes: &[Change], units: Vec<Unit>) -> Vec<Self> {
-		units
-			.into_iter()
-			.map(|unit| {
-				let unchanged = changes.iter().any(|change| {
-					matches!(change, Change::Correct { id, expected_revision, .. }
-						if *id == unit.id && *expected_revision == unit.revision)
-				});
-				Self { unit, unchanged }
-			})
-			.collect()
 	}
 }
 
@@ -801,14 +898,6 @@ pub struct Retention {
 	pub max_model_operations: usize,
 }
 impl Retention {
-	/// Logical expiry is checked at delivery, independently of asynchronous cleanup.
-	pub fn unit_expired(&self, learned_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
-		self.unit_max_age_days.is_some_and(|days| {
-			learned_at
-				.checked_add_signed(chrono::Duration::days(i64::from(days)))
-				.is_none_or(|expires_at| expires_at <= now)
-		})
-	}
 	pub fn validate(&self, bounds: &Bounds) -> Result<()> {
 		if [
 			self.candidate_days,
@@ -1038,15 +1127,6 @@ pub enum Recall {
 	Ready { units: Vec<Unit> },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RecallQuery {
-	pub text: String,
-	pub time: Option<TimeRange>,
-	pub kinds: Vec<Kind>,
-	pub max_tokens: usize,
-}
-
 /// Exact source associations narrow an already authorized set of facts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -1110,13 +1190,6 @@ impl SourceQuery {
 		}
 		Ok(())
 	}
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Reflection {
-	pub text: String,
-	pub evidence: Vec<Evidence>,
 }
 
 #[cfg(test)]

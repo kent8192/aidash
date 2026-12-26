@@ -49,10 +49,20 @@ impl ExecutionRecoveryStore for RecoveryRepository {
 		)
 	}
 	async fn work_queue_item(&self, run: &Run) -> Result<bool> {
-		let mut tx = self.store.pool.begin(&worker::claimed()).await?;
-		let item = work_queue_signals::run_is_queue_item(tx.as_mut(), run.id).await?;
-		tx.commit().await?;
-		Ok(item)
+		let pool = self.store.pool.clone();
+		let run_id = run.id;
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				pool.scoped_with(outside, &worker::claimed(), async |tx| {
+					work_queue_signals::run_is_queue_item(tx.as_mut(), run_id).await
+				})
+				.await
+			})
+		})
+		.await
+		.map_err(|error| aidash_application::Error::Internal(error.to_string()))?
+		.value
+		.map_err(Into::into)
 	}
 	async fn connection_request(
 		&self,
@@ -64,7 +74,9 @@ impl ExecutionRecoveryStore for RecoveryRepository {
 			crate::apps::identity::repositories::oauth_connections::owner_of_run(&self.store, run)
 				.await?
 		else {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		};
 		self.store
 			.human_request(
@@ -108,6 +120,12 @@ impl ExecutionRecoveryStore for RecoveryRepository {
 			.map(|_| ())
 			.map_err(Into::into)
 	}
+	async fn release_lease(&self, run: &Run, token: Uuid) -> Result<()> {
+		self.store
+			.release_lease(&worker::claimed(), run.id, token)
+			.await
+			.map_err(Into::into)
+	}
 	async fn pause(
 		&self,
 		run: &Run,
@@ -147,9 +165,9 @@ pub(crate) mod cache_report;
 pub(crate) mod context_journal;
 pub mod decisions;
 pub(crate) mod external_agent_history;
+pub(crate) mod external_agent_profiles;
 pub(crate) mod inference;
 pub(crate) mod model_calls;
-pub(crate) mod task_evidence;
 
 pub(crate) mod events;
 
@@ -173,6 +191,7 @@ pub(crate) mod references;
 
 pub(crate) mod approvals;
 
+pub(crate) mod blob_fencing;
 pub(crate) mod placement;
 pub(crate) mod reclamation;
 pub(crate) mod task_pods;
@@ -182,6 +201,7 @@ pub(crate) mod capability_areas;
 pub(crate) mod sessions;
 
 pub(crate) mod files;
+pub(crate) mod stored_files;
 
 pub(crate) mod capacity_limits;
 pub(crate) mod goal_evidence;
@@ -208,6 +228,7 @@ pub(crate) mod previews;
 pub(crate) mod interventions;
 pub(crate) mod node_cancellations;
 pub(crate) mod settle;
+pub mod settlement;
 pub(crate) mod source_delivery;
 
 pub(crate) mod mcp_connections;
@@ -216,3 +237,4 @@ pub(crate) mod subnodes;
 
 /// Scope egress persistence adapter, composed with live Scratch Space authority.
 pub mod scope_egress;
+pub(crate) mod wait_events;

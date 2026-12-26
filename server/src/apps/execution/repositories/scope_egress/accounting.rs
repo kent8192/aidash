@@ -8,14 +8,17 @@ use aidash_domain::egress::{
 use chrono::{DateTime, NaiveDate, Utc};
 use reinhardt::db::orm::Model;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoValue, OnConflict, PostgresQueryBuilder, Query,
+	Alias, Condition, Expr, ExprTrait, IntoValue, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
 use uuid::Uuid;
 
 use crate::apps::execution::capabilities::models::egress::{EgressUsageDaily, ScopeConnection};
 use crate::apps::identity::repositories::budgets;
-use crate::database::native::{self, Pool, Transaction};
+use crate::database::{
+	lock_order::{self, LockKey, LockMode, LockResource},
+	native::{self, Pool, Transaction},
+};
 use crate::{Error, Result, store::Store};
 
 const BUDGET_PAUSE: &str = "Egress Budget Hard Limit reached; raise the limit, then resume the Run";
@@ -33,7 +36,9 @@ pub(crate) async fn refused(tx: &mut Transaction, scope: &ScopeId, run: Uuid) ->
 		return Ok(false);
 	};
 	if charge.tenant != scope.tenant {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	Ok(!matches!(gate(tx, &charge).await?, Gate::Open))
 }
@@ -43,27 +48,29 @@ async fn gate(tx: &mut Transaction, charge: &budgets::Charge) -> Result<Gate> {
 }
 
 async fn paused(tx: &mut Transaction, scope: &ScopeId, run: Uuid) -> Result<bool> {
+	let open_budget_intervention = Query::select()
+		.expr(Expr::value(1_i64))
+		.from(Alias::new("run_interventions"))
+		.and_where(Expr::col(("run_interventions", "run_id")).equals(("task_executions", "id")))
+		.and_where(Expr::col(("run_interventions", "state")).eq("open"))
+		.and_where(
+			Expr::col(("run_interventions", "kind")).is_in(["budget_stop", "budget_hard_limit"]),
+		)
+		.to_owned();
 	Ok(native::query_scalar::<Uuid>(
 		&Query::select()
 			.column(("task_executions", "id"))
 			.from(Alias::new("task_executions"))
-			.inner_join(
-				Alias::new("run_interventions"),
-				Expr::col(("run_interventions", "run_id"))
-					.equals(("task_executions", "id"))
-					.and(
-						Expr::col(("run_interventions", "tenant"))
-							.equals(("task_executions", "tenant")),
-					),
+			.and_where(Expr::col("id").eq(Expr::value(run)))
+			.and_where(Expr::col("tenant").eq(Expr::value(scope.tenant.clone())))
+			.and_where(Expr::col("control").eq("PAUSED"))
+			.cond_where(
+				Condition::any()
+					.add(Expr::cust(
+						"COALESCE((pending->'recovery'->>'egress_budget_paused')::boolean, false)",
+					))
+					.add(Expr::exists(open_budget_intervention)),
 			)
-			.and_where(Expr::col(("task_executions", "id")).eq(Expr::value(run)))
-			.and_where(
-				Expr::col(("task_executions", "tenant")).eq(Expr::value(scope.tenant.clone())),
-			)
-			.and_where(Expr::col(("task_executions", "control")).eq("PAUSED"))
-			.and_where(Expr::col(("run_interventions", "state")).eq("open"))
-			.and_where(Expr::col(("run_interventions", "kind")).eq("budget_stop"))
-			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(tx.as_mut())
@@ -72,7 +79,7 @@ async fn paused(tx: &mut Transaction, scope: &ScopeId, run: Uuid) -> Result<bool
 }
 
 /// What posting traffic decided for its connection.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Posted {
 	/// The Run's Budgets refuse more traffic, so the connection ends.
 	pub stop: bool,
@@ -85,6 +92,29 @@ impl std::ops::BitOrAssign for Posted {
 		self.stop |= other.stop;
 		self.paused |= other.paused;
 	}
+}
+
+/// Lock the Run whose traffic [`Traffic::post`] counts, before the row that
+/// carries its byte checkpoint: the Run comes first (ADR 0256).
+pub(super) async fn hold_run(tx: &mut Transaction, tenant: &str, run: Option<Uuid>) -> Result<()> {
+	let Some(run) = run else {
+		return Ok(());
+	};
+	lock_order::scalar_optional::<Uuid>(
+		tx.as_mut(),
+		LockResource::TaskExecutions,
+		vec![LockKey::Uuid(run)],
+		LockMode::NoKeyUpdate,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run)))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.to_owned(),
+	)
+	.await?;
+	Ok(())
 }
 
 pub(super) struct Traffic {
@@ -190,7 +220,9 @@ impl Traffic {
 			return Ok(Posted::default());
 		};
 		if charge.tenant != tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let spent_at = self
 			.day
@@ -255,7 +287,12 @@ async fn similar_transfer(
 	Ok(!previous.is_empty())
 }
 
-pub(super) async fn observe_transfer(pool: &Pool, row: &ScopeConnection, now: DateTime<Utc>) {
+pub(super) async fn observe_transfer(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	row: &ScopeConnection,
+	now: DateTime<Utc>,
+) {
 	let Some(run) = row.run_id else {
 		return;
 	};
@@ -263,12 +300,9 @@ pub(super) async fn observe_transfer(pool: &Pool, row: &ScopeConnection, now: Da
 		return;
 	}
 	metrics::histogram!("aidash_egress_observed_transfer_sent_bytes").record(row.sent_bytes as f64);
-	let lookup = async {
-		let mut tx = super::begin_timed(pool, &row.tenant).await?;
-		let repeat = similar_transfer(&mut tx, row, run, now).await?;
-		tx.commit().await?;
-		Ok::<_, Error>(repeat)
-	};
+	let lookup = super::scoped_timed(outside, pool, &row.tenant, async |tx| {
+		similar_transfer(tx, row, run, now).await
+	});
 	// Observe after committing accounting, with a bounded read.
 	match tokio::time::timeout(std::time::Duration::from_secs(1), lookup).await {
 		Ok(Ok(true)) => {

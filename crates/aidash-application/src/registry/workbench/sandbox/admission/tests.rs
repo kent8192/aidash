@@ -9,6 +9,8 @@ use crate::ports::{
 	},
 	tools::PluginSessions,
 };
+use crate::{OutsideTx, outside_tx::Within};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	identity::Principal,
 	provider::ModelResponse,
@@ -23,9 +25,11 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
+use futures_util::future::BoxFuture;
 use rstest::rstest;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 #[derive(Default)]
 struct State {
@@ -238,29 +242,71 @@ impl SandboxRepository for Repository {
 		self.state.lock().unwrap().order.push("field_validation");
 		Ok(())
 	}
-	async fn begin(&self) -> Result<Box<dyn SandboxScope + '_>> {
-		let mut s = self.state.lock().unwrap();
-		assert!(!s.active, "a draft is read before admission begins");
-		s.order.push("read_begin");
-		Ok(Box::new(Scope {
-			repository: self,
-			pending: None,
-			reading: true,
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn SandboxScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			{
+				let mut s = self.state.lock().unwrap();
+				assert!(!s.active, "a draft is read before admission begins");
+				s.order.push("read_begin");
+			}
+			let mut scope = Scope {
+				repository: self,
+				pending: None,
+				reading: true,
+			};
+			let result = work(&mut scope, PhantomData).await;
+			if result.is_ok() {
+				self.state.lock().unwrap().order.push("read_commit");
+			}
+			drop(scope);
+			result
+		})
 	}
 	async fn purge(&self) -> Result<u64> {
 		panic!("admission uses atomic abandoned-slot expiry")
 	}
 }
-#[async_trait]
 impl RealDispatchRepository for Repository {
-	async fn begin_real(&self) -> Result<Box<dyn RealDispatchScope + '_>> {
+	fn with_real<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		_work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn RealDispatchScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
 		panic!("admission must not dispatch")
 	}
 }
 #[async_trait]
 impl ExecutionRepository for Repository {
-	async fn begin_execution(&self) -> Result<Box<dyn ExecutionScope + '_>> {
+	fn with_execution<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		_work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn ExecutionScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
 		panic!("admission scope required")
 	}
 	async fn read_session(&self, _: Uuid) -> Result<TestSession> {
@@ -278,18 +324,43 @@ impl ExecutionRepository for Repository {
 		Ok(())
 	}
 }
-#[async_trait]
 impl AdmissionRepository for Repository {
-	async fn begin_admission(&self) -> Result<Box<dyn AdmissionScope + '_>> {
-		let mut s = self.state.lock().unwrap();
-		assert!(!s.active);
-		s.active = true;
-		s.order.push("begin");
-		Ok(Box::new(Scope {
-			repository: self,
-			pending: None,
-			reading: false,
-		}))
+	fn with_admission<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn AdmissionScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			{
+				let mut s = self.state.lock().unwrap();
+				assert!(!s.active);
+				s.active = true;
+				s.order.push("begin");
+			}
+			let mut scope = Scope {
+				repository: self,
+				pending: None,
+				reading: false,
+			};
+			let result = work(&mut scope, PhantomData).await;
+			if result.is_ok() {
+				let mut s = self.state.lock().unwrap();
+				assert!(s.active);
+				assert!(s.limits_locked);
+				s.admitted = scope.pending.take();
+				s.committed = true;
+				s.order.push("commit");
+			}
+			drop(scope);
+			result
+		})
 	}
 }
 #[async_trait]
@@ -336,7 +407,7 @@ impl SandboxScope for Scope<'_> {
 			std::future::pending::<()>().await;
 		}
 		if self.repository.failure == Some("authority") {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}
@@ -407,19 +478,6 @@ impl SandboxScope for Scope<'_> {
 	}
 	async fn stop(&mut self, _: Uuid) -> Result<TestSession> {
 		panic!("admission must not stop sessions")
-	}
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		let mut s = self.repository.state.lock().unwrap();
-		if self.reading {
-			s.order.push("read_commit");
-			return Ok(());
-		}
-		assert!(s.active);
-		assert!(s.limits_locked);
-		s.admitted = self.pending.take();
-		s.committed = true;
-		s.order.push("commit");
-		Ok(())
 	}
 }
 #[async_trait]
@@ -496,9 +554,6 @@ impl RealDispatchScope for Scope<'_> {
 	async fn write_calls(&mut self, _: Uuid, _: Value, _: bool) -> Result<()> {
 		panic!("admission must not dispatch")
 	}
-	async fn rollback(self: Box<Self>) -> Result<()> {
-		panic!("RAII owns admission rollback")
-	}
 }
 #[async_trait]
 impl ExecutionScope for Scope<'_> {
@@ -541,6 +596,14 @@ impl ExecutionScope for Scope<'_> {
 		Ok(self.repository.agent())
 	}
 }
+async fn admit(admission: &Admission<'_>, id: Uuid, input: TestInput) -> Result<Admitted> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::admit(outside, admission, id, input).await,
+	))
+	.await
+}
+
 #[async_trait]
 impl AdmissionScope for Scope<'_> {
 	async fn complete_listing(&mut self, id: Uuid, scenario: Value) -> Result<TestSession> {
@@ -588,6 +651,7 @@ struct NeverInfer;
 impl ModelProvider for NeverInfer {
 	async fn infer(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: ModelRequest,
 		_: &dyn crate::ports::InferenceProgressSink,
 	) -> Result<ModelResponse> {
@@ -657,13 +721,14 @@ async fn admission_preserves_current_authority_locks_and_exact_plugin_indices() 
 		"task_create",
 		"task_delegate",
 		"task_assign",
-		"memory_mutate",
-		"memory_recall",
-		"memory_reflect",
+		"memory_list",
+		"memory_grep",
+		"memory_read",
+		"memory_amend",
 	] {
 		assert!(!names.contains(&excluded));
 	}
-	assert_eq!(admitted.job.request.max_output_tokens, 96);
+	assert_eq!(admitted.job.request.max_output_tokens, None);
 	// Agents have no step limit (#1009); the test keeps its own.
 	assert_eq!(admitted.job.limits.max_steps, 3);
 	assert_eq!(admitted.job.pinned_draft.revision, 7);
@@ -803,11 +868,15 @@ async fn missing_disabled_empty_or_foreign_profile_is_never_admitted(
 	if failure != "profile_missing" {
 		input.profile_id = Some("profile".into());
 	}
-	assert!(
-		admit(&repository.admission(), draft().id, input)
-			.await
-			.is_err()
-	);
+	let error = admit(&repository.admission(), draft().id, input)
+		.await
+		.err()
+		.unwrap();
+	match failure {
+		"profile_disabled" => assert!(matches!(error, Error::Conflict(_))),
+		"profile_foreign" => assert!(matches!(error, Error::Invalid(_))),
+		_ => {}
+	}
 	let state = repository.state.lock().unwrap();
 	assert!(!state.active);
 	assert!(!state.committed);
@@ -1270,6 +1339,7 @@ struct Watched {
 impl PluginSessions for Watched {
 	async fn list(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: Uuid,
 		server: &crate::ports::tools::PluginServer,
 		config: &aidash_domain::agent_plugin::RemoteServer,
@@ -1287,10 +1357,11 @@ impl PluginSessions for Watched {
 			);
 			state.order.push("plugin_listing");
 		}
-		self.inner.list(run, server, config, auth).await
+		self.inner.list(outside, run, server, config, auth).await
 	}
 	async fn call(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: Uuid,
 		_: &crate::ports::tools::PluginServer,
 		_: &aidash_domain::agent_plugin::RemoteServer,
@@ -1303,8 +1374,8 @@ impl PluginSessions for Watched {
 	) -> Result<Value> {
 		panic!("admission must not call a plugin tool")
 	}
-	async fn close(&self, run: Uuid) {
-		self.inner.close(run).await;
+	async fn close(&self, outside: &mut crate::OutsideTx, run: Uuid) {
+		self.inner.close(outside, run).await;
 	}
 }
 
@@ -1338,7 +1409,10 @@ async fn a_caller_who_may_not_test_the_draft_makes_no_server_answer() {
 	let mut repository = plugin_repository(&["docs"], &sessions);
 	repository.failure = Some("authority");
 	let refused = admit(&repository.admission(), draft().id, input()).await;
-	assert!(matches!(refused, Err(Error::Forbidden)));
+	assert!(matches!(
+		refused,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
 	assert!(sessions.listings().is_empty());
 	assert!(!repository.state.lock().unwrap().committed);
 }

@@ -2,38 +2,81 @@
 //! Pausing and cancelling never depend on what the Run has read, so they have
 //! their own check where a Subject's content-free management route answers them.
 use crate::{
-	Error, Result,
+	Error, OutsideTx, Result,
 	ports::authorization::runs::{RunControlRepository, RunControlScope},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{RunInspection, run_state::RunReadsBlock};
 use serde_json::json;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
-pub async fn resume(repository: &dyn RunControlRepository, id: Uuid) -> Result<RunInspection> {
-	let mut scope = repository.begin().await?;
-	let result = resume_in(scope.as_mut(), id).await;
-	let run = scope.finish(result).await?;
+
+async fn with_run_control(
+	repository: &dyn RunControlRepository,
+	outside: &mut OutsideTx,
+	work: impl for<'s> FnOnce(
+		&'s mut dyn RunControlScope,
+	) -> futures_util::future::BoxFuture<'s, Result<RunInspection>>
+	+ Send
+	+ '_,
+) -> Result<RunInspection> {
+	let slot = Arc::new(Mutex::new(None::<RunInspection>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_scope(
+			outside,
+			Box::new(move |scope, _within| {
+				Box::pin(async move {
+					let run = work(scope).await?;
+					*slot_for_work.lock().expect("run control slot") = Some(run);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("run control slot")
+		.take()
+		.ok_or_else(|| Error::Internal("run control scope lost its run".into()))
+}
+
+pub async fn resume(
+	repository: &dyn RunControlRepository,
+	outside: &mut OutsideTx,
+	id: Uuid,
+) -> Result<RunInspection> {
+	let run = with_run_control(repository, outside, move |scope| {
+		Box::pin(resume_in(scope, id))
+	})
+	.await?;
+	repository.committed(&run);
 	repository.notify();
 	Ok(run)
 }
 pub async fn recompact(
 	repository: &dyn RunControlRepository,
+	outside: &mut OutsideTx,
 	id: Uuid,
 	pause_id: Uuid,
 ) -> Result<RunInspection> {
-	let mut scope = repository.begin().await?;
-	let result = recompact_in(scope.as_mut(), id, pause_id).await;
-	let run = scope.finish(result).await?;
+	let run = with_run_control(repository, outside, move |scope| {
+		Box::pin(recompact_in(scope, id, pause_id))
+	})
+	.await?;
+	repository.committed(&run);
 	repository.notify();
 	Ok(run)
 }
 /// Whether the caller may control `id`, committing the authority read.
 pub async fn authorize_run(
 	repository: &dyn RunControlRepository,
+	outside: &mut OutsideTx,
 	id: Uuid,
 ) -> Result<RunInspection> {
-	let mut scope = repository.begin().await?;
-	let result = authorize(scope.as_mut(), id).await;
-	scope.finish(result).await
+	with_run_control(repository, outside, move |scope| {
+		Box::pin(authorize(scope, id))
+	})
+	.await
 }
 
 /// The current authority to control `id`: the Run is visible and `run.control`
@@ -42,14 +85,17 @@ pub async fn authorize_run(
 pub async fn authorize(scope: &mut dyn RunControlScope, id: Uuid) -> Result<RunInspection> {
 	let run = in_thread(scope, id).await?;
 	if !scope.run_visible(&run).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 	}
 	require_control(scope, id).await?;
 	Ok(run)
 }
 
 async fn in_thread(scope: &mut dyn RunControlScope, id: Uuid) -> Result<RunInspection> {
-	let raw = scope.run(id).await?.ok_or(Error::Forbidden)?;
+	let raw = scope
+		.run(id)
+		.await?
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	let run = raw.inspect();
 	let thread = scope.thread(run.thread_id).await?;
 	scope.set_context(thread.attributes.clone());
@@ -67,7 +113,7 @@ async fn is_own_grant(scope: &mut dyn RunControlScope, id: Uuid) -> Result<bool>
 	let grant = scope
 		.lock_execution_grant(id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	let identity = scope.identity();
 	Ok(grant.tenant == identity.tenant && grant.root_subject == identity.subject)
 }
@@ -77,7 +123,7 @@ async fn require_own_grant(scope: &mut dyn RunControlScope, id: Uuid) -> Result<
 	if is_own_grant(scope, id).await? {
 		Ok(())
 	} else {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	}
 }
 
@@ -93,7 +139,7 @@ async fn reads_block(
 	scope
 		.run_reads_block(run)
 		.await?
-		.ok_or(Error::Forbidden)
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 		.map(Some)
 }
 
@@ -135,7 +181,7 @@ pub async fn recompact_in(
 	pause_id: Uuid,
 ) -> Result<RunInspection> {
 	if !scope.is_human() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 	}
 	authorize_resume(scope, id).await?;
 	let credential = scope.identity().credential_id;
@@ -147,6 +193,7 @@ pub async fn recompact_in(
 /// subject the Run acts for, and what the Run read and uses. A manual resume and the automatic
 /// resume after a lifted suspension (#876 decision 16) both ask it.
 pub async fn authorize_resume(scope: &mut dyn RunControlScope, id: Uuid) -> Result<RunInspection> {
+	scope.hold_own_grant(id).await?;
 	let run = in_thread(scope, id).await?;
 	let invalidated = invalidated(&run);
 	let block = if invalidated {
@@ -175,13 +222,17 @@ const CALL_KEY_LIMIT: usize = 256;
 /// A person answers the call a Run is paused on, so the Run goes on without it (#763).
 pub async fn decline_call(
 	repository: &dyn RunControlRepository,
+	outside: &mut OutsideTx,
 	id: Uuid,
 	call: &str,
 	rest_of_run: bool,
 ) -> Result<RunInspection> {
-	let mut scope = repository.begin().await?;
-	let result = decline_call_in(scope.as_mut(), id, call, rest_of_run).await;
-	let run = scope.finish(result).await?;
+	let call = call.to_owned();
+	let run = with_run_control(repository, outside, move |scope| {
+		Box::pin(async move { decline_call_in(scope, id, &call, rest_of_run).await })
+	})
+	.await?;
+	repository.committed(&run);
 	repository.notify();
 	Ok(run)
 }
@@ -198,10 +249,11 @@ pub async fn decline_call_in(
 	if call.is_empty() || call.len() > CALL_KEY_LIMIT {
 		return Err(Error::Invalid("call key is empty or too long".into()));
 	}
+	scope.hold_own_grant(id).await?;
 	let run = in_thread(scope, id).await?;
 	// A Run another Node executes is declined from its Home, never by this Node's people.
 	if !run.is_local(scope.node_id()) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	let own = is_own_grant(scope, id).await?;
 	let block = if own {

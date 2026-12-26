@@ -14,6 +14,7 @@ pub async fn prepare<O: Send>(
 	input: ShellRequest,
 	kind: &str,
 	extra: Value,
+	health: Result<()>,
 ) -> Result<Value> {
 	if input.background || input.notify_on_exit {
 		return Err(Error::Invalid("BACKGROUND_REQUIRES_EXECUTION_POD".into()));
@@ -46,16 +47,19 @@ pub async fn prepare<O: Send>(
 	if let Some((code, _)) = request_validation_failure(limits.working_bytes, &files) {
 		return Err(Error::Conflict(code.into()));
 	}
-	scope.verified_health(kind == "code_interpreter").await?;
+	// Runner health must be probed outside the admission transaction (ADR 0234).
+	health?;
 	scope.admit_sandboxed_tool().await?;
 	let id = scope.operation_id();
 	let epoch = area.epoch + 1;
 	scope.set_running(epoch).await?;
 	let mut value = json!({"command":input.command,"seconds":seconds});
-	value
-		.as_object_mut()
-		.unwrap()
-		.extend(extra.as_object().ok_or(Error::Forbidden)?.clone());
+	value.as_object_mut().unwrap().extend(
+		extra
+			.as_object()
+			.ok_or_else(|| Error::Internal("extra operation input is not an object".into()))?
+			.clone(),
+	);
 	let operation = scope
 		.accept(AcceptedOperation {
 			id,
@@ -102,7 +106,6 @@ pub mod runner;
 pub mod reconciliation;
 
 pub mod processing;
-mod stopped_logs;
 
 pub mod read_recheck;
 

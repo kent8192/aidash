@@ -13,41 +13,119 @@ use uuid::Uuid;
 
 /// The lease of a Subject. Threads are Tenant content: a Deployment
 /// Administrator holds none (#484).
-pub(crate) struct Lease(Box<Access>);
+enum Inner<'a> {
+	Owned(Box<Access>),
+	Borrowed(&'a mut Access),
+}
 
-impl Lease {
+pub(crate) struct Lease<'a>(Inner<'a>);
+
+impl Lease<'static> {
 	pub(crate) fn from_access(access: Access) -> Self {
-		Self(Box::new(access))
-	}
-	pub async fn begin(store: &Store, actor: Actor, thread: Uuid, action: &str) -> Result<Self> {
-		Self::begin_with_thread_read(store, actor, thread, action, true).await
+		Self(Inner::Owned(Box::new(access)))
 	}
 
-	pub async fn begin_message_create(store: &Store, actor: Actor, thread: Uuid) -> Result<Self> {
-		Self::begin_with_thread_read(store, actor, thread, "message.create", false).await
+	pub async fn finish<T>(self, result: Result<T>) -> Result<T> {
+		match self.0 {
+			Inner::Owned(access) => (*access).finish(result).await,
+			Inner::Borrowed(_) => unreachable!("borrowed Lease is settled by Access::scoped"),
+		}
+	}
+}
+
+impl<'a> Lease<'a> {
+	pub(crate) fn from_borrowed(access: &'a mut Access) -> Self {
+		Self(Inner::Borrowed(access))
 	}
 
-	async fn begin_with_thread_read(
+	pub async fn scoped<T>(
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		actor: Actor,
+		thread: Uuid,
+		action: &str,
+		work: impl for<'l, 's> AsyncFnOnce(&'l mut Lease<'s>) -> Result<T>,
+	) -> Result<T> {
+		Self::scoped_with_thread_read(outside, store, actor, thread, action, true, work).await
+	}
+
+	pub(crate) fn scoped_message_create_boxed<'o, T: Send + 'o>(
+		outside: &'o mut aidash_application::OutsideTx,
+		store: &'o Store,
+		actor: Actor,
+		thread: Uuid,
+		work: impl for<'n> FnOnce(
+			&'n mut Access,
+			aidash_application::outside_tx::Within<'n, 'o>,
+		) -> futures_util::future::BoxFuture<'n, Result<T>>
+		+ Send
+		+ 'o,
+	) -> futures_util::future::BoxFuture<'o, Result<T>> {
+		let Actor::Subject(identity) = actor else {
+			return Box::pin(async {
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				))
+			});
+		};
+		let identity_owned = identity;
+		Box::pin(async move {
+			Access::scoped_boxed_mode(
+				outside,
+				store,
+				&identity_owned,
+				false,
+				move |access, within| {
+					Box::pin(async move {
+						Self::authorize_ref(access, thread, "message.create", false).await?;
+						work(access, within).await
+					})
+				},
+			)
+			.await
+		})
+	}
+
+	pub async fn scoped_message_create<T>(
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		actor: Actor,
+		thread: Uuid,
+		work: impl for<'l, 's> AsyncFnOnce(&'l mut Lease<'s>) -> Result<T>,
+	) -> Result<T> {
+		Self::scoped_with_thread_read(outside, store, actor, thread, "message.create", false, work)
+			.await
+	}
+
+	async fn scoped_with_thread_read<T>(
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		actor: Actor,
 		thread: Uuid,
 		action: &str,
 		require_thread_read: bool,
-	) -> Result<Self> {
+		work: impl for<'l, 's> AsyncFnOnce(&'l mut Lease<'s>) -> Result<T>,
+	) -> Result<T> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
-		let access = Access::begin(store, &identity).await?;
-		Self::authorize(access, thread, action, require_thread_read).await
+		Access::scoped(outside, store, &identity, async |access| {
+			Self::authorize_ref(access, thread, action, require_thread_read).await?;
+			let mut lease = Lease(Inner::Borrowed(access));
+			work(&mut lease).await
+		})
+		.await
 	}
 
-	pub(crate) async fn authorize(
-		mut access: Access,
+	async fn authorize_ref(
+		access: &mut Access,
 		thread: Uuid,
 		action: &str,
 		require_thread_read: bool,
-	) -> Result<Self> {
-		let result = async {
+	) -> Result<()> {
+		let result: Result<()> = async {
 			let resource = access.thread(thread).await?;
 			if require_thread_read || action == "thread.read" {
 				access.require(&resource, "thread.read").await?;
@@ -59,41 +137,54 @@ impl Lease {
 		}
 		.await;
 		if let Err(error) = result {
-			let error = if action == "thread.read" && matches!(error, Error::Forbidden) {
+			let error = if action == "thread.read" && error.is_forbidden() {
 				Error::NotFound("channel unavailable".into())
 			} else {
 				error
 			};
-			return access.finish(Err(error)).await;
+			return Err(error);
 		}
-		Ok(Self(Box::new(access)))
+		Ok(())
 	}
 
 	pub fn tx(&mut self) -> &mut crate::database::native::Transaction {
-		&mut self.0.tx
+		&mut self.access_mut().tx
 	}
 
 	pub fn access_mut(&mut self) -> &mut Access {
-		&mut self.0
+		match &mut self.0 {
+			Inner::Owned(access) => access,
+			Inner::Borrowed(access) => access,
+		}
 	}
 
 	/// The Node the check in progress gave up on, if any (#770).
 	pub fn row_silence(&self) -> Option<String> {
-		self.0.row_silence()
+		match &self.0 {
+			Inner::Owned(access) => access.row_silence(),
+			Inner::Borrowed(access) => access.row_silence(),
+		}
 	}
 
 	pub fn sender(&self) -> String {
-		self.0.identity.subject.clone()
+		match &self.0 {
+			Inner::Owned(access) => access.identity.subject.clone(),
+			Inner::Borrowed(access) => access.identity.subject.clone(),
+		}
 	}
 
 	pub fn principal(&self) -> String {
+		let identity = match &self.0 {
+			Inner::Owned(access) => &access.identity,
+			Inner::Borrowed(access) => &access.identity,
+		};
 		crate::registry::digest(&json!({
-			"tenant":self.0.identity.tenant, "subject":self.0.identity.subject,
+			"tenant": identity.tenant, "subject": identity.subject,
 		}))
 	}
 
 	pub async fn visible(&mut self, message: &Message) -> Result<bool> {
-		self.0.message_visible(message).await
+		self.access_mut().message_visible(message).await
 	}
 
 	pub async fn message(&mut self, thread: Uuid, id: Uuid) -> Result<Message> {
@@ -128,18 +219,19 @@ impl Lease {
 		let Some(message) = message else {
 			return Err(Error::NotFound("message unavailable".into()));
 		};
-		self.0.begin_row();
+		let access = self.access_mut();
+		access.begin_row();
 		// A message asked for by id is a read of one thing, even inside a list:
 		// it always asks the Node (#770).
-		let lists = std::mem::replace(&mut self.0.lists, false);
-		let visible = self.visible(&message).await;
-		self.0.lists = lists;
+		let lists = std::mem::replace(&mut access.lists, false);
+		let visible = access.message_visible(&message).await;
+		self.access_mut().lists = lists;
 		if visible? {
 			return Ok(message);
 		}
 		// A message that cannot be confirmed is not one that is not there: a
 		// person who asks for this one is told which Node to wait for (#770).
-		match self.0.take_row_silence() {
+		match self.access_mut().take_row_silence() {
 			Some(node) => Err(Error::NodeUnreachable {
 				node,
 				after_effect: false,
@@ -147,30 +239,6 @@ impl Lease {
 			None => Err(Error::NotFound("message unavailable".into())),
 		}
 	}
-
-	pub async fn finish<T>(self, result: Result<T>) -> Result<T> {
-		(*self.0).finish(result).await
-	}
 }
 
 use reinhardt::query::ColumnRef;
-
-use crate::authorization::access::NativeAccess;
-use reinhardt::db::backends::TransactionExecutor;
-pub(crate) struct NativeLease(Box<NativeAccess>);
-impl Lease {
-	pub(crate) async fn into_native(self) -> Result<NativeLease> {
-		Ok(NativeLease(Box::new((*self.0).into_native()?)))
-	}
-}
-impl NativeLease {
-	pub(crate) fn access_mut(&mut self) -> &mut Access {
-		&mut self.0
-	}
-	pub(crate) fn tx(&mut self) -> &mut dyn TransactionExecutor {
-		self.0.tx.as_mut()
-	}
-	pub(crate) async fn finish<T>(self, result: Result<T>) -> Result<T> {
-		(*self.0).finish(result).await
-	}
-}

@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::authorization::commands::RemoteCommandScope;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{Message, Task, identity::commands::Binding, policy::Resource};
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
@@ -152,7 +153,9 @@ impl RemoteCommandEffects for Scope {
 		_: Uuid,
 		_: Uuid,
 	) -> Result<aidash_domain::HumanRequest> {
-		self.human.clone().ok_or(Error::Forbidden)
+		self.human
+			.clone()
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	}
 	fn local_node(&self) -> &str {
 		"aidash://home"
@@ -243,14 +246,18 @@ impl RemoteCommandEffects for Scope {
 				revision,
 				next,
 				through,
-				..
-			} => json!({"kind":"transition","revision":revision,"next":next,"through":through}),
+				reason,
+				settlement,
+			} => {
+				json!({"kind":"transition","revision":revision,"next":next,"through":through,"reason":reason,"settlement":settlement})
+			}
 			Effect::Complete {
 				completion,
 				through,
 				abandon,
+				settlement,
 			} => {
-				json!({"kind":"completion","completion":completion,"through":through,"abandon":abandon})
+				json!({"kind":"completion","completion":completion,"through":through,"abandon":abandon,"settlement":settlement})
 			}
 			Effect::ChildGoal { child, goal } => json!({"child":child,"goal":goal}),
 			Effect::GoalVerdict { verdict } => json!({"kind":"goal_verdict","verdict":verdict}),
@@ -335,32 +342,6 @@ impl RemoteCommandEffects for Scope {
 		self.applied.push(json!({"search":input}));
 		Ok(json!({"results":[]}))
 	}
-	async fn memory_recall(
-		&mut self,
-		_: Uuid,
-		admission: Uuid,
-		key: &str,
-		query: &aidash_domain::memory::RecallQuery,
-		reflect: bool,
-	) -> Result<Value> {
-		self.call("memory_recall")?;
-		self.applied.push(
-			json!({"recall":{"admission":admission,"key":key,"text":query.text,"reflect":reflect}}),
-		);
-		Ok(json!({"result":"recall"}))
-	}
-	async fn memory_mutate(
-		&mut self,
-		_: Uuid,
-		admission: Uuid,
-		key: &str,
-		changes: &[aidash_domain::memory::Change],
-	) -> Result<Value> {
-		self.call("memory_mutate")?;
-		self.applied
-			.push(json!({"mutate":{"admission":admission,"key":key,"changes":changes.len()}}));
-		Ok(json!([]))
-	}
 }
 fn input<'a>(operation: &'a str, data: &'a Value) -> Command<'a> {
 	Command {
@@ -396,7 +377,9 @@ async fn remote_observation_keeps_attachment_metadata_and_rechecks_grant(mut sco
 	scope.live = false;
 	assert!(matches!(
 		run(&mut scope, "workspace_observation", &data).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			ForbiddenReason::CrossNodeGrantRevoked
+		))
 	));
 }
 #[rstest]
@@ -507,7 +490,9 @@ async fn lease_revocation_after_journaling_rejects_the_transaction_result(mut sc
 			&json!({"key":"id","content":"saved"})
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			ForbiddenReason::CrossNodeGrantRevoked
+		))
 	));
 	assert_eq!(&scope.calls[scope.calls.len() - 2..], &["journal", "live"]);
 }
@@ -521,7 +506,7 @@ async fn a_dependency_in_another_thread_stops_child_creation_before_any_effect(m
 	let data = json!({"key":"id","task":{"title":"child","description":"","requirements":{},"dependencies":[id],"parent_id":scope.task.id}});
 	assert!(matches!(
 		run(&mut scope, "create_task", &data).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(scope.applied.is_empty());
 	assert!(scope.journal.is_empty());
@@ -554,7 +539,10 @@ async fn abandoning_asks_for_the_parent_not_for_the_grant_that_created_the_child
 			json!({"kind":"abandon_unassigned","ids":[id]})
 		);
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+		));
 		assert!(scope.applied.is_empty());
 	}
 	// Who created the child is the Home's row-lock check, not this one.
@@ -584,7 +572,10 @@ async fn delegation_requires_both_grant_output_provenance_and_the_local_target(
 			json!({"kind":"delegate","child":id,"agent":{"id":"next","version":"2"}})
 		);
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+		));
 		assert!(scope.applied.is_empty());
 	}
 	assert!(scope.calls.contains(&"provenance".into()));
@@ -639,15 +630,16 @@ async fn a_child_handed_to_another_node_is_checked_here_and_granted_after_the_le
 	);
 }
 #[rstest]
-#[case::not_created_by_this_grant(false, true, true)]
-#[case::grant_ended(true, false, true)]
-#[case::someone_elses_child(true, true, false)]
+#[case::not_created_by_this_grant(false, true, true, ForbiddenReason::WrongScope)]
+#[case::grant_ended(true, false, true, ForbiddenReason::CrossNodeGrantRevoked)]
+#[case::someone_elses_child(true, true, false, ForbiddenReason::WrongScope)]
 #[tokio::test]
 async fn an_onward_delegation_fails_closed_like_a_local_one(
 	mut scope: Scope,
 	#[case] created: bool,
 	#[case] live: bool,
 	#[case] own_child: bool,
+	#[case] expected: ForbiddenReason,
 ) {
 	let mut child = scope.child();
 	if !own_child {
@@ -659,7 +651,10 @@ async fn an_onward_delegation_fails_closed_like_a_local_one(
 	scope.live = live;
 	let data = json!({"key":"id","task_id":id,"node_id":"aidash://third/quiet-falcon-4f8k2m1z","agent":{"id":"next","version":"2"}});
 	let result = onward(&mut scope, input("delegate", &data)).await;
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(result, Err(Error::ForbiddenBecause(reason)) if reason == expected),
+		"{result:?}"
+	);
 	assert!(scope.applied.is_empty());
 }
 /// A repeat of an onward `delegate` the Home already handed on answers what it
@@ -692,7 +687,7 @@ async fn a_repeated_onward_delegation_answers_its_saved_result(mut scope: Scope)
 	scope.previous = None;
 	assert!(matches!(
 		onward(&mut scope, input("delegate", &data)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 }
 
@@ -730,43 +725,76 @@ impl HandingScope {
 		}
 	}
 }
-#[async_trait]
 impl HandOnRepository for Handing {
-	type Scope = HandingScope;
-	async fn begin(&self, chain: &[String]) -> Result<Self::Scope> {
-		self.calls
-			.lock()
-			.unwrap()
-			.push(format!("begin:{}", chain.join(",")));
-		Ok(HandingScope {
-			revoked: self.revoked,
-			refused: self.refused,
-			calls: self.calls.clone(),
-			chain: chain.to_vec(),
+	fn with_scope<'o>(
+		&'o self,
+		_outside: &'o mut crate::OutsideTx,
+		chain: &'o [String],
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn HandOnScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.calls
+				.lock()
+				.unwrap()
+				.push(format!("begin:{}", chain.join(",")));
+			let mut scope = HandingScope {
+				revoked: self.revoked,
+				refused: self.refused,
+				calls: self.calls.clone(),
+				chain: chain.to_vec(),
+			};
+			let result = work(&mut scope, std::marker::PhantomData).await;
+			scope
+				.calls
+				.lock()
+				.unwrap()
+				.push(if result.is_ok() { "commit" } else { "refuse" }.into());
+			result
 		})
 	}
-	async fn delegate(&self, chain: Vec<String>, onward: &Onward) -> Result<Delegation> {
-		self.calls
-			.lock()
-			.unwrap()
-			.push(format!("delegate:{}", chain.len()));
-		Ok(Delegation {
-			task_id: onward.child,
-			node_id: onward.node.clone(),
-			agent_id: onward.agent.id.clone(),
-			agent_version: onward.agent.version.clone(),
+	fn delegate<'o>(
+		&'o self,
+		chain: Vec<String>,
+		onward: &'o Onward,
+	) -> futures_util::future::BoxFuture<'o, Result<Delegation>> {
+		Box::pin(async move {
+			self.calls
+				.lock()
+				.unwrap()
+				.push(format!("delegate:{}", chain.len()));
+			Ok(Delegation {
+				task_id: onward.child,
+				node_id: onward.node.clone(),
+				agent_id: onward.agent.id.clone(),
+				agent_version: onward.agent.version.clone(),
+			})
 		})
 	}
-	async fn save_replay(&self, grant: Uuid, replay: &OnwardReplay, result: &Value) -> Result<()> {
-		self.calls.lock().unwrap().push("save".into());
-		if self.save_fails {
-			return Err(Error::Internal("fault:save".into()));
-		}
-		self.saved
-			.lock()
-			.unwrap()
-			.push((grant, replay.clone(), result.clone()));
-		Ok(())
+	fn save_replay<'o>(
+		&'o self,
+		_outside: &'o mut crate::OutsideTx,
+		grant: Uuid,
+		replay: &'o OnwardReplay,
+		result: &'o Value,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.calls.lock().unwrap().push("save".into());
+			if self.save_fails {
+				return Err(Error::Internal("fault:save".into()));
+			}
+			self.saved
+				.lock()
+				.unwrap()
+				.push((grant, replay.clone(), result.clone()));
+			Ok(())
+		})
 	}
 }
 #[async_trait]
@@ -807,13 +835,9 @@ impl HandOnScope for HandingScope {
 		assert_eq!(self.chain.len(), 3, "the whole chain decides");
 		self.call(format!("require:{action}"));
 		if self.refused == Some(action) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(())
-	}
-	async fn finish(self, result: Result<()>) -> Result<()> {
-		self.call(if result.is_ok() { "commit" } else { "refuse" });
-		result
 	}
 }
 fn handed() -> Onward {
@@ -847,8 +871,30 @@ async fn a_grant_revoked_after_the_lease_hands_nothing_on() {
 		revoked: true,
 		..Default::default()
 	};
-	let result = hand_on(&home, "root", Uuid::from_u128(4), chain(), handed()).await;
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			hand_on(
+				&home,
+				outside,
+				"root",
+				Uuid::from_u128(4),
+				chain(),
+				handed(),
+			)
+			.await
+		},
+	))
+	.await;
+	assert!(
+		matches!(
+			result,
+			Err(Error::ForbiddenBecause(
+				ForbiddenReason::CrossNodeGrantRevoked
+			))
+		),
+		"{result:?}"
+	);
 	assert_eq!(
 		home.calls(),
 		[
@@ -864,23 +910,38 @@ async fn a_grant_revoked_after_the_lease_hands_nothing_on() {
 /// saved under the asking grant's command; a refusal of the chain or a chain
 /// that does not start with the authenticated root hands nothing on.
 #[rstest]
-#[case::handed(None, "root", true)]
-#[case::child_refused(Some("task.delegate"), "root", false)]
-#[case::node_refused(Some("federation.execute"), "root", false)]
-#[case::another_root(None, "someone-else", false)]
+#[case::handed(None, "root", None)]
+#[case::child_refused(Some("task.delegate"), "root", Some(ForbiddenReason::PolicyDenied))]
+#[case::node_refused(
+	Some("federation.execute"),
+	"root",
+	Some(ForbiddenReason::PolicyDenied)
+)]
+#[case::another_root(None, "someone-else", Some(ForbiddenReason::WrongScope))]
 #[tokio::test]
 async fn a_live_grant_hands_on_only_what_its_whole_chain_may(
 	#[case] refused: Option<&'static str>,
 	#[case] root: &str,
-	#[case] handed_on: bool,
+	#[case] refusal: Option<ForbiddenReason>,
 ) {
 	let home = Handing {
 		refused,
 		..Default::default()
 	};
-	let result = hand_on(&home, root, Uuid::from_u128(4), chain(), handed()).await;
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| hand_on(&home, outside, root, Uuid::from_u128(4), chain(), handed()).await,
+	))
+	.await;
 	let calls = home.calls();
-	if handed_on {
+	if let Some(expected) = refusal {
+		assert!(
+			matches!(result, Err(Error::ForbiddenBecause(reason)) if reason == expected),
+			"{result:?}"
+		);
+		assert!(!calls.iter().any(|call| call.starts_with("delegate")));
+		assert!(home.saved.lock().unwrap().is_empty());
+	} else {
 		let result = result.unwrap();
 		assert_eq!(result["task_id"], json!(Uuid::from_u128(5)));
 		assert_eq!(
@@ -899,10 +960,6 @@ async fn a_live_grant_hands_on_only_what_its_whole_chain_may(
 				"save"
 			]
 		);
-	} else {
-		assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
-		assert!(!calls.iter().any(|call| call.starts_with("delegate")));
-		assert!(home.saved.lock().unwrap().is_empty());
 	}
 }
 
@@ -914,9 +971,22 @@ async fn a_hand_on_whose_answer_is_not_saved_still_answers_it() {
 		save_fails: true,
 		..Default::default()
 	};
-	let result = hand_on(&home, "root", Uuid::from_u128(4), chain(), handed())
-		.await
-		.unwrap();
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			hand_on(
+				&home,
+				outside,
+				"root",
+				Uuid::from_u128(4),
+				chain(),
+				handed(),
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(result["node_id"], "aidash://third/quiet-falcon-4f8k2m1z");
 	assert_eq!(home.calls().last().unwrap(), "save");
 }
@@ -989,12 +1059,116 @@ async fn a_remote_run_discovers_from_its_homes_task_node_and_rechecks_the_grant(
 	scope.live = false;
 	assert!(matches!(
 		run(&mut scope, "discover", &json!({})).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			ForbiddenReason::CrossNodeGrantRevoked
+		))
 	));
 }
 #[rstest]
+#[tokio::test]
+async fn remote_failure_accepts_the_declared_kind_without_private_text(mut scope: Scope) {
+	let data =
+		json!({"key":"id","revision":8,"status":"FAILED","through_seq":0,"reason":"could_not"});
+	run(&mut scope, "run_message_terminal_transition", &data)
+		.await
+		.unwrap();
+	assert_eq!(scope.applied[0]["effect"]["reason"], "could_not");
+}
+
+fn frozen(disposition: aidash_domain::settlement::RunDisposition) -> Value {
+	use aidash_domain::settlement::{AttemptId, SettlementId, SettlementOutcome, SettlementRecord};
+	let run = Uuid::from_u128(1);
+	let attempt = AttemptId::for_run(run, 0);
+	json!(
+		SettlementRecord::new(
+			SettlementId::for_attempt(attempt),
+			SettlementOutcome::RunAttempt {
+				task_id: Uuid::from_u128(2),
+				run_id: run,
+				attempt_id: attempt,
+				disposition,
+			},
+			vec![],
+			vec![],
+			vec![aidash_domain::settlement::UnrecordedCallRecord {
+				invocation_id: Uuid::from_u128(77),
+				tool: "shell".into(),
+				moved_on: false,
+			}],
+			None,
+			"2030-01-01T00:00:00Z".parse().unwrap(),
+		)
+		.unwrap()
+	)
+}
+
+/// The Home stores what the executing Node froze, so the effect has to carry
+/// it: a checked but dropped record loses its Unrecorded Calls.
+#[rstest]
+#[tokio::test]
+async fn a_frozen_settlement_reaches_the_home_effect(mut scope: Scope) {
+	use aidash_domain::settlement::{ApplicationFailureCode, BoundaryFailure, RunDisposition};
+	let completed = frozen(RunDisposition::Completed { verdict_ref: None });
+	let failed = frozen(RunDisposition::Failed {
+		failure: BoundaryFailure::Application(ApplicationFailureCode::Unclassified),
+	});
+	let task = Uuid::from_u128(2);
+	let key = "id";
+	let mut complete = json!({
+		"key":key,"settlement_version":3,"settlement":completed,"through_seq":0,
+		"completion":aidash_domain::deliverable::Completion::new(
+			task,
+			key,
+			"saved".into(),
+			None,
+		),
+	});
+	complete["completion"]["message_id"] = json!(
+		aidash_domain::deliverable::Completion::message_id(task, key)
+	);
+	run(&mut scope, "run_message_complete", &complete)
+		.await
+		.unwrap();
+	assert_eq!(scope.applied[0]["effect"]["settlement"], completed);
+
+	let transition = json!({
+		"revision":8,"status":"FAILED","through_seq":0,"settlement_version":3,"settlement":failed
+	});
+	run(&mut scope, "run_message_terminal_transition", &transition)
+		.await
+		.unwrap();
+	assert_eq!(scope.applied[1]["effect"]["settlement"], failed);
+}
+
+#[rstest]
+#[case::another_end(json!({"settlement_version":3,"settlement":frozen(
+	aidash_domain::settlement::RunDisposition::Completed { verdict_ref: None }
+)}), "The settlement does not end the Task that way")]
+#[case::none(json!({"settlement_version":3}), "Invalid v3 completion settlement record")]
+#[case::earlier_version(json!({"settlement_version":2,"settlement":{}}), "This settlement version carries no settlement record")]
+#[case::unknown_version(json!({"settlement_version":4}), "Unsupported completion settlement version")]
+#[tokio::test]
+async fn a_terminal_transition_needs_the_settlement_its_version_names(
+	mut scope: Scope,
+	#[case] extra: Value,
+	#[case] message: &str,
+) {
+	let mut data = json!({"revision":8,"status":"FAILED","through_seq":0});
+	for (name, value) in extra.as_object().unwrap() {
+		data[name] = value.clone();
+	}
+	assert!(matches!(
+		run(&mut scope, "run_message_terminal_transition", &data).await,
+		Err(Error::Invalid(error)) if error == message
+	));
+	assert!(scope.applied.is_empty());
+}
+
+#[rstest]
+#[case::private("run_message_terminal_transition",json!({"key":"id","revision":8,"status":"FAILED","through_seq":0,"reason":"private"}),"invalid remote failure reason")]
 #[case::terminal("run_message_terminal_transition",json!({"key":"id","revision":8,"status":"COMPLETED","through_seq":-1}),"invalid terminal sequence")]
 #[case::complete("run_message_complete",json!({"key":"id","settlement_version":2,"completion":aidash_domain::deliverable::Completion::new(Uuid::nil(), "id", "saved".into(), None),"through_seq":-1}),"Invalid completion settlement identity")]
+#[case::complete_v3_bad_record("run_message_complete",json!({"key":"id","settlement_version":3,"completion":aidash_domain::deliverable::Completion::new(Uuid::from_u128(2), "id", "saved".into(), None),"through_seq":0,"settlement":{"invalid":true}}),"Invalid v3 completion settlement record")]
 #[tokio::test]
 async fn negative_terminal_boundaries_fail_before_persistence(
 	mut scope: Scope,
@@ -1186,7 +1360,7 @@ async fn a_matching_agent_id_and_version_do_not_authorize_an_incomplete_or_chang
 ) {
 	assert!(matches!(
 		run(&mut scope, "claim", &json!({"entry":entry,"revision":8})).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(scope.applied.is_empty());
 	assert!(scope.journal.is_empty());
@@ -1375,7 +1549,7 @@ async fn forwarded_assignment_refuses_a_task_the_grant_did_not_create(
 	scope.created = created;
 	assert!(matches!(
 		run(&mut scope, "task_assign", &assign_data()).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(scope.applied.is_empty());
 	assert!(scope.journal.is_empty());
@@ -1457,53 +1631,6 @@ async fn forwarded_thread_search_needs_thread_read_and_refuses_images(mut scope:
 	));
 	assert!(scope.applied.is_empty());
 }
-#[rstest]
-#[case::recall("memory_recall", false)]
-#[case::reflect("memory_reflect", true)]
-#[tokio::test]
-async fn forwarded_recall_names_only_the_admission_and_a_query(
-	mut scope: Scope,
-	#[case] operation: &str,
-	#[case] reflect: bool,
-) {
-	let data = json!({"key":"recall","query":{"text":"what","kinds":[],"max_tokens":100}});
-	run(&mut scope, operation, &data).await.unwrap();
-	assert!(scope.calls.contains(&format!("builtin:{operation}")));
-	assert_eq!(
-		scope.applied[0],
-		json!({"recall":{"admission":Uuid::from_u128(1),"key":"recall","text":"what","reflect":reflect}})
-	);
-	assert!(scope.journal.is_empty());
-	// Neither a bank nor a participant can be named.
-	let steered = json!({"key":"recall","query":{"text":"what","kinds":[],"max_tokens":100},"bank":{"workspace":"x"}});
-	assert!(matches!(
-		run(&mut scope, operation, &steered).await,
-		Err(Error::Invalid(_))
-	));
-}
-#[rstest]
-#[tokio::test]
-async fn forwarded_memory_writes_are_replay_journaled_and_cannot_name_a_bank(mut scope: Scope) {
-	let data = json!({"key":"write","changes":[]});
-	run(&mut scope, "memory_mutate", &data).await.unwrap();
-	assert_eq!(scope.journal[0]["key"], json!("memory_mutate:write"));
-	let steered = json!({"key":"write2","changes":[],"bank":{"participant":null}});
-	assert!(matches!(
-		run(&mut scope, "memory_mutate", &steered).await,
-		Err(Error::Invalid(_))
-	));
-	// The task must still be open for the Home to record a write.
-	scope.task.status = TaskStatus::Completed;
-	assert!(matches!(
-		run(
-			&mut scope,
-			"memory_mutate",
-			&json!({"key":"write3","changes":[]})
-		)
-		.await,
-		Err(Error::Conflict(_))
-	));
-}
 
 fn outbound_prompt() -> String {
 	aidash_domain::capabilities::approvals::outbound_prompt(
@@ -1583,7 +1710,7 @@ async fn an_outbound_read_returns_only_the_question_this_tool_asked(mut scope: S
 	scope.human = Some(request("MCP_CONNECTION"));
 	assert!(matches!(
 		run(&mut scope, "outbound_read", &data).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	// Another tool's approval request is an approval request too, but not this tool's.
 	let mut other = request(aidash_domain::capabilities::approvals::OUTBOUND_REQUEST_KIND);
@@ -1591,7 +1718,7 @@ async fn an_outbound_read_returns_only_the_question_this_tool_asked(mut scope: S
 	scope.human = Some(other);
 	assert!(matches!(
 		run(&mut scope, "outbound_read", &data).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 }
 fn home_request(tools: &[&str]) -> aidash_domain::federation::tool_lists::FederationToolRequest {
@@ -1618,15 +1745,6 @@ fn forwarded_calls() -> Vec<(&'static str, Value)> {
 			json!({"run_id":Uuid::from_u128(1),"input":{"query":"notes","limit":3}}),
 		),
 		("task_assign", assign_data()),
-		(
-			"memory_recall",
-			json!({"key":"recall","query":{"text":"what","kinds":[],"max_tokens":100}}),
-		),
-		(
-			"memory_reflect",
-			json!({"key":"reflect","query":{"text":"what","kinds":[],"max_tokens":100}}),
-		),
-		("memory_mutate", json!({"key":"write","changes":[]})),
 		(
 			"connection_request",
 			json!({"run_id":Uuid::from_u128(1),"key":"ask","prompt":connection_prompt()}),
@@ -1660,13 +1778,9 @@ async fn the_home_refuses_a_forwarded_tool_its_own_request_does_not_name(mut sco
 #[tokio::test]
 async fn the_home_serves_a_forwarded_tool_its_request_or_a_run_only_answer_names(mut scope: Scope) {
 	use aidash_domain::federation::tool_lists::{ToolList, ToolPattern};
-	let listed = home_request(&["thread_search", "memory_*"]);
+	let listed = home_request(&["thread_search"]);
 	let data = json!({"run_id":Uuid::from_u128(1),"input":{"query":"notes","limit":3}});
 	run_requested(&mut scope, "thread_search", &data, &listed)
-		.await
-		.unwrap();
-	let recall = json!({"key":"recall","query":{"text":"what","kinds":[],"max_tokens":100}});
-	run_requested(&mut scope, "memory_recall", &recall, &listed)
 		.await
 		.unwrap();
 	// The Home's "this Run only" answer travels inside the Request it describes.

@@ -1,11 +1,12 @@
 //! Durable opt-in settings, isolated by Tenant, Node and Requester.
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result, authorization::access::Access, database::native};
 use aidash_domain::{
 	memory::enrollment::{Payer, Selection},
 	nodes::NodeName,
 };
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, LockType, OnConflict, PostgresQueryBuilder, Query,
+	Alias, ColumnRef, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
 use uuid::Uuid;
@@ -66,14 +67,14 @@ pub(crate) async fn lock(access: &mut Access, node: &NodeName) -> Result<Enrollm
 	)
 	.execute(&mut *access.tx)
 	.await?;
-	load(access, node, Some(LockType::Update)).await
+	load(access, node, Some(LockMode::Update)).await
 }
 
 pub(crate) async fn read_for_dispatch(access: &mut Access, node: &NodeName) -> Result<Enrollment> {
-	load(access, node, Some(LockType::Share)).await
+	load(access, node, Some(LockMode::Share)).await
 }
 
-async fn load(access: &mut Access, node: &NodeName, lock: Option<LockType>) -> Result<Enrollment> {
+async fn load(access: &mut Access, node: &NodeName, lock: Option<LockMode>) -> Result<Enrollment> {
 	let mut query = Query::select();
 	query
 		.column(ColumnRef::Asterisk)
@@ -81,13 +82,29 @@ async fn load(access: &mut Access, node: &NodeName, lock: Option<LockType>) -> R
 		.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
 		.and_where(Expr::col("node").eq(node.as_str()))
 		.and_where(Expr::col("requester").eq(access.identity.subject.as_str()));
-	if let Some(lock) = lock {
-		query.lock(lock);
-	}
-	let Some(row) = native::query(&query.to_string(PostgresQueryBuilder))
-		.fetch_optional(&mut *access.tx)
+	let row = if let Some(mode) = lock {
+		let key = LockKey::Text(format!(
+			"{}\0{}\0{}",
+			access.identity.tenant,
+			node.as_str(),
+			access.identity.subject
+		));
+		lock_order::query_optional(
+			access.tx.as_mut(),
+			LockResource::MemoryLearningEnrollments,
+			vec![key],
+			mode,
+			None,
+			query,
+			None,
+		)
 		.await?
-	else {
+	} else {
+		native::query(&query.to_string(PostgresQueryBuilder))
+			.fetch_optional(&mut *access.tx)
+			.await?
+	};
+	let Some(row) = row else {
 		if lock.is_some() {
 			return Err(Error::Conflict("memory enrollment disappeared".into()));
 		}
@@ -159,7 +176,9 @@ pub(crate) async fn attach(
 	duty: Uuid,
 	payer: Option<Payer>,
 ) -> Result<()> {
-	let chosen = current.selection.as_ref().ok_or(Error::Forbidden)?;
+	let chosen = current.selection.as_ref().ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
 	if current.duty.is_some_and(|id| id != duty)
 		|| payer
 			.as_ref()

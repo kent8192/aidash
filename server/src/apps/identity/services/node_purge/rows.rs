@@ -34,14 +34,7 @@ pub(super) async fn coverage(tx: &mut dyn TransactionExecutor) -> Result<()> {
 fn tables() -> impl Iterator<Item = &'static str> {
 	crate::bootstrap::build::current()
 		.tables()
-		.filter(|table| {
-			classification::node::ownership(table.name).is_ok_and(|owner| {
-				!matches!(
-					owner,
-					Ownership::Shared | Ownership::Recovery | Ownership::Audit | Ownership::Objects
-				)
-			})
-		})
+		.filter(|table| classification::node::erased(table.name))
 		.map(|table| table.name)
 }
 
@@ -88,15 +81,9 @@ pub(super) async fn validate(tx: &mut dyn TransactionExecutor, owners: &Owners<'
 			.await?
 			.is_some()
 		{
-			return Err(Error::Conflict(
-				if child == "memory_remote_reads" && parent == "memory_units" {
-					"Node purge blocked by a surviving memory read retaining a target Unit; release requires the read owner authorized lifecycle".into()
-				} else {
-					format!(
-						"Node purge blocked by a surviving {child} reference to {parent}; erasure requires the surviving owner authorized lifecycle"
-					)
-				},
-			));
+			return Err(Error::Conflict(format!(
+				"Node purge blocked by a surviving {child} reference to {parent}; erasure requires the surviving owner authorized lifecycle"
+			)));
 		}
 		if reference.cascades || reference.updates_child {
 			let same_tenant = reference
@@ -127,104 +114,114 @@ pub(super) async fn validate(tx: &mut dyn TransactionExecutor, owners: &Owners<'
 }
 
 pub(super) async fn erase(tx: &mut dyn TransactionExecutor, owners: &Owners<'_>) -> Result<()> {
-	// Source deletion invalidates disposable body copies even in surviving Home
-	// journals. Do this before CTID snapshots: invalidation updates journal rows.
-	let (sql, values) = Query::select()
-		.columns(["id", "revision"].map(Alias::new))
-		.from(Alias::new("memory_units"))
-		.and_where(owners.predicate("memory_units")?)
-		.order_by(Alias::new("id"), Order::Asc)
-		.lock(LockType::Update)
-		.build(PostgresQueryBuilder);
-	for row in tx.fetch_all(&sql, convert_values(values)).await? {
-		let unit: Uuid = row
-			.get("id")
-			.map_err(reinhardt::core::exception::Error::from)?;
-		let revision: i64 = row
-			.get("revision")
-			.map_err(reinhardt::core::exception::Error::from)?;
-		crate::apps::knowledge::repositories::remote_memory_reads::erase_receipts_in(
-			tx,
-			owners.tenant,
-			unit,
-			revision,
-			true,
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+	// Lock all doomed tables in strict ascending ADR 0256 rank order so tasks (1690),
+	// semantic_entries (2760), and all other owned tables never invert. Perform
+	// dependency clearing (1690) and receipt invalidation (2760) before taking CTID snapshots of downstream journal tables.
+	//
+	// The purge holds its deletion row (210) from the first statement of the step
+	// to keep a restore out. The registration tables (190, 200) and rows this step
+	// has locked by UUID therefore come late: they are taken with NOWAIT, and a
+	// refusal leaves the whole step to the next purge pass.
+	let mut ordered_tables: Vec<&'static str> = tables().collect();
+	ordered_tables.sort_by_key(|table| {
+		(
+			LockResource::from_table(table).map_or(u16::MAX, |resource| resource.rank().0),
+			*table,
 		)
-		.await?;
-	}
-	let (sql, values) = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("semantic_entries"))
-		.and_where(owners.predicate("semantic_entries")?)
-		.order_by(Alias::new("id"), Order::Asc)
-		.lock(LockType::Update)
-		.build(PostgresQueryBuilder);
-	for row in tx.fetch_all(&sql, convert_values(values)).await? {
-		let entry: Uuid = row
-			.get("id")
-			.map_err(reinhardt::core::exception::Error::from)?;
-		crate::apps::knowledge::repositories::remote_memory_reads::erase_entry_receipts_in(
+	});
+	let mut snapshot = BTreeMap::<&'static str, Vec<String>>::new();
+	for table in ordered_tables {
+		let Some((resource, key)) = LockResource::whole_table(table) else {
+			return Err(Error::Conflict(format!(
+				"Node purge table {table} is missing from database::lock_order::LockResource"
+			)));
+		};
+		let behavior = lock_order::late_in(tx, resource, std::slice::from_ref(&key)).await?;
+		if table == "tasks" {
+			let tasks: Vec<Uuid> = lock_order::locked_ids(
+				tx,
+				LockResource::Tasks,
+				vec![LockKey::All],
+				LockMode::Update,
+				behavior,
+				Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("tasks"))
+					.and_where(owners.predicate("tasks")?)
+					.order_by(Alias::new("id"), Order::Asc)
+					.to_owned(),
+				"id",
+			)
+			.await?;
+			validate(tx, owners).await?;
+			if !tasks.is_empty() {
+				let tenant = owners.tenant.to_owned();
+				lock_order::execute_update_for_mode(
+					tx,
+					LockResource::Tasks,
+					tasks.iter().copied().map(LockKey::Uuid).collect(),
+					LockMode::Update,
+					true,
+					|update| {
+						update
+							// The statement is sent without binds, where an empty array has no type.
+							.value_expr(Alias::new("dependencies"), Expr::cust("'{}'::uuid[]"))
+							.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+							.and_where(selectors::ids(Expr::col("id").into(), &tasks));
+					},
+				)
+				.await?;
+			}
+		} else if table == "semantic_entries" {
+			let entries: Vec<Uuid> = lock_order::locked_ids(
+				tx,
+				LockResource::SemanticEntries,
+				vec![LockKey::All],
+				LockMode::Update,
+				behavior,
+				Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("semantic_entries"))
+					.and_where(owners.predicate("semantic_entries")?)
+					.order_by(Alias::new("id"), Order::Asc)
+					.to_owned(),
+				"id",
+			)
+			.await?;
+			for entry in entries {
+				crate::apps::knowledge::repositories::remote_memory_reads::erase_entry_receipts_in(
+					tx,
+					owners.tenant,
+					entry,
+				)
+				.await?;
+			}
+		}
+		// The rows locked by UUID above are taken again here for their CTIDs.
+		let behavior = lock_order::late_in(tx, resource, std::slice::from_ref(&key)).await?;
+		let ids = lock_order::query_all(
 			tx,
-			owners.tenant,
-			entry,
+			resource,
+			vec![key],
+			LockMode::Update,
+			behavior,
+			Query::select()
+				.expr_as(
+					selectors::col(table, "ctid").cast_as(Alias::new("text")),
+					Alias::new("location"),
+				)
+				.from(Alias::new(table))
+				.and_where(owners.predicate(table)?)
+				.order_by((Alias::new(table), Alias::new("ctid")), Order::Asc)
+				.to_owned(),
+			None,
+			None,
 		)
-		.await?;
-	}
-	// The verified doomed parent owns its dependency array. Clear only that
-	// parent data through the existing sync trigger before CTID capture; direct
-	// task_dependencies DML is forbidden. This also handles a valid parent B /
-	// child A graph where B depends on A and leaf-only DELETE cannot proceed.
-	let (sql, values) = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("tasks"))
-		.and_where(owners.predicate("tasks")?)
-		.lock(LockType::Update)
-		.build(PostgresQueryBuilder);
-	let tasks = tx
-		.fetch_all(&sql, convert_values(values))
 		.await?
 		.into_iter()
-		.map(|row| {
-			row.get::<Uuid>("id")
-				.map_err(reinhardt::core::exception::Error::from)
-		})
-		.collect::<std::result::Result<Vec<_>, _>>()?;
-	validate(tx, owners).await?;
-	if !tasks.is_empty() {
-		let empty = reinhardt::query::Value::Array(
-			reinhardt::query::ArrayType::Uuid,
-			Some(Box::new(Vec::new())),
-		);
-		let (sql, values) = Query::update()
-			.table(Alias::new("tasks"))
-			.value_expr(Alias::new("dependencies"), Expr::value(empty))
-			.and_where(Expr::col("tenant").eq(Expr::value(owners.tenant)))
-			.and_where(selectors::ids(Expr::col("id").into(), &tasks))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await?;
-	}
-	let mut snapshot = BTreeMap::<&'static str, Vec<String>>::new();
-	// Lock all prospective parents before revalidating cascades. Referencing
-	// inserts now wait on these rows; no selected row is updated before DELETE.
-	for table in tables() {
-		let (sql, values) = Query::select()
-			.expr_as(
-				selectors::col(table, "ctid").cast_as(Alias::new("text")),
-				Alias::new("location"),
-			)
-			.from(Alias::new(table))
-			.and_where(owners.predicate(table)?)
-			.lock(LockType::Update)
-			.build(PostgresQueryBuilder);
-		let ids = tx
-			.fetch_all(&sql, convert_values(values))
-			.await?
-			.into_iter()
-			.map(|r| {
-				r.get::<String>("location")
-					.map_err(reinhardt::core::exception::Error::from)
-			})
-			.collect::<std::result::Result<Vec<_>, _>>()?;
+		.map(|r| r.try_get::<String>("location"))
+		.collect::<Result<Vec<_>>>()?;
 		snapshot.insert(table, ids);
 	}
 	validate(tx, owners).await?;
@@ -245,7 +242,7 @@ pub(super) async fn erase(tx: &mut dyn TransactionExecutor, owners: &Owners<'_>)
 			.and_where(selectors::ctids(table, ids))
 			.build(PostgresQueryBuilder);
 		// Unbounded until #744 splits it into batches.
-		crate::database::limits::execute_unlimited(&mut *tx, &sql, convert_values(values)).await?;
+		lock_order::execute_table_dml(tx, table, &sql, values).await?;
 	}
 	Ok(())
 }

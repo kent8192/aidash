@@ -1,13 +1,17 @@
 //! Tenant-scoped upload rows. Every read names the Tenant and the person who
 //! started the upload, so one person never sees another's upload.
-use crate::{Result, apps::execution::repositories::capability_objects::transfer};
+use crate::{
+	Result,
+	apps::execution::repositories::capability_objects::transfer,
+	database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+};
 use reinhardt::db::{
 	backends::TransactionExecutor,
 	orm::{QueryRow, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, SelectStatement, SimpleExpr, Value,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	SelectStatement, SimpleExpr, Value,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use uuid::Uuid;
@@ -81,10 +85,16 @@ pub(super) async fn locked(
 		.and_where(col("tenant").eq(Expr::value(tenant)))
 		.and_where(col("owner").eq(Expr::value(owner)))
 		.and_where(col("id").eq(Expr::value(id)))
-		.lock(LockType::Update)
-		.lock_behavior(LockBehavior::SkipLocked)
 		.to_owned();
-	Ok(rows::<Row>(tx, &query).await?.pop())
+	lock_order::queries::query_optional_model(
+		tx,
+		LockResource::CoreTusUploads,
+		vec![LockKey::Uuid(id)],
+		LockMode::Update,
+		Some(NonBlocking::SkipLocked),
+		query,
+	)
+	.await
 }
 
 /// An upload locked for assembly admission or publication. `None` when it is gone or another transaction holds it.
@@ -98,10 +108,16 @@ pub(super) async fn assembling(
 		.from(Alias::new(UPLOADS))
 		.and_where(col("tenant").eq(Expr::value(tenant)))
 		.and_where(col("id").eq(Expr::value(id)))
-		.lock(LockType::Update)
-		.lock_behavior(LockBehavior::SkipLocked)
 		.to_owned();
-	Ok(rows::<Row>(tx, &query).await?.pop())
+	lock_order::queries::query_optional_model(
+		tx,
+		LockResource::CoreTusUploads,
+		vec![LockKey::Uuid(id)],
+		LockMode::Update,
+		Some(NonBlocking::SkipLocked),
+		query,
+	)
+	.await
 }
 
 /// An upload as it is now, without a lock; with `owner`, only that person's.
@@ -157,23 +173,17 @@ pub(super) fn idle() -> SimpleExpr {
 /// Takes the Tenant's assembly turn until the transaction ends, without
 /// waiting: `false` while another assembly of the Tenant holds it.
 pub(super) async fn assembly_turn(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<bool> {
-	#[derive(Deserialize)]
-	struct Turn {
-		taken: bool,
-	}
-	let query = Query::select()
-		.expr_as(
-			SimpleExpr::CustomWithExpr(
-				"pg_try_advisory_xact_lock(hashtextextended(?, 0))".into(),
-				vec![Expr::value(format!("core-upload-assembly:{tenant}")).into()],
-			),
-			Alias::new("taken"),
-		)
-		.to_owned();
-	if !rows::<Turn>(tx, &query)
-		.await?
-		.pop()
-		.is_some_and(|turn| turn.taken)
+	let key = format!("core-upload-assembly:{tenant}");
+	if !lock_order::try_advisory_xact(
+		tx,
+		LockResource::AdvisoryUpload,
+		LockKey::Text(tenant.to_owned()),
+		vec![SimpleExpr::CustomWithExpr(
+			"hashtextextended(?, 0)".into(),
+			vec![Expr::value(key).into()],
+		)],
+	)
+	.await?
 	{
 		return Ok(false);
 	}
@@ -267,7 +277,7 @@ pub(super) async fn freed_by_parts(
 		.from(Alias::new(PARTS))
 		.and_where(part("tenant").eq(Expr::value(tenant)))
 		.and_where(part("upload_id").eq(Expr::value(upload)));
-	for table in crate::apps::execution::repositories::reclamation::BLOB_OWNERS {
+	for (table, digest) in crate::apps::execution::repositories::reclamation::BLOB_OWNERS {
 		let mut owner = Query::select();
 		owner
 			.expr(Expr::value(1))
@@ -277,7 +287,7 @@ pub(super) async fn freed_by_parts(
 					.equals((Alias::new(PARTS), Alias::new("tenant"))),
 			)
 			.and_where(
-				Expr::col((Alias::new("owner"), Alias::new("digest")))
+				Expr::col((Alias::new("owner"), Alias::new(digest)))
 					.equals((Alias::new(PARTS), Alias::new("digest"))),
 			);
 		if table == PARTS {

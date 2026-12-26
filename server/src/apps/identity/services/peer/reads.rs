@@ -40,26 +40,41 @@ impl Access {
 			.await?;
 		// This independent commit precedes invocation/context persistence, so a
 		// killed worker cannot retain metadata without its visibility dependency.
-		let mut tx = self.pool.begin(&self.tenancy()?).await?;
-		for agent in agents.iter().filter(|agent| agent.node_id != own) {
-			let metadata = serde_json::to_value(&agent.entity)?;
-			let conflict =
-				OnConflict::columns(["run_id", "node_id", "entry_id", "entry_version", "digest"]);
-			let conflict = if run_only {
-				conflict.do_nothing()
-			} else {
-				conflict
-					.update_columns(["run_only"])
-					.action_and_where(Expr::col(("authorization_run_remote_reads", "run_only")))
-			};
+		let remote = agents
+			.iter()
+			.filter(|agent| agent.node_id != own)
+			.map(|agent| {
+				let metadata = serde_json::to_value(&agent.entity)?;
+				Ok((
+					agent.node_id.clone(),
+					agent.entity.id.clone(),
+					agent.entity.version.clone(),
+					digest(&metadata),
+					metadata,
+					same_tenant.contains(&agent.node_id),
+				))
+			})
+			.collect::<Result<Vec<_>>>()?;
+		if remote.is_empty() {
+			return Ok(());
+		}
+		self.commit_read_membership(async |tx| {
+			for (node_id, entry_id, entry_version, digest_value, metadata, is_same_tenant) in remote
 			{
-				let query_bind_1 = run;
-				let query_bind_2 = &agent.node_id;
-				let query_bind_3 = &agent.entity.id;
-				let query_bind_4 = &agent.entity.version;
-				let query_bind_5 = digest(&metadata);
-				let query_bind_6 = metadata;
-				let query_bind_7 = same_tenant.contains(&agent.node_id);
+				let conflict = OnConflict::columns([
+					"run_id",
+					"node_id",
+					"entry_id",
+					"entry_version",
+					"digest",
+				]);
+				let conflict = if run_only {
+					conflict.do_nothing()
+				} else {
+					conflict
+						.update_columns(["run_only"])
+						.action_and_where(Expr::col(("authorization_run_remote_reads", "run_only")))
+				};
 				crate::database::native::query(
 					&Query::insert()
 						.into_table(Alias::new("authorization_run_remote_reads"))
@@ -78,32 +93,32 @@ impl Access {
 							Query::select()
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
+									vec![Expr::value(run.to_owned()).into()],
 								))
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
-									vec![Expr::value(query_bind_2.to_owned()).into()],
+									vec![Expr::value(node_id).into()],
 								))
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
-									vec![Expr::value(query_bind_3.to_owned()).into()],
+									vec![Expr::value(entry_id).into()],
 								))
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
-									vec![Expr::value(query_bind_4.to_owned()).into()],
+									vec![Expr::value(entry_version).into()],
 								))
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
-									vec![Expr::value(query_bind_5.to_owned()).into()],
+									vec![Expr::value(digest_value).into()],
 								))
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
-									vec![Expr::value(query_bind_6.to_owned()).into()],
+									vec![Expr::value(metadata).into()],
 								))
 								.expr(crate::database::scope::tenant())
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
-									vec![Expr::value(query_bind_7).into()],
+									vec![Expr::value(is_same_tenant).into()],
 								))
 								.expr(Expr::value(run_only))
 								.to_owned(),
@@ -111,11 +126,12 @@ impl Access {
 						.on_conflict(conflict)
 						.to_string(PostgresQueryBuilder),
 				)
-				.execute(&mut *tx)
-				.await?
-			};
-		}
-		tx.commit().await?;
+				.execute(&mut **tx)
+				.await?;
+			}
+			Ok(())
+		})
+		.await?;
 		Ok(())
 	}
 
@@ -152,16 +168,25 @@ impl PeerReads {
 	pub(crate) async fn verify(&self, admitted: Admitted, input: VerifyInput) -> Result<bool> {
 		let f = self.runtime.clone();
 		aidash_domain::federation::registry_reads::validate(&input.references)?;
-		let mut access = super::access(&f, &admitted).await?;
-		let result = aidash_application::federation::registry_reads::verify(
-			&mut crate::bootstrap::registry_verification_scope(
-				&mut access,
-				&admitted.receiver.node,
-			),
-			&input.references,
-		)
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async move |outside| {
+				let admitted_for_work = admitted.clone();
+				super::with_access(outside, &f, &admitted, false, move |access, _within| {
+					Box::pin(async move {
+						aidash_application::federation::registry_reads::verify(
+							&mut crate::bootstrap::registry_verification_scope(
+								access,
+								&admitted_for_work.receiver.node,
+							),
+							&input.references,
+						)
+						.await
+						.map_err(Into::into)
+					})
+				})
+				.await
+			},
+		))
 		.await
-		.map_err(Into::into);
-		access.finish(result).await
 	}
 }

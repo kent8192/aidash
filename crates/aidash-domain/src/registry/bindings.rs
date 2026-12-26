@@ -45,9 +45,6 @@ pub const DEFAULT_TOOLS: &[&str] = &[
 	"deliverable_note",
 	"thread_message",
 	"attachment_copy",
-	"memory_mutate",
-	"memory_recall",
-	"memory_reflect",
 	"duty_create",
 	"duty_list",
 	"duty_update",
@@ -56,13 +53,6 @@ pub const DEFAULT_TOOLS: &[&str] = &[
 /// The core capability `schedules` (#557): on by default, so its tools are
 /// default tools an Agent definition removes with `remove_default`.
 pub const SCHEDULE_TOOLS: &[&str] = &["duty_create", "duty_list", "duty_update", "duty_delete"];
-/// Default builtins that act on the Agent's own memory. Without a memory
-/// provider every call would be refused, so a Run excludes them instead of
-/// offering them (#600, #617). Binding resolution gives an Agent that binds
-/// no provider Built-in Memory (#852).
-pub const MEMORY_TOOLS: &[&str] = &["memory_mutate", "memory_recall", "memory_reflect"];
-/// Opt-in memory tools are registered but not added to existing default Bindings.
-pub const EXPLICIT_MEMORY_TOOLS: &[&str] = &["memory_repl", "memory_semantic_search"];
 /// Whether a resolved definition is a memory provider. A native conversation
 /// or semantic memory source (a definition with `schema_version`) is a
 /// `memory` Binding without one: it only feeds automatic context. This is
@@ -169,7 +159,9 @@ pub fn definition_references(
 			let provider: crate::memory::ProviderConfig =
 				serde_json::from_value(entry.config.clone())?;
 			if let Some(declaration) = provider.context_source {
-				declaration.validate()?;
+				if !memory_defaults::is_builtin_memory(entry) {
+					declaration.validate()?;
+				}
 				result.extend(declaration.references());
 			}
 			for role in [
@@ -243,8 +235,9 @@ pub struct AgentBindings {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	#[schemars(with = "Option<crate::harness_contract::HarnessContract>")]
 	pub harness_contract: Option<crate::harness_contract::HarnessContractPin>,
-	/// Prompt-caching opt-in pinned by every Run of this Agent (ADR 0019).
-	/// Omitted means `off` and is not serialized, like `projection_version`.
+	/// Prompt-caching choice pinned by every Run of this Agent. Omitted means
+	/// enabled wherever the Run's model supports it, and is not serialized, like
+	/// `projection_version`. New definitions may only write `off` (ADR 0115).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub prompt_cache: Option<crate::projection::PromptCache>,
 	/// The Agent Plugin copies this Agent version takes in (ADR 0072). Omitted when empty, so
@@ -257,6 +250,71 @@ pub struct AgentBindings {
 	pub agent_plugin_settings: crate::agent_plugin::PluginSettings,
 }
 impl AgentBindings {
+	/// Lookup is the common prerequisite for navigation and semantic search. The
+	/// legacy recall tools follow it for every Agent; document reads and L0 use
+	/// [`Self::excludes_document_lookup`].
+	pub fn memory_lookup_disabled(&self, tenant: &[String]) -> bool {
+		crate::tool::preinstalled::MemoryGroup::Lookup.disabled(tenant, &self.remove_default)
+	}
+
+	pub fn memory_edit_disabled(&self, tenant: &[String]) -> bool {
+		crate::tool::preinstalled::MemoryGroup::Edit.disabled(tenant, &self.remove_default)
+	}
+
+	/// Evaluate removals by the declared operation, including aliased calls
+	/// and the legacy paths into the same data.
+	pub fn excludes_memory_tool(&self, agent: &QualifiedRef, id: &str) -> bool {
+		use crate::tool::{conductor, preinstalled::MemoryGroup};
+		let Some(operation) = id.strip_prefix("aidash.") else {
+			return false;
+		};
+		let Some(group) = MemoryGroup::switch(operation) else {
+			return false;
+		};
+		if agent.id == conductor::ID && MemoryGroup::operation(operation).is_some() {
+			return group != MemoryGroup::Lookup || self.excludes_document_lookup(agent);
+		}
+		group.disabled(&[], &self.remove_default)
+	}
+
+	/// Whether this Agent gives up document lookup, and the L0 index with it.
+	/// The Conductor removed the old recall tools to forbid Personal access, and
+	/// still reads the shared scopes. Only the current names switch it off there.
+	pub fn excludes_document_lookup(&self, agent: &QualifiedRef) -> bool {
+		use crate::tool::{conductor, preinstalled::MemoryGroup};
+		if agent.id != conductor::ID {
+			return self.memory_lookup_disabled(&[]);
+		}
+		!conductor::is_intake_version(&agent.version)
+			|| self
+				.remove_default
+				.iter()
+				.any(|name| MemoryGroup::switch(name) == Some(MemoryGroup::Lookup))
+	}
+
+	/// Additional defaults are resolved against installed providers, outside
+	/// saved normalization, just like release Skills. The Conductor removed the
+	/// old Hindsight defaults to forbid Personal access, and gets scoped reads.
+	pub fn internal_memory_defaults(&self, agent: &QualifiedRef) -> Vec<NormalizedBinding> {
+		use crate::tool::preinstalled::MemoryGroup;
+		if !self.exposure_policy().is_deferred() {
+			return vec![];
+		}
+		MemoryGroup::ALL
+			.into_iter()
+			.flat_map(MemoryGroup::operations)
+			.filter_map(|operation| {
+				let target = QualifiedRef::builtin(&agent.registry_deployment, operation);
+				(!self.excludes_memory_tool(agent, &target.id)
+					&& !self.bindings.iter().any(|item| item.target == target))
+				.then(|| NormalizedBinding {
+					binding: Binding::tool(target),
+					origin: BindingOrigin::Default,
+				})
+			})
+			.collect()
+	}
+
 	/// Whether some Agent Plugin carries a Skill, which makes it a Skill context like a Skill
 	/// Source.
 	pub fn has_plugin_skills(&self) -> bool {
@@ -266,7 +324,7 @@ impl AgentBindings {
 	}
 	/// The resolved Exposure policy; omitted uses immediate exposure.
 	pub fn exposure_policy(&self) -> ExposurePolicy {
-		self.exposure.unwrap_or_default()
+		self.exposure.unwrap_or_else(ExposurePolicy::from_omitted)
 	}
 	pub fn validate(&self) -> Result<()> {
 		let policy = self.exposure_policy();
@@ -290,6 +348,7 @@ impl AgentBindings {
 		if self.remove_default.iter().any(|name| {
 			!defaults.contains(&crate::tool::thread_tools::current(name))
 				&& !builtin_skills::IDS.contains(&name.as_str())
+				&& crate::tool::preinstalled::MemoryGroup::switch(name).is_none()
 		}) || self.remove_default.iter().collect::<BTreeSet<_>>().len()
 			!= self.remove_default.len()
 		{
@@ -365,8 +424,8 @@ impl AgentBindings {
 	/// is today's set before the file tools moved to 1.0.1 with #745, which
 	/// sets 1–6 predate, and 7 is today's set before the Thread tools of
 	/// #1008 replaced the Workspace tools, which every historical set binds);
-	/// `mode >= HISTORICAL_DEFAULT_SETS` also binds `memory_mutate` and
-	/// `subnode_task` at the 1.0.0 they had before they moved to 1.1.0.
+	/// `mode >= HISTORICAL_DEFAULT_SETS` also binds `subnode_task` at the 1.0.0
+	/// it had before it moved to 1.1.0.
 	/// `previous_scratch_tools` checks snapshots with the old file declarations.
 	fn normalize_mode(
 		&self,
@@ -451,10 +510,11 @@ impl AgentBindings {
 				"workspace_search" if matches!(mode, 0 | 5) => &["1.0.0", "1.1.0"],
 				"file_read" => &["1.0.0", "1.0.1", "1.1.0", "1.2.0"],
 				"file_search" | "attachment_copy" => &["1.0.0", "1.0.1"],
-				"memory_mutate" | "agent_discover" => &["1.0.0", "1.1.0", "1.2.0"],
+				"agent_discover" => &["1.0.0", "1.1.0", "1.2.0"],
 				"skill_list" | "skill_load" => &["1.0.0"],
 				"skill_read" => &["1.0.0", "1.1.0"],
 				"thread_read" | "thread_search" | "thread_message" => &["1.0.0"],
+				"human_request" => &[crate::tool::conductor::LOST_CALL_HUMAN_REQUEST],
 				_ => &[],
 			};
 			if let Some(binding) = self.bindings.iter().find(|b| {
@@ -465,7 +525,7 @@ impl AgentBindings {
 				target = binding.target.clone();
 			}
 
-			if previous_builtin_versions && matches!(*operation, "memory_mutate" | "subnode_task") {
+			if previous_builtin_versions && *operation == "subnode_task" {
 				target.version = "1.0.0".into();
 			}
 			let explicit = self
@@ -538,6 +598,10 @@ impl Entry {
 				&& !matches!(
 					self.version.as_str(),
 					conductor::VERSION
+						| conductor::DECISIONS_VERSION
+						| conductor::BREAKER_HOLD_VERSION
+						| conductor::MEDIA_EVIDENCE_VERSION
+						| conductor::SETTLEMENT_VERSION
 						| conductor::MIGRATION_VERSION
 						| conductor::ASK_VERIFICATION_VERSION
 						| conductor::WORK_QUEUE_ITEMS_VERSION
@@ -797,20 +861,20 @@ impl QualifiedRef {
 			registry_deployment: node.into(),
 			id: format!("aidash.{operation}"),
 			// Task Goals (#1020) and Task Models (#1155) each changed the task
-			// tools; the versions before both are kept as legacy entries. The
-			// versioned learning sources (#1205) added Evidence kinds to
-			// memory_mutate after the Topology's 1.2.0.
+			// tools; the versions before both are kept as legacy entries.
+			// Conductor Requests (ADR 0240) added `resolves` to topology_apply
+			// and task_plan_apply and a required reason to task_plan_reject.
 			version: match operation {
-				"subnode_task" => "1.4.0",
-				"workspace_read" | "task_create" | "task_delegate" | "memory_mutate"
-				| "file_read" | "duty_create" | "duty_update" | "agent_discover"
-				| "goal_propose" | "topology_check" | "topology_apply" => "1.3.0",
+				"topology_apply" => "1.5.0",
+				"subnode_task" | "topology_check" | "task_plan_apply" => "1.4.0",
+				"workspace_read" | "task_create" | "task_delegate" | "file_read"
+				| "duty_create" | "duty_update" | "agent_discover" | "goal_propose" => "1.3.0",
 				"workspace_search" | "workspace_message" | "thread_read" | "file_search"
-				| "task_plan_apply" | "skill_read" => "1.2.0",
+				| "skill_read" | "work_return" | "queue_enqueue" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
 				| "attachment_copy" | "task_assign" | "workspace_wait" | "human_request"
-				| "work_handoff" | "pass" | "playbook_read" | "work_return" | "queue_enqueue"
-				| "skill_list" | "skill_load" => "1.1.0",
+				| "skill_list" | "skill_load" | "work_handoff" | "pass" | "playbook_read"
+				| "task_plan_reject" => "1.1.0",
 				_ => "1.0.0",
 			}
 			.into(),
@@ -1563,7 +1627,12 @@ impl BindingSnapshot {
 							&& matches!(
 								binding.identity.version.as_str(),
 								"1.0.0" | "1.0.1" | "1.1.0"
-							))) && binding.alias.as_deref() == Some(*name)
+							)) || (*name == "human_request"
+						&& binding.identity
+							== QualifiedRef {
+								version: crate::tool::conductor::LOST_CALL_HUMAN_REQUEST.into(),
+								..identity
+							})) && binding.alias.as_deref() == Some(*name)
 				}) && binding.origin == BindingOrigin::Required
 					&& binding.excluded_reason.is_none()
 			}) {

@@ -1162,7 +1162,7 @@ async fn an_import_keeps_one_immutable_copy_per_digest_and_only_for_a_caller_who
 	)
 	.await;
 	// Assert: a subject without registry.create causes no fetch and stores nothing.
-	assert!(matches!(denied, Err(aidash_server::Error::Forbidden)));
+	assert!(matches!(&denied, Err(error) if error.is_forbidden()));
 	assert_eq!(denied_calls, 0);
 	// The import returns the reference the Agent definition pins.
 	let first = first.unwrap();
@@ -1465,7 +1465,7 @@ async fn marketplace_copy_is_local_and_recall_survives_disconnect(
 	)
 	.await;
 	assert!(
-		matches!(&denied, Err(aidash_server::Error::Forbidden)),
+		matches!(&denied, Err(error) if error.is_forbidden()),
 		"expected Personal Library ownership denial; actual={denied:?}; error_display={}",
 		denied
 			.as_ref()
@@ -1590,7 +1590,7 @@ async fn marketplace_copy_is_local_and_recall_survives_disconnect(
 		&reference,
 	)
 	.await;
-	assert!(matches!(denied, Err(aidash_server::Error::Forbidden)));
+	assert!(matches!(&denied, Err(error) if error.is_forbidden()));
 	let mut new_version = serde_json::to_value(&entry).unwrap();
 	new_version["version"] = json!("2.0.0");
 	let (status, body) = register(&acme, &new_version).await;
@@ -1637,7 +1637,7 @@ async fn marketplace_copy_is_local_and_recall_survives_disconnect(
 	)
 	.await;
 	assert!(
-		matches!(rejected, Err(aidash_server::Error::Forbidden)),
+		matches!(&rejected, Err(error) if error.is_forbidden()),
 		"{rejected:?}"
 	);
 	let runs = runtime.store.runs(&scope).await.unwrap();
@@ -1970,10 +1970,16 @@ async fn import_file(owner: &APIClient, file: &Value, status: u16) -> Value {
 	)
 }
 
+/// An omitted version and `latest` mean the same (ADR 0199, #1471, #1498).
 #[rstest]
+#[case::omitted("helper")]
+#[case::latest("helper@latest")]
+#[case::exact("helper@1.1.0")]
+#[case::builtin_latest("aidash.writer-translator@latest")]
 #[tokio::test]
 async fn playbook_import_registers_a_draft_with_approved_recommendations(
 	#[future] endpoint: EndpointFixture,
+	#[case] recommended: &str,
 ) {
 	let fixture = endpoint.await;
 	tenant(&fixture, "acme").await;
@@ -1996,7 +2002,7 @@ async fn playbook_import_registers_a_draft_with_approved_recommendations(
 		200
 	);
 	let file = playbook_file(one_task_playbook(
-		json!({"id":"worker","kind":"agent","ref":"helper","why":"Writes the summary."}),
+		json!({"id":"worker","kind":"agent","ref":recommended,"why":"Writes the summary."}),
 	));
 	let saved = import_file(&owner, &file, 200).await;
 	assert_eq!(saved["id"], "imported-review");
@@ -2010,6 +2016,39 @@ async fn playbook_import_registers_a_draft_with_approved_recommendations(
 		.unwrap();
 	assert_eq!(draft["needs_approval"], true);
 	assert!(draft["approval"].is_null());
+}
+
+/// `latest` never selects a pre-release; only its exact version does (ADR 0199).
+#[rstest]
+#[case::omitted("helper", 400)]
+#[case::latest("helper@latest", 400)]
+#[case::exact("helper@1.1.0-rc.1", 200)]
+#[tokio::test]
+async fn playbook_import_takes_a_pre_release_only_by_its_exact_version(
+	#[future] endpoint: EndpointFixture,
+	#[case] recommended: &str,
+	#[case] status: u16,
+) {
+	let fixture = endpoint.await;
+	tenant(&fixture, "acme").await;
+	let owner = credential(&fixture, "acme", "owner").await;
+	for (entry, approved) in [
+		(model("model"), approval("model", "1.0.0", true)),
+		(
+			agent("helper", "1.1.0-rc.1", "model"),
+			approval("helper", "1.1.0-rc.1", true),
+		),
+	] {
+		assert_eq!(register(&owner, &entry).await.0, 200);
+		assert_eq!(approve(&owner, "acme", json!([approved])).await.0, 200);
+	}
+	let file = playbook_file(one_task_playbook(
+		json!({"id":"worker","kind":"agent","ref":recommended,"why":"Writes the summary."}),
+	));
+	let result = import_file(&owner, &file, status).await;
+	if status == 400 {
+		assert_eq!(result["violations"][0]["code"], "agent_missing", "{result}");
+	}
 }
 
 #[rstest]

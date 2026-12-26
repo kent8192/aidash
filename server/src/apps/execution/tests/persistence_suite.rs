@@ -1,3 +1,4 @@
+#![recursion_limit = "256"] // Layout of nested memory test futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 #[path = "support/native_database.rs"]
 mod native_database;

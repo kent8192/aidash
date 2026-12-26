@@ -52,8 +52,10 @@ BEGIN
     RETURN;
   END IF;
   FOR g IN SELECT * FROM (VALUES
-    ('aidash_egress', 'SELECT', ARRAY['reinhardt_migrations','workload_egress_credentials','tenant_secrets','scratch_spaces','scratch_space_settings','scratch_space_members','tenant_deletions','node_deletions','egress_run_revocations','subnodes','authorization_remote_admissions','core_operations','registry','authorization_catalog','marketplace_plugin_recalls','agent_plugin_copies','authorization_execution','authorization_bundles','budgets','budget_lineage','threads']),
-    ('aidash_egress', 'SELECT (id, tenant, duty_id)', ARRAY['tasks']),
+    ('aidash_egress', 'SELECT', ARRAY['reinhardt_migrations','workload_egress_credentials','tenant_secrets','scratch_spaces','scratch_space_heartbeats','scratch_space_settings','scratch_space_members','tenant_deletions','node_deletions','egress_run_revocations','subnodes','authorization_remote_admissions','core_operations','registry','authorization_catalog','marketplace_plugin_recalls','agent_plugin_copies','authorization_execution','authorization_bundles','budgets','budget_lineage','threads']),
+    ('aidash_egress', 'SELECT (id, tenant, duty_id, parent_id, thread_id, node_handoff_card_id)', ARRAY['tasks']),
+    ('aidash_egress', 'SELECT, INSERT, UPDATE', ARRAY['run_interventions']),
+    ('aidash_egress', 'INSERT', ARRAY['card_intervention_requests']),
     ('aidash_egress', 'SELECT, UPDATE (pinned_version, scopes, access_expires_at, state, updated_at, revision)', ARRAY['oauth_connections']),
     ('aidash_egress', 'SELECT, INSERT', ARRAY['egress_scope_refusals','egress_scope_events','events']),
     ('aidash_egress', 'SELECT, INSERT, UPDATE', ARRAY['egress_requests','egress_scope_state','egress_scope_daily']),
@@ -70,7 +72,7 @@ BEGIN
     ('aidash_preview', 'SELECT (run_id, thread_id, resource_kind, resource_id)', ARRAY['authorization_run_reads','authorization_run_outputs']),
     ('aidash_preview', 'SELECT (grant_id, thread_id, resource_kind, resource_id)', ARRAY['authorization_remote_outputs']),
     ('aidash_preview', 'SELECT (id, tenant, subject, parent_id, revoked_at, expires_at, end_reason, mapping_id)', ARRAY['authorization_credentials']),
-    ('aidash_preview', 'SELECT', ARRAY['authorization_bundles','registry','authorization_threads','nodes','threads','node_deletions','tenant_deletions','authorization_catalog','tasks','duties','messages','conversations','generation_requests','channel_attachments','authorization_run_registry_reads','authorization_run_remote_reads','authorization_remote_execution','authorization_remote_grants','drive_versions','drive_entries','drives','drive_run_reads','memory_units','memory_participants','memory_banks','memory_bank_settings','memory_run_bindings','memory_publications','memory_journal_proofs','memory_run_reads','memory_remote_reads','memory_tenant_scope','run_context_events','invocations']),
+    ('aidash_preview', 'SELECT', ARRAY['authorization_bundles','registry','authorization_threads','nodes','threads','node_deletions','tenant_deletions','authorization_catalog','tasks','duties','messages','conversations','generation_requests','channel_attachments','authorization_run_registry_reads','authorization_run_remote_reads','authorization_remote_execution','authorization_remote_grants','drive_versions','drive_entries','drives','drive_run_reads','memory_participants','memory_banks','memory_run_bindings','memory_journal_proofs','run_context_events','invocations']),
     ('aidash_preview', 'SELECT (id, tenant, subject, resource, scopes, refresh_expires_at, access_expires_at, state)', ARRAY['oauth_connections']),
     ('aidash_preview', 'SELECT, UPDATE (used_at)', ARRAY['core_preview_tickets']),
     ('aidash_preview', 'SELECT, INSERT, UPDATE (served_bytes, last_seen_at)', ARRAY['core_preview_sessions']),

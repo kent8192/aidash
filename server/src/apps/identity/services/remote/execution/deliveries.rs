@@ -6,6 +6,7 @@
 use super::*;
 use crate::apps::execution::repositories::transfer;
 use crate::apps::identity::serializers::remote_execution_commands::{DeliveryChunk, DeliveryOpen};
+use crate::apps::workspaces::repositories::lineage;
 use aidash_application::{
 	capabilities::transfer::receiver,
 	federation::{deliveries, inbound::Admitted},
@@ -48,7 +49,9 @@ async fn admit(
 	tool: &str,
 ) -> Result<Admission> {
 	if !matches!(tool, "thread_message" | "completion_attachments") {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::Invalid(
+			"this tool cannot deliver to another Node".into(),
+		));
 	}
 	use aidash_application::ports::authorization::source::grants::GrantRepository as _;
 	let node = admitted.sender.to_string();
@@ -83,7 +86,9 @@ async fn admit(
 		let row = crate::bootstrap::peer_home_execution_repository(f)
 			.source_grant(grant, &node)
 			.await?
-			.ok_or(crate::Error::Forbidden)?;
+			.ok_or(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		let node_id = f
 			.config
 			.deployment
@@ -145,6 +150,7 @@ fn key(input_key: &str) -> Result<()> {
 
 /// Stage a delivery's manifest. A repeat finds the delivery by its key and answers from it.
 pub(crate) async fn prepare(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	admitted: Admitted,
 	input: DeliveryOpen,
@@ -175,12 +181,19 @@ pub(crate) async fn prepare(
 			if tool == "completion_attachments" {
 				use crate::apps::execution::repositories::capacity_limits;
 				let scope = aidash_application::tenancy::TenancyScope::tenant(&admission.tenant)?;
-				let mut tx = f.store.pool.begin(&scope).await?;
-				let limits =
-					capacity_limits::effective(&mut *tx, &admission.tenant, &f.store.capacity)
+				f.store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						let limits = capacity_limits::effective(
+							&mut **tx,
+							&admission.tenant,
+							&f.store.capacity,
+						)
 						.await?;
-				limits.check_completion_attachments(input.files.len(), bytes)?;
-				tx.commit().await?;
+						limits.check_completion_attachments(input.files.len(), bytes)?;
+						Ok(())
+					})
+					.await?;
 			}
 			delivery::description(
 				id,
@@ -270,7 +283,9 @@ pub(crate) async fn commit(
 		.await?
 		.ok_or_else(|| crate::Error::NotFound("transfer unavailable".into()))?;
 	if description.input_digest != digest {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let node = admitted.sender.to_string();
 	let repository = repository(&f, &admitted, input.grant_id, description);
@@ -304,7 +319,9 @@ pub(crate) async fn commit(
 		descriptions,
 	} = &input.purpose
 	else {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	};
 	let (description, files) =
 		match receiver::staged_parts(&repository, &node, identity.clone()).await? {
@@ -419,6 +436,21 @@ async fn post_message(
 				None,
 			)
 			.await?;
+			lineage::outputs::record_attached_in(
+				&mut **lease.access_mut().tx,
+				&admission.tenant,
+				&lineage::outputs::AttachedFile {
+					task: admission.task_id,
+					run: None,
+					path: &file.path,
+					digest: &file.digest,
+					bytes: file.size,
+					unchanged_in: None,
+					thread,
+					attachment: attachment.id,
+				},
+			)
+			.await?;
 			attachments.push(attachment.id);
 			stored.push(json!({
 				"path":file.path,
@@ -479,9 +511,7 @@ async fn stage_completion(
 	parts: Vec<Vec<MountedFile>>,
 ) -> Result<Value> {
 	use crate::apps::execution::capabilities::serializers::contracts::FileEntry;
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	};
+	use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 	let (mut access, _) = super::super::delivery_lease(f, node, input.grant_id).await?;
 	let result = async {
 		let resource = access.thread(admission.thread).await?;
@@ -496,14 +526,21 @@ async fn stage_completion(
 		let mut credit = 0_i64;
 		for (file, parts) in description.files.iter().zip(parts) {
 			let id = Uuid::new_v5(&message, file.path.as_bytes());
-			let saved: Option<Uuid> = crate::database::native::query_scalar(
-				&Query::select().column(Alias::new("id")).from(Alias::new("channel_attachments"))
+			let saved: Option<Uuid> = crate::database::lock_order::late::scalar_optional(
+				&mut **access.tx,
+				crate::database::lock_order::LockResource::ChannelAttachments,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Update,
+				Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("channel_attachments"))
 					.and_where(Expr::col("id").eq(Expr::value(id)))
 					.and_where(Expr::col("thread_id").eq(Expr::value(admission.thread)))
 					.and_where(Expr::col("uploaded_by").eq(admission.owner.clone()))
 					.and_where(Expr::col("sha256").eq(file.digest.clone()))
-					.lock(LockType::Update).to_string(PostgresQueryBuilder),
-			).scalar_optional(&mut **access.tx).await?;
+					.to_owned(),
+			)
+			.await?;
 			credit += file.size as i64;
 			if saved.is_none() {
 				let mut object = f.store.capabilities.begin_object_converting(
@@ -520,6 +557,20 @@ async fn stage_completion(
 						id, thread: admission.thread, sender: &admission.owner, message,
 						filename: file.path.rsplit('/').next().unwrap_or(&file.path),
 						media_type: &file.media_type, digest: &digest, size: file.size, object,
+					},
+				).await?;
+				lineage::outputs::record_attached_in(
+					&mut **access.tx,
+					&admission.tenant,
+					&lineage::outputs::AttachedFile {
+						task: admission.task_id,
+						run: None,
+						path: &file.path,
+						digest: &digest,
+						bytes: file.size,
+						unchanged_in: None,
+						thread: admission.thread,
+						attachment: id,
 					},
 				).await?;
 			}

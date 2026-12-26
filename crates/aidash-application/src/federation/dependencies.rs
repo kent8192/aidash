@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::federation::dependencies::{Check, DependencyScope, DependencyTransport},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	federation::dependencies::{Checked, Input, LIMIT, Reference},
 	registry::{EntityRef, rules::digest},
@@ -13,7 +14,7 @@ use std::{collections::BTreeSet, time::Duration};
 /// Apply this before resolving a peer mapping or acquiring its authority lease.
 pub fn require_local_target(reference: &Reference, node: &str) -> Result<()> {
 	if reference.node() != node {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	Ok(())
 }
@@ -68,7 +69,10 @@ pub async fn check_local(scope: &mut dyn DependencyScope, reference: &Reference)
 	};
 	match result {
 		Err(
-			Error::Forbidden | Error::Unauthorized | Error::NotFound(_) | Error::RemoteSemantic(_),
+			Error::ForbiddenBecause(_)
+			| Error::Unauthorized
+			| Error::NotFound(_)
+			| Error::RemoteSemantic(_),
 		) => Ok(false),
 		other => other,
 	}

@@ -29,26 +29,34 @@ async fn persisted_semantic_authority_and_revision_counters_remain_constrained(
 		.create_thread(&scope, "alice", "Constraints")
 		.await
 		.unwrap();
-	service::configure(
-		&store,
-		&administrator(&store).await,
-		thread.id,
-		ConfigureIndex {
-			expected_revision: 0,
-			acknowledge_memory_embeddings: false,
-			spec,
-		},
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		service::configure(
+			outside,
+			&store,
+			&administrator(&store).await,
+			thread.id,
+			ConfigureIndex {
+				expected_revision: 0,
+				spec,
+			},
+		)
+		.await
+	}))
 	.await
 	.unwrap();
-	let saved = service::put(
-		&store,
-		&administrator(&store).await,
-		thread.id,
-		memory("Source".into()),
-	)
-	.await
-	.unwrap();
+	let saved =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service::put(
+				outside,
+				&store,
+				&administrator(&store).await,
+				thread.id,
+				memory("Source".into()),
+			)
+			.await
+		}))
+		.await
+		.unwrap();
 	let mut db = database.lease.handle();
 	let original = SemanticEntry::objects()
 		.get(saved.id)
@@ -101,10 +109,12 @@ async fn persisted_semantic_authority_and_revision_counters_remain_constrained(
 	assert_eq!(unchanged.authority, original.authority);
 	assert_eq!(unchanged.revision, 1);
 	assert_eq!(
-		service::get_index(&store, &administrator(&store).await, thread.id)
-			.await
-			.unwrap()
-			.revision,
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service::get_index(outside, &store, &administrator(&store).await, thread.id).await
+		}))
+		.await
+		.unwrap()
+		.revision,
 		1
 	);
 }
@@ -167,82 +177,110 @@ async fn memory_and_index_limits_are_enforced_without_triggers(
 		.create_thread(&scope, "alice", "Limits")
 		.await
 		.unwrap();
-	service::configure(
-		&store,
-		&administrator(&store).await,
-		thread.id,
-		ConfigureIndex {
-			expected_revision: 0,
-			acknowledge_memory_embeddings: false,
-			spec: spec.clone(),
-		},
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		service::configure(
+			outside,
+			&store,
+			&administrator(&store).await,
+			thread.id,
+			ConfigureIndex {
+				expected_revision: 0,
+				spec: spec.clone(),
+			},
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 
 	// Japanese text exercises byte length rather than character count.
-	let oversized = service::put(
-		&store,
-		&administrator(&store).await,
-		thread.id,
-		memory("あ".repeat(86)),
-	)
-	.await;
+	let oversized =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service::put(
+				outside,
+				&store,
+				&administrator(&store).await,
+				thread.id,
+				memory("あ".repeat(86)),
+			)
+			.await
+		}))
+		.await;
 	assert!(matches!(oversized, Err(Error::Invalid(_))), "{oversized:?}");
 	assert!(
-		service::entries(&store, &administrator(&store).await, thread.id)
-			.await
-			.unwrap()
-			.is_empty()
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service::entries(outside, &store, &administrator(&store).await, thread.id).await
+		}))
+		.await
+		.unwrap()
+		.is_empty()
 	);
-	let saved = service::put(
-		&store,
-		&administrator(&store).await,
-		thread.id,
-		memory("あ".repeat(80)),
-	)
-	.await
-	.unwrap();
+	let saved =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service::put(
+				outside,
+				&store,
+				&administrator(&store).await,
+				thread.id,
+				memory("あ".repeat(80)),
+			)
+			.await
+		}))
+		.await
+		.unwrap();
 
 	spec.max_input_bytes = 128;
-	let reduced = service::configure(
-		&store,
-		&administrator(&store).await,
-		thread.id,
-		ConfigureIndex {
-			expected_revision: 1,
-			acknowledge_memory_embeddings: false,
-			spec: spec.clone(),
-		},
-	)
-	.await;
+	let reduced =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service::configure(
+				outside,
+				&store,
+				&administrator(&store).await,
+				thread.id,
+				ConfigureIndex {
+					expected_revision: 1,
+					spec: spec.clone(),
+				},
+			)
+			.await
+		}))
+		.await;
 	assert!(matches!(reduced, Err(Error::Conflict(_))), "{reduced:?}");
-	let unchanged = service::get_index(&store, &administrator(&store).await, thread.id)
+	let unchanged =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service::get_index(outside, &store, &administrator(&store).await, thread.id).await
+		}))
 		.await
 		.unwrap();
 	assert_eq!(unchanged.revision, 1);
 	assert_eq!(unchanged.configuration().unwrap().max_input_bytes, 256);
 	assert_eq!(
-		service::entries(&store, &administrator(&store).await, thread.id)
-			.await
-			.unwrap()[0]
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service::entries(outside, &store, &administrator(&store).await, thread.id).await
+		}))
+		.await
+		.unwrap()[0]
 			.id,
 		saved.id
 	);
 
 	spec.max_input_bytes = 240;
-	let equal = service::configure(
-		&store,
-		&administrator(&store).await,
-		thread.id,
-		ConfigureIndex {
-			expected_revision: 1,
-			acknowledge_memory_embeddings: false,
-			spec,
-		},
-	)
-	.await
-	.unwrap();
+	let equal =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service::configure(
+				outside,
+				&store,
+				&administrator(&store).await,
+				thread.id,
+				ConfigureIndex {
+					expected_revision: 1,
+					spec,
+				},
+			)
+			.await
+		}))
+		.await
+		.unwrap();
 	assert_eq!(equal.revision, 2);
 	assert_eq!(equal.configuration().unwrap().max_input_bytes, 240);
 }
@@ -262,43 +300,76 @@ async fn concurrent_memory_write_and_limit_reduction_preserve_the_limit(
 	.unwrap();
 	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 	let thread = store.create_thread(&scope, "alice", "Race").await.unwrap();
-	service::configure(
-		&store,
-		&administrator(&store).await,
-		thread.id,
-		ConfigureIndex {
-			expected_revision: 0,
-			acknowledge_memory_embeddings: false,
-			spec: spec.clone(),
-		},
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		service::configure(
+			outside,
+			&store,
+			&administrator(&store).await,
+			thread.id,
+			ConfigureIndex {
+				expected_revision: 0,
+				spec: spec.clone(),
+			},
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	spec.max_input_bytes = 128;
 	let actor = administrator(&store).await;
-	let (write, reduce) = tokio::join!(
-		service::put(&store, &actor, thread.id, memory("x".repeat(240))),
-		service::configure(
-			&store,
-			&actor,
-			thread.id,
-			ConfigureIndex {
-				expected_revision: 1,
-				acknowledge_memory_embeddings: false,
-				spec
-			}
-		),
-	);
+	let put_store = store.clone();
+	let put_actor = actor.clone();
+	let thread_id = thread.id;
+	let write_task = tokio::spawn(async move {
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service::put(
+				outside,
+				&put_store,
+				&put_actor,
+				thread_id,
+				memory("x".repeat(240)),
+			)
+			.await
+		}))
+		.await
+	});
+	let reduce_store = store.clone();
+	let reduce_actor = actor.clone();
+	let reduce_task = tokio::spawn(async move {
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service::configure(
+				outside,
+				&reduce_store,
+				&reduce_actor,
+				thread_id,
+				ConfigureIndex {
+					expected_revision: 1,
+					spec,
+				},
+			)
+			.await
+		}))
+		.await
+	});
+	let (write, reduce) = tokio::join!(write_task, reduce_task);
+	let write = write.unwrap();
+	let reduce = reduce.unwrap();
 	assert_ne!(
 		write.is_ok(),
 		reduce.is_ok(),
 		"exactly one operation must win: {write:?}, {reduce:?}"
 	);
-	let index = service::get_index(&store, &administrator(&store).await, thread.id)
+	let index =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service::get_index(outside, &store, &administrator(&store).await, thread.id).await
+		}))
 		.await
 		.unwrap();
 	let limit = index.configuration().unwrap().max_input_bytes;
-	for entry in service::entries(&store, &administrator(&store).await, thread.id)
+	for entry in
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service::entries(outside, &store, &administrator(&store).await, thread.id).await
+		}))
 		.await
 		.unwrap()
 	{

@@ -3,11 +3,8 @@ import json
 import os
 from pathlib import Path
 import signal
-import sys
+import subprocess
 import tempfile
-
-sys.path.insert(0, '/opt/aidash')
-from overlay import publish
 
 
 def tree(path, version):
@@ -33,7 +30,7 @@ with tempfile.TemporaryDirectory(dir='/work') as root:
         if child == 0:
             os.close(read)
             if phase == 'during_cleanup':
-                publish(pending, destination)
+                subprocess.run(['/opt/aidash/aidash-sandbox-tools', 'overlay', pending, destination], check=True)
                 # Simulate interruption after partially deleting the old tree.
                 (pending / 'site-packages' / 'package.py').unlink()
             os.write(write, b'ready')

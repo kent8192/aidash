@@ -77,7 +77,9 @@ pub(crate) async fn connection(
 		.tenant_name()
 		.is_none_or(|tenant| tenant.as_str() != owner.tenant)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let auth = for_owner(store, &owner, resource, call).await?;
 	let (CallSecret::Connection { record, .. } | CallSecret::BrokeredConnection { record, .. }) =
@@ -213,7 +215,10 @@ impl Sessions {
 		timeout: chrono::Duration,
 		operation: impl std::future::Future<Output = Result<T>> + Send,
 	) -> Result<T> {
-		let tenant = self.scope.tenant_name().ok_or(Error::Forbidden)?;
+		let tenant = self
+			.scope
+			.tenant_name()
+			.ok_or(Error::Internal("a Run store has no Tenant scope".into()))?;
 		let credential = match auth {
 			Some(
 				CallSecret::Connection { record, .. }
@@ -231,7 +236,13 @@ impl Sessions {
 			&[config.url.as_str(), &server.digest, &credential],
 			self.run.id,
 		);
-		let ticket = gate.admit(timeout).await?;
+		let gate_admit = gate.clone();
+		let ticket = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move { gate_admit.admit(outside, timeout).await })
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value?;
 		let result = operation.await;
 		let failure = match &result {
 			Err(Error::ToolNotDelivered {
@@ -254,19 +265,37 @@ impl Sessions {
 			_ => None,
 		};
 		if let Some((reason, minimum)) = failure {
-			if let Some(wait) = gate.failed(ticket, reason, minimum).await? {
+			if let Some(wait) =
+				crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+					Box::pin(async move { gate.failed(outside, ticket, reason, minimum).await })
+				})
+				.await
+				.map_err(|_| Error::Conflict("node is draining".into()))?
+				.value?
+			{
 				return Err(Error::Port(Box::new(wait)));
 			}
 		} else if result.is_ok() {
-			gate.answered(ticket).await;
+			crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move { gate.answered(outside, ticket).await })
+			})
+			.await
+			.map_err(|_| Error::Conflict("node is draining".into()))?;
 		} else {
-			gate.yield_retry(ticket).await;
+			crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move { gate.yield_retry(outside, ticket).await })
+			})
+			.await
+			.map_err(|_| Error::Conflict("node is draining".into()))?;
 		}
 		result
 	}
 
 	fn local_sessions(&self) -> Result<aidash_integrations::plugin_sessions::McpPluginSessions> {
-		let tenant = self.scope.tenant_name().ok_or(Error::Forbidden)?;
+		let tenant = self
+			.scope
+			.tenant_name()
+			.ok_or(Error::Internal("a Run store has no Tenant scope".into()))?;
 		Ok(session_manager(&self.store).scoped(tenant.as_str()))
 	}
 
@@ -284,7 +313,9 @@ impl Sessions {
 	) -> Result<Option<Value>> {
 		use aidash_domain::identity::commands::connections::{self, ConnectionCall, Kind, ToolKey};
 		if run != self.run.id {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		if self.home.local() {
 			return Ok(None);
@@ -352,7 +383,9 @@ impl Sessions {
 		key: &str,
 	) -> Result<(Option<CallSecret>, RemoteServer)> {
 		if run != self.run.id {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let call = |attach| -> Result<SecretCall> {
 			Ok(SecretCall {
@@ -433,6 +466,7 @@ fn secret_refusal(error: Error) -> Result<Value> {
 impl PluginSessions for Sessions {
 	async fn list(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
@@ -470,12 +504,13 @@ impl PluginSessions for Sessions {
 			&config,
 			auth.as_ref(),
 			chrono::Duration::seconds(15),
-			sessions.list(run, server, &config, auth.as_ref()),
+			sessions.list(outside, run, server, &config, auth.as_ref()),
 		)
 		.await
 	}
 	async fn call(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
@@ -512,6 +547,7 @@ impl PluginSessions for Sessions {
 			auth.as_ref(),
 			chrono::Duration::minutes(5),
 			sessions.call(
+				outside,
 				run,
 				server,
 				&config,
@@ -527,6 +563,7 @@ impl PluginSessions for Sessions {
 	}
 	async fn round(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
@@ -543,7 +580,11 @@ impl PluginSessions for Sessions {
 			&& checkpoint.is_some_and(|c| c.input.is_some() || c.continuation_sends > 0)
 		{
 			return Ok(ToolRound::Complete(
-				serde_json::json!({"error":"connection_remote_refused"}),
+				aidash_domain::tool::outside::OutsideRefusal::RemoteConnectionRefused.mark(
+					// An earlier round of this call reached the server.
+					aidash_domain::tool::outside::Ended::sent(replay_safe),
+					serde_json::json!({"error":"connection_remote_refused"}),
+				),
 			));
 		}
 		if let Some(value) = self
@@ -567,6 +608,7 @@ impl PluginSessions for Sessions {
 		};
 		let sessions = self.local_sessions()?;
 		let operation = sessions.round(
+			outside,
 			run,
 			server,
 			&config,
@@ -594,11 +636,11 @@ impl PluginSessions for Sessions {
 		)
 		.await
 	}
-	async fn close(&self, run: Uuid) {
+	async fn close(&self, outside: &mut aidash_application::OutsideTx, run: Uuid) {
 		// The browser first: the stdio close stops every Runner MCP session, the browser's too.
-		self.store.browser_sessions.close(run).await;
-		self.store.plugin_sessions.close(run).await;
-		self.store.stdio_sessions.close(run).await;
+		self.store.browser_sessions.close(outside, run).await;
+		self.store.plugin_sessions.close(outside, run).await;
+		self.store.stdio_sessions.close(outside, run).await;
 	}
 	fn stdio(&self) -> Option<Arc<dyn aidash_application::ports::tools::StdioPluginSessions>> {
 		self.stdio.clone()

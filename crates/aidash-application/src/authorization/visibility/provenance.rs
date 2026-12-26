@@ -7,7 +7,7 @@ use crate::ports::authorization::visibility::resources::ResourceVisibilityScope;
 use crate::{
 	Error, Result,
 	ports::{
-		authorization::visibility::provenance::{MemoryCause, ReadProvenanceScope, RecordedRead},
+		authorization::visibility::provenance::{ReadProvenanceScope, RecordedRead},
 		federation::registry_reads::RemoteReads,
 	},
 };
@@ -26,11 +26,6 @@ pub enum ReadBlock {
 	Definition(EntityRef),
 	RemoteRead,
 	SemanticRead,
-	/// A Built-in Memory fact that `run` recalled, whose sources the reader may not see.
-	Memory {
-		run: Uuid,
-		cause: MemoryCause,
-	},
 	/// A recorded read of a source (`kind` and `id`) the reader may no longer see.
 	Source {
 		kind: String,
@@ -51,7 +46,7 @@ async fn registry_read_block(
 	for reference in scope.registry_entries(run).await? {
 		match scope.catalog_read(run, &reference).await {
 			Ok(()) => {}
-			Err(Error::Forbidden) => return Ok(Some(reference)),
+			Err(Error::ForbiddenBecause(_)) => return Ok(Some(reference)),
 			Err(error) => return Err(error),
 		}
 	}
@@ -96,29 +91,6 @@ fn parse_failure_tag(tag: &str) -> Failure {
 	serde_json::from_str(tag).unwrap_or(Failure::Authority)
 }
 
-fn encode_memory_cause(cause: MemoryCause) -> String {
-	match cause {
-		MemoryCause::Thread(id) => format!("thread:{id}"),
-		MemoryCause::File => "file".into(),
-		MemoryCause::Bound => "bound".into(),
-		MemoryCause::Unsourced => "unsourced".into(),
-		MemoryCause::Unavailable => "unavailable".into(),
-	}
-}
-
-fn decode_memory_cause(subject: &str) -> Option<MemoryCause> {
-	match subject {
-		"file" => Some(MemoryCause::File),
-		"bound" => Some(MemoryCause::Bound),
-		"unsourced" => Some(MemoryCause::Unsourced),
-		"unavailable" => Some(MemoryCause::Unavailable),
-		_ => subject
-			.strip_prefix("thread:")
-			.and_then(|id| Uuid::parse_str(id).ok())
-			.map(MemoryCause::Thread),
-	}
-}
-
 pub fn definition_policy(reference: &EntityRef) -> Policy {
 	Policy::Revoked {
 		check: "definition".into(),
@@ -140,17 +112,10 @@ pub fn received_semantic_policy(run: Uuid) -> Policy {
 	}
 }
 
-pub fn semantic_policy(run: Uuid, failure: Failure, cause: Option<MemoryCause>) -> Policy {
-	let tag = failure_tag(failure);
-	match cause {
-		Some(cause) => Policy::Revoked {
-			check: format!("memory:{tag}"),
-			subject: encode_memory_cause(cause),
-		},
-		None => Policy::Revoked {
-			check: format!("semantic_read:{tag}"),
-			subject: run.to_string(),
-		},
+pub fn semantic_policy(run: Uuid, failure: Failure) -> Policy {
+	Policy::Revoked {
+		check: format!("semantic_read:{}", failure_tag(failure)),
+		subject: run.to_string(),
 	}
 }
 
@@ -186,16 +151,6 @@ fn verdict_to_block(scope: &mut dyn ReadProvenanceScope, verdict: Verdict) -> Op
 			"remote_read" => Some(ReadBlock::RemoteRead),
 			"received_semantic" | "semantic_read" => Some(ReadBlock::SemanticRead),
 			_ if check.starts_with("semantic_read:") => Some(ReadBlock::SemanticRead),
-			"memory" => Some(
-				decode_memory_cause(&subject)
-					.map(|cause| ReadBlock::Memory { run, cause })
-					.unwrap_or(ReadBlock::SemanticRead),
-			),
-			_ if check.starts_with("memory:") => Some(
-				decode_memory_cause(&subject)
-					.map(|cause| ReadBlock::Memory { run, cause })
-					.unwrap_or(ReadBlock::SemanticRead),
-			),
 			_ => Some(ReadBlock::Source {
 				kind: check,
 				id: Uuid::parse_str(&subject).unwrap_or(run),
@@ -263,7 +218,6 @@ pub async fn evaluate_run_gates(scope: &mut dyn ReadProvenanceScope, run: Uuid) 
 		}
 	}
 	if !scope.semantic_reads(run).await? {
-		let cause = scope.take_memory_cause();
 		if let Some(node) = scope.take_row_silence() {
 			silent.get_or_insert(Policy::Unconfirmed { node });
 		} else {
@@ -271,8 +225,7 @@ pub async fn evaluate_run_gates(scope: &mut dyn ReadProvenanceScope, run: Uuid) 
 				.semantic_invalidity(run, &mut Vec::new())
 				.await?
 				.unwrap_or(Failure::Authority);
-			let cause = scope.take_memory_cause().or(cause);
-			return Ok(semantic_policy(run, failure, cause));
+			return Ok(semantic_policy(run, failure));
 		}
 	}
 	if !scope.received_semantic(run).await? {
@@ -280,6 +233,16 @@ pub async fn evaluate_run_gates(scope: &mut dyn ReadProvenanceScope, run: Uuid) 
 			silent.get_or_insert(Policy::Unconfirmed { node });
 		} else {
 			return Ok(received_semantic_policy(run));
+		}
+	}
+	if !scope.app_reads_visible(run).await? {
+		if let Some(node) = scope.take_row_silence() {
+			silent.get_or_insert(Policy::Unconfirmed { node });
+		} else {
+			return Ok(Policy::Revoked {
+				check: "app_aidash".into(),
+				subject: run.to_string(),
+			});
 		}
 	}
 	Ok(silent.unwrap_or(Policy::Allowed))

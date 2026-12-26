@@ -5,6 +5,7 @@ use aidash_domain::{
 		Entry,
 		bindings::{QualifiedRef, SKILL_ASSET_READ, builtin_agents},
 	},
+	tool::preinstalled::MemoryGroup,
 };
 use serde_json::json;
 
@@ -22,7 +23,7 @@ const PROFILES: [Profile; IDS.len()] = [
 		instructions: "Clarify the request when needed. Answer or organize the work, using available files and history for evidence. Report the result and any open decisions.",
 		tools: &[
 			"thread_search",
-			"memory_recall",
+			"memory_lookup",
 			"deliverable_note",
 			"connection_request",
 		],
@@ -81,6 +82,8 @@ pub fn definitions(node: &str) -> crate::Result<Vec<Entry>> {
 			let removed: Vec<_> = ExposurePolicy::Deferred(Default::default())
 				.default_tools()
 				.into_iter()
+				// Every Agent gets Built-in Memory unless it gives it up.
+				.chain(MemoryGroup::ALL.map(MemoryGroup::name))
 				.filter(|op| {
 					!matches!(
 						*op,
@@ -110,13 +113,13 @@ pub fn definitions(node: &str) -> crate::Result<Vec<Entry>> {
 				bindings.push(json!({"kind":"tool","target":page}));
 			}
 
-			Ok(serde_json::from_value(json!({
+			super::agent_definition(json!({
 				"id":id,"kind":"agent","version":VERSION,
 				"name":{"en":profile.name},"description":{"en":profile.instructions},
 				"tags":["system"],"languages":[],"capabilities":[],"schema":{},
 				"config":{"instructions":profile.instructions,"bindings":bindings,
 					"remove_default":removed,"exposure":{"version":"deferred@1"}}
-			}))?)
+			}))
 		})
 		.collect()
 }

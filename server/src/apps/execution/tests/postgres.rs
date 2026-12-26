@@ -1,3 +1,4 @@
+#![recursion_limit = "256"] // Layout of nested postgres test futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use common::upstream_fixtures;
 use http::Method;
@@ -10,6 +11,7 @@ use upstream_fixtures::{reply, upstream};
 mod common;
 #[path = "support/management.rs"]
 mod management;
+use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::{
 	config::Config,
 	domain::*,
@@ -1011,16 +1013,26 @@ async fn human_requests_controls_and_cancellation_keep_decisions_durable(
 	let harness = aidash_server::harness::Harness {
 		federation: federation.clone(),
 	};
-	let outage_pause = Query::update()
-		.table(Alias::new("task_executions"))
-		.value(Alias::new("control"), "PAUSED")
-		.value(Alias::new("error"), "identity status unavailable")
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)))
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&outage_pause)
-		.execute(store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("control"), "PAUSED")
+				.value(
+					Alias::new("causes"),
+					json!({"current_wait":{"kind":"identity_status","detail":"identity status unavailable"}}),
+				)
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let explicitly_paused = store
 		.control(
 			&ACME,
@@ -1498,10 +1510,7 @@ async fn successful_tool_retry_resets_the_next_invocation_budget(
 						vec![Expr::value(query_bind_2.to_owned()).into()],
 					),
 				)
-				.value_expr(
-					reinhardt::query::Alias::new("error"),
-					reinhardt::query::Expr::cust("'prior transient error'"),
-				)
+				.value(Alias::new("causes"), json!({"current_wait":{"kind":"tool_endpoint","detail":"prior transient error"},"last_transient_error":"tool_endpoint"}))
 				.and_where(SimpleExpr::CustomWithExpr(
 					"(task_id = ?)".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
@@ -2026,13 +2035,27 @@ async fn unavailable_tools_are_results_and_child_gating_advances_step(
 		.unwrap();
 	// A child somebody is running holds the parent. (An open child nobody has
 	// started is an Unassigned Task: the model is told about it instead.)
-	sqlx::query(
-		"UPDATE tasks SET status = 'RUNNING', owner = 'human', revision = revision + 1 WHERE id = $1",
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(child.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("status", "RUNNING")
+				.value("owner", "human")
+				.value_expr(
+					Alias::new("revision"),
+					Expr::col("revision").add(Expr::value(1_i64)),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(child.id)));
+		},
 	)
-	.bind(child.id)
-	.execute(store.pool.fixture_driver())
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 	let child = store.task(&ACME, child.id).await.unwrap();
 	final_response(&store, parent.id).await;
 	harness.worker_once().await.unwrap();
@@ -2115,12 +2138,24 @@ async fn an_agent_runs_only_on_a_node_that_approved_it(
 		.create_thread(&ACME, "alice", "Build")
 		.await
 		.unwrap();
-	sqlx::query("UPDATE threads SET node = $1 WHERE id = $2")
-		.bind(second_name.as_str())
-		.bind(thread.id)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			thread.id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("node", second_name.as_str())
+				.and_where(Expr::col("id").eq(Expr::value(thread.id)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let task = f
 		.store
 		.create_task(&ACME, thread.id, &new_task(), "human", None)
@@ -2663,21 +2698,21 @@ let forbidden_host = format!("http://localhost:{}/blocked", reqwest::Url::parse(
 				let next = match history.len() {
 					0 => Some(format!("{endpoint}/blocked")),
 					1 => {
-						assert_eq!(history[0]["result"]["ok"], false);
-						assert_eq!(history[0]["result"]["error"]["kind"], "source_status");
-						assert_eq!(history[0]["result"]["error"]["status"], 403);
+						assert_eq!(history[0]["result"]["data"]["ok"], false);
+						assert_eq!(history[0]["result"]["data"]["error"]["kind"], "source_status");
+						assert_eq!(history[0]["result"]["data"]["error"]["status"], 403);
 						Some(format!("{endpoint}/missing"))
 					}
 					2 => {
-						assert_eq!(history[1]["result"], json!({"ok":false,"error":{"kind":"source_status","status":404}}));
+						assert_eq!(history[1]["result"], json!({"status":"done","data":{"ok":false,"error":{"kind":"source_status","status":404}}}));
 						Some(format!("{endpoint}/alternate"))
 					}
 					3 => {
-						assert_eq!(history[2]["result"]["text"], "Alternate evidence");
+						assert_eq!(history[2]["result"]["data"]["text"], "Alternate evidence");
 						Some(forbidden_host)
 					}
 					4 => {
-						assert!(history[3]["result"]["error"].as_str().unwrap().contains("expected a string matching"));
+						assert!(history[3]["result"]["error"]["quotes"][0]["text"].as_str().unwrap().contains("expected a string matching"));
 						None
 					}
 					_ => panic!("unexpected inference after final response"),
@@ -2758,8 +2793,7 @@ async fn local_run_admission_yields_to_an_uncommitted_terminal_transition(
 	#[from(store)]
 	_store_fixture: StoreFixture,
 ) {
-	use aidash_server::database::native;
-	use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
+	use reinhardt::query::ExprTrait as _;
 	use tokio::time::{Duration, timeout};
 
 	let (store, url, schema) = _store_fixture.parts();
@@ -2782,19 +2816,23 @@ async fn local_run_admission_yields_to_an_uncommitted_terminal_transition(
 		let mut ending = store.control_pool.begin(&ACME).await.unwrap();
 		// Fire the terminal gate with no Run to lock. Inserting the first Run
 		// must participate even though task_executions has no local Task FK.
-		let change = native::query(
-			&Query::update()
-				.table("tasks")
-				.value("status", "CANCELLED")
-				.value("owner", "alice")
-				.value("revision", task.revision + 1)
-				.and_where(Expr::col("id").eq(Expr::value(task.id)))
-				.to_string(PostgresQueryBuilder),
+		let change = aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *ending,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(task.id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("status", "CANCELLED")
+					.value("owner", "alice")
+					.value("revision", task.revision + 1)
+					.and_where(Expr::col("id").eq(Expr::value(task.id)));
+			},
 		)
-		.execute(&mut *ending)
 		.await
 		.unwrap();
-		assert_eq!(change.rows_affected(), 1);
+		assert_eq!(change, 1);
 		let claim = || store.claim(&ACME, task.id, task.revision, &owner, &agent);
 		let error = timeout(Duration::from_secs(5), claim())
 			.await

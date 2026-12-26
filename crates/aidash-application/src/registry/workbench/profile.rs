@@ -1,9 +1,12 @@
 //! Tenant-owned real-tool profiles (#361). Subjects see them only after
 //! current draft-test authority and rule matching.
 use crate::{
-	Error, Result,
-	ports::registry::workbench::profile::{ProfileConfiguration, ProfileRepository},
+	Error, OutsideTx, Result,
+	ports::registry::workbench::profile::{
+		ProfileConfiguration, ProfileRepository, with_profile_draft,
+	},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	identity::Principal,
 	keyless::Destination,
@@ -69,30 +72,34 @@ pub fn validate_real_rule(
 }
 pub async fn list(
 	repository: &dyn ProfileRepository,
+	outside: &mut OutsideTx,
 	query: ProfileQuery,
 ) -> Result<Vec<ProfileSummary>> {
 	// Profiles are Tenant content: only a Subject lists them (#484).
 	let Principal::Subject { tenant, .. } = repository.principal() else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 	};
 	if query.tenant.as_deref().is_some_and(|value| value != tenant) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	let draft_id = query
 		.draft_id
 		.ok_or_else(|| Error::Invalid("draft_id is required".into()))?;
-	let mut scope = repository.begin_draft().await?;
-	let draft = scope.draft(draft_id).await?;
-	scope.authorize(&draft, "agent_draft.test", true).await?;
-	let entry: Entry = serde_json::from_value(draft.entry.clone())?;
-	let snapshot = scope.bindings(&entry).await?;
-	let draft_tools = snapshot
-		.bindings
-		.iter()
-		.filter(|b| b.definition.kind == "tool" && b.excluded_reason.is_none())
-		.map(|b| b.identity.local())
-		.collect::<Vec<_>>();
-	scope.commit().await?;
+	let draft_tools = with_profile_draft(repository, outside, |scope, _within| {
+		Box::pin(async move {
+			let draft = scope.draft(draft_id).await?;
+			scope.authorize(&draft, "agent_draft.test", true).await?;
+			let entry: Entry = serde_json::from_value(draft.entry.clone())?;
+			let snapshot = scope.bindings(&entry).await?;
+			Ok(snapshot
+				.bindings
+				.iter()
+				.filter(|b| b.definition.kind == "tool" && b.excluded_reason.is_none())
+				.map(|b| b.identity.local())
+				.collect::<Vec<_>>())
+		})
+	})
+	.await?;
 	Ok(repository
 		.page(&tenant)
 		.await?
@@ -120,7 +127,10 @@ pub async fn administered(
 ) -> Result<Vec<TestProfile>> {
 	match repository.principal() {
 		Principal::Subject { tenant: own, .. } if own == tenant => {}
-		_ => return Err(Error::Forbidden),
+		Principal::Subject { .. } => {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+		}
+		_ => return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed)),
 	}
 	if after
 		.as_ref()
@@ -141,7 +151,10 @@ pub async fn put(
 	// `workbench.test_profile.update`, which the repository checks with the write.
 	match repository.principal() {
 		Principal::Subject { tenant: own, .. } if own == tenant => {}
-		_ => return Err(Error::Forbidden),
+		Principal::Subject { .. } => {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+		}
+		_ => return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed)),
 	}
 	if tenant.trim().is_empty() || id.trim().is_empty() || id.len() > 100 || input.rules.len() > 32
 	{

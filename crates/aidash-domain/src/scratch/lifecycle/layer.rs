@@ -1,4 +1,5 @@
 //! Task Layer, checkpoint and storage states (#1731).
+use super::materialization::Materialization;
 use super::observation::CheckpointKey;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -182,6 +183,10 @@ pub const ANSWER_DEADLINE: chrono::Duration = chrono::Duration::minutes(30);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Checkpoint {
+	/// The stored row. An on-demand copy is named by its key; a Stint or
+	/// final copy gets its id when the seam first stores it.
+	#[serde(default)]
+	pub id: Option<Uuid>,
 	pub key: CheckpointKey,
 	pub state: CheckpointState,
 	pub digest: Option<String>,
@@ -190,32 +195,71 @@ pub struct Checkpoint {
 	pub requested: bool,
 	/// While `requested`, the answer deadline; otherwise the next attempt.
 	pub retry_at: Option<DateTime<Utc>>,
+	/// Its Checkpoint Tree (ADR 0255), orthogonal to `state`.
+	#[serde(default)]
+	pub materialization: Materialization,
+	/// The Task generation the outstanding request was sent under. A reply
+	/// from another generation is stale.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub request_generation: Option<NonZeroU64>,
 }
 
 impl Checkpoint {
 	pub fn pending(key: CheckpointKey) -> Self {
 		Self {
+			id: match key {
+				CheckpointKey::Copy(id) => Some(id),
+				CheckpointKey::Stint(_) | CheckpointKey::Final(_) => None,
+			},
 			key,
 			state: CheckpointState::Pending,
 			digest: None,
 			attempts: 0,
 			requested: false,
 			retry_at: None,
+			materialization: Materialization::default(),
+			request_generation: None,
 		}
 	}
 
-	/// Mark a snapshot request as sent at `now`.
-	pub fn request(&mut self, now: DateTime<Utc>) {
+	/// The invariants the database CHECKs on `execution_layer_checkpoints`
+	/// (ADR 0255 §3a): only a saved checkpoint with a digest has a pending,
+	/// paused or published tree, and a published tree names its outputs.
+	pub fn consistent(&self) -> bool {
+		use super::materialization::MaterializationState as M;
+		let saved = self.state == CheckpointState::Saved && self.digest.is_some();
+		let state = match self.materialization.state {
+			M::Ready => saved && self.materialization.tree.is_some(),
+			M::Pending | M::QuotaBlocked => saved,
+			M::NotRequested | M::Failed => true,
+		};
+		let unsaved_free = self.state == CheckpointState::Saved
+			|| matches!(self.materialization.state, M::NotRequested | M::Failed);
+		state
+			&& unsaved_free
+			&& (self.materialization.state == M::Ready) == self.materialization.tree.is_some()
+	}
+
+	/// Mark a snapshot request as sent at `now` under `task_generation`.
+	pub fn request(&mut self, now: DateTime<Utc>, task_generation: NonZeroU64) {
 		self.state = CheckpointState::Pending;
 		self.requested = true;
 		self.retry_at = Some(now + ANSWER_DEADLINE);
+		self.request_generation = Some(task_generation);
+	}
+
+	/// No request is outstanding any more, so none has a generation either:
+	/// the rows give one back only while `requested`.
+	pub fn end_request(&mut self, retry_at: Option<DateTime<Utc>>) {
+		self.requested = false;
+		self.request_generation = None;
+		self.retry_at = retry_at;
 	}
 
 	/// A request whose answer never came may be sent again.
 	pub fn expire_request(&mut self, now: DateTime<Utc>) {
 		if self.requested && self.retry_at.is_some_and(|at| at <= now) {
-			self.requested = false;
-			self.retry_at = Some(now);
+			self.end_request(Some(now));
 		}
 	}
 }

@@ -1,11 +1,61 @@
 use super::*;
+use crate::outside_tx::Within;
 use crate::ports::registry::workbench::incidents::IncidentRetentionScope;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{policy::Decision, registry::Entry};
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone};
+use futures_util::future::BoxFuture;
 use rstest::rstest;
 use serde_json::Value;
-use std::sync::Mutex;
+use std::{marker::PhantomData, sync::Mutex};
+
+async fn create(
+	repository: &Repository,
+	reference: EntityRef,
+	input: CreateIncident,
+) -> Result<Incident> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::create(repository, outside, reference, input).await,
+	))
+	.await
+}
+async fn list(repository: &Repository, reference: EntityRef) -> Result<Vec<Incident>> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::list(repository, outside, reference).await,
+	))
+	.await
+}
+async fn get(repository: &Repository, id: Uuid) -> Result<Incident> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::get(repository, outside, id).await,
+	))
+	.await
+}
+async fn events(repository: &Repository, id: Uuid) -> Result<Vec<IncidentEvent>> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::events(repository, outside, id).await,
+	))
+	.await
+}
+async fn update(repository: &Repository, id: Uuid, input: UpdateIncident) -> Result<Incident> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::update(repository, outside, id, input).await,
+	))
+	.await
+}
+async fn purge_expired(repository: &Repository) -> Result<u64> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::purge_expired(repository, outside).await,
+	))
+	.await
+}
 #[derive(Default)]
 struct State {
 	active: bool,
@@ -63,7 +113,7 @@ impl Scope<'_> {
 		assert!(s.active);
 		s.calls.push(call);
 	}
-	fn complete(self: Box<Self>) -> Result<()> {
+	fn complete(self) -> Result<()> {
 		let mut s = self.repository.state.lock().unwrap();
 		assert!(s.active);
 		s.commits += 1;
@@ -127,22 +177,41 @@ fn change(status: &str) -> UpdateIncident {
 		add_evidence: vec![],
 	}
 }
-#[async_trait]
 impl IncidentRepository for Repository {
 	fn principal(&self) -> Principal {
 		self.principal.clone()
 	}
-	async fn begin(&self) -> Result<Box<dyn IncidentScope + '_>> {
-		let mut s = self.state.lock().unwrap();
-		assert!(!s.active);
-		s.active = true;
-		s.calls.push("begin");
-		Ok(Box::new(Scope {
-			repository: self,
-			saved: None,
-			events: vec![],
-			discarded: vec![],
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn IncidentScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			{
+				let mut s = self.state.lock().unwrap();
+				assert!(!s.active);
+				s.active = true;
+				s.calls.push("begin");
+			}
+			let mut scope = Scope {
+				repository: self,
+				saved: None,
+				events: vec![],
+				discarded: vec![],
+			};
+			let result = work(&mut scope, PhantomData).await;
+			if result.is_ok() {
+				scope.complete()?;
+			}
+			result
+		})
 	}
 }
 #[async_trait]
@@ -265,22 +334,38 @@ impl IncidentScope for Scope<'_> {
 		self.call("days");
 		Ok(2)
 	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		self.complete()
-	}
 }
-#[async_trait]
 impl IncidentRetentionRepository for Repository {
-	async fn begin(&self) -> Result<Box<dyn IncidentRetentionScope + '_>> {
-		let mut s = self.state.lock().unwrap();
-		assert!(!s.active);
-		s.active = true;
-		Ok(Box::new(Scope {
-			repository: self,
-			saved: None,
-			events: vec![],
-			discarded: vec![],
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn IncidentRetentionScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			{
+				let mut s = self.state.lock().unwrap();
+				assert!(!s.active);
+				s.active = true;
+			}
+			let mut scope = Scope {
+				repository: self,
+				saved: None,
+				events: vec![],
+				discarded: vec![],
+			};
+			let result = work(&mut scope, PhantomData).await;
+			if result.is_ok() {
+				scope.complete()?;
+			}
+			result
+		})
 	}
 }
 #[async_trait]
@@ -302,9 +387,6 @@ impl IncidentRetentionScope for Scope<'_> {
 		}
 		self.discarded.push((id, evidence));
 		Ok(())
-	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		self.complete()
 	}
 }
 #[rstest]
@@ -463,7 +545,10 @@ async fn copied_evidence_cannot_be_revived_or_exceed_the_total_capacity(#[case] 
 async fn current_tenant_boundary_rejects_before_identity_lock_or_policy() {
 	let mut r = Repository::new();
 	r.prior.tenant = "other".into();
-	assert!(matches!(get(&r, r.prior.id).await, Err(Error::Forbidden)));
+	assert!(matches!(
+		get(&r, r.prior.id).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+	));
 	let s = r.state.lock().unwrap();
 	assert!(!s.calls.contains(&"identity") && !s.calls.contains(&"policy"));
 	assert_eq!(s.commits, 0);

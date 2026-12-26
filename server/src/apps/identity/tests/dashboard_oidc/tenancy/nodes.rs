@@ -1000,3 +1000,93 @@ async fn node_lifecycle_browser_administrator_only_purges_and_requires_current_g
 	assert_eq!(d.count(&history).await, 1);
 	d.finish().await;
 }
+
+/// A Deployment Administrator's grant can end after the request was admitted.
+/// Each write checks it again in its own transaction, which waits for the
+/// revocation and then refuses.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_grant_that_ends_during_a_request_refuses_the_write(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::new(runtime, open_rules()).await;
+	let alice = d.person("alice").await;
+	let (tenant, _) = d.node_tenant(&alice, "Revoked during a request").await;
+	d.host_token().await;
+	let bundle = json!({
+		"tenant": tenant, "subjects": {"alice": {"kind": "user"}}, "policies": []
+	});
+	let limits = json!({"retained_bytes": 1_073_741_824, "expected_revision": 0});
+	for (method, path, body) in [
+		(
+			"PUT",
+			"/api/capacity-limits/deployment".to_owned(),
+			limits.clone(),
+		),
+		(
+			"PUT",
+			format!("/api/capacity-limits/tenants/{tenant}"),
+			limits,
+		),
+		(
+			"DELETE",
+			format!("/api/capacity-limits/tenants/{tenant}"),
+			Value::Null,
+		),
+		(
+			"POST",
+			format!("/api/authorization/{tenant}/evaluate"),
+			json!({"subject":"alice","action":"thread.read","resource":{"tenant":tenant,"kind":"thread","id":"one","attributes":{}}}),
+		),
+		(
+			"POST",
+			format!("/api/authorization/{tenant}"),
+			json!({"expected_revision":1,"bundle":bundle}),
+		),
+	] {
+		let driver = d.federation.store.pool.fixture_driver();
+		let mut revocation = driver.begin().await.unwrap();
+		sqlx::query(
+			"UPDATE dashboard_deployment_administrator_grants SET enabled = false, revision = revision + 1",
+		)
+		.execute(&mut *revocation)
+		.await
+		.unwrap();
+		let request = d.as_deployment_administrator(method, &path, body);
+		tokio::pin!(request);
+		let waiting = async {
+			while d
+				.count("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")
+				.await == 0
+			{
+				tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+			}
+		};
+		tokio::select! {
+			() = waiting => {}
+			answer = &mut request => panic!("{method} {path} did not check the grant again: {answer:?}"),
+		}
+		revocation.commit().await.unwrap();
+		let (status, body) = request.await;
+		assert_eq!(status, 403, "{method} {path}: {body}");
+		sqlx::query(
+			"UPDATE dashboard_deployment_administrator_grants SET enabled = true, revision = revision - 1",
+		)
+		.execute(driver)
+		.await
+		.unwrap();
+	}
+	assert_eq!(
+		d.count("SELECT count(*) FROM core_capacity_limits").await,
+		0,
+		"no refused change was kept"
+	);
+	assert_eq!(
+		d.count(&format!(
+			"SELECT count(*) FROM authorization_decisions WHERE tenant = '{tenant}' AND subject = 'alice' AND action = 'thread.read'"
+		))
+		.await,
+		0
+	);
+	d.finish().await;
+}

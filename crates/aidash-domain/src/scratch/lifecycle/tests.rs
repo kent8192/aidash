@@ -1,6 +1,8 @@
 use super::*;
 use chrono::Duration;
 
+mod materialization;
+
 const POD: Uuid = Uuid::from_u128(1);
 const TASK: Uuid = Uuid::from_u128(2);
 const LAYER: Uuid = Uuid::from_u128(3);
@@ -49,6 +51,25 @@ impl Script {
 		let step = next(&self.slot, &event, at(now)).expect("allowed");
 		self.slot = step.slot;
 		self.commands = step.commands;
+		// The seam names a new Stint or final copy with its row id.
+		for (index, checkpoint) in self.slot.checkpoints.iter_mut().enumerate() {
+			if checkpoint.id.is_none() {
+				checkpoint.id = Some(Uuid::from_u128(
+					0xc0de_0000 + now as u128 * 64 + index as u128,
+				));
+			}
+		}
+		// The database CHECKs on `execution_layer_checkpoints` hold after
+		// every step the seam would store.
+		for checkpoint in &self.slot.checkpoints {
+			assert!(checkpoint.consistent(), "{checkpoint:?} after {event:?}");
+			// The rows give a request's generation back only while it is outstanding.
+			assert_eq!(
+				checkpoint.requested,
+				checkpoint.request_generation.is_some(),
+				"{checkpoint:?} after {event:?}"
+			);
+		}
 		step.ignored
 	}
 
@@ -299,6 +320,56 @@ fn a_vanished_volume_without_a_copy_is_released_as_missing() {
 	assert_eq!(script.slot.layer.state, LayerState::Released);
 	assert_eq!(script.slot.layer.outcome, Some(Outcome::Missing));
 	assert!(script.commands.contains(&Command::ReturnReservation));
+}
+
+#[test]
+fn a_copy_of_a_new_volume_ends_the_report_of_the_vanished_one() {
+	let gone = |script: &mut Script, claim: &str, now| {
+		script.see(
+			ObservationKind::VolumeGone {
+				claim_uid: Some(claim.into()),
+			},
+			now,
+		)
+	};
+	let mut script = Script::running();
+	gone(&mut script, "c1", 2);
+	assert!(script.slot.layer.lost);
+	assert_eq!(script.slot.layer.state, LayerState::Stowed);
+	assert!(script.commands.contains(&Command::NoticeFreshStart));
+
+	// The next volume starts afresh. While nothing saved it, what the first
+	// one held is still gone for good.
+	script.stopped(3);
+	script.run(Event::Place { pod_id: POD }, 40);
+	script.see(
+		ObservationKind::PodStarted {
+			uid: "u2".into(),
+			node: "n1".into(),
+			ready: true,
+			claim_uid: "c2".into(),
+		},
+		41,
+	);
+	assert!(script.slot.layer.has_volume && script.slot.layer.lost);
+
+	script.run(Event::TaskEnded { stop_at: at(42) }, 42);
+	script.run(Event::Tick, 42);
+	script.see(
+		ObservationKind::TerminationConfirmed { uid: "u2".into() },
+		43,
+	);
+	script.see(
+		ObservationKind::SnapshotUploaded {
+			checkpoint: script.final_key(),
+			digest: "d2".into(),
+			bytes: 10,
+		},
+		44,
+	);
+	gone(&mut script, "c2", 45);
+	assert_eq!(script.slot.layer.outcome, Some(Outcome::Saved));
+	assert!(!script.slot.layer.lost);
 }
 
 #[test]

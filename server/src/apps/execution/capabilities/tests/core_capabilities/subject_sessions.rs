@@ -164,10 +164,10 @@ async fn inherited_child_admission_waits_for_deletion_and_rechecks_tombstone(
 	#[future] delegated_thread_child: (SharedThread, Uuid),
 ) {
 	let (f, child) = Box::pin(delegated_thread_child).await;
-	// Hold the Thread row while the delete request queues first; the child's
-	// admission must wait behind it, then observe the committed deletion.
+	// Hold the deletion with the Thread locked; the child's admission must wait
+	// behind it, then observe the committed deletion.
 	let (blocker, blocker_pid) =
-		super::lifecycle_tests::hold_thread_lock(f.c.f.store.pool.fixture_driver(), f.thread).await;
+		super::lifecycle_tests::hold_event_publication(f.c.f.store.pool.fixture_driver()).await;
 	let app = f.c.app.clone();
 	let token = f.c.token.clone();
 	let path = format!("/api/threads/{}/delete", f.thread);
@@ -195,9 +195,9 @@ async fn inherited_child_admission_waits_for_deletion_and_rechecks_tombstone(
 	let (status, deleted) = deleting.await.unwrap();
 	assert_eq!(status, 200, "{deleted}");
 	let (status, denied) = admitting.await.unwrap();
-	assert_eq!(status, 404, "{denied}");
 	// Once the deletion has committed the Thread is gone, so the refusal may
 	// come from its hidden Thread before any tombstone check.
+	assert!(matches!(status, 403 | 404), "{status}: {denied}");
 	let (status, denied) = common::post(&f.c.app, &f.bob, &child_path, child_input).await;
 	assert!(
 		matches!(status, 403 | 404),

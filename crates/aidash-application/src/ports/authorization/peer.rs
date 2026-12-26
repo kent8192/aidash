@@ -18,6 +18,13 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
+/// Content-free wait evidence read alongside the receiver's Run.
+#[derive(Default)]
+pub struct PeerWait {
+	pub wait_resolver: Option<aidash_domain::run_state::WaitResolverSummary>,
+	pub intervention: Option<aidash_domain::intervention::Summary>,
+}
+
 #[async_trait]
 pub trait PeerInspectionScope: Send {
 	/// The Deployment identity used by Registry references.
@@ -43,7 +50,9 @@ pub trait PeerInspectionScope: Send {
 	async fn generation(&mut self, source: &str, input: &InspectInput) -> Result<Option<Value>>;
 	async fn entry(&mut self, reference: &EntityRef, action: &str) -> Result<Entry>;
 	async fn latest_agent(&mut self, _reference: &EntityRef) -> Result<EntityRef> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 
 	/// [`Self::entry`] for a closure definition that only the closure agents
@@ -87,6 +96,7 @@ pub trait PeerReceiverScope: PeerInspectionScope {
 		&mut self,
 		request: Option<aidash_domain::federation::tool_lists::FederationToolRequest>,
 	);
+	async fn activation_wait(&mut self, run: &RunInspection) -> Result<PeerWait>;
 	async fn activation_run(&mut self, id: Uuid) -> Result<Option<Run>>;
 }
 #[async_trait]
@@ -165,7 +175,8 @@ pub trait PeerAdmissionRepository: PeerAdmissionRecords {
 	-> Result<Self::Scope>;
 	async fn verify_record(&self, id: Uuid, source: &str) -> Result<Option<Record>>;
 	async fn status_record(&self, source: &str, grant: Uuid) -> Result<Option<Record>>;
-	async fn status_run(&self, id: Uuid, source: &str) -> Result<Option<RunInspection>>;
+	async fn status_run(&self, id: Uuid, source: &str)
+	-> Result<Option<(RunInspection, PeerWait)>>;
 	async fn leaf_record(&self, source: &str, grant: Uuid, id: Uuid) -> Result<Option<Record>>;
 	async fn run(&self, id: Uuid) -> Result<Run>;
 	async fn inspect_run(&self, id: Uuid) -> Result<RunInspection>;
@@ -182,7 +193,7 @@ pub trait PeerAdmissionRepository: PeerAdmissionRecords {
 		id: Uuid,
 		action: &RemoteExecutionControl,
 		tool_ask: Option<&ToolAskTarget>,
-	) -> Result<RunInspection>;
+	) -> Result<(RunInspection, PeerWait)>;
 	/// Decline the call the Run is paused on and let it go on, as the Run's Home. `Conflict`
 	/// when the Run is no longer paused on that call.
 	async fn decline_call(
@@ -191,7 +202,11 @@ pub trait PeerAdmissionRepository: PeerAdmissionRecords {
 		call: &str,
 		rest_of_run: bool,
 		tool_ask_key: Option<&str>,
-	) -> Result<(RunInspection, aidash_domain::run_state::PausedCall)>;
+	) -> Result<(
+		RunInspection,
+		PeerWait,
+		aidash_domain::run_state::PausedCall,
+	)>;
 	fn messages(&self, run: &Run) -> Box<dyn AdmissionMessages + '_>;
 	async fn message_limit(&self, run: &Run) -> Result<usize>;
 	async fn message_recorded(&self, id: Uuid, key: &str, content: &str) -> bool;

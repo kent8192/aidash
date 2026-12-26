@@ -1,21 +1,26 @@
 //! Agent lifecycle and inference authority are tested without a database or HTTP.
 use super::*;
 use aidash_application::capabilities::approvals::JudgeRequest;
-use aidash_application::ports::{InferenceProgressSink, ModelProvider};
+use aidash_application::ports::{
+	InferenceProgressSink, ModelProvider,
+	execution::{CallRecord, ExternalAgentSeatHoldState},
+};
 use aidash_application::recovery::ExecutionFailure;
+use aidash_domain::agent_result::GoalNotice;
 use aidash_domain::capabilities::skills::SkillMetadata;
 use aidash_domain::context::recovery::{Attempt, Outcome, Settlement};
 use aidash_domain::context::sources::{RetrievalKey, RetrievalScope};
 use aidash_domain::exposure::{
 	CapabilityKind, DirectSkill, ExposureState, ExposureUpdate, Loaded, SkillOriginKind,
 };
+use aidash_domain::projection::{ProjectionVersion, PromptCache};
 use aidash_domain::provider::ModelContext;
 use aidash_domain::provider::progress::{
 	FLUSH_INTERVAL, InferenceProgress, MAX_PENDING_BYTES, MAX_PROGRESS_ITEM_BYTES,
 };
 use aidash_domain::provider::{
 	ContentPart, ModelRequest, ModelResponse, ToolCall, ToolSpec,
-	usage::{EstimateConfidence, ReportedUsage, UsageDispatch, UsageOutcome},
+	usage::{ReportedUsage, UsageDispatch, UsageOutcome},
 };
 use aidash_domain::registry::bindings::{
 	BindingOrigin, DEFAULT_TOOLS, EXPOSURE_TOOLS, Narrowing, QualifiedRef, REQUIRED_TOOLS,
@@ -23,6 +28,7 @@ use aidash_domain::registry::bindings::{
 };
 use aidash_domain::registry::{EntityRef, Entry, rules};
 use aidash_domain::run_input::RunInput;
+use aidash_domain::run_state::{PersistedCapability, StateRequirements};
 use aidash_domain::tool::providers::core_descriptor;
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
@@ -105,24 +111,28 @@ fn fixture_source_plan(resident: bool, registry: bool, direct: bool) -> Vec<Plan
 struct Backend(Arc<State>);
 struct State {
 	start_memory: Option<Value>,
+	start_memory_documents: Vec<aidash_domain::memory::l0::DeliveredDocument>,
 	start_memory_error: Option<fn() -> Error>,
 	extra_context_sources: Vec<(ContextSourcePhase, String, Value)>,
 	external_services: Vec<ExternalServiceLine>,
 	conversation_memory: bool,
 	source_receipts: bool,
 	source_volatility: Option<context::source::Volatility>,
+	/// The cache witness of the previous request, when one is stored.
+	previous_witness: Mutex<Option<aidash_domain::provider::cache::Snapshot>>,
 	deny_source: bool,
 	deny_source_after_dispatch: bool,
 	memory_value: Mutex<Value>,
 	semantic_failure: Mutex<Option<(bool, aidash_domain::semantic::Failure)>>,
 	requests: Mutex<Vec<ModelRequest>>,
+	main_probes: Mutex<Vec<(u64, u64, bool)>>,
 	summary_folds: Mutex<Vec<u64>>,
 	workspace_events: Mutex<Vec<ThreadEvent>>,
 	/// The Task Plan activity the store reports for a Conductor Run.
 	held_work_revision: Mutex<Option<u64>>,
 	plan_activity: Mutex<Option<aidash_application::ports::execution::PlanActivity>>,
-	/// How many older events the store left out of `workspace_events`.
-	events_dropped: AtomicU64,
+	/// What the Home says has settled in the Conductor's Task Plan.
+	plan_wake: Mutex<Option<aidash_application::ports::execution::PlanActivity>>,
 	owned_tasks_pending: AtomicBool,
 	token: Uuid,
 	task: Mutex<Task>,
@@ -137,6 +147,8 @@ struct State {
 	deny_visibility_resume: bool,
 	permit_completion: bool,
 	provider_status: Option<u16>,
+	admit_wait: Mutex<Option<aidash_application::recovery::DependencyWait>>,
+	fail_usage_dispatch: bool,
 	dependency_status: Option<TaskStatus>,
 	remote_home: bool,
 	node_handoff_origin: Option<NodeHandoffOrigin>,
@@ -197,7 +209,6 @@ struct State {
 	compaction_threshold: Option<Value>,
 	/// Attempt identifiers of summary reservations, one per physical call.
 	summary_reservations: Mutex<Vec<Uuid>>,
-	summary_estimate_diagnostics: Option<Value>,
 	/// Provider scripts consumed one per inference; an empty queue answers at once.
 	scripts: Mutex<VecDeque<Vec<Step>>>,
 	attempts: Mutex<Vec<(InferenceAttemptId, Vec<ProgressOutcome>)>>,
@@ -251,7 +262,9 @@ struct State {
 	human_media_pending: bool,
 	media_resolver: Option<media::Resolver>,
 	scratch: Option<media::Scratch>,
-	prompt_cache: aidash_domain::projection::PromptCache,
+	prompt_cache: Option<PromptCache>,
+	/// The caching decision each provider request was witnessed with.
+	cache_decisions: Mutex<Vec<CacheDecision>>,
 	/// Serve an `anthropic/` model that declares explicit prompt caching.
 	explicit_cache_model: bool,
 	plan_connection: bool,
@@ -259,8 +272,6 @@ struct State {
 	goal_verdicts: Mutex<Vec<aidash_domain::goal::VerdictRecord>>,
 	/// Input tokens the provider reports; 200 when unset.
 	reported_input_tokens: Option<u64>,
-	/// Calibration samples the store returns, newest first.
-	calibration: Mutex<Vec<aidash_domain::provider::estimate::CalibrationSample>>,
 	/// URL intents recorded beside the Run's Task and inputs.
 	url_intents: Vec<aidash_domain::research::intent::UrlIntent>,
 	/// What the environment lists for a Run's Agent Plugins; `None` means it has no plugin support.
@@ -269,6 +280,8 @@ struct State {
 	closed_sessions: Mutex<Vec<Uuid>>,
 	/// The next save of this event kind fails once, as when the worker crashes before it commits.
 	failing_save: Mutex<Option<&'static str>>,
+	/// How the shared outage ended that the Run joined for this Operation.
+	allowance_ended: Mutex<Option<(Uuid, Option<ExternalAgentSeatHoldState>)>>,
 	/// The authority's tool checks pass instead of being unexpected.
 	permit_tools: bool,
 	/// The authority's tool checks refuse the call with this argument error.
@@ -291,6 +304,10 @@ struct State {
 	/// A person's answer that lands just before the system closes the Home
 	/// request, as when both race for it.
 	answered_just_before_close: Mutex<Option<Value>>,
+	/// Refusals the Card Writer gives the next Conductor waits, in order.
+	wait_denials: Mutex<VecDeque<aidash_domain::conductor_wait::ConductorWaitDenial>>,
+	/// Why the Card Writer refuses every completion of the Conductor.
+	completion_denial: Mutex<Option<aidash_domain::conductor_wait::ConductorWaitDenial>>,
 	/// Answers of `approval_judgement` in call order; once empty, nothing is the
 	/// approval Decider's to judge.
 	approval_judgements: Mutex<VecDeque<Option<JudgeRequest>>>,
@@ -307,6 +324,7 @@ struct State {
 	judged_states: Mutex<Vec<Value>>,
 	/// The Duty script the Run executes instead of a model (#1011).
 	duty_script: aidash_domain::duties::scripts::TaskScript,
+	outage_turn: Mutex<aidash_application::ports::activation::OutageTurn>,
 }
 impl Backend {
 	fn record(&self, name: &'static str) {
@@ -387,11 +405,6 @@ impl Backend {
 		if self.0.plan_connection && id != "summarizer" {
 			config["plan_connection"] = json!("chatgpt");
 		}
-		if id == "summarizer"
-			&& let Some(diagnostics) = &self.0.summary_estimate_diagnostics
-		{
-			config["estimate_diagnostics"] = diagnostics.clone();
-		}
 		if self.0.explicit_cache_model {
 			// Only an OpenRouter route reached with a Provider Credential takes
 			// breakpoints; `openrouter` without a grant reads as a Keyless
@@ -446,6 +459,52 @@ fn unexpected(operation: &str) -> ! {
 
 #[async_trait]
 impl ExecutionStore for Backend {
+	async fn save_gated_wait(
+		&self,
+		run: &mut Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+		_: aidash_application::ports::execution::WaitGate,
+	) -> Result<aidash_application::ports::execution::GatedSave> {
+		use aidash_application::ports::execution::GatedSave;
+		let denial = self.0.wait_denials.lock().unwrap().pop_front();
+		if let Some(denial) = denial {
+			return Ok(GatedSave::Denied(Box::new(denial)));
+		}
+		self.save_run(run, token, event).await?;
+		Ok(GatedSave::Saved)
+	}
+	async fn conductor_completion_gate(
+		&self,
+		_: &Run,
+	) -> Result<Option<Box<aidash_domain::conductor_wait::ConductorWaitDenial>>> {
+		Ok(self
+			.0
+			.completion_denial
+			.lock()
+			.unwrap()
+			.clone()
+			.map(Box::new))
+	}
+	async fn previous_cache_request(
+		&self,
+		_: &Run,
+		_: Uuid,
+		_: aidash_domain::provider::usage::UsagePurpose,
+		_: Option<aidash_domain::model_call::Purpose>,
+	) -> Result<aidash_domain::provider::cache::Previous> {
+		use aidash_domain::provider::cache::{Baseline, Previous};
+		Ok(match self.0.previous_witness.lock().unwrap().clone() {
+			Some(snapshot) => Previous::Known(Box::new(Baseline {
+				attempt: Uuid::nil(),
+				elapsed_ms: 0,
+				snapshot,
+				input: None,
+				output: None,
+			})),
+			None => Previous::Gap,
+		})
+	}
 	async fn held_work_revision(&self, _: &Run) -> Result<Option<u64>> {
 		Ok(*self.0.held_work_revision.lock().unwrap())
 	}
@@ -463,31 +522,40 @@ impl ExecutionStore for Backend {
 			self.0.owned_tasks_pending.load(Ordering::Acquire) || self.0.failed_children,
 		))
 	}
-	async fn workspace_events(&self, _: &Run, after: i64) -> Result<ThreadEvents> {
-		Ok(ThreadEvents {
-			events: self
-				.0
-				.workspace_events
-				.lock()
-				.unwrap()
-				.iter()
-				.filter(|event| event.generation > after)
-				.cloned()
-				.collect(),
-			dropped: self.0.events_dropped.load(Ordering::Acquire),
+	async fn wait_events(&self, run: &Run, after: i64, filter: &WaitFilter) -> Result<WaitEvents> {
+		let rows = self.0.workspace_events.lock().unwrap();
+		let upper_bound_gen = run.recovery.wait_continuation.as_ref().map_or_else(
+			|| rows.last().map_or(after, |e| e.generation),
+			|page| page.upper_bound_gen,
+		);
+		let mut matching = rows.iter().filter(|e| {
+			e.generation > after
+				&& e.generation <= upper_bound_gen
+				&& (e.duty_event.is_some()
+					|| aidash_domain::context::recovery::Failure::TASK_INTERVENTIONS
+						.contains(&e.status.as_str())
+					|| filter.tasks().is_none_or(|tasks| {
+						tasks.contains(&e.task_id)
+							&& WaitFilter::ENDING.contains(&e.status.as_str())
+					}))
+		});
+		let events: Vec<_> = matching.by_ref().take(32).cloned().collect();
+		Ok(WaitEvents {
+			next_cursor: events.last().map_or(after, |e| e.generation),
+			events,
+			has_more: matching.next().is_some(),
+			upper_bound_gen,
 		})
 	}
-	async fn pin_estimate(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(
-			run,
-			token,
-			aidash_domain::run_state::RunEventKind::EstimatePinned,
-		)
-		.await?;
-		// Native persistence returns the saved projection, whose Research
-		// history contains immutable references rather than provider payloads.
-		*run = serde_json::from_value(serde_json::to_value(&*run)?)?;
-		Ok(())
+	async fn external_agent_allowance_end(
+		&self,
+		_: &Run,
+		operation: Uuid,
+	) -> Result<Option<ExternalAgentSeatHoldState>> {
+		let ended = self.0.allowance_ended.lock().unwrap().clone();
+		let (expected, state) = ended.expect("the test runs no allowance wait");
+		assert_eq!(operation, expected);
+		Ok(state)
 	}
 	async fn save_run(
 		&self,
@@ -514,6 +582,19 @@ impl ExecutionStore for Backend {
 			}
 		}
 		self.persist(run, event.as_str(), None)
+	}
+	async fn outage_turn(
+		&self,
+		_: Uuid,
+		_: &str,
+		_: chrono::DateTime<chrono::Utc>,
+	) -> Result<aidash_application::ports::activation::OutageTurn> {
+		Ok(self.0.outage_turn.lock().unwrap().clone())
+	}
+	async fn release_lease(&self, _: Uuid, token: Uuid) -> Result<()> {
+		assert_eq!(token, self.0.token);
+		self.record("release_lease");
+		Ok(())
 	}
 	async fn start_inference(
 		&self,
@@ -558,6 +639,33 @@ impl ExecutionStore for Backend {
 			.unwrap()
 			.push((attempt, batch.to_vec()));
 		Ok(())
+	}
+	fn progress_writer(
+		&self,
+		run: &Run,
+		token: Uuid,
+		attempt: InferenceAttemptId,
+	) -> Option<Arc<dyn InferenceProgressWriter>> {
+		struct Writer {
+			backend: Backend,
+			run: Run,
+			token: Uuid,
+			attempt: InferenceAttemptId,
+		}
+		#[async_trait]
+		impl InferenceProgressWriter for Writer {
+			async fn append(&self, batch: &[InferenceProgress]) -> Result<()> {
+				self.backend
+					.append_inference_progress(&self.run, self.token, self.attempt, batch)
+					.await
+			}
+		}
+		Some(Arc::new(Writer {
+			backend: self.clone(),
+			run: run.clone(),
+			token,
+			attempt,
+		}))
 	}
 	async fn finish_inference(
 		&self,
@@ -633,6 +741,16 @@ impl ExecutionStore for Backend {
 		assert_eq!(token, self.0.token);
 		self.record("invocation.start");
 		let mut invocations = self.0.invocations.lock().unwrap();
+		let unexecuted = invocations.get(key).is_none_or(|(status, _)| {
+			status == "REFUSED"
+				|| (status == "STARTED"
+					&& self
+						.0
+						.invocation_delivery_pending
+						.lock()
+						.unwrap()
+						.contains(key) && !self.0.invocation_reasons.lock().unwrap().contains_key(key))
+		});
 		let (status, result) = invocations
 			.entry(key.to_owned())
 			.or_insert_with(|| ("STARTED".into(), None))
@@ -642,7 +760,7 @@ impl ExecutionStore for Backend {
 			status,
 			result,
 			uncertain_reason: self.0.invocation_reasons.lock().unwrap().get(key).cloned(),
-			unexecuted: false,
+			unexecuted,
 			retrying: self
 				.0
 				.invocation_delivery_pending
@@ -650,6 +768,22 @@ impl ExecutionStore for Backend {
 				.unwrap()
 				.remove(key),
 		})
+	}
+	async fn invocation_dispatched(&self, _run: &Run, token: Uuid, key: &str) -> Result<bool> {
+		assert_eq!(token, self.0.token);
+		let invocations = self.0.invocations.lock().unwrap();
+		let pending = self.0.invocation_delivery_pending.lock().unwrap();
+		let reasons = self.0.invocation_reasons.lock().unwrap();
+		let rounds = format!("{key}:mcp:");
+		Ok(invocations.iter().any(|(saved, (status, result))| {
+			let open = matches!(status.as_str(), "STARTED" | "UNCERTAIN")
+				&& (!pending.contains(saved) || reasons.contains_key(saved));
+			let finished = status == "COMPLETED"
+				&& result
+					.as_ref()
+					.is_none_or(|result| result["error"]["may_have_run"] != false);
+			(saved == key || saved.starts_with(&rounds)) && (open || finished)
+		}))
 	}
 	async fn invocation_not_delivered(&self, _run: &Run, token: Uuid, key: &str) -> Result<u32> {
 		assert_eq!(token, self.0.token);
@@ -765,6 +899,9 @@ impl ExecutionStore for Backend {
 		let _ = run;
 		assert_eq!(token, self.0.token);
 		self.record("usage.dispatch");
+		if self.0.fail_usage_dispatch {
+			return Err(Error::Unavailable("usage dispatch failed".into()));
+		}
 		let mut usage = self.0.usage.lock().unwrap();
 		for (_, outcome) in usage
 			.iter_mut()
@@ -774,18 +911,6 @@ impl ExecutionStore for Backend {
 		}
 		usage.push((dispatch.clone(), None));
 		Ok(())
-	}
-	async fn calibration_samples(
-		&self,
-		upstream_model: &str,
-		_projection: aidash_domain::projection::ProjectionVersion,
-	) -> Result<Vec<aidash_domain::provider::estimate::CalibrationSample>> {
-		assert_eq!(
-			self.entry("model").config["model_id"].as_str(),
-			Some(upstream_model)
-		);
-		self.record("calibration.samples");
-		Ok(self.0.calibration.lock().unwrap().clone())
 	}
 	async fn complete_usage_record(
 		&self,
@@ -987,6 +1112,11 @@ impl ExecutionHome for Backend {
 	async fn node_handoff_origin(&self) -> Result<Option<NodeHandoffOrigin>> {
 		Ok(self.0.node_handoff_origin.clone())
 	}
+	async fn plan_wake(
+		&self,
+	) -> Result<Option<aidash_application::ports::execution::PlanActivity>> {
+		Ok(self.0.plan_wake.lock().unwrap().clone())
+	}
 	async fn task(&self) -> Result<Task> {
 		self.record("home.task");
 		Ok(self.task_value())
@@ -1045,7 +1175,9 @@ impl ExecutionHome for Backend {
 		maximum: usize,
 	) -> Result<Value> {
 		if self.0.fitting_denial == Some("thread_read") {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		if !self.0.messages.is_empty() || kind == "task" {
 			self.record("home.read_record_chunk");
@@ -1106,7 +1238,9 @@ impl ExecutionHome for Backend {
 	) -> Result<Option<(usize, Value)>> {
 		let _ = (offset, limit, fits);
 		if self.0.fitting_denial == Some("thread_observe") {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		unexpected("ExecutionHome.observation_fitted")
 	}
@@ -1192,6 +1326,7 @@ impl ExecutionHome for Backend {
 	}
 	async fn response_message(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		token: Uuid,
 		input_sequence: i64,
 		key: &str,
@@ -1214,12 +1349,17 @@ impl ExecutionHome for Backend {
 
 #[async_trait]
 impl ExecutionAuthority for Backend {
+	async fn share_lease(&self) -> aidash_application::task_group::LentLease {
+		aidash_application::task_group::LentLease::unheld()
+	}
 	async fn action(&self, action: &str, kind: &str, id: Uuid) -> Result<()> {
 		let _ = (kind, id);
 		self.record("authority.action");
 		self.0.actions.lock().unwrap().push(action.to_owned());
 		if self.0.denied_action == Some(action) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		Ok(())
 	}
@@ -1230,7 +1370,9 @@ impl ExecutionAuthority for Backend {
 				&& self.calls().contains(&"provider.response"))
 			|| (self.0.revoke_summarizer && self.calls().contains(&"summarizer.infer"))
 		{
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			))
 		} else {
 			Ok(())
 		}
@@ -1322,9 +1464,14 @@ impl ExecutionAuthority for Backend {
 		self.0.settlements.lock().unwrap().push(settlement);
 		Ok(true)
 	}
-	async fn model_media(&self, request: MediaRequest<'_>) -> Result<Vec<ContentPart>> {
+	async fn model_media(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		request: MediaRequest<'_>,
+	) -> Result<Vec<ContentPart>> {
 		if let Some(mut scratch) = self.0.scratch {
-			return aidash_application::execution::media::selected(&mut scratch, request).await;
+			return aidash_application::execution::media::selected(outside, &mut scratch, request)
+				.await;
 		}
 		self.0
 			.media_resolver
@@ -1332,7 +1479,8 @@ impl ExecutionAuthority for Backend {
 	}
 	async fn human_message_media(
 		&self,
-		messages: &[(i64, Uuid, usize)],
+		_: &mut aidash_application::OutsideTx,
+		messages: &[(i64, Uuid)],
 		model: &ModelConfig,
 	) -> Result<HumanMediaBatch> {
 		let _ = model;
@@ -1342,7 +1490,8 @@ impl ExecutionAuthority for Backend {
 		Ok(HumanMediaBatch {
 			references: Vec::new(),
 			parts: vec![],
-			through_seq: messages.first().map(|(seq, _, _)| *seq),
+			withheld: vec![],
+			through_seq: messages.first().map(|(seq, _)| *seq),
 			has_more: true,
 		})
 	}
@@ -1358,14 +1507,16 @@ impl ExecutionAuthority for Backend {
 		Ok(Some(Box::new(self.clone())))
 	}
 
-	async fn suspend(&self) -> Result<()> {
-		self.record("authority.suspend");
+	async fn release(&self) -> Result<()> {
+		self.record("authority.release");
 		Ok(())
 	}
 	async fn resume(&self) -> Result<()> {
 		self.record("authority.resume");
 		if self.0.deny_resume {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			))
 		} else {
 			Ok(())
 		}
@@ -1377,10 +1528,32 @@ impl ExecutionAuthority for Backend {
 			self.record("authority.rechecked");
 		}
 		if self.0.deny_recheck {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			))
 		} else {
 			Ok(())
 		}
+	}
+	async fn watch_inference_refusal(
+		&self,
+		mut stop: tokio::sync::oneshot::Receiver<()>,
+	) -> Result<std::pin::Pin<Box<dyn std::future::Future<Output = Option<Error>> + Send + 'static>>>
+	{
+		let backend = self.clone();
+		let interval = std::time::Duration::from_secs(if backend.is_remote() { 10 } else { 1 });
+		Ok(Box::pin(async move {
+			loop {
+				tokio::select! {
+					biased;
+					_ = &mut stop => return None,
+					() = tokio::time::sleep(interval) => {}
+				}
+				if let Err(error) = backend.recheck_inference().await {
+					return Some(error);
+				}
+			}
+		}))
 	}
 	fn is_remote(&self) -> bool {
 		self.0.remote_home
@@ -1393,7 +1566,12 @@ impl ExecutionEnvironment for Backend {
 		Ok(self.0.external_services.clone())
 	}
 
-	async fn run_start_memory(&self, run: &Run, _task: &Task) -> Result<Option<StartMemory>> {
+	async fn run_start_memory(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		_task: &Task,
+	) -> Result<Option<StartMemory>> {
 		if let Some(error) = self.0.start_memory_error {
 			return Err(error());
 		}
@@ -1402,21 +1580,28 @@ impl ExecutionEnvironment for Backend {
 		};
 		self.record("memory.start");
 		Ok(Some(StartMemory {
-			sources: vec![aidash_domain::memory::Evidence::JournalRange {
-				run_id: run.id,
-				from_seq: 1,
-				through_seq: 1,
-			}],
+			sources: if self.0.start_memory_documents.is_empty() {
+				vec![aidash_domain::memory::Evidence::JournalRange {
+					run_id: run.id,
+					from_seq: 1,
+					through_seq: 1,
+				}]
+			} else {
+				vec![]
+			},
+			documents: self.0.start_memory_documents.clone(),
 			content: content.clone(),
 		}))
 	}
-	async fn hydrate_start_memory(
+	async fn hydrate_start_l0(
 		&self,
 		_run: &Run,
-		_sources: &[aidash_domain::memory::Evidence],
+		_documents: &[aidash_domain::memory::l0::DeliveredDocument],
 	) -> Result<Value> {
-		self.record("memory.hydrate");
-		self.0.start_memory.clone().ok_or(Error::Forbidden)
+		self.record("memory.hydrate_l0");
+		self.0.start_memory.clone().ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	fn context_source_plan(&self, run: &Run) -> Result<Vec<PlannedContextSource>> {
 		let mut plan = fixture_source_plan(
@@ -1440,6 +1625,7 @@ impl ExecutionEnvironment for Backend {
 	}
 	async fn context_source(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		source: &ContextSourceHandle,
 		_worker: Uuid,
@@ -1502,9 +1688,17 @@ impl ExecutionEnvironment for Backend {
 		}
 	}
 
-	async fn poll_operation(&self, _run: &Run, operation: &str, input: Value) -> Result<Value> {
+	async fn poll_operation(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+		operation: &str,
+		input: Value,
+	) -> Result<Value> {
 		if !matches!(operation, "shell_poll" | "document_poll") {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		Ok(json!({"status":"completed", "operation_id": input["operation_id"], "output":"done"}))
 	}
@@ -1513,6 +1707,7 @@ impl ExecutionEnvironment for Backend {
 	}
 	async fn pin_plugin_tools(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<Option<aidash_domain::agent_plugin::PluginTools>> {
 		let _ = run;
@@ -1524,6 +1719,7 @@ impl ExecutionEnvironment for Backend {
 	}
 	async fn reconnect_plugin_tools(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		resource: &str,
 	) -> Result<Option<aidash_domain::agent_plugin::PluginTools>> {
@@ -1531,7 +1727,7 @@ impl ExecutionEnvironment for Backend {
 		self.record("plugins.reconnect");
 		Ok(self.0.plugin_listing.clone())
 	}
-	async fn close_plugin_sessions(&self, run: Uuid) {
+	async fn close_plugin_sessions(&self, _outside: &mut aidash_application::OutsideTx, run: Uuid) {
 		self.0.closed_sessions.lock().unwrap().push(run);
 	}
 
@@ -1540,13 +1736,17 @@ impl ExecutionEnvironment for Backend {
 			&& !self.0.requests.lock().unwrap().is_empty()
 			&& content.get("semantic_memory") == Some(&*self.0.memory_value.lock().unwrap())
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
 		}
 		if self.0.conversation_memory {
 			self.record("source.recheck");
 		}
 		if self.0.deny_source {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
 		}
 		if let Some(error) = self.0.source_failure.lock().unwrap().take() {
 			return Err(error);
@@ -1615,10 +1815,6 @@ impl ExecutionEnvironment for Backend {
 		let _ = run;
 		Ok(16000)
 	}
-	async fn run_request_headroom(&self, run: &Run) -> Result<usize> {
-		let _ = run;
-		Ok(16000)
-	}
 	async fn url_intents(
 		&self,
 		_run: &Run,
@@ -1660,6 +1856,20 @@ impl ExecutionEnvironment for Backend {
 			.expect("interruption sender lives with the backend");
 		self.0.interruption.send_replace(None);
 		Ok(interruption)
+	}
+	fn watch_inference_interruption(
+		&self,
+		run: Uuid,
+		included_input_seq: i64,
+	) -> std::pin::Pin<
+		Box<dyn std::future::Future<Output = Result<InferenceInterruption>> + Send + 'static>,
+	> {
+		let backend = self.clone();
+		Box::pin(async move {
+			backend
+				.wait_for_inference_interruption(run, included_input_seq)
+				.await
+		})
 	}
 
 	fn node_id(&self) -> &str {
@@ -1752,13 +1962,60 @@ impl ExecutionVisibility for Backend {
 	}
 }
 
+/// The grant of [`Backend::admit`]: dropping it unused gives it back.
+struct Permit(Option<Backend>);
+
+impl Drop for Permit {
+	fn drop(&mut self) {
+		if let Some(backend) = &self.0 {
+			backend.record("provider.release");
+		}
+	}
+}
+
 #[async_trait]
 impl ModelProvider for Backend {
+	async fn admit(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		retry: &mut aidash_application::model_calls::PlanRetry,
+	) -> Result<()> {
+		self.record("provider.admit");
+		if let Some(wait) = self.0.admit_wait.lock().unwrap().take() {
+			return Err(Error::Port(Box::new(
+				aidash_application::recovery::ProviderAdmissionWait(wait),
+			)));
+		}
+		retry.hold_permit(Permit(Some(self.clone())));
+		Ok(())
+	}
+
+	async fn infer_attempt(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		request: ModelRequest,
+		progress: &dyn InferenceProgressSink,
+		retry: &mut aidash_application::model_calls::PlanRetry,
+	) -> Result<ModelResponse> {
+		if let Some(mut permit) = retry.take_permit::<Permit>() {
+			permit.0 = None;
+		}
+		self.infer(outside, request, progress).await
+	}
+
 	async fn infer(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		request: ModelRequest,
 		progress: &dyn InferenceProgressSink,
 	) -> Result<ModelResponse> {
+		if let Some(probe) = progress.cache_probe() {
+			let decision = probe
+				.prompt_cache
+				.expect("an Agent's request has a decision");
+			assert_eq!(decision.breakpoints, request.cache_breakpoints);
+			self.0.cache_decisions.lock().unwrap().push(decision);
+		}
 		if request.instructions
 			== aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT
 		{
@@ -1787,7 +2044,7 @@ impl ModelProvider for Backend {
 			if let Some(probe) = progress.cache_probe() {
 				self.0.summary_folds.lock().unwrap().push(probe.compactions);
 			}
-			request.ensure_fits(1_000_000).unwrap();
+			request.validate().unwrap();
 			assert!(request.tools.is_empty());
 			self.record("summarizer.infer");
 			self.0.requests.lock().unwrap().push(request);
@@ -1829,7 +2086,14 @@ impl ModelProvider for Backend {
 				},
 			});
 		}
-		request.ensure_fits(self.0.summarizer_window).unwrap();
+		request.validate().unwrap();
+		if let Some(probe) = progress.cache_probe() {
+			self.0.main_probes.lock().unwrap().push((
+				probe.compactions,
+				probe.authorization_rewrites,
+				probe.strict,
+			));
+		}
 		self.record("provider.infer");
 		if progress.cache_probe().is_some_and(|probe| probe.rebuild) {
 			self.record("provider.compatibility_rebuild");
@@ -1899,7 +2163,11 @@ impl ModelProvider for Backend {
 }
 #[async_trait]
 impl InferenceReservation for Backend {
-	async fn settle(self: Box<Self>, response: &ModelResponse) -> Result<()> {
+	async fn settle(
+		self: Box<Self>,
+		_: &mut aidash_application::OutsideTx,
+		response: &ModelResponse,
+	) -> Result<()> {
 		assert_eq!(response.usage_complete, !self.0.omit_output_usage);
 		self.record("reservation.settle");
 		Ok(())
@@ -1944,22 +2212,25 @@ fn fixture() -> Fixture {
 	};
 	let backend = Backend(Arc::new(State {
 		start_memory: None,
+		start_memory_documents: vec![],
 		start_memory_error: None,
 		extra_context_sources: vec![],
 		external_services: vec![],
 		conversation_memory: false,
 		source_receipts: false,
 		source_volatility: None,
+		previous_witness: Mutex::new(None),
 		deny_source: false,
 		deny_source_after_dispatch: false,
 		memory_value: Mutex::new(json!({"fact":"observed"})),
 		semantic_failure: Mutex::new(None),
 		requests: Mutex::new(vec![]),
+		main_probes: Mutex::new(vec![]),
 		summary_folds: Mutex::new(vec![]),
 		workspace_events: Mutex::new(vec![]),
 		held_work_revision: Mutex::new(None),
 		plan_activity: Mutex::new(None),
-		events_dropped: AtomicU64::new(0),
+		plan_wake: Mutex::new(None),
 		owned_tasks_pending: AtomicBool::new(false),
 		token,
 		task: Mutex::new(Task {
@@ -1991,6 +2262,8 @@ fn fixture() -> Fixture {
 		deny_visibility_resume: false,
 		permit_completion: true,
 		provider_status: None,
+		admit_wait: Mutex::new(None),
+		fail_usage_dispatch: false,
 		dependency_status: None,
 		remote_home: false,
 		node_handoff_origin: None,
@@ -2028,7 +2301,6 @@ fn fixture() -> Fixture {
 		summarizer_window: 128_000,
 		compaction_threshold: None,
 		summary_reservations: Mutex::new(vec![]),
-		summary_estimate_diagnostics: None,
 		scripts: Mutex::new(VecDeque::new()),
 		attempts: Mutex::new(vec![]),
 		progress: Mutex::new(vec![]),
@@ -2057,7 +2329,7 @@ fn fixture() -> Fixture {
 		capture_reconciliation: false,
 		direct_skills: vec![],
 		direct_bodies: BTreeMap::new(),
-		harness_contract: Default::default(),
+		harness_contract: aidash_domain::harness_contract::HarnessContract::from_omitted(),
 		skill_tool: false,
 		skill_revision: Mutex::new(Some(1)),
 		skill_text: Mutex::new("\nPinned Skills: review\n".into()),
@@ -2079,18 +2351,19 @@ fn fixture() -> Fixture {
 		human_media_pending: false,
 		media_resolver: None,
 		scratch: None,
-		prompt_cache: Default::default(),
+		prompt_cache: None,
+		cache_decisions: Mutex::new(vec![]),
 		explicit_cache_model: false,
 		plan_connection: false,
 		goal_replies: Mutex::new(VecDeque::new()),
 		goal_verdicts: Mutex::new(Vec::new()),
 		reported_input_tokens: None,
-		calibration: Mutex::new(vec![]),
 		url_intents: vec![],
 		plugin_listing: None,
 		plugin_listings: Default::default(),
 		closed_sessions: Mutex::new(vec![]),
 		failing_save: Mutex::new(None),
+		allowance_ended: Mutex::new(None),
 		permit_tools: false,
 		reject_tools: None,
 		tool_call_approvals: Mutex::new(VecDeque::new()),
@@ -2101,6 +2374,8 @@ fn fixture() -> Fixture {
 		unconfirmed_child: None,
 		answer_deadline: None,
 		answered_just_before_close: Mutex::new(None),
+		wait_denials: Mutex::new(VecDeque::new()),
+		completion_denial: Mutex::new(None),
 		approval_judgements: Mutex::new(VecDeque::new()),
 		settlements: Mutex::new(vec![]),
 		settle_ignored: false,
@@ -2108,8 +2383,32 @@ fn fixture() -> Fixture {
 		approval_evidence: Mutex::new(vec![]),
 		judged_states: Mutex::new(vec![]),
 		duty_script: Default::default(),
+		outage_turn: Mutex::new(aidash_application::ports::activation::OutageTurn::Now),
 	}));
 	Fixture { backend, run }
+}
+
+/// The words a stored error quotes, or else its own sentence.
+/// What the journal holds for a completed call that returned `data`.
+fn done(data: Value) -> Value {
+	json!(aidash_domain::agent_result::AgentResult::from_transport(
+		data
+	))
+}
+/// What the Run records for a call the harness refused.
+fn not_run(error: &boundary::CallError) -> Value {
+	json!(aidash_domain::agent_result::AgentResult::rejected(error))
+}
+fn refused_with(words: &str) -> Value {
+	not_run(&boundary::CallError::Refused(words.into()))
+}
+
+fn error_words(result: &Value) -> Option<String> {
+	let error = result.get("error")?;
+	error["quotes"][0]["text"]
+		.as_str()
+		.or_else(|| error["message"].as_str())
+		.map(str::to_owned)
 }
 
 #[rstest]
@@ -2153,9 +2452,56 @@ async fn refused_tool_call_is_a_model_correctable_result(fixture: Fixture) {
 	)
 	.await
 	.unwrap();
+	let boundary::Outcome::Refused(refused) = result else {
+		panic!("the call is refused, not run");
+	};
+	let refused = serde_json::to_value(refused).unwrap();
+	assert_eq!(refused["status"], "rejected", "{refused}");
 	assert_eq!(
-		result,
-		json!({"error":"member needs a tool outside the allowance"})
+		error_words(&refused).as_deref(),
+		Some("member needs a tool outside the allowance")
+	);
+}
+
+/// A moved Task Pod and a recipient without room are the model's to answer: the
+/// call ends with its reason instead of ending the Run with the call open.
+#[rstest]
+#[case::moved_pod("file_search", Error::StaleTaskPodRead, "STALE_TASK_POD_READ")]
+#[case::full_recipient(
+	"thread_send",
+	Error::RecipientInputLimit("the recipient has no room".into()),
+	"the recipient has no room"
+)]
+#[tokio::test]
+async fn a_typed_refusal_before_the_effect_ends_the_call_and_not_the_run(
+	fixture: Fixture,
+	#[case] name: &str,
+	#[case] error: Error,
+	#[case] reason: &str,
+) {
+	let result = Executor::tool_delivery_result(
+		&fixture.backend,
+		&fixture.run,
+		Uuid::nil(),
+		"typed-refusal",
+		DeliveredTool {
+			name,
+			arguments: &Value::Null,
+			index: 0,
+			replay_safe: true,
+		},
+		(Err(error), None),
+	)
+	.await
+	.unwrap();
+	let boundary::Outcome::Refused(result) = result else {
+		panic!("expected a refusal");
+	};
+	let result = serde_json::to_value(result).unwrap();
+	assert_eq!(result["status"], "rejected", "{result}");
+	assert!(
+		error_words(&result).is_some_and(|text| text.contains(reason)),
+		"{result}"
 	);
 }
 
@@ -2281,14 +2627,21 @@ async fn remote_human_poll_preserves_waiting_until_home_answers(mut fixture: Fix
 		chrono::Duration::seconds(2)
 	);
 	for expected in [4, 8, 16, 30, 30] {
-		Executor::new(&fixture.backend)
-			.advance(
-				&mut fixture.run,
-				fixture.backend.0.token,
-				&mut fixture.backend.clone(),
-			)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&fixture.backend)
+					.advance(
+						outside,
+						&mut fixture.run,
+						fixture.backend.0.token,
+						&mut fixture.backend.clone(),
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		assert_eq!(
 			fixture.run.recovery.home_poll.delay(),
 			chrono::Duration::seconds(expected)
@@ -2316,14 +2669,21 @@ async fn remote_human_poll_preserves_waiting_until_home_answers(mut fixture: Fix
 		.as_mut()
 		.unwrap()
 		.response = Some(json!({"answer":"Continue"}));
-	Executor::new(&fixture.backend)
-		.advance(
-			&mut fixture.run,
-			fixture.backend.0.token,
-			&mut fixture.backend.clone(),
-		)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&fixture.backend)
+				.advance(
+					outside,
+					&mut fixture.run,
+					fixture.backend.0.token,
+					&mut fixture.backend.clone(),
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(fixture.run.phase(), RunPhase::Ready);
 	assert_eq!(
 		fixture.run.recovery.home_poll.delay(),
@@ -2426,10 +2786,16 @@ async fn inference_failure_after_outage_wake_gets_its_first_retry(
 		}
 	}
 	fixture.run = last_write(&fixture).1;
-	Executor::new(&backend)
-		.advance(&mut fixture.run, token, &mut backend.clone())
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&backend)
+				.advance(outside, &mut fixture.run, token, &mut backend.clone())
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	let (event, resumed) = last_write(&fixture);
 	assert_eq!(event, "execution.outage_resumed");
 	assert_eq!(resumed.phase(), RunPhase::Thinking);
@@ -2449,10 +2815,16 @@ async fn inference_failure_after_outage_wake_gets_its_first_retry(
 		assert!(matches!(&waited.state, RunState::Waiting(wait)
 			if wait.reason() == "outage" && wait.deadline() == Some(check_at)));
 		fixture.run = waited;
-		Executor::new(&backend)
-			.advance(&mut fixture.run, token, &mut backend.clone())
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend)
+					.advance(outside, &mut fixture.run, token, &mut backend.clone())
+					.await
+			},
+		))
+		.await
+		.unwrap();
 	}
 
 	crate::recovery::recover(
@@ -2476,6 +2848,73 @@ async fn inference_failure_after_outage_wake_gets_its_first_retry(
 }
 
 #[rstest]
+#[tokio::test]
+async fn outage_safety_net_wake_extends_without_resuming_or_recording_resumed(
+	mut fixture: Fixture,
+) {
+	use aidash_application::ports::activation::OutageTurn;
+	use aidash_domain::run_state::OutageCadence;
+	use chrono::{Duration, Utc};
+
+	let now = Utc::now();
+	let old_wake = now - Duration::seconds(5);
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::Outage {
+		service: "ChatGPT plan usage limit".into(),
+		started_at: now - Duration::hours(1),
+		wake_at: old_wake,
+		cadence: OutageCadence::PlanAllowance,
+		cause: Some("plan_allowance".into()),
+		asked: None,
+		outage_id: Some("outage-plan-1".into()),
+		resume: ResumeState::Thinking(ThinkingState::default()),
+	}));
+	*fixture.backend.0.outage_turn.lock().unwrap() = OutageTurn::Wait {
+		kind: "Provider".into(),
+	};
+	let token = fixture.backend.0.token;
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&fixture.backend)
+				.advance(
+					outside,
+					&mut fixture.run,
+					token,
+					&mut fixture.backend.clone(),
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
+
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.outage_waiting");
+	assert_eq!(saved.phase(), RunPhase::Waiting);
+	let RunState::Waiting(wait) = &saved.state else {
+		panic!("expected WaitingState::Outage");
+	};
+	let WaitingState::Outage {
+		wake_at, outage_id, ..
+	} = wait.as_ref()
+	else {
+		panic!("expected WaitingState::Outage");
+	};
+	assert!(*wake_at > old_wake + Duration::minutes(40));
+	assert_eq!(outage_id.as_deref(), Some("outage-plan-1"));
+	assert!(
+		!fixture
+			.backend
+			.0
+			.writes
+			.lock()
+			.unwrap()
+			.iter()
+			.any(|(kind, _)| kind == "execution.outage_resumed")
+	);
+}
+
+#[rstest]
 #[case(TaskStatus::Completed, RunPhase::Completed)]
 #[case(TaskStatus::Failed, RunPhase::Failed)]
 #[case(TaskStatus::Cancelled, RunPhase::Cancelled)]
@@ -2489,14 +2928,21 @@ async fn terminal_home_status_is_reconciled_without_another_provider_call(
 	// Arrange
 	fixture.backend.0.task.lock().unwrap().status = status;
 	// Act
-	Executor::new(&fixture.backend)
-		.advance(
-			&mut fixture.run,
-			fixture.backend.0.token,
-			&mut fixture.backend.clone(),
-		)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&fixture.backend)
+				.advance(
+					outside,
+					&mut fixture.run,
+					fixture.backend.0.token,
+					&mut fixture.backend.clone(),
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	// Assert
 	assert_eq!(fixture.run.phase(), phase);
 	assert_eq!(
@@ -2531,12 +2977,20 @@ async fn unfinished_or_failed_dependencies_prevent_claim_and_inference(
 		.unwrap()
 		.dependency_status = Some(status);
 	// Act
-	let result = Executor::new(&fixture.backend)
-		.advance(
-			&mut fixture.run,
-			fixture.backend.0.token,
-			&mut fixture.backend.clone(),
-		)
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&fixture.backend)
+					.advance(
+						outside,
+						&mut fixture.run,
+						fixture.backend.0.token,
+						&mut fixture.backend.clone(),
+					)
+					.await
+			},
+		))
 		.await;
 	// Assert
 	assert!(
@@ -2576,14 +3030,21 @@ async fn inference_rechecks_authority_and_settles_usage_before_accepting_output(
 	Arc::get_mut(&mut fixture.backend.0).unwrap().scoped = true;
 	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	// Act
-	Executor::new(&fixture.backend)
-		.advance(
-			&mut fixture.run,
-			fixture.backend.0.token,
-			&mut fixture.backend.clone(),
-		)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&fixture.backend)
+				.advance(
+					outside,
+					&mut fixture.run,
+					fixture.backend.0.token,
+					&mut fixture.backend.clone(),
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	// Assert
 	let calls = fixture.backend.0.calls.lock().unwrap();
 	let boundary = calls
@@ -2603,17 +3064,16 @@ async fn inference_rechecks_authority_and_settles_usage_before_accepting_output(
 		boundary,
 		[
 			"authority.inference",
-			"save",
 			"authority.auto_judging",
 			"save",
 			"authority.inference",
 			"reservation.admit",
-			"usage.dispatch",
-			"authority.suspend",
+			"authority.release",
 			"visibility.suspend",
+			"usage.dispatch",
 			"inference.start",
 			"provider.infer",
-			"authority.suspend",
+			"authority.release",
 			"visibility.resume",
 			"usage.complete",
 			"reservation.settle",
@@ -2646,15 +3106,9 @@ async fn successful_inference_completes_its_usage_record(mut fixture: Fixture) {
 		("model", "1.0.0")
 	);
 	assert_eq!(dispatch.projection_version, 3);
-	assert_eq!(dispatch.estimate.estimator, "bytes");
-	assert_eq!(
-		dispatch.estimate.confidence,
-		EstimateConfidence::Conservative
-	);
 	let RunState::ToolCall(state) = &fixture.run.state else {
 		panic!("inference must produce a tool-call state")
 	};
-	assert_eq!(dispatch.estimate.tokens, state.request_tokens as u64);
 	assert_eq!(dispatch.response_epoch, state.response_epoch);
 	assert_eq!(
 		*outcome,
@@ -2666,20 +3120,9 @@ async fn successful_inference_completes_its_usage_record(mut fixture: Fixture) {
 		}))
 	);
 }
-/// The durable context written after incomplete usage must stay readable by
-/// workers whose `ContextUsage` decoder rejects unknown fields.
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-#[allow(dead_code)]
-struct PreviousContextUsage {
-	input_tokens: u64,
-	output_tokens: u64,
-	context_window: usize,
-	compactions: u32,
-}
 #[rstest]
 #[tokio::test]
-async fn incomplete_usage_keeps_the_durable_context_readable_by_older_workers(
+async fn incomplete_usage_keeps_missing_counts_unknown_in_the_durable_context(
 	mut fixture: Fixture,
 ) {
 	// Arrange
@@ -2692,8 +3135,7 @@ async fn incomplete_usage_keeps_the_durable_context_readable_by_older_workers(
 	// Assert
 	let writes = fixture.backend.0.writes.lock().unwrap();
 	let usage = serde_json::to_value(&writes.last().unwrap().1.context).unwrap()["usage"].clone();
-	serde_json::from_value::<PreviousContextUsage>(usage)
-		.expect("older workers decode the context usage");
+	assert_eq!(usage["output_tokens"], Value::Null);
 	let recorded = fixture.backend.0.usage.lock().unwrap();
 	let [(_, Some(UsageOutcome::Completed(reported)))] = recorded.as_slice() else {
 		panic!("one completed Usage Record")
@@ -2743,7 +3185,15 @@ async fn interrupted_attempt_becomes_unknown_when_the_run_dispatches_again(mut f
 		let backend = fixture.backend.clone();
 		let mut visibility = backend.clone();
 		let executor = Executor::new(&backend);
-		let interrupted = executor.advance(&mut fixture.run, backend.0.token, &mut visibility);
+		let interrupted =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					executor
+						.advance(outside, &mut fixture.run, backend.0.token, &mut visibility)
+						.await
+				},
+			));
 		tokio::pin!(interrupted);
 		tokio::select! {
 			biased;
@@ -2803,15 +3253,28 @@ async fn rejected_authority_never_accepts_or_persists_provider_output(
 	state.deny_resume = resumed;
 	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	// Act
-	let result = Executor::new(&fixture.backend)
-		.advance(
-			&mut fixture.run,
-			fixture.backend.0.token,
-			&mut fixture.backend.clone(),
-		)
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&fixture.backend)
+					.advance(
+						outside,
+						&mut fixture.run,
+						fixture.backend.0.token,
+						&mut fixture.backend.clone(),
+					)
+					.await
+			},
+		))
 		.await;
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged
+		))
+	));
 	assert_eq!(fixture.run.phase(), RunPhase::Thinking);
 	assert!(
 		fixture
@@ -2821,10 +3284,10 @@ async fn rejected_authority_never_accepts_or_persists_provider_output(
 			.lock()
 			.unwrap()
 			.iter()
-			.all(|(event, saved)| matches!(
-				event.as_str(),
-				"execution.estimate_pinned" | "execution.sources_observed"
-			) && saved.phase() == RunPhase::Thinking)
+			.all(
+				|(event, saved)| matches!(event.as_str(), "execution.sources_observed")
+					&& saved.phase() == RunPhase::Thinking
+			)
 	);
 	let calls = fixture.backend.0.calls.lock().unwrap();
 	assert_eq!(calls.contains(&"provider.infer"), resumed);
@@ -2861,14 +3324,21 @@ async fn a_child_task_that_cannot_be_confirmed_retries_the_step_without_calling_
 	let mut errors = vec![];
 	for _ in 0..2 {
 		errors.push(
-			Executor::new(&fixture.backend)
-				.advance(
-					&mut fixture.run,
-					fixture.backend.0.token,
-					&mut fixture.backend.clone(),
-				)
-				.await
-				.unwrap_err(),
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					Executor::new(&fixture.backend)
+						.advance(
+							outside,
+							&mut fixture.run,
+							fixture.backend.0.token,
+							&mut fixture.backend.clone(),
+						)
+						.await
+				},
+			))
+			.await
+			.unwrap_err(),
 		);
 	}
 	// Assert: the failure is the typed one the recovery path retries and then
@@ -2911,14 +3381,21 @@ async fn late_run_input_prevents_final_completion_and_output_publication(mut fix
 		..Default::default()
 	}));
 	// Act
-	Executor::new(&fixture.backend)
-		.advance(
-			&mut fixture.run,
-			fixture.backend.0.token,
-			&mut fixture.backend.clone(),
-		)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&fixture.backend)
+				.advance(
+					outside,
+					&mut fixture.run,
+					fixture.backend.0.token,
+					&mut fixture.backend.clone(),
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	// Assert
 	assert_eq!(fixture.run.phase(), RunPhase::Thinking);
 	let calls = fixture.backend.0.calls.lock().unwrap();
@@ -2933,24 +3410,40 @@ async fn late_run_input_prevents_final_completion_and_output_publication(mut fix
 #[rstest]
 #[tokio::test]
 async fn initial_memory_is_searched_once_and_rehydrated_as_data(mut fixture: Fixture) {
-	Arc::get_mut(&mut fixture.backend.0).unwrap().start_memory =
-		Some(json!({"fact":"initial memory"}));
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.start_memory = Some(json!({"fact":"initial memory"}));
+	state.start_memory_documents = vec![aidash_domain::memory::l0::DeliveredDocument {
+		document_id: uuid::Uuid::from_u128(11),
+		revision: 1,
+		scope: aidash_domain::memory::documents::MemoryScope::Tenant,
+		path: "INDEX.md".into(),
+		entry_indices: vec![0],
+		truncated: false,
+		omitted_count: 0,
+	}];
 	for _ in 0..3 {
-		Executor::new(&fixture.backend)
-			.advance(
-				&mut fixture.run,
-				fixture.backend.0.token,
-				&mut fixture.backend.clone(),
-			)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&fixture.backend)
+					.advance(
+						outside,
+						&mut fixture.run,
+						fixture.backend.0.token,
+						&mut fixture.backend.clone(),
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 	}
 	let calls = fixture.backend.0.calls.lock().unwrap();
 	assert_eq!(
 		calls.iter().filter(|&&call| call == "memory.start").count(),
 		1
 	);
-	assert!(calls.contains(&"memory.hydrate"));
+	assert!(calls.contains(&"memory.hydrate_l0"));
 	drop(calls);
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert!(
@@ -2965,11 +3458,73 @@ async fn initial_memory_is_searched_once_and_rehydrated_as_data(mut fixture: Fix
 	);
 }
 
+#[rstest]
+#[tokio::test]
+async fn l0_documents_hydrate_through_l0_path_without_persisting_body(mut fixture: Fixture) {
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.start_memory = Some(json!({
+		"status": "ready",
+		"format": "l0_index",
+		"bytes": 12,
+		"budget_bytes": 61440,
+		"lines": 1,
+		"budget_lines": 450,
+		"truncated": false,
+		"omitted_count": 0,
+		"indexes": [{"scope": "tenant", "path": "INDEX.md", "revision": 1, "bytes": 12, "lines": 1, "truncated": false, "omitted_count": 0, "text": "l0 body text"}],
+	}));
+	state.start_memory_documents = vec![aidash_domain::memory::l0::DeliveredDocument {
+		document_id: Uuid::from_u128(77),
+		revision: 1,
+		scope: aidash_domain::memory::documents::MemoryScope::Tenant,
+		path: "INDEX.md".into(),
+		entry_indices: vec![0],
+		truncated: false,
+		omitted_count: 0,
+	}];
+	for _ in 0..3 {
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&fixture.backend)
+					.advance(
+						outside,
+						&mut fixture.run,
+						fixture.backend.0.token,
+						&mut fixture.backend.clone(),
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
+	}
+	let calls = fixture.backend.0.calls.lock().unwrap();
+	assert_eq!(
+		calls.iter().filter(|&&call| call == "memory.start").count(),
+		1
+	);
+	assert!(calls.contains(&"memory.hydrate_l0"));
+	assert!(!calls.contains(&"memory.hydrate"));
+	drop(calls);
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert!(
+		serde_json::to_string(&requests[0])
+			.unwrap()
+			.contains("l0 body text")
+	);
+	assert!(
+		!serde_json::to_string(&fixture.run.context)
+			.unwrap()
+			.contains("l0 body text")
+	);
+}
+
 /// Native memory never degrades: a Run-start recall failure fails the step and
 /// records no recall (#1450).
 #[rstest]
 #[case::transient(|| Error::TemporaryDatabase(Box::new(std::io::Error::other("pool timed out"))), true)]
-#[case::permanent(|| Error::Forbidden, false)]
+#[case::permanent(|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied), false)]
 #[tokio::test]
 async fn run_start_memory_failure_propagates_without_recording_a_recall(
 	mut fixture: Fixture,
@@ -2979,12 +3534,20 @@ async fn run_start_memory_failure_propagates_without_recording_a_recall(
 	Arc::get_mut(&mut fixture.backend.0)
 		.unwrap()
 		.start_memory_error = Some(error);
-	let result = Executor::new(&fixture.backend)
-		.advance(
-			&mut fixture.run,
-			fixture.backend.0.token,
-			&mut fixture.backend.clone(),
-		)
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&fixture.backend)
+					.advance(
+						outside,
+						&mut fixture.run,
+						fixture.backend.0.token,
+						&mut fixture.backend.clone(),
+					)
+					.await
+			},
+		))
 		.await;
 	assert_eq!(
 		matches!(result, Err(Error::TemporaryDatabase(_))),
@@ -3005,14 +3568,21 @@ async fn run_start_memory_failure_propagates_without_recording_a_recall(
 async fn ready_inference_and_completion_use_the_same_durable_executor(mut fixture: Fixture) {
 	// Arrange / Act: separate invocations model separate durable worker steps.
 	for _ in 0..3 {
-		Executor::new(&fixture.backend)
-			.advance(
-				&mut fixture.run,
-				fixture.backend.0.token,
-				&mut fixture.backend.clone(),
-			)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&fixture.backend)
+					.advance(
+						outside,
+						&mut fixture.run,
+						fixture.backend.0.token,
+						&mut fixture.backend.clone(),
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 	}
 	// Assert
 	assert_eq!(fixture.run.phase(), RunPhase::Completed);
@@ -3028,7 +3598,6 @@ async fn ready_inference_and_completion_use_the_same_durable_executor(mut fixtur
 			.collect::<Vec<_>>(),
 		[
 			"execution.started",
-			"execution.estimate_pinned",
 			"execution.sources_observed",
 			"model.completed",
 			"execution.completed"
@@ -3103,6 +3672,13 @@ impl Advertised {
 }
 #[async_trait]
 impl ExecutionTool for Advertised {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		crate::agent::test_receipts::read(receipt, replay_safe)
+	}
 	fn specification(&self) -> ToolSpec {
 		self.specification.clone()
 	}
@@ -3112,7 +3688,13 @@ impl ExecutionTool for Advertised {
 	fn replay_safe(&self) -> bool {
 		self.contract.replay_safe()
 	}
-	async fn invoke(&self, run: &Run, input: Value, key: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
 		let _ = (run, input, key);
 		unexpected("ExecutionTool.invoke")
 	}
@@ -3120,6 +3702,13 @@ impl ExecutionTool for Advertised {
 struct SkillList;
 #[async_trait]
 impl ExecutionTool for SkillList {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		crate::agent::test_receipts::read(receipt, replay_safe)
+	}
 	fn specification(&self) -> aidash_domain::provider::ToolSpec {
 		aidash_domain::provider::ToolSpec {
 			name: "skill_list".into(),
@@ -3142,13 +3731,26 @@ impl ExecutionTool for SkillList {
 	fn replay_safe(&self) -> bool {
 		true
 	}
-	async fn invoke(&self, _: &Run, _: Value, _: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		_: Value,
+		_: &str,
+	) -> Result<Value> {
 		unexpected("skill_list.invoke")
 	}
 }
 struct RecordReader;
 #[async_trait]
 impl ExecutionTool for RecordReader {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		crate::agent::test_receipts::read(receipt, replay_safe)
+	}
 	fn specification(&self) -> aidash_domain::provider::ToolSpec {
 		aidash_domain::provider::ToolSpec {
 			name: "renamed_reader".into(),
@@ -3162,13 +3764,26 @@ impl ExecutionTool for RecordReader {
 	fn replay_safe(&self) -> bool {
 		true
 	}
-	async fn invoke(&self, _: &Run, _: Value, _: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		_: Value,
+		_: &str,
+	) -> Result<Value> {
 		unexpected("renamed_reader.invoke")
 	}
 }
 struct Observer;
 #[async_trait]
 impl ExecutionTool for Observer {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		crate::agent::test_receipts::read(receipt, replay_safe)
+	}
 	fn specification(&self) -> aidash_domain::provider::ToolSpec {
 		aidash_domain::provider::ToolSpec {
 			name: "renamed_observer".into(),
@@ -3182,7 +3797,13 @@ impl ExecutionTool for Observer {
 	fn replay_safe(&self) -> bool {
 		true
 	}
-	async fn invoke(&self, _: &Run, _: Value, _: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		_: Value,
+		_: &str,
+	) -> Result<Value> {
 		unexpected("renamed_observer.invoke")
 	}
 }
@@ -3324,34 +3945,57 @@ async fn source_revocation_stops_recovered_observations_before_inference(mut fix
 	state.provider_status = Some(503);
 	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	assert!(
-		Executor::new(&fixture.backend)
-			.advance(
-				&mut fixture.run,
-				fixture.backend.0.token,
-				&mut fixture.backend.clone()
-			)
-			.await
-			.is_err()
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| Executor::new(&fixture.backend)
+				.advance(
+					outside,
+					&mut fixture.run,
+					fixture.backend.0.token,
+					&mut fixture.backend.clone()
+				)
+				.await
+		))
+		.await
+		.is_err()
 	);
 	Arc::get_mut(&mut fixture.backend.0).unwrap().deny_source = true;
 	assert!(matches!(
-		Executor::new(&fixture.backend)
-			.advance(
-				&mut fixture.run,
-				fixture.backend.0.token,
-				&mut fixture.backend.clone()
-			)
-			.await,
-		Err(Error::Forbidden)
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| Executor::new(&fixture.backend)
+				.advance(
+					outside,
+					&mut fixture.run,
+					fixture.backend.0.token,
+					&mut fixture.backend.clone()
+				)
+				.await
+		))
+		.await,
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
 	));
 	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 1);
 }
 
 async fn advance_sources(fixture: &mut Fixture) -> Result<()> {
 	let backend = fixture.backend.clone();
-	Executor::new(&backend)
-		.advance(&mut fixture.run, backend.0.token, &mut backend.clone())
-		.await
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&backend)
+				.advance(
+					outside,
+					&mut fixture.run,
+					backend.0.token,
+					&mut backend.clone(),
+				)
+				.await
+		},
+	))
+	.await
 }
 
 fn recovery_policy(summary: bool) -> aidash_domain::context::policy::ContextPolicy {
@@ -3424,7 +4068,7 @@ async fn long_model_windows_compact_at_the_harness_limit(
 	#[case] should_offload: bool,
 ) {
 	let mut fixture = fixture_with(|state| state.summarizer_window = model_window);
-	thinking_with_history(&mut fixture, 8);
+	thinking_with_history(&mut fixture, 32);
 	fixture.run.context.offload_reads.summary_pending = false;
 	for entry in &mut fixture.run.context.history {
 		if let ContextEvent::Tool { call, result, .. } = &mut entry.event
@@ -3443,13 +4087,13 @@ async fn long_model_windows_compact_at_the_harness_limit(
 
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert_eq!(requests.len(), 1);
-	let estimated = requests[0].estimated_total_tokens();
+	let estimated = requests[0].projection_bytes().div_ceil(4);
 	assert!(
 		estimated <= model_window.min(400_000),
 		"sent {estimated} estimated tokens"
 	);
 	if !should_offload {
-		assert!(estimated > 391_808, "sent {estimated} estimated tokens");
+		assert!(estimated > 380_000, "sent {estimated} estimated tokens");
 	}
 	assert_eq!(
 		fixture.run.context.usage.as_ref().unwrap().context_window,
@@ -3471,7 +4115,7 @@ async fn registered_compaction_threshold_leaves_the_provider_window_intact(
 		state.summarizer_window = 872_000;
 		state.compaction_threshold = threshold;
 	});
-	thinking_with_history(&mut fixture, 8);
+	thinking_with_history(&mut fixture, 32);
 	fixture.run.context.offload_reads.summary_pending = false;
 	for entry in &mut fixture.run.context.history {
 		if let ContextEvent::Tool { call, result, .. } = &mut entry.event
@@ -3490,7 +4134,7 @@ async fn registered_compaction_threshold_leaves_the_provider_window_intact(
 	}
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert_eq!(requests.len(), 1);
-	assert_eq!(requests[0].estimated_total_tokens() > 400_000, !offloads);
+	assert_eq!(requests[0].projection_bytes() > 1_600_000, !offloads);
 	assert_eq!(
 		fixture.run.context.usage.as_ref().unwrap().context_window,
 		872_000
@@ -3511,7 +4155,7 @@ async fn manual_recompaction_truncation_needs_a_fresh_grant_for_a_smaller_turn_p
 	fixture.run.context.offload_reads.summary_pending = false;
 	for entry in &mut fixture.run.context.history {
 		match &mut entry.event {
-			ContextEvent::Assistant { text, .. } => *text = "a".repeat(2200),
+			ContextEvent::Assistant { text, .. } => *text = "a".repeat(8800),
 			ContextEvent::Tool { result, .. } => *result = json!("ok"),
 			_ => {}
 		}
@@ -3555,7 +4199,7 @@ async fn manual_recompaction_truncation_needs_a_fresh_grant_for_a_smaller_turn_p
 /// estimator puts the request far above 400,000 tokens, so every long-window
 /// model must prune it while a narrower model keeps its own fitting window.
 const LEDGER_BIG_PAGES: [usize; 5] = [1, 15, 30, 45, 60];
-const LEDGER_BIG_BYTES: usize = 150_000;
+const LEDGER_BIG_BYTES: usize = 600_000;
 const LEDGER_SMALL_BYTES: usize = 1_200;
 const LEDGER_CORRECTION: &str = "Correction: the budget is now BUDGET-USD=300. Keep EXCLUDE-VENDOR=Northwind and also EXCLUDE-VENDOR=Contoso.";
 
@@ -3648,7 +4292,7 @@ async fn long_cache_ledger_request_is_pruned_at_the_harness_limit(
 
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert_eq!(requests.len(), 1);
-	let estimated = requests[0].estimated_total_tokens();
+	let estimated = requests[0].projection_bytes().div_ceil(4);
 	assert!(
 		estimated <= fitting_window,
 		"sent {estimated} estimated tokens for a {model_window}-token window"
@@ -3666,8 +4310,8 @@ async fn long_cache_ledger_request_is_pruned_at_the_harness_limit(
 
 #[rstest]
 #[case::under_threshold(0, 0, false, false)]
-#[case::older_results_offload_first(3, 0, true, false)]
-#[case::newest_result_offloads_if_necessary(0, 270_000, true, true)]
+#[case::older_results_offload_first(15, 0, true, false)]
+#[case::rejected_request_offloads_newest_result(0, 1_470_000, true, true)]
 #[tokio::test]
 async fn long_context_preserves_the_newest_tool_result_when_it_fits(
 	#[case] old_turns: usize,
@@ -3698,7 +4342,19 @@ async fn long_context_preserves_the_newest_tool_result_when_it_fits(
 		}
 	}
 	let latest = fixture.run.context.history.last().unwrap().clone();
-
+	if newest_is_offloaded {
+		use context::recovery::{InputRejection, InputShape, RejectedInput};
+		let recovery = &mut fixture.run.context.recovery;
+		recovery.input_seq = fixture.run.observed_input_seq;
+		recovery.retry_limit = 2;
+		recovery.rejected.push(RejectedInput {
+			cause: InputRejection::ContextOverflow,
+			shape: InputShape {
+				text_bytes: 1_700_000,
+				..Default::default()
+			},
+		});
+	}
 	let token = fixture.backend.0.token;
 	let window = fixture.run.state.tool().unwrap().request_window;
 	Executor::new(&fixture.backend)
@@ -3727,7 +4383,7 @@ async fn long_context_preserves_the_newest_tool_result_when_it_fits(
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert_eq!(requests.len(), 2);
 	let request = &requests[1];
-	assert!(request.estimated_total_tokens() <= 400_000);
+	assert!(request.projection_bytes() <= 1_600_000);
 	assert_eq!(
 		serde_json::to_string(request)
 			.unwrap()
@@ -3762,7 +4418,7 @@ fn events(fixture: &Fixture) -> Vec<String> {
 
 #[rstest]
 #[tokio::test]
-async fn provider_overflow_retries_with_a_smaller_window_without_dispatching(mut fixture: Fixture) {
+async fn provider_overflow_never_resends_the_same_minimal_projection(mut fixture: Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.context_policy = Some(recovery_policy(false));
 	*state.overflows.lock().unwrap() = 2;
@@ -3770,8 +4426,8 @@ async fn provider_overflow_retries_with_a_smaller_window_without_dispatching(mut
 	advance_sources(&mut fixture).await.unwrap();
 	// The overflow saved only recovery state; no response or tool call exists.
 	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
-	assert_eq!(fixture.run.context.recovery.window_permille, 750);
-	assert_eq!(fixture.run.context.recovery.overflow_attempts, 1);
+	assert_eq!(fixture.run.context.recovery.rejected[0].shape.selected, 0);
+	assert_eq!(fixture.run.context.recovery.rejected.len(), 1);
 	assert_eq!(
 		events(&fixture).last().unwrap(),
 		"execution.context_overflow"
@@ -3780,17 +4436,12 @@ async fn provider_overflow_retries_with_a_smaller_window_without_dispatching(mut
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
 		Err(Error::Context(
-			aidash_domain::context::recovery::Failure::OverflowRetriesExhausted
+			aidash_domain::context::recovery::Failure::ContextUnreducible
 		))
 	));
 	let requests = fixture.backend.0.requests.lock().unwrap();
-	assert_eq!(requests.len(), 2);
-	// Only the Context Policy reduces context, never OpenRouter transforms.
-	assert!(
-		requests
-			.iter()
-			.all(|request| request.disable_provider_transforms)
-	);
+	assert_eq!(requests.len(), 1);
+	assert!(requests[0].max_output_tokens.is_none());
 	drop(requests);
 	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
 }
@@ -3803,7 +4454,12 @@ async fn provider_overflow_releases_its_reservation_before_the_reduced_retry(mut
 	state.scoped = true;
 	state.context_policy = Some(recovery_policy(false));
 	*state.overflows.lock().unwrap() = 1;
-	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	thinking_with_history(&mut fixture, 0);
+	if let ContextEvent::Tool { result, .. } =
+		&mut fixture.run.context.history.last_mut().unwrap().event
+	{
+		*result = json!("x".repeat(5000));
+	}
 	// Act
 	advance_sources(&mut fixture).await.unwrap();
 	// Assert: the rejected attempt's charge is released before the retry
@@ -3823,6 +4479,9 @@ async fn provider_overflow_releases_its_reservation_before_the_reduced_retry(mut
 	);
 	// The reduced retry reserves once more and settles its own response.
 	advance_sources(&mut fixture).await.unwrap();
+	if events(&fixture).last().unwrap() == "context.offloaded" {
+		advance_sources(&mut fixture).await.unwrap();
+	}
 	let calls = calls(&fixture);
 	let count = |name| calls.iter().filter(|call| **call == name).count();
 	assert_eq!(count("reservation.admit"), 2);
@@ -3837,8 +4496,12 @@ async fn default_policy_retries_overflow_but_not_unrelated_rejections(mut fixtur
 	*fixture.backend.0.overflows.lock().unwrap() = 1;
 	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	advance_sources(&mut fixture).await.unwrap();
-	assert_eq!(fixture.run.context.recovery.overflow_attempts, 1);
-	assert!(fixture.backend.0.requests.lock().unwrap()[0].disable_provider_transforms);
+	assert_eq!(fixture.run.context.recovery.rejected.len(), 1);
+	assert!(
+		fixture.backend.0.requests.lock().unwrap()[0]
+			.max_output_tokens
+			.is_none()
+	);
 
 	let mut rejected = fixture_with(|state| {
 		state.context_policy = Some(recovery_policy(false));
@@ -3885,7 +4548,6 @@ async fn summary_stage_reduces_history_and_keeps_the_journal(mut fixture: Fixtur
 		assert_eq!(usage.len(), 1);
 		assert_eq!(usage[0].0.attempt, attempts[0].0.id);
 		assert_eq!(usage[0].0.purpose, UsagePurpose::Summary);
-		assert!(!usage[0].0.calibration_sample);
 		assert!(
 			matches!(&usage[0].1, Some(UsageOutcome::Completed(reported)) if reported.input_tokens == Some(100) && reported.cost.unwrap().nanocredits == 123)
 		);
@@ -3938,9 +4600,9 @@ async fn invalid_summary_leaves_the_saved_context_unchanged(mut fixture: Fixture
 	// Repeated reads asked for this summary while the request fits, so its
 	// failure drops the request instead of pausing the Run (ADR 0125).
 	advance_sources(&mut fixture).await.unwrap();
-	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+	assert!(matches!(fixture.run.state, RunState::ToolCall(_)));
 	assert!(!fixture.run.context.offload_reads.summary_pending);
-	assert_eq!(events(&fixture).last().unwrap(), "context.summary_skipped");
+	assert_eq!(events(&fixture).last().unwrap(), "model.completed");
 	assert_history_preserved(&fixture.run.context.history, &before);
 	assert!(fixture.run.context.execution_summary.is_none());
 	assert!(!events(&fixture).contains(&"context.compacted".to_owned()));
@@ -3949,7 +4611,7 @@ async fn invalid_summary_leaves_the_saved_context_unchanged(mut fixture: Fixture
 		Some(Outcome::Invalid)
 	);
 	let usage = fixture.backend.0.usage.lock().unwrap();
-	assert_eq!(usage.len(), 1);
+	assert_eq!(usage.len(), 2);
 	assert_eq!(usage[0].0.purpose, UsagePurpose::Summary);
 	assert!(
 		matches!(&usage[0].1, Some(UsageOutcome::Completed(reported)) if reported.cost.unwrap().nanocredits == 123)
@@ -4034,7 +4696,9 @@ async fn a_revoked_summary_dependency_pauses_before_inference(mut fixture: Fixtu
 	let requests = fixture.backend.0.requests.lock().unwrap().len();
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
 	));
 	// The restoration is saved under the step's lease; the step then pauses
 	// for authority before the model can read the restored originals.
@@ -4069,7 +4733,9 @@ async fn restored_originals_stay_paused_until_their_sources_are_readable(mut fix
 		.stale_summary_dependencies = true;
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
 	));
 	assert_eq!(
 		fixture.run.context.revoked_summary_dependencies,
@@ -4083,7 +4749,9 @@ async fn restored_originals_stay_paused_until_their_sources_are_readable(mut fix
 	let requests = fixture.backend.0.requests.lock().unwrap().len();
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
 	));
 	let step = &calls(&fixture)[earlier..];
 	assert!(step.contains(&"summary.dependencies"), "{step:?}");
@@ -4161,7 +4829,9 @@ async fn a_summary_dependency_revoked_during_inference_discards_the_response(
 	fixture.backend.script(vec![text("Completed task")]);
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
 	));
 	assert!(fixture.backend.progress_text().is_empty());
 	assert!(!calls(&fixture).contains(&"inference.append"));
@@ -4442,7 +5112,7 @@ async fn imported_history_is_journaled_whole_before_summary(mut fixture: Fixture
 #[case(512)]
 #[case(8192)]
 #[tokio::test]
-async fn summary_and_main_inference_use_the_registered_provider_maximum(
+async fn summary_and_main_inference_omit_output_caps_regardless_of_provider_maximum(
 	mut fixture: Fixture,
 	#[case] expected: u32,
 ) {
@@ -4457,6 +5127,7 @@ async fn summary_and_main_inference_use_the_registered_provider_maximum(
 	// its standalone request, with the output budget available to the summary.
 	fixture.run.context.push(ContextEvent::MemoryRecall {
 		sources: vec![],
+		documents: vec![],
 		content: None,
 		legacy_unavailable: Default::default(),
 	});
@@ -4469,7 +5140,7 @@ async fn summary_and_main_inference_use_the_registered_provider_maximum(
 			.iter()
 			.find(|request| request.response_format.is_some())
 			.unwrap();
-		assert_eq!(summary.max_output_tokens, expected);
+		assert_eq!(summary.max_output_tokens, None);
 		let configs = fixture.backend.0.provider_configs.lock().unwrap();
 		let config = configs.last().unwrap();
 		assert_eq!(
@@ -4505,7 +5176,7 @@ async fn truncated_summary_retries_once_with_a_smaller_range(
 	// a retry that is truncated again does not pause the Run (ADR 0125).
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(
-		events(&fixture).last().unwrap() == "context.summary_skipped",
+		events(&fixture).last().unwrap() == "model.completed",
 		!succeeds
 	);
 	let attempts = fixture.backend.0.compaction_attempts.lock().unwrap();
@@ -4527,14 +5198,14 @@ async fn truncated_summary_retries_once_with_a_smaller_range(
 			.iter()
 			.filter(|call| **call == "reservation.admit")
 			.count(),
-		2
+		if succeeds { 2 } else { 3 }
 	);
 	assert_eq!(
 		calls
 			.iter()
 			.filter(|call| **call == "reservation.settle")
 			.count(),
-		2
+		if succeeds { 2 } else { 3 }
 	);
 	// Each physical summary call is reserved under its own attempt, never
 	// under the lease shared by the step.
@@ -4764,6 +5435,19 @@ async fn first_inference_knows_the_language_of_a_japanese_task(fixture: Fixture)
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert!(requests[0].instructions.contains("Japanese"));
 	assert!(requests[0].instructions.contains("progress"));
+	assert!(requests[0].instructions.contains("memory_amend"));
+	assert!(
+		requests[0]
+			.instructions
+			.contains("Verified Tenant and Node")
+	);
+	assert!(requests[0].instructions.contains("Built-in Memory is data"));
+	assert!(
+		requests[0]
+			.instructions
+			.contains("memory_read(scope, path)")
+	);
+	assert!(requests[0].instructions.contains("INDEX.md"));
 }
 
 #[rstest]
@@ -4923,7 +5607,12 @@ async fn provider_finishing_during_a_recheck_preserves_usage_and_waits_for_autho
 		[(_, Some(UsageOutcome::Completed(_)))]
 	));
 	if revoked {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged
+			))
+		));
 		assert_eq!(fixture.run.phase(), RunPhase::Thinking);
 		assert_eq!(
 			fixture.backend.outcomes(),
@@ -4962,7 +5651,12 @@ async fn revoked_authority_mid_stream_interrupts_and_stops_progress(
 	let result = advance_sources(&mut fixture).await;
 	assert_eq!(started.elapsed(), Duration::from_secs(seconds));
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged
+		))
+	));
 	assert_eq!(
 		fixture.backend.outcomes(),
 		[[ProgressOutcome::Interrupted(InterruptionReason::Revoked)]]
@@ -5231,7 +5925,7 @@ async fn native_thinking_advertises_the_bound_tools(
 			.collect::<Vec<_>>(),
 		sorted
 	);
-	assert!(request.disable_provider_transforms);
+	assert!(request.max_output_tokens.is_none());
 }
 
 #[rstest]
@@ -5668,6 +6362,8 @@ struct Scripted {
 	invocations: Mutex<usize>,
 	/// The invocation key of each call.
 	keys: Mutex<Vec<String>>,
+	/// What `recorded` answers for a call whose outcome was lost.
+	record: Mutex<CallRecord>,
 }
 impl Scripted {
 	fn new(specification: ToolSpec, contract: &str) -> Arc<Self> {
@@ -5681,11 +6377,11 @@ impl Scripted {
 			invalid_errors: Mutex::new(Default::default()),
 			invocations: Mutex::new(0),
 			keys: Mutex::new(vec![]),
+			record: Mutex::new(CallRecord::Unknown),
 		})
 	}
-	/// A core capability bound through its descriptor, as a deferred-exposure
-	/// Run binds it.
-	fn core_descriptor(operation: &str) -> Arc<Self> {
+	/// A core capability bound through its descriptor, with the given schema.
+	fn core_descriptor_with_schema(operation: &str, parameters: Value) -> Arc<Self> {
 		let contract = core_descriptor(NODE, operation)
 			.unwrap()
 			.declared_contract(QualifiedRef::builtin(NODE, operation))
@@ -5699,7 +6395,7 @@ impl Scripted {
 			specification: ToolSpec {
 				name: operation.into(),
 				description: "Core capability fixture".into(),
-				parameters: json!({"type":"object"}),
+				parameters,
 			},
 			contract,
 			external_target: None,
@@ -5708,7 +6404,11 @@ impl Scripted {
 			invalid_errors: Mutex::new(Default::default()),
 			invocations: Mutex::new(0),
 			keys: Mutex::new(vec![]),
+			record: Mutex::new(CallRecord::Unknown),
 		})
+	}
+	fn core_descriptor(operation: &str) -> Arc<Self> {
+		Self::core_descriptor_with_schema(operation, json!({"type":"object"}))
 	}
 	/// A tool bound from `descriptor` as `identity`, with the contract the
 	/// Binding admits: its identity is the descriptor's, never a built-in one.
@@ -5732,6 +6432,7 @@ impl Scripted {
 			invalid_errors: Mutex::new(Default::default()),
 			invocations: Mutex::new(0),
 			keys: Mutex::new(vec![]),
+			record: Mutex::new(CallRecord::Unknown),
 		})
 	}
 	/// A Tenant's HTTP tool, whose calls wait for a Tool call approval.
@@ -5762,6 +6463,7 @@ impl Scripted {
 			invalid_errors: Mutex::new(Default::default()),
 			invocations: Mutex::new(0),
 			keys: Mutex::new(vec![]),
+			record: Mutex::new(CallRecord::Unknown),
 		})
 	}
 	/// A Tenant's HTTP tool whose version declares its operation read-only.
@@ -5789,6 +6491,7 @@ impl Scripted {
 			invalid_errors: Mutex::new(Default::default()),
 			invocations: Mutex::new(0),
 			keys: Mutex::new(vec![]),
+			record: Mutex::new(CallRecord::Unknown),
 		})
 	}
 	fn keys(&self) -> Vec<String> {
@@ -5800,6 +6503,22 @@ impl Scripted {
 }
 #[async_trait]
 impl ExecutionTool for Scripted {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		crate::agent::test_receipts::read(receipt, replay_safe)
+	}
+	async fn recorded(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		_: Value,
+		_: &str,
+	) -> Result<CallRecord> {
+		Ok(*self.record.lock().unwrap())
+	}
 	fn mcp_rounds(&self) -> bool {
 		self.mcp
 	}
@@ -5815,7 +6534,13 @@ impl ExecutionTool for Scripted {
 	fn replay_safe(&self) -> bool {
 		self.contract.replay_safe()
 	}
-	async fn invoke(&self, run: &Run, input: Value, key: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
 		let _ = (run, input);
 		self.keys.lock().unwrap().push(key.to_owned());
 		*self.invocations.lock().unwrap() += 1;
@@ -6138,7 +6863,7 @@ fn original_tool_result(fixture: &Fixture, saved: &Run) -> Value {
 		panic!("expected tool result")
 	};
 	if !aidash_application::context::offload::is_marker(result) {
-		return result.clone();
+		return aidash_domain::agent_result::payload(result).clone();
 	}
 	let journal = fixture.backend.0.journal.lock().unwrap();
 	let original = journal
@@ -6148,7 +6873,7 @@ fn original_tool_result(fixture: &Fixture, saved: &Run) -> Value {
 	let ContextEvent::Tool { result, .. } = &original.1.event else {
 		panic!("expected journal tool result")
 	};
-	result.clone()
+	aidash_domain::agent_result::payload(result).clone()
 }
 
 #[rstest]
@@ -6233,44 +6958,56 @@ async fn an_active_shell_waits_whatever_its_deadline_says(
 }
 
 #[rstest]
-#[case::ordinary(None, 0)]
-#[case::input_during_wait(Some(1), 0)]
-#[case::input_after_wake(Some(2), 1)]
+#[case::python_during_wait(Some(1), 0, "code_interpreter", "python_poll")]
+#[case::python_after_wake(Some(2), 1, "code_interpreter", "python_poll")]
+#[case::ordinary(None, 0, "shell", "shell_poll")]
+#[case::input_during_wait(Some(1), 0, "shell", "shell_poll")]
+#[case::input_after_wake(Some(2), 1, "shell", "shell_poll")]
 #[tokio::test]
-async fn a_woken_shell_returns_its_completed_result_without_an_intervening_model_call(
+async fn a_woken_operation_returns_its_completed_result_without_an_intervening_model_call(
 	mut fixture: Fixture,
 	#[case] input_after_step: Option<usize>,
 	#[case] exit_code: i32,
+	#[case] kind: &'static str,
+	#[case] poll_name: &'static str,
 ) {
 	let operation = Uuid::new_v4();
 	let shell = Scripted::new(
 		ToolSpec {
-			name: "shell".into(),
+			name: kind.into(),
 			description: "Shell".into(),
 			parameters: json!({"type":"object"}),
 		},
-		"shell",
+		kind,
 	);
 	*shell.outputs.lock().unwrap() = [json!({"status":"running", "operation_id":operation})].into();
 	let poll = Scripted::new(
 		ToolSpec {
-			name: "shell_poll".into(),
+			name: poll_name.into(),
 			description: "Poll".into(),
 			parameters: json!({"type":"object"}),
 		},
-		"shell_poll",
+		poll_name,
 	);
 	let completed = json!({
-		"kind":"shell", "status":"completed", "operation_id":operation,
+		"kind":kind, "status":"completed", "operation_id":operation,
 		"output":"done", "exit_code":exit_code
 	});
 	*poll.outputs.lock().unwrap() = [completed.clone()].into();
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
-	state.custom.insert("shell".into(), shell.clone());
-	state.custom.insert("shell_poll".into(), poll.clone());
-	let mut calls = vec![call("call-1", "shell", json!({"command":"sleep 1"}))];
+	state.custom.insert(kind.into(), shell.clone());
+	state.custom.insert(poll_name.into(), poll.clone());
+	let mut calls = vec![call(
+		"call-1",
+		kind,
+		if kind == "shell" {
+			json!({"command":"sleep 1"})
+		} else {
+			json!({"code":"print(1)"})
+		},
+	)];
 	if input_after_step.is_some() {
-		calls.push(call("stale", "shell", json!({"command":"echo stale"})));
+		calls.push(call("stale", kind, json!({"command":"echo stale"})));
 	}
 	respond(&mut fixture.run, calls);
 	let observed = fixture.run.observed_input_seq;
@@ -6294,7 +7031,7 @@ async fn a_woken_shell_returns_its_completed_result_without_an_intervening_model
 			_ => None,
 		})
 		.collect();
-	assert_eq!(results, [("call-1", &completed)]);
+	assert_eq!(results, [("call-1", &done(completed.clone()))]);
 	assert_eq!(*shell.invocations.lock().unwrap(), 1);
 	assert_eq!(*poll.invocations.lock().unwrap(), 1);
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
@@ -6389,9 +7126,53 @@ async fn a_woken_document_operation_completes_through_document_poll(
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
 	assert!(fixture.run.context.events().any(
-		|event| matches!(event, ContextEvent::Tool { result, .. } if result["output"] == "done")
+		|event| matches!(event, ContextEvent::Tool { result, .. } if result["data"]["output"] == "done")
 	));
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+}
+
+/// The delegated exchange is over. Whatever ends the wait, the Run goes on with its
+/// receipt and learns why, and nothing is sent again.
+#[rstest]
+#[case::shared_release(Some(ExternalAgentSeatHoldState::Released), None, "shared_release")]
+#[case::declined(
+	Some(ExternalAgentSeatHoldState::Declined { reason: "no".into() }),
+	Some(-1),
+	"declined"
+)]
+#[case::own_reset(None, Some(-1), "reported_reset")]
+#[case::new_input(None, Some(60), "new_input")]
+#[tokio::test]
+async fn an_allowance_wait_ends_with_its_receipt_and_the_reason(
+	mut fixture: Fixture,
+	#[case] ended: Option<ExternalAgentSeatHoldState>,
+	#[case] reset_in: Option<i64>,
+	#[case] reason: &str,
+) {
+	let operation = Uuid::new_v4();
+	*fixture.backend.0.allowance_ended.lock().unwrap() = Some((operation, ended));
+	respond(
+		&mut fixture.run,
+		vec![call("call-1", "external_agent", json!({}))],
+	);
+	let mut resume = Box::new(fixture.run.state.tool().unwrap().clone());
+	resume.wait_result = Some(json!({"status": "allowance_exhausted", "operation_id": operation}));
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance {
+		resets_at: reset_in.map(|seconds| chrono::Utc::now() + chrono::Duration::seconds(seconds)),
+		resume,
+	}));
+	advance_sources(&mut fixture).await.unwrap();
+	let receipt = fixture
+		.run
+		.state
+		.tool()
+		.unwrap()
+		.wait_result
+		.clone()
+		.unwrap();
+	assert_eq!(receipt["allowance_resume_reason"], reason);
+	assert_eq!(receipt["status"], "allowance_exhausted");
+	assert_eq!(last_write(&fixture).0, "execution.resumed");
 }
 
 #[rstest]
@@ -6419,7 +7200,7 @@ async fn a_woken_shell_can_finish_when_poll_is_not_model_visible(mut fixture: Fi
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
 	assert!(fixture.run.context.events().any(
-		|event| matches!(event, ContextEvent::Tool { result, .. } if result["output"] == "done")
+		|event| matches!(event, ContextEvent::Tool { result, .. } if result["data"]["output"] == "done")
 	));
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }
@@ -6427,8 +7208,9 @@ async fn a_woken_shell_can_finish_when_poll_is_not_model_visible(mut fixture: Fi
 #[rstest]
 #[case::apply("task_plan_apply")]
 #[case::observe("task_plan_observe")]
+#[case::wait("workspace_wait")]
 #[tokio::test]
-async fn new_input_keeps_plan_changes_without_running_the_rest_of_the_turn(
+async fn new_input_keeps_wait_changes_without_running_the_rest_of_the_turn(
 	mut fixture: Fixture,
 	#[case] operation: &str,
 ) {
@@ -6445,7 +7227,7 @@ async fn new_input_keeps_plan_changes_without_running_the_rest_of_the_turn(
 		"thread_id":Uuid::new_v4(), "completion_message_id":Uuid::new_v4()
 	}]);
 	fixture.run.state.tool_mut().unwrap().wait_result = Some(json!({
-		"reason":"thread_event","changes":changes,"dropped_changes":2,"open_tasks":0
+		"reason":"thread_event","changes":changes,"has_more":true,"open_tasks":0
 	}));
 	fixture.backend.add_input("Please check the transcription.");
 	let observed = fixture.run.observed_input_seq;
@@ -6463,8 +7245,10 @@ async fn new_input_keeps_plan_changes_without_running_the_rest_of_the_turn(
 		});
 	let (call, result) = results.next().expect("completed plan wait");
 	assert_eq!(call.id, "plan");
-	assert_eq!(result["changes"], changes);
-	assert_eq!(result["dropped_changes"], 2);
+	assert_eq!(
+		*result,
+		done(json!({"reason":"thread_event","changes":changes,"has_more":true}))
+	);
 	assert!(results.next().is_none());
 }
 
@@ -6495,6 +7279,127 @@ fn team_wait_never_infers_acceptance(
 	);
 }
 
+/// A cell that printed and then failed delivered Journal text, so it counts as a read both
+/// when the tool answers and when the step runs again from the journaled result.
+#[rstest]
+#[tokio::test]
+async fn a_failed_journal_cell_that_printed_is_recorded_as_a_read(mut fixture: Fixture) {
+	use aidash_domain::tool::{KnowledgeRefusal, Settlement};
+	let tool = Scripted::new(
+		ToolSpec {
+			name: "journal_query".into(),
+			description: "Query the Journal".into(),
+			parameters: json!({"type":"object"}),
+		},
+		"journal_query",
+	);
+	*tool.outputs.lock().unwrap() = [KnowledgeRefusal::JournalCellFailed {
+		error: "ZeroDivisionError".into(),
+		stdout: "partial".into(),
+	}
+	.receipt(Settlement::Failed)]
+	.into();
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.custom
+		.insert("journal_query".into(), tool.clone());
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"call-1",
+			"journal_query",
+			json!({"code":"print(journal()); 1/0","journal_range":{"from_seq":3,"through_seq":5}}),
+		)],
+	);
+	let before = fixture.run.clone();
+	let reads = |run: &Run| {
+		run.context
+			.offload_reads
+			.ranges
+			.iter()
+			.map(|read| (read.from_seq, read.through_seq))
+			.collect::<Vec<_>>()
+	};
+
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(reads(&fixture.run), [(3, 5)], "live");
+
+	// The worker stopped before it saved the Run, so the step runs again.
+	fixture.run = before;
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(tool.invocations(), 1);
+	assert_eq!(reads(&fixture.run), [(3, 5)], "replay");
+}
+
+/// ADR 0240 defect #7: a `work_return` that answers one request while the
+/// Participant still holds more goes on at once. Neither the typed receipt nor
+/// the legacy `team_wait: false` + `wait_seconds: 3600` override parks it in a
+/// 300 or 3600 second Task Wait.
+#[rstest]
+#[case::typed(ToolOutcome::WorkReturn(WorkReturnOutcome::MoreHeldWork).receipt())]
+#[case::legacy_override(json!({"team_wait": false, "wait_seconds": 3600}))]
+#[tokio::test]
+async fn work_return_with_more_held_work_continues_without_waiting(
+	mut fixture: Fixture,
+	#[case] mut receipt: Value,
+) {
+	receipt["status"] = json!("returned");
+	let tool = Scripted::new(
+		ToolSpec {
+			name: "work_return".into(),
+			description: "Team action".into(),
+			parameters: json!({"type":"object"}),
+		},
+		"work_return",
+	);
+	*tool.outputs.lock().unwrap() = [receipt.clone()].into();
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.custom
+		.insert("work_return".into(), tool.clone());
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"call-1",
+			"work_return",
+			json!({"content": "first answer"}),
+		)],
+	);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(tool.invocations(), 1);
+	assert_ne!(fixture.run.phase(), RunPhase::Waiting, "{receipt}");
+	assert!(!fixture.run.recovery.team_wait);
+	assert!(fixture.run.context.events().any(|event| matches!(
+		event,
+		ContextEvent::Tool { call, .. } if call.name == "work_return"
+	)));
+}
+
+/// A Binding may give `task_wait` the model-facing name of a team tool. The
+/// operation behind it still decides how the receipt is read.
+#[rstest]
+#[tokio::test]
+async fn a_task_wait_bound_under_a_team_tools_name_still_waits(mut fixture: Fixture) {
+	let mut tool = Scripted::core_descriptor("task_wait");
+	Arc::get_mut(&mut tool).unwrap().specification.name = "ask".into();
+	*tool.outputs.lock().unwrap() = [json!({"wait_seconds": 60})].into();
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.custom
+		.insert("ask".into(), tool.clone());
+	respond(
+		&mut fixture.run,
+		vec![call("call-1", "ask", json!({"seconds": 60}))],
+	);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(tool.invocations(), 1);
+	let RunState::Waiting(wait) = &fixture.run.state else {
+		panic!("the wait was read as a team receipt and skipped")
+	};
+	assert!(matches!(wait.as_ref(), WaitingState::TaskWait { .. }));
+	assert!(!fixture.run.recovery.team_wait);
+}
+
 #[rstest]
 #[case::return_deadline("work_return", "returned", false)]
 #[case::pass_before_deadline("pass", "passed", true)]
@@ -6514,10 +7419,16 @@ async fn team_wait_reports_the_committed_action_and_wake_reason(
 		},
 		name,
 	);
-	*tool.outputs.lock().unwrap() = [json!({
-		"team_wait":true, "wait_seconds":3600, "status":status, "private":"not for replay"
-	})]
-	.into();
+	let outcome = match name {
+		"work_return" => ToolOutcome::WorkReturn(WorkReturnOutcome::ReturnedIdle),
+		"pass" => ToolOutcome::TeamAction(TeamActionOutcome::Passed { holds_more: false }),
+		_ => ToolOutcome::TeamAction(TeamActionOutcome::Asked),
+	};
+	let mut receipt = outcome.receipt();
+	receipt["status"] = json!(status);
+	receipt["private"] = json!("not for replay");
+
+	*tool.outputs.lock().unwrap() = [receipt].into();
 	Arc::get_mut(&mut fixture.backend.0)
 		.unwrap()
 		.custom
@@ -6563,6 +7474,8 @@ async fn team_wait_reports_the_committed_action_and_wake_reason(
 		})
 		.expect("team result in model context");
 	assert_eq!(tool.invocations(), 1);
+	assert_eq!(result["status"], "done", "{result}");
+	let result = &result["data"];
 	assert_eq!(
 		result["reason"],
 		if early { "duty_event" } else { "ceiling" }
@@ -6630,7 +7543,7 @@ async fn thread_wait_keeps_a_task_event_that_arrived_before_wait_commit(mut fixt
 	);
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
-	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if result["reason"] == "thread_event" && result["changes"][0]["task_id"] == json!(task))));
+	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if result["data"]["reason"] == "thread_event" && result["data"]["changes"][0]["task_id"] == json!(task))));
 	assert_eq!(fixture.run.recovery.thread_event_cursor, Some(42));
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }
@@ -6676,9 +7589,9 @@ async fn thread_wait_returns_a_booked_duty_event_as_data(mut fixture: Fixture) {
 	advance_sources(&mut fixture).await.unwrap();
 	assert!(fixture.run.context.events().any(
 		|event| matches!(event, ContextEvent::Tool { result, .. }
-		if result["reason"] == "duty_event"
-			&& result["changes"][0]["kind"] == "duty_event"
-			&& result["changes"][0]["payload"]["conclusion"] == "success")
+		if result["data"]["reason"] == "duty_event"
+			&& result["data"]["changes"][0]["kind"] == "duty_event"
+			&& result["data"]["changes"][0]["payload"]["conclusion"] == "success")
 	));
 	assert_eq!(fixture.run.recovery.thread_event_cursor, Some(7));
 }
@@ -6830,9 +7743,116 @@ async fn a_completion_refused_for_children_sleeps_only_as_long_as_something_can_
 	assert!(*wake_at <= chrono::Utc::now() + chrono::Duration::seconds(seconds));
 }
 
+/// A wake says what has settled under the names `task_plan_read` gives it (ADR
+/// 0253 Section 5.6).
 #[rstest]
 #[tokio::test]
-async fn a_wake_says_how_many_older_changes_it_left_out(mut fixture: Fixture) {
+async fn a_wake_carries_what_has_settled_in_the_plan(mut fixture: Fixture) {
+	use aidash_application::ports::execution::{PlanFailure, PlanSettlement};
+	use aidash_domain::settlement::{
+		BoundaryFailure, DeliverableCounts, ForbiddenReason, RetryClass, RunnerFailureCode,
+		WorkRollupSnapshot,
+	};
+
+	let wait = Scripted::new(
+		ToolSpec {
+			name: "workspace_wait".into(),
+			description: "Wait".into(),
+			parameters: json!({"type":"object"}),
+		},
+		"workspace_wait",
+	);
+	*wait.outputs.lock().unwrap() = [json!({"wait_seconds":300})].into();
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.custom.insert("workspace_wait".into(), wait);
+	state.workspace_events.lock().unwrap().push(ThreadEvent {
+		thread_id: None,
+		completion_message_id: None,
+		generation: 42,
+		task_id: Uuid::new_v4(),
+		status: "FAILED".into(),
+		outcome: None,
+		outcome_reason: None,
+		duty_event: None,
+	});
+	// Another read of the plan, as it was a moment earlier. The wake never mixes
+	// it with the counts.
+	*state.plan_activity.lock().unwrap() = Some(plan_activity(vec![], vec!["earlier"]));
+	let (disk, denied, thread) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+	let failures = vec![
+		PlanFailure::new(
+			disk,
+			thread,
+			&BoundaryFailure::Runner(RunnerFailureCode::DiskFull),
+			RetryClass::RequiresHuman,
+		),
+		PlanFailure::new(
+			denied,
+			thread,
+			&BoundaryFailure::Authority(ForbiddenReason::ReadRecheckFailed),
+			RetryClass::RequiresHuman,
+		),
+	];
+	// The Run on this Node knows the origin, the code and the Thread. A hidden
+	// reason stays hidden from it too (ADR 0120).
+	let cause = failures[0].cause();
+	assert_eq!(
+		cause.same_node_failure(),
+		Some(&BoundaryFailure::Runner(RunnerFailureCode::DiskFull))
+	);
+	assert_eq!(failures[0].retry_class(), RetryClass::RequiresHuman);
+	assert_eq!(cause.subject_thread_id(), Some(thread));
+	assert_eq!(failures[1].cause().same_node_failure(), None);
+	let mut wake = plan_activity(vec![], vec!["now"]);
+	wake.settlement = Some(PlanSettlement {
+		rollup: WorkRollupSnapshot {
+			total: 3,
+			failed: 1,
+			..Default::default()
+		},
+		deliverables: DeliverableCounts {
+			produced: 2,
+			tainted: 1,
+		},
+		failures,
+		failures_omitted: 0,
+	});
+	*state.plan_wake.lock().unwrap() = Some(wake);
+	respond(
+		&mut fixture.run,
+		vec![call("call-1", "workspace_wait", json!({}))],
+	);
+	for _ in 0..3 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	let plan = fixture
+		.run
+		.context
+		.events()
+		.find_map(|event| match event {
+			ContextEvent::Tool { result, .. } if result["data"]["reason"] == "thread_event" => {
+				Some(result["data"]["task_plan"].clone())
+			}
+			_ => None,
+		})
+		.expect("the wake result");
+	assert_eq!(plan["settlement_rollup"]["total"], 3);
+	assert_eq!(plan["settlement_rollup"]["failed"], 1);
+	assert_eq!(plan["deliverables"], json!({"produced":2,"tainted":1}));
+	assert_eq!(plan["not_started"], json!(["now"]));
+	// The model gets the public code and nothing else of a failure.
+	assert_eq!(
+		plan["failed_tasks"],
+		json!([
+			{"task_id":disk,"thread_id":thread,"public_code":"runner.disk_full"},
+			{"task_id":denied,"thread_id":thread,"public_code":"authority.denied"},
+		])
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn wait_filter_keeps_pages_when_input_supersedes_a_tool_call(mut fixture: Fixture) {
 	let wait = Scripted::new(
 		ToolSpec {
 			name: "workspace_wait".into(),
@@ -6845,7 +7865,6 @@ async fn a_wake_says_how_many_older_changes_it_left_out(mut fixture: Fixture) {
 	let task = Uuid::new_v4();
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.custom.insert("workspace_wait".into(), wait);
-	state.events_dropped.store(8, Ordering::Release);
 	state.workspace_events.lock().unwrap().push(ThreadEvent {
 		thread_id: None,
 		completion_message_id: None,
@@ -6856,14 +7875,60 @@ async fn a_wake_says_how_many_older_changes_it_left_out(mut fixture: Fixture) {
 		outcome_reason: None,
 		duty_event: None,
 	});
+	for generation in 43..=74 {
+		state.workspace_events.lock().unwrap().push(ThreadEvent {
+			generation,
+			task_id: Uuid::nil(),
+			thread_id: None,
+			completion_message_id: None,
+			status: "duty_event".into(),
+			outcome: None,
+			outcome_reason: None,
+			duty_event: Some(json!({"kind":"duty_event","number":generation})),
+		});
+	}
 	respond(
 		&mut fixture.run,
 		vec![call("call-1", "workspace_wait", json!({}))],
 	);
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(
+		fixture
+			.run
+			.recovery
+			.wait_continuation
+			.as_ref()
+			.unwrap()
+			.next_cursor,
+		73
+	);
+	fixture.backend.add_input("Check the deliveries");
 	advance_sources(&mut fixture).await.unwrap();
-	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if result["reason"] == "thread_event" && result["changes"].as_array().is_some_and(|changes| changes.len() == 1) && result["dropped_changes"] == 8)));
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+	// Both pages answer the call together: Evidence would be projected after
+	// the call's result, so the first page would reach the model last.
+	assert!(!fixture.run.context.events().any(|event| matches!(event,
+		ContextEvent::Evidence { items } if items.iter().any(|item| item.key == "thread_events"))));
+	let result = fixture
+		.run
+		.context
+		.events()
+		.find_map(|event| match event {
+			ContextEvent::Tool { result, .. } if result["data"]["reason"] == "input" => {
+				Some(&result["data"])
+			}
+			_ => None,
+		})
+		.expect("the wait answers its call");
+	assert_eq!(result["has_more"], false);
+	let changes = result["changes"].as_array().unwrap();
+	assert_eq!(changes.len(), 33);
+	assert_eq!(changes[0]["task_id"], json!(task));
+	for (i, change) in changes.iter().enumerate().skip(1) {
+		assert_eq!(change["number"], 42 + i);
+	}
 }
 
 #[rstest]
@@ -6931,7 +7996,7 @@ async fn remote_wait_result_reports_fingerprint_change_without_task_details(mut 
 	*fixture.backend.0.child_summary.lock().unwrap() = Some(completed);
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
-	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if result == &json!({"reason":"thread_event","changes":[{"kind":"terminal_tasks_changed"}],"dropped_changes":0,"open_tasks":0}))));
+	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if *result == done(json!({"reason":"thread_event","changes":[{"kind":"terminal_tasks_changed"}],"has_more":false,"open_tasks":0})))));
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }
 
@@ -7047,8 +8112,11 @@ async fn deferred_dispatch_rejects_a_capability_that_is_not_loaded(mut fixture: 
 	assert_eq!(event, "execution.tool_recorded");
 	assert!(matches!(
 		saved.context.events().last(),
-		Some(ContextEvent::Tool { result, .. })
-			if result == &json!({"error":"capability tool_03 is not loaded; use capability_load"})
+		Some(ContextEvent::Tool { result, .. }) if *result == {
+			let mut refused = not_run(&boundary::CallError::NotLoaded("tool_03".into()));
+			refused["error"]["available"] = json!(["capability_load"]);
+			refused
+		}
 	));
 	assert_eq!(fixture.backend.0.custom["tool_03"].invocations(), 0);
 	assert!(
@@ -7093,7 +8161,7 @@ async fn a_load_exposes_its_capability_only_from_the_next_request(mut fixture: F
 	assert!(matches!(
 		saved.context.events().last(),
 		Some(ContextEvent::Tool { result, .. })
-			if result == &json!({"error":"capability tool_05 was loaded in this response; call it after the next model request"})
+			if *result == not_run(&boundary::CallError::LoadedThisResponse("tool_05".into()))
 	));
 	assert_eq!(fixture.backend.0.custom["tool_05"].invocations(), 0);
 	assert!(saved.context.exposure.loaded.is_empty());
@@ -7314,7 +8382,7 @@ async fn replayed_load_and_resumed_run_keep_the_same_exposure(mut fixture: Fixtu
 	);
 	fixture.backend.0.invocations.lock().unwrap().insert(
 		format!("{}:0:0", fixture.run.id),
-		("COMPLETED".into(), Some(output)),
+		("COMPLETED".into(), Some(done(output))),
 	);
 	// Act: replay the completed invocation.
 	advance_sources(&mut fixture).await.unwrap();
@@ -7468,6 +8536,13 @@ struct RefusedEarlyRead {
 
 #[async_trait]
 impl ExecutionTool for RefusedEarlyRead {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		crate::agent::test_receipts::read(receipt, replay_safe)
+	}
 	fn specification(&self) -> ToolSpec {
 		self.tool.specification()
 	}
@@ -7485,7 +8560,13 @@ impl ExecutionTool for RefusedEarlyRead {
 			.map_or(Ok(()), |message| Err(Error::Invalid(message.into())))
 	}
 
-	async fn invoke(&self, _: &Run, _: Value, key: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		_: Value,
+		key: &str,
+	) -> Result<Value> {
 		assert!(
 			key.is_empty(),
 			"must refuse during fitting, before journaled delivery"
@@ -7496,7 +8577,9 @@ impl ExecutionTool for RefusedEarlyRead {
 				Some("registry.read"),
 			));
 		}
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 }
 
@@ -7546,10 +8629,10 @@ async fn early_read_refusals_reach_the_next_model_request(
 	let wire = request.input_body().to_string();
 	assert!(wire.contains("refused-read"), "{wire}");
 	assert!(
-		wire.contains("An internal check refused this call."),
+		wire.contains("This Node's policy does not permit this call."),
 		"{wire}"
 	);
-	assert!(wire.contains(DO_NOT_REPEAT), "{wire}");
+	assert!(wire.contains("fails_again"), "{wire}");
 }
 
 #[rstest]
@@ -7586,7 +8669,7 @@ async fn fitted_reads_return_the_argument_error(
 	assert_eq!(event, "execution.tool_recorded");
 	assert_eq!(
 		original_tool_result(&fixture, &saved),
-		json!({"error":message})
+		refused_with(message)
 	);
 	assert!(fixture.backend.0.invocations.lock().unwrap().is_empty());
 }
@@ -7716,8 +8799,7 @@ async fn fitted_thread_read_routes_subnode_and_preserves_unrelated_refusal_witho
 	let (_, saved) = last_write(&fixture);
 	let refusal = original_tool_result(&fixture, &saved);
 	assert!(
-		refusal["error"]
-			.as_str()
+		error_words(&refusal)
 			.is_some_and(|msg| msg.contains("is not in the Thread this call reads")),
 		"{refusal}"
 	);
@@ -7751,10 +8833,8 @@ async fn fitted_thread_read_routes_subnode_and_preserves_unrelated_refusal_witho
 	}
 	advance_sources(&mut fixture).await.unwrap();
 	let (_, saved) = last_write(&fixture);
-	assert_eq!(
-		original_tool_result(&fixture, &saved),
-		json!({"error": "invalid thread id"})
-	);
+	let refusal = original_tool_result(&fixture, &saved);
+	assert_eq!(refusal["error"]["code"], "thread_id_invalid", "{refusal}");
 	assert!(
 		!fixture.backend.calls().contains(&"home.read_record_chunk")
 			&& !fixture
@@ -7834,7 +8914,7 @@ async fn journal_fitting_reports_a_missing_run_to_the_model(
 	assert_eq!(event, "execution.tool_recorded");
 	assert_eq!(saved.state.tool().unwrap().cursor, 1);
 	assert!(
-		matches!(saved.context.events().last(), Some(ContextEvent::Tool { call, result, .. }) if call == &request && result["error"].as_str().is_some_and(|message| message.contains("Check run_id")))
+		matches!(saved.context.events().last(), Some(ContextEvent::Tool { call, result, .. }) if call == &request && error_words(result).is_some_and(|message| message.contains("Check run_id")))
 	);
 }
 
@@ -7959,17 +9039,84 @@ async fn skill_asset_reads_fit_the_remaining_request_budget(mut fixture: Fixture
 	assert!(saved.state.tool().unwrap().request_tokens <= window);
 }
 
+/// The fit measures the event the Run records, envelope included, not the tool's receipt.
+#[rstest]
+#[tokio::test]
+async fn a_read_cut_to_fit_is_the_largest_one_that_fits_as_recorded(mut fixture: Fixture) {
+	// Arrange
+	deferred_agent(&mut fixture);
+	let asset = Scripted::new(
+		aidash_application::tools::builtins()
+			.remove(SKILL_ASSET_READ)
+			.unwrap()
+			.specification(),
+		SKILL_ASSET_READ,
+	);
+	let content = "z".repeat(40_000);
+	*asset.outputs.lock().unwrap() = [json!({
+		"alias": "guide", "path": "guide.md", "digest": "sha256:guide", "offset": 0,
+		"content": content, "next_offset": null, "truncated": false,
+	})]
+	.into();
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.custom
+		.insert(SKILL_ASSET_READ.into(), asset);
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"call-0",
+			SKILL_ASSET_READ,
+			json!({"alias": "guide", "digest": "sha256:guide", "path": "guide.md"}),
+		)],
+	);
+	let window = 4_000;
+	let tool_state = fixture.run.state.tool_mut().unwrap();
+	tool_state.request_window = window;
+	let used = tool_state.request_tokens;
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+	// Assert: the recorded event fits, and the same event with one more character does not.
+	// Intake then puts so large a result behind a marker: the Journal holds what was recorded.
+	let (_, saved) = last_write(&fixture);
+	let mut before = saved.context.clone();
+	let seq = before.history.pop().expect("tool result").seq;
+	let recorded = fixture
+		.backend
+		.0
+		.journal
+		.lock()
+		.unwrap()
+		.iter()
+		.find(|(id, entry)| *id == saved.id && entry.seq == seq)
+		.expect("the recorded result in the Journal")
+		.1
+		.event
+		.clone();
+	let growth = |event: &ContextEvent| context::tool_event_growth(&before, event);
+	assert!(used + growth(&recorded) <= window, "{recorded:?}");
+	let mut longer = recorded;
+	let ContextEvent::Tool { call, result, .. } = &mut longer else {
+		panic!("expected a tool result");
+	};
+	let kept = result["data"]["content"].as_str().unwrap().len();
+	call.arguments["max_chars"] = json!(kept + 1);
+	result["data"]["content"] = json!("z".repeat(kept + 1));
+	result["data"]["next_offset"] = json!(kept + 1);
+	assert!(used + growth(&longer) > window, "{kept}");
+}
+
 mod answer_deadline;
 mod approvals;
 mod batch;
 mod decider;
 mod degraded;
-mod estimate;
 mod handover;
 mod mcp;
 mod media;
 mod native;
 mod plugins;
+mod unknown_outcome;
 /// Fixed identities so request bytes can be compared with checked-in fixtures.
 #[fixture]
 fn canonical(mut fixture: Fixture) -> Fixture {
@@ -8073,7 +9220,9 @@ async fn forbidden_recheck_stops_retrieval_reuse_before_inference(mut canonical:
 	canonical.run.step += 1;
 	assert!(matches!(
 		advance_sources(&mut canonical).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
 	));
 	assert_eq!(canonical.backend.0.requests.lock().unwrap().len(), 1);
 	assert_eq!(count(&canonical, "source.memory"), 1);
@@ -8171,9 +9320,11 @@ async fn changed_skill_record_revision_reloads_only_the_skill_context(mut canoni
 
 	assert_eq!(count(&canonical, "source.skill"), 2);
 	assert_eq!(count(&canonical, "source.memory"), 1);
-	let requests = canonical.backend.0.requests.lock().unwrap();
-	assert!(requests[1].instructions.contains("Pinned Skills: changed"));
-	drop(requests);
+	assert!(
+		canonical.backend.0.requests.lock().unwrap()[1]
+			.instructions
+			.contains("Pinned Skills: changed")
+	);
 	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 1);
 
 	// A second load of the same Skill bumps the revision without
@@ -8192,7 +9343,7 @@ async fn changed_skill_record_revision_reloads_only_the_skill_context(mut canoni
 async fn oversized_fixed_content_truncates_the_snapshot_to_fit(mut canonical: Fixture) {
 	Arc::get_mut(&mut canonical.backend.0).unwrap().instructions = "x".repeat(100_000);
 	// Smaller than the Run-stable quota, larger than the remaining headroom.
-	let quota = context::stable_snapshot_quota(128_000, 4096);
+	let quota = context::stable_snapshot_quota(128_000);
 	canonical.backend.0.task.lock().unwrap().description = "d".repeat(quota - 4096);
 	assert!(matches!(
 		advance_sources(&mut canonical).await,
@@ -8201,7 +9352,7 @@ async fn oversized_fixed_content_truncates_the_snapshot_to_fit(mut canonical: Fi
 	let requests = canonical.backend.0.requests.lock().unwrap();
 	let content = requests[0].input_body().to_string();
 	assert!(content.contains("snapshot_truncated"));
-	assert!(requests[0].ensure_fits(128_000).is_ok());
+	assert!(requests[0].projection_bytes() <= 128_000);
 }
 
 /// URL intents render beside the bounded snapshot, so the snapshot leaves
@@ -8224,7 +9375,7 @@ async fn url_intents_are_reserved_before_the_snapshot_is_bounded(mut canonical: 
 	let error = advance_sources(&mut canonical).await.unwrap_err();
 	assert!(matches!(error, Error::ProviderRejected { .. }), "{error:?}");
 	let requests = canonical.backend.0.requests.lock().unwrap();
-	assert!(requests[0].ensure_fits(128_000).is_ok());
+	assert!(requests[0].projection_bytes() <= 128_000);
 	assert!(
 		requests[0]
 			.input_body()
@@ -8251,7 +9402,7 @@ async fn semantic_budget_never_exceeds_the_remaining_headroom(mut canonical: Fix
 		Err(Error::ProviderRejected { .. })
 	));
 	let requests = canonical.backend.0.requests.lock().unwrap();
-	assert!(requests[0].ensure_fits(128_000).is_ok());
+	assert!(requests[0].projection_bytes() <= 128_000);
 	assert!(requests[0].input_body().to_string().contains("mmmm"));
 }
 
@@ -8287,22 +9438,20 @@ async fn catch_up_keeps_turn_instructions_in_the_harness_envelope() {
 	);
 }
 
-/// An Agent opted in to explicit prompt caching on an `anthropic/` model that
-/// declares `explicit`.
+/// The Run's effective model is an `anthropic/` route that declares `explicit`.
 fn explicit_cache(fixture: &mut Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
-
-	state.prompt_cache = aidash_domain::projection::PromptCache::Explicit;
 	state.explicit_cache_model = true;
 }
 
 #[rstest]
-#[case::opted_in(aidash_domain::projection::PromptCache::Explicit, true)]
-#[case::not_opted_in(aidash_domain::projection::PromptCache::Off, false)]
+#[case::omitted(None, true)]
+#[case::stored_explicit(Some(PromptCache::Explicit), true)]
+#[case::opted_out(Some(PromptCache::Off), false)]
 #[tokio::test]
-async fn requests_carry_breakpoints_only_for_an_opted_in_agent(
+async fn requests_carry_breakpoints_unless_the_agent_opts_out(
 	mut canonical: Fixture,
-	#[case] prompt_cache: aidash_domain::projection::PromptCache,
+	#[case] prompt_cache: Option<PromptCache>,
 	#[case] expected: bool,
 ) {
 	// Arrange
@@ -8316,6 +9465,20 @@ async fn requests_carry_breakpoints_only_for_an_opted_in_agent(
 	let requests = canonical.backend.0.requests.lock().unwrap();
 	assert_eq!(requests.len(), 1);
 	assert_eq!(requests[0].cache_breakpoints, expected);
+	assert_eq!(
+		*canonical.backend.0.cache_decisions.lock().unwrap(),
+		[CacheDecision {
+			resolution: if expected {
+				CacheResolution::Markers
+			} else {
+				CacheResolution::Off
+			},
+			breakpoints: expected,
+		}]
+	);
+	// The opt-out keeps the Tenant Cache Salt and the Sticky-routing id.
+	assert!(requests[0].cache_scope.is_some());
+	assert_eq!(requests[0].routing_run, Some(canonical.run.id));
 	let body = requests[0].input_body();
 	assert_eq!(
 		body.to_string().matches("cache_control").count(),
@@ -8338,24 +9501,37 @@ async fn requests_carry_breakpoints_only_for_an_opted_in_agent(
 	);
 }
 
+/// A person may choose any model for the Task, so a route without breakpoints
+/// runs plainly and says why, also for an Agent stored with `explicit`.
 #[rstest]
+#[case::keyless(false, CacheResolution::Unsupported)]
+#[case::plan(true, CacheResolution::ProviderAutomatic)]
 #[tokio::test]
-async fn an_explicit_opt_in_never_reaches_an_unsupported_request(mut canonical: Fixture) {
+async fn other_routes_run_without_breakpoints_and_record_why(
+	mut canonical: Fixture,
+	#[case] plan: bool,
+	#[case] resolution: CacheResolution,
+	#[values(None, Some(PromptCache::Explicit))] prompt_cache: Option<PromptCache>,
+) {
 	// Arrange
-	explicit_cache(&mut canonical);
-	Arc::get_mut(&mut canonical.backend.0)
-		.unwrap()
-		.explicit_cache_model = false;
+	let state = Arc::get_mut(&mut canonical.backend.0).unwrap();
+	state.prompt_cache = prompt_cache;
+	state.plan_connection = plan;
 
 	// Act
-	let error = advance_sources(&mut canonical).await.unwrap_err();
+	let _ = advance_sources(&mut canonical).await;
 
 	// Assert
-	assert!(
-		matches!(&error, Error::Domain(aidash_domain::Error::Invalid(message)) if message.starts_with("Agent prompt_cache explicit requires")),
-		"{error:?}"
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 1);
+	assert!(!requests[0].cache_breakpoints);
+	assert_eq!(
+		*canonical.backend.0.cache_decisions.lock().unwrap(),
+		[CacheDecision {
+			resolution,
+			breakpoints: false,
+		}]
 	);
-	assert!(canonical.backend.0.requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -8363,6 +9539,7 @@ async fn catch_up_steps_carry_no_breakpoints() {
 	// Arrange
 	let mut fixture = canonical(fixture());
 	explicit_cache(&mut fixture);
+	let backend = fixture.backend.clone();
 
 	// Act
 	let (plain, catch_up) = catch_up_requests(fixture).await;
@@ -8370,16 +9547,24 @@ async fn catch_up_steps_carry_no_breakpoints() {
 	// Assert
 	assert!(plain.cache_breakpoints);
 	assert!(!catch_up.cache_breakpoints);
+	let marked = |breakpoints| CacheDecision {
+		resolution: CacheResolution::Markers,
+		breakpoints,
+	};
+	assert_eq!(
+		*backend.0.cache_decisions.lock().unwrap(),
+		[marked(true), marked(false)]
+	);
 	assert!(!catch_up.input_body().to_string().contains("cache_control"));
 	assert_eq!(
-		catch_up.estimated_total_tokens(),
+		catch_up.projection_bytes(),
 		ModelRequest {
 			cache_breakpoints: true,
 			tool_choice_none: false,
 			in_history_exposure: false,
 			..catch_up.clone()
 		}
-		.estimated_total_tokens()
+		.projection_bytes()
 	);
 }
 
@@ -8712,6 +9897,171 @@ async fn fetched_sources_gain_delivery_only_after_an_accepted_exact_request(
 
 #[rstest]
 #[tokio::test]
+async fn a_pre_2014_witness_rebuilds_the_run_skill_envelope_once_before_dispatch(
+	mut canonical: Fixture,
+) {
+	use aidash_domain::provider::cache::Snapshot;
+	let text = "Release Skill summary rendered from its persisted contribution";
+	let mut contribution =
+		context::source::SourceContribution::from(context::source::SourceCandidate {
+			identity: context::source::CandidateIdentity {
+				source: QualifiedRef::builtin("aidash://node", "aidash.pdf"),
+				item: "registry_skills/aidash.pdf".into(),
+				revision: "sha256:pinned-release".into(),
+				range: None,
+			},
+			content: json!(text),
+			preview: text.into(),
+			provenance: vec![],
+			dependencies: vec![],
+			completeness: context::source::Completeness::Complete,
+			detail: None,
+			mandatory: false,
+		});
+	contribution.placement = Some(context::source::SourcePlacement {
+		slot: "registry_skills".into(),
+		pointer: String::new(),
+		volatility: Some(context::source::Volatility::Run),
+	});
+	canonical
+		.run
+		.context
+		.source_contributions
+		.push(contribution);
+	// The accepted request before the upgrade sealed the pinned rendering.
+	*canonical.backend.0.previous_witness.lock().unwrap() = Some(Snapshot::default());
+	assert!(advance_sources(&mut canonical).await.is_err());
+	{
+		let requests = canonical.backend.0.requests.lock().unwrap();
+		let sent = serde_json::to_string(&requests[0].context).unwrap();
+		assert!(sent.contains(text));
+		assert!(!sent.contains("sha256:pinned-release"));
+	}
+	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 1);
+	// Rollback boundary: before the provider saw the public envelope, the Run
+	// was saved requiring a Worker that renders it without pins.
+	assert_eq!(pinned_skill_rendering_saves(&canonical), 1);
+	let pending = canonical
+		.run
+		.worker_snapshot(aidash_domain::run_state::RunEventKind::SkillRenderingPinned)
+		.unwrap()
+		.pending;
+	let requires = StateRequirements::from_pending(&pending).unwrap();
+	assert_eq!(
+		requires.unmet(PINNED_SKILL_WORKER),
+		["public_skill_rendering"]
+	);
+	assert!(requires.unmet(PersistedCapability::supported()).is_empty());
+
+	// That request's witness records the public rendering.
+	assert!(
+		canonical
+			.run
+			.context
+			.source_contributions
+			.iter()
+			.any(|item| item.identity.item == "registry_skills/aidash.pdf")
+	);
+	*canonical.backend.0.previous_witness.lock().unwrap() = Some(Snapshot {
+		public_skill_sources: true,
+		..Default::default()
+	});
+	canonical.run.step += 1;
+	assert!(advance_sources(&mut canonical).await.is_err());
+	assert_eq!(count(&canonical, "provider.infer"), 2);
+	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 1);
+	assert_eq!(pinned_skill_rendering_saves(&canonical), 1);
+	assert!(canonical.run.recovery.public_skill_rendering);
+}
+
+/// Every capability except the one Workers built before #2014 lack.
+const PINNED_SKILL_WORKER: &[PersistedCapability] = &[
+	PersistedCapability::PlacementWait,
+	PersistedCapability::ToolBatchState,
+	PersistedCapability::DegradedContext,
+	PersistedCapability::McpCallState,
+	PersistedCapability::McpSentRound,
+	PersistedCapability::ConnectionWait,
+	PersistedCapability::EventWait,
+	PersistedCapability::UnassignedAbandonment,
+	PersistedCapability::EarlyUnassignedAbandonment,
+	PersistedCapability::OutageWait,
+	PersistedCapability::OutageRetryState,
+	PersistedCapability::ExternalAgentAllowanceWait,
+];
+
+fn pinned_skill_rendering_saves(fixture: &Fixture) -> usize {
+	fixture
+		.backend
+		.0
+		.writes
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|(event, saved)| {
+			event == "execution.skill_rendering_pinned" && saved.recovery.public_skill_rendering
+		})
+		.count()
+}
+
+/// The marker is durable before dispatch: if it cannot be saved, no provider
+/// sees the public envelope. A Run without Skill sources never needs it.
+#[rstest]
+#[tokio::test]
+async fn a_public_skill_envelope_is_never_sent_before_its_rollback_marker_is_saved(
+	mut canonical: Fixture,
+) {
+	assert!(advance_sources(&mut canonical).await.is_err());
+	assert_eq!(count(&canonical, "provider.infer"), 1);
+	assert_eq!(pinned_skill_rendering_saves(&canonical), 0);
+	assert!(!canonical.run.recovery.public_skill_rendering);
+
+	let mut contribution =
+		context::source::SourceContribution::from(context::source::SourceCandidate {
+			identity: context::source::CandidateIdentity {
+				source: QualifiedRef::builtin("aidash://node", "aidash.pdf"),
+				item: "registry_skills/aidash.pdf".into(),
+				revision: "sha256:pinned-release".into(),
+				range: None,
+			},
+			content: json!("Release Skill summary"),
+			preview: "Release Skill summary".into(),
+			provenance: vec![],
+			dependencies: vec![],
+			completeness: context::source::Completeness::Complete,
+			detail: None,
+			mandatory: false,
+		});
+	contribution.placement = Some(context::source::SourcePlacement {
+		slot: "registry_skills".into(),
+		pointer: String::new(),
+		volatility: Some(context::source::Volatility::Run),
+	});
+	canonical
+		.run
+		.context
+		.source_contributions
+		.push(contribution);
+	*canonical.backend.0.failing_save.lock().unwrap() = Some("execution.skill_rendering_pinned");
+	canonical.run.step += 1;
+	assert!(advance_sources(&mut canonical).await.is_err());
+	assert_eq!(count(&canonical, "provider.infer"), 1);
+	assert!(
+		canonical
+			.backend
+			.0
+			.requests
+			.lock()
+			.unwrap()
+			.iter()
+			.all(|request| !serde_json::to_string(&request.context)
+				.unwrap()
+				.contains("Release Skill summary"))
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn dropped_skill_bytes_repeated_in_unrelated_history_cannot_gain_delivery(
 	mut canonical: Fixture,
 ) {
@@ -8775,7 +10125,9 @@ async fn current_degraded_source_frame_is_rechecked_before_response_adoption(
 	*state.memory_value.lock().unwrap() = envelope.clone();
 	assert!(matches!(
 		advance_sources(&mut canonical).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
 	));
 	assert_eq!(canonical.backend.0.requests.lock().unwrap().len(), 1);
 	assert_eq!(
@@ -8875,14 +10227,21 @@ fn cited_file_versions_are_named_by_path_and_digest_prefix() {
 #[tokio::test]
 async fn recovered_step_emits_count_and_resets_it_only_when_the_step_ends(mut fixture: Fixture) {
 	fixture.run.recovery.lease_recoveries = 2;
-	Executor::new(&fixture.backend)
-		.advance(
-			&mut fixture.run,
-			fixture.backend.0.token,
-			&mut fixture.backend.clone(),
-		)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&fixture.backend)
+				.advance(
+					outside,
+					&mut fixture.run,
+					fixture.backend.0.token,
+					&mut fixture.backend.clone(),
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	let events = fixture.backend.0.emitted.lock().unwrap();
 	let recovered = events
 		.iter()
@@ -8902,6 +10261,9 @@ async fn recovered_step_emits_count_and_resets_it_only_when_the_step_ends(mut fi
 			ModelCompleted,
 			ToolRecorded,
 			RepeatPaused,
+			ConductorRequestsStalled,
+			WaitingForConductor,
+			ConductorWaitRefused,
 			MessageReceived,
 			MessageReadRequired,
 			MessageSummaryRequired,
@@ -8910,8 +10272,10 @@ async fn recovered_step_emits_count_and_resets_it_only_when_the_step_ends(mut fi
 			MediaDeferred,
 			IndependentReadingRequired,
 			ContextOverflow,
+			ProviderInputTooLarge,
+			BrokerRequestBodyTooLarge,
 			ContextOffloaded,
-			ContextSummarySkipped,
+			ContextSummaryIneffective,
 			ContextCompacted,
 			ContextSummaryRevoked,
 			ExposureFallback,
@@ -8934,10 +10298,11 @@ async fn recovered_step_emits_count_and_resets_it_only_when_the_step_ends(mut fi
 			SourcesObserved,
 			SemanticDegraded,
 			SemanticRecovered,
-			EstimatePinned,
+			SkillRenderingPinned,
 			PluginToolsPinned,
 			McpCheckpoint,
 			MemoryNotice,
+			MemoryRecallPinned,
 			Waiting,
 			WaitingForHandoff,
 			WaitingForTeam,
@@ -8946,6 +10311,12 @@ async fn recovered_step_emits_count_and_resets_it_only_when_the_step_ends(mut fi
 			WaitingForApproval,
 			WaitingForToolApproval,
 			WaitingForExternalAgentAllowance,
+			ExternalAgentTurnPrepared,
+			WaitingForProfileHold,
+			WaitingForReconciliation,
+			WaitingForQueueSlot,
+			WaitingToSend,
+			WaitingForExternalAgentRetry,
 			ConnectionWaiting,
 			ConnectionRefused,
 			McpWaiting,
@@ -9153,7 +10524,7 @@ fn starting_instructions_list_each_usable_external_service() {
 /// Reach never tool answers there, so the Home cannot tell a tool blocked after the tool map was
 /// built from one that never was (ADR 0139, decision 14). A local Run keeps naming the tool.
 #[rstest]
-#[case::local(false, "unavailable tool missing_tool")]
+#[case::local(false, "This Run has no tool named missing_tool.")]
 #[case::remote(true, aidash_domain::federation::tool_lists::UNAVAILABLE_TOOL)]
 #[tokio::test]
 async fn a_missing_tool_answers_a_remote_run_like_a_blocked_one(
@@ -9170,7 +10541,9 @@ async fn a_missing_tool_answers_a_remote_run_like_a_blocked_one(
 	assert!(
 		fixture.run.context.events().any(|event| matches!(
 			event,
-			ContextEvent::Tool { result, .. } if result == &json!({"error":expected})
+			ContextEvent::Tool { result, .. } if *result == json!({"status":"rejected","error":{
+				"code":"tool_unavailable","may_have_run":false,"same_call":"fails_again",
+				"message":expected}})
 		)),
 		"{:?}",
 		fixture.run.context.events().collect::<Vec<_>>()
@@ -9215,7 +10588,8 @@ async fn arguments_outside_the_schema_are_a_rejected_call(
 	assert!(
 		fixture.run.context.events().any(|event| matches!(
 			event,
-			ContextEvent::Tool { result, .. } if result == &json!({"error":expected})
+			ContextEvent::Tool { result, .. }
+				if *result == not_run(&boundary::CallError::InvalidArguments(expected.into()))
 		)),
 		"{:?}",
 		fixture.run.context.events().collect::<Vec<_>>()
@@ -9268,7 +10642,8 @@ async fn invalid_file_read_selectors_are_a_rejected_call(
 	assert!(
 		fixture.run.context.events().any(|event| matches!(
 			event,
-			ContextEvent::Tool { result, .. } if result == &json!({"error":expected})
+			ContextEvent::Tool { result, .. }
+				if *result == not_run(&boundary::CallError::InvalidArguments(expected.into()))
 		)),
 		"{:?}",
 		fixture.run.context.events().collect::<Vec<_>>()
@@ -9322,9 +10697,7 @@ async fn unparsed_arguments_are_a_rejected_call_and_the_next_call_runs(
 		.context
 		.events()
 		.find_map(|event| match event {
-			ContextEvent::Tool { call, result, .. } if call.id == "call-1" => {
-				result["error"].as_str().map(str::to_owned)
-			}
+			ContextEvent::Tool { call, result, .. } if call.id == "call-1" => error_words(result),
 			_ => None,
 		})
 		.expect("the model receives the argument error");
@@ -9385,7 +10758,7 @@ async fn a_nul_argument_is_a_rejected_call_and_the_task_continues(
 		.context
 		.events()
 		.find_map(|event| match event {
-			ContextEvent::Tool { result, .. } => result["error"].as_str().map(str::to_owned),
+			ContextEvent::Tool { result, .. } => error_words(result),
 			_ => None,
 		})
 		.expect("the model receives a tool-argument error");
@@ -9406,7 +10779,8 @@ async fn handoff_waits_for_its_entry_point_without_inference(
 ) {
 	let child = Uuid::new_v4();
 	let handoff = Scripted::core_descriptor(operation);
-	*handoff.outputs.lock().unwrap() = [json!({"task_id":child,"wait_seconds":3600})].into();
+	*handoff.outputs.lock().unwrap() =
+		[ToolOutcome::Handoff(HandoffOutcome::Single { task_id: child }).receipt()].into();
 	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	backend.custom.insert(operation.into(), handoff);
 	if operation == "goal_propose" {
@@ -9474,6 +10848,352 @@ async fn handoff_waits_for_its_entry_point_without_inference(
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }
 
+#[rstest]
+#[case::handoff(false)]
+#[case::team_queue_item(true)]
+#[tokio::test]
+async fn context_retry_intervention_wakes_a_waiting_conductor_without_a_return(
+	mut fixture: Fixture,
+	#[case] team: bool,
+) {
+	let child = Uuid::new_v4();
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	// An individual Work Queue item is absent from the Task Plan wait set.
+	fixture.run.recovery.team_wait = team;
+	fixture.run.recovery.handoff_task = (!team).then_some(child);
+	let wait = |cursor| {
+		RunState::Waiting(Box::new(WaitingState::TaskWait {
+			wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+			cursor,
+			resume: ResumeState::Thinking(ThinkingState::default()),
+		}))
+	};
+	fixture.run.state = wait(0);
+	fixture
+		.backend
+		.0
+		.workspace_events
+		.lock()
+		.unwrap()
+		.push(ThreadEvent {
+			thread_id: None,
+			completion_message_id: None,
+			generation: 7,
+			task_id: child,
+			status: "context_retry_exhausted".into(),
+			outcome: None,
+			outcome_reason: None,
+			duty_event: None,
+		});
+
+	advance_sources(&mut fixture).await.unwrap();
+
+	let (_, saved) = last_write(&fixture);
+	assert!(matches!(saved.state, RunState::Thinking(_)));
+	assert_eq!(saved.recovery.handoff_task, (!team).then_some(child));
+	assert_eq!(saved.recovery.thread_event_cursor, Some(7));
+	assert!(saved.context.events().any(|event| matches!(event,
+		ContextEvent::Evidence { items } if items.iter().any(|item|
+			item.key == "thread_events"
+				&& item.content[0]["task_id"] == json!(child)
+				&& item.content[0]["status"] == "context_retry_exhausted"
+				&& item.content[0]["completion_message_id"].is_null())
+	)));
+
+	// The same event is still in the store when the next worker enters
+	// another wait with the saved cursor.
+	fixture.run = saved;
+	fixture.run.recovery.team_wait = team;
+	fixture.run.state = wait(fixture.run.recovery.thread_event_cursor.unwrap());
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(matches!(fixture.run.state, RunState::Waiting(_)));
+	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+}
+
+fn pinned_goal_propose(run: &mut Run, schema_kind: &str, schema: Value) -> Arc<Scripted> {
+	use aidash_domain::tool::conductor::{ID, PLAYBOOK_VERSION, REGISTRY_VERSION, VERSION};
+	let (agent, version) = match schema_kind {
+		"legacy_1_0_0" => (REGISTRY_VERSION, "1.0.0"),
+		"legacy_1_1_0" | "uncompilable_legacy" => (REGISTRY_VERSION, "1.1.0"),
+		"uncompilable_exact" => (PLAYBOOK_VERSION, "1.2.0"),
+		_ => (VERSION, "1.3.0"),
+	};
+	run.agent_id = ID.into();
+	run.agent_version = agent.into();
+	let mut identity = QualifiedRef::builtin(NODE, "goal_propose");
+	identity.version = version.into();
+	let descriptor = core_descriptor(NODE, "goal_propose").unwrap();
+	let mut snapshot = DeferredSnapshot::default();
+	snapshot.bind(
+		identity.clone(),
+		"tool",
+		"Goal",
+		json!(descriptor),
+		Some("goal_propose"),
+		BindingOrigin::Explicit,
+	);
+	snapshot.bindings[0].definition.schema = schema.clone();
+	let mut snapshot = snapshot.snapshot();
+	snapshot.agent.id = ID.into();
+	snapshot.agent.version = agent.into();
+	let definition = snapshot.definitions.last_mut().unwrap();
+	definition.identity = snapshot.agent.clone();
+	definition.definition.id = ID.into();
+	definition.definition.version = agent.into();
+	definition
+		.definition
+		.config
+		.as_object_mut()
+		.unwrap()
+		.remove("exposure");
+	run.context.binding_snapshot = Some(Box::new(snapshot));
+	Scripted::bound(
+		&descriptor,
+		identity,
+		ToolSpec {
+			name: "goal_propose".into(),
+			description: "Goal".into(),
+			parameters: schema,
+		},
+	)
+}
+
+/// #1312: incomplete or blank `goal_propose` calls are rejected before a
+/// capability approval request is created, including under pinned 1.0.0 and
+/// uncompilable schemas, and a valid follow-up call still reaches approval.
+#[rstest]
+#[case::legacy_1_0_0_empty_saved_topology(
+	"legacy_1_0_0",
+	json!({"goal":"Check the report.","saved_topology":{"id":"","version":""}}),
+	json!({"goal":"Check the report."}),
+	"/saved_topology"
+)]
+#[case::legacy_1_1_0_empty_saved_topology(
+	"legacy_1_1_0",
+	json!({"goal":"Check the report.","saved_topology":{"id":"","version":""}}),
+	json!({"goal":"Check the report.","saved_topology":null}),
+	"/saved_topology"
+)]
+#[case::legacy_1_0_0_whitespace_saved_topology(
+	"legacy_1_0_0",
+	json!({"goal":"Check the report.","saved_topology":{"id":"   ","version":"1.2.3"}}),
+	json!({"goal":"Check the report."}),
+	"/saved_topology/id"
+)]
+#[case::legacy_1_0_0_whitespace_goal(
+	"legacy_1_0_0",
+	json!({"goal":"   "}),
+	json!({"goal":"Check the report."}),
+	"/goal"
+)]
+#[case::uncompilable_current_rejects_legacy(
+	"uncompilable",
+	json!({"goal":"Check.","saved_topology":{"id":"review","version":"1.2.3"}}),
+	json!({"goal":"Check.","playbooks":[{"id":"review"}]}),
+	"/saved_topology"
+)]
+#[case::uncompilable_legacy_rejects_current(
+	"uncompilable_legacy",
+	json!({"goal":"Check.","playbooks":[{"id":"review","version":"1.2.3"}]}),
+	json!({"goal":"Check.","saved_topology":{"id":"review","version":"1.2.3"}}),
+	"/playbooks"
+)]
+#[case::uncompilable_exact_rejects_implicit(
+	"uncompilable_exact",
+	json!({"goal":"Check.","playbooks":[{"id":"review"}]}),
+	json!({"goal":"Check.","playbooks":[{"id":"review","version":"1.2.3"}]}),
+	"/playbooks/0"
+)]
+#[case::uncompilable_empty_saved_topology(
+	"uncompilable_legacy",
+	json!({"goal":"Check the report.","saved_topology":{"id":"","version":""}}),
+	json!({"goal":"Check the report.","saved_topology":null}),
+	"/saved_topology"
+)]
+#[case::uncompilable_whitespace_goal(
+	"uncompilable",
+	json!({"goal":"   "}),
+	json!({"goal":"Check the report."}),
+	"/goal"
+)]
+#[case::uncompilable_empty_playbooks(
+	"uncompilable",
+	json!({"goal":"Check.","playbooks":[{"id":"","version":""}]}),
+	json!({"goal":"Check."}),
+	"/playbooks/0"
+)]
+#[case::current_whitespace_goal(
+	"current_1_3_0",
+	json!({"goal":"   "}),
+	json!({"goal":"Check the report."}),
+	"/goal"
+)]
+#[case::current_empty_playbooks(
+	"current_1_3_0",
+	json!({"goal":"Check.","playbooks":[{"id":"","version":""}]}),
+	json!({"goal":"Check."}),
+	"/playbooks/0"
+)]
+#[tokio::test]
+async fn goal_propose_rejects_invalid_arguments_before_approval_and_recovers(
+	mut fixture: Fixture,
+	#[case] schema_kind: &str,
+	#[case] invalid_arguments: Value,
+	#[case] valid_arguments: Value,
+	#[case] expected_field: &str,
+) {
+	let schema = match schema_kind {
+		"legacy_1_0_0" => {
+			let specs: Value = serde_json::from_str(include_str!(
+				"../../../aidash-application/src/registry/system/legacy/conducted_tool_specs.json"
+			))
+			.unwrap();
+			specs["goal_propose"]["parameters"].clone()
+		}
+		"legacy_1_1_0" => {
+			let spec: Value = serde_json::from_str(include_str!(
+				"../../../aidash-application/src/registry/system/legacy/goal_propose_1_1_0.json"
+			))
+			.unwrap();
+			spec["parameters"].clone()
+		}
+		"uncompilable" | "uncompilable_legacy" | "uncompilable_exact" => {
+			json!({"type":"no-such-type"})
+		}
+		"current_1_3_0" => {
+			aidash_application::tools::builtins()["goal_propose"]
+				.specification()
+				.parameters
+		}
+		other => unreachable!("unknown schema kind: {other}"),
+	};
+	let child = Uuid::new_v4();
+	let tool = pinned_goal_propose(&mut fixture.run, schema_kind, schema);
+	*tool.outputs.lock().unwrap() = [json!({"task_id":child,"wait_seconds":3600})].into();
+	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	backend.custom.insert("goal_propose".into(), tool.clone());
+	backend.scoped = true;
+	backend.permit_tools = true;
+	backend
+		.tool_call_approvals
+		.get_mut()
+		.unwrap()
+		.push_back(ToolCallApproval::Approved { approval_id: None });
+
+	// Turn 1: invalid call must be refused before any approval request.
+	respond(
+		&mut fixture.run,
+		vec![call("bad", "goal_propose", invalid_arguments)],
+	);
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(
+		fixture
+			.backend
+			.0
+			.tool_call_requests
+			.lock()
+			.unwrap()
+			.is_empty(),
+		"invalid goal_propose must create zero approval requests"
+	);
+	assert_eq!(tool.invocations(), 0);
+	assert_ne!(fixture.run.phase(), RunPhase::Failed);
+	let error = fixture
+		.run
+		.context
+		.events()
+		.find_map(|event| match event {
+			ContextEvent::Tool { result, .. } => error_words(result),
+			_ => None,
+		})
+		.expect("model receives invalid-argument error");
+	assert!(
+		error.contains("invalid arguments:") && error.contains(expected_field),
+		"{error}"
+	);
+
+	// Turn 2: corrected call reaches normal approval and handoff path.
+	respond(
+		&mut fixture.run,
+		vec![call("good", "goal_propose", valid_arguments)],
+	);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(
+		fixture.backend.0.tool_call_requests.lock().unwrap().len(),
+		1
+	);
+	assert_eq!(tool.invocations(), 1);
+	assert_eq!(fixture.run.recovery.handoff_task, Some(child));
+}
+
+#[rstest]
+#[case::legacy_latest(
+	"legacy_1_0_0",
+	json!({"goal":"Check the report.","saved_topology":{"id":"review","version":"latest"}})
+)]
+#[case::legacy_saved_topology(
+	"legacy_1_0_0",
+	json!({"goal":"Check the report.","saved_topology":{"id":"review","version":"1.2.3"}})
+)]
+#[case::playbook_implicit(
+	"current_1_3_0",
+	json!({"goal":"Check the report.","playbooks":[{"id":"review"}]})
+)]
+#[case::playbook_latest(
+	"current_1_3_0",
+	json!({"goal":"Check the report.","playbooks":[{"id":"review","version":"latest"}]})
+)]
+#[case::playbook_exact(
+	"current_1_3_0",
+	json!({"goal":"Check the report.","playbooks":[{"id":"review","version":"1.2.3"}]})
+)]
+#[tokio::test]
+async fn goal_propose_with_valid_reference_still_requests_approval(
+	mut fixture: Fixture,
+	#[case] schema_kind: &str,
+	#[case] arguments: Value,
+) {
+	let schema = match schema_kind {
+		"legacy_1_0_0" => {
+			let specs: Value = serde_json::from_str(include_str!(
+				"../../../aidash-application/src/registry/system/legacy/conducted_tool_specs.json"
+			))
+			.unwrap();
+			specs["goal_propose"]["parameters"].clone()
+		}
+		"current_1_3_0" => {
+			aidash_application::tools::builtins()["goal_propose"]
+				.specification()
+				.parameters
+		}
+		other => unreachable!("unknown schema kind: {other}"),
+	};
+	let child = Uuid::new_v4();
+	let tool = pinned_goal_propose(&mut fixture.run, schema_kind, schema);
+	*tool.outputs.lock().unwrap() = [json!({"task_id":child,"wait_seconds":3600})].into();
+	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	backend.custom.insert("goal_propose".into(), tool.clone());
+	backend.scoped = true;
+	backend.permit_tools = true;
+	backend
+		.tool_call_approvals
+		.get_mut()
+		.unwrap()
+		.push_back(ToolCallApproval::Approved { approval_id: None });
+
+	respond(
+		&mut fixture.run,
+		vec![call("valid", "goal_propose", arguments)],
+	);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(
+		fixture.backend.0.tool_call_requests.lock().unwrap().len(),
+		1
+	);
+	assert_eq!(tool.invocations(), 1);
+	assert_eq!(fixture.run.recovery.handoff_task, Some(child));
+}
+
 /// #1271 decision 16: a Conductor woken while its hand-over is out, whose
 /// wait resumes thinking, answers the person and sleeps again. Its reply is
 /// not the final answer, and the hand-over stays out.
@@ -9534,26 +11254,127 @@ async fn a_thinking_handoff_wait_answers_the_person_and_keeps_waiting(mut fixtur
 	assert_eq!(published[0], "Completed task");
 }
 
+/// The refusal of `wait` on a Card with `open` undecided requests and no work
+/// under way.
+fn card_denial(
+	open: usize,
+	intent: aidash_domain::conductor_wait::ConductorWaitIntent,
+) -> aidash_domain::conductor_wait::ConductorWaitDenial {
+	use aidash_domain::conductor_request::{
+		ConductorRequestKind, ConductorRequestLedger, ConductorSeat, LedgerCommand, OpenRequest,
+		RequestOrigin,
+	};
+	let mut ledger = ConductorRequestLedger::new(
+		Uuid::from_u128(0xca7d),
+		ConductorSeat::Accepting {
+			run: Uuid::from_u128(0xc1),
+		},
+	);
+	for key in 0..open {
+		ledger
+			.apply(LedgerCommand::Open(OpenRequest {
+				admission_key: key.to_string(),
+				kind: ConductorRequestKind::TopologyRequest,
+				origin: RequestOrigin::Person {
+					message: Uuid::from_u128(0x3e55),
+				},
+				proposal: None,
+				text: "Split the review".into(),
+				journal: None,
+			}))
+			.unwrap();
+	}
+	*aidash_domain::conductor_wait::CardWaitSnapshot::new(&ledger, Default::default())
+		.evaluate(intent)
+		.map(|_| ())
+		.unwrap_err()
+}
+
+/// A person's message kept the team wait, and the last member ended before the
+/// Conductor answered. Nothing is left to sleep on, so the next turn end is a
+/// completion, not a second refusal that pauses the Run.
 #[rstest]
-fn only_trusted_consecutive_agent_refusals_cause_a_repeat_pause(mut fixture: Fixture) {
+#[tokio::test]
+async fn a_turn_end_after_the_last_member_ended_forgets_the_wait_and_completes(
+	mut fixture: Fixture,
+) {
+	use aidash_domain::conductor_wait::{AbandoningWait, ConductorWaitIntent};
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	fixture.backend.0.task.lock().unwrap().status = TaskStatus::Running;
+	fixture.run.recovery.team_wait = true;
+	fixture.run.recovery.team_tasks = vec![Uuid::new_v4()];
+	fixture
+		.backend
+		.0
+		.wait_denials
+		.lock()
+		.unwrap()
+		.push_back(card_denial(
+			0,
+			ConductorWaitIntent::Abandon {
+				wait: AbandoningWait::TaskWait,
+				awaits: vec![],
+			},
+		));
+	respond(&mut fixture.run, vec![]);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(last_write(&fixture).0, "execution.conductor_wait_refused");
+	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+	assert_eq!(fixture.run.control, RunControl::Active);
+	assert!(!fixture.run.recovery.team_wait);
+	assert!(fixture.run.recovery.team_tasks.is_empty());
+	assert_eq!(fixture.run.recovery.conductor_refusals, None);
+
+	respond(&mut fixture.run, vec![]);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+}
+
+#[rstest]
+fn only_consecutive_typed_rejections_cause_a_repeat_pause(mut fixture: Fixture) {
 	let run = &mut fixture.run;
 	let call = ToolCall {
 		id: "1".into(),
 		name: "file_read".into(),
 		arguments: json!({"offset":-1}),
 	};
-	let error = json!({"error":"offset must be positive"});
-	for trusted in [true, false, true] {
-		let mut output = error.clone();
-		assert!(observe_tool_result(run, &call, &mut output, trusted).is_none());
-		assert!(output.get("warning").is_none());
+	let result = |status: &str, code: &str| json!({"status":status,"error":{"code":code}});
+	let rejected = result("rejected", "invalid_arguments");
+	// The warning is added where the result becomes its event.
+	let recorded = |observed: &boundary::Observed, envelope: Value| {
+		let event = boundary::tool_event(&call, envelope, observed, None);
+		let ContextEvent::Tool { result, .. } = event else {
+			panic!("a Tool event");
+		};
+		result
+	};
+	// A failure and a success each break the row.
+	for other in [
+		result("failed", "invalid_arguments"),
+		json!({"status":"done","data":{"error":"offset must be positive"}}),
+	] {
+		let first = boundary::observe(run, &call, &rejected);
+		assert!(boundary::counted(&rejected) && first.observation.is_none());
+		let observed = boundary::observe(run, &call, &other);
+		let envelope = recorded(&observed, other);
+		assert!(!boundary::counted(&envelope) && envelope.get("notice").is_none());
 	}
-	let mut second = error.clone();
-	assert!(observe_tool_result(run, &call, &mut second, true).is_none());
-	assert!(second.get("warning").is_some());
+	let observed = boundary::observe(run, &call, &rejected);
+	let first = recorded(&observed, rejected.clone());
+	assert!(first.get("notice").is_none());
+	let observed = boundary::observe(run, &call, &rejected);
+	let second = recorded(&observed, rejected.clone());
+	assert!(observed.observation.is_none());
+	assert!(
+		second["notice"]
+			.as_str()
+			.is_some_and(|notice| notice.contains("pause this Run")),
+		"{second}"
+	);
 	assert_eq!(run.control, RunControl::Active);
-	let observation = observe_tool_result(run, &call, &mut error.clone(), true)
-		.expect("third refusal emits RepeatRefusalLimit observation");
+	let observation = boundary::observe(run, &call, &rejected)
+		.observation
+		.expect("third rejection emits a RepeatRefusalLimit observation");
 	assert_eq!(
 		run.control,
 		RunControl::Active,
@@ -9584,6 +11405,7 @@ fn plan_activity(
 		wait_tasks,
 		not_started: not_started.into_iter().map(str::to_owned).collect(),
 		tasks: vec![],
+		settlement: None,
 	}
 }
 
@@ -9672,7 +11494,7 @@ async fn not_started_plan_tasks_are_told_once_before_the_goal_judge(mut fixture:
 	assert_eq!(event, "execution.plan_not_started_told");
 	assert!(fixture.run.context.events().any(|event| matches!(
 		event,
-		ContextEvent::GoalFeedback { instruction } if instruction.contains("Tasks not started: T1, T2")
+		ContextEvent::GoalFeedback { notice: GoalNotice::TasksNotStarted { tasks, .. } } if tasks == &["T1", "T2"]
 	)));
 
 	// A second tool-less end with the same state is not told again.
@@ -9724,4 +11546,350 @@ async fn a_team_wait_without_news_keeps_its_first_ceiling(mut fixture: Fixture) 
 	assert!(fixture.run.recovery.team_wait);
 	let (event, _) = last_write(&fixture);
 	assert_eq!(event, "execution.waiting_for_team");
+}
+
+/// #2008: a team and a single hand-over share one event cursor, so each end
+/// is consumed when it arrives and leaves the other watched.
+#[rstest]
+#[case::member(false)]
+#[case::handoff(true)]
+#[tokio::test]
+async fn mixed_wait_keeps_the_unfinished_watch(
+	mut fixture: Fixture,
+	#[case] handoff_finished: bool,
+) {
+	let member = Uuid::new_v4();
+	let child = Uuid::new_v4();
+	let finished = if handoff_finished { child } else { member };
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	fixture.run.recovery.team_wait = true;
+	fixture.run.recovery.team_tasks = vec![member];
+	fixture.run.recovery.handoff_task = Some(child);
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+		wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+		cursor: 2,
+		resume: ResumeState::Thinking(ThinkingState::default()),
+	}));
+	fixture
+		.backend
+		.0
+		.workspace_events
+		.lock()
+		.unwrap()
+		.push(ThreadEvent {
+			thread_id: None,
+			completion_message_id: None,
+			generation: 3,
+			task_id: finished,
+			status: "FAILED".into(),
+			outcome: None,
+			outcome_reason: None,
+			duty_event: None,
+		});
+
+	advance_sources(&mut fixture).await.unwrap();
+
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.resumed");
+	assert!(matches!(saved.state, RunState::Thinking(_)));
+	assert_eq!(saved.recovery.team_wait, handoff_finished);
+	assert_eq!(
+		saved.recovery.team_tasks,
+		if handoff_finished {
+			vec![member]
+		} else {
+			vec![]
+		}
+	);
+	assert_eq!(
+		saved.recovery.handoff_task,
+		(!handoff_finished).then_some(child)
+	);
+	assert_eq!(saved.recovery.thread_event_cursor, Some(3));
+	assert!(saved.context.events().any(|event| matches!(event,
+		ContextEvent::Evidence { items } if items.iter().any(|item|
+			item.content[0]["task_id"] == json!(finished) && item.content[0]["status"] == "FAILED")
+	)));
+}
+
+/// #2008: the hand-over ends in the first of two pages, before Duty events.
+#[rstest]
+#[tokio::test]
+async fn an_early_handoff_end_is_consumed_before_the_cursor_passes_it(mut fixture: Fixture) {
+	let member = Uuid::new_v4();
+	let child = Uuid::new_v4();
+	fixture.run.recovery.team_wait = true;
+	fixture.run.recovery.team_tasks = vec![member];
+	fixture.run.recovery.handoff_task = Some(child);
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+		wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+		cursor: 0,
+		resume: ResumeState::Thinking(ThinkingState::default()),
+	}));
+	fixture
+		.backend
+		.0
+		.workspace_events
+		.lock()
+		.unwrap()
+		.extend((1..=33).map(|generation| {
+			ThreadEvent {
+				thread_id: None,
+				completion_message_id: None,
+				generation,
+				task_id: if generation == 1 { child } else { Uuid::nil() },
+				status: if generation == 1 {
+					"COMPLETED"
+				} else {
+					"duty_event"
+				}
+				.into(),
+				outcome: None,
+				outcome_reason: None,
+				duty_event: (generation > 1)
+					.then(|| json!({"kind":"duty_event","number":generation})),
+			}
+		}));
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.recovery.handoff_task, None);
+	assert_eq!(fixture.run.recovery.thread_event_cursor, Some(32));
+	assert!(fixture.run.recovery.wait_continuation.is_some());
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.recovery.thread_event_cursor, Some(33));
+	assert!(fixture.run.recovery.wait_continuation.is_none());
+}
+
+#[rstest]
+#[tokio::test]
+async fn wait_filter_drains_snapshot_across_restarts_with_input(mut fixture: Fixture) {
+	let member = Uuid::new_v4();
+	let child = Uuid::new_v4();
+	fixture.run.recovery.team_wait = true;
+	fixture.run.recovery.team_tasks = vec![member];
+	fixture.run.recovery.handoff_task = Some(child);
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+		wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+		cursor: 0,
+		resume: ResumeState::Thinking(ThinkingState::default()),
+	}));
+	let event = |generation| ThreadEvent {
+		generation,
+		thread_id: None,
+		completion_message_id: None,
+		task_id: match generation {
+			1 => member,
+			2 => child,
+			_ => Uuid::nil(),
+		},
+		status: match generation {
+			1 => "COMPLETED",
+			2 => "context_retry_exhausted",
+			_ => "duty_event",
+		}
+		.into(),
+		outcome: None,
+		outcome_reason: None,
+		duty_event: (generation > 2).then(|| json!({"kind":"duty_event","number":generation})),
+	};
+	fixture
+		.backend
+		.0
+		.workspace_events
+		.lock()
+		.unwrap()
+		.extend((1..=65).map(event));
+	fixture.backend.add_input("Please check the transcription.");
+	for cursor in [32, 64, 65] {
+		advance_sources(&mut fixture).await.unwrap();
+		assert_eq!(fixture.run.recovery.thread_event_cursor, Some(cursor));
+		assert_eq!(fixture.run.recovery.handoff_task, Some(child));
+		assert_eq!(fixture.run.recovery.team_wait, cursor < 65);
+		if cursor < 65 {
+			let pending = fixture.run.stored_pending().unwrap();
+			assert!(
+				pending["requires"]
+					.as_array()
+					.unwrap()
+					.contains(&json!("wait_continuation"))
+			);
+			(fixture.run.state, fixture.run.recovery) =
+				aidash_domain::run_state::decode(fixture.run.phase(), pending).unwrap();
+			let page = fixture.run.recovery.wait_continuation.as_ref().unwrap();
+			assert_eq!(
+				page.filter,
+				WaitFilter::TeamTasks {
+					tasks: vec![member, child]
+				}
+			);
+			assert_eq!((page.next_cursor, page.upper_bound_gen), (cursor, 65));
+			if cursor == 32 {
+				fixture
+					.backend
+					.0
+					.workspace_events
+					.lock()
+					.unwrap()
+					.push(event(66));
+			}
+		}
+	}
+	assert!(fixture.run.recovery.wait_continuation.is_none());
+	assert!(fixture.run.recovery.team_tasks.is_empty());
+	let mut changes: Vec<&Value> = Vec::new();
+	for event in fixture.run.context.events() {
+		if let ContextEvent::Evidence { items } = event {
+			for item in items.iter().filter(|item| item.key == "thread_events") {
+				changes.extend(item.content.as_array().unwrap());
+			}
+		}
+	}
+	assert_eq!(changes.len(), 65);
+	assert_eq!(changes[0]["task_id"], json!(member));
+	assert_eq!(changes[1]["status"], "context_retry_exhausted");
+	for (i, change) in changes.iter().enumerate().skip(2) {
+		assert_eq!(change["number"], i + 1);
+	}
+}
+
+#[rstest]
+#[case::bound(true, json!(["process_list"]))]
+#[case::not_bound(false, Value::Null)]
+fn a_result_offers_a_way_forward_only_when_the_run_has_the_tool(
+	fixture: Fixture,
+	#[case] bound: bool,
+	#[case] available: Value,
+) {
+	// Arrange
+	let mut tools: Tools = BTreeMap::new();
+	if bound {
+		tools.insert("process_list".into(), Advertised::builtin("process_list"));
+	}
+	let missing =
+		aidash_domain::capabilities::faults::PodFault::ProcessUnavailable { id: "p1".into() };
+	let outcome =
+		boundary::Outcome::Refused(aidash_domain::agent_result::AgentResult::rejected(&missing));
+	let tool = Advertised::builtin("process_log");
+
+	// Act
+	let envelope = outcome
+		.envelope(
+			tool.as_ref(),
+			true,
+			false,
+			Duration::ZERO,
+			&fixture.run,
+			&tools,
+			false,
+		)
+		.unwrap();
+
+	// Assert
+	assert_eq!(envelope["error"]["available"], available);
+}
+
+fn provider_wait() -> aidash_application::recovery::DependencyWait {
+	let now = chrono::Utc::now();
+	aidash_application::recovery::DependencyWait {
+		service: "Provider".into(),
+		reason: "plan_allowance".into(),
+		asked: None,
+		outage_id: None,
+		probes: true,
+		started_at: now,
+		next_try: now + chrono::Duration::hours(1),
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn pre_dispatch_outage_blocks_main_inference_without_recording_usage_or_attempts(
+	mut fixture: Fixture,
+) {
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.scoped = true;
+	*state.admit_wait.lock().unwrap() = Some(provider_wait());
+
+	let err = advance_sources(&mut fixture).await.unwrap_err();
+	assert!(
+		matches!(&err, Error::Port(source) if source.is::<aidash_application::recovery::ProviderAdmissionWait>()),
+		"{err:?}"
+	);
+	assert!(fixture.backend.0.usage.lock().unwrap().is_empty());
+	assert!(fixture.backend.0.attempts.lock().unwrap().is_empty());
+	let calls = calls(&fixture);
+	assert!(calls.contains(&"provider.admit"), "{calls:?}");
+	assert!(calls.contains(&"reservation.abort"), "{calls:?}");
+	assert!(!calls.contains(&"usage.dispatch"), "{calls:?}");
+	assert!(!calls.contains(&"inference.start"), "{calls:?}");
+	assert_eq!(
+		calls
+			.iter()
+			.filter(|call| **call == "visibility.resume")
+			.count(),
+		calls
+			.iter()
+			.filter(|call| **call == "visibility.suspend")
+			.count(),
+		"{calls:?}"
+	);
+	assert!(!calls.contains(&"provider.infer"), "{calls:?}");
+	assert!(!calls.contains(&"reservation.settle"), "{calls:?}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn pre_dispatch_outage_blocks_summary_stage_without_compaction_or_usage_dispatch(
+	mut fixture: Fixture,
+) {
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.scoped = true;
+	state.context_policy = Some(recovery_policy(true));
+	*state.summary_text.lock().unwrap() = Some(valid_summary());
+	thinking_with_history(&mut fixture, 40);
+	*fixture.backend.0.admit_wait.lock().unwrap() = Some(provider_wait());
+
+	let err = advance_sources(&mut fixture).await.unwrap_err();
+	assert!(
+		matches!(&err, Error::Port(source) if source.is::<aidash_application::recovery::ProviderAdmissionWait>()),
+		"{err:?}"
+	);
+	assert!(
+		fixture
+			.backend
+			.0
+			.compaction_attempts
+			.lock()
+			.unwrap()
+			.is_empty()
+	);
+	assert!(fixture.backend.0.usage.lock().unwrap().is_empty());
+	assert!(fixture.backend.0.attempts.lock().unwrap().is_empty());
+	let calls = calls(&fixture);
+	assert!(calls.contains(&"provider.admit"), "{calls:?}");
+	assert!(!calls.contains(&"compaction.begin"), "{calls:?}");
+	assert!(!calls.contains(&"usage.dispatch"), "{calls:?}");
+	assert!(!calls.contains(&"reservation.admit"), "{calls:?}");
+	assert!(!calls.contains(&"summarizer.infer"), "{calls:?}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn pre_dispatch_persistence_failure_releases_admission_permit_and_aborts_reservation(
+	mut fixture: Fixture,
+) {
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.scoped = true;
+	state.fail_usage_dispatch = true;
+
+	let err = advance_sources(&mut fixture).await.unwrap_err();
+	assert!(matches!(err, Error::Unavailable(_)), "{err:?}");
+	let calls = calls(&fixture);
+	assert!(calls.contains(&"provider.admit"), "{calls:?}");
+	assert!(calls.contains(&"usage.dispatch"), "{calls:?}");
+	assert!(calls.contains(&"provider.release"), "{calls:?}");
+	assert!(calls.contains(&"reservation.abort"), "{calls:?}");
+	assert!(!calls.contains(&"inference.start"), "{calls:?}");
+	assert!(!calls.contains(&"provider.infer"), "{calls:?}");
 }

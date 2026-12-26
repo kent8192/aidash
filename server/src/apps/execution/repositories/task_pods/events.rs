@@ -4,6 +4,7 @@ use super::*;
 use crate::apps::execution::models::task_pods::LayerStintEnd;
 use crate::database::sweep;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+use aidash_domain::capabilities::operations::projection::ACTIVE_OPERATION_STATES;
 use aidash_domain::scratch::lifecycle::WAIT_WARNING;
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait as _, Func, JoinType, Order, PostgresQueryBuilder, Query,
@@ -13,8 +14,6 @@ use reinhardt::query::{
 /// Slots taken per pass of each feed.
 pub(super) const BATCH: u64 = 32;
 const ENDED_TASKS: [&str; 4] = ["COMPLETED", "CANCELLED", "ABANDONED", "FAILED"];
-/// Background processes that still run.
-const ACTIVE_OPERATIONS: [&str; 4] = ["prepared", "submitted", "running", "cancelling"];
 
 fn scope() -> TenancyScope {
 	TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance)
@@ -25,9 +24,14 @@ pub(crate) async fn deliver(store: &Store) -> Result<()> {
 	let _pass = sweep::Pass::start("layer_events");
 	let ended = drain(store, Feed::Tasks).await;
 	let stints = drain(store, Feed::Stints).await;
-	// An upload may have committed just before the server stopped.
-	let folds = drain(store, Feed::Folds).await;
-	ended.and(stints).and(folds)
+	ended.and(stints)
+}
+
+/// Fold the completed Layers whose inputs are ready. A Fold reads and writes
+/// blobs for as long as the storage takes, so only [`fold::worker`] runs this.
+pub(super) async fn folds(store: &Store) -> Result<()> {
+	let _pass = sweep::Pass::start("layer_folds");
+	drain(store, Feed::Folds).await
 }
 
 /// Unlocked discovery only. The owner must recheck every required row.
@@ -122,13 +126,19 @@ impl Feed {
 				(
 					Query::select()
 						.from_as("execution_task_layers", "c")
-						.and_where(Expr::col("fold_pending").eq(true))
+						.and_where(Expr::col(("c", "fold_pending")).eq(true))
 						.and_where(
 							Condition::any()
-								.add(Expr::col("id").in_subquery(saved))
-								.add(Expr::col("has_volume").eq(false))
-								.add(Expr::col("discarded").eq(true)),
+								.add(Expr::col(("c", "id")).in_subquery(saved))
+								.add(Expr::col(("c", "has_volume")).eq(false))
+								.add(Expr::col(("c", "discarded")).eq(true)),
 						)
+						.and_where(
+							Condition::any()
+								.add(Expr::col(("c", "discarded")).eq(true))
+								.add(Expr::not_exists(unbuilt_tree())),
+						)
+						.and_where(Expr::not_exists(unfolded_child()))
 						.to_owned(),
 					"last_active_at",
 					"id",
@@ -136,6 +146,64 @@ impl Feed {
 			}
 		}
 	}
+}
+
+/// The checkpoint whose tree the Fold of Layer `c` reads (`inherit::choose`),
+/// while that tree is being built or waits for storage. The Materializer
+/// wakes the Fold workers once the tree is settled, so picking the Layer up
+/// before would only take a slot of the batch.
+fn unbuilt_tree() -> SelectStatement {
+	let selectable = |row: &'static str| {
+		Condition::all()
+			.add(Expr::col((row, "layer_id")).equals(("c", "id")))
+			.add(Expr::col((row, "state")).eq("saved"))
+			.add(Expr::col((row, "digest")).is_not_null())
+			.add(
+				Condition::any()
+					.add(Expr::col(("c", "has_volume")).eq(true))
+					.add(Expr::col(("c", "restore")).is_null())
+					.add(Expr::col((row, "digest")).equals(("c", "restore"))),
+			)
+	};
+	Query::select()
+		.expr(Expr::value(1))
+		.from_as("execution_layer_checkpoints", "k")
+		.and_where(selectable("k"))
+		.and_where(Expr::col(("k", "materialization_state")).is_in(["pending", "quota_blocked"]))
+		.and_where(Expr::not_exists(
+			Query::select()
+				.expr(Expr::value(1))
+				.from_as("execution_layer_checkpoints", "newer")
+				.and_where(selectable("newer"))
+				.and_where(Expr::col(("newer", "position")).gt(Expr::col(("k", "position"))))
+				.to_owned(),
+		))
+		.to_owned()
+}
+
+/// A completed child of Layer `c`'s Task whose own Fold is pending: the
+/// parent's Fold waits for its result (`fold::unfolded_children`).
+fn unfolded_child() -> SelectStatement {
+	Query::select()
+		.expr(Expr::value(1))
+		.from_as("tasks", "child")
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(
+				Alias::new("execution_task_layers"),
+				Alias::new("child_layer"),
+			),
+			Condition::all()
+				.add(Expr::col(("child_layer", "task_id")).equals(("child", "id")))
+				.add(
+					Expr::col(("child_layer", "scratch_space_id"))
+						.equals(("c", "scratch_space_id")),
+				),
+		)
+		.and_where(Expr::col(("child", "parent_id")).equals(("c", "task_id")))
+		.and_where(Expr::col(("child", "status")).eq("COMPLETED"))
+		.and_where(Expr::col(("child_layer", "fold_pending")).eq(true))
+		.to_owned()
 }
 
 async fn drain(store: &Store, feed: Feed) -> Result<()> {
@@ -158,6 +226,9 @@ async fn drain(store: &Store, feed: Feed) -> Result<()> {
 					sweep::attempt("layer_stint", item.id, end_stint(store, item)).await
 				}
 				Feed::Folds => {
+					let Some(_folding) = fold::Folding::start(item.id) else {
+						continue;
+					};
 					sweep::attempt(
 						"layer_fold",
 						item.id,
@@ -219,7 +290,7 @@ pub(super) async fn stop_at(
 				Expr::col(("r", "id")).equals(("o", "run_id")),
 			)
 			.and_where(Expr::col(("r", "task_id")).eq(Expr::value(task)))
-			.and_where(Expr::col(("o", "state")).is_in(ACTIVE_OPERATIONS))
+			.and_where(Expr::col(("o", "state")).is_in(ACTIVE_OPERATION_STATES))
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_all(&mut *tx)
@@ -268,16 +339,22 @@ async fn end_task(store: &Store, item: Candidate) -> Result<()> {
 async fn end_stint(store: &Store, item: Candidate) -> Result<()> {
 	let mut tx = store.control_pool.begin(&scope()).await?;
 	let rows = lifecycle::load(&mut tx, item.owner).await?;
-	let Some(head) = LayerStintEnd::objects()
-		.filter(LayerStintEnd::field_layer_id().eq(item.owner))
-		.order_by(&["ended_at", "id"])
-		.limit(1)
-		.select_for_update()
-		.nowait()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
+	let Some(head) = crate::database::lock_order::queries::query_optional_model::<LayerStintEnd>(
+		&mut *tx,
+		crate::database::lock_order::LockResource::ExecutionLayerStintEnds,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(LayerStintEnd::table_name()))
+			.and_where(reinhardt::query::Expr::col("layer_id").eq(Expr::value(item.owner)))
+			.order_by("ended_at", reinhardt::query::Order::Asc)
+			.order_by("id", reinhardt::query::Order::Asc)
+			.limit(1)
+			.to_owned(),
+	)
+	.await?
 	else {
 		return Ok(());
 	};

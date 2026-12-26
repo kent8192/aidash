@@ -3,7 +3,7 @@ use crate::{apps::identity::services::access::Access, store::Store};
 use aidash_application::{Result, ports::threads::mutations::ThreadMutations};
 use aidash_domain::{
 	NewTask, Task, Thread,
-	deliverable::{CorrectionRequest, ExternalAgentFindingsRequest},
+	deliverable::{Correction, ExternalAgentFindingsRequest},
 	nodes::NodeName,
 	policy::Resource,
 };
@@ -106,7 +106,7 @@ impl ThreadMutations for NativeMutations<'_> {
 	}
 	async fn related_tasks(&mut self, thread: Uuid, input: &NewTask) -> Result<()> {
 		self.access.related_tasks(thread, input).await?;
-		let correction = CorrectionRequest::from_requirements(&input.requirements)?;
+		let correction = Correction::from_requirements(&input.requirements)?;
 		let extraction = ExternalAgentFindingsRequest::from_requirements(&input.requirements)?;
 		if (correction.is_some() || extraction.is_some())
 			&& (self.access.read_run.is_some()
@@ -115,12 +115,12 @@ impl ThreadMutations for NativeMutations<'_> {
 					&self.access.snapshot.bundle,
 					&self.access.identity.subject,
 				)) {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		if let Some(correction) = correction {
-			super::corrections::source(self.access, thread, &correction).await?;
-			crate::apps::drives::repository::correction_files(self.access, &correction, None)
-				.await?;
+			super::corrections::admit(self.access, thread, input, &correction).await?;
 		}
 		if let Some(extraction) = extraction {
 			crate::apps::execution::services::external_agent_history::findings_source(
@@ -139,9 +139,15 @@ impl ThreadMutations for NativeMutations<'_> {
 		created_by: &str,
 		key: Option<&str>,
 	) -> Result<Task> {
-		if CorrectionRequest::from_requirements(&input.requirements)?.is_some()
-			|| ExternalAgentFindingsRequest::from_requirements(&input.requirements)?.is_some()
-		{
+		if let Some(correction) = Correction::from_requirements(&input.requirements)? {
+			let task = self
+				.store
+				.create_cited_task_in(&mut self.access.tx, thread, input, created_by, key)
+				.await?;
+			super::corrections::record_taint(self.access, self.store, &task, &correction).await?;
+			return Ok(task);
+		}
+		if ExternalAgentFindingsRequest::from_requirements(&input.requirements)?.is_some() {
 			return self
 				.store
 				.create_cited_task_in(&mut self.access.tx, thread, input, created_by, key)

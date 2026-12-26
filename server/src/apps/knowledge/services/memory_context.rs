@@ -1,32 +1,7 @@
-//! Every inference receives bounded Home memory with exact role and source provenance.
-use super::native_memory::{self as memory, Action, Operation, Outcome};
-use crate::apps::knowledge::repositories::{access::Lease, bindings, native_memory as repository};
-use crate::{
-	Error, Result,
-	domain::{Run, Task},
-	registry::AgentConfig,
-	store::Store,
-};
-use aidash_domain::registry::EntityRef;
-use aidash_domain::{context::sources::RetrievalKey, memory::*, semantic::InputRead};
+//! The memory part of a Run's semantic context, and the revisions that context rests on.
+use crate::apps::knowledge::repositories::access::Lease;
+use crate::{Error, Result, domain::Run, store::Store};
 use serde_json::{Value, json};
-
-/// Every declaration for the same exact bank/provider contributes its cap.
-pub(super) fn declare_bank(
-	declared: &mut Vec<(Bank, EntityRef, usize)>,
-	bank: Bank,
-	provider: EntityRef,
-	tokens: usize,
-) {
-	if let Some((_, _, limit)) = declared
-		.iter_mut()
-		.find(|(other, bound, _)| other == &bank && bound == &provider)
-	{
-		*limit = (*limit).min(tokens);
-	} else {
-		declared.push((bank, provider, tokens));
-	}
-}
 
 /// Leave enough room for the combined envelope and a complete minimal status.
 /// Reserve both null placeholders conservatively before ordinary retrieval.
@@ -35,222 +10,17 @@ pub(crate) fn thread_budget(budget: usize) -> Result<usize> {
 	Ok(budget.saturating_sub(framing))
 }
 
-pub(crate) struct Context {
-	value: Option<Value>,
-}
-impl Context {
-	fn status(value: Option<Value>) -> Self {
-		Self { value }
-	}
-}
-
-/// When supplied, the Retrieval Key is the recall operation boundary
-/// itself, without step or Run revision, so a re-retrieval under the same key
-/// replays the same recall operation and envelope bytes.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn retrieve(
-	store: &Store,
-	lease: &mut Lease<'_>,
-	run: &Run,
-	task: &Task,
-	inputs: &[(InputRead, String)],
-	budget: usize,
-	agent: &AgentConfig,
-	key: Option<&RetrievalKey>,
-) -> Result<Context> {
-	if !run.is_local(store.deployment.as_str()) {
-		return Err(Error::Forbidden);
-	}
-	// Built-in Memory recalls once at Run start, never per step (#852).
-	if agent.memory.as_ref().is_none_or(|memory| {
-		memory.id == aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
-	}) || !aidash_domain::tool::contract::AgentFlag::MemoryRead.permitted(agent)
-	{
-		return Ok(Context::status(bounded_status("disabled", budget)?));
-	}
-	let primary_automatic = !run
-		.context
-		.binding_snapshot
-		.as_ref()
-		.is_some_and(|snapshot| {
-			snapshot.bindings.iter().any(|binding| {
-				binding.excluded_reason.is_none()
-					&& binding.definition.kind == "memory"
-					&& agent.memory.as_ref() == Some(&binding.identity.local())
-					&& binding
-						.definition
-						.config
-						.get("context_source")
-						.and_then(|value| {
-							serde_json::from_value::<
-								aidash_domain::context::source::SourceDeclaration,
-							>(value.clone())
-							.ok()
-						})
-						.is_some_and(|declaration| {
-							matches!(
-								declaration.pin,
-								aidash_domain::context::source::PinPolicy::OnDemand
-							)
-						})
-			})
-		});
-	// This branch precedes bank binding, source authorization and provider I/O.
-	if !primary_automatic && agent.sources.is_empty() {
-		return Ok(Context::status(None));
-	}
-	crate::apps::execution::services::task_evidence::record(lease.tx(), run, task).await?;
-	let binding = bindings::load(lease.tx(), &run.metadata())
-		.await?
-		.ok_or_else(|| {
-			Error::Conflict("enabled memory requires a Home-issued participant".into())
-		})?;
-	if agent.memory.as_ref() != Some(&binding.provider) {
-		return Err(Error::Conflict("Run memory definition changed".into()));
-	}
-	let mut declared = if primary_automatic {
-		vec![(binding.bank.clone(), binding.provider.clone(), budget)]
-	} else {
-		vec![]
-	};
-	for reference in &agent.sources {
-		let entry = memory::definition(lease, &binding.bank.tenant, reference, "source").await?;
-		let source: SourceConfig = serde_json::from_value(entry.config.clone())?;
-		if let Some(access) = lease.access() {
-			access.track_registry(&[entry]).await?;
-		}
-		if source.max_tokens == 0 {
-			return Err(Error::Invalid(
-				"memory Source needs a finite token budget".into(),
-			));
-		}
-		let mut bank = binding.bank.clone();
-		if source.scope == SourceScope::Thread {
-			bank.participant = None;
-		}
-		declare_bank(&mut declared, bank, source.memory, source.max_tokens);
-	}
-	let query = aidash_application::execution::semantic_context::query_material(
-		run,
-		task,
-		inputs,
-		aidash_domain::context::source::MAX_SOURCE_BYTES,
-	)?
-	.text;
-	let boundary = match key {
-		Some(key) => serde_json::to_value(key)?,
-		None => {
-			json!({"task_revision":task.revision,"inputs":inputs.iter().map(|(read,_)|read).collect::<Vec<_>>(),"step":run.step,"run_revision":run.revision})
-		}
-	};
-	let mut delivered = Vec::new();
-	let mut envelope =
-		json!({"home":store.deployment,"binding":binding,"boundary":boundary,"banks":[]});
-	// UTF-8 bytes are the declared conservative tokenizer's token upper bound.
-	// Count wrappers, identity, roles and complete source envelopes as well.
-	for (ordinal, (bank, provider, declared_tokens)) in declared.into_iter().enumerate() {
-		memory::scope(store, lease, &bank, "memory.read").await?;
-		memory::bank_provider(lease, &bank, &provider).await?;
-		let policy = memory::policy(lease, &bank.tenant, &provider).await?;
-		let roles = json!({"extraction":policy.extraction,"derivation":policy.derivation,"reflection":policy.reflection,"embedding":policy.embedding,"reranker":policy.reranker,"tokenizer":policy.tokenizer});
-		let mut dependencies =
-			vec![memory::definition(lease, &bank.tenant, &provider, "memory").await?];
-		for (reference, kind) in policy.role_references() {
-			dependencies.push(memory::definition(lease, &bank.tenant, reference, kind).await?);
-		}
-		if let Some(access) = lease.access() {
-			access.track_memory_registry(&dependencies).await?;
-		}
-		let tokenizer: TokenizerConfig = serde_json::from_value(
-			memory::definition(lease, &bank.tenant, &policy.tokenizer, "tokenizer")
-				.await?
-				.config,
-		)?;
-		match tokenizer {
-			TokenizerConfig::Utf8UpperBound => {}
-		}
-		let placeholder =
-			json!({"bank":bank,"provider":provider,"roles":roles,"recall":{"status":"no_space"}});
-		let mut trial = envelope.clone();
-		trial["banks"]
-			.as_array_mut()
-			.unwrap()
-			.push(placeholder.clone());
-		let overhead = serde_json::to_vec(&trial)?.len();
-		if overhead > budget {
-			if ordinal == 0 {
-				return Ok(Context::status(bounded_status("no_space", budget)?));
-			}
-			break;
-		}
-		let available = budget - overhead;
-		let max_tokens = available
-			.min(declared_tokens)
-			.min(policy.bounds.max_context_tokens);
-		let recall = if max_tokens == 0 {
-			Recall::NoSpace
-		} else if repository::bank_id(lease, &bank, false).await?.is_none() {
-			Recall::Empty
-		} else {
-			let limited_query = RecallQuery {
-				text: bounded_query(&query, policy.bounds.max_input_bytes).to_owned(),
-				time: None,
-				kinds: vec![],
-				max_tokens,
-			};
-			let key = serde_json::to_string(
-				&json!({"purpose":"inference-memory","boundary":boundary,"provider":provider,"bank":bank,"query":limited_query}),
-			)?;
-			let result = memory::operate_staged(
-				store,
-				lease,
-				Operation {
-					operation_id: memory::request_id(run.id, &key)?,
-					provider: provider.clone(),
-					bank: bank.clone(),
-					action: Action::Recall {
-						query: limited_query,
-					},
-				},
-				Some(run.id),
-				&mut delivered,
-			)
-			.await?;
-			let Outcome::Recall(recall) = result else {
-				return Err(Error::SemanticUnavailable);
-			};
-			recall
-		};
-		let item = json!({"bank":bank,"provider":provider,"roles":roles,"recall":recall});
-		envelope["banks"].as_array_mut().unwrap().push(item);
-		if serde_json::to_vec(&envelope)?.len() > budget {
-			return Err(Error::SemanticUnavailable);
-		}
-	}
-	Ok(Context {
-		value: Some(envelope),
-	})
-}
-
-/// Journal once after every Bank and the combined delivery envelope have succeeded.
-pub(crate) async fn complete(
-	_lease: &mut Lease<'_>,
-	_run: &Run,
-	semantic: Option<Value>,
-	memory: Context,
-	budget: usize,
-) -> Result<Option<Value>> {
-	let output = combine(semantic, memory.value, budget)?;
-
-	Ok(output)
+/// Put the Thread's context into the envelope every step has. A Run recalls from
+/// Built-in Memory once at its start and by its tools, never per step (#852), so
+/// the memory part only says so.
+pub(crate) fn envelope(semantic: Option<Value>, budget: usize) -> Result<Option<Value>> {
+	let reserved = serde_json::to_vec(&json!({"thread":semantic,"memory":null}))?.len();
+	let memory = bounded_status("disabled", budget.saturating_sub(reserved))?;
+	combine(semantic, memory, budget)
 }
 
 /// Preserve existing Thread context and include all wrapper bytes in the cap.
-pub(crate) fn combine(
-	semantic: Option<Value>,
-	memory: Option<Value>,
-	budget: usize,
-) -> Result<Option<Value>> {
+fn combine(semantic: Option<Value>, memory: Option<Value>, budget: usize) -> Result<Option<Value>> {
 	let Some(memory) = memory else {
 		return Ok(semantic);
 	};
@@ -275,14 +45,6 @@ pub(crate) fn combine(
 
 /// Truncate only the retrieval query; source identity and accepted-input revisions
 /// remain complete in the envelope. UTF-8 characters are never split.
-fn bounded_query(text: &str, limit: usize) -> &str {
-	let mut end = text.len().min(limit);
-	while !text.is_char_boundary(end) {
-		end -= 1;
-	}
-	&text[..end]
-}
-
 fn bounded_status(status: &str, budget: usize) -> Result<Option<Value>> {
 	let value = json!({"status": status});
 	if serde_json::to_vec(&value)?.len() > budget {
@@ -348,7 +110,7 @@ pub(crate) trait CorpusReads: Send {
 }
 impl CorpusReads for crate::database::native::InScope<'_> {
 	fn executor(&mut self) -> impl crate::database::native::Executor + '_ {
-		*self
+		self.reborrow()
 	}
 }
 impl<T: reinhardt::db::backends::TransactionExecutor + ?Sized> CorpusReads for &mut T {
@@ -443,12 +205,7 @@ async fn corpus_reads(
 mod tests;
 
 /// Recovered source observations retain current authority and canonical revisions.
-pub(crate) async fn recheck(
-	store: &Store,
-	lease: &mut Lease<'_>,
-	run: &Run,
-	observed: &Value,
-) -> Result<()> {
+pub(crate) async fn recheck(store: &Store, lease: &mut Lease<'_>, observed: &Value) -> Result<()> {
 	let thread = observed.get("thread").unwrap_or(observed);
 	// A partial result of an incomplete index carries real matches, so it is
 	// rechecked like a complete one; only the outage marker holds no reads.
@@ -459,76 +216,12 @@ pub(crate) async fn recheck(
 		)
 		.await?;
 	}
+	// A step stored before the Unit store was retired (ADR 0242) may hold recalled
+	// Units, which nothing can authorize again.
 	if observed["memory"]["banks"].is_array() {
-		for bank in observed["memory"]["banks"].as_array().into_iter().flatten() {
-			for item in bank["recall"]["units"].as_array().into_iter().flatten() {
-				let unit: Unit = serde_json::from_value(item.clone())?;
-				current_unit(store, lease, run, &unit).await?;
-			}
-		}
-
-		// Lost authority keeps the generic authority pause (ADR 0013); any other
-		// cause pauses with its exact semantic reason, never a re-retrieval.
-		match super::super::repositories::memory_reads::invalidity(lease, run.id).await? {
-			None => {}
-			Some(crate::semantic::remote::Failure::Authority) => return Err(Error::Forbidden),
-			Some(failure) => return Err(Error::RemoteSemantic(failure)),
-		}
-	}
-	Ok(())
-}
-
-pub(crate) async fn current_unit(
-	store: &Store,
-	lease: &mut Lease<'_>,
-	run: &Run,
-	unit: &Unit,
-) -> Result<()> {
-	super::native_memory::scope(store, lease, &unit.bank, "memory.read").await?;
-	let current = super::super::repositories::units::load(lease, unit.id, false).await?;
-	if current.as_ref() != Some(unit) || !unit.visible() {
 		return Err(Error::RemoteSemantic(
 			crate::semantic::remote::Failure::Invalidated,
 		));
-	}
-	// A bank without settings is the initial Built-in Memory bank. Its Units
-	// still need the requester's Thread read; only an explicitly non-built-in
-	// settings row may skip the check.
-	let settings = super::super::repositories::bank_settings::get(lease, &unit.bank).await?;
-	let provider = settings
-		.as_ref()
-		.map(|settings| settings.provider.clone())
-		.unwrap_or_else(|| aidash_domain::registry::EntityRef {
-			id: aidash_domain::registry::bindings::memory_defaults::MEMORY_ID.into(),
-			version: aidash_domain::registry::bindings::memory_defaults::VERSION.into(),
-		});
-	if provider.id == aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
-		&& provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION
-	{
-		let policy = memory::policy(lease, &unit.bank.tenant, &provider).await?;
-		super::super::repositories::sharing::require_unit(
-			lease,
-			unit,
-			&run.metadata(),
-			policy.bounds.max_graph_visits,
-		)
-		.await?;
-	}
-	Ok(())
-}
-/// Automatic retrieval stages Units, but does not attest they reached a model.
-/// Only exact final candidates at accepted inference enter #125's read journal.
-pub(crate) async fn accept(
-	store: &Store,
-	lease: &mut Lease<'_>,
-	run: &Run,
-	units: &[Unit],
-) -> Result<()> {
-	for unit in units {
-		current_unit(store, lease, run, unit).await?;
-	}
-	if !units.is_empty() {
-		super::super::repositories::memory_reads::record(lease, run.id, units).await?;
 	}
 	Ok(())
 }

@@ -23,7 +23,6 @@ pub(crate) async fn source_invalidated(
 	thread: Uuid,
 	source: &Source,
 ) -> crate::Result<bool> {
-	use crate::Error;
 	Ok(match source {
 		Source::Memory { .. } => false,
 		// The Area gate may hide an image without deleting it. Image sources have
@@ -34,41 +33,8 @@ pub(crate) async fn source_invalidated(
 				.await?
 				.is_none()
 		}
-		Source::Unit { id } => {
-			let unit = match super::units::load(lease, *id, false).await {
-				Ok(Some(unit)) => unit,
-				Ok(None) | Err(Error::Conflict(_)) => return Ok(true),
-				Err(error) => return Err(error),
-			};
-			if unit.bank.thread != thread {
-				return Ok(false);
-			}
-			match super::units::authorize(lease, &unit.bank, "memory.read").await {
-				Ok(()) => {}
-				Err(Error::Forbidden) => return Ok(false),
-				Err(error) => return Err(error),
-			}
-			if !unit.visible() {
-				return Ok(true);
-			}
-			match super::units::unexpired(lease, &unit).await {
-				Ok(policy) => match super::units::current(
-					lease,
-					thread,
-					&unit.content.evidence,
-					policy.bounds.max_graph_visits,
-				)
-				.await
-				{
-					Ok(()) | Err(Error::Forbidden) => false,
-					Err(Error::Conflict(_)) => true,
-					Err(error) => return Err(error),
-				},
-				Err(Error::Forbidden) => false,
-				Err(Error::Conflict(_)) => true,
-				Err(error) => return Err(error),
-			}
-		}
+		// Legacy Hindsight `memory_units` were retired in ADR 0241/0242 Stage 4.
+		Source::Unit { .. } => true,
 	})
 }
 
@@ -92,14 +58,12 @@ impl SemanticMemoryReadSession for Memory<'_, '_> {
 		&mut self,
 		run: Uuid,
 	) -> Result<Option<aidash_domain::semantic::Failure>> {
-		super::memory_reads::walk_invalidity(self.entries.lease, run)
+		super::memory_reads::invalidity(self.entries.lease, run)
 			.await
 			.map_err(Into::into)
 	}
 	async fn native_reads_visible(&mut self, run: Uuid) -> Result<bool> {
-		super::memory_reads::walk_visible(self.entries.lease, run)
-			.await
-			.map_err(Into::into)
+		Ok(self.native_invalidity(run).await?.is_none())
 	}
 	async fn permits(&mut self, entry: &Entry, action: &str) -> Result<bool> {
 		self.entries.permits(entry, action).await

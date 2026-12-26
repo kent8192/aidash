@@ -1,9 +1,11 @@
 //! Conducted admission and reference disclosure share the caller's transaction.
 use super::mutations::NativeMutations;
+use crate::apps::execution::repositories::settlement::terminal as terminal_port;
 use crate::apps::workspaces::models::Publisher;
 use crate::{Error, Result, authorization::access::Access};
 use aidash_domain::{
 	Message, Task, Thread,
+	settlement::AttemptEvidence,
 	threads::{
 		kanban::Ending,
 		references::{Reference, numbers},
@@ -12,6 +14,7 @@ use aidash_domain::{
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub(crate) async fn latest_root(access: &mut Access, id: Uuid) -> Result<Option<Task>> {
@@ -27,6 +30,33 @@ pub(crate) async fn latest_root(access: &mut Access, id: Uuid) -> Result<Option<
 	crate::database::query_as(&sql)
 		.fetch_optional(&mut **access.tx)
 		.await
+}
+
+/// [`latest_root`] of each of `threads`.
+pub(super) async fn latest_roots(
+	access: &mut Access,
+	threads: &[Uuid],
+) -> Result<BTreeMap<Uuid, Task>> {
+	if threads.is_empty() {
+		return Ok(BTreeMap::new());
+	}
+	let sql = Query::select()
+		.distinct_on([Alias::new("thread_id")])
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("tasks"))
+		.and_where(Expr::col("thread_id").is_in(threads.iter().copied().map(Expr::value)))
+		.and_where(Expr::col("parent_id").is_null())
+		.order_by(Alias::new("thread_id"), Order::Asc)
+		.order_by(Alias::new("created_at"), Order::Desc)
+		.order_by(Alias::new("id"), Order::Desc)
+		.to_string(PostgresQueryBuilder);
+	let roots: Vec<Task> = crate::database::query_as(&sql)
+		.fetch_all(&mut **access.tx)
+		.await?;
+	Ok(roots
+		.into_iter()
+		.map(|root| (root.thread_id, root))
+		.collect())
 }
 
 async fn reference(access: &mut Access, thread: &Thread, number: i64) -> Result<Reference> {
@@ -120,19 +150,24 @@ impl aidash_application::threads::mutations::ConductedAdmission for NativeMutati
 		)
 		.scalar_one(&mut **self.access.tx)
 		.await?;
-		let sql = Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("conducted"), true)
-			.value(Alias::new("node_readable"), readable)
-			.value(
-				Alias::new("reference_snapshots"),
-				serde_json::json!(snapshots),
-			)
-			.and_where(Expr::col("id").eq(Expr::value(thread.id)))
-			.to_string(PostgresQueryBuilder);
-		crate::database::native::query(&sql)
-			.execute(&mut **self.access.tx)
-			.await?;
+		crate::database::lock_order::execute_update_for_mode(
+			&mut **self.access.tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(thread.id)],
+			crate::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("conducted"), true)
+					.value(Alias::new("node_readable"), readable)
+					.value(
+						Alias::new("reference_snapshots"),
+						serde_json::json!(snapshots),
+					)
+					.and_where(Expr::col("id").eq(Expr::value(thread.id)));
+			},
+		)
+		.await?;
 		self.access.tx.forget_thread_owner(thread.id);
 		Ok(())
 	}
@@ -187,28 +222,153 @@ pub(crate) async fn read_only(
 		}))
 }
 
-/// Lock only conducted Threads here. Existing direct writers retain their
-/// original lock modes. Archive and reopening serialize on this same row.
-pub(crate) async fn closed(
-	tx: &mut crate::database::native::Transaction,
-	thread: Uuid,
-) -> Result<bool> {
-	let sql = Query::select()
+/// State returned by [`check`] so callers can avoid re-querying a plain Thread
+/// after acquiring higher-ranked locks in the same transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ThreadState {
+	Plain,
+	Open,
+	Closed,
+}
+
+/// The condition on a `threads` row for a conducted Thread or one inside a Card.
+pub(crate) fn is_conducted() -> reinhardt::query::SimpleExpr {
+	Expr::col("conducted")
+		.eq(true)
+		.or(Expr::col("card_thread_id").is_not_null())
+}
+
+fn conducted_query(thread: Uuid) -> reinhardt::query::SelectStatement {
+	// orm-query-exception: `lock_order` adds the row lock to this query
+	Query::select()
 		.columns(["closed_at", "archived_at", "deleted_at", "card_thread_id"].map(Alias::new))
 		.from(Alias::new("threads"))
 		.and_where(Expr::col("id").eq(Expr::value(thread)))
-		.and_where(
-			Expr::col("conducted")
-				.eq(true)
-				.or(Expr::col("card_thread_id").is_not_null()),
-		)
-		.lock(reinhardt::query::LockType::NoKeyUpdate)
-		.to_string(PostgresQueryBuilder);
-	let Some(row) = crate::database::native::query(&sql)
+		.and_where(is_conducted())
+		.to_owned()
+}
+
+/// The locked row of a conducted Thread, or none for a plain one. A caller
+/// that already checked the Thread's owner is refused instead of waiting,
+/// because the ownership row ranks after the Thread (ADR 0256).
+async fn locked_row(
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+) -> Result<Option<crate::database::native::Row>> {
+	use crate::database::lock_order::{
+		LockKey, LockMode, LockResource, is_held, late_in, query_optional,
+	};
+	let key = LockKey::Uuid(thread);
+	// A caller that shares a plain Thread has nothing to lock here, and asking
+	// for the stronger lock would be refused.
+	if is_held(tx, LockResource::Threads, &key, LockMode::Share)
+		&& !is_held(tx, LockResource::Threads, &key, LockMode::NoKeyUpdate)
+	{
+		let sql = conducted_query(thread).to_string(PostgresQueryBuilder);
+		let row = crate::database::native::query(&sql)
+			.fetch_optional(&mut **tx)
+			.await?;
+		if row.is_none() {
+			return Ok(None);
+		}
+	}
+	let keys = vec![key];
+	let behavior = late_in(&mut **tx, LockResource::Threads, &keys).await?;
+	query_optional(
+		&mut **tx,
+		LockResource::Threads,
+		keys,
+		LockMode::NoKeyUpdate,
+		behavior,
+		conducted_query(thread),
+		None,
+	)
+	.await
+}
+
+/// Waits for the Thread of a write before its owner is checked (ADR 0256). It
+/// says nothing about the Thread, so it may run before the caller is
+/// authorized. The write locks a plain Thread too, but only after that check,
+/// so this takes both kinds. Work that already holds a later lock, such as a
+/// Run's, takes only what [`check`] needs.
+pub(crate) async fn hold(
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+) -> Result<()> {
+	use crate::database::lock_order::{LockKey, LockMode, LockResource, is_held, late};
+	let key = LockKey::Uuid(thread);
+	if is_held(tx, LockResource::Threads, &key, LockMode::KeyShare)
+		|| late(tx, LockResource::Threads, &[key]).is_some()
+	{
+		return locked_row(tx, thread).await.map(|_| ());
+	}
+	crate::apps::workspaces::models::Thread::lock_for_authorization(&mut **tx, thread).await
+}
+
+/// Waits for the Thread that a row of `table` belongs to, if it is conducted.
+async fn hold_thread_of(
+	tx: &mut crate::database::native::Transaction,
+	table: &str,
+	id: Uuid,
+) -> Result<()> {
+	let thread: Option<Uuid> = crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("thread_id"))
+			.from(Alias::new(table))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?;
+	match thread {
+		Some(thread) => locked_row(tx, thread).await.map(|_| ()),
+		None => Ok(()),
+	}
+}
+
+pub(crate) async fn hold_of_task(
+	tx: &mut crate::database::native::Transaction,
+	task: Uuid,
+) -> Result<()> {
+	hold_thread_of(tx, "tasks", task).await
+}
+
+pub(crate) async fn hold_of_run(
+	tx: &mut crate::database::native::Transaction,
+	run: Uuid,
+) -> Result<()> {
+	hold_thread_of(tx, "task_executions", run).await
+}
+
+/// Lock only conducted Threads here. Existing direct writers retain their
+/// original lock modes. Archive and reopening serialize on this same row.
+pub(crate) async fn check(
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+) -> Result<ThreadState> {
+	let row = locked_row(tx, thread).await?;
+	state(tx, thread, row).await
+}
+
+/// [`check`] for what a page shows. No write follows, so nothing is locked.
+pub(crate) async fn shown(
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+) -> Result<ThreadState> {
+	let sql = conducted_query(thread).to_string(PostgresQueryBuilder);
+	let row = crate::database::native::query(&sql)
 		.fetch_optional(&mut **tx)
-		.await?
-	else {
-		return Ok(false);
+		.await?;
+	state(tx, thread, row).await
+}
+
+async fn state(
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+	row: Option<crate::database::native::Row>,
+) -> Result<ThreadState> {
+	let Some(row) = row else {
+		return Ok(ThreadState::Plain);
 	};
 	type Time = Option<chrono::DateTime<chrono::Utc>>;
 	if row.try_get::<Time>("deleted_at")?.is_some() {
@@ -221,7 +381,18 @@ pub(crate) async fn closed(
 	if row.try_get::<Option<Uuid>>("card_thread_id")?.is_some() && read_only(tx, thread).await? {
 		return Err(Error::Conflict("This nested Thread is read-only.".into()));
 	}
-	Ok(closed)
+	Ok(if closed {
+		ThreadState::Closed
+	} else {
+		ThreadState::Open
+	})
+}
+
+pub(crate) async fn closed(
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+) -> Result<bool> {
+	Ok(matches!(check(tx, thread).await?, ThreadState::Closed))
 }
 
 /// Some metadata writes share the message.create permission. Only the message
@@ -299,7 +470,9 @@ pub(crate) async fn decide_reopen(
 ) -> Result<()> {
 	access.require_thread(thread, "thread.read").await?;
 	if !access.allowed(thread, "thread.update").await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		));
 	}
 	settle_pending(store, access, thread, message, decline).await
 }
@@ -348,30 +521,38 @@ pub(crate) async fn settle_pending(
 		if Ending::from_root(task.status).is_none() {
 			return Err(Error::Conflict("Root Task has not ended".into()));
 		}
-		let sql = Query::update()
-			.table(Alias::new("threads"))
-			.value_expr(Alias::new("closed_at"), Expr::cust("NULL"))
-			.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder);
-		crate::database::native::query(&sql)
-			.execute(&mut **access.tx)
-			.await?;
-		let sql = Query::update()
-			.table(Alias::new("tasks"))
-			.value(Alias::new("status"), "OPEN")
-			.value_expr(Alias::new("owner"), Expr::cust("NULL"))
-			.value_expr(Alias::new("completion_key"), Expr::cust("NULL"))
-			.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
-			.and_where(Expr::col("id").eq(Expr::value(task.id)))
-			.and_where(Expr::col("revision").eq(task.revision))
-			.to_string(PostgresQueryBuilder);
-		if crate::database::native::query(&sql)
-			.execute(&mut **access.tx)
-			.await?
-			.rows_affected()
-			!= 1
-		{
+		crate::database::lock_order::execute_update_for_mode(
+			&mut **access.tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(thread)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(Alias::new("closed_at"), Expr::cust("NULL"))
+					.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+					.and_where(Expr::col("id").eq(Expr::value(thread)));
+			},
+		)
+		.await?;
+		let affected = crate::database::lock_order::execute_update_for_mode(
+			&mut **access.tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(task.id)],
+			crate::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("status"), "OPEN")
+					.value_expr(Alias::new("owner"), Expr::cust("NULL"))
+					.value_expr(Alias::new("completion_key"), Expr::cust("NULL"))
+					.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+					.and_where(Expr::col("id").eq(Expr::value(task.id)))
+					.and_where(Expr::col("revision").eq(task.revision));
+			},
+		)
+		.await?;
+		if affected != 1 {
 			return Err(Error::Conflict("Root Task changed".into()));
 		}
 		let sql = Query::update()
@@ -475,16 +656,20 @@ pub(crate) async fn receive(
 	.await?;
 	// Only the requester and recipients admitted under the receiving Node's own policy can read this Card.
 	// An incoming request cannot resolve local Card references or inherit the Home's Scratch Space.
-	crate::database::native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("incoming_admission"), admission)
-			.value(Alias::new("conducted"), true)
-			.value(Alias::new("node_readable"), false)
-			.and_where(Expr::col("id").eq(Expr::value(thread.id)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_update_for_mode(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(thread.id)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("incoming_admission"), admission)
+				.value(Alias::new("conducted"), true)
+				.value(Alias::new("node_readable"), false)
+				.and_where(Expr::col("id").eq(Expr::value(thread.id)));
+		},
 	)
-	.execute(&mut **access.tx)
 	.await?;
 	access.tx.forget_thread_owner(thread.id);
 	let agent = &description.inspection.binding_snapshot.agent;
@@ -494,16 +679,20 @@ pub(crate) async fn receive(
 		&agent.version,
 	);
 	// The grant already creates its one execution. claim_in would start a second Run.
-	crate::database::native::query(
-		&Query::update()
-			.table(Alias::new("tasks"))
-			.value(Alias::new("owner"), owner)
-			.value(Alias::new("status"), "RUNNING")
-			.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
-			.and_where(Expr::col("id").eq(Expr::value(root.id)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_update_for_mode(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::Tasks,
+		vec![crate::database::lock_order::LockKey::Uuid(root.id)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("owner"), owner)
+				.value(Alias::new("status"), "RUNNING")
+				.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+				.and_where(Expr::col("id").eq(Expr::value(root.id)));
+		},
 	)
-	.execute(&mut **access.tx)
 	.await?;
 	f.store
 		.event(
@@ -580,21 +769,28 @@ pub(crate) async fn stop_received(
 	};
 	let locked = crate::apps::execution::repositories::store::finalization::task(tx, root).await?;
 	crate::apps::execution::repositories::store::finalization::terminal(tx, &locked).await?;
-	let task: Option<Task> = crate::database::query_as(
-		&Query::update()
-			.table(Alias::new("tasks"))
-			.and_where(Expr::col("id").eq(Expr::value(root)))
-			.value(Alias::new("status"), status.as_str())
-			.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
-			.and_where(Expr::col("thread_id").in_subquery(card))
-			.and_where(Expr::col("parent_id").is_null())
-			.and_where(Expr::col("owner").eq(run.executor_subject(store.deployment.as_str())))
-			.and_where(Expr::col("status").is_in(["CLAIMED", "RUNNING", "BLOCKED"]))
-			.returning_all()
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut *tx)
-	.await?;
+	let mut update = Query::update();
+	update
+		.and_where(Expr::col("id").eq(Expr::value(root)))
+		.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+		.and_where(Expr::col("thread_id").in_subquery(card))
+		.and_where(Expr::col("parent_id").is_null())
+		.and_where(Expr::col("owner").eq(run.executor_subject(store.deployment.as_str())))
+		.and_where(Expr::col("status").is_in(["CLAIMED", "RUNNING", "BLOCKED"]));
+	// The Run works on the Home's Task, so this Root Task ends on an attempt of
+	// its own, for the reason the Run ended. The verdict that ended it names the
+	// Home's attempt and is only quoted here.
+	let attempt = terminal_port::attempt_in(&mut *tx, &locked, None).await?;
+	let ending = terminal_port::Ending {
+		evidence: AttemptEvidence {
+			causes: Some(&run.causes),
+			unidentified_verdict: true,
+			..AttemptEvidence::default()
+		},
+		..terminal_port::Ending::default()
+	};
+	let task = terminal_port::end_task_in(&mut *tx, &locked, attempt, status, &ending, &mut update)
+		.await?;
 	if let Some(task) = task {
 		crate::apps::execution::repositories::task_pods::stint::park_pending(tx, &task).await?;
 		store

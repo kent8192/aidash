@@ -14,6 +14,13 @@ struct CoreTool {
 }
 #[async_trait::async_trait]
 impl Tool for CoreTool {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		aidash_domain::tool::builtin_result(self.name, receipt, replay_safe)
+	}
 	fn contract(&self) -> aidash_domain::tool::ToolContract {
 		self.contract.clone()
 	}
@@ -27,34 +34,63 @@ impl Tool for CoreTool {
 	fn replay_safe(&self) -> bool {
 		self.contract().replay_safe()
 	}
-	async fn invoke(&self, ctx: &ToolContext, input: Value, key: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		ctx: &ToolContext,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
+		let result = self.call(outside, ctx, input, key).await;
+		// Only this family's errors make the round trip; the others stay as they are.
+		if !aidash_domain::tool::is_knowledge_tool(self.name) {
+			return result;
+		}
+		aidash_application::tools::knowledge::settle(self.name, result.map_err(Into::into))
+			.map_err(Into::into)
+	}
+}
+impl CoreTool {
+	async fn call(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		ctx: &ToolContext,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
 		if self.name == "skill_read" && input.get("skill").is_some() {
 			return crate::tool::builtins()
 				.get("skill_read")
 				.expect("legacy Skill reader")
-				.invoke(ctx, input, key)
+				.invoke(outside, ctx, input, key)
 				.await;
 		}
 		if self.name == "mcp_stdio" {
 			// The group only carries the Tenant's approval (ADR 0073).
-			return Err(Error::Invalid(
-				"mcp_stdio has no call of its own: call the stdio servers' tools by their names"
+			return Err(
+				aidash_domain::tool::outside::OutsideRefusal::StdioGroupNotCallable
+					.error()
 					.into(),
-			));
+			);
 		}
 		let Some(authority) = ctx.home.tool_authority() else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		};
 		// The Agent Browser's tools (ADR 0163) run in the Run's Execution Pod through the Run's
 		// browser session, under the Run's own authority. They are never remote (Reach::Never).
 		if aidash_domain::browser::is_browser_tool(self.name) {
 			if !ctx.run.is_local(ctx.store.deployment.as_str()) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::LocalRunOnly,
+				));
 			}
 			return ctx
 				.store
 				.browser_sessions
 				.invoke(
+					outside,
 					ctx.run.id,
 					authority.browser_host(&ctx.store, &ctx.run),
 					self.name,
@@ -74,18 +110,26 @@ impl Tool for CoreTool {
 		}
 		if crate::apps::drives::tools::handles(self.name, &input) {
 			return authority
-				.drive_tool(&ctx.store, &ctx.run, self.name, input, key)
+				.drive_tool(outside, &ctx.store, &ctx.run, self.name, input, key)
 				.await;
 		}
 		if self.name == aidash_domain::external_agent::TOOL {
 			return authority
-				.external_agent(&ctx.store, &ctx.run, self.name, input, key)
+				.external_agent(outside, &ctx.store, &ctx.run, self.name, input, key)
 				.await;
 		}
 		let shared_read = aidash_domain::tool::concurrency::batchable(&self.contract.behavior)
 			&& aidash_domain::tool::concurrency::shares_every_resource(self.name, &input);
 		authority
-			.core_tool(&ctx.store, &ctx.run, self.name, input, key, shared_read)
+			.core_tool(
+				outside,
+				&ctx.store,
+				&ctx.run,
+				self.name,
+				input,
+				key,
+				shared_read,
+			)
 			.await
 	}
 }

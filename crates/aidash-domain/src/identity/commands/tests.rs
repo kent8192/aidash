@@ -62,6 +62,26 @@ fn metadata_digest_retains_the_original_serialized_input() {
 			.digest
 	);
 }
+/// The answer to a failure notice can be lost. The sender reads the Task again
+/// before it resends, and the Home has moved its revision on by then.
+#[rstest]
+fn a_resent_end_of_an_attempt_is_the_same_request() {
+	let first = json!({
+		"key":"settlement","run_id":Uuid::from_u128(1),"revision":7,"status":"FAILED","keys":[],
+		"through_seq":2,"settlement_version":3,"settlement":{"id":"settlement"}
+	});
+	let sent = prepare("run_message_terminal_transition", &first).unwrap();
+	let mut again = first.clone();
+	again["revision"] = json!(8);
+	again["through_seq"] = json!(3);
+	let resent = prepare("run_message_terminal_transition", &again).unwrap();
+	assert_eq!(resent.request_key, sent.request_key);
+	assert_eq!(resent.digest, sent.digest);
+	let mut other = first;
+	other["status"] = json!("CANCELLED");
+	let other = prepare("run_message_terminal_transition", &other).unwrap();
+	assert_ne!(other.digest, sent.digest);
+}
 #[rstest]
 #[case::human("human:", true)]
 #[case::subject("subject-human:tenant:", true)]
@@ -113,10 +133,11 @@ fn a_tools_own_fallback_shaped_result_never_becomes_a_control_outcome() {
 #[case::assign("task_assign", "task_assign", true)]
 #[case::goal_edit("child_goal", "task_delegate", true)]
 #[case::request("connection_request", "connection_request", true)]
-#[case::mutate("memory_mutate", "memory_mutate", true)]
+#[case::amend("memory_amend", "memory_amend", true)]
 #[case::search("thread_search", "thread_search", false)]
-#[case::recall("memory_recall", "memory_recall", false)]
-#[case::reflect("memory_reflect", "memory_reflect", false)]
+#[case::list("memory_list", "memory_list", false)]
+#[case::grep("memory_grep", "memory_grep", false)]
+#[case::read("memory_read", "memory_read", false)]
 fn home_forwarded_tools_check_their_own_tool_and_only_writes_enter_the_journal(
 	#[case] operation: &str,
 	#[case] tool: &str,
@@ -134,7 +155,7 @@ fn home_forwarded_tools_check_their_own_tool_and_only_writes_enter_the_journal(
 #[case::assign("task_assign")]
 #[case::goal_edit("child_goal")]
 #[case::request("connection_request")]
-#[case::mutate("memory_mutate")]
+#[case::amend("memory_amend")]
 fn home_forwarded_writes_require_an_explicit_string_key(#[case] operation: &str) {
 	assert!(
 		matches!(prepare(operation,&json!({})),Err(Error::Invalid(message)) if message=="missing command key")

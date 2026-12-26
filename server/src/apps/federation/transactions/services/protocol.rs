@@ -38,12 +38,20 @@ impl Transactions {
 	}
 
 	pub async fn list(&self, actor: Actor) -> Result<Vec<Status>> {
-		application::list(
-			&crate::bootstrap::transaction_management_repository(&self.runtime),
-			&principal(&actor)?,
-			self.runtime.store.control_pool.usage().max as usize,
-		)
+		let repository: std::sync::Arc<
+			dyn aidash_application::ports::transactions::management::ManagementRepository,
+		> = std::sync::Arc::new(crate::bootstrap::transaction_management_repository(
+			&self.runtime,
+		));
+		let identity = principal(&actor)?;
+		let pool_size = self.runtime.store.control_pool.usage().max as usize;
+		crate::database::provider_io::try_isolated_root(move |child| {
+			Box::pin(
+				async move { application::list(child, repository, &identity, pool_size).await },
+			)
+		})
 		.await
+		.map_err(|_| Error::Unavailable("transaction listing draining".into()))?
 		.map(|rows| rows.into_iter().map(Into::into).collect())
 		.map_err(Into::into)
 	}
@@ -129,7 +137,9 @@ impl Transactions {
 /// principal here (#484).
 fn principal(actor: &Actor) -> Result<ExecutionPrincipal> {
 	match actor {
-		Actor::DeploymentAdministrator => Err(Error::Forbidden),
+		Actor::DeploymentAdministrator => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		)),
 		Actor::Subject(identity) => Ok(ExecutionPrincipal {
 			credential_id: identity.credential_id,
 			tenant: identity.tenant.clone(),
@@ -169,6 +179,8 @@ async fn require_atomic(f: &Federation, admitted: &Admitted) -> Result<()> {
 	if allowed {
 		Ok(())
 	} else {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 }

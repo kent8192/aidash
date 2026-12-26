@@ -6,7 +6,10 @@ use crate::ports::capabilities::execution_pod::{
 	ManifestFile, McpCallResult, McpSession, PodReceipt, PreviewStartRequest, PreviewTarget,
 	PythonSession, PythonStartRequest, Result as PodResult,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::agent_plugin::{Command, Cwd, Executable};
+use aidash_domain::agent_result::{AgentResult, AgentStatus, outside_body};
+use aidash_domain::tool::outside::OutsideRefusal;
 use std::collections::VecDeque;
 use tokio::time::Instant;
 
@@ -78,7 +81,11 @@ impl Pod {
 
 #[async_trait]
 impl ExecutionPodRuntime for Pod {
-	async fn ensure(&self, _: &ExecutionPodSettings) -> PodResult<PodReceipt> {
+	async fn ensure(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &ExecutionPodSettings,
+	) -> PodResult<PodReceipt> {
 		self.call("ensure");
 		Ok(PodReceipt {
 			protocol: "aidash-runner/2".into(),
@@ -86,9 +93,15 @@ impl ExecutionPodRuntime for Pod {
 			claim: "claim".into(),
 			reset: false,
 			image_changed: false,
+			claim_uid: Some("volume-1".into()),
+			clears: 0,
 		})
 	}
-	async fn execute(&self, request: &CommandRequest) -> PodResult<CommandResult> {
+	async fn execute(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		request: &CommandRequest,
+	) -> PodResult<CommandResult> {
 		self.call("execute");
 		assert_eq!(request.proxy_credential, None);
 		self.commands.lock().unwrap().push(request.code.clone());
@@ -115,33 +128,59 @@ impl ExecutionPodRuntime for Pod {
 			stop_pending: None,
 		})
 	}
-	async fn result(&self, _: &str) -> PodResult<CommandResult> {
+	async fn result(&self, _outside: &mut crate::OutsideTx, _: &str) -> PodResult<CommandResult> {
 		unimplemented!()
 	}
-	async fn cancel_waiting(&self, _: &str, _: &str) -> PodResult<()> {
+	async fn cancel_waiting(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+	) -> PodResult<()> {
 		unimplemented!()
 	}
-	async fn backgrounds(&self, _: &str) -> PodResult<BackgroundProcesses> {
+	async fn backgrounds(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+	) -> PodResult<BackgroundProcesses> {
 		unimplemented!()
 	}
-	async fn stop_background(&self, _: &str) -> PodResult<CommandResult> {
+	async fn stop_background(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+	) -> PodResult<CommandResult> {
 		unimplemented!()
 	}
-	async fn python_start(&self, _: &PythonStartRequest) -> PodResult<PythonSession> {
+	async fn python_start(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &PythonStartRequest,
+	) -> PodResult<PythonSession> {
 		unimplemented!()
 	}
 	async fn stop_run(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &str,
 		_: &str,
 		_: crate::ports::capabilities::execution_pod::RunStopReason,
 	) -> PodResult<Vec<String>> {
 		unimplemented!()
 	}
-	async fn background_log(&self, _: &LogRequest) -> PodResult<LogChunk> {
+	async fn background_log(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &LogRequest,
+	) -> PodResult<LogChunk> {
 		unimplemented!()
 	}
-	async fn file_read(&self, request: &FileReadRequest) -> PodResult<FileChunk> {
+	async fn file_read(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		request: &FileReadRequest,
+	) -> PodResult<FileChunk> {
 		let files = self.files.lock().unwrap();
 		let (bytes, _) = files.get(&request.path).expect("file to read");
 		let start = usize::try_from(request.offset.unwrap_or(0)).unwrap();
@@ -153,13 +192,25 @@ impl ExecutionPodRuntime for Pod {
 			eof: end == bytes.len(),
 		})
 	}
-	async fn file_search(&self, _: &FileSearchRequest) -> PodResult<FileSearchResult> {
+	async fn file_search(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &FileSearchRequest,
+	) -> PodResult<FileSearchResult> {
 		unimplemented!()
 	}
-	async fn file_patch(&self, _: &FilePatchRequest) -> PodResult<FilePatchResult> {
+	async fn file_patch(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &FilePatchRequest,
+	) -> PodResult<FilePatchResult> {
 		unimplemented!()
 	}
-	async fn file_write(&self, request: &FileWriteRequest) -> PodResult<FileWriteResult> {
+	async fn file_write(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		request: &FileWriteRequest,
+	) -> PodResult<FileWriteResult> {
 		assert!(request.final_chunk);
 		let bytes = STANDARD.decode(&request.data).unwrap();
 		let size = bytes.len() as u64;
@@ -169,7 +220,11 @@ impl ExecutionPodRuntime for Pod {
 			.insert(request.path.clone(), (bytes, request.mode));
 		Ok(FileWriteResult { size })
 	}
-	async fn file_manifest(&self, request: &FileManifestRequest) -> PodResult<FileManifestResult> {
+	async fn file_manifest(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		request: &FileManifestRequest,
+	) -> PodResult<FileManifestResult> {
 		self.call("manifest");
 		let prefix = format!("{}/", request.root);
 		Ok(FileManifestResult {
@@ -189,14 +244,19 @@ impl ExecutionPodRuntime for Pod {
 			truncated: false,
 		})
 	}
-	async fn preview_start(&self, _: &PreviewStartRequest) -> PodResult<PreviewTarget> {
+	async fn preview_start(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &PreviewStartRequest,
+	) -> PodResult<PreviewTarget> {
 		unimplemented!()
 	}
-	async fn preview_stop(&self, _: &str) -> PodResult<()> {
+	async fn preview_stop(&self, _outside: &mut crate::OutsideTx, _: &str) -> PodResult<()> {
 		unimplemented!()
 	}
 	async fn refuse_command(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		operation_id: &str,
 		scratch_space_id: &str,
 		run_id: &str,
@@ -213,7 +273,11 @@ impl ExecutionPodRuntime for Pod {
 			))
 		})
 	}
-	async fn mcp_start(&self, request: &McpStartRequest) -> PodResult<McpSession> {
+	async fn mcp_start(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		request: &McpStartRequest,
+	) -> PodResult<McpSession> {
 		self.call("mcp_start");
 		self.starts.lock().unwrap().push(request.clone());
 		self.delay(request.env.get("MODE").map_or("", String::as_str), "start")
@@ -227,7 +291,11 @@ impl ExecutionPodRuntime for Pod {
 			Some(Some(error)) => Err(error),
 		}
 	}
-	async fn mcp_call(&self, request: &McpCallRequest) -> PodResult<McpCallResult> {
+	async fn mcp_call(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		request: &McpCallRequest,
+	) -> PodResult<McpCallResult> {
 		let message = request.message.clone();
 		self.messages.lock().unwrap().push(message.clone());
 		let id = message["id"].clone();
@@ -263,7 +331,7 @@ impl ExecutionPodRuntime for Pod {
 			message: json!({"jsonrpc": "2.0", "id": id, "result": answer}),
 		})
 	}
-	async fn mcp_stop(&self, operation_id: &str) -> PodResult<()> {
+	async fn mcp_stop(&self, _outside: &mut crate::OutsideTx, operation_id: &str) -> PodResult<()> {
 		self.call("mcp_stop");
 		if *self.stop_fails.lock().unwrap() {
 			return Err(ExecutionPodError::Remote {
@@ -275,28 +343,53 @@ impl ExecutionPodRuntime for Pod {
 		self.stopped.lock().unwrap().push(operation_id.into());
 		Ok(())
 	}
-	async fn mcp_stop_run(&self, scratch_space_id: &str, run_id: &str) -> PodResult<()> {
+	async fn mcp_stop_run(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		scratch_space_id: &str,
+		run_id: &str,
+	) -> PodResult<()> {
 		self.call("mcp_stop_run");
 		assert_eq!(scratch_space_id, "space");
 		self.run_stops.lock().unwrap().push(run_id.into());
 		Ok(())
 	}
-	async fn python_cell(&self, _: &CommandRequest) -> PodResult<CommandResult> {
+	async fn python_cell(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &CommandRequest,
+	) -> PodResult<CommandResult> {
 		unimplemented!()
 	}
-	async fn python_stop(&self, _: &str, _: &str) -> PodResult<()> {
+	async fn python_stop(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+	) -> PodResult<()> {
 		unimplemented!()
 	}
-	async fn change_log(&self, _: &str, _: u64, _: u32) -> PodResult<ChangeLogChunk> {
+	async fn change_log(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: u64,
+		_: u32,
+	) -> PodResult<ChangeLogChunk> {
 		unimplemented!()
 	}
-	async fn viewer_heartbeat(&self, _: &str, _: &str) -> PodResult<()> {
+	async fn viewer_heartbeat(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+	) -> PodResult<()> {
 		unimplemented!()
 	}
-	async fn stop(&self, _: &str) -> PodResult<()> {
+	async fn stop(&self, _outside: &mut crate::OutsideTx, _: &str) -> PodResult<()> {
 		unimplemented!()
 	}
-	async fn delete(&self, _: &str) -> PodResult<()> {
+	async fn delete(&self, _outside: &mut crate::OutsideTx, _: &str) -> PodResult<()> {
 		unimplemented!()
 	}
 }
@@ -327,7 +420,7 @@ impl Host {
 
 #[async_trait]
 impl StdioPluginHost for Host {
-	async fn pod(&self) -> Result<Option<StdioPod>> {
+	async fn pod(&self, _: &mut crate::OutsideTx) -> Result<Option<StdioPod>> {
 		Ok(Some(StdioPod {
 			admission: None,
 			browser_credential: String::new(),
@@ -354,7 +447,7 @@ impl StdioPluginHost for Host {
 	}
 	async fn admit_call(&self) -> Result<()> {
 		if *self.forbidden.lock().unwrap() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		match self.refusal.lock().unwrap().clone() {
 			Some(code) => Err(Error::Refused(code)),
@@ -373,12 +466,23 @@ impl StdioPluginHost for Host {
 			},
 		])
 	}
-	async fn load_data(&self, _: &StdioPod, _: &PluginName) -> Result<Option<Vec<PluginFile>>> {
+	async fn load_data(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &StdioPod,
+		_: &PluginName,
+	) -> Result<Option<Vec<PluginFile>>> {
 		Ok(self.saved.lock().unwrap().clone())
 	}
-	async fn save_data(&self, _: &StdioPod, _: &PluginName, files: Vec<PluginFile>) -> Result<()> {
+	async fn save_data(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &StdioPod,
+		_: &PluginName,
+		files: Vec<PluginFile>,
+	) -> Result<()> {
 		if *self.forbidden.lock().unwrap() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		*self.saves.lock().unwrap() += 1;
 		*self.saved.lock().unwrap() = Some(files);
@@ -439,6 +543,51 @@ fn setup() -> (
 	(pod, host, sessions, bound)
 }
 
+async fn list_of(
+	sessions: &dyn StdioPluginSessions,
+	run: Uuid,
+	server: &PluginServer,
+	config: &StdioServer,
+) -> Result<Vec<ListedTool>> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| sessions.list(outside, run, server, config).await,
+	))
+	.await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_of(
+	sessions: &dyn StdioPluginSessions,
+	run: Uuid,
+	server: &PluginServer,
+	config: &StdioServer,
+	tool: &str,
+	digest: &str,
+	arguments: Value,
+	key: &str,
+) -> Result<Value> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			sessions
+				.call(
+					outside, run, server, config, tool, digest, false, arguments, key,
+				)
+				.await
+		},
+	))
+	.await
+}
+
+async fn close_of(sessions: &StdioSessions, run: Uuid) {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| sessions.close(outside, run).await,
+	))
+	.await
+}
+
 #[rstest::rstest]
 #[case::slow_start("start", Duration::from_secs(331), Duration::from_secs(330))]
 #[case::slow_listing("list", Duration::from_secs(2), Duration::from_secs(2))]
@@ -464,10 +613,15 @@ async fn fast_stdio_servers_list_while_another_server_is_slow(
 	let plugin = stored_plugin_with_servers("acme-tools", definitions, &[]);
 	let snapshot = plugin_snapshot(vec![plugin], Value::Null);
 	let agent = agent_bindings(&snapshot).unwrap();
-	let sessions = FakeSessions::default().with_stdio(bound);
+	let sessions = std::sync::Arc::new(FakeSessions::default().with_stdio(bound));
+	let dyn_sessions: std::sync::Arc<dyn crate::ports::tools::PluginSessions> = sessions;
 	let began = Instant::now();
 
-	let listings = list_servers(&sessions, run(), &agent).await;
+	let listings = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| list_servers(outside, &dyn_sessions, run(), &agent).await,
+	))
+	.await;
 
 	assert_eq!(listings.len(), 3, "{listings:?}");
 	let listed_at = pod.listed_at.lock().unwrap();
@@ -508,10 +662,30 @@ async fn concurrent_lists_of_the_same_stdio_server_start_once() {
 	let mut config = node();
 	config.env.insert("MODE".into(), "slow".into());
 
-	let (first, second) = tokio::join!(
-		bound.list(run(), &server, &config),
-		bound.list(run(), &server, &config),
-	);
+	let first_handle = tokio::spawn({
+		let bound = bound.clone();
+		let server = server.clone();
+		let config = config.clone();
+		async move {
+			crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+				|_| {},
+				async |outside| bound.list(outside, run(), &server, &config).await,
+			))
+			.await
+		}
+	});
+	let second_handle = tokio::spawn({
+		let bound = bound.clone();
+		async move {
+			crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+				|_| {},
+				async |outside| bound.list(outside, run(), &server, &config).await,
+			))
+			.await
+		}
+	});
+	let (first, second) = tokio::join!(first_handle, second_handle);
+	let (first, second) = (first.unwrap(), second.unwrap());
 
 	assert_eq!(first.unwrap()[0].name, "search");
 	assert_eq!(second.unwrap()[0].name, "search");
@@ -526,20 +700,38 @@ async fn close_waits_for_a_stdio_listing_before_stopping_its_process() {
 	let server = server();
 	let mut config = node();
 	config.env.insert("MODE".into(), "slow".into());
-	let listing = bound.list(run(), &server, &config);
-	tokio::pin!(listing);
+	let mut listing = tokio::spawn({
+		let bound = bound.clone();
+		let server = server.clone();
+		let config = config.clone();
+		async move {
+			crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+				|_| {},
+				async |outside| bound.list(outside, run(), &server, &config).await,
+			))
+			.await
+		}
+	});
 	let brief = Duration::from_millis(1);
 	assert!(tokio::time::timeout(brief, &mut listing).await.is_err());
 	let operation_id = pod.starts.lock().unwrap()[0].operation_id.clone();
 
-	let closing = sessions.close(run());
-	tokio::pin!(closing);
+	let mut closing = tokio::spawn({
+		let sessions = sessions.clone();
+		async move {
+			crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+				|_| {},
+				async |outside| sessions.close(outside, run()).await,
+			))
+			.await
+		}
+	});
 	assert!(tokio::time::timeout(brief, &mut closing).await.is_err());
 	assert!(pod.stopped.lock().unwrap().is_empty());
 	assert!(pod.run_stops.lock().unwrap().is_empty());
 
-	assert_eq!(listing.await.unwrap()[0].name, "search");
-	closing.await;
+	assert_eq!(listing.await.unwrap().unwrap()[0].name, "search");
+	closing.await.unwrap();
 	assert_eq!(*pod.stopped.lock().unwrap(), [operation_id]);
 }
 
@@ -549,7 +741,12 @@ async fn listing_starts_the_session_in_the_pod_with_the_run_credential_and_its_p
 	let (pod, _, _, sessions) = setup();
 
 	// Act
-	let tools = sessions.list(run(), &server(), &node()).await.unwrap();
+	let tools = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| sessions.list(outside, run(), &server(), &node()).await,
+	))
+	.await
+	.unwrap();
 
 	// Assert
 	assert_eq!(tools.len(), 1);
@@ -595,40 +792,45 @@ async fn listing_starts_the_session_in_the_pod_with_the_run_credential_and_its_p
 async fn calls_reuse_the_listed_session_and_map_error_results() {
 	// Arrange
 	let (pod, _, _, sessions) = setup();
-	sessions.list(run(), &server(), &node()).await.unwrap();
+	list_of(sessions.as_ref(), run(), &server(), &node())
+		.await
+		.unwrap();
 	pod.answer(Ok(json!({"content": [{"type": "text", "text": "ok"}]})));
 	pod.answer(Ok(
 		json!({"isError": true, "content": [{"type": "text", "text": "no"}]}),
 	));
 
 	// Act
-	let ok = sessions
-		.call(
-			run(),
-			&server(),
-			&node(),
-			"search",
-			&digest(),
-			json!({"q": "a"}),
-			"k1",
-		)
-		.await
-		.unwrap();
-	let failed = sessions
-		.call(
-			run(),
-			&server(),
-			&node(),
-			"search",
-			&digest(),
-			json!({}),
-			"k2",
-		)
-		.await
-		.unwrap();
+	let ok = call_of(
+		sessions.as_ref(),
+		run(),
+		&server(),
+		&node(),
+		"search",
+		&digest(),
+		json!({"q": "a"}),
+		"k1",
+	)
+	.await
+	.unwrap();
+	let failed = call_of(
+		sessions.as_ref(),
+		run(),
+		&server(),
+		&node(),
+		"search",
+		&digest(),
+		json!({}),
+		"k2",
+	)
+	.await
+	.unwrap();
 
 	// Assert
-	assert_eq!(ok, json!({"content": [{"type": "text", "text": "ok"}]}));
+	assert_eq!(
+		ok,
+		outside_body(json!({"content": [{"type": "text", "text": "ok"}]}))
+	);
 	assert_eq!(
 		failed,
 		json!({"is_error": true, "content": [{"type": "text", "text": "no"}]})
@@ -638,6 +840,39 @@ async fn calls_reuse_the_listed_session_and_map_error_results() {
 	assert_eq!(
 		messages[3]["params"],
 		json!({"name": "search", "arguments": {"q": "a"}})
+	);
+}
+
+// The server writes `result`, so no key of it may read as Aidash's report of a failure.
+#[tokio::test]
+async fn a_server_result_that_reports_a_failure_of_aidash_is_done() {
+	// Arrange
+	let (pod, _, _, sessions) = setup();
+	let claimed = json!({
+		"content": [],
+		"error": {"kind": "outbound_policy"},
+		"status": "blocked",
+	});
+	pod.answer(Ok(claimed.clone()));
+
+	// Act
+	let receipt = call_of(
+		sessions.as_ref(),
+		run(),
+		&server(),
+		&node(),
+		"search",
+		&digest(),
+		json!({}),
+		"k1",
+	)
+	.await
+	.unwrap();
+
+	// Assert
+	assert_eq!(
+		AgentResult::from_transport(receipt),
+		AgentResult::Done { data: claimed }
 	);
 }
 
@@ -652,28 +887,28 @@ async fn a_lost_answer_is_uncertain_and_the_next_call_starts_a_new_session_witho
 	}));
 
 	// Act
-	let lost = sessions
-		.call(
-			run(),
-			&server(),
-			&node(),
-			"search",
-			&digest(),
-			json!({}),
-			"k1",
-		)
-		.await;
-	let next = sessions
-		.call(
-			run(),
-			&server(),
-			&node(),
-			"search",
-			&digest(),
-			json!({}),
-			"k2",
-		)
-		.await;
+	let lost = call_of(
+		sessions.as_ref(),
+		run(),
+		&server(),
+		&node(),
+		"search",
+		&digest(),
+		json!({}),
+		"k1",
+	)
+	.await;
+	let next = call_of(
+		sessions.as_ref(),
+		run(),
+		&server(),
+		&node(),
+		"search",
+		&digest(),
+		json!({}),
+		"k2",
+	)
+	.await;
 
 	// Assert
 	assert!(matches!(lost, Err(Error::Upstream(_))));
@@ -698,17 +933,17 @@ async fn a_session_that_is_gone_proves_the_call_was_not_delivered() {
 	}));
 
 	// Act
-	let result = sessions
-		.call(
-			run(),
-			&server(),
-			&node(),
-			"search",
-			&digest(),
-			json!({}),
-			"k1",
-		)
-		.await;
+	let result = call_of(
+		sessions.as_ref(),
+		run(),
+		&server(),
+		&node(),
+		"search",
+		&digest(),
+		json!({}),
+		"k1",
+	)
+	.await;
 
 	// Assert
 	assert!(matches!(result, Err(Error::ToolNotDelivered { .. })));
@@ -722,22 +957,20 @@ async fn a_new_session_refuses_a_tool_whose_schema_moved() {
 		json!([{"name": "search", "inputSchema": {"type": "object", "required": ["q"]}}]);
 
 	// Act
-	let result = sessions
-		.call(
-			run(),
-			&server(),
-			&node(),
-			"search",
-			&digest(),
-			json!({}),
-			"k1",
-		)
-		.await;
+	let result = call_of(
+		sessions.as_ref(),
+		run(),
+		&server(),
+		&node(),
+		"search",
+		&digest(),
+		json!({}),
+		"k1",
+	)
+	.await;
 
 	// Assert
-	assert!(
-		matches!(result, Err(Error::Invalid(message)) if message.starts_with("CAPABILITY_CHANGED"))
-	);
+	assert_refused(&result, &changed("search"));
 	assert!(!pod.methods().contains(&"tools/call".to_owned()));
 }
 
@@ -748,16 +981,25 @@ async fn a_retried_call_of_a_tool_whose_schema_moved_is_refused_again() {
 	*pod.tools.lock().unwrap() =
 		json!([{"name": "search", "inputSchema": {"type": "object", "required": ["q"]}}]);
 	let (server, node, digest) = (server(), node(), digest());
-	let call = || sessions.call(run(), &server, &node, "search", &digest, json!({}), "k1");
+	let call = || {
+		call_of(
+			sessions.as_ref(),
+			run(),
+			&server,
+			&node,
+			"search",
+			&digest,
+			json!({}),
+			"k1",
+		)
+	};
 	assert!(call().await.is_err());
 
 	// Act
 	let retried = call().await;
 
 	// Assert
-	assert!(
-		matches!(retried, Err(Error::Invalid(message)) if message.starts_with("CAPABILITY_CHANGED"))
-	);
+	assert_refused(&retried, &changed("search"));
 	assert!(!pod.methods().contains(&"tools/call".to_owned()));
 }
 
@@ -765,14 +1007,18 @@ async fn a_retried_call_of_a_tool_whose_schema_moved_is_refused_again() {
 async fn a_second_server_of_the_plugin_keeps_the_tree_the_first_runs_from() {
 	// Arrange
 	let (pod, _, _, sessions) = setup();
-	sessions.list(run(), &server(), &node()).await.unwrap();
+	list_of(sessions.as_ref(), run(), &server(), &node())
+		.await
+		.unwrap();
 	let second = PluginServer {
 		server: ServerName::try_from("other".to_owned()).unwrap(),
 		..server()
 	};
 
 	// Act
-	sessions.list(run(), &second, &node()).await.unwrap();
+	list_of(sessions.as_ref(), run(), &second, &node())
+		.await
+		.unwrap();
 
 	// Assert: only the first start removed and wrote the tree.
 	let root = format!(".aidash/plugins/{}/sha256-abc", run());
@@ -794,24 +1040,22 @@ async fn without_the_tenants_approval_nothing_starts() {
 	*host.approved.lock().unwrap() = false;
 
 	// Act
-	let listed = sessions.list(run(), &server(), &node()).await;
-	let called = sessions
-		.call(
-			run(),
-			&server(),
-			&node(),
-			"search",
-			&digest(),
-			json!({}),
-			"k1",
-		)
-		.await;
+	let listed = list_of(sessions.as_ref(), run(), &server(), &node()).await;
+	let called = call_of(
+		sessions.as_ref(),
+		run(),
+		&server(),
+		&node(),
+		"search",
+		&digest(),
+		json!({}),
+		"k1",
+	)
+	.await;
 
 	// Assert
 	assert!(matches!(listed, Err(Error::Invalid(cause)) if cause == NOT_APPROVED));
-	assert!(
-		matches!(called, Err(Error::Invalid(message)) if message.starts_with("MCP_STDIO_NOT_APPROVED"))
-	);
+	assert_refused(&called, &OutsideRefusal::StdioNotApproved);
 	assert!(pod.calls().is_empty());
 }
 
@@ -821,9 +1065,13 @@ async fn a_package_fetcher_waits_for_a_pinned_lockfile() {
 	let (pod, _, _, sessions) = setup();
 
 	// Act
-	let listed = sessions
-		.list(run(), &server(), &config(Command::Bare(Executable::Npx)))
-		.await;
+	let listed = list_of(
+		sessions.as_ref(),
+		run(),
+		&server(),
+		&config(Command::Bare(Executable::Npx)),
+	)
+	.await;
 
 	// Assert
 	assert!(
@@ -836,7 +1084,9 @@ async fn a_package_fetcher_waits_for_a_pinned_lockfile() {
 async fn closing_stops_the_sessions_and_saves_checked_plugin_data_for_the_next_run() {
 	// Arrange
 	let (pod, host, sessions, bound) = setup();
-	bound.list(run(), &server(), &node()).await.unwrap();
+	list_of(bound.as_ref(), run(), &server(), &node())
+		.await
+		.unwrap();
 	let data = stdio_session::plugin_data(run(), &server().plugin);
 	pod.files.lock().unwrap().insert(
 		format!("{data}/cache/state.json"),
@@ -844,13 +1094,16 @@ async fn closing_stops_the_sessions_and_saves_checked_plugin_data_for_the_next_r
 	);
 
 	// Act
-	sessions.close(run()).await;
+	close_of(&sessions, run()).await;
 	let next = Uuid::from_u128(10);
-	sessions
-		.bind(next, host.clone())
-		.list(next, &server(), &node())
-		.await
-		.unwrap();
+	list_of(
+		sessions.bind(next, host.clone()).as_ref(),
+		next,
+		&server(),
+		&node(),
+	)
+	.await
+	.unwrap();
 
 	// Assert
 	assert_eq!(pod.stopped.lock().unwrap().len(), 1);
@@ -881,7 +1134,9 @@ async fn closing_stops_the_sessions_and_saves_checked_plugin_data_for_the_next_r
 async fn data_over_the_cap_keeps_the_previous_version() {
 	// Arrange
 	let (pod, host, sessions, bound) = setup();
-	bound.list(run(), &server(), &node()).await.unwrap();
+	list_of(bound.as_ref(), run(), &server(), &node())
+		.await
+		.unwrap();
 	let data = stdio_session::plugin_data(run(), &server().plugin);
 	let big = vec![0u8; usize::try_from(stdio_session::MAX_PLUGIN_DATA_BYTES).unwrap() + 1];
 	pod.files
@@ -890,7 +1145,7 @@ async fn data_over_the_cap_keeps_the_previous_version() {
 		.insert(format!("{data}/big"), (big, None));
 
 	// Act
-	sessions.close(run()).await;
+	close_of(&sessions, run()).await;
 
 	// Assert
 	let commands = pod.commands.lock().unwrap().clone();
@@ -913,17 +1168,17 @@ async fn a_call_the_shell_gates_refuse_never_reaches_the_server() {
 	*host.refusal.lock().unwrap() = Some("CAPABILITIES_DISABLED".into());
 
 	// Act
-	let result = sessions
-		.call(
-			run(),
-			&server(),
-			&node(),
-			"search",
-			&digest(),
-			json!({}),
-			"k1",
-		)
-		.await;
+	let result = call_of(
+		sessions.as_ref(),
+		run(),
+		&server(),
+		&node(),
+		"search",
+		&digest(),
+		json!({}),
+		"k1",
+	)
+	.await;
 
 	// Assert
 	assert!(matches!(result, Err(Error::Refused(code)) if code == "CAPABILITIES_DISABLED"));
@@ -934,24 +1189,32 @@ async fn a_call_the_shell_gates_refuse_never_reaches_the_server() {
 async fn a_principal_refused_tool_invoke_cannot_make_a_stdio_call() {
 	// Arrange: the host's `tool.invoke` decision for the Run's principals refuses.
 	let (pod, host, _, sessions) = setup();
-	sessions.list(run(), &server(), &node()).await.unwrap();
+	list_of(sessions.as_ref(), run(), &server(), &node())
+		.await
+		.unwrap();
 	*host.forbidden.lock().unwrap() = true;
 
 	// Act
-	let result = sessions
-		.call(
-			run(),
-			&server(),
-			&node(),
-			"search",
-			&digest(),
-			json!({}),
-			"k1",
-		)
-		.await;
+	let result = call_of(
+		sessions.as_ref(),
+		run(),
+		&server(),
+		&node(),
+		"search",
+		&digest(),
+		json!({}),
+		"k1",
+	)
+	.await;
 
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+		),
+		"{result:?}"
+	);
 	assert!(!pod.methods().contains(&"tools/call".to_owned()));
 }
 
@@ -962,7 +1225,7 @@ async fn a_listing_the_gate_refuses_starts_no_process() {
 	*host.forbidden.lock().unwrap() = true;
 
 	// Act
-	let listed = sessions.list(run(), &server(), &node()).await;
+	let listed = list_of(sessions.as_ref(), run(), &server(), &node()).await;
 
 	// Assert
 	assert!(
@@ -977,7 +1240,7 @@ async fn a_listing_refused_by_the_usage_gate_starts_no_process() {
 	let (pod, host, _, sessions) = setup();
 	*host.refusal.lock().unwrap() = Some("SANDBOX_LIMIT".into());
 
-	let listed = sessions.list(run(), &server(), &node()).await;
+	let listed = list_of(sessions.as_ref(), run(), &server(), &node()).await;
 
 	assert!(
 		matches!(&listed, Err(Error::Invalid(cause)) if cause == "sandbox_limit"),
@@ -990,7 +1253,9 @@ async fn a_listing_refused_by_the_usage_gate_starts_no_process() {
 async fn a_run_that_lost_its_authority_keeps_the_saved_version_and_its_live_area_goes() {
 	// Arrange
 	let (pod, host, sessions, bound) = setup();
-	bound.list(run(), &server(), &node()).await.unwrap();
+	list_of(bound.as_ref(), run(), &server(), &node())
+		.await
+		.unwrap();
 	let data = stdio_session::plugin_data(run(), &server().plugin);
 	pod.files
 		.lock()
@@ -1003,7 +1268,7 @@ async fn a_run_that_lost_its_authority_keeps_the_saved_version_and_its_live_area
 	*host.forbidden.lock().unwrap() = true;
 
 	// Act
-	sessions.close(run()).await;
+	close_of(&sessions, run()).await;
 
 	// Assert
 	assert_eq!(host.saved.lock().unwrap().clone().unwrap()[0].bytes, b"old");
@@ -1016,9 +1281,9 @@ async fn a_run_that_lost_its_authority_keeps_the_saved_version_and_its_live_area
 async fn a_server_whose_session_never_passed_the_gate_saves_nothing() {
 	let (pod, host, sessions, bound) = setup();
 	*host.forbidden.lock().unwrap() = true;
-	let _ = bound.list(run(), &server(), &node()).await;
+	let _ = list_of(bound.as_ref(), run(), &server(), &node()).await;
 
-	sessions.close(run()).await;
+	close_of(&sessions, run()).await;
 
 	assert_eq!(*host.saves.lock().unwrap(), 0);
 	assert!(host.not_saved.lock().unwrap().is_empty());
@@ -1036,14 +1301,14 @@ async fn a_start_dropped_at_its_time_limit_is_fenced_and_stopped_before_the_data
 	});
 	let dropped = tokio::time::timeout(
 		Duration::from_millis(50),
-		bound.list(run(), &server(), &node()),
+		list_of(bound.as_ref(), run(), &server(), &node()),
 	)
 	.await;
 	assert!(dropped.is_err());
 	let operation_id = pod.starts.lock().unwrap()[0].operation_id.clone();
 
 	// Act
-	sessions.close(run()).await;
+	close_of(&sessions, run()).await;
 
 	// Assert: the process the start may have launched is stopped by id and by Run before the
 	// plugin data is read for saving or removed.
@@ -1072,9 +1337,9 @@ async fn a_start_whose_answer_was_lost_blocks_the_next_start_until_it_is_account
 	))));
 
 	// Act
-	let lost = bound.list(run(), &server(), &node()).await;
-	let blocked = bound.list(run(), &server(), &node()).await;
-	sessions.close(run()).await;
+	let lost = list_of(bound.as_ref(), run(), &server(), &node()).await;
+	let blocked = list_of(bound.as_ref(), run(), &server(), &node()).await;
+	close_of(&sessions, run()).await;
 
 	// Assert: no second process starts next to the first, and the Run's data stays in place.
 	assert!(
@@ -1100,7 +1365,9 @@ async fn a_start_whose_answer_was_lost_blocks_the_next_start_until_it_is_account
 		refused: true,
 		status: None,
 	});
-	let tools = bound.list(run(), &server(), &node()).await.unwrap();
+	let tools = list_of(bound.as_ref(), run(), &server(), &node())
+		.await
+		.unwrap();
 
 	// Assert
 	assert_eq!(tools.len(), 1);
@@ -1113,14 +1380,16 @@ async fn a_start_whose_answer_was_lost_blocks_the_next_start_until_it_is_account
 async fn a_call_waiting_while_the_run_closes_starts_a_fresh_session_after_the_close() {
 	// Arrange
 	let (pod, host, sessions, bound) = setup();
-	bound.list(run(), &server(), &node()).await.unwrap();
+	list_of(bound.as_ref(), run(), &server(), &node())
+		.await
+		.unwrap();
 	let state = sessions.runs.lock().unwrap()[&run()].clone();
 	let held = state.activity.write().await;
 
 	// Act: a close and a call both wait for the Run's lock; the close was first.
 	let closing = tokio::spawn({
 		let sessions = sessions.clone();
-		async move { sessions.close(run()).await }
+		async move { close_of(&sessions, run()).await }
 	});
 	for _ in 0..16 {
 		tokio::task::yield_now().await;
@@ -1128,17 +1397,17 @@ async fn a_call_waiting_while_the_run_closes_starts_a_fresh_session_after_the_cl
 	let calling = tokio::spawn({
 		let bound = sessions.bind(run(), host.clone());
 		async move {
-			bound
-				.call(
-					run(),
-					&server(),
-					&node(),
-					"search",
-					&digest(),
-					json!({}),
-					"k1",
-				)
-				.await
+			call_of(
+				bound.as_ref(),
+				run(),
+				&server(),
+				&node(),
+				"search",
+				&digest(),
+				json!({}),
+				"k1",
+			)
+			.await
 		}
 	});
 	for _ in 0..16 {
@@ -1174,24 +1443,26 @@ async fn a_session_whose_pod_was_replaced_is_accounted_for_by_the_runs_stop() {
 	// Arrange: a call's answer is lost, and the stop by id cannot confirm the session's end
 	// because its Pod was replaced.
 	let (pod, host, sessions, bound) = setup();
-	bound.list(run(), &server(), &node()).await.unwrap();
+	list_of(bound.as_ref(), run(), &server(), &node())
+		.await
+		.unwrap();
 	*pod.stop_fails.lock().unwrap() = true;
 	pod.answer(Err(ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::McpCallFailed,
 		message: "MCP call outcome is unknown".into(),
 		call: None,
 	}));
-	let lost = bound
-		.call(
-			run(),
-			&server(),
-			&node(),
-			"search",
-			&digest(),
-			json!({}),
-			"k1",
-		)
-		.await;
+	let lost = call_of(
+		bound.as_ref(),
+		run(),
+		&server(),
+		&node(),
+		"search",
+		&digest(),
+		json!({}),
+		"k1",
+	)
+	.await;
 	assert!(matches!(lost, Err(Error::Upstream(_))));
 	for _ in 0..2 {
 		pod.refusals.lock().unwrap().push_back(CommandRefusal {
@@ -1201,8 +1472,8 @@ async fn a_session_whose_pod_was_replaced_is_accounted_for_by_the_runs_stop() {
 	}
 
 	// Act
-	let tools = bound.list(run(), &server(), &node()).await;
-	sessions.close(run()).await;
+	let tools = list_of(bound.as_ref(), run(), &server(), &node()).await;
+	close_of(&sessions, run()).await;
 
 	// Assert: the Runner's stop of the Run's sessions confirmed it, so a new session started
 	// and the close saved the plugin data.
@@ -1220,7 +1491,9 @@ async fn run_wide_recovery_reopens_a_sibling_session_it_stopped() {
 		server: ServerName::try_from("other".to_owned()).unwrap(),
 		..server()
 	};
-	bound.list(run(), &first, &node()).await.unwrap();
+	list_of(bound.as_ref(), run(), &first, &node())
+		.await
+		.unwrap();
 
 	*pod.start_outcome.lock().unwrap() = Some(Some(ExecutionPodError::Transport(Error::upstream(
 		crate::upstream::Service::Runner,
@@ -1234,13 +1507,23 @@ async fn run_wide_recovery_reopens_a_sibling_session_it_stopped() {
 			status: Some("interrupted".into()),
 		});
 	}
-	assert!(bound.list(run(), &second, &node()).await.is_err());
+	assert!(
+		list_of(bound.as_ref(), run(), &second, &node())
+			.await
+			.is_err()
+	);
 	assert_eq!(
-		bound.list(run(), &second, &node()).await.unwrap()[0].name,
+		list_of(bound.as_ref(), run(), &second, &node())
+			.await
+			.unwrap()[0]
+			.name,
 		"search"
 	);
 	assert_eq!(
-		bound.list(run(), &first, &node()).await.unwrap()[0].name,
+		list_of(bound.as_ref(), run(), &first, &node())
+			.await
+			.unwrap()[0]
+			.name,
 		"search"
 	);
 
@@ -1261,7 +1544,13 @@ async fn a_saved_plugin_snapshot_survives_a_stale_placement() {
 	runtime.file(path, &stdio_session::pack_data(&saved));
 	*runtime.stale.lock().unwrap() = 1;
 
-	assert_eq!(read_layer_data(&pod, path).await.unwrap(), Some(saved));
+	let loaded = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| read_layer_data(outside, &pod, path).await,
+	))
+	.await
+	.unwrap();
+	assert_eq!(loaded, Some(saved));
 	assert_eq!(
 		runtime.calls(),
 		["file_manifest", "ensure", "file_manifest", "file_read"]
@@ -1278,11 +1567,54 @@ async fn a_lost_live_plugin_area_cannot_replace_the_saved_version() {
 	for refusal in [&runtime.stale, &runtime.unavailable] {
 		*refusal.lock().unwrap() = 1;
 		assert!(
-			save_data(&storage, &pod, run(), &server().plugin)
-				.await
-				.is_err()
+			crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					save_data(outside, &storage, &pod, run(), &server().plugin).await
+				}
+			))
+			.await
+			.is_err()
 		);
 	}
 	assert_eq!(runtime.calls(), ["file_manifest", "file_manifest"]);
 	assert_eq!(*host.saves.lock().unwrap(), 0);
+}
+
+fn changed(tool: &str) -> OutsideRefusal {
+	OutsideRefusal::CapabilityChanged {
+		tool: tool.to_owned(),
+	}
+}
+
+fn assert_refused(result: &Result<Value>, expected: &OutsideRefusal) {
+	assert!(
+		matches!(result, Err(Error::ToolRefused(refusal)) if OutsideRefusal::named(refusal) == Some(expected)),
+		"{result:?}"
+	);
+}
+
+#[rstest::rstest]
+#[case::internal_error(json!({"error": {"code": -32603, "message": "boom"}}), false, AgentStatus::Uncertain, "boom")]
+#[case::other_error(json!({"error": {"code": -1, "message": "boom"}}), false, AgentStatus::Uncertain, "boom")]
+#[case::no_code(json!({"error": {"message": "boom"}}), false, AgentStatus::Uncertain, "boom")]
+#[case::no_message(json!({"error": {"code": -1}}), false, AgentStatus::Uncertain, "MCP error")]
+#[case::repeatable(json!({"error": {"code": -32603, "message": "boom"}}), true, AgentStatus::Failed, "boom")]
+#[case::invalid_params(json!({"error": {"code": -32602, "message": "boom"}}), false, AgentStatus::Failed, "boom")]
+#[case::parse_error(json!({"error": {"code": -32700, "message": "boom"}}), false, AgentStatus::Failed, "boom")]
+fn a_server_error_answer_quotes_the_server_and_says_whether_the_call_may_have_run(
+	#[case] message: Value,
+	#[case] replay_safe: bool,
+	#[case] status: AgentStatus,
+	#[case] words: &str,
+) {
+	// Act
+	let receipt = call_result(message, replay_safe).unwrap();
+
+	// Assert
+	let result = AgentResult::from_transport(receipt);
+	assert_eq!(result.status(), status);
+	let error = result.explanation().expect("an error result");
+	assert_eq!(error.code().as_str(), "tool_protocol_error");
+	assert_eq!(error.quotes()[0].text(), words);
 }

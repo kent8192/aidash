@@ -34,6 +34,29 @@ fn pinned_failures_fail_and_media_failures_pause_with_their_reasons() {
 	}
 }
 
+/// A worker that only has the classification still settles the boundary (ADR 0253).
+#[test]
+fn placement_and_recipient_limits_keep_their_boundary() {
+	for (error, boundary) in [
+		(
+			NativeError::StaleTaskPodRead,
+			BoundaryFailure::Placement(PlacementFailureCode::StaleGeneration),
+		),
+		(
+			NativeError::RecipientInputLimit("no room".into()),
+			BoundaryFailure::Context(ContextFailureCode::RecipientInputLimit),
+		),
+	] {
+		let failure = classify_failure(&error);
+		assert_eq!(failure.message(), error.to_string());
+		assert!(!failure.retryable() && failure.transient_error().is_none());
+		assert_eq!(
+			aidash_application::recovery::StepFailure::from(failure).boundary,
+			boundary
+		);
+	}
+}
+
 #[test]
 fn a_refused_authority_change_never_fails_a_run() {
 	assert!(matches!(
@@ -61,5 +84,31 @@ fn queue_full_is_a_short_command_admission_wait() {
 			);
 		}
 		other => panic!("queue_full became {other:?}"),
+	}
+}
+
+/// A code nobody has classified, or one only a person can fix, never joins the
+/// 24 h service outage, whichever way the refusal left the Runner port (#2188).
+#[test]
+fn a_refusal_that_needs_a_person_never_joins_the_24_hour_outage() {
+	use aidash_application::ports::capabilities::execution_pod::{PodOutage, RunnerRefusal};
+	for code in ["brand_new_refusal", "image_missing", "crash_loop"] {
+		let outage = NativeError::PodOutage(PodOutage {
+			code: PodCode::from(code),
+			message: "refused".into(),
+			may_have_run: false,
+		});
+		let refusal = NativeError::Runner(Box::new(RunnerRefusal {
+			code: PodCode::from(code),
+			message: "refused".into(),
+			call: None,
+		}));
+		for error in [outage, refusal] {
+			let failure = classify_failure(&error);
+			assert!(
+				matches!(failure, ExecutionFailure::OperatorNeeded(_)),
+				"{code}: {failure:?}"
+			);
+		}
 	}
 }

@@ -2,16 +2,20 @@
 //! relabeling (#241). Members list them; Tenant Administrators create,
 //! relabel, delete and restore them. A Deployment Administrator only lists
 //! deleted Nodes and purges one immediately (ADR 0083, ADR 0102).
-use crate::apps::identity::models::{AdministrationActor, AdministrationEvent, NodeDeletion};
+use crate::apps::identity::models::{
+	AdministrationActor, AdministrationEvent, NodeDeletion, deferred,
+};
 use crate::apps::identity::oidc::BrowserOrigin;
-use crate::apps::identity::repositories::{node_deletions, nodes, tenants::Creator};
+use crate::apps::identity::repositories::{
+	node_deletions, nodes, standing_instructions, tenants::Creator,
+};
 use crate::apps::identity::serializers::nodes::{
 	NodeCreation, NodeDeletionRecord, NodeDeletionRequest, NodeLabelUpdate, NodeList, NodeRecord,
 	NodeState,
 };
-use crate::apps::identity::services::access::NativeAccess;
 use crate::apps::identity::services::tenant_administration::TenantAdministrations;
 use crate::authorization::identity::Actor;
+use crate::database::lock_order::LockMode;
 use crate::federation::Federation;
 use crate::{Error, Result};
 use aidash_application::tenancy::TenancyScope;
@@ -119,6 +123,7 @@ impl Nodes {
 
 	pub(crate) async fn list(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		page: NodeList,
@@ -132,35 +137,44 @@ impl Nodes {
 				let scope = TenancyScope::tenant(&tenant)?;
 				f.store
 					.pool
-					.atomic(&scope, async |tx| {
+					.atomic_with(outside, &scope, async |tx| {
 						super::remote::deployment_administrator::tenant(tx, &tenant).await?;
 						self.records_in(tx, &tenant, &page).await
 					})
 					.await?
 			}
-			Actor::DeploymentAdministrator => return Err(Error::Forbidden),
+			Actor::DeploymentAdministrator => {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
+			}
 			Actor::Subject(identity) => {
 				if identity.tenant != tenant {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::WrongScope,
+					));
 				}
-				let mut access = NativeAccess::begin(&f.store, &identity).await?;
-				let result = async {
-					let resource = access.resource("node", rules::COLLECTION, json!({}));
-					access
-						.require(
-							&resource,
-							if page.include_deleted {
-								rules::NODE_DELETE
-							} else {
-								rules::NODE_READ
-							},
-						)
-						.await?;
-					let (tx, tenant) = access.tenant_transaction();
-					self.records_in(tx, tenant, &page).await
-				}
-				.await;
-				access.finish(result).await?
+				crate::authorization::access::Access::scoped(
+					outside,
+					&f.store,
+					&identity,
+					async |access| {
+						let resource = access.resource("node", rules::COLLECTION, json!({}));
+						access
+							.require(
+								&resource,
+								if page.include_deleted {
+									rules::NODE_DELETE
+								} else {
+									rules::NODE_READ
+								},
+							)
+							.await?;
+						self.records_in(access.tx.as_mut(), &access.identity.tenant, &page)
+							.await
+					},
+				)
+				.await?
 			}
 		};
 		Ok(rows)
@@ -184,14 +198,19 @@ impl Nodes {
 				f.store
 					.pool
 					.atomic(&administrator.scope()?, async |tx| {
+						let snapshot = administrator.lock_policy(tx, exclusive).await?;
+						nodes::lock_tenant(tx, &tenant).await?;
 						let mut snapshot = administrator
-							.lock_change(tx, exclusive, rules::NODE_CREATE)
+							.hold_change(tx, snapshot, exclusive, rules::NODE_CREATE)
 							.await?;
-						administrator
-							.require(tx, &snapshot, rules::NODE_CREATE, &tenant, json!({}))
-							.await?;
+						let audit = administrator.authorize(
+							&snapshot,
+							rules::NODE_CREATE,
+							&tenant,
+							json!({}),
+						)?;
 						let actor = AdministrationActor::TenantAdministrator(administrator.clone());
-						create_in(
+						let node = create_in(
 							&f,
 							tx,
 							&tenant,
@@ -200,7 +219,9 @@ impl Nodes {
 							&actor,
 							&mut snapshot,
 						)
-						.await
+						.await?;
+						administrator.append(tx, vec![audit]).await?;
+						Ok(node)
 					})
 					.await
 			})
@@ -225,25 +246,37 @@ impl Nodes {
 				f.store
 					.pool
 					.atomic(&administrator.scope()?, async |tx| {
-						let snapshot = administrator.lock(tx, false).await?;
-						let current = nodes::get_live(tx, &tenant, name.as_str()).await?;
-						administrator
-							.require(
+						// The Node ranks before the administrator's own rows, and
+						// the audit after everything (ADR 0256).
+						let snapshot = administrator.lock_policy(tx, false).await?;
+						let held = deferred(
+							standing_instructions::lock_owner(
 								tx,
-								&snapshot,
-								rules::NODE_UPDATE,
-								name.as_str(),
-								nodes::policy_attributes(&current.label, current.default),
+								&tenant,
+								standing_instructions::Target::Node(name.as_str()),
+								LockMode::NoKeyUpdate,
 							)
-							.await?;
-						relabel_in(
+							.await,
+						)?;
+						let snapshot = administrator.hold(tx, snapshot).await?;
+						held?;
+						let current = nodes::get_live(tx, &tenant, name.as_str()).await?;
+						let audit = administrator.authorize(
+							&snapshot,
+							rules::NODE_UPDATE,
+							name.as_str(),
+							nodes::policy_attributes(&current.label, current.default),
+						)?;
+						let node = relabel_in(
 							tx,
 							&tenant,
 							name.as_str(),
 							&label,
 							&AdministrationActor::TenantAdministrator(administrator.clone()),
 						)
-						.await
+						.await?;
+						administrator.append(tx, vec![audit]).await?;
+						Ok(node)
 					})
 					.await
 			})
@@ -313,28 +346,36 @@ impl Nodes {
 			// A Deployment Administrator only bypasses the grace period (ADR
 			// 0083); the rest of the lifecycle is Tenant administration (ADR 0102).
 			Actor::DeploymentAdministrator if !matches!(change, Change::Purge) => {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			}
 			Actor::DeploymentAdministrator => {
 				f.store
 					.pool
 					.atomic(&TenancyScope::tenant(&tenant)?, async |tx| {
-						let origin = origin.as_ref().ok_or(Error::Forbidden)?;
+						let origin = crate::dashboard_auth::required_origin(origin.as_ref())?;
+						let policy = crate::apps::identity::models::deferred(
+							crate::apps::identity::models::AuthorizationBundle::lock_snapshot(
+								tx, &tenant, true,
+							)
+							.await,
+						)?;
+						let deletion = lock_change_target(tx, &tenant, name.as_str()).await?;
 						origin.require_deployment_administrator(tx, true).await?;
+						policy?;
 						let actor = AdministrationActor::DeploymentAdministrator {
 							identity: origin.identity_id,
 						};
-						crate::apps::identity::models::AuthorizationBundle::lock_snapshot(
-							tx, &tenant, true,
-						)
-						.await?;
-						change_in(&f, tx, &tenant, name.as_str(), &change, &actor).await
+						change_in(&f, tx, &tenant, name.as_str(), deletion, &change, &actor).await
 					})
 					.await?
 			}
 			actor => {
 				if matches!(change, Change::Purge) {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::ActorNotAllowed,
+					));
 				}
 				self.administrations()
 					.run(actor, origin, &tenant, async |administrator| {
@@ -345,30 +386,33 @@ impl Nodes {
 							.pool
 							.atomic(&administrator.scope()?, async |tx| {
 								// The policy fence protects current authorization and Node admission.
+								let snapshot = administrator.lock_policy(tx, exclusive).await?;
+								let deletion =
+									lock_change_target(tx, &tenant, name.as_str()).await?;
 								let snapshot = administrator
-									.lock_change(tx, exclusive, change.permission())
+									.hold_change(tx, snapshot, exclusive, change.permission())
 									.await?;
 								let current = nodes::get(tx, &tenant, name.as_str()).await?;
-								administrator
-									.require(
-										tx,
-										&snapshot,
-										change.permission(),
-										name.as_str(),
-										nodes::policy_attributes(&current.label, current.default),
-									)
-									.await?;
-								change_in(
+								let audit = administrator.authorize(
+									&snapshot,
+									change.permission(),
+									name.as_str(),
+									nodes::policy_attributes(&current.label, current.default),
+								)?;
+								let changed = change_in(
 									&f,
 									tx,
 									&tenant,
 									name.as_str(),
+									deletion,
 									&change,
 									&AdministrationActor::TenantAdministrator(
 										administrator.clone(),
 									),
 								)
-								.await
+								.await?;
+								administrator.append(tx, vec![audit]).await?;
+								Ok(changed)
 							})
 							.await
 					})
@@ -405,19 +449,31 @@ impl Change {
 	}
 }
 
-/// The same Tenant lock serializes creation, defaults, deletion, restoration,
-/// Billing Account attachment and Tier changes.
+/// Locks what a Node change works on, between the policy and the rows of
+/// whoever changes it (ADR 0256): the Tenant lock that serializes creation,
+/// defaults, deletion, restoration, Billing Account attachment and Tier
+/// changes, and the Node's open deletion.
+async fn lock_change_target(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+	name: &str,
+) -> Result<Option<NodeDeletion>> {
+	nodes::lock_tenant(tx, tenant).await?;
+	node_deletions::current_locked(tx, tenant, name).await
+}
+
+/// Applies `change` under the locks of [`lock_change_target`], which returned
+/// `current`.
 async fn change_in(
 	f: &Federation,
 	tx: &mut reinhardt::db::orm::AtomicTransaction,
 	tenant: &str,
 	name: &str,
+	current: Option<NodeDeletion>,
 	change: &Change,
 	actor: &AdministrationActor,
 ) -> Result<(Node, Option<NodeDeletion>, u64)> {
-	nodes::lock_tenant(tx, tenant).await?;
 	let mut node = nodes::get(tx, tenant, name).await?;
-	let current = node_deletions::current_locked(tx, tenant, name).await?;
 	let deletion = match change {
 		Change::Default => {
 			if current.is_some() {
@@ -511,8 +567,9 @@ pub async fn count_live(
 	nodes::count_live(tx, tenant).await
 }
 
-/// Creates a Node under the Tenant's lock, within "Nodes per Tenant" narrowed
-/// by the Tier, and records the creation.
+/// Creates a Node within "Nodes per Tenant" narrowed by the Tier, and records
+/// the creation. The caller holds the Tenant's lock, taken before the rows of
+/// whoever creates the Node.
 async fn create_in(
 	f: &Federation,
 	tx: &mut reinhardt::db::orm::AtomicTransaction,
@@ -522,7 +579,6 @@ async fn create_in(
 	actor: &AdministrationActor,
 	snapshot: &mut crate::authorization::Snapshot,
 ) -> Result<Node> {
-	nodes::lock_tenant(tx, tenant).await?;
 	let count = nodes::count_live(tx, tenant).await?;
 	let tier = f
 		.config
@@ -620,7 +676,9 @@ async fn agent_caller(f: &Federation, run: &aidash_domain::Run) -> Result<AgentC
 	let grant = crate::apps::identity::repositories::execution::Grants { store: &f.store }
 		.grant(run.id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	let owner = crate::apps::identity::repositories::oauth_connections::owner_of_run(&f.store, run)
 		.await?
 		.ok_or_else(|| {
@@ -781,7 +839,12 @@ async fn agent_create(
 		.store
 		.pool
 		.atomic(&TenancyScope::tenant(&tenant)?, async |tx| {
-			let mut snapshot = identity.lock_native(tx, exclusive, policy.as_ref()).await?;
+			let snapshot = crate::apps::identity::models::AuthorizationBundle::lock_snapshot(
+				tx, &tenant, exclusive,
+			)
+			.await?;
+			nodes::lock_tenant(tx, &tenant).await?;
+			let mut snapshot = identity.lock_holder(tx, snapshot, policy.as_ref()).await?;
 			if !exclusive
 				&& snapshot
 					.bundle
@@ -803,16 +866,11 @@ async fn agent_create(
 			);
 			if !decision.allowed {
 				*denial.lock().expect("denial lock") = Some((evaluation, decision));
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				));
 			}
-			crate::apps::identity::models::AuthorizationDecision::append(
-				tx,
-				&tenant,
-				&evaluation,
-				&decision,
-			)
-			.await?;
-			create_in(
+			let node = create_in(
 				f,
 				tx,
 				&tenant,
@@ -828,11 +886,20 @@ async fn agent_create(
 				},
 				&mut snapshot,
 			)
-			.await
+			.await?;
+			// The audit cursor ranks after every lock of the creation.
+			crate::apps::identity::models::AuthorizationDecision::append(
+				tx,
+				&tenant,
+				&evaluation,
+				&decision,
+			)
+			.await?;
+			Ok(node)
 		})
 		.await;
 	match result {
-		Err(Error::Forbidden) => {
+		Err(Error::ForbiddenBecause(_)) => {
 			record_denial(f, &tenant, denial.into_inner().expect("denial lock")).await?;
 			Err(Error::Invalid(
 				"the person who started this conversation may not create Nodes in this Tenant (node.create)"
@@ -914,7 +981,12 @@ async fn agent_delete(
 	f.store
 		.pool
 		.atomic(&scope, async |tx| {
-			identity.lock_native(tx, true, policy.as_ref()).await?;
+			let snapshot = crate::apps::identity::models::AuthorizationBundle::lock_snapshot(
+				tx, &tenant, true,
+			)
+			.await?;
+			let current = lock_change_target(tx, &tenant, name).await?;
+			identity.lock_holder(tx, snapshot, policy.as_ref()).await?;
 			if !created_by_own_flow(tx, &tenant, name, run.task_id).await? {
 				return Err(refused());
 			}
@@ -923,6 +995,7 @@ async fn agent_delete(
 				tx,
 				&tenant,
 				name,
+				current,
 				&Change::Delete(name.to_owned()),
 				&AdministrationActor::Agent {
 					subject: identity.subject.clone(),

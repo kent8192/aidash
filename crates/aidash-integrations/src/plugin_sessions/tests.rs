@@ -445,9 +445,15 @@ impl Fixture {
 	}
 
 	async fn list_for(&self, run: Uuid) -> Result<Vec<ListedTool>> {
-		self.sessions
-			.list(run, &server("demo"), &self.config, None)
-			.await
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				self.sessions
+					.list(outside, run, &server("demo"), &self.config, None)
+					.await
+			},
+		))
+		.await
 	}
 
 	async fn call(&self, tool: &str, digest: &str, arguments: Value) -> Result<Value> {
@@ -461,19 +467,26 @@ impl Fixture {
 		digest: &str,
 		arguments: Value,
 	) -> Result<Value> {
-		self.sessions
-			.call(
-				run,
-				&server("demo"),
-				&self.config,
-				tool,
-				digest,
-				false,
-				arguments,
-				"key-1",
-				None,
-			)
-			.await
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				self.sessions
+					.call(
+						outside,
+						run,
+						&server("demo"),
+						&self.config,
+						tool,
+						digest,
+						false,
+						arguments,
+						"key-1",
+						None,
+					)
+					.await
+			},
+		))
+		.await
 	}
 }
 
@@ -556,7 +569,11 @@ async fn closing_the_run_ends_the_session_and_the_next_call_starts_another() {
 	let fixture = Fixture::start().await;
 	fixture.list().await.unwrap();
 
-	fixture.sessions.close(fixture.run).await;
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| fixture.sessions.close(outside, fixture.run).await,
+	))
+	.await;
 
 	assert_eq!(fixture.fake.deleted(), ["s1"]);
 	fixture
@@ -571,7 +588,11 @@ async fn closing_a_run_that_never_opened_a_session_changes_nothing() {
 	let fixture = Fixture::start().await;
 	fixture.list().await.unwrap();
 
-	fixture.sessions.close(Uuid::new_v4()).await;
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| fixture.sessions.close(outside, Uuid::new_v4()).await,
+	))
+	.await;
 
 	fixture.list().await.unwrap();
 	assert_eq!(fixture.fake.count("initialize"), 1);
@@ -662,7 +683,7 @@ async fn plugin_call_definitive_and_retryable_results_are_classified() {
 		.unwrap();
 	assert_eq!(
 		rejected,
-		json!({"error":{"kind":"mcp_error","message":"call rejected"}})
+		crate::tools::mcp_protocol_failure(-32603, "call rejected", false)
 	);
 }
 
@@ -685,19 +706,27 @@ async fn a_call_that_failed_after_the_server_got_it_is_not_sent_again() {
 			.contains("may have started")
 	);
 	assert_eq!(fixture.fake.count("tools/call"), 1);
-	let retryable = fixture
-		.sessions
-		.call(
-			fixture.run,
-			&server("demo"),
-			&fixture.config,
-			"alpha",
-			&digest(&alpha()),
-			true,
-			json!({"q": "x"}),
-			"read-only-key",
-			None,
-		)
+	let retryable =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				fixture
+					.sessions
+					.call(
+						outside,
+						fixture.run,
+						&server("demo"),
+						&fixture.config,
+						"alpha",
+						&digest(&alpha()),
+						true,
+						json!({"q": "x"}),
+						"read-only-key",
+						None,
+					)
+					.await
+			},
+		))
 		.await;
 	assert!(matches!(retryable, Err(Error::ToolNotDelivered { .. })));
 }
@@ -710,7 +739,13 @@ async fn retained_and_reopened_sessions_refuse_a_tool_whose_schema_changed_or_di
 			let pinned = digest(&alpha());
 			fixture.list().await.unwrap();
 			if reopen {
-				fixture.sessions.close(fixture.run).await;
+				aidash_application::OutsideTx::with_owner(
+					aidash_application::OutsideTx::with_root(
+						|_| {},
+						async |outside| fixture.sessions.close(outside, fixture.run).await,
+					),
+				)
+				.await;
 			}
 			let changed = json!({
 				"name": "alpha",
@@ -725,14 +760,10 @@ async fn retained_and_reopened_sessions_refuse_a_tool_whose_schema_changed_or_di
 
 			for _ in 0..2 {
 				let refused = fixture.call("alpha", &pinned, json!({"q": "x"})).await;
-				assert!(
-					matches!(&refused, Err(Error::Invalid(message)) if message == "CAPABILITY_CHANGED: alpha")
-				);
+				assert!(changed_capability(&refused, "alpha"), "{refused:?}");
 			}
 			let gone = fixture.call("gamma", &pinned, json!({})).await;
-			assert!(
-				matches!(&gone, Err(Error::Invalid(message)) if message == "CAPABILITY_CHANGED: gamma")
-			);
+			assert!(changed_capability(&gone, "gamma"), "{gone:?}");
 			assert_eq!(fixture.fake.count("tools/call"), 0);
 
 			fixture.fake.set_tools(vec![changed.clone(), beta()]);
@@ -769,7 +800,7 @@ async fn arguments_must_be_an_object() {
 		.call("alpha", &digest(&alpha()), json!("not an object"))
 		.await;
 
-	assert!(matches!(result, Err(Error::Invalid(_))));
+	assert!(matches!(result, Err(Error::ToolRefused(_))));
 	assert_eq!(fixture.fake.requests(), 0);
 }
 
@@ -828,26 +859,45 @@ async fn a_pasted_secret_accompanies_every_request_in_its_header(
 	let fixture = Fixture::start_with(&[("X-Region", "eu")], IDLE_LIMIT).await;
 	let secret = pasted("s3cret", attach);
 
-	fixture
-		.sessions
-		.list(fixture.run, &server("demo"), &fixture.config, Some(&secret))
-		.await
-		.unwrap();
-	fixture
-		.sessions
-		.call(
-			fixture.run,
-			&server("demo"),
-			&fixture.config,
-			"alpha",
-			&digest(&alpha()),
-			false,
-			json!({}),
-			"key-1",
-			Some(&secret),
-		)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			fixture
+				.sessions
+				.list(
+					outside,
+					fixture.run,
+					&server("demo"),
+					&fixture.config,
+					Some(&secret),
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			fixture
+				.sessions
+				.call(
+					outside,
+					fixture.run,
+					&server("demo"),
+					&fixture.config,
+					"alpha",
+					&digest(&alpha()),
+					false,
+					json!({}),
+					"key-1",
+					Some(&secret),
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 
 	let seen = fixture.fake.seen.lock().unwrap();
 	assert!(!seen.is_empty());
@@ -874,11 +924,23 @@ async fn a_session_opened_with_one_secret_version_is_not_reused_with_another() {
 	};
 
 	for secret in [&first, &rotated] {
-		fixture
-			.sessions
-			.list(fixture.run, &server("demo"), &fixture.config, Some(secret))
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				fixture
+					.sessions
+					.list(
+						outside,
+						fixture.run,
+						&server("demo"),
+						&fixture.config,
+						Some(secret),
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 	}
 
 	let seen = fixture.fake.seen.lock().unwrap();
@@ -923,10 +985,22 @@ async fn a_brokered_secret_sends_every_request_to_the_broker_with_its_token_and_
 		rest: String::new(),
 	};
 
-	sessions
-		.list(Uuid::new_v4(), &server("demo"), &config, Some(&secret))
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			sessions
+				.list(
+					outside,
+					Uuid::new_v4(),
+					&server("demo"),
+					&config,
+					Some(&secret),
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 
 	let seen = fixture.fake.seen.lock().unwrap();
 	assert!(!seen.is_empty());
@@ -955,29 +1029,58 @@ async fn a_server_that_refuses_a_pasted_secret_answers_secret_rejected_not_a_con
 	fixture.fake.set_mode(Mode::RejectCredential { scope });
 	let secret = pasted("wrong", aidash_capability::tenant_secret::Attach::Bearer);
 
-	let listed = fixture
-		.sessions
-		.list(fixture.run, &server("demo"), &fixture.config, Some(&secret))
+	let listed =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				fixture
+					.sessions
+					.list(
+						outside,
+						fixture.run,
+						&server("demo"),
+						&fixture.config,
+						Some(&secret),
+					)
+					.await
+			},
+		))
 		.await;
-	let called = fixture
-		.sessions
-		.call(
-			Uuid::new_v4(),
-			&server("demo"),
-			&fixture.config,
-			"alpha",
-			&digest(&alpha()),
-			false,
-			json!({}),
-			"key-1",
-			Some(&secret),
-		)
+	let called =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				fixture
+					.sessions
+					.call(
+						outside,
+						Uuid::new_v4(),
+						&server("demo"),
+						&fixture.config,
+						"alpha",
+						&digest(&alpha()),
+						false,
+						json!({}),
+						"key-1",
+						Some(&secret),
+					)
+					.await
+			},
+		))
 		.await;
 
 	// Listing: a typed failure the Run-start pin reports as `secret_rejected`, not a connection.
 	let error = listed.unwrap_err();
 	assert!(!matches!(error, Error::Connection(_)), "{error:?}");
-	assert!(error.to_string().contains("secret_rejected"), "{error}");
+	assert!(
+		matches!(
+			&error,
+			Error::ToolRefused(refusal)
+				if aidash_domain::tool::outside::OutsideRefusal::named(refusal)
+					== Some(&aidash_domain::tool::outside::OutsideRefusal::SecretRejected)
+		),
+		"{error:?}"
+	);
 	// Calling: an ordinary tool failure the model reads; nothing was executed.
 	assert_eq!(called.unwrap()["error"], "secret_rejected");
 	assert_eq!(fixture.fake.count("tools/call"), 0);
@@ -990,9 +1093,16 @@ async fn a_refused_oauth_connection_still_reads_as_connection_required() {
 		.fake
 		.set_mode(Mode::RejectCredential { scope: false });
 
-	let listed = fixture
-		.sessions
-		.list(fixture.run, &server("demo"), &fixture.config, None)
+	let listed =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				fixture
+					.sessions
+					.list(outside, fixture.run, &server("demo"), &fixture.config, None)
+					.await
+			},
+		))
 		.await;
 
 	assert!(matches!(listed, Err(Error::Connection(_))), "{listed:?}");
@@ -1008,9 +1118,22 @@ async fn a_secret_that_cannot_be_a_header_value_is_refused_before_any_request() 
 		},
 	);
 
-	let listed = fixture
-		.sessions
-		.list(fixture.run, &server("demo"), &fixture.config, Some(&secret))
+	let listed =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				fixture
+					.sessions
+					.list(
+						outside,
+						fixture.run,
+						&server("demo"),
+						&fixture.config,
+						Some(&secret),
+					)
+					.await
+			},
+		))
 		.await;
 
 	assert!(listed.is_err());
@@ -1023,24 +1146,44 @@ async fn an_origin_the_deployment_did_not_permit_is_refused_before_any_connectio
 	let sessions = sessions(&[], IDLE_LIMIT);
 	let config = remote(&origin, &[]);
 
-	let listed = sessions
-		.list(Uuid::new_v4(), &server("demo"), &config, None)
+	let listed =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				sessions
+					.list(outside, Uuid::new_v4(), &server("demo"), &config, None)
+					.await
+			},
+		))
 		.await;
-	let called = sessions
-		.call(
-			Uuid::new_v4(),
-			&server("demo"),
-			&config,
-			"alpha",
-			"digest",
-			false,
-			json!({}),
-			"key-1",
-			None,
-		)
+	let called =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				sessions
+					.call(
+						outside,
+						Uuid::new_v4(),
+						&server("demo"),
+						&config,
+						"alpha",
+						"digest",
+						false,
+						json!({}),
+						"key-1",
+						None,
+					)
+					.await
+			},
+		))
 		.await;
 
-	assert!(matches!(listed, Err(Error::Forbidden)));
+	assert!(matches!(
+		listed,
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied
+		))
+	));
 	assert_eq!(called.unwrap()["error"]["kind"], "outbound_policy");
 	assert!(
 		tokio::time::timeout(Duration::from_millis(200), listener.accept())
@@ -1084,23 +1227,44 @@ async fn a_server_nobody_answers_for_is_reported_as_unreachable() {
 	let origin = format!("http://{address}");
 	let sessions = sessions(&[&origin], IDLE_LIMIT);
 
-	let listed = sessions
-		.list(Uuid::new_v4(), &server("demo"), &remote(&origin, &[]), None)
+	let listed =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				sessions
+					.list(
+						outside,
+						Uuid::new_v4(),
+						&server("demo"),
+						&remote(&origin, &[]),
+						None,
+					)
+					.await
+			},
+		))
 		.await;
 
 	assert_eq!(failure(listed.unwrap_err()), Some(ListFailure::Unreachable));
-	let called = sessions
-		.call(
-			Uuid::new_v4(),
-			&server("demo"),
-			&remote(&origin, &[]),
-			"alpha",
-			&digest(&alpha()),
-			false,
-			json!({}),
-			"key",
-			None,
-		)
+	let called =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				sessions
+					.call(
+						outside,
+						Uuid::new_v4(),
+						&server("demo"),
+						&remote(&origin, &[]),
+						"alpha",
+						&digest(&alpha()),
+						false,
+						json!({}),
+						"key",
+						None,
+					)
+					.await
+			},
+		))
 		.await;
 	assert!(matches!(called, Err(Error::ToolNotDelivered { .. })));
 }
@@ -1163,10 +1327,16 @@ async fn memory_shortage_refuses_only_new_sessions_for_an_over_share_tenant() {
 	for run in [fixture.run, Uuid::new_v4(), Uuid::new_v4()] {
 		fixture.list_for(run).await.unwrap();
 	}
-	light
-		.list(Uuid::new_v4(), &identity, &fixture.config, None)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			light
+				.list(outside, Uuid::new_v4(), &identity, &fixture.config, None)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 
 	pressure.0.store(true, Ordering::Relaxed);
 	let new_run = Uuid::new_v4();
@@ -1179,10 +1349,16 @@ async fn memory_shortage_refuses_only_new_sessions_for_an_over_share_tenant() {
 		4,
 		"the refusal started no handshake"
 	);
-	light
-		.list(Uuid::new_v4(), &identity, &fixture.config, None)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			light
+				.list(outside, Uuid::new_v4(), &identity, &fixture.config, None)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 
 	pressure.0.store(false, Ordering::Relaxed);
 	fixture.list_for(new_run).await.unwrap();
@@ -1203,7 +1379,11 @@ async fn two_runs_never_share_a_session() {
 		HashSet::from([Some("s1".to_owned()), Some("s2".to_owned())])
 	);
 
-	fixture.sessions.close(first).await;
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| fixture.sessions.close(outside, first).await,
+	))
+	.await;
 	assert_eq!(fixture.fake.deleted(), ["s1"]);
 	fixture
 		.call_for(second, "alpha", &digest(&alpha()), json!({}))
@@ -1221,21 +1401,29 @@ async fn modern_http_returns_one_input_batch_and_only_an_explicit_continuation_s
 	let fixture = Fixture::start().await;
 	fixture.fake.set_mode(Mode::Modern);
 	fixture.list().await.unwrap();
-	let input = fixture
-		.sessions
-		.round(
-			fixture.run,
-			&server("demo"),
-			&fixture.config,
-			"alpha",
-			&digest(&alpha()),
-			false,
-			json!({"q":"original"}),
-			"call",
-			None,
-			None,
-			None,
-		)
+	let input =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				fixture
+					.sessions
+					.round(
+						outside,
+						fixture.run,
+						&server("demo"),
+						&fixture.config,
+						"alpha",
+						&digest(&alpha()),
+						false,
+						json!({"q":"original"}),
+						"call",
+						None,
+						None,
+						None,
+					)
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	let ToolRound::InputRequired(input) = input else {
@@ -1250,21 +1438,29 @@ async fn modern_http_returns_one_input_batch_and_only_an_explicit_continuation_s
 		.answer("form", json!({"action":"decline"}), now)
 		.unwrap();
 	checkpoint.answer("sample", json!({"role":"assistant","model":"run-model","content":{"type":"text","text":"approved answer"}}), now).unwrap();
-	let result = fixture
-		.sessions
-		.round(
-			fixture.run,
-			&server("demo"),
-			&fixture.config,
-			"alpha",
-			&digest(&alpha()),
-			false,
-			json!({"q":"original"}),
-			"call",
-			Some(&checkpoint),
-			None,
-			None,
-		)
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				fixture
+					.sessions
+					.round(
+						outside,
+						fixture.run,
+						&server("demo"),
+						&fixture.config,
+						"alpha",
+						&digest(&alpha()),
+						false,
+						json!({"q":"original"}),
+						"call",
+						Some(&checkpoint),
+						None,
+						None,
+					)
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	assert!(
@@ -1313,19 +1509,28 @@ async fn legacy_inputs_are_answered_inside_the_live_call_and_overlaps_are_refuse
 			allow.then(|| handler.clone() as Arc<dyn PluginInputs>);
 		let round = tokio::time::timeout(
 			Duration::from_secs(3),
-			fixture.sessions.round(
-				fixture.run,
-				&server("demo"),
-				&fixture.config,
-				"alpha",
-				&digest(&alpha()),
-				false,
-				json!({}),
-				"call",
-				None,
-				input,
-				None,
-			),
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					fixture
+						.sessions
+						.round(
+							outside,
+							fixture.run,
+							&server("demo"),
+							&fixture.config,
+							"alpha",
+							&digest(&alpha()),
+							false,
+							json!({}),
+							"call",
+							None,
+							input,
+							None,
+						)
+						.await
+				},
+			)),
 		)
 		.await
 		.unwrap()
@@ -1371,20 +1576,33 @@ async fn a_live_input_wait_is_not_evicted_when_idle_and_can_still_be_cancelled()
 	});
 	let server = server("demo");
 	let schema = digest(&alpha());
-	let round = fixture.sessions.round(
-		fixture.run,
-		&server,
-		&fixture.config,
-		"alpha",
-		&schema,
-		false,
-		json!({}),
-		"call",
-		None,
-		Some(input.clone()),
-		None,
-	);
-	tokio::pin!(round);
+	let sessions = fixture.sessions.clone();
+	let run = fixture.run;
+	let config = fixture.config.clone();
+	let input_for_task = input.clone();
+	let mut round = tokio::spawn(aidash_application::OutsideTx::with_owner(
+		aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				sessions
+					.round(
+						outside,
+						run,
+						&server,
+						&config,
+						"alpha",
+						&schema,
+						false,
+						json!({}),
+						"call",
+						None,
+						Some(input_for_task),
+						None,
+					)
+					.await
+			},
+		),
+	));
 	tokio::select! {
 		_ = input.entered.notified() => {},
 		result = &mut round => panic!("call ended before its input was answered: {result:?}"),
@@ -1393,13 +1611,31 @@ async fn a_live_input_wait_is_not_evicted_when_idle_and_can_still_be_cancelled()
 	tokio::time::sleep(Duration::from_millis(30)).await;
 	fixture.list_for(Uuid::new_v4()).await.unwrap();
 	assert!(!fixture.fake.deleted().contains(&"s1".to_owned()));
-	fixture.sessions.close(fixture.run).await;
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| fixture.sessions.close(outside, fixture.run).await,
+	))
+	.await;
 	assert!(
 		tokio::time::timeout(Duration::from_secs(3), round)
 			.await
+			.unwrap()
 			.unwrap()
 			.is_err()
 	);
 	until(|| fixture.fake.deleted().contains(&"s1".to_owned())).await;
 	input.released.notify_one();
+}
+
+/// Whether the call was refused because the server no longer offers `name` as pinned.
+fn changed_capability(result: &aidash_application::Result<Value>, name: &str) -> bool {
+	use aidash_domain::tool::outside::OutsideRefusal;
+	matches!(
+		result,
+		Err(Error::ToolRefused(refusal))
+			if matches!(
+				OutsideRefusal::named(refusal),
+				Some(OutsideRefusal::CapabilityChanged { tool }) if tool == name
+			)
+	)
 }

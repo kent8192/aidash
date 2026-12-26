@@ -79,7 +79,7 @@ async fn patch_blob(
 	if runner.failing.load(Ordering::SeqCst) {
 		return StatusCode::INTERNAL_SERVER_ERROR.into_response();
 	}
-	// The Python Runner requires a declared segment length even for the final empty PATCH.
+	// The Runner requires a declared segment length even for the final empty PATCH.
 	if headers.get("content-length").and_then(|v| v.to_str().ok())
 		!= Some(body.len().to_string().as_str())
 	{
@@ -483,4 +483,28 @@ async fn zero_byte_file_is_staged_with_an_explicit_segment_length() {
 	let blobs = rig.runner.blobs.lock().unwrap();
 	assert_eq!(blobs[&file].length, Some(0));
 	assert!(blobs[&file].data.is_empty());
+}
+
+#[tokio::test]
+async fn a_verified_cache_hit_restarts_the_stall_window_without_a_patch() {
+	let rig = rig().await;
+	let file = digest_of(&rig.files[0]);
+	rig.runner.blobs.lock().unwrap().insert(
+		file.clone(),
+		Blob {
+			data: rig.files[0].clone(),
+			length: Some(rig.files[0].len() as u64),
+		},
+	);
+	let mut worker = Worker::new(
+		fast(),
+		rig.target.clone(),
+		rig.target.endpoint.trim_end_matches('/').to_owned(),
+		rig.versions.clone(),
+	);
+	worker.last_progress = Instant::now() - Duration::from_secs(10);
+	let before = Instant::now();
+	assert!(worker.upload(file.parse().unwrap()).await.is_ok());
+	assert!(worker.last_progress >= before);
+	assert!(rig.runner.patches.lock().unwrap().is_empty());
 }

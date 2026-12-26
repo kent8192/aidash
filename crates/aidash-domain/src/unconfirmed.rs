@@ -46,7 +46,6 @@ pub enum Kind {
 	Message,
 	HumanRequest,
 	SemanticEntry,
-	MemoryUnit,
 }
 
 /// How many rows one response scanned and could not confirm because `node` did
@@ -223,14 +222,14 @@ mod tests {
 
 		let entry = Unconfirmed {
 			node: NODE.into(),
-			kind: Kind::MemoryUnit,
+			kind: Kind::SemanticEntry,
 			thread_id: Uuid::from_u128(1),
 			count: 2,
 		};
 		let mut left_out = serde_json::json!({"matches": [], "unconfirmed": [entry.clone()]});
 		for_tool(&mut left_out);
 		assert_eq!(left_out["unconfirmed"][0]["count"], 2);
-		assert_eq!(left_out["unconfirmed"][0]["kind"], "memory_unit");
+		assert_eq!(left_out["unconfirmed"][0]["kind"], "semantic_entry");
 		assert_eq!(left_out["unconfirmed_note"], NOTE);
 		let mut recalled = serde_json::json!({"result": "recall"});
 		attach(&mut recalled, vec![entry]);

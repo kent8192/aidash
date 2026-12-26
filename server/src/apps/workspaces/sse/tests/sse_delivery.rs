@@ -15,7 +15,7 @@ use common::*;
 use futures_util::FutureExt;
 use futures_util::{StreamExt, stream::BoxStream};
 use http::Request;
-use reinhardt::query::{Alias, Expr, IntoIden, PostgresQueryBuilder, Query, SimpleExpr};
+use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _};
 use rstest::fixture;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -435,20 +435,16 @@ async fn closed_gate_suppresses_reads_and_resumes_without_a_new_hint(
 		.f
 		.store
 		.control_pool
-		.fixture_driver()
-		.begin()
+		.begin(&TEST_FIXTURE)
 		.await
 		.unwrap();
 	// Hold the participant's exclusive visibility lock (ADR 0153).
-	sqlx::query(
-		&Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![Expr::value(71_153_001_i64).into()],
-			))
-			.to_string(PostgresQueryBuilder),
+	aidash_server::database::lock_order::advisory_xact(
+		gate.as_mut(),
+		aidash_server::database::lock_order::LockResource::AdvisoryVisibility,
+		aidash_server::database::lock_order::LockKey::Int(71_153_001),
+		vec![Expr::value(71_153_001_i64).into()],
 	)
-	.execute(&mut *gate)
 	.await
 	.unwrap();
 	let before = fixture.service.snapshot();
@@ -579,8 +575,6 @@ async fn global_stream_filters_revoked_threads_without_rewinding_on_restore(
 	drop((all, selected));
 	fixture.finish().await;
 }
-
-use reinhardt::query::QueryStatementBuilder as _;
 
 type SseFuture =
 	futures_util::future::Shared<futures_util::future::BoxFuture<'static, Arc<Fixture>>>;

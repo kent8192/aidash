@@ -510,14 +510,14 @@ impl Model for RunActivationModel {
 
 	fn properties(&self) -> Vec<Property<Self>> {
 		vec![
-			Property::always("at most one worker holds active authority", |_, s| {
+			Property::<Self>::always("at most one worker holds active authority", |_, s| {
 				!s.dual_authority
 			}),
-			Property::always("stale or superseded obligation never claims", |_, s| {
+			Property::<Self>::always("stale or superseded obligation never claims", |_, s| {
 				!s.stale_claim_won
 			}),
-			Property::always("no runnable run drops its wake", |_, s| !s.dropped_wake),
-			Property::sometimes("run reaches completion after recovery", |_, s| {
+			Property::<Self>::always("no runnable run drops its wake", |_, s| !s.dropped_wake),
+			Property::<Self>::sometimes("run reaches completion after recovery", |_, s| {
 				s.run_phase == 2
 			}),
 		]
@@ -543,22 +543,21 @@ fn run_x_activation_model_holds_authority_and_no_dropped_wakes() {
 #[test]
 fn wait_graph_detects_non_cyclic_unowned_wait() {
 	let mut graph = WaitGraph::default();
-	let a = WaitNode::TeamParticipant {
-		participant: "a".into(),
-	};
-	let b = WaitNode::TeamParticipant {
-		participant: "b".into(),
-	};
+	let a = WaitNode::team("a");
+	let b = WaitNode::team("b");
 	graph.add_edge(a.clone(), b.clone(), WaitKind::Ask, "a waits on b");
-	graph.set_owner(a.clone(), ProgressOwner::AutoProgressing);
-	graph.set_owner(
-		b.clone(),
-		ProgressOwner::Unowned {
-			reason: "Run ended while still waited on".into(),
-		},
+	graph.register_node(a.clone(), ProgressOwner::Runnable);
+	graph.register_node(b.clone(), ProgressOwner::Missing);
+	let unowned = graph.find_unresolvable_waits();
+	assert_eq!(unowned.len(), 2);
+	assert!(
+		unowned
+			.iter()
+			.any(|wait| wait.node == a && wait.terminal_blocker == b)
 	);
-	let unowned = graph.find_unowned_waits();
-	assert_eq!(unowned.len(), 1);
-	assert_eq!(unowned[0].terminal, b);
-	assert_eq!(unowned[0].waiters, vec![a]);
+	assert!(
+		unowned
+			.iter()
+			.any(|wait| wait.node == b && wait.terminal_blocker == b)
+	);
 }

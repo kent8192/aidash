@@ -102,7 +102,7 @@ impl Coordinator {
 			return self.status(id).await;
 		}
 		let votes = self.votes(id).await?;
-		if let Some((vote, operation)) = next_participant(&state, &votes) {
+		if let Some((vote, operation)) = next_participant(&state, &votes)? {
 			let share = state.share(&vote.node_id)?;
 			match self.send(&state, &share, operation).await {
 				Ok(response) => {
@@ -120,7 +120,8 @@ impl Coordinator {
 							error,
 							Error::Conflict(_)
 								| Error::Invalid(_) | Error::NotFound(_)
-								| Error::Forbidden | Error::Unauthorized
+								| Error::ForbiddenBecause(_)
+								| Error::Unauthorized
 						) || (matches!(error, Error::TransactionPending)
 							&& self.repository.scoped(id).await?))
 					{

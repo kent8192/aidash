@@ -10,8 +10,8 @@ use aidash_application::{
 	provider_access::KeylessAccess,
 	provider_credentials::Store as SecretStore,
 	tenant_secrets::{
-		CallSecret, Put, Repository, Resolved, Scope, SecretCall, SecretCallGrant, SecretCalls,
-		Service, endpoint_destination,
+		CallSecret, Claim, ClaimOutcome, Put, Repository, Resolved, SecretCall, SecretCallGrant,
+		SecretCalls, Service, endpoint_destination,
 	},
 };
 use aidash_broker::tenant_secret::{
@@ -50,10 +50,7 @@ use std::{
 	},
 	time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::{
-	sync::{Mutex as AsyncMutex, OwnedMutexGuard},
-	task::JoinHandle,
-};
+use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -261,21 +258,107 @@ struct Data {
 }
 #[derive(Clone, Default)]
 struct Repo(Arc<AsyncMutex<Data>>);
-struct Lease {
-	guard: OwnedMutexGuard<Data>,
-	data: Data,
-	tenant: String,
-}
 #[async_trait]
 impl Repository for Repo {
-	async fn begin(&self, tenant: &str) -> Result<Box<dyn Scope>, Error> {
-		let guard = self.0.clone().lock_owned().await;
-		let data = guard.clone();
-		Ok(Box::new(Lease {
-			guard,
-			data,
-			tenant: tenant.into(),
+	async fn named(&self, tenant: &str, name: &str) -> Result<Option<TenantSecret>, Error> {
+		Ok(self
+			.0
+			.lock()
+			.await
+			.rows
+			.values()
+			.find(|row| {
+				row.tenant == tenant
+					&& row.name == name
+					&& row.state != aidash_domain::tenant_secrets::State::Deleted
+			})
+			.cloned())
+	}
+	async fn by_id(&self, _tenant: &str, id: Uuid) -> Result<Option<TenantSecret>, Error> {
+		Ok(self.0.lock().await.rows.get(&id).cloned())
+	}
+	async fn list(&self, tenant: &str) -> Result<Vec<TenantSecret>, Error> {
+		Ok(self
+			.0
+			.lock()
+			.await
+			.rows
+			.values()
+			.filter(|row| {
+				row.tenant == tenant && row.state != aidash_domain::tenant_secrets::State::Deleted
+			})
+			.cloned()
+			.collect())
+	}
+	async fn acquire_claim(
+		&self,
+		_tenant: &str,
+		_lease_seconds: i64,
+	) -> Result<ClaimOutcome, Error> {
+		Ok(ClaimOutcome::Acquired(Claim {
+			owner_token: Uuid::new_v4(),
+			generation: 1,
 		}))
+	}
+	async fn release_claim(&self, _tenant: &str, _claim: Claim) -> Result<(), Error> {
+		Ok(())
+	}
+	async fn owned_fenced(
+		&self,
+		tenant: &str,
+		_claim: Claim,
+		owner: Option<&str>,
+		name: &str,
+	) -> Result<Option<TenantSecret>, Error> {
+		self.owned(tenant, owner, name).await
+	}
+	async fn by_id_fenced(
+		&self,
+		tenant: &str,
+		_claim: Claim,
+		id: Uuid,
+	) -> Result<Option<TenantSecret>, Error> {
+		self.by_id(tenant, id).await
+	}
+	async fn insert_fenced(
+		&self,
+		tenant: &str,
+		_claim: Claim,
+		max_per_tenant: usize,
+		value: &TenantSecret,
+	) -> Result<(), Error> {
+		let mut data = self.0.lock().await;
+		let count = data
+			.rows
+			.values()
+			.filter(|row| {
+				row.tenant == tenant && row.state != aidash_domain::tenant_secrets::State::Deleted
+			})
+			.count();
+		if count >= max_per_tenant {
+			return Err(Error::Conflict("Tenant Secret quota reached".into()));
+		}
+		data.rows.insert(value.id, value.clone());
+		Ok(())
+	}
+	async fn save_fenced(
+		&self,
+		_tenant: &str,
+		_claim: Claim,
+		_expected_revision: i64,
+		value: &TenantSecret,
+		event: &str,
+		_actor: &str,
+		_setting_request: Option<(Uuid, &str)>,
+	) -> Result<(), Error> {
+		let mut data = self.0.lock().await;
+		data.rows.insert(value.id, value.clone());
+		data.events.push((event.into(), value.revision));
+		Ok(())
+	}
+	async fn remove_fenced(&self, _tenant: &str, _claim: Claim, id: Uuid) -> Result<(), Error> {
+		self.0.lock().await.rows.remove(&id);
+		Ok(())
 	}
 	async fn reconciliation_candidates(
 		&self,
@@ -303,56 +386,6 @@ impl Repository for Repo {
 			.filter(|row| row.tenant == tenant)
 			.cloned()
 			.collect())
-	}
-}
-#[async_trait]
-impl Scope for Lease {
-	async fn named(&mut self, name: &str) -> Result<Option<TenantSecret>, Error> {
-		Ok(self
-			.data
-			.rows
-			.values()
-			.find(|row| {
-				row.tenant == self.tenant
-					&& row.name == name
-					&& row.state != aidash_domain::tenant_secrets::State::Deleted
-			})
-			.cloned())
-	}
-	async fn by_id(&mut self, id: Uuid) -> Result<Option<TenantSecret>, Error> {
-		Ok(self.data.rows.get(&id).cloned())
-	}
-	async fn list(&mut self) -> Result<Vec<TenantSecret>, Error> {
-		Ok(self
-			.data
-			.rows
-			.values()
-			.filter(|row| {
-				row.tenant == self.tenant
-					&& row.state != aidash_domain::tenant_secrets::State::Deleted
-			})
-			.cloned()
-			.collect())
-	}
-	async fn count(&mut self) -> Result<usize, Error> {
-		Ok(self.list().await?.len())
-	}
-	async fn insert(&mut self, value: &TenantSecret) -> Result<(), Error> {
-		self.data.rows.insert(value.id, value.clone());
-		Ok(())
-	}
-	async fn save(&mut self, value: &TenantSecret, event: &str, _: &str) -> Result<(), Error> {
-		self.data.rows.insert(value.id, value.clone());
-		self.data.events.push((event.into(), value.revision));
-		Ok(())
-	}
-	async fn remove(&mut self, id: Uuid) -> Result<(), Error> {
-		self.data.rows.remove(&id);
-		Ok(())
-	}
-	async fn commit(mut self: Box<Self>) -> Result<(), Error> {
-		*self.guard = self.data.clone();
-		Ok(())
 	}
 }
 
@@ -699,16 +732,26 @@ async fn an_http_tool_call_carries_the_value_only_between_the_broker_and_upstrea
 	let h = Harness::new().await;
 	let metadata = h.put_secret("tenant-a", "search", &[HTTP_HOST]).await;
 	let call = h.call_secret(HTTP_ENDPOINT, &["POST"]).await;
-	let result = h
-		.tools(&["https://upstream.test"])
-		.invoke(
-			&http_tool(HTTP_ENDPOINT),
-			json!({"query":"w7"}),
-			"call-key",
-			Some(&call),
-		)
+	let tools = h.tools(&["https://upstream.test"]);
+	let tool = http_tool(HTTP_ENDPOINT);
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				tools
+					.invoke(
+						outside,
+						&tool,
+						json!({"query":"w7"}),
+						"call-key",
+						Some(&call),
+					)
+					.await
+			},
+		))
 		.await
 		.unwrap();
+	let result = &result[aidash_domain::agent_result::OUTSIDE_BODY];
 	assert_eq!(result["path"], "/v1/tools/invoke");
 	assert!(!result.to_string().contains(VALUE));
 
@@ -758,14 +801,23 @@ async fn an_mcp_streamable_http_session_passes_through_the_broker_with_its_sessi
 	let call = h
 		.call_secret(MCP_ENDPOINT, &["POST", "GET", "DELETE"])
 		.await;
-	let result = h
-		.tools(&["https://upstream.test"])
-		.invoke(
-			&mcp_tool(MCP_ENDPOINT),
-			json!({"query":"mcp"}),
-			"call-key",
-			Some(&call),
-		)
+	let tools = h.tools(&["https://upstream.test"]);
+	let tool = mcp_tool(MCP_ENDPOINT);
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				tools
+					.invoke(
+						outside,
+						&tool,
+						json!({"query":"mcp"}),
+						"call-key",
+						Some(&call),
+					)
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	assert_eq!(result["content"][0]["text"], "through the real broker");
@@ -899,7 +951,11 @@ impl aidash_application::egress::EgressScopes for GatewayScopes {
 				},
 				None,
 			),
-			_ => return Err(Error::Forbidden),
+			_ => {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				));
+			}
 		};
 		Ok(aidash_application::egress::ExternalAdmission::Admitted(
 			Box::new(aidash_application::egress::Admission {
@@ -1211,7 +1267,8 @@ async fn tokens_are_refused_for_another_destination_secret_kind_audience_or_issu
 		},
 		ops: vec![Operation::Chat],
 		model: "author/model".into(),
-		max_output_tokens: 10,
+		output_limit: Some(aidash_capability::OutputLimit::Capped(10)),
+		max_output_tokens: None,
 		cache_breakpoints: false,
 		hosts: vec![],
 	};
@@ -1313,14 +1370,17 @@ async fn an_unavailable_version_maps_to_the_repairable_secret_unavailable_error(
 	let resource = format!("projects/1234/secrets/aidash-test-tsec-{}", metadata.id);
 	h.store.disable_version(&resource, "1");
 	let call = h.call_secret(HTTP_ENDPOINT, &["POST"]).await;
-	let error = h
-		.tools(&["https://upstream.test"])
-		.invoke(
-			&http_tool(HTTP_ENDPOINT),
-			json!({}),
-			"call-key",
-			Some(&call),
-		)
+	let tools = h.tools(&["https://upstream.test"]);
+	let tool = http_tool(HTTP_ENDPOINT);
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				tools
+					.invoke(outside, &tool, json!({}), "call-key", Some(&call))
+					.await
+			},
+		))
 		.await
 		.unwrap_err();
 	assert!(
@@ -1370,14 +1430,17 @@ async fn a_broker_outage_is_an_deployment_administrator_fault_and_never_falls_ba
 	h.broker_server.abort();
 	let _ = (&mut h.broker_server).await;
 
-	let error = h
-		.tools(&["https://upstream.test"])
-		.invoke(
-			&http_tool(HTTP_ENDPOINT),
-			json!({}),
-			"call-key",
-			Some(&call),
-		)
+	let tools = h.tools(&["https://upstream.test"]);
+	let tool = http_tool(HTTP_ENDPOINT);
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				tools
+					.invoke(outside, &tool, json!({}), "call-key", Some(&call))
+					.await
+			},
+		))
 		.await
 		.unwrap_err();
 	assert!(
@@ -1397,14 +1460,17 @@ async fn a_secret_store_outage_is_broker_unavailable_not_a_direct_read() {
 	h.put_secret("tenant-a", "search", &[HTTP_HOST]).await;
 	h.store.store_unavailable.store(true, Ordering::SeqCst);
 	let call = h.call_secret(HTTP_ENDPOINT, &["POST"]).await;
-	let error = h
-		.tools(&["https://upstream.test"])
-		.invoke(
-			&http_tool(HTTP_ENDPOINT),
-			json!({}),
-			"call-key",
-			Some(&call),
-		)
+	let tools = h.tools(&["https://upstream.test"]);
+	let tool = http_tool(HTTP_ENDPOINT);
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				tools
+					.invoke(outside, &tool, json!({}), "call-key", Some(&call))
+					.await
+			},
+		))
 		.await
 		.unwrap_err();
 	assert!(

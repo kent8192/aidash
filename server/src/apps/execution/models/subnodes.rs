@@ -175,6 +175,7 @@ pub struct SubnodeLimitRecord {
 	pub updated_by: String,
 }
 
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result};
 use aidash_domain::{
 	registry::EntityRef,
@@ -185,7 +186,7 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoValue, LockType, OnConflict, PostgresQueryBuilder, Query,
+	Alias, Expr, ExprTrait, IntoValue, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
 
@@ -271,30 +272,60 @@ impl SubnodeRecord {
 		{
 			return Err(Error::Invalid("new Subnode must be active".into()));
 		}
-		let row = Self::build()
-			.id(value.id.0)
-			.tenant(value.tenant.clone())
-			.node(value.node.clone())
-			.creator_run(value.creator_run_id)
-			.creator_task_id(value.creator_task_id)
-			.creator_agent_id(value.creator_agent.id.clone())
-			.creator_agent_version(value.creator_agent.version.clone())
-			.leader_agent_id(value.leader.as_ref().map(|agent| agent.id.clone()))
-			.leader_agent_version(value.leader.as_ref().map(|agent| agent.version.clone()))
-			.allowance(Json(serde_json::to_value(&value.allowance)?))
-			.thread(value.thread_id)
-			.title(value.title.clone())
-			.state("active".to_owned())
-			.created_at(value.created_at)
-			.ended_at(None)
-			.ended_reason(None)
-			.creation_key(key.to_owned())
-			.creation_fingerprint(fingerprint.to_owned())
-			.finish();
-		Self::objects()
-			.insert_with_executor(tx, &row)
-			.await
-			.map_err(framework)?;
+		let allowance = serde_json::to_value(&value.allowance)?;
+		// The id and the Thread are new, and the caller holds the creator Run that
+		// scopes the creation key, so this insert waits for nobody. No other
+		// transaction sees the row yet: locking it again here, in any mode, follows
+		// no lock order (ADR 0256).
+		lock_order::execute_fresh_row(
+			tx,
+			LockResource::Subnodes,
+			LockKey::Uuid(value.id.0),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"node",
+							"creator_run_id",
+							"creator_task_id",
+							"creator_agent_id",
+							"creator_agent_version",
+							"leader_agent_id",
+							"leader_agent_version",
+							"allowance",
+							"thread_id",
+							"title",
+							"state",
+							"created_at",
+							"creation_key",
+							"creation_fingerprint",
+						]
+						.map(Alias::new),
+					)
+					.values_panic([
+						Expr::value(value.id.0),
+						Expr::value(value.tenant.clone()),
+						Expr::value(value.node.clone()),
+						Expr::value(value.creator_run_id),
+						Expr::value(value.creator_task_id),
+						Expr::value(value.creator_agent.id.clone()),
+						Expr::value(value.creator_agent.version.clone()),
+						Expr::value(value.leader.as_ref().map(|agent| agent.id.clone())),
+						Expr::value(value.leader.as_ref().map(|agent| agent.version.clone())),
+						Expr::value(allowance),
+						Expr::value(value.thread_id),
+						Expr::value(value.title.clone()),
+						Expr::value("active"),
+						Expr::value(value.created_at),
+						Expr::value(key.to_owned()),
+						Expr::value(fingerprint.to_owned()),
+					]);
+			},
+		)
+		.await?;
 		for member in &value.members {
 			let row = SubnodeMemberRecord::build()
 				.subnode_id(value.id.0)
@@ -314,24 +345,34 @@ impl SubnodeRecord {
 }
 
 impl SubnodeLimitRecord {
-	async fn lock_tenant(
+	/// Holds the Tenant whose limits are read or replaced. A caller that also
+	/// checks an administrator's identity calls this before that check.
+	pub(crate) async fn lock_tenant(
 		tx: &mut dyn TransactionExecutor,
 		tenant: &str,
 		exclusive: bool,
 	) -> Result<()> {
-		let (sql, values) = Query::select()
+		let mut query = Query::select();
+		query
 			.column(Alias::new("name"))
 			.from(Alias::new("tenants"))
-			.and_where(Expr::col("name").eq(tenant.to_owned()))
-			.lock(if exclusive {
-				LockType::Update
+			.and_where(Expr::col("name").eq(tenant.to_owned()));
+		lock_order::scalar_optional::<String>(
+			tx,
+			LockResource::Tenants,
+			vec![LockKey::Text(tenant.to_owned())],
+			if exclusive {
+				LockMode::Update
 			} else {
-				LockType::Share
-			})
-			.build(PostgresQueryBuilder);
-		tx.fetch_optional(&sql, convert_values(values))
-			.await?
-			.ok_or(Error::Forbidden)?;
+				LockMode::Share
+			},
+			None,
+			query,
+		)
+		.await?
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 		Ok(())
 	}
 	pub(crate) async fn get(
@@ -449,6 +490,39 @@ impl SubnodeOperationReceipt {
 			.await
 			.map_err(framework)
 			.map_err(super::subnode_journal::batch::receipt_error)?;
+		Ok(())
+	}
+	/// Replace the result of a receipt saved earlier in this transaction, when
+	/// a later step of the same call adds to what it reports (the Conductor
+	/// Requests a change resolved, ADR 0240 §3).
+	pub(crate) async fn amend(
+		tx: &mut dyn TransactionExecutor,
+		tenant: &str,
+		run: Uuid,
+		key: &str,
+		result: Value,
+	) -> Result<()> {
+		use reinhardt::db::orm::execution::convert_values;
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		};
+		let (sql, values) = Query::update()
+			.table(Alias::new(<Self as reinhardt::db::orm::Model>::table_name()))
+			.value_expr(Alias::new("result"), Expr::value(result))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("call_key").eq(Expr::value(key)))
+			.build(PostgresQueryBuilder);
+		if tx
+			.execute(&sql, convert_values(values))
+			.await?
+			.rows_affected
+			!= 1
+		{
+			return Err(Error::Internal(
+				"the receipt to amend is missing in this transaction".into(),
+			));
+		}
 		Ok(())
 	}
 }

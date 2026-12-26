@@ -120,7 +120,9 @@ impl ScopeAuthority for Authority {
 	}
 	async fn current(&self, id: &ScopeId) -> aidash_application::Result<ScopeSettings> {
 		if id != &self.0.id {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		Ok(self.0.clone())
 	}
@@ -133,7 +135,9 @@ impl ScopeAuthority for Authority {
 		_: &str,
 	) -> aidash_application::Result<ExternalAdmission> {
 		if scope.id != self.0.id || service != "maps" {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		Ok(ExternalAdmission::Admitted(Box::new(Admission {
 			destination: aidash_domain::keyless::Destination::PublicOnly,
@@ -467,13 +471,39 @@ async fn a_hard_limit_refuses_host_traffic_of_finished_and_model_paused_runs(
 	let database = database.await;
 	let rig = BudgetRig::new(&database, "stop").await;
 	rig.durable.admit_connection(&rig.scope).await.unwrap();
-	sqlx::query(
-		"WITH released AS (DELETE FROM run_leases WHERE run_id = $1) UPDATE task_executions SET phase = 'COMPLETED', lease_owner = NULL WHERE id = $1",
+	let mut tx = rig
+		.f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	sqlx::query("DELETE FROM run_leases WHERE run_id = $1")
+		.bind(rig.run)
+		.execute(rig.pool())
+		.await
+		.unwrap();
+	crate::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(rig.run)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("phase", "COMPLETED")
+				.value_expr(
+					reinhardt::query::Alias::new("lease_owner"),
+					reinhardt::query::Expr::null(),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(rig.run)),
+				);
+		},
 	)
-	.bind(rig.run)
-	.execute(rig.pool())
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 	let result = rig.exceed().await;
 	assert!(budget_refused(&result), "{result:?}");
 	// A finished Run is not paused, but it opens and keeps no connection.
@@ -483,16 +513,42 @@ async fn a_hard_limit_refuses_host_traffic_of_finished_and_model_paused_runs(
 	let result = rig.durable.check_active(&rig.scope, &rig.credential).await;
 	assert!(budget_refused(&result), "{result:?}");
 
-	sqlx::query(
-		"UPDATE task_executions SET control = 'PAUSED', control_source = 'system', \
-		 control_revision = control_revision + 1, causes = jsonb_set(causes, '{current_wait}', \
-		 jsonb_build_object('kind', 'budget', 'detail', 'Budget is at its Hard Limit; raise it, then resume the Run'), true) \
-		 WHERE id = $1",
+	let mut tx = rig
+		.f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	crate::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(rig.sibling)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("control", "PAUSED")
+				.value("control_source", "system")
+				.value_expr(
+					reinhardt::query::Alias::new("control_revision"),
+					reinhardt::query::Expr::cust("control_revision + 1"),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("causes"),
+					reinhardt::query::Expr::cust(
+						"jsonb_set(causes, '{current_wait}', jsonb_build_object('kind', 'budget', 'detail', 'Budget is at its Hard Limit; raise it, then resume the Run'), true)",
+					),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id")
+						.eq(reinhardt::query::Expr::value(rig.sibling)),
+				);
+		},
 	)
-	.bind(rig.sibling)
-	.execute(rig.pool())
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 	sqlx::query(
 		"INSERT INTO run_interventions (intervention_id, tenant, run_id, generation, state, kind, origin, protection, resolvers, detail) \
 		 VALUES ($1, 'acme', $2, 1, 'open', 'budget_stop', 'system', 'budget', '[\"budget_authority\",\"run_control\"]'::jsonb, 'Budget is at its Hard Limit; raise it, then resume the Run')",
@@ -516,17 +572,25 @@ async fn a_hard_limit_refuses_host_traffic_of_finished_and_model_paused_runs(
 	// Failure and cancellation withdraw command authority even when the
 	// previously completed Run would otherwise reach the Hard Limit check.
 	for phase in ["FAILED", "CANCELLED"] {
-		let (sql, values) = Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("phase"), Expr::value(phase))
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(rig.run)))
-			.build(PostgresQueryBuilder);
 		let mut tx = database.begin_fixture().await;
-		tx.execute(&sql, convert_values(values)).await.unwrap();
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(rig.run)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("phase"), Expr::value(phase))
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(rig.run)));
+			},
+		)
+		.await
+		.unwrap();
 		tx.commit().await.unwrap();
 		let result = rig.durable.check_active(&rig.scope, &rig.credential).await;
 		assert!(
-			matches!(result, Err(aidash_application::Error::Forbidden)),
+			matches!(&result, Err(error) if error.is_forbidden()),
 			"{phase}: {result:?}"
 		);
 	}
@@ -639,7 +703,11 @@ async fn scope_purge_erases_a_daily_row_committed_while_purge_waits(
 
 	// Hold the same state lock as charge and write the day's first row. Keep
 	// the charge uncommitted until PostgreSQL reports purge waiting on it.
-	let mut charge = begin_timed(&store.pool, "acme").await.unwrap();
+	let mut charge = store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
 	let _ = locked_state_now(&mut charge, &scope).await.unwrap();
 	let mut row = daily(&mut charge, &scope, day, "").await.unwrap();
 	row.received_bytes = 1;
@@ -666,7 +734,14 @@ async fn scope_purge_erases_a_daily_row_committed_while_purge_waits(
 			tenant_purge::purge_tenant(store, deletion).await.unwrap();
 		} else {
 			let deletion = node_purge::claim(store).await.unwrap().pop().unwrap();
-			node_purge::purge_node(store, deletion).await.unwrap();
+			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async |outside| {
+					node_purge::purge_node(outside, store, deletion)
+						.await
+						.unwrap();
+				},
+			))
+			.await;
 		}
 	};
 	let finish_charge = async {
@@ -1317,18 +1392,13 @@ async fn a_scope_credential_opens_its_live_scratch_space_until_the_space_is_dele
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	assert!(matches!(
-		durable.resolve(&credential).await,
-		Err(aidash_application::Error::Forbidden)
-	));
-	assert!(matches!(
-		durable.admit_connection(&resolved).await,
-		Err(aidash_application::Error::Forbidden)
-	));
-	assert!(matches!(
-		durable.check_active(&resolved, &credential).await,
-		Err(aidash_application::Error::Forbidden)
-	));
+	assert!(matches!(&durable.resolve(&credential).await, Err(error) if error.is_forbidden()));
+	assert!(
+		matches!(&durable.admit_connection(&resolved).await, Err(error) if error.is_forbidden())
+	);
+	assert!(
+		matches!(&durable.check_active(&resolved, &credential).await, Err(error) if error.is_forbidden())
+	);
 	let other = authority
 		.credential(
 			"acme",
@@ -1342,25 +1412,82 @@ async fn a_scope_credential_opens_its_live_scratch_space_until_the_space_is_dele
 		.preparation_credential("acme", space, run_id)
 		.await
 		.unwrap();
-	assert!(matches!(
-		durable.resolve(&preparation).await,
-		Err(aidash_application::Error::Forbidden)
-	)); // No active preparation operation owns this ID.
+	assert!(matches!(&durable.resolve(&preparation).await, Err(error) if error.is_forbidden())); // No active preparation operation owns this ID.
 
-	sqlx::query("UPDATE task_executions SET phase='COMPLETED' WHERE id = $1")
-		.bind(run_id)
-		.execute(federation.store.pool.fixture_driver())
+	let mut tx = federation
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	assert!(matches!(
-		durable.resolve(&credential).await,
-		Err(aidash_application::Error::Forbidden)
-	));
+	crate::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run_id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update.value("phase", "COMPLETED").and_where(
+				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run_id)),
+			);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert!(matches!(&durable.resolve(&credential).await, Err(error) if error.is_forbidden()));
 	delete_space(&federation, "acme", space).await;
 	assert!(matches!(
 		durable.resolve(&other).await,
 		Err(aidash_application::Error::Unauthorized)
 	));
+}
+
+/// A tool asks for its credential while its `Access` holds the last connection
+/// of the work pool (ADR 0234).
+#[rstest::rstest]
+#[tokio::test]
+#[timeout(std::time::Duration::from_secs(180))]
+async fn a_credential_needs_no_second_connection_of_the_work_pool(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let context = reinhardt::InjectionContext::builder(reinhardt::SingletonScope::new()).build();
+	let settings = settings::settings_for(&database.url);
+	let federation = crate::bootstrap::initialize(&context, &settings, database.connection.clone())
+		.await
+		.unwrap();
+	tenant_roots::tenant_root(&federation, "acme").await;
+	let space = insert_space(&federation, "acme", Default::default()).await;
+	let run = tenant_roots::egress_run(&federation.store, "acme").await;
+	let mut store = federation.store.clone();
+	store.pool = crate::database::runtime::connect(&database.url, 1)
+		.await
+		.unwrap()
+		.into_postgres()
+		.unwrap()
+		.into();
+	let authority = ScratchAuthority::new(store.clone(), federation.config.scratch_policy.clone());
+	let held = store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+
+	let issued = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+		(
+			authority.credential("acme", space, run).await.unwrap(),
+			authority
+				.browser_credential("acme", space, run)
+				.await
+				.unwrap(),
+		)
+	})
+	.await
+	.expect("a credential waited for the connection its caller holds");
+
+	assert_ne!(issued.0, issued.1);
+	held.rollback().await.unwrap();
 }
 
 /// The Agent Browser's credential reaches any host the Tenant may choose, while
@@ -1646,18 +1773,13 @@ async fn deleting_the_tenant_or_the_node_closes_the_scope_credential_until_it_is
 	let pool = federation.store.pool.fixture_driver();
 	let closed = async || {
 		// Admission, the periodic recheck and the live read behind a debit.
-		assert!(matches!(
-			durable.resolve(&credential).await,
-			Err(aidash_application::Error::Forbidden)
-		));
-		assert!(matches!(
-			durable.check_active(&open, &credential).await,
-			Err(aidash_application::Error::Forbidden)
-		));
-		assert!(matches!(
-			durable.admit_connection(&open).await,
-			Err(aidash_application::Error::Forbidden)
-		));
+		assert!(matches!(&durable.resolve(&credential).await, Err(error) if error.is_forbidden()));
+		assert!(
+			matches!(&durable.check_active(&open, &credential).await, Err(error) if error.is_forbidden())
+		);
+		assert!(
+			matches!(&durable.admit_connection(&open).await, Err(error) if error.is_forbidden())
+		);
 	};
 
 	sqlx::query(
@@ -1757,10 +1879,9 @@ async fn forwarded_bytes_count_for_the_scope_while_its_authority_is_refused(
 		meter.charge(Direction::Received, 10).await,
 		Err(aidash_application::Error::Unavailable(_))
 	));
-	assert!(matches!(
-		meter.charge(Direction::Received, 10).await,
-		Err(aidash_application::Error::Forbidden)
-	));
+	assert!(
+		matches!(&meter.charge(Direction::Received, 10).await, Err(error) if error.is_forbidden())
+	);
 	assert_eq!(
 		(
 			received_bytes(&federation.store, &open.id, day, "").await,
@@ -1802,10 +1923,7 @@ async fn forwarded_bytes_count_for_the_scope_while_its_authority_is_refused(
 		.execute(pool)
 		.await
 		.unwrap();
-	assert!(matches!(
-		meter.charge(Direction::Sent, 1).await,
-		Err(aidash_application::Error::Forbidden)
-	));
+	assert!(matches!(&meter.charge(Direction::Sent, 1).await, Err(error) if error.is_forbidden()));
 	let rows: i64 = sqlx::query_scalar(
 		"SELECT count(*) FROM egress_scope_daily WHERE scope_id = $1 AND day = $2",
 	)

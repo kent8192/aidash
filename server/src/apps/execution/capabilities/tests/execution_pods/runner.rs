@@ -53,6 +53,11 @@ pub struct State {
 	/// The submit reply is lost: the request never reaches the journal and
 	/// the caller sees a broken response.
 	pub submit_lost: bool,
+	/// The next submit reaches the journal, but its reply is lost (#1822).
+	pub submit_reply_lost: bool,
+	/// The journal holds the submit under this Run credential instead of the
+	/// one sent, as a Runner holding an earlier request for the id does.
+	pub journaled_credential: Option<String>,
 	/// The answer to `/v2/commands/refuse`; `None` answers a broken response.
 	pub refuse: Option<bool>,
 	/// The Runner restarted and lost its journal: every lookup is unknown.
@@ -77,12 +82,11 @@ pub struct State {
 	pub page_instance: Option<uuid::Uuid>,
 	/// Deployment probe fields `/v1/health` reports beside the identity.
 	pub probe: Value,
-	/// What `GET /v1/operations/{id}` answers for a Check the Runner holds.
-	pub check: Option<Value>,
 	/// Pod-time allocation receipts the Runner has not had acknowledged.
 	pub allocations: Vec<Value>,
 	/// Model replies, oldest first. An empty script answers "Done.".
 	pub script: VecDeque<Value>,
+	participant_scripts: BTreeMap<String, VecDeque<Value>>,
 	/// Model requests, in order.
 	pub model_requests: Vec<Value>,
 	/// The Scratch Space of each `/v2/pods/delete` the Runner accepted.
@@ -90,6 +94,17 @@ pub struct State {
 	pub missing_layer: Option<String>,
 	/// An error `/v2/layer/checkpoint` answers instead of the archive.
 	pub checkpoint_error: Option<(u16, Value)>,
+	/// Patch receipts by claim id, as the helper keeps them; null until the
+	/// patch has finished.
+	pub patch_receipts: BTreeMap<String, Value>,
+	/// The next patch is applied, but its reply is lost (#2188).
+	pub patch_reply_lost: bool,
+	/// The helper stops after saving the next patch's null receipt.
+	pub patch_stops_midway: bool,
+	/// The next patch is lost before it reaches the helper.
+	pub patch_request_lost: bool,
+	/// Thread wipes of the volume, which keep its claim and its receipts.
+	pub clears: u64,
 }
 
 impl State {
@@ -229,6 +244,22 @@ impl FakeRunner {
 		self.state.lock().unwrap()
 	}
 
+	pub fn remaining_replies(&self, seat: &str) -> usize {
+		self.lock()
+			.participant_scripts
+			.get(seat)
+			.map_or(0, VecDeque::len)
+	}
+
+	/// A busy spoke must not consume the hub's next tool call.
+	pub fn script_for(&self, seat: &str, replies: impl IntoIterator<Item = Value>) {
+		self.lock()
+			.participant_scripts
+			.entry(seat.to_owned())
+			.or_default()
+			.extend(replies);
+	}
+
 	/// Queue model replies: each element is an assistant message.
 	pub fn script(&self, replies: impl IntoIterator<Item = Value>) {
 		self.lock().script.extend(replies);
@@ -327,37 +358,6 @@ impl FakeRunner {
 			}
 			None => error(refusal(503, "runner_unavailable")),
 		});
-		// The per-command `/v1` path, which only Completion Checks still use.
-		self.route("/v1/operations", |state, _| {
-			state
-				.check
-				.get_or_insert_with(|| json!({"status":"running","stdout":""}));
-			reply(json!({"status":"accepted","stdout":""}))
-		});
-		for (pattern, answer) in [
-			(r"^/v1/operations/[0-9a-f-]+$", "observe"),
-			(r"^/v1/operations/[0-9a-f-]+/ack$", "ack"),
-			(r"^/v1/operations/[0-9a-f-]+/cancel$", "cancel"),
-		] {
-			let state = self.state.clone();
-			let matcher = reinhardt_test::msw::UrlMatcher::regex(pattern);
-			let handler = if answer == "observe" {
-				rest::get(matcher)
-			} else {
-				rest::post(matcher)
-			};
-			self.worker
-				.handle(handler.respond_with(move |_: &InterceptedRequest| {
-					let state = state.lock().unwrap();
-					match (answer, &state.check) {
-						(_, None) => error(refusal(404, "absent")),
-						("observe", Some(check)) => reply(check.clone()),
-						("ack", Some(_)) => reply(json!({"acknowledged": true})),
-						(_, Some(_)) => reply(json!({"status":"cancelled",
-							"termination_confirmed":true,"executed":false})),
-					}
-				}));
-		}
 		self.get_route("/v1/allocations/receipts", |state| {
 			let Some(instance) = state.page_instance.or(state.instance) else {
 				return error(refusal(503, "runner_unavailable"));
@@ -388,10 +388,38 @@ impl FakeRunner {
 		);
 		self.route("/v1/chat/completions", |state, body| {
 			state.model_requests.push(body.clone());
-			let message = state
-				.script
-				.pop_front()
-				.unwrap_or_else(|| json!({"role":"assistant","content":"Done."}));
+			let message = if state.participant_scripts.is_empty()
+				|| body["tools"].as_array().is_none_or(Vec::is_empty)
+				|| body["tools"].to_string().contains("goal_propose")
+			{
+				state.script.pop_front()
+			} else {
+				// As in conductor_e2e, the participant's own id precedes any quoted ones.
+				// A request body may nest the text in several layers of JSON strings.
+				let mut messages = body["messages"].to_string();
+				while messages.contains("\\\"") {
+					messages = messages.replace("\\\"", "\"");
+				}
+				let seat = [r#"{"participant_id":""#, "Participant ID: "]
+					.into_iter()
+					.filter_map(|marker| messages.split_once(marker))
+					.min_by_key(|(prefix, _)| prefix.len())
+					.and_then(|(_, tail)| {
+						tail.split(|ch: char| {
+							!ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-')
+						})
+						.next()
+					});
+				match seat.and_then(|id| state.participant_scripts.get_mut(id)) {
+					Some(queue) => queue.pop_front().or_else(|| {
+						// Let the spoke run. Delivery wakes the hub to import the file.
+						(seat == Some("hub"))
+							.then(|| super::call("task_wait", json!({"seconds":30})))
+					}),
+					None => state.script.pop_front(),
+				}
+			}
+			.unwrap_or_else(|| json!({"role":"assistant","content":"Done."}));
 			let reason = if message["tool_calls"].is_array() {
 				"tool_calls"
 			} else {
@@ -471,7 +499,10 @@ impl FakeRunner {
 					"claim_uid": claim, "ready": true,
 				}),
 			);
-			reply(json!({"protocol":"aidash-runner/3","pod":"pod-1","claim":claim}))
+			reply(
+				json!({"protocol":"aidash-runner/3","pod":"pod-1","claim":claim,"claim_uid":claim,
+					"clears": state.clears}),
+			)
 		});
 		self.route("/v2/layer/quiesce", |state, body| {
 			let pod_id = body["placement"]["pod_id"].as_str().unwrap_or_default();
@@ -544,7 +575,8 @@ impl FakeRunner {
 				return broken();
 			}
 			let id = body["operation_id"].as_str().unwrap_or_default().to_owned();
-			// The Runner compares the whole body of a repeated submit.
+			// Stricter than the Runner, which leaves the Run credential out of a
+			// command's identity (#1822): a resend must repeat the whole body.
 			if let Some(existing) = state.commands.get(&id) {
 				if existing.request != *body {
 					return error(refusal(409, "command_conflict"));
@@ -552,13 +584,20 @@ impl FakeRunner {
 				return reply(existing.result.clone());
 			}
 			let result = state.command_result(body);
+			let mut request = body.clone();
+			if let Some(credential) = &state.journaled_credential {
+				request["proxy_credential"] = json!(credential);
+			}
 			state.commands.insert(
 				id,
 				Command {
-					request: body.clone(),
+					request,
 					result: result.clone(),
 				},
 			);
+			if std::mem::take(&mut state.submit_reply_lost) {
+				return broken();
+			}
 			reply(result)
 		});
 		self.route("/v2/commands/result", |state, body| {
@@ -739,9 +778,30 @@ impl FakeRunner {
 			reply(json!({"size": size}))
 		});
 		self.route("/v2/files/patch", |state, body| {
-			if body["apply"] == true {
-				state.applied_patches += 1;
+			// The Runner answers `layer_gone` for a patch claimed on another volume.
+			let layer = body["placement"]["layer_id"].as_str().unwrap_or_default();
+			if state.claims.get(layer).map(String::as_str) != body["claim_uid"].as_str()
+				|| body["clears"].as_u64().unwrap_or(0) != state.clears
+			{
+				return error(refusal(409, "layer_gone"));
 			}
+			let claim = body["claim_id"].as_str().unwrap_or_default().to_owned();
+			match state.patch_receipts.get(&claim) {
+				Some(Value::Null) => return error(refusal(409, "patch_receipt_incomplete")),
+				Some(result) => return reply(result.clone()),
+				None if body["apply"] != true => {
+					return error(refusal(409, "patch_receipt_unavailable"));
+				}
+				None => {}
+			}
+			if std::mem::take(&mut state.patch_request_lost) {
+				return error(refusal(409, "file_helper_failed"));
+			}
+			if std::mem::take(&mut state.patch_stops_midway) {
+				state.patch_receipts.insert(claim, Value::Null);
+				return error(refusal(409, "file_helper_failed"));
+			}
+			state.applied_patches += 1;
 			let patch = body["patch"].as_str().unwrap_or_default();
 			let mut changed = vec![];
 			let mut current: Option<String> = None;
@@ -749,24 +809,23 @@ impl FakeRunner {
 				if let Some(path) = line.strip_prefix("*** Add File: ") {
 					current = Some(path.to_owned());
 					changed.push(path.to_owned());
-					if body["apply"] == true {
-						state.files.insert(path.to_owned(), vec![]);
-					}
+					state.files.insert(path.to_owned(), vec![]);
 				} else if let Some(path) = line.strip_prefix("*** Delete File: ") {
 					current = None;
 					changed.push(path.to_owned());
-					if body["apply"] == true {
-						state.files.remove(path);
-					}
-				} else if let (Some(path), Some(text)) = (&current, line.strip_prefix('+'))
-					&& body["apply"] == true
-				{
+					state.files.remove(path);
+				} else if let (Some(path), Some(text)) = (&current, line.strip_prefix('+')) {
 					let file = state.files.get_mut(path).unwrap();
 					file.extend_from_slice(text.as_bytes());
 					file.push(b'\n');
 				}
 			}
-			reply(json!({"changed": changed}))
+			let result = json!({"changed": changed});
+			state.patch_receipts.insert(claim, result.clone());
+			if std::mem::take(&mut state.patch_reply_lost) {
+				return error(refusal(409, "file_helper_failed"));
+			}
+			reply(result)
 		});
 	}
 }

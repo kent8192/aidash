@@ -1,6 +1,6 @@
 //! Unassigned Tasks: open child Tasks nobody is working on or can start, and
 //! what a Run does about them when it gives its final answer (#772).
-use crate::{ChildTaskSummary, TaskStatus};
+use crate::{ChildTaskSummary, TaskStatus, agent_result::CompletionNotice};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,9 +12,6 @@ pub const LIST_LIMIT: usize = 32;
 /// The reason recorded on a Task a finishing Run abandons.
 pub const ABANDON_REASON: &str =
 	"Abandoned: nobody was given this subtask when the Run that created it finished.";
-
-/// What the model is told about Tasks nobody will run.
-pub const TOLD_INSTRUCTION: &str = "The subtasks listed have nobody to run them. Hand them over with task_delegate. If they are no longer needed, give your final answer again: they will be recorded as abandoned, and say so in your answer.";
 
 /// An open child Task that nobody is working on or can start.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -153,30 +150,17 @@ pub fn decide_children(summary: &ChildTaskSummary, told: &BTreeSet<Uuid>) -> Chi
 	ChildrenDecision::AbandonAndWait(abandon)
 }
 
-/// Render the completion answer with earlier and newly abandoned Tasks, once per ID.
-pub fn completion_answer(
-	answer: &str,
-	early: &[UnassignedTask],
-	abandoning: &[UnassignedTask],
-) -> String {
-	let mut named = early.to_vec();
-	for task in abandoning {
-		if !named.iter().any(|prior| prior.id == task.id) {
-			named.push(task.clone());
-		}
-	}
-	answer_with_abandoned(answer, &named)
-}
-
-/// The answer followed by the fixed sentence naming the abandoned Tasks.
-pub fn answer_with_abandoned(answer: &str, abandoned: &[UnassignedTask]) -> String {
-	if abandoned.is_empty() {
-		return answer.to_owned();
-	}
-	format!(
-		"{answer}\n\nNobody was given these subtasks, so they were abandoned during this Run: {}.",
-		title_list(abandoned)
-	)
+/// The report entry that names the abandoned Tasks. Only the Home calls this, once,
+/// with the set it committed (#1952).
+pub fn abandoned_report(abandoned: &[UnassignedTask]) -> Option<CompletionNotice> {
+	(!abandoned.is_empty()).then(|| CompletionNotice::Abandoned {
+		titles: abandoned
+			.iter()
+			.take(LIST_LIMIT)
+			.map(|task| task.title.clone())
+			.collect(),
+		more: abandoned.len().saturating_sub(LIST_LIMIT),
+	})
 }
 
 /// At most [`LIST_LIMIT`] quoted titles, then a count of the rest.

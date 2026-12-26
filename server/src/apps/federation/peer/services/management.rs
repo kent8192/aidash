@@ -22,16 +22,19 @@ impl PeerManagement {
 	/// is named.
 	pub(crate) async fn discover(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		node: Option<String>,
 		query: Search,
 	) -> Result<Discovery> {
 		let f = self.runtime.clone();
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let node = node.as_deref().map(NodeName::parse).transpose()?;
-		execution::discover(&f, &identity, node, &query).await
+		execution::discover(outside, &f, &identity, node, &query).await
 	}
 	pub(crate) async fn identity(&self) -> Result<Value> {
 		let f = self.runtime.clone();

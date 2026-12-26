@@ -602,42 +602,50 @@ async fn corpus_digest_changes_with_entries_but_not_with_the_index_revision(
 	assert_json(member.post(&format!("/api/threads/{other}/semantic/entries"), &json!({"key":"memory","expected_revision":0,"source":{"kind":"memory","text":"elsewhere"},"metadata":{}}), "json").await.unwrap(), 200);
 	let unchanged = digest().await.unwrap();
 	// A memory unit mutation bumps only its bank's revision.
-	use aidash_server::database::native;
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	};
+	use aidash_server::database::lock_order::{self, LockKey, LockResource};
+	use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
 	let bank = Uuid::now_v7();
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new("memory_banks"))
-			.columns(["id", "home", "tenant", "thread_id", "revision"].map(Alias::new))
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value(bank))
-					.expr(Expr::value(store.deployment.as_str()))
-					.expr(Expr::cust(format!(
-						"(SELECT tenant FROM threads WHERE id = '{thread}')"
-					)))
-					.expr(Expr::value(thread))
-					.expr(Expr::value(1_i64))
-					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder),
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	lock_order::execute_fresh_row(
+		tx.as_mut(),
+		LockResource::MemoryBanks,
+		LockKey::Uuid(bank),
+		None,
+		|insert| {
+			insert
+				.columns(["id", "home", "tenant", "thread_id", "revision"].map(Alias::new))
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(bank))
+						.expr(Expr::value(store.deployment.as_str()))
+						.expr(Expr::cust(format!(
+							"(SELECT tenant FROM threads WHERE id = '{thread}')"
+						)))
+						.expr(Expr::value(thread))
+						.expr(Expr::value(1_i64))
+						.to_owned(),
+				);
+		},
 	)
-	.execute(store.pool.in_scope(&TEST_FIXTURE))
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 	let shared_bank = digest().await.unwrap();
-	native::query(
-		&Query::update()
-			.table(Alias::new("memory_banks"))
-			.value_expr(Alias::new("revision"), Expr::col("revision").add(1_i64))
-			.and_where(Expr::col("id").eq(Expr::value(bank)))
-			.to_string(PostgresQueryBuilder),
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	lock_order::execute_update_for(
+		tx.as_mut(),
+		LockResource::MemoryBanks,
+		vec![LockKey::Uuid(bank)],
+		false,
+		|update| {
+			update
+				.value_expr(Alias::new("revision"), Expr::col("revision").add(1_i64))
+				.and_where(Expr::col("id").eq(Expr::value(bank)));
+		},
 	)
-	.execute(store.pool.in_scope(&TEST_FIXTURE))
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 	let mutated_bank = digest().await.unwrap();
 	// Assert
 	assert_ne!(inserted, empty);
@@ -856,4 +864,260 @@ async fn deployment_and_other_tenant_authority_never_reaches_a_tenants_semantic_
 	let entries = assert_json(member.get(&entries_path).await.unwrap(), 200)["entries"].clone();
 	assert_eq!(entries.as_array().unwrap().len(), 1);
 	assert_eq!(entries[0]["revision"], 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn memory_reconciliation_audit_undo_and_counter_evidence_over_http(
+	#[future] endpoint: EndpointFixture,
+) {
+	use aidash_application::tenancy::TenancyScope;
+	use aidash_server::apps::knowledge::models::{
+		MemoryDocument, MemoryFactSupersession, MemoryVerifiedCounterEvidence,
+	};
+	let app = endpoint.await;
+	let member = crate::endpoint::tenant_subject(&app, "member").await;
+	let tenant = "endpoint";
+	// Add a second subject `other` in the same tenant at revision 1.
+	assert_json(
+		app.deployment_administrator
+			.post(
+				"/api/authorization/endpoint",
+				&json!({
+					"expected_revision": 1,
+					"bundle": {
+						"tenant": tenant,
+						"subjects": {
+							"member": {"kind": "user"},
+							"other": {"kind": "user"}
+						},
+						"policies": [{
+							"id": "test-work",
+							"effect": "allow",
+							"subjects": {"any": true},
+							"actions": ["*"],
+							"resources": {"kinds": ["*"]}
+						}]
+					}
+				}),
+				"json",
+			)
+			.await
+			.unwrap(),
+		200,
+	);
+	let other_token =
+		crate::endpoint::subject_credential(&app.runtime.store, tenant, "other").await;
+	let other = reinhardt::test::fixtures::api_client_from_url(&app.server.url);
+	other
+		.set_header("Authorization", &format!("Bearer {other_token}"))
+		.await
+		.unwrap();
+	let tenancy = TenancyScope::tenant(tenant).unwrap();
+	let now = Utc::now();
+	let winner_doc_id = Uuid::new_v4();
+	let loser_doc_id = Uuid::new_v4();
+	let topic_doc_id = Uuid::new_v4();
+	let winner_fact_id = Uuid::new_v4();
+	let loser_fact_id = Uuid::new_v4();
+	let sup_id = Uuid::new_v4();
+	let ce_id = Uuid::new_v4();
+	let amendment_id = Uuid::new_v4();
+
+	{
+		let mut tx = app.runtime.store.pool.begin(&tenancy).await.unwrap();
+		for (id, kind, path, body) in [
+			(
+				winner_doc_id,
+				"episode",
+				format!("episodes/{winner_doc_id}.md"),
+				"new fact",
+			),
+			(
+				loser_doc_id,
+				"episode",
+				format!("episodes/{loser_doc_id}.md"),
+				"old fact",
+			),
+			(topic_doc_id, "topic", "topics/http.md".to_owned(), "topic"),
+		] {
+			MemoryDocument::objects()
+				.insert_with_executor(
+					&mut *tx,
+					&MemoryDocument {
+						id,
+						tenant: tenant.into(),
+						node: None,
+						scope_kind: "personal".into(),
+						owner_kind: Some("subject".into()),
+						owner_id: Some("member".into()),
+						home_node: None,
+						thread_generation: None,
+						virtual_path: path,
+						doc_kind: kind.into(),
+						title: "http".into(),
+						body: body.into(),
+						categories: None,
+						time_from: None,
+						time_through: None,
+						maturity: "episode".into(),
+						verification: "recorded".into(),
+						revision: 1,
+						revoked: false,
+						metadata: json!({"topic": "topics/http.md"}).into(),
+						created_at: now,
+						updated_at: now,
+					},
+				)
+				.await
+				.unwrap();
+		}
+		MemoryFactSupersession::objects()
+			.insert_with_executor(
+				&mut *tx,
+				&MemoryFactSupersession {
+					id: sup_id,
+					tenant: tenant.into(),
+					scope_kind: "personal".into(),
+					node: None,
+					owner_kind: Some("subject".into()),
+					owner_id: Some("member".into()),
+					home_node: None,
+					thread_generation: None,
+					winner_fact_id,
+					winner_document_id: winner_doc_id,
+					winner_topic: "topics/http.md".into(),
+					loser_fact_id,
+					loser_document_id: loser_doc_id,
+					loser_topic: "topics/http.md".into(),
+					verdict_kind: "supersede".into(),
+					reason_code: "explicit_reversal".into(),
+					stage: 1,
+					confidence_millionths: 950_000,
+					shadow: false,
+					undone_at: None,
+					undone_by: None,
+					created_at: now,
+				},
+			)
+			.await
+			.unwrap();
+		MemoryVerifiedCounterEvidence::objects()
+			.insert_with_executor(
+				&mut *tx,
+				&MemoryVerifiedCounterEvidence {
+					id: ce_id,
+					tenant: tenant.into(),
+					amendment_id,
+					document_id: topic_doc_id,
+					fact_id: winner_fact_id,
+					fact_document_id: winner_doc_id,
+					reason_code: "verified_conflict".into(),
+					stage: 1,
+					confidence_millionths: 930_000,
+					shadow: false,
+					acknowledged_at: None,
+					acknowledged_by: None,
+					created_at: now,
+				},
+			)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	// Member sees own supersession and counter-evidence; another user does not.
+	let list = assert_json(
+		member
+			.get("/api/memory/reconciliation/supersessions")
+			.await
+			.unwrap(),
+		200,
+	);
+	assert_eq!(list["supersessions"].as_array().unwrap().len(), 1);
+	assert_eq!(
+		list["supersessions"][0]["id"].as_str().unwrap(),
+		sup_id.to_string()
+	);
+	let other_list = assert_json(
+		other
+			.get("/api/memory/reconciliation/supersessions")
+			.await
+			.unwrap(),
+		200,
+	);
+	assert!(other_list["supersessions"].as_array().unwrap().is_empty());
+
+	// Other user is forbidden from undoing member's personal supersession.
+	assert_json(
+		other
+			.post(
+				&format!("/api/memory/reconciliation/supersessions/{sup_id}/undo"),
+				&json!({}),
+				"json",
+			)
+			.await
+			.unwrap(),
+		403,
+	);
+
+	// Member undoes -> receives pin_id; then clears pin.
+	let undone = assert_json(
+		member
+			.post(
+				&format!("/api/memory/reconciliation/supersessions/{sup_id}/undo"),
+				&json!({}),
+				"json",
+			)
+			.await
+			.unwrap(),
+		200,
+	);
+	let pin_id = undone["pin_id"].as_str().unwrap();
+	assert_eq!(
+		undone["pinned_fact_id"].as_str().unwrap(),
+		loser_fact_id.to_string()
+	);
+	let cleared = assert_json(
+		member
+			.post(
+				&format!("/api/memory/reconciliation/pins/{pin_id}/clear"),
+				&json!({}),
+				"json",
+			)
+			.await
+			.unwrap(),
+		200,
+	);
+	assert_eq!(cleared["pin_id"].as_str().unwrap(), pin_id);
+
+	// Verified counter-evidence list + acknowledge over HTTP.
+	let ce_list = assert_json(
+		member
+			.get("/api/memory/reconciliation/counter-evidence")
+			.await
+			.unwrap(),
+		200,
+	);
+	assert_eq!(ce_list["counter_evidence"].as_array().unwrap().len(), 1);
+	let acked = assert_json(
+		member
+			.post(
+				&format!("/api/memory/reconciliation/counter-evidence/{ce_id}/acknowledge"),
+				&json!({}),
+				"json",
+			)
+			.await
+			.unwrap(),
+		200,
+	);
+	assert_eq!(acked["id"].as_str().unwrap(), ce_id.to_string());
+	let ce_after = assert_json(
+		member
+			.get("/api/memory/reconciliation/counter-evidence")
+			.await
+			.unwrap(),
+		200,
+	);
+	assert!(ce_after["counter_evidence"].as_array().unwrap().is_empty());
 }

@@ -476,27 +476,27 @@ impl Model for RunCardWriterModel {
 
 	fn properties(&self) -> Vec<Property<Self>> {
 		vec![
-			Property::always("failing intervention never starves settle", |_, s| {
+			Property::<Self>::always("failing intervention never starves settle", |_, s| {
 				!s.starved_settle
 			}),
-			Property::always("handback restores exact pre-settle ResumeState", |_, s| {
+			Property::<Self>::always("handback restores exact pre-settle ResumeState", |_, s| {
 				!s.handback_corrupted
 			}),
-			Property::always("settle non-transient failures stay bounded", |_, s| {
+			Property::<Self>::always("settle non-transient failures stay bounded", |_, s| {
 				!s.give_up_exceeded
 			}),
-			Property::always(
+			Property::<Self>::always(
 				"failure delivery target preserved across pause/cancel",
 				|_, s| s.fd_target_is_failed && !s.fd_claimed_while_paused,
 			),
-			Property::always(
+			Property::<Self>::always(
 				"out-of-order receipts never revive closed or clear newer",
 				|_, s| !s.receipts.revived_closed && !s.receipts.cleared_newer,
 			),
-			Property::sometimes("settle hands back cleanly on authority change", |_, s| {
+			Property::<Self>::sometimes("settle hands back cleanly on authority change", |_, s| {
 				s.settle_req_state == 4 && s.settle_restored_exact
 			}),
-			Property::sometimes(
+			Property::<Self>::sometimes(
 				"settle ends as SettleFailed after bounded failures",
 				|_, s| s.settle_req_state == 5,
 			),

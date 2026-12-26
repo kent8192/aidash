@@ -58,7 +58,9 @@ impl DutyAccess {
 			|| context.is_decision()
 			|| context.maintenance != Some(MaintenancePurpose::MemoryRetention)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		Ok(())
 	}
@@ -71,7 +73,9 @@ impl DutyAccess {
 			identity,
 		} = self.payer
 		else {
-			return Err(Error::Forbidden);
+			return Err(Error::Internal(
+				"memory provider payer is not a plan connection".into(),
+			));
 		};
 		let service = self.inner.store.plan_service().map_err(Failure::from)?;
 		Ok((
@@ -85,6 +89,7 @@ impl DutyAccess {
 
 	async fn routed_context(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &Context,
 		endpoint: &str,
 		source: &Source,
@@ -97,7 +102,7 @@ impl DutyAccess {
 					&& endpoint == Provider::Chatgpt.base_url() =>
 			{
 				self.inner
-					.data_protection(context)
+					.data_protection(outside, context)
 					.await?
 					.permits(Destination::PlanConnection)?;
 			}
@@ -114,7 +119,11 @@ impl DutyAccess {
 					.keyless
 					.data_protection_destination(endpoint)?
 					== Destination::DeploymentHosted => {}
-			_ => return Err(Error::Forbidden),
+			_ => {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				));
+			}
 		}
 		Ok(pinned)
 	}
@@ -124,58 +133,69 @@ impl DutyAccess {
 impl ProviderAccess for DutyAccess {
 	async fn data_protection(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &Context,
 	) -> aidash_application::Result<DataProtection> {
 		self.authorize_context(context)?;
-		self.inner.data_protection(context).await
+		self.inner.data_protection(outside, context).await
 	}
 
 	async fn check(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &Context,
 		endpoint: &str,
 		source: &Source,
 	) -> aidash_application::Result<()> {
-		let pinned = self.routed_context(context, endpoint, source).await?;
+		let pinned = self
+			.routed_context(outside, context, endpoint, source)
+			.await?;
 		if matches!(source, Source::Plan { .. }) {
 			let (service, pin) = self.plan()?;
-			return service.usable(pin).await;
+			return service.usable_with(outside, pin).await;
 		}
-		self.inner.check(&pinned, endpoint, source).await
+		self.inner.check(outside, &pinned, endpoint, source).await
 	}
 
 	async fn resolve(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &Context,
 		endpoint: &str,
 		source: &Source,
 	) -> aidash_application::Result<Access> {
-		let pinned = self.routed_context(context, endpoint, source).await?;
+		let pinned = self
+			.routed_context(outside, context, endpoint, source)
+			.await?;
 		if matches!(source, Source::Plan { .. }) {
 			let (service, pin) = self.plan()?;
 			return Ok(Access {
 				endpoint: endpoint.to_owned(),
-				bearer: service.bearer(pin).await?,
+				bearer: service.bearer_with(outside, pin).await?,
 				keyless: None,
 			});
 		}
-		self.inner.resolve(&pinned, endpoint, source).await
+		self.inner.resolve(outside, &pinned, endpoint, source).await
 	}
 
 	async fn plan_rejected(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &Context,
 		disposition: Disposition,
 	) -> aidash_application::Result<bool> {
 		self.authorize_context(context)?;
 		self.inner
-			.data_protection(context)
+			.data_protection(outside, context)
 			.await?
 			.permits(Destination::PlanConnection)?;
 		let (service, pin) = self.plan()?;
 		match disposition {
-			Disposition::RefreshThenReconnect => service.refresh_rejected(pin).await,
-			Disposition::MarkIneligible => service.mark_ineligible(pin).await.map(|()| false),
+			Disposition::RefreshThenReconnect => service.refresh_rejected_with(outside, pin).await,
+			Disposition::MarkIneligible => service
+				.mark_ineligible_with(outside, pin)
+				.await
+				.map(|()| false),
 			Disposition::Fail(_) | Disposition::Transient => Ok(false),
 		}
 	}
