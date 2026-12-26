@@ -391,7 +391,10 @@ async fn resume_clears_a_system_pause_even_when_the_pending_state_does_not_chang
 	assert!(resumed.causes.current_wait.is_none());
 	let stored = store.run(&ACME, run.id).await.unwrap();
 	assert_eq!(stored.causes, resumed.causes);
-	assert_eq!(stored.stored_pending().unwrap(), paused.stored_pending().unwrap());
+	assert_eq!(
+		stored.stored_pending().unwrap(),
+		paused.stored_pending().unwrap()
+	);
 	cleanup(store, &url, &schema).await;
 }
 

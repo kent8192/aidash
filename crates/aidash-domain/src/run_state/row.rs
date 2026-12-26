@@ -359,14 +359,17 @@ impl RecoveryState {
 		};
 		// A manual pause can overlay an independent wait, including a retry
 		// in THINKING. Consult its resolver after applying any retry reset.
-		let clear_current_wait = causes.current_wait.as_ref().is_some_and(|wait| match wait.kind {
-			WaitKind::IdentityStatus | WaitKind::AccountSuspended => true,
-			WaitKind::Budget if egress => true,
-			_ => matches!(
-				RunActivity::derive(state, self, RunControlState::Active, None),
-				RunActivity::Runnable
-			),
-		});
+		let clear_current_wait = causes
+			.current_wait
+			.as_ref()
+			.is_some_and(|wait| match wait.kind {
+				WaitKind::IdentityStatus | WaitKind::AccountSuspended => true,
+				WaitKind::Budget if egress => true,
+				_ => matches!(
+					RunActivity::derive(state, self, RunControlState::Active, None),
+					RunActivity::Runnable
+				),
+			});
 		ReleasedPause {
 			rewrite_pending,
 			clear_current_wait,

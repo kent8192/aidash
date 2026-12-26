@@ -683,7 +683,13 @@ async fn home_resume_releases_a_media_pause_before_the_receiver_runs_again(
 		store: p.b.store.clone(),
 	};
 	recovery
-		.pause(&run, lease, "no verified media route", Pause::MediaRoute, None)
+		.pause(
+			&run,
+			lease,
+			"no verified media route",
+			Pause::MediaRoute,
+			None,
+		)
 		.await
 		.unwrap();
 	let paused = p.run().await;
@@ -717,7 +723,10 @@ async fn home_resume_releases_a_media_pause_before_the_receiver_runs_again(
 	let stored = p.run().await;
 	assert_eq!(stored.control.as_str(), "ACTIVE");
 	assert!(stored.causes.current_wait.is_none());
-	assert_eq!(stored.stored_pending().unwrap(), paused.stored_pending().unwrap());
+	assert_eq!(
+		stored.stored_pending().unwrap(),
+		paused.stored_pending().unwrap()
+	);
 	p.close().await;
 }
 

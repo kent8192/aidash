@@ -682,7 +682,8 @@ fn resume_drops_only_the_released_wait_and_retains_live_resolvers() {
 		.unwrap()
 	};
 	let mut slot = initial_slot();
-	slot.causes.wait(WaitKind::Person, "route unavailable", None);
+	slot.causes
+		.wait(WaitKind::Person, "route unavailable", None);
 	slot.causes.last_transient_error = Some(TransientError::Provider);
 	slot.causes.terminal_cause = Some(TerminalCause::new(TerminalKind::CouldNot));
 	let resumed = resume(slot.clone());
@@ -692,7 +693,10 @@ fn resume_drops_only_the_released_wait_and_retains_live_resolvers() {
 		resumed.slot.causes.last_transient_error,
 		slot.causes.last_transient_error
 	);
-	assert_eq!(resumed.slot.causes.terminal_cause, slot.causes.terminal_cause);
+	assert_eq!(
+		resumed.slot.causes.terminal_cause,
+		slot.causes.terminal_cause
+	);
 
 	let mut retry = initial_slot();
 	retry
