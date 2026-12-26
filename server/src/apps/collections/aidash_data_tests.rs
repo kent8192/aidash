@@ -472,12 +472,16 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 	let bob_view = env
 		.graphql(
 			&bob,
-			r#"query { tasks { items { id } total } decisions { items { id kind } total } }"#,
+			r#"query { tasks { items { id kanbanColumn } total } decisions { items { id kind } total } }"#,
 			json!({}),
 		)
 		.await;
 	assert!(bob_view["errors"].is_null(), "{bob_view}");
 	assert_eq!(bob_view["data"]["tasks"]["total"], 1);
+	assert_eq!(
+		bob_view["data"]["tasks"]["items"],
+		json!([{"id":run_alpha.task_id, "kanbanColumn":"ended"}])
+	);
 	assert_eq!(bob_view["data"]["decisions"]["total"], 0);
 
 	let (_, private_version, _) = seed_drive_file(
