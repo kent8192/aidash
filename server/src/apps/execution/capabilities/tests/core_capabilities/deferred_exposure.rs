@@ -923,7 +923,7 @@ async fn deferred_discovery_never_reveals_foreign_unbound_or_unapproved_entries(
 	d.script(|_, context| {
 		let events = events(context);
 		// Inspect every search page before testing forged aliases. The separate
-		// first-request case covers positive descriptions and their budgets.
+		// first-request case covers positive descriptions and their measured byte counts.
 		let page = events
 			.iter()
 			.rev()
@@ -2344,7 +2344,6 @@ async fn conducted_participant_refuses_unbound_or_unapproved_skills(
 	// The fetched definition carries server-owned normalization; a new
 	// registration may not send it back (the Registry rejects it as read-only).
 	plain.binding_normalization = None;
-	// A team member's own tools do not fit the small budget of this fixture.
 	plain.config["exposure"] = json!({"version":"deferred@1"});
 	plain.config["remove_default"] = json!(aidash_domain::registry::bindings::builtin_skills::IDS);
 	plain.config["bindings"] = json!([]);
@@ -2434,7 +2433,6 @@ async fn conducted_deferred_participant_uses_capability_search_load_and_skill_as
 	// The fetched definition carries server-owned normalization; a new
 	// registration may not send it back (the Registry rejects it as read-only).
 	participant.binding_normalization = None;
-	// A team member's own tools do not fit the small budget of this fixture.
 	participant.config["exposure"] = json!({"version":"deferred@1"});
 	participant.config["remove_default"] = json!([]);
 	register_approved(&d.c, json!(participant)).await;

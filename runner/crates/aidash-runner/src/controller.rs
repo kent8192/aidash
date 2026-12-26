@@ -14,6 +14,16 @@ use std::{path::PathBuf, sync::OnceLock};
 use tokio::sync::Mutex;
 
 pub(crate) type Lock = Arc<Mutex<()>>;
+#[derive(Clone, Debug)]
+pub(crate) enum IsolatedDiskWait {
+	BeginWork { reason: String },
+	Settling { reason: String },
+}
+#[derive(Clone, Debug)]
+pub(crate) struct ScopedDiskWait {
+	pub(crate) submission_id: Option<String>,
+	pub(crate) wait: IsolatedDiskWait,
+}
 #[derive(Clone)]
 pub struct Controller {
 	pub(crate) kube: Arc<dyn KubeTransport>,
@@ -29,6 +39,7 @@ pub struct Controller {
 	pub(crate) execution_lock: Lock,
 	pub(crate) allocation_lock: Lock,
 	pub(crate) isolated_lock: Lock,
+	pub(crate) isolated_disk_wait: Arc<std::sync::Mutex<HashMap<Uuid, ScopedDiskWait>>>,
 	pub(crate) resolved_image_source: Arc<OnceLock<String>>,
 	pub(crate) storage_samples:
 		Arc<std::sync::Mutex<HashMap<(Uuid, u64), task_pods::StorageSample>>>,
@@ -39,6 +50,8 @@ pub struct Controller {
 	pub(crate) placement: Option<Value>,
 	sessions: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
 	verified: Arc<tokio::sync::OnceCell<bool>>,
+	supervised: Arc<tokio::sync::OnceCell<bool>>,
+	commands: Arc<OnceLock<bool>>,
 }
 
 impl Controller {
@@ -64,6 +77,7 @@ impl Controller {
 			execution_lock: Default::default(),
 			allocation_lock: Default::default(),
 			isolated_lock: Default::default(),
+			isolated_disk_wait: Default::default(),
 			resolved_image_source,
 			storage_samples: Default::default(),
 			observations: Arc::new(Mutex::new(task_pods::ObservationState::new())),
@@ -71,6 +85,8 @@ impl Controller {
 			placement: None,
 			sessions: Default::default(),
 			verified: Default::default(),
+			supervised: Default::default(),
+			commands: Default::default(),
 		}
 	}
 	/// Let External Agent jobs run on copies of a profile, which lose the sessions
@@ -199,26 +215,50 @@ impl Controller {
 	pub async fn initialize(&self) -> anyhow::Result<()> {
 		self.index()
 			.map_err(|_| anyhow::anyhow!("cannot acquire Runner journal"))?;
-		self.verified
-			.get_or_init(|| async {
-				let supervised = self.recover_commands().is_ok();
+		// A missing stop proof is retryable. Supervision starts once even
+		// when admission must wait. A failed isolation probe stays final.
+		let _ = self
+			.verified
+			.get_or_try_init(|| async {
+				let commands = *self
+					.commands
+					.get_or_init(|| self.recover_commands().is_ok());
 				let image_source = self.resolve_image_source().await.is_ok();
-				let proven = image_source && self.prove_admission().await.is_ok();
-				let recovered = self.recover_external(proven).await.is_ok();
-				if !supervised || !recovered || !proven {
+				let retired = self.recover_isolated().await;
+				let proven =
+					image_source && retired.is_ok() && self.prove_admission().await.is_ok();
+				let supervised = self
+					.supervised
+					.get_or_init(|| async {
+						let external = self.recover_external(proven).await.is_ok();
+						commands && external
+					})
+					.await;
+				if !*supervised || !proven {
 					tracing::error!(
 						image_source,
-						recovered,
+						supervised = *supervised,
 						proven,
 						"Admission closed, continuing supervision"
 					);
 				}
-				supervised && recovered && proven
+				retired.map(|()| *supervised && proven)
 			})
 			.await;
 		Ok(())
 	}
 	pub async fn monitor(&self) {
+		let recovery = async {
+			while self.verified.get().is_none() {
+				if let Err(error) = self.initialize().await {
+					tracing::warn!(%error, "isolated recovery unavailable");
+				}
+				tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+			}
+		};
+		tokio::join!(recovery, self.monitor_work());
+	}
+	async fn monitor_work(&self) {
 		let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
 		interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 		loop {

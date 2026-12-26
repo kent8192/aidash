@@ -26,7 +26,21 @@ pub struct RunnerHttp {
 	pub tls: RunnerTls,
 }
 const MAX_RUNNER_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
-fn request_timeout(path: &str) -> Duration {
+fn request_timeout(path: &str, body: Option<&Value>) -> Duration {
+	use aidash_domain::capabilities::extraction::{BUDGET_MARGIN_SECONDS, DOCUMENT_START_SECONDS};
+
+	// A submission can run the entire operation before replying. Match the
+	// isolated Pod lifetime, including startup and output collection (#2198).
+	if (path == "/v2/document-jobs"
+		|| (path.starts_with("/v2/journal-eval/sessions/") && path.ends_with("/query")))
+		&& let Some(body) = body
+		&& body["chunk"].is_object()
+		&& let Some(seconds) = body["seconds"].as_u64().and_then(|s| u32::try_from(s).ok())
+	{
+		return Duration::from_secs(
+			u64::from(seconds) + DOCUMENT_START_SECONDS + 4 * BUDGET_MARGIN_SECONDS,
+		);
+	}
 	Duration::from_secs(if path.starts_with("/v2/pods/") {
 		1900
 	} else if path.starts_with("/v2/") {
@@ -47,7 +61,7 @@ impl RunnerHttp {
 		trace: Option<&crate::telemetry::TraceParent>,
 	) -> Result<(reqwest::StatusCode, Value)> {
 		let client = self.tls.client(&self.endpoint).await?;
-		let timeout = request_timeout(path);
+		let timeout = request_timeout(path, body);
 		let method = reqwest::Method::from_bytes(method.as_bytes())
 			.map_err(|_| Error::Invalid("invalid runner method".into()))?;
 		let mut request = client

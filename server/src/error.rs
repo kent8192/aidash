@@ -528,6 +528,10 @@ impl Error {
 					"service temporarily unavailable; retry".into(),
 				)
 			}
+			_ if self.is_task_graph_cycle() => (
+				StatusCode::BAD_REQUEST,
+				"Task parents and dependencies must not form a cycle.".into(),
+			),
 			Self::Framework(error) if error.database_error().is_some() => {
 				tracing::error!(error = %error, "request failed");
 				(
@@ -771,6 +775,23 @@ impl Error {
 				.is_some_and(|error| error.code() == Some(expected)),
 			_ => false,
 		}
+	}
+
+	// The deferred Task graph checks can reject a proposed edge at commit.
+	// Keep the underlying constraint intact until the HTTP response is built.
+	fn is_task_graph_cycle(&self) -> bool {
+		if !self.has_database_code("23514") {
+			return false;
+		}
+		let constraint = match self {
+			Self::Database(error) => error.as_database_error().and_then(|db| db.constraint()),
+			Self::Framework(error) => error.database_error().and_then(|db| db.constraint()),
+			_ => return false,
+		};
+		matches!(
+			constraint,
+			Some("tasks_parent_cycle" | "tasks_dependency_cycle")
+		)
 	}
 
 	/// Whether this came from the database at all, temporary or not. Callers

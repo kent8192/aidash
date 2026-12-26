@@ -533,7 +533,10 @@ impl DashboardRegistrationRequest {
 				.iter()
 				.find(|group| !snapshot.bundle.groups.contains_key(*group))
 			{
-				return Err(Error::Invalid(format!("unknown group: {group}")));
+				return Err(Error::Invalid(format!(
+					"Tenant {} has no group {group} in its policy. Replace the Tenant's policy to add the group and a policy that grants it, then approve again. See docs/authorization.md, \"Replacing a Tenant's policy\".",
+					input.tenant
+				)));
 			}
 			aidash_domain::policy::identifier(&input.subject)?;
 			snapshot.bundle.subjects.insert(

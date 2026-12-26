@@ -486,6 +486,12 @@ async fn check(
 		..SUPPORTED
 	};
 	let mut violations = topology::validate(doc, &supported);
+	let readers: std::collections::BTreeSet<_> = doc
+		.load_balancing
+		.iter()
+		.flat_map(|queue| queue.declared_page_image_readers())
+		.cloned()
+		.collect();
 	let mut team = BTreeMap::new();
 	for (i, p) in doc.participants.iter_mut().enumerate() {
 		participants::check(access, live, p, i, &mut violations).await?;
@@ -549,6 +555,7 @@ async fn check(
 					Some(pinned) => Some(serde_json::from_value(pinned.clone())?),
 					None => requested_model,
 				};
+				let mut needs_image = readers.contains(id.as_str());
 				let mut selection = None;
 				if let Some(model_ref) = actual_model {
 					match catalog::resolve(access, &model_ref, "model", "registry.read").await {
@@ -568,6 +575,7 @@ async fn check(
 							| Error::Refused(_)
 							| Error::ToolRefused(_),
 						) => {
+							needs_image = false;
 							issue(
 								Rule::Models,
 								"model_unavailable",
@@ -590,6 +598,7 @@ async fn check(
 					)
 					.await
 					{
+						needs_image = false;
 						match e {
 							Error::TaskModel(_)
 							| Error::ForbiddenBecause(_)
@@ -618,9 +627,27 @@ async fn check(
 						false,
 						false,
 						configured,
-						None,
+						if needs_image {
+							selection.as_ref()
+						} else {
+							None
+						},
 					)
 					.await?;
+					if needs_image && !snapshot.model_reads_page_images() {
+						issue(
+							Rule::Models,
+							"page_image_model_required",
+							if selection.is_some() {
+								"model"
+							} else {
+								"agent"
+							},
+							&format!(
+								"Participant {id} must read original page images. Choose a model with image input and a current image/png route."
+							),
+						);
+					}
 					let config = AgentConfig::from_snapshot(&snapshot)?;
 					if !snapshot.agent_plugins.is_empty() {
 						issue(
@@ -1813,6 +1840,7 @@ pub(super) async fn invoke(
 /// this order (ADR 0240 Section 6).
 async fn hold_card(access: &mut Access, run: &Run) -> Result<()> {
 	let card = requests::call_card(&mut **access.tx, run).await?;
+	teams::hold_policy(access).await?;
 	if !crate::apps::execution::models::CardHead::lock_ordered(&mut **access.tx, card).await? {
 		return Err(Error::NotFound("The Card is gone.".into()));
 	}

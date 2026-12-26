@@ -157,12 +157,20 @@ impl Piece {
 		let mixed = words.windows(2).any(|pair| pair[0].by != pair[1].by);
 		let text = if aidash.is_empty() && !mixed {
 			let by = words.first().map_or(Writer::Unrecorded, |first| first.by);
+			let producers = words
+				.iter()
+				.flat_map(|said| said.producers.iter().copied())
+				.collect();
 			let text = words
 				.into_iter()
 				.map(|said| said.text)
 				.collect::<Vec<_>>()
 				.join("\n\n");
-			NoticeText::Words(Said { by, text })
+			NoticeText::Words(Said {
+				by,
+				text,
+				producers,
+			})
 		} else {
 			NoticeText::Work { aidash, words }
 		};
@@ -1851,7 +1859,11 @@ impl Work {
 			{
 				continue;
 			}
-			let keep = matches!(p, super::Participant::ExternalAgent { .. });
+			let keep = matches!(p, super::Participant::ExternalAgent { .. })
+				|| doc
+					.load_balancing
+					.iter()
+					.any(|q| q.members.iter().any(|m| m == id));
 			let mut messages = vec![];
 			let mut pieces = vec![];
 			for piece in self
@@ -1859,7 +1871,15 @@ impl Work {
 				.iter_mut()
 				.filter(|p| p.holder == id && !p.message.is_empty())
 			{
-				messages.push(piece.take_delivery(keep));
+				let text = piece.take_delivery(keep);
+				// Seats that keep pieces split by each piece's author/request.
+				// Other recipients need any earlier authors attached on both
+				// explicit releases and ordinary final Passes that release a join.
+				messages.push(if !keep {
+					text.with_producers(piece.posted_by)
+				} else {
+					text
+				});
 				piece.release = None;
 				if keep || piece.delivery.is_some() {
 					self.releases += 1;

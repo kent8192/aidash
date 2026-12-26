@@ -22561,6 +22561,22 @@
         "schema": {
           "$ref": "#/components/schemas/Task"
         }
+      },
+      "400": {
+        "definitions": {
+          "TaskCreateError": {
+            "properties": {
+              "error": {
+                "type": "string"
+              }
+            },
+            "required": ["error"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TaskCreateError"
+        }
       }
     },
     "source": "server/src/apps/workspaces/views/management.rs",

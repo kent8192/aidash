@@ -46,12 +46,13 @@ pub async fn settle(scope: &mut dyn FailureScope, result: Result<TaskStatus>) ->
 		_ => None,
 	};
 	if let Some(failure) = failure {
-		// Stopping a Run can also revoke what it ran under. A stopped Run is
-		// always due, so a pause would only have it claimed again at once.
-		if scope.metadata().control == RunControl::Cancelled
-			&& scope.target() == TaskStatus::Cancelled
-		{
-			return scope.cancel().await;
+		// A stopped Run cannot resume from an authority pause. Preserve a
+		// saved failure and let the delivery store schedule its next attempt.
+		if scope.metadata().control == RunControl::Cancelled {
+			if scope.target() == TaskStatus::Cancelled {
+				return scope.cancel().await;
+			}
+			return scope.finish(result).await;
 		}
 		let failure = failure.named("failure delivery", refusal_note::take());
 		scope.pause_authority(&failure).await?;

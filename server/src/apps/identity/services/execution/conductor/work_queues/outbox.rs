@@ -514,7 +514,7 @@ struct Contents<'a> {
 	items: BTreeSet<(String, String)>,
 	files: Vec<Exchange>,
 	/// A stored message that goes again, with the Run that produced it.
-	message: Option<(&'a aidash_domain::Message, Option<Uuid>)>,
+	message: Option<(&'a aidash_domain::Message, &'a [Uuid])>,
 	/// Whether all of it is on record. What is not cannot be checked.
 	complete: bool,
 }
@@ -729,7 +729,7 @@ async fn check_recipient(
 			return Ok(Some(BLOCKER_DENIED));
 		};
 		let contract: aidash_domain::Message = msg.into();
-		if !can_read_message(reader, run, &contract, Some(exchange.publisher)).await? {
+		if !can_read_message(reader, run, &contract, &[exchange.publisher]).await? {
 			return Ok(Some(BLOCKER_DENIED));
 		}
 	}
@@ -748,7 +748,7 @@ async fn can_read_message(
 	reader: &mut Access,
 	run: &Run,
 	message: &aidash_domain::Message,
-	producer: Option<Uuid>,
+	producers: &[Uuid],
 ) -> Result<bool> {
 	let mut proof_threads = teams::delivery_proof_threads(reader, message.thread_id).await?;
 	if let Some(existing) = reader.context["subnode_read_threads"].as_array() {
@@ -772,10 +772,12 @@ async fn can_read_message(
 		{
 			return Ok(false);
 		}
-		match producer {
-			Some(producer) if producer != run.id => reader.run_reads_visible(producer).await,
-			_ => Ok(true),
+		for &producer in producers {
+			if producer != run.id && !reader.run_reads_visible(producer).await? {
+				return Ok(false);
+			}
 		}
+		Ok(true)
 	}
 	.await;
 	reader.context = saved_ctx;
@@ -1760,6 +1762,7 @@ async fn legacy_recovery_body(
 		.chain(report.into_iter().map(HostNotice::Completion))
 		.collect(),
 		words: vec![aidash_domain::agent_result::Said {
+			producers: Vec::new(),
 			by: aidash_domain::agent_result::Writer::Agent,
 			text: words,
 		}],
@@ -1927,7 +1930,8 @@ async fn resend_message(
 	who: &str,
 	message: Uuid,
 ) -> Result<Option<bool>> {
-	let Some((original, publication)) = Message::published(&mut **tx, message).await? else {
+	let Some((original, publication, mut authors)) = Message::published(&mut **tx, message).await?
+	else {
 		return Ok(None);
 	};
 	let Some(key) = original.idempotency_key.clone() else {
@@ -1937,12 +1941,13 @@ async fn resend_message(
 	// The files of an item are messages of their own. An External Agent seat has a message
 	// for each author, and the files of another author belong to another message.
 	let by_author = files::is_external_seat(&state.document, who);
-	let own = |exchange: &&Exchange| !by_author || Some(exchange.publisher) == publication.producer;
+	authors.extend(publication.producer);
+	let own = |exchange: &&Exchange| !by_author || authors.contains(&exchange.publisher);
 	let task = seat_member(&state.runtime, who).map(|member| member.task);
 	let mut contents = Contents {
 		items: BTreeSet::new(),
 		files: Vec::new(),
-		message: Some((&original, publication.producer)),
+		message: Some((&original, &authors)),
 		complete: true,
 	};
 	// The files that each item still holds and that this delivery brings, too.
@@ -2016,6 +2021,7 @@ async fn resend_message(
 					let publisher = match (original.run_id, publication.producer) {
 						(Some(author), _) => Publisher::Run(author),
 						(None, Some(author)) => Publisher::SystemRelay(author),
+						(None, None) if !authors.is_empty() => Publisher::Combined(authors.clone()),
 						(None, None) => Publisher::System,
 					};
 					let (copy, inserted) = Message::publish_message_keyed(
@@ -2603,6 +2609,7 @@ mod tests {
 				aidash_domain::agent_result::TeamNotice::ResultReference { delivery },
 			)],
 			words: vec![aidash_domain::agent_result::Said {
+				producers: Vec::new(),
 				by: aidash_domain::agent_result::Writer::Agent,
 				text: words.into(),
 			}],
@@ -3298,7 +3305,7 @@ mod tests {
 		.await
 		.unwrap();
 		assert_eq!(content, referenced(result, text).render());
-		let (_, publication) = Message::published(tx, message).await.unwrap().unwrap();
+		let (_, publication, _) = Message::published(tx, message).await.unwrap().unwrap();
 		assert_eq!(publication.producer, Some(author));
 	}
 
@@ -4331,7 +4338,7 @@ mod tests {
 		let copy = sent_message(&saved, "p1", id);
 		assert_ne!(copy, notice.id);
 		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
-		let (message, publication) = Message::published(&mut **access.tx, copy)
+		let (message, publication, _) = Message::published(&mut **access.tx, copy)
 			.await
 			.unwrap()
 			.unwrap();

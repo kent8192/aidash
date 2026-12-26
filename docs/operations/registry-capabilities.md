@@ -379,7 +379,7 @@ across turns. Each request is selected as a Run selects it, with attachments
 Discoverable and mounted roots absent. The `capability_*` tools are evaluated
 against the pinned snapshot rather than fixtures, and calls to capabilities
 outside the request's Exposure set are answered with the same recoverable
-errors; both are recorded with the outcome `evaluated`. Load and unload results
+errors; both are recorded with the outcome `evaluated`. Load results
 apply from the next turn, and a continued session resumes the Exposure set its
 evaluated results produced. A session never compacts its conversation, so
 evaluated results are fitted before they are retained. A search page keeps only
