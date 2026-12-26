@@ -801,7 +801,7 @@ async fn refused_verdict_settlements_log_differing_dimensions_without_disclosing
 			model: None,
 			cost_nanocredits: None,
 			judged_at: Utc::now(),
-			input_digest: Some("a".repeat(64)),
+			input_digest: Some(Sha256Digest::parse(&"a".repeat(64)).unwrap()),
 			identity: None,
 		},
 	)
