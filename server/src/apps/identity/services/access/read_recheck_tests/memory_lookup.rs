@@ -10,7 +10,7 @@ use aidash_domain::memory::{
 use serde_json::json;
 
 impl Fixture {
-	async fn lookup(&self, name: &str, input: Value) -> Result<Value> {
+	pub(super) async fn lookup(&self, name: &str, input: Value) -> Result<Value> {
 		let mut run = self
 			.store
 			.run(&TenancyScope::tenant("acme")?, self.run)
@@ -652,6 +652,45 @@ async fn legacy_personal_sources_without_restricted_threads_follow_thread_read_a
 				"thread_id": restricted
 			}),
 		),
+		(
+			5,
+			"topics/legacy-partial-edit.md",
+			"memory_edit",
+			json!({
+				"run_id": Uuid::new_v4(),
+				"thread_id": f.thread,
+				"owner_subject": "reader",
+				"publishable": false,
+				"read_threads": ["unrecoverable-private-thread"]
+			}),
+		),
+		(
+			6,
+			"topics/legacy-malformed-scope.md",
+			"run",
+			json!({
+				"origin": {
+					"origin_case_id": Uuid::new_v4(),
+					"origin_run_id": null,
+					"third_party_restricted": true,
+					"scope": {"personal": {}}
+				},
+				"third_party_restricted": true,
+				"thread_id": f.thread
+			}),
+		),
+		(
+			7,
+			"topics/migrated-unrecoverable.md",
+			"memory_edit",
+			json!({
+				"run_id": Uuid::new_v4(),
+				"thread_id": f.thread,
+				"owner_subject": "reader",
+				"publishable": false,
+				"restricted_threads": []
+			}),
+		),
 	] {
 		let document = f.document(n, path, "text").await;
 		sqlx::query("UPDATE memory_documents SET scope_kind='personal', owner_kind='subject', owner_id='reader' WHERE id=$1")
@@ -677,15 +716,40 @@ async fn legacy_personal_sources_without_restricted_threads_follow_thread_read_a
 			.unwrap();
 	}
 
-	// Unrecoverable provenance fails closed even while thread.read is granted.
-	assert!(matches!(
-		f.lookup(
-			"memory_read",
-			json!({"scope":"personal","path":"topics/legacy-unrecoverable.md"})
-		)
-		.await,
-		Err(Error::ForbiddenBecause(_))
-	));
+	// Unrecoverable, partially malformed, and migrated-empty provenance fail
+	// closed even while the home Thread is readable.
+	let always_closed = [
+		"topics/legacy-unrecoverable.md",
+		"topics/legacy-partial-edit.md",
+		"topics/legacy-malformed-scope.md",
+		"topics/migrated-unrecoverable.md",
+	];
+	for path in always_closed {
+		assert!(
+			matches!(
+				f.lookup("memory_read", json!({"scope":"personal","path":path}))
+					.await,
+				Err(Error::ForbiddenBecause(_))
+			),
+			"{path} must fail closed"
+		);
+	}
+	let initial_list = f
+		.lookup("memory_list", json!({"scope":"personal"}))
+		.await
+		.unwrap();
+	let initial_paths: Vec<_> = initial_list["entries"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|entry| entry["path"].as_str().unwrap())
+		.collect();
+	for path in always_closed {
+		assert!(
+			!initial_paths.contains(&path),
+			"{path} must not appear in memory_list: {initial_paths:?}"
+		);
+	}
 	// Recoverable legacy episode and edit are readable while thread.read holds.
 	for path in [
 		"topics/legacy-episode.md",
@@ -751,13 +815,64 @@ async fn legacy_personal_sources_without_restricted_threads_follow_thread_read_a
 			.await
 			.unwrap();
 	}
-	assert!(matches!(
-		f.lookup(
-			"memory_read",
-			json!({"scope":"personal","path":"topics/legacy-unrecoverable.md"})
-		)
-		.await,
-		Err(Error::ForbiddenBecause(_))
-	));
+	for path in always_closed {
+		assert!(
+			matches!(
+				f.lookup("memory_read", json!({"scope":"personal","path":path}))
+					.await,
+				Err(Error::ForbiddenBecause(_))
+			),
+			"{path} must stay closed after restoration"
+		);
+	}
 	f.recheck().await.unwrap();
+
+	// Deleting the migrated read Thread withdraws the derived document and
+	// marks it for rebuild via stored `restricted_threads`.
+	let migrated_doc = f
+		.document(8, "topics/migrated-read-thread.md", "derived")
+		.await;
+	sqlx::query("UPDATE memory_documents SET scope_kind='personal', owner_kind='subject', owner_id='reader' WHERE id=$1")
+		.bind(migrated_doc)
+		.execute(f.driver())
+		.await
+		.unwrap();
+	let migrated_source = Uuid::new_v4();
+	sqlx::query("INSERT INTO memory_sources(id,tenant,source_kind,source_key,source_revision,scope_kind,status,do_not_relearn,fence_epoch,metadata) VALUES ($1,'acme','run',$2,1,'personal','complete',false,0,$3)")
+		.bind(migrated_source)
+		.bind(migrated_source.to_string())
+		.bind(json!({"thread_id": f.thread, "restricted_threads": [f.thread, restricted]}))
+		.execute(f.driver())
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO memory_document_sources(id,tenant,document_id,document_revision,source_id,source_revision) VALUES ($1,'acme',$2,1,$3,1)")
+		.bind(Uuid::new_v4())
+		.bind(migrated_doc)
+		.bind(migrated_source)
+		.execute(f.driver())
+		.await
+		.unwrap();
+	let mut tx = f
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	crate::apps::knowledge::repositories::memory_documents::phase2::fences::delete_inputs(
+		&mut tx,
+		"acme",
+		&[restricted],
+		false,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let (revoked, rebuild): (bool, Option<bool>) = sqlx::query_as(
+		"SELECT revoked, (metadata->>'rebuild')::boolean FROM memory_documents WHERE id = $1",
+	)
+	.bind(migrated_doc)
+	.fetch_one(f.driver())
+	.await
+	.unwrap();
+	assert_eq!((revoked, rebuild), (true, Some(true)));
 }

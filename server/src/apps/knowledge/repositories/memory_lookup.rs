@@ -743,17 +743,29 @@ pub(crate) enum Restriction {
 	Unrecoverable,
 }
 
-fn parse_uuid(value: Option<&Value>) -> Option<Uuid> {
-	value.and_then(Value::as_str).and_then(|s| s.parse().ok())
+fn parse_uuid_strict(value: &Value) -> std::result::Result<Uuid, ()> {
+	value.as_str().and_then(|s| s.parse().ok()).ok_or(())
 }
 
-fn parse_uuid_array(value: Option<&Value>) -> BTreeSet<Uuid> {
-	value
-		.and_then(Value::as_array)
-		.into_iter()
-		.flatten()
-		.filter_map(|item| parse_uuid(Some(item)))
-		.collect()
+fn parse_optional_uuid_strict(value: Option<&Value>) -> std::result::Result<Option<Uuid>, ()> {
+	match value {
+		None | Some(Value::Null) => Ok(None),
+		Some(v) => parse_uuid_strict(v).map(Some),
+	}
+}
+
+fn parse_uuid_array_strict(value: Option<&Value>) -> std::result::Result<BTreeSet<Uuid>, ()> {
+	match value {
+		None | Some(Value::Null) => Ok(BTreeSet::new()),
+		Some(Value::Array(items)) => {
+			let mut out = BTreeSet::new();
+			for item in items {
+				out.insert(parse_uuid_strict(item)?);
+			}
+			Ok(out)
+		}
+		Some(_) => Err(()),
+	}
 }
 
 async fn run_thread_optional(tx: &mut Tx, tenant: &str, run: Uuid) -> Result<Option<Uuid>> {
@@ -767,6 +779,125 @@ async fn run_thread_optional(tx: &mut Tx, tenant: &str, run: Uuid) -> Result<Opt
 	)
 	.scalar_optional(tx)
 	.await
+}
+
+/// Whether `run` or any Run reachable via its direct reads, Drive file
+/// producers, or delivered memory documents has a Drive prefix read dependency
+/// (ADR 0242). Used at read time to guard pre-cutover `memory_edit` rows
+/// admitted before `drive_read_dependencies` enforcement.
+async fn run_has_drive_prefix_dependency(tx: &mut Tx, tenant: &str, run: Uuid) -> Result<bool> {
+	use crate::apps::drives::repository as drives;
+	use crate::apps::identity::models::{
+		AuthorizationExecution, AuthorizationRunOutput, AuthorizationRunRead,
+	};
+	use crate::apps::knowledge::models::memory_documents::MemoryDocumentRead;
+	let mut visited = BTreeSet::new();
+	let mut queue = vec![run];
+	while let Some(current) = queue.pop() {
+		if !visited.insert(current) {
+			continue;
+		}
+		if visited.len() > 64 {
+			return Ok(true);
+		}
+		let has_dep = !crate::apps::drives::models::DriveReadDependenciesRow::objects()
+			.filter(
+				crate::apps::drives::models::DriveReadDependenciesRow::field_tenant().eq(tenant),
+			)
+			.filter(
+				crate::apps::drives::models::DriveReadDependenciesRow::field_run_id().eq(current),
+			)
+			.limit(1)
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(FrameworkError::from)?
+			.is_empty();
+		if has_dep {
+			return Ok(true);
+		}
+		let reads = AuthorizationRunRead::for_run(&mut *tx, current).await?;
+		for (thread, kind, id) in reads {
+			match kind.as_str() {
+				"run" => queue.push(id),
+				"task" => {
+					queue.extend(AuthorizationExecution::source_run_for_task(&mut *tx, id).await?);
+				}
+				"drive_file" => {
+					if let Some(file) = drives::load_sources(&mut *tx, tenant, &[id]).await?.pop() {
+						queue.extend(file.producer());
+					}
+				}
+				_ => {}
+			}
+			queue.extend(AuthorizationRunOutput::producers(&mut *tx, thread, &kind, id).await?);
+		}
+		let doc_reads = MemoryDocumentRead::objects()
+			.filter(MemoryDocumentRead::field_tenant().eq(tenant))
+			.filter(MemoryDocumentRead::field_run_id().eq(current))
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(FrameworkError::from)?;
+		let source_ids: BTreeSet<Uuid> = doc_reads
+			.into_iter()
+			.flat_map(|row| row.provenance.0.into_iter().map(|r| r.source_id))
+			.collect();
+		if !source_ids.is_empty() {
+			for src in MemorySource::objects()
+				.filter(MemorySource::field_tenant().eq(tenant))
+				.filter(MemorySource::field_id().is_in(source_ids.into_iter().collect::<Vec<_>>()))
+				.all_with_executor(&mut *tx)
+				.await
+				.map_err(FrameworkError::from)?
+			{
+				let src_meta = &src.metadata.0;
+				if let Ok(Some(src_run)) = parse_optional_uuid_strict(src_meta.get("run_id")) {
+					queue.push(src_run);
+				}
+				if let Some(origin) = src_meta.get("origin")
+					&& let Ok(Some(origin_run)) =
+						parse_optional_uuid_strict(origin.get("origin_run_id"))
+				{
+					queue.push(origin_run);
+				}
+			}
+		}
+	}
+	Ok(false)
+}
+
+async fn memory_edit_restriction(
+	tx: &mut Tx,
+	tenant: &str,
+	meta: &Value,
+	include_run_threads: bool,
+) -> Result<Restriction> {
+	let Ok(mut threads) = parse_uuid_array_strict(meta.get("read_threads")) else {
+		return Ok(Restriction::Unrecoverable);
+	};
+	match parse_optional_uuid_strict(meta.get("thread_id")) {
+		Ok(Some(thread)) => {
+			threads.insert(thread);
+		}
+		Ok(None) => {}
+		Err(()) => return Ok(Restriction::Unrecoverable),
+	}
+	if include_run_threads {
+		let Ok(Some(run_id)) = parse_optional_uuid_strict(meta.get("run_id")) else {
+			return Ok(Restriction::Unrecoverable);
+		};
+		let Some(run_thread_id) = run_thread_optional(tx, tenant, run_id).await? else {
+			return Ok(Restriction::Unrecoverable);
+		};
+		threads.insert(run_thread_id);
+		let reads =
+			crate::apps::identity::models::AuthorizationRunRead::for_run(tx, run_id).await?;
+		threads.extend(reads.into_iter().map(|(thread, ..)| thread));
+	}
+	Ok(if threads.is_empty() {
+		Restriction::Unrecoverable
+	} else {
+		Restriction::Threads(threads)
+	})
 }
 
 /// The sources among these that a person may use only while they can open
@@ -791,7 +922,11 @@ pub(crate) async fn restricted_threads(
 	for source in sources {
 		let meta = &source.metadata.0;
 		if let Some(value) = meta.get("restricted_threads") {
-			let threads: Option<BTreeSet<Uuid>> = serde_json::from_value(value.clone())?;
+			let Ok(threads) = serde_json::from_value::<Option<BTreeSet<Uuid>>>(value.clone())
+			else {
+				restricted.push((source.id, Restriction::Unrecoverable));
+				continue;
+			};
 			if let Some(threads) = threads {
 				let restriction = if threads.is_empty() {
 					Restriction::Unrecoverable
@@ -799,6 +934,30 @@ pub(crate) async fn restricted_threads(
 					Restriction::Threads(threads)
 				};
 				restricted.push((source.id, restriction));
+				continue;
+			}
+			// Guard legacy `memory_edit` rows with `restricted_threads: null`
+			// whose Run had Drive prefix read dependencies (ADR 0242).
+			if source.scope_kind == "personal" && source.source_kind == "memory_edit" {
+				match parse_optional_uuid_strict(meta.get("run_id")) {
+					Ok(Some(run_id)) => {
+						if run_thread_optional(&mut **tx, tenant, run_id)
+							.await?
+							.is_none()
+						{
+							restricted.push((source.id, Restriction::Unrecoverable));
+						} else if run_has_drive_prefix_dependency(&mut **tx, tenant, run_id).await?
+						{
+							restricted.push((
+								source.id,
+								memory_edit_restriction(&mut **tx, tenant, meta, true).await?,
+							));
+						}
+					}
+					Ok(None) | Err(()) => {
+						restricted.push((source.id, Restriction::Unrecoverable));
+					}
+				}
 			}
 			continue;
 		}
@@ -807,19 +966,30 @@ pub(crate) async fn restricted_threads(
 		}
 		if source.source_kind == "memory_edit" {
 			if meta.get("publishable") == Some(&Value::Bool(true)) {
+				match parse_optional_uuid_strict(meta.get("run_id")) {
+					Ok(Some(run_id)) => {
+						if run_thread_optional(&mut **tx, tenant, run_id)
+							.await?
+							.is_none()
+						{
+							restricted.push((source.id, Restriction::Unrecoverable));
+						} else if run_has_drive_prefix_dependency(&mut **tx, tenant, run_id).await?
+						{
+							restricted.push((
+								source.id,
+								memory_edit_restriction(&mut **tx, tenant, meta, true).await?,
+							));
+						}
+					}
+					Ok(None) | Err(()) => {
+						restricted.push((source.id, Restriction::Unrecoverable));
+					}
+				}
 				continue;
-			}
-			let mut threads = parse_uuid_array(meta.get("read_threads"));
-			if let Some(thread) = parse_uuid(meta.get("thread_id")) {
-				threads.insert(thread);
 			}
 			restricted.push((
 				source.id,
-				if threads.is_empty() {
-					Restriction::Unrecoverable
-				} else {
-					Restriction::Threads(threads)
-				},
+				memory_edit_restriction(&mut **tx, tenant, meta, false).await?,
 			));
 			continue;
 		}
@@ -831,39 +1001,55 @@ pub(crate) async fn restricted_threads(
 			if third_party == Some(false) {
 				continue;
 			}
-			let subject_owned = origin
+			let scope = origin
 				.get("scope")
-				.and_then(|s| serde_json::from_value::<MemoryScope>(s.clone()).ok())
-				.is_some_and(|scope| {
-					matches!(scope, MemoryScope::Personal(PersonalOwner::Subject(_)))
-				});
-			if !subject_owned {
-				continue;
+				.and_then(|s| serde_json::from_value::<MemoryScope>(s.clone()).ok());
+			match scope {
+				Some(
+					MemoryScope::Tenant
+					| MemoryScope::Node(_)
+					| MemoryScope::Personal(
+						PersonalOwner::Duty { .. } | PersonalOwner::RemoteParticipant { .. },
+					),
+				) => continue,
+				Some(MemoryScope::Personal(PersonalOwner::Subject(subject)))
+					if !subject.is_empty() => {}
+				_ => {
+					// Missing or malformed `origin.scope` must fail closed.
+					restricted.push((source.id, Restriction::Unrecoverable));
+					continue;
+				}
 			}
-			let origin_run = origin.get("origin_run_id");
-			let has_origin_run = origin_run.is_some_and(|v| !v.is_null());
-			if source.source_kind == "drive" && !has_origin_run {
+			let origin_run = match parse_optional_uuid_strict(origin.get("origin_run_id")) {
+				Ok(run_id) => run_id,
+				Err(()) => {
+					restricted.push((source.id, Restriction::Unrecoverable));
+					continue;
+				}
+			};
+			if source.source_kind == "drive" && origin_run.is_none() {
 				continue;
 			}
 			let mut threads = BTreeSet::new();
-			if let Some(thread) = parse_uuid(meta.get("thread_id")) {
-				threads.insert(thread);
+			match parse_optional_uuid_strict(meta.get("thread_id")) {
+				Ok(Some(thread)) => {
+					threads.insert(thread);
+				}
+				Ok(None) => {}
+				Err(()) => {
+					restricted.push((source.id, Restriction::Unrecoverable));
+					continue;
+				}
 			}
 			let mut missing_run = false;
-			if has_origin_run {
-				if let Some(run_id) = parse_uuid(origin_run) {
-					if let Some(run_thread_id) =
-						run_thread_optional(&mut **tx, tenant, run_id).await?
-					{
-						threads.insert(run_thread_id);
-						let reads = crate::apps::identity::models::AuthorizationRunRead::for_run(
-							&mut **tx, run_id,
-						)
-						.await?;
-						threads.extend(reads.into_iter().map(|(thread, ..)| thread));
-					} else {
-						missing_run = true;
-					}
+			if let Some(run_id) = origin_run {
+				if let Some(run_thread_id) = run_thread_optional(&mut **tx, tenant, run_id).await? {
+					threads.insert(run_thread_id);
+					let reads = crate::apps::identity::models::AuthorizationRunRead::for_run(
+						&mut **tx, run_id,
+					)
+					.await?;
+					threads.extend(reads.into_iter().map(|(thread, ..)| thread));
 				} else {
 					missing_run = true;
 				}
@@ -879,9 +1065,9 @@ pub(crate) async fn restricted_threads(
 			continue;
 		}
 		if meta.get("third_party_restricted") == Some(&Value::Bool(true)) {
-			let restriction = match parse_uuid(meta.get("thread_id")) {
-				Some(thread) => Restriction::Threads(BTreeSet::from([thread])),
-				None => Restriction::Unrecoverable,
+			let restriction = match parse_optional_uuid_strict(meta.get("thread_id")) {
+				Ok(Some(thread)) => Restriction::Threads(BTreeSet::from([thread])),
+				Ok(None) | Err(()) => Restriction::Unrecoverable,
 			};
 			restricted.push((source.id, restriction));
 		}

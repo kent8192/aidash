@@ -303,6 +303,15 @@ pub(crate) struct Inputs {
 /// The Run that a source in the reader's own memory was learned from. What that
 /// Run had read is not part of the source, so its boundary has to be derived.
 fn origin_run(subject: &str, source: &Source) -> Result<Option<Uuid>> {
+	if source.source_kind == "memory_edit"
+		&& source.scope_kind == "personal"
+		&& source.metadata.0["owner_subject"] == subject
+		&& source.metadata.0["publishable"] == true
+	{
+		let run: Uuid = serde_json::from_value(source.metadata.0["run_id"].clone())
+			.map_err(|_| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible))?;
+		return Ok(Some(run));
+	}
 	let origin = &source.metadata.0["origin"];
 	if source.source_kind == "drive"
 		|| origin["scope"]
