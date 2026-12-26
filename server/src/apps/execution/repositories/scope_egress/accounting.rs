@@ -372,15 +372,12 @@ pub(super) async fn observe_transfer(
 		return;
 	}
 	metrics::histogram!("aidash_egress_observed_transfer_sent_bytes").record(row.sent_bytes as f64);
+	// Observe after committing accounting, with a bounded read.
+	let deadline = outside.deadline(std::time::Duration::from_secs(1));
 	let lookup = super::scoped_timed(outside, pool, &row.tenant, async |tx| {
 		similar_transfer(tx, row, run, now).await
 	});
-	// Observe after committing accounting, with a bounded read.
-	match outside
-		.deadline(std::time::Duration::from_secs(1))
-		.run(lookup)
-		.await
-	{
+	match deadline.run(lookup).await {
 		Ok(Ok(true)) => {
 			metrics::counter!("aidash_egress_observed_similar_transfers_total").increment(1);
 			tracing::info!(%run, connection = %row.id, sent_bytes = row.sent_bytes, "egress_similar_sent_transfer");
