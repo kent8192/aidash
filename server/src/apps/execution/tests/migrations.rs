@@ -1518,10 +1518,8 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	let first = fresh_database.await;
 	let second = second.await;
 	let directory = first.directory.path();
-	let first_db =
-		postgres::prepare_database(&first.url, "cell_test", postgres::PgroongaRecovery::Off).await;
-	let second_db =
-		postgres::prepare_database(&second.url, "cell_test", postgres::PgroongaRecovery::Off).await;
+	let first_db = postgres::prepare_database(&first.url, "cell_test").await;
+	let second_db = postgres::prepare_database(&second.url, "cell_test").await;
 	let mut migrate = deployment_command(&first_db.owner_url, directory);
 	let cell_settings = moved_channel::second_cell_settings(&second_db.owner_url);
 	std::fs::write(directory.join("settings/container.toml"), cell_settings).unwrap();
@@ -1967,7 +1965,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.execute(&mut *tx)
 		.await
 		.unwrap();
-	let search = "SELECT id FROM memory_documents WHERE body &@ 'cellverification' OR title &@ 'cellverification'";
+	let search = "SELECT id FROM memory_documents WHERE body ILIKE '%cellverification%' OR title ILIKE '%cellverification%'";
 	let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {search}"))
 		.fetch_all(&mut *tx)
 		.await
@@ -4076,7 +4074,10 @@ async fn native_migrations_build_a_fresh_schema_and_preserve_records_on_replay(
 		.and_where(Expr::col("indexname").eq("memory_documents_full_text"))
 		.to_string(PostgresQueryBuilder);
 	let index: String = sqlx::query_scalar(&index).fetch_one(&pool).await.unwrap();
-	assert!(index.contains("USING pgroonga (body, title)"), "{index}");
+	assert!(
+		index.contains("USING gin") && index.contains("gin_trgm_ops"),
+		"{index}"
+	);
 
 	// Assert: every generated app migration was applied exactly once and data survived.
 	let applied = recorder.get_applied_migrations().await.unwrap();
@@ -4399,7 +4400,7 @@ async fn preprovisioned_extension_allows_database_scoped_migrations(
 	let fixture = fresh_database.await;
 	let admin = PgPool::connect(&fixture.url).await.unwrap();
 	let role = "scoped_fixture";
-	sqlx::raw_sql("CREATE EXTENSION pg_jsonschema WITH SCHEMA public; CREATE EXTENSION vector; CREATE EXTENSION pgroonga;")
+	sqlx::raw_sql("CREATE EXTENSION pg_trgm WITH SCHEMA public; CREATE EXTENSION vector;")
 		.execute(&admin)
 		.await
 		.unwrap();
@@ -4457,7 +4458,7 @@ async fn preprovisioned_extension_allows_database_scoped_migrations(
 	);
 	assert!(recorded_keys(&fixture.connection).await.is_empty());
 	let extension_owner: String = sqlx::query_scalar(
-		"SELECT pg_get_userbyid(extowner) FROM pg_extension WHERE extname='pg_jsonschema'",
+		"SELECT pg_get_userbyid(extowner) FROM pg_extension WHERE extname='pg_trgm'",
 	)
 	.fetch_one(&admin)
 	.await
@@ -4557,7 +4558,7 @@ async fn baseline_preserves_a_preinstalled_extension_during_reversal(
 	// Arrange: extension ownership belongs to whoever runs the Deployment, before native history.
 	let fixture = fresh_database.await;
 	let create = reinhardt::db::migrations::Operation::CreateExtension {
-		name: "pg_jsonschema".into(),
+		name: "pg_trgm".into(),
 		if_not_exists: false,
 		schema: Some("public".into()),
 	}
@@ -4594,17 +4595,14 @@ async fn baseline_preserves_a_preinstalled_extension_during_reversal(
 			&Query::select()
 				.column(Alias::new("extname"))
 				.from((Alias::new("pg_catalog"), Alias::new("pg_extension")))
-				.and_where(Expr::col(Alias::new("extname")).eq("pg_jsonschema"))
+				.and_where(Expr::col(Alias::new("extname")).eq("pg_trgm"))
 				.to_string(PostgresQueryBuilder),
 			vec![],
 		)
 		.await
 		.unwrap();
 	assert_eq!(extensions.len(), 1);
-	assert_eq!(
-		extensions[0].get::<String>("extname").unwrap(),
-		"pg_jsonschema"
-	);
+	assert_eq!(extensions[0].get::<String>("extname").unwrap(), "pg_trgm");
 }
 
 #[rstest]
@@ -5403,7 +5401,7 @@ async fn complete_baseline_reverses_and_reapplies_through_the_management_graph(
 			&Query::select()
 				.column(Alias::new("extname"))
 				.from((Alias::new("pg_catalog"), Alias::new("pg_extension")))
-				.and_where(Expr::col(Alias::new("extname")).eq("pg_jsonschema"))
+				.and_where(Expr::col(Alias::new("extname")).eq("pg_trgm"))
 				.to_string(PostgresQueryBuilder),
 			vec![],
 		)

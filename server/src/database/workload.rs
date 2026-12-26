@@ -1,8 +1,62 @@
-//! Workload connections always authenticate through the Deployment trust root.
+//! Workload database connections authenticate through one explicit mode (ADR 0267):
+//! Deployment Workload Certificates, Cloud SQL IAM database authentication, or local development.
 use crate::{Error, Result};
+use aidash_domain::workload::{DatabaseAuthMode, resolve_aidash_database_role};
 use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
 use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
-use std::{path::PathBuf, time::Duration};
+use std::{
+	path::PathBuf,
+	sync::{OnceLock, RwLock},
+	time::Duration,
+};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkloadAuthPolicy {
+	pub mode: DatabaseAuthMode,
+	pub expected_role: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedSessionAuth {
+	pub mode: DatabaseAuthMode,
+	pub expected_user: String,
+	pub expected_role: Option<String>,
+}
+
+static PROCESS_AUTH: OnceLock<RwLock<Option<WorkloadAuthPolicy>>> = OnceLock::new();
+
+pub(crate) fn set_process_auth(mode: DatabaseAuthMode, expected_role: Option<String>) {
+	let lock = PROCESS_AUTH.get_or_init(|| RwLock::new(None));
+	*lock.write().expect("process database auth policy lock") = Some(WorkloadAuthPolicy {
+		mode,
+		expected_role: expected_role.filter(|role| !role.trim().is_empty()),
+	});
+}
+
+pub(crate) fn current_auth_policy() -> Result<WorkloadAuthPolicy> {
+	if let Ok(raw) = std::env::var("REINHARDT_WORKLOAD__DATABASE_AUTH_MODE")
+		.or_else(|_| std::env::var("AIDASH_DATABASE_AUTH_MODE"))
+	{
+		let mode = DatabaseAuthMode::parse(&raw)?;
+		let expected_role = std::env::var("REINHARDT_WORKLOAD__EXPECTED_DATABASE_ROLE")
+			.or_else(|_| std::env::var("AIDASH_EXPECTED_DATABASE_ROLE"))
+			.ok()
+			.filter(|role| !role.trim().is_empty());
+		return Ok(WorkloadAuthPolicy {
+			mode,
+			expected_role,
+		});
+	}
+	if let Some(lock) = PROCESS_AUTH.get()
+		&& let Some(policy) = lock
+			.read()
+			.expect("process database auth policy lock")
+			.clone()
+	{
+		return Ok(policy);
+	}
+	Ok(WorkloadAuthPolicy::default())
+}
 
 /// Cell-bound processes have one endpoint, named default in their own settings.
 pub(crate) fn require_single_database(
@@ -17,26 +71,109 @@ pub(crate) fn require_single_database(
 	Ok(())
 }
 
-/// Apply the same credential and TLS policy when reading settings and opening a connection.
-pub(crate) fn certificate_address(value: &str) -> Result<reqwest::Url> {
-	let invalid =
-		|| Error::Invalid("PostgreSQL requires certificate authentication with verify-full".into());
-	let address = reqwest::Url::parse(value).map_err(|_| invalid())?;
-	if !matches!(address.scheme(), "postgres" | "postgresql")
-		|| address.password().is_some()
-		|| address.fragment().is_some()
-		|| address.query_pairs().any(|(key, value)| {
-			matches!(key.as_ref(), "password" | "sslpassword" | "passfile")
-				|| matches!(key.as_ref(), "sslmode" | "ssl-mode") && value != "verify-full"
-		}) {
-		return Err(invalid());
+fn is_local_or_socket_target(address: &reqwest::Url) -> bool {
+	if address
+		.query_pairs()
+		.any(|(key, value)| key == "host" && value.starts_with('/'))
+	{
+		return true;
 	}
-	Ok(address)
+	matches!(
+		address.host_str(),
+		None | Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+	)
+}
+
+/// Apply the mode-specific credential and TLS policy when reading settings and opening a connection.
+pub(crate) fn validate_address(
+	value: &str,
+	mode: DatabaseAuthMode,
+	expected_role: Option<&str>,
+) -> Result<reqwest::Url> {
+	match mode {
+		DatabaseAuthMode::WorkloadCertificate => {
+			let invalid = || {
+				Error::Invalid(
+					"PostgreSQL requires certificate authentication with verify-full".into(),
+				)
+			};
+			let address = reqwest::Url::parse(value).map_err(|_| invalid())?;
+			if !matches!(address.scheme(), "postgres" | "postgresql")
+				|| address.password().is_some()
+				|| address.fragment().is_some()
+				|| address.query_pairs().any(|(key, value)| {
+					matches!(key.as_ref(), "password" | "sslpassword" | "passfile")
+						|| matches!(key.as_ref(), "sslmode" | "ssl-mode") && value != "verify-full"
+				}) {
+				return Err(invalid());
+			}
+			Ok(address)
+		}
+		DatabaseAuthMode::CloudSqlIam => {
+			let invalid = || {
+				Error::Invalid(
+					"Cloud SQL IAM mode requires a passwordless IAM principal over TLS or Cloud SQL Auth Proxy"
+						.into(),
+				)
+			};
+			let address = reqwest::Url::parse(value).map_err(|_| invalid())?;
+			if !matches!(address.scheme(), "postgres" | "postgresql")
+				|| address.password().is_some()
+				|| address.fragment().is_some()
+				|| address
+					.query_pairs()
+					.any(|(key, _)| matches!(key.as_ref(), "password" | "sslpassword" | "passfile"))
+			{
+				return Err(invalid());
+			}
+			let query_user = address
+				.query_pairs()
+				.find(|(key, _)| key == "user")
+				.map(|(_, v)| v.into_owned());
+			let raw_user = if !address.username().is_empty() {
+				percent_encoding::percent_decode_str(address.username())
+					.decode_utf8()
+					.map_err(|_| invalid())?
+					.into_owned()
+			} else {
+				query_user.unwrap_or_default()
+			};
+			if raw_user.trim().is_empty() {
+				return Err(invalid());
+			}
+			resolve_aidash_database_role(&raw_user, expected_role)?;
+			if !is_local_or_socket_target(&address)
+				&& address.query_pairs().any(|(key, value)| {
+					matches!(key.as_ref(), "sslmode" | "ssl-mode")
+						&& matches!(value.as_ref(), "disable" | "allow" | "prefer")
+				}) {
+				return Err(invalid());
+			}
+			Ok(address)
+		}
+		DatabaseAuthMode::Local => {
+			let invalid = || Error::Invalid("invalid local PostgreSQL DATABASE_URL".into());
+			let address = reqwest::Url::parse(value).map_err(|_| invalid())?;
+			if !matches!(address.scheme(), "postgres" | "postgresql")
+				|| address.fragment().is_some()
+			{
+				return Err(invalid());
+			}
+			if let Some(role) = expected_role.filter(|role| !role.trim().is_empty()) {
+				resolve_aidash_database_role("", Some(role))?;
+			}
+			Ok(address)
+		}
+	}
+}
+
+pub(crate) fn certificate_address(value: &str) -> Result<reqwest::Url> {
+	validate_address(value, DatabaseAuthMode::WorkloadCertificate, None)
 }
 
 /// Reinhardt creates its own migration connections from a URL. Give it the
 /// same file-backed TLS options as the application pools.
-fn verified_options(url: &str) -> Result<(String, PathBuf)> {
+fn verified_certificate_options(url: &str) -> Result<(String, PathBuf)> {
 	let invalid =
 		|| Error::Invalid("PostgreSQL requires certificate authentication with verify-full".into());
 	let mut address = certificate_address(url)?;
@@ -91,42 +228,177 @@ fn verified_options(url: &str) -> Result<(String, PathBuf)> {
 	Ok((address.to_string(), dir))
 }
 
-pub(crate) fn verified_url(url: &str) -> Result<String> {
-	Ok(verified_options(url)?.0)
+pub fn verified_url_for(
+	url: &str,
+	mode: DatabaseAuthMode,
+	expected_role: Option<&str>,
+) -> Result<String> {
+	match mode {
+		DatabaseAuthMode::WorkloadCertificate => Ok(verified_certificate_options(url)?.0),
+		DatabaseAuthMode::CloudSqlIam => {
+			let mut address = validate_address(url, mode, expected_role)?;
+			let has_sslmode = address
+				.query_pairs()
+				.any(|(key, _)| matches!(key.as_ref(), "sslmode" | "ssl-mode"));
+			if !has_sslmode && !is_local_or_socket_target(&address) {
+				address.query_pairs_mut().append_pair("sslmode", "require");
+			}
+			Ok(address.to_string())
+		}
+		DatabaseAuthMode::Local => Ok(validate_address(url, mode, expected_role)?.to_string()),
+	}
+}
+
+pub fn verified_url(url: &str) -> Result<String> {
+	let policy = current_auth_policy()?;
+	verified_url_for(url, policy.mode, policy.expected_role.as_deref())
+}
+
+pub fn options_for(
+	url: &str,
+	mode: DatabaseAuthMode,
+	expected_role: Option<&str>,
+) -> Result<PgConnectOptions> {
+	match mode {
+		DatabaseAuthMode::WorkloadCertificate => {
+			let (address, dir) = verified_certificate_options(url)?;
+			aidash_integrations::workload_certificate::require_current(&std::fs::read(
+				dir.join("tls.crt"),
+			)?)?;
+			Ok(address.parse()?)
+		}
+		DatabaseAuthMode::CloudSqlIam | DatabaseAuthMode::Local => {
+			let address = verified_url_for(url, mode, expected_role)?;
+			Ok(address.parse()?)
+		}
+	}
 }
 
 pub(crate) fn options(url: &str) -> Result<PgConnectOptions> {
-	let (address, dir) = verified_options(url)?;
-	aidash_integrations::workload_certificate::require_current(&std::fs::read(
-		dir.join("tls.crt"),
-	)?)?;
-	Ok(address.parse()?)
+	let policy = current_auth_policy()?;
+	options_for(url, policy.mode, policy.expected_role.as_deref())
 }
 
-/// PostgreSQL 17 reports the authentication method of this physical session.
-/// SYSTEM_USER is a SQL value expression, unavailable through the schema builder.
-pub(crate) async fn check(connection: &mut PgConnection) -> std::result::Result<(), sqlx::Error> {
-	let authentication = Query::select()
-		.expr(Expr::cust("COALESCE(SYSTEM_USER LIKE 'cert:%', false)"))
-		.to_string(PostgresQueryBuilder);
-	let valid: bool = sqlx::query_scalar(&authentication)
-		.fetch_one(connection)
-		.await?;
-	if !valid {
-		return Err(sqlx::Error::Protocol(
-			"PostgreSQL did not authenticate the Workload Certificate".into(),
-		));
+pub fn session_auth_for_options(
+	options: &PgConnectOptions,
+	policy: &WorkloadAuthPolicy,
+) -> Result<CheckedSessionAuth> {
+	let username = options.get_username().to_owned();
+	let expected_role = match policy.mode {
+		DatabaseAuthMode::CloudSqlIam => Some(resolve_aidash_database_role(
+			&username,
+			policy.expected_role.as_deref(),
+		)?),
+		DatabaseAuthMode::WorkloadCertificate | DatabaseAuthMode::Local => {
+			policy.expected_role.clone()
+		}
+	};
+	Ok(CheckedSessionAuth {
+		mode: policy.mode,
+		expected_user: username,
+		expected_role,
+	})
+}
+
+pub(crate) fn current_session_auth(options: &PgConnectOptions) -> Result<CheckedSessionAuth> {
+	let policy = current_auth_policy()?;
+	session_auth_for_options(options, &policy)
+}
+
+/// PostgreSQL 17 reports the authentication method and principal of this physical session.
+pub async fn check_with_auth(
+	connection: &mut PgConnection,
+	auth: &CheckedSessionAuth,
+) -> std::result::Result<(), sqlx::Error> {
+	match auth.mode {
+		DatabaseAuthMode::WorkloadCertificate => {
+			let authentication = Query::select()
+				.expr(Expr::cust("COALESCE(SYSTEM_USER LIKE 'cert:%', false)"))
+				.to_string(PostgresQueryBuilder);
+			let valid: bool = sqlx::query_scalar(&authentication)
+				.fetch_one(connection)
+				.await?;
+			if !valid {
+				return Err(sqlx::Error::Protocol(
+					"PostgreSQL did not authenticate the Workload Certificate".into(),
+				));
+			}
+			Ok(())
+		}
+		DatabaseAuthMode::CloudSqlIam => {
+			let expected_role = auth.expected_role.as_deref().ok_or_else(|| {
+				sqlx::Error::Protocol(
+					"Cloud SQL IAM check is missing its expected Aidash database role".into(),
+				)
+			})?;
+			// Verify authenticated IAM principal, no role switch, Aidash role membership,
+			// and Cloud SQL IAM role marker (`cloudsqliamserviceaccount` or `cloudsqliamuser`).
+			let query = Query::select()
+				.expr(Expr::cust(
+					"session_user = $1 \
+					 AND current_user = $1 \
+					 AND EXISTS (SELECT 1 FROM pg_roles target WHERE target.rolname = $2 AND pg_has_role(session_user, target.oid, 'MEMBER')) \
+					 AND EXISTS (SELECT 1 FROM pg_roles iam WHERE iam.rolname IN ('cloudsqliamserviceaccount', 'cloudsqliamuser') AND pg_has_role(session_user, iam.oid, 'MEMBER'))",
+				))
+				.to_string(PostgresQueryBuilder);
+			let valid: bool = sqlx::query_scalar(&query)
+				.bind(&auth.expected_user)
+				.bind(expected_role)
+				.fetch_one(connection)
+				.await?;
+			if !valid {
+				return Err(sqlx::Error::Protocol(
+					"PostgreSQL did not authenticate the expected Cloud SQL IAM database principal and Aidash role".into(),
+				));
+			}
+			Ok(())
+		}
+		DatabaseAuthMode::Local => {
+			let query = if auth.expected_user.is_empty() {
+				Query::select()
+					.expr(Expr::value(true))
+					.to_string(PostgresQueryBuilder)
+			} else {
+				Query::select()
+					.expr(Expr::cust("session_user = $1"))
+					.to_string(PostgresQueryBuilder)
+			};
+			let valid: bool = if auth.expected_user.is_empty() {
+				sqlx::query_scalar(&query).fetch_one(connection).await?
+			} else {
+				sqlx::query_scalar(&query)
+					.bind(&auth.expected_user)
+					.fetch_one(connection)
+					.await?
+			};
+			if !valid {
+				return Err(sqlx::Error::Protocol(
+					"PostgreSQL local session principal did not match the configured user".into(),
+				));
+			}
+			Ok(())
+		}
 	}
-	Ok(())
+}
+
+pub(crate) async fn check_for_options(
+	connection: &mut PgConnection,
+	options: &PgConnectOptions,
+) -> std::result::Result<(), sqlx::Error> {
+	let auth =
+		current_session_auth(options).map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+	check_with_auth(connection, &auth).await
 }
 
 pub(crate) async fn reachable(url: &str) -> Result<bool> {
-	let options = options(url)?;
+	let policy = current_auth_policy()?;
+	let options = options_for(url, policy.mode, policy.expected_role.as_deref())?;
+	let auth = session_auth_for_options(&options, &policy)?;
 	let connection =
 		tokio::time::timeout(Duration::from_secs(5), PgConnection::connect_with(&options)).await;
 	match connection {
 		Ok(Ok(mut c)) => {
-			check(&mut c).await?;
+			check_with_auth(&mut c, &auth).await?;
 			Ok(true)
 		}
 		Err(_) | Ok(Err(sqlx::Error::Io(_))) => Ok(false),
@@ -184,5 +456,54 @@ mod tests {
 			url.query_pairs()
 				.any(|(k, v)| k == "application_name" && v == "worker")
 		);
+	}
+
+	#[test]
+	fn cloud_sql_iam_and_local_modes_enforce_distinct_address_rules() {
+		for bad_iam in [
+			"postgres://aidash-server%40proj.iam:secret@10.0.0.5:5432/aidash",
+			"postgres://aidash-server%40proj.iam@10.0.0.5:5432/aidash?password=secret",
+			"postgres://aidash-server%40proj.iam@10.0.0.5:5432/aidash?sslmode=disable",
+			"postgres://10.0.0.5:5432/aidash",
+			"postgres://unmapped-sa%40proj.iam@10.0.0.5:5432/aidash",
+		] {
+			assert!(
+				verified_url_for(bad_iam, DatabaseAuthMode::CloudSqlIam, None).is_err(),
+				"expected Cloud SQL IAM rejection for {bad_iam}"
+			);
+		}
+		let iam_tcp = verified_url_for(
+			"postgres://aidash-server%40proj.iam@10.0.0.5:5432/aidash",
+			DatabaseAuthMode::CloudSqlIam,
+			None,
+		)
+		.unwrap();
+		let parsed_tcp = reqwest::Url::parse(&iam_tcp).unwrap();
+		assert!(
+			parsed_tcp
+				.query_pairs()
+				.any(|(k, v)| k == "sslmode" && v == "require")
+		);
+		let iam_socket = verified_url_for(
+			"postgres://custom-sa%40proj.iam@localhost/aidash?host=/cloudsql/proj:region:inst&sslmode=disable",
+			DatabaseAuthMode::CloudSqlIam,
+			Some("aidash_worker"),
+		)
+		.unwrap();
+		let parsed_socket = reqwest::Url::parse(&iam_socket).unwrap();
+		assert!(
+			parsed_socket
+				.query_pairs()
+				.any(|(k, v)| k == "host" && v == "/cloudsql/proj:region:inst"),
+			"unexpected Cloud SQL socket URL: {iam_socket}"
+		);
+
+		let local_pw = verified_url_for(
+			"postgres://aidash_server:local-dev-pw@127.0.0.1:5432/aidash?sslmode=disable",
+			DatabaseAuthMode::Local,
+			None,
+		)
+		.unwrap();
+		assert!(local_pw.contains("local-dev-pw"));
 	}
 }

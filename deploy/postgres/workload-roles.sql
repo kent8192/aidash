@@ -2,7 +2,7 @@
 DO $roles$
 DECLARE r text;
 BEGIN
-  FOREACH r IN ARRAY ARRAY['aidash_owner', 'aidash_server', 'aidash_worker', 'aidash_egress', 'aidash_preview', 'aidash_dml'] LOOP
+  FOREACH r IN ARRAY ARRAY['aidash_owner', 'aidash_server', 'aidash_worker', 'aidash_egress', 'aidash_preview', 'aidash_runner', 'aidash_memory_recovery', 'aidash_dml'] LOOP
     IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = r) THEN
       EXECUTE format('CREATE ROLE %I', r);
     END IF;
@@ -23,7 +23,7 @@ BEGIN
                   CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END)
     FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a
     WHERE c.relnamespace = 'public'::regnamespace
-      AND a.grantee IN (0, 'aidash_dml'::regrole, 'aidash_worker'::regrole, 'aidash_preview'::regrole, 'aidash_egress'::regrole)
+      AND a.grantee IN (0, 'aidash_dml'::regrole, 'aidash_worker'::regrole, 'aidash_preview'::regrole, 'aidash_egress'::regrole, 'aidash_runner'::regrole, 'aidash_memory_recovery'::regrole)
       AND c.relname IN ('tenants', 'node_names', 'cell_directory_cells', 'cell_node_copies', 'cell_home_revisions', 'deployment_administrator_tokens')
     GROUP BY c.oid, a.grantee
   LOOP EXECUTE r; END LOOP;

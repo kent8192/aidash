@@ -23,16 +23,115 @@ END $$;
 -- and immutable parameter digests remain the application/broker boundary.
 CREATE OR REPLACE FUNCTION public.aidash_provider_tool_binding_is_valid(value jsonb) RETURNS boolean
 LANGUAGE plpgsql IMMUTABLE STRICT AS $$
-DECLARE parameters jsonb; key text;
+DECLARE
+ parameters jsonb;
+ key text;
+ domain_list jsonb;
+ elem jsonb;
+ matched boolean := false;
 BEGIN
- IF NOT public.jsonb_matches_schema($provider_tools${"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","additionalProperties":false,"required":["max_tool_calls","parameters"],"properties":{"max_tool_calls":{"type":"integer","minimum":1,"maximum":8},"parameters":{"oneOf":[{"type":"object","additionalProperties":false,"required":["engine","max_results","max_total_results"],"properties":{"engine":{"enum":["exa","parallel","perplexity"]},"max_results":{"type":"integer","minimum":1,"maximum":10},"max_total_results":{"type":"integer","minimum":1,"maximum":30},"allowed_domains":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":253,"pattern":"^[a-zA-Z0-9.-]+$"}},"excluded_domains":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":253,"pattern":"^[a-zA-Z0-9.-]+$"}}},"not":{"required":["allowed_domains","excluded_domains"]}},{"type":"object","additionalProperties":false,"required":["engine","max_content_tokens"],"properties":{"engine":{"enum":["openrouter","exa","parallel"]},"max_content_tokens":{"type":"integer","minimum":1,"maximum":16384},"allowed_domains":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":253,"pattern":"^[a-zA-Z0-9.-]+$"}},"blocked_domains":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":253,"pattern":"^[a-zA-Z0-9.-]+$"}}}},{"type":"object","additionalProperties":false,"required":["timezone"],"properties":{"timezone":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[-A-Za-z0-9/_+]+$"}}},{"type":"object","additionalProperties":false,"required":["analysis_models","model","max_tool_calls","max_completion_tokens"],"properties":{"analysis_models":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string","minLength":3,"maxLength":200,"pattern":"^[a-zA-Z0-9_~.-]+/[a-zA-Z0-9_~./-]+$","not":{"pattern":"^openrouter/"}}},"model":{"type":"string","minLength":3,"maxLength":200,"pattern":"^[a-zA-Z0-9_~.-]+/[a-zA-Z0-9_~./-]+$","not":{"pattern":"^openrouter/"}},"max_tool_calls":{"type":"integer","minimum":1,"maximum":4},"max_completion_tokens":{"type":"integer","minimum":1,"maximum":8192}}}]}}}$provider_tools$::json, value) THEN RETURN false; END IF;
+ IF jsonb_typeof(value) IS DISTINCT FROM 'object'
+ OR value - ARRAY['max_tool_calls','parameters']::text[] <> '{}'::jsonb
+ OR NOT (value ?& ARRAY['max_tool_calls','parameters'])
+ OR jsonb_typeof(value->'max_tool_calls') IS DISTINCT FROM 'number'
+ OR NOT ((value->>'max_tool_calls') ~ '^[1-9][0-9]*$')
+ OR (value->>'max_tool_calls')::numeric NOT BETWEEN 1 AND 8
+ OR jsonb_typeof(value->'parameters') IS DISTINCT FROM 'object' THEN
+  RETURN false;
+ END IF;
  parameters := value->'parameters';
- IF NOT (value->>'max_tool_calls') ~ '^[1-9][0-9]*$' THEN RETURN false; END IF;
- FOREACH key IN ARRAY ARRAY['max_results','max_total_results','max_content_tokens','max_tool_calls','max_completion_tokens'] LOOP
-  IF parameters ? key AND NOT (parameters->>key) ~ '^[1-9][0-9]*$' THEN RETURN false; END IF;
- END LOOP;
- IF parameters ? 'max_results' AND (parameters->>'max_total_results')::numeric < (parameters->>'max_results')::numeric THEN RETURN false; END IF;
- RETURN true;
+ IF parameters ?& ARRAY['engine','max_results','max_total_results']
+ AND parameters - ARRAY['engine','max_results','max_total_results','allowed_domains','excluded_domains']::text[] = '{}'::jsonb
+ AND NOT (parameters ? 'allowed_domains' AND parameters ? 'excluded_domains') THEN
+  IF jsonb_typeof(parameters->'engine') IS DISTINCT FROM 'string'
+  OR NOT ((parameters->>'engine') IN ('exa','parallel','perplexity'))
+  OR jsonb_typeof(parameters->'max_results') IS DISTINCT FROM 'number'
+  OR NOT ((parameters->>'max_results') ~ '^[1-9][0-9]*$')
+  OR (parameters->>'max_results')::numeric NOT BETWEEN 1 AND 10
+  OR jsonb_typeof(parameters->'max_total_results') IS DISTINCT FROM 'number'
+  OR NOT ((parameters->>'max_total_results') ~ '^[1-9][0-9]*$')
+  OR (parameters->>'max_total_results')::numeric NOT BETWEEN 1 AND 30
+  OR (parameters->>'max_total_results')::numeric < (parameters->>'max_results')::numeric THEN
+   RETURN false;
+  END IF;
+  FOREACH key IN ARRAY ARRAY['allowed_domains','excluded_domains'] LOOP
+   IF parameters ? key THEN
+    domain_list := parameters->key;
+    IF jsonb_typeof(domain_list) IS DISTINCT FROM 'array'
+    OR jsonb_array_length(domain_list) NOT BETWEEN 1 AND 32 THEN
+     RETURN false;
+    END IF;
+    FOR elem IN SELECT jsonb_array_elements(domain_list) LOOP
+     IF jsonb_typeof(elem) IS DISTINCT FROM 'string'
+     OR char_length(elem #>> '{}') NOT BETWEEN 1 AND 253
+     OR NOT ((elem #>> '{}') ~ '^[a-zA-Z0-9.-]+$') THEN
+      RETURN false;
+     END IF;
+    END LOOP;
+   END IF;
+  END LOOP;
+  matched := true;
+ ELSIF parameters ?& ARRAY['engine','max_content_tokens']
+ AND parameters - ARRAY['engine','max_content_tokens','allowed_domains','blocked_domains']::text[] = '{}'::jsonb THEN
+  IF jsonb_typeof(parameters->'engine') IS DISTINCT FROM 'string'
+  OR NOT ((parameters->>'engine') IN ('openrouter','exa','parallel'))
+  OR jsonb_typeof(parameters->'max_content_tokens') IS DISTINCT FROM 'number'
+  OR NOT ((parameters->>'max_content_tokens') ~ '^[1-9][0-9]*$')
+  OR (parameters->>'max_content_tokens')::numeric NOT BETWEEN 1 AND 16384 THEN
+   RETURN false;
+  END IF;
+  FOREACH key IN ARRAY ARRAY['allowed_domains','blocked_domains'] LOOP
+   IF parameters ? key THEN
+    domain_list := parameters->key;
+    IF jsonb_typeof(domain_list) IS DISTINCT FROM 'array'
+    OR jsonb_array_length(domain_list) NOT BETWEEN 1 AND 32 THEN
+     RETURN false;
+    END IF;
+    FOR elem IN SELECT jsonb_array_elements(domain_list) LOOP
+     IF jsonb_typeof(elem) IS DISTINCT FROM 'string'
+     OR char_length(elem #>> '{}') NOT BETWEEN 1 AND 253
+     OR NOT ((elem #>> '{}') ~ '^[a-zA-Z0-9.-]+$') THEN
+      RETURN false;
+     END IF;
+    END LOOP;
+   END IF;
+  END LOOP;
+  matched := true;
+ ELSIF parameters ? 'timezone'
+ AND parameters - ARRAY['timezone']::text[] = '{}'::jsonb THEN
+  IF jsonb_typeof(parameters->'timezone') IS DISTINCT FROM 'string'
+  OR char_length(parameters->>'timezone') NOT BETWEEN 1 AND 128
+  OR NOT ((parameters->>'timezone') ~ '^[-A-Za-z0-9/_+]+$') THEN
+   RETURN false;
+  END IF;
+  matched := true;
+ ELSIF parameters ?& ARRAY['analysis_models','model','max_tool_calls','max_completion_tokens']
+ AND parameters - ARRAY['analysis_models','model','max_tool_calls','max_completion_tokens']::text[] = '{}'::jsonb THEN
+  IF jsonb_typeof(parameters->'analysis_models') IS DISTINCT FROM 'array'
+  OR jsonb_array_length(parameters->'analysis_models') NOT BETWEEN 1 AND 4
+  OR jsonb_typeof(parameters->'model') IS DISTINCT FROM 'string'
+  OR char_length(parameters->>'model') NOT BETWEEN 3 AND 200
+  OR NOT ((parameters->>'model') ~ '^[a-zA-Z0-9_~.-]+/[a-zA-Z0-9_~./-]+$')
+  OR (parameters->>'model') ~ '^openrouter/'
+  OR jsonb_typeof(parameters->'max_tool_calls') IS DISTINCT FROM 'number'
+  OR NOT ((parameters->>'max_tool_calls') ~ '^[1-9][0-9]*$')
+  OR (parameters->>'max_tool_calls')::numeric NOT BETWEEN 1 AND 4
+  OR jsonb_typeof(parameters->'max_completion_tokens') IS DISTINCT FROM 'number'
+  OR NOT ((parameters->>'max_completion_tokens') ~ '^[1-9][0-9]*$')
+  OR (parameters->>'max_completion_tokens')::numeric NOT BETWEEN 1 AND 8192 THEN
+   RETURN false;
+  END IF;
+  FOR elem IN SELECT jsonb_array_elements(parameters->'analysis_models') LOOP
+   IF jsonb_typeof(elem) IS DISTINCT FROM 'string'
+   OR char_length(elem #>> '{}') NOT BETWEEN 3 AND 200
+   OR NOT ((elem #>> '{}') ~ '^[a-zA-Z0-9_~.-]+/[a-zA-Z0-9_~./-]+$')
+   OR (elem #>> '{}') ~ '^openrouter/' THEN
+    RETURN false;
+   END IF;
+  END LOOP;
+  matched := true;
+ END IF;
+ RETURN matched;
 EXCEPTION WHEN OTHERS THEN RETURN false;
 END $$;
 

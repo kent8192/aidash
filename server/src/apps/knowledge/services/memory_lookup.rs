@@ -334,7 +334,7 @@ pub(crate) async fn execute(
 		))?),
 	};
 	let mut terms = Vec::new();
-	let mut expanded = None;
+	let mut patterns = Vec::new();
 	let (cursor, limit) = match &mut request {
 		Lookup::Read(_) => (None, 1),
 		Lookup::List(p) => (p.cursor.take(), PAGE),
@@ -346,15 +346,24 @@ pub(crate) async fn execute(
 			}
 			if !p.regex {
 				let term = normalize(&p.query, p.case_sensitive);
-				let (synonyms, query) = db::glossary(&mut **access.tx, &tenant, &term).await?;
+				let synonyms = db::glossary(&mut **access.tx, &tenant, &term).await?;
 				terms.push(term);
 				terms.extend(
 					synonyms
 						.iter()
 						.filter(|v| !v.is_empty())
-						.map(|v| normalize(v, p.case_sensitive)),
+						.map(|v| normalize(v, p.case_sensitive))
+						.take(31),
 				);
-				expanded = query;
+				if !p.query.is_empty() {
+					patterns.push(p.query.clone());
+				}
+				for candidate in terms.iter().chain(synonyms.iter()) {
+					if !candidate.is_empty() && !patterns.contains(candidate) && patterns.len() < 32
+					{
+						patterns.push(candidate.clone());
+					}
+				}
 			}
 			(p.cursor.take(), p.limit.unwrap_or(PAGE))
 		}
@@ -392,7 +401,7 @@ pub(crate) async fn execute(
 		&request,
 		generation,
 		after,
-		expanded.as_deref(),
+		&patterns,
 	)
 	.await?;
 	let mut entries = Vec::new();

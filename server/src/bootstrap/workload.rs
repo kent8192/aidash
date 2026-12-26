@@ -246,6 +246,11 @@ impl Drop for Server {
 
 pub(crate) async fn start(settings: &ProjectSettings) -> Result<Option<Server>> {
 	let Some(config) = descriptor(settings).await? else {
+		if settings.workload.database_auth_mode
+			!= aidash_domain::workload::DatabaseAuthMode::WorkloadCertificate
+		{
+			return Ok(None);
+		}
 		return Err(invalid("server requires workload.issuer_file"));
 	};
 	let issuer = Arc::new(Issuer::load(config, settings).await?);
@@ -286,6 +291,11 @@ fn tls(cert: &str, key: &KeyPair) -> Result<TlsAcceptor> {
 
 pub(crate) async fn prepare_migration(settings: &ProjectSettings) -> Result<Option<Server>> {
 	let Some(config) = descriptor(settings).await? else {
+		if settings.workload.database_auth_mode
+			!= aidash_domain::workload::DatabaseAuthMode::WorkloadCertificate
+		{
+			return Ok(None);
+		}
 		return Err(invalid("migration requires workload.issuer_file"));
 	};
 	let issuer = Issuer::load(config, settings).await?;

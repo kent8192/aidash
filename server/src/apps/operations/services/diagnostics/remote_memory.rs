@@ -28,7 +28,6 @@ pub(super) fn document() -> serde_json::Value {
 			.to_owned(),
 	);
 	serde_json::json!({
-		"pgroonga_ready": super::acceptance::pgroonga_ready(),
 		"runs": rows("task_executions", &["id", "task_id", "thread_id", "agent_id", "agent_version", "phase", "control", "pending", "lease_owner"], "task_id=:'task'::uuid"),
 		"run_leases": rows("run_leases", &["run_id", "owner", "until"], "run_id=:'run'::uuid"),
 		"origins": rows("authorization_task_origins", &["task_id", "source_run_id", "subject_chain"], "task_id=:'task'::uuid"),

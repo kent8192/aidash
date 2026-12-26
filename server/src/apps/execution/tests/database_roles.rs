@@ -496,12 +496,19 @@ async fn setup_roles_provisions_a_server_login_and_is_idempotent(
 		String::from_utf8_lossy(&first.stderr)
 	);
 	let installed: i64 = sqlx::query_scalar(
-		"SELECT count(*) FROM pg_extension WHERE extname IN ('pg_jsonschema', 'vector', 'pgroonga')",
+		"SELECT count(*) FROM pg_extension WHERE extname IN ('pg_trgm', 'vector')",
 	)
 	.fetch_one(pool.as_ref())
 	.await
 	.unwrap();
-	assert_eq!(installed, 3);
+	assert_eq!(installed, 2);
+	let runner_exists: bool = sqlx::query_scalar(
+		"SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aidash_runner')",
+	)
+	.fetch_one(pool.as_ref())
+	.await
+	.unwrap();
+	assert!(runner_exists);
 	let server_url = with_login(&admin_url, super::native_database::SERVER);
 	runtime::connect_command(&server_url, 1).await.unwrap();
 	let second = run(&[]).output().await.unwrap();

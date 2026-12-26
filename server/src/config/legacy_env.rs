@@ -1,21 +1,46 @@
 //! Existing deployment variables participate in Reinhardt's settings composition.
+use aidash_domain::workload::DatabaseAuthMode;
 use indexmap::IndexMap;
 use reinhardt::conf::settings::sources::{ConfigSource, ScopedSource, SourceError};
 use serde_json::{Value, json};
 
 pub struct LegacyEnvironment {
 	oidc_configured: bool,
+	database_auth_mode: Option<DatabaseAuthMode>,
+	expected_database_role: Option<String>,
 }
 
 impl LegacyEnvironment {
+	#[allow(dead_code)]
 	pub fn new(oidc_configured: bool) -> Self {
-		Self { oidc_configured }
+		Self {
+			oidc_configured,
+			database_auth_mode: None,
+			expected_database_role: None,
+		}
+	}
+
+	pub fn with_database_auth(
+		oidc_configured: bool,
+		database_auth_mode: Option<DatabaseAuthMode>,
+		expected_database_role: Option<String>,
+	) -> Self {
+		Self {
+			oidc_configured,
+			database_auth_mode,
+			expected_database_role,
+		}
 	}
 }
 
 impl ConfigSource for LegacyEnvironment {
 	fn load(&self) -> Result<IndexMap<String, Value>, SourceError> {
-		values_with_oidc(|name| std::env::var(name).ok(), self.oidc_configured)
+		values_with_context(
+			|name| std::env::var(name).ok(),
+			self.oidc_configured,
+			self.database_auth_mode,
+			self.expected_database_role.as_deref(),
+		)
 	}
 
 	fn load_scoped(&self) -> Result<ScopedSource, SourceError> {
@@ -34,9 +59,19 @@ impl ConfigSource for LegacyEnvironment {
 	}
 }
 
+#[cfg(test)]
 fn values_with_oidc(
 	read: impl Fn(&str) -> Option<String>,
 	oidc_configured: bool,
+) -> Result<IndexMap<String, Value>, SourceError> {
+	values_with_context(read, oidc_configured, None, None)
+}
+
+fn values_with_context(
+	read: impl Fn(&str) -> Option<String>,
+	oidc_configured: bool,
+	configured_auth_mode: Option<DatabaseAuthMode>,
+	configured_expected_role: Option<&str>,
 ) -> Result<IndexMap<String, Value>, SourceError> {
 	let mut node = serde_json::Map::new();
 	for (key, name) in [
@@ -66,12 +101,39 @@ fn values_with_oidc(
 		};
 		node.insert("web_dir".into(), json!(path));
 	}
+	let mut workload = serde_json::Map::new();
+	if let Some(file) = read("AIDASH_WORKLOAD_ISSUER_FILE") {
+		workload.insert("issuer_file".into(), Value::String(file));
+	}
+	let env_auth_mode = match read("AIDASH_DATABASE_AUTH_MODE") {
+		Some(raw) => {
+			let parsed =
+				DatabaseAuthMode::parse(&raw).map_err(|err| SourceError::Parse(err.to_string()))?;
+			workload.insert(
+				"database_auth_mode".into(),
+				Value::String(parsed.as_str().into()),
+			);
+			Some(parsed)
+		}
+		None => None,
+	};
+	let env_expected_role = read("AIDASH_EXPECTED_DATABASE_ROLE");
+	if let Some(role) = &env_expected_role {
+		workload.insert("expected_database_role".into(), Value::String(role.clone()));
+	}
+	let effective_mode = env_auth_mode
+		.or(configured_auth_mode)
+		.unwrap_or(DatabaseAuthMode::WorkloadCertificate);
+	let effective_role = env_expected_role.as_deref().or(configured_expected_role);
 	let mut core = serde_json::Map::new();
 	if let Some(key) = read("REINHARDT_SECRET_KEY") {
 		core.insert("secret_key".into(), Value::String(key));
 	}
 	if let Some(url) = read("DATABASE_URL") {
-		core.insert("databases".into(), json!({"default": database(&url)?}));
+		core.insert(
+			"databases".into(),
+			json!({"default": database_for(&url, effective_mode, effective_role)?}),
+		);
 	}
 	let mut oidc = serde_json::Map::new();
 	for (key, name) in [
@@ -138,8 +200,8 @@ fn values_with_oidc(
 		preview.insert("in_process".into(), in_process);
 	}
 	let mut result = IndexMap::new();
-	if let Some(file) = read("AIDASH_WORKLOAD_ISSUER_FILE") {
-		result.insert("workload".into(), json!({"issuer_file": file}));
+	if !workload.is_empty() {
+		result.insert("workload".into(), Value::Object(workload));
 	}
 	if !preview.is_empty() {
 		result.insert("preview".into(), Value::Object(preview));
@@ -202,13 +264,29 @@ fn values(read: impl Fn(&str) -> Option<String>) -> Result<IndexMap<String, Valu
 	values_with_oidc(read, false)
 }
 
+#[cfg(test)]
 fn database(value: &str) -> Result<Value, SourceError> {
-	let invalid = || {
-		SourceError::Parse(
+	database_for(value, DatabaseAuthMode::WorkloadCertificate, None)
+}
+
+fn database_for(
+	value: &str,
+	mode: DatabaseAuthMode,
+	expected_role: Option<&str>,
+) -> Result<Value, SourceError> {
+	let invalid = || match mode {
+		DatabaseAuthMode::WorkloadCertificate => SourceError::Parse(
 			"DATABASE_URL must use PostgreSQL certificate authentication with verify-full".into(),
-		)
+		),
+		DatabaseAuthMode::CloudSqlIam => SourceError::Parse(
+			"DATABASE_URL must use passwordless Cloud SQL IAM authentication".into(),
+		),
+		DatabaseAuthMode::Local => {
+			SourceError::Parse("DATABASE_URL must be a valid local PostgreSQL URL".into())
+		}
 	};
-	let url = crate::database::workload::certificate_address(value).map_err(|_| invalid())?;
+	let url = crate::database::workload::validate_address(value, mode, expected_role)
+		.map_err(|_| invalid())?;
 	let decode = |value: &str| {
 		percent_encoding::percent_decode_str(value)
 			.decode_utf8()
@@ -220,14 +298,30 @@ fn database(value: &str) -> Result<Value, SourceError> {
 	// verbatim. Decoding here reinterprets percent escapes and URL delimiters.
 	// Use a logical name once the framework encodes the database path on output:
 	// https://github.com/kent8192/reinhardt-web/issues/6645
-	Ok(json!({
-		"engine": "postgresql",
-		"name": url.path().strip_prefix('/').unwrap_or(url.path()),
-		"user": if url.username().is_empty() { None } else { Some(decode(url.username())?) },
-		"host": url.host_str(),
-		"port": url.port(),
-		"options": options,
-	}))
+	let mut map = serde_json::Map::from_iter([
+		("engine".into(), json!("postgresql")),
+		(
+			"name".into(),
+			json!(url.path().strip_prefix('/').unwrap_or(url.path())),
+		),
+		(
+			"user".into(),
+			json!(if url.username().is_empty() {
+				None
+			} else {
+				Some(decode(url.username())?)
+			}),
+		),
+		("host".into(), json!(url.host_str())),
+		("port".into(), json!(url.port())),
+		("options".into(), json!(options)),
+	]);
+	if mode == DatabaseAuthMode::Local
+		&& let Some(password) = url.password()
+	{
+		map.insert("password".into(), json!(decode(password)?));
+	}
+	Ok(Value::Object(map))
 }
 
 #[cfg(test)]
@@ -586,5 +680,47 @@ mod tests {
 			json!({"backend": "redis", "location": "rediss://cache.internal:6380"})
 		);
 		assert_eq!(preferred["journal_cache"], json!({"history_generation": 4}));
+	}
+
+	#[rstest::rstest]
+	fn cloud_sql_iam_and_local_auth_modes_compose_from_legacy_env() {
+		let iam = values(|name| {
+			match name {
+			"AIDASH_DATABASE_AUTH_MODE" => Some("cloud_sql_iam".into()),
+			"AIDASH_EXPECTED_DATABASE_ROLE" => Some("aidash_server".into()),
+			"DATABASE_URL" => Some(
+				"postgres://aidash-server%40proj.iam@localhost/aidash?host=/cloudsql/proj:us-central1:db"
+					.into(),
+			),
+			_ => None,
+		}
+		})
+		.unwrap();
+		assert_eq!(iam["workload"]["database_auth_mode"], "cloud_sql_iam");
+		assert_eq!(iam["workload"]["expected_database_role"], "aidash_server");
+		assert_eq!(
+			iam["core"]["databases"]["default"]["user"],
+			"aidash-server@proj.iam"
+		);
+
+		let iam_with_password = values(|name| match name {
+			"AIDASH_DATABASE_AUTH_MODE" => Some("cloud_sql_iam".into()),
+			"DATABASE_URL" => {
+				Some("postgres://aidash-server%40proj.iam:secret@10.0.0.3:5432/aidash".into())
+			}
+			_ => None,
+		});
+		assert!(iam_with_password.is_err());
+
+		let local = values(|name| match name {
+			"AIDASH_DATABASE_AUTH_MODE" => Some("local".into()),
+			"DATABASE_URL" => Some(
+				"postgres://aidash_server:devpass@127.0.0.1:5432/aidash?sslmode=disable".into(),
+			),
+			_ => None,
+		})
+		.unwrap();
+		assert_eq!(local["workload"]["database_auth_mode"], "local");
+		assert_eq!(local["core"]["databases"]["default"]["password"], "devpass");
 	}
 }

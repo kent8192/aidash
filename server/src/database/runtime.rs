@@ -252,13 +252,17 @@ pub(super) async fn open_for_test(
 	hook: TestReleaseHook,
 ) -> Result<Pool> {
 	let options = limits::with_server_keepalive(super::workload::options(url)?);
+	let session_auth = super::workload::current_session_auth(&options)?;
 	let pool = sqlx::postgres::PgPoolOptions::new()
 		.max_connections(max_connections)
 		.min_connections(0)
 		.acquire_timeout(fair_share::ACQUIRE_TIMEOUT)
 		.idle_timeout(Some(Duration::from_secs(10)))
 		.max_lifetime(Some(max_lifetime))
-		.after_connect(|c, _| Box::pin(super::workload::check(c)))
+		.after_connect(move |c, _| {
+			let auth = session_auth.clone();
+			Box::pin(async move { super::workload::check_with_auth(c, &auth).await })
+		})
 		.before_acquire(|c, meta| Box::pin(super::workload::reusable(c, meta.age)))
 		.after_release(move |connection, meta| {
 			let hook = hook.clone();
@@ -286,13 +290,17 @@ async fn open(
 		Some(_) => options,
 		None => options.application_name(super::labels::process()),
 	};
+	let session_auth = super::workload::current_session_auth(&options)?;
 	let pool = sqlx::postgres::PgPoolOptions::new()
 		.max_connections(max_connections)
 		.min_connections(1)
 		.acquire_timeout(fair_share::ACQUIRE_TIMEOUT)
 		.idle_timeout(Some(Duration::from_secs(10)))
 		.max_lifetime(Some(Duration::from_secs(55 * 60)))
-		.after_connect(|c, _| Box::pin(super::workload::check(c)))
+		.after_connect(move |c, _| {
+			let auth = session_auth.clone();
+			Box::pin(async move { super::workload::check_with_auth(c, &auth).await })
+		})
 		.before_acquire(|c, meta| Box::pin(super::workload::reusable(c, meta.age)))
 		.after_release(|connection, meta| {
 			Box::pin(async move {

@@ -1847,11 +1847,7 @@ pub fn execution_database(
 		let logins = environment
 			.bounded_setup(
 				format!("create the fixture database {database}"),
-				postgres::prepare_database(
-					&environment.database_url,
-					&database,
-					postgres::PgroongaRecovery::Off,
-				),
+				postgres::prepare_database(&environment.database_url, &database),
 			)
 			.await;
 		// Migrations run as the owner; everything else uses the server role.
@@ -1963,6 +1959,8 @@ pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client)
 					.unwrap(),
 				endpoint: "http://localhost:8080".into(),
 				database_url: database.url.clone(),
+				database_auth_mode: aidash_domain::workload::DatabaseAuthMode::Local,
+				expected_database_role: None,
 				nats_url: database.environment.nats_url.clone(),
 
 				web_dir: "web/dist".into(),

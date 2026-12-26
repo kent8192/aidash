@@ -129,7 +129,7 @@ args = [
   "-f",
   "deploy/postgres/Dockerfile",
   "-t",
-  "aidash-postgres:17-pg-jsonschema-0.3.4",
+  "aidash-postgres:17-pgvector-0.8.7",
   ".",
 ]
 
@@ -162,7 +162,7 @@ args = [
   "load",
   "docker-image",
   "aidash-nats:2.12.15",
-  "aidash-postgres:17-pg-jsonschema-0.3.4",
+  "aidash-postgres:17-pgvector-0.8.7",
   "aidash:local",
   "aidash-frontend:local",
   "--name",

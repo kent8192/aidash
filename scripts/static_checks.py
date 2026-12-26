@@ -111,6 +111,38 @@ def check_migrations(root):
     errors += check_tenant_references(root)
     errors += check_migration_sql_comments(root)
     errors += check_migration_sources_are_literal(root)
+    errors += check_migration_retired_extensions(root)
+    return errors
+
+
+RETIRED_POSTGRES_EXTENSION_TOKEN = re.compile(
+    r"\b(?:pg_jsonschema|jsonschema_is_valid|jsonb_matches_schema|json_matches_schema|jsonschema_validation_errors|pgroonga(?:_\w+)?)\b",
+    re.IGNORECASE,
+)
+
+
+def check_migration_retired_extensions(root):
+    """Reject retired custom PostgreSQL extensions in migrations and SQL assets (ADR 0267)."""
+    errors = []
+    migrations = root / "server" / "migrations"
+    for path in sorted(migrations.glob("*/*.rs")):
+        code = _scan_rust_lex(path.read_text())[1]
+        for number, line in enumerate(code.splitlines(), 1):
+            match = RETIRED_POSTGRES_EXTENSION_TOKEN.search(line)
+            if match:
+                errors.append(
+                    f"{path.relative_to(root)}:{number}: retired PostgreSQL extension token "
+                    f"`{match.group(0)}` is forbidden on Cloud SQL PostgreSQL 17 (ADR 0267)"
+                )
+    for path in sorted(migrations.glob("*/sql/**/*.sql")):
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            stripped = line.split("--", 1)[0]
+            match = RETIRED_POSTGRES_EXTENSION_TOKEN.search(stripped)
+            if match:
+                errors.append(
+                    f"{path.relative_to(root)}:{number}: retired PostgreSQL extension token "
+                    f"`{match.group(0)}` is forbidden on Cloud SQL PostgreSQL 17 (ADR 0267)"
+                )
     return errors
 
 

@@ -48,7 +48,7 @@ class LocalActivationTest(unittest.TestCase):
 
     def test_kind_uses_product_migration_and_certified_dependency_images(self):
         tasks = tomllib.loads((ROOT / 'Makefile.toml').read_text())['tasks']
-        for image in ('aidash-nats:2.12.15', 'aidash-postgres:17-pg-jsonschema-0.3.4'):
+        for image in ('aidash-nats:2.12.15', 'aidash-postgres:17-pgvector-0.8.7'):
             self.assertIn(image, tasks['k8s-load']['args'])
         self.assertIn('k8s-helm', tasks['k8s-up']['dependencies'])
 

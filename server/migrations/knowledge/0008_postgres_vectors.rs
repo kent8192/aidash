@@ -6,7 +6,7 @@ pub(super) fn migration() -> Migration {
 	Migration::new("0008_postgres_vectors", "knowledge")
 		.add_dependency("knowledge", "0007_model_state")
 		.add_operation(Operation::RunSQL {
-			sql: "CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pgroonga;"
+			sql: "CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;"
 				.into(),
 			reverse_sql: None,
 		})

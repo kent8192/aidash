@@ -15,16 +15,103 @@ END $$;
 
 CREATE OR REPLACE FUNCTION public.aidash_provider_tool_binding_is_valid(value jsonb) RETURNS boolean
 LANGUAGE plpgsql IMMUTABLE STRICT AS $$
-DECLARE parameters jsonb; key text;
+DECLARE
+ parameters jsonb;
+ environment jsonb;
+ network_policy jsonb;
+ elem jsonb;
+ matched boolean := false;
 BEGIN
  IF public.aidash_provider_tool_binding_is_valid_before_warning_0051(value) THEN RETURN true; END IF;
- IF NOT public.jsonb_matches_schema($warning_tools${"type":"object","additionalProperties":false,"required":["max_tool_calls","parameters"],"properties":{"max_tool_calls":{"type":"integer","minimum":1,"maximum":8},"parameters":{"oneOf":[{"type":"object","additionalProperties":false,"required":["model","max_completion_tokens","forward_transcript","stream"],"properties":{"model":{"type":"string","minLength":3,"maxLength":200,"pattern":"^[a-zA-Z0-9_~.-]+/[a-zA-Z0-9_~./-]+$","not":{"pattern":"^openrouter/"}},"max_completion_tokens":{"type":"integer","minimum":1,"maximum":8192},"forward_transcript":{"type":"boolean"},"stream":{"const":false},"instructions":{"type":"string","maxLength":8192}}},{"type":"object","additionalProperties":false,"required":["model","max_completion_tokens","max_tool_calls","tools","inherit_functions"],"properties":{"model":{"type":"string","minLength":3,"maxLength":200,"pattern":"^[a-zA-Z0-9_~.-]+/[a-zA-Z0-9_~./-]+$","not":{"pattern":"^openrouter/"}},"max_completion_tokens":{"type":"integer","minimum":1,"maximum":8192},"max_tool_calls":{"type":"integer","minimum":1,"maximum":4},"tools":{"const":[]},"instructions":{"type":"string","maxLength":8192},"inherit_functions":{"const":false}}},{"type":"object","additionalProperties":false,"required":["max_results"],"properties":{"max_results":{"type":"integer","minimum":1,"maximum":10}}},{"type":"object","additionalProperties":false,"required":["engine","environment"],"properties":{"engine":{"const":"openrouter"},"environment":{"type":"object","additionalProperties":false,"required":["type","network_policy"],"properties":{"type":{"const":"container_reference"},"network_policy":{"oneOf":[{"type":"object","additionalProperties":false,"required":["type"],"properties":{"type":{"const":"disabled"}}},{"type":"object","additionalProperties":false,"required":["type","allowed_domains"],"properties":{"type":{"const":"allowlist"},"allowed_domains":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":253,"pattern":"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$"}}}}]}}}}}]}},"$schema":"https://json-schema.org/draft/2020-12/schema"}$warning_tools$::json, value) THEN RETURN false; END IF;
- IF NOT (value->>'max_tool_calls') ~ '^[1-9][0-9]*$' THEN RETURN false; END IF;
+ IF jsonb_typeof(value) IS DISTINCT FROM 'object'
+ OR value - ARRAY['max_tool_calls','parameters']::text[] <> '{}'::jsonb
+ OR NOT (value ?& ARRAY['max_tool_calls','parameters'])
+ OR jsonb_typeof(value->'max_tool_calls') IS DISTINCT FROM 'number'
+ OR NOT ((value->>'max_tool_calls') ~ '^[1-9][0-9]*$')
+ OR (value->>'max_tool_calls')::numeric NOT BETWEEN 1 AND 8
+ OR jsonb_typeof(value->'parameters') IS DISTINCT FROM 'object' THEN
+  RETURN false;
+ END IF;
  parameters := value->'parameters';
- FOREACH key IN ARRAY ARRAY['max_results','max_completion_tokens','max_tool_calls'] LOOP
-  IF parameters ? key AND NOT (parameters->>key) ~ '^[1-9][0-9]*$' THEN RETURN false; END IF;
- END LOOP;
- RETURN true;
+ IF parameters ?& ARRAY['model','max_completion_tokens','forward_transcript','stream']
+ AND parameters - ARRAY['model','max_completion_tokens','forward_transcript','stream','instructions']::text[] = '{}'::jsonb THEN
+  IF jsonb_typeof(parameters->'model') IS DISTINCT FROM 'string'
+  OR char_length(parameters->>'model') NOT BETWEEN 3 AND 200
+  OR NOT ((parameters->>'model') ~ '^[a-zA-Z0-9_~.-]+/[a-zA-Z0-9_~./-]+$')
+  OR (parameters->>'model') ~ '^openrouter/'
+  OR jsonb_typeof(parameters->'max_completion_tokens') IS DISTINCT FROM 'number'
+  OR NOT ((parameters->>'max_completion_tokens') ~ '^[1-9][0-9]*$')
+  OR (parameters->>'max_completion_tokens')::numeric NOT BETWEEN 1 AND 8192
+  OR jsonb_typeof(parameters->'forward_transcript') IS DISTINCT FROM 'boolean'
+  OR (parameters->'stream') IS DISTINCT FROM 'false'::jsonb THEN
+   RETURN false;
+  END IF;
+  IF parameters ? 'instructions'
+  AND (jsonb_typeof(parameters->'instructions') IS DISTINCT FROM 'string'
+       OR char_length(parameters->>'instructions') > 8192) THEN
+   RETURN false;
+  END IF;
+  matched := true;
+ ELSIF parameters ?& ARRAY['model','max_completion_tokens','max_tool_calls','tools','inherit_functions']
+ AND parameters - ARRAY['model','max_completion_tokens','max_tool_calls','tools','inherit_functions','instructions']::text[] = '{}'::jsonb THEN
+  IF jsonb_typeof(parameters->'model') IS DISTINCT FROM 'string'
+  OR char_length(parameters->>'model') NOT BETWEEN 3 AND 200
+  OR NOT ((parameters->>'model') ~ '^[a-zA-Z0-9_~.-]+/[a-zA-Z0-9_~./-]+$')
+  OR (parameters->>'model') ~ '^openrouter/'
+  OR jsonb_typeof(parameters->'max_completion_tokens') IS DISTINCT FROM 'number'
+  OR NOT ((parameters->>'max_completion_tokens') ~ '^[1-9][0-9]*$')
+  OR (parameters->>'max_completion_tokens')::numeric NOT BETWEEN 1 AND 8192
+  OR jsonb_typeof(parameters->'max_tool_calls') IS DISTINCT FROM 'number'
+  OR NOT ((parameters->>'max_tool_calls') ~ '^[1-9][0-9]*$')
+  OR (parameters->>'max_tool_calls')::numeric NOT BETWEEN 1 AND 4
+  OR (parameters->'tools') IS DISTINCT FROM '[]'::jsonb
+  OR (parameters->'inherit_functions') IS DISTINCT FROM 'false'::jsonb THEN
+   RETURN false;
+  END IF;
+  IF parameters ? 'instructions'
+  AND (jsonb_typeof(parameters->'instructions') IS DISTINCT FROM 'string'
+       OR char_length(parameters->>'instructions') > 8192) THEN
+   RETURN false;
+  END IF;
+  matched := true;
+ ELSIF parameters ? 'max_results'
+ AND parameters - ARRAY['max_results']::text[] = '{}'::jsonb THEN
+  IF jsonb_typeof(parameters->'max_results') IS DISTINCT FROM 'number'
+  OR NOT ((parameters->>'max_results') ~ '^[1-9][0-9]*$')
+  OR (parameters->>'max_results')::numeric NOT BETWEEN 1 AND 10 THEN
+   RETURN false;
+  END IF;
+  matched := true;
+ ELSIF parameters ?& ARRAY['engine','environment']
+ AND parameters - ARRAY['engine','environment']::text[] = '{}'::jsonb THEN
+  environment := parameters->'environment';
+  IF (parameters->'engine') IS DISTINCT FROM '"openrouter"'::jsonb
+  OR jsonb_typeof(environment) IS DISTINCT FROM 'object'
+  OR environment - ARRAY['type','network_policy']::text[] <> '{}'::jsonb
+  OR NOT (environment ?& ARRAY['type','network_policy'])
+  OR (environment->'type') IS DISTINCT FROM '"container_reference"'::jsonb
+  OR jsonb_typeof(environment->'network_policy') IS DISTINCT FROM 'object' THEN
+   RETURN false;
+  END IF;
+  network_policy := environment->'network_policy';
+  IF network_policy = '{"type":"disabled"}'::jsonb THEN
+   matched := true;
+  ELSIF network_policy ?& ARRAY['type','allowed_domains']
+  AND network_policy - ARRAY['type','allowed_domains']::text[] = '{}'::jsonb
+  AND (network_policy->'type') = '"allowlist"'::jsonb
+  AND jsonb_typeof(network_policy->'allowed_domains') = 'array'
+  AND jsonb_array_length(network_policy->'allowed_domains') BETWEEN 1 AND 32 THEN
+   FOR elem IN SELECT jsonb_array_elements(network_policy->'allowed_domains') LOOP
+    IF jsonb_typeof(elem) IS DISTINCT FROM 'string'
+    OR char_length(elem #>> '{}') NOT BETWEEN 1 AND 253
+    OR NOT ((elem #>> '{}') ~ '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$') THEN
+     RETURN false;
+    END IF;
+   END LOOP;
+   matched := true;
+  END IF;
+ END IF;
+ RETURN matched;
 EXCEPTION WHEN OTHERS THEN RETURN false;
 END $$;
 

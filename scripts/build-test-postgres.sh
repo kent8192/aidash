@@ -3,4 +3,4 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 docker build --target test -f deploy/postgres/Dockerfile \
-  -t aidash-orm-test-postgres:17-pg-jsonschema-0.3.4 .
+  -t aidash-orm-test-postgres:17-pgvector-0.8.7 .
