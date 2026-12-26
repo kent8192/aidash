@@ -1,6 +1,6 @@
 // reinhardt-migration-source: 1
 // Retires deferred exposure byte budgets (`metadata_bytes`, `schema_bytes`,
-// `skill_bytes`) and `capability_unload` (ADR 0263, #2299). PostgreSQL
+// `skill_bytes`) and `capability_unload` (ADR 0272, #2299). PostgreSQL
 // validation functions and JSONB rewrites with ordinality have no typed
 // Reinhardt operations.
 use reinhardt::db::migrations::prelude::*;

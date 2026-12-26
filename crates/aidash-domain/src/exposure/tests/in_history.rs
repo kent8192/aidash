@@ -420,3 +420,76 @@ fn repeated_loads_preserve_the_head_without_budget_rebases() {
 	assert_eq!(state.head_generation, 0);
 	assert_eq!(select(&catalog, &state).tools.len(), 4);
 }
+
+#[test]
+fn eager_intrinsic_conductor_binding_does_not_rebase_unchanged_advances() {
+	// Mirrors a deferred Conductor whose `queue_wave_read` is bound explicitly Eager
+	// (mandatory = false) even though `is_intrinsic("queue_wave_read")` is true.
+	let mut catalog = vec![
+		Capability {
+			mandatory: true,
+			..capability("capability_describe", CapabilityKind::Tool, 200)
+		},
+		Capability {
+			mandatory: true,
+			..capability("capability_load", CapabilityKind::Tool, 200)
+		},
+		Capability {
+			mandatory: true,
+			..capability("capability_search", CapabilityKind::Tool, 200)
+		},
+		Capability {
+			mandatory: true,
+			..capability("thread_read", CapabilityKind::Tool, 200)
+		},
+		eager("queue_wave_read", 300),
+		capability("topology_apply", CapabilityKind::Tool, 400),
+	];
+	let mut state = started(&catalog);
+	let initial_head = state.head.clone();
+	assert!(state.head_view().unwrap().tools.contains("queue_wave_read"));
+
+	// Two successive unchanged advances must NOT rebase.
+	for _ in 0..2 {
+		let unchanged = state.advance(&catalog);
+		assert!(
+			!unchanged.rebased,
+			"eager queue_wave_read must not trigger rebase"
+		);
+		assert!(unchanged.entry.is_none());
+		assert_eq!(state.head_generation, 0);
+		assert_eq!(state.head, initial_head);
+	}
+
+	// Changing a Mandatory tool digest causes exactly one rebase.
+	catalog[3].digest = "sha256:thread_read_v2".into();
+	let updated = state.advance(&catalog);
+	assert!(updated.rebased);
+	assert_eq!(state.head_generation, 1);
+	let steady = state.advance(&catalog);
+	assert!(!steady.rebased);
+	assert_eq!(state.head_generation, 1);
+
+	// Incremental Journal Query addition stays in-history without rebasing.
+	catalog.push(Capability {
+		mandatory: true,
+		..capability("journal_read", CapabilityKind::Tool, 300)
+	});
+	let journal = state.advance_with_journal(&catalog).unwrap();
+	assert!(!journal.rebased);
+	assert_eq!(journal.entry.unwrap().tools, ["journal_read"]);
+	assert_eq!(state.head_generation, 1);
+
+	// Historical HeadSnapshot lacking `mandatory` rebases once to record it, then stabilizes.
+	let mut legacy_json = serde_json::to_value(&state).unwrap();
+	legacy_json["head"]
+		.as_object_mut()
+		.unwrap()
+		.remove("mandatory");
+	let mut legacy: ExposureState = serde_json::from_value(legacy_json).unwrap();
+	assert!(legacy.head_view().unwrap().mandatory.is_none());
+	let migrated = legacy.advance(&catalog);
+	assert!(migrated.rebased);
+	assert!(legacy.head_view().unwrap().mandatory.is_some());
+	assert!(!legacy.advance(&catalog).rebased);
+}

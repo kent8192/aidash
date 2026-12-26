@@ -856,7 +856,7 @@ _Avoid_: Active tools, visible tools, tool list
 
 **Load**:
 A Run's model bringing a Discoverable capability into the Exposure set of its later requests. Loaded capabilities stay in the Exposure set across ordinary compaction and leave only if emergency overflow recovery evicts dynamically loaded entries; loading never installs a package, widens authority, or changes the Binding snapshot.
-_Avoid_: Activate, enable, install, unload (retired in ADR 0263)
+_Avoid_: Activate, enable, install, unload (retired in ADR 0272)
 
 **Mandatory exposure**:
 The capabilities a deferred Exposure policy always carries: the Required Bindings, the means to find, describe and load capabilities, `Memory Lookup` while Built-in Memory L0 is enabled, and any Subnode coordination, Journal Query or delivery tools the host injects for the Run's execution context. An Agent definition whose Mandatory exposure cannot fit its model is rejected rather than run with less.

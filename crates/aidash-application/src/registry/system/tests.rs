@@ -77,7 +77,7 @@ fn historical_conductor_declarations_keep_their_bytes() {
 	let draft = &pinned["aidash.playbook_draft@1.0.0"];
 	for (reference, digest) in [
 		// The base introduced written Threads at 0.1.6 before Playbooks.
-		// ADR 0263 retired deferred exposure budget fields from all deferred Conductors.
+		// ADR 0272 retired deferred exposure budget fields from all deferred Conductors.
 		(
 			"aidash.conductor@0.1.6",
 			"0d402fa6ebe90904f808cf956c48794a545b8e23db45fd4c245c213cdb85e005",

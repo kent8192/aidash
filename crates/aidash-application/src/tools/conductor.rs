@@ -519,7 +519,7 @@ pub(super) fn team_tools() -> impl Iterator<Item = Builtin> {
 
 /// Narrow a model-facing coordination ToolSpec to what this Participant's
 /// current Topology role can actually call, without changing Registry
-/// declarations (ADR 0263).
+/// declarations (ADR 0272).
 pub fn narrow_team_specification(
 	mut spec: aidash_domain::provider::ToolSpec,
 	shape: Option<aidash_domain::topology::team::TeamToolShape>,
@@ -580,7 +580,7 @@ pub fn narrow_team_specification(
 
 /// Model-facing `queue_enqueue` parameters with shared `$defs` so
 /// `MediaSourceRef` and `EvidenceSource` are emitted once instead of inlined
-/// across both `inputs` and `evidence_requirements` (ADR 0263).
+/// across both `inputs` and `evidence_requirements` (ADR 0272).
 fn compact_queue_enqueue_parameters() -> serde_json::Value {
 	let text = json!({"type":"string","minLength":1});
 	let mut generator = schemars::generate::SchemaSettings::draft2020_12().into_generator();

@@ -1069,3 +1069,221 @@ fn the_digest_skill_tools_resolve_together_as_the_set_that_selects_by_skill_id()
 	let error = mixed.normalize(node).unwrap_err();
 	assert!(error.to_string().contains("SKILL_TOOLS_MIXED"), "{error}");
 }
+
+#[test]
+fn stored_pre_0138_binding_snapshot_validates_while_new_registration_rejects_retired_budget_keys() {
+	let node = "aidash://node-a";
+	let pre_0138_config = json!({
+		"model": {"id": "m", "version": "1.0.0"},
+		"instructions": "Work",
+		"exposure": {
+			"version": "deferred@1",
+			"metadata_bytes": 4096,
+			"schema_bytes": 16384,
+			"skill_bytes": 32768
+		},
+		"remove_default": DEFAULT_TOOLS
+			.iter()
+			.copied()
+			.filter(|name| !SKILL_TOOLS.contains(name))
+			.chain([SKILL_ASSET_READ])
+			.collect::<Vec<_>>(),
+	});
+
+	// Strict new registration still rejects retired budget keys.
+	assert!(serde_json::from_value::<AgentBindings>(pre_0138_config.clone()).is_err());
+
+	// Stored/snapshot decode accepts only the three retired budget keys and rejects bogus keys.
+	let decoded = AgentBindings::from_stored(pre_0138_config.clone()).unwrap();
+	assert_eq!(decoded.exposure_policy(), ExposurePolicy::Deferred);
+	let mut bogus = pre_0138_config.clone();
+	bogus["exposure"]["unknown_key"] = json!(123);
+	assert!(AgentBindings::from_stored(bogus).is_err());
+
+	// Pre-0138 AgentNormalization pinning capability_describe@1.0.0, capability_load@1.0.0,
+	// and retired capability_unload@1.0.0 validates cleanly on upgraded binaries.
+	let mut saved = decoded.normalize(node).unwrap();
+	for item in &mut saved {
+		if matches!(
+			item.binding.target.id.as_str(),
+			"aidash.capability_describe" | "aidash.capability_load"
+		) {
+			item.binding.target.version = "1.0.0".into();
+		}
+	}
+	let load_index = saved
+		.iter()
+		.position(|item| item.binding.target.id == "aidash.capability_load")
+		.unwrap();
+	saved.insert(
+		load_index + 1,
+		NormalizedBinding {
+			binding: Binding::tool(QualifiedRef {
+				registry_deployment: node.into(),
+				id: "aidash.capability_unload".into(),
+				version: "1.0.0".into(),
+			}),
+			origin: BindingOrigin::Required,
+		},
+	);
+	let mut agent_entry: Entry = serde_json::from_value(json!({
+		"id": "agent",
+		"version": "1.0.0",
+		"kind": "agent",
+		"name": {"en": "Agent"},
+		"description": {"en": "Pre-0138 Agent"},
+		"config": pre_0138_config,
+	}))
+	.unwrap();
+	agent_entry.binding_normalization = Some(AgentNormalization {
+		schema_version: BINDING_SCHEMA,
+		registry_deployment: node.into(),
+		bindings: saved,
+	});
+	let normalized = agent_entry.normalized_bindings(node).unwrap();
+	assert!(
+		normalized
+			.iter()
+			.any(|item| item.binding.target.id == "aidash.capability_unload")
+	);
+
+	// Construct a complete pre-0138 immutable BindingSnapshot including retired capability_unload.
+	let mut definitions = Vec::new();
+	let mut resolved_bindings = Vec::new();
+	let push_def = |defs: &mut Vec<ResolvedDefinition>, id: QualifiedRef, definition: Entry| {
+		let digest = super::super::rules::digest(&serde_json::to_value(&definition).unwrap());
+		defs.push(ResolvedDefinition {
+			identity: id,
+			digest,
+			definition,
+		});
+	};
+	let agent_ref = QualifiedRef {
+		registry_deployment: node.into(),
+		id: "agent".into(),
+		version: "1.0.0".into(),
+	};
+	push_def(&mut definitions, agent_ref.clone(), agent_entry);
+	let model_ref = QualifiedRef {
+		registry_deployment: node.into(),
+		id: "m".into(),
+		version: "1.0.0".into(),
+	};
+	let model_entry: Entry = serde_json::from_value(json!({
+		"id": "m",
+		"version": "1.0.0",
+		"kind": "model",
+		"name": {"en": "Model"},
+		"description": {"en": "Model"},
+		"config": {}
+	}))
+	.unwrap();
+	push_def(&mut definitions, model_ref, model_entry);
+	let memory_ref = memory_defaults::binding(node).binding.target;
+	let memory_entry: Entry = serde_json::from_value(json!({
+		"id": memory_ref.id,
+		"version": memory_ref.version,
+		"kind": "memory",
+		"name": {"en": "Built-in Memory"},
+		"description": {"en": "Built-in Memory"},
+		"config": {}
+	}))
+	.unwrap();
+	push_def(&mut definitions, memory_ref.clone(), memory_entry.clone());
+	resolved_bindings.push(ResolvedBinding {
+		identity: memory_ref,
+		origin: BindingOrigin::Default,
+		digest: super::super::rules::digest(&serde_json::to_value(&memory_entry).unwrap()),
+		alias: None,
+		narrow: Narrowing::default(),
+		provider_contract_digest: None,
+		provider_implementation: None,
+		excluded_reason: None,
+		installation: None,
+		definition: memory_entry,
+	});
+	for item in &normalized {
+		let target = &item.binding.target;
+		let operation = target.id.trim_start_matches("aidash.");
+		let (config, contract_digest) = if operation == "capability_unload" {
+			(
+				json!({
+					"registry_deployment": node,
+					"provider": "core.exposure@1",
+					"operation": "capability_unload",
+					"default_alias": "capability_unload",
+					"tier": "builtin",
+					"narrow": {},
+				}),
+				"sha256:pre0138-unload".to_owned(),
+			)
+		} else {
+			let descriptor = crate::tool::providers::core_descriptor(node, operation).unwrap();
+			let contract = descriptor.declared_contract(target.clone()).unwrap();
+			(
+				serde_json::to_value(&descriptor).unwrap(),
+				contract.digest().unwrap(),
+			)
+		};
+		let entry: Entry = serde_json::from_value(json!({
+			"id": target.id,
+			"version": target.version,
+			"kind": "tool",
+			"name": {"en": operation},
+			"description": {"en": operation},
+			"config": config,
+		}))
+		.unwrap();
+		let entry_digest = super::super::rules::digest(&serde_json::to_value(&entry).unwrap());
+		push_def(&mut definitions, target.clone(), entry.clone());
+		resolved_bindings.push(ResolvedBinding {
+			identity: target.clone(),
+			origin: item.origin,
+			digest: entry_digest,
+			alias: Some(operation.into()),
+			narrow: Narrowing::default(),
+			provider_contract_digest: Some(contract_digest),
+			provider_implementation: Some("core:aidash-0.1.0".into()),
+			excluded_reason: None,
+			installation: None,
+			definition: entry,
+		});
+	}
+	let snapshot = BindingSnapshot {
+		schema_version: BINDING_SCHEMA,
+		agent: agent_ref,
+		task_model: None,
+		remote: false,
+		bindings: resolved_bindings,
+		definitions,
+		agent_plugins: vec![],
+	};
+
+	snapshot.validate().unwrap();
+	assert_eq!(
+		ExposurePolicy::of_snapshot(&snapshot).unwrap(),
+		ExposurePolicy::Deferred
+	);
+	let specs: BTreeMap<String, crate::provider::ToolSpec> = snapshot
+		.bindings
+		.iter()
+		.filter_map(|b| b.alias.as_ref())
+		.map(|alias| {
+			(
+				alias.clone(),
+				crate::provider::ToolSpec {
+					name: alias.clone(),
+					description: alias.clone(),
+					parameters: json!({"type": "object", "properties": {}}),
+				},
+			)
+		})
+		.collect();
+	let catalog = crate::exposure::catalog(&snapshot, &specs, &[], None).unwrap();
+	assert!(
+		catalog.iter().all(|cap| cap.alias != "capability_unload"),
+		"retired capability_unload must be excluded from exposure catalog"
+	);
+	assert!(catalog.iter().any(|cap| cap.alias == "capability_describe"));
+	assert!(catalog.iter().any(|cap| cap.alias == "capability_load"));
+}

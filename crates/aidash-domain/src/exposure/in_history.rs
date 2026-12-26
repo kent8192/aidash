@@ -1,4 +1,4 @@
-//! In-history exposure delivery (ADR 0188, amended by ADR 0263). A Run that
+//! In-history exposure delivery (ADR 0188, amended by ADR 0272). A Run that
 //! uses it keeps its Request Head, the instructions and top-level tools, fixed.
 //! Each Load reaches the model as an Exposure Entry appended to the
 //! conversation right after the step that made it. The head changes only at a
@@ -38,16 +38,21 @@ pub struct HeadSnapshot {
 	pub skills: Vec<String>,
 	/// `(alias, digest)` of every capability the head shows.
 	pub exposed: Vec<(String, String)>,
+	/// `(alias, digest)` of every non-Journal Mandatory tool in the head,
+	/// sorted by alias. Absent only in snapshots persisted before ADR 0272.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub mandatory: Option<Vec<(String, String)>>,
 	/// The capability index, frozen until the next rewrite.
 	pub index: String,
 	pub index_omitted: usize,
 }
 impl HeadSnapshot {
-	fn of(selection: &Selection) -> Self {
+	fn of(selection: &Selection, catalog: &[Capability]) -> Self {
 		Self {
 			tools: selection.tools.clone(),
 			skills: selection.skills.clone(),
 			exposed: selection.usage.exposed.clone(),
+			mandatory: Some(mandatory_tools(catalog)),
 			index: selection.index.clone(),
 			index_omitted: selection.index_omitted,
 		}
@@ -98,7 +103,7 @@ pub struct EntrySkill {
 
 /// The history item appended where a Load takes effect. Recorded once in the
 /// Context Journal and rendered from these bytes ever after.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExposureEntry {
 	/// The head generation the Entry belongs to. It leaves the Context
@@ -108,6 +113,34 @@ pub struct ExposureEntry {
 	pub tools: Vec<ToolSpec>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub skills: Vec<EntrySkill>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExposureEntryCompat {
+	generation: u32,
+	#[serde(default)]
+	tools: Vec<ToolSpec>,
+	#[serde(default)]
+	skills: Vec<EntrySkill>,
+	/// Retired in ADR 0272; tolerated when replaying pre-0138 Context Journals.
+	#[serde(default)]
+	withdrawn: Vec<String>,
+	/// Retired in ADR 0272; tolerated when replaying pre-0138 Context Journals.
+	#[serde(default)]
+	available_again: Vec<String>,
+}
+impl<'de> Deserialize<'de> for ExposureEntry {
+	fn deserialize<D: serde::Deserializer<'de>>(
+		deserializer: D,
+	) -> std::result::Result<Self, D::Error> {
+		let compat = ExposureEntryCompat::deserialize(deserializer)?;
+		let _ = (compat.withdrawn, compat.available_again);
+		Ok(Self {
+			generation: compat.generation,
+			tools: compat.tools,
+			skills: compat.skills,
+		})
+	}
 }
 impl ExposureEntry {
 	/// Skill bodies, without tool definitions.
@@ -295,7 +328,7 @@ impl ExposureState {
 
 	fn install_head(&mut self, catalog: &[Capability]) {
 		let selection = select(catalog, self);
-		self.head = Some(HeadSnapshot::of(&selection));
+		self.head = Some(HeadSnapshot::of(&selection, catalog));
 	}
 
 	/// V5 also delivers newly available Journal intrinsics. Their authority
@@ -346,7 +379,7 @@ impl ExposureState {
 	/// Mandatory tool set (excluding incremental Journal Query tools) changes
 	/// membership or schema digest, such as across a Topology Migration, the
 	/// head is rewritten (Head Rebase) so the model receives the current
-	/// definitions (ADR 0263).
+	/// definitions (ADR 0272).
 	pub fn advance(&mut self, catalog: &[Capability]) -> Advance {
 		if !self.in_history() {
 			self.activate();
@@ -418,25 +451,33 @@ impl ExposureState {
 	}
 }
 
-fn mandatory_head_mismatch(head: &HeadSnapshot, catalog: &[Capability]) -> bool {
+fn mandatory_tools(catalog: &[Capability]) -> Vec<(String, String)> {
 	let is_journal = |alias: &str| crate::context::journal_query::TOOLS.contains(&alias);
-	let current_mandatory: BTreeMap<&str, &str> = catalog
+	let mut tools: Vec<(String, String)> = catalog
 		.iter()
 		.filter(|c| c.mandatory && c.kind == CapabilityKind::Tool && !is_journal(&c.alias))
-		.map(|c| (c.alias.as_str(), c.digest.as_str()))
+		.map(|c| (c.alias.clone(), c.digest.clone()))
 		.collect();
-	for (alias, digest) in &current_mandatory {
-		if !head.exposed.iter().any(|(a, d)| a == alias && d == digest) {
-			return true;
-		}
+	tools.sort();
+	tools
+}
+
+fn mandatory_head_mismatch(head: &HeadSnapshot, catalog: &[Capability]) -> bool {
+	let is_journal = |alias: &str| crate::context::journal_query::TOOLS.contains(&alias);
+	// Any tool that vanished from the catalog (including retired `capability_unload`
+	// after an upgrade or a removed Mandatory tool) requires a Head Rebase.
+	if head
+		.tools
+		.iter()
+		.any(|alias| !is_journal(alias) && find(catalog, alias).is_none())
+	{
+		return true;
 	}
-	for (alias, _) in &head.exposed {
-		if (is_intrinsic(alias) || (head.tools.contains(alias) && find(catalog, alias).is_none()))
-			&& !is_journal(alias)
-			&& !current_mandatory.contains_key(alias.as_str())
-		{
-			return true;
-		}
+	let current_mandatory = mandatory_tools(catalog);
+	match &head.mandatory {
+		Some(previous_mandatory) => *previous_mandatory != current_mandatory,
+		// Historical pre-ADR 0272 HeadSnapshots did not record `mandatory`;
+		// rebase once to populate it and drop any retired tools cleanly.
+		None => true,
 	}
-	false
 }

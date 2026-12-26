@@ -824,39 +824,55 @@ impl ToolOperations for Operations {
 			scope: self.0.scope.clone(),
 		};
 		let mut specifications = BTreeMap::new();
-		if self.0.run.agent_id == aidash_domain::tool::conductor::ID {
-			return Ok(specifications);
-		}
-		// Journal retrieval, as the Run's tool map receives it (#850 decision 6).
-		let handed =
-			super::context_journal::handed_to_run(&self.0.store, &self.0.scope, &self.0.run)
-				.await?;
-		if handed.is_some()
-			|| aidash_domain::context::journal_query::offloaded_any(&self.0.run.context)
-		{
-			for name in aidash_application::registry::system::journal_tools(
-				self.0.store.capabilities.0.runner.is_some(),
-			) {
-				let note = handed.map(|(creator, range)| format!(" The creating Run handed this Task journal range {} through {}. Set run_id to {} and request only this range to inspect it. Omit run_id to inspect your own Journal.", range.from_seq, range.through_seq, creator));
-				specifications.insert(
-					(*name).to_owned(),
-					providers.intrinsic_tool(name, note)?.specification(),
-				);
+		if self.0.run.agent_id != aidash_domain::tool::conductor::ID {
+			// Journal retrieval, as the Run's tool map receives it (#850 decision 6).
+			let handed =
+				super::context_journal::handed_to_run(&self.0.store, &self.0.scope, &self.0.run)
+					.await?;
+			if handed.is_some()
+				|| aidash_domain::context::journal_query::offloaded_any(&self.0.run.context)
+			{
+				for name in aidash_application::registry::system::journal_tools(
+					self.0.store.capabilities.0.runner.is_some(),
+				) {
+					let note = handed.map(|(creator, range)| format!(" The creating Run handed this Task journal range {} through {}. Set run_id to {} and request only this range to inspect it. Omit run_id to inspect your own Journal.", range.from_seq, range.through_seq, creator));
+					specifications.insert(
+						(*name).to_owned(),
+						providers.intrinsic_tool(name, note)?.specification(),
+					);
+				}
+			}
+			if let Some(authority) = &self.0.home.authority
+				&& let Some(coordination) = authority.subnode_coordination(&self.0.run).await?
+			{
+				for name in &coordination.tools {
+					specifications.insert(
+						(*name).to_owned(),
+						providers
+							.coordination_tool(&self.0.run, name, coordination.tool_shape)?
+							.specification(),
+					);
+				}
 			}
 		}
-		if let Some(authority) = &self.0.home.authority
-			&& let Some(coordination) = authority.subnode_coordination(&self.0.run).await?
-		{
-			for name in &coordination.tools {
-				specifications.insert(
-					(*name).to_owned(),
-					providers
-						.coordination_tool(&self.0.run, name, coordination.tool_shape)?
-						.specification(),
-				);
-			}
-		}
+		// Remote delivery tools apply to every eligible receiving Run, including
+		// remote Conductors, matching live dispatch injection in `agent.rs` (ADR 0272).
 		for name in providers.remote_delivery_tools(&self.0.run).await? {
+			if self
+				.0
+				.run
+				.context
+				.binding_snapshot
+				.as_deref()
+				.is_some_and(|snapshot| {
+					snapshot.bindings.iter().any(|binding| {
+						binding.excluded_reason.is_none() && binding.alias.as_deref() == Some(*name)
+					})
+				}) {
+				return Err(aidash_application::Error::Conflict(format!(
+					"Delivery tool alias is already bound: {name}"
+				)));
+			}
 			specifications.insert(
 				(*name).to_owned(),
 				providers

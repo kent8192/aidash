@@ -1002,3 +1002,173 @@ fn memory_lookup_is_mandatory_when_builtin_l0_is_enabled() {
 		);
 	}
 }
+
+#[test]
+fn persisted_pre_0138_exposure_state_and_entries_decode_without_losing_loaded_capabilities() {
+	let loaded_skill = json!({
+		"alias": "skill_guide_12345678",
+		"kind": "skill",
+		"identity": {
+			"registry": {
+				"registry_deployment": "aidash://node",
+				"id": "guide",
+				"version": "1.0.0"
+			}
+		},
+		"digest": "sha256:guide",
+		"step": 2
+	});
+	let head = json!({
+		"tools": ["capability_describe", "capability_load", "capability_search", "thread_read"],
+		"skills": [],
+		"exposed": [["thread_read", "sha256:thread_read"]],
+		"index": "",
+		"index_omitted": 0
+	});
+
+	// Empty historical `unloaded_eager: []` preserves loaded capabilities and head state.
+	let historical_empty: ExposureState = serde_json::from_value(json!({
+		"loaded": [loaded_skill.clone()],
+		"unloaded_eager": [],
+		"pending": [
+			{"unload": {"alias": "old_tool"}},
+			{"load": loaded_skill.clone()}
+		],
+		"delivery": "in_history",
+		"head": head.clone(),
+		"head_generation": 1
+	}))
+	.unwrap();
+	assert_eq!(historical_empty.loaded.len(), 1);
+	assert_eq!(historical_empty.loaded[0].alias, "skill_guide_12345678");
+	assert_eq!(historical_empty.pending.len(), 1);
+	assert!(historical_empty.head.is_some());
+	assert_eq!(historical_empty.head_generation, 1);
+	let reencoded = serde_json::to_value(&historical_empty).unwrap();
+	assert!(reencoded.get("unloaded_eager").is_none(), "{reencoded}");
+
+	// Non-empty historical `unloaded_eager` triggers a clean Head Rebase on in-history routes.
+	let historical_non_empty: ExposureState = serde_json::from_value(json!({
+		"loaded": [loaded_skill],
+		"unloaded_eager": ["eager_tool"],
+		"delivery": "in_history",
+		"head": head,
+		"head_generation": 1
+	}))
+	.unwrap();
+	assert!(historical_non_empty.head.is_none());
+	assert_eq!(historical_non_empty.head_generation, 2);
+
+	// Unknown fields other than retired `unloaded_eager` are still rejected.
+	assert!(
+		serde_json::from_value::<ExposureState>(json!({
+			"loaded": [],
+			"bogus_field": true
+		}))
+		.is_err()
+	);
+
+	// Historical Context Journal ExposureEntry with retired `withdrawn`/`available_again` decodes.
+	let entry: ExposureEntry = serde_json::from_value(json!({
+		"generation": 1,
+		"tools": [],
+		"skills": [{"alias": "skill_guide_12345678", "text": "Guide body"}],
+		"withdrawn": ["old_tool"],
+		"available_again": ["eager_tool"]
+	}))
+	.unwrap();
+	assert_eq!(entry.generation, 1);
+	assert_eq!(entry.skills.len(), 1);
+	let encoded_entry = serde_json::to_value(&entry).unwrap();
+	assert!(encoded_entry.get("withdrawn").is_none(), "{encoded_entry}");
+	assert!(
+		encoded_entry.get("available_again").is_none(),
+		"{encoded_entry}"
+	);
+}
+
+#[test]
+fn tier3_exact_16kib_alias_only_index_omits_nothing_and_one_byte_over_truncates_within_cap() {
+	let make_cap = |alias: String, kind: CapabilityKind, description: String| Capability {
+		alias: alias.clone(),
+		kind,
+		identity: CapabilityIdentity::Registry(QualifiedRef {
+			registry_deployment: "aidash://node".into(),
+			id: alias.clone(),
+			version: "1.0.0".into(),
+		}),
+		digest: format!("sha256:{alias}"),
+		name: alias,
+		description,
+		bundle: None,
+		companions: vec![],
+		companion_bytes: vec![],
+		definition_bytes: 64,
+		detail: json!({}),
+		mandatory: false,
+		eager: false,
+	};
+
+	// Exact 16,384 escaped bytes: header (135) + 249 * 65-byte skill lines (16,185)
+	// + 1 * 54-byte skill line + 1 * 10-byte tool line = 16,384.
+	let long_desc = "D".repeat(160);
+	let mut exact_catalog: Vec<Capability> = (0..249)
+		.map(|i| {
+			let alias = format!("skill_{i:03}_{}", "a".repeat(45));
+			assert_eq!(alias.len(), 55);
+			make_cap(alias, CapabilityKind::Skill, long_desc.clone())
+		})
+		.collect();
+	let penultimate = format!("skill_last_{}", "b".repeat(33));
+	assert_eq!(penultimate.len(), 44);
+	exact_catalog.push(make_cap(
+		penultimate,
+		CapabilityKind::Skill,
+		long_desc.clone(),
+	));
+	exact_catalog.push(make_cap(
+		"z".into(),
+		CapabilityKind::Tool,
+		long_desc.clone(),
+	));
+
+	let exact = select(&exact_catalog, &ExposureState::default());
+	assert_eq!(
+		exact.index_omitted, 0,
+		"exact 16 KiB tier 3 must omit nothing"
+	);
+	assert_eq!(escaped_len(&exact.index), INDEX_BYTES);
+	assert!(exact.index.contains("z [tool]\n"));
+
+	// One byte over the 16 KiB ceiling must truncate and stay within INDEX_BYTES.
+	let mut over_catalog = exact_catalog;
+	over_catalog[249].alias.push('x');
+	let over = select(&over_catalog, &ExposureState::default());
+	assert!(over.index_omitted > 0);
+	assert!(
+		escaped_len(&over.index) <= INDEX_BYTES,
+		"truncated tier 3 exceeded INDEX_BYTES: {}",
+		escaped_len(&over.index)
+	);
+	assert!(
+		over.index.ends_with(&format!(
+			"{} more — use capability_search\n",
+			over.index_omitted
+		)),
+		"{}",
+		over.index
+	);
+
+	// Escaped UTF-8 / quotes / newlines inside descriptions are accounted for by escaped_len.
+	let escaped_desc = "Line 1 \"quoted\" 日本語\nLine 2".repeat(12);
+	let mut utf8_catalog: Vec<Capability> = (0..260)
+		.map(|i| {
+			let alias = format!("skill_utf8_{i:03}_{}", "k".repeat(42));
+			make_cap(alias, CapabilityKind::Skill, escaped_desc.clone())
+		})
+		.collect();
+	utf8_catalog.push(make_cap("t".into(), CapabilityKind::Tool, escaped_desc));
+	let utf8 = select(&utf8_catalog, &ExposureState::default());
+	assert!(utf8.index_omitted > 0);
+	assert!(escaped_len(&utf8.index) <= INDEX_BYTES);
+}

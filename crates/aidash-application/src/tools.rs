@@ -649,7 +649,9 @@ impl Builtin {
 					Error::Internal("pinned binding snapshot holds no agent definition".into())
 				})?;
 			let agent: aidash_domain::registry::bindings::AgentBindings =
-				serde_json::from_value(root.definition.config.clone())?;
+				aidash_domain::registry::bindings::AgentBindings::from_stored(
+					root.definition.config.clone(),
+				)?;
 			if agent.excludes_memory_tool(&pin.agent, &format!("aidash.{}", self.name)) {
 				return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 			}

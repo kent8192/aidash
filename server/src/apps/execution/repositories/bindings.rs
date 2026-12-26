@@ -90,7 +90,7 @@ fn implementations() -> BTreeMap<String, Arc<dyn Tool>> {
 impl Providers {
 	/// Delivery tools injected for a remote Execution Node whose authenticated
 	/// admission carries Work Queue `delivery_refs` (shared between live tool
-	/// binding and deferred exposure catalog construction, ADR 0263).
+	/// binding and deferred exposure catalog construction, ADR 0272).
 	pub(crate) async fn remote_delivery_tools(&self, run: &Run) -> Result<&'static [&'static str]> {
 		if run.is_local(self.federation.store.deployment.as_str()) {
 			return Ok(&[]);
@@ -261,7 +261,7 @@ struct ProviderTool {
 	/// The declaration of a coordination alias that the Agent also bound.
 	pinned: Option<ResolvedBinding>,
 	/// Static Topology role shape for narrowing model-facing coordination
-	/// tool specifications without altering Registry declarations (ADR 0263).
+	/// tool specifications without altering Registry declarations (ADR 0272).
 	tool_shape: Option<aidash_domain::topology::team::TeamToolShape>,
 	contract: ToolContract,
 	/// The core provider operation; integrations carry a transport instead.

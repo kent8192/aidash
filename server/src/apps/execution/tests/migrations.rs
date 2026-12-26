@@ -8544,8 +8544,11 @@ async fn deferred_exposure_contract_rejects_retired_budget_keys(
 		)
 		.await
 	);
+	// Historical `aidash.capability_unload@1.0.0` descriptors remain admissible in
+	// storage so Cell moves, shared refreshes, and backup restores never fail CHECK 23514;
+	// new Tool registration and execution refuse `capability_unload` at ingress (ADR 0272).
 	assert!(
-		!contract_accepts(
+		contract_accepts(
 			&pool,
 			"aidash_descriptor_is_valid",
 			vec![descriptor("capability_unload")]
@@ -8620,6 +8623,29 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 			"cost": {}
 		}
 	});
+	let legacy_unload_tool = json!({
+		"id": "aidash.capability_unload",
+		"version": "1.0.0",
+		"kind": "tool",
+		"name": {"en": "Unload capability"},
+		"description": {"en": "Pre-0138 retired capability_unload descriptor"},
+		"schema": {},
+		"config": {
+			"registry_deployment": "aidash://fixture",
+			"provider": "core.exposure@1",
+			"operation": "capability_unload",
+			"default_alias": "capability_unload",
+			"tier": "builtin",
+			"narrow": {}
+		}
+	});
+	sqlx::query(
+		"INSERT INTO public.registry (tenant, id, version, kind, metadata) VALUES ('acme', 'aidash.capability_unload', '1.0.0', 'tool', $1)",
+	)
+	.bind(legacy_unload_tool.clone())
+	.execute(&mut *tx)
+	.await
+	.unwrap();
 	sqlx::query(
 		"INSERT INTO public.registry (tenant, id, version, kind, metadata) VALUES ('acme', 'fixture-model', '1.0.0', 'model', $1)",
 	)
@@ -8705,6 +8731,89 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 		assert_eq!(bindings.len(), 1, "{cfg}");
 		assert_eq!(bindings[0]["target"]["id"], "aidash.file_read");
 	}
+
+	// Cell move / shared refresh / restore compatibility (ADR 0272): copying a
+	// pre-0138 Tenant's existing `aidash.capability_unload@1.0.0` tool row into a
+	// fresh Tenant or destination Cell succeeds without PostgreSQL CHECK 23514.
+	fixture.tenant_root("beta").await;
+	let mut copy_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let existing_unload: Value = sqlx::query_scalar(
+		"SELECT metadata FROM public.registry WHERE tenant = 'acme' AND id = 'aidash.capability_unload' AND version = '1.0.0'",
+	)
+	.fetch_one(&mut *copy_tx)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO public.registry (tenant, id, version, kind, metadata) VALUES ('beta', 'aidash.capability_unload', '1.0.0', 'tool', $1)",
+	)
+	.bind(existing_unload)
+	.execute(&mut *copy_tx)
+	.await
+	.expect("copying pre-0138 capability_unload row into fresh Cell/Tenant must not fail CHECK");
+	copy_tx.commit().await.unwrap();
+
+	// Rolling upgrade compatibility: a persisted pre-0138 Run Context carrying
+	// loaded Skill state, `"unloaded_eager": []`, legacy pending `Unload`, and a
+	// historical `ExposureEntry` with `withdrawn`/`available_again` decodes cleanly
+	// out of PostgreSQL JSONB after migration 0138.
+	let persisted_pre_0138_context = json!({
+		"history": [
+			{
+				"seq": 1,
+				"event": {
+					"kind": "exposure_entry",
+					"entry": {
+						"generation": 1,
+						"tools": [],
+						"skills": [{"alias": "skill_guide_12345678", "text": "Guide body"}],
+						"withdrawn": ["old_tool"],
+						"available_again": []
+					}
+				}
+			}
+		],
+		"exposure": {
+			"loaded": [
+				{
+					"alias": "skill_guide_12345678",
+					"kind": "skill",
+					"identity": {
+						"registry": {
+							"registry_deployment": "aidash://fixture",
+							"id": "guide",
+							"version": "1.0.0"
+						}
+					},
+					"digest": "sha256:guide",
+					"step": 1
+				}
+			],
+			"unloaded_eager": [],
+			"pending": [{"unload": {"alias": "old_tool"}}],
+			"delivery": "in_history",
+			"head": {
+				"tools": ["capability_describe", "capability_load", "capability_search", "capability_unload", "thread_read"],
+				"skills": [],
+				"exposed": [["thread_read", "sha256:thread_read"]],
+				"index": "",
+				"index_omitted": 0
+			},
+			"head_generation": 1
+		}
+	});
+	let roundtripped: Value = sqlx::query_scalar("SELECT $1::jsonb")
+		.bind(persisted_pre_0138_context)
+		.fetch_one(&pool)
+		.await
+		.unwrap();
+	let decoded_ctx: aidash_domain::Context =
+		serde_json::from_value(roundtripped).expect("pre-0138 persisted Context must decode");
+	assert_eq!(decoded_ctx.exposure.loaded.len(), 1);
+	assert_eq!(decoded_ctx.exposure.loaded[0].alias, "skill_guide_12345678");
+	assert!(decoded_ctx.exposure.pending.is_empty());
+	assert_eq!(decoded_ctx.history.len(), 1);
 
 	// Reversal restores the pre-0138 validators cleanly, and re-applying restores 0138.
 	let migrations =

@@ -161,6 +161,11 @@ impl BindingSnapshot {
 				.get(&binding.target)
 				.ok_or_else(|| Error::Invalid("snapshot lacks a bound definition".into()))?
 				.definition;
+			// A Run admitted before migration 0138 may still hold retired
+			// `capability_unload` in its immutable snapshot; it grants nothing now (ADR 0272).
+			if binding.kind == BindingKind::Tool && super::is_retired_capability_unload(entry) {
+				continue;
+			}
 			let kind = match binding.kind {
 				BindingKind::Tool => "tool",
 				BindingKind::Bundle => "bundle",
@@ -350,11 +355,19 @@ impl BindingSnapshot {
 				SKILL_TOOLS.to_vec()
 			};
 			for operation in support {
+				let key = QualifiedRef::builtin(&self.agent.registry_deployment, operation);
+				let key = if expected.contains_key(&key)
+					|| !matches!(operation, "capability_describe" | "capability_load")
+				{
+					key
+				} else {
+					QualifiedRef {
+						version: "1.0.0".into(),
+						..key
+					}
+				};
 				let binding = expected
-					.get_mut(&QualifiedRef::builtin(
-						&self.agent.registry_deployment,
-						operation,
-					))
+					.get_mut(&key)
 					.ok_or_else(|| Error::Invalid("snapshot lacks native Skill support".into()))?;
 				if binding.binding.alias.as_deref() != Some(operation) {
 					return Err(Error::Invalid(
@@ -367,11 +380,15 @@ impl BindingSnapshot {
 			}
 		}
 		let mut seen = BTreeSet::new();
-		// A Run admitted before #738 may still hold one; it grants nothing now.
+		// Runs admitted before #738 or ADR 0272 may still hold an external_service
+		// or retired `capability_unload` binding; neither grants anything now.
 		let saved_bindings = self
 			.bindings
 			.iter()
-			.filter(|binding| binding.definition.kind != "external_service")
+			.filter(|binding| {
+				binding.definition.kind != "external_service"
+					&& !super::is_retired_capability_unload(&binding.definition)
+			})
 			.collect::<Vec<_>>();
 		if saved_bindings.len() != expected.len() {
 			return Err(Error::Invalid(

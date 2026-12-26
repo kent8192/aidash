@@ -1,5 +1,5 @@
 -- Retires deferred exposure byte budgets (metadata_bytes, schema_bytes,
--- skill_bytes) and capability_unload (ADR 0263, #2299). PostgreSQL function
+-- skill_bytes) and capability_unload (ADR 0272, #2299). PostgreSQL function
 -- bodies and JSONB array rewrites with ordinality have no typed Reinhardt
 -- operations.
 SET LOCAL aidash.scope = 'deployment';
@@ -61,14 +61,6 @@ BEGIN
  copied := replace(original, 'FUNCTION public.aidash_agent_bindings_is_valid(', 'FUNCTION public.aidash_agent_before_exposure_retire_0138(');
  IF copied = original THEN RAISE EXCEPTION 'Agent contract header missing'; END IF;
  EXECUTE copied;
-
- IF to_regprocedure('public.aidash_descriptor_before_exposure_retire_0138(jsonb)') IS NOT NULL THEN
-  RAISE EXCEPTION 'descriptor contract backup already exists';
- END IF;
- original := pg_get_functiondef('public.aidash_descriptor_is_valid(jsonb)'::regprocedure);
- copied := replace(original, 'FUNCTION public.aidash_descriptor_is_valid(', 'FUNCTION public.aidash_descriptor_before_exposure_retire_0138(');
- IF copied = original THEN RAISE EXCEPTION 'descriptor contract header missing'; END IF;
- EXECUTE copied;
 END $$;
 
 CREATE OR REPLACE FUNCTION public.aidash_agent_bindings_is_valid(value jsonb) RETURNS boolean
@@ -81,14 +73,5 @@ BEGIN
   RETURN false;
  END IF;
  RETURN public.aidash_agent_before_exposure_retire_0138(value);
-EXCEPTION WHEN OTHERS THEN RETURN false;
-END $$;
-
-CREATE OR REPLACE FUNCTION public.aidash_descriptor_is_valid(value jsonb) RETURNS boolean
-LANGUAGE plpgsql IMMUTABLE STRICT AS $$
-BEGIN
- IF jsonb_typeof(value) IS DISTINCT FROM 'object' THEN RETURN false; END IF;
- IF value->>'operation' = 'capability_unload' THEN RETURN false; END IF;
- RETURN public.aidash_descriptor_before_exposure_retire_0138(value);
 EXCEPTION WHEN OTHERS THEN RETURN false;
 END $$;

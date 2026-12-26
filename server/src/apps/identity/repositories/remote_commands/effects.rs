@@ -850,7 +850,9 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 				)
 			})?;
 		let config: aidash_domain::registry::bindings::AgentBindings =
-			serde_json::from_value(agent.definition.config.clone())?;
+			aidash_domain::registry::bindings::AgentBindings::from_stored(
+				agent.definition.config.clone(),
+			)?;
 		if config.excludes_memory_tool(&pin.agent, &binding.identity.id) {
 			return Err(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::NotGranted,

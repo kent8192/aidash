@@ -458,8 +458,11 @@ impl DefinitionValidation {
 				)?;
 			}
 			"agent" => {
-				let input: aidash_domain::registry::bindings::AgentBindings =
-					serde_json::from_value(e.config.clone())?;
+				let input: aidash_domain::registry::bindings::AgentBindings = if stored {
+					aidash_domain::registry::bindings::AgentBindings::from_stored(e.config.clone())?
+				} else {
+					serde_json::from_value(e.config.clone())?
+				};
 				input.validate()?;
 				self.validate_plugin_servers(&input)?;
 			}
@@ -467,6 +470,12 @@ impl DefinitionValidation {
 				return Err(Error::Invalid(
 					"Tool registration requires a versioned Provider descriptor".into(),
 				));
+			}
+			"tool"
+				if stored && aidash_domain::registry::bindings::is_retired_capability_unload(e) =>
+			{
+				// Existing pre-0138 Tenant tool rows remain readable in storage (ADR 0272);
+				// new registration (`!stored`) and execution still refuse them.
 			}
 			"tool" => {
 				reject_deployment_secret(e.config.get("transport"))?;
@@ -715,7 +724,7 @@ impl DefinitionValidation {
 	}
 
 	/// `deferred@1`: the request carries Mandatory exposure, eager tools,
-	/// eager Skill blocks, and the initial unloaded capability index (ADR 0263).
+	/// eager Skill blocks, and the initial unloaded capability index (ADR 0272).
 	#[allow(clippy::too_many_arguments)]
 	fn deferred_headroom(
 		&self,

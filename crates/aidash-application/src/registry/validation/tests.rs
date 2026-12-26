@@ -69,7 +69,7 @@ fn deferred_registration_saves_headroom_by_leaving_deferred_skills_unloaded() {
 		.bound_prompt_headroom(&snapshot(deferred(), 10, 20_000, 200_000), &Value::Null)
 		.unwrap();
 	// Deferred registration counts only Mandatory, Eager, and the initial index,
-	// leaving the unloaded 20 KB Skill out of initial prompt headroom (ADR 0263).
+	// leaving the unloaded 20 KB Skill out of initial prompt headroom (ADR 0272).
 	assert!(headroom > legacy + 15_000, "{headroom} vs {legacy}");
 }
 

@@ -787,7 +787,7 @@ pub fn legacy_fixed_goal_entries(
 	Ok(old)
 }
 
-/// Keep the 1.0.0 exposure tool declarations (before ADR 0263 retired
+/// Keep the 1.0.0 exposure tool declarations (before ADR 0272 retired
 /// exposure budgets) available to upgraded Tenant Registries byte for byte.
 pub fn legacy_exposure_entries(
 	validation: &DefinitionValidation,

@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-/// Maximum JSON-escaped UTF-8 bytes for the unloaded capability index (ADR 0263).
+/// Maximum JSON-escaped UTF-8 bytes for the unloaded capability index (ADR 0272).
 pub const INDEX_BYTES: usize = 16_384;
 /// Results returned by one `capability_search` page.
 pub const SEARCH_PAGE_SIZE: usize = 16;
@@ -77,10 +77,7 @@ impl ExposurePolicy {
 			.iter()
 			.find(|definition| definition.identity == snapshot.agent)
 			.ok_or_else(|| Error::Invalid("snapshot lacks its Agent definition".into()))?;
-		Ok(
-			serde_json::from_value::<AgentBindings>(agent.definition.config.clone())?
-				.exposure_policy(),
-		)
+		Ok(AgentBindings::from_stored(agent.definition.config.clone())?.exposure_policy())
 	}
 
 	pub fn validate(&self) -> Result<()> {
@@ -272,7 +269,7 @@ pub struct Loaded {
 }
 
 /// Durable Exposure set changes of one Run, in load order.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExposureState {
 	pub loaded: Vec<Loaded>,
@@ -301,6 +298,60 @@ pub struct ExposureState {
 	/// for the rest of its life (ADR 0188).
 	#[serde(skip_serializing_if = "std::ops::Not::not")]
 	pub fallback: bool,
+}
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ExposureStateCompat {
+	loaded: Vec<Loaded>,
+	/// Retired in ADR 0272; tolerated on decode of pre-0138 persisted Runs.
+	unloaded_eager: BTreeSet<String>,
+	pending: Vec<PendingUpdateCompat>,
+	delivery: Option<ExposureDelivery>,
+	head: Option<HeadSnapshot>,
+	appended: Vec<Appended>,
+	head_generation: u32,
+	fallback: bool,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum PendingUpdateCompat {
+	Load(Loaded),
+	/// Retired in ADR 0272; dropped when resuming a pre-0138 persisted Run.
+	Unload {
+		#[allow(dead_code)]
+		alias: String,
+	},
+}
+impl<'de> Deserialize<'de> for ExposureState {
+	fn deserialize<D: serde::Deserializer<'de>>(
+		deserializer: D,
+	) -> std::result::Result<Self, D::Error> {
+		let compat = ExposureStateCompat::deserialize(deserializer)?;
+		let had_unloaded_eager = !compat.unloaded_eager.is_empty();
+		let mut state = Self {
+			loaded: compat.loaded,
+			pending: compat
+				.pending
+				.into_iter()
+				.filter_map(|update| match update {
+					PendingUpdateCompat::Load(loaded) => Some(ExposureUpdate::Load(loaded)),
+					PendingUpdateCompat::Unload { .. } => None,
+				})
+				.collect(),
+			delivery: compat.delivery,
+			head: compat.head,
+			appended: compat.appended,
+			head_generation: compat.head_generation,
+			fallback: compat.fallback,
+		};
+		// When a pre-0138 Run had withdrawn an Eager binding, dropping
+		// `unloaded_eager` restores it; rewrite the head once on in-history
+		// routes so the model receives the restored binding cleanly.
+		if had_unloaded_eager && state.in_history() && state.head.is_some() {
+			state.rewrite_head();
+		}
+		Ok(state)
+	}
 }
 fn is_zero(value: &u32) -> bool {
 	*value == 0
@@ -345,7 +396,7 @@ impl ExposureState {
 	}
 	/// Evict up to `count` oldest dynamically loaded capabilities (FIFO) during
 	/// emergency overflow recovery, keeping Mandatory and Eager bindings intact
-	/// (ADR 0263). Rewrites the head on in-history routes so the next retry
+	/// (ADR 0272). Rewrites the head on in-history routes so the next retry
 	/// drops earlier Exposure Entries.
 	pub fn evict_loaded(&mut self, count: usize) -> usize {
 		let dropped = count.min(self.loaded.len());
@@ -442,7 +493,7 @@ pub fn catalog(
 		.iter()
 		.find(|definition| definition.identity == snapshot.agent)
 		.ok_or_else(|| Error::Invalid("snapshot lacks its Agent definition".into()))?;
-	let config: AgentBindings = serde_json::from_value(agent.definition.config.clone())?;
+	let config: AgentBindings = AgentBindings::from_stored(agent.definition.config.clone())?;
 	let definitions = snapshot
 		.definitions
 		.iter()
@@ -485,6 +536,7 @@ pub fn catalog(
 		.filter(|binding| {
 			binding.excluded_reason.is_none()
 				&& binding.definition.kind == "tool"
+				&& !crate::registry::bindings::is_retired_capability_unload(&binding.definition)
 				&& !config.excludes_memory_tool(&snapshot.agent, &binding.identity.id)
 		})
 		.filter_map(|binding| {
@@ -830,7 +882,7 @@ impl ExposureSet {
 	}
 }
 
-/// The Exposure set and deterministic three-tier index of one request (ADR 0263).
+/// The Exposure set and deterministic three-tier index of one request (ADR 0272).
 pub fn select(catalog: &[Capability], state: &ExposureState) -> Selection {
 	select_with_index_limit(catalog, state, INDEX_BYTES)
 }
@@ -925,24 +977,34 @@ fn format_index(hidden: &[&Capability], limit: usize) -> (String, usize) {
 		return (index, 0);
 	}
 	// Tier 3: alias-only for all hidden capabilities; truncate only above `limit`.
+	let tier3 = hidden
+		.iter()
+		.map(|capability| format!("{} [{}]\n", capability.alias, capability.kind.as_str()))
+		.collect::<Vec<_>>();
+	if header_bytes + tier3.iter().map(|line| escaped_len(line)).sum::<usize>() <= limit {
+		let mut index = String::from(INDEX_HEADER);
+		for line in tier3 {
+			index.push_str(&line);
+		}
+		return (index, 0);
+	}
 	let mut index = String::from(INDEX_HEADER);
 	let mut used = header_bytes;
-	let reserve = escaped_len(&footer(hidden.len()));
-	for (position, capability) in hidden.iter().enumerate() {
-		let line = format!("{} [{}]\n", capability.alias, capability.kind.as_str());
-		let line_bytes = escaped_len(&line);
-		let footer_bytes = if position + 1 < hidden.len() {
-			reserve
+	for (position, line) in tier3.iter().enumerate() {
+		let line_bytes = escaped_len(line);
+		let remaining_after = tier3.len() - position - 1;
+		let footer_bytes = if remaining_after > 0 {
+			escaped_len(&footer(remaining_after))
 		} else {
 			0
 		};
 		if used + line_bytes + footer_bytes > limit {
-			let omitted = hidden.len() - position;
+			let omitted = tier3.len() - position;
 			index.push_str(&footer(omitted));
 			return (index, omitted);
 		}
 		used += line_bytes;
-		index.push_str(&line);
+		index.push_str(line);
 	}
 	(index, 0)
 }

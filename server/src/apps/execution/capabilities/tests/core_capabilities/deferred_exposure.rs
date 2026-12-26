@@ -16,7 +16,7 @@ use std::sync::{
 
 const DEFERRED: &str = "2.0.0";
 const LEGACY: &str = "2.0.1";
-/// Mandatory eager preinstalled Memory Lookup tools when Built-in Memory L0 is enabled (ADR 0241, ADR 0263).
+/// Mandatory eager preinstalled Memory Lookup tools when Built-in Memory L0 is enabled (ADR 0241, ADR 0272).
 const MEMORY_LOOKUP: [&str; 3] = ["memory_grep", "memory_list", "memory_read"];
 const MANDATORY: [&str; 7] = [
 	"capability_describe",

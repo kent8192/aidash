@@ -3437,7 +3437,11 @@ impl<'a> Executor<'a> {
 						}
 					}
 				}
-				if ! context. recovery.permits(&planning.shape) {
+				let last_retry_eviction = deferred
+					&& rejected.is_some()
+					&& context.recovery.retries_left() <= 1
+					&& !run.context.exposure.loaded.is_empty();
+				if !context.recovery.permits(&planning.shape) || last_retry_eviction {
 					if deferred && !run.context.exposure.loaded.is_empty() {
 						persist_recorded_inputs(store, run, token, &context).await?;
 						let count = if context.recovery.retries_left() <= 1 {
@@ -3460,7 +3464,7 @@ impl<'a> Executor<'a> {
 							return Ok(());
 						}
 					}
-					if rejected .as_ref().is_some_and(|r| !r.minimal()) {
+					if rejected.as_ref().is_some_and(|r| !r.minimal()) {
 						return Err(Error::Context(
 							context::recovery::Failure::ContextRetryExhausted,
 						));
@@ -7141,8 +7145,7 @@ fn deferred_exposure(run: &Run) -> Result<Option<&BindingSnapshot>> {
 		.iter()
 		.find(|definition| definition.identity == snapshot.agent)
 		.ok_or_else(|| Error::Invalid("snapshot lacks its Agent definition".into()))?;
-	let policy =
-		serde_json::from_value::<AgentBindings>(agent.definition.config.clone())?.exposure_policy();
+	let policy = AgentBindings::from_stored(agent.definition.config.clone())?.exposure_policy();
 	Ok(policy.is_deferred().then_some(snapshot))
 }
 /// Discoverable capabilities over the specifications dispatch advertises.

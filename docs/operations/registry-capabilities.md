@@ -193,7 +193,7 @@ records and errors are then exactly those of earlier releases, and
 }
 ```
 
-`deferred@1` accepts no other field (ADR 0263). Per-Agent `metadata_bytes`,
+`deferred@1` accepts no other field (ADR 0272). Per-Agent `metadata_bytes`,
 `schema_bytes`, and `skill_bytes` configuration caps are retired: the model's
 context window and provider request limits bound what fits, and on-demand
 loading keeps unused tool schemas and Skill bodies out of the initial request.
@@ -213,7 +213,7 @@ Eagerness affects only exposure, never authority.
 
 Normalization adds `capability_search`, `capability_describe` and
 `capability_load` as Required Bindings with canonical aliases; they cannot be
-removed. (`capability_unload` is retired under ADR 0263.) The implicit defaults
+removed. (`capability_unload` is retired under ADR 0272.) The implicit defaults
 replace `skill_list`, `skill_load` and `skill_read` with `skill_asset_read`.
 `remove_default` may name `skill_asset_read` only when no Skill Binding or Skill
 Source is bound, and cannot name the legacy Skill tools. The legacy Skill tools

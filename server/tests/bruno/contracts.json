@@ -46613,6 +46613,13 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "mandatory": {
+                "description": "`(alias, digest)` of every non-Journal Mandatory tool in the head,\nsorted by alias. Absent only in snapshots persisted before ADR 0272.",
+                "items": {
+                  "type": "array"
+                },
+                "type": ["array", "null"]
+              },
               "skills": {
                 "description": "Skills whose bodies the instructions carry, eager first.",
                 "items": {

@@ -85,7 +85,7 @@ pub fn definition_references(
 	};
 	match entry.kind.as_str() {
 		"agent" => {
-			let config: AgentBindings = serde_json::from_value(entry.config.clone())?;
+			let config: AgentBindings = AgentBindings::from_stored(entry.config.clone())?;
 			config.validate()?;
 			result.extend(
 				config
@@ -249,6 +249,21 @@ pub struct AgentBindings {
 	pub agent_plugin_settings: crate::agent_plugin::PluginSettings,
 }
 impl AgentBindings {
+	/// Decode an already-stored or snapshotted Agent configuration, ignoring
+	/// only the deferred exposure byte-cap keys retired in ADR 0272 while still
+	/// rejecting any other unknown field. New Agent registrations must use
+	/// strict `serde_json::from_value::<AgentBindings>`.
+	pub fn from_stored(mut value: Value) -> Result<Self> {
+		if let Some(exposure) = value.get_mut("exposure").and_then(Value::as_object_mut)
+			&& exposure.get("version").and_then(Value::as_str) == Some("deferred@1")
+		{
+			for retired in ["metadata_bytes", "schema_bytes", "skill_bytes"] {
+				exposure.remove(retired);
+			}
+		}
+		Ok(serde_json::from_value(value)?)
+	}
+
 	/// Lookup is the common prerequisite for navigation and semantic search. The
 	/// legacy recall tools follow it for every Agent; document reads and L0 use
 	/// [`Self::excludes_document_lookup`].
@@ -623,6 +638,56 @@ impl Entry {
 		}
 	}
 
+	// Preserve historical 1.0.0 exposure pins (including retired
+	// `capability_unload`) recorded in pre-0138 immutable Agent normalizations
+	// so persisted BindingSnapshots remain verifiable across rolling upgrades
+	// (ADR 0272).
+	fn pin_historical_exposure(
+		node: &str,
+		bindings: &mut Vec<NormalizedBinding>,
+		saved: &AgentNormalization,
+	) {
+		for id in ["aidash.capability_describe", "aidash.capability_load"] {
+			let saved_v1 = saved.bindings.iter().any(|item| {
+				item.origin == BindingOrigin::Required
+					&& item.binding.target.registry_deployment == node
+					&& item.binding.target.id == id
+					&& item.binding.target.version == "1.0.0"
+			});
+			if saved_v1
+				&& let Some(item) = bindings.iter_mut().find(|item| {
+					item.origin == BindingOrigin::Required
+						&& item.binding.target.registry_deployment == node
+						&& item.binding.target.id == id
+				}) {
+				item.binding.target.version = "1.0.0".into();
+			}
+		}
+		let unload = QualifiedRef {
+			registry_deployment: node.into(),
+			id: "aidash.capability_unload".into(),
+			version: "1.0.0".into(),
+		};
+		if saved
+			.bindings
+			.iter()
+			.any(|item| item.origin == BindingOrigin::Required && item.binding.target == unload)
+			&& !bindings.iter().any(|item| item.binding.target == unload)
+			&& let Some(index) = bindings.iter().position(|item| {
+				item.origin == BindingOrigin::Required
+					&& item.binding.target.registry_deployment == node
+					&& item.binding.target.id == "aidash.capability_load"
+			}) {
+			bindings.insert(
+				index + 1,
+				NormalizedBinding {
+					binding: Binding::tool(unload),
+					origin: BindingOrigin::Required,
+				},
+			);
+		}
+	}
+
 	pub fn normalize_agent(&mut self, node: &str) -> Result<()> {
 		if self.kind != "agent" {
 			if self.binding_normalization.is_some() {
@@ -643,7 +708,7 @@ impl Entry {
 		Ok(())
 	}
 	pub fn normalized_bindings(&self, node: &str) -> Result<Vec<NormalizedBinding>> {
-		let config: AgentBindings = serde_json::from_value(self.config.clone())?;
+		let config: AgentBindings = AgentBindings::from_stored(self.config.clone())?;
 		if let Some(saved) = &self.binding_normalization {
 			if saved.schema_version != BINDING_SCHEMA || saved.registry_deployment != node {
 				return Err(Error::Invalid(
@@ -659,6 +724,7 @@ impl Entry {
 						.normalize_mode(node, mode, previous_scratch_tools)
 						.is_ok_and(|mut expected| {
 							self.pin_discovery(&mut expected, Some(saved));
+							Self::pin_historical_exposure(node, &mut expected, saved);
 							upgraded(node, expected) == saved_bindings
 						})
 				})
@@ -746,6 +812,15 @@ fn upgraded(node: &str, mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedB
 		);
 	}
 	bindings
+}
+
+/// Whether `entry` is the retired built-in `capability_unload` tool (ADR 0272).
+/// Historical `BindingSnapshot` records from before migration 0138 may still
+/// hold it; closure verification, dispatch, and exposure skip it without failing.
+pub fn is_retired_capability_unload(entry: &Entry) -> bool {
+	entry.kind == "tool"
+		&& entry.config.get("transport").is_none_or(Value::is_null)
+		&& entry.config.get("operation").and_then(Value::as_str) == Some("capability_unload")
 }
 
 /// The Skill tool that `target` names, at the version that selects a pinned
@@ -1466,7 +1541,7 @@ impl BindingSnapshot {
 			return Err(Error::Invalid("snapshot root is not an Agent".into()));
 		}
 		let config: AgentBindings =
-			serde_json::from_value(agent_definition.definition.config.clone())?;
+			AgentBindings::from_stored(agent_definition.definition.config.clone())?;
 		config.validate()?;
 		self.validate_closure(&config, &definitions)?;
 		// An Agent cannot bind an Agent on another Node; work for one is handed
@@ -1638,12 +1713,16 @@ impl BindingSnapshot {
 							&& matches!(
 								binding.identity.version.as_str(),
 								"1.0.0" | "1.0.1" | "1.1.0"
-							)) || (*name == "human_request"
-						&& binding.identity
-							== QualifiedRef {
-								version: crate::tool::conductor::LOST_CALL_HUMAN_REQUEST.into(),
-								..identity
-							})) && binding.alias.as_deref() == Some(*name)
+							)) || (matches!(*name, "capability_describe" | "capability_load")
+						&& binding.identity.registry_deployment == identity.registry_deployment
+						&& binding.identity.id == identity.id
+						&& matches!(binding.identity.version.as_str(), "1.0.0" | "1.1.0"))
+						|| (*name == "human_request"
+							&& binding.identity
+								== QualifiedRef {
+									version: crate::tool::conductor::LOST_CALL_HUMAN_REQUEST.into(),
+									..identity
+								})) && binding.alias.as_deref() == Some(*name)
 				}) && binding.origin == BindingOrigin::Required
 					&& binding.excluded_reason.is_none()
 			}) {

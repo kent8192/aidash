@@ -182,6 +182,7 @@ struct State {
 	observation_extra: serde_json::Map<String, Value>,
 	/// Ordinary inference requests answered with a provider Context Overflow.
 	overflows: Mutex<u32>,
+	overflow_if_tool: Mutex<Option<&'static str>>,
 	summary_text: Mutex<Option<String>>,
 	/// Tool calls and provider activity the summarizer answers with.
 	summary_extras: (Vec<ToolCall>, Vec<Value>),
@@ -2166,6 +2167,17 @@ impl ModelProvider for Backend {
 		if self.0.stall_provider.load(Ordering::SeqCst) {
 			std::future::pending::<()>().await;
 		}
+		if let Some(forbidden) = *self.0.overflow_if_tool.lock().unwrap()
+			&& self
+				.0
+				.requests
+				.lock()
+				.unwrap()
+				.last()
+				.is_some_and(|req| req.tools.iter().any(|tool| tool.name == forbidden))
+		{
+			return Err(Error::ContextOverflow);
+		}
 		{
 			let mut overflows = self.0.overflows.lock().unwrap();
 			if *overflows > 0 {
@@ -2350,6 +2362,7 @@ fn fixture() -> Fixture {
 		fitting_denial: None,
 		observation_extra: serde_json::Map::new(),
 		overflows: Mutex::new(0),
+		overflow_if_tool: Mutex::new(None),
 		summary_text: Mutex::new(None),
 		summary_extras: (vec![], vec![]),
 		summary_truncations: Mutex::new(0),
@@ -8517,6 +8530,49 @@ async fn overflow_recovery_evicts_dynamically_loaded_capabilities_fifo_while_kee
 	assert!(tool_names(&requests[0]).contains(&"tool_05"));
 	assert!(!tool_names(&requests[1]).contains(&"tool_05"));
 	assert!(tool_names(&requests[1]).contains(&"tool_06"));
+	assert!(tool_names(&requests[1]).contains(&"eager_tool"));
+	assert!(tool_names(&requests[1]).contains(&"thread_read"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn overflow_recovery_evicts_loaded_capabilities_before_final_retry_even_when_history_also_compacts(
+	mut fixture: Fixture,
+) {
+	// Arrange: deferred Run with compactable history, a dynamically loaded tool,
+	// in-history delivery, and retry_limit = 1. The provider rejects any request
+	// still carrying the loaded tool schema and accepts the mandatory-only retry.
+	thinking_with_history(&mut fixture, 6);
+	deferred_agent(&mut fixture);
+	let catalog = deferred_catalog(&fixture).await;
+	let output = load_output(&catalog, &fixture.run, "tool_05");
+	let update: ExposureUpdate = serde_json::from_value(output["exposure_update"].clone()).unwrap();
+	fixture.run.context.exposure.apply(&update);
+	fixture.run.context.exposure.delivery = Some(exposure::ExposureDelivery::InHistory);
+	fixture.run.context.exposure.advance(&catalog);
+	assert_eq!(fixture.run.context.exposure.loaded.len(), 1);
+	let initial_generation = fixture.run.context.exposure.head_generation;
+
+	fixture.run.context.recovery.retry_limit = 1;
+	*fixture.backend.0.overflow_if_tool.lock().unwrap() = Some("tool_05");
+
+	// Act: initial overflow -> history compaction -> final-retry FIFO eviction -> retry succeeds.
+	for _ in 0..8 {
+		if fixture.run.phase() == RunPhase::Completed {
+			break;
+		}
+		advance_sources(&mut fixture).await.unwrap();
+	}
+
+	// Assert: Run completed in exactly original + 1 retry, loaded tool evicted before last retry,
+	// and Request Head rebased (`head_generation` incremented).
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert!(fixture.run.context.exposure.loaded.is_empty());
+	assert!(fixture.run.context.exposure.head_generation > initial_generation);
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 2, "expected original + 1 retry");
+	assert!(tool_names(&requests[0]).contains(&"tool_05"));
+	assert!(!tool_names(&requests[1]).contains(&"tool_05"));
 	assert!(tool_names(&requests[1]).contains(&"eager_tool"));
 	assert!(tool_names(&requests[1]).contains(&"thread_read"));
 }

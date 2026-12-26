@@ -1864,7 +1864,8 @@ impl ExecutionEnvironment for Environment<'_> {
 			.iter()
 			.find(|d| d.identity == snapshot.agent)
 		{
-			let config: AgentBindings = serde_json::from_value(agent.definition.config.clone())?;
+			let config: AgentBindings =
+				AgentBindings::from_stored(agent.definition.config.clone())?;
 			if config.excludes_document_lookup(&snapshot.agent) {
 				return Ok(None);
 			}

@@ -206,7 +206,7 @@ impl InputShape {
 			&& self.text_bytes < previous.text_bytes
 			&& self.projection != previous.projection;
 		// Emergency eviction of dynamically loaded capabilities shrinks the
-		// Request Head even after history compaction has nothing left to drop (ADR 0263).
+		// Request Head even after history compaction has nothing left to drop (ADR 0272).
 		let fewer_loaded = self.loaded_capabilities < previous.loaded_capabilities
 			&& self.text_bytes < previous.text_bytes
 			&& self.projection != previous.projection;

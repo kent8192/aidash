@@ -93,7 +93,8 @@ impl AgentConfig {
 			.iter()
 			.find(|d| d.identity == snapshot.agent)
 			.expect("validated Agent closure");
-		let input: AgentBindings = serde_json::from_value(definition.definition.config.clone())?;
+		let input: AgentBindings =
+			AgentBindings::from_stored(definition.definition.config.clone())?;
 		let mut result = Self::from_definition(input);
 		if let Some(selection) = &snapshot.task_model {
 			result.model = Some(selection.model.clone());

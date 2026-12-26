@@ -38,6 +38,15 @@ fn is_zero(value: &u64) -> bool {
 }
 
 impl Work {
+	/// Whether `holder` currently holds any open Ask obligation (including a
+	/// keyed Ask reassigned across a Topology Migration where the current graph
+	/// no longer has an incoming Ask or Pass route, ADR 0213 and ADR 0272).
+	pub fn has_open_ask(&self, holder: &str) -> bool {
+		self.pieces
+			.iter()
+			.any(|piece| piece.holder == holder && piece.asker.is_some())
+	}
+
 	/// Every text that this work carries. An empty one says that the holder has
 	/// already received it, so a caller must not fill it.
 	pub(crate) fn texts_mut(&mut self) -> impl Iterator<Item = &mut NoticeText> {
@@ -2261,7 +2270,7 @@ pub fn check_queue_replacement(
 
 /// Static role facts for one Participant in a Topology, used to narrow
 /// model-facing coordination ToolSpecs without breaking Request Head caching
-/// (ADR 0263).
+/// (ADR 0272).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TeamToolShape {
 	/// Participant can receive an Ask (directly or through a Pass transfer)
@@ -2292,7 +2301,7 @@ impl TeamToolShape {
 }
 
 /// Derive a Participant's static coordination-tool shape from its current
-/// Topology and whether its planned Task declares named results (ADR 0263).
+/// Topology and whether its planned Task declares named results (ADR 0272).
 pub fn tool_shape(doc: &Topology, id: &str, has_named_results: bool) -> TeamToolShape {
 	let slots = queued_slots(doc);
 	let own_slot = slots.iter().find(|slot| slot.members.contains(id));
