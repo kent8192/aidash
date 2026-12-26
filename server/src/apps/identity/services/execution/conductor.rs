@@ -1222,6 +1222,25 @@ impl WorkerAuthority {
 		} else {
 			None
 		};
+		// Image-hold recovery checks exact submitted files and read-backs against
+		// saved trees / live Pods outside any database transaction or lease.
+		let recovery_files = if !participant
+			&& f.store.image_hold_recovery_enabled()
+			&& matches!(
+				op,
+				aidash_domain::tool::conductor::BREAKER_RESUME
+					| "topology_apply"
+					| "task_plan_apply"
+			) {
+			self.with_lease_released(
+				&f.store,
+				run,
+				work_queues::migrate::prefetch_recovery_files(outside, f, run, op, &input, key),
+			)
+			.await?
+		} else {
+			work_queues::judge::storage::FetchedFiles::default()
+		};
 		let mut slot = self.access.write().await;
 		let lease = slot.active_mut()?;
 		lease.set_node(run.node.clone());
@@ -1289,7 +1308,17 @@ impl WorkerAuthority {
 					)
 					.await
 				}
-				Ok(None) => match invoke(&mut access, f, local, op, input.clone(), key).await {
+				Ok(None) => match invoke_with_recovery_files(
+					&mut access,
+					f,
+					local,
+					op,
+					input.clone(),
+					&recovery_files,
+					key,
+				)
+				.await
+				{
 					Ok(output) if recorded => {
 						let key = call_receipt_key(key);
 						record_receipt(&mut access, local, op, &input, &key, output).await
@@ -1513,6 +1542,19 @@ pub(super) async fn invoke(
 	run: &Run,
 	op: &str,
 	input: Value,
+	key: &str,
+) -> Result<Value> {
+	let no_recovery_files = work_queues::judge::storage::FetchedFiles::default();
+	invoke_with_recovery_files(access, f, run, op, input, &no_recovery_files, key).await
+}
+
+async fn invoke_with_recovery_files(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	op: &str,
+	input: Value,
+	recovery_files: &work_queues::judge::storage::FetchedFiles,
 	key: &str,
 ) -> Result<Value> {
 	let thread = access.thread(run.thread_id).await?;
@@ -1772,7 +1814,9 @@ pub(super) async fn invoke(
 		"queue_wave_read" => {
 			return work_queues::deliveries::conductor_wave(access, run, &input).await;
 		}
-		"task_plan_apply" => return plan::apply(access, f, run, input, key).await,
+		"task_plan_apply" => {
+			return plan::apply(access, f, run, input, recovery_files, key).await;
+		}
 		"task_plan_read" => {
 			return Ok(serde_json::to_value(
 				Box::pin(plan::view_for_conductor(access, run.thread_id)).await?,
@@ -1798,7 +1842,7 @@ pub(super) async fn invoke(
 		}
 		aidash_domain::tool::conductor::BREAKER_RESUME => {
 			hold_card(access, run).await?;
-			return resume_queue(access, run, &input, key).await;
+			return resume_queue(access, f, run, &input, recovery_files, key).await;
 		}
 		op if aidash_domain::tool::conductor::DECISION_TOOLS.contains(&op) => {
 			hold_card(access, run).await?;
@@ -1832,7 +1876,8 @@ pub(super) async fn invoke(
 		}
 		_ => TeamCall::Tool(op),
 	};
-	team_operation(access, f, run, &task, call, input, key).await
+	team_operation_with_recovery_files(access, f, run, &task, call, input, recovery_files, key)
+		.await
 }
 
 /// Take the head that [`requests::settle_call`] needs at the end of the call
@@ -1950,10 +1995,31 @@ async fn named_team(access: &mut Access, run: &Run, team: Uuid, queue: &str) -> 
 /// looks in its own team and in the teams its Task Plan started. A refusal, such
 /// as a third hold that waits for a person or a name that two teams share, returns
 /// as a result the Conductor reads rather than an error.
-async fn resume_queue(access: &mut Access, run: &Run, input: &Value, key: &str) -> Result<Value> {
+async fn resume_queue(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	input: &Value,
+	recovery_files: &work_queues::judge::storage::FetchedFiles,
+	key: &str,
+) -> Result<Value> {
 	let queue = input["queue"]
 		.as_str()
 		.ok_or_else(|| Error::ToolRefused(CallRefusal::WorkQueueNameMissing.refused()))?;
+	let op = aidash_domain::tool::conductor::BREAKER_RESUME;
+	let signature = crate::registry::digest(&json!([run.id, op, input]));
+	if let Some(output) = crate::apps::execution::models::subnodes::SubnodeOperationReceipt::replay(
+		&mut **access.tx,
+		&access.identity.tenant,
+		run.id,
+		key,
+		&signature,
+	)
+	.await?
+	{
+		return Ok(output);
+	}
+	let call_key = key;
 	let key = format!("breaker-resume:{key}");
 	let refused = |reason: String| {
 		let refusal = aidash_domain::coordination::Refusal::QueueResumeRefused {
@@ -1968,6 +2034,19 @@ async fn resume_queue(access: &mut Access, run: &Run, input: &Value, key: &str) 
 		Err(Error::Conflict(reason)) => return refused(reason),
 		Err(err) => return Err(err),
 	};
+	if let Some(output) = Box::pin(work_queues::image_recovery::resume(
+		access,
+		f,
+		run,
+		&state,
+		queue,
+		recovery_files,
+		&key,
+	))
+	.await?
+	{
+		return record_receipt(access, run, op, input, call_key, output).await;
+	}
 	match work_queues::resume_breaker(
 		&mut **access.tx,
 		&mut state,
@@ -2117,6 +2196,61 @@ pub(super) enum TeamCall<'a> {
 	Handoff,
 }
 
+/// Shared revision, queue-mapping, stale-reason, and request-justification
+/// checks for `topology_apply`, invoked both during read-only pre-transaction
+/// storage prefetch and again on commit inside
+/// [`team_operation_with_recovery_files`].
+async fn validate_topology_apply_against_saved(
+	access: &mut Access,
+	run: &Run,
+	old: &Saved,
+	doc: &Topology,
+	input: &Value,
+	same_document: bool,
+	resolution: Option<&requests::resolution::Resolution>,
+) -> Result<Option<Violation>> {
+	if input["revision"].as_i64() != Some(old.revision) {
+		return Err(Error::Conflict("The Topology revision changed.".into()));
+	}
+	if !same_document {
+		// Report a correctable mapping error before starting any handoff.
+		// sync_queues repeats this check against the locked runtime.
+		if let Some(violation) = migration::queue_violation(old, doc) {
+			return Ok(Some(violation));
+		}
+		if let Some(path) = topology::team::stale_reason(&old.document, doc) {
+			return Err(Error::ToolRefused(
+				TeamToolRefusal::WhyNotRewritten {
+					words: path.to_string(),
+				}
+				.refused(),
+			));
+		}
+		let resolved_request = resolution.is_some_and(requests::resolution::Resolution::justifies);
+		if input["request"].is_null() {
+			if input["migration"].is_null() && !resolved_request {
+				return Err(Error::ToolRefused(
+					TeamToolRefusal::RequestOrEvidenceMissing.refused(),
+				));
+			}
+		} else if !resolution.is_some_and(requests::resolution::Resolution::request_is_id) {
+			let request = input["request"]
+				.as_str()
+				.and_then(|v| v.parse::<Uuid>().ok())
+				.ok_or_else(|| Error::ToolRefused(TeamToolRefusal::RequestMissing.refused()))?;
+			if teams::request_message(access, run.thread_id, request)
+				.await?
+				.is_none()
+			{
+				return Err(Error::ToolRefused(
+					TeamToolRefusal::RequestUnavailable.refused(),
+				));
+			}
+		}
+	}
+	Ok(None)
+}
+
 pub(super) async fn team_operation(
 	access: &mut Access,
 	f: &Federation,
@@ -2124,6 +2258,22 @@ pub(super) async fn team_operation(
 	task: &aidash_domain::Task,
 	call: TeamCall<'_>,
 	input: Value,
+	key: &str,
+) -> Result<Value> {
+	let no_recovery_files = work_queues::judge::storage::FetchedFiles::default();
+	team_operation_with_recovery_files(access, f, run, task, call, input, &no_recovery_files, key)
+		.await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn team_operation_with_recovery_files(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	task: &aidash_domain::Task,
+	call: TeamCall<'_>,
+	input: Value,
+	recovery_files: &work_queues::judge::storage::FetchedFiles,
 	key: &str,
 ) -> Result<Value> {
 	let op = match &call {
@@ -2221,51 +2371,18 @@ pub(super) async fn team_operation(
 	};
 	if op == "topology_apply"
 		&& let Some(old) = &saved
+		&& let Some(violation) = validate_topology_apply_against_saved(
+			access,
+			run,
+			old,
+			&doc,
+			&input,
+			same_document,
+			resolution.as_ref(),
+		)
+		.await?
 	{
-		if input["revision"].as_i64() != Some(old.revision) {
-			return Err(Error::Conflict("The Topology revision changed.".into()));
-		}
-		if !same_document {
-			// Report a correctable mapping error before starting any handoff.
-			// sync_queues repeats this check against the locked runtime.
-			if let Some(violation) = migration::queue_violation(old, &doc) {
-				return Ok(json!({"violations":[violation]}));
-			}
-			if let Some(path) = topology::team::stale_reason(&old.document, &doc) {
-				return Err(Error::ToolRefused(
-					TeamToolRefusal::WhyNotRewritten {
-						words: path.to_string(),
-					}
-					.refused(),
-				));
-			}
-			let resolved_request = resolution
-				.as_ref()
-				.is_some_and(requests::resolution::Resolution::justifies);
-			if input["request"].is_null() {
-				if input["migration"].is_null() && !resolved_request {
-					return Err(Error::ToolRefused(
-						TeamToolRefusal::RequestOrEvidenceMissing.refused(),
-					));
-				}
-			} else if !resolution
-				.as_ref()
-				.is_some_and(requests::resolution::Resolution::request_is_id)
-			{
-				let request = input["request"]
-					.as_str()
-					.and_then(|v| v.parse::<Uuid>().ok())
-					.ok_or_else(|| Error::ToolRefused(TeamToolRefusal::RequestMissing.refused()))?;
-				if teams::request_message(access, run.thread_id, request)
-					.await?
-					.is_none()
-				{
-					return Err(Error::ToolRefused(
-						TeamToolRefusal::RequestUnavailable.refused(),
-					));
-				}
-			}
-		}
+		return Ok(json!({"violations":[violation]}));
 	}
 	let update = if let TeamCall::PlaybookApply { mut record, legacy } = call
 		&& let [reference] = record.items.as_slice()
@@ -2343,7 +2460,7 @@ pub(super) async fn team_operation(
 	match resolution {
 		Some(resolution) if output["revision"].is_number() => {
 			resolution
-				.finish_topology_apply(access, f, run, &input, key, output)
+				.finish_topology_apply(access, f, run, &input, recovery_files, key, output)
 				.await
 		}
 		_ => Ok(output),
