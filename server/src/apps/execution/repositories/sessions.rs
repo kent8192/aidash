@@ -125,7 +125,8 @@ async fn ensure_area_row(
 	constraints: Value,
 ) -> NativeResult<NativeArea> {
 	let new_area_id = Uuid::new_v4();
-	crate::database::native::query(
+	let inserted = crate::database::native::query(
+		// orm-query-exception: ON CONFLICT preserves the original Working Area and its constraints.
 		&Query::insert()
 			.into_table(Alias::new("core_execution_scopes"))
 			.columns(
@@ -164,23 +165,29 @@ async fn ensure_area_row(
 	.bind(owner)
 	.bind(&constraints)
 	.execute(&mut **access.tx)
-	.await?;
+	.await?
+	.rows_affected();
 
 	// The row is locked by its ID, as everywhere else, so that a later lock of the same
 	// Area in this transaction is recognized as one it already holds (ADR 0256).
 	let unavailable = || crate::Error::NotFound("area unavailable".into());
-	let id = CoreExecutionScopes::objects()
-		.filter(CoreExecutionScopes::field_tenant().eq(access.identity.tenant.as_str()))
-		.filter(CoreExecutionScopes::field_thread_id().eq(thread))
-		.filter(CoreExecutionScopes::field_agent_id().eq(agent_id))
-		.filter(CoreExecutionScopes::field_home_node().eq(home))
-		.filter(CoreExecutionScopes::field_owner().eq(owner))
-		.all_with_executor(&mut **access.tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?
-		.pop()
-		.ok_or_else(unavailable)?
-		.id;
+	let id = if inserted == 1 {
+		new_area_id
+	} else {
+		// A concurrent winner may only be visible to the next statement.
+		CoreExecutionScopes::objects()
+			.filter(CoreExecutionScopes::field_tenant().eq(access.identity.tenant.as_str()))
+			.filter(CoreExecutionScopes::field_thread_id().eq(thread))
+			.filter(CoreExecutionScopes::field_agent_id().eq(agent_id))
+			.filter(CoreExecutionScopes::field_home_node().eq(home))
+			.filter(CoreExecutionScopes::field_owner().eq(owner))
+			.all_with_executor(&mut **access.tx)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?
+			.pop()
+			.ok_or_else(unavailable)?
+			.id
+	};
 	locked_area(
 		&mut **access.tx,
 		&select("core_execution_scopes")
@@ -750,3 +757,6 @@ async fn request(access: &mut Access, key: Uuid) -> NativeResult<Option<(String,
 pub(crate) async fn recorded(access: &mut Access, key: Uuid) -> NativeResult<Option<Value>> {
 	Ok(request(access, key).await?.map(|(_, result)| result))
 }
+
+#[cfg(test)]
+mod tests;
