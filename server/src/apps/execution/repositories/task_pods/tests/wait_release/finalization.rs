@@ -272,7 +272,11 @@ async fn purge_reserves_checkpoint_cascade_before_removing_the_volume(
 	.await;
 	let purge = || async {
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await?;
-		purge_space(&mut tx, "acme", rig.space).await?;
+		if let Err(error) = purge_space(&mut tx, "acme", rig.space).await {
+			// The next NOWAIT probe must not race a rollback on pool return.
+			tx.rollback().await?;
+			return Err(error);
+		}
 		tx.commit().await?;
 		Ok::<(), Error>(())
 	};

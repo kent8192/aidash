@@ -3294,6 +3294,10 @@ async fn an_unfinished_reading_goes_on_at_once(
 	let source = json!({"kind":"drive","node":"able-oak-abcd1234","path":"books/book.pdf"});
 	// Both readers are on the Pass route every item takes.
 	let mut team = ocr_topology();
+	for index in [1, 2] {
+		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
+		team["participants"][index]["model"] = json!("page-model@1.0.0");
+	}
 	team["threads"][1]["ask"] = json!([]);
 	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
 	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
@@ -3336,6 +3340,7 @@ async fn an_unfinished_reading_goes_on_at_once(
 		);
 	}
 	let (s, _shared) = open(&fixture, script).await;
+	super::topology::register_image_reader(&s).await;
 	let readers = || async {
 		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
 		runs.retain(|run| run.context.is_independent_reading());
@@ -3391,6 +3396,10 @@ async fn a_reply_waits_until_the_successors_own_reading_is_committed(
 ) {
 	let source = json!({"kind":"drive","node":"able-oak-abcd1234","path":"books/book.pdf"});
 	let mut team = ocr_topology();
+	for index in [1, 2] {
+		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
+		team["participants"][index]["model"] = json!("page-model@1.0.0");
+	}
 	team["threads"][1]["ask"] = json!([]);
 	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
 	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
@@ -3446,6 +3455,7 @@ async fn a_reply_waits_until_the_successors_own_reading_is_committed(
 		],
 	);
 	let (s, shared) = open(&fixture, script).await;
+	super::topology::register_image_reader(&s).await;
 	let readers = || async {
 		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
 		runs.retain(|run| run.context.is_independent_reading());

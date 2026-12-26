@@ -918,7 +918,10 @@ function Dashboard({
     setError("");
     setSelection(value);
   };
-  const submit = async (request: () => Promise<unknown>): Promise<boolean> => {
+  const submit: import("./forms").Submit = async (
+    request,
+    onSuccess = "close",
+  ) => {
     if (busyRef.current) return false;
     busyRef.current = true;
     setBusy(true);
@@ -977,12 +980,12 @@ function Dashboard({
         const id = (result as { id?: string })?.id;
         if (id) go("collaboration", { channel: id });
       } else {
-        // The request has succeeded, so the dialog closes now and the
+        // The request has succeeded, so the
         // dashboard refreshes behind it. A full refresh can take seconds,
         // longest right after an answer resumes a Run.
         void client.invalidateQueries();
       }
-      setSelection(null);
+      if (onSuccess === "close") setSelection(null);
       return true;
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
