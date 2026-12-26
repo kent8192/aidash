@@ -1285,8 +1285,9 @@ async fn resumed_finalization_discards_a_paid_verdict_after_the_goal_is_restored
 		.lock()
 		.unwrap()
 		.push_back(r#"{"verdict":"met","reason":"Reviewed."}"#.into());
-	*fixture.backend.0.complete_error.lock().unwrap() =
-		Some(Error::Unavailable("worker stopped before publication".into()));
+	*fixture.backend.0.complete_error.lock().unwrap() = Some(Error::Unavailable(
+		"worker stopped before publication".into(),
+	));
 	advance_sources(&mut fixture).await.unwrap();
 	assert!(matches!(
 		advance_sources(&mut fixture).await,

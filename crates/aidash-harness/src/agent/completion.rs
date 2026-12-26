@@ -21,7 +21,11 @@ use aidash_domain::{
 	tool::ToolContract,
 };
 
-async fn goal_changed(home: &dyn ExecutionHome, goal: &str, revision: GoalRevision) -> Result<bool> {
+async fn goal_changed(
+	home: &dyn ExecutionHome,
+	goal: &str,
+	revision: GoalRevision,
+) -> Result<bool> {
 	let (task, current) = home.task_for_judgment().await?;
 	Ok(task.goal.as_deref() != Some(goal) || current != revision)
 }
