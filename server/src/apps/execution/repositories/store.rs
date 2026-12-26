@@ -3533,11 +3533,7 @@ impl Store {
 				.report
 				.extend(aidash_domain::unassigned::abandoned_report(&given_up));
 		}
-		let unresolved: bool = {
-			let query_bind_1 = id;
-			crate::database::native::query_scalar(&reinhardt::query::Query::select().expr(SimpleExpr::CustomWithExpr("(EXISTS(SELECT 1 FROM tasks WHERE parent_id = ? AND NOT status IN ('COMPLETED', 'ABANDONED')))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()])).to_string(reinhardt::query::PostgresQueryBuilder)).scalar_one(&mut **tx).await?
-		};
-		if unresolved {
+		if TaskRecord::unfinished_children(tx.as_mut(), id).await? {
 			return Err(Error::Conflict("task has unresolved children".into()));
 		}
 		if let Some((run_id, through_seq)) = remote_run_fence {

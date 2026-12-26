@@ -1926,6 +1926,48 @@ async fn abandon_across_a_crash(database: DatabaseFixture, run: Record) {
 		.unwrap();
 	assert_eq!(abandoned_early, vec![early.id]);
 
+	// A recovering caller cannot skip the unresolved child by submitting a
+	// completed transition directly, even after another child was abandoned.
+	let attempt = AttemptId::for_run(run_id, 0);
+	let transition = TerminalTransition::from_settlement(
+		SettlementRecord::new(
+			SettlementId::for_attempt(attempt),
+			SettlementOutcome::RunAttempt {
+				task_id: parent.id,
+				run_id,
+				attempt_id: attempt,
+				disposition: RunDisposition::Completed { verdict_ref: None },
+			},
+			vec![],
+			vec![],
+			vec![],
+			None,
+			Utc::now(),
+		)
+		.unwrap(),
+	)
+	.unwrap();
+	let fence = TerminalFence {
+		task_id: parent.id,
+		task_revision: store.task(&acme, parent.id).await.unwrap().revision,
+		run_revision: Some(store.run(&acme, run_id).await.unwrap().revision),
+	};
+	let repository = SettlementRepository {
+		store: store.clone(),
+	};
+	assert!(matches!(
+		repository.settle(&acme, &transition, &fence).await,
+		Err(aidash_application::Error::Conflict(reason)) if reason == "task has unresolved children"
+	));
+	assert_eq!(
+		store.task(&acme, parent.id).await.unwrap().status,
+		TaskStatus::Running
+	);
+	assert_eq!(
+		store.task(&acme, late.id).await.unwrap().status,
+		TaskStatus::Open
+	);
+
 	// Worker crashes and loses early_abandoned_tasks; completion arrives with plain "Done."
 	// and only `late.id` in the completion-time abandon list.
 	let completion = aidash_domain::deliverable::Completion::new(
