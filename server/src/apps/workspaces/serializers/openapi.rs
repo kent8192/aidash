@@ -524,6 +524,12 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		200,
 		"application/json",
 	)?;
+	contracts.response::<_, super::management::TaskCreateError>(
+		document,
+		views::management::task_create,
+		400,
+		"application/json",
+	)?;
 	contracts.request::<_, NewTask>(document, views::management::task_create)?;
 	contracts.path(document, views::management::task_create, &["Uuid"])?;
 	contracts.response::<_, Task>(
