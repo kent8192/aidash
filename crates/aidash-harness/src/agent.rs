@@ -3398,7 +3398,8 @@ impl<'a> Executor<'a> {
                             Err(Error::Context(context::recovery::Failure::SummaryInvalid))
 								if rejected.is_some()
 									&& planning.shape.media.is_empty()
-									&& !context.recovery.permits(&planning.shape) =>
+									&& !context.recovery.permits(&planning.shape)
+									&& !(deferred && !run.context.exposure.loaded.is_empty()) =>
 							{
 								return Err( Error::Context(
 									context::recovery::Failure::SummaryInvalid,
