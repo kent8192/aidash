@@ -538,6 +538,18 @@ async fn a_full_state_volume_only_delays_how_an_operation_ends() {
 			http_exchange(addr, "POST", "/v2/document-jobs", Some(&chunk1)).await
 		});
 		held.reached(&mut worker).await;
+
+		// Simulate a concurrent replay arriving while Pause::Verify is held:
+		// it sees status="running" (no disk_wait_reason) so a Server caller
+		// clears dispatch_pending and switches to poll-only GET reconciliation.
+		if at == Pause::Verify {
+			let (ov_status, ov_body) =
+				http_exchange(addr, "POST", "/v2/document-jobs", Some(&chunk0)).await;
+			assert_eq!(ov_status, 200, "{ov_body}");
+			assert_eq!(ov_body["status"], "running", "{ov_body}");
+			assert!(ov_body.get("disk_wait_reason").is_none(), "{ov_body}");
+		}
+
 		FULL.lock().unwrap().insert(root.path().into());
 		drop(held);
 
@@ -580,31 +592,22 @@ async fn a_full_state_volume_only_delays_how_an_operation_ends() {
 			expected_before_free
 		);
 
-		// Once disk room returns, settlement / retry succeeds with exactly one execution.
+		// Once disk room returns, poll-only GET (with ZERO additional POSTs)
+		// observes completion from the Runner's own background continuation,
+		// executing the sandbox exactly once for both Pause::Verify and Pause::Settle.
 		FULL.lock().unwrap().remove(root.path());
-		let settled = if at == Pause::Verify {
-			let (ok_status, ok_body) = timeout(
-				Duration::from_secs(10),
-				http_exchange(addr, "POST", "/v2/document-jobs", Some(&chunk0)),
-			)
-			.await
-			.expect("retry POST timed out after disk freed");
-			assert_eq!(ok_status, 200, "{ok_body}");
-			ok_body
-		} else {
-			timeout(Duration::from_secs(10), async {
-				loop {
-					let (s, body) = http_exchange(addr, "GET", &job_path, None).await;
-					assert_eq!(s, 200, "{body}");
-					if body["termination_confirmed"] == true {
-						break body;
-					}
-					tokio::time::sleep(Duration::from_millis(100)).await;
+		let settled = timeout(Duration::from_secs(10), async {
+			loop {
+				let (s, body) = http_exchange(addr, "GET", &job_path, None).await;
+				assert_eq!(s, 200, "{body}");
+				if body["termination_confirmed"] == true {
+					break body;
 				}
-			})
-			.await
-			.expect("background settler did not finish after disk freed")
-		};
+				tokio::time::sleep(Duration::from_millis(100)).await;
+			}
+		})
+		.await
+		.expect("background disk-wait continuation did not finish after disk freed");
 		assert_eq!(settled["status"], "completed", "{settled}");
 		assert_eq!(settled["termination_confirmed"], true, "{settled}");
 		assert!(settled.get("disk_wait_reason").is_none(), "{settled}");
@@ -613,9 +616,15 @@ async fn a_full_state_volume_only_delays_how_an_operation_ends() {
 			1,
 			"operation must execute exactly once"
 		);
-		let (final_status, final_get) = http_exchange(addr, "GET", &job_path, None).await;
-		assert_eq!(final_status, 200);
-		assert_eq!(final_get, settled);
+		let (post_status, post_get) =
+			http_exchange(addr, "POST", "/v2/document-jobs", Some(&chunk0)).await;
+		assert_eq!(post_status, 200);
+		assert_eq!(post_get, settled);
+		assert_eq!(
+			kube.executions.load(std::sync::atomic::Ordering::SeqCst),
+			1,
+			"post-settlement replay must not re-execute"
+		);
 
 		server.abort();
 	}

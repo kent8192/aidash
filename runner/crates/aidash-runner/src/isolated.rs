@@ -808,9 +808,12 @@ impl Controller {
 
 			let mut needs_verify = false;
 			if chunk.is_some()
-				&& let Some(crate::controller::IsolatedDiskWait::Settling { reason }) =
-					self.isolated_disk_wait.lock().unwrap().get(&op).cloned()
+				&& let Some(wait) = self.isolated_disk_wait.lock().unwrap().get(&op).cloned()
 			{
+				let reason = match wait {
+					crate::controller::IsolatedDiskWait::BeginWork { reason }
+					| crate::controller::IsolatedDiskWait::Settling { reason } => reason,
+				};
 				return Err(refusal(
 					StatusCode::INSUFFICIENT_STORAGE,
 					ExecutionPodErrorCode::RunnerDiskFull,
@@ -837,15 +840,6 @@ impl Controller {
 					persist(&record_path, &record)?;
 					needs_verify = true;
 				}
-			} else if record["status"] == "verifying" && chunk.is_some() {
-				let mut waits = self.isolated_disk_wait.lock().unwrap();
-				if matches!(
-					waits.get(&op),
-					Some(crate::controller::IsolatedDiskWait::BeginWork { .. })
-				) {
-					waits.remove(&op);
-					needs_verify = true;
-				}
 			}
 			if !needs_verify {
 				let wait = self.isolated_disk_wait.lock().unwrap().get(&op).cloned();
@@ -863,6 +857,10 @@ impl Controller {
 		.await
 		.map_err(|_| unavailable())?;
 
+		let origin = Origin {
+			tenant: usage_tenant,
+			digest,
+		};
 		let refused = match self.begin_work(op, &record_path, &verified).await {
 			Err(full) if *full.code() == ExecutionPodErrorCode::RunnerDiskFull => {
 				self.isolated_disk_wait.lock().unwrap().insert(
@@ -871,6 +869,56 @@ impl Controller {
 						reason: full.message().to_owned(),
 					},
 				);
+				let controller = self.clone();
+				let bg_path = record_path.clone();
+				tokio::spawn(async move {
+					loop {
+						sleep(SPACE_RETRY).await;
+						match controller.begin_work(op, &bg_path, &verified).await {
+							Err(still_full)
+								if *still_full.code() == ExecutionPodErrorCode::RunnerDiskFull =>
+							{
+								controller.isolated_disk_wait.lock().unwrap().insert(
+									op,
+									crate::controller::IsolatedDiskWait::BeginWork {
+										reason: still_full.message().to_owned(),
+									},
+								);
+							}
+							Ok(Some(_)) | Err(_) => {
+								controller.isolated_disk_wait.lock().unwrap().remove(&op);
+								return;
+							}
+							Ok(None) => {
+								controller.isolated_disk_wait.lock().unwrap().remove(&op);
+								break;
+							}
+						}
+					}
+					let outcome = controller.run_isolated_ephemeral(op, work, origin).await;
+					loop {
+						match controller
+							.settle_work(op, sid, &bg_path, outcome.as_ref())
+							.await
+						{
+							Err(still_full)
+								if *still_full.code() == ExecutionPodErrorCode::RunnerDiskFull =>
+							{
+								controller.isolated_disk_wait.lock().unwrap().insert(
+									op,
+									crate::controller::IsolatedDiskWait::Settling {
+										reason: still_full.message().to_owned(),
+									},
+								);
+								sleep(SPACE_RETRY).await;
+							}
+							_ => {
+								controller.isolated_disk_wait.lock().unwrap().remove(&op);
+								break;
+							}
+						}
+					}
+				});
 				return Err(full);
 			}
 			begun => begun?,
@@ -879,36 +927,7 @@ impl Controller {
 			return Ok(receipt);
 		}
 
-		let origin = Origin {
-			tenant: usage_tenant,
-			digest,
-		};
-		let outcome = match self.ephemeral(op, work, Some(origin)).await {
-			Ok(value) => Some(value),
-			Err(failure) => {
-				let error = match failure.downcast_ref::<DocumentFailure>() {
-					Some(cause) => json!({"code": cause.code, "message": cause.message}),
-					None => json!({
-						"code": "SANDBOX_FAILED",
-						"message": "The isolated sandbox did not complete the operation",
-					}),
-				};
-				let retired = self.retire_isolated(op).await.is_ok();
-				if retired {
-					Some(json!({
-						"status": "failed",
-						"stdout": "",
-						"truncated": false,
-						"writer_frozen": false,
-						"termination_confirmed": true,
-						"files": [],
-						"error": error,
-					}))
-				} else {
-					None
-				}
-			}
-		};
+		let outcome = self.run_isolated_ephemeral(op, work, origin).await;
 		match self
 			.settle_work(op, sid, &record_path, outcome.as_ref())
 			.await
@@ -949,6 +968,34 @@ impl Controller {
 				Err(full)
 			}
 			settled => settled,
+		}
+	}
+	async fn run_isolated_ephemeral(&self, op: Uuid, work: Profile, origin: Origin) -> Option<V> {
+		match self.ephemeral(op, work, Some(origin)).await {
+			Ok(value) => Some(value),
+			Err(failure) => {
+				let error = match failure.downcast_ref::<DocumentFailure>() {
+					Some(cause) => json!({"code": cause.code, "message": cause.message}),
+					None => json!({
+						"code": "SANDBOX_FAILED",
+						"message": "The isolated sandbox did not complete the operation",
+					}),
+				};
+				let retired = self.retire_isolated(op).await.is_ok();
+				if retired {
+					Some(json!({
+						"status": "failed",
+						"stdout": "",
+						"truncated": false,
+						"writer_frozen": false,
+						"termination_confirmed": true,
+						"files": [],
+						"error": error,
+					}))
+				} else {
+					None
+				}
+			}
 		}
 	}
 	/// Record that the work of a verified input begins, or answer the receipt of
