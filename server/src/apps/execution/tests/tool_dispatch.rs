@@ -15,7 +15,7 @@ mod personal_credentials;
 
 use aidash_application::tenancy::TenancyScope;
 use aidash_application::tenant_secrets::{Put, SecretCallGrant, SecretCalls, SecretRoute};
-use aidash_domain::agent_result::{AgentResult, AgentStatus};
+use aidash_domain::agent_result::{AgentResult, AgentStatus, outside_body};
 use aidash_server::{
 	domain::{NewTask, Run},
 	federation::Home,
@@ -257,7 +257,7 @@ async fn an_http_tool_sends_its_tenant_secret_as_a_bearer_only_to_its_endpoint(
 		.call(&moved, json!({"order":"o-2"}), "secret-call-2")
 		.await;
 	// Assert
-	assert_eq!(result, json!({"done":true}));
+	assert_eq!(result, outside_body(json!({"done":true})));
 	let call = &server.calls_to("/effect").all()[0];
 	assert_eq!(call.headers["authorization"], format!("Bearer {CANARY}"));
 	assert_eq!(call.headers["idempotency-key"], "secret-call-1");
@@ -721,9 +721,10 @@ async fn mcp_outcomes_split_failed_not_delivered_and_uncertain_calls(
 			.unwrap()
 			.contains("lookup refused this query")
 	);
+	// Code -32000 does not say the request was not run, and the tool is unsafe to replay.
 	assert_eq!(
 		told(&value),
-		(AgentStatus::Failed, "tool_protocol_error".into())
+		(AgentStatus::Uncertain, "tool_protocol_error".into())
 	);
 	let value = d
 		.call(&unsafe_tool, json!({"mode":"tool_error"}), "tool-error")

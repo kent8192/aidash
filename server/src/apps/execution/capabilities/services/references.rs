@@ -106,8 +106,9 @@ pub(crate) async fn bound_files(
 		.map_err(Into::into)
 }
 pub(crate) async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> Result<()> {
-	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async move |outside| {
+	crate::database::provider_io::run_service("capabilities.references", move |outside| {
+		let (store, stopping) = (store.clone(), stopping.clone());
+		Box::pin(async move {
 			aidash_runtime::references::run(
 				outside,
 				&crate::bootstrap::reference_repository(&store),
@@ -115,8 +116,8 @@ pub(crate) async fn run(store: Store, stopping: tokio::sync::watch::Receiver<boo
 			)
 			.await
 			.map_err(crate::Error::from)
-		},
-	))
+		})
+	})
 	.await
 }
 #[cfg(test)]

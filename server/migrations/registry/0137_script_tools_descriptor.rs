@@ -4,7 +4,7 @@ use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
 	Migration::new("0137_script_tools_descriptor", "registry")
-		.add_dependency("registry", "0136_retire_memory_tools")
+		.add_dependency("registry", "0137_retire_memory_providers_and_normalization")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::RunSQL {

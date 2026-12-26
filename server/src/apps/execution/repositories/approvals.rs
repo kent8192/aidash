@@ -229,7 +229,7 @@ impl ApprovalScope for Scope<'_> {
 			.map_err(Into::into)
 	}
 	async fn load(&mut self, id: Uuid, kind: &str) -> Result<Record> {
-		records::get(self.access, id, kind)
+		records::get_with_grant(self.access, id, kind)
 			.await
 			.map(domain)
 			.map_err(Into::into)

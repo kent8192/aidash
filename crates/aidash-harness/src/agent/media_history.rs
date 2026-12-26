@@ -336,17 +336,11 @@ pub(super) async fn replay(
 					omissions.unsupported.push(anchor.key);
 					vec![reference.omission(MediaOmission::Unsupported)]
 				}
-				Ok(_)
-				| Err(
-					Error::NotFound(_)
-					| Error::ForbiddenBecause(_)
-					| Error::Unauthorized
-					| Error::AuthorityRefused(_),
-				) => {
+				Err(error) if !source_gone(&error) => return Err(error),
+				Ok(_) | Err(_) => {
 					omissions.unavailable.push(anchor.key);
 					vec![reference.omission(MediaOmission::Unavailable)]
 				}
-				Err(error) => return Err(error),
 			}
 		};
 		let cost = media::cost(&parts);
@@ -406,6 +400,19 @@ pub(super) async fn replay(
 
 pub(super) fn accepted_page_images(request: &ModelRequest) -> Vec<PageImageSelection> {
 	aidash_domain::context::page_images::delivered_page_images(request)
+}
+
+/// Whether the source of a replayed item no longer exists for the Run. The
+/// request then names the item instead of failing the step.
+fn source_gone(error: &Error) -> bool {
+	match error {
+		Error::NotFound(_)
+		| Error::ForbiddenBecause(_)
+		| Error::Unauthorized
+		| Error::AuthorityRefused(_) => true,
+		Error::ToolRefused(refusal) => refusal.hides_record(),
+		_ => false,
+	}
 }
 
 #[cfg(test)]

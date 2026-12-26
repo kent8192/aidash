@@ -5,6 +5,10 @@ on:
       partition:
         type: string
         required: true
+      coverage:
+        type: boolean
+        required: false
+        default: true
 permissions:
   contents: read
 env:
@@ -16,49 +20,12 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_BUILD_JOBS: "1"
   AIDASH_COVERAGE_TARGET_DIR: ${{ github.workspace }}/target/llvm-cov
+  AIDASH_ARCHIVE_TARGET_DIR: ${{ github.workspace }}/target/ci-archive
 jobs:
-  build:
-    name: Build ${{ inputs.partition }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Free runner disk for instrumented builds and test databases
-        run: scripts/free-ci-runner-disk.sh
-      - name: Install the native gRPC build prerequisite
-        run: scripts/install-ci-protoc.sh
-      - run: rustup show active-toolchain
-      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
-        with:
-          shared-key: rust-coverage
-          key: ${{ inputs.partition }}
-          workspaces: ". -> target/llvm-cov"
-      - name: Install coverage tool
-        run: command -v cargo-llvm-cov || cargo install cargo-llvm-cov --version 0.8.7 --locked
-      - name: Verify cross-crate coverage collection
-        if: inputs.partition == 'foundation'
-        run: python3 scripts/test_rust_test_partitions.py
-      - run: cp "$(command -v cargo-llvm-cov)" ./cargo-llvm-cov
-      - name: Build instrumented tests once for both shards
-        # The peak memory of the server's compiler is printed as it grows, so that a
-        # runner lost during the build still leaves it in the log (#1865).
-        run: scripts/measure-server-rustc.py scripts/test-rust.sh --coverage --partition '${{ inputs.partition }}' --build-archive
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rust-tests-${{ inputs.partition }}
-          path: |
-            rust-tests-${{ inputs.partition }}.tar.gz
-            cargo-llvm-cov
-          compression-level: 0
-          retention-days: 1
-          overwrite: true
-          if-no-files-found: error
   test:
     name: Rust tests (${{ inputs.partition }}, ${{ matrix.shard }}/2)
-    needs: build
     runs-on: ubuntu-latest
     # Identity reached 57/87 serial scoped_remote_execution cases at 180 min
     # in run 49480695102. Collaboration shards hit 180 min in run 49699160027
@@ -73,29 +40,35 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Free runner disk for instrumented builds and test databases
+      - name: Free runner disk for test archives and test databases
         run: scripts/free-ci-runner-disk.sh
+      - name: Add runner swap for fallback rebuilds and test spikes
+        run: scripts/setup-ci-swap.sh
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           # An exact pattern permits zero matches after expiry. A named download
           # fails before the shard can recover. Transfer errors remain fatal.
           pattern: rust-tests-${{ inputs.partition }}
+          merge-multiple: true
           path: ${{ runner.temp }}/rust-partition
-      - name: Restore the matching coverage tool and test archive
+      - name: Restore the matching test archive and optional coverage tool
         run: |
-          if [[ ! -e "$RUNNER_TEMP/rust-partition/cargo-llvm-cov" &&
-                ! -e "$RUNNER_TEMP/rust-partition/rust-tests-${{ inputs.partition }}.tar.gz" &&
-                "$GITHUB_RUN_ATTEMPT" -gt 1 ]]; then
-            scripts/install-ci-protoc.sh
-            command -v cargo-llvm-cov || cargo install cargo-llvm-cov --version 0.8.7 --locked
-            exit 0
-          fi
-          install -m 755 "$RUNNER_TEMP/rust-partition/cargo-llvm-cov" "$HOME/.cargo/bin/cargo-llvm-cov"
-          mv "$RUNNER_TEMP"/rust-partition/*.tar.gz .
-      - name: Test the selected partition with disposable services and collect LCOV
+          scripts/restore-rust-partition.sh \
+            "$RUNNER_TEMP/rust-partition" \
+            '${{ inputs.partition }}' \
+            '${{ github.sha }}' \
+            '${{ inputs.coverage }}'
+      - name: Test the selected partition with disposable services
         # A retry whose archive expired builds here.
-        run: scripts/measure-server-rustc.py scripts/test-rust.sh --coverage --run-archive --partition '${{ inputs.partition }}' --shard '${{ matrix.shard }}'
+        run: |
+          cov_flag=()
+          if [[ "${{ inputs.coverage }}" == true ]]; then
+            cov_flag=(--coverage)
+          fi
+          scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --run-archive \
+            --partition '${{ inputs.partition }}' --shard '${{ matrix.shard }}'
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: inputs.coverage
         with:
           name: rust-coverage-${{ inputs.partition }}-${{ matrix.shard }}
           path: coverage/rust-${{ inputs.partition }}-${{ matrix.shard }}.lcov

@@ -633,7 +633,7 @@ async fn resolve(
 	for row in rows {
 		let thread: Uuid = row.try_get("thread_id")?;
 		if access.allowed(thread, "thread.read").await? {
-			return Ok(row.try_get("task_id")?);
+			return row.try_get("task_id");
 		}
 	}
 	Err(missing(named))

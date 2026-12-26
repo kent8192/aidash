@@ -2634,3 +2634,199 @@ async fn data_change_subscription_fence_linearizes_registrations_across_both_sid
 		);
 	}
 }
+
+#[rstest]
+#[tokio::test]
+async fn multi_alias_graphql_query_never_nests_database_transactions(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let env = TestEnv::new(database.await).await;
+	let (node, auth) = env
+		.seed_tenant_with_policy("acme", split_admin_and_reader_policy("acme", true))
+		.await;
+	let alice = env.browser_person(&auth, "acme", "alice").await;
+	let alpha = service::create_collection(&env.federation, &alice.identity, &node, "alpha", None)
+		.await
+		.unwrap();
+	let beta = service::create_collection(&env.federation, &alice.identity, &node, "beta", None)
+		.await
+		.unwrap();
+	for col in [&alpha, &beta] {
+		service::set_rule(
+			&env.federation,
+			&alice.identity,
+			&node,
+			col.id,
+			"name",
+			&super::repository::CollectionRuleSpec::Required,
+		)
+		.await
+		.unwrap();
+		service::insert_record(
+			&env.federation,
+			&alice.identity,
+			&node,
+			col.id,
+			None,
+			&json!({ "name": col.name.as_str() }),
+			Vec::new(),
+			&service::CallContext::default(),
+		)
+		.await
+		.unwrap();
+	}
+
+	let before = crate::database::provider_io::nested();
+	let body = env
+		.graphql(
+			&alice,
+			r#"
+			query Batched($node: String!) {
+				c0: records(node: $node, collectionName: "alpha") { records { id data } total }
+				c1: records(node: $node, collectionName: "beta") { records { id data } total }
+				cols: collections(node: $node) { id name rules { id fieldPath kind } }
+			}
+			"#,
+			json!({ "node": node }),
+		)
+		.await;
+	assert!(
+		body["errors"].is_null(),
+		"unexpected GraphQL errors: {body}"
+	);
+	assert_eq!(body["data"]["c0"]["total"], 1);
+	assert_eq!(body["data"]["c1"]["total"], 1);
+	let cols = body["data"]["cols"].as_array().unwrap();
+	assert_eq!(cols.len(), 2);
+	assert!(
+		cols.iter()
+			.all(|c| c["rules"].as_array().unwrap().len() == 1)
+	);
+	assert_eq!(
+		crate::database::provider_io::nested(),
+		before,
+		"multi-alias GraphQL query must not open nested database transactions on one task (#1853)"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn durable_scopes_admits_inline_duty_script_from_script_run_row(
+	#[from(database)] database: DatabaseFuture,
+) {
+	use crate::apps::execution::repositories::scope_egress::{DurableScopes, ScratchAuthority};
+	use crate::apps::execution::repositories::tools::script::verify_app_token;
+	use crate::apps::workspaces::repositories::scratch;
+	use aidash_application::egress::EgressScopes;
+	use aidash_application::tenancy::TenancyScope;
+	use aidash_domain::app_api::AppCallerKind;
+	use aidash_domain::scratch::{ScratchSettings, ScratchSpace, ScratchState};
+
+	let env = TestEnv::new(database.await).await;
+	let (node, auth) = env
+		.seed_tenant_with_policy("acme", split_admin_and_reader_policy("acme", true))
+		.await;
+	let alice = env.browser_person(&auth, "acme", "alice").await;
+	let (thread_id, run) = env.seed_run("acme", &node, &alice).await;
+	let duty_id = env
+		.seed_duty("acme", thread_id, &alice, "Measure", "Measure throughput")
+		.await;
+
+	// The inline script's child seat Task carries no `started_by_duty`; its
+	// `duty_script_runs` row links the Task to the Duty.
+	let started_by: Option<Uuid> =
+		sqlx::query_scalar("SELECT started_by_duty FROM tasks WHERE id = $1")
+			.bind(run.task_id)
+			.fetch_one(env.driver())
+			.await
+			.unwrap();
+	assert_eq!(started_by, None);
+
+	let now = Utc::now();
+	let space = ScratchSpace {
+		is_default: false,
+		id: Uuid::new_v4(),
+		node: NodeName::parse(&node).unwrap(),
+		name: "inline-script-scope".to_owned(),
+		creator: alice.identity.subject.clone(),
+		state: ScratchState::Active,
+		revision: 0,
+		wipe_generation: 0,
+		wipe_completed_generation: 0,
+		settings: ScratchSettings::default(),
+		members: Default::default(),
+		created_at: now,
+		last_used_at: now,
+	};
+	{
+		let mut tx = env
+			.federation
+			.store
+			.pool
+			.begin(&TenancyScope::tenant("acme").unwrap())
+			.await
+			.unwrap();
+		scratch::insert(&mut *tx, "acme", &space).await.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	sqlx::query(
+		"INSERT INTO duty_script_runs (task_id, tenant, duty_id, role, language, source, stdin, created_at) \
+		 VALUES ($1, 'acme', $2, 'watcher', 'python', 'print(\"[]\")', '{}', now())",
+	)
+	.bind(run.task_id)
+	.bind(duty_id)
+	.execute(env.driver())
+	.await
+	.unwrap();
+
+	let authority = Arc::new(ScratchAuthority::new(
+		env.federation.store.clone(),
+		env.federation.config.scratch_policy.clone(),
+	));
+	let credential = authority
+		.inline_script_credential("acme", space.id, run.id)
+		.await
+		.unwrap();
+	let signing_key = [42_u8; 32];
+	let scopes = DurableScopes::new(env.federation.store.clone(), authority)
+		.with_app_api_signing_key(signing_key.to_vec());
+
+	let admission = scopes
+		.admit_app_api(&credential, "POST", "/api/app")
+		.await
+		.expect("DurableScopes must forward admit_app_api and resolve duty via duty_script_runs");
+	let (identity, caller_scope) = verify_app_token(&signing_key, &admission.bearer_token).unwrap();
+	assert_eq!(identity.tenant, "acme");
+	assert_eq!(identity.subject, "alice");
+	assert_eq!(caller_scope.caller_kind, AppCallerKind::InlineScript);
+	assert_eq!(caller_scope.duty_id, Some(duty_id));
+	assert_eq!(caller_scope.run_task_id, Some(run.task_id));
+	scopes
+		.app_api_active(&credential)
+		.await
+		.expect("DurableScopes must forward app_api_active");
+
+	// A duty_script_runs row for a registered Script tool (tool IS NOT NULL)
+	// must never be admitted as an inline script.
+	sqlx::query(
+		"UPDATE duty_script_runs SET tool = 'acme.measure@1.0.0', language = NULL, source = NULL, stdin = NULL \
+		 WHERE task_id = $1",
+	)
+	.bind(run.task_id)
+	.execute(env.driver())
+	.await
+	.unwrap();
+	assert!(matches!(
+		scopes.admit_app_api(&credential, "POST", "/api/app").await,
+		Err(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied
+		))
+	));
+	assert!(matches!(
+		scopes.app_api_active(&credential).await,
+		Err(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied
+		))
+	));
+}

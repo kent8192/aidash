@@ -12,7 +12,9 @@ use crate::apps::execution::repositories::tools::script::{
 	settlement::stop_tasks,
 };
 use crate::apps::registry::repositories::script_tools::{self, AgentCall, hold_running};
-use crate::apps::registry::services::script_calls::run_metadata;
+use crate::apps::registry::services::script_calls::{
+	is_subnode_thread, run_metadata, thread_scratch_space,
+};
 use crate::apps::tenant_apps::agents::agent_of_place;
 use crate::apps::workspaces::models::Task as TaskRecord;
 use crate::authorization::{
@@ -178,16 +180,19 @@ fn description(prompt: &str, output_schema: Option<&Value>) -> String {
 	}
 }
 
-/// The Thread the Agent works in: the caller's own when it has a Run. A screen
-/// has none, so without a named Thread one opens in `node` for the viewer
-/// (#1658 decision 22); the same idempotency key finds it again.
+/// The Thread the Agent works in and the parent Task ID inside it: the caller's
+/// own when its Run is in a plain Thread, or a fresh Thread when the caller's
+/// Run is inside a Subnode (whose admission admits only Topology members). A
+/// screen has no Run, so without a named Thread one opens in `node` for the
+/// viewer (#1658 decision 22); the same idempotency key finds it again.
 async fn thread_of(
 	f: &Federation,
 	access: &mut Access,
 	scope: &AppCallerScope,
 	input: &ScriptAgentCallInput,
 	node: &NodeName,
-) -> Result<Uuid> {
+	once_id: Option<Uuid>,
+) -> Result<(Uuid, Option<Uuid>)> {
 	let asked = input
 		.thread_id
 		.as_ref()
@@ -196,7 +201,7 @@ async fn thread_of(
 		.map_err(|_| Error::Invalid("invalid thread_id UUID".into()))?;
 	let Some(run) = scope.run_id else {
 		if let Some(asked) = asked {
-			return Ok(asked);
+			return Ok((asked, scope.run_task_id));
 		}
 		let tenant = access.identity.tenant.clone();
 		let subject = access.identity.subject.clone();
@@ -209,7 +214,7 @@ async fn thread_of(
 					&[node.as_str(), key],
 				);
 				match access.thread(id).await {
-					Ok(_) => return Ok(id),
+					Ok(_) => return Ok((id, None)),
 					Err(Error::NotFound(_)) => id,
 					Err(error) => return Err(error),
 				}
@@ -223,7 +228,7 @@ async fn thread_of(
 			Some(node),
 		)
 		.await?;
-		return Ok(id);
+		return Ok((id, None));
 	};
 	let own = run_metadata(access, run)
 		.await?
@@ -236,7 +241,24 @@ async fn thread_of(
 			"a script's Agent works in the script's own Thread".into(),
 		));
 	}
-	Ok(own)
+	let tenant = access.identity.tenant.clone();
+	if !is_subnode_thread(&mut **access.tx, &tenant, own).await? {
+		return Ok((own, scope.run_task_id));
+	}
+	let id = match once_id {
+		Some(id) => match access.thread(id).await {
+			Ok(_) => return Ok((id, None)),
+			Err(Error::NotFound(_)) => id,
+			Err(error) => return Err(error),
+		},
+		None => Uuid::new_v4(),
+	};
+	let scratch = thread_scratch_space(&mut **access.tx, &tenant, own).await?;
+	let mut threads = crate::bootstrap::thread_mutations(access, &f.store);
+	threads.scratch_policy = Some(&f.config.scratch_policy);
+	threads.requested_scratch = scratch;
+	mutations::create(&mut threads, id, &input.title, Some(node)).await?;
+	Ok((id, None))
 }
 
 async fn dispatch(
@@ -318,8 +340,9 @@ async fn create(
 	if let Some(once) = &once {
 		request_keys::claim(&mut **access.tx, &tenant, node.as_str(), once).await?;
 	}
+	let once_id = once.as_ref().map(|once| once.id);
 	let key = once.map(|once| once.id.to_string());
-	let thread = thread_of(f, access, scope, input, node).await?;
+	let (thread, parent_id) = thread_of(f, access, scope, input, node, once_id).await?;
 	let task = mutations::create_task(
 		&mut crate::bootstrap::thread_mutations(access, &f.store),
 		thread,
@@ -330,7 +353,7 @@ async fn create(
 			goal: Some(input.prompt.clone()),
 			requirements: json!({}),
 			dependencies: vec![],
-			parent_id: scope.run_task_id,
+			parent_id,
 		},
 		key.as_deref(),
 	)

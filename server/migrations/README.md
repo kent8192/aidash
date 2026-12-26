@@ -13,6 +13,17 @@ rewrites saved Agent definitions, Registry Requests and Agent drafts: a removed
 legacy Memory tool becomes its successor, and a Binding to one goes. It is raw SQL
 because Reinhardt Query has no set-returning function in FROM. Reversal changes
 nothing: the rewritten definitions are also valid under the older schema.
+`registry/0137_retire_memory_providers_and_normalization` (after
+`registry/0136_retire_memory_tools`) is an idempotent follow-up that removes
+retired non-Built-in Memory Provider bindings while keeping automatic-context
+bindings (`schema_version`) and Built-in Memory (`aidash.memory@1.0.0`), and
+clears stale `binding_normalization` caches on rewritten Agents.
+`knowledge/0090_repair_retired_memory_provenance` (after
+`knowledge/0089_retire_legacy_hindsight_state`) is an idempotent follow-up that
+backfills fail-closed `restricted_threads` (`[]` when provenance is incomplete
+or malformed) on pre-retirement Personal sources and retroactively repairs or
+withdraws legacy `memory_edit` sources and shared documents tainted by Drive
+prefix read dependencies or missing Run evidence.
 
 For ADR 0262, `knowledge/0086_memory_reconciliation` extends
 `memory_dreaming_routes` (`configured_by`, `configured_node`,
@@ -1823,6 +1834,15 @@ run after `identity/0200_time_zones`, which reached the release branch first (#2
 They add the claim tables that reserve a Saved Site Sign-in, an OAuth Connection, a
 Tenant Secret or a Provider Credential for one worker while it talks to the Secret
 Store or the provider outside a transaction (ADR 0234).
+
+`identity/0202_tenant_home_local` (after `identity/0201_journal_retention`, #2285)
+adds the `SECURITY DEFINER` predicate `public.aidash_tenant_home_local(text)`,
+worker write guards on `tenants`, `tenant_instructions`, and
+`tenant_execution_settings` so a Cell-bound `aidash_worker` never writes Tenant-wide
+settings on a non-home replica or multi-Cell Tenant without exposing placement tables,
+and the `cell_notice_tenant_settings` trigger so changes to the five replicated
+`tenants` setting columns advance `cell_home_revisions` for replica refresh
+(ADR 0198). Reversing it drops those triggers and functions.
 
 `registry/0137_script_tools_descriptor` extends the PostgreSQL descriptor validator for `transport = "script"` (#1657); validation function bodies have no typed Reinhardt operation. `registry/0138_script_tools`, `registry/0139_script_tools_rls`, and `registry/0140_script_tools_state` add Script tool dependency, test receipt, invocation, and Agent call tables with Row-Level Security policies (`sql/{forward,backward}/0139_script_tools_rls.sql`), and record which Script command an egress credential belongs to. `execution/0335_script_tool_model_calls` records Script tool model-call attribution. `workspaces/0156_duty_script_tools` lets a Duty, a saved script version and a script run name an exact Script tool version instead of code, and `workspaces/0157_duty_script_tools_state` records those columns in the ORM state. `workspaces/0158_record_write_digest` adds `app_request_keys` with its Row-Level Security policy (`sql/{forward,backward}/0158_app_request_keys_rls.sql`), which keeps the digest of every keyed request, so that a repeat is known after retention pruned what the request wrote. Roll back only after no Duty, version or run names a Script tool: the older columns require code.
 

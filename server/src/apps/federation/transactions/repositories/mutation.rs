@@ -225,7 +225,10 @@ async fn require_subnode_writable(
 pub(super) enum TargetHold {
 	/// Only checks them: a status read or a reservation.
 	Read,
-	/// Checks the caller's authority to write them, which locks their Threads.
+	/// Checks the caller's authority to write them. A submission keeps these
+	/// locks while it waits for another Node, whose own submission may wait for
+	/// this one, so Threads are shared. Only the check of a conducted Thread
+	/// needs a stronger lock.
 	Authorize,
 	/// Applies the actions.
 	Apply,
@@ -279,17 +282,25 @@ pub(super) async fn hold_targets(
 		wanted.extend(run_threads.values().copied());
 	}
 	let (thread, row) = match hold {
-		TargetHold::Read => (LockMode::Share, LockMode::Share),
-		TargetHold::Authorize => (LockMode::NoKeyUpdate, LockMode::Share),
+		TargetHold::Read | TargetHold::Authorize => (LockMode::Share, LockMode::Share),
 		TargetHold::Apply => (LockMode::NoKeyUpdate, LockMode::Update),
 	};
-	let held: BTreeMap<Uuid, Option<String>> = hold_rows(
-		tx,
-		LockResource::Threads,
-		wanted.into_iter().collect(),
-		thread,
-	)
-	.await?;
+	let wanted: Vec<Uuid> = wanted.into_iter().collect();
+	let mut held: BTreeMap<Uuid, Option<String>> = BTreeMap::new();
+	if hold == TargetHold::Authorize {
+		let conducted = conducted_of(tx, &wanted).await?;
+		// One by one, so that both modes follow the order of the IDs.
+		for id in wanted {
+			let mode = if conducted.contains(&id) {
+				LockMode::NoKeyUpdate
+			} else {
+				thread
+			};
+			held.extend(hold_rows(tx, LockResource::Threads, vec![id], mode).await?);
+		}
+	} else {
+		held.extend(hold_rows(tx, LockResource::Threads, wanted, thread).await?);
+	}
 	let here = |stored: Option<&Option<String>>| {
 		stored.is_some_and(|stored| stored.as_deref() == Some(node.node.as_str()))
 	};
@@ -305,6 +316,34 @@ pub(super) async fn hold_targets(
 		return Err(wrong_scope());
 	}
 	Ok(())
+}
+
+/// Which of these Threads are conducted. A Thread is so from its creation on, so
+/// finding it needs no lock.
+async fn conducted_of(
+	tx: &mut dyn TransactionExecutor,
+	ids: &[Uuid],
+) -> Result<std::collections::BTreeSet<Uuid>> {
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	if ids.is_empty() {
+		return Ok(Default::default());
+	}
+	// orm-query-exception: the caller has only the erased executor of its transaction
+	let sql = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col(Alias::new("id")).is_in(ids.iter().map(|id| Expr::value(*id))))
+		.and_where(crate::apps::workspaces::repositories::conducted::is_conducted())
+		.to_string(PostgresQueryBuilder);
+	let rows = crate::database::native::query(&sql)
+		.fetch_all(&mut *tx)
+		.await?;
+	rows.iter()
+		.map(|row| row.try_get("id"))
+		.collect::<crate::Result<_>>()
+		.map_err(Into::into)
 }
 
 /// The Thread of each of these rows of `table` that exists.
