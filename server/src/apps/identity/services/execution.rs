@@ -2418,6 +2418,11 @@ impl WorkerAuthority {
 		input: Value,
 	) -> futures_util::future::BoxFuture<'a, Result<Option<Value>>> {
 		Box::pin(async move {
+			if name == "skill_load" {
+				// The Run comes before its Subnode (ADR 0256).
+				crate::apps::execution::models::RunInput::hold_run(access.tx.native_mut(), run.id)
+					.await?;
+			}
 			crate::apps::execution::repositories::subnodes::require_writable(
 				access.tx.native_mut(),
 				run.thread_id,
