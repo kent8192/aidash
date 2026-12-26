@@ -79,7 +79,10 @@ async fn lookup_home(database: &DatabaseFixture) -> (Store, Uuid) {
 	);
 	agent.config["exposure"] = json!({"version": "deferred@1"});
 	registry
-		.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), agent)
+		.register(
+			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+			agent,
+		)
 		.await
 		.unwrap();
 	(store, thread)
@@ -126,8 +129,16 @@ async fn home_memory_binding_requires_installed_lookup_and_rechecks_the_tenant_s
 	let binding = bind("researcher").await.unwrap();
 	assert_eq!(binding.participant.agent, fixture::reference("researcher"));
 	assert_eq!(binding.participant.provider, fixture::builtin_memory());
-	assert_eq!(binding.write_bank().participant, Some(binding.selection.participant));
-	assert!(binding.read_banks().iter().any(|b| b.bank.participant.is_none()));
+	assert_eq!(
+		binding.write_bank().participant,
+		Some(binding.selection.participant)
+	);
+	assert!(
+		binding
+			.read_banks()
+			.iter()
+			.any(|b| b.bank.participant.is_none())
+	);
 
 	store
 		.pool

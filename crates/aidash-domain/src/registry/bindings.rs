@@ -341,7 +341,8 @@ impl AgentBindings {
 					&& binding.narrow.scope.is_empty()
 					&& binding.narrow.limits.is_empty()
 					&& MEMORY_LOOKUP.iter().any(|operation| {
-						binding.target == QualifiedRef::builtin(&agent.registry_deployment, operation)
+						binding.target
+							== QualifiedRef::builtin(&agent.registry_deployment, operation)
 					})
 			})
 			.map(|binding| binding.target.clone())

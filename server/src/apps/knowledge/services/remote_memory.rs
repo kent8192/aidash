@@ -172,7 +172,14 @@ pub(crate) async fn bind(
 	)
 	.await?;
 	if config.memory.as_ref() != Some(&selection.provider)
-		|| !lookup_enabled(lease, &template_bank.tenant, deployment, &reference, &config).await?
+		|| !lookup_enabled(
+			lease,
+			&template_bank.tenant,
+			deployment,
+			&reference,
+			&config,
+		)
+		.await?
 	{
 		return Err(Error::Conflict(
 			"selected Home logical Agent does not enable this memory provider".into(),

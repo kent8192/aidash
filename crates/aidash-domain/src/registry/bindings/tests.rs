@@ -1022,7 +1022,11 @@ fn home_participant_lookup_follows_the_current_internal_memory_bindings() {
 	}
 	assert_eq!(config.participant_lookups(&id, &[]), tools);
 	for removed in ["memory_lookup", "memory_read", "aidash.memory_grep"] {
-		assert!(config.participant_lookups(&id, &[removed.into()]).is_empty());
+		assert!(
+			config
+				.participant_lookups(&id, &[removed.into()])
+				.is_empty()
+		);
 		config.remove_default = vec![removed.into()];
 		assert!(config.participant_lookups(&id, &[]).is_empty());
 		config.remove_default.clear();
