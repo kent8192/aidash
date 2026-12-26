@@ -2,6 +2,7 @@
 use super::Scope;
 use crate::Result as NativeResult;
 use crate::apps::execution::repositories::settlement::terminal::Ending;
+use crate::apps::identity::repositories::remote_grants::run_live_or_queued;
 use aidash_application::{
 	Result,
 	ports::authorization::commands::effects::{
@@ -18,6 +19,33 @@ use reinhardt::query::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 impl Scope<'_> {
+	async fn grant_matches(&mut self, grant: Uuid, condition: SimpleExpr) -> NativeResult<bool> {
+		// orm-query-exception: the Run predicate joins the binding and Task in a subquery.
+		crate::database::native::query_scalar(
+			&Query::select()
+				.expr(condition)
+				.from(Alias::new("authorization_remote_grants"))
+				.and_where(Expr::col("id").eq(Expr::value(grant)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut **self.access.tx)
+		.await
+	}
+
+	/// The command lease holds the grant, Task and binding through commit. Capture
+	/// only the activated Run's eligibility before the effect ends its own Task.
+	/// A grant relying on time alone must still meet its deadline at commit.
+	async fn grant_ending_with(&mut self, task: Uuid) -> NativeResult<Option<Uuid>> {
+		let grant = self.access.read_grant.ok_or(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
+		let active = Expr::col("task_id")
+			.eq(Expr::value(task))
+			.and(Expr::col("revoked").not())
+			.and(run_live_or_queued());
+		Ok(self.grant_matches(grant, active).await?.then_some(grant))
+	}
+
 	async fn send_node_question(
 		&mut self,
 		task: Uuid,
@@ -244,6 +272,13 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 			admission,
 		} = context;
 		let result: NativeResult<Applied> = async {
+			let ending_grant = match &effect {
+				Effect::Complete { .. } => self.grant_ending_with(task.id).await?,
+				Effect::Transition { next, .. } if next.is_terminal() => {
+					self.grant_ending_with(task.id).await?
+				}
+				_ => None,
+			};
 			let store = &self.runtime.store;
 			let (value, output_id) = match effect {
 				Effect::Connection {
@@ -653,6 +688,7 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					(json!({"recorded":true}), None)
 				}
 			};
+			self.ending_grant = ending_grant;
 			Ok(Applied { value, output_id })
 		}
 		.await;
@@ -793,6 +829,14 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 			.map_err(Into::into)
 	}
 	async fn live(&mut self, grant: Uuid) -> Result<bool> {
+		// Recheck revocation after journaling even when this command itself
+		// ended the activated Run. No subsequent command inherits that fact.
+		if self.ending_grant.take() == Some(grant) {
+			return self
+				.grant_matches(grant, Expr::col("revoked").not())
+				.await
+				.map_err(Into::into);
+		}
 		crate::authorization::remote::live(self.access, grant)
 			.await
 			.map_err(Into::into)

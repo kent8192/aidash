@@ -42,6 +42,106 @@ async fn home_task(p: &Pair) -> Value {
 	.expect("the Home holds the granted Task")
 }
 
+/// The admission deadline can pass before the receiver gets a worker slot.
+/// Finishing the Task ends the grant, including for the next scoped read.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_run_queued_past_admission_delivers_one_final_answer_then_loses_access(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let queued = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	assert_eq!(queued.status.as_str(), "OPEN");
+	assert!(queued.owner.is_none());
+	lapse_grant(&p).await;
+	for _ in 0..10 {
+		p.step().await;
+		let run = p.run().await;
+		assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.causes);
+		if run.phase().is_terminal() {
+			break;
+		}
+	}
+	assert_eq!(p.run().await.phase().as_str(), "COMPLETED");
+	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	assert_eq!(task.status.as_str(), "COMPLETED");
+	let snapshot =
+		p.a.store
+			.snapshot(&TEST_FIXTURE, task.thread_id)
+			.await
+			.unwrap();
+	let answers = snapshot
+		.messages
+		.iter()
+		.filter(|message| message.completion.is_some())
+		.map(|message| message.content.as_str())
+		.collect::<Vec<_>>();
+	assert_eq!(answers, ["Scoped remote result"]);
+	let (status, body) = command(&p, "task", json!({})).await;
+	assert_eq!(status, 403, "{body}");
+	p.close().await;
+}
+
+/// A binding and receiver ownership alone do not extend the deadline.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_expired_grant_without_recorded_activation_cannot_end_a_held_task(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.step().await;
+	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	assert_eq!(task.status.as_str(), "RUNNING");
+	let unrecorded = Query::update()
+		.table(Alias::new("authorization_remote_execution"))
+		.value("activated_at", None::<chrono::DateTime<chrono::Utc>>)
+		.and_where(Expr::col("grant_id").eq(Expr::value(p.grant)))
+		.to_string(PostgresQueryBuilder);
+	let updated = sqlx::query(&unrecorded)
+		.execute(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(updated.rows_affected(), 1);
+	lapse_grant(&p).await;
+	let before = home_task(&p).await;
+	let (status, body) = command(
+		&p,
+		"transition",
+		json!({"run_id":p.admission,"revision":task.revision,"status":"FAILED"}),
+	)
+	.await;
+	assert_eq!(status, 403, "{body}");
+	assert_eq!(home_task(&p).await, before);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[case("transition", "FAILED")]
+#[case("run_message_terminal_transition", "CANCELLED")]
+#[tokio::test]
+async fn a_held_task_can_end_after_admission_but_cannot_authorize_another_command(
+	#[case] operation: &str,
+	#[case] ending: &str,
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.step().await;
+	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	assert_eq!(task.status.as_str(), "RUNNING");
+	lapse_grant(&p).await;
+	let mut data = json!({"run_id":p.admission,"revision":task.revision,"status":ending});
+	if operation == "run_message_terminal_transition" {
+		data["through_seq"] = json!(0);
+	}
+	let (status, body) = command(&p, operation, data).await;
+	assert_eq!(status, 200, "{body}");
+	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	assert_eq!(task.status.as_str(), ending);
+	let (status, body) = command(&p, "task", json!({})).await;
+	assert_eq!(status, 403, "{body}");
+	p.close().await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn the_home_refuses_a_command_outside_its_grant_run_fields_or_bounds(

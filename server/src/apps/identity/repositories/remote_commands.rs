@@ -12,7 +12,22 @@ pub(crate) struct Scope<'a> {
 	pub(crate) bindings: Option<&'a aidash_domain::registry::bindings::BindingSnapshot>,
 	pub(crate) confirmed_input:
 		Option<&'a aidash_domain::federation::execution::node_handoff::ConfirmedInput>,
+	/// Set by a successful terminal effect for its one final lease check.
+	ending_grant: Option<Uuid>,
 }
+
+impl<'a> Scope<'a> {
+	pub(crate) fn new(runtime: &'a crate::federation::Federation, access: &'a mut Access) -> Self {
+		Self {
+			access,
+			runtime,
+			bindings: None,
+			confirmed_input: None,
+			ending_grant: None,
+		}
+	}
+}
+
 pub(crate) async fn previous_replay(
 	access: &mut Access,
 	grant: Uuid,
