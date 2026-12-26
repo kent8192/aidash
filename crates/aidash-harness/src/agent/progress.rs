@@ -82,6 +82,7 @@ pub(super) struct ProgressBuffer {
 	capture: Option<Arc<SpoolCaptureState>>,
 	pub(super) cache: Option<CacheProbe>,
 	wake: Notify,
+	closed: Notify,
 }
 
 #[derive(Default)]
@@ -110,6 +111,7 @@ impl ProgressBuffer {
 			capture: None,
 			cache: None,
 			wake: Notify::new(),
+			closed: Notify::new(),
 		}
 	}
 
@@ -176,6 +178,9 @@ impl ProgressBuffer {
 		pending.closed = true;
 		pending.items = Vec::new();
 		pending.bytes = 0;
+		drop(pending);
+		self.closed.notify_waiters();
+		self.wake.notify_one();
 	}
 
 	/// Store pending progress every `FLUSH_INTERVAL`, or sooner once
@@ -234,16 +239,25 @@ impl ProgressBuffer {
 				(std::mem::take(&mut pending.items), pending.finished)
 			};
 			let batch = bounded(items);
+			// Refusal may race with taking and bounding this batch. Subscribe
+			// before checking to also cancel an append waiting for storage.
+			let closed = self.closed.notified();
+			if self.pending().closed {
+				return;
+			}
 			let appended = if batch.is_empty() {
 				Ok(())
 			} else {
-				tokio::time::timeout(APPEND_TIMEOUT, writer.append(&batch))
-					.await
-					.unwrap_or_else(|_| {
-						Err(aidash_application::Error::Unavailable(
-							"progress append timed out".into(),
-						))
-					})
+				tokio::select! {
+					biased;
+					_ = closed => return,
+					result = tokio::time::timeout(APPEND_TIMEOUT, writer.append(&batch)) => result,
+				}
+				.unwrap_or_else(|_| {
+					Err(aidash_application::Error::Unavailable(
+						"progress append timed out".into(),
+					))
+				})
 			};
 			if let Err(error) = appended {
 				tracing::warn!(run_id = %run_id, %attempt, %error, "inference progress append failed; progress display stops for this attempt");

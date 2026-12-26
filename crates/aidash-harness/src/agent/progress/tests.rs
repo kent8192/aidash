@@ -128,3 +128,29 @@ fn closing_capture_spools_to_disk_drops_media_and_handles_spool_full_and_abort()
 	assert_eq!(spool.snapshot().used_bytes, 0);
 	let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn refusal_stops_a_batch_already_taken_by_the_flusher() {
+	struct WaitingWriter<'a>(&'a ProgressBuffer);
+	#[async_trait::async_trait]
+	impl aidash_application::ports::execution::InferenceProgressWriter for WaitingWriter<'_> {
+		async fn append(&self, _: &[InferenceProgress]) -> aidash_application::Result<()> {
+			self.0.close();
+			tokio::task::yield_now().await;
+			panic!("the closed batch reached storage")
+		}
+	}
+	let buffer = ProgressBuffer::new(Instant::now());
+	buffer.offer(InferenceProgress::Text {
+		text: "pending".into(),
+	});
+	buffer.finish();
+	buffer
+		.flush_with(
+			Uuid::now_v7(),
+			InferenceAttemptId::new(),
+			&WaitingWriter(&buffer),
+		)
+		.await;
+	assert!(buffer.pending().closed);
+}
