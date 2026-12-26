@@ -8,7 +8,7 @@
 use aidash_application::{
 	Error, Result,
 	ports::blob_store::BlobStore,
-	scratch::space_base::{TaskPodDirectory, read_manifest},
+	scratch::space_base::{StagingAction, StagingClaim, TaskPodDirectory, read_manifest},
 };
 use aidash_domain::{
 	capabilities::Digest,
@@ -43,6 +43,11 @@ pub(super) struct StagingConfig {
 	/// A new job may finish within this, so an already staged Space Base does not
 	/// cost the sweep an extra round.
 	pub start_grace: Duration,
+	/// Best-effort bound for releasing a Space Base claim once the transfer ends.
+	pub claim_release_timeout: Duration,
+	/// Safety margin kept between a PATCH request bound and conservative local
+	/// claim expiry so no competing replica can take over mid-PATCH.
+	pub claim_safety_margin: Duration,
 }
 
 impl Default for StagingConfig {
@@ -54,6 +59,8 @@ impl Default for StagingConfig {
 			retry_pause: Duration::from_secs(2),
 			renew_every: RENEW_INTERVAL.to_std().expect("positive interval"),
 			start_grace: Duration::from_secs(1),
+			claim_release_timeout: Duration::from_secs(2),
+			claim_safety_margin: Duration::from_secs(2),
 		}
 	}
 }
@@ -93,6 +100,7 @@ enum State {
 
 /// Why a job ended without staging everything.
 enum Stop {
+	LostClaim,
 	Stalled,
 	Failed(String),
 }
@@ -152,7 +160,7 @@ impl Staging {
 					let result = worker.run().await;
 					let _ = sender.send(match result {
 						Ok(()) => State::Complete,
-						Err(Stop::Stalled) => State::Stalled,
+						Err(Stop::Stalled | Stop::LostClaim) => State::Stalled,
 						Err(Stop::Failed(message)) => State::Failed(message),
 					});
 				});
@@ -185,7 +193,12 @@ impl Staging {
 				message,
 			)),
 		};
-		if let Some(entry) = self.jobs.lock().expect("staging registry").remove(&key) {
+		let mut jobs = self.jobs.lock().expect("staging registry");
+		if jobs
+			.get(&key)
+			.is_some_and(|job| job.state.same_channel(&state))
+			&& let Some(entry) = jobs.remove(&key)
+		{
 			entry.task.abort();
 		}
 		outcome
@@ -211,6 +224,13 @@ struct Source {
 	peeked: Option<u8>,
 }
 
+struct ClaimLease<'a> {
+	directory: &'a dyn TaskPodDirectory,
+	claim: &'a StagingClaim,
+	renew_at: Instant,
+	expires_at: Instant,
+}
+
 impl Source {
 	/// Up to `want` bytes, and whether the end of the blob was reached. With
 	/// `look_ahead`, one byte beyond a full segment tells an exact boundary.
@@ -218,18 +238,23 @@ impl Source {
 		&mut self,
 		want: u64,
 		look_ahead: bool,
+		worker: &Worker,
+		lease: &mut Option<ClaimLease<'_>>,
 	) -> std::result::Result<(Vec<u8>, bool), Stop> {
 		let want = usize::try_from(want).map_err(|_| Stop::Failed("segment too large".into()))?;
 		let mut body = Vec::with_capacity(want);
 		body.extend(self.peeked.take());
 		let mut chunk = vec![0; 1 << 20];
 		while body.len() < want {
+			worker.maybe_renew_claim(lease).await?;
 			let room = (want - body.len()).min(chunk.len());
-			let count = self
-				.reader
-				.read(&mut chunk[..room])
-				.await
-				.map_err(|e| Stop::Failed(e.to_string()))?;
+			let count = tokio::time::timeout_at(
+				worker.stall_deadline(),
+				self.reader.read(&mut chunk[..room]),
+			)
+			.await
+			.map_err(|_| Stop::Stalled)?
+			.map_err(|e| Stop::Failed(e.to_string()))?;
 			if count == 0 {
 				self.position += body.len() as u64;
 				return Ok((body, true));
@@ -238,11 +263,11 @@ impl Source {
 		}
 		let mut end = false;
 		if look_ahead {
+			worker.maybe_renew_claim(lease).await?;
 			let mut one = [0u8; 1];
-			match self
-				.reader
-				.read(&mut one)
+			match tokio::time::timeout_at(worker.stall_deadline(), self.reader.read(&mut one))
 				.await
+				.map_err(|_| Stop::Stalled)?
 				.map_err(|e| Stop::Failed(e.to_string()))?
 			{
 				0 => end = true,
@@ -288,13 +313,17 @@ impl Worker {
 				SpaceBaseManifest::read(b"{}", digest).map_err(|e| Stop::Failed(e.to_string()))?;
 				continue;
 			}
-			let manifest = read_manifest(
-				self.target.blobs.as_ref(),
-				&self.target.tenant,
-				digest,
-				version.size,
+			let manifest = tokio::time::timeout_at(
+				self.last_progress + self.config.stall_after,
+				read_manifest(
+					self.target.blobs.as_ref(),
+					&self.target.tenant,
+					digest,
+					version.size,
+				),
 			)
 			.await
+			.map_err(|_| Stop::Stalled)?
 			.map_err(|e| Stop::Failed(e.to_string()))?;
 			blobs.insert(digest.to_string());
 			blobs.extend(manifest.files().map(|(_, d)| d.to_string()));
@@ -308,6 +337,16 @@ impl Worker {
 		Ok(())
 	}
 
+	fn stall_deadline(&self) -> Instant {
+		self.last_progress + self.config.stall_after
+	}
+
+	/// Minimum conservative lease duration required before starting one bounded
+	/// PATCH request so no competing replica can take over mid-request.
+	fn min_patch_lease(&self) -> Duration {
+		self.config.request_timeout + self.config.claim_safety_margin
+	}
+
 	fn check_stall(&self) -> std::result::Result<(), Stop> {
 		if self.last_progress.elapsed() >= self.config.stall_after {
 			return Err(Stop::Stalled);
@@ -315,14 +354,151 @@ impl Worker {
 		Ok(())
 	}
 
+	async fn claim_action(
+		&self,
+		directory: &dyn TaskPodDirectory,
+		claim: &StagingClaim,
+		action: StagingAction,
+	) -> std::result::Result<Option<Duration>, Stop> {
+		self.check_stall()?;
+		tokio::time::timeout_at(
+			self.stall_deadline(),
+			directory.staging_claim(claim, action),
+		)
+		.await
+		.map_err(|_| Stop::Stalled)?
+		.map_err(|e| Stop::Failed(e.to_string()))
+	}
+
+	async fn maybe_renew_claim(
+		&self,
+		lease: &mut Option<ClaimLease<'_>>,
+	) -> std::result::Result<(), Stop> {
+		let Some(active) = lease.as_mut() else {
+			return Ok(());
+		};
+		if Instant::now() < active.renew_at {
+			return Ok(());
+		}
+		if let Some(remaining) = self
+			.claim_action(active.directory, active.claim, StagingAction::Renew)
+			.await?
+		{
+			let now = Instant::now();
+			active.expires_at = now + remaining;
+			active.renew_at = now + remaining / 2;
+		} else {
+			// Defer ownership resolution to the pre-PATCH gate so any bytes
+			// already prepared can still be revalidated if no peer took over.
+			active.expires_at = Instant::now();
+			active.renew_at = self.stall_deadline();
+		}
+		Ok(())
+	}
+
+	async fn release_claim_best_effort(
+		&self,
+		directory: &dyn TaskPodDirectory,
+		claim: &StagingClaim,
+		transfer_succeeded: bool,
+	) {
+		let budget = if transfer_succeeded {
+			self.config.claim_release_timeout
+		} else {
+			self.stall_deadline()
+				.saturating_duration_since(Instant::now())
+				.min(self.config.claim_release_timeout)
+		};
+		if budget.is_zero() {
+			tracing::warn!(space = %claim.space, "Space Base claim left to expire");
+			return;
+		}
+		match tokio::time::timeout(
+			budget,
+			directory.staging_claim(claim, StagingAction::Release),
+		)
+		.await
+		{
+			Ok(Ok(_)) => {}
+			Ok(Err(error)) => {
+				tracing::warn!(%error, space = %claim.space, "Space Base claim left to expire");
+			}
+			Err(_) => {
+				tracing::warn!(space = %claim.space, "Space Base claim release timed out; left to expire");
+			}
+		}
+	}
+
 	/// A refused or failed attempt made no progress: wait, then let the stall
 	/// rule decide whether to try again.
 	async fn retry_later(&self) -> std::result::Result<(), Stop> {
-		tokio::time::sleep(self.config.retry_pause).await;
+		let remaining = self
+			.stall_deadline()
+			.saturating_duration_since(Instant::now());
+		if remaining.is_zero() {
+			return Err(Stop::Stalled);
+		}
+		tokio::time::sleep(self.config.retry_pause.min(remaining)).await;
 		self.check_stall()
 	}
 
 	async fn upload(&mut self, digest: Digest) -> std::result::Result<(), Stop> {
+		let Some(directory) = self.target.directory.clone() else {
+			return self.send_blob(digest, None).await;
+		};
+		let claim = StagingClaim {
+			tenant: self.target.tenant.clone(),
+			space: self.target.space,
+			endpoint: self.base.clone(),
+			digest,
+			owner: Uuid::new_v4(),
+		};
+		let mut previous = None;
+		loop {
+			self.check_stall()?;
+			// Another replica may already have finished, or may still be
+			// making progress. A follower never opens its own source reader.
+			if let Some(head) = self.head(digest).await {
+				if head.length == Some(head.offset) {
+					self.last_progress = Instant::now();
+					return Ok(());
+				}
+				if previous.is_some_and(|at| head.offset > at) {
+					self.last_progress = Instant::now();
+				}
+				previous = Some(head.offset);
+			}
+			let Some(remaining) = self
+				.claim_action(&*directory, &claim, StagingAction::Take)
+				.await?
+			else {
+				self.retry_later().await?;
+				continue;
+			};
+			// Read HEAD again under the claim, since another replica may
+			// have advanced the offset before our transaction committed.
+			let now = Instant::now();
+			let lease = ClaimLease {
+				directory: &*directory,
+				claim: &claim,
+				renew_at: now + remaining / 2,
+				expires_at: now + remaining,
+			};
+			let result = self.send_blob(digest, Some(lease)).await;
+			self.release_claim_best_effort(&*directory, &claim, result.is_ok())
+				.await;
+			match result {
+				Err(Stop::LostClaim) => self.retry_later().await?,
+				other => return other,
+			}
+		}
+	}
+
+	async fn send_blob(
+		&mut self,
+		digest: Digest,
+		mut lease: Option<ClaimLease<'_>>,
+	) -> std::result::Result<(), Stop> {
 		// One reader serves the segments of an attempt, so a blob is read once.
 		let mut source: Option<Source> = None;
 		loop {
@@ -337,13 +513,15 @@ impl Worker {
 				return Ok(());
 			}
 			if source.as_ref().is_none_or(|s| s.position != head.offset) {
-				source = Some(self.open_at(digest, head.offset).await?);
+				source = Some(self.open_at(digest, head.offset, &mut lease).await?);
 			}
 			let reader = source.as_mut().expect("opened above");
 			let want = head.length.map_or(self.config.segment_bytes, |l| {
 				self.config.segment_bytes.min(l.saturating_sub(head.offset))
 			});
-			let (body, end) = reader.segment(want, head.length.is_none()).await?;
+			let (body, end) = reader
+				.segment(want, head.length.is_none(), self, &mut lease)
+				.await?;
 			if head.length.is_some() && end && (body.len() as u64) < want {
 				return Err(Stop::Failed(
 					"Space Base blob is shorter than the Runner expects".into(),
@@ -352,7 +530,102 @@ impl Worker {
 			// The length is declared once the end of the blob is seen.
 			let declared = head.length.or(end.then(|| head.offset + body.len() as u64));
 			let finished = declared.is_some_and(|l| l == head.offset + body.len() as u64);
-			match self.patch(digest, &head, declared, body).await {
+			// Prepare the TLS client before verifying the final lease budget so
+			// client setup cannot consume the verified PATCH window.
+			self.check_stall()?;
+			let client = match tokio::time::timeout_at(
+				self.stall_deadline(),
+				self.target.tls.client(&self.target.endpoint),
+			)
+			.await
+			{
+				Ok(Ok(client)) => client,
+				Ok(Err(_)) => {
+					source = None;
+					self.retry_later().await?;
+					continue;
+				}
+				Err(_) => return Err(Stop::Stalled),
+			};
+			// Before sending the bounded PATCH, prove a fresh remaining lease
+			// that covers request_timeout plus safety margin. If a slow single
+			// read outlived the claim, reacquire and revalidate HEAD before
+			// discarding the already-prepared segment, then recheck/refresh the
+			// remaining local lease budget immediately before PATCH.
+			let mut patch_head = head;
+			let patch_timeout = if let Some(active) = lease.as_mut() {
+				let renewed = self
+					.claim_action(active.directory, active.claim, StagingAction::Renew)
+					.await?;
+				if let Some(remaining) = renewed {
+					let now = Instant::now();
+					active.expires_at = now + remaining;
+					active.renew_at = now + remaining / 2;
+					if remaining < self.min_patch_lease() {
+						return Err(Stop::LostClaim);
+					}
+				} else {
+					let Some(remaining) = self
+						.claim_action(active.directory, active.claim, StagingAction::Take)
+						.await?
+					else {
+						return Err(Stop::LostClaim);
+					};
+					let now = Instant::now();
+					active.expires_at = now + remaining;
+					active.renew_at = now + remaining / 2;
+					let Some(fresh_head) = self.head_with(&client, digest).await else {
+						source = None;
+						self.retry_later().await?;
+						continue;
+					};
+					if fresh_head.length.is_some_and(|l| l == fresh_head.offset) {
+						self.last_progress = Instant::now();
+						return Ok(());
+					}
+					if fresh_head.offset != patch_head.offset {
+						if fresh_head.offset > patch_head.offset {
+							self.last_progress = Instant::now();
+						}
+						source = None;
+						continue;
+					}
+					patch_head = fresh_head;
+					let remaining_after_head =
+						active.expires_at.saturating_duration_since(Instant::now());
+					if remaining_after_head < self.min_patch_lease() {
+						let Some(refreshed) = self
+							.claim_action(active.directory, active.claim, StagingAction::Renew)
+							.await?
+							.filter(|rem| *rem >= self.min_patch_lease())
+						else {
+							return Err(Stop::LostClaim);
+						};
+						let now = Instant::now();
+						active.expires_at = now + refreshed;
+						active.renew_at = now + refreshed / 2;
+					}
+				}
+				self.check_stall()?;
+				let Some(budget) = active
+					.expires_at
+					.saturating_duration_since(Instant::now())
+					.checked_sub(self.config.claim_safety_margin)
+				else {
+					return Err(Stop::LostClaim);
+				};
+				if budget.is_zero() {
+					return Err(Stop::LostClaim);
+				}
+				self.config.request_timeout.min(budget)
+			} else {
+				self.check_stall()?;
+				self.config.request_timeout
+			};
+			match self
+				.patch(&client, digest, &patch_head, declared, body, patch_timeout)
+				.await
+			{
 				Some(204) => {
 					self.last_progress = Instant::now();
 					self.extend_leases().await;
@@ -396,18 +669,22 @@ impl Worker {
 	}
 
 	async fn head(&self, digest: Digest) -> Option<Head> {
-		let response = self
-			.target
-			.tls
-			.client(&self.target.endpoint)
-			.await
-			.ok()?
-			.head(self.url(digest))
-			.header("Tus-Resumable", TUS_VERSION)
-			.timeout(self.config.request_timeout)
-			.send()
-			.await
-			.ok()?;
+		let client = self.target.tls.client(&self.target.endpoint).await.ok()?;
+		self.head_with(&client, digest).await
+	}
+
+	async fn head_with(&self, client: &reqwest::Client, digest: Digest) -> Option<Head> {
+		let response = tokio::time::timeout(
+			self.config.request_timeout,
+			client
+				.head(self.url(digest))
+				.header("Tus-Resumable", TUS_VERSION)
+				.timeout(self.config.request_timeout)
+				.send(),
+		)
+		.await
+		.ok()?
+		.ok()?;
 		if response.status() != reqwest::StatusCode::OK {
 			return None;
 		}
@@ -429,24 +706,21 @@ impl Worker {
 	/// The status of one PATCH, or `None` when it could not be sent.
 	async fn patch(
 		&self,
+		client: &reqwest::Client,
 		digest: Digest,
 		head: &Head,
 		declared: Option<u64>,
 		body: Vec<u8>,
+		timeout: Duration,
 	) -> Option<u16> {
-		let mut request = self
-			.target
-			.tls
-			.client(&self.target.endpoint)
-			.await
-			.ok()?
+		let mut request = client
 			.patch(self.url(digest))
 			.header("Tus-Resumable", TUS_VERSION)
 			.header("Content-Type", OFFSET_STREAM)
 			// The Runner also requires the segment length for an empty final PATCH.
 			.header("Content-Length", body.len())
 			.header("Upload-Offset", head.offset)
-			.timeout(self.config.request_timeout);
+			.timeout(timeout);
 		// While the Runner does not know the length, it is declared on the PATCH
 		// that reaches the end of the blob.
 		if head.length.is_none()
@@ -454,15 +728,25 @@ impl Worker {
 		{
 			request = request.header("Upload-Length", total);
 		}
-		let response = request.body(body).send().await.ok()?;
+		let response = tokio::time::timeout(timeout, request.body(body).send())
+			.await
+			.ok()?
+			.ok()?;
 		Some(response.status().as_u16())
 	}
 
 	/// Open the blob and skip what the Runner already holds. A range past the
 	/// end of the blob is an error in the stores, so a bounded range cannot
 	/// find the end; one reader for the whole attempt can.
-	async fn open_at(&self, digest: Digest, offset: u64) -> std::result::Result<Source, Stop> {
-		let reader = self.open(digest, None).await?;
+	async fn open_at(
+		&self,
+		digest: Digest,
+		offset: u64,
+		lease: &mut Option<ClaimLease<'_>>,
+	) -> std::result::Result<Source, Stop> {
+		let reader = tokio::time::timeout_at(self.stall_deadline(), self.open(digest, None))
+			.await
+			.map_err(|_| Stop::Stalled)??;
 		let mut source = Source {
 			reader,
 			position: 0,
@@ -470,13 +754,14 @@ impl Worker {
 		};
 		let mut skip = offset;
 		while skip > 0 {
+			self.maybe_renew_claim(lease).await?;
 			let step = skip.min(1 << 20) as usize;
 			let mut buffer = vec![0; step];
-			let count = source
-				.reader
-				.read(&mut buffer)
-				.await
-				.map_err(|e| Stop::Failed(e.to_string()))?;
+			let count =
+				tokio::time::timeout_at(self.stall_deadline(), source.reader.read(&mut buffer))
+					.await
+					.map_err(|_| Stop::Stalled)?
+					.map_err(|e| Stop::Failed(e.to_string()))?;
 			if count == 0 {
 				break;
 			}

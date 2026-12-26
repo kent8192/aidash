@@ -594,6 +594,15 @@ pub(crate) async fn clear(tx: &mut Transaction, task: Uuid) -> Result<()> {
 }
 
 /// A healthy renewal or a confirmed absence clears the Runner's wait.
+pub(super) async fn has_reported(tx: &mut Transaction, task: Uuid) -> Result<bool> {
+	Ok(current(tx, task).await?.is_some_and(|wait| {
+		matches!(
+			wait.kind,
+			WaitKind::Unschedulable | WaitKind::ResizeDeferred | WaitKind::Evicted
+		)
+	}))
+}
+
 pub(super) async fn clear_reported(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<()> {
 	clear_kinds(
 		tx,

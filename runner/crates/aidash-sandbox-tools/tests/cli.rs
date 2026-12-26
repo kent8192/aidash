@@ -117,38 +117,59 @@ fn handover_is_private_revocable_and_expires() {
 	assert_eq!(verify(&token), json!({"valid":false}));
 }
 
-async fn head(socket: &mut TcpStream) -> String {
+async fn head(socket: &mut TcpStream, phase: &str) -> String {
 	let mut bytes = vec![];
 	while !bytes.ends_with(b"\r\n\r\n") {
 		assert!(bytes.len() < 65536);
-		bytes.push(socket.read_u8().await.unwrap());
+		let byte = socket.read_u8().await.unwrap_or_else(|error| {
+			panic!(
+				"{phase}: header read failed after {} bytes: {error}",
+				bytes.len()
+			)
+		});
+		bytes.push(byte);
 	}
 	String::from_utf8(bytes).unwrap()
+}
+
+async fn start_proxy(addr: std::net::SocketAddr) -> (tokio::process::Child, u16) {
+	let mut proxy = tokio::process::Command::new(BIN)
+		.args(["browser", "proxy"])
+		.env("HTTPS_PROXY", format!("http://aidash:secret@{addr}"))
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.kill_on_drop(true)
+		.spawn()
+		.unwrap();
+	let mut line = String::new();
+	BufReader::new(proxy.stdout.take().unwrap())
+		.read_line(&mut line)
+		.await
+		.unwrap();
+	let port: u16 =
+		serde_json::from_value(serde_json::from_str::<Value>(&line).unwrap()["port"].clone())
+			.unwrap();
+	(proxy, port)
+}
+
+async fn stop_proxy(mut proxy: tokio::process::Child) {
+	proxy.kill().await.unwrap();
+	let mut stderr = vec![];
+	proxy
+		.stderr
+		.take()
+		.unwrap()
+		.read_to_end(&mut stderr)
+		.await
+		.unwrap();
+	assert!(stderr.is_empty());
 }
 
 #[tokio::test]
 async fn connect_replaces_client_credentials_and_relays_both_directions() {
 	timeout(Duration::from_secs(10), async {
 		let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let mut proxy = tokio::process::Command::new(BIN)
-			.args(["browser", "proxy"])
-			.env(
-				"HTTPS_PROXY",
-				format!("http://aidash:secret@{}", gateway.local_addr().unwrap()),
-			)
-			.stdout(Stdio::piped())
-			.stderr(Stdio::piped())
-			.kill_on_drop(true)
-			.spawn()
-			.unwrap();
-		let mut line = String::new();
-		BufReader::new(proxy.stdout.take().unwrap())
-			.read_line(&mut line)
-			.await
-			.unwrap();
-		let port: u16 =
-			serde_json::from_value(serde_json::from_str::<Value>(&line).unwrap()["port"].clone())
-				.unwrap();
+		let (proxy, port) = start_proxy(gateway.local_addr().unwrap()).await;
 		let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
 		client
 			.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: bad\r\n\r\nping")
@@ -156,7 +177,7 @@ async fn connect_replaces_client_credentials_and_relays_both_directions() {
 			.unwrap();
 		let (mut upstream, _) = gateway.accept().await.unwrap();
 		assert_eq!(
-			head(&mut upstream).await,
+			head(&mut upstream, "initial CONNECT").await,
 			"CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic YWlkYXNoOnNlY3JldA==\r\n\r\n"
 		);
 		let mut ping = [0; 4];
@@ -179,30 +200,39 @@ async fn connect_replaces_client_credentials_and_relays_both_directions() {
 			.unwrap();
 		let (mut idle, _) = gateway.accept().await.unwrap();
 		assert!(
-			head(&mut idle)
+			head(&mut idle, "idle CONNECT")
 				.await
 				.starts_with("CONNECT example.org:443 ")
 		);
 		drop(disconnected);
 		assert_eq!(idle.read(&mut [0; 1]).await.unwrap(), 0);
 
-		drop(gateway);
+		stop_proxy(proxy).await;
+	})
+	.await
+	.unwrap();
+}
+
+#[tokio::test]
+async fn an_unavailable_gateway_returns_bad_gateway() {
+	timeout(Duration::from_secs(10), async {
+		// Keep this endpoint bound but never listen. Dropping a listener here
+		// lets another CLI fixture claim the port before the proxy dials it.
+		let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+		reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+		let (proxy, port) = start_proxy(reserved.local_addr().unwrap()).await;
 		let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
 		client
 			.write_all(b"CONNECT example.org:443 HTTP/1.1\r\n\r\n")
 			.await
 			.unwrap();
-		assert!(head(&mut client).await.starts_with("HTTP/1.1 502"));
-		proxy.kill().await.unwrap();
-		let mut stderr = vec![];
-		proxy
-			.stderr
-			.take()
-			.unwrap()
-			.read_to_end(&mut stderr)
-			.await
-			.unwrap();
-		assert!(stderr.is_empty());
+		assert!(
+			head(&mut client, "gateway refusal")
+				.await
+				.starts_with("HTTP/1.1 502")
+		);
+		stop_proxy(proxy).await;
+		drop(reserved);
 	})
 	.await
 	.unwrap();
@@ -237,7 +267,7 @@ async fn tab_cap_keeps_known_pages_and_ignores_workers() {
 		] {
 			let (mut stream, _) = cdp.accept().await.unwrap();
 			assert!(
-				head(&mut stream)
+				head(&mut stream, path)
 					.await
 					.starts_with(&format!("GET /json/{path} HTTP/1.1\r\n"))
 			);

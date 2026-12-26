@@ -321,11 +321,11 @@ async fn activate(
 				"Thread index changed during re-embedding".into(),
 			));
 		}
-		lock_generation(&mut **tx, plan).await?;
 	}
 
 	// Both personal Drive publication and switch staging must be fenced
-	// before this last readiness check. Keep these locks through commit.
+	// before this last readiness check. Acquire DriveIndexBuilds before
+	// locking SemanticIndexes and SemanticEntries to preserve lock order.
 	if paid::blocked(&mut **tx, tenant, paid::Build::Switch(claim.revision)).await?
 		|| !crate::apps::drives::index::publish_reembedding(
 			&mut **tx,
@@ -336,6 +336,9 @@ async fn activate(
 		.await?
 	{
 		return Err(Error::Conflict("Tenant replacement is incomplete".into()));
+	}
+	for plan in &prepared {
+		lock_generation(&mut **tx, plan).await?;
 	}
 	for plan in prepared {
 		publish(&mut **tx, plan).await?;

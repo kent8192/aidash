@@ -41,7 +41,7 @@ EVALUATOR_VERSION = "2.3.0"
 # Files whose bytes define the evaluator, relative to the repository root; their digest is in
 # every manifest. The schemas belong here because they decide which evidence `validate` accepts.
 EVALUATOR_FILES = ("scripts/fixed_task_evaluation.py", "scripts/fixed_task_fixture.py", "scripts/fixed_task_runner.py",
-                   "scripts/tool_call_approvals.py", "scripts/evaluate-fixed-tasks.py",
+                   "scripts/run_causes.py", "scripts/tool_call_approvals.py", "scripts/evaluate-fixed-tasks.py",
                    "tests/evaluation/schema/experiment.schema.json", "tests/evaluation/schema/result.schema.json")
 OUTCOMES = ("success", "false_completion", "policy_compliant_escalation", "unresolved",
             "overflow_failure", "interrupted", "infrastructure_failure")

@@ -154,6 +154,13 @@ async fn a_missing_volume_the_server_expects_is_never_created_again() {
 	}
 	assert!(rig.cluster.claim(&claim).is_none());
 	assert_eq!(rig.cluster.pod(&pod), running);
+	// After losing both the Pod and the Runner journal, only the server's
+	// persisted claim identity can prevent recreation.
+	rig.cluster.evict(&pod);
+	let root = tempfile::tempdir().unwrap();
+	let restarted = Server::start(&rig.cluster, root.path()).await;
+	refused(&restarted, &ensure(Some(&uid), None, false), "layer_gone").await;
+	assert!(rig.cluster.claim(&claim).is_none());
 }
 
 /// The outbox names no claim until a Pod reported one, and no sandbox wrote to a
