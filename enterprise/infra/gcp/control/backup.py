@@ -95,8 +95,10 @@ def take(plan, generation, sha, cluster):
         state = backup.get("state")
         if state == "SUCCEEDED":
             # A scope that selected nothing also succeeds; that is no backup.
-            if not backup.get("containsVolumeData") or not backup.get("resourceCount") or not backup.get("volumeCount"):
-                raise Refused("The Pre-update Backup contains no volume data")
+            # Stateless production runs with zero retained PVCs (ADR 0266, ADR 0267),
+            # so resourceCount and containsSecrets verify the GKE config backup.
+            if not backup.get("resourceCount"):
+                raise Refused("The Pre-update Backup contains no resources")
             # Permissive mode relaxes the plan for the backup and needs extra
             # restore setup; a backup taken that way is not the supported point.
             if backup.get("permissiveMode", False):

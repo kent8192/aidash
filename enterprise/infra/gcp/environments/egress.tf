@@ -83,7 +83,7 @@ resource "google_container_node_pool" "egress" {
   name               = "aidash-egress-${each.key}"
   cluster            = google_container_cluster.aidash.name
   location           = google_container_cluster.aidash.location
-  node_locations     = concat([local.zone], local.standby_zones)
+  node_locations     = local.node_locations
   initial_node_count = 0
   autoscaling {
     total_min_node_count = 0

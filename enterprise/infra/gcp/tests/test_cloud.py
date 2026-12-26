@@ -452,10 +452,10 @@ class PlanTests(unittest.TestCase):
         with patch.dict(os.environ, {"AIDASH_GCIP_IDP_SECRETS": ""}):
             self.apply("google_container_node_pool", ["no-op"])
 
-    def test_shared_cluster_and_preview_disk_are_never_deleted(self):
+    def test_shared_cluster_and_cloud_sql_are_never_deleted(self):
         for kind, message in [
             ("google_container_cluster", "shared cluster"),
-            ("google_compute_disk", "preview TLS disk"),
+            ("google_sql_database_instance", "Cloud SQL database instance"),
         ]:
             for actions in [["delete"], ["delete", "create"], ["create", "delete"]]:
                 with self.subTest(kind=kind, actions=actions):

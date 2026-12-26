@@ -403,14 +403,6 @@
       "reason": "Stateless broker secret refresh task with no database pool (ADR 0234)."
     },
     {
-      "path": "enterprise/infra/gcp/observer/src/main.rs",
-      "site": "begin",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
       "path": "server/src/apps/collections/service.rs",
       "site": "open_app_access",
       "kind": "tx-owner",

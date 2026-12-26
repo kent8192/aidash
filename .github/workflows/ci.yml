@@ -174,9 +174,6 @@ jobs:
           - workspace: desktop
             directory: desktop/src-tauri
             features: ""
-          - workspace: observer
-            directory: enterprise/infra/gcp/observer
-            features: ""
           - workspace: acp
             directory: crates/aidash-integrations/acp
             features: ""

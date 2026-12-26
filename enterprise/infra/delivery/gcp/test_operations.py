@@ -47,12 +47,7 @@ class OperationalObservationTests(unittest.TestCase):
         self.backup = {
             "name": plan + "/backups/observed", "state": "SUCCEEDED", "createTime": "2026-10-12T19:00:00Z", "completeTime": "2026-10-12T19:15:00Z",
             "clusterMetadata": {"cluster": cluster}, "selectedApplications": {"namespacedNames": [APPLICATION]},
-            "containsVolumeData": True, "containsSecrets": True, "volumeCount": 5,
-        }
-        ledger = {
-            "kind": "PersistentVolumeClaim", "metadata": {
-                "namespace": "aidash-production", "name": "memory-recovery", "labels": {"aidash.run/backup": "exclude"},
-            },
+            "containsVolumeData": True, "containsSecrets": True, "resourceCount": 12, "volumeCount": 0,
         }
         self.membership = {
             "application": {
@@ -61,8 +56,8 @@ class OperationalObservationTests(unittest.TestCase):
                     {"key": "aidash.run/backup", "operator": "NotIn", "values": ["exclude"]},
                 ]}}},
             },
-            "claims": [ledger, {"kind": "PersistentVolumeClaim", "metadata": {"namespace": "aidash-production", "name": "capability-objects"}}],
-            "excluded": [deepcopy(ledger)],
+            "claims": [],
+            "excluded": [],
         }
         self.channel = {"name": channel, "type": "email", "labels": {"email_address": "prod.deployment@aidash.run"}, "enabled": True}
         self.uptime = {
@@ -159,34 +154,18 @@ class OperationalObservationTests(unittest.TestCase):
                 with self.assertRaisesRegex(Refused, "ProtectedApplication selector"):
                     self.observe()
 
-    def test_daily_inspection_rejects_missing_or_included_ledger_claims(self):
+    def test_daily_inspection_rejects_unexpected_claims_or_exclusions(self):
         for mutate in (
             lambda: self.membership.update(application=None),
             lambda: self.membership["application"]["metadata"].update(namespace="other"),
-            lambda: self.membership["claims"].pop(0),
-            lambda: self.membership["claims"][0]["metadata"].pop("labels"),
-            lambda: self.membership["claims"][0]["metadata"]["labels"].update({"aidash.run/backup": "include"}),
-            lambda: self.membership.update(excluded=[]),
+            lambda: self.membership["claims"].append({"kind": "PersistentVolumeClaim", "metadata": {"namespace": "aidash-production", "name": "memory-recovery"}}),
+            lambda: self.membership["excluded"].append({"kind": "Secret", "metadata": {"namespace": "aidash-production", "name": "app-runtime", "labels": {"aidash.run/backup": "exclude"}}}),
         ):
             with self.subTest(mutate=mutate):
                 self.setUp()
                 mutate()
                 with self.assertRaises(Refused):
                     self.observe()
-
-    def test_daily_inspection_rejects_missing_retained_claims_and_other_exclusions(self):
-        for kind, name in (("PersistentVolumeClaim", "capability-objects"), ("Secret", "app-runtime")):
-            with self.subTest(kind=kind, name=name):
-                self.setUp()
-                self.membership["excluded"].append({
-                    "kind": kind, "metadata": {"namespace": "aidash-production", "name": name, "labels": {"aidash.run/backup": "exclude"}},
-                })
-                with self.assertRaisesRegex(Refused, "other than the ledger"):
-                    self.observe()
-        self.setUp()
-        self.membership["claims"].pop()
-        with self.assertRaisesRegex(Refused, "Retained volumes are missing"):
-            self.observe()
 
     def test_pre_update_plans_must_stay_unscheduled_application_scoped_and_unable_to_delete_the_namespace(self):
         mutations = [
@@ -283,7 +262,7 @@ class OperationalObservationTests(unittest.TestCase):
 
     def test_observed_scope_tls_recipient_and_alert_drift_are_rejected(self):
         mutations = [
-            (lambda: self.backup.update(containsVolumeData=False), "configured production data"),
+            (lambda: self.backup.update(containsSecrets=False), "configured production data"),
             (lambda: self.channel["labels"].update(email_address="other@example.com"), "notification channel"),
             (lambda: self.uptime["httpCheck"].update(validateSsl=False), "HTTPS origin"),
             (lambda: self.policies[2]["conditions"][0]["conditionThreshold"].update(filter='metric.type = "kubernetes.io/container/restart_count"'), "alert condition"),

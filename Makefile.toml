@@ -73,7 +73,6 @@ dependencies = [
   "k8s-build-backend",
   "k8s-build-frontend",
   "k8s-load",
-  "k8s-apply-infra",
   "k8s-helm",
   "k8s-restart-server",
   "k8s-restart-worker",
@@ -169,19 +168,6 @@ args = [
   "aidash-local",
 ]
 
-[tasks.k8s-apply-infra]
-private = true
-command = "kubectl"
-args = [
-  "--kubeconfig",
-  "private/local-k8s/kubeconfig",
-  "-n",
-  "aidash-local",
-  "apply",
-  "-f",
-  "deploy/local-k8s/infra.yaml",
-]
-
 [tasks.k8s-helm]
 private = true
 command = "helm"
@@ -200,12 +186,6 @@ args = [
   "deployment.id=aidash://node-a",
   "--set-string",
   "existingSecret=aidash-local-app",
-  "--set-string",
-  "memoryRecovery.existingClaim=aidash-memory-recovery",
-  "--set-string",
-  "memoryRecovery.directory=/var/lib/aidash/memory-recovery/home",
-  "--set-string",
-  "memoryRecovery.subPath=home",
   "--set-string",
   "image.repository=aidash",
   "--set-string",

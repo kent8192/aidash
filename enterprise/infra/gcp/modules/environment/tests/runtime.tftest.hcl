@@ -26,6 +26,22 @@ override_resource {
   }
 }
 
+override_resource {
+  target = google_service_account.runner
+  values = {
+    name  = "projects/aidash-fixture/serviceAccounts/fixture-runner@aidash-fixture.iam.gserviceaccount.com"
+    email = "fixture-runner@aidash-fixture.iam.gserviceaccount.com"
+  }
+}
+
+override_resource {
+  target = google_service_account.preview
+  values = {
+    name  = "projects/aidash-fixture/serviceAccounts/fixture-preview@aidash-fixture.iam.gserviceaccount.com"
+    email = "fixture-preview@aidash-fixture.iam.gserviceaccount.com"
+  }
+}
+
 run "running_pool_and_workload_identities" {
   command = apply
   override_resource {

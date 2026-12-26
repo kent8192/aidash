@@ -3,9 +3,8 @@
 # SPDX-License-Identifier: BUSL-1.1
 # See enterprise/LICENSE.
 
-"""Run controller SQL and observer checks against a fresh local-only PostgreSQL container."""
+"""Run controller SQL checks against a fresh local-only PostgreSQL container."""
 
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -13,7 +12,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "enterprise/infra/gcp/control"))
-from kube import LEGACY_OWNERSHIP_SQL, OBSERVER_ROLE, OWNER_ROLE, observer_sql, MEMORY_ROLE, memory_role_sql  # noqa: E402
+from kube import LEGACY_OWNERSHIP_SQL, OWNER_ROLE, MEMORY_ROLE, memory_role_sql  # noqa: E402
 
 
 def check_legacy_ownership(container):
@@ -42,7 +41,7 @@ def check_legacy_ownership(container):
 
 def check_memory_role(container):
     """Exercise the deployed login and guards, including its required row locks."""
-    database = "aidash_observer_test"
+    database = "aidash_role_test"
     def psql(sql, role="postgres", success=True):
         result = subprocess.run(["docker", "exec", "-i", container, "psql", "-h", "127.0.0.1", "-U", role,
                                  "-d", database, "-v", "ON_ERROR_STOP=1", "--no-psqlrc", "--tuples-only", "--no-align"],
@@ -70,11 +69,11 @@ def main():
             "--detach",
             "--rm",
             "--label",
-            "aidash-purpose=infra-observer-test",
+            "aidash-purpose=infra-role-test",
             "--env",
             "POSTGRES_HOST_AUTH_METHOD=trust",
             "--env",
-            "POSTGRES_DB=aidash_observer_test",
+            "POSTGRES_DB=aidash_role_test",
             "--publish",
             "127.0.0.1::5432",
             "postgres:17-bookworm",
@@ -83,8 +82,6 @@ def main():
     ).strip()
     try:
         for _ in range(50):
-            # The image's temporary initialization server only accepts Unix
-            # sockets. Wait for the TCP listener used by the observer instead.
             probe = subprocess.run(
                 [
                     "docker",
@@ -96,7 +93,7 @@ def main():
                     "-U",
                     "postgres",
                     "-d",
-                    "aidash_observer_test",
+                    "aidash_role_test",
                 ],
                 capture_output=True,
             )
@@ -105,39 +102,9 @@ def main():
             time.sleep(1)
         else:
             raise RuntimeError("disposable PostgreSQL did not become ready")
-        port = (
-            subprocess.check_output(
-                ["docker", "port", container, "5432/tcp"], text=True
-            )
-            .strip()
-            .rsplit(":", 1)[1]
-        )
         check_legacy_ownership(container)
         check_memory_role(container)
-        if "--memory-role-only" in sys.argv:
-            print("memory recovery login: row locks allowed, mutations and privilege escalation refused")
-            return
-        environment = dict(
-            os.environ,
-            AIDASH_OBSERVER_TEST_DATABASE_URL=f"postgres://postgres@127.0.0.1:{port}/aidash_observer_test",
-            # The deployed observer connects as its own role; the test applies
-            # the controller's exact grants and observes through that role.
-            AIDASH_OBSERVER_TEST_ROLE_SQL=observer_sql("aidash_observer_test"),
-            AIDASH_OBSERVER_TEST_ROLE_URL=f"postgres://{OBSERVER_ROLE}@127.0.0.1:{port}/aidash_observer_test",
-        )
-        subprocess.run(
-            [
-                "cargo",
-                "test",
-                "--locked",
-                "--manifest-path",
-                str(ROOT / "enterprise/infra/gcp/observer/Cargo.toml"),
-                "--",
-                "--ignored",
-            ],
-            env=environment,
-            check=True,
-        )
+        print("controller role SQL: legacy ownership check and read-only memory recovery login verified")
     finally:
         subprocess.run(
             ["docker", "rm", "--force", container],

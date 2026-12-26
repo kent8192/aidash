@@ -102,11 +102,12 @@ exposed through either Service.
 
 ## State and dependencies
 
-Aidash Pods run with a read-only root filesystem. Built-in Memory additionally
-requires an independently initialized and retained Home recovery ledger through
-`memoryRecovery.existingClaim`. Server and worker share that ReadWriteOnce claim;
-it must not be restored from a PostgreSQL backup. PostgreSQL
-retains threads, task/run IDs, journals, artifacts, leases, transaction
+Aidash Pods run with a read-only root filesystem and zero PersistentVolumeClaims.
+In Kubernetes, Built-in Memory stores its independently initialized Home recovery
+ledger in Object Storage through `memoryRecovery.backend` (`gcs` or `s3`) and
+`memoryRecovery.bucket`, never inside PostgreSQL backups. Local development uses
+`FileRecovery` on a local directory instead. PostgreSQL
+retains threads, task and run IDs, journals, artifacts, leases, transaction
 decisions, policy and semantic source state. Use persistent volumes or a managed
 database with durable storage, tested backups, and a retention policy independent
 of the Aidash Helm release. Only `aidash migrate`, run as `aidash_owner` before
@@ -157,15 +158,10 @@ dynamic worker scaling with `worker.autoscaling.enabled=true` (ADR 0193). Each
 worker Pod runs concurrent Work Queue execution loops up to `worker.slots`.
 Allow for each replica's [disk-backed spool](../deploy/helm/aidash/README.md#worker-spool)
 when sizing Cluster Nodes. The default worker requests `3Gi` of ephemeral storage.
-Without a Home ledger or shared capability storage claim, rolling updates allow
-one surge Pod and keep existing ready replicas until replacements become
-available. With `memoryRecovery.existingClaim` or
-`capabilities.storage.existingClaim` (ReadWriteOnce shared claims), required Pod
-affinity co-locates both roles on one Cluster Node and `Recreate` prevents
-Multi-Attach during replacement; this profile pauses during replacement and disk
-reattachment, and any worker autoscaling remains bounded by that single Cluster
-Node's capacity. Deployments without shared RWO claims can scale worker Pods
-horizontally across Cluster Nodes.
+Because server and worker Deployments mount no shared ReadWriteOnce claims,
+rolling updates allow one surge Pod and keep existing ready replicas until
+replacements become available, and worker Pods scale horizontally across Cluster
+Nodes without co-location constraints.
 
 Workers push their metrics over OTLP (ADR 0195) instead of serving
 `/metrics`, including `aidash_work_queue_runnable_items` and

@@ -10,11 +10,10 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "control"))
 from policy import (
+    IMAGE_KINDS,
     Refused,
     attach_release,
     build_needed,
-    failed_stop_due,
-    idle_due,
     preview_command,
     transition,
 )
@@ -86,7 +85,7 @@ class LifecycleTests(unittest.TestCase):
         state = self.apply({}, self.request())
         images = {
             name: f"us-central1-docker.pkg.dev/fixture/aidash/{name}@sha256:{'a' * 64}"
-            for name in ("app", "postgres", "sandbox", "observer", "nats", "control", "edge", "caddy")
+            for name in IMAGE_KINDS
         }
         release = {"source_sha": "a" * 40, "trusted_sha": TRUSTED, "images": images}
         self.assertTrue(attach_release(state, "test", 1, release, TRUSTED)[1])
@@ -107,7 +106,7 @@ class LifecycleTests(unittest.TestCase):
         state = self.apply({}, self.request())
         images = {
             name: f"us-central1-docker.pkg.dev/fixture/aidash/{name}@sha256:{'a' * 64}"
-            for name in ("app", "postgres", "sandbox", "observer", "nats", "control", "edge", "caddy")
+            for name in IMAGE_KINDS
         }
         release = {"source_sha": "a" * 40, "trusted_sha": TRUSTED, "images": images}
         # A build from another trusted commit never attaches.
@@ -178,34 +177,6 @@ class LifecycleTests(unittest.TestCase):
             "/preview up $(bad)",
         ]:
             self.assertIsNone(preview_command(body))
-
-    def test_unknown_or_old_observation_defers_shutdown(self):
-        value = dict(
-            protocol="aidash-infra-activity/1",
-            busy=False,
-            observed_at=10000,
-            last_active=0,
-        )
-        self.assertTrue(idle_due(value, 10000))
-        self.assertFalse(idle_due(value, 10000, keepalive_at=9999))
-        self.assertFalse(idle_due(dict(value, busy=True), 10000))
-        self.assertFalse(idle_due(dict(value, last_active=9999), 10000))
-        with self.assertRaises(Refused):
-            idle_due(value, 10121)
-        with self.assertRaises(Refused):
-            idle_due(dict(value, protocol="unknown"), 10000)
-
-    def test_failed_stop_waits_an_hour_from_the_deployment_failure_or_latest_request(self):
-        self.assertFalse(failed_stop_due({"failed_deployment_at": 1000}, 4599))
-        self.assertTrue(failed_stop_due({"failed_deployment_at": 1000}, 4600))
-        self.assertFalse(failed_stop_due({"failed_deployment_at": 1000, "keepalive_at": 2000}, 4600))
-        self.assertFalse(failed_stop_due({"failed_deployment_at": 1000, "requested_at": 2000}, 4600))
-        # An earlier outcome receipt does not start the hour before the deployment failed.
-        self.assertFalse(failed_stop_due({"outcome_at": 1000, "failed_deployment_at": 9000}, 9000 + 3599))
-        self.assertTrue(failed_stop_due({"outcome_at": 1000, "failed_deployment_at": 9000}, 9000 + 3600))
-        # Without a failure time it still counts from the request.
-        self.assertFalse(failed_stop_due({"requested_at": 1000}, 4599))
-        self.assertTrue(failed_stop_due({"requested_at": 1000}, 4600))
 
     def test_update_keeps_the_force_of_a_stop_that_has_not_completed(self):
         request = self.request(identity="develop")

@@ -9,6 +9,7 @@ locals {
     "secretmanager.googleapis.com", "storage.googleapis.com", "sts.googleapis.com",
     "cloudresourcemanager.googleapis.com",
     "run.googleapis.com", "cloudkms.googleapis.com",
+    "sqladmin.googleapis.com", "servicenetworking.googleapis.com",
   ])
   deploy_branch             = var.deployment_tier == "production" ? "main" : var.automation_branch
   deploy_workflow           = var.deployment_tier == "production" ? "gcp-production.yml" : "gcp-environments.yml"
@@ -104,6 +105,7 @@ resource "google_project_iam_member" "deploy" {
     "roles/secretmanager.admin", "roles/artifactregistry.reader",
     "roles/serviceusage.serviceUsageConsumer",
     "roles/run.admin", "roles/cloudkms.admin",
+    "roles/cloudsql.admin", "roles/servicenetworking.networksAdmin",
   ])
   project = var.project_id
   role    = each.value

@@ -3,6 +3,15 @@
 # See enterprise/LICENSE.
 
 mock_provider "google" {
+  mock_resource "google_compute_network" {
+    defaults = { id = "projects/aidash-fixture/global/networks/aidash" }
+  }
+  mock_resource "google_sql_database_instance" {
+    defaults = {
+      connection_name    = "aidash-fixture:us-central1:aidash-nonproduction"
+      private_ip_address = "10.40.1.10"
+    }
+  }
   mock_resource "google_kms_key_ring" {
     defaults = { id = "projects/aidash-fixture/locations/us-central1/keyRings/aidash-test-capability" }
   }

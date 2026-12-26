@@ -24,7 +24,9 @@ run "storage_foundation_does_not_grant_history_deletion_or_project_admin" {
       !contains(google_project_iam_custom_role.memory_bucket_configure[0].permissions, "storage.buckets.delete") &&
       strcontains(google_project_iam_member.memory_bucket_configure[0].condition[0].expression, "projects/_/buckets/aidash-fixture-aidash-") &&
       strcontains(google_project_iam_member.memory_bucket_configure[0].condition[0].expression, "-memory-history") &&
-      strcontains(google_project_iam_member.memory_bucket_configure[0].condition[0].expression, "-memory-archives")
+      strcontains(google_project_iam_member.memory_bucket_configure[0].condition[0].expression, "-memory-archives") &&
+      strcontains(google_project_iam_member.memory_bucket_configure[0].condition[0].expression, "-memory-ledger") &&
+      strcontains(google_project_iam_member.memory_bucket_configure[0].condition[0].expression, "-capabilities")
     )
     error_message = "Writers cannot erase safety history and automation cannot administer unrelated buckets or project IAM."
   }

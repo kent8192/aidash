@@ -53,7 +53,7 @@ resource "google_project_iam_member" "memory_bucket_configure" {
   member  = "serviceAccount:${google_service_account.automation["deploy"].email}"
   condition {
     title      = "only-aidash-recovery-buckets"
-    expression = "resource.name.startsWith('projects/_/buckets/${substr(var.project_id, 0, 20)}-aidash-') && (resource.name.endsWith('-memory-history') || resource.name.endsWith('-memory-archives'))"
+    expression = "resource.name.startsWith('projects/_/buckets/${substr(var.project_id, 0, 20)}-aidash-') && (resource.name.endsWith('-memory-history') || resource.name.endsWith('-memory-archives') || resource.name.endsWith('-memory-ledger') || resource.name.endsWith('-capabilities'))"
   }
 }
 

@@ -241,8 +241,8 @@ class Cluster:
                                           "frontend": {"enabled": False}, "providerCredentials": {"settings": None},
                                           "keylessEndpoints": {"permittedPrivateOrigins": origins}})
         for obj in resources:
-            if obj["kind"] == "Deployment":
-                role = obj["metadata"]["labels"]["app.kubernetes.io/component"]
+            role = (obj.get("metadata", {}).get("labels") or {}).get("app.kubernetes.io/component")
+            if obj["kind"] == "Deployment" and role in {"server", "worker"}:
                 obj["metadata"]["name"] = f"{release}-{role}"
                 template = obj["spec"]["template"]
                 template["metadata"]["labels"].update({"app": release, "role": role})

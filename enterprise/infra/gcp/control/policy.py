@@ -10,7 +10,7 @@ import re
 SHA = re.compile(r"[0-9a-f]{40}")
 ENVIRONMENT = re.compile(r"(?:develop|test|pr-[1-9][0-9]*|production)")
 DEVELOP = re.compile(r"develop/[0-9]+\.[0-9]+\.[0-9]+")
-IMAGE_KINDS = ("app", "postgres", "sandbox", "observer", "nats", "control", "edge", "caddy")
+IMAGE_KINDS = ("app", "sandbox", "nats", "control", "caddy")
 PREVIEW = re.compile(
     r"/preview (up|stop|destroy)(?: (spot|normal))?(?: ([0-9a-f]{40}))?"
 )
@@ -199,8 +199,8 @@ def transition(state, request, incarnation, now, hostname_token="", production=F
 def current_release(entry, trusted):
     """The retained release, only if the reconciling trusted revision built it.
 
-    Privileged images (control, edge, observer) speak protocols with the charts
-    and controller of the same trusted commit; a release from another commit is
+    Privileged images (control, nats) speak protocols with the charts and
+    controller of the same trusted commit; a release from another commit is
     never combined with them and must be rebuilt.
     """
     release = entry.get("release")
@@ -232,28 +232,3 @@ def attach_release(state, identity, generation, release, trusted):
             )
     entry["release"] = release
     return result, True
-
-
-# The nonproduction stop threshold, for an idle and for a failed Environment alike.
-STOP_AFTER_SECONDS = 3600
-
-
-def idle_due(observation, now, keepalive_at=0):
-    if observation.get("protocol") != "aidash-infra-activity/1":
-        raise Refused("Unknown activity protocol")
-    if not 0 <= now - observation["observed_at"] <= 120:
-        raise Refused("Activity observation is stale")
-    return (
-        not observation["busy"]
-        and now - max(observation["last_active"], keepalive_at) >= STOP_AFTER_SECONDS
-    )
-
-
-def failed_stop_due(entry, now):
-    """Whether the hour for inspecting a failed deployment has passed.
-
-    It counts from the deployment failure itself: `outcome_at` can predate it,
-    because a generation that already failed before deploying keeps its receipt.
-    """
-    latest = max(entry.get(key, 0) for key in ("failed_deployment_at", "keepalive_at", "requested_at"))
-    return now - latest >= STOP_AFTER_SECONDS

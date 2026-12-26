@@ -3,6 +3,17 @@
 # See enterprise/LICENSE.
 
 mock_provider "google" {
+  mock_resource "google_compute_network" {
+    defaults = {
+      id = "projects/aidash-fixture/global/networks/aidash"
+    }
+  }
+  mock_resource "google_sql_database_instance" {
+    defaults = {
+      connection_name    = "aidash-fixture:us-central1:aidash-nonproduction"
+      private_ip_address = "10.40.1.10"
+    }
+  }
   mock_resource "google_service_account" {
     defaults = {
       name  = "projects/aidash-fixture/serviceAccounts/aidash-gke-nodes@aidash-fixture.iam.gserviceaccount.com"

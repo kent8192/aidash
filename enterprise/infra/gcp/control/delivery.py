@@ -380,12 +380,20 @@ def staging_publication_complete(config, entry):
 
 
 def install_tls(config, cluster, identity, output):
-    if not re.fullmatch(r"[a-f0-9]{32}\.preview\.aidash\.run", output.get("hostname", "")):
-        return
-    secret = config.get("preview_tls_secret", "")
+    hostname_value = output.get("hostname", "")
+    import kube
+    if re.fullmatch(r"[a-f0-9]{32}\.preview\.aidash\.run", hostname_value):
+        secret = config.get("preview_tls_secret", "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", secret):
+            raise Refused("Configure the trusted wildcard TLS secret before preview deployment")
+        data = json.loads(run("gcloud", "secrets", "versions", "access", "latest", "--secret", secret,
+                              "--project", config["project_id"]))
+        return kube.install_preview_tls(cluster, identity, data["certificate_pem"], data["private_key_pem"])
+    secret = config.get("edge_tls_secret", "")
+    if not secret:
+        return False
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", secret):
-        raise Refused("Configure the trusted wildcard TLS secret before preview deployment")
+        raise Refused("Configure a valid edge TLS secret name")
     data = json.loads(run("gcloud", "secrets", "versions", "access", "latest", "--secret", secret,
                           "--project", config["project_id"]))
-    import kube
-    return kube.install_preview_tls(cluster, identity, data["certificate_pem"], data["private_key_pem"])
+    return kube.install_edge_tls(cluster, identity, hostname_value, data["certificate_pem"], data["private_key_pem"])

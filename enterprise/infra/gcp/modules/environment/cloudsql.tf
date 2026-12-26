@@ -1,0 +1,131 @@
+# SPDX-FileCopyrightText: 2026 kent8192
+# SPDX-License-Identifier: BUSL-1.1
+# See enterprise/LICENSE.
+
+// Externalized Object Storage (ADR 0266) and per-Environment Cloud SQL logical
+// database and IAM database users (ADR 0267).
+
+locals {
+  database_name = "aidash_${replace(var.environment_id, "-", "_")}"
+  // Cloud SQL PostgreSQL IAM service account usernames strip the .gserviceaccount.com suffix.
+  cloudsql_role_accounts = {
+    server  = google_service_account.workload["server"].email
+    worker  = google_service_account.workload["worker"].email
+    egress  = google_service_account.egress.email
+    runner  = google_service_account.runner.email
+    preview = google_service_account.preview.email
+  }
+  cloudsql_iam_users = {
+    for role, email in local.cloudsql_role_accounts : role => trimsuffix(email, ".gserviceaccount.com")
+  }
+}
+
+resource "google_storage_bucket" "capabilities" {
+  project                     = var.project_id
+  name                        = "${local.memory_bucket_prefix}-capabilities"
+  location                    = "US-CENTRAL1"
+  uniform_bucket_level_access = true
+  public_access_prevention    = "enforced"
+  force_destroy               = var.deployment_tier != "production"
+  labels                      = local.labels
+}
+
+resource "google_storage_bucket" "memory_ledger" {
+  project                     = var.project_id
+  name                        = "${local.memory_bucket_prefix}-memory-ledger"
+  location                    = "US-CENTRAL1"
+  uniform_bucket_level_access = true
+  public_access_prevention    = "enforced"
+  force_destroy               = var.deployment_tier != "production"
+  labels                      = local.labels
+  // Versioned independent revocation ledger (ADR 0083, ADR 0266).
+  versioning { enabled = true }
+}
+
+resource "google_storage_bucket_iam_member" "capabilities_writers" {
+  for_each = {
+    server = google_service_account.workload["server"].email
+    worker = google_service_account.workload["worker"].email
+    runner = google_service_account.runner.email
+  }
+  bucket = google_storage_bucket.capabilities.name
+  role   = "roles/storage.objectAdmin"
+  member = "serviceAccount:${each.value}"
+}
+
+resource "google_storage_bucket_iam_member" "capabilities_preview_reader" {
+  bucket = google_storage_bucket.capabilities.name
+  role   = "roles/storage.objectViewer"
+  member = "serviceAccount:${google_service_account.preview.email}"
+}
+
+resource "google_storage_bucket_iam_member" "memory_ledger_writers" {
+  for_each = google_service_account.workload
+  bucket   = google_storage_bucket.memory_ledger.name
+  role     = "roles/storage.objectAdmin"
+  member   = "serviceAccount:${each.value.email}"
+}
+
+resource "google_storage_bucket_iam_member" "memory_ledger_backup_reader" {
+  count  = local.memory_recovery_required ? 1 : 0
+  bucket = google_storage_bucket.memory_ledger.name
+  role   = "roles/storage.objectViewer"
+  member = "serviceAccount:${google_service_account.memory_jobs["backup"].email}"
+}
+
+resource "google_sql_database" "environment" {
+  count    = var.cloudsql != null ? 1 : 0
+  project  = var.project_id
+  instance = var.cloudsql.instance_name
+  name     = local.database_name
+}
+
+resource "google_sql_user" "workload" {
+  for_each = var.cloudsql != null ? local.cloudsql_iam_users : {}
+  project  = var.project_id
+  instance = var.cloudsql.instance_name
+  name     = each.value
+  type     = "CLOUD_IAM_SERVICE_ACCOUNT"
+}
+
+resource "google_sql_user" "memory_jobs" {
+  for_each = var.cloudsql != null && local.memory_recovery_required ? google_service_account.memory_jobs : {}
+  project  = var.project_id
+  instance = var.cloudsql.instance_name
+  name     = trimsuffix(each.value.email, ".gserviceaccount.com")
+  type     = "CLOUD_IAM_SERVICE_ACCOUNT"
+}
+
+resource "google_project_iam_member" "cloudsql_client" {
+  for_each = var.cloudsql != null ? local.cloudsql_role_accounts : {}
+  project  = var.project_id
+  role     = "roles/cloudsql.client"
+  member   = "serviceAccount:${each.value}"
+}
+
+resource "google_project_iam_member" "cloudsql_instance_user" {
+  for_each = var.cloudsql != null ? local.cloudsql_role_accounts : {}
+  project  = var.project_id
+  role     = "roles/cloudsql.instanceUser"
+  member   = "serviceAccount:${each.value}"
+}
+
+output "storage" {
+  value = {
+    capabilities_bucket    = google_storage_bucket.capabilities.name
+    memory_recovery_bucket = google_storage_bucket.memory_ledger.name
+  }
+}
+
+output "cloudsql" {
+  value = var.cloudsql != null ? {
+    instance_name   = var.cloudsql.instance_name
+    connection_name = var.cloudsql.connection_name
+    private_ip      = var.cloudsql.private_ip
+    database_name   = google_sql_database.environment[0].name
+    iam_users = merge(local.cloudsql_iam_users, {
+      owner          = local.cloudsql_iam_users["server"]
+      memoryRecovery = try(trimsuffix(google_service_account.memory_jobs["backup"].email, ".gserviceaccount.com"), local.cloudsql_iam_users["server"])
+    })
+  } : null
+}

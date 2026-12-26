@@ -92,7 +92,7 @@ nodes:
                   'image': {'repository': 'aidash-chart-app', 'tag': args.name},
                   'server': {'replicas': 1}, 'worker': {'replicas': 0}, 'frontend': {'replicas': 0},
                   'workloadCertificates': {'postgresService': 'unavailable.invalid', 'natsService': 'unavailable.invalid'},
-                  'capabilities': {'storage': {'existingClaim': 'capability-objects'}},
+                  'capabilities': {'storage': {'type': 's3', 'bucket': 'fixture-capabilities'}},
                   'environment': {'nodeSelector': {'aidash.run/local-test': args.name}},
                   'execution': {'createNamespaces': True, 'runtimeClass': {'create': True},
                                 'paths': {'ctr': ctr},
