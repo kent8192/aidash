@@ -9,6 +9,7 @@ use aidash_domain::{
 	model::ModelConfig,
 	provider::{
 		ContentPart, ModelRequest, ModelResponse, ToolCall,
+		progress::{InferenceProgress, MAX_PROGRESS_ITEM_BYTES},
 		usage::{PROVIDER_IDENTITY_FIELD_BYTES, ProviderCost, ProviderIdentity, ReportedUsage},
 	},
 };
@@ -654,7 +655,7 @@ impl ModelProvider for OpenRouterProvider {
 				});
 				let controls_envelope =
 					chat_controls_envelope(&self.config, &request, preferences.as_ref(), streaming);
-				validate_provider_tools(&controls_envelope, &request)?;
+				validate_provider_tools_slice(&controls_envelope, &request.provider_tools)?;
 				let replayed = closing_replay_opt(
 					&self.config,
 					aidash_domain::model::WireApi::Chat,
@@ -1686,14 +1687,26 @@ fn validate_response(r: &ModelResponse) -> Result<()> {
 	Ok(())
 }
 
+/// Offer text in pieces that each fit a stored progress item.
+fn offer_text(progress: &dyn InferenceProgressSink, mut text: &str) {
+	const PIECE: usize = MAX_PROGRESS_ITEM_BYTES / 2;
+	while !text.is_empty() {
+		let mut end = text.len().min(PIECE);
+		while !text.is_char_boundary(end) {
+			end -= 1;
+		}
+		let (piece, rest) = text.split_at(end);
+		progress.offer(InferenceProgress::Text {
+			text: piece.to_owned(),
+		});
+		text = rest;
+	}
+}
+
 mod stream;
 
 #[cfg(test)]
 mod tests;
-
-fn validate_provider_tools(body: &Value, request: &ModelRequest) -> Result<()> {
-	validate_provider_tools_slice(body, &request.provider_tools)
-}
 
 fn validate_provider_tools_slice(
 	body: &Value,
