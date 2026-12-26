@@ -119,6 +119,19 @@ struct JudgeCandidate {
 	creator_run_id: Uuid,
 	summary: String,
 	participants_summary: Vec<Value>,
+	/// Selection hint only. Admission consumes the durable permission under a fence.
+	#[serde(skip)]
+	parse_retry: Option<String>,
+}
+
+/// A confirmed malformed first response allows one more physical attempt.
+/// A retry whose dispatch committed gets its own reconciliation deadline.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ParseRetry {
+	Ready(String),
+	Started(chrono::DateTime<Utc>),
+	Discarded,
 }
 
 /// A paid verdict can outlive an attempt to deliver it. Persist only the parsed
@@ -906,6 +919,45 @@ async fn hand_off_undispatched(
 	.map_err(SettlementError::into_error)
 }
 
+/// End a pending parse retry without sending changed or inaccessible evidence.
+async fn discard_retry(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	scope: &TenancyScope,
+	candidate: &JudgeCandidate,
+	decision: &Decision,
+	snapshot: Option<&evidence::Snapshot>,
+) -> Result<bool> {
+	let Some(fingerprint) = candidate
+		.parse_retry
+		.as_deref()
+		.or_else(|| snapshot.map(|s| s.fingerprint.as_str()))
+	else {
+		return Ok(false);
+	};
+	let payload = JudgeRequestPayload::for_decision(decision, snapshot);
+	f.store
+		.control_pool
+		.atomic_with(outside, scope, async |tx| {
+			if !candidate
+				.consume_retry(tx, fingerprint, ParseRetry::Discarded)
+				.await?
+			{
+				return Ok(false);
+			}
+			enqueue_judge_request_in_tx(
+				tx,
+				candidate,
+				&payload,
+				true,
+				RetryIntent::CrashOrContentionRecovery,
+			)
+			.await?;
+			Ok(true)
+		})
+		.await
+}
+
 /// Save the final outcome of a dispatched generation with its handoff.
 async fn record_outcome_in_tx(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
@@ -1194,6 +1246,76 @@ impl JudgeCandidate {
 			RevocationDecision::RevokedNeverDispatched
 				| RevocationDecision::AlreadyRevokedNeverDispatched
 		))
+	}
+
+	fn parse_key(&self) -> String {
+		format!(
+			"wq-judge-parse:{}:a{}:g{}",
+			self.item_task_id, self.attempt, self.exec.judge_generation
+		)
+	}
+
+	async fn retry_state(
+		&self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	) -> Result<Option<ParseRetry>> {
+		SubnodeOperationReceipt::replay(
+			tx,
+			&self.tenant,
+			self.creator_run_id,
+			&self.parse_key(),
+			&self.receipt_identity(),
+		)
+		.await?
+		.map(serde_json::from_value)
+		.transpose()
+		.map_err(Into::into)
+	}
+
+	/// Pending parse work is not an unknown result. After dispatch, allow
+	/// the retry the same five minutes as the initial Judge lease.
+	async fn awaiting_retry(
+		&self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		now: chrono::DateTime<Utc>,
+	) -> Result<bool> {
+		Ok(match self.retry_state(tx).await? {
+			None => false,
+			Some(ParseRetry::Started(until)) => until > now,
+			Some(ParseRetry::Ready(_) | ParseRetry::Discarded) => true,
+		})
+	}
+
+	/// The original evaluator and recovery may race. Exactly one update can
+	/// consume the confirmed malformed result. It commits with attempt 1 or
+	/// with the Card Writer handoff invalidating obsolete evidence.
+	async fn consume_retry(
+		&self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		fingerprint: &str,
+		next: ParseRetry,
+	) -> Result<bool> {
+		let key = self.parse_key();
+		let ready = serde_json::to_value(ParseRetry::Ready(fingerprint.into()))?;
+		let next = serde_json::to_value(next)?;
+		let updated = lock_order::execute_update_for_mode(
+			tx,
+			LockResource::SubnodeOperationReceipts,
+			vec![LockKey::Text(format!("{}:{key}", self.creator_run_id))],
+			LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(Alias::new("result"), Expr::value(next))
+					.and_where(Expr::col("tenant").eq(Expr::value(self.tenant.clone())))
+					.and_where(Expr::col("run_id").eq(Expr::value(self.creator_run_id)))
+					.and_where(Expr::col("call_key").eq(Expr::value(key)))
+					.and_where(Expr::col("fingerprint").eq(Expr::value(self.receipt_identity())))
+					.and_where(Expr::col("result").eq(Expr::value(ready)));
+			},
+		)
+		.await?;
+		Ok(updated == 1)
 	}
 
 	fn unknown_hold_key(&self) -> String {
@@ -1537,7 +1659,7 @@ async fn drive_settlement_with_provider(
 					// a later evaluation reads the settled files.
 					Err(err) if evidence::is_stale(&err) => continue,
 					Err(err) if evidence::is_runner_outage(&err) => {
-						if candidate.receipt.is_some() {
+						if candidate.receipt.is_some() || candidate.parse_retry.is_some() {
 							continue;
 						}
 						// The item's own bounded backoff spaces the next tries.
@@ -1567,6 +1689,18 @@ async fn drive_settlement_with_provider(
 								candidate,
 								LocalHandoff::ReplayReceipt { receipt, snapshot },
 							))
+						} else if let Some(fingerprint) = &candidate.parse_retry {
+							if fingerprint == &snapshot.fingerprint {
+								ExecutionPlan::Leased((candidate, Some(snapshot)))
+							} else {
+								ExecutionPlan::LocalFastPath((
+									candidate,
+									LocalHandoff::Decision {
+										decision: Decision::Changed,
+										snapshot: Some(snapshot),
+									},
+								))
+							}
 						} else if let Some(judgment) = snapshot.refusal() {
 							ExecutionPlan::LocalFastPath((
 								candidate,
@@ -1576,7 +1710,7 @@ async fn drive_settlement_with_provider(
 								},
 							))
 						} else if candidate.goal.is_some() {
-							ExecutionPlan::Leased(candidate)
+							ExecutionPlan::Leased((candidate, None))
 						} else {
 							ExecutionPlan::LocalFastPath((
 								candidate,
@@ -1638,6 +1772,19 @@ async fn drive_settlement_with_provider(
 								)
 								.await?;
 							}
+							LocalHandoff::Decision { decision, snapshot }
+								if candidate.parse_retry.is_some() =>
+							{
+								return discard_retry(
+									outside,
+									f,
+									scope,
+									&candidate,
+									&decision,
+									snapshot.as_ref(),
+								)
+								.await;
+							}
 							LocalHandoff::Decision { decision, snapshot } => {
 								let payload =
 									JudgeRequestPayload::for_decision(&decision, snapshot.as_ref());
@@ -1655,38 +1802,43 @@ async fn drive_settlement_with_provider(
 						}
 						Ok(true)
 					},
-					|mut candidate| async move {
+					|(mut candidate, recovered)| async move {
 						let mut held = root.lock().await;
 						let outside: &mut aidash_application::OutsideTx = &mut held;
-						let reserved = match super::during_pass(
-							nonblocking_lock,
-							Box::pin(reserve_for_paid_judge(
+						// A parse retry owns the existing generation and evidence.
+						let collected = if let Some(snapshot) = recovered {
+							Ok(snapshot)
+						} else {
+							let reserved = match super::during_pass(
+								nonblocking_lock,
+								Box::pin(reserve_for_paid_judge(
+									outside,
+									f,
+									scope,
+									&mut candidate,
+									nonblocking_lock,
+								)),
+							)
+							.await
+							{
+								Ok(reserved) => reserved,
+								Err(error) => return Err(error),
+							};
+							if !reserved {
+								return Ok(false);
+							}
+							// The evidence names its generation, and the reservation
+							// has just opened a new one.
+							Box::pin(evidence::collect(
 								outside,
 								f,
 								scope,
-								&mut candidate,
+								&candidate,
 								nonblocking_lock,
-							)),
-						)
-						.await
-						{
-							Ok(reserved) => reserved,
-							Err(error) => return Err(error),
+							))
+							.await
 						};
-						if !reserved {
-							return Ok(false);
-						}
-						// The evidence names its generation, and the reservation
-						// has just opened a new one.
-						let (outcome, snapshot) = match Box::pin(evidence::collect(
-							outside,
-							f,
-							scope,
-							&candidate,
-							nonblocking_lock,
-						))
-						.await
-						{
+						let (outcome, snapshot) = match collected {
 							Err(error) => (unavailable(error), None),
 							Ok(snapshot) => {
 								let outcome = match snapshot.refusal() {
@@ -2608,6 +2760,7 @@ async fn advance_under_lock_inner(
 					if reserve_immediately
 						&& let Some(candidate) = &mut chosen
 						&& candidate.receipt.is_none()
+						&& candidate.parse_retry.is_none()
 					{
 						candidate
 							.reserve(access.tx.native_mut(), &mut state)
@@ -2732,6 +2885,7 @@ async fn build_judge_candidate(
 			.tenant
 			.clone(),
 		receipt: None,
+		parse_retry: None,
 		queue_name,
 		item_id,
 		item_task_id,
@@ -2832,7 +2986,9 @@ async fn reconcile_expired_started_judge(
 		{
 			continue;
 		}
-		if candidate.dispatch(&mut **access.tx).await? != Some(Dispatch::Started) {
+		if candidate.dispatch(&mut **access.tx).await? != Some(Dispatch::Started)
+			|| candidate.awaiting_retry(&mut **access.tx, now).await?
+		{
 			continue;
 		}
 		let held = candidate.exec.phase == ItemPhase::JudgmentHold
@@ -3116,7 +3272,9 @@ pub(crate) async fn unknown_judge_dispatches_for_card(
 			{
 				continue;
 			}
-			if candidate.dispatch(&mut **access.tx).await? != Some(Dispatch::Started) {
+			if candidate.dispatch(&mut **access.tx).await? != Some(Dispatch::Started)
+				|| candidate.awaiting_retry(&mut **access.tx, now).await?
+			{
 				continue;
 			}
 			let attempts =
@@ -3154,6 +3312,7 @@ pub(crate) async fn resolve_unknown_judge_dispatch(
 	access: &mut Access,
 	target: &UnknownJudgeTarget,
 	resolution: UnknownJudgeResolution,
+	now: chrono::DateTime<Utc>,
 ) -> Result<()> {
 	// Never accept an agent-authored verdict or child credential as operator proof.
 	crate::apps::workspaces::repositories::topology::require_hold_person(access).await?;
@@ -3241,6 +3400,11 @@ pub(crate) async fn resolve_unknown_judge_dispatch(
 			"The Work Queue item is already terminal.".into(),
 		));
 	};
+	if candidate.awaiting_retry(&mut **access.tx, now).await? {
+		return Err(Error::Conflict(
+			"The parse retry is not awaiting reconciliation.".into(),
+		));
+	}
 	if candidate.dispatch(&mut **access.tx).await? != Some(Dispatch::Started) {
 		return Err(Error::Conflict(
 			"Judge generation was not durably dispatched.".into(),
@@ -3747,7 +3911,14 @@ async fn next_judge_candidate_at(
 				match candidate.dispatch(&mut **tx).await? {
 					// The provider was called. `reconcile_expired_started_judge`
 					// holds the item once the lease is over.
-					Some(Dispatch::Started) => continue,
+					Some(Dispatch::Started) => {
+						let Some(ParseRetry::Ready(fingerprint)) =
+							candidate.retry_state(&mut **tx).await?
+						else {
+							continue;
+						};
+						candidate.parse_retry = Some(fingerprint);
+					}
 					None if journal_dispatched => continue,
 					None if deadline > now => continue,
 					_ => {}
@@ -3875,6 +4046,9 @@ async fn run_item_goal_judge(
 	let root = tokio::sync::Mutex::new(outside);
 	let root = &root;
 	run_judge_attempts(|index| async move {
+		if index == 0 && candidate.parse_retry.is_some() {
+			return Ok(None);
+		}
 		let mut held = root.lock().await;
 		let outside: &mut aidash_application::OutsideTx = &mut held;
 		let mut prepared = match super::during_pass(
@@ -3892,20 +4066,17 @@ async fn run_item_goal_judge(
 		.await
 		{
 			Ok(Some(prepared)) => prepared,
-			// The first reply was malformed and its retry was never sent.
-			// The generation is spent, but its outcome is known.
-			Ok(None) | Err(_) if index > 0 => {
-				record_unsent(
-					outside,
-					f,
-					scope,
-					candidate,
-					snapshot,
-					None,
-					INVALID_JUDGMENT.into(),
-				)
-				.await?;
-				return Err(Error::Invalid(INVALID_JUDGMENT.into()));
+			// Failed admission may be a rollback or an uncertain commit. Keep
+			// the durable retry state authoritative in either case.
+			Err(error) if index > 0 => {
+				let decision = match error {
+					Error::BudgetExhausted { .. } => {
+						Decision::Hold("The Judge budget is exhausted.")
+					}
+					other => unavailable(other)?,
+				};
+				discard_retry(outside, f, scope, candidate, &decision, Some(snapshot)).await?;
+				return Ok(Some(decision));
 			}
 			Ok(None) => return Ok(Some(Decision::Changed)),
 			Err(err) => return unavailable(err).map(Some),
@@ -4005,6 +4176,23 @@ async fn run_item_goal_judge(
 						}
 						if let Some(outcome) = RecordedOutcome::from_response(&response, index) {
 							record_outcome_in_tx(tx, candidate, snapshot, &outcome).await?;
+						} else if index == 0 && response.is_ok() {
+							// A successful response without a verdict is malformed JSON.
+							// Persist only the evidence fingerprint, never the answer.
+							let key = candidate.parse_key();
+							if !candidate.recorded(tx, &key).await? {
+								SubnodeOperationReceipt::save(
+									tx,
+									&candidate.tenant,
+									candidate.creator_run_id,
+									&key,
+									&candidate.receipt_identity(),
+									serde_json::to_value(ParseRetry::Ready(
+										snapshot.fingerprint.clone(),
+									))?,
+								)
+								.await?;
+							}
 						}
 						if model_calls::finish_auxiliary(tx, &prepared.receipt, &response).await? {
 							budgets::record_spend(
@@ -4161,6 +4349,17 @@ async fn prepare_judge_call(
 					}
 					// Commit the dispatch fence and usage together before any I/O.
 					candidate.fence(&mut **access.tx, Dispatch::Started).await?;
+				} else if candidate
+					.card_judge_request_exists(&mut **access.tx)
+					.await? || !candidate
+					.consume_retry(
+						&mut **access.tx,
+						&snapshot.fingerprint,
+						ParseRetry::Started(Utc::now() + chrono::Duration::minutes(5)),
+					)
+					.await?
+				{
+					return Ok(None);
 				}
 				let timeout = std::time::Duration::from_secs(120);
 				let attribution =
@@ -5717,6 +5916,7 @@ mod tests {
 		let mut candidate = JudgeCandidate {
 			tenant: "acme".into(),
 			receipt: None,
+			parse_retry: None,
 			queue_name: "pages".into(),
 			item_id: "page-1".into(),
 			item_task_id,
