@@ -42,6 +42,7 @@ fn definition() -> Definition {
 			every_seconds: 300,
 			while_busy: super::super::events::WhileBusy::Skip,
 		}),
+		completion_review: None,
 	}
 }
 

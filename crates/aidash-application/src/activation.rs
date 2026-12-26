@@ -83,6 +83,9 @@ impl DiscoveryScope for ReadAdapter<'_> {
 	) -> Result<bool> {
 		self.0.placement_turn(run, space, now).await
 	}
+	async fn completion_review_decided(&mut self, id: Uuid) -> Result<bool> {
+		self.0.completion_review_decided(id).await
+	}
 	async fn human_answered(&mut self, id: Uuid) -> Result<bool> {
 		self.0.human_answered(id).await
 	}
@@ -349,6 +352,10 @@ pub async fn due_read_only(
 				OutageTurn::At { due, .. } => due.min(started_at + OUTAGE_BOUND),
 				OutageTurn::Wait { .. } => wake_at,
 			}),
+			aidash_domain::run_state::ActivationTrigger::CompletionReview { review_id } => scope
+				.completion_review_decided(review_id)
+				.await?
+				.then_some(now),
 			aidash_domain::run_state::ActivationTrigger::HumanRequest {
 				request_id,
 				answer_by,

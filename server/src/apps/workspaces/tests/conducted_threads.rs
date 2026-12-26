@@ -809,6 +809,26 @@ async fn failed_conducted_root_stays_open_and_direct_card_follows_the_latest_roo
 	assert!(board["doing"]["cards"].as_array().unwrap().is_empty());
 	let failed = &board["stuck"]["cards"][0];
 	assert_eq!(failed["thread_id"], json!(conducted.id));
+	assert_eq!(failed["changed_file_count"], 0);
+	assert!(failed.get("failure_premise").is_none());
+	let (status, detail) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/threads/{}", conducted.id),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{detail}");
+	let summary = &detail["outcome_summary"];
+	assert_eq!(summary["root_task_id"], json!(root.id));
+	assert_eq!(summary["card_number"], failed["number"]);
+	assert!(summary["failure_premise"].is_string());
+	assert!(summary.get("flow_spend_nanocredits").is_none());
+	let (status, queue) =
+		request(&app, &token, "GET", "/api/completion-reviews", Value::Null).await;
+	assert_eq!(status, 200, "{queue}");
+	assert_eq!(queue, json!([]));
 	assert!(failed["closed_at"].is_null());
 	let input = serde_json::from_value(json!({"title":"First","description":"Request"})).unwrap();
 	let prior =
@@ -830,6 +850,20 @@ async fn failed_conducted_root_stays_open_and_direct_card_follows_the_latest_roo
 		.await
 		.unwrap();
 	assert_ne!(next.id, prior.id);
+	let (status, detail) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/threads/{}", direct.id),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{detail}");
+	assert_eq!(detail["outcome_summary"]["root_task_id"], json!(next.id));
+	assert_eq!(
+		detail["outcome_summary"]["root_task_revision"],
+		next.revision
+	);
 	let cursor = failed["number"].as_i64().unwrap();
 	let (status, board) = request(
 		&app,

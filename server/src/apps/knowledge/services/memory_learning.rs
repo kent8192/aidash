@@ -597,6 +597,7 @@ async fn ensure_duty(
 			router: None,
 			watcher: None,
 			scratch_space_id: None,
+			completion_review: None,
 		},
 		duties::Origin::Person,
 	)

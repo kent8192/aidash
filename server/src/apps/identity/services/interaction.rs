@@ -186,6 +186,7 @@ pub(crate) struct ConductedStart<'a> {
 	/// The result of a closed Thread this one corrects.
 	pub correction: Option<&'a aidash_domain::deliverable::ClosedRootCorrectionRequest>,
 	pub share_intended: bool,
+	pub completion_review: Option<bool>,
 }
 
 /// Start the Conductor and persist the requester, snapshots and Task Model in
@@ -205,6 +206,7 @@ pub(crate) async fn conducted(
 		scratch_space_id,
 		correction,
 		share_intended,
+		completion_review,
 	} = start;
 	let mut requirements = json!({});
 	if let Some(request) = correction {
@@ -265,6 +267,7 @@ pub(crate) async fn conducted(
 		// A named space passes the same use and same-Node checks as for a
 		// direct Thread; without one the Card works in the Node's space.
 		mutations.requested_scratch = scratch_space_id;
+		mutations.requested_completion_review = completion_review;
 		let (thread, task) = aidash_application::threads::mutations::open_conducted(
 			&mut mutations,
 			title,

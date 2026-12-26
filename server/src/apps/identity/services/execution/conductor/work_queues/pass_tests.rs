@@ -931,6 +931,7 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 				scratch_space_id: None,
 				correction: None,
 				share_intended: false,
+				completion_review: None,
 			},
 		))
 		.await
@@ -1346,6 +1347,7 @@ async fn conductor_card(database: &DatabaseFixture) -> ConductorCard {
 				scratch_space_id: None,
 				correction: None,
 				share_intended: false,
+				completion_review: None,
 			},
 		))
 		.await
@@ -2469,6 +2471,7 @@ async fn verify_stale_older_claim_cannot_abort_newer_live_generation(
 				scratch_space_id: None,
 				correction: None,
 				share_intended: false,
+				completion_review: None,
 			},
 		))
 		.await

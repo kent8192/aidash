@@ -114,6 +114,7 @@ export type Duty = {
   /** The named Scratch Space its Tasks work in; null for the Node's own
    *  space (#1274). */
   scratch_space_id?: string | null;
+  completion_review?: boolean | null;
   watcher_next_at?: string | null;
   status: "active" | "paused" | "stopped";
   halt: Halt | null;
@@ -207,6 +208,7 @@ export type DutyForm = {
   watcherWhileBusy: "skip" | "all";
   /** A named Scratch Space id; "" for the Node's own space. */
   scratchSpace: string;
+  completionReview: boolean | null;
   /** The Playbook the Duty runs as written, as id@version; "" for none. */
   playbook: string;
 };
@@ -248,6 +250,7 @@ export function emptyForm(timeZone: string): DutyForm {
     watcherEveryMinutes: "5",
     watcherWhileBusy: "skip",
     scratchSpace: "",
+    completionReview: null,
     playbook: "",
   };
 }
@@ -281,6 +284,7 @@ export function formOf(duty: Duty): DutyForm {
       : "5",
     watcherWhileBusy: duty.watcher?.while_busy === "all" ? "all" : "skip",
     scratchSpace: duty.scratch_space_id ?? "",
+    completionReview: duty.completion_review ?? null,
     playbook: duty.playbook
       ? duty.playbook.id + "@" + duty.playbook.version
       : "",
@@ -372,6 +376,9 @@ export function definitionOf(form: DutyForm) {
     pause_after_failures: Number(form.pauseAfterFailures),
     ...(routerOf(form) ? { router: routerOf(form) } : {}),
     ...(watcherOf(form) ? { watcher: watcherOf(form) } : {}),
+    ...(form.completionReview == null
+      ? {}
+      : { completion_review: form.completionReview }),
     ...(form.scratchSpace ? { scratch_space_id: form.scratchSpace } : {}),
     ...(form.playbook ? { playbook: dutyReference(form.playbook) } : {}),
   };
@@ -442,6 +449,7 @@ export function patchOf(form: DutyForm, original?: Duty) {
           }
         : watcher
       : { kind: "none" as const },
+    completion_review: form.completionReview,
     scratch_space_id: form.scratchSpace || ("default" as const),
     playbook: form.playbook ? dutyReference(form.playbook) : null,
   };

@@ -168,7 +168,7 @@ async fn completion_order(
 	.await
 }
 
-async fn reconcile(
+pub(super) async fn reconcile(
 	draft: &mut Draft,
 	base: &Files,
 	incoming: &Files,

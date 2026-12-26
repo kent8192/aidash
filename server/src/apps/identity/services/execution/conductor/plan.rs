@@ -2430,6 +2430,7 @@ async fn create_subnode_thread(
 				scratch_space_id: space,
 				created_by: &owner,
 				card_thread_id: Some(run.thread_id),
+				completion_review: None,
 			},
 		)
 		.await?;

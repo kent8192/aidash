@@ -26,6 +26,12 @@ REGISTRATION_KEYS = NODE_PATH + "/registration-keys"
 # Only reviewed dispatch metadata for source-defined additions.
 # These entries cannot include a route absent from the saved native inventory.
 ADDITIONS = {
+    ("GET", "/api/memory/grants"): ("memory-grants-list", "server/src/apps/knowledge/views/memory.rs"),
+    ("POST", "/api/memory/grants/{grant}/unshare"): ("memory-grant-unshare", "server/src/apps/knowledge/views/memory.rs"),
+    ("POST", "/api/threads/{thread}/memory/promotions"): ("memory-promotion-create", "server/src/apps/knowledge/views/memory.rs"),
+    ("POST", "/api/threads/{thread}/memory/promotions/preview"): ("memory-promotion-preview", "server/src/apps/knowledge/views/memory.rs"),
+    ("GET", "/api/completion-reviews"): ("completion-reviews", "workspaces/management"),
+    ("POST", "/api/completion-reviews/{id}/decide"): ("decide_completion_review", "execution/management"),
     ("GET", "/api/tenants/{tenant}/cache-diagnostics"): ("tenant-cache-diagnostics", "server/src/apps/identity/views/tenant_administration.rs"),
     ("POST", "/federation/v0.1/scoped/execution/topology-migrations/prepare"): ("peer-topology-migration-prepare", "execution"),
     ("POST", "/federation/v0.1/scoped/execution/topology-migrations/apply"): ("peer-topology-migration-apply", "execution"),

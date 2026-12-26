@@ -234,6 +234,29 @@ pub async fn run_message(
 }
 
 #[post(
+	"/api/completion-reviews/{id}/decide",
+	name = "!decide_completion_review",
+	auth = "protected"
+)]
+pub async fn decide_completion_review(
+	#[inject] service: Depends<HarnessManagement>,
+	#[inject] actor: Actor,
+	Path(id): Path<Uuid>,
+	Json(input): Json<aidash_domain::threads::kanban::CompletionReviewDecisionRequest>,
+) -> ViewResult<Response> {
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.decide_completion_review(outside, actor, id, input)
+					.await
+			},
+		))
+		.await,
+	)
+}
+
+#[post(
 	"/api/human-requests/{id}/answer",
 	name = "human-answer",
 	auth = "protected"

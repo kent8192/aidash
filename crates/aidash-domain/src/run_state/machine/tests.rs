@@ -397,6 +397,27 @@ fn six_orthogonal_contracts_cover_pauses_settle_and_handoff() {
 		HandoffReadiness::Blocked(HandoffBlock::TenantDeletion)
 	);
 
+	// Only the decision about this completion may release the saved draft.
+	let review_id = Uuid::new_v4();
+	let mut review = initial_slot();
+	review.lease_owner = None;
+	review.state = RunState::Waiting(Box::new(WaitingState::CompletionReview {
+		review_id,
+		resume: ResumeState::ToolCall(Box::default()),
+	}));
+	assert_eq!(
+		review.scheduling(),
+		SchedulingContract::Activation(ActivationTrigger::CompletionReview { review_id })
+	);
+	assert_eq!(
+		review.handoff_readiness(HandoffContext {
+			external_operation_pending: false,
+			authority_allows: true,
+			human_parent: false,
+		}),
+		HandoffReadiness::Blocked(HandoffBlock::UnsupportedWaitState)
+	);
+
 	// Settle Wait preserves resume state on handback and ignores causes.
 	let request_id = Uuid::new_v4();
 	let mut active = initial_slot();
@@ -727,9 +748,13 @@ fn a_step_save_never_pauses_a_run_without_an_owner() {
 			"{kind}"
 		);
 	}
-	// The two pauses a step may save open the Intervention that owns them.
+	// The pauses a step may save open the Intervention that owns them.
 	for (kind, owner) in [
 		(RunEventKind::RepeatPaused, intervention::Kind::RepeatPause),
+		(
+			RunEventKind::FoldVerificationFailed,
+			intervention::Kind::FoldVerificationFailed,
+		),
 		(
 			RunEventKind::ConductorRequestsStalled,
 			intervention::Kind::ConductorRequestsUnresolved,

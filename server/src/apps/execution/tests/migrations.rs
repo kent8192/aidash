@@ -3924,6 +3924,7 @@ fn direct_thread(scratch_space_id: Uuid, title: &str) -> Thread {
 		.task_plan(None)
 		.playbooks(None)
 		.reference_snapshots(None)
+		.completion_review(None)
 		.finish()
 }
 

@@ -103,6 +103,9 @@ pub enum RunEventKind {
 	ConnectionRefused,
 	McpWaiting,
 	SettleWaiting,
+	WaitingForCompletionReview,
+	FoldVerificationReconcile,
+	FoldVerificationFailed,
 	Resumed,
 	OutageResumed,
 	Recovered,
@@ -198,6 +201,9 @@ impl RunEventKind {
 			Self::ConnectionRefused => "execution.connection_refused",
 			Self::McpWaiting => "execution.mcp_waiting",
 			Self::SettleWaiting => "execution.settle_waiting",
+			Self::WaitingForCompletionReview => "execution.waiting_for_completion_review",
+			Self::FoldVerificationReconcile => "execution.fold_verification_reconcile",
+			Self::FoldVerificationFailed => "execution.fold_verification_failed",
 			Self::Resumed => "execution.resumed",
 			Self::OutageResumed => "execution.outage_resumed",
 			Self::Recovered => "execution.recovered",
@@ -273,6 +279,7 @@ impl RunEventKind {
 				| Self::FailurePending
 				| Self::RepeatPaused
 				| Self::ConductorRequestsStalled
+				| Self::FoldVerificationFailed
 				| Self::FailureDeferredForConnection
 				| Self::SettleWaiting
 		)
@@ -297,6 +304,7 @@ impl RunEventKind {
 			self,
 			Self::RepeatPaused
 				| Self::ConductorRequestsStalled
+				| Self::FoldVerificationFailed
 				| Self::AuthorizationBlocked
 				| Self::BudgetExhausted
 				| Self::MediaRouteBlocked
@@ -922,6 +930,14 @@ fn apply_step_saved(mut slot: RunSlot, kind: RunEventKind) -> Result<RunTransiti
 			RunEventKind::ConductorRequestsStalled,
 			intervention::Kind::ConductorRequestsUnresolved,
 			"Conductor Requests are still undecided after two refused turn ends.",
+		);
+	}
+	if kind == RunEventKind::FoldVerificationFailed {
+		return apply_system_pause(
+			slot,
+			kind,
+			intervention::Kind::FoldVerificationFailed,
+			"Fold Verification failed after two reconciliation Stints.",
 		);
 	}
 	if kind.is_pause_event() {

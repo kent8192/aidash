@@ -601,6 +601,12 @@ async fn waiting_candidate_scan_does_not_block_nowait_queue_lock(
 		) -> aidash_application::Result<Option<RawRun>> {
 			self.inner.lock_candidate(candidate).await
 		}
+		async fn completion_review_decided(
+			&mut self,
+			id: Uuid,
+		) -> aidash_application::Result<bool> {
+			self.inner.completion_review_decided(id).await
+		}
 		async fn human_answered(&mut self, id: Uuid) -> aidash_application::Result<bool> {
 			self.inner.human_answered(id).await
 		}

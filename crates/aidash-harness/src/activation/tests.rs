@@ -723,6 +723,9 @@ impl SchedulingScope for WakeClaimScope {
 	) -> Result<Option<aidash_domain::run_state::RawRun>> {
 		Ok(Some(self.0.raw_run()))
 	}
+	async fn completion_review_decided(&mut self, _: Uuid) -> Result<bool> {
+		Ok(false)
+	}
 	async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
 		Ok(false)
 	}

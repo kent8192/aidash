@@ -1823,3 +1823,15 @@ run after `identity/0200_time_zones`, which reached the release branch first (#2
 They add the claim tables that reserve a Saved Site Sign-in, an OAuth Connection, a
 Tenant Secret or a Provider Credential for one worker while it talks to the Secret
 Store or the provider outside a transaction (ADR 0234).
+
+`workspaces/0157_completion_review_overrides` (after
+`workspaces/0156_queue_limit_tombstones`) adds nullable Completion Review
+overrides to Threads and Duties. Existing records inherit the Scratch Space
+default. Reversing it drops both overrides.
+
+`execution/0336_fold_verification_and_completion_reviews` (after
+`execution/0335_journal_maintenance` and `workspaces/0157_completion_review_overrides`)
+stores verification attempts per Fold target and decisions per Card (ADR 0271).
+PostgreSQL DDL enforces tenant isolation, references, and partial unique indexes
+for one verification per target and one open review per Thread. Reversal drops
+both tables and their history. Drain pending verifications and reviews first.

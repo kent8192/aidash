@@ -212,6 +212,7 @@ resources! {
 	// The Home checks the Thread and the Task before it uses the binding of a grant.
 	AuthorizationRemoteExecution = 1695 => "authorization_remote_execution",
 	TaskDependencies = 1700 => "task_dependencies",
+	ExecutionCompletionReviews = 1705 => "execution_completion_reviews",
 	TaskPlanRevisions = 1710 => "task_plan_revisions",
 	AdvisoryRunRevocation = 1715 => "@run_revocation (2101001, hash(run))",
 	TaskExecutions = 1720 => "task_executions",
@@ -270,6 +271,7 @@ resources! {
 	ScratchSpaceHeartbeats = 2180 => "scratch_space_heartbeats",
 	ExecutionTaskPods = 2190 => "execution_task_pods",
 	ExecutionTaskLayers = 2200 => "execution_task_layers",
+	ExecutionFoldVerifications = 2202 => "execution_fold_verifications",
 	ExecutionTaskLayerSources = 2205 => "execution_task_layer_sources",
 	ExecutionTaskLayerCommands = 2210 => "execution_task_layer_commands",
 	ExecutionLayerCheckpoints = 2220 => "execution_layer_checkpoints",

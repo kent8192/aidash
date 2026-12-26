@@ -159,6 +159,7 @@ export type QueueLimit = {
 };
 type Confirmer = "conductor" | { exit_point: string };
 export type PlannedTask = {
+  fold_verification?: import("../generated/models").FoldVerificationPolicy;
   id: string;
   parent?: string | null;
   deliverable: string;
@@ -409,6 +410,7 @@ export const startThread = (
     playbook_use?: "adapted" | "as_written";
     task_model?: import("../task-model").TaskModel;
     scratch_space_id?: string;
+    completion_review?: boolean;
   },
 ) =>
   apiFetch<{ id: string }>(

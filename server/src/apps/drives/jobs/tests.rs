@@ -2078,3 +2078,124 @@ async fn drive_job_reservation_counts_what_the_tenant_already_keeps(database: Da
 	assert!(f.staging_rows().await.is_empty());
 	assert_eq!(reserve(20, true).await.unwrap().len(), 1);
 }
+
+#[rstest::rstest]
+#[case::approve(true)]
+#[case::request_changes(false)]
+#[tokio::test]
+async fn drive_job_review_keeps_staged_files_private_until_commit(
+	database: DatabaseFuture,
+	#[case] approve: bool,
+) {
+	use crate::apps::{
+		execution::{models::CompletionReviewRecord, repositories::completion_reviews},
+		workspaces::models::Thread,
+	};
+	use reinhardt::db::orm::Model;
+	let database = database.await;
+	let f = Publication::new(&database).await;
+	let scope = TenancyScope::tenant(TENANT).unwrap();
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	let mut thread = Thread::objects()
+		.filter(Thread::field_id().eq(f.run.thread_id))
+		.all_with_executor(tx.as_mut())
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	thread.completion_review = Some(true);
+	Thread::objects()
+		.save_with_executor(tx.as_mut(), &thread)
+		.await
+		.unwrap();
+	assert!(matches!(
+		review::ready(tx.as_mut(), TENANT, f.run.id).await,
+		Err(Error::TransactionPending)
+	));
+	tx.commit().await.unwrap();
+	let (job, token, until) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let mut owner = Claim::new(&job, token, until);
+	let staging = f.staging().await;
+	f.adopt(&staging, &owner).await.unwrap();
+	let receipt = f.publish(&staging, &mut owner).await.unwrap();
+	assert_eq!(receipt["status"], review::HELD);
+	assert!(!receipt.to_string().contains(&f.digest));
+	assert_eq!(f.inspect().await, (0, vec![f.digest.clone()]));
+	assert_eq!(process_test(&f.store, TENANT, f.id).await.unwrap(), None);
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	review::ready(tx.as_mut(), TENANT, f.run.id).await.unwrap();
+	assert!(
+		review::has_held(tx.as_mut(), TENANT, f.run.id)
+			.await
+			.unwrap()
+	);
+	if !approve {
+		review::withdraw(tx.as_mut(), TENANT, f.run.id)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		assert_eq!(f.inspect().await, (0, vec![]));
+		assert_eq!(saved(&database, f.id).await.state, "superseded");
+		return;
+	}
+	let completion = aidash_domain::deliverable::Completion::new(
+		f.run.task_id,
+		&f.run.completion_key(),
+		"done".into(),
+		None,
+	);
+	let id = completion_reviews::open(
+		&mut tx,
+		TENANT,
+		&f.run,
+		&thread.into(),
+		&completion,
+		None,
+		None,
+		None,
+	)
+	.await
+	.unwrap();
+	assert!(matches!(
+		review::publish(&mut tx, &f.store, f.run.id, id).await,
+		Err(Error::Conflict(_))
+	));
+	let mut row = completion_reviews::read(tx.as_mut(), id).await.unwrap();
+	row.status = "approved".into();
+	CompletionReviewRecord::objects()
+		.save_with_executor(tx.as_mut(), &row)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	// A changed proposal set must invalidate the existing approval.
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	review::withdraw(tx.as_mut(), TENANT, f.run.id)
+		.await
+		.unwrap();
+	assert!(
+		matches!(review::publish(&mut tx,&f.store,f.run.id,id).await,Err(Error::Conflict(message)) if message == review::PUBLICATION_CHANGED)
+	);
+	tx.rollback().await.unwrap();
+	for commit in [false, true] {
+		let mut tx = f.store.pool.begin(&scope).await.unwrap();
+		let versions = review::publish(&mut tx, &f.store, f.run.id, id)
+			.await
+			.unwrap();
+		assert_eq!(versions.len(), 1);
+		assert_eq!(versions[0].version, 1);
+		assert_eq!(versions[0].paths, vec!["page.txt"]);
+		if commit {
+			tx.commit().await.unwrap();
+			assert_eq!(f.inspect().await, (1, vec![]));
+		} else {
+			tx.rollback().await.unwrap();
+			assert_eq!(f.inspect().await, (0, vec![f.digest.clone()]));
+		}
+	}
+}

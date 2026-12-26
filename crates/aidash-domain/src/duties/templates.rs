@@ -458,6 +458,7 @@ impl Template {
 			router: self.router.clone(),
 			watcher: self.watcher.clone(),
 			scratch_space_id: None,
+			completion_review: None,
 		}
 	}
 

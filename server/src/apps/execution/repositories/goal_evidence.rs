@@ -727,6 +727,16 @@ async fn shell_result(
 	))
 }
 
+pub(crate) async fn command_exit(
+	access: &mut Access,
+	runs: &BTreeMap<Uuid, Uuid>,
+	command: &str,
+) -> Result<Option<i64>> {
+	Ok(latest_shell_operation(access, runs, command)
+		.await?
+		.and_then(|(operation, _)| operation.result["exit_code"].as_i64()))
+}
+
 async fn latest_shell_operation(
 	access: &mut Access,
 	evidence_runs: &BTreeMap<Uuid, Uuid>,

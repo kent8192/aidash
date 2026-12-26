@@ -1,3 +1,4 @@
+import { ReviewOverride } from "./completion-settings";
 import { PlaybookAuthoringField } from "./topology/playbook-editor";
 import { PlaybookReading } from "./topology/playbook-view";
 import { startThread } from "./topology/api";
@@ -185,6 +186,7 @@ export function RequestForm({
       : "adapted";
   // A named Scratch Space keeps this request's files apart from the Node's
   // shared space; the Conductor cannot change it later (#1271 decision 44).
+  const [review, setReview] = useState<boolean | null>(null);
   const [scratchChoice, setScratchChoice] = useState<{
     node: string | undefined;
     id: string;
@@ -227,6 +229,9 @@ export function RequestForm({
                             playbook_use: useMode,
                           }
                         : {}),
+                      completion_review: configurator
+                        ? undefined
+                        : (review ?? undefined),
                       scratch_space_id:
                         !configurator && scratchId ? scratchId : undefined,
                     },
@@ -341,6 +346,7 @@ export function RequestForm({
                 ))}
             </NativeSelect>
           </Field>
+          <ReviewOverride value={review} change={setReview} />
           {!scratchId && <Hint>{t("scratchNodeVisibility")}</Hint>}
           {spaces.isLoading && <Hint>{t("scratchLoading")}</Hint>}
           {spaces.isError && (

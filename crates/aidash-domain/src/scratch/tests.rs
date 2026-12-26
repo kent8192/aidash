@@ -396,3 +396,65 @@ fn a_new_space_starts_at_the_default_or_a_lower_ceiling() {
 	assert!(existing.validate(&low, &hosts).is_err());
 	assert!(existing.validate_existing(&low, &hosts).is_ok());
 }
+
+#[test]
+fn fold_verification_requires_nonempty_policy_and_is_refused_on_default_space() {
+	let ceilings = ScratchCeilings::default();
+	let hosts = HostAllowlist::All;
+	let empty = FoldVerificationPolicy {
+		command: Some("   ".into()),
+		integration_criteria: None,
+	};
+	assert!(!empty.is_valid());
+	assert!(empty.normalized().is_none());
+
+	let both_valid = FoldVerificationPolicy {
+		command: Some("  cargo test  ".into()),
+		integration_criteria: Some("  Keep terminology consistent.  ".into()),
+	};
+	assert!(both_valid.is_valid());
+	assert_eq!(
+		both_valid.normalized(),
+		Some(FoldVerificationPolicy {
+			command: Some("cargo test".into()),
+			integration_criteria: Some("Keep terminology consistent.".into()),
+		})
+	);
+
+	let settings = ScratchSettings {
+		fold_verification: Some(both_valid),
+		completion_review: true,
+		..ScratchSettings::default()
+	};
+	assert!(
+		settings
+			.validate_for_space(false, &ceilings, &hosts)
+			.is_ok()
+	);
+
+	let Err(Error::ScratchSettings(refusal)) = settings.validate_for_space(true, &ceilings, &hosts)
+	else {
+		panic!("Default Scratch Space must reject fold_verification");
+	};
+	assert_eq!(
+		refusal.violations,
+		vec![ScratchSettingsViolation::FoldVerificationOnDefaultSpace]
+	);
+
+	let invalid_settings = ScratchSettings {
+		fold_verification: Some(empty),
+		..ScratchSettings::default()
+	};
+	let Err(Error::ScratchSettings(refusal)) =
+		invalid_settings.validate_for_space(false, &ceilings, &hosts)
+	else {
+		panic!("Empty fold_verification policy must be rejected");
+	};
+	assert_eq!(
+		refusal.violations,
+		vec![ScratchSettingsViolation::InvalidFoldVerification]
+	);
+
+	assert_eq!(ScratchSettings::for_node().fold_verification, None);
+	assert!(!ScratchSettings::for_node().completion_review);
+}
