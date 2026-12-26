@@ -13,6 +13,17 @@ rewrites saved Agent definitions, Registry Requests and Agent drafts: a removed
 legacy Memory tool becomes its successor, and a Binding to one goes. It is raw SQL
 because Reinhardt Query has no set-returning function in FROM. Reversal changes
 nothing: the rewritten definitions are also valid under the older schema.
+`registry/0137_retire_memory_providers_and_normalization` (after
+`registry/0136_retire_memory_tools`) is an idempotent follow-up that removes
+retired non-Built-in Memory Provider bindings while keeping automatic-context
+bindings (`schema_version`) and Built-in Memory (`aidash.memory@1.0.0`), and
+clears stale `binding_normalization` caches on rewritten Agents.
+`knowledge/0090_repair_retired_memory_provenance` (after
+`knowledge/0089_retire_legacy_hindsight_state`) is an idempotent follow-up that
+backfills fail-closed `restricted_threads` (`[]` when provenance is incomplete
+or malformed) on pre-retirement Personal sources and retroactively repairs or
+withdraws legacy `memory_edit` sources and shared documents tainted by Drive
+prefix read dependencies or missing Run evidence.
 
 For ADR 0262, `knowledge/0086_memory_reconciliation` extends
 `memory_dreaming_routes` (`configured_by`, `configured_node`,

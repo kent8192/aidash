@@ -580,3 +580,84 @@ fn remote_retirement_keeps_its_type_and_discards_peer_text(#[case] path: &str) {
 		if message == "the receiver's execution pin has been retired")
 	);
 }
+
+#[test]
+fn onward_delegation_refusal_keeps_its_type_and_discards_peer_text() {
+	use aidash_domain::coordination::{self, task::TaskRefusal};
+	use aidash_domain::federation::execution::{
+		Refusal, RemoteDelegationRefusal, UnrecordedDelegationStep,
+	};
+	use aidash_domain::tool::ReceiptRefusal;
+
+	let task_id = uuid::Uuid::from_u128(0x42);
+	let cases = [
+		(
+			RemoteDelegationRefusal::AdmissionUnanswered { task: task_id },
+			TaskRefusal::AdmissionUnanswered { task: task_id },
+		),
+		(
+			RemoteDelegationRefusal::DelegationUnrecorded {
+				task: Some(task_id),
+				step: UnrecordedDelegationStep::ActivationFailed,
+				target_refusal: Some(Refusal::CatalogApproval),
+			},
+			TaskRefusal::DelegationUnrecorded {
+				task: Some(task_id),
+				words: "the target Node admitted the task, but did not activate it: the target Node has no Catalog Approval for the agent or its dependencies".into(),
+			},
+		),
+		(
+			RemoteDelegationRefusal::DelegationUnrecorded {
+				task: Some(task_id),
+				step: UnrecordedDelegationStep::ActivationUnanswered,
+				target_refusal: None,
+			},
+			TaskRefusal::DelegationUnrecorded {
+				task: Some(task_id),
+				words: "the target Node admitted the task, and this Node could not confirm whether it activated it".into(),
+			},
+		),
+		(
+			RemoteDelegationRefusal::TargetRefused {
+				reason: Refusal::CatalogApproval,
+			},
+			TaskRefusal::TargetRefused(Refusal::CatalogApproval),
+		),
+	];
+
+	for (wire, expected) in cases {
+		let mut response = reply(400);
+		response.body = Ok(serde_json::to_vec(&json!({
+			"code": "delegation_unrecorded",
+			"tool_refusal": true,
+			"error": "private home detail that must not cross nodes",
+			"delegation_refusal": wire,
+		}))
+		.unwrap());
+		let err = classify_request("/scoped/execution/commands", response).unwrap_err();
+		match err {
+			Error::ToolRefused(boxed) => assert_eq!(
+				*boxed,
+				ReceiptRefusal::Coordination(coordination::Refusal::Task(expected)),
+			),
+			other => panic!("expected typed ToolRefused, got {other:?}"),
+		}
+	}
+
+	// Sanitization check: arbitrary internal text inside DelegationUnrecorded
+	// never enters the wire type.
+	let sanitized =
+		RemoteDelegationRefusal::from_task_refusal(&TaskRefusal::DelegationUnrecorded {
+			task: Some(task_id),
+			words: "postgres://secret-internal-host/db".into(),
+		})
+		.unwrap();
+	assert_eq!(
+		sanitized,
+		RemoteDelegationRefusal::DelegationUnrecorded {
+			task: Some(task_id),
+			step: UnrecordedDelegationStep::RecordFailed,
+			target_refusal: None,
+		}
+	);
+}

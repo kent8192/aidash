@@ -4557,6 +4557,665 @@ async fn a_repeated_onward_delegation_answers_its_first_delegation_after_the_tar
 	p.close().await;
 }
 
+/// Three-Node onward delegation (#2199, #654, ADR 0258): an admitted Run on
+/// Worker B delegates through Home A to Target C.
+/// - A Catalog Approval denial at Target C reaches Worker B's model, Journal,
+///   and ContextEvent as `target_catalog_approval` (`same_call = fails_again`)
+///   with zero grants or admissions created.
+/// - Proven pre-commit non-delivery on `/scoped/execution/admissions` leaves
+///   zero Target C admissions or Runs, emits no false uncertainty, and retries
+///   the same worker tool invocation to completion.
+/// - Genuine post-commit `/scoped/execution/admissions` reply loss commits the
+///   single Home grant and Target C admission without activating a Run yet,
+///   records `status = uncertain` (`code = admission_unanswered`), recovers on
+///   a follow-up model call reusing the exact same grant and admission UUIDs,
+///   and replays the worker's exact command key after Target C claims the Task
+///   with zero extra requests to Target C.
+/// - Genuine post-commit `/scoped/execution/admissions/{id}/activate` reply
+///   loss leaves Target C's activated Run existing once and reports
+///   `status = uncertain` (`code = delegation_unrecorded`) quoting that Home
+///   could not confirm whether Target C activated it, without claiming
+///   non-activation.
+#[rstest::rstest]
+#[tokio::test]
+async fn onward_delegation_preserves_target_refusal_and_uncertain_admission_across_three_nodes(
+	#[future(awt)] scoped_pair: Pair,
+	#[from(reply_state)] target_drop: Arc<Mutex<Option<String>>>,
+	#[from(peer_activity)] target_peers: Arc<PeerActivity>,
+	#[future(awt)]
+	#[from(scoped_peer_composition::scoped_peer)]
+	#[with(
+		false,
+		"aidash://scoped-target",
+		RouterObservers {
+			reply: Some(target_drop.clone()),
+			activity: Some(target_peers.clone()),
+		}
+	)]
+	target: ScopedPeer,
+) {
+	use aidash_application::ports::journal_export::JournalSource;
+
+	let p = scoped_pair;
+	p.list_onward_tools().await;
+
+	let ScopedPeer {
+		application: target_app_owner,
+		server: target_server,
+	} = target;
+	let target_owner = target_app_owner.application;
+	let (c, cu, cschema) = target_owner.runtime.parts();
+	let ca = target_owner.application;
+	let endpoint = p.providers[0].url.clone();
+	let (_c_policy, _c_token, _) = common::bootstrap_with_context(&c, &ca, &endpoint, false).await;
+	c.store.keyless.declare_hosted_origin_of(&endpoint).unwrap();
+
+	let c_node_addr: aidash_domain::nodes::NodeAddress = node_of(&c).parse().unwrap();
+	let c_agent_subject = aidash_domain::agent_subject(&node_of(&c), "research", "1.0.0");
+
+	// Allow Target C's executor subject in Home A's Tenant bundle and register Home A <-> Target C.
+	let home_auth = aidash_server::authorization::Authorization {
+		pool: p.a.store.pool.clone(),
+	};
+	let snapshot = home_auth.snapshot("acme").await.unwrap();
+	let mut bundle = serde_json::to_value(&snapshot.bundle).unwrap();
+	bundle["subjects"][&c_agent_subject] = json!({"kind": "agent", "node": c_node_addr.node});
+	home_auth
+		.replace(
+			"acme",
+			snapshot.revision,
+			serde_json::from_value(bundle).unwrap(),
+			"deployment_administrator",
+		)
+		.await
+		.unwrap();
+	common::register_pair((&p.a, &p.aa, "acme"), (&c, &ca, "acme")).await;
+	let c_credential = common::issued_credential(&c.store, "acme", "alice").await;
+	assert_eq!(
+		common::set_peer_mapping(
+			&c,
+			"acme",
+			"alice",
+			json!({
+				"node": aidash_domain::nodes::NodeName::derived("acme"),
+				"source_node": node_of(&p.a),
+				"source_subject": "alice",
+				"credential_id": c_credential["credential"]["id"],
+				"enabled": true,
+				"expected_revision": 0,
+			}),
+		)
+		.await
+		.0,
+		200
+	);
+
+	// 1. Deny Catalog Approval for research@1.0.0 on Target C.
+	let c_auth = aidash_server::authorization::Authorization {
+		pool: c.store.pool.clone(),
+	};
+	let agent = EntityRef {
+		id: "research".into(),
+		version: "1.0.0".into(),
+	};
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		c_auth
+			.set_catalog(
+				outside,
+				"acme",
+				&c_node_addr.node,
+				&agent,
+				1,
+				false,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
+
+	let run = p.run().await;
+	let home = Home::new(p.b.clone(), run.clone());
+	let child_denied = home
+		.create_task(
+			"three-node-denied",
+			&NewTask {
+				task_model: None,
+				title: "Denied at C".into(),
+				description: "Catalog denied on Target C".into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: Some(p.task),
+			},
+		)
+		.await
+		.unwrap();
+	let child_nondelivered = home
+		.create_task(
+			"three-node-nondelivered",
+			&NewTask {
+				task_model: None,
+				title: "Pre-commit non-delivery at C".into(),
+				description: "Admission request not delivered before Target C commits".into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: Some(p.task),
+			},
+		)
+		.await
+		.unwrap();
+	let child_uncertain = home
+		.create_task(
+			"three-node-uncertain",
+			&NewTask {
+				task_model: None,
+				title: "Admitted at C with dropped reply".into(),
+				description: "Admission reply lost between A and C".into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: Some(p.task),
+			},
+		)
+		.await
+		.unwrap();
+	let child_activate_lost = home
+		.create_task(
+			"three-node-activate-lost",
+			&NewTask {
+				task_model: None,
+				title: "Activated at C with dropped reply".into(),
+				description: "Activation reply lost between A and C".into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: Some(p.task),
+			},
+		)
+		.await
+		.unwrap();
+
+	// Count the target's Run rows independently of its admissions. An admission
+	// join can hide a wrongly created Run when there is no admission yet.
+	let target_run_ids = async |task: Uuid| -> Vec<Uuid> {
+		sqlx::query_scalar("SELECT id FROM task_executions WHERE task_id = $1 AND home_node = $2")
+			.bind(task)
+			.bind(node_of(&p.a))
+			.fetch_all(c.store.pool.fixture_driver())
+			.await
+			.unwrap()
+	};
+	let finish_tool_round = async || {
+		let before_requests = p.requests.lock().await.len();
+		for _ in 0..12 {
+			let current = p.run().await;
+			assert_eq!(
+				current.control.as_str(),
+				"ACTIVE",
+				"Run paused unexpectedly: {:?}",
+				current.causes
+			);
+			if p.requests.lock().await.len() > before_requests
+				&& current.phase().as_str() == "THINKING"
+			{
+				return current;
+			}
+			p.step().await;
+		}
+		panic!(
+			"Run did not return to THINKING after model call {}: {:?}",
+			before_requests + 1,
+			p.run().await
+		);
+	};
+
+	p.model.material_calls.lock().await.push_back((
+		"task_delegate".into(),
+		json!({
+			"task_id": child_denied.id,
+			"node_id": node_of(&c),
+			"agent": agent,
+		}),
+	));
+	let after_denied = finish_tool_round().await;
+	assert_eq!(after_denied.phase().as_str(), "THINKING");
+
+	let denied_grants: i64 =
+		sqlx::query_scalar("SELECT COUNT(*) FROM authorization_remote_grants WHERE task_id = $1")
+			.bind(child_denied.id)
+			.fetch_one(p.a.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	let denied_admissions: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM authorization_remote_admissions WHERE task_id = $1",
+	)
+	.bind(child_denied.id)
+	.fetch_one(c.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!((denied_grants, denied_admissions), (0, 0));
+	assert!(target_run_ids(child_denied.id).await.is_empty());
+
+	// 2. Approve research@1.0.0 on Target C and verify proven pre-commit non-delivery
+	//    separately from post-commit reply loss.
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let research_c = c.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	common::approve_agent_on(&c, "acme", &research_c, &c_node_addr).await;
+
+	*target_drop.lock().await = Some(format!("execution.admissions.nondelivered:{}", node_of(&c)));
+	p.model.material_calls.lock().await.push_back((
+		"task_delegate".into(),
+		json!({
+			"task_id": child_nondelivered.id,
+			"node_id": node_of(&c),
+			"agent": agent,
+		}),
+	));
+	// Advance THINKING -> TOOL_CALL, then attempt the first (non-delivered) dispatch.
+	p.step().await;
+	assert_eq!(p.run().await.phase().as_str(), "TOOL_CALL");
+	p.step().await;
+	assert!(
+		target_drop.lock().await.is_none(),
+		"Target C middleware must have blocked `/scoped/execution/admissions` before handler execution"
+	);
+	let nondelivered_admissions_before_retry: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM authorization_remote_admissions WHERE task_id = $1",
+	)
+	.bind(child_nondelivered.id)
+	.fetch_one(c.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(nondelivered_admissions_before_retry, 0);
+	assert!(
+		target_run_ids(child_nondelivered.id).await.is_empty(),
+		"proven non-delivery must commit neither an admission nor a Run on Target C"
+	);
+	assert_eq!(
+		p.run().await.phase().as_str(),
+		"TOOL_CALL",
+		"proven non-delivery must schedule automatic ToolRetry rather than emitting uncertain"
+	);
+	let requests_before_retry = p.requests.lock().await.len();
+	for _ in 0..12 {
+		let current = p.run().await;
+		assert_eq!(
+			current.control.as_str(),
+			"ACTIVE",
+			"Run paused during non-delivery retry: {:?}",
+			current.causes
+		);
+		if current.phase().as_str() == "THINKING" {
+			break;
+		}
+		assert!(
+			!current.phase().is_terminal(),
+			"Run ended during retry: {current:?}"
+		);
+		p.step().await;
+		assert_eq!(
+			p.requests.lock().await.len(),
+			requests_before_retry,
+			"automatic retry must not require another model call"
+		);
+	}
+	let after_nondelivered = p.run().await;
+	assert_eq!(after_nondelivered.control.as_str(), "ACTIVE");
+	assert_eq!(
+		after_nondelivered.phase().as_str(),
+		"THINKING",
+		"same invocation did not recover within the bounded steps: {after_nondelivered:?}"
+	);
+	let nondelivered_grants: i64 =
+		sqlx::query_scalar("SELECT COUNT(*) FROM authorization_remote_grants WHERE task_id = $1")
+			.bind(child_nondelivered.id)
+			.fetch_one(p.a.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	let nondelivered_admissions: Vec<Uuid> =
+		sqlx::query_scalar("SELECT id FROM authorization_remote_admissions WHERE task_id = $1")
+			.bind(child_nondelivered.id)
+			.fetch_all(c.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(nondelivered_grants, 1);
+	assert_eq!(nondelivered_admissions.len(), 1);
+	assert_eq!(
+		target_run_ids(child_nondelivered.id).await,
+		nondelivered_admissions,
+		"automatic retry after proven non-delivery must converge to the same one admission and Run"
+	);
+
+	// 3. Genuine post-commit `/scoped/execution/admissions` reply loss on `child_uncertain`.
+	*target_drop.lock().await = Some("execution.admissions".into());
+	p.model.material_calls.lock().await.push_back((
+		"task_delegate".into(),
+		json!({
+			"task_id": child_uncertain.id,
+			"node_id": node_of(&c),
+			"agent": agent,
+		}),
+	));
+	let after_uncertain = finish_tool_round().await;
+	assert!(
+		target_drop.lock().await.is_none(),
+		"Target C middleware must have replaced a 2xx committed admission response"
+	);
+	assert_eq!(after_uncertain.phase().as_str(), "THINKING");
+
+	// Before queuing the recovery model call, prove the first request genuinely committed
+	// one Home grant and one Target C admission while Target C has not activated a Run yet.
+	let initial_grants: Vec<Uuid> =
+		sqlx::query_scalar("SELECT id FROM authorization_remote_grants WHERE task_id = $1")
+			.bind(child_uncertain.id)
+			.fetch_all(p.a.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(
+		initial_grants.len(),
+		1,
+		"first attempt must persist exactly one Home grant: {initial_grants:?}"
+	);
+	let saved_grant_id = initial_grants[0];
+
+	let initial_admissions: Vec<(Uuid, Uuid)> = sqlx::query_as(
+		"SELECT id, grant_id FROM authorization_remote_admissions WHERE task_id = $1",
+	)
+	.bind(child_uncertain.id)
+	.fetch_all(c.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		initial_admissions.len(),
+		1,
+		"first attempt must commit exactly one Target C admission before losing the reply: {initial_admissions:?}"
+	);
+	let (saved_admission_id, bound_grant_id) = initial_admissions[0];
+	assert_eq!(bound_grant_id, saved_grant_id);
+
+	assert!(
+		target_run_ids(child_uncertain.id).await.is_empty(),
+		"Target C Run must not be activated yet when `/admissions` reply was lost"
+	);
+
+	// 4. Separate model-call recovery on `child_uncertain`, followed by exact-key replay
+	//    of the worker's own recorded command key after Target C claims `child_uncertain`.
+	p.model.material_calls.lock().await.push_back((
+		"task_delegate".into(),
+		json!({
+			"task_id": child_uncertain.id,
+			"node_id": node_of(&c),
+			"agent": agent,
+		}),
+	));
+	let _ = finish_tool_round().await;
+
+	let grants_after_recovery: Vec<Uuid> =
+		sqlx::query_scalar("SELECT id FROM authorization_remote_grants WHERE task_id = $1")
+			.bind(child_uncertain.id)
+			.fetch_all(p.a.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	let admissions_after_recovery: Vec<Uuid> =
+		sqlx::query_scalar("SELECT id FROM authorization_remote_admissions WHERE task_id = $1")
+			.bind(child_uncertain.id)
+			.fetch_all(c.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	let runs_after_recovery = target_run_ids(child_uncertain.id).await;
+	assert_eq!(
+		grants_after_recovery,
+		vec![saved_grant_id],
+		"model-call recovery must reuse the exact initial Home grant"
+	);
+	assert_eq!(
+		admissions_after_recovery,
+		vec![saved_admission_id],
+		"model-call recovery must reuse the exact committed Target C admission"
+	);
+	assert_eq!(
+		runs_after_recovery,
+		vec![saved_admission_id],
+		"model-call recovery must activate Target C's Run once under the committed admission ID"
+	);
+
+	let (actual_request_key, saved_replay_result): (String, Value) = sqlx::query_as(
+		"SELECT request_key, result FROM authorization_remote_commands WHERE grant_id = $1 AND result->>'task_id' = $2",
+	)
+	.bind(p.grant)
+	.bind(child_uncertain.id.to_string())
+	.fetch_one(p.a.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let actual_command_key = actual_request_key
+		.strip_prefix("delegate:")
+		.unwrap_or_else(|| {
+			panic!(
+				"expected delegate replay key `delegate:{{run_id}}:{{epoch}}:{{cursor}}`, got {actual_request_key}"
+			)
+		});
+	assert!(
+		actual_command_key.starts_with(&format!("{}:", run.id)),
+		"expected worker harness command key `{{run_id}}:{{epoch}}:{{cursor}}`, got {actual_command_key}"
+	);
+
+	// Step Target C's worker until Target C performs a real federated Task claim
+	// on Home A for `child_uncertain` (`child_nondelivered` may claim first).
+	let target_worker = Harness {
+		federation: c.clone(),
+	};
+	for _ in 0..8 {
+		if p.a
+			.store
+			.task(&TEST_FIXTURE, child_uncertain.id)
+			.await
+			.unwrap()
+			.status
+			.as_str() == "RUNNING"
+		{
+			break;
+		}
+		assert!(target_worker.worker_once().await.unwrap());
+	}
+	assert_eq!(
+		p.a.store
+			.task(&TEST_FIXTURE, child_uncertain.id)
+			.await
+			.unwrap()
+			.status
+			.as_str(),
+		"RUNNING",
+		"Target C must claim child_uncertain before exact-key replay"
+	);
+
+	let served_before_replay = target_peers.served();
+	let home_after = Home::new(p.b.clone(), p.run().await);
+	let replayed = home_after
+		.delegate_with_key(actual_command_key, child_uncertain.id, &node_of(&c), &agent)
+		.await
+		.unwrap();
+	assert_eq!(json!(replayed), saved_replay_result);
+	assert_eq!(replayed.task_id, child_uncertain.id);
+	assert_eq!(
+		target_peers.served(),
+		served_before_replay,
+		"replaying the worker's exact command key after Target C claimed the Task must not contact Target C"
+	);
+
+	// 5. Genuine post-commit `/scoped/execution/admissions/{id}/activate` reply loss:
+	//    Target C commits activation and creates its Run once, and Worker B hears an
+	//    uncertain `delegation_unrecorded` result without any false claim of non-activation.
+	*target_drop.lock().await = Some("execution.activate".into());
+	p.model.material_calls.lock().await.push_back((
+		"task_delegate".into(),
+		json!({
+			"task_id": child_activate_lost.id,
+			"node_id": node_of(&c),
+			"agent": agent,
+		}),
+	));
+	let after_activate_lost = finish_tool_round().await;
+	assert!(
+		target_drop.lock().await.is_none(),
+		"Target C middleware must have replaced a 2xx committed activation response"
+	);
+	assert_eq!(after_activate_lost.phase().as_str(), "THINKING");
+
+	let activate_lost_admissions: Vec<Uuid> =
+		sqlx::query_scalar("SELECT id FROM authorization_remote_admissions WHERE task_id = $1")
+			.bind(child_activate_lost.id)
+			.fetch_all(c.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(activate_lost_admissions.len(), 1);
+	let activate_lost_runs = target_run_ids(child_activate_lost.id).await;
+	assert_eq!(
+		activate_lost_runs,
+		vec![activate_lost_admissions[0]],
+		"Target C Run must exist once when `/activate` committed before losing its HTTP response"
+	);
+
+	// Step once more from THINKING so the model request captures `material-5`'s tool result.
+	p.step().await;
+
+	// Verify Model requests, ContextEvents, and Journal agree across every round.
+	let model_requests = p.requests.lock().await.clone();
+	assert!(
+		model_requests.len() >= 6,
+		"expected >=6 model calls, got {}",
+		model_requests.len()
+	);
+	let tool_payload = |request: &Value, call_id: &str| -> Value {
+		request["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|msg| msg["role"] == "tool" && msg["tool_call_id"] == call_id)
+			.and_then(|msg| msg["content"].as_str())
+			.map(|raw| serde_json::from_str::<Value>(raw).unwrap()["content"].clone())
+			.unwrap_or_else(|| panic!("missing tool result {call_id} in {request}"))
+	};
+	let model_denied = tool_payload(&model_requests[1], "material-1");
+	assert_eq!(model_denied["status"], json!("rejected"), "{model_denied}");
+	assert_eq!(
+		model_denied["error"]["code"],
+		json!("target_catalog_approval"),
+		"{model_denied}"
+	);
+	assert_eq!(
+		model_denied["error"]["may_have_run"],
+		json!(false),
+		"{model_denied}"
+	);
+	assert_eq!(
+		model_denied["error"]["same_call"],
+		json!("fails_again"),
+		"{model_denied}"
+	);
+
+	let model_nondelivered_recovered = tool_payload(&model_requests[2], "material-2");
+	assert_eq!(
+		model_nondelivered_recovered["status"],
+		json!("done"),
+		"{model_nondelivered_recovered}"
+	);
+
+	let model_uncertain = tool_payload(&model_requests[3], "material-3");
+	assert_eq!(
+		model_uncertain["status"],
+		json!("uncertain"),
+		"{model_uncertain}"
+	);
+	assert_eq!(
+		model_uncertain["error"]["code"],
+		json!("admission_unanswered"),
+		"{model_uncertain}"
+	);
+	assert_eq!(
+		model_uncertain["error"]["may_have_run"],
+		json!(true),
+		"{model_uncertain}"
+	);
+	assert_eq!(
+		model_uncertain["error"]["same_call"],
+		json!("unknown"),
+		"{model_uncertain}"
+	);
+
+	let model_recovered = tool_payload(&model_requests[4], "material-4");
+	assert_eq!(
+		model_recovered["status"],
+		json!("done"),
+		"{model_recovered}"
+	);
+
+	let model_activate_lost = tool_payload(&model_requests[5], "material-5");
+	assert_eq!(
+		model_activate_lost["status"],
+		json!("uncertain"),
+		"{model_activate_lost}"
+	);
+	assert_eq!(
+		model_activate_lost["error"]["code"],
+		json!("delegation_unrecorded"),
+		"{model_activate_lost}"
+	);
+	assert_eq!(
+		model_activate_lost["error"]["may_have_run"],
+		json!(true),
+		"{model_activate_lost}"
+	);
+	assert_eq!(
+		model_activate_lost["error"]["same_call"],
+		json!("unknown"),
+		"{model_activate_lost}"
+	);
+	assert_eq!(
+		model_activate_lost["error"]["quotes"][0]["text"],
+		json!(
+			"the target Node admitted the task, and this Node could not confirm whether it activated it"
+		),
+		"{model_activate_lost}"
+	);
+	assert!(
+		!model_activate_lost
+			.to_string()
+			.contains("did not activate it"),
+		"lost activation reply must never claim Target C did not activate: {model_activate_lost}"
+	);
+
+	let history = json!(p.run().await.context);
+	let result_events: Vec<Value> = history["history"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter_map(|entry| entry["event"].get("result").cloned())
+		.collect();
+	assert_eq!(result_events.len(), 5, "{history}");
+	assert_eq!(result_events[0], model_denied);
+	assert_eq!(result_events[1], model_nondelivered_recovered);
+	assert_eq!(result_events[2], model_uncertain);
+	assert_eq!(result_events[3], model_recovered);
+	assert_eq!(result_events[4], model_activate_lost);
+
+	let journal = JournalSource::snapshot(&p.b.store, &TEST_FIXTURE, run.id, run.id, None)
+		.await
+		.unwrap();
+	let journal_payloads: Vec<Value> = journal
+		.lines
+		.iter()
+		.filter_map(|line| line.result.clone())
+		.collect();
+	assert_eq!(journal_payloads, result_events);
+
+	target_server.abort();
+	let _ = target_server.stopped().await;
+	cleanup(c, &cu, &cschema).await;
+	p.close().await;
+}
+
 /// Another Tenant's Node reaches only a `node_event` trigger that names it
 /// (#1013): an open trigger refuses it, as an unknown one does.
 #[rstest::rstest]
@@ -9902,39 +10561,78 @@ impl reinhardt::Middleware for SourceReplyMiddleware {
 		next: Arc<dyn reinhardt::Handler>,
 	) -> reinhardt::Result<reinhardt::Response> {
 		let semantic = request.uri.path().ends_with("/scoped/semantic/query");
+		let admissions = request.uri.path() == "/federation/v0.1/scoped/execution/admissions";
+		let activate = request
+			.uri
+			.path()
+			.starts_with("/federation/v0.1/scoped/execution/admissions/")
+			&& request.uri.path().ends_with("/activate");
 		let control = request
 			.uri
 			.path()
 			.starts_with("/federation/v0.1/scoped/execution/admissions/")
 			&& request.uri.path().ends_with("/control");
-		if !semantic && !control && !request.uri.path().ends_with("/scoped/execution/commands") {
+		if !semantic
+			&& !admissions
+			&& !activate
+			&& !control
+			&& !request.uri.path().ends_with("/scoped/execution/commands")
+		{
 			return next.handle(request).await;
 		}
 		let input: Value = request.json().unwrap();
-		let mut wanted = self.0.lock().await;
-		let lose = wanted.as_deref().is_some_and(|v| {
+		if admissions {
+			let nondelivered_node = {
+				let mut wanted = self.0.lock().await;
+				let node = wanted
+					.as_deref()
+					.and_then(|v| v.strip_prefix("execution.admissions.nondelivered:"))
+					.map(str::to_owned);
+				if node.is_some() {
+					wanted.take();
+				}
+				node
+			};
+			if let Some(node) = nondelivered_node {
+				return Ok(
+					reinhardt::Response::new(http::StatusCode::SERVICE_UNAVAILABLE)
+						.with_json(&json!({
+							"error": "Node could not be reached",
+							"code": "node_unreachable",
+							"node": node,
+							"after_effect": false,
+						}))
+						.unwrap(),
+				);
+			}
+		}
+		let matches_wanted = |v: &str| {
 			if semantic {
 				v == "semantic.query"
+			} else if admissions {
+				v == "execution.admissions"
+			} else if activate {
+				v == "execution.activate"
 			} else if control {
 				v == "execution.control"
 			} else {
 				input["operation"] == v
 			}
-		});
-		if lose {
-			wanted.take();
-		}
-		drop(wanted);
+		};
+		let lose = self.0.lock().await.as_deref().is_some_and(matches_wanted);
 		let response = next.handle(request).await?;
 		if lose && response.status.is_success() {
-			Ok(
-				reinhardt::Response::new(http::StatusCode::SERVICE_UNAVAILABLE)
-					.with_json(&json!({"error":"fixture lost a committed reply"}))
-					.unwrap(),
-			)
-		} else {
-			Ok(response)
+			let mut wanted = self.0.lock().await;
+			if wanted.as_deref().is_some_and(matches_wanted) {
+				wanted.take();
+				return Ok(
+					reinhardt::Response::new(http::StatusCode::SERVICE_UNAVAILABLE)
+						.with_json(&json!({"error":"fixture lost a committed reply"}))
+						.unwrap(),
+				);
+			}
 		}
+		Ok(response)
 	}
 }
 /// Optional fault and observation middleware for a scoped peer's production routes.

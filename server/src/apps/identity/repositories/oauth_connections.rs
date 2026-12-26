@@ -90,7 +90,7 @@ fn validate_owner(owner: &Owner) -> Result<TenancyScope> {
 	if owner.subject.is_empty() || owner.subject.len() > 256 {
 		return Err(Error::Invalid("invalid OAuth Connection owner".into()));
 	}
-	Ok(TenancyScope::tenant(&owner.tenant)?)
+	TenancyScope::tenant(&owner.tenant)
 }
 /// What an advisory lock of this module orders.
 #[derive(Clone, Copy)]
@@ -222,8 +222,7 @@ async fn save_refresh_fields(
 		.filter(Record::field_id().eq(row.id))
 		.filter(Record::field_tenant().eq(owner.tenant.as_str()))
 		.filter(Record::field_subject().eq(owner.subject.as_str()))
-		.update_fields_query(fields)
-		.map_err(reinhardt::core::exception::Error::from)?;
+		.update_fields_query(fields)?;
 	let result = tx
 		.execute_generated(update.build(PostgresQueryBuilder), None)
 		.await?;
@@ -959,7 +958,7 @@ impl Repository for NativeRepository {
 					|| row.generation != claim.generation
 					|| row.owner_token != Some(claim.owner_token)
 					|| row.base_revision != Some(claim.base_revision)
-					|| !row.lease_until.is_some_and(|until| until > now)
+					|| row.lease_until.is_none_or(|until| until <= now)
 				{
 					return Err(crate::Error::Conflict("OAuth refresh claim lost".into()));
 				}
@@ -1004,7 +1003,7 @@ impl Repository for NativeRepository {
 					|| claim_row.owner_token != Some(claim.owner_token)
 					|| claim_row.base_revision != Some(claim.base_revision)
 					|| claim_row.intent_version.as_deref() != Some(intent_version.as_str())
-					|| !claim_row.lease_until.is_some_and(|until| until > now)
+					|| claim_row.lease_until.is_none_or(|until| until <= now)
 				{
 					return Err(crate::Error::Conflict(
 						"OAuth refresh claim fenced out".into(),
@@ -1253,8 +1252,7 @@ impl Repository for NativeRepository {
 				let query = OAuthDynamicClient::objects()
 					.filter(OAuthDynamicClient::field_tenant().eq(tenant.as_str()))
 					.filter(OAuthDynamicClient::field_id().eq(id))
-					.delete_query()
-					.map_err(reinhardt::core::exception::Error::from)?;
+					.delete_query()?;
 				let (sql, values) = query.build(PostgresQueryBuilder);
 				tx.execute(&sql, convert_values(values)).await?;
 				Ok(())

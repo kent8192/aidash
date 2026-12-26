@@ -811,9 +811,9 @@ mod tests {
 		let (run_a, run_b) = (runs[0], runs[1]);
 
 		// Queue both A and B while both Runs are busy so both remain in `card_effects`.
-		let mut holder_a = store.pool.begin(&scope).await.unwrap();
+		let mut holder_a = store.pool.begin_elsewhere(&scope).await.unwrap();
 		RunInput::locked_run(&mut *holder_a, run_a).await.unwrap();
-		let mut holder_b = store.pool.begin(&scope).await.unwrap();
+		let mut holder_b = store.pool.begin_elsewhere(&scope).await.unwrap();
 		RunInput::locked_run(&mut *holder_b, run_b).await.unwrap();
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
@@ -1376,7 +1376,7 @@ mod tests {
 		hold_cancel.rollback().await.unwrap();
 
 		// Hold `settle_task` locked so `step` fails with 55P03 across the entire turn.
-		let mut hold_settle = store.pool.begin(&scope).await.unwrap();
+		let mut hold_settle = store.pool.begin_elsewhere(&scope).await.unwrap();
 		crate::database::lock_order::query_one(
 			&mut *hold_settle,
 			crate::database::lock_order::LockResource::Tasks,

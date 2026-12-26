@@ -404,7 +404,7 @@ mod tests {
 		assert_eq!(itself.unwrap(), own);
 		for refused in cycle {
 			assert!(
-				matches!(&refused, Err(error) if error.is_forbidden()),
+				matches!(&refused, Err(crate::Error::Internal(message)) if message.contains("cycle")),
 				"{refused:?}"
 			);
 		}

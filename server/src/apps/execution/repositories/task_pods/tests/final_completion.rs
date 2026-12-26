@@ -1248,7 +1248,7 @@ async fn publication_marketplace_overtakes_retried_completion_without_reordering
 		assert_eq!(f.layer(task).await.unwrap().completion_sequence, None);
 	}
 
-	let mut retry = f.store.pool.begin(&f.scope).await.unwrap();
+	let mut retry = f.store.pool.begin_elsewhere(&f.scope).await.unwrap();
 	f.complete_in(&mut retry, a).await;
 	f.complete_in(&mut retry, b).await;
 	// On tasks of their own: this one holds the completions.
