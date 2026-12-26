@@ -2509,3 +2509,145 @@ async fn full_pages_of_changed_runs_do_not_hide_the_front(repository: Repository
 		.unwrap();
 	assert_eq!(batch.candidates[0].id, older.metadata.id);
 }
+
+#[rstest]
+#[tokio::test]
+async fn due_matches_cancelled_failure_delivery_backoff_and_card_writer_rules(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	let future = now + chrono::Duration::minutes(10);
+	let past = now - chrono::Duration::seconds(5);
+	let mut scope = Scope {
+		state: repository.0.clone(),
+		committed: false,
+	};
+
+	let make = |phase: RunPhase, control: RunControl, pending: serde_json::Value| {
+		let mut row = raw(now);
+		row.metadata.phase = phase;
+		row.metadata.control = control;
+		row.pending = pending;
+		row
+	};
+
+	// 1. Immediate first cancellation of FailureDelivery (no error yet) is due now.
+	let first_stop = make(
+		RunPhase::Waiting,
+		RunControl::Cancelled,
+		aidash_domain::run_state::encode(
+			&RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+				target: FailureTarget::Failed,
+				wake_at: future,
+				last_delivery_error: None,
+			})),
+			&Default::default(),
+		)
+		.unwrap(),
+	);
+	assert_eq!(
+		due(&mut scope, &first_stop, now, repository.node_id())
+			.await
+			.unwrap(),
+		Some(now)
+	);
+
+	// 2. Stopped retry with a future deadline waits until wake_at.
+	let future_retry = make(
+		RunPhase::Waiting,
+		RunControl::Cancelled,
+		aidash_domain::run_state::encode(
+			&RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+				target: FailureTarget::Failed,
+				wake_at: future,
+				last_delivery_error: Some("Home refused".into()),
+			})),
+			&Default::default(),
+		)
+		.unwrap(),
+	);
+	assert_eq!(
+		due(&mut scope, &future_retry, now, repository.node_id())
+			.await
+			.unwrap(),
+		Some(future)
+	);
+
+	// 3. Due retry (past wake_at) reports past wake_at (<= now).
+	let due_retry = make(
+		RunPhase::Waiting,
+		RunControl::Cancelled,
+		aidash_domain::run_state::encode(
+			&RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+				target: FailureTarget::Failed,
+				wake_at: past,
+				last_delivery_error: Some("Home unavailable".into()),
+			})),
+			&Default::default(),
+		)
+		.unwrap(),
+	);
+	assert_eq!(
+		due(&mut scope, &due_retry, now, repository.node_id())
+			.await
+			.unwrap(),
+		Some(past)
+	);
+
+	// 4. Ordinary cancelled Run (even with a future recovery retry floor) is due now.
+	let ordinary_cancelled = make(
+		RunPhase::Waiting,
+		RunControl::Cancelled,
+		aidash_domain::run_state::encode(
+			&RunState::Waiting(Box::new(WaitingState::Timer {
+				wake_at: future,
+				resume: aidash_domain::ResumeState::Ready(aidash_domain::ReadyState {}),
+			})),
+			&aidash_domain::RecoveryState {
+				retry: Some(aidash_domain::run_state::RetryState {
+					count: 1,
+					at: future,
+					waits: 0,
+				}),
+				..Default::default()
+			},
+		)
+		.unwrap(),
+	);
+	assert_eq!(
+		due(&mut scope, &ordinary_cancelled, now, repository.node_id())
+			.await
+			.unwrap(),
+		Some(now)
+	);
+
+	// 5. Malformed cancelled FailureDelivery is due now for repair.
+	let mut broken = future_retry.clone();
+	broken.pending["data"]["last_delivery_error"] = serde_json::json!(5);
+	assert_eq!(
+		due(&mut scope, &broken, now, repository.node_id())
+			.await
+			.unwrap(),
+		Some(now)
+	);
+
+	// 6. Settle wait belongs exclusively to Card Writer even when cancelled.
+	let settle = make(
+		RunPhase::Waiting,
+		RunControl::Cancelled,
+		aidash_domain::run_state::encode(
+			&RunState::Waiting(Box::new(WaitingState::Settle {
+				request_id: Uuid::new_v4(),
+				resume: aidash_domain::ResumeState::Ready(aidash_domain::ReadyState {}),
+			})),
+			&Default::default(),
+		)
+		.unwrap(),
+	);
+	assert_eq!(
+		due(&mut scope, &settle, now, repository.node_id())
+			.await
+			.unwrap(),
+		None
+	);
+}

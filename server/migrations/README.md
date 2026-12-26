@@ -1848,3 +1848,14 @@ and the `cell_notice_tenant_settings` trigger so changes to the five replicated
 reconcile logical state with the registered models (#1922, #2262). Decision
 counts use the decision stream's sequence and keep their physical guards from 0182. The Drive staging models declare both composite foreign keys installed
 by 0077. Neither checkpoint changes PostgreSQL tables on apply or rollback.
+
+`execution/0336_cancelled_failure_delivery_backoff` (after
+`execution/0335_journal_maintenance`, #2268) updates
+`public.aidash_compute_task_execution_wake` so a cancelled `FailureDelivery`
+wait with a recorded `last_delivery_error` classifies as `timed` at its
+`wake_at` deadline (agreeing with `derive_scheduling`, `wake_schedule`,
+`activation::due_read_only`, and `claim_failure_delivery`) while an initial
+cancelled `FailureDelivery` (`last_delivery_error` absent/null) and ordinary
+cancelled Runs stay `immediate`, and malformed cancelled rows classify as
+`repair`. It backfills existing rows under Deployment Scope and reverses by
+restoring the `0331` function body and recomputing affected rows.
