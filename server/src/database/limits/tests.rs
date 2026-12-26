@@ -410,3 +410,22 @@ fn unconfirmed_rollback_preserves_outage_and_transient_classification() {
 		ExecutionFailure::Other(_)
 	));
 }
+
+#[test]
+fn worker_recovery_uses_only_observed_database_codes() {
+	use crate::apps::execution::repositories::worker::recovery_sqlstate;
+	use aidash_application::Error;
+	for code in ["40P01", "55P03", "40001"] {
+		let native = crate::Error::Framework(
+			DatabaseError::new(DatabaseErrorKind::Transaction, "redacted")
+				.with_code(code)
+				.into(),
+		);
+		assert_eq!(recovery_sqlstate(&native.into()).as_deref(), Some(code));
+	}
+	assert_eq!(
+		recovery_sqlstate(&Error::Conflict("worker lease lost".into())),
+		None
+	);
+	assert_eq!(recovery_sqlstate(&Error::TransactionPending), None);
+}

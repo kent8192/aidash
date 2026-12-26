@@ -157,13 +157,17 @@ parent can release.
   operation, keeps this lease. Every other step, the one that ends the Run with
   an answer included, commits its admission and works in phases, each with the
   full recheck. A call that has to read stored bytes, embed a query or have a Pod
-  placed gives the lease up for it and takes it back with that recheck. So does
-  a call that is itself a request to a service or the Runner, once it is
-  admitted ([ADR 0010](0010-tool-batches-share-one-authority-lease.md) lists
-  them). A withdrawal can land meanwhile; the Run then pauses and adopts nothing
-  of the call.
-  An [Authority Change](0121-an-authority-change-raises-a-flag-and-new-work-checks-it-at-its-entrance.md)
-  still stops new work at entry and withdrawal waits for admitted calls.
+  placed gives the lease up for it and takes it back with that recheck. A call
+  that is itself a request to a service or the Runner releases the transaction
+  lease once admitted ([ADR 0010](0010-tool-batches-share-one-authority-lease.md)
+  lists them) and holds a shared session-level advisory lock on an idle sentinel
+  connection outside the application pools until the lease is retaken, so an
+  [Authority Change](0121-an-authority-change-raises-a-flag-and-new-work-checks-it-at-its-entrance.md)
+  waits for the call (or refuses with `Policy Busy` on timeout) without any
+  database transaction staying open across external I/O. Unsent calls freeze
+  behind a raised Authority Change flag before sending. Runner file writes and
+  copies in a Subnode Thread likewise hold a shared Subnode session lock until
+  settlement commits, so Subnode end waits for them without an open transaction.
 - **Cross-Cell** gives `cells.rs` and `credential_cells.rs` one coordinator.
   Specify the participating Cells and lock order before acquisition,
   budget all connections together and release them on success, failure

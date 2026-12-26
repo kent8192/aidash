@@ -553,6 +553,7 @@ async fn place_locked(
 		)
 		.await?
 	};
+	heartbeat::overlay(&mut **tx, &mut pods, &mut []).await?;
 	// An expired sibling is still charged until its retirement is observed.
 	// Fence it through the same reducer and roll back the entire attempt on
 	// a busy Layer, including any earlier ticks in this ledger.
@@ -1061,12 +1062,12 @@ pub(crate) mod storage;
 
 #[async_trait::async_trait]
 impl aidash_application::scratch::space_base::TaskPodDirectory for Store {
-	async fn expires_at(
+	async fn lease(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		placement: &TaskPlacement,
 		cleanup: bool,
-	) -> aidash_application::Result<i64> {
+	) -> aidash_application::Result<(i64, Option<String>)> {
 		current_deadline(outside, self, placement, cleanup)
 			.await
 			.map_err(Into::into)
@@ -1292,6 +1293,7 @@ mod bases;
 pub(crate) mod cluster;
 pub(crate) mod events;
 pub(crate) mod fold;
+mod heartbeat;
 pub(crate) mod inherit;
 pub(crate) mod inspection;
 pub(crate) mod lifecycle;
@@ -1510,13 +1512,13 @@ async fn current_deadline(
 	store: &Store,
 	placement: &TaskPlacement,
 	cleanup: bool,
-) -> Result<i64> {
+) -> Result<(i64, Option<String>)> {
 	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 	let fence = placement.fence;
 	let stale = || Error::Conflict("stale Task Pod generation".into());
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
 	let mut tx = store.control_pool.begin_with(outside, &scope).await?;
-	let pod = TaskPod::objects()
+	let mut pod = TaskPod::objects()
 		.filter(TaskPod::field_id().eq(fence.pod_id))
 		.filter(TaskPod::field_scratch_space_id().eq(placement.scratch_space_id))
 		.filter(TaskPod::field_task_id().eq(Some(fence.task_id)))
@@ -1537,8 +1539,9 @@ async fn current_deadline(
 		.await
 		.map_err(DbError::from)?
 		.pop();
+	heartbeat::overlay(&mut *tx, pod.as_mut_slice(), &mut []).await?;
 	tx.commit().await?;
-	let (Some(pod), Some(_)) = (pod, layer) else {
+	let (Some(pod), Some(layer)) = (pod, layer) else {
 		return Err(stale());
 	};
 	let generation = i64::try_from(fence.pod_generation.get()).map_err(|_| stale())?;
@@ -1561,7 +1564,7 @@ async fn current_deadline(
 	if deadline <= now {
 		return Err(Error::Conflict("expired Task Pod lease".into()));
 	}
-	Ok(deadline.timestamp())
+	Ok((deadline.timestamp(), layer.claim_uid))
 }
 
 /// The Space Base that a Task Layer lies over. A layer that starts from the tree of

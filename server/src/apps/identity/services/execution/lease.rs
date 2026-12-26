@@ -87,6 +87,10 @@ pub(crate) struct ToolBatchLease {
 	/// Whether the step is there to call tools. Only then does a resumed
 	/// authority stay held.
 	calls: bool,
+	/// Optional session-level in-flight advisory hold carried across the brief
+	/// release/visibility-recheck handoff after a Runner or web effect so an
+	/// Authority Change cannot land before the step retakes the lease (ADR 0010).
+	in_flight: Option<crate::database::authority_change::InFlightHoldGuard>,
 }
 
 impl ToolBatchLease {
@@ -100,6 +104,7 @@ impl ToolBatchLease {
 			uses: Default::default(),
 			owner: crate::database::provider_io::LeaseOwner::current(),
 			calls: true,
+			in_flight: None,
 		}
 	}
 
@@ -112,6 +117,7 @@ impl ToolBatchLease {
 			uses: Default::default(),
 			owner: crate::database::provider_io::LeaseOwner::current(),
 			calls: false,
+			in_flight: None,
 		}
 	}
 
@@ -197,20 +203,42 @@ impl ToolBatchLease {
 		}
 	}
 
+	/// Park a session in-flight advisory hold on the step's lease until the
+	/// harness retakes the lease after checking visibility.
+	pub(crate) async fn park_in_flight(
+		&mut self,
+		hold: crate::database::authority_change::InFlightHoldGuard,
+	) {
+		if let Some(previous) = self.in_flight.replace(hold) {
+			previous.release().await;
+		}
+	}
+
+	/// Release any parked session in-flight advisory hold.
+	pub(crate) async fn release_in_flight(&mut self) {
+		if let Some(hold) = self.in_flight.take() {
+			hold.release().await;
+		}
+	}
+
 	/// End a lease that failed with `cause`, writing nothing of it.
 	pub(in crate::apps::identity) async fn discard(&mut self, cause: Error) -> Error {
-		match self.take().await {
+		let error = match self.take().await {
 			Some(access) => access.discard_failed_execution_refresh(cause).await,
 			None => cause,
-		}
+		};
+		self.release_in_flight().await;
+		error
 	}
 
 	/// End the lease with the outcome of what it was held for.
 	pub(crate) async fn finish<T>(&mut self, result: Result<T>) -> Result<T> {
-		match self.take().await {
+		let result = match self.take().await {
 			Some(access) => access.finish(result).await,
 			None => result,
-		}
+		};
+		self.release_in_flight().await;
+		result
 	}
 }
 
@@ -454,6 +482,42 @@ impl WorkerAuthority {
 			}
 		}
 		Ok(call)
+	}
+
+	/// Like [`Self::call`], skipping the Authority Change entrance wait because
+	/// the caller holds an in-flight lock that any waiting Authority Change is
+	/// already serialized behind (ADR 0010, ADR 0121).
+	pub(crate) async fn call_in_flight(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<CallLease> {
+		let mut lease = self.lease.clone().write_owned().await;
+		let opened = !lease.is_held();
+		if opened {
+			self.retake(outside, &mut lease).await?;
+		}
+		let mut call = CallLease { lease, opened };
+		if opened {
+			let remembered = Self::remember_agent(call.access_mut()?, &self.run).await;
+			if let Err(error) = remembered {
+				return call.end(Err(error)).await;
+			}
+		}
+		Ok(call)
+	}
+
+	/// Acquire the Tenant's shared in-flight advisory lock for an admitted
+	/// external call or Runner write before releasing the transaction lease.
+	/// Returns `Ok(None)` when an Authority Change is already raised (ADR 0121).
+	pub(crate) async fn begin_in_flight_call(
+		&self,
+	) -> Result<Option<crate::database::authority_change::InFlightHoldGuard>> {
+		let tenant = self.meta().await.identity.tenant;
+		self.store
+			.pool
+			.in_flight()
+			.try_acquire_authority(&tenant)
+			.await
 	}
 
 	/// Children under a lease may use only definitions the lease itself read. The

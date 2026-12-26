@@ -178,8 +178,10 @@ impl Controller {
 			return Err(stale());
 		}
 		let counted = self.count_wipe(&claim).await?;
-		let call = wipe_call(request.thread_id, &counted)?;
-		let cleared: Cleared = at.files("clear_thread", &call).await?;
+		let mut call = wipe_call(request.thread_id, &counted)?;
+		call["ticket"] = json!(wipe.ticket);
+		// An older helper must refuse this action instead of repeating a clear.
+		let cleared: Cleared = at.files("wipe_thread", &call).await?;
 		if cleared.cleared {
 			let receipt = annotation(request.thread_id);
 			self.annotate(&counted, &receipt, &wipe.ticket).await?;

@@ -100,7 +100,7 @@ pub(super) async fn pending(
 		crate::database::lock_order::LockMode::Update,
 		Some(crate::database::lock_order::NonBlocking::Nowait),
 		pending_layers(space, parent)
-			.order_by("last_active_at", reinhardt::query::Order::Asc)
+			.order_by_expr(heartbeat::activity(), reinhardt::query::Order::Asc)
 			.order_by("id", reinhardt::query::Order::Asc)
 			.to_owned(),
 	)
@@ -790,10 +790,6 @@ async fn attempt(
 ) -> Result<Step> {
 	let scope = TenancyScope::tenant(tenant)?;
 	let mut tx = store.control_pool.begin_with(outside, &scope).await?;
-	let held = match claim {
-		Some(claim) => Some(claim.authority.hold(&mut tx).await?),
-		None => None,
-	};
 	let Some(layer) = TaskLayer::objects()
 		.filter(TaskLayer::field_task_id().eq(task_id))
 		.all_with_executor(&mut **tx)
@@ -802,6 +798,10 @@ async fn attempt(
 		.pop()
 	else {
 		return Ok(Step::Done(Vec::new()));
+	};
+	let held = match claim {
+		Some(claim) => Some(claim.authority.hold(&mut tx).await?),
+		None => None,
 	};
 	if inspection::task_info(&mut **tx, task_id, true)
 		.await?

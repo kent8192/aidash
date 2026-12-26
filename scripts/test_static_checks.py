@@ -1158,6 +1158,22 @@ class RunnerImageSourceTests(unittest.TestCase):
         [error] = static_checks.check_runner_image_sources(self.tree.root)
         self.assertIn("also matches ['another_probe.py']", error)
 
+    def test_sandbox_installs_the_selected_probe_at_the_runner_path(self):
+        dockerfile = (self.tree.root / "runner/Dockerfile").read_text()
+        copy = "COPY runner/[ap]*robe.py /opt/aidash/"
+        install = dockerfile.split(copy, 1)[1].strip().splitlines()
+        command = next(line for line in install if not line.startswith("#"))
+        prefix = "RUN cd /opt/aidash && "
+        self.assertTrue(command.startswith(prefix))
+        runner = (ROOT / "runner/crates/aidash-runner/src/admission.rs").read_text()
+        self.assertIn('"/opt/aidash/probe.py"', runner)
+        for names in [("probe.py",), ("admission_probe.py",), ("probe.py", "admission_probe.py")]:
+            with self.subTest(names=names), tempfile.TemporaryDirectory() as directory:
+                for name in names:
+                    (Path(directory) / name).write_text(name)
+                subprocess.run(["sh", "-ec", command[len(prefix):]], cwd=directory, check=True)
+                self.assertEqual((Path(directory) / "probe.py").read_text(), names[-1])
+
     def test_the_trusted_images_take_only_their_own_files(self):
         self.tree.write("runner/install.py", "")
         enrol = "COPY runner/workload_enrol.py /opt/aidash/"
@@ -4917,6 +4933,28 @@ class OrmQueryTests(unittest.TestCase):
         self.assertEqual(len(errors(f"fn one() {{ let _ = {select}; }}\n", legacy.replace("legacy", "moved"))), 1)
         self.assertTrue(static_checks.write_orm_query_baseline(tree.root))
         self.assertEqual(static_checks.check_orm_queries(tree.root), [])
+
+
+class GatewayGrantsTests(unittest.TestCase):
+    def test_tenant_projection_requires_classification_and_excludes_placement(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        model = "server/src/apps/identity/models/tenants.rs"
+        grants = "deploy/postgres/gateway-grants.sql"
+        tree.write(model, """
+            #[model(app_label = "identity", table_name = "tenants")]
+            pub struct Tenant {
+                #[field(db_column = "default_time_zone")]
+                pub zone: String,
+            }
+        """)
+        def check(columns):
+            tree.write(grants, f"(VALUES {columns}) AS tenant_columns(name, writable)")
+            return static_checks.check_gateway_grants(tree.root)
+
+        self.assertEqual(check("('default_time_zone', true)"), [])
+        self.assertTrue(any("default_time_zone" in e for e in check("('label', true)")))
+        self.assertTrue(any("server-only" in e for e in check("('home_cell', false)")))
 
 
 class CommandTests(unittest.TestCase):

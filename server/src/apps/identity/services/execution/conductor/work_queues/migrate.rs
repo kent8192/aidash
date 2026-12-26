@@ -128,6 +128,14 @@ pub(crate) async fn migrate_item(
 	let seats = carried_seats(&ledger.ledger, subnode_id, scope, &exec);
 	check_seats(&pinned_doc, queue_name, &exec, &seats)?;
 	check_pinned_recipients(&pinned_doc, queue_name, &exec)?;
+	validate_image_items(
+		access,
+		f,
+		&state,
+		&balancing,
+		std::slice::from_ref(&row.spec),
+	)
+	.await?;
 
 	let subnode = lock_for_queue(
 		&mut **access.tx,
