@@ -806,6 +806,29 @@ async fn v1_tool_writes_survive_store_restart_and_support_sort_aggregate_and_ref
 		.collect();
 	assert_eq!(codes, vec!["INV-1", "INV-2", "INV-3"]);
 
+	let sorted = env
+		.graphql(
+			&bob,
+			"query($node: String!, $sort: [SortSpecInput!]) { records(node: $node, collectionName: \"invoices\", sort: $sort, offset: 1, limit: 1) { total records { data } } }",
+			json!({
+				"node": node,
+				"sort": [
+					{ "field": "priority", "valueType": "INTEGER", "direction": "DESC" },
+					{ "field": "amount", "valueType": "INTEGER", "direction": "ASC" }
+				]
+			}),
+		)
+		.await;
+	assert!(sorted.get("errors").is_none(), "{sorted}");
+	assert_eq!(sorted["data"]["records"]["total"], 3);
+	let codes: Vec<&str> = sorted["data"]["records"]["records"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|r| r["data"]["code"].as_str().unwrap())
+		.collect();
+	assert_eq!(codes, vec!["INV-2"]);
+
 	// Single-key sort + one-level reference expansion.
 	let refs = env
 		.graphql(
@@ -2382,4 +2405,713 @@ async fn data_change_subscription_fence_linearizes_registrations_across_both_sid
 			1
 		);
 	}
+}
+
+struct RecordingExecutor<'a> {
+	inner: &'a mut dyn reinhardt::db::backends::TransactionExecutor,
+	recorded: Vec<(String, usize)>,
+}
+
+#[async_trait::async_trait]
+impl reinhardt::db::backends::TransactionExecutor for RecordingExecutor<'_> {
+	fn fetch_stream_generated<'a>(
+		&'a mut self,
+		built: (String, reinhardt::query::Values),
+		chunk_size: usize,
+		context: Option<reinhardt::db::backends::error::PgvectorOperationKind>,
+	) -> reinhardt::db::backends::error::Result<reinhardt::db::backends::types::RowStream<'a>> {
+		self.inner
+			.fetch_stream_generated(built, chunk_size, context)
+	}
+
+	async fn execute_generated(
+		&mut self,
+		built: (String, reinhardt::query::Values),
+		context: Option<reinhardt::db::backends::error::PgvectorOperationKind>,
+	) -> reinhardt::db::backends::error::Result<reinhardt::db::backends::QueryResult> {
+		self.inner.execute_generated(built, context).await
+	}
+
+	async fn fetch_one_generated(
+		&mut self,
+		built: (String, reinhardt::query::Values),
+		context: Option<reinhardt::db::backends::error::PgvectorOperationKind>,
+	) -> reinhardt::db::backends::error::Result<reinhardt::db::backends::Row> {
+		let sql = built.0.clone();
+		let row = self.inner.fetch_one_generated(built, context).await?;
+		self.recorded.push((sql, 1));
+		Ok(row)
+	}
+
+	async fn fetch_all_generated(
+		&mut self,
+		built: (String, reinhardt::query::Values),
+		context: Option<reinhardt::db::backends::error::PgvectorOperationKind>,
+	) -> reinhardt::db::backends::error::Result<Vec<reinhardt::db::backends::Row>> {
+		let sql = built.0.clone();
+		let rows = self.inner.fetch_all_generated(built, context).await?;
+		self.recorded.push((sql, rows.len()));
+		Ok(rows)
+	}
+
+	async fn fetch_optional_generated(
+		&mut self,
+		built: (String, reinhardt::query::Values),
+		context: Option<reinhardt::db::backends::error::PgvectorOperationKind>,
+	) -> reinhardt::db::backends::error::Result<Option<reinhardt::db::backends::Row>> {
+		let sql = built.0.clone();
+		let row = self.inner.fetch_optional_generated(built, context).await?;
+		self.recorded.push((sql, usize::from(row.is_some())));
+		Ok(row)
+	}
+
+	async fn __fetch_one_generated(
+		&mut self,
+		sql: &str,
+		values: reinhardt::query::Values,
+		backend: reinhardt::db::backends::DatabaseType,
+		context: Option<reinhardt::db::backends::error::PgvectorOperationKind>,
+	) -> reinhardt::db::backends::error::Result<reinhardt::db::backends::Row> {
+		let row = self
+			.inner
+			.__fetch_one_generated(sql, values, backend, context)
+			.await?;
+		self.recorded.push((sql.to_owned(), 1));
+		Ok(row)
+	}
+
+	async fn __fetch_all_generated(
+		&mut self,
+		sql: &str,
+		values: reinhardt::query::Values,
+		backend: reinhardt::db::backends::DatabaseType,
+		context: Option<reinhardt::db::backends::error::PgvectorOperationKind>,
+	) -> reinhardt::db::backends::error::Result<Vec<reinhardt::db::backends::Row>> {
+		let rows = self
+			.inner
+			.__fetch_all_generated(sql, values, backend, context)
+			.await?;
+		self.recorded.push((sql.to_owned(), rows.len()));
+		Ok(rows)
+	}
+
+	async fn execute_generated_with_context(
+		&mut self,
+		sql: &str,
+		values: reinhardt::query::Values,
+		context: Option<reinhardt::db::backends::error::PgvectorOperationKind>,
+	) -> reinhardt::db::backends::error::Result<reinhardt::db::backends::QueryResult> {
+		self.inner
+			.execute_generated_with_context(sql, values, context)
+			.await
+	}
+
+	async fn fetch_one_generated_with_context(
+		&mut self,
+		sql: &str,
+		values: reinhardt::query::Values,
+		context: Option<reinhardt::db::backends::error::PgvectorOperationKind>,
+	) -> reinhardt::db::backends::error::Result<reinhardt::db::backends::Row> {
+		let row = self
+			.inner
+			.fetch_one_generated_with_context(sql, values, context)
+			.await?;
+		self.recorded.push((sql.to_owned(), 1));
+		Ok(row)
+	}
+
+	async fn fetch_all_generated_with_context(
+		&mut self,
+		sql: &str,
+		values: reinhardt::query::Values,
+		context: Option<reinhardt::db::backends::error::PgvectorOperationKind>,
+	) -> reinhardt::db::backends::error::Result<Vec<reinhardt::db::backends::Row>> {
+		let rows = self
+			.inner
+			.fetch_all_generated_with_context(sql, values, context)
+			.await?;
+		self.recorded.push((sql.to_owned(), rows.len()));
+		Ok(rows)
+	}
+
+	fn backend(&self) -> reinhardt::db::backends::DatabaseType {
+		self.inner.backend()
+	}
+
+	fn is_cockroachdb(&self) -> bool {
+		self.inner.is_cockroachdb()
+	}
+
+	fn row_lock_capabilities(&self) -> reinhardt::db::backends::types::RowLockCapabilities {
+		self.inner.row_lock_capabilities()
+	}
+
+	fn supports_pgvector_error_hints(&self) -> bool {
+		self.inner.supports_pgvector_error_hints()
+	}
+
+	async fn __execute_generated(
+		&mut self,
+		sql: &str,
+		values: reinhardt::query::Values,
+		backend: reinhardt::db::backends::DatabaseType,
+		context: Option<reinhardt::db::backends::error::PgvectorOperationKind>,
+	) -> reinhardt::db::backends::error::Result<reinhardt::db::backends::QueryResult> {
+		self.inner
+			.__execute_generated(sql, values, backend, context)
+			.await
+	}
+
+	async fn execute(
+		&mut self,
+		sql: &str,
+		params: Vec<reinhardt::db::backends::QueryValue>,
+	) -> reinhardt::db::backends::error::Result<reinhardt::db::backends::QueryResult> {
+		self.inner.execute(sql, params).await
+	}
+
+	async fn execute_with_context(
+		&mut self,
+		sql: &str,
+		params: Vec<reinhardt::db::backends::QueryValue>,
+		context: Option<reinhardt::db::backends::error::PgvectorOperationKind>,
+	) -> reinhardt::db::backends::error::Result<reinhardt::db::backends::QueryResult> {
+		self.inner.execute_with_context(sql, params, context).await
+	}
+
+	async fn fetch_one(
+		&mut self,
+		sql: &str,
+		params: Vec<reinhardt::db::backends::QueryValue>,
+	) -> reinhardt::db::backends::error::Result<reinhardt::db::backends::Row> {
+		let row = self.inner.fetch_one(sql, params).await?;
+		self.recorded.push((sql.to_owned(), 1));
+		Ok(row)
+	}
+
+	async fn fetch_one_with_context(
+		&mut self,
+		sql: &str,
+		params: Vec<reinhardt::db::backends::QueryValue>,
+		context: Option<reinhardt::db::backends::error::PgvectorOperationKind>,
+	) -> reinhardt::db::backends::error::Result<reinhardt::db::backends::Row> {
+		let row = self
+			.inner
+			.fetch_one_with_context(sql, params, context)
+			.await?;
+		self.recorded.push((sql.to_owned(), 1));
+		Ok(row)
+	}
+
+	async fn fetch_all(
+		&mut self,
+		sql: &str,
+		params: Vec<reinhardt::db::backends::QueryValue>,
+	) -> reinhardt::db::backends::error::Result<Vec<reinhardt::db::backends::Row>> {
+		let rows = self.inner.fetch_all(sql, params).await?;
+		self.recorded.push((sql.to_owned(), rows.len()));
+		Ok(rows)
+	}
+
+	async fn fetch_all_with_context(
+		&mut self,
+		sql: &str,
+		params: Vec<reinhardt::db::backends::QueryValue>,
+		context: Option<reinhardt::db::backends::error::PgvectorOperationKind>,
+	) -> reinhardt::db::backends::error::Result<Vec<reinhardt::db::backends::Row>> {
+		let rows = self
+			.inner
+			.fetch_all_with_context(sql, params, context)
+			.await?;
+		self.recorded.push((sql.to_owned(), rows.len()));
+		Ok(rows)
+	}
+
+	fn fetch_stream<'a>(
+		&'a mut self,
+		sql: String,
+		params: Vec<reinhardt::db::backends::QueryValue>,
+		chunk_size: usize,
+	) -> reinhardt::db::backends::error::Result<reinhardt::db::backends::types::RowStream<'a>> {
+		self.inner.fetch_stream(sql, params, chunk_size)
+	}
+
+	fn fetch_stream_with_context<'a>(
+		&'a mut self,
+		sql: String,
+		params: Vec<reinhardt::db::backends::QueryValue>,
+		chunk_size: usize,
+		context: Option<reinhardt::db::backends::error::PgvectorOperationKind>,
+	) -> reinhardt::db::backends::error::Result<reinhardt::db::backends::types::RowStream<'a>> {
+		self.inner
+			.fetch_stream_with_context(sql, params, chunk_size, context)
+	}
+
+	async fn fetch_optional(
+		&mut self,
+		sql: &str,
+		params: Vec<reinhardt::db::backends::QueryValue>,
+	) -> reinhardt::db::backends::error::Result<Option<reinhardt::db::backends::Row>> {
+		let row = self.inner.fetch_optional(sql, params).await?;
+		self.recorded
+			.push((sql.to_owned(), usize::from(row.is_some())));
+		Ok(row)
+	}
+
+	async fn fetch_optional_with_context(
+		&mut self,
+		sql: &str,
+		params: Vec<reinhardt::db::backends::QueryValue>,
+		context: Option<reinhardt::db::backends::error::PgvectorOperationKind>,
+	) -> reinhardt::db::backends::error::Result<Option<reinhardt::db::backends::Row>> {
+		let row = self
+			.inner
+			.fetch_optional_with_context(sql, params, context)
+			.await?;
+		self.recorded
+			.push((sql.to_owned(), usize::from(row.is_some())));
+		Ok(row)
+	}
+
+	async fn commit(self: Box<Self>) -> reinhardt::db::backends::error::Result<()> {
+		unreachable!("RecordingExecutor borrows an outer transaction")
+	}
+
+	async fn rollback(self: Box<Self>) -> reinhardt::db::backends::error::Result<()> {
+		unreachable!("RecordingExecutor borrows an outer transaction")
+	}
+
+	async fn savepoint(&mut self, name: &str) -> reinhardt::db::backends::error::Result<()> {
+		self.inner.savepoint(name).await
+	}
+
+	async fn release_savepoint(
+		&mut self,
+		name: &str,
+	) -> reinhardt::db::backends::error::Result<()> {
+		self.inner.release_savepoint(name).await
+	}
+
+	async fn rollback_to_savepoint(
+		&mut self,
+		name: &str,
+	) -> reinhardt::db::backends::error::Result<()> {
+		self.inner.rollback_to_savepoint(name).await
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn multi_key_sort_paginates_in_postgresql_with_stable_nulls_last_semantics(
+	#[from(database)] database: DatabaseFuture,
+) {
+	use aidash_domain::collections::{
+		FieldCondition, FieldPath, FieldValueType, FilterExpr, LookupOp, SortDirection, SortSpec,
+	};
+
+	let env = TestEnv::new(database.await).await;
+	let (node, auth) = env
+		.seed_tenant_with_policy("acme", split_admin_and_reader_policy("acme", true))
+		.await;
+	let alice = env.browser_person(&auth, "acme", "alice").await;
+	let bob = env.browser_person(&auth, "acme", "bob").await;
+
+	let ledger =
+		service::create_collection(&env.federation, &alice.identity, &node, "ledger", None)
+			.await
+			.unwrap();
+
+	let base_time = Utc::now() - Duration::hours(2);
+	let insert_at = async |data: Value, offset_secs: i64| -> Uuid {
+		let rec = service::insert_record(
+			&env.federation,
+			&alice.identity,
+			&node,
+			ledger.id,
+			None,
+			&data,
+			Vec::new(),
+			&service::CallContext::default(),
+		)
+		.await
+		.unwrap();
+		let ts = base_time + Duration::seconds(offset_secs);
+		let mut tx = env
+			.federation
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap())
+			.await
+			.unwrap();
+		let mut row = super::models::RecordRow::objects()
+			.filter(super::models::RecordRow::field_tenant().eq("acme".to_owned()))
+			.filter(super::models::RecordRow::field_node().eq(node.clone()))
+			.filter(super::models::RecordRow::field_collection_id().eq(ledger.id))
+			.filter(super::models::RecordRow::field_id().eq(rec.id))
+			.all_with_executor(tx.as_mut())
+			.await
+			.unwrap()
+			.pop()
+			.expect("inserted RecordRow");
+		row.created_at = ts;
+		super::models::RecordRow::objects()
+			.save_with_executor(tx.as_mut(), &row)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		rec.id
+	};
+
+	// 8 non-matching rows with higher priorities that MUST be excluded by the filter.
+	for i in 0..8 {
+		insert_at(
+			json!({ "code": format!("OTHER-{i}"), "group": "other", "priority": 999, "amount": i }),
+			i,
+		)
+		.await;
+	}
+
+	// 24 matching rows covering:
+	// - distinct primary DESC (30, 20, 10)
+	// - distinct and tied secondary ASC (including distinct created_at AND identical created_at -> id ASC)
+	// - mixed null, missing, and invalid types (string, bool, fractional float) -> NULLS LAST
+	let p30_a10 = insert_at(
+		json!({ "code": "P30-A10", "group": "target", "priority": 30, "amount": 10 }),
+		100,
+	)
+	.await;
+	let p30_a20 = insert_at(
+		json!({ "code": "P30-A20", "group": "target", "priority": 30, "amount": 20 }),
+		101,
+	)
+	.await;
+	let p30_a30 = insert_at(
+		json!({ "code": "P30-A30", "group": "target", "priority": 30, "amount": 30 }),
+		102,
+	)
+	.await;
+
+	let p20_a10 = insert_at(
+		json!({ "code": "P20-A10", "group": "target", "priority": 20, "amount": 10 }),
+		110,
+	)
+	.await;
+	// Tied primary (20) + tied secondary (20): early created_at, two identical created_at (id ASC), late created_at.
+	let p20_a20_early = insert_at(
+		json!({ "code": "P20-A20-EARLY", "group": "target", "priority": 20, "amount": 20 }),
+		120,
+	)
+	.await;
+	let p20_a20_same_1 = insert_at(
+		json!({ "code": "P20-A20-SAME-1", "group": "target", "priority": 20, "amount": 20 }),
+		125,
+	)
+	.await;
+	let p20_a20_same_2 = insert_at(
+		json!({ "code": "P20-A20-SAME-2", "group": "target", "priority": 20, "amount": 20 }),
+		125,
+	)
+	.await;
+	let p20_a20_late = insert_at(
+		json!({ "code": "P20-A20-LATE", "group": "target", "priority": 20, "amount": 20 }),
+		130,
+	)
+	.await;
+	let (same_first_id, same_first_code, same_second_id, same_second_code) =
+		if p20_a20_same_1 < p20_a20_same_2 {
+			(
+				p20_a20_same_1,
+				"P20-A20-SAME-1",
+				p20_a20_same_2,
+				"P20-A20-SAME-2",
+			)
+		} else {
+			(
+				p20_a20_same_2,
+				"P20-A20-SAME-2",
+				p20_a20_same_1,
+				"P20-A20-SAME-1",
+			)
+		};
+	let p20_a30_1 = insert_at(
+		json!({ "code": "P20-A30-1", "group": "target", "priority": 20, "amount": 30 }),
+		140,
+	)
+	.await;
+	let p20_a30_2 = insert_at(
+		json!({ "code": "P20-A30-2", "group": "target", "priority": 20, "amount": 30 }),
+		141,
+	)
+	.await;
+	// Invalid/null/missing secondary `amount` under priority 20 -> all NULLS LAST ordered by created_at ASC.
+	let p20_anull = insert_at(
+		json!({ "code": "P20-ANULL", "group": "target", "priority": 20, "amount": null }),
+		150,
+	)
+	.await;
+	let p20_astr = insert_at(
+		json!({ "code": "P20-ASTR", "group": "target", "priority": 20, "amount": "not-int" }),
+		151,
+	)
+	.await;
+	let p20_abool = insert_at(
+		json!({ "code": "P20-ABOOL", "group": "target", "priority": 20, "amount": true }),
+		152,
+	)
+	.await;
+	let p20_afrac = insert_at(
+		json!({ "code": "P20-AFRAC", "group": "target", "priority": 20, "amount": 12.5 }),
+		153,
+	)
+	.await;
+	let p20_amiss = insert_at(
+		json!({ "code": "P20-AMISS", "group": "target", "priority": 20 }),
+		154,
+	)
+	.await;
+
+	let p10_a10 = insert_at(
+		json!({ "code": "P10-A10", "group": "target", "priority": 10, "amount": 10 }),
+		160,
+	)
+	.await;
+	let p10_a20 = insert_at(
+		json!({ "code": "P10-A20", "group": "target", "priority": 10, "amount": 20 }),
+		161,
+	)
+	.await;
+	let p10_a30 = insert_at(
+		json!({ "code": "P10-A30", "group": "target", "priority": 10, "amount": 30 }),
+		162,
+	)
+	.await;
+	let p10_amiss = insert_at(
+		json!({ "code": "P10-AMISS", "group": "target", "priority": 10 }),
+		163,
+	)
+	.await;
+
+	// Invalid/null/missing primary `priority` -> all NULLS LAST, then ordered by valid `amount` ASC, NULLS LAST, created_at ASC.
+	let pnull_a5 = insert_at(
+		json!({ "code": "PNULL-A5", "group": "target", "priority": null, "amount": 5 }),
+		170,
+	)
+	.await;
+	let pstr_a15 = insert_at(
+		json!({ "code": "PSTR-A15", "group": "target", "priority": "bad-prio", "amount": 15 }),
+		171,
+	)
+	.await;
+	let pbool_a15 = insert_at(
+		json!({ "code": "PBOOL-A15", "group": "target", "priority": false, "amount": 15 }),
+		172,
+	)
+	.await;
+	let pfrac_abad = insert_at(
+		json!({ "code": "PFRAC-ABAD", "group": "target", "priority": 9.5, "amount": "bad-amt" }),
+		173,
+	)
+	.await;
+	let pmiss_anull = insert_at(
+		json!({ "code": "PMISS-ANULL", "group": "target", "amount": null }),
+		174,
+	)
+	.await;
+
+	let expected: Vec<(Uuid, &str)> = vec![
+		(p30_a10, "P30-A10"),
+		(p30_a20, "P30-A20"),
+		(p30_a30, "P30-A30"),
+		(p20_a10, "P20-A10"),
+		(p20_a20_early, "P20-A20-EARLY"),
+		(same_first_id, same_first_code),
+		(same_second_id, same_second_code),
+		(p20_a20_late, "P20-A20-LATE"),
+		(p20_a30_1, "P20-A30-1"),
+		(p20_a30_2, "P20-A30-2"),
+		(p20_anull, "P20-ANULL"),
+		(p20_astr, "P20-ASTR"),
+		(p20_abool, "P20-ABOOL"),
+		(p20_afrac, "P20-AFRAC"),
+		(p20_amiss, "P20-AMISS"),
+		(p10_a10, "P10-A10"),
+		(p10_a20, "P10-A20"),
+		(p10_a30, "P10-A30"),
+		(p10_amiss, "P10-AMISS"),
+		(pnull_a5, "PNULL-A5"),
+		(pstr_a15, "PSTR-A15"),
+		(pbool_a15, "PBOOL-A15"),
+		(pfrac_abad, "PFRAC-ABAD"),
+		(pmiss_anull, "PMISS-ANULL"),
+	];
+	assert_eq!(expected.len(), 24);
+
+	let filter = FilterExpr::Condition(FieldCondition {
+		field: FieldPath::parse("group").unwrap(),
+		value_type: Some(FieldValueType::Text),
+		op: LookupOp::Eq,
+		value: Some(json!("target")),
+		values: None,
+		range: None,
+	});
+	let sort = vec![
+		SortSpec {
+			field: FieldPath::parse("priority").unwrap(),
+			value_type: FieldValueType::Integer,
+			direction: SortDirection::Desc,
+		},
+		SortSpec {
+			field: FieldPath::parse("amount").unwrap(),
+			value_type: FieldValueType::Integer,
+			direction: SortDirection::Asc,
+		},
+	];
+
+	// 1. Walk every page via the actual GraphQL endpoint and verify repeated page ordering.
+	let gql_query = "query($node: String!, $filter: JSON, $sort: [SortSpecInput!], $limit: Int, $offset: Int) { records(node: $node, collectionName: \"ledger\", filter: $filter, sort: $sort, limit: $limit, offset: $offset) { total records { id data } } }";
+	let gql_sort = json!([
+		{ "field": "priority", "valueType": "INTEGER", "direction": "DESC" },
+		{ "field": "amount", "valueType": "INTEGER", "direction": "ASC" }
+	]);
+	let gql_filter = serde_json::to_value(&filter).unwrap();
+	let mut observed: Vec<(Uuid, String)> = Vec::new();
+	let mut page_5_5_ids: Vec<Uuid> = Vec::new();
+	for (offset, expected_len) in [(0, 5), (5, 5), (10, 5), (15, 5), (20, 4)] {
+		let resp = env
+			.graphql(
+				&bob,
+				gql_query,
+				json!({
+					"node": node,
+					"filter": gql_filter,
+					"sort": gql_sort,
+					"limit": 5,
+					"offset": offset
+				}),
+			)
+			.await;
+		assert!(resp.get("errors").is_none(), "{resp}");
+		assert_eq!(resp["data"]["records"]["total"], 24);
+		let recs = resp["data"]["records"]["records"].as_array().unwrap();
+		assert_eq!(recs.len(), expected_len, "offset {offset}: {resp}");
+		for rec in recs {
+			let id = Uuid::parse_str(rec["id"].as_str().unwrap()).unwrap();
+			let code = rec["data"]["code"].as_str().unwrap().to_owned();
+			if offset == 5 {
+				page_5_5_ids.push(id);
+			}
+			observed.push((id, code));
+		}
+	}
+	let expected_owned: Vec<(Uuid, String)> = expected
+		.iter()
+		.map(|(id, code)| (*id, (*code).to_owned()))
+		.collect();
+	assert_eq!(observed, expected_owned);
+
+	// Repeated page query must produce identical order and IDs.
+	let repeated = env
+		.graphql(
+			&bob,
+			gql_query,
+			json!({
+				"node": node,
+				"filter": gql_filter,
+				"sort": gql_sort,
+				"limit": 5,
+				"offset": 5
+			}),
+		)
+		.await;
+	assert!(repeated.get("errors").is_none(), "{repeated}");
+	let repeated_ids: Vec<Uuid> = repeated["data"]["records"]["records"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|r| Uuid::parse_str(r["id"].as_str().unwrap()).unwrap())
+		.collect();
+	assert_eq!(repeated_ids, page_5_5_ids);
+
+	// 2. Capture actual generated SQL and observed fetched-row count from the native
+	// DB executor on the same 24-row filtered set (offset=5, limit=5).
+	let mut tx = env
+		.federation
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	let mut recorder = RecordingExecutor {
+		inner: tx.as_mut(),
+		recorded: Vec::new(),
+	};
+	let (rows, total) = super::query_builder::execute_record_query(
+		&mut recorder,
+		"acme",
+		&node,
+		ledger.id,
+		Some(&filter),
+		&sort,
+		5,
+		5,
+		false,
+	)
+	.await
+	.unwrap();
+	let recorded = recorder.recorded;
+	tx.rollback().await.unwrap();
+
+	assert_eq!(total, 24);
+	let db_page_ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+	assert_eq!(db_page_ids, page_5_5_ids);
+
+	// Count runs separately (1 row), and the paginated SELECT fetches only the 5 page rows.
+	assert_eq!(
+		recorded.len(),
+		2,
+		"expected separate count + paginated page query: {recorded:?}"
+	);
+	let (count_sql, count_rows) = &recorded[0];
+	assert!(
+		count_sql.to_ascii_uppercase().contains("COUNT("),
+		"first query must be COUNT(*): {count_sql}"
+	);
+	assert_eq!(*count_rows, 1);
+
+	let (page_sql, page_rows) = &recorded[1];
+	assert_eq!(
+		*page_rows, 5,
+		"PostgreSQL must return only page size (5) rows, not all 24 matching rows: {page_sql}"
+	);
+	let upper = page_sql.to_ascii_uppercase();
+	let order_pos = upper
+		.find("ORDER BY")
+		.unwrap_or_else(|| panic!("missing ORDER BY in generated SQL: {page_sql}"));
+	let limit_pos = upper
+		.find("LIMIT")
+		.unwrap_or_else(|| panic!("missing LIMIT in generated SQL: {page_sql}"));
+	let offset_pos = upper
+		.find("OFFSET")
+		.unwrap_or_else(|| panic!("missing OFFSET in generated SQL: {page_sql}"));
+	assert!(
+		order_pos < limit_pos && limit_pos < offset_pos,
+		"expected ORDER BY ... LIMIT ... OFFSET ... in generated SQL: {page_sql}"
+	);
+	let order_clause = &upper[order_pos..limit_pos];
+	let k0_pos = order_clause
+		.find("\"SORT_KEY_0\" DESC NULLS LAST")
+		.unwrap_or_else(|| panic!("missing primary sort_key_0 DESC NULLS LAST: {page_sql}"));
+	let k1_pos = order_clause
+		.find("\"SORT_KEY_1\" ASC NULLS LAST")
+		.unwrap_or_else(|| panic!("missing secondary sort_key_1 ASC NULLS LAST: {page_sql}"));
+	let created_pos = order_clause
+		.find("\"CREATED_AT\" ASC")
+		.unwrap_or_else(|| panic!("missing created_at ASC tie-break: {page_sql}"));
+	let id_pos = order_clause
+		.find("\"ID\" ASC")
+		.unwrap_or_else(|| panic!("missing id ASC tie-break: {page_sql}"));
+	assert!(
+		k0_pos < k1_pos && k1_pos < created_pos && created_pos < id_pos,
+		"unexpected ORDER BY key sequence in generated SQL: {page_sql}"
+	);
 }

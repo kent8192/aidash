@@ -104,23 +104,36 @@ async fn lock_card_in_mode(
 	task: Uuid,
 	mode: LockMode,
 ) -> Result<Option<LockedCard>> {
-	let card: Option<Uuid> = native::query_scalar(
-		&Query::select()
-			.expr(reinhardt::query::Func::coalesce(vec![
-				Expr::col(("tasks", "node_handoff_card_id")).into(),
-				Expr::col(("threads", "card_thread_id")).into(),
-			]))
-			.from("tasks")
-			.inner_join(
-				"threads",
-				Expr::col(("threads", "id")).equals(("tasks", "thread_id")),
-			)
-			.and_where(Expr::col(("tasks", "id")).eq(Expr::value(task)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await?
-	.flatten();
+	let Some((card, thread_id, queue_item_root)) =
+		native::query_as::<(Option<Uuid>, Uuid, Option<Uuid>)>(
+			&Query::select()
+				.expr_as(
+					reinhardt::query::Func::coalesce(vec![
+						Expr::col(("tasks", "node_handoff_card_id")).into(),
+						Expr::col(("threads", "card_thread_id")).into(),
+					]),
+					Alias::new("card"),
+				)
+				.column(("tasks", "thread_id"))
+				.column(("tasks", "work_queue_item_task_id"))
+				.from("tasks")
+				.inner_join(
+					"threads",
+					Expr::col(("threads", "id")).equals(("tasks", "thread_id")),
+				)
+				.and_where(Expr::col(("tasks", "id")).eq(Expr::value(task)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.columns(&["card", "thread_id", "work_queue_item_task_id"])
+		.fetch_optional(&mut **tx)
+		.await?
+	else {
+		return Ok(None);
+	};
+	// An Item Task running in the Card's own Thread has no `card_thread_id`,
+	// so match `work_queues::settle_in_tx_inner` and lock the Card before
+	// `finalization::task` takes `KeyShare` on that Thread row.
+	let card = card.or_else(|| (queue_item_root == Some(task)).then_some(thread_id));
 	let Some(card) = card else {
 		return Ok(None);
 	};

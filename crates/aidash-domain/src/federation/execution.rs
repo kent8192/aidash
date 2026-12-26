@@ -162,6 +162,190 @@ impl std::fmt::Display for Refusal {
 	}
 }
 
+impl Refusal {
+	/// Reconstruct a closed [`Refusal`] from its exact [`Display`] text.
+	pub fn from_display(value: &str) -> Option<Self> {
+		const UNIT_VARIANTS: &[Refusal] = &[
+			Refusal::CatalogApproval,
+			Refusal::Policy,
+			Refusal::PolicyAsk,
+			Refusal::NodeUseDenied,
+			Refusal::NodeUseAsk,
+			Refusal::NodeUnreachable,
+			Refusal::InvalidExecutor,
+			Refusal::SubnodeDelegation,
+			Refusal::InstallationInactive,
+			Refusal::ExecutorMismatch,
+			Refusal::DefinitionChanged,
+			Refusal::ReceiverRefused(ReceiverRefusal::BindingInvalid),
+			Refusal::ReceiverRefused(ReceiverRefusal::Unclassified),
+		];
+		for candidate in UNIT_VARIANTS {
+			if candidate.to_string() == value {
+				return Some(candidate.clone());
+			}
+		}
+		if let Some(rest) = value.strip_prefix("the receiving Node cannot run ")
+			&& let Some(raw_tool) = rest.strip_suffix(", which this Agent uses, remotely")
+		{
+			if raw_tool == "a tool" {
+				return Some(Self::ReceiverRefused(ReceiverRefusal::ToolNeverRemote {
+					tool: None,
+				}));
+			}
+			return PublicTool::new(raw_tool).map(|tool| {
+				Self::ReceiverRefused(ReceiverRefusal::ToolNeverRemote { tool: Some(tool) })
+			});
+		}
+		if let Some((raw_tool, side)) = value
+			.strip_suffix(", which this Agent needs, is not in the Home's Federation Tool Request")
+			.map(|tool| (tool, ToolListSide::Home))
+			.or_else(|| {
+				value
+					.strip_suffix(
+						", which this Agent needs, is not in the receiving Node's Federation Tool Allowance",
+					)
+					.map(|tool| (tool, ToolListSide::Receiver))
+			}) {
+			return PublicTool::new(raw_tool).map(|tool| {
+				Self::ReceiverRefused(ReceiverRefusal::RequiredToolNotListed { tool, side })
+			});
+		}
+		None
+	}
+}
+
+/// Which post-admission step failed after the target Node admitted a delegated Task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnrecordedDelegationStep {
+	AdmissionMismatch,
+	RecordFailed,
+	ActivationFailed,
+	ActivationUnanswered,
+	ActivationMismatch,
+}
+
+impl UnrecordedDelegationStep {
+	pub const fn message(self) -> &'static str {
+		match self {
+			Self::AdmissionMismatch => {
+				"the target Node admitted the task, but its admission did not match this request"
+			}
+			Self::RecordFailed => {
+				"the target Node admitted the task, but this Node could not record the admission"
+			}
+			Self::ActivationFailed => "the target Node admitted the task, but did not activate it",
+			Self::ActivationUnanswered => {
+				"the target Node admitted the task, and this Node could not confirm whether it activated it"
+			}
+			Self::ActivationMismatch => {
+				"the target Node activated the task, but its activation did not match this request"
+			}
+		}
+	}
+
+	pub fn words(self, target_refusal: Option<&Refusal>) -> String {
+		match target_refusal {
+			Some(reason) => format!("{}: {reason}", self.message()),
+			None => self.message().to_owned(),
+		}
+	}
+
+	/// Classify post-admission failure text into a closed step without echoing
+	/// arbitrary peer or internal strings across Federation (ADR 0258).
+	pub fn from_words(words: &str) -> (Self, Option<Refusal>) {
+		for step in [
+			Self::AdmissionMismatch,
+			Self::RecordFailed,
+			Self::ActivationFailed,
+			Self::ActivationUnanswered,
+			Self::ActivationMismatch,
+		] {
+			if words == step.message() {
+				return (step, None);
+			}
+			if let Some(suffix) = words
+				.strip_prefix(step.message())
+				.and_then(|rest| rest.strip_prefix(": "))
+			{
+				return (step, Refusal::from_display(suffix));
+			}
+		}
+		(Self::RecordFailed, None)
+	}
+}
+
+/// Closed, content-free wire representation of a Home delegation refusal or
+/// uncertain outcome returned to a Remote Grant worker (ADR 0258, #2199).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RemoteDelegationRefusal {
+	NotVisible,
+	OriginDiffers,
+	DelegatedUnderOtherAuthority,
+	TargetRefused {
+		reason: Refusal,
+	},
+	AdmissionUnanswered {
+		task: Uuid,
+	},
+	DelegationUnrecorded {
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		task: Option<Uuid>,
+		step: UnrecordedDelegationStep,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		target_refusal: Option<Refusal>,
+	},
+}
+
+impl RemoteDelegationRefusal {
+	pub fn from_task_refusal(refusal: &crate::coordination::task::TaskRefusal) -> Option<Self> {
+		use crate::coordination::task::TaskRefusal;
+		match refusal {
+			TaskRefusal::NotVisible => Some(Self::NotVisible),
+			TaskRefusal::OriginDiffers => Some(Self::OriginDiffers),
+			TaskRefusal::DelegatedUnderOtherAuthority => Some(Self::DelegatedUnderOtherAuthority),
+			TaskRefusal::TargetRefused(reason) => Some(Self::TargetRefused {
+				reason: reason.clone(),
+			}),
+			TaskRefusal::AdmissionUnanswered { task } => {
+				Some(Self::AdmissionUnanswered { task: *task })
+			}
+			TaskRefusal::DelegationUnrecorded { task, words } => {
+				let (step, target_refusal) = UnrecordedDelegationStep::from_words(words);
+				Some(Self::DelegationUnrecorded {
+					task: *task,
+					step,
+					target_refusal,
+				})
+			}
+			TaskRefusal::OwnTaskUnreadable { .. }
+			| TaskRefusal::DelegationTargetNotMember
+			| TaskRefusal::NoMemberMatches => None,
+		}
+	}
+
+	pub fn into_task_refusal(self) -> crate::coordination::task::TaskRefusal {
+		use crate::coordination::task::TaskRefusal;
+		match self {
+			Self::NotVisible => TaskRefusal::NotVisible,
+			Self::OriginDiffers => TaskRefusal::OriginDiffers,
+			Self::DelegatedUnderOtherAuthority => TaskRefusal::DelegatedUnderOtherAuthority,
+			Self::TargetRefused { reason } => TaskRefusal::TargetRefused(reason),
+			Self::AdmissionUnanswered { task } => TaskRefusal::AdmissionUnanswered { task },
+			Self::DelegationUnrecorded {
+				task,
+				step,
+				target_refusal,
+			} => TaskRefusal::DelegationUnrecorded {
+				task,
+				words: step.words(target_refusal.as_ref()),
+			},
+		}
+	}
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {

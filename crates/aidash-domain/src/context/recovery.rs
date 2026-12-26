@@ -147,6 +147,17 @@ impl InputRejection {
 			Self::BrokerRequestBodyTooLarge => "broker_request_body_too_large",
 		}
 	}
+	/// The intake instruction can outweigh the messages omitted by a
+	/// half batch. For a byte limit, plan the smallest nonempty prefix
+	/// before deciding no smaller request is available.
+	pub fn human_retry_count(self, supplied: usize) -> usize {
+		if self.is_payload() {
+			supplied.min(1)
+		} else {
+			supplied.div_euclid(2).max(1).min(supplied)
+		}
+	}
+
 	pub fn is_payload(self) -> bool {
 		self != Self::ContextOverflow
 	}
@@ -347,6 +358,18 @@ pub struct Settlement {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn byte_rejections_plan_the_smallest_nonempty_human_prefix() {
+		for cause in [
+			InputRejection::BrokerRequestBodyTooLarge,
+			InputRejection::ProviderInputTooLarge,
+		] {
+			assert_eq!(cause.human_retry_count(8), 1);
+			assert_eq!(cause.human_retry_count(0), 0);
+		}
+		assert_eq!(InputRejection::ContextOverflow.human_retry_count(8), 4);
+	}
 
 	#[test]
 	fn legacy_recovery_does_not_shrink_later_requests() {

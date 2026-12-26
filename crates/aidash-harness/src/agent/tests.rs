@@ -190,6 +190,7 @@ struct State {
 	/// The agent model's `reasoning_passback`, omitted when `None` (#942).
 	reasoning_passback: Option<bool>,
 	/// Reasoning each ordinary response carries (#942).
+	response_activity: Vec<Value>,
 	response_reasoning: Option<aidash_domain::provider::reasoning::Reasoning>,
 	provider_configs: Mutex<Vec<ModelConfig>>,
 	/// The summarizer is approved at reservation but revoked during its call.
@@ -325,6 +326,11 @@ struct State {
 	/// The Duty script the Run executes instead of a model (#1011).
 	duty_script: aidash_domain::duties::scripts::TaskScript,
 	outage_turn: Mutex<aidash_application::ports::activation::OutageTurn>,
+	goal_attachment_digests: Mutex<VecDeque<Vec<aidash_domain::goal::evidence::AttachmentDigest>>>,
+	goal_verified_reads: Mutex<VecDeque<Vec<aidash_domain::goal::evidence::VerifiedReadDigest>>>,
+	goal_verified_publications:
+		Mutex<VecDeque<Vec<aidash_domain::goal::evidence::VerifiedPublicationDigest>>>,
+	goal_outside_versions: Mutex<VecDeque<Vec<aidash_domain::deliverable::OutsideVersion>>>,
 }
 impl Backend {
 	fn record(&self, name: &'static str) {
@@ -1910,6 +1916,64 @@ impl ExecutionEnvironment for Backend {
 		self.0.provider_configs.lock().unwrap().push(model);
 		Ok(Arc::new(self.clone()))
 	}
+	async fn goal_evidence(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		goal: Option<&str>,
+		_attachments: &[String],
+	) -> Result<aidash_domain::goal::evidence::Evidence> {
+		let attachment_digests = self
+			.0
+			.goal_attachment_digests
+			.lock()
+			.unwrap()
+			.pop_front()
+			.unwrap_or_default();
+		let verified_reads = self
+			.0
+			.goal_verified_reads
+			.lock()
+			.unwrap()
+			.pop_front()
+			.unwrap_or_default();
+		let verified_publications = self
+			.0
+			.goal_verified_publications
+			.lock()
+			.unwrap()
+			.pop_front()
+			.unwrap_or_default();
+		let outside_versions = self
+			.0
+			.goal_outside_versions
+			.lock()
+			.unwrap()
+			.pop_front()
+			.unwrap_or_default();
+		let attachments = attachment_digests
+			.iter()
+			.map(|digest| aidash_domain::goal::evidence::Attachment {
+				name: digest.name.clone(),
+				bytes: digest.bytes,
+			})
+			.collect();
+		Ok(aidash_domain::goal::evidence::Evidence {
+			publishes: run.context.publish_failures.iter().rev().cloned().collect(),
+			attachments,
+			attachment_digests,
+			verified_reads,
+			verified_publications,
+			outside_versions,
+			commands: goal
+				.map(aidash_domain::goal::evidence::named_commands)
+				.unwrap_or_default()
+				.into_iter()
+				.map(|command| (command, None))
+				.collect(),
+			..Default::default()
+		})
+	}
 	async fn approval_decider(
 		&self,
 		run: &Run,
@@ -2156,6 +2220,7 @@ impl ModelProvider for Backend {
 				cache_read_tokens: Some(150),
 				..Default::default()
 			},
+			provider_activity: self.0.response_activity.clone(),
 			reasoning: self.0.response_reasoning.clone(),
 			..Default::default()
 		})
@@ -2290,6 +2355,7 @@ fn fixture() -> Fixture {
 		summary_truncations: Mutex::new(0),
 		model_reasoning: false,
 		reasoning_passback: None,
+		response_activity: Vec::new(),
 		response_reasoning: None,
 		provider_configs: Mutex::new(vec![]),
 		revoke_summarizer: false,
@@ -2384,6 +2450,10 @@ fn fixture() -> Fixture {
 		judged_states: Mutex::new(vec![]),
 		duty_script: Default::default(),
 		outage_turn: Mutex::new(aidash_application::ports::activation::OutageTurn::Now),
+		goal_attachment_digests: Mutex::new(VecDeque::new()),
+		goal_verified_reads: Mutex::new(VecDeque::new()),
+		goal_verified_publications: Mutex::new(VecDeque::new()),
+		goal_outside_versions: Mutex::new(VecDeque::new()),
 	}));
 	Fixture { backend, run }
 }
@@ -5566,6 +5636,41 @@ async fn new_input_mid_stream_discards_the_attempt_and_replans_with_it(
 		fixture.backend.outcomes(),
 		[[ProgressOutcome::Discarded], [ProgressOutcome::Accepted]]
 	);
+}
+
+#[tokio::test]
+async fn a_drained_authority_watch_cannot_approve_an_inference() {
+	use aidash_application::task_group::{ChildContext, DrainSupervisor};
+	use aidash_application::{OutsideTx, TaskGroup};
+
+	let result = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			let supervisor = DrainSupervisor::new(1);
+			let (started, checking) = tokio::sync::oneshot::channel();
+			let (stop, stopped) = tokio::sync::oneshot::channel();
+			let mut group = TaskGroup::new();
+			group
+				.try_spawn_with_context(
+					outside,
+					ChildContext::new().abort_under(supervisor.clone()),
+					async move {
+						started.send(()).unwrap();
+						let _ = stopped.await;
+						None
+					},
+				)
+				.unwrap();
+			let watch = InferenceRecheck {
+				watch: Some((group, stop)),
+			};
+			checking.await.unwrap();
+			supervisor.abort_and_drain().await;
+			watch.finish().await
+		},
+	))
+	.await;
+	assert!(matches!(result, Err(Error::TransactionPending)));
 }
 
 #[rstest]
