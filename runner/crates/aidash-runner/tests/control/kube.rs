@@ -95,6 +95,12 @@ pub struct Cluster {
 	pub interactive_permission: Arc<AtomicBool>,
 	pub received_permission_answers: Arc<Mutex<Vec<String>>>,
 	pub incompatible_peer: Option<&'static str>,
+	/// Override the helper manifest returned by `aidash-pod-helper manifest`.
+	pub helper_manifest: Arc<Mutex<Option<Value>>>,
+	/// Fail `aidash-pod-helper manifest` as a transient RPC outage.
+	pub fail_helper_manifest: Arc<AtomicBool>,
+	/// Replace the Pod UID when `aidash-pod-helper manifest` runs.
+	pub replace_on_helper_manifest: Arc<Mutex<Option<String>>>,
 	pub commands: Arc<Mutex<Vec<Vec<String>>>>,
 	/// How long each command run by `exec` may take, in the order they ran.
 	pub deadlines: Arc<Mutex<Vec<Duration>>>,
@@ -777,7 +783,20 @@ impl KubeTransport for Cluster {
 		} else if cmd.contains(" mcp ") {
 			json!({"ready":true,"message":{"jsonrpc":"2.0","id":1,"result":{}}})
 		} else if r.command.get(1).is_some_and(|v| v == "manifest") {
-			json!({"protocol_version":"2.1.0","capabilities":["bootstrap","checkpoint","files","guest-exec","mcp_session","network-canary","prepare","probe","stop","stop-command","supervise"]})
+			if self.fail_helper_manifest.load(Ordering::SeqCst) {
+				return failed();
+			}
+			if let Some(replacement) = self.replace_on_helper_manifest.lock().unwrap().take() {
+				let mut pods = self.pods.lock().unwrap();
+				if let Some(pod) = pods.get_mut(&r.pod) {
+					pod.metadata.uid = Some(replacement);
+				}
+			}
+			self.helper_manifest
+				.lock()
+				.unwrap()
+				.clone()
+				.unwrap_or_else(|| json!({"protocol_version":"2.1.0","capabilities":["bootstrap","checkpoint","files","guest-exec","mcp_session","network-canary","prepare","probe","stop","stop-command","supervise"]}))
 		} else if cmd.contains("prune-layer") {
 			json!(true)
 		} else if cmd.contains("usage-layer") {

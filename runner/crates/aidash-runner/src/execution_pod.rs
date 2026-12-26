@@ -803,18 +803,58 @@ impl Controller {
 	/// already accepted under its id. Runs under `execution_lock`.
 	// An admission predating this Runner may cover fewer operations.
 	// The helper is immutable for a Pod UID. Older receipts need a
-	// manifest read, never another guest resource probe.
-	async fn require_current_helper(&self, name: &str, uid: &str, state: &Value) -> Reply<()> {
-		let manifest = if state["admitted_pod_uid"] == uid && !state["admitted_helper"].is_null() {
+	// manifest read, never another guest resource probe. When a real
+	// manifest proves incompatibility for this exact live UID, persist
+	// `compatible = false` atomically so observations trigger immediate
+	// replacement without marking transient RPC outages or replacements.
+	async fn require_current_helper(&self, name: &str, uid: &str, state: &mut Value) -> Reply<()> {
+		let cached = state["admitted_pod_uid"] == uid && !state["admitted_helper"].is_null();
+		let manifest = if cached {
 			state["admitted_helper"].clone()
 		} else {
 			self.helper(name, &["manifest"]).await?
 		};
-		if serde_json::from_value::<HelperManifest>(manifest).is_ok_and(|m| compatible_helper(&m)) {
-			Ok(())
-		} else {
-			Err(fail("runner_protocol_mismatch"))
+		let is_compatible = serde_json::from_value::<HelperManifest>(manifest.clone())
+			.is_ok_and(|m| compatible_helper(&m));
+		if !cached {
+			let current = self.pod(name).await?;
+			if current.as_ref().and_then(|p| p.metadata.uid.as_deref()) != Some(uid) {
+				return Err(fail("stale_generation"));
+			}
 		}
+		if is_compatible {
+			if !cached && state["pod_uid"] == uid {
+				let path = self.space_file(name);
+				let mut persisted = if path.try_exists().map_err(|_| unavailable())? {
+					read(&path).map_err(|_| unavailable())?
+				} else {
+					state.clone()
+				};
+				if persisted["pod_uid"] == uid {
+					persisted["admitted_helper"] = manifest;
+					save(&path, &persisted).map_err(unwritten)?;
+					*state = persisted;
+				}
+			}
+			return Ok(());
+		}
+		let path = self.space_file(name);
+		let mut persisted = if path.try_exists().map_err(|_| unavailable())? {
+			read(&path).map_err(|_| unavailable())?
+		} else {
+			state.clone()
+		};
+		if persisted["pod_uid"] == uid {
+			persisted["admitted_helper"] = manifest;
+			persisted["compatible"] = json!(false);
+			persisted["admitted"] = json!(false);
+			if let Some(map) = persisted.as_object_mut() {
+				map.remove("admitted_pod_uid");
+			}
+			save(&path, &persisted).map_err(unwritten)?;
+			*state = persisted;
+		}
+		Err(fail("runner_protocol_mismatch"))
 	}
 
 	async fn accept_command(&self, name: &str, req: CommandRequest, start: Start) -> Reply<Value> {
@@ -872,12 +912,19 @@ impl Controller {
 		{
 			return Err(bad());
 		}
-		let state = read(&self.space_file(name)).map_err(|_| fail("admission_unverified"))?;
+		let mut state = read(&self.space_file(name)).map_err(|_| fail("admission_unverified"))?;
 		let pod = self
 			.pod(name)
 			.await?
 			.ok_or_else(|| fail("pod_unavailable"))?;
 		let uid = pod.metadata.uid.ok_or_else(unavailable)?;
+		if state["pod_uid"] == uid
+			&& state["compatible"] == false
+			&& state["unconfirmed_stop"] != true
+			&& pod.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running")
+		{
+			return Err(fail("runner_protocol_mismatch"));
+		}
 		if state["pod_uid"] != uid
 			|| state["admitted"] != true
 			|| state["unconfirmed_stop"] == true
@@ -885,7 +932,7 @@ impl Controller {
 		{
 			return Err(fail("admission_unverified"));
 		}
-		self.require_current_helper(name, &uid, &state).await?;
+		self.require_current_helper(name, &uid, &mut state).await?;
 		let fence = self.run_fence(&req.scratch_space_id, &req.run_id);
 		if fence.try_exists().map_err(|_| unavailable())?
 			&& (matches!(kind, "python_cell" | "python_session" | "mcp_session")
@@ -1370,8 +1417,11 @@ impl Controller {
 		}
 		let slots = b["command_slots"].as_u64().unwrap_or(32);
 		let running = pod.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running");
+		if !warm && running && state["pod_uid"] == uid && state["compatible"] == false {
+			return Err(fail("runner_protocol_mismatch"));
+		}
 		if !warm && running && already_admitted(&state, &uid, mounted.metadata.uid.as_deref()) {
-			self.require_current_helper(&name, &uid, &state).await?;
+			self.require_current_helper(&name, &uid, &mut state).await?;
 			// The Pod keeps its admission while its guest is busy, but a receipt
 			// promises that it can take a command now.
 			self.helper(&name, &["ready"]).await?;
