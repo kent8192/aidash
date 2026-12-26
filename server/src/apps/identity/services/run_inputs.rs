@@ -612,10 +612,11 @@ pub(crate) async fn published(
 	let scope: String = row.get("audience_scope").map_err(FrameworkError::from)?;
 	let audience: Uuid = row.get("audience_id").map_err(FrameworkError::from)?;
 	let subnode_handoff: bool = row.get("subnode_handoff").map_err(FrameworkError::from)?;
-	let relays: Option<serde_json::Value> = row.get("relay_runs").map_err(FrameworkError::from)?;
-	let relays = relays
-		.map(serde_json::from_value)
-		.transpose()?
+	let relays =
+		crate::apps::identity::repositories::node_registrations::optional_json::<Vec<Uuid>>(
+			&row,
+			"relay_runs",
+		)?
 		.unwrap_or_default();
 	Ok(Some((
 		Publication {
