@@ -4840,16 +4840,14 @@ async fn onward_delegation_preserves_target_refusal_and_uncertain_admission_acro
 		}
 		assert!(target_worker.worker_once().await.unwrap());
 	}
+	let claimed = p.a.store.task(&TEST_FIXTURE, child_uncertain.id).await.unwrap();
 	assert_eq!(
-		p.a.store
-			.task(&TEST_FIXTURE, child_uncertain.id)
-			.await
-			.unwrap()
-			.status
-			.as_str(),
+		claimed.status.as_str(),
 		"RUNNING",
 		"Target C must claim child_uncertain before exact-key replay"
 	);
+	let parent = run.context.binding_snapshot.as_deref().unwrap();
+	assert_eq!(claimed.task_model, Some(parent.inherited_model().unwrap()));
 
 	let served_before_replay = target_peers.served();
 	let home_after = Home::new(p.b.clone(), p.run().await);
@@ -5162,9 +5160,14 @@ async fn a_hop_needs_both_lists_to_name_the_tool(#[future(awt)] scoped_pair: Pai
 async fn a_remote_grant_run_hands_its_child_back_to_its_homes_own_node(
 	#[future(awt)] scoped_pair: Pair,
 ) {
+	use aidash_server::database::lock_order::{self, LockKey, LockMode, LockResource};
+
 	let p = scoped_pair;
 	p.list_onward_tools().await;
-	let home = Home::new(p.b.clone(), p.run().await);
+	let run = p.run().await;
+	let parent = run.context.binding_snapshot.as_deref().unwrap();
+	let model = parent.inherited_model().unwrap();
+	let home = Home::new(p.b.clone(), run);
 	let child = home
 		.create_task(
 			"scoped-child-create",
@@ -5184,7 +5187,54 @@ async fn a_remote_grant_run_hands_its_child_back_to_its_homes_own_node(
 		id: "research".into(),
 		version: "1.0.0".into(),
 	};
-	// The second call is the durable replay of the first.
+	// The command already holds the parent's execution binding. It must back
+	// out if the child is busy, leaving the same key available for a retry.
+	assert!(child.task_model.is_none());
+	let mut other = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	lock_order::query_one(
+		other.as_mut(),
+		LockResource::Tasks,
+		vec![LockKey::Uuid(child.id)],
+		LockMode::Update,
+		None,
+		// orm-query-exception: hold the child row across the peer request.
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(child.id)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+	let address = common::default_node(&p.a.store, "acme").await;
+	let command = common::peer_request(
+		&p.aa,
+		(&p.b, "acme"),
+		&address,
+		"",
+		"/federation/v0.1/scoped/execution/commands",
+		json!({
+			"grant_id": p.grant,
+			"admission_id": p.admission,
+			"operation": "delegate",
+			"data": {
+				"key": "scoped-child-delegate",
+				"task_id": child.id,
+				"node_id": address.to_string(),
+				"agent": agent,
+				"inherited_task_model": model
+			}
+		}),
+	);
+	let busy = tokio::time::timeout(std::time::Duration::from_secs(30), command).await;
+	other.rollback().await.unwrap();
+	let (status, body) = busy.expect("the Home must not wait for the child lock");
+	assert_eq!(status, 503, "{body}");
+	let unchanged = p.a.store.task(&TEST_FIXTURE, child.id).await.unwrap();
+	assert_eq!(unchanged.status.as_str(), "OPEN");
+	assert!(unchanged.task_model.is_none());
+
+	// The second successful call is the durable replay of the first.
 	for _ in 0..2 {
 		let delegation = home
 			.delegate_with_key("scoped-child-delegate", child.id, &node_of(&p.a), &agent)
@@ -5202,14 +5252,9 @@ async fn a_remote_grant_run_hands_its_child_back_to_its_homes_own_node(
 			.count(),
 		1
 	);
-	assert!(
-		p.a.store
-			.task(&TEST_FIXTURE, child.id)
-			.await
-			.unwrap()
-			.owner
-			.is_some()
-	);
+	let assigned = p.a.store.task(&TEST_FIXTURE, child.id).await.unwrap();
+	assert!(assigned.owner.is_some());
+	assert_eq!(assigned.task_model, Some(model));
 	p.close().await;
 }
 

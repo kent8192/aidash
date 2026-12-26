@@ -757,14 +757,23 @@ pub(crate) async fn set_task_model(
 	task: Uuid,
 	selection: Option<&aidash_domain::TaskModel>,
 ) -> Result<()> {
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 	use reinhardt::query::{Alias, Expr, ExprTrait as _};
 	if let Some(selection) = selection {
 		let value = serde_json::to_value(selection)?;
-		crate::database::lock_order::execute_update_for_mode(
+		let keys = vec![LockKey::Uuid(task)];
+		// A scoped delegate establishes the parent's execution binding before
+		// it can authorize the child. Take that late row NOWAIT before the
+		// model write, propagating contention to the command owner (ADR 0256).
+		if lock_order::late(&mut access.tx, LockResource::Tasks, &keys).is_some() {
+			crate::apps::workspaces::repositories::goals::locked_task(&mut **access.tx, task)
+				.await?;
+		}
+		lock_order::execute_update_for_mode(
 			&mut **access.tx,
-			crate::database::lock_order::LockResource::Tasks,
-			vec![crate::database::lock_order::LockKey::Uuid(task)],
-			crate::database::lock_order::LockMode::Update,
+			LockResource::Tasks,
+			keys,
+			LockMode::Update,
 			true,
 			|update| {
 				update
