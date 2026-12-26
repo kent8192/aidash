@@ -157,15 +157,16 @@ impl Executor<'_> {
 			let infer_progress = std::sync::Arc::clone(&progress);
 			let infer_request = request.clone();
 			let mut infer_retry = std::mem::take(&mut plan_retry);
+			let (recheck, refusal) = InferenceRecheck::start(outside, guard, None).await?;
 			let mut group: aidash_application::TaskGroup<AuxiliaryRace> =
 				aidash_application::TaskGroup::new();
 			if let Err(error) =
 				group.try_spawn_with_context(outside, independent_child_context(), async move {
 					AuxiliaryRace::Interrupted(interruption_watch.await)
 				}) {
+				recheck.finish().await?;
 				return Err(Error::Conflict(error.to_string()));
 			}
-			let (recheck, refusal) = InferenceRecheck::start(outside, guard, None).await?;
 			if let Some(refusal) = refusal
 				&& let Err(error) =
 					group.try_spawn_with_context(outside, independent_child_context(), async move {
@@ -173,6 +174,7 @@ impl Executor<'_> {
 						AuxiliaryRace::Revoked
 					}) {
 				group.abort_and_join().await;
+				recheck.finish().await?;
 				return Err(Error::Conflict(error.to_string()));
 			}
 			if let Err(error) = group.try_spawn_root_with_context(
@@ -205,9 +207,14 @@ impl Executor<'_> {
 				},
 			) {
 				group.abort_and_join().await;
+				recheck.finish().await?;
 				return Err(Error::Conflict(error.to_string()));
 			}
-			let winner = group.join_first().await;
+			let winner = group.join_first_unless_draining().await;
+			let Some(winner) = winner else {
+				recheck.finish().await?;
+				return Err(Error::TransactionPending);
+			};
 			winner.apply_refusal_note();
 			// A check that already started still decides, whoever won the race.
 			let mut checked = recheck.finish().await;

@@ -55,7 +55,22 @@ async fn a_refused_row_lock_names_its_holders(
 ) {
 	// Arrange
 	let database = database.await;
-	let pool = database.pool().await;
+	let server = database.pool().await;
+	let url = crate::apps::execution::test_database::with_login(&database.url, "aidash_worker");
+	let worker = native::Pool::from(
+		crate::database::runtime::connect(&url, 4)
+			.await
+			.unwrap()
+			.into_postgres()
+			.unwrap(),
+	);
+	// Exercise both directions with the real logins. Multiple holders at the
+	// same site have identical visible fields when xact_start is redacted.
+	let (holding, sampling) = if holders == 1 {
+		(&server, &worker)
+	} else {
+		(&worker, &server)
+	};
 	let row = Uuid::now_v7();
 	// The server role cannot create tables; the owner sets up the probe.
 	for ddl in [
@@ -72,7 +87,7 @@ async fn a_refused_row_lock_names_its_holders(
 	let scope = TenancyScope::NoTenant;
 	let mut held = Vec::new();
 	for _ in 0..holders {
-		let mut holder = operation("holder", pool.begin(&scope)).await.unwrap();
+		let mut holder = operation("holder", holding.begin(&scope)).await.unwrap();
 		native::query(&format!("SELECT id FROM {table} WHERE id = $1 {mode}"))
 			.bind(row)
 			.execute(&mut *holder)
@@ -82,7 +97,7 @@ async fn a_refused_row_lock_names_its_holders(
 	}
 
 	// Act
-	let mut refused = operation("refused", pool.begin(&scope)).await.unwrap();
+	let mut refused = operation("refused", sampling.begin(&scope)).await.unwrap();
 	let error = operation("refused", row_lock(&mut refused, table, row))
 		.await
 		.unwrap_err();
@@ -102,6 +117,10 @@ async fn a_refused_row_lock_names_its_holders(
 		.filter(|name| name.contains("aidash:holder@tests.rs:"))
 		.count();
 	assert_eq!(named, holders, "{report:?}");
+	for holder in &report.holders {
+		assert_eq!(holder.state, None);
+		assert_eq!(holder.holder_transaction_age_seconds, None);
+	}
 }
 
 async fn row_lock(

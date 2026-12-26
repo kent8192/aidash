@@ -381,7 +381,8 @@ async fn attempt(
 			KnowledgeRefusal::JournalExportLimit.boxed(),
 		));
 	}
-	let mut access = authorized(store, run).await?;
+	let mut access =
+		crate::apps::identity::services::execution::journal_query_access(store, run).await?;
 	lock_active(&mut access, run.id).await?;
 	let authority = Authority {
 		run: run.id,
@@ -470,7 +471,8 @@ async fn attempt(
 		send_receipt(outside, &transport, &expected).await?;
 		scope.record.data["receipt_pending"] = json!(false);
 	}
-	let mut access = authorized(store, run).await?;
+	let mut access =
+		crate::apps::identity::services::execution::journal_query_access(store, run).await?;
 	lock_active(&mut access, run.id).await?;
 	let current = core_records::get(&mut access, expected.id, "journal_session").await?;
 	if !unchanged(&current, &expected)
