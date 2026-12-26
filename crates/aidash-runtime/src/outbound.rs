@@ -47,6 +47,7 @@ pub async fn run(
 				Ok(())
 			})
 			.await;
+		outside.require_disposed("the next pass")?;
 		passes.pause(&mut stopping).await;
 	}
 	Ok(())

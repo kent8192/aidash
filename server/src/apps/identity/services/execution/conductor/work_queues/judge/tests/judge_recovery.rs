@@ -1269,7 +1269,8 @@ async fn paid_failed_at_after_give_up_is_retained_and_routed_to_intervention(
 
 	let ledger = fed.store.run_inputs(&scope, creator).await.unwrap();
 	assert!(ledger.iter().any(|entry| {
-		entry.content.contains("Intervention required") && entry.content.contains(&receipt_key)
+		entry.content.contains("[judge_intervention_required]")
+			&& entry.content.contains(&receipt_key)
 	}));
 }
 
@@ -1777,7 +1778,7 @@ async fn a_closed_card_discards_its_waiting_judgment(
 			.await
 			.unwrap()
 			.iter()
-			.any(|entry| entry.content.contains("Intervention required"))
+			.any(|entry| entry.content.contains("[judge_intervention_required]"))
 	);
 }
 

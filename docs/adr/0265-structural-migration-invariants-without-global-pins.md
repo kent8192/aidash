@@ -1,0 +1,16 @@
+# Structural migration invariants without global pins
+
+Decided on 2026-12-25.
+
+`server/src/apps/execution/tests/migrations.rs` and `scripts/static_checks.py` previously pinned repository-wide literals: the exact head filename of every app (`assert_eq!(head("execution"), ["0335_..."])`), the exact total count of `.state_only(true)` migrations (`201`), and hardcoded next-migration probe filenames and parent heads (`0336_policy_probe`, `0156_queue_limit_tombstones` in `_task_description_probe`, and `0014_reversible_probe` / `0013_merge_topology_and_model_relations`). Whenever two PRs added migrations in parallel, the second PR failed `CI scope` or `migrations` tests on stale literals even when its migration graph was valid, causing cascading false failures across unrelated branches.
+
+We replace those global literal pins with structural invariants that enforce the same safety guarantees without merge collisions:
+
+1. **Unique `(app, name)` identity and single linear head per app.** Both `scripts/static_checks.py` and `migrations.rs` verify that every migration has a unique `(app, name)` identity matching its filename, every app converges to exactly one head (`head(app).len() == 1`), no dependencies are missing, and the dependency graph is acyclic. Legal parallel branch migrations that share a 4-digit numeric prefix (such as historical `marketplace/0012_*` pairs) remain valid once reconciled by a subsequent merge migration into a single app head.
+2. **Floor preservation and state-only naming/operation discipline.** Instead of pinning an exact `state_only` total, `migrations.rs` enforces a floor (`>= 201`) alongside the physical table floor (`>= 117`) and live schema parity (`makemigrations --state-source files --dry-run --check`). `scripts/static_checks.py` uses lexed Rust code tokens (ignoring comments and string literals) to reject any `.state_only(true)` migration that embeds `Operation::RunSQL`, requires filenames ending with `_state.rs`, `_merge.rs`, `_relation.rs`, or `_relations.rs` (preserving the single legacy exception `identity/0009_desktop_sessions.rs`), and forbids reintroducing literal `head("<app>")`, exact `state_only` counts, or hardcoded probe head pins in `migrations.rs`.
+3. **Dynamic probe numbering and parent resolution.** Synthetic probe tests in `migrations.rs` (`policy_probe`, `task_description_probe`, and `reversible_probe`) compute their expected parent head and next four-digit prefix at runtime from the loaded migration graph via a shared `single_app_head` helper, while genuine historical snapshot/rollback tests retain their explicit historical migration identifiers.
+
+## Considered Options
+
+- **Keep exact literal pins and provide a regeneration script**: rejected because every parallel migration PR would still fail CI on arrival and require a rebase-and-regenerate round trip before merge.
+- **Relax per-file allowlist ratchets (`task_isolation_allowlist.json`, `blocking_io_allowlist.json`, `orm_query_baseline.json`)**: rejected; those allowlists are keyed by `(file, function)` or normalized query, so parallel PRs touching different files do not collide, and keeping stale-entry detection prevents regressions from creeping back under stale counts.

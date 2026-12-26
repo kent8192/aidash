@@ -193,6 +193,17 @@ impl Client {
 	}
 }
 fn classify_request(path: &str, reply: Reply) -> Result<Vec<u8>> {
+	if reply.status == 400
+		&& path == "/scoped/execution/commands"
+		&& let Ok(body) = &reply.body
+		&& let Ok(envelope) = serde_json::from_slice::<Value>(body)
+		&& let Some(raw) = envelope.get("delegation_refusal")
+		&& let Ok(wire) = serde_json::from_value::<
+			aidash_domain::federation::execution::RemoteDelegationRefusal,
+		>(raw.clone())
+	{
+		return Err(Error::ToolRefused(wire.into_task_refusal().refused()));
+	}
 	if reply.status == 422
 		&& let Ok(body) = &reply.body
 		&& let Ok(refusal) = serde_json::from_slice::<aidash_domain::TaskModelRefusal>(body)

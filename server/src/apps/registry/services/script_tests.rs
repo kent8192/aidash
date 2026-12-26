@@ -20,7 +20,7 @@ use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-/// The Deployment's limit for one Script tool command (ADR 0249).
+/// The Deployment's limit for one Script tool command (ADR 0266).
 pub(crate) const COMMAND_SECONDS: NonZeroU32 = NonZeroU32::new(600).expect("nonzero limit");
 
 /// Every example's receipt of one Script tool version.

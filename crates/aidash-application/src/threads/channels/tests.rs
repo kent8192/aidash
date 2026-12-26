@@ -274,9 +274,9 @@ async fn attachment_order_is_returned_and_bound_in_request_order() {
 	assert_eq!(
 		scope.calls,
 		vec![
+			"attachment.lock",
 			"message.insert",
 			"message.context",
-			"attachment.lock",
 			"attachment.bind",
 			"attachment.bind"
 		]
@@ -299,7 +299,7 @@ async fn already_linked_attachment_stops_all_binding() {
 	assert!(scope.bind_order.is_empty());
 	assert_eq!(
 		scope.calls,
-		vec!["message.insert", "message.context", "attachment.lock"]
+		vec!["attachment.lock", "message.insert", "message.context"]
 	);
 }
 #[rstest]
@@ -514,9 +514,15 @@ async fn a_denied_citation_stops_before_any_attachment_write() {
 	)
 	.await;
 	assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
+	// The file is locked first (ADR 0256), and nothing is bound to the message.
 	assert_eq!(
 		scope.calls,
-		vec!["message.insert", "message.context", "citations.record"]
+		vec![
+			"attachment.lock",
+			"message.insert",
+			"message.context",
+			"citations.record"
+		]
 	);
 	assert!(scope.bind_order.is_empty());
 }
