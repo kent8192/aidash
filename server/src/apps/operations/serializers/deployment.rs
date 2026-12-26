@@ -101,6 +101,11 @@ pub struct DeploymentSettings {
 	/// recovery process reads Conductor Request Journal and ledger shapes.
 	#[setting(default = "false")]
 	pub conductor_requests_enabled: bool,
+	/// Enable phase-2 image-hold recovery migrations (ADR 0238 §6). Keep `false`
+	/// during the phase-1 reader-first rollout until every API, Worker and
+	/// recovery process replays held-item `ItemMigrated` Journal transitions.
+	#[setting(default = "false")]
+	pub image_hold_recovery_enabled: bool,
 	/// Whether every Tenant on this Offering may enable Docker.
 	#[setting(default = "false")]
 	pub scratch_docker_allowed: bool,

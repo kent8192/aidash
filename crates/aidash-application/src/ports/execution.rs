@@ -61,7 +61,7 @@ pub struct ExecutionAgent {
 	pub conversation_memory: bool,
 	/// Opt-in Context Policy from the immutable Agent version.
 	pub context_policy: Option<aidash_domain::context::policy::ContextPolicy>,
-	/// The Run Tool Parallelism ceiling pinned with the Binding snapshot.
+	/// The server supplies a fixed Run ceiling. Shared Tool Slots also bound each batch.
 	pub tool_parallelism: usize,
 	/// Pinned through the Run's Binding snapshot; `structured@4` when the
 	/// definition names none.
