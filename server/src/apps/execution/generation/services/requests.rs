@@ -87,7 +87,11 @@ impl GenerationRequests {
 				let resource = access.task_resource(&task).await?;
 				access.require(&resource, "task.delegate").await?;
 				if task.task_model.is_none() {
-					crate::authorization::execution::set_task_model(access, id, Some(selection))
+					let fallback =
+						aidash_application::ports::authorization::commands::effects::TaskModelSelection::Inherited(
+							selection.clone(),
+						);
+					crate::authorization::execution::set_task_model(access, id, Some(&fallback))
 						.await?;
 				}
 				Ok(())

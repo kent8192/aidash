@@ -386,7 +386,9 @@ impl Turn {
 		// The error reached the pass, so everything this turn wrote rolled back
 		// before a sibling queue gets its own transaction.
 		match (started, culprit) {
-			(Err(error), Some(queue)) if !batch::requires_rollback(&error) => {
+			(Err(error), Some(queue))
+				if outside.is_usable() && !batch::requires_rollback(&error) =>
+			{
 				Ok(Step::Failed { queue, error })
 			}
 			(started, _) => Ok(started?.unwrap_or(Step::Idle)),
