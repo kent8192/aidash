@@ -5583,6 +5583,531 @@ async fn work_handoff_with_a_nil_question_id_is_refused_but_ordinary_handoff_sti
 	);
 }
 
+/// #1313: real ChatGPT Subscription strict Responses transport through the
+/// Conductor worker and live Entry Point / child Task. Observes strict
+/// `required: ["instruction", "question"]` with nullable `question` on the
+/// outgoing `/responses` request, returns the all-zero placeholder then
+/// `question: null` via Responses SSE, verifies the typed `node_question_invalid`
+/// error is delivered back in the next `/responses` `input`, and proves the
+/// exact instruction reaches the live Entry Point child Task with no duplicate
+/// dispatch.
+#[rstest::rstest]
+#[tokio::test]
+async fn chatgpt_responses_work_handoff_recovers_from_placeholder_and_dispatches_once(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_application::{
+		Error as AppError, Result as AppResult,
+		plan_connections::{Authorization, ExchangeRequest, Issued, RefreshFailure, Service},
+		provider_access::KeyMaterialReader,
+		provider_credentials::Store as SecretStore,
+		tenancy::TenancyScope,
+	};
+	use aidash_domain::plan_connections::{PlanModel, SCOPES};
+	use aidash_server::apps::identity::{
+		models::plan_connections::PlanConnection, repositories::plan_connections::NativeRepository,
+	};
+	use async_trait::async_trait;
+	use reinhardt::db::orm::Model as _;
+	use secrecy::{ExposeSecret, SecretString};
+	use std::collections::BTreeMap;
+
+	#[derive(Default)]
+	struct MemoryPlanSecrets {
+		versions: Mutex<BTreeMap<String, Vec<Option<String>>>>,
+	}
+
+	#[async_trait]
+	impl SecretStore for MemoryPlanSecrets {
+		fn resource(&self, id: Uuid) -> String {
+			format!("memory/{id}")
+		}
+		fn plan_resource(&self, id: Uuid) -> String {
+			format!("aidash-store/plan-connections/{id}")
+		}
+		async fn create(&self, _: &str, id: Uuid) -> AppResult<()> {
+			self.versions
+				.lock()
+				.unwrap()
+				.insert(self.resource(id), vec![]);
+			Ok(())
+		}
+		async fn create_plan(&self, _: &str, id: Uuid) -> AppResult<()> {
+			self.versions
+				.lock()
+				.unwrap()
+				.insert(self.plan_resource(id), vec![]);
+			Ok(())
+		}
+		async fn add_version(
+			&self,
+			_: &str,
+			resource: &str,
+			key: &SecretString,
+		) -> AppResult<String> {
+			let mut versions = self.versions.lock().unwrap();
+			let entry = versions
+				.get_mut(resource)
+				.ok_or_else(|| AppError::NotFound("resource".into()))?;
+			entry.push(Some(key.expose_secret().to_owned()));
+			Ok(format!("{resource}/versions/{}", entry.len()))
+		}
+		async fn versions(&self, _: &str, resource: &str) -> AppResult<Vec<String>> {
+			let versions = self.versions.lock().unwrap();
+			let entry = versions
+				.get(resource)
+				.ok_or_else(|| AppError::NotFound("resource".into()))?;
+			Ok(entry
+				.iter()
+				.enumerate()
+				.filter(|(_, value)| value.is_some())
+				.map(|(n, _)| format!("{resource}/versions/{}", n + 1))
+				.collect())
+		}
+		async fn disable(&self, _: &str, _: &str) -> AppResult<()> {
+			Ok(())
+		}
+		async fn destroy(&self, _: &str, version: &str) -> AppResult<()> {
+			let (resource, n) = version.rsplit_once("/versions/").unwrap();
+			let n: usize = n.parse().unwrap();
+			if let Some(entry) = self.versions.lock().unwrap().get_mut(resource) {
+				entry[n - 1] = None;
+			}
+			Ok(())
+		}
+		async fn delete(&self, _: &str, resource: &str) -> AppResult<()> {
+			self.versions.lock().unwrap().remove(resource);
+			Ok(())
+		}
+	}
+
+	#[async_trait]
+	impl KeyMaterialReader for MemoryPlanSecrets {
+		async fn read(&self, _: &str, resource: &str, version: &str) -> AppResult<SecretString> {
+			let (pinned, n) = version.rsplit_once("/versions/").unwrap();
+			assert_eq!(pinned, resource);
+			let n: usize = n.parse().unwrap();
+			self.versions
+				.lock()
+				.unwrap()
+				.get(resource)
+				.and_then(|entry| entry.get(n - 1).cloned().flatten())
+				.map(SecretString::from)
+				.ok_or_else(|| AppError::NotFound("version".into()))
+		}
+	}
+
+	#[derive(Default)]
+	struct StaticPlanAuth;
+
+	#[async_trait]
+	impl Authorization for StaticPlanAuth {
+		async fn exchange(&self, _: ExchangeRequest<'_>) -> AppResult<Issued> {
+			unreachable!("fixture uses a pre-connected Plan Connection")
+		}
+		async fn verify_id_token(&self, _: &SecretString, _: &str, _: &str) -> AppResult<String> {
+			Ok("chatgpt-account-handoff".into())
+		}
+		async fn refresh(
+			&self,
+			_: &str,
+			_: &SecretString,
+		) -> std::result::Result<Issued, RefreshFailure> {
+			Ok(Issued {
+				access_token: "plan-access-2".into(),
+				refresh_token: "plan-refresh-2".into(),
+				id_token: None,
+				expires_in: 3600,
+				scope: Some(SCOPES.into()),
+				earliest_refresh_at: None,
+			})
+		}
+		async fn revoke(&self, _: &str, _: &SecretString) -> AppResult<()> {
+			Ok(())
+		}
+		async fn models(&self, _: &SecretString) -> AppResult<Vec<PlanModel>> {
+			Ok(vec![])
+		}
+	}
+
+	let instruction = "Verify Q4 revenue totals.";
+	let nil = "00000000-0000-0000-0000-000000000000";
+	let responses_script = Arc::new(Mutex::new(VecDeque::from([
+		json!([{
+			"type": "function_call",
+			"call_id": "call_goal",
+			"namespace": "aidash",
+			"name": "goal_propose",
+			"arguments": json!({"goal": "Check the report."}).to_string()
+		}]),
+		json!([{
+			"type": "function_call",
+			"call_id": "call_topo",
+			"namespace": "aidash",
+			"name": "topology_apply",
+			"arguments": json!({"document": document().to_string()}).to_string()
+		}]),
+		json!([{
+			"type": "function_call",
+			"call_id": "call_placeholder",
+			"namespace": "aidash",
+			"name": "work_handoff",
+			"arguments": json!({
+				"instruction": instruction,
+				"question": {"task": nil, "grant": nil, "request": nil}
+			})
+			.to_string()
+		}]),
+		json!([{
+			"type": "function_call",
+			"call_id": "call_dispatch",
+			"namespace": "aidash",
+			"name": "work_handoff",
+			"arguments": json!({
+				"instruction": instruction,
+				"question": null
+			})
+			.to_string()
+		}]),
+		json!([{
+			"type": "message",
+			"content": [{"type": "output_text", "text": "Report verified."}]
+		}]),
+	])));
+	let responses_requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+	let participant_requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+	let resp_cap = responses_requests.clone();
+	let resp_replies = responses_script.clone();
+	let part_cap = participant_requests.clone();
+	let router = StubRouter::new()
+		.route(
+			"/responses",
+			http::Method::POST,
+			upstream_fixtures::reply(move |request: reinhardt::Request| {
+				let body: Value = request.json().unwrap();
+				resp_cap.lock().unwrap().push(body);
+				let output = resp_replies.lock().unwrap().pop_front();
+				async move {
+					let Some(output) = output else {
+						return reinhardt::Response::internal_server_error();
+					};
+					let completed = json!({
+						"type": "response.completed",
+						"response": {
+							"status": "completed",
+							"output": output,
+							"usage": {"input_tokens": 10, "output_tokens": 5}
+						}
+					});
+					reinhardt::Response::ok()
+						.with_header("content-type", "text/event-stream")
+						.with_body(format!("data: {completed}\n\n"))
+				}
+			}),
+		)
+		.route(
+			"/v1/chat/completions",
+			http::Method::POST,
+			upstream_fixtures::reply(move |request: reinhardt::Request| {
+				let body: Value = request.json().unwrap();
+				part_cap.lock().unwrap().push(body);
+				async move { provider_reply(say("Q4 revenue verified.")) }
+			}),
+		)
+		.into_server_router();
+	let provider = upstream_fixtures::upstream(Arc::new(router)).await;
+
+	let mut runtime = Federation::inject(&fixture.application.context)
+		.await
+		.unwrap();
+	let app = fixture.application.clone();
+	let secrets = Arc::new(MemoryPlanSecrets::default());
+	let plan_service = Arc::new(Service {
+		repository: Arc::new(NativeRepository {
+			pool: runtime.store.control_pool.clone(),
+			node: runtime.store.deployment.to_string(),
+		}),
+		store: secrets.clone(),
+		reader: secrets,
+		authorization: Arc::new(StaticPlanAuth),
+	});
+	runtime.store.plan_connections = Some(plan_service.clone());
+	runtime.registry = runtime.registry.clone().with_plan_connections(true);
+	app.context.set_singleton(runtime.clone());
+
+	let (policy, token) = common::bootstrap_subject(&runtime, &app, &provider.url).await;
+	let mut bundle = serde_json::from_value(policy).unwrap();
+	let node = NodeAddress::derived(runtime.config.deployment.as_str(), "acme");
+	aidash_application::registry::system::install_subjects(&mut bundle, &node);
+	common::replace_policy(&runtime.store, "acme", json!(bundle)).await;
+
+	let _admin = common::BrowserMapping::new(&runtime, "acme", "alice").await;
+	let identity_id: Uuid = sqlx::query_scalar(
+		"SELECT identity_id FROM dashboard_mappings WHERE tenant = 'acme' AND subject = 'alice' LIMIT 1",
+	)
+	.fetch_one(runtime.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let connection_id = Uuid::now_v7();
+	let resource = format!("aidash-store/plan-connections/{connection_id}");
+	plan_service
+		.store
+		.create_plan("acme", connection_id)
+		.await
+		.unwrap();
+	let access_ver = plan_service
+		.store
+		.add_version(
+			"acme",
+			&resource,
+			&SecretString::from(
+				json!({"access_token": "plan-access-1", "refresh_token": "plan-refresh-1"})
+					.to_string(),
+			),
+		)
+		.await
+		.unwrap();
+	let now = Utc::now();
+	let plan_record = PlanConnection::build()
+		.id(connection_id)
+		.tenant("acme")
+		.subject("alice")
+		.identity(identity_id)
+		.provider("chatgpt")
+		.client_id("app_test")
+		.account("chatgpt-account-handoff")
+		.secret_resource(resource)
+		.pinned_version(Some(access_ver))
+		.state("active")
+		.access_expires_at(now + Span::hours(1))
+		.earliest_refresh_at(Some(now + Span::hours(1)))
+		.refresh_expires_at(now + Span::days(30))
+		.connected_at(now)
+		.refreshed_at(Some(now))
+		.revision(1)
+		.finish();
+	runtime
+		.store
+		.pool
+		.atomic(&TenancyScope::tenant("acme").unwrap(), async |tx| {
+			PlanConnection::objects()
+				.create_with_conn(tx, &plan_record)
+				.await?;
+			Ok(())
+		})
+		.await
+		.unwrap();
+
+	let model_id = format!("gpt-handoff-{}", Uuid::new_v4().simple());
+	aidash_integrations::inference::responses::plan_endpoint_for_test::redirect(
+		&model_id,
+		&provider.url,
+	);
+	let model_ref = json!({"id": "chatgpt-conductor-model", "version": "1.0.0"});
+	let model_entry = json!({
+		"id": model_ref["id"],
+		"version": model_ref["version"],
+		"kind": "model",
+		"name": {"en": "ChatGPT Responses model"},
+		"description": {"en": "Strict Responses fixture model for #1313"},
+		"config": {
+			"provider": "chatgpt",
+			"model_id": model_id,
+			"endpoint": "https://api.openai.com/v1",
+			"plan_connection": "chatgpt",
+			"context_window": 128000,
+			"provider_max_output_tokens": 4096,
+			"modalities": ["text"],
+			"cost": {}
+		}
+	});
+	let tenant_name = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	runtime
+		.registry
+		.register(&tenant_name, serde_json::from_value(model_entry).unwrap())
+		.await
+		.unwrap();
+	let (status, approved) = common::post(
+		&app,
+		&token,
+		"/api/authorization/acme/catalog/approvals",
+		json!({"node": node.node, "approvals": [{"entry": model_ref, "expected_revision": 0, "enabled": true}]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+
+	let (status, opened) = common::post(
+		&app,
+		&token,
+		"/api/threads",
+		json!({
+			"request": "Check the report.",
+			"node": node.node,
+			"task_model": {"model": model_ref}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{opened}");
+	assert_eq!(
+		opened["delegation"]["agent_id"],
+		aidash_domain::tool::conductor::ID
+	);
+	let thread: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
+	let conductor_run_id = runtime
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|r| r.thread_id == thread)
+		.unwrap()
+		.id;
+
+	let worker = Harness {
+		federation: runtime.clone(),
+	};
+	let mut dispatched_conductor = None;
+	for _ in 0..60 {
+		let current = runtime
+			.store
+			.run(&TEST_FIXTURE, conductor_run_id)
+			.await
+			.unwrap();
+		assert!(
+			!current.phase().is_terminal() || current.phase() == RunPhase::Completed,
+			"{:?}: {:?}",
+			current.phase(),
+			current.causes
+		);
+		if !current.recovery.team_tasks.is_empty()
+			&& !participant_requests.lock().unwrap().is_empty()
+		{
+			dispatched_conductor = Some(current);
+			break;
+		}
+		tick(&worker).await;
+	}
+	let conductor = dispatched_conductor.expect("Conductor must dispatch child Task via Responses");
+	assert_eq!(
+		conductor.recovery.team_tasks.len(),
+		1,
+		"placeholder refusal followed by question:null must dispatch exactly one child Task"
+	);
+	let child_task_id = conductor.recovery.team_tasks[0];
+
+	// 1. Verify outgoing strict Responses schema on the work_handoff turn (Turn 2)
+	// and typed error delivery on the subsequent Responses turn (Turn 3).
+	{
+		let reqs = responses_requests.lock().unwrap();
+		assert!(
+			reqs.len() >= 4,
+			"expected at least 4 /responses turns, got {}",
+			reqs.len()
+		);
+		let work_handoff_tool = reqs[2]["tools"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.flat_map(|entry| {
+				if let Some(nested) = entry["tools"].as_array() {
+					nested.iter().collect::<Vec<_>>()
+				} else {
+					vec![entry]
+				}
+			})
+			.find(|tool| tool["name"] == "work_handoff")
+			.unwrap_or_else(|| {
+				panic!(
+					"work_handoff missing from Responses tools: {}",
+					reqs[2]["tools"]
+				)
+			});
+		assert_eq!(work_handoff_tool["strict"], true, "{work_handoff_tool}");
+		assert_eq!(
+			work_handoff_tool["parameters"]["required"],
+			json!(["instruction", "question"]),
+			"{work_handoff_tool}"
+		);
+		let question_schema = &work_handoff_tool["parameters"]["properties"]["question"];
+		let allows_null = question_schema["anyOf"]
+			.as_array()
+			.is_some_and(|variants| variants.iter().any(|v| v == &json!({"type": "null"})))
+			|| question_schema["type"]
+				.as_array()
+				.is_some_and(|types| types.iter().any(|t| t == "null"));
+		assert!(
+			allows_null,
+			"strict Responses work_handoff question must be nullable: {question_schema}"
+		);
+
+		let refusal_output = reqs[3]["input"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.find(|item| {
+				item["type"] == "function_call_output" && item["call_id"] == "call_placeholder"
+			})
+			.unwrap_or_else(|| {
+				panic!(
+					"placeholder refusal missing from next Responses input: {}",
+					reqs[3]["input"]
+				)
+			});
+		assert!(
+			refusal_output["output"]
+				.as_str()
+				.is_some_and(|text| text.contains("node_question_invalid")),
+			"typed node_question_invalid error must reach next Responses turn: {refusal_output}"
+		);
+	}
+
+	// 2. Verify the exact instruction reached the live Entry Point / child Task
+	// with zero duplicate dispatch and no failed Runs.
+	let (status, card) =
+		common::get(&app, &token, &format!("/api/threads/{thread}/topology")).await;
+	assert_eq!(status, 200, "{card}");
+	assert_eq!(
+		card["participants"][0]["current_work"]["id"],
+		json!(child_task_id)
+	);
+	let child_description: String =
+		sqlx::query_scalar("SELECT description FROM tasks WHERE id = $1")
+			.bind(child_task_id)
+			.fetch_one(runtime.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert!(
+		child_description.contains(instruction),
+		"child Task description must carry exact handoff instruction: {child_description}"
+	);
+	{
+		let part_reqs = participant_requests.lock().unwrap();
+		assert_eq!(
+			part_reqs.len(),
+			1,
+			"Entry Point must receive exactly one dispatch, not duplicates"
+		);
+		assert!(
+			part_reqs[0].to_string().contains(instruction),
+			"live Entry Point model request must receive exact handoff instruction: {}",
+			part_reqs[0]
+		);
+	}
+	assert!(
+		runtime
+			.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.iter()
+			.all(|run| run.phase() != RunPhase::Failed),
+		"no Run failed"
+	);
+	drop(provider);
+}
+
 /// A Task whose team is only a Work Queue keeps running until its items settle:
 /// the queued seat has no `work` of its own, so an idle seat must not read as a
 /// finished Task (#1395).
