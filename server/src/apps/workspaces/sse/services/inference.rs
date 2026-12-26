@@ -349,8 +349,8 @@ async fn read_run(
 			let rows = store
 				.inference_page(&context.tenancy, context.run.id, cursor, PAGE)
 				.await?;
-			let (_, pending) = store
-				.inference_bounds(&context.tenancy, context.run.id)
+			let pending = store
+				.inference_pending(&context.tenancy, context.run.id)
 				.await?;
 			Ok::<_, Error>((rows, pending))
 		}

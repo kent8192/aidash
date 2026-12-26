@@ -881,6 +881,25 @@ impl crate::store::Store {
 		bounds(self.pool.in_scope(scope), run).await
 	}
 
+	/// Poll only the pending attempt. The opening cursor still needs the latest first sequence.
+	pub(crate) async fn inference_pending(&self, scope: &TenancyScope, run: Uuid) -> Result<bool> {
+		// orm-query-exception: Project EXISTS on the tenancy-scoped native executor.
+		let pending = Query::select()
+			.expr(Expr::val(1))
+			.from(Alias::new(InferenceAttempt::table_name()))
+			.and_where(Expr::col("run_id").eq(Expr::cust("$1")))
+			.and_where(Expr::col("outcome").is_null())
+			.to_owned();
+		crate::database::native::query_scalar(
+			&Query::select()
+				.expr(Expr::exists(pending))
+				.to_string(PostgresQueryBuilder),
+		)
+		.bind(run)
+		.scalar_one(self.pool.in_scope(scope))
+		.await
+	}
+
 	pub(crate) async fn inference_run(&self, scope: &TenancyScope, run: Uuid) -> Result<RunTarget> {
 		target(self.pool.in_scope(scope), run).await
 	}
