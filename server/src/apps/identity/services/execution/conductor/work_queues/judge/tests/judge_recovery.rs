@@ -1747,10 +1747,33 @@ async fn a_closed_card_discards_its_waiting_judgment(
 	.unwrap();
 	tx.commit().await.unwrap();
 
-	rooted(async |outside| {
-		crate::apps::execution::repositories::settle::drain_all(outside, &fed, &scope, card).await
-	})
-	.await;
+	// A concurrent reader protects the same Thread against reopening. It
+	// should not prevent the Card Writer from discarding the judgment.
+	let mut reader = begin_apart(&fed.store, &scope).await;
+	lock_order::query_one(
+		&mut *reader,
+		LockResource::Threads,
+		vec![LockKey::Uuid(card)],
+		LockMode::Share,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(card)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+	tokio::time::timeout(
+		Duration::from_secs(10),
+		rooted(async |outside| {
+			crate::apps::execution::repositories::settle::drain_all(outside, &fed, &scope, card)
+				.await
+		}),
+	)
+	.await
+	.expect("discard must not wait for a shared Thread lock");
+	reader.rollback().await.unwrap();
 	let request = only_request(&fed.store, &scope, candidate.item_task_id)
 		.await
 		.unwrap();
