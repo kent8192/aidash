@@ -802,7 +802,10 @@ impl KubeTransport for Cluster {
 			}
 			let fenced = {
 				let mut wiped = self.wiped_clears.lock().unwrap();
-				if op == "clear_thread" {
+				if op == "wipe_thread" {
+					assert!(payload["ticket"].is_string());
+				}
+				if matches!(op, "clear_thread" | "wipe_thread") {
 					let counted = payload["clears"].as_u64();
 					*wiped = (*wiped).max(counted.expect("a wipe carries its count"));
 				}
@@ -819,7 +822,7 @@ impl KubeTransport for Cluster {
 					json!({"matches":[{"path":"a","line":1,"text":"needle"}],"truncated":false})
 				}
 				"usage" => json!({"bytes":2048}),
-				"clear_thread" => json!({"cleared":true}),
+				"clear_thread" | "wipe_thread" => json!({"cleared":true}),
 				_ => panic!("unexpected file operation {op}"),
 			};
 			if fenced {
