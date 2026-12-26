@@ -1582,6 +1582,21 @@ async fn record_pass_lineage(
 	.await
 }
 
+fn is_permanent_binding_unavailability(error: &Error) -> bool {
+	matches!(
+		error,
+		Error::NotFound(_)
+			| Error::ForbiddenBecause(_)
+			| Error::AuthorityRefused(_)
+			| Error::Refused(_)
+			| Error::ToolRefused(_)
+			| Error::TaskModel(_)
+			| Error::MediaRouteUnavailable { .. }
+			| Error::Invalid(_)
+			| Error::Unprocessable(_)
+	)
+}
+
 async fn image_reader_gap(
 	access: &mut Access,
 	f: &Federation,
@@ -1596,16 +1611,44 @@ async fn image_reader_gap(
 	let Some(binding) = binding else {
 		return Ok(Some(unavailable()));
 	};
-	let Some(agent) = crate::apps::registry::models::Definition::read_in_unlocked(
+	if let Err(error) =
+		crate::authorization::catalog::resolve(access, &binding.agent, "agent", "agent.execute")
+			.await
+	{
+		if is_permanent_binding_unavailability(&error) {
+			return Ok(Some(unavailable()));
+		}
+		return Err(error);
+	}
+	if let Some(selection) = &binding.model
+		&& let Err(error) = crate::authorization::catalog::resolve(
+			access,
+			&selection.model,
+			"model",
+			"registry.read",
+		)
+		.await
+	{
+		if is_permanent_binding_unavailability(&error) {
+			return Ok(Some(unavailable()));
+		}
+		return Err(error);
+	}
+	let agent = match crate::apps::registry::models::Definition::read_in_unlocked(
 		&mut **access.tx,
 		&binding.agent.id,
 		&binding.agent.version,
 	)
-	.await?
-	else {
-		return Ok(Some(unavailable()));
+	.await
+	{
+		Ok(Some(agent)) => agent,
+		Ok(None) => return Ok(Some(unavailable())),
+		Err(error) if is_permanent_binding_unavailability(&error) => {
+			return Ok(Some(unavailable()));
+		}
+		Err(error) => return Err(error),
 	};
-	let snapshot = super::bindings::snapshot_mode(
+	let snapshot = match super::bindings::snapshot_mode(
 		&mut access.tx,
 		&access.node_id,
 		&agent,
@@ -1614,7 +1657,14 @@ async fn image_reader_gap(
 		f.store.provider_credentials.is_some(),
 		binding.model.as_ref(),
 	)
-	.await?;
+	.await
+	{
+		Ok(snapshot) => snapshot,
+		Err(error) if is_permanent_binding_unavailability(&error) => {
+			return Ok(Some(unavailable()));
+		}
+		Err(error) => return Err(error),
+	};
 	if !snapshot.model_reads_page_images() {
 		return Ok(Some(unavailable()));
 	}
