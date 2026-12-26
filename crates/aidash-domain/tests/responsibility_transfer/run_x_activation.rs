@@ -363,7 +363,7 @@ impl Model for RunActivationModel {
 					return Some(w);
 				}
 				let run_slot = w.to_run_slot();
-				match evaluate_scheduling(&run_slot.scheduling(), now, false) {
+				match evaluate_scheduling(&run_slot.scheduling(), now) {
 					SchedulingDecision::ClaimableNow if !lease_live => {
 						let tok = w.next_token;
 						w.next_token += 1;

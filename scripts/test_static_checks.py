@@ -1072,6 +1072,22 @@ class RunnerImageSourceTests(unittest.TestCase):
         [error] = static_checks.check_runner_image_sources(self.tree.root)
         self.assertIn("also matches ['another_probe.py']", error)
 
+    def test_sandbox_installs_the_selected_probe_at_the_runner_path(self):
+        dockerfile = (self.tree.root / "runner/Dockerfile").read_text()
+        copy = "COPY runner/[ap]*robe.py /opt/aidash/"
+        install = dockerfile.split(copy, 1)[1].strip().splitlines()
+        command = next(line for line in install if not line.startswith("#"))
+        prefix = "RUN cd /opt/aidash && "
+        self.assertTrue(command.startswith(prefix))
+        runner = (ROOT / "runner/crates/aidash-runner/src/admission.rs").read_text()
+        self.assertIn('"/opt/aidash/probe.py"', runner)
+        for names in [("probe.py",), ("admission_probe.py",), ("probe.py", "admission_probe.py")]:
+            with self.subTest(names=names), tempfile.TemporaryDirectory() as directory:
+                for name in names:
+                    (Path(directory) / name).write_text(name)
+                subprocess.run(["sh", "-ec", command[len(prefix):]], cwd=directory, check=True)
+                self.assertEqual((Path(directory) / "probe.py").read_text(), names[-1])
+
     def test_the_trusted_images_take_only_their_own_files(self):
         self.tree.write("runner/install.py", "")
         enrol = "COPY runner/workload_enrol.py /opt/aidash/"
@@ -3980,7 +3996,7 @@ class RunLifecycleWritesTests(unittest.TestCase):
             "NEW.control_source := 'system';\n",
         )
         tree.write(
-            "server/migrations/execution/sql/forward/0336_explicit_run_control_provenance.sql",
+            "server/migrations/execution/sql/forward/0338_explicit_run_control_provenance.sql",
             "IF NEW.control_revision < OLD.control_revision THEN RAISE EXCEPTION 'bad'; END IF;\n",
         )
         tree.commit()

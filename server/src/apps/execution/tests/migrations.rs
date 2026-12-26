@@ -382,6 +382,9 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0333_drive_job_staging"),
 	("execution", "0334_drive_job_staging_state"),
 	("execution", "0335_journal_maintenance"),
+	("execution", "0336_cancelled_failure_delivery_backoff"),
+	("execution", "0337_pod_heartbeats"),
+	("execution", "0338_explicit_run_control_provenance"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -683,6 +686,9 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0333_drive_job_staging"),
 	("execution", "0334_drive_job_staging_state"),
 	("execution", "0335_journal_maintenance"),
+	("execution", "0336_cancelled_failure_delivery_backoff"),
+	("execution", "0337_pod_heartbeats"),
+	("execution", "0338_explicit_run_control_provenance"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -780,6 +786,8 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0199_provider_credential_claims_state"),
 	("identity", "0201_journal_retention"),
 	("identity", "0202_tenant_home_local"),
+	("identity", "0203_decision_counts_state"),
+	("identity", "0204_relay_runs"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -1029,6 +1037,9 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0333_drive_job_staging"),
 	("execution", "0334_drive_job_staging_state"),
 	("execution", "0335_journal_maintenance"),
+	("execution", "0336_cancelled_failure_delivery_backoff"),
+	("execution", "0337_pod_heartbeats"),
+	("execution", "0338_explicit_run_control_provenance"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -1111,6 +1122,7 @@ async fn reverse_task_executions(
 		"0088_retire_legacy_hindsight",
 		"0089_retire_legacy_hindsight_state",
 		"0090_repair_retired_memory_provenance",
+		"0091_drive_index_relations",
 	] {
 		renamed.push(migration_in(&history, "knowledge", name));
 	}
@@ -1157,9 +1169,7 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0085_memory_hint_sources"),
 	("knowledge", "0086_memory_reconciliation"),
 	("knowledge", "0087_memory_reconciliation_state"),
-	("knowledge", "0088_retire_legacy_hindsight"),
-	("knowledge", "0089_retire_legacy_hindsight_state"),
-	("knowledge", "0090_repair_retired_memory_provenance"),
+	// Later retirement steps are appended after the execution chain in rollback order.
 ];
 
 async fn history_size() -> usize {
@@ -3076,6 +3086,9 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_explicit_run_control_provenance"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -3634,6 +3647,33 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 	if apply_schema {
 		// A logical checkpoint must retain the live activation lookup in PostgreSQL.
 		let pool = fixture.connection.clone().into_postgres().unwrap();
+		// Model-only changes must preserve the guards on the physical tables.
+		for (table, constraint) in [
+			("authorization_decision_counts", "decision_counts_valid"),
+			(
+				"authorization_decision_counts",
+				"decision_counts_increment_key",
+			),
+			(
+				"authorization_decision_counts",
+				"decision_counts_tenant_root_fkey",
+			),
+			("drive_index_inputs", "drive_index_inputs_build_id_fkey"),
+			("drive_index_parts", "drive_index_parts_input_id_fkey"),
+		] {
+			let lookup = Query::select()
+				.column("constraint_name")
+				.from((
+					Alias::new("information_schema"),
+					Alias::new("table_constraints"),
+				))
+				.and_where(Expr::col("table_schema").eq("public"))
+				.and_where(Expr::col("table_name").eq(table))
+				.and_where(Expr::col("constraint_name").eq(constraint))
+				.to_string(PostgresQueryBuilder);
+			let found: String = sqlx::query_scalar(&lookup).fetch_one(&pool).await.unwrap();
+			assert_eq!(found, constraint);
+		}
 		let query = Query::select()
 			.column(Alias::new("indexdef"))
 			.from((Alias::new("pg_catalog"), Alias::new("pg_indexes")))
@@ -4265,6 +4305,7 @@ async fn image_policy_migrations_reverse_safely(#[future] fresh_database: Migrat
 		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
 	// The retirement dropped tables that the reversals below read (#1981).
 	for name in [
+		"0091_drive_index_relations",
 		"0090_repair_retired_memory_provenance",
 		"0089_retire_legacy_hindsight_state",
 		"0088_retire_legacy_hindsight",
@@ -4968,7 +5009,9 @@ async fn blob_deletion_fencing_round_trips_and_refuses_an_undrained_downgrade(
 		unbound.to_string().contains("core_blob_uploads_staging"),
 		"a generation comes with its digest: {unbound}"
 	);
-	let tus_without_transfer = insert_upload(Some("tus"), None, false).await.unwrap_err();
+	let tus_without_transfer = insert_upload(Some("tus"), Some(4), false)
+		.await
+		.unwrap_err();
 	assert!(
 		tus_without_transfer
 			.to_string()
@@ -5963,6 +6006,9 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_explicit_run_control_provenance"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9830,6 +9876,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_explicit_run_control_provenance"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -10130,6 +10179,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_explicit_run_control_provenance"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -10438,6 +10490,9 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_explicit_run_control_provenance"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -11024,6 +11079,7 @@ async fn retiring_legacy_memory_keeps_dreaming_work_and_agent_choices(
 			("knowledge", "0088_retire_legacy_hindsight"),
 			("knowledge", "0089_retire_legacy_hindsight_state"),
 			("knowledge", "0090_repair_retired_memory_provenance"),
+			("knowledge", "0091_drive_index_relations"),
 			("registry", "0136_retire_memory_tools"),
 			("registry", "0137_retire_memory_providers_and_normalization"),
 		])
@@ -11173,6 +11229,7 @@ async fn retired_memory_closeout_upgrades_already_migrated_database_and_repairs_
 	fixture
 		.migrate_excluding(&[
 			("knowledge", "0090_repair_retired_memory_provenance"),
+			("knowledge", "0091_drive_index_relations"),
 			("registry", "0137_retire_memory_providers_and_normalization"),
 		])
 		.await;
@@ -11697,6 +11754,9 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_explicit_run_control_provenance"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -11902,6 +11962,9 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_explicit_run_control_provenance"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -12139,6 +12202,9 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_explicit_run_control_provenance"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -12321,6 +12387,9 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_explicit_run_control_provenance"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -12627,6 +12696,9 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_explicit_run_control_provenance"),
 		])
 		.await;
 
@@ -12836,6 +12908,9 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_explicit_run_control_provenance"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -13583,6 +13658,9 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_explicit_run_control_provenance"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -13891,6 +13969,33 @@ async fn provider_usage_rollback_keeps_usage_and_refuses_records_without_estimat
 		.unwrap();
 		tx.commit().await.unwrap();
 	}
+	// Both usage records belong to the same open Stint.
+	let stint = Uuid::new_v4();
+	let insert = Query::insert()
+		.into_table(Alias::new("stints"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"run_id",
+				"agent_id",
+				"agent_version",
+				"node",
+				"started_at",
+			]
+			.map(Alias::new),
+		)
+		.values_panic::<_, reinhardt::query::Value>([
+			stint.into(),
+			tenant.into(),
+			run.into(),
+			"agent".into(),
+			"1".into(),
+			node.clone().into(),
+			chrono::Utc::now().into(),
+		])
+		.to_string(PostgresQueryBuilder);
+	fixture.connection.execute(&insert, vec![]).await.unwrap();
 	sqlx::query(
 		"INSERT INTO inference_usage
 		 (attempt_id, tenant, run_id, lease_token, response_epoch, model_id, model_version,
@@ -14455,51 +14560,27 @@ async fn unrecorded_calls_backfill_only_ended_runs_and_reverse(
 		found
 	};
 
-	// Act
-	fixture.migrate().await;
-
-	// Assert
+	// Apply just the two invocation migrations. Later Task Layer migrations
+	// remove columns required by the reverse of 0252.
+	let source = FilesystemSource::new(fixture.directory.path().join("migrations"));
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
+	let data = source
+		.get_migration("execution", "0250_invocation_unrecorded")
+		.await
+		.unwrap();
+	let state = source
+		.get_migration("execution", "0251_invocation_unrecorded_state")
+		.await
+		.unwrap();
+	executor
+		.apply_migrations(&[data.clone(), state.clone()])
+		.await
+		.unwrap();
 	assert_eq!(
 		statuses(pool.clone(), keys.clone()).await,
 		["UNRECORDED", "STARTED"]
 	);
-
-	// Act: roll 0243 back.
-	let source = FilesystemSource::new(fixture.directory.path().join("migrations"));
-	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
-	executor
-		.rollback_migrations(&[
-			source
-				.get_migration("execution", "0256_subnode_journal")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0255_task_capacity_wait_kind")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0254_task_pod_reservation")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0253_inference_attempt_throttle")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0252_task_layer_unsaved")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0251_invocation_unrecorded_state")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0250_invocation_unrecorded")
-				.await
-				.unwrap(),
-		])
-		.await
-		.unwrap();
+	executor.rollback_migrations(&[state, data]).await.unwrap();
 
 	// Assert
 	assert_eq!(statuses(pool, keys).await, ["STARTED", "STARTED"]);
@@ -15874,6 +15955,7 @@ async fn placement_downgrade_requires_drain_and_old_command_submission_is_fenced
 					"title",
 					"description",
 					"status",
+					"owner",
 					"revision",
 					"created_by",
 				])
@@ -15884,6 +15966,7 @@ async fn placement_downgrade_requires_drain_and_old_command_submission_is_fenced
 					Expr::value("Placement"),
 					Expr::value("Resume"),
 					Expr::value("RUNNING"),
+					Expr::value("agent"),
 					Expr::value(1_i64),
 					Expr::value("alice"),
 				]);
@@ -16318,6 +16401,8 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 	fixture
 		.migrate_excluding(&[("execution", "0310_run_causes")])
 		.await;
+	fixture.tenant_root("acme").await;
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
 	let pool = fixture.connection.clone().into_postgres().unwrap();
 	let budget = "Egress Budget Hard Limit reached; raise the limit, then resume the Run";
 	let rows = [
@@ -16382,7 +16467,7 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 				"acme".into(),
 				Uuid::new_v4().into(),
 				Uuid::new_v4().into(),
-				"acme".into(),
+				node.clone().into(),
 				"aidash://migration/acme".into(),
 				"agent".into(),
 				"1".into(),
@@ -16918,6 +17003,7 @@ async fn card_judge_requests_migration_applies_enforces_rls_uniqueness_and_rolls
 					"title",
 					"description",
 					"status",
+					"owner",
 					"revision",
 					"created_by",
 				])
@@ -16928,6 +17014,7 @@ async fn card_judge_requests_migration_applies_enforces_rls_uniqueness_and_rolls
 					"Judge item".into(),
 					"Item task".into(),
 					"RUNNING".into(),
+					"agent".into(),
 					1_i64.into(),
 					"alice".into(),
 				]);
@@ -17298,7 +17385,7 @@ async fn explicit_run_control_provenance_migration_enforces_monotonic_revision_a
 ) {
 	let fixture = fresh_database.await;
 	fixture
-		.migrate_excluding(&[("execution", "0336_explicit_run_control_provenance")])
+		.migrate_excluding(&[("execution", "0338_explicit_run_control_provenance")])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
 	let history =
@@ -17311,7 +17398,7 @@ async fn explicit_run_control_provenance_migration_enforces_monotonic_revision_a
 	let target = migration_in(
 		&history,
 		"execution",
-		"0336_explicit_run_control_provenance",
+		"0338_explicit_run_control_provenance",
 	);
 
 	let tenant = "acme";
@@ -17445,7 +17532,7 @@ async fn explicit_run_control_provenance_migration_enforces_monotonic_revision_a
 		tx.commit().await.unwrap();
 	}
 
-	// Apply forward migration 0336.
+	// Apply forward migration 0338.
 	fixture.migrate().await;
 
 	// Implicit control update without incrementing control_revision is rejected.
@@ -17807,5 +17894,188 @@ async fn lineage_reversal_refuses_while_corrections_of_closed_threads_or_taints_
 	assert_eq!(
 		constraint_definition(&pool, "tasks_content").await,
 		upgraded
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn pod_heartbeats_physical_keys_and_rollback_preserve_timestamps(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	let space = fixture.scratch_space("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+
+	// Physical unique key, composite FK, and forced RLS must all exist after apply.
+	let unique_key = constraint_definition(&pool, "execution_task_pods_heartbeat_key").await;
+	assert!(
+		unique_key.contains("UNIQUE (tenant, scratch_space_id, id)"),
+		"{unique_key}"
+	);
+	let pod_fk = constraint_definition(&pool, "execution_pod_heartbeats_pod_fk").await;
+	assert!(
+		pod_fk.contains("FOREIGN KEY (tenant, scratch_space_id, pod_id)"),
+		"{pod_fk}"
+	);
+	let rls: (bool, bool) = sqlx::query_as(
+		"SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = 'execution_pod_heartbeats'::regclass",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(rls, (true, true));
+
+	// Seed a running Pod attached to a Layer; the trigger prepares its heartbeat row.
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let (thread, task, base, layer, pod) = (
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+	);
+	let earlier = chrono::Utc::now() - chrono::Duration::seconds(60);
+	let renewed_observed = chrono::Utc::now() + chrono::Duration::seconds(30);
+	let renewed_lease = chrono::Utc::now() + chrono::Duration::seconds(90);
+	{
+		let mut tx = aidash_server::database::native::Pool::from(pool.clone())
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Threads,
+			aidash_server::database::lock_order::LockKey::Uuid(thread),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"node",
+							"title",
+							"revision",
+							"scratch_space_id",
+							"created_by",
+						]
+						.map(reinhardt::query::Alias::new),
+					)
+					.values_panic([
+						reinhardt::query::Expr::value(thread),
+						reinhardt::query::Expr::value("acme"),
+						reinhardt::query::Expr::value(node.as_str()),
+						reinhardt::query::Expr::value("HB"),
+						reinhardt::query::Expr::value(1_i64),
+						reinhardt::query::Expr::value(space),
+						reinhardt::query::Expr::value("alice"),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			aidash_server::database::lock_order::LockKey::Uuid(task),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"thread_id",
+							"title",
+							"description",
+							"status",
+							"owner",
+							"revision",
+							"created_by",
+						]
+						.map(reinhardt::query::Alias::new),
+					)
+					.values_panic([
+						reinhardt::query::Expr::value(task),
+						reinhardt::query::Expr::value("acme"),
+						reinhardt::query::Expr::value(thread),
+						reinhardt::query::Expr::value("HB"),
+						reinhardt::query::Expr::value("Fixture"),
+						reinhardt::query::Expr::value("RUNNING"),
+						reinhardt::query::Expr::value("agent"),
+						reinhardt::query::Expr::value(1_i64),
+						reinhardt::query::Expr::value("alice"),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		aidash_server::database::native::query("INSERT INTO execution_space_base_versions (id,tenant,scratch_space_id,digest,manifest_bytes,is_current,created_at) VALUES ($1,'acme',$2,$3,0,true,now())")
+			.bind(base).bind(space).bind(format!("sha256:{}", "ab".repeat(32))).execute(&mut *tx).await.unwrap();
+		aidash_server::database::native::query("INSERT INTO execution_task_layers (id,tenant,scratch_space_id,task_id,task_generation,base_version_id,storage_bytes,last_active_at) VALUES ($1,'acme',$2,$3,1,$4,21474836480,$5)")
+			.bind(layer).bind(space).bind(task).bind(base).bind(earlier).execute(&mut *tx).await.unwrap();
+		aidash_server::database::native::query("INSERT INTO execution_task_pods (id,tenant,scratch_space_id,layer_id,task_id,generation,state,image,cpu_millis,memory_bytes,storage_bytes,last_active_at,lease_expires_at) VALUES ($1,'acme',$2,$3,$4,1,'running','runner:test',1000,1073741824,21474836480,$5,$5)")
+			.bind(pod).bind(space).bind(layer).bind(task).bind(earlier).execute(&mut *tx).await.unwrap();
+		aidash_server::database::native::query(
+			"UPDATE execution_pod_heartbeats SET observed_at = $2, lease_expires_at = $3 WHERE pod_id = $1",
+		)
+		.bind(pod)
+		.bind(renewed_observed)
+		.bind(renewed_lease)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	// Roll back 0337_pod_heartbeats: timestamps must fold into execution_task_pods and
+	// execution_task_layers and the physical unique key must be dropped cleanly.
+	let source = FilesystemSource::new(fixture.directory.path().join("migrations"));
+	let migration = source
+		.get_migration("execution", "0337_pod_heartbeats")
+		.await
+		.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(source.all_migrations().await.unwrap());
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+
+	let (pod_active, pod_lease): (
+		chrono::DateTime<chrono::Utc>,
+		Option<chrono::DateTime<chrono::Utc>>,
+	) = sqlx::query_as(
+		"SELECT last_active_at, lease_expires_at FROM execution_task_pods WHERE id = $1",
+	)
+	.bind(pod)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	let layer_active: chrono::DateTime<chrono::Utc> =
+		sqlx::query_scalar("SELECT last_active_at FROM execution_task_layers WHERE id = $1")
+			.bind(layer)
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert_eq!(pod_active.timestamp(), renewed_observed.timestamp());
+	assert_eq!(pod_lease.unwrap().timestamp(), renewed_lease.timestamp());
+	assert_eq!(layer_active.timestamp(), renewed_observed.timestamp());
+	let remaining_key: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM pg_constraint WHERE conname = 'execution_task_pods_heartbeat_key'",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(remaining_key, 0);
+
+	// Re-apply 0337_pod_heartbeats cleanly at the combined head.
+	executor.apply_migrations(&[migration]).await.unwrap();
+	assert!(
+		constraint_definition(&pool, "execution_task_pods_heartbeat_key")
+			.await
+			.contains("UNIQUE (tenant, scratch_space_id, id)")
 	);
 }

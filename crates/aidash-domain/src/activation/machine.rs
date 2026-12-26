@@ -354,33 +354,19 @@ pub enum SchedulingDecision {
 pub fn evaluate_scheduling(
 	scheduling: &SchedulingContract,
 	now: DateTime<Utc>,
-	run_cancelled: bool,
 ) -> SchedulingDecision {
 	match scheduling {
 		SchedulingContract::CardWriter { request_id } => SchedulingDecision::CardWriterOwned {
 			request_id: *request_id,
 		},
-		SchedulingContract::None => {
-			if run_cancelled {
-				SchedulingDecision::ClaimableNow
-			} else {
-				SchedulingDecision::DeferUntil(None)
-			}
-		}
+		SchedulingContract::None => SchedulingDecision::DeferUntil(None),
 		SchedulingContract::WorkerNow => SchedulingDecision::ClaimableNow,
-		SchedulingContract::Deadline { wake_at } => {
-			if *wake_at <= now || run_cancelled {
-				SchedulingDecision::ClaimableNow
-			} else {
-				SchedulingDecision::DeferUntil(Some(*wake_at))
-			}
+		SchedulingContract::Deadline { wake_at } if *wake_at <= now => {
+			SchedulingDecision::ClaimableNow
 		}
+		SchedulingContract::Deadline { wake_at } => SchedulingDecision::DeferUntil(Some(*wake_at)),
 		SchedulingContract::Activation(trigger) => {
-			if run_cancelled {
-				SchedulingDecision::ClaimableNow
-			} else {
-				SchedulingDecision::CheckTrigger(trigger.clone())
-			}
+			SchedulingDecision::CheckTrigger(trigger.clone())
 		}
 	}
 }

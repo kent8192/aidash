@@ -180,19 +180,15 @@ fn activation_connects_to_scheduling_contract() {
 	let t0 = now();
 	let req = Uuid::from_u128(9);
 	assert_eq!(
-		evaluate_scheduling(
-			&SchedulingContract::CardWriter { request_id: req },
-			t0,
-			true
-		),
+		evaluate_scheduling(&SchedulingContract::CardWriter { request_id: req }, t0),
 		SchedulingDecision::CardWriterOwned { request_id: req }
 	);
 	assert_eq!(
-		evaluate_scheduling(&SchedulingContract::None, t0, false),
+		evaluate_scheduling(&SchedulingContract::None, t0),
 		SchedulingDecision::DeferUntil(None)
 	);
 	assert_eq!(
-		evaluate_scheduling(&SchedulingContract::None, t0, true),
+		evaluate_scheduling(&SchedulingContract::WorkerNow, t0),
 		SchedulingDecision::ClaimableNow
 	);
 	assert_eq!(
@@ -200,16 +196,14 @@ fn activation_connects_to_scheduling_contract() {
 			&SchedulingContract::Deadline {
 				wake_at: t0 + Duration::seconds(5)
 			},
-			t0,
-			false
+			t0
 		),
 		SchedulingDecision::DeferUntil(Some(t0 + Duration::seconds(5)))
 	);
 	assert!(matches!(
 		evaluate_scheduling(
 			&SchedulingContract::Activation(ActivationTrigger::Reconciliation { request_id: req }),
-			t0,
-			false
+			t0
 		),
 		SchedulingDecision::CheckTrigger(_)
 	));
@@ -304,6 +298,45 @@ fn settle_request_retries_then_gives_up_or_hands_back() {
 			mark_failed: true,
 		}
 	);
+}
+
+#[test]
+fn cancellation_expedites_only_the_first_failure_delivery() {
+	let t0 = now();
+	let due = t0 + Duration::seconds(10);
+	for error in [None, Some("retry".to_owned())] {
+		let first = error.is_none();
+		let slot = FailureDeliverySlot::from_settlement(
+			SettlementContract::AwaitingFailureDelivery {
+				target: FailureTarget::Failed,
+				terminal_cause: Some(TerminalKind::HarnessFailure),
+			},
+			Uuid::from_u128(99),
+			RunControl::Cancelled,
+			ControlSource::System,
+			due,
+			error,
+			None,
+		)
+		.unwrap();
+		let claim = |slot, at| {
+			failure_delivery_next(
+				slot,
+				FailureDeliveryEvent::Claim {
+					worker: Uuid::from_u128(301),
+					lease_until: due + Duration::seconds(30),
+					run_control: RunControl::Cancelled,
+				},
+				at,
+			)
+		};
+		assert_eq!(claim(slot.clone(), t0).is_ok(), first);
+		let cancelled = failure_delivery_next(slot, FailureDeliveryEvent::CancelRequested, t0)
+			.unwrap()
+			.slot;
+		assert_eq!(claim(cancelled.clone(), t0).is_ok(), first);
+		assert!(claim(cancelled, due).is_ok());
+	}
 }
 
 #[test]

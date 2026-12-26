@@ -1424,6 +1424,383 @@ async fn a_rejected_attachment_and_trailing_text_retry_the_attachment_alone() {
 }
 
 #[tokio::test]
+async fn payload_413_retries_single_first_message_when_half_prefix_is_larger() {
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	struct SpyTool(Arc<AtomicUsize>);
+	#[async_trait]
+	impl ExecutionTool for SpyTool {
+		fn agent_result(
+			&self,
+			receipt: Value,
+			replay_safe: bool,
+		) -> aidash_domain::agent_result::AgentResult {
+			crate::agent::test_receipts::read(receipt, replay_safe)
+		}
+		fn specification(&self) -> aidash_domain::provider::ToolSpec {
+			aidash_domain::provider::ToolSpec {
+				name: "spy_tool".into(),
+				description: "spy".into(),
+				parameters: json!({"type": "object"}),
+			}
+		}
+		fn contract(&self) -> aidash_domain::tool::ToolContract {
+			use aidash_domain::tool::{
+				Concurrency, Continuation, DisclosureBoundary, ToolAuthorization, ToolBehavior,
+				ToolContract, ToolEffect, ToolIdentity, ToolReach,
+			};
+			ToolContract {
+				provider_owned: false,
+				identity: ToolIdentity::Builtin("builtin:spy_tool".into()),
+				authorization: ToolAuthorization {
+					flag: None,
+					core: None,
+					requirements: vec![],
+				},
+				behavior: ToolBehavior {
+					connection_request: false,
+					effect: ToolEffect::ReadOnly,
+					fitting: None,
+					continuation: Continuation::Ordinary,
+					catch_up: false,
+					media_pending: false,
+					yields_model_media: false,
+					tool_call_approval: false,
+					read_only_operation: false,
+					concurrency: Concurrency::Sequential,
+					exposure_update: false,
+					authority_change: false,
+				},
+				disclosure: DisclosureBoundary::Local,
+				reach: ToolReach::ReceiverMaterial,
+			}
+		}
+		fn replay_safe(&self) -> bool {
+			true
+		}
+		async fn invoke(
+			&self,
+			_: &mut aidash_application::OutsideTx,
+			_: &Run,
+			_: Value,
+			_: &str,
+		) -> Result<Value> {
+			self.0.fetch_add(1, Ordering::SeqCst);
+			Ok(json!({"status": "completed"}))
+		}
+	}
+
+	let (mut run, backend) = fixture_run(vec![]);
+	let tool_invocations = Arc::new(AtomicUsize::new(0));
+	backend.0.tools_map.lock().unwrap().insert(
+		"spy_tool".into(),
+		Arc::new(SpyTool(tool_invocations.clone())),
+	);
+
+	// 8 human messages: image on seq 1, substantial text on seq 2..=4, tiny text on seq 5..=8.
+	// Dropping only seq 5..=8 (half-prefix n=4) saves fewer bytes than the media-intake
+	// instruction added on retry, whereas first-only (n=1) is strictly smaller on the wire.
+	for seq in 1..=8_i64 {
+		let id = Uuid::new_v4();
+		let content = match seq {
+			1 => "m1".to_owned(),
+			2..=4 => format!("m{seq}:{}", "x".repeat(220)),
+			_ => format!("m{seq}"),
+		};
+		backend.0.inputs.lock().unwrap().push(RunInput {
+			seq,
+			sender: "human".into(),
+			content,
+			idempotency_key: id.to_string(),
+			message_id: Some(id),
+			reference_only: false,
+			is_data: false,
+		});
+		if seq == 1 {
+			backend.0.human_images.lock().unwrap().insert(
+				id,
+				MediaReference {
+					selection: ModelMedia::ThreadAttachment(
+						aidash_domain::media::ThreadAttachmentSelection {
+							attachment_id: Uuid::new_v4(),
+							message_id: id,
+							expected_digest: "fixture".into(),
+							wav: false,
+						},
+					),
+					name: "human-1.png".into(),
+					audio: false,
+					unavailable: false,
+					format: None,
+				},
+			);
+		}
+	}
+
+	backend
+		.0
+		.infer_outcomes
+		.lock()
+		.unwrap()
+		.push_back(Err(Error::ProviderInputTooLarge {
+			status: 413,
+			reason: "payload too large".into(),
+		}));
+	backend
+		.0
+		.infer_outcomes
+		.lock()
+		.unwrap()
+		.push_back(Ok(ModelResponse {
+			text: "Observed image from message 1".into(),
+			tool_calls: vec![ToolCall {
+				id: "interim-call".into(),
+				name: "spy_tool".into(),
+				arguments: json!({}),
+			}],
+			input_tokens: 100,
+			output_tokens: 10,
+			usage_complete: true,
+			reported: ReportedUsage {
+				input_tokens: Some(100),
+				output_tokens: Some(10),
+				..Default::default()
+			},
+			..Default::default()
+		}));
+	let token = run.lease_owner.unwrap();
+
+	// Step 1: 8-message batch is rejected with HTTP 413; nothing advances and no tools run.
+	advance(&backend, &mut run, token).await.unwrap();
+	assert_eq!(run.observed_input_seq, 0);
+	assert_eq!(run.context.media_inferred_seq, 0);
+	assert_eq!(tool_invocations.load(Ordering::SeqCst), 0);
+
+	// Step 2: retry plans the single first human message (seq 1 + image) and succeeds,
+	// advancing only seq 1 without executing any tool effects even if the interim response
+	// returned a tool call.
+	advance(&backend, &mut run, token).await.unwrap();
+	assert_eq!(run.observed_input_seq, 1);
+	assert_eq!(run.context.media_inferred_seq, 1);
+	assert!(run.state.tool().unwrap().deferred_human_media);
+	assert_eq!(tool_invocations.load(Ordering::SeqCst), 0);
+
+	// Subsequent turns handle MediaDeferred (still no tool execution) and deliver
+	// the deferred suffix (seq 2..=8) once and in order.
+	for _ in 0..8 {
+		advance(&backend, &mut run, token).await.unwrap();
+		if run.observed_input_seq == 8 {
+			break;
+		}
+	}
+	assert_eq!(run.observed_input_seq, 8);
+	assert_eq!(run.context.media_inferred_seq, 8);
+	assert!(run.context.media_replay.omitted.is_empty());
+	assert_eq!(tool_invocations.load(Ordering::SeqCst), 0);
+
+	let requests = backend.0.requests.lock().unwrap();
+	let evidence_batches = |req: &ModelRequest| -> Vec<Vec<i64>> {
+		let aidash_domain::provider::ModelContext::Native(native) = &req.context else {
+			panic!("expected Native context");
+		};
+		native
+			.history
+			.iter()
+			.filter_map(|msg| match msg {
+				aidash_domain::projection::native::NativeMessage::Data { envelope, .. }
+					if envelope.source == aidash_domain::projection::native::Source::Evidence =>
+				{
+					envelope.content["run_messages"].as_array().map(|arr| {
+						arr.iter()
+							.filter_map(|m| m["seq"].as_i64())
+							.collect::<Vec<_>>()
+					})
+				}
+				_ => None,
+			})
+			.collect()
+	};
+	let images = |req: &ModelRequest| -> Vec<u8> {
+		req.content_parts
+			.iter()
+			.filter_map(|p| match p {
+				ContentPart::Image { bytes, .. } if bytes.len() == 1024 => Some(bytes[0]),
+				_ => None,
+			})
+			.collect()
+	};
+	let wire_len =
+		|req: &ModelRequest| -> usize { serde_json::to_vec(&req.input_body()).unwrap().len() };
+
+	assert_eq!(requests.len(), 3);
+	assert_eq!(
+		evidence_batches(&requests[0]),
+		vec![vec![1, 2, 3, 4, 5, 6, 7, 8]]
+	);
+	assert_eq!(images(&requests[0]), [1]);
+	assert_eq!(evidence_batches(&requests[1]), vec![vec![1]]);
+	assert_eq!(images(&requests[1]), [1]);
+
+	// Build the actual rendered half-prefix (n=4) request from the real retry request
+	// (including its real media-intake StepState harness envelope) and seq 1..=4 from
+	// requests[0], proving on both projection_bytes() and provider wire bytes that:
+	//   first-only retry (n=1) < rejected 8-message request (n=8) < half-prefix (n=4).
+	let first_four_entries = {
+		let aidash_domain::provider::ModelContext::Native(native0) = &requests[0].context else {
+			panic!("expected Native context");
+		};
+		native0
+			.history
+			.iter()
+			.find_map(|msg| match msg {
+				aidash_domain::projection::native::NativeMessage::Data { envelope, .. }
+					if envelope.source == aidash_domain::projection::native::Source::Evidence =>
+				{
+					envelope.content["run_messages"]
+						.as_array()
+						.map(|arr| arr[..4].to_vec())
+				}
+				_ => None,
+			})
+			.expect("initial run_messages evidence")
+	};
+	let mut half_prefix_req = requests[1].clone();
+	let aidash_domain::provider::ModelContext::Native(native_half) = &mut half_prefix_req.context
+	else {
+		panic!("expected Native context");
+	};
+	for msg in &mut native_half.history {
+		if let aidash_domain::projection::native::NativeMessage::Data { envelope, .. } = msg
+			&& envelope.source == aidash_domain::projection::native::Source::Evidence
+			&& envelope.content.get("run_messages").is_some()
+		{
+			envelope.content["run_messages"] = Value::Array(first_four_entries.clone());
+		}
+	}
+
+	let full_proj = requests[0].projection_bytes();
+	let retry_proj = requests[1].projection_bytes();
+	let half_proj = half_prefix_req.projection_bytes();
+	assert!(
+		half_proj > full_proj,
+		"expected half-prefix projection ({half_proj} B) > rejected 8-message projection ({full_proj} B)"
+	);
+	assert!(
+		retry_proj < full_proj,
+		"expected first-only retry projection ({retry_proj} B) < rejected 8-message projection ({full_proj} B)"
+	);
+
+	let full_wire = wire_len(&requests[0]);
+	let retry_wire = wire_len(&requests[1]);
+	let half_wire = wire_len(&half_prefix_req);
+	assert!(
+		half_wire > full_wire,
+		"expected half-prefix wire ({half_wire} B) > rejected 8-message wire ({full_wire} B)"
+	);
+	assert!(
+		retry_wire < full_wire,
+		"expected first-only retry wire ({retry_wire} B) < rejected 8-message wire ({full_wire} B)"
+	);
+
+	// Suffix messages 2..=8 arrive once and in strict order after seq 1 is accepted.
+	assert_eq!(
+		evidence_batches(&requests[2]),
+		vec![vec![1], vec![2, 3, 4, 5, 6, 7, 8]]
+	);
+	assert!(images(&requests[2]).is_empty());
+}
+
+#[tokio::test]
+async fn context_overflow_still_halves_eight_message_batch_to_four() {
+	let (mut run, backend) = fixture_run(vec![]);
+	for seq in 1..=8_i64 {
+		let id = Uuid::new_v4();
+		backend.0.inputs.lock().unwrap().push(RunInput {
+			seq,
+			sender: "human".into(),
+			content: format!("See message {seq}: {}", "y".repeat(160)),
+			idempotency_key: id.to_string(),
+			message_id: Some(id),
+			reference_only: false,
+			is_data: false,
+		});
+		if seq == 1 {
+			backend.0.human_images.lock().unwrap().insert(
+				id,
+				MediaReference {
+					selection: ModelMedia::ThreadAttachment(
+						aidash_domain::media::ThreadAttachmentSelection {
+							attachment_id: Uuid::new_v4(),
+							message_id: id,
+							expected_digest: "fixture".into(),
+							wav: false,
+						},
+					),
+					name: "human-1.png".into(),
+					audio: false,
+					unavailable: false,
+					format: None,
+				},
+			);
+		}
+	}
+	backend
+		.0
+		.infer_outcomes
+		.lock()
+		.unwrap()
+		.push_back(Err(Error::ContextOverflow));
+	let token = run.lease_owner.unwrap();
+	for _ in 0..2 {
+		advance(&backend, &mut run, token).await.unwrap();
+	}
+	assert_eq!(run.observed_input_seq, 4);
+	assert_eq!(run.context.media_inferred_seq, 4);
+
+	for _ in 0..8 {
+		advance(&backend, &mut run, token).await.unwrap();
+		if run.observed_input_seq == 8 {
+			break;
+		}
+	}
+	assert_eq!(run.observed_input_seq, 8);
+	assert_eq!(run.context.media_inferred_seq, 8);
+
+	let requests = backend.0.requests.lock().unwrap();
+	let evidence_batches = |req: &ModelRequest| -> Vec<Vec<i64>> {
+		let aidash_domain::provider::ModelContext::Native(native) = &req.context else {
+			panic!("expected Native context");
+		};
+		native
+			.history
+			.iter()
+			.filter_map(|msg| match msg {
+				aidash_domain::projection::native::NativeMessage::Data { envelope, .. }
+					if envelope.source == aidash_domain::projection::native::Source::Evidence =>
+				{
+					envelope.content["run_messages"].as_array().map(|arr| {
+						arr.iter()
+							.filter_map(|m| m["seq"].as_i64())
+							.collect::<Vec<_>>()
+					})
+				}
+				_ => None,
+			})
+			.collect()
+	};
+	assert_eq!(requests.len(), 3);
+	assert_eq!(
+		evidence_batches(&requests[0]),
+		vec![vec![1, 2, 3, 4, 5, 6, 7, 8]]
+	);
+	assert_eq!(evidence_batches(&requests[1]), vec![vec![1, 2, 3, 4]]);
+	assert_eq!(
+		evidence_batches(&requests[2]),
+		vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8]]
+	);
+}
+
+#[tokio::test]
 async fn new_input_resets_recovery_and_keeps_the_full_pending_selection() {
 	let (mut run, backend) = twenty_pages();
 	let token = run.lease_owner.unwrap();

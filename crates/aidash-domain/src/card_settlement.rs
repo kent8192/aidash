@@ -507,7 +507,11 @@ pub fn failure_delivery_next(
 					slot.state
 				)));
 			};
-			if wake_at > now && run_control != RunControl::Cancelled {
+			if wake_at > now
+				&& !crate::run_state::failure_delivery_immediate(
+					run_control,
+					last_delivery_error.as_deref(),
+				) {
 				return Err(Error::Conflict(
 					"Failure Delivery retry deadline has not elapsed".into(),
 				));
@@ -659,20 +663,21 @@ pub fn failure_delivery_next(
 			effects.release_lease = Some(worker);
 		}
 		FailureDeliveryEvent::CancelRequested => match slot.state.clone() {
-			// A saved disposition precedes later control changes: cancellation
-			// accelerates eligibility without replacing the undelivered target.
+			// A repeated stop must not reset the backoff of a failed delivery.
 			FailureDeliveryState::Waiting {
 				target,
-				last_delivery_error,
+				last_delivery_error: None,
 				..
 			} => {
 				slot.state = FailureDeliveryState::Waiting {
 					target,
 					wake_at: now,
-					last_delivery_error,
+					last_delivery_error: None,
 				};
 			}
-			FailureDeliveryState::Claimed { .. } | FailureDeliveryState::Paused { .. } => {}
+			FailureDeliveryState::Waiting { .. }
+			| FailureDeliveryState::Claimed { .. }
+			| FailureDeliveryState::Paused { .. } => {}
 			FailureDeliveryState::Delivered { .. } => {
 				return Err(Error::Conflict("Failure Delivery already delivered".into()));
 			}

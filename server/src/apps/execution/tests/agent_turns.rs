@@ -399,7 +399,7 @@ async fn replaying_a_failed_completion_preserves_its_failure(
 	s.cleanup().await;
 }
 
-/// Three `not_yet` verdicts without a tool call between them stop the Run and
+/// Three `not_yet` verdicts with the same evidence stop the Run and
 /// ask a person: the Goal feedback was shown to the model each time. After the
 /// person answers, a `met` verdict completes the Task.
 #[rstest::rstest]
@@ -428,6 +428,8 @@ async fn three_not_yet_verdicts_ask_a_person_and_the_answer_lets_the_run_finish(
 	);
 	assert_eq!(s.working_calls(), 3, "{waiting:?}");
 	assert_eq!(s.judge_calls(), 3, "{waiting:?}");
+	let budget = waiting.context.goal_judging.budget.as_ref().unwrap();
+	assert_eq!((budget.stalled(), budget.total()), (3, 3));
 	let prompt = s.prompt(&waiting).await;
 	assert!(
 		prompt.contains("The Goal was judged not yet met three times"),
@@ -459,6 +461,9 @@ async fn three_not_yet_verdicts_ask_a_person_and_the_answer_lets_the_run_finish(
 	assert_eq!(finished.phase(), RunPhase::Completed, "{finished:?}");
 	assert_eq!(s.working_calls(), 4, "{finished:?}");
 	assert_eq!(s.judge_calls(), 4, "{finished:?}");
+	let budget = finished.context.goal_judging.budget.as_ref().unwrap();
+	assert_eq!((budget.stalled(), budget.total()), (0, 3));
+	assert!(finished.context.goal_judging.pending_goal_request.is_none());
 	let record = finished.context.goal_judging.last.as_ref().unwrap();
 	assert_eq!(record.judgment.verdict, Verdict::Met);
 	s.cleanup().await;
