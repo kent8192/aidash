@@ -63,6 +63,33 @@ pub struct GraphqlContext {
 	db_serial: Arc<Mutex<()>>,
 }
 
+impl GraphqlContext {
+	pub(crate) fn new(
+		federation: Federation,
+		identity: SubjectIdentity,
+		scope: AppCallerScope,
+		request_locale: Option<String>,
+	) -> Self {
+		let call_context = CallContext {
+			run_id: scope.run_id,
+			run_task_id: scope.run_task_id,
+			app_version_id: scope.app_version_id,
+			script_tool_version: scope.script_tool_version.clone(),
+			cause_event_id: None,
+			write_key: None,
+		};
+		Self {
+			store: federation.store.clone(),
+			federation,
+			identity,
+			scope,
+			call_context,
+			request_locale,
+			db_serial: Arc::new(Mutex::new(())),
+		}
+	}
+}
+
 fn map_app_error(err: Error) -> async_graphql::Error {
 	let code = match err {
 		Error::ForbiddenBecause(_) => "FORBIDDEN",
@@ -2529,23 +2556,7 @@ pub async fn graphql(
 		.get::<AppCallerScope>()
 		.unwrap_or_else(AppCallerScope::browser_session);
 	let request_locale = parse_accept_language(request.headers.get("accept-language"));
-	let call_context = CallContext {
-		run_id: scope.run_id,
-		run_task_id: scope.run_task_id,
-		app_version_id: scope.app_version_id,
-		script_tool_version: scope.script_tool_version.clone(),
-		cause_event_id: None,
-		write_key: None,
-	};
-	let gql_ctx = GraphqlContext {
-		store: f.store.clone(),
-		federation: f,
-		identity,
-		scope,
-		call_context,
-		request_locale,
-		db_serial: Arc::new(Mutex::new(())),
-	};
+	let gql_ctx = GraphqlContext::new(f, identity, scope, request_locale);
 	let is_mutation =
 		graphql_operation_is_mutation(&gql_request.query, gql_request.operation_name.as_deref());
 	let response = SCHEMA.execute(gql_request.data(gql_ctx)).await;
