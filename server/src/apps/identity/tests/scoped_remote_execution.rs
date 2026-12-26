@@ -7362,7 +7362,10 @@ async fn home_cancel_after_a_declaration_settles_the_receiver_without_a_completi
 	let declared = p.run().await;
 	assert_eq!(declared.phase(), aidash_domain::RunPhase::Thinking);
 	let declaration = declared.context.task_outcome.as_ref().unwrap();
-	assert_eq!(declaration.outcome, aidash_domain::goal::TaskOutcome::CouldNot);
+	assert_eq!(
+		declaration.outcome,
+		aidash_domain::goal::TaskOutcome::CouldNot
+	);
 	assert_eq!(declaration.reason.as_deref(), Some(reason));
 	assert!(declared.context.final_completion.is_none());
 	assert!(declared.context.final_settlement.is_none());
@@ -7450,7 +7453,13 @@ async fn home_cancel_after_a_declaration_settles_the_receiver_without_a_completi
 		.unwrap();
 		assert_eq!(
 			settlement,
-			(p.admission, attempt.as_uuid(), "cancelled".to_owned(), None, 1)
+			(
+				p.admission,
+				attempt.as_uuid(),
+				"cancelled".to_owned(),
+				None,
+				1
+			)
 		);
 	}
 	p.close().await;
