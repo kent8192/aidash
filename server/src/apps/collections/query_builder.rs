@@ -6,7 +6,7 @@ use super::models::RecordRow;
 use crate::{Error, Result};
 use aidash_domain::collections::{
 	AggregateOp, AggregateSpec, FieldCondition, FieldPath, FieldValueType, FilterExpr, GroupBySpec,
-	LookupOp, SortDirection, SortSpec, extract_path,
+	LookupOp, SortDirection, SortSpec,
 };
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
@@ -20,8 +20,10 @@ use reinhardt::db::orm::{
 		AggregateKind, JsonKeyPath, LabeledExpression, OrderedExpression, TypedExpression,
 	},
 };
+use reinhardt::query::{
+	Alias, Expr, NullOrdering, Order, PostgresQueryBuilder, QueryStatementBuilder,
+};
 use serde_json::{Map, Value, json};
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -592,11 +594,8 @@ pub(crate) fn compile_sort(spec: &SortSpec) -> Result<OrderedExpression<RecordRo
 
 /// Executes a filtered, sorted, paginated record query.
 ///
-/// Single-key sorting runs directly in PostgreSQL via `QuerySet::order_by`.
-/// Reinhardt `4660a68` implements `IntoOrderBy` only for a single
-/// `OrderedExpression`, so multi-key sorting filters in PostgreSQL via
-/// `JsonKeyPath` and performs stable nulls-last multi-key sorting plus
-/// pagination in Rust without dropping secondary keys.
+/// Project typed sort keys so PostgreSQL can order the entire result
+/// before returning only the requested page.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_record_query(
 	tx: &mut dyn TransactionExecutor,
@@ -630,82 +629,46 @@ pub(crate) async fn execute_record_query(
 			.map_err(framework)?;
 		return Ok((rows, total));
 	}
-	let mut rows = qs.all_with_executor(tx).await.map_err(framework)?;
-	rows.sort_by(|a, b| compare_record_rows(a, b, sort));
-	let page = rows.into_iter().skip(offset).take(limit).collect();
+	// QuerySet::order_by replaces the previous expression. Use its
+	// generated statement so all typed keys share the filter bindings.
+	let mut ordering = Vec::with_capacity(sort.len());
+	for (index, spec) in sort.iter().enumerate() {
+		let alias = format!("sort_key_{index}");
+		let path = json_key_path(&spec.field)?;
+		qs = match spec.value_type {
+			FieldValueType::Text => qs.select_expr(alias.clone(), path.as_text()),
+			FieldValueType::Number => qs.select_expr(alias.clone(), path.as_f64()),
+			FieldValueType::Integer => qs.select_expr(alias.clone(), path.as_i64()),
+			FieldValueType::Boolean => qs.select_expr(alias.clone(), path.as_bool()),
+			FieldValueType::Datetime => qs.select_expr(alias.clone(), path.as_timestamp()),
+		};
+		let order = match spec.direction {
+			SortDirection::Asc => Order::Asc,
+			SortDirection::Desc => Order::Desc,
+		};
+		ordering.push((alias, order));
+	}
+	let mut statement = qs.select_related_query().map_err(framework)?;
+	for (alias, order) in ordering {
+		statement.order_by_expr_with_nulls(
+			Expr::col(Alias::new(alias)),
+			order,
+			Some(NullOrdering::Last),
+		);
+	}
+	statement
+		.order_by("created_at", Order::Asc)
+		.order_by("id", Order::Asc)
+		.limit(limit as u64)
+		.offset(offset as u64);
+	let page = tx
+		.fetch_all_generated(statement.build(PostgresQueryBuilder), None)
+		.await
+		.map_err(framework)?
+		.into_iter()
+		.map(|row| serde_json::from_value::<RecordRow>(QueryRow::from_backend_row(row).data))
+		.collect::<serde_json::Result<Vec<_>>>()?;
 	Ok((page, total))
-}
-
-fn compare_record_rows(a: &RecordRow, b: &RecordRow, sort: &[SortSpec]) -> Ordering {
-	for spec in sort {
-		let va = extract_path(&a.data.0, &spec.field);
-		let vb = extract_path(&b.data.0, &spec.field);
-		let ord = compare_typed_nulls_last(va, vb, spec.value_type, spec.direction);
-		if ord != Ordering::Equal {
-			return ord;
-		}
-	}
-	a.created_at
-		.cmp(&b.created_at)
-		.then_with(|| a.id.cmp(&b.id))
-}
-
-fn compare_typed_nulls_last(
-	a: Option<&Value>,
-	b: Option<&Value>,
-	value_type: FieldValueType,
-	direction: SortDirection,
-) -> Ordering {
-	match (typed_ord_key(a, value_type), typed_ord_key(b, value_type)) {
-		(Some(ka), Some(kb)) => {
-			let base = ka.cmp_key(&kb);
-			match direction {
-				SortDirection::Asc => base,
-				SortDirection::Desc => base.reverse(),
-			}
-		}
-		(Some(_), None) => Ordering::Less,
-		(None, Some(_)) => Ordering::Greater,
-		(None, None) => Ordering::Equal,
-	}
-}
-
-enum OrdKey<'a> {
-	Text(&'a str),
-	Number(f64),
-	Integer(i64),
-	Bool(bool),
-	Datetime(DateTime<Utc>),
-}
-
-impl OrdKey<'_> {
-	fn cmp_key(&self, other: &Self) -> Ordering {
-		match (self, other) {
-			(Self::Text(a), Self::Text(b)) => a.cmp(b),
-			(Self::Number(a), Self::Number(b)) => a.total_cmp(b),
-			(Self::Integer(a), Self::Integer(b)) => a.cmp(b),
-			(Self::Bool(a), Self::Bool(b)) => a.cmp(b),
-			(Self::Datetime(a), Self::Datetime(b)) => a.cmp(b),
-			_ => Ordering::Equal,
-		}
-	}
-}
-
-fn typed_ord_key(value: Option<&Value>, value_type: FieldValueType) -> Option<OrdKey<'_>> {
-	let val = value?;
-	if val.is_null() {
-		return None;
-	}
-	match value_type {
-		FieldValueType::Text => val.as_str().map(OrdKey::Text),
-		FieldValueType::Number => val.as_f64().filter(|n| n.is_finite()).map(OrdKey::Number),
-		FieldValueType::Integer => val.as_i64().map(OrdKey::Integer),
-		FieldValueType::Boolean => val.as_bool().map(OrdKey::Bool),
-		FieldValueType::Datetime => val
-			.as_str()
-			.and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-			.map(|dt| OrdKey::Datetime(dt.with_timezone(&Utc))),
-	}
 }
 
 /// One aggregated row returned by [`execute_aggregate_query`].

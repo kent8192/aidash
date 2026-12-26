@@ -10,6 +10,12 @@ use aidash_domain::memory::{
 use serde_json::json;
 
 impl Fixture {
+	pub(super) async fn memory_remote_grant(&self, node: &aidash_domain::nodes::NodeName) -> Uuid {
+		let grant = Uuid::new_v4();
+		sqlx::query("INSERT INTO authorization_remote_grants (id,tenant,task_id,task_revision,thread_id,node,node_id,credential_id,root_subject,subject_chain,inspection,expires_at,revoked,semantic) VALUES ($1,'acme',$2,1,$3,$4,'aidash://peer',$5,'reader',ARRAY['reader'],'{}',clock_timestamp()+interval '1 day',false,'{\"mode\":\"disabled\"}')").bind(grant).bind(self.task).bind(self.thread).bind(node.as_str()).bind(self.identity.credential_id).execute(self.driver()).await.unwrap();
+		grant
+	}
+
 	pub(super) async fn lookup(&self, name: &str, input: Value) -> Result<Value> {
 		let mut run = self
 			.store
@@ -352,22 +358,49 @@ async fn memory_lookup_of_a_grant_without_a_shared_bank_stays_personal(
 	#[future] database: DatabaseFixture,
 ) {
 	let f = fixture(database.await, 0).await;
-	f.document(1, "guide", "shared rule").await;
+	use crate::apps::knowledge::{
+		repositories::memory_lookup::{Reader, reads},
+		services::memory_lookup::{execute, visible},
+	};
+	use aidash_domain::memory::{
+		Bank,
+		documents::{MemoryScope, ProvenanceRef},
+	};
+
+	let guide = f.document(1, "guide", "shared rule").await;
+	let (source_id, grant_id) = f.shared_source(guide, 1).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
-	let lookup = async |scope: &str, shared: bool| {
+	let grant = f.memory_remote_grant(&node).await;
+	let participant = Uuid::new_v4();
+	let bank = Bank {
+		home: format!("{DEPLOYMENT}/{node}"),
+		tenant: "acme".into(),
+		thread: f.thread,
+		participant: Some(participant),
+	};
+	let lookup = async |scope: &str, shared: bool, commit: bool| {
 		let mut reader = f.access().await;
 		let (query, ere) =
 			Lookup::parse("memory_grep", json!({"scope":scope,"query":"shared"})).unwrap();
-		let data = crate::apps::knowledge::services::memory_lookup::execute(
+		let data = execute(
 			&mut reader,
-			crate::apps::knowledge::repositories::memory_lookup::Reader::Run(f.run),
+			Reader::Grant(grant),
 			&node,
-			Some(PersonalOwner::Subject("reader".into())),
+			Some(PersonalOwner::RemoteParticipant {
+				home_node: bank.home.clone(),
+				participant: participant.to_string(),
+			}),
 			shared,
 			query,
 			ere,
 		)
 		.await;
+		if !commit {
+			assert_eq!(json!(data.unwrap())["entries"][0]["path"], "guide");
+			return reader
+				.finish(Err(Error::Conflict("receipt failed".into())))
+				.await;
+		}
 		reader
 			.finish(data)
 			.await
@@ -375,15 +408,52 @@ async fn memory_lookup_of_a_grant_without_a_shared_bank_stays_personal(
 	};
 	for scope in ["tenant", "node"] {
 		assert!(matches!(
-			lookup(scope, false).await,
-			Err(Error::ForbiddenBecause(_))
+			lookup(scope, false, true).await,
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied
+			))
 		));
 	}
-	assert_eq!(lookup("personal", false).await.unwrap(), json!([]));
+	assert_eq!(lookup("personal", false, true).await.unwrap(), json!([]));
+	let recorded = async |reader| {
+		let mut access = f.access().await;
+		let rows = reads(&mut **access.tx, "acme", reader).await;
+		access.finish(rows).await.unwrap()
+	};
+	assert!(matches!(
+		lookup("tenant", true, false).await,
+		Err(Error::Conflict(_))
+	));
+	assert!(recorded(Reader::Grant(grant)).await.is_empty());
+	for _ in 0..2 {
+		assert_eq!(
+			lookup("tenant", true, true).await.unwrap()[0]["path"],
+			"guide"
+		);
+	}
 	assert_eq!(
-		lookup("tenant", true).await.unwrap()[0]["path"],
-		json!("guide")
+		recorded(Reader::Grant(grant)).await,
+		vec![(
+			MemoryScope::Tenant,
+			guide,
+			1,
+			vec![ProvenanceRef {
+				source_id,
+				source_revision: 1,
+				grant_id: Some(grant_id),
+			}]
+		)]
 	);
+	assert!(recorded(Reader::Run(f.run)).await.is_empty());
+	let recheck = async || {
+		let mut access = f.access().await;
+		let result = visible(&mut access, Reader::Grant(grant), Some(&bank)).await;
+		access.finish(result).await.unwrap()
+	};
+	assert!(recheck().await);
+	f.withdraw(source_id, SourceRevocationKind::Unshare { grant_id }, false)
+		.await;
+	assert!(!recheck().await);
 }
 
 /// ADR 0242: the withdrawal of an old revision does not hide the current one.

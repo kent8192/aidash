@@ -14,6 +14,7 @@ use std::time::Duration;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
+#[derive(Clone)]
 pub(crate) enum Profile {
 	Admission,
 	Query {
@@ -285,7 +286,6 @@ fn verify_isolation(report: &V, e: &Resources) -> Result<()> {
 impl Controller {
 	pub(crate) async fn prove_admission(&self) -> Result<()> {
 		ensure!(self.probe.get().is_none(), "already admitted");
-		self.recover_isolated().await?;
 		let policy = serde_json::from_value(json!({
 			"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy",
 			"metadata":{"name":"aidash-isolated-deny-all"},
@@ -293,7 +293,7 @@ impl Controller {
 		}))?;
 		self.kube.apply_policy(&policy).await?;
 		let resources = serde_json::from_value(
-			self.ephemeral(Uuid::new_v4(), Profile::Admission, None)
+			self.ephemeral(Uuid::new_v4(), Profile::Admission, None, None, None)
 				.await?,
 		)?;
 		self.probe
@@ -307,6 +307,8 @@ impl Controller {
 		id: Uuid,
 		profile: Profile,
 		origin: Option<Origin>,
+		active: Option<&crate::isolated::ActiveIsolatedRecord>,
+		mut attempt_slot: Option<&mut crate::isolated::CreatedAttempt>,
 	) -> Result<V> {
 		let mut pod = manifest(&self.config, id, &profile)?;
 		let instance = self
@@ -317,22 +319,87 @@ impl Controller {
 			.labels
 			.get_or_insert_default()
 			.insert("aidash-instance".into(), instance.to_string());
+		let has_origin = origin.is_some();
 		if let Some(origin) = origin {
 			origin.mark(id, &mut pod);
 		}
+		if let Some(sub) = active.and_then(|a| a.submission_id.as_deref()) {
+			pod.metadata
+				.annotations
+				.get_or_insert_default()
+				.insert("aidash/submission".into(), sub.to_owned());
+		}
 		let name = format!("operation-{id}");
-		let created = {
+		#[cfg(test)]
+		if active.is_some() {
+			crate::isolated::pause_before_create_fence(id).await;
+		}
+		let (attempt_id, created) = {
 			let starting = self
 				.isolated_start(id)
 				.map_err(|_| anyhow::anyhow!("sandbox start unavailable"))?;
 			let _starting = starting.lock().await;
 			// A stop that found no Pod has already answered that none runs.
 			ensure!(!self.isolated_cancelled(id), "cancelled before its start");
-			self.kube.create(&pod).await?
+			if let Some(active) = active
+				&& !self.isolated_record_still_active(active).await
+			{
+				return Err(anyhow::Error::new(crate::isolated::IsolatedRecordInactive));
+			}
+			let attempt_id = if has_origin {
+				let attempt = self.record_isolated_create_intent(id).await?;
+				if let Some(slot) = attempt_slot.as_deref_mut() {
+					slot.attempt_id = Some(attempt);
+				}
+				pod.metadata
+					.annotations
+					.get_or_insert_default()
+					.insert("aidash/attempt".into(), attempt.to_string());
+				Some(attempt)
+			} else {
+				None
+			};
+			let created = match self.kube.create(&pod).await {
+				Ok(created) => created,
+				Err(error) => {
+					if let Some(attempt_id) = attempt_id {
+						if let Some((code, reason)) =
+							crate::allocation::definitive_pod_create_refusal(&error)
+						{
+							self.record_isolated_create_refusal(id, attempt_id, code, &reason)
+								.await?;
+						} else if matches!(
+							error.downcast_ref::<kube::Error>(),
+							Some(kube::Error::Api(status)) if status.code == 409
+						) {
+							let want_attempt = attempt_id.to_string();
+							if let Ok(Some(existing)) = self.kube.get(&name).await {
+								let existing_attempt = existing
+									.metadata
+									.annotations
+									.as_ref()
+									.and_then(|notes| notes.get("aidash/attempt"))
+									.map(String::as_str);
+								if existing_attempt != Some(want_attempt.as_str()) {
+									self.clear_isolated_create_intent_for_attempt(
+										id,
+										Some(attempt_id),
+									)?;
+								}
+							}
+						}
+					}
+					return Err(error);
+				}
+			};
+			if let Some(slot) = attempt_slot.as_deref_mut() {
+				slot.pod_uid = created.metadata.uid.clone();
+			}
+			self.register_allocation(&created).await?;
+			(attempt_id, created)
 		};
 		let uid = created.metadata.uid.clone().context("pod uid")?;
 		let result = async {
-			self.register_allocation(&created).await?;
 			let live = timeout(Duration::from_secs(90), async {
 				loop {
 					let current = self.kube.get(&name).await?.context("missing sandbox")?;
@@ -344,6 +411,10 @@ impl Controller {
 				}
 			})
 			.await??;
+			#[cfg(test)]
+			if active.is_some() {
+				crate::isolated::pause_in_sandbox(id).await;
+			}
 			self.run_profile(id, &live, &name, profile).await
 		}
 		.await;
@@ -351,9 +422,29 @@ impl Controller {
 			// `run_profile` succeeds only with the guard's stop proof.
 			self.dispose(&created, true).await?;
 		} else {
-			self.retire_isolated(id)
+			match self
+				.retire_isolated_for(
+					id,
+					crate::isolated::RetireTarget {
+						active,
+						attempt_id,
+						pod_uid: Some(uid.as_str()),
+					},
+				)
 				.await
-				.map_err(|_| anyhow::anyhow!("sandbox stop unconfirmed"))?;
+			{
+				Ok(()) => {}
+				Err(err)
+					if matches!(
+						err.code(),
+						aidash_runner_protocol::ExecutionPodErrorCode::OperationConflict
+							| aidash_runner_protocol::ExecutionPodErrorCode::OperationNotFound
+					) =>
+				{
+					return Err(anyhow::Error::new(crate::isolated::IsolatedRecordInactive));
+				}
+				Err(_) => return Err(anyhow::anyhow!("sandbox stop unconfirmed")),
+			}
 		}
 		result
 	}

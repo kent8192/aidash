@@ -347,6 +347,8 @@ async fn reconcile(
 	let Some((woke, reclaim, overdue, held)) = store
 		.pool
 		.scoped_with(outside, &maintenance, async |tx| {
+			// lifecycle::load reuses this slot after the settings read (ADR 0256).
+			Locked::slot_in(&mut **tx, tenant, space).await?;
 			let Some(object) = crate::apps::workspaces::repositories::scratch::hold_for_use(
 				&mut **tx, tenant, space,
 			)
