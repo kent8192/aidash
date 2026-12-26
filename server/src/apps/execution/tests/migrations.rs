@@ -782,6 +782,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0199_provider_credential_claims_state"),
 	("identity", "0201_journal_retention"),
 	("identity", "0202_tenant_home_local"),
+	("identity", "0203_decision_counts_state"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -1114,6 +1115,7 @@ async fn reverse_task_executions(
 		"0088_retire_legacy_hindsight",
 		"0089_retire_legacy_hindsight_state",
 		"0090_repair_retired_memory_provenance",
+		"0091_drive_index_relations",
 	] {
 		renamed.push(migration_in(&history, "knowledge", name));
 	}
@@ -1160,9 +1162,7 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0085_memory_hint_sources"),
 	("knowledge", "0086_memory_reconciliation"),
 	("knowledge", "0087_memory_reconciliation_state"),
-	("knowledge", "0088_retire_legacy_hindsight"),
-	("knowledge", "0089_retire_legacy_hindsight_state"),
-	("knowledge", "0090_repair_retired_memory_provenance"),
+	// Later retirement steps are appended after the execution chain in rollback order.
 ];
 
 async fn history_size() -> usize {
@@ -3638,6 +3638,33 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 	if apply_schema {
 		// A logical checkpoint must retain the live activation lookup in PostgreSQL.
 		let pool = fixture.connection.clone().into_postgres().unwrap();
+		// Model-only changes must preserve the guards on the physical tables.
+		for (table, constraint) in [
+			("authorization_decision_counts", "decision_counts_valid"),
+			(
+				"authorization_decision_counts",
+				"decision_counts_increment_key",
+			),
+			(
+				"authorization_decision_counts",
+				"decision_counts_tenant_root_fkey",
+			),
+			("drive_index_inputs", "drive_index_inputs_build_id_fkey"),
+			("drive_index_parts", "drive_index_parts_input_id_fkey"),
+		] {
+			let lookup = Query::select()
+				.column("constraint_name")
+				.from((
+					Alias::new("information_schema"),
+					Alias::new("table_constraints"),
+				))
+				.and_where(Expr::col("table_schema").eq("public"))
+				.and_where(Expr::col("table_name").eq(table))
+				.and_where(Expr::col("constraint_name").eq(constraint))
+				.to_string(PostgresQueryBuilder);
+			let found: String = sqlx::query_scalar(&lookup).fetch_one(&pool).await.unwrap();
+			assert_eq!(found, constraint);
+		}
 		let query = Query::select()
 			.column(Alias::new("indexdef"))
 			.from((Alias::new("pg_catalog"), Alias::new("pg_indexes")))
@@ -4269,6 +4296,7 @@ async fn image_policy_migrations_reverse_safely(#[future] fresh_database: Migrat
 		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
 	// The retirement dropped tables that the reversals below read (#1981).
 	for name in [
+		"0091_drive_index_relations",
 		"0090_repair_retired_memory_provenance",
 		"0089_retire_legacy_hindsight_state",
 		"0088_retire_legacy_hindsight",
@@ -4972,7 +5000,9 @@ async fn blob_deletion_fencing_round_trips_and_refuses_an_undrained_downgrade(
 		unbound.to_string().contains("core_blob_uploads_staging"),
 		"a generation comes with its digest: {unbound}"
 	);
-	let tus_without_transfer = insert_upload(Some("tus"), None, false).await.unwrap_err();
+	let tus_without_transfer = insert_upload(Some("tus"), Some(4), false)
+		.await
+		.unwrap_err();
 	assert!(
 		tus_without_transfer
 			.to_string()
@@ -11032,6 +11062,7 @@ async fn retiring_legacy_memory_keeps_dreaming_work_and_agent_choices(
 			("knowledge", "0088_retire_legacy_hindsight"),
 			("knowledge", "0089_retire_legacy_hindsight_state"),
 			("knowledge", "0090_repair_retired_memory_provenance"),
+			("knowledge", "0091_drive_index_relations"),
 			("registry", "0136_retire_memory_tools"),
 			("registry", "0137_retire_memory_providers_and_normalization"),
 		])
@@ -11181,6 +11212,7 @@ async fn retired_memory_closeout_upgrades_already_migrated_database_and_repairs_
 	fixture
 		.migrate_excluding(&[
 			("knowledge", "0090_repair_retired_memory_provenance"),
+			("knowledge", "0091_drive_index_relations"),
 			("registry", "0137_retire_memory_providers_and_normalization"),
 		])
 		.await;
@@ -13906,6 +13938,33 @@ async fn provider_usage_rollback_keeps_usage_and_refuses_records_without_estimat
 		.unwrap();
 		tx.commit().await.unwrap();
 	}
+	// Both usage records belong to the same open Stint.
+	let stint = Uuid::new_v4();
+	let insert = Query::insert()
+		.into_table(Alias::new("stints"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"run_id",
+				"agent_id",
+				"agent_version",
+				"node",
+				"started_at",
+			]
+			.map(Alias::new),
+		)
+		.values_panic::<_, reinhardt::query::Value>([
+			stint.into(),
+			tenant.into(),
+			run.into(),
+			"agent".into(),
+			"1".into(),
+			node.clone().into(),
+			chrono::Utc::now().into(),
+		])
+		.to_string(PostgresQueryBuilder);
+	fixture.connection.execute(&insert, vec![]).await.unwrap();
 	sqlx::query(
 		"INSERT INTO inference_usage
 		 (attempt_id, tenant, run_id, lease_token, response_epoch, model_id, model_version,
@@ -14470,51 +14529,27 @@ async fn unrecorded_calls_backfill_only_ended_runs_and_reverse(
 		found
 	};
 
-	// Act
-	fixture.migrate().await;
-
-	// Assert
+	// Apply just the two invocation migrations. Later Task Layer migrations
+	// remove columns required by the reverse of 0252.
+	let source = FilesystemSource::new(fixture.directory.path().join("migrations"));
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
+	let data = source
+		.get_migration("execution", "0250_invocation_unrecorded")
+		.await
+		.unwrap();
+	let state = source
+		.get_migration("execution", "0251_invocation_unrecorded_state")
+		.await
+		.unwrap();
+	executor
+		.apply_migrations(&[data.clone(), state.clone()])
+		.await
+		.unwrap();
 	assert_eq!(
 		statuses(pool.clone(), keys.clone()).await,
 		["UNRECORDED", "STARTED"]
 	);
-
-	// Act: roll 0243 back.
-	let source = FilesystemSource::new(fixture.directory.path().join("migrations"));
-	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
-	executor
-		.rollback_migrations(&[
-			source
-				.get_migration("execution", "0256_subnode_journal")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0255_task_capacity_wait_kind")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0254_task_pod_reservation")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0253_inference_attempt_throttle")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0252_task_layer_unsaved")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0251_invocation_unrecorded_state")
-				.await
-				.unwrap(),
-			source
-				.get_migration("execution", "0250_invocation_unrecorded")
-				.await
-				.unwrap(),
-		])
-		.await
-		.unwrap();
+	executor.rollback_migrations(&[state, data]).await.unwrap();
 
 	// Assert
 	assert_eq!(statuses(pool, keys).await, ["STARTED", "STARTED"]);
@@ -15889,6 +15924,7 @@ async fn placement_downgrade_requires_drain_and_old_command_submission_is_fenced
 					"title",
 					"description",
 					"status",
+					"owner",
 					"revision",
 					"created_by",
 				])
@@ -15899,6 +15935,7 @@ async fn placement_downgrade_requires_drain_and_old_command_submission_is_fenced
 					Expr::value("Placement"),
 					Expr::value("Resume"),
 					Expr::value("RUNNING"),
+					Expr::value("agent"),
 					Expr::value(1_i64),
 					Expr::value("alice"),
 				]);
@@ -16333,6 +16370,8 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 	fixture
 		.migrate_excluding(&[("execution", "0310_run_causes")])
 		.await;
+	fixture.tenant_root("acme").await;
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
 	let pool = fixture.connection.clone().into_postgres().unwrap();
 	let budget = "Egress Budget Hard Limit reached; raise the limit, then resume the Run";
 	let rows = [
@@ -16397,7 +16436,7 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 				"acme".into(),
 				Uuid::new_v4().into(),
 				Uuid::new_v4().into(),
-				"acme".into(),
+				node.clone().into(),
 				"aidash://migration/acme".into(),
 				"agent".into(),
 				"1".into(),
@@ -16933,6 +16972,7 @@ async fn card_judge_requests_migration_applies_enforces_rls_uniqueness_and_rolls
 					"title",
 					"description",
 					"status",
+					"owner",
 					"revision",
 					"created_by",
 				])
@@ -16943,6 +16983,7 @@ async fn card_judge_requests_migration_applies_enforces_rls_uniqueness_and_rolls
 					"Judge item".into(),
 					"Item task".into(),
 					"RUNNING".into(),
+					"agent".into(),
 					1_i64.into(),
 					"alice".into(),
 				]);

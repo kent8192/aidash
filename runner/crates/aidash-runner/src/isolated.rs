@@ -390,8 +390,18 @@ impl Controller {
 	fn isolated_root(&self) -> PathBuf {
 		self.root.join("isolated")
 	}
-	fn document_path(&self, op: Uuid) -> PathBuf {
-		self.isolated_root().join(format!("document-{op}.json"))
+	fn document_path(&self, op: Uuid) -> Reply<PathBuf> {
+		// The previous Runner used the journal root for all operations.
+		// Its record cannot establish absence or authorize another writer.
+		if self
+			.root
+			.join(format!("{op}.json"))
+			.try_exists()
+			.map_err(|_| unavailable())?
+		{
+			return Err(unavailable());
+		}
+		Ok(self.isolated_root().join(format!("document-{op}.json")))
 	}
 	fn isolated_input_path(&self, op: Uuid) -> PathBuf {
 		self.isolated_root().join(format!("{op}.input"))
@@ -682,7 +692,11 @@ impl Controller {
 		} else {
 			("document", DOCUMENT)
 		};
-		let record_path = root.join(format!("{prefix}-{op}.json"));
+		let record_path = if sid.is_none() {
+			self.document_path(op)?
+		} else {
+			root.join(format!("{prefix}-{op}.json"))
+		};
 		let input_path = self.isolated_input_path(op);
 
 		{
@@ -1154,7 +1168,7 @@ impl IsolatedControl for Controller {
 
 	async fn document(&self, operation: Uuid) -> Reply<IsolatedReceipt> {
 		let _guard = self.isolated_lock.lock().await;
-		receipt(&recorded(&self.document_path(operation), ABSENT_JOB)?)
+		receipt(&recorded(&self.document_path(operation)?, ABSENT_JOB)?)
 	}
 
 	async fn cancel_document(
@@ -1177,7 +1191,7 @@ impl IsolatedControl for Controller {
 			}
 			None => None,
 		};
-		let path = self.document_path(op);
+		let path = self.document_path(op)?;
 		{
 			let _guard = self.isolated_lock.lock().await;
 			let current_instance = self.index()?.instance;
@@ -1236,7 +1250,7 @@ impl IsolatedControl for Controller {
 		op: Uuid,
 		ack: DocumentAck,
 	) -> Reply<IsolatedAcknowledged> {
-		let path = self.document_path(op);
+		let path = self.document_path(op)?;
 		let _guard = self.isolated_lock.lock().await;
 		let mut record = recorded(&path, ABSENT_JOB)?;
 		if !receipt(&record)?.termination_confirmed || record["result_digest"] != ack.result_digest
@@ -1260,7 +1274,7 @@ impl IsolatedControl for Controller {
 		offset: u64,
 	) -> Reply<DocumentChunk> {
 		let _guard = self.isolated_lock.lock().await;
-		let record = recorded(&self.document_path(op), ABSENT_JOB)?;
+		let record = recorded(&self.document_path(op)?, ABSENT_JOB)?;
 		let current = receipt(&record)?;
 		if !current.termination_confirmed || record["result_digest"].is_null() {
 			return Err(mismatch());

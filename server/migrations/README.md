@@ -1844,6 +1844,11 @@ and the `cell_notice_tenant_settings` trigger so changes to the five replicated
 `tenants` setting columns advance `cell_home_revisions` for replica refresh
 (ADR 0198). Reversing it drops those triggers and functions.
 
+`identity/0203_decision_counts_state` and `knowledge/0091_drive_index_relations`
+reconcile logical state with the registered models (#1922, #2262). Decision
+counts use the decision stream's sequence and keep their physical guards from 0182. The Drive staging models declare both composite foreign keys installed
+by 0077. Neither checkpoint changes PostgreSQL tables on apply or rollback.
+
 `execution/0336_cancelled_failure_delivery_backoff` (after
 `execution/0335_journal_maintenance`, #2268) updates
 `public.aidash_compute_task_execution_wake` so a cancelled `FailureDelivery`

@@ -48,6 +48,18 @@ pub(super) fn installed_definitions(node: &str) -> crate::Result<Vec<Entry>> {
 	Ok(entries)
 }
 
+/// These versions can still be named by an upgraded Registry. Keep them
+/// out of fresh installations, discovery defaults and Run-only subjects.
+pub(super) fn historical_definitions(node: &str) -> crate::Result<Vec<Entry>> {
+	let mut entries = Vec::new();
+	for version in aidash_domain::tool::conductor::SUPPORTED_VERSIONS {
+		if !INSTALLED.contains(&version) {
+			entries.extend(definitions_for_version(node, version)?);
+		}
+	}
+	Ok(entries)
+}
+
 pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 	definitions_for_version(node, VERSION)
 }
