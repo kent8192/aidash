@@ -4040,5 +4040,428 @@ async fn configurator_executes_tenant_settings_and_overview_under_aidash_worker(
 	t.finish().await;
 }
 
+/// A Cell-bound `aidash_worker` on a non-home replica Cell (active Node in
+/// Cell B, authoritative Home in Cell A) must refuse Tenant-wide setting and
+/// instruction writes with no local-only mutation, including while Home is
+/// unavailable or during a concurrent Node move (#2285, ADR 0198).
+#[rstest::rstest]
+#[tokio::test]
+async fn configurator_on_non_home_cell_refuses_replica_tenant_writes_and_keeps_home_authoritative(
+	#[from(common::runtime)] home_runtime: common::RuntimeFuture,
+	#[from(common::runtime)] replica_runtime: common::RuntimeFuture,
+) {
+	use aidash_server::{
+		federation::{Federation, Home},
+		registry::{Entry, Registry},
+		store::Store,
+		tool::{ToolContext, builtins},
+	};
+	use reinhardt::Injectable;
+
+	let mut home_team = Box::pin(Team::new(home_runtime)).await;
+	let replica_team = Box::pin(Team::new(replica_runtime)).await;
+	let home_f = Federation::inject(&home_team.d.app.context).await.unwrap();
+	let replica_server_f = Federation::inject(&replica_team.d.app.context)
+		.await
+		.unwrap();
+
+	let tenant_name = aidash_domain::tenancy::TenantName::new(&replica_team.tenant).unwrap();
+	let model_entry: Entry = serde_json::from_value(json!({
+		"id":"replica-config-model","version":"1.0.0","kind":"model",
+		"name":{"en":"Replica config model"},"description":{"en":"Fixture model"},
+		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1",
+			"context_window":262144,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
+	}))
+	.unwrap();
+	replica_server_f
+		.registry
+		.register(&tenant_name, model_entry)
+		.await
+		.unwrap();
+
+	let seeded = Box::pin(configurator_context(
+		&replica_team,
+		&replica_team.alice,
+		&replica_team.alice_context,
+	))
+	.await;
+	let replica_scope =
+		aidash_application::tenancy::TenancyScope::tenant(&replica_team.tenant).unwrap();
+
+	// Mark Cell B's active Node as a non-home replica receiving home updates:
+	// `aidash_node_writable` is true (active + fresh home_seen_at), yet Cell B
+	// is NOT the Tenant's authoritative home Cell.
+	let mut replica_admin = replica_server_f
+		.store
+		.pool
+		.begin(&replica_scope)
+		.await
+		.unwrap();
+	aidash_server::database::native::query(
+		"INSERT INTO public.cell_node_copies (node, tenant, move_key, phase, home_seen_at, shared_revision)
+		 VALUES ($1, $2, 'moved-to-cell-b', 'active', now(), gen_random_uuid())",
+	)
+	.bind(&replica_team.node)
+	.bind(&replica_team.tenant)
+	.execute(&mut *replica_admin)
+	.await
+	.unwrap();
+	let node_writable: bool =
+		aidash_server::database::native::query_scalar("SELECT public.aidash_node_writable($1, $2)")
+			.bind(&replica_team.tenant)
+			.bind(&replica_team.node)
+			.scalar_one(&mut *replica_admin)
+			.await
+			.unwrap();
+	assert!(
+		node_writable,
+		"precondition: Cell B's moved Node is active and locally writable"
+	);
+	let initial_replica_state: Value = aidash_server::database::native::query_scalar(
+		"SELECT jsonb_build_array(conductor_model, goal_judge_model, default_time_zone, label, credential_max_seconds)
+		 FROM tenants WHERE name = $1",
+	)
+	.bind(&replica_team.tenant)
+	.scalar_one(&mut *replica_admin)
+	.await
+	.unwrap();
+	replica_admin.commit().await.unwrap();
+
+	let build_worker = async |base_url: &str, base_f: &Federation| {
+		let worker_url = common::with_login(base_url, "aidash_worker");
+		let worker_pool = sqlx::PgPool::connect(&worker_url).await.unwrap();
+		assert_eq!(
+			sqlx::query_scalar::<_, String>("SELECT current_user::text")
+				.fetch_one(&worker_pool)
+				.await
+				.unwrap(),
+			"aidash_worker"
+		);
+		let mut worker_store = Store::from_pool(worker_pool, base_f.config.deployment.clone())
+			.await
+			.unwrap()
+			.with_dashboard_policy(base_f.config.dashboard_policy())
+			.with_cache_salt(base_f.store.cache_salt.clone())
+			.with_data_protection_floor(base_f.store.data_protection_floor)
+			.with_offering(base_f.store.offering);
+		worker_store.capabilities = base_f.store.capabilities.clone();
+		worker_store.keyless = base_f.store.keyless.clone();
+		worker_store.schedule_tier = base_f.config.tier_limits.clone();
+		let worker_registry =
+			Registry::new(worker_store.pool.clone(), &worker_store.deployment).unwrap();
+		let mut worker_raw = base_f.clone();
+		worker_raw.config.database_url = worker_url;
+		worker_raw.store = worker_store;
+		worker_raw.registry = worker_registry;
+		crate::personal_credentials::configure(&mut worker_raw).await;
+		let oauth = Arc::new(aidash_integrations::oauth::McpOAuth::for_test().unwrap());
+		aidash_server::bootstrap::configure_oauth_connections(
+			&mut worker_raw.store,
+			Some((oauth.clone(), oauth)),
+			&serde_json::from_value(json!({})).unwrap(),
+			aidash_server::bootstrap::ProcessRole::Worker,
+		)
+		.unwrap();
+		let worker_app = common::application(worker_raw).await;
+		let worker_f = Federation::inject(&worker_app.context).await.unwrap();
+		(worker_app, worker_f)
+	};
+
+	let (replica_worker_app, replica_worker_f) =
+		build_worker(&replica_team.d.url, &replica_server_f).await;
+	let replica_context = ToolContext {
+		home: Home::new(replica_worker_f.clone(), seeded.run.clone()),
+		store: replica_worker_f.store.clone(),
+		run: seeded.run,
+		scope: seeded.scope,
+	};
+	let tools = builtins();
+	let invoke_replica = |tool: &'static str, args: Value, key: &str| {
+		let context = &replica_context;
+		let tools = &tools;
+		let key = key.to_owned();
+		Box::pin(async move {
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| tools[tool].invoke(outside, context, args, &key).await,
+			))
+			.await
+		})
+	};
+
+	let model_ref = json!({"id":"replica-config-model","version":"1.0.0"});
+	let assert_all_writes_refused = async |tag: &str| {
+		for (setting, body) in [
+			(
+				"conductor-model",
+				json!({"task_model": {"model": &model_ref}}),
+			),
+			("goal-judge-model", json!({"model": &model_ref})),
+			("time-zone", json!({"time_zone": "Asia/Tokyo"})),
+			("label", json!({"label": "Replica Mutated"})),
+			("credential-maximum", json!({"seconds": 3600})),
+		] {
+			let key = format!("{tag}-{setting}");
+			let err = invoke_replica(
+				"aidash_api",
+				json!({
+					"method": "PUT",
+					"path": format!("/api/tenants/{}/{setting}", replica_team.tenant),
+					"body": body,
+				}),
+				&key,
+			)
+			.await
+			.expect_err(&format!("{tag}/{setting} must refuse on non-home replica"));
+			assert!(
+				refusal_words(&err).contains("409"),
+				"{tag}/{setting} expected 409 refusal, got: {err}"
+			);
+		}
+		let key = format!("{tag}-instructions");
+		let err = invoke_replica(
+			"tenant_instructions_set",
+			json!({"text": "Replica mutation", "expected_revision": 0}),
+			&key,
+		)
+		.await
+		.expect_err(&format!(
+			"{tag}/instructions must refuse on non-home replica"
+		));
+		assert!(
+			refusal_words(&err).contains("409"),
+			"{tag}/instructions expected 409 refusal, got: {err}"
+		);
+	};
+
+	// 1. Active non-home replica (Home A healthy): all five settings +
+	//    instructions refuse with 409 and leave zero local-only mutations.
+	assert_all_writes_refused("active-replica").await;
+
+	// 2. Direct worker SQL guard triggers block replica mutations even outside
+	//    the application service layer (ERRCODE 55000).
+	let mut worker_tx = replica_worker_f
+		.store
+		.pool
+		.begin(&replica_scope)
+		.await
+		.unwrap();
+	let direct_tenant_err = aidash_server::database::native::query(
+		"UPDATE public.tenants SET label = 'Direct Bypass' WHERE name = $1",
+	)
+	.bind(&replica_team.tenant)
+	.execute(&mut *worker_tx)
+	.await
+	.unwrap_err();
+	assert!(
+		direct_tenant_err.has_database_code("55000"),
+		"expected 55000 trigger guard on replica tenants update, got: {direct_tenant_err:?}"
+	);
+	worker_tx.rollback().await.unwrap();
+
+	// 3. Unavailable Home (expired 5s lease on Cell B): still refuses with no
+	//    local mutation.
+	let mut stale_tx = replica_server_f
+		.store
+		.pool
+		.begin(&replica_scope)
+		.await
+		.unwrap();
+	aidash_server::database::native::query(
+		"UPDATE public.cell_node_copies
+		 SET home_seen_at = now() - interval '10 seconds'
+		 WHERE tenant = $1 AND node = $2",
+	)
+	.bind(&replica_team.tenant)
+	.bind(&replica_team.node)
+	.execute(&mut *stale_tx)
+	.await
+	.unwrap();
+	stale_tx.commit().await.unwrap();
+	assert_all_writes_refused("unavailable-home").await;
+
+	// Verify zero local-only mutation occurred on Cell B across both scenarios.
+	let mut check_replica = replica_server_f
+		.store
+		.pool
+		.begin(&replica_scope)
+		.await
+		.unwrap();
+	let after_replica_state: Value = aidash_server::database::native::query_scalar(
+		"SELECT jsonb_build_array(conductor_model, goal_judge_model, default_time_zone, label, credential_max_seconds)
+		 FROM tenants WHERE name = $1",
+	)
+	.bind(&replica_team.tenant)
+	.scalar_one(&mut *check_replica)
+	.await
+	.unwrap();
+	assert_eq!(after_replica_state, initial_replica_state);
+	let replica_instructions: Option<String> = aidash_server::database::native::query_scalar(
+		"SELECT text FROM public.tenant_instructions WHERE tenant = $1",
+	)
+	.bind(&replica_team.tenant)
+	.scalar_optional(&mut *check_replica)
+	.await
+	.unwrap();
+	assert_eq!(replica_instructions, None);
+	check_replica.rollback().await.unwrap();
+
+	// 4. Multi-Cell / concurrent Node move on Home Cell A: a Cell-bound worker
+	//    on Home A refuses Tenant writes (no misleading success), while the
+	//    trusted server on Home A persists Tenant settings authoritatively and
+	//    advances `cell_home_revisions` for replication.
+	let home_seeded = Box::pin(configurator_context(
+		&home_team,
+		&home_team.alice,
+		&home_team.alice_context,
+	))
+	.await;
+	let home_scope = aidash_application::tenancy::TenancyScope::tenant(&home_team.tenant).unwrap();
+	let rev_before = Uuid::new_v4();
+	let mut home_move = home_f.store.pool.begin(&home_scope).await.unwrap();
+	aidash_server::database::native::query(
+		"INSERT INTO public.cell_directory_cells (name) VALUES ('second') ON CONFLICT DO NOTHING",
+	)
+	.execute(&mut *home_move)
+	.await
+	.unwrap();
+	aidash_server::database::native::query(
+		"INSERT INTO public.cell_home_revisions (tenant, revision) VALUES ($1, $2) ON CONFLICT (tenant) DO UPDATE SET revision = EXCLUDED.revision",
+	)
+	.bind(&home_team.tenant)
+	.bind(rev_before)
+	.execute(&mut *home_move)
+	.await
+	.unwrap();
+	aidash_server::database::native::query(
+		"INSERT INTO public.cell_node_copies (node, tenant, move_key, phase)
+		 VALUES ($1, $2, 'concurrent-move', 'staged')",
+	)
+	.bind(&home_team.node)
+	.bind(&home_team.tenant)
+	.execute(&mut *home_move)
+	.await
+	.unwrap();
+	let initial_home_label: Option<String> = aidash_server::database::native::query_scalar(
+		"SELECT label FROM public.tenants WHERE name = $1",
+	)
+	.bind(&home_team.tenant)
+	.scalar_one(&mut *home_move)
+	.await
+	.unwrap();
+	home_move.commit().await.unwrap();
+
+	let (home_worker_app, home_worker_f) = build_worker(&home_team.d.url, &home_f).await;
+	let home_context = ToolContext {
+		home: Home::new(home_worker_f.clone(), home_seeded.run.clone()),
+		store: home_worker_f.store.clone(),
+		run: home_seeded.run,
+		scope: home_seeded.scope,
+	};
+	let move_err =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tools["aidash_api"]
+					.invoke(
+						outside,
+						&home_context,
+						json!({
+							"method": "PUT",
+							"path": format!("/api/tenants/{}/label", home_team.tenant),
+							"body": {"label": "During Move"},
+						}),
+						"move-label",
+					)
+					.await
+			},
+		))
+		.await
+		.expect_err("worker write during concurrent Node move must refuse");
+	assert!(
+		refusal_words(&move_err).contains("409"),
+		"expected 409 refusal during concurrent move, got: {move_err}"
+	);
+	let mut check_home = home_f.store.pool.begin(&home_scope).await.unwrap();
+	let after_home_label: Option<String> = aidash_server::database::native::query_scalar(
+		"SELECT label FROM public.tenants WHERE name = $1",
+	)
+	.bind(&home_team.tenant)
+	.scalar_one(&mut *check_home)
+	.await
+	.unwrap();
+	assert_eq!(after_home_label, initial_home_label);
+	check_home.rollback().await.unwrap();
+
+	// Trusted server with Directory access (`with_directory`) on Home A still
+	// persists canonical writes and publishes a fresh `cell_home_revisions`
+	// revision for replica refresh.
+	let mut home_server_raw = home_f.clone();
+	home_server_raw.store = home_f
+		.store
+		.clone()
+		.with_directory([("second".to_owned(), replica_team.d.url.clone())]);
+	home_team.d.app = common::application(home_server_raw).await;
+	let (status, updated_label) = home_team
+		.d
+		.as_person(
+			&home_team.alice,
+			"PUT",
+			&format!("/api/tenants/{}/label", home_team.tenant),
+			Some(&home_team.alice_context),
+			json!({"label": "Canonical Home Label"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{updated_label}");
+	let (status, updated_instructions) = home_team
+		.d
+		.as_person(
+			&home_team.alice,
+			"PUT",
+			&format!("/api/tenants/{}/instructions", home_team.tenant),
+			Some(&home_team.alice_context),
+			json!({"text": "Canonical home policy", "expected_revision": 0}),
+		)
+		.await;
+	assert_eq!(status, 200, "{updated_instructions}");
+	let mut verify_home = home_f.store.pool.begin(&home_scope).await.unwrap();
+	let (saved_label, saved_text, rev_after): (Option<String>, String, Uuid) = (
+		aidash_server::database::native::query_scalar(
+			"SELECT label FROM public.tenants WHERE name = $1",
+		)
+		.bind(&home_team.tenant)
+		.scalar_one(&mut *verify_home)
+		.await
+		.unwrap(),
+		aidash_server::database::native::query_scalar(
+			"SELECT text FROM public.tenant_instructions WHERE tenant = $1",
+		)
+		.bind(&home_team.tenant)
+		.scalar_one(&mut *verify_home)
+		.await
+		.unwrap(),
+		aidash_server::database::native::query_scalar(
+			"SELECT revision FROM public.cell_home_revisions WHERE tenant = $1",
+		)
+		.bind(&home_team.tenant)
+		.scalar_one(&mut *verify_home)
+		.await
+		.unwrap(),
+	);
+	verify_home.commit().await.unwrap();
+	assert_eq!(saved_label.as_deref(), Some("Canonical Home Label"));
+	assert_eq!(saved_text, "Canonical home policy");
+	assert_ne!(rev_after, rev_before);
+
+	home_worker_f.store.control_pool.close().await;
+	home_worker_f.store.pool.close().await;
+	drop(home_worker_app);
+	replica_worker_f.store.control_pool.close().await;
+	replica_worker_f.store.pool.close().await;
+	drop(replica_worker_app);
+	replica_team.finish().await;
+	home_team.finish().await;
+}
+
 #[path = "tenant_authority/administration.rs"]
 mod administration;

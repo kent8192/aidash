@@ -1834,3 +1834,10 @@ run after `identity/0200_time_zones`, which reached the release branch first (#2
 They add the claim tables that reserve a Saved Site Sign-in, an OAuth Connection, a
 Tenant Secret or a Provider Credential for one worker while it talks to the Secret
 Store or the provider outside a transaction (ADR 0234).
+
+`identity/0202_tenant_home_local` (after `identity/0201_journal_retention`, #2285)
+adds the `SECURITY DEFINER` predicate `public.aidash_tenant_home_local(text)` and
+worker write guards on `tenants`, `tenant_instructions`, and
+`tenant_execution_settings` so a Cell-bound `aidash_worker` never writes Tenant-wide
+settings on a non-home replica or multi-Cell Tenant without exposing placement tables
+(ADR 0198). Reversing it drops those triggers and functions.

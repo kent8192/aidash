@@ -480,16 +480,34 @@ impl Cells {
 		self.directory
 	}
 
+	/// Require proof from PostgreSQL that a Cell-bound worker is connected to
+	/// the Tenant's sole authoritative home Cell with no replica or move state
+	/// (ADR 0198, #2285).
+	pub(crate) async fn require_local_tenant_home(
+		tx: &mut dyn TransactionExecutor,
+		tenant: &str,
+	) -> Result<()> {
+		let sql = Query::select()
+			.expr(Expr::cust_with_values(
+				"public.aidash_tenant_home_local(?)",
+				[Expr::value(tenant)],
+			))
+			.to_string(PostgresQueryBuilder);
+		if !native::query_scalar::<bool>(&sql)
+			.scalar_one(&mut *tx)
+			.await?
+		{
+			return Err(placement_changed());
+		}
+		Ok(())
+	}
+
 	pub(crate) async fn work(
 		&self,
 		directory: &Pool,
 		tenant: &str,
 		data: Data<'_>,
 	) -> Result<Pool> {
-		// A Cell-bound worker has only its local Tenant data (ADR 0198).
-		if !self.directory && matches!(data, Data::Tenant) {
-			return Ok(directory.clone());
-		}
 		Ok(self.work_with_home(directory, tenant, data).await?.0)
 	}
 
@@ -1196,5 +1214,91 @@ mod tests {
 			.await
 			.expect("losing Cross-Cell search task must be cancelled and dropped")
 			.unwrap();
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn worker_tenant_pool_refuses_non_home_replica_while_server_routes_to_home(
+		#[future] database: DatabaseFixture,
+		#[future]
+		#[from(database)]
+		second: DatabaseFixture,
+	) {
+		let home = database.await;
+		let second = second.await;
+		let scope = home.tenant("two-cell-tenant").await;
+		second.tenant("two-cell-tenant").await;
+		let node = NodeName::derived("two-cell-tenant");
+
+		// Register Cell B in Home A's Directory and mark Cell B as an active
+		// non-home replica for the moved Node.
+		let mut admin = home.begin_fixture().await;
+		native::query("INSERT INTO cell_directory_cells (name) VALUES ('second')")
+			.execute(&mut *admin)
+			.await
+			.unwrap();
+		native::query(
+			"UPDATE node_names SET cell = 'second', cell_generation = 1 WHERE tenant = 'two-cell-tenant'",
+		)
+		.execute(&mut *admin)
+		.await
+		.unwrap();
+		admin.commit().await.unwrap();
+
+		let mut replica_tx = second.begin_in(&scope).await;
+		native::query(
+			"INSERT INTO cell_node_copies (node, tenant, move_key, phase, home_seen_at, shared_revision)
+			 VALUES ($1, 'two-cell-tenant', 'moved-to-second', 'active', now(), gen_random_uuid())",
+		)
+		.bind(node.as_str())
+		.execute(&mut *replica_tx)
+		.await
+		.unwrap();
+		replica_tx.commit().await.unwrap();
+
+		// A worker (`Cells::default()`) on Cell B refuses Tenant writes even
+		// though its moved Node is active, and also refuses on Home A while
+		// multi-Cell placement exists.
+		let second_pool = second.pool().await;
+		let home_pool = home.pool().await;
+		for pool in [&second_pool, &home_pool] {
+			let refused = pool
+				.atomic(&scope, async |tx| {
+					Cells::require_local_tenant_home(tx, "two-cell-tenant").await
+				})
+				.await;
+			assert!(matches!(refused, Err(Error::Conflict(_))));
+		}
+
+		// The server with Directory access resolves Home Cell A and writes
+		// authoritatively there.
+		let server_cells = Cells::new([("second".to_owned(), second.url.clone())]);
+		let resolved = server_cells
+			.work(&home_pool, "two-cell-tenant", Data::Tenant)
+			.await
+			.unwrap();
+		resolved
+			.atomic(&scope, async |tx| {
+				instructions::set(
+					tx,
+					"two-cell-tenant",
+					Target::Tenant,
+					"from server",
+					0,
+					"op",
+				)
+				.await
+			})
+			.await
+			.unwrap();
+		let mut check = home.begin_in(&scope).await;
+		assert_eq!(
+			instructions::get(&mut *check, "two-cell-tenant", Target::Tenant)
+				.await
+				.unwrap()
+				.text,
+			"from server"
+		);
+		check.commit().await.unwrap();
 	}
 }
