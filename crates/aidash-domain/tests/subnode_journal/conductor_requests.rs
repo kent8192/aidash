@@ -2421,3 +2421,60 @@ fn mixed_standalone_page_image_and_independent_reading_survives_second_recovery(
 	assert_eq!(exec.readings[0].image.page, 2);
 	replays(&events, &state);
 }
+
+#[test]
+fn ordinary_historical_judgment_hold_releases_slot_and_replays_cleanly() {
+	let mut topology = queue_topology(&["a", "b", "c", "d"], "d");
+	topology["load_balancing"][0]["members"] = json!(["b", "d"]);
+	topology["threads"] = json!([
+		{"id":"a-c","participants":["a","c"],"writers":["a","c"],"ask":[["a","c"]],"pass":[],"why":"review"},
+		{"id":"a-d","participants":["a","d"],"writers":["a","d"],"ask":[],"pass":[["a","d"]],"why":"entry"},
+		{"id":"d-b","participants":["d","b"],"writers":["d","b"],"ask":[],"pass":[["d","b"]],"why":"review"},
+		{"id":"b-c","participants":["b","c"],"writers":["b","c"],"ask":[],"pass":[["b","c"]],"why":"exit"}
+	]);
+	let (mut state, mut events) = start_team(topology, &["a", "b", "c", "d"]);
+	events.push(accept(
+		&mut state,
+		Change::LimitChanged {
+			queue: "q".into(),
+			limit: Some(1),
+		},
+	));
+	events.push(accept(&mut state, enqueue(0, 2)));
+	events.push(accept(&mut state, dispatch(0)));
+	events.push(accept(
+		&mut state,
+		bind_seat("b", Uuid::from_u128(0xb90), Uuid::from_u128(0xb91)),
+	));
+	events.push(accept(
+		&mut state,
+		bind_seat("d", Uuid::from_u128(0xd90), Uuid::from_u128(0xd91)),
+	));
+	// Ordinary JudgmentHold (no page_image_mismatch -> held_image_reader is None)
+	// must keep legacy base slot-release semantics even with Working seats so
+	// historical journals created on base 678dddc5 replay cleanly under phase 1.
+	events.push(accept(
+		&mut state,
+		Change::JudgmentHold {
+			queue: "q".into(),
+			item: "0".into(),
+			task: task(0, 1),
+			held: true,
+		},
+	));
+	let q = &state.queues["q"];
+	assert!(q.executions["0"].held_image_reader.is_none());
+	assert!(q.state.items["0"].judgment_hold);
+	assert!(!q.state.items["0"].keeps_slot);
+	assert_eq!(q.state.running_count(), 0);
+	// Item 1 dispatches immediately into the released single slot, matching base 678dddc5.
+	events.push(accept(&mut state, dispatch(1)));
+	assert_eq!(state.queues["q"].state.running_count(), 1);
+	let legacy_bytes = serde_json::to_vec(&events).unwrap();
+	let decoded: Vec<Event> = serde_json::from_slice(&legacy_bytes).unwrap();
+	let replayed = fold(&decoded).unwrap();
+	assert_eq!(replayed.queues["q"].state.running_count(), 1);
+	assert!(replayed.queues["q"].state.items["0"].judgment_hold);
+	assert!(!replayed.queues["q"].state.items["0"].keeps_slot);
+	replays(&events, &state);
+}

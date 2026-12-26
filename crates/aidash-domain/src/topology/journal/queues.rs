@@ -1638,10 +1638,15 @@ impl Queue {
 				continue;
 			}
 			let attempt = self.attempts.get(id).and_then(|m| m.get(&row.attempts));
+			let image_hold = self
+				.executions
+				.get(id)
+				.is_some_and(|exec| exec.held_image_reader.is_some());
 			row.keeps_slot = row.keeps_slot
 				&& ((row.parked() && attempt.is_some_and(AttemptRecord::has_working_participant))
 					|| (row.judgment_hold
-						&& attempt.is_some_and(AttemptRecord::has_active_working_seat)));
+						&& image_hold && attempt
+						.is_some_and(AttemptRecord::has_active_working_seat)));
 		}
 	}
 
