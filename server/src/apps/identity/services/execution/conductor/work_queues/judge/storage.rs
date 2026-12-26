@@ -317,7 +317,7 @@ async fn verify_access(f: &Federation, access: &mut Access, run: &Run) -> Result
 	Ok((space.node == run.node && space.may_use(&starter)).then_some(space_id))
 }
 
-pub(super) async fn run_revoked(
+pub(in super::super) async fn run_revoked(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	tenant: &str,
 	run_id: Uuid,

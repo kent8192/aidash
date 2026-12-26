@@ -789,7 +789,7 @@ mod tests {
 				participant: "c".into(),
 			});
 		fixtures::start(&mut exec, pin);
-		let mut make_run = |who: &str| {
+		let make_run = |exec: &mut ItemExecution, who: &str| {
 			let task = Uuid::new_v4();
 			let run = Run {
 				id: Uuid::new_v4(),
@@ -830,9 +830,9 @@ mod tests {
 			);
 			run
 		};
-		let mut run_a = make_run("a");
-		let run_b = make_run("b");
-		let mut run_c = make_run("c");
+		let mut run_a = make_run(&mut exec, "a");
+		let run_b = make_run(&mut exec, "b");
+		let mut run_c = make_run(&mut exec, "c");
 		let auth = |pairs: &[(ItemSource, &Run)]| AuthorizedImageEvidence {
 			entries: pairs
 				.iter()
@@ -927,7 +927,7 @@ mod tests {
 			.entry("c".into())
 			.or_default()
 			.insert(Uuid::new_v4(), origin_c.clone());
-		let succ_c = make_run("c");
+		let succ_c = make_run(&mut exec, "c");
 		let succ_origin_c = exec.participants["c"].source().unwrap();
 		assert!(!has_unsatisfied_image_evidence_for(
 			&exec,
