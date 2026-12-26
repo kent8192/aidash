@@ -124,6 +124,7 @@ pub struct Cluster {
 	hold_result_of: HeldResult,
 	/// The helper answers `ready` with a failure.
 	pub not_ready: Arc<AtomicBool>,
+	pub unschedulable: Arc<AtomicBool>,
 	/// An ensure that checks the image of its running Pod.
 	pub image_status: Gate,
 	/// A patch in its exec, after the Runner checked the volume.
@@ -452,6 +453,18 @@ impl KubeTransport for Cluster {
 				&& p.spec.as_ref().is_some_and(|s| s.init_containers.is_some())
 			{
 				p = initializing(p);
+			}
+			if self.unschedulable.load(Ordering::SeqCst)
+				&& p.labels().contains_key("aidash.run/task-layer")
+			{
+				p.spec.as_mut().unwrap().node_name = None;
+				p.status = Some(
+					serde_json::from_value(json!({
+						"phase":"Pending",
+						"conditions":[{"type":"PodScheduled","status":"False","reason":"Unschedulable"}]
+					}))
+					.unwrap(),
+				);
 			}
 			if self.unstarted_isolated.load(Ordering::SeqCst)
 				&& p.name_any().starts_with("operation-")
