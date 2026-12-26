@@ -8,7 +8,7 @@ pub(crate) use evidence::independent_page_origins;
 #[path = "judge/packet.rs"]
 mod packet;
 #[path = "judge/storage.rs"]
-pub(in crate::apps::identity::services::execution::conductor) mod storage;
+pub(in super::super) mod storage;
 pub(super) use storage::run_revoked;
 
 use super::super::{Access, Error, Federation, Result, Saved, teams};
