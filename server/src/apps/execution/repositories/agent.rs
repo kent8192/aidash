@@ -461,7 +461,7 @@ impl ExecutionStore for RunStore {
 	) -> Result<()> {
 		crate::database::contention::operation(
 			"save_run",
-			Store::save_run(&self.store, &self.scope, run, token, event),
+			Store::save_step_run(&self.store, &self.scope, run, token, event),
 		)
 		.await
 		.map(|_| ())
@@ -1616,9 +1616,7 @@ impl ExecutionAuthority for Authority<'_> {
 			.map_err(Into::into)
 	}
 	async fn release(&self) -> Result<()> {
-		self.drain_recheck().await;
-		let _idle = self.recheck.lock().await;
-		self.guard.release().await.map(drop).map_err(Into::into)
+		self.release_if_held().await.map(drop)
 	}
 	/// Hold the authority boundary only for this check so the provider call
 	/// stays suspended, whether or not the Run may still infer.
@@ -2055,15 +2053,17 @@ impl ExecutionEnvironment for Environment<'_> {
 		attachments: &[String],
 	) -> Result<()> {
 		use aidash_application::deliverables::DeliverablePort;
-		let stdio_sessions = self.federation.store.stdio_sessions.clone();
-		let run_id = run.id;
-		beside_step(move |outside| {
-			Box::pin(async move {
-				stdio_sessions.close(outside, run_id).await;
-				Ok(())
-			})
-		})
-		.await?;
+		let held = match &self.authority {
+			Some(authority) => authority.release_if_held().await?,
+			None => false,
+		};
+		self.federation
+			.store
+			.close_run_sessions(outside, run.id)
+			.await;
+		if held && let Some(authority) = &self.authority {
+			authority.rejoin().await?;
+		}
 		completion.deliverable.outside_versions = self
 			.federation
 			.store
@@ -2116,22 +2116,20 @@ impl ExecutionEnvironment for Environment<'_> {
 			Some(authority) => authority.release_if_held().await?,
 			None => false,
 		};
-		let collected = super::goal_evidence::collect(
+		let collected = super::goal_evidence::collect_without_attachments(
 			outside,
 			&self.federation.store,
 			&self.run_store.scope,
-			None,
 			run,
 			goal,
-			&[],
 		)
 		.await;
 		if held && let Some(authority) = &self.authority {
 			authority.rejoin().await?;
 		}
 		let mut evidence = collected?;
-		if !attachments.is_empty() && evidence.veto().is_none() {
-			evidence.attachments = self
+		if goal.is_some() && !attachments.is_empty() && evidence.veto().is_none() {
+			(evidence.attachments, evidence.attachment_digests) = self
 				.authority
 				.as_ref()
 				.map(|authority| authority.guard.authority())
@@ -2466,21 +2464,13 @@ impl ExecutionEnvironment for Environment<'_> {
 		.map(Some)
 	}
 	async fn close_plugin_sessions(&self, outside: &mut aidash_application::OutsideTx, run: Uuid) {
-		use aidash_application::ports::tools::PluginSessions;
-		// The Run's Agent Browser ends with it and its state is saved for the person (ADR 0164).
-		// It closes first: closing stdio sessions stops every Runner MCP session of the Run,
-		// the browser's supervisor included, and its state could no longer be exported.
-		let _ = outside;
-		let store = self.federation.store.clone();
-		let _ = beside_step(move |outside| {
-			Box::pin(async move {
-				store.browser_sessions.close(outside, run).await;
-				store.plugin_sessions.close(outside, run).await;
-				store.stdio_sessions.close(outside, run).await;
-				Ok(())
-			})
-		})
-		.await;
+		if let Some(authority) = &self.authority
+			&& let Err(error) = authority.release_if_held().await
+		{
+			tracing::warn!(%run, %error, "step authority release failed before session teardown");
+			return;
+		}
+		self.federation.store.close_run_sessions(outside, run).await;
 	}
 	async fn approval_decider(
 		&self,

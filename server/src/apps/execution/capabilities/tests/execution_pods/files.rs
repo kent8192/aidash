@@ -1234,3 +1234,243 @@ async fn a_conducted_participant_without_the_skill_binding_cannot_load_it(#[futu
 	);
 	p.close().await;
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn goal_evidence_skips_attachment_snapshots_without_a_goal_and_preserves_staging_limits_and_publish_veto(
+	#[future] pod: Pod,
+) {
+	let p = pod.await;
+	let _worker = CapabilityWorker::start(&p);
+	sqlx::query(
+		"INSERT INTO core_capacity_limits (tenant, completion_attachment_files, revision, updated_at) \
+		 VALUES ('acme', 1, 1, CURRENT_TIMESTAMP)",
+	)
+	.execute(p.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	p.runner
+		.lock()
+		.files
+		.insert("report.txt".into(), b"final deliverable".to_vec());
+
+	let new_run = async |title: &str, goal: Option<&str>| {
+		let node = aidash_domain::nodes::NodeName::derived("acme");
+		let (status, opened) = p
+			.post(
+				"/api/threads",
+				json!({
+					"title": title,
+					"request": "Complete the work",
+					"goal": goal,
+					"target_kind": "node",
+					"target": {"id": node, "version": "1"}
+				}),
+			)
+			.await;
+		assert_eq!(status, 200, "{opened}");
+		let task_id: Uuid = serde_json::from_value(opened["task"]["id"].clone()).unwrap();
+		let (status, delegated) = p
+			.post(
+				&format!("/api/tasks/{task_id}/delegate"),
+				json!({
+					"node_id": p.f.config.deployment,
+					"agent": {"id": "research", "version": "1.1.0"}
+				}),
+			)
+			.await;
+		assert_eq!(status, 200, "{delegated}");
+		p.f.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|run| run.task_id == task_id)
+			.expect("delegated Run")
+	};
+
+	// 1. goal=None with >configured file count reaches explicit staging capacity
+	// refusal with zero Runner file snapshots.
+	let over_limit = new_run("Over attachment limit", None).await;
+	p.runner.script([json!({
+		"role": "assistant",
+		"content": json!({
+			"text": "Two files attached.",
+			"attachments": ["missing-a.txt", "missing-b.txt"]
+		})
+		.to_string()
+	})]);
+	let failed_over = p.drive(over_limit.id).await;
+	assert_eq!(failed_over.phase(), aidash_server::domain::RunPhase::Failed);
+	assert_eq!(
+		p.runner.calls("/v2/files/manifest"),
+		0,
+		"goal=None must not snapshot attachments before staging capacity checks"
+	);
+	assert_eq!(p.runner.calls("/v2/files/read"), 0);
+	assert!(
+		format!("{:?}", failed_over.causes).contains("completion_attachment_files"),
+		"expected explicit completion_attachment_files refusal, got {:?}",
+		failed_over.causes
+	);
+
+	// 2. goal=None with a valid single file stages once and publishes.
+	let single_no_goal = new_run("Single file without goal", None).await;
+	p.runner.script([json!({
+		"role": "assistant",
+		"content": json!({
+			"text": "One file attached.",
+			"attachments": ["report.txt"]
+		})
+		.to_string()
+	})]);
+	let completed_no_goal = p.drive(single_no_goal.id).await;
+	assert_eq!(
+		completed_no_goal.phase(),
+		aidash_server::domain::RunPhase::Completed,
+		"{:?}",
+		completed_no_goal.causes
+	);
+	assert_eq!(
+		p.runner.calls("/v2/files/manifest"),
+		1,
+		"valid single file without a Goal must be snapshotted/staged once, not twice"
+	);
+	assert_eq!(p.runner.calls("/v2/files/read"), 1);
+	let (status, history) = common::get(
+		&p.app,
+		&p.token,
+		&format!("/api/threads/{}/message-history", single_no_goal.thread_id),
+	)
+	.await;
+	assert_eq!(status, 200, "{history}");
+	let published: Vec<_> = history["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.flat_map(|message| message["attachments"].as_array().unwrap())
+		.collect();
+	assert_eq!(published.len(), 1, "{history}");
+	assert_eq!(published[0]["filename"], "report.txt");
+
+	// Identical answers and attachment metadata must still bind the judgment
+	// to the exact file bytes the worker observed.
+	let mut digests = Vec::new();
+	for (index, bytes) in [b"final deliverable", b"other deliverable"]
+		.into_iter()
+		.enumerate()
+	{
+		p.runner
+			.lock()
+			.files
+			.insert("report.txt".into(), bytes.to_vec());
+		let with_goal = new_run("Single file with goal", Some("Attach report.txt")).await;
+		p.runner.script([
+			json!({
+				"role": "assistant",
+				"content": json!({
+					"text": "Attached for judgment.",
+					"attachments": ["report.txt"]
+				})
+				.to_string()
+			}),
+			json!({
+				"role": "assistant",
+				"content": format!(
+					"```json\n{}\n```",
+					json!({"verdict": "met", "reason": "report.txt attachment evidence verified"})
+				)
+			}),
+		]);
+		let completed_with_goal = p.drive(with_goal.id).await;
+		assert_eq!(
+			completed_with_goal.phase(),
+			aidash_server::domain::RunPhase::Completed,
+			"{:?}",
+			completed_with_goal.causes
+		);
+		assert_eq!(
+			p.runner.calls("/v2/files/manifest"),
+			1 + 2 * (index + 1),
+			"with a Goal, snapshot once for judgment and once for staging"
+		);
+		assert_eq!(p.runner.calls("/v2/files/read"), 2 + index);
+		let record = completed_with_goal
+			.context
+			.goal_judging
+			.last
+			.as_ref()
+			.unwrap();
+		digests.push(
+			record
+				.input_digest
+				.clone()
+				.expect("persisted Goal judge input digest"),
+		);
+	}
+	assert_ne!(
+		digests[0], digests[1],
+		"same-size file changes must affect judgment evidence"
+	);
+	let judge_seen = p.runner.lock().model_requests.iter().any(|req| {
+		let text = req["messages"].to_string();
+		text.contains("You judge whether a task's Goal has been met") && text.contains("report.txt")
+	});
+	assert!(
+		judge_seen,
+		"Goal judge request must carry attachment evidence"
+	);
+
+	// 4. goal=None retains the unresolved-publication veto.
+	let vetoed = new_run("Unresolved publish veto", None).await;
+	let veto_worker = Uuid::new_v4();
+	let mut leased =
+		p.f.store
+			.lease_run(veto_worker, 30)
+			.await
+			.unwrap()
+			.expect("lease vetoed Run");
+	assert_eq!(leased.id, vetoed.id);
+	leased
+		.context
+		.publish_failures
+		.push(aidash_domain::goal::evidence::PublishAttempt {
+			destination: "drive:acme/reports/out.txt".into(),
+			at: chrono::Utc::now(),
+			failure: Some(aidash_domain::goal::evidence::PublishFailure {
+				code: "CONFLICT".into(),
+				message: "base version moved".into(),
+			}),
+		});
+	p.f.store
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			veto_worker,
+			aidash_domain::run_state::RunEventKind::SourcesObserved,
+		)
+		.await
+		.unwrap();
+	p.f.store
+		.release_lease(&TEST_FIXTURE, vetoed.id, veto_worker)
+		.await
+		.unwrap();
+	p.runner
+		.script([json!({"role": "assistant", "content": "Stopping without retrying publish."})]);
+	let finished_veto = p.drive(vetoed.id).await;
+	assert_eq!(
+		finished_veto.phase(),
+		aidash_server::domain::RunPhase::Failed
+	);
+	assert!(
+		finished_veto
+			.context
+			.final_completion
+			.as_ref()
+			.and_then(|completion| completion.harness_failure.as_ref())
+			.is_some(),
+		"unresolved publication attempt must still veto completion when goal=None"
+	);
+
+	p.close().await;
+}
