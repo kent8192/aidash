@@ -340,10 +340,42 @@ struct PeerActivity {
 	origin: std::time::Instant,
 	served: AtomicUsize,
 	attachment_fetches: AtomicUsize,
+	spool_probe: std::sync::OnceLock<SpoolProbe>,
 	/// Opt in for the two-Node privacy check only. Never print peer payloads.
 	exchange: std::sync::OnceLock<std::sync::Mutex<String>>,
 	/// Milliseconds after `origin` of the last served response.
 	last: AtomicU64,
+}
+struct SpoolProbe {
+	directory: std::path::PathBuf,
+	requests: Arc<Mutex<Vec<Value>>>,
+	second_part: std::sync::OnceLock<(u64, usize)>,
+}
+impl SpoolProbe {
+	fn spool_files(&self) -> impl Iterator<Item = std::fs::DirEntry> {
+		std::fs::read_dir(&self.directory)
+			.unwrap()
+			.map(|entry| entry.unwrap())
+			.filter(|entry| {
+				entry
+					.file_name()
+					.to_string_lossy()
+					.starts_with(aidash_application::worker_budget::SPOOL_FILE_PREFIX)
+			})
+	}
+	fn image_bytes_written(&self) -> u64 {
+		use std::io::Read as _;
+		let prefix = &include_bytes!("../../execution/tests/support/media/pixel.png")[..32];
+		self.spool_files()
+			.filter_map(|entry| {
+				let mut file = std::fs::File::open(entry.path()).unwrap();
+				let mut header = [0; 32];
+				(file.read_exact(&mut header).is_ok() && header == prefix)
+					.then(|| entry.metadata().unwrap().len())
+			})
+			.max()
+			.unwrap_or(0)
+	}
 }
 impl PeerActivity {
 	fn new() -> Self {
@@ -351,6 +383,7 @@ impl PeerActivity {
 			origin: std::time::Instant::now(),
 			served: AtomicUsize::new(0),
 			attachment_fetches: AtomicUsize::new(0),
+			spool_probe: std::sync::OnceLock::new(),
 			exchange: std::sync::OnceLock::new(),
 			last: AtomicU64::new(0),
 		}
@@ -387,6 +420,15 @@ impl reinhardt::Middleware for PeerActivityMiddleware {
 		}
 		if request.uri.path() == "/federation/v0.1/thread-attachment/1/fetch" {
 			self.0.attachment_fetches.fetch_add(1, Ordering::AcqRel);
+			if let Some(probe) = self.0.spool_probe.get() {
+				let input: Value = serde_json::from_slice(request.body()).unwrap();
+				if input["offset"].as_u64() == Some(4 * 1024 * 1024) {
+					let _ = probe.second_part.set((
+						probe.image_bytes_written(),
+						probe.requests.lock().await.len(),
+					));
+				}
+			}
 		}
 		let response = next.handle(request).await;
 		if federation {
@@ -1248,6 +1290,129 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 			))
 	);
 	p.close().await;
+}
+
+/// A valid one-pixel PNG whose ancillary text makes it span two peer parts.
+fn multipart_png() -> Vec<u8> {
+	let mut bytes = include_bytes!("../../execution/tests/support/media/pixel.png").to_vec();
+	let iend = bytes.split_off(bytes.len() - 12);
+	assert_eq!(&iend[4..8], b"IEND");
+	let len = 4 * 1024 * 1024 + 64;
+	bytes.extend_from_slice(&(len as u32).to_be_bytes());
+	let start = bytes.len();
+	bytes.extend_from_slice(b"tEXtpadding\0");
+	bytes.resize(start + 4 + len, b'x');
+	let mut crc = !0u32;
+	for &byte in &bytes[start..] {
+		crc ^= u32::from(byte);
+		for _ in 0..8 {
+			crc = (crc >> 1) ^ if crc & 1 != 0 { 0xedb88320 } else { 0 };
+		}
+	}
+	bytes.extend_from_slice(&(!crc).to_be_bytes());
+	bytes.extend(iend);
+	bytes
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn remote_attachment_spools_the_first_part_before_fetching_the_second(
+	#[future(awt)]
+	#[with(false, false, false, false, false, false, true, true)]
+	scoped_pair: Pair,
+) {
+	use base64::Engine as _;
+	let mut p = scoped_pair;
+	let directory = tempfile::tempdir().unwrap();
+	let memory = p.b.store.step_admission.memory().clone();
+	let spool = aidash_application::worker_budget::WorkerSpool::new(
+		directory.path().to_path_buf(),
+		16 * 1024 * 1024,
+	)
+	.unwrap();
+	p.b.store.step_admission = Arc::new(
+		aidash_server::database::admission::StepAdmission::with_budgets(32, 1, memory, spool),
+	);
+	p.peers
+		.spool_probe
+		.set(SpoolProbe {
+			directory: directory.path().to_path_buf(),
+			requests: p.requests.clone(),
+			second_part: std::sync::OnceLock::new(),
+		})
+		.ok()
+		.unwrap();
+	let thread =
+		p.a.store
+			.task(&TEST_FIXTURE, p.task)
+			.await
+			.unwrap()
+			.thread_id;
+	let bytes = multipart_png();
+	let upload = common::tus_upload_in_parts(
+		&p.aa,
+		&p.token,
+		"multipart.png",
+		"image/png",
+		&bytes,
+		1024 * 1024,
+	)
+	.await;
+	let (status, attachment) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/threads/{thread}/attachments"),
+		json!({"upload_id":upload}),
+	)
+	.await;
+	assert_eq!(status, 200, "{attachment}");
+	let (status, message) = request(
+		&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/channel-messages"),
+		json!({"content":"inspect this", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]}),
+	).await;
+	assert_eq!(status, 200, "{message}");
+	let credential = common::issued_credential(&p.a.store, "acme", "alice").await;
+	assert_eq!(common::set_peer_mapping(&p.a, "acme", "alice", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"source_node":node_of(&p.b),"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":true,"expected_revision":0})).await.0, 200);
+	*p.model.selected_attachment.lock().await = Some(attachment["id"].as_str().unwrap().to_owned());
+	for _ in 0..8 {
+		let run = p.run().await;
+		if p.requests.lock().await.len() >= 3
+			|| run.phase().is_terminal()
+			|| run.control.as_str() == "PAUSED"
+		{
+			break;
+		}
+		p.step().await;
+	}
+	let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+	let sent = p
+		.requests
+		.lock()
+		.await
+		.get(2)
+		.is_some_and(|request| request.to_string().contains(&encoded));
+	let probe = p.peers.spool_probe.get().unwrap();
+	let observed = probe.second_part.get().copied();
+	let remaining = probe.spool_files().count();
+	p.close().await;
+	assert!(
+		sent,
+		"the real provider must receive the verified original attachment"
+	);
+	let (written, calls) = observed.expect("Home must serve a second byte part");
+	assert_eq!(
+		calls, 2,
+		"provider cannot receive this request before whole verification"
+	);
+	assert!(
+		written >= 3 * 1024 * 1024,
+		"first part must reach disk before another is fetched; on-disk bytes: {written}"
+	);
+	assert_eq!(
+		remaining, 0,
+		"the verified remote spool is removed after send"
+	);
 }
 
 /// An image-capable Agent approved on both nodes.
