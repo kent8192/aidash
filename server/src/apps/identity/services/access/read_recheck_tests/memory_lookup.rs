@@ -899,7 +899,7 @@ async fn legacy_personal_sources_without_restricted_threads_follow_thread_read_a
 async fn remote_participant_memory_edit_with_admission_run_stays_readable(
 	#[future] database: DatabaseFixture,
 ) {
-	let f = Fixture::new(database.await).await;
+	let f = fixture(database.await, 0).await;
 	let remote_admission = Uuid::new_v4();
 	let missing_local_run = Uuid::new_v4();
 
