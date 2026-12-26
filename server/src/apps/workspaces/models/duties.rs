@@ -315,6 +315,10 @@ pub struct DutyEventRecord {
 	/// in the order of `seq`: results are routed first (#1659).
 	#[field(null = true)]
 	pub delivered_at: Option<DateTime<Utc>>,
+	/// When it was offered to the plans that wait for one of the Duty's events. A wait
+	/// that was still being written then takes it later (#1659).
+	#[field(null = true)]
+	pub observed_at: Option<DateTime<Utc>>,
 }
 
 /// A Task's booking of the next event of a trigger (#1011): the event wakes

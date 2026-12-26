@@ -55,7 +55,6 @@ pub(super) async fn settle_all(
 }
 
 /// Whether nothing is left to do for the seat.
-
 async fn settle(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
@@ -74,8 +73,7 @@ async fn settle(
 			// The Duty's row comes before its seats and its events.
 			let duty = duty_repository::load(&mut *tx, tenant, seat.duty_id, true).await?;
 			if seat.standing {
-				if repository::settle(&mut *tx, id, now).await?
-					&& seat.ended_at.is_none()
+				if let Some(seat) = repository::settle(&mut *tx, id, now).await?
 					&& let Some(duty) = duty
 				{
 					send_result(&mut *tx, &seat, &duty, now).await?;

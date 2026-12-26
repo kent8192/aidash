@@ -2890,6 +2890,76 @@ async fn a_teams_results_wait_in_order_and_reach_only_who_may_read_them(
 	c.close().await;
 }
 
+/// A document may let go of a standing Duty while the scheduler waits for the Duty's
+/// row. What the seat says when it is settled decides, not what was read before (#1659, ADR 0266).
+#[rstest::rstest]
+#[case::the_result_was_owed_already(true)]
+#[case::the_result_was_given_up_before(false)]
+#[tokio::test]
+async fn a_seat_that_ends_while_it_is_settled_sends_only_a_result_it_owes(
+	#[future] capability_fixture: CoreFixture,
+	#[case] owed: bool,
+) {
+	// Arrange: a team ended, and somebody else holds the row of the Duty it names.
+	let c = capability_fixture.await;
+	let home = thread(&c).await;
+	let duty = register(&c, home, definition("Release notes", 3600)).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let team = register(&c, home, definition("Team", 3600)).await;
+	let (status, run) = run_now(&c, serde_json::from_value(team["id"].clone()).unwrap()).await;
+	assert_eq!(status, 200, "{run}");
+	let task: Uuid = serde_json::from_value(run["task_id"].clone()).unwrap();
+	hold(&c, id, task, true, false).await;
+	finish_task(&c, task).await;
+	let driver = c.f.store.pool.fixture_driver();
+	let mut holder = driver.begin().await.unwrap();
+	let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+		.fetch_one(&mut *holder)
+		.await
+		.unwrap();
+	sqlx::query("UPDATE duties SET updated_at = updated_at WHERE id = $1")
+		.bind(id)
+		.execute(&mut *holder)
+		.await
+		.unwrap();
+
+	// Act: the seat ends after the scheduler read it and before it has the row.
+	let (settled, ()) = tokio::join!(pass(&c.f, Utc::now()), async {
+		tokio::time::timeout(std::time::Duration::from_secs(20), async {
+			while !sqlx::query_scalar::<_, bool>(
+				"SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+			)
+			.bind(holder_pid)
+			.fetch_one(driver)
+			.await
+			.unwrap()
+			{
+				tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("the scheduler waits for the Duty");
+		sqlx::query("UPDATE duty_seats SET ended_at = now(), send_result = $2 WHERE duty_id = $1")
+			.bind(id)
+			.bind(owed)
+			.execute(driver)
+			.await
+			.unwrap();
+		holder.commit().await.unwrap();
+	});
+	settled.unwrap();
+	pass(&c.f, Utc::now()).await.unwrap();
+
+	// Assert
+	let results = events_of(&c, id)
+		.await
+		.into_iter()
+		.filter(|event| event["source"] == "thread_result")
+		.count();
+	assert_eq!(results, usize::from(owed));
+	c.close().await;
+}
+
 /// The plan of a Tenant that allows this many Duties.
 struct DutyCap(u32);
 

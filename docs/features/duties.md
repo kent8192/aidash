@@ -371,7 +371,8 @@ and of a Playbook hold them the same way:
 - **`send_result`** sends the standing Duty an event with source `thread_result`
   when the team's Task ends. Its payload has the fields of `conductor_result`,
   and it goes to the Router or, without one, starts the Duty's work. A Duty
-  receives no result of a Task it started itself.
+  receives no result of a Task it started itself. A result that the team reached
+  before the document changed or the Card got its next request is still sent.
 
 The person approves such a document as they approve `duty_create`. A Duty Seat
 starts nothing more once the document drops it, the team stops or the Root Task

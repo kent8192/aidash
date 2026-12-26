@@ -29,6 +29,8 @@ pub(crate) struct DutySeat {
 	/// It outlives the Thread: only what the Thread waits for ends.
 	#[field]
 	pub standing: bool,
+	/// The standing Duty gets what `task_id` reaches. Once the seat ended, only a Task
+	/// that was done by then still owes it.
 	#[field]
 	pub send_result: bool,
 	/// The row of `duty_plan_waits` it registered, if the document waits for it.

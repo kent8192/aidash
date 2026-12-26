@@ -1,7 +1,8 @@
 // reinhardt-migration-source: 1
 // The Duties a Topology document holds (#1659, ADR 0266): which Duty stands for
 // each entry, and when the Thread stops needing it. A wait a document writes keeps
-// the last event recorded before it, since only later ones answer it.
+// the last event recorded before it, since only later ones answer it, and takes the ones
+// that were delivered while the document was being applied once.
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
@@ -35,6 +36,16 @@ pub(super) fn migration() -> Migration {
 		.add_operation(Operation::AddColumn {
 			table: "duty_plan_waits".into(),
 			column: ColumnDefinition::new("after_seq", FieldType::BigInteger),
+			mysql_options: None,
+		})
+		.add_operation(Operation::AddColumn {
+			table: "duty_plan_waits".into(),
+			column: ColumnDefinition::new("caught_up_at", FieldType::TimestampTz),
+			mysql_options: None,
+		})
+		.add_operation(Operation::AddColumn {
+			table: "duty_events".into(),
+			column: ColumnDefinition::new("observed_at", FieldType::TimestampTz),
 			mysql_options: None,
 		})
 }

@@ -4637,6 +4637,320 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 	assert!(mark["snapshot"]["task_plan"]["plan"]["entries"]["verification"].is_null());
 }
 
+/// A Conductor parked on a question, and a standing Duty of its requester that a
+/// webhook wakes. A busy Duty skips an event, which still reaches whoever waits.
+async fn parked_with_standing_duty(fixture: &common::ApplicationFixture) -> (Scenario, Run, Value) {
+	enable_duty_webhooks(&fixture.application).await;
+	let scenario = Scenario::open(
+		fixture,
+		false,
+		vec![
+			call(
+				"goal_propose",
+				json!({"goal":"Verify the balances from authoritative sources."}),
+			),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Which edition will be published?"}),
+			),
+		],
+	)
+	.await;
+	let root = scenario.until(RunPhase::Waiting).await;
+	let (status, duty) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/duties", scenario.thread),
+		json!({"title":"Archive receipt","mission":"Collect the unique receipt.",
+			"agent":{"id":"research","version":"1.0.0"},
+			"trigger":{"kind":"interval","every_seconds":3600}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{duty}");
+	let (status, trigger) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/duties/{}/triggers", duty["id"].as_str().unwrap()),
+		json!({"kind":"webhook","while_busy":"skip"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{trigger}");
+	(scenario, root, trigger)
+}
+
+async fn apply_plan(
+	scenario: &Scenario,
+	root: &Run,
+	revision: u64,
+	operation: Value,
+	key: &str,
+) -> Value {
+	use aidash_server::authorization::services::execution::StepAuthority;
+
+	let change = json!({"revision":revision,"operations":[operation]});
+	let applied = StepAuthority::begin(&scenario.runtime, root)
+		.await
+		.unwrap()
+		.task_plan_call(
+			&scenario.runtime,
+			root,
+			"task_plan_apply",
+			json!({"document":change.to_string()}),
+			key,
+		)
+		.await
+		.unwrap();
+	assert_eq!(applied["violations"], json!([]), "{applied}");
+	applied
+}
+
+fn plan_task(id: &str, duty: Value) -> Value {
+	let mut team = document();
+	team["duties"] = json!([duty]);
+	json!({"id":id,"deliverable":"Accepted receipts",
+		"completion_criteria":"Cites the source.","topology":team,"dependencies":[]})
+}
+
+fn receipts_task(duty: Value) -> Value {
+	plan_task("receipts", duty)
+}
+
+async fn complete_task_in_fixture(scenario: &Scenario, task: Uuid) {
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.begin(&TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(task)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update.value("status", "COMPLETED").and_where(
+				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(task)),
+			);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+}
+
+/// An event that is recorded and delivered after a document read which events came
+/// before it, but before its wait is visible, answers that wait once (#1659, ADR 0266).
+#[rstest::rstest]
+#[tokio::test]
+async fn an_event_delivered_while_its_wait_is_written_wakes_the_conductor_once(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// Arrange: an event that matches came before the document.
+	let (scenario, root, trigger) = parked_with_standing_duty(&fixture).await;
+	let send = async |edition: u8| -> Uuid {
+		let body = json!({"state":"published","edition":edition}).to_string();
+		let (status, receipt) = send_event(
+			&fixture.application,
+			trigger["url"].as_str().unwrap(),
+			trigger["secret"].as_str().unwrap(),
+			body.as_bytes(),
+		)
+		.await;
+		assert_eq!(status, 200, "{receipt}");
+		serde_json::from_value(receipt["event_id"].clone()).unwrap()
+	};
+	send(1).await;
+	let driver = scenario.runtime.store.pool.fixture_driver();
+
+	// Act: the wait cannot be written until the next event was delivered.
+	let mut barrier = driver.begin().await.unwrap();
+	sqlx::query("LOCK TABLE duty_plan_waits IN SHARE MODE")
+		.execute(&mut *barrier)
+		.await
+		.unwrap();
+	let duty = json!({"kind":"standing","id":"archive","why":"It watches the archive.",
+		"duty":trigger["duty_id"],
+		"wait":{"condition":"The archive was published.","matches":{"state":"published"}}});
+	let (_, during) = tokio::join!(
+		apply_plan(
+			&scenario,
+			&root,
+			0,
+			json!({"operation":"append","task":receipts_task(duty)}),
+			"wait-in-a-race",
+		),
+		async {
+			tokio::time::timeout(std::time::Duration::from_secs(20), async {
+				while sqlx::query_scalar::<_, i64>(
+					"SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'INSERT INTO \"duty_plan_waits\"%'",
+				)
+				.fetch_one(driver)
+				.await
+				.unwrap() == 0
+				{
+					tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+				}
+			})
+			.await
+			.expect("the document writes its wait");
+			let event = send(2).await;
+			let outcome: String =
+				sqlx::query_scalar("SELECT outcome FROM duty_events WHERE id = $1")
+					.bind(event)
+					.fetch_one(driver)
+					.await
+					.unwrap();
+			assert_ne!(outcome, "pending", "it was delivered already");
+			barrier.commit().await.unwrap();
+			event
+		}
+	);
+	let answer = async || scenario.card().await["task_plan"]["observations"][0]["event_id"].clone();
+	assert!(answer().await.is_null(), "nobody saw the wait yet");
+	for _ in 0..2 {
+		pass(&scenario.runtime, Utc::now()).await.unwrap();
+	}
+
+	// Assert: the event of the race answered, not the one before the document.
+	assert_eq!(answer().await, json!(during));
+	let woken: Vec<String> = sqlx::query_scalar(
+		"SELECT reason FROM run_activations WHERE run_id = $1 AND reason LIKE 'duty_event:%'",
+	)
+	.bind(root.id)
+	.fetch_all(driver)
+	.await
+	.unwrap();
+	assert_eq!(woken, [format!("duty_event:{during}")]);
+}
+
+/// The Card's next request holds Duties of its own. The result that the team of an
+/// earlier one owes a standing Duty still reaches it once, whereas dropping
+/// `send_result` before a Task finishes sends no stale result (#1659, ADR 0266).
+#[rstest::rstest]
+#[tokio::test]
+async fn the_next_request_keeps_the_result_an_ended_team_owes(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// Arrange: an earlier request completed while subscribed, and a second team
+	// drops `send_result` before its Task finishes.
+	let (scenario, root, trigger) = parked_with_standing_duty(&fixture).await;
+	let standing = |why: &str, send_result: bool| {
+		json!({"kind":"standing","id":"archive","why":why,
+			"duty":trigger["duty_id"],"send_result":send_result})
+	};
+	let (status, opened) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/threads",
+		json!({
+			"request":"Check the earlier receipts.",
+			"node":aidash_domain::nodes::NodeName::derived("acme"),
+			"task_model":{"model":{"id":"model","version":"1.0.0"}}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{opened}");
+	let driver = scenario.runtime.store.pool.fixture_driver();
+	let earlier_thread: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
+	let earlier: Uuid = sqlx::query_scalar("SELECT id FROM tasks WHERE thread_id = $1")
+		.bind(earlier_thread)
+		.fetch_one(driver)
+		.await
+		.unwrap();
+	complete_task_in_fixture(&scenario, earlier).await;
+
+	apply_plan(
+		&scenario,
+		&root,
+		0,
+		json!({"operation":"append","task":receipts_task(standing("It keeps the receipts.", true))}),
+		"first-request",
+	)
+	.await;
+	let team: Uuid = sqlx::query_scalar("SELECT task_id FROM duty_seats")
+		.fetch_one(driver)
+		.await
+		.unwrap();
+	let moved =
+		sqlx::query("UPDATE duty_seats SET task_id = $1, root_task_id = $1 WHERE task_id = $2")
+			.bind(earlier)
+			.bind(team)
+			.execute(driver)
+			.await
+			.unwrap()
+			.rows_affected();
+	assert_eq!(moved, 1);
+
+	let wait = json!({"condition":"The archive was published.","matches":{"state":"published"}});
+	let standing_with_wait = |why: &str, send_result: bool| {
+		json!({"kind":"standing","id":"archive","why":why,
+			"duty":trigger["duty_id"],"wait":wait,"send_result":send_result})
+	};
+	apply_plan(
+		&scenario,
+		&root,
+		1,
+		json!({"operation":"append","task":plan_task("unsubscribed", standing_with_wait("Subscribed while open.", true))}),
+		"unsubscribed-append",
+	)
+	.await;
+	let unsubscribed_team: Uuid =
+		sqlx::query_scalar("SELECT task_id FROM duty_seats WHERE task_id <> $1")
+			.bind(earlier)
+			.fetch_one(driver)
+			.await
+			.unwrap();
+
+	// Act: drop `send_result` while `unsubscribed_team` is still open, then complete it;
+	// and apply the next request's document before the scheduler settles `earlier`.
+	apply_plan(
+		&scenario,
+		&root,
+		2,
+		json!({"operation":"edit","task":plan_task("unsubscribed", standing_with_wait("Unsubscribed before end.", false))}),
+		"unsubscribed-edit",
+	)
+	.await;
+	complete_task_in_fixture(&scenario, unsubscribed_team).await;
+
+	apply_plan(
+		&scenario,
+		&root,
+		3,
+		json!({"operation":"edit","task":receipts_task(standing("It still keeps the receipts.", true))}),
+		"next-request",
+	)
+	.await;
+	for _ in 0..2 {
+		pass(&scenario.runtime, Utc::now()).await.unwrap();
+	}
+
+	// Assert: only the completed earlier request published a result; the pre-end
+	// unsubscribed team published none, and the next request stays independent.
+	let results: Vec<Value> = sqlx::query_scalar(
+		"SELECT payload->'task_id' FROM duty_events WHERE source = 'thread_result'",
+	)
+	.fetch_all(driver)
+	.await
+	.unwrap();
+	assert_eq!(results, [json!(earlier)]);
+	let mut open: Vec<(Uuid, bool)> =
+		sqlx::query_as("SELECT task_id, send_result FROM duty_seats WHERE settled_at IS NULL")
+			.fetch_all(driver)
+			.await
+			.unwrap();
+	open.sort();
+	let mut expected = vec![(unsubscribed_team, false), (team, true)];
+	expected.sort();
+	assert_eq!(open, expected);
+}
+
 /// #1659, ADR 0266: Aidash creates a Duty Seat's Duty as the requester when the
 /// team starts, keeps it while the document does, and ends it for good after.
 #[rstest::rstest]

@@ -57,6 +57,21 @@ pub(super) fn migration() -> Migration {
 			mysql_options: None,
 			operator_class: None,
 		})
+		.add_operation(Operation::CreateNamedIndex {
+			table: "duty_plan_waits".into(),
+			name: "duty_plan_waits_behind".into(),
+			columns: vec!["id".into()],
+			unique: false,
+			index_type: Some(IndexType::BTree),
+			where_clause: Some(
+				"after_seq IS NOT NULL AND caught_up_at IS NULL AND event_id IS NULL AND released_at IS NULL"
+					.into(),
+			),
+			concurrently: false,
+			expressions: None,
+			mysql_options: None,
+			operator_class: None,
+		})
 		// Row policies have no typed operation.
 		.add_operation(Operation::RunSQL {
 			sql: include_str!("sql/forward/0167_duty_seats_rules.sql").into(),

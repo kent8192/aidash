@@ -1693,6 +1693,43 @@ pub(super) async fn deliver_pending(
 	}
 }
 
+/// Gives each new wait of a document the events that were delivered while the document
+/// was being applied (#1659). Whether one answered. A wait that fails stays behind, and
+/// paging past it tries each at most once per pass.
+pub(super) async fn catch_up_waits(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+) -> Result<bool> {
+	const BATCH: u64 = 256;
+	let mut answered = false;
+	let mut after = None;
+	loop {
+		let page = repository::waits_behind(&f.store.pool, after, BATCH).await?;
+		let last_page = page.len() < BATCH as usize;
+		for (tenant, duty, wait) in page {
+			after = Some(wait);
+			let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
+			let caught_up = f
+				.store
+				.pool
+				.scoped_with(outside, &scope, async |tx| {
+					repository::catch_up_wait(&mut *tx, &tenant, duty, wait).await
+				})
+				.await;
+			match caught_up {
+				Ok(woken) => answered |= woken,
+				Err(error) => {
+					tracing::warn!(%error, %wait, "a wait for a Duty's event could not be caught up");
+					outside.continue_after(error)?;
+				}
+			}
+		}
+		if last_page {
+			return Ok(answered);
+		}
+	}
+}
+
 /// Whether a webhook sender should send an event again: it was not recorded
 /// because something that may pass stopped it, such as a policy change racing
 /// the start or an unavailable peer, which would otherwise answer 409 or 500.

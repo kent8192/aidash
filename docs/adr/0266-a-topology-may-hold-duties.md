@@ -10,7 +10,7 @@ Decided on 2026-12-13 and 2026-12-23 in the grillings of #1659 (decisions 5 to 8
 - **A standing Duty is named by its id.** It must be the person's own and active. It outlives the Thread.
 - **A Playbook may leave a standing Duty open.** Whoever uses the Playbook chooses one; as written, it cannot start before that. A Playbook published to the Marketplace always leaves them open, because an id means nothing in another Tenant.
 - **A Duty may state the event the Conductor waits for,** in words and as exact payload fields. The Card cannot finish while such an event is outstanding. The Conductor stops waiting by changing the document.
-- **A standing Duty may receive the team's result** (`send_result`) as an event with source `thread_result` when the team's Task ends. It continues the chain of causes, so work that starts work from its own results stops at the limit of [ADR 0214](0214-every-event-is-recorded-first-and-a-duty-trigger-is-a-subscription-to-recorded-events.md). A Duty never receives the result of a Task it started itself, since it learns of that already.
+- **A standing Duty may receive the team's result** (`send_result`) as an event with source `thread_result` when the team's Task ends. It continues the chain of causes, so work that starts work from its own results stops at the limit of [ADR 0214](0214-every-event-is-recorded-first-and-a-duty-trigger-is-a-subscription-to-recorded-events.md). A Duty never receives the result of a Task it started itself, since it learns of that already. Dropping `send_result` only gives up results that have not been reached yet.
 - **A document that holds Duties needs the approval `duty_create` needs.** It gives a script or an Agent standing work in the person's name.
 
 ## Considered Options

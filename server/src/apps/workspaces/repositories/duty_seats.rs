@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use reinhardt::db::{backends::TransactionExecutor, orm::Model};
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	SelectStatement,
+	SelectStatement, SimpleExpr,
 };
 use uuid::Uuid;
 
@@ -45,7 +45,8 @@ pub(crate) async fn insert(tx: &mut dyn TransactionExecutor, seat: &DutySeat) ->
 	Ok(())
 }
 
-/// Saves what the document says about a seat that keeps its Duty.
+/// Saves what the document says about a seat that keeps its Duty. The result of a Task
+/// that is done is owed already, so dropping `send_result` then changes nothing.
 pub(crate) async fn rewrite(
 	tx: &mut dyn TransactionExecutor,
 	seat: Uuid,
@@ -56,7 +57,14 @@ pub(crate) async fn rewrite(
 	native::query(
 		&Query::update()
 			.table(Alias::new("duty_seats"))
-			.value(Alias::new("send_result"), send_result)
+			.value_expr(
+				Alias::new("send_result"),
+				if send_result {
+					Expr::value(true).into()
+				} else {
+					owed()
+				},
+			)
 			.value(Alias::new("wait_id"), wait)
 			.and_where(Expr::col("id").eq(Expr::value(seat)))
 			.to_string(PostgresQueryBuilder),
@@ -64,6 +72,14 @@ pub(crate) async fn rewrite(
 	.execute(tx)
 	.await?;
 	Ok(())
+}
+
+/// Whether a seat that ends now still has to send its team's result: the Task that
+/// reached it is done, and the scheduler has yet to tell the Duty.
+fn owed() -> SimpleExpr {
+	Expr::col("send_result")
+		.eq(true)
+		.and(Expr::col("task_id").not_in_subquery(open_tasks()))
 }
 
 /// Marks seats of `thread` as ended and stops waiting for their events: those
@@ -99,12 +115,14 @@ pub(crate) async fn end(
 			.to_owned(),
 	)
 	.await?;
-	// orm-query-exception: the rows to end are a subquery, and only this column may change
+	// orm-query-exception: the rows to end are a subquery, and only these columns may change
 	native::query(
 		&Query::update()
 			.table(Alias::new("duty_seats"))
 			.value(Alias::new("ended_at"), Utc::now())
+			.value_expr(Alias::new("send_result"), owed())
 			.and_where(Expr::col("id").in_subquery(ending("id")))
+			.and_where(Expr::col("settled_at").is_null())
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(tx)
@@ -288,6 +306,28 @@ pub(crate) async fn is_over(
 	.is_some())
 }
 
+/// Whether nothing open still holds this seat back from settlement. A standing seat
+/// that still owes its team's result waits for `task_id`, even if `root_task_id`
+/// closed first.
+fn ready_to_settle() -> Condition {
+	Condition::any()
+		.add(Expr::col("ended_at").is_not_null())
+		.add(
+			Condition::all()
+				.add(Expr::col("root_task_id").not_in_subquery(open_tasks()))
+				.add(
+					Expr::col("standing")
+						.eq(false)
+						.or(Expr::col("send_result").eq(false)),
+				),
+		)
+		.add(
+			Condition::all()
+				.add(Expr::col("send_result").eq(true))
+				.add(Expr::col("task_id").not_in_subquery(open_tasks())),
+		)
+}
+
 /// Seats that still ask for something: ended ones, those whose Card is done and
 /// those whose team is done and sends its result. Oldest first, across Tenants,
 /// from past the `(created_at, id)` a previous page ended at.
@@ -302,14 +342,7 @@ pub(crate) async fn due(
 	due.columns(["tenant", "id", "created_at"].map(Alias::new))
 		.from(Alias::new("duty_seats"))
 		.and_where(Expr::col("settled_at").is_null())
-		.and_where(
-			Expr::col("ended_at")
-				.is_not_null()
-				.or(Expr::col("root_task_id").not_in_subquery(open_tasks()))
-				.or(Expr::col("send_result")
-					.eq(true)
-					.and(Expr::col("task_id").not_in_subquery(open_tasks()))),
-		)
+		.cond_where(ready_to_settle())
 		.order_by(Alias::new("created_at"), Order::Asc)
 		.order_by(Alias::new("id"), Order::Asc)
 		.limit(limit);
@@ -331,7 +364,8 @@ pub(crate) async fn due(
 		.await
 }
 
-/// A seat nobody settled yet, read under the Duty's lock when it has one.
+/// A seat nobody settled yet. A document may end it at any time: what it owes is
+/// decided by the row [`settle`] returns.
 pub(crate) async fn unsettled(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -347,25 +381,29 @@ pub(crate) async fn unsettled(
 		.pop())
 }
 
-/// Whether this call settled the seat: another replica may have been first.
+/// Settles the seat and returns it as it was at that moment, or None when another
+/// replica was first or `task_id` has not finished yet. A document that ended it
+/// since [`unsettled`] read it is in it.
 pub(crate) async fn settle(
 	tx: &mut dyn TransactionExecutor,
 	id: Uuid,
 	now: DateTime<Utc>,
-) -> Result<bool> {
+) -> Result<Option<DutySeat>> {
 	// orm-query-exception: a conditional update decides which replica settles the seat
-	Ok(native::query(
+	native::query(
 		&Query::update()
 			.table(Alias::new("duty_seats"))
 			.value(Alias::new("settled_at"), now)
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.and_where(Expr::col("settled_at").is_null())
+			.cond_where(ready_to_settle())
+			.returning_all()
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(tx)
+	.fetch_optional(tx)
 	.await?
-	.rows_affected()
-		== 1)
+	.map(native::Row::into_model)
+	.transpose()
 }
 
 /// The Runs a Duty started that nobody asked to stop yet.
