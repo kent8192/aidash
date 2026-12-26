@@ -275,11 +275,10 @@ impl StoreMediaOpener {
 				}
 				Ok(Some(Box::pin(std::io::Cursor::new(bytes))))
 			}
-			MediaSource::TranscodedAudio { .. } => {
-				self.stored_reader(handle, "transcoded audio unavailable")
-					.await
-					.map(Some)
-			}
+			MediaSource::TranscodedAudio { .. } => self
+				.stored_reader(handle, "transcoded audio unavailable")
+				.await
+				.map(Some),
 			MediaSource::ScratchSpace { .. } => {
 				unreachable!("ScratchSpace streams directly to spool via spool_scratch_and_verify")
 			}
