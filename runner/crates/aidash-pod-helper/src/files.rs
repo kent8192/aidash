@@ -483,7 +483,7 @@ mod tests {
 		let temp = tempfile::tempdir()?;
 		let root = File::open(temp.path())?;
 		let state = temp.path().join("state");
-		let thread = uuid::Uuid::new_v4();
+		let thread = uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000001")?;
 		let path = temp.path().join("threads").join(thread.to_string());
 		let wipe = |ticket: &str, clears: u64| {
 			dispatch(
