@@ -1026,3 +1026,90 @@ fn a_send_hold_inside_one_item_leaves_the_same_seat_of_another_item_free() {
 	events.push(event);
 	replays(&events, &state);
 }
+
+#[test]
+fn image_mismatch_releases_the_slot_and_only_a_successor_can_readmit_it() {
+	use aidash_domain::{goal::machine::HoldCause, media::MediaSourceRef};
+	use topology::{EvidenceRequirement, EvidenceSource};
+	let (mut state, mut events) = setup(0);
+	let mut add = enqueue(0, 1);
+	let Change::Enqueued { items, .. } = &mut add else {
+		unreachable!()
+	};
+	items[0]
+		.evidence_requirements
+		.push(EvidenceRequirement::PageImage {
+			source: EvidenceSource::Bound(
+				MediaSourceRef::drive("able-oak-abcd1234", "book.pdf").unwrap(),
+			),
+			page: 1,
+			participant: "d".into(),
+		});
+	events.push(accept(&mut state, add));
+	events.push(accept(&mut state, dispatch(0)));
+	let mut exec = state.queues["q"].executions["0"].clone();
+	exec.push_event(
+		"page_image_mismatch",
+		Some("d".into()),
+		None,
+		None,
+		None,
+		Some(task(0, 1).to_string()),
+		None,
+	);
+	let revision = state.revision;
+	events.push(accept(
+		&mut state,
+		Change::ItemsAdvanced(Box::new(ItemProgress {
+			revision,
+			queues: BTreeMap::from([(
+				"q".into(),
+				QueueProgress {
+					executions: BTreeMap::from([(
+						"0".into(),
+						ItemExecutionProgress::from_execution(&exec),
+					)]),
+					..Default::default()
+				},
+			)]),
+			work: None,
+			draining: None,
+		})),
+	));
+	let hold = |held| Change::JudgmentHold {
+		queue: "q".into(),
+		item: "0".into(),
+		task: task(0, 1),
+		held,
+	};
+	events.push(accept(&mut state, hold(true)));
+	let q = &state.queues["q"];
+	assert_eq!(
+		q.executions["0"].hold_cause(),
+		Some(HoldCause::CapabilityMismatch)
+	);
+	assert_eq!(q.state.running_count(), 0);
+	assert_eq!(q.state.circuit_breaker.consecutive_logical_failures, 0);
+	assert_eq!(
+		refused(&mut state, &mut events, hold(false)),
+		Refusal::StaleHolder
+	);
+	let successor = task(0, 2);
+	assert_eq!(
+		refused(&mut state, &mut events, migrate(1, successor)),
+		Refusal::StaleHolder
+	);
+	let applied = state.topology.as_deref().unwrap().clone();
+	events.push(accept(
+		&mut state,
+		Change::TopologyApplied(Box::new(applied)),
+	));
+	admitted(&mut state, &mut events, migrate(1, successor));
+	let q = &state.queues["q"];
+	assert_eq!(q.state.running_count(), 1);
+	assert_eq!(q.state.items["0"].child_task_id, Some(successor));
+	assert!(!q.state.items["0"].judgment_hold);
+	assert_eq!(q.executions["0"].hold_cause(), None);
+	assert_eq!(q.state.circuit_breaker.consecutive_logical_failures, 0);
+	replays(&events, &state);
+}

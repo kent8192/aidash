@@ -301,6 +301,14 @@ pub struct ItemExecution {
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub outcome_warnings: Vec<CarriedText>,
 	pub phase: ItemPhase,
+	/// Only the Journal sets the seat blocking judgment. A release requires
+	/// an explicit Migration to a validated successor revision.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub held_image_reader: Option<String>,
+	/// Original Item Task and source, captured before a Migration releases
+	/// the seats. Progress cannot confer this provenance.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub preserved_readers: BTreeMap<String, (Uuid, ItemSource)>,
 	#[serde(default)]
 	pub work: Work,
 	#[serde(default)]
@@ -497,6 +505,8 @@ impl ItemExecution {
 
 	pub fn new(item_id: impl Into<String>, entries: BTreeSet<String>) -> Self {
 		Self {
+			held_image_reader: None,
+			preserved_readers: Default::default(),
 			deliveries: BTreeMap::new(),
 			submitter_task: None,
 			item_id: item_id.into(),
@@ -578,6 +588,45 @@ impl ItemExecution {
 					text: text.into(),
 				},
 			);
+		}
+	}
+
+	pub fn hold_cause(&self) -> Option<crate::goal::machine::HoldCause> {
+		self.held_image_reader
+			.as_ref()
+			.map(|_| crate::goal::machine::HoldCause::CapabilityMismatch)
+	}
+
+	pub fn reading_source(&self, name: &str, source: &ItemSource) -> bool {
+		self.participants
+			.get(name)
+			.and_then(ItemParticipant::source)
+			.as_ref() == Some(source)
+			|| self
+				.preserved_readers
+				.get(name)
+				.is_some_and(|(_, old)| old == source)
+	}
+
+	/// The affected seat must start blind. Preserve peers' receipts with
+	/// their original Task and Run identities, never the successor's.
+	pub(in crate::topology) fn prepare_image_recovery(&mut self, task: Uuid) {
+		let Some(reader) = self.held_image_reader.take() else {
+			return;
+		};
+		self.replace_participant(&reader);
+		self.preserved_readers.remove(&reader);
+		for reading in &self.readings {
+			let name = &reading.participant;
+			if self
+				.participants
+				.get(name)
+				.and_then(ItemParticipant::source)
+				.as_ref() == Some(&reading.origin)
+			{
+				self.preserved_readers
+					.insert(name.clone(), (task, reading.origin.clone()));
+			}
 		}
 	}
 

@@ -1798,7 +1798,7 @@ pub(super) async fn invoke(
 		}
 		aidash_domain::tool::conductor::BREAKER_RESUME => {
 			hold_card(access, run).await?;
-			return resume_queue(access, run, &input, key).await;
+			return resume_queue(access, f, run, &input, key).await;
 		}
 		op if aidash_domain::tool::conductor::DECISION_TOOLS.contains(&op) => {
 			hold_card(access, run).await?;
@@ -1949,10 +1949,30 @@ async fn named_team(access: &mut Access, run: &Run, team: Uuid, queue: &str) -> 
 /// looks in its own team and in the teams its Task Plan started. A refusal, such
 /// as a third hold that waits for a person or a name that two teams share, returns
 /// as a result the Conductor reads rather than an error.
-async fn resume_queue(access: &mut Access, run: &Run, input: &Value, key: &str) -> Result<Value> {
+async fn resume_queue(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	input: &Value,
+	key: &str,
+) -> Result<Value> {
 	let queue = input["queue"]
 		.as_str()
 		.ok_or_else(|| Error::ToolRefused(CallRefusal::WorkQueueNameMissing.refused()))?;
+	let op = aidash_domain::tool::conductor::BREAKER_RESUME;
+	let signature = crate::registry::digest(&json!([run.id, op, input]));
+	if let Some(output) = crate::apps::execution::models::subnodes::SubnodeOperationReceipt::replay(
+		&mut **access.tx,
+		&access.identity.tenant,
+		run.id,
+		key,
+		&signature,
+	)
+	.await?
+	{
+		return Ok(output);
+	}
+	let call_key = key;
 	let key = format!("breaker-resume:{key}");
 	let refused = |reason: String| {
 		let refusal = aidash_domain::coordination::Refusal::QueueResumeRefused {
@@ -1967,6 +1987,13 @@ async fn resume_queue(access: &mut Access, run: &Run, input: &Value, key: &str) 
 		Err(Error::Conflict(reason)) => return refused(reason),
 		Err(err) => return Err(err),
 	};
+	if let Some(output) = Box::pin(work_queues::image_recovery::resume(
+		access, f, run, &state, queue, &key,
+	))
+	.await?
+	{
+		return record_receipt(access, run, op, input, call_key, output).await;
+	}
 	match work_queues::resume_breaker(
 		&mut **access.tx,
 		&mut state,

@@ -456,6 +456,61 @@ pub(super) async fn assemble(
 		order.push(positions);
 		runs.insert(name.clone(), run);
 	}
+	// A Migration can carry a finished first reading, never a Run's other
+	// authority. Verify the original parent, Run, current grant and image
+	// again. Do not let that Run satisfy new command/file requirements.
+	let mut previous = BTreeMap::new();
+	for (name, (parent, origin)) in &exec.preserved_readers {
+		if !exec
+			.readings
+			.iter()
+			.any(|r| r.participant == *name && r.origin == *origin)
+		{
+			continue;
+		}
+		let task = goals::task(&mut **access.tx, origin.task, false).await?;
+		let run = RunInput::read_run(&mut **access.tx, origin.run).await?;
+		if task.parent_id != Some(*parent)
+			|| run.id != origin.run
+			|| run.task_id != origin.task
+			|| !run.is_local(f.store.deployment.as_str())
+			|| !access.run_visible(run.metadata()).await?
+			|| storage::run_revoked(&mut **access.tx, &access.identity.tenant, run.id).await?
+		{
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
+		}
+		for reading in exec
+			.readings
+			.iter()
+			.filter(|r| r.participant == *name && r.origin == *origin)
+		{
+			let image = &reading.image;
+			if !run.context.accepted_page_images.contains(image) {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
+			}
+			if let aidash_domain::media::PageImageOrigin::Drive { entry_id, .. } = image.origin
+				&& !crate::apps::drives::repository::source_visible(access, entry_id).await?
+			{
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::DriveAccessDenied,
+				));
+			}
+			images.push(AcceptedImage {
+				participant: name.clone(),
+				source: image.origin.source_ref(),
+				page: image.page,
+				source_digest: image.source_digest.clone(),
+				image_digest: image.page_image.clone(),
+				selection: image.clone(),
+			});
+		}
+		sources.push(json!({"participant":name, "task_id":origin.task, "run_id":origin.run, "attempt":origin.attempt, "original_item_task":parent}));
+		previous.insert(run.id, run);
+	}
 	let mut replies = Vec::new();
 	for (id, reply) in &exec.routed_replies {
 		if !exec
@@ -570,21 +625,21 @@ pub(super) async fn assemble(
 				let mut original = None;
 				let mut ids = BTreeSet::new();
 				for id in participants {
-					let run = runs.get(id).ok_or(Error::ForbiddenBecause(
-						aidash_domain::ForbiddenReason::NotVisible,
-					))?;
 					let reading = exec
 						.readings
 						.iter()
 						.find(|r| {
 							r.participant == *id
 								&& r.image.origin.source_ref() == source
-								&& r.image.page == *page && exec
-								.participants
-								.get(id)
-								.and_then(|p| p.source())
-								.as_ref() == Some(&r.origin)
+								&& r.image.page == *page && exec.reading_source(id, &r.origin)
 						})
+						.ok_or(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotVisible,
+						))?;
+					let run = runs
+						.get(id)
+						.filter(|run| run.id == reading.origin.run)
+						.or_else(|| previous.get(&reading.origin.run))
 						.ok_or(Error::ForbiddenBecause(
 							aidash_domain::ForbiddenReason::NotVisible,
 						))?;
@@ -598,7 +653,7 @@ pub(super) async fn assemble(
 					}
 					original = Some(&reading.image);
 					drafts.push(
-						json!({"participant":id,"source":source,"page":page,"text":reading.text}),
+						json!({"participant":id,"source":source,"page":page,"text":reading.text,"run_id":reading.origin.run,"task_id":reading.origin.task}),
 					);
 				}
 				(

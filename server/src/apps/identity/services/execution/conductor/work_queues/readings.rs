@@ -46,11 +46,7 @@ fn committed_reading<'a>(
 		r.participant == id
 			&& r.image.origin.source_ref() == target
 			&& r.image.page == page
-			&& exec
-				.participants
-				.get(id)
-				.and_then(ItemParticipant::source)
-				.as_ref() == Some(&r.origin)
+			&& exec.reading_source(id, &r.origin)
 	})
 }
 
@@ -62,6 +58,16 @@ fn committed(
 	page: u32,
 ) -> bool {
 	committed_reading(exec, readings, id, source, page).is_some()
+}
+
+/// Only migrated, source-bound receipts may satisfy a new seat's pages.
+/// An ordinary retry still has to establish its own independent reading.
+pub(super) fn remaining(exec: &ItemExecution, who: &str) -> Vec<(EvidenceSource, u32)> {
+	let mut assigned = pages(exec, who);
+	if exec.preserved_readers.contains_key(who) && !exec.participants.contains_key(who) {
+		assigned.retain(|(source, page)| !committed(exec, &exec.readings, who, source, *page));
+	}
+	assigned
 }
 
 pub(super) fn waiting(exec: &ItemExecution, who: &str) -> bool {
@@ -235,11 +241,7 @@ pub(super) fn submit(
 			&& r.image.origin.source_ref() == target
 			&& r.image.page == page
 			&& version(&r.image) != version(image)
-			&& exec
-				.participants
-				.get(r.participant.as_str())
-				.and_then(ItemParticipant::source)
-				.as_ref() == Some(&r.origin)
+			&& exec.reading_source(&r.participant, &r.origin)
 	};
 	let outdated: Vec<_> = prog
 		.readings
@@ -435,6 +437,23 @@ mod tests {
 				usize::from(expected == AllReleased)
 			);
 		}
+		// On migration, keep A's completed evidence with its original
+		// source. Replacing B must restore the barrier even when B's
+		// obsolete receipts are still in a replayed progress projection.
+		let origin = exec.participants.remove("a").unwrap().source().unwrap();
+		exec.preserved_readers
+			.insert("a".into(), (Uuid::new_v4(), origin));
+		exec.participants.get_mut("b").unwrap().run = Some(Uuid::new_v4());
+		assert!(remaining(&exec, "a").is_empty());
+		assert_eq!(remaining(&exec, "b").len(), 2);
+		assert!(waiting(&exec, "b"));
+		let replacement = exec.participants["b"].source().unwrap();
+		for reading in exec.readings.iter_mut().filter(|r| r.participant == "b") {
+			reading.origin = replacement.clone();
+		}
+		assert!(!waiting(&exec, "b"));
+		exec.preserved_readers.clear();
+		assert!(waiting(&exec, "b"));
 	}
 
 	#[test]

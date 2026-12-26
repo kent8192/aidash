@@ -21,6 +21,8 @@ mod files;
 #[cfg(test)]
 #[path = "work_queues/fixtures.rs"]
 pub(crate) mod fixtures;
+#[path = "work_queues/image_recovery.rs"]
+pub(super) mod image_recovery;
 #[path = "work_queues/judge.rs"]
 pub(crate) mod judge;
 #[path = "work_queues/migrate.rs"]
@@ -1598,14 +1600,29 @@ async fn require_image_reader(
 			.refused(),
 		)
 	};
-	let binding = binding.ok_or_else(unavailable)?;
-	let agent = crate::apps::registry::models::Definition::read_in_unlocked(
+	if !image_reader_available(access, f, binding).await? {
+		return Err(unavailable());
+	}
+	Ok(())
+}
+
+async fn image_reader_available(
+	access: &mut Access,
+	f: &Federation,
+	binding: Option<&aidash_domain::topology::journal::ParticipantBinding>,
+) -> Result<bool> {
+	let Some(binding) = binding else {
+		return Ok(false);
+	};
+	let Some(agent) = crate::apps::registry::models::Definition::read_in_unlocked(
 		&mut **access.tx,
 		&binding.agent.id,
 		&binding.agent.version,
 	)
 	.await?
-	.ok_or_else(unavailable)?;
+	else {
+		return Ok(false);
+	};
 	let snapshot = super::bindings::snapshot_mode(
 		&mut access.tx,
 		&access.node_id,
@@ -1616,10 +1633,7 @@ async fn require_image_reader(
 		binding.model.as_ref(),
 	)
 	.await?;
-	if !snapshot.model_reads_page_images() {
-		return Err(unavailable());
-	}
-	Ok(())
+	Ok(snapshot.model_reads_page_images())
 }
 
 async fn validate_image_items(
@@ -2549,6 +2563,37 @@ async fn deliver_pending_item_work_inner(
 	let subnode_id = state
 		.subnode
 		.ok_or_else(|| Error::Internal("a Queue has no Subnode".into()))?;
+	// Check all prospective image seats before consuming even the first
+	// pending notice. A mismatch cannot leave half a delivery behind.
+	if let Some(rt) = state.runtime.queues.get(queue_name)
+		&& rt
+			.state
+			.items
+			.get(item_id)
+			.is_some_and(|row| row.status == QueueItemStatus::Running)
+		&& let Some(exec) = rt.executions.get(item_id)
+		&& exec.phase == ItemPhase::Running
+		&& let Some(pin) = exec.pinned()
+	{
+		let readers: BTreeSet<_> = pin
+			.evidence_requirements
+			.iter()
+			.flat_map(|req| req.page_image_readers())
+			.cloned()
+			.collect();
+		for name in &readers {
+			if exec
+				.pending_notices
+				.iter()
+				.any(|n| n.recipient.as_ref() == Some(name))
+				&& !image_reader_available(access, f, pin.bindings.get(name)).await?
+			{
+				let (reader, task) = (name.clone(), pin.item_task_id);
+				image_recovery::hold(access, f, state, queue_name, item_id, &reader, task).await?;
+				return Ok(false);
+			}
+		}
+	}
 	let (pending, pin, spec_info, criteria) = {
 		let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) else {
 			return Ok(false);
@@ -2603,8 +2648,16 @@ async fn deliver_pending_item_work_inner(
 			continue;
 		};
 		let exec = &state.runtime.queues[queue_name].executions[item_id];
-		let assigned = readings::pages(exec, &recipient);
+		let assigned = readings::remaining(exec, &recipient);
 		let waiting = readings::waiting(exec, &recipient);
+		if waiting && assigned.is_empty() {
+			// The original Reader finished. Only start ordinary successor
+			// work after every replacement has independently committed.
+			if let Some(queue) = state.runtime.queues.get_mut(queue_name) {
+				queue.update_progress(item_id, |prog| prog.deferred_notices.push(notice));
+			}
+			continue;
+		}
 		let maybe_existing = state.runtime.queues[queue_name].executions[item_id]
 			.participants
 			.get(&recipient)
@@ -4632,6 +4685,24 @@ async fn participate_in_item_inner(
 			)
 			.await?;
 			for (reader, reader_run) in outdated {
+				if exec_ro
+					.preserved_readers
+					.get(&reader)
+					.is_some_and(|(_, source)| source.run == reader_run)
+				{
+					// The former Run is closed. Re-stage only the withdrawn page
+					// under the successor's own isolation barrier.
+					if let Some(queue) = state.runtime.queues.get_mut(&queue_name) {
+						queue.update_progress(&item_id, |prog| {
+							prog.pending_notices.push(PendingItemNotice {
+								recipient: Some(reader),
+								messages: vec![],
+								pieces: vec![],
+							})
+						});
+					}
+					continue;
+				}
 				deliver_item_notice_in(
 					&f.store,
 					access.tx.native_mut(),
@@ -6972,7 +7043,10 @@ async fn settle_in_tx_inner(
 		.queues
 		.get(&queue_name)
 		.and_then(|q| q.executions.get(&item_id))
-		.is_some_and(|exec| settlement_already_owned(exec.phase, participant_loc.is_some()));
+		.is_some_and(|exec| {
+			exec.held_image_reader.is_some()
+				|| settlement_already_owned(exec.phase, participant_loc.is_some())
+		});
 	if item_already_terminal || skip_callback {
 		waits::clear(tx, task.id).await?;
 		return Ok(());
