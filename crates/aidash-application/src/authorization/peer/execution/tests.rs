@@ -134,11 +134,14 @@ impl PeerInspectionScope for Scope {
 	}
 	async fn entry(&mut self, reference: &EntityRef, action: &str) -> Result<Entry> {
 		self.call(action);
-		if self.missing_action.as_deref() == Some(action) {
-			return Err(Error::NotFound(format!(
+		let missing = || {
+			Error::NotFound(format!(
 				"registry entry {}@{} was not found",
 				reference.id, reference.version
-			)));
+			))
+		};
+		if self.missing_action.as_deref() == Some(action) {
+			return Err(missing());
 		}
 		if self.denied_action.as_deref() == Some(action) {
 			if action == "decision.invoke" {
@@ -154,7 +157,7 @@ impl PeerInspectionScope for Scope {
 			.definitions
 			.iter()
 			.find(|d| d.identity.local() == *reference)
-			.expect("admitted fixture definition")
+			.ok_or_else(missing)?
 			.definition
 			.clone();
 		if entry.kind == "model" {
@@ -449,9 +452,8 @@ async fn inspect_retained_preserves_retired_capability_unload_without_catalog_ap
 		.description
 		.insert("en".into(), "Tampered".into());
 	spoof.digest = digest(&json!(spoof.definition));
-	assert!(
-		inspect_retained(&mut Scope::new(), "aidash://home", &input(), &spoofed)
-			.await
-			.is_err()
-	);
+	assert!(matches!(
+		inspect_retained(&mut Scope::new(), "aidash://home", &input(), &spoofed).await,
+		Err(Error::RemoteExecutionRefused(Refusal::CatalogApproval))
+	));
 }
