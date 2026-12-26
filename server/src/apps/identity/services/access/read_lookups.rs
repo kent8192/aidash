@@ -531,6 +531,14 @@ struct StateProducedOutput {
 	remote: bool,
 }
 
+#[derive(Deserialize)]
+struct PublicationRelays {
+	thread_id: Uuid,
+	resource_kind: String,
+	resource_id: Uuid,
+	relay_runs: Vec<Uuid>,
+}
+
 /// Which of `wanted` nobody has asked for yet, marking them as asked.
 fn unasked<V>(loaded: &mut Loaded<Recorded, V>, wanted: Vec<Recorded>) -> Vec<Uuid> {
 	wanted
@@ -2108,35 +2116,63 @@ impl Access {
 					.or_default()
 					.push(row.owner);
 			}
-			return Ok(());
-		}
-		for (table, owner, into_grants) in [
-			("authorization_run_outputs", "run_id", false),
-			("authorization_remote_outputs", "grant_id", true),
-		] {
-			let (sql, values) = Query::select()
-				.columns(["thread_id", "resource_kind", "resource_id"].map(Alias::new))
-				.expr_as(Expr::col(Alias::new(owner)), Alias::new("owner"))
-				.from(Alias::new(table))
-				.and_where(Expr::col("thread_id").is_in(threads.iter().copied().map(Expr::value)))
-				.and_where(Expr::col("resource_kind").is_in(kinds.iter().copied().map(Expr::value)))
-				.and_where(Expr::col("resource_id").is_in(ids.iter().copied().map(Expr::value)))
-				.order_by(Alias::new(owner), Order::Asc)
-				.build(PostgresQueryBuilder);
-			let rows: Vec<ProducedOutput> = self.fetch_rows(&sql, values).await?;
-			for row in rows {
-				let lookups = &mut self.read_lookups;
-				let loaded = if into_grants {
-					&mut lookups.grants
-				} else {
-					&mut lookups.producers
-				};
-				loaded
-					.found
-					.entry((row.thread_id, row.resource_kind, row.resource_id))
-					.or_default()
-					.push(row.owner);
+		} else {
+			for (table, owner, into_grants) in [
+				("authorization_run_outputs", "run_id", false),
+				("authorization_remote_outputs", "grant_id", true),
+			] {
+				let (sql, values) = Query::select()
+					.columns(["thread_id", "resource_kind", "resource_id"].map(Alias::new))
+					.expr_as(Expr::col(Alias::new(owner)), Alias::new("owner"))
+					.from(Alias::new(table))
+					.and_where(
+						Expr::col("thread_id").is_in(threads.iter().copied().map(Expr::value)),
+					)
+					.and_where(
+						Expr::col("resource_kind").is_in(kinds.iter().copied().map(Expr::value)),
+					)
+					.and_where(Expr::col("resource_id").is_in(ids.iter().copied().map(Expr::value)))
+					.order_by(Alias::new(owner), Order::Asc)
+					.build(PostgresQueryBuilder);
+				let rows: Vec<ProducedOutput> = self.fetch_rows(&sql, values).await?;
+				for row in rows {
+					let lookups = &mut self.read_lookups;
+					let loaded = if into_grants {
+						&mut lookups.grants
+					} else {
+						&mut lookups.producers
+					};
+					loaded
+						.found
+						.entry((row.thread_id, row.resource_kind, row.resource_id))
+						.or_default()
+						.push(row.owner);
+				}
 			}
+		}
+		// Combined system notices carry contributing Runs in `relay_runs` without
+		// recording false ownership rows in `authorization_run_outputs`.
+		// orm-query-exception: batched relay_runs preload across threads/kinds/ids for visibility.
+		let (sql, values) = Query::select()
+			.columns(["thread_id", "resource_kind", "resource_id", "relay_runs"].map(Alias::new))
+			.from(Alias::new("authorization_publications"))
+			.and_where(Expr::col("tenant").eq(Expr::value(&self.identity.tenant)))
+			.and_where(Expr::col("thread_id").is_in(threads.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("resource_kind").is_in(kinds.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("resource_id").is_in(ids.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("relay_runs").is_not_null())
+			.build(PostgresQueryBuilder);
+		let relays: Vec<PublicationRelays> = self.fetch_rows(&sql, values).await?;
+		for row in relays {
+			let entry = self
+				.read_lookups
+				.producers
+				.found
+				.entry((row.thread_id, row.resource_kind, row.resource_id))
+				.or_default();
+			entry.extend(row.relay_runs);
+			entry.sort_unstable();
+			entry.dedup();
 		}
 		Ok(())
 	}

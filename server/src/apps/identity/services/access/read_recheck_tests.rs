@@ -4146,6 +4146,127 @@ async fn combined_notice_walks_each_contributor(#[future] database: DatabaseFixt
 	}
 }
 
+/// Before any Run records a read of a combined notice, direct message visibility
+/// (`message_visible` via uncached `Reads`, batched `prepare_outputs`, and cached
+/// `prepare_state_messages` / `state_producers`) must still walk every contributor
+/// in `relay_runs` while keeping independent messages visible and without falsely
+/// assigning `authorization_run_outputs` ownership to contributors (#2205).
+#[rstest]
+#[tokio::test]
+async fn combined_notice_first_read_visibility_walks_each_contributor(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::workspaces::models::{Message as MessageRow, NewMessage, Publisher};
+	use aidash_domain::{agent_result::NoticeText, provenance::Audience};
+	let fixture = fixture(database.await, 1).await;
+	let authors = [finished_run(&fixture).await, finished_run(&fixture).await];
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	let texts = [NoticeText::unrecorded("combined-canary").with_producers([authors[0]])];
+	let combined = MessageRow::publish_message(
+		&mut *tx,
+		NewMessage {
+			thread: fixture.thread,
+			sender: "system",
+			content: &texts[0].render(),
+			key: None,
+			publisher: Publisher::notice(&texts, Some(authors[1])),
+			cause: None,
+		},
+		Audience::Thread(fixture.thread),
+	)
+	.await
+	.unwrap();
+	let independent = MessageRow::publish_message(
+		&mut *tx,
+		NewMessage {
+			thread: fixture.thread,
+			sender: "system",
+			content: "independent-visible",
+			key: None,
+			publisher: Publisher::System,
+			cause: None,
+		},
+		Audience::Thread(fixture.thread),
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	// Neither contributor owns a row in authorization_run_outputs.
+	let ownership_rows: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM authorization_run_outputs WHERE resource_kind='message' AND resource_id=$1",
+	)
+	.bind(combined.id)
+	.fetch_one(fixture.driver())
+	.await
+	.unwrap();
+	assert_eq!(ownership_rows, 0);
+
+	// Initially both messages are directly visible before any Run read is recorded.
+	assert!(
+		fixture
+			.access()
+			.await
+			.message_visible(&combined)
+			.await
+			.unwrap()
+	);
+	assert!(
+		fixture
+			.access()
+			.await
+			.message_visible(&independent)
+			.await
+			.unwrap()
+	);
+
+	// Revoking either contributor's source BEFORE first direct read must hide the
+	// combined message across both uncached and state-preloaded visibility lookups,
+	// while the independent message stays visible.
+	for author in authors {
+		let missing = Uuid::new_v4();
+		sqlx::query("INSERT INTO authorization_run_reads (run_id,tenant,thread_id,resource_kind,resource_id) VALUES ($1,'acme',$2,'message',$3)")
+			.bind(author)
+			.bind(fixture.thread)
+			.bind(missing)
+			.execute(fixture.driver())
+			.await
+			.unwrap();
+
+		// 1. Uncached Reads::producers path.
+		let mut direct = fixture.access().await;
+		assert!(
+			!direct.message_visible(&combined).await.unwrap(),
+			"uncached first-read visibility must walk revoked contributor {author}"
+		);
+		assert!(direct.message_visible(&independent).await.unwrap());
+
+		// 2. Cached prepare_state_messages / state_producers & prepare_outputs path.
+		let mut preloaded = fixture.access().await;
+		preloaded
+			.prepare_state_messages(&[combined.clone(), independent.clone()])
+			.await
+			.unwrap();
+		assert!(
+			!preloaded.message_visible(&combined).await.unwrap(),
+			"preloaded first-read visibility must walk revoked contributor {author}"
+		);
+		assert!(preloaded.message_visible(&independent).await.unwrap());
+
+		sqlx::query("DELETE FROM authorization_run_reads WHERE run_id=$1 AND resource_id=$2")
+			.bind(author)
+			.bind(missing)
+			.execute(fixture.driver())
+			.await
+			.unwrap();
+	}
+}
+
 #[rstest]
 #[tokio::test]
 async fn refresh_drops_an_interrupted_members_read_walk(#[future] database: DatabaseFixture) {

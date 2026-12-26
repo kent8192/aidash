@@ -111,6 +111,7 @@ async fn load_journal_producers(
 		.into_iter()
 		.collect();
 	for chunk in ids.chunks(CHUNK) {
+		// orm-query-exception: projects resource_kind/resource_id/producer_run_id/relay_runs over dyn TransactionExecutor.
 		let (sql, values) = Query::select()
 			.columns(
 				[

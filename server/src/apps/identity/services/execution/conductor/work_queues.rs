@@ -10137,6 +10137,30 @@ mod tests {
 				text: render_quoted(&[NoticeText::agent("same")]),
 			})
 		);
+		// The same per-author starting-input separation and replacement replay
+		// must hold for an Aidash Agent queue seat, never leaking authored text
+		// into the Task description (#2205).
+		let aidash_doc = queued_doc();
+		let mut aidash_work = aidash_domain::topology::team::Work::default();
+		let (mut aidash_messages, mut aidash_pieces) = (Vec::new(), Vec::new());
+		for author in authors {
+			aidash_work.handoff(&aidash_doc, "start").unwrap();
+			let pass = aidash_work
+				.pass(&aidash_doc, "lead", "same", None, 1)
+				.unwrap();
+			aidash_work.record_author(pass.added, author);
+			aidash_messages.extend(pass.notices[0].messages.clone());
+			aidash_pieces.extend(pass.notices[0].pieces.clone());
+		}
+		let (aidash_incoming, aidash_inputs) =
+			seat_start(&aidash_work, "worker", aidash_messages, &aidash_pieces);
+		assert!(
+			!aidash_incoming.contains("same"),
+			"Aidash seat Task description must not contain authored text: {aidash_incoming}"
+		);
+		assert_eq!(aidash_inputs, inputs);
+		let (_, aidash_replay) = seat_start(&aidash_work, "worker", vec![], &[]);
+		assert_eq!(aidash_replay, aidash_inputs);
 		assert!(
 			seat_input_key("pages", "p1", "worker", Some("req-1"))
 				.starts_with("team-notice:seat-ask:req-1:wq:pages:p1:worker:")
@@ -10613,7 +10637,7 @@ mod tests {
 			);
 			q.executions.insert(item.into(), exec);
 		}
-		let saved = Saved {
+		let mut saved = Saved {
 			document: doc,
 			revision: 1,
 			subnode: None,
@@ -10630,6 +10654,7 @@ mod tests {
 				.collect::<Vec<_>>(),
 			authors[..2]
 		);
+		let q = saved.runtime.queues.get_mut("sections").unwrap();
 		assert_eq!(q.state.items["s3"].wave_name.as_deref(), Some("synthesize"));
 		assert_eq!(q.state.next_dispatch_batch(admit()), vec!["s3"]);
 	}

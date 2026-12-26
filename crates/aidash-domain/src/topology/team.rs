@@ -750,7 +750,7 @@ impl Work {
 			return Err("No delivered work is ready for this Participant.");
 		}
 		self.pieces.retain(|p| !ordinary(p));
-		Ok(self.wake_after(doc, true))
+		Ok(self.wake(doc))
 	}
 
 	pub fn handoff_to(&mut self, doc: &Topology, who: &str, text: &str) -> Vec<Notice> {
@@ -1834,10 +1834,6 @@ impl Work {
 	}
 
 	fn wake(&mut self, doc: &Topology) -> Vec<Notice> {
-		self.wake_after(doc, false)
-	}
-
-	fn wake_after(&mut self, doc: &Topology, released: bool) -> Vec<Notice> {
 		let edges = routes(doc);
 		let mut notices = vec![];
 		for p in &doc.participants {
@@ -1863,7 +1859,11 @@ impl Work {
 			{
 				continue;
 			}
-			let keep = matches!(p, super::Participant::ExternalAgent { .. });
+			let keep = matches!(p, super::Participant::ExternalAgent { .. })
+				|| doc
+					.load_balancing
+					.iter()
+					.any(|q| q.members.iter().any(|m| m == id));
 			let mut messages = vec![];
 			let mut pieces = vec![];
 			for piece in self
@@ -1872,9 +1872,10 @@ impl Work {
 				.filter(|p| p.holder == id && !p.message.is_empty())
 			{
 				let text = piece.take_delivery(keep);
-				// A release has no posting Run. External seats split by the kept
-				// piece, other recipients need the authors in the released text.
-				messages.push(if released && !keep {
+				// Seats that keep pieces split by each piece's author/request.
+				// Other recipients need any earlier authors attached on both
+				// explicit releases and ordinary final Passes that release a join.
+				messages.push(if !keep {
 					text.with_producers(piece.posted_by)
 				} else {
 					text

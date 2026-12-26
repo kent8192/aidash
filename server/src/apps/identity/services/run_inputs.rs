@@ -590,6 +590,7 @@ pub(crate) async fn published(
 	tx: &mut dyn TransactionExecutor,
 	content: Content,
 ) -> Result<Option<(Publication, Vec<Uuid>)>> {
+	// orm-query-exception: projects publication audience and relay_runs over dyn TransactionExecutor.
 	let (sql, values) = Query::select()
 		.columns(
 			[

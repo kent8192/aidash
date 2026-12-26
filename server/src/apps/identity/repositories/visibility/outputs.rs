@@ -1,16 +1,46 @@
 //! Output membership and native ordering stay in the caller's exact transaction.
 use super::{NativeReads, Reads};
 use crate::Result as NativeResult;
-use crate::apps::identity::models::DecisionOwner;
+use crate::apps::identity::models::{AuthorizationPublication, DecisionOwner};
 use aidash_application::{
 	Result,
 	ports::authorization::visibility::provenance::{LocalOutputScope, OutputScope},
 };
 use async_trait::async_trait;
+use reinhardt::core::exception::Error as FrameworkError;
+use reinhardt::db::orm::{Model, execution::convert_values};
 use reinhardt::query::{
-	Alias, Expr, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
+	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	SimpleExpr,
 };
+use serde_json::Value;
 use uuid::Uuid;
+
+async fn relay_producers(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	thread: Uuid,
+	kind: &str,
+	id: Uuid,
+) -> NativeResult<Vec<Uuid>> {
+	// orm-query-exception: read-only single-column lookup of relay_runs on combined publications.
+	let (sql, values) = Query::select()
+		.column(Alias::new("relay_runs"))
+		.from(Alias::new(AuthorizationPublication::table_name()))
+		.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+		.and_where(Expr::col("resource_kind").eq(Expr::value(kind)))
+		.and_where(Expr::col("resource_id").eq(Expr::value(id)))
+		.and_where(Expr::col("relay_runs").is_not_null())
+		.build(PostgresQueryBuilder);
+	let mut runs = Vec::new();
+	for row in tx.fetch_all(&sql, convert_values(values)).await? {
+		let relays: Option<Value> = row.get("relay_runs").map_err(FrameworkError::from)?;
+		if let Some(relays) = relays {
+			let parsed: Vec<Uuid> = serde_json::from_value(relays)?;
+			runs.extend(parsed);
+		}
+	}
+	Ok(runs)
+}
 #[async_trait]
 impl LocalOutputScope for Reads<'_> {
 	fn reading_run(&self) -> Option<Uuid> {
@@ -31,7 +61,7 @@ impl LocalOutputScope for Reads<'_> {
 		}
 		let result: NativeResult<Vec<Uuid>> = async {
 			let this = &mut *self.access;
-			let producers: Vec<Uuid> = {
+			let mut producers: Vec<Uuid> = {
 				let query_bind_1 = thread;
 				let query_bind_2 = kind;
 				let query_bind_3 = id;
@@ -60,6 +90,12 @@ impl LocalOutputScope for Reads<'_> {
 				.scalar_all(&mut **this.tx)
 				.await?
 			};
+			let relays = relay_producers(this.tx.as_mut(), thread, kind, id).await?;
+			if !relays.is_empty() {
+				producers.extend(relays);
+				producers.sort_unstable();
+				producers.dedup();
+			}
 			Ok(producers)
 		}
 		.await;
@@ -130,13 +166,21 @@ impl LocalOutputScope for NativeReads<'_> {
 		let producers = match self.access.read_lookups.producers(thread, kind, id) {
 			Some(producers) => producers,
 			None => {
-				crate::apps::identity::models::AuthorizationRunOutput::producers(
-					self.access.tx.as_mut(),
-					thread,
-					kind,
-					id,
-				)
-				.await?
+				let mut producers =
+					crate::apps::identity::models::AuthorizationRunOutput::producers(
+						self.access.tx.as_mut(),
+						thread,
+						kind,
+						id,
+					)
+					.await?;
+				let relays = relay_producers(self.access.tx.as_mut(), thread, kind, id).await?;
+				if !relays.is_empty() {
+					producers.extend(relays);
+					producers.sort_unstable();
+					producers.dedup();
+				}
+				producers
 			}
 		};
 		Ok(producers)

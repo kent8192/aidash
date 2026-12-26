@@ -105,7 +105,7 @@ fn independent_items_isolate_ocr_asks_and_deliver_on_opposite_reply_order() {
 		[team::Notice {
 			recipient: Some("reader".into()),
 			messages: vec!["page 1".into()],
-			pieces: Vec::new(),
+			pieces: vec![1],
 		}]
 	);
 	assert_eq!(
@@ -113,7 +113,7 @@ fn independent_items_isolate_ocr_asks_and_deliver_on_opposite_reply_order() {
 		[team::Notice {
 			recipient: Some("reader".into()),
 			messages: vec!["page 2".into()],
-			pieces: Vec::new(),
+			pieces: vec![1],
 		}]
 	);
 
@@ -1662,4 +1662,119 @@ fn a_refused_queue_item_names_its_index_and_field(
 		assert!(error.starts_with(expected), "{error}");
 		assert!(!error.contains("untagged"), "{error}");
 	}
+}
+
+#[test]
+fn aidash_queue_seat_retains_given_per_author_and_ordinary_final_pass_keeps_earlier_authors() {
+	// 1. Joined Aidash Work Queue seat: two authors pass identical text into an Aidash
+	// queue member; both pieces stay retained in `given()` with distinct authors.
+	let mut queue_doc = flow(
+		&["lead", "left", "right", "join"],
+		&["lead"],
+		&["join"],
+		&[],
+		&[
+			("lead", "left"),
+			("lead", "right"),
+			("left", "join"),
+			("right", "join"),
+		],
+	);
+	queue_doc.load_balancing.push(
+		serde_json::from_value(serde_json::json!({
+			"queue": "sections",
+			"members": ["left", "right", "join"],
+			"completion_criteria": "Combine left and right.",
+			"why": "Exercise joined Aidash queue member"
+		}))
+		.unwrap(),
+	);
+	let mut qwork = Work::default();
+	qwork
+		.start_item(
+			&queue_doc,
+			&BTreeSet::from(["left".to_owned(), "right".to_owned()]),
+			"go",
+		)
+		.unwrap();
+	let run_a = uuid::Uuid::from_u128(101);
+	let run_b = uuid::Uuid::from_u128(102);
+	let pass_a = qwork.pass(&queue_doc, "left", "same", None, 4).unwrap();
+	qwork.record_author(pass_a.added, run_a);
+	assert!(pass_a.notices.is_empty());
+	let pass_b = qwork.pass(&queue_doc, "right", "same", None, 4).unwrap();
+	qwork.record_author(pass_b.added, run_b);
+	assert_eq!(pass_b.notices.len(), 1);
+	let notice = &pass_b.notices[0];
+	assert_eq!(notice.recipient.as_deref(), Some("join"));
+	assert_eq!(notice.pieces.len(), 2);
+	let given: Vec<_> = qwork.given("join").collect();
+	assert_eq!(given.len(), 2);
+	assert_eq!(
+		given.iter().map(|g| g.author).collect::<Vec<_>>(),
+		vec![Some(run_a), Some(run_b)]
+	);
+	let parts = qwork.split_by_request("join", notice.messages.clone(), &notice.pieces);
+	assert_eq!(parts.len(), 2);
+	assert_eq!(
+		parts.iter().map(|p| p.author).collect::<Vec<_>>(),
+		vec![Some(run_a), Some(run_b)]
+	);
+
+	// 2. Non-queue joined Aidash seat: ordinary final Pass (not only explicit release)
+	// must keep the earlier waiting author's lineage on the emitted notice, while a
+	// single-author Pass keeps no synthetic producers.
+	let team_doc = flow(
+		&["lead", "left", "right", "join"],
+		&["lead"],
+		&["join"],
+		&[],
+		&[
+			("lead", "left"),
+			("lead", "right"),
+			("left", "join"),
+			("right", "join"),
+		],
+	);
+	let mut twork = Work::default();
+	twork.handoff(&team_doc, "go").unwrap();
+	twork.pass(&team_doc, "lead", "fan", None, 4).unwrap();
+	let first = twork.pass(&team_doc, "left", "from left", None, 4).unwrap();
+	twork.record_author(first.added, run_a);
+	assert!(first.notices.is_empty());
+	let final_pass = twork
+		.pass(&team_doc, "right", "from right", None, 4)
+		.unwrap();
+	assert_eq!(final_pass.notices.len(), 1);
+	let producers: Vec<_> = final_pass.notices[0]
+		.messages
+		.iter()
+		.flat_map(|m| m.producers())
+		.collect();
+	assert_eq!(
+		producers,
+		vec![run_a],
+		"ordinary final Pass releasing a join must preserve earlier author lineage"
+	);
+
+	// Single-author ordinary Pass keeps no synthetic producer list.
+	let linear_doc = flow(
+		&["lead", "join"],
+		&["lead"],
+		&["join"],
+		&[],
+		&[("lead", "join")],
+	);
+	let mut lwork = Work::default();
+	lwork.handoff(&linear_doc, "go").unwrap();
+	let single = lwork.pass(&linear_doc, "lead", "solo", None, 4).unwrap();
+	assert_eq!(single.notices.len(), 1);
+	assert_eq!(
+		single.notices[0]
+			.messages
+			.iter()
+			.flat_map(|m| m.producers())
+			.count(),
+		0
+	);
 }
