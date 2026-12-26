@@ -1483,6 +1483,13 @@ async fn file_pod(
 							assert_eq!(input["offset"], 0);
 							json!({"data":STANDARD.encode(bytes),"size":bytes.len(),"next_offset":bytes.len(),"eof":true})
 						}
+						Some("pods/stop" | "pods/delete") => {
+							let id = input["placement"]["pod_id"].as_str().unwrap();
+							if let Some(pod) = pods.lock().unwrap().remove(id) {
+								assert_eq!(pod["pod_generation"], input["pod_generation"]);
+							}
+							json!({"gone":true})
+						}
 						Some("layer/release") => json!({"released":true}),
 						Some("runs/stop" | "runs/stop_sessions") => json!({"stopped": []}),
 						_ => panic!("unexpected Pod request {path}"),
