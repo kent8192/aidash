@@ -296,9 +296,12 @@ python3 scripts/cluster_acceptance.py --kubeconfig /path/to/private.kubeconfig \
 ```
 
 The runner requires an explicit kubeconfig and creates a unique namespace. It
-provisions two Nodes and executes the research golden path on Node A using local
-OpenRouter-compatible protocol fixtures. A Tenant subject registers and approves
-the research definitions, submits the goal and answers Tool call approvals.
+provisions two Deployments and executes the research golden path on the default
+Node of a Tenant on Deployment A using a local OpenAI-compatible model fixture.
+A Tenant subject registers and approves the model, HTTP Tool and two Agents,
+discovers the researcher, opens a Thread on that Node and claims its root Task
+for the coordinator. The coordinator delegates to the researcher's discovered
+Node address. The Tenant subject answers Tool call approvals.
 The disposable fixtures provision core execution storage and a Provider Credential
 Store with temporary keys so the Agents' default bindings can be admitted.
 The runner kills Node A's worker after an effect, scales server/worker replicas, rolls
