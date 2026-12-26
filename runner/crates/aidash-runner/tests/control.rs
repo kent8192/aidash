@@ -818,9 +818,20 @@ async fn isolated_pods_are_charged_once_across_a_restart() {
 
 	let left = cluster.create(&first).await.unwrap();
 	let left_uid = left.metadata.uid.unwrap();
+	cluster.only_stage_started(&name);
 	assert_ne!(left_uid, first_uid);
 	let restarted = Server::start(&cluster, root.path()).await;
 	assert!(cluster.pod(&name).is_none());
+	assert!(
+		cluster
+			.guard_requests
+			.lock()
+			.unwrap()
+			.iter()
+			.any(|r| r["action"] == "terminate"
+				&& r["pod_uid"] == left_uid.as_str()
+				&& r["container_name"] == "stage")
+	);
 	charged(&restarted, &[&first_uid, &left_uid]).await;
 	restarted.shutdown().await;
 
@@ -932,7 +943,43 @@ async fn document_unconfirmed_retirement_stays_pending_until_retire_succeeds() {
 		assert!(cluster.pod(&format!("operation-{op}")).is_none(), "{fault}");
 		let input = root.path().join(format!("isolated/{op}.input"));
 		assert!(!input.exists(), "{fault}");
+		assert_eq!(restarted.call("/v3/health", None).await["verified"], false);
+		restarted.monitor();
+		timeout(Duration::from_secs(5), async {
+			while restarted.call("/v3/health", None).await["verified"] != true {
+				tokio::time::sleep(Duration::from_millis(50)).await;
+			}
+		})
+		.await
+		.expect("admission should recover without another restart");
 	}
+}
+
+#[tokio::test]
+async fn a_missing_isolated_pod_does_not_prove_cancellation() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let hold = Arc::new(Hold::default());
+	*cluster.hold_document.lock().unwrap() = Some(hold.clone());
+	let server = Server::start(&cluster, root.path()).await;
+	let op = Uuid::new_v4();
+	let submission = extraction(op, b"document");
+	let worker = server.send("/v2/document-jobs", Some(&submission)).await;
+	hold.entered().await;
+	cluster.evict(&format!("operation-{op}"));
+	let job = format!("/v2/document-jobs/{op}");
+	let cancel = format!("{job}/cancel");
+	assert_eq!(server.exchange(&cancel, Some(&json!({}))).await.0, 503);
+	server.shutdown().await;
+	drop(worker);
+	hold.release();
+	let restarted = Server::start(&cluster, root.path()).await;
+	assert_eq!(restarted.call("/v3/health", None).await["verified"], false);
+	assert_eq!(restarted.exchange(&cancel, Some(&json!({}))).await.0, 503);
+	assert_eq!(
+		restarted.call(&job, None).await["termination_confirmed"],
+		false
+	);
 }
 
 #[tokio::test]

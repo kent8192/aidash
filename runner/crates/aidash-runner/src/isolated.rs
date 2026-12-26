@@ -497,6 +497,12 @@ impl Controller {
 				.await
 				.map_err(|_| anyhow::anyhow!("isolated Pod stop unconfirmed"))?;
 		}
+		anyhow::ensure!(
+			!self
+				.isolated_stop_pending(None)
+				.map_err(|_| anyhow::anyhow!("allocation index unavailable"))?,
+			"isolated Pod missing without stop proof"
+		);
 		let root = self.isolated_root();
 		if root.try_exists()? {
 			for entry in fs::read_dir(&root)? {
@@ -507,6 +513,10 @@ impl Controller {
 				if !(name.starts_with("document-") || name.starts_with("query-"))
 					|| !name.ends_with(".json")
 				{
+					continue;
+				}
+				let _lock = self.isolated_lock.lock().await;
+				if !path.try_exists()? {
 					continue;
 				}
 				let mut record = read(&path)?;
@@ -564,7 +574,11 @@ impl Controller {
 			self.kube.get(&name).await.map_err(|_| unavailable())?
 		};
 		let Some(pod) = found else {
-			return Ok(());
+			return if self.isolated_stop_pending(Some(operation))? {
+				Err(unavailable())
+			} else {
+				Ok(())
+			};
 		};
 		let instance = self.index()?.instance.to_string();
 		let owner = pod
@@ -575,7 +589,11 @@ impl Controller {
 		if owner != Some(&instance) {
 			return Err(unavailable());
 		}
-		self.stop_isolated_pod(&pod).await
+		self.stop_isolated_pod(&pod).await?;
+		if self.isolated_stop_pending(Some(operation))? {
+			return Err(unavailable());
+		}
+		Ok(())
 	}
 	/// Only the node guard, or the loss of the whole Node, proves that a started
 	/// container stopped. Without that proof the Pod stays, and a later stop asks
@@ -584,19 +602,22 @@ impl Controller {
 		let name = pod.metadata.name.as_deref().ok_or_else(unavailable)?;
 		let area = name.strip_prefix("operation-").ok_or_else(unavailable)?;
 		let uid = pod.metadata.uid.as_deref().ok_or_else(unavailable)?;
-		// Until Kubernetes reports a container ID, no writer has started.
-		let container = pod
+		// Both containers share the sandbox. When only the staging container
+		// started, bind the termination proof to it instead.
+		let statuses = pod
 			.status
 			.as_ref()
-			.and_then(|s| s.container_statuses.as_ref())
-			.and_then(|l| l.iter().find(|c| c.name == "execution"))
-			.and_then(|c| c.container_id.as_deref())
-			.filter(|id| !id.is_empty());
+			.and_then(|s| s.container_statuses.as_ref());
+		let container = ["execution", "stage"].into_iter().find_map(|name| {
+			let status = statuses?.iter().find(|c| c.name == name)?;
+			let id = status.container_id.as_deref().filter(|id| !id.is_empty())?;
+			Some((name, id))
+		});
 		// The guard forgets a container that is gone. Its proof is kept with the allocation.
 		let proven = self.stop_recorded_for(uid);
 		// Kubernetes gave the Pod up with its Node, so no writer is left to stop.
 		let gone = crate::allocation::node_lost(&json!(pod));
-		if let Some(container) = container
+		if let Some((role, container)) = container
 			&& !proven
 			&& !gone
 		{
@@ -613,7 +634,7 @@ impl Controller {
 				.spec
 				.iter()
 				.flat_map(|s| &s.containers)
-				.find(|c| c.name == "execution")
+				.find(|c| c.name == role)
 				.and_then(|c| c.image.as_deref())
 				.or(self.config["image"].as_str());
 			let term = json!({
@@ -623,6 +644,7 @@ impl Controller {
 				"epoch": 1,
 				"image": image,
 				"container_id": container,
+				"container_name": role,
 			});
 			if self.guard_call(&guard, &term).await?["termination_confirmed"] != true {
 				return Err(unavailable());

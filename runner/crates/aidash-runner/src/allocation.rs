@@ -67,6 +67,7 @@ struct State {
 	pending: BTreeSet<Uuid>,
 	incomplete: BTreeSet<Uuid>,
 	watch: BTreeSet<Uuid>,
+	unconfirmed: BTreeSet<(Uuid, Uuid)>,
 	cursor: Option<Uuid>,
 }
 
@@ -114,6 +115,15 @@ impl State {
 			let id = identity(&v["allocation_id"])?;
 			if path.file_stem().and_then(|s| s.to_str()) != Some(&id.to_string()) {
 				return Err(invalid());
+			}
+			if let Ok(operation) = identity(&v["operation_id"]) {
+				let key = (operation, id);
+				if v["writer_stopped"] == true || v["unused"] == true || v["cleanup_ready"] == true
+				{
+					self.unconfirmed.remove(&key);
+				} else {
+					self.unconfirmed.insert(key);
+				}
 			}
 			let pending = v["acknowledged"] != true;
 			for (set, include) in [
@@ -689,6 +699,19 @@ impl Controller {
 		Ok(Some(id))
 	}
 
+	/// A missing Pod is not a proof for an allocation still awaiting retirement.
+	pub(crate) fn isolated_stop_pending(&self, operation: Option<Uuid>) -> Reply<bool> {
+		let state = self.index()?.state.lock().map_err(|_| unavailable())?;
+		Ok(match operation {
+			Some(op) => state
+				.unconfirmed
+				.range((op, Uuid::nil())..=(op, Uuid::max()))
+				.next()
+				.is_some(),
+			None => !state.unconfirmed.is_empty(),
+		})
+	}
+
 	/// Whether the stop of a Pod's writer was proved before.
 	pub(crate) fn stop_recorded_for(&self, uid: &str) -> bool {
 		identity(&json!(uid))
@@ -813,6 +836,9 @@ impl Controller {
 		if instant(start).is_some() {
 			v["started_at"] = start.clone();
 		}
+		if node_lost(&pod) {
+			v["writer_stopped"] = json!(true);
+		}
 		let draining = !metadata["deletionTimestamp"].is_null();
 		let observed = provider_receipt(&v, &pod);
 		if !v["receipt"].is_null() && observed.as_ref() != Some(&v["receipt"]) {
@@ -846,12 +872,12 @@ impl Controller {
 			&& (v["idle_cleanup_ready"] != true
 				|| draining || v["stop_requested"] == true
 				|| !v["receipt"].is_null());
-		if cleanup || lost {
+		if cleanup || (lost && v["writer_stopped"] == true) {
 			v["stop_requested"] = json!(true);
 		}
 		save(&path, &v)?;
 		drop(lock);
-		if !cleanup && !lost {
+		if !cleanup && !(lost && v["writer_stopped"] == true) {
 			return Ok(());
 		}
 		if !draining {

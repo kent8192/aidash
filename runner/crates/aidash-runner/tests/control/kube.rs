@@ -213,6 +213,11 @@ impl Cluster {
 		claim.status.get_or_insert_default().phase = Some("Pending".into());
 		claim.spec.get_or_insert_default().volume_name = None;
 	}
+	pub fn only_stage_started(&self, name: &str) {
+		let mut pods = self.pods.lock().unwrap();
+		let status = pods.get_mut(name).unwrap().status.as_mut().unwrap();
+		status.container_statuses.as_mut().unwrap()[0].name = "stage".into();
+	}
 	pub fn evict(&self, name: &str) {
 		self.pods.lock().unwrap().remove(name).unwrap();
 	}

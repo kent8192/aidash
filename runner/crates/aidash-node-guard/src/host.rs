@@ -141,7 +141,11 @@ impl<'a> Execution<'a> {
 				&& if v2(self.request) {
 					self.request["pod_name"] == name && self.request["container_name"] == container
 				} else {
-					name.starts_with("operation-") && container == "execution"
+					(name.starts_with("operation-") && container == "execution")
+						|| (container == "stage"
+							&& self.request["action"] == "terminate"
+							&& self.request["container_name"] == "stage"
+							&& name.strip_prefix("operation-") == Some(self.area))
 				},
 			"sandbox binding mismatch"
 		);

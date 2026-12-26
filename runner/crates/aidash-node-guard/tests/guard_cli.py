@@ -75,6 +75,17 @@ esac
             raise RuntimeError(value['error'])
         return value
 
+    def test_stage_only_allows_bound_termination(self):
+        ctr = self.root / 'ctr'
+        ctr.write_text(ctr.read_text().replace('operation-test', 'operation-' + self.area)
+                       .replace('execution', 'stage'))
+        self.status.write_text('stopped')
+        with self.assertRaises(RuntimeError):
+            self.call('validate', container_name='stage')
+        with self.assertRaises(RuntimeError):
+            self.call('terminate')
+        self.assertTrue(self.call('terminate', container_name='stage')['termination_confirmed'])
+
     def test_lifecycle(self):
         self.assertEqual(self.call('validate')['status'], 'running')
         with self.assertRaisesRegex(RuntimeError, 'termination_unconfirmed'):

@@ -285,7 +285,6 @@ fn verify_isolation(report: &V, e: &Resources) -> Result<()> {
 impl Controller {
 	pub(crate) async fn prove_admission(&self) -> Result<()> {
 		ensure!(self.probe.get().is_none(), "already admitted");
-		self.recover_isolated().await?;
 		let policy = serde_json::from_value(json!({
 			"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy",
 			"metadata":{"name":"aidash-isolated-deny-all"},
@@ -328,11 +327,12 @@ impl Controller {
 			let _starting = starting.lock().await;
 			// A stop that found no Pod has already answered that none runs.
 			ensure!(!self.isolated_cancelled(id), "cancelled before its start");
-			self.kube.create(&pod).await?
+			let created = self.kube.create(&pod).await?;
+			self.register_allocation(&created).await?;
+			created
 		};
 		let uid = created.metadata.uid.clone().context("pod uid")?;
 		let result = async {
-			self.register_allocation(&created).await?;
 			let live = timeout(Duration::from_secs(90), async {
 				loop {
 					let current = self.kube.get(&name).await?.context("missing sandbox")?;
