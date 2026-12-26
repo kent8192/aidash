@@ -1240,7 +1240,10 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0136_retire_memory_tools"]);
+	assert_eq!(
+		head("registry"),
+		["0138_retire_exposure_budgets_and_unload"]
+	);
 	assert_eq!(head("identity"), ["0201_journal_retention"]);
 	assert_eq!(head("execution"), ["0335_journal_maintenance"]);
 	assert_eq!(head("knowledge"), ["0089_retire_legacy_hindsight_state"]);
@@ -8354,7 +8357,7 @@ async fn memory_lookup_index_upgrades_and_reverses_without_rewriting_tables(
 
 #[rstest]
 #[tokio::test]
-async fn deferred_exposure_contract_rejects_explicit_null_budgets(
+async fn deferred_exposure_contract_rejects_retired_budget_keys(
 	#[future] fresh_database: MigrationFixture,
 ) {
 	let fixture = fresh_database.await;
@@ -8365,23 +8368,246 @@ async fn deferred_exposure_contract_rejects_explicit_null_budgets(
 		contract_accepts(
 			&pool,
 			"aidash_agent_bindings_is_valid",
-			vec![agent(json!({"version":"deferred@1","schema_bytes":4096}))]
+			vec![agent(json!({"version":"deferred@1"}))]
 		)
 		.await
 	);
 	for budget in ["metadata_bytes", "schema_bytes", "skill_bytes"] {
-		let mut exposure = json!({"version":"deferred@1"});
-		exposure[budget] = serde_json::Value::Null;
-		assert!(
-			!contract_accepts(
-				&pool,
-				"aidash_agent_bindings_is_valid",
-				vec![agent(exposure)]
-			)
-			.await,
-			"{budget}"
-		);
+		for value in [json!(4096), serde_json::Value::Null] {
+			let mut exposure = json!({"version":"deferred@1"});
+			exposure[budget] = value;
+			assert!(
+				!contract_accepts(
+					&pool,
+					"aidash_agent_bindings_is_valid",
+					vec![agent(exposure)]
+				)
+				.await,
+				"{budget}"
+			);
+		}
 	}
+	let descriptor = |operation: &str| {
+		json!({
+			"registry_deployment": "aidash://fixture",
+			"provider": "core.exposure@1",
+			"operation": operation,
+			"default_alias": operation,
+			"tier": "builtin",
+			"narrow": {},
+		})
+	};
+	assert!(
+		contract_accepts(
+			&pool,
+			"aidash_descriptor_is_valid",
+			vec![descriptor("capability_load")]
+		)
+		.await
+	);
+	assert!(
+		!contract_accepts(
+			&pool,
+			"aidash_descriptor_is_valid",
+			vec![descriptor("capability_unload")]
+		)
+		.await
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtrips(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[("registry", "0138_retire_exposure_budgets_and_unload")])
+		.await;
+	fixture.tenant_root("acme").await;
+	let pool = PgPool::connect(&fixture.url).await.unwrap();
+	let legacy_agent = |id: &str| {
+		json!({
+			"id": id,
+			"version": "1.0.0",
+			"kind": "agent",
+			"name": {"en": "Legacy deferred agent"},
+			"description": {"en": "Carries pre-0138 budgets and unload binding"},
+			"schema": {},
+			"config": {
+				"model": {"id": "fixture-model", "version": "1.0.0"},
+				"instructions": "Assist.",
+				"exposure": {
+					"version": "deferred@1",
+					"metadata_bytes": 4096,
+					"schema_bytes": 16384,
+					"skill_bytes": 32768
+				},
+				"bindings": [
+					{
+						"kind": "tool",
+						"target": {"registry_deployment": "aidash://fixture", "id": "aidash.capability_unload", "version": "1.0.0"},
+						"alias": "capability_unload",
+						"narrow": {}
+					},
+					{
+						"kind": "tool",
+						"target": {"registry_deployment": "aidash://fixture", "id": "aidash.file_read", "version": "1.0.0"},
+						"alias": "file_read",
+						"narrow": {}
+					}
+				]
+			}
+		})
+	};
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let fixture_model = json!({
+		"id": "fixture-model",
+		"version": "1.0.0",
+		"kind": "model",
+		"name": {"en": "Fixture model"},
+		"description": {"en": "Migration fixture model"},
+		"schema": {},
+		"config": {
+			"provider": "openrouter",
+			"model_id": "anthropic/model",
+			"endpoint": "http://127.0.0.1:1/v1",
+			"context_window": 32768,
+			"provider_max_output_tokens": 4096,
+			"modalities": ["text"],
+			"cost": {}
+		}
+	});
+	sqlx::query(
+		"INSERT INTO public.registry (tenant, id, version, kind, metadata) VALUES ('acme', 'fixture-model', '1.0.0', 'model', $1)",
+	)
+	.bind(fixture_model)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	let mut mkt_agent = legacy_agent("mkt-agent");
+	mkt_agent["installation"] = json!({"contract": "1"});
+	sqlx::query("ALTER TABLE public.registry DISABLE TRIGGER marketplace_registry_fence")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	for (id, entry) in [
+		("legacy-agent", legacy_agent("legacy-agent")),
+		("mkt-agent", mkt_agent),
+	] {
+		sqlx::query(
+			"INSERT INTO public.registry (tenant, id, version, kind, metadata) VALUES ('acme', $1, '1.0.0', 'agent', $2)",
+		)
+		.bind(id)
+		.bind(entry)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	}
+	sqlx::query("ALTER TABLE public.registry ENABLE TRIGGER marketplace_registry_fence")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query(
+		"INSERT INTO public.registry_requests (tenant, principal, key, request, entity_id) VALUES ('acme', 'alice', $1, $2, 'req-agent')",
+	)
+	.bind(uuid::Uuid::now_v7())
+	.bind(legacy_agent("req-agent"))
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO public.agent_drafts (id, tenant, owner, managed_id, entry, documents) VALUES ($1, 'acme', 'alice', 'draft', $2, '[]'::jsonb)",
+	)
+	.bind(uuid::Uuid::now_v7())
+	.bind(legacy_agent("draft-agent"))
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	fixture.migrate().await;
+
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let reg_cfg: Value = sqlx::query_scalar(
+		"SELECT metadata->'config' FROM public.registry WHERE id = 'legacy-agent'",
+	)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	let mkt_cfg: Value =
+		sqlx::query_scalar("SELECT metadata->'config' FROM public.registry WHERE id = 'mkt-agent'")
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+	let req_cfg: Value = sqlx::query_scalar(
+		"SELECT request->'config' FROM public.registry_requests WHERE entity_id = 'req-agent'",
+	)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	let draft_cfg: Value = sqlx::query_scalar(
+		"SELECT entry->'config' FROM public.agent_drafts WHERE entry->>'id' = 'draft-agent'",
+	)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	for cfg in [reg_cfg, mkt_cfg, req_cfg, draft_cfg] {
+		assert_eq!(cfg["exposure"], json!({"version": "deferred@1"}));
+		let bindings = cfg["bindings"].as_array().unwrap();
+		assert_eq!(bindings.len(), 1, "{cfg}");
+		assert_eq!(bindings[0]["target"]["id"], "aidash.file_read");
+	}
+
+	// Reversal restores the pre-0138 validators cleanly, and re-applying restores 0138.
+	let migrations =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	let migration = migrations
+		.iter()
+		.find(|m| m.app_label == "registry" && m.name == "0138_retire_exposure_budgets_and_unload")
+		.cloned()
+		.unwrap();
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	let budget_agent = json!({
+		"model": {"id": "fixture-model", "version": "1.0.0"},
+		"instructions": "Assist.",
+		"exposure": {"version": "deferred@1", "schema_bytes": 4096}
+	});
+	assert!(
+		!contract_accepts(
+			&pool,
+			"aidash_agent_bindings_is_valid",
+			vec![budget_agent.clone()]
+		)
+		.await
+	);
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	assert!(
+		contract_accepts(
+			&pool,
+			"aidash_agent_bindings_is_valid",
+			vec![budget_agent.clone()]
+		)
+		.await
+	);
+	executor
+		.apply_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	assert!(!contract_accepts(&pool, "aidash_agent_bindings_is_valid", vec![budget_agent]).await);
 }
 
 #[rstest]
@@ -10928,6 +11154,7 @@ async fn retiring_legacy_memory_keeps_dreaming_work_and_agent_choices(
 		.migrate_excluding(&[
 			("knowledge", "0088_retire_legacy_hindsight"),
 			("registry", "0136_retire_memory_tools"),
+			("registry", "0138_retire_exposure_budgets_and_unload"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
@@ -14153,6 +14380,7 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 			("registry", "0134_request_reply"),
 			("registry", "0135_extraction_claims"),
 			("registry", "0136_retire_memory_tools"),
+			("registry", "0138_retire_exposure_budgets_and_unload"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),

@@ -488,11 +488,8 @@ Automatic semantic retrieval skips budgets too small to contain provenance.
 
 Agent registration uses the registered window to size optional context.
 Under `deferred@1`, registration measures Mandatory exposure, Eager tool
-definitions and eager Skill blocks plus the full `metadata_bytes`,
-`schema_bytes` and `skill_bytes` budgets. Exceeding the planning window leaves no optional quota.
-Registration rejects any single tool
-definition over `schema_bytes`, or any Registry or attached Skill block over
-`skill_bytes`, naming the alias and size.
+definitions, Eager Skill blocks, and the initial unloaded capability index.
+Exceeding the planning window leaves no optional quota.
 
 ### Unconfirmed items
 

@@ -169,6 +169,8 @@ pub struct InputShape {
 	pub selected: usize,
 	pub older: usize,
 	pub human_through: Option<i64>,
+	#[serde(default)]
+	pub loaded_capabilities: usize,
 }
 
 impl RejectedInput {
@@ -180,6 +182,7 @@ impl RejectedInput {
 			&& self.shape.selected == 0
 			&& self.shape.older == 0
 			&& self.shape.human_through.is_none()
+			&& self.shape.loaded_capabilities == 0
 	}
 }
 
@@ -189,6 +192,11 @@ impl InputShape {
 		let fewer = self.media.len() < previous.media.len() || self.selected < previous.selected;
 		// Changing volatile bookkeeping alone does not justify another attempt.
 		let smaller = self.compactions > previous.compactions
+			&& self.text_bytes < previous.text_bytes
+			&& self.projection != previous.projection;
+		// Emergency eviction of dynamically loaded capabilities shrinks the
+		// Request Head even after history compaction has nothing left to drop (ADR 0263).
+		let fewer_loaded = self.loaded_capabilities < previous.loaded_capabilities
 			&& self.text_bytes < previous.text_bytes
 			&& self.projection != previous.projection;
 		// A shorter admitted human Run Message prefix is a real reduction even
@@ -203,12 +211,14 @@ impl InputShape {
 		});
 		if rejection.cause.is_payload() {
 			(fewer && self.media_bytes < previous.media_bytes)
-				|| (smaller && self.media_bytes <= previous.media_bytes)
+				|| ((smaller || fewer_loaded) && self.media_bytes <= previous.media_bytes)
 				|| (shorter_human
 					&& (self.text_bytes < previous.text_bytes
 						|| self.media_bytes < previous.media_bytes))
 		} else {
-			fewer || (smaller && self.media.len() <= previous.media.len()) || shorter_human
+			fewer
+				|| ((smaller || fewer_loaded) && self.media.len() <= previous.media.len())
+				|| shorter_human
 		}
 	}
 }
@@ -403,6 +413,48 @@ mod tests {
 				..shorter.clone()
 			};
 			assert!(!heavier.reduced_from(&rejection), "{cause:?}");
+		}
+	}
+
+	#[test]
+	fn evicting_loaded_capabilities_counts_as_a_reduction_and_blocks_minimal_until_zero() {
+		let before = InputShape {
+			projection: "loaded-2".into(),
+			text_bytes: 5_000,
+			loaded_capabilities: 2,
+			..Default::default()
+		};
+		for cause in [
+			InputRejection::ContextOverflow,
+			InputRejection::ProviderInputTooLarge,
+			InputRejection::BrokerRequestBodyTooLarge,
+		] {
+			let rejection = RejectedInput {
+				cause,
+				shape: before.clone(),
+			};
+			assert!(!rejection.minimal(), "{cause:?}");
+			let evicted = InputShape {
+				projection: "loaded-1".into(),
+				text_bytes: 3_500,
+				loaded_capabilities: 1,
+				..before.clone()
+			};
+			assert!(evicted.reduced_from(&rejection), "{cause:?}");
+			let minimal = RejectedInput {
+				cause,
+				shape: InputShape {
+					projection: "loaded-0".into(),
+					text_bytes: 2_000,
+					loaded_capabilities: 0,
+					..before.clone()
+				},
+			};
+			assert_eq!(
+				minimal.minimal(),
+				cause != InputRejection::BrokerRequestBodyTooLarge,
+				"{cause:?}"
+			);
 		}
 	}
 }

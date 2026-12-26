@@ -67,7 +67,6 @@ pub const EXPOSURE_TOOLS: &[&str] = &[
 	"capability_search",
 	"capability_describe",
 	"capability_load",
-	"capability_unload",
 ];
 /// Replaces `SKILL_TOOLS` in the `deferred@1` default set.
 pub const SKILL_ASSET_READ: &str = "skill_asset_read";
@@ -871,10 +870,22 @@ impl QualifiedRef {
 				| "duty_create" | "duty_update" | "agent_discover" | "goal_propose" => "1.3.0",
 				"workspace_search" | "workspace_message" | "thread_read" | "file_search"
 				| "skill_read" | "work_return" | "queue_enqueue" => "1.2.0",
-				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
-				| "attachment_copy" | "task_assign" | "workspace_wait" | "human_request"
-				| "skill_list" | "skill_load" | "work_handoff" | "pass" | "playbook_read"
-				| "task_plan_reject" => "1.1.0",
+				"workspace_observe"
+				| "thread_observe"
+				| "thread_search"
+				| "thread_message"
+				| "attachment_copy"
+				| "task_assign"
+				| "workspace_wait"
+				| "human_request"
+				| "skill_list"
+				| "skill_load"
+				| "work_handoff"
+				| "pass"
+				| "playbook_read"
+				| "task_plan_reject"
+				| "capability_describe"
+				| "capability_load" => "1.1.0",
 				_ => "1.0.0",
 			}
 			.into(),

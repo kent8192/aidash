@@ -29,13 +29,6 @@ fn entry(identity: &QualifiedRef, kind: &str, description: &str, config: Value) 
 	}))
 	.unwrap()
 }
-fn budgets(metadata: usize, schema: usize, skill: usize) -> DeferredBudgets {
-	DeferredBudgets {
-		metadata_bytes: metadata,
-		schema_bytes: schema,
-		skill_bytes: skill,
-	}
-}
 
 /// Builds an unvalidated Run snapshot plus the specs dispatch would advertise.
 #[derive(Default)]
@@ -207,80 +200,94 @@ fn mandatory_aliases() -> BTreeSet<String> {
 }
 
 #[test]
-fn over_budget_catalog_keeps_non_mandatory_definitions_out_of_the_request() {
+fn large_catalog_keeps_non_mandatory_definitions_out_of_the_request() {
 	let mut run = Run::default();
 	run.mandatory();
 	for index in 0..30 {
 		run.tool(&format!("tool_{index:02}"), "Large tool", 2_000);
 	}
 	let catalog = run.catalog();
-	assert_eq!(catalog.len(), 38);
+	assert_eq!(catalog.len(), 37);
 	assert!(catalog.windows(2).all(|pair| pair[0].alias < pair[1].alias));
-	let selection = select(
-		&DeferredBudgets::default(),
-		&catalog,
-		&ExposureState::default(),
-	)
-	.unwrap();
+	let selection = select(&catalog, &ExposureState::default());
 	assert_eq!(selection.tools, mandatory_aliases());
 	assert!(selection.skills.is_empty());
-	assert!(selection.usage.schema_bytes <= DEFAULT_SCHEMA_BYTES);
 	assert_eq!(selection.usage.exposed.len(), mandatory_aliases().len());
 	assert!(selection.index.contains("tool_00 [tool]: Large tool\n"));
 	assert!(!selection.index.contains("thread_read [tool]"));
 }
 
 #[test]
-fn index_is_ordered_by_alias_and_truncated_with_a_footer() {
+fn index_is_ordered_by_alias_and_degrades_across_three_tiers() {
 	let mut run = Run::default();
 	run.mandatory();
 	for alias in ["zeta", "alpha", "mid", "beta"] {
 		run.tool(alias, &format!("{alias} first line\nsecond line"), 0);
 	}
+	run.skill("important-guide", "Use when drafting reports.", "Body.");
 	for index in 0..40 {
 		run.tool(&format!("filler_{index:02}"), &"d".repeat(400), 0);
 	}
 	let catalog = run.catalog();
-	let roomy = select(
-		&budgets(65_536, 16_384, 32_768),
-		&catalog,
-		&ExposureState::default(),
-	)
-	.unwrap();
-	assert_eq!(roomy.index_omitted, 0);
-	assert!(roomy.index.starts_with(INDEX_HEADER));
-	assert!(roomy.index.contains("alpha [tool]: alpha first line\n"));
-	assert!(!roomy.index.contains("second line"));
+	let skill_alias = catalog
+		.iter()
+		.find(|c| c.kind == CapabilityKind::Skill)
+		.unwrap()
+		.alias
+		.clone();
+
+	// Tier 1: fits within default 16 KiB with full one-line summaries.
+	let tier1 = select(&catalog, &ExposureState::default());
+	assert_eq!(tier1.index_omitted, 0);
+	assert!(tier1.index.starts_with(INDEX_HEADER));
+	assert!(tier1.index.contains("alpha [tool]: alpha first line\n"));
+	assert!(!tier1.index.contains("second line"));
 	assert!(
-		roomy
+		tier1
 			.index
 			.contains(&format!("filler_00 [tool]: {}\n", "d".repeat(160)))
 	);
-	let lines = roomy.index[INDEX_HEADER.len()..]
+	assert!(tier1.index.contains(&format!(
+		"{skill_alias} [skill]: Use when drafting reports.\n"
+	)));
+	let lines = tier1.index[INDEX_HEADER.len()..]
 		.lines()
 		.map(|line| line.split(' ').next().unwrap().to_owned())
 		.collect::<Vec<_>>();
 	let mut sorted = lines.clone();
 	sorted.sort();
 	assert_eq!(lines, sorted);
-	assert_eq!(lines.len(), 44);
+	assert_eq!(lines.len(), 45);
 
-	let tight = budgets(512, 16_384, 32_768);
-	let first = select(&tight, &catalog, &ExposureState::default()).unwrap();
-	assert_eq!(
-		first,
-		select(&tight, &catalog, &ExposureState::default()).unwrap()
-	);
-	assert!(first.index_omitted > 0);
-	assert!(first.index.ends_with(&format!(
-		"{} more — use capability_search\n",
-		first.index_omitted
+	// Tier 2: full summaries exceed limit, so Tool summaries drop while Skill
+	// descriptions and every Tool alias stay visible.
+	let tier2 = select_with_index_limit(&catalog, &ExposureState::default(), 1_500);
+	assert_eq!(tier2.index_omitted, 0);
+	assert!(tier2.usage.metadata_bytes <= 1_500);
+	assert!(tier2.index.contains("alpha [tool]\n"));
+	assert!(!tier2.index.contains("alpha first line"));
+	assert!(tier2.index.contains("filler_39 [tool]\n"));
+	assert!(tier2.index.contains(&format!(
+		"{skill_alias} [skill]: Use when drafting reports.\n"
 	)));
-	assert!(first.usage.metadata_bytes <= 512);
-	assert_eq!(first.usage.metadata_bytes, escaped_len(&first.index));
-	let shown = first.index[INDEX_HEADER.len()..].lines().count() - 1;
-	assert_eq!(shown + first.index_omitted, 44);
-	assert!(first.index.contains("alpha [tool]"));
+
+	// Tier 3: even alias-only exceeds a tiny limit, so Skill summaries drop too
+	// and trailing aliases are replaced by the footer.
+	let tier3 = select_with_index_limit(&catalog, &ExposureState::default(), 400);
+	assert_eq!(
+		tier3,
+		select_with_index_limit(&catalog, &ExposureState::default(), 400)
+	);
+	assert!(tier3.index_omitted > 0);
+	assert!(tier3.index.ends_with(&format!(
+		"{} more — use capability_search\n",
+		tier3.index_omitted
+	)));
+	assert!(tier3.usage.metadata_bytes <= 400);
+	assert_eq!(tier3.usage.metadata_bytes, escaped_len(&tier3.index));
+	let shown = tier3.index[INDEX_HEADER.len()..].lines().count() - 1;
+	assert_eq!(shown + tier3.index_omitted, 45);
+	assert!(tier3.index.contains("alpha [tool]\n"));
 }
 
 #[test]
@@ -346,67 +353,36 @@ fn search_scores_orders_and_pages() {
 }
 
 #[test]
-fn load_rejects_unknown_changed_and_over_budget_capabilities_without_eviction() {
+fn load_rejects_unknown_and_changed_capabilities_and_loads_without_byte_caps() {
 	let mut run = Run::default();
 	run.mandatory()
-		.tool("first", "First", 900)
-		.tool("second", "Second", 900);
+		.tool("first", "First", 12_000)
+		.tool("second", "Second", 12_000);
 	let catalog = run.catalog();
-	let mandatory_bytes = catalog
-		.iter()
-		.filter(|c| c.mandatory)
-		.map(|c| c.definition_bytes)
-		.sum::<usize>();
-	let budget = budgets(
-		4096,
-		mandatory_bytes + capability(&catalog, "first").definition_bytes,
-		32_768,
-	);
 	let state = ExposureState::default();
 	assert_eq!(
-		load(&budget, &catalog, &state, "missing", "sha256:x", 1),
+		load(&catalog, &state, "missing", "sha256:x", 1),
 		Err(Error::Invalid("UNKNOWN_CAPABILITY".into()))
 	);
 	assert_eq!(
-		load(&budget, &catalog, &state, "first", "sha256:stale", 1),
+		load(&catalog, &state, "first", "sha256:stale", 1),
 		Err(Error::Invalid("CAPABILITY_CHANGED".into()))
 	);
 	let digest = capability(&catalog, "first").digest.clone();
-	let loaded = load(&budget, &catalog, &state, "first", &digest, 3).unwrap();
+	let loaded = load(&catalog, &state, "first", &digest, 3).unwrap();
 	assert_eq!(loaded["status"], "loaded");
 	assert_eq!(loaded["alias"], "first");
 	assert_eq!(loaded["exposure_update"]["load"]["step"], 3);
 	let state = applied(&state, &loaded);
-	assert!(
-		select(&budget, &catalog, &state)
-			.unwrap()
-			.tools
-			.contains("first")
-	);
+	assert!(select(&catalog, &state).tools.contains("first"));
 
 	let second = capability(&catalog, "second");
-	let refused = load(&budget, &catalog, &state, "second", &second.digest, 4).unwrap();
-	assert_eq!(refused["error"], "EXPOSURE_BUDGET_EXCEEDED");
-	assert_eq!(refused["budget"], budget.schema_bytes);
-	assert_eq!(
-		refused["required"],
-		budget.schema_bytes + second.definition_bytes
-	);
-	assert!(refused.get("exposure_update").is_none());
-	assert!(
-		refused["exposed"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.any(|item| item["alias"] == "first")
-	);
-	// No eviction: the earlier load stays exposed.
-	assert!(
-		select(&budget, &catalog, &state)
-			.unwrap()
-			.tools
-			.contains("first")
-	);
+	let loaded_second = load(&catalog, &state, "second", &second.digest, 4).unwrap();
+	assert_eq!(loaded_second["status"], "loaded");
+	let state = applied(&state, &loaded_second);
+	let selection = select(&catalog, &state);
+	assert!(selection.tools.contains("first") && selection.tools.contains("second"));
+	assert!(selection.usage.schema_bytes > 24_000);
 }
 
 #[test]
@@ -416,18 +392,9 @@ fn already_exposed_capabilities_return_identity_without_body_or_update() {
 		.tool("lookup", "Lookup", 0)
 		.skill("guide", "A guide", "SECRET BODY TEXT");
 	let catalog = run.catalog();
-	let budget = DeferredBudgets::default();
 	let state = ExposureState::default();
 	let required = capability(&catalog, "thread_read");
-	let output = load(
-		&budget,
-		&catalog,
-		&state,
-		"thread_read",
-		&required.digest,
-		1,
-	)
-	.unwrap();
+	let output = load(&catalog, &state, "thread_read", &required.digest, 1).unwrap();
 	assert_eq!(
 		output,
 		json!({"status":"already_loaded","identity":required.identity,"digest":required.digest})
@@ -436,73 +403,53 @@ fn already_exposed_capabilities_return_identity_without_body_or_update() {
 		.iter()
 		.find(|c| c.kind == CapabilityKind::Skill)
 		.unwrap();
-	let loaded = load(&budget, &catalog, &state, &skill.alias, &skill.digest, 1).unwrap();
+	let loaded = load(&catalog, &state, &skill.alias, &skill.digest, 1).unwrap();
 	assert_eq!(loaded["status"], "loaded");
 	assert!(!loaded.to_string().contains("SECRET BODY TEXT"));
 	let state = applied(&state, &loaded);
 	assert_eq!(
-		select(&budget, &catalog, &state).unwrap().skills,
+		select(&catalog, &state).skills,
 		std::slice::from_ref(&skill.alias)
 	);
-	let again = load(&budget, &catalog, &state, &skill.alias, &skill.digest, 2).unwrap();
+	let again = load(&catalog, &state, &skill.alias, &skill.digest, 2).unwrap();
 	assert_eq!(again["status"], "already_loaded");
 	assert!(again.get("exposure_update").is_none());
 	assert!(!again.to_string().contains("SECRET BODY TEXT"));
 }
 
 #[test]
-fn eager_capabilities_can_be_unloaded_and_reloaded() {
+fn eager_capabilities_are_exposed_and_evict_loaded_drops_only_dynamic_loads_fifo() {
 	let mut run = Run::default();
 	run.mandatory()
 		.tool("lookup", "Lookup", 0)
-		.eager("tool", "lookup");
+		.eager("tool", "lookup")
+		.tool("first", "First", 100)
+		.tool("second", "Second", 100)
+		.tool("third", "Third", 100);
 	let catalog = run.catalog();
-	let budget = DeferredBudgets::default();
-	let lookup = capability(&catalog, "lookup");
-	assert!(lookup.eager);
-	let state = ExposureState::default();
+	assert!(capability(&catalog, "lookup").eager);
+	let mut state = ExposureState::default();
+	state.decide_delivery(true, true);
+	state.advance(&catalog);
+	for (step, alias) in [(1, "first"), (2, "second"), (3, "third")] {
+		let digest = capability(&catalog, alias).digest.clone();
+		let output = load(&catalog, &state, alias, &digest, step).unwrap();
+		state = applied(&state, &output);
+	}
+	assert_eq!(state.loaded.len(), 3);
+	assert_eq!(state.evict_loaded(2), 2);
+	assert_eq!(state.loaded.len(), 1);
+	assert_eq!(state.loaded[0].alias, "third");
+	assert_eq!(state.head_generation, 1);
+	assert!(state.head.is_none());
+	let selection = select(&catalog, &state);
+	assert!(selection.tools.contains("lookup"), "eager stays exposed");
 	assert!(
-		select(&budget, &catalog, &state)
-			.unwrap()
-			.tools
-			.contains("lookup")
+		selection.tools.contains("thread_read"),
+		"mandatory stays exposed"
 	);
-	assert_eq!(
-		unload(&catalog, &state, "thread_read"),
-		Err(Error::Invalid("MANDATORY_EXPOSURE".into()))
-	);
-	assert_eq!(
-		unload(&catalog, &state, "missing"),
-		Err(Error::Invalid("UNKNOWN_CAPABILITY".into()))
-	);
-	let output = unload(&catalog, &state, "lookup").unwrap();
-	assert_eq!(
-		output,
-		json!({"status":"unloaded","exposure_update":{"unload":{"alias":"lookup"}}})
-	);
-	let state = applied(&state, &output);
-	assert!(state.unloaded_eager.contains("lookup"));
-	let selection = select(&budget, &catalog, &state).unwrap();
-	assert!(!selection.tools.contains("lookup"));
-	assert!(selection.index.contains("lookup [tool]"));
-	assert_eq!(
-		unload(&catalog, &state, "lookup").unwrap(),
-		json!({"status":"not_loaded"})
-	);
-	let reloaded = load(&budget, &catalog, &state, "lookup", &lookup.digest, 2).unwrap();
-	assert_eq!(reloaded["status"], "loaded");
-	let state = applied(&state, &reloaded);
-	assert!(!state.unloaded_eager.contains("lookup"));
-	let selection = select(&budget, &catalog, &state).unwrap();
-	assert!(selection.tools.contains("lookup"));
-	assert_eq!(
-		selection.usage.schema_bytes,
-		catalog
-			.iter()
-			.filter(|c| c.mandatory || c.alias == "lookup")
-			.map(|c| c.definition_bytes)
-			.sum::<usize>()
-	);
+	assert!(!selection.tools.contains("first") && !selection.tools.contains("second"));
+	assert!(selection.tools.contains("third"));
 }
 
 #[test]
@@ -551,11 +498,9 @@ fn lifecycle_companions_fold_into_their_parent() {
 		shell.detail,
 		serde_json::to_value(&run.specs["shell"]).unwrap()
 	);
-	let budget = DeferredBudgets::default();
 	let state = applied(
 		&ExposureState::default(),
 		&load(
-			&budget,
 			&catalog,
 			&ExposureState::default(),
 			"shell",
@@ -564,14 +509,14 @@ fn lifecycle_companions_fold_into_their_parent() {
 		)
 		.unwrap(),
 	);
-	let tools = select(&budget, &catalog, &state).unwrap().tools;
+	let tools = select(&catalog, &state).tools;
 	for alias in ["shell", "shell_poll", "shell_cancel"] {
 		assert!(tools.contains(alias), "{alias}");
 	}
 }
 
 #[test]
-fn shared_lifecycle_companions_are_charged_once() {
+fn shared_lifecycle_companions_are_counted_once() {
 	// Arrange: two Python parents share python_poll and python_cancel.
 	let mut run = Run::default();
 	run.mandatory()
@@ -587,21 +532,16 @@ fn shared_lifecycle_companions_are_charged_once() {
 		BindingOrigin::Explicit,
 	);
 	let catalog = run.catalog();
-	let budgets = DeferredBudgets::default();
-	let base = select(&budgets, &catalog, &ExposureState::default())
-		.unwrap()
+	let base = select(&catalog, &ExposureState::default())
 		.usage
 		.schema_bytes;
 	let mut state = ExposureState::default();
 	for alias in ["code_interpreter", "another_python"] {
 		let digest = capability(&catalog, alias).digest.clone();
-		state = applied(
-			&state,
-			&load(&budgets, &catalog, &state, alias, &digest, 1).unwrap(),
-		);
+		state = applied(&state, &load(&catalog, &state, alias, &digest, 1).unwrap());
 	}
 	// Act
-	let selection = select(&budgets, &catalog, &state).unwrap();
+	let selection = select(&catalog, &state);
 	// Assert
 	let bytes = |alias: &str| tool_bytes(&run.specs[alias]).unwrap();
 	assert_eq!(
@@ -619,12 +559,7 @@ fn restricted_selection_measures_only_the_sent_tools() {
 	let mut run = Run::default();
 	run.mandatory();
 	let catalog = run.catalog();
-	let mut selection = select(
-		&DeferredBudgets::default(),
-		&catalog,
-		&ExposureState::default(),
-	)
-	.unwrap();
+	let mut selection = select(&catalog, &ExposureState::default());
 	let sent = [run.specs["thread_read"].clone()];
 	// Act
 	selection.restrict_tools(&sent).unwrap();
@@ -746,19 +681,10 @@ fn apply_is_idempotent() {
 	state.apply(&load);
 	assert_eq!(state, once);
 	assert_eq!(state.loaded, std::slice::from_ref(&loaded));
-	let unload = ExposureUpdate::Unload {
-		alias: "lookup".into(),
-	};
-	state.apply(&unload);
-	let once = state.clone();
-	state.apply(&unload);
-	assert_eq!(state, once);
-	assert!(state.loaded.is_empty());
 	let changed = ExposureUpdate::Load(Loaded {
 		digest: "sha256:b".into(),
 		..loaded.clone()
 	});
-	state.apply(&load);
 	state.apply(&changed);
 	assert_eq!(state.loaded.len(), 1);
 	assert_eq!(state.loaded[0].digest, "sha256:b");
@@ -776,36 +702,21 @@ fn staged_updates_leave_the_current_request_unchanged_until_activation() {
 	let mut run = Run::default();
 	run.mandatory().tool("lookup", "Lookup", 0);
 	let catalog = run.catalog();
-	let budgets = DeferredBudgets::default();
 	let mut state = ExposureState::default();
 	let lookup = capability(&catalog, "lookup");
-	let output = load(&budgets, &catalog, &state, "lookup", &lookup.digest, 1).unwrap();
+	let output = load(&catalog, &state, "lookup", &lookup.digest, 1).unwrap();
 	// Act
 	state.stage(serde_json::from_value(output["exposure_update"].clone()).unwrap());
 	// Assert: the response's own request never gains the loaded tool.
 	assert!(!state.is_empty());
+	assert!(!select(&catalog, &state).tools.contains("lookup"));
 	assert!(
-		!select(&budgets, &catalog, &state)
-			.unwrap()
-			.tools
-			.contains("lookup")
-	);
-	assert!(
-		select(&budgets, &catalog, &state.effective())
-			.unwrap()
+		select(&catalog, &state.effective())
 			.tools
 			.contains("lookup")
 	);
 	assert_eq!(
-		load(
-			&budgets,
-			&catalog,
-			&state.effective(),
-			"lookup",
-			&lookup.digest,
-			1
-		)
-		.unwrap()["status"],
+		load(&catalog, &state.effective(), "lookup", &lookup.digest, 1).unwrap()["status"],
 		"already_loaded"
 	);
 	let encoded: ExposureState =
@@ -813,27 +724,7 @@ fn staged_updates_leave_the_current_request_unchanged_until_activation() {
 	assert_eq!(encoded, state);
 	state.activate();
 	assert!(state.pending.is_empty());
-	assert!(
-		select(&budgets, &catalog, &state)
-			.unwrap()
-			.tools
-			.contains("lookup")
-	);
-	let unloaded = unload(&catalog, &state, "lookup").unwrap();
-	state.stage(serde_json::from_value(unloaded["exposure_update"].clone()).unwrap());
-	assert!(
-		select(&budgets, &catalog, &state)
-			.unwrap()
-			.tools
-			.contains("lookup")
-	);
-	state.activate();
-	assert!(
-		!select(&budgets, &catalog, &state)
-			.unwrap()
-			.tools
-			.contains("lookup")
-	);
+	assert!(select(&catalog, &state).tools.contains("lookup"));
 }
 
 #[test]
@@ -855,12 +746,7 @@ fn renamed_skill_asset_read_stays_mandatory_and_is_named_in_skill_guidance() {
 	let snapshot = run.snapshot();
 	// Act
 	let catalog = catalog(&snapshot, &run.specs, &[], None).unwrap();
-	let selection = select(
-		&DeferredBudgets::default(),
-		&catalog,
-		&ExposureState::default(),
-	)
-	.unwrap();
+	let selection = select(&catalog, &ExposureState::default());
 	let skill = catalog
 		.iter()
 		.find(|c| c.kind == CapabilityKind::Skill)
@@ -885,7 +771,10 @@ fn renamed_skill_asset_read_stays_mandatory_and_is_named_in_skill_guidance() {
 #[rstest]
 #[case::eager_tool("tool", 20_000)]
 #[case::eager_skill("skill", 40_000)]
-fn mandatory_and_eager_exposure_over_budget_is_invalid(#[case] kind: &str, #[case] size: usize) {
+fn large_eager_capabilities_are_selected_without_byte_cap_refusal(
+	#[case] kind: &str,
+	#[case] size: usize,
+) {
 	let mut run = Run::default();
 	run.mandatory();
 	if kind == "tool" {
@@ -895,69 +784,56 @@ fn mandatory_and_eager_exposure_over_budget_is_invalid(#[case] kind: &str, #[cas
 			.eager("skill", "huge");
 	}
 	let catalog = run.catalog();
-	assert!(matches!(
-		select(
-			&DeferredBudgets::default(),
-			&catalog,
-			&ExposureState::default()
-		),
-		Err(Error::Invalid(_))
-	));
+	let selection = select(&catalog, &ExposureState::default());
+	if kind == "tool" {
+		assert!(selection.tools.contains("huge"));
+		assert!(selection.usage.schema_bytes >= size);
+	} else {
+		assert_eq!(selection.skills.len(), 1);
+		assert!(selection.usage.skill_bytes >= size);
+	}
 }
 
 #[test]
-fn describe_returns_detail_and_accounting() {
+fn describe_returns_detail_and_measured_bytes_without_budget() {
 	let mut run = Run::default();
 	run.mandatory().tool("lookup", "Lookup", 10);
 	let catalog = run.catalog();
 	let lookup = capability(&catalog, "lookup");
-	let described = describe(&catalog, &DeferredBudgets::default(), "lookup").unwrap();
+	let described = describe(&catalog, "lookup").unwrap();
 	assert_eq!(
 		described["detail"],
 		serde_json::to_value(&run.specs["lookup"]).unwrap()
 	);
 	assert_eq!(described["bytes"], lookup.definition_bytes);
-	assert_eq!(described["budget"], DEFAULT_SCHEMA_BYTES);
+	assert!(described.get("budget").is_none());
 	assert_eq!(described["identity"]["registry"]["id"], "lookup");
 	assert_eq!(
-		describe(&catalog, &DeferredBudgets::default(), "missing"),
+		describe(&catalog, "missing"),
 		Err(Error::Invalid("UNKNOWN_CAPABILITY".into()))
 	);
 }
 
 #[test]
-fn policy_defaults_bounds_and_unknown_fields() {
+fn policy_accepts_only_deferred_v1_without_budget_fields() {
 	let deferred: ExposurePolicy = serde_json::from_value(json!({"version":"deferred@1"})).unwrap();
-	assert_eq!(
-		deferred,
-		ExposurePolicy::Deferred(DeferredBudgets::default())
-	);
+	assert_eq!(deferred, ExposurePolicy::Deferred);
 	deferred.validate().unwrap();
-	assert!(serde_json::from_value::<ExposurePolicy>(json!({"version":"legacy@1"})).is_err());
-	let custom: ExposurePolicy = serde_json::from_value(
-		json!({"version":"deferred@1","metadata_bytes":512,"schema_bytes":262144}),
-	)
-	.unwrap();
 	assert_eq!(
-		custom,
-		ExposurePolicy::Deferred(budgets(512, 262_144, DEFAULT_SKILL_BYTES))
+		serde_json::to_value(deferred).unwrap(),
+		json!({"version":"deferred@1"})
 	);
-	for invalid in [
-		json!({"version":"deferred@1","metadata_bytes":511}),
-		json!({"version":"deferred@1","schema_bytes":262145}),
-		json!({"version":"deferred@1","skill_bytes":1023}),
-	] {
-		let policy: ExposurePolicy = serde_json::from_value(invalid).unwrap();
-		assert!(matches!(policy.validate(), Err(Error::Invalid(_))));
-	}
-	for unknown in [
+	for rejected in [
+		json!({"version":"legacy@1"}),
+		json!({"version":"deferred@1","metadata_bytes":4096}),
+		json!({"version":"deferred@1","schema_bytes":16384}),
+		json!({"version":"deferred@1","skill_bytes":32768}),
 		json!({"version":"deferred@1","tokens":1}),
-		json!({"version":"legacy@1","metadata_bytes":512}),
 		json!({"version":"deferred@2"}),
 	] {
 		assert!(
-			serde_json::from_value::<ExposurePolicy>(unknown.clone()).is_err(),
-			"{unknown}"
+			serde_json::from_value::<ExposurePolicy>(rejected.clone()).is_err(),
+			"{rejected}"
 		);
 	}
 }
@@ -980,11 +856,15 @@ fn legacy_context_and_usage_json_stay_byte_identical() {
 	);
 
 	let mut deferred = Context::default();
-	deferred.exposure.apply(&ExposureUpdate::Unload {
+	deferred.exposure.apply(&ExposureUpdate::Load(Loaded {
 		alias: "lookup".into(),
-	});
+		kind: CapabilityKind::Tool,
+		identity: CapabilityIdentity::Registry(reference("lookup")),
+		digest: "sha256:a".into(),
+		step: 1,
+	}));
 	let encoded = serde_json::to_string(&deferred).unwrap();
-	assert!(encoded.contains(r#""exposure":{"loaded":[],"unloaded_eager":["lookup"]}"#));
+	assert!(encoded.contains(r#""exposure":{"loaded":[{"#));
 	assert_eq!(
 		serde_json::from_str::<Context>(&encoded).unwrap().exposure,
 		deferred.exposure
@@ -992,7 +872,7 @@ fn legacy_context_and_usage_json_stay_byte_identical() {
 	assert!(
 		serde_json::to_string(&deferred.inspection())
 			.unwrap()
-			.contains("unloaded_eager")
+			.contains(r#""alias":"lookup""#)
 	);
 }
 
@@ -1053,12 +933,7 @@ fn intrinsic_coordination_and_journal_tools_are_mandatory_in_a_deferred_catalog(
 	include_subnode_intrinsics(&snapshot, &mut catalog, &intrinsic).unwrap();
 	assert!(capability(&catalog, "journal_query").mandatory);
 	assert!(capability(&catalog, "topology_request").mandatory);
-	let selection = select(
-		&DeferredBudgets::default(),
-		&catalog,
-		&ExposureState::default(),
-	)
-	.unwrap();
+	let selection = select(&catalog, &ExposureState::default());
 	assert!(selection.tools.contains("journal_query"));
 	assert!(selection.tools.contains("topology_request"));
 	let unknown: BTreeMap<String, ToolSpec> = [("tool_00".to_owned(), spec("tool_00"))].into();
@@ -1066,7 +941,7 @@ fn intrinsic_coordination_and_journal_tools_are_mandatory_in_a_deferred_catalog(
 }
 
 #[test]
-fn memory_lookup_is_eager_and_budget_exempt_when_builtin_l0_is_enabled() {
+fn memory_lookup_is_mandatory_when_builtin_l0_is_enabled() {
 	let mut run = Run::default();
 	run.mandatory();
 	for op in ["memory_list", "memory_grep", "memory_read", "memory_amend"] {
@@ -1079,7 +954,6 @@ fn memory_lookup_is_eager_and_budget_exempt_when_builtin_l0_is_enabled() {
 			BindingOrigin::Default,
 		);
 	}
-	// Fill eager schema budget nearly to the 16 KiB limit with a regular eager tool.
 	run.tool("big_eager", "Large eager tool", 10_000);
 	run.eager("tool", "big_eager");
 	let snapshot = run.snapshot();
@@ -1087,31 +961,21 @@ fn memory_lookup_is_eager_and_budget_exempt_when_builtin_l0_is_enabled() {
 
 	for lookup in ["memory_list", "memory_grep", "memory_read"] {
 		let cap = capability(&catalog, lookup);
-		assert!(cap.mandatory, "{lookup} should be eagerly exposed");
-		assert!(
-			cap.budget_exempt,
-			"{lookup} should be exempt from the 16 KiB Eager schema budget"
-		);
+		assert!(cap.mandatory, "{lookup} should be mandatory");
 	}
 	let amend = capability(&catalog, "memory_amend");
 	assert!(!amend.mandatory, "memory_amend stays deferred");
 	assert!(!amend.eager, "memory_amend stays deferred");
-	assert!(!amend.budget_exempt);
 
-	let selection = select(
-		&DeferredBudgets::default(),
-		&catalog,
-		&ExposureState::default(),
-	)
-	.unwrap();
+	let selection = select(&catalog, &ExposureState::default());
 	assert!(selection.tools.contains("memory_list"));
 	assert!(selection.tools.contains("memory_grep"));
 	assert!(selection.tools.contains("memory_read"));
 	assert!(!selection.tools.contains("memory_amend"));
 	assert!(selection.tools.contains("big_eager"));
 	assert!(
-		selection.usage.schema_bytes <= DEFAULT_SCHEMA_BYTES,
-		"exempt Memory Lookup schemas must not push eager tools over 16 KiB"
+		selection.usage.schema_bytes > 22_000,
+		"ExposureUsage measures every exposed tool definition"
 	);
 
 	// Disabling memory_lookup via remove_default suppresses eager exposure.

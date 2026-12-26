@@ -929,7 +929,7 @@ async fn conducted_skill_author(p: &Pod, bind_skill: bool) -> aidash_server::har
 	// Keep the Skill-support tools, but disable built-in Skills so the test
 	// inventories only the custom Skill this Agent may bind.
 	author.config["remove_default"] = json!(
-		aidash_domain::exposure::ExposurePolicy::Deferred(Default::default())
+		aidash_domain::exposure::ExposurePolicy::Deferred
 			.default_tools()
 			.into_iter()
 			.filter(|name| !matches!(*name, "file_read" | "skill_asset_read"))
@@ -940,9 +940,7 @@ async fn conducted_skill_author(p: &Pod, bind_skill: bool) -> aidash_server::har
 			)
 			.collect::<Vec<_>>()
 	);
-	author.config["exposure"] = json!({
-		"version":"deferred@1","metadata_bytes":12288,"schema_bytes":16384,"skill_bytes":12288
-	});
+	author.config["exposure"] = json!({"version":"deferred@1"});
 	for entry in [
 		guide,
 		skill("unrelated-guide", "Unrelated guide"),

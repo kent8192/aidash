@@ -1,52 +1,49 @@
-//! Deferred exposure tools: discovery, Load/Unload and Skill asset reads over the
-//! Run's Discoverable capabilities. They never mutate the Run; Load/Unload
-//! return an `exposure_update` that the Executor stages for the next request.
+//! Deferred exposure tools: discovery, Load and Skill asset reads over the
+//! Run's Discoverable capabilities. They never mutate the Run; Load returns an
+//! `exposure_update` that the Executor stages for the next request.
 use super::{ToolContext, agent_plugin::pinned_specifications, required};
 use crate::{Error, Result};
 use aidash_domain::{
 	Run,
-	exposure::{
-		self, Capability, CapabilityIdentity, CapabilityKind, DeferredBudgets, DirectSkill,
-	},
+	exposure::{self, Capability, CapabilityIdentity, CapabilityKind, DirectSkill},
 	provider::ToolSpec,
 	registry::{AgentConfig, rules},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// The exposure budgets and Discoverable capabilities of a `deferred@1` Run.
+/// The Discoverable capabilities of a `deferred@1` Run.
 pub fn catalog(
 	run: &Run,
 	specifications: &BTreeMap<String, ToolSpec>,
 	direct: &[DirectSkill],
-) -> Result<(DeferredBudgets, Vec<Capability>)> {
+) -> Result<Vec<Capability>> {
 	let snapshot = run
 		.context
 		.binding_snapshot
 		.as_ref()
 		.ok_or_else(|| Error::Invalid("Run has no admitted Binding snapshot".into()))?;
-	let budgets = *AgentConfig::from_snapshot(snapshot)?
+	if !AgentConfig::from_snapshot(snapshot)?
 		.exposure_policy()
-		.budgets()
-		.ok_or_else(|| {
-			Error::Invalid("capability exposure requires the deferred@1 Exposure policy".into())
-		})?;
-	Ok((
-		budgets,
-		exposure::catalog(
-			snapshot,
-			specifications,
-			direct,
-			run.context.plugin_tools.as_ref(),
-		)?,
-	))
+		.is_deferred()
+	{
+		return Err(Error::Invalid(
+			"capability exposure requires the deferred@1 Exposure policy".into(),
+		));
+	}
+	Ok(exposure::catalog(
+		snapshot,
+		specifications,
+		direct,
+		run.context.plugin_tools.as_ref(),
+	)?)
 }
 
 pub(super) async fn invoke(name: &str, ctx: &ToolContext<'_>, input: Value) -> Result<Value> {
 	let direct = ctx.operations.direct_skills().await?;
 	if name == "skill_asset_read" {
 		// Tool specifications never affect Skill aliases.
-		let (_, catalog) = catalog(ctx.run, &BTreeMap::new(), &direct)?;
+		let catalog = catalog(ctx.run, &BTreeMap::new(), &direct)?;
 		return asset(ctx, &catalog, &input).await;
 	}
 	// A plugin tool belongs to no Binding: the Run's pin supplies it, exactly as dispatch does.
@@ -57,7 +54,7 @@ pub(super) async fn invoke(name: &str, ctx: &ToolContext<'_>, input: Value) -> R
 		.await?;
 	let intrinsic = ctx.operations.intrinsic_subnode_specifications().await?;
 	specifications.extend(intrinsic.clone());
-	let (budgets, mut catalog) = catalog(ctx.run, &specifications, &direct)?;
+	let mut catalog = catalog(ctx.run, &specifications, &direct)?;
 	let snapshot = ctx
 		.run
 		.context
@@ -65,7 +62,7 @@ pub(super) async fn invoke(name: &str, ctx: &ToolContext<'_>, input: Value) -> R
 		.as_ref()
 		.ok_or_else(|| Error::Invalid("Run has no admitted Binding snapshot".into()))?;
 	exposure::include_subnode_intrinsics(snapshot, &mut catalog, &intrinsic)?;
-	// Earlier Load/Unload results of this response are staged, not exposed.
+	// Earlier Load results of this response are staged, not exposed.
 	let state = &ctx.run.context.exposure.effective();
 	Ok(match name {
 		"capability_search" => exposure::search(
@@ -74,18 +71,14 @@ pub(super) async fn invoke(name: &str, ctx: &ToolContext<'_>, input: Value) -> R
 			input["query"].as_str().unwrap_or_default(),
 			input["cursor"].as_str(),
 		)?,
-		"capability_describe" => {
-			exposure::describe(&catalog, &budgets, required(&input, "alias")?)?
-		}
+		"capability_describe" => exposure::describe(&catalog, required(&input, "alias")?)?,
 		"capability_load" => exposure::load(
-			&budgets,
 			&catalog,
 			state,
 			required(&input, "alias")?,
 			required(&input, "digest")?,
 			ctx.run.step,
 		)?,
-		"capability_unload" => exposure::unload(&catalog, state, required(&input, "alias")?)?,
 		_ => return Err(Error::Invalid("unknown tool".into())),
 	})
 }

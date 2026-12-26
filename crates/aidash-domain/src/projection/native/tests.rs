@@ -1740,9 +1740,10 @@ fn exposure_entry(generation: u32, name: &str) -> ContextEvent {
 		entry: crate::exposure::ExposureEntry {
 			generation,
 			tools: vec![],
-			skills: vec![],
-			withdrawn: vec![name.into()],
-			available_again: vec![],
+			skills: vec![crate::exposure::EntrySkill {
+				alias: name.into(),
+				text: format!("Skill {name}"),
+			}],
 		},
 	}
 }
@@ -1752,7 +1753,14 @@ fn exposure_messages(context: &Context) -> Vec<String> {
 		.history
 		.iter()
 		.filter_map(|message| match message {
-			NativeMessage::Exposure { entry } => Some(entry.withdrawn.join(",")),
+			NativeMessage::Exposure { entry } => Some(
+				entry
+					.skills
+					.iter()
+					.map(|skill| skill.alias.as_str())
+					.collect::<Vec<_>>()
+					.join(","),
+			),
 			_ => None,
 		})
 		.collect()
@@ -1800,9 +1808,10 @@ fn exposure_entries_render_only_for_the_current_head() {
 		entry: crate::exposure::ExposureEntry {
 			generation: 1,
 			tools: vec![],
-			skills: vec![],
-			withdrawn: vec!["x".into()],
-			available_again: vec![],
+			skills: vec![crate::exposure::EntrySkill {
+				alias: "x".into(),
+				text: "Skill x".into(),
+			}],
 		},
 	}
 	.chat();

@@ -16,16 +16,10 @@ use std::sync::{
 
 const DEFERRED: &str = "2.0.0";
 const LEGACY: &str = "2.0.1";
-const METADATA_BYTES: usize = 16384;
-// Large enough for eager tools and for the largest single bound Tool (#1205),
-// but small enough that the discoverable tool schemas together exceed the exposure budget.
-const SCHEMA_BYTES: usize = 8192;
-const SKILL_BYTES: usize = 2048;
-const MANDATORY: [&str; 8] = [
+const MANDATORY: [&str; 7] = [
 	"capability_describe",
 	"capability_load",
 	"capability_search",
-	"capability_unload",
 	"human_request",
 	"skill_asset_read",
 	"task_outcome",
@@ -264,7 +258,7 @@ async fn register_agent(c: &CoreFixture, version: &str, deferred: bool) {
 	]);
 	agent.config["remove_default"] = json!([]);
 	if deferred {
-		agent.config["exposure"] = json!({"version":"deferred@1","metadata_bytes":METADATA_BYTES,"schema_bytes":SCHEMA_BYTES,"skill_bytes":SKILL_BYTES});
+		agent.config["exposure"] = json!({"version":"deferred@1"});
 	}
 	register_approved(c, json!(agent)).await;
 }
@@ -413,8 +407,8 @@ fn skill_named(context: &Value, name: &str) -> Vec<Value> {
 		.filter(|result| result["kind"] == "skill" && result["name"] == name)
 		.collect()
 }
-/// Page through every Discoverable capability, then describe capabilities of
-/// each kind until their definitions exceed that kind's budget.
+/// Page through every Discoverable capability, then describe a representative
+/// sample of tools and skills.
 fn discover(context: &Value) -> Option<Reply> {
 	let events = events(context);
 	let pages = events
@@ -439,21 +433,20 @@ fn discover(context: &Value) -> Option<Reply> {
 		.filter(|(call, _)| call["name"] == "capability_describe")
 		.map(|(_, result)| *result)
 		.collect::<Vec<_>>();
-	let full = |kind: &str, budget: usize| {
-		described
-			.iter()
-			.filter(|detail| detail["kind"] == kind)
-			.filter_map(|detail| detail["bytes"].as_u64())
-			.sum::<u64>() as usize
-			> budget
-	};
-	let (tools_full, skills_full) = (full("tool", SCHEMA_BYTES), full("skill", SKILL_BYTES));
+	let described_tools = described
+		.iter()
+		.filter(|detail| detail["kind"] == "tool")
+		.count();
+	let described_skills = described
+		.iter()
+		.filter(|detail| detail["kind"] == "skill")
+		.count();
 	pages
 		.iter()
 		.flat_map(|page| page["results"].as_array().into_iter().flatten())
 		.filter(|result| match result["kind"].as_str() {
-			Some("tool") => !tools_full,
-			Some("skill") => !skills_full,
+			Some("tool") => described_tools < 4,
+			Some("skill") => described_skills < 2,
 			_ => false,
 		})
 		.filter_map(|result| result["alias"].as_str())
@@ -504,42 +497,22 @@ async fn deferred_first_request_exposes_only_mandatory_and_eager_capabilities(
 	let discovered = found(&context);
 	assert!(
 		described.len() < discovered.len(),
-		"budgets are exceeded early"
+		"only sampled capabilities were described"
 	);
 	assert!(
 		discovered.len() > 16,
 		"search paged through every capability"
 	);
-	let bytes = |kind: &str, exposed: Option<bool>| {
-		described
-			.iter()
-			.filter(|detail| detail["kind"] == kind)
-			.filter(|detail| {
-				exposed.is_none_or(|exposed| {
-					initial.contains(detail["alias"].as_str().unwrap()) == exposed
-				})
-			})
-			.map(|detail| detail["bytes"].as_u64().unwrap() as usize)
-			.sum::<usize>()
-	};
-	assert!(
-		bytes("tool", None) > SCHEMA_BYTES,
-		"bound Tools exceed schema_bytes"
-	);
-	assert!(
-		bytes("skill", None) > SKILL_BYTES,
-		"bound Skills exceed skill_bytes"
-	);
-	assert!(bytes("tool", Some(true)) <= SCHEMA_BYTES);
 	for detail in &described {
 		let alias = detail["alias"].as_str().unwrap();
 		assert!(detail["error"].is_null(), "{detail}");
+		assert!(detail["bytes"].as_u64().is_some_and(|n| n > 0), "{detail}");
+		assert!(detail.get("budget").is_none(), "{detail}");
 		if detail["kind"] == "tool" && !initial.contains(alias) {
 			assert!(
 				!text.contains(&detail["detail"]["parameters"].to_string()),
 				"deferred schema of {alias} is not in the instructions"
 			);
-			assert_eq!(detail["budget"], SCHEMA_BYTES);
 		}
 	}
 	// Every Skill is discoverable; same-name direct Skills keep distinct identities.
@@ -552,7 +525,7 @@ async fn deferred_first_request_exposes_only_mandatory_and_eager_capabilities(
 	assert!(finished.context.exposure.is_empty());
 	let usage = finished.context.usage.as_ref().unwrap();
 	let exposure = usage.exposure.as_ref().unwrap();
-	assert!(exposure.schema_bytes <= SCHEMA_BYTES && exposure.skill_bytes == 0);
+	assert!(exposure.schema_bytes > 0 && exposure.skill_bytes == 0);
 	assert_eq!(
 		exposure
 			.exposed
@@ -702,7 +675,7 @@ async fn deferred_invocation_rejections_keep_unloaded_capabilities_unavailable(
 		"capability file_read is not loaded; use capability_load"
 	);
 	assert_eq!(error(3), "unavailable tool skill_load");
-	assert_eq!(error(4), "MANDATORY_EXPOSURE");
+	assert_eq!(error(4), "unavailable tool capability_unload");
 	assert!(error(5).contains("CAPABILITY_CHANGED"), "{outcomes:?}");
 	assert!(finished.context.exposure.is_empty());
 	for body in d.requests() {

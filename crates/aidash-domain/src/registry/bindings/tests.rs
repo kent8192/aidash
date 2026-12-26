@@ -487,7 +487,7 @@ fn concurrency_narrowing_requires_a_tool_or_bundle_binding(
 
 fn deferred() -> AgentBindings {
 	let mut agent = agent();
-	agent.exposure = Some(ExposurePolicy::Deferred(Default::default()));
+	agent.exposure = Some(ExposurePolicy::Deferred);
 	agent
 }
 fn skill_binding() -> Binding {
@@ -591,12 +591,6 @@ fn binding_exposure_requires_deferred_policy_and_exposable_kind() {
 		..eager
 	});
 	assert!(agent.validate().is_err());
-	let mut agent = deferred();
-	agent.exposure = Some(ExposurePolicy::Deferred(crate::exposure::DeferredBudgets {
-		metadata_bytes: 100,
-		..Default::default()
-	}));
-	assert!(agent.validate().is_err());
 }
 
 #[test]
@@ -625,12 +619,9 @@ fn legacy_agent_json_round_trips_byte_identically() {
 	assert_eq!(config.exposure_policy(), ExposurePolicy::Legacy);
 
 	let mut deferred = input;
-	deferred["exposure"] = json!({"version": "deferred@1", "skill_bytes": 2048});
+	deferred["exposure"] = json!({"version": "deferred@1"});
 	let config: crate::registry::AgentConfig = serde_json::from_value(deferred).unwrap();
-	assert_eq!(
-		config.exposure_policy().budgets().unwrap().skill_bytes,
-		2048
-	);
+	assert!(config.exposure_policy().is_deferred());
 	assert!(config.permits_builtin("capability_load"));
 	assert!(config.permits_builtin(SKILL_ASSET_READ));
 	assert!(!config.permits_builtin("skill_read"));
@@ -961,7 +952,7 @@ fn preinstalled_memory_exclusions_apply_to_lookup_and_edit_switches() {
 		("aidash.memory_edit", false),
 		("memory_amend", false),
 	] {
-		config.exposure = Some(ExposurePolicy::Deferred(Default::default()));
+		config.exposure = Some(ExposurePolicy::Deferred);
 		config.remove_default = vec![name.into()];
 		config.validate().unwrap();
 		assert_eq!(config.memory_lookup_disabled(&[]), lookup);

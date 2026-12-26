@@ -2396,7 +2396,7 @@ async fn deployment_and_other_tenant_authority_never_reaches_a_tenants_workbench
 
 #[rstest::rstest]
 #[tokio::test]
-async fn deferred_sandbox_replays_loads_and_unloads_only_between_model_requests(
+async fn deferred_sandbox_replays_loads_only_between_model_requests(
 	#[future(awt)] workbench: Workbench,
 ) {
 	let wb = workbench;
@@ -2477,22 +2477,22 @@ async fn deferred_sandbox_replays_loads_and_unloads_only_between_model_requests(
 	);
 
 	input["continue_from"] = loaded["id"].clone();
-	input["message"] = json!("Use and unload the tool");
+	input["message"] = json!("Use the loaded tool across turns");
 	*wb.responses.lock().await = VecDeque::from([
 		calls(vec![
 			call("use", "plugin_0", json!({})),
-			call("unload", "capability_unload", json!({"alias":"plugin_0"})),
+			call("retired", "capability_unload", json!({"alias":"plugin_0"})),
 		]),
-		calls(vec![call("after-unload", "plugin_0", json!({}))]),
+		calls(vec![call("still-loaded", "plugin_0", json!({}))]),
 		end,
 	]);
-	let unloaded = wb.finished(input).await;
-	assert_eq!(unloaded["status"], "completed", "{unloaded}");
-	assert_eq!(unloaded["tool_calls"][0]["outcome"], "simulated");
-	assert_eq!(unloaded["tool_calls"][1]["result"]["status"], "unloaded");
+	let next = wb.finished(input).await;
+	assert_eq!(next["status"], "completed", "{next}");
+	assert_eq!(next["tool_calls"][0]["outcome"], "simulated");
 	assert_eq!(
-		unloaded["tool_calls"][2]["result"]["error"],
-		"capability plugin_0 is not loaded; use capability_load"
+		next["tool_calls"][1]["result"]["error"],
+		"unavailable tool capability_unload"
 	);
+	assert_eq!(next["tool_calls"][2]["outcome"], "simulated");
 	wb.cleanup().await;
 }

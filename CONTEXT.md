@@ -733,7 +733,7 @@ The evidence for one Inference Attempt about which prior input remained stable, 
 _Avoid_: Usage Record, prompt transcript
 
 **Stable Prefix**:
-The leading bytes of a model request that stay identical across the steps of one Run, up to the first change in the Request Head or in earlier history. They start with the Tenant Cache Salt and include the instructions, the tool definitions of the Request Head, Run-stable context and all earlier history. On a route that rebuilds its head, a Load, an Unload or a resident Skill body change ends it; on a route that appends Exposure Entries, ordinary Loads and Unloads preserve it until a rewrite such as a Head Rebase, compaction, redaction, lost source access, rendition change or replacing earlier media with Media Omission.
+The leading bytes of a model request that stay identical across the steps of one Run, up to the first change in the Request Head or in earlier history. They start with the Tenant Cache Salt and include the instructions, the tool definitions of the Request Head, Run-stable context and all earlier history. On a route that rebuilds its head, a Load or a resident Skill body change ends it; on a route that appends Exposure Entries, ordinary Loads preserve it until a rewrite such as a Head Rebase, compaction, redaction, lost source access, rendition change or replacing earlier media with Media Omission.
 _Avoid_: system prompt (it is only part of the Stable Prefix), cached prompt
 
 **Request Head**:
@@ -741,11 +741,11 @@ Everything a model request carries before its first conversation item: the Tenan
 _Avoid_: system prompt, preamble
 
 **Exposure Entry**:
-An item appended to a Run's history where a Load or Unload takes effect, right after the tool outputs of the step that made it. It carries the definitions of newly loaded tools, newly loaded Skill bodies and notices of unavailable or available-again capabilities. It stays in the Context Journal; a Head Rebase or compaction drops it from the Context Projection.
+An item appended to a Run's history where a Load takes effect, right after the tool outputs of the step that made it. It carries the definitions of newly loaded tools and newly loaded Skill bodies. It stays in the Context Journal; a Head Rebase or compaction drops it from the Context Projection.
 _Avoid_: tool update message, exposure event
 
 **Head Rebase**:
-Rewriting a Run's Request Head from its current Exposure set, without summarizing, when a Load would exceed a budget that counts everything the model still sees. Earlier Exposure Entries leave the Context Projection and the Load then proceeds, at the cost of one cache miss.
+Rewriting a Run's Request Head from its current Exposure set, without summarizing, when a provider-owned tool is loaded, when Mandatory exposure changes across a Topology Migration, or when overflow recovery evicts dynamically loaded capabilities. Earlier Exposure Entries leave the Context Projection, at the cost of one cache miss.
 _Avoid_: re-prime, cache reset
 
 **Cache Scope**:
@@ -855,15 +855,11 @@ The capability definitions and Skill bodies carried by one model request. Only a
 _Avoid_: Active tools, visible tools, tool list
 
 **Load**:
-A Run's model bringing a Discoverable capability into the Exposure set of its later requests. Loading never installs a package, widens authority, or changes the Binding snapshot.
-_Avoid_: Activate, enable, install
-
-**Unload**:
-A Run's model removing a loaded capability or Skill body from the Exposure set of its later requests: calls to it are refused before dispatch. Where Exposure Entries carry changes, the definition stays visible until the next Request Head rewrite and frees no budget before then. Mandatory exposure cannot be unloaded.
-_Avoid_: Deactivate, disable, evict
+A Run's model bringing a Discoverable capability into the Exposure set of its later requests. Loaded capabilities stay in the Exposure set across ordinary compaction and leave only if emergency overflow recovery evicts dynamically loaded entries; loading never installs a package, widens authority, or changes the Binding snapshot.
+_Avoid_: Activate, enable, install, unload (retired in ADR 0263)
 
 **Mandatory exposure**:
-The capabilities a deferred Exposure policy always carries: the Required Bindings and the means to find, describe, load and unload capabilities. An Agent definition whose Mandatory exposure cannot fit its model is rejected rather than run with less.
+The capabilities a deferred Exposure policy always carries: the Required Bindings, the means to find, describe and load capabilities, `Memory Lookup` while Built-in Memory L0 is enabled, and any Subnode coordination, Journal Query or delivery tools the host injects for the Run's execution context. An Agent definition whose Mandatory exposure cannot fit its model is rejected rather than run with less.
 _Avoid_: Core tools, always-on tools, mandatory envelope
 
 **Eager binding**:

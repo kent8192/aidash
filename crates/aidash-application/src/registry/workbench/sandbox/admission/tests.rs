@@ -102,7 +102,7 @@ impl Repository {
 			);
 		}
 		if self.deferred {
-			let policy = aidash_domain::exposure::ExposurePolicy::Deferred(Default::default());
+			let policy = aidash_domain::exposure::ExposurePolicy::Deferred;
 			entry.config["exposure"] = json!(policy);
 			entry.config["remove_default"] = json!(
 				policy

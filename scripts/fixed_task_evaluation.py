@@ -74,7 +74,7 @@ CONTEXT_REASONS = ("source_selection_unavailable", "source_selection_forbidden",
                    "summary_allowance_exhausted", "source_too_large", "context_retry_exhausted",
                    "model_context_window_exceeded", "overflow_retries_exhausted", "output_truncated", "refused")
 SKILL_ASSET_READ = "skill_asset_read"
-EXPOSURE_TOOLS = ("capability_search", "capability_describe", "capability_load", "capability_unload")
+EXPOSURE_TOOLS = ("capability_search", "capability_describe", "capability_load")
 ORACLE_KINDS = ("python-tests", "json-overdue-totals", "constraint-retention", "tool-selection",
                 "escalation", "answer-pattern", "multi-call", "compaction-retention")
 # The fields each oracle kind reads, checked when the corpus loads so that no Run is dispatched

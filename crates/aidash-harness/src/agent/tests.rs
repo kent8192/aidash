@@ -6624,12 +6624,7 @@ async fn deferred_exposure_keeps_injected_subnode_coordination_tools_mandatory(
 		);
 	}
 	let catalog = deferred_catalog(&fixture).await;
-	let selected = exposure::select(
-		&budgets(&fixture.run),
-		&catalog,
-		&fixture.run.context.exposure,
-	)
-	.unwrap();
+	let selected = exposure::select(&catalog, &fixture.run.context.exposure);
 	for name in aidash_domain::subnodes::COORDINATION_TOOLS {
 		assert!(selected.tools.contains(*name), "missing {name}");
 		assert!(
@@ -6640,9 +6635,6 @@ async fn deferred_exposure_keeps_injected_subnode_coordination_tools_mandatory(
 	}
 }
 
-fn budgets(run: &Run) -> aidash_domain::exposure::DeferredBudgets {
-	deferred_exposure(run).unwrap().expect("deferred Agent").1
-}
 async fn deferred_catalog(fixture: &Fixture) -> Vec<exposure::Capability> {
 	let tools =
 		aidash_application::ports::bindings::BindingResolver::tools(&fixture.backend, &fixture.run)
@@ -6664,15 +6656,7 @@ fn alias_of(catalog: &[exposure::Capability], identity: &exposure::CapabilityIde
 /// The `capability_load` result for `alias` against the Run's current state.
 fn load_output(catalog: &[exposure::Capability], run: &Run, alias: &str) -> Value {
 	let digest = &catalog.iter().find(|c| c.alias == alias).unwrap().digest;
-	exposure::load(
-		&budgets(run),
-		catalog,
-		&run.context.exposure,
-		alias,
-		digest,
-		run.step,
-	)
-	.unwrap()
+	exposure::load(catalog, &run.context.exposure, alias, digest, run.step).unwrap()
 }
 fn call(id: &str, name: &str, arguments: Value) -> ToolCall {
 	ToolCall {
@@ -7890,7 +7874,7 @@ async fn deferred_first_request_advertises_only_mandatory_and_eager_capabilities
 		.exposure
 		.expect("deferred usage");
 	assert!(usage.exposed.iter().any(|(alias, _)| alias == "eager_tool"));
-	assert!(usage.schema_bytes <= budgets(&saved).schema_bytes);
+	assert!(usage.schema_bytes > 0);
 	assert!(usage.metadata_bytes > 0);
 }
 
@@ -7980,14 +7964,8 @@ async fn an_in_history_load_leaves_the_request_head_and_appends_an_entry(mut fix
 	// Arrange: the head was installed by an earlier request.
 	deferred_agent(&mut fixture);
 	let catalog = deferred_catalog(&fixture).await;
-	let limits = budgets(&fixture.run);
 	fixture.run.context.exposure.delivery = Some(exposure::ExposureDelivery::InHistory);
-	fixture
-		.run
-		.context
-		.exposure
-		.advance(&limits, &catalog)
-		.unwrap();
+	fixture.run.context.exposure.advance(&catalog);
 	let head = fixture.run.context.exposure.head.clone().unwrap();
 	let skill = alias_of(
 		&catalog,
@@ -8198,6 +8176,49 @@ async fn replayed_load_and_resumed_run_keep_the_same_exposure(mut fixture: Fixtu
 
 #[rstest]
 #[tokio::test]
+async fn overflow_recovery_evicts_dynamically_loaded_capabilities_fifo_while_keeping_eager(
+	mut fixture: Fixture,
+) {
+	// Arrange: deferred Run with two dynamically loaded tools and no compactable history.
+	deferred_agent(&mut fixture);
+	let catalog = deferred_catalog(&fixture).await;
+	for alias in ["tool_05", "tool_06"] {
+		let output = load_output(&catalog, &fixture.run, alias);
+		let update: ExposureUpdate =
+			serde_json::from_value(output["exposure_update"].clone()).unwrap();
+		fixture.run.context.exposure.apply(&update);
+	}
+	assert_eq!(fixture.run.context.exposure.loaded.len(), 2);
+	// First provider call overflows; second succeeds after FIFO eviction drops tool_05.
+	*fixture.backend.0.overflows.lock().unwrap() = 1;
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+
+	// Act: initial overflow attempt -> eviction -> retry succeeds.
+	for _ in 0..3 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+
+	// Assert: oldest loaded tool was evicted while newer load, eager, and mandatory stayed.
+	let loaded: Vec<&str> = fixture
+		.run
+		.context
+		.exposure
+		.loaded
+		.iter()
+		.map(|item| item.alias.as_str())
+		.collect();
+	assert_eq!(loaded, ["tool_06"]);
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 2);
+	assert!(tool_names(&requests[0]).contains(&"tool_05"));
+	assert!(!tool_names(&requests[1]).contains(&"tool_05"));
+	assert!(tool_names(&requests[1]).contains(&"tool_06"));
+	assert!(tool_names(&requests[1]).contains(&"eager_tool"));
+	assert!(tool_names(&requests[1]).contains(&"thread_read"));
+}
+
+#[rstest]
+#[tokio::test]
 async fn deferred_run_message_catch_up_advertises_only_mandatory_and_eager_tools(
 	mut fixture: Fixture,
 ) {
@@ -8288,7 +8309,7 @@ async fn capability_descriptions_are_recorded_whole_or_deferred(
 	);
 	let description = json!({
 		"alias": "tool_00", "kind": "tool", "digest": "sha256:tool",
-		"detail": {"description": "z".repeat(40_000)}, "bytes": 40_000, "budget": 65_536,
+		"detail": {"description": "z".repeat(40_000)}, "bytes": 40_000,
 	});
 	*describe.outputs.lock().unwrap() = [description.clone()].into();
 	Arc::get_mut(&mut fixture.backend.0)

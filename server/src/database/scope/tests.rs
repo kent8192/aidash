@@ -166,6 +166,7 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/registry/sql/forward/0106_reply_room_model_config.sql",
 			"migrations/registry/sql/forward/0119_playbooks.sql",
 			"migrations/registry/sql/forward/0132_accepted_inputs_query_policy.sql",
+			"migrations/registry/sql/forward/0138_retire_exposure_budgets_and_unload.sql",
 			"migrations/workspaces/sql/backward/0033_duty_halts.sql",
 			"migrations/workspaces/sql/backward/0049_workspace_goal.sql",
 			"migrations/workspaces/sql/backward/0067_task_duty_start.sql",

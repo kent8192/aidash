@@ -794,17 +794,23 @@ impl ToolOperations for Operations {
 				);
 			}
 		}
-		let Some(authority) = &self.0.home.authority else {
-			return Ok(specifications);
-		};
-		let Some(coordination) = authority.subnode_coordination(&self.0.run).await? else {
-			return Ok(specifications);
-		};
-		for name in &coordination {
+		if let Some(authority) = &self.0.home.authority
+			&& let Some(coordination) = authority.subnode_coordination(&self.0.run).await?
+		{
+			for name in &coordination.tools {
+				specifications.insert(
+					(*name).to_owned(),
+					providers
+						.coordination_tool(&self.0.run, name, coordination.tool_shape)?
+						.specification(),
+				);
+			}
+		}
+		for name in providers.remote_delivery_tools(&self.0.run).await? {
 			specifications.insert(
 				(*name).to_owned(),
 				providers
-					.coordination_tool(&self.0.run, name)?
+					.coordination_tool(&self.0.run, name, None)?
 					.specification(),
 			);
 		}

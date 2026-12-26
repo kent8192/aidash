@@ -42,9 +42,8 @@ deliver the resulting file. Binding a Skill does not grant either permission.
 To remove a format from an Agent, register a new Agent version without that
 Skill Binding. To disable it for a Node, withdraw its Catalog Approval. The
 Registry retains version history and startup leaves approval decisions intact.
-With deferred exposure, load one Office Skill at a time or set
-`exposure.skill_bytes` to at least `65536` to keep all three loaded together
-on a model with sufficient context.
+With deferred exposure, each Office Skill stays unloaded until the Agent loads
+the format it needs on demand.
 
 The standard execution image supplies the matching Skill revision, scripts,
 schemas, Office libraries, and LibreOffice. Existing Scratch Spaces that
@@ -65,8 +64,7 @@ An Agent registered with `"exposure": {"version": "deferred@1"}` loads Skills
 on demand instead. Each bound Skill appears as a Discoverable capability with a
 `skill_` Model alias. The capability index in the instructions lists it, and
 `capability_search` and `capability_describe` show its description and packaged
-files. `capability_load` makes its instructions resident in later requests,
-within the Agent's `skill_bytes` budget. `capability_unload` removes them, and
+files. `capability_load` makes its instructions resident in later requests, and
 a Skill Binding with `"exposure": "eager"` is resident from the first request.
 Bundled files are read with `skill_asset_read`, using the Skill alias and
 digest, the file path, and optional `offset` and `max_chars`. Like `skill_read`,

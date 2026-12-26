@@ -726,7 +726,7 @@ pub async fn filter_subnode<T: Send>(
 	repository: &dyn AgentToolRepository,
 	tools: &mut BTreeMap<String, T>,
 	contract: impl Fn(&T) -> ToolContract,
-) -> Result<Option<Vec<&'static str>>> {
+) -> Result<Option<crate::ports::authorization::tools::SubnodeCoordination>> {
 	let mut scope = repository.lease().await?;
 	let Some(allowance) = scope.subnode_allowance().await? else {
 		return Ok(None);
@@ -736,7 +736,7 @@ pub async fn filter_subnode<T: Send>(
 			tools.remove(&name);
 		}
 	}
-	Ok(Some(allowance.coordination().to_vec()))
+	Ok(Some(allowance.subnode_coordination()))
 }
 
 /// The operation `list_key` needs for a tool, read from the Run's pinned Binding snapshot the

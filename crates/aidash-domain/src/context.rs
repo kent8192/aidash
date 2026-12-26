@@ -217,7 +217,7 @@ pub struct Context {
 	// A tool read is proof only after its content survived compaction and was
 	// sent in a provider request. Keep that separate from completed tool reads.
 	pub message_inference_coverage: BTreeMap<uuid::Uuid, MessageReadCoverage>,
-	/// Load/Unload changes of a `deferred@1` Run; empty and absent for legacy Runs.
+	/// Load changes of a `deferred@1` Run; empty and absent for legacy Runs.
 	#[serde(default, skip_serializing_if = "ExposureState::is_empty")]
 	pub exposure: ExposureState,
 	#[serde(

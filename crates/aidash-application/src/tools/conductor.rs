@@ -517,6 +517,113 @@ pub(super) fn team_tools() -> impl Iterator<Item = Builtin> {
     })
 }
 
+/// Narrow a model-facing coordination ToolSpec to what this Participant's
+/// current Topology role can actually call, without changing Registry
+/// declarations (ADR 0263).
+pub fn narrow_team_specification(
+	mut spec: aidash_domain::provider::ToolSpec,
+	shape: Option<aidash_domain::topology::team::TeamToolShape>,
+) -> aidash_domain::provider::ToolSpec {
+	match spec.name.as_str() {
+		"work_return" => {
+			if let Some(props) = spec.parameters["properties"].as_object_mut() {
+				// Outside isolated independent reading, `independent_reading` is never
+				// accepted; isolated steps rebuild the spec via `narrow_work_return_spec`.
+				props.remove("independent_reading");
+				if let Some(shape) = shape {
+					if !shape.can_reach_node {
+						props.remove("question");
+					}
+					if !shape.can_be_asked {
+						props.remove("request_id");
+					}
+					if !shape.confirms_named_result {
+						props.remove("result");
+						props.remove("continue_work");
+					}
+					if (!shape.can_reach_node || !shape.can_be_asked)
+						&& let Some(params) = spec.parameters.as_object_mut()
+					{
+						params.remove("not");
+					}
+					spec.description = match (shape.can_reach_node, shape.can_be_asked) {
+						(true, true) => "Return held work, or answer the named question from a receiving Node. Set request_id when holding multiple open Ask requests.".into(),
+						(true, false) => "Return held work, or answer the named question from a receiving Node.".into(),
+						(false, true) => "Return held work. Set request_id when holding multiple open Ask requests.".into(),
+						(false, false) => "Return held work.".into(),
+					};
+				}
+			}
+		}
+		"pass" => {
+			if shape.is_some_and(|s| !s.closes_controlled_loop) {
+				if let Some(props) = spec.parameters["properties"].as_object_mut() {
+					props.remove("loop");
+				}
+				spec.description = "Pass held work along its declared routes.".into();
+			}
+		}
+		"queue_enqueue" => {
+			spec.parameters = compact_queue_enqueue_parameters();
+		}
+		"queue_delivery_read" | "queue_delivery_decide" => {
+			if let Some(delivery_ref) =
+				spec.parameters["properties"]["delivery_ref"].as_object_mut()
+			{
+				delivery_ref.remove("pattern");
+			}
+		}
+		_ => {}
+	}
+	spec
+}
+
+/// Model-facing `queue_enqueue` parameters with shared `$defs` so
+/// `MediaSourceRef` and `EvidenceSource` are emitted once instead of inlined
+/// across both `inputs` and `evidence_requirements` (ADR 0263).
+fn compact_queue_enqueue_parameters() -> serde_json::Value {
+	let text = json!({"type":"string","minLength":1});
+	let mut generator = schemars::generate::SchemaSettings::draft2020_12().into_generator();
+	let input_value = generator.subschema_for::<aidash_domain::topology::QueueItemInputValue>();
+	let evidence_req = generator.subschema_for::<aidash_domain::topology::EvidenceRequirement>();
+	let defs = generator.take_definitions(false);
+	let item_spec = json!({
+		"oneOf": [
+			{"type": "string", "minLength": 1},
+			{
+				"type": "object",
+				"required": ["item_id", "instruction"],
+				"properties": {
+					"item_id": {"type": "string", "minLength": 1, "maxLength": 128},
+					"instruction": {"type": "string", "minLength": 1},
+					"inputs": {"type": "array", "items": input_value},
+					"completion_criteria": {"type": "string", "minLength": 1},
+					"evidence_requirements": {"type": "array", "items": evidence_req}
+				},
+				"additionalProperties": false
+			}
+		]
+	});
+	json!({
+		"type": "object",
+		"properties": {
+			"queue": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
+			"wave": {"type": "string", "minLength": 1, "maxLength": 64},
+			"items": {"type": "array", "minItems": 1, "items": item_spec},
+			"source": {
+				"oneOf": [
+					{"type": "object", "required": ["manifest_path"], "properties": {"manifest_path": text}, "additionalProperties": false},
+					{"type": "object", "required": ["glob"], "properties": {"glob": text}, "additionalProperties": false}
+				]
+			},
+			"final": {"type": "boolean", "default": false, "description": "Default false: keep held work to submit additional waves. Set true to relinquish held work atomically on admission while still receiving its manifest."}
+		},
+		"required": ["queue"],
+		"additionalProperties": false,
+		"$defs": defs
+	})
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -578,7 +685,7 @@ mod tests {
 	}
 
 	#[test]
-	fn the_embedded_schemas_fit_the_default_tool_schema_budget() {
+	fn the_embedded_schemas_fit_the_index_ceiling() {
 		for name in ["topology_check", "topology_apply", "task_plan_apply"] {
 			let tool = builtins().find(|tool| tool.name == name).unwrap();
 			let schemas = embedded(tool.description);
@@ -597,10 +704,101 @@ mod tests {
 				let bytes = aidash_domain::exposure::tool_bytes(&spec).unwrap();
 				println!("{name}: {kind} {bytes} B");
 				assert!(
-					bytes <= aidash_domain::exposure::DEFAULT_SCHEMA_BYTES,
+					bytes <= aidash_domain::exposure::INDEX_BYTES,
 					"{name} {kind} needs {bytes} B"
 				);
 			}
+		}
+	}
+
+	#[test]
+	fn narrowed_team_specifications_drop_irrelevant_fields_and_deduplicate_defs() {
+		use aidash_domain::exposure::tool_bytes;
+		use aidash_domain::topology::team::TeamToolShape;
+
+		let team: std::collections::BTreeMap<_, _> =
+			team_tools().map(|tool| (tool.name, tool)).collect();
+
+		let raw_work_return = team["work_return"].specification();
+		let plain =
+			narrow_team_specification(raw_work_return.clone(), Some(TeamToolShape::default()));
+		let props = plain.parameters["properties"].as_object().unwrap();
+		assert!(props.contains_key("content"));
+		assert!(props.contains_key("files"));
+		for omitted in [
+			"independent_reading",
+			"question",
+			"request_id",
+			"result",
+			"continue_work",
+		] {
+			assert!(!props.contains_key(omitted), "{omitted}");
+		}
+		assert!(plain.parameters.get("not").is_none());
+		assert!(
+			tool_bytes(&plain).unwrap() * 2 < tool_bytes(&raw_work_return).unwrap(),
+			"narrowed work_return should cut bytes by over half: {} vs {}",
+			tool_bytes(&plain).unwrap(),
+			tool_bytes(&raw_work_return).unwrap()
+		);
+
+		let full = narrow_team_specification(raw_work_return, Some(TeamToolShape::full()));
+		let full_props = full.parameters["properties"].as_object().unwrap();
+		assert!(!full_props.contains_key("independent_reading"));
+		for kept in ["question", "request_id", "result", "continue_work", "files"] {
+			assert!(full_props.contains_key(kept), "{kept}");
+		}
+		assert!(full.parameters.get("not").is_some());
+
+		let raw_pass = team["pass"].specification();
+		let plain_pass =
+			narrow_team_specification(raw_pass.clone(), Some(TeamToolShape::default()));
+		assert!(plain_pass.parameters["properties"].get("loop").is_none());
+		let loop_pass = narrow_team_specification(
+			raw_pass,
+			Some(TeamToolShape {
+				closes_controlled_loop: true,
+				..Default::default()
+			}),
+		);
+		assert!(loop_pass.parameters["properties"].get("loop").is_some());
+
+		let raw_enqueue = team["queue_enqueue"].specification();
+		let compact_enqueue = narrow_team_specification(raw_enqueue.clone(), None);
+		assert!(compact_enqueue.parameters["$defs"].is_object());
+		assert!(
+			tool_bytes(&compact_enqueue).unwrap() < tool_bytes(&raw_enqueue).unwrap(),
+			"compact queue_enqueue {} should be smaller than raw {}",
+			tool_bytes(&compact_enqueue).unwrap(),
+			tool_bytes(&raw_enqueue).unwrap()
+		);
+		super::super::check_call_arguments(
+			"queue_enqueue",
+			&compact_enqueue.parameters,
+			&json!({
+				"queue": "reviews",
+				"items": [{
+					"item_id": "item-1",
+					"instruction": "Inspect page 1.",
+					"inputs": [{"kind": "drive", "node": "able-oak-abcd1234", "path": "docs/a.pdf"}],
+					"evidence_requirements": [{"kind": "file", "path": "out.md"}]
+				}]
+			}),
+		)
+		.unwrap();
+
+		for name in ["queue_delivery_read", "queue_delivery_decide"] {
+			let narrowed = narrow_team_specification(team[name].specification(), None);
+			assert!(
+				narrowed.parameters["properties"]["delivery_ref"]
+					.get("pattern")
+					.is_none(),
+				"{name}"
+			);
+			assert_eq!(
+				narrowed.parameters["properties"]["delivery_ref"]["format"],
+				"uuid"
+			);
 		}
 	}
 }

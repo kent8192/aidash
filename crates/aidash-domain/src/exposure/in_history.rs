@@ -1,8 +1,9 @@
-//! In-history exposure delivery (ADR 0188). A Run that uses it keeps its
-//! Request Head, the instructions and top-level tools, fixed. Each Load and
-//! Unload reaches the model as an Exposure Entry appended to the conversation
-//! right after the step that made it. The head changes only at a head rewrite:
-//! compaction or a Head Rebase.
+//! In-history exposure delivery (ADR 0188, amended by ADR 0263). A Run that
+//! uses it keeps its Request Head, the instructions and top-level tools, fixed.
+//! Each Load reaches the model as an Exposure Entry appended to the
+//! conversation right after the step that made it. The head changes only at a
+//! head rewrite: compaction, a provider-owned tool Load, a Mandatory tool
+//! change across Topology Migration, or emergency overflow eviction.
 use super::*;
 use crate::provider::ToolCall;
 
@@ -16,7 +17,7 @@ pub const CAPABILITY_CALL: &str = "capability_call";
 /// back to head rebuild (ADR 0188).
 pub const EXPOSURE_ENTRIES_REJECTED: &str = "exposure_entries_rejected";
 
-/// How a Run delivers Load/Unload to the model.
+/// How a Run delivers Loads to the model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ExposureDelivery {
@@ -70,15 +71,10 @@ pub struct EntryPlan {
 	pub tools: Vec<String>,
 	/// Skill aliases whose bodies the Entry carries.
 	pub skills: Vec<String>,
-	pub unavailable: Vec<String>,
-	pub available_again: Vec<String>,
 }
 impl EntryPlan {
 	pub fn is_empty(&self) -> bool {
-		self.tools.is_empty()
-			&& self.skills.is_empty()
-			&& self.unavailable.is_empty()
-			&& self.available_again.is_empty()
+		self.tools.is_empty() && self.skills.is_empty()
 	}
 }
 
@@ -87,8 +83,7 @@ impl EntryPlan {
 pub struct Advance {
 	/// The Entry to append, absent when nothing changed what the model sees.
 	pub entry: Option<EntryPlan>,
-	/// The updates did not fit the visible budget, so the head was rewritten
-	/// and no Entry is needed (a Head Rebase).
+	/// The head was rewritten (Head Rebase), so no Entry is needed.
 	pub rebased: bool,
 }
 
@@ -101,8 +96,8 @@ pub struct EntrySkill {
 	pub text: String,
 }
 
-/// The history item appended where a Load or Unload takes effect. Recorded
-/// once in the Context Journal and rendered from these bytes ever after.
+/// The history item appended where a Load takes effect. Recorded once in the
+/// Context Journal and rendered from these bytes ever after.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExposureEntry {
@@ -113,30 +108,13 @@ pub struct ExposureEntry {
 	pub tools: Vec<ToolSpec>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub skills: Vec<EntrySkill>,
-	/// Capabilities the model may no longer call.
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub withdrawn: Vec<String>,
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub available_again: Vec<String>,
 }
 impl ExposureEntry {
-	/// Skill bodies and notices, without tool definitions.
+	/// Skill bodies, without tool definitions.
 	pub fn notice_text(&self) -> String {
 		let mut text = String::new();
 		for skill in &self.skills {
 			text.push_str(&skill.text);
-		}
-		if !self.withdrawn.is_empty() {
-			text.push_str(&format!(
-				"\nNo longer available; calls are refused until loaded again: {}\n",
-				self.withdrawn.join(", ")
-			));
-		}
-		if !self.available_again.is_empty() {
-			text.push_str(&format!(
-				"\nAvailable again with the definitions shown earlier: {}\n",
-				self.available_again.join(", ")
-			));
 		}
 		text
 	}
@@ -247,11 +225,11 @@ impl ExposureState {
 		self.head.as_ref().filter(|_| self.in_history())
 	}
 
-	/// Rewrite the head when a staged update loads or unloads a provider-owned
-	/// tool, so the next [`Self::advance`] installs it from the resulting
-	/// Exposure set (a Head Rebase). The provider enables such a tool only
-	/// from the request's own tool list: an Exposure Entry could neither
-	/// enable nor withdraw it. Returns whether the head was rewritten.
+	/// Rewrite the head when a staged update loads a provider-owned tool, so
+	/// the next [`Self::advance`] installs it from the resulting Exposure set
+	/// (a Head Rebase). The provider enables such a tool only from the
+	/// request's own tool list: an Exposure Entry cannot enable it. Returns
+	/// whether the head was rewritten.
 	pub fn rebase_for_provider_tools(&mut self, provider_owned: impl Fn(&str) -> bool) -> bool {
 		if self.head.is_none() || !self.in_history() {
 			return false;
@@ -259,7 +237,6 @@ impl ExposureState {
 		let touches = self.pending.iter().any(|update| {
 			provider_owned(match update {
 				ExposureUpdate::Load(loaded) => loaded.alias.as_str(),
-				ExposureUpdate::Unload { alias } => alias.as_str(),
 			})
 		});
 		if touches {
@@ -301,7 +278,6 @@ impl ExposureState {
 	}
 
 	/// Everything the model still sees: the head and every Entry since it.
-	/// Budgets count this set, so an Unload frees nothing until a rewrite.
 	pub fn visible_set(&self, catalog: &[Capability]) -> ExposureSet {
 		let mut set = ExposureSet::default();
 		let head = self
@@ -317,31 +293,19 @@ impl ExposureState {
 		set
 	}
 
-	/// Whether the visible set exceeds a budget.
-	pub fn visible_over_budget(&self, budgets: &DeferredBudgets, catalog: &[Capability]) -> bool {
-		let set = self.visible_set(catalog);
-		set.schema_bytes > budgets.schema_bytes || set.skill_bytes > budgets.skill_bytes
-	}
-
-	fn install_head(&mut self, budgets: &DeferredBudgets, catalog: &[Capability]) -> Result<()> {
-		let selection = select(budgets, catalog, self)?;
+	fn install_head(&mut self, catalog: &[Capability]) {
+		let selection = select(catalog, self);
 		self.head = Some(HeadSnapshot::of(&selection));
-		Ok(())
 	}
 
 	/// V5 also delivers newly available Journal intrinsics. Their authority
 	/// comes from the current catalog after the Run's tool filter. A Run
 	/// with a handed range can already have these definitions in its head.
-	pub fn advance_with_journal(
-		&mut self,
-		budgets: &DeferredBudgets,
-		catalog: &[Capability],
-	) -> Result<Advance> {
-		let mut advance = self.advance(budgets, catalog)?;
+	pub fn advance_with_journal(&mut self, catalog: &[Capability]) -> Result<Advance> {
+		let mut advance = self.advance(catalog);
 		if !self.in_history() {
 			return Ok(advance);
 		}
-		let mut added = false;
 		for tool in catalog.iter().filter(|c| {
 			c.mandatory
 				&& c.kind == CapabilityKind::Tool
@@ -370,20 +334,6 @@ impl ExposureState {
 				.get_or_insert_default()
 				.tools
 				.push(tool.alias.clone());
-			added = true;
-		}
-		if added && self.visible_over_budget(budgets, catalog) {
-			self.rewrite_head();
-			self.install_head(budgets, catalog)?;
-			if self.visible_over_budget(budgets, catalog) {
-				return Err(Error::Invalid(
-					"Journal tools exceed the deferred budget".into(),
-				));
-			}
-			return Ok(Advance {
-				entry: None,
-				rebased: true,
-			});
 		}
 		Ok(advance)
 	}
@@ -392,65 +342,52 @@ impl ExposureState {
 	/// must be told. Without in-history delivery this is [`Self::activate`].
 	///
 	/// The first call of a Run, and the first after a head rewrite, installs
-	/// the head from the resulting Exposure set and needs no Entry. A Load
-	/// that no longer fits the visible budget rewrites the head instead (Head
-	/// Rebase); `load` has already checked that the Exposure set itself fits.
-	pub fn advance(
-		&mut self,
-		budgets: &DeferredBudgets,
-		catalog: &[Capability],
-	) -> Result<Advance> {
+	/// the head from the resulting Exposure set and needs no Entry. When the
+	/// Mandatory tool set (excluding incremental Journal Query tools) changes
+	/// membership or schema digest, such as across a Topology Migration, the
+	/// head is rewritten (Head Rebase) so the model receives the current
+	/// definitions (ADR 0263).
+	pub fn advance(&mut self, catalog: &[Capability]) -> Advance {
 		if !self.in_history() {
 			self.activate();
-			return Ok(Advance::default());
+			return Advance::default();
 		}
 		if self.head.is_none() {
 			self.activate();
 			self.appended.clear();
-			self.install_head(budgets, catalog)?;
-			return Ok(Advance::default());
+			self.install_head(catalog);
+			return Advance::default();
+		}
+		if self
+			.head
+			.as_ref()
+			.is_some_and(|head| mandatory_head_mismatch(head, catalog))
+		{
+			self.activate();
+			self.appended.clear();
+			self.head_generation += 1;
+			self.install_head(catalog);
+			return Advance {
+				entry: None,
+				rebased: true,
+			};
 		}
 		let updates = std::mem::take(&mut self.pending);
 		if updates.is_empty() {
-			return Ok(Advance::default());
+			return Advance::default();
 		}
 		let visible_before = self.visible_set(catalog);
 		let appended_before = self.appended.clone();
-		// Per alias in first-touch order: was it exposed before the batch, and
-		// does the batch leave it loaded.
-		let mut touched: Vec<(String, bool, bool)> = Vec::new();
-		let mut rebase = false;
+		let mut touched: Vec<String> = Vec::new();
 		for update in &updates {
-			let (alias, loads) = match update {
-				ExposureUpdate::Load(loaded) => (&loaded.alias, true),
-				ExposureUpdate::Unload { alias } => (alias, false),
-			};
-			let position = match touched.iter().position(|(a, ..)| a == alias) {
-				Some(position) => position,
-				None => {
-					let was = find(catalog, alias).is_some_and(|c| is_exposed(c, self));
-					touched.push((alias.clone(), was, loads));
-					touched.len() - 1
-				}
-			};
-			touched[position].2 = loads;
-			self.apply(update);
-			if loads && !rebase && self.visible_over_budget(budgets, catalog) {
-				rebase = true;
+			let ExposureUpdate::Load(loaded) = update;
+			if !touched.iter().any(|alias| alias == &loaded.alias) {
+				touched.push(loaded.alias.clone());
 			}
-		}
-		if rebase {
-			self.appended.clear();
-			self.head_generation += 1;
-			self.install_head(budgets, catalog)?;
-			return Ok(Advance {
-				entry: None,
-				rebased: true,
-			});
+			self.apply(update);
 		}
 		let mut plan = EntryPlan::default();
-		let mut stray = Vec::new();
-		for (alias, was_exposed, loaded) in &touched {
+		for alias in &touched {
 			let Some(capability) = find(catalog, alias) else {
 				continue;
 			};
@@ -458,38 +395,48 @@ impl ExposureState {
 				.appended
 				.iter()
 				.any(|a| &a.alias == alias && !appended_before.contains(a));
-			if *loaded {
-				if newly {
-					match capability.kind {
-						CapabilityKind::Tool => {
-							plan.tools.push(capability.alias.clone());
-							plan.tools.extend(
-								capability
-									.companions
-									.iter()
-									.filter(|name| !visible_before.tools.contains(*name))
-									.cloned(),
-							);
-						}
-						CapabilityKind::Skill => plan.skills.push(capability.alias.clone()),
+			if newly {
+				match capability.kind {
+					CapabilityKind::Tool => {
+						plan.tools.push(capability.alias.clone());
+						plan.tools.extend(
+							capability
+								.companions
+								.iter()
+								.filter(|name| !visible_before.tools.contains(*name))
+								.cloned(),
+						);
 					}
-				} else if !was_exposed {
-					plan.available_again.push(alias.clone());
-				}
-			} else {
-				if newly {
-					stray.push(alias.clone());
-				}
-				if *was_exposed {
-					plan.unavailable.push(alias.clone());
+					CapabilityKind::Skill => plan.skills.push(capability.alias.clone()),
 				}
 			}
 		}
-		// A capability loaded and unloaded within one batch never appears.
-		self.appended.retain(|a| !stray.contains(&a.alias));
-		Ok(Advance {
+		Advance {
 			entry: (!plan.is_empty()).then_some(plan),
 			rebased: false,
-		})
+		}
 	}
+}
+
+fn mandatory_head_mismatch(head: &HeadSnapshot, catalog: &[Capability]) -> bool {
+	let is_journal = |alias: &str| crate::context::journal_query::TOOLS.contains(&alias);
+	let current_mandatory: BTreeMap<&str, &str> = catalog
+		.iter()
+		.filter(|c| c.mandatory && c.kind == CapabilityKind::Tool && !is_journal(&c.alias))
+		.map(|c| (c.alias.as_str(), c.digest.as_str()))
+		.collect();
+	for (alias, digest) in &current_mandatory {
+		if !head.exposed.iter().any(|(a, d)| a == alias && d == digest) {
+			return true;
+		}
+	}
+	for (alias, _) in &head.exposed {
+		if (is_intrinsic(alias) || (head.tools.contains(alias) && find(catalog, alias).is_none()))
+			&& !is_journal(alias)
+			&& !current_mandatory.contains_key(alias.as_str())
+		{
+			return true;
+		}
+	}
+	false
 }

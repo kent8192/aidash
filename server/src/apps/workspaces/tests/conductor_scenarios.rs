@@ -1575,9 +1575,7 @@ async fn a_conducted_author_can_read_its_bound_skill_asset(
 		"target":{"registry_deployment":f.config.deployment,"id":"author-guide","version":"1.0.0"},
 		"narrow":{}
 	}]);
-	author.config["exposure"] = json!({
-		"version":"deferred@1","metadata_bytes":12288,"schema_bytes":12288,"skill_bytes":12288
-	});
+	author.config["exposure"] = json!({"version":"deferred@1"});
 	let skill = |id: &str, name: &str| {
 		json!({
 			"id":id,"version":"1.0.0","kind":"skill","name":{"en":name},

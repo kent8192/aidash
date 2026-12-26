@@ -726,9 +726,9 @@ Skill record.
 Under `deferred@1`, direct and Registry Skills become Discoverable capabilities
 with `skill_` Model aliases. The model finds them
 with `capability_search` and loads their bodies with `capability_load`. A loaded
-body is resident in later requests within `skill_bytes`, and `capability_unload`
-removes it. The load state is kept only in the Run's `context.exposure`, never in
-the Skill record. `skill_asset_read` reads other packaged files by Skill alias,
+body stays resident in later requests (evicted only during emergency provider
+overflow recovery after history and media reductions are exhausted). The load
+state is kept only in the Run's `context.exposure`, never in the Skill record. `skill_asset_read` reads other packaged files by Skill alias,
 digest and path under the same `read_bytes` bound, `next_offset` and `truncated`
 contract; binary files return metadata only. Direct Skills are not Discoverable
 in remote Runs. See

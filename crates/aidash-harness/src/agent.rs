@@ -2369,16 +2369,16 @@ impl<'a> Executor<'a> {
 				if !isolated && !in_history {
 					run.context.exposure.activate();
 				}
-				if in_history && let Some((snapshot, budgets)) = deferred_exposure(run)? {
+				if in_history && let Some(snapshot) = deferred_exposure(run)? {
 					let catalog = exposure_catalog(self.environment, run, snapshot, &tools).await?;
 					let mut state = run.context.exposure.clone();
 					let provider_rebase = state.rebase_for_provider_tools(|alias| {
 						aidash_domain::context::is_provider_owned(snapshot, alias)
 					});
 					let advance = if cache_features.rendering {
-						state.advance_with_journal(&budgets, &catalog)?
+						state.advance_with_journal(&catalog)?
 					} else {
-						state.advance(&budgets, &catalog)?
+						state.advance(&catalog)
 					};
 					let entry = match &advance.entry {
 						Some(plan) => Some(
@@ -2392,19 +2392,19 @@ impl<'a> Executor<'a> {
 						run.context.push(ContextEvent::ExposureEntry { entry });
 					}
 					if advance.rebased {
-						tracing::info!(run = %run.id, "Request Head rewritten: the visible exposure budget was exceeded");
+						tracing::info!(run = %run.id, "Request Head rewritten: mandatory exposure changed");
 					}
 					if provider_rebase {
-						tracing::info!(run = %run.id, "Request Head rewritten: a provider-owned tool was loaded or unloaded");
+						tracing::info!(run = %run.id, "Request Head rewritten: a provider-owned tool was loaded");
 					}
 				}
 				let mut exposure = if isolated {
 					None
 				} else {
 					match deferred_exposure(run)? {
-						Some((snapshot, budgets)) => {
+						Some(snapshot) => {
 							let catalog = exposure_catalog(self.environment, run, snapshot, &tools).await?;
-							let selection = exposure::select(&budgets, &catalog, &run.context.exposure)?;
+							let selection = exposure::select(&catalog, &run.context.exposure);
 							// The head of an in-history Run carries what it carried at the
 							// last rewrite; the rest of the Exposure set is in Entries.
 							let mut head_selection = selection.clone();
@@ -3387,6 +3387,28 @@ impl<'a> Executor<'a> {
 					}
 				}
 				if ! context. recovery.permits(&planning.shape) {
+					if deferred && !run.context.exposure.loaded.is_empty() {
+						persist_recorded_inputs(store, run, token, &context).await?;
+						let count = if context.recovery.retries_left() <= 1 {
+							run.context.exposure.loaded.len()
+						} else {
+							run.context.exposure.loaded.len().div_ceil(2)
+						};
+						let evicted = run.context.exposure.evict_loaded(count);
+						if evicted > 0 {
+							run.context.input_anchor = None;
+							store
+								.save_run(run, token, RunEventKind::ContextOffloaded)
+								.await?;
+							tracing::info!(
+								run = %run.id,
+								evicted,
+								remaining = run.context.exposure.loaded.len(),
+								"Evicted dynamically loaded capabilities during overflow recovery"
+							);
+							return Ok(());
+						}
+					}
 					if rejected .as_ref().is_some_and(|r| !r.minimal()) {
 						return Err(Error::Context(
 							context::recovery::Failure::ContextRetryExhausted,
@@ -4735,9 +4757,9 @@ connection: None,
 						// A batch covers only calls the request's Exposure set
 						// advertised, as checked below for a sequential call.
 						let exposed = match deferred_exposure(run)? {
-							Some((snapshot, budgets)) => {
+							Some(snapshot) => {
 								let catalog = exposure_catalog(self.environment, run, snapshot, &tools).await?;
-								Some(exposure::select(&budgets, &catalog, &run.context.exposure)?.tools)
+								Some(exposure::select(&catalog, &run.context.exposure).tools)
 							}
 							None => None,
 						};
@@ -4826,13 +4848,13 @@ connection: None,
 						.await;
 				}
 				if !run.context.is_independent_reading()
-					&& let Some((snapshot, budgets)) = deferred_exposure(run)?
+					&& let Some(snapshot) = deferred_exposure(run)?
 				{
 					// Every call is checked against the Exposure set its request
-					// advertised; Load/Unload in this response apply to the next one.
+					// advertised; Loads in this response apply to the next one.
 					let catalog = exposure_catalog(self.environment, run, snapshot, &tools).await?;
-					if !exposure::select(&budgets, &catalog, &run.context.exposure)?.tools.contains(&call.name) {
-						let message = if exposure::select(&budgets, &catalog, &run.context.exposure.effective())?.tools.contains(&call.name) {
+					if !exposure::select(&catalog, &run.context.exposure).tools.contains(&call.name) {
+						let message = if exposure::select(&catalog, &run.context.exposure.effective()).tools.contains(&call.name) {
 							format!("capability {} was loaded in this response; call it after the next model request", call.name)
 						} else {
 							format!("capability {} is not loaded; use capability_load", call.name)
@@ -5518,7 +5540,7 @@ connection: None,
 					store.save_run(run, token, RunEventKind::WaitingForApproval).await?;
 					return Ok(());
 				}
-				// Load/Unload results are staged with the same save that records
+				// Load results are staged with the same save that records
 				// them and take effect with the next inference.
 				if contract.behavior.exposure_update
 					&& let Some(update) = output.get("exposure_update")
@@ -6849,9 +6871,9 @@ fn page_reading(run: &Run, identity: &ToolIdentity) -> bool {
 	}
 }
 
-/// The pinned snapshot and budgets of a `deferred@1` Run, read from its
-/// Agent definition; `None` with eager Exposure or without a Binding snapshot.
-fn deferred_exposure(run: &Run) -> Result<Option<(&BindingSnapshot, exposure::DeferredBudgets)>> {
+/// The pinned snapshot of a `deferred@1` Run, read from its Agent definition;
+/// `None` with legacy Exposure or without a Binding snapshot.
+fn deferred_exposure(run: &Run) -> Result<Option<&BindingSnapshot>> {
 	let Some(snapshot) = run.context.binding_snapshot.as_deref() else {
 		return Ok(None);
 	};
@@ -6862,7 +6884,7 @@ fn deferred_exposure(run: &Run) -> Result<Option<(&BindingSnapshot, exposure::De
 		.ok_or_else(|| Error::Invalid("snapshot lacks its Agent definition".into()))?;
 	let policy =
 		serde_json::from_value::<AgentBindings>(agent.definition.config.clone())?.exposure_policy();
-	Ok(policy.budgets().map(|budgets| (snapshot, *budgets)))
+	Ok(policy.is_deferred().then_some(snapshot))
 }
 /// Discoverable capabilities over the specifications dispatch advertises.
 async fn exposure_catalog(
@@ -6978,8 +7000,6 @@ async fn exposure_entry(
 		generation,
 		tools: definitions,
 		skills,
-		withdrawn: plan.unavailable.clone(),
-		available_again: plan.available_again.clone(),
 	})
 }
 /// How this step obtained the Run's revisioned Skill context.

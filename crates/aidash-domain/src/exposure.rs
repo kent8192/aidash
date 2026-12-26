@@ -1,7 +1,7 @@
 //! Deferred capability exposure: the Exposure policy, the catalog of
-//! Discoverable capabilities, per-request budgeted selection and the durable
-//! Load/Unload state. Everything here is pure and deterministic; ties are
-//! broken by alias. Budgets are bytes of the JSON request text.
+//! Discoverable capabilities, per-request selection with a deterministic
+//! three-tier 16 KiB unloaded index, and the durable Load state. Everything
+//! here is pure and deterministic; ties are broken by alias.
 use crate::{
 	Error, Result,
 	agent_plugin::{PluginName, PluginTools, ServerName},
@@ -26,9 +26,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-pub const DEFAULT_METADATA_BYTES: usize = 4096;
-pub const DEFAULT_SCHEMA_BYTES: usize = 16384;
-pub const DEFAULT_SKILL_BYTES: usize = 32768;
+/// Maximum JSON-escaped UTF-8 bytes for the unloaded capability index (ADR 0263).
+pub const INDEX_BYTES: usize = 16_384;
 /// Results returned by one `capability_search` page.
 pub const SEARCH_PAGE_SIZE: usize = 16;
 const SUMMARY_CHARS: usize = 160;
@@ -42,7 +41,7 @@ pub enum ExposurePolicy {
 	#[serde(skip)]
 	Legacy,
 	#[serde(rename = "deferred@1")]
-	Deferred(DeferredBudgets),
+	Deferred,
 }
 /// Serde accepts any field beside the tag of an internally tagged unit
 /// variant; an empty struct variant rejects them.
@@ -51,12 +50,12 @@ pub enum ExposurePolicy {
 #[serde(tag = "version", deny_unknown_fields)]
 enum PolicyFields {
 	#[serde(rename = "deferred@1")]
-	Deferred(DeferredBudgets),
+	Deferred {},
 }
 impl From<PolicyFields> for ExposurePolicy {
 	fn from(fields: PolicyFields) -> Self {
 		match fields {
-			PolicyFields::Deferred(budgets) => Self::Deferred(budgets),
+			PolicyFields::Deferred {} => Self::Deferred,
 		}
 	}
 }
@@ -66,8 +65,8 @@ impl ExposurePolicy {
 		Self::Legacy
 	}
 
-	pub fn latest() -> Self {
-		Self::Deferred(DeferredBudgets::default())
+	pub const fn latest() -> Self {
+		Self::Deferred
 	}
 
 	/// The exposure policy of the exact Agent definition admitted with a Run.
@@ -84,19 +83,10 @@ impl ExposurePolicy {
 	}
 
 	pub fn validate(&self) -> Result<()> {
-		match self {
-			Self::Legacy => Ok(()),
-			Self::Deferred(budgets) => budgets.validate(),
-		}
-	}
-	pub fn budgets(&self) -> Option<&DeferredBudgets> {
-		match self {
-			Self::Legacy => None,
-			Self::Deferred(budgets) => Some(budgets),
-		}
+		Ok(())
 	}
 	pub fn is_deferred(&self) -> bool {
-		matches!(self, Self::Deferred(_))
+		matches!(self, Self::Deferred)
 	}
 	/// Canonical, non-removable operations normalized with origin `Required`.
 	pub fn required_tools(&self) -> Vec<&'static str> {
@@ -131,9 +121,9 @@ impl ExposurePolicy {
 	/// Builtins bound under this policy must work under it. `deferred@1` makes
 	/// Skill instructions resident only through the Exposure set and reads
 	/// packaged files with `skill_asset_read`; the legacy Skill readers return
-	/// instructions directly, bypassing load state and the `skill_bytes`
-	/// budget. Conversely, the `capability_*` tools and `skill_asset_read`
-	/// read the deferred catalog and fail every call under `legacy@1`.
+	/// instructions directly, bypassing load state. Conversely, the
+	/// `capability_*` tools and `skill_asset_read` read the deferred catalog
+	/// and fail every call under `legacy@1`.
 	pub fn admit_tool(&self, descriptor: &ToolDescriptor) -> Result<()> {
 		if descriptor.tier == crate::tool::providers::ToolTier::Preinstalled && !self.is_deferred()
 		{
@@ -159,54 +149,6 @@ impl ExposurePolicy {
 			)));
 		}
 		Ok(())
-	}
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct DeferredBudgets {
-	#[serde(default = "default_metadata_bytes")]
-	pub metadata_bytes: usize,
-	#[serde(default = "default_schema_bytes")]
-	pub schema_bytes: usize,
-	#[serde(default = "default_skill_bytes")]
-	pub skill_bytes: usize,
-}
-fn default_metadata_bytes() -> usize {
-	DEFAULT_METADATA_BYTES
-}
-fn default_schema_bytes() -> usize {
-	DEFAULT_SCHEMA_BYTES
-}
-fn default_skill_bytes() -> usize {
-	DEFAULT_SKILL_BYTES
-}
-impl Default for DeferredBudgets {
-	fn default() -> Self {
-		Self {
-			metadata_bytes: DEFAULT_METADATA_BYTES,
-			schema_bytes: DEFAULT_SCHEMA_BYTES,
-			skill_bytes: DEFAULT_SKILL_BYTES,
-		}
-	}
-}
-impl DeferredBudgets {
-	pub fn validate(&self) -> Result<()> {
-		if !(512..=65_536).contains(&self.metadata_bytes)
-			|| !(1024..=262_144).contains(&self.schema_bytes)
-			|| !(1024..=262_144).contains(&self.skill_bytes)
-		{
-			return Err(Error::Invalid(
-				"deferred exposure budgets are out of range".into(),
-			));
-		}
-		Ok(())
-	}
-	fn for_kind(&self, kind: CapabilityKind) -> usize {
-		match kind {
-			CapabilityKind::Tool => self.schema_bytes,
-			CapabilityKind::Skill => self.skill_bytes,
-		}
 	}
 }
 
@@ -304,10 +246,6 @@ pub struct Capability {
 	pub detail: Value,
 	pub mandatory: bool,
 	pub eager: bool,
-	/// Mandatory platform tools (e.g. eager `Memory Lookup` when L0 is enabled)
-	/// that are excluded from the 16 KiB per-Agent deferred Eager schema budget.
-	#[serde(default)]
-	pub budget_exempt: bool,
 }
 
 /// A Skill mounted directly (attachment or root) rather than bound from the Registry.
@@ -337,16 +275,13 @@ pub struct Loaded {
 #[serde(default, deny_unknown_fields)]
 pub struct ExposureState {
 	pub loaded: Vec<Loaded>,
-	/// Aliases whose eager exposure was withdrawn. An Unload records every
-	/// alias here; only Eager bindings consult it, and a Load removes it.
-	pub unloaded_eager: BTreeSet<String>,
-	/// Load/Unload results of the current model response, in call order. Every
-	/// call of a response is checked against the Exposure set its request
-	/// advertised; these take effect with the next inference.
+	/// Load results of the current model response, in call order. Every call of
+	/// a response is checked against the Exposure set its request advertised;
+	/// these take effect with the next inference.
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	pub pending: Vec<ExposureUpdate>,
-	/// How this Run delivers Load/Unload to the model, fixed once when the
-	/// Run first builds a request (ADR 0188). Absent means head rebuild.
+	/// How this Run delivers Loads to the model, fixed once when the Run first
+	/// builds a request (ADR 0188). Absent means head rebuild.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub delivery: Option<ExposureDelivery>,
 	/// The Request Head's exposure content of an in-history Run: what the
@@ -354,7 +289,7 @@ pub struct ExposureState {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub head: Option<HeadSnapshot>,
 	/// Capabilities whose definition became visible in an Exposure Entry since
-	/// the last head rewrite. Budgets count them with the head.
+	/// the last head rewrite.
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	pub appended: Vec<Appended>,
 	/// Counts head rewrites. An Exposure Entry belongs to one head and leaves
@@ -372,7 +307,6 @@ fn is_zero(value: &u32) -> bool {
 impl ExposureState {
 	pub fn is_empty(&self) -> bool {
 		self.loaded.is_empty()
-			&& self.unloaded_eager.is_empty()
 			&& self.pending.is_empty()
 			&& self.delivery.is_none()
 			&& self.head.is_none()
@@ -380,11 +314,10 @@ impl ExposureState {
 			&& self.head_generation == 0
 			&& !self.fallback
 	}
-	/// Idempotent: loading a present alias and unloading an absent one are no-ops.
+	/// Idempotent: loading a present alias with the same digest is a no-op.
 	pub fn apply(&mut self, update: &ExposureUpdate) {
 		match update {
 			ExposureUpdate::Load(loaded) => {
-				self.unloaded_eager.remove(&loaded.alias);
 				if let Some(index) = self.loaded.iter().position(|l| l.alias == loaded.alias) {
 					let present = &self.loaded[index];
 					if present.digest == loaded.digest && present.identity == loaded.identity {
@@ -407,13 +340,22 @@ impl ExposureState {
 					});
 				}
 			}
-			ExposureUpdate::Unload { alias } => {
-				self.loaded.retain(|l| &l.alias != alias);
-				self.unloaded_eager.insert(alias.clone());
-			}
 		}
 	}
-	/// Record a Load/Unload result of the current response for the next request.
+	/// Evict up to `count` oldest dynamically loaded capabilities (FIFO) during
+	/// emergency overflow recovery, keeping Mandatory and Eager bindings intact
+	/// (ADR 0263). Rewrites the head on in-history routes so the next retry
+	/// drops earlier Exposure Entries.
+	pub fn evict_loaded(&mut self, count: usize) -> usize {
+		let dropped = count.min(self.loaded.len());
+		if dropped == 0 {
+			return 0;
+		}
+		self.loaded.drain(..dropped);
+		self.rewrite_head();
+		dropped
+	}
+	/// Record a Load result of the current response for the next request.
 	pub fn stage(&mut self, update: ExposureUpdate) {
 		self.pending.push(update);
 	}
@@ -424,8 +366,8 @@ impl ExposureState {
 		}
 	}
 	/// The state the next request will advertise, including staged updates.
-	/// Discovery and Load/Unload decide against it, so calls later in a
-	/// response observe earlier Load/Unload results without exposing them.
+	/// Discovery and Load decide against it, so calls later in a response
+	/// observe earlier Load results without exposing them.
 	pub fn effective(&self) -> Self {
 		let mut next = self.clone();
 		next.activate();
@@ -438,7 +380,6 @@ impl ExposureState {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExposureUpdate {
 	Load(Loaded),
-	Unload { alias: String },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -449,7 +390,7 @@ pub struct ExposureUsage {
 	pub skill_bytes: usize,
 	/// `(alias, digest)` of every exposed capability, by alias.
 	pub exposed: Vec<(String, String)>,
-	/// How the Run delivered Load/Unload; absent for head rebuild.
+	/// How the Run delivered Loads; absent for head rebuild.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub delivery: Option<ExposureDelivery>,
 	/// The Run fell back from Exposure Entries to head rebuild (ADR 0188).
@@ -566,7 +507,6 @@ pub fn catalog(
 		.collect::<BTreeSet<_>>();
 	let eager_memory_lookup = crate::memory::l0::uses_builtin_memory_l0(snapshot);
 	let mut mandatory = BTreeSet::new();
-	let mut budget_exempt = BTreeSet::new();
 	let mut preinstalled = BTreeSet::new();
 	for (binding, alias) in &tools {
 		let descriptor: ToolDescriptor = serde_json::from_value(binding.definition.config.clone())?;
@@ -579,10 +519,8 @@ pub fn catalog(
 			&& crate::tool::preinstalled::MemoryGroup::operation(&descriptor.operation)
 				== Some(crate::tool::preinstalled::MemoryGroup::Lookup)
 		{
-			// Under deferred@1, expose Memory Lookup eagerly outside the 16 KiB
-			// per-Agent Eager schema budget whenever L0 is enabled (ADR 0241).
+			// Under deferred@1, expose Memory Lookup as Mandatory whenever L0 is enabled (ADR 0241).
 			mandatory.insert(*alias);
-			budget_exempt.insert(*alias);
 		}
 		if let Some(lifecycle) = descriptor.lifecycle {
 			let mut found = [lifecycle.poll, lifecycle.cancel]
@@ -625,7 +563,6 @@ pub fn catalog(
 					Some(exposure) => *exposure == BindingExposure::Eager,
 					None => bundle.is_some_and(|(_, eager)| *eager),
 				},
-			budget_exempt: budget_exempt.contains(alias),
 		});
 	}
 	for server in plugin_tools.iter().flat_map(|pinned| &pinned.servers) {
@@ -651,7 +588,6 @@ pub fn catalog(
 				detail: serde_json::to_value(spec)?,
 				mandatory: false,
 				eager: tool.eager,
-				budget_exempt: false,
 			});
 		}
 	}
@@ -689,7 +625,6 @@ pub fn catalog(
 			definition_bytes: 0,
 			mandatory: false,
 			eager: explicit.get(&binding.identity) == Some(&BindingExposure::Eager),
-			budget_exempt: false,
 		};
 		capability.definition_bytes = escaped_len(&resident_block(&capability, &body));
 		result.push(capability);
@@ -720,7 +655,6 @@ pub fn catalog(
 			}),
 			mandatory: false,
 			eager: false,
-			budget_exempt: false,
 		};
 		// JSON escaping is per character, so the block length is additive.
 		capability.definition_bytes =
@@ -754,11 +688,17 @@ pub fn include_subnode_intrinsics(
 				"not an intrinsic coordination or Journal tool: {name}"
 			)));
 		}
+		let detail = serde_json::to_value(spec)?;
+		let digest = rules::digest(&detail);
+		let definition_bytes = tool_bytes(spec)?;
 		if let Some(item) = catalog.iter_mut().find(|item| item.alias == *name) {
 			item.mandatory = true;
+			item.description = spec.description.clone();
+			item.definition_bytes = definition_bytes;
+			item.detail = detail;
+			item.digest = digest;
 			continue;
 		}
-		let detail = serde_json::to_value(spec)?;
 		catalog.push(Capability {
 			alias: name.clone(),
 			kind: CapabilityKind::Tool,
@@ -766,17 +706,16 @@ pub fn include_subnode_intrinsics(
 				&snapshot.agent.registry_deployment,
 				name,
 			)),
-			digest: rules::digest(&detail),
+			digest,
 			name: name.clone(),
 			description: spec.description.clone(),
 			bundle: None,
 			companions: vec![],
 			companion_bytes: vec![],
-			definition_bytes: tool_bytes(spec)?,
+			definition_bytes,
 			detail,
 			mandatory: true,
 			eager: false,
-			budget_exempt: false,
 		});
 	}
 	catalog.sort_by(|a, b| a.alias.cmp(&b.alias));
@@ -867,16 +806,14 @@ impl ExposureSet {
 		match capability.kind {
 			CapabilityKind::Tool => {
 				if self.tools.insert(capability.alias.clone()) {
-					if !capability.budget_exempt {
-						self.schema_bytes += capability.definition_bytes
-							- capability.companion_bytes.iter().sum::<usize>();
-					}
+					self.schema_bytes += capability.definition_bytes
+						- capability.companion_bytes.iter().sum::<usize>();
 					for (companion, bytes) in capability
 						.companions
 						.iter()
 						.zip(&capability.companion_bytes)
 					{
-						if self.tools.insert(companion.clone()) && !capability.budget_exempt {
+						if self.tools.insert(companion.clone()) {
 							self.schema_bytes += bytes;
 						}
 					}
@@ -892,23 +829,19 @@ impl ExposureSet {
 	}
 }
 
-/// The Exposure set and index of one request.
-pub fn select(
-	budgets: &DeferredBudgets,
+/// The Exposure set and deterministic three-tier index of one request (ADR 0263).
+pub fn select(catalog: &[Capability], state: &ExposureState) -> Selection {
+	select_with_index_limit(catalog, state, INDEX_BYTES)
+}
+
+fn select_with_index_limit(
 	catalog: &[Capability],
 	state: &ExposureState,
-) -> Result<Selection> {
+	index_limit: usize,
+) -> Selection {
 	let mut set = ExposureSet::default();
-	for capability in catalog
-		.iter()
-		.filter(|c| c.mandatory || c.eager && !state.unloaded_eager.contains(&c.alias))
-	{
+	for capability in catalog.iter().filter(|c| c.mandatory || c.eager) {
 		set.add(capability);
-	}
-	if set.schema_bytes > budgets.schema_bytes || set.skill_bytes > budgets.skill_bytes {
-		return Err(Error::Invalid(
-			"mandatory and eager exposure exceeds the deferred budgets".into(),
-		));
 	}
 	for loaded in &state.loaded {
 		if let Some(capability) = find(catalog, &loaded.alias).filter(|c| current(c, loaded)) {
@@ -936,43 +869,81 @@ pub fn select(
 		.map(|c| (c.alias.clone(), c.digest.clone()))
 		.collect();
 	let hidden = catalog.iter().filter(|c| !exposed(c)).collect::<Vec<_>>();
-	let mut index = String::new();
-	let mut index_omitted = 0;
-	if !hidden.is_empty() {
-		index.push_str(INDEX_HEADER);
-		let mut used = escaped_len(INDEX_HEADER);
-		let reserve = escaped_len(&footer(hidden.len()));
-		for (position, capability) in hidden.iter().enumerate() {
-			let line = format!(
-				"{} [{}]: {}\n",
-				capability.alias,
-				capability.kind.as_str(),
-				summary(&capability.description)
-			);
-			let line_bytes = escaped_len(&line);
-			// Later lines need room for the footer that would replace them.
-			let footer_bytes = if position + 1 < hidden.len() {
-				reserve
-			} else {
-				0
-			};
-			if used + line_bytes + footer_bytes > budgets.metadata_bytes {
-				index_omitted = hidden.len() - position;
-				index.push_str(&footer(index_omitted));
-				break;
-			}
-			used += line_bytes;
-			index.push_str(&line);
-		}
-	}
+	let (index, index_omitted) = format_index(&hidden, index_limit);
 	usage.metadata_bytes = escaped_len(&index);
-	Ok(Selection {
+	Selection {
 		tools,
 		skills,
 		index,
 		index_omitted,
 		usage,
-	})
+	}
+}
+
+fn format_index(hidden: &[&Capability], limit: usize) -> (String, usize) {
+	if hidden.is_empty() {
+		return (String::new(), 0);
+	}
+	let header_bytes = escaped_len(INDEX_HEADER);
+	// Tier 1: full one-line summaries for every hidden tool and Skill.
+	let tier1 = hidden
+		.iter()
+		.map(|capability| {
+			format!(
+				"{} [{}]: {}\n",
+				capability.alias,
+				capability.kind.as_str(),
+				summary(&capability.description)
+			)
+		})
+		.collect::<Vec<_>>();
+	if header_bytes + tier1.iter().map(|line| escaped_len(line)).sum::<usize>() <= limit {
+		let mut index = String::from(INDEX_HEADER);
+		for line in tier1 {
+			index.push_str(&line);
+		}
+		return (index, 0);
+	}
+	// Tier 2: preserve Skill trigger descriptions while dropping Tool descriptions.
+	let tier2 = hidden
+		.iter()
+		.map(|capability| match capability.kind {
+			CapabilityKind::Skill => format!(
+				"{} [skill]: {}\n",
+				capability.alias,
+				summary(&capability.description)
+			),
+			CapabilityKind::Tool => format!("{} [tool]\n", capability.alias),
+		})
+		.collect::<Vec<_>>();
+	if header_bytes + tier2.iter().map(|line| escaped_len(line)).sum::<usize>() <= limit {
+		let mut index = String::from(INDEX_HEADER);
+		for line in tier2 {
+			index.push_str(&line);
+		}
+		return (index, 0);
+	}
+	// Tier 3: alias-only for all hidden capabilities; truncate only above `limit`.
+	let mut index = String::from(INDEX_HEADER);
+	let mut used = header_bytes;
+	let reserve = escaped_len(&footer(hidden.len()));
+	for (position, capability) in hidden.iter().enumerate() {
+		let line = format!("{} [{}]\n", capability.alias, capability.kind.as_str());
+		let line_bytes = escaped_len(&line);
+		let footer_bytes = if position + 1 < hidden.len() {
+			reserve
+		} else {
+			0
+		};
+		if used + line_bytes + footer_bytes > limit {
+			let omitted = hidden.len() - position;
+			index.push_str(&footer(omitted));
+			return (index, omitted);
+		}
+		used += line_bytes;
+		index.push_str(&line);
+	}
+	(index, 0)
 }
 
 /// Scored, paged discovery over the catalog.
@@ -1049,8 +1020,8 @@ pub fn search(
 	}))
 }
 
-/// Full detail of one capability; `budget` is the budget its bytes count against.
-pub fn describe(catalog: &[Capability], budgets: &DeferredBudgets, alias: &str) -> Result<Value> {
+/// Full detail of one capability, including its measured byte size.
+pub fn describe(catalog: &[Capability], alias: &str) -> Result<Value> {
 	let capability = known(catalog, alias)?;
 	Ok(json!({
 		"alias": capability.alias,
@@ -1059,13 +1030,11 @@ pub fn describe(catalog: &[Capability], budgets: &DeferredBudgets, alias: &str) 
 		"digest": capability.digest,
 		"detail": capability.detail,
 		"bytes": capability.definition_bytes,
-		"budget": budgets.for_kind(capability.kind),
 	}))
 }
 
 /// Load a capability into the Exposure set without evicting anything.
 pub fn load(
-	budgets: &DeferredBudgets,
 	catalog: &[Capability],
 	state: &ExposureState,
 	alias: &str,
@@ -1090,30 +1059,6 @@ pub fn load(
 		digest: capability.digest.clone(),
 		step,
 	});
-	let mut next = state.clone();
-	next.apply(&update);
-	let used = |selection: &Selection| match capability.kind {
-		CapabilityKind::Tool => selection.usage.schema_bytes,
-		CapabilityKind::Skill => selection.usage.skill_bytes,
-	};
-	let required = used(&select(budgets, catalog, &next)?);
-	let budget = budgets.for_kind(capability.kind);
-	// What the model still sees counts, not only what it may call. A load
-	// that fits only after the head is rewritten is allowed: the rewrite
-	// drops the definitions unloaded since the last one (Head Rebase).
-	if required > budget {
-		let exposed = catalog
-			.iter()
-			.filter(|c| c.kind == capability.kind && is_exposed(c, state))
-			.map(|c| json!({"alias": c.alias, "bytes": c.definition_bytes}))
-			.collect::<Vec<_>>();
-		return Ok(json!({
-			"error": "EXPOSURE_BUDGET_EXCEEDED",
-			"exposed": exposed,
-			"budget": budget,
-			"required": required,
-		}));
-	}
 	Ok(json!({
 		"status": "loaded",
 		"alias": capability.alias,
@@ -1121,23 +1066,6 @@ pub fn load(
 		"digest": capability.digest,
 		"bytes": capability.definition_bytes,
 		"exposure_update": update,
-	}))
-}
-
-/// Withdraw a loaded or eager capability from the Exposure set.
-pub fn unload(catalog: &[Capability], state: &ExposureState, alias: &str) -> Result<Value> {
-	let capability = known(catalog, alias)?;
-	if capability.mandatory {
-		return Err(Error::Invalid("MANDATORY_EXPOSURE".into()));
-	}
-	if !is_exposed(capability, state) {
-		return Ok(json!({"status": "not_loaded"}));
-	}
-	Ok(json!({
-		"status": "unloaded",
-		"exposure_update": ExposureUpdate::Unload {
-			alias: capability.alias.clone(),
-		},
 	}))
 }
 
@@ -1154,7 +1082,7 @@ fn current(capability: &Capability, loaded: &Loaded) -> bool {
 }
 fn is_exposed(capability: &Capability, state: &ExposureState) -> bool {
 	capability.mandatory
-		|| capability.eager && !state.unloaded_eager.contains(&capability.alias)
+		|| capability.eager
 		|| state
 			.loaded
 			.iter()

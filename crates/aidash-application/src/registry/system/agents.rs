@@ -79,7 +79,7 @@ pub fn definitions(node: &str) -> crate::Result<Vec<Entry>> {
 	IDS.iter()
 		.zip(PROFILES.iter())
 		.map(|(id, profile)| {
-			let removed: Vec<_> = ExposurePolicy::Deferred(Default::default())
+			let removed: Vec<_> = ExposurePolicy::Deferred
 				.default_tools()
 				.into_iter()
 				// Every Agent gets Built-in Memory unless it gives it up.

@@ -227,6 +227,7 @@ impl AgentToolScope for Scope<'_> {
 		}
 		let mut allowance = serde_json::from_value(row.allowance.0)?;
 		let mut routed = None;
+		let mut tool_shape = None;
 		if row.creator_agent_id == aidash_domain::tool::conductor::ID {
 			let root: Option<Uuid> = crate::database::native::query_scalar(
 				&Query::select()
@@ -241,8 +242,25 @@ impl AgentToolScope for Scope<'_> {
 				&& let Some(saved) =
 					crate::authorization::execution::conductor::saved(access, root).await?
 			{
-				(allowance, routed) =
-					resolve_conducted_authority(&saved, self.run.id, self.run.task_id, allowance);
+				use crate::apps::workspaces::models::Thread;
+				let has_named_results = Thread::objects()
+					.filter(Thread::field_tenant().eq(access.identity.tenant.clone()))
+					.filter(Thread::field_id().eq(root))
+					.all_with_executor(access.tx.native_mut())
+					.await
+					.map_err(reinhardt::core::exception::Error::from)
+					.map_err(crate::Error::from)?
+					.into_iter()
+					.next()
+					.and_then(|thread| thread.card_thread_id)
+					.is_some();
+				(allowance, routed, tool_shape) = resolve_conducted_authority(
+					&saved,
+					self.run.id,
+					self.run.task_id,
+					allowance,
+					has_named_results,
+				);
 				// `conductor_ask` stands beside `topology_request` only while the
 				// Deployment enables Conductor Requests and the Card's Conductor
 				// binding answers with `request_reply` (ADR 0240 §8).
@@ -267,6 +285,7 @@ impl AgentToolScope for Scope<'_> {
 			aidash_application::ports::authorization::tools::MemberAuthority {
 				allowance,
 				routed,
+				tool_shape,
 				conducted: row.creator_agent_id == aidash_domain::tool::conductor::ID,
 			},
 		))
@@ -431,12 +450,27 @@ use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
 
+fn union_tool_shape(
+	acc: &mut aidash_domain::topology::team::TeamToolShape,
+	next: aidash_domain::topology::team::TeamToolShape,
+) {
+	acc.can_be_asked |= next.can_be_asked;
+	acc.can_reach_node |= next.can_reach_node;
+	acc.confirms_named_result |= next.confirms_named_result;
+	acc.closes_controlled_loop |= next.closes_controlled_loop;
+}
+
 fn draining_member_tools(
 	saved: &crate::authorization::execution::conductor::Saved,
 	id: &str,
-) -> Vec<&'static str> {
+	has_named_results: bool,
+) -> (
+	Vec<&'static str>,
+	aidash_domain::topology::team::TeamToolShape,
+) {
 	use crate::authorization::execution::conductor::work_queues::ItemPhase;
 	let mut tools = Vec::new();
+	let mut shape = aidash_domain::topology::team::TeamToolShape::default();
 	let mut found_pinned = false;
 	for queue_rt in saved.runtime.queues.values() {
 		for exec in queue_rt.executions.values() {
@@ -455,6 +489,10 @@ fn draining_member_tools(
 					tools.push(tool);
 				}
 			}
+			union_tool_shape(
+				&mut shape,
+				aidash_domain::topology::team::tool_shape(doc, id, has_named_results),
+			);
 		}
 	}
 	if !found_pinned {
@@ -463,8 +501,13 @@ fn draining_member_tools(
 				tools.push(tool);
 			}
 		}
+		shape = if saved.document.participants.iter().any(|p| p.id() == id) {
+			aidash_domain::topology::team::tool_shape(&saved.document, id, has_named_results)
+		} else {
+			aidash_domain::topology::team::TeamToolShape::full()
+		};
 	}
-	tools
+	(tools, shape)
 }
 
 fn resolve_conducted_authority(
@@ -472,9 +515,11 @@ fn resolve_conducted_authority(
 	run_id: Uuid,
 	task_id: Uuid,
 	fallback: aidash_domain::subnodes::Allowance,
+	has_named_results: bool,
 ) -> (
 	aidash_domain::subnodes::Allowance,
 	Option<Vec<&'static str>>,
+	Option<aidash_domain::topology::team::TeamToolShape>,
 ) {
 	if let Some((id, member)) = saved
 		.runtime
@@ -485,6 +530,11 @@ fn resolve_conducted_authority(
 		return (
 			member.allowance.clone(),
 			Some(aidash_domain::topology::team::tools(&saved.document, id)),
+			Some(aidash_domain::topology::team::tool_shape(
+				&saved.document,
+				id,
+				has_named_results,
+			)),
 		);
 	}
 	if let Some((id, member)) = saved
@@ -493,10 +543,8 @@ fn resolve_conducted_authority(
 		.iter()
 		.find(|(_, m)| m.run == Some(run_id) && m.task == task_id)
 	{
-		return (
-			member.allowance.clone(),
-			Some(draining_member_tools(saved, id)),
-		);
+		let (tools, shape) = draining_member_tools(saved, id, has_named_results);
+		return (member.allowance.clone(), Some(tools), Some(shape));
 	}
 	if let Some(id) = crate::authorization::execution::conductor::work_queues::participant_for_task(
 		&saved.runtime,
@@ -524,9 +572,10 @@ fn resolve_conducted_authority(
 		// Routed tools replace the default Subnode coordination set. The
 		// Participant still declares its own outcome, including could_not.
 		tools.push("task_outcome");
-		return (allowance, Some(tools));
+		let shape = aidash_domain::topology::team::tool_shape(doc, &id, has_named_results);
+		return (allowance, Some(tools), Some(shape));
 	}
-	(fallback, None)
+	(fallback, None, None)
 }
 
 #[cfg(test)]
@@ -670,11 +719,12 @@ mod tests {
 		q_rt.executions.insert("p1".into(), exec);
 		saved.runtime.queues.insert("pages".into(), q_rt);
 
-		let (resolved_allowance, routed) = resolve_conducted_authority(
+		let (resolved_allowance, routed, _) = resolve_conducted_authority(
 			&saved,
 			collector_run,
 			collector_task,
 			Allowance::default(),
+			false,
 		);
 		assert_eq!(resolved_allowance, collector_allowance);
 		let tools = routed.expect("draining member gets routed tools");
@@ -729,15 +779,15 @@ mod tests {
 		q_rt.executions.insert("p1".into(), exec);
 		saved.runtime.queues.insert("pages".into(), q_rt);
 
-		let (resolved_allowance, routed) =
-			resolve_conducted_authority(&saved, old_run, old_task, Allowance::default());
+		let (resolved_allowance, routed, _) =
+			resolve_conducted_authority(&saved, old_run, old_task, Allowance::default(), false);
 		assert_eq!(resolved_allowance, old_allowance);
 		let tools = routed.expect("draining member gets pinned tools");
 		assert!(tools.contains(&"pass"));
 		assert!(tools.contains(&"work_return"));
 
-		let (current_allowance, _) =
-			resolve_conducted_authority(&saved, new_run, new_task, Allowance::default());
+		let (current_allowance, _, _) =
+			resolve_conducted_authority(&saved, new_run, new_task, Allowance::default(), false);
 		assert_eq!(current_allowance, new_allowance);
 	}
 
@@ -777,8 +827,13 @@ mod tests {
 		q_rt.executions.insert("p1".into(), exec);
 		saved.runtime.queues.insert("pages".into(), q_rt);
 
-		let (resolved_allowance, routed) =
-			resolve_conducted_authority(&saved, reader_run, reader_task, Allowance::default());
+		let (resolved_allowance, routed, _) = resolve_conducted_authority(
+			&saved,
+			reader_run,
+			reader_task,
+			Allowance::default(),
+			false,
+		);
 		assert_eq!(resolved_allowance, revoked_allowance);
 		let tools = routed.expect("queued participant gets pinned routed tools");
 		// In v1, reader has ask to reviewer; in v2, ask was removed.
@@ -883,32 +938,43 @@ mod tests {
 		q2_rt.executions.insert("p1".into(), exec);
 		saved.runtime.queues.insert("q2".into(), q2_rt);
 
-		let (_, feeder_tools) =
-			resolve_conducted_authority(&saved, feeder_run, feeder_task, Allowance::default());
+		let (_, feeder_tools, feeder_shape) = resolve_conducted_authority(
+			&saved,
+			feeder_run,
+			feeder_task,
+			Allowance::default(),
+			true,
+		);
 		let feeder_tools = feeder_tools.unwrap();
 		assert!(feeder_tools.contains(&"queue_enqueue"));
 		assert!(feeder_tools.contains(&"queue_wave_read"));
 		assert!(!feeder_tools.contains(&"queue_delivery_read"));
 		assert!(!feeder_tools.contains(&"queue_delivery_decide"));
+		assert_eq!(
+			feeder_shape,
+			Some(aidash_domain::topology::team::TeamToolShape::default())
+		);
 
-		let (_, q2_tools) =
-			resolve_conducted_authority(&saved, q2_run, q2_task, Allowance::default());
+		let (_, q2_tools, _) =
+			resolve_conducted_authority(&saved, q2_run, q2_task, Allowance::default(), true);
 		let q2_tools = q2_tools.unwrap();
 		assert!(q2_tools.contains(&"queue_delivery_read"));
 		assert!(q2_tools.contains(&"queue_delivery_decide"));
 		assert!(!q2_tools.contains(&"queue_wave_read"));
 		assert!(!q2_tools.contains(&"queue_enqueue"));
 
-		let (_, collector_tools) = resolve_conducted_authority(
+		let (_, collector_tools, collector_shape) = resolve_conducted_authority(
 			&saved,
 			collector_run,
 			collector_task,
 			Allowance::default(),
+			true,
 		);
 		let collector_tools = collector_tools.unwrap();
 		assert!(collector_tools.contains(&"queue_delivery_read"));
 		assert!(collector_tools.contains(&"queue_delivery_decide"));
 		assert!(!collector_tools.contains(&"queue_wave_read"));
 		assert!(!collector_tools.contains(&"queue_enqueue"));
+		assert!(collector_shape.unwrap().confirms_named_result);
 	}
 }

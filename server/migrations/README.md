@@ -1,5 +1,17 @@
 # Aidash native migration history
 
+For #2299 (ADR 0263), `registry/0138_retire_exposure_budgets_and_unload` (after
+`registry/0137_retire_memory_providers_and_normalization`) strips the retired
+`metadata_bytes`, `schema_bytes`, and `skill_bytes` fields from `deferred@1`
+Agent definitions in `registry`, `registry_requests`, and `agent_drafts`,
+removes any bindings to `aidash.capability_unload`, clears stale
+`binding_normalization` metadata on rewritten rows, and wraps
+`aidash_agent_bindings_is_valid` and `aidash_descriptor_is_valid` to reject
+those budget keys and the `capability_unload` operation. It uses raw SQL
+because PostgreSQL validation function bodies and ordinality-preserving JSONB
+array rewrites have no typed Reinhardt operations. Reversal restores the
+previous validators cleanly; the rewritten Agent rows remain valid under them.
+
 For #1981 (ADR 0241, ADR 0242), `knowledge/0088_retire_legacy_hindsight` (after
 `knowledge/0087_memory_reconciliation_state` and
 `execution/0335_journal_maintenance`) drops the tables of the retired Hindsight

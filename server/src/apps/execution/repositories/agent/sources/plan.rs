@@ -59,7 +59,7 @@ fn compile_context_source_plan(
 		.ok_or_else(|| aidash_application::Error::Invalid("snapshot lacks its Agent".into()))?;
 	let bindings: aidash_domain::registry::bindings::AgentBindings =
 		serde_json::from_value(agent.definition.config.clone())?;
-	let deferred = bindings.exposure_policy().budgets().is_some();
+	let deferred = bindings.exposure_policy().is_deferred();
 	let mounted_skills = (local_authority || remote)
 		&& snapshot.bindings.iter().any(|binding| {
 			binding.excluded_reason.is_none() && binding.alias.as_deref() == Some("skill_list")

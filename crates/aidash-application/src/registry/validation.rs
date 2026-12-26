@@ -4,9 +4,7 @@ use crate::{
 	ports::{bindings::ProviderCatalog, registry::CoreToolCatalog},
 	provider_access::KeylessAccess,
 };
-use aidash_domain::exposure::{
-	self, CapabilityIdentity, CapabilityKind, DeferredBudgets, ExposureState,
-};
+use aidash_domain::exposure::{self, CapabilityIdentity, ExposureState};
 use aidash_domain::registry::rules::skill_instructions;
 use aidash_domain::{
 	agent_plugin::McpServer,
@@ -15,10 +13,7 @@ use aidash_domain::{
 	keyless::Destination,
 	model::ModelConfig,
 	nodes::DeploymentId,
-	registry::{
-		AgentConfig, Entry,
-		bindings::{BindingOrigin, builtin_skills},
-	},
+	registry::{AgentConfig, Entry},
 	tool::ToolConfig,
 };
 use serde_json::{Value, json};
@@ -658,12 +653,11 @@ impl DefinitionValidation {
 			config.harness_contract,
 		)
 		.map_err(Error::ProjectionRetired)?;
-		if let Some(budgets) = config.exposure_policy().budgets() {
+		if config.exposure_policy().is_deferred() {
 			return self.deferred_headroom(
 				snapshot,
 				&config,
 				&model,
-				budgets,
 				private_context,
 				contract,
 				standing,
@@ -720,16 +714,14 @@ impl DefinitionValidation {
 		.map_err(Into::into)
 	}
 
-	/// `deferred@1`: the request carries Mandatory exposure, eager tools and
-	/// eager Skill blocks, and may grow to the full exposure budgets. Every
-	/// single Discoverable capability must also fit its own budget.
+	/// `deferred@1`: the request carries Mandatory exposure, eager tools,
+	/// eager Skill blocks, and the initial unloaded capability index (ADR 0263).
 	#[allow(clippy::too_many_arguments)]
 	fn deferred_headroom(
 		&self,
 		snapshot: &aidash_domain::registry::bindings::BindingSnapshot,
 		config: &AgentConfig,
 		model: &ModelConfig,
-		budgets: &DeferredBudgets,
 		private_context: &Value,
 		contract: aidash_domain::harness_contract::HarnessContract,
 		standing: &aidash_domain::standing_instructions::StandingInstructions,
@@ -755,31 +747,7 @@ impl DefinitionValidation {
 			.map(crate::capabilities::skills::attachment_skill)
 			.collect::<Result<Vec<_>>>()?;
 		let catalog = exposure::catalog(snapshot, &specifications, &attachments, None)?;
-		for capability in &catalog {
-			let (name, budget) = match capability.kind {
-				CapabilityKind::Tool => ("schema_bytes", budgets.schema_bytes),
-				CapabilityKind::Skill => ("skill_bytes", budgets.skill_bytes),
-			};
-			if capability.definition_bytes > budget {
-				if capability.kind == CapabilityKind::Skill
-					&& !capability.eager
-					&& let CapabilityIdentity::Registry(identity) = &capability.identity
-					&& builtin_skills::contains(&identity.id, &identity.version)
-					&& snapshot.bindings.iter().any(|binding| {
-						binding.identity == *identity && binding.origin == BindingOrigin::Default
-					}) {
-					// Release Skills remain discoverable. Loading charges the Agent's Skill budget.
-					continue;
-				}
-				return Err(Error::Invalid(format!(
-					"{} {} needs {} bytes, over the deferred@1 {name} budget of {budget} bytes",
-					capability.kind.as_str(),
-					capability.alias,
-					capability.definition_bytes,
-				)));
-			}
-		}
-		let selection = exposure::select(budgets, &catalog, &ExposureState::default())?;
+		let selection = exposure::select(&catalog, &ExposureState::default());
 		let mut fragments: Vec<(&str, String)> = vec![];
 		for alias in &selection.skills {
 			let capability = catalog
@@ -798,6 +766,9 @@ impl DefinitionValidation {
 				),
 			));
 		}
+		if !selection.index.is_empty() {
+			fragments.push(("capability_index", selection.index));
+		}
 		let fragments = fragments
 			.iter()
 			.map(|(slot, text)| (*slot, text.as_str()))
@@ -814,22 +785,15 @@ impl DefinitionValidation {
 			.filter(|(alias, _)| selection.tools.contains(alias))
 			.map(|(_, specification)| specification)
 			.collect::<Vec<_>>();
-		let reserve = budgets.metadata_bytes
-			+ budgets
-				.schema_bytes
-				.saturating_sub(selection.usage.schema_bytes)
-			+ budgets
-				.skill_bytes
-				.saturating_sub(selection.usage.skill_bytes);
-		let available = aidash_domain::context::request_context_budget(
+		aidash_domain::context::request_context_budget(
 			model.context_window,
 			&instructions,
 			&exposed,
 			private_context,
 			&registration_projection(),
 			aidash_domain::provider::InputFormat::for_model(model),
-		)?;
-		Ok(available.saturating_sub(reserve))
+		)
+		.map_err(Into::into)
 	}
 }
 

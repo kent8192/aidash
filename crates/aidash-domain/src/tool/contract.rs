@@ -651,7 +651,6 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "capability_search"
 		| "capability_describe"
 		| "capability_load"
-		| "capability_unload"
 		| "task_wait"
 		| "task_outcome" => ToolReach::Run,
 		"task_create" | "task_assign" | "deliverable_note" | "thread_message" | "thread_read"
@@ -889,7 +888,7 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 				ResultFitting::CapabilitySearch
 			});
 		}
-		"capability_load" | "capability_unload" => {
+		"capability_load" => {
 			behavior.exposure_update = true;
 			contract.disclosure = DisclosureBoundary::Local;
 		}
@@ -1113,7 +1112,6 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"capability_search",
 	"capability_describe",
 	"capability_load",
-	"capability_unload",
 	"task_wait",
 	"task_outcome",
 	"task_create",
@@ -1470,7 +1468,6 @@ mod tests {
 				"capability_search",
 				"capability_describe",
 				"capability_load",
-				"capability_unload",
 				"task_wait",
 				"task_outcome"
 			])
@@ -1679,7 +1676,6 @@ mod tests {
 			"capability_search",
 			"capability_describe",
 			"capability_load",
-			"capability_unload",
 			"skill_asset_read",
 		];
 		let selected = |predicate: fn(&ToolContract) -> bool| {
@@ -1719,13 +1715,12 @@ mod tests {
 		);
 		assert_eq!(
 			selected(|c| c.behavior.exposure_update),
-			["capability_load", "capability_unload"]
+			["capability_load"]
 		);
 		for name in [
 			"capability_search",
 			"capability_describe",
 			"capability_load",
-			"capability_unload",
 		] {
 			let contract = builtin_contract(name).unwrap();
 			assert_eq!(contract.disclosure, DisclosureBoundary::Local);

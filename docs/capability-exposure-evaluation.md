@@ -112,7 +112,7 @@ Each variant has these fields:
   the call was refused because the alias was unavailable, not loaded, or loaded
   only by an earlier call of the same response.
 - `capability_calls`: counts of `capability_search`, `capability_describe`,
-  `capability_load`, `capability_unload` and `skill_asset_read` calls.
+  `capability_load` and `skill_asset_read` calls.
 - `selection`:
   - `called`: the model emitted a call to `expected_tool`;
   - `selected`: at least one such call passed the exposure dispatch check. It
