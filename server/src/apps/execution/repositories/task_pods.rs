@@ -1050,11 +1050,11 @@ pub(crate) mod storage;
 
 #[async_trait::async_trait]
 impl aidash_application::scratch::space_base::TaskPodDirectory for Store {
-	async fn expires_at(
+	async fn lease(
 		&self,
 		placement: &TaskPlacement,
 		cleanup: bool,
-	) -> aidash_application::Result<i64> {
+	) -> aidash_application::Result<(i64, Option<String>)> {
 		current_deadline(self, placement, cleanup)
 			.await
 			.map_err(Into::into)
@@ -1491,7 +1491,11 @@ pub(crate) async fn purge_space(
 /// incarnation that ended without proof it stopped (`retiring`, #1731). A
 /// Provisioning incarnation has no lease until the Runner reports it
 /// started; its calls get one lease interval.
-async fn current_deadline(store: &Store, placement: &TaskPlacement, cleanup: bool) -> Result<i64> {
+async fn current_deadline(
+	store: &Store,
+	placement: &TaskPlacement,
+	cleanup: bool,
+) -> Result<(i64, Option<String>)> {
 	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 	let fence = placement.fence;
 	let stale = || Error::Conflict("stale Task Pod generation".into());
@@ -1520,7 +1524,7 @@ async fn current_deadline(store: &Store, placement: &TaskPlacement, cleanup: boo
 		.pop();
 	heartbeat::overlay(&mut *tx, pod.as_mut_slice(), &mut []).await?;
 	tx.commit().await?;
-	let (Some(pod), Some(_)) = (pod, layer) else {
+	let (Some(pod), Some(layer)) = (pod, layer) else {
 		return Err(stale());
 	};
 	let generation = i64::try_from(fence.pod_generation.get()).map_err(|_| stale())?;
@@ -1543,7 +1547,7 @@ async fn current_deadline(store: &Store, placement: &TaskPlacement, cleanup: boo
 	if deadline <= now {
 		return Err(Error::Conflict("expired Task Pod lease".into()));
 	}
-	Ok(deadline.timestamp())
+	Ok((deadline.timestamp(), layer.claim_uid))
 }
 
 /// The Space Base that a Task Layer lies over. A layer that starts from the tree of

@@ -825,8 +825,7 @@ async fn a_grant_rehydrates_only_what_its_home_recorded(#[future] database: Data
 	attach_entry_source(&f, shared, 1, "gamma", sources[1]).await;
 	attach_entry_source(&f, personal, 1, "epsilon", sources[0]).await;
 	attach_entry_source(&f, unread, 1, "delta", sources[2]).await;
-	let grant = Uuid::new_v4();
-	sqlx::query("INSERT INTO authorization_remote_grants (id,tenant,task_id,task_revision,thread_id,node,node_id,credential_id,root_subject,subject_chain,inspection,expires_at,revoked,semantic) VALUES ($1,'acme',$2,1,$3,$4,'aidash://peer',$5,'reader',ARRAY['reader'],'{}',clock_timestamp()+interval '1 day',false,'{\"mode\":\"disabled\"}')").bind(grant).bind(f.task).bind(f.thread).bind(node.as_str()).bind(f.identity.credential_id).execute(f.driver()).await.unwrap();
+	let grant = f.memory_remote_grant(&node).await;
 
 	// The Home sent `alpha` at the start. The Run read the other indexes later
 	// with a lookup tool. The receiver asks for everything it can name.
@@ -908,8 +907,7 @@ async fn a_repeated_start_of_a_grant_adds_nothing_to_the_first_one(
 ) {
 	let f = fixture(database.await, 0).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
-	let grant = Uuid::new_v4();
-	sqlx::query("INSERT INTO authorization_remote_grants (id,tenant,task_id,task_revision,thread_id,node,node_id,credential_id,root_subject,subject_chain,inspection,expires_at,revoked,semantic) VALUES ($1,'acme',$2,1,$3,$4,'aidash://peer',$5,'reader',ARRAY['reader'],'{}',clock_timestamp()+interval '1 day',false,'{\"mode\":\"disabled\"}')").bind(grant).bind(f.task).bind(f.thread).bind(node.as_str()).bind(f.identity.credential_id).execute(f.driver()).await.unwrap();
+	let grant = f.memory_remote_grant(&node).await;
 	let bank = Bank {
 		home: format!("{DEPLOYMENT}/{node}"),
 		tenant: "acme".into(),

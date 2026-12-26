@@ -235,13 +235,365 @@ async fn task_pod_observations_report_a_helper_this_runner_cannot_drive() {
 }
 
 #[tokio::test]
-async fn reused_admitted_helper_missing_stop_command_persists_incompatibility_and_keeps_replay_stop()
- {
+async fn lost_pod_preserves_old_uid_guard_proof_across_replacement_outage_and_restart() {
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
 	let server = Server::start(&cluster, root.path()).await;
 
-	// Initial admission with a compatible helper and a live timed background command.
+	// 1. Admit an old Pod UID and accept two live background commands on it.
+	let ensure = request("pod_ensure");
+	let ensured = accepted(&server, &ensure).await;
+	let name = ensured["pod"].as_str().unwrap().to_owned();
+	let old_pod = cluster.pod(&name).unwrap();
+	let old_uid = old_pod.metadata.uid.clone().expect("old Pod UID");
+
+	let submit_bg = |op: &str| {
+		let mut cmd = request("command_submit");
+		cmd["body"]["operation_id"] = json!(op);
+		cmd["body"]["background"] = json!(true);
+		cmd["body"]["timeout_seconds"] = json!(600);
+		cmd
+	};
+	let op_old_1 = Uuid::new_v4().to_string();
+	let op_old_2 = Uuid::new_v4().to_string();
+	let bg1 = submit_bg(&op_old_1);
+	let bg2 = submit_bg(&op_old_2);
+	let run_id = bg1["body"]["run_id"].as_str().unwrap().to_owned();
+	let task_id = ensure["body"]["placement"]["task_id"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	let space_id = ensure["body"]["scratch_space_id"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	let pod_id = ensure["body"]["placement"]["pod_id"].as_str().unwrap();
+	let space_path = root.path().join(format!(
+		"task-pods/{pod_id}/task-{pod_id}-1/execution-v2-spaces/{name}.json"
+	));
+	let op_old_1_path = root.path().join(format!(
+		"task-pods/{pod_id}/task-{pod_id}-1/execution-v2/{op_old_1}.json"
+	));
+	assert_eq!(accepted(&server, &bg1).await["status"], "running");
+	assert_eq!(accepted(&server, &bg2).await["status"], "running");
+
+	let bg_ended_req = |op: &str| {
+		let mut req = request("command_result");
+		req["path"] = json!(format!("/v3/tasks/{task_id}/background/ended"));
+		req["body"] = json!({
+			"placement": ensure["body"]["placement"],
+			"lease_expires_at": req["body"]["lease_expires_at"],
+			"operation_id": op,
+			"scratch_space_id": space_id,
+			"run_id": run_id,
+			"pod_uid": null,
+		});
+		req
+	};
+	let cmd_result_req = |op: &str| {
+		let mut req = request("command_result");
+		req["body"]["operation_id"] = json!(op);
+		req
+	};
+
+	// 2. Lose the API Pod and create a same-name replacement Pod with a new UID.
+	cluster.evict(&name);
+	let replacement = cluster.create(&old_pod).await.unwrap();
+	let new_uid = replacement.metadata.uid.clone().expect("replacement UID");
+	assert_ne!(new_uid, old_uid);
+
+	// Stale old-UID ensure is refused without deleting the replacement Pod.
+	refused_as_stale(&server, &ensure).await;
+	assert_eq!(
+		cluster.pod(&name).unwrap().metadata.uid.as_deref(),
+		Some(new_uid.as_str())
+	);
+	let old_record_before: Value =
+		serde_json::from_slice(&fs::read(&op_old_1_path).unwrap()).unwrap();
+	assert_eq!(old_record_before["pod_uid"], json!(old_uid));
+
+	// 3. While the old node guard is unavailable, neither command_result,
+	//    background_ended, nor lifecycle pod_stop (which observes `new_uid` in
+	//    Kubernetes and passes it to `stop_pod`) may settle old commands.
+	//    Stopping through the actual lifecycle deletes the replacement Pod and
+	//    switches space state to `new_uid`, yet MUST preserve `old_uid`'s
+	//    guard binding on disk and fail with `pod_unavailable` when the guard
+	//    cannot be reached.
+	cluster.lose_guard.store(true, Ordering::SeqCst);
+	assert_eq!(
+		accepted(&server, &bg_ended_req(&op_old_1)).await["ended"],
+		false
+	);
+	assert_eq!(
+		accepted(&server, &cmd_result_req(&op_old_1)).await["status"],
+		"running"
+	);
+	let (status, outage) = send(&server, &request("pod_stop")).await;
+	assert_eq!(status, 503, "{outage}");
+	assert_eq!(outage["code"], "pod_unavailable", "{outage}");
+	assert!(cluster.pod(&name).is_none());
+	let saved_space: Value = serde_json::from_slice(&fs::read(&space_path).unwrap()).unwrap();
+	assert_eq!(saved_space["pod_uid"], json!(new_uid));
+	assert_eq!(
+		accepted(&server, &bg_ended_req(&op_old_1)).await["ended"],
+		false
+	);
+	assert_eq!(
+		accepted(&server, &cmd_result_req(&op_old_1)).await["status"],
+		"running"
+	);
+
+	// 4. Restart the Runner over the same journal while the guard is still down:
+	//    old commands still cannot settle without guard proof.
+	server.shutdown().await;
+	let server = Server::start(&cluster, root.path()).await;
+	assert_eq!(
+		accepted(&server, &bg_ended_req(&op_old_1)).await["ended"],
+		false
+	);
+	let (status, outage) = send(&server, &request("pod_stop")).await;
+	assert_eq!(status, 503, "{outage}");
+	assert_eq!(outage["code"], "pod_unavailable", "{outage}");
+
+	// 5. Restore the node guard and query `background_ended` for `op_old_1`:
+	//    `look()` must ask the exact recorded old guard (`pod_uid == old_uid`),
+	//    persist the per-UID termination proof durably, and settle `op_old_1`.
+	cluster.guard_requests.lock().unwrap().clear();
+	cluster.lose_guard.store(false, Ordering::SeqCst);
+	assert_eq!(
+		accepted(&server, &bg_ended_req(&op_old_1)).await["ended"],
+		true
+	);
+	let terminated_uids: Vec<String> = cluster
+		.guard_requests
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|req| req["action"] == "terminate")
+		.filter_map(|req| req["pod_uid"].as_str().map(str::to_owned))
+		.collect();
+	assert_eq!(terminated_uids, vec![old_uid.clone()]);
+	assert_ne!(
+		accepted(&server, &cmd_result_req(&op_old_1)).await["status"],
+		"running"
+	);
+
+	// 6. Restart again with the guard unavailable: the durable per-UID proof
+	//    for `old_uid` survives restart and settles `op_old_2`, while a command
+	//    attributed to `new_uid` (which has no proof of its own) is NEVER
+	//    settled by `old_uid`'s proof.
+	cluster.lose_guard.store(true, Ordering::SeqCst);
+	server.shutdown().await;
+	let server = Server::start(&cluster, root.path()).await;
+	assert_eq!(
+		accepted(&server, &bg_ended_req(&op_old_2)).await["ended"],
+		true
+	);
+
+	let op_new = Uuid::new_v4().to_string();
+	let op_new_path = root.path().join(format!(
+		"task-pods/{pod_id}/task-{pod_id}-1/execution-v2/{op_new}.json"
+	));
+	let mut new_record: Value = serde_json::from_slice(&fs::read(&op_old_1_path).unwrap()).unwrap();
+	new_record["operation_id"] = json!(op_new);
+	new_record["pod_uid"] = json!(new_uid);
+	new_record["status"] = json!("running");
+	new_record.as_object_mut().unwrap().remove("terminal_at");
+	fs::write(&op_new_path, new_record.to_string()).unwrap();
+
+	assert_eq!(
+		accepted(&server, &bg_ended_req(&op_new)).await["ended"],
+		false
+	);
+	refused(&server, &request("pod_stop"), "termination_unconfirmed").await;
+	assert_eq!(
+		accepted(&server, &cmd_result_req(&op_new)).await["status"],
+		"running"
+	);
+}
+
+#[tokio::test]
+async fn duty_shell_command_carries_thread_hint_and_warns_only_for_foreign_threads() {
+	use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+
+	let ensure = request("pod_ensure");
+	accepted(&server, &ensure).await;
+	let pod_id = ensure["body"]["placement"]["pod_id"].as_str().unwrap();
+
+	let own_thread = Uuid::new_v4();
+	let foreign_thread = Uuid::new_v4();
+	*cluster.foldscope.lock().unwrap() = Some(json!({
+		"root": [["shared", true]],
+		"duties": [["daily", true]],
+		"threads": [[own_thread.to_string(), true], [foreign_thread.to_string(), true]],
+	}));
+
+	let decode_stdout = |receipt: &Value| {
+		String::from_utf8(
+			STANDARD
+				.decode(receipt["stdout"].as_str().unwrap_or_default())
+				.unwrap(),
+		)
+		.unwrap()
+	};
+	let submit_req = |op: &str, duty_thread: Option<Uuid>| {
+		let mut cmd = request("command_submit");
+		cmd["body"]["operation_id"] = json!(op);
+		cmd["body"]["background"] = json!(false);
+		cmd["body"]["cwd"] = json!("duties/daily");
+		if let Some(thread_id) = duty_thread {
+			cmd["body"]["duty_thread_id"] = json!(thread_id);
+		} else {
+			cmd["body"]
+				.as_object_mut()
+				.unwrap()
+				.remove("duty_thread_id");
+		}
+		cmd
+	};
+	let result_req = |op: &str| {
+		let mut req = request("command_result");
+		req["body"]["operation_id"] = json!(op);
+		req
+	};
+
+	// 1. Legacy pre-upgrade Duty command (no `duty_thread_id` on wire) preserves
+	//    prior behavior: no warning for Thread dirs, and retries without the
+	//    hint replay cleanly, while mutating the hint on retry is rejected.
+	let legacy_op = Uuid::new_v4().to_string();
+	let legacy_submit = submit_req(&legacy_op, None);
+	assert_eq!(accepted(&server, &legacy_submit).await["status"], "running");
+	let legacy_journal: Value = serde_json::from_slice(
+		&fs::read(root.path().join(format!(
+			"task-pods/{pod_id}/task-{pod_id}-1/execution-v2/{legacy_op}.json"
+		)))
+		.unwrap(),
+	)
+	.unwrap();
+	assert!(legacy_journal.get("duty_thread_id").is_none());
+
+	// Retry of the already-admitted legacy operation without `duty_thread_id` succeeds.
+	let legacy_retry = accepted(&server, &legacy_submit).await;
+	assert_eq!(legacy_retry["operation_id"], json!(legacy_op));
+	assert_eq!(legacy_retry["status"], "running");
+
+	// Mutating `duty_thread_id` on an already-admitted legacy operation fails as conflict.
+	let legacy_mutated = submit_req(&legacy_op, Some(own_thread));
+	let (conflict_status, _) = send(&server, &legacy_mutated).await;
+	assert_eq!(conflict_status, 409);
+
+	cluster
+		.completed_ok_for
+		.lock()
+		.unwrap()
+		.insert(legacy_op.clone());
+	cluster.finish(&legacy_op);
+	let legacy_done = accepted(&server, &result_req(&legacy_op)).await;
+	assert_eq!(legacy_done["status"], "completed");
+	let legacy_stdout = decode_stdout(&legacy_done);
+	assert!(
+		!legacy_stdout.contains("Fold Scope"),
+		"legacy absent-hint Duty command must not warn on threads: {legacy_stdout}"
+	);
+
+	// 2. New Duty command carrying `duty_thread_id = own_thread`: Runner
+	//    persists `duty_thread_id` in the journal, runs `foldscope` on
+	//    settlement, and appends a notice ONLY for `foreign_thread` once.
+	let duty_op = Uuid::new_v4().to_string();
+	let duty_submit = submit_req(&duty_op, Some(own_thread));
+	assert_eq!(accepted(&server, &duty_submit).await["status"], "running");
+	let duty_journal: Value = serde_json::from_slice(
+		&fs::read(root.path().join(format!(
+			"task-pods/{pod_id}/task-{pod_id}-1/execution-v2/{duty_op}.json"
+		)))
+		.unwrap(),
+	)
+	.unwrap();
+	assert_eq!(duty_journal["duty_thread_id"], json!(own_thread));
+
+	cluster
+		.completed_ok_for
+		.lock()
+		.unwrap()
+		.insert(duty_op.clone());
+	cluster.finish(&duty_op);
+	let duty_done = accepted(&server, &result_req(&duty_op)).await;
+	assert_eq!(duty_done["status"], "completed");
+	let foreign_path = format!("/work/threads/{foreign_thread}/");
+	let own_path = format!("/work/threads/{own_thread}/");
+	let duty_stdout = decode_stdout(&duty_done);
+	assert_eq!(
+		duty_stdout.matches(&foreign_path).count(),
+		1,
+		"expected foreign thread path once in stdout: {duty_stdout}"
+	);
+	assert!(
+		!duty_stdout.contains(&own_path),
+		"own thread must stay in Fold Scope: {duty_stdout}"
+	);
+	assert!(
+		!duty_stdout.contains("/work/duties/daily/") && !duty_stdout.contains("/work/shared/"),
+		"own duty and shared dir must stay in Fold Scope: {duty_stdout}"
+	);
+
+	// 3. Replaying the same completed Duty command or reading its result again
+	//    must NOT duplicate the notice.
+	let replayed_submit = accepted(&server, &duty_submit).await;
+	let replayed_result = accepted(&server, &result_req(&duty_op)).await;
+	assert_eq!(decode_stdout(&replayed_submit), duty_stdout);
+	assert_eq!(decode_stdout(&replayed_result), duty_stdout);
+
+	// 4. A subsequent Duty command on the same Pod does not re-emit the already
+	//    warned foreign Thread path.
+	let duty_op_2 = Uuid::new_v4().to_string();
+	let duty_submit_2 = submit_req(&duty_op_2, Some(own_thread));
+	assert_eq!(accepted(&server, &duty_submit_2).await["status"], "running");
+	cluster
+		.completed_ok_for
+		.lock()
+		.unwrap()
+		.insert(duty_op_2.clone());
+	cluster.finish(&duty_op_2);
+	let duty_done_2 = accepted(&server, &result_req(&duty_op_2)).await;
+	let duty_stdout_2 = decode_stdout(&duty_done_2);
+	assert!(
+		!duty_stdout_2.contains(&foreign_path),
+		"already-warned path must not repeat on subsequent command: {duty_stdout_2}"
+	);
+}
+
+#[tokio::test]
+async fn reused_admitted_helper_missing_stop_command_persists_incompatibility_and_keeps_replay_stop()
+ {
+	let incompatible_manifest = || {
+		json!({
+			"protocol_version": "2.1.0",
+			"capabilities": [
+				"bootstrap",
+				"checkpoint",
+				"files",
+				"guest-exec",
+				"mcp_session",
+				"network-canary",
+				"prepare",
+				"probe",
+				"stop",
+				"supervise"
+			]
+		})
+	};
+
+	// Fixture A (independent): outage, real manifest incompatibility, replay/stop,
+	// and cached-manifest recheck on the original admitted Pod UID without ever
+	// replacing the Pod or rewriting any persisted UID/operation record.
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+
 	let ensure = request("pod_ensure");
 	let ensured = accepted(&server, &ensure).await;
 	let name = ensured["pod"].as_str().unwrap().to_owned();
@@ -268,30 +620,13 @@ async fn reused_admitted_helper_missing_stop_command_persists_incompatibility_an
 	// Simulate an older Runner's admission receipt (compatible=true, no cached
 	// admitted_helper) with the same image digest on an upgraded Runner whose
 	// helper lacks `stop-command`.
-	let strip_cached_helper = || {
-		let mut saved: Value = serde_json::from_slice(&fs::read(&space_path).unwrap()).unwrap();
-		saved.as_object_mut().unwrap().remove("admitted_helper");
-		saved["compatible"] = json!(true);
-		saved["admitted"] = json!(true);
-		saved["admitted_pod_uid"] = json!(uid);
-		fs::write(&space_path, saved.to_string()).unwrap();
-	};
-	strip_cached_helper();
-	*cluster.helper_manifest.lock().unwrap() = Some(json!({
-		"protocol_version": "2.1.0",
-		"capabilities": [
-			"bootstrap",
-			"checkpoint",
-			"files",
-			"guest-exec",
-			"mcp_session",
-			"network-canary",
-			"prepare",
-			"probe",
-			"stop",
-			"supervise"
-		]
-	}));
+	let mut saved: Value = serde_json::from_slice(&fs::read(&space_path).unwrap()).unwrap();
+	saved.as_object_mut().unwrap().remove("admitted_helper");
+	saved["compatible"] = json!(true);
+	saved["admitted"] = json!(true);
+	saved["admitted_pod_uid"] = json!(uid);
+	fs::write(&space_path, saved.to_string()).unwrap();
+	*cluster.helper_manifest.lock().unwrap() = Some(incompatible_manifest());
 
 	// 1. A transient manifest RPC outage must NOT mark the admitted UID incompatible.
 	cluster.fail_helper_manifest.store(true, Ordering::SeqCst);
@@ -302,41 +637,12 @@ async fn reused_admitted_helper_missing_stop_command_persists_incompatibility_an
 	assert_eq!(poll["snapshot"]["pods"][0]["ready"], true);
 	cluster.fail_helper_manifest.store(false, Ordering::SeqCst);
 
-	// 2. If Kubernetes replaces the Pod while reading its manifest, refuse as
-	//    stale without writing an incompatibility verdict onto the replacement.
-	let replacement_uid = Uuid::new_v4().to_string();
-	*cluster.replace_on_helper_manifest.lock().unwrap() = Some(replacement_uid.clone());
-	let mut next_cmd = request("command_submit");
-	next_cmd["body"]["operation_id"] = json!(Uuid::new_v4().to_string());
-	refused(&server, &next_cmd, "stale_generation").await;
-	let saved_after_race: Value = serde_json::from_slice(&fs::read(&space_path).unwrap()).unwrap();
-	assert_eq!(saved_after_race["pod_uid"], json!(uid));
-	assert_eq!(saved_after_race["compatible"], true);
-	// Restore the original Pod UID in the fake cluster for the real mismatch check.
-	let mut pod_obj = cluster.pod(&name).unwrap();
-	pod_obj.metadata.uid = Some(uid.clone());
-	cluster.evict(&name);
-	let mut restored = cluster.create(&pod_obj).await.unwrap();
-	// `create` assigns a new UID; match the space file's UID to the restored Pod.
-	let active_uid = restored.metadata.uid.take().unwrap();
-	let mut saved: Value = serde_json::from_slice(&fs::read(&space_path).unwrap()).unwrap();
-	saved["pod_uid"] = json!(active_uid);
-	saved["admitted_pod_uid"] = json!(active_uid);
-	saved["guard"]["pod_uid"] = json!(active_uid);
-	saved.as_object_mut().unwrap().remove("admitted_helper");
-	fs::write(&space_path, saved.to_string()).unwrap();
-	// Also update the accepted background record to match `active_uid`.
-	let bg_record_path = root.path().join(format!(
-		"task-pods/{pod_id}/task-{pod_id}-1/execution-v2/{bg_op}.json"
-	));
-	let mut bg_record: Value = serde_json::from_slice(&fs::read(&bg_record_path).unwrap()).unwrap();
-	bg_record["pod_uid"] = json!(active_uid);
-	fs::write(&bg_record_path, bg_record.to_string()).unwrap();
-
-	// 3. Reusing the admitted Pod with a real old manifest (missing stop-command)
+	// 2. Reusing the admitted Pod with a real old manifest (missing stop-command)
 	//    must refuse reuse AND new commands, persist compatible=false for this
 	//    exact UID without running guest probes, and publish incompatible in
 	//    observations even with the same image digest and a live timed background.
+	let mut next_cmd = request("command_submit");
+	next_cmd["body"]["operation_id"] = json!(Uuid::new_v4().to_string());
 	let probes_before = cluster
 		.commands
 		.lock()
@@ -360,7 +666,7 @@ async fn reused_admitted_helper_missing_stop_command_persists_incompatibility_an
 
 	let poll = server.call(OBSERVATIONS, None).await;
 	let observed = &poll["snapshot"]["pods"][0];
-	assert_eq!(observed["uid"], json!(active_uid));
+	assert_eq!(observed["uid"], json!(uid));
 	assert_eq!(observed["ready"], false);
 	assert_eq!(observed["base"]["compatible"], false);
 	assert_eq!(observed["base"]["compatibility_status"], "incompatible");
@@ -374,7 +680,7 @@ async fn reused_admitted_helper_missing_stop_command_persists_incompatibility_an
 		"timed background process must remain visible on the incompatible observation: {live:?}"
 	);
 
-	// 4. Already-accepted command replay and stop still succeed after incompatibility.
+	// 3. Already-accepted command replay and stop still succeed after incompatibility.
 	let replayed = accepted(&server, &bg).await;
 	assert_eq!(replayed["operation_id"], json!(bg_op));
 	assert_eq!(replayed["status"], "running");
@@ -387,12 +693,12 @@ async fn reused_admitted_helper_missing_stop_command_persists_incompatibility_an
 	let stopped = accepted(&server, &stop_bg).await;
 	assert_eq!(stopped["status"], "stopped");
 
-	// 5. Triggering the recheck through command submission first (from a cached
+	// 4. Triggering the recheck through command submission first (from a cached
 	//    incompatible manifest) also persists incompatibility and blocks reuse.
 	let mut saved: Value = serde_json::from_slice(&fs::read(&space_path).unwrap()).unwrap();
 	saved["compatible"] = json!(true);
 	saved["admitted"] = json!(true);
-	saved["admitted_pod_uid"] = json!(active_uid);
+	saved["admitted_pod_uid"] = json!(uid);
 	fs::write(&space_path, saved.to_string()).unwrap();
 	let mut third_cmd = request("command_submit");
 	third_cmd["body"]["operation_id"] = json!(Uuid::new_v4().to_string());
@@ -404,6 +710,229 @@ async fn reused_admitted_helper_missing_stop_command_persists_incompatibility_an
 		false
 	);
 	assert_eq!(poll_again["snapshot"]["pods"][0]["ready"], false);
+	server.shutdown().await;
+
+	// Fixture B (independent replacement race + physical-stop fence):
+	// If Kubernetes replaces the Pod while reading its manifest, retain the old
+	// UID and old operation record unchanged, refuse without applying the new
+	// manifest to the old UID, and verify that the old execution stays fenced
+	// across replacement stop and Runner restart until its own guard proves stop.
+	let race_root = tempfile::tempdir().unwrap();
+	let race_cluster = Cluster::default();
+	let race_server = Server::start(&race_cluster, race_root.path()).await;
+	let race_ensured = accepted(&race_server, &ensure).await;
+	let race_name = race_ensured["pod"].as_str().unwrap().to_owned();
+	let race_old_uid = race_cluster
+		.pod(&race_name)
+		.unwrap()
+		.metadata
+		.uid
+		.clone()
+		.expect("race old UID");
+	let race_bg_op = Uuid::new_v4().to_string();
+	let mut race_bg = request("command_submit");
+	race_bg["body"]["operation_id"] = json!(race_bg_op);
+	race_bg["body"]["background"] = json!(true);
+	race_bg["body"]["timeout_seconds"] = json!(600);
+	assert_eq!(accepted(&race_server, &race_bg).await["status"], "running");
+	let race_space_path = race_root.path().join(format!(
+		"task-pods/{pod_id}/task-{pod_id}-1/execution-v2-spaces/{race_name}.json"
+	));
+	let race_bg_path = race_root.path().join(format!(
+		"task-pods/{pod_id}/task-{pod_id}-1/execution-v2/{race_bg_op}.json"
+	));
+	let mut race_saved: Value =
+		serde_json::from_slice(&fs::read(&race_space_path).unwrap()).unwrap();
+	race_saved
+		.as_object_mut()
+		.unwrap()
+		.remove("admitted_helper");
+	fs::write(&race_space_path, race_saved.to_string()).unwrap();
+
+	let replacement_uid = Uuid::new_v4().to_string();
+	*race_cluster.helper_manifest.lock().unwrap() = Some(incompatible_manifest());
+	*race_cluster.replace_on_helper_manifest.lock().unwrap() = Some(replacement_uid.clone());
+	let mut race_next_cmd = request("command_submit");
+	race_next_cmd["body"]["operation_id"] = json!(Uuid::new_v4().to_string());
+	refused(&race_server, &race_next_cmd, "stale_generation").await;
+
+	// Neither the old space record nor the accepted operation record is rewritten.
+	let saved_after_race: Value =
+		serde_json::from_slice(&fs::read(&race_space_path).unwrap()).unwrap();
+	assert_eq!(saved_after_race["pod_uid"], json!(race_old_uid));
+	assert_eq!(saved_after_race["compatible"], true);
+	assert!(saved_after_race.get("admitted_helper").is_none());
+	let bg_after_race: Value = serde_json::from_slice(&fs::read(&race_bg_path).unwrap()).unwrap();
+	assert_eq!(bg_after_race["pod_uid"], json!(race_old_uid));
+	assert_eq!(bg_after_race["status"], "running");
+
+	// Stale ensure must not delete the replacement Pod.
+	refused_as_stale(&race_server, &ensure).await;
+	assert_eq!(
+		race_cluster
+			.pod(&race_name)
+			.unwrap()
+			.metadata
+			.uid
+			.as_deref(),
+		Some(replacement_uid.as_str())
+	);
+
+	// Lifecycle stop observes the replacement Pod UID, deletes it, and keeps
+	// `race_bg_op` fenced across restart until `race_old_uid`'s own guard
+	// proves physical termination.
+	race_cluster.lose_guard.store(true, Ordering::SeqCst);
+	let (status, outage) = send(&race_server, &request("pod_stop")).await;
+	assert_eq!(status, 503, "{outage}");
+	assert_eq!(outage["code"], "pod_unavailable", "{outage}");
+	assert!(race_cluster.pod(&race_name).is_none());
+
+	race_server.shutdown().await;
+	let race_server = Server::start(&race_cluster, race_root.path()).await;
+	let mut race_bg_ended = request("command_result");
+	race_bg_ended["path"] = json!(format!(
+		"/v3/tasks/{}/background/ended",
+		ensure["body"]["placement"]["task_id"].as_str().unwrap()
+	));
+	race_bg_ended["body"] = json!({
+		"placement": ensure["body"]["placement"],
+		"lease_expires_at": race_bg_ended["body"]["lease_expires_at"],
+		"operation_id": race_bg_op,
+		"scratch_space_id": ensure["body"]["scratch_space_id"],
+		"run_id": race_bg["body"]["run_id"],
+		"pod_uid": null,
+	});
+	assert_eq!(accepted(&race_server, &race_bg_ended).await["ended"], false);
+
+	race_cluster.guard_requests.lock().unwrap().clear();
+	race_cluster.lose_guard.store(false, Ordering::SeqCst);
+	assert_eq!(accepted(&race_server, &race_bg_ended).await["ended"], true);
+	let race_terminated_uids: Vec<String> = race_cluster
+		.guard_requests
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|req| req["action"] == "terminate")
+		.filter_map(|req| req["pod_uid"].as_str().map(str::to_owned))
+		.collect();
+	assert_eq!(race_terminated_uids, vec![race_old_uid]);
+
+	// Once the prior generation's stop is confirmed and the Runner starts with
+	// the node guard available again, a successor Pod with the incompatible
+	// helper manifest is evaluated strictly for its own UID.
+	accepted(&race_server, &request("pod_stop")).await;
+	race_server.shutdown().await;
+	let race_server = Server::start(&race_cluster, race_root.path()).await;
+	let race_claim = race_ensured["claim"].as_str().unwrap();
+	let next_gen = accepted(&race_server, &successor(&race_cluster, race_claim)).await;
+	let next_name = next_gen["pod"].as_str().unwrap();
+	let next_uid = race_cluster
+		.pod(next_name)
+		.unwrap()
+		.metadata
+		.uid
+		.clone()
+		.expect("successor UID");
+	let next_poll = race_server.call(OBSERVATIONS, None).await;
+	let next_obs = &next_poll["snapshot"]["pods"][0];
+	assert_eq!(next_obs["uid"], json!(next_uid));
+	assert_eq!(next_obs["base"]["compatible"], false);
+	assert_eq!(next_obs["ready"], false);
+}
+
+#[tokio::test]
+async fn init_to_execution_guard_transition_uses_execution_identity_across_loss_and_restart() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	// Exercise the real init-wait (`helpers`, cid="b"*64) -> Running (`execution`,
+	// cid="a"*64) admission path with strict NodeGuard identity checking.
+	cluster.init_phase.store(true, Ordering::SeqCst);
+	cluster.strict_guard_identity.store(true, Ordering::SeqCst);
+	let server = Server::start(&cluster, root.path()).await;
+
+	let ensure = request("pod_ensure");
+	let ensured = accepted(&server, &ensure).await;
+	let name = ensured["pod"].as_str().unwrap().to_owned();
+	let old_pod = cluster.pod(&name).unwrap();
+	let old_uid = old_pod.metadata.uid.clone().expect("old Pod UID");
+
+	// Confirm both `helpers` (init) and `execution` (running) v2_limits were recorded
+	// with distinct container IDs for this exact Pod UID.
+	let limits_containers: Vec<(String, String)> = cluster
+		.guard_requests
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|r| r["action"] == "v2_limits" && r["pod_uid"] == old_uid)
+		.map(|r| {
+			(
+				r["container_name"].as_str().unwrap().to_owned(),
+				r["container_id"].as_str().unwrap().to_owned(),
+			)
+		})
+		.collect();
+	assert_eq!(
+		limits_containers,
+		vec![
+			("helpers".to_owned(), "b".repeat(64)),
+			("execution".to_owned(), "a".repeat(64)),
+		]
+	);
+
+	let op_old = Uuid::new_v4().to_string();
+	let mut bg = request("command_submit");
+	bg["body"]["operation_id"] = json!(op_old);
+	bg["body"]["background"] = json!(true);
+	bg["body"]["timeout_seconds"] = json!(600);
+	assert_eq!(accepted(&server, &bg).await["status"], "running");
+
+	// Lose API Pod and create a same-name replacement Pod with a new UID.
+	cluster.init_phase.store(false, Ordering::SeqCst);
+	cluster.evict(&name);
+	let replacement = cluster.create(&old_pod).await.unwrap();
+	assert_ne!(replacement.metadata.uid.as_deref(), Some(old_uid.as_str()));
+
+	// Lifecycle stop during guard outage deletes the replacement while preserving
+	// the execution-phase binding across Runner restart.
+	cluster.lose_guard.store(true, Ordering::SeqCst);
+	let (status, outage) = send(&server, &request("pod_stop")).await;
+	assert_eq!(status, 503, "{outage}");
+	assert_eq!(outage["code"], "pod_unavailable", "{outage}");
+	server.shutdown().await;
+
+	// Restore the node guard before restart and confirm exact execution-container
+	// identity (`container_name == "execution"`, `container_id == "a"*64`) is sent
+	// to NodeGuard (either during startup recovery or on query) and settles `op_old`.
+	cluster.guard_requests.lock().unwrap().clear();
+	cluster.lose_guard.store(false, Ordering::SeqCst);
+	let server = Server::start(&cluster, root.path()).await;
+	let mut bg_ended = request("command_result");
+	bg_ended["path"] = json!(format!(
+		"/v3/tasks/{}/background/ended",
+		ensure["body"]["placement"]["task_id"].as_str().unwrap()
+	));
+	bg_ended["body"] = json!({
+		"placement": ensure["body"]["placement"],
+		"lease_expires_at": bg_ended["body"]["lease_expires_at"],
+		"operation_id": op_old,
+		"scratch_space_id": ensure["body"]["scratch_space_id"],
+		"run_id": bg["body"]["run_id"],
+		"pod_uid": null,
+	});
+	assert_eq!(accepted(&server, &bg_ended).await["ended"], true);
+
+	let term_reqs: Vec<Value> = cluster
+		.guard_requests
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|r| r["action"] == "terminate" && r["pod_uid"] == old_uid)
+		.cloned()
+		.collect();
+	assert_eq!(term_reqs.len(), 1);
+	assert_eq!(term_reqs[0]["pod_uid"], json!(old_uid));
+	assert_eq!(term_reqs[0]["container_name"], json!("execution"));
+	assert_eq!(term_reqs[0]["container_id"], json!("a".repeat(64)));
 }
 
 #[tokio::test]

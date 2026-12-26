@@ -351,6 +351,17 @@ pub fn derive_lifecycle(state: &RunState, control: RunControl) -> ExecutionLifec
 	}
 }
 
+/// Whether a `WaitingState::FailureDelivery` row is immediately eligible
+/// without waiting for `wake_at`.
+///
+/// Stopping a Run (`RunControl::Cancelled`) expedites its initial delivery
+/// attempt (`last_delivery_error.is_none()`). Once an attempt fails and records
+/// `last_delivery_error`, subsequent retries obey `wake_at` backoff so a
+/// refused or failing delivery cannot starve unrelated Runs (#2268).
+pub fn failure_delivery_immediate(control: RunControl, last_delivery_error: Option<&str>) -> bool {
+	control == RunControl::Cancelled && last_delivery_error.is_none()
+}
+
 pub fn derive_scheduling(
 	state: &RunState,
 	recovery: &RecoveryState,
@@ -366,6 +377,19 @@ pub fn derive_scheduling(
 	}
 	if state.phase().is_terminal() || control == RunControl::Paused {
 		return SchedulingContract::None;
+	}
+	if let RunState::Waiting(wait) = state
+		&& let WaitingState::FailureDelivery {
+			wake_at,
+			last_delivery_error,
+			..
+		} = wait.as_ref()
+	{
+		return if failure_delivery_immediate(control, last_delivery_error.as_deref()) {
+			SchedulingContract::WorkerNow
+		} else {
+			SchedulingContract::Deadline { wake_at: *wake_at }
+		};
 	}
 	if control == RunControl::Cancelled {
 		return SchedulingContract::WorkerNow;

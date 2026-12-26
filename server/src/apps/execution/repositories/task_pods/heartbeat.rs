@@ -70,6 +70,7 @@ pub(super) async fn overlay(
 }
 
 async fn lock(tx: &mut dyn TransactionExecutor, pod: &TaskPod) -> Result<Option<PodHeartbeat>> {
+	// orm-query-exception: row lock (FOR NO KEY UPDATE NOWAIT) via lock_order::queries.
 	lock_order::queries::query_optional_model(
 		tx,
 		LockResource::ExecutionPodHeartbeats,
@@ -97,6 +98,21 @@ pub(super) async fn recheck(
 	if pod.lease_expires_at.is_some_and(|end| end <= now)
 		&& let Some(h) = lock(tx, pod).await?
 	{
+		merge(pod, &h, layer);
+	}
+	Ok(())
+}
+
+/// Lock and re-read the current generation's heartbeat row before making a
+/// negative inventory decision (such as `VolumeGone`), retaining the row lock
+/// until transaction commit so a concurrent pure renewal cannot overtake the
+/// decision even while the lease is still live.
+pub(super) async fn lock_for_decision(
+	tx: &mut dyn TransactionExecutor,
+	pod: &mut TaskPod,
+	layer: Option<&mut TaskLayer>,
+) -> Result<()> {
+	if let Some(h) = lock(tx, pod).await? {
 		merge(pod, &h, layer);
 	}
 	Ok(())

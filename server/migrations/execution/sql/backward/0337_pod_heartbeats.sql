@@ -11,4 +11,7 @@ UPDATE public.execution_task_layers l SET last_active_at = GREATEST(l.last_activ
 FROM public.execution_pod_heartbeats h JOIN public.execution_task_pods p
     ON p.id = h.pod_id AND p.tenant = h.tenant AND p.generation = h.generation
 WHERE p.layer_id = l.id AND p.tenant = l.tenant;
-DROP POLICY tenant_isolation ON public.execution_pod_heartbeats;
+ALTER TABLE public.execution_pod_heartbeats
+    DROP CONSTRAINT execution_pod_heartbeats_pod_fk;
+ALTER TABLE public.execution_task_pods
+    DROP CONSTRAINT execution_task_pods_heartbeat_key;
