@@ -1859,3 +1859,10 @@ cancelled `FailureDelivery` (`last_delivery_error` absent/null) and ordinary
 cancelled Runs stay `immediate`, and malformed cancelled rows classify as
 `repair`. It backfills existing rows under Deployment Scope and reverses by
 restoring the `0331` function body and recomputing affected rows.
+
+`execution/0337_pod_heartbeats` (after `execution/0336_cancelled_failure_delivery_backoff`, #1920)
+adds `execution_pod_heartbeats` with its forced row-level policy, physical-only
+`execution_task_pods_heartbeat_key` FK target, and incarnation trigger so pure
+heartbeat renewals stay outside held slot locks. Reversal folds timestamps back
+into the current generation under Deployment Scope before dropping the physical
+FK, unique key, and table.

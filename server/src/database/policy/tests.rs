@@ -113,6 +113,8 @@ const IN_DEPLOYMENT_SCOPE: &[&str] = &[
 	// Recomputes affected rows after aligning cancelled FailureDelivery backoff (#2268).
 	"execution.0336_cancelled_failure_delivery_backoff backward",
 	"execution.0336_cancelled_failure_delivery_backoff forward",
+	// Folds heartbeat timestamps back into execution_task_pods/layers on rollback (#1920).
+	"execution.0337_pod_heartbeats backward",
 	"execution.0113_content_object_references backward",
 	"execution.0113_content_object_references forward",
 	"execution.0310_run_causes backward",
