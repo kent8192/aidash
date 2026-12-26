@@ -1028,7 +1028,7 @@ async fn renewal_passes_a_held_slot_and_cannot_cross_generations(
 	assert!(before.pod.unwrap().lease_expires_at.unwrap() < deadline);
 	assert_eq!(
 		current_deadline(&rig.store, &placed, false).await.unwrap(),
-		deadline.timestamp()
+		(deadline.timestamp(), Some("claim".into()))
 	);
 	owner.commit().await.unwrap();
 	let renewed = rig.rows(layer).await;
@@ -1122,7 +1122,10 @@ async fn stale_volume_gone_revalidates_locked_heartbeat_after_concurrent_renewal
 	tx2.commit().await.unwrap();
 	assert_eq!(
 		current_deadline(&rig.store, &placed, false).await.unwrap(),
-		(renewed_at + LEASE_DURATION).timestamp()
+		(
+			(renewed_at + LEASE_DURATION).timestamp(),
+			Some("claim-vg".into())
+		)
 	);
 
 	// Resume Connection 1: locking and re-reading the heartbeat must reveal the

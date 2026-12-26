@@ -17687,6 +17687,7 @@ async fn pod_heartbeats_physical_keys_and_rollback_preserve_timestamps(
 							"title",
 							"description",
 							"status",
+							"owner",
 							"revision",
 							"created_by",
 						]
@@ -17699,6 +17700,7 @@ async fn pod_heartbeats_physical_keys_and_rollback_preserve_timestamps(
 						reinhardt::query::Expr::value("HB"),
 						reinhardt::query::Expr::value("Fixture"),
 						reinhardt::query::Expr::value("RUNNING"),
+						reinhardt::query::Expr::value("agent"),
 						reinhardt::query::Expr::value(1_i64),
 						reinhardt::query::Expr::value("alice"),
 					]);
