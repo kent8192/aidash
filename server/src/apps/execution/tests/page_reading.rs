@@ -108,8 +108,47 @@ fn described_digest(description: &Value) -> &str {
 		.unwrap_or_else(|| panic!("capability_describe did not return a digest: {description}"))
 }
 
-#[test]
-fn a_described_capability_uses_its_typed_result_digest() {
+fn describe_chat_request(alias: &str, description: Value) -> Value {
+	let envelope = json!({
+		"source": "tool",
+		"provenance": {"invocation": "describe"},
+		"revision": null,
+		"trust": "data",
+		"content": description,
+	});
+	json!({
+		"messages": [
+			{
+				"role": "assistant",
+				"content": null,
+				"tool_calls": [{
+					"id": "describe",
+					"type": "function",
+					"function": {
+						"name": "capability_describe",
+						"arguments": json!({"alias": alias}).to_string(),
+					}
+				}]
+			},
+			{
+				"role": "tool",
+				"tool_call_id": "describe",
+				"content": envelope.to_string(),
+			}
+		]
+	})
+}
+
+fn scripted_describe_model(alias: &str) -> Model {
+	let model = Model::default();
+	*model.plan.lock().unwrap() = vec![json!({"url": "https://example.test/page"})];
+	*model.web_request.lock().unwrap() = alias == "web_request";
+	model
+}
+
+#[tokio::test]
+async fn a_described_capability_uses_its_typed_result_digest() {
+	let client = reqwest::Client::new();
 	for (alias, digest) in [
 		(
 			"research_fetch",
@@ -120,23 +159,49 @@ fn a_described_capability_uses_its_typed_result_digest() {
 			"sha256:96498141b12eb4183395a28d6b56d79f07e2037cec0641f5a24df93f41039f2f",
 		),
 	] {
+		let model = scripted_describe_model(alias);
+		let server = MockServiceWorker::new();
+		{
+			let model = model.clone();
+			server.handle(
+				rest::post("/v1/chat/completions")
+					.respond_with(move |request| model.reply(request.body_json().unwrap())),
+			);
+		}
+		server.start().await;
 		let description = json!({"status":"done","data":{"alias":alias,"digest":digest}});
-		assert_eq!(described_digest(&description), digest);
+		let response = client
+			.post(format!("{}/v1/chat/completions", server.url()))
+			.json(&describe_chat_request(alias, description))
+			.send()
+			.await
+			.unwrap();
+		assert_eq!(response.status(), reqwest::StatusCode::OK);
+		let body: Value = response.json().await.unwrap();
+		let call = &body["choices"][0]["message"]["tool_calls"][0];
+		assert_eq!(call["id"], "load");
+		assert_eq!(call["function"]["name"], "capability_load");
+		let arguments: Value =
+			serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+		assert_eq!(arguments, json!({"alias": alias, "digest": digest}));
+		server.verify();
 	}
 }
 
 #[test]
 #[should_panic(expected = "capability_describe did not complete")]
 fn a_waiting_description_does_not_supply_a_load_digest() {
+	let model = scripted_describe_model("research_fetch");
 	let description = json!({"status":"waiting","data":{"digest":"sha256:not-complete"}});
-	described_digest(&description);
+	let _: MockResponse = model.reply(describe_chat_request("research_fetch", description));
 }
 
 #[test]
 #[should_panic(expected = "capability_describe did not return a digest")]
 fn a_completed_description_without_digest_is_not_loaded() {
+	let model = scripted_describe_model("research_fetch");
 	let description = json!({"status":"done","data":{}});
-	described_digest(&description);
+	let _: MockResponse = model.reply(describe_chat_request("research_fetch", description));
 }
 
 struct World {
