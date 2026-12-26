@@ -129,8 +129,12 @@ impl FailureScope for Scope {
 		Ok(())
 	}
 	async fn finish(&mut self, result: Result<TaskStatus>) -> Result<()> {
+		let Ok(status) = result else {
+			self.calls.push("retry");
+			return Ok(());
+		};
 		self.calls.push("finish");
-		self.finished = Some(result?);
+		self.finished = Some(status);
 		Ok(())
 	}
 }
@@ -213,7 +217,7 @@ async fn denied_background_delivery_has_no_remote_or_task_effects(mut scope: Sco
 
 #[rstest]
 #[case::stopped(TaskStatus::Cancelled, &["admit", "cancel"], Some(TaskStatus::Cancelled))]
-#[case::saved_failure(TaskStatus::Failed, &["admit", "pause"], None)]
+#[case::saved_failure(TaskStatus::Failed, &["admit", "retry"], None)]
 #[tokio::test]
 async fn a_denied_delivery_ends_a_stopped_run_but_keeps_a_saved_failure(
 	mut scope: Scope,

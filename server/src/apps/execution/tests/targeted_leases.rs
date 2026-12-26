@@ -818,10 +818,13 @@ async fn waiting_candidate_scan_does_not_block_nowait_queue_lock(
 }
 
 #[rstest]
+#[case::active(RunControl::Active)]
+#[case::stopped(RunControl::Cancelled)]
 #[tokio::test]
 async fn failure_delivery_scan_leaves_future_waits_unlocked_and_claims_due_delivery(
 	#[future] database: DatabaseFixture,
 	run: Record,
+	#[case] control: RunControl,
 ) {
 	use aidash_domain::{FailureTarget, WaitingState};
 	use reinhardt::query::QueryStatementBuilder;
@@ -845,6 +848,7 @@ async fn failure_delivery_scan_leaves_future_waits_unlocked_and_claims_due_deliv
 	database.tenant("acme").await;
 	let mut db = database.lease.handle();
 	let future = Record {
+		control,
 		id: Uuid::new_v4(),
 		task_id: Uuid::new_v4(),
 		phase: RunPhase::Waiting,
@@ -853,7 +857,7 @@ async fn failure_delivery_scan_leaves_future_waits_unlocked_and_claims_due_deliv
 			&RunState::Waiting(Box::new(WaitingState::FailureDelivery {
 				target: FailureTarget::Failed,
 				wake_at: Utc::now() + Duration::hours(1),
-				last_delivery_error: None,
+				last_delivery_error: Some("Home unavailable".into()),
 			})),
 			&Default::default(),
 		)
@@ -862,6 +866,7 @@ async fn failure_delivery_scan_leaves_future_waits_unlocked_and_claims_due_deliv
 		..run.clone()
 	};
 	let due = Record {
+		control,
 		id: Uuid::new_v4(),
 		task_id: Uuid::new_v4(),
 		phase: RunPhase::Waiting,
@@ -869,7 +874,11 @@ async fn failure_delivery_scan_leaves_future_waits_unlocked_and_claims_due_deliv
 		pending: aidash_domain::run_state::encode(
 			&RunState::Waiting(Box::new(WaitingState::FailureDelivery {
 				target: FailureTarget::Failed,
-				wake_at: Utc::now() - Duration::seconds(1),
+				wake_at: if control == RunControl::Cancelled {
+					Utc::now() + Duration::hours(1)
+				} else {
+					Utc::now() - Duration::seconds(1)
+				},
 				last_delivery_error: None,
 			})),
 			&Default::default(),
