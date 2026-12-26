@@ -1113,3 +1113,141 @@ fn image_mismatch_releases_the_slot_and_only_a_successor_can_readmit_it() {
 	assert_eq!(q.state.circuit_breaker.consecutive_logical_failures, 0);
 	replays(&events, &state);
 }
+
+#[test]
+fn image_mismatch_keeps_slot_while_sibling_works_and_forbids_double_admission() {
+	use aidash_domain::media::MediaSourceRef;
+	use topology::{
+		EvidenceRequirement, EvidenceSource, work_queue::execution::ItemParticipantStatus,
+	};
+	let (mut state, mut events) = setup(0);
+	events.push(accept(
+		&mut state,
+		Change::LimitChanged {
+			queue: "q".into(),
+			limit: Some(1),
+		},
+	));
+	let mut add = enqueue(0, 2);
+	let Change::Enqueued { items, .. } = &mut add else {
+		unreachable!()
+	};
+	items[0]
+		.evidence_requirements
+		.push(EvidenceRequirement::IndependentReading {
+			source: EvidenceSource::Bound(
+				MediaSourceRef::drive("able-oak-abcd1234", "book.pdf").unwrap(),
+			),
+			page: 1,
+			participants: vec!["a".into(), "d".into()],
+		});
+	events.push(accept(&mut state, add));
+	events.push(accept(&mut state, dispatch(0)));
+	let sibling_task = Uuid::from_u128(0xa10);
+	let sibling_run = Uuid::from_u128(0xa11);
+	let reader_task = Uuid::from_u128(0xd10);
+	let reader_run = Uuid::from_u128(0xd11);
+	events.push(accept(
+		&mut state,
+		bind_seat("a", sibling_task, sibling_run),
+	));
+	events.push(accept(&mut state, bind_seat("d", reader_task, reader_run)));
+	events.push(accept(
+		&mut state,
+		Change::ItemParticipantUpdated {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			participant: "d".into(),
+			status: ItemParticipantStatus::Waiting,
+			wait_reason: Some("page image mismatch".into()),
+		},
+	));
+	let mut exec = state.queues["q"].executions["0"].clone();
+	exec.push_event(
+		"page_image_mismatch",
+		Some("d".into()),
+		None,
+		None,
+		None,
+		Some(task(0, 1).to_string()),
+		None,
+	);
+	let revision = state.revision;
+	events.push(accept(
+		&mut state,
+		Change::ItemsAdvanced(Box::new(ItemProgress {
+			revision,
+			queues: BTreeMap::from([(
+				"q".into(),
+				QueueProgress {
+					executions: BTreeMap::from([(
+						"0".into(),
+						ItemExecutionProgress::from_execution(&exec),
+					)]),
+					..Default::default()
+				},
+			)]),
+			work: None,
+			draining: None,
+		})),
+	));
+	events.push(accept(
+		&mut state,
+		Change::JudgmentHold {
+			queue: "q".into(),
+			item: "0".into(),
+			task: task(0, 1),
+			held: true,
+		},
+	));
+	// Sibling "a" is still Working, so item "0" keeps its slot and item "1" cannot start.
+	let q = &state.queues["q"];
+	assert!(q.state.items["0"].keeps_slot);
+	assert_eq!(q.state.running_count(), 1);
+	assert!(matches!(
+		refused(&mut state, &mut events, dispatch(1)),
+		Refusal::Invalid(_)
+	));
+
+	// Once sibling "a" parks, the slot is safely released and item "1" can take it.
+	events.push(accept(
+		&mut state,
+		Change::ItemParticipantUpdated {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			participant: "a".into(),
+			status: ItemParticipantStatus::Waiting,
+			wait_reason: None,
+		},
+	));
+	let q = &state.queues["q"];
+	assert!(!q.state.items["0"].keeps_slot);
+	assert_eq!(q.state.running_count(), 0);
+	events.push(accept(&mut state, dispatch(1)));
+	assert_eq!(state.queues["q"].state.running_count(), 1);
+
+	// While item "1" occupies the single slot, migrating held item "0" cannot double-admit.
+	let applied = state.topology.as_deref().unwrap().clone();
+	events.push(accept(
+		&mut state,
+		Change::TopologyApplied(Box::new(applied)),
+	));
+	let successor = task(0, 2);
+	assert_eq!(
+		refused(&mut state, &mut events, migrate(1, successor)),
+		Refusal::StaleHolder
+	);
+
+	// After item "1" settles, item "0" readmits cleanly as the sole running item.
+	events.push(accept(&mut state, settle(1, task(1, 1), done())));
+	assert_eq!(state.queues["q"].state.running_count(), 0);
+	admitted(&mut state, &mut events, migrate(1, successor));
+	let q = &state.queues["q"];
+	assert_eq!(q.state.running_count(), 1);
+	assert_eq!(q.state.items["0"].child_task_id, Some(successor));
+	assert!(!q.state.items["0"].judgment_hold);
+	assert_eq!(q.state.circuit_breaker.consecutive_logical_failures, 0);
+	replays(&events, &state);
+}

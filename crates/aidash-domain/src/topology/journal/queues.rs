@@ -1138,7 +1138,9 @@ impl State {
 		if recovering
 			&& (q.capacity_waiting
 				|| q.state.admission_wait_at(now).is_some()
-				|| !q.state.item_admitted(item, now))
+				|| !q.state.item_admitted(item, now)
+				|| (!row.keeps_slot
+					&& q.state.running_count() >= q.state.scaler.effective_limit() as usize))
 		{
 			return Err(Refusal::StaleHolder);
 		}
@@ -1603,13 +1605,11 @@ impl Queue {
 				row.keeps_slot = true;
 				continue;
 			}
+			let attempt = self.attempts.get(id).and_then(|m| m.get(&row.attempts));
 			row.keeps_slot = row.keeps_slot
-				&& row.parked()
-				&& self
-					.attempts
-					.get(id)
-					.and_then(|m| m.get(&row.attempts))
-					.is_some_and(AttemptRecord::has_working_participant);
+				&& ((row.parked() && attempt.is_some_and(AttemptRecord::has_working_participant))
+					|| (row.judgment_hold
+						&& attempt.is_some_and(AttemptRecord::has_active_working_seat)));
 		}
 	}
 

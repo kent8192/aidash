@@ -2667,13 +2667,31 @@ async fn deliver_pending_item_work_inner(
 				.pending_notices
 				.iter()
 				.any(|n| n.recipient.as_ref() == Some(name))
-				&& image_reader_gap(access, f, name, pin.bindings.get(name))
-					.await?
-					.is_some()
 			{
-				let (reader, task) = (name.clone(), pin.item_task_id);
-				image_recovery::hold(access, f, state, queue_name, item_id, &reader, task).await?;
-				return Ok(false);
+				let existing_run = match exec
+					.participants
+					.get(name)
+					.and_then(ItemParticipant::source)
+				{
+					Some(source) => Some(RunInput::read_run(&mut **access.tx, source.run).await?),
+					None => None,
+				};
+				if readings::has_unsatisfied_image_evidence(exec, existing_run.as_ref(), name)
+					&& image_reader_gap(access, f, name, pin.bindings.get(name))
+						.await?
+						.is_some()
+				{
+					if image_recovery::attempt_fenced_for_slot_release(
+						access, state, queue_name, item_id, name,
+					)
+					.await?
+					{
+						let (reader, task) = (name.clone(), pin.item_task_id);
+						image_recovery::hold(access, f, state, queue_name, item_id, &reader, task)
+							.await?;
+					}
+					return Ok(false);
+				}
 			}
 		}
 	}
@@ -2902,12 +2920,13 @@ async fn deliver_pending_item_work_inner(
 			_ => None,
 		};
 		// A replacement belongs to the original attempt, even after a new
-		// topology was applied. Never silently switch to its model.
-		if pin
-			.evidence_requirements
-			.iter()
-			.any(|requirement| requirement.page_image_readers().contains(&recipient))
-		{
+		// topology was applied. Never silently switch to its model. Skip the
+		// gate only if this seat already satisfied every required page image.
+		if readings::has_unsatisfied_image_evidence(
+			&state.runtime.queues[queue_name].executions[item_id],
+			None,
+			&recipient,
+		) {
 			require_image_reader(access, f, &recipient, pin.bindings.get(&recipient)).await?;
 		}
 		let agent_ref = resolve_participant_ref(&pin.document, &recipient)?;
@@ -4748,7 +4767,11 @@ async fn participate_in_item_inner(
 			.ok_or_else(|| Error::Internal("the Queue journal lacks an item execution".into()))?
 			.clone();
 		let current = readings::is_current(access, run, input).await?;
-		let readings::Submitted { receipt, outdated } = state
+		let readings::Submitted {
+			receipt,
+			outdated,
+			page: (withdrawn_source, withdrawn_page),
+		} = state
 			.runtime
 			.queues
 			.get_mut(&queue_name)
@@ -4772,15 +4795,79 @@ async fn participate_in_item_inner(
 					.get(&reader)
 					.is_some_and(|(_, source)| source.run == reader_run)
 				{
-					// The former Run is closed. Re-stage only the withdrawn page
-					// under the successor's own isolation barrier.
+					// If a live successor Run already started for an earlier
+					// withdrawn page, extend its isolated independent_pages and
+					// notify it directly instead of deferring a notice forever.
+					let live_successor = if let Some(existing) = exec_ro.participants.get(&reader)
+						&& let Some(succ_run) = existing.run
+					{
+						let task_row = goals::task(&mut **access.tx, existing.task, false).await?;
+						if !task_row.status.is_terminal() {
+							let run_row =
+								RunInput::queue_receiver(&mut **access.tx, succ_run).await?;
+							(!run_row.metadata().phase.is_terminal()
+								&& run_row.control != aidash_domain::RunControl::Cancelled)
+								.then_some(succ_run)
+						} else {
+							None
+						}
+					} else {
+						None
+					};
+					if let Some(succ_run) = live_successor {
+						readings::assign_page(access, succ_run, &withdrawn_source, withdrawn_page)
+							.await?;
+						let text = format!(
+							"{}\n\n{}",
+							QueueNotice::PageReadingWithdrawn.notice().render(),
+							readings::instruction(&[(
+								aidash_domain::topology::EvidenceSource::Bound(
+									withdrawn_source.clone(),
+								),
+								withdrawn_page,
+							)])
+						);
+						deliver_item_notice_in(
+							&f.store,
+							access.tx.native_mut(),
+							subnode.thread_id,
+							succ_run,
+							"system",
+							&text,
+							&seat_input_key(&queue_name, &item_id, &reader, None),
+							None,
+							state.cause(),
+						)
+						.await?;
+						journal_item_participant_updated(
+							&f.store,
+							&mut **access.tx,
+							state,
+							&queue_name,
+							&item_id,
+							&reader,
+							ItemParticipantStatus::Working,
+							None,
+							"reading_withdrawn",
+						)
+						.await?;
+						continue;
+					}
+					// The former Run is closed and no successor is live yet.
+					// Re-stage only the withdrawn page under the successor's
+					// own isolation barrier.
 					if let Some(queue) = state.runtime.queues.get_mut(&queue_name) {
 						queue.update_progress(&item_id, |prog| {
-							prog.pending_notices.push(PendingItemNotice {
-								recipient: Some(reader),
-								messages: vec![],
-								pieces: vec![],
-							})
+							if !prog.pending_notices.iter().any(|n| {
+								n.recipient.as_ref() == Some(&reader)
+									&& n.messages.is_empty() && n.pieces.is_empty()
+							}) {
+								prog.pending_notices.push(PendingItemNotice {
+									recipient: Some(reader),
+									messages: vec![],
+									pieces: vec![],
+								});
+							}
 						});
 					}
 					continue;

@@ -1,8 +1,19 @@
 //! Item recovery for a pinned seat that cannot consume original pages (ADR 0238).
 use super::super::requests;
 use super::*;
-use crate::apps::workspaces::repositories::topology_requests;
-use aidash_domain::{conductor_request::ItemScope, topology::migration::Mode};
+use crate::apps::{
+	execution::{
+		capabilities::models::CoreOperations,
+		generation::models::{GenerationRequest, states::GenerationRequestStatus},
+		models::task_pods::{TaskLayer, TaskLayerCommand},
+		repositories::interventions,
+	},
+	workspaces::repositories::topology_requests,
+};
+use aidash_domain::{
+	ControlSource, RunControl, RunState, WaitingState, conductor_request::ItemScope,
+	intervention::Kind as InterventionKind, topology::migration::Mode,
+};
 
 fn notified(exec: &ItemExecution, conductor: Uuid) -> bool {
 	exec.pinned().is_some_and(|pin| {
@@ -13,8 +24,152 @@ fn notified(exec: &ItemExecution, conductor: Uuid) -> bool {
 	})
 }
 
+fn settled_run_for_slot_release(run: &Run) -> bool {
+	run.lease_owner.is_none()
+		&& (run.state.phase().is_terminal()
+			|| (run.control == RunControl::Active
+				&& matches!(
+					&run.state,
+					RunState::Waiting(wait)
+						if matches!(
+							**wait,
+							WaitingState::TaskWait { .. }
+								| WaitingState::Timer { .. }
+								| WaitingState::Human { .. }
+						)
+				)))
+}
+
+async fn has_pending_external_operations(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run: &Run,
+	task_id: Uuid,
+) -> Result<bool> {
+	if matches!(
+		&run.state,
+		RunState::Waiting(wait)
+			if matches!(
+				**wait,
+				WaitingState::Operation { .. }
+					| WaitingState::Reconciliation { .. }
+					| WaitingState::Approval { .. }
+			)
+	) {
+		return Ok(true);
+	}
+	let open_model_call: Option<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("model_calls"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.and_where(Expr::col("ended_at").is_null())
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	if open_model_call.is_some() {
+		return Ok(true);
+	}
+	let ops = CoreOperations::objects()
+		.filter(CoreOperations::field_run_id().eq(run.id))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?;
+	if ops.iter().any(|op| {
+		matches!(
+			op.state.as_str(),
+			"prepared" | "submitted" | "running" | "cancelling"
+		)
+	}) {
+		return Ok(true);
+	}
+	let gens = GenerationRequest::objects()
+		.filter(GenerationRequest::field_task_id().eq(task_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?;
+	if gens.iter().any(|req| {
+		matches!(
+			req.status,
+			GenerationRequestStatus::PendingApproval
+				| GenerationRequestStatus::Queued
+				| GenerationRequestStatus::Active
+		)
+	}) {
+		return Ok(true);
+	}
+	let layers = TaskLayer::objects()
+		.filter(TaskLayer::field_task_id().eq(task_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?;
+	for layer in layers {
+		let cmds = TaskLayerCommand::objects()
+			.filter(TaskLayerCommand::field_layer_id().eq(Some(layer.id)))
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?;
+		if !cmds.is_empty() {
+			return Ok(true);
+		}
+	}
+	Ok(false)
+}
+
+/// Prove that every sibling participant and live Run of `item`'s current
+/// attempt is fenced (no active working sibling, no worker lease, no pending
+/// provider/tool/Runner operation, and no claimable Run) before entering
+/// `JudgmentHold` and returning the Work Queue slot (ADR 0238 acceptance #8).
+pub(super) async fn attempt_fenced_for_slot_release(
+	access: &mut Access,
+	state: &Saved,
+	queue: &str,
+	item: &str,
+	blocked_reader: &str,
+) -> Result<bool> {
+	let Some(attempt) = state.state.current_attempt(queue, item) else {
+		return Ok(false);
+	};
+	if attempt.participants.iter().any(|(name, seat)| {
+		name != blocked_reader && !seat.ended && seat.status == ItemParticipantStatus::Working
+	}) {
+		return Ok(false);
+	}
+	let blocked_run = state
+		.runtime
+		.queues
+		.get(queue)
+		.and_then(|rt| rt.executions.get(item))
+		.and_then(|exec| exec.participants.get(blocked_reader))
+		.and_then(ItemParticipant::source)
+		.map(|source| source.run);
+	for record in attempt.runs.values().filter(|record| record.is_live()) {
+		let run = RunInput::read_run(&mut **access.tx, record.run).await?;
+		if run.lease_owner.is_some()
+			|| has_pending_external_operations(&mut **access.tx, &run, record.task).await?
+		{
+			return Ok(false);
+		}
+		if settled_run_for_slot_release(&run) {
+			continue;
+		}
+		let fenced_blocked = Some(run.id) == blocked_run
+			&& run.control == RunControl::Paused
+			&& run.control_source == ControlSource::System
+			&& interventions::has_open_kind(&mut **access.tx, run.id, InterventionKind::MediaRoute)
+				.await? && !interventions::protected(&mut **access.tx, &run, false)
+			.await?;
+		if !fenced_blocked {
+			return Ok(false);
+		}
+	}
+	Ok(true)
+}
+
 /// Inspect actual bindings, including Task overrides. A Run without a snapshot
-/// has not resolved a model yet. Never race a paid judgment or a pending receipt.
+/// has not resolved a model yet. Never race a paid judgment, a pending receipt,
+/// a completed reader, or an active sibling/external operation.
 pub(super) async fn hold_one(
 	access: &mut Access,
 	f: &Federation,
@@ -75,21 +230,49 @@ pub(super) async fn hold_one(
 				.cloned()
 				.collect();
 			for name in &readers {
-				let Some(source) = exec
-					.participants
-					.get(name)
-					.and_then(ItemParticipant::source)
-				else {
+				let mismatch =
+					if let Some(source) = exec
+						.participants
+						.get(name)
+						.and_then(ItemParticipant::source)
+					{
+						let run = RunInput::read_run(&mut **access.tx, source.run).await?;
+						if run.task_id != source.task {
+							false
+						} else {
+							let media_route_intervention = interventions::has_open_kind(
+								&mut **access.tx,
+								run.id,
+								InterventionKind::MediaRoute,
+							)
+							.await?;
+							let unsatisfied =
+								readings::has_unsatisfied_image_evidence(exec, Some(&run), name);
+							// Preserve readers that already committed/accepted all
+							// required image evidence even if the route expires later.
+							media_route_intervention
+								|| (unsatisfied
+									&& run.context.binding_snapshot.as_ref().is_some_and(
+										|snapshot| !snapshot.model_reads_page_images(),
+									))
+						}
+					} else if exec.phase == ItemPhase::Running
+						&& exec
+							.pending_notices
+							.iter()
+							.any(|n| n.recipient.as_ref() == Some(name))
+						&& readings::has_unsatisfied_image_evidence(exec, None, name)
+					{
+						super::image_reader_gap(access, f, name, pin.bindings.get(name))
+							.await?
+							.is_some()
+					} else {
+						false
+					};
+				if !mismatch {
 					continue;
-				};
-				let run = RunInput::read_run(&mut **access.tx, source.run).await?;
-				if run.task_id != source.task
-					|| run
-						.context
-						.binding_snapshot
-						.as_ref()
-						.is_none_or(|snapshot| snapshot.model_reads_page_images())
-				{
+				}
+				if !attempt_fenced_for_slot_release(access, state, queue, item, name).await? {
 					continue;
 				}
 				let (queue, item, name, task) =
@@ -112,6 +295,25 @@ pub(super) async fn hold(
 	task: Uuid,
 ) -> Result<()> {
 	let reason = message(name);
+	if state
+		.state
+		.current_attempt(queue, item)
+		.and_then(|attempt| attempt.participants.get(name))
+		.is_some_and(|seat| !seat.ended && seat.status == ItemParticipantStatus::Working)
+	{
+		journal_item_participant_updated(
+			&f.store,
+			&mut **access.tx,
+			state,
+			queue,
+			item,
+			name,
+			ItemParticipantStatus::Waiting,
+			Some(reason.clone()),
+			"page_image_mismatch",
+		)
+		.await?;
+	}
 	state
 		.runtime
 		.queues

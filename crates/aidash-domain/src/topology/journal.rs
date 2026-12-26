@@ -748,6 +748,14 @@ impl AttemptRecord {
 						.is_some_and(RunRecord::is_live))
 		})
 	}
+
+	/// Whether any participant seat is still actively `Working` (not yet parked
+	/// or settled) in this attempt.
+	fn has_active_working_seat(&self) -> bool {
+		self.participants
+			.values()
+			.any(|seat| !seat.ended && seat.status == execution::ItemParticipantStatus::Working)
+	}
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
