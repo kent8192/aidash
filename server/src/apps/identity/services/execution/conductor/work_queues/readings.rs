@@ -28,7 +28,7 @@ pub(super) fn pages(exec: &ItemExecution, who: &str) -> Vec<(EvidenceSource, u32
 
 // A historical pin is immutable. Only compare it to a target already bound
 // by the host in the isolated Run, or the resulting committed reading.
-fn matches_target(source: &EvidenceSource, target: &MediaSourceRef) -> bool {
+pub(super) fn matches_source(source: &EvidenceSource, target: &MediaSourceRef) -> bool {
 	match source {
 		EvidenceSource::Bound(bound) => bound == target,
 		EvidenceSource::LegacyUnqualified(raw) => MediaSourceRef::legacy_drive(raw).map_or_else(
@@ -51,13 +51,9 @@ fn committed_reading<'a>(
 ) -> Option<&'a FirstReading> {
 	readings.iter().rev().find(|r| {
 		r.participant == id
-			&& matches_target(source, &r.image.origin.source_ref())
+			&& matches_source(source, &r.image.origin.source_ref())
 			&& r.image.page == page
-			&& exec
-				.participants
-				.get(id)
-				.and_then(ItemParticipant::source)
-				.as_ref() == Some(&r.origin)
+			&& exec.reading_source(id, &r.origin)
 	})
 }
 
@@ -69,6 +65,56 @@ fn committed(
 	page: u32,
 ) -> bool {
 	committed_reading(exec, readings, id, source, page).is_some()
+}
+
+/// Only migrated, source-bound receipts may satisfy a new seat's pages.
+/// An ordinary retry still has to establish its own independent reading.
+pub(super) fn remaining(exec: &ItemExecution, who: &str) -> Vec<(EvidenceSource, u32)> {
+	let mut assigned = pages(exec, who);
+	if exec.preserved_readers.contains_key(who) && !exec.participants.contains_key(who) {
+		assigned.retain(|(source, page)| !committed(exec, &exec.readings, who, source, *page));
+	}
+	assigned
+}
+
+/// Whether `who` still owes any required `IndependentReading` receipt on this
+/// item. Already committed independent readings (including preserved
+/// predecessors) survive later unrelated `MediaRoute` recovery (ADR 0238 §6).
+pub(super) fn has_unsatisfied_independent_reading(exec: &ItemExecution, who: &str) -> bool {
+	exec.evidence_requirements().iter().any(|req| match req {
+		EvidenceRequirement::IndependentReading {
+			source,
+			page,
+			participants,
+		} if participants.iter().any(|p| p == who) => {
+			!committed(exec, &exec.readings, who, source, *page)
+		}
+		_ => false,
+	})
+}
+
+/// Whether `who` still owes any original page-image delivery on this item.
+/// Already committed independent readings (including preserved predecessors)
+/// and accepted `PageImage` views stay satisfied even if the model's route
+/// expires later (#1593, ADR 0238 §6).
+pub(super) fn has_unsatisfied_image_evidence(
+	exec: &ItemExecution,
+	run: Option<&Run>,
+	who: &str,
+) -> bool {
+	has_unsatisfied_independent_reading(exec, who)
+		|| exec.evidence_requirements().iter().any(|req| match req {
+			EvidenceRequirement::PageImage {
+				source,
+				page,
+				participant,
+			} if participant == who => run.is_none_or(|run| {
+				!run.context.accepted_page_images.iter().any(|img| {
+					img.page == *page && matches_source(source, &img.origin.source_ref())
+				})
+			}),
+			_ => false,
+		})
 }
 
 pub(super) fn waiting(exec: &ItemExecution, who: &str) -> bool {
@@ -142,6 +188,8 @@ pub(super) struct Submitted {
 	pub receipt: IndependentReadingReceipt,
 	/// The readers, with their Runs, that must read the page again.
 	pub outdated: Vec<(String, Uuid)>,
+	/// The `(source, page)` whose submission withdrew `outdated` readings.
+	pub page: (MediaSourceRef, u32),
 }
 
 /// What tells two versions of a page image apart.
@@ -242,11 +290,7 @@ pub(super) fn submit(
 			&& r.image.origin.source_ref() == target
 			&& r.image.page == page
 			&& version(&r.image) != version(image)
-			&& exec
-				.participants
-				.get(r.participant.as_str())
-				.and_then(ItemParticipant::source)
-				.as_ref() == Some(&r.origin)
+			&& exec.reading_source(&r.participant, &r.origin)
 	};
 	let outdated: Vec<_> = prog
 		.readings
@@ -291,6 +335,7 @@ pub(super) fn submit(
 	Ok(Submitted {
 		receipt: receipt(exec, prog, who),
 		outdated,
+		page: (target, page),
 	})
 }
 fn receipt(
@@ -314,6 +359,14 @@ fn receipt(
 }
 
 pub(super) async fn release(access: &mut Access, run_id: Uuid) -> Result<()> {
+	release_with_wake(access, run_id, true).await
+}
+
+pub(super) async fn release_self(access: &mut Access, run_id: Uuid) -> Result<()> {
+	release_with_wake(access, run_id, false).await
+}
+
+async fn release_with_wake(access: &mut Access, run_id: Uuid, wake: bool) -> Result<()> {
 	let mut run = RunInput::queue_receiver(&mut **access.tx, run_id).await?;
 	if !run.context.is_independent_reading() {
 		return Ok(());
@@ -334,9 +387,42 @@ pub(super) async fn release(access: &mut Access, run_id: Uuid) -> Result<()> {
 		},
 	)
 	.await?;
-	// Wake a peer parked in WaitingForPeers even when it has no deferred notice.
-	RunInput::request_wake(&mut **access.tx, run_id, "independent_reading_released").await?;
+	if wake {
+		// Wake a peer parked in WaitingForPeers even when it has no deferred notice.
+		RunInput::request_wake(&mut **access.tx, run_id, "independent_reading_released").await?;
+	}
 	Ok(())
+}
+
+/// Extend a live isolated reader's `independent_pages` when an additional
+/// preserved page is withdrawn after the successor Run already started (#1593).
+pub(super) async fn assign_page(
+	access: &mut Access,
+	run_id: Uuid,
+	target: &MediaSourceRef,
+	page: u32,
+) -> Result<bool> {
+	let mut run = RunInput::queue_receiver(&mut **access.tx, run_id).await?;
+	let assignment = (target.clone(), page);
+	if run.context.independent_pages.contains(&assignment) {
+		return Ok(false);
+	}
+	run.context.independent_pages.push(assignment);
+	let context = serde_json::to_value(&run.context)?;
+	crate::database::lock_order::execute_update_for_mode(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run_id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("context"), context)
+				.and_where(Expr::col("id").eq(Expr::value(run_id)));
+		},
+	)
+	.await?;
+	Ok(true)
 }
 
 #[cfg(test)]
@@ -448,6 +534,23 @@ mod tests {
 				usize::from(expected == AllReleased)
 			);
 		}
+		// On migration, keep A's completed evidence with its original
+		// source. Replacing B must restore the barrier even when B's
+		// obsolete receipts are still in a replayed progress projection.
+		let origin = exec.participants.remove("a").unwrap().source().unwrap();
+		exec.preserved_readers
+			.insert("a".into(), (Uuid::new_v4(), origin));
+		exec.participants.get_mut("b").unwrap().run = Some(Uuid::new_v4());
+		assert!(remaining(&exec, "a").is_empty());
+		assert_eq!(remaining(&exec, "b").len(), 2);
+		assert!(waiting(&exec, "b"));
+		let replacement = exec.participants["b"].source().unwrap();
+		for reading in exec.readings.iter_mut().filter(|r| r.participant == "b") {
+			reading.origin = replacement.clone();
+		}
+		assert!(!waiting(&exec, "b"));
+		exec.preserved_readers.clear();
+		assert!(waiting(&exec, "b"));
 	}
 
 	#[test]
@@ -558,5 +661,319 @@ mod tests {
 			Err(Error::ToolRefused(refusal)) if refusal == QueueRefusal::PageImageOutdated.refused()
 		));
 		assert_eq!(read("a", new).unwrap(), (AllReleased, vec![], 2));
+	}
+
+	#[test]
+	fn has_unsatisfied_image_evidence_preserves_completed_readers_and_flags_outstanding() {
+		let source = MediaSourceRef::drive("able-oak-abcd1234", "book.pdf").unwrap();
+		let mut exec = ItemExecution::new("item", BTreeSet::new());
+		let document = serde_json::from_value(json!({
+			"participants": [], "threads": [], "entry_points": [], "exit_points": [],
+			"why_entry_exit": "Readings and page image"
+		}))
+		.unwrap();
+		let mut pin = fixtures::pin(&document);
+		pin.evidence_requirements
+			.push(EvidenceRequirement::IndependentReading {
+				source: EvidenceSource::Bound(source.clone()),
+				participants: vec!["a".into(), "b".into()],
+				page: 1,
+			});
+		pin.evidence_requirements
+			.push(EvidenceRequirement::PageImage {
+				source: EvidenceSource::Bound(source.clone()),
+				page: 1,
+				participant: "c".into(),
+			});
+		fixtures::start(&mut exec, pin);
+		let mut make_run = |who: &str| {
+			let task = Uuid::new_v4();
+			let run = Run {
+				id: Uuid::new_v4(),
+				task_id: task,
+				thread_id: Uuid::new_v4(),
+				node: "brave-otter-k3m9q2xa".parse().unwrap(),
+				home_node: "aidash://journal".into(),
+				agent_id: "reader".into(),
+				agent_version: "1.0.0".into(),
+				state_version: Default::default(),
+				state: aidash_domain::run_state::RunState::Thinking(Default::default()),
+				recovery: Default::default(),
+				control: aidash_domain::RunControl::Active,
+				context: Default::default(),
+				step: 0,
+				revision: 1,
+				observed_input_seq: 0,
+				ledger_worker_ready: true,
+				control_revision: 0,
+				control_source: Default::default(),
+				causes: Default::default(),
+				lease_owner: None,
+				updated_at: chrono::Utc::now(),
+			};
+			exec.participants.insert(
+				who.into(),
+				ItemParticipant {
+					name: who.into(),
+					kind: ItemParticipantKind::Agent,
+					task,
+					run: Some(run.id),
+					status: ItemParticipantStatus::Working,
+					attempts: 1,
+					wait_reason: None,
+					role_prompt: None,
+					external_agent: None,
+				},
+			);
+			run
+		};
+		let run_a = make_run("a");
+		let run_b = make_run("b");
+		let mut run_c = make_run("c");
+		assert!(has_unsatisfied_image_evidence(&exec, Some(&run_a), "a"));
+		assert!(has_unsatisfied_image_evidence(&exec, Some(&run_b), "b"));
+		assert!(has_unsatisfied_image_evidence(&exec, Some(&run_c), "c"));
+
+		let image = PageImageSelection {
+			origin: PageImageOrigin::Drive {
+				node: "able-oak-abcd1234".into(),
+				path: "book.pdf".into(),
+				entry_id: Uuid::new_v4(),
+			},
+			source_digest: "v1".into(),
+			page_image: "png-1".into(),
+			visual: None,
+			page: 1,
+		};
+		let origin_a = exec.participants["a"].source().unwrap();
+		exec.readings.push(FirstReading {
+			origin: origin_a.clone(),
+			participant: "a".into(),
+			image: image.clone(),
+			text: "page 1".into(),
+		});
+		// Reader A's required image reading is durably committed; B and C still owe theirs.
+		assert!(!has_unsatisfied_image_evidence(&exec, Some(&run_a), "a"));
+		assert!(has_unsatisfied_image_evidence(&exec, Some(&run_b), "b"));
+		assert!(has_unsatisfied_image_evidence(&exec, Some(&run_c), "c"));
+
+		// Even after migration removes A's active participant row, preserved A stays satisfied.
+		exec.participants.remove("a");
+		exec.preserved_readers
+			.insert("a".into(), (Uuid::new_v4(), origin_a));
+		assert!(!has_unsatisfied_image_evidence(&exec, None, "a"));
+
+		// PageImage seat C is satisfied once its Run records the accepted page image.
+		run_c.context.record_accepted_page_images(&[image]);
+		assert!(!has_unsatisfied_image_evidence(&exec, Some(&run_c), "c"));
+	}
+
+	#[test]
+	fn sequential_withdrawals_of_preserved_multipage_reader_report_each_withdrawn_page() {
+		let source = MediaSourceRef::Reference {
+			path: "books/book.pdf".into(),
+		};
+		let mut exec = ItemExecution::new("item", BTreeSet::new());
+		let document = serde_json::from_value(json!({
+			"participants": [], "threads": [], "entry_points": [], "exit_points": [],
+			"why_entry_exit": "Multi-page preserved withdrawal"
+		}))
+		.unwrap();
+		let mut pin = fixtures::pin(&document);
+		for page in [1, 2] {
+			pin.evidence_requirements
+				.push(EvidenceRequirement::IndependentReading {
+					source: EvidenceSource::Bound(source.clone()),
+					participants: vec!["a".into(), "b".into()],
+					page,
+				});
+		}
+		fixtures::start(&mut exec, pin);
+		let old_a = aidash_domain::topology::work_queue::execution::ItemSource {
+			task: Uuid::new_v4(),
+			run: Uuid::new_v4(),
+			attempt: 1,
+		};
+		exec.preserved_readers
+			.insert("a".into(), (Uuid::new_v4(), old_a.clone()));
+		for page in [1, 2] {
+			exec.readings.push(FirstReading {
+				origin: old_a.clone(),
+				participant: "a".into(),
+				image: PageImageSelection {
+					origin: PageImageOrigin::Reference {
+						path: "books/book.pdf".into(),
+					},
+					source_digest: "v1".into(),
+					page_image: format!("png-{page}-v1"),
+					visual: None,
+					page,
+				},
+				text: format!("old page {page}"),
+			});
+		}
+		let make_run = |pages: Vec<(MediaSourceRef, u32)>| {
+			let task = Uuid::new_v4();
+			let mut run = Run {
+				id: Uuid::new_v4(),
+				task_id: task,
+				thread_id: Uuid::new_v4(),
+				node: "brave-otter-k3m9q2xa".parse().unwrap(),
+				home_node: "aidash://journal".into(),
+				agent_id: "reader".into(),
+				agent_version: "1.0.0".into(),
+				state_version: Default::default(),
+				state: aidash_domain::run_state::RunState::Thinking(Default::default()),
+				recovery: Default::default(),
+				control: aidash_domain::RunControl::Active,
+				context: Default::default(),
+				step: 0,
+				revision: 1,
+				observed_input_seq: 0,
+				ledger_worker_ready: true,
+				control_revision: 0,
+				control_source: Default::default(),
+				causes: Default::default(),
+				lease_owner: None,
+				updated_at: chrono::Utc::now(),
+			};
+			run.context.independent_pages = pages;
+			(task, run)
+		};
+		let (task_b, mut run_b) = make_run(vec![(source.clone(), 1), (source.clone(), 2)]);
+		for page in [1, 2] {
+			run_b.context.accepted_page_images.push(PageImageSelection {
+				origin: PageImageOrigin::Reference {
+					path: "books/book.pdf".into(),
+				},
+				source_digest: "v2".into(),
+				page_image: format!("png-{page}-v2"),
+				visual: None,
+				page,
+			});
+		}
+		exec.participants.insert(
+			"b".into(),
+			ItemParticipant {
+				name: "b".into(),
+				kind: ItemParticipantKind::Agent,
+				task: task_b,
+				run: Some(run_b.id),
+				status: ItemParticipantStatus::Working,
+				attempts: 1,
+				wait_reason: None,
+				role_prompt: None,
+				external_agent: None,
+			},
+		);
+
+		// Peer B submits v2 page 1 -> withdraws preserved A page 1.
+		let mut prog = ItemExecutionProgress::from_execution(&exec);
+		let first = submit(
+			&exec,
+			&mut prog,
+			&run_b,
+			"b",
+			"work_return",
+			&json!({"content":"new 1","independent_reading":{"source":source,"page":1}}),
+			true,
+		)
+		.unwrap();
+		prog.apply_to(&mut exec);
+		assert_eq!(first.receipt, MorePages);
+		assert_eq!(first.outdated, vec![("a".to_owned(), old_a.run)]);
+		assert_eq!(first.page, (source.clone(), 1));
+
+		// Successor A starts assigned only page 1 (the sole page withdrawn so far).
+		let (task_a, mut succ_a) = make_run(vec![(source.clone(), 1)]);
+		for page in [1, 2] {
+			succ_a
+				.context
+				.accepted_page_images
+				.push(PageImageSelection {
+					origin: PageImageOrigin::Reference {
+						path: "books/book.pdf".into(),
+					},
+					source_digest: "v2".into(),
+					page_image: format!("png-{page}-v2"),
+					visual: None,
+					page,
+				});
+		}
+		exec.participants.insert(
+			"a".into(),
+			ItemParticipant {
+				name: "a".into(),
+				kind: ItemParticipantKind::Agent,
+				task: task_a,
+				run: Some(succ_a.id),
+				status: ItemParticipantStatus::Working,
+				attempts: 1,
+				wait_reason: None,
+				role_prompt: None,
+				external_agent: None,
+			},
+		);
+
+		// Peer B submits v2 page 2 -> withdraws preserved A page 2 while succ_a is live.
+		let mut prog = ItemExecutionProgress::from_execution(&exec);
+		let second = submit(
+			&exec,
+			&mut prog,
+			&run_b,
+			"b",
+			"work_return",
+			&json!({"content":"new 2","independent_reading":{"source":source,"page":2}}),
+			true,
+		)
+		.unwrap();
+		prog.apply_to(&mut exec);
+		assert_eq!(second.receipt, result_waiting());
+		assert_eq!(second.outdated, vec![("a".to_owned(), old_a.run)]);
+		assert_eq!(second.page, (source.clone(), 2));
+
+		// Without extending independent_pages, page 2 is rejected as ReadingNotAssigned.
+		let mut prog = ItemExecutionProgress::from_execution(&exec);
+		assert!(matches!(
+			submit(
+				&exec,
+				&mut prog,
+				&succ_a,
+				"a",
+				"work_return",
+				&json!({"content":"a new 2","independent_reading":{"source":source,"page":2}}),
+				true,
+			),
+			Err(Error::ToolRefused(refusal)) if refusal == QueueRefusal::ReadingNotAssigned.refused()
+		));
+
+		// Extending succ_a.context.independent_pages with second.page unblocks the barrier.
+		succ_a.context.independent_pages.push(second.page);
+		let mut prog = ItemExecutionProgress::from_execution(&exec);
+		let a1 = submit(
+			&exec,
+			&mut prog,
+			&succ_a,
+			"a",
+			"work_return",
+			&json!({"content":"a new 1","independent_reading":{"source":source,"page":1}}),
+			true,
+		)
+		.unwrap();
+		prog.apply_to(&mut exec);
+		assert_eq!(a1.receipt, MorePages);
+		let mut prog = ItemExecutionProgress::from_execution(&exec);
+		let a2 = submit(
+			&exec,
+			&mut prog,
+			&succ_a,
+			"a",
+			"work_return",
+			&json!({"content":"a new 2","independent_reading":{"source":source,"page":2}}),
+			true,
+		)
+		.unwrap();
+		prog.apply_to(&mut exec);
+		assert_eq!(a2.receipt, AllReleased);
 	}
 }

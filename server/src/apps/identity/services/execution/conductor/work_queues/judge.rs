@@ -2651,6 +2651,12 @@ async fn advance_under_lock_inner(
 					}
 
 					let mut changed = false;
+					if let Some(target) = Box::pin(super::image_recovery::hold_one(access, f, &mut state)).await? {
+						pass.selected.insert(target);
+						pass.wake = true;
+						persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
+						return Ok(());
+					}
 					// A wait cycle is one decision. Never commit a partial cycle cancellation.
 					if let Some((path, items)) = super::deadlock::detect_runtime_cycles(&state)
 						.into_iter()
@@ -2926,6 +2932,7 @@ async fn reconcile_expired_started_judge(
 				.iter()
 				.filter_map(move |(item_id, exec)| {
 					if queue_rt.state.stopped
+						|| exec.held_image_reader.is_some()
 						|| !matches!(
 							exec.phase,
 							ItemPhase::ReadyToJudge | ItemPhase::JudgmentHold
@@ -3829,6 +3836,7 @@ async fn next_judge_candidate_at(
 				.iter()
 				.filter_map(move |(item_id, exec)| {
 					if queue_rt.state.stopped
+						|| exec.held_image_reader.is_some()
 						|| !matches!(
 							exec.phase,
 							ItemPhase::ReadyToJudge | ItemPhase::JudgmentHold

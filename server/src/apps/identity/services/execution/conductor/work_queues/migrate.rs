@@ -20,7 +20,7 @@ use aidash_domain::{
 };
 
 /// What one seat that carries the item on takes with it.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct CarriedSeat {
 	/// Its open requests, which the Migration itself answers.
 	asked: Vec<String>,
@@ -90,7 +90,10 @@ pub(crate) async fn migrate_item(
 			.clone();
 		(row, exec)
 	};
-	if row.status != QueueItemStatus::Running || row.attempts != scope.attempt {
+	let recovering = row.status == QueueItemStatus::Pending
+		&& row.judgment_hold
+		&& exec.held_image_reader.is_some();
+	if (!recovering && row.status != QueueItemStatus::Running) || row.attempts != scope.attempt {
 		return Err(Error::Conflict(format!(
 			"Item {item_id} is no longer running attempt {}.",
 			scope.attempt
@@ -125,7 +128,70 @@ pub(crate) async fn migrate_item(
 				.refused(),
 			)
 		})?;
-	let seats = carried_seats(&ledger.ledger, subnode_id, scope, &exec);
+	let mut seats = carried_seats(&ledger.ledger, subnode_id, scope, &exec);
+	let mut replaced_image_readers = BTreeSet::new();
+	if recovering {
+		// Validate identity even for a finished reader. A successor may not
+		// inherit a different Agent's receipts under the same seat name.
+		let mut holders = seats.clone();
+		for name in exec
+			.evidence_requirements()
+			.iter()
+			.flat_map(|req| req.page_image_readers())
+		{
+			holders.entry(name.clone()).or_default();
+			let existing_run = match exec
+				.participants
+				.get(name)
+				.and_then(ItemParticipant::source)
+				.or_else(|| {
+					exec.preserved_readers
+						.get(name)
+						.map(|(_, source)| source.clone())
+				}) {
+				Some(source) => Some(RunInput::read_run(&mut **access.tx, source.run).await?),
+				None => None,
+			};
+			if readings::has_unsatisfied_image_evidence(&exec, existing_run.as_ref(), name) {
+				seats.entry(name.clone()).or_default();
+				// Only wipe a reader's prior first-reading progress when its
+				// required independent readings are actually unsatisfied (or it
+				// has no independent readings to preserve). A reader that already
+				// committed required pages and later hit an unrelated MediaRoute
+				// continues on a successor while preserving its first-read receipt
+				// (ADR 0238 §6).
+				if readings::has_unsatisfied_independent_reading(&exec, name)
+					|| readings::pages(&exec, name).is_empty()
+				{
+					replaced_image_readers.insert(name.clone());
+				}
+			}
+		}
+		check_seats(&pinned_doc, queue_name, &exec, &holders)?;
+		if let Some(name) = &exec.held_image_reader {
+			seats.entry(name.clone()).or_default();
+		}
+		taint::refresh_holds(access, f, &mut state, queue_name).await?;
+		let gate = pilot::GateAt {
+			root_thread_id: thread,
+			queue_name: queue_name.to_owned(),
+			now,
+		};
+		let consumer = pilot::reader::ConsumerRunReader::new(f);
+		pilot::recheck_proof_in(access, f, &mut state, &gate, &consumer).await?;
+		let queue = &state.runtime.queues[queue_name];
+		if state.state.orphaned_by.is_some()
+			|| state.runtime.stopped.is_some()
+			|| !queue.state.item_admitted(item_id, now)
+			|| admission::already_started(access).await?
+			|| !admission::can_start(access, queue, conductor.id, now).await?
+		{
+			return Err(Error::Conflict(
+				"The held item cannot be readmitted yet.".into(),
+			));
+		}
+		admission::reserve_start(access).await?;
+	}
 	check_seats(&pinned_doc, queue_name, &exec, &seats)?;
 	check_pinned_recipients(&pinned_doc, queue_name, &exec)?;
 	validate_image_items(
@@ -154,7 +220,7 @@ pub(crate) async fn migrate_item(
 	let (attempts, attempt) = attempts
 		.and_then(|attempts| Some((attempts, attempts.get(&scope.attempt)?)))
 		.ok_or_else(|| Error::Conflict(format!("Item {item_id} has no current attempt.")))?;
-	hold_old_seats(&mut **access.tx, attempt).await?;
+	hold_old_seats(&mut **access.tx, attempt, exec.held_image_reader.is_some()).await?;
 	let warnings = lost_outcomes(&mut **access.tx, item_id, attempts).await?;
 	let successor_attempt = scope.attempt + 1;
 	let criteria = balancing.effective_criteria(&row.spec).to_owned();
@@ -252,6 +318,15 @@ pub(crate) async fn migrate_item(
 			))?;
 		queue
 			.update_progress(item_id, |prog| {
+				for name in &replaced_image_readers {
+					replace_progress_participant(
+						prog,
+						exec.participants
+							.get(name)
+							.and_then(ItemParticipant::source),
+						name,
+					);
+				}
 				prog.pending_notices.extend(notices);
 				for (seat, texts) in texts {
 					prog.carried_texts.entry(seat).or_default().extend(texts);
@@ -327,10 +402,31 @@ pub(crate) async fn migrate_item(
 async fn hold_old_seats(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	attempt: &AttemptRecord,
+	recovering_image_hold: bool,
 ) -> Result<()> {
 	for record in attempt.runs.values().filter(|record| record.is_live()) {
 		// The item's Runs may precede what the Migration holds already.
 		let run = RunInput::late_run(&mut *tx, record.run).await?;
+		// A media-route intervention belongs to the Run (including additional
+		// image-blocked readers and waiting siblings fenced by
+		// `image_recovery::hold` before releasing the queue slot). End that Run
+		// through the regular cancellation effect, never by editing its pause.
+		if recovering_image_hold
+			&& run.control == RunControl::Paused
+			&& run.control_source == aidash_domain::ControlSource::System
+			&& run.lease_owner.is_none()
+			&& crate::apps::execution::repositories::interventions::has_open_kind(
+				&mut *tx,
+				run.id,
+				aidash_domain::intervention::Kind::MediaRoute,
+			)
+			.await? && !crate::apps::execution::repositories::interventions::protected(
+			&mut *tx, &run, false,
+		)
+		.await?
+		{
+			continue;
+		}
 		if !settled_for_move(&run.state, run.control, run.lease_owner.is_some()) {
 			let seat = seat_of(attempt, record.task).unwrap_or("the item");
 			return Err(Error::ToolRefused(

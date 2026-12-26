@@ -778,6 +778,11 @@ pub struct RecoveryState {
 	/// Only an Egress hard limit stops background traffic during a pause.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub egress_budget_paused: bool,
+	/// Set when a Work Queue item surrenders its capacity slot on `JudgmentHold`
+	/// so neither activation nor an ordinary Run `Resume` can restart this Run
+	/// without going through item readmission / migration (ADR 0238 acceptance #8).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub queue_hold_fenced: bool,
 	/// No change to the Run phase or its admitted Queue slot.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub placement: Option<PlacementWait>,
