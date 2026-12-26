@@ -2,7 +2,8 @@
 //! The immutable journal deliberately has no FK to a purgeable snapshot.
 use super::memory_documents::phase2::fences;
 use crate::apps::knowledge::models::{
-	memory_documents::MemorySource, memory_records::MemoryRemoteReadGate,
+	memory_documents::{MemoryDocument, MemoryDocumentSource, MemorySource},
+	memory_records::MemoryRemoteReadGate,
 };
 use crate::{
 	Error, Result,
@@ -735,6 +736,7 @@ pub(crate) async fn index_at_revision(
 pub(crate) type Proof = (Option<String>, ProvenanceRef);
 
 /// Live thread-read requirement for a restricted Personal source (ADR 0242).
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Restriction {
 	/// Reader must currently be able to open every Thread in this non-empty set.
 	Threads(BTreeSet<Uuid>),
@@ -900,6 +902,69 @@ async fn memory_edit_restriction(
 	})
 }
 
+async fn personal_edit_owner_kinds(
+	tx: &mut Tx,
+	tenant: &str,
+	sources: &[MemorySource],
+) -> Result<HashMap<Uuid, BTreeSet<Option<String>>>> {
+	let edit_ids: Vec<Uuid> = sources
+		.iter()
+		.filter(|source| source.scope_kind == "personal" && source.source_kind == "memory_edit")
+		.map(|source| source.id)
+		.collect();
+	if edit_ids.is_empty() {
+		return Ok(HashMap::new());
+	}
+	let links = MemoryDocumentSource::objects()
+		.filter(MemoryDocumentSource::field_tenant().eq(tenant))
+		.filter(MemoryDocumentSource::field_source_id().is_in(edit_ids))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(FrameworkError::from)?;
+	let doc_ids: BTreeSet<Uuid> = links.iter().map(|link| link.document_id).collect();
+	if doc_ids.is_empty() {
+		return Ok(HashMap::new());
+	}
+	let docs: HashMap<Uuid, Option<String>> = MemoryDocument::objects()
+		.filter(MemoryDocument::field_tenant().eq(tenant))
+		.filter(MemoryDocument::field_id().is_in(doc_ids.into_iter().collect::<Vec<_>>()))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(FrameworkError::from)?
+		.into_iter()
+		.map(|doc| (doc.id, doc.owner_kind))
+		.collect();
+	let mut owners: HashMap<Uuid, BTreeSet<Option<String>>> = HashMap::new();
+	for link in links {
+		if let Some(owner_kind) = docs.get(&link.document_id) {
+			owners
+				.entry(link.source_id)
+				.or_default()
+				.insert(owner_kind.clone());
+		}
+	}
+	Ok(owners)
+}
+
+fn is_non_subject_personal_edit(
+	source: &MemorySource,
+	owners: &HashMap<Uuid, BTreeSet<Option<String>>>,
+) -> bool {
+	if source.scope_kind != "personal"
+		|| source.source_kind != "memory_edit"
+		|| source.metadata.0.get("publishable") == Some(&Value::Bool(true))
+	{
+		return false;
+	}
+	let Some(kinds) = owners.get(&source.id) else {
+		return false;
+	};
+	!kinds.is_empty()
+		&& kinds
+			.iter()
+			.all(|kind| matches!(kind.as_deref(), Some("remote_participant" | "duty")))
+}
+
 /// The sources among these that a person may use only while they can open
 /// certain Threads, with those Threads. Each writer of a source decides that;
 /// pre-retirement Personal rows without `restricted_threads` derive their
@@ -918,6 +983,7 @@ pub(crate) async fn restricted_threads(
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(FrameworkError::from)?;
+	let edit_owners = personal_edit_owner_kinds(&mut **tx, tenant, &sources).await?;
 	let mut restricted = Vec::new();
 	for source in sources {
 		let meta = &source.metadata.0;
@@ -936,9 +1002,15 @@ pub(crate) async fn restricted_threads(
 				restricted.push((source.id, restriction));
 				continue;
 			}
-			// Guard legacy `memory_edit` rows with `restricted_threads: null`
-			// whose Run had Drive prefix read dependencies (ADR 0242).
-			if source.scope_kind == "personal" && source.source_kind == "memory_edit" {
+			// Guard legacy subject-owned `memory_edit` rows with
+			// `restricted_threads: null` whose Run had Drive prefix read
+			// dependencies (ADR 0242). Remote-participant edits store the
+			// remote admission ID in `run_id` and intentionally keep
+			// `restricted_threads: null`.
+			if source.scope_kind == "personal"
+				&& source.source_kind == "memory_edit"
+				&& !is_non_subject_personal_edit(&source, &edit_owners)
+			{
 				match parse_optional_uuid_strict(meta.get("run_id")) {
 					Ok(Some(run_id)) => {
 						if run_thread_optional(&mut **tx, tenant, run_id)
@@ -965,6 +1037,9 @@ pub(crate) async fn restricted_threads(
 			continue;
 		}
 		if source.source_kind == "memory_edit" {
+			if is_non_subject_personal_edit(&source, &edit_owners) {
+				continue;
+			}
 			if meta.get("publishable") == Some(&Value::Bool(true)) {
 				match parse_optional_uuid_strict(meta.get("run_id")) {
 					Ok(Some(run_id)) => {

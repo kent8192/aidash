@@ -42,6 +42,16 @@ WITH RECURSIVE
     WHERE arr.resource_kind = 'drive_file'
       AND dv.run_id IS NOT NULL
     UNION
+    SELECT drr.tenant, drr.run_id, dv.run_id
+    FROM public.drive_run_reads AS drr
+    JOIN public.drive_entries AS de
+      ON de.tenant = drr.tenant AND de.id = drr.entry_id
+    JOIN public.drive_versions AS dv
+      ON dv.tenant = de.tenant
+     AND dv.drive_id = de.drive_id
+     AND dv.version = de.added_in_version
+    WHERE dv.run_id IS NOT NULL
+    UNION
     SELECT arr.tenant, arr.run_id, aro.run_id
     FROM public.authorization_run_reads AS arr
     JOIN public.authorization_run_outputs AS aro
@@ -49,6 +59,14 @@ WITH RECURSIVE
      AND aro.thread_id = arr.thread_id
      AND aro.resource_kind = arr.resource_kind
      AND aro.resource_id = arr.resource_id
+    UNION
+    SELECT drr.tenant, drr.run_id, aro.run_id
+    FROM public.drive_run_reads AS drr
+    JOIN public.authorization_run_outputs AS aro
+      ON aro.tenant = drr.tenant
+     AND aro.thread_id = drr.thread_id
+     AND aro.resource_kind = 'drive_file'
+     AND aro.resource_id = drr.entry_id
     UNION
     SELECT
       mdr.tenant,
@@ -87,22 +105,69 @@ WITH RECURSIVE
     JOIN tainted_runs AS tr
       ON tr.tenant = e.tenant AND tr.run_id = e.producer_run_id
   ),
+  -- Each `memory_edit` source originates at exactly one `(document_id, document_revision)`.
+  -- Production `memory_edit::persist` writes `source_key = '{run}:{doc}:{rev}`;
+  -- non-standard keys fall back to the earliest matching document revision.
+  edit_origins(tenant, source_id, document_id, document_revision) AS (
+    SELECT
+      s.tenant,
+      s.id,
+      CASE
+        WHEN s.source_key ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9]{1,18}$'
+          THEN split_part(s.source_key, ':', 2)::uuid
+        ELSE fallback.document_id
+      END AS document_id,
+      CASE
+        WHEN s.source_key ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9]{1,18}$'
+          THEN split_part(s.source_key, ':', 3)::bigint
+        ELSE fallback.document_revision
+      END AS document_revision
+    FROM public.memory_sources AS s
+    LEFT JOIN LATERAL (
+      SELECT mds.document_id, mds.document_revision
+      FROM public.memory_document_sources AS mds
+      WHERE mds.tenant = s.tenant
+        AND mds.source_id = s.id
+      ORDER BY
+        (mds.document_revision = s.source_revision) DESC,
+        mds.document_revision ASC,
+        (
+          SELECT count(*)
+          FROM public.memory_document_sources AS sibling
+          WHERE sibling.tenant = mds.tenant
+            AND sibling.document_id = mds.document_id
+            AND sibling.document_revision = mds.document_revision
+        ) ASC,
+        mds.document_id ASC
+      LIMIT 1
+    ) AS fallback
+      ON (
+        s.source_key ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9]{1,18}$'
+      ) IS NOT TRUE
+    WHERE s.source_kind = 'memory_edit'
+  ),
+  -- Direct edit ancestry: `child` inherited `parent` at `child`'s originating
+  -- revision (and strictly later revision when on the same document), or read
+  -- a document carrying `parent` during `child`'s Run. Never propagate backward
+  -- from a later revision into an earlier clean edit.
   edit_edges(tenant, child_source_id, parent_source_id) AS (
-    SELECT DISTINCT mds_child.tenant, mds_child.source_id, mds_parent.source_id
-    FROM public.memory_document_sources AS mds_child
-    JOIN public.memory_sources AS child_src
-      ON child_src.tenant = mds_child.tenant
-     AND child_src.id = mds_child.source_id
-     AND child_src.source_kind = 'memory_edit'
+    SELECT DISTINCT child_origin.tenant, child_origin.source_id, mds_parent.source_id
+    FROM edit_origins AS child_origin
     JOIN public.memory_document_sources AS mds_parent
-      ON mds_parent.tenant = mds_child.tenant
-     AND mds_parent.document_id = mds_child.document_id
-     AND mds_parent.document_revision <= mds_child.document_revision
-     AND mds_parent.source_id <> mds_child.source_id
-    JOIN public.memory_sources AS parent_src
-      ON parent_src.tenant = mds_parent.tenant
-     AND parent_src.id = mds_parent.source_id
-     AND parent_src.source_kind = 'memory_edit'
+      ON mds_parent.tenant = child_origin.tenant
+     AND mds_parent.document_id = child_origin.document_id
+     AND mds_parent.document_revision = child_origin.document_revision
+     AND mds_parent.source_id <> child_origin.source_id
+    JOIN edit_origins AS parent_origin
+      ON parent_origin.tenant = mds_parent.tenant
+     AND parent_origin.source_id = mds_parent.source_id
+    WHERE child_origin.document_id IS NOT NULL
+      AND child_origin.document_revision IS NOT NULL
+      AND (
+        parent_origin.document_id IS NULL
+        OR parent_origin.document_id <> child_origin.document_id
+        OR parent_origin.document_revision < child_origin.document_revision
+      )
     UNION
     SELECT DISTINCT
       child_src.tenant,
@@ -192,18 +257,20 @@ FROM (
       WHEN te_row.missing_run THEN '[]'::jsonb
       WHEN (s.metadata ? 'thread_id')
         AND jsonb_typeof(s.metadata->'thread_id') <> 'null'
-        AND NOT (
+        AND (
           jsonb_typeof(s.metadata->'thread_id') = 'string'
           AND (s.metadata->>'thread_id') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-        ) THEN '[]'::jsonb
+        ) IS NOT TRUE THEN '[]'::jsonb
       WHEN (s.metadata ? 'read_threads')
         AND jsonb_typeof(s.metadata->'read_threads') <> 'null'
         AND (
           jsonb_typeof(s.metadata->'read_threads') <> 'array'
           OR EXISTS (
             SELECT 1 FROM jsonb_array_elements(s.metadata->'read_threads') AS elem
-            WHERE jsonb_typeof(elem) <> 'string'
-               OR NOT ((elem #>> '{}') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+            WHERE (
+              jsonb_typeof(elem) = 'string'
+              AND (elem #>> '{}') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            ) IS NOT TRUE
           )
         ) THEN '[]'::jsonb
       ELSE COALESCE(
@@ -239,6 +306,14 @@ FROM (
               FROM public.authorization_run_reads AS arr
               WHERE arr.tenant = s.tenant
                 AND arr.run_id = CASE
+                  WHEN COALESCE(s.metadata->>'run_id', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                    THEN (s.metadata->>'run_id')::uuid
+                END
+              UNION
+              SELECT drr.thread_id AS tid
+              FROM public.drive_run_reads AS drr
+              WHERE drr.tenant = s.tenant
+                AND drr.run_id = CASE
                   WHEN COALESCE(s.metadata->>'run_id', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
                     THEN (s.metadata->>'run_id')::uuid
                 END
@@ -324,39 +399,71 @@ DROP TABLE pg_temp.aidash_tainted_edits;
 
 -- Backfill `restricted_threads: null` ONLY on Personal rows provably
 -- unrestricted by typed metadata (explicit `false`, clean `publishable: true`,
--- known non-Subject typed MemoryScope, or non-Run Drive source).
-UPDATE public.memory_sources
-SET metadata = metadata || '{"restricted_threads": null}'::jsonb
-WHERE scope_kind = 'personal'
-  AND jsonb_typeof(metadata) = 'object'
-  AND NOT (metadata ? 'restricted_threads')
+-- non-subject Personal `memory_edit`, known non-Subject typed MemoryScope, or
+-- non-Run Drive source).
+UPDATE public.memory_sources AS src
+SET metadata = src.metadata || '{"restricted_threads": null}'::jsonb
+WHERE src.scope_kind = 'personal'
+  AND jsonb_typeof(src.metadata) = 'object'
+  AND NOT (src.metadata ? 'restricted_threads')
   AND (
-    (source_kind = 'memory_edit' AND metadata->>'publishable' = 'true')
+    (src.source_kind = 'memory_edit' AND src.metadata->>'publishable' = 'true')
     OR (
-      metadata ? 'origin'
-      AND jsonb_typeof(metadata->'origin') = 'object'
+      src.source_kind = 'memory_edit'
+      AND src.metadata->>'publishable' IS DISTINCT FROM 'true'
+      AND EXISTS (
+        SELECT 1
+        FROM public.memory_document_sources AS mds
+        JOIN public.memory_documents AS md
+          ON md.tenant = mds.tenant AND md.id = mds.document_id
+        WHERE mds.tenant = src.tenant
+          AND mds.source_id = src.id
+          AND md.owner_kind IN ('remote_participant', 'duty')
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM public.memory_document_sources AS mds
+        JOIN public.memory_documents AS md
+          ON md.tenant = mds.tenant AND md.id = mds.document_id
+        WHERE mds.tenant = src.tenant
+          AND mds.source_id = src.id
+          AND (md.owner_kind IS NULL OR md.owner_kind NOT IN ('remote_participant', 'duty'))
+      )
+    )
+    OR (
+      src.metadata ? 'origin'
+      AND jsonb_typeof(src.metadata->'origin') = 'object'
       AND (
-        COALESCE(metadata #>> '{origin,third_party_restricted}', metadata->>'third_party_restricted') = 'false'
+        COALESCE(src.metadata #>> '{origin,third_party_restricted}', src.metadata->>'third_party_restricted') = 'false'
         OR (
-          metadata #> '{origin,scope}' = '"tenant"'::jsonb
+          src.metadata #> '{origin,scope}' = '"tenant"'::jsonb
           OR (
-            jsonb_typeof(metadata #> '{origin,scope}') = 'object'
-            AND jsonb_typeof(metadata #> '{origin,scope,node}') = 'string'
+            jsonb_typeof(src.metadata #> '{origin,scope}') = 'object'
+            AND jsonb_typeof(src.metadata #> '{origin,scope,node}') = 'string'
+            AND length(src.metadata #>> '{origin,scope,node}') > 0
           )
           OR (
-            jsonb_typeof(metadata #> '{origin,scope}') = 'object'
-            AND jsonb_typeof(metadata #> '{origin,scope,personal}') = 'object'
+            jsonb_typeof(src.metadata #> '{origin,scope}') = 'object'
+            AND jsonb_typeof(src.metadata #> '{origin,scope,personal}') = 'object'
             AND (
-              jsonb_typeof(metadata #> '{origin,scope,personal,duty}') = 'object'
-              OR jsonb_typeof(metadata #> '{origin,scope,personal,remote_participant}') = 'object'
+              (
+                jsonb_typeof(src.metadata #> '{origin,scope,personal,duty}') = 'object'
+                AND COALESCE(src.metadata #>> '{origin,scope,personal,duty,duty_id}', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                AND jsonb_typeof(src.metadata #> '{origin,scope,personal,duty,thread_generation}') = 'number'
+              )
+              OR (
+                jsonb_typeof(src.metadata #> '{origin,scope,personal,remote_participant}') = 'object'
+                AND jsonb_typeof(src.metadata #> '{origin,scope,personal,remote_participant,home_node}') = 'string'
+                AND jsonb_typeof(src.metadata #> '{origin,scope,personal,remote_participant,participant}') = 'string'
+              )
             )
           )
         )
         OR (
-          source_kind = 'drive'
+          src.source_kind = 'drive'
           AND (
-            NOT (metadata->'origin' ? 'origin_run_id')
-            OR jsonb_typeof(metadata #> '{origin,origin_run_id}') = 'null'
+            NOT (src.metadata->'origin' ? 'origin_run_id')
+            OR jsonb_typeof(src.metadata #> '{origin,origin_run_id}') = 'null'
           )
         )
       )
@@ -375,18 +482,20 @@ FROM (
     CASE
       WHEN (s.metadata ? 'thread_id')
         AND jsonb_typeof(s.metadata->'thread_id') <> 'null'
-        AND NOT (
+        AND (
           jsonb_typeof(s.metadata->'thread_id') = 'string'
           AND (s.metadata->>'thread_id') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-        ) THEN '[]'::jsonb
+        ) IS NOT TRUE THEN '[]'::jsonb
       WHEN (s.metadata ? 'read_threads')
         AND jsonb_typeof(s.metadata->'read_threads') <> 'null'
         AND (
           jsonb_typeof(s.metadata->'read_threads') <> 'array'
           OR EXISTS (
             SELECT 1 FROM jsonb_array_elements(s.metadata->'read_threads') AS elem
-            WHERE jsonb_typeof(elem) <> 'string'
-               OR NOT ((elem #>> '{}') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+            WHERE (
+              jsonb_typeof(elem) = 'string'
+              AND (elem #>> '{}') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            ) IS NOT TRUE
           )
         ) THEN '[]'::jsonb
       ELSE COALESCE(
@@ -436,19 +545,19 @@ FROM (
     s.tenant,
     s.id,
     CASE
-      WHEN NOT (
+      WHEN (
         jsonb_typeof(s.metadata->'origin') = 'object'
         AND jsonb_typeof(s.metadata #> '{origin,scope}') = 'object'
         AND jsonb_typeof(s.metadata #> '{origin,scope,personal}') = 'object'
         AND jsonb_typeof(s.metadata #> '{origin,scope,personal,subject}') = 'string'
         AND length(s.metadata #>> '{origin,scope,personal,subject}') > 0
-      ) THEN '[]'::jsonb
+      ) IS NOT TRUE THEN '[]'::jsonb
       WHEN (s.metadata ? 'thread_id')
         AND jsonb_typeof(s.metadata->'thread_id') <> 'null'
-        AND NOT (
+        AND (
           jsonb_typeof(s.metadata->'thread_id') = 'string'
           AND (s.metadata->>'thread_id') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-        ) THEN '[]'::jsonb
+        ) IS NOT TRUE THEN '[]'::jsonb
       WHEN (s.metadata->'origin' ? 'origin_run_id')
         AND jsonb_typeof(s.metadata #> '{origin,origin_run_id}') <> 'null'
         AND NOT EXISTS (
@@ -485,6 +594,15 @@ FROM (
               FROM public.authorization_run_reads AS arr
               WHERE arr.tenant = s.tenant
                 AND arr.run_id = CASE
+                  WHEN jsonb_typeof(s.metadata #> '{origin,origin_run_id}') = 'string'
+                    AND (s.metadata #>> '{origin,origin_run_id}') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                    THEN (s.metadata #>> '{origin,origin_run_id}')::uuid
+                END
+              UNION
+              SELECT drr.thread_id AS tid
+              FROM public.drive_run_reads AS drr
+              WHERE drr.tenant = s.tenant
+                AND drr.run_id = CASE
                   WHEN jsonb_typeof(s.metadata #> '{origin,origin_run_id}') = 'string'
                     AND (s.metadata #>> '{origin,origin_run_id}') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
                     THEN (s.metadata #>> '{origin,origin_run_id}')::uuid

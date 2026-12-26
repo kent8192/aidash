@@ -876,3 +876,138 @@ async fn legacy_personal_sources_without_restricted_threads_follow_thread_read_a
 	.unwrap();
 	assert_eq!((revoked, rebuild), (true, Some(true)));
 }
+
+/// Remote-participant `memory_edit` rows store the remote admission ID in
+/// `run_id` with `restricted_threads: null` because the document owner is not a
+/// local subject. `LiveSources` must keep those remote-participant edits
+/// readable while still failing closed on subject-owned edits whose local Run
+/// record is missing.
+#[rstest]
+#[tokio::test]
+async fn remote_participant_memory_edit_with_admission_run_stays_readable(
+	#[future] database: DatabaseFixture,
+) {
+	let f = Fixture::new(database.await).await;
+	let remote_admission = Uuid::new_v4();
+	let missing_local_run = Uuid::new_v4();
+
+	// Remote-participant Personal document edited under a remote admission ID
+	// (no local `task_executions` row) with `restricted_threads: null`.
+	let remote_doc = f
+		.document(9, "topics/remote-participant-edit.md", "remote text")
+		.await;
+	sqlx::query(
+		"UPDATE memory_documents
+		 SET scope_kind='personal', owner_kind='remote_participant', owner_id='participant-1', home_node='aidash://home/node-a'
+		 WHERE id=$1",
+	)
+	.bind(remote_doc)
+	.execute(f.driver())
+	.await
+	.unwrap();
+	let remote_source = Uuid::new_v4();
+	sqlx::query(
+		"INSERT INTO memory_sources(id,tenant,source_kind,source_key,source_revision,scope_kind,status,do_not_relearn,fence_epoch,metadata)
+		 VALUES ($1,'acme','memory_edit',$2,1,'personal','complete',false,0,$3)",
+	)
+	.bind(remote_source)
+	.bind(format!("{remote_admission}:{remote_doc}:1"))
+	.bind(json!({
+		"run_id": remote_admission,
+		"thread_id": f.thread,
+		"owner_subject": "reader",
+		"node": null,
+		"publishable": false,
+		"drive_entries": [],
+		"read_threads": [],
+		"restricted_threads": null
+	}))
+	.execute(f.driver())
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO memory_document_sources(id,tenant,document_id,document_revision,source_id,source_revision)
+		 VALUES ($1,'acme',$2,1,$3,1)",
+	)
+	.bind(Uuid::new_v4())
+	.bind(remote_doc)
+	.bind(remote_source)
+	.execute(f.driver())
+	.await
+	.unwrap();
+
+	// Subject-owned Personal document with `restricted_threads: null` and a
+	// missing local Run must still fail closed as `Unrecoverable`.
+	let subject_doc = f
+		.document(10, "topics/subject-missing-run-edit.md", "subject text")
+		.await;
+	sqlx::query(
+		"UPDATE memory_documents
+		 SET scope_kind='personal', owner_kind='subject', owner_id='reader'
+		 WHERE id=$1",
+	)
+	.bind(subject_doc)
+	.execute(f.driver())
+	.await
+	.unwrap();
+	let subject_source = Uuid::new_v4();
+	sqlx::query(
+		"INSERT INTO memory_sources(id,tenant,source_kind,source_key,source_revision,scope_kind,status,do_not_relearn,fence_epoch,metadata)
+		 VALUES ($1,'acme','memory_edit',$2,1,'personal','complete',false,0,$3)",
+	)
+	.bind(subject_source)
+	.bind(format!("{missing_local_run}:{subject_doc}:1"))
+	.bind(json!({
+		"run_id": missing_local_run,
+		"thread_id": f.thread,
+		"owner_subject": "reader",
+		"node": null,
+		"publishable": false,
+		"drive_entries": [],
+		"read_threads": [],
+		"restricted_threads": null
+	}))
+	.execute(f.driver())
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO memory_document_sources(id,tenant,document_id,document_revision,source_id,source_revision)
+		 VALUES ($1,'acme',$2,1,$3,1)",
+	)
+	.bind(Uuid::new_v4())
+	.bind(subject_doc)
+	.bind(subject_source)
+	.execute(f.driver())
+	.await
+	.unwrap();
+
+	let mut tx = f
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	let restrictions = crate::apps::knowledge::repositories::memory_lookup::restricted_threads(
+		&mut tx,
+		"acme",
+		std::collections::BTreeSet::from([remote_source, subject_source]),
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(
+		restrictions,
+		vec![(
+			subject_source,
+			crate::apps::knowledge::repositories::memory_lookup::Restriction::Unrecoverable
+		)]
+	);
+	assert!(matches!(
+		f.lookup(
+			"memory_read",
+			json!({"scope":"personal","path":"topics/subject-missing-run-edit.md"})
+		)
+		.await,
+		Err(Error::ForbiddenBecause(_))
+	));
+}

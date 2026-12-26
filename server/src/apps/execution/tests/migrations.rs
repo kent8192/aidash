@@ -11180,12 +11180,20 @@ async fn retired_memory_closeout_upgrades_already_migrated_database_and_repairs_
 
 	let home_thread = Uuid::parse_str("00000000-0000-0000-0000-000000000301").unwrap();
 	let read_thread = Uuid::parse_str("00000000-0000-0000-0000-000000000302").unwrap();
+	let drive_read_thread = Uuid::parse_str("00000000-0000-0000-0000-000000000309").unwrap();
 	let src_valid = Uuid::parse_str("00000000-0000-0000-0000-000000000311").unwrap();
 	let src_malformed_edit = Uuid::parse_str("00000000-0000-0000-0000-000000000312").unwrap();
 	let src_malformed_scope = Uuid::parse_str("00000000-0000-0000-0000-000000000313").unwrap();
 	let src_prefix_personal = Uuid::parse_str("00000000-0000-0000-0000-000000000314").unwrap();
 	let src_prefix_shared = Uuid::parse_str("00000000-0000-0000-0000-000000000315").unwrap();
+	let src_drive_read_shared = Uuid::parse_str("00000000-0000-0000-0000-000000000316").unwrap();
+	let src_clean_ancestor = Uuid::parse_str("00000000-0000-0000-0000-000000000317").unwrap();
+	let src_tainted_rev2 = Uuid::parse_str("00000000-0000-0000-0000-000000000318").unwrap();
+	let src_descendant_rev3 = Uuid::parse_str("00000000-0000-0000-0000-000000000319").unwrap();
 	let doc_shared = Uuid::parse_str("00000000-0000-0000-0000-000000000322").unwrap();
+	let doc_drive_read_shared = Uuid::parse_str("00000000-0000-0000-0000-000000000323").unwrap();
+	let doc_lineage = Uuid::parse_str("00000000-0000-0000-0000-000000000324").unwrap();
+	let doc_clean_consumer = Uuid::parse_str("00000000-0000-0000-0000-000000000325").unwrap();
 
 	sqlx::raw_sql(RETIRED_MEMORY_UPGRADE_ROWS)
 		.execute(&pool)
@@ -11241,7 +11249,8 @@ async fn retired_memory_closeout_upgrades_already_migrated_database_and_repairs_
 		);
 	}
 
-	// Pre-cutover Drive-prefix Personal edit is reclassified as non-publishable with restricted_threads.
+	// Pre-cutover Drive-prefix Personal edit is reclassified as non-publishable with restricted_threads
+	// including Threads recorded in `drive_run_reads`.
 	let prefix_personal: Value =
 		sqlx::query_scalar("SELECT metadata FROM memory_sources WHERE id = $1")
 			.bind(src_prefix_personal)
@@ -11251,25 +11260,62 @@ async fn retired_memory_closeout_upgrades_already_migrated_database_and_repairs_
 	assert_eq!(prefix_personal["publishable"], json!(false));
 	assert_eq!(
 		prefix_personal["restricted_threads"],
-		json!([home_thread.to_string()])
+		json!([home_thread.to_string(), drive_read_thread.to_string()])
 	);
 
-	// Pre-cutover Drive-prefix shared edit and its shared document are withdrawn and queued for rebuild.
-	let (shared_status, shared_dnr): (String, bool) =
+	// Pre-cutover Drive-prefix shared edit, edits whose Run consumed a tainted
+	// Drive file via `drive_run_reads`, and transitive descendant edits on the
+	// same document are withdrawn and their shared documents queued for rebuild.
+	for src_id in [
+		src_prefix_shared,
+		src_drive_read_shared,
+		src_tainted_rev2,
+		src_descendant_rev3,
+	] {
+		let (shared_status, shared_dnr): (String, bool) =
+			sqlx::query_as("SELECT status, do_not_relearn FROM memory_sources WHERE id = $1")
+				.bind(src_id)
+				.fetch_one(&pool)
+				.await
+				.unwrap();
+		assert_eq!(
+			(shared_status.as_str(), shared_dnr),
+			("revoked", true),
+			"tainted shared edit {src_id} must be revoked"
+		);
+	}
+	for doc_id in [doc_shared, doc_drive_read_shared, doc_lineage] {
+		let (doc_revoked, doc_rebuild): (bool, Option<bool>) = sqlx::query_as(
+			"SELECT revoked, (metadata->>'rebuild')::boolean FROM memory_documents WHERE id = $1",
+		)
+		.bind(doc_id)
+		.fetch_one(&pool)
+		.await
+		.unwrap();
+		assert_eq!(
+			(doc_revoked, doc_rebuild),
+			(true, Some(true)),
+			"shared document {doc_id} must be revoked and queued for rebuild"
+		);
+	}
+
+	// An earlier clean shared edit on the same document (rev 1) must NOT be
+	// retroactively tainted by a later tainted edit (rev 2), and another shared
+	// document depending only on that clean edit must remain intact.
+	let (clean_status, clean_dnr): (String, bool) =
 		sqlx::query_as("SELECT status, do_not_relearn FROM memory_sources WHERE id = $1")
-			.bind(src_prefix_shared)
+			.bind(src_clean_ancestor)
 			.fetch_one(&pool)
 			.await
 			.unwrap();
-	assert_eq!((shared_status.as_str(), shared_dnr), ("revoked", true));
-	let (doc_revoked, doc_rebuild): (bool, Option<bool>) = sqlx::query_as(
-		"SELECT revoked, (metadata->>'rebuild')::boolean FROM memory_documents WHERE id = $1",
-	)
-	.bind(doc_shared)
-	.fetch_one(&pool)
-	.await
-	.unwrap();
-	assert_eq!((doc_revoked, doc_rebuild), (true, Some(true)));
+	assert_eq!((clean_status.as_str(), clean_dnr), ("complete", false));
+	let clean_doc_revoked: bool =
+		sqlx::query_scalar("SELECT revoked FROM memory_documents WHERE id = $1")
+			.bind(doc_clean_consumer)
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert!(!clean_doc_revoked);
 
 	// Deleting the read Thread (distinct from home Thread) matches the
 	// migrated `restricted_threads` containment predicate used by
