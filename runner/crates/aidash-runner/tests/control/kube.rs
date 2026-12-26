@@ -95,6 +95,10 @@ pub struct Cluster {
 	pub interactive_permission: Arc<AtomicBool>,
 	pub received_permission_answers: Arc<Mutex<Vec<String>>>,
 	pub incompatible_peer: Option<&'static str>,
+	/// Enforce exact `(pod_uid, container_name, container_id, area_id, epoch, image)`
+	/// match against the latest admitted `v2_limits` identity on `terminate` (like real NodeGuard).
+	pub strict_guard_identity: Arc<AtomicBool>,
+	admitted_guards: Arc<Mutex<HashMap<String, Value>>>,
 	/// Override the helper manifest returned by `aidash-pod-helper manifest`.
 	pub helper_manifest: Arc<Mutex<Option<Value>>>,
 	/// Fail `aidash-pod-helper manifest` as a transient RPC outage.
@@ -675,7 +679,15 @@ impl KubeTransport for Cluster {
 			}
 			self.guard_requests.lock().unwrap().push(payload.clone());
 			match payload["action"].as_str() {
-				Some("v2_limits") => json!({"host_tasks":448,"guest_processes":128,"swap_bytes":0}),
+				Some("v2_limits") => {
+					if let Some(uid) = payload["pod_uid"].as_str() {
+						self.admitted_guards
+							.lock()
+							.unwrap()
+							.insert(uid.to_owned(), payload.clone());
+					}
+					json!({"host_tasks":448,"guest_processes":128,"swap_bytes":0})
+				}
 				Some("v2_ready") => {
 					let mut pods = self.pods.lock().unwrap();
 					if let Some(pod) = pods.get_mut(payload["pod_name"].as_str().unwrap()) {
@@ -687,6 +699,12 @@ impl KubeTransport for Cluster {
 					json!({"capacity_bytes":4294967296_u64,"used_bytes":1073741824_u64,"available_bytes":3221225472_u64})
 				}
 				Some("limits") => {
+					if let Some(uid) = payload["pod_uid"].as_str() {
+						self.admitted_guards
+							.lock()
+							.unwrap()
+							.insert(uid.to_owned(), payload.clone());
+					}
 					payload["swap_bytes"] = json!(0);
 					payload
 				}
@@ -695,7 +713,28 @@ impl KubeTransport for Cluster {
 					payload
 				}
 				Some("read") => json!({"data":"MS4w"}),
-				Some("terminate") => json!({"termination_confirmed":true}),
+				Some("terminate") => {
+					if self.strict_guard_identity.load(Ordering::SeqCst) {
+						let confirmed = payload["pod_uid"]
+							.as_str()
+							.and_then(|uid| self.admitted_guards.lock().unwrap().get(uid).cloned())
+							.is_some_and(|admitted| {
+								[
+									"pod_uid",
+									"container_name",
+									"container_id",
+									"area_id",
+									"epoch",
+									"image",
+								]
+								.iter()
+								.all(|k| admitted[k] == payload[k])
+							});
+						json!({"termination_confirmed": confirmed})
+					} else {
+						json!({"termination_confirmed":true})
+					}
+				}
 				_ => json!({}),
 			}
 		} else if r.command.get(1).is_some_and(|s| s == "supervise") {

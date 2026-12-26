@@ -425,24 +425,59 @@ impl Controller {
 			.join("execution-v2-guards")
 			.join(format!("{key}.json"))
 	}
-	/// Immutable positive termination-proof marker for one exact Pod UID.
-	/// Kept separate from `guard_file` so a concurrent binding save can never
-	/// downgrade a confirmed stop proof back to `false`.
-	fn guard_terminated_file(&self, uid: &str) -> PathBuf {
-		let key = hex::encode(Sha256::digest(uid.as_bytes()));
+	fn guard_phase(guard: &Value) -> u8 {
+		match guard["container_name"].as_str() {
+			Some("execution") => 2,
+			Some("helpers") => 1,
+			_ => 0,
+		}
+	}
+	fn guard_identity_matches(a: &Value, b: &Value) -> bool {
+		a["pod_uid"].as_str().is_some_and(|u| !u.is_empty())
+			&& a["pod_uid"] == b["pod_uid"]
+			&& a["container_name"] == b["container_name"]
+			&& a["container_id"] == b["container_id"]
+	}
+	/// Immutable positive termination-proof marker keyed by exact physical
+	/// container identity `(uid, container_name, container_id)` so neither a
+	/// concurrent stale binding save nor an earlier init-phase proof can ever
+	/// downgrade or spoof the execution container's stop proof.
+	fn guard_terminated_file(&self, uid: &str, guard: &Value) -> PathBuf {
+		let container_name = guard["container_name"].as_str().unwrap_or("");
+		let container_id = guard["container_id"].as_str().unwrap_or("");
+		let mut hasher = Sha256::new();
+		hasher.update(uid.as_bytes());
+		hasher.update(b"\0");
+		hasher.update(container_name.as_bytes());
+		hasher.update(b"\0");
+		hasher.update(container_id.as_bytes());
+		let key = hex::encode(hasher.finalize());
 		self.root
 			.join("execution-v2-guards")
 			.join(format!("{key}.terminated.json"))
 	}
-	/// Record the node-guard binding and monotonic termination-proof marker for
-	/// one exact Pod UID so same-name replacements, concurrent preserves, and
-	/// restarts cannot erase or downgrade it.
+	/// Record the node-guard binding (advancing monotonically across
+	/// `helpers` -> `execution`) and, when `terminated == true`, the disjoint
+	/// immutable termination-proof marker for that exact physical container
+	/// identity.
 	fn save_pod_guard(&self, uid: &str, guard: &Value, terminated: bool) -> Reply<()> {
 		if uid.is_empty() || guard["pod_uid"] != uid {
 			return Ok(());
 		}
 		let binding_path = self.guard_file(uid);
-		if !binding_path.try_exists().map_err(|_| unavailable())? {
+		let should_write_binding = if binding_path.try_exists().map_err(|_| unavailable())? {
+			match read(&binding_path) {
+				Ok(existing)
+					if existing["pod_uid"] == uid && existing["guard"]["pod_uid"] == uid =>
+				{
+					Self::guard_phase(guard) > Self::guard_phase(&existing["guard"])
+				}
+				_ => true,
+			}
+		} else {
+			true
+		};
+		if should_write_binding {
 			save(
 				&binding_path,
 				&json!({
@@ -453,12 +488,14 @@ impl Controller {
 			.map_err(unwritten)?;
 		}
 		if terminated {
-			let proof_path = self.guard_terminated_file(uid);
+			let proof_path = self.guard_terminated_file(uid, guard);
 			if !proof_path.try_exists().map_err(|_| unavailable())? {
 				save(
 					&proof_path,
 					&json!({
 						"pod_uid": uid,
+						"container_name": guard["container_name"],
+						"container_id": guard["container_id"],
 						"terminated": true,
 					}),
 				)
@@ -475,40 +512,66 @@ impl Controller {
 		}
 		Ok(())
 	}
-	/// Look up the guard binding and durable stop proof for an exact Pod UID,
-	/// preferring the per-UID journal and immutable termination marker, and
-	/// falling back to `space_file(pod)` only when both `pod_uid` and
-	/// `guard.pod_uid` match `uid`.
+	/// Look up the highest-phase guard binding (`execution` over `helpers`) and
+	/// durable stop proof bound to that exact physical container identity for
+	/// Pod `uid`.
 	fn read_pod_guard(&self, pod: &str, uid: &str) -> Reply<Option<(Value, bool)>> {
 		if uid.is_empty() {
 			return Ok(None);
 		}
-		let proof_path = self.guard_terminated_file(uid);
+		let archived = {
+			let path = self.guard_file(uid);
+			if path.try_exists().map_err(|_| unavailable())? {
+				let entry = read(&path).map_err(|_| unavailable())?;
+				if entry["pod_uid"] == uid && entry["guard"]["pod_uid"] == uid {
+					Some((entry["guard"].clone(), entry["terminated"] == true))
+				} else {
+					None
+				}
+			} else {
+				None
+			}
+		};
+		let from_space = {
+			let space_path = self.space_file(pod);
+			if space_path.try_exists().map_err(|_| unavailable())? {
+				let state = read(&space_path).map_err(|_| unavailable())?;
+				if state["pod_uid"] == uid && state["guard"]["pod_uid"] == uid {
+					Some((state["guard"].clone(), state["guard_terminated"] == true))
+				} else {
+					None
+				}
+			} else {
+				None
+			}
+		};
+		let chosen = match (&archived, &from_space) {
+			(Some((a, _)), Some((s, _))) => {
+				if Self::guard_phase(s) > Self::guard_phase(a) {
+					s.clone()
+				} else {
+					a.clone()
+				}
+			}
+			(Some((a, _)), None) => a.clone(),
+			(None, Some((s, _))) => s.clone(),
+			(None, None) => return Ok(None),
+		};
+		let proof_path = self.guard_terminated_file(uid, &chosen);
 		let marked_terminated = proof_path.try_exists().map_err(|_| unavailable())?
-			&& read(&proof_path)
-				.map_err(|_| unavailable())
-				.is_ok_and(|p| p["pod_uid"] == uid && p["terminated"] == true);
-		let path = self.guard_file(uid);
-		if path.try_exists().map_err(|_| unavailable())? {
-			let entry = read(&path).map_err(|_| unavailable())?;
-			if entry["pod_uid"] == uid && entry["guard"]["pod_uid"] == uid {
-				return Ok(Some((
-					entry["guard"].clone(),
-					marked_terminated || entry["terminated"] == true,
-				)));
-			}
-		}
-		let space_path = self.space_file(pod);
-		if space_path.try_exists().map_err(|_| unavailable())? {
-			let state = read(&space_path).map_err(|_| unavailable())?;
-			if state["pod_uid"] == uid && state["guard"]["pod_uid"] == uid {
-				return Ok(Some((
-					state["guard"].clone(),
-					marked_terminated || state["guard_terminated"] == true,
-				)));
-			}
-		}
-		Ok(None)
+			&& read(&proof_path).map_err(|_| unavailable()).is_ok_and(|p| {
+				p["terminated"] == true && Self::guard_identity_matches(&p, &chosen)
+			});
+		let inline_archived = archived
+			.as_ref()
+			.is_some_and(|(g, t)| *t && Self::guard_identity_matches(g, &chosen));
+		let inline_space = from_space
+			.as_ref()
+			.is_some_and(|(g, t)| *t && Self::guard_identity_matches(g, &chosen));
+		Ok(Some((
+			chosen,
+			marked_terminated || inline_archived || inline_space,
+		)))
 	}
 	pub(crate) fn records(&self) -> Reply<Vec<Value>> {
 		let dir = self.root.join("execution-v2");
@@ -2369,6 +2432,8 @@ mod tests {
 				let req: Value = serde_json::from_slice(&r.input).unwrap();
 				assert_eq!(req["action"], "terminate");
 				assert_eq!(req["pod_uid"], "old-uid");
+				assert_eq!(req["container_name"], "execution");
+				assert_eq!(req["container_id"], "cid-exec");
 				Execution {
 					stdout: Output {
 						data: serde_json::to_vec(&json!({"termination_confirmed": true})).unwrap(),
@@ -2423,13 +2488,35 @@ mod tests {
 		);
 		let scope = controller.execution_scope(&body).unwrap();
 
-		// Seed old-UID space record (with terminated=false) and two active old commands
-		// plus one active replacement-UID command.
+		// Seed an init-phase (`helpers`) binding (and even a prior init-phase
+		// termination proof) followed by the Running `execution` binding:
+		// `save_pod_guard` must advance monotonically from `helpers` -> `execution`,
+		// a stale `helpers` preserve must not revert it, and an init-phase proof
+		// must NOT satisfy termination for the `execution` container.
+		let init_guard = json!({
+			"pod_uid": "old-uid",
+			"cluster_node": "node-a",
+			"container_name": "helpers",
+			"container_id": "cid-init",
+		});
+		scope.save_pod_guard("old-uid", &init_guard, true).unwrap();
 		let old_guard = json!({
 			"pod_uid": "old-uid",
 			"cluster_node": "node-a",
-			"container_id": "cid-old",
+			"container_name": "execution",
+			"container_id": "cid-exec",
 		});
+		scope.save_pod_guard("old-uid", &old_guard, false).unwrap();
+		// Stale helpers preserve cannot revert execution binding or spoof proof.
+		scope.save_pod_guard("old-uid", &init_guard, false).unwrap();
+		let (active_guard, active_terminated) =
+			scope.read_pod_guard(&pname, "old-uid").unwrap().unwrap();
+		assert_eq!(active_guard["container_name"], "execution");
+		assert_eq!(active_guard["container_id"], "cid-exec");
+		assert!(
+			!active_terminated,
+			"helpers init proof must not satisfy execution container termination"
+		);
 		let space_path = scope.space_file(&pname);
 		let old_space = json!({
 			"scratch_space_id": allocation(&body).unwrap(),

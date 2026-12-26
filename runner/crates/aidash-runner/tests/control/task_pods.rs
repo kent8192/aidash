@@ -687,6 +687,101 @@ async fn reused_admitted_helper_missing_stop_command_persists_incompatibility_an
 }
 
 #[tokio::test]
+async fn init_to_execution_guard_transition_uses_execution_identity_across_loss_and_restart() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	// Exercise the real init-wait (`helpers`, cid="b"*64) -> Running (`execution`,
+	// cid="a"*64) admission path with strict NodeGuard identity checking.
+	cluster.init_phase.store(true, Ordering::SeqCst);
+	cluster.strict_guard_identity.store(true, Ordering::SeqCst);
+	let server = Server::start(&cluster, root.path()).await;
+
+	let ensure = request("pod_ensure");
+	let ensured = accepted(&server, &ensure).await;
+	let name = ensured["pod"].as_str().unwrap().to_owned();
+	let old_pod = cluster.pod(&name).unwrap();
+	let old_uid = old_pod.metadata.uid.clone().expect("old Pod UID");
+
+	// Confirm both `helpers` (init) and `execution` (running) v2_limits were recorded
+	// with distinct container IDs for this exact Pod UID.
+	let limits_containers: Vec<(String, String)> = cluster
+		.guard_requests
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|r| r["action"] == "v2_limits" && r["pod_uid"] == old_uid)
+		.map(|r| {
+			(
+				r["container_name"].as_str().unwrap().to_owned(),
+				r["container_id"].as_str().unwrap().to_owned(),
+			)
+		})
+		.collect();
+	assert_eq!(
+		limits_containers,
+		vec![
+			("helpers".to_owned(), "b".repeat(64)),
+			("execution".to_owned(), "a".repeat(64)),
+		]
+	);
+
+	let op_old = Uuid::new_v4().to_string();
+	let mut bg = request("command_submit");
+	bg["body"]["operation_id"] = json!(op_old);
+	bg["body"]["background"] = json!(true);
+	bg["body"]["timeout_seconds"] = json!(600);
+	assert_eq!(accepted(&server, &bg).await["status"], "running");
+
+	// Lose API Pod and create a same-name replacement Pod with a new UID.
+	cluster.init_phase.store(false, Ordering::SeqCst);
+	cluster.evict(&name);
+	let replacement = cluster.create(&old_pod).await.unwrap();
+	assert_ne!(replacement.metadata.uid.as_deref(), Some(old_uid.as_str()));
+
+	// Lifecycle stop during guard outage deletes the replacement while preserving
+	// the execution-phase binding across Runner restart.
+	cluster.lose_guard.store(true, Ordering::SeqCst);
+	let (status, outage) = send(&server, &request("pod_stop")).await;
+	assert_eq!(status, 503, "{outage}");
+	assert_eq!(outage["code"], "pod_unavailable", "{outage}");
+	server.shutdown().await;
+
+	// Restore the node guard before restart and confirm exact execution-container
+	// identity (`container_name == "execution"`, `container_id == "a"*64`) is sent
+	// to NodeGuard (either during startup recovery or on query) and settles `op_old`.
+	cluster.guard_requests.lock().unwrap().clear();
+	cluster.lose_guard.store(false, Ordering::SeqCst);
+	let server = Server::start(&cluster, root.path()).await;
+	let mut bg_ended = request("command_result");
+	bg_ended["path"] = json!(format!(
+		"/v3/tasks/{}/background/ended",
+		ensure["body"]["placement"]["task_id"].as_str().unwrap()
+	));
+	bg_ended["body"] = json!({
+		"placement": ensure["body"]["placement"],
+		"lease_expires_at": bg_ended["body"]["lease_expires_at"],
+		"operation_id": op_old,
+		"scratch_space_id": ensure["body"]["scratch_space_id"],
+		"run_id": bg["body"]["run_id"],
+		"pod_uid": null,
+	});
+	assert_eq!(accepted(&server, &bg_ended).await["ended"], true);
+
+	let term_reqs: Vec<Value> = cluster
+		.guard_requests
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|r| r["action"] == "terminate" && r["pod_uid"] == old_uid)
+		.cloned()
+		.collect();
+	assert_eq!(term_reqs.len(), 1);
+	assert_eq!(term_reqs[0]["pod_uid"], json!(old_uid));
+	assert_eq!(term_reqs[0]["container_name"], json!("execution"));
+	assert_eq!(term_reqs[0]["container_id"], json!("a".repeat(64)));
+}
+
+#[tokio::test]
 async fn the_monitor_stops_neither_an_idle_nor_an_unknown_pod() {
 	let cluster = Cluster::default();
 	let elsewhere = tempfile::tempdir().unwrap();
