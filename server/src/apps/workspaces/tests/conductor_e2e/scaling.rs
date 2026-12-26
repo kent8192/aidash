@@ -8,10 +8,14 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use super::*;
 use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
+use reinhardt::query::{Alias, Expr, Query};
 use std::collections::BTreeMap;
 
 #[path = "scaling/expansion.rs"]
 mod expansion;
+
+#[path = "scaling/pilot.rs"]
+mod pilot;
 
 #[path = "scaling/publication.rs"]
 mod publication;
@@ -74,6 +78,12 @@ fn item_of(text: &str) -> Option<String> {
 fn serve(plan: Shared) -> impl FnMut(&Value) -> Option<Value> + Send + 'static {
 	let mut collected = 0;
 	move |body| {
+		// Reads the harness requires must not use up a scripted Conductor turn.
+		if let Some(reply) =
+			required_read(body).or_else(|| catch_up_reply(body, "Waiting for the items."))
+		{
+			return Some(reply);
+		}
 		let text = body.to_string();
 		// The queue's outgoing Pass wakes a separate Participant. Its notice
 		// quotes the Item ID but this is not another item model response.
@@ -130,6 +140,45 @@ async fn open_queue_with(
 	limit: Option<u32>,
 	plan: Plan,
 ) -> (Scenario, Shared) {
+	open_queue_pinned(fixture, doc, limit, plan, None).await
+}
+
+/// `open_queue_with`, with the Conductor pinned at `conductor` when given.
+async fn open_queue_pinned(
+	fixture: &common::ApplicationFixture,
+	doc: Value,
+	limit: Option<u32>,
+	plan: Plan,
+	conductor: Option<&str>,
+) -> (Scenario, Shared) {
+	let (scenario, plan) = open_gated_queue(fixture, doc, limit, plan, conductor).await;
+	if !queue(&scenario).await["pilot"].is_null() {
+		pass_pilot(&scenario).await;
+		work_queue_evaluation_pass(&scenario.runtime, Utc::now())
+			.await
+			.unwrap();
+	}
+	(scenario, plan)
+}
+
+/// These tests are about the items after the pilot. A queue with ten items or
+/// fewer has none, and then this changes nothing.
+async fn pass_pilot(s: &Scenario) {
+	aidash_server::authorization::services::execution::testing::raise_pilot_threshold_for_test(
+		&s.runtime, s.thread, QUEUE,
+	)
+	.await
+	.unwrap();
+}
+
+/// `open_queue_pinned`, with the Pilot Gate that production starts.
+async fn open_gated_queue(
+	fixture: &common::ApplicationFixture,
+	doc: Value,
+	limit: Option<u32>,
+	plan: Plan,
+	conductor: Option<&str>,
+) -> (Scenario, Shared) {
 	let mut plan = plan;
 	plan.conductor = VecDeque::from([
 		call("goal_propose", json!({"goal": "Process every item."})),
@@ -149,6 +198,9 @@ async fn open_queue_with(
 			),
 		)
 		.await;
+	}
+	if let Some(version) = conductor {
+		scenario.pin_conductor(version).await;
 	}
 	scenario.advance_until(|run| run.recovery.team_wait).await;
 	(scenario, plan)
@@ -280,15 +332,31 @@ async fn evaluate_at(s: &Scenario, now: chrono::DateTime<Utc>) {
 }
 
 async fn refresh_due_runs(s: &Scenario, now: chrono::DateTime<Utc>) {
-	exec(
-		s,
-		&format!(
-			"UPDATE task_executions r SET updated_at = '{now}' FROM tasks t
-		 WHERE t.id = r.task_id AND t.tenant = r.tenant AND t.work_queue_item_task_id IS NOT NULL
-		   AND r.phase IN ('READY', 'THINKING', 'TOOL_CALL')"
-		),
+	let mut tx = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(Alias::new("updated_at"), Expr::value(now))
+				.and_where(Expr::col("phase").is_in(["READY", "THINKING", "TOOL_CALL"]))
+				.and_where(
+					Expr::col("task_id").in_subquery(
+						Query::select()
+							.column("id")
+							.from("tasks")
+							.and_where(Expr::col("work_queue_item_task_id").is_not_null())
+							.to_owned(),
+					),
+				);
+		},
 	)
-	.await;
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 }
 
 async fn evaluate_without_refresh(s: &Scenario) {
@@ -455,18 +523,20 @@ async fn planned_queue_notices_bind_messages_in_the_conductors_thread(
 		let inputs = store.run_inputs(&TEST_FIXTURE, scenario.run).await.unwrap();
 		let result = inputs.iter().any(|i| {
 			if pass_to_participant {
-				i.content == "Collected result 1." && i.idempotency_key.starts_with("team-notice:")
+				i.content.contains("Collected result 1.")
+					&& i.idempotency_key.starts_with("team-notice:")
 			} else {
 				i.content
-					.starts_with(r#"Work Queue "big" item "i01" did not settle:"#)
+					.starts_with("Aidash notice [work_queue_item_not_settled]")
 					&& i.content.contains("The item cannot be done.")
 			}
 		});
 		if result
-			&& inputs
-				.iter()
-				.any(|i| i.content.starts_with(r#"Work Queue "big" wave "#))
-		{
+			&& inputs.iter().any(|i| {
+				i.content
+					.starts_with("Aidash notice [work_queue_wave_settled]")
+					&& i.content.contains(r#""queue":"big""#)
+			}) {
 			break inputs;
 		}
 		assert!(
@@ -487,12 +557,16 @@ async fn planned_queue_notices_bind_messages_in_the_conductors_thread(
 		.snapshot(&TEST_FIXTURE, scenario.thread)
 		.await
 		.unwrap();
-	assert!(inputs.iter().any(|i| i.content.starts_with("Work Queue ")));
+	assert!(
+		inputs
+			.iter()
+			.any(|i| i.content.starts_with("Aidash notice [work_queue_"))
+	);
 	// Every team notice the Conductor receives, including queue notices without
 	// a recipient (#1530), must be readable from its own Thread.
 	for input in &inputs {
-		let queue_notice =
-			input.content.starts_with("Work Queue ") || input.content == "Task batch finished.";
+		let queue_notice = input.content.starts_with("Aidash notice [work_queue_")
+			|| input.content == "Task batch finished.";
 		if !queue_notice && !input.idempotency_key.starts_with("team-notice:") {
 			continue;
 		}
@@ -959,14 +1033,29 @@ async fn a_throttle_halves_the_queue_holds_dispatch_and_makes_the_item_wait_with
 		"UPDATE inference_attempts SET throttled_at = throttled_at - interval '400 seconds' WHERE throttle_status IS NOT NULL",
 	)
 	.await;
-	exec(
-		&s,
-		&format!(
-			"UPDATE task_executions SET pending = jsonb_set(pending, '{{recovery,retry,at}}', to_jsonb(clock_timestamp())) WHERE id = '{}'",
-			waiting.id
-		),
+	let mut tx = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			waiting.id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					Alias::new("pending"),
+					Expr::cust(
+						"jsonb_set(pending, '{recovery,retry,at}', to_jsonb(clock_timestamp()))",
+					),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(waiting.id)));
+		},
 	)
-	.await;
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	evaluate_at(&s, Utc::now() + Span::seconds(301)).await;
 	let q = queue(&s).await;
 	assert_eq!(n(&q, "current_concurrency"), 2, "no second halving: {q}");
@@ -1015,15 +1104,24 @@ async fn a_sustained_throttle_pauses_only_its_item_before_another_send(
 	let now = Utc::now();
 	waiting.recovery.outage.as_mut().unwrap().started_at = now - Span::hours(24);
 	waiting.recovery.retry.as_mut().unwrap().at = now;
-	exec(
-		&s,
-		&Query::update()
-			.table("task_executions")
-			.value(Alias::new("pending"), waiting.stored_pending().unwrap())
-			.and_where(Expr::col("id").eq(Expr::value(waiting.id)))
-			.to_string(PostgresQueryBuilder),
+	let mut tx = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			waiting.id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("pending"), waiting.stored_pending().unwrap())
+				.and_where(Expr::col("id").eq(Expr::value(waiting.id)));
+		},
 	)
-	.await;
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	for _ in 0..100 {
 		tick(&w).await;
 		if s.runtime
@@ -1150,15 +1248,25 @@ async fn an_item_waiting_for_pod_capacity_halves_the_queue_and_stops_new_starts(
 	let waiting_task = runs["i01"].task_id;
 	let waiting_run = runs["i01"].id;
 	// Keep the fixture's provider from completing the item whose Pod is waiting.
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	};
-	let pause = Query::update()
-		.table(Alias::new("task_executions"))
-		.value("control", "PAUSED")
-		.and_where(Expr::col("id").eq(Expr::value(waiting_run)))
-		.to_string(PostgresQueryBuilder);
-	exec(&s, &pause).await;
+	use reinhardt::query::{Expr, ExprTrait as _};
+	let mut tx = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			waiting_run,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("control", "PAUSED")
+				.and_where(Expr::col("id").eq(Expr::value(waiting_run)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	pod_capacity_wait(&s, waiting_task, kind).await;
 	evaluate(&s).await;
 	let q = queue(&s).await;
@@ -1226,16 +1334,47 @@ async fn an_item_run_due_for_ten_seconds_without_a_worker_halves_the_queue_once_
 	let runs = item_runs(&s, &q).await;
 	let ids: Vec<String> = runs.values().map(|run| format!("'{}'", run.id)).collect();
 	let ids = ids.join(",");
+	let mut run_ids: Vec<Uuid> = runs.values().map(|run| run.id).collect();
+	run_ids.sort_unstable();
 	// Every Run is overdue but holds a live lease: a worker has it.
-	exec(
-		&s,
-		&format!(
-			"WITH leased AS (UPDATE task_executions SET updated_at = now() - interval '15 seconds', lease_owner = gen_random_uuid() WHERE id IN ({ids}) RETURNING id, tenant, lease_owner) \
-			 INSERT INTO run_leases (run_id, tenant, owner, until) SELECT id, tenant, lease_owner, now() + interval '5 minutes' FROM leased \
-			 ON CONFLICT (run_id) DO UPDATE SET owner = EXCLUDED.owner, until = EXCLUDED.until"
-		),
+	let mut tx = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		run_ids
+			.iter()
+			.copied()
+			.map(aidash_server::database::lock_order::LockKey::Uuid)
+			.collect(),
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("updated_at"),
+					reinhardt::query::Expr::cust("now() - interval '15 seconds'"),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("lease_owner"),
+					reinhardt::query::Expr::cust("gen_random_uuid()"),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id")
+						.is_in(run_ids.iter().copied().map(reinhardt::query::Expr::value)),
+				);
+		},
 	)
-	.await;
+	.await
+	.unwrap();
+	aidash_server::database::native::query(&format!(
+		"INSERT INTO run_leases (run_id, tenant, owner, until) \
+		 SELECT id, tenant, lease_owner, now() + interval '5 minutes' FROM task_executions WHERE id IN ({ids}) \
+		 ON CONFLICT (run_id) DO UPDATE SET owner = EXCLUDED.owner, until = EXCLUDED.until"
+	))
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	evaluate_without_refresh(&s).await;
 	assert_eq!(
 		n(&queue(&s).await, "current_concurrency"),
@@ -1244,13 +1383,33 @@ async fn an_item_run_due_for_ten_seconds_without_a_worker_halves_the_queue_once_
 	);
 	// One loses its lease: it is due and no worker took it for over 10 s.
 	let one = runs["i01"].id;
-	exec(
-		&s,
-		&format!(
-			"WITH released AS (DELETE FROM run_leases WHERE run_id = '{one}') UPDATE task_executions SET lease_owner = NULL WHERE id = '{one}'"
-		),
+	let mut tx = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::native::query(&format!(
+		"DELETE FROM run_leases WHERE run_id = '{one}'"
+	))
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(one)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("lease_owner"),
+					reinhardt::query::Expr::null(),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(one)),
+				);
+		},
 	)
-	.await;
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	evaluate_without_refresh(&s).await;
 	assert_eq!(
 		n(&queue(&s).await, "current_concurrency"),
@@ -1282,9 +1441,46 @@ async fn grow_to_eight(s: &Scenario) {
 	assert_eq!(n(&q, "current_concurrency"), 8, "{q}");
 }
 
+async fn resume_as_person(s: &Scenario) -> (u16, Value) {
+	let resumed = common::request(
+		&s.app,
+		&s.token,
+		"POST",
+		&format!("/api/threads/{}/queues/{QUEUE}/resume", s.thread),
+		json!({}),
+	)
+	.await;
+	// The server's evaluation loop starts the resumed items.
+	evaluate(s).await;
+	resumed
+}
+
+/// The Conductor's `queue_resume`, as the step that calls it ends: the step's
+/// completion starts the resumed items.
+async fn resume_as_conductor(s: &Scenario, key: &str) -> Value {
+	use aidash_server::authorization::services::execution::StepAuthority;
+	let root = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+	let authority = StepAuthority::begin(&s.runtime, &root).await.unwrap();
+	let result = authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"queue_resume",
+			json!({"queue": QUEUE}),
+			key,
+		)
+		.await
+		.unwrap();
+	evaluate(s).await;
+	result
+}
+
+/// Five initial failures hold the queue instead of cancelling it (#1849).
+/// Running items finish and join the hold, the items that never started stay
+/// pending, and a person's resume retries the failures from new Item Tasks.
 #[rstest::rstest]
 #[tokio::test]
-async fn five_impossible_items_with_no_success_trip_the_breaker_without_changing_concurrency(
+async fn five_impossible_items_with_no_success_hold_the_queue_until_a_person_resumes_it(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -1294,25 +1490,329 @@ async fn five_impossible_items_with_no_success_trip_the_breaker_without_changing
 		plan.judge
 			.insert(format!("i{id:02}"), VecDeque::from([say(IMPOSSIBLE)]));
 	}
-	let (s, _) = open_queue_with(&fixture, queue_document(12), None, plan).await;
+	let (s, plan) = open_queue_with(&fixture, queue_document(12), None, plan).await;
 	grow_to_eight(&s).await;
-	let q = tick_until_queue(&s, "breaker tripped and nothing left to run", |q| {
+	let q = tick_until_queue(&s, "a Breaker Hold with nothing running", |q| {
 		q["circuit_broken"] == true && n(q, "running") == 0
 	})
 	.await;
-	assert_eq!(
-		n(&q, "pending"),
-		0,
-		"the breaker leaves nothing to start: {q}"
-	);
-	assert_eq!(n(&q, "completed"), 0, "{q}");
+	// An item that never started would fail on its first run after the resume.
+	plan.lock().unwrap().judge.clear();
+	// Freed slots start pending items until the fifth failure, so how many
+	// never started depends on timing. None is cancelled.
 	assert!(n(&q, "failed") >= 5, "{q}");
-	assert_eq!(n(&q, "failed") + n(&q, "cancelled"), 12, "{q}");
+	assert_eq!(
+		(
+			n(&q, "pending") + n(&q, "failed"),
+			n(&q, "cancelled"),
+			n(&q, "completed")
+		),
+		(12, 0, 0),
+		"the hold keeps the items that never started: {q}"
+	);
+	let held = items_in(&q, "failed");
+	assert_eq!(q["breaker_hold"]["failed_items"], json!(held), "{q}");
+	assert_eq!(q["breaker_hold"]["conductor_resumes_left"], 2, "{q}");
+	assert_eq!(q["breaker_hold"]["person_required"], false, "{q}");
 	assert_eq!(
 		n(&q, "current_concurrency"),
 		8,
 		"outcomes never change concurrency: {q}"
 	);
+	// Each started item names its Item Output Folder in its Item Task's Thread.
+	for id in &held {
+		let item = q["items"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|item| item["item_id"] == id.as_str())
+			.unwrap();
+		let dir = item["output_dir"].as_str().unwrap();
+		assert!(
+			dir.starts_with("/work/threads/") && dir.ends_with(&format!("/queues/{QUEUE}/{id}/")),
+			"{item}"
+		);
+	}
+	let failed: BTreeMap<String, Uuid> = held
+		.iter()
+		.map(|id| (id.clone(), child_of(&q, id)))
+		.collect();
+	let (status, resumed) = resume_as_person(&s).await;
+	assert_eq!(status, 200, "{resumed}");
+	assert!(resumed["breaker_hold"].is_null(), "{resumed}");
+	assert_eq!(n(&resumed, "pending"), 12, "{resumed}");
+	// Only attempts before the hold were scripted to fail, so every item completes.
+	let q = settled(&s, 12).await;
+	assert_eq!((n(&q, "failed"), n(&q, "cancelled")), (0, 0), "{q}");
+	for (id, first) in failed {
+		assert_ne!(
+			child_of(&q, &id),
+			first,
+			"{id} retries from a new Item Task"
+		);
+	}
+	// Nothing is held any more.
+	let (status, refused) = resume_as_person(&s).await;
+	assert_eq!(status, 409, "{refused}");
+}
+
+/// The Conductor resumes a hold with `queue_resume`. The held items run before
+/// the items that never started, and a replayed call spends no second resume.
+#[rstest::rstest]
+#[tokio::test]
+async fn the_conductor_resumes_a_breaker_hold_and_the_held_items_run_first(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut plan = Plan::default();
+	for id in 1..=6 {
+		plan.judge
+			.insert(format!("i{id:02}"), VecDeque::from([say(IMPOSSIBLE)]));
+	}
+	// Two items at a time make the order of starts visible.
+	let (s, _) = open_queue_with(&fixture, queue_document(8), Some(2), plan).await;
+	let q = tick_until_queue(&s, "a Breaker Hold with nothing running", |q| {
+		q["circuit_broken"] == true && n(q, "running") == 0
+	})
+	.await;
+	assert_eq!(items_in(&q, "pending"), ["i07", "i08"], "{q}");
+	let held = items_in(&q, "failed");
+	assert_eq!(held, ["i01", "i02", "i03", "i04", "i05", "i06"], "{q}");
+	let first: Vec<Uuid> = held.iter().map(|id| child_of(&q, id)).collect();
+	for _ in 0..2 {
+		let resumed = resume_as_conductor(&s, "resume-1").await;
+		assert_eq!(resumed["status"], "resumed", "{resumed}");
+		assert!(resumed["queue"]["breaker_hold"].is_null(), "{resumed}");
+	}
+	let q = settled(&s, 8).await;
+	let retried: Vec<Uuid> = held.iter().map(|id| child_of(&q, id)).collect();
+	for (before, after) in first.iter().zip(&retried) {
+		assert_ne!(before, after, "a retry starts a new Item Task");
+	}
+	let list = |ids: &[Uuid]| {
+		ids.iter()
+			.map(|id| format!("'{id}'"))
+			.collect::<Vec<_>>()
+			.join(",")
+	};
+	let fresh = [child_of(&q, "i07"), child_of(&q, "i08")];
+	let late = count(
+		&s,
+		&format!(
+			"SELECT count(*) FROM tasks WHERE id IN ({}) AND created_at > (SELECT min(created_at) FROM tasks WHERE id IN ({}))",
+			list(&retried),
+			list(&fresh)
+		),
+	)
+	.await;
+	assert_eq!(late, 0, "every held item starts before a fresh one");
+	// One resume was spent: the replayed call key did not count twice.
+	let folded = folded_queue(&s).await;
+	assert_eq!(folded.state.circuit_breaker.conductor_resumes, 1);
+}
+
+/// The Conductor resumes a hold twice. The third hold is the person's: the
+/// Conductor's resume is refused, the Card's Thread tells the person, and the
+/// person's resume runs the held items to completion (#1849).
+#[rstest::rstest]
+#[tokio::test]
+async fn the_third_breaker_hold_waits_for_a_person(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut plan = Plan::default();
+	for id in 1..=5 {
+		plan.judge.insert(
+			format!("i{id:02}"),
+			VecDeque::from([say(IMPOSSIBLE), say(IMPOSSIBLE), say(IMPOSSIBLE)]),
+		);
+	}
+	let (s, _) = open_queue_with(&fixture, queue_document(6), Some(1), plan).await;
+	for (resume, left) in [("resume-1", 2), ("resume-2", 1)] {
+		let q = tick_until_queue(&s, "a Breaker Hold with nothing running", |q| {
+			q["breaker_hold"]["conductor_resumes_left"] == left && n(q, "running") == 0
+		})
+		.await;
+		assert_eq!(items_in(&q, "pending"), ["i06"], "{q}");
+		let resumed = resume_as_conductor(&s, resume).await;
+		assert_eq!(resumed["status"], "resumed", "{resumed}");
+	}
+	let q = tick_until_queue(&s, "a hold only a person may resume", |q| {
+		q["breaker_hold"]["person_required"] == true && n(q, "running") == 0
+	})
+	.await;
+	assert_eq!(q["breaker_hold"]["conductor_resumes_left"], 0, "{q}");
+	let refused = resume_as_conductor(&s, "resume-3").await;
+	assert_eq!(refused["status"], "refused", "{refused}");
+	let (status, history) = common::get(
+		&s.app,
+		&s.token,
+		&format!("/api/threads/{}/message-history", s.thread),
+	)
+	.await;
+	assert_eq!(status, 200, "{history}");
+	let told: Vec<_> = history["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|m| m.to_string().contains("the Conductor has used its resumes"))
+		.collect();
+	assert_eq!(told.len(), 1, "{history}");
+	let (status, resumed) = resume_as_person(&s).await;
+	assert_eq!(status, 200, "{resumed}");
+	let q = settled(&s, 6).await;
+	assert_eq!(n(&q, "failed"), 0, "{q}");
+	assert_eq!(folded_queue(&s).await.state.circuit_breaker.trips, 3);
+}
+
+/// A Conductor pinned before `queue_resume` cannot resume a hold, so its first
+/// hold is already the person's: the Card's Thread tells them (#1849).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_conductor_pinned_before_queue_resume_leaves_its_first_hold_to_a_person(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut plan = Plan::default();
+	for id in 1..=5 {
+		plan.judge
+			.insert(format!("i{id:02}"), VecDeque::from([say(IMPOSSIBLE)]));
+	}
+	let (s, _) = open_queue_pinned(
+		&fixture,
+		queue_document(6),
+		Some(1),
+		plan,
+		Some(aidash_domain::tool::conductor::SETTLEMENT_VERSION),
+	)
+	.await;
+	let q = tick_until_queue(&s, "a Breaker Hold with nothing running", |q| {
+		q["circuit_broken"] == true && n(q, "running") == 0
+	})
+	.await;
+	assert_eq!(items_in(&q, "pending"), ["i06"], "{q}");
+	assert_eq!(q["breaker_hold"]["conductor_resumes_left"], 0, "{q}");
+	assert_eq!(q["breaker_hold"]["person_required"], true, "{q}");
+	let (status, history) = common::get(
+		&s.app,
+		&s.token,
+		&format!("/api/threads/{}/message-history", s.thread),
+	)
+	.await;
+	assert_eq!(status, 200, "{history}");
+	let told = history["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|m| m.to_string().contains("only a person can resume it"))
+		.count();
+	assert_eq!(told, 1, "{history}");
+	let (status, resumed) = resume_as_person(&s).await;
+	assert_eq!(status, 200, "{resumed}");
+	let q = settled(&s, 6).await;
+	assert_eq!(n(&q, "failed"), 0, "{q}");
+}
+
+/// A success during a Breaker Hold resumes the queue by itself and spends no
+/// Conductor resume. i06 waits out a Retry-After, so it is still running when
+/// the fifth failure trips the breaker (#1849).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_success_during_a_breaker_hold_resumes_the_queue(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut plan = Plan::default();
+	for id in 1..=5 {
+		plan.judge
+			.insert(format!("i{id:02}"), VecDeque::from([say(IMPOSSIBLE)]));
+	}
+	plan.work.insert(
+		"i06".into(),
+		VecDeque::from([http_failure(429, Some(300)), say("Done i06.")]),
+	);
+	let (s, _) = open_queue_with(&fixture, queue_document(6), None, plan).await;
+	tick_until_queue(&s, "a Breaker Hold while i06 runs", |q| {
+		q["circuit_broken"] == true && items_in(q, "running") == ["i06"]
+	})
+	.await;
+	let w = worker(&s);
+	for _ in 0..200 {
+		if throttle_rows(&s).await > 0 {
+			break;
+		}
+		tick(&w).await;
+	}
+	assert_eq!(throttle_rows(&s).await, 1, "i06 waits out its Retry-After");
+	let q = queue(&s).await;
+	assert_eq!(n(&q, "failed"), 5, "{q}");
+	assert_eq!(items_in(&q, "running"), ["i06"], "{q}");
+	assert_eq!(q["breaker_hold"]["conductor_resumes_left"], 2, "{q}");
+	let first: BTreeMap<String, Uuid> = items_in(&q, "failed")
+		.into_iter()
+		.map(|id| {
+			let child = child_of(&q, &id);
+			(id, child)
+		})
+		.collect();
+	// The Retry-After passes and i06 succeeds.
+	let waiting = item_runs(&s, &q).await["i06"].id;
+	exec(
+		&s,
+		"UPDATE inference_attempts SET throttled_at = throttled_at - interval '400 seconds' WHERE throttle_status IS NOT NULL",
+	)
+	.await;
+	{
+		let mut tx = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(waiting)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(
+						reinhardt::query::Alias::new("pending"),
+						reinhardt::query::Expr::cust(
+							"jsonb_set(pending, '{recovery,retry,at}', to_jsonb(clock_timestamp()))",
+						),
+					)
+					.and_where(
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+							.eq(reinhardt::query::Expr::value(waiting)),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	let q = tick_until_queue(&s, "i06 completed", |q| {
+		items_in(q, "completed").contains(&"i06".to_owned())
+	})
+	.await;
+	assert!(
+		q["breaker_hold"].is_null(),
+		"the success resumes the queue: {q}"
+	);
+	// The server's evaluation loop starts the resumed items.
+	evaluate_at(&s, Utc::now() + Span::seconds(301)).await;
+	let q = settled(&s, 6).await;
+	assert_eq!(n(&q, "failed"), 0, "{q}");
+	for (id, before) in first {
+		assert_ne!(
+			child_of(&q, &id),
+			before,
+			"{id} retries from a new Item Task"
+		);
+	}
+	let breaker = folded_queue(&s).await.state.circuit_breaker;
+	assert_eq!((breaker.trips, breaker.conductor_resumes), (1, 0));
 }
 
 #[rstest::rstest]
@@ -1493,30 +1993,28 @@ async fn sweep_evaluation_revisits_a_busy_card_without_consuming_its_round(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	use aidash_server::database::scope::begin_fixture_deployment;
-	use reinhardt::query::{
-		Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	};
+	use reinhardt::query::{Expr, ExprTrait as _, Query};
 
 	let (mut s, plan) = open_queue(&fixture, 8, None).await;
 	let original = s.thread;
 	// Keep the first Card's item Runs out of the worker while setting up
 	// the second. Both queues must still have running items at evaluation.
-	let mut setup = begin_fixture_deployment(s.runtime.store.pool.fixture_driver())
-		.await
-		.unwrap();
-	let hold = Query::select()
-		.column("id")
-		.from("task_executions")
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
-	assert!(
-		!sqlx::query(&hold)
-			.fetch_all(&mut *setup)
-			.await
-			.unwrap()
-			.is_empty()
-	);
+	let mut setup = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let held = aidash_server::database::lock_order::scalar_all::<Uuid>(
+		&mut *setup,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column("id")
+			.from("task_executions")
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+	assert!(!held.is_empty());
 	let (status, opened) = common::post(
 		&s.app,
 		&s.token,
@@ -1553,16 +2051,21 @@ async fn sweep_evaluation_revisits_a_busy_card_without_consuming_its_round(
 	let (first, other) = (original.min(s.thread), original.max(s.thread));
 	s.thread = first;
 	let before = folded_queue(&s).await.last_evaluated_at;
-	let mut holder = begin_fixture_deployment(s.runtime.store.pool.fixture_driver())
-		.await
-		.unwrap();
-	let lock = Query::select()
-		.column("id")
-		.from("threads")
-		.and_where(Expr::col("id").eq(Expr::value(first)))
-		.lock(LockType::NoKeyUpdate)
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&lock).fetch_one(&mut *holder).await.unwrap();
+	let mut holder = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::query_one(
+		&mut *holder,
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(first)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		None,
+		Query::select()
+			.column("id")
+			.from("threads")
+			.and_where(Expr::col("id").eq(Expr::value(first)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	let now = Utc::now() + Span::seconds(5);
 	tokio::time::timeout(
 		std::time::Duration::from_secs(5),
@@ -1823,19 +2326,23 @@ async fn open_reader_queue(
 }
 
 async fn hold_reader(s: &Scenario, reader: Uuid) -> aidash_server::database::native::Transaction {
-	use aidash_server::database::native::query;
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	};
+	use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let mut holder = s.runtime.store.pool.begin(&scope).await.unwrap();
-	let lock = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("task_executions"))
-		.and_where(Expr::col("id").eq(Expr::value(reader)))
-		.lock(LockType::NoKeyUpdate)
-		.to_string(PostgresQueryBuilder);
-	query(&lock).fetch_one(&mut *holder).await.unwrap();
+	aidash_server::database::lock_order::query_one(
+		&mut *holder,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(reader)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(reader)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	holder
 }
 
@@ -2496,15 +3003,38 @@ async fn insert_upstream_source(
 	let run_id = Uuid::new_v4();
 	let message_id = Uuid::new_v4();
 	let file_id = Uuid::new_v4();
-	sqlx::query(
-		"INSERT INTO tasks (id,tenant,thread_id,parent_id,title,description,status,revision,created_by) \
-		 VALUES ($1,'acme',$2,$3,'Upstream','Source Task','COMPLETED',1,$4)",
+	let mut seed = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *seed,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		aidash_server::database::lock_order::LockKey::Uuid(task_id),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"thread_id",
+					"parent_id",
+					"title",
+					"description",
+					"status",
+					"revision",
+					"created_by",
+				])
+				.values_panic([
+					reinhardt::query::Expr::value(task_id),
+					reinhardt::query::Expr::value("acme"),
+					reinhardt::query::Expr::value(thread_id),
+					reinhardt::query::Expr::value(parent_id),
+					reinhardt::query::Expr::value("Upstream"),
+					reinhardt::query::Expr::value("Source Task"),
+					reinhardt::query::Expr::value("COMPLETED"),
+					reinhardt::query::Expr::value(1_i64),
+					reinhardt::query::Expr::value(owner_subject),
+				]);
+		},
 	)
-	.bind(task_id)
-	.bind(thread_id)
-	.bind(parent_id)
-	.bind(owner_subject)
-	.execute(driver)
 	.await
 	.unwrap();
 	let binding = if with_drive_and_binding {
@@ -2523,20 +3053,46 @@ async fn insert_upstream_source(
 	} else {
 		json!({})
 	};
-	sqlx::query(
-		"INSERT INTO task_executions \
-		 (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,context,revision) \
-		 VALUES ($1,'acme',$2,$3,$4,$5,'research','1.0.0','COMPLETED','null'::jsonb,$6,1)",
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *seed,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::LockKey::Uuid(run_id),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"pending",
+					"context",
+					"revision",
+				])
+				.values_panic([
+					reinhardt::query::Expr::value(run_id),
+					reinhardt::query::Expr::value("acme"),
+					reinhardt::query::Expr::value(task_id),
+					reinhardt::query::Expr::value(thread_id),
+					reinhardt::query::Expr::value(root.node.as_str()),
+					reinhardt::query::Expr::value(&root.home_node),
+					reinhardt::query::Expr::value("research"),
+					reinhardt::query::Expr::value("1.0.0"),
+					reinhardt::query::Expr::value("COMPLETED"),
+					reinhardt::query::Expr::value(json!(null)),
+					reinhardt::query::Expr::value(binding),
+					reinhardt::query::Expr::value(1_i64),
+				]);
+		},
 	)
-	.bind(run_id)
-	.bind(task_id)
-	.bind(thread_id)
-	.bind(root.node.as_str())
-	.bind(&root.home_node)
-	.bind(binding)
-	.execute(driver)
 	.await
 	.unwrap();
+	seed.commit().await.unwrap();
 	sqlx::query(
 		"INSERT INTO messages (id,tenant,thread_id,sender,content,idempotency_key,run_id) \
 		 VALUES ($1,'acme',$2,$3,'Upstream evidence',$4,$5)",
@@ -2605,7 +3161,7 @@ async fn insert_upstream_source(
 		.unwrap();
 		let digest = "a".repeat(64);
 		sqlx::query(
-			"INSERT INTO core_blobs (tenant,digest,size) VALUES ('acme',$1,4) ON CONFLICT DO NOTHING",
+			"INSERT INTO core_blobs (tenant,digest,size,storage_generation) VALUES ('acme',$1,4,1) ON CONFLICT DO NOTHING",
 		)
 		.bind(&digest)
 		.execute(driver)
@@ -2644,7 +3200,7 @@ async fn insert_upstream_source(
 }
 
 async fn ensure_member_run(
-	driver: &sqlx::PgPool,
+	pool: &aidash_server::database::native::Pool,
 	root_node: &str,
 	root_home: &str,
 	task_id: Uuid,
@@ -2653,26 +3209,52 @@ async fn ensure_member_run(
 	if let Some(existing) =
 		sqlx::query_scalar::<_, Uuid>("SELECT id FROM task_executions WHERE task_id = $1 LIMIT 1")
 			.bind(task_id)
-			.fetch_optional(driver)
+			.fetch_optional(pool.fixture_driver())
 			.await
 			.unwrap()
 	{
 		return existing;
 	}
 	let member_run = Uuid::new_v4();
-	sqlx::query(
-		"INSERT INTO task_executions \
-		 (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) \
-		 VALUES ($1,'acme',$2,$3,$4,$5,'research','1.0.0','COMPLETED','null'::jsonb,1)",
+	let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::LockKey::Uuid(member_run),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"pending",
+					"revision",
+				])
+				.values_panic([
+					reinhardt::query::Expr::value(member_run),
+					reinhardt::query::Expr::value("acme"),
+					reinhardt::query::Expr::value(task_id),
+					reinhardt::query::Expr::value(thread_id),
+					reinhardt::query::Expr::value(root_node),
+					reinhardt::query::Expr::value(root_home),
+					reinhardt::query::Expr::value("research"),
+					reinhardt::query::Expr::value("1.0.0"),
+					reinhardt::query::Expr::value("COMPLETED"),
+					reinhardt::query::Expr::value(json!(null)),
+					reinhardt::query::Expr::value(1_i64),
+				]);
+		},
 	)
-	.bind(member_run)
-	.bind(task_id)
-	.bind(thread_id)
-	.bind(root_node)
-	.bind(root_home)
-	.execute(driver)
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 	member_run
 }
 
@@ -2685,7 +3267,7 @@ async fn attach_member_upstream(
 ) -> Uuid {
 	let driver = s.runtime.store.pool.fixture_driver();
 	let member_run = ensure_member_run(
-		driver,
+		&s.runtime.store.pool,
 		root.node.as_str(),
 		&root.home_node,
 		member_task_id,
@@ -3176,7 +3758,7 @@ async fn plan_reads_hide_restricted_deliveries_and_never_mix_reopened_attempts(
 	// Complete Participant 0 cleanly (attempt 1) and deliver a clean result.
 	let msg_a1 = Uuid::new_v4();
 	let run_a1 = ensure_member_run(
-		driver,
+		&scenario.runtime.store.pool,
 		root.node.as_str(),
 		&root.home_node,
 		p0_task,
@@ -3191,6 +3773,7 @@ async fn plan_reads_hide_restricted_deliveries_and_never_mix_reopened_attempts(
 	                         outcome: &str,
 	                         reason: &str| {
 		let driver = driver.clone();
+		let pool = scenario.runtime.store.pool.clone();
 		let sender = owner.clone();
 		let key = key.to_owned();
 		let outcome = outcome.to_owned();
@@ -3209,16 +3792,33 @@ async fn plan_reads_hide_restricted_deliveries_and_never_mix_reopened_attempts(
 			.execute(&driver)
 			.await
 			.unwrap();
-			sqlx::query(
-				"UPDATE tasks SET status = 'COMPLETED', outcome = $2, outcome_reason = $3, completion_key = $4, revision = revision + 1 WHERE id = $1",
+			let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
+			aidash_server::database::lock_order::execute_update_for_mode(
+				&mut *tx,
+				aidash_server::database::lock_order::LockResource::Tasks,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(task_id)],
+				aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value("status", "COMPLETED")
+						.value("outcome", outcome.clone())
+						.value("outcome_reason", reason.clone())
+						.value("completion_key", key.clone())
+						.value_expr(
+							reinhardt::query::Alias::new("revision"),
+							reinhardt::query::Expr::col("revision")
+								.add(reinhardt::query::Expr::value(1_i64)),
+						)
+						.and_where(
+							reinhardt::query::Expr::col("id")
+								.eq(reinhardt::query::Expr::value(task_id)),
+						);
+				},
 			)
-			.bind(task_id)
-			.bind(&outcome)
-			.bind(&reason)
-			.bind(&key)
-			.execute(&driver)
 			.await
 			.unwrap();
+			tx.commit().await.unwrap();
 		}
 	};
 
@@ -3281,13 +3881,47 @@ async fn plan_reads_hide_restricted_deliveries_and_never_mix_reopened_attempts(
 		);
 	}
 
-	sqlx::query(
-		"UPDATE tasks SET status = 'RUNNING', outcome = NULL, outcome_reason = NULL, completion_key = NULL, revision = revision + 1 WHERE id = $1",
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.begin(&TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(p0_task)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("status", "RUNNING")
+				.value_expr(
+					reinhardt::query::Alias::new("outcome"),
+					reinhardt::query::Expr::null(),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("outcome_reason"),
+					reinhardt::query::Expr::null(),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("completion_key"),
+					reinhardt::query::Expr::null(),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("revision"),
+					reinhardt::query::Expr::col("revision")
+						.add(reinhardt::query::Expr::value(1_i64)),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(p0_task)),
+				);
+		},
 	)
-	.bind(p0_task)
-	.execute(driver)
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 	for use_tool in [true, false] {
 		let read = if use_tool {
 			authority
@@ -3378,6 +4012,7 @@ async fn plan_reads_hide_restricted_deliveries_and_never_mix_reopened_attempts(
 	// 2) Hook: while checking Participant 0, upstream `clean.run_id` reads the restricted
 	// drive_file and produces Participant 1's completion message.
 	let hook_driver = driver.clone();
+	let hook_pool = scenario.runtime.store.pool.clone();
 	let clean_run = clean.run_id;
 	let restricted_thread = restricted.thread_id;
 	let restricted_file = restricted.file_id;
@@ -3390,7 +4025,7 @@ async fn plan_reads_hide_restricted_deliveries_and_never_mix_reopened_attempts(
 		Box::new(move || {
 			Box::pin(async move {
 				let run_b = ensure_member_run(
-					&hook_driver,
+					&hook_pool,
 					root_node.as_str(),
 					&root_home,
 					p1_task,

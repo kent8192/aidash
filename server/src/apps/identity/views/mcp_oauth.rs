@@ -54,7 +54,12 @@ pub async fn authorize(
 	#[inject] service: Depends<DashboardSessions>,
 	Query(input): Query<AuthorizeQuery>,
 ) -> ViewResult<Response> {
-	crate::http::response(mcp_oauth::authorize(&service.runtime, input).await)
+	crate::http::response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| mcp_oauth::authorize(outside, &service.runtime, input).await,
+		))
+		.await,
+	)
 }
 
 #[get("/oauth/consent", name = "mcp-consent-page", auth = "public")]
@@ -72,7 +77,14 @@ pub async fn consent(
 	request: Request,
 	Form(input): Form<Consent>,
 ) -> ViewResult<Response> {
-	crate::http::response(mcp_oauth::consent(&service.runtime, request.headers, input).await)
+	crate::http::response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				mcp_oauth::consent(outside, &service.runtime, request.headers, input).await
+			},
+		))
+		.await,
+	)
 }
 
 #[post("/oauth/token", name = "mcp-token", auth = "public")]
@@ -80,7 +92,11 @@ pub async fn token(
 	#[inject] service: Depends<DashboardSessions>,
 	Form(input): Form<TokenRequest>,
 ) -> ViewResult<Response> {
-	match mcp_oauth::token(&service.runtime, input).await {
+	match crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| mcp_oauth::token(outside, &service.runtime, input).await,
+	))
+	.await
+	{
 		Ok(tokens) => crate::http::json(Ok(tokens)).map(|response| {
 			response
 				.with_header("Cache-Control", "no-store")
@@ -96,9 +112,14 @@ pub async fn revoke(
 	Form(input): Form<RevocationRequest>,
 ) -> ViewResult<Response> {
 	crate::http::status(
-		mcp_oauth::revoke_token(&service.runtime, input)
-			.await
-			.map(|()| StatusCode::OK),
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				mcp_oauth::revoke_token(outside, &service.runtime, input)
+					.await
+					.map(|()| StatusCode::OK)
+			},
+		))
+		.await,
 	)
 }
 

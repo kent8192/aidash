@@ -97,20 +97,26 @@ pub(crate) async fn set_approval(
 		.unwrap()
 		.into_iter()
 		.find(|binding| binding.entry_id == id && binding.entry_version == version);
-	authorization
-		.set_catalog(
-			"acme",
-			node,
-			&EntityRef {
-				id: id.to_owned(),
-				version: version.to_owned(),
-			},
-			current.map_or(0, |binding| binding.revision),
-			enabled,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					node,
+					&EntityRef {
+						id: id.to_owned(),
+						version: version.to_owned(),
+					},
+					current.map_or(0, |binding| binding.revision),
+					enabled,
+					"deployment_administrator",
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 }
 
 async fn insert_space(f: &crate::federation::Federation, services: &[&str]) -> Uuid {
@@ -523,12 +529,9 @@ async fn a_scratch_space_uses_the_newest_version_approved_for_everyone_on_its_no
 	);
 	assert_eq!(lines[0].methods, vec!["GET".to_owned()]);
 	// Preparation has no Run and gets no External service.
-	assert!(matches!(
-		services
+	assert!(matches!(&services
 			.admit(&self::scope(space, None), "images", "GET", "", DIGEST)
-			.await,
-		Err(crate::Error::Forbidden)
-	));
+			.await, Err(error) if error.is_forbidden()));
 
 	// Withdrawing the admitted version's approval stops the request in
 	// progress; the next request falls back to the older approved version.
@@ -575,10 +578,9 @@ async fn a_scratch_space_uses_the_newest_version_approved_for_everyone_on_its_no
 		.unwrap();
 	tx.commit().await.unwrap();
 	assert!(older.meter.check_active().await.is_err());
-	assert!(matches!(
-		services.admit(&scope, "images", "GET", "", DIGEST).await,
-		Err(crate::Error::Forbidden)
-	));
+	assert!(
+		matches!(&services.admit(&scope, "images", "GET", "", DIGEST).await, Err(error) if error.is_forbidden())
+	);
 
 	// A brokered request names the Scratch Space as the secret's user and
 	// reuses its route for the same version.
@@ -639,7 +641,9 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 	use crate::apps::execution::repositories::egress::{
 		admit_external_agent_gateway, external_agent_gateway_active, mint_gateway_token,
 	};
-	use aidash_domain::external_agent::{CLAUDE_API_KEY_SECRET, CLAUDE_API_ORIGIN, TOOL};
+	use aidash_domain::external_agent::{
+		CLAUDE_API_KEY_SECRET, CLAUDE_API_ORIGIN, SecretOwnerScope, TOOL,
+	};
 
 	let database = database.await;
 	let context = reinhardt::InjectionContext::builder(reinhardt::SingletonScope::new()).build();
@@ -672,8 +676,9 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 	);
 	let calls = Arc::new(RecordedCalls::default());
 	let secrets = tenant_secrets(&f, encrypted, Some(calls.clone()));
-	// Shared fallback secret + personal secret for alice; personal must win.
-	secrets
+	// A shared and a personal secret for alice. The owner recorded when the job
+	// was sent decides which of them every later call carries.
+	let shared = secrets
 		.put(
 			"acme",
 			CLAUDE_API_KEY_SECRET,
@@ -737,9 +742,15 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 		.await
 		.unwrap();
 	let exp = Utc::now().timestamp() + 300;
-	let token = mint_gateway_token(&mut tx, op_id, run_id, "acme", "alice", exp)
-		.await
-		.unwrap();
+	let mut tokens = Vec::new();
+	for owner in [SecretOwnerScope::Personal, SecretOwnerScope::Tenant] {
+		tokens.push(
+			mint_gateway_token(&mut tx, op_id, run_id, "acme", "alice", owner, exp)
+				.await
+				.unwrap(),
+		);
+	}
+	let [token, tenant_token] = <[String; 2]>::try_from(tokens).unwrap();
 	tx.commit().await.unwrap();
 
 	// 1. Valid running operation admits and mints a fresh broker route for personal secret.
@@ -766,6 +777,12 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 		);
 	}
 
+	// A job sent with the shared key keeps it although alice now has her own.
+	admit_external_agent_gateway(&f.store, op_id, &tenant_token, "POST", "v1/messages")
+		.await
+		.unwrap();
+	assert_eq!(calls.0.lock().unwrap()[1].secret, shared.id);
+
 	// 2. Wrong operation_id or invalid token is rejected.
 	assert!(matches!(
 		admit_external_agent_gateway(&f.store, Uuid::new_v4(), &token, "POST", "v1/messages").await,
@@ -789,12 +806,10 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	assert!(matches!(
-		admit_external_agent_gateway(&f.store, op_id, &token, "POST", "v1/messages").await,
-		Err(aidash_application::Error::Forbidden)
-	));
-	assert!(matches!(
-		external_agent_gateway_active(&f.store, op_id, "acme").await,
-		Err(aidash_application::Error::Forbidden)
-	));
+	assert!(
+		matches!(&admit_external_agent_gateway(&f.store, op_id, &token, "POST", "v1/messages").await, Err(error) if error.is_forbidden())
+	);
+	assert!(
+		matches!(&external_agent_gateway_active(&f.store, op_id, "acme").await, Err(error) if error.is_forbidden())
+	);
 }

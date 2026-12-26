@@ -1,4 +1,7 @@
 use super::*;
+use aidash_domain::{
+	agent_result::AgentResult, capabilities::faults::PodFault, tool::KnowledgeRefusal,
+};
 
 fn snapshot() -> BindingSnapshot {
 	let mut agent = crate::test_support::agent("agent");
@@ -18,6 +21,10 @@ fn call(name: &str, arguments: Value) -> ToolCall {
 		name: name.into(),
 		arguments,
 	}
+}
+
+fn rejected(fault: PodFault) -> Value {
+	json!(AgentResult::rejected(&fault))
 }
 
 #[test]
@@ -43,9 +50,14 @@ fn exposure_tools_are_evaluated_and_staged_while_other_calls_follow_their_reques
 			})
 	};
 	// Act / Assert: an unadvertised capability is answered, not simulated.
+	let mut not_loaded = rejected(PodFault::CapabilityNotLoaded {
+		alias: "thread_observe".into(),
+	});
+	// The refusal offers the tool that loads it.
+	not_loaded["error"]["available"] = json!(["capability_load"]);
 	assert_eq!(
 		evaluate("thread_observe", json!({}), &mut state),
-		Some(json!({"error":"capability thread_observe is not loaded; use capability_load"}))
+		Some(not_loaded)
 	);
 	assert_eq!(
 		evaluate(
@@ -53,7 +65,9 @@ fn exposure_tools_are_evaluated_and_staged_while_other_calls_follow_their_reques
 			json!({"alias":"thread_observe","digest":"stale"}),
 			&mut state
 		),
-		Some(json!({"error":"CAPABILITY_CHANGED"}))
+		Some(json!(AgentResult::rejected(
+			&KnowledgeRefusal::CapabilityChanged
+		)))
 	);
 	assert!(state.is_empty());
 	let loaded = evaluate(

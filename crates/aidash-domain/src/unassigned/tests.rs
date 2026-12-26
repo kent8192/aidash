@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent_result::CompletionNotice;
 
 fn id(n: u128) -> Uuid {
 	Uuid::from_u128(n)
@@ -275,29 +276,30 @@ fn nothing_to_abandon_beside_a_handed_over_child_waits() {
 }
 
 #[test]
-fn the_sentence_follows_the_answer_and_names_each_task() {
-	let text = answer_with_abandoned(
-		"Done.",
-		&[unassigned(1, true, false), unassigned(2, true, false)],
+fn the_report_names_each_task() {
+	assert_eq!(
+		abandoned_report(&[unassigned(1, true, false), unassigned(2, true, false)]),
+		Some(CompletionNotice::Abandoned {
+			titles: vec!["Task 1".into(), "Task 2".into()],
+			more: 0,
+		})
 	);
-	assert!(text.starts_with("Done.\n\n"));
-	assert!(text.contains("\"Task 1\""));
-	assert!(text.contains("\"Task 2\""));
-	assert!(!text.contains("more"));
 }
 
 #[test]
-fn the_sentence_names_32_tasks_then_counts_the_rest() {
+fn the_report_names_32_tasks_then_counts_the_rest() {
 	let many: Vec<_> = (1..=40).map(|n| unassigned(n, true, false)).collect();
-	let text = answer_with_abandoned("Done.", &many);
-	assert!(text.contains("\"Task 32\""));
-	assert!(!text.contains("\"Task 33\""));
-	assert!(text.contains("and 8 more"));
+	let Some(CompletionNotice::Abandoned { titles, more }) = abandoned_report(&many) else {
+		panic!("40 abandoned tasks are reported");
+	};
+	assert_eq!(titles.len(), 32);
+	assert_eq!(titles.last().unwrap(), "Task 32");
+	assert_eq!(more, 8);
 }
 
 #[test]
-fn an_empty_list_leaves_the_answer_alone() {
-	assert_eq!(answer_with_abandoned("Done.", &[]), "Done.");
+fn nothing_abandoned_adds_nothing_to_the_report() {
+	assert_eq!(abandoned_report(&[]), None);
 }
 
 #[test]

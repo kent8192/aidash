@@ -28,7 +28,9 @@ pub trait OperationAdmissionScope<O: Send>: Send {
 		&mut self,
 		_source: aidash_domain::external_agent::Material,
 	) -> Result<crate::external_agent::ResolvedMaterial> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn external_agent_continuation(
 		&mut self,
@@ -36,9 +38,17 @@ pub trait OperationAdmissionScope<O: Send>: Send {
 		_profile: &str,
 		_harness: &aidash_domain::external_agent::Harness,
 	) -> Result<crate::external_agent::Continuation> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
-	async fn verified_health(&mut self, python: bool) -> Result<()>;
+	/// The Run's person's current credential generation for `harness`. Admission
+	/// stores it, so an old job's sign-in failure can be told from a new one.
+	async fn external_agent_credential_generation(
+		&mut self,
+		harness: aidash_domain::external_agent::Harness,
+	) -> Result<u64>;
+
 	/// Whether the build admits another Sandboxed tool in the Run's Tenant.
 	async fn admit_sandboxed_tool(&mut self) -> Result<()>;
 	fn operation_id(&self) -> Uuid;

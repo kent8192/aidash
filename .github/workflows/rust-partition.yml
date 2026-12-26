@@ -1,0 +1,75 @@
+name: Rust partition
+on:
+  workflow_call:
+    inputs:
+      partition:
+        type: string
+        required: true
+      coverage:
+        type: boolean
+        required: false
+        default: true
+permissions:
+  contents: read
+env:
+  RUSTC_WRAPPER: ""
+  CARGO_TERM_COLOR: always
+  # Retry crates.io downloads and avoid HTTP/2 framing errors on runners (#878).
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_BUILD_JOBS: "1"
+  AIDASH_COVERAGE_TARGET_DIR: ${{ github.workspace }}/target/llvm-cov
+  AIDASH_ARCHIVE_TARGET_DIR: ${{ github.workspace }}/target/ci-archive
+jobs:
+  test:
+    name: Rust tests (${{ inputs.partition }}, ${{ matrix.shard }}/2)
+    runs-on: ubuntu-latest
+    # Identity reached 57/87 serial scoped_remote_execution cases at 180 min
+    # in run 49480695102. Collaboration shards hit 180 min in run 49699160027
+    # with every reported case passing, after #1789 serialized the two-node
+    # conducted_scenarios fixtures. Allow both the same budget.
+    timeout-minutes: ${{ (inputs.partition == 'identity' || inputs.partition == 'collaboration') && 270 || 180 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free runner disk for test archives and test databases
+        run: scripts/free-ci-runner-disk.sh
+      - name: Add runner swap for fallback rebuilds and test spikes
+        run: scripts/setup-ci-swap.sh
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          # An exact pattern permits zero matches after expiry. A named download
+          # fails before the shard can recover. Transfer errors remain fatal.
+          pattern: rust-tests-${{ inputs.partition }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/rust-partition
+      - name: Restore the matching test archive and optional coverage tool
+        run: |
+          scripts/restore-rust-partition.sh \
+            "$RUNNER_TEMP/rust-partition" \
+            '${{ inputs.partition }}' \
+            '${{ github.sha }}' \
+            '${{ inputs.coverage }}'
+      - name: Test the selected partition with disposable services
+        # A retry whose archive expired builds here.
+        run: |
+          cov_flag=()
+          if [[ "${{ inputs.coverage }}" == true ]]; then
+            cov_flag=(--coverage)
+          fi
+          scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --run-archive \
+            --partition '${{ inputs.partition }}' --shard '${{ matrix.shard }}'
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: inputs.coverage
+        with:
+          name: rust-coverage-${{ inputs.partition }}-${{ matrix.shard }}
+          path: coverage/rust-${{ inputs.partition }}-${{ matrix.shard }}.lcov
+          if-no-files-found: error

@@ -56,13 +56,10 @@ async fn goal_must_be_judged_before_a_task_completes() {
 		.iter()
 		.find(|marker| marker["kind"] == "goal_feedback")
 		.expect("the next Agent request must carry the judge's feedback");
-	let instruction = feedback["instruction"].as_str().unwrap();
-	assert!(instruction.contains("The Goal judge: Read the report"));
-	assert!(instruction.contains("Continue the remaining work with your tools now."));
-	assert!(instruction.contains(concat!(
-		"Do not answer with a progress or status report until the Goal is met ",
-		"or a blocker outside your control stops you; then name that blocker."
-	)));
+	let notice = feedback["notice"].as_str().unwrap();
+	assert!(notice.contains("Aidash notice [goal_not_yet_met]"));
+	assert!(notice.contains("The Goal judge") && notice.contains("Read the report"));
+	assert!(notice.contains("A progress report alone does not release it."));
 	assert_eq!(fixture.backend.0.published.lock().unwrap().len(), 1);
 }
 
@@ -173,7 +170,7 @@ fn a_long_transcript_is_cut_from_the_oldest_messages_to_fit_the_judge() {
 		&Default::default(),
 	)
 	.unwrap();
-	request.ensure_fits(64_000).unwrap();
+	assert!(request.projection_bytes() <= 64_000);
 	let ModelContext::Native(cut) = &request.context else {
 		panic!("native judge context")
 	};
@@ -204,7 +201,6 @@ fn a_long_transcript_is_cut_from_the_oldest_messages_to_fit_the_judge() {
 			Some(&cache),
 		)
 		.unwrap();
-		request.ensure_fits(window).unwrap();
 		let ModelContext::Native(cut) = request.context else {
 			panic!("expected Native")
 		};
@@ -256,7 +252,7 @@ fn successful_required_commands_fit_a_small_judge_window() {
 		&evidence,
 	)
 	.unwrap();
-	request.ensure_fits(config.context_window).unwrap();
+	assert!(request.projection_bytes() <= config.context_window);
 	let ModelContext::Native(context) = &request.context else {
 		panic!("native judge context")
 	};
@@ -273,36 +269,41 @@ fn successful_required_commands_fit_a_small_judge_window() {
 }
 
 #[test]
-fn goal_judge_uses_the_remaining_window_when_mandatory_input_needs_reply_room() {
-	let mut config = aidash_domain::model::ModelConfig::from_stored(json!({
-		"provider":"openrouter","model_id":"judge","endpoint":"http://fixture.invalid/v1",
-		"context_window":8192,"provider_max_output_tokens":8192,"modalities":["text"],"cost":{}
+fn goal_judge_dispatches_even_when_mandatory_input_exceeds_the_planning_window() {
+	use aidash_domain::goal::evidence::{CommandResult, Evidence};
+	let config = aidash_domain::model::ModelConfig::from_stored(json!({
+		"provider":"openai_compatible","model_id":"judge","endpoint":"http://fixture.invalid/v1",
+		"context_window":1024,"modalities":["text"],"cost":{}
 	}))
 	.unwrap();
-	let transcript = ModelContext::native_data(&json!({}));
-	let answer = "Report verified.";
-	let evidence = aidash_domain::goal::evidence::Evidence::default();
+	let answer = "Report verified. ".repeat(100);
+	let evidence = Evidence {
+		commands: vec![(
+			"verify".into(),
+			Some(CommandResult::new("verify".into(), Some(0), "checked")),
+		)],
+		..Default::default()
+	};
 	let request = crate::agent::completion::judge_request(
-		"Check report",
-		&transcript,
-		answer,
+		"Run `verify`",
+		&ModelContext::native_data(&json!({})),
+		&answer,
 		&config,
 		&evidence,
 	)
 	.unwrap();
-	let estimated_input = request.estimated_total_tokens() - request.max_output_tokens as usize;
-	config.context_window = estimated_input + 32;
-	let request = crate::agent::completion::judge_request(
-		"Check report",
-		&transcript,
-		answer,
-		&config,
-		&evidence,
-	)
-	.unwrap();
-	assert!(config.reply_room(config.context_window) > 32);
-	assert_eq!(request.max_output_tokens, 32);
-	request.ensure_fits(config.context_window).unwrap();
+	assert!(request.projection_bytes() > config.context_window);
+	assert!(request.max_output_tokens.is_none());
+	let ModelContext::Native(context) = &request.context else {
+		panic!("native judge context")
+	};
+	let data: Value = serde_json::from_str(&context.volatile).unwrap();
+	assert_eq!(data["goal"], "Run `verify`");
+	assert_eq!(data["transcript"]["answer"], answer);
+	let observed = &data["aidash_captured_shell_results"][0];
+	assert_eq!(observed["command"], "verify");
+	assert_eq!(observed["exit_code"], 0);
+	assert_eq!(observed["output_truncated_for_judge"], true);
 }
 
 #[tokio::test]
@@ -346,10 +347,97 @@ async fn declared_could_not_publishes_failed_completion_without_judging() {
 		Some("The requested file is missing.")
 	);
 	let published = fixture.backend.0.published.lock().unwrap();
-	assert_eq!(published.len(), 1);
-	assert!(
-		published[0].contains("could not")
-			&& published[0].contains("The requested file is missing.")
+	// The message holds the Agent's words. Aidash's account of the failure travels on the
+	// completion, and the Home writes its report from that.
+	assert_eq!(*published, ["Completed task"]);
+	let mut completion = *fixture.run.context.final_completion.clone().unwrap();
+	completion.begin_report();
+	assert_eq!(
+		completion.report,
+		[aidash_domain::agent_result::CompletionNotice::CouldNot {
+			reason: "The requested file is missing.".into()
+		}]
+	);
+}
+
+/// An undecided Conductor Request holds a normal completion, never a declared
+/// failure, which ends the request with the Card (ADR 0240 §6).
+#[rstest]
+#[case::could_not(true)]
+#[case::completed(false)]
+#[tokio::test]
+async fn only_a_normal_completion_waits_for_open_conductor_requests(#[case] could_not: bool) {
+	use aidash_domain::goal::{OutcomeDeclaration, TaskOutcome};
+	let mut fixture = goal_fixture();
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	*fixture.backend.0.completion_denial.lock().unwrap() = Some(card_denial(
+		1,
+		aidash_domain::conductor_wait::ConductorWaitIntent::Complete,
+	));
+	if could_not {
+		fixture.run.context.task_outcome = Some(OutcomeDeclaration {
+			outcome: TaskOutcome::CouldNot,
+			reason: Some("The requested file is missing.".into()),
+		});
+	}
+	respond(&mut fixture.run, vec![]);
+	advance_sources(&mut fixture).await.unwrap();
+	if could_not {
+		assert_eq!(fixture.run.phase(), RunPhase::Failed);
+		assert_eq!(fixture.backend.task_value().status, TaskStatus::Failed);
+	} else {
+		assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+		assert_eq!(last_write(&fixture).0, "execution.conductor_wait_refused");
+		assert_eq!(fixture.backend.task_value().status, TaskStatus::Running);
+	}
+}
+
+/// A Conductor Request woke the Conductor while its team or its hand-over is
+/// still out, and the Conductor declared a failure. The failure ends the Card; it
+/// is not turned into one more wait, which the open request would refuse
+/// (ADR 0240 §6).
+#[rstest]
+#[case::team(true)]
+#[case::hand_over(false)]
+#[tokio::test]
+async fn a_declared_failure_ends_a_conductor_that_a_request_woke_from_its_wait(#[case] team: bool) {
+	use aidash_domain::conductor_wait::{AbandoningWait, ConductorWaitIntent};
+	use aidash_domain::goal::{OutcomeDeclaration, TaskOutcome};
+	let mut fixture = goal_fixture();
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	let out = Uuid::new_v4();
+	if team {
+		fixture.run.recovery.team_wait = true;
+		fixture.run.recovery.team_tasks = vec![out];
+	} else {
+		fixture.run.recovery.handoff_task = Some(out);
+	}
+	// Any wait asked for now would be refused, as with an open request.
+	fixture
+		.backend
+		.0
+		.wait_denials
+		.lock()
+		.unwrap()
+		.push_back(card_denial(
+			1,
+			ConductorWaitIntent::Abandon {
+				wait: AbandoningWait::TaskWait,
+				awaits: vec![],
+			},
+		));
+	fixture.run.context.task_outcome = Some(OutcomeDeclaration {
+		outcome: TaskOutcome::CouldNot,
+		reason: Some("The requested file is missing.".into()),
+	});
+	respond(&mut fixture.run, vec![]);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.phase(), RunPhase::Failed);
+	assert_eq!(fixture.backend.task_value().status, TaskStatus::Failed);
+	assert_eq!(
+		fixture.backend.0.wait_denials.lock().unwrap().len(),
+		1,
+		"no wait was asked for"
 	);
 }
 
@@ -385,9 +473,9 @@ async fn unresolved_publish_fails_a_task_without_a_goal_instead_of_erroring() {
 			.as_deref()
 			.is_some_and(|reason| reason.contains("reports/top.csv"))
 	);
+	// What Aidash says is not written into the Agent's words.
 	assert!(
-		completion.text.contains("Aidash ended the Task as failed")
-			&& completion.text.contains("reports/top.csv"),
+		!completion.text.contains("Aidash ended the Task as failed"),
 		"{}",
 		completion.text
 	);
@@ -418,12 +506,22 @@ async fn unresolved_publish_fails_a_could_not_task_and_keeps_the_declaration() {
 		Some("The requested file is missing.")
 	);
 	let completion = fixture.run.context.final_completion.as_ref().unwrap();
-	assert!(completion.harness_failure.is_some());
+	let failure = completion.harness_failure.clone().unwrap();
+	let mut reported = completion.as_ref().clone();
+	reported.begin_report();
+	assert_eq!(
+		reported.report,
+		vec![
+			aidash_domain::agent_result::CompletionNotice::EndedFailed { reason: failure },
+			aidash_domain::agent_result::CompletionNotice::CouldNot {
+				reason: "The requested file is missing.".into()
+			},
+		]
+	);
+	// What Aidash says is not written into the Agent's words.
+	assert_eq!(reported.text, completion.text);
 	assert!(
-		completion.text.contains("Aidash ended the Task as failed")
-			&& completion
-				.text
-				.contains("The Agent could not complete the Task. The requested file is missing."),
+		!completion.text.contains("Aidash ended"),
 		"{}",
 		completion.text
 	);
@@ -473,6 +571,200 @@ async fn held_work_recovery_keeps_the_committed_failure_instead_of_the_draft() {
 	assert!(published.failed());
 	assert_eq!(published.outcome_reason.as_deref(), Some(reason));
 	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+}
+
+#[test]
+fn publication_receipts_record_only_trusted_pre_job_failures() {
+	use aidash_domain::tool::receipts::{PublishJobReceipt, RefusalReceipt};
+	let mut context = fixture().run.context;
+	let call = call(
+		"publish",
+		"drive_publish",
+		json!({"destination":"/reports/"}),
+	);
+	let core = aidash_domain::tool::builtin_contract("drive_publish").unwrap();
+	let blocked = json!(RefusalReceipt::Blocked {
+		operation_id: "call:0".into(),
+		error: aidash_domain::capabilities::errors::CapabilityError::message(409, "stale"),
+	});
+	completion::record_completion_tool(
+		&mut context,
+		&Scripted::tenant("drive_publish").contract(),
+		&call,
+		&blocked,
+	);
+	completion::record_completion_tool(
+		&mut context,
+		&core,
+		&call,
+		&json!(PublishJobReceipt::Failed {
+			job_id: Uuid::nil(),
+			error: "durable".into(),
+			error_code: "conflict".into(),
+		}),
+	);
+	assert!(context.publish_failures.is_empty());
+	completion::record_completion_tool(&mut context, &core, &call, &blocked);
+	completion::record_completion_tool(
+		&mut context,
+		&core,
+		&call,
+		&json!({"error":{"kind":"legacy","message":"字".repeat(310)}}),
+	);
+	let [first, second] = context.publish_failures.as_slice() else {
+		panic!("expected two refusals")
+	};
+	assert_eq!(first.destination, "reports");
+	assert_eq!(first.failure.as_ref().unwrap().message, "stale");
+	let failure = second.failure.as_ref().unwrap();
+	assert_eq!(failure.code, "legacy");
+	assert_eq!(failure.message, "字".repeat(300));
+}
+
+/// The receipt `drive_publish` answers a finished job with: the job's stored result, with its
+/// refusal named beside it.
+fn job_receipt(result: Value, refusal: aidash_domain::drive::refusal::DriveRefusal) -> Value {
+	use aidash_domain::drive::refusal::DataRefusal;
+	let mut result = result;
+	result["refusal"] = json!(aidash_domain::tool::ReceiptRefusal::Data(
+		DataRefusal::Drive(refusal)
+	));
+	result
+}
+
+fn failed_job() -> Value {
+	use aidash_domain::drive::refusal::{DriveRefusal, PublicationFailure};
+	job_receipt(
+		json!(aidash_domain::tool::receipts::PublishJobReceipt::Failed {
+			job_id: Uuid::nil(),
+			error: "stale".into(),
+			error_code: "conflict".into(),
+		}),
+		DriveRefusal::PublicationFailed {
+			job: Uuid::nil(),
+			failure: PublicationFailure::Conflict,
+			detail: "stale".into(),
+		},
+	)
+}
+
+fn conflicting_job() -> Value {
+	job_receipt(
+		json!({"status":"conflict","paths":["a.txt"]}),
+		aidash_domain::drive::refusal::DriveRefusal::PublicationConflict {
+			detail: r#"{"paths":["a.txt"]}"#.into(),
+		},
+	)
+}
+
+fn unread_job() -> Value {
+	use aidash_domain::drive::refusal::{DataRefusal, DriveRefusal};
+	let mut receipt = DataRefusal::Drive(DriveRefusal::PublicationUnread {
+		job: Uuid::nil(),
+		detail: "database".into(),
+	})
+	.receipt();
+	receipt["job_id"] = json!(Uuid::nil());
+	receipt
+}
+
+fn refused_before_the_job() -> Value {
+	use aidash_domain::drive::refusal::{DataRefusal, DriveRefusal};
+	DataRefusal::Drive(DriveRefusal::Conflict {
+		detail: "stale".into(),
+	})
+	.receipt()
+}
+
+/// What a `drive_publish` call answered with `receipt` leaves as completion evidence, and
+/// with `stop` the same after the Run stopped between storing the result and saving the event.
+async fn publication_evidence(receipt: Value, stop: bool) -> Vec<(String, String, String)> {
+	let mut fixture = fixture();
+	let publish = Scripted::new(
+		ToolSpec {
+			name: "drive_publish".into(),
+			description: "Publish".into(),
+			parameters: json!({"type":"object"}),
+		},
+		"drive_publish",
+	);
+	*publish.outputs.lock().unwrap() = [receipt].into();
+	Arc::get_mut(&mut fixture.backend.0)
+		.expect("sole owner")
+		.custom
+		.insert("drive_publish".into(), publish.clone());
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"publish",
+			"drive_publish",
+			json!({"destination":"/reports/"}),
+		)],
+	);
+	if stop {
+		let before = fixture.run.clone();
+		*fixture.backend.0.failing_save.lock().unwrap() = Some("execution.tool_recorded");
+		advance_sources(&mut fixture).await.unwrap_err();
+		fixture.run = before;
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(publish.invocations(), 1);
+	last_write(&fixture)
+		.1
+		.context
+		.publish_failures
+		.into_iter()
+		.map(|attempt| {
+			let failure = attempt.failure.expect("a recorded failure");
+			(attempt.destination, failure.code, failure.message)
+		})
+		.collect()
+}
+
+#[rstest]
+#[case::failed_job(failed_job(), None)]
+#[case::conflicting_job(conflicting_job(), None)]
+#[case::unread_job(unread_job(), None)]
+#[case::refused_before_the_job(refused_before_the_job(), Some(("drive_conflict", "stale")))]
+#[tokio::test]
+async fn a_replayed_publication_records_what_the_live_call_records(
+	#[case] receipt: Value,
+	#[case] expected: Option<(&str, &str)>,
+) {
+	let expected: Vec<_> = expected
+		.into_iter()
+		.map(|(code, message)| ("reports".to_owned(), code.to_owned(), message.to_owned()))
+		.collect();
+	assert_eq!(publication_evidence(receipt.clone(), false).await, expected);
+	assert_eq!(publication_evidence(receipt, true).await, expected);
+}
+
+#[rstest]
+#[case::core("core.drives@1", 1)]
+#[case::untrusted("integration.mcp@1", 0)]
+fn descriptor_publish_receipts_require_the_admitted_drive_provider(
+	#[case] provider: &str,
+	#[case] count: usize,
+) {
+	let mut context = fixture().run.context;
+	let mut snapshot = DeferredSnapshot::default();
+	snapshot.bind(
+		QualifiedRef::builtin(NODE, "drive_publish"),
+		"tool",
+		"Publish",
+		json!({"operation":"drive_publish","provider":provider}),
+		Some("publish"),
+		BindingOrigin::Explicit,
+	);
+	context.binding_snapshot = Some(Box::new(snapshot.snapshot()));
+	let contract = Scripted::core_descriptor("drive_publish").contract();
+	completion::record_completion_tool(
+		&mut context,
+		&contract,
+		&call("id", "publish", json!({"destination":"reports"})),
+		&json!({"error":"denied"}),
+	);
+	assert_eq!(context.publish_failures.len(), count);
 }
 
 #[rstest]

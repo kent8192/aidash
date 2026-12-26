@@ -54,7 +54,7 @@ pub(in crate::database) fn is_beside() -> bool {
 /// The held-transaction reports do not count this work, since its waits are
 /// bounded. `aidash_beside_seconds`, labelled by `site`, records how long it
 /// ran instead, so time spent beside held rows stays visible (#1847).
-/// Boxed and not an `async fn`, like [`crate::database::held::flow`].
+/// Boxed and not an `async fn`, so that callers do not carry its state.
 pub(crate) fn beside<F: Future>(site: &'static str, work: F) -> impl Future<Output = F::Output> {
 	let work = USE.scope(Use::Beside, Box::pin(work));
 	async move {
@@ -64,6 +64,13 @@ pub(crate) fn beside<F: Future>(site: &'static str, work: F) -> impl Future<Outp
 			.record(started.elapsed().as_secs_f64());
 		output
 	}
+}
+
+/// Whether the transaction being opened is an independent audit.
+#[cfg(any(debug_assertions, test))]
+pub(in crate::database) fn auditing() -> bool {
+	USE.try_with(|mode| matches!(mode, Use::Audit))
+		.unwrap_or(false)
 }
 
 pub(crate) async fn borrowed<F: Future>(work: F) -> F::Output {
@@ -115,14 +122,6 @@ impl Pool {
 
 	pub(crate) async fn serializable_in_cell(&self, scope: &TenancyScope) -> Result<Transaction> {
 		in_other_cell(self.begin_serializable(scope)).await
-	}
-
-	pub(crate) async fn atomic_in_cell<T>(
-		&self,
-		scope: &TenancyScope,
-		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
-	) -> Result<T> {
-		in_other_cell(self.atomic(scope, work)).await
 	}
 }
 

@@ -7,6 +7,8 @@ use crate::{
 	apps::execution::{models::RunInput, services::input_ledger::closing},
 	store::Store,
 };
+use aidash_domain::agent_result::TeamNotice;
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::{
 	Task, TaskStatus,
 	deliverable::Completion,
@@ -14,7 +16,7 @@ use aidash_domain::{
 	run_input::TEAM_NOTICE_PREFIX,
 	topology::journal::{Change as JournalChange, Route as JournalRoute},
 };
-use reinhardt::{db::backends::TransactionExecutor, query::LockType};
+use reinhardt::db::backends::TransactionExecutor;
 
 async fn card_of(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<Option<Uuid>> {
 	native::query_scalar::<Option<Uuid>>(
@@ -51,6 +53,38 @@ pub(crate) async fn held_work_revision(
 		.and_then(|(seat, _)| team.runtime.work.held_revision(seat)))
 }
 
+/// Whether an External Agent seat still holds an Ask by ID. It answers each one by
+/// its ID before it ends, so one that is left arrived meanwhile. Its closing text
+/// belongs to other work and must not answer this Ask (ADR 0252 §3).
+fn holds_keyed_ask(team: &Saved, seat: &str) -> bool {
+	team.runtime
+		.members
+		.get(seat)
+		.is_some_and(|member| member.external_agent.is_some())
+		&& team
+			.runtime
+			.work
+			.held_requests(seat)
+			.iter()
+			.any(|request| request.request_id.is_some())
+}
+
+/// [`holds_keyed_ask`] for the seat `run` works in, under the Card's head lock.
+pub(crate) async fn seat_was_asked_again(
+	tx: &mut dyn TransactionExecutor,
+	card: Uuid,
+	run: Uuid,
+) -> Result<bool> {
+	let Some(team) = super::journal::read(tx, card).await? else {
+		return Ok(false);
+	};
+	Ok(team
+		.runtime
+		.members
+		.iter()
+		.any(|(seat, member)| member.run == Some(run) && holds_keyed_ask(&team, seat)))
+}
+
 #[derive(Debug)]
 pub(crate) enum End {
 	Completion,
@@ -67,7 +101,7 @@ pub(crate) struct LockedCard {
 /// Team tools and stops lock the Card before member Tasks and Runs. A
 /// simultaneous cancellation must follow the same order, before any event.
 pub(crate) async fn lock_card(
-	tx: &mut dyn TransactionExecutor,
+	tx: &mut native::Transaction,
 	task: Uuid,
 ) -> Result<Option<LockedCard>> {
 	let card: Option<Uuid> = native::query_scalar(
@@ -84,7 +118,7 @@ pub(crate) async fn lock_card(
 			.and_where(Expr::col(("tasks", "id")).eq(Expr::value(task)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut *tx)
+	.scalar_optional(&mut **tx)
 	.await?
 	.flatten();
 	let Some(card) = card else {
@@ -93,7 +127,7 @@ pub(crate) async fn lock_card(
 	let Some(tenant) = lock_card_thread(tx, card).await? else {
 		return Ok(None);
 	};
-	let Some(team) = super::journal::read(tx, card).await? else {
+	let Some(team) = super::journal::read(&mut **tx, card).await? else {
 		return Ok(None);
 	};
 	Ok(Some(LockedCard { card, tenant, team }))
@@ -104,24 +138,38 @@ pub(crate) async fn lock_card(
 /// writes share it too (guard_conducted_task_write, execution 0315).
 /// Settlement can be reached with another Run already held; a cycle through
 /// that Run ends as a deadlock error, which the transaction owner retries.
-pub(super) async fn lock_card_thread(
-	tx: &mut dyn TransactionExecutor,
+///
+/// What settles can go on to a member at once, and that checks the member's
+/// authority. The policy is therefore held before the Card (ADR 0256).
+pub(crate) async fn lock_card_thread(
+	tx: &mut native::Transaction,
 	card: Uuid,
 ) -> Result<Option<String>> {
-	if !crate::apps::execution::models::CardHead::lock(tx, card).await? {
+	let Some(tenant) = crate::apps::workspaces::models::Thread::tenant_in(&mut **tx, card).await?
+	else {
+		return Ok(None);
+	};
+	crate::authorization::Authorization::hold(tx, &tenant).await?;
+	if !crate::apps::execution::models::CardHead::lock_ordered(&mut **tx, card).await? {
 		return Ok(None);
 	}
-	let sql = Query::select()
-		.column(Alias::new("tenant"))
-		.from("threads")
-		.and_where(Expr::col("id").eq(Expr::value(card)))
-		.and_where(Expr::col("deleted_at").is_null())
-		.lock(LockType::Share)
-		.to_string(PostgresQueryBuilder);
+	// A command of another Node already holds the member's Task. It takes the
+	// Card without waiting, like the head above, and the Node is told to retry.
 	crate::database::contention::row(
 		"threads",
 		card,
-		native::query_scalar(&sql).scalar_optional(tx),
+		crate::database::lock_order::late::scalar_optional(
+			&mut **tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(card)],
+			crate::database::lock_order::LockMode::Share,
+			Query::select()
+				.column(Alias::new("tenant"))
+				.from("threads")
+				.and_where(Expr::col("id").eq(Expr::value(card)))
+				.and_where(Expr::col("deleted_at").is_null())
+				.to_owned(),
+		),
 	)
 	.await
 }
@@ -234,6 +282,11 @@ pub(crate) async fn ended(
 	};
 
 	let wake_for_node = node_holder.is_some();
+	if completion.is_some_and(|c| !c.failed()) && holds_keyed_ask(&team, &holder) {
+		return Err(Error::Conflict(
+			"another Ask arrived while the External Agent seat ended".into(),
+		));
+	}
 	if let Some(completion) = completion.filter(|c| !c.failed() && !c.text.trim().is_empty()) {
 		// A Node cannot read an unpinned attachment, so the files on the
 		// Completion Message travel with it (#1521 decision 9). The Message
@@ -304,7 +357,7 @@ pub(crate) async fn ended(
 	// A Node may have been dispatched after the Conductor began waiting.
 	// Its Task is then absent from the wait's original list of Tasks.
 	if wake_for_node {
-		let receiver = RunInput::inbox_receiver(&mut **tx, conductor).await?;
+		let receiver = RunInput::read_run(&mut **tx, conductor).await?;
 		if !closing(&receiver)
 			&& (!receiver.is_local(store.deployment.as_str())
 				|| !goals::task(&mut **tx, receiver.task_id, false)
@@ -316,7 +369,11 @@ pub(crate) async fn ended(
 				store,
 				&mut **tx,
 				conductor,
-				&stop,
+				&[TeamNotice::TaskOrphaned {
+					task: task.id,
+					holder: holder.to_string(),
+				}
+				.into()],
 				format!("{TEAM_NOTICE_PREFIX}orphaned:{}", task.id),
 				None,
 				team.cause(),
@@ -340,9 +397,6 @@ async fn host_return(
 	input: ConfirmedInput,
 ) -> Result<bool> {
 	let message = input.message;
-	let reference = json!({"returned_by":"host","completion_message_id":message,
-		"notice":"Ended without work_return; the host returned its last message."})
-	.to_string();
 	let max_rounds = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
 		&mut **tx, tenant,
 	)
@@ -352,7 +406,6 @@ async fn host_return(
 			&mut **tx,
 			JournalChange::Routed(JournalRoute::HostReturned {
 				from: holder.into(),
-				text: reference,
 				input,
 				max_rounds: u64::from(max_rounds),
 			}),
@@ -413,11 +466,36 @@ async fn completion_attachments(
 	ids.iter()
 		.map(|id| {
 			let sha256 = found.get(id).cloned().ok_or_else(|| {
-				Error::Invalid("Completion Message attachments are unavailable".into())
+				Error::ToolRefused(CallRefusal::CompletionAttachmentsUnavailable.refused())
 			})?;
 			Ok(ConfirmedAttachment { id: *id, sha256 })
 		})
 		.collect()
+}
+
+pub(crate) async fn could_not(
+	tx: &mut dyn TransactionExecutor,
+	task: &mut Task,
+	detail: Option<String>,
+) -> Result<()> {
+	let outcome = aidash_domain::goal::TaskOutcome::CouldNot;
+	crate::database::lock_order::execute_update_for_mode(
+		tx,
+		crate::database::lock_order::LockResource::Tasks,
+		vec![crate::database::lock_order::LockKey::Uuid(task.id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("outcome", outcome.as_str())
+				.value("outcome_reason", detail.clone())
+				.and_where(Expr::col("id").eq(Expr::value(task.id)));
+		},
+	)
+	.await?;
+	task.outcome = Some(outcome);
+	task.outcome_reason = detail;
+	Ok(())
 }
 
 pub(crate) async fn failed(
@@ -429,14 +507,18 @@ pub(crate) async fn failed(
 	reason: Option<&str>,
 ) -> Result<()> {
 	if let End::Orphaned(reason) = ended(store, tx, locked, task, run, None, reason).await? {
-		native::query(
-			&Query::update()
-				.table("tasks")
-				.value("outcome_reason", reason.clone())
-				.and_where(Expr::col("id").eq(Expr::value(task.id)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut **tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(task.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("outcome_reason", reason.clone())
+					.and_where(Expr::col("id").eq(Expr::value(task.id)));
+			},
 		)
-		.execute(&mut **tx)
 		.await?;
 		task.outcome_reason = Some(reason);
 	}
@@ -607,6 +689,7 @@ mod tests {
 			subnode: None,
 			stream: Some(journal::stream(&mut *tx, card.id).await.unwrap()),
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		team.change(
@@ -617,6 +700,7 @@ mod tests {
 				links: Default::default(),
 				limits: Default::default(),
 				bindings: Default::default(),
+				confirmed_inputs: Default::default(),
 			})),
 			"apply".into(),
 		)
@@ -642,17 +726,21 @@ mod tests {
 		)
 		.await
 		.unwrap();
-		native::query(
-			&Query::update()
-				.table("tasks")
-				.value("node_handoff_card_id", card.id)
-				.and_where(Expr::col("id").eq(Expr::value(delegated.id)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(delegated.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("node_handoff_card_id", card.id)
+					.and_where(Expr::col("id").eq(Expr::value(delegated.id)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
-		let locked = lock_card(&mut *tx, delegated.id).await.unwrap();
+		let locked = lock_card(&mut tx, delegated.id).await.unwrap();
 		let end = ended(
 			&store,
 			&mut tx,
@@ -740,29 +828,45 @@ mod tests {
 			model: None,
 			allowance: Allowance::default(),
 			role_prompt: None,
+			external_agent: None,
 		};
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
-		native::query(
-			&Query::update()
-				.table("threads")
-				.value("card_thread_id", card.id)
-				.and_where(Expr::col("id").eq(Expr::value(child_thread.id)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(child_thread.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("card_thread_id", card.id)
+					.and_where(Expr::col("id").eq(Expr::value(child_thread.id)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
-		for tid in [lead_task.id, holder_task.id, peer_task.id] {
-			native::query(
-				&Query::update()
-					.table("tasks")
-					.value("status", TaskStatus::Running.as_str())
-					.value("owner", "alice")
-					.and_where(Expr::col("id").eq(Expr::value(tid)))
-					.to_string(PostgresQueryBuilder),
+		for tid in crate::database::lock_order::SortedIds::new([
+			lead_task.id,
+			holder_task.id,
+			peer_task.id,
+		])
+		.iter()
+		.copied()
+		{
+			crate::database::lock_order::execute_update_for_mode(
+				&mut *tx,
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(tid)],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value("status", TaskStatus::Running.as_str())
+						.value("owner", "alice")
+						.and_where(Expr::col("id").eq(Expr::value(tid)));
+				},
 			)
-			.execute(&mut *tx)
 			.await
 			.unwrap();
 		}
@@ -773,6 +877,7 @@ mod tests {
 			subnode: Some(SubnodeId(card.id)),
 			stream: Some(stream),
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		team.append_in(
@@ -792,6 +897,7 @@ mod tests {
 					("holder".into(), binding.clone()),
 					("peer".into(), binding),
 				]),
+				confirmed_inputs: Default::default(),
 			})),
 			"topo-1".into(),
 			None,
@@ -859,6 +965,7 @@ mod tests {
 			&store,
 			&mut *tx,
 			JournalChange::Routed(JournalRoute::Asked {
+				request_id: None,
 				from: "lead".into(),
 				thread: "lead-holder".into(),
 				to: "holder".into(),
@@ -874,6 +981,7 @@ mod tests {
 			&store,
 			&mut *tx,
 			JournalChange::Routed(JournalRoute::Asked {
+				request_id: None,
 				from: "holder".into(),
 				thread: "holder-peer".into(),
 				to: "peer".into(),
@@ -889,7 +997,7 @@ mod tests {
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
 		// Task settlement normally precedes the terminal phase write.
-		let locked = lock_card(&mut *tx, holder_task.id).await.unwrap().unwrap();
+		let locked = lock_card(&mut tx, holder_task.id).await.unwrap().unwrap();
 		assert!(!locked.team.state.members["holder"].run_ended);
 		let updated_holder = goals::task(&mut *tx, holder_task.id, false).await.unwrap();
 		let completion =
@@ -917,7 +1025,7 @@ mod tests {
 		)
 		.await
 		.unwrap();
-		let locked = lock_card(&mut *tx, holder_task.id)
+		let locked = lock_card(&mut tx, holder_task.id)
 			.await
 			.unwrap()
 			.expect("locked card");
@@ -963,9 +1071,27 @@ mod tests {
 	}
 
 	#[rstest::rstest]
+	#[case(None, false, false)]
+	#[case(
+		Some(aidash_domain::ControlSource::DeploymentAdministrator),
+		false,
+		false
+	)]
+	#[case(Some(aidash_domain::ControlSource::Tenant), false, false)]
+	#[case(Some(aidash_domain::ControlSource::System), false, false)]
+	#[case(
+		Some(aidash_domain::ControlSource::DeploymentAdministrator),
+		true,
+		true
+	)]
+	#[case(Some(aidash_domain::ControlSource::Tenant), true, true)]
+	#[case(Some(aidash_domain::ControlSource::Tenant), true, false)]
 	#[tokio::test]
 	async fn orphaned_work_stop_effects_cancel_peers_leaving_orphan_untouched(
 		#[future] database: DatabaseFixture,
+		#[case] pause: Option<aidash_domain::ControlSource>,
+		#[case] team_stop: bool,
+		#[case] parent: bool,
 	) {
 		let database = database.await;
 		database.tenant("acme").await;
@@ -1038,29 +1164,45 @@ mod tests {
 			model: None,
 			allowance: Allowance::default(),
 			role_prompt: None,
+			external_agent: None,
 		};
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
-		native::query(
-			&Query::update()
-				.table("threads")
-				.value("card_thread_id", card.id)
-				.and_where(Expr::col("id").eq(Expr::value(child_thread.id)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(child_thread.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("card_thread_id", card.id)
+					.and_where(Expr::col("id").eq(Expr::value(child_thread.id)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
-		for tid in [lead_task.id, holder_task.id, peer_task.id] {
-			native::query(
-				&Query::update()
-					.table("tasks")
-					.value("status", TaskStatus::Running.as_str())
-					.value("owner", "alice")
-					.and_where(Expr::col("id").eq(Expr::value(tid)))
-					.to_string(PostgresQueryBuilder),
+		for tid in crate::database::lock_order::SortedIds::new([
+			lead_task.id,
+			holder_task.id,
+			peer_task.id,
+		])
+		.iter()
+		.copied()
+		{
+			crate::database::lock_order::execute_update_for_mode(
+				&mut *tx,
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(tid)],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value("status", TaskStatus::Running.as_str())
+						.value("owner", "alice")
+						.and_where(Expr::col("id").eq(Expr::value(tid)));
+				},
 			)
-			.execute(&mut *tx)
 			.await
 			.unwrap();
 		}
@@ -1071,6 +1213,7 @@ mod tests {
 			subnode: Some(SubnodeId(card.id)),
 			stream: Some(stream),
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		team.append_in(
@@ -1090,6 +1233,7 @@ mod tests {
 					("holder".into(), binding.clone()),
 					("peer".into(), binding),
 				]),
+				confirmed_inputs: Default::default(),
 			})),
 			"topo-1".into(),
 			None,
@@ -1200,6 +1344,7 @@ mod tests {
 			&store,
 			&mut *tx,
 			JournalChange::Routed(JournalRoute::Asked {
+				request_id: None,
 				from: "lead".into(),
 				thread: "lead-holder".into(),
 				to: "holder".into(),
@@ -1227,7 +1372,7 @@ mod tests {
 		// both before and after this owner has published an event.
 		let mut holder = store.pool.begin(&scope).await.unwrap();
 		assert!(
-			lock_card(&mut *holder, peer_task.id)
+			lock_card(&mut holder, peer_task.id)
 				.await
 				.unwrap()
 				.is_some()
@@ -1283,33 +1428,84 @@ mod tests {
 		}
 		holder.rollback().await.unwrap();
 
+		if let Some(source) = pause {
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			store
+				.control_one_in_as(
+					&mut *tx,
+					peer_run.id,
+					aidash_domain::RunControlAction::Pause,
+					source,
+				)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+			let mut check = store.pool.begin(&scope).await.unwrap();
+			assert!(matches!(
+				super::super::teams::require_replaceable(&mut *check, peer_run.id).await,
+				Err(crate::Error::Conflict(_))
+			));
+			check.rollback().await.unwrap();
+		}
 		let mut tx = store.pool.begin(&scope).await.unwrap();
-		let locked = lock_card(&mut *tx, holder_task.id)
+		let locked = lock_card(&mut tx, holder_task.id)
 			.await
 			.unwrap()
 			.expect("locked card");
 		let updated_holder = goals::task(&mut *tx, holder_task.id, false).await.unwrap();
 
-		let end = ended(
-			&store,
-			&mut tx,
-			Some(locked),
-			&updated_holder,
-			Some(holder_run.id),
-			None,
-			Some("crashed"),
-		)
-		.await
-		.unwrap();
-		assert!(matches!(end, End::Orphaned(_)), "{end:?}");
-
+		if team_stop {
+			let mut saved = super::journal::read(&mut *tx, card.id)
+				.await
+				.unwrap()
+				.unwrap();
+			stops::stop_locked(
+				&mut tx,
+				&store,
+				"acme",
+				card.id,
+				lead_run.id,
+				&mut saved,
+				"team stop",
+				None,
+			)
+			.await
+			.unwrap();
+		} else {
+			let end = ended(
+				&store,
+				&mut tx,
+				Some(locked),
+				&updated_holder,
+				Some(holder_run.id),
+				None,
+				Some("crashed"),
+			)
+			.await
+			.unwrap();
+			assert!(matches!(end, End::Orphaned(_)), "{end:?}");
+		}
 		let reloaded = super::journal::read(&mut *tx, card.id)
 			.await
 			.unwrap()
 			.unwrap();
 		assert!(reloaded.state.stopped.is_some());
-		assert_eq!(reloaded.state.orphaned_by, Some(holder_task.id));
-		assert!(reloaded.state.has_unconfirmed_run_end(peer_run.id));
+		assert_eq!(
+			reloaded.state.orphaned_by,
+			(!team_stop).then_some(holder_task.id)
+		);
+		assert_eq!(
+			reloaded.state.has_unconfirmed_run_end(peer_run.id),
+			pause.is_none()
+		);
+		assert_eq!(
+			reloaded
+				.state
+				.deferred_stops
+				.awaiting_human
+				.contains_key(&peer_run.id),
+			pause.is_some()
+		);
 		let unended = stops::unended_runs(&mut *tx, &reloaded).await.unwrap();
 		assert!(unended.contains(&prior_run.id), "{unended:?}");
 		assert!(unended.contains(&peer_run.id), "{unended:?}");
@@ -1320,23 +1516,81 @@ mod tests {
 				.await
 				.unwrap()
 				.status,
-			TaskStatus::Cancelled
+			if pause.is_some() {
+				TaskStatus::Running
+			} else {
+				TaskStatus::Cancelled
+			}
 		);
 		assert_eq!(
 			RunInput::locked_run(&mut *tx, peer_run.id)
 				.await
 				.unwrap()
 				.control,
-			RunControl::Cancelled
+			if pause.is_some() {
+				RunControl::Paused
+			} else {
+				RunControl::Cancelled
+			}
 		);
 		assert_eq!(
 			goals::task(&mut *tx, holder_task.id, false)
 				.await
 				.unwrap()
 				.status,
-			TaskStatus::Running,
+			if team_stop {
+				TaskStatus::Cancelled
+			} else {
+				TaskStatus::Running
+			},
 			"Stop::Orphaned must not cancel the orphaned holder Task itself"
 		);
 		tx.commit().await.unwrap();
+		if let Some(source) = pause {
+			use super::journal::reconcile::{reconcile_subnode, tests::test_federation};
+			let fed = test_federation(store.clone());
+			reconcile_subnode(&fed, &scope, card.id).await.unwrap();
+			assert_eq!(
+				store.run(&scope, peer_run.id).await.unwrap().control,
+				RunControl::Paused
+			);
+			if parent {
+				let mut tx = store.pool.begin(&scope).await.unwrap();
+				stops::stop_thread_and_planned_subnodes(
+					&mut *tx,
+					&store,
+					card.id,
+					"human cancelled",
+					"cancel-parent",
+				)
+				.await
+				.unwrap();
+				tx.commit().await.unwrap();
+			} else {
+				store
+					.control(&scope, peer_run.id, aidash_domain::RunControlAction::Resume)
+					.await
+					.unwrap();
+			}
+			reconcile_subnode(&fed, &scope, card.id).await.unwrap();
+			let preserve =
+				parent && source == aidash_domain::ControlSource::DeploymentAdministrator;
+			assert_eq!(
+				store.run(&scope, peer_run.id).await.unwrap().control,
+				if preserve {
+					RunControl::Paused
+				} else {
+					RunControl::Cancelled
+				}
+			);
+			assert_eq!(
+				store.task(&scope, peer_task.id).await.unwrap().status,
+				if preserve {
+					TaskStatus::Running
+				} else {
+					TaskStatus::Cancelled
+				}
+			);
+		}
 	}
 }

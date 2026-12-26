@@ -47,6 +47,37 @@ fn credential_refusals_keep_status_and_report_the_reason() {
 }
 
 #[test]
+fn a_refusal_reads_the_same_whatever_its_reason() {
+	use aidash_application::Error as ApplicationError;
+	use aidash_domain::{Error as DomainError, ForbiddenReason};
+	let reason = ForbiddenReason::PolicyDenied;
+	let lifted = ApplicationError::from(DomainError::ForbiddenBecause(reason));
+	assert!(matches!(lifted, ApplicationError::ForbiddenBecause(_)));
+	let plain = Error::ForbiddenBecause(ForbiddenReason::NotVisible);
+	assert!(plain.is_forbidden());
+	assert_eq!(plain.forbidden_reason(), Some(ForbiddenReason::NotVisible));
+	let message = plain.to_string();
+	let plain = plain.http_response();
+	assert_eq!(plain.status.as_u16(), 403);
+	for error in [
+		Error::from(lifted),
+		Error::from(DomainError::ForbiddenBecause(reason)),
+		Error::from(ApplicationError::from(Error::ForbiddenBecause(reason))),
+	] {
+		assert!(error.is_forbidden());
+		assert_eq!(error.forbidden_reason(), Some(reason));
+		assert_eq!(error.to_string(), message);
+		let response = error.http_response();
+		assert_eq!(response.status, plain.status);
+		assert_eq!(response.headers, plain.headers);
+		assert_eq!(response.body, plain.body);
+	}
+	// A credential refusal tells its caller why, so it is a different answer.
+	let credential = Error::from(ApplicationError::IdentityDisabled);
+	assert!(!credential.is_forbidden());
+}
+
+#[test]
 fn an_unbound_provider_is_provider_unavailable_and_not_an_access_error() {
 	let error = Error::from(aidash_application::Error::ProviderUnbound {
 		provider: "openrouter".into(),
@@ -382,7 +413,7 @@ fn a_permanent_database_error_still_fails_the_run(database_error: DatabaseError)
 	// Assert
 	assert!(matches!(
 		failure,
-		aidash_application::recovery::ExecutionFailure::Other(_)
+		aidash_application::recovery::ExecutionFailure::Database(_)
 	));
 }
 

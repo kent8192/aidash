@@ -3,15 +3,16 @@ use super::{definitions, distribution};
 use crate::{
 	Error, Result,
 	ports::marketplace::{DefinitionScope, InstallationRead, InstallationScope, StagingScope},
-	registry::DefinitionValidation,
+	registry::{DefinitionValidation, keep_stored_defaults},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	marketplace::definitions::{
 		installation_id as id, key, manifest, prospective_installation as prospective, reference,
 	},
 	marketplace::installations::{same, stage_revision},
 	marketplace::*,
-	registry::{EntityRef, Entry},
+	registry::{EntityRef, Entry, rules::overlay_config},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -42,9 +43,12 @@ fn conflict() -> Error {
 }
 
 pub async fn owned(scope: &mut dyn InstallationRead, id: &str) -> Result<Installation> {
-	let install: Installation = scope.installation(id).await?.ok_or(Error::Forbidden)?;
+	let install: Installation = scope
+		.installation(id)
+		.await?
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	if install.tenant != scope.tenant() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	scope
 		.require(
@@ -124,7 +128,7 @@ pub(super) fn secret_assignments(revision: &Revision) -> Result<BTreeMap<String,
 	let mut assignments = BTreeMap::new();
 	if let Some(slot) = aidash_domain::tenant_secrets::definition_secret(&package.entity) {
 		let chosen = aidash_domain::tenant_secrets::definition_secret(&revision.entry)
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
 		assignments.insert(slot, chosen);
 	}
 	Ok(assignments)
@@ -193,7 +197,7 @@ async fn stage_dependencies(
 			continue;
 		}
 		if seen.len() > 128 {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		if source.key != root.key {
 			pending.push((source.clone(), true));
@@ -219,7 +223,7 @@ async fn stage_dependencies(
 			}
 			let child = distribution::load(scope, package, "marketplace.read").await?;
 			if child.kind != dep.kind || child.kind == aidash_domain::playbook::KIND {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 			}
 			distribution::readable(scope, &child, node).await?;
 			pending.push((child, false));
@@ -275,7 +279,7 @@ pub async fn install(
 		let current = scope
 			.revision(&install.id, existing.latest_revision)
 			.await?;
-		if !same(&current, &resolved.0, &input.config, &resolved.2) {
+		if !unchanged(&current, &source, &input.config, &resolved)? {
 			return Err(conflict());
 		}
 		remember(
@@ -356,7 +360,7 @@ pub async fn configure(
 	require_secret_use(scope, &resolved.0).await?;
 	// Unchanged retries do not manufacture a new pending revision, including
 	// retries with an old optimistic revision after the identical change won.
-	let next = if same(&current, &resolved.0, &input.config, &resolved.2) {
+	let next = if unchanged(&current, &current.source, &input.config, &resolved)? {
 		current.revision
 	} else {
 		if input.expected_revision != install.latest_revision {
@@ -381,6 +385,25 @@ pub async fn configure(
 	)
 	.await?;
 	view(scope, id, Some(next), node).await
+}
+
+/// Whether `resolved` is what `current` already holds. A field that neither the
+/// package nor the configuration names was filled by the defaults of the release
+/// that staged it, so a revision staged by another release stays the same one
+/// and keeps its bytes. The next real change pins the current defaults.
+fn unchanged(
+	current: &Revision,
+	source: &Version,
+	config: &Value,
+	resolved: &(Entry, Vec<EntityRef>, Vec<DependencyBinding>),
+) -> Result<bool> {
+	let mut candidate = resolved.0.clone();
+	if current.source.digest == source.digest {
+		let mut declared = manifest(source)?.entity.config;
+		overlay_config(&mut declared, config)?;
+		keep_stored_defaults(&mut candidate, &declared, &current.entry);
+	}
+	Ok(same(current, &candidate, config, &resolved.2))
 }
 
 /// Naming a Tenant Secret needs `secret.use` on it, which is separate from
@@ -409,9 +432,9 @@ async fn replay(
 		// A revoked installation hides its old idempotency result and conflict.
 		view(
 			scope,
-			saved.result["installation"]
-				.as_str()
-				.ok_or(Error::Forbidden)?,
+			saved.result["installation"].as_str().ok_or_else(|| {
+				Error::Internal("saved install result holds no installation".into())
+			})?,
 			saved.result["revision"].as_i64(),
 			node,
 		)
@@ -463,9 +486,12 @@ pub async fn stage(
 		} = context.source
 		{
 			let original = manifest(source)?.entity;
-			let documents = scope.documents(&original).await?.ok_or(Error::Forbidden)?;
+			let documents = scope
+				.documents(&original)
+				.await?
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 			if digest != aidash_domain::registry::knowledge::digest(&documents) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 			}
 			if aidash_domain::registry::knowledge::contains_images(&documents) {
 				return Err(Error::Invalid("private reference images cannot be copied; register a new version from the originals".into()));

@@ -1,5 +1,6 @@
 //! Review an exact pending closure, then approve and activate it in one scope.
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::registry::rules::digest;
 use serde::{Deserialize, Serialize};
 
@@ -92,9 +93,9 @@ async fn apply(
 		let install = scope
 			.installation(&selection.installation)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 		if install.tenant != input.tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		if install.latest_revision != selection.revision
 			|| install.activation_revision != selection.expected_activation_revision
@@ -120,12 +121,12 @@ async fn apply(
 			.entry
 			.installation
 			.as_ref()
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::WrongScope))?;
 		if projection.tenant != input.tenant
 			|| projection.installation != install.id
 			|| projection.revision != selection.revision
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		if references
 			.insert((entry.id, entry.version), revision.entry)
@@ -182,7 +183,7 @@ async fn apply(
 			)
 			.await?
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		let entry = scope
 			.raw_definition(&EntityRef {
@@ -191,13 +192,13 @@ async fn apply(
 			})
 			.await?;
 		if entry.id != id || entry.version != version {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		if let Some(projection) = &entry.installation {
 			let installation = scope
 				.installation(&projection.installation)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 			let retained = scope
 				.revision(&projection.installation, projection.revision)
 				.await?;
@@ -206,7 +207,7 @@ async fn apply(
 				|| installation.active_revision != Some(projection.revision)
 				|| retained.entry != entry
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 			}
 		}
 		let mut local = entry.clone();
@@ -220,26 +221,26 @@ async fn apply(
 		for (reference, kind) in definitions::refs(entry, node)? {
 			let dependency = admitted
 				.get(&(reference.id, reference.version))
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
 			if !kind.is_empty() && dependency.kind != kind {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 			}
 			if entry.kind == "bundle" && !matches!(dependency.kind.as_str(), "tool" | "bundle") {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 			}
 		}
 		if entry.kind == "tool" {
 			let descriptor: aidash_domain::tool::providers::ToolDescriptor =
 				serde_json::from_value(entry.config.clone())?;
 			if descriptor.registry_deployment != node {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 			}
 			if let Some(lifecycle) = descriptor.lifecycle {
 				for (reference, suffix) in [(lifecycle.poll, "poll"), (lifecycle.cancel, "cancel")]
 				{
 					let companion = admitted
 						.get(&(reference.id, reference.version))
-						.ok_or(Error::Forbidden)?;
+						.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
 					let actual: aidash_domain::tool::providers::ToolDescriptor =
 						serde_json::from_value(companion.config.clone())?;
 					let prefix =
@@ -248,7 +249,7 @@ async fn apply(
 						|| actual.operation != format!("{prefix}_{suffix}")
 						|| actual.lifecycle.is_some()
 					{
-						return Err(Error::Forbidden);
+						return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 					}
 				}
 			}

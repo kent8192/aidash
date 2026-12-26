@@ -19,16 +19,23 @@ use super::super::{
 	serializers::external_agent_history::{ExchangeDetail, HistoryQuery, Page, Report},
 };
 
-async fn visible(runtime: &Federation, actor: Actor, run: Uuid) -> Result<Access> {
+async fn with_visible<T>(
+	outside: &mut aidash_application::OutsideTx,
+	runtime: &Federation,
+	actor: Actor,
+	run: Uuid,
+	work: impl for<'a> AsyncFnOnce(&'a mut Access) -> Result<T>,
+) -> Result<T> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
-	let mut access = Access::begin(&runtime.store, &identity).await?;
-	let result = details::visible_within(runtime, &mut access, run).await;
-	if let Err(error) = result {
-		return access.finish(Err(error.into())).await;
-	}
-	Ok(access)
+	Access::scoped(outside, &runtime.store, &identity, async |access| {
+		details::visible_within(runtime, access, run).await?;
+		work(access).await
+	})
+	.await
 }
 
 /// Only a finished Run in this Thread may be the source of a follow-up extraction.
@@ -42,7 +49,9 @@ pub(crate) async fn findings_source(
 	access.context = context;
 	let original = original?;
 	if original.thread_id != thread || !original.metadata().is_local(&access.node_id) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	if !original.phase().is_terminal() {
 		return Err(Error::Conflict(
@@ -63,31 +72,33 @@ pub(crate) async fn findings_source(
 }
 
 pub(crate) async fn page(
+	outside: &mut aidash_application::OutsideTx,
 	runtime: &Federation,
 	actor: Actor,
 	run: Uuid,
 	query: HistoryQuery,
 ) -> Result<Page> {
-	let mut access = visible(runtime, actor, run).await?;
-	let result = repository::page(&mut access.tx, &access.identity.tenant, run, query.before).await;
-	access.finish(result).await
+	with_visible(outside, runtime, actor, run, async |access| {
+		repository::page(&mut access.tx, &access.identity.tenant, run, query.before).await
+	})
+	.await
 }
 
 pub(crate) async fn get(
+	outside: &mut aidash_application::OutsideTx,
 	runtime: &Federation,
 	actor: Actor,
 	run: Uuid,
 	exchange: Uuid,
 ) -> Result<ExchangeDetail> {
-	let mut access = visible(runtime, actor, run).await?;
-	let result = async {
-		let tenant = &access.identity.tenant;
-		let result = repository::get(&mut access.tx, tenant, run, exchange).await;
+	with_visible(outside, runtime, actor, run, async |access| {
+		let tenant = access.identity.tenant.clone();
+		let result = repository::get(&mut access.tx, &tenant, run, exchange).await;
 		if matches!(result, Err(Error::NotFound(_)))
-			&& repository::has_managed_exchange(&mut access.tx, tenant, run, exchange).await?
+			&& repository::has_managed_exchange(&mut access.tx, &tenant, run, exchange).await?
 		{
 			// A report may have arrived since the initial lookup.
-			return match repository::get(&mut access.tx, tenant, run, exchange).await {
+			return match repository::get(&mut access.tx, &tenant, run, exchange).await {
 				Err(Error::NotFound(_)) => Ok(ExchangeDetail {
 					records: Vec::new(),
 					findings: None,
@@ -96,21 +107,20 @@ pub(crate) async fn get(
 			};
 		}
 		result
-	}
-	.await;
-	access.finish(result).await
+	})
+	.await
 }
 
 pub(crate) async fn write(
+	outside: &mut aidash_application::OutsideTx,
 	runtime: &Federation,
 	actor: Actor,
 	run: Uuid,
 	exchange: Uuid,
 	report: Report,
 ) -> Result<()> {
-	let mut access = visible(runtime, actor, run).await?;
-	let tenant = access.identity.tenant.clone();
-	let result = async {
+	with_visible(outside, runtime, actor, run, async |access| {
+		let tenant = access.identity.tenant.clone();
 		let requested = AuthorizationExecution::objects()
 			.filter(AuthorizationExecution::field_tenant().eq(tenant.clone()))
 			.filter(AuthorizationExecution::field_run_id().eq(run))
@@ -122,7 +132,9 @@ pub(crate) async fn write(
 			.await
 			.map_err(reinhardt::core::exception::Error::from)?;
 		if requested.is_empty() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		if repository::has_managed_exchange(&mut access.tx, &tenant, run, exchange).await? {
 			return Err(Error::Conflict(
@@ -131,7 +143,6 @@ pub(crate) async fn write(
 		}
 		report.validate()?;
 		repository::insert(&mut access.tx, &tenant, run, exchange, &report).await
-	}
-	.await;
-	access.finish(result).await
+	})
+	.await
 }

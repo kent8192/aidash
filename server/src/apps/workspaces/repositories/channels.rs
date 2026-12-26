@@ -15,7 +15,7 @@ use aidash_domain::{Message, threads::channels::*};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reinhardt::query::{
-	Alias, ColumnRef, Condition, Expr, ExprTrait, IntoIden, LockType, OnConflict, Order,
+	Alias, ColumnRef, Condition, Expr, ExprTrait, IntoIden, OnConflict, Order,
 	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::json;
@@ -25,25 +25,25 @@ use uuid::Uuid;
 /// Check for a replay under the same lock for every upload path. A
 /// cross-Cell claim may already be visible while the Node is committing.
 pub(crate) async fn lock_attachment_key(
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	thread: Uuid,
 	uploader: &str,
 	key: Uuid,
 ) -> Result<bool> {
 	// Serialize replays before reserving quota for an object that may already exist.
 	let lock_key = format!("thread-attachment:{thread}:{uploader}:{key}");
-	let lock = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![Expr::value(lock_key).into(), Expr::value(0_i64).into()],
-			)],
-		))
-		.to_string(PostgresQueryBuilder);
-	crate::database::native::query(&lock)
-		.execute(&mut **lease.tx())
-		.await?;
+	// A caller may hold locks that rank later. A key is an upload's id, and a
+	// replay of the same upload waits at the upload before it gets here.
+	crate::database::lock_order::advisory_xact_late(
+		&mut **lease.tx(),
+		crate::database::lock_order::LockResource::AdvisoryChannel,
+		crate::database::lock_order::LockKey::Text(lock_key.clone()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(lock_key).into(), Expr::value(0_i64).into()],
+		)],
+	)
+	.await?;
 	let query = Query::select()
 		.column(Alias::new("id"))
 		.from(Alias::new("channel_attachments"))
@@ -57,9 +57,9 @@ pub(crate) async fn lock_attachment_key(
 	Ok(existing.is_some())
 }
 
-pub(crate) struct NativeChannels<'a> {
+pub(crate) struct NativeChannels<'a, 'l> {
 	pub(crate) store: &'a Store,
-	pub(crate) lease: &'a mut Lease,
+	pub(crate) lease: &'a mut Lease<'l>,
 	pub(crate) federation: Option<&'a crate::federation::Federation>,
 	pub(crate) run_id: Option<Uuid>,
 	pub(crate) remote_post: Option<crate::store::RemotePost<'a>>,
@@ -127,26 +127,7 @@ impl crate::database::Record for HistoryRecord {
 		})
 	}
 }
-#[async_trait]
-impl AttachmentObjects for NativeChannels<'_> {
-	async fn put_object(&mut self, bytes: &[u8], sha256: &str) -> Result<Uuid> {
-		let (id, actual) = self
-			.store
-			.capabilities
-			.put(self.lease.access_mut(), None, "thread_attachment", bytes)
-			.await?;
-		if actual != sha256 {
-			return Err(crate::Error::Conflict("OBJECT_INTEGRITY".into()).into());
-		}
-		Ok(id)
-	}
-	async fn read_object(&mut self, id: Uuid, sha256: &str, size: i64) -> Result<Vec<u8>> {
-		super::media::read_attachment_object(self.store, self.lease.access_mut(), id, sha256, size)
-			.await
-			.map_err(Into::into)
-	}
-}
-impl aidash_application::ports::authorization::visibility::RowOutcome for NativeChannels<'_> {
+impl aidash_application::ports::authorization::visibility::RowOutcome for NativeChannels<'_, '_> {
 	fn begin_row(&mut self) {
 		self.lease.access_mut().begin_row();
 	}
@@ -158,7 +139,7 @@ impl aidash_application::ports::authorization::visibility::RowOutcome for Native
 	}
 }
 #[async_trait]
-impl ChannelScope for NativeChannels<'_> {
+impl ChannelScope for NativeChannels<'_, '_> {
 	fn sender(&self) -> String {
 		self.agent.clone().unwrap_or_else(|| self.lease.sender())
 	}
@@ -381,24 +362,31 @@ impl ChannelScope for NativeChannels<'_> {
 			])
 			.expr_as(Expr::cust("NULL::text"), Alias::new("index_state"))
 			.from(Alias::new("channel_attachments"))
+			.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
 			.and_where(
-				reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("thread_id")))
-					.eq(Expr::cust("$1")),
+				Expr::col(Alias::new("id")).is_in(
+					crate::database::lock_order::SortedIds::new(ids.iter().copied())
+						.iter()
+						.copied()
+						.map(Expr::value),
+				),
 			)
-			.and_where(Expr::cust("id = ANY($2)"))
-			.and_where(
-				reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("uploaded_by")))
-					.eq(Expr::cust("$3")),
-			)
-			.order_by(Alias::new("id"), Order::Asc)
-			.lock(LockType::Update);
-		let sql = query.to_string(PostgresQueryBuilder);
-		let records: Vec<LinkRecord> = crate::database::native::query_as(&sql)
-			.bind(thread)
-			.bind(ids.to_vec())
-			.bind(uploader)
-			.fetch_all(&mut **self.lease.tx())
-			.await?;
+			.and_where(Expr::col(Alias::new("uploaded_by")).eq(Expr::value(uploader)))
+			.order_by(Alias::new("id"), Order::Asc);
+		let sorted = crate::database::lock_order::SortedIds::new(ids.iter().copied());
+		let records: Vec<LinkRecord> = crate::database::lock_order::late::query_all_as(
+			&mut **self.lease.tx(),
+			crate::database::lock_order::LockResource::ChannelAttachments,
+			sorted
+				.iter()
+				.copied()
+				.map(crate::database::lock_order::LockKey::Uuid)
+				.collect(),
+			crate::database::lock_order::LockMode::Update,
+			query,
+			Some("id"),
+		)
+		.await?;
 		Ok(records
 			.into_iter()
 			.map(|r| AttachmentLink {
@@ -442,6 +430,15 @@ impl ChannelScope for NativeChannels<'_> {
 			.bind(position)
 			.execute(&mut **self.lease.tx())
 			.await?;
+		let tenant = self.lease.access_mut().identity.tenant.clone();
+		super::lineage::outputs::hand_over_attachments_in(
+			self.lease.tx().as_mut(),
+			&tenant,
+			thread,
+			message,
+			&[id],
+		)
+		.await?;
 		Ok(())
 	}
 	async fn insert_attachment(
@@ -450,21 +447,14 @@ impl ChannelScope for NativeChannels<'_> {
 		principal: &str,
 		input: &AttachmentUpload<'_>,
 		digest: &str,
-		content: aidash_application::threads::channels::AttachmentContent<'_>,
+		content: aidash_application::threads::channels::AttachmentContent,
 	) -> Result<Option<AttachmentState>> {
 		let uploader = principal;
 		if lock_attachment_key(self.lease, thread, uploader, input.idempotency_key).await? {
 			return Ok(None);
 		}
-		use aidash_application::threads::channels::AttachmentContent;
-		let (size_bytes, object_id) = match content {
-			AttachmentContent::Bytes(bytes) => {
-				(bytes.len() as u64, self.put_object(bytes, digest).await?)
-			}
-			// A finished upload's object, adopted in this transaction (ADR 0168).
-			AttachmentContent::Stored { object_id, size } => (size, object_id),
-		};
-		let size_bytes = i64::try_from(size_bytes)
+		let object_id = content.object_id;
+		let size_bytes = i64::try_from(content.size)
 			.map_err(|_| crate::Error::Invalid("attachment is too large".into()))?;
 		let tenant = Query::select()
 			.column(Alias::new("tenant"))
@@ -539,26 +529,18 @@ impl ChannelScope for NativeChannels<'_> {
 		let select = Query::select()
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new("channel_attachments"))
-			.and_where(
-				reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("thread_id")))
-					.eq(Expr::cust("$1")),
-			)
-			.and_where(
-				reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("uploaded_by")))
-					.eq(Expr::cust("$2")),
-			)
-			.and_where(
-				reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("idempotency_key")))
-					.eq(Expr::cust("$3")),
-			)
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder);
-		let existing: AttachmentRecord = crate::database::query_as(&select)
-			.bind(thread)
-			.bind(uploader)
-			.bind(key)
-			.fetch_one(&mut **self.lease.tx())
-			.await?;
+			.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
+			.and_where(Expr::col(Alias::new("uploaded_by")).eq(Expr::value(uploader)))
+			.and_where(Expr::col(Alias::new("idempotency_key")).eq(Expr::value(key)))
+			.to_owned();
+		let existing: AttachmentRecord = crate::database::lock_order::late::query_one_record(
+			&mut **self.lease.tx(),
+			crate::database::lock_order::LockResource::ChannelAttachments,
+			vec![crate::database::lock_order::LockKey::Uuid(key)],
+			crate::database::lock_order::LockMode::Update,
+			select,
+		)
+		.await?;
 		Ok(existing.into())
 	}
 	async fn attachment(&mut self, thread: Uuid, id: Uuid) -> Result<Option<AttachmentState>> {
@@ -723,7 +705,9 @@ impl ChannelScope for NativeChannels<'_> {
 			.execute(&mut **self.lease.tx())
 			.await?;
 		if updated.rows_affected() != 1 {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		// The words are embedded with the image, so its entry is queued again.
 		let mut lease =
@@ -762,7 +746,7 @@ impl ChannelScope for NativeChannels<'_> {
 
 /// The most recently started Root Task with an execution in this Thread.
 pub(crate) async fn root_execution(
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	thread: Uuid,
 ) -> crate::Result<Option<(aidash_domain::Run, aidash_domain::Task)>> {
 	root_execution_in(lease.access_mut(), thread).await
@@ -774,11 +758,51 @@ pub(crate) async fn root_execution_in(
 	thread: Uuid,
 ) -> crate::Result<Option<(aidash_domain::Run, aidash_domain::Task)>> {
 	use aidash_domain::Task;
+
+	let Some(id) = latest_root_run(access, thread).await? else {
+		return Ok(None);
+	};
+	// Arbitrate against the same row that fences terminal delivery. Read the
+	// Task after waiting for the lock so a concurrent completion is visible.
+	let run = crate::apps::execution::models::RunInput::late_run(&mut **access.tx, id).await?;
+	let task: Task = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(run.task_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut **access.tx)
+	.await?;
+	Ok(Some((run, task)))
+}
+
+/// Waits for the Run that a message in a Subnode's Thread is delivered to,
+/// before the permission check locks the Subnode, which ranks after the Run
+/// (ADR 0256). A Thread of no Subnode needs nothing here.
+pub(crate) async fn hold_subnode_root(
+	access: &mut crate::apps::identity::services::access::Access,
+	thread: Uuid,
+) -> crate::Result<()> {
+	if crate::apps::execution::repositories::subnodes::of_thread(&mut **access.tx, thread)
+		.await?
+		.is_some()
+		&& let Some(run) = latest_root_run(access, thread).await?
+	{
+		crate::apps::execution::models::RunInput::late_run(&mut **access.tx, run).await?;
+	}
+	Ok(())
+}
+
+async fn latest_root_run(
+	access: &mut crate::apps::identity::services::access::Access,
+	thread: Uuid,
+) -> crate::Result<Option<Uuid>> {
 	use reinhardt::query::JoinType;
 
 	let task = Alias::new("tasks");
 	let run = Alias::new("task_executions");
-	let selected: Option<Uuid> = crate::database::native::query_scalar(
+	crate::database::native::query_scalar(
 		&Query::select()
 			.column((run.clone(), Alias::new("id")))
 			.from(task.clone())
@@ -796,21 +820,5 @@ pub(crate) async fn root_execution_in(
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(&mut **access.tx)
-	.await?;
-	let Some(id) = selected else {
-		return Ok(None);
-	};
-	// Arbitrate against the same row that fences terminal delivery. Read the
-	// Task after waiting for the lock so a concurrent completion is visible.
-	let run = crate::apps::execution::models::RunInput::locked_run(&mut **access.tx, id).await?;
-	let task: Task = crate::database::query_as(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("tasks"))
-			.and_where(Expr::col("id").eq(Expr::value(run.task_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(&mut **access.tx)
-	.await?;
-	Ok(Some((run, task)))
+	.await
 }

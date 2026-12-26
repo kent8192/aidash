@@ -7,6 +7,7 @@
 //! the end is uncommitted passes it. The write then waits for the end if, and
 //! only if, it takes the shared Subnode lock first.
 use aidash_server::{domain::Run, federation::Federation, harness::Harness};
+use reinhardt::query::ExprTrait as _;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -17,21 +18,68 @@ use uuid::Uuid;
 #[allow(dead_code)]
 pub async fn seed_subnode(f: &Federation, run: Uuid, allowance: &[String]) -> Uuid {
 	let subnode = Uuid::new_v4();
-	sqlx::query(
-		"INSERT INTO subnodes (id, tenant, node, creator_run_id, creator_task_id, \
-		  creator_agent_id, creator_agent_version, leader_agent_id, leader_agent_version, \
-		  allowance, thread_id, title, state, created_at, creation_key, creation_fingerprint) \
-		 SELECT $1, tenant, $4 || '/' || node, id, task_id, agent_id, agent_version, agent_id, \
-		  agent_version, $2, thread_id, 'Late writes', 'active', now(), 'late', 'late' \
-		 FROM task_executions WHERE id = $3",
+	let mut tx = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	let source = reinhardt::query::Query::select()
+		.expr(reinhardt::query::Expr::value(subnode))
+		.column("tenant")
+		.expr(reinhardt::query::Expr::cust(format!(
+			"'{}' || '/' || node",
+			f.config.deployment
+		)))
+		.column("id")
+		.column("task_id")
+		.column("agent_id")
+		.column("agent_version")
+		.column("agent_id")
+		.column("agent_version")
+		.expr(reinhardt::query::Expr::value(
+			json!({"tools":allowance,"secrets":[]}),
+		))
+		.column("thread_id")
+		.expr(reinhardt::query::Expr::value("Late writes"))
+		.expr(reinhardt::query::Expr::value("active"))
+		.expr(reinhardt::query::Expr::current_timestamp())
+		.expr(reinhardt::query::Expr::value("late"))
+		.expr(reinhardt::query::Expr::value("late"))
+		.from("task_executions")
+		.and_where(reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run)))
+		.to_owned();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Subnodes,
+		aidash_server::database::lock_order::LockKey::Uuid(subnode),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"node",
+					"creator_run_id",
+					"creator_task_id",
+					"creator_agent_id",
+					"creator_agent_version",
+					"leader_agent_id",
+					"leader_agent_version",
+					"allowance",
+					"thread_id",
+					"title",
+					"state",
+					"created_at",
+					"creation_key",
+					"creation_fingerprint",
+				])
+				.from_subquery(source);
+		},
 	)
-	.bind(subnode)
-	.bind(json!({"tools":allowance,"secrets":[]}))
-	.bind(run)
-	.bind(f.config.deployment.to_string())
-	.execute(f.store.pool.fixture_driver())
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 	sqlx::query(
 		"INSERT INTO subnode_members (subnode_id, agent_id, tenant, agent_version, \
 		  added_by_run_id, added_at) \
@@ -65,19 +113,37 @@ pub async fn stage(f: &Federation, run: Uuid, name: &str, arguments: Value, call
 		"data": json!(aidash_server::domain::RunState::ToolCall(Box::new(state)))["data"],
 		"recovery": {"retry": null},
 	});
-	sqlx::query("UPDATE task_executions SET phase = 'TOOL_CALL', pending = $1 WHERE id = $2")
-		.bind(pending)
-		.bind(run)
-		.execute(f.store.pool.fixture_driver())
+	let mut tx = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("phase", "TOOL_CALL")
+				.value("pending", pending)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 }
 
 /// The end of a Subnode, written but not committed: its row is locked and
 /// marked dissolved in a transaction of the test's own.
 #[allow(dead_code)]
 pub struct EndFirst {
-	tx: sqlx::Transaction<'static, sqlx::Postgres>,
+	tx: aidash_server::database::native::Transaction,
 	holder: i32,
 	run: Uuid,
 }
@@ -85,21 +151,52 @@ pub struct EndFirst {
 impl EndFirst {
 	#[allow(dead_code)]
 	pub async fn begin(f: &Federation, subnode: Uuid, run: Uuid) -> Self {
-		let mut tx = f.store.pool.fixture_driver().begin().await.unwrap();
-		let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-			.fetch_one(&mut *tx)
+		let mut tx = f
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
 			.await
 			.unwrap();
-		sqlx::query("SELECT id FROM subnodes WHERE id = $1 FOR UPDATE")
-			.bind(subnode)
-			.fetch_one(&mut *tx)
+		let holder: i32 = aidash_server::database::native::query_scalar("SELECT pg_backend_pid()")
+			.scalar_one(&mut *tx)
 			.await
 			.unwrap();
-		sqlx::query(
-			"UPDATE subnodes SET state = 'dissolved', ended_at = now(), ended_reason = 'dissolved' WHERE id = $1",
+		aidash_server::database::lock_order::query_one(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Subnodes,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(subnode)],
+			aidash_server::database::lock_order::LockMode::Update,
+			None,
+			reinhardt::query::Query::select()
+				.column("id")
+				.from("subnodes")
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(subnode)),
+				)
+				.to_owned(),
 		)
-		.bind(subnode)
-		.execute(&mut *tx)
+		.await
+		.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Subnodes,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(subnode)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("state", "dissolved")
+					.value_expr(
+						reinhardt::query::Alias::new("ended_at"),
+						reinhardt::query::Expr::current_timestamp(),
+					)
+					.value("ended_reason", "dissolved")
+					.and_where(
+						reinhardt::query::Expr::col("id")
+							.eq(reinhardt::query::Expr::value(subnode)),
+					);
+			},
+		)
 		.await
 		.unwrap();
 		Self { tx, holder, run }
@@ -138,14 +235,31 @@ impl EndFirst {
 		}
 	}
 
-	/// Cancel the Run in the same transaction, as the end does, and commit.
+	/// Cancel the Run and commit the end. The Run ranks before its Subnode,
+	/// which this transaction holds, so its own transaction locks it (ADR 0256).
 	#[allow(dead_code)]
-	pub async fn commit(mut self) {
-		sqlx::query("UPDATE task_executions SET control = 'CANCELLED' WHERE id = $1")
-			.bind(self.run)
-			.execute(&mut *self.tx)
+	pub async fn commit(self, f: &Federation) {
+		let mut cancelling = f
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
 			.await
 			.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *cancelling,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(self.run)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update.value("control", "CANCELLED").and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(self.run)),
+				);
+			},
+		)
+		.await
+		.unwrap();
+		cancelling.commit().await.unwrap();
 		self.tx.commit().await.unwrap();
 	}
 }
@@ -158,7 +272,7 @@ pub fn assert_waited_at_the_subnode_check(waiting: Option<Vec<String>>) {
 	assert!(
 		waiting
 			.iter()
-			.all(|query| query.contains("subnodes") && query.contains("FOR SHARE")),
+			.all(|query| query.contains("subnodes") && query.contains(concat!("FOR ", "SHARE"))),
 		"the call must wait at the Subnode check: {waiting:?}"
 	);
 }

@@ -28,7 +28,9 @@ pub(crate) async fn stop_team(
 		None,
 	)
 	.await?;
-	let team = saved(access, thread).await?.ok_or(Error::Forbidden)?;
+	let team = saved(access, thread)
+		.await?
+		.ok_or_else(|| Error::Internal("a stopped team has no saved state".into()))?;
 	unended_runs(&mut **access.tx, &team).await
 }
 
@@ -140,6 +142,7 @@ pub(crate) async fn unended_runs(
 		.map(|member| member.task)
 		.chain(work_queues::collect_unended_item_tasks(runtime))
 		.chain(draining)
+		.chain(team.state.deferred_stops.tasks())
 		.collect();
 	if tasks.is_empty() {
 		return Ok(Vec::new());
@@ -164,7 +167,7 @@ pub(crate) async fn team_running(access: &mut Access, thread: Uuid) -> Result<bo
 		return Ok(false);
 	};
 	if team.state.stopped.is_some() {
-		return Ok(!team.state.is_stop_settled());
+		return Ok(!team.is_stop_settled());
 	}
 	if !team.is_team() && team.runtime.node_tasks.is_empty() {
 		return Ok(false);
@@ -209,6 +212,50 @@ pub(crate) async fn close_for_cancelled_run(
 	.await
 }
 
+/// Keeps the Threads of Cards open while a stop writes them. The caller holds
+/// their Card heads, which keep every other writer of a Card out. A settlement
+/// that stops part of its own Card already shares that Thread
+/// ([`settlement::lock_card_thread`]), and a Conductor that completes its Task
+/// holds it in the weakest mode. Any mode keeps an archive and a deletion out,
+/// and a held lock cannot be raised (ADR 0256), so it is left as it is.
+pub(super) async fn hold_card_threads(
+	tx: &mut dyn TransactionExecutor,
+	threads: &crate::database::lock_order::SortedIds<Uuid>,
+) -> Result<()> {
+	use crate::database::lock_order::{LockKey, LockMode, LockResource, NonBlocking};
+	let open = crate::database::lock_order::not_held_in(
+		&mut *tx,
+		LockResource::Threads,
+		threads.iter().copied().map(LockKey::Uuid).collect(),
+		LockMode::KeyShare,
+	)
+	.await?;
+	if open.is_empty() {
+		return Ok(());
+	}
+	let ids: Vec<Uuid> = threads
+		.iter()
+		.copied()
+		.filter(|thread| open.contains(&LockKey::Uuid(*thread)))
+		.collect();
+	// orm-query-exception: `lock_order` adds the row locks to this query
+	crate::database::lock_order::scalar_all::<Uuid>(
+		tx,
+		LockResource::Threads,
+		open,
+		LockMode::NoKeyUpdate,
+		Some(NonBlocking::Nowait),
+		Query::select()
+			.column("id")
+			.from("threads")
+			.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)))
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+	)
+	.await?;
+	Ok(())
+}
+
 /// Records `Stop::Parent` in the Journal of `thread` and of every Subnode its
 /// Task Plan started, so `decide` cancels their items (started or not), Item
 /// Tasks, Participant Tasks and Runs in the same transaction (#1732). A flow
@@ -222,40 +269,34 @@ pub(crate) async fn stop_thread_and_planned_subnodes(
 	dedup_key: &str,
 ) -> Result<()> {
 	let threads = std::iter::once(thread).chain(plan::subnode_threads(&mut *tx, thread).await?);
-	let mut threads = threads.collect::<Vec<_>>();
-	threads.sort_unstable();
-	threads.dedup();
+	let threads = threads.collect::<Vec<_>>();
+	let threads = crate::database::lock_order::SortedIds::new(threads);
 	// Card heads come before Thread rows on every path (ADR 0222), so take
-	// them first, in id order, before the Thread rows below. A stop waits
+	// them first, the Card's own head leading, before the Thread rows below. A stop waits
 	// its turn for each Card: the Card Writer takes no Conductor Run row
 	// (only inbox heads), so holding the Conductor's Run here cannot close
 	// a cycle, and the stop's effects no longer need every member at once.
-	for thread in &threads {
-		crate::apps::execution::models::CardHead::lock(&mut *tx, *thread).await?;
-	}
+	crate::apps::execution::models::CardHead::lock_all_ordered(&mut *tx, threads.iter().copied())
+		.await?;
 	// Do not close one queue and then wait for a sibling's Card while
 	// holding the Conductor's Run or a pending Journal change.
-	native::query_scalar::<Uuid>(
-		&Query::select()
-			.column("id")
-			.from("threads")
-			.and_where(Expr::col("id").is_in(threads.iter().copied().map(Expr::value)))
-			.order_by("id", reinhardt::query::Order::Asc)
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_all(&mut *tx)
-	.await?;
-	for thread in threads {
+	hold_card_threads(tx, &threads).await?;
+	for thread in threads.iter().copied() {
 		if let Some(mut subnode) = super::journal::read(tx, thread).await?
-			&& subnode.state.stopped.is_none()
+			&& (subnode.state.stopped.is_none() || !subnode.state.deferred_stops.is_empty())
 		{
-			// A parent cancellation can arrive after its own Run was locked.
-			// Do not wait for a simultaneous Participant completion.
-			settlement::lock_card_thread(tx, thread)
-				.await?
-				.ok_or_else(|| Error::NotFound("Card".into()))?;
+			// Card head and Thread row are already locked above.
+			let live: Option<String> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("tenant"))
+					.from("threads")
+					.and_where(Expr::col("id").eq(Expr::value(thread)))
+					.and_where(Expr::col("deleted_at").is_null())
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *tx)
+			.await?;
+			live.ok_or_else(|| Error::NotFound("Card".into()))?;
 			subnode
 				.change_in(
 					store,

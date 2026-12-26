@@ -20,6 +20,7 @@ use crate::database::native::{Transaction, query, query_scalar};
 use crate::database::sweep;
 use aidash_application::ports::capabilities::execution_pod::ExecutionPodSettings;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+use aidash_domain::agent_result::{Notify as _, TeamNotice};
 use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::run_input::TEAM_NOTICE_PREFIX;
 use chrono::{DateTime, Utc};
@@ -99,8 +100,6 @@ enum ReleaseStep {
 	Skipped,
 }
 
-/// Background processes that still run.
-
 /// Whether `task` runs a Live preview or a Background process in its Pod.
 /// Stowing would stop it.
 async fn live_process(tx: &mut Transaction, task: Uuid) -> Result<bool> {
@@ -179,15 +178,22 @@ async fn idle_holder_tier(
 		.columns(["status", "revision"])
 		.from("tasks")
 		.and_where(Expr::col("id").eq(Expr::value(task)));
-	if claim {
-		task_row
-			.lock(reinhardt::query::LockType::Update)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait);
-	}
-	let Some(task_row) = query(&task_row.to_string(PostgresQueryBuilder))
-		.fetch_optional(&mut **tx)
+	let Some(task_row) = (if claim {
+		crate::database::lock_order::query_optional(
+			&mut **tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(task)],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			task_row,
+			None,
+		)
 		.await?
-	else {
+	} else {
+		query(&task_row.to_string(PostgresQueryBuilder))
+			.fetch_optional(&mut **tx)
+			.await?
+	}) else {
 		return Ok(None);
 	};
 	let status: String = task_row.try_get("status")?;
@@ -223,14 +229,22 @@ async fn idle_holder_tier(
 					.to_owned(),
 			),
 		);
-	if claim {
-		latest
-			.lock(reinhardt::query::LockType::Update)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait);
-	}
-	let row = query(&latest.to_string(PostgresQueryBuilder))
-		.fetch_optional(&mut **tx)
-		.await?;
+	let row = if claim {
+		crate::database::lock_order::query_optional(
+			&mut **tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			latest,
+			None,
+		)
+		.await?
+	} else {
+		query(&latest.to_string(PostgresQueryBuilder))
+			.fetch_optional(&mut **tx)
+			.await?
+	};
 	let Some(row) = row else {
 		return Ok(None);
 	};
@@ -405,24 +419,41 @@ async fn can_fit_in_space(
 		.begin(&TenancyScope::tenant(tenant)?)
 		.await?;
 	let mut locked = Locked::space(tx, tenant, space).await?;
-	let pods = TaskPod::objects()
-		.filter(TaskPod::field_scratch_space_id().eq(space))
-		.select_for_update()
-		.nowait()
-		.all_with_executor(&mut **locked.tx())
-		.await
-		.map_err(DbError::from)?;
-	let leaving: HashSet<Uuid> = TaskLayer::objects()
-		.filter(TaskLayer::field_scratch_space_id().eq(space))
-		.filter(
-			TaskLayer::field_state()
-				.is_in([LayerState::Saving.as_str(), LayerState::Releasing.as_str()]),
+	let pods: Vec<TaskPod> = crate::database::lock_order::queries::query_all_models(
+		&mut **locked.tx(),
+		crate::database::lock_order::LockResource::ExecutionTaskPods,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+			.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?;
+	let leaving: HashSet<Uuid> =
+		crate::database::lock_order::queries::query_all_models::<TaskLayer>(
+			&mut **locked.tx(),
+			crate::database::lock_order::LockResource::ExecutionTaskLayers,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			reinhardt::query::Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(reinhardt::query::Alias::new(TaskLayer::table_name()))
+				.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
+				.and_where(
+					reinhardt::query::Expr::col("state")
+						.is_in([LayerState::Saving.as_str(), LayerState::Releasing.as_str()]),
+				)
+				.order_by("id", reinhardt::query::Order::Asc)
+				.to_owned(),
+			Some("id"),
 		)
-		.select_for_update()
-		.nowait()
-		.all_with_executor(&mut **locked.tx())
-		.await
-		.map_err(DbError::from)?
+		.await?
 		.into_iter()
 		.map(|layer| layer.id)
 		.collect();
@@ -889,7 +920,7 @@ pub(crate) async fn notify_unresolvable(
 	if existing {
 		return Ok(());
 	}
-	let receiver = match RunInput::inbox_receiver(&mut *tx, run_id).await {
+	let receiver = match RunInput::read_run(&mut *tx, run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(()),
 		Err(error) => return Err(error),
@@ -897,9 +928,12 @@ pub(crate) async fn notify_unresolvable(
 	if closing(&receiver) {
 		return Ok(());
 	}
-	let content = format!(
-		"Task Pod capacity wait for Task {waiting_task} cannot resolve automatically: {reason}"
-	);
+	let content = TeamNotice::PodCapacityStuck {
+		task: waiting_task,
+		reason: reason.to_string(),
+	}
+	.notice()
+	.render();
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
 	let message = crate::apps::workspaces::models::Message::publish_message(
 		&mut *tx,

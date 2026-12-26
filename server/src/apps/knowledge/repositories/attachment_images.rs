@@ -5,9 +5,9 @@
 //! Indexing re-reads the original bytes and the Image Description; a match is a
 //! pointer to the message and attachment and never carries the bytes.
 use super::{access::Lease, mutations::Entries};
-use crate::{Error, Result, database::native, store::Store};
+use crate::{Error, Result, database::native};
 use aidash_application::ports::semantic::mutations::SemanticEntriesSession;
-use aidash_application::ports::semantic::{IndexImage, IndexImageRead};
+use aidash_application::ports::semantic::{ImageBytes, IndexImageRead, PlannedImage};
 use aidash_domain::semantic::{
 	Source,
 	indexing::{ATTACHMENT_IMAGE_KEY_PREFIX, ImageSlots, IndexingSpec, attachment_image_key},
@@ -97,7 +97,9 @@ async fn row(
 		attachment_id,
 	} = source
 	else {
-		return Err(Error::Forbidden);
+		return Err(Error::Internal(
+			"attachment image lookup was given another source".into(),
+		));
 	};
 	Ok(rows(lease, thread, &[*attachment_id])
 		.await?
@@ -156,32 +158,30 @@ pub(crate) async fn pointer(
 	})))
 }
 
-async fn bytes(store: &Store, lease: &mut Lease<'_>, row: &AttachmentRow) -> Result<Vec<u8>> {
-	let bytes = match (row.object_id, &row.content) {
-		(Some(object), _) => {
-			let access = lease.access().ok_or(Error::Forbidden)?;
-			crate::apps::workspaces::repositories::media::read_attachment_object(
-				store,
-				access,
-				object,
-				&row.sha256,
-				row.size_bytes,
-			)
-			.await?
-		}
-		(None, Some(content)) => content.clone(),
-		(None, None) => return Err(Error::NotFound("attachment unavailable".into())),
-	};
-	if aidash_domain::semantic::indexing::content_digest_bytes(&bytes) != row.sha256 {
-		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-	}
-	Ok(bytes)
+fn planned(
+	lease: &mut Lease<'_>,
+	row: AttachmentRow,
+	description: Option<String>,
+) -> Result<PlannedImage> {
+	Ok(PlannedImage {
+		media_type: row.media_type,
+		description,
+		sha256: row.sha256,
+		size: row.size_bytes,
+		bytes: match (row.object_id, row.content) {
+			(Some(id), _) => ImageBytes::Object {
+				tenant: lease.require_access()?.identity.tenant.clone(),
+				id,
+			},
+			(None, Some(content)) => ImageBytes::Row(content),
+			(None, None) => return Err(Error::NotFound("attachment unavailable".into())),
+		},
+	})
 }
 
 /// The original image and its Image Description for one indexing attempt,
-/// read under the entry's restored authority.
-pub(crate) async fn read(
-	store: &Store,
+/// named under the entry's restored authority.
+pub(crate) async fn plan(
 	lease: &mut Lease<'_>,
 	thread: Uuid,
 	source: &Source,
@@ -199,31 +199,34 @@ pub(crate) async fn read(
 	{
 		return Ok(Some(IndexImageRead::TooLarge));
 	}
-	let bytes = bytes(store, lease, &row).await?;
-	Ok(Some(IndexImageRead::Image(IndexImage {
-		media_type: row.media_type,
-		bytes,
-		description: row.description,
-	})))
+	let description = row.description.clone();
+	planned(lease, row, description)
+		.map(IndexImageRead::Planned)
+		.map(Some)
 }
 
 /// The bytes of an attachment a Run selected, read under that Run's current
 /// message authority, for use as an image query (#622 decision 4).
 pub(crate) async fn query(
-	store: &Store,
 	lease: &mut Lease<'_>,
 	thread: Uuid,
 	input: &aidash_domain::semantic::retrieval::AttachmentImageQuery,
 	max_bytes: usize,
-) -> Result<IndexImage> {
+) -> Result<PlannedImage> {
 	let source = Source::AttachmentImage {
 		message_id: input.message_id,
 		attachment_id: input.attachment_id,
 	};
 	if !visible(lease, thread, &source).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
-	let row = row(lease, thread, &source).await?.ok_or(Error::Forbidden)?;
+	let row = row(lease, thread, &source)
+		.await?
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 	if row.sha256 != input.expected_digest {
 		return Err(Error::Conflict("ATTACHMENT_CHANGED".into()));
 	}
@@ -235,12 +238,7 @@ pub(crate) async fn query(
 			"image query exceeds the configured byte limit".into(),
 		));
 	}
-	let bytes = bytes(store, lease, &row).await?;
-	Ok(IndexImage {
-		media_type: row.media_type,
-		bytes,
-		description: None,
-	})
+	planned(lease, row, None)
 }
 
 /// Thread Attachment images that hold an index slot: every live entry except
@@ -312,17 +310,24 @@ pub(crate) async fn enqueue(
 	// embedding call in progress, which holds the same shared lock. Admissions
 	// against the image limit serialize on their own short advisory lock.
 	let Some(index) =
-		crate::apps::knowledge::models::SemanticIndexe::locked(&mut **lease.tx(), thread, false)
+		crate::apps::knowledge::models::SemanticIndexe::locked_late(lease.tx(), thread, false)
 			.await?
 	else {
 		return Ok(0);
 	};
-	let admission = Query::select()
-		.expr(Expr::cust(format!(
-			"pg_advisory_xact_lock({ADMISSION_LOCK}, hashtext('{thread}'::text))"
-		)))
-		.to_string(PostgresQueryBuilder);
-	native::query(&admission).execute(&mut **lease.tx()).await?;
+	crate::database::lock_order::advisory_xact(
+		lease.tx().as_mut(),
+		crate::database::lock_order::LockResource::AdvisoryAttachmentImage,
+		crate::database::lock_order::LockKey::Uuid(thread),
+		vec![
+			Expr::value(ADMISSION_LOCK).into(),
+			reinhardt::query::SimpleExpr::FunctionCall(
+				reinhardt::query::IntoIden::into_iden("hashtext"),
+				vec![Expr::value(thread.to_string()).into()],
+			),
+		],
+	)
+	.await?;
 	let spec: IndexingSpec = serde_json::from_value(index.spec.clone())?;
 	if !spec.enabled {
 		return Ok(0);
@@ -475,7 +480,7 @@ pub(crate) async fn backfill(lease: &mut Lease<'_>, thread: Uuid, max_images: us
 		return Ok(());
 	}
 	let enabled =
-		crate::apps::knowledge::models::SemanticIndexe::locked(&mut **lease.tx(), thread, false)
+		crate::apps::knowledge::models::SemanticIndexe::locked_late(lease.tx(), thread, false)
 			.await?
 			.map(|index| serde_json::from_value::<IndexingSpec>(index.spec))
 			.transpose()?
@@ -526,7 +531,7 @@ pub(crate) async fn backfill(lease: &mut Lease<'_>, thread: Uuid, max_images: us
 /// Retire the entry of a deleted image with its attachment (#622 decision 11).
 pub(crate) async fn retire(lease: &mut Lease<'_>, thread: Uuid, attachment: Uuid) -> Result<()> {
 	let Some(index) =
-		crate::apps::knowledge::models::SemanticIndexe::locked(&mut **lease.tx(), thread, false)
+		crate::apps::knowledge::models::SemanticIndexe::locked_late(lease.tx(), thread, false)
 			.await?
 	else {
 		return Ok(());

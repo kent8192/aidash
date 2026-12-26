@@ -6,6 +6,7 @@
 //!   recovery exhaustion) while holding open item Asks, without synthesizing
 //!   implicit replies, forcing judgment, or stalling unaffected siblings.
 
+use super::conductor_requests::{delivery_refs, seat_marker, unquoted};
 use super::*;
 use aidash_domain::{Task, TaskStatus, run_input::TEAM_NOTICE_PREFIX};
 use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
@@ -172,18 +173,11 @@ fn user_text_leaves(body: &Value) -> Vec<String> {
 
 fn extract_delivery_refs(body: &Value) -> Vec<Uuid> {
 	let mut seen = BTreeSet::new();
-	let mut ordered = Vec::new();
-	for leaf in user_text_leaves(body) {
-		for line in leaf.lines() {
-			if let Some(raw) = line.trim().strip_prefix("delivery_ref:")
-				&& let Ok(id) = Uuid::parse_str(raw.trim())
-				&& seen.insert(id)
-			{
-				ordered.push(id);
-			}
-		}
-	}
-	ordered
+	user_text_leaves(body)
+		.iter()
+		.flat_map(|leaf| delivery_refs(leaf))
+		.filter(|id| seen.insert(*id))
+		.collect()
 }
 
 fn tool_results_for(body: &Value, tool_name: &str) -> Vec<Value> {
@@ -213,7 +207,8 @@ fn tool_results_for(body: &Value, tool_name: &str) -> Vec<Value> {
 			.and_then(|id| call_names.get(id))
 			.is_some_and(|name| name == tool_name);
 		if provenance_tool == Some(tool_name) || matched_by_id {
-			out.push(raw.get("content").cloned().unwrap_or(raw));
+			let result = raw.get("content").cloned().unwrap_or(raw);
+			out.push(receipt(&result));
 		}
 	}
 	out
@@ -239,11 +234,12 @@ fn judge_item_id(last_user_text: &str) -> Option<String> {
 }
 
 fn participant_from_text(text: &str, participants: &[String]) -> Option<String> {
+	let text = &unquoted(text);
 	let own = prompt_id(text, "Participant ID: ");
 	participants
 		.iter()
 		.filter_map(|id| {
-			let marker = format!("Your Participant id is {id}.");
+			let marker = seat_marker(id);
 			let ordinary = text.find(&marker);
 			let queued = own
 				.filter(|name| *name == id)
@@ -367,6 +363,23 @@ fn ask_request_id(item: &Value) -> Option<String> {
 	})
 }
 
+/// Recovery never refused to redeliver an Ask the expert's live Run received.
+/// The queue history keeps every refusal, so checking at the end covers each
+/// recheck of the scenario, with structured delivery records or (phase 1 of
+/// ADR 0239) legacy ones linked by their keys.
+async fn assert_no_redelivery_refusal(scenario: &Scenario, items: &[&str]) {
+	let card = scenario.card().await;
+	for item_id in items {
+		let item = item_record(&card, PAGES_QUEUE, item_id);
+		assert!(
+			!item["history"].as_array().is_some_and(|events| events
+				.iter()
+				.any(|event| event["operation"] == "expert_redelivery_refused")),
+			"a delivered Ask must stay verifiable: {item}"
+		);
+	}
+}
+
 fn deliver_event_count(item: &Value, recipient: &str) -> usize {
 	item["history"]
 		.as_array()
@@ -439,7 +452,7 @@ async fn wait_and_answer_human(s: &Scenario, prompt_needle: &str, answer: &str) 
 /// All Runs belonging to Participant `seat` under this scenario's Card.
 async fn member_runs_for_seat(s: &Scenario, seat: &str) -> Vec<(Task, Run)> {
 	let store = &s.runtime.store;
-	let marker = format!("Your Participant id is {seat}.");
+	let marker = seat_marker(seat);
 	let sql = Query::select()
 		.column(Alias::new("id"))
 		.from(Alias::new("threads"))
@@ -592,7 +605,7 @@ async fn assert_undelivered_blockage_visible(
 	let cond_notified = conductor_received(
 		s,
 		conductor_prompts,
-		&["Work Queue delivery blocked", recipient, item_id],
+		&["work_queue_delivery_blocked", recipient, item_id],
 	)
 	.await;
 	assert!(
@@ -925,21 +938,37 @@ async fn exhausted_collector_holds_outstanding_delivery_across_restart_while_sib
 
 	// Act 1: Make the collector's scheduled team wait due without giving
 	// it another assignment. Crash its worker before it can take a step.
-	let due = Query::update()
-		.table(Alias::new("task_executions"))
-		.value_expr(
-			Alias::new("pending"),
-			Expr::cust("JSONB_SET(pending, '{data,wake_at}', TO_JSONB(CLOCK_TIMESTAMP()))"),
-		)
-		.and_where(reinhardt::query::SimpleExpr::CustomWithExpr(
-			"(id=? AND SET_CONFIG('aidash.input_ledger_worker','true',true)='true')".to_owned(),
-			vec![Expr::value(dead_collector_run_id).into()],
-		))
-		.to_string(PostgresQueryBuilder);
-	query(&due)
-		.execute(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.begin(&TEST_FIXTURE)
 		.await
 		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			dead_collector_run_id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					Alias::new("pending"),
+					Expr::cust("JSONB_SET(pending, '{data,wake_at}', TO_JSONB(CLOCK_TIMESTAMP()))"),
+				)
+				.and_where(reinhardt::query::SimpleExpr::CustomWithExpr(
+					"(id=? AND SET_CONFIG('aidash.input_ledger_worker','true',true)='true')"
+						.to_owned(),
+					vec![Expr::value(dead_collector_run_id).into()],
+				));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	exhaust_run_lease_recovery(&scenario, dead_collector_run_id).await;
 	let dead_collector = scenario
 		.runtime
@@ -1757,6 +1786,21 @@ async fn outside_expert_answers_one_ask_and_ends_leaving_open_ask_blocked_withou
 	.await;
 
 	let expert_run_id = member_runs_for_seat(&scenario, "expert").await[0].1.id;
+	let structured_sql = Query::select()
+		.column(Alias::new("ask_delivery"))
+		.from(Alias::new("run_inputs"))
+		.and_where(Expr::col("run_id").eq(Expr::value(expert_run_id)))
+		.and_where(Expr::col("ask_delivery").is_not_null())
+		.to_string(PostgresQueryBuilder);
+	let structured_records: Vec<Value> = query_scalar(&structured_sql)
+		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	assert_eq!(
+		structured_records.len(),
+		2,
+		"always-on keyed Asks must populate ask_delivery for both asks: {structured_records:?}"
+	);
 
 	// Act: let expert answer p1 and then finish without answering p2.
 	wait_and_answer_human(
@@ -1867,6 +1911,8 @@ async fn outside_expert_answers_one_ask_and_ends_leaving_open_ask_blocked_withou
 		!p2_prompts[0].contains("Finished reviewing p1.")
 			&& !p2_prompts[0].contains("Expert reply for p1.")
 	);
+	drop(guard);
+	assert_no_redelivery_refusal(&scenario, &["p1", "p2"]).await;
 }
 
 /// #1607:
@@ -2035,6 +2081,32 @@ async fn outside_expert_multiple_unanswered_asks_flagged_separately_across_resta
 	)
 	.await;
 	let expert_run_id = member_runs_for_seat(&scenario, "expert").await[0].1.id;
+	let sql = Query::select()
+		.column(Alias::new("ask_delivery"))
+		.from(Alias::new("run_inputs"))
+		.and_where(Expr::col("run_id").eq(Expr::value(expert_run_id)))
+		.and_where(Expr::col("message_id").is_not_null())
+		.and_where(Expr::col("ask_delivery").is_not_null())
+		.to_string(PostgresQueryBuilder);
+	let records: Vec<Value> = query_scalar(&sql)
+		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	for (item, request) in [("p1", &req_1), ("p2", &req_2)] {
+		assert_eq!(
+			records
+				.iter()
+				.filter(|r| r["item"] == item
+					&& r["request_id"] == request.as_str()
+					&& r["participant"] == "expert"
+					&& r["delivery_kind"] == "Initial"
+					&& r["source"].is_string()
+					&& r["task"].is_string())
+				.count(),
+			1,
+			"always-on keyed Asks must write structured delivery records"
+		);
+	}
 
 	wait_and_answer_human(
 		&scenario,
@@ -2140,6 +2212,8 @@ async fn outside_expert_multiple_unanswered_asks_flagged_separately_across_resta
 			"{item_id} must never receive a synthesized reply"
 		);
 	}
+	drop(guard);
+	assert_no_redelivery_refusal(&scenario, &["p1", "p2"]).await;
 }
 
 /// #1607:

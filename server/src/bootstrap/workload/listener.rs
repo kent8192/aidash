@@ -40,6 +40,7 @@ pub(super) async fn serve(
 	tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 	let mut retry = None;
 	loop {
+		// allow-same-task-mux: top-level workload mTLS listener racing certificate renewal tick and TCP accept; no DB tx, provider, or Runner work
 		tokio::select! {
 			biased;
 			_ = tick.tick() => {
@@ -73,7 +74,7 @@ pub(super) async fn serve(
 							async move {
 								let (status, body) = match handle(issuer,request).await {
 									Ok(chain) => (StatusCode::OK,chain),
-									Err(Error::Forbidden|Error::Unauthorized) => (StatusCode::FORBIDDEN,String::new()),
+									Err(Error::ForbiddenBecause(_)|Error::Unauthorized) => (StatusCode::FORBIDDEN,String::new()),
 									Err(Error::Invalid(_)) => (StatusCode::BAD_REQUEST,String::new()),
 									Err(Error::NotFound(_)) => (StatusCode::NOT_FOUND,String::new()),
 									Err(_) => (StatusCode::SERVICE_UNAVAILABLE,String::new()),

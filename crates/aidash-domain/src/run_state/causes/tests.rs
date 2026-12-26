@@ -11,6 +11,7 @@ fn completion(
 	Completion {
 		message_id: Uuid::from_u128(7),
 		text: "answer".into(),
+		report: Vec::new(),
 		verdict: verdict.map(|verdict| Judgment {
 			verdict,
 			reason: "judged".into(),
@@ -20,6 +21,8 @@ fn completion(
 		harness_failure: harness_failure.then(|| "no declaration".into()),
 		attachments: Vec::new(),
 		deliverable: Deliverable::default(),
+		fold: None,
+		external_agent_signal: None,
 	}
 }
 

@@ -1,9 +1,13 @@
 # Native memory traceability
 
+> **Historical.** This matrix describes the Hindsight-based engine at the revision
+> below. #1981 removed that engine; Built-in Memory is now the document engine of
+> ADR 0241 and ADR 0242. The paths below exist only at that revision.
+
 This matrix links each memory requirement to its decision, owning Issue,
 implementation, evidence, and acceptance status. It is the reference for
 [architecture](architecture.md#memory-contracts), [memory recovery](memory-recovery.md),
-[memory evaluation](memory-evaluation.md), and the [Registry boundary](operations/registry-capabilities.md#native-memory-providers).
+[memory evaluation](memory-evaluation.md), and the [Registry boundary](operations/registry-capabilities.md).
 
 Revision: `origin/develop/0.1.0` at `db6b210f6020f7600b44e7bb55091040b16db049`.
 Every implementation and evidence path below is relative to that revision.

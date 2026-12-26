@@ -2,22 +2,28 @@
 //! Project only scheduling fields. Never read a command or a Run's context.
 use super::{PlacementWait, REASON};
 use crate::{
-	Result, apps::execution::activation::repositories::scheduling::requirements_covered,
-	database::native::query,
+	Result,
+	apps::execution::activation::repositories::scheduling::requirements_covered,
+	database::{
+		lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+		native::ReadOnlyTx,
+	},
 };
 use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::run_state::PersistedCapability;
 use aidash_domain::topology::work_queue::{QueueItemStatus, WorkQueueSummary};
 use chrono::{DateTime, Utc};
 use reinhardt::{
-	db::backends::TransactionExecutor,
+	db::{backends::TransactionExecutor, orm::execution::convert_values},
 	query::{
-		Alias, Condition, Expr, ExprTrait, JoinType, LockBehavior, LockType, PostgresQueryBuilder,
-		Query, QueryStatementBuilder, SelectStatement, TableRef,
+		Alias, Condition, Expr, ExprTrait, IntoIden, JoinType, PostgresQueryBuilder, Query,
+		QueryStatementBuilder, SelectStatement, SimpleExpr, TableRef,
 	},
 };
 use std::collections::HashSet;
 use uuid::Uuid;
+
+const PLACEMENT_PROBE_SAVEPOINT: &str = "placement_probe";
 
 pub(super) struct Candidate {
 	pub id: Uuid,
@@ -77,94 +83,99 @@ fn selection(command: bool, idle: bool) -> SelectStatement {
 	select
 }
 
+fn eligible_query(command: bool, space: Option<Uuid>) -> SelectStatement {
+	let mut select = selection(command, true);
+	if let Some(space) = space {
+		let path = if command {
+			"o.result #>> '{placement_wait,space}' = ?"
+		} else {
+			"r.pending #>> '{recovery,placement,space}' = ?"
+		};
+		select.and_where(Expr::cust_with_values(path, [space.to_string()]));
+	}
+	select
+}
+
+fn decode_candidates(
+	rows: Vec<crate::database::native::Row>,
+	command: bool,
+	candidates: &mut Vec<Candidate>,
+) -> Result<()> {
+	for row in rows {
+		// A corrupt marker must not hold up recovery for every Space.
+		let Ok(wait) = row.try_get::<PlacementWait>("placement") else {
+			metrics::counter!("aidash_placement_invalid_waits_total").increment(1);
+			continue;
+		};
+		let id = row.try_get::<Uuid>("id")?;
+		let generation = command
+			.then(|| row.try_get::<i64>("generation"))
+			.transpose()?;
+		if generation.is_some_and(|g| wait.operation != format!("{id}:{g}")) {
+			continue;
+		}
+		candidates.push(Candidate {
+			id,
+			tenant: row.try_get("tenant")?,
+			generation,
+			wait,
+		});
+	}
+	Ok(())
+}
+
 pub(super) async fn eligible(
 	tx: &mut dyn TransactionExecutor,
 	space: Option<Uuid>,
 ) -> Result<Vec<Candidate>> {
 	let mut candidates = Vec::new();
 	for command in [false, true] {
-		let mut select = selection(command, true);
-		if let Some(space) = space {
-			let path = if command {
-				"o.result #>> '{placement_wait,space}' = ?"
-			} else {
-				"r.pending #>> '{recovery,placement,space}' = ?"
-			};
-			select.and_where(Expr::cust_with_values(path, [space.to_string()]));
-		}
-		for row in query(&select.to_string(PostgresQueryBuilder))
+		let select = eligible_query(command, space);
+		let rows = crate::database::native::query(&select.to_string(PostgresQueryBuilder))
 			.fetch_all(&mut *tx)
-			.await?
-		{
-			// A corrupt marker must not hold up recovery for every Space.
-			let Ok(wait) = row.try_get::<PlacementWait>("placement") else {
-				metrics::counter!("aidash_placement_invalid_waits_total").increment(1);
-				continue;
-			};
-			let id = row.try_get::<Uuid>("id")?;
-			let generation = command
-				.then(|| row.try_get::<i64>("generation"))
-				.transpose()?;
-			if generation.is_some_and(|g| wait.operation != format!("{id}:{g}")) {
-				continue;
-			}
-			candidates.push(Candidate {
-				id,
-				tenant: row.try_get("tenant")?,
-				generation,
-				wait,
-			});
-		}
+			.await?;
+		decode_candidates(rows, command, &mut candidates)?;
 	}
 	candidates.sort_unstable_by_key(|c| (c.wait.since, c.id));
 	Ok(candidates)
 }
 
-/// The normal Run lease or prepared-to-submitted CAS still owns admission.
-/// A signal only makes a candidate due, even if two processes receive it.
-pub(crate) async fn turn(
-	tx: &mut dyn TransactionExecutor,
+pub(super) async fn eligible_read_only(
+	tx: &mut ReadOnlyTx,
+	space: Option<Uuid>,
+) -> Result<Vec<Candidate>> {
+	let mut candidates = Vec::new();
+	for command in [false, true] {
+		let (sql, values) = eligible_query(command, space).build(PostgresQueryBuilder);
+		let rows = tx
+			.fetch_all(&sql, convert_values(values))
+			.await?
+			.into_iter()
+			.map(crate::database::native::Row::from_backend)
+			.collect();
+		decode_candidates(rows, command, &mut candidates)?;
+	}
+	candidates.sort_unstable_by_key(|c| (c.wait.since, c.id));
+	Ok(candidates)
+}
+
+/// Phase 1 unlocked placement eligibility check (ADR 0257): runs inside a
+/// `READ ONLY` transaction with zero row locks and zero advisory locks.
+/// Returns `true` whenever `id` itself is due so a contended older owner never
+/// hides `id` from Phase 2's admission boundary.
+pub(crate) async fn unlocked_turn(
+	tx: &mut ReadOnlyTx,
 	id: Uuid,
 	space: Uuid,
 	now: DateTime<Utc>,
 ) -> Result<bool> {
-	let candidates = eligible(tx, Some(space)).await?;
-	let Some(target) = candidates
+	let candidates = eligible_read_only(tx, Some(space)).await?;
+	Ok(candidates
 		.iter()
-		.find(|c| c.id == id && c.wait.due() <= now)
-	else {
-		return Ok(false);
-	};
-	// A locked older owner is not eligible in this pass. Never queue for
-	// that row or move its original timestamp back when skipping it.
-	for older in candidates
-		.iter()
-		.take_while(|c| c.id != id)
-		.filter(|c| c.tenant == target.tenant && c.wait.due() <= now)
-	{
-		let table = if older.generation.is_some() {
-			"core_operations"
-		} else {
-			"task_executions"
-		};
-		let available = query(
-			&Query::select()
-				.column("id")
-				.from(table)
-				.and_where(Expr::col("id").eq(Expr::value(older.id)))
-				.and_where(Expr::col("tenant").eq(older.tenant.clone()))
-				.lock(LockType::NoKeyUpdate)
-				.lock_behavior(LockBehavior::SkipLocked)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_optional(&mut *tx)
-		.await?;
-		if available.is_some() {
-			metrics::counter!("aidash_placement_order_skips_total").increment(1);
-			return Ok(false);
-		}
-		metrics::counter!("aidash_placement_locked_skips_total").increment(1);
-	}
+		.any(|c| c.id == id && c.generation.is_none() && c.wait.due() <= now))
+}
+
+fn record_eligible_metrics(target: &Candidate, now: DateTime<Utc>) {
 	let wake = if target.wait.released_at.is_some() {
 		"release"
 	} else if target.wait.parked() {
@@ -175,6 +186,99 @@ pub(crate) async fn turn(
 	metrics::counter!("aidash_placement_eligible_total", "wake" => wake).increment(1);
 	metrics::histogram!("aidash_placement_wake_delay_seconds", "wake" => wake)
 		.record((now - target.wait.due()).num_milliseconds().max(0) as f64 / 1000.0);
+}
+
+/// Phase 2 shared Tenant + Scratch Space placement admission boundary (ADR 0257).
+/// Serializes Runs and prepared `core_operations` commands under
+/// `AdvisoryPlacementAdmission` (rank 2130), checks committed older eligible work,
+/// probes whether an older owner is contended inside an immediately rolled-back
+/// savepoint (holding zero unrelated candidate row locks and preserving `since`),
+/// and lets the caller commit its single lease/claim immediately.
+pub(crate) async fn admit(
+	tx: &mut dyn TransactionExecutor,
+	id: Uuid,
+	is_command: bool,
+	space: Uuid,
+	now: DateTime<Utc>,
+) -> Result<bool> {
+	let target_table = if is_command {
+		"core_operations"
+	} else {
+		"task_executions"
+	};
+	let Some(tenant) = crate::database::native::query_scalar::<String>(
+		&Query::select()
+			.column("tenant")
+			.from(target_table)
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?
+	else {
+		return Ok(false);
+	};
+	let key = format!("aidash:placement:{tenant}:{space}");
+	if !lock_order::try_advisory_xact(
+		&mut *tx,
+		LockResource::AdvisoryPlacementAdmission,
+		LockKey::Text(key.clone()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(key).into(), Expr::value(0_i64).into()],
+		)],
+	)
+	.await?
+	{
+		return Ok(false);
+	}
+	let candidates = eligible(tx, Some(space)).await?;
+	let Some(target) = candidates.iter().find(|c| {
+		c.id == id
+			&& c.generation.is_some() == is_command
+			&& c.tenant == tenant
+			&& c.wait.due() <= now
+	}) else {
+		return Ok(false);
+	};
+	// A locked older owner is not eligible in this pass. Probe inside an
+	// immediately rolled-back savepoint so we never queue for it, never leave
+	// unrelated candidate rows locked, and never move its original `since` back.
+	for older in candidates
+		.iter()
+		.take_while(|c| !(c.id == id && c.generation.is_some() == is_command))
+		.filter(|c| c.tenant == tenant && c.wait.due() <= now)
+	{
+		let (table, resource) = if older.generation.is_some() {
+			("core_operations", LockResource::CoreOperations)
+		} else {
+			("task_executions", LockResource::TaskExecutions)
+		};
+		tx.savepoint(PLACEMENT_PROBE_SAVEPOINT).await?;
+		let probe = lock_order::query_optional(
+			&mut *tx,
+			resource,
+			vec![LockKey::Uuid(older.id)],
+			LockMode::NoKeyUpdate,
+			Some(NonBlocking::SkipLocked),
+			Query::select()
+				.column("id")
+				.from(table)
+				.and_where(Expr::col("id").eq(Expr::value(older.id)))
+				.and_where(Expr::col("tenant").eq(older.tenant.clone()))
+				.to_owned(),
+			None,
+		)
+		.await;
+		tx.rollback_to_savepoint(PLACEMENT_PROBE_SAVEPOINT).await?;
+		tx.release_savepoint(PLACEMENT_PROBE_SAVEPOINT).await?;
+		if probe?.is_some() {
+			metrics::counter!("aidash_placement_order_skips_total").increment(1);
+			return Ok(false);
+		}
+		metrics::counter!("aidash_placement_locked_skips_total").increment(1);
+	}
+	record_eligible_metrics(target, now);
 	Ok(true)
 }
 
@@ -205,7 +309,7 @@ pub(crate) async fn annotate(
 			.column(("r", "task_id"))
 			.and_where(Expr::col(("r", "tenant")).eq(tenant.to_owned()))
 			.and_where(Expr::col(("r", "task_id")).is_in(ids.iter().copied().map(Expr::value)));
-		for row in query(&select.to_string(PostgresQueryBuilder))
+		for row in crate::database::native::query(&select.to_string(PostgresQueryBuilder))
 			.fetch_all(&mut *tx)
 			.await?
 		{
@@ -232,3 +336,7 @@ pub(crate) async fn annotate(
 	}
 	Ok(())
 }
+
+#[cfg(test)]
+#[path = "candidates/tests.rs"]
+mod tests;

@@ -1,9 +1,11 @@
 use super::*;
+use crate::outside_tx::Within;
 use crate::ports::registry::workbench::sandbox::{
 	SandboxScope,
 	dispatch::{PreparedRealRequest, RealDispatchRepository, RealDispatchScope},
 	execution::ExecutionScope,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	provider::{ModelResponse, ToolCall},
 	registry::{
@@ -16,11 +18,21 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
+use futures_util::future::BoxFuture;
 use rstest::rstest;
 use std::{
 	collections::{BTreeMap, VecDeque},
+	marker::PhantomData,
 	sync::Mutex,
 };
+async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Result<TestOutcome> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::simulate(outside, execution, session_id, job).await,
+	))
+	.await
+}
+
 struct State {
 	active: bool,
 	commits: usize,
@@ -107,29 +119,64 @@ fn session() -> TestSession {
 		expired_at: None,
 	}
 }
-#[async_trait]
 impl RealDispatchRepository for Repository {
-	async fn begin_real(&self) -> Result<Box<dyn RealDispatchScope + '_>> {
+	fn with_real<'o>(
+		&'o self,
+		_outside: &'o mut crate::OutsideTx,
+		_work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn RealDispatchScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
 		// Only asking for an approval reaches here in these tests.
-		let mut s = self.state.lock().unwrap();
-		s.approvals += 1;
-		assert!(
-			self.approval_fails,
-			"simulated fixtures must not dispatch real tools"
-		);
-		s.session.scenario["pending_approval"] = json!({"state":"pending"});
-		Err(Error::Internal("database unavailable".into()))
+		Box::pin(async move {
+			let mut s = self.state.lock().unwrap();
+			s.approvals += 1;
+			assert!(
+				self.approval_fails,
+				"simulated fixtures must not dispatch real tools"
+			);
+			s.session.scenario["pending_approval"] = json!({"state":"pending"});
+			Err(Error::Internal("database unavailable".into()))
+		})
 	}
 }
 #[async_trait]
 impl ExecutionRepository for Repository {
-	async fn begin_execution(&self) -> Result<Box<dyn ExecutionScope + '_>> {
-		let mut s = self.state.lock().unwrap();
-		assert!(!s.active);
-		s.active = true;
-		s.begun += 1;
-		s.order.push("begin");
-		Ok(Box::new(Scope(self)))
+	fn with_execution<'o>(
+		&'o self,
+		_outside: &'o mut crate::OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn ExecutionScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			{
+				let mut s = self.state.lock().unwrap();
+				assert!(!s.active);
+				s.active = true;
+				s.begun += 1;
+				s.order.push("begin");
+			}
+			let mut scope = Scope(self);
+			let result = work(&mut scope, PhantomData).await;
+			if result.is_ok() {
+				let mut s = self.state.lock().unwrap();
+				s.commits += 1;
+				s.order.push("commit");
+			}
+			drop(scope);
+			result
+		})
 	}
 	async fn read_session(&self, id: Uuid) -> Result<TestSession> {
 		assert_eq!(id, session().id);
@@ -249,6 +296,17 @@ fn workbench_disclosure_approvals_name_the_actual_destination_without_a_run() {
 		),
 		("tool", "aidash.research.page.fetch", "tool.call_unapproved")
 	);
+	// Arguments that name no destination are the caller's mistake.
+	for (binding, arguments) in [
+		(&outbound, json!({})),
+		(&outbound, json!({"url":"not a url"})),
+		(&page, json!({})),
+	] {
+		assert!(matches!(
+			approval_for(&plugins, Some(binding), "tenant", &call(arguments)),
+			Err(Error::Invalid(_))
+		));
+	}
 	assert!(result.resource.attributes.get("thread_id").is_none());
 	assert!(!result.requires_approval);
 }
@@ -266,7 +324,7 @@ impl SandboxScope for Scope<'_> {
 		assert!(shares);
 		self.0.state.lock().unwrap().order.push("current_authority");
 		if self.0.failing("authority") {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}
@@ -291,12 +349,6 @@ impl SandboxScope for Scope<'_> {
 	}
 	async fn stop(&mut self, _: Uuid) -> Result<TestSession> {
 		panic!("execution must not overwrite stop")
-	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		let mut s = self.0.state.lock().unwrap();
-		s.commits += 1;
-		s.order.push("commit");
-		Ok(())
 	}
 }
 #[async_trait]
@@ -331,9 +383,6 @@ impl RealDispatchScope for Scope<'_> {
 	async fn write_calls(&mut self, _: Uuid, _: Value, _: bool) -> Result<()> {
 		panic!("dispatch only")
 	}
-	async fn rollback(self: Box<Self>) -> Result<()> {
-		panic!("dispatch only")
-	}
 }
 #[async_trait]
 impl ExecutionScope for Scope<'_> {
@@ -360,7 +409,7 @@ impl ExecutionScope for Scope<'_> {
 			.order
 			.push("pinned_dependencies");
 		if self.0.failing("dependencies") {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(self.0.entry.clone())
 		}
@@ -394,6 +443,7 @@ struct Model {
 impl ModelProvider for Model {
 	async fn infer(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		request: ModelRequest,
 		_: &dyn crate::ports::InferenceProgressSink,
 	) -> Result<ModelResponse> {
@@ -478,14 +528,13 @@ fn job(model: Arc<Model>) -> Job {
 			incident_evidence_days: 7,
 			revision: 0,
 		},
-		context_window: 20000,
 		model_provider: model,
 		request: ModelRequest {
 			provider_tools: vec![],
 			instructions: "sandbox".into(),
 			context: ModelContext::native_data(&json!({"test_message":"original"})),
 			tools: vec![],
-			max_output_tokens: 128,
+			max_output_tokens: None,
 			response_format: None,
 			media_anchors: Default::default(),
 			content_parts: vec![],
@@ -494,9 +543,7 @@ fn job(model: Arc<Model>) -> Job {
 			tool_choice_none: false,
 			in_history_exposure: false,
 			routing_run: None,
-			disable_provider_transforms: false,
 			input_format: Default::default(),
-			estimate: Default::default(),
 		},
 		initial_conversation: vec![json!({"role":"user","content":"original"})],
 		pinned_draft: draft(7),
@@ -534,7 +581,7 @@ async fn explicit_fixture_is_recorded_and_reauthorized_before_each_inference() {
 	);
 	let requests = model.requests.lock().unwrap();
 	assert_eq!(requests.len(), 2);
-	assert_eq!(requests[1].max_output_tokens, 128);
+	assert_eq!(requests[1].max_output_tokens, None);
 	let aidash_domain::provider::ModelContext::Native(context) = &requests[1].context else {
 		panic!("Native request context");
 	};
@@ -610,7 +657,6 @@ async fn deferred_load_results_reshape_the_next_request() {
 		],
 	);
 	let mut job = job(model.clone());
-	job.context_window = 100_000;
 	let state = ExposureState::default();
 	let (text, tools) = deferred::Deferred::new(&snapshot, None)
 		.unwrap()
@@ -635,8 +681,8 @@ async fn deferred_load_results_reshape_the_next_request() {
 	assert_eq!(outcome.tool_calls[0]["result"]["status"], "loaded");
 	assert_eq!(outcome.tool_calls[1]["outcome"], deferred::EVALUATED);
 	assert_eq!(
-		outcome.tool_calls[1]["result"]["error"],
-		"capability thread_observe was loaded in this response; call it after the next model request"
+		outcome.tool_calls[1]["result"]["error"]["code"],
+		"capability_not_loaded_yet"
 	);
 	let requests = model.requests.lock().unwrap();
 	let exposes = |request: &ModelRequest| {
@@ -686,7 +732,8 @@ async fn deferred_search_without_room_stops_instead_of_retaining_a_result() {
 		.unwrap();
 	job.request.instructions = format!("sandbox{text}");
 	job.request.tools = tools;
-	job.context_window = job.request.estimated_total_tokens() + 20;
+	job.limits.max_input_bytes =
+		job.request.model_input_body().unwrap().to_string().len() as i32 + 20;
 	job.exposure = Some(SessionExposure {
 		prefix: "sandbox".into(),
 		suffix: String::new(),
@@ -747,7 +794,10 @@ async fn fresh_revocation_after_progress_prevents_a_second_inference(
 	let error = simulate(&execution(repository.clone()), session().id, &job)
 		.await
 		.unwrap_err();
-	assert!(matches!(error, Error::Forbidden));
+	assert!(matches!(
+		error,
+		Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)
+	));
 	settle(
 		repository.as_ref(),
 		session().id,
@@ -806,7 +856,6 @@ async fn stopped_session_performs_no_authority_or_inference() {
 
 #[rstest]
 #[case("bytes")]
-#[case("window")]
 #[tokio::test]
 async fn input_budget_rejection_occurs_before_inference(#[case] budget: &str) {
 	let repository = Arc::new(Repository::new());
@@ -814,7 +863,6 @@ async fn input_budget_rejection_occurs_before_inference(#[case] budget: &str) {
 	let mut job = job(model.clone());
 	match budget {
 		"bytes" => job.limits.max_input_bytes = 1,
-		"window" => job.context_window = 1,
 		_ => unreachable!(),
 	}
 	let outcome = simulate(&execution(repository), session().id, &job)
@@ -823,7 +871,7 @@ async fn input_budget_rejection_occurs_before_inference(#[case] budget: &str) {
 	assert_eq!(outcome.status, "blocked");
 	assert_eq!(
 		outcome.error.as_deref(),
-		Some("test context exceeds configured input or model window limit")
+		Some("test context exceeds configured input limit")
 	);
 	assert_eq!(model.requests.lock().unwrap().len(), 0);
 }
@@ -1058,14 +1106,21 @@ async fn plugin_repository(
 	);
 	repository.state.get_mut().unwrap().session.scenario =
 		json!({"binding_snapshot":snapshot.clone().for_workbench_test()});
-	let sessions = crate::test_support::FakeSessions::default();
+	let sessions = Arc::new(crate::test_support::FakeSessions::default());
 	sessions.script(
 		"docs",
 		crate::test_support::Listed::Tools(vec![crate::test_support::listed_tool("search")]),
 	);
-	let pinned = crate::plugin_tools::pin_for_run(&sessions, Uuid::new_v4(), &snapshot)
-		.await
-		.unwrap();
+	let dyn_sessions: Arc<dyn crate::ports::tools::PluginSessions> = sessions;
+	let pinned = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			crate::plugin_tools::pin_for_run(outside, &dyn_sessions, Uuid::new_v4(), &snapshot)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(pinned.servers[0].tools[0].alias, PLUGIN_TOOL);
 	(repository, snapshot, pinned)
 }
@@ -1086,7 +1141,6 @@ fn offering(
 			.unwrap();
 		job.request.instructions = format!("sandbox{text}");
 		job.request.tools = tools;
-		job.context_window = 100_000;
 		job.exposure = Some(SessionExposure {
 			prefix: "sandbox".into(),
 			suffix: String::new(),
@@ -1211,15 +1265,17 @@ async fn a_discoverable_plugin_tool_is_answered_only_after_it_is_loaded() {
 	assert_eq!(outcome.error, None);
 	assert_eq!(outcome.tool_calls[0]["outcome"], deferred::EVALUATED);
 	assert_eq!(
-		outcome.tool_calls[0]["result"]["error"],
-		format!("capability {PLUGIN_TOOL} is not loaded; use capability_load")
+		outcome.tool_calls[0]["result"]["error"]["code"],
+		"capability_not_loaded"
+	);
+	assert_eq!(
+		outcome.tool_calls[0]["result"]["error"]["available"],
+		serde_json::json!(["capability_load"])
 	);
 	assert_eq!(outcome.tool_calls[1]["result"]["status"], "loaded");
 	assert_eq!(
-		outcome.tool_calls[2]["result"]["error"],
-		format!(
-			"capability {PLUGIN_TOOL} was loaded in this response; call it after the next model request"
-		)
+		outcome.tool_calls[2]["result"]["error"]["code"],
+		"capability_not_loaded_yet"
 	);
 	assert_eq!(outcome.tool_calls[3]["outcome"], "simulated");
 	let requests = model.requests.lock().unwrap();

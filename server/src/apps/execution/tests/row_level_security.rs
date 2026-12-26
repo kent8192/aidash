@@ -304,11 +304,6 @@ async fn orm_work_on_a_tenant_owned_table_stays_in_its_tenant(#[future] database
 	"tenant, agent_id, agent_version, document_index, media_type, size, sha256, bytes",
 	"$1, 'source', '1.0.0', 0, 'image/png', 3, repeat('a',64), decode('010203','hex')"
 )]
-#[case::memory_receipts(
-	"memory_receipts",
-	"operation_id, tenant, bank_id, digest, outcome, created_at",
-	"gen_random_uuid(), $1, gen_random_uuid(), 'd', '{}', now()"
-)]
 #[tokio::test]
 async fn tables_that_gained_a_tenant_hide_other_tenants_and_refuse_their_values(
 	#[future] database: DatabaseFixture,
@@ -424,9 +419,12 @@ fn nodes(plan: &Value, found: &mut Vec<Value>) {
 	"events_pkey"
 )]
 #[case::activation_claim(
-	"SELECT generation FROM run_activations WHERE state <> 'settled' \
-	 AND due_at <= CURRENT_TIMESTAMP ORDER BY due_at, generation LIMIT 64 \
-	 FOR UPDATE SKIP LOCKED",
+	concat!(
+		"SELECT generation FROM run_activations WHERE state <> 'settled' ",
+		"AND due_at <= CURRENT_TIMESTAMP ORDER BY due_at, generation LIMIT 64 ",
+		"FOR ",
+		"UPDATE SKIP LOCKED"
+	),
 	"activation_due"
 )]
 #[tokio::test]

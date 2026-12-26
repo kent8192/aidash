@@ -40,7 +40,7 @@ struct Lab {
 	dropped: AtomicUsize,
 	/// The next N admissions fail as if the worker stopped after batch admission.
 	admit_failures: AtomicUsize,
-	/// The next N admissions return Forbidden, with a note if configured.
+	/// The next N admissions are refused by policy, with a note if configured.
 	admit_refusals: AtomicUsize,
 	admit_policy: AtomicBool,
 	cancel: watch::Sender<bool>,
@@ -168,6 +168,13 @@ impl Probe {
 }
 #[async_trait]
 impl ExecutionTool for Probe {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		crate::agent::test_receipts::read(receipt, replay_safe)
+	}
 	fn specification(&self) -> ToolSpec {
 		ToolSpec {
 			name: self.name.into(),
@@ -181,7 +188,13 @@ impl ExecutionTool for Probe {
 	fn replay_safe(&self) -> bool {
 		self.contract.replay_safe()
 	}
-	async fn invoke(&self, _run: &Run, input: Value, key: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
 		self.execute("invoke", input, key).await
 	}
 	fn concurrent_call(&self, input: &Value) -> Option<ConcurrentCall> {
@@ -189,7 +202,12 @@ impl ExecutionTool for Probe {
 			.clone()
 			.filter(|_| !aidash_domain::tool::concurrency::scratch_file_read(self.name, input))
 	}
-	async fn admit(&self, _run: &Run, input: Value) -> Result<Value> {
+	async fn admit(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+		input: Value,
+	) -> Result<Value> {
 		let path = scripted_path(&input);
 		self.lab
 			.events
@@ -213,11 +231,19 @@ impl ExecutionTool for Probe {
 			if self.lab.admit_policy.load(SeqCst) {
 				refusal_note::set(RefusalNote::new(RefusalCheck::Policy, Some("file.read")));
 			}
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		Ok(input)
 	}
-	async fn dispatch(&self, _run: &Run, admitted: Value, key: &str) -> Result<Value> {
+	async fn dispatch(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+		admitted: Value,
+		key: &str,
+	) -> Result<Value> {
 		self.execute("dispatch", admitted, key).await
 	}
 }
@@ -285,6 +311,8 @@ struct Desk {
 	denied: Mutex<BTreeSet<String>>,
 	/// Calls naming a definition the Registry lacks: the gate answers `NotFound` (#813).
 	missing: Mutex<BTreeSet<String>>,
+	/// Calls naming a row the gate hides from the caller.
+	hidden: Mutex<BTreeSet<String>>,
 	/// Calls the gate refuses with an Authority Pause (the Tenant policy denies them).
 	refused: Mutex<BTreeSet<String>>,
 	/// Every call the gate was asked about.
@@ -302,6 +330,8 @@ struct Desk {
 	/// Whether this test expects lease suspension and resumption. Only tests
 	/// exercising those boundaries opt in and check the ordered `lease:` events.
 	releases: std::sync::atomic::AtomicBool,
+	/// Expected Visibility Epoch supplied through `ExecutionVisibility::expected_epoch`.
+	expected_epoch: Mutex<Option<aidash_application::task_group::ExpectedVisibilityEpoch>>,
 }
 impl Bench {
 	fn lease(&self, event: &str) -> Result<()> {
@@ -321,6 +351,9 @@ impl Bench {
 	}
 	fn miss(&self, call: &str) {
 		self.0.missing.lock().unwrap().insert(call.into());
+	}
+	fn hide(&self, call: &str) {
+		self.0.hidden.lock().unwrap().insert(call.into());
 	}
 	/// A person's Run message the Run accepted after its response was stored.
 	fn accept_message(&self, seq: i64, content: &str) {
@@ -350,7 +383,14 @@ impl Bench {
 			Invocation {
 				name: "file_read".into(),
 				status,
-				result,
+				// A journaled success is stored as an Agent result.
+				result: result.map(|value| {
+					if aidash_domain::agent_result::Recorded::read(&value).is_some() {
+						value
+					} else {
+						json!({"status":"done","data":value})
+					}
+				}),
 				replay_safe: true,
 				delivery_failures: 0,
 				delivery_pending: false,
@@ -478,6 +518,7 @@ fn bench(
 		slots,
 		denied: Mutex::new(BTreeSet::new()),
 		missing: Mutex::new(BTreeSet::new()),
+		hidden: Mutex::new(BTreeSet::new()),
 		refused: Mutex::new(BTreeSet::new()),
 		consulted: Mutex::new(vec![]),
 		inputs: Mutex::new(vec![]),
@@ -488,6 +529,7 @@ fn bench(
 		saves: Mutex::new(vec![]),
 		reports: Mutex::new(vec![]),
 		releases: std::sync::atomic::AtomicBool::new(false),
+		expected_epoch: Mutex::new(None),
 	};
 	(Bench(Arc::new(desk)), run)
 }
@@ -502,7 +544,10 @@ fn adopted(run: &Run) -> Vec<(String, Value)> {
 	run.context
 		.events()
 		.filter_map(|event| match event {
-			ContextEvent::Tool { call, result, .. } => Some((call.id.clone(), result.clone())),
+			ContextEvent::Tool { call, result, .. } => Some((
+				call.id.clone(),
+				aidash_domain::agent_result::payload(result).clone(),
+			)),
 			_ => None,
 		})
 		.collect()
@@ -521,7 +566,14 @@ fn progress(run: &Run) -> (usize, Option<usize>) {
 async fn advance(bench: &Bench, run: &mut Run) -> Result<()> {
 	tokio::time::timeout(
 		PATIENCE,
-		Executor::new(bench).advance(run, bench.0.token, &mut bench.clone()),
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(bench)
+					.advance(outside, run, bench.0.token, &mut bench.clone())
+					.await
+			},
+		)),
 	)
 	.await
 	.expect("advance finishes without deadlock")
@@ -532,16 +584,26 @@ impl ExecutionStore for Bench {
 	async fn unfinished_owned_tasks(&self, _: &Run) -> Result<u64> {
 		Ok(0)
 	}
-	async fn workspace_events(&self, _: &Run, _: i64) -> Result<ThreadEvents> {
-		Ok(ThreadEvents::default())
+	async fn wait_events(
+		&self,
+		_: &Run,
+		_: i64,
+		_: &aidash_domain::WaitFilter,
+	) -> Result<WaitEvents> {
+		Ok(WaitEvents::default())
 	}
-	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
+	async fn save_run(
+		&self,
+		run: &Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
 		assert_eq!(token, self.0.token);
 		self.0
 			.saves
 			.lock()
 			.unwrap()
-			.push((event.to_owned(), run.clone()));
+			.push((event.as_str().to_owned(), run.clone()));
 		Ok(())
 	}
 	async fn emit(&self, _thread: Option<Uuid>, _kind: &str, _data: Value) -> Result<Event> {
@@ -605,6 +667,14 @@ impl ExecutionStore for Bench {
 		let mut journal = self.0.journal.lock().unwrap();
 		if let Some(existing) = journal.get_mut(key) {
 			assert_eq!(existing.name, name);
+			let unexecuted = existing.status == "REFUSED"
+				|| (existing.status == "STARTED"
+					&& existing.delivery_pending
+					&& existing.uncertain_reason.is_none());
+			let uncertain_reason = existing.uncertain_reason.clone();
+			if existing.status == "STARTED" && (existing.delivery_pending || existing.replay_safe) {
+				existing.uncertain_reason = (!unexecuted).then(|| "dispatched".to_owned());
+			}
 			if existing.status == "REFUSED" {
 				existing.status = "STARTED";
 				existing.result = None;
@@ -619,9 +689,9 @@ impl ExecutionStore for Bench {
 				status: status.parse().unwrap(),
 				result: existing.result.clone(),
 				agent_refusal: existing.agent_refusal,
-				uncertain_reason: existing.uncertain_reason.clone(),
+				uncertain_reason,
 				retrying,
-				unexecuted: false,
+				unexecuted,
 			});
 		}
 		journal.insert(
@@ -645,6 +715,20 @@ impl ExecutionStore for Bench {
 			retrying: false,
 			unexecuted: true,
 		})
+	}
+	async fn invocation_dispatched(&self, _: &Run, token: Uuid, key: &str) -> Result<bool> {
+		assert_eq!(token, self.0.token);
+		let rounds = format!("{key}:mcp:");
+		Ok(self.0.journal.lock().unwrap().iter().any(|(saved, row)| {
+			let open = matches!(row.status, "STARTED" | "UNCERTAIN")
+				&& (!row.delivery_pending || row.uncertain_reason.is_some());
+			let finished = row.status == "COMPLETED"
+				&& row
+					.result
+					.as_ref()
+					.is_none_or(|result| result["error"]["may_have_run"] != false);
+			(saved == key || saved.starts_with(&rounds)) && (open || finished)
+		}))
 	}
 	async fn invocation_unplaced(&self, _: &Run, token: Uuid, key: &str) -> Result<()> {
 		assert_eq!(token, self.0.token);
@@ -686,11 +770,18 @@ impl ExecutionStore for Bench {
 			let entry = journal.get_mut(key).unwrap();
 			if entry.status == "STARTED" {
 				entry.status = "REFUSED";
-				entry.result = Some(if key == refused_key {
-					json!({"error":{"kind":"authority_refused","message":refusal.to_string()}})
+				let pause = if key == refused_key {
+					aidash_domain::tool::AdmissionPause::Refused(refusal)
 				} else {
-					json!({"error":{"kind":"batch_admission_paused"}})
-				});
+					aidash_domain::tool::AdmissionPause::Sibling
+				};
+				entry.result = Some(
+					aidash_domain::agent_result::AgentReply::new(
+						aidash_domain::agent_result::AgentResult::rejected(&pause),
+						std::time::Duration::ZERO,
+					)
+					.stored()?,
+				);
 			}
 		}
 		Ok(())
@@ -727,9 +818,12 @@ impl ExecutionStore for Bench {
 		Ok(calls
 			.iter()
 			.map(|call| {
-				let unexecuted = journal
-					.get(call.key)
-					.is_none_or(|row| row.status == "REFUSED");
+				let unexecuted = journal.get(call.key).is_none_or(|row| {
+					row.status == "REFUSED"
+						|| (row.status == "STARTED"
+							&& row.delivery_pending
+							&& row.uncertain_reason.is_none())
+				});
 				let invocation = journal.entry(call.key.into()).or_insert(Invocation {
 					name: call.name.into(),
 					status: "STARTED",
@@ -943,6 +1037,7 @@ impl ExecutionHome for Bench {
 	}
 	async fn response_message(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_token: Uuid,
 		_input_sequence: i64,
 		_key: &str,
@@ -954,6 +1049,9 @@ impl ExecutionHome for Bench {
 
 #[async_trait]
 impl ExecutionAuthority for Bench {
+	async fn share_lease(&self) -> aidash_application::task_group::LentLease {
+		aidash_application::task_group::LentLease::unheld()
+	}
 	fn is_remote(&self) -> bool {
 		false
 	}
@@ -981,6 +1079,11 @@ impl ExecutionAuthority for Bench {
 		}
 		if self.0.missing.lock().unwrap().contains(&call.id) {
 			return Err(Error::NotFound(format!("{} names no definition", call.id)));
+		}
+		if self.0.hidden.lock().unwrap().contains(&call.id) {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		Ok(())
 	}
@@ -1018,12 +1121,17 @@ impl ExecutionAuthority for Bench {
 	) -> Result<bool> {
 		unexpected("ExecutionAuthority.settle_judgement")
 	}
-	async fn model_media(&self, _request: MediaRequest<'_>) -> Result<Vec<ContentPart>> {
+	async fn model_media(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_request: MediaRequest<'_>,
+	) -> Result<Vec<ContentPart>> {
 		unexpected("ExecutionAuthority.model_media")
 	}
 	async fn human_message_media(
 		&self,
-		_messages: &[(i64, Uuid, usize)],
+		_: &mut aidash_application::OutsideTx,
+		_messages: &[(i64, Uuid)],
 		_model: &ModelConfig,
 	) -> Result<HumanMediaBatch> {
 		unexpected("ExecutionAuthority.human_message_media")
@@ -1035,8 +1143,8 @@ impl ExecutionAuthority for Bench {
 	) -> Result<Option<Box<dyn InferenceReservation>>> {
 		unexpected("ExecutionAuthority.admit_inference")
 	}
-	async fn suspend(&self) -> Result<()> {
-		self.lease("authority.suspend")
+	async fn release(&self) -> Result<()> {
+		self.lease("authority.release")
 	}
 	async fn recheck_inference(&self) -> Result<()> {
 		unexpected("ExecutionAuthority.recheck_inference")
@@ -1048,6 +1156,9 @@ impl ExecutionAuthority for Bench {
 
 #[async_trait]
 impl ExecutionVisibility for Bench {
+	fn expected_epoch(&self) -> Option<aidash_application::task_group::ExpectedVisibilityEpoch> {
+		*self.0.expected_epoch.lock().unwrap()
+	}
 	async fn suspend(&mut self) -> Result<()> {
 		self.lease("visibility.suspend")
 	}
@@ -1070,6 +1181,7 @@ impl ExecutionEnvironment for Bench {
 	}
 	async fn context_source(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		source: &ContextSourceHandle,
 		_worker: Uuid,
@@ -1124,7 +1236,7 @@ impl ExecutionEnvironment for Bench {
 			conversation_memory: false,
 			context_policy: None,
 			tool_parallelism: self.0.parallelism,
-			harness_contract: Default::default(),
+			harness_contract: aidash_domain::harness_contract::HarnessContract::from_omitted(),
 			prompt_cache: Default::default(),
 		})
 	}
@@ -1181,9 +1293,6 @@ impl ExecutionEnvironment for Bench {
 	async fn run_message_limit(&self, _run: &Run) -> Result<usize> {
 		Ok(16000)
 	}
-	async fn run_request_headroom(&self, _run: &Run) -> Result<usize> {
-		Ok(16000)
-	}
 	async fn deliver_run_messages(&self, _run: &Run) -> Result<()> {
 		Ok(())
 	}
@@ -1213,6 +1322,20 @@ impl ExecutionEnvironment for Bench {
 			.await
 			.map_err(|_| Error::Conflict("cancellation channel closed".into()))?;
 		Ok(InferenceInterruption::Cancelled)
+	}
+	fn watch_inference_interruption(
+		&self,
+		run: Uuid,
+		included_input_seq: i64,
+	) -> std::pin::Pin<
+		Box<dyn std::future::Future<Output = Result<InferenceInterruption>> + Send + 'static>,
+	> {
+		let bench = self.clone();
+		Box::pin(async move {
+			bench
+				.wait_for_inference_interruption(run, included_input_seq)
+				.await
+		})
 	}
 	async fn summary_dependencies_current(
 		&self,
@@ -1335,12 +1458,18 @@ async fn out_of_order_finishes_are_adopted_in_call_order() {
 	assert_eq!(
 		bench.reports(),
 		[
-			(format!("{}:tool", key(&run, 0)), read("p0")),
-			(format!("{}:tool", key(&run, 1)), read("p1"))
+			(format!("{}:tool", key(&run, 0)), done(read("p0"))),
+			(format!("{}:tool", key(&run, 1)), done(read("p1")))
 		]
 	);
-	assert_eq!(bench.status(&key(&run, 0)), ("COMPLETED", Some(read("p0"))));
-	assert_eq!(bench.status(&key(&run, 1)), ("COMPLETED", Some(read("p1"))));
+	assert_eq!(
+		bench.status(&key(&run, 0)),
+		("COMPLETED", Some(done(read("p0"))))
+	);
+	assert_eq!(
+		bench.status(&key(&run, 1)),
+		("COMPLETED", Some(done(read("p1"))))
+	);
 }
 
 #[tokio::test]
@@ -1355,7 +1484,8 @@ async fn resumed_batch_reuses_completed_calls_and_dispatches_started_ones_once()
 	);
 	run.state.tool_mut().unwrap().batch_end = Some(2);
 	let journaled = json!({"content":"read before the crash"});
-	bench.seed(&key(&run, 0), "COMPLETED", Some(journaled.clone()));
+	let stored = done(journaled.clone());
+	bench.seed(&key(&run, 0), "COMPLETED", Some(stored.clone()));
 	bench.seed(&key(&run, 1), "STARTED", None);
 	// Act
 	advance(&bench, &mut run).await.unwrap();
@@ -1412,7 +1542,8 @@ async fn revoked_calls_of_a_resumed_batch_record_denials_without_dispatch() {
 	let (bench, mut run) = bench(&lab, &names, 3, Some(ToolSlots::new(3)));
 	run.state.tool_mut().unwrap().batch_end = Some(3);
 	let journaled = json!({"content":"read before revocation"});
-	bench.seed(&key(&run, 0), "COMPLETED", Some(journaled.clone()));
+	let stored = done(journaled.clone());
+	bench.seed(&key(&run, 0), "COMPLETED", Some(stored.clone()));
 	bench.seed(&key(&run, 1), "STARTED", None);
 	bench.seed(&key(&run, 2), "STARTED", None);
 	bench.deny("call-0");
@@ -1422,13 +1553,13 @@ async fn revoked_calls_of_a_resumed_batch_record_denials_without_dispatch() {
 	// Assert
 	assert_eq!(lab.events("admit"), ["p2"]);
 	assert_eq!(lab.events("dispatch"), keys(&run, [2]));
-	let denial = |index: usize| json!({"error": format!("call-{index} revoked")});
+	let denial = |index: usize| refused_with(&format!("call-{index} revoked"));
 	assert_eq!(
 		adopted(&run),
 		expected(&[(0, denial(0)), (1, denial(1)), (2, read("p2"))])
 	);
 	// The completed row keeps its journaled result; the started row records the denial.
-	assert_eq!(bench.status(&key(&run, 0)), ("COMPLETED", Some(journaled)));
+	assert_eq!(bench.status(&key(&run, 0)), ("COMPLETED", Some(stored)));
 	assert_eq!(bench.status(&key(&run, 1)), ("COMPLETED", Some(denial(1))));
 	let mut finished = bench.finished();
 	finished.sort();
@@ -1461,7 +1592,7 @@ async fn fresh_plan_naming_a_missing_definition_runs_the_first_call_and_answers_
 		adopted(&run),
 		expected(&[
 			(0, read("p0")),
-			(1, json!({"error":"call-1 names no definition"}))
+			(1, not_run(&boundary::CallError::NotFound))
 		])
 	);
 	assert_eq!(progress(&run), (2, None));
@@ -1487,7 +1618,7 @@ async fn a_missing_definition_in_a_resumed_batch_records_a_call_error_without_di
 	// Assert
 	assert_eq!(lab.events("admit"), ["p1"]);
 	assert_eq!(lab.events("dispatch"), keys(&run, [1]));
-	let missing = json!({"error":"call-0 names no definition"});
+	let missing = not_run(&boundary::CallError::NotFound);
 	assert_eq!(
 		adopted(&run),
 		expected(&[(0, missing.clone()), (1, read("p1"))])
@@ -1529,7 +1660,7 @@ async fn fresh_plan_denied_at_its_second_call_runs_the_first_call_sequentially()
 	assert_eq!(bench.starts(), keys(&run, [0]));
 	assert_eq!(
 		adopted(&run),
-		expected(&[(0, read("p0")), (1, json!({"error":"call-1 revoked"}))])
+		expected(&[(0, read("p0")), (1, refused_with("call-1 revoked"))])
 	);
 	assert_eq!(progress(&run), (2, None));
 }
@@ -1614,12 +1745,25 @@ async fn interruption_with_saved_running_and_queued_reads_preserves_the_batch(
 			assert!(tokio::time::timeout(Duration::ZERO, step).await.is_err());
 		}
 	}
+	if !cancelled {
+		// Isolated batch child tasks abort when `step` drops above; let the scheduler unwind them.
+		tokio::time::timeout(RENDEZVOUS, async {
+			while lab.dropped.load(SeqCst) < 2 || lab.in_flight.load(SeqCst) > 0 {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("dropped batch child tasks finished unwinding");
+	}
 	assert_eq!(progress(&run), (0, Some(5)));
 	assert_eq!(lab.dropped.load(SeqCst), 2);
 	assert_eq!(lab.in_flight.load(SeqCst), 0);
 	assert_eq!(lab.events("dispatch"), keys(&run, 0..3));
 	assert_eq!(bench.finished(), keys(&run, [1]));
-	assert_eq!(bench.status(&key(&run, 1)), ("COMPLETED", Some(read("p1"))));
+	assert_eq!(
+		bench.status(&key(&run, 1)),
+		("COMPLETED", Some(done(read("p1"))))
+	);
 	for index in [0, 2, 3, 4] {
 		assert_eq!(bench.status(&key(&run, index)), ("STARTED", None));
 	}
@@ -1662,10 +1806,13 @@ async fn interruption_with_saved_running_and_queued_reads_preserves_the_batch(
 	advance(&bench, &mut resumed).await.unwrap();
 	assert_eq!(lab.events("dispatch"), keys(&run, [0, 1, 2, 4]));
 	assert!(lab.events("invoke").is_empty());
-	assert_eq!(bench.status(&key(&run, 1)), ("COMPLETED", Some(read("p1"))));
+	assert_eq!(
+		bench.status(&key(&run, 1)),
+		("COMPLETED", Some(done(read("p1"))))
+	);
 	let mut results = Vec::new();
 	for index in 0..4 {
-		let denial = json!({"error":format!("call-{index} revoked")});
+		let denial = refused_with(&format!("call-{index} revoked"));
 		if index != 1 {
 			assert_eq!(
 				bench.status(&key(&run, index)),
@@ -1682,7 +1829,11 @@ async fn interruption_with_saved_running_and_queued_reads_preserves_the_batch(
 		bench.reports(),
 		results
 			.into_iter()
-			.map(|(index, result)| (format!("{}:tool", key(&run, index)), result))
+			.map(|(index, result)| {
+				// Only the last call ran; the others report their refusal.
+				let result = if index == 4 { done(result) } else { result };
+				(format!("{}:tool", key(&run, index)), result)
+			})
 			.collect::<Vec<_>>()
 	);
 }
@@ -1741,7 +1892,7 @@ async fn an_authority_change_runs_with_the_runs_authority_released(#[case] refus
 		lab.events.lock().unwrap().as_slice(),
 		[
 			"admit:p0".to_owned(),
-			"lease:authority.suspend".to_owned(),
+			"lease:authority.release".to_owned(),
 			"lease:visibility.suspend".to_owned(),
 			format!("dispatch:{}", key(&run, 0)),
 			"lease:visibility.resume".to_owned(),
@@ -1791,7 +1942,7 @@ async fn a_scratch_read_rechecks_visibility_before_reacquiring_authority() {
 		[
 			"lease:visibility.suspend".to_owned(),
 			format!("invoke:{}", key(&run, 0)),
-			"lease:authority.suspend".to_owned(),
+			"lease:authority.release".to_owned(),
 			"lease:visibility.resume".to_owned(),
 			"lease:authority.resume".to_owned(),
 		]
@@ -1809,7 +1960,21 @@ async fn sequential_tool_error_is_recorded_for_the_model() {
 	});
 	let (bench, mut run) = bench(&lab, &["file_read"], 1, None);
 	advance(&bench, &mut run).await.unwrap();
-	assert_eq!(adopted(&run), expected(&[(0, expected_error)]));
+	// An `error` no refusal names is a failure that may have changed something,
+	// and the tool's own receipt is quoted.
+	let adopted = adopted(&run);
+	let [(call, result)] = adopted.as_slice() else {
+		panic!("{adopted:?}");
+	};
+	assert_eq!(call, "call-0");
+	assert_eq!(result["status"], "failed");
+	assert_eq!(result["error"]["code"], "test_tool_error");
+	assert_eq!(result["error"]["may_have_run"], true);
+	let quoted = result["error"]["quotes"][0]["text"].as_str().unwrap();
+	assert_eq!(
+		serde_json::from_str::<Value>(quoted).unwrap(),
+		expected_error
+	);
 	assert_eq!(bench.status(&key(&run, 0)).0, "COMPLETED");
 }
 
@@ -1871,7 +2036,10 @@ async fn infrastructure_error_lets_siblings_finish_and_reuses_them_later() {
 	let result = advance(&bench, &mut run).await;
 	// Assert: the sibling finished and was journaled; nothing was adopted.
 	assert!(matches!(result, Err(Error::Unavailable(message)) if message == "disk unavailable"));
-	assert_eq!(bench.status(&key(&run, 0)), ("COMPLETED", Some(read("p0"))));
+	assert_eq!(
+		bench.status(&key(&run, 0)),
+		("COMPLETED", Some(done(read("p0"))))
+	);
 	assert_eq!(bench.status(&key(&run, 1)), ("STARTED", None));
 	assert!(bench.saved().is_empty());
 	assert!(bench.reports().is_empty());
@@ -1896,11 +2064,24 @@ async fn concurrent_runs_share_the_node_ceiling_without_deadlock() {
 	let slots = ToolSlots::new(2);
 	let (first, mut first_run) = bench(&lab, &["file_read", "file_read"], 2, Some(slots.clone()));
 	let (second, mut second_run) = bench(&lab, &["file_search", "file_search"], 2, Some(slots));
-	// Act
-	let (first_result, second_result) = tokio::join!(
-		advance(&first, &mut first_run),
-		advance(&second, &mut second_run)
-	);
+	// Act: each Run executes on its own Tokio task with its own OutsideTx root.
+	let first_handle = tokio::spawn({
+		let first = first.clone();
+		async move {
+			let result = advance(&first, &mut first_run).await;
+			(result, first_run)
+		}
+	});
+	let second_handle = tokio::spawn({
+		let second = second.clone();
+		async move {
+			let result = advance(&second, &mut second_run).await;
+			(result, second_run)
+		}
+	});
+	let (first_done, second_done) = tokio::join!(first_handle, second_handle);
+	let ((first_result, first_run), (second_result, second_run)) =
+		(first_done.unwrap(), second_done.unwrap());
 	// Assert
 	first_result.unwrap();
 	second_result.unwrap();
@@ -1941,6 +2122,70 @@ async fn sequential_calls_between_reads_break_the_batch() {
 		.map(|index| (index, read(&format!("p{index}"))))
 		.collect();
 	assert_eq!(adopted(&run), expected(&results));
+}
+
+/// The record holds what the call returned. The warning of the Repeat Pause is
+/// Aidash's remark beside the adopted result, so a worker that stops after
+/// finishing the record and before saving the cursor adds it once, and counts once.
+#[rstest]
+#[case::one_after_the_other(1)]
+#[case::in_one_batch(2)]
+#[tokio::test]
+async fn a_replayed_adoption_warns_once_and_the_third_equal_refusal_pauses(
+	#[case] parallelism: usize,
+) {
+	// Arrange: three equal reads, each refused.
+	let lab = Lab::new(|_, _| async { Err(Error::NotFound("file unavailable".into())) }.boxed());
+	let (bench, mut run) = bench(
+		&lab,
+		&["file_read"; 3],
+		parallelism,
+		Some(ToolSlots::new(parallelism)),
+	);
+	let calls = &mut run.state.tool_mut().unwrap().response.tool_calls;
+	let arguments = calls[0].arguments.clone();
+	for call in calls {
+		call.arguments = arguments.clone();
+	}
+	if parallelism == 1 {
+		advance(&bench, &mut run).await.unwrap();
+	}
+	// Act: the step that adopts the second refusal loses its save, then runs again.
+	let mut lost = run.clone();
+	advance(&bench, &mut lost).await.unwrap();
+	if parallelism > 1 {
+		run = bench.admitted_run();
+	}
+	// Only the second case adopts the two calls as a batch.
+	assert_eq!(bench.admitted().len(), usize::from(parallelism > 1));
+	advance(&bench, &mut run).await.unwrap();
+	// Assert
+	let remarks = |run: &Run| -> Vec<bool> {
+		run.context
+			.events()
+			.filter_map(|event| match event {
+				ContextEvent::Tool { result, .. } => Some(
+					result["notice"]
+						.as_str()
+						.is_some_and(|notice| notice.contains("pause this Run")),
+				),
+				_ => None,
+			})
+			.collect()
+	};
+	assert_eq!(remarks(&run), [false, true]);
+	for index in 0..2 {
+		let (status, record) = bench.status(&key(&run, index));
+		assert_eq!(status, "COMPLETED");
+		let record = record.expect("finished record");
+		assert!(record.get("notice").is_none(), "{record}");
+		assert_eq!(lab.attempts(&key(&run, index)), 1);
+	}
+	assert_eq!(run.control, RunControl::Active);
+
+	// The third equal refusal pauses the Run.
+	advance(&bench, &mut run).await.unwrap();
+	assert_eq!(run.control, RunControl::Paused);
 }
 
 /// Bind `aliases` as Registry tools of a `deferred@1` Agent; `eager` ones are
@@ -1985,7 +2230,9 @@ async fn reads_loaded_in_this_response_wait_for_the_next_request() {
 	advance(&bench, &mut run).await.unwrap();
 	advance(&bench, &mut run).await.unwrap();
 	// Assert: each call records the sequential path's denial; nothing runs.
-	let denial = json!({"error": "capability file_search was loaded in this response; call it after the next model request"});
+	let denial = not_run(&boundary::CallError::LoadedThisResponse(
+		"file_search".into(),
+	));
 	assert!(bench.admitted().is_empty());
 	assert!(bench.starts().is_empty());
 	assert!(lab.events("dispatch").is_empty());
@@ -2006,7 +2253,7 @@ async fn unloaded_aliases_end_the_batch_and_record_the_exposure_denial() {
 		advance(&bench, &mut run).await.unwrap();
 	}
 	// Assert: only the exposed reads form a batch.
-	let denial = json!({"error": "capability file_search is not loaded; use capability_load"});
+	let denial = not_run(&boundary::CallError::NotLoaded("file_search".into()));
 	assert_eq!(bench.admitted(), [keys(&run, 0..2)]);
 	assert!(bench.starts().is_empty());
 	assert_eq!(lab.events("dispatch"), keys(&run, 0..2));
@@ -2035,25 +2282,21 @@ fn refused_by_policy(action: &str) -> Error {
 		aidash_domain::tool::RefusalCheck::Policy,
 		Some(action),
 	));
-	Error::Forbidden
+	Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
 }
 
 #[tokio::test]
 async fn an_unclassified_refusal_reaches_the_model_and_the_run_goes_on() {
 	// Arrange
-	let lab = Lab::new(|_, _| async { Err(Error::Forbidden) }.boxed());
+	let lab = Lab::new(|_, _| async { Err(Error::Unauthorized) }.boxed());
 	let (bench, mut run) = bench(&lab, &["file_read"], 1, None);
 	// Act
 	advance(&bench, &mut run).await.unwrap();
 	// Assert
-	let results = adopted(&run);
-	let message = results[0].1["error"].as_str().unwrap();
-	assert!(
-		message.contains("An internal check refused this call"),
-		"{message}"
-	);
-	assert!(message.contains("Do not repeat this call"), "{message}");
-	assert!(!message.contains("partly happened"), "{message}");
+	let result = &adopted(&run)[0].1;
+	assert_eq!(result["status"], "rejected", "{result}");
+	assert_eq!(result["error"]["code"], "refused_internally", "{result}");
+	assert_eq!(result["error"]["same_call"], "fails_again", "{result}");
 	assert_eq!(bench.status(&key(&run, 0)).0, "COMPLETED");
 }
 
@@ -2062,8 +2305,8 @@ async fn an_unclassified_refusal_of_an_unsafe_tool_says_it_may_have_partly_happe
 	let lab = Lab::new(|_, _| async { Err(Error::Unauthorized) }.boxed());
 	let (bench, mut run) = bench(&lab, &["unsafe_test"], 1, None);
 	advance(&bench, &mut run).await.unwrap();
-	let message = adopted(&run)[0].1["error"].as_str().unwrap().to_owned();
-	assert!(message.contains("may have partly happened"), "{message}");
+	let result = &adopted(&run)[0].1;
+	assert_eq!(result["status"], "uncertain", "{result}");
 	assert_eq!(bench.status(&key(&run, 0)).0, "COMPLETED");
 }
 
@@ -2084,8 +2327,10 @@ async fn not_found_is_a_call_error_even_after_a_swallowed_denial() {
 	// Act
 	advance(&bench, &mut run).await.unwrap();
 	// Assert
-	let message = adopted(&run)[0].1["error"].as_str().unwrap().to_owned();
-	assert!(message.starts_with("file unavailable. "), "{message}");
+	let result = &adopted(&run)[0].1;
+	assert_eq!(result["status"], "rejected", "{result}");
+	assert_eq!(result["error"]["code"], "not_found", "{result}");
+	assert!(!result.to_string().contains("file unavailable"), "{result}");
 	assert_eq!(bench.status(&key(&run, 0)).0, "COMPLETED");
 }
 
@@ -2094,11 +2339,84 @@ async fn not_found_from_an_unsafe_tool_says_it_may_have_partly_happened() {
 	let lab = Lab::new(|_, _| async { Err(Error::NotFound("preview unavailable".into())) }.boxed());
 	let (bench, mut run) = bench(&lab, &["unsafe_test"], 1, None);
 	advance(&bench, &mut run).await.unwrap();
-	let message = adopted(&run)[0].1["error"].as_str().unwrap().to_owned();
-	assert_eq!(
-		message,
-		"preview unavailable. The call may have partly happened. Do not repeat this call."
+	let result = &adopted(&run)[0].1;
+	assert_eq!(result["status"], "uncertain", "{result}");
+	assert_eq!(result["error"]["code"], "not_found", "{result}");
+	assert!(
+		!result.to_string().contains("preview unavailable"),
+		"{result}"
 	);
+}
+
+/// What the model reads for a call of `tool` that ends with `error`.
+async fn result_of_a_failed_call(tool: &'static str, error: fn() -> Error) -> Value {
+	let lab = Lab::new(move |_, _| async move { Err(error()) }.boxed());
+	let (bench, mut run) = bench(&lab, &[tool], 1, None);
+	advance(&bench, &mut run).await.unwrap();
+	adopted(&run)[0].1.clone()
+}
+
+#[rstest]
+#[case::replay_safe("file_read")]
+#[case::unsafe_to_replay("unsafe_test")]
+#[tokio::test]
+async fn an_absent_row_and_a_hidden_one_give_the_model_the_same_bytes(#[case] tool: &'static str) {
+	// Arrange and act
+	let absent = result_of_a_failed_call(tool, || Error::NotFound("task 7 not found".into())).await;
+	let hidden = result_of_a_failed_call(tool, || {
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
+	})
+	.await;
+	let elsewhere = result_of_a_failed_call(tool, || {
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::WrongScope)
+	})
+	.await;
+	// Assert
+	assert_eq!(absent["error"]["code"], "not_found", "{absent}");
+	assert_eq!(hidden.to_string(), absent.to_string());
+	assert_eq!(elsewhere.to_string(), absent.to_string());
+}
+
+#[rstest]
+#[case::one_call(&["file_read"], None)]
+#[case::batch(&["file_read", "file_read"], Some(ToolSlots::new(2)))]
+#[tokio::test]
+async fn the_gate_refuses_an_absent_and_a_hidden_call_with_the_same_bytes(
+	#[case] tools: &[&'static str],
+	#[case] slots: Option<ToolSlots>,
+) {
+	// Arrange
+	let absent_lab = Lab::echo();
+	let (absent_bench, mut absent_run) = bench(&absent_lab, tools, tools.len(), slots.clone());
+	let hidden_lab = Lab::echo();
+	let (hidden_bench, mut hidden_run) = bench(&hidden_lab, tools, tools.len(), slots);
+	absent_bench.miss(
+		&absent_run.state.tool().unwrap().response.tool_calls[0]
+			.id
+			.clone(),
+	);
+	hidden_bench.hide(
+		&hidden_run.state.tool().unwrap().response.tool_calls[0]
+			.id
+			.clone(),
+	);
+	// Act
+	advance(&absent_bench, &mut absent_run).await.unwrap();
+	advance(&hidden_bench, &mut hidden_run).await.unwrap();
+	// Assert
+	let absent = &adopted(&absent_run)[0].1;
+	assert_eq!(absent["error"]["code"], "not_found", "{absent}");
+	assert_eq!(adopted(&hidden_run)[0].1.to_string(), absent.to_string());
+}
+
+#[tokio::test]
+async fn a_refusal_with_a_reason_and_no_note_tells_the_model_why() {
+	let result = result_of_a_failed_call("file_read", || {
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::LocalRunOnly)
+	})
+	.await;
+	assert_eq!(result["status"], "rejected", "{result}");
+	assert_eq!(result["error"]["code"], "local_run_only", "{result}");
 }
 
 /// The fields of every event logged since `capture_logs` first ran. The subscriber is global
@@ -2266,7 +2584,7 @@ async fn a_refused_error_from_a_batched_call_is_a_call_error() {
 			(0, read("p0")),
 			(
 				1,
-				json!({"error":"task t was not found or is not visible to this Run"})
+				refused_with("task t was not found or is not visible to this Run")
 			)
 		])
 	);
@@ -2274,7 +2592,7 @@ async fn a_refused_error_from_a_batched_call_is_a_call_error() {
 
 #[tokio::test]
 async fn batched_calls_do_not_see_each_others_notes() {
-	// Arrange: call 0 leaves a note and ends with NotFound; call 1 ends with a bare Forbidden.
+	// Arrange: call 0 leaves a note and ends with NotFound; call 1 is refused without a note.
 	let lab = Lab::new(|_, call| {
 		async move {
 			if call.path == "p0" {
@@ -2286,7 +2604,9 @@ async fn batched_calls_do_not_see_each_others_notes() {
 				Err(Error::NotFound("gone".into()))
 			} else {
 				tokio::task::yield_now().await;
-				Err(Error::Forbidden)
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				))
 			}
 		}
 		.boxed()
@@ -2299,14 +2619,9 @@ async fn batched_calls_do_not_see_each_others_notes() {
 	);
 	// Act
 	advance(&bench, &mut run).await.unwrap();
-	// Assert: call 1 saw no note, so it is an unclassified Rejected Call, not a pause.
+	// Assert: call 1 saw no note, so it is a Rejected Call with its own reason, not a pause.
 	let results = adopted(&run);
-	assert!(
-		results[1].1["error"]
-			.as_str()
-			.unwrap()
-			.contains("An internal check refused this call")
-	);
+	assert_eq!(results[1].1["error"]["code"], "policy_denied");
 }
 
 #[tokio::test]
@@ -2321,12 +2636,7 @@ async fn a_refused_admission_is_a_call_error_and_the_batch_goes_on() {
 	);
 	advance(&bench, &mut run).await.unwrap();
 	let results = adopted(&run);
-	assert!(
-		results[0].1["error"]
-			.as_str()
-			.unwrap()
-			.contains("An internal check refused this call.")
-	);
+	assert_eq!(results[0].1["error"]["code"], "policy_denied");
 	assert_eq!(results[1], expected(&[(1, read("p1"))])[0]);
 	assert_eq!(lab.attempts.lock().unwrap().len(), 1);
 }
@@ -2367,7 +2677,7 @@ async fn a_noted_admission_refusal_stays_declinable_after_a_resume() {
 
 	declined(&mut run, 1);
 	advance(&bench, &mut run).await.unwrap();
-	let denial = json!({"error": sentence()});
+	let denial = declined_result();
 	assert_eq!(adopted(&run), expected(&[(0, denial.clone()), (1, denial)]));
 	assert!(lab.attempts.lock().unwrap().is_empty());
 }
@@ -2399,7 +2709,10 @@ async fn a_noted_refusal_in_a_batch_pauses_after_its_siblings_are_journaled_and_
 		panic!("expected a named pause, got {result:?}");
 	};
 	assert_eq!(refusal.action.as_deref(), Some("reference.read"));
-	assert_eq!(bench.status(&key(&run, 0)), ("COMPLETED", Some(read("p0"))));
+	assert_eq!(
+		bench.status(&key(&run, 0)),
+		("COMPLETED", Some(done(read("p0"))))
+	);
 	assert_eq!(bench.status(&key(&run, 1)).0, "REFUSED");
 	assert!(bench.saved().is_empty());
 	// Act: resuming opens the refused call again.
@@ -2420,7 +2733,9 @@ async fn a_refusal_in_compaction_is_named_after_its_stage_and_the_check_it_noted
 			aidash_domain::tool::RefusalCheck::Catalog,
 			Some("model.infer"),
 		));
-		at_stage("compaction")(Error::Forbidden)
+		at_stage("compaction")(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	})
 	.await;
 	let Error::AuthorityRefused(refusal) = error else {
@@ -2451,8 +2766,16 @@ fn declined(run: &mut Run, index: usize) {
 			kind: aidash_domain::tool::RefusalKind::Policy,
 		});
 }
-fn sentence() -> String {
-	aidash_domain::tool::RefusalKind::Policy.declined_sentence()
+/// What the Run stores for a Declined Call.
+fn declined_result() -> Value {
+	aidash_domain::agent_result::AgentReply::new(
+		aidash_domain::agent_result::AgentResult::rejected(
+			&aidash_domain::tool::RefusalKind::Policy,
+		),
+		std::time::Duration::ZERO,
+	)
+	.stored()
+	.unwrap()
 }
 fn pause_of(result: Result<()>) -> aidash_domain::tool::AuthorityRefusal {
 	let Err(Error::AuthorityRefused(refusal)) = result else {
@@ -2513,10 +2836,7 @@ async fn a_declined_gate_refusal_reaches_the_model_without_the_gate_or_the_tool(
 	bench.refuse("call-0");
 	declined(&mut run, 0);
 	advance(&bench, &mut run).await.unwrap();
-	assert_eq!(
-		adopted(&run),
-		expected(&[(0, json!({"error": sentence()}))])
-	);
+	assert_eq!(adopted(&run), expected(&[(0, declined_result())]));
 	// The decision is read before the gate, so the gate never refuses it again.
 	assert!(bench.consulted().is_empty());
 	assert!(lab.events("invoke").is_empty());
@@ -2533,17 +2853,10 @@ async fn a_declined_refused_call_is_answered_without_running_again() {
 	assert_eq!(bench.status(&key(&run, 0)).0, "REFUSED");
 	assert_eq!(refusal.call.as_ref().unwrap().key, key(&run, 0));
 	// The store moves the row to COMPLETED with the sentence and keeps the decision.
-	bench.seed(
-		&key(&run, 0),
-		"COMPLETED",
-		Some(json!({"error": sentence()})),
-	);
+	bench.seed(&key(&run, 0), "COMPLETED", Some(declined_result()));
 	declined(&mut run, 0);
 	advance(&bench, &mut run).await.unwrap();
-	assert_eq!(
-		adopted(&run),
-		expected(&[(0, json!({"error": sentence()}))])
-	);
+	assert_eq!(adopted(&run), expected(&[(0, declined_result())]));
 	assert_eq!(lab.events("invoke").len(), 1);
 	assert_eq!(progress(&run), (1, None));
 }
@@ -2586,7 +2899,7 @@ async fn a_fresh_batch_shrinks_at_a_declined_call_and_the_sequential_path_answer
 	advance(&bench, &mut run).await.unwrap();
 	assert_eq!(
 		adopted(&run),
-		expected(&[(0, read("p0")), (1, json!({"error": sentence()}))])
+		expected(&[(0, read("p0")), (1, declined_result())])
 	);
 	assert!(!bench.consulted().contains(&"call-1".to_owned()));
 	assert!(run.recovery.declined_calls.is_empty());
@@ -2598,7 +2911,7 @@ async fn a_resumed_batch_answers_a_declined_call_through_its_stored_result() {
 	let names = ["file_read", "file_read", "file_read"];
 	let (bench, mut run) = bench(&lab, &names, 3, Some(ToolSlots::new(3)));
 	run.state.tool_mut().unwrap().batch_end = Some(3);
-	let stored = json!({"error": sentence()});
+	let stored = declined_result();
 	bench.seed(&key(&run, 0), "STARTED", None);
 	bench.seed(&key(&run, 1), "COMPLETED", Some(stored.clone()));
 	bench.seed(&key(&run, 2), "STARTED", None);
@@ -2629,10 +2942,7 @@ async fn declining_one_of_two_refused_calls_leaves_the_run_paused_on_the_other()
 	assert_eq!(first.call.as_ref().unwrap().index, 0);
 	declined(&mut run, 0);
 	advance(&bench, &mut run).await.unwrap();
-	assert_eq!(
-		adopted(&run),
-		expected(&[(0, json!({"error": sentence()}))])
-	);
+	assert_eq!(adopted(&run), expected(&[(0, declined_result())]));
 	let second = pause_of(advance(&bench, &mut run).await);
 	assert_eq!(second.call.as_ref().unwrap().index, 1);
 	assert_eq!(second.call.unwrap().key, key(&run, 1));
@@ -2659,10 +2969,7 @@ async fn a_newer_message_does_not_swallow_the_answer_to_a_declined_call() {
 	// Yet the next request holds the declined calls with their sentences, and no other call.
 	assert_eq!(
 		adopted(&run),
-		expected(&[
-			(0, json!({"error": sentence()})),
-			(2, json!({"error": sentence()}))
-		])
+		expected(&[(0, declined_result()), (2, declined_result())])
 	);
 	assert!(run.recovery.declined_calls.is_empty());
 }
@@ -2740,8 +3047,14 @@ async fn placement_resume_rechecks_batch_authority_and_preserves_finished_siblin
 			.unwrap_err()
 			.is_placement_contention()
 	);
-	assert_eq!(bench.status(&key(&run, 0)), ("COMPLETED", Some(read("p0"))));
-	assert_eq!(bench.status(&key(&run, 2)), ("COMPLETED", Some(read("p2"))));
+	assert_eq!(
+		bench.status(&key(&run, 0)),
+		("COMPLETED", Some(done(read("p0"))))
+	);
+	assert_eq!(
+		bench.status(&key(&run, 2)),
+		("COMPLETED", Some(done(read("p2"))))
+	);
 	let mut resumed = bench.admitted_run();
 	bench.deny("call-0");
 	bench.deny("call-1");
@@ -2749,13 +3062,340 @@ async fn placement_resume_rechecks_batch_authority_and_preserves_finished_siblin
 	for i in 0..3 {
 		assert_eq!(lab.attempts(&key(&run, i)), 1);
 	}
-	assert_eq!(bench.status(&key(&run, 0)), ("COMPLETED", Some(read("p0"))));
+	assert_eq!(
+		bench.status(&key(&run, 0)),
+		("COMPLETED", Some(done(read("p0"))))
+	);
 	assert_eq!(
 		adopted(&resumed),
 		expected(&[
-			(0, json!({"error":"call-0 revoked"})),
-			(1, json!({"error":"call-1 revoked"})),
+			(0, refused_with("call-0 revoked")),
+			(1, refused_with("call-1 revoked")),
 			(2, read("p2")),
 		])
 	);
+}
+
+#[tokio::test]
+async fn tool_batch_merges_refusal_notes_in_call_order_when_completions_reverse() {
+	// Call 0 waits for call 1 to finish before finishing itself, so completion
+	// order is [call 1, call 0] while call order is [call 0, call 1].
+	let call_1_done = Arc::new(Notify::new());
+	let call_0_wait = Arc::clone(&call_1_done);
+	let lab = Lab::new(move |_, call| {
+		let call_1_done = Arc::clone(&call_1_done);
+		let call_0_wait = Arc::clone(&call_0_wait);
+		async move {
+			if call.path == "p0" {
+				tokio::time::timeout(RENDEZVOUS, call_0_wait.notified())
+					.await
+					.map_err(|_| Error::Unavailable("call 1 did not finish first".into()))?;
+				refusal_note::set(RefusalNote::new(RefusalCheck::Policy, Some("call_0.check")));
+			} else {
+				refusal_note::set(RefusalNote::new(
+					RefusalCheck::Catalog,
+					Some("call_1.check"),
+				));
+				call_1_done.notify_one();
+			}
+			Ok(read(&call.path))
+		}
+		.boxed()
+	});
+	let (bench, mut run) = bench(
+		&lab,
+		&["file_read", "file_read"],
+		2,
+		Some(ToolSlots::new(2)),
+	);
+	let merged = refusal_note::within(async {
+		advance(&bench, &mut run).await.unwrap();
+		refusal_note::take()
+	})
+	.await;
+	assert_eq!(
+		merged,
+		Some(RefusalNote::new(
+			RefusalCheck::Catalog,
+			Some("call_1.check")
+		)),
+		"call 1 note must win over call 0 note because call-order merge applies 0 then 1"
+	);
+
+	// Also prove call 0's note survives when call 1 finishes first with no note.
+	let call_1_done = Arc::new(Notify::new());
+	let call_0_wait = Arc::clone(&call_1_done);
+	let lab = Lab::new(move |_, call| {
+		let call_1_done = Arc::clone(&call_1_done);
+		let call_0_wait = Arc::clone(&call_0_wait);
+		async move {
+			if call.path == "p0" {
+				tokio::time::timeout(RENDEZVOUS, call_0_wait.notified())
+					.await
+					.map_err(|_| Error::Unavailable("call 1 did not finish first".into()))?;
+				refusal_note::set(RefusalNote::new(RefusalCheck::Policy, Some("call_0.only")));
+			} else {
+				call_1_done.notify_one();
+			}
+			Ok(read(&call.path))
+		}
+		.boxed()
+	});
+	let (bench, mut run) = self::bench(
+		&lab,
+		&["file_read", "file_read"],
+		2,
+		Some(ToolSlots::new(2)),
+	);
+	let merged = refusal_note::within(async {
+		advance(&bench, &mut run).await.unwrap();
+		refusal_note::take()
+	})
+	.await;
+	assert_eq!(
+		merged,
+		Some(RefusalNote::new(RefusalCheck::Policy, Some("call_0.only")))
+	);
+}
+
+#[tokio::test]
+async fn tool_batch_refuses_adoption_when_child_swallows_stale_visibility_epoch() {
+	use aidash_application::task_group::{ExpectedVisibilityEpoch, visibility};
+
+	let lab = Lab::new(|_, call| {
+		async move {
+			if call.path == "p0" {
+				assert_eq!(
+					visibility::current_expected_epoch(),
+					Some(ExpectedVisibilityEpoch(7))
+				);
+				// Simulate a child that detects staleness and swallows the error locally.
+				let err = visibility::check_expected_epoch(8).unwrap_err();
+				assert_eq!(err.expected, 7);
+				assert_eq!(err.observed, 8);
+			} else {
+				visibility::check_expected_epoch(7).unwrap();
+			}
+			Ok(read(&call.path))
+		}
+		.boxed()
+	});
+	let (bench, mut run) = bench(
+		&lab,
+		&["file_read", "file_read"],
+		2,
+		Some(ToolSlots::new(2)),
+	);
+	*bench.0.expected_epoch.lock().unwrap() = Some(ExpectedVisibilityEpoch(7));
+
+	let result = advance(&bench, &mut run).await;
+	assert!(
+		matches!(result, Err(Error::VisibilityChanged)),
+		"expected VisibilityChanged, got {result:?}"
+	);
+	assert!(adopted(&run).is_empty());
+	assert!(bench.saved().is_empty());
+	assert!(bench.reports().is_empty());
+	assert_eq!(progress(&run), (0, Some(2)));
+	assert_eq!(bench.status(&key(&run, 0)).0, "STARTED");
+	assert_eq!(bench.status(&key(&run, 1)).0, "COMPLETED");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_batch_cancellation_waits_for_drain_supervisor_before_advancing_generation() {
+	use aidash_application::task_group::{ChildContext, DrainSupervisor, TaskGroup};
+
+	let started = Arc::new(Notify::new());
+	let drop_started = Arc::new(Notify::new());
+	let release_drop = Arc::new(AtomicBool::new(false));
+	let drop_finished = Arc::new(AtomicBool::new(false));
+
+	struct BlockingDrop {
+		started: Arc<Notify>,
+		release: Arc<AtomicBool>,
+		finished: Arc<AtomicBool>,
+	}
+	impl Drop for BlockingDrop {
+		fn drop(&mut self) {
+			self.started.notify_one();
+			while !self.release.load(SeqCst) {
+				std::thread::sleep(Duration::from_millis(5));
+			}
+			self.finished.store(true, SeqCst);
+		}
+	}
+
+	let started_hook = Arc::clone(&started);
+	let drop_started_hook = Arc::clone(&drop_started);
+	let release_hook = Arc::clone(&release_drop);
+	let finished_hook = Arc::clone(&drop_finished);
+	let lab = Lab::new(move |_, call| {
+		let started = Arc::clone(&started_hook);
+		let drop_started = Arc::clone(&drop_started_hook);
+		let release = Arc::clone(&release_hook);
+		let finished = Arc::clone(&finished_hook);
+		async move {
+			if call.path == "p0" {
+				let _guard = BlockingDrop {
+					started: drop_started,
+					release,
+					finished,
+				};
+				started.notify_one();
+				std::future::pending::<Result<Value>>().await
+			} else {
+				std::future::pending::<Result<Value>>().await
+			}
+		}
+		.boxed()
+	});
+	let (bench, mut run) = bench(
+		&lab,
+		&["file_read", "file_read"],
+		2,
+		Some(ToolSlots::new(2)),
+	);
+	let supervisor = DrainSupervisor::new(1);
+	let sup_parent = supervisor.clone();
+	let bench_parent = bench.clone();
+	let mut parent = Box::pin(aidash_application::OutsideTx::with_owner(
+		aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				let mut group = TaskGroup::new();
+				group
+					.try_spawn_root_with_context(
+						outside,
+						ChildContext::new().abort_under(sup_parent),
+						move |child| {
+							Box::pin(async move {
+								let mut vis = bench_parent.clone();
+								Executor::new(&bench_parent)
+									.advance(child, &mut run, bench_parent.0.token, &mut vis)
+									.await
+							})
+						},
+					)
+					.unwrap();
+				let _ = group.join_first_unless_draining().await;
+			},
+		),
+	));
+
+	assert!(futures_util::poll!(&mut parent).is_pending());
+	started.notified().await;
+	// Drop the parent future directly while both admitted children are running.
+	drop(parent);
+	drop_started.notified().await;
+
+	let mut drain = Box::pin(supervisor.abort_and_drain());
+	assert!(
+		tokio::time::timeout(Duration::from_millis(80), &mut drain)
+			.await
+			.is_err(),
+		"drain barrier must stay held until delayed batch child cleanup finishes"
+	);
+	assert!(!drop_finished.load(SeqCst));
+
+	release_drop.store(true, SeqCst);
+	let drained = tokio::time::timeout(Duration::from_secs(5), drain)
+		.await
+		.expect("drain completes after child drop finishes");
+	assert!(drop_finished.load(SeqCst));
+	let next = supervisor.next_generation(drained).unwrap();
+	assert_eq!(next.generation(), 2);
+}
+
+#[tokio::test]
+async fn tool_batch_error_precedence_keeps_max_retry_delay_over_placement_and_non_external_over_retry()
+ {
+	let lab = Lab::new(|_, call| {
+		async move {
+			match call.path.as_str() {
+				"p0" => Err(aidash_application::PlacementContention::new(
+					Uuid::nil(),
+					std::io::Error::from(std::io::ErrorKind::WouldBlock),
+				)
+				.into()),
+				"p1" => Err(Error::ToolNotDelivered {
+					message: "short".into(),
+					retry_after: Some(Duration::from_secs(2)),
+				}),
+				_ => Err(Error::ToolNotDelivered {
+					message: "long".into(),
+					retry_after: Some(Duration::from_secs(5)),
+				}),
+			}
+		}
+		.boxed()
+	});
+	let (bench, mut run) = bench(
+		&lab,
+		&["file_read", "file_read", "file_read"],
+		3,
+		Some(ToolSlots::new(3)),
+	);
+	let err = advance(&bench, &mut run).await.unwrap_err();
+	assert!(
+		matches!(&err, Error::ToolRetry { retry_after: Some(delay), .. } if *delay == Duration::from_secs(5)),
+		"expected ToolRetry with max delay 5s over PlacementContention, got {err:?}"
+	);
+
+	let lab = Lab::new(|_, call| {
+		async move {
+			match call.path.as_str() {
+				"p0" => Err(Error::ToolNotDelivered {
+					message: "retry".into(),
+					retry_after: Some(Duration::from_secs(10)),
+				}),
+				_ => Err(Error::Conflict("non-external conflict".into())),
+			}
+		}
+		.boxed()
+	});
+	let (bench, mut run) = self::bench(
+		&lab,
+		&["file_read", "file_read"],
+		2,
+		Some(ToolSlots::new(2)),
+	);
+	let err = advance(&bench, &mut run).await.unwrap_err();
+	assert!(
+		matches!(&err, Error::Conflict(message) if message == "non-external conflict"),
+		"expected non-external failure to outrank ToolRetry, got {err:?}"
+	);
+}
+
+#[tokio::test]
+async fn tool_batch_raises_a_childs_panic_after_its_siblings_have_stopped() {
+	let started = Arc::new(Notify::new());
+	let sibling = Arc::clone(&started);
+	let lab = Lab::new(move |_, call| {
+		let sibling = Arc::clone(&sibling);
+		async move {
+			if call.path == "p0" {
+				sibling.notified().await;
+				panic!("call 0 failed");
+			}
+			sibling.notify_one();
+			std::future::pending::<Result<Value>>().await
+		}
+		.boxed()
+	});
+	let (bench, mut run) = bench(
+		&lab,
+		&["file_read", "file_read"],
+		2,
+		Some(ToolSlots::new(2)),
+	);
+	let panic = tokio::time::timeout(
+		PATIENCE,
+		std::panic::AssertUnwindSafe(advance(&bench, &mut run)).catch_unwind(),
+	)
+	.await
+	.expect("the batch must not wait for a call that ended without a result")
+	.unwrap_err();
+	assert_eq!(panic.downcast_ref::<&str>(), Some(&"call 0 failed"));
+	assert_eq!(lab.in_flight.load(SeqCst), 0, "a sibling is still running");
+	assert!(adopted(&run).is_empty());
 }

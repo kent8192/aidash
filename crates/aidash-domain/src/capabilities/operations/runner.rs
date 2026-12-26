@@ -154,12 +154,15 @@ impl JobFact {
 			Self::Completed | Self::Cancelled | Self::Failed | Self::Uncertain
 		)
 	}
-	pub fn stop_receipt(self) -> (super::OperationState, bool) {
+	pub fn stop_receipt(self, lost: bool) -> (super::OperationState, bool, bool) {
 		use super::OperationState as S;
+		if lost {
+			return (S::Uncertain, false, true);
+		}
 		match self {
-			Self::Cancelled => (S::Cancelled, false),
-			Self::Failed => (S::Failed, false),
-			_ => (S::Uncertain, true),
+			Self::Cancelled => (S::Cancelled, self.settled(), false),
+			Self::Failed => (S::Failed, self.settled(), false),
+			_ => (S::Uncertain, self.settled(), true),
 		}
 	}
 }
@@ -190,6 +193,8 @@ pub enum ExchangeOutcome {
 	Completed,
 	AuthenticationRequired,
 	AllowanceExhausted,
+	RateLimited,
+	ApiKeyRejected,
 	Uncertain,
 	Failed,
 }
@@ -202,6 +207,8 @@ impl ExchangeOutcome {
 			("stopped", _, _) => Self::Completed,
 			("failed", Some("authentication_required"), _) => Self::AuthenticationRequired,
 			("failed", Some("allowance_exhausted"), _) => Self::AllowanceExhausted,
+			("failed", Some("rate_limited"), _) => Self::RateLimited,
+			("failed", Some("api_key_rejected"), _) => Self::ApiKeyRejected,
 			("failed", _, true) => Self::Uncertain,
 			_ => Self::Failed,
 		}
@@ -211,21 +218,34 @@ impl ExchangeOutcome {
 		self == Self::Uncertain
 			|| matches!(
 				self,
-				Self::AuthenticationRequired | Self::AllowanceExhausted
+				Self::AuthenticationRequired
+					| Self::AllowanceExhausted
+					| Self::RateLimited
+					| Self::ApiKeyRejected
 			) && queued
 	}
 
 	/// Only history retrieval and sign-in can keep this operation active.
 	/// Neither authorizes a new prompt.
-	pub fn report(self, signing_in: bool, fetching_history: bool) -> super::OperationState {
+	pub fn report(
+		self,
+		signing_in: bool,
+		fetching_history: bool,
+		queued: bool,
+	) -> super::OperationState {
 		use super::OperationState as S;
+		let unresolved = if queued { S::Uncertain } else { S::Failed };
 		match self {
 			Self::Cancelled => S::Cancelled,
 			Self::Completed => S::Completed,
 			Self::Uncertain if fetching_history => S::Running,
 			Self::Uncertain => S::Uncertain,
 			Self::AuthenticationRequired if signing_in => S::Running,
-			Self::AuthenticationRequired | Self::AllowanceExhausted | Self::Failed => S::Failed,
+			Self::AuthenticationRequired
+			| Self::AllowanceExhausted
+			| Self::RateLimited
+			| Self::ApiKeyRejected => unresolved,
+			Self::Failed => S::Failed,
 		}
 	}
 }

@@ -34,55 +34,91 @@ pub(crate) async fn response(
 		partial,
 		mut unconfirmed,
 	} = page;
-	let mut access = Access::begin(store, identity).await?;
-	access.lists = true;
-	// Distribution precedes catalog reads; repeat candidate filtering at handoff.
-	storage::lock(&mut access.tx, false).await?;
-	let result = aidash_application::marketplace::events::poll_events(
-		&mut crate::bootstrap::marketplace_distribution_scope(&mut access),
-		events,
-		store.deployment.as_str(),
-	)
-	.await
-	.map(|(events, left_out)| {
-		// The second filter runs under a new authority and can meet a Node that
-		// has stopped answering since the first one passed the event.
-		unconfirmed.merge(left_out);
-		crate::apps::execution::serializers::management::EventPage {
-			events,
-			cursor,
-			partial,
-			unconfirmed: unconfirmed.into_entries(),
-		}
+	let store = store.clone();
+	let identity = identity.clone();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			let deployment = store.deployment.clone();
+			super::management::with_locked_handoff_boxed(
+				outside,
+				&store,
+				&identity,
+				true,
+				move |access| {
+					Box::pin(async move {
+						aidash_application::marketplace::events::poll_events(
+							&mut crate::bootstrap::marketplace_distribution_scope(access),
+							events,
+							deployment.as_str(),
+						)
+						.await
+						.map(|(events, left_out)| {
+							// The second filter runs under a new authority and can meet a Node that
+							// has stopped answering since the first one passed the event.
+							unconfirmed.merge(left_out);
+							crate::apps::execution::serializers::management::EventPage {
+								events,
+								cursor,
+								partial,
+								unconfirmed: unconfirmed.into_entries(),
+							}
+						})
+						.map_err(Into::into)
+					})
+				},
+			)
+			.await
+		})
 	})
-	.map_err(Into::into);
-	super::management::handoff(store, access, result).await
+	.await
+	.map_err(|error| Error::Conflict(error.to_string()))?;
+	output.apply_refusal_note();
+	output.value
 }
 pub(crate) async fn frame(
 	store: &Store,
 	identity: &SubjectIdentity,
 	event: &Event,
 ) -> Result<Option<String>> {
-	let mut access = Access::begin(store, identity).await?;
-	storage::lock(&mut access.tx, false).await?;
-	let result = async {
-		let Some(payload) = aidash_application::marketplace::events::frame(
-			&mut crate::bootstrap::marketplace_distribution_scope(&mut access),
-			event,
-			store.deployment.as_str(),
-		)
-		.await?
-		else {
-			return Ok(None);
-		};
-		storage::credential_current(&mut access).await?;
-		let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-		sender.try_send(payload).map_err(|_| Error::Forbidden)?;
-		// Commit the bounded insertion while revocation remains blocked.
-		Ok(receiver.try_recv().ok())
-	}
-	.await;
-	access.finish(result).await
+	let store = store.clone();
+	let identity = identity.clone();
+	let event = event.clone();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			let deployment = store.deployment.clone();
+			Access::scoped_boxed_with(
+				outside,
+				&store,
+				&identity,
+				move |access| Box::pin(async move { storage::lock(&mut access.tx, false).await }),
+				move |access| {
+					Box::pin(async move {
+						let Some(payload) = aidash_application::marketplace::events::frame(
+							&mut crate::bootstrap::marketplace_distribution_scope(access),
+							&event,
+							deployment.as_str(),
+						)
+						.await?
+						else {
+							return Ok(None);
+						};
+						storage::credential_current(access).await?;
+						let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+						sender.try_send(payload).map_err(|_| {
+							Error::Internal("a new event channel refused its first frame".into())
+						})?;
+						// Commit the bounded insertion while revocation remains blocked.
+						Ok(receiver.try_recv().ok())
+					})
+				},
+			)
+			.await
+		})
+	})
+	.await
+	.map_err(|error| Error::Conflict(error.to_string()))?;
+	output.apply_refusal_note();
+	output.value
 }
 
 #[cfg(test)]

@@ -324,6 +324,10 @@ async fn deployment_administrators_create_tenants_under_assigned_names(
 			json!(["administrators"]),
 		),
 		(conductor::ID, conductor::VERSION, json!([])),
+		(conductor::ID, conductor::DECISIONS_VERSION, json!([])),
+		(conductor::ID, conductor::BREAKER_HOLD_VERSION, json!([])),
+		(conductor::ID, conductor::MEDIA_EVIDENCE_VERSION, json!([])),
+		(conductor::ID, conductor::SETTLEMENT_VERSION, json!([])),
 		(conductor::ID, conductor::MIGRATION_VERSION, json!([])),
 		(
 			conductor::ID,
@@ -410,20 +414,74 @@ async fn a_policy_needs_a_root_record_so_tenants_are_never_created_implicitly(
 ) {
 	let d = Deployment::new(runtime, TenancyRules::of(Offering::SelfHosted)).await;
 
-	let (status, body) = d
-		.as_deployment_administrator(
-			"POST",
-			"/api/authorization/chosen-name",
-			json!({"expected_revision":0,"bundle":{"tenant":"chosen-name","subjects":{},"policies":[]}}),
-		)
-		.await;
+	// Neither the Tenant nor its policy exists: a first policy misses the root
+	// record, and a later revision misses the policy it would replace.
+	for (expected_revision, expected) in [(0, 404), (1, 409)] {
+		let (status, body) = d
+			.as_deployment_administrator(
+				"POST",
+				"/api/authorization/chosen-name",
+				json!({"expected_revision":expected_revision,"bundle":{"tenant":"chosen-name","subjects":{},"policies":[]}}),
+			)
+			.await;
 
-	assert_eq!(status, 404, "{body}");
+		assert_eq!(status, expected, "{body}");
+	}
 	assert_eq!(d.count("SELECT count(*) FROM tenants").await, 0);
 	assert_eq!(
 		d.count("SELECT count(*) FROM authorization_bundles").await,
 		0
 	);
+	d.finish().await;
+}
+
+/// A Tenant whose policy is missing answers the revision conflict once, after
+/// the administrator is authorized, and then takes its first policy (#2243).
+#[rstest::rstest]
+#[case::host_token(false)]
+#[case::browser_session(true)]
+#[tokio::test]
+async fn a_missing_policy_is_a_revision_conflict_until_its_first_write(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[case] browser: bool,
+) {
+	let d = Deployment::new(runtime, TenancyRules::of(Offering::SelfHosted)).await;
+	let carol = d.person("carol").await;
+	sqlx::query("INSERT INTO dashboard_deployment_administrator_grants (identity_id) VALUES ($1)")
+		.bind(carol.identity)
+		.execute(d.federation.store.pool.driver())
+		.await
+		.unwrap();
+	sqlx::query(
+		"INSERT INTO tenants (name,personal,created_at,created_by_kind) VALUES ('acme',false,clock_timestamp(),'deployment_administrator')",
+	)
+	.execute(d.federation.store.pool.fixture_driver())
+	.await
+	.unwrap();
+
+	for (expected_revision, expected, stored) in [(3, 409, 0), (0, 200, 1), (3, 409, 1)] {
+		let path = "/api/authorization/acme";
+		let input = json!({"expected_revision":expected_revision,"bundle":{"tenant":"acme","subjects":{},"policies":[]}});
+		let (status, body) = if browser {
+			d.as_person(
+				&carol,
+				"POST",
+				path,
+				Some("deployment_administrator"),
+				input,
+			)
+			.await
+		} else {
+			d.as_deployment_administrator("POST", path, input).await
+		};
+
+		assert_eq!(status, expected, "{body}");
+		assert_eq!(
+			d.count("SELECT count(*) FROM authorization_bundles WHERE tenant = 'acme'")
+				.await,
+			stored
+		);
+	}
 	d.finish().await;
 }
 
@@ -1418,15 +1476,28 @@ async fn registration_status_coexists_with_an_identity_read_lease(
 		.federation
 		.store
 		.pool
-		.fixture_driver()
-		.begin()
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	sqlx::query("SELECT id FROM dashboard_identities WHERE id = $1 FOR SHARE")
-		.bind(person.identity)
-		.execute(&mut *lease)
+	{
+		use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
+		aidash_server::database::lock_order::scalar_one::<Uuid>(
+			lease.as_mut(),
+			aidash_server::database::lock_order::LockResource::DashboardIdentities,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				person.identity,
+			)],
+			aidash_server::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("dashboard_identities"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(person.identity)))
+				.to_owned(),
+		)
 		.await
 		.unwrap();
+	}
 	let (status, body) = tokio::time::timeout(
 		std::time::Duration::from_secs(5),
 		d.as_person(&person, "GET", "/auth/registration", None, Value::Null),
@@ -1525,6 +1596,8 @@ mod nodes;
 mod registrations;
 #[path = "tenant_authority.rs"]
 mod tenant_authority;
+#[path = "tenancy/time_zones.rs"]
+mod time_zones;
 
 #[rstest::rstest]
 #[tokio::test]
@@ -2053,17 +2126,44 @@ async fn invitation_deployment_issuer_share_lease_and_self_approval(
 		.federation
 		.store
 		.pool
-		.fixture_driver()
-		.begin()
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	sqlx::query("SELECT id FROM dashboard_identities WHERE id = $1 FOR SHARE")
-		.bind(issuer.identity)
-		.execute(&mut *lease)
+	{
+		use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
+		aidash_server::database::lock_order::scalar_one::<Uuid>(
+			lease.as_mut(),
+			aidash_server::database::lock_order::LockResource::DashboardIdentities,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				issuer.identity,
+			)],
+			aidash_server::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("dashboard_identities"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(issuer.identity)))
+				.to_owned(),
+		)
 		.await
 		.unwrap();
-	sqlx::query("SELECT identity_id FROM dashboard_deployment_administrator_grants WHERE identity_id = $1 FOR SHARE")
-		.bind(issuer.identity).execute(&mut *lease).await.unwrap();
+		aidash_server::database::lock_order::scalar_one::<Uuid>(
+			lease.as_mut(),
+			aidash_server::database::lock_order::LockResource::DashboardDeploymentAdministratorGrants,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				issuer.identity,
+			)],
+			aidash_server::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
+				.column(Alias::new("identity_id"))
+				.from(Alias::new("dashboard_deployment_administrator_grants"))
+				.and_where(Expr::col(Alias::new("identity_id")).eq(Expr::value(issuer.identity)))
+				.to_owned(),
+		)
+		.await
+		.unwrap();
+	}
 	let (status, registration) = tokio::time::timeout(
 		std::time::Duration::from_secs(10),
 		d.as_person(

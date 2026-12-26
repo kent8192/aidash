@@ -24,15 +24,16 @@ pub(crate) struct TenantCarry<'a> {
 	pub deployment: &'a DeploymentId,
 }
 
-/// Read under the shared policy lease; an approval writer cannot create a
-/// source until that lease is released.
-pub(crate) async fn has_source(
+/// Return all enabled carrying approval `(id, version)` keys when `entry` has
+/// a carry-over source version. Read under the shared policy lease without
+/// taking locks.
+pub(crate) async fn source_keys(
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
 	entry: &Entry,
-) -> Result<bool> {
+) -> Result<Vec<(String, String)>> {
 	if entry.kind == "playbook" {
-		return Ok(false);
+		return Ok(Vec::new());
 	}
 	let rows = AuthorizationCatalog::objects()
 		.filter(AuthorizationCatalog::field_tenant().eq(tenant.to_owned()))
@@ -51,12 +52,27 @@ pub(crate) async fn has_source(
 			carry_over: true,
 		})
 		.collect();
-	Ok(
-		aidash_domain::catalog::carry_over::source_version(&entry.version, &candidates)
-			.ok()
-			.flatten()
-			.is_some(),
-	)
+	if aidash_domain::catalog::carry_over::source_version(&entry.version, &candidates)
+		.ok()
+		.flatten()
+		.is_none()
+	{
+		return Ok(Vec::new());
+	}
+	Ok(rows
+		.into_iter()
+		.map(|row| (row.entry_key, row.entry_version))
+		.collect())
+}
+
+/// Read under the shared policy lease; an approval writer cannot create a
+/// source until that lease is released.
+pub(crate) async fn has_source(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	entry: &Entry,
+) -> Result<bool> {
+	Ok(!source_keys(tx, tenant, entry).await?.is_empty())
 }
 
 impl TenantCarry<'_> {
@@ -145,7 +161,8 @@ pub(crate) async fn carry_best_effort(
 impl CarryScope for TenantCarry<'_> {
 	async fn nodes(&mut self) -> Result<Vec<NodeAddress>> {
 		let tenant = self.tenant.to_owned();
-		nodes::lock_tenant(&mut **self.tx, &tenant).await?;
+		// The definition is written by now, so this lock can come late.
+		nodes::lock_tenant_late(&mut **self.tx, &tenant).await?;
 		Ok(nodes::list_live(&mut **self.tx, &tenant)
 			.await?
 			.into_iter()

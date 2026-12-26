@@ -156,6 +156,16 @@ pub(crate) fn validate_response(response: &Value) -> Result<()> {
 	Ok(())
 }
 
+/// A person says what became of one tool call in the format its question names,
+/// so that no text has to be read for it (ADR 0213).
+pub(crate) fn validate_lost_call_answer(response: &Value) -> Result<()> {
+	use aidash_domain::lost_call::{ANSWER_FORMAT, LostCallAnswer};
+	if LostCallAnswer::read(response).is_none() {
+		return Err(Error::Invalid(ANSWER_FORMAT.into()));
+	}
+	Ok(())
+}
+
 /// The only answer a person gives a Browser Handover: `{"done": bool}`.
 pub(crate) fn valid_handover_answer(response: &Value) -> bool {
 	response.as_object().is_some_and(|object| {
@@ -186,7 +196,13 @@ pub(crate) fn answer(
 		}
 		return Err(Error::Conflict("human request already answered".into()));
 	}
-	if matches!(&run.state, crate::domain::RunState::Waiting(s) if matches!(s.as_ref(), crate::domain::WaitingState::Reconciliation { .. }))
+	if aidash_domain::external_agent::asks_reconciliation(&request.prompt) {
+		aidash_domain::external_agent::ReconciliationChoice::from_response(&response)?;
+	} else if aidash_domain::external_agent::HoldPrompt::parse(&request.prompt).is_some() {
+		if actor != "system" {
+			aidash_domain::external_agent::HoldChoice::from_response(&response)?;
+		}
+	} else if matches!(&run.state, crate::domain::RunState::Waiting(s) if matches!(s.as_ref(), crate::domain::WaitingState::Reconciliation { .. }))
 		&& response.get("result").is_none()
 	{
 		return Err(Error::Invalid(

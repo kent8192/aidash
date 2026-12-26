@@ -5,10 +5,7 @@
 //! the Home: the memory banks, the assignee's Node and the Thread all come from the grant.
 use super::runtime::Home;
 use crate::Result;
-use aidash_domain::{
-	HumanRequest,
-	memory::{Change, RecallQuery, Unit},
-};
+use aidash_domain::HumanRequest;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -47,33 +44,14 @@ impl Home {
 		)
 		.await
 	}
-	/// `memory_recall` and `memory_reflect`: the Home's published bank and this Agent's
-	/// participant bank.
-	pub(crate) async fn forward_memory_recall(
+	pub(crate) async fn forward_memory_amend(
 		&self,
 		key: &str,
-		query: &RecallQuery,
-		reflect: bool,
+		edit: &aidash_domain::memory::edit::Amend,
 	) -> Result<Value> {
 		self.command(
-			if reflect {
-				"memory_reflect"
-			} else {
-				"memory_recall"
-			},
-			json!({"run_id":self.run.id,"key":key,"query":query}),
-		)
-		.await
-	}
-	/// `memory_mutate`: the Home writes only this Agent's participant bank.
-	pub(crate) async fn forward_memory_mutate(
-		&self,
-		key: &str,
-		changes: &[Change],
-	) -> Result<Vec<Unit>> {
-		self.command(
-			"memory_mutate",
-			json!({"run_id":self.run.id,"key":key,"changes":changes}),
+			"memory_amend",
+			json!({"run_id":self.run.id,"key":key,"edit":edit}),
 		)
 		.await
 	}
@@ -84,7 +62,9 @@ impl Home {
 		delivery_ref: uuid::Uuid,
 	) -> Result<serde_json::Value> {
 		if self.local() {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::Internal(
+				"a local Run forwarded a queue delivery read".into(),
+			));
 		}
 		self.command(
 			crate::authorization::remote::execution::queue_deliveries::READ_OPERATION,
@@ -109,7 +89,9 @@ impl Home {
 		let key = validate_decision_key(key)?;
 		let args = parse_decide_args(input)?;
 		if self.local() {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::Internal(
+				"a local Run forwarded a queue delivery decision".into(),
+			));
 		}
 		let mut payload = json!({
 			"run_id": self.run.id,

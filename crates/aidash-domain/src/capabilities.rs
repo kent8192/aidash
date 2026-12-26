@@ -56,6 +56,8 @@ pub struct ReferenceAttachment {
 }
 
 pub mod extraction;
+/// Why a file or Pod tool call did not succeed, as closed types (#2199).
+pub mod faults;
 pub mod references;
 pub mod skills;
 
@@ -85,7 +87,7 @@ pub mod sharing;
 pub mod transfer;
 
 /// Canonical SHA-256 identity. Parsing rejects alternate encodings and paths.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Digest([u8; 32]);
 
 impl Digest {

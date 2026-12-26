@@ -1,14 +1,10 @@
 //! Usage Records are dispatched under the worker lease and completed at most once.
 use super::*;
 use aidash_domain::projection::ProjectionVersion;
-use aidash_domain::provider::estimate::{
-	ByteEstimate, CALIBRATION_WINDOW, EstimateSnapshot, FRAMING_RESERVE, TokenEncoding,
-};
 use aidash_domain::provider::usage::{
-	ProviderCost, ProviderIdentity, ReportedUsage, ShadowEstimate, UsageDispatch, UsageOutcome,
-	UsagePurpose,
+	ProviderCost, ProviderIdentity, ReportedUsage, UsageDispatch, UsageOutcome, UsagePurpose,
 };
-use reinhardt::query::{Alias, Expr, LockType, PostgresQueryBuilder, Query};
+use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 
 /// outcome, input, output, cache read, cache write, reasoning, cost, upstream cost,
 /// estimated tokens, estimator, rejection class, completed.
@@ -21,8 +17,8 @@ type UsageRow = (
 	Option<i64>,
 	Option<i64>,
 	Option<i64>,
-	i64,
-	String,
+	Option<i64>,
+	Option<String>,
 	Option<String>,
 	bool,
 );
@@ -52,16 +48,6 @@ async fn usage_row(store: &Store, attempt: Uuid) -> UsageRow {
 		.unwrap()
 }
 
-/// 200 bytes of basis, a 10-token output reservation and the framing reserve:
-/// a 1,234-token byte estimate.
-const BYTES: ByteEstimate = ByteEstimate {
-	basis: 200,
-	media: 0,
-	output: 10,
-	framing: FRAMING_RESERVE,
-	tokenized: None,
-};
-
 fn dispatch(token: Uuid) -> UsageDispatch {
 	UsageDispatch {
 		attempt: Uuid::now_v7(),
@@ -75,9 +61,6 @@ fn dispatch(token: Uuid) -> UsageDispatch {
 		purpose: UsagePurpose::Main,
 		model_call: None,
 		requested_route: None,
-		shadow_estimates: vec![],
-		estimate: EstimateSnapshot::conservative(0).request_estimate(&BYTES),
-		calibration_sample: false,
 		cache_identity: None,
 	}
 }
@@ -97,7 +80,7 @@ fn summary_attempt(
 		source_through_seq: 1,
 		base_revision: run.revision,
 		observed_input_seq: run.observed_input_seq,
-		before_tokens: dispatch.estimate.tokens,
+		before_tokens: 1234,
 	}
 }
 
@@ -128,8 +111,8 @@ fn unreported(outcome: &str, rejection: Option<&str>, completed: bool) -> UsageR
 		None,
 		None,
 		None,
-		1234,
-		"bytes".into(),
+		None,
+		None,
 		rejection.map(Into::into),
 		completed,
 	)
@@ -269,8 +252,8 @@ async fn usage_records_complete_once_and_stale_dispatches_become_unknown(
 		None,
 		Some(123_400),
 		None,
-		1234,
-		"bytes".to_owned(),
+		None,
+		None,
 		None,
 		true,
 	);
@@ -420,16 +403,20 @@ async fn dispatch_does_not_wait_for_the_workers_own_run_references(
 	let (store, url, schema) = _store_fixture.parts();
 	let token = Uuid::new_v4();
 	let run = leased_run(&store, token).await;
-	let mut authority = store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query(
-		&Query::select()
+	let _authority = store.pool.fixture_driver().begin().await.unwrap();
+	let mut authority = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::query_one(
+		&mut *authority,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::KeyShare,
+		None,
+		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)))
-			.lock(LockType::KeyShare)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_one(&mut *authority)
 	.await
 	.unwrap();
 	let attempt = dispatch(token);
@@ -499,7 +486,12 @@ async fn terminal_failure_closes_only_unsettled_run_usage(
 
 	run.state = aidash_server::domain::RunState::Failed(aidash_server::domain::TerminalState {});
 	store
-		.save_run(&ACME, &run, token, "execution.failed")
+		.save_run(
+			&ACME,
+			&run,
+			token,
+			aidash_domain::run_state::RunEventKind::Failed,
+		)
 		.await
 		.unwrap();
 
@@ -626,278 +618,6 @@ async fn usage_records_keep_the_cache_identity_of_salted_attempts(
 	cleanup(store, &url, &schema).await;
 }
 
-/// A tokenized estimate is stored under its own confidence, which the
-/// database check admits since execution/0034 (#276).
-#[rstest::rstest]
-#[tokio::test]
-async fn usage_records_admit_tokenized_estimates(
-	#[future(awt)]
-	#[from(store)]
-	_store_fixture: StoreFixture,
-) {
-	// Arrange
-	let (store, url, schema) = _store_fixture.parts();
-	let token = Uuid::new_v4();
-	let run = leased_run(&store, token).await;
-	let tokenized = UsageDispatch {
-		estimate: EstimateSnapshot::tokenized(4, TokenEncoding::O200kBase, None).request_estimate(
-			&ByteEstimate {
-				tokenized: Some(50),
-				..BYTES
-			},
-		),
-		..dispatch(token)
-	};
-
-	// Act
-	store
-		.record_usage_dispatch(&ACME, &run, token, &tokenized)
-		.await
-		.unwrap();
-
-	// Assert
-	let sql = Query::select()
-		.columns([
-			Alias::new("estimator"),
-			Alias::new("estimate_confidence"),
-			Alias::new("estimated_tokens"),
-		])
-		.from(Alias::new("inference_usage"))
-		.and_where(Expr::col(Alias::new("attempt_id")).eq(Expr::value(tokenized.attempt)))
-		.to_string(PostgresQueryBuilder);
-	let row = sqlx::query_as::<_, (String, String, i64)>(&sql)
-		.fetch_one(store.pool.fixture_driver())
-		.await
-		.unwrap();
-	assert_eq!(
-		row,
-		(
-			"tokenized".into(),
-			"tokenized".into(),
-			50 + 10 + FRAMING_RESERVE as i64
-		)
-	);
-	cleanup(store, &url, &schema).await;
-}
-
-/// byte basis, output reservation, ratio, upstream model, calibration sample.
-type EstimateParts = (Option<i64>, Option<i64>, Option<i64>, Option<String>, bool);
-
-async fn estimate_parts(store: &Store, attempt: Uuid) -> EstimateParts {
-	let sql = Query::select()
-		.columns([
-			Alias::new("byte_basis"),
-			Alias::new("output_reservation"),
-			Alias::new("estimate_ratio_ppm"),
-			Alias::new("upstream_model"),
-			Alias::new("calibration_sample"),
-		])
-		.from(Alias::new("inference_usage"))
-		.and_where(Expr::col(Alias::new("attempt_id")).eq(Expr::value(attempt)))
-		.to_string(PostgresQueryBuilder);
-	sqlx::query_as::<_, EstimateParts>(&sql)
-		.fetch_one(store.pool.fixture_driver())
-		.await
-		.unwrap()
-}
-
-async fn sample_columns(store: &Store) -> Vec<String> {
-	let sql = Query::select()
-		.column(Alias::new("column_name"))
-		.from((Alias::new("information_schema"), Alias::new("columns")))
-		.and_where(Expr::col(Alias::new("table_schema")).eq(Expr::cust("current_schema()")))
-		.and_where(
-			Expr::col(Alias::new("table_name")).eq(Expr::value("estimate_calibration_samples")),
-		)
-		.order_by(Alias::new("column_name"), reinhardt::query::Order::Asc)
-		.to_string(PostgresQueryBuilder);
-	sqlx::query_scalar::<_, String>(&sql)
-		.fetch_all(store.pool.fixture_driver())
-		.await
-		.unwrap()
-}
-
-/// Only a complete calibration-sample attempt becomes a Deployment-wide
-/// sample, and the sample carries no Run, Tenant or attempt identifier
-/// (ADR 0017).
-#[rstest::rstest]
-#[tokio::test]
-async fn complete_sample_attempts_record_anonymous_calibration_samples(
-	#[future(awt)]
-	#[from(store)]
-	_store_fixture: StoreFixture,
-) {
-	// Arrange
-	let (store, url, schema) = _store_fixture.parts();
-	let token = Uuid::new_v4();
-	let run = leased_run(&store, token).await;
-	let calibrated = UsageDispatch {
-		estimate: EstimateSnapshot::calibrated(4, 250_000, 20).request_estimate(&BYTES),
-		calibration_sample: true,
-		..dispatch(token)
-	};
-	let excluded = dispatch(token);
-	let rejected = UsageDispatch {
-		calibration_sample: true,
-		..dispatch(token)
-	};
-	let reported = ReportedUsage {
-		input_tokens: Some(60),
-		output_tokens: Some(5),
-		..Default::default()
-	};
-
-	// Act
-	for (attempt, outcome) in [
-		(&calibrated, UsageOutcome::Completed(reported.clone())),
-		(&excluded, UsageOutcome::Completed(reported.clone())),
-		(
-			&rejected,
-			UsageOutcome::Rejected {
-				class: "context_overflow".into(),
-			},
-		),
-	] {
-		store
-			.record_usage_dispatch(&ACME, &run, token, attempt)
-			.await
-			.unwrap();
-		assert!(
-			store
-				.complete_usage_record(&ACME, &run, attempt.attempt, &outcome)
-				.await
-				.unwrap()
-		);
-	}
-
-	// Assert
-	assert_eq!(
-		estimate_parts(&store, calibrated.attempt).await,
-		(
-			Some(200),
-			Some(10),
-			Some(250_000),
-			Some("vendor/model".into()),
-			true
-		)
-	);
-	assert_eq!(
-		estimate_parts(&store, excluded.attempt).await,
-		(
-			Some(200),
-			Some(10),
-			None,
-			Some("vendor/model".into()),
-			false
-		)
-	);
-	let samples = store
-		.calibration_samples("vendor/model", ProjectionVersion::Native.number())
-		.await
-		.unwrap();
-	assert_eq!(
-		samples,
-		vec![aidash_domain::provider::estimate::CalibrationSample {
-			byte_basis: 200,
-			prompt_tokens: 60,
-		}]
-	);
-	assert!(
-		store
-			.calibration_samples("vendor/model", 2)
-			.await
-			.unwrap()
-			.is_empty()
-	);
-	assert_eq!(
-		sample_columns(&store).await,
-		[
-			"byte_basis",
-			"completed_at",
-			"id",
-			"projection_version",
-			"prompt_tokens",
-			"upstream_model"
-		]
-	);
-	cleanup(store, &url, &schema).await;
-}
-
-/// Each key keeps only its newest calibration window, newest first.
-#[rstest::rstest]
-#[tokio::test]
-async fn calibration_samples_keep_only_the_newest_window_per_key(
-	#[future(awt)]
-	#[from(store)]
-	_store_fixture: StoreFixture,
-) {
-	// Arrange
-	let (store, url, schema) = _store_fixture.parts();
-	let token = Uuid::new_v4();
-	let run = leased_run(&store, token).await;
-	let extra = 5;
-	let complete = async |upstream_model: &str, prompt_tokens: u64| {
-		let attempt = UsageDispatch {
-			upstream_model: upstream_model.into(),
-			calibration_sample: true,
-			..dispatch(token)
-		};
-		store
-			.record_usage_dispatch(&ACME, &run, token, &attempt)
-			.await
-			.unwrap();
-		let reported = ReportedUsage {
-			input_tokens: Some(prompt_tokens),
-			..Default::default()
-		};
-		assert!(
-			store
-				.complete_usage_record(
-					&ACME,
-					&run,
-					attempt.attempt,
-					&UsageOutcome::Completed(reported)
-				)
-				.await
-				.unwrap()
-		);
-	};
-	for tokens in 1..=(CALIBRATION_WINDOW + extra) as u64 {
-		complete("vendor/model", tokens).await;
-	}
-	// Another key is pruned on its own.
-	complete("other/model", 7).await;
-
-	// Act
-	let samples = store
-		.calibration_samples("vendor/model", ProjectionVersion::Native.number())
-		.await
-		.unwrap();
-
-	// Assert
-	assert_eq!(samples.len(), CALIBRATION_WINDOW);
-	assert_eq!(
-		samples
-			.iter()
-			.map(|sample| sample.prompt_tokens)
-			.collect::<Vec<_>>(),
-		((extra as u64 + 1)..=(CALIBRATION_WINDOW + extra) as u64)
-			.rev()
-			.collect::<Vec<_>>()
-	);
-	assert_eq!(
-		store
-			.calibration_samples("other/model", ProjectionVersion::Native.number())
-			.await
-			.unwrap()
-			.len(),
-		1
-	);
-	cleanup(store, &url, &schema).await;
-}
-
-/// Auxiliary calls retain their independent terminal write, and cannot add
-/// calibration samples. Facts survive at-most-once completion and export intact.
 #[rstest::rstest]
 #[tokio::test]
 async fn summary_usage_is_independent_from_main_and_keeps_prompt_free_evidence(
@@ -908,7 +628,6 @@ async fn summary_usage_is_independent_from_main_and_keeps_prompt_free_evidence(
 	let (store, url, schema) = _store_fixture.parts();
 	let token = Uuid::new_v4();
 	let run = leased_run(&store, token).await;
-	let snapshot = EstimateSnapshot::calibrated(3, 250_000, 20);
 	let auxiliary = UsageDispatch {
 		purpose: UsagePurpose::Summary,
 		model_call: Some(
@@ -924,11 +643,6 @@ async fn summary_usage_is_independent_from_main_and_keeps_prompt_free_evidence(
 			.unwrap(),
 		),
 		requested_route: Some("fixture-route".into()),
-		shadow_estimates: vec![ShadowEstimate {
-			snapshot,
-			estimate: snapshot.request_estimate(&BYTES),
-		}],
-		calibration_sample: true, // The persistence boundary enforces main-only calibration.
 		..dispatch(token)
 	};
 	let main = dispatch(token);
@@ -1010,7 +724,7 @@ async fn summary_usage_is_independent_from_main_and_keeps_prompt_free_evidence(
 			Option<String>,
 			Option<serde_json::Value>,
 			Option<serde_json::Value>,
-			bool,
+			Option<bool>,
 			Option<i64>,
 		),
 	>(&sql)
@@ -1023,17 +737,10 @@ async fn summary_usage_is_independent_from_main_and_keeps_prompt_free_evidence(
 			"summary".into(),
 			Some("fixture-route".into()),
 			Some(serde_json::to_value(identity).unwrap()),
-			Some(serde_json::to_value(&auxiliary.shadow_estimates).unwrap()),
-			false,
+			None,
+			None,
 			None
 		)
-	);
-	assert!(
-		store
-			.calibration_samples("vendor/model", ProjectionVersion::Native.number())
-			.await
-			.unwrap()
-			.is_empty()
 	);
 	assert_eq!(
 		usage_row(&store, main.attempt).await,
@@ -1115,20 +822,23 @@ async fn evaluation_export_keeps_usage_and_recovery_without_private_context(
 	let mut run = leased_run(&store, token).await;
 	run.context.legacy_summary = "private prompt must never leave diagnostics".into();
 	run.context.compactions = 3;
-	run.context.recovery.window_permille = 750;
-	run.context.recovery.overflow_attempts = 2;
-	run.context.recovery.overflow_request_tokens = Some(7000);
-	run.context.estimate.demoted = true;
 	let context = serde_json::to_value(&run.context).unwrap();
-	let update = Query::update()
-		.table(Alias::new("task_executions"))
-		.value_expr(Alias::new("context"), Expr::value(context))
-		.and_where(Expr::col("id").eq(Expr::value(run.id)))
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&update)
-		.execute(store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(Alias::new("context"), Expr::value(context))
+				.and_where(Expr::col("id").eq(Expr::value(run.id)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let attempt = UsageDispatch {
 		cache_identity: Some("opaque-prefix-digest".into()),
 		..dispatch(token)
@@ -1161,9 +871,7 @@ async fn evaluation_export_keeps_usage_and_recovery_without_private_context(
 	let recovery = &exported["run_recovery"][0];
 	assert_eq!(recovery["run_id"], serde_json::json!(run.id));
 	assert_eq!(recovery["compactions"], 3);
-	assert_eq!(recovery["overflow_attempts"], 2);
-	assert_eq!(recovery["window_permille"], 750);
-	assert_eq!(recovery["estimator_demoted"], true);
+	assert_eq!(recovery["overflow_attempts"], 0);
 	let text = serde_json::to_string(&exported).unwrap();
 	assert!(!text.contains("private prompt"));
 	assert!(!text.contains(&token.to_string()));
@@ -1337,7 +1045,12 @@ async fn summary_dispatch_proof_is_atomic_and_independent_from_compaction_outcom
 				})),
 			));
 			store
-				.save_run(&ACME, &response, token, "model.completed")
+				.save_run(
+					&ACME,
+					&response,
+					token,
+					aidash_domain::run_state::RunEventKind::ModelCompleted,
+				)
 				.await
 				.unwrap();
 		} else {

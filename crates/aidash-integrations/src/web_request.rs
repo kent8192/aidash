@@ -1,5 +1,6 @@
 //! Credential-free Web requests with destination admission on every hop.
 use crate::{Error, Result, keyless::PublicDns, research::admit_public_http_url};
+use aidash_domain::tool::outside::OutsideRefusal;
 use reqwest::{Client, Method, Response, StatusCode, Url, header};
 use std::{collections::BTreeSet, future::Future, sync::Arc};
 
@@ -8,19 +9,67 @@ use std::{collections::BTreeSet, future::Future, sync::Arc};
 /// Web request slot while no response body is ever charged.
 pub const MAX_REDIRECTS: usize = 10;
 
-/// The caller streams the final body under the Run's storage and usage policy.
-pub async fn send<F>(
+/// Response wrapper that keeps `&mut OutsideTx` exclusively borrowed until the
+/// response body stream finishes or is dropped (ADR 0234).
+///
+/// ```compile_fail,E0499
+/// use aidash_application::OutsideTx;
+/// use aidash_integrations::web_request::{WebResponse, send};
+/// async fn bad(outside: &mut OutsideTx) {
+///     let response: WebResponse<'_> =
+///         send(outside, "GET", "https://example.com", None, |_, _| async { Ok(()) })
+///             .await
+///             .unwrap();
+///     outside.exclusive(async || {}).await;
+///     drop(response);
+/// }
+/// ```
+pub struct WebResponse<'a> {
+	_outside: &'a mut aidash_application::OutsideTx,
+	response: Response,
+}
+
+impl WebResponse<'_> {
+	pub fn status(&self) -> reqwest::StatusCode {
+		self.response.status()
+	}
+
+	pub fn url(&self) -> &Url {
+		self.response.url()
+	}
+
+	pub fn headers(&self) -> &header::HeaderMap {
+		self.response.headers()
+	}
+
+	pub async fn chunk(&mut self) -> std::result::Result<Option<bytes::Bytes>, reqwest::Error> {
+		self.response.chunk().await
+	}
+}
+
+fn refused(refusal: OutsideRefusal) -> Error {
+	refusal.error().into()
+}
+
+/// The caller streams the final body under the Run's storage and usage policy
+/// while holding `&mut OutsideTx` exclusively through [`WebResponse`].
+///
+/// A redirect refusal is met after at least one request was sent, so the caller turns it into
+/// a receipt; an invalid method or URL is met before.
+pub async fn send<'a, F>(
+	outside: &'a mut aidash_application::OutsideTx,
 	method: &str,
 	url: &str,
 	body: Option<String>,
 	mut record_sent: impl FnMut(u64, u64) -> F,
-) -> Result<Response>
+) -> Result<WebResponse<'a>>
 where
 	F: Future<Output = Result<()>>,
 {
+	outside.assert_current_task("web_request::send");
 	let mut method = Method::from_bytes(method.as_bytes())
-		.map_err(|_| Error::Invalid("invalid Web request method".into()))?;
-	let mut url = Url::parse(url).map_err(|_| Error::Invalid("invalid Web request URL".into()))?;
+		.map_err(|_| refused(OutsideRefusal::WebMethodInvalid))?;
+	let mut url = Url::parse(url).map_err(|_| refused(OutsideRefusal::WebUrlInvalid))?;
 	let mut body = body;
 	let client = Client::builder()
 		.no_proxy()
@@ -33,10 +82,11 @@ where
 	let mut visited = BTreeSet::new();
 	let mut sent = 0u64;
 	loop {
-		admit_public_http_url(&url, false).map_err(|_| Error::Forbidden)?;
+		admit_public_http_url(&url, false)
+			.map_err(|_| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied))?;
 		url.set_fragment(None);
 		if !visited.insert((method.as_str().to_owned(), url.as_str().to_owned())) {
-			return Err(Error::Invalid("Web request redirect loop".into()));
+			return Err(refused(OutsideRefusal::WebRedirectLoop));
 		}
 		let mut request = client.request(method.clone(), url.clone());
 		if let Some(body) = &body {
@@ -46,7 +96,9 @@ where
 		if let Some(body) = &body {
 			let total = sent
 				.checked_add(body.len() as u64)
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				))?;
 			record_sent(sent, total).await?;
 			sent = total;
 		}
@@ -59,21 +111,25 @@ where
 				| StatusCode::TEMPORARY_REDIRECT
 				| StatusCode::PERMANENT_REDIRECT
 		) {
-			return Ok(response);
+			return Ok(WebResponse {
+				_outside: outside,
+				response,
+			});
 		}
 		let Some(location) = response.headers().get(header::LOCATION) else {
-			return Ok(response);
+			return Ok(WebResponse {
+				_outside: outside,
+				response,
+			});
 		};
 		if visited.len() > MAX_REDIRECTS {
-			return Err(Error::Invalid(
-				"Web request followed too many redirects".into(),
-			));
+			return Err(refused(OutsideRefusal::WebTooManyRedirects));
 		}
 		let next = location
 			.to_str()
 			.ok()
 			.and_then(|location| url.join(location).ok())
-			.ok_or_else(|| Error::Invalid("invalid Web request redirect".into()))?;
+			.ok_or_else(|| refused(OutsideRefusal::WebRedirectInvalid))?;
 		// RFC 9110 permits rewriting POST on 301/302 and defines 303 as
 		// retrieval. Preserve all other methods and their bodies.
 		if (status == StatusCode::SEE_OTHER && method != Method::HEAD)
@@ -88,7 +144,9 @@ where
 				|| aidash_domain::tool::preinstalled::web_request_effect(method.as_str())
 					!= aidash_domain::tool::ToolEffect::ReadOnly)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		url = next;
 	}

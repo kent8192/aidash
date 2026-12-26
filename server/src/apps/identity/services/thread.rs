@@ -6,6 +6,7 @@ use crate::{
 	Result, apps::execution::serializers::state::StateResponse, config::DeploymentIdentity,
 	domain::*, store::Store,
 };
+use aidash_application::OutsideTx;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -54,6 +55,9 @@ impl Access {
 	}
 
 	pub(crate) async fn require_thread(&mut self, id: Uuid, action: &str) -> Result<()> {
+		if super::access::subnode_thread_write(action) {
+			crate::apps::workspaces::repositories::conducted::hold(&mut self.tx, id).await?;
+		}
 		aidash_application::authorization::threads::require(
 			&mut crate::bootstrap::run_visibility_scope(self),
 			id,
@@ -61,7 +65,7 @@ impl Access {
 		)
 		.await?;
 		if super::access::subnode_thread_write(action) {
-			self.ensure_thread_writable(id, action).await?;
+			self.ensure_thread_writable(id, action, None).await?;
 		}
 		Ok(())
 	}
@@ -113,7 +117,7 @@ impl Access {
 		// again would not help.
 		let memory = match self.memory_resource(run.clone()).await {
 			Ok(memory) => memory,
-			Err(crate::Error::Forbidden) => return Ok(None),
+			Err(crate::Error::ForbiddenBecause(_)) => return Ok(None),
 			Err(error) => return Err(error),
 		};
 		if !self.decide(&memory, "memory.read").await?
@@ -134,7 +138,9 @@ impl Access {
 		use aidash_application::authorization::visibility::provenance::ReadBlock;
 		use aidash_application::ports::authorization::guard::RunRefusal;
 		if !self.denied && !self.unavailable_peers.is_empty() {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
 		}
 		let authority = |check: &str| RunRefusal::Authority {
 			check: check.to_owned(),
@@ -144,7 +150,6 @@ impl Access {
 			Some(ReadBlock::Definition(_)) => authority("registry.read"),
 			Some(ReadBlock::RemoteRead) => authority("read from another Node"),
 			Some(ReadBlock::SemanticRead) => authority("semantic read"),
-			Some(ReadBlock::Memory { .. }) => authority("Built-in Memory read"),
 			Some(ReadBlock::Source { kind, .. }) => authority(&format!("{kind} read")),
 			Some(ReadBlock::Removed { kind, .. }) => RunRefusal::Removed {
 				check: format!("{kind} read"),
@@ -171,7 +176,9 @@ impl Access {
 		}
 		let Some(block) = self.read_block.take() else {
 			// The walk refused without saying which read; stay closed.
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
 		};
 		Ok(Some(read_block_reason(block)))
 	}
@@ -185,7 +192,9 @@ impl Access {
 		match self.run_visible(run.clone()).await {
 			Ok(true) => return Ok(None),
 			Ok(false) | Err(crate::Error::Conflict(_)) => {}
-			Err(crate::Error::Forbidden) => return Ok(Some(Failure::Authority)),
+			Err(crate::Error::ForbiddenBecause(_)) => {
+				return Ok(Some(Failure::Authority));
+			}
 			Err(crate::Error::RemoteSemantic(reason)) => return Ok(Some(reason)),
 			Err(error) => return Err(error),
 		}
@@ -199,7 +208,9 @@ impl Access {
 		.map_err(crate::Error::from);
 		match base {
 			Ok(true) => {}
-			Ok(false) | Err(crate::Error::Forbidden) => return Ok(Some(Failure::Authority)),
+			Ok(false) | Err(crate::Error::ForbiddenBecause(_)) => {
+				return Ok(Some(Failure::Authority));
+			}
 			Err(crate::Error::Conflict(_)) => return Ok(Some(Failure::Configuration)),
 			Err(crate::Error::RemoteSemantic(reason)) => return Ok(Some(reason)),
 			Err(error) => return Err(error),
@@ -214,7 +225,7 @@ impl Access {
 			.map_err(crate::Error::from);
 		match reason {
 			Ok(reason) => Ok(reason.or(Some(Failure::Invalidated))),
-			Err(crate::Error::Forbidden) => Ok(Some(Failure::Authority)),
+			Err(crate::Error::ForbiddenBecause(_)) => Ok(Some(Failure::Authority)),
 			Err(crate::Error::RemoteSemantic(reason)) => Ok(Some(reason)),
 			Err(error) => Err(error),
 		}
@@ -344,6 +355,22 @@ impl Access {
 			.map_err(Into::into)
 	}
 
+	/// One attachment under the policy of `thread_record`, for a check the host
+	/// makes: no read is tracked. `None` when the Thread has no such attachment.
+	pub(crate) async fn readable_attachment(
+		&mut self,
+		thread: Uuid,
+		id: Uuid,
+	) -> Result<Option<aidash_domain::media::AttachmentRecord>> {
+		aidash_application::authorization::records::readable_attachment(
+			&mut crate::bootstrap::run_visibility_scope(self),
+			thread,
+			id,
+		)
+		.await
+		.map_err(Into::into)
+	}
+
 	pub(crate) async fn thread_children(
 		&mut self,
 		thread_id: Uuid,
@@ -360,124 +387,164 @@ impl Access {
 }
 
 impl Threads {
-	pub async fn child_task_summary(&self, thread: Uuid, parent: Uuid) -> Result<ChildTaskSummary> {
-		let mut access = Access::begin(&self.store, &self.identity).await?;
-		let result = access.thread_children(thread, parent).await;
-		access.finish(result).await
+	pub async fn child_task_summary(
+		&self,
+		outside: &mut OutsideTx,
+		thread: Uuid,
+		parent: Uuid,
+	) -> Result<ChildTaskSummary> {
+		Access::scoped(outside, &self.store, &self.identity, async |access| {
+			access.thread_children(thread, parent).await
+		})
+		.await
 	}
 
 	pub async fn task_page(
 		&self,
+		outside: &mut OutsideTx,
 		offset: u64,
 	) -> Result<crate::apps::workspaces::serializers::tasks::TaskPage> {
-		let mut access = Access::begin(&self.store, &self.identity).await?;
-		access.lists = true;
-		let result = aidash_application::authorization::state::task_page(
-			&mut crate::bootstrap::run_visibility_scope(&mut access),
-			offset,
-		)
+		Access::scoped(outside, &self.store, &self.identity, async |access| {
+			access.lists = true;
+			aidash_application::authorization::state::task_page(
+				&mut crate::bootstrap::run_visibility_scope(access),
+				offset,
+			)
+			.await
+			.map_err(Into::into)
+		})
 		.await
-		.map_err(Into::into);
-		access.finish(result).await
 	}
 
 	pub async fn create(
 		&self,
+		outside: &mut OutsideTx,
 		title: &str,
 		node: Option<&aidash_domain::nodes::NodeName>,
 		scratch_space_id: Option<Uuid>,
 		policy: &crate::config::ScratchOperatorPolicy,
 	) -> Result<Thread> {
-		let mut access = Access::begin(&self.store, &self.identity).await?;
-		let result = access
-			.create_thread(&self.store, title, node, scratch_space_id, policy)
-			.await;
-		access.finish(result).await
-	}
-
-	pub async fn update(&self, id: Uuid, revision: i64, title: &str) -> Result<Thread> {
-		let mut access = Access::begin(&self.store, &self.identity).await?;
-		let result = aidash_application::threads::mutations::update(
-			&mut crate::bootstrap::thread_mutations(&mut access, &self.store),
-			id,
-			revision,
-			title,
-		)
+		Access::scoped(outside, &self.store, &self.identity, async |access| {
+			access
+				.create_thread(&self.store, title, node, scratch_space_id, policy)
+				.await
+		})
 		.await
-		.map_err(Into::into);
-		access.finish(result).await
 	}
 
-	pub async fn create_task(&self, id: Uuid, input: &NewTask, key: Option<&str>) -> Result<Task> {
-		let mut access = Access::begin(&self.store, &self.identity).await?;
-		let result = aidash_application::threads::mutations::create_task(
-			&mut crate::bootstrap::thread_mutations(&mut access, &self.store),
-			id,
-			input,
-			key,
-		)
+	pub async fn update(
+		&self,
+		outside: &mut OutsideTx,
+		id: Uuid,
+		revision: i64,
+		title: &str,
+	) -> Result<Thread> {
+		Access::scoped(outside, &self.store, &self.identity, async |access| {
+			crate::apps::workspaces::repositories::conducted::hold(&mut access.tx, id).await?;
+			aidash_application::threads::mutations::update(
+				&mut crate::bootstrap::thread_mutations(access, &self.store),
+				id,
+				revision,
+				title,
+			)
+			.await
+			.map_err(Into::into)
+		})
 		.await
-		.map_err(Into::into);
-		access.finish(result).await
 	}
 
-	pub async fn snapshot(&self, id: Uuid) -> Result<ThreadSnapshot> {
-		self.snapshot_before(id, None).await
+	pub async fn create_task(
+		&self,
+		outside: &mut OutsideTx,
+		id: Uuid,
+		input: &NewTask,
+		key: Option<&str>,
+	) -> Result<Task> {
+		Access::scoped(outside, &self.store, &self.identity, async |access| {
+			crate::apps::workspaces::repositories::conducted::hold(&mut access.tx, id).await?;
+			aidash_application::threads::mutations::create_task(
+				&mut crate::bootstrap::thread_mutations(access, &self.store),
+				id,
+				input,
+				key,
+			)
+			.await
+			.map_err(Into::into)
+		})
+		.await
+	}
+
+	pub async fn snapshot(&self, outside: &mut OutsideTx, id: Uuid) -> Result<ThreadSnapshot> {
+		self.snapshot_before(outside, id, None).await
 	}
 
 	pub(crate) async fn snapshot_before(
 		&self,
+		outside: &mut OutsideTx,
 		id: Uuid,
 		events_before: Option<i64>,
 	) -> Result<ThreadSnapshot> {
-		let mut access = Access::begin(&self.store, &self.identity).await?;
-		access.lists = true;
-		let result = access.thread_snapshot_before(id, events_before).await;
-		access.finish(result).await
+		Access::scoped(outside, &self.store, &self.identity, async |access| {
+			access.lists = true;
+			access.thread_snapshot_before(id, events_before).await
+		})
+		.await
 	}
 
 	pub async fn state(
 		&self,
+		outside: &mut OutsideTx,
 		deployment: DeploymentIdentity,
 		federation: &crate::federation::Federation,
 		node: Option<&str>,
 		events_before: Option<i64>,
 	) -> Result<StateResponse> {
-		let mut access = Access::begin(&self.store, &self.identity).await?;
-		access.lists = true;
-		let result = aidash_application::authorization::state::state(
-			&mut crate::apps::identity::repositories::visibility::state::StateReads {
-				access: &mut access,
-				federation,
-			},
-			node,
-			events_before,
-		)
-		.await
-		.map(|state| StateResponse {
-			offering: crate::bootstrap::build::offering().as_str().to_owned(),
-			access: crate::api_schema::AccessProfile::Subject {
-				tenant: self.identity.tenant.clone(),
-				subject: self.identity.subject.clone(),
-			},
-			deployment,
-			registry: state.registry,
-			threads: state.threads,
-			tasks: state.tasks,
-			runs: state.runs,
-			human_requests: state.human_requests,
-			conversations: state.conversations,
-			events: state.events,
-			partial: state.partial,
-			unconfirmed: state.unconfirmed,
-			next_cursors: state.next_cursors,
+		Access::scoped(outside, &self.store, &self.identity, async |access| {
+			access.lists = true;
+			let mut state = aidash_application::authorization::state::state(
+				&mut crate::apps::identity::repositories::visibility::state::StateReads {
+					access,
+					federation,
+				},
+				node,
+				events_before,
+			)
+			.await?;
+			crate::apps::execution::repositories::interventions::listed(
+				&mut **access.tx,
+				&mut state.runs,
+			)
+			.await?;
+			Ok(StateResponse {
+				offering: crate::bootstrap::build::offering().as_str().to_owned(),
+				access: crate::api_schema::AccessProfile::Subject {
+					tenant: self.identity.tenant.clone(),
+					subject: self.identity.subject.clone(),
+				},
+				deployment,
+				registry: state.registry,
+				threads: state.threads,
+				tasks: state.tasks,
+				runs: state.runs,
+				human_requests: state.human_requests,
+				conversations: state.conversations,
+				events: state.events,
+				partial: state.partial,
+				unconfirmed: state.unconfirmed,
+				next_cursors: state.next_cursors,
+			})
 		})
-		.map_err(Into::into);
-		access.finish(result).await
+		.await
 	}
 
-	pub async fn events(&self, after: i64, thread: Option<Uuid>, limit: i64) -> Result<Vec<Event>> {
-		self.read_events(after, thread, limit, true)
+	pub async fn events(
+		&self,
+		outside: &mut OutsideTx,
+		after: i64,
+		thread: Option<Uuid>,
+		limit: i64,
+	) -> Result<Vec<Event>> {
+		self.read_events(outside, after, thread, limit, true)
 			.await
 			.map(|page| page.events)
 	}
@@ -486,23 +553,25 @@ impl Threads {
 	/// Node did not answer (#770).
 	pub(crate) async fn events_with_cursor(
 		&self,
+		outside: &mut OutsideTx,
 		after: i64,
 		thread: Option<Uuid>,
 		limit: i64,
 	) -> Result<aidash_application::authorization::projection::EventRead> {
-		self.read_events(after, thread, limit, true).await
+		self.read_events(outside, after, thread, limit, true).await
 	}
 
 	/// Polling itself does not append decision audits. Every delivered frame is
 	/// separately checked and audited by can_emit, including buffered frames.
 	pub async fn poll_events(
 		&self,
+		outside: &mut OutsideTx,
 		after: i64,
 		thread: Option<Uuid>,
 		limit: i64,
 	) -> Result<(Vec<Event>, i64)> {
 		// The stream says nothing about a skipped event (ADR 0133).
-		self.read_events(after, thread, limit, false)
+		self.read_events(outside, after, thread, limit, false)
 			.await
 			.map(|page| (page.events, page.cursor))
 	}
@@ -519,81 +588,114 @@ impl Threads {
 
 	pub(crate) async fn stream_page(
 		&self,
+		outside: &mut OutsideTx,
 		after: i64,
 		thread: Option<Uuid>,
 		on_query: impl FnOnce(),
 	) -> Result<(Vec<Event>, i64, bool)> {
-		let mut access = Access::begin(&self.store, &self.identity).await?;
-		access.lists = true;
-		access.audit = false;
-		let result = aidash_application::authorization::stream::stream_page(
-			&mut crate::bootstrap::run_visibility_scope(&mut access),
-			after,
-			thread,
-			on_query,
-		)
+		Access::scoped(outside, &self.store, &self.identity, async |access| {
+			access.lists = true;
+			access.audit = false;
+			aidash_application::authorization::stream::stream_page(
+				&mut crate::bootstrap::run_visibility_scope(access),
+				after,
+				thread,
+				on_query,
+			)
+			.await
+			.map_err(Into::into)
+		})
 		.await
-		.map_err(Into::into);
-		access.finish(result).await
 	}
 
 	async fn read_events(
 		&self,
+		outside: &mut OutsideTx,
 		after: i64,
 		thread: Option<Uuid>,
 		limit: i64,
 		audit: bool,
 	) -> Result<aidash_application::authorization::projection::EventRead> {
-		let mut access = Access::begin(&self.store, &self.identity).await?;
-		access.lists = true;
-		access.audit = audit;
-		let result = aidash_application::authorization::stream::read_events(
-			&mut crate::bootstrap::run_visibility_scope(&mut access),
-			after,
-			thread,
-			limit,
-		)
+		Access::scoped(outside, &self.store, &self.identity, async |access| {
+			access.lists = true;
+			access.audit = audit;
+			aidash_application::authorization::stream::read_events(
+				&mut crate::bootstrap::run_visibility_scope(access),
+				after,
+				thread,
+				limit,
+			)
+			.await
+			.map_err(Into::into)
+		})
 		.await
-		.map_err(Into::into);
-		access.finish(result).await
 	}
 
 	/// [`Self::can_emit`] for a caller that answers one person's request: a
 	/// refusal reached while a Node did not answer is that Node's silence, so
 	/// it is `NodeUnreachable` and not `false` (#751). The event stream keeps
 	/// [`Self::can_emit`], which drops the frame.
-	pub async fn can_emit_naming_silence(&self, event: &Event) -> Result<bool> {
-		let mut access = Access::begin(&self.store, &self.identity).await?;
-		let result = aidash_application::authorization::stream::can_emit(
-			&mut crate::bootstrap::run_visibility_scope(&mut access),
-			event,
-		)
-		.await
-		.map_err(Into::into);
-		access.finish_deciding(result).await
+	pub async fn can_emit_naming_silence(
+		&self,
+		outside: &mut OutsideTx,
+		event: &Event,
+	) -> Result<bool> {
+		let (decided, silent) =
+			Access::scoped(outside, &self.store, &self.identity, async |access| {
+				let result = aidash_application::authorization::stream::can_emit(
+					&mut crate::bootstrap::run_visibility_scope(access),
+					event,
+				)
+				.await
+				.map_err(Into::<crate::Error>::into);
+				let silent = match (
+					&result,
+					access.named(crate::Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::PolicyDenied,
+					)),
+				) {
+					(Ok(false), crate::Error::NodeUnreachable { node, .. }) => Some(node),
+					_ => None,
+				};
+				result.map(|decided| (decided, silent))
+			})
+			.await?;
+		match silent {
+			Some(node) => Err(crate::Error::NodeUnreachable {
+				node,
+				after_effect: false,
+			}),
+			None => Ok(decided),
+		}
 	}
 
 	/// [`Self::can_emit`] for the event stream, which leaves a Node alone for a
 	/// while after it did not answer. The inference stream shares `can_emit`
 	/// and always asks (ADR 0133).
-	pub async fn can_emit_listing(&self, event: &Event) -> Result<bool> {
-		self.can_emit_in(event, true).await
+	pub async fn can_emit_listing(&self, outside: &mut OutsideTx, event: &Event) -> Result<bool> {
+		self.can_emit_in(outside, event, true).await
 	}
 
-	pub async fn can_emit(&self, event: &Event) -> Result<bool> {
-		self.can_emit_in(event, false).await
+	pub async fn can_emit(&self, outside: &mut OutsideTx, event: &Event) -> Result<bool> {
+		self.can_emit_in(outside, event, false).await
 	}
 
-	async fn can_emit_in(&self, event: &Event, lists: bool) -> Result<bool> {
-		let mut access = Access::begin(&self.store, &self.identity).await?;
-		access.lists = lists;
-		let result = aidash_application::authorization::stream::can_emit(
-			&mut crate::bootstrap::run_visibility_scope(&mut access),
-			event,
-		)
+	async fn can_emit_in(
+		&self,
+		outside: &mut OutsideTx,
+		event: &Event,
+		lists: bool,
+	) -> Result<bool> {
+		Access::scoped(outside, &self.store, &self.identity, async |access| {
+			access.lists = lists;
+			aidash_application::authorization::stream::can_emit(
+				&mut crate::bootstrap::run_visibility_scope(access),
+				event,
+			)
+			.await
+			.map_err(Into::into)
+		})
 		.await
-		.map_err(Into::into);
-		access.finish(result).await
 	}
 }
 
@@ -610,10 +712,6 @@ fn read_block_reason(
 		ReadBlock::Source { kind, .. } | ReadBlock::Removed { kind, .. } => {
 			RunReadsBlock::Source { source: kind }
 		}
-		// Named by kind only: the fact's sources are not this reader's to hear about.
-		ReadBlock::Memory { .. } => RunReadsBlock::Source {
-			source: "Built-in Memory fact".into(),
-		},
 	}
 }
 
@@ -622,88 +720,90 @@ impl Threads {
 	/// routes all existing callers through direct admission.
 	pub async fn open_conducted(
 		&self,
+		outside: &mut OutsideTx,
 		title: &str,
 		request: &str,
 		node: Option<&aidash_domain::nodes::NodeName>,
 		policy: &crate::config::ScratchOperatorPolicy,
 	) -> Result<(Thread, Task)> {
-		let mut access = Access::begin(&self.store, &self.identity).await?;
-		if access
-			.snapshot
-			.bundle
-			.subjects
-			.get(&self.identity.subject)
-			.is_none_or(|s| s.kind != aidash_domain::policy::SubjectKind::User)
-		{
-			return access.finish(Err(crate::Error::Forbidden)).await;
-		}
-		let mut scope = crate::bootstrap::thread_mutations(&mut access, &self.store);
-		scope.scratch_policy = Some(policy);
-		let result = aidash_application::threads::mutations::open_conducted(
-			&mut scope, title, request, node,
-		)
+		Access::scoped(outside, &self.store, &self.identity, async |access| {
+			access.require_user()?;
+			let mut scope = crate::bootstrap::thread_mutations(access, &self.store);
+			scope.scratch_policy = Some(policy);
+			aidash_application::threads::mutations::open_conducted(
+				&mut scope,
+				title,
+				request,
+				node,
+				serde_json::json!({}),
+			)
+			.await
+			.map_err(Into::into)
+		})
 		.await
-		.map_err(Into::into);
-		access.finish(result).await
 	}
 }
 
 impl Threads {
 	pub async fn decide_reopen(
 		&self,
+		outside: &mut OutsideTx,
 		thread: Uuid,
 		message: Uuid,
 		decline_reason: Option<&str>,
 	) -> Result<()> {
-		let mut access = Access::begin(&self.store, &self.identity).await?;
-		let result = crate::apps::workspaces::repositories::conducted::decide_reopen(
-			&self.store,
-			&mut access,
-			thread,
-			message,
-			decline_reason,
-		)
-		.await;
-		access.finish(result).await
+		Access::scoped(outside, &self.store, &self.identity, async |access| {
+			crate::apps::workspaces::repositories::conducted::decide_reopen(
+				&self.store,
+				access,
+				thread,
+				message,
+				decline_reason,
+			)
+			.await
+		})
+		.await
 	}
 }
 
 impl Threads {
 	pub async fn request_references(
 		&self,
+		outside: &mut OutsideTx,
 		id: Uuid,
 	) -> Result<Vec<aidash_domain::threads::references::Reference>> {
-		let mut access = Access::begin(&self.store, &self.identity).await?;
-		let result =
-			crate::apps::workspaces::repositories::conducted::request_context(&mut access, id)
+		Access::scoped(outside, &self.store, &self.identity, async |access| {
+			crate::apps::workspaces::repositories::conducted::request_context(access, id)
 				.await
-				.map(|context| context.references);
-		access.finish(result).await
+				.map(|context| context.references)
+		})
+		.await
 	}
 }
 
 impl Threads {
 	pub(crate) async fn topology(
 		&self,
+		outside: &mut OutsideTx,
 		id: Uuid,
 	) -> Result<crate::apps::workspaces::repositories::topology::CardTopology> {
-		let mut access = Access::begin(&self.store, &self.identity).await?;
-		let result = crate::apps::workspaces::repositories::topology::read(&mut access, id).await;
-		access.finish(result).await
+		Access::scoped(outside, &self.store, &self.identity, async |access| {
+			crate::apps::workspaces::repositories::topology::read(access, id).await
+		})
+		.await
 	}
 	pub(crate) async fn card_detail(
 		&self,
+		outside: &mut OutsideTx,
 		id: Uuid,
 		events_before: Option<i64>,
 	) -> Result<crate::apps::workspaces::repositories::topology::ThreadDetail> {
-		let mut access = Access::begin(&self.store, &self.identity).await?;
-		access.lists = true;
-		access.read_lookups.preload_rows = true;
-		let result = async {
+		Access::scoped(outside, &self.store, &self.identity, async |access| {
+			access.lists = true;
+			access.read_lookups.preload_rows = true;
 			let snapshot = access.thread_snapshot_before(id, events_before).await?;
-			crate::apps::workspaces::repositories::topology::detail(&mut access, snapshot).await
-		}
-		.await;
-		access.finish(result).await
+			crate::apps::workspaces::repositories::topology::detail(access, snapshot).await
+		})
+		.await
 	}
 }

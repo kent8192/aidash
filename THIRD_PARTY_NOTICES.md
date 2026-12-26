@@ -36,13 +36,10 @@ engine, not a copy of its Python API.
 Files that contain adapted material:
 
 - `crates/aidash-domain/src/memory.rs`: memory unit, evidence and link contracts (lineage)
-- `crates/aidash-domain/src/memory/recall.rs`: four-arm fusion, graph and temporal recall (lineage)
-- `crates/aidash-domain/src/memory/graph.rs`: causal and semantic link creation (lineage)
 - `crates/aidash-domain/src/memory/extraction.rs`: batch-local link resolution (lineage)
 - `crates/aidash-domain/src/memory/consolidation.rs`: observation groups (lineage)
 - `crates/aidash-application/src/memory.rs`: retain, recall, consolidate, maintain and reflect (lineage)
 - `server/src/apps/knowledge/repositories/engine_jobs.rs`: durable consolidation jobs (lineage)
-- `server/src/apps/knowledge/repositories/engine_jobs/consolidation.rs`: observation regeneration (lineage)
 - `server/src/apps/knowledge/repositories/learning.rs`: Run learning candidates (lineage)
 - `server/src/apps/knowledge/services/memory_models.rs`: engine model calls (lineage)
 - `server/src/apps/knowledge/repositories/native_memory.rs`: canonical unit storage (lineage)
@@ -52,42 +49,19 @@ Files that contain adapted material:
 
 The revision and the file mapping come from
 `crates/aidash-domain/src/memory/UPSTREAM.md`. That file was added in
-`c7aec0ed4` (#125) and removed in `8d9465051`. Every Rust surface it mapped is
-listed above, and each one still exists at `68c27f135`. The notice at the
-pinned revision matches `third_party/hindsight/LICENSE` byte for byte.
+`c7aec0ed4` (#125) and removed in `8d9465051`. The original mapping was
+verified at `68c27f135`. The legacy engine retirement in `c99b2df7f` (#1981)
+deleted `crates/aidash-domain/src/memory/recall.rs` (four-arm fusion, graph and
+temporal recall), `crates/aidash-domain/src/memory/graph.rs` (causal and
+semantic link creation), and
+`server/src/apps/knowledge/repositories/engine_jobs/consolidation.rs`
+(observation regeneration). The remaining tracked files retain their MIT
+attribution above. The notice at the pinned revision matches
+`third_party/hindsight/LICENSE` byte for byte.
 
 The content search looked for "Hindsight" across the tree and found no further
 adapted material. The other matches name the `hindsight_rust` engine or label
 it in the UI.
-
-## gpt-oss
-
-- Source: <https://huggingface.co/openai/gpt-oss-120b>
-- Revision: `b5c939de8f754692c1647ca79fbf85e8c1e70f8a`
-- License: Apache-2.0, in [third_party/gpt-oss/LICENSE](third_party/gpt-oss/LICENSE)
-
-Files that contain upstream material:
-
-- `crates/aidash-domain/assets/token-encodings/o200k_base.json.zst`: the upstream `tokenizer.json`, compressed with zstd, which counts the `o200k_base` Token Encoding (copy)
-
-The server embeds the file and checks it against the SHA-256 of the upstream
-`tokenizer.json` at the pinned revision before it counts anything. The notice
-is the upstream `LICENSE` at the same revision.
-
-## Gemma 4
-
-- Source: <https://huggingface.co/google/gemma-4-E4B-it>
-- Revision: `ee0ef6023621cff504d758262d4e04895a5af4a2`
-- License: Apache-2.0, in [third_party/gemma-4/LICENSE](third_party/gemma-4/LICENSE)
-
-Files that contain upstream material:
-
-- `crates/aidash-domain/assets/token-encodings/gemma4.json.zst`: the upstream `tokenizer.json`, compressed with zstd, which counts the `gemma4` Token Encoding (copy)
-
-The server embeds the file and checks it against the SHA-256 of the upstream
-`tokenizer.json` at the pinned revision before it counts anything. The model
-card names its terms and links to them rather than shipping a notice file, so
-the notice is the text published at <https://www.apache.org/licenses/LICENSE-2.0.txt>.
 
 ## Simple Icons
 

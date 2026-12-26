@@ -75,8 +75,12 @@ pub struct ChannelAttachment {
 	/// The Image Description its uploader wrote for an image (#622).
 	#[field(field_type = "text", null = true)]
 	pub description: Option<String>,
+	/// The Deliverable this is a copy of, when a Task attached it (ADR 0253).
+	#[field(null = true)]
+	pub deliverable_id: Option<uuid::Uuid>,
 }
 
+use crate::apps::workspaces::repositories::lineage::outputs::hand_over_attachments_in;
 use crate::{Error, Result};
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
@@ -115,6 +119,20 @@ impl ChannelAttachment {
 			.next()
 			.map(Into::into))
 	}
+	/// Name the Deliverable that `id` is a copy of. Copies of the row keep it.
+	pub(crate) async fn set_deliverable_in(
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+		deliverable: aidash_domain::settlement::DeliverableId,
+	) -> Result<()> {
+		let (sql, values) = Query::update()
+			.table(Alias::new("channel_attachments"))
+			.value(Alias::new("deliverable_id"), deliverable.as_uuid())
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
+		Ok(())
+	}
 	pub(crate) async fn has_media_in(
 		tx: &mut dyn TransactionExecutor,
 		message: Uuid,
@@ -140,8 +158,13 @@ impl ChannelAttachment {
 			.all_with_executor(&mut *tx)
 			.await
 			.map_err(FrameworkError::from)?;
+		let Some(tenant) = attachments.first().map(|file| file.tenant.clone()) else {
+			return Ok(());
+		};
+		let mut copies = Vec::with_capacity(attachments.len());
 		for mut attachment in attachments {
 			attachment.id = Uuid::new_v4();
+			copies.push(attachment.id);
 			attachment.idempotency_key = attachment.id;
 			attachment.thread_id = destination.thread_id;
 			attachment.thread = ForeignKeyField::new();
@@ -152,7 +175,7 @@ impl ChannelAttachment {
 				.await
 				.map_err(FrameworkError::from)?;
 		}
-		Ok(())
+		hand_over_attachments_in(tx, &tenant, destination.thread_id, destination.id, &copies).await
 	}
 
 	/// Bind the previously verified local snapshots to the sender's private Thread.
@@ -163,15 +186,29 @@ impl ChannelAttachment {
 		ids: &[Uuid],
 		capacity: &aidash_domain::capacity::DeploymentCapacity,
 	) -> Result<Vec<Self>> {
-		let mut files = Self::objects()
-			.filter(Self::field_thread_id().eq(sender.thread_id))
-			.filter(Self::field_uploaded_by().eq(sender.sender.clone()))
-			.filter(Self::field_planned_completion().eq(Some(exchange)))
-			.filter(Self::field_id().is_in(ids.to_vec()))
-			.select_for_update()
-			.all_with_executor(&mut *tx)
-			.await
-			.map_err(FrameworkError::from)?;
+		let sorted = crate::database::lock_order::SortedIds::new(ids.iter().copied());
+		let query = Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("thread_id").eq(Expr::value(sender.thread_id)))
+			.and_where(Expr::col("uploaded_by").eq(Expr::value(&sender.sender)))
+			.and_where(Expr::col("planned_completion").eq(Expr::value(exchange)))
+			.and_where(Expr::col("id").is_in(sorted.iter().copied().map(Expr::value)))
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+			.to_owned();
+		let mut files = crate::database::lock_order::late::query_all_models::<Self>(
+			&mut *tx,
+			crate::database::lock_order::LockResource::ChannelAttachments,
+			sorted
+				.iter()
+				.copied()
+				.map(crate::database::lock_order::LockKey::Uuid)
+				.collect(),
+			crate::database::lock_order::LockMode::Update,
+			query,
+			Some("id"),
+		)
+		.await?;
 		if files.len() != ids.len()
 			|| files
 				.iter()
@@ -203,6 +240,7 @@ impl ChannelAttachment {
 			file.message_key = Some(sender.id);
 			file.position = position as i32;
 		}
+		hand_over_attachments_in(tx, &files[0].tenant, sender.thread_id, sender.id, ids).await?;
 		Ok(files)
 	}
 
@@ -216,9 +254,14 @@ impl ChannelAttachment {
 		destination: &aidash_domain::Message,
 		key: &str,
 	) -> Result<()> {
+		let Some(tenant) = files.first().map(|file| file.tenant.as_str()) else {
+			return Ok(());
+		};
+		let mut copies = Vec::with_capacity(files.len());
 		for file in files {
 			let mut file = file.clone();
 			file.id = Self::exchanged_id(file.id, key);
+			copies.push(file.id);
 			file.idempotency_key = file.id;
 			file.thread_id = destination.thread_id;
 			file.thread = ForeignKeyField::new();
@@ -229,7 +272,7 @@ impl ChannelAttachment {
 				.await
 				.map_err(FrameworkError::from)?;
 		}
-		Ok(())
+		hand_over_attachments_in(tx, tenant, destination.thread_id, destination.id, &copies).await
 	}
 
 	pub(crate) async fn stage_completion(
@@ -289,16 +332,29 @@ impl ChannelAttachment {
 				"Invalid Completion Message attachment count".into(),
 			));
 		}
-		let rows = Self::objects()
-			.filter(Self::field_thread_id().eq(thread))
-			.filter(Self::field_uploaded_by().eq(sender.to_owned()))
-			.filter(Self::field_planned_completion().eq(Some(message)))
-			.filter(Self::field_id().is_in(ids.to_vec()))
-			.order_by(&["id"])
-			.select_for_update()
-			.all_with_executor(&mut *tx)
-			.await
-			.map_err(FrameworkError::from)?;
+		let sorted = crate::database::lock_order::SortedIds::new(ids.iter().copied());
+		let query = Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+			.and_where(Expr::col("uploaded_by").eq(Expr::value(sender)))
+			.and_where(Expr::col("planned_completion").eq(Expr::value(message)))
+			.and_where(Expr::col("id").is_in(sorted.iter().copied().map(Expr::value)))
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+			.to_owned();
+		let rows = crate::database::lock_order::late::query_all_models::<Self>(
+			&mut *tx,
+			crate::database::lock_order::LockResource::ChannelAttachments,
+			sorted
+				.iter()
+				.copied()
+				.map(crate::database::lock_order::LockKey::Uuid)
+				.collect(),
+			crate::database::lock_order::LockMode::Update,
+			query,
+			Some("id"),
+		)
+		.await?;
 		if rows.len() != ids.len()
 			|| rows
 				.iter()
@@ -344,15 +400,28 @@ impl ChannelAttachment {
 		if ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len() {
 			return Err(Error::Invalid("attachment ids must be unique".into()));
 		}
-		let mut records = Self::objects()
-			.filter(Self::field_thread_id().eq(thread))
-			.filter(Self::field_uploaded_by().eq(principal.to_owned()))
-			.filter(Self::field_id().is_in(ids.to_vec()))
-			.order_by(&["id"])
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?;
+		let sorted = crate::database::lock_order::SortedIds::new(ids.iter().copied());
+		let query = Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+			.and_where(Expr::col("uploaded_by").eq(Expr::value(principal)))
+			.and_where(Expr::col("id").is_in(sorted.iter().copied().map(Expr::value)))
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+			.to_owned();
+		let mut records = crate::database::lock_order::late::query_all_models::<Self>(
+			tx,
+			crate::database::lock_order::LockResource::ChannelAttachments,
+			sorted
+				.iter()
+				.copied()
+				.map(crate::database::lock_order::LockKey::Uuid)
+				.collect(),
+			crate::database::lock_order::LockMode::Update,
+			query,
+			Some("id"),
+		)
+		.await?;
 		if records.len() != ids.len() {
 			return Err(Error::NotFound("attachment unavailable".into()));
 		}
@@ -430,6 +499,7 @@ impl crate::database::Record for ChannelAttachment {
 			message_key: row.try_get("message_id")?,
 			planned_completion: row.try_get("planned_completion")?,
 			description: row.try_get("description")?,
+			deliverable_id: row.try_get("deliverable_id")?,
 		})
 	}
 }

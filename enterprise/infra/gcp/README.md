@@ -105,7 +105,7 @@ trusted code. Production applies the checkout of the release source S, which the
 staged bundle was built from, after its `main` dispatcher and admission checks. Source images
 (`app`, `postgres`, `sandbox`) are built from an exact SHA
 in a separate job without cloud credentials, using trusted Dockerfiles. A
-`sandbox` source whose `runner/probe.py` does not emit the trusted Runner's
+`sandbox` source whose `runner/admission_probe.py` (legacy `runner/probe.py`) does not emit the trusted Runner's
 admission probe protocol is refused before it is built.
 Privileged images (`observer`, `control` for the Runner/guard/installer and
 `edge`) are built only from the trusted checkout, including for fork previews.

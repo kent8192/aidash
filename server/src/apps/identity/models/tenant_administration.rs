@@ -224,6 +224,19 @@ pub(crate) struct TenantAdministrator {
 	denial: Mutex<Option<(Evaluation, Decision)>>,
 }
 
+/// Keeps a refusal that a lock before the rows of whoever asks met, such as no
+/// live Tenant, until those rows are locked and checked (ADR 0256): a person
+/// without the authority must not learn it. Any other error ends the
+/// transaction at once.
+pub(crate) fn deferred<T>(result: Result<T>) -> Result<Result<T>> {
+	match result {
+		Err(error @ (Error::NotFound(_) | Error::Conflict(_) | Error::TenantDeleted)) => {
+			Ok(Err(error))
+		}
+		result => result.map(Ok),
+	}
+}
+
 impl TenantAdministrator {
 	pub(crate) fn new(
 		identity: SubjectIdentity,
@@ -232,7 +245,9 @@ impl TenantAdministrator {
 		node_id: String,
 		policy: Option<AccountPolicy>,
 	) -> Result<Self> {
-		let policy = policy.ok_or(Error::Forbidden)?;
+		let policy = policy.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		let restricted = policy.issuers.restricted_issuer(&identity.tenant);
 		Ok(Self {
 			identity,
@@ -428,6 +443,64 @@ impl TenantAdministrator {
 			.await
 	}
 
+	/// [`Self::lock`], with the Tenant row locked for a change of its settings.
+	pub(crate) async fn lock_settings(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		exclusive: bool,
+	) -> Result<Snapshot> {
+		let snapshot =
+			super::AuthorizationBundle::lock_snapshot(tx, self.tenant(), exclusive).await?;
+		crate::apps::identity::repositories::embedding_settings::lock_tenant(
+			tx,
+			self.tenant(),
+			crate::database::lock_order::LockMode::Update,
+		)
+		.await?;
+		self.identity
+			.lock_holder(tx, snapshot, Some(&self.policy))
+			.await
+	}
+
+	/// The first half of [`Self::lock`]: the Tenant's policy alone. A change
+	/// that locks more rows takes those that rank before this administrator's
+	/// credential next, and then calls [`Self::hold`] or [`Self::hold_change`]
+	/// (ADR 0256).
+	pub(crate) async fn lock_policy(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		exclusive: bool,
+	) -> Result<Snapshot> {
+		aidash_domain::policy::identifier(self.tenant())?;
+		super::AuthorizationBundle::lock_snapshot(tx, self.tenant(), exclusive).await
+	}
+
+	/// The second half of [`Self::lock`], under the policy already locked.
+	pub(crate) async fn hold(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		snapshot: Snapshot,
+	) -> Result<Snapshot> {
+		self.identity
+			.lock_holder(tx, snapshot, Some(&self.policy))
+			.await
+	}
+
+	/// The second half of [`Self::lock_change`], under the policy already locked.
+	pub(crate) async fn hold_change(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		snapshot: Snapshot,
+		exclusive: bool,
+		action: &str,
+	) -> Result<Snapshot> {
+		let snapshot = self.hold(tx, snapshot).await?;
+		if !exclusive && snapshot.bundle.may_allow(&self.identity.subject, action) {
+			return Err(Error::Conflict("authorization revision changed".into()));
+		}
+		Ok(snapshot)
+	}
+
 	/// Whether some policy could allow this subject `action`, read before an
 	/// Authority Change raises its flag. One that cannot takes the ordinary lock:
 	/// its check then refuses it, and the Tenant's work never waits for it (ADR 0121).
@@ -451,16 +524,8 @@ impl TenantAdministrator {
 		exclusive: bool,
 		action: &str,
 	) -> Result<Snapshot> {
-		let snapshot = self.lock(tx, exclusive).await?;
-		if !exclusive && snapshot.bundle.may_allow(&self.identity.subject, action) {
-			return Err(Error::Conflict("authorization revision changed".into()));
-		}
-		Ok(snapshot)
-	}
-
-	/// [`Self::lock`] for restoring this administrator's deleted Tenant.
-	pub(crate) async fn lock_deleted(&self, tx: &mut dyn TransactionExecutor) -> Result<Snapshot> {
-		self.identity.lock_deleted(tx, Some(&self.policy)).await
+		let snapshot = self.lock_policy(tx, exclusive).await?;
+		self.hold_change(tx, snapshot, exclusive, action).await
 	}
 
 	/// The issuer whose External Identities are restricted to this Tenant.
@@ -491,11 +556,38 @@ impl TenantAdministrator {
 		id: &str,
 		attributes: Value,
 	) -> Result<bool> {
+		let verdict = self.evaluate(snapshot, action, id, attributes);
+		let allowed = verdict.1.allowed;
+		self.append(tx, vec![verdict]).await?;
+		Ok(allowed)
+	}
+
+	/// Evaluates one action without failing on a denial or writing the audit,
+	/// which the caller does with [`Self::append`] after its last lock.
+	pub(crate) fn evaluate(
+		&self,
+		snapshot: &Snapshot,
+		action: &str,
+		id: &str,
+		attributes: Value,
+	) -> (Evaluation, Decision) {
 		let evaluation = self.evaluation(action, id, attributes);
 		let mut decision = snapshot.bundle.evaluate(&evaluation);
 		decision.revision = snapshot.revision;
-		AuthorizationDecision::append(tx, self.tenant(), &evaluation, &decision).await?;
-		Ok(decision.allowed)
+		(evaluation, decision)
+	}
+
+	/// Audits decisions. The audit cursor ranks after every other lock, so
+	/// this comes last in a transaction that writes anything else.
+	pub(crate) async fn append(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		decisions: Vec<(Evaluation, Decision)>,
+	) -> Result<()> {
+		for (evaluation, decision) in decisions {
+			AuthorizationDecision::append(tx, self.tenant(), &evaluation, &decision).await?;
+		}
+		Ok(())
 	}
 
 	/// Requires one action. A denial is kept for `record_denial`, because the
@@ -522,14 +614,14 @@ impl TenantAdministrator {
 		id: &str,
 		attributes: Value,
 	) -> Result<(Evaluation, Decision)> {
-		let evaluation = self.evaluation(action, id, attributes);
-		let mut decision = snapshot.bundle.evaluate(&evaluation);
-		decision.revision = snapshot.revision;
+		let (evaluation, decision) = self.evaluate(snapshot, action, id, attributes);
 		if decision.allowed {
 			return Ok((evaluation, decision));
 		}
 		*self.denial.lock().expect("denial lock") = Some((evaluation, decision));
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 
 	/// Commits a denial recorded by `require` after its transaction rolled back.
@@ -537,8 +629,8 @@ impl TenantAdministrator {
 		let Some((evaluation, decision)) = self.denial.lock().expect("denial lock").take() else {
 			return Ok(());
 		};
-		let mut tx = pool.begin(&self.scope()?).await?.into_executor().await?;
-		AuthorizationDecision::append(tx.as_mut(), self.tenant(), &evaluation, &decision).await?;
+		let mut tx = pool.begin_audit(&self.scope()?).await?;
+		AuthorizationDecision::append(&mut *tx, self.tenant(), &evaluation, &decision).await?;
 		tx.commit().await?;
 		Ok(())
 	}
@@ -589,7 +681,9 @@ impl TenantAdministrator {
 				)
 				.await?
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				));
 			}
 			crate::apps::execution::repositories::cache_report::read(tx, self.tenant(), filters)
 				.await
@@ -956,16 +1050,16 @@ impl TenantAdministrator {
 				return Err(Error::Conflict("authorization revision changed".into()));
 			}
 			if self.own_subjects(tx).await?.contains(&subject) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			}
-			self.require(
-				tx,
+			let (evaluation, decision) = self.authorize(
 				&snapshot,
 				rules::SUBJECT_GROUP_UPDATE,
 				&subject,
 				json!({"groups": input.groups}),
-			)
-			.await?;
+			)?;
 			if rules::replace_assignable_memberships(&mut snapshot.bundle, &subject, &input.groups)?
 			{
 				self.require_remaining_administrator(tx, &snapshot.bundle, None)
@@ -986,6 +1080,7 @@ impl TenantAdministrator {
 					)
 					.await?;
 			}
+			AuthorizationDecision::append(tx, self.tenant(), &evaluation, &decision).await?;
 			Ok(Membership {
 				groups: rules::memberships(&snapshot.bundle, &subject),
 				subject,

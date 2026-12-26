@@ -116,6 +116,11 @@ pub struct TerminalCause {
 	/// checks; lists and other Nodes never do.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub detail: Option<String>,
+	/// The boundary the failure came from, kept typed so the settlement can
+	/// tell whether the same Goal may run again (#1736). Lists and other Nodes
+	/// never see it here.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub failure: Option<crate::settlement::BoundaryFailure>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
@@ -165,6 +170,7 @@ impl TerminalCause {
 			kind,
 			message: None,
 			detail: None,
+			failure: None,
 		}
 	}
 
@@ -173,6 +179,22 @@ impl TerminalCause {
 		Self {
 			detail: Some(detail.into()),
 			..Self::new(kind)
+		}
+	}
+
+	/// The same cause, naming the boundary its failure came from. Readers of a
+	/// Run see its causes, so every refusal is recorded alike and the reason
+	/// for it stays in the logs (ADR 0120).
+	pub fn from_boundary(self, failure: crate::settlement::BoundaryFailure) -> Self {
+		use crate::settlement::{BoundaryFailure, ForbiddenReason};
+		Self {
+			failure: Some(match failure {
+				BoundaryFailure::Authority(_) => {
+					BoundaryFailure::Authority(ForbiddenReason::PolicyDenied)
+				}
+				other => other,
+			}),
+			..self
 		}
 	}
 
@@ -236,6 +258,18 @@ impl RunCauses {
 		}
 		listed.unrecorded_calls.clear();
 		listed
+	}
+
+	/// The same causes without their texts, for a Run whose journal is erased.
+	/// The kinds, the Completion Message and the typed failure hold none.
+	pub fn erase(&mut self) {
+		if let Some(wait) = &mut self.current_wait {
+			wait.detail = "[erased]".into();
+		}
+		if let Some(cause) = &mut self.terminal_cause {
+			cause.detail = None;
+		}
+		self.unrecorded_calls.clear();
 	}
 
 	/// Why the Run waits now, in its own words.

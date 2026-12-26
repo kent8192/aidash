@@ -67,7 +67,9 @@ pub async fn request(
 	let destination = request.target.allow_target();
 	let target = resource(scope, &request.target, run.id);
 	let direct = match ordinary(scope, &target, SAMPLE_UNAPPROVED) {
-		Err(Error::Forbidden) => return Ok(ToolCallApproval::Refused(Refusal::Forbidden)),
+		Err(Error::ForbiddenBecause(_)) => {
+			return Ok(ToolCallApproval::Refused(Refusal::Forbidden));
+		}
 		other => other?,
 	};
 	let grant = scope.grants(run.id).await?.into_iter().find(|grant| {
@@ -99,7 +101,7 @@ pub async fn request(
 	let mut data = json!({"run_id":run.id,"agent_id":run.agent_id,"agent_version":run.agent_version,
 		"requester":scope.principal(),"credential_id":scope.credential(),"subjects":scope.subjects(),
 		"targets":[destination],"action":SAMPLE_UNAPPROVED,"operation":"sampling/createMessage",
-		"sampling_target":request.target,"sampling":request.request,"include_context":"none",
+		"created_at":Utc::now(),"sampling_target":request.target,"sampling":request.request,"include_context":"none",
 		"digest":digest,"invocation_key":request.key,"policy_revision":scope.policy_revision(),
 		"approver":given,"grant_id":grant.map(|grant| grant.id),"ordinary":direct});
 	advice.record(&mut data);

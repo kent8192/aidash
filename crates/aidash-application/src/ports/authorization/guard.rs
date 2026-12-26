@@ -16,7 +16,9 @@ pub trait UseRecheckScope: Send {
 	async fn catalog(&mut self, reference: &EntityRef, action: &str) -> Result<Entry>;
 	/// Existence and current Catalog Approval, independent of subject policy.
 	async fn reference_embedding_available(&mut self, _reference: &EntityRef) -> Result<bool> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// [`Self::catalog`] for a closure definition that only the closure agents
 	/// `users` use directly, so its Catalog Approval restriction applies to them.
@@ -39,6 +41,13 @@ pub trait UseRecheckScope: Send {
 		Err(crate::Error::Invalid(
 			"Run has no admitted Binding snapshot".into(),
 		))
+	}
+	/// Pinned External Agent seat snapshot when the Run executes directly over ACP (ADR 0252).
+	async fn external_agent_seat(
+		&mut self,
+		_: &RunMetadata,
+	) -> Result<Option<aidash_domain::external_agent::ExternalAgentSnapshot>> {
+		Ok(None)
 	}
 }
 /// Why [`RunGuardScope::run_visible`] refused a Run, named by the check that refused.

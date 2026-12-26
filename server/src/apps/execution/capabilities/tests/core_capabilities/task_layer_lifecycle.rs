@@ -452,8 +452,14 @@ async fn restart_runner(c: &CoreFixture, profile_dir: &Path) {
 			let log = std::fs::read_to_string(&log_path).unwrap_or_default();
 			panic!("restarted Runner PID {new_pid} exited early ({status}):\n{log}");
 		}
-		let v1 = runner.request("GET", "/v1/health", None).await;
-		let v3 = runner.request("GET", "/v3/health", None).await;
+		let (v1, v3) = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| {
+				let v1 = runner.request(outside, "GET", "/v1/health", None).await;
+				let v3 = runner.request(outside, "GET", "/v3/health", None).await;
+				(v1, v3)
+			},
+		))
+		.await;
 		if let (Ok(v1), Ok(v3)) = (&v1, &v3)
 			&& v1["verified"] == true
 			&& v1["python_verified"] == true

@@ -73,17 +73,21 @@ async fn approve(p: &Pair, reference: &EntityRef, revision: i64, enabled: bool) 
 	let authorization = aidash_server::authorization::Authorization {
 		pool: p.b.store.pool.clone(),
 	};
-	authorization
-		.set_catalog(
-			"acme",
-			&aidash_domain::nodes::NodeName::derived("acme"),
-			reference,
-			revision,
-			enabled,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&aidash_domain::nodes::NodeName::derived("acme"),
+				reference,
+				revision,
+				enabled,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 }
 
 async fn register_source(p: &Pair, id: &str, source: &Value) -> EntityRef {
@@ -189,7 +193,7 @@ pub(super) async fn read_result(p: &Pair, round: usize) -> Value {
 	for _ in 0..20 {
 		let run = p.run().await;
 		if let Some(found) = result(&run, round) {
-			return found;
+			return super::common::tool_receipt(&found);
 		}
 		assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.causes);
 		assert!(!run.phase().is_terminal(), "{:?}", run.causes);
@@ -198,11 +202,13 @@ pub(super) async fn read_result(p: &Pair, round: usize) -> Value {
 	panic!("tool result not recorded: {:?}", p.run().await);
 }
 
-fn assert_unavailable(result: &Value, message: &str) {
-	assert_eq!(result["status"], "blocked", "{result}");
-	assert_eq!(
-		result["error"],
-		json!({"code":"NOT_FOUND","message":message,"retryable":false}),
+/// `result` is the stored error of a resource that does not exist, which quotes nothing.
+fn assert_unavailable(result: &Value) {
+	assert_eq!(result["error"]["code"], "not_found", "{result}");
+	assert!(
+		result["error"]["quotes"]
+			.as_array()
+			.is_none_or(Vec::is_empty),
 		"{result}"
 	);
 }
@@ -306,7 +312,7 @@ async fn remote_librarian_reads_only_its_pinned_references_and_stops_on_withdraw
 	let read = read_result(&p, 2).await;
 	assert_eq!(read["content"], "receiver-only index");
 	for round in [3, 4] {
-		assert_unavailable(&read_result(&p, round).await, "file unavailable");
+		assert_unavailable(&read_result(&p, round).await);
 	}
 
 	let inferences = p.requests.lock().await.len();
@@ -383,7 +389,7 @@ async fn a_remote_legacy_run_lists_and_loads_only_its_bound_skill(
 	assert_eq!(sourced[0]["skill_id"], json!(skill.skill_id));
 	let loaded = read_result(&p, 2).await;
 	assert_eq!(loaded["content"], skill.instructions);
-	assert_unavailable(&read_result(&p, 3).await, "skill unavailable");
+	assert_unavailable(&read_result(&p, 3).await);
 	p.close().await;
 }
 
@@ -495,21 +501,52 @@ async fn a_list_holder_can_answer_a_real_remote_tool_ask(
 	assert_eq!(status, 409, "{stale}");
 	// Each side's resume must respect a pause imposed by a person or a Safety Stop.
 	for source in ["tenant", "deployment_administrator"] {
-		sqlx::query("UPDATE task_executions SET control_source = $1 WHERE id = $2")
-			.bind(source)
-			.bind(p.admission)
-			.execute(p.b.store.pool.fixture_driver())
-			.await
-			.unwrap();
+		let mut tx = p.b.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				p.admission,
+			)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(reinhardt::query::Alias::new("control_source"), source)
+					.and_where(
+						reinhardt::query::Expr::col("id")
+							.eq(reinhardt::query::Expr::value(p.admission)),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 		let (status, refused) = administrator.send("POST", &answer, response.clone()).await;
 		assert_eq!(status, 409, "{source}: {refused}");
 		assert_eq!(p.run().await.control.as_str(), "PAUSED");
 	}
-	sqlx::query("UPDATE task_executions SET control_source = 'system' WHERE id = $1")
-		.bind(p.admission)
-		.execute(p.b.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = p.b.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			p.admission,
+		)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("control_source"), "system")
+				.and_where(
+					reinhardt::query::Expr::col("id")
+						.eq(reinhardt::query::Expr::value(p.admission)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 
 	let policy = if home {
 		&p.source_policy
@@ -687,16 +724,22 @@ async fn the_home_checks_its_request_before_staging_a_message_without_a_delegati
 				.await
 				.unwrap()
 				.thread_id;
-		sqlx::query(
-			&Query::update()
-				.table(Alias::new("threads"))
-				.value_expr(Alias::new("incoming_admission"), Expr::value(run))
-				.and_where(Expr::col("id").eq(Expr::value(thread)))
-				.to_string(PostgresQueryBuilder),
+		let mut tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::Threads,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(thread)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value_expr(Alias::new("incoming_admission"), Expr::value(run))
+					.and_where(Expr::col("id").eq(Expr::value(thread)));
+			},
 		)
-		.execute(home)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
 	}
 	let path = "/federation/v0.1/scoped/execution/deliveries/commit";
 	let (status, committed) =
@@ -884,9 +927,13 @@ async fn completion_attachment_retries_keep_one_planned_file_for_the_admitted_me
 	changed["data"] = json!(STANDARD.encode(vec![0; bytes.len()]));
 	let (status, body) = send("chunks", changed).await;
 	assert_eq!(status, 409, "{body}");
-	let (status, replayed) = send("chunks", chunk).await;
+	let (status, replayed) = send("chunks", chunk.clone()).await;
 	assert_eq!(status, 200, "{replayed}");
 	assert_eq!(replayed, first);
+	let mut unsupported = chunk.clone();
+	unsupported["tool"] = json!("web_search");
+	let (status, body) = send("chunks", unsupported).await;
+	assert_eq!(status, 400, "{body}");
 	let (status, stored) = send("commit", open.clone()).await;
 	assert_eq!(status, 200, "{stored}");
 	assert_eq!(stored["state"], "committed");

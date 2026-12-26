@@ -291,6 +291,105 @@ async fn a_patch_changes_the_scratch_space_through_the_runner(#[future] pod: Pod
 	p.close().await;
 }
 
+/// A patch that never reached the helper has no receipt. On the same volume the
+/// retry applies it under the claim the first attempt recorded (#2188).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_patch_that_never_reached_the_helper_is_applied_on_retry(#[future] pod: Pod) {
+	let p = pod.await;
+	let run = p.admit().await;
+	let path = format!("/api/executions/{}/patch", run.id);
+	let input = json!({
+		"idempotency_key":Uuid::new_v4(),
+		"patch":"*** Begin Patch\n*** Add File: added.txt\n+patched line\n*** End Patch",
+	});
+	p.runner.lock().patch_request_lost = true;
+	let (status, lost) = p.post(&path, input.clone()).await;
+	assert_eq!(status, 409, "{lost}");
+	assert_eq!(p.runner.lock().applied_patches, 0);
+
+	let (status, patched) = p.post(&path, input).await;
+
+	assert_eq!(status, 200, "{patched}");
+	assert_eq!(patched["changed"], json!(["added.txt"]));
+	assert_eq!(p.runner.lock().files["added.txt"], b"patched line\n");
+	assert_eq!(p.runner.lock().applied_patches, 1);
+	let patches = p.runner.bodies("/v2/files/patch");
+	assert!(
+		patches
+			.iter()
+			.all(|body| body["claim_id"] == patches[0]["claim_id"]),
+		"{patches:?}"
+	);
+	p.close().await;
+}
+
+/// What happened to the volume after a patch whose reply was lost.
+#[derive(Debug, PartialEq)]
+enum Aftermath {
+	/// A new volume, restored from a checkpoint: files and no receipts.
+	Restored,
+	/// A Thread wipe: the same claim and receipts, without the files.
+	Wiped,
+	/// The helper stopped between saving the receipt and finishing.
+	StoppedMidway,
+}
+
+/// A patch whose reply was lost is never sent to a volume it was not claimed
+/// for, and a receipt is not replayed for files that a wipe removed (#2188).
+/// The helper that stopped midway is answered too. All reach the caller instead
+/// of an Outage Wait.
+#[rstest::rstest]
+#[case::restored_volume(Aftermath::Restored, "SCRATCH_VOLUME_CHANGED")]
+#[case::wiped_volume(Aftermath::Wiped, "SCRATCH_VOLUME_CHANGED")]
+#[case::helper_stopped_midway(Aftermath::StoppedMidway, "PATCH_OUTCOME_UNCERTAIN")]
+#[tokio::test]
+async fn a_patch_without_an_answer_is_returned_to_the_caller(
+	#[future] pod: Pod,
+	#[case] aftermath: Aftermath,
+	#[case] expected: &str,
+) {
+	let stops_midway = aftermath == Aftermath::StoppedMidway;
+	let p = pod.await;
+	let run = p.admit().await;
+	let path = format!("/api/executions/{}/patch", run.id);
+	let input = json!({
+		"idempotency_key":Uuid::new_v4(),
+		"patch":"*** Begin Patch\n*** Add File: added.txt\n+patched line\n*** End Patch",
+	});
+	{
+		let mut runner = p.runner.lock();
+		runner.patch_reply_lost = !stops_midway;
+		runner.patch_stops_midway = stops_midway;
+	}
+	let (status, lost) = p.post(&path, input.clone()).await;
+	assert_eq!(status, 409, "{lost}");
+	assert_eq!(lost["error"]["code"], "FILE_HELPER_FAILED");
+	{
+		let mut runner = p.runner.lock();
+		match aftermath {
+			Aftermath::Restored => {
+				for claim in runner.claims.values_mut() {
+					*claim = "claim-restored".into();
+				}
+				runner.patch_receipts.clear();
+			}
+			Aftermath::Wiped => {
+				runner.clears += 1;
+				runner.files.clear();
+			}
+			Aftermath::StoppedMidway => {}
+		}
+	}
+
+	let (status, answered) = p.post(&path, input).await;
+
+	assert_eq!(status, 409, "{answered}");
+	assert_eq!(answered["error"]["code"], expected, "{answered}");
+	assert_eq!(p.runner.lock().applied_patches, usize::from(!stops_midway));
+	p.close().await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
@@ -314,20 +413,24 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 	assert_eq!(status, 201, "{sibling}");
 	let sibling_name =
 		aidash_domain::nodes::NodeName::parse(sibling["name"].as_str().unwrap()).unwrap();
-	aidash_server::authorization::Authorization {
-		pool: p.f.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&sibling_name,
-		&aidash_domain::registry::EntityRef {
-			id: "research".into(),
-			version: "1.1.0".into(),
-		},
-		0,
-		true,
-		"fixture",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: p.f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&sibling_name,
+			&aidash_domain::registry::EntityRef {
+				id: "research".into(),
+				version: "1.1.0".into(),
+			},
+			0,
+			true,
+			"fixture",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let sibling_address = sibling["address"].clone();
@@ -391,6 +494,16 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			json!({"instruction":"Ask each spoke for its file."}),
 		),
 	]);
+	let conductor_id = aidash_domain::tool::conductor::ID;
+	let discovery = participant_tool_result(&p, &harness, conductor_id, "agent_discover", 0).await;
+	assert!(
+		discovery["agents"].as_array().is_some_and(|agents| agents
+			.iter()
+			.any(|a| a["entity"]["id"] == "research" && a["node_id"] == sibling_address)),
+		"{discovery}"
+	);
+	let applied = participant_tool_result(&p, &harness, conductor_id, "topology_apply", 0).await;
+	assert_eq!(applied["revision"], 1, "{applied}");
 	let advance = |test: fn(&[aidash_server::domain::Run]) -> bool| {
 		let harness = &harness;
 		let store = &p.f.store;
@@ -479,9 +592,15 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			"work_return",
 			json!({"content":format!("Here is {filename}."),"files":[filename]}),
 		);
+		p.runner.script_for("hub", [ask]);
 		p.runner
-			.script(std::iter::once(ask).chain(shell).chain([response]));
-		let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+			.script_for(seat, shell.into_iter().chain([response]));
+		// Each scripted call is a separate step. Bound the wait for each
+		// one, including the final delivery. Background polls cannot
+		// extend this deadline because they consume no scripted reply.
+		let remaining = || p.runner.remaining_replies("hub") + p.runner.remaining_replies(seat);
+		let mut pending = remaining();
+		let mut deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 		let (attachment, sha256, thread): (Uuid, String, String) = loop {
 			let found = sqlx::query_as(
 				"SELECT a.id, a.sha256, t.title FROM channel_attachments a JOIN run_inputs i ON i.message_id = a.message_id JOIN threads t ON t.id = a.thread_id WHERE i.run_id = $1 AND a.filename = $2",
@@ -494,10 +613,31 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			if let Some(found) = found {
 				break found;
 			}
-			assert!(
-				tokio::time::Instant::now() < deadline,
-				"The hub did not receive {filename}."
-			);
+			let left = remaining();
+			if left < pending {
+				pending = left;
+				deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+			}
+			if tokio::time::Instant::now() >= deadline {
+				let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
+				panic!(
+					"The hub did not receive {filename} ({pending} replies left): {:?}",
+					runs.iter()
+						.filter(|r| r.agent_id != conductor_id)
+						.map(|run| (
+							&run.agent_id,
+							run.phase(),
+							&run.control,
+							run.recovery.team_wait,
+							&run.causes,
+							tool_results(run)
+								.into_iter()
+								.filter(|(name, _)| name != "task_wait")
+								.collect::<Vec<_>>()
+						))
+						.collect::<Vec<_>>()
+				);
+			}
 			if !harness.worker_once().await.unwrap() {
 				tokio::time::sleep(Duration::from_millis(30)).await;
 			}
@@ -505,20 +645,26 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 		assert_eq!(thread, format!("{seat}-file"));
 		assert_eq!(sha256, aidash_server::capabilities::objects::digest(bytes));
 		let path = format!("threads/{hub_thread}/{filename}");
-		p.runner.script([call(
-			"attachment_copy",
-			json!({
-				"id":attachment,"idempotency_key":Uuid::new_v4(),"path":path
-			}),
-		)]);
+		p.runner.script_for(
+			"hub",
+			[call(
+				"attachment_copy",
+				json!({
+					"id":attachment,"idempotency_key":Uuid::new_v4(),"path":path
+				}),
+			)],
+		);
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 		while !p.runner.lock().files.contains_key(&path) {
 			if tokio::time::Instant::now() >= deadline {
 				let run = p.f.store.run(&TEST_FIXTURE, hub_run).await.unwrap();
 				panic!(
-					"The hub did not import {filename}. Phase: {:?}. Last tool: {:?}",
+					"The hub did not import {filename}. Phase: {:?}. Tools: {:?}",
 					run.phase(),
-					tool_results(&run).last()
+					tool_results(&run)
+						.into_iter()
+						.filter(|(tool, _)| tool != "task_wait")
+						.collect::<Vec<_>>()
 				);
 			}
 			if !harness.worker_once().await.unwrap() {
@@ -615,6 +761,179 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			tokio::time::sleep(Duration::from_millis(100)).await;
 		}
 	}
+	p.close().await;
+}
+
+/// #1344 end to end (ADR 0253 Section 6): the Conductor checks a member's file
+/// after the member returned it, and the member's Task Pod has moved by then.
+/// The persisted call ends with its reason after one Runner call, and the
+/// Conductor completes from the attachment that was already published.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_conductor_completes_from_the_published_file_when_its_last_search_meets_a_moved_pod(
+	#[future] pod: Pod,
+) {
+	let p = pod.await;
+	let capabilities = CapabilityWorker::start(&p);
+	let address =
+		aidash_domain::nodes::NodeAddress::derived(p.f.config.deployment.as_str(), "acme");
+	let mut policy = serde_json::from_value(p.policy.clone()).unwrap();
+	aidash_application::registry::system::install_subjects(&mut policy, &address);
+	common::replace_policy(&p.f.store, "acme", json!(policy)).await;
+	p.runner
+		.lock()
+		.files
+		.insert("report.txt".into(), b"settled numbers".to_vec());
+	let opened = common::expect(
+		p.post(
+			"/api/threads",
+			json!({
+				"request":"Write the report.",
+				"node":address.node,
+				"task_model":{"model":{"id":"model","version":"1.0.0"}}
+			}),
+		)
+		.await,
+		200,
+	);
+	let root: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
+	let harness = aidash_server::harness::Harness {
+		federation: p.f.clone(),
+	};
+	let conductor = aidash_domain::tool::conductor::ID;
+	p.runner
+		.script([call("capability_search", json!({"query":"file_search"}))]);
+	let found = participant_tool_result(&p, &harness, conductor, "capability_search", 0).await;
+	let search = found["results"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|entry| entry["alias"] == "file_search")
+		.unwrap_or_else(|| panic!("file_search missing from {found}"));
+	let doc = json!({
+		"participants":[{"id":"writer","agent":"research@1.1.0","why":"Writes the report"}],
+		"threads":[],
+		"entry_points":["writer"],"exit_points":["writer"],"why_entry_exit":"One writer"
+	});
+	p.runner.script([
+		call(
+			"capability_load",
+			json!({"alias":search["alias"],"digest":search["digest"]}),
+		),
+		call("goal_propose", json!({"goal":"Write the report."})),
+		call("topology_apply", json!({"document":doc.to_string()})),
+		call("work_handoff", json!({"instruction":"Write report.txt."})),
+		call("file_read", json!({"path":"report.txt","max_bytes":64})),
+	]);
+
+	// The writer's Pod is placed and running. From here on nothing but this
+	// test moves it.
+	let read = participant_tool_result(&p, &harness, "research", "file_read", 0).await;
+	assert_eq!(read["content"], "settled numbers", "{read}");
+	let placement = p.runner.bodies("/v2/files/read").pop().unwrap()["placement"].clone();
+	wait_until_running(&p, &placement).await;
+	capabilities.stop().await;
+	let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
+	let lead = runs
+		.iter()
+		.find(|run| run.thread_id == root && run.agent_id == conductor)
+		.expect("root Conductor")
+		.id;
+	let writer = runs
+		.iter()
+		.find(|run| run.agent_id == "research")
+		.expect("the writer's Run")
+		.task_id;
+	assert_eq!(placement["task_id"], writer.to_string());
+
+	// The writer returns the file, so the Conductor holds a published copy.
+	p.runner.script([call(
+		"work_return",
+		json!({"content":"The report is ready.","files":["report.txt"]}),
+	)]);
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+	let (attachment, sha256): (Uuid, String) = loop {
+		let published = sqlx::query_as(
+			"SELECT a.id, a.sha256 FROM channel_attachments a JOIN run_inputs i ON i.message_id = a.message_id WHERE i.run_id = $1 AND a.filename = 'report.txt'",
+		)
+		.bind(lead)
+		.fetch_optional(p.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		if let Some(published) = published {
+			break published;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the Conductor did not receive the report"
+		);
+		if !harness.worker_once().await.unwrap() {
+			tokio::time::sleep(Duration::from_millis(30)).await;
+		}
+	};
+	assert_eq!(
+		sha256,
+		aidash_server::capabilities::objects::digest(b"settled numbers")
+	);
+
+	// The Runner holds a newer generation of that Pod than the server knows.
+	{
+		let mut runner = p.runner.lock();
+		let held = runner
+			.pods
+			.get_mut(placement["pod_id"].as_str().unwrap())
+			.expect("the writer's Pod");
+		held["generation"] = json!(placement["pod_generation"].as_i64().unwrap() + 1);
+	}
+	let ensured = p.runner.calls("/v2/pods/ensure");
+	p.runner.script([call(
+		"file_search",
+		json!({"scope":"scratch","mode":"literal","query":"settled","task":writer}),
+	)]);
+	let refused = participant_tool_result(&p, &harness, conductor, "file_search", 0).await;
+	assert!(
+		refused["error"]
+			.as_str()
+			.is_some_and(|text| text.contains("STALE_TASK_POD_READ")),
+		"{refused}"
+	);
+	assert_eq!(p.runner.calls("/v2/files/search"), 1, "no second attempt");
+	assert_eq!(
+		p.runner.calls("/v2/pods/ensure"),
+		ensured,
+		"a check of another Task never places its Pod"
+	);
+	let journal: Vec<(String, Option<Value>)> = sqlx::query_as(
+		"SELECT status, result FROM invocations WHERE run_id = $1 AND tool = 'file_search'",
+	)
+	.bind(lead)
+	.fetch_all(p.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let [(status, result)] = journal.as_slice() else {
+		panic!("one persisted call: {journal:?}");
+	};
+	assert_eq!(status, "COMPLETED", "{result:?}");
+
+	// It goes on with the copy it was given and completes the Goal.
+	p.runner.script([call(
+		"thread_read",
+		json!({"kind":"attachment","id":attachment}),
+	)]);
+	let copy = participant_tool_result(&p, &harness, conductor, "thread_read", 0).await;
+	assert!(copy.to_string().contains("report.txt"), "{copy}");
+	p.runner.script([
+		json!({"role":"assistant","content":"The report is ready."}),
+		json!({"role":"assistant","content":r#"{"verdict":"met","reason":"The report was returned."}"#}),
+	]);
+	let ended = p.drive(lead).await;
+	assert_eq!(
+		ended.phase(),
+		aidash_domain::RunPhase::Completed,
+		"{:?}",
+		ended.causes
+	);
+	assert_eq!(p.runner.calls("/v2/files/search"), 1);
 	p.close().await;
 }
 

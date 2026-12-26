@@ -5,20 +5,47 @@ mod migration;
 
 use super::work_queue::{QueueItemRecord, QueueItemStatus};
 use super::{BackPass, LoopControl, Pair, ParticipantKind, Topology, Wake};
+use crate::agent_result::{HostNotice, NoticeText, Said, TeamNotice, Writer};
 use crate::federation::execution::node_handoff::ConfirmedInput;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The scope is the issuing Run or, for host commands, the Card trace.
+pub fn ask_request_id(scope: uuid::Uuid, operation: &str) -> String {
+	format!(
+		"req-{}",
+		uuid::Uuid::new_v5(&scope, format!("ask:{operation}").as_bytes()).simple()
+	)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Work {
 	pieces: Vec<Piece>,
 	waiting: BTreeSet<String>,
-	answers: BTreeMap<String, Vec<String>>,
+	answers: BTreeMap<String, Vec<NoticeText>>,
 	/// Moves of each holder's delivered work. A turn-end reminder counts
 	/// only against one delivery of the held pieces (ADR 0216).
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	revisions: BTreeMap<String, u64>,
+	/// Texts handed to External Agent seats so far, for [`Piece::release`].
+	#[serde(default, skip_serializing_if = "is_zero")]
+	releases: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+	*value == 0
+}
+
+impl Work {
+	/// Every text that this work carries. An empty one says that the holder has
+	/// already received it, so a caller must not fill it.
+	pub(crate) fn texts_mut(&mut self) -> impl Iterator<Item = &mut NoticeText> {
+		self.pieces
+			.iter_mut()
+			.flat_map(|piece| piece.message.iter_mut().chain(piece.given.as_mut()))
+			.chain(self.answers.values_mut().flatten())
+	}
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,10 +74,102 @@ struct Piece {
 	#[serde(default)]
 	ask_thread: Option<String>,
 	rounds: BTreeMap<String, u64>,
-	message: String,
+	/// What waits for the holder, and empty once delivered: the words that hand the work
+	/// over, with what Aidash says about them.
+	message: Vec<NoticeText>,
+	/// The delivered text, kept for an External Agent seat only. A replacement Run
+	/// of that seat has no tool to read what its predecessor was sent (ADR 0252).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	given: Option<NoticeText>,
+	/// The Run that wrote `message`, or `None` when the host did. The text can wait at
+	/// a join or be sent again, and its reads must stay with that Run (ADR 0221).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	posted_by: Option<uuid::Uuid>,
+	/// Which release of this `Work` handed the piece to its holder, for an External Agent
+	/// seat and for every result of a Work Queue item. The [`Notice`] names it, because
+	/// an unrelated post can have the same text, and another notice can still be held.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	release: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PieceOrigin<'a> {
+	Handoff,
+	Ask {
+		asker: &'a str,
+		thread: Option<&'a str>,
+		request_id: Option<&'a str>,
+	},
+}
+impl PieceOrigin<'_> {
+	pub fn render(self, body: &str) -> String {
+		match self {
+			Self::Ask {
+				request_id: Some(id),
+				..
+			} => format!("[request_id: {id}]\n{body}"),
+			_ => body.to_owned(),
+		}
+	}
+}
 impl Piece {
+	fn origin(&self) -> PieceOrigin<'_> {
+		match &self.asker {
+			Some(asker) => PieceOrigin::Ask {
+				asker,
+				thread: self.ask_thread.as_deref(),
+				request_id: self.request_id.as_deref(),
+			},
+			None => PieceOrigin::Handoff,
+		}
+	}
+	/// The one text this piece delivers, labelled with its Ask and its result reference.
+	fn take_delivery(&mut self, keep: bool) -> NoticeText {
+		let mut aidash = Vec::new();
+		if let PieceOrigin::Ask {
+			request_id: Some(id),
+			..
+		} = self.origin()
+		{
+			aidash.push(HostNotice::Team(TeamNotice::AskRequest {
+				request_id: id.to_owned(),
+			}));
+		}
+		if let Some(delivery) = self.delivery {
+			aidash.push(HostNotice::Team(TeamNotice::ResultReference { delivery }));
+		}
+		let mut words = Vec::new();
+		for part in std::mem::take(&mut self.message) {
+			match part {
+				NoticeText::Words(said) => words.push(said),
+				NoticeText::Aidash(notice) => aidash.push(*notice),
+				NoticeText::Work {
+					aidash: said,
+					words: text,
+				} => {
+					aidash.extend(said);
+					words.extend(text);
+				}
+			}
+		}
+		// Words that no notice labels stay one text while one writer wrote them
+		// all; otherwise each keeps its own writer.
+		let mixed = words.windows(2).any(|pair| pair[0].by != pair[1].by);
+		let text = if aidash.is_empty() && !mixed {
+			let by = words.first().map_or(Writer::Unrecorded, |first| first.by);
+			let text = words
+				.into_iter()
+				.map(|said| said.text)
+				.collect::<Vec<_>>()
+				.join("\n\n");
+			NoticeText::Words(Said { by, text })
+		} else {
+			NoticeText::Work { aidash, words }
+		};
+		self.given = keep.then(|| text.clone());
+		text
+	}
+
 	/// Delivered work a Node notice can bind, as in `Work::bind_node`.
 	fn ready_for_node(&self, seat: &str, queued: Option<&str>) -> bool {
 		self.holder == seat
@@ -60,7 +179,101 @@ impl Piece {
 	}
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadyReplyTargets {
+	Empty,
+	/// No Ask carries the supplied ID, and the ready Asks are plain ones,
+	/// which have no ID to copy.
+	Unkeyed,
+	One,
+	Multiple,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReplyRefusal {
+	Stale,
+	Unknown,
+	Unkeyed,
+	Ambiguous,
+}
+impl ReplyRefusal {
+	pub fn message(&self) -> &'static str {
+		match self {
+			Self::Stale => "No matching handoff is ready for this return.",
+			Self::Unknown => {
+				"No matching request is ready for this return. Check the request_id of the current ask_request notice. Copy only its identifier into request_id and retry work_return with question set to null. Each new Ask has its own identifier."
+			}
+			Self::Unkeyed => {
+				"The request waiting for this reply has no request ID. Retry work_return with both request_id and question set to null."
+			}
+			Self::Ambiguous => "Multiple requests are waiting for a reply; specify request_id.",
+		}
+	}
+}
+/// What a piece still has to deliver. Blank words are nothing to deliver: a piece
+/// with no message holds work that was delivered and waits for its reply.
+fn to_deliver(texts: impl IntoIterator<Item = NoticeText>) -> Vec<NoticeText> {
+	texts
+		.into_iter()
+		.filter(|text| !matches!(text, NoticeText::Words(said) if said.text.is_empty()))
+		.collect()
+}
+fn host_returned(input: &ConfirmedInput) -> NoticeText {
+	TeamNotice::HostReturned {
+		message: input.message,
+	}
+	.into()
+}
+
+/// Count matching logical addresses after filtering by the supplied key.
+pub fn resolve_reply<'a>(
+	provided: Option<&str>,
+	targets: impl IntoIterator<Item = PieceOrigin<'a>>,
+) -> Result<(), ReplyRefusal> {
+	use ReadyReplyTargets::*;
+	let ready: BTreeSet<_> = targets.into_iter().collect();
+	let matches = ready
+		.iter()
+		.filter(|origin| {
+			provided.is_none_or(
+				|id| matches!(origin, PieceOrigin::Ask{request_id:Some(key),..} if *key==id),
+			)
+		})
+		.count();
+	// Only plain Asks (and Handoffs) are ready: no ID exists to copy.
+	let unkeyed = || {
+		ready.iter().any(|origin| {
+			matches!(
+				origin,
+				PieceOrigin::Ask {
+					request_id: None,
+					..
+				}
+			)
+		}) && !ready.iter().any(|origin| {
+			matches!(
+				origin,
+				PieceOrigin::Ask {
+					request_id: Some(_),
+					..
+				}
+			)
+		})
+	};
+	let ready = match matches {
+		0 if provided.is_some() && unkeyed() => Unkeyed,
+		0 => Empty,
+		1 => One,
+		_ => Multiple,
+	};
+	match (provided, ready) {
+		(None, Empty) => Err(ReplyRefusal::Stale),
+		(Some(_), Empty) => Err(ReplyRefusal::Unknown),
+		(_, Unkeyed) => Err(ReplyRefusal::Unkeyed),
+		(None, One) | (Some(_), One) => Ok(()),
+		(None, Multiple) | (Some(_), Multiple) => Err(ReplyRefusal::Ambiguous),
+	}
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct HeldRequest {
 	pub request_id: Option<String>,
 	pub asker: Option<String>,
@@ -70,7 +283,45 @@ pub struct HeldRequest {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Notice {
 	pub recipient: Option<String>,
-	pub messages: Vec<String>,
+	pub messages: Vec<NoticeText>,
+	/// The released work whose texts are in `messages`, by [`Given::piece`]: all of it
+	/// for an External Agent seat, and only the results of Work Queue items for every
+	/// other recipient. Empty for a note and an answer.
+	pub pieces: Vec<u64>,
+}
+
+/// A text that an External Agent seat was given for work it still holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Given<'a> {
+	/// Names this delivery within its [`Work`].
+	pub piece: u64,
+	/// The request ID, when the work is a keyed Ask.
+	pub request: Option<&'a str>,
+	/// The Run that wrote the text, or `None` when the host did.
+	pub author: Option<uuid::Uuid>,
+	pub text: &'a NoticeText,
+}
+
+/// What the host knows about a piece that a [`Notice`] names. A piece without this record
+/// is unknown, which is never the same as [`PieceContent::NoResult`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PieceContent {
+	/// The Work Queue result with this delivery reference.
+	Result(uuid::Uuid),
+	/// Other work, such as an Ask or a pass.
+	NoResult,
+}
+
+/// What one Run wrote in a notice for one Ask, or for other work.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NoticePart {
+	pub request: Option<String>,
+	/// The Run that wrote the texts, or `None` for a note and for the host's words.
+	pub author: Option<uuid::Uuid>,
+	pub messages: Vec<NoticeText>,
+	/// The held work these texts belong to, as in [`Notice::pieces`].
+	pub pieces: Vec<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -88,12 +339,14 @@ pub struct RoundCeilingReached {
 }
 
 impl RoundCeilingReached {
-	pub fn message(&self) -> String {
+	pub fn notice(&self) -> TeamNotice {
 		let [from, to] = &self.pair;
-		format!(
-			"The loop on Thread {:?} ({from} → {to}) stopped at the Tenant round limit ({}). Continue the work on the break path.",
-			self.thread, self.ceiling
-		)
+		TeamNotice::RoundCeiling {
+			thread: self.thread.clone(),
+			from: from.clone(),
+			to: to.clone(),
+			ceiling: self.ceiling,
+		}
 	}
 }
 
@@ -101,6 +354,11 @@ impl RoundCeilingReached {
 pub struct PassResult {
 	pub notices: Vec<Notice>,
 	pub destinations: BTreeMap<String, BTreeSet<String>>,
+	/// The keyed Asks whose work each destination got, and `None` when it got other
+	/// work too. A join can hold the text back, so no notice may name them yet.
+	pub requests: BTreeMap<String, BTreeSet<Option<String>>>,
+	/// How many pieces the Pass added, for [`Work::record_author`].
+	pub added: usize,
 	/// Return Threads and askers for pieces that broke at an Exit Point.
 	/// Some(empty) means there was a return without an ask Thread.
 	pub returned_links: Option<BTreeMap<String, BTreeSet<String>>>,
@@ -327,7 +585,6 @@ impl Work {
 		&self,
 		doc: &Topology,
 		from: &str,
-		text: &str,
 		input: &ConfirmedInput,
 		max_rounds: u64,
 	) -> Option<(Self, Vec<Notice>)> {
@@ -379,7 +636,8 @@ impl Work {
 			let mut copy = piece.clone();
 			copy.holder = to.into();
 			copy.delivery = None;
-			copy.message = text.into();
+			copy.message = vec![host_returned(input)];
+			copy.posted_by = None;
 			copy.host_message = doc
 				.participants
 				.iter()
@@ -409,7 +667,7 @@ impl Work {
 			}
 		}
 		next.moved(from);
-		let notices = next.complete_answers(doc, text, addresses);
+		let notices = next.complete_answers(doc, &[host_returned(input)], addresses);
 		Some((next, notices))
 	}
 
@@ -548,11 +806,18 @@ impl Work {
 				return true;
 			}
 			let mut output = piece.clone();
-			output.message = text.to_owned();
+			output.message = to_deliver([NoticeText::agent(text)]);
 			staged.pieces.push(output);
 			false
 		});
 		staged
+	}
+
+	/// Add what Aidash says about the completion whose words these pieces carry.
+	pub fn annotate(&mut self, notice: &NoticeText) {
+		for piece in &mut self.pieces {
+			piece.message.push(notice.clone());
+		}
 	}
 
 	/// Assign references before merging with the parent. Delayed joins keep the
@@ -564,17 +829,83 @@ impl Work {
 		for piece in &mut self.pieces {
 			let id = assign(&piece.holder, piece.answered.as_ref());
 			piece.delivery = Some(id);
-			piece.message = format!("delivery_ref: {id}\n{}", piece.message);
 			piece.answered = Some(BTreeSet::new());
 		}
 	}
 
-	/// Only pieces drained by wake() have actually reached this handoff.
-	pub fn take_released_results(&mut self, recipient: &str) -> Vec<uuid::Uuid> {
+	/// Only pieces drained by wake() have actually reached this handoff. `only` names
+	/// the pieces of one message, and the references of all others stay: a recipient can
+	/// hold results whose own message was held back. No names means no results.
+	pub fn take_released_results(
+		&mut self,
+		recipient: &str,
+		only: Option<&[u64]>,
+	) -> Vec<uuid::Uuid> {
 		self.pieces
 			.iter_mut()
 			.filter(|piece| piece.holder == recipient && piece.message.is_empty())
+			.filter(|piece| {
+				only.is_none_or(|only| piece.release.is_some_and(|release| only.contains(&release)))
+			})
 			.filter_map(|piece| piece.delivery.take())
+			.collect()
+	}
+
+	/// Whether `seat` still holds one of the pieces a notice names. It can end its turn
+	/// while the notice is held back, and its work goes with that turn.
+	pub fn holds_any(&self, seat: &str, pieces: &[u64]) -> bool {
+		self.pieces.iter().any(|piece| {
+			piece.holder == seat
+				&& piece
+					.release
+					.is_some_and(|release| pieces.contains(&release))
+		})
+	}
+
+	/// The host sends `result` in words of its own, so no notice names it any more.
+	pub fn forget_released_result(&mut self, result: uuid::Uuid) {
+		for piece in &mut self.pieces {
+			if piece.message.is_empty() && piece.delivery == Some(result) {
+				piece.delivery = None;
+			}
+		}
+	}
+
+	/// What each of the released `pieces` is that `seat` still holds. This comes from the
+	/// host's own record and never from a reference in a text. A piece that is not in the
+	/// answer is not held any more, and nothing is known about it here.
+	pub fn contents_of(&self, seat: &str, pieces: &[u64]) -> BTreeMap<u64, PieceContent> {
+		self.pieces
+			.iter()
+			.filter(|piece| piece.holder == seat)
+			.filter_map(|piece| {
+				let content = piece
+					.delivery
+					.map_or(PieceContent::NoResult, PieceContent::Result);
+				Some((piece.release?, content))
+			})
+			.filter(|(release, _)| pieces.contains(release))
+			.collect()
+	}
+
+	/// The results in a seat's work that still wait for other work before their release.
+	pub fn waiting_results(&self, seat: &str) -> BTreeSet<uuid::Uuid> {
+		self.pieces
+			.iter()
+			.filter(|piece| piece.holder == seat && !piece.message.is_empty())
+			.filter_map(|piece| piece.delivery)
+			.collect()
+	}
+
+	/// The results in a seat's work that no message has carried yet, whether they are
+	/// released or still wait.
+	pub fn unsent_results(&self, seat: &str) -> BTreeSet<uuid::Uuid> {
+		self.pieces
+			.iter()
+			.filter(|piece| {
+				piece.holder == seat && (piece.release.is_some() || !piece.message.is_empty())
+			})
+			.filter_map(|piece| piece.delivery)
 			.collect()
 	}
 
@@ -596,6 +927,7 @@ impl Work {
 			waiting: BTreeSet::new(),
 			answers: BTreeMap::new(),
 			revisions: BTreeMap::new(),
+			releases: 0,
 		}
 	}
 
@@ -616,6 +948,7 @@ impl Work {
 			waiting: BTreeSet::new(),
 			answers: BTreeMap::new(),
 			revisions: BTreeMap::new(),
+			releases: 0,
 		}
 	}
 
@@ -623,7 +956,8 @@ impl Work {
 		for mut piece in other.pieces {
 			piece.queue_item = None;
 			if piece.message.is_empty() {
-				piece.message = "Delivered.".into();
+				piece.message = vec![TeamNotice::DeliveredEarlier.into()];
+				piece.posted_by = None;
 			}
 			self.pieces.push(piece);
 		}
@@ -671,7 +1005,10 @@ impl Work {
 			asker,
 			ask_thread,
 			rounds,
-			message: text.into(),
+			message: to_deliver([NoticeText::unrecorded(text)]),
+			given: None,
+			posted_by: None,
+			release: None,
 		});
 	}
 
@@ -741,6 +1078,13 @@ impl Work {
 		result
 	}
 
+	pub(super) fn declared_ask(doc: &Topology, from: &str, thread: &str, to: &str) -> bool {
+		doc.threads.iter().any(|link| {
+			link.id == thread
+				&& link.writers.iter().any(|w| w == from)
+				&& link.ask.iter().any(|[a, b]| a == from && b == to)
+		})
+	}
 	fn ask_inner(
 		&mut self,
 		doc: &Topology,
@@ -751,12 +1095,7 @@ impl Work {
 		request_id: Option<String>,
 	) -> Result<Vec<Notice>, &'static str> {
 		self.can_act(from)?;
-		let declared = doc.threads.iter().any(|link| {
-			link.id == thread
-				&& link.writers.iter().any(|w| w == from)
-				&& link.ask.iter().any(|[a, b]| a == from && b == to)
-		});
-		if !declared {
+		if !Self::declared_ask(doc, from, thread, to) {
 			return Err(UNLINKED_ASK);
 		}
 		let edges = routes(doc);
@@ -809,14 +1148,21 @@ impl Work {
 		max_rounds: u64,
 	) -> Result<PassResult, &'static str> {
 		self.can_act(from)?;
-		self.pass_held(doc, from, text, choice, max_rounds, None)
+		self.pass_held(
+			doc,
+			from,
+			&[NoticeText::agent(text)],
+			choice,
+			max_rounds,
+			None,
+		)
 	}
 
 	fn pass_held(
 		&mut self,
 		doc: &Topology,
 		from: &str,
-		text: &str,
+		text: &[NoticeText],
 		choice: Option<LoopChoice>,
 		max_rounds: u64,
 		item: Option<&str>,
@@ -835,6 +1181,7 @@ impl Work {
 		let can_return_on_break =
 			(controlled || item.is_some()) && doc.exit_points.iter().any(|id| id == from);
 		let mut destinations = BTreeMap::<String, BTreeSet<String>>::new();
+		let mut requests = BTreeMap::<String, BTreeSet<Option<String>>>::new();
 		let mut ceilings_reached = BTreeSet::new();
 		for piece in pieces {
 			let continuing =
@@ -879,7 +1226,12 @@ impl Work {
 				copy.holder = target.into();
 				copy.delivery = None;
 				copy.queue_item = None;
-				copy.message = text.into();
+				copy.message = to_deliver(text.iter().cloned());
+				copy.posted_by = None;
+				requests
+					.entry(target.into())
+					.or_default()
+					.insert(copy.asker.as_ref().and(copy.request_id.clone()));
 				for route in routes {
 					if let Some((back, key)) = &route.back {
 						copy.answered = Some(BTreeSet::new());
@@ -900,11 +1252,14 @@ impl Work {
 		let returned_links = (!returned.is_empty()).then(|| return_links(returned.iter().copied()));
 		let addresses = returned.into_iter().map(|p| p.asker.clone()).collect();
 		self.pieces.retain(|p| !held(p));
+		let added = next.len();
 		self.pieces.extend(next);
 		self.moved(from);
 		Ok(PassResult {
 			notices: self.complete_answers(doc, text, addresses),
 			destinations,
+			requests,
+			added,
 			returned_links,
 			ceilings_reached,
 		})
@@ -931,14 +1286,144 @@ impl Work {
 		}))
 	}
 
-	pub fn held_requests(&self, holder: &str) -> Vec<HeldRequest> {
+	pub fn ready_origins<'a>(
+		&'a self,
+		holder: &'a str,
+		task: Option<uuid::Uuid>,
+	) -> impl Iterator<Item = PieceOrigin<'a>> {
 		self.pieces
 			.iter()
-			.filter(|p| p.holder == holder && p.message.is_empty() && p.queue_item.is_none())
-			.map(|p| HeldRequest {
-				request_id: p.request_id.clone(),
-				asker: p.asker.clone(),
-				ask_thread: p.ask_thread.clone(),
+			.filter(move |p| {
+				p.holder == holder
+					&& p.message.is_empty()
+					&& p.queue_item.is_none()
+					&& p.node_task == task
+			})
+			.map(Piece::origin)
+	}
+	pub fn render_pass(&self, holder: &str, text: &str) -> String {
+		self.ready_origins(holder, None)
+			.map(|o| o.render(text))
+			.collect::<Vec<_>>()
+			.join("\n\n")
+	}
+	/// The texts an External Agent seat was given for the work it still holds.
+	pub fn given(&self, seat: &str) -> impl Iterator<Item = Given<'_>> {
+		self.pieces
+			.iter()
+			.filter(move |piece| piece.holder == seat && piece.message.is_empty())
+			.filter_map(|piece| {
+				Some(Given {
+					piece: piece.release?,
+					request: piece.asker.as_ref().and(piece.request_id.as_deref()),
+					author: piece.posted_by,
+					text: piece.given.as_ref()?,
+				})
+			})
+	}
+
+	/// Record that `run` wrote the newest `count` pieces. Call it right after the Ask,
+	/// which adds one piece, or the Pass, which adds [`PassResult::added`]. A piece
+	/// that the host wrote keeps no author.
+	pub fn record_author(&mut self, count: usize, run: uuid::Uuid) {
+		for piece in self.pieces.iter_mut().rev().take(count) {
+			piece.posted_by = Some(run);
+		}
+	}
+
+	/// Split what one notice brings to an External Agent seat by the Ask it belongs to
+	/// and by the Run that wrote it, so that the host can name the Ask in each
+	/// delivery's key and keep each producer. `pieces` comes from the notice: only it
+	/// tells which texts are held work, because a note can have the same text. The
+	/// request ID and the author come from that work and never from a header a
+	/// Participant wrote.
+	/// For every other recipient the notice stays in one part.
+	pub fn split_by_request(
+		&self,
+		seat: &str,
+		mut messages: Vec<NoticeText>,
+		pieces: &[u64],
+	) -> Vec<NoticePart> {
+		let mut parts = Vec::<NoticePart>::new();
+		// Work without a kept text stays in the one part of any other recipient. So does
+		// work that the seat does not hold any more: its text is among the rest, and the
+		// part has to name it, or it would look complete without it.
+		let whole = || -> Vec<u64> {
+			let kept: BTreeSet<_> = self.given(seat).map(|given| given.piece).collect();
+			let rest = pieces.iter().filter(|&piece| !kept.contains(piece));
+			rest.copied().collect()
+		};
+		for given in self
+			.given(seat)
+			.filter(|given| pieces.contains(&given.piece))
+		{
+			// What stays in `messages` is not held work: the host added it.
+			let Some(index) = messages.iter().position(|text| text == given.text) else {
+				continue;
+			};
+			let text = messages.remove(index);
+			let same = parts.iter_mut().find(|part| {
+				part.request.as_deref() == given.request && part.author == given.author
+			});
+			match same {
+				Some(part) => {
+					part.messages.push(text);
+					part.pieces.push(given.piece);
+				}
+				None => parts.push(NoticePart {
+					request: given.request.map(str::to_owned),
+					author: given.author,
+					messages: vec![text],
+					pieces: vec![given.piece],
+				}),
+			}
+		}
+		if !parts.is_empty() && parts.iter().all(|part| part.request.is_some()) {
+			// The host added this to the Asks. Alone it would look like other work.
+			for part in &mut parts {
+				part.messages.extend(messages.iter().cloned());
+				part.pieces.extend(whole());
+			}
+			return parts;
+		}
+		let host = parts
+			.iter()
+			.position(|part| part.request.is_none() && part.author.is_none());
+		if let Some(index) = host {
+			parts[index].messages.extend(messages);
+			parts[index].pieces.extend(whole());
+		} else if parts.is_empty() || !messages.is_empty() {
+			parts.push(NoticePart {
+				request: None,
+				author: None,
+				messages,
+				pieces: whole(),
+			});
+		}
+		// Other work goes before the Asks.
+		parts.sort_by_key(|part| part.request.is_some());
+		parts
+	}
+
+	pub fn held_requests(&self, holder: &str) -> Vec<HeldRequest> {
+		self.ready_origins(holder, None)
+			.collect::<BTreeSet<_>>()
+			.into_iter()
+			.map(|origin| match origin {
+				PieceOrigin::Handoff => HeldRequest {
+					request_id: None,
+					asker: None,
+					ask_thread: None,
+				},
+				PieceOrigin::Ask {
+					asker,
+					thread,
+					request_id,
+				} => HeldRequest {
+					request_id: request_id.map(str::to_owned),
+					asker: Some(asker.into()),
+					ask_thread: thread.map(str::to_owned),
+				},
 			})
 			.collect()
 	}
@@ -1067,7 +1552,7 @@ impl Work {
 		&mut self,
 		doc: &Topology,
 		item: &QueueItemRecord,
-		manifest: &str,
+		manifest: &[NoticeText],
 		max_rounds: u64,
 	) -> Result<PassResult, &'static str> {
 		if item.status == QueueItemStatus::Completed {
@@ -1108,37 +1593,62 @@ impl Work {
 		if siblings {
 			notices.push(Notice {
 				recipient: None,
-				messages: vec![manifest.into()],
+				messages: manifest.to_vec(),
+				pieces: Vec::new(),
 			});
 		}
 		Ok(PassResult {
 			notices,
 			destinations: BTreeMap::new(),
+			requests: BTreeMap::new(),
+			added: 0,
 			returned_links: None,
 			ceilings_reached: BTreeSet::new(),
 		})
 	}
 
-	fn bound_return(&self, item: &str) -> (Option<String>, Option<String>) {
-		self.pieces
+	fn bound_returns(&self, item: &str) -> Vec<HeldRequest> {
+		let mut origins = self
+			.pieces
 			.iter()
-			.find(|p| p.queue_item.as_deref() == Some(item) && p.asker.is_some())
-			.map(|p| (p.asker.clone(), p.ask_thread.clone()))
-			.unwrap_or((None, None))
+			.filter(|p| p.queue_item.as_deref() == Some(item))
+			.map(|p| HeldRequest {
+				asker: p.asker.clone(),
+				ask_thread: p.ask_thread.clone(),
+				request_id: p.request_id.clone(),
+			})
+			.collect::<BTreeSet<_>>();
+		if origins.is_empty() {
+			origins.insert(HeldRequest {
+				asker: None,
+				ask_thread: None,
+				request_id: None,
+			});
+		}
+		origins.into_iter().collect()
 	}
-
 	/// Absorb pieces extracted from an item's internal `Work` while preserving
 	/// any return address and accumulated rounds bound to `item` in the parent.
 	pub fn settle_outside(&mut self, doc: &Topology, item: &str, mut other: Work) -> Vec<Notice> {
-		let bound_return = self.bound_return(item);
+		let origins = self.bound_returns(item);
 		let bound_rounds = self.bound_rounds(item);
 		self.drop_bound_item(item);
-		for piece in &mut other.pieces {
-			if piece.asker.is_none() && bound_return.0.is_some() {
-				piece.asker = bound_return.0.clone();
-				piece.ask_thread = bound_return.1.clone();
-			}
+		for mut piece in std::mem::take(&mut other.pieces) {
 			merge_rounds(&mut piece.rounds, &bound_rounds);
+			if piece.asker.is_some() {
+				other.pieces.push(piece);
+				continue;
+			}
+			for origin in &origins {
+				let mut copy = piece.clone();
+				if origins.len() > 1 {
+					copy.id = None;
+				}
+				copy.asker = origin.asker.clone();
+				copy.ask_thread = origin.ask_thread.clone();
+				copy.request_id = origin.request_id.clone();
+				other.pieces.push(copy);
+			}
 		}
 		self.absorb(doc, other)
 	}
@@ -1153,19 +1663,21 @@ impl Work {
 		rounds: BTreeMap<String, u64>,
 		text: &str,
 	) -> Vec<Notice> {
-		let (asker, ask_thread) = self.bound_return(item);
+		let origins = self.bound_returns(item);
 		let mut merged = self.bound_rounds(item);
 		merge_rounds(&mut merged, &rounds);
 		self.drop_bound_item(item);
 		for target in targets {
-			self.receive_with(
-				target,
-				asker.clone(),
-				ask_thread.clone(),
-				None,
-				merged.clone(),
-				text,
-			);
+			for origin in &origins {
+				self.receive_with(
+					target,
+					origin.asker.clone(),
+					origin.ask_thread.clone(),
+					origin.request_id.clone(),
+					merged.clone(),
+					text,
+				);
+			}
 		}
 		self.wake(doc)
 	}
@@ -1220,32 +1732,30 @@ impl Work {
 				&& p.queue_item.is_none()
 				&& p.node_task == task
 		};
-		if task.is_none() && request_id.is_none() {
-			let matching: Vec<_> = self.pieces.iter().filter(|p| ready(p)).collect();
-			if matching.iter().any(|p| p.request_id.is_some()) {
-				let distinct: BTreeSet<(Option<&str>, Option<&str>, Option<&str>)> = matching
-					.iter()
-					.map(|p| {
-						(
-							p.request_id.as_deref(),
-							p.asker.as_deref(),
-							p.ask_thread.as_deref(),
-						)
-					})
-					.collect();
-				if distinct.len() > 1 {
-					return Err("Multiple requests are waiting for a reply; specify request_id.");
-				}
-			}
+		// Replay shares this path. Without keyed Asks, one implicit return
+		// answers every plain Ask and Handoff it holds, so only a keyed Ask
+		// makes an omitted ID ambiguous here. Admission also checks a supplied
+		// ID with `resolve_reply` first (Subnode Journal `decide`, Work Queue returns).
+		if task.is_none()
+			&& request_id.is_none()
+			&& self.ready_origins(from, None).any(|origin| {
+				matches!(
+					origin,
+					PieceOrigin::Ask {
+						request_id: Some(_),
+						..
+					}
+				)
+			}) {
+			resolve_reply(None, self.ready_origins(from, None)).map_err(|e| e.message())?;
 		}
 		let held =
 			|p: &Piece| ready(p) && request_id.is_none_or(|id| p.request_id.as_deref() == Some(id));
 		if !self.pieces.iter().any(held) {
-			return Err(if request_id.is_some() {
-				"No matching request is ready for this return. Check the current Ask header [request_id: ...]. Copy only its identifier into request_id and retry work_return with question set to null. Each new Ask has its own identifier."
-			} else {
-				"No matching handoff is ready for this return."
-			});
+			return Err(resolve_reply(request_id, self.ready_origins(from, task))
+				.err()
+				.unwrap_or(ReplyRefusal::Stale)
+				.message());
 		}
 		if !doc.exit_points.iter().any(|id| id == from)
 			&& self
@@ -1286,13 +1796,13 @@ impl Work {
 				}
 			}
 		}
-		Ok(self.complete_answers(doc, text, addresses))
+		Ok(self.complete_answers(doc, &[NoticeText::agent(text)], addresses))
 	}
 
 	fn complete_answers(
 		&mut self,
 		doc: &Topology,
-		text: &str,
+		text: &[NoticeText],
 		addresses: BTreeSet<Option<String>>,
 	) -> Vec<Notice> {
 		let mut notices = Vec::new();
@@ -1301,12 +1811,13 @@ impl Work {
 			self.answers
 				.entry(key.clone())
 				.or_default()
-				.push(text.into());
+				.extend_from_slice(text);
 			if !self.pieces.iter().any(|p| p.asker == address) {
 				self.waiting.remove(&key);
 				notices.push(Notice {
 					recipient: address,
 					messages: self.answers.remove(&key).unwrap_or_default(),
+					pieces: Vec::new(),
 				});
 			}
 		}
@@ -1340,16 +1851,27 @@ impl Work {
 			{
 				continue;
 			}
-			let messages = self
+			let keep = matches!(p, super::Participant::ExternalAgent { .. });
+			let mut messages = vec![];
+			let mut pieces = vec![];
+			for piece in self
 				.pieces
 				.iter_mut()
 				.filter(|p| p.holder == id && !p.message.is_empty())
-				.map(|p| std::mem::take(&mut p.message))
-				.collect();
+			{
+				messages.push(piece.take_delivery(keep));
+				piece.release = None;
+				if keep || piece.delivery.is_some() {
+					self.releases += 1;
+					piece.release = Some(self.releases);
+					pieces.push(self.releases);
+				}
+			}
 			self.moved(id);
 			notices.push(Notice {
 				recipient: Some(id.into()),
 				messages,
+				pieces,
 			});
 		}
 		notices
@@ -1542,11 +2064,18 @@ pub const TOOLS: &[&str] = &[
 	"work_return",
 	"write_note",
 	"topology_request",
+	"conductor_ask",
 	"queue_enqueue",
 	"queue_delivery_read",
 	"queue_delivery_decide",
 	"queue_wave_read",
+	"report_invalid_input",
 ];
+
+/// The Participant tool of Conductor Requests (ADR 0240). A Participant has it
+/// only while its Card's Conductor binding answers with `request_reply`, so
+/// [`tools`] never lists it; the host adds it beside the routed tools.
+pub const CONDUCTOR_ASK: &str = "conductor_ask";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueuedSlot {
@@ -1596,6 +2125,28 @@ pub fn queued_slots(doc: &Topology) -> Vec<QueuedSlot> {
 	slots
 }
 
+/// Who receives the results of `queue`: the Participants outside it that its
+/// members pass to. A Back Pass returns work and delivers no result.
+pub fn outside_recipients(doc: &Topology, queue: &str) -> BTreeSet<String> {
+	let Some(slot) = queued_slots(doc)
+		.into_iter()
+		.find(|slot| slot.queue == queue)
+	else {
+		return BTreeSet::new();
+	};
+	doc.threads
+		.iter()
+		.flat_map(|thread| {
+			thread
+				.pass
+				.iter()
+				.filter(|pair| !thread.back.iter().any(|back| back.pair == **pair))
+		})
+		.filter(|[from, to]| slot.members.contains(from) && !slot.members.contains(to))
+		.map(|[_, to]| to.clone())
+		.collect()
+}
+
 /// Upstream feeders outside all Work Queues may enqueue waves into a Work Queue.
 pub fn can_enqueue(doc: &Topology, caller: &str, queue: &str) -> bool {
 	!enqueue_entries(doc, caller, queue).is_empty()
@@ -1636,11 +2187,22 @@ pub fn source_entries(doc: &Topology, queue: &str) -> BTreeSet<String> {
 		.collect()
 }
 
+/// The entries a pending item still has to start at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingEntries {
+	pub entries: BTreeSet<String>,
+	/// The item came from `load_balancing.source`, so its entries receive the
+	/// confirmed plan inputs as Topology Entry Points.
+	pub from_source: bool,
+}
+
 /// Verify that pending items for `queue` still have valid entry routes in `new_doc`.
+/// Items from a `source` also need their entries to stay Entry Points, or the
+/// confirmed plan inputs would silently miss them (ADR 0260).
 pub fn check_queue_replacement(
 	new_doc: &Topology,
 	queue: &str,
-	pending_entries: &[BTreeSet<String>],
+	pending: &[PendingEntries],
 ) -> Result<(), String> {
 	let Some(slot) = queued_slots(new_doc)
 		.into_iter()
@@ -1650,7 +2212,11 @@ pub fn check_queue_replacement(
 			"Work Queue {queue:?} cannot be removed while items are pending."
 		));
 	};
-	for entries in pending_entries {
+	for PendingEntries {
+		entries,
+		from_source,
+	} in pending
+	{
 		if entries.is_empty()
 			|| !entries
 				.iter()
@@ -1658,6 +2224,15 @@ pub fn check_queue_replacement(
 		{
 			return Err(format!(
 				"The new Topology strands pending items in Work Queue {queue:?} without usable entries {entries:?}."
+			));
+		}
+		if *from_source
+			&& let Some(entry) = entries
+				.iter()
+				.find(|entry| !new_doc.entry_points.contains(entry))
+		{
+			return Err(format!(
+				"The new Topology removes Entry Point {entry:?}, which pending source items in Work Queue {queue:?} still start at."
 			));
 		}
 	}
@@ -1701,6 +2276,8 @@ pub fn tools(doc: &Topology, id: &str) -> Vec<&'static str> {
 	// Routing replaces the Subnode coordination list. Every participant
 	// still declares the outcome of its own Task, including a queue item.
 	names.push("task_outcome");
+	// Any participant can hold an input that proves wrong (ADR 0253).
+	names.push("report_invalid_input");
 	let may_enqueue = !in_queue
 		&& slots
 			.iter()

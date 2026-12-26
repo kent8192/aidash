@@ -3,12 +3,13 @@ use crate::{Error, Result, ports::capabilities::runner::RunnerTransport};
 use aidash_domain::capabilities::operations::runner::HealthProfile;
 use serde_json::Value;
 pub async fn verified_health(
+	outside: &mut crate::OutsideTx,
 	transport: &dyn RunnerTransport,
 	profile: &HealthProfile,
 	python: bool,
 ) -> Result<Value> {
 	let health = transport
-		.request("GET", "/v1/health", None)
+		.request(outside, "GET", "/v1/health", None)
 		.await
 		.map_err(|_| {
 			Error::Conflict(

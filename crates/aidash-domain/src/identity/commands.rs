@@ -19,7 +19,7 @@ pub fn prepare(operation: &str, data: &Value) -> Result<Metadata> {
 			| "task_assign"
 			| "connection_request"
 			| "outbound_request"
-			| "memory_mutate"
+			| "memory_amend"
 			| "goal_verdict"
 	) && data["key"].as_str().is_none()
 	{
@@ -43,12 +43,23 @@ pub fn prepare(operation: &str, data: &Value) -> Result<Metadata> {
 			| "task_assign"
 			| "connection_request"
 			| "outbound_request"
-			| "memory_mutate"
+			| "memory_amend"
 	);
 	let digest = if operation == "run_message_complete" {
 		registry::rules::digest(
 			&json!({"operation":operation,"run_id":data["run_id"],"settlement_version":data["settlement_version"]}),
 		)
+	} else if operation == "run_message_terminal_transition" && data.get("key").is_some() {
+		// The Task revision and the input fence say what the sender saw when it
+		// sent. They are checked before the first commit and are no part of what
+		// was asked: the sender reads them again when it resends.
+		registry::rules::digest(&json!({
+			"operation": operation,
+			"run_id": data["run_id"],
+			"status": data["status"],
+			"settlement_version": data["settlement_version"],
+			"settlement": data["settlement"],
+		}))
 	} else if operation == "goal_verdict" {
 		registry::rules::digest(&json!({
 		 "operation": operation,
@@ -102,9 +113,10 @@ pub fn builtin(operation: &str) -> Option<&'static str> {
 		// A remote Run's outbound GET is approved by the Home's root person first (ADR 0139,
 		// decision 22): the Home asks and answers under the tool the Run called.
 		"outbound_request" | "outbound_read" => Some("outbound_get"),
-		"memory_recall" => Some("memory_recall"),
-		"memory_reflect" => Some("memory_reflect"),
-		"memory_mutate" => Some("memory_mutate"),
+		"memory_list" => Some("memory_list"),
+		"memory_read" => Some("memory_read"),
+		"memory_grep" => Some("memory_grep"),
+		"memory_amend" => Some("memory_amend"),
 		_ => None,
 	}
 }
@@ -127,9 +139,10 @@ pub fn requested(operation: &str) -> bool {
 			| "connection_request"
 			| "outbound_request"
 			| "outbound_read"
-			| "memory_recall"
-			| "memory_reflect"
-			| "memory_mutate"
+			| "memory_list"
+			| "memory_grep"
+			| "memory_read"
+			| "memory_amend"
 	)
 }
 pub fn require_input_key(key: &str, run: Uuid) -> Result<()> {

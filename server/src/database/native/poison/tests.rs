@@ -33,6 +33,35 @@ async fn a_swallowed_deadlock_resurfaces_instead_of_aborted_transaction(
 	tx.rollback().await.unwrap();
 }
 
+/// #1823, ADR 0224: an executor moved out with `into_executor` is the same
+/// open transaction, so it counts toward its task until it ends.
+#[rstest]
+#[case::commit(true)]
+#[case::rollback(false)]
+#[tokio::test]
+async fn an_erased_transaction_counts_until_it_ends(
+	#[case] commit: bool,
+	#[future] database: DatabaseFixture,
+) {
+	// Arrange
+	let database = database.await;
+	let pool = database.pool().await;
+	let before = crate::database::provider_io::open();
+	let tx = pool.begin(&TEST_FIXTURE).await.unwrap();
+
+	// Act
+	let erased = tx.into_executor().await.unwrap();
+
+	// Assert
+	assert_eq!(crate::database::provider_io::open(), before + 1);
+	if commit {
+		erased.commit().await.unwrap();
+	} else {
+		erased.rollback().await.unwrap();
+	}
+	assert_eq!(crate::database::provider_io::open(), before);
+}
+
 /// What the server answers an aborted transaction stays terminal: `25P02` is not
 /// transient (#1450), so a bare one must not be retried.
 #[rstest]
@@ -160,7 +189,7 @@ async fn erased_savepoint_rollback_invalidates_authority_locks(
 #[tokio::test]
 async fn cancelled_statement_cannot_commit_a_prefix(#[future] database: DatabaseFixture) {
 	use reinhardt::query::{
-		Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	};
 	let db = database.await;
 	db.tenant("locked").await;
@@ -169,10 +198,20 @@ async fn cancelled_statement_cannot_commit_a_prefix(#[future] database: Database
 		.column("name")
 		.from("tenants")
 		.and_where(Expr::col("name").eq("locked"))
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
+		.to_owned();
 	let mut blocker = pool.begin(&TEST_FIXTURE).await.unwrap();
-	native::query(&lock).execute(&mut *blocker).await.unwrap();
+	crate::database::lock_order::query_all(
+		&mut *blocker,
+		crate::database::lock_order::LockResource::Tenants,
+		vec![crate::database::lock_order::LockKey::Text("locked".into())],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		lock.clone(),
+		None,
+		None,
+	)
+	.await
+	.unwrap();
 	let mut owner = pool.begin(&TEST_FIXTURE).await.unwrap();
 	let write = Query::update()
 		.table(Alias::new("nodes"))
@@ -188,7 +227,16 @@ async fn cancelled_statement_cannot_commit_a_prefix(#[future] database: Database
 		1
 	);
 	{
-		let mut waiting = Box::pin(native::query(&lock).execute(&mut *owner));
+		let mut waiting = Box::pin(crate::database::lock_order::query_all(
+			&mut *owner,
+			crate::database::lock_order::LockResource::Tenants,
+			vec![crate::database::lock_order::LockKey::Text("locked".into())],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			lock,
+			None,
+			None,
+		));
 		assert!(futures_util::poll!(&mut waiting).is_pending());
 	}
 	blocker.rollback().await.unwrap();
@@ -248,103 +296,6 @@ async fn borrowed_work_rejects_another_pool_before_checkout(#[future] database: 
 		.commit()
 		.await
 		.unwrap();
-}
-
-fn memory_unit(deployment: &str) -> aidash_domain::memory::Unit {
-	use aidash_domain::memory::{Bank, Content, Kind, Learning, Unit, Verification};
-	use uuid::Uuid;
-	Unit {
-		id: Uuid::now_v7(),
-		bank: Bank {
-			home: aidash_domain::nodes::NodeAddress::derived(deployment, "acme").to_string(),
-			tenant: "acme".into(),
-			thread: Uuid::now_v7(),
-			participant: None,
-		},
-		revision: 1,
-		content: Content {
-			mental_model: None,
-			text: "first".into(),
-			kind: Kind::World,
-			learning: Learning::Fact,
-			verification: Verification::Recorded,
-			occurred: None,
-			entities: vec![],
-			evidence: vec![],
-			links: vec![],
-		},
-		learned_at: chrono::Utc::now(),
-		updated_at: chrono::Utc::now(),
-		deleted: false,
-		stale: false,
-		deletion_marks: vec![],
-	}
-}
-
-#[rstest]
-#[tokio::test]
-async fn only_the_committed_memory_revision_reaches_the_recovery_ledger(
-	#[future] database: DatabaseFixture,
-) {
-	use crate::apps::knowledge::repositories::recovery::FileRecovery;
-	use std::sync::Arc;
-
-	let db = database.await;
-	let dir = tempfile::tempdir().unwrap();
-	let deployment = "aidash://owner";
-	let recovery =
-		Arc::new(FileRecovery::new(dir.path().to_owned(), deployment.to_owned()).unwrap());
-	recovery.initialize(&[]).await.unwrap();
-	let pool = db.pool().await.with_memory_recovery(Some(recovery.clone()));
-	let unit = memory_unit(deployment);
-	let mut second = unit.clone();
-	second.revision = 2;
-	second.content.text = "second".into();
-
-	let mut failed = pool.begin(&TEST_FIXTURE).await.unwrap();
-	failed.observe_memory(&second).unwrap();
-	native::query(DEADLOCK)
-		.execute(&mut *failed)
-		.await
-		.unwrap_err();
-	assert!(
-		failed
-			.commit()
-			.await
-			.unwrap_err()
-			.has_database_code("40P01")
-	);
-	assert!(recovery.load().unwrap().units.is_empty());
-
-	let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
-	tx.observe_memory(&unit).unwrap();
-	tx.savepoint("shadow").await.unwrap();
-	let mut lent = tx.lend();
-	lent.observe_memory(&second).unwrap();
-	lent.savepoint("shadow").await.unwrap();
-	lent.as_mut().rollback_to_savepoint("shadow").await.unwrap();
-	lent.require_memory_current(&second).unwrap();
-	lent.release_savepoint("shadow").await.unwrap();
-	tx.restore(lent);
-	tx.as_mut().rollback_to_savepoint("shadow").await.unwrap();
-	tx.require_memory_current(&unit).unwrap();
-	let erased = tx.into_executor().await.unwrap();
-	assert!(recovery.load().unwrap().units.is_empty());
-	erased.commit().await.unwrap();
-	let ledger = recovery.load().unwrap();
-	assert!(ledger.matches(&unit).unwrap());
-	assert!(!ledger.matches(&second).unwrap());
-
-	let mut rolled_back = pool.begin(&TEST_FIXTURE).await.unwrap();
-	rolled_back.observe_memory(&second).unwrap();
-	rolled_back
-		.into_executor()
-		.await
-		.unwrap()
-		.rollback()
-		.await
-		.unwrap();
-	assert!(recovery.load().unwrap().matches(&unit).unwrap());
 }
 
 #[rstest]
@@ -462,7 +413,7 @@ async fn a_cell_checkout_never_queues_behind_its_parent_or_grants_a_second_loan(
 		assert!(error.has_database_code(crate::database::fair_share::POOL_BUSY_CODE));
 	}
 	owners.pop().unwrap().rollback().await.unwrap();
-	pool.atomic_in_cell(&TEST_FIXTURE, async |_tx| {
+	crate::database::native::in_other_cell(pool.atomic(&TEST_FIXTURE, async |_tx| {
 		let error = pool
 			.begin(&TEST_FIXTURE)
 			.await
@@ -470,156 +421,12 @@ async fn a_cell_checkout_never_queues_behind_its_parent_or_grants_a_second_loan(
 			.expect("nested checkout");
 		assert!(error.has_database_code("nested_transaction"), "{error:?}");
 		Ok(())
-	})
+	}))
 	.await
 	.unwrap();
 	for owner in owners {
 		owner.rollback().await.unwrap();
 	}
-}
-
-#[rstest]
-#[tokio::test]
-async fn a_busy_recovery_ledger_returns_the_database_owner_before_release(
-	#[future] database: DatabaseFixture,
-) {
-	use crate::apps::knowledge::repositories::recovery::FileRecovery;
-	use aidash_application::ports::memory::MemoryRecovery;
-	use reinhardt::query::{
-		Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
-	};
-	use std::{fs::OpenOptions, sync::Arc, time::Duration};
-
-	let db = database.await;
-	let dir = tempfile::tempdir().unwrap();
-	let home = "aidash://ledger";
-	let recovery = Arc::new(FileRecovery::new(dir.path().to_owned(), home.into()).unwrap());
-	recovery.initialize(&[]).await.unwrap();
-	let pool = db.pool().await.with_memory_recovery(Some(recovery.clone()));
-	let unit = memory_unit(home);
-	let marker = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_try_advisory_xact_lock".into_iden(),
-			vec![Expr::value(2718281828_i64).into()],
-		))
-		.to_string(PostgresQueryBuilder);
-	let mut owner = pool.begin(&TEST_FIXTURE).await.unwrap();
-	let mut observer = pool.begin(&TEST_FIXTURE).await.unwrap();
-	owner.observe_memory(&unit).unwrap();
-	assert!(
-		native::query_scalar::<bool>(&marker)
-			.scalar_one(&mut *owner)
-			.await
-			.unwrap()
-	);
-	assert!(
-		!native::query_scalar::<bool>(&marker)
-			.scalar_one(&mut *observer)
-			.await
-			.unwrap()
-	);
-
-	// A concurrent recovery process acquires the file after admission. Hold
-	// it until both the serving check and SQL rollback have answered.
-	let guard = OpenOptions::new()
-		.read(true)
-		.write(true)
-		.open(dir.path().join("ledger.lock"))
-		.unwrap();
-	guard.try_lock().unwrap();
-	let reader = recovery.clone();
-	let read = tokio::task::spawn_blocking(move || reader.require_serving());
-	let outcome = tokio::time::timeout(Duration::from_secs(3), async {
-		let result = owner.commit().await;
-		let available = native::query_scalar::<bool>(&marker)
-			.scalar_one(&mut *observer)
-			.await
-			.unwrap();
-		(result, available, read.await.unwrap())
-	})
-	.await;
-	drop(guard);
-	let (result, available, read) =
-		outcome.expect("waiting for the ledger kept a transaction or a serving check blocked");
-	assert!(
-		matches!(result, Err(crate::Error::MemoryClosed)),
-		"{result:?}"
-	);
-	assert!(
-		available,
-		"the business lock still belongs to the failed writer"
-	);
-	assert!(
-		matches!(read, Err(aidash_application::Error::MemoryClosed)),
-		"{read:?}"
-	);
-	observer.rollback().await.unwrap();
-	assert!(recovery.load().unwrap().units.is_empty());
-	let mut retry = pool.begin(&TEST_FIXTURE).await.unwrap();
-	retry.observe_memory(&unit).unwrap();
-	retry.commit().await.unwrap();
-	let reopened = FileRecovery::new(dir.path().to_owned(), home.into()).unwrap();
-	reopened.require_current(&unit).unwrap();
-}
-
-#[rstest]
-#[tokio::test]
-async fn restore_and_restart_fence_writers_admitted_before_a_new_floor(
-	#[future] database: DatabaseFixture,
-) {
-	use crate::apps::knowledge::repositories::recovery::FileRecovery;
-	use aidash_application::ports::memory::MemoryRecovery;
-	use std::sync::Arc;
-	let db = database.await;
-	let dir = tempfile::tempdir().unwrap();
-	let home = "aidash://ledger";
-	let open = || FileRecovery::new(dir.path().to_owned(), home.into()).unwrap();
-	let recovery = Arc::new(open());
-	let old = memory_unit(home);
-	recovery
-		.initialize(std::slice::from_ref(&old))
-		.await
-		.unwrap();
-	let pool = db.pool().await.with_memory_recovery(Some(recovery.clone()));
-	let mut during = pool.begin(&TEST_FIXTURE).await.unwrap();
-	let mut late = pool.begin(&TEST_FIXTURE).await.unwrap();
-	during.observe_memory(&old).unwrap();
-	late.observe_memory(&old).unwrap();
-
-	let mut restored = old.clone();
-	restored.revision += 1;
-	restored.content.text = "restored".into();
-	let epoch = recovery.epoch().unwrap();
-	let manager = open();
-	manager.gate(true, epoch).unwrap();
-	assert!(matches!(
-		during.commit().await,
-		Err(crate::Error::MemoryClosed)
-	));
-	assert!(
-		manager
-			.advance_restore(uuid::Uuid::new_v4(), &restored)
-			.await
-			.is_err()
-	);
-	assert!(manager.load().unwrap().matches(&old).unwrap());
-	manager.advance_restore(epoch, &restored).await.unwrap();
-	drop(manager);
-
-	// A fresh process must see the closed gate and the full new revision.
-	let restarted = open();
-	assert!(matches!(
-		restarted.require_serving(),
-		Err(aidash_application::Error::MemoryClosed)
-	));
-	restarted.gate(false, epoch).unwrap();
-	assert!(matches!(
-		late.commit().await,
-		Err(crate::Error::Conflict(_))
-	));
-	restarted.require_current(&restored).unwrap();
-	assert!(restarted.require_current(&old).is_err());
-	assert_eq!(restarted.load().unwrap().epoch, epoch);
 }
 
 // Lose the reply at the transport boundary only. The real PostgreSQL
@@ -678,14 +485,16 @@ mod lost_reply {
 	}
 
 	#[rstest]
-	#[case::applied(true, false)]
-	#[case::absent(false, false)]
-	#[case::cleanup(false, true)]
+	#[case::applied(true, false, true)]
+	#[case::absent(false, false, true)]
+	#[case::cleanup(false, true, true)]
+	#[case::without_events(true, false, false)]
 	#[tokio::test]
 	async fn publication_lost_reply_cannot_authorize_a_second_write(
 		#[future] database: DatabaseFixture,
 		#[case] commit_reached_server: bool,
 		#[case] busy: bool,
+		#[case] publishes: bool,
 	) {
 		let db = database.await;
 		let scope = db.tenant("reconcile").await;
@@ -700,10 +509,14 @@ mod lost_reply {
 			event_records::hold_sequence(&mut *holder).await;
 		}
 		let mut tx = store.pool.begin(&scope).await.unwrap();
-		let id = store
-			.event(&mut tx, None, "test.receipt", json!({"key":"original"}))
-			.await
-			.unwrap();
+		let id = if publishes {
+			store
+				.event(&mut tx, None, "test.receipt", json!({"key":"original"}))
+				.await
+				.unwrap()
+		} else {
+			uuid::Uuid::nil()
+		};
 		let mut owner = tx.into_owner().unwrap();
 		owner.inner = Box::new(LostReply {
 			inner: owner.inner,
@@ -734,7 +547,7 @@ mod lost_reply {
 			assert!(!response.headers.contains_key("retry-after"));
 		}
 		let rows = store.events(&scope, 0, None, 10).await.unwrap();
-		if commit_reached_server {
+		if commit_reached_server && publishes {
 			let event = store.committed_event(&scope, id).await.unwrap();
 			assert_eq!(event.data, json!({"key":"original"}));
 			assert_eq!(rows.len(), 1);

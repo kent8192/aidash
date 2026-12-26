@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::generation::dispatch::{GenerationDispatchRepository, GenerationDispatchSettlement},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	generation::{
 		dispatch::{FinalizeInput, Input, Record},
@@ -13,21 +14,7 @@ use aidash_domain::{
 use serde_json::json;
 use uuid::Uuid;
 
-pub async fn prepare(
-	repository: &dyn GenerationDispatchRepository,
-	input: &Input,
-	peer: &str,
-) -> Result<()> {
-	input.usage.validate()?;
-	if input.usage.dispatcher_node != repository.node_id()
-		|| serde_json::to_vec(&input.boundary)?.len() > 65536
-	{
-		return Err(Error::Forbidden);
-	}
-	let digest = input.usage.digest()?;
-	let mut preparation = repository.begin_preparation().await?;
-	preparation.insert(input, peer, &digest).await?;
-	let record = preparation.record(input.usage.attempt_id).await?;
+pub fn verify_prepared(record: &Record, input: &Input, peer: &str, digest: &str) -> Result<()> {
 	if record.digest != digest
 		|| record.boundary != input.boundary
 		|| record.peer_node != peer
@@ -38,19 +25,35 @@ pub async fn prepare(
 	if record.state != "PREPARING" {
 		return Err(Error::RemoteSemantic(Failure::Pending));
 	}
-	preparation.commit().await
+	Ok(())
+}
+
+pub async fn prepare(
+	repository: &dyn GenerationDispatchRepository,
+	input: &Input,
+	peer: &str,
+) -> Result<()> {
+	input.usage.validate()?;
+	if input.usage.dispatcher_node != repository.node_id() {
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+	}
+	if serde_json::to_vec(&input.boundary)?.len() > 65536 {
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
+	}
+	let digest = input.usage.digest()?;
+	repository.prepare(input, peer, &digest).await
 }
 
 pub async fn bound(repository: &dyn GenerationDispatchRepository, input: &Input) -> Result<Record> {
 	let record = repository
 		.record(input.usage.attempt_id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	if record.digest != input.usage.digest()?
 		|| record.boundary != input.boundary
 		|| record.usage != json!(input.usage)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	Ok(record)
 }
@@ -100,10 +103,14 @@ pub async fn deliver(
 	let record = visibility
 		.terminal_record(attempt)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	let input = FinalizeInput {
 		usage: serde_json::from_value(record.usage)?,
-		result: serde_json::from_value(record.finalization.ok_or(Error::Forbidden)?)?,
+		result: serde_json::from_value(
+			record
+				.finalization
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?,
+		)?,
 	};
 	let local = settlement.local(&input.usage, &input.result).await;
 	drop(visibility);

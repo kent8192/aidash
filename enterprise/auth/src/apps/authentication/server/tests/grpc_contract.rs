@@ -4,6 +4,7 @@
 
 //! Exercise the actual Auth RPC policies and PostgreSQL state through mTLS.
 use aidash_application::{Error as ApplicationError, ports::accounts::Authority};
+use aidash_domain::ForbiddenReason;
 use aidash_integrations::authentication::{
 	Client, Settings,
 	proto::{
@@ -123,7 +124,9 @@ async fn actual_auth_grpc_preserves_session_stop_and_administrator_boundaries() 
 		client
 			.validate_interactive(Uuid::new_v4(), browser.id)
 			.await,
-		Err(ApplicationError::Forbidden)
+		Err(ApplicationError::ForbiddenBecause(
+			ForbiddenReason::NotVisible
+		))
 	));
 	let original = client.origin_binding(fixture.identity.id).await.unwrap();
 	assert_eq!(original.suspension_epoch, Some(0));
@@ -165,7 +168,9 @@ async fn actual_auth_grpc_preserves_session_stop_and_administrator_boundaries() 
 		client
 			.validate_interactive(fixture.identity.id, browser.id)
 			.await,
-		Err(ApplicationError::Forbidden)
+		Err(ApplicationError::ForbiddenBecause(
+			ForbiddenReason::AuthorityChanged
+		))
 	));
 	client
 		.validate_interactive(fixture.identity.id, desktop)
@@ -191,7 +196,9 @@ async fn actual_auth_grpc_preserves_session_stop_and_administrator_boundaries() 
 		client
 			.validate_interactive(fixture.identity.id, desktop)
 			.await,
-		Err(ApplicationError::Forbidden)
+		Err(ApplicationError::ForbiddenBecause(
+			ForbiddenReason::AuthorityChanged
+		))
 	));
 	// A suspended Account names its epoch so the Run can wait to resume (#876).
 	assert!(matches!(
@@ -210,11 +217,15 @@ async fn actual_auth_grpc_preserves_session_stop_and_administrator_boundaries() 
 		client
 			.validate_interactive(fixture.identity.id, desktop)
 			.await,
-		Err(ApplicationError::Forbidden)
+		Err(ApplicationError::ForbiddenBecause(
+			ForbiddenReason::AuthorityChanged
+		))
 	));
 	assert!(matches!(
 		client.validate_bound_origin(&original).await,
-		Err(ApplicationError::Forbidden)
+		Err(ApplicationError::ForbiddenBecause(
+			ForbiddenReason::AuthorityChanged
+		))
 	));
 	let fresh = client.origin_binding(fixture.identity.id).await.unwrap();
 	assert_eq!(fresh.suspension_epoch, Some(1));

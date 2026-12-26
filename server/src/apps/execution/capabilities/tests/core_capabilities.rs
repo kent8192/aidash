@@ -1,3 +1,5 @@
+// Nested futures of the Router and the Duty tests exceed the default query depth.
+#![recursion_limit = "256"]
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 #[path = "../../tests/support/fixtures.rs"]
 mod common;
@@ -98,10 +100,11 @@ async fn fixture_blob(pool: &sqlx::PgPool, root: &std::path::Path, digest: &str,
 	let path = root
 		.join("tenants")
 		.join(tenant_hash)
-		.join("sha256")
+		.join("sha256-g")
 		.join(&digest[..2])
 		.join(&digest[2..4])
-		.join(digest);
+		.join(digest)
+		.join("g1");
 	tokio::fs::create_dir_all(path.parent().unwrap())
 		.await
 		.unwrap();
@@ -109,11 +112,12 @@ async fn fixture_blob(pool: &sqlx::PgPool, root: &std::path::Path, digest: &str,
 	sqlx::query(
 		&Query::insert()
 			.into_table(Alias::new("core_blobs"))
-			.columns(["tenant", "digest", "size"].map(Alias::new))
+			.columns(["tenant", "digest", "size", "storage_generation"].map(Alias::new))
 			.values(vec![
 				"acme".into(),
 				digest.into(),
 				(bytes.len() as i64).into(),
+				1_i64.into(),
 			])
 			.unwrap()
 			.on_conflict(
@@ -169,10 +173,12 @@ impl CoreFixture {
 			#[cfg(feature = "capability-runtime-tests")]
 			if let Some(id) = self.runtime_space {
 				use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;
-				self.task_pod_runner()
-					.delete(&id.to_string())
-					.await
-					.unwrap();
+				let runner = self.task_pod_runner();
+				aidash_server::database::run_owner(aidash_server::database::run_root(
+					async |outside| runner.delete(outside, &id.to_string()).await,
+				))
+				.await
+				.unwrap();
 			}
 			// Tear down only this fixture's persisted interpreter identities. The
 			// real node guardian proves termination before the database is removed.
@@ -180,7 +186,7 @@ impl CoreFixture {
 				&Query::select()
 					.column(Alias::new("data"))
 					.from(Alias::new("core_records"))
-					.and_where(Expr::col(Alias::new("kind")).eq("python_session"))
+					.and_where(Expr::col(Alias::new("kind")).eq("journal_session"))
 					.and_where(
 						Expr::col(Alias::new("state")).is_in(["initial", "frozen", "running"]),
 					)
@@ -191,6 +197,9 @@ impl CoreFixture {
 			.unwrap();
 
 			for session in sessions {
+				if session["profile"] != "journal_eval" {
+					continue;
+				}
 				let sid: Uuid = serde_json::from_value(session["session_id"].clone()).unwrap();
 				let reply: Value = self
 					.f
@@ -201,9 +210,10 @@ impl CoreFixture {
 					.await
 					.unwrap()
 					.post(format!(
-						"{}/v1/sessions/{sid}/stop",
+						"{}/v2/journal-eval/sessions/{sid}/stop",
 						runner.endpoint.trim_end_matches('/')
 					))
+					.json(&json!({"run_id":session["run"],"instance":session["runner_instance"]}))
 					.timeout(std::time::Duration::from_secs(60))
 					.send()
 					.await
@@ -1093,20 +1103,24 @@ async fn withdrawing_the_agents_approval_stops_an_approved_request_before_it_is_
 		})
 		.unwrap()
 		.revision;
-	authorization
-		.set_catalog(
-			"acme",
-			&run.node,
-			&aidash_server::registry::EntityRef {
-				id: run.agent_id.clone(),
-				version: run.agent_version.clone(),
-			},
-			revision,
-			false,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&run.node,
+				&aidash_server::registry::EntityRef {
+					id: run.agent_id.clone(),
+					version: run.agent_version.clone(),
+				},
+				revision,
+				false,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let WorkerControl { stop, receiver } = worker_control;
 	let worker = tokio::spawn(aidash_server::capabilities::operations::run(
 		c.f.store.clone(),

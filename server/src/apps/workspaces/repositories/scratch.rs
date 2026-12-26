@@ -13,7 +13,7 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -51,7 +51,13 @@ pub(crate) async fn load(
 	tenant: &str,
 	id: Uuid,
 ) -> Result<Option<ScratchSpace>> {
-	load_with_lock(tx, tenant, id, Some(LockType::NoKeyUpdate)).await
+	load_with_lock(
+		tx,
+		tenant,
+		id,
+		Some(crate::database::lock_order::LockMode::NoKeyUpdate),
+	)
+	.await
 }
 
 /// Reads without a lock, for a check that decides nothing about the row's future.
@@ -69,14 +75,20 @@ pub(crate) async fn hold_for_use(
 	tenant: &str,
 	id: Uuid,
 ) -> Result<Option<ScratchSpace>> {
-	load_with_lock(tx, tenant, id, Some(LockType::Share)).await
+	load_with_lock(
+		tx,
+		tenant,
+		id,
+		Some(crate::database::lock_order::LockMode::Share),
+	)
+	.await
 }
 
 async fn load_with_lock(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	id: Uuid,
-	lock: Option<LockType>,
+	lock: Option<crate::database::lock_order::LockMode>,
 ) -> Result<Option<ScratchSpace>> {
 	let mut query = Query::select();
 	query
@@ -99,18 +111,29 @@ async fn load_with_lock(
 		.from(Alias::new("scratch_spaces"))
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
 		.and_where(Expr::col("id").eq(Expr::value(id)));
-	if let Some(lock) = lock {
-		if crate::database::sweep::active() {
-			query
-				.lock(lock)
-				.lock_behavior(reinhardt::query::LockBehavior::Nowait);
+	let row = if let Some(lock) = lock {
+		let behavior = if crate::database::sweep::active() {
+			Some(crate::database::lock_order::NonBlocking::Nowait)
 		} else {
 			// lock-wait: interactive edits serialize this required row through commit.
-			query.lock(lock);
-		}
-	}
-	let (sql, values) = query.build(PostgresQueryBuilder);
-	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
+			None
+		};
+		crate::database::lock_order::query_optional(
+			tx,
+			crate::database::lock_order::LockResource::ScratchSpaces,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			lock,
+			behavior,
+			query,
+			None,
+		)
+		.await?
+		.map(crate::database::native::Row::into_inner)
+	} else {
+		let (sql, values) = query.build(PostgresQueryBuilder);
+		tx.fetch_optional(&sql, convert_values(values)).await?
+	};
+	let Some(row) = row else {
 		return Ok(None);
 	};
 	let err = reinhardt::core::exception::Error::from;
@@ -426,22 +449,33 @@ async fn touch(
 		.and_where(Expr::col("space_id").eq(Expr::value(id)))
 		.and_where(Expr::col("last_used_at").lt(Expr::value(now - chrono::Duration::minutes(1))))
 		.and_where(Expr::exists(active.clone()))
-		.lock(LockType::NoKeyUpdate)
-		.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
 		.to_owned();
-	let (sql, values) = Query::update()
-		.table(Alias::new(HEARTBEATS))
-		.value(Alias::new("last_used_at"), now)
-		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-		.and_where(Expr::col("space_id").in_subquery(stale))
-		.build(PostgresQueryBuilder);
-	if tx
-		.execute(&sql, convert_values(values))
-		.await?
-		.rows_affected
-		> 0
+	if crate::database::lock_order::query_optional(
+		tx,
+		crate::database::lock_order::LockResource::ScratchSpaceHeartbeats,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		Some(crate::database::lock_order::NonBlocking::SkipLocked),
+		stale,
+		None,
+	)
+	.await?
+	.is_some()
 	{
-		return Ok(());
+		let (sql, values) = Query::update()
+			.table(Alias::new(HEARTBEATS))
+			.value(Alias::new("last_used_at"), now)
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("space_id").eq(Expr::value(id)))
+			.build(PostgresQueryBuilder);
+		if tx
+			.execute(&sql, convert_values(values))
+			.await?
+			.rows_affected
+			> 0
+		{
+			return Ok(());
+		}
 	}
 	// The first use inserts the row. Any heartbeat, fresh or held by
 	// another use, means there is nothing to insert, so only two first uses
@@ -509,14 +543,22 @@ fn last_used_at() -> Expr {
 
 pub(crate) async fn delete(tx: &mut dyn TransactionExecutor, tenant: &str, id: Uuid) -> Result<()> {
 	let err = reinhardt::core::exception::Error::from;
-	let found = SpaceRecord::objects()
-		.filter(SpaceRecord::field_tenant().eq(tenant))
-		.filter(SpaceRecord::field_id().eq(id))
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(err)?;
-	if found.is_empty() {
+	let found = crate::database::lock_order::query_optional(
+		tx,
+		crate::database::lock_order::LockResource::ScratchSpaces,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new(SpaceRecord::table_name()))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_owned(),
+		None,
+	)
+	.await?;
+	if found.is_none() {
 		return Err(Error::NotFound("Scratch Space".into()));
 	}
 	SpaceRecord::objects()
@@ -540,7 +582,7 @@ pub(crate) async fn remote_person(
 	// blocking activation, which shares it too; the Node lock below
 	// serializes first allocation.
 	let tenant = access.identity.tenant.clone();
-	let (sql, values) = Query::select()
+	let admission_query = Query::select()
 		.column(Alias::new("credential_id"))
 		.expr_as(
 			Expr::cust("COALESCE(subject_chain[1], '')"),
@@ -563,52 +605,84 @@ pub(crate) async fn remote_person(
 					.to_owned(),
 			),
 		)
-		.lock(LockType::Share)
-		.build(PostgresQueryBuilder);
-	let admission = access
+		.to_owned();
+	// Discover credential_id unlocked first so AuthorizationCredentials (520)
+	// is locked before AuthorizationRemoteAdmissions (1337) (ADR 0256).
+	let (sql, values) = admission_query.build(PostgresQueryBuilder);
+	let discovered: Uuid = access
 		.tx
 		.fetch_optional(&sql, convert_values(values))
 		.await
 		.map_err(crate::Error::from)?
-		.ok_or(aidash_application::Error::Forbidden)?;
-	let credential: Uuid = admission
+		.ok_or(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?
 		.get("credential_id")
 		.map_err(reinhardt::core::exception::Error::from)
 		.map_err(crate::Error::from)?;
-	let person: String = if credential.is_nil() {
-		// A Node of the Run's own Tenant acts for a subject of that Tenant
-		// without a credential (ADR 0064), so the person who started the
-		// work is the root of the chain the admission recorded (#751).
-		let root: String = admission
-			.get("root_subject")
-			.map_err(reinhardt::core::exception::Error::from)
-			.map_err(crate::Error::from)?;
-		if root.is_empty() {
-			return Err(aidash_application::Error::Forbidden);
-		}
-		root
+	let locked_person = if discovered.is_nil() {
+		None
 	} else {
-		let (sql, values) = Query::select()
-			.column(Alias::new("subject"))
-			.from(Alias::new("authorization_credentials"))
-			.and_where(Expr::col("id").eq(Expr::value(credential)))
-			.and_where(Expr::col("tenant").eq(tenant.clone()))
-			.and_where(Expr::col("revoked_at").is_null())
-			.and_where(Expr::col("expires_at").gt(Expr::value(chrono::Utc::now())))
-			.lock(LockType::Share)
-			.build(PostgresQueryBuilder);
-		let row = access
-			.tx
-			.fetch_optional(&sql, convert_values(values))
-			.await
-			.map_err(crate::Error::from)?
-			.ok_or(aidash_application::Error::Forbidden)?;
-		row.get("subject")
-			.map_err(reinhardt::core::exception::Error::from)
-			.map_err(crate::Error::from)?
+		let row = crate::database::lock_order::query_optional(
+			access.tx.as_mut(),
+			crate::database::lock_order::LockResource::AuthorizationCredentials,
+			vec![crate::database::lock_order::LockKey::Uuid(discovered)],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
+				.column(Alias::new("subject"))
+				.from(Alias::new("authorization_credentials"))
+				.and_where(Expr::col("id").eq(Expr::value(discovered)))
+				.and_where(Expr::col("tenant").eq(tenant.clone()))
+				.and_where(Expr::col("revoked_at").is_null())
+				.and_where(Expr::col("expires_at").gt(Expr::value(chrono::Utc::now())))
+				.to_owned(),
+			None,
+		)
+		.await?
+		.ok_or(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		))?;
+		Some(row.try_get::<String>("subject")?)
+	};
+	let admission = crate::database::lock_order::query_optional(
+		access.tx.as_mut(),
+		crate::database::lock_order::LockResource::AuthorizationRemoteAdmissions,
+		vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+		crate::database::lock_order::LockMode::Share,
+		None,
+		admission_query,
+		None,
+	)
+	.await?
+	.ok_or(aidash_application::Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
+	let credential: Uuid = admission.try_get("credential_id")?;
+	if credential != discovered {
+		return Err(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
+	}
+	let person: String = match locked_person {
+		Some(subject) => subject,
+		None => {
+			// A Node of the Run's own Tenant acts for a subject of that Tenant
+			// without a credential (ADR 0064), so the person who started the
+			// work is the root of the chain the admission recorded (#751).
+			let root: String = admission.try_get("root_subject")?;
+			if root.is_empty() {
+				return Err(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				));
+			}
+			root
+		}
 	};
 	if !access.subjects.contains(&person) {
-		return Err(aidash_application::Error::Forbidden);
+		return Err(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	Ok(person)
 }
@@ -868,51 +942,64 @@ struct PendingSpaceWipe {
 	generation: i64,
 }
 
-async fn claim_pending_space_wipe(store: &Store) -> Result<Option<PendingSpaceWipe>> {
+async fn claim_pending_space_wipe(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<Option<PendingSpaceWipe>> {
 	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 
-	let mut tx = store
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+	store
 		.pool
-		.begin(&TenancyScope::Deployment(
-			DeploymentScopeReason::CapabilityMaintenance,
-		))
-		.await?;
-	let (sql, values) = Query::select()
-		.columns(["id", "tenant", "wipe_generation"].map(Alias::new))
-		.from(Alias::new("scratch_spaces"))
-		.and_where(Expr::col("wipe_generation").gt(Expr::col("wipe_completed_generation")))
-		.and_where(Expr::col("id").is_not_in(deferred_wipes()))
-		.order_by_expr(last_used_at(), reinhardt::query::Order::Asc)
-		.limit(1)
-		.lock(LockType::NoKeyUpdate)
-		.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
-		.build(PostgresQueryBuilder);
-	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
-		tx.commit().await?;
-		return Ok(None);
-	};
-	let err = reinhardt::core::exception::Error::from;
-	let id: Uuid = row.get("id").map_err(err)?;
-	let tenant: String = row.get("tenant").map_err(err)?;
-	let generation: i64 = row.get("wipe_generation").map_err(err)?;
-	crate::apps::execution::repositories::task_pods::purge_space(&mut tx, &tenant, id).await?;
-	tx.commit().await?;
-	Ok(Some(PendingSpaceWipe {
-		id,
-		tenant,
-		generation,
-	}))
+		.scoped_with(outside, &scope, async |tx| {
+			let query = Query::select()
+				.columns(["id", "tenant", "wipe_generation"].map(Alias::new))
+				.from(Alias::new("scratch_spaces"))
+				.and_where(Expr::col("wipe_generation").gt(Expr::col("wipe_completed_generation")))
+				.and_where(Expr::col("id").is_not_in(deferred_wipes()))
+				.order_by_expr(last_used_at(), reinhardt::query::Order::Asc)
+				.limit(1)
+				.to_owned();
+			let Some(row) = crate::database::lock_order::query_optional(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::ScratchSpaces,
+				vec![crate::database::lock_order::LockKey::All],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				Some(crate::database::lock_order::NonBlocking::SkipLocked),
+				query,
+				None,
+			)
+			.await?
+			else {
+				return Ok(None);
+			};
+			let id: Uuid = row.try_get("id")?;
+			let tenant: String = row.try_get("tenant")?;
+			let generation: i64 = row.try_get("wipe_generation")?;
+			crate::apps::execution::repositories::task_pods::purge_space(tx, &tenant, id).await?;
+			Ok(Some(PendingSpaceWipe {
+				id,
+				tenant,
+				generation,
+			}))
+		})
+		.await
 }
 
-async fn legacy_purge_space(store: &Store, space: Uuid) -> Result<()> {
+async fn legacy_purge_space(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	space: Uuid,
+) -> Result<()> {
 	use aidash_application::ports::capabilities::runner::RunnerTransport;
 
 	let transport = crate::bootstrap::operation_runner(store)?;
 	let reply = transport
 		.request(
+			outside,
 			"POST",
 			"/v3/legacy-spaces/purge",
-			Some(&serde_json::json!({"scratch_space_id": space})),
+			Some(&aidash_application::ports::capabilities::runner::legacy_purge(space)),
 		)
 		.await?;
 	if reply["deleted"] != true {
@@ -923,48 +1010,54 @@ async fn legacy_purge_space(store: &Store, space: Uuid) -> Result<()> {
 	Ok(())
 }
 
-async fn complete_space_wipe(store: &Store, wipe: &PendingSpaceWipe) -> Result<()> {
+async fn complete_space_wipe(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	wipe: &PendingSpaceWipe,
+) -> Result<()> {
 	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 
-	let mut tx = store
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+	store
 		.pool
-		.begin(&TenancyScope::Deployment(
-			DeploymentScopeReason::CapabilityMaintenance,
-		))
-		.await?;
-	let (sql, values) = Query::update()
-		.table(Alias::new("scratch_spaces"))
-		.value(Alias::new("wipe_completed_generation"), wipe.generation)
-		.and_where(Expr::col("wipe_generation").eq(wipe.generation))
-		.and_where(Expr::col("tenant").eq(wipe.tenant.clone()))
-		.and_where(Expr::col("id").eq(Expr::value(wipe.id)))
-		.and_where(Expr::col("wipe_completed_generation").lt(wipe.generation))
-		.build(PostgresQueryBuilder);
-	if tx
-		.execute(&sql, convert_values(values))
-		.await?
-		.rows_affected
-		!= 1
-	{
-		return Err(Error::TransactionPending);
-	}
-	tx.commit().await?;
-	Ok(())
+		.scoped_with(outside, &scope, async |tx| {
+			let (sql, values) = Query::update()
+				.table(Alias::new("scratch_spaces"))
+				.value(Alias::new("wipe_completed_generation"), wipe.generation)
+				.and_where(Expr::col("wipe_generation").eq(wipe.generation))
+				.and_where(Expr::col("tenant").eq(wipe.tenant.clone()))
+				.and_where(Expr::col("id").eq(Expr::value(wipe.id)))
+				.and_where(Expr::col("wipe_completed_generation").lt(wipe.generation))
+				.build(PostgresQueryBuilder);
+			if tx
+				.execute(&sql, convert_values(values))
+				.await?
+				.rows_affected
+				!= 1
+			{
+				return Err(Error::TransactionPending);
+			}
+			Ok(())
+		})
+		.await
 }
 
 /// Record pending layer discards and warm-pod retirements under the locks,
 /// commit, wake the outbox, and then send the legacy Runner purge outside any
 /// lock or open transaction. A lost acknowledgment leaves `wipe_completed_generation`
 /// behind so the next pass retries before this Space can start a Pod.
-pub(crate) async fn wipe_pending_space(store: &Store) -> Result<()> {
+pub(crate) async fn wipe_pending_space(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<()> {
 	if store.capabilities.0.runner.is_none() {
 		return Ok(());
 	}
-	let Some(wipe) = claim_pending_space_wipe(store).await? else {
+	let Some(wipe) = claim_pending_space_wipe(outside, store).await? else {
 		return Ok(());
 	};
 	crate::apps::execution::repositories::task_pods::outbox::wake();
-	if let Err(error) = legacy_purge_space(store, wipe.id).await {
+	if let Err(error) = legacy_purge_space(outside, store, wipe.id).await {
 		wipe_failed(wipe.id);
 		return Err(Error::upstream(
 			aidash_application::upstream::Service::Runner,
@@ -972,7 +1065,7 @@ pub(crate) async fn wipe_pending_space(store: &Store) -> Result<()> {
 			error.to_string(),
 		));
 	}
-	complete_space_wipe(store, &wipe).await?;
+	complete_space_wipe(outside, store, &wipe).await?;
 	wipe_done(wipe.id);
 	Ok(())
 }
@@ -981,20 +1074,23 @@ pub(crate) async fn request_thread_wipe(access: &mut Access, thread: Uuid) -> Re
 	access.require_thread(thread, "thread.read").await?;
 	access.require_thread(thread, "message.create").await?;
 	super::conducted::require_open(&mut access.tx, thread).await?;
-	let (sql, values) = Query::update()
-		.table(Alias::new("threads"))
-		.value(Alias::new("scratch_wipe_requested"), true)
-		.and_where(Expr::col("tenant").eq(access.identity.tenant.clone()))
-		.and_where(Expr::col("id").eq(Expr::value(thread)))
-		.and_where(Expr::col("deleted_at").is_null())
-		.build(PostgresQueryBuilder);
-	if access
-		.tx
-		.execute(&sql, convert_values(values))
-		.await?
-		.rows_affected
-		!= 1
-	{
+	let tenant = access.identity.tenant.clone();
+	let affected = crate::database::lock_order::execute_update_for_mode(
+		access.tx.as_mut(),
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(thread)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("scratch_wipe_requested"), true)
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(Expr::col("id").eq(Expr::value(thread)))
+				.and_where(Expr::col("deleted_at").is_null());
+		},
+	)
+	.await?;
+	if affected != 1 {
 		return Err(Error::NotFound("Thread".into()));
 	}
 	Ok(())
@@ -1011,112 +1107,144 @@ struct PendingThreadWipe {
 	runs: Vec<Uuid>,
 }
 
+struct InactiveThreadWipe {
+	tenant: String,
+	thread: Uuid,
+	space_id: Uuid,
+	ticket: String,
+	deleted: bool,
+	generation: i64,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum ClaimedThreadWipe {
+	None,
+	Inactive(InactiveThreadWipe),
+	Ready(PendingThreadWipe),
+}
+
+async fn claim_pending_thread_wipe_state(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	default_image: &str,
+	policy: &crate::config::ScratchOperatorPolicy,
+) -> Result<ClaimedThreadWipe> {
+	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+	store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			let query = Query::select()
+				.columns(["id", "tenant", "scratch_space_id"].map(Alias::new))
+				.expr_as(Expr::col("xmin").cast_as("text"), Alias::new("wipe_ticket"))
+				.expr_as(Expr::col("deleted_at").is_not_null(), Alias::new("deleted"))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("scratch_wipe_requested").eq(true))
+				.and_where(Expr::col("id").is_not_in(deferred_wipes()))
+				// A Thread whose Scratch Space wipe is still pending waits for it without
+				// holding back the Threads queued behind it.
+				.and_where(
+					Expr::col("scratch_space_id").not_in_subquery(
+						Query::select()
+							.column(Alias::new("id"))
+							.from(Alias::new("scratch_spaces"))
+							.and_where(
+								Expr::col("wipe_generation")
+									.gt(Expr::col("wipe_completed_generation")),
+							)
+							.to_owned(),
+					),
+				)
+				.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+				.limit(1)
+				.to_owned();
+			let Some(row) = crate::database::lock_order::query_optional(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::Threads,
+				vec![crate::database::lock_order::LockKey::All],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				Some(crate::database::lock_order::NonBlocking::SkipLocked),
+				query,
+				None,
+			)
+			.await?
+			else {
+				return Ok(ClaimedThreadWipe::None);
+			};
+			let thread: Uuid = row.try_get("id")?;
+			let tenant: String = row.try_get("tenant")?;
+			let space_id: Uuid = row.try_get("scratch_space_id")?;
+			let ticket: String = row.try_get("wipe_ticket")?;
+			let deleted: bool = row.try_get("deleted")?;
+			let space = read(&mut **tx, &tenant, space_id)
+				.await?
+				.ok_or_else(|| Error::NotFound("Thread Scratch Space".into()))?;
+			if space.wipe_pending() {
+				return Ok(ClaimedThreadWipe::None);
+			}
+			if space.state != ScratchState::Active {
+				return Ok(ClaimedThreadWipe::Inactive(InactiveThreadWipe {
+					tenant,
+					thread,
+					space_id,
+					ticket,
+					deleted,
+					generation: space.wipe_generation,
+				}));
+			}
+			let settings =
+				match crate::apps::execution::services::execution_pod_command::pod_settings(
+					&space,
+					&tenant,
+					policy,
+					default_image,
+				) {
+					Ok(settings) => settings,
+					Err(error) => {
+						wipe_failed(thread);
+						return Err(error);
+					}
+				};
+			let runs = if deleted {
+				let sql = Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("tenant").eq(tenant.clone()))
+					.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+					.and_where(Expr::col("node").eq(space.node.as_str().to_owned()))
+					.to_string(PostgresQueryBuilder);
+				crate::database::native::query_scalar(&sql)
+					.scalar_all(&mut **tx)
+					.await?
+			} else {
+				Vec::new()
+			};
+			Ok(ClaimedThreadWipe::Ready(PendingThreadWipe {
+				generation: space.wipe_generation,
+				thread,
+				tenant,
+				space_id,
+				ticket,
+				deleted,
+				settings,
+				runs,
+			}))
+		})
+		.await
+}
+
+#[cfg(test)]
 async fn claim_pending_thread_wipe(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	default_image: &str,
 	policy: &crate::config::ScratchOperatorPolicy,
 ) -> Result<Option<PendingThreadWipe>> {
-	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
-
-	let mut tx = store
-		.pool
-		.begin(&TenancyScope::Deployment(
-			DeploymentScopeReason::CapabilityMaintenance,
-		))
-		.await?;
-	let (sql, values) = Query::select()
-		.columns(["id", "tenant", "scratch_space_id"].map(Alias::new))
-		.expr_as(Expr::col("xmin").cast_as("text"), Alias::new("wipe_ticket"))
-		.expr_as(Expr::col("deleted_at").is_not_null(), Alias::new("deleted"))
-		.from(Alias::new("threads"))
-		.and_where(Expr::col("scratch_wipe_requested").eq(true))
-		.and_where(Expr::col("id").is_not_in(deferred_wipes()))
-		// A Thread whose Scratch Space wipe is still pending waits for it without
-		// holding back the Threads queued behind it.
-		.and_where(
-			Expr::col("scratch_space_id").not_in_subquery(
-				Query::select()
-					.column(Alias::new("id"))
-					.from(Alias::new("scratch_spaces"))
-					.and_where(
-						Expr::col("wipe_generation").gt(Expr::col("wipe_completed_generation")),
-					)
-					.to_owned(),
-			),
-		)
-		.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
-		.limit(1)
-		.lock(LockType::NoKeyUpdate)
-		.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
-		.build(PostgresQueryBuilder);
-	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
-		tx.commit().await?;
-		return Ok(None);
-	};
-	let err = reinhardt::core::exception::Error::from;
-	let thread: Uuid = row.get("id").map_err(err)?;
-	let tenant: String = row.get("tenant").map_err(err)?;
-	let space_id: Uuid = row.get("scratch_space_id").map_err(err)?;
-	let ticket: String = row.get("wipe_ticket").map_err(err)?;
-	let deleted: bool = row.get("deleted").map_err(err)?;
-	let space = read(&mut *tx, &tenant, space_id)
-		.await?
-		.ok_or_else(|| Error::NotFound("Thread Scratch Space".into()))?;
-	if space.wipe_pending() {
-		tx.commit().await?;
-		return Ok(None);
+	match claim_pending_thread_wipe_state(outside, store, default_image, policy).await? {
+		ClaimedThreadWipe::Ready(wipe) => Ok(Some(wipe)),
+		ClaimedThreadWipe::None | ClaimedThreadWipe::Inactive(_) => Ok(None),
 	}
-	if space.state != ScratchState::Active {
-		tx.commit().await?;
-		let wipe = crate::apps::execution::repositories::task_pods::ThreadWipe {
-			tenant: &tenant,
-			thread,
-			space: space_id,
-			ticket: &ticket,
-			deleted,
-			generation: space.wipe_generation,
-		};
-		crate::apps::execution::repositories::task_pods::wipe_thread(store, &wipe, None).await?;
-		wipe_done(thread);
-		return Ok(None);
-	}
-	let settings = match crate::apps::execution::services::execution_pod_command::pod_settings(
-		&space,
-		&tenant,
-		policy,
-		default_image,
-	) {
-		Ok(settings) => settings,
-		Err(error) => {
-			wipe_failed(thread);
-			return Err(error);
-		}
-	};
-	let runs = if deleted {
-		let sql = Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("tenant").eq(tenant.clone()))
-			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-			.and_where(Expr::col("node").eq(space.node.as_str().to_owned()))
-			.to_string(PostgresQueryBuilder);
-		crate::database::native::query_scalar(&sql)
-			.scalar_all(&mut *tx)
-			.await?
-	} else {
-		Vec::new()
-	};
-	tx.commit().await?;
-	Ok(Some(PendingThreadWipe {
-		generation: space.wipe_generation,
-		thread,
-		tenant,
-		space_id,
-		ticket,
-		deleted,
-		settings,
-		runs,
-	}))
 }
 
 async fn execute_thread_wipe(store: &Store, wipe: &PendingThreadWipe) -> Result<()> {
@@ -1127,22 +1255,29 @@ async fn execute_thread_wipe(store: &Store, wipe: &PendingThreadWipe) -> Result<
 		// already on their way to this Pod before removing the directory, so
 		// they cannot recreate it after the wipe.
 		let runner = crate::bootstrap::operation_runner(store)?;
-		for run in &wipe.runs {
-			runner
-				.stop_run(
-					&wipe.space_id.to_string(),
-					&run.to_string(),
-					RunStopReason::RunCancelled,
-				)
-				.await
-				.map_err(|error| {
-					Error::upstream(
-						aidash_application::upstream::Service::Runner,
-						"stop Run",
-						error.to_string(),
-					)
-				})?;
-		}
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				for run in &wipe.runs {
+					runner
+						.stop_run(
+							outside,
+							&wipe.space_id.to_string(),
+							&run.to_string(),
+							RunStopReason::RunCancelled,
+						)
+						.await
+						.map_err(|error| {
+							Error::upstream(
+								aidash_application::upstream::Service::Runner,
+								"stop Run",
+								error.to_string(),
+							)
+						})?;
+				}
+				Ok::<(), Error>(())
+			},
+		))
+		.await?;
 	}
 	let request = crate::apps::execution::repositories::task_pods::ThreadWipe {
 		tenant: &wipe.tenant,
@@ -1167,10 +1302,35 @@ pub(crate) async fn wipe_pending_thread(store: &Store) -> Result<()> {
 	let Some(bound) = store.in_process.get() else {
 		return Ok(());
 	};
-	let Some(wipe) =
-		claim_pending_thread_wipe(store, &profile.image, &bound.config.scratch_policy).await?
-	else {
-		return Ok(());
+	let claimed = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			claim_pending_thread_wipe_state(
+				outside,
+				store,
+				&profile.image,
+				&bound.config.scratch_policy,
+			)
+			.await
+		},
+	))
+	.await?;
+	let wipe = match claimed {
+		ClaimedThreadWipe::None => return Ok(()),
+		ClaimedThreadWipe::Inactive(inactive) => {
+			let wipe = crate::apps::execution::repositories::task_pods::ThreadWipe {
+				tenant: &inactive.tenant,
+				thread: inactive.thread,
+				space: inactive.space_id,
+				ticket: &inactive.ticket,
+				deleted: inactive.deleted,
+				generation: inactive.generation,
+			};
+			crate::apps::execution::repositories::task_pods::wipe_thread(store, &wipe, None)
+				.await?;
+			wipe_done(inactive.thread);
+			return Ok(());
+		}
+		ClaimedThreadWipe::Ready(wipe) => wipe,
 	};
 	if let Err(error) = execute_thread_wipe(store, &wipe).await {
 		wipe_failed(wipe.thread);
@@ -1359,7 +1519,9 @@ impl aidash_application::scratch::ScratchScope for ScratchAdapter<'_> {
 			.record(&[(evaluation, decision.clone())])
 			.await?;
 		if !decision.allowed {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		Ok(())
 	}
@@ -1371,12 +1533,16 @@ impl aidash_application::scratch::ScratchScope for ScratchAdapter<'_> {
 		let resource = self.access.node_resource(node).await?;
 		use aidash_domain::identity::tenant_administration::{NODE_ADMINISTER, NODE_USE};
 		if !self.may_own(person) {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		if !self.access.decide(&resource, NODE_USE).await?
 			&& !self.access.decide(&resource, NODE_ADMINISTER).await?
 		{
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		for action in [NODE_USE, NODE_ADMINISTER] {
 			let evaluation = self.access.evaluation(person, &resource, action);
@@ -1389,7 +1555,9 @@ impl aidash_application::scratch::ScratchScope for ScratchAdapter<'_> {
 				return Ok(());
 			}
 		}
-		Err(aidash_application::Error::Forbidden)
+		Err(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 
 	async fn limits(
@@ -1418,7 +1586,9 @@ impl aidash_application::scratch::ScratchScope for ScratchAdapter<'_> {
 	}
 	async fn validate_owner(&mut self, person: &str) -> aidash_application::Result<()> {
 		if !self.may_own(person) {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		Ok(())
 	}
@@ -1436,7 +1606,9 @@ impl aidash_application::scratch::ScratchScope for ScratchAdapter<'_> {
 				.get(member)
 				.is_some_and(|subject| subject.kind == SubjectKind::User && subject.enabled)
 		}) {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		Ok(())
 	}
@@ -1551,7 +1723,9 @@ impl ScratchServices for NativeScratchServices<'_> {
 				.get(&access.identity.tenant)
 				.is_some_and(|images| images.contains(image))
 		{
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		}
 		Ok(())
 	}
@@ -1587,7 +1761,9 @@ impl ScratchServices for NativeScratchServices<'_> {
 						.await
 						.map_err(aidash_application::Error::from)?
 					{
-						return Err(aidash_application::Error::Forbidden);
+						return Err(aidash_application::Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotVisible,
+						));
 					}
 					aidash_domain::egress::definition(&entry)?;
 				}
@@ -1620,7 +1796,9 @@ impl ScratchServices for NativeScratchServices<'_> {
 			.await
 			.map_err(crate::Error::from)?;
 		if result.rows_affected != 1 {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		Ok(())
 	}
@@ -1640,47 +1818,60 @@ impl NativeScratchServices<'_> {
 		access: &mut Access,
 		run: &aidash_domain::RunMetadata,
 	) -> aidash_application::Result<(Uuid, String)> {
-		if !run.is_local(&access.node_id) {
-			let person = remote_person(access, run).await?;
-			let id = default_space_id(&mut **access.tx, &access.identity.tenant, run.node.as_str())
-				.await
-				.map_err(aidash_application::Error::from)?;
-			return Ok((id, person));
-		}
-
-		let (sql, values) = Query::select()
-			.columns([Alias::new("scratch_space_id"), Alias::new("created_by")])
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
-			.and_where(Expr::col("tenant").eq(Expr::value(access.identity.tenant.clone())))
-			.and_where(Expr::col("node").eq(Expr::value(run.node.as_str().to_owned())))
-			.build(PostgresQueryBuilder);
-		let row = access
-			.tx
-			.fetch_optional(&sql, convert_values(values))
-			.await
-			.map_err(crate::Error::from)?
-			.ok_or(aidash_application::Error::Forbidden)?;
-		let err = reinhardt::core::exception::Error::from;
-		let id = row
-			.get("scratch_space_id")
-			.map_err(err)
-			.map_err(crate::Error::from)?;
-		let starter: String = row
-			.get("created_by")
-			.map_err(err)
-			.map_err(crate::Error::from)?;
-		if !access
-			.snapshot
-			.bundle
-			.subjects
-			.get(&starter)
-			.is_some_and(|subject| subject.enabled)
-		{
-			return Err(aidash_application::Error::Forbidden);
-		}
-		Ok((id, starter))
+		run_binding(access, run).await
 	}
+}
+
+/// The Scratch Space bound to `run` and the person whose authority over it the
+/// Run uses, while that person is still a subject of the Tenant.
+pub(crate) async fn run_binding(
+	access: &mut Access,
+	run: &aidash_domain::RunMetadata,
+) -> aidash_application::Result<(Uuid, String)> {
+	if !run.is_local(&access.node_id) {
+		let person = remote_person(access, run).await?;
+		let id = default_space_id(&mut **access.tx, &access.identity.tenant, run.node.as_str())
+			.await
+			.map_err(aidash_application::Error::from)?;
+		return Ok((id, person));
+	}
+
+	let (sql, values) = Query::select()
+		.columns([Alias::new("scratch_space_id"), Alias::new("created_by")])
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
+		.and_where(Expr::col("tenant").eq(Expr::value(access.identity.tenant.clone())))
+		.and_where(Expr::col("node").eq(Expr::value(run.node.as_str().to_owned())))
+		.build(PostgresQueryBuilder);
+	let row = access
+		.tx
+		.fetch_optional(&sql, convert_values(values))
+		.await
+		.map_err(crate::Error::from)?
+		.ok_or(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
+	let err = reinhardt::core::exception::Error::from;
+	let id = row
+		.get("scratch_space_id")
+		.map_err(err)
+		.map_err(crate::Error::from)?;
+	let starter: String = row
+		.get("created_by")
+		.map_err(err)
+		.map_err(crate::Error::from)?;
+	if !access
+		.snapshot
+		.bundle
+		.subjects
+		.get(&starter)
+		.is_some_and(|subject| subject.enabled)
+	{
+		return Err(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
+	}
+	Ok((id, starter))
 }
 
 #[cfg(test)]

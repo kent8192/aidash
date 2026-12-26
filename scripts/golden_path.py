@@ -158,7 +158,8 @@ def register_node(base, tenant, source_address, endpoint, administrator, reachab
 
 
 DEFAULT_FEDERATION_TOOLS = ["task_create", "deliverable_note", "thread_message", "thread_read", "thread_observe",
-                            "memory_recall", "memory_reflect", "memory_mutate", "human_request", "skill_read", "skill_asset_read"]
+                            "memory_list", "memory_grep", "memory_read", "memory_amend", "human_request",
+                            "skill_list", "skill_load", "skill_read", "skill_asset_read"]
 
 
 def list_federation_tools(base, tenant, source_address, administrator, tools, hosts=()):
@@ -410,7 +411,11 @@ def native_run_context(body):
             elif source == "tool":
                 invocation = envelope["provenance"]["invocation"]
                 if invocation in calls:
-                    results.append({"kind": "tool", "call": calls[invocation], "result": envelope["content"]})
+                    # A success is read by its tool's own fields; an error keeps its status.
+                    result = envelope["content"]
+                    if isinstance(result, dict) and result.get("status") in ("done", "waiting"):
+                        result = result.get("data", result)
+                    results.append({"kind": "tool", "call": calls[invocation], "result": result})
     for field in ("tasks", "messages"):
         records = snapshot["thread"][field]
         snapshot["thread"][field] = list({record["id"]: record for record in records}.values())

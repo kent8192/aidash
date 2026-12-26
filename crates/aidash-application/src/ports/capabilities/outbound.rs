@@ -1,21 +1,19 @@
 //! Every authority scope owns its transaction until durable admission or publication finishes.
-use crate::Result;
+use crate::{OutsideTx, Result};
 use aidash_domain::capabilities::records::Record;
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 pub struct FetchPolicy {
 	pub origins: Vec<String>,
 	pub output_bytes: u64,
 }
-pub struct AuthorizedRun {
-	pub id: Uuid,
-	pub thread_id: Uuid,
-}
 #[async_trait]
 pub trait OutboundTransport: Send + Sync {
 	async fn fetch(
 		&self,
+		outside: &mut OutsideTx,
 		url: &str,
 		targets: &Value,
 		policy: &FetchPolicy,
@@ -26,15 +24,21 @@ pub trait OutboundRepository: Send + Sync {
 	fn fetch_policy(&self) -> FetchPolicy;
 	async fn active_operations(&self) -> Result<Vec<Uuid>>;
 	async fn snapshot(&self, id: Uuid) -> Result<Record>;
-	async fn begin(&self, record: &Record) -> Result<Box<dyn OutboundScope + '_>>;
+	async fn check_withdrawn(&self, outside: &mut OutsideTx, record: &Record) -> Result<()>;
+	async fn admit_attempt(
+		&self,
+		outside: &mut OutsideTx,
+		snapshot: &Record,
+		now: DateTime<Utc>,
+		deadline: DateTime<Utc>,
+	) -> Result<Option<Record>>;
+	async fn complete_attempt(
+		&self,
+		outside: &mut OutsideTx,
+		record: &Record,
+		status: u16,
+		bytes: &[u8],
+		final_url: &str,
+	) -> Result<()>;
 	async fn fail(&self, id: Uuid, message: &str) -> Result<()>;
-}
-#[async_trait]
-pub trait OutboundScope: Send {
-	async fn load(&mut self, id: Uuid) -> Result<Record>;
-	async fn authorize(&mut self, record: &Record) -> Result<AuthorizedRun>;
-	async fn update(&mut self, record: &mut Record) -> Result<()>;
-	async fn put(&mut self, area: Option<Uuid>, bytes: &[u8]) -> Result<(Uuid, String)>;
-	async fn event(&mut self, run: &AuthorizedRun, id: Uuid, status: u16) -> Result<()>;
-	async fn finish(self: Box<Self>, result: Result<Option<Record>>) -> Result<Option<Record>>;
 }

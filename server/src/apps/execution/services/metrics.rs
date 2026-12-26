@@ -55,11 +55,16 @@ async fn sample_runner(runner: Option<aidash_integrations::runner::RunnerHttp>) 
 	tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 	loop {
 		tick.tick().await;
-		let sample = runner
-			.request("GET", "/v2/capacity-metrics", None)
-			.await
-			.ok()
-			.and_then(|value| serde_json::from_value::<CapacitySample>(value).ok());
+		let sample = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				runner
+					.request(outside, "GET", "/v2/capacity-metrics", None)
+					.await
+			}),
+		)
+		.await
+		.ok()
+		.and_then(|value| serde_json::from_value::<CapacitySample>(value).ok());
 		let Some(sample) = sample else {
 			metrics::gauge!("aidash_runner_capacity_sample_available").set(0.0);
 			continue;
@@ -109,9 +114,14 @@ async fn sample_outages(pool: Option<crate::database::native::Pool>) {
 	tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 	loop {
 		tick.tick().await;
-		let Ok(rows) = crate::apps::execution::repositories::outages::list(
-			&pool,
-			DeploymentScopeReason::UsageSampling,
+		let Ok((rows, parked)) = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				use crate::apps::execution::repositories::outages;
+				let reason = DeploymentScopeReason::UsageSampling;
+				let rows = outages::list(outside, &pool, reason).await?;
+				let parked = outages::parked_counts(outside, &pool, reason).await?;
+				Result::<_>::Ok((rows, parked))
+			}),
 		)
 		.await
 		else {
@@ -138,6 +148,8 @@ async fn sample_outages(pool: Option<crate::database::native::Pool>) {
 			}
 			metrics::gauge!("aidash_outages_open", "kind"=>kind).set(incidents as f64);
 			metrics::gauge!("aidash_outage_oldest_seconds", "kind"=>kind).set(oldest as f64);
+			metrics::gauge!("aidash_outage_parked_runs", "kind"=>kind)
+				.set(*parked.get(kind).unwrap_or(&0) as f64);
 			for reason in [
 				"timeout",
 				"transport",
@@ -171,19 +183,27 @@ pub async fn run(
 	pools: Vec<(&'static str, crate::database::native::Pool)>,
 ) -> Result<()> {
 	let mut stopping = shutdown.subscribe();
-	let sampling = sample_runner(runner);
-	let outages = sample_outages(outage_pool);
-	tokio::pin!(sampling, outages);
-	let mut sample = tokio::time::interval(POOL_SAMPLE);
-	sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-	loop {
-		tokio::select! {
-			_ = sample.tick() => sample_pools(&pools),
-			_ = &mut outages => return Ok(()),
-			_ = &mut sampling => return Ok(()),
-			_ = stopping.recv() => return Ok(()),
-		}
-	}
+	let _ = crate::database::provider_io::try_isolated_root(move |child| {
+		Box::pin(async move {
+			let mut group = aidash_application::TaskGroup::new();
+			group.spawn(child, sample_runner(runner));
+			group.spawn(child, sample_outages(outage_pool));
+			group.spawn(child, async move {
+				loop {
+					sample_pools(&pools);
+					if tokio::time::timeout(POOL_SAMPLE, stopping.recv())
+						.await
+						.is_ok()
+					{
+						return;
+					}
+				}
+			});
+			let _ = group.join_first().await;
+		})
+	})
+	.await;
+	Ok(())
 }
 
 #[cfg(test)]

@@ -5,6 +5,12 @@ Status: design decisions accepted on 2026-10-23 in
 scheduled Jobs and drill helper described below. Production apply, activation,
 notification delivery and live lost-ledger acceptance remain pending.
 
+> **Narrowed by #1981.** The Memory units this design protects were removed with the
+> Hindsight engine. No writer advances a floor any more, `backup-all` and
+> `prune-remote` report zero banks, and the per-bank archive and restore steps below
+> have nothing to act on. The epoch, the serving gate and the supervised
+> reconstruction still apply. See [memory recovery](../memory-recovery.md).
+
 ## Accepted decisions
 
 | Decision                      | Agreed behavior                                                                                                                                                                                                                                                      |

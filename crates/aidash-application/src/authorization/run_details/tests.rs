@@ -1,13 +1,20 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	RawRun, RunControl, RunMetadata, RunPhase, context::Context, invocation::InvocationSummary,
 	policy::Resource,
 };
 use async_trait::async_trait;
 use chrono::Utc;
+use futures_util::future::BoxFuture;
 use rstest::{fixture, rstest};
 use serde_json::{Value, json};
+use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
+
+async fn test_root<T>(work: impl for<'a> AsyncFnOnce(&'a mut OutsideTx) -> T) -> T {
+	OutsideTx::with_owner(OutsideTx::with_root(|_| {}, work)).await
+}
 fn id(value: u128) -> Uuid {
 	Uuid::from_u128(value)
 }
@@ -20,6 +27,7 @@ struct State {
 	fail: Option<&'static str>,
 	deny: bool,
 	pending: bool,
+	journal: Option<JournalState>,
 	context: Option<Value>,
 	offset: Option<u64>,
 }
@@ -80,18 +88,33 @@ fn repository() -> Repository {
 		fail: None,
 		deny: false,
 		pending: false,
+		journal: None,
 		context: None,
 		offset: None,
 	})))
 }
-#[async_trait]
 impl RunDetailsRepository for Repository {
-	async fn begin(&self) -> Result<Box<dyn RunDetailsScope + '_>> {
-		self.0.lock().unwrap().record("begin")?;
-		Ok(Box::new(Scope {
-			state: self.0.clone(),
-			finished: false,
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn RunDetailsScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.0.lock().unwrap().record("begin")?;
+			let mut scope = Scope {
+				state: self.0.clone(),
+				finished: false,
+			};
+			let result = work(&mut scope, PhantomData).await;
+			scope.close(result)
+		})
 	}
 }
 #[async_trait]
@@ -125,7 +148,7 @@ impl RunDetailsScope for Scope {
 		assert_eq!(state.context, Some(json!({"current":true})));
 		state.record(action)?;
 		if state.deny {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(())
 	}
@@ -166,6 +189,9 @@ impl RunDetailsScope for Scope {
 			})
 			.to_vec())
 	}
+	async fn journal_state(&mut self, _: Uuid) -> Result<Option<JournalState>> {
+		Ok(self.state.lock().unwrap().journal)
+	}
 	async fn memory(
 		&mut self,
 		run: &RunMetadata,
@@ -184,15 +210,6 @@ impl RunDetailsScope for Scope {
 			vec!["image/png".into(), "audio/wav".into()],
 			vec!["image/png".into()],
 		])
-	}
-	async fn finish(self: Box<Self>, result: Result<RunDetails>) -> Result<RunDetails> {
-		(*self).close(result)
-	}
-	async fn finish_visible(
-		self: Box<Self>,
-		result: Result<aidash_domain::RunInspection>,
-	) -> Result<aidash_domain::RunInspection> {
-		(*self).close(result)
 	}
 }
 impl Scope {
@@ -228,14 +245,18 @@ async fn authorized_inspection_preserves_the_native_page_and_projection(
 	repository: Repository,
 	#[case] offset: u64,
 ) {
-	let details = inspect(
-		&repository,
-		id(1),
-		InspectionPage {
-			offset,
-			..Default::default()
-		},
-	)
+	let details = test_root(async |outside| {
+		inspect(
+			&repository,
+			outside,
+			id(1),
+			InspectionPage {
+				offset,
+				..Default::default()
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(details.run.id, id(1));
@@ -266,6 +287,39 @@ async fn authorized_inspection_preserves_the_native_page_and_projection(
 }
 #[rstest]
 #[tokio::test]
+async fn an_erased_run_shows_why_it_waited_and_ended_without_the_texts(repository: Repository) {
+	use aidash_domain::run_state::{TerminalCause, TerminalKind, UnrecordedCall, WaitKind};
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.journal = Some(JournalState::Erased);
+		let raw = state.raw.as_mut().unwrap();
+		raw.metadata.causes.unrecorded_calls = vec![UnrecordedCall {
+			tool: "secret_tool".into(),
+			moved_on: true,
+		}];
+		raw.metadata.causes.terminal_cause = Some(TerminalCause::failed(
+			TerminalKind::CouldNot,
+			"secret reason",
+		));
+		raw.metadata
+			.causes
+			.wait(WaitKind::Person, "secret question", None);
+		raw.pending["recovery"]["early_abandoned_tasks"] =
+			json!([{"id": id(4), "title": "secret title"}]);
+	}
+	let details = test_root(async |outside| {
+		inspect(&repository, outside, id(1), InspectionPage::default()).await
+	})
+	.await
+	.unwrap();
+	let causes = &details.run.causes;
+	assert_eq!(causes.ended_by(), Some(TerminalKind::CouldNot));
+	assert_eq!(causes.wait_detail(), Some("[erased]"));
+	let shown = serde_json::to_string(&details.run).unwrap();
+	assert!(!shown.contains("secret"), "{shown}");
+}
+#[rstest]
+#[tokio::test]
 async fn a_foreign_run_uses_its_run_visibility_instead_of_local_thread_authority(
 	repository: Repository,
 ) {
@@ -278,9 +332,11 @@ async fn a_foreign_run_uses_its_run_visibility_instead_of_local_thread_authority
 		.unwrap()
 		.metadata
 		.home_node = "aidash://home".into();
-	let details = inspect(&repository, id(1), InspectionPage::default())
-		.await
-		.unwrap();
+	let details = test_root(async |outside| {
+		inspect(&repository, outside, id(1), InspectionPage::default()).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(details.run.home_node, "aidash://home");
 	let state = repository.0.lock().unwrap();
 	assert_eq!(state.calls, expected(false));
@@ -303,8 +359,11 @@ async fn missing_or_invisible_runs_never_read_invocations_memory_or_routes(
 		}
 	}
 	assert!(matches!(
-		inspect(&repository, id(1), InspectionPage::default()).await,
-		Err(Error::Forbidden)
+		test_root(
+			async |outside| inspect(&repository, outside, id(1), InspectionPage::default()).await
+		)
+		.await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	let state = repository.0.lock().unwrap();
 	assert!(!state.calls.contains(&"invocations".into()));
@@ -322,14 +381,17 @@ async fn inspecting_a_run_hidden_by_its_reads_says_why_but_a_plain_check_does_no
 		state.block = Some(RunReadsBlock::DefinitionNotApproved { definition: None });
 	}
 	assert!(matches!(
-		inspect(&repository, id(1), InspectionPage::default()).await,
+		test_root(
+			async |outside| inspect(&repository, outside, id(1), InspectionPage::default()).await
+		)
+		.await,
 		Err(Error::RunHidden(RunReadsBlock::DefinitionNotApproved {
 			definition: None
 		}))
 	));
 	assert!(matches!(
-		visible(&repository, id(1)).await,
-		Err(Error::Forbidden)
+		test_root(async |outside| visible(&repository, outside, id(1)).await).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	let state = repository.0.lock().unwrap();
 	assert!(!state.calls.contains(&"invocations".into()));
@@ -339,8 +401,11 @@ async fn inspecting_a_run_hidden_by_its_reads_says_why_but_a_plain_check_does_no
 async fn revoked_thread_read_stops_before_run_disclosure(repository: Repository) {
 	repository.0.lock().unwrap().deny = true;
 	assert!(matches!(
-		inspect(&repository, id(1), InspectionPage::default()).await,
-		Err(Error::Forbidden)
+		test_root(
+			async |outside| inspect(&repository, outside, id(1), InspectionPage::default()).await
+		)
+		.await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(
 		repository.0.lock().unwrap().calls,
@@ -351,11 +416,13 @@ async fn revoked_thread_read_stops_before_run_disclosure(repository: Repository)
 #[tokio::test]
 async fn absent_participant_binding_is_explicitly_disabled(repository: Repository) {
 	assert!(
-		inspect(&repository, id(1), InspectionPage::default())
-			.await
-			.unwrap()
-			.memory
-			.is_none()
+		test_root(
+			async |outside| inspect(&repository, outside, id(1), InspectionPage::default()).await
+		)
+		.await
+		.unwrap()
+		.memory
+		.is_none()
 	);
 }
 #[rstest]
@@ -364,9 +431,11 @@ async fn corrupt_context_remains_a_diagnostic_after_current_disclosure_authoriza
 	repository: Repository,
 ) {
 	repository.0.lock().unwrap().raw.as_mut().unwrap().context = Value::Null;
-	let details = inspect(&repository, id(1), InspectionPage::default())
-		.await
-		.unwrap();
+	let details = test_root(async |outside| {
+		inspect(&repository, outside, id(1), InspectionPage::default()).await
+	})
+	.await
+	.unwrap();
 	assert!(details.run.context.is_none());
 	assert!(details.media_input_routes.is_empty());
 	assert_eq!(
@@ -393,11 +462,12 @@ async fn any_projection_fault_rolls_back_without_reading_later_data(
 	#[case] boundary: &'static str,
 ) {
 	repository.0.lock().unwrap().fail = Some(boundary);
-	let Error::Port(error) = inspect(&repository, id(1), InspectionPage::default())
-		.await
-		.err()
-		.unwrap()
-	else {
+	let Error::Port(error) = test_root(async |outside| {
+		inspect(&repository, outside, id(1), InspectionPage::default()).await
+	})
+	.await
+	.err()
+	.unwrap() else {
 		panic!("expected projection fault")
 	};
 	assert_eq!(
@@ -420,7 +490,13 @@ async fn dropping_an_incomplete_projection_releases_its_disclosure_scope(reposit
 	assert!(
 		tokio::time::timeout(
 			std::time::Duration::from_millis(10),
-			inspect(&repository, id(1), InspectionPage::default())
+			test_root(async |outside| inspect(
+				&repository,
+				outside,
+				id(1),
+				InspectionPage::default()
+			)
+			.await)
 		)
 		.await
 		.is_err()
@@ -441,7 +517,9 @@ async fn dropping_an_incomplete_projection_releases_its_disclosure_scope(reposit
 async fn visibility_alone_decides_like_inspection_without_reading_diagnostics(
 	repository: Repository,
 ) {
-	let run = visible(&repository, id(1)).await.unwrap();
+	let run = test_root(async |outside| visible(&repository, outside, id(1)).await)
+		.await
+		.unwrap();
 	assert_eq!(run.id, id(1));
 	assert_eq!(
 		repository.0.lock().unwrap().calls,
@@ -466,8 +544,8 @@ async fn visibility_alone_refuses_what_inspection_refuses(
 		}
 	}
 	assert!(matches!(
-		visible(&repository, id(1)).await,
-		Err(Error::Forbidden)
+		test_root(async |outside| visible(&repository, outside, id(1)).await).await,
+		Err(Error::ForbiddenBecause(_))
 	));
 	let state = repository.0.lock().unwrap();
 	assert_eq!(state.calls.last().map(String::as_str), Some("rollback"));
@@ -513,7 +591,7 @@ impl RunDetailsScope for Many {
 	async fn require(&mut self, resource: &Resource, _: &str) -> Result<()> {
 		assert_eq!(self.context.as_ref(), Some(&resource.attributes));
 		if resource.id == self.denied.to_string() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(())
 	}
@@ -542,15 +620,6 @@ impl RunDetailsScope for Many {
 		unreachable!()
 	}
 	async fn media_input_routes(&mut self, _: &RunMetadata) -> Result<Vec<Vec<String>>> {
-		unreachable!()
-	}
-	async fn finish(self: Box<Self>, _: Result<RunDetails>) -> Result<RunDetails> {
-		unreachable!()
-	}
-	async fn finish_visible(
-		self: Box<Self>,
-		_: Result<aidash_domain::RunInspection>,
-	) -> Result<aidash_domain::RunInspection> {
 		unreachable!()
 	}
 }

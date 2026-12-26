@@ -4,10 +4,18 @@ use aidash_application::ports::tools::PluginInputs;
 use aidash_domain::agent_plugin::interaction::{
 	CallCheckpoint, InputRequest, RequiredInput, ToolRound,
 };
-use aidash_domain::tool::{AgentPluginTool, ToolContract};
+use aidash_domain::tool::{
+	AgentPluginTool, ToolContract,
+	outside::{Ended, OutsideRefusal, mcp::McpFailure},
+};
 
 const KEY: &str = "plugin-call";
 
+fn invalid_batch_receipt() -> Value {
+	OutsideRefusal::Mcp(McpFailure::InputInvalid).receipt(Ended::Failed)
+}
+
+#[derive(Clone, Copy)]
 enum Reply {
 	Sample,
 	LiveThenModern,
@@ -16,6 +24,7 @@ enum Reply {
 	Outage,
 }
 
+#[derive(Clone)]
 struct Remote(Reply);
 
 fn form(message: &str) -> InputRequest {
@@ -27,6 +36,13 @@ fn form(message: &str) -> InputRequest {
 
 #[async_trait]
 impl ExecutionTool for Remote {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		crate::agent::test_receipts::read(receipt, replay_safe)
+	}
 	fn specification(&self) -> ToolSpec {
 		ToolSpec {
 			name: "plugin__remote__ask".into(),
@@ -51,11 +67,18 @@ impl ExecutionTool for Remote {
 	fn mcp_rounds(&self) -> bool {
 		true
 	}
-	async fn invoke(&self, _run: &Run, _input: Value, _key: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+		_input: Value,
+		_key: &str,
+	) -> Result<Value> {
 		unexpected("remote tools use MCP rounds")
 	}
 	async fn mcp_round(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_input: Value,
 		_key: &str,
@@ -69,6 +92,8 @@ impl ExecutionTool for Remote {
 					service: "MCP endpoint".into(),
 					reason: "the endpoint did not answer".into(),
 					asked: None,
+					outage_id: None,
+					probes: true,
 					started_at: chrono::Utc::now(),
 					next_try: chrono::Utc::now(),
 				},
@@ -80,10 +105,15 @@ impl ExecutionTool for Remote {
 						.map(|index| (index.to_string(), form("Too many forms")))
 						.collect(),
 				};
-				// The native session adapter validates a received batch before
-				// returning it to the harness and propagates the domain error.
-				input.validate()?;
-				Ok(ToolRound::InputRequired(input))
+				// The native session adapter validates a received batch and, as the round
+				// was sent, answers a receipt that names the failure.
+				let failure = input
+					.validate()
+					.err()
+					.and_then(|error| McpFailure::of(&error))
+					.expect("an invalid batch");
+				assert_eq!(failure, McpFailure::InputInvalid);
+				Ok(ToolRound::Complete(invalid_batch_receipt()))
 			}
 			Reply::Sample => Ok(ToolRound::Complete(
 				checkpoint.unwrap().responses["sample"].clone(),
@@ -130,20 +160,38 @@ async fn execute(fixture: &mut Fixture, remote: &Remote) -> Result<Option<Value>
 	let backend = fixture.backend.clone();
 	let agent = backend.agent(&backend.entry("agent")).unwrap();
 	let call = call("remote", "plugin__remote__ask", json!({}));
-	Executor::new(&backend)
-		.mcp_call(
-			&mut fixture.run,
-			backend.0.token,
-			super::super::mcp::Call {
-				tool: remote,
-				call: &call,
-				key: KEY,
-				agent: &agent,
-				guard: &backend,
-				visibility: &mut backend.clone(),
-			},
-		)
-		.await
+	let tool: Arc<dyn ExecutionTool> = Arc::new(remote.clone());
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&backend)
+				.mcp_call(
+					outside,
+					&mut fixture.run,
+					backend.0.token,
+					super::super::mcp::Call {
+						tool,
+						call: &call,
+						key: KEY,
+						agent: &agent,
+						guard: &backend,
+						visibility: &mut backend.clone(),
+					},
+				)
+				.await
+		},
+	))
+	.await
+	.map(|outcome| outcome.map(model_form))
+}
+
+/// The value of a round's outcome as the assertions read it.
+fn model_form(outcome: super::super::boundary::Outcome) -> Value {
+	use super::super::boundary::Outcome;
+	match outcome {
+		Outcome::Receipt(value) | Outcome::Stored(value) => value,
+		Outcome::Refused(result) => serde_json::to_value(result).unwrap(),
+	}
 }
 
 #[rstest]
@@ -166,23 +214,25 @@ async fn read_only_plugin_round_replays_after_a_lost_answer(mut fixture: Fixture
 		.lock()
 		.unwrap()
 		.insert(key, ("STARTED".into(), None));
-	assert_eq!(
-		execute(&mut fixture, &Remote(Reply::InvalidInput))
-			.await
-			.unwrap(),
-		Some(json!({"error":"MCP_INPUT_INVALID"}))
-	);
+	let result = execute(&mut fixture, &Remote(Reply::InvalidInput))
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(result, invalid_batch_receipt());
 }
 
 #[rstest]
 #[tokio::test]
 async fn a_refused_round_is_a_call_error_the_model_hears(mut fixture: Fixture) {
 	fixture.run.state = RunState::ToolCall(Box::default());
+	let result = execute(&mut fixture, &Remote(Reply::Refused))
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(result["status"], "rejected", "{result}");
 	assert_eq!(
-		execute(&mut fixture, &Remote(Reply::Refused))
-			.await
-			.unwrap(),
-		Some(json!({"error":"the plugin tool refused the call"}))
+		result["error"]["quotes"][0]["text"],
+		"the plugin tool refused the call"
 	);
 }
 
@@ -225,7 +275,7 @@ async fn a_dependency_wait_before_the_round_is_never_marked_uncertain(mut fixtur
 #[tokio::test]
 async fn a_rejected_input_batch_finishes_the_round_and_replays_its_error(mut fixture: Fixture) {
 	fixture.run.state = RunState::ToolCall(Box::default());
-	let expected = json!({"error":"MCP_INPUT_INVALID"});
+	let expected = invalid_batch_receipt();
 
 	for _ in 0..2 {
 		assert_eq!(
@@ -278,7 +328,12 @@ async fn sampling_resume_failures_close_the_attempt_and_invocation(
 			matches!(result, Err(Error::Unavailable(message)) if message == "visibility resume failed")
 		);
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged
+			))
+		));
 	}
 
 	assert_eq!(
@@ -290,9 +345,11 @@ async fn sampling_resume_failures_close_the_attempt_and_invocation(
 	assert!(position(&calls, "reservation.settle") < position(&calls, "inference.finish"));
 	let invocations = fixture.backend.0.invocations.lock().unwrap();
 	let sampling = invocations.values().next().expect("sampling journal");
+	assert_eq!(sampling.0, "COMPLETED");
+	let row = sampling.1.as_ref().expect("sampling row");
 	assert_eq!(
-		sampling,
-		&("COMPLETED".into(), Some(json!({"mcp_error":"provider"})))
+		aidash_domain::agent_result::Recorded::read(row).and_then(|row| row.code()),
+		Some("mcp_sampling_failed")
 	);
 	assert!(matches!(
 		fixture.backend.0.usage.lock().unwrap()[0].1,
@@ -341,7 +398,7 @@ async fn capped_sampling_returns_partial_text_and_max_tokens_without_a_provider_
 	);
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert_eq!(requests.len(), 1);
-	assert_eq!(requests[0].max_output_tokens, 32);
+	assert_eq!(requests[0].max_output_tokens, Some(32));
 	assert_eq!(
 		fixture
 			.backend

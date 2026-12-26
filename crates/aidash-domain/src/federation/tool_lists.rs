@@ -30,9 +30,10 @@ pub const DEFAULT_TOOLS: &[&str] = &[
 	"thread_message",
 	"thread_read",
 	"thread_observe",
-	"memory_recall",
-	"memory_reflect",
-	"memory_mutate",
+	"memory_list",
+	"memory_grep",
+	"memory_read",
+	"memory_amend",
 	"human_request",
 	"skill_list",
 	"skill_load",
@@ -601,7 +602,8 @@ impl RemoteToolLists<'_> {
 /// as soon as any of its tools is blocked, so the card never offers more than
 /// `scoped/tools/discover` does. Sorted, without duplicates.
 pub fn blocked_core_capabilities(block: &ToolList) -> Vec<&'static str> {
-	use crate::tool::contract::{ALL_BUILTINS, CorePermission, builtin_contract};
+	use crate::tool::ALL_BUILTINS;
+	use crate::tool::contract::{CorePermission, builtin_contract};
 	let mut flags: Vec<&'static str> = ALL_BUILTINS
 		.iter()
 		.filter(|name| block.matches(name))

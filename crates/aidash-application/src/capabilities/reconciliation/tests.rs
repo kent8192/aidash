@@ -1,7 +1,7 @@
 use super::*;
-use crate::ports::capabilities::reconciliation::PermissionVerdict;
-use aidash_domain::capabilities::operations::OperationState;
-use aidash_domain::capabilities::operations::{FileScope, MountedFile};
+use crate::ports::capabilities::reconciliation::{PermissionVerdict, SignInStart, SignInWait};
+use aidash_domain::ForbiddenReason;
+use aidash_domain::capabilities::operations::{MountedFile, OperationState};
 use aidash_domain::{
 	RunControl, RunMetadata, RunPhase,
 	capabilities::{
@@ -10,6 +10,7 @@ use aidash_domain::{
 	},
 };
 use async_trait::async_trait;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use rstest::{fixture, rstest};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -28,13 +29,16 @@ struct Trace {
 	calls: Vec<String>,
 	saved: Vec<Snapshot>,
 	events: Vec<Value>,
-	published: Vec<MountedFile>,
 	external_history: Vec<(Uuid, Uuid, Vec<Value>)>,
 	commit: bool,
 	scopes: usize,
 	failure: Option<(String, bool)>,
 	/// Request bodies sent to the runner.
 	bodies: Vec<Value>,
+	credential_generation: u64,
+	sign_in_start: crate::ports::capabilities::reconciliation::SignInStart,
+	sign_in_wait: crate::ports::capabilities::reconciliation::SignInWait,
+	direct_seat: bool,
 	claude_auth_mode: aidash_domain::external_agent::ClaudeAuthMode,
 	claude_gateway: Option<Result<Option<crate::external_agent::ExternalAgentGateway>>>,
 	permission_verdict: crate::ports::capabilities::reconciliation::PermissionVerdict,
@@ -117,12 +121,15 @@ fn repository() -> Repository {
 		calls: vec![],
 		saved: vec![],
 		events: vec![],
-		published: vec![],
 		external_history: vec![],
 		commit: false,
 		scopes: 0,
 		failure: None,
 		bodies: vec![],
+		credential_generation: 1,
+		sign_in_start: crate::ports::capabilities::reconciliation::SignInStart::Own,
+		sign_in_wait: crate::ports::capabilities::reconciliation::SignInWait::Waiting,
+		direct_seat: false,
 		claude_auth_mode: aidash_domain::external_agent::ClaudeAuthMode::SubscriptionOAuth,
 		permission_verdict: crate::ports::capabilities::reconciliation::PermissionVerdict::Reject,
 		permissions_asked: vec![],
@@ -137,7 +144,7 @@ impl Repository {
 			&& boundary == name
 		{
 			if *forbidden {
-				Err(Error::Forbidden)
+				Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 			} else {
 				Err(Error::Internal(format!("fault:{name}")))
 			}
@@ -170,26 +177,69 @@ impl OperationReconciliationRepository for Repository {
 			},
 		)
 	}
+	async fn check_external_agent_claude_gateway(
+		&self,
+		outside: &mut crate::OutsideTx,
+		operation: Uuid,
+		_tenant: &str,
+		_subject: &str,
+		_owner: aidash_domain::external_agent::SecretOwnerScope,
+	) -> Result<()> {
+		outside.assert_current_task("check_external_agent_claude_gateway");
+		assert_eq!(operation, Uuid::from_u128(1));
+		let trace = self.0.lock().unwrap();
+		match &trace.claude_gateway {
+			Some(Ok(_)) => Ok(()),
+			Some(Err(error)) => Err(Error::Invalid(error.to_string())),
+			None => Ok(()),
+		}
+	}
 	async fn snapshot(&self, id: Uuid) -> Result<Snapshot> {
 		assert_eq!(id, Uuid::from_u128(1));
 		self.call("snapshot")?;
 		Ok(self.0.lock().unwrap().operation.clone())
 	}
-	async fn begin(&self, _: &Snapshot) -> Result<Box<dyn OperationReconciliationScope + '_>> {
-		self.call("begin")?;
-		self.0.lock().unwrap().scopes += 1;
-		Ok(Box::new(Scope {
-			repository: self.clone(),
-			pending: None,
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		_: &'o Snapshot,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn OperationReconciliationScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			outside.assert_current_task("OperationReconciliationRepository::with_scope");
+			self.call("begin")?;
+			self.0.lock().unwrap().scopes += 1;
+			let mut scope = Scope {
+				repository: self.clone(),
+				pending: None,
+			};
+			let result = work(&mut scope, std::marker::PhantomData).await;
+			self.call("finish")?;
+			let mut trace = self.0.lock().unwrap();
+			trace.commit = result.is_ok();
+			if result.is_ok()
+				&& let Some(operation) = &scope.pending
+			{
+				trace.operation = operation.clone();
+			}
+			result
+		})
 	}
-	async fn withdraw(&self, snapshot: &Snapshot) -> Result<()> {
+	async fn withdraw(&self, _outside: &mut crate::OutsideTx, snapshot: &Snapshot) -> Result<()> {
 		assert_eq!(snapshot.id, Uuid::from_u128(1));
 		assert_eq!(snapshot.area_id, Uuid::from_u128(2));
 		self.call("withdraw")
 	}
 	async fn read_external_material(
 		&self,
+		_: &mut crate::OutsideTx,
 		_: &Snapshot,
 		_material: &crate::external_agent::ResolvedMaterial,
 		_offset: u64,
@@ -204,7 +254,13 @@ impl OperationReconciliationRepository for Repository {
 }
 #[async_trait]
 impl RunnerTransport for Repository {
-	async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+	async fn request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<&Value>,
+	) -> Result<Value> {
 		assert_eq!(
 			self.0.lock().unwrap().scopes,
 			0,
@@ -218,18 +274,18 @@ impl RunnerTransport for Repository {
 				json!({"data":STANDARD.encode("abc"),"offset":0,"size":3,"digest":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}),
 			);
 		}
-		if path == "/v1/operations" {
-			assert!(body.unwrap()["operation_id"] == json!(Uuid::from_u128(1)));
-		}
 		let mut trace = self.0.lock().unwrap();
 		trace.bodies.extend(body.cloned());
 		if path == "/v1/health" {
 			return Ok(trace.health.clone());
 		}
 		if method == "GET" && path == aidash_domain::external_agent::JOBS_PATH {
-			return Ok(
-				json!({"protocol":"aidash-external-agent-jobs/1","verified":true, "sign_in": trace.health["sign_in"]}),
-			);
+			let mut response = json!({"protocol":"aidash-external-agent-jobs/1","verified":true, "sign_in": trace.health["sign_in"],
+			});
+			if !trace.health["capabilities"].is_null() {
+				response["capabilities"] = trace.health["capabilities"].clone();
+			}
+			return Ok(response);
 		}
 		if path.starts_with(aidash_domain::external_agent::JOBS_PATH) {
 			if path.ends_with("/ack") {
@@ -334,10 +390,72 @@ impl OperationReconciliationScope for Scope {
 		self.repository.call("open_external_agent_sign_in")?;
 		Ok(Uuid::from_u128(88))
 	}
-	async fn close_external_agent_sign_in(&mut self, request: Uuid, done: bool) -> Result<()> {
-		assert_eq!(request, Uuid::from_u128(88));
-		assert!(done);
-		self.repository.call("close_external_agent_sign_in")
+	async fn external_agent_begin_sign_in(
+		&mut self,
+		_job: Uuid,
+		_harness: aidash_domain::external_agent::Harness,
+		_observed_generation: u64,
+	) -> Result<crate::ports::capabilities::reconciliation::SignInStart> {
+		self.repository.call("external_agent_begin_sign_in")?;
+		Ok(self.repository.0.lock().unwrap().sign_in_start)
+	}
+	async fn external_agent_join_sign_in(
+		&mut self,
+		operation: Uuid,
+		_harness: aidash_domain::external_agent::Harness,
+		_observed_generation: u64,
+	) -> Result<()> {
+		assert_eq!(operation, Uuid::from_u128(1));
+		self.repository.call("external_agent_join_sign_in")
+	}
+	async fn external_agent_await_sign_in(
+		&mut self,
+		operation: Uuid,
+		_job: Uuid,
+		_harness: aidash_domain::external_agent::Harness,
+		_observed_generation: u64,
+	) -> Result<crate::ports::capabilities::reconciliation::SignInWait> {
+		assert_eq!(operation, Uuid::from_u128(1));
+		self.repository.call("external_agent_await_sign_in")?;
+		Ok(self.repository.0.lock().unwrap().sign_in_wait)
+	}
+	async fn external_agent_leave_sign_in(&mut self, operation: Uuid) -> Result<()> {
+		assert_eq!(operation, Uuid::from_u128(1));
+		self.repository.call("external_agent_leave_sign_in")
+	}
+	async fn external_agent_authorization_basis(
+		&mut self,
+	) -> Result<aidash_domain::external_agent::ExternalAgentAuthorizationBasis> {
+		use aidash_domain::external_agent::ExternalAgentAuthorizationBasis as Basis;
+		Ok(if self.repository.0.lock().unwrap().direct_seat {
+			Basis::DirectSeat {
+				seat_id: "worker".into(),
+				topology_revision: 1,
+			}
+		} else {
+			Basis::ToolDelegation
+		})
+	}
+	async fn require_external_agent_seat(&mut self) -> Result<()> {
+		Ok(())
+	}
+	async fn external_agent_sign_in_ended(
+		&mut self,
+		_job: Uuid,
+		_request: Option<Uuid>,
+		_harness: aidash_domain::external_agent::Harness,
+		end: crate::ports::capabilities::reconciliation::SignInEnd,
+	) -> Result<()> {
+		if end == crate::ports::capabilities::reconciliation::SignInEnd::SignedIn {
+			self.repository.0.lock().unwrap().credential_generation += 1;
+		}
+		self.repository.call(&format!("sign_in_ended:{end:?}"))
+	}
+	async fn external_agent_credential_generation(
+		&mut self,
+		_harness: aidash_domain::external_agent::Harness,
+	) -> Result<u64> {
+		Ok(self.repository.0.lock().unwrap().credential_generation)
 	}
 	fn external_agent_claude_auth_mode(&self) -> aidash_domain::external_agent::ClaudeAuthMode {
 		self.repository.0.lock().unwrap().claude_auth_mode
@@ -353,14 +471,33 @@ impl OperationReconciliationScope for Scope {
 		trace.permissions_asked.push(request);
 		Ok(trace.permission_verdict)
 	}
-	async fn external_agent_claude_gateway(
+	async fn external_agent_claude_gateway_target(
+		&mut self,
+		pinned: Option<aidash_domain::external_agent::SecretOwnerScope>,
+	) -> Result<Option<crate::ports::capabilities::reconciliation::ExternalAgentGatewayTarget>> {
+		let trace = self.repository.0.lock().unwrap();
+		Ok(match &trace.claude_gateway {
+			// The owner set no key.
+			None | Some(Ok(None)) => None,
+			Some(_) => Some(
+				crate::ports::capabilities::reconciliation::ExternalAgentGatewayTarget {
+					tenant: "acme".into(),
+					subject: "alice".into(),
+					owner: pinned
+						.unwrap_or(aidash_domain::external_agent::SecretOwnerScope::Personal),
+					timeout_seconds: 600,
+				},
+			),
+		})
+	}
+	async fn external_agent_claude_gateway_token(
 		&mut self,
 		operation: Uuid,
+		_target: &crate::ports::capabilities::reconciliation::ExternalAgentGatewayTarget,
 	) -> Result<Option<crate::external_agent::ExternalAgentGateway>> {
 		assert_eq!(operation, Uuid::from_u128(1));
 		self.repository.call("external_agent_claude_gateway")?;
-		let trace = self.repository.0.lock().unwrap();
-		match &trace.claude_gateway {
+		match &self.repository.0.lock().unwrap().claude_gateway {
 			Some(Ok(gateway)) => Ok(gateway.clone()),
 			Some(Err(error)) => Err(Error::Invalid(error.to_string())),
 			None => Ok(None),
@@ -371,27 +508,18 @@ impl OperationReconciliationScope for Scope {
 		self.repository.0.lock().unwrap().events.push(data);
 		Ok(())
 	}
-	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()> {
-		self.repository.call("finish")?;
-		let mut trace = self.repository.0.lock().unwrap();
-		trace.commit = result.is_ok();
-		if result.is_ok()
-			&& let Some(operation) = &self.pending
-		{
-			trace.operation = operation.clone();
-		}
-		result
-	}
 }
 
 async fn run(repository: &Repository) -> Result<()> {
-	drive(repository, repository, Uuid::from_u128(1)).await
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| drive(outside, repository, repository, Uuid::from_u128(1)).await,
+	))
+	.await
 }
 #[rstest]
 #[tokio::test]
-async fn a_prepared_operation_journals_submission_before_dispatching_to_another_process(
-	repository: Repository,
-) {
+async fn a_prepared_generic_operation_cannot_start(repository: Repository) {
 	{
 		let mut trace = repository.0.lock().unwrap();
 		trace.operation.state = OperationState::Prepared;
@@ -399,34 +527,15 @@ async fn a_prepared_operation_journals_submission_before_dispatching_to_another_
 	}
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
-	assert_eq!(
-		trace.calls,
-		vec![
-			"snapshot",
-			"begin",
-			"load",
-			"configuration",
-			"require:shell",
-			"finish",
-			"drop",
-			"request:GET:/v1/health",
-			"begin",
-			"load",
-			"configuration",
-			"require:shell",
-			"dispatch_files",
-			"persist",
-			"finish",
-			"drop"
-		]
-	);
 	assert_eq!(trace.saved.len(), 1);
-	assert_eq!(trace.saved[0].state.as_str(), "submitted");
-	assert_eq!(trace.saved[0].runner_instance.as_deref(), Some("runner"));
-	assert_eq!(trace.saved[0].result["dispatch_pending"], true);
-	assert_eq!(
-		trace.saved[0].result["dispatch_request"]["operation_id"],
-		json!(Uuid::from_u128(1))
+	assert_eq!(trace.saved[0].state, OperationState::Failed);
+	assert_eq!(trace.saved[0].result["runner_acknowledged"], true);
+	// Only the identity read reaches the Runner; nothing is dispatched.
+	assert!(
+		!trace
+			.calls
+			.iter()
+			.any(|call| call.starts_with("request:") && call != "request:GET:/v1/health")
 	);
 	assert!(trace.events.is_empty());
 	assert!(trace.commit);
@@ -537,462 +646,21 @@ async fn changed_runner_identity_records_uncertainty_without_resubmitting(reposi
 	);
 }
 #[rstest]
-#[case::accepted("accepted", "submitted")]
-#[case::starting("starting", "submitted")]
-#[case::running("running", "running")]
-#[case::finishing("finishing", "running")]
 #[tokio::test]
-async fn active_runner_states_keep_the_original_progress_mapping(
-	repository: Repository,
-	#[case] observed: &str,
-	#[case] expected: &str,
-) {
-	repository.0.lock().unwrap().observed = json!({"status":observed,"stdout":STANDARD.encode("こんにちは"),"stdout_offset":10,"truncated":true});
+async fn retired_writer_stays_uncertain_without_a_stop_receipt(repository: Repository) {
+	repository.0.lock().unwrap().operation.state = OperationState::Running;
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
-	assert_eq!(trace.saved[0].state.as_str(), expected);
-	assert_eq!(
-		trace.saved[0].result,
-		json!({"preview":"ちは","preview_bytes":STANDARD.encode("ちは"),"preview_offset":19,"truncated":true})
-	);
-	assert_eq!(trace.events.len(), 1);
-	assert!(trace.commit);
-}
-/// The command's deadline counts from these, and only the runner knows them.
-#[rstest]
-#[case::shell(json!({"status":"running","stdout":"","started_at":1000.5,"running_at":1002.0}), Some(1000.5))]
-#[case::python(json!({"status":"running","stdout":"","running_at":1002.0}), Some(1002.0))]
-#[case::not_started(json!({"status":"accepted","stdout":""}), None)]
-#[tokio::test]
-async fn an_active_operation_keeps_when_its_command_started(
-	repository: Repository,
-	#[case] observed: Value,
-	#[case] started_at: Option<f64>,
-) {
-	repository.0.lock().unwrap().observed = observed;
-	run(&repository).await.unwrap();
-	let trace = repository.0.lock().unwrap();
-	assert_eq!(trace.saved[0].result["started_at"].as_f64(), started_at);
-}
-#[rstest]
-#[tokio::test]
-async fn running_preview_preserves_the_runner_bytes_and_absolute_offset(repository: Repository) {
-	repository.0.lock().unwrap().observed = json!({"status":"running", "stdout":STANDARD.encode([0xff, b'x']), "stdout_offset":4, "truncated":false});
-	run(&repository).await.unwrap();
-	let trace = repository.0.lock().unwrap();
-	assert_eq!(
-		trace.saved[0].result,
-		json!({"preview":"�x", "preview_bytes":STANDARD.encode([0xff, b'x']), "preview_offset":4, "truncated":false})
-	);
-}
-
-#[rstest]
-#[tokio::test]
-async fn running_preview_keeps_a_standalone_invalid_initial_byte(repository: Repository) {
-	repository.0.lock().unwrap().observed = json!({"status":"running", "stdout":STANDARD.encode([0x80, b'x']), "stdout_offset":0, "truncated":false});
-	run(&repository).await.unwrap();
-	let trace = repository.0.lock().unwrap();
-	assert_eq!(
-		trace.saved[0].result,
-		json!({"preview":"�x", "preview_bytes":STANDARD.encode([0x80, b'x']), "preview_offset":0, "truncated":false})
-	);
-}
-
-#[rstest]
-#[tokio::test]
-async fn a_pending_dispatch_uploads_the_existing_inputs_before_start_and_records_the_observed_result(
-	repository: Repository,
-) {
-	{
-		let mut trace = repository.0.lock().unwrap();
-		trace.operation.result = json!({"dispatch_pending":true});
-		trace.observed = json!({"status":"awaiting_files"});
-	}
-	run(&repository).await.unwrap();
-	let trace = repository.0.lock().unwrap();
-	let dispatch = trace
-		.calls
-		.iter()
-		.position(|call| call == "request:POST:/v1/operations")
-		.unwrap();
-	let upload = trace
-		.calls
-		.iter()
-		.position(|call| call == "upload_files")
-		.unwrap();
-	let start = trace
-		.calls
-		.iter()
-		.position(|call| call.ends_with("/start"))
-		.unwrap();
-	assert!(dispatch < upload && upload < start);
-	assert_eq!(trace.saved[0].state.as_str(), "submitted");
-	assert_eq!(trace.saved[0].result["dispatch_pending"], true);
-	assert!(trace.saved[0].result["dispatch_request"].is_object());
-	assert_eq!(trace.saved[1].state.as_str(), "submitted");
-	assert_eq!(trace.saved[1].result, json!({}));
-}
-#[rstest]
-#[tokio::test]
-async fn absent_runner_state_becomes_uncertain_instead_of_replaying_execution(
-	repository: Repository,
-) {
-	repository.0.lock().unwrap().observed = json!({"status":"absent"});
-	run(&repository).await.unwrap();
-	let trace = repository.0.lock().unwrap();
-	assert_eq!(trace.saved[0].state.as_str(), "uncertain");
-	assert_eq!(
-		trace.saved[0].result,
-		json!({"error":"runner lost a previously accepted operation"})
-	);
+	assert_eq!(trace.saved[0].state, OperationState::Uncertain);
+	assert_eq!(trace.saved[0].result["termination_confirmed"], false);
 	assert!(trace.calls.contains(&"area:uncertain".into()));
-}
-#[rstest]
-#[case::completed("completed")]
-#[case::cancelled("cancelled")]
-#[case::failed("failed")]
-#[tokio::test]
-async fn confirmed_unexecuted_operations_need_no_output_publication(
-	repository: Repository,
-	#[case] status: &str,
-) {
-	repository.0.lock().unwrap().observed =
-		json!({"status":status,"termination_confirmed":true,"executed":false});
-	run(&repository).await.unwrap();
-	let trace = repository.0.lock().unwrap();
-	assert_eq!(trace.saved[0].state.as_str(), status);
-	assert_eq!(
-		trace.saved[0].result,
-		json!({"termination_confirmed":true,"effects_may_have_occurred":false,"runner_acknowledged":false})
-	);
-	assert!(trace.published.is_empty());
-	assert!(trace.events.is_empty());
-}
-
-#[rstest]
-#[tokio::test]
-async fn a_shell_writer_is_not_confirmed_stopped_by_a_python_freeze_claim(repository: Repository) {
-	repository.0.lock().unwrap().observed =
-		json!({"status":"completed","writer_frozen":true,"termination_confirmed":false});
-	assert!(
-		matches!(run(&repository).await,Err(Error::Internal(message)) if message=="invalid runner operation state")
-	);
-	let trace = repository.0.lock().unwrap();
-	assert!(trace.saved.is_empty());
-	assert!(!trace.commit);
-}
-#[rstest]
-#[tokio::test]
-async fn cancelling_a_running_operation_uses_the_same_runner_identity_and_cancel_endpoint(
-	repository: Repository,
-) {
-	{
-		let mut trace = repository.0.lock().unwrap();
-		trace.operation.state = OperationState::Cancelling;
-		trace.observed = json!({"status":"running","stdout":""});
-	}
-	run(&repository).await.unwrap();
-	let trace = repository.0.lock().unwrap();
-	assert!(trace.calls.contains(&"request:GET:/v1/health".into()));
-	assert!(
-		trace
-			.calls
-			.iter()
-			.any(|call| call.starts_with("request:POST:") && call.ends_with("/cancel"))
-	);
-	assert_eq!(trace.saved[0].state.as_str(), "cancelling");
-	assert!(!trace.calls.contains(&"configuration".into()));
-}
-/// However the stop came about, an operation that may not have reached the
-/// Runner is never sent. The Runner refuses a later send and answers that the
-/// command did not run, so nothing changed and the Run goes on.
-#[rstest]
-#[case::agent_cancel("cancelling", RunControl::Active, RunPhase::Ready, true)]
-#[case::person_cancelled_the_run("submitted", RunControl::Cancelled, RunPhase::Ready, true)]
-#[case::run_ended("submitted", RunControl::Active, RunPhase::Completed, true)]
-#[case::admission_off("submitted", RunControl::Active, RunPhase::Ready, false)]
-#[tokio::test]
-async fn a_stopped_pending_operation_is_refused_and_ends_without_effects(
-	repository: Repository,
-	#[case] state: &str,
-	#[case] control: RunControl,
-	#[case] phase: RunPhase,
-	#[case] admission: bool,
-) {
-	{
-		let mut trace = repository.0.lock().unwrap();
-		trace.operation.state = state.parse().unwrap();
-		trace.operation.result = json!({"dispatch_pending":true});
-		trace.run.control = control;
-		trace.run.phase = phase;
-		trace.limits.admission = admission;
-		trace.observed =
-			json!({"status":"cancelled","termination_confirmed":true,"executed":false});
-	}
-	run(&repository).await.unwrap();
-	let trace = repository.0.lock().unwrap();
-	assert_eq!(
-		trace.bodies,
-		vec![json!({"digest":"digest","instance":"runner"})]
-	);
+	// Only the identity read reaches the Runner; no retired route is asked.
 	assert!(
 		!trace
 			.calls
-			.contains(&"request:POST:/v1/operations".to_owned())
-	);
-	assert_eq!(trace.saved[0].state.as_str(), "cancelled");
-	assert_eq!(
-		trace.saved[0].result,
-		json!({"termination_confirmed":true,"effects_may_have_occurred":false,"runner_acknowledged":false})
-	);
-	assert!(trace.calls.contains(&"area:active".to_owned()));
-	assert!(trace.published.is_empty());
-	assert!(trace.commit);
-}
-/// A refusal the server never committed (its reply was lost, or the commit
-/// failed) leaves the operation unsent in the journal. The next pass sends it
-/// again, and the Runner answers with the refusal it recorded. That settles the
-/// operation: it neither runs nor stays pending.
-#[rstest]
-#[tokio::test]
-async fn a_resent_operation_the_runner_already_refused_ends_without_effects(
-	repository: Repository,
-) {
-	{
-		let mut trace = repository.0.lock().unwrap();
-		trace.operation.result = json!({"dispatch_pending":true});
-		trace.observed = json!({"operation_id":Uuid::from_u128(1),"digest":"digest","status":"cancelled",
-			"termination_confirmed":true,"executed":false});
-	}
-	run(&repository).await.unwrap();
-	let trace = repository.0.lock().unwrap();
-	assert!(
-		trace
-			.calls
-			.contains(&"request:POST:/v1/operations".to_owned())
-	);
-	assert!(!trace.calls.iter().any(|call| call.ends_with("/start")));
-	assert!(!trace.calls.contains(&"upload_files".to_owned()));
-	let saved = trace.saved.last().unwrap();
-	assert_eq!(saved.state.as_str(), "cancelled");
-	assert_eq!(
-		saved.result,
-		json!({"termination_confirmed":true,"effects_may_have_occurred":false,"runner_acknowledged":false})
-	);
-	assert!(trace.calls.contains(&"area:active".to_owned()));
-	assert!(trace.published.is_empty());
-	assert!(trace.commit);
-}
-#[rstest]
-#[case::shell("shell", None)]
-#[tokio::test]
-async fn every_kind_of_pending_operation_ends_the_same_way(
-	repository: Repository,
-	#[case] kind: &str,
-	#[case] python: Option<&str>,
-) {
-	{
-		let mut trace = repository.0.lock().unwrap();
-		trace.operation.kind = kind.into();
-		trace.operation.state = OperationState::Cancelling;
-		trace.operation.result = json!({"dispatch_pending":true});
-		trace.observed =
-			json!({"status":"cancelled","termination_confirmed":true,"executed":false});
-	}
-	run(&repository).await.unwrap();
-	let trace = repository.0.lock().unwrap();
-	assert_eq!(trace.saved[0].state.as_str(), "cancelled");
-	assert!(trace.calls.contains(&"area:active".to_owned()));
-	assert_eq!(
-		trace
-			.calls
 			.iter()
-			.find(|call| call.starts_with("python:"))
-			.map(String::as_str),
-		python
+			.any(|call| call.starts_with("request:") && call != "request:GET:/v1/health")
 	);
-}
-/// A send that did arrive is an ordinary cancel, and the reply clears the intent.
-#[rstest]
-#[tokio::test]
-async fn a_pending_operation_the_runner_holds_is_cancelled_as_usual(repository: Repository) {
-	{
-		let mut trace = repository.0.lock().unwrap();
-		trace.operation.state = OperationState::Cancelling;
-		trace.operation.result = json!({"dispatch_pending":true});
-		trace.observed = json!({"status":"accepted","stdout":""});
-	}
-	run(&repository).await.unwrap();
-	let trace = repository.0.lock().unwrap();
-	assert_eq!(trace.saved[0].state.as_str(), "cancelling");
-	assert_eq!(trace.saved[0].result["dispatch_pending"], Value::Null);
-}
-#[rstest]
-#[tokio::test]
-async fn a_cancel_after_the_runner_answered_asks_for_no_refusal(repository: Repository) {
-	repository.0.lock().unwrap().operation.state = OperationState::Cancelling;
-	run(&repository).await.unwrap();
-	assert!(repository.0.lock().unwrap().bodies.is_empty());
-}
-/// A replaced journal proves nothing about what the old Runner did, so neither
-/// its absence nor a new Runner's word can say that nothing ran.
-#[rstest]
-#[case::runner_replaced(json!({"instance":"replacement"}), json!({"status":"cancelled","termination_confirmed":true,"executed":false}))]
-#[case::runner_says_absent(json!({"instance":"runner"}), json!({"status":"absent"}))]
-#[tokio::test]
-async fn a_pending_cancel_the_runner_cannot_prove_stays_uncertain(
-	repository: Repository,
-	#[case] health: Value,
-	#[case] observed: Value,
-) {
-	{
-		let mut trace = repository.0.lock().unwrap();
-		trace.operation.state = OperationState::Cancelling;
-		trace.operation.result = json!({"dispatch_pending":true});
-		trace.health = health;
-		trace.observed = observed;
-	}
-	run(&repository).await.unwrap();
-	let trace = repository.0.lock().unwrap();
-	assert_eq!(trace.saved[0].state.as_str(), "uncertain");
-	assert!(trace.calls.contains(&"area:uncertain".to_owned()));
-}
-#[rstest]
-#[tokio::test]
-async fn short_input_reads_stop_before_starting_the_runner(repository: Repository) {
-	{
-		let mut trace = repository.0.lock().unwrap();
-		trace.observed = json!({"status":"awaiting_files"});
-		trace.files = vec![MountedFile {
-			file_id: Uuid::from_u128(11),
-			path: "input".into(),
-			digest: "digest".into(),
-			size: 1,
-			media_type: "text/plain".into(),
-			scope: FileScope::Working,
-			provenance: json!({}),
-		}];
-	}
-	assert!(
-		matches!(run(&repository).await,Err(Error::Conflict(message)) if message=="OBJECT_INTEGRITY")
-	);
-	let trace = repository.0.lock().unwrap();
-	assert!(!trace.calls.iter().any(|call| call.ends_with("/start")));
-	assert!(trace.saved.is_empty());
-}
-#[rstest]
-#[tokio::test]
-async fn oversized_previews_fail_without_publishing_or_journaling_a_result(repository: Repository) {
-	repository.0.lock().unwrap().observed =
-		json!({"status":"running","stdout":STANDARD.encode(vec![b'x';16385])});
-	assert!(
-		matches!(run(&repository).await,Err(Error::Invalid(message)) if message=="runner preview limit")
-	);
-	let trace = repository.0.lock().unwrap();
-	assert!(trace.saved.is_empty());
-	assert!(!trace.commit);
-}
-/// What the runner reports when a command's Time Limit passed while it ran.
-fn past_its_limit(status: &str, exit_code: i64) -> Value {
-	json!({"status":status,"termination_confirmed":true,"executed":true,"files":[],
-		"stdout":STANDARD.encode("stdout"),"displays":[],"exit_code":exit_code,"error":null,
-		"deadline_expired":true})
-}
-/// The limit decides, whatever exit code the command then gave and whoever
-/// stopped it. Its files are published, so the error can say they were saved.
-/// A command that ended before its limit keeps the runner's own word, and its
-/// result does not grow a field that says nothing happened.
-/// Nothing was saved, so the refusal stays the error and the limit is added to it.
-/// A lost shell writer may still hold the Area.
-#[rstest]
-#[tokio::test]
-async fn a_lost_shell_operation_with_a_live_writer_stays_uncertain(repository: Repository) {
-	{
-		let mut trace = repository.0.lock().unwrap();
-		trace.observed =
-			json!({"status":"uncertain","error":"sandbox lost","termination_confirmed":false});
-	}
-	run(&repository).await.unwrap();
-	let trace = repository.0.lock().unwrap();
-	assert_eq!(trace.saved[0].state.as_str(), "uncertain");
-	assert!(trace.calls.contains(&"area:uncertain".into()));
-}
-
-#[rstest]
-#[tokio::test]
-async fn unconfirmed_stop_stays_active_and_keeps_the_area_busy(repository: Repository) {
-	{
-		let mut trace = repository.0.lock().unwrap();
-		trace.operation.state = OperationState::Running;
-		trace.observed = json!({"status":"cancelling","stdout":"","termination_confirmed":false,"output_fetched_at":1234});
-	}
-	run(&repository).await.unwrap();
-	let trace = repository.0.lock().unwrap();
-	assert_eq!(trace.saved[0].state.as_str(), "cancelling");
-	assert!(trace.saved[0].active());
-	assert_eq!(trace.saved[0].result["output_fetched_at"], 1234);
-	assert_eq!(trace.saved[0].result["error"]["code"], "STOP_UNCONFIRMED");
-	assert!(!trace.calls.iter().any(|call| call.starts_with("area:")));
-	assert!(trace.published.is_empty());
-}
-
-#[rstest]
-#[tokio::test]
-async fn stopped_uncertain_shell_reopens_without_publishing_and_preserves_error(
-	repository: Repository,
-) {
-	{
-		let mut trace = repository.0.lock().unwrap();
-		trace.operation.state = OperationState::Running;
-		trace.observed = json!({"status":"uncertain","termination_confirmed":true,
-			"error":{"code":"OUTPUT_LOST","message":"File changes were not saved."}});
-	}
-	run(&repository).await.unwrap();
-	let trace = repository.0.lock().unwrap();
-	assert_eq!(trace.saved[0].state.as_str(), "uncertain");
-	assert_eq!(
-		trace.saved[0].result["error"]["message"],
-		"File changes were not saved."
-	);
-	assert!(trace.calls.contains(&"area:active".into()));
-	assert!(trace.published.is_empty());
-}
-
-/// What the runner reports when its collector refused to export `/work` (#682).
-#[rstest]
-#[tokio::test]
-async fn timeout_advice_respects_the_binding_ceiling(repository: Repository) {
-	{
-		let mut trace = repository.0.lock().unwrap();
-		trace.timeout_ceiling = Some(120);
-		trace.operation.input["seconds"] = json!(120);
-		trace.observed = past_its_limit("failed", 143);
-	}
-	run(&repository).await.unwrap();
-	let trace = repository.0.lock().unwrap();
-	let message = trace.saved[0].result["error"]["message"].as_str().unwrap();
-	assert!(!message.contains("raise timeout_seconds"), "{message}");
-}
-
-#[rstest]
-#[tokio::test]
-async fn a_finished_shell_row_publishes_nothing(repository: Repository) {
-	// Agent commands run in Execution Pods (#745); a per-command row that still
-	// finishes here fails without touching the Working Area.
-	{
-		let mut trace = repository.0.lock().unwrap();
-		trace.operation.kind = "shell".into();
-		trace.observed = json!({"status":"completed","termination_confirmed":true,"executed":true,"exit_code":0,"stdout":"","files":[]});
-	}
-	run(&repository).await.unwrap();
-	let trace = repository.0.lock().unwrap();
-	assert_eq!(trace.saved[0].state.as_str(), "failed");
-	assert_eq!(
-		trace.saved[0].result["error"]["code"],
-		"EXECUTION_PATH_REMOVED"
-	);
-	assert!(trace.published.is_empty());
-	assert!(trace.calls.contains(&"area:active".to_owned()));
 }
 
 #[rstest]
@@ -1092,6 +760,76 @@ async fn external_agent_dispatch_is_committed_once_and_finishes_with_run_history
 }
 
 #[rstest]
+#[case::observed(RunControl::Active, "GET", "", json!({"status":"absent"}))]
+// The Runner answers with the record that keeps a delayed request from starting.
+#[case::cancelled(RunControl::Cancelled, "POST", "/cancel",
+	json!({"operation_id":Uuid::from_u128(1),"status":"cancelled","unknown":true}))]
+#[tokio::test]
+async fn an_external_agent_job_the_runner_does_not_know_stays_uncertain(
+	repository: Repository,
+	#[case] control: RunControl,
+	#[case] method: &str,
+	#[case] action: &str,
+	#[case] observed: Value,
+) {
+	use aidash_domain::external_agent::{JOBS_PATH, TOOL};
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.run.control = control;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = OperationState::Running;
+		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code"}});
+		trace.observed = observed;
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	let settled = trace.saved.last().unwrap();
+	assert_eq!(settled.state, OperationState::Uncertain);
+	assert_eq!(settled.result["effects_may_have_occurred"], true);
+	assert_eq!(settled.result["termination_confirmed"], false);
+	let id = Uuid::from_u128(1);
+	assert!(
+		trace
+			.calls
+			.contains(&format!("request:{method}:{JOBS_PATH}/{id}{action}"))
+	);
+	assert!(!trace.calls.contains(&format!("request:POST:{JOBS_PATH}")));
+}
+
+/// A withdrawal cancels a job outside the reconciliation. An accepted job whose
+/// record the Runner lost may have written files, and may still do so.
+#[rstest]
+#[case::accepted(true, "uncertain", false)]
+#[case::never_accepted(false, "cancelled", true)]
+#[tokio::test]
+async fn a_withdrawal_proves_no_stop_from_a_lost_record(
+	repository: Repository,
+	#[case] accepted: bool,
+	#[case] status: &str,
+	#[case] confirmed: bool,
+) {
+	let id = Uuid::from_u128(1);
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.health = json!({"instance":"runner"});
+		trace.observed = json!({"operation_id":id,"status":"cancelled","unknown":true});
+	}
+	let (reply, _) = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			crate::external_agent::cancel(outside, &repository, id, "digest", "runner", accepted)
+				.await
+		},
+	))
+	.await
+	.unwrap();
+	assert_eq!(reply["status"], status);
+	assert_eq!(reply["termination_confirmed"], confirmed);
+	assert_eq!(reply["executed"], accepted);
+}
+
+#[rstest]
 #[case(false)]
 #[case(true)]
 #[tokio::test]
@@ -1113,7 +851,7 @@ async fn external_agent_disconnect_recovers_history_without_repeating_the_prompt
 		trace.operation.kind = TOOL.into();
 		trace.operation.state = OperationState::Running;
 		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code"}});
-		trace.observed = json!({"operation_id":id,
+		trace.observed = json!({"operation_id":id,"artifacts_state":"not_collected","exit_code":137,
 			"status": if interrupted { "uncertain" } else { "completed" }, "reply":{
 			"status":"failed","reason":"disconnected","prompt_queued":true,
 			"session":"slide-session","history_truncated":interrupted,"records":[original.clone()]}});
@@ -1191,6 +929,9 @@ async fn external_agent_disconnect_recovers_history_without_repeating_the_prompt
 	assert_eq!(settled.state.as_str(), "uncertain");
 	assert_eq!(settled.result["effects_may_have_occurred"], true);
 	assert_eq!(settled.result["runner_acknowledged"], true);
+	// The person who settles the turn still sees how it ended.
+	assert_eq!(settled.result["artifacts_state"], "not_collected");
+	assert_eq!(settled.result["exit_code"], 137);
 	assert_eq!(crate::external_agent::replay_job(&settled.result), None);
 	assert_eq!(trace.bodies.len(), 1);
 	assert!(
@@ -1241,6 +982,9 @@ async fn external_agent_reports_authentication_required_whether_the_prompt_was_q
 		trace.capabilities.external_agent = true;
 		trace.operation.kind = TOOL.into();
 		trace.operation.state = OperationState::Running;
+		trace.operation.input = json!({"profile_id":"profile","job":{"harness":"codex"}});
+		// A queued prompt asks for reconciliation even when a sign-in is on offer.
+		trace.health["sign_in"] = json!(prompt_queued);
 		trace.observed = json!({"operation_id":id,"status":"completed","reply": {
 			"status":"failed","reason":"authentication_required","prompt_queued":prompt_queued,
 			"history_truncated":false,"records":[]}});
@@ -1248,15 +992,23 @@ async fn external_agent_reports_authentication_required_whether_the_prompt_was_q
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
 	let saved = trace.saved.last().unwrap();
-	assert_eq!(saved.state.as_str(), "failed");
+	assert_eq!(
+		saved.state,
+		if prompt_queued {
+			OperationState::Uncertain
+		} else {
+			OperationState::Failed
+		}
+	);
 	assert_eq!(saved.result["status"], "authentication_required");
 	assert_eq!(saved.result["prompt_queued"], prompt_queued);
 	assert_eq!(saved.result["effects_may_have_occurred"], prompt_queued);
+	assert!(crate::external_agent::login_job(&saved.result).is_none());
 }
 
 #[rstest]
 #[tokio::test]
-async fn external_agent_sign_in_uses_the_same_profile_without_repeating_a_queued_prompt(
+async fn external_agent_sign_in_uses_the_same_profile_without_repeating_the_prompt(
 	repository: Repository,
 ) {
 	use aidash_domain::external_agent::{JOBS_PATH, TOOL};
@@ -1269,8 +1021,8 @@ async fn external_agent_sign_in_uses_the_same_profile_without_repeating_a_queued
 		trace.operation.state = OperationState::Running;
 		trace.operation.input = json!({"profile_id":"profile","job":{"harness":"codex"}});
 		trace.observed = json!({"operation_id":parent,"status":"completed","reply":{
-			"status":"failed","reason":"authentication_required","prompt_queued":true,
-			"history_truncated":false,"records":[{"method":"session/prompt"}]}});
+			"status":"failed","reason":"authentication_required","prompt_queued":false,
+			"history_truncated":false,"records":[{"method":"initialize"}]}});
 	}
 	run(&repository).await.unwrap();
 	let job = {
@@ -1332,13 +1084,11 @@ async fn external_agent_sign_in_uses_the_same_profile_without_repeating_a_queued
 			.calls
 			.contains(&format!("request:POST:{JOBS_PATH}/{job}/ack"))
 	);
-	assert!(
-		trace
-			.calls
-			.contains(&"close_external_agent_sign_in".to_owned())
-	);
+	assert!(trace.calls.contains(&"sign_in_ended:SignedIn".to_owned()));
+	assert_eq!(saved.state, OperationState::Failed);
 	assert_eq!(saved.result["status"], "authenticated");
-	assert_eq!(saved.result["retry_after_sign_in"], false);
+	assert_eq!(saved.result["retry_after_sign_in"], true);
+	assert_eq!(trace.credential_generation, 2);
 	assert_eq!(trace.bodies.len(), 1);
 }
 
@@ -1413,6 +1163,10 @@ async fn claude_api_key_gateway_attaches_transiently_without_persisting_in_input
 	assert_eq!(saved.state.as_str(), "running");
 	assert!(saved.input["job"].get("gateway").is_none());
 	assert!(saved.result.get("gateway").is_none());
+	// The owner of the key is saved before the job is sent.
+	assert_eq!(trace.saved[0].state, OperationState::Submitted);
+	assert_eq!(trace.saved[0].result["gateway_key_owner"], "personal");
+	assert_eq!(saved.result["gateway_key_owner"], "personal");
 	assert!(!format!("{gateway:?}").contains("hmac-token-123"));
 }
 
@@ -1434,6 +1188,8 @@ async fn claude_api_key_gateway_fails_fast_when_secret_unavailable_without_spawn
 		trace.operation.result = json!({"dispatch_pending":true});
 		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code",
 			"timeout_seconds":600,"request":{"operation":"prompt","text":"Draft deck"}}});
+		// No owner was saved, so the Runner says whether anything was sent.
+		trace.observed = json!({"operation_id":Uuid::from_u128(1),"status":"cancelled"});
 	}
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
@@ -1450,13 +1206,126 @@ async fn claude_api_key_gateway_fails_fast_when_secret_unavailable_without_spawn
 	assert_eq!(saved.result["status"], "anthropic_api_key_required");
 }
 
+/// The answer to the first POST was lost, and the key was removed before the next
+/// pass. Only the Runner knows whether the prompt ran.
 #[rstest]
-#[case(false, "anthropic_api_key_required")]
-#[case(true, "anthropic_api_key_rejected")]
+#[case::already_runs("dispatching", "running", None)]
+#[case::never_arrived("absent", "failed", Some("anthropic_api_key_required"))]
+#[tokio::test]
+async fn a_lost_dispatch_is_looked_up_before_a_missing_key_ends_it(
+	repository: Repository,
+	#[case] found: &str,
+	#[case] state: &str,
+	#[case] status: Option<&str>,
+) {
+	use aidash_domain::external_agent::{ClaudeAuthMode, JOBS_PATH, TOOL};
+	struct LosesPost(Repository, String);
+	#[async_trait]
+	impl RunnerTransport for LosesPost {
+		async fn request(
+			&self,
+			outside: &mut crate::OutsideTx,
+			method: &str,
+			path: &str,
+			body: Option<&Value>,
+		) -> Result<Value> {
+			let answer = self.0.request(outside, method, path, body).await?;
+			if path == JOBS_PATH {
+				return Err(Error::Invalid("connection lost".into()));
+			}
+			let id = Uuid::from_u128(1);
+			Ok(if path == format!("{JOBS_PATH}/{id}/cancel") {
+				json!({"operation_id":id,"status":"cancelled"})
+			} else if path == format!("{JOBS_PATH}/{id}") {
+				json!({"operation_id":id,"status":self.1})
+			} else {
+				answer
+			})
+		}
+	}
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.claude_auth_mode = ClaudeAuthMode::ApiKeyGateway;
+		trace.claude_gateway = Some(Ok(Some(crate::external_agent::ExternalAgentGateway {
+			base_url: "http://gateway".into(),
+			headers: Default::default(),
+		})));
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = OperationState::Submitted;
+		trace.operation.result = json!({"dispatch_pending":true});
+		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code",
+			"timeout_seconds":600,"request":{"operation":"prompt","text":"Draft deck"}}});
+	}
+	let runner = LosesPost(repository.clone(), found.into());
+	let pass = async || {
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| drive(outside, &repository, &runner, Uuid::from_u128(1)).await,
+		))
+		.await
+	};
+	assert!(pass().await.is_err());
+	{
+		let mut trace = repository.0.lock().unwrap();
+		assert_eq!(trace.bodies.len(), 1);
+		assert_eq!(trace.operation.state, OperationState::Submitted);
+		trace.claude_gateway = Some(Err(Error::Invalid(
+			aidash_domain::tenant_secrets::UNAVAILABLE.into(),
+		)));
+	}
+	pass().await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	assert_eq!(trace.bodies.len(), 1, "the job is never sent again");
+	let saved = trace.saved.last().unwrap();
+	assert_eq!(saved.state.as_str(), state);
+	assert_eq!(saved.result["status"].as_str(), status);
+	let cancel = format!("request:POST:{JOBS_PATH}/{}/cancel", Uuid::from_u128(1));
+	assert_eq!(trace.calls.contains(&cancel), found == "absent");
+}
+
+#[rstest]
+#[case::personal(json!("personal"), "the personal secret 'anthropic_api_key'")]
+#[case::tenant(json!("tenant"), "the Tenant Secret 'anthropic_api_key'")]
+#[case::unrecorded(json!(null), "the secret 'anthropic_api_key'")]
+#[tokio::test]
+async fn a_rejected_key_is_named_by_its_owner(
+	repository: Repository,
+	#[case] owner: Value,
+	#[case] named: &str,
+) {
+	use aidash_domain::external_agent::{ClaudeAuthMode, TOOL};
+	let id = Uuid::from_u128(1);
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.claude_auth_mode = ClaudeAuthMode::ApiKeyGateway;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = OperationState::Running;
+		trace.operation.input = json!({"profile_id":"profile","job":{"harness":"claude_code"}});
+		trace.operation.result = json!({"gateway_key_owner":owner});
+		trace.observed = json!({"operation_id":id,"status":"completed","reply":{
+			"status":"failed","reason":"api_key_rejected","prompt_queued":false,
+			"history_truncated":false,"records":[]}});
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	let message = trace.saved.last().unwrap().result["message"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	assert!(message.contains(named), "{message}");
+}
+
+#[rstest]
+#[case::no_key(false, None, "anthropic_api_key_required")]
+#[case::key_refused_before_the_prompt(false, Some("tenant"), "anthropic_api_key_rejected")]
+#[case::key_refused_after_the_prompt(true, None, "anthropic_api_key_rejected")]
 #[tokio::test]
 async fn claude_api_key_gateway_never_enters_oauth_login_on_authentication_required(
 	repository: Repository,
 	#[case] prompt_queued: bool,
+	#[case] key_owner: Option<&str>,
 	#[case] expected_status: &str,
 ) {
 	use aidash_domain::external_agent::{ClaudeAuthMode, TOOL};
@@ -1469,6 +1338,7 @@ async fn claude_api_key_gateway_never_enters_oauth_login_on_authentication_requi
 		trace.operation.kind = TOOL.into();
 		trace.operation.state = OperationState::Running;
 		trace.operation.input = json!({"profile_id":"profile","job":{"harness":"claude_code"}});
+		trace.operation.result = json!({"gateway_key_owner":key_owner});
 		trace.observed = json!({"operation_id":id,"status":"completed","reply":{
 			"status":"failed","reason":"authentication_required","prompt_queued":prompt_queued,
 			"history_truncated":false,"records":[]}});
@@ -1476,7 +1346,14 @@ async fn claude_api_key_gateway_never_enters_oauth_login_on_authentication_requi
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
 	let saved = trace.saved.last().unwrap();
-	assert_eq!(saved.state.as_str(), "failed");
+	assert_eq!(
+		saved.state,
+		if prompt_queued {
+			OperationState::Uncertain
+		} else {
+			OperationState::Failed
+		}
+	);
 	assert_eq!(saved.result["status"], expected_status);
 	assert!(saved.result.get("login").is_none());
 	assert!(
@@ -1571,104 +1448,36 @@ async fn external_agent_permission_requests_are_answered_by_the_persons_decision
 
 #[rstest]
 #[tokio::test]
-async fn retried_operation_dispatch_sends_byte_identical_request_across_passes(
-	repository: Repository,
-) {
-	{
-		let mut trace = repository.0.lock().unwrap();
-		trace.operation.state = OperationState::Prepared;
-		trace.operation.runner_instance = None;
-		trace.files = vec![MountedFile {
-			file_id: Uuid::from_u128(11),
-			path: "a.txt".into(),
-			digest: "d".repeat(64),
-			size: 5,
-			media_type: "text/plain".into(),
-			scope: FileScope::Working,
-			provenance: json!({}),
-		}];
-	}
-	// Pass 1 commits submitted + dispatch_pending + dispatch_request.
-	run(&repository).await.unwrap();
-	// Simulate mounted files changing in DB before dispatch; dispatch must still
-	// send the committed dispatch_request byte-for-byte. Also simulate a crash
-	// after POST /v1/operations succeeded on the Runner by returning an error
-	// on the apply scope's persist, then retrying.
-	{
-		let mut trace = repository.0.lock().unwrap();
-		trace.files.clear();
-		trace.observed = json!({"operation_id":Uuid::from_u128(1),"status":"accepted"});
-		trace.failure = Some(("persist".into(), false));
-	}
-	assert!(run(&repository).await.is_err());
-	{
-		let mut trace = repository.0.lock().unwrap();
-		trace.failure = None;
-		// Runner answers an idempotent retry with the existing accepted record.
-		trace.observed = json!({"operation_id":Uuid::from_u128(1),"status":"running","stdout":""});
-	}
-	run(&repository).await.unwrap();
-	let trace = repository.0.lock().unwrap();
-	assert_eq!(trace.bodies.len(), 2);
-	assert_eq!(trace.bodies[0]["files"][0]["path"], "a.txt");
-	assert_eq!(trace.bodies[0]["usage_tenant"], "tenant");
-	assert_eq!(
-		serde_json::to_vec(&trace.bodies[0]).unwrap(),
-		serde_json::to_vec(&trace.bodies[1]).unwrap()
-	);
-	assert_eq!(trace.operation.state.as_str(), "running");
-}
-
-#[rstest]
-#[tokio::test]
-async fn operation_changed_during_runner_call_skips_apply_for_next_pass(repository: Repository) {
-	struct ConcurrentRunner(Repository);
-	#[async_trait]
-	impl RunnerTransport for ConcurrentRunner {
-		async fn request(&self, _method: &str, path: &str, _body: Option<&Value>) -> Result<Value> {
-			let mut trace = self.0.0.lock().unwrap();
-			assert_eq!(trace.scopes, 0);
-			trace.calls.push(format!("request:{path}"));
-			if path == "/v1/health" {
-				return Ok(trace.health.clone());
-			}
-			// Simulate concurrent cancellation changing state while Runner call was in flight.
-			trace.operation.state = OperationState::Cancelling;
-			trace.operation.revision += 1;
-			Ok(json!({"status":"running","stdout":""}))
-		}
-	}
-	drive(
-		&repository,
-		&ConcurrentRunner(repository.clone()),
-		Uuid::from_u128(1),
-	)
-	.await
-	.unwrap();
-	let trace = repository.0.lock().unwrap();
-	assert_eq!(trace.operation.state.as_str(), "cancelling");
-	assert!(trace.saved.is_empty());
-}
-
-#[rstest]
-#[tokio::test]
 async fn cancellation_during_health_prevents_dispatch(repository: Repository) {
 	struct CancelOnHealth(Repository);
 	#[async_trait]
 	impl RunnerTransport for CancelOnHealth {
-		async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+		async fn request(
+			&self,
+			outside: &mut crate::OutsideTx,
+			method: &str,
+			path: &str,
+			body: Option<&Value>,
+		) -> Result<Value> {
 			if path == "/v1/health" {
 				self.0.0.lock().unwrap().operation.state = OperationState::Cancelling;
 			}
-			self.0.request(method, path, body).await
+			self.0.request(outside, method, path, body).await
 		}
 	}
 	repository.0.lock().unwrap().operation.result = json!({"dispatch_pending":true});
-	drive(
-		&repository,
-		&CancelOnHealth(repository.clone()),
-		Uuid::from_u128(1),
-	)
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			drive(
+				outside,
+				&repository,
+				&CancelOnHealth(repository.clone()),
+				Uuid::from_u128(1),
+			)
+			.await
+		},
+	))
 	.await
 	.unwrap();
 	let trace = repository.0.lock().unwrap();
@@ -1679,4 +1488,448 @@ async fn cancellation_during_health_prevents_dispatch(repository: Repository) {
 			.iter()
 			.any(|call| call == "request:POST:/v1/operations")
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn external_agent_negotiates_profile_mode_and_credential_generation_with_capable_runner(
+	repository: Repository,
+) {
+	use aidash_domain::external_agent::TOOL;
+	let id = Uuid::from_u128(1);
+	let capabilities = json!({
+		"profile_modes": ["ephemeral_snapshot", "master_serialized"],
+		"snapshot_strategy": "csi_clone",
+		"structured_failures": true,
+		"credential_generation": true,
+		"gateway_ephemeral_profile": true,
+	});
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.health["capabilities"] = capabilities.clone();
+		trace.health["sign_in"] = json!(true);
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = OperationState::Prepared;
+		trace.operation.runner_instance = None;
+		trace.operation.input = json!({
+			"profile_id": "person-hash",
+			"credential_generation": 4,
+			"job": {"harness": "codex", "request": {"operation": "prompt", "text": "Work"}}
+		});
+	}
+	run(&repository).await.unwrap();
+	{
+		let mut trace = repository.0.lock().unwrap();
+		let saved = trace.saved.pop().unwrap();
+		assert_eq!(saved.result["runner_capabilities"], capabilities);
+		assert!(
+			crate::external_agent::view(id, OperationState::Submitted, &saved.result)
+				.get("runner_capabilities")
+				.is_none()
+		);
+		trace.operation = saved;
+		trace.observed = json!({"operation_id": id, "status": "accepted", "effective_profile_mode": "ephemeral_snapshot", "credential_generation": 4});
+	}
+	run(&repository).await.unwrap();
+	{
+		let mut trace = repository.0.lock().unwrap();
+		assert_eq!(trace.bodies[0]["profile_mode"], "ephemeral_snapshot");
+		assert_eq!(trace.bodies[0]["credential_generation"], 4);
+		trace.bodies.clear();
+		trace.operation = trace.saved.pop().unwrap();
+		trace.observed = json!({
+			"operation_id": id,
+			"status": "completed",
+			"effective_profile_mode": "ephemeral_snapshot",
+			"credential_generation": 4,
+			"reply": {
+				"status": "failed",
+				"reason": "authentication_required",
+				"prompt_queued": false,
+				"history_truncated": false,
+				"records": []
+			}
+		});
+	}
+	run(&repository).await.unwrap();
+	let login_job = {
+		let mut trace = repository.0.lock().unwrap();
+		trace.operation = trace.saved.pop().unwrap();
+		assert_eq!(
+			trace.operation.result["effective_profile_mode"],
+			"ephemeral_snapshot"
+		);
+		assert_eq!(trace.operation.result["credential_generation"], 4);
+		let job = crate::external_agent::login_job(&trace.operation.result).unwrap();
+		trace.observed = json!({"operation_id": job, "status": "accepted"});
+		job
+	};
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	assert_eq!(trace.bodies[0]["operation_id"], json!(login_job));
+	assert_eq!(trace.bodies[0]["profile_mode"], "master_serialized");
+	assert_eq!(trace.bodies[0]["credential_generation"], 4);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_continued_session_uses_the_master_profile(repository: Repository) {
+	use aidash_domain::external_agent::TOOL;
+	let id = Uuid::from_u128(1);
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = OperationState::Submitted;
+		trace.operation.input = json!({
+			"profile_id": "person-hash",
+			"credential_generation": 1,
+			"job": {"harness": "codex", "request": {
+				"operation": "prompt", "text": "Work", "session": "sess-1"
+			}}
+		});
+		trace.operation.result = json!({"dispatch_pending": true, "runner_capabilities": {
+			"profile_modes": ["ephemeral_snapshot", "master_serialized"],
+			"snapshot_strategy": "csi_clone",
+			"structured_failures": true,
+			"credential_generation": true,
+			"gateway_ephemeral_profile": true,
+		}});
+		trace.observed = json!({"operation_id": id, "status": "accepted"});
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	assert_eq!(trace.bodies[0]["job"]["request"]["session"], "sess-1");
+	assert_eq!(trace.bodies[0]["profile_mode"], "master_serialized");
+}
+
+#[rstest]
+#[tokio::test]
+async fn external_agent_replay_reads_the_session_from_the_master_profile(repository: Repository) {
+	use aidash_domain::external_agent::TOOL;
+	let id = Uuid::from_u128(1);
+	let capabilities = json!({
+		"profile_modes": ["ephemeral_snapshot", "master_serialized"],
+		"snapshot_strategy": "csi_clone",
+		"structured_failures": true,
+		"credential_generation": true,
+		"gateway_ephemeral_profile": true,
+	});
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = OperationState::Running;
+		trace.operation.input = json!({"profile_id":"person-hash","credential_generation":9,"job":{"harness":"claude_code"}});
+		trace.operation.result = json!({"runner_capabilities": capabilities});
+		trace.observed = json!({"operation_id":id,"status":"completed","reply":{
+			"status":"failed","reason":"disconnected","prompt_queued":true,
+			"session":"sess-9","history_truncated":false,"records":[]}});
+	}
+	run(&repository).await.unwrap();
+	let replay_job = {
+		let mut trace = repository.0.lock().unwrap();
+		trace.operation = trace.saved.pop().unwrap();
+		let job = crate::external_agent::replay_job(&trace.operation.result).unwrap();
+		trace.observed = json!({"operation_id": job, "status": "accepted"});
+		job
+	};
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	assert_eq!(trace.bodies[0]["operation_id"], json!(replay_job));
+	assert_eq!(trace.bodies[0]["profile_mode"], "master_serialized");
+	assert_eq!(trace.bodies[0]["credential_generation"], 9);
+}
+
+/// The key was removed after the turn broke off. The history is not replayed
+/// without it, and a person settles the turn.
+#[rstest]
+#[tokio::test]
+async fn external_agent_replay_is_withdrawn_when_its_key_is_gone(repository: Repository) {
+	use aidash_domain::external_agent::{ClaudeAuthMode, JOBS_PATH, TOOL};
+	let id = Uuid::from_u128(1);
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.claude_auth_mode = ClaudeAuthMode::ApiKeyGateway;
+		trace.claude_gateway = Some(Err(Error::Invalid(
+			aidash_domain::tenant_secrets::UNAVAILABLE.into(),
+		)));
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = OperationState::Running;
+		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code"}});
+		trace.operation.result = json!({"gateway_key_owner":"personal"});
+		trace.observed = json!({"operation_id":id,"status":"completed","reply":{
+			"status":"failed","reason":"disconnected","prompt_queued":true,
+			"session":"sess-9","history_truncated":false,"records":[]}});
+	}
+	run(&repository).await.unwrap();
+	let job = {
+		let mut trace = repository.0.lock().unwrap();
+		trace.operation = trace.saved.pop().unwrap();
+		let job = crate::external_agent::replay_job(&trace.operation.result).unwrap();
+		trace.observed = json!({"operation_id": job, "status": "cancelled"});
+		job
+	};
+	for _ in 0..2 {
+		run(&repository).await.unwrap();
+		let mut trace = repository.0.lock().unwrap();
+		trace.operation = trace.saved.last().unwrap().clone();
+	}
+	let trace = repository.0.lock().unwrap();
+	assert!(trace.bodies.is_empty(), "nothing is sent without the key");
+	assert!(
+		trace
+			.calls
+			.contains(&format!("request:GET:{JOBS_PATH}/{job}"))
+	);
+	assert_eq!(trace.operation.state, OperationState::Uncertain);
+	assert_eq!(trace.operation.result["history_recovery"], "unavailable");
+}
+
+#[rstest]
+#[tokio::test]
+async fn external_agent_preserves_rate_limited_and_api_key_rejected_replies(
+	repository: Repository,
+) {
+	use aidash_domain::external_agent::{ClaudeAuthMode, TOOL};
+	let id = Uuid::from_u128(1);
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = OperationState::Running;
+		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"codex"}});
+		trace.observed = json!({"operation_id":id,"status":"completed","reply":{
+			"status":"failed","reason":"rate_limited","retry_after_secs":30,"prompt_queued":true,
+			"history_truncated":false,"records":[]}});
+	}
+	run(&repository).await.unwrap();
+	{
+		let mut trace = repository.0.lock().unwrap();
+		let saved = trace.saved.pop().unwrap();
+		assert_eq!(saved.state, OperationState::Uncertain);
+		assert_eq!(saved.result["status"], "rate_limited");
+		assert_eq!(saved.result["retry_after_secs"], 30);
+		assert_eq!(saved.result["effects_may_have_occurred"], true);
+		trace.claude_auth_mode = ClaudeAuthMode::ApiKeyGateway;
+		trace.operation.state = OperationState::Running;
+		trace.operation.result = json!({});
+		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code"}});
+		trace.observed = json!({"operation_id":id,"status":"completed","reply":{
+			"status":"failed","reason":"api_key_rejected","prompt_queued":false,
+			"history_truncated":false,"records":[]}});
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	let saved = trace.saved.last().unwrap();
+	assert_eq!(saved.state, OperationState::Failed);
+	assert_eq!(saved.result["status"], "anthropic_api_key_rejected");
+	assert_eq!(saved.result["effects_may_have_occurred"], false);
+}
+
+#[rstest]
+#[case::unsent(false, "failed")]
+#[case::sent(true, "uncertain")]
+#[tokio::test]
+async fn a_sign_in_failure_from_older_credentials_never_opens_a_login(
+	repository: Repository,
+	#[case] prompt_queued: bool,
+	#[case] state: &str,
+	#[values(None, Some(4))] observed: Option<u64>,
+) {
+	use aidash_domain::external_agent::TOOL;
+	let id = Uuid::from_u128(1);
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.health["sign_in"] = json!(true);
+		trace.capabilities.external_agent = true;
+		trace.credential_generation = 5;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = OperationState::Running;
+		trace.operation.input =
+			json!({"profile_id":"profile","credential_generation":4,"job":{"harness":"codex"}});
+		trace.observed = json!({"operation_id":id,"status":"completed",
+			"credential_generation":observed,"reply":{
+			"status":"failed","reason":"authentication_required","prompt_queued":prompt_queued,
+			"history_truncated":false,"records":[]}});
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	let saved = trace.saved.last().unwrap();
+	assert_eq!(saved.state.as_str(), state);
+	assert_eq!(saved.result["status"], "authentication_required");
+	assert_eq!(saved.result["retry_after_sign_in"], !prompt_queued);
+	assert!(crate::external_agent::login_job(&saved.result).is_none());
+}
+
+#[rstest]
+#[case::another_task_asks(SignInStart::Busy, false, "sign_in_pending")]
+#[case::another_task_asks_after_the_prompt(SignInStart::Busy, true, "")]
+#[case::renewed_meanwhile(SignInStart::Renewed, false, "retry_after_sign_in")]
+#[case::renewed_after_the_prompt(SignInStart::Renewed, true, "")]
+#[tokio::test]
+async fn one_account_asks_for_one_sign_in(
+	repository: Repository,
+	#[case] start: SignInStart,
+	#[case] prompt_queued: bool,
+	#[case] flag: &str,
+) {
+	use aidash_domain::external_agent::TOOL;
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.health["sign_in"] = json!(true);
+		trace.capabilities.external_agent = true;
+		trace.sign_in_start = start;
+		trace.direct_seat = true;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = OperationState::Running;
+		trace.operation.input = json!({"profile_id":"profile","job":{"harness":"codex"},
+			"authorization_basis":aidash_domain::external_agent::ExternalAgentAuthorizationBasis::DirectSeat {
+				seat_id: "worker".into(), topology_revision: 1 }});
+		trace.observed = json!({"operation_id":Uuid::from_u128(1),"status":"completed","reply":{
+			"status":"failed","reason":"authentication_required","prompt_queued":prompt_queued,
+			"history_truncated":false,"records":[]}});
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	let saved = trace.saved.last().unwrap();
+	assert_eq!(
+		saved.state,
+		if prompt_queued {
+			OperationState::Uncertain
+		} else {
+			OperationState::Failed
+		}
+	);
+	assert!(crate::external_agent::login_job(&saved.result).is_none());
+	for name in ["sign_in_pending", "retry_after_sign_in"] {
+		assert_eq!(saved.result[name] == true, name == flag, "{name}");
+	}
+	// The Run is subscribed in the commit that saves the refusal. Work that may
+	// have had effects waits for a person instead and asks for no sign-in.
+	let calls = &trace.calls;
+	assert_eq!(
+		calls
+			.iter()
+			.any(|call| call == "external_agent_begin_sign_in"),
+		!prompt_queued
+	);
+	let joined = calls
+		.iter()
+		.position(|call| call == "external_agent_join_sign_in");
+	assert_eq!(
+		joined.is_some(),
+		start == SignInStart::Busy && !prompt_queued
+	);
+	if let Some(joined) = joined {
+		let next = calls[joined..]
+			.iter()
+			.find(|call| ["begin", "persist"].contains(&call.as_str()));
+		assert_eq!(next.map(String::as_str), Some("persist"));
+	}
+}
+
+/// A delegation joins the sign-in another Card's job drives. It goes on by itself
+/// however that sign-in ends (ADR 0252 §6).
+#[rstest]
+#[case::signed_in(SignInWait::Renewed, false, "failed", "signed_in")]
+#[case::declined(SignInWait::Declined, false, "failed", "declined")]
+#[case::owner_stopped(SignInWait::Own, false, "running", "")]
+#[case::cancelled(SignInWait::Waiting, true, "cancelled", "abandoned")]
+#[tokio::test]
+async fn a_delegation_waits_for_the_sign_in_of_another_job(
+	repository: Repository,
+	#[case] end: SignInWait,
+	#[case] cancelled: bool,
+	#[case] state: &str,
+	#[case] outcome: &str,
+) {
+	use aidash_domain::external_agent::TOOL;
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.health["sign_in"] = json!(true);
+		trace.capabilities.external_agent = true;
+		trace.sign_in_start = SignInStart::Busy;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = OperationState::Running;
+		trace.operation.input = json!({"profile_id":"profile","job":{"harness":"codex"}});
+		trace.observed = json!({"operation_id":Uuid::from_u128(1),"status":"completed","reply":{
+			"status":"failed","reason":"authentication_required","prompt_queued":false,
+			"history_truncated":false,"records":[]}});
+	}
+	run(&repository).await.unwrap();
+	let saves = {
+		let mut trace = repository.0.lock().unwrap();
+		assert_eq!(trace.operation.state, OperationState::Running);
+		assert_eq!(trace.operation.result["login"]["waiting"], true);
+		trace.bodies.clear();
+		trace.saved.len()
+	};
+	// Nothing changed: nothing is saved, and the Runner is not asked.
+	run(&repository).await.unwrap();
+	{
+		let mut trace = repository.0.lock().unwrap();
+		assert_eq!(trace.saved.len(), saves);
+		assert!(trace.bodies.is_empty());
+		trace.sign_in_wait = end;
+		if cancelled {
+			trace.operation.state = OperationState::Cancelling;
+		}
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	assert_eq!(trace.operation.state.as_str(), state);
+	assert_eq!(
+		trace
+			.calls
+			.contains(&"external_agent_leave_sign_in".to_owned()),
+		cancelled
+	);
+	let result = &trace.operation.result;
+	if outcome.is_empty() {
+		assert!(crate::external_agent::login_job(result).is_some());
+		assert!(result["login"]["waiting"].is_null());
+	} else {
+		assert_eq!(result["sign_in_outcome"], outcome);
+		assert_eq!(result["retry_after_sign_in"], outcome == "signed_in");
+		assert!(result["login"].is_null());
+	}
+}
+
+#[rstest]
+#[case::cancelled(true, "cancelled")]
+#[case::runner_replaced(false, "failed")]
+#[tokio::test]
+async fn a_sign_in_whose_owner_stops_is_handed_over(
+	repository: Repository,
+	#[case] cancelled: bool,
+	#[case] state: &str,
+) {
+	use aidash_domain::external_agent::TOOL;
+	let job = Uuid::from_u128(77);
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = if cancelled {
+			OperationState::Cancelling
+		} else {
+			OperationState::Running
+		};
+		if !cancelled {
+			trace.operation.runner_instance = Some("replaced".into());
+		}
+		trace.operation.input = json!({"profile_id":"profile","job":{"harness":"codex"}});
+		trace.operation.result = json!({"status":"authentication_required","prompt_queued":false,
+			"login":{"job_id":job,"submitted":true,"request":null,
+				"completed":cancelled.then_some(false)}});
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	assert!(trace.calls.contains(&"sign_in_ended:Abandoned".to_owned()));
+	let saved = trace.saved.last().unwrap();
+	assert_eq!(saved.state.as_str(), state);
+	assert_eq!(saved.result["sign_in_outcome"], "abandoned");
 }

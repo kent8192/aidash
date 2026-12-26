@@ -338,20 +338,24 @@ async fn rig(f: EndpointFixture, settings: ScratchSettings) -> Rig {
             "config":{"base_url":format!("https://{SERVICE_HOST}/v1/"),"methods":["GET","POST"],
                 "secret":secret,"authentication":{"type":"bearer"},"limits":aidash_domain::egress::Limits::default()}
         })).unwrap()).await.unwrap();
-		Authorization {
-			pool: f.runtime.store.pool.clone(),
-		}
-		.set_catalog(
-			TENANT,
-			&node,
-			&EntityRef {
-				id: service.clone(),
-				version: "1.0.0".into(),
-			},
-			0,
-			true,
-			"deployment_administrator",
-		)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			Authorization {
+				pool: f.runtime.store.pool.clone(),
+			}
+			.set_catalog(
+				outside,
+				TENANT,
+				&node,
+				&EntityRef {
+					id: service.clone(),
+					version: "1.0.0".into(),
+				},
+				0,
+				true,
+				"deployment_administrator",
+			)
+			.await
+		}))
 		.await
 		.unwrap();
 	}
@@ -1230,17 +1234,23 @@ async fn attachment_keeps_the_admitted_service_or_refuses(
 	let node = aidash_domain::nodes::NodeName::derived(TENANT);
 	for (version, revision, enabled) in [("2.0.0", 0, true), ("1.0.0", 1, false)] {
 		if enabled || withdraw {
-			auth.set_catalog(
-				TENANT,
-				&node,
-				&EntityRef {
-					id: SERVICE.into(),
-					version: version.into(),
+			aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					auth.set_catalog(
+						outside,
+						TENANT,
+						&node,
+						&EntityRef {
+							id: SERVICE.into(),
+							version: version.into(),
+						},
+						revision,
+						enabled,
+						"deployment_administrator",
+					)
+					.await
 				},
-				revision,
-				enabled,
-				"deployment_administrator",
-			)
+			))
 			.await
 			.unwrap();
 		}
@@ -1419,17 +1429,21 @@ async fn destination_attachment_observes_home_revocation_even_with_a_fresh_lease
 		pool: store.pool.clone(),
 	};
 	let set_approval = async |expected, enabled| {
-		home_auth
-			.set_catalog(
-				TENANT,
-				&node,
-				&pin,
-				expected,
-				enabled,
-				"deployment_administrator",
-			)
-			.await
-			.unwrap()
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home_auth
+				.set_catalog(
+					outside,
+					TENANT,
+					&node,
+					&pin,
+					expected,
+					enabled,
+					"deployment_administrator",
+				)
+				.await
+		}))
+		.await
+		.unwrap()
 	};
 	let approved = set_approval(0, true).await;
 
@@ -1705,6 +1719,7 @@ async fn egress_has_no_store_access_and_requires_the_server_for_secret_calls(
 		"credential_store_resources",
 		"credential_store_versions",
 		"credential_store_keys",
+		"retired_secret_names",
 	] {
 		for privilege in [
 			"SELECT",

@@ -46,6 +46,8 @@ mod dashboard_execution_origins;
 pub use dashboard_execution_origins::DashboardExecutionOrigin;
 mod dashboard_identities;
 pub use dashboard_identities::DashboardIdentity;
+mod identity_restorations;
+pub use identity_restorations::IdentityRestoration;
 mod dashboard_login_transactions;
 pub use dashboard_login_transactions::DashboardLoginTransaction;
 mod dashboard_logout_tokens;
@@ -82,7 +84,7 @@ mod dashboard_administration;
 mod tenant_administration;
 pub(crate) use dashboard_administration::database_time;
 pub(crate) use tenant_administration::{
-	AdministrationActor, AdministrationEvent, TenantAdministrator,
+	AdministrationActor, AdministrationEvent, TenantAdministrator, deferred,
 };
 mod dashboard_authentication;
 pub mod states;

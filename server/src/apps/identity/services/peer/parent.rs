@@ -4,9 +4,7 @@
 use crate::{
 	Error, Result,
 	apps::{
-		execution::models::RunInput,
-		identity::repositories::{node_registrations, peer_admission, peer_mappings},
-		knowledge::repositories::receiver_caches,
+		execution::models::RunInput, identity::repositories::peer_admission,
 		workspaces::repositories::conducted,
 	},
 	authorization::{
@@ -14,6 +12,7 @@ use crate::{
 		access::{Access, BorrowedAccess},
 		execution::conductor::teams,
 		identity::{SubjectIdentity, require_live_subject},
+		peer::Source,
 	},
 	database::native,
 	federation::Federation,
@@ -25,9 +24,7 @@ use aidash_application::{
 use aidash_domain::{
 	Run, RunMetadata,
 	federation::execution::{Described, Description, admission::Record},
-	nodes::{NodeAddress, NodeName},
-	policy::identifier,
-	tenancy::TenantName,
+	nodes::NodeName,
 };
 use uuid::Uuid;
 
@@ -42,7 +39,9 @@ pub(crate) struct Prepared {
 fn pinned(record: &Record, run: &RunMetadata) -> Result<Description> {
 	let description: Description = serde_json::from_value(record.description.clone())?;
 	if !record.matches_run(run, &description) || record.node != run.node {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	Ok(description)
 }
@@ -63,9 +62,7 @@ pub(crate) async fn prepare(f: &Federation, run: &Run) -> Result<Option<Box<Prep
 			else {
 				return Ok(None);
 			};
-			if conducted::receiving_thread(&mut **tx, id).await? != Some(card)
-				|| !receiver_caches::readable(tx, id).await?
-			{
+			if conducted::receiving_thread(&mut **tx, id).await? != Some(card) {
 				return Ok(None);
 			}
 			let parent = RunInput::read_run(&mut **tx, id).await?;
@@ -123,79 +120,39 @@ async fn mapped_in<'a>(
 	description: &Description,
 	retire: &mut Option<Uuid>,
 ) -> aidash_application::Result<BorrowedAccess<'a>> {
-	let source = NodeAddress::parse(&description.source_node)?;
-	let subject = description.source_subject.as_str();
-	identifier(subject)?;
-	let tenant = TenantName::new(owner.identity.tenant.clone())?;
-	let tx = owner.tx.try_native_mut()?;
-	if node_registrations::name_tenant(&mut **tx, receiver.as_str())
-		.await?
-		.as_deref()
-		!= Some(tenant.as_str())
-	{
-		return Err(aidash_application::Error::Forbidden);
-	}
-	let sibling = source.deployment == f.config.deployment
-		&& node_registrations::name_tenant(&mut **tx, source.node.as_str())
-			.await?
-			.ok_or_else(|| aidash_application::Error::NotFound("node not found".into()))?
-			== tenant.as_str();
-	let (mapping, credential_id, local) = if sibling {
-		(None, Uuid::nil(), subject.to_owned())
-	} else {
-		let mapping = peer_mappings::resolved_in(&mut **tx, &tenant, receiver, &source, subject)
-			.await?
-			.ok_or(aidash_application::Error::Forbidden)?;
-		let local = peer_mappings::credential_subject_in(&mut **tx, &mapping)
-			.await?
-			.ok_or(aidash_application::Error::Forbidden)?;
-		let credential = mapping.credential_id;
-		(Some(mapping), credential, local)
-	};
-	let identity = SubjectIdentity {
-		http_session: None,
-		credential_id,
-		tenant: tenant.to_string(),
-		subject: local,
-	};
+	let tenant = owner.identity.tenant.clone();
+	let tx = owner.tx.native_mut();
+	let source = Source::resolve(
+		tx,
+		&f.config.deployment,
+		&tenant,
+		receiver,
+		&description.source_node,
+		&description.source_subject,
+	)
+	.await?;
+	let identity = source.identity();
 	let snapshot = Authorization::load(tx, &identity.tenant).await?;
 	let mut reader = owner.borrow_recipient(&identity, snapshot)?;
 	let checked: aidash_application::Result<()> = async {
 		let access = &mut *reader;
-		access.set_node(receiver.clone());
-		if let Some(mapping) = mapping {
+		if source.is_mapped() {
 			if let Some(id) = identity.removed_binding_in(&mut access.tx).await? {
 				*retire = Some(id);
-				return Err(aidash_application::Error::Forbidden);
+				return Err(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				));
 			}
 			identity
 				.lock_under_policy(&mut access.tx, &access.snapshot)
 				.await
 				.map_err(|error| mappings::authority_error(error.into()))?;
-			mappings::check_mapping(
-				peer_mappings::AccessScope { access },
-				&f.config.deployment,
-				&tenant,
-				receiver,
-				&source,
-				subject,
-				&mapping,
-			)
-			.await?;
 		} else {
-			require_live_subject(&mut **access.tx, &access.snapshot, subject)
+			require_live_subject(&mut **access.tx, &access.snapshot, &identity.subject)
 				.await
 				.map_err(|error| mappings::authority_error(error.into()))?;
-			mappings::same_tenant(
-				peer_mappings::AccessScope {
-					access: &mut *access,
-				},
-				&source,
-				subject,
-			)?;
-			access.use_node(receiver.clone()).await?;
 		}
-		Ok(())
+		source.hold(access).await
 	}
 	.await;
 	if let Err(error) = checked {
@@ -212,11 +169,6 @@ async fn worker_lease_in(
 	prepared: Option<Box<Prepared>>,
 	retire: &mut Option<Uuid>,
 ) -> Result<()> {
-	if !receiver_caches::readable(&mut owner.tx, run.id).await? {
-		return Err(Error::RemoteSemantic(
-			aidash_domain::semantic::Failure::Invalidated,
-		));
-	}
 	let stored = peer_admission::record_in(&mut **owner.tx, run.id)
 		.await?
 		.ok_or_else(|| {
@@ -235,7 +187,9 @@ async fn worker_lease_in(
 				&& proof.source == run.home_node
 				&& proof.grant == stored.grant_id
 		})
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	let classify = |error| admission::worker_lease_error(&original, error);
 	let Described {
 		description,
@@ -276,7 +230,9 @@ async fn worker_lease_in(
 		if run.agent_id == aidash_domain::tool::conductor::ID {
 			let root = conducted::received_root(scope.access, run.id)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 			scope.access.context["thread_id"] = serde_json::json!(root.thread_id);
 		}
 		Ok(())
@@ -287,48 +243,77 @@ async fn worker_lease_in(
 }
 
 /// Keep cleanup outside the borrowed future. Even a rejected resume must
-/// release the worker locks before erasing quotations or retiring an Identity.
-pub(crate) async fn require(
+/// release the worker locks before retiring an Identity.
+pub(crate) struct RecheckFailure {
+	pub(crate) error: Error,
+	pub(crate) retire_binding: Option<Uuid>,
+}
+
+/// Borrowed counterpart of [`require`] for `Access::scoped` callers.
+pub(crate) async fn check_in(
 	f: &Federation,
 	owner: &mut Access,
 	id: Uuid,
 	prepared: Option<Box<Prepared>>,
-) -> Result<()> {
-	let parent = match RunInput::read_run(&mut **owner.tx, id).await {
-		Ok(parent) => parent,
-		Err(error) => return owner.reject_worker(error).await,
-	};
-	let run = &parent.metadata();
+) -> std::result::Result<(), RecheckFailure> {
+	let parent = RunInput::read_run(&mut **owner.tx, id)
+		.await
+		.map_err(|error| RecheckFailure {
+			error,
+			retire_binding: None,
+		})?;
+	let run = parent.metadata();
 	let mut retire = None;
 	let result = native::borrowed(Box::pin(worker_lease_in(
 		f,
 		owner,
+		&run,
+		prepared,
+		&mut retire,
+	)))
+	.await;
+	match result {
+		Ok(()) => Ok(()),
+		Err(error) => Err(RecheckFailure {
+			error,
+			retire_binding: retire,
+		}),
+	}
+}
+
+pub(crate) async fn require(
+	f: &Federation,
+	mut owner: Access,
+	id: Uuid,
+	prepared: Option<Box<Prepared>>,
+) -> Result<Access> {
+	let parent =
+		match RunInput::read_run(&mut **owner.tx, id).await {
+			Ok(parent) => parent,
+			Err(error) => {
+				return Err(owner.reject_worker(error).await.err().unwrap_or(
+					Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged),
+				));
+			}
+		};
+	let run = &parent.metadata();
+	let mut retire = None;
+	let result = native::borrowed(Box::pin(worker_lease_in(
+		f,
+		&mut owner,
 		run,
 		prepared,
 		&mut retire,
 	)))
 	.await;
 	let Err(error) = result else {
-		return Ok(());
+		return Ok(owner);
 	};
-	let erase = matches!(
-		error,
-		Error::RemoteSemantic(
-			aidash_domain::semantic::Failure::Invalidated
-				| aidash_domain::semantic::Failure::Authority
-				| aidash_domain::semantic::Failure::Configuration
-		)
-	);
 	let rejected = owner.reject_worker(error).await;
-	if erase
-		&& let Err(error) =
-			crate::apps::knowledge::repositories::remote_memory_reads::erase_receiver(&f.store, run)
-				.await
-	{
-		tracing::warn!(run=%run.id, %error, "invalidated receiver quotation cleanup remains pending or failed");
-	}
 	if let Some(id) = retire {
 		SubjectIdentity::retire_binding(&f.store.pool, id).await?;
 	}
-	rejected
+	Err(rejected.err().unwrap_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::AuthorityChanged,
+	)))
 }

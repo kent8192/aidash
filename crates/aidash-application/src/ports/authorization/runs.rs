@@ -1,5 +1,5 @@
 //! Resuming a Run borrows one transaction through grant locking, mutation, audit and commit.
-use crate::Result;
+use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::{
 	RawRun, RunInspection,
 	identity::execution::{ExecutionGrant, ExecutionPrincipal},
@@ -7,6 +7,7 @@ use aidash_domain::{
 	run_state::RunReadsBlock,
 };
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use serde_json::Value;
 use uuid::Uuid;
 #[async_trait]
@@ -32,7 +33,11 @@ pub trait RunControlScope: Send {
 	/// this caller may see it. `None` for a Run of another Home. A Run whose Binding
 	/// snapshot cannot be read is checked for its own Agent only, as its next boundary is.
 	async fn use_block(&mut self, run: &RunInspection) -> Result<Option<RunReadsBlock>>;
+	/// Locks the grant of `id` if that Run acts for the caller, before the Thread, which ranks
+	/// after it (ADR 0256). It decides nothing and finds nothing for anybody else.
+	async fn hold_own_grant(&mut self, id: Uuid) -> Result<()>;
 	/// The resume grant remains locked FOR UPDATE until the surrounding transaction finishes.
+	/// A grant that [`Self::hold_own_grant`] did not lock is not waited for.
 	async fn lock_execution_grant(&mut self, id: Uuid) -> Result<Option<ExecutionGrant>>;
 	async fn update_credential(&mut self, id: Uuid, credential: Uuid) -> Result<()>;
 	async fn resume_run(&mut self, id: Uuid) -> Result<RunInspection>;
@@ -45,10 +50,20 @@ pub trait RunControlScope: Send {
 		call: &str,
 		rest_of_run: bool,
 	) -> Result<RunInspection>;
-	async fn finish(self: Box<Self>, result: Result<RunInspection>) -> Result<RunInspection>;
 }
-#[async_trait]
+/// Work that borrows one [`RunControlScope`] and leaves the transaction with its scope.
+pub type RunControlScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn RunControlScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 pub trait RunControlRepository: Send + Sync {
-	async fn begin(&self) -> Result<Box<dyn RunControlScope + '_>>;
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: RunControlScopeWork<'o>,
+	) -> BoxFuture<'o, Result<()>>;
+	fn committed(&self, _run: &RunInspection) {}
 	fn notify(&self);
 }

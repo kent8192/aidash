@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent_result::AgentResult;
 use crate::provider::ToolCall;
 
 fn content(
@@ -33,6 +34,7 @@ fn passed() -> serde_json::Value {
 	json!({"ok":true,"status":"cargo test passed"})
 }
 
+/// The history holds the typed result a transport's receipt `result` is recorded as.
 fn tool_with(seq: u64, arguments: serde_json::Value, result: serde_json::Value) -> HistoryEntry {
 	HistoryEntry {
 		seq,
@@ -42,7 +44,7 @@ fn tool_with(seq: u64, arguments: serde_json::Value, result: serde_json::Value) 
 				name: "file_read".into(),
 				arguments,
 			},
-			result,
+			json!(AgentResult::from_transport(result)),
 		),
 	}
 }
@@ -631,8 +633,7 @@ fn draft_copies_source_words_and_outcomes_and_drops_unknown_labels() {
 	let result = tool_with(2, json!({}), json!({"status":"tests passed"}));
 	let draft = json!({"retained":[],"labels":[{"call_id":"call_2","label":"verified"},{"call_id":"unknown","label":"invented"}],"prose":"The parser was checked."}).to_string();
 	let content =
-		SummaryContent::from_draft(&draft, "Ship the parser", None, &[human, result], 4096)
-			.unwrap();
+		SummaryContent::from_draft(&draft, "Ship the parser", None, &[human, result]).unwrap();
 	assert_eq!(content.intent, "Ship the parser");
 	assert!(content.constraints.iter().any(|item| item.text == "agreed"));
 	assert!(
@@ -664,7 +665,7 @@ fn draft_rejects_a_missing_previous_item() {
 	);
 	let draft = json!({"retained":[],"labels":[],"prose":""}).to_string();
 	assert!(matches!(
-		SummaryContent::from_draft(&draft, "ignored", Some(&first), &[tool(3)], 4096),
+		SummaryContent::from_draft(&draft, "ignored", Some(&first), &[tool(3)]),
 		Err(Rejection::DroppedItem(_))
 	));
 }
@@ -674,7 +675,7 @@ fn draft_can_extend_a_previous_summary_near_the_model_output_limit() {
 	let mut first = adopted(&content(&[], &[], &[]), None, &[tool(2)]);
 	first.content.intent = "g".repeat(700);
 	let draft = json!({"retained":SummaryContent::retained_ids(Some(&first)),"labels":[],"prose":"d".repeat(400)}).to_string();
-	let result = SummaryContent::from_draft(&draft, "ignored", Some(&first), &[], 1024).unwrap();
+	let result = SummaryContent::from_draft(&draft, "ignored", Some(&first), &[]).unwrap();
 	assert_eq!(result.intent, first.content.intent);
 	assert!(result.decisions.iter().any(|item| item == &"d".repeat(400)));
 }
@@ -738,7 +739,7 @@ fn a_running_command_with_a_null_exit_code_keeps_its_status_as_outcome() {
 		json!({"exit_code":null,"status":"running","stdout":"partial"}),
 	);
 	let draft = json!({"retained":[],"labels":[],"prose":""}).to_string();
-	let content = SummaryContent::from_draft(&draft, "Ship", None, &[running], 4096).unwrap();
+	let content = SummaryContent::from_draft(&draft, "Ship", None, &[running]).unwrap();
 	assert!(
 		content
 			.verification
@@ -758,7 +759,7 @@ fn a_long_human_response_is_copied_as_a_bounded_excerpt_with_its_sequence() {
 		},
 	);
 	let draft = json!({"retained":[],"labels":[],"prose":""}).to_string();
-	let content = SummaryContent::from_draft(&draft, "Ship", None, &[human], 4096).unwrap();
+	let content = SummaryContent::from_draft(&draft, "Ship", None, &[human]).unwrap();
 	let response = content
 		.constraints
 		.iter()

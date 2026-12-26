@@ -4,6 +4,7 @@
 //! an Agent calls a Duty tool. A Duty set up here acts as that person, its
 //! Requester.
 use crate::{Error, Result};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	approval_rules::ApprovalMode,
 	duties::{
@@ -20,6 +21,8 @@ use uuid::Uuid;
 /// the Tenant Secret broker. The application never reads the payload back.
 #[async_trait]
 pub trait ManagedWebhookSecrets: Send + Sync {
+	/// The Secret Store resource that holds one trigger's signing secret.
+	fn resource(&self, trigger: Uuid) -> String;
 	async fn add_version(
 		&self,
 		tenant: &str,
@@ -27,6 +30,8 @@ pub trait ManagedWebhookSecrets: Send + Sync {
 		secret: &secrecy::SecretString,
 	) -> Result<String>;
 	async fn disable(&self, tenant: &str, trigger: Uuid, version: &str) -> Result<()>;
+	/// Destroys one version for good, whose publication was refused.
+	async fn destroy(&self, tenant: &str, trigger: Uuid, version: &str) -> Result<()>;
 	async fn retire_older(
 		&self,
 		tenant: &str,
@@ -581,7 +586,7 @@ pub async fn list(scope: &mut dyn DutyScope, listing: Listing) -> Result<Vec<Dut
 		Listing::Mine => {}
 		Listing::Tenant => {
 			if !scope.administers().await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 			}
 		}
 		Listing::ScratchSpace(_) => {

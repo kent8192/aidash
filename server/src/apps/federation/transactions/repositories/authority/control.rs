@@ -6,10 +6,7 @@ use crate::apps::federation::transactions::{
 	serializers::authority as dto,
 	services::{coordinator, fault, gate},
 };
-use crate::{
-	authorization::access::{Access, NativeAccess},
-	federation::Federation,
-};
+use crate::{authorization::access::Access, federation::Federation};
 use aidash_application::{
 	Result,
 	ports::transactions::{
@@ -22,9 +19,11 @@ use aidash_domain::transactions::{
 	authority::{Binding, Origin, Preflight, Status},
 };
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[derive(Clone)]
 pub(crate) struct Repository {
 	pub(crate) runtime: Federation,
 	/// The Node that called, when this serves an inbound request.
@@ -33,13 +32,8 @@ pub(crate) struct Repository {
 	pub(crate) receiver: Option<String>,
 }
 
-struct Control {
-	authority: Scope<Box<Access>>,
-	runtime: Federation,
-}
-
-struct Submission {
-	access: NativeAccess,
+struct Control<'a> {
+	authority: Scope<&'a mut Access>,
 	runtime: Federation,
 }
 
@@ -50,14 +44,6 @@ impl Repository {
 			tenant: aidash_domain::tenancy::TenantName::new(input.origin.tenant.clone())?,
 			node: Some(aidash_domain::nodes::NodeAddress::parse(&input.coordinator)?.node),
 			subject: Some(input.origin.subject.clone()),
-		})
-	}
-	fn scope(&self, access: Access) -> Box<dyn ControlScope> {
-		Box::new(Control {
-			authority: Scope {
-				access: Box::new(access),
-			},
-			runtime: self.runtime.clone(),
 		})
 	}
 }
@@ -94,24 +80,54 @@ impl AuthorityRepository for Repository {
 			.map(|binding| binding.map(|binding| (&binding).into()))
 			.map_err(Into::into)
 	}
-	async fn source(
+	async fn with_source(
 		&self,
 		origin: &Origin,
 		purpose: SourcePurpose,
-	) -> Result<Box<dyn ControlScope>> {
+		work: Box<dyn for<'s> FnOnce(&'s mut dyn ControlScope) -> BoxFuture<'s, Result<()>> + Send>,
+	) -> Result<()> {
 		let origin = dto::Origin::from(origin.clone());
-		let access = match purpose {
+		let runtime = self.runtime.clone();
+		let target = match purpose {
 			// A submission keeps this lease while a peer preflights in Control.
-			SourcePurpose::Submission => persistence::access(&self.runtime, &origin).await?,
-			SourcePurpose::Protocol => {
-				persistence::access(&self.runtime.using_control_pool(), &origin).await?
-			}
+			SourcePurpose::Submission => self.runtime.clone(),
+			SourcePurpose::Protocol => self.runtime.using_control_pool(),
 		};
-		Ok(self.scope(access))
+		persistence::with_access_scoped(&target, &origin, move |access| {
+			Box::pin(async move {
+				let mut control = Control {
+					authority: Scope { access },
+					runtime,
+				};
+				work(&mut control).await.map_err(crate::Error::from)
+			})
+		})
+		.await
+		.map_err(Into::into)
 	}
-	async fn mapped(&self, input: &Preflight) -> Result<Box<dyn ControlScope>> {
+	async fn with_mapped(
+		&self,
+		input: &Preflight,
+		work: Box<dyn for<'s> FnOnce(&'s mut dyn ControlScope) -> BoxFuture<'s, Result<()>> + Send>,
+	) -> Result<()> {
 		let input = dto::Preflight::from(input.clone());
-		Ok(self.scope(persistence::mapped(&self.runtime, self.admitted.as_ref(), &input).await?))
+		let runtime = self.runtime.clone();
+		persistence::with_mapped_scoped(
+			&self.runtime,
+			self.admitted.as_ref(),
+			&input,
+			move |access| {
+				Box::pin(async move {
+					let mut control = Control {
+						authority: Scope { access },
+						runtime,
+					};
+					work(&mut control).await.map_err(crate::Error::from)
+				})
+			},
+		)
+		.await
+		.map_err(Into::into)
 	}
 	async fn remote_preflight(&self, node: &str, input: &Preflight) -> Result<()> {
 		let _: Value = transport::remote(
@@ -138,10 +154,12 @@ impl AuthorityRepository for Repository {
 		Ok(())
 	}
 	async fn remote_ticket(&self, node: &str, id: Uuid) -> Result<Preflight> {
-		let admitted = self
-			.admitted
-			.as_ref()
-			.ok_or(aidash_application::Error::Forbidden)?;
+		let admitted =
+			self.admitted
+				.as_ref()
+				.ok_or(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 		let input: dto::Preflight = transport::remote(
 			&self.runtime,
 			aidash_domain::federation::route::Sender {
@@ -166,7 +184,7 @@ impl AuthorityRepository for Repository {
 }
 
 #[async_trait]
-impl ControlScope for Control {
+impl ControlScope for Control<'_> {
 	fn authority(&mut self) -> &mut dyn TransactionAuthorityScope {
 		&mut self.authority
 	}
@@ -205,45 +223,40 @@ impl ControlScope for Control {
 		.map_err(Into::into)
 	}
 	async fn trusted(&mut self, node: &str) -> Result<()> {
-		persistence::trusted(&self.runtime, &mut self.authority.access, node)
+		persistence::trusted(&self.runtime, self.authority.access, node)
 			.await
 			.map_err(Into::into)
 	}
 	async fn insert_attempt(&mut self, id: Uuid, node: &str) -> Result<()> {
-		persistence::insert_attempt(&mut self.authority.access, id, node)
+		persistence::insert_attempt(self.authority.access, id, node)
 			.await
 			.map_err(Into::into)
 	}
 	async fn pending_attempt(&mut self, id: Uuid, node: &str) -> Result<bool> {
-		persistence::attempt(&mut self.authority.access, id, node)
+		persistence::attempt(self.authority.access, id, node)
 			.await
 			.map(|attempt| attempt.is_some())
 			.map_err(Into::into)
 	}
-	fn into_submission(self: Box<Self>) -> Result<Box<dyn SubmissionScope>> {
-		let Self { authority, runtime } = *self;
-		Ok(Box::new(Submission {
-			access: (*authority.access).into_native()?,
-			runtime,
-		}))
-	}
-	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()> {
-		(*self.authority.access)
-			.finish(result.map_err(Into::into))
+	async fn hold(&mut self, id: Uuid) -> Result<()> {
+		coordinator_records::hold_in(self.authority.access.tx.native_mut(), id)
 			.await
 			.map_err(Into::into)
+	}
+	fn submission(&mut self) -> Result<&mut dyn SubmissionScope> {
+		Ok(self)
 	}
 }
 
 #[async_trait]
-impl SubmissionScope for Submission {
+impl SubmissionScope for Control<'_> {
 	async fn submit(&mut self, manifest: &Manifest, seed: &str, origin: &Origin) -> Result<Status> {
 		coordinator::submit_in(
 			&self.runtime,
 			manifest,
 			Some(seed),
 			Some(&dto::Origin::from(origin.clone())),
-			self.access.tx.as_mut(),
+			self.authority.access.tx.native_mut(),
 		)
 		.await
 		.map(Into::into)
@@ -251,7 +264,7 @@ impl SubmissionScope for Submission {
 	}
 	async fn bind(&mut self, id: Uuid, binding: &Binding) -> Result<()> {
 		persistence::bind_native(
-			self.access.tx.as_mut(),
+			self.authority.access.tx.native_mut(),
 			"atomic_preflights",
 			id,
 			&json!(dto::Binding::from(binding)),
@@ -265,21 +278,20 @@ impl SubmissionScope for Submission {
 		change: CoordinatorTransition,
 		detail: &str,
 	) -> Result<()> {
-		coordinator_records::transition_in(self.access.tx.as_mut(), id, change.into(), detail)
-			.await
-			.map(|_| ())
-			.map_err(Into::into)
+		coordinator_records::transition_in(
+			self.authority.access.tx.native_mut(),
+			id,
+			change.into(),
+			detail,
+		)
+		.await
+		.map(|_| ())
+		.map_err(Into::into)
 	}
 	async fn status(&mut self, id: Uuid) -> Result<Status> {
-		coordinator_records::status_in(self.access.tx.as_mut(), id)
+		coordinator_records::status_in(self.authority.access.tx.native_mut(), id)
 			.await
 			.map(Into::into)
-			.map_err(Into::into)
-	}
-	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()> {
-		self.access
-			.finish(result.map_err(Into::into))
-			.await
 			.map_err(Into::into)
 	}
 }

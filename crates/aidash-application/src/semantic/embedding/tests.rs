@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::semantic::Embedding;
 use rstest::rstest;
 use std::sync::{Arc, Mutex};
@@ -27,7 +28,11 @@ struct Allowance {
 }
 #[async_trait]
 impl EmbeddingAllowance for Allowance {
-	async fn settle(self: Box<Self>, tokens: Option<u64>) -> Result<()> {
+	async fn settle(
+		self: Box<Self>,
+		_outside: &mut crate::OutsideTx,
+		tokens: Option<u64>,
+	) -> Result<()> {
 		self.calls.lock().unwrap().push("settle");
 		self.reported.lock().unwrap().push(tokens);
 		if self.settlement_fails {
@@ -62,7 +67,7 @@ impl SemanticEmbeddingScope for Scope {
 		);
 		assert!(matches!(origin, Origin::Query(Some(run)) if run==Uuid::from_u128(2)));
 		if self.reservation_fails {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(self.reservation.then(|| {
 			Box::new(Allowance {
@@ -82,6 +87,7 @@ struct Provider {
 impl EmbeddingProvider for Provider {
 	async fn embed(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		config: &EmbeddingConfig,
 		input: aidash_domain::semantic::EmbeddingInput<'_>,
 	) -> Result<Embedding> {
@@ -119,6 +125,36 @@ fn fixture() -> (Calls, Scope, Provider) {
 		},
 	)
 }
+async fn run_invoke(
+	scope: &mut dyn SemanticEmbeddingScope,
+	provider: &dyn EmbeddingProvider,
+	thread: Uuid,
+	config: &EmbeddingConfig,
+	text: &str,
+	origin: Origin,
+) -> Result<Vec<f32>> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| invoke(outside, scope, provider, thread, config, text, origin).await,
+	))
+	.await
+}
+
+async fn run_invoke_input(
+	scope: &mut dyn SemanticEmbeddingScope,
+	provider: &dyn EmbeddingProvider,
+	thread: Uuid,
+	config: &EmbeddingConfig,
+	input: aidash_domain::semantic::EmbeddingInput<'_>,
+	origin: Origin,
+) -> Result<Vec<f32>> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| invoke_input(outside, scope, provider, thread, config, input, origin).await,
+	))
+	.await
+}
+
 #[rstest]
 #[case::legacy(false, Some(1))]
 #[case::reported(true, Some(1))]
@@ -134,7 +170,7 @@ async fn embedding_settles_complete_output_only_after_current_authority_reservat
 	scope.reservation = reservation;
 	provider.reported = tokens;
 	// Act
-	let vector = invoke(
+	let vector = run_invoke(
 		&mut scope,
 		&provider,
 		Uuid::from_u128(1),
@@ -165,7 +201,7 @@ async fn refused_allowance_stops_before_provider_effects() {
 	let (calls, mut scope, provider) = fixture();
 	scope.reservation_fails = true;
 	assert!(matches!(
-		invoke(
+		run_invoke(
 			&mut scope,
 			&provider,
 			Uuid::from_u128(1),
@@ -174,7 +210,7 @@ async fn refused_allowance_stops_before_provider_effects() {
 			Origin::Query(Some(Uuid::from_u128(2)))
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(*calls.lock().unwrap(), ["reserve"]);
 	assert!(scope.reported.lock().unwrap().is_empty());
@@ -188,7 +224,7 @@ async fn provider_outage_keeps_conservative_charge_and_hides_provider_details(
 ) {
 	let (calls, mut scope, mut provider) = fixture();
 	provider.failure = Some(failure);
-	let error = invoke(
+	let error = run_invoke(
 		&mut scope,
 		&provider,
 		Uuid::from_u128(1),
@@ -234,7 +270,7 @@ async fn provider_rejection_and_contract_violation_keep_their_typed_reason(
 ) {
 	let (calls, mut scope, mut provider) = fixture();
 	provider.failure = Some(failure);
-	let error = invoke(
+	let error = run_invoke(
 		&mut scope,
 		&provider,
 		Uuid::from_u128(1),
@@ -252,7 +288,7 @@ async fn provider_rejection_and_contract_violation_keep_their_typed_reason(
 	assert!(scope.reported.lock().unwrap().is_empty());
 }
 #[rstest]
-#[case::network(|| Error::Forbidden)]
+#[case::network(|| Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))]
 #[case::data_protection(|| {
 	use aidash_domain::data_protection::{DataProtection, Destination};
 	DataProtection { forbid_keyless_endpoints: true, ..Default::default() }
@@ -264,7 +300,7 @@ async fn a_refused_keyless_destination_is_not_an_outage(#[case] failure: fn() ->
 	provider.failure = Some(failure);
 	let reason = failure().to_string();
 	assert!(configuration().provider_credential.is_none());
-	let error = invoke(
+	let error = run_invoke(
 		&mut scope,
 		&provider,
 		Uuid::from_u128(1),
@@ -275,7 +311,10 @@ async fn a_refused_keyless_destination_is_not_an_outage(#[case] failure: fn() ->
 	.await
 	.unwrap_err();
 	assert_eq!(error.to_string(), reason);
-	assert!(matches!(error, Error::Forbidden | Error::Domain(_)));
+	assert!(matches!(
+		error,
+		Error::ForbiddenBecause(_) | Error::Domain(_)
+	));
 	assert_eq!(*calls.lock().unwrap(), ["reserve", "provider"]);
 }
 /// A Run without a pin for the provider keeps the typed outcome, so Drive
@@ -286,7 +325,7 @@ async fn an_unbound_provider_keeps_its_typed_outcome() {
 	provider.failure = Some(|| Error::ProviderUnbound {
 		provider: "openrouter".into(),
 	});
-	let error = invoke(
+	let error = run_invoke(
 		&mut scope,
 		&provider,
 		Uuid::from_u128(1),
@@ -303,7 +342,7 @@ async fn an_unbound_provider_keeps_its_typed_outcome() {
 async fn settlement_error_keeps_adapter_identity_and_withholds_embedding() {
 	let (calls, mut scope, provider) = fixture();
 	scope.settlement_fails = true;
-	let error = invoke(
+	let error = run_invoke(
 		&mut scope,
 		&provider,
 		Uuid::from_u128(1),
@@ -336,6 +375,7 @@ struct RevokedProvider;
 impl EmbeddingProvider for RevokedProvider {
 	async fn embed(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &EmbeddingConfig,
 		_: aidash_domain::semantic::EmbeddingInput<'_>,
 	) -> Result<Embedding> {
@@ -349,7 +389,7 @@ async fn revoked_tenant_embedding_remains_a_non_retryable_state_error() {
 	config.provider = "openrouter".into();
 	config.endpoint = "https://openrouter.ai/api/v1".into();
 	config.provider_credential = Some("openrouter".into());
-	let error = invoke(
+	let error = run_invoke(
 		&mut TenantScope,
 		&RevokedProvider,
 		Uuid::now_v7(),
@@ -395,7 +435,12 @@ async fn image_input_is_reserved_before_provider_and_settled() {
 	struct ImageProvider(Calls);
 	#[async_trait]
 	impl EmbeddingProvider for ImageProvider {
-		async fn embed(&self, _: &EmbeddingConfig, input: EmbeddingInput<'_>) -> Result<Embedding> {
+		async fn embed(
+			&self,
+			_outside: &mut crate::OutsideTx,
+			_: &EmbeddingConfig,
+			input: EmbeddingInput<'_>,
+		) -> Result<Embedding> {
 			assert!(matches!(
 				input,
 				EmbeddingInput::Image {
@@ -413,7 +458,7 @@ async fn image_input_is_reserved_before_provider_and_settled() {
 	let calls = Calls::default();
 	let mut config = configuration();
 	config.inputs.insert(EmbeddingInputKind::Image);
-	let result = invoke_input(
+	let result = run_invoke_input(
 		&mut ImageScope(calls.clone()),
 		&ImageProvider(calls.clone()),
 		Uuid::nil(),

@@ -1,6 +1,10 @@
 use super::*;
-use crate::ports::capabilities::outbound::{AuthorizedRun, FetchPolicy, OutboundScope};
-use aidash_domain::capabilities::outbound::failure_disclosure;
+use crate::ports::capabilities::outbound::FetchPolicy;
+use aidash_domain::ForbiddenReason;
+use aidash_domain::capabilities::{
+	outbound::{attempted, completed, failure_disclosure},
+	records::Record,
+};
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
 use serde_json::{Value, json};
@@ -27,6 +31,8 @@ struct State {
 	scopes: usize,
 	failures: Vec<String>,
 	load_state: Option<&'static str>,
+	/// How long an authority check waits for the database during the fetch.
+	check_wait: StdDuration,
 }
 fn temporary() -> Error {
 	Error::TemporaryDatabase(Box::new(std::io::Error::other("pool timed out")))
@@ -79,7 +85,32 @@ fn repository() -> Repository {
 		scopes: 0,
 		failures: vec![],
 		load_state: None,
+		check_wait: StdDuration::ZERO,
 	})))
+}
+impl Repository {
+	fn begin_scope(&self, record: &Record) -> Result<Scope> {
+		let mut state = self.0.lock().unwrap();
+		assert_eq!(record.owner, "owner");
+		assert_eq!(record.tenant, "tenant");
+		state.calls.push("begin".into());
+		state.pause("begin_temporary")?;
+		if state.in_flight() {
+			state.pause("monitor_begin_temporary")?;
+		}
+		if state.failure == "begin" || (state.failure == "begin_after_fetch" && state.fetched) {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
+		}
+		state.scopes += 1;
+		Ok(Scope {
+			state: self.0.clone(),
+			pending: None,
+		})
+	}
+}
+struct AuthorizedRun {
+	id: Uuid,
+	thread_id: Uuid,
 }
 #[async_trait]
 impl OutboundRepository for Repository {
@@ -103,23 +134,59 @@ impl OutboundRepository for Repository {
 			Ok(state.record.clone())
 		}
 	}
-	async fn begin(&self, record: &Record) -> Result<Box<dyn OutboundScope + '_>> {
-		let mut state = self.0.lock().unwrap();
-		assert_eq!(record.owner, "owner");
-		assert_eq!(record.tenant, "tenant");
-		state.calls.push("begin".into());
-		state.pause("begin_temporary")?;
-		if state.in_flight() {
-			state.pause("monitor_begin_temporary")?;
+	async fn check_withdrawn(&self, _outside: &mut OutsideTx, record: &Record) -> Result<()> {
+		let wait = self.0.lock().unwrap().check_wait;
+		tokio::time::sleep(wait).await;
+		let mut scope = self.begin_scope(record)?;
+		let checked = async {
+			let current = scope.load(record.id).await?;
+			scope.authorize(&current).await?;
+			Ok(None)
 		}
-		if state.failure == "begin" || (state.failure == "begin_after_fetch" && state.fetched) {
-			return Err(Error::Forbidden);
+		.await;
+		scope.finish(checked).await.map(|_| ())
+	}
+	async fn admit_attempt(
+		&self,
+		_outside: &mut OutsideTx,
+		snapshot: &Record,
+		now: chrono::DateTime<chrono::Utc>,
+		deadline: chrono::DateTime<chrono::Utc>,
+	) -> Result<Option<Record>> {
+		let mut scope = self.begin_scope(snapshot)?;
+		let accepted = async {
+			let mut record = scope.load(snapshot.id).await?;
+			if record.state != "approved" {
+				return Ok(None);
+			}
+			attempted(&mut record, now, deadline);
+			scope.authorize(&record).await?;
+			scope.update(&mut record).await?;
+			Ok(Some(record))
 		}
-		state.scopes += 1;
-		Ok(Box::new(Scope {
-			state: self.0.clone(),
-			pending: None,
-		}))
+		.await;
+		scope.finish(accepted).await
+	}
+	async fn complete_attempt(
+		&self,
+		_outside: &mut OutsideTx,
+		record: &Record,
+		status: u16,
+		bytes: &[u8],
+		final_url: &str,
+	) -> Result<()> {
+		let mut scope = self.begin_scope(record)?;
+		let result = async {
+			let mut record = scope.load(record.id).await?;
+			let run = scope.authorize(&record).await?;
+			let (file_id, digest) = scope.put(record.area_id, bytes).await?;
+			completed(&mut record, file_id, digest, status, bytes, final_url);
+			scope.update(&mut record).await?;
+			scope.event(&run, record.id, status).await?;
+			Ok(None)
+		}
+		.await;
+		scope.finish(result).await.map(|_| ())
 	}
 	async fn fail(&self, id: Uuid, message: &str) -> Result<()> {
 		let mut state = self.0.lock().unwrap();
@@ -140,6 +207,7 @@ impl OutboundRepository for Repository {
 impl OutboundTransport for Repository {
 	async fn fetch(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		url: &str,
 		targets: &Value,
 		policy: &FetchPolicy,
@@ -175,8 +243,7 @@ impl OutboundTransport for Repository {
 		}
 	}
 }
-#[async_trait]
-impl OutboundScope for Scope {
+impl Scope {
 	async fn load(&mut self, id: Uuid) -> Result<Record> {
 		let mut state = self.state.lock().unwrap();
 		assert_eq!(id, state.record.id);
@@ -203,7 +270,7 @@ impl OutboundScope for Scope {
 			|| ((state.failure == "publish_authorize" || state.failure == "monitor_authorize")
 				&& state.fetched)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 		}
 		Ok(AuthorizedRun {
 			id: Uuid::from_u128(4),
@@ -246,7 +313,7 @@ impl OutboundScope for Scope {
 			Ok(())
 		}
 	}
-	async fn finish(self: Box<Self>, result: Result<Option<Record>>) -> Result<Option<Record>> {
+	async fn finish(self, result: Result<Option<Record>>) -> Result<Option<Record>> {
 		let mut state = self.state.lock().unwrap();
 		if result.is_err() {
 			state.calls.push("rollback".into());
@@ -269,7 +336,21 @@ impl OutboundScope for Scope {
 	}
 }
 async fn execute(repository: &Repository) -> Result<()> {
-	drive(repository, repository, Uuid::from_u128(1)).await
+	let transport: Arc<dyn OutboundTransport> = Arc::new(repository.clone());
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| drive(outside, repository, transport, Uuid::from_u128(1)).await,
+	))
+	.await
+}
+
+async fn reconcile(repository: &Repository, _transport: &Repository, id: Uuid) {
+	let transport: Arc<dyn OutboundTransport> = Arc::new(repository.clone());
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| super::reconcile(outside, repository, transport, id).await,
+	))
+	.await
 }
 
 #[rstest]
@@ -403,7 +484,10 @@ async fn publication_failures_roll_back_and_leave_the_attempt_retryable_for_unce
 #[tokio::test]
 async fn authority_is_checked_again_after_fetch_before_any_output_is_saved(repository: Repository) {
 	repository.0.lock().unwrap().failure = "publish_authorize";
-	assert!(matches!(execute(&repository).await, Err(Error::Forbidden)));
+	assert!(matches!(
+		execute(&repository).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
+	));
 	let state = repository.0.lock().unwrap();
 	assert!(state.fetched);
 	assert!(!state.calls.contains(&"put".into()));
@@ -430,6 +514,22 @@ async fn withdrawn_authority_cancels_the_pending_channel_and_does_not_publish(
 	assert!(state.fetched);
 	assert!(!state.calls.contains(&"put".into()));
 	assert_eq!(state.scopes, 0);
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn a_check_that_outlasts_the_time_limit_keeps_a_fetch_that_already_finished(
+	repository: Repository,
+) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.fetch = Fetch::Slow;
+		state.check_wait = StdDuration::from_secs(100);
+	}
+	execute(&repository).await.unwrap();
+	let state = repository.0.lock().unwrap();
+	assert_eq!(state.record.state, "completed");
+	assert!(state.failures.is_empty());
 }
 
 #[rstest]

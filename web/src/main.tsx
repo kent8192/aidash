@@ -111,6 +111,7 @@ import { Button } from "./components/ui/button";
 import { TooltipProvider } from "./components/ui/tooltip";
 import { NotificationProvider } from "./notifications";
 import { useApprovalInbox } from "./capabilities/inbox";
+import { useCaptureTimeZone } from "./time-zones";
 import type { DutyNotices } from "./duties-model";
 import type { NoticeTarget } from "./notifications/model";
 import {
@@ -189,6 +190,8 @@ type Search = {
   tenant?: string;
   node?: string;
   request?: string;
+  approval?: string;
+  duty?: string;
 };
 type BrowserSession = {
   id: string;
@@ -613,6 +616,8 @@ function Dashboard({
   );
   // Capability approvals are addressed to tenant subjects, never to Deployment Administrators.
   const inbox = useApprovalInbox(connected && subjectTenant !== null);
+  // A person's first visit records the browser's zone (#1867).
+  useCaptureTimeZone(subjectTenant);
   // Stopped Schedules and the Tasks Schedules started, for the bell (#557).
   const dutyNotices = useQuery({
     queryKey: ["schedule-notices"],
@@ -622,6 +627,13 @@ function Dashboard({
     enabled: connected && subjectTenant !== null,
   });
   const [queueOpen, setQueueOpen] = useState(false);
+  const [dismissedApproval, setDismissedApproval] = useState<string>();
+  const approval =
+    route.section === "trust" ? location.search.approval : undefined;
+  const linkedApproval =
+    approval && approval !== dismissedApproval
+      ? inbox.pending?.find((item) => item.id === approval)
+      : undefined;
   const discovery = useQuery({
     ...discoveryQuery(current),
     enabled: connected && !nodes.pending,
@@ -1158,6 +1170,24 @@ function Dashboard({
     if (target.kind === "approval") return setQueueOpen(true);
     if (target.kind === "administration")
       return window.location.assign("/trust?view=authorization");
+    // An App API notice opens its validated relative link inside the dashboard (#1866 d13).
+    if (target.kind === "app") {
+      const link = target.link;
+      if (
+        link &&
+        link.startsWith("/") &&
+        !link.startsWith("//") &&
+        !link.includes("\\") &&
+        !/%5c/i.test(link) &&
+        ![...link].some((char) => {
+          const code = char.charCodeAt(0);
+          return code <= 0x1f || code === 0x7f;
+        })
+      ) {
+        return window.location.assign(link);
+      }
+      return;
+    }
     // A stopped Schedule is resumed or handed over among the person's Schedules.
     if (target.kind === "duty")
       return go("settings", { settings: "schedules" });
@@ -1260,9 +1290,25 @@ function Dashboard({
             error: humanPages.error,
             load: humanPages.loadMore,
           }}
-          inbox={inbox}
-          queueOpen={queueOpen}
-          setQueueOpen={setQueueOpen}
+          inbox={
+            linkedApproval
+              ? {
+                  ...inbox,
+                  pending: [
+                    linkedApproval,
+                    ...(inbox.pending ?? []).filter(
+                      (item) => item.id !== linkedApproval.id,
+                    ),
+                  ],
+                }
+              : inbox
+          }
+          queueOpen={queueOpen || !!linkedApproval}
+          setQueueOpen={(open) => {
+            if (!open && linkedApproval)
+              setDismissedApproval(linkedApproval.id);
+            setQueueOpen(open);
+          }}
           selectDecision={({ request, node }) =>
             visit({
               kind: "human",
@@ -1548,6 +1594,8 @@ const rootRoute = createRootRoute({
     tenant: typeof search.tenant === "string" ? search.tenant : undefined,
     node: typeof search.node === "string" ? search.node : undefined,
     request: typeof search.request === "string" ? search.request : undefined,
+    approval: typeof search.approval === "string" ? search.approval : undefined,
+    duty: typeof search.duty === "string" ? search.duty : undefined,
   }),
 });
 const indexRoute = createRoute({ getParentRoute: () => rootRoute, path: "/" });

@@ -20,6 +20,48 @@ calls with IDs, and accept the matching tool results in later messages.
 Every Run sends Native messages. Registration validates the definition without
 contacting its endpoint.
 
+### OpenRouter Page Image evidence
+
+For a Work Queue that requires Page Image evidence, verify that the OpenRouter
+account and each eligible Media Route honor the request to disable context
+compression. Check account and organization settings for forced compression,
+including **Prevent overrides**. Probe the selected wire API with known content
+in the middle of a long request. Keep the probe record in the Media Route's
+`source` and set a short validity period. If you cannot verify the result,
+omit `compression_opt_out`. Ordinary media inference still uses the approved
+routes. An Accepted Response supplies new [Media Delivery evidence](../adr/0211-evidence-for-a-work-queue-item.md)
+only if every possible route for the request has current verification.
+
+After verification, set the optional `compression_opt_out` string in each
+`media_routes` entry. This example computes the value locally from the Provider
+Credential metadata, model configuration and route. Use UTC Unix milliseconds
+for both times. Keep the credential ID local and never enter Key Material.
+
+```python
+import hashlib
+import json
+
+def compression_opt_out(credential, model, route, verified_ms, expires_ms):
+    approval = [
+        "openrouter/context-compression:disabled/v1",
+        credential["id"], credential["revision"], model["model_id"],
+        model.get("wire_api") or "chat", (model.get("provider_route") or {}).get("tag"),
+        route["tag"], route["formats"], route["source"], verified_ms, expires_ms,
+    ]
+    payload = json.dumps(approval, ensure_ascii=False, separators=(",", ":")).encode()
+    return "sha256:" + hashlib.sha256(payload).hexdigest()
+```
+
+Set `wire_api` in the model definition before computing the digest. A new
+definition that omits it and carries `compression_opt_out` is registered with
+`chat`, the value this example assumes.
+
+The digest binds the administrator's verification to the exact settings. It
+does not query the account. Repeat the check and register a new model version
+when account settings, credentials, routes or the wire API change. Existing
+Runs retain their pinned model and Provider Credential. Rotating the key
+invalidates the verification even if the credential ID stays the same.
+
 ## Sandboxed Built-ins and Preinstalled tools
 
 Sandboxed Built-ins use Aidash or an Execution Pod. A Tenant approves a Sandboxed group before use (ADR 0034). The Deployment offers shell and Python groups when it has a runner. Startup and Tenant creation seed the groups into every Tenant’s Registry.
@@ -42,7 +84,7 @@ output; if the window has advanced past an older offset, the reply starts at the
 available window. When nothing has changed they omit `output` and set
 `output_unchanged`.
 
-The Deployment seeds the existing Tool definitions for Page reading, `outbound_get` and OpenRouter Provider tools as Preinstalled tools (ADR 0187). Their saved IDs and versions remain usable. Bind Preinstalled tools under `deferred@1` and load each alias before calling it. A read-only operation skips Catalog Approval and Tool call approval. An operation with effects needs both. Preinstalled MCP tools use the service's positive `readOnlyHint`, checked again before a read dispatch. [MCP tool annotations](https://blog.modelcontextprotocol.io/posts/2026-03-16-tool-annotations/)
+The Deployment seeds the existing Tool definitions for Page reading, `outbound_get` and OpenRouter Provider tools as External Preinstalled tools (ADR 0187); internal tools seeded with Tenant enable/disable controls (such as Built-in Memory tools under ADR 0241) are Internal Preinstalled tools. Their saved IDs and versions remain usable. Bind Preinstalled tools under `deferred@1` and load each alias before calling it. For External Preinstalled tools, a read-only operation skips Catalog Approval and Tool call approval, while an operation with effects needs both; Internal Preinstalled tools follow the confirmation and authorization rules in their governing ADR rather than external MCP hints. Preinstalled MCP tools use the service's positive `readOnlyHint`, checked again before a read dispatch. [MCP tool annotations](https://blog.modelcontextprotocol.io/posts/2026-03-16-tool-annotations/)
 
 Page reading is `aidash.research.page.fetch@2.0.0`, exposed as `research_fetch`. It takes `url` and an optional 1-based `part`, reads the page again on each call and returns one bounded part of its text. The Deployment can configure its page reader with `[research_providers].page_reading`. Deferred `outbound_get` keeps its Deployment origin allowlist and destination policy checks. Saved Agents on legacy Exposure retain the historical outbound authorization flow.
 
@@ -103,11 +145,10 @@ configuration cannot replace the adapter or its pinned references; private
 documents remain separately stored and must be available with the exact digest
 on the installing Node.
 
-Memory reads require a Memory provider Binding and the admitted recall/reflect
-operations. An Agent whose only memory Binding is a native conversation or
-semantic memory source is not offered `memory_recall`, `memory_reflect` or
-`memory_mutate`; that memory reaches the model only as automatic context.
-`memory_mutate` alone does not enable reading. Supported native
+Agents read and write Built-in Memory with the Internal Preinstalled `Memory
+Lookup` and `Memory Edit` tools (ADR 0241). They need no Memory provider Binding.
+A native conversation or semantic memory source reaches the model as automatic
+context. Supported native
 context declarations wrap the existing conversation/semantic memory, thread
 retrieval, private-reference, original-reference and Skill adapters. Private
 Agent documents become immutable private Source definitions. Their contents
@@ -273,12 +314,15 @@ and change only the Run's Exposure set. Identities serialize as
 | `capability_load`     | `alias`, `digest` (from search/describe) | `{"status": "loaded", alias, identity, digest, bytes}`; `{"status": "already_loaded", identity, digest}` for Mandatory exposure, a current Eager binding or a loaded capability                                                                                                                                                                                                                                                                                                                                          |
 | `capability_unload`   | `alias`                                  | `{"status": "unloaded"}`; `{"status": "not_loaded"}` when the capability is not in the Exposure set                                                                                                                                                                                                                                                                                                                                                                                                                      |
 
-| Code                       | Returned by            | Meaning                                                                                         |
-| -------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------- |
-| `UNKNOWN_CAPABILITY`       | describe, load, unload | The alias is not a Discoverable capability of the Run; recoverable tool error                   |
-| `MANDATORY_EXPOSURE`       | unload                 | Mandatory exposure cannot be unloaded; recoverable tool error                                   |
-| `CAPABILITY_CHANGED`       | load                   | The supplied digest is not the capability's current digest; recoverable tool error              |
-| `EXPOSURE_BUDGET_EXCEEDED` | load                   | Ordinary result `{"error", "exposed": [{alias, bytes}], "budget", "required"}`; nothing changes |
+| Code                       | Returned by            | Meaning                                                                                      |
+| -------------------------- | ---------------------- | -------------------------------------------------------------------------------------------- |
+| `capability_unknown`       | describe, load, unload | The alias is not a Discoverable capability of the Run                                        |
+| `capability_mandatory`     | unload                 | Mandatory exposure cannot be unloaded                                                        |
+| `capability_changed`       | load                   | The supplied digest is not the capability's current digest                                   |
+| `exposure_budget_exceeded` | load                   | The message names the bytes needed and the budget; the exposed `[{alias, bytes}]` are quoted |
+
+Each code is the `error.code` of a refused call: nothing changes, and the Run
+continues.
 
 An invalid search cursor is a recoverable tool error. A description is recorded
 whole or not at all: when it would not fit the remaining request budget, with
@@ -309,10 +353,11 @@ binding records it in `unloaded_eager`, and loading it again removes that
 record, so it counts against its budget again.
 
 Loading never evicts. If the capability would raise exposed Tool definitions
-above `schema_bytes`, or resident Skill blocks above `skill_bytes`, the result is
-`EXPOSURE_BUDGET_EXCEEDED`. `exposed` lists the exposed capabilities of the same
-kind with their bytes, `budget` the applicable budget and `required` the bytes
-the load would need. The model must unload something before retrying.
+above `schema_bytes`, or resident Skill blocks above `skill_bytes`, the call is
+refused with `exposure_budget_exceeded`. The message names the bytes the load
+would need and the applicable budget, and the exposed capabilities of the same
+kind are quoted with their bytes. The model must unload something before
+retrying.
 
 ### Skills, authority and placement
 
@@ -325,10 +370,10 @@ returned in Unicode-scalar chunks capped by the `read_bytes` limit, with
 `next_offset` and `truncated`; binary files, including every Registry file
 declared `"encoding": "base64"`, return metadata only. A direct
 Skill's `SKILL.md` is its instruction body, not a packaged file: it is absent
-from `files` and reading it returns `SKILL_FILE_UNAVAILABLE`, so it becomes
+from `files` and reading it returns `skill_file_unavailable`, so it becomes
 resident only through `capability_load` under `skill_bytes`. A stale
-digest returns the recoverable tool error `CAPABILITY_CHANGED` and an unknown
-path returns `SKILL_FILE_UNAVAILABLE`; neither fails the step.
+digest returns the recoverable tool error `capability_changed` and an unknown
+path returns `skill_file_unavailable`; neither fails the step.
 
 Loading never installs a package, grants authority or changes the Binding
 snapshot. Every step still checks current authority and Provider support for
@@ -339,7 +384,7 @@ authorization depends on the target: a Registry Skill requires its configured
 Skill and `skill.use`, and a direct Skill requires the Agent's Skills Core
 capability (see [authorization](../authorization.md#tenant-catalog-and-local-execution)).
 An alias that names no Registry Skill, on an Agent without Skill attachments or
-roots, returns the recoverable `UNKNOWN_CAPABILITY`.
+roots, returns the recoverable `capability_unknown`.
 
 The four capability tools and `skill_asset_read` are exposed to remote Runs.
 Direct Skills are never Discoverable remotely; Registry Skills behave as under
@@ -779,11 +824,15 @@ resume old software against new-contract Runs. Runtime acceptance is per
 architecture and deployment; portable tests and hosted CI do not certify a
 production isolation profile.
 
-## Native Memory providers
+## Retired Memory tools
 
-A `memory` Binding may target the immutable Rust Hindsight provider. Its exact extraction, derivation, reflection, embedding, reranker and tokenizer dependencies join the admitted closure. Native thread `source` Bindings must share one exact provider, use compatible embedding configuration and fit its policy bounds; participant Sources must use the Agent's Memory provider. The Agent schema remains Binding-only. The `memory_mutate`, `memory_recall` and `memory_reflect` operations replace the historical `memory_write` operation. Cached native memory observations recheck current visibility before restart recovery uses them.
-
-A `memory` descriptor's configuration is the `ProviderConfig` in `crates/aidash-domain/src/memory.rs`: the engine and its policy only. It rejects unknown fields, so do not add operation, pinning, disclosure or binding controls to it. Those are separate Registry and admission controls: the memory operations are their own builtin Tool descriptors, the admitted Binding snapshot pins exact versions, authorization governs disclosure, and the Agent's Binding list selects the provider. Private memory bodies and credentials are not part of a descriptor: they stay in authorized provider storage, and catalog metadata never exposes them (see [Registry boundary](../architecture.md#registry-boundary)). The memory contracts that these providers serve are described in [architecture](../architecture.md#memory-contracts).
+`memory_mutate`, `memory_recall`, `memory_reflect` and `memory_repl` were removed
+with the Hindsight engine (#1981). `registry/0136_retire_memory_tools` rewrites
+saved Agent definitions: an Agent that removed recall or reflection removes
+`memory_lookup`, one that removed mutation removes `memory_edit`, and a Binding to
+a removed tool goes. An Agent saved with `legacy@1` exposure cannot use an
+Internal Preinstalled tool, so it has no Memory tool until it moves to
+`deferred@1` (ADR 0250).
 
 Page reading's definitions moved to `2.0.0` when it became an ordinary tool
 (#987). Earlier declarations remain immutable and are left in place during

@@ -42,7 +42,7 @@ import urllib.request
 import uuid
 
 from workload_fixture import prepare_services, issuer_environment
-from administrator_fixture import administrator_identity, issue_administrator
+from administrator_fixture import administrator_identity, fixture_migration, issue_administrator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixed_task_evaluation as evaluation  # noqa: E402
@@ -416,116 +416,6 @@ def settle_fixture_usage(runs, postgres, diagnostics):
         run["usage"] = usage
 
 
-def memory_matrix_deterministic(api, experiment, corpus, memory_corpus, model_refs, fixture_url, skip_rust,
-                                evidence_timeout, source_drift):
-    """Execute deterministic memory scenarios once per memory variant, each in an isolated bank."""
-    executed = {}
-    api_scenarios = [item for item in memory_corpus["scenarios"] if item["evidence"] == "deterministic-api"]
-    roles = {"model": {"id": model_refs["standard"]["id"], "version": "1.0.0"}}
-    try:
-        embedding_config = {"provider": "openai_compatible", "endpoint": fixture_url + "/v1",
-                            "model": f"{experiment.prefix}-embedding", "model_version": "1", "dimensions": 8}
-        embedding = experiment.register("embedding", f"{experiment.prefix}-embedding", embedding_config)
-        roles["embedding"] = {"id": embedding["id"], "version": "1.0.0"}
-        for kind, identifier, config in (("reranker", "reranker", {"provider": "rrf"}),
-                                         ("tokenizer", "tokenizer", {"provider": "utf8_upper_bound"})):
-            registered = experiment.register(kind, f"{experiment.prefix}-{identifier}", config)
-            roles[kind] = {"id": registered["id"], "version": "1.0.0"}
-        variants = []
-        for variant in memory_corpus["variants"]:
-            provider = experiment.register("memory", f"{experiment.prefix}-memory-{variant['id']}",
-                                           runner.memory_policy(roles, variant))
-            agent = experiment.register("agent", f"{experiment.prefix}-memory-agent-{variant['id']}", {
-                "model": roles["model"], "instructions": "Memory scenario participant.",
-                "bindings": [{"kind": "memory", "target": experiment.ref(provider["id"]), "narrow": {}}],
-                "remove_default": ["file_search", "file_read"]})
-            variants.append((variant, provider, agent))
-    except runner.ApiError as error:
-        detail = f"native memory setup failed: {str(error)[:300]}"
-        return {item["id"]: {"status": "error", "variants": [], "checks": [], "detail": detail} for item in api_scenarios}
-    for scenario in api_scenarios:
-        results = []
-        checks = []
-        for variant, provider, agent in variants:
-            try:
-                thread = api.post("/api/threads", {"title": f"{experiment.prefix} memory {scenario['id']} "
-                                                            f"{variant['id']}"},
-                                  experiment.token)["id"]
-                # Memory banks require an enabled Thread index (enabled per Thread); its embeddings
-                # come from the fixture.
-                api.post(f"/api/threads/{thread}/semantic/index", {"expected_revision": 0, "spec": {
-                    "embedding": embedding_config, "vector": {"provider": "postgres", "endpoint": "local",
-                                                              "credential_env": None},
-                    "enabled": True, "auto_context": False, "max_sources": 100, "max_results": 10,
-                    "max_result_tokens": 32768, "max_input_bytes": 32768}}, experiment.token)
-                participant = api.post(f"/api/threads/{thread}/memory/participants",
-                                       {"agent": {"id": agent["id"], "version": "1.0.0"}}, experiment.token)
-                provider_ref = {"id": provider["id"], "version": "1.0.0"}
-                variant_checks, seed = runner.run_memory_scenario(api, experiment.token, thread, provider_ref,
-                                                                  participant["bank"], scenario)
-                results.append({"variant": variant["id"], "thread": thread, "bank": participant["bank"],
-                                "seed_sha256": seed, "passed": all(item["passed"] for item in variant_checks)})
-                checks += [dict(item, variant=variant["id"]) for item in variant_checks]
-            except Exception as error:  # Recorded as an error for this scenario, never as passing.
-                results.append({"variant": variant["id"], "error": f"{type(error).__name__}: {error}"[:400]})
-        isolated = len({json.dumps(item.get("bank"), sort_keys=True) for item in results}) == len(results)
-        same_seed = len({item.get("seed_sha256") for item in results}) == 1
-        checks.append({"check": "isolated-equivalent-seeds", "passed": isolated and same_seed})
-        failed = any("error" in item for item in results)
-        status = "error" if failed else "passed" if all(item["passed"] for item in checks) else "failed"
-        executed[scenario["id"]] = {"status": status, "variants": results, "checks": checks, "detail": None}
-    if not skip_rust:
-        executed.update(run_evidence(memory_corpus, evidence_timeout, source_drift))
-    return executed
-
-
-def run_evidence(memory_corpus, timeout, source_drift):
-    """Run every deterministic-test scenario's command from the checkout.
-
-    The commands build and test the working tree, so they run only while it is
-    still the source the manifest records: `source_drift()` returns a reason
-    when it is not, and the scenarios are then recorded as errors.
-    """
-    executed = {}
-    for scenario in memory_corpus["scenarios"]:
-        if scenario["evidence"] != "deterministic-test":
-            continue
-        drift = source_drift()
-        if drift:
-            executed[scenario["id"]] = {"status": "error", "variants": [], "detail": drift, "checks": [
-                {"check": "command", "passed": False, "command": " ".join(scenario["command"]), "tail": [drift]}]}
-        else:
-            executed[scenario["id"]] = evidence_command(scenario["command"], timeout)
-    return executed
-
-
-def evidence_command(command, timeout):
-    """Run a deterministic-test scenario's command, bounded by `timeout` seconds.
-
-    The command runs in its own process group, so a timeout, Ctrl-C or SIGTERM
-    kills Cargo and the test binaries it started; a timed-out command is an
-    `error`, never passing.
-    """
-    process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                               env={**os.environ, "RUSTC_WRAPPER": ""}, start_new_session=True)
-    try:
-        output, _ = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.communicate()
-        detail = f"timed out after {timeout}s"
-        return {"status": "error", "variants": [], "detail": detail,
-                "checks": [{"check": "command", "passed": False, "command": " ".join(command), "tail": [detail]}]}
-    except BaseException:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
-        raise
-    passed = process.returncode == 0
-    return {"status": "passed" if passed else "failed", "variants": [], "detail": None,
-            "checks": [{"check": "command", "passed": passed, "command": " ".join(command),
-                        "tail": output.strip().splitlines()[-2:]}]}
-
-
 def pin_binary(binary, directory):
     """Copy the tested executable into a private directory and return the copy.
 
@@ -546,17 +436,17 @@ def source_drift(source, binary):
     return f"the tested source changed during the evaluation ({', '.join(changed)})" if changed else None
 
 
-def experiment_manifest(tier, corpus, memory_corpus, source, model, harness, variants, repeats, limits, limitations,
+def experiment_manifest(tier, corpus, source, model, harness, variants, repeats, limits, limitations,
                         *, evaluator, created_at=None):
     """`evaluator` is the identity pinned by evaluation.pin_evaluator() before the experiment began."""
     return {"schema_version": 2, "experiment_id": "fte-" + secrets.token_hex(6), "tier": tier,
             "created_at": created_at or timestamp(utc_now()),
-            "aidash": source, "corpus": corpus["_snapshot"], "memory_corpus": memory_corpus["_snapshot"],
+            "aidash": source, "corpus": corpus["_snapshot"],
             "evaluator": evaluator, "model": model, "harness": harness, "variants": variants,
             "repeat_count": repeats, "limits": limits, "reproducibility_limitations": limitations}
 
 
-def assemble(corpus, experiment, runs, availability, memory, calibrate, spend, limitations, error,
+def assemble(corpus, experiment, runs, availability, calibrate, spend, limitations, error,
              skipped_runs=()):
     aggregates = evaluation.aggregate(runs) if runs else []
     result = {"schema_version": 2, "grade": "measurement-only",
@@ -566,24 +456,23 @@ def assemble(corpus, experiment, runs, availability, memory, calibrate, spend, l
               "aggregates": aggregates,
               "comparisons": evaluation.compare({item["id"]: item["issue"] for item in corpus["comparisons"]},
                                                 aggregates, runs),
-              "feature_availability": availability, "memory_matrix": memory,
+              "feature_availability": availability,
               "calibration": {"applied": calibrate, "failures": evaluation.calibrate(corpus, runs) if calibrate else []},
               "spend": spend, "skipped_runs": [{"key": key, "reason": reason} for key, reason in skipped_runs],
               "limitations": limitations, "error": error}
     return result
 
 
-def finalize(result, reservation, corpus, memory_corpus):
+def finalize(result, reservation, corpus):
     """Validate a manifest and write it into its reservation. The record is written even when validation fails.
 
     A manifest that fails validation is annotated in its `error` field rather
-    than discarded: it may be the only record of paid work. `corpus` and
-    `memory_corpus` are the corpora the run loaded. Returns the validation
-    failure, or None.
+    than discarded: it may be the only record of paid work. `corpus` is
+    the corpus the run loaded. Returns the validation failure, or None.
     """
     failure = None
     try:
-        evaluation.validate_result(result, corpus, memory_corpus)
+        evaluation.validate_result(result, corpus)
     except evaluation.CorpusError as invalid:
         failure = invalid
         summary = str(invalid).splitlines()[1:3]
@@ -643,7 +532,6 @@ def fixture_cache_routes(enabled, prefix, planned_runs, *, original=False):
 def run_deterministic(args, binary_directory):
     evaluator = evaluation.pin_evaluator()
     corpus = evaluation.load_corpus(args.corpus)
-    memory_corpus = evaluation.load_memory_corpus(args.memory_corpus)
     for index, task in enumerate(corpus["tasks"]):
         task["_index"] = index
     planned_runs = evaluation.plan(corpus, args.task, args.comparison, getattr(args, "arm", None))
@@ -659,6 +547,7 @@ def run_deterministic(args, binary_directory):
         planned["corpus"] = corpus
     checked(["docker", "info", "--format", "{{.ServerVersion}}"])
     binary = pin_binary(Path(args.binary).resolve(strict=True) if args.binary else build_manage(), binary_directory)
+    migrate = fixture_migration(binary, ROOT)
     diagnostics = json.loads(checked([str(binary), "diagnostics", "evaluation"], cwd=ROOT / "server",
                                      env={"PATH": os.environ["PATH"], "TOKIO_WORKER_THREADS": "2"}))
     tag = secrets.token_hex(6)
@@ -678,7 +567,6 @@ def run_deterministic(args, binary_directory):
     log_directory = DEFAULT_OUTPUT / f"logs-{tag}"
     model_ids = runner.fixture_model_ids(corpus, prefix)
     runs, variants, availability, error = [], [], evaluation.feature_availability(corpus, args.comparison, live_only), None
-    memory = evaluation.memory_matrix(memory_corpus, {})
     model_refs = {}
     fixture = server = None
     stopped = False
@@ -731,7 +619,7 @@ def run_deterministic(args, binary_directory):
             owner = dict(environment, **issuer_environment(fixture_root, private / "migration-material"), DATABASE_URL=environment["DATABASE_URL"].replace(
                 "postgres://aidash_server@", "postgres://aidash_owner@", 1))
             with open(log_directory / "setup.log", "wb") as setup:
-                for command in (["migrate"], ["memory-recovery", "init-if-missing", "--directory", str(recovery)]):
+                for command in (migrate, ["memory-recovery", "init-if-missing", "--directory", str(recovery)]):
                     subprocess.run([str(binary), *command], cwd=ROOT, env=owner, stdout=setup, stderr=setup,
                                    check=True, timeout=300)
             # Shut down the Node before the last Usage snapshot, keeping its
@@ -755,7 +643,6 @@ def run_deterministic(args, binary_directory):
             api = runner.Api(http_transport(base), deployment_administrator)
             experiment = runner.Experiment(api, node_id, "evaluation", prefix)
             agent_ids = [runner.agent_id(prefix, planned) for planned in planned_runs]
-            agent_ids += [f"{prefix}-memory-agent-{variant['id']}" for variant in memory_corpus["variants"]]
 
             def issue_credential(tenant, subject):
                 # The Deployment Administrator holds no Tenant authority (#484): the host mints the first credential.
@@ -807,12 +694,6 @@ def run_deterministic(args, binary_directory):
                 print(f"{result['key']}: {result['outcome']}{detail}", flush=True)
                 return result
             run_parallel(execute, jobs, args.parallel, stop, runs)
-            if not args.skip_memory:
-                print("evaluation: Runs finished; executing memory scenarios", flush=True)
-                executed = memory_matrix_deterministic(api, experiment, corpus, memory_corpus, model_refs,
-                                                       fixture_url, args.skip_rust_evidence, args.evidence_timeout,
-                                                       lambda: source_drift(source, binary))
-                memory = evaluation.memory_matrix(memory_corpus, executed)
     except (Exception, KeyboardInterrupt, Terminated) as failure:
         # SIGTERM unwinds like an error: the Runs are cancelled and the Node and containers removed
         # on the way out, and the manifest below records every finished Run.
@@ -857,25 +738,22 @@ def run_deterministic(args, binary_directory):
                      "not recorded: " + (error or "the evaluation stopped")) for key in (
         evaluation.run_key(variant["task"], variant["comparison"], variant["arm"], repeat)
         for repeat in range(1, args.repeats + 1) for variant in variants) if key not in recorded]
-    experiment_value = experiment_manifest("deterministic", corpus, memory_corpus, source, model, harness, variants,
+    experiment_value = experiment_manifest("deterministic", corpus, source, model, harness, variants,
                                            args.repeats, limits, DETERMINISTIC_LIMITATIONS, evaluator=evaluator)
     experiment_value["execution_order"] = {
         "seed": args.execution_seed, "method": "seeded-rotating-arm-blocks/1",
         "planned": [evaluation.run_key(p["task"]["id"], p["comparison"]["id"], p["arm"], repeat)
                     for p, repeat in evaluation.execution_schedule(planned_runs, args.repeats, args.execution_seed)]}
-    result = assemble(corpus, experiment_value, runs, availability, memory, True, None,
+    result = assemble(corpus, experiment_value, runs, availability, True, None,
                       DETERMINISTIC_LIMITATIONS, error, skipped)
-    invalid = finalize(result, reservation, corpus, memory_corpus)
+    invalid = finalize(result, reservation, corpus)
     error = result["error"]
     print(evaluation.summary_table(result))
     print(f"Result manifest: {output}")
     failures = result["calibration"]["failures"]
-    memory_failures = [item["id"] for item in result["memory_matrix"]["scenarios"] if item["status"] in ("failed", "error")]
-    if error or failures or memory_failures or invalid:
+    if error or failures or invalid:
         for line in failures:
             print("calibration: " + line, file=sys.stderr)
-        for line in memory_failures:
-            print("memory scenario failed: " + line, file=sys.stderr)
         if error:
             print("error: " + error, file=sys.stderr)
         return 143 if stopped else 1
@@ -908,7 +786,6 @@ def live(args, read_json=None, transport=None, clock=time.monotonic, sleep=time.
     """
     evaluator = evaluation.pin_evaluator()
     corpus = evaluation.load_corpus(args.corpus)
-    memory_corpus = evaluation.load_memory_corpus(args.memory_corpus)
     for index, task in enumerate(corpus["tasks"]):
         task["_index"] = index
     read_json = read_json or (lambda path: json.loads(Path(path).read_text()))
@@ -1072,7 +949,7 @@ def live(args, read_json=None, transport=None, clock=time.monotonic, sleep=time.
         limits = {"run_timeout_seconds": args.run_timeout, "wall_seconds": args.max_wall_seconds,
                   "max_output_tokens": max(config["provider_max_output_tokens"] for config in models.values()),
                   "spend_ceiling_nanocredits": args.max_spend_nanocredits}
-        experiment_value = experiment_manifest("live", corpus, memory_corpus, source, model, harness, variants,
+        experiment_value = experiment_manifest("live", corpus, source, model, harness, variants,
                                                args.repeats, limits, LIVE_LIMITATIONS, evaluator=evaluator,
                                                created_at=created_at)
         experiment_value["execution_order"] = {
@@ -1080,10 +957,9 @@ def live(args, read_json=None, transport=None, clock=time.monotonic, sleep=time.
             "planned": [evaluation.run_key(p["task"]["id"], p["comparison"]["id"], p["arm"], repeat)
                         for p, repeat in evaluation.execution_schedule(planned_runs, args.repeats, args.execution_seed)]}
         availability = evaluation.feature_availability(corpus, args.comparison, registration_errors)
-        memory = evaluation.memory_matrix(memory_corpus, {})
-        result = assemble(corpus, experiment_value, runs, availability, memory, False, ledger.summary(),
+        result = assemble(corpus, experiment_value, runs, availability, False, ledger.summary(),
                           LIVE_LIMITATIONS, error, skipped)
-        invalid = finalize(result, reservation, corpus, memory_corpus)
+        invalid = finalize(result, reservation, corpus)
     print(evaluation.summary_table(result))
     print(f"Result manifest: {output}")
     if result["error"]:
@@ -1099,8 +975,7 @@ def live(args, read_json=None, transport=None, clock=time.monotonic, sleep=time.
 
 def validate_command(args):
     result = json.loads(Path(args.manifest).read_text())
-    evaluation.validate_result(result, evaluation.load_corpus(args.corpus),
-                               evaluation.load_memory_corpus(args.memory_corpus))
+    evaluation.validate_result(result, evaluation.load_corpus(args.corpus))
     print(f"valid: {args.manifest}")
     return 0
 
@@ -1122,7 +997,6 @@ def main(argv=None):
     for name in ("deterministic", "live"):
         command = commands.add_parser(name)
         command.add_argument("--corpus", type=Path, default=evaluation.EVALUATION / "corpus.toml")
-        command.add_argument("--memory-corpus", type=Path, default=evaluation.EVALUATION / "memory.toml")
         command.add_argument("--task", action="append", help="limit to this task id (repeatable)")
         command.add_argument("--comparison", action="append", help="limit to this comparison id (repeatable)")
         command.add_argument("--arm", action="append", help="execute only this frozen arm id (repeatable)")
@@ -1146,13 +1020,6 @@ def main(argv=None):
                        help="pin Native V5 with ordinary image replay to the selected local fixtures")
     cache.add_argument("--native-cache-original", action="store_true",
                        help="pin the original Native V5 pilot for a matched comparison")
-    deterministic_command.add_argument("--skip-memory", action="store_true",
-                                       help="report every memory scenario as not-run (for narrowed task runs)")
-    deterministic_command.add_argument("--skip-rust-evidence", action="store_true",
-                                       help="do not run deterministic-test memory scenarios")
-    deterministic_command.add_argument("--evidence-timeout", type=float, default=1800.0,
-                                       help="seconds each deterministic-test memory scenario command may take "
-                                            "(default 1800); a timed-out command is recorded as an error")
     live_command = commands.choices["live"]
     live_command.add_argument("--base-url", required=True)
     usage_url = live_command.add_mutually_exclusive_group()
@@ -1186,8 +1053,6 @@ def main(argv=None):
     validate_parser.add_argument("manifest", type=Path)
     validate_parser.add_argument("--corpus", type=Path, default=evaluation.EVALUATION / "corpus.toml",
                                  help="the corpus the experiment used (its SHA-256 must match the manifest)")
-    validate_parser.add_argument("--memory-corpus", type=Path, default=evaluation.EVALUATION / "memory.toml",
-                                 help="the memory corpus the experiment used")
     args = parser.parse_args(argv)
     if args.command == "live" and args.usage_database_url_env:
         args.usage_database_url = os.environ.get(args.usage_database_url_env)
@@ -1203,8 +1068,6 @@ def main(argv=None):
     # manifest records limits of at least one second, so a shorter one is refused before any work.
     if not math.isfinite(args.run_timeout) or args.run_timeout < 1:
         parser.error("--run-timeout must be a finite number of seconds, at least 1")
-    if args.command == "deterministic" and (not math.isfinite(args.evidence_timeout) or args.evidence_timeout <= 0):
-        parser.error("--evidence-timeout must be a positive, finite number of seconds")
     if args.command == "deterministic" and args.server_revision is not None:
         if not args.binary or not re.fullmatch(r"[0-9a-f]{40}", args.server_revision):
             parser.error("deterministic --server-revision requires --binary and its full Git commit")

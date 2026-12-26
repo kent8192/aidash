@@ -3,6 +3,7 @@ pub mod accounts;
 pub mod authorization;
 pub mod browser;
 pub mod catalog;
+pub mod collections;
 pub mod connection_calls;
 pub mod connection_wait;
 pub mod context;
@@ -23,6 +24,10 @@ pub mod model_calls;
 pub mod nodes;
 pub mod oauth_connections;
 pub mod org_chart;
+pub mod outside_tx;
+pub use outside_tx::OutsideTx;
+pub mod task_group;
+pub use task_group::{TaskGroup, spawn_isolated};
 pub mod plan_connections;
 pub mod plugin_stdio;
 pub mod plugin_tools;
@@ -38,6 +43,7 @@ pub mod research;
 pub mod route_refusal;
 pub mod safety_stop;
 pub mod scratch;
+pub mod settlement_mappers;
 pub mod site_signins;
 pub mod subnode_journal;
 pub mod tenancy;
@@ -45,6 +51,7 @@ pub mod tenant_secrets;
 pub mod upstream;
 pub mod usage;
 pub mod web_request;
+pub mod worker_budget;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -68,6 +75,25 @@ impl PlacementContention {
 	}
 }
 
+/// Nothing ran, so the harness answers the call as `rejected`.
+impl From<aidash_domain::capabilities::faults::PodFault> for Error {
+	fn from(fault: aidash_domain::capabilities::faults::PodFault) -> Self {
+		Self::ToolRefused(Box::new(fault.refusal()))
+	}
+}
+
+/// A domain refusal becomes this layer's own, so a branch on a refusal need not look inside
+/// [`Error::Domain`].
+impl From<aidash_domain::Error> for Error {
+	fn from(error: aidash_domain::Error) -> Self {
+		match error {
+			aidash_domain::Error::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
+			aidash_domain::Error::ToolRefused(refusal) => Self::ToolRefused(refusal),
+			error => Self::Domain(error),
+		}
+	}
+}
+
 impl From<PlacementContention> for Error {
 	fn from(contention: PlacementContention) -> Self {
 		Self::TemporaryDatabase(Box::new(contention))
@@ -83,7 +109,7 @@ pub enum Error {
 	#[error("{}", .0.code())]
 	Connection(aidash_domain::agent_plugin::ConnectionCause),
 	#[error(transparent)]
-	Domain(#[from] aidash_domain::Error),
+	Domain(aidash_domain::Error),
 	#[error(transparent)]
 	Json(#[from] serde_json::Error),
 	#[error("{0}")]
@@ -94,6 +120,12 @@ pub enum Error {
 	InvalidDocument(Vec<aidash_domain::topology::Violation>),
 	#[error("{0}")]
 	Conflict(String),
+	#[error(
+		"STALE_TASK_POD_READ: Task Pod placement changed. Submit a new file read or search to resolve the current placement, or verify the published attachment in its Thread."
+	)]
+	StaleTaskPodRead,
+	#[error("{0}")]
+	RecipientInputLimit(String),
 	#[error("QUEUE_LIMIT")]
 	QueueLimit,
 	#[error("Waiting for Task Pod capacity: {}", .0.reason)]
@@ -120,24 +152,34 @@ pub enum Error {
 	/// Key, so nothing is sent to another Deployment.
 	#[error("federation_disabled")]
 	FederationDisabled,
+	/// The Card Writer refused a Conductor's wait or completion (ADR 0240 §6).
+	/// The Conductor thinks again with the denial as Goal feedback.
+	#[error(transparent)]
+	ConductorWaitDenied(Box<aidash_domain::conductor_wait::ConductorWaitDenial>),
+	/// See [`aidash_domain::Error::ToolRefused`]. Nothing ran, so the harness answers the call
+	/// with a `rejected` result.
+	#[error("{}", .0.message())]
+	ToolRefused(Box<aidash_domain::tool::ReceiptRefusal>),
 	/// The build's admission gate refused new work; the code is shown to the caller.
 	#[error("{0}")]
 	Refused(String),
 	#[error("unauthorized")]
 	Unauthorized,
+	/// A refusal and why it was made. HTTP callers and other Nodes read plain `forbidden`; only
+	/// code and logs inside this Node see the reason.
 	#[error("forbidden")]
-	Forbidden,
+	ForbiddenBecause(aidash_domain::ForbiddenReason),
 	#[error("SCRATCH_ACCESS_DENIED: {0}")]
 	ScratchAccessDenied(&'static str),
 	/// The Run's authority refused a tool call; it pauses naming the tool and
-	/// the check. Everywhere else it is a [`Error::Forbidden`].
+	/// the check. Everywhere else it is a [`Error::ForbiddenBecause`].
 	#[error("forbidden")]
 	AuthorityRefused(Box<aidash_domain::tool::AuthorityRefusal>),
 	/// A person may resume the Run, but something it read stands in the way.
 	#[error("{0}")]
 	ResumeBlocked(aidash_domain::run_state::RunReadsBlock),
 	/// A person's policy allows the Run, but something it read hides it. It says
-	/// why; everywhere else a hidden Run is a plain [`Error::Forbidden`].
+	/// why; everywhere else a hidden Run is refused like any other.
 	#[error("forbidden")]
 	RunHidden(aidash_domain::run_state::RunReadsBlock),
 	#[error("{0}")]
@@ -228,6 +270,8 @@ pub enum Error {
 	/// (ADR 0129).
 	#[error("native memory is closed until its last write is reconciled; it reopens by itself")]
 	MemoryClosed,
+	#[error("journal_expired")]
+	JournalExpired,
 	/// A Budget that covers the Run is at its Hard Limit (#1012). `stop`
 	/// pauses the Run for a person; otherwise it sleeps until the Budget has
 	/// room again.
@@ -264,9 +308,14 @@ pub enum Error {
 	/// transport and never answered by a Provider Credential.
 	#[error("{0}")]
 	Plan(#[from] aidash_domain::plan_connections::Failure),
-	/// Provider-proven Context Overflow. Only this enters compact-and-retry.
+	/// A provider-proven input overflow may require a Summary.
 	#[error("the provider reported that the request exceeded its context window")]
 	ContextOverflow,
+	#[error("The Enterprise Broker rejected the request body before sending it to the provider")]
+	BrokerRequestBodyTooLarge,
+	/// A payload-size rejection requires fewer bytes and skips the Summary Stage.
+	#[error("{reason}")]
+	ProviderInputTooLarge { status: u16, reason: String },
 	/// A stored Binding snapshot pins a retired Projection Version or Harness Contract.
 	#[error("PROJECTION_RETIRED: {0}")]
 	ProjectionRetired(String),
@@ -315,6 +364,143 @@ pub enum Error {
 }
 
 impl Error {
+	/// [`Error::ForbiddenBecause`], here or in the domain. Refusals that callers see differently,
+	/// such as [`Error::AuthorityRefused`], are not included.
+	pub fn is_forbidden(&self) -> bool {
+		match self {
+			Self::ForbiddenBecause(_) => true,
+			Self::Domain(error) => error.is_forbidden(),
+			_ => false,
+		}
+	}
+
+	/// The typed fault of a file or Pod tool call that was refused.
+	pub fn pod_fault(&self) -> Option<&aidash_domain::capabilities::faults::PodFault> {
+		match self {
+			Self::ToolRefused(refusal) => refusal.pod_fault(),
+			_ => None,
+		}
+	}
+
+	/// What this error says, for a receipt or record that carries it. `to_string` leaves out
+	/// the quotes of a typed refusal and the reason of an authority one.
+	pub fn words(&self) -> String {
+		match self {
+			Self::ToolRefused(refusal) => refusal.words(),
+			Self::ForbiddenBecause(reason) => aidash_domain::agent_result::Explain::explain(reason)
+				.message()
+				.to_string(),
+			_ => self.to_string(),
+		}
+	}
+
+	/// Whether a tool call that ends with this error can be recorded as `rejected`, which tells
+	/// the Agent that nothing ran. The harness records no other error that way. A call that has
+	/// already kept a part of its work answers with a receipt for these instead.
+	#[deny(clippy::wildcard_enum_match_arm)]
+	pub fn reads_as_nothing_ran(&self) -> bool {
+		match self {
+			Self::Invalid(_)
+			| Self::Refused(_)
+			| Self::ToolRefused(_)
+			| Self::Json(_)
+			| Self::NotFound(_)
+			| Self::ForbiddenBecause(_)
+			| Self::Unauthorized
+			| Self::AuthorityRefused(_)
+			| Self::Connection(_)
+			| Self::StaleTaskPodRead
+			| Self::RecipientInputLimit(_)
+			| Self::TaskModel(_) => true,
+			Self::Domain(error) => match error {
+				aidash_domain::Error::Invalid(_)
+				| aidash_domain::Error::ForbiddenBecause(_)
+				| aidash_domain::Error::ToolRefused(_) => true,
+				aidash_domain::Error::ScratchSettings(_)
+				| aidash_domain::Error::Conflict(_)
+				| aidash_domain::Error::UnsupportedState(_) => false,
+			},
+			Self::InvalidDocument(_)
+			| Self::Conflict(_)
+			| Self::QueueLimit
+			| Self::TaskPodCapacityPending(_)
+			| Self::Settling
+			| Self::ApprovalDecided { .. }
+			| Self::Unprocessable(_)
+			| Self::FederationDisabled
+			| Self::ConductorWaitDenied(_)
+			| Self::ScratchAccessDenied(_)
+			| Self::ResumeBlocked(_)
+			| Self::RunHidden(_)
+			| Self::RemoteExecutionRefused(_)
+			| Self::Upstream(_)
+			| Self::Internal(_)
+			| Self::Unavailable(_)
+			| Self::Runner(_)
+			| Self::OAuthClientSecretsUnavailable
+			| Self::ConnectionStoreUnavailable
+			| Self::ToolNotDelivered { .. }
+			| Self::NodeUnreachable { .. }
+			| Self::ToolServiceStatus { .. }
+			| Self::ToolRetry { .. }
+			| Self::ProviderRouteUnavailable { .. }
+			| Self::DataProtectionRoute { .. }
+			| Self::MediaRouteUnavailable { .. }
+			| Self::OrchestrationUnavailable
+			| Self::ProviderRejected { .. }
+			| Self::InferenceStalled
+			| Self::SemanticUnavailable
+			| Self::ProviderUnbound { .. }
+			| Self::MemoryClosed
+			| Self::JournalExpired
+			| Self::BudgetExhausted { .. }
+			| Self::IdentityStatusUnavailable
+			| Self::IdentityDisabled
+			| Self::AccountSuspended { .. }
+			| Self::RemoteSemantic(_)
+			| Self::Context(_)
+			| Self::SummaryExhausted(_)
+			| Self::DeciderOutage
+			| Self::TerminalResponse(..)
+			| Self::Plan(_)
+			| Self::ContextOverflow
+			| Self::BrokerRequestBodyTooLarge
+			| Self::ProviderInputTooLarge { .. }
+			| Self::ProjectionRetired(_)
+			| Self::TransactionPending
+			| Self::VisibilityChanged
+			| Self::PolicyBusy { .. }
+			| Self::RunLockContended
+			| Self::ActivationObligationBusy
+			| Self::BrokerUnavailable { .. }
+			| Self::BrokerRejected { .. }
+			| Self::Port(_)
+			| Self::TemporaryDatabase(_) => false,
+		}
+	}
+
+	/// Whether a repository refused a change with this error. It then decided so
+	/// before it asked for a commit, so nothing was stored. After any other
+	/// error the commit may have taken effect.
+	pub(crate) fn is_refusal(&self) -> bool {
+		self.is_forbidden()
+			|| matches!(
+				self,
+				Self::Conflict(_)
+					| Self::Invalid(_)
+					| Self::NotFound(_)
+					| Self::ToolRefused(_)
+					| Self::Unauthorized
+			)
+	}
+	pub fn forbidden_reason(&self) -> Option<aidash_domain::ForbiddenReason> {
+		match self {
+			Self::ForbiddenBecause(reason) => Some(*reason),
+			Self::Domain(error) => error.forbidden_reason(),
+			_ => None,
+		}
+	}
+
 	/// Only the placement owner can identify the resource that caused a wait.
 	pub fn placement_contention(&self) -> Option<&PlacementContention> {
 		match self {
@@ -334,6 +520,16 @@ impl Error {
 			self,
 			Self::Upstream(_) | Self::Internal(_) | Self::Unavailable(_) | Self::Runner(_)
 		)
+	}
+
+	/// Why the Runner refused a request, when this is such a refusal.
+	pub fn runner_code(
+		&self,
+	) -> Option<&ports::capabilities::execution_pod::ExecutionPodErrorCode> {
+		match self {
+			Self::Runner(refusal) => Some(&refusal.code),
+			_ => None,
+		}
 	}
 
 	/// The text of a failure that was once `External(String)`: an outside
@@ -405,9 +601,23 @@ impl Error {
 		}
 	}
 
+	/// Pre-inference size refusals release the reservation and carry no usage.
+	pub fn input_rejection(&self) -> Option<aidash_domain::context::recovery::InputRejection> {
+		use aidash_domain::context::recovery::InputRejection;
+		match self {
+			Self::ProviderInputTooLarge { .. } => Some(InputRejection::ProviderInputTooLarge),
+			Self::BrokerRequestBodyTooLarge => Some(InputRejection::BrokerRequestBodyTooLarge),
+			Self::ContextOverflow => Some(InputRejection::ContextOverflow),
+			_ => None,
+		}
+	}
+
 	/// The provider answered with a refusal, including a Throttle.
 	pub fn provider_refused(&self) -> bool {
-		matches!(self, Self::ProviderRejected { .. }) || self.provider_throttle().is_some()
+		matches!(
+			self,
+			Self::ProviderRejected { .. } | Self::ProviderInputTooLarge { .. }
+		) || self.provider_throttle().is_some()
 	}
 
 	/// Billable usage of a completed provider call, including a terminal one.

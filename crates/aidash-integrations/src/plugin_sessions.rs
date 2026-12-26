@@ -18,6 +18,7 @@ use aidash_domain::agent_plugin::interaction::{
 use aidash_domain::agent_plugin::{
 	ListedTool, PluginName, RemoteServer, ServerName, schema_digest,
 };
+use aidash_domain::tool::outside::{Ended, OutsideRefusal, mcp::McpFailure};
 use async_trait::async_trait;
 use reqwest::header::{HeaderName, HeaderValue};
 #[allow(deprecated)] // Both accepted MCP revisions still require sampling.
@@ -78,7 +79,7 @@ impl Inputs {
 	) -> Result<InputScope> {
 		let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
 		if active.open {
-			return Err(Error::Conflict("MCP_CALL_OVERLAP".into()));
+			return Err(McpFailure::CallOverlap.error().into());
 		}
 		self.progress.begin(previously_accepted);
 		*active = ActiveCall { open: true, input };
@@ -508,7 +509,7 @@ impl McpPluginSessions {
 		let arguments = arguments
 			.as_object()
 			.cloned()
-			.ok_or_else(|| Error::Invalid("tool arguments must be an object".into()))?;
+			.ok_or_else(|| Error::from(OutsideRefusal::ArgumentsNotObject.error()))?;
 		let previously_accepted = checkpoint.is_some_and(|checkpoint| {
 			checkpoint.input.is_some() || checkpoint.continuation_sends > 0
 		});
@@ -520,10 +521,17 @@ impl McpPluginSessions {
 					.map(ToolRound::Complete);
 			}
 		};
-		let scope = service.service().enter(None, previously_accepted)?;
+		let scope = match service.service().enter(None, previously_accepted) {
+			Ok(scope) => scope,
+			Err(error) => {
+				return after_earlier_rounds(Err(error), previously_accepted, replay_safe)
+					.map(ToolRound::Complete);
+			}
+		};
 		if let Err(fault) = verify(&service, tool, expected_digest).await {
 			self.state().forget(&key, &service);
-			return crate::tools::tool_setup_failure(fault.for_call(), replay_safe)
+			let setup = crate::tools::tool_setup_failure(fault.for_call(), replay_safe);
+			return after_earlier_rounds(setup, previously_accepted, replay_safe)
 				.map(ToolRound::Complete);
 		}
 		// Schema verification cannot elicit or sample; only the tool call may use these ports.
@@ -533,7 +541,8 @@ impl McpPluginSessions {
 			&& let Some(input) = &checkpoint.input
 		{
 			if checkpoint.next_input().is_some() {
-				return Err(Error::Invalid("MCP_INPUT_INCOMPLETE".into()));
+				// An earlier round was sent and answered.
+				return Ok(after_send(McpFailure::InputIncomplete, replay_safe));
 			}
 			request.request_state = input.request_state.clone();
 			request.input_responses =
@@ -568,12 +577,18 @@ impl McpPluginSessions {
 					request_state: result.request_state,
 					requests,
 				};
-				input.validate()?;
+				if let Err(error) = input.validate() {
+					let Some(failure) = McpFailure::of(&error) else {
+						return Err(error.into());
+					};
+					return Ok(after_send(failure, replay_safe));
+				}
 				Ok(ToolRound::InputRequired(input))
 			}
-			Ok(_) => Err(Error::Invalid("MCP_TASKS_UNSUPPORTED".into())),
+			Ok(_) => Ok(after_send(McpFailure::TasksUnsupported, replay_safe)),
 			Err(ServiceError::McpError(error)) => {
-				crate::tools::mcp_protocol_result(&error.message).map(ToolRound::Complete)
+				crate::tools::mcp_protocol_result(error.code.0, &error.message, replay_safe)
+					.map(ToolRound::Complete)
 			}
 			Err(error) => {
 				self.state().forget(&key, &service);
@@ -581,6 +596,29 @@ impl McpPluginSessions {
 					.map(ToolRound::Complete)
 			}
 		}
+	}
+}
+
+/// The answer of a round that ends in `failure` after the server already has the call.
+fn after_send(failure: McpFailure, replay_safe: bool) -> ToolRound {
+	ToolRound::Complete(OutsideRefusal::Mcp(failure).receipt(Ended::sent(replay_safe)))
+}
+
+/// A refusal met after an earlier round of the call was sent can no longer say that nothing
+/// ran, so it is answered with a receipt.
+fn after_earlier_rounds(
+	result: Result<Value>,
+	previously_accepted: bool,
+	replay_safe: bool,
+) -> Result<Value> {
+	match result {
+		Err(Error::ToolRefused(refusal)) if previously_accepted => {
+			match OutsideRefusal::named(&refusal) {
+				Some(outside) => Ok(outside.clone().receipt(Ended::sent(replay_safe))),
+				None => Err(Error::ToolRefused(refusal)),
+			}
+		}
+		other => other,
 	}
 }
 
@@ -599,7 +637,7 @@ async fn open(
 	auth: Option<&CallSecret>,
 	previously_accepted: bool,
 ) -> Attempt<Service> {
-	let invalid = || Fault::Early(Error::Invalid("plugin server header is invalid".into()));
+	let invalid = || Fault::Early(OutsideRefusal::HeaderInvalid.error().into());
 	let mut headers = HashMap::new();
 	for header in &config.headers {
 		headers.insert(
@@ -670,9 +708,13 @@ async fn verify(service: &Service, tool: &str, expected_digest: &str) -> Attempt
 	let listed = list_tools(service).await?;
 	match listed.iter().find(|listed| listed.name == tool) {
 		Some(listed) if schema_digest(&listed.input_schema) == expected_digest => Ok(()),
-		_ => Err(Fault::Early(Error::Invalid(format!(
-			"CAPABILITY_CHANGED: {tool}"
-		)))),
+		_ => Err(Fault::Early(
+			OutsideRefusal::CapabilityChanged {
+				tool: tool.to_owned(),
+			}
+			.error()
+			.into(),
+		)),
 	}
 }
 
@@ -693,20 +735,20 @@ impl From<ListFailure> for Fault {
 }
 
 impl Fault {
-	/// A refused destination is [`Error::Forbidden`]; anything else is the cause code of a
+	/// A refused destination is [`Error::ForbiddenBecause`]; anything else is the cause code of a
 	/// [`ListFailure`].
 	fn for_list(self) -> Error {
 		match self {
 			Self::Early(error) => error,
 			Self::Init(error) => match initialization_error(&error) {
-				Error::Forbidden => Error::Forbidden,
+				error @ Error::ForbiddenBecause(_) => error,
 				error if crate::tools::auth::is_connection(&error) => error,
 				error if crate::tools::auth::error_value(&error).is_some() => error,
 				_ if unreachable(&error) => ListFailure::Unreachable.into(),
 				_ => ListFailure::InitializeFailed.into(),
 			},
 			Self::Service(error) => match call_error(&error) {
-				Error::Forbidden => Error::Forbidden,
+				error @ Error::ForbiddenBecause(_) => error,
 				error if crate::tools::auth::is_connection(&error) => error,
 				error if crate::tools::auth::error_value(&error).is_some() => error,
 				_ => service_failure(&error).into(),
@@ -778,17 +820,20 @@ impl PluginSessions for McpPluginSessions {
 
 	async fn list(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
 		auth: Option<&CallSecret>,
 	) -> Result<Vec<ListedTool>> {
-		let result = self.list_once(run, server, config, auth).await;
+		let result = outside
+			.exclusive(async || self.list_once(run, server, config, auth).await)
+			.await;
 		if let Err(error) = &result
 			&& crate::tools::auth::retry(error, auth).await
 		{
-			return self
-				.list_once(run, server, config, auth)
+			return outside
+				.exclusive(async || self.list_once(run, server, config, auth).await)
 				.await
 				.map_err(|error| crate::tools::auth::finish(error, auth));
 		}
@@ -796,6 +841,7 @@ impl PluginSessions for McpPluginSessions {
 	}
 	async fn call(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
@@ -806,9 +852,10 @@ impl PluginSessions for McpPluginSessions {
 		key: &str,
 		auth: Option<&CallSecret>,
 	) -> Result<Value> {
-		match timeout(
-			TOOL_TIMEOUT,
-			self.round(
+		match outside
+			.deadline(TOOL_TIMEOUT)
+			.run(self.round(
+				outside,
 				run,
 				server,
 				config,
@@ -820,20 +867,20 @@ impl PluginSessions for McpPluginSessions {
 				None,
 				None,
 				auth,
-			),
-		)
-		.await
-		.map_err(|_| Fault::Timeout.for_call())??
+			))
+			.await
+			.map_err(|_| Fault::Timeout.for_call())??
 		{
 			ToolRound::Complete(value) => Ok(value),
-			ToolRound::InputRequired(_) => Err(Error::Invalid(
-				"MCP_INPUT_DENIED: interactive inputs are unavailable in this execution profile"
-					.into(),
-			)),
+			// No input can be given here, and the server already has the call.
+			ToolRound::InputRequired(_) => {
+				Ok(OutsideRefusal::Mcp(McpFailure::InputDenied).receipt(Ended::sent(replay_safe)))
+			}
 		}
 	}
 	async fn round(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
@@ -846,38 +893,44 @@ impl PluginSessions for McpPluginSessions {
 		inputs: Option<Arc<dyn PluginInputs>>,
 		auth: Option<&CallSecret>,
 	) -> Result<ToolRound> {
-		let mut result = self
-			.round_once(
-				run,
-				server,
-				config,
-				tool,
-				expected_digest,
-				replay_safe,
-				arguments.clone(),
-				key,
-				checkpoint,
-				inputs.clone(),
-				auth,
-			)
-			.await;
-		if let Err(error) = &result
-			&& crate::tools::auth::retry(error, auth).await
-		{
-			result = self
-				.round_once(
+		let mut result = outside
+			.exclusive(async || {
+				self.round_once(
 					run,
 					server,
 					config,
 					tool,
 					expected_digest,
 					replay_safe,
-					arguments,
+					arguments.clone(),
 					key,
 					checkpoint,
-					inputs,
+					inputs.clone(),
 					auth,
 				)
+				.await
+			})
+			.await;
+		if let Err(error) = &result
+			&& crate::tools::auth::retry(error, auth).await
+		{
+			result = outside
+				.exclusive(async || {
+					self.round_once(
+						run,
+						server,
+						config,
+						tool,
+						expected_digest,
+						replay_safe,
+						arguments,
+						key,
+						checkpoint,
+						inputs,
+						auth,
+					)
+					.await
+				})
 				.await;
 		}
 		match result {
@@ -891,9 +944,13 @@ impl PluginSessions for McpPluginSessions {
 		}
 	}
 
-	async fn close(&self, run: Uuid) {
+	async fn close(&self, outside: &mut aidash_application::OutsideTx, run: Uuid) {
 		let ended = self.state().take_run(run);
-		futures_util::future::join_all(ended.into_iter().map(end)).await;
+		let mut group = aidash_application::TaskGroup::new();
+		for session in ended {
+			group.spawn(outside, end(session));
+		}
+		let _ = group.join_all_ordered().await;
 	}
 }
 

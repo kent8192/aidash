@@ -5,7 +5,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::agent_result::{Explain, Explanation, Quote, QuoteAuthor, SameCall};
 use crate::registry::EntityRef;
+use crate::{agent_code, statement};
 
 /// Tools available independently of the allowance: Subnode coordination and
 /// the Agent's own `task_outcome` declaration, which every Run has.
@@ -108,6 +110,21 @@ impl Subnode {
 		self.state == State::Active && self.members.iter().any(|member| member.is_agent(target))
 	}
 
+	/// The exact member `agent` names. An Agent belongs at one version, so a
+	/// reference without a version names that member, not the newest version.
+	pub fn member_reference(&self, agent: &EntityRef) -> EntityRef {
+		self.members
+			.iter()
+			.find(|member| agent.is_latest() && member.agent_id == agent.id)
+			.map_or_else(
+				|| agent.clone(),
+				|member| EntityRef {
+					id: member.agent_id.clone(),
+					version: member.agent_version.clone(),
+				},
+			)
+	}
+
 	pub fn check_removal(&self, agent: &EntityRef, has_active_run: bool) -> Result<(), Refusal> {
 		if !self.members.iter().any(|member| member.is_agent(agent)) {
 			return Err(Refusal::NotMember);
@@ -150,7 +167,8 @@ pub struct Allowance {
 }
 
 /// A correctable refusal, naming the first item outside the permitted set.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
 pub enum Refusal {
 	#[error("coordination tool must not appear in the allowance: {0}")]
 	CoordinationToolInAllowance(String),
@@ -172,6 +190,123 @@ pub enum Refusal {
 	MemberHasWork,
 	#[error("agent is not a member")]
 	NotMember,
+	#[error("member needs a tool outside the Federation tool lists: {0}")]
+	MemberToolOutsideFederationLists(String),
+	#[error("Subnode has ended")]
+	Ended,
+	#[error("a Subnode member of a Run started by a Remote Grant cannot ask a person")]
+	RemoteMemberCannotAskPerson,
+	#[error("Agent Plugin tools cannot be constrained by a Subnode allowance")]
+	PluginToolsNotConstrainable,
+	#[error("member Binding exceeds creator restrictions: {0}")]
+	MemberBindingExceedsCreator(String),
+	#[error("member Binding cannot be checked against the Federation tool lists: {0}")]
+	MemberBindingUnlistable(String),
+	#[error("creating Run has ended")]
+	CreatorRunEnded,
+}
+
+impl Explain for Refusal {
+	fn explain(&self) -> Explanation {
+		let item = |code, message, item: &String| {
+			Explanation::new(code, message, SameCall::FailsAgain)
+				.quoting(Quote::new(QuoteAuthor::Node, item.clone()))
+		};
+		let plain = |code, message, same_call| Explanation::new(code, message, same_call);
+		match self {
+			Self::CoordinationToolInAllowance(tool) => item(
+				agent_code!("subnode_coordination_tool_in_allowance"),
+				statement!("A coordination tool, named here, cannot appear in an allowance."),
+				tool,
+			),
+			Self::CreatorTool(tool) => item(
+				agent_code!("subnode_tool_outside_creator"),
+				statement!("The tool named here is outside the creator's authority."),
+				tool,
+			),
+			Self::CreatorSecret(secret) => item(
+				agent_code!("subnode_secret_outside_creator"),
+				statement!("The secret named here is outside the creator's authority."),
+				secret,
+			),
+			Self::MemberTool(tool) => item(
+				agent_code!("subnode_member_tool_outside_allowance"),
+				statement!("A member needs the tool named here, which is outside the allowance."),
+				tool,
+			),
+			Self::MemberSecret(secret) => item(
+				agent_code!("subnode_member_secret_outside_allowance"),
+				statement!("A member needs the secret named here, which is outside the allowance."),
+				secret,
+			),
+			Self::DuplicateMember(agent) => item(
+				agent_code!("subnode_duplicate_member"),
+				statement!("The agent named here already belongs to the Subnode."),
+				agent,
+			),
+			Self::LeaderNotMember => plain(
+				agent_code!("subnode_leader_not_member"),
+				statement!("The leader must be a member."),
+				SameCall::FailsAgain,
+			),
+			Self::LeaderRemoval => plain(
+				agent_code!("subnode_leader_removal"),
+				statement!("The leader of a Subnode cannot be removed."),
+				SameCall::FailsAgain,
+			),
+			Self::MemberHasWork => plain(
+				agent_code!("subnode_member_has_work"),
+				statement!("The member has unfinished work."),
+				SameCall::MaySucceed,
+			),
+			Self::NotMember => plain(
+				agent_code!("subnode_not_member"),
+				statement!("The agent is not a member of the Subnode."),
+				SameCall::FailsAgain,
+			),
+			Self::MemberToolOutsideFederationLists(tool) => item(
+				agent_code!("subnode_member_tool_outside_federation_lists"),
+				statement!(
+					"A member needs the tool named here, which the creating Run may not use under the Federation tool lists."
+				),
+				tool,
+			),
+			Self::Ended => plain(
+				agent_code!("subnode_ended"),
+				statement!("The Subnode has ended."),
+				SameCall::FailsAgain,
+			),
+			Self::RemoteMemberCannotAskPerson => plain(
+				agent_code!("subnode_remote_member_cannot_ask_person"),
+				statement!(
+					"A Subnode member of a Run started by a Remote Grant cannot ask a person."
+				),
+				SameCall::FailsAgain,
+			),
+			Self::PluginToolsNotConstrainable => plain(
+				agent_code!("subnode_plugin_tools_not_constrainable"),
+				statement!("Agent Plugin tools cannot be constrained by a Subnode allowance."),
+				SameCall::FailsAgain,
+			),
+			Self::MemberBindingExceedsCreator(binding) => item(
+				agent_code!("subnode_member_binding_exceeds_creator"),
+				statement!("The member Binding named here exceeds the creator's restrictions."),
+				binding,
+			),
+			Self::MemberBindingUnlistable(binding) => item(
+				agent_code!("subnode_member_binding_unlistable"),
+				statement!(
+					"The member Binding named here cannot be checked against the Federation tool lists."
+				),
+				binding,
+			),
+			Self::CreatorRunEnded => plain(
+				agent_code!("subnode_creator_run_ended"),
+				statement!("The creating Run has ended."),
+				SameCall::FailsAgain,
+			),
+		}
+	}
 }
 
 /// Reject an allowance that exceeds what the creating Run may use.
@@ -340,6 +475,17 @@ mod tests {
 		assert_eq!(
 			subnode.check_removal(&outsider, false),
 			Err(Refusal::NotMember)
+		);
+		// A reference without a version names the member at its own version.
+		let latest = |id: &str| EntityRef {
+			id: id.into(),
+			version: crate::registry::LATEST.into(),
+		};
+		assert_eq!(subnode.member_reference(&latest("worker")), worker);
+		assert_eq!(subnode.member_reference(&outsider), outsider);
+		assert_eq!(
+			subnode.member_reference(&latest("absent")),
+			latest("absent")
 		);
 		subnode.state = State::Dissolved;
 		assert!(!subnode.allows_delegation(&worker));

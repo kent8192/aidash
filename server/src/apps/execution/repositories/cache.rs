@@ -1,5 +1,12 @@
 //! Attempt-level prompt-cache evidence. Never write in the usage transaction.
-use crate::{Error, Result, database::native, store::Store};
+use crate::{
+	Error, Result,
+	database::{
+		lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+		native,
+	},
+	store::Store,
+};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{
 	model_call::Purpose,
@@ -12,8 +19,8 @@ use chrono::{DateTime, Duration, Utc};
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::orm::{Json, Model, execution::convert_values};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoIden, JoinType, LockBehavior, LockType, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder, SelectStatement, SimpleExpr, TableRef,
+	Alias, Expr, ExprTrait, IntoIden, JoinType, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SelectStatement, SimpleExpr, TableRef,
 };
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -184,9 +191,22 @@ impl Store {
 				Expr::col(("d", "attempt_id")).equals(("p", "attempt_id")),
 			)
 			.to_string(PostgresQueryBuilder);
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		let row = native::query(&sql).fetch_one(tx.as_mut()).await?;
-		tx.commit().await?;
+		let store = self.clone();
+		let scope = scope.clone();
+		let row = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						let executor = tx.as_mut();
+						native::query(&sql).fetch_one(&mut *executor).await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value?;
 		let now: DateTime<Utc> = row.try_get("dispatched_at")?;
 		let Some(previous) = row.try_get::<Option<Uuid>>("attempt_id")? else {
 			return Ok(Previous::First);
@@ -233,166 +253,205 @@ impl Store {
 		attempt: Uuid,
 		diagnostic: &Diagnostic,
 	) -> Result<()> {
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		let row =
-			native::query(&owned_dispatch(scope, chain, attempt)?.to_string(PostgresQueryBuilder))
-				.fetch_one(tx.as_mut())
-				.await?;
-		let tenant: String = row.try_get("tenant")?;
-		let created_at: DateTime<Utc> = row.try_get("created_at")?;
-		let (run, call) = chain.columns();
-		if created_at <= Utc::now() - Duration::days(DETAIL_DAYS) {
-			return Err(Error::Invalid("expired prompt cache evidence".into()));
-		}
-		let item = CacheDiagnostic::build()
-			.attempt_id(attempt)
-			.tenant(tenant)
-			.run_id(run)
-			.model_call_id(call)
-			.created_at(created_at)
-			.body(Json(serde_json::to_value(diagnostic)?))
-			.finish();
-		CacheDiagnostic::objects()
-			.insert_with_executor(tx.as_mut(), &item)
-			.await
-			.map_err(FrameworkError::from)?;
-		tx.commit().await?;
-		Ok(())
+		let store = self.clone();
+		let scope = scope.clone();
+		let diagnostic = diagnostic.clone();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						let row = native::query(
+							&owned_dispatch(&scope, chain, attempt)?
+								.to_string(PostgresQueryBuilder),
+						)
+						.fetch_one(&mut **tx)
+						.await?;
+						let tenant: String = row.try_get("tenant")?;
+						let created_at: DateTime<Utc> = row.try_get("created_at")?;
+						let (run, call) = chain.columns();
+						if created_at <= Utc::now() - Duration::days(DETAIL_DAYS) {
+							return Err(Error::Invalid("expired prompt cache evidence".into()));
+						}
+						let item = CacheDiagnostic::build()
+							.attempt_id(attempt)
+							.tenant(tenant)
+							.run_id(run)
+							.model_call_id(call)
+							.created_at(created_at)
+							.body(Json(serde_json::to_value(&diagnostic)?))
+							.finish();
+						CacheDiagnostic::objects()
+							.insert_with_executor(&mut **tx, &item)
+							.await
+							.map_err(FrameworkError::from)?;
+						Ok(())
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 
 	/// Daily groups are additive. Two workers can drain disjoint batches of
 	/// the same day without read-modify-write races. Deleting the detail and
 	/// inserting its group commit atomically. No digests survive this step.
 	pub async fn prune_cache_diagnostics(&self, now: DateTime<Utc>) -> Result<u64> {
+		let store = self.clone();
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
-		let mut tx = self.pool.begin(&scope).await?.into_executor().await?;
-		let daily_cutoff = now - Duration::days(DAILY_DAYS);
-		let (sql, values) = Query::delete()
-			.from_table(Alias::new("cache_daily"))
-			.and_where(Expr::col("created_at").lte(Expr::value(daily_cutoff)))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await?;
-		let due = native::query(
-			&Query::select()
-				.columns(
-					[
-						"attempt_id",
-						"run_id",
-						"model_call_id",
-						"tenant",
-						"created_at",
-						"body",
-					]
-					.map(|c| ("d", c)),
-				)
-				.columns(
-					[
-						"model_id",
-						"model_version",
-						"outcome",
-						"rejection_class",
-						"input_tokens",
-						"cache_read_tokens",
-					]
-					.map(|c| ("u", c)),
-				)
-				.expr_as(cache_purpose(), Alias::new("purpose"))
-				.from_as(Alias::new("cache_diagnostics"), Alias::new("d"))
-				.join(
-					JoinType::InnerJoin,
-					TableRef::table_alias(Alias::new("inference_usage"), Alias::new("u")),
-					Expr::col(("d", "attempt_id")).equals(("u", "attempt_id")),
-				)
-				.and_where(
-					Expr::col(("d", "created_at"))
-						.lte(Expr::value(now - Duration::days(DETAIL_DAYS))),
-				)
-				.order_by(("d", "created_at"), Order::Asc)
-				.limit(512)
-				.lock(LockType::Update)
-				.lock_behavior(LockBehavior::SkipLocked)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_all(tx.as_mut())
-		.await?;
-		let mut groups = BTreeMap::new();
-		let mut ids = Vec::<Uuid>::new();
-		for row in &due {
-			ids.push(row.try_get("attempt_id")?);
-			let created_at: DateTime<Utc> = row.try_get("created_at")?;
-			let day = created_at
-				.date_naive()
-				.and_time(chrono::NaiveTime::MIN)
-				.and_utc();
-			let outcome: String = row.try_get("outcome")?;
-			let class: Option<String> = row.try_get("rejection_class")?;
-			let input = row
-				.try_get::<Option<i64>>("input_tokens")?
-				.and_then(|n| u64::try_from(n).ok());
-			let read = row
-				.try_get::<Option<i64>>("cache_read_tokens")?
-				.and_then(|n| u64::try_from(n).ok());
-			if day <= daily_cutoff
-				|| (outcome == "rejected"
-					&& class.as_deref() == Some("not_dispatched")
-					&& input.is_none()
-					&& read.is_none())
-			{
-				continue;
-			}
-			let chain = match row.try_get::<Option<Uuid>>("run_id")? {
-				Some(run) => Chain::Run(run),
-				None => Chain::Call(row.try_get("model_call_id")?),
-			};
-			let key: (String, Chain, DateTime<Utc>, String, String, String) = (
-				row.try_get("tenant")?,
-				chain,
-				day,
-				row.try_get("model_id")?,
-				row.try_get("model_version")?,
-				row.try_get("purpose")?,
-			);
-			let totals = groups.entry(key).or_insert_with(Totals::default);
-			// A bad witness is an evidence gap, never a retention blocker.
-			let d = serde_json::from_value::<Diagnostic>(row.try_get("body")?)
-				.ok()
-				.filter(|d| {
-					d.evidence
-						.agrees_with_dispatch(Some(&outcome), class.as_deref(), input, read)
-				});
-			totals.observe(
-				input,
-				read,
-				d.as_ref().map(|d| &d.evidence),
-				d.as_ref().map(|d| d.snapshot.summary_bytes),
-			);
-		}
-		for ((tenant, chain, day, model, version, purpose), totals) in groups {
-			let (run, call) = chain.columns();
-			let item = CacheDaily::build()
-				.id(Uuid::now_v7())
-				.tenant(tenant)
-				.run_id(run)
-				.model_call_id(call)
-				.created_at(day)
-				.model_id(model)
-				.model_version(version)
-				.purpose(purpose)
-				.body(Json(serde_json::to_value(totals)?))
-				.finish();
-			CacheDaily::objects()
-				.insert_with_executor(tx.as_mut(), &item)
-				.await
-				.map_err(FrameworkError::from)?;
-		}
-		if !ids.is_empty() {
-			let (sql, values) = Query::delete()
-				.from_table(Alias::new("cache_diagnostics"))
-				.and_where(Expr::col("attempt_id").is_in(ids.iter().copied().map(Expr::value)))
-				.build(PostgresQueryBuilder);
-			tx.execute(&sql, convert_values(values)).await?;
-		}
-		tx.commit().await?;
-		Ok(ids.len() as u64)
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						let daily_cutoff = now - Duration::days(DAILY_DAYS);
+						let (sql, values) = Query::delete()
+							.from_table(Alias::new("cache_daily"))
+							.and_where(Expr::col("created_at").lte(Expr::value(daily_cutoff)))
+							.build(PostgresQueryBuilder);
+						tx.execute(&sql, convert_values(values)).await?;
+						let due = lock_order::query_all(
+							tx.as_mut(),
+							LockResource::CacheDiagnostics,
+							vec![LockKey::All],
+							LockMode::Update,
+							Some(NonBlocking::SkipLocked),
+							Query::select()
+								.columns(
+									[
+										"attempt_id",
+										"run_id",
+										"model_call_id",
+										"tenant",
+										"created_at",
+										"body",
+									]
+									.map(|c| ("d", c)),
+								)
+								.columns(
+									[
+										"model_id",
+										"model_version",
+										"outcome",
+										"rejection_class",
+										"input_tokens",
+										"cache_read_tokens",
+									]
+									.map(|c| ("u", c)),
+								)
+								.expr_as(cache_purpose(), Alias::new("purpose"))
+								.from_as(Alias::new("cache_diagnostics"), Alias::new("d"))
+								.join(
+									JoinType::InnerJoin,
+									TableRef::table_alias(
+										Alias::new("inference_usage"),
+										Alias::new("u"),
+									),
+									Expr::col(("d", "attempt_id")).equals(("u", "attempt_id")),
+								)
+								.and_where(
+									Expr::col(("d", "created_at"))
+										.lte(Expr::value(now - Duration::days(DETAIL_DAYS))),
+								)
+								.order_by(("d", "created_at"), Order::Asc)
+								.limit(512)
+								.take(),
+							Some(&["d"]),
+							Some("attempt_id"),
+						)
+						.await?;
+						let mut groups = BTreeMap::new();
+						let mut ids = Vec::<Uuid>::new();
+						for row in &due {
+							ids.push(row.try_get("attempt_id")?);
+							let created_at: DateTime<Utc> = row.try_get("created_at")?;
+							let day = created_at
+								.date_naive()
+								.and_time(chrono::NaiveTime::MIN)
+								.and_utc();
+							let outcome: String = row.try_get("outcome")?;
+							let class: Option<String> = row.try_get("rejection_class")?;
+							let input = row
+								.try_get::<Option<i64>>("input_tokens")?
+								.and_then(|n| u64::try_from(n).ok());
+							let read = row
+								.try_get::<Option<i64>>("cache_read_tokens")?
+								.and_then(|n| u64::try_from(n).ok());
+							if day <= daily_cutoff
+								|| (outcome == "rejected"
+									&& class.as_deref() == Some("not_dispatched")
+									&& input.is_none() && read.is_none())
+							{
+								continue;
+							}
+							let chain = match row.try_get::<Option<Uuid>>("run_id")? {
+								Some(run) => Chain::Run(run),
+								None => Chain::Call(row.try_get("model_call_id")?),
+							};
+							let key: (String, Chain, DateTime<Utc>, String, String, String) = (
+								row.try_get("tenant")?,
+								chain,
+								day,
+								row.try_get("model_id")?,
+								row.try_get("model_version")?,
+								row.try_get("purpose")?,
+							);
+							let totals = groups.entry(key).or_insert_with(Totals::default);
+							// A bad witness is an evidence gap, never a retention blocker.
+							let d = serde_json::from_value::<Diagnostic>(row.try_get("body")?)
+								.ok()
+								.filter(|d| {
+									d.evidence.agrees_with_dispatch(
+										Some(&outcome),
+										class.as_deref(),
+										input,
+										read,
+									)
+								});
+							totals.observe(
+								input,
+								read,
+								d.as_ref().map(|d| &d.evidence),
+								d.as_ref().map(|d| d.snapshot.summary_bytes),
+							);
+						}
+						for ((tenant, chain, day, model, version, purpose), totals) in groups {
+							let (run, call) = chain.columns();
+							let item = CacheDaily::build()
+								.id(Uuid::now_v7())
+								.tenant(tenant)
+								.run_id(run)
+								.model_call_id(call)
+								.created_at(day)
+								.model_id(model)
+								.model_version(version)
+								.purpose(purpose)
+								.body(Json(serde_json::to_value(totals)?))
+								.finish();
+							CacheDaily::objects()
+								.insert_with_executor(&mut **tx, &item)
+								.await
+								.map_err(FrameworkError::from)?;
+						}
+						if !ids.is_empty() {
+							let (sql, values) = Query::delete()
+								.from_table(Alias::new("cache_diagnostics"))
+								.and_where(
+									Expr::col("attempt_id")
+										.is_in(ids.iter().copied().map(Expr::value)),
+								)
+								.build(PostgresQueryBuilder);
+							tx.execute(&sql, convert_values(values)).await?;
+						}
+						Ok(ids.len() as u64)
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 }

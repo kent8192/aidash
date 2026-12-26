@@ -1,7 +1,8 @@
 //! Provider-owned operation facts. Descriptors select and constrain these facts.
 use super::{
-	AuthorizationRequirement, Concurrency, Continuation, DisclosureBoundary, ToolAuthorization,
-	ToolBehavior, ToolConfig, ToolContract, ToolEffect, ToolIdentity, ToolReach, builtin_contract,
+	AuthorizationRequirement, Concurrency, Continuation, DisclosureBoundary, Settles,
+	ToolAuthorization, ToolBehavior, ToolConfig, ToolContract, ToolEffect, ToolIdentity, ToolReach,
+	builtin_contract,
 };
 use crate::{
 	Error, Result,
@@ -23,7 +24,7 @@ pub enum ToolTier {
 	/// Executed inside a model request by its provider.
 	Provider,
 	Integration,
-	/// A Deployment-owned integration whose work reaches outside Aidash.
+	/// A Deployment-owned operation controlled by a Tenant switch (ADR 0187).
 	Preinstalled,
 	Fixture,
 }
@@ -81,11 +82,9 @@ pub fn core_provider(operation: &str) -> Option<&'static str> {
 		"file_search" | "file_read" | "apply_patch" | "attachment_copy" => "core.files@1",
 		"deliverable_note" => "core.deliverables@1",
 		"drive_publish" | "drive_publish_status" | "drive_search" | "drive_copy" => "core.drives@1",
-		"memory_mutate"
-		| "memory_recall"
-		| "memory_reflect"
-		| "memory_repl"
-		| "memory_semantic_search" => "core.memory@1",
+		op if super::preinstalled::MemoryGroup::operation(op).is_some() => {
+			super::preinstalled::MEMORY_PROVIDER
+		}
 		"journal_search" | "journal_read" | "journal_query" => "core.journal@1",
 		"document_read" | "document_create" | "document_poll" | "document_cancel" => {
 			"core.documents@1"
@@ -104,10 +103,16 @@ pub fn core_provider(operation: &str) -> Option<&'static str> {
 		op if crate::browser::is_browser_tool(op) => crate::browser::PROVIDER,
 		"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify"
 		| "event_emit" | "event_cancel" => "core.duties@1",
+		"collection_create" | "collection_rule_set" | "record_query" | "record_write" => {
+			"core.collections@1"
+		}
 		op if super::conductor::TOOLS.contains(&op)
 			|| super::conductor::LEGACY_TOOLS.contains(&op)
 			|| super::conductor::TASK_PLAN_TOOLS.contains(&op)
-			|| op == "queue_wave_read" =>
+			|| super::conductor::REQUEST_TOOLS.contains(&op)
+			|| op == "queue_wave_read"
+			|| op == super::conductor::BREAKER_RESUME
+			|| super::conductor::DECISION_TOOLS.contains(&op) =>
 		{
 			"core.conductor@1"
 		}
@@ -236,7 +241,9 @@ pub fn requires_runner(operation: &str) -> bool {
 }
 pub fn tier(operation: &str) -> Option<ToolTier> {
 	core_provider(operation)?;
-	if operation == super::preinstalled::WEB_REQUEST_OPERATION {
+	if operation == super::preinstalled::WEB_REQUEST_OPERATION
+		|| super::preinstalled::MemoryGroup::operation(operation).is_some()
+	{
 		return Some(ToolTier::Preinstalled);
 	}
 	Some(
@@ -324,6 +331,8 @@ impl ToolDescriptor {
 		let mut contract = if self.provider.starts_with("core.") {
 			if core_provider(&self.operation) != Some(self.provider.as_str())
 				|| tier(&self.operation) != Some(self.tier)
+				|| (super::preinstalled::MemoryGroup::operation(&self.operation).is_some()
+					&& self.default_alias != self.operation)
 				|| self.transport.is_some()
 			{
 				return Err(Error::Invalid(
@@ -365,7 +374,7 @@ impl ToolDescriptor {
 			contract.identity = ToolIdentity::Builtin(tool.id.into());
 			contract.provider_owned = true;
 			if !tool.is_read_only() {
-				contract.behavior.effect = ToolEffect::Unsafe;
+				contract.behavior.effect = ToolEffect::Unsafe(Settles::Person);
 				contract.behavior.tool_call_approval = true;
 			}
 			contract
@@ -410,7 +419,7 @@ impl ToolDescriptor {
 			}
 			let mut contract = ToolContract::registry(identity.local(), transport);
 			if self.tier == ToolTier::Preinstalled && !matches!(transport, ToolConfig::Mcp { .. }) {
-				contract.behavior.effect = ToolEffect::Unsafe;
+				contract.behavior.effect = ToolEffect::Unsafe(Settles::Person);
 				contract.behavior.tool_call_approval = true;
 				contract.behavior.read_only_operation = false;
 			}
@@ -442,6 +451,7 @@ pub fn validate_restrictions(operation: &str, narrow: &Narrowing) -> Result<()> 
 		"outbound_get" => (true, &[], &[]),
 		"workspace_read" | "thread_read" => (false, &["kind", "id"], &["max_chars"]),
 		"workspace_observe" | "thread_observe" => (false, &[], &["limit"]),
+		op if super::preinstalled::MEMORY_LOOKUP.contains(&op) => (false, &["scope"], &[]),
 		"file_search" => (false, &["scope"], &["limit"]),
 		"file_read" => (false, &["file_id", "representation"], &["max_bytes"]),
 		"file_share" => (
@@ -504,33 +514,14 @@ pub fn remote_exclusion(
 	}
 }
 
-/// Why a Run excludes a memory builtin: the Agent binds no memory provider,
-/// so every call would be refused and no change of authority could lift it.
-pub fn memory_exclusion(
-	origin: crate::registry::bindings::BindingOrigin,
-	operation: &str,
-	memory_provider: bool,
-) -> Result<Option<String>> {
-	use crate::registry::bindings::{EXPLICIT_MEMORY_TOOLS, MEMORY_TOOLS};
-	if memory_provider
-		|| !(MEMORY_TOOLS.contains(&operation) || EXPLICIT_MEMORY_TOOLS.contains(&operation))
-	{
-		Ok(None)
-	} else if origin == crate::registry::bindings::BindingOrigin::Default {
-		Ok(Some("memory tools need a memory provider".into()))
-	} else {
-		Err(Error::Invalid(
-			"memory tools require a memory provider".into(),
-		))
-	}
-}
-
 pub fn reserved_aliases() -> BTreeSet<&'static str> {
 	crate::registry::bindings::REQUIRED_TOOLS
 		.iter()
 		.chain(crate::registry::bindings::DEFAULT_TOOLS)
 		.chain(crate::registry::bindings::EXPOSURE_TOOLS)
 		.chain(DOCUMENT_TOOLS)
+		.chain(super::preinstalled::MEMORY_LOOKUP)
+		.chain([&super::preinstalled::MEMORY_AMEND])
 		.copied()
 		.chain([
 			crate::registry::bindings::SKILL_ASSET_READ,

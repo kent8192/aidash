@@ -1,77 +1,106 @@
 //! Outbound execution commits intent before I/O and never retries an uncertain external effect.
 use crate::{
-	Error, Result,
+	Error, OutsideTx, Result, TaskGroup,
 	ports::capabilities::outbound::{OutboundRepository, OutboundTransport},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::capabilities::approvals::ApprovalState;
-use aidash_domain::capabilities::{
-	outbound::{attempted, completed},
-	records::Record,
-};
+use aidash_domain::capabilities::records::Record;
 use chrono::{Duration, Utc};
-use std::time::Duration as StdDuration;
+use std::{sync::Arc, time::Duration as StdDuration};
 use uuid::Uuid;
-async fn withdrawn(repository: &dyn OutboundRepository, record: &Record) -> Result<()> {
-	let mut waiting = false;
-	loop {
-		let checked = async {
-			let mut scope = repository.begin(record).await?;
-			let checked = async {
-				let current = scope.load(record.id).await?;
-				scope.authorize(&current).await?;
-				Ok(None)
-			}
-			.await;
-			scope.finish(checked).await
+
+/// The longest one outbound fetch may take.
+const FETCH_LIMIT: StdDuration = StdDuration::from_secs(60);
+
+async fn check_withdrawn(
+	outside: &mut OutsideTx,
+	repository: &dyn OutboundRepository,
+	record: &Record,
+	waiting: &mut bool,
+) -> bool {
+	match repository.check_withdrawn(outside, record).await {
+		Ok(()) => {
+			*waiting = false;
+			false
 		}
-		.await;
-		match checked {
-			Ok(_) => waiting = false,
-			// A database that cannot answer has not withdrawn anything: the fetch goes on,
-			// and the publication below checks authority again once the database is back.
-			Err(error @ Error::TemporaryDatabase(_)) => {
-				if !waiting {
-					tracing::warn!(id=%record.id,%error,"outbound authority check waits for the database");
-				}
-				waiting = true;
+		// A database that cannot answer has not withdrawn anything: the fetch goes on,
+		// and the publication below checks authority again once the database is back.
+		Err(error @ Error::TemporaryDatabase(_)) => {
+			if !*waiting {
+				tracing::warn!(id=%record.id,%error,"outbound authority check waits for the database");
 			}
-			Err(error) => return Err(error),
+			*waiting = true;
+			false
 		}
-		tokio::time::sleep(StdDuration::from_millis(200)).await;
+		Err(_) => true,
 	}
 }
 pub async fn drive(
+	outside: &mut OutsideTx,
 	repository: &dyn OutboundRepository,
-	transport: &dyn OutboundTransport,
+	transport: Arc<dyn OutboundTransport>,
 	id: Uuid,
 ) -> Result<()> {
 	let snapshot = repository.snapshot(id).await?;
 	if snapshot.approval_state()? == ApprovalState::Attempted {
 		return repository.fail(id, "OUTBOUND_EFFECT_UNCERTAIN").await;
 	}
-	let mut scope = repository.begin(&snapshot).await?;
-	let accepted = async {
-		let mut record = scope.load(id).await?;
-		if record.approval_state()? != ApprovalState::Approved {
-			return Ok(None);
-		}
-		attempted(&mut record, Utc::now(), Utc::now() + Duration::seconds(90))?;
-		scope.authorize(&record).await?;
-		scope.update(&mut record).await?;
-		Ok(Some(record))
-	}
-	.await;
-	let Some(record) = scope.finish(accepted).await? else {
+	let Some(record) = repository
+		.admit_attempt(
+			outside,
+			&snapshot,
+			Utc::now(),
+			Utc::now() + Duration::seconds(90),
+		)
+		.await?
+	else {
 		return Ok(());
 	};
 	let policy = repository.fetch_policy();
-	let fetch = async {
-		let url = record.data["url"].as_str().ok_or(Error::Forbidden)?;
-		transport.fetch(url, &record.data["targets"], &policy).await
-	};
-	let outcome = tokio::select! {
-		result=tokio::time::timeout(StdDuration::from_secs(60),fetch)=>result.map_err(|_|Error::upstream(crate::upstream::Service::Web, "fetch outbound document", "outbound timeout"))?,
-		_=withdrawn(repository,&record)=>Err(Error::Forbidden),
+	let outcome = match record.data["url"].as_str().map(str::to_owned) {
+		Some(url) => {
+			let targets = record.data["targets"].clone();
+			// Run the HTTP fetch in an isolated child root so the DB withdrawal poll
+			// never shares a task or transaction boundary with external I/O (ADR 0234).
+			// The child also keeps the time limit: a check that waits for the database
+			// neither extends the fetch nor discards one that already finished.
+			let mut fetch = TaskGroup::new();
+			fetch.spawn_root(outside, move |child| {
+				Box::pin(async move {
+					child
+						.deadline(FETCH_LIMIT)
+						.run(transport.fetch(child, &url, &targets, &policy))
+						.await
+				})
+			});
+			let mut waiting = false;
+			loop {
+				// A finished fetch goes straight to publication, which checks
+				// authority itself; only a pending one is watched.
+				if let Ok(finished) =
+					tokio::time::timeout(StdDuration::from_millis(200), fetch.join_next()).await
+				{
+					let output = finished.expect("the group holds one fetch");
+					output.apply_refusal_note();
+					// A timeout is not the transport's answer: the caller's recovery
+					// settles the attempt.
+					break output.value.map_err(|_| {
+						Error::upstream(
+							crate::upstream::Service::Web,
+							"fetch outbound document",
+							"outbound timeout",
+						)
+					})?;
+				}
+				if check_withdrawn(outside, repository, &record, &mut waiting).await {
+					// Wait until the fetch has stopped before recording the outcome.
+					fetch.abort_and_join().await;
+					break Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
+				}
+			}
+		}
+		None => Err(Error::Internal("outbound record holds no URL".into())),
 	};
 	let (status, bytes, final_url) = match outcome {
 		Ok(result) => result,
@@ -80,25 +109,17 @@ pub async fn drive(
 		}
 		Err(_) => return repository.fail(id, "OUTBOUND_STOPPED").await,
 	};
-	let mut scope = repository.begin(&record).await?;
-	let result = async {
-		let mut record = scope.load(id).await?;
-		let run = scope.authorize(&record).await?;
-		let (file_id, digest) = scope.put(record.area_id, &bytes).await?;
-		completed(&mut record, file_id, digest, status, &bytes, &final_url)?;
-		scope.update(&mut record).await?;
-		scope.event(&run, id, status).await?;
-		Ok(None)
-	}
-	.await;
-	scope.finish(result).await.map(|_| ())
+	repository
+		.complete_attempt(outside, &record, status, &bytes, &final_url)
+		.await
 }
 pub async fn reconcile(
+	outside: &mut OutsideTx,
 	repository: &dyn OutboundRepository,
-	transport: &dyn OutboundTransport,
+	transport: Arc<dyn OutboundTransport>,
 	id: Uuid,
 ) {
-	if let Err(error) = Box::pin(drive(repository, transport, id)).await {
+	if let Err(error) = Box::pin(drive(outside, repository, transport, id)).await {
 		// The database, not the operation, stopped this pass. An unattempted record stays
 		// approved for the next pass, and an attempted one stays for uncertainty recovery.
 		if matches!(error, Error::TemporaryDatabase(_)) {

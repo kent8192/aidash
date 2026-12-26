@@ -299,9 +299,29 @@ impl Stream {
 		management_subnode: Option<Uuid>,
 		policy: EffectPolicy,
 	) -> Result<Append> {
+		self.append_checked_with_policy(
+			tx,
+			command,
+			management_subnode,
+			policy,
+			journal::AdmissionPolicy::default(),
+		)
+		.await
+	}
+
+	/// [`Self::append_checked`] under an explicit admission policy, for the
+	/// changes only the Conductor Request contract admits (ADR 0240 §8).
+	pub(crate) async fn append_checked_with_policy(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		command: Command,
+		management_subnode: Option<Uuid>,
+		policy: EffectPolicy,
+		admission: journal::AdmissionPolicy,
+	) -> Result<Append> {
 		let events = self.decode(self.rows(tx).await?)?;
 		let before = journal::fold(&events)
-			.map_err(|reason| Error::Internal(format!("Invalid Subnode Journal: {reason:?}")))?;
+			.map_err(|reason| Error::Internal(format!("Invalid Subnode Journal: {reason}")))?;
 		if command.trace_id != self.card {
 			return Err(Error::Invalid("Expected the Card trace".into()));
 		}
@@ -309,40 +329,31 @@ impl Stream {
 		if before.sequence != command.expected_sequence && prior.is_none() {
 			return Err(batch::conflict());
 		}
-		// Legacy queue snapshots are replay-only. Recover an existing
-		// receipt before fencing a stale writer, without appending a refusal.
-		if prior.is_none()
-			&& let journal::Change::ItemsAdvanced(progress) = &command.change
-			&& matches!(&progress.queues, journal::QueueDeltas::Legacy(queues) if !queues.is_empty())
-		{
-			return Err(Error::Conflict(
-				"Legacy queue snapshots are replay-only".into(),
-			));
-		}
-		let (event, notices, effects, after) = match journal::decide(&before, command)
-			.map_err(|reason| Error::Invalid(format!("Invalid Journal command: {reason:?}")))?
-		{
-			Decision::Accepted {
-				state,
-				event,
-				notices,
-				effects,
-			} => (event, notices, effects, *state),
-			Decision::Refused { event, .. } => {
-				let mut after = before.clone();
-				after.apply(&event).map_err(|reason| {
-					Error::Internal(format!("Invalid decided event: {reason:?}"))
-				})?;
-				(event, vec![], vec![], after)
-			}
-			Decision::Duplicate => {
-				return events
-					.into_iter()
-					.find(|e| Some(&e.sequence) == prior)
-					.map(Append::Replay)
-					.ok_or_else(|| Error::Internal("Missing Journal receipt".into()));
-			}
-		};
+		let (event, notices, effects, after) =
+			match journal::decide_with(&before, command, admission)
+				.map_err(|reason| Error::Invalid(format!("Invalid Journal command: {reason}")))?
+			{
+				Decision::Accepted {
+					state,
+					event,
+					notices,
+					effects,
+				} => (event, notices, effects, *state),
+				Decision::Refused { event, .. } => {
+					let mut after = before.clone();
+					after.apply(&event).map_err(|reason| {
+						Error::Internal(format!("Invalid decided event: {reason}"))
+					})?;
+					(event, vec![], vec![], after)
+				}
+				Decision::Duplicate => {
+					return events
+						.into_iter()
+						.find(|e| Some(&e.sequence) == prior)
+						.map(Append::Replay)
+						.ok_or_else(|| Error::Internal("Missing Journal receipt".into()));
+				}
+			};
 		// A caller may handle this error and commit other work. A staged or
 		// inserted receipt would suppress the effects on a same-key retry.
 		if matches!(policy, EffectPolicy::RequireNone) && !effects.is_empty() {
@@ -533,6 +544,52 @@ impl Stream {
 			}
 		}
 		Ok(())
+	}
+
+	/// Rewrite the texts of stored events, and the rows that are projected from
+	/// them. The caller holds the Card, so no event is appended meanwhile.
+	pub(crate) async fn rewrite(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		rewrite: impl FnOnce(&mut [Event]),
+	) -> Result<()> {
+		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+		let before = self.decode(self.rows(tx).await?)?;
+		let mut after = before.clone();
+		rewrite(&mut after);
+		let mut changed = false;
+		for (old, new) in before.iter().zip(&after) {
+			let event = serde_json::to_value(new)?;
+			if serde_json::to_value(old)? == event {
+				continue;
+			}
+			changed = true;
+			let sequence = i64::try_from(new.sequence)
+				.map_err(|_| Error::Internal("Journal sequence exhausted".into()))?;
+			lock_order::execute_update_for_mode(
+				tx,
+				LockResource::SubnodeJournalEvents,
+				vec![LockKey::Uuid(self.subnode)],
+				LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value("event", event)
+						.and_where(Expr::col("subnode").eq(Expr::value(self.subnode)))
+						.and_where(Expr::col("sequence").eq(sequence));
+				},
+			)
+			.await?;
+		}
+		if !changed {
+			return Ok(());
+		}
+		let fold = |events: &[Event]| {
+			journal::fold(events)
+				.map_err(|reason| Error::Internal(format!("Invalid Subnode Journal: {reason:?}")))
+		};
+		let (before, after) = (fold(&before)?, fold(&after)?);
+		self.project(tx, &before, &after).await
 	}
 
 	async fn remove_item(

@@ -1,13 +1,31 @@
 use super::*;
+use crate::outside_tx::Within;
 use crate::ports::registry::workbench::sandbox::SandboxScope;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::registry::{
 	EntityRef, Entry,
 	workbench::{Draft, profile::TestProfile, sandbox::TestLimits},
 };
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
+use futures_util::future::BoxFuture;
 use rstest::rstest;
+use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
+
+async fn invoke(
+	dispatch: &Dispatch<'_>,
+	session_id: Uuid,
+	pin: &ProfilePin,
+	rule: &RealToolRule,
+	call: &ToolCall,
+) -> Result<(Value, &'static str)> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::invoke(dispatch, outside, session_id, pin, rule, call).await,
+	))
+	.await
+}
 
 struct State {
 	active: bool,
@@ -153,18 +171,44 @@ fn session() -> TestSession {
 		expired_at: None,
 	}
 }
-#[async_trait]
 impl RealDispatchRepository for Repository {
-	async fn begin_real(&self) -> Result<Box<dyn RealDispatchScope + '_>> {
-		let mut state = self.state.lock().unwrap();
-		assert!(!state.active);
-		state.active = true;
-		state.phase += 1;
-		Ok(Box::new(Scope {
-			repository: self,
-			pending: None,
-			settled: false,
-		}))
+	fn with_real<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn RealDispatchScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			{
+				let mut state = self.state.lock().unwrap();
+				assert!(!state.active);
+				state.active = true;
+				state.phase += 1;
+			}
+			let mut scope = Scope {
+				repository: self,
+				pending: None,
+				settled: false,
+			};
+			let result = work(&mut scope, PhantomData).await;
+			if result.is_ok() {
+				let mut state = self.state.lock().unwrap();
+				if let Some(calls) = scope.pending.take() {
+					state.calls = Some(calls);
+				}
+				state.commits += 1;
+				state.order.push("commit".into());
+				scope.settled = true;
+			}
+			drop(scope);
+			result
+		})
 	}
 }
 #[async_trait]
@@ -206,7 +250,7 @@ impl SandboxScope for Scope<'_> {
 			.order
 			.push("current_authority".into());
 		if self.repository.failing("authority") {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}
@@ -262,20 +306,10 @@ impl SandboxScope for Scope<'_> {
 			.push("approval_policy".into());
 		// A policy that lets the owner make the call needs no answer.
 		if self.repository.failing("test_approval") {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(serde_json::from_value(json!({"tenant":"tenant","subjects":{"owner":{"kind":"user"}},"policies":[{"id":"call","effect":"allow","subjects":{"ids":["owner"]},"actions":["tool.call_unapproved"],"resources":{"kinds":["tool"]}}]})).unwrap())
 		}
-	}
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		let mut state = self.repository.state.lock().unwrap();
-		if let Some(calls) = self.pending.take() {
-			state.calls = Some(calls);
-		}
-		state.commits += 1;
-		state.order.push("commit".into());
-		self.settled = true;
-		Ok(())
 	}
 }
 #[async_trait]
@@ -376,11 +410,6 @@ impl RealDispatchScope for Scope<'_> {
 			value: secrecy::SecretString::from("tenant-secret-value".to_owned()),
 			attach: aidash_capability::tenant_secret::Attach::Bearer,
 		})
-	}
-	async fn rollback(mut self: Box<Self>) -> Result<()> {
-		self.repository.state.lock().unwrap().rollbacks += 1;
-		self.settled = true;
-		Ok(())
 	}
 }
 impl ProfileConfiguration for Repository {

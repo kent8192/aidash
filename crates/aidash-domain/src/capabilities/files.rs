@@ -18,13 +18,12 @@ pub const WINDOW_READ_CAP_BYTES: usize = 1 << 20;
 pub const WINDOW_READ_SHARE: usize = 8;
 
 /// The most bytes one `file_read` call or one search page returns, and its
-/// default: the model's window / 8 in tokens, converted to bytes with the
-/// harness's own estimator, between [`WINDOW_READ_FLOOR_BYTES`] and
+/// default is one byte per eight units of the registered window, between [`WINDOW_READ_FLOOR_BYTES`] and
 /// [`WINDOW_READ_CAP_BYTES`]. Without a known window (a call outside a Run)
 /// it is the floor.
 pub fn window_read_bytes(context_window: Option<usize>) -> usize {
 	context_window
-		.map(|tokens| crate::context::bytes_within_tokens(tokens / WINDOW_READ_SHARE))
+		.map(|window| window / WINDOW_READ_SHARE)
 		.unwrap_or(WINDOW_READ_FLOOR_BYTES)
 		.clamp(WINDOW_READ_FLOOR_BYTES, WINDOW_READ_CAP_BYTES)
 }
@@ -71,7 +70,7 @@ pub struct FileRead {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub page: Option<u32>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cursor {
 	pub area: uuid::Uuid,

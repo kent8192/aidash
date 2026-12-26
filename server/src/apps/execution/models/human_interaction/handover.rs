@@ -3,8 +3,10 @@ use crate::apps::execution::models::{
 	HumanRequest, Run,
 	states::{HumanRequestKind, RunControl, RunPhase},
 };
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource, SortedIds};
 use crate::{Error, Result};
 use aidash_application::capabilities::approvals::answer_for_model;
+use aidash_domain::coordination::team::TeamToolRefusal;
 use aidash_domain::human_requests::HumanRequestState;
 use aidash_domain::{
 	ReadyState, ResumeState, RunState, WaitingState,
@@ -12,7 +14,6 @@ use aidash_domain::{
 	run_state::{decode, encode},
 };
 use chrono::Utc;
-use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model, QueryRow, execution::convert_values};
 use reinhardt::query::{
@@ -38,13 +39,17 @@ pub(super) async fn transfer_questions(
 		.ok_or_else(|| Error::NotFound("run".into()))?;
 
 	if from.tenant != to.tenant {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	if is_remote_run(from)
 		|| is_remote_run(to)
 		|| has_remote_admission(tx, &[from_run, to_run]).await?
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::LocalRunOnly,
+		));
 	}
 	if to.control == RunControl::Cancelled || is_terminal(&to.phase) {
 		return Err(Error::Conflict("run has ended".into()));
@@ -56,14 +61,32 @@ pub(super) async fn transfer_questions(
 		return Ok(());
 	}
 
-	let rows = HumanRequest::objects()
-		.filter(HumanRequest::field_tenant().eq(from.tenant.clone()))
-		.filter(HumanRequest::field_run_id().eq(from_run))
-		.order_by(&["created_at", "id"])
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(FrameworkError::from)?;
+	let rows = {
+		let mut query = Query::select();
+		query
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new(HumanRequest::table_name()))
+			.and_where(Expr::col("tenant").eq(Expr::value(from.tenant.clone())))
+			.and_where(Expr::col("run_id").eq(Expr::value(from_run)))
+			.order_by(Alias::new("created_at"), reinhardt::query::Order::Asc)
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc);
+		lock_order::late::query_all(
+			tx,
+			LockResource::HumanRequests,
+			vec![LockKey::Uuid(from_run)],
+			LockMode::Update,
+			query,
+			Some("id"),
+		)
+		.await?
+		.into_iter()
+		.map(|row| {
+			Ok(serde_json::from_value::<HumanRequest>(
+				QueryRow::from_backend_row(row.into_inner()).data,
+			)?)
+		})
+		.collect::<Result<Vec<_>>>()?
+	};
 	if rows.is_empty() {
 		return Ok(());
 	}
@@ -95,8 +118,8 @@ pub(super) async fn transfer_questions(
 	// A Run has a single durable Human wait. Do not retarget rows if
 	// their answers would have no consumer on the new Run.
 	let [question] = transferable.as_slice() else {
-		return Err(Error::Refused(
-			"Resolve simultaneous human questions before handing work over.".into(),
+		return Err(Error::ToolRefused(
+			TeamToolRefusal::SimultaneousQuestions.refused(),
 		));
 	};
 	let (to_state, mut to_recovery) = decode(domain_phase(&to.phase), to.pending.0.clone())?;
@@ -104,8 +127,8 @@ pub(super) async fn transfer_questions(
 		|| to.lease_owner.is_some()
 		|| !can_adopt_human_wait(to.step, &to_state, &to_recovery)
 	{
-		return Err(Error::Refused(
-			"Wait for a successor that can receive the human answer.".into(),
+		return Err(Error::ToolRefused(
+			TeamToolRefusal::NoSuccessorForAnswer.refused(),
 		));
 	}
 	let request_id = question.id;
@@ -133,17 +156,24 @@ pub(super) async fn transfer_questions(
 		}));
 		let pending = encode(&released, &recovery)?;
 		Run::worker_context(tx).await?;
-		let (sql, values) = Query::update()
-			.table(Alias::new(Run::table_name()))
-			.value_expr(Alias::new("pending"), Expr::value(pending))
-			.value_expr(
-				Alias::new("revision"),
-				Expr::col("revision").add(Expr::value(1_i64)),
-			)
-			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-			.and_where(Expr::col("id").eq(Expr::value(from_run)))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await?;
+		lock_order::execute_update_for_mode(
+			tx,
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(from_run)],
+			LockMode::NoKeyUpdate,
+			false,
+			|update| {
+				update
+					.value_expr(Alias::new("pending"), Expr::value(pending))
+					.value_expr(
+						Alias::new("revision"),
+						Expr::col("revision").add(Expr::value(1_i64)),
+					)
+					.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+					.and_where(Expr::col("id").eq(Expr::value(from_run)));
+			},
+		)
+		.await?;
 	}
 
 	let needs_card_lookup = transferable
@@ -186,39 +216,60 @@ pub(super) async fn transfer_questions(
 	}));
 	let pending = encode(&waiting, &to_recovery)?;
 	Run::worker_context(tx).await?;
-	let (sql, values) = Query::update()
-		.table(Alias::new(Run::table_name()))
-		.value_expr(Alias::new("phase"), Expr::value("WAITING"))
-		.value_expr(Alias::new("pending"), Expr::value(pending))
-		.value_expr(
-			Alias::new("revision"),
-			Expr::col("revision").add(Expr::value(1_i64)),
-		)
-		.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-		.and_where(Expr::col("id").eq(Expr::value(to_run)))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
+	lock_order::execute_update_for_mode(
+		tx,
+		LockResource::TaskExecutions,
+		vec![LockKey::Uuid(to_run)],
+		LockMode::NoKeyUpdate,
+		false,
+		|update| {
+			update
+				.value_expr(Alias::new("phase"), Expr::value("WAITING"))
+				.value_expr(Alias::new("pending"), Expr::value(pending))
+				.value_expr(
+					Alias::new("revision"),
+					Expr::col("revision").add(Expr::value(1_i64)),
+				)
+				.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+				.and_where(Expr::col("id").eq(Expr::value(to_run)));
+		},
+	)
+	.await?;
 
 	Ok(())
 }
 
+/// A team migration already holds both Runs, or finds the receiver only after
+/// later rows. The mode is the one it holds: a held lock never gets stronger
+/// (ADR 0256).
 async fn lock_runs(
 	tx: &mut dyn TransactionExecutor,
 	from_run: Uuid,
 	to_run: Uuid,
 ) -> Result<Vec<Run>> {
-	let ids = if from_run == to_run {
-		vec![from_run]
-	} else {
-		vec![from_run, to_run]
-	};
-	Run::objects()
-		.filter(Run::field_id().is_in(ids))
-		.order_by(&["id"])
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(|error| Error::from(FrameworkError::from(error)))
+	let ids: SortedIds<Uuid> = [from_run, to_run].into_iter().collect();
+	let mut query = Query::select();
+	query
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(Alias::new(Run::table_name()))
+		.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+		.order_by(Alias::new("id"), reinhardt::query::Order::Asc);
+	lock_order::late::query_all(
+		tx,
+		LockResource::TaskExecutions,
+		ids.iter().copied().map(LockKey::Uuid).collect(),
+		LockMode::NoKeyUpdate,
+		query,
+		Some("id"),
+	)
+	.await?
+	.into_iter()
+	.map(|row| {
+		Ok(serde_json::from_value::<Run>(
+			QueryRow::from_backend_row(row.into_inner()).data,
+		)?)
+	})
+	.collect()
 }
 
 fn is_remote_run(run: &Run) -> bool {
@@ -376,6 +427,11 @@ fn can_adopt_human_wait(
 	state: &RunState,
 	recovery: &aidash_domain::RecoveryState,
 ) -> bool {
+	// A seat parked on its Conductor Request keeps that gate: a human wait
+	// adopted over it would let the Run resume without the reply (ADR 0240 §2).
+	if recovery.conductor_request.is_some() {
+		return false;
+	}
 	matches!(state, RunState::Ready(_))
 		|| (step == 0
 			&& recovery.team_wait

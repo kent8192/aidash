@@ -7,6 +7,7 @@ use crate::ports::capabilities::execution_pod::{
 	McpStartRequest, PodReceipt, PreviewStartRequest, PreviewTarget, PythonSession,
 	PythonStartRequest, Result as PodResult,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::capabilities::operations::OperationState;
 use std::{
 	collections::VecDeque,
@@ -37,6 +38,10 @@ pub(crate) struct Runtime {
 	pub(crate) search: Mutex<Option<FileSearchResult>>,
 	pub(crate) searches: Mutex<Vec<FileSearchRequest>>,
 	pub(crate) patches: Mutex<Vec<FilePatchRequest>>,
+	/// Answers the next patch call with this Runner code, as the helper would.
+	pub(crate) patch_refusal: Mutex<Option<&'static str>>,
+	/// Answers the next write call with this Runner code, as the helper would.
+	pub(crate) write_refusal: Mutex<Option<&'static str>>,
 	pub(crate) processes: Mutex<Vec<CommandResult>>,
 	pub(crate) logs: Mutex<Vec<LogRequest>>,
 	pub(crate) stopped: Mutex<Vec<String>>,
@@ -103,7 +108,11 @@ impl ExecutionPodRuntime for Runtime {
 	fn execution_fence(&self) -> Option<aidash_domain::scratch::execution_pod::ExecutionFence> {
 		*self.fence.lock().unwrap()
 	}
-	async fn ensure(&self, _: &ExecutionPodSettings) -> PodResult<PodReceipt> {
+	async fn ensure(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &ExecutionPodSettings,
+	) -> PodResult<PodReceipt> {
 		self.call("ensure");
 		if let Some(error) = self.ensure_error.lock().unwrap().take() {
 			return Err(error);
@@ -114,18 +123,30 @@ impl ExecutionPodRuntime for Runtime {
 			claim: "claim".into(),
 			reset: false,
 			image_changed: false,
+			claim_uid: Some("volume-1".into()),
+			clears: 0,
 		})
 	}
-	async fn execute(&self, request: &CommandRequest) -> PodResult<CommandResult> {
+	async fn execute(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		request: &CommandRequest,
+	) -> PodResult<CommandResult> {
 		self.call("execute");
 		self.requests.lock().unwrap().push(request.clone());
 		self.next()
 	}
-	async fn result(&self, _: &str) -> PodResult<CommandResult> {
+	async fn result(&self, _outside: &mut crate::OutsideTx, _: &str) -> PodResult<CommandResult> {
 		self.call("result");
 		self.next()
 	}
-	async fn refuse_command(&self, _: &str, _: &str, _: &str) -> PodResult<CommandRefusal> {
+	async fn refuse_command(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+		_: &str,
+	) -> PodResult<CommandRefusal> {
 		self.call("refuse_command");
 		self.refusal.lock().unwrap().clone().ok_or_else(|| {
 			ExecutionPodError::Transport(Error::upstream(
@@ -135,31 +156,52 @@ impl ExecutionPodRuntime for Runtime {
 			))
 		})
 	}
-	async fn cancel_waiting(&self, _: &str, _: &str) -> PodResult<()> {
+	async fn cancel_waiting(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+	) -> PodResult<()> {
 		self.call("cancel_waiting");
 		Ok(())
 	}
-	async fn stop_command(&self, operation_id: &str) -> PodResult<CommandResult> {
+	async fn stop_command(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		operation_id: &str,
+	) -> PodResult<CommandResult> {
 		self.call("stop_command");
 		let mut stopped = reply("stopped");
 		stopped.operation_id = operation_id.into();
 		Ok(stopped)
 	}
-	async fn backgrounds(&self, _: &str) -> PodResult<BackgroundProcesses> {
+	async fn backgrounds(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+	) -> PodResult<BackgroundProcesses> {
 		self.call("backgrounds");
 		self.available()?;
 		Ok(BackgroundProcesses {
 			processes: self.processes.lock().unwrap().clone(),
 		})
 	}
-	async fn stop_background(&self, operation_id: &str) -> PodResult<CommandResult> {
+	async fn stop_background(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		operation_id: &str,
+	) -> PodResult<CommandResult> {
 		self.call("stop_background");
 		self.stopped.lock().unwrap().push(operation_id.into());
 		let mut stopped = reply("stopped");
 		stopped.operation_id = operation_id.into();
 		Ok(stopped)
 	}
-	async fn python_start(&self, request: &PythonStartRequest) -> PodResult<PythonSession> {
+	async fn python_start(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		request: &PythonStartRequest,
+	) -> PodResult<PythonSession> {
 		self.call("python_start");
 		Ok(PythonSession {
 			operation_id: "session".into(),
@@ -170,6 +212,7 @@ impl ExecutionPodRuntime for Runtime {
 	}
 	async fn stop_run(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &str,
 		_: &str,
 		reason: crate::ports::capabilities::execution_pod::RunStopReason,
@@ -184,7 +227,11 @@ impl ExecutionPodRuntime for Runtime {
 		}
 		Ok(vec![])
 	}
-	async fn background_log(&self, request: &LogRequest) -> PodResult<LogChunk> {
+	async fn background_log(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		request: &LogRequest,
+	) -> PodResult<LogChunk> {
 		self.call("background_log");
 		self.logs.lock().unwrap().push(request.clone());
 		Ok(LogChunk {
@@ -194,7 +241,11 @@ impl ExecutionPodRuntime for Runtime {
 			size: 9,
 		})
 	}
-	async fn file_read(&self, request: &FileReadRequest) -> PodResult<FileChunk> {
+	async fn file_read(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		request: &FileReadRequest,
+	) -> PodResult<FileChunk> {
 		self.call("file_read");
 		self.available()?;
 		let files = self.files.lock().unwrap();
@@ -214,7 +265,11 @@ impl ExecutionPodRuntime for Runtime {
 			eof: end == bytes.len(),
 		})
 	}
-	async fn file_search(&self, request: &FileSearchRequest) -> PodResult<FileSearchResult> {
+	async fn file_search(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		request: &FileSearchRequest,
+	) -> PodResult<FileSearchResult> {
 		self.call("file_search");
 		self.available()?;
 		self.searches.lock().unwrap().push(request.clone());
@@ -229,17 +284,39 @@ impl ExecutionPodRuntime for Runtime {
 				next: None,
 			}))
 	}
-	async fn file_patch(&self, request: &FilePatchRequest) -> PodResult<FilePatchResult> {
+	async fn file_patch(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		request: &FilePatchRequest,
+	) -> PodResult<FilePatchResult> {
 		self.call("file_patch");
 		self.available()?;
 		self.patches.lock().unwrap().push(request.clone());
+		if let Some(code) = self.patch_refusal.lock().unwrap().take() {
+			return Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::from(code),
+				message: "the patch was not answered".into(),
+				call: None,
+			});
+		}
 		Ok(FilePatchResult {
 			changed: vec!["a.txt".into()],
 		})
 	}
-	async fn file_write(&self, request: &FileWriteRequest) -> PodResult<FileWriteResult> {
+	async fn file_write(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		request: &FileWriteRequest,
+	) -> PodResult<FileWriteResult> {
 		self.call("file_write");
 		self.available()?;
+		if let Some(code) = self.write_refusal.lock().unwrap().take() {
+			return Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::from(code),
+				message: "words".into(),
+				call: None,
+			});
+		}
 		self.writes.lock().unwrap().push(request.clone());
 		let mut files = self.files.lock().unwrap();
 		let file = files.entry(request.path.clone()).or_default();
@@ -251,7 +328,11 @@ impl ExecutionPodRuntime for Runtime {
 			size: file.len() as u64,
 		})
 	}
-	async fn file_manifest(&self, request: &FileManifestRequest) -> PodResult<FileManifestResult> {
+	async fn file_manifest(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		request: &FileManifestRequest,
+	) -> PodResult<FileManifestResult> {
 		use sha2::Digest as _;
 		self.call("file_manifest");
 		self.available()?;
@@ -312,7 +393,11 @@ impl ExecutionPodRuntime for Runtime {
 			truncated,
 		})
 	}
-	async fn preview_start(&self, request: &PreviewStartRequest) -> PodResult<PreviewTarget> {
+	async fn preview_start(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		request: &PreviewStartRequest,
+	) -> PodResult<PreviewTarget> {
 		self.call("preview_start");
 		self.previews.lock().unwrap().push(request.clone());
 		Ok(PreviewTarget {
@@ -320,38 +405,70 @@ impl ExecutionPodRuntime for Runtime {
 			address: format!("10.0.0.7:{}", request.port),
 		})
 	}
-	async fn preview_stop(&self, operation_id: &str) -> PodResult<()> {
+	async fn preview_stop(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		operation_id: &str,
+	) -> PodResult<()> {
 		self.call("preview_stop");
 		self.stopped.lock().unwrap().push(operation_id.into());
 		Ok(())
 	}
-	async fn mcp_start(&self, _: &McpStartRequest) -> PodResult<McpSession> {
+	async fn mcp_start(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &McpStartRequest,
+	) -> PodResult<McpSession> {
 		unimplemented!()
 	}
-	async fn mcp_call(&self, _: &McpCallRequest) -> PodResult<McpCallResult> {
+	async fn mcp_call(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &McpCallRequest,
+	) -> PodResult<McpCallResult> {
 		unimplemented!()
 	}
-	async fn mcp_stop(&self, _: &str) -> PodResult<()> {
+	async fn mcp_stop(&self, _outside: &mut crate::OutsideTx, _: &str) -> PodResult<()> {
 		unimplemented!()
 	}
-	async fn python_cell(&self, request: &CommandRequest) -> PodResult<CommandResult> {
+	async fn python_cell(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		request: &CommandRequest,
+	) -> PodResult<CommandResult> {
 		self.call("python_cell");
 		self.requests.lock().unwrap().push(request.clone());
 		self.next()
 	}
-	async fn python_stop(&self, _: &str, _: &str) -> PodResult<()> {
+	async fn python_stop(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+	) -> PodResult<()> {
 		unimplemented!()
 	}
-	async fn change_log(&self, _: &str, _: u64, _: u32) -> PodResult<ChangeLogChunk> {
+	async fn change_log(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: u64,
+		_: u32,
+	) -> PodResult<ChangeLogChunk> {
 		unimplemented!()
 	}
-	async fn viewer_heartbeat(&self, _: &str, _: &str) -> PodResult<()> {
+	async fn viewer_heartbeat(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+	) -> PodResult<()> {
 		unimplemented!()
 	}
-	async fn stop(&self, _: &str) -> PodResult<()> {
+	async fn stop(&self, _outside: &mut crate::OutsideTx, _: &str) -> PodResult<()> {
 		unimplemented!()
 	}
-	async fn delete(&self, _: &str) -> PodResult<()> {
+	async fn delete(&self, _outside: &mut crate::OutsideTx, _: &str) -> PodResult<()> {
 		unimplemented!()
 	}
 }
@@ -394,7 +511,7 @@ impl PodOperationRepository for Repository {
 	async fn load(&self, _: Uuid) -> Result<PodOperation> {
 		Ok(self.operation.lock().unwrap().clone())
 	}
-	async fn context(&self, _: &PodOperation) -> Result<PodContext> {
+	async fn context(&self, _: &mut crate::OutsideTx, _: &PodOperation) -> Result<PodContext> {
 		if let Some(error) = self.context_error.lock().unwrap().take() {
 			return Err(error);
 		}
@@ -402,6 +519,7 @@ impl PodOperationRepository for Repository {
 	}
 	async fn save(
 		&self,
+		_: &mut crate::OutsideTx,
 		_: Uuid,
 		expected: OperationState,
 		state: OperationState,
@@ -586,7 +704,7 @@ fn a_cell_in_a_restarted_interpreter_says_so_first() {
 	let output = STANDARD
 		.decode(result["preview_bytes"].as_str().unwrap())
 		.unwrap();
-	assert!(output.starts_with(b"[The Python session restarted"));
+	assert!(output.starts_with(b"Aidash notice [python_session_restarted]"));
 	assert!(output.ends_with(b"1\n"));
 }
 
@@ -609,6 +727,14 @@ fn a_failed_background_start_with_a_pending_stop_is_not_confirmed_ended() {
 	failed.stop_pending = Some(false);
 	let (_, result) = observe(&operation(SHELL, "running"), &failed, 1.0);
 	assert_eq!(result["termination_confirmed"], true);
+}
+
+async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<()> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::drive(outside, repository, id).await,
+	))
+	.await
 }
 
 #[tokio::test]
@@ -970,7 +1096,8 @@ async fn cancelling_stops_only_this_command_and_records_the_end() {
 #[tokio::test]
 async fn a_cancelling_command_of_a_revoked_run_ends_uncertain_instead_of_retrying() {
 	let (repository, runtime) = repository(operation(SHELL, "cancelling"));
-	*repository.context_error.lock().unwrap() = Some(Error::Forbidden);
+	*repository.context_error.lock().unwrap() =
+		Some(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 	drive(&repository, Uuid::from_u128(7)).await.unwrap();
 	assert!(runtime.calls().is_empty());
 	let saved = repository.operation.lock().unwrap().clone();
@@ -1191,6 +1318,45 @@ async fn a_submit_of_a_refused_id_ends_cancelled_without_effects() {
 	assert_eq!(saved.result["effects_may_have_occurred"], false);
 }
 
+/// #1822: a resend the Runner answers with `command_conflict` already reached
+/// it, so its record decides; without one the outcome is unknown, never "no
+/// effects".
+#[tokio::test]
+async fn a_conflicting_resend_follows_the_runners_record_or_ends_unverified() {
+	for record in [
+		Ok(reply("completed")),
+		Err(ExecutionPodError::Transport(Error::upstream(
+			crate::upstream::Service::Runner,
+			"call Runner",
+			"connection reset",
+		))),
+	] {
+		let mut pending = operation(SHELL, "submitted");
+		pending.result = json!({"dispatch_pending": true});
+		let (repository, runtime) = repository(pending);
+		runtime.reply(Err(ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::CommandConflict,
+			message: "Operation ID was already used for another command".into(),
+			call: None,
+		}));
+		let readable = record.is_ok();
+		runtime.reply(record);
+		drive(&repository, Uuid::from_u128(7)).await.unwrap();
+		assert_eq!(runtime.calls(), ["execute", "result"]);
+		let saved = repository.operation.lock().unwrap().clone();
+		assert!(saved.result.get("dispatch_pending").is_none());
+		assert_ne!(saved.result["effects_may_have_occurred"], false);
+		if readable {
+			assert_eq!(saved.state, "completed");
+			assert_eq!(saved.result["pod_status"], "completed");
+		} else {
+			assert_eq!(saved.state, "uncertain");
+			assert_eq!(saved.result["termination_confirmed"], false);
+			assert_eq!(saved.result["error"]["code"], "EXECUTION_UNVERIFIED");
+		}
+	}
+}
+
 #[tokio::test]
 async fn a_row_withdrawn_before_the_send_is_never_sent() {
 	let mut pending = operation(SHELL, "submitted");
@@ -1198,9 +1364,12 @@ async fn a_row_withdrawn_before_the_send_is_never_sent() {
 	let (repository, runtime) = repository(pending.clone());
 	repository.operation.lock().unwrap().state = OperationState::Cancelling;
 	let context = context(runtime.clone());
-	submit(&repository, &pending, &context, Dispatch::Resend)
-		.await
-		.unwrap();
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| submit(outside, &repository, &pending, &context, Dispatch::Resend).await,
+	))
+	.await
+	.unwrap();
 	assert!(runtime.requests.lock().unwrap().is_empty());
 }
 

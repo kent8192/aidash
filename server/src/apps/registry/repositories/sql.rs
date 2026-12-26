@@ -3,10 +3,12 @@
 use crate::apps::registry::models::{Definition, transaction_records};
 use aidash_application::{
 	Result,
-	ports::registry::{DefinitionLookup, DefinitionWriter},
+	ports::registry::{DefinitionLookup, DefinitionWriter, PrivateKnowledgeRead},
 };
-use aidash_domain::registry::Entry;
+use aidash_domain::registry::{Entry, knowledge::extraction::DocumentExtraction};
 use async_trait::async_trait;
+use reinhardt::db::backends::TransactionExecutor;
+use serde_json::Value;
 pub(crate) struct SqlScope<'a>(pub(crate) &'a mut crate::database::native::Transaction);
 #[async_trait]
 impl DefinitionLookup for SqlScope<'_> {
@@ -48,6 +50,31 @@ impl DefinitionLookup for SqlScope<'_> {
 	}
 	async fn tenant_secret_hosts(&mut self, name: &str) -> Result<Option<Vec<String>>> {
 		crate::apps::identity::repositories::tenant_secrets::active_hosts(&mut **self.0, name).await
+	}
+}
+/// Private Reference Documents read on a transaction the caller keeps open.
+pub(crate) struct KnowledgeScope<'a>(pub(crate) &'a mut dyn TransactionExecutor);
+#[async_trait]
+impl PrivateKnowledgeRead for KnowledgeScope<'_> {
+	async fn documents(&mut self, entry: &Entry) -> Result<Option<Value>> {
+		transaction_records::documents(self.0, entry)
+			.await
+			.map_err(Into::into)
+	}
+	async fn image_index(&mut self, entry: &Entry) -> Result<Option<Value>> {
+		transaction_records::image_index(self.0, entry)
+			.await
+			.map_err(Into::into)
+	}
+	async fn texts(&mut self, entry: &Entry) -> Result<Vec<(usize, String)>> {
+		transaction_records::texts(self.0, entry)
+			.await
+			.map_err(Into::into)
+	}
+	async fn extractions(&mut self, entry: &Entry) -> Result<Vec<(usize, DocumentExtraction)>> {
+		crate::apps::registry::models::extraction_records::read_in(self.0, entry)
+			.await
+			.map_err(Into::into)
 	}
 }
 #[async_trait]

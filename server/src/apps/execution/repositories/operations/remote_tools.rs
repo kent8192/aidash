@@ -58,7 +58,7 @@ pub(crate) async fn bounding_run(
 			None => break,
 			Some(creator) if creator == current => break,
 			Some(creator) if seen.insert(creator) => current = creator,
-			Some(_) => return Err(Error::Forbidden),
+			Some(_) => return Err(Error::Internal("the Run creator chain has a cycle".into())),
 		}
 	}
 	Ok(current)
@@ -100,7 +100,8 @@ pub(crate) async fn lists(
 	let request =
 		aidash_application::authorization::peer::tool_request::requested_tools(&description)
 			.map_err(Error::from)?;
-	let home = NodeAddress::parse(&admission.source_node).map_err(|_| Error::Forbidden)?;
+	let home = NodeAddress::parse(&admission.source_node)
+		.map_err(|_| Error::Internal("an admission has an unreadable source Node".into()))?;
 	let registration = crate::apps::identity::repositories::node_registrations::get(
 		&mut *tx,
 		&admission.tenant,
@@ -111,7 +112,9 @@ pub(crate) async fn lists(
 	let Some(registration) = registration else {
 		return match request {
 			None => Ok(None),
-			Some(_) => Err(Error::Forbidden),
+			Some(_) => Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			)),
 		};
 	};
 	let run_allowance: ToolList = match admission.run_tool_allowance {
@@ -170,7 +173,9 @@ pub(crate) async fn home_hosts(
 			.await?
 			.is_some_and(|row| !row.is_local(deployment));
 		return if remote {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::LocalRunOnly,
+			))
 		} else {
 			Ok(None)
 		};
@@ -190,11 +195,10 @@ mod tests {
 	use uuid::Uuid;
 
 	/// A Run in a Thread of its own.
-	async fn run(driver: &sqlx::PgPool, node: &str) -> (Uuid, Uuid) {
-		let scratch = fixture_scratch_space(driver, "acme", node, "reader").await;
+	async fn run(pool: &crate::database::native::Pool, node: &str) -> (Uuid, Uuid) {
+		use reinhardt::query::Expr;
+		let scratch = fixture_scratch_space(pool.fixture_driver(), "acme", node, "reader").await;
 		let (thread, task, run) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-		sqlx::query("INSERT INTO threads (id,tenant,node,title,revision,scratch_space_id,created_by) VALUES ($1,'acme',$2,'Fixture',1,$3,'reader')").bind(thread).bind(node).bind(scratch).execute(driver).await.unwrap();
-		sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Fixture','Fixture','COMPLETED',1,'reader')").bind(task).bind(thread).execute(driver).await.unwrap();
 		let pending = aidash_domain::run_state::encode(
 			&aidash_domain::run_state::RunState::Completed(
 				aidash_domain::run_state::TerminalState {},
@@ -202,28 +206,170 @@ mod tests {
 			&aidash_domain::run_state::RecoveryState::default(),
 		)
 		.unwrap();
-		sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,'aidash://origin-fixture','fixture','1.0.0','COMPLETED',$5,1)").bind(run).bind(task).bind(thread).bind(node).bind(pending).execute(driver).await.unwrap();
+		let mut tx = pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		crate::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Threads,
+			crate::database::lock_order::LockKey::Uuid(thread),
+			None,
+			|insert| {
+				insert
+					.columns([
+						"id",
+						"tenant",
+						"node",
+						"title",
+						"revision",
+						"scratch_space_id",
+						"created_by",
+					])
+					.values_panic([
+						Expr::value(thread),
+						Expr::value("acme"),
+						Expr::value(node),
+						Expr::value("Fixture"),
+						Expr::value(1_i64),
+						Expr::value(scratch),
+						Expr::value("reader"),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		crate::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Tasks,
+			crate::database::lock_order::LockKey::Uuid(task),
+			None,
+			|insert| {
+				insert
+					.columns([
+						"id",
+						"tenant",
+						"thread_id",
+						"title",
+						"description",
+						"status",
+						"revision",
+						"created_by",
+					])
+					.values_panic([
+						Expr::value(task),
+						Expr::value("acme"),
+						Expr::value(thread),
+						Expr::value("Fixture"),
+						Expr::value("Fixture"),
+						Expr::value("COMPLETED"),
+						Expr::value(1_i64),
+						Expr::value("reader"),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		crate::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			crate::database::lock_order::LockKey::Uuid(run),
+			None,
+			|insert| {
+				insert
+					.columns([
+						"id",
+						"tenant",
+						"task_id",
+						"thread_id",
+						"node",
+						"home_node",
+						"agent_id",
+						"agent_version",
+						"phase",
+						"pending",
+						"revision",
+					])
+					.values_panic([
+						Expr::value(run),
+						Expr::value("acme"),
+						Expr::value(task),
+						Expr::value(thread),
+						Expr::value(node),
+						Expr::value("aidash://origin-fixture"),
+						Expr::value("fixture"),
+						Expr::value("1.0.0"),
+						Expr::value("COMPLETED"),
+						Expr::value(pending),
+						Expr::value(1_i64),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 		(run, thread)
 	}
 
 	/// Makes `thread` a Subnode that the Run `creator` created.
-	async fn subnode(driver: &sqlx::PgPool, thread: Uuid, creator: Uuid) {
+	async fn subnode(pool: &crate::database::native::Pool, thread: Uuid, creator: Uuid) {
+		use reinhardt::query::{Expr, ExprTrait as _, Query};
 		let id = Uuid::new_v4();
-		sqlx::query(
-			"INSERT INTO subnodes (id, tenant, node, creator_run_id, creator_task_id, \
-			  creator_agent_id, creator_agent_version, leader_agent_id, leader_agent_version, \
-			  allowance, thread_id, title, state, created_at, creation_key, creation_fingerprint) \
-			 SELECT $1, tenant, node, id, task_id, agent_id, agent_version, agent_id, agent_version, \
-			  $2, $3, 'Cycle', 'active', now(), $1::text, $1::text \
-			 FROM task_executions WHERE id = $4",
+		let mut tx = pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		let source = Query::select()
+			.expr(Expr::value(id))
+			.column("tenant")
+			.column("node")
+			.column("id")
+			.column("task_id")
+			.column("agent_id")
+			.column("agent_version")
+			.column("agent_id")
+			.column("agent_version")
+			.expr(Expr::value(serde_json::json!({"tools":[],"secrets":[]})))
+			.expr(Expr::value(thread))
+			.expr(Expr::value("Cycle"))
+			.expr(Expr::value("active"))
+			.expr(Expr::current_timestamp())
+			.expr(Expr::value(id.to_string()))
+			.expr(Expr::value(id.to_string()))
+			.from("task_executions")
+			.and_where(Expr::col("id").eq(Expr::value(creator)))
+			.to_owned();
+		crate::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Subnodes,
+			crate::database::lock_order::LockKey::Uuid(id),
+			None,
+			|insert| {
+				insert
+					.columns([
+						"id",
+						"tenant",
+						"node",
+						"creator_run_id",
+						"creator_task_id",
+						"creator_agent_id",
+						"creator_agent_version",
+						"leader_agent_id",
+						"leader_agent_version",
+						"allowance",
+						"thread_id",
+						"title",
+						"state",
+						"created_at",
+						"creation_key",
+						"creation_fingerprint",
+					])
+					.from_subquery(source);
+			},
 		)
-		.bind(id)
-		.bind(serde_json::json!({"tools":[],"secrets":[]}))
-		.bind(thread)
-		.bind(creator)
-		.execute(driver)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
 	}
 
 	/// The walk up a member's creators refuses a cycle, which would otherwise
@@ -236,14 +382,13 @@ mod tests {
 		let database = database.await;
 		let scope = database.tenant("acme").await;
 		let pool = database.pool().await;
-		let driver = pool.fixture_driver().clone();
 		let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
-		let (own, own_thread) = run(&driver, &node).await;
-		subnode(&driver, own_thread, own).await;
-		let (first, first_thread) = run(&driver, &node).await;
-		let (second, second_thread) = run(&driver, &node).await;
-		subnode(&driver, first_thread, second).await;
-		subnode(&driver, second_thread, first).await;
+		let (own, own_thread) = run(&pool, &node).await;
+		subnode(&pool, own_thread, own).await;
+		let (first, first_thread) = run(&pool, &node).await;
+		let (second, second_thread) = run(&pool, &node).await;
+		subnode(&pool, first_thread, second).await;
+		subnode(&pool, second_thread, first).await;
 
 		// Act
 		let mut tx = database.begin_in(&scope).await;
@@ -258,7 +403,7 @@ mod tests {
 		assert_eq!(itself.unwrap(), own);
 		for refused in cycle {
 			assert!(
-				matches!(refused, Err(crate::Error::Forbidden)),
+				matches!(&refused, Err(error) if error.is_forbidden()),
 				"{refused:?}"
 			);
 		}

@@ -1,34 +1,71 @@
 //! Inspection discloses persisted diagnostics only after the current Run visibility decision.
 use crate::{
-	Error, Result,
+	Error, OutsideTx, Result,
 	ports::authorization::run_details::{
 		InspectionPage, RunDetails, RunDetailsRepository, RunDetailsScope,
 	},
 };
-use aidash_domain::RunInspection;
+use aidash_domain::ForbiddenReason;
+use aidash_domain::{RunInspection, context::lifecycle::JournalState};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 pub async fn inspect(
 	repository: &dyn RunDetailsRepository,
+	outside: &mut OutsideTx,
 	id: Uuid,
 	page: InspectionPage,
 ) -> Result<RunDetails> {
-	let mut scope = repository.begin().await?;
-	let result = inspect_in(scope.as_mut(), id, page).await;
-	scope.finish(result).await
+	let slot = Arc::new(Mutex::new(None::<RunDetails>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_scope(
+			outside,
+			Box::new(move |scope, _within| {
+				Box::pin(async move {
+					let details = inspect_in(scope, id, page).await?;
+					*slot_for_work.lock().expect("run details slot") = Some(details);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("run details slot")
+		.take()
+		.ok_or_else(|| Error::Internal("run details scope lost its result".into()))
 }
 /// The same visibility decision as [`inspect`], without reading the Run's
 /// persisted diagnostics. A missing or invisible Run is `Forbidden`.
-pub async fn visible(repository: &dyn RunDetailsRepository, id: Uuid) -> Result<RunInspection> {
-	let mut scope = repository.begin().await?;
-	let result = visible_in(scope.as_mut(), id).await;
-	scope.finish_visible(result).await
+pub async fn visible(
+	repository: &dyn RunDetailsRepository,
+	outside: &mut OutsideTx,
+	id: Uuid,
+) -> Result<RunInspection> {
+	let slot = Arc::new(Mutex::new(None::<RunInspection>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_scope(
+			outside,
+			Box::new(move |scope, _within| {
+				Box::pin(async move {
+					let run = visible_in(scope, id).await?;
+					*slot_for_work.lock().expect("run visibility slot") = Some(run);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("run visibility slot")
+		.take()
+		.ok_or_else(|| Error::Internal("run visibility scope lost its run".into()))
 }
 pub async fn visible_in(scope: &mut dyn RunDetailsScope, id: Uuid) -> Result<RunInspection> {
 	let run = in_thread(scope, id).await?;
 	scope.prepare_visible(std::slice::from_ref(&run)).await?;
 	if !scope.run_visible(&run).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 	}
 	Ok(run)
 }
@@ -72,13 +109,13 @@ pub async fn visible_many_counted_in(
 	for (thread_id, runs) in local {
 		let thread = match scope.thread(thread_id).await {
 			Ok(thread) => thread,
-			Err(Error::Forbidden) => continue,
+			Err(Error::ForbiddenBecause(_)) => continue,
 			Err(error) => return Err(error),
 		};
 		scope.set_context(thread.attributes.clone());
 		match scope.require(&thread, "thread.read").await {
 			Ok(()) => {}
-			Err(Error::Forbidden) => continue,
+			Err(Error::ForbiddenBecause(_)) => continue,
 			Err(error) => return Err(error),
 		}
 		decide_prepared(scope, runs, &mut visible, &mut silent).await?;
@@ -98,12 +135,12 @@ async fn decide_prepared(
 	match scope.prepare_visible(&runs).await {
 		Ok(()) => {}
 		// The batch read refused as a whole: decide each Run on its own.
-		Err(Error::Forbidden) => {
+		Err(Error::ForbiddenBecause(_)) => {
 			for run in runs {
 				let id = run.id;
 				match scope.prepare_visible(std::slice::from_ref(&run)).await {
 					Ok(()) => {}
-					Err(Error::Forbidden) => continue,
+					Err(Error::ForbiddenBecause(_)) => continue,
 					Err(error) => return Err(error),
 				}
 				if decide(scope, &run, silent).await? {
@@ -129,7 +166,7 @@ async fn decide(
 	scope.begin_run_check();
 	let visible = match scope.run_visible(run).await {
 		Ok(visible) => visible,
-		Err(Error::Forbidden) => false,
+		Err(Error::ForbiddenBecause(_)) => false,
 		Err(error) => return Err(error),
 	};
 	if let (false, Some(node)) = (visible, scope.take_run_silence()) {
@@ -138,7 +175,10 @@ async fn decide(
 	Ok(visible)
 }
 async fn in_thread(scope: &mut dyn RunDetailsScope, id: Uuid) -> Result<RunInspection> {
-	let raw = scope.run(id).await?.ok_or(Error::Forbidden)?;
+	let raw = scope
+		.run(id)
+		.await?
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	let run = raw.inspect();
 	if run.is_local(scope.node_id()) {
 		let thread = scope.thread(run.thread_id).await?;
@@ -154,10 +194,10 @@ pub async fn inspect_in(
 ) -> Result<RunDetails> {
 	let mut run = in_thread(scope, id).await?;
 	if !scope.run_visible(&run).await? {
-		return Err(scope
-			.run_reads_block(&run)
-			.await?
-			.map_or(Error::Forbidden, Error::RunHidden));
+		return Err(scope.run_reads_block(&run).await?.map_or(
+			Error::ForbiddenBecause(ForbiddenReason::NotVisible),
+			Error::RunHidden,
+		));
 	}
 	// Offered only to a local caller who may decline it, decided without recording a denial.
 	let offered = run.declinable_call.take();
@@ -172,7 +212,26 @@ pub async fn inspect_in(
 		_ => None,
 	};
 	let offset = page.offset;
-	let invocations = scope.invocations(id, offset).await?;
+	let journal_state = scope.journal_state(id).await?;
+	let erased = journal_state == Some(JournalState::Erased);
+	if erased {
+		// The erasure still redacts these copies after its read fence.
+		run.context = None;
+		run.state = None;
+		run.state_error = None;
+		run.recovery = None;
+		run.metadata.causes.erase();
+	}
+	let invocations = if erased {
+		vec![]
+	} else {
+		scope.invocations(id, offset).await?
+	};
+	let provider_tool_activity = if journal_state.is_some() {
+		vec![]
+	} else {
+		scope.provider_tool_activity(id, offset).await?
+	};
 	let memory = scope.memory(&run.metadata).await?;
 	// Media input routes depend on the executable Binding snapshot.
 	let media_input_routes = if run.context.is_some() {
@@ -180,9 +239,18 @@ pub async fn inspect_in(
 	} else {
 		Vec::new()
 	};
+	let (intervention, intervention_detail) = scope
+		.intervention(id, run.is_local(scope.node_id()))
+		.await?
+		.map_or((None, None), |(summary, detail)| {
+			(Some(summary), detail.filter(|_| !erased))
+		});
 	Ok(RunDetails {
+		intervention,
+		intervention_detail,
 		memory_notice_received: scope.memory_notice_received(id).await?,
-		provider_tool_activity: scope.provider_tool_activity(id, offset).await?,
+		journal_state,
+		provider_tool_activity,
 		egress_requests: scope.egress_requests(id, offset).await?,
 		egress_waits: scope.egress_waits(&run.metadata, offset).await?,
 		stints: scope.stints(id, &page).await?,

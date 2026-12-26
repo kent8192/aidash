@@ -1,5 +1,6 @@
 //! Ports for the internal streaming gateway; authority and counters stay durable.
 use crate::{Result, tenant_secrets::SecretRoute};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::egress::ExternalService;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -86,7 +87,7 @@ impl DebitRefusal {
 				Some(Self::Inactive)
 			}
 			Error::Refused(code) if code == "egress_budget_exhausted" => Some(Self::ScopeBudget),
-			Error::Forbidden | Error::Unauthorized | Error::AuthorityRefused(_) => {
+			Error::ForbiddenBecause(_) | Error::Unauthorized | Error::AuthorityRefused(_) => {
 				Some(Self::Forbidden)
 			}
 			_ => None,
@@ -241,6 +242,8 @@ pub trait ScopeAuthority: Send + Sync {
 /// all gateway instances. Debits are made before bytes
 /// leave the gateway and may be reserved in batches; unused reservations must be
 /// returned on completion. Each debit is associated with its UTC day.
+/// A gateway task polls several of these calls and of its [`Meter`]s at once, so
+/// an implementation that opens a transaction opens it on a task of its own.
 #[async_trait]
 pub trait EgressScopes: Send + Sync {
 	async fn resolve(&self, credential: &str) -> Result<ScopeSettings>;
@@ -311,7 +314,7 @@ pub trait EgressScopes: Send + Sync {
 		_method: &str,
 		_path: &str,
 	) -> Result<ExternalAgentGatewayAdmission> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	}
 	/// Recheck whether the `external_agent_delegate` operation is still active during a stream.
 	async fn external_agent_gateway_active(

@@ -158,37 +158,40 @@ impl TestEnv {
 		let home_node = format!("{}/{}", self.store.deployment, self.node);
 		let context = serde_json::to_value(aidash_domain::context::Context::default()).unwrap();
 		let mut tx = self.store.pool.begin(&self.scope).await.unwrap();
-		crate::database::native::query(
-			&Query::insert()
-				.into_table(Alias::new("task_executions"))
-				.columns(
-					[
-						"id",
-						"tenant",
-						"task_id",
-						"thread_id",
-						"home_node",
-						"node",
-						"agent_id",
-						"agent_version",
-						"context",
-					]
-					.map(Alias::new),
-				)
-				.values_panic::<_, reinhardt::query::Value>([
-					run_id.into(),
-					"acme".into(),
-					task.id.into(),
-					thread_id.into(),
-					home_node.into(),
-					self.node.as_str().into(),
-					agent_id.into(),
-					"1.0.0".into(),
-					context.into(),
-				])
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			crate::database::lock_order::LockKey::Uuid(run_id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"task_id",
+							"thread_id",
+							"home_node",
+							"node",
+							"agent_id",
+							"agent_version",
+							"context",
+						]
+						.map(Alias::new),
+					)
+					.values_panic::<_, reinhardt::query::Value>([
+						run_id.into(),
+						"acme".into(),
+						task.id.into(),
+						thread_id.into(),
+						home_node.into(),
+						self.node.as_str().into(),
+						agent_id.into(),
+						"1.0.0".into(),
+						context.into(),
+					]);
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 		tx.commit().await.unwrap();
@@ -279,11 +282,14 @@ impl TestEnv {
 		let mut blob_insert = Query::insert();
 		blob_insert
 			.into_table(Alias::new("core_blobs"))
-			.columns(["tenant", "digest", "size"].map(Alias::new))
+			.columns(["tenant", "digest", "size", "storage_generation"].map(Alias::new))
 			.values_panic::<_, reinhardt::query::Value>([
 				"acme".into(),
 				hash.clone().into(),
 				(bytes.len() as i64).into(),
+				aidash_application::ports::blob_store::StorageGeneration::UNFENCED
+					.get()
+					.into(),
 			])
 			.on_conflict(
 				reinhardt::query::OnConflict::columns(["tenant", "digest"].map(Alias::new))
@@ -687,34 +693,41 @@ async fn item_record_collects_strictly_for_target_run_without_creator_read_depen
 	)
 	.await;
 
-	env.store
-		.record_outside_version(
-			&env.scope,
-			&target_run,
-			&format!("{}:0:0", target_run.id),
-			&OutsideVersion {
-				system: "github".into(),
-				item: "target-pr".into(),
-				version: "1".into(),
-				url: None,
-			},
-		)
-		.await
-		.unwrap();
-	env.store
-		.record_outside_version(
-			&env.scope,
-			&sibling_run,
-			&format!("{}:0:0", sibling_run.id),
-			&OutsideVersion {
-				system: "github".into(),
-				item: "sibling-pr".into(),
-				version: "2".into(),
-				url: None,
-			},
-		)
-		.await
-		.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			env.store
+				.record_outside_version(
+					outside,
+					&env.scope,
+					&target_run,
+					&format!("{}:0:0", target_run.id),
+					&OutsideVersion {
+						system: "github".into(),
+						item: "target-pr".into(),
+						version: "1".into(),
+						url: None,
+					},
+				)
+				.await
+				.unwrap();
+			env.store
+				.record_outside_version(
+					outside,
+					&env.scope,
+					&sibling_run,
+					&format!("{}:0:0", sibling_run.id),
+					&OutsideVersion {
+						system: "github".into(),
+						item: "sibling-pr".into(),
+						version: "2".into(),
+						url: None,
+					},
+				)
+				.await
+				.unwrap();
+		},
+	))
+	.await;
 
 	let target_sender = target_run.executor_subject(env.store.deployment.as_str());
 	let sibling_sender = sibling_run.executor_subject(env.store.deployment.as_str());
@@ -960,7 +973,7 @@ async fn item_record_rechecks_file_and_attachment_visibility_and_forbids_unautho
 	let mut bob_access = Access::begin(&env.store, &env.bob).await.unwrap();
 	let denied_drive = item_record(&env.store, &env.scope, &mut bob_access, &run, &[]).await;
 	let denied_drive = bob_access.finish(denied_drive).await;
-	assert!(matches!(denied_drive, Err(Error::Forbidden)));
+	assert!(matches!(&denied_drive, Err(error) if error.is_forbidden()));
 
 	// Alice can read her own private Drive file.
 	let mut alice_access = Access::begin(&env.store, &env.alice).await.unwrap();
@@ -975,7 +988,7 @@ async fn item_record_rechecks_file_and_attachment_visibility_and_forbids_unautho
 	let mut alice_access = Access::begin(&env.store, &env.alice).await.unwrap();
 	let wrong_tenant = item_record(&env.store, &other_scope, &mut alice_access, &run, &[]).await;
 	let wrong_tenant = alice_access.finish(wrong_tenant).await;
-	assert!(matches!(wrong_tenant, Err(Error::Forbidden)));
+	assert!(matches!(&wrong_tenant, Err(error) if error.is_forbidden()));
 
 	// Case 3: Denied message.read forbids run attachment collection.
 	let run_msg = env
@@ -1012,7 +1025,7 @@ async fn item_record_rechecks_file_and_attachment_visibility_and_forbids_unautho
 	let denied_attachment =
 		item_record(&env.store, &env.scope, &mut bob_access, &run_msg, &[]).await;
 	let denied_attachment = bob_access.finish(denied_attachment).await;
-	assert!(matches!(denied_attachment, Err(Error::Forbidden)));
+	assert!(matches!(&denied_attachment, Err(error) if error.is_forbidden()));
 
 	// Case 4: Denied file.read on Working Area forbids command collection.
 	let area_id = env.create_area(&run_msg, "alice").await;
@@ -1058,5 +1071,5 @@ async fn item_record_rechecks_file_and_attachment_visibility_and_forbids_unautho
 	)
 	.await;
 	let denied_commands = alice_area_denied.finish(denied_commands).await;
-	assert!(matches!(denied_commands, Err(Error::Forbidden)));
+	assert!(matches!(&denied_commands, Err(error) if error.is_forbidden()));
 }

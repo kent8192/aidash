@@ -2,14 +2,16 @@
 //! (#763). Both the local route and a receiver's peer route end here.
 use super::Store;
 use crate::apps::execution::models::event_records;
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result};
 use aidash_domain::invocation::{InvocationEvent, InvocationState};
 use aidash_domain::{
 	RawRun, RunControl, RunControlAction, RunInspection,
+	agent_result::{AgentReply, AgentResult},
 	run_state::{DeclinedCall, PausedCall, RunState, StandingDecline, decode},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	SimpleExpr,
 };
 use serde_json::json;
@@ -37,18 +39,26 @@ impl Store {
 		let id = raw.metadata.id;
 		let key = paused.key.as_str();
 		// Only a call that certainly did not run: no row, or a row a refusal left `REFUSED`.
-		let status: Option<InvocationState> = crate::database::native::query_scalar(
-			&Query::select()
-				.column(Alias::new("status"))
-				.from(Alias::new("invocations"))
-				.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(id)))
-				.and_where(Expr::col(Alias::new("idempotency_key")).eq(Expr::value(key)))
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
+		let mut status_query = Query::select();
+		status_query
+			.column(Alias::new("status"))
+			.from(Alias::new("invocations"))
+			.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(id)))
+			.and_where(Expr::col(Alias::new("idempotency_key")).eq(Expr::value(key)));
+		let status: Option<InvocationState> = lock_order::scalar_optional(
+			tx.as_mut(),
+			LockResource::Invocations,
+			vec![LockKey::Text(format!("{id}:{key}"))],
+			LockMode::Update,
+			None,
+			status_query,
 		)
-		.scalar_optional(&mut *tx)
 		.await?;
-		let result = json!({"error": paused.kind.declined_sentence()});
+		let result = AgentReply::new(
+			AgentResult::rejected(&paused.kind),
+			std::time::Duration::ZERO,
+		)
+		.stored()?;
 		let thread = raw
 			.metadata
 			.is_local(self.deployment.as_str())
@@ -174,16 +184,23 @@ impl Store {
 		by: &str,
 		rest_of_run: bool,
 	) -> Result<Declined> {
-		let raw: RawRun = aidash_server::database::query_as(
-			&Query::select()
-				.column(reinhardt::query::ColumnRef::Asterisk)
-				.from(Alias::new("task_executions"))
-				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
+		let mut run_query = Query::select();
+		run_query
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)));
+		let raw: RawRun = lock_order::query_optional(
+			tx.as_mut(),
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(id)],
+			LockMode::Update,
+			None,
+			run_query,
+			None,
 		)
-		.fetch_optional(&mut *tx)
 		.await?
+		.map(|row| crate::database::Record::decode(&row))
+		.transpose()?
 		.ok_or_else(|| Error::NotFound("run not found".into()))?;
 		if raw.metadata.control != RunControl::Paused || raw.metadata.phase.is_terminal() {
 			return Err(not_paused_on_call());
@@ -243,14 +260,18 @@ impl Store {
 			"standing_declines".into(),
 			serde_json::to_value(&standing_declines)?,
 		);
-		crate::database::native::query(
-			&Query::update()
-				.table(Alias::new("task_executions"))
-				.value_expr(Alias::new("pending"), Expr::value(pending))
-				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-				.to_string(PostgresQueryBuilder),
+		lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(id)],
+			LockMode::NoKeyUpdate,
+			false,
+			|update| {
+				update
+					.value_expr(Alias::new("pending"), Expr::value(pending))
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)));
+			},
 		)
-		.execute(&mut *tx)
 		.await?;
 		// Never the action, never the Home's person.
 		event_records::append_run(
@@ -285,16 +306,21 @@ impl Store {
 		worker: Uuid,
 		paused: &PausedCall,
 	) -> Result<bool> {
-		let raw: RawRun = aidash_server::database::query_as(
-			&Query::select()
-				.column(reinhardt::query::ColumnRef::Asterisk)
-				.from(Alias::new("task_executions"))
-				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
+		let mut run_query = Query::select();
+		run_query
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)));
+		let raw_row = lock_order::query_one(
+			tx.as_mut(),
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(id)],
+			LockMode::Update,
+			None,
+			run_query,
 		)
-		.fetch_one(&mut **tx)
 		.await?;
+		let raw: RawRun = crate::database::Record::decode(&raw_row)?;
 		if raw.metadata.control != RunControl::Active {
 			return Ok(false);
 		}
@@ -316,26 +342,29 @@ impl Store {
 			kind: paused.kind,
 		});
 		let pending = aidash_domain::run_state::encode(&state, &recovery)?;
-		let changed = crate::database::native::query(
-			&Query::update()
-				.table(Alias::new("task_executions"))
-				.value_expr(Alias::new("pending"), Expr::value(pending))
-				.value(Alias::new("lease_owner"), Option::<Uuid>::None)
-				.value_expr(
-					Alias::new("revision"),
-					Expr::col(Alias::new("revision")).add(Expr::value(1)),
-				)
-				.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-				.and_where(Expr::col(Alias::new("lease_owner")).eq(Expr::value(worker)))
-				.and_where(crate::apps::execution::models::RunLease::live(
-					"task_executions",
-				))
-				.to_string(PostgresQueryBuilder),
+		let changed = lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(id)],
+			LockMode::NoKeyUpdate,
+			false,
+			|update| {
+				update
+					.value_expr(Alias::new("pending"), Expr::value(pending))
+					.value(Alias::new("lease_owner"), Option::<Uuid>::None)
+					.value_expr(
+						Alias::new("revision"),
+						Expr::col(Alias::new("revision")).add(Expr::value(1)),
+					)
+					.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+					.and_where(Expr::col(Alias::new("lease_owner")).eq(Expr::value(worker)))
+					.and_where(crate::apps::execution::models::RunLease::live(
+						"task_executions",
+					));
+			},
 		)
-		.execute(&mut **tx)
-		.await?
-		.rows_affected();
+		.await?;
 		if changed == 0 {
 			return Err(Error::Conflict("worker lease lost".into()));
 		}
