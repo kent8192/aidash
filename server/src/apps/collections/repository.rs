@@ -2469,7 +2469,7 @@ mod unique_key_size_tests {
 
 	#[test]
 	fn unique_index_counts_encoded_bytes_and_scope() {
-		let value = json!("界".repeat(832));
+		let value = json!("界".repeat(831) + "a");
 		assert!(checked_unique_key("a", "b", &value).is_ok());
 		assert!(checked_unique_key("aa", "bb", &value).is_err());
 		assert!(matches!(
