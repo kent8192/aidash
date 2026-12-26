@@ -15,6 +15,10 @@ pub mod service;
 pub mod tools;
 pub mod urls;
 
+fn framework(error: impl Into<reinhardt::core::exception::Error>) -> crate::Error {
+	crate::Error::from(error.into())
+}
+
 #[cfg(test)]
 mod aidash_data_tests;
 #[cfg(test)]

@@ -11,6 +11,7 @@
 //! 5. Run Read dependency recording when executed under a Run (`scope.run_id`),
 //!    including `drive_run_reads` (projected as `"drive_file"` by `AuthorizationRunRead::for_run`).
 use super::aidash_audit::{AppSource, record_app_read, record_run_aidash_read, record_source};
+use super::framework;
 use super::service::open_app_access;
 use crate::{
 	Error, Result,
@@ -70,10 +71,6 @@ use uuid::Uuid;
 /// The GraphQL transport also enforces MAX_VALUE_BYTES on the encoded result.
 pub(super) const MAX_METADATA_PAGE: usize = 1000;
 const HISTORY_BATCH: usize = DEFAULT_PAGE_LIMIT;
-
-fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
-	Error::from(error.into())
-}
 
 /// Persists a denial row in an isolated transaction so caller rollback never drops it (#1866 d15).
 #[allow(clippy::too_many_arguments)]
@@ -3239,6 +3236,43 @@ pub async fn load_run_for_version(
 	}
 }
 
+pub(super) async fn require_drive_scope(
+	store: &Store,
+	access: Access,
+	scope: &AppCallerScope,
+	node: &NodeName,
+) -> Result<Access> {
+	let reason = if scope.require_aidash(AidashDataKind::Drive).is_err() {
+		"undeclared_effect"
+	} else if scope.require_node(node).is_err() {
+		"placement_scope"
+	} else {
+		return Ok(access);
+	};
+	let tenant = access.identity.tenant.clone();
+	let subject = access.identity.subject.clone();
+	let policy_revision = access.snapshot.revision;
+	let _ = access
+		.finish::<()>(Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		)))
+		.await;
+	audit_denial(
+		store,
+		&tenant,
+		policy_revision,
+		&subject,
+		scope.app_version_id,
+		AidashDataKind::Drive.as_str(),
+		node.as_str(),
+		reason,
+	)
+	.await;
+	Err(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))
+}
+
 /// Resolves exact Drive Versions referenced in a Record Version's evidence list (#1866 d11).
 /// Queries `drive_versions JOIN drives` directly by ID (no 100-version cap and no cross-Drive collision).
 /// Refuses with `Error::ForbiddenBecause` if `aidash:drive` is undeclared (Decision 6).
@@ -3251,52 +3285,11 @@ pub async fn load_evidence_drive_versions(
 ) -> Result<Vec<AidashDriveVersionItem>> {
 	let node_name = NodeName::parse(node)?;
 	let caller_run_id = scope.run_id;
-	let mut access = open_app_access(&f.store, identity).await?;
+	let access = open_app_access(&f.store, identity).await?;
+	let mut access = require_drive_scope(&f.store, access, scope, &node_name).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let policy_revision = access.snapshot.revision;
-	if scope.require_aidash(AidashDataKind::Drive).is_err() {
-		let _ = access
-			.finish::<()>(Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::NotGranted,
-			)))
-			.await;
-		audit_denial(
-			&f.store,
-			&tenant,
-			policy_revision,
-			&subject,
-			scope.app_version_id,
-			AidashDataKind::Drive.as_str(),
-			node_name.as_str(),
-			"undeclared_effect",
-		)
-		.await;
-		return Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::NotGranted,
-		));
-	}
-	if scope.require_node(&node_name).is_err() {
-		let _ = access
-			.finish::<()>(Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::NotGranted,
-			)))
-			.await;
-		audit_denial(
-			&f.store,
-			&tenant,
-			policy_revision,
-			&subject,
-			scope.app_version_id,
-			AidashDataKind::Drive.as_str(),
-			node_name.as_str(),
-			"placement_scope",
-		)
-		.await;
-		return Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::NotGranted,
-		));
-	}
 	let ids: Vec<Uuid> = evidence
 		.iter()
 		.filter_map(|e| match e {
