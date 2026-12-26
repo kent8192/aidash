@@ -1708,43 +1708,19 @@ impl Store {
 						])
 						.from_subquery(
 							reinhardt::query::Query::select()
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_2.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_3.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_4.to_owned()).into()],
-								))
+								.expr(Expr::value(query_bind_1.to_owned()))
+								.expr(Expr::value(query_bind_2.to_owned()))
+								.expr(Expr::value(query_bind_3.to_owned()))
+								.expr(Expr::value(query_bind_4.to_owned()))
 								.expr(Expr::value(goal.clone()))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_5.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_6.to_owned()).into()],
-								))
+								.expr(Expr::value(query_bind_5.to_owned()))
+								.expr(Expr::value(query_bind_6.to_owned()))
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
 									vec![crate::database::uuid_array(query_bind_7.to_owned())],
 								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_8.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_9.to_owned()).into()],
-								))
+								.expr(Expr::value(query_bind_8.to_owned()))
+								.expr(Expr::value(query_bind_9.to_owned()))
 								.expr(Expr::value(duty_id))
 								.expr(Expr::value(started_by_duty))
 								.expr(Expr::value(task_model))
@@ -1878,6 +1854,72 @@ impl Store {
 			.await?;
 		Ok((aidash_domain::nodes::NodeName::parse(&name)?, tenant))
 	}
+	async fn publish_claimed_task(
+		tx: &mut crate::database::native::Transaction,
+		claimed: &Task,
+		run_id: Uuid,
+	) -> Result<()> {
+		use crate::apps::identity::services::run_inputs;
+		use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
+		let producer: Option<Uuid> = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("source_run_id"))
+				.from(Alias::new("authorization_task_origins"))
+				.and_where(Expr::col("task_id").eq(Expr::value(claimed.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **tx)
+		.await?;
+		let work_queue_item: Option<Uuid> = crate::database::native::query_scalar::<Option<Uuid>>(
+			&Query::select()
+				.column(Alias::new("work_queue_item_task_id"))
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("id").eq(Expr::value(claimed.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **tx)
+		.await?
+		.flatten();
+		let subnode_handoff_id: Option<Uuid> = if let Some(giver) = producer {
+			crate::database::native::query_scalar(
+				&Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("subnodes"))
+					.and_where(Expr::col("thread_id").eq(Expr::value(claimed.thread_id)))
+					.and_where(Expr::col("creator_run_id").eq(Expr::value(giver)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **tx)
+			.await?
+		} else {
+			None
+		};
+		let (audience, subnode_handoff) = match subnode_handoff_id {
+			Some(subnode_id) => (
+				match work_queue_item {
+					Some(item) => Audience::Item(item),
+					None => Audience::Subnode(subnode_id),
+				},
+				true,
+			),
+			None => (Audience::Run(run_id), false),
+		};
+		run_inputs::publish(
+			&mut **tx,
+			claimed.thread_id,
+			&Publication {
+				content: Content::new(ContentKind::Task, claimed.id),
+				producer,
+				audience,
+				subnode_handoff,
+			},
+		)
+		.await?;
+		let audiences = run_inputs::audiences_of(&mut **tx, run_id).await?;
+		run_inputs::admit(&mut **tx, run_id, &audiences).await?;
+		Ok(())
+	}
+
 	pub(crate) async fn claim_in(
 		&self,
 		tx: &mut crate::database::native::Transaction,
@@ -2219,69 +2261,7 @@ impl Store {
 				)
 				.await?;
 			}
-			{
-				use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
-				let producer: Option<Uuid> = crate::database::native::query_scalar(
-					&Query::select()
-						.column(Alias::new("source_run_id"))
-						.from(Alias::new("authorization_task_origins"))
-						.and_where(Expr::col("task_id").eq(Expr::value(claimed.id)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **tx)
-				.await?;
-				let work_queue_item: Option<Uuid> =
-					crate::database::native::query_scalar::<Option<Uuid>>(
-						&Query::select()
-							.column(Alias::new("work_queue_item_task_id"))
-							.from(Alias::new("tasks"))
-							.and_where(Expr::col("id").eq(Expr::value(claimed.id)))
-							.to_string(PostgresQueryBuilder),
-					)
-					.scalar_optional(&mut **tx)
-					.await?
-					.flatten();
-				let subnode_handoff_id: Option<Uuid> = if let Some(giver) = producer {
-					crate::database::native::query_scalar(
-						&Query::select()
-							.column(Alias::new("id"))
-							.from(Alias::new("subnodes"))
-							.and_where(Expr::col("thread_id").eq(Expr::value(claimed.thread_id)))
-							.and_where(Expr::col("creator_run_id").eq(Expr::value(giver)))
-							.to_string(PostgresQueryBuilder),
-					)
-					.scalar_optional(&mut **tx)
-					.await?
-				} else {
-					None
-				};
-				let (audience, subnode_handoff) = match subnode_handoff_id {
-					Some(subnode_id) => (
-						match work_queue_item {
-							Some(item) => Audience::Item(item),
-							None => Audience::Subnode(subnode_id),
-						},
-						true,
-					),
-					None => (Audience::Run(run_id), false),
-				};
-				crate::apps::identity::services::run_inputs::publish(
-					&mut **tx,
-					claimed.thread_id,
-					&Publication {
-						content: Content::new(ContentKind::Task, claimed.id),
-						producer,
-						audience,
-						subnode_handoff,
-					},
-				)
-				.await?;
-				let audiences =
-					crate::apps::identity::services::run_inputs::audiences_of(&mut **tx, run_id)
-						.await?;
-				crate::apps::identity::services::run_inputs::admit(&mut **tx, run_id, &audiences)
-					.await?;
-			}
+			Self::publish_claimed_task(tx, &claimed, run_id).await?;
 			Some(ClaimFinalization {
 				run_id,
 				binding_snapshot: context
@@ -2529,69 +2509,7 @@ impl Store {
 			&aidash_domain::registry::EntityRef::from(entry),
 		)
 		.await?;
-		{
-			use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
-			let producer: Option<Uuid> = crate::database::native::query_scalar(
-				&Query::select()
-					.column(Alias::new("source_run_id"))
-					.from(Alias::new("authorization_task_origins"))
-					.and_where(Expr::col("task_id").eq(Expr::value(claimed.id)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut **tx)
-			.await?;
-			let work_queue_item: Option<Uuid> =
-				crate::database::native::query_scalar::<Option<Uuid>>(
-					&Query::select()
-						.column(Alias::new("work_queue_item_task_id"))
-						.from(Alias::new("tasks"))
-						.and_where(Expr::col("id").eq(Expr::value(claimed.id)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **tx)
-				.await?
-				.flatten();
-			let subnode_handoff_id: Option<Uuid> = if let Some(giver) = producer {
-				crate::database::native::query_scalar(
-					&Query::select()
-						.column(Alias::new("id"))
-						.from(Alias::new("subnodes"))
-						.and_where(Expr::col("thread_id").eq(Expr::value(claimed.thread_id)))
-						.and_where(Expr::col("creator_run_id").eq(Expr::value(giver)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **tx)
-				.await?
-			} else {
-				None
-			};
-			let (audience, subnode_handoff) = match subnode_handoff_id {
-				Some(subnode_id) => (
-					match work_queue_item {
-						Some(item) => Audience::Item(item),
-						None => Audience::Subnode(subnode_id),
-					},
-					true,
-				),
-				None => (Audience::Run(run_id), false),
-			};
-			crate::apps::identity::services::run_inputs::publish(
-				&mut **tx,
-				claimed.thread_id,
-				&Publication {
-					content: Content::new(ContentKind::Task, claimed.id),
-					producer,
-					audience,
-					subnode_handoff,
-				},
-			)
-			.await?;
-			let audiences =
-				crate::apps::identity::services::run_inputs::audiences_of(&mut **tx, run_id)
-					.await?;
-			crate::apps::identity::services::run_inputs::admit(&mut **tx, run_id, &audiences)
-				.await?;
-		}
+		Self::publish_claimed_task(tx, &claimed, run_id).await?;
 		// Inbox heads rank above every row this claim locked before (ADR 0256).
 		finalization::run_inboxes(tx, claimed.id).await?;
 		self.event(tx, Some(claimed.thread_id), "task.claimed", json!(claimed))
@@ -5382,11 +5300,6 @@ impl Store {
 		if effects.detach_outages {
 			super::outages::detach(tx.as_mut(), saved.id).await?;
 		}
-		if effects.accept_sources
-			&& let Some(worker) = worker
-		{
-			super::source_delivery::accept(self, tx, &saved, worker).await?;
-		}
 		super::context_journal::append(tx, run.id, &safe_context, saved.phase().is_terminal())
 			.await?;
 		let closed = match effects.inference_close {
@@ -6158,7 +6071,7 @@ tx.as_mut(),
 				.await?
 			};
 			let raw: RawRun = crate::database::Record::decode(&raw_row)?;
-			resumed_pending = raw.resumed_pending_with_recompaction(manual_recompaction)?;
+			resumed_pending = raw.resumed_pending(manual_recompaction)?;
 			if manual_recompaction.is_some() && resumed_pending.is_none() {
 				return Err(Error::Conflict(
 					"run is not paused for manual recompaction".into(),
@@ -7098,27 +7011,12 @@ tx.as_mut(),
 					])
 					.from_subquery(
 						reinhardt::query::Query::select()
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()]
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_2.to_owned()).into()]
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_3.to_owned()).into()]
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_4.to_owned()).into()]
-							))
+							.expr(Expr::value(query_bind_1.to_owned()))
+							.expr(Expr::value(query_bind_2.to_owned()))
+							.expr(Expr::value(query_bind_3.to_owned()))
+							.expr(Expr::value(query_bind_4.to_owned()))
 							.expr(reinhardt::query::Expr::cust("'STARTED'"))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_5.to_owned()).into()]
-							))
+							.expr(Expr::value(query_bind_5.to_owned()))
 							.expr(crate::database::scope::tenant_of(
 								"task_executions",
 								"id",
@@ -8035,22 +7933,10 @@ tx.as_mut(),
 						])
 						.from_subquery(
 							reinhardt::query::Query::select()
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_2.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_3.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_4.to_owned()).into()],
-								))
+								.expr(Expr::value(query_bind_1.to_owned()))
+								.expr(Expr::value(query_bind_2.to_owned()))
+								.expr(Expr::value(query_bind_3.to_owned()))
+								.expr(Expr::value(query_bind_4.to_owned()))
 								.expr(if terminal {
 									reinhardt::query::Expr::cust("NULL")
 								} else {
@@ -8871,30 +8757,12 @@ impl Store {
 					])
 					.from_subquery(
 						reinhardt::query::Query::select()
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_2.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_3.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_4.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_5.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_6.to_owned()).into()],
-							))
+							.expr(Expr::value(query_bind_1.to_owned()))
+							.expr(Expr::value(query_bind_2.to_owned()))
+							.expr(Expr::value(query_bind_3.to_owned()))
+							.expr(Expr::value(query_bind_4.to_owned()))
+							.expr(Expr::value(query_bind_5.to_owned()))
+							.expr(Expr::value(query_bind_6.to_owned()))
 							.expr(crate::database::scope::tenant_of(
 								"task_executions",
 								"id",
