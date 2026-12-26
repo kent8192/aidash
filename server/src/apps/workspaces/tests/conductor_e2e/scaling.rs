@@ -2203,6 +2203,8 @@ async fn two_plan_queues_share_one_start_then_fill_without_an_evaluation(
 	assert_eq!(committed_changes(&s, &streams).await.len(), events.len());
 }
 
+// Boards cannot cross a queue boundary. Each reader has its own incoming
+// link, while the three-way review stays entirely inside the item.
 fn two_reader_document() -> Value {
 	json!({
 		"participants":[
@@ -2213,7 +2215,8 @@ fn two_reader_document() -> Value {
 			{"id":"collector","agent":"research@1.0.0","why":"Collect the reviewed pages"}
 		],
 		"threads":[
-			{"id":"feed","participants":["feeder","left","right"],"writers":["feeder"],"pass":[["feeder","left"],["feeder","right"]],"ask":[],"why":"Both readers need the original"},
+			{"id":"feed-left","participants":["feeder","left"],"writers":["feeder"],"pass":[["feeder","left"]],"ask":[],"why":"Give the original to the left reader"},
+			{"id":"feed-right","participants":["feeder","right"],"writers":["feeder"],"pass":[["feeder","right"]],"ask":[],"why":"Give the original to the right reader"},
 			{"id":"review","participants":["left","right","merger"],"writers":["left","right","merger"],"pass":[["left","merger"],["right","merger"]],"ask":[],"why":"Merge readings for the same page"},
 			{"id":"result","participants":["merger","collector"],"writers":["merger","collector"],"pass":[["merger","collector"]],"ask":[],"why":"Send the result"}
 		],
