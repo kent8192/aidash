@@ -4,7 +4,10 @@ use crate::apps::execution::capabilities::{
 	serializers::contracts::Area as NativeArea,
 	services::{operations, service, sessions},
 };
-use crate::apps::execution::repositories::{external_agent_profiles, work_queue_signals};
+use crate::apps::execution::{
+	repositories::{external_agent_profiles, work_queue_signals},
+	services::acp_control,
+};
 use crate::{
 	Result as NativeResult,
 	authorization::{access::Access, identity::SubjectIdentity},
@@ -14,8 +17,9 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
 	Result,
 	ports::capabilities::reconciliation::{
-		ExternalAgentPermission, Loaded, OperationReconciliationRepository,
-		OperationReconciliationScope, PermissionVerdict, SignInEnd, SignInStart, SignInWait,
+		DirectAcpControl, DirectAcpPermission, ExternalAgentPermission, Loaded,
+		OperationReconciliationRepository, OperationReconciliationScope, PermissionVerdict,
+		SignInEnd, SignInStart, SignInWait,
 	},
 };
 use aidash_domain::{
@@ -361,8 +365,21 @@ impl OperationReconciliationRepository for Repository<'_> {
 		// Fixed when the job was admitted, so an edit goes back where the file came from.
 		let materials: Option<Vec<aidash_application::external_agent::ResolvedMaterial>> =
 			serde_json::from_value(snapshot.input["materials"].clone())?;
+		let profile = snapshot.input["job"]["harness"]
+			.as_str()
+			.and_then(|raw| acp_control::parse_harness(raw).ok())
+			.and_then(|harness| {
+				aidash_domain::external_agent::AcpProfileKey::new(
+					snapshot.tenant.clone(),
+					snapshot.principal.clone(),
+					harness,
+				)
+				.ok()
+			});
 		super::external_agent_artifacts::retain(
 			outside,
+			self.store,
+			profile.as_ref(),
 			runner,
 			&pod,
 			snapshot.run_id,
@@ -374,6 +391,155 @@ impl OperationReconciliationRepository for Repository<'_> {
 		)
 		.await
 	}
+	async fn prepare_external_agent_direct_control(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		snapshot: &Snapshot,
+		job_id: Uuid,
+		profile_mode: aidash_domain::external_agent::AcpProfileMode,
+		job: &Value,
+		materials: &[aidash_application::external_agent::ResolvedMaterial],
+		prior_exchange: Option<Uuid>,
+	) -> Result<Option<DirectAcpControl>> {
+		let base_url = self
+			.store
+			.capabilities
+			.0
+			.runner
+			.as_ref()
+			.and_then(|runner| runner.acp_control_url.clone())
+			.or_else(|| std::env::var("AIDASH_ACP_CONTROL_URL").ok())
+			.map(|s| s.trim_end_matches('/').to_owned())
+			.filter(|s| !s.is_empty());
+		let (Some(base_url), Some(in_process)) = (base_url, self.store.in_process.get()) else {
+			return Ok(None);
+		};
+		let harness_raw = job["harness"]
+			.as_str()
+			.ok_or_else(|| aidash_application::Error::Invalid("missing ACP harness".into()))?;
+		let harness =
+			acp_control::parse_harness(harness_raw).map_err(aidash_application::Error::from)?;
+		let profile = aidash_domain::external_agent::AcpProfileKey::new(
+			snapshot.tenant.clone(),
+			snapshot.principal.clone(),
+			harness,
+		)?;
+		let mut input_bytes = std::collections::BTreeMap::new();
+		let mut files = Vec::with_capacity(materials.len());
+		for material in materials {
+			let mut assembled = Vec::with_capacity(material.file.size as usize);
+			let mut offset = 0u64;
+			while offset < material.file.size {
+				let chunk = self
+					.read_external_material(outside, snapshot, material, offset)
+					.await?;
+				if chunk.is_empty() {
+					return Err(aidash_application::Error::Conflict("FILE_CHANGED".into()));
+				}
+				offset += chunk.len() as u64;
+				assembled.extend_from_slice(&chunk);
+			}
+			input_bytes.insert(material.file.id, assembled);
+			files.push(serde_json::to_value(&material.file)?);
+		}
+		let token = acp_control::prepare_job(
+			outside,
+			self.store,
+			&in_process.config.transaction_seed_key,
+			&profile,
+			snapshot.run_id,
+			job_id,
+			profile_mode,
+			job.clone(),
+			files,
+			input_bytes,
+			prior_exchange,
+		)
+		.await
+		.map_err(aidash_application::Error::from)?;
+		Ok(Some(DirectAcpControl {
+			url: format!("{base_url}/internal/acp/v1/jobs/{job_id}"),
+			token,
+			egress_ip: None,
+			egress_port: None,
+		}))
+	}
+	async fn direct_control_pending_permissions(
+		&self,
+		snapshot: &Snapshot,
+		job_id: Uuid,
+	) -> Result<Vec<DirectAcpPermission>> {
+		let Some(profile) = snapshot_profile(snapshot) else {
+			return Ok(Vec::new());
+		};
+		acp_control::pending_permissions(self.store, &profile, job_id)
+			.await
+			.map_err(Into::into)
+	}
+	async fn direct_control_answer_permission(
+		&self,
+		snapshot: &Snapshot,
+		job_id: Uuid,
+		permission_id: &str,
+		answer: &str,
+	) -> Result<bool> {
+		let Some(profile) = snapshot_profile(snapshot) else {
+			return Ok(false);
+		};
+		acp_control::answer_permission(self.store, &profile, job_id, permission_id, answer)
+			.await
+			.map_err(Into::into)
+	}
+	async fn direct_control_sign_in_challenge(
+		&self,
+		snapshot: &Snapshot,
+		job_id: Uuid,
+	) -> Result<Option<Result<Value>>> {
+		let Some(profile) = snapshot_profile(snapshot) else {
+			return Ok(None);
+		};
+		let Some(outcome) = acp_control::sign_in_challenge(self.store, &profile, job_id)
+			.await
+			.map_err(aidash_application::Error::from)?
+		else {
+			return Ok(None);
+		};
+		Ok(Some(match outcome {
+			Ok(challenge) => serde_json::to_value(challenge).map_err(Into::into),
+			Err(err) => Err(err.into()),
+		}))
+	}
+	async fn direct_control_completion(
+		&self,
+		snapshot: &Snapshot,
+		job_id: Uuid,
+	) -> Result<Option<Value>> {
+		let Some(profile) = snapshot_profile(snapshot) else {
+			return Ok(None);
+		};
+		acp_control::completion(self.store, &profile, job_id)
+			.await
+			.map_err(Into::into)
+	}
+	async fn direct_control_finish(&self, snapshot: &Snapshot, job_id: Uuid) -> Result<()> {
+		let Some(profile) = snapshot_profile(snapshot) else {
+			return Ok(());
+		};
+		acp_control::finish_job(self.store, &profile, job_id)
+			.await
+			.map_err(Into::into)
+	}
+}
+
+fn snapshot_profile(snapshot: &Snapshot) -> Option<aidash_domain::external_agent::AcpProfileKey> {
+	let raw = snapshot.input["job"]["harness"].as_str()?;
+	let harness = acp_control::parse_harness(raw).ok()?;
+	aidash_domain::external_agent::AcpProfileKey::new(
+		snapshot.tenant.clone(),
+		snapshot.principal.clone(),
+		harness,
+	)
+	.ok()
 }
 #[async_trait]
 impl OperationReconciliationScope for Scope<'_> {

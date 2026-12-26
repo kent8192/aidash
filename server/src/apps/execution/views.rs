@@ -42,6 +42,7 @@
 // #[get("/admin/", name = "harness_admin", guards = guard!(IsStaff))]
 // pub async fn admin_only() -> ViewResult<Response> { /* ... */ }
 
+pub(crate) mod acp_control;
 pub(crate) mod external_agent_history;
 pub(crate) mod external_agent_sign_in;
 pub mod management;

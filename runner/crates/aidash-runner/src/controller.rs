@@ -25,7 +25,6 @@ pub struct Controller {
 	pub(crate) postgres_journal: Option<Arc<crate::journal::postgres::PostgresJournal>>,
 	pub(crate) external_state: Arc<external_agent::State>,
 	pub(crate) external_lock: Lock,
-	pub(crate) disposable_profiles: bool,
 	pub(crate) task_lock: Lock,
 	pub(crate) execution_lock: Lock,
 	pub(crate) allocation_lock: Lock,
@@ -61,7 +60,6 @@ impl Controller {
 			postgres_journal: None,
 			external_state: Default::default(),
 			external_lock: Default::default(),
-			disposable_profiles: false,
 			task_lock: Default::default(),
 			execution_lock: Default::default(),
 			allocation_lock: Default::default(),
@@ -76,14 +74,6 @@ impl Controller {
 		}
 	}
 
-	/// Let External Agent jobs run on copies of a profile, which lose the sessions
-	/// made on them. Only the tests of the copy mechanism call this: no setting
-	/// reaches it, so a deployment keeps every session (ADR 0252).
-	#[doc(hidden)]
-	pub fn with_disposable_profiles(mut self) -> Self {
-		self.disposable_profiles = true;
-		self
-	}
 	/// Attach the PostgreSQL-backed journal and Active-Standby leader lease
 	/// (ADR 0268).
 	pub fn with_postgres_journal(

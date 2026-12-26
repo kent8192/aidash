@@ -396,7 +396,7 @@ pub fn view(id: Uuid, state: &str, result: &Value) -> Value {
 }
 
 #[derive(Deserialize)]
-struct Observation {
+pub(super) struct Observation {
 	#[serde(default)]
 	operation_id: Option<Uuid>,
 	#[serde(rename = "status")]
@@ -1015,13 +1015,16 @@ pub(crate) async fn reconcile(
 				let op_name = expected.input["job"]["request"]["operation"]
 					.as_str()
 					.unwrap_or("prompt");
-				if let Some(capabilities) =
-					RunnerCapabilities::from_value(&expected.result["runner_capabilities"])
-				{
-					body["profile_mode"] = json!(
-						capabilities
-							.preferred_profile_mode(&expected.input["job"]["request"], has_gateway)
-					);
+				let capabilities =
+					RunnerCapabilities::from_value(&expected.result["runner_capabilities"]);
+				let chosen_mode = capabilities.as_ref().map(|capabilities| {
+					capabilities
+						.preferred_profile_mode(&expected.input["job"]["request"], has_gateway)
+				});
+				if let Some(capabilities) = &capabilities {
+					if let Some(mode) = chosen_mode {
+						body["profile_mode"] = json!(mode);
+					}
 					if capabilities.credential_generation
 						&& let Some(generation) = expected.input["credential_generation"].as_u64()
 					{
@@ -1040,13 +1043,38 @@ pub(crate) async fn reconcile(
 					body["files"] =
 						json!(materials.iter().map(|item| &item.file).collect::<Vec<_>>());
 				}
+				if capabilities.as_ref().is_some_and(|cap| cap.direct_control) {
+					let prior_exchange = expected.input["continuation_of"]
+						.as_str()
+						.and_then(|s| Uuid::parse_str(s).ok());
+					if let Some(control) = repository
+						.prepare_external_agent_direct_control(
+							outside,
+							snapshot,
+							id,
+							chosen_mode.unwrap_or(AcpProfileMode::MasterSerialized),
+							&body["job"],
+							&materials,
+							prior_exchange,
+						)
+						.await?
+					{
+						body["control"] = serde_json::to_value(control)?;
+					}
+				}
 				runner
 					.request(outside, "POST", JOBS_PATH, Some(&body))
 					.await?
 			} else {
 				runner.request(outside, "GET", &path, None).await?
 			};
-			let observation = verify_observation(id, observed)?;
+			let mut observation = verify_observation(id, observed)?;
+			if matches!(observation.state, State::Completed | State::Uncertain)
+				&& observation.reply.is_none()
+				&& let Some(payload) = repository.direct_control_completion(snapshot, id).await?
+			{
+				merge_direct_control_completion(&mut observation, payload)?;
+			}
 
 			let mut staging_outcome = None;
 			let mut artifacts_outcome = None;
@@ -1116,18 +1144,28 @@ pub(crate) async fn reconcile(
 					}
 				}
 				State::Accepted | State::Starting | State::Dispatching | State::Retiring => {
-					if !cancelling && !observation.permissions.is_empty() {
-						answer_permissions(
-							outside,
-							repository,
-							runner,
-							snapshot,
-							&expected,
-							cancelling,
-							&path,
-							&observation.permissions,
-						)
-						.await?;
+					if !cancelling {
+						let mut pending = observation.permissions;
+						for direct in repository
+							.direct_control_pending_permissions(snapshot, id)
+							.await?
+						{
+							if !pending.iter().any(|existing| existing.id == direct.id) {
+								pending.push(PendingPermission {
+									id: direct.id,
+									kind: direct.kind,
+									title: direct.title,
+									locations: direct.locations,
+								});
+							}
+						}
+						if !pending.is_empty() {
+							answer_permissions(
+								outside, repository, runner, snapshot, &expected, cancelling,
+								&path, &pending,
+							)
+							.await?;
+						}
 					}
 				}
 				State::Cancelled | State::Failed | State::Uncertain | State::Absent => {}
@@ -1447,7 +1485,11 @@ pub(crate) async fn reconcile(
 					persist(scope, &operation, &before).await
 				})
 			})
-			.await
+			.await?;
+			if observation.state.settled() {
+				let _ = repository.direct_control_finish(snapshot, id).await;
+			}
+			Ok(())
 		}
 	}
 }
@@ -1511,11 +1553,17 @@ async fn answer_permissions(
 		let Some(verdict) = verdict else {
 			return Ok(());
 		};
-		let answer = match verdict {
-			PermissionVerdict::Allow => permission::Answer::AllowOnce,
-			PermissionVerdict::Reject => permission::Answer::RejectOnce,
+		let (answer, answer_str) = match verdict {
+			PermissionVerdict::Allow => (permission::Answer::AllowOnce, "allow_once"),
+			PermissionVerdict::Reject => (permission::Answer::RejectOnce, "reject_once"),
 			PermissionVerdict::Pending => continue,
 		};
+		if repository
+			.direct_control_answer_permission(snapshot, expected.id, &item.id, answer_str)
+			.await?
+		{
+			continue;
+		}
 		match runner
 			.request(
 				outside,
@@ -1587,6 +1635,34 @@ fn verify_observation(id: Uuid, value: Value) -> Result<Observation> {
 		));
 	}
 	Ok(observed)
+}
+
+pub(super) fn merge_direct_control_completion(
+	observation: &mut Observation,
+	payload: Value,
+) -> Result<()> {
+	if observation.reply.is_none() && payload["reply"].is_object() {
+		observation.reply = Some(serde_json::from_value(payload["reply"].clone()).map_err(
+			|_| {
+				Error::upstream(
+					crate::upstream::Service::Runner,
+					"read External Agent direct control completion",
+					"invalid ACP completion reply",
+				)
+			},
+		)?);
+	}
+	if observation.artifacts.is_empty() && payload["artifacts"].is_array() {
+		observation.artifacts =
+			serde_json::from_value(payload["artifacts"].clone()).unwrap_or_default();
+	}
+	if observation.artifacts_state.is_none() {
+		observation.artifacts_state = payload["artifacts_state"].as_str().map(str::to_owned);
+	}
+	if observation.exit_code.is_none() {
+		observation.exit_code = payload["exit_code"].as_i64();
+	}
+	Ok(())
 }
 
 fn settled(operation: &mut Snapshot, status: &str, confirmed: bool) {

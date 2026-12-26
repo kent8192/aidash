@@ -286,6 +286,82 @@ fn probe_delay(probes: u32) -> Duration {
 	Duration::seconds((FIRST_PROBE_SECS << probes.min(4)).min(MAX_PROBE_SECS))
 }
 
+/// Reference to an AES-256-GCM encrypted `/profile` credential bundle or
+/// `/session` archive stored in `BlobStore` (ADR 0269).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct EncryptedBundleRef {
+	pub digest: String,
+	pub bytes: u64,
+	pub nonce_b64: String,
+	pub generation: u64,
+	pub updated_at: DateTime<Utc>,
+}
+
+/// PostgreSQL-backed exclusive checkout lease for unverified OAuth harnesses
+/// whose token rotation is not verified concurrent-safe (ADR 0269).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ProfileCheckoutLease {
+	pub operation_id: Uuid,
+	pub fencing_epoch: u64,
+	pub expires_at: DateTime<Utc>,
+}
+
+/// Reference to an encrypted `/session` archive stored in `BlobStore` and tied
+/// to one completed ACP exchange (ADR 0269).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredSessionArchive {
+	pub bundle: EncryptedBundleRef,
+	pub owner: String,
+}
+
+/// Content-addressed blob reference in `BlobStore` for an admitted ACP input or
+/// uploaded ACP output file (ADR 0269).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredBlobEntry {
+	pub digest: String,
+	pub size: u64,
+}
+
+/// One bidirectional `session/request_permission` request raised by a live
+/// trusted ACP Pod and persisted in PostgreSQL across server/worker replicas.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredControlPermission {
+	pub id: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub kind: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub title: Option<String>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub locations: Vec<String>,
+	pub wait_seconds: u64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub answer: Option<String>,
+}
+
+/// Cross-replica direct ACP control state persisted inside
+/// `external_agent_profiles.state` for one in-flight ACP job (ADR 0269).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DirectControlJobState {
+	/// AES-256-GCM encrypted JSON manifest in `BlobStore` (contains `job`,
+	/// `files`, optional prior session ref, and writability flags).
+	pub manifest: EncryptedBundleRef,
+	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+	pub input_blobs: std::collections::BTreeMap<Uuid, StoredBlobEntry>,
+	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+	pub staged_outputs: std::collections::BTreeMap<Uuid, StoredBlobEntry>,
+	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+	pub permissions: std::collections::BTreeMap<String, StoredControlPermission>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub sign_in_challenge: Option<aidash_domain::external_agent::sign_in::Challenge>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub sign_in_callback: Option<String>,
+	#[serde(default)]
+	pub sign_in_callback_delivered: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub completion: Option<Value>,
+	pub updated_at: DateTime<Utc>,
+}
+
 /// Coordinator state stored in `external_agent_profiles.state`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ProfileCoordinatorState {
@@ -299,6 +375,22 @@ pub(crate) struct ProfileCoordinatorState {
 	/// but cannot be used must not release the hold over and over.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub api_key_tried: Option<EffectiveKey>,
+	/// Latest encrypted `/profile` credential bundle stored in `BlobStore` (ADR 0269).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub profile_bundle: Option<EncryptedBundleRef>,
+	/// Active exclusive lease for unverified OAuth harnesses or sign-in jobs (ADR 0269).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub checkout_lease: Option<ProfileCheckoutLease>,
+	/// Monotonic fencing epoch for `checkout_lease`.
+	#[serde(default)]
+	pub next_checkout_epoch: u64,
+	/// Active direct-control ACP jobs keyed by job Operation ID (ADR 0269).
+	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+	pub direct_control_jobs: std::collections::BTreeMap<Uuid, DirectControlJobState>,
+	/// Completed encrypted `/session` archives keyed by exchange ID so follow-up
+	/// turns can resume on any Cluster Node (ADR 0269).
+	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+	pub session_archives: std::collections::BTreeMap<Uuid, StoredSessionArchive>,
 	/// Highest generation ever assigned per hold kind so reopening after
 	/// resolution always advances strictly monotonically.
 	#[serde(default)]
@@ -2179,6 +2271,124 @@ pub(crate) async fn mark_waits_delivered(
 	Ok(())
 }
 
+/// Acquire or renew an exclusive PostgreSQL Profile Coordinator checkout lease
+/// for an unverified OAuth harness or sign-in job (ADR 0269).
+///
+/// Verified `snapshot_harnesses` and API-key Gateway jobs skip this lease and
+/// run concurrently from unpacked read-only `/profile` bundles.
+pub(crate) async fn acquire_profile_checkout_lease(
+	tx: &mut dyn TransactionExecutor,
+	profile: &AcpProfileKey,
+	operation_id: Uuid,
+	ttl_seconds: i64,
+	now: DateTime<Utc>,
+) -> Result<u64> {
+	let mut locked = Locked::load_or_create(&mut *tx, profile).await?;
+	if let Some(existing) = &locked.state.checkout_lease
+		&& existing.operation_id != operation_id
+		&& existing.expires_at > now
+	{
+		return Err(Error::Conflict("PROFILE_CHECKOUT_LEASE_HELD".into()));
+	}
+	let epoch = match &locked.state.checkout_lease {
+		Some(existing) if existing.operation_id == operation_id => existing.fencing_epoch,
+		_ => {
+			locked.state.next_checkout_epoch =
+				locked.state.next_checkout_epoch.saturating_add(1).max(1);
+			locked.state.next_checkout_epoch
+		}
+	};
+	locked.state.checkout_lease = Some(ProfileCheckoutLease {
+		operation_id,
+		fencing_epoch: epoch,
+		expires_at: now + Duration::seconds(ttl_seconds.clamp(30, 7200)),
+	});
+	locked.save(&mut *tx, now).await?;
+	Ok(epoch)
+}
+
+/// Read the latest encrypted `/profile` bundle reference for `profile` (ADR 0269).
+pub(crate) async fn load_profile_bundle(
+	tx: &mut dyn TransactionExecutor,
+	profile: &AcpProfileKey,
+) -> Result<Option<(u64, EncryptedBundleRef)>> {
+	let Some(locked) = Locked::load(&mut *tx, profile).await? else {
+		return Ok(None);
+	};
+	let generation = credential_generation(&locked.row);
+	Ok(locked
+		.state
+		.profile_bundle
+		.map(|bundle| (generation, bundle)))
+}
+
+/// Persist an updated encrypted `/profile` bundle reference (and optionally
+/// increment `credential_generation` after sign-in), verifying any active
+/// checkout lease belongs to `operation_id` (ADR 0269).
+pub(crate) async fn save_profile_bundle(
+	tx: &mut dyn TransactionExecutor,
+	profile: &AcpProfileKey,
+	operation_id: Uuid,
+	mut bundle: EncryptedBundleRef,
+	bump_generation: bool,
+	now: DateTime<Utc>,
+) -> Result<u64> {
+	let mut locked = Locked::load_or_create(&mut *tx, profile).await?;
+	if let Some(existing) = &locked.state.checkout_lease
+		&& existing.operation_id != operation_id
+		&& existing.expires_at > now
+	{
+		return Err(Error::Conflict("PROFILE_CHECKOUT_LEASE_HELD".into()));
+	}
+	let mut generation = credential_generation(&locked.row);
+	if bump_generation {
+		generation = generation.saturating_add(1);
+		locked.row.credential_generation = stored_generation(generation);
+	}
+	bundle.generation = generation;
+	bundle.updated_at = now;
+	locked.state.profile_bundle = Some(bundle);
+	if locked
+		.state
+		.checkout_lease
+		.as_ref()
+		.is_some_and(|lease| lease.operation_id == operation_id)
+	{
+		locked.state.checkout_lease = None;
+	}
+	locked.save(&mut *tx, now).await?;
+	Ok(generation)
+}
+
+/// Read the current `ProfileCoordinatorState` and `credential_generation` under
+/// the Profile row lock without creating a row if none exists.
+pub(crate) async fn read_profile_state<T>(
+	tx: &mut dyn TransactionExecutor,
+	profile: &AcpProfileKey,
+	read: impl FnOnce(&ProfileCoordinatorState, u64) -> Result<T>,
+) -> Result<Option<T>> {
+	let Some(locked) = Locked::load(&mut *tx, profile).await? else {
+		return Ok(None);
+	};
+	let generation = credential_generation(&locked.row);
+	read(&locked.state, generation).map(Some)
+}
+
+/// Atomically mutate `ProfileCoordinatorState` under the Profile row lock,
+/// creating the Profile row if needed.
+pub(crate) async fn mutate_profile_state<T>(
+	tx: &mut dyn TransactionExecutor,
+	profile: &AcpProfileKey,
+	now: DateTime<Utc>,
+	mutate: impl FnOnce(&mut ProfileCoordinatorState, u64) -> Result<T>,
+) -> Result<T> {
+	let mut locked = Locked::load_or_create(&mut *tx, profile).await?;
+	let generation = credential_generation(&locked.row);
+	let output = mutate(&mut locked.state, generation)?;
+	locked.save(&mut *tx, now).await?;
+	Ok(output)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -2288,6 +2498,36 @@ mod tests {
 		assert_eq!(
 			item(Uuid::from_u128(1)).wait_id(&profile, &hold),
 			item(Uuid::from_u128(2)).wait_id(&profile, &hold)
+		);
+	}
+
+	#[test]
+	fn coordinator_state_persists_encrypted_profile_bundle_and_checkout_lease() {
+		let mut state = ProfileCoordinatorState {
+			profile_bundle: Some(EncryptedBundleRef {
+				digest: "a".repeat(64),
+				bytes: 128,
+				nonce_b64: "AAAAAAAAAAAAAAAA".into(),
+				generation: 3,
+				updated_at: at(10),
+			}),
+			checkout_lease: Some(ProfileCheckoutLease {
+				operation_id: Uuid::from_u128(42),
+				fencing_epoch: 7,
+				expires_at: at(600),
+			}),
+			next_checkout_epoch: 7,
+			..ProfileCoordinatorState::default()
+		};
+		let encoded = serde_json::to_value(&state).unwrap();
+		let decoded: ProfileCoordinatorState = serde_json::from_value(encoded).unwrap();
+		assert_eq!(decoded, state);
+		state.checkout_lease = None;
+		assert!(
+			serde_json::to_value(&state)
+				.unwrap()
+				.get("checkout_lease")
+				.is_none()
 		);
 	}
 }

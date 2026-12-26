@@ -1,0 +1,291 @@
+//! Internal HTTP endpoints for trusted ACP Pods authenticated by a
+//! short-lived, single-Operation bearer token (ADR 0269).
+
+use aidash_domain::external_agent::sign_in::Challenge;
+use reinhardt::{Path, Request, Response, StatusCode, get, http::ViewResult, post, put};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::super::services::acp_control::{self, AcpOperationClaims, PermissionAskInput};
+use crate::{Error, federation::Federation, http::json::Json};
+
+fn claims_of(request: &Request, expected: Uuid) -> crate::Result<AcpOperationClaims> {
+	let claims = request
+		.extensions
+		.get::<AcpOperationClaims>()
+		.ok_or(Error::Unauthorized)?;
+	if claims.operation_id != expected {
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
+	}
+	Ok(claims)
+}
+
+async fn run_outside<T>(
+	work: impl AsyncFnOnce(&mut aidash_application::OutsideTx) -> crate::Result<T>,
+) -> crate::Result<T> {
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(work)).await
+}
+
+#[get(
+	"/internal/acp/v1/jobs/{id}/manifest",
+	name = "acp-control-manifest",
+	auth = "protected"
+)]
+pub async fn manifest(
+	#[inject] runtime: Federation,
+	Path(id): Path<Uuid>,
+	request: Request,
+) -> ViewResult<Response> {
+	let result = run_outside(async |outside| {
+		let claims = claims_of(&request, id)?;
+		acp_control::manifest(outside, &runtime, &claims).await
+	})
+	.await;
+	crate::http::json(result).map(|r| r.with_header("Cache-Control", "no-store"))
+}
+
+#[get(
+	"/internal/acp/v1/jobs/{id}/profile",
+	name = "acp-control-profile-get",
+	auth = "protected"
+)]
+pub async fn profile_get(
+	#[inject] runtime: Federation,
+	Path(id): Path<Uuid>,
+	request: Request,
+) -> ViewResult<Response> {
+	let result = run_outside(async |outside| {
+		let claims = claims_of(&request, id)?;
+		acp_control::get_profile(outside, &runtime, &claims).await
+	})
+	.await;
+	match result {
+		Ok(Some(bytes)) => Ok(Response::new(StatusCode::OK)
+			.with_header("Content-Type", "application/gzip")
+			.with_header("Cache-Control", "no-store")
+			.with_body(bytes)),
+		Ok(None) => {
+			Ok(Response::new(StatusCode::NO_CONTENT).with_header("Cache-Control", "no-store"))
+		}
+		Err(error) => crate::http::json::<Value>(Err(error)),
+	}
+}
+
+#[put(
+	"/internal/acp/v1/jobs/{id}/profile",
+	name = "acp-control-profile-put",
+	auth = "protected"
+)]
+pub async fn profile_put(
+	#[inject] runtime: Federation,
+	Path(id): Path<Uuid>,
+	request: Request,
+) -> ViewResult<Response> {
+	let result = run_outside(async |outside| {
+		let claims = claims_of(&request, id)?;
+		let bytes = request.body().to_vec();
+		acp_control::put_profile(outside, &runtime, &claims, bytes).await
+	})
+	.await;
+	crate::http::json(result).map(|r| r.with_header("Cache-Control", "no-store"))
+}
+
+#[get(
+	"/internal/acp/v1/jobs/{id}/session",
+	name = "acp-control-session-get",
+	auth = "protected"
+)]
+pub async fn session_get(
+	#[inject] runtime: Federation,
+	Path(id): Path<Uuid>,
+	request: Request,
+) -> ViewResult<Response> {
+	let result = run_outside(async |outside| {
+		let claims = claims_of(&request, id)?;
+		acp_control::get_session(outside, &runtime, &claims).await
+	})
+	.await;
+	match result {
+		Ok(Some(bytes)) => Ok(Response::new(StatusCode::OK)
+			.with_header("Content-Type", "application/gzip")
+			.with_header("Cache-Control", "no-store")
+			.with_body(bytes)),
+		Ok(None) => {
+			Ok(Response::new(StatusCode::NO_CONTENT).with_header("Cache-Control", "no-store"))
+		}
+		Err(error) => crate::http::json::<Value>(Err(error)),
+	}
+}
+
+#[put(
+	"/internal/acp/v1/jobs/{id}/session",
+	name = "acp-control-session-put",
+	auth = "protected"
+)]
+pub async fn session_put(
+	#[inject] runtime: Federation,
+	Path(id): Path<Uuid>,
+	request: Request,
+) -> ViewResult<Response> {
+	let result = run_outside(async |outside| {
+		let claims = claims_of(&request, id)?;
+		let bytes = request.body().to_vec();
+		acp_control::put_session(outside, &runtime, &claims, bytes).await
+	})
+	.await;
+	crate::http::json(result).map(|r| r.with_header("Cache-Control", "no-store"))
+}
+
+#[get(
+	"/internal/acp/v1/jobs/{id}/inputs/{file_id}",
+	name = "acp-control-input-get",
+	auth = "protected"
+)]
+pub async fn input_get(
+	#[inject] runtime: Federation,
+	Path((id, file_id)): Path<(Uuid, Uuid)>,
+	request: Request,
+) -> ViewResult<Response> {
+	let result = run_outside(async |outside| {
+		let claims = claims_of(&request, id)?;
+		acp_control::get_input(outside, &runtime, &claims, file_id).await
+	})
+	.await;
+	match result {
+		Ok(bytes) => Ok(Response::new(StatusCode::OK)
+			.with_header("Content-Type", "application/octet-stream")
+			.with_header("Cache-Control", "no-store")
+			.with_body(bytes)),
+		Err(error) => crate::http::json::<Value>(Err(error)),
+	}
+}
+
+#[put(
+	"/internal/acp/v1/jobs/{id}/outputs/{file_id}",
+	name = "acp-control-output-put",
+	auth = "protected"
+)]
+pub async fn output_put(
+	#[inject] runtime: Federation,
+	Path((id, file_id)): Path<(Uuid, Uuid)>,
+	request: Request,
+) -> ViewResult<Response> {
+	let result = run_outside(async |outside| {
+		let claims = claims_of(&request, id)?;
+		let bytes = request.body().to_vec();
+		acp_control::put_output(outside, &runtime, &claims, file_id, bytes).await
+	})
+	.await;
+	crate::http::json(result).map(|r| r.with_header("Cache-Control", "no-store"))
+}
+
+#[post(
+	"/internal/acp/v1/jobs/{id}/history",
+	name = "acp-control-history",
+	auth = "protected"
+)]
+pub async fn history_post(
+	#[inject] runtime: Federation,
+	Path(id): Path<Uuid>,
+	request: Request,
+	Json(payload): Json<Value>,
+) -> ViewResult<Response> {
+	let result = async {
+		let claims = claims_of(&request, id)?;
+		acp_control::append_history(&runtime, &claims, payload).await
+	}
+	.await;
+	crate::http::json(result).map(|r| r.with_header("Cache-Control", "no-store"))
+}
+
+#[post(
+	"/internal/acp/v1/jobs/{id}/permissions/{permission_id}",
+	name = "acp-control-permission",
+	auth = "protected"
+)]
+pub async fn permission_post(
+	#[inject] runtime: Federation,
+	Path((id, permission_id)): Path<(Uuid, String)>,
+	request: Request,
+	Json(input): Json<PermissionAskInput>,
+) -> ViewResult<Response> {
+	let result = async {
+		let claims = claims_of(&request, id)?;
+		acp_control::request_permission(&runtime, &claims, permission_id, input).await
+	}
+	.await;
+	match result {
+		Ok(Some(answer)) => crate::http::json(Ok(json!({ "answer": answer })))
+			.map(|r| r.with_header("Cache-Control", "no-store")),
+		Ok(None) => Ok(Response::new(StatusCode::ACCEPTED)
+			.with_header("Content-Type", "application/json")
+			.with_header("Cache-Control", "no-store")
+			.with_body(b"{\"pending\":true}".to_vec())),
+		Err(error) => crate::http::json::<Value>(Err(error)),
+	}
+}
+
+#[post(
+	"/internal/acp/v1/jobs/{id}/auth/challenge",
+	name = "acp-control-auth-challenge",
+	auth = "protected"
+)]
+pub async fn auth_challenge_post(
+	#[inject] runtime: Federation,
+	Path(id): Path<Uuid>,
+	request: Request,
+	Json(challenge): Json<Challenge>,
+) -> ViewResult<Response> {
+	let result = async {
+		let claims = claims_of(&request, id)?;
+		acp_control::publish_sign_in_challenge(&runtime, &claims, challenge).await
+	}
+	.await;
+	crate::http::json(result).map(|r| r.with_header("Cache-Control", "no-store"))
+}
+
+#[get(
+	"/internal/acp/v1/jobs/{id}/auth/callback",
+	name = "acp-control-auth-callback",
+	auth = "protected"
+)]
+pub async fn auth_callback_get(
+	#[inject] runtime: Federation,
+	Path(id): Path<Uuid>,
+	request: Request,
+) -> ViewResult<Response> {
+	let result = async {
+		let claims = claims_of(&request, id)?;
+		acp_control::poll_sign_in_callback(&runtime, &claims).await
+	}
+	.await;
+	match result {
+		Ok(Some(url)) => crate::http::json(Ok(json!({ "callback_url": url })))
+			.map(|r| r.with_header("Cache-Control", "no-store")),
+		Ok(None) => {
+			Ok(Response::new(StatusCode::NO_CONTENT).with_header("Cache-Control", "no-store"))
+		}
+		Err(error) => crate::http::json::<Value>(Err(error)),
+	}
+}
+
+#[post(
+	"/internal/acp/v1/jobs/{id}/complete",
+	name = "acp-control-complete",
+	auth = "protected"
+)]
+pub async fn complete_post(
+	#[inject] runtime: Federation,
+	Path(id): Path<Uuid>,
+	request: Request,
+	Json(payload): Json<Value>,
+) -> ViewResult<Response> {
+	let result = async {
+		let claims = claims_of(&request, id)?;
+		acp_control::complete_job(&runtime, &claims, payload).await
+	}
+	.await;
+	crate::http::json(result).map(|r| r.with_header("Cache-Control", "no-store"))
+}

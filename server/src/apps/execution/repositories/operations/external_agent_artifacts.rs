@@ -1,4 +1,5 @@
 //! Copy a verified artifact receipt into the Run's Scratch Space.
+use crate::{apps::execution::services::acp_control, store::Store};
 use aidash_application::{
 	Error, Result,
 	capabilities::pod::files as scratch,
@@ -7,7 +8,7 @@ use aidash_application::{
 };
 use aidash_domain::{
 	capabilities::faults::PodEnd,
-	external_agent::{JOBS_PATH, Material},
+	external_agent::{AcpProfileKey, JOBS_PATH, Material},
 	registry::rules::validate_path,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -20,6 +21,8 @@ use uuid::Uuid;
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn retain(
 	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	profile: Option<&AcpProfileKey>,
 	runner: &dyn RunnerTransport,
 	pod: &PodContext,
 	run: Uuid,
@@ -47,7 +50,7 @@ pub(super) async fn retain(
 	// same paths again; a full disk is recorded on the job instead.
 	let mut spool = tokio::fs::File::from_std(tempfile::tempfile().map_err(io_error)?);
 	for file in files {
-		download(outside, runner, job, file, &mut spool).await?;
+		download(outside, store, profile, runner, job, file, &mut spool).await?;
 	}
 	spool.rewind().await.map_err(io_error)?;
 	let mut retained = Vec::with_capacity(files.len());
@@ -142,11 +145,25 @@ fn collision(path: &str) -> Error {
 
 async fn download(
 	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	profile: Option<&AcpProfileKey>,
 	runner: &dyn RunnerTransport,
 	job: Uuid,
 	file: &TransferFile,
 	output: &mut tokio::fs::File,
 ) -> Result<()> {
+	if let Some(profile) = profile
+		&& let Some(bytes) = acp_control::read_staged_output(outside, store, profile, job, file.id)
+			.await
+			.map_err(Error::from)?
+	{
+		if bytes.len() as u64 != file.size || format!("{:x}", Sha256::digest(&bytes)) != file.digest
+		{
+			return Err(integrity());
+		}
+		output.write_all(&bytes).await.map_err(io_error)?;
+		return Ok(());
+	}
 	let mut digest = Sha256::new();
 	let mut offset = 0;
 	while offset < file.size {

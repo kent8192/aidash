@@ -73,7 +73,7 @@ fn default_profile_modes() -> Vec<AcpProfileMode> {
 }
 
 fn default_snapshot_strategy() -> String {
-	"serialized".into()
+	"external_storage".into()
 }
 
 /// Capabilities advertised by `GET /v3/external-agent-jobs`.
@@ -89,16 +89,19 @@ pub struct RunnerCapabilities {
 	pub credential_generation: bool,
 	#[serde(default)]
 	pub gateway_ephemeral_profile: bool,
+	#[serde(default)]
+	pub direct_control: bool,
 }
 
 impl Default for RunnerCapabilities {
 	fn default() -> Self {
 		Self {
 			profile_modes: default_profile_modes(),
-			snapshot_strategy: default_snapshot_strategy(),
+			snapshot_strategy: "serialized".into(),
 			structured_failures: false,
 			credential_generation: false,
 			gateway_ephemeral_profile: false,
+			direct_control: false,
 		}
 	}
 }
@@ -129,12 +132,16 @@ impl RunnerCapabilities {
 
 	/// Select the `profile_mode` to send for an ACP job request.
 	///
-	/// A snapshot is deleted with its Pod and never written back. Only a prompt
-	/// that starts a session can use one: signing in changes the master
-	/// credentials, and an earlier session exists only on the master profile.
+	/// Under ADR 0269, ACP sessions live in external `BlobStore` archives
+	/// separate from `/profile`, so when `direct_control` is active (or
+	/// `snapshot_strategy == "external_storage"`), follow-up prompt turns can
+	/// also run in `EphemeralSnapshot` mode. Legacy Runners keep follow-up
+	/// turns serialized on the master profile.
 	pub fn preferred_profile_mode(&self, request: &Value, gateway: bool) -> AcpProfileMode {
-		let starts_session = request["operation"] == "prompt" && request["session"].is_null();
-		if starts_session && self.supports_ephemeral_snapshot(gateway) {
+		let is_prompt = request["operation"] == "prompt";
+		let external_sessions = self.direct_control || self.snapshot_strategy == "external_storage";
+		let eligible = is_prompt && (request["session"].is_null() || external_sessions);
+		if eligible && self.supports_ephemeral_snapshot(gateway) {
 			AcpProfileMode::EphemeralSnapshot
 		} else {
 			AcpProfileMode::MasterSerialized
@@ -554,5 +561,33 @@ mod tests {
 				);
 			}
 		}
+
+		// Under ADR 0269, direct control + external_storage separates /session
+		// from /profile in BlobStore, so follow-up prompt turns also run in
+		// EphemeralSnapshot mode for gateway and verified snapshot harnesses.
+		let external = RunnerCapabilities::from_health(&json!({
+			"capabilities": {
+				"profile_modes": ["ephemeral_snapshot", "master_serialized"],
+				"snapshot_strategy": "external_storage",
+				"structured_failures": true,
+				"credential_generation": true,
+				"gateway_ephemeral_profile": true,
+				"direct_control": true,
+			}
+		}));
+		assert_eq!(
+			external
+				.preferred_profile_mode(&json!({"operation": "prompt", "session": "s-1"}), false),
+			AcpProfileMode::EphemeralSnapshot
+		);
+		assert_eq!(
+			external
+				.preferred_profile_mode(&json!({"operation": "prompt", "session": "s-1"}), true),
+			AcpProfileMode::EphemeralSnapshot
+		);
+		assert_eq!(
+			external.preferred_profile_mode(&json!({"operation": "authenticate"}), false),
+			AcpProfileMode::MasterSerialized
+		);
 	}
 }

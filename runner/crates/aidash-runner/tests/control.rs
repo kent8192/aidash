@@ -191,7 +191,7 @@ impl Server {
         "cpu":2,"host_tasks":512,"processes":128,"memory_bytes":2147483648_u64,"working_bytes":4096,"temporary_bytes":4096,
         "namespace":"sandbox","preview_port":8080,"handover_port":8080,"proxy_endpoint":"http://192.0.2.20:3128","pod_image":image,"helper_image":image,
         "storage_class":"csi","proxy_namespace":"app","proxy_selector":{"app":"proxy"},"preview_namespace":"app","preview_selector":{"app":"preview"},"resolved_image_source":"imageVolume",
-        "external_agent_jobs":{"image":image,"storage_class":"csi","proxy_ip":"192.0.2.20","proxy_port":3128}});
+        "external_agent_jobs":{"image":image,"proxy_ip":"192.0.2.20","proxy_port":3128,"control_endpoint":"http://192.0.2.30:8080"}});
 		if let Some(map) = overrides.as_object() {
 			let target = cfg.as_object_mut().unwrap();
 			for (k, v) in map {

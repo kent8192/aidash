@@ -312,6 +312,22 @@ fn request_body_limit(method: &http::Method, path: &str) -> usize {
 		|| path.contains("/scoped/files/")
 	{
 		6 * 1024 * 1024
+	} else if let Some(rest) = path.strip_prefix("/internal/acp/v1/jobs/")
+		&& let Some((id, suffix)) = rest.split_once('/')
+		&& uuid::Uuid::parse_str(id).is_ok()
+	{
+		if method == http::Method::PUT
+			&& (matches!(suffix, "profile" | "session")
+				|| suffix
+					.strip_prefix("outputs/")
+					.is_some_and(|file_id| uuid::Uuid::parse_str(file_id).is_ok()))
+		{
+			64 * 1024 * 1024
+		} else if method == http::Method::POST && matches!(suffix, "history" | "complete") {
+			crate::apps::execution::serializers::external_agent_history::MAX_REPORT_BYTES
+		} else {
+			BODY_LIMIT
+		}
 	} else {
 		BODY_LIMIT
 	}

@@ -47,6 +47,39 @@ pub struct ExternalAgentGatewayTarget {
 	pub timeout_seconds: u64,
 }
 
+/// Short-lived direct ACP control endpoint and single-Operation bearer token
+/// handed to the Runner for injection into a trusted ACP Pod (ADR 0269).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct DirectAcpControl {
+	pub url: String,
+	pub token: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub egress_ip: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub egress_port: Option<u16>,
+}
+
+impl std::fmt::Debug for DirectAcpControl {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("DirectAcpControl")
+			.field("url", &self.url)
+			.field("token", &"[redacted]")
+			.field("egress_ip", &self.egress_ip)
+			.field("egress_port", &self.egress_port)
+			.finish()
+	}
+}
+
+/// Pending permission request raised directly by an ACP Pod against Aidash's
+/// internal ACP control API (ADR 0269).
+#[derive(Debug, Clone)]
+pub struct DirectAcpPermission {
+	pub id: String,
+	pub kind: Option<String>,
+	pub title: Option<String>,
+	pub locations: Vec<String>,
+}
+
 pub struct Loaded {
 	pub run: RunMetadata,
 	pub area: Area,
@@ -109,6 +142,61 @@ pub trait OperationReconciliationRepository: Send + Sync {
 		Err(crate::Error::Invalid(
 			aidash_domain::tenant_secrets::UNAVAILABLE.into(),
 		))
+	}
+	/// Register an in-flight External Agent job for direct ACP control and mint
+	/// its single-Operation bearer token (ADR 0269). Returns `Ok(None)` when
+	/// direct control is not configured on this host.
+	#[allow(clippy::too_many_arguments)]
+	async fn prepare_external_agent_direct_control(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_snapshot: &Snapshot,
+		_job_id: Uuid,
+		_profile_mode: aidash_domain::external_agent::AcpProfileMode,
+		_job: &Value,
+		_materials: &[crate::external_agent::ResolvedMaterial],
+		_prior_exchange: Option<Uuid>,
+	) -> Result<Option<DirectAcpControl>> {
+		Ok(None)
+	}
+	/// List unanswered permission requests raised directly by a live ACP Pod.
+	async fn direct_control_pending_permissions(
+		&self,
+		_snapshot: &Snapshot,
+		_job_id: Uuid,
+	) -> Result<Vec<DirectAcpPermission>> {
+		Ok(Vec::new())
+	}
+	/// Answer a direct-control permission request. Returns `Ok(true)` when
+	/// handled directly without calling the Runner.
+	async fn direct_control_answer_permission(
+		&self,
+		_snapshot: &Snapshot,
+		_job_id: Uuid,
+		_permission_id: &str,
+		_answer: &str,
+	) -> Result<bool> {
+		Ok(false)
+	}
+	/// Read a sign-in challenge published directly by an ACP Pod, if registered.
+	async fn direct_control_sign_in_challenge(
+		&self,
+		_snapshot: &Snapshot,
+		_job_id: Uuid,
+	) -> Result<Option<Result<Value>>> {
+		Ok(None)
+	}
+	/// Read the committed completion payload posted directly by an ACP Pod.
+	async fn direct_control_completion(
+		&self,
+		_snapshot: &Snapshot,
+		_job_id: Uuid,
+	) -> Result<Option<Value>> {
+		Ok(None)
+	}
+	/// Clean up direct-control job state and release any held profile lease.
+	async fn direct_control_finish(&self, _snapshot: &Snapshot, _job_id: Uuid) -> Result<()> {
+		Ok(())
 	}
 }
 

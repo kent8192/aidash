@@ -1,0 +1,1484 @@
+//! Direct internal ACP control API service, single-Operation token verification,
+//! and AES-256-GCM encrypted profile/session/manifest storage backed by
+//! PostgreSQL (`external_agent_profiles.state`) and `BlobStore` (ADR 0269).
+//!
+//! All state is stored in PostgreSQL and `BlobStore` so trusted ACP Pods can
+//! talk to any `server` Pod replica while any `worker` Pod reconciles the
+//! Operation, with zero sticky routing or Pod-local state.
+
+use std::{
+	collections::{BTreeMap, HashMap},
+	sync::{Arc, LazyLock, Mutex},
+	time::Duration,
+};
+
+use aes_gcm::{
+	Aes256Gcm, KeyInit, Nonce,
+	aead::{Aead, AeadCore, OsRng, Payload},
+};
+use aidash_application::{
+	OutsideTx,
+	ports::{
+		blob_store::{FencedBlobs as _, StorageGeneration},
+		capabilities::reconciliation::DirectAcpPermission,
+	},
+	tenancy::TenancyScope,
+};
+use aidash_domain::{
+	capabilities::Digest,
+	external_agent::{
+		AcpProfileKey, AcpProfileMode, Harness,
+		sign_in::{Challenge, validate_callback_url, validate_challenge},
+	},
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::{DateTime, Utc};
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use tokio::sync::Notify;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use super::super::repositories::{
+	external_agent_history,
+	external_agent_profiles::{
+		self, DirectControlJobState, EncryptedBundleRef, StoredBlobEntry, StoredControlPermission,
+		StoredSessionArchive,
+	},
+};
+use crate::{Error, Result, federation::Federation, store::Store};
+
+pub(crate) const TOKEN_PREFIX: &str = "aidash-acp-op-v1.";
+const TOKEN_HKDF_SALT: &[u8] = b"aidash-acp-control-token/v1";
+const BUNDLE_HKDF_SALT: &[u8] = b"aidash-acp-external-bundle/v1";
+const MAX_PROFILE_BYTES: usize = 64 << 20;
+const MAX_SESSION_BYTES: usize = 64 << 20;
+const MAX_OUTPUT_BYTES: usize = 64 << 20;
+const MAX_SESSION_ARCHIVES_PER_PROFILE: usize = 64;
+const PERMISSION_POLL_SLICE: Duration = Duration::from_secs(15);
+const CALLBACK_POLL_SLICE: Duration = Duration::from_secs(10);
+const DB_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Best-effort process-local wakeups so co-located server + worker replicas
+/// wake immediately; cross-replica callers wake on the short DB poll slice.
+static LOCAL_SIGNALS: LazyLock<Mutex<HashMap<Uuid, Arc<Notify>>>> =
+	LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn local_signal(operation_id: Uuid) -> Arc<Notify> {
+	let mut guard = LOCAL_SIGNALS.lock().expect("ACP local signal map");
+	Arc::clone(
+		guard
+			.entry(operation_id)
+			.or_insert_with(|| Arc::new(Notify::new())),
+	)
+}
+
+fn wake_local(operation_id: Uuid) {
+	let notify = {
+		let guard = LOCAL_SIGNALS.lock().expect("ACP local signal map");
+		guard.get(&operation_id).cloned()
+	};
+	if let Some(notify) = notify {
+		notify.notify_waiters();
+	}
+}
+
+fn drop_local(operation_id: Uuid) {
+	let mut guard = LOCAL_SIGNALS.lock().expect("ACP local signal map");
+	if let Some(notify) = guard.remove(&operation_id) {
+		notify.notify_waiters();
+	}
+}
+
+/// Verified claims bound to exactly one External Agent Operation (ADR 0269).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AcpOperationClaims {
+	pub operation_id: Uuid,
+	pub run_id: Uuid,
+	pub tenant: String,
+	pub requester_subject: String,
+	pub harness: String,
+	pub credential_generation: u64,
+	pub allow_profile_write: bool,
+	pub allow_session_write: bool,
+	pub exp: i64,
+}
+
+impl AcpOperationClaims {
+	pub(crate) fn profile_key(&self) -> Result<AcpProfileKey> {
+		let harness = parse_harness(&self.harness)?;
+		AcpProfileKey::new(self.tenant.clone(), self.requester_subject.clone(), harness)
+			.map_err(Into::into)
+	}
+}
+
+pub(crate) fn parse_harness(raw: &str) -> Result<Harness> {
+	match raw {
+		"claude_code" => Ok(Harness::ClaudeCode),
+		"codex" => Ok(Harness::Codex),
+		"antigravity" => Ok(Harness::Antigravity),
+		other => Err(Error::Invalid(format!("unknown harness: {other}"))),
+	}
+}
+
+/// Whether a bearer token belongs to the ACP single-Operation token namespace.
+pub(crate) fn recognizes(token: &str) -> bool {
+	token.starts_with(TOKEN_PREFIX)
+}
+
+/// Extract the Operation UUID from `/internal/acp/v1/jobs/{id}/...`.
+pub(crate) fn path_operation_id(path: &str) -> Option<Uuid> {
+	let rest = path.strip_prefix("/internal/acp/v1/jobs/")?;
+	let segment = rest.split('/').next()?;
+	Uuid::parse_str(segment).ok()
+}
+
+fn token_mac_key(seed_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+	let hkdf = Hkdf::<Sha256>::new(Some(TOKEN_HKDF_SALT), seed_key);
+	let mut key = Zeroizing::new([0u8; 32]);
+	hkdf.expand(b"hmac-sha256", key.as_mut())
+		.expect("fixed HKDF output");
+	key
+}
+
+fn bundle_aead_key(seed_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+	let hkdf = Hkdf::<Sha256>::new(Some(BUNDLE_HKDF_SALT), seed_key);
+	let mut key = Zeroizing::new([0u8; 32]);
+	hkdf.expand(b"aes-256-gcm", key.as_mut())
+		.expect("fixed HKDF output");
+	key
+}
+
+/// Mint a short-lived, single-Operation bearer token for a trusted ACP Pod.
+pub(crate) fn mint_token(seed_key: &[u8; 32], claims: &AcpOperationClaims) -> Result<String> {
+	let payload = serde_json::to_vec(claims)?;
+	let payload_b64 = URL_SAFE_NO_PAD.encode(payload);
+	let key = token_mac_key(seed_key);
+	let mut mac =
+		<Hmac<Sha256> as Mac>::new_from_slice(key.as_ref()).expect("HMAC accepts any key size");
+	mac.update(payload_b64.as_bytes());
+	let sig_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+	Ok(format!("{TOKEN_PREFIX}{payload_b64}.{sig_b64}"))
+}
+
+/// Verify a single-Operation bearer token against its HMAC signature, expiry,
+/// and the Operation ID in the request path.
+pub(crate) fn verify_token(
+	seed_key: &[u8; 32],
+	token: &str,
+	expected_operation: Uuid,
+	now_unix: i64,
+) -> Result<AcpOperationClaims> {
+	let body = token
+		.strip_prefix(TOKEN_PREFIX)
+		.ok_or(Error::Unauthorized)?;
+	let (payload_b64, sig_b64) = body.split_once('.').ok_or(Error::Unauthorized)?;
+	let sig = URL_SAFE_NO_PAD
+		.decode(sig_b64)
+		.map_err(|_| Error::Unauthorized)?;
+	let key = token_mac_key(seed_key);
+	let mut mac =
+		<Hmac<Sha256> as Mac>::new_from_slice(key.as_ref()).expect("HMAC accepts any key size");
+	mac.update(payload_b64.as_bytes());
+	mac.verify_slice(&sig).map_err(|_| Error::Unauthorized)?;
+	let payload = URL_SAFE_NO_PAD
+		.decode(payload_b64)
+		.map_err(|_| Error::Unauthorized)?;
+	let claims: AcpOperationClaims =
+		serde_json::from_slice(&payload).map_err(|_| Error::Unauthorized)?;
+	if claims.exp <= now_unix {
+		return Err(Error::Unauthorized);
+	}
+	if claims.operation_id != expected_operation {
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
+	}
+	Ok(claims)
+}
+
+fn bundle_aad(tenant: &str, kind: &str, owner: &str, generation: u64) -> Vec<u8> {
+	let mut aad = b"aidash-acp-bundle/v1".to_vec();
+	for part in [
+		tenant.as_bytes(),
+		kind.as_bytes(),
+		owner.as_bytes(),
+		&generation.to_be_bytes(),
+	] {
+		aad.extend_from_slice(&(part.len() as u64).to_be_bytes());
+		aad.extend_from_slice(part);
+	}
+	aad
+}
+
+/// Encrypt a `/profile` bundle, `/session` archive, or job manifest with
+/// AES-256-GCM bound to `(tenant, kind, owner, generation)`.
+pub(crate) fn seal_bundle(
+	seed_key: &[u8; 32],
+	tenant: &str,
+	kind: &str,
+	owner: &str,
+	generation: u64,
+	plaintext: &[u8],
+) -> Result<(String, Vec<u8>)> {
+	let key = bundle_aead_key(seed_key);
+	let cipher = Aes256Gcm::new_from_slice(key.as_ref()).expect("256-bit key");
+	let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+	let aad = bundle_aad(tenant, kind, owner, generation);
+	let ciphertext = cipher
+		.encrypt(
+			&nonce,
+			Payload {
+				msg: plaintext,
+				aad: &aad,
+			},
+		)
+		.map_err(|_| Error::Invalid("ACP bundle encryption failed".into()))?;
+	Ok((URL_SAFE_NO_PAD.encode(nonce.as_slice()), ciphertext))
+}
+
+/// Decrypt an AES-256-GCM bundle after verifying its AAD.
+pub(crate) fn open_bundle(
+	seed_key: &[u8; 32],
+	tenant: &str,
+	kind: &str,
+	owner: &str,
+	generation: u64,
+	nonce_b64: &str,
+	ciphertext: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+	let nonce = URL_SAFE_NO_PAD
+		.decode(nonce_b64)
+		.map_err(|_| Error::Invalid("invalid ACP bundle nonce".into()))?;
+	if nonce.len() != 12 {
+		return Err(Error::Invalid("invalid ACP bundle nonce length".into()));
+	}
+	let key = bundle_aead_key(seed_key);
+	let cipher = Aes256Gcm::new_from_slice(key.as_ref()).expect("256-bit key");
+	let aad = bundle_aad(tenant, kind, owner, generation);
+	cipher
+		.decrypt(
+			Nonce::from_slice(&nonce),
+			Payload {
+				msg: ciphertext,
+				aad: &aad,
+			},
+		)
+		.map(Zeroizing::new)
+		.map_err(|_| Error::Invalid("ACP bundle decryption failed".into()))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn put_encrypted_blob(
+	outside: &mut OutsideTx,
+	store: &Store,
+	seed_key: &[u8; 32],
+	tenant: &str,
+	kind: &str,
+	owner: &str,
+	generation: u64,
+	plaintext: &[u8],
+	now: DateTime<Utc>,
+) -> Result<EncryptedBundleRef> {
+	let (nonce_b64, ciphertext) =
+		seal_bundle(seed_key, tenant, kind, owner, generation, plaintext)?;
+	let entry = put_raw_blob(outside, store, tenant, ciphertext).await?;
+	Ok(EncryptedBundleRef {
+		digest: entry.digest,
+		bytes: entry.size,
+		nonce_b64,
+		generation,
+		updated_at: now,
+	})
+}
+
+async fn get_encrypted_blob(
+	outside: &mut OutsideTx,
+	store: &Store,
+	seed_key: &[u8; 32],
+	tenant: &str,
+	kind: &str,
+	owner: &str,
+	reference: &EncryptedBundleRef,
+) -> Result<Option<Vec<u8>>> {
+	let entry = StoredBlobEntry {
+		digest: reference.digest.clone(),
+		size: reference.bytes,
+	};
+	let Some(ciphertext) = read_blob_optional(outside, store, tenant, &entry).await? else {
+		return Ok(None);
+	};
+	let plaintext = open_bundle(
+		seed_key,
+		tenant,
+		kind,
+		owner,
+		reference.generation,
+		&reference.nonce_b64,
+		&ciphertext,
+	)?;
+	Ok(Some(plaintext.to_vec()))
+}
+
+async fn put_raw_blob(
+	outside: &mut OutsideTx,
+	store: &Store,
+	tenant: &str,
+	bytes: Vec<u8>,
+) -> Result<StoredBlobEntry> {
+	let digest = Digest::from_bytes(Sha256::digest(&bytes).into());
+	let size = bytes.len() as u64;
+	let blobs = store.capabilities.blob_store().await?;
+	blobs
+		.put_generation(
+			outside,
+			tenant,
+			digest,
+			size,
+			StorageGeneration::UNFENCED,
+			Box::pin(std::io::Cursor::new(bytes)),
+		)
+		.await?;
+	Ok(StoredBlobEntry {
+		digest: digest.to_string(),
+		size,
+	})
+}
+
+async fn read_blob_optional(
+	outside: &mut OutsideTx,
+	store: &Store,
+	tenant: &str,
+	entry: &StoredBlobEntry,
+) -> Result<Option<Vec<u8>>> {
+	let digest: Digest = entry
+		.digest
+		.parse()
+		.map_err(|_| Error::Invalid("invalid blob digest".into()))?;
+	let blobs = store.capabilities.blob_store().await?;
+	let mut bytes = Vec::with_capacity(entry.size as usize);
+	let Some(_) = blobs
+		.read_generation(
+			outside,
+			tenant,
+			digest,
+			StorageGeneration::UNFENCED,
+			None,
+			&mut bytes,
+		)
+		.await?
+	else {
+		return Ok(None);
+	};
+	Ok(Some(bytes))
+}
+
+/// Encrypted manifest persisted in `BlobStore` for one in-flight ACP job.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredJobManifest {
+	job: Value,
+	files: Vec<Value>,
+	prior_session: Option<StoredSessionArchive>,
+	has_profile: bool,
+	profile_writable: bool,
+	session_writable: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct PermissionAskInput {
+	pub kind: Option<String>,
+	pub title: Option<String>,
+	#[serde(default)]
+	pub locations: Vec<String>,
+	pub wait_seconds: u64,
+}
+
+/// Prepare a direct-control ACP job in PostgreSQL + `BlobStore` and mint its
+/// short-lived single-Operation bearer token.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_job(
+	outside: &mut OutsideTx,
+	store: &Store,
+	seed_key: &[u8; 32],
+	profile: &AcpProfileKey,
+	run_id: Uuid,
+	job_id: Uuid,
+	profile_mode: AcpProfileMode,
+	job: Value,
+	files: Vec<Value>,
+	input_bytes: BTreeMap<Uuid, Vec<u8>>,
+	prior_exchange: Option<Uuid>,
+) -> Result<String> {
+	let now = Utc::now();
+	let op_name = job["request"]["operation"].as_str().unwrap_or("prompt");
+	let is_auth = op_name == "authenticate";
+	let is_gateway = !job["gateway"].is_null();
+	let needs_exclusive_lease =
+		(profile_mode == AcpProfileMode::MasterSerialized || is_auth) && !is_gateway;
+	let allow_profile_write = needs_exclusive_lease;
+	let allow_session_write = op_name == "prompt";
+	let timeout_seconds = job["timeout_seconds"]
+		.as_u64()
+		.unwrap_or(600)
+		.clamp(1, 3600);
+
+	// Stage input files into `BlobStore` outside PostgreSQL transactions.
+	let mut input_blobs = BTreeMap::new();
+	for (file_id, bytes) in input_bytes {
+		let entry = put_raw_blob(outside, store, &profile.tenant, bytes).await?;
+		input_blobs.insert(file_id, entry);
+	}
+
+	let scope = TenancyScope::tenant(&profile.tenant)?;
+	// Inspect existing profile state, verify/acquire checkout lease if needed,
+	// and resolve any prior encrypted `/session` archive.
+	let (credential_generation, has_profile, prior_session) = store
+		.control_pool
+		.scoped_with(outside, &scope, async |tx| {
+			if needs_exclusive_lease {
+				let ttl_seconds = i64::try_from(timeout_seconds).unwrap_or(600) + 300;
+				let _ = external_agent_profiles::acquire_profile_checkout_lease(
+					tx.as_mut(),
+					profile,
+					job_id,
+					ttl_seconds,
+					now,
+				)
+				.await?;
+			}
+			Ok(external_agent_profiles::read_profile_state(
+				tx.as_mut(),
+				profile,
+				|state, generation| {
+					let prior =
+						prior_exchange.and_then(|id| state.session_archives.get(&id).cloned());
+					Ok((generation, state.profile_bundle.is_some(), prior))
+				},
+			)
+			.await?
+			.unwrap_or((0, false, None)))
+		})
+		.await?;
+
+	let manifest = StoredJobManifest {
+		job,
+		files,
+		prior_session,
+		has_profile,
+		profile_writable: allow_profile_write,
+		session_writable: allow_session_write,
+	};
+	let manifest_bytes = serde_json::to_vec(&manifest)?;
+	let manifest_owner = format!("{}:{job_id}", profile.scope_key());
+	let manifest_ref = put_encrypted_blob(
+		outside,
+		store,
+		seed_key,
+		&profile.tenant,
+		"manifest",
+		&manifest_owner,
+		1,
+		&manifest_bytes,
+		now,
+	)
+	.await?;
+
+	store
+		.control_pool
+		.scoped_with(outside, &scope, async |tx| {
+			external_agent_profiles::mutate_profile_state(tx.as_mut(), profile, now, |state, _| {
+				// Reap stale direct-control entries older than 24 hours.
+				let cutoff = now - chrono::Duration::hours(24);
+				state.direct_control_jobs.retain(|existing_id, entry| {
+					*existing_id == job_id || entry.updated_at >= cutoff
+				});
+				state
+					.direct_control_jobs
+					.entry(job_id)
+					.and_modify(|entry| {
+						entry.manifest = manifest_ref.clone();
+						entry.input_blobs = input_blobs.clone();
+						entry.updated_at = now;
+					})
+					.or_insert_with(|| DirectControlJobState {
+						manifest: manifest_ref,
+						input_blobs,
+						staged_outputs: BTreeMap::new(),
+						permissions: BTreeMap::new(),
+						sign_in_challenge: None,
+						sign_in_callback: None,
+						sign_in_callback_delivered: false,
+						completion: None,
+						updated_at: now,
+					});
+				Ok(())
+			})
+			.await
+		})
+		.await?;
+
+	let claims = AcpOperationClaims {
+		operation_id: job_id,
+		run_id,
+		tenant: profile.tenant.clone(),
+		requester_subject: profile.requester_subject.clone(),
+		harness: profile.harness.as_str().to_owned(),
+		credential_generation,
+		allow_profile_write,
+		allow_session_write,
+		exp: now.timestamp() + i64::try_from(timeout_seconds).unwrap_or(600) + 300,
+	};
+	mint_token(seed_key, &claims)
+}
+
+/// Remove a settled or cancelled direct-control job from PostgreSQL and release
+/// any remaining profile checkout lease it held.
+pub(crate) async fn finish_job(store: &Store, profile: &AcpProfileKey, job_id: Uuid) -> Result<()> {
+	let now = Utc::now();
+	let scope = TenancyScope::tenant(&profile.tenant)?;
+	store
+		.control_pool
+		.scoped(&scope, async |tx| {
+			external_agent_profiles::mutate_profile_state(tx.as_mut(), profile, now, |state, _| {
+				state.direct_control_jobs.remove(&job_id);
+				if state
+					.checkout_lease
+					.as_ref()
+					.is_some_and(|lease| lease.operation_id == job_id)
+				{
+					state.checkout_lease = None;
+				}
+				Ok(())
+			})
+			.await
+		})
+		.await?;
+	drop_local(job_id);
+	Ok(())
+}
+
+async fn load_manifest(
+	outside: &mut OutsideTx,
+	store: &Store,
+	seed_key: &[u8; 32],
+	profile: &AcpProfileKey,
+	job_id: Uuid,
+) -> Result<StoredJobManifest> {
+	let scope = TenancyScope::tenant(&profile.tenant)?;
+	let manifest_ref = store
+		.control_pool
+		.scoped_with(outside, &scope, async |tx| {
+			external_agent_profiles::read_profile_state(tx.as_mut(), profile, |state, _| {
+				Ok(state
+					.direct_control_jobs
+					.get(&job_id)
+					.map(|job| job.manifest.clone()))
+			})
+			.await
+		})
+		.await?
+		.flatten()
+		.ok_or_else(|| Error::NotFound("ACP control job not registered".into()))?;
+	let owner = format!("{}:{job_id}", profile.scope_key());
+	let bytes = get_encrypted_blob(
+		outside,
+		store,
+		seed_key,
+		&profile.tenant,
+		"manifest",
+		&owner,
+		&manifest_ref,
+	)
+	.await?
+	.ok_or_else(|| Error::NotFound("ACP control manifest unavailable".into()))?;
+	serde_json::from_slice(&bytes).map_err(Into::into)
+}
+
+pub(crate) async fn manifest(
+	outside: &mut OutsideTx,
+	runtime: &Federation,
+	claims: &AcpOperationClaims,
+) -> Result<Value> {
+	let profile = claims.profile_key()?;
+	let stored = load_manifest(
+		outside,
+		&runtime.store,
+		&runtime.config.transaction_seed_key,
+		&profile,
+		claims.operation_id,
+	)
+	.await?;
+	Ok(json!({
+		"job": stored.job,
+		"files": stored.files,
+		"has_profile": stored.has_profile,
+		"has_session": stored.prior_session.is_some(),
+		"profile_writable": claims.allow_profile_write && stored.profile_writable,
+		"session_writable": claims.allow_session_write && stored.session_writable,
+	}))
+}
+
+pub(crate) async fn get_profile(
+	outside: &mut OutsideTx,
+	runtime: &Federation,
+	claims: &AcpOperationClaims,
+) -> Result<Option<Vec<u8>>> {
+	let profile = claims.profile_key()?;
+	let scope = TenancyScope::tenant(&claims.tenant)?;
+	let loaded = runtime
+		.store
+		.control_pool
+		.scoped_with(outside, &scope, async |tx| {
+			external_agent_profiles::load_profile_bundle(tx.as_mut(), &profile).await
+		})
+		.await?;
+	let Some((_, bundle_ref)) = loaded else {
+		return Ok(None);
+	};
+	get_encrypted_blob(
+		outside,
+		&runtime.store,
+		&runtime.config.transaction_seed_key,
+		&claims.tenant,
+		"profile",
+		&profile.scope_key(),
+		&bundle_ref,
+	)
+	.await
+}
+
+pub(crate) async fn put_profile(
+	outside: &mut OutsideTx,
+	runtime: &Federation,
+	claims: &AcpOperationClaims,
+	plaintext: Vec<u8>,
+) -> Result<Value> {
+	if !claims.allow_profile_write {
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
+	}
+	if plaintext.len() > MAX_PROFILE_BYTES {
+		return Err(Error::Invalid("ACP profile bundle exceeds limit".into()));
+	}
+	let profile = claims.profile_key()?;
+	let now = Utc::now();
+	let stored = load_manifest(
+		outside,
+		&runtime.store,
+		&runtime.config.transaction_seed_key,
+		&profile,
+		claims.operation_id,
+	)
+	.await?;
+	let is_sign_in = stored.job["request"]["operation"] == "authenticate";
+	let target_generation = if is_sign_in {
+		claims.credential_generation.saturating_add(1)
+	} else {
+		claims.credential_generation
+	};
+	let bundle_ref = put_encrypted_blob(
+		outside,
+		&runtime.store,
+		&runtime.config.transaction_seed_key,
+		&claims.tenant,
+		"profile",
+		&profile.scope_key(),
+		target_generation,
+		&plaintext,
+		now,
+	)
+	.await?;
+	let scope = TenancyScope::tenant(&claims.tenant)?;
+	let generation = runtime
+		.store
+		.control_pool
+		.scoped_with(outside, &scope, async |tx| {
+			external_agent_profiles::save_profile_bundle(
+				tx.as_mut(),
+				&profile,
+				claims.operation_id,
+				bundle_ref,
+				is_sign_in,
+				now,
+			)
+			.await
+		})
+		.await?;
+	Ok(json!({ "saved": true, "credential_generation": generation }))
+}
+
+pub(crate) async fn get_session(
+	outside: &mut OutsideTx,
+	runtime: &Federation,
+	claims: &AcpOperationClaims,
+) -> Result<Option<Vec<u8>>> {
+	let profile = claims.profile_key()?;
+	let stored = load_manifest(
+		outside,
+		&runtime.store,
+		&runtime.config.transaction_seed_key,
+		&profile,
+		claims.operation_id,
+	)
+	.await?;
+	let Some(prior) = stored.prior_session else {
+		return Ok(None);
+	};
+	get_encrypted_blob(
+		outside,
+		&runtime.store,
+		&runtime.config.transaction_seed_key,
+		&claims.tenant,
+		"session",
+		&prior.owner,
+		&prior.bundle,
+	)
+	.await
+}
+
+pub(crate) async fn put_session(
+	outside: &mut OutsideTx,
+	runtime: &Federation,
+	claims: &AcpOperationClaims,
+	plaintext: Vec<u8>,
+) -> Result<Value> {
+	if !claims.allow_session_write {
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
+	}
+	if plaintext.len() > MAX_SESSION_BYTES {
+		return Err(Error::Invalid("ACP session archive exceeds limit".into()));
+	}
+	let profile = claims.profile_key()?;
+	let owner = format!("{}:{}", claims.run_id, claims.operation_id);
+	let now = Utc::now();
+	let bundle_ref = put_encrypted_blob(
+		outside,
+		&runtime.store,
+		&runtime.config.transaction_seed_key,
+		&claims.tenant,
+		"session",
+		&owner,
+		1,
+		&plaintext,
+		now,
+	)
+	.await?;
+	let scope = TenancyScope::tenant(&claims.tenant)?;
+	let saved_digest = bundle_ref.digest.clone();
+	let saved_bytes = bundle_ref.bytes;
+	runtime
+		.store
+		.control_pool
+		.scoped_with(outside, &scope, async |tx| {
+			external_agent_profiles::mutate_profile_state(tx.as_mut(), &profile, now, |state, _| {
+				state.session_archives.insert(
+					claims.operation_id,
+					StoredSessionArchive {
+						bundle: bundle_ref,
+						owner,
+					},
+				);
+				while state.session_archives.len() > MAX_SESSION_ARCHIVES_PER_PROFILE {
+					let oldest = state
+						.session_archives
+						.iter()
+						.min_by_key(|(_, entry)| entry.bundle.updated_at)
+						.map(|(id, _)| *id);
+					let Some(id) = oldest else {
+						break;
+					};
+					state.session_archives.remove(&id);
+				}
+				Ok(())
+			})
+			.await
+		})
+		.await?;
+	Ok(json!({ "saved": true, "digest": saved_digest, "bytes": saved_bytes }))
+}
+
+pub(crate) async fn get_input(
+	outside: &mut OutsideTx,
+	runtime: &Federation,
+	claims: &AcpOperationClaims,
+	file_id: Uuid,
+) -> Result<Vec<u8>> {
+	let profile = claims.profile_key()?;
+	let scope = TenancyScope::tenant(&claims.tenant)?;
+	let entry = runtime
+		.store
+		.control_pool
+		.scoped_with(outside, &scope, async |tx| {
+			external_agent_profiles::read_profile_state(tx.as_mut(), &profile, |state, _| {
+				Ok(state
+					.direct_control_jobs
+					.get(&claims.operation_id)
+					.and_then(|job| job.input_blobs.get(&file_id).cloned()))
+			})
+			.await
+		})
+		.await?
+		.flatten()
+		.ok_or_else(|| Error::NotFound("unknown admitted input file".into()))?;
+	read_blob(outside, &runtime.store, &claims.tenant, &entry).await
+}
+
+pub(crate) async fn put_output(
+	outside: &mut OutsideTx,
+	runtime: &Federation,
+	claims: &AcpOperationClaims,
+	file_id: Uuid,
+	bytes: Vec<u8>,
+) -> Result<Value> {
+	if bytes.len() > MAX_OUTPUT_BYTES {
+		return Err(Error::Invalid("ACP output file exceeds limit".into()));
+	}
+	let profile = claims.profile_key()?;
+	let entry = put_raw_blob(outside, &runtime.store, &claims.tenant, bytes).await?;
+	let now = Utc::now();
+	let scope = TenancyScope::tenant(&claims.tenant)?;
+	let digest = entry.digest.clone();
+	let size = entry.size;
+	runtime
+		.store
+		.control_pool
+		.scoped_with(outside, &scope, async |tx| {
+			external_agent_profiles::mutate_profile_state(tx.as_mut(), &profile, now, |state, _| {
+				let job = state
+					.direct_control_jobs
+					.get_mut(&claims.operation_id)
+					.ok_or_else(|| Error::NotFound("ACP control job not registered".into()))?;
+				job.staged_outputs.insert(file_id, entry);
+				job.updated_at = now;
+				Ok(())
+			})
+			.await
+		})
+		.await?;
+	Ok(json!({ "stored": true, "digest": digest, "size": size }))
+}
+
+/// Read an output file previously uploaded by `aidash-acp control` directly
+/// from `BlobStore` without calling the Runner.
+pub(crate) async fn read_staged_output(
+	outside: &mut OutsideTx,
+	store: &Store,
+	profile: &AcpProfileKey,
+	job_id: Uuid,
+	file_id: Uuid,
+) -> Result<Option<Vec<u8>>> {
+	let scope = TenancyScope::tenant(&profile.tenant)?;
+	let entry = store
+		.control_pool
+		.scoped_with(outside, &scope, async |tx| {
+			external_agent_profiles::read_profile_state(tx.as_mut(), profile, |state, _| {
+				Ok(state
+					.direct_control_jobs
+					.get(&job_id)
+					.and_then(|job| job.staged_outputs.get(&file_id).cloned()))
+			})
+			.await
+		})
+		.await?
+		.flatten();
+	let Some(entry) = entry else {
+		return Ok(None);
+	};
+	read_blob(outside, store, &profile.tenant, &entry)
+		.await
+		.map(Some)
+}
+
+async fn read_blob(
+	outside: &mut OutsideTx,
+	store: &Store,
+	tenant: &str,
+	entry: &StoredBlobEntry,
+) -> Result<Vec<u8>> {
+	read_blob_optional(outside, store, tenant, entry)
+		.await?
+		.ok_or_else(|| Error::NotFound("staged ACP blob unavailable".into()))
+}
+
+pub(crate) async fn append_history(
+	runtime: &Federation,
+	claims: &AcpOperationClaims,
+	payload: Value,
+) -> Result<Value> {
+	let records = payload["records"]
+		.as_array()
+		.ok_or_else(|| Error::Invalid("records array is required".into()))?
+		.clone();
+	let count = records.len();
+	if !records.is_empty() {
+		let scope = TenancyScope::tenant(&claims.tenant)?;
+		runtime
+			.store
+			.control_pool
+			.scoped(&scope, async |tx| {
+				external_agent_history::append_streamed(
+					tx,
+					&claims.tenant,
+					claims.run_id,
+					claims.operation_id,
+					records,
+				)
+				.await
+			})
+			.await?;
+	}
+	Ok(json!({ "accepted": count }))
+}
+
+/// Register or poll a permission request from an ACP Pod. Returns `Some(answer)`
+/// once answered, or `None` after a bounded poll slice so callers re-poll
+/// without holding long-lived HTTP connections open across proxies.
+pub(crate) async fn request_permission(
+	runtime: &Federation,
+	claims: &AcpOperationClaims,
+	permission_id: String,
+	input: PermissionAskInput,
+) -> Result<Option<String>> {
+	if permission_id.is_empty() || permission_id.len() > 64 {
+		return Err(Error::Invalid("invalid permission id".into()));
+	}
+	let profile = claims.profile_key()?;
+	let scope = TenancyScope::tenant(&claims.tenant)?;
+	let now = Utc::now();
+	let existing = runtime
+		.store
+		.control_pool
+		.scoped(&scope, async |tx| {
+			external_agent_profiles::mutate_profile_state(tx.as_mut(), &profile, now, |state, _| {
+				let job = state
+					.direct_control_jobs
+					.get_mut(&claims.operation_id)
+					.ok_or_else(|| Error::NotFound("ACP control job not registered".into()))?;
+				let slot = job
+					.permissions
+					.entry(permission_id.clone())
+					.or_insert_with(|| StoredControlPermission {
+						id: permission_id.clone(),
+						kind: input.kind,
+						title: input.title,
+						locations: input.locations,
+						wait_seconds: input.wait_seconds.clamp(1, 3600),
+						answer: None,
+					});
+				job.updated_at = now;
+				Ok(slot.answer.clone())
+			})
+			.await
+		})
+		.await?;
+	if let Some(answer) = existing {
+		return Ok(Some(answer));
+	}
+
+	let notify = local_signal(claims.operation_id);
+	let slice = Duration::from_secs(input.wait_seconds.clamp(1, 3600)).min(PERMISSION_POLL_SLICE);
+	let deadline = tokio::time::Instant::now() + slice;
+	loop {
+		let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+		if remaining.is_zero() {
+			return Ok(None);
+		}
+		let step = remaining.min(DB_POLL_INTERVAL);
+		let _ = tokio::time::timeout(step, notify.notified()).await;
+		let answer = runtime
+			.store
+			.control_pool
+			.scoped(&scope, async |tx| {
+				external_agent_profiles::read_profile_state(tx.as_mut(), &profile, |state, _| {
+					Ok(state
+						.direct_control_jobs
+						.get(&claims.operation_id)
+						.and_then(|job| job.permissions.get(&permission_id))
+						.and_then(|slot| slot.answer.clone()))
+				})
+				.await
+			})
+			.await?
+			.flatten();
+		if let Some(answer) = answer {
+			return Ok(Some(answer));
+		}
+	}
+}
+
+/// List unanswered permission requests raised directly by an ACP Pod.
+pub(crate) async fn pending_permissions(
+	store: &Store,
+	profile: &AcpProfileKey,
+	job_id: Uuid,
+) -> Result<Vec<DirectAcpPermission>> {
+	let scope = TenancyScope::tenant(&profile.tenant)?;
+	let list = store
+		.control_pool
+		.scoped(&scope, async |tx| {
+			external_agent_profiles::read_profile_state(tx.as_mut(), profile, |state, _| {
+				Ok(state
+					.direct_control_jobs
+					.get(&job_id)
+					.map(|job| {
+						job.permissions
+							.values()
+							.filter(|slot| slot.answer.is_none())
+							.map(|slot| DirectAcpPermission {
+								id: slot.id.clone(),
+								kind: slot.kind.clone(),
+								title: slot.title.clone(),
+								locations: slot.locations.clone(),
+							})
+							.collect()
+					})
+					.unwrap_or_default())
+			})
+			.await
+		})
+		.await?
+		.unwrap_or_default();
+	Ok(list)
+}
+
+/// Answer a pending permission request raised directly by an ACP Pod. Returns
+/// `Ok(true)` if the job was registered for direct control, `Ok(false)` if not.
+pub(crate) async fn answer_permission(
+	store: &Store,
+	profile: &AcpProfileKey,
+	job_id: Uuid,
+	permission_id: &str,
+	answer: &str,
+) -> Result<bool> {
+	if !matches!(answer, "allow_once" | "reject_once") {
+		return Err(Error::Invalid("invalid permission answer".into()));
+	}
+	let now = Utc::now();
+	let scope = TenancyScope::tenant(&profile.tenant)?;
+	let handled = store
+		.control_pool
+		.scoped(&scope, async |tx| {
+			external_agent_profiles::mutate_profile_state(tx.as_mut(), profile, now, |state, _| {
+				let Some(job) = state.direct_control_jobs.get_mut(&job_id) else {
+					return Ok(false);
+				};
+				let Some(slot) = job.permissions.get_mut(permission_id) else {
+					return Ok(true);
+				};
+				if slot.answer.is_none() {
+					slot.answer = Some(answer.to_owned());
+					job.updated_at = now;
+				}
+				Ok(true)
+			})
+			.await
+		})
+		.await?;
+	if handled {
+		wake_local(job_id);
+	}
+	Ok(handled)
+}
+
+pub(crate) async fn publish_sign_in_challenge(
+	runtime: &Federation,
+	claims: &AcpOperationClaims,
+	challenge: Challenge,
+) -> Result<Value> {
+	let profile = claims.profile_key()?;
+	validate_challenge(profile.harness, &challenge)?;
+	let now = Utc::now();
+	let scope = TenancyScope::tenant(&claims.tenant)?;
+	runtime
+		.store
+		.control_pool
+		.scoped(&scope, async |tx| {
+			external_agent_profiles::mutate_profile_state(tx.as_mut(), &profile, now, |state, _| {
+				let job = state
+					.direct_control_jobs
+					.get_mut(&claims.operation_id)
+					.ok_or_else(|| Error::NotFound("ACP control job not registered".into()))?;
+				job.sign_in_challenge = Some(challenge);
+				job.updated_at = now;
+				Ok(())
+			})
+			.await
+		})
+		.await?;
+	Ok(json!({ "published": true }))
+}
+
+/// Read the latest sign-in OAuth challenge published directly by `aidash-acp`,
+/// if this job is registered for direct control.
+pub(crate) async fn sign_in_challenge(
+	store: &Store,
+	profile: &AcpProfileKey,
+	job_id: Uuid,
+) -> Result<Option<Result<Challenge>>> {
+	let scope = TenancyScope::tenant(&profile.tenant)?;
+	let outcome = store
+		.control_pool
+		.scoped(&scope, async |tx| {
+			external_agent_profiles::read_profile_state(tx.as_mut(), profile, |state, _| {
+				let Some(job) = state.direct_control_jobs.get(&job_id) else {
+					return Ok(None);
+				};
+				if job.sign_in_callback_delivered {
+					return Ok(Some(Err(Error::Conflict(
+						"EXTERNAL_AGENT_SIGN_IN_ALREADY_DELIVERED".into(),
+					))));
+				}
+				Ok(Some(match &job.sign_in_challenge {
+					Some(challenge) => Ok(challenge.clone()),
+					None => Err(Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into())),
+				}))
+			})
+			.await
+		})
+		.await?
+		.flatten();
+	Ok(outcome)
+}
+
+/// Deliver a validated OAuth loopback callback URL directly to the waiting ACP
+/// Pod if this job is registered for direct control.
+pub(crate) async fn deliver_sign_in_callback(
+	store: &Store,
+	profile: &AcpProfileKey,
+	job_id: Uuid,
+	callback_url: &str,
+) -> Result<Option<Result<()>>> {
+	let now = Utc::now();
+	let scope = TenancyScope::tenant(&profile.tenant)?;
+	let outcome = store
+		.control_pool
+		.scoped(&scope, async |tx| {
+			external_agent_profiles::mutate_profile_state(tx.as_mut(), profile, now, |state, _| {
+				let Some(job) = state.direct_control_jobs.get_mut(&job_id) else {
+					return Ok(None);
+				};
+				if job.sign_in_callback_delivered || job.sign_in_callback.is_some() {
+					return Ok(Some(Err(Error::Conflict(
+						"EXTERNAL_AGENT_SIGN_IN_ALREADY_DELIVERED".into(),
+					))));
+				}
+				let Some(challenge) = &job.sign_in_challenge else {
+					return Ok(Some(Err(Error::Conflict(
+						"EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into(),
+					))));
+				};
+				if let Err(err) = validate_callback_url(challenge, callback_url) {
+					return Ok(Some(Err(err.into())));
+				}
+				job.sign_in_callback = Some(callback_url.to_owned());
+				job.updated_at = now;
+				Ok(Some(Ok(())))
+			})
+			.await
+		})
+		.await?;
+	if matches!(outcome, Some(Ok(()))) {
+		wake_local(job_id);
+	}
+	Ok(outcome)
+}
+
+pub(crate) async fn poll_sign_in_callback(
+	runtime: &Federation,
+	claims: &AcpOperationClaims,
+) -> Result<Option<String>> {
+	let profile = claims.profile_key()?;
+	let scope = TenancyScope::tenant(&claims.tenant)?;
+	let notify = local_signal(claims.operation_id);
+	let deadline = tokio::time::Instant::now() + CALLBACK_POLL_SLICE;
+	loop {
+		let now = Utc::now();
+		let taken = runtime
+			.store
+			.control_pool
+			.scoped(&scope, async |tx| {
+				external_agent_profiles::mutate_profile_state(
+					tx.as_mut(),
+					&profile,
+					now,
+					|state, _| {
+						let job = state
+							.direct_control_jobs
+							.get_mut(&claims.operation_id)
+							.ok_or_else(|| {
+								Error::NotFound("ACP control job not registered".into())
+							})?;
+						if let Some(url) = job.sign_in_callback.take() {
+							job.sign_in_callback_delivered = true;
+							job.updated_at = now;
+							return Ok(Some(url));
+						}
+						Ok(None)
+					},
+				)
+				.await
+			})
+			.await?;
+		if let Some(url) = taken {
+			return Ok(Some(url));
+		}
+		let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+		if remaining.is_zero() {
+			return Ok(None);
+		}
+		let _ = tokio::time::timeout(remaining.min(DB_POLL_INTERVAL), notify.notified()).await;
+	}
+}
+
+pub(crate) async fn complete_job(
+	runtime: &Federation,
+	claims: &AcpOperationClaims,
+	payload: Value,
+) -> Result<Value> {
+	if !payload["reply"].is_object() {
+		return Err(Error::Invalid("missing reply in ACP completion".into()));
+	}
+	let profile = claims.profile_key()?;
+	let now = Utc::now();
+	let scope = TenancyScope::tenant(&claims.tenant)?;
+	runtime
+		.store
+		.control_pool
+		.scoped(&scope, async |tx| {
+			external_agent_profiles::mutate_profile_state(tx.as_mut(), &profile, now, |state, _| {
+				let job = state
+					.direct_control_jobs
+					.get_mut(&claims.operation_id)
+					.ok_or_else(|| Error::NotFound("ACP control job not registered".into()))?;
+				job.completion = Some(payload);
+				job.updated_at = now;
+				if claims.allow_profile_write
+					&& state
+						.checkout_lease
+						.as_ref()
+						.is_some_and(|lease| lease.operation_id == claims.operation_id)
+				{
+					state.checkout_lease = None;
+				}
+				Ok(())
+			})
+			.await
+		})
+		.await?;
+	Ok(json!({ "committed": true }))
+}
+
+/// Read the committed completion payload of a direct-control ACP job from
+/// PostgreSQL.
+pub(crate) async fn completion(
+	store: &Store,
+	profile: &AcpProfileKey,
+	job_id: Uuid,
+) -> Result<Option<Value>> {
+	let scope = TenancyScope::tenant(&profile.tenant)?;
+	let payload = store
+		.control_pool
+		.scoped(&scope, async |tx| {
+			external_agent_profiles::read_profile_state(tx.as_mut(), profile, |state, _| {
+				Ok(state
+					.direct_control_jobs
+					.get(&job_id)
+					.and_then(|job| job.completion.clone()))
+			})
+			.await
+		})
+		.await?
+		.flatten();
+	Ok(payload)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_domain::external_agent::sign_in::SignInFlow;
+
+	fn sample_claims(op: Uuid, exp: i64) -> AcpOperationClaims {
+		AcpOperationClaims {
+			operation_id: op,
+			run_id: Uuid::from_u128(2),
+			tenant: "acme".into(),
+			requester_subject: "alice".into(),
+			harness: "codex".into(),
+			credential_generation: 3,
+			allow_profile_write: true,
+			allow_session_write: true,
+			exp,
+		}
+	}
+
+	#[test]
+	fn single_operation_token_enforces_signature_expiry_and_operation_scope() {
+		let seed = [7u8; 32];
+		let op = Uuid::from_u128(11);
+		let other = Uuid::from_u128(12);
+		let claims = sample_claims(op, 2_000);
+		let token = mint_token(&seed, &claims).unwrap();
+		assert!(recognizes(&token));
+
+		assert_eq!(verify_token(&seed, &token, op, 1_999).unwrap(), claims);
+		// Expired token is refused.
+		assert!(matches!(
+			verify_token(&seed, &token, op, 2_000),
+			Err(Error::Unauthorized)
+		));
+		// Token bound to another Operation is refused with WrongScope.
+		assert!(matches!(
+			verify_token(&seed, &token, other, 1_999),
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope
+			))
+		));
+		// Different key or tampered token is refused.
+		assert!(matches!(
+			verify_token(&[8u8; 32], &token, op, 1_999),
+			Err(Error::Unauthorized)
+		));
+		let mut tampered = token.clone();
+		tampered.push('x');
+		assert!(matches!(
+			verify_token(&seed, &tampered, op, 1_999),
+			Err(Error::Unauthorized)
+		));
+		assert_eq!(
+			path_operation_id(&format!("/internal/acp/v1/jobs/{op}/manifest")),
+			Some(op)
+		);
+	}
+
+	#[test]
+	fn encrypted_bundle_aead_isolates_tenant_kind_owner_and_generation() {
+		let seed = [9u8; 32];
+		let plaintext = b"oauth-refresh-bundle-bytes";
+		let (nonce, ciphertext) =
+			seal_bundle(&seed, "acme", "profile", "alice:codex", 2, plaintext).unwrap();
+		assert_ne!(ciphertext, plaintext);
+
+		let opened = open_bundle(
+			&seed,
+			"acme",
+			"profile",
+			"alice:codex",
+			2,
+			&nonce,
+			&ciphertext,
+		)
+		.unwrap();
+		assert_eq!(opened.as_slice(), plaintext);
+
+		// Cross-tenant, cross-kind, cross-owner, and cross-generation decryption must fail.
+		assert!(
+			open_bundle(
+				&seed,
+				"other",
+				"profile",
+				"alice:codex",
+				2,
+				&nonce,
+				&ciphertext
+			)
+			.is_err()
+		);
+		assert!(
+			open_bundle(
+				&seed,
+				"acme",
+				"session",
+				"alice:codex",
+				2,
+				&nonce,
+				&ciphertext
+			)
+			.is_err()
+		);
+		assert!(
+			open_bundle(
+				&seed,
+				"acme",
+				"profile",
+				"bob:codex",
+				2,
+				&nonce,
+				&ciphertext
+			)
+			.is_err()
+		);
+		assert!(
+			open_bundle(
+				&seed,
+				"acme",
+				"profile",
+				"alice:codex",
+				3,
+				&nonce,
+				&ciphertext
+			)
+			.is_err()
+		);
+	}
+
+	#[test]
+	fn direct_control_job_state_serializes_sign_in_permissions_and_outputs() {
+		let now = Utc::now();
+		let challenge = Challenge {
+			flow: SignInFlow::LoopbackRedirect,
+			harness: Harness::Codex,
+			authorization_url: "https://auth.openai.com/oauth/authorize?state=abc".into(),
+			callback_host: "localhost".into(),
+			callback_port: 1455,
+			callback_path: "/auth/callback".into(),
+		};
+		let state = DirectControlJobState {
+			manifest: EncryptedBundleRef {
+				digest: "b".repeat(64),
+				bytes: 256,
+				nonce_b64: "AAAAAAAAAAAAAAAA".into(),
+				generation: 1,
+				updated_at: now,
+			},
+			input_blobs: BTreeMap::from([(
+				Uuid::from_u128(1),
+				StoredBlobEntry {
+					digest: "c".repeat(64),
+					size: 12,
+				},
+			)]),
+			staged_outputs: BTreeMap::from([(
+				Uuid::from_u128(2),
+				StoredBlobEntry {
+					digest: "d".repeat(64),
+					size: 34,
+				},
+			)]),
+			permissions: BTreeMap::from([(
+				"p1".into(),
+				StoredControlPermission {
+					id: "p1".into(),
+					kind: Some("edit".into()),
+					title: Some("Edit file".into()),
+					locations: vec!["a.txt".into()],
+					wait_seconds: 60,
+					answer: Some("allow_once".into()),
+				},
+			)]),
+			sign_in_challenge: Some(challenge),
+			sign_in_callback: None,
+			sign_in_callback_delivered: false,
+			completion: Some(json!({"reply": {"status": "stopped"}})),
+			updated_at: now,
+		};
+		let encoded = serde_json::to_value(&state).unwrap();
+		let decoded: DirectControlJobState = serde_json::from_value(encoded).unwrap();
+		assert_eq!(decoded, state);
+	}
+}

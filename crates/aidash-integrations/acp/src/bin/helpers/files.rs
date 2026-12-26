@@ -126,6 +126,93 @@ fn scan(
 	Ok(())
 }
 
+/// Scan a workspace directory rooted at `root` without following symlinks and
+/// return its validated file manifest (ADR 0269).
+pub fn scan_dir(root: &std::path::Path) -> io::Result<Manifest> {
+	let dir = fs::open(root, DIRECTORY, Mode::empty())?;
+	let mut files = Vec::new();
+	let mut budget = WORK_BYTES;
+	let mut visited_dirs = 0;
+	scan(
+		&dir,
+		Some(""),
+		0,
+		&mut visited_dirs,
+		&mut files,
+		&mut budget,
+	)?;
+	Manifest::try_from(files).map_err(|_| invalid())
+}
+
+/// Write verified input bytes into `root/path` without following symlinks.
+pub fn write_verified(
+	root: &std::path::Path,
+	path: &str,
+	expected_size: u64,
+	expected_digest: &str,
+	bytes: &[u8],
+) -> io::Result<()> {
+	if !job::valid_path(path)
+		|| expected_size > WORK_BYTES
+		|| bytes.len() as u64 != expected_size
+		|| expected_digest.len() != 64
+		|| !expected_digest
+			.bytes()
+			.all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+	{
+		return Err(invalid());
+	}
+	let mut dir = fs::open(root, DIRECTORY, Mode::empty())?;
+	let mut parts = path.split('/');
+	let name = parts.next_back().ok_or_else(invalid)?;
+	for part in parts {
+		if let Err(err) = fs::mkdirat(&dir, part, Mode::RWXU)
+			&& err != rustix::io::Errno::EXIST
+		{
+			return Err(err.into());
+		}
+		dir = fs::openat(&dir, part, DIRECTORY, Mode::empty())?;
+	}
+	let file = open_file(&dir, name, true)?;
+	let actual = transfer(bytes, file, expected_size);
+	if actual.as_deref().ok() != Some(expected_digest) {
+		let _ = fs::unlinkat(&dir, name, AtFlags::empty());
+		return Err(invalid());
+	}
+	Ok(())
+}
+
+/// Read verified file bytes from `root/path` without following symlinks.
+pub fn read_verified(
+	root: &std::path::Path,
+	path: &str,
+	expected_size: u64,
+	expected_digest: &str,
+) -> io::Result<Vec<u8>> {
+	if !job::valid_path(path)
+		|| expected_size > WORK_BYTES
+		|| expected_digest.len() != 64
+		|| !expected_digest
+			.bytes()
+			.all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+	{
+		return Err(invalid());
+	}
+	let mut dir = fs::open(root, DIRECTORY, Mode::empty())?;
+	let mut parts = path.split('/');
+	let name = parts.next_back().ok_or_else(invalid)?;
+	for part in parts {
+		dir = fs::openat(&dir, part, DIRECTORY, Mode::empty())?;
+	}
+	let file = open_file(&dir, name, false)?;
+	let mut out = Vec::with_capacity(expected_size as usize);
+	let actual = transfer(file, &mut out, expected_size)?;
+	if actual != expected_digest {
+		return Err(invalid());
+	}
+	Ok(out)
+}
+
 pub fn run(args: &[OsString]) -> io::Result<()> {
 	let mut dir = fs::open(".", DIRECTORY, Mode::empty())?;
 	if args == ["manifest"] {

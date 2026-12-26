@@ -1,0 +1,580 @@
+//! Direct internal HTTP/mTLS control mode for trusted ACP Pods (ADR 0269).
+//!
+//! Instead of being driven over `kubectl exec` by the Runner, `aidash-acp control`
+//! connects directly to Aidash's internal ACP control endpoint using its
+//! short-lived, single-Operation bearer token:
+//! 1. Fetches the admitted job manifest and unpacks `/profile`, `/session`, and
+//!    `/work` inputs onto Pod-local `emptyDir` mounts.
+//! 2. Streams captured ACP history events durably to Aidash and resolves
+//!    bidirectional `session/request_permission` requests and sign-in callbacks.
+//! 3. Uploads changed `/work` outputs, updated `/session` archives, and
+//!    authorized `/profile` bundles back to Aidash before committing turn
+//!    completion.
+
+use std::{
+	env,
+	error::Error,
+	fs,
+	net::SocketAddr,
+	os::unix::fs::DirBuilderExt,
+	path::{Path, PathBuf},
+	pin::Pin,
+	sync::{
+		Arc,
+		atomic::{AtomicU64, Ordering},
+	},
+	time::{Duration, Instant},
+};
+
+use aidash_acp::{
+	CancellationToken, PermissionBroker, PermissionDecision, PermissionQuery,
+	process::{self, Job, JobOutcome, JobRequest, Mounts, Reply},
+};
+use aidash_runner_protocol::job::{File as Material, Manifest};
+use reqwest::{Client, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use super::{archive, files, sign_in};
+
+const PROFILE_ARCHIVE_MAX_BYTES: u64 = 128 << 20;
+const SESSION_ARCHIVE_MAX_BYTES: u64 = 256 << 20;
+const PERMISSION_RESERVE: Duration = Duration::from_secs(30);
+
+#[derive(Deserialize)]
+struct ControlManifest {
+	job: Job,
+	#[serde(default)]
+	files: Vec<Material>,
+	#[serde(default)]
+	has_profile: bool,
+	#[serde(default)]
+	has_session: bool,
+	#[serde(default)]
+	profile_writable: bool,
+	#[serde(default)]
+	session_writable: bool,
+}
+
+#[derive(Deserialize)]
+struct PermissionReply {
+	answer: String,
+}
+
+#[derive(Deserialize)]
+struct CallbackReply {
+	callback_url: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CompletePayload<'a> {
+	reply: &'a Reply,
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	artifacts: Vec<Material>,
+	artifacts_state: &'static str,
+	exit_code: i64,
+}
+
+struct ControlClient {
+	client: Client,
+	base_url: String,
+	token: String,
+}
+
+impl ControlClient {
+	fn from_env() -> Result<Self, Box<dyn Error>> {
+		let base_url = env::var("AIDASH_ACP_CONTROL_URL")
+			.map_err(|_| "AIDASH_ACP_CONTROL_URL is required")?
+			.trim_end_matches('/')
+			.to_owned();
+		let token = if let Ok(path) = env::var("AIDASH_ACP_CONTROL_TOKEN_FILE") {
+			fs::read_to_string(&path)?.trim().to_owned()
+		} else {
+			env::var("AIDASH_ACP_CONTROL_TOKEN")
+				.map_err(
+					|_| "AIDASH_ACP_CONTROL_TOKEN or AIDASH_ACP_CONTROL_TOKEN_FILE is required",
+				)?
+				.trim()
+				.to_owned()
+		};
+		if token.is_empty() {
+			return Err("empty ACP control token".into());
+		}
+		// Connect directly to Aidash's internal control endpoint; never route
+		// internal control traffic through the vendor CONNECT proxy.
+		let mut builder = Client::builder()
+			.no_proxy()
+			.connect_timeout(Duration::from_secs(15));
+		if let Ok(ca_path) = env::var("AIDASH_ACP_CONTROL_CA_FILE") {
+			let pem = fs::read(ca_path)?;
+			builder = builder.add_root_certificate(reqwest::Certificate::from_pem(&pem)?);
+		}
+		if let (Ok(cert_path), Ok(key_path)) = (
+			env::var("AIDASH_ACP_CONTROL_CERT_FILE"),
+			env::var("AIDASH_ACP_CONTROL_KEY_FILE"),
+		) {
+			let mut combined = fs::read(cert_path)?;
+			combined.push(b'\n');
+			combined.extend_from_slice(&fs::read(key_path)?);
+			builder = builder.identity(reqwest::Identity::from_pem(&combined)?);
+		}
+		Ok(Self {
+			client: builder.build()?,
+			base_url,
+			token,
+		})
+	}
+
+	fn url(&self, suffix: &str) -> String {
+		format!("{}{suffix}", self.base_url)
+	}
+
+	async fn fetch_manifest(&self) -> Result<ControlManifest, Box<dyn Error>> {
+		let response = self
+			.client
+			.get(self.url("/manifest"))
+			.bearer_auth(&self.token)
+			.timeout(Duration::from_secs(30))
+			.send()
+			.await?;
+		if !response.status().is_success() {
+			return Err(format!("manifest request failed with {}", response.status()).into());
+		}
+		Ok(response.json().await?)
+	}
+
+	async fn download_optional(&self, suffix: &str) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
+		let response = self
+			.client
+			.get(self.url(suffix))
+			.bearer_auth(&self.token)
+			.timeout(Duration::from_secs(120))
+			.send()
+			.await?;
+		if response.status() == StatusCode::NO_CONTENT || response.status() == StatusCode::NOT_FOUND
+		{
+			return Ok(None);
+		}
+		if !response.status().is_success() {
+			return Err(format!("download {suffix} failed with {}", response.status()).into());
+		}
+		Ok(Some(response.bytes().await?.to_vec()))
+	}
+
+	async fn upload_bytes(
+		&self,
+		suffix: &str,
+		bytes: Vec<u8>,
+		content_type: &str,
+	) -> Result<(), Box<dyn Error>> {
+		let response = self
+			.client
+			.put(self.url(suffix))
+			.bearer_auth(&self.token)
+			.header("content-type", content_type)
+			.body(bytes)
+			.timeout(Duration::from_secs(180))
+			.send()
+			.await?;
+		if !response.status().is_success() {
+			return Err(format!("upload {suffix} failed with {}", response.status()).into());
+		}
+		Ok(())
+	}
+
+	async fn post_json(
+		&self,
+		suffix: &str,
+		body: &impl Serialize,
+	) -> Result<StatusCode, Box<dyn Error>> {
+		let response = self
+			.client
+			.post(self.url(suffix))
+			.bearer_auth(&self.token)
+			.json(body)
+			.timeout(Duration::from_secs(30))
+			.send()
+			.await?;
+		Ok(response.status())
+	}
+
+	async fn poll_callback(&self) -> Result<Option<String>, Box<dyn Error>> {
+		let response = self
+			.client
+			.get(self.url("/auth/callback"))
+			.bearer_auth(&self.token)
+			.timeout(Duration::from_secs(20))
+			.send()
+			.await?;
+		if response.status() == StatusCode::NO_CONTENT {
+			return Ok(None);
+		}
+		if !response.status().is_success() {
+			return Err(format!("callback poll failed with {}", response.status()).into());
+		}
+		let reply: CallbackReply = response.json().await?;
+		Ok(reply.callback_url)
+	}
+}
+
+struct HttpPermissions {
+	control: Arc<ControlClient>,
+	next: AtomicU64,
+	deadline: Instant,
+	wait: Duration,
+}
+
+impl HttpPermissions {
+	fn new(control: Arc<ControlClient>, deadline: Instant, wait: Duration) -> Self {
+		Self {
+			control,
+			next: AtomicU64::new(1),
+			deadline,
+			wait,
+		}
+	}
+
+	async fn ask(&self, query: PermissionQuery) -> PermissionDecision {
+		let wait = self.wait.min(
+			self.deadline
+				.saturating_duration_since(Instant::now())
+				.saturating_sub(PERMISSION_RESERVE),
+		);
+		if wait.is_zero() {
+			return PermissionDecision::RejectOnce;
+		}
+		let id = format!("p{}", self.next.fetch_add(1, Ordering::Relaxed));
+		let payload = json!({
+			"kind": query.kind,
+			"title": query.title,
+			"locations": query.locations,
+			"wait_seconds": wait.as_secs(),
+		});
+		let ask_deadline = Instant::now() + wait;
+		while Instant::now() < ask_deadline {
+			let remaining = ask_deadline.saturating_duration_since(Instant::now());
+			let req_timeout = remaining.min(Duration::from_secs(25)) + Duration::from_secs(5);
+			let Ok(response) = self
+				.control
+				.client
+				.post(self.control.url(&format!("/permissions/{id}")))
+				.bearer_auth(&self.control.token)
+				.json(&payload)
+				.timeout(req_timeout)
+				.send()
+				.await
+			else {
+				return PermissionDecision::RejectOnce;
+			};
+			if response.status() == StatusCode::ACCEPTED {
+				tokio::time::sleep(Duration::from_millis(200)).await;
+				continue;
+			}
+			if !response.status().is_success() {
+				return PermissionDecision::RejectOnce;
+			}
+			let Ok(reply) = response.json::<PermissionReply>().await else {
+				return PermissionDecision::RejectOnce;
+			};
+			return if reply.answer == "allow_once" {
+				PermissionDecision::AllowOnce
+			} else {
+				PermissionDecision::RejectOnce
+			};
+		}
+		PermissionDecision::RejectOnce
+	}
+}
+
+impl PermissionBroker for HttpPermissions {
+	fn decide(
+		&self,
+		query: PermissionQuery,
+	) -> Pin<Box<dyn std::future::Future<Output = PermissionDecision> + Send + '_>> {
+		Box::pin(self.ask(query))
+	}
+}
+
+fn dir_from_env(name: &str, default: &str) -> PathBuf {
+	env::var_os(name)
+		.map(PathBuf::from)
+		.unwrap_or_else(|| PathBuf::from(default))
+}
+
+fn parse_proxy() -> Result<Option<SocketAddr>, Box<dyn Error>> {
+	env::var_os("AIDASH_ACP_HTTPS_PROXY")
+		.map(|value| {
+			value
+				.to_str()
+				.and_then(|value| value.strip_prefix("http://"))
+				.and_then(|address| address.parse::<SocketAddr>().ok())
+				.filter(|address| address.port() != 0)
+				.ok_or("invalid ACP HTTPS proxy".into())
+		})
+		.transpose()
+}
+
+/// Drive one ACP job end-to-end against Aidash's internal ACP control API.
+pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
+	let control = Arc::new(ControlClient::from_env()?);
+	let adapters = dir_from_env(
+		"AIDASH_ACP_ADAPTERS_DIR",
+		"/opt/aidash/adapters/node_modules/.bin",
+	);
+	let profile = dir_from_env("AIDASH_ACP_PROFILE_DIR", "/profile");
+	let session = dir_from_env("AIDASH_ACP_SESSION_DIR", "/session");
+	let work = dir_from_env("AIDASH_ACP_WORK_DIR", "/work");
+	let proxy = parse_proxy()?;
+
+	for dir in [&profile, &session, &work] {
+		if !dir.try_exists()? {
+			fs::DirBuilder::new()
+				.mode(0o700)
+				.recursive(true)
+				.create(dir)?;
+		}
+	}
+
+	let manifest = control.fetch_manifest().await?;
+	if manifest.has_profile
+		&& let Some(bytes) = control.download_optional("/profile").await?
+	{
+		archive::unpack_directory(&profile, &bytes, PROFILE_ARCHIVE_MAX_BYTES)?;
+	}
+	if manifest.has_session
+		&& let Some(bytes) = control.download_optional("/session").await?
+	{
+		archive::unpack_directory(&session, &bytes, SESSION_ARCHIVE_MAX_BYTES)?;
+	}
+	for input in &manifest.files {
+		let bytes = control
+			.download_optional(&format!("/inputs/{}", input.id))
+			.await?
+			.ok_or_else(|| format!("missing admitted input {}", input.id))?;
+		files::write_verified(&work, &input.path, input.size, &input.digest, &bytes)?;
+	}
+
+	let is_auth = matches!(manifest.job.request, JobRequest::Authenticate);
+	let is_prompt = matches!(manifest.job.request, JobRequest::Prompt { .. });
+	let deadline = Instant::now() + Duration::from_secs(manifest.job.timeout_seconds);
+	let permission_wait = manifest.job.permission_wait();
+	let cancel = CancellationToken::new();
+
+	let challenge_dir = is_auth.then(|| env::temp_dir().join("acp-control-sign-in"));
+	let challenge_file = challenge_dir.as_ref().map(|dir| dir.join("challenge.json"));
+	if let Some(dir) = &challenge_dir {
+		let _ = fs::remove_dir_all(dir);
+		fs::DirBuilder::new()
+			.mode(0o700)
+			.recursive(true)
+			.create(dir)?;
+	}
+
+	// Background sign-in challenge publisher and callback relayer.
+	let auth_task = challenge_dir.clone().map(|dir| {
+		let control = Arc::clone(&control);
+		let cancel = cancel.clone();
+		tokio::spawn(async move {
+			let mut published = false;
+			loop {
+				if cancel.is_cancelled() {
+					break;
+				}
+				if !published {
+					if let Some(challenge) = sign_in::load(&dir) {
+						if control
+							.post_json("/auth/challenge", &challenge.public)
+							.await
+							.is_ok_and(|s| s.is_success())
+						{
+							published = true;
+						}
+					}
+					tokio::time::sleep(Duration::from_millis(200)).await;
+					continue;
+				}
+				let callback = control.poll_callback().await.map_err(|_| ());
+				match callback {
+					Ok(Some(url)) => {
+						if let Some(challenge) = sign_in::load(&dir)
+							&& let Some(request) = sign_in::validate(&challenge, &url)
+						{
+							let _ = tokio::time::timeout(
+								Duration::from_secs(12),
+								sign_in::deliver(&challenge.public, request),
+							)
+							.await;
+							break;
+						}
+					}
+					Ok(None) => tokio::time::sleep(Duration::from_millis(250)).await,
+					Err(()) => tokio::time::sleep(Duration::from_millis(500)).await,
+				}
+			}
+		})
+	});
+
+	// Background history streamer so records reach Aidash durably as they happen.
+	let (history_tx, mut history_rx) = mpsc::unbounded_channel::<Value>();
+	let history_control = Arc::clone(&control);
+	let history_task = tokio::spawn(async move {
+		while let Some(first) = history_rx.recv().await {
+			let mut batch = vec![first];
+			while batch.len() < 32 {
+				match history_rx.try_recv() {
+					Ok(next) => batch.push(next),
+					Err(_) => break,
+				}
+			}
+			let _ = history_control
+				.post_json("/history", &json!({ "records": batch }))
+				.await;
+		}
+	});
+
+	let permissions = is_prompt.then(|| {
+		Arc::new(HttpPermissions::new(
+			Arc::clone(&control),
+			deadline,
+			permission_wait,
+		)) as Arc<dyn PermissionBroker>
+	});
+
+	let mounts = Mounts {
+		adapters: &adapters,
+		profile: &profile,
+		work: &work,
+		session: Some(&session),
+		authentication_challenge_file: challenge_file.as_deref(),
+		proxy,
+	};
+
+	let tx_for_callback = history_tx.clone();
+	let job_future = process::run_with_permissions(
+		mounts,
+		manifest.job,
+		cancel.clone(),
+		move |record| {
+			if let Ok(value) = serde_json::to_value(record) {
+				let _ = tx_for_callback.send(value);
+			}
+		},
+		permissions,
+	);
+
+	#[cfg(unix)]
+	let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+	let stopped = async {
+		#[cfg(unix)]
+		tokio::select! {
+			_ = tokio::signal::ctrl_c() => {},
+			_ = terminate.recv() => {},
+		}
+		#[cfg(not(unix))]
+		let _ = tokio::signal::ctrl_c().await;
+	};
+	tokio::pin!(job_future);
+	let reply = tokio::select! {
+		result = &mut job_future => result?,
+		() = stopped => {
+			cancel.cancel();
+			job_future.await?
+		}
+	};
+
+	drop(history_tx);
+	let _ = tokio::time::timeout(Duration::from_secs(15), history_task).await;
+	if let Some(task) = auth_task {
+		cancel.cancel();
+		task.abort();
+	}
+	if let Some(dir) = &challenge_dir {
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	let (artifacts, artifacts_state) = if is_prompt {
+		upload_changed_outputs(&control, &work, &manifest.files, &reply).await
+	} else {
+		(Vec::new(), "absent")
+	};
+
+	if manifest.session_writable && !is_auth {
+		let packed = archive::pack_directory(&session, SESSION_ARCHIVE_MAX_BYTES)?;
+		control
+			.upload_bytes("/session", packed, "application/gzip")
+			.await?;
+	}
+	let authenticated = matches!(reply.outcome, JobOutcome::Authenticated);
+	if (manifest.profile_writable || authenticated)
+		&& !matches!(reply.outcome, JobOutcome::Failed { .. })
+	{
+		let packed = archive::pack_directory(&profile, PROFILE_ARCHIVE_MAX_BYTES)?;
+		control
+			.upload_bytes("/profile", packed, "application/gzip")
+			.await?;
+	}
+
+	let complete = CompletePayload {
+		reply: &reply,
+		artifacts,
+		artifacts_state,
+		exit_code: 0,
+	};
+	let status = control.post_json("/complete", &complete).await?;
+	if !status.is_success() {
+		return Err(format!("complete commit failed with {status}").into());
+	}
+	Ok(())
+}
+
+async fn upload_changed_outputs(
+	control: &ControlClient,
+	work: &Path,
+	inputs: &[Material],
+	reply: &Reply,
+) -> (Vec<Material>, &'static str) {
+	let answered = matches!(
+		reply.outcome,
+		JobOutcome::Stopped { reason } if reason != aidash_acp::StopReason::Cancelled
+	);
+	let observed: Manifest = match files::scan_dir(work) {
+		Ok(manifest) => manifest,
+		Err(_) => return (Vec::new(), "not_collected"),
+	};
+	let changed: Vec<Material> = observed
+		.files()
+		.iter()
+		.filter(|entry| {
+			!inputs
+				.iter()
+				.any(|input| input.path == entry.path && input.digest == entry.digest)
+		})
+		.cloned()
+		.collect();
+	if changed.is_empty() {
+		return (Vec::new(), "absent");
+	}
+	if !answered {
+		return (Vec::new(), "not_collected");
+	}
+	let mut uploaded = Vec::with_capacity(changed.len());
+	for entry in changed {
+		let Ok(bytes) = files::read_verified(work, &entry.path, entry.size, &entry.digest) else {
+			return (Vec::new(), "not_collected");
+		};
+		if control
+			.upload_bytes(
+				&format!("/outputs/{}", entry.id),
+				bytes,
+				"application/octet-stream",
+			)
+			.await
+			.is_err()
+		{
+			return (Vec::new(), "not_collected");
+		}
+		uploaded.push(entry);
+	}
+	(uploaded, "collected")
+}

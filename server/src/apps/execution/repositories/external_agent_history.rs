@@ -455,6 +455,46 @@ pub(crate) async fn capture(
 	}
 }
 
+/// Append newly streamed ACP records from a live trusted ACP Pod (ADR 0269).
+/// Merges monotonically by `sequence` so repeated retries and cross-replica
+/// deliveries are idempotent and crash-durable.
+pub(crate) async fn append_streamed(
+	tx: &mut native::Transaction,
+	tenant: &str,
+	run: Uuid,
+	exchange: Uuid,
+	incoming: Vec<serde_json::Value>,
+) -> Result<()> {
+	if incoming.is_empty() {
+		return Ok(());
+	}
+	if RunContextJournal::erased(&mut **tx, run).await? {
+		return Ok(());
+	}
+	let mut merged = match load(tx, tenant, run, exchange, true).await {
+		Ok(detail) => detail.records,
+		Err(Error::NotFound(_)) => Vec::new(),
+		Err(Error::JournalExpired) => return Ok(()),
+		Err(error) => return Err(error),
+	};
+	let last_sequence = merged.last().map_or(0, |record| record.sequence);
+	for value in incoming {
+		let record: Record = serde_json::from_value(value)?;
+		if record.sequence > last_sequence {
+			merged.push(record);
+		}
+	}
+	if merged.is_empty() {
+		return Ok(());
+	}
+	let report = Report { records: merged };
+	report.validate()?;
+	match insert(tx, tenant, run, exchange, &report).await {
+		Err(Error::JournalExpired) => Ok(()),
+		inserted => inserted,
+	}
+}
+
 /// Delete the reports of an erased Run. No later one is stored.
 pub(crate) async fn erase(tx: &mut native::Transaction, run: Uuid) -> Result<()> {
 	use crate::database::lock_order::{self, LockKey, LockResource};
@@ -484,6 +524,7 @@ pub(crate) async fn insert(
 	let payload = serde_json::to_string(&report.records)?;
 	let count = i32::try_from(report.records.len())
 		.map_err(|_| Error::Invalid("too many ACP records".into()))?;
+	let now = chrono::Utc::now();
 	let (sql, values) = Query::insert()
 		.into_table(Alias::new(ExternalAgentExchange::table_name()))
 		.columns(
@@ -503,9 +544,9 @@ pub(crate) async fn insert(
 			IntoValue::into_value(tenant),
 			IntoValue::into_value(run),
 			IntoValue::into_value(exchange),
-			IntoValue::into_value(chrono::Utc::now()),
+			IntoValue::into_value(now),
 			IntoValue::into_value(count),
-			IntoValue::into_value(payload),
+			IntoValue::into_value(payload.clone()),
 		])
 		.on_conflict(
 			OnConflict::columns(["tenant", "run_id", "exchange_id"].map(Alias::new))
@@ -514,9 +555,26 @@ pub(crate) async fn insert(
 		)
 		.build(PostgresQueryBuilder);
 	let inserted = TransactionExecutor::execute(tx, &sql, convert_values(values)).await?;
-	if inserted.rows_affected == 0
-		&& get(tx, tenant, run, exchange).await?.records != report.records
-	{
+	if inserted.rows_affected == 0 {
+		let existing = get(tx, tenant, run, exchange).await?.records;
+		if existing == report.records {
+			return Ok(());
+		}
+		// Allow a final or later streamed snapshot to monotonically extend an
+		// already-saved prefix without overwriting or mutating prior records.
+		if existing.len() < report.records.len() && report.records.starts_with(&existing) {
+			let (update_sql, update_values) = Query::update()
+				.table(Alias::new(ExternalAgentExchange::table_name()))
+				.value(Alias::new("captured_at"), now)
+				.value(Alias::new("record_count"), count)
+				.value(Alias::new("records"), payload)
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+				.and_where(Expr::col("run_id").eq(Expr::value(run)))
+				.and_where(Expr::col("exchange_id").eq(Expr::value(exchange)))
+				.build(PostgresQueryBuilder);
+			TransactionExecutor::execute(tx, &update_sql, convert_values(update_values)).await?;
+			return Ok(());
+		}
 		return Err(Error::Conflict(
 			"ACP history report differs from the saved exchange".into(),
 		));

@@ -16,6 +16,10 @@ use aidash_acp::{
 	stdio_permissions::StdioPermissions,
 };
 
+#[path = "helpers/archive.rs"]
+mod archive;
+#[path = "helpers/control.rs"]
+mod control;
 #[path = "helpers/files.rs"]
 mod files;
 #[path = "helpers/sign_in.rs"]
@@ -40,11 +44,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
 						minor: 0,
 						patch: 0,
 					}),
-					capabilities: ["account_sign_in", "job_files", "acp_process"]
-						.map(String::from)
-						.into(),
+					capabilities: [
+						"account_sign_in",
+						"job_files",
+						"acp_process",
+						"direct_control",
+					]
+					.map(String::from)
+					.into(),
 				};
 				println!("{}", serde_json::to_string(&manifest)?);
+				return Ok(());
+			}
+			Some("control") if args.len() == 1 => {
+				control::run().await?;
 				return Ok(());
 			}
 			Some("files") => {
