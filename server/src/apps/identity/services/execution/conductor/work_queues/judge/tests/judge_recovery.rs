@@ -1287,7 +1287,8 @@ async fn settle_request_disconnect_stops_card_writer_before_accounting_and_sibli
 	.unwrap();
 	judge_tx.commit().await.unwrap();
 
-	// Create a running Task with a Run in Settle Wait and one queued SettleRequest.
+	// Create an OPEN Task, claim it via `local_run` with the registered worker
+	// Entry, then move that Run into Settle Wait with one queued SettleRequest.
 	let settle_task = fed
 		.store
 		.create_task(
@@ -1307,30 +1308,16 @@ async fn settle_request_disconnect_stops_card_writer_before_accounting_and_sibli
 		)
 		.await
 		.unwrap();
-	let mut task_tx = fed.store.pool.begin(&scope).await.unwrap();
-	crate::database::lock_order::execute_update_for_mode(
-		task_tx.as_mut(),
-		crate::database::lock_order::LockResource::Tasks,
-		vec![crate::database::lock_order::LockKey::Uuid(settle_task.id)],
-		crate::database::lock_order::LockMode::NoKeyUpdate,
-		true,
-		|update| {
-			update
-				.value(Alias::new("status"), TaskStatus::Running.as_str())
-				.value(Alias::new("owner"), "alice")
-				.and_where(Expr::col("id").eq(Expr::value(settle_task.id)));
-		},
-	)
-	.await
-	.unwrap();
-	task_tx.commit().await.unwrap();
-	let settle_task = fed.store.task(&scope, settle_task.id).await.unwrap();
-	let worker = aidash_domain::registry::EntityRef {
-		id: "worker".into(),
-		version: "1.0.0".into(),
-	};
+	let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let worker = fed.registry.get(&acme, "worker", "1.0.0").await.unwrap();
 	let settle_run =
 		crate::tenant_roots::local_run(&fed.store, &scope, &settle_task, &worker).await;
+	let settle_task = fed.store.task(&scope, settle_task.id).await.unwrap();
+	assert_eq!(settle_task.status, TaskStatus::Running);
+	let settle_owner = settle_task
+		.owner
+		.clone()
+		.expect("local_run claims the OPEN task under the qualified worker owner");
 	let request_id = Uuid::new_v4();
 	let settle_state =
 		aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::Settle {
@@ -1363,6 +1350,7 @@ async fn settle_request_disconnect_stops_card_writer_before_accounting_and_sibli
 	.await
 	.unwrap();
 	run_tx.commit().await.unwrap();
+	let settle_run = fed.store.run(&scope, settle_run.id).await.unwrap();
 	let key = format!("complete-{}", settle_task.id);
 	let completion = Completion::new(settle_task.id, &key, "done".into(), None);
 	let mut db = database.lease.handle();
@@ -1375,12 +1363,12 @@ async fn settle_request_disconnect_stops_card_writer_before_accounting_and_sibli
 				tenant: "acme".into(),
 				card_id: card,
 				task_id: settle_task.id,
-				owner: "alice".into(),
+				owner: settle_owner,
 				completion_key: key,
 				completion: Json(serde_json::to_value(&completion).unwrap()),
 				abandon: Json(json!([])),
 				tracked: false,
-				control_revision: 0,
+				control_revision: settle_run.control_revision,
 				attempts: 0,
 				failures: 0,
 				last_error: None,
@@ -1430,6 +1418,17 @@ async fn settle_request_disconnect_stops_card_writer_before_accounting_and_sibli
 	.unwrap();
 	assert!(!usable, "disconnecting Settle Request must poison owner");
 	assert!(result.unwrap_err().is_database());
+	let mut seq_tx = fed.store.pool.begin(&scope).await.unwrap();
+	let disconnect_attempts: i64 =
+		native::query_scalar("SELECT last_value FROM settle_writer_disconnect_attempt")
+			.scalar_one(&mut *seq_tx)
+			.await
+			.unwrap();
+	seq_tx.rollback().await.unwrap();
+	assert_eq!(
+		disconnect_attempts, 1,
+		"disconnect trigger must have fired during SettleRequest forget"
+	);
 
 	// No Settle failure accounting, no Task completion, and no sibling Judge
 	// processing may run under the poisoned owner.
@@ -1472,6 +1471,14 @@ async fn settle_request_disconnect_stops_card_writer_before_accounting_and_sibli
 		.await
 		.unwrap();
 	assert!(remaining.is_empty());
+	let mut seq_tx = restarted.store.pool.begin(&scope).await.unwrap();
+	let final_attempts: i64 =
+		native::query_scalar("SELECT last_value FROM settle_writer_disconnect_attempt")
+			.scalar_one(&mut *seq_tx)
+			.await
+			.unwrap();
+	seq_tx.rollback().await.unwrap();
+	assert_eq!(final_attempts, 2);
 	assert_eq!(
 		restarted
 			.store

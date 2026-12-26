@@ -1275,6 +1275,7 @@ async fn next_judge_intervention(
 /// ever deleting it. A later delivery of the row is another judgment and keeps
 /// its own count. Returns `true` when non-transient failures reached
 /// `GIVE_UP_AFTER` and set `failed_at`.
+#[cfg(test)]
 pub(crate) async fn judge_failed(
 	store: &Store,
 	scope: &TenancyScope,
