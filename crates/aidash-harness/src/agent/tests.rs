@@ -8540,8 +8540,16 @@ async fn overflow_recovery_evicts_loaded_capabilities_before_final_retry_even_wh
 	mut fixture: Fixture,
 ) {
 	// Arrange: deferred Run with compactable history, a dynamically loaded tool,
-	// in-history delivery, and retry_limit = 1. The provider rejects any request
-	// still carrying the loaded tool schema and accepts the mandatory-only retry.
+	// in-history delivery, and configured `overflow_retries = 1`. The provider
+	// rejects any request still carrying the loaded tool schema and accepts the
+	// mandatory-only retry.
+	Arc::get_mut(&mut fixture.backend.0).unwrap().context_policy = Some(
+		serde_json::from_value(json!({
+			"version": "context-recovery/1",
+			"overflow_retries": 1
+		}))
+		.unwrap(),
+	);
 	thinking_with_history(&mut fixture, 6);
 	deferred_agent(&mut fixture);
 	let catalog = deferred_catalog(&fixture).await;
@@ -8553,10 +8561,14 @@ async fn overflow_recovery_evicts_loaded_capabilities_before_final_retry_even_wh
 	assert_eq!(fixture.run.context.exposure.loaded.len(), 1);
 	let initial_generation = fixture.run.context.exposure.head_generation;
 
-	fixture.run.context.recovery.retry_limit = 1;
 	*fixture.backend.0.overflow_if_tool.lock().unwrap() = Some("tool_05");
 
-	// Act: initial overflow -> history compaction -> final-retry FIFO eviction -> retry succeeds.
+	// Act: initial overflow records retry_limit = 1 from configured policy.
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.context.recovery.retry_limit, 1);
+	assert_eq!(fixture.run.context.recovery.retries_left(), 1);
+
+	// Remaining ticks: history compaction -> final-retry FIFO eviction -> retry succeeds.
 	for _ in 0..8 {
 		if fixture.run.phase() == RunPhase::Completed {
 			break;

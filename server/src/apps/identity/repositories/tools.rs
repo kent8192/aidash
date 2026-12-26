@@ -601,13 +601,28 @@ fn resolve_conducted_authority(
 			saved, task_id,
 		);
 		let mut tools = aidash_domain::topology::team::tools(doc, &id);
-		if let Some((queue,item,_))=crate::authorization::execution::conductor::work_queues::participant_location(&saved.runtime,task_id)
-            && saved.runtime.queues[&queue].executions[&item].evidence_requirements().iter().any(|r|
-                matches!(r,aidash_domain::topology::EvidenceRequirement::IndependentReading{participants,..} if participants.contains(&id)))
-            && !tools.contains(&"work_return") {
-            tools.push("work_return");
-        }
-		let has_open_ask = saved.runtime.work.has_open_ask(&id);
+		let mut has_open_ask = false;
+		if let Some((queue, item, _)) =
+			crate::authorization::execution::conductor::work_queues::participant_location(
+				&saved.runtime,
+				task_id,
+			) {
+			let exec = &saved.runtime.queues[&queue].executions[&item];
+			if exec.evidence_requirements().iter().any(|r| {
+				matches!(
+					r,
+					aidash_domain::topology::EvidenceRequirement::IndependentReading {
+						participants,
+						..
+					} if participants.contains(&id)
+				)
+			}) && !tools.contains(&"work_return")
+			{
+				tools.push("work_return");
+			}
+			// Check the exact Work Queue item's own Work (never Card-level Work or another item).
+			has_open_ask = exec.work.has_open_ask(&id);
+		}
 		if has_open_ask && !tools.contains(&"work_return") {
 			tools.push("work_return");
 		}
@@ -1130,8 +1145,8 @@ mod tests {
 						"why": "retained ask thread b."
 					}
 				],
-				"entry_points": ["entry_a", "entry_b"],
-				"exit_points": ["entry_a", "entry_b"],
+				"entry_points": ["entry_a", "entry_b", "migrated_holder"],
+				"exit_points": ["entry_a", "entry_b", "migrated_holder"],
 				"why_entry_exit": "standard"
 			})
 			.to_string(),
@@ -1206,9 +1221,9 @@ mod tests {
 			"migrated holder with open keyed Asks must keep can_be_asked"
 		);
 
-		let team_tools = aidash_application::tools::conductor::team_tools();
+		let builtins = aidash_application::tools::builtins();
 		let narrowed = aidash_application::tools::conductor::narrow_team_specification(
-			team_tools["work_return"].specification(),
+			builtins["work_return"].specification(),
 			Some(shape),
 		);
 		assert!(
@@ -1235,5 +1250,284 @@ mod tests {
 				.is_ok()
 		);
 		assert!(!saved.runtime.work.has_open_ask("migrated_holder"));
+	}
+
+	#[test]
+	fn resolve_conducted_authority_scopes_migrated_ask_to_exact_work_queue_item() {
+		use aidash_domain::topology::{
+			ALL_PARTICIPANTS,
+			migration::{Destination, Mapping, Plan},
+			parse,
+			team::Work,
+		};
+
+		let before_item = parse(
+			&json!({
+				"participants": [
+					{"id": "feeder", "agent": "worker@1", "why": "submits items"},
+					{"id": "q_entry", "agent": "worker@1", "why": "queue entry"},
+					{"id": "q_target", "agent": "worker@1", "why": "queue ask target"},
+					{"id": "collector", "agent": "worker@1", "why": "collects outputs"}
+				],
+				"threads": [
+					{
+						"id": "intake",
+						"participants": ["feeder", "q_entry"],
+						"writers": ["feeder"],
+						"pass": [["feeder", "q_entry"]],
+						"why": "submit into queue."
+					},
+					{
+						"id": "item_ask",
+						"participants": ["q_entry", "q_target"],
+						"writers": ["q_entry"],
+						"ask": [["q_entry", "q_target"]],
+						"why": "q_entry asks q_target."
+					},
+					{
+						"id": "out",
+						"participants": ["q_entry", "collector"],
+						"writers": ["q_entry"],
+						"pass": [["q_entry", "collector"]],
+						"why": "finish item."
+					}
+				],
+				"load_balancing": [{
+					"queue": "items",
+					"members": ["q_entry", "q_target"],
+					"completion_criteria": "Finish item."
+				}],
+				"entry_points": ["feeder"],
+				"exit_points": ["collector"],
+				"why_entry_exit": "standard"
+			})
+			.to_string(),
+			&ALL_PARTICIPANTS,
+		)
+		.unwrap();
+
+		let after_item = parse(
+			&json!({
+				"participants": [
+					{"id": "feeder", "agent": "worker@1", "why": "submits items"},
+					{"id": "q_entry", "agent": "worker@1", "why": "queue entry"},
+					{"id": "q_target", "agent": "worker@1", "why": "original target"},
+					{"id": "migrated_seat", "agent": "worker@1", "why": "successor holder"},
+					{"id": "collector", "agent": "worker@1", "why": "collects outputs"}
+				],
+				"threads": [
+					{
+						"id": "intake",
+						"participants": ["feeder", "q_entry", "migrated_seat"],
+						"writers": ["feeder"],
+						"pass": [["feeder", "q_entry"], ["feeder", "migrated_seat"]],
+						"why": "submit into queue."
+					},
+					{
+						"id": "item_ask",
+						"participants": ["q_entry", "q_target"],
+						"writers": ["q_entry"],
+						"ask": [["q_entry", "q_target"]],
+						"why": "retained ask thread."
+					},
+					{
+						"id": "out",
+						"participants": ["q_entry", "migrated_seat", "collector"],
+						"writers": ["q_entry", "migrated_seat"],
+						"pass": [["q_entry", "collector"], ["migrated_seat", "collector"]],
+						"why": "finish item."
+					}
+				],
+				"load_balancing": [{
+					"queue": "items",
+					"members": ["q_entry", "q_target", "migrated_seat"],
+					"completion_criteria": "Finish item."
+				}],
+				"entry_points": ["feeder"],
+				"exit_points": ["collector"],
+				"why_entry_exit": "standard"
+			})
+			.to_string(),
+			&ALL_PARTICIPANTS,
+		)
+		.unwrap();
+
+		let mut item1_work = Work::default();
+		item1_work
+			.start_item(&before_item, &BTreeSet::from(["q_entry".into()]), "Item 1")
+			.unwrap();
+		item1_work
+			.ask_request(
+				&before_item,
+				"q_entry",
+				"item_ask",
+				"q_target",
+				"Q1",
+				"req-q1",
+			)
+			.unwrap();
+		item1_work
+			.ask_request(
+				&before_item,
+				"q_entry",
+				"item_ask",
+				"q_target",
+				"Q2",
+				"req-q2",
+			)
+			.unwrap();
+		let ask_pieces: Vec<String> = item1_work
+			.pieces()
+			.into_iter()
+			.filter(|piece| piece.holder == "q_target")
+			.map(|piece| piece.id)
+			.collect();
+		assert_eq!(ask_pieces.len(), 2);
+		item1_work
+			.migrate(
+				&after_item,
+				&Plan {
+					id: "mig-item1".into(),
+					reason: "Move item 1 asks".into(),
+					evidence: "test".into(),
+					mappings: ask_pieces
+						.iter()
+						.map(|source| Mapping {
+							sources: vec![source.clone()],
+							select_holder: None,
+							destinations: vec![Destination {
+								holder: "migrated_seat".into(),
+								instruction: "Answer item 1 ask".into(),
+								units: vec![],
+							}],
+							units: vec![],
+							overlap_reason: None,
+							retire_reason: None,
+						})
+						.collect(),
+				},
+			)
+			.unwrap();
+		assert!(item1_work.has_open_ask("migrated_seat"));
+
+		let mut item2_work = Work::default();
+		item2_work
+			.start_item(
+				&after_item,
+				&BTreeSet::from(["q_entry".into(), "migrated_seat".into()]),
+				"Item 2",
+			)
+			.unwrap();
+		assert!(!item2_work.has_open_ask("migrated_seat"));
+
+		let slot = queued_slots(&after_item).into_iter().next().unwrap();
+		let mut q_rt = WorkQueueRuntime::new("items", Some(2), slot);
+
+		let item1_task = Uuid::new_v4();
+		let item1_run = Uuid::new_v4();
+		let mut exec1 = ItemExecution::new(
+			"item-1",
+			BTreeSet::from(["q_entry".into(), "migrated_seat".into()]),
+		);
+		fixtures::start(&mut exec1, fixtures::pin(&after_item));
+		exec1.phase = ItemPhase::Running;
+		exec1.work = item1_work;
+		exec1.participants = BTreeMap::from([(
+			"migrated_seat".into(),
+			ItemParticipant {
+				name: "migrated_seat".into(),
+				kind: ItemParticipantKind::Agent,
+				task: item1_task,
+				run: Some(item1_run),
+				status: ItemParticipantStatus::Working,
+				attempts: 1,
+				wait_reason: None,
+				role_prompt: None,
+				external_agent: None,
+			},
+		)]);
+
+		let item2_task = Uuid::new_v4();
+		let item2_run = Uuid::new_v4();
+		let mut exec2 = ItemExecution::new(
+			"item-2",
+			BTreeSet::from(["q_entry".into(), "migrated_seat".into()]),
+		);
+		fixtures::start(&mut exec2, fixtures::pin(&after_item));
+		exec2.phase = ItemPhase::Running;
+		exec2.work = item2_work;
+		exec2.participants = BTreeMap::from([(
+			"migrated_seat".into(),
+			ItemParticipant {
+				name: "migrated_seat".into(),
+				kind: ItemParticipantKind::Agent,
+				task: item2_task,
+				run: Some(item2_run),
+				status: ItemParticipantStatus::Working,
+				attempts: 1,
+				wait_reason: None,
+				role_prompt: None,
+				external_agent: None,
+			},
+		)]);
+
+		q_rt.executions.insert("item-1".into(), exec1);
+		q_rt.executions.insert("item-2".into(), exec2);
+
+		let mut saved: Saved = serde_json::from_value(json!({
+			"document": after_item,
+			"revision": 2,
+			"subnode": null,
+			"runtime": {"members": {}, "links": {}, "work": {}}
+		}))
+		.unwrap();
+		saved.runtime.queues.insert("items".into(), q_rt);
+
+		// Item 1's `migrated_seat` retains `work_return` and `can_be_asked` (thus `request_id`).
+		let (_, item1_tools, item1_shape) =
+			resolve_conducted_authority(&saved, item1_run, item1_task, Allowance::default(), false);
+		assert!(item1_tools.unwrap().contains(&"work_return"));
+		let item1_shape = item1_shape.unwrap();
+		assert!(item1_shape.can_be_asked);
+		let builtins = aidash_application::tools::builtins();
+		let item1_spec = aidash_application::tools::conductor::narrow_team_specification(
+			builtins["work_return"].specification(),
+			Some(item1_shape),
+		);
+		assert!(
+			item1_spec.parameters["properties"]
+				.get("request_id")
+				.is_some()
+		);
+
+		// Item 2's same-named `migrated_seat` has NO carried Ask, so neither `work_return`
+		// nor `can_be_asked` leaks from Item 1.
+		let (_, item2_tools, item2_shape) =
+			resolve_conducted_authority(&saved, item2_run, item2_task, Allowance::default(), false);
+		assert!(!item2_tools.unwrap().contains(&"work_return"));
+		assert!(!item2_shape.unwrap().can_be_asked);
+
+		// Both original keyed Ask IDs on Item 1 answer cleanly through `exec.work.answer_request`.
+		let exec1 = saved
+			.runtime
+			.queues
+			.get_mut("items")
+			.unwrap()
+			.executions
+			.get_mut("item-1")
+			.unwrap();
+		assert!(
+			exec1
+				.work
+				.answer_request(&saved.document, "migrated_seat", "req-q1", "A1")
+				.is_ok()
+		);
+		assert!(
+			exec1
+				.work
+				.answer_request(&saved.document, "migrated_seat", "req-q2", "A2")
+				.is_ok()
+		);
+		assert!(!exec1.work.has_open_ask("migrated_seat"));
 	}
 }

@@ -1172,3 +1172,126 @@ fn tier3_exact_16kib_alias_only_index_omits_nothing_and_one_byte_over_truncates_
 	assert!(utf8.index_omitted > 0);
 	assert!(escaped_len(&utf8.index) <= INDEX_BYTES);
 }
+
+#[test]
+fn new_exposure_state_and_head_snapshot_decode_under_strict_pre_0138_readers() {
+	// Exact pre-0138 strict wire shapes (`deny_unknown_fields`).
+	#[derive(Default, Deserialize)]
+	#[serde(default, deny_unknown_fields)]
+	struct Pre0138ExposureState {
+		loaded: Vec<Loaded>,
+		unloaded_eager: BTreeSet<String>,
+		pending: Vec<ExposureUpdate>,
+		delivery: Option<ExposureDelivery>,
+		head: Option<Pre0138HeadSnapshot>,
+		appended: Vec<Appended>,
+		head_generation: u32,
+		fallback: bool,
+	}
+	#[derive(Deserialize)]
+	#[serde(deny_unknown_fields)]
+	struct Pre0138HeadSnapshot {
+		tools: BTreeSet<String>,
+		skills: Vec<String>,
+		exposed: Vec<(String, String)>,
+		index: String,
+		index_omitted: usize,
+	}
+	#[derive(Deserialize)]
+	#[serde(deny_unknown_fields)]
+	struct Pre0138ExposureEntry {
+		generation: u32,
+		#[serde(default)]
+		tools: Vec<ToolSpec>,
+		#[serde(default)]
+		skills: Vec<EntrySkill>,
+		#[serde(default)]
+		withdrawn: Vec<String>,
+		#[serde(default)]
+		available_again: Vec<String>,
+	}
+
+	let make_tool = |alias: &str, digest: &str, mandatory: bool| Capability {
+		alias: alias.into(),
+		kind: CapabilityKind::Tool,
+		identity: CapabilityIdentity::Registry(QualifiedRef {
+			registry_deployment: "aidash://node".into(),
+			id: format!("aidash.{alias}"),
+			version: "1.0.0".into(),
+		}),
+		digest: digest.into(),
+		name: alias.into(),
+		description: alias.into(),
+		bundle: None,
+		companions: vec![],
+		companion_bytes: vec![],
+		definition_bytes: 100,
+		detail: json!({}),
+		mandatory,
+		eager: false,
+	};
+
+	// Case 1: empty mandatory set, fresh in-history HeadSnapshot.
+	let mut empty_state = ExposureState::default();
+	empty_state.decide_delivery(true, true);
+	empty_state.advance(&[make_tool("deferred_tool", "sha256:d1", false)]);
+	let encoded_empty = serde_json::to_value(&empty_state).unwrap();
+	let old_empty: Pre0138ExposureState = serde_json::from_value(encoded_empty).unwrap();
+	assert!(old_empty.unloaded_eager.is_empty());
+	assert!(old_empty.head.as_ref().unwrap().tools.is_empty());
+	assert_eq!(old_empty.head.as_ref().unwrap().index_omitted, 0);
+
+	// Case 2: populated mandatory set, then mandatory digest change triggers Head Rebase.
+	let mut catalog = vec![
+		make_tool("thread_read", "sha256:t1", true),
+		make_tool("deferred_tool", "sha256:d1", false),
+	];
+	let mut state = ExposureState::default();
+	state.decide_delivery(true, true);
+	state.advance(&catalog);
+	catalog[0].digest = "sha256:t2".into();
+	assert!(state.advance(&catalog).rebased);
+	let encoded_changed = serde_json::to_value(&state).unwrap();
+	let old_changed: Pre0138ExposureState = serde_json::from_value(encoded_changed).unwrap();
+	assert_eq!(old_changed.head_generation, 1);
+	assert!(
+		old_changed
+			.head
+			.as_ref()
+			.unwrap()
+			.tools
+			.contains("thread_read")
+	);
+	assert!(
+		old_changed
+			.head
+			.as_ref()
+			.unwrap()
+			.exposed
+			.contains(&("thread_read".into(), "sha256:t2".into()))
+	);
+	assert!(!old_changed.fallback);
+	assert!(old_changed.loaded.is_empty());
+	assert!(old_changed.pending.is_empty());
+	assert!(old_changed.appended.is_empty());
+	assert_eq!(old_changed.delivery, Some(ExposureDelivery::InHistory));
+	assert!(old_changed.head.as_ref().unwrap().skills.is_empty());
+	assert!(!old_changed.head.as_ref().unwrap().index.is_empty());
+
+	// Case 3: new ExposureEntry decodes cleanly under strict pre-0138 reader.
+	let entry = ExposureEntry {
+		generation: 1,
+		tools: vec![],
+		skills: vec![EntrySkill {
+			alias: "skill_a".into(),
+			text: "Body".into(),
+		}],
+	};
+	let old_entry: Pre0138ExposureEntry =
+		serde_json::from_value(serde_json::to_value(&entry).unwrap()).unwrap();
+	assert_eq!(old_entry.generation, 1);
+	assert_eq!(old_entry.skills.len(), 1);
+	assert!(old_entry.tools.is_empty());
+	assert!(old_entry.withdrawn.is_empty());
+	assert!(old_entry.available_again.is_empty());
+}

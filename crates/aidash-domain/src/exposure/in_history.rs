@@ -38,21 +38,16 @@ pub struct HeadSnapshot {
 	pub skills: Vec<String>,
 	/// `(alias, digest)` of every capability the head shows.
 	pub exposed: Vec<(String, String)>,
-	/// `(alias, digest)` of every non-Journal Mandatory tool in the head,
-	/// sorted by alias. Absent only in snapshots persisted before ADR 0272.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub mandatory: Option<Vec<(String, String)>>,
 	/// The capability index, frozen until the next rewrite.
 	pub index: String,
 	pub index_omitted: usize,
 }
 impl HeadSnapshot {
-	fn of(selection: &Selection, catalog: &[Capability]) -> Self {
+	fn of(selection: &Selection) -> Self {
 		Self {
 			tools: selection.tools.clone(),
 			skills: selection.skills.clone(),
 			exposed: selection.usage.exposed.clone(),
-			mandatory: Some(mandatory_tools(catalog)),
 			index: selection.index.clone(),
 			index_omitted: selection.index_omitted,
 		}
@@ -328,7 +323,7 @@ impl ExposureState {
 
 	fn install_head(&mut self, catalog: &[Capability]) {
 		let selection = select(catalog, self);
-		self.head = Some(HeadSnapshot::of(&selection, catalog));
+		self.head = Some(HeadSnapshot::of(&selection));
 	}
 
 	/// V5 also delivers newly available Journal intrinsics. Their authority
@@ -394,7 +389,7 @@ impl ExposureState {
 		if self
 			.head
 			.as_ref()
-			.is_some_and(|head| mandatory_head_mismatch(head, catalog))
+			.is_some_and(|head| mandatory_head_mismatch(head, &self.loaded, catalog))
 		{
 			self.activate();
 			self.appended.clear();
@@ -451,33 +446,52 @@ impl ExposureState {
 	}
 }
 
-fn mandatory_tools(catalog: &[Capability]) -> Vec<(String, String)> {
+fn mandatory_head_mismatch(head: &HeadSnapshot, loaded: &[Loaded], catalog: &[Capability]) -> bool {
 	let is_journal = |alias: &str| crate::context::journal_query::TOOLS.contains(&alias);
-	let mut tools: Vec<(String, String)> = catalog
+	// Lifecycle companions are folded out of top-level catalog entries into
+	// their parent's `companions` list, so valid head tool names are the union
+	// of primary tool aliases and their companion aliases.
+	let valid_tools: BTreeSet<&str> = catalog
 		.iter()
-		.filter(|c| c.mandatory && c.kind == CapabilityKind::Tool && !is_journal(&c.alias))
-		.map(|c| (c.alias.clone(), c.digest.clone()))
+		.filter(|c| c.kind == CapabilityKind::Tool)
+		.flat_map(|c| {
+			std::iter::once(c.alias.as_str()).chain(c.companions.iter().map(String::as_str))
+		})
 		.collect();
-	tools.sort();
-	tools
-}
-
-fn mandatory_head_mismatch(head: &HeadSnapshot, catalog: &[Capability]) -> bool {
-	let is_journal = |alias: &str| crate::context::journal_query::TOOLS.contains(&alias);
-	// Any tool that vanished from the catalog (including retired `capability_unload`
-	// after an upgrade or a removed Mandatory tool) requires a Head Rebase.
 	if head
 		.tools
 		.iter()
-		.any(|alias| !is_journal(alias) && find(catalog, alias).is_none())
+		.any(|alias| !is_journal(alias) && !valid_tools.contains(alias.as_str()))
 	{
 		return true;
 	}
-	let current_mandatory = mandatory_tools(catalog);
-	match &head.mandatory {
-		Some(previous_mandatory) => *previous_mandatory != current_mandatory,
-		// Historical pre-ADR 0272 HeadSnapshots did not record `mandatory`;
-		// rebase once to populate it and drop any retired tools cleanly.
-		None => true,
+	for tool in catalog
+		.iter()
+		.filter(|c| c.mandatory && c.kind == CapabilityKind::Tool && !is_journal(&c.alias))
+	{
+		if !head
+			.exposed
+			.iter()
+			.any(|(a, d)| a == &tool.alias && d == &tool.digest)
+		{
+			return true;
+		}
 	}
+	// Any non-Journal tool in `head.exposed` that is still in the catalog but
+	// is no longer Mandatory, Eager, or dynamically loaded was previously
+	// Mandatory and must leave the head.
+	for (alias, _) in &head.exposed {
+		if is_journal(alias) {
+			continue;
+		}
+		if let Some(cap) = find(catalog, alias)
+			&& cap.kind == CapabilityKind::Tool
+			&& !cap.mandatory
+			&& !cap.eager
+			&& !loaded.iter().any(|item| &item.alias == alias)
+		{
+			return true;
+		}
+	}
+	false
 }

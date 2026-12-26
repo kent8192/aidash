@@ -480,16 +480,62 @@ fn eager_intrinsic_conductor_binding_does_not_rebase_unchanged_advances() {
 	assert_eq!(journal.entry.unwrap().tools, ["journal_read"]);
 	assert_eq!(state.head_generation, 1);
 
-	// Historical HeadSnapshot lacking `mandatory` rebases once to record it, then stabilizes.
-	let mut legacy_json = serde_json::to_value(&state).unwrap();
-	legacy_json["head"]
-		.as_object_mut()
+	// A pre-0138 HeadSnapshot still listing retired `capability_unload` rebases once, then stabilizes.
+	let mut legacy_state = state.clone();
+	legacy_state
+		.head
+		.as_mut()
 		.unwrap()
-		.remove("mandatory");
-	let mut legacy: ExposureState = serde_json::from_value(legacy_json).unwrap();
-	assert!(legacy.head_view().unwrap().mandatory.is_none());
-	let migrated = legacy.advance(&catalog);
+		.tools
+		.insert("capability_unload".into());
+	let migrated = legacy_state.advance(&catalog);
 	assert!(migrated.rebased);
-	assert!(legacy.head_view().unwrap().mandatory.is_some());
-	assert!(!legacy.advance(&catalog).rebased);
+	assert!(
+		!legacy_state
+			.head_view()
+			.unwrap()
+			.tools
+			.contains("capability_unload")
+	);
+	assert!(!legacy_state.advance(&catalog).rebased);
+}
+
+#[test]
+fn stable_eager_lifecycle_tool_with_folded_companions_does_not_rebase_until_companion_changes() {
+	let mut shell = eager("shell", 400);
+	shell.companions = vec!["shell_poll".into(), "shell_cancel".into()];
+	shell.companion_bytes = vec![120, 100];
+	let mut catalog = vec![
+		Capability {
+			mandatory: true,
+			..capability("thread_read", CapabilityKind::Tool, 200)
+		},
+		shell,
+	];
+	let mut state = started(&catalog);
+	assert!(state.head_view().unwrap().tools.contains("shell"));
+	assert!(state.head_view().unwrap().tools.contains("shell_poll"));
+	assert!(state.head_view().unwrap().tools.contains("shell_cancel"));
+
+	// Two consecutive unchanged Advances must NOT rebase for folded companions.
+	for _ in 0..2 {
+		let unchanged = state.advance(&catalog);
+		assert!(
+			!unchanged.rebased,
+			"folded lifecycle companions must not trigger Head Rebase"
+		);
+		assert!(unchanged.entry.is_none());
+		assert_eq!(state.head_generation, 0);
+	}
+
+	// Removing a lifecycle companion triggers exactly one Head Rebase.
+	catalog[1].companions.retain(|name| name != "shell_cancel");
+	catalog[1].companion_bytes.pop();
+	let removed = state.advance(&catalog);
+	assert!(removed.rebased);
+	assert_eq!(state.head_generation, 1);
+	assert!(!state.head_view().unwrap().tools.contains("shell_cancel"));
+	assert!(state.head_view().unwrap().tools.contains("shell_poll"));
+	assert!(!state.advance(&catalog).rebased);
+	assert_eq!(state.head_generation, 1);
 }
