@@ -1,4 +1,6 @@
 import os
+import shutil
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -60,3 +62,32 @@ exit 42
         state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
                                capture_output=True, text=True).stdout.strip()
         self.assertIn(state[:1], ("", "Z"))
+
+
+@unittest.skipUnless(shutil.which("cargo"), "requires Cargo")
+class RepairCompilerIsolation(unittest.TestCase):
+    def test_repair_does_not_delegate_to_inherited_compiler_wrappers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "Cargo.toml").write_text(
+                '[package]\nname = "fixture"\nversion = "0.1.0"\nedition = "2024"\n[workspace]\n'
+            )
+            (root / "src").mkdir()
+            (root / "src/main.rs").write_text('fn main() { println!("repaired"); }\n')
+            wrapper = root / "wrapper"
+            wrapper.write_text('#!/bin/sh\ntouch wrapper-called\nexec "$@"\n')
+            wrapper.chmod(0o700)
+            (root / ".cargo").mkdir()
+            (root / ".cargo/config.toml").write_text(
+                '[build]\nrustc-wrapper = "./wrapper"\n'
+            )
+            env = dict(os.environ, CARGO_NET_OFFLINE="true", RUSTC_WORKSPACE_WRAPPER=str(wrapper))
+            env.pop("RUSTC_WRAPPER", None)
+            subprocess.run(
+                [sys.executable, Path(__file__).with_name("repair_build.py").resolve(),
+                 "--workspace", root, "--journal", root, "--reserve-gib", "1", "-p", "fixture"],
+                cwd=root, env=env, check=True,
+            )
+            self.assertFalse((root / "wrapper-called").exists())
+            binary = root / "target/debug/fixture"
+            self.assertEqual(subprocess.check_output([binary], text=True), "repaired\n")

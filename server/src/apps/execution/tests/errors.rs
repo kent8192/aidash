@@ -245,6 +245,24 @@ fn native_database_errors_preserve_retry_signals_without_exposing_diagnostics(
 }
 
 #[rstest]
+#[case("23514", "tasks_parent_cycle", 400)]
+#[case("23514", "tasks_dependencies_managed", 500)]
+#[case("23503", "tasks_dependency_cycle", 500)]
+fn task_cycle_responses_require_both_the_sqlstate_and_constraint(
+	database_error: DatabaseError,
+	#[case] code: &str,
+	#[case] constraint: &str,
+	#[case] status: u16,
+) {
+	let database_error = database_error.with_code(code).with_constraint(constraint);
+	let response = Error::Framework(database_error.into()).http_response();
+	assert_eq!(response.status.as_u16(), status);
+	assert!(!response.headers.contains_key("retry-after"));
+	let body: Value = serde_json::from_slice(&response.body).unwrap();
+	assert!(!body.to_string().contains("private database diagnostic"));
+}
+
+#[rstest]
 #[case(DatabaseErrorKind::CheckViolation)]
 #[case(DatabaseErrorKind::NotNullViolation)]
 fn persistence_constraints_keep_the_legacy_server_error_envelope(#[case] kind: DatabaseErrorKind) {

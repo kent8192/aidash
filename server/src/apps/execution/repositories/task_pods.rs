@@ -1050,6 +1050,16 @@ pub(crate) mod storage;
 
 #[async_trait::async_trait]
 impl aidash_application::scratch::space_base::TaskPodDirectory for Store {
+	async fn staging_claim(
+		&self,
+		claim: &aidash_application::scratch::space_base::StagingClaim,
+		action: aidash_application::scratch::space_base::StagingAction,
+	) -> aidash_application::Result<Option<std::time::Duration>> {
+		staging_claims::apply(self, claim, action)
+			.await
+			.map_err(Into::into)
+	}
+
 	async fn lease(
 		&self,
 		placement: &TaskPlacement,
@@ -1283,6 +1293,7 @@ pub(crate) mod inspection;
 pub(crate) mod lifecycle;
 mod locks;
 pub(crate) mod materialize;
+mod staging_claims;
 pub(crate) use locks::lock_for_finalization;
 pub(crate) mod locked;
 /// Hold `space` until the transaction ends, so that nobody publishes a Base in it
@@ -1302,6 +1313,7 @@ mod preservation;
 mod publication;
 #[cfg(test)]
 pub(crate) use publication::fixtures as version_fixtures;
+pub(crate) use publication::seed_saved_layer;
 mod snapshot;
 pub(crate) mod stint;
 mod unchanged;

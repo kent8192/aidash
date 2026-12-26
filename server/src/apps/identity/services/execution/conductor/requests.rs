@@ -965,6 +965,7 @@ async fn stage_in(
 				chrono::Utc::now(),
 				AdmissionPolicy {
 					conductor_requests: true,
+					image_hold_recovery: false,
 				},
 			)
 			.await?;

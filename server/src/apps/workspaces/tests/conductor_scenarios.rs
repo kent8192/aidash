@@ -2202,13 +2202,38 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	let source = Harness {
 		federation: a.clone(),
 	};
-	let mut incoming = None;
-	for _ in 0..45 {
+	let mut dispatch_deadline = None;
+	let mut ticks = 0;
+	let received = loop {
 		let runs = b.store.runs(&TEST_FIXTURE).await.unwrap();
-		incoming = runs.into_iter().find(|r| r.agent_id == conductor::ID);
-		if incoming.is_some() {
-			break;
+		if let Some(run) = runs.into_iter().find(|r| r.agent_id == conductor::ID) {
+			break run;
 		}
+		// The Card Writer dispatches a Host Return after committing the
+		// member's completion. Wait for activation without advancing the
+		// awakened Conductor into another, unscripted model turn.
+		if host_return
+			&& dispatch_deadline.is_none()
+			&& a.store
+				.runs(&TEST_FIXTURE)
+				.await
+				.unwrap()
+				.iter()
+				.any(|run| run.agent_id == "research" && run.phase() == RunPhase::Completed)
+		{
+			dispatch_deadline =
+				Some(tokio::time::Instant::now() + std::time::Duration::from_secs(90));
+		}
+		if let Some(deadline) = dispatch_deadline {
+			assert!(
+				tokio::time::Instant::now() < deadline,
+				"the Host Return activates its receiving Conductor"
+			);
+			tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+			continue;
+		}
+		assert!(ticks < 45, "receiver starts its Conductor");
+		ticks += 1;
 		// The asking side may be parked while the grant travels; keep polling
 		// the receiver instead of failing on an idle worker tick.
 		tick(&source).await;
@@ -2222,8 +2247,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			.await
 			.unwrap();
 		}
-	}
-	let received = incoming.expect("receiver starts its Conductor");
+	};
 	let child = received.task_id;
 	if via_queue {
 		let source_task = a.store.task(&TEST_FIXTURE, child).await.unwrap();
