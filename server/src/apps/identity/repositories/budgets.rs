@@ -663,27 +663,6 @@ pub(crate) async fn record_lineage(
 	Ok(())
 }
 
-/// The Budgets that cover a Duty: its own and those of every Duty above it
-/// (#1012 decision 33), for a Duty's deletion to refuse lifting a limit
-/// someone else set (PR #1014 review; the Duty deletion fix reads it).
-#[allow(dead_code)]
-pub(crate) async fn covering_duty(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	duty: Uuid,
-) -> Result<Vec<Budget>> {
-	let mut duties = vec![duty.to_string()];
-	duties.extend(ancestors(tx, tenant, Lineage::Duty, &duty.to_string()).await?);
-	Ok(list(tx, tenant)
-		.await?
-		.into_iter()
-		.filter(|budget| match &budget.definition.scope {
-			Scope::Duty { duty_id } => duties.contains(&duty_id.to_string()),
-			_ => false,
-		})
-		.collect())
-}
-
 /// Every Budget with a Soft Limit, across Tenants, for the notice pass.
 pub(crate) async fn with_soft_limits(pool: &Pool) -> Result<Vec<Budget>> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
