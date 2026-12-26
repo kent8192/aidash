@@ -748,6 +748,14 @@ impl AttemptRecord {
 						.is_some_and(RunRecord::is_live))
 		})
 	}
+
+	/// Whether any participant seat is still actively `Working` (not yet parked
+	/// or settled) in this attempt.
+	fn has_active_working_seat(&self) -> bool {
+		self.participants
+			.values()
+			.any(|seat| !seat.ended && seat.status == execution::ItemParticipantStatus::Working)
+	}
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1194,17 +1202,22 @@ pub enum Decision {
 	Duplicate,
 }
 
-/// Compatibility switch of a two-phase rollout. It defaults to phase 1: readers
+/// Compatibility switch of two-phase rollouts. It defaults to phase 1: readers
 /// accept the new shapes while new admissions keep writing the old ones until
 /// the writer is activated.
 ///
-/// `conductor_requests` (ADR 0240 §8) admits routes that carry a Conductor
-/// Request ID, Conductor Questions, Work Queue item senders and stage records.
-/// Until then a Topology Request or Proposal is admitted without an ID, exactly
-/// as before.
+/// - `conductor_requests` (ADR 0240 §8) admits routes that carry a Conductor
+///   Request ID, Conductor Questions, Work Queue item senders and stage records.
+///   Until then a Topology Request or Proposal is admitted without an ID,
+///   exactly as before.
+/// - `image_hold_recovery` (ADR 0238 §6) admits `ItemMigrated` transitions out
+///   of an image-mismatch `JudgmentHold` (`Pending` + `judgment_hold`). Keep
+///   `false` during phase-1 reader-first rollout until every Journal reader on
+///   the deployment replays held-item migrations.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AdmissionPolicy {
 	pub conductor_requests: bool,
+	pub image_hold_recovery: bool,
 }
 
 /// The Topology is the last resolved document in state, or the document
@@ -1242,7 +1255,50 @@ pub fn decide_with(
 		request_id
 			.get_or_insert_with(|| super::team::ask_request_id(event.trace_id, &event.dedup_key));
 	}
-	let admitted = conductor_requests::admit(&mut event.change, policy);
+	let admitted = conductor_requests::admit(&mut event.change, policy).and_then(|()| {
+		if !policy.image_hold_recovery {
+			let is_image_hold_write = match &event.change {
+				Change::ItemsAdvanced(progress) => {
+					progress.queues.iter().any(|(q_name, q_prog)| {
+						q_prog.executions.iter().any(|(item_id, exec_prog)| {
+							let existing = state
+								.queues
+								.get(q_name)
+								.and_then(|q| q.executions.get(item_id))
+								.map_or(0, |exec| {
+									exec.history
+										.iter()
+										.filter(|ev| ev.operation == "page_image_mismatch")
+										.count()
+								});
+							let incoming = exec_prog
+								.history
+								.iter()
+								.filter(|ev| ev.operation == "page_image_mismatch")
+								.count();
+							incoming > existing
+						})
+					})
+				}
+				Change::JudgmentHold {
+					queue,
+					item,
+					task,
+					held: true,
+				} => state.is_image_hold_entry(queue, item, *task),
+				Change::ItemMigrated { queue, item, .. } => {
+					state.is_image_hold_recovery(queue, item)
+				}
+				_ => false,
+			};
+			if is_image_hold_write {
+				return Err(Refusal::Invalid(
+					"Image-hold recovery is not active for this Deployment yet".into(),
+				));
+			}
+		}
+		Ok(())
+	});
 	let result = if state.sequence != command.expected_sequence {
 		Err(Refusal::StaleHolder)
 	} else if let Err(reason) = admitted {

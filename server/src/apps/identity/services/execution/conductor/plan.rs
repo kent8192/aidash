@@ -2655,6 +2655,7 @@ pub(super) fn apply<'a>(
 	f: &'a Federation,
 	run: &'a Run,
 	input: Value,
+	recovery_files: &'a super::work_queues::judge::storage::FetchedFiles,
 	key: &'a str,
 ) -> futures_util::future::BoxFuture<'a, Result<Value>> {
 	// Keep per-team admission futures out of the enclosing worker coroutine.
@@ -2663,6 +2664,7 @@ pub(super) fn apply<'a>(
 		f,
 		run,
 		input,
+		recovery_files,
 		key,
 		ApplyOrigin::Conductor,
 	))
@@ -2673,6 +2675,7 @@ async fn apply_next_group(
 	f: &Federation,
 	run: &Run,
 	input: Value,
+	recovery_files: &super::work_queues::judge::storage::FetchedFiles,
 	key: &str,
 	origin: ApplyOrigin,
 ) -> Result<Value> {
@@ -3422,7 +3425,7 @@ async fn apply_next_group(
 	}
 	if let Some(resolution) = resolution.filter(|r| !r.is_empty()) {
 		let report = resolution
-			.commit(access, f, run, &change, &change, key)
+			.commit(access, f, run, &change, &change, recovery_files, key)
 			.await?;
 		if let (Some(fields), Value::Object(report)) = (result.as_object_mut(), report) {
 			fields.extend(report);
@@ -3535,11 +3538,13 @@ pub(crate) async fn commit_playbook_tasks(
 			operations,
 		};
 		let input = json!({"document":serde_json::to_string(&change)?, "playbook_instructions":instructions});
+		let no_recovery_files = super::work_queues::judge::storage::FetchedFiles::default();
 		output = Box::pin(apply_next_group(
 			access,
 			f,
 			run,
 			input,
+			&no_recovery_files,
 			&format!("{key}:{}", state.plan.revision),
 			ApplyOrigin::Host,
 		))

@@ -425,6 +425,12 @@ pub(crate) async fn restart(
 }
 
 async fn finish_restart(tx: &mut dyn TransactionExecutor, mut run: Run) -> Result<Run> {
+	if run.recovery.queue_hold_fenced {
+		return Err(Error::Conflict(
+			"Run is fenced by a Work Queue Judgment Hold; recover the item via topology_apply and queue_resume or migrate_item"
+				.into(),
+		));
+	}
 	run.recovery.handoff_task = None;
 	// What the ended attempt gave up is in its own settlement.
 	run.recovery.early_abandoned_tasks.clear();

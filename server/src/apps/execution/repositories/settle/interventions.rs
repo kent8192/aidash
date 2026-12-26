@@ -29,18 +29,45 @@ pub(super) fn recipient_run(
 		.to_owned()
 }
 
-pub(super) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Result<()> {
-	let mut tx = store.pool.begin(scope).await?;
+pub(super) async fn turn(
+	store: &Store,
+	outside: Option<&mut aidash_application::OutsideTx>,
+	scope: &TenancyScope,
+	card: Uuid,
+) -> Result<()> {
+	match outside {
+		Some(outside) => {
+			store
+				.pool
+				.scoped_with(outside, scope, async |tx| {
+					turn_in(store, tx, scope, card).await
+				})
+				.await
+		}
+		None => {
+			let mut tx = store.pool.begin(scope).await?;
+			turn_in(store, &mut tx, scope, card).await?;
+			tx.commit().await
+		}
+	}
+}
+
+async fn turn_in(
+	store: &Store,
+	tx: &mut native::Transaction,
+	scope: &TenancyScope,
+	card: Uuid,
+) -> Result<()> {
 	let Some(tenant) = scope.tenant_name() else {
 		return Err(Error::Internal(
 			"a settling Card has no Tenant scope".into(),
 		));
 	};
-	crate::authorization::Authorization::load(&mut tx, tenant.as_str()).await?;
-	crate::transactions::gate::read_in(&mut tx).await?;
-	let open = CardHead::lock_ordered(&mut *tx, card).await?
+	crate::authorization::Authorization::load(tx, tenant.as_str()).await?;
+	crate::transactions::gate::read_in(tx).await?;
+	let open = CardHead::lock_ordered(&mut **tx, card).await?
 		&& crate::database::lock_order::scalar_optional::<bool>(
-			&mut *tx,
+			&mut **tx,
 			crate::database::lock_order::LockResource::Threads,
 			vec![crate::database::lock_order::LockKey::Uuid(card)],
 			crate::database::lock_order::LockMode::Share,
@@ -58,7 +85,7 @@ pub(super) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Res
 		.await?
 		.unwrap_or(false);
 	let rows = crate::database::lock_order::query_all(
-		&mut *tx,
+		&mut **tx,
 		crate::database::lock_order::LockResource::CardInterventionRequests,
 		vec![crate::database::lock_order::LockKey::All],
 		crate::database::lock_order::LockMode::Update,
@@ -121,10 +148,10 @@ pub(super) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Res
 	let recipient = native::query_scalar::<Uuid>(
 		&recipient_run(Expr::value(card).into()).to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut *tx)
+	.scalar_optional(&mut **tx)
 	.await?;
 	let ids = latest.keys().copied().collect::<Vec<_>>();
-	let current = interventions::summaries(&mut *tx, &ids).await?;
+	let current = interventions::summaries(&mut **tx, &ids).await?;
 	let mut batch = Vec::new();
 	let mut receipts = Vec::new();
 	for (run, ((_, terminal), id, intervention, delivered)) in latest {
@@ -138,7 +165,7 @@ pub(super) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Res
 			obsolete.push(id);
 			continue;
 		};
-		let (_, route, child) = interventions::route(&mut *tx, run).await?;
+		let (_, route, child) = interventions::route(&mut **tx, run).await?;
 		if child && route != Some(card) {
 			// A routing hint is not authority. Give the new Card the turn.
 			native::query(
@@ -149,7 +176,7 @@ pub(super) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Res
 					.and_where(Expr::col("id").eq(Expr::value(id)))
 					.to_string(PostgresQueryBuilder),
 			)
-			.execute(&mut *tx)
+			.execute(&mut **tx)
 			.await?;
 			continue;
 		}
@@ -171,7 +198,7 @@ pub(super) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Res
 				.and_where(Expr::col("id").is_in(obsolete.into_iter().map(Expr::value)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(&mut *tx)
+		.execute(&mut **tx)
 		.await?;
 	}
 	if let Some(recipient) = recipient
@@ -180,13 +207,13 @@ pub(super) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Res
 		// Reserve the FK parent before inbox admission. Any conflict rolls the
 		// entire turn back, including provisional receipts.
 		crate::apps::execution::models::RunInput::reserve_recipient(
-			&mut *tx,
+			&mut **tx,
 			recipient,
 			crate::database::lock_order::LockMode::KeyShare,
 		)
 		.await?;
 		crate::apps::identity::models::AuthorizationRunRead::lock_source_in(
-			&mut *tx, recipient, card,
+			&mut **tx, recipient, card,
 		)
 		.await?;
 		native::query(
@@ -196,7 +223,7 @@ pub(super) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Res
 				.and_where(Expr::col("id").is_in(receipts.into_iter().map(Expr::value)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(&mut *tx)
+		.execute(&mut **tx)
 		.await?;
 		let key = format!(
 			"team-notice:intervention:{recipient}:{}",
@@ -207,9 +234,9 @@ pub(super) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Res
 			NoticeText::records(serde_json::to_string(&batch)?),
 		];
 		crate::authorization::execution::conductor::work_queues::deliver_notice_in(
-			store, &mut *tx, recipient, &content, key, None, None,
+			store, &mut **tx, recipient, &content, key, None, None,
 		)
 		.await?;
 	}
-	tx.commit().await
+	Ok(())
 }

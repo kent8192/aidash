@@ -1185,6 +1185,41 @@ impl<'a> Executor<'a> {
 			tracing::warn!(run_id = %run.id, %attempt, %error, "inference outcome was not recorded; a later attempt closes it");
 		}
 	}
+	/// Both a first send and a replay can reach this point. The Home has
+	/// refused the completion under lock, so the frozen draft may be dropped.
+	async fn hold_rejected_completion(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		home: &dyn ExecutionHome,
+		run: &mut Run,
+		token: Uuid,
+	) -> Result<()> {
+		let children = home.child_summary(run.task_id).await?;
+		let decision = unassigned::after_refusal(&children, &told_tasks(run));
+		let progress = run.state.tool_mut()?;
+		progress.finalizing = false;
+		progress.abandoning.clear();
+		let response = match &decision {
+			unassigned::ChildrenDecision::AskAboutUnresolved
+			| unassigned::ChildrenDecision::Tell(_) => None,
+			_ => Some(progress.response.clone()),
+		};
+		self.hold_for_children(
+			outside,
+			home,
+			self.environment.authority(),
+			self.environment.store(),
+			run,
+			token,
+			decision,
+			response.as_ref().map(|response| Answer {
+				text: &response.text,
+				calls: &response.tool_calls,
+			}),
+		)
+		.await
+	}
+
 	/// Hold a final answer back because children are pending: wait for them,
 	/// ask a person, tell the model, or abandon Tasks nobody will run and
 	/// wait. The caller has judged that the Run cannot finish yet.
@@ -1198,9 +1233,10 @@ impl<'a> Executor<'a> {
 		run: &mut Run,
 		token: Uuid,
 		decision: unassigned::ChildrenDecision,
-		answer: Answer<'_>,
+		answer: Option<Answer<'_>>,
 	) -> Result<()> {
 		use unassigned::ChildrenDecision as Decision;
+		discard_completion(&mut run.context);
 		if let Decision::Tell(tasks) = &decision {
 			// The notice is the model's whole next input: the answer is not
 			// published and no Model Turn is opened, as for a citation correction.
@@ -1249,7 +1285,8 @@ impl<'a> Executor<'a> {
 				.save_run(run, token, RunEventKind::UnassignedTasksAbandoned)
 				.await?;
 		}
-		if !answer.delivered {
+		// Withhold the answer when only the Home knows what blocked it.
+		if let Some(answer) = answer {
 			record_model_turn(run, answer.text, answer.calls)?;
 			if !answer.text.is_empty() {
 				self.publish_model_text(outside, home, guard, run, token, answer.text)
@@ -1257,12 +1294,18 @@ impl<'a> Executor<'a> {
 			}
 		}
 		let event = match &decision {
-			Decision::AskAboutFailed | Decision::AskAboutUnassigned(_) => {
+			Decision::AskAboutFailed
+			| Decision::AskAboutUnassigned(_)
+			| Decision::AskAboutUnresolved => {
 				if let Some(guard) = guard {
 					guard.action("human.request", "run", run.id).await?;
 				}
 				let response_epoch = run.state.tool()?.response_epoch;
 				let (prompt, key) = match &decision {
+					Decision::AskAboutUnresolved => (
+						"Please review the subtasks before this Task can finish. Assign or resolve any outstanding work, then answer this request to continue, or cancel the parent Task.".to_owned(),
+						format!("{}:{}:unresolved_children", run.id, response_epoch),
+					),
 					Decision::AskAboutUnassigned(tasks) => (
 						unassigned::request_prompt(tasks),
 						format!("{}:{}:unassigned", run.id, response_epoch),
@@ -2779,15 +2822,11 @@ impl<'a> Executor<'a> {
 				let has_unprocessed_inputs = inputs.iter().any(|input| input.seq > intake_seq);
 				let run_message_catchup =
 					!isolated && has_unprocessed_inputs && (summary_seq > 0 || initial_page.has_more);
-				let page = if run_message_catchup {
+				let mut page = if run_message_catchup {
 					run_message_page(&inputs, intake_seq, run_message_limit, true)?
 				} else {
 					initial_page
 				};
-				let mut batch_end_seq = page
-					.entries
-					.last()
-					.map_or(intake_seq, |(index, _)| inputs[*index].seq);
 				let mut run_messages = Vec::with_capacity(page.entries.len());
 				let carried_reads = thinking.deferred_run_message_reads.clone();
 				let mut page_reads = Vec::new();
@@ -2853,27 +2892,6 @@ impl<'a> Executor<'a> {
 					})
 					.map(|intent| intent.pages.as_slice())
 					.collect();
-				let mut current: Vec<&[String]> = Vec::new();
-				for (position, (index, _)) in page.entries.iter().enumerate() {
-					let key = inputs[*index].idempotency_key.as_str();
-					let Some(intent) = url_intents
-						.iter()
-						.find(|intent| intent.input_key.as_deref() == Some(key))
-					else {
-						continue;
-					};
-					if inputs[*index].is_data {
-						run_messages[position]["content"]["read_pages"] = json!(intent.pages);
-					} else {
-						run_messages[position]["read_pages"] = json!(intent.pages);
-					}
-					current.push(&intent.pages);
-				}
-				let requested_pages = aidash_domain::research::intent::requested_pages(
-					&task_pages,
-					&carried,
-					&current,
-				);
 				let mut harness_turn_instructions = Vec::new();
 				let mut push_turn_paragraph = |paragraph: &str| {
 					harness_turn_instructions.push(paragraph.trim().to_owned());
@@ -3032,18 +3050,45 @@ impl<'a> Executor<'a> {
 					let through = media.through_seq.ok_or_else(|| {
 						Error::Invalid("run media intake made no progress".into())
 					})?;
-					run_messages.retain(|message| {
-						message["seq"].as_i64().or_else(|| message["content"]["seq"].as_i64()).is_some_and(|seq| seq <= through)
-					});
+					// Keep one ordered prefix for messages, required reads and URL
+					// intents, regardless of how an entry is wrapped on the wire.
+					let accepted = page.entries.iter()
+						.take_while(|(index, _)| inputs[*index].seq <= through)
+						.count();
+					page.entries.truncate(accepted);
+					run_messages.truncate(accepted);
 					page_reads.retain(|id| {
 						page.entries.iter().any(|(index, reference_only)| {
-							*reference_only
-								&& inputs[*index].seq <= through
-								&& inputs[*index].message_id == Some(*id)
+							*reference_only && inputs[*index].message_id == Some(*id)
 						})
 					});
-					batch_end_seq = batch_end_seq.min(through);
 				}
+				let batch_end_seq = page
+					.entries
+					.last()
+					.map_or(intake_seq, |(index, _)| inputs[*index].seq);
+				let mut current: Vec<&[String]> = Vec::new();
+				for ((index, _), message) in page.entries.iter().zip(&mut run_messages) {
+					let input = &inputs[*index];
+					let key = input.idempotency_key.as_str();
+					let Some(intent) = url_intents
+						.iter()
+						.find(|intent| intent.input_key.as_deref() == Some(key))
+					else {
+						continue;
+					};
+					if input.is_data {
+						message["content"]["read_pages"] = json!(intent.pages);
+					} else {
+						message["read_pages"] = json!(intent.pages);
+					}
+					current.push(&intent.pages);
+				}
+				let requested_pages = aidash_domain::research::intent::requested_pages(
+					&task_pages,
+					&carried,
+					&current,
+				);
 				let mut required_run_message_reads = carried_reads.clone();
 				for id in page_reads {
 					if !required_run_message_reads.contains(&id) {
@@ -4231,9 +4276,12 @@ impl<'a> Executor<'a> {
 							run.context.goal_transcript = None;
 							return store.save_run(run, token, if impossible { RunEventKind::Failed } else { RunEventKind::Completed }).await;
 						}
+						Err(Error::UnresolvedChildren) => {
+							return Box::pin(self.hold_rejected_completion(outside, home.as_ref(), run, token)).await;
+						}
 						Err(Error::Conflict(_)) | Err(Error::Domain(aidash_domain::Error::Conflict(_))) => {
 							run.state.tool_mut()?.finalizing = false;
-							run.context.final_completion = None;
+							clear_completion_draft(&mut run.context);
 						}
 						// The Card Writer ends this Run; the worker no longer holds it.
 						Err(Error::Settling) => return Ok(()),
@@ -4242,7 +4290,7 @@ impl<'a> Executor<'a> {
 						Err(Error::ConductorWaitDenied(denial)) => {
 							run.state.tool_mut()?.finalizing = false;
 							run.state.tool_mut()?.abandoning.clear();
-							run.context.final_completion = None;
+							discard_completion(&mut run.context);
 							return conductor_gate::refuse_turn_end(store, run, token, &denial).await;
 						}
 						Err(error) => return Err(error),
@@ -4517,7 +4565,6 @@ impl<'a> Executor<'a> {
 								let answer = Answer {
 									text: &result.text,
 									calls: &result.tool_calls,
-									delivered: false,
 								};
 								self.hold_for_children(
 									outside,
@@ -4527,7 +4574,7 @@ impl<'a> Executor<'a> {
 									run,
 									token,
 									held,
-									answer,
+									Some(answer),
 								)
 								.await?;
 								return Ok(());
@@ -4565,6 +4612,7 @@ impl<'a> Executor<'a> {
 								if repeated {
 									return Err(error.into());
 								}
+								discard_completion(&mut run.context);
 								record_model_turn(run, &result.text, &[])?;
 								run.context.push(ContextEvent::GoalFeedback { notice });
 								run.step += 1;
@@ -4580,6 +4628,7 @@ impl<'a> Executor<'a> {
 						}
 						let holding = revision.is_some();
 						if holding && run.recovery.held_work_notices < 2 {
+							discard_completion(&mut run.context);
 							record_model_turn(run, &result.text, &[])?;
 							run.recovery.held_work_notices += 1;
 							let tools = self.environment.binding_resolver().tools(run).await?;
@@ -4604,6 +4653,7 @@ impl<'a> Executor<'a> {
 							// item settling sends the team notice that wakes the Conductor.
 							let running = activity.tasks.iter().any(|task| matches!(task.execution.as_str(), "running" | "stopping"));
 							if !activity.wait_tasks.is_empty() || running {
+								discard_completion(&mut run.context);
 								record_model_turn(run, &result.text, &[])?;
 								if !result.text.is_empty() {
 									self.publish_model_text(outside, home.as_ref(), guard, run, token, &result.text).await?;
@@ -4621,6 +4671,7 @@ impl<'a> Executor<'a> {
 								return conductor_gate::conductor_turn_end_wait(home.as_ref(), store,run, token, entry, &tasks).await;
 							}
 							if !activity.not_started.is_empty() && !run.recovery.plan_not_started_told {
+								discard_completion(&mut run.context);
 								record_model_turn(run, &result.text, &[])?;
 								run.recovery.plan_not_started_told = true;
 								let tools = self.environment.binding_resolver().tools(run).await?;
@@ -4644,6 +4695,7 @@ impl<'a> Executor<'a> {
 							&& conductor_gate::is_conductor(run)
 							&& let Some(denial) = store.conductor_completion_gate(run).await?
 						{
+							discard_completion(&mut run.context);
 							record_model_turn(run, &result.text, &[])?;
 							run.step += 1;
 							return conductor_gate::refuse_turn_end(store, run, token, &denial).await;
@@ -4656,6 +4708,7 @@ impl<'a> Executor<'a> {
 						{
 							let keys = home.pending_playbook_omissions().await?;
 							if !keys.is_empty() {
+								discard_completion(&mut run.context);
 								record_model_turn(run, &result.text, &[])?;
 								let tools = self.environment.binding_resolver().tools(run).await?;
 								run.context.push(ContextEvent::GoalFeedback {
@@ -4716,6 +4769,7 @@ impl<'a> Executor<'a> {
 						run.state.tool_mut()?.abandoning = abandoning.clone();
 						run.context.final_completion = Some(Box::new(completion.clone()));
 						if !store.begin_final_completion(run, token).await? {
+							discard_completion(&mut run.context);
 							run.state = RunState::Thinking(ThinkingState::default());
 
 							store.save_run(run, token, RunEventKind::MessageReceived).await?;
@@ -4734,13 +4788,16 @@ impl<'a> Executor<'a> {
 								run.context.final_completion = Some(Box::new(published));
 								failed
 							}
+							Err(Error::UnresolvedChildren) => {
+								return Box::pin(self.hold_rejected_completion(outside, home.as_ref(), run, token)).await;
+							}
 							// The Card Writer ends this Run; the worker no longer holds it.
 							Err(Error::Settling) => return Ok(()),
 							// A Conductor Request opened since the check above (ADR 0240
 							// §6). The answer is in the Model Turn; think again.
 							Err(Error::ConductorWaitDenied(denial)) => {
 								run.state.tool_mut()?.abandoning.clear();
-								run.context.final_completion = None;
+								discard_completion(&mut run.context);
 								return conductor_gate::refuse_turn_end(store, run, token, &denial).await;
 							}
 							Err(error) => {
@@ -4760,12 +4817,6 @@ impl<'a> Executor<'a> {
 										unassigned::ChildrenDecision::Finish
 											| unassigned::ChildrenDecision::FinishAbandoning(_)
 									) {
-										// The answer was published above and is in the Model Turn.
-										let answer = Answer {
-											text: &result.text,
-											calls: &result.tool_calls,
-											delivered: false,
-										};
 										self.hold_for_children(
 											outside,
 											home.as_ref(),
@@ -4774,7 +4825,10 @@ impl<'a> Executor<'a> {
 											run,
 											token,
 											decision,
-											answer,
+											Some(Answer {
+												text: &result.text,
+												calls: &result.tool_calls,
+											}),
 										)
 										.await?;
 										return Ok(());
@@ -6373,6 +6427,31 @@ async fn answer_at_deadline(home: &dyn ExecutionHome, request: Uuid) -> Result<H
 	}
 }
 
+/// Clear only the persisted completion draft when retrying the same response
+/// epoch (`finalizing` hit a retryable Home conflict). Keep `goal_judging.last`
+/// so a paid, adopted Goal verdict for this epoch is reused rather than
+/// re-dispatched (ADR 0238 §1).
+fn clear_completion_draft(context: &mut Context) {
+	context.final_completion = None;
+	context.final_settlement = None;
+}
+
+/// Once the Run moves on to a genuine new turn or wait, discard the completion
+/// draft and any terminal Goal verdict recorded for the abandoned response so a
+/// later failure cannot settle the discarded answer. Keep the judge's `NotYet`
+/// feedback count across turns.
+fn discard_completion(context: &mut Context) {
+	clear_completion_draft(context);
+	if context
+		.goal_judging
+		.last
+		.as_deref()
+		.is_some_and(|record| record.judgment.verdict != aidash_domain::goal::Verdict::NotYet)
+	{
+		context.goal_judging.last = None;
+	}
+}
+
 /// Provider activity belongs to the accepted response, even if a later gate
 /// rejects its proposed answer. It is model-authored history, not evidence.
 /// The turn opens without text: the citation gate has not yet decided what of
@@ -6441,8 +6520,6 @@ fn record_provider_turn(run: &mut Run) -> Result<()> {
 struct Answer<'a> {
 	text: &'a str,
 	calls: &'a [aidash_domain::provider::ToolCall],
-	/// Already in the Model Turn and published: the completion conflicted.
-	delivered: bool,
 }
 
 /// The names under which the Run holds `operations`, for a notice to offer.

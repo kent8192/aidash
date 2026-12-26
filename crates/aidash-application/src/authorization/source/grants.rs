@@ -268,6 +268,25 @@ pub async fn prepare<R: GrantRepository>(
 	task_id: Uuid,
 	input: PrepareInput,
 ) -> Result<Prepared> {
+	prepare_with_mode(repository, task_id, input, false).await
+}
+
+/// Like [`prepare`], but `input.task_model` is an inherited fallback that
+/// yields to any model already recorded on the Task.
+pub async fn prepare_inherited<R: GrantRepository>(
+	repository: &R,
+	task_id: Uuid,
+	input: PrepareInput,
+) -> Result<Prepared> {
+	prepare_with_mode(repository, task_id, input, true).await
+}
+
+async fn prepare_with_mode<R: GrantRepository>(
+	repository: &R,
+	task_id: Uuid,
+	mut input: PrepareInput,
+	inherited: bool,
+) -> Result<Prepared> {
 	let identity = repository
 		.source_identity()
 		.ok_or(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))?;
@@ -281,6 +300,9 @@ pub async fn prepare<R: GrantRepository>(
 	let result=async {
   scope.inherit_task_origin(task_id).await?;
   let task=scope.task_read(task_id).await?;
+  if inherited && task.task_model.is_some() {
+      input.task_model = None;
+  }
   let node_handoff = scope.node_handoff(task.id).await?;
   aidash_domain::federation::execution::node_handoff::require_target(
       node_handoff.as_ref(), &input.agent, &scope.home_address(), &input.node_id, task.goal.as_deref(),

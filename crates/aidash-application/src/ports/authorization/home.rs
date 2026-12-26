@@ -135,6 +135,11 @@ pub trait HomeRepository: Send + Sync {
 		input: &Value,
 	) -> Result<T>;
 	async fn prepare(&self, task: Uuid, input: PrepareInput) -> Result<Prepared>;
+	/// Like [`Self::prepare`], but `input.task_model` is an inherited fallback
+	/// that yields to any model already recorded on the Task.
+	async fn prepare_inherited(&self, task: Uuid, input: PrepareInput) -> Result<Prepared> {
+		self.prepare(task, input).await
+	}
 	async fn semantic_status(
 		&self,
 		grant: Uuid,
