@@ -37,6 +37,7 @@ struct Leases {
 	/// and hands out that task's hold, which stands for its rollback.
 	rollback: Mutex<Option<tokio::sync::oneshot::Sender<DisposalHold>>>,
 	panics: bool,
+	sqlstate: Mutex<Option<String>>,
 	run_drains: Arc<aidash_application::task_group::RunDrains>,
 }
 #[fixture]
@@ -51,6 +52,7 @@ fn leases() -> Leases {
 		renewed: None,
 		rollback: Mutex::new(None),
 		panics: false,
+		sqlstate: Mutex::new(None),
 		run_drains: Arc::new(aidash_application::task_group::RunDrains::new()),
 	}
 }
@@ -104,6 +106,9 @@ impl WorkerLeases for Leases {
 			error,
 			Error::TransactionPending | Error::TemporaryDatabase(_)
 		)
+	}
+	fn database_sqlstate(&self, _: &Error) -> Option<String> {
+		self.sqlstate.lock().unwrap().clone()
 	}
 	async fn control(&self, run: Uuid) -> Result<RunControl> {
 		assert_eq!(run, self.run);
@@ -1606,5 +1611,86 @@ async fn terminal_delivery_joins_its_heartbeat_before_settling(mut leases: Lease
 			"finish",
 			"drop"
 		]
+	);
+}
+
+#[derive(Clone, Default)]
+struct LogCapture(Arc<Mutex<Vec<u8>>>);
+impl std::io::Write for LogCapture {
+	fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+		self.0.lock().unwrap().extend_from_slice(buf);
+		Ok(buf.len())
+	}
+	fn flush(&mut self) -> std::io::Result<()> {
+		Ok(())
+	}
+}
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+	type Writer = Self;
+	fn make_writer(&'a self) -> Self::Writer {
+		self.clone()
+	}
+}
+
+#[rstest]
+#[case::sqlstate_owner_changed(true, false, Some("40P01"), false, "40P01", false, true, false)]
+#[case::sqlstate_renew_kept(true, false, Some("55P03"), true, "55P03", false, false, true)]
+#[case::fence_conflict_owner_changed(false, true, None, false, "unavailable", true, true, false)]
+#[case::fence_conflict_renew_kept(false, true, None, true, "unavailable", true, false, true)]
+#[tokio::test(start_paused = true)]
+async fn worker_step_logs_sqlstate_and_distinguishes_fence_conflict_from_owner_change(
+	leases: Leases,
+	#[case] outage: bool,
+	#[case] fence_conflict: bool,
+	#[case] sqlstate: Option<&'static str>,
+	#[case] renew_ok: bool,
+	#[case] expected_sqlstate: &str,
+	#[case] expected_fence: bool,
+	#[case] expected_owner_changed: bool,
+	#[case] expected_save: bool,
+) {
+	use tracing::instrument::WithSubscriber;
+
+	*leases.sqlstate.lock().unwrap() = sqlstate.map(str::to_owned);
+	leases.renewals.lock().unwrap().push_back(Ok(renew_ok));
+	let mut scope = Scope::new(&leases);
+	scope.outage = outage;
+	scope.lease_lost = fence_conflict;
+	let leases = Arc::new(leases);
+	let capture = LogCapture::default();
+	let subscriber = tracing_subscriber::fmt()
+		.with_ansi(false)
+		.with_max_level(tracing::Level::INFO)
+		.with_writer(capture.clone())
+		.finish();
+
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| advance(outside, Box::new(scope), leases.clone(), Uuid::nil(), 3).await,
+	))
+	.with_subscriber(subscriber)
+	.await
+	.unwrap();
+
+	let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+	assert!(
+		logs.contains(&format!("sqlstate=\"{expected_sqlstate}\""))
+			|| logs.contains(&format!("sqlstate={expected_sqlstate}")),
+		"missing sqlstate={expected_sqlstate} in logs:\n{logs}"
+	);
+	assert!(
+		logs.contains(&format!("fence_conflict={expected_fence}")),
+		"missing fence_conflict={expected_fence} in logs:\n{logs}"
+	);
+	assert!(
+		logs.contains(&format!("owner_changed={expected_owner_changed}")),
+		"missing owner_changed={expected_owner_changed} in logs:\n{logs}"
+	);
+	let saved = leases.trace.lock().unwrap().contains(&"save");
+	assert_eq!(
+		saved,
+		expected_save,
+		"unexpected save trace: {:?}",
+		leases.trace.lock().unwrap()
 	);
 }
