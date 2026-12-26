@@ -563,16 +563,22 @@ pub(crate) async fn insert(
 		// Allow a final or later streamed snapshot to monotonically extend an
 		// already-saved prefix without overwriting or mutating prior records.
 		if existing.len() < report.records.len() && report.records.starts_with(&existing) {
-			let (update_sql, update_values) = Query::update()
-				.table(Alias::new(ExternalAgentExchange::table_name()))
-				.value(Alias::new("captured_at"), now)
-				.value(Alias::new("record_count"), count)
-				.value(Alias::new("records"), payload)
-				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-				.and_where(Expr::col("run_id").eq(Expr::value(run)))
-				.and_where(Expr::col("exchange_id").eq(Expr::value(exchange)))
-				.build(PostgresQueryBuilder);
-			TransactionExecutor::execute(tx, &update_sql, convert_values(update_values)).await?;
+			let mut row = ExternalAgentExchange::objects()
+				.filter(ExternalAgentExchange::field_tenant().eq(tenant))
+				.filter(ExternalAgentExchange::field_run_id().eq(run))
+				.filter(ExternalAgentExchange::field_exchange_id().eq(exchange))
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?
+				.pop()
+				.ok_or_else(|| Error::NotFound("ACP history report".into()))?;
+			row.captured_at = now;
+			row.record_count = count;
+			row.records = payload;
+			ExternalAgentExchange::objects()
+				.save_with_executor(&mut **tx, &row)
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?;
 			return Ok(());
 		}
 		return Err(Error::Conflict(
