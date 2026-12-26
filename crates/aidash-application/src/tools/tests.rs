@@ -2484,6 +2484,22 @@ fn a_blank_or_null_participant_asks_the_requester() {
 	assert!(super::uncertain_call(&json!({"uncertain_call": ["k1", "k2"]})).is_err());
 }
 
+#[test]
+fn queue_enqueue_distinguishes_admission_from_manifest_delivery() {
+	let description = builtins()["queue_enqueue"].specification().description;
+	for guidance in [
+		"final=false (default), you keep your work and continue immediately",
+		"final=true, you hand off your work on admission and wait for a team notice",
+		"manifest arrives separately when all items finish",
+		"Other notices can wake you sooner",
+		"wave input is a display name",
+		"receipt's host-assigned wave ID for queue_wave_read",
+		"Not available inside a Work Queue Item",
+	] {
+		assert!(description.contains(guidance), "missing {guidance:?}");
+	}
+}
+
 #[rstest]
 #[case::omitted(json!({"queue": "pages", "items": ["p1"]}), json!({"queue": "pages", "items": ["p1"]}))]
 #[case::final_false(json!({"queue": "pages", "items": ["p1"], "final": false}), json!({"queue": "pages", "items": ["p1"], "final": false}))]
@@ -2504,12 +2520,6 @@ async fn queue_enqueue_accepts_optional_final_default_false(
 			.unwrap()
 			.contains(&json!("final"))
 	);
-	assert!(tool.description.contains("default false"));
-	assert!(
-		tool.description
-			.contains("Not available inside a Work Queue Item")
-	);
-
 	let spec = tool.specification().parameters;
 	super::check_call_arguments("queue_enqueue", &spec, &input).unwrap();
 
