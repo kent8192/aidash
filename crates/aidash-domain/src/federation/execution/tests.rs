@@ -133,9 +133,9 @@ fn deferred_remote_inspection(pre_0138: bool, with_budgets: bool) -> Inspection 
 	use crate::registry::{
 		bindings::{
 			AgentBindings, AgentNormalization, BINDING_SCHEMA, Binding, BindingOrigin,
-			BindingSnapshot, Narrowing, NormalizedBinding, QualifiedRef, ResolvedBinding,
-			ResolvedDefinition, canonical_exposure_entry, canonical_retired_capability_unload,
-			memory_defaults, retired_capability_unload_contract_digest,
+			BindingSnapshot, NormalizedBinding, QualifiedRef, ResolvedBinding, ResolvedDefinition,
+			canonical_exposure_entry, canonical_retired_capability_unload,
+			retired_capability_unload_contract_digest, tests::context_fixture,
 		},
 		rules::digest,
 	};
@@ -260,49 +260,24 @@ fn deferred_remote_inspection(pre_0138: bool, with_budgets: bool) -> Inspection 
 	.unwrap();
 	insert_def(model_ref, model_entry);
 
-	let memory_ref = memory_defaults::binding(node).binding.target;
-	let memory_entry =
-		memory_defaults::definition(memory_defaults::MEMORY_ID, memory_defaults::VERSION)
-			.unwrap()
-			.unwrap();
-	let memory_digest = digest(&serde_json::to_value(&memory_entry).unwrap());
-	insert_def(memory_ref.clone(), memory_entry.clone());
-	for helper_id in [memory_defaults::RERANKER_ID, memory_defaults::TOKENIZER_ID] {
-		let helper = memory_defaults::definition(helper_id, memory_defaults::VERSION)
-			.unwrap()
-			.unwrap();
-		insert_def(
-			QualifiedRef {
-				registry_deployment: node.into(),
-				id: helper.id.clone(),
-				version: helper.version.clone(),
-			},
-			helper,
-		);
-	}
-	snap_binds.insert(
-		memory_ref.clone(),
-		ResolvedBinding {
-			identity: memory_ref,
-			origin: BindingOrigin::Default,
-			digest: memory_digest,
-			alias: None,
-			narrow: Narrowing::default(),
-			provider_contract_digest: None,
-			provider_implementation: None,
-			excluded_reason: None,
-			installation: None,
-			definition: memory_entry,
-		},
-	);
-
 	for item in &normalized {
 		let target = &item.binding.target;
+		if let Some((binding, context)) = context_fixture(item) {
+			snap_binds.insert(target.clone(), binding);
+			for def in context {
+				insert_def(def.identity, def.definition);
+			}
+			continue;
+		}
+		assert_eq!(
+			item.binding.kind,
+			crate::registry::bindings::BindingKind::Tool
+		);
 		let operation = target.id.trim_start_matches("aidash.");
 		let (entry, contract_digest, excluded_reason) = if operation == "capability_unload" {
 			(
 				canonical_retired_capability_unload(node),
-				retired_capability_unload_contract_digest(),
+				retired_capability_unload_contract_digest(node),
 				None,
 			)
 		} else {
@@ -387,7 +362,65 @@ fn continuing_remote_grant_pinned_by_reconciles_migration_0138_exposure_upgrade(
 	assert!(!fresh.satisfies(&saved));
 
 	// Continuing grant reconciles only the exact migration-0138 differences.
-	assert!(fresh.clone().pinned_by(&saved).satisfies(&saved));
+	let reconciled = fresh.clone().pinned_by(&saved);
+	assert_eq!(reconciled.agent, saved.agent, "agent mismatch");
+	assert_eq!(
+		reconciled.binding_snapshot.definitions, saved.binding_snapshot.definitions,
+		"snapshot definitions mismatch"
+	);
+	assert_eq!(
+		reconciled.binding_snapshot.bindings, saved.binding_snapshot.bindings,
+		"snapshot bindings mismatch"
+	);
+	assert_eq!(
+		reconciled.definitions, saved.definitions,
+		"top-level definitions mismatch"
+	);
+	assert!(reconciled.satisfies(&saved));
+
+	// Recorded independently with the pre-0138 descriptor on aidash://receiver.
+	let retired = "sha256:369432b2837463443886bf5fed344bd7883c81badc16c844df10cd3648dce684";
+	let contract = |inspection: &Inspection, operation: &str| {
+		inspection
+			.binding_snapshot
+			.bindings
+			.iter()
+			.find(|binding| binding.identity.id == operation)
+			.unwrap()
+			.provider_contract_digest
+			.clone()
+			.unwrap()
+	};
+	assert_eq!(contract(&saved, "aidash.capability_unload"), retired);
+	let replace_contract = |inspection: &mut Inspection, operation: &str, digest: String| {
+		inspection
+			.binding_snapshot
+			.bindings
+			.iter_mut()
+			.find(|binding| binding.identity.id == operation)
+			.unwrap()
+			.provider_contract_digest = Some(digest);
+	};
+	for id in ["aidash.capability_load", "aidash.capability_describe"] {
+		let mut forged = fresh.clone();
+		replace_contract(&mut forged, id, contract(&saved, id));
+		assert!(!forged.pinned_by(&saved).satisfies(&saved), "{id}");
+		let mut forged = saved.clone();
+		replace_contract(&mut forged, id, contract(&fresh, id));
+		assert!(!fresh.clone().pinned_by(&forged).satisfies(&forged), "{id}");
+	}
+	let mut other_deployment = saved.clone();
+	replace_contract(
+		&mut other_deployment,
+		"aidash.capability_unload",
+		crate::registry::bindings::retired_capability_unload_contract_digest("aidash://elsewhere"),
+	);
+	assert!(
+		!fresh
+			.clone()
+			.pinned_by(&other_deployment)
+			.satisfies(&other_deployment)
+	);
 
 	// Revoking or altering any real active tool must still fail satisfies.
 	let mut altered_tool = fresh.clone();

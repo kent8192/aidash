@@ -295,7 +295,7 @@ pub async fn register(
 			)
 			.await?;
 	}
-	if !inserted {
+	if !inserted && entry.kind == "agent" {
 		return scope.definition(&entry.id, &entry.version).await;
 	}
 	Ok(entry)

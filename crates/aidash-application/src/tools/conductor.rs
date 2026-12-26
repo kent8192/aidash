@@ -536,8 +536,10 @@ pub fn narrow_team_specification(
 			}
 		}
 		"queue_enqueue" => {
-			if spec.parameters == current_queue_enqueue_parameters() {
-				spec.parameters = compact_queue_enqueue_parameters();
+			if spec.parameters == current_queue_enqueue_parameters(true) {
+				spec.parameters = compact_queue_enqueue_parameters(true);
+			} else if spec.parameters == current_queue_enqueue_parameters(false) {
+				spec.parameters = compact_queue_enqueue_parameters(false);
 			}
 		}
 		"queue_delivery_read" | "queue_delivery_decide" => {
@@ -589,19 +591,24 @@ fn queue_enqueue_properties() -> serde_json::Value {
 /// compaction. Legacy pinned versions (such as `1.1.0` with string-only `inputs`)
 /// have a different parameter schema and are left untouched so model-facing specs
 /// never diverge from pinned dispatch validation.
-fn current_queue_enqueue_parameters() -> serde_json::Value {
-	json!({
+fn current_queue_enqueue_parameters(prepared: bool) -> serde_json::Value {
+	let mut parameters = json!({
 		"type": "object",
 		"properties": queue_enqueue_properties(),
 		"required": ["queue"],
 		"additionalProperties": false
-	})
+	});
+	if prepared {
+		super::arguments::nullable_optional_properties(&mut parameters);
+		super::arguments::with_selector_rule("queue_enqueue", &mut parameters);
+	}
+	parameters
 }
 
 /// Model-facing `queue_enqueue` parameters with shared `$defs` so
 /// `MediaSourceRef` and `EvidenceSource` are emitted once instead of inlined
 /// across both `inputs` and `evidence_requirements` (ADR 0272).
-fn compact_queue_enqueue_parameters() -> serde_json::Value {
+fn compact_queue_enqueue_parameters(prepared: bool) -> serde_json::Value {
 	let text = json!({"type":"string","minLength":1});
 	let mut generator = schemars::generate::SchemaSettings::draft2020_12().into_generator();
 	let input_value = generator.subschema_for::<aidash_domain::topology::QueueItemInputValue>();
@@ -624,7 +631,7 @@ fn compact_queue_enqueue_parameters() -> serde_json::Value {
 			}
 		]
 	});
-	json!({
+	let mut parameters = json!({
 		"type": "object",
 		"properties": {
 			"queue": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
@@ -641,7 +648,12 @@ fn compact_queue_enqueue_parameters() -> serde_json::Value {
 		"required": ["queue"],
 		"additionalProperties": false,
 		"$defs": defs
-	})
+	});
+	if prepared {
+		super::arguments::nullable_optional_properties(&mut parameters);
+		super::arguments::with_selector_rule("queue_enqueue", &mut parameters);
+	}
+	parameters
 }
 
 #[cfg(test)]

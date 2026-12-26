@@ -158,6 +158,16 @@ pub fn refs(entry: &Entry, node: &str) -> Result<Vec<(EntityRef, String)>> {
 	}
 	Ok(refs)
 }
+/// Whether a live Registry `Entry` still matches the immutable Marketplace
+/// revision that projected it: either byte-identical, or the exact result of
+/// migration `registry/0138_retire_exposure_budgets_and_unload` rewriting a
+/// pre-0138 deferred Agent (ADR 0272).
+pub(crate) fn matches_retained_entry(retained: &Entry, current: &Entry) -> bool {
+	retained == current
+		|| (current.binding_normalization.is_none()
+			&& aidash_domain::registry::bindings::is_migrated_0138_agent(current, retained))
+}
+
 pub async fn local(scope: &mut dyn DefinitionScope, r: &EntityRef) -> Result<Entry> {
 	let entry = scope.raw(r).await?;
 	if let Some(projection) = &entry.installation {
@@ -172,7 +182,7 @@ pub async fn local(scope: &mut dyn DefinitionScope, r: &EntityRef) -> Result<Ent
 			.require_installation_read(&install, projection.revision)
 			.await?;
 		let rev = scope.revision(&install.id, projection.revision).await?;
-		if rev.entry != entry {
+		if !matches_retained_entry(&rev.entry, &entry) {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 		}
 	} else {

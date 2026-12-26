@@ -9071,20 +9071,15 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 	.unwrap();
 	run_seed_tx.commit().await.unwrap();
 
-	let refused_run = executor
-		.rollback_migrations(std::slice::from_ref(&migration))
-		.await
-		.unwrap_err();
-	assert!(
-		refused_run
-			.to_string()
-			.contains("Runs pin post-0138 deferred@1 snapshots without capability_unload"),
-		"{refused_run}"
-	);
-
-	// Once post-0138 Runs are removed, rollback also refuses while any post-0138
-	// Agent normalization in registry, registry_requests, or agent_drafts pins
-	// 1.1.0 exposure tools.
+	// Exercise every backward/0138 guard in SQL priority order so each assertion
+	// proves its own guard rather than an earlier table's refusal:
+	// 1. public.registry (1.1.0 normalization, then 1.0.0 normalization missing unload)
+	// 2. public.registry_requests
+	// 3. public.agent_drafts (post-0138 normalization, then explicit 1.1.0 pin)
+	// 4. public.generation_requests
+	// 5. public.generation_policies
+	// 6. public.generation_policy_history
+	// 7. public.task_executions (post-0138 deferred@1 Run snapshot)
 	let post_0138_norm = json!({
 		"schema_version": 1,
 		"registry_deployment": "aidash://fixture",
@@ -9097,24 +9092,6 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 			}
 		}]
 	});
-	let mut delete_tx = aidash_server::database::native::Pool::from(pool.clone())
-		.begin(&aidash_application::tenancy::TEST_FIXTURE)
-		.await
-		.unwrap();
-	let deleted = aidash_server::database::lock_order::execute_delete_for(
-		&mut *delete_tx,
-		aidash_server::database::lock_order::LockResource::TaskExecutions,
-		vec![aidash_server::database::lock_order::LockKey::Uuid(post_run)],
-		true,
-		|delete| {
-			delete.and_where(Expr::col("id").eq(Expr::value(post_run)));
-		},
-	)
-	.await
-	.unwrap();
-	assert_eq!(deleted, 1);
-	delete_tx.commit().await.unwrap();
-
 	let mut clear_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
 		.await
 		.unwrap();
@@ -9140,7 +9117,7 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 
 	// Even a deferred@1 Agent normalized with 1.0.0 describe/load pins but missing
 	// `aidash.capability_unload` is incompatible with pre-0138 readers and must
-	// also refuse rollback with zero Runs present.
+	// also refuse rollback.
 	let post_0138_v1_without_unload = json!({
 		"schema_version": 1,
 		"registry_deployment": "aidash://fixture",
@@ -9270,8 +9247,8 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 		"{refused_draft_repin}"
 	);
 
-	// Deleting the re-pinned draft exposes the generation_requests / generation_policies /
-	// generation_policy_history guards (which also hold re-pinned 1.1.0 bindings).
+	// Deleting the re-pinned draft isolates generation_requests, then
+	// generation_policies, then generation_policy_history, then task_executions.
 	let mut del_draft_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
 		.await
 		.unwrap();
@@ -9294,26 +9271,89 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 		"{refused_gen_req}"
 	);
 
-	// Clearing post-0138 generation rows allows rollback and re-apply to roundtrip cleanly.
-	let mut reset_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+	let mut del_gen_req_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
 		.await
 		.unwrap();
 	sqlx::query("DELETE FROM public.generation_requests WHERE tenant = 'acme' AND id = $1")
 		.bind(gen_req_id)
-		.execute(&mut *reset_tx)
+		.execute(&mut *del_gen_req_tx)
 		.await
 		.unwrap();
-	sqlx::query("DELETE FROM public.generation_policy_history WHERE tenant = 'acme' AND policy_id = 'legacy-gen-policy'")
-		.execute(&mut *reset_tx)
+	del_gen_req_tx.commit().await.unwrap();
+
+	let refused_gen_policy = executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap_err();
+	assert!(
+		refused_gen_policy
+			.to_string()
+			.contains("generation_policies pin post-0138 exposure tools without capability_unload"),
+		"{refused_gen_policy}"
+	);
+
+	let mut del_gen_policy_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
 		.await
 		.unwrap();
 	sqlx::query(
 		"DELETE FROM public.generation_policies WHERE tenant = 'acme' AND id = 'legacy-gen-policy'",
 	)
-	.execute(&mut *reset_tx)
+	.execute(&mut *del_gen_policy_tx)
 	.await
 	.unwrap();
-	reset_tx.commit().await.unwrap();
+	del_gen_policy_tx.commit().await.unwrap();
+
+	let refused_gen_history = executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap_err();
+	assert!(
+		refused_gen_history.to_string().contains(
+			"generation_policy_history pins post-0138 exposure tools without capability_unload"
+		),
+		"{refused_gen_history}"
+	);
+
+	let mut del_gen_history_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	sqlx::query("DELETE FROM public.generation_policy_history WHERE tenant = 'acme' AND policy_id = 'legacy-gen-policy'")
+		.execute(&mut *del_gen_history_tx)
+		.await
+		.unwrap();
+	del_gen_history_tx.commit().await.unwrap();
+
+	// With every earlier table clear, only the post-0138 deferred@1 Run remains.
+	let refused_run = executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap_err();
+	assert!(
+		refused_run
+			.to_string()
+			.contains("Runs pin post-0138 deferred@1 snapshots without capability_unload"),
+		"{refused_run}"
+	);
+
+	// Deleting the post-0138 Run leaves zero post-0138 admissions, so rollback and
+	// re-apply roundtrip cleanly.
+	let mut delete_tx = aidash_server::database::native::Pool::from(pool.clone())
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	let deleted = aidash_server::database::lock_order::execute_delete_for(
+		&mut *delete_tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(post_run)],
+		true,
+		|delete| {
+			delete.and_where(Expr::col("id").eq(Expr::value(post_run)));
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(deleted, 1);
+	delete_tx.commit().await.unwrap();
 
 	executor
 		.rollback_migrations(std::slice::from_ref(&migration))

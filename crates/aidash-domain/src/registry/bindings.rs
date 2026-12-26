@@ -77,6 +77,16 @@ pub fn definition_references(
 	identity: &QualifiedRef,
 	entry: &Entry,
 ) -> Result<Vec<(QualifiedRef, String)>> {
+	definition_references_with(identity, entry, |_| {
+		entry.normalized_bindings(&identity.registry_deployment)
+	})
+}
+
+fn definition_references_with(
+	identity: &QualifiedRef,
+	entry: &Entry,
+	normalize: impl FnOnce(&AgentBindings) -> Result<Vec<NormalizedBinding>>,
+) -> Result<Vec<(QualifiedRef, String)>> {
 	let mut result = vec![];
 	let local = |reference: &EntityRef| QualifiedRef {
 		registry_deployment: identity.registry_deployment.clone(),
@@ -96,7 +106,7 @@ pub fn definition_references(
 			if let Some(embedding) = &config.reference_embedding {
 				result.push((local(embedding), "embedding".into()));
 			}
-			for normalized in entry.normalized_bindings(&identity.registry_deployment)? {
+			for normalized in normalize(&config)? {
 				let kind = match normalized.binding.kind {
 					BindingKind::Tool => "tool",
 					BindingKind::Bundle => "bundle",
@@ -646,16 +656,10 @@ impl Entry {
 	fn pin_historical_exposure(
 		node: &str,
 		bindings: &mut Vec<NormalizedBinding>,
-		saved: &AgentNormalization,
+		required_v1: impl Fn(&str) -> bool,
 	) {
 		for id in ["aidash.capability_describe", "aidash.capability_load"] {
-			let saved_v1 = saved.bindings.iter().any(|item| {
-				item.origin == BindingOrigin::Required
-					&& item.binding.target.registry_deployment == node
-					&& item.binding.target.id == id
-					&& item.binding.target.version == "1.0.0"
-			});
-			if saved_v1
+			if required_v1(id)
 				&& let Some(item) = bindings.iter_mut().find(|item| {
 					item.origin == BindingOrigin::Required
 						&& item.binding.target.registry_deployment == node
@@ -669,10 +673,7 @@ impl Entry {
 			id: "aidash.capability_unload".into(),
 			version: "1.0.0".into(),
 		};
-		if saved
-			.bindings
-			.iter()
-			.any(|item| item.origin == BindingOrigin::Required && item.binding.target == unload)
+		if required_v1(&unload.id)
 			&& bindings.iter().any(|item| {
 				item.origin == BindingOrigin::Required
 					&& item.binding.target.registry_deployment == node
@@ -741,7 +742,14 @@ impl Entry {
 						.normalize_mode(node, mode, previous_scratch_tools)
 						.is_ok_and(|mut expected| {
 							self.pin_discovery(&mut expected, Some(saved));
-							Self::pin_historical_exposure(node, &mut expected, saved);
+							Self::pin_historical_exposure(node, &mut expected, |id| {
+								saved.bindings.iter().any(|item| {
+									item.origin == BindingOrigin::Required
+										&& item.binding.target.registry_deployment == node
+										&& item.binding.target.id == id
+										&& item.binding.target.version == "1.0.0"
+								})
+							});
 							upgraded(node, expected) == saved_bindings
 						})
 				})
@@ -917,12 +925,19 @@ pub fn canonical_retired_capability_unload(node: &str) -> Entry {
 }
 
 /// Exact canonical `ToolContract` digest of the retired pre-0138 built-in
-/// `aidash.capability_unload@1.0.0` tool (ADR 0272).
-pub fn retired_capability_unload_contract_digest() -> String {
-	let mut contract = crate::tool::builtin_contract("capability_load")
-		.expect("capability_load builtin contract is declared");
-	contract.identity = crate::tool::ToolIdentity::Builtin("builtin:capability_unload".into());
-	contract
+/// `aidash.capability_unload@1.0.0` tool on `node` (ADR 0272), matching
+/// `ToolDescriptor::declared_contract()` (which stamps `ToolIdentity::Descriptor`).
+pub fn retired_capability_unload_contract_digest(node: &str) -> String {
+	// Load and unload shared the same behavior before 0138. A Run pinned
+	// the descriptor, including its Deployment and version (not a Builtin ID).
+	crate::tool::providers::core_descriptor(node, "capability_load")
+		.expect("capability_load descriptor is declared")
+		.declared_contract(QualifiedRef {
+			registry_deployment: node.into(),
+			id: "aidash.capability_unload".into(),
+			version: "1.0.0".into(),
+		})
+		.expect("historical exposure contract")
 		.digest()
 		.expect("canonical capability_unload contract digest serializes")
 }
@@ -1052,7 +1067,7 @@ pub(crate) fn retire_exposure_budgets_0138_value(entry: &Value) -> Value {
 /// (with `binding_normalization` either cleared by 0138 or copied back from
 /// `saved` by `authorization::execution::guard::check_binding`). Any other
 /// difference in `current` returns `false`, preserving tamper detection.
-pub(crate) fn is_migrated_0138_agent(current: &Entry, saved: &Entry) -> bool {
+pub fn is_migrated_0138_agent(current: &Entry, saved: &Entry) -> bool {
 	if current.kind != "agent" || saved.kind != "agent" || current == saved {
 		return false;
 	}
@@ -1766,9 +1781,7 @@ impl BindingSnapshot {
 			}
 		}
 		for definition in &self.definitions {
-			for (reference, kind) in
-				definition_references(&definition.identity, &definition.definition)?
-			{
+			for (reference, kind) in self.references(definition)? {
 				// An unavailable optional tool has no snapshot
 				// definition or dispatch. All retained edges must match their type.
 				if definition.identity == self.agent
@@ -1800,7 +1813,8 @@ impl BindingSnapshot {
 		// An Agent cannot bind an Agent on another Node; work for one is handed
 		// over with a Remote Grant instead.
 		for definition in &self.definitions {
-			if definition_references(&definition.identity, &definition.definition)?
+			if self
+				.references(definition)?
 				.into_iter()
 				.any(|(reference, kind)| {
 					kind == "agent"
@@ -1989,4 +2003,4 @@ impl BindingSnapshot {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

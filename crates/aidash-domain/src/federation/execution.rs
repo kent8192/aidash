@@ -636,6 +636,19 @@ impl Inspection {
 			else {
 				continue;
 			};
+			let Ok(descriptor) = crate::tool::providers::core_descriptor(&node, operation) else {
+				continue;
+			};
+			let (Ok(contract_1_1), Ok(contract_1_0)) = (
+				descriptor
+					.declared_contract(id_1_1.clone())
+					.and_then(|c| c.digest()),
+				descriptor
+					.declared_contract(id_1_0.clone())
+					.and_then(|c| c.digest()),
+			) else {
+				continue;
+			};
 			let fresh_def = &self.binding_snapshot.definitions[fresh_def_i];
 			let fresh_bind = &self.binding_snapshot.bindings[fresh_bind_i];
 			let fresh_top = &self.definitions[fresh_top_i];
@@ -656,7 +669,8 @@ impl Inspection {
 				&& fresh_bind.origin == saved_bind.origin
 				&& fresh_bind.alias == saved_bind.alias
 				&& fresh_bind.narrow == saved_bind.narrow
-				&& fresh_bind.provider_contract_digest == saved_bind.provider_contract_digest
+				&& fresh_bind.provider_contract_digest.as_deref() == Some(contract_1_1.as_str())
+				&& saved_bind.provider_contract_digest.as_deref() == Some(contract_1_0.as_str())
 				&& fresh_bind.provider_implementation == saved_bind.provider_implementation
 				&& fresh_bind.excluded_reason == saved_bind.excluded_reason
 				&& fresh_bind.installation == saved_bind.installation;
@@ -669,7 +683,7 @@ impl Inspection {
 		}
 
 		let unload_id = QualifiedRef {
-			registry_deployment: node,
+			registry_deployment: node.clone(),
 			id: "aidash.capability_unload".into(),
 			version: "1.0.0".into(),
 		};
@@ -704,7 +718,7 @@ impl Inspection {
 					.iter()
 					.find(|d| d.entry == unload_id.local()),
 			) {
-			let unload_contract_digest = retired_capability_unload_contract_digest();
+			let unload_contract_digest = retired_capability_unload_contract_digest(&node);
 			let exact_unload =
 				is_retired_capability_unload_pinned(&saved_def.definition, &saved_def.digest)
 					&& saved_bind.origin == BindingOrigin::Required

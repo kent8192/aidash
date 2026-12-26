@@ -850,3 +850,125 @@ async fn an_installer_cannot_configure_the_dependencies_of_an_agent(
 
 	assert!(error.to_string().contains(message), "{error}");
 }
+
+#[rstest]
+#[case::retired_budgets_and_unload(true)]
+#[case::unchanged_config_stale_unload_normalization(false)]
+#[tokio::test]
+async fn local_accepts_marketplace_agent_rewritten_by_migration_0138_and_rejects_tampering(
+	#[case] with_budgets_and_explicit_unload: bool,
+) {
+	use aidash_domain::marketplace::Version;
+	use aidash_domain::registry::bindings::{
+		AgentNormalization, BINDING_SCHEMA, Binding, BindingOrigin, DEFAULT_TOOLS,
+		NormalizedBinding, QualifiedRef,
+	};
+
+	let projection = Projection {
+		contract: 1,
+		tenant: "tenant".into(),
+		installation: "install-1".into(),
+		revision: 1,
+	};
+	let exposure = if with_budgets_and_explicit_unload {
+		json!({
+			"version": "deferred@1",
+			"metadata_bytes": 4096,
+			"schema_bytes": 16384,
+			"skill_bytes": 32768
+		})
+	} else {
+		json!({"version": "deferred@1"})
+	};
+	let bindings = if with_budgets_and_explicit_unload {
+		json!([
+			{
+				"kind": "tool",
+				"target": {
+					"registry_deployment": "aidash://local",
+					"id": "aidash.capability_unload",
+					"version": "1.0.0"
+				},
+				"narrow": {}
+			}
+		])
+	} else {
+		json!([])
+	};
+	let mut retained = entry(
+		"mkt-agent",
+		"agent",
+		json!({
+			"model": r("model"),
+			"instructions": "Installed agent",
+			"exposure": exposure,
+			"bindings": bindings,
+			"remove_default": DEFAULT_TOOLS,
+		}),
+	);
+	retained.installation = Some(projection.clone());
+	retained.binding_normalization = Some(AgentNormalization {
+		schema_version: BINDING_SCHEMA,
+		registry_deployment: "aidash://local".into(),
+		bindings: vec![NormalizedBinding {
+			binding: Binding::tool(QualifiedRef {
+				registry_deployment: "aidash://local".into(),
+				id: "aidash.capability_unload".into(),
+				version: "1.0.0".into(),
+			}),
+			origin: BindingOrigin::Required,
+		}],
+	});
+
+	let mut migrated = retained.clone();
+	migrated.config["exposure"] = json!({"version": "deferred@1"});
+	migrated.config["bindings"] = json!([]);
+	migrated.binding_normalization = None;
+
+	let source = Version {
+		key: "source".into(),
+		repository: "aidash://publisher".into(),
+		owner_tenant: "publisher".into(),
+		package_id: "pkg".into(),
+		version: "1.0.0".into(),
+		kind: "agent".into(),
+		publisher: "fixture".into(),
+		source: r("agent"),
+		digest: "sha256:fixture".into(),
+		manifest_source: "{}".into(),
+		dependencies: vec![],
+		lineage: BTreeSet::new(),
+	};
+	let revision = Revision {
+		installation: "install-1".into(),
+		tenant: "tenant".into(),
+		revision: 1,
+		digest: "digest".into(),
+		entry: retained.clone(),
+		config: json!({}),
+		dependencies: vec![],
+		bindings: vec![],
+		source,
+	};
+
+	let mut scope = Fixture {
+		entries: BTreeMap::from([("mkt-agent".into(), migrated.clone())]),
+		revision: Some(revision.clone()),
+		..Fixture::default()
+	};
+	let resolved = local(&mut scope, &r("mkt-agent")).await.unwrap();
+	assert_eq!(resolved, migrated);
+
+	// Any non-0138 change to the live Registry entry must still fail closed.
+	let mut tampered = migrated;
+	tampered.config["instructions"] = json!("Tampered instructions");
+	let mut tampered_scope = Fixture {
+		entries: BTreeMap::from([("mkt-agent".into(), tampered)]),
+		revision: Some(revision),
+		..Fixture::default()
+	};
+	assert!(matches!(
+		local(&mut tampered_scope, &r("mkt-agent")).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
+	));
+}
