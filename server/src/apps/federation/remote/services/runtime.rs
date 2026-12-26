@@ -1920,34 +1920,7 @@ impl Home {
 					selection,
 				)
 				.await
-				.map_err(|error| match error {
-					Error::RemoteExecutionRefused(
-						aidash_domain::federation::execution::Refusal::PolicyAsk,
-					) => Error::AuthorityRefused(Box::new(aidash_domain::tool::AuthorityRefusal {
-						tool: "task_delegate".into(),
-						check: aidash_domain::tool::RefusalCheck::RemoteAsk,
-						action: Some("federation.execute".into()),
-						subject: None,
-						call: None,
-					})),
-					Error::RemoteExecutionRefused(
-						aidash_domain::federation::execution::Refusal::NodeUseAsk,
-					) => Error::AuthorityRefused(Box::new(aidash_domain::tool::AuthorityRefusal {
-						tool: "task_delegate".into(),
-						check: aidash_domain::tool::RefusalCheck::RemoteAsk,
-						action: Some("node.use".into()),
-						subject: None,
-						call: None,
-					})),
-					Error::RemoteExecutionRefused(reason) => Error::Invalid(reason.to_string()),
-					error
-						if error.flattened_text().as_deref()
-							== Some("remote execution authority unavailable") =>
-					{
-						Error::Invalid("the target Node is unreachable".into())
-					}
-					other => other,
-				});
+				.map_err(|error| map_delegation_error(task_id, true, error));
 		}
 		if self.local() {
 			return Err(Error::ForbiddenBecause(
@@ -1969,7 +1942,9 @@ impl Home {
 		{
 			command["inherited_task_model"] = json!(model);
 		}
-		self.command("delegate", command).await
+		self.command("delegate", command)
+			.await
+			.map_err(|error| map_delegation_error(task_id, false, error))
 	}
 	pub async fn message(&self, key: &str, content: &str) -> Result<()> {
 		if let Some((_, root)) = self.receiving_card().await? {
@@ -2220,5 +2195,78 @@ impl Home {
 		self.execution
 			.as_ref()
 			.ok_or_else(|| Error::Invalid("delivery has no executable continuation".into()))
+	}
+}
+
+fn map_delegation_error(task_id: Uuid, local: bool, error: Error) -> Error {
+	match error {
+		Error::RemoteExecutionRefused(aidash_domain::federation::execution::Refusal::PolicyAsk) => {
+			Error::AuthorityRefused(Box::new(aidash_domain::tool::AuthorityRefusal {
+				tool: "task_delegate".into(),
+				check: aidash_domain::tool::RefusalCheck::RemoteAsk,
+				action: Some("federation.execute".into()),
+				subject: None,
+				call: None,
+			}))
+		}
+		Error::RemoteExecutionRefused(
+			aidash_domain::federation::execution::Refusal::NodeUseAsk,
+		) => Error::AuthorityRefused(Box::new(aidash_domain::tool::AuthorityRefusal {
+			tool: "task_delegate".into(),
+			check: aidash_domain::tool::RefusalCheck::RemoteAsk,
+			action: Some("node.use".into()),
+			subject: None,
+			call: None,
+		})),
+		// A refusal comes before the target Node admits anything; one after that
+		// arrives already typed.
+		Error::RemoteExecutionRefused(reason) => Error::ToolRefused(
+			aidash_domain::coordination::task::TaskRefusal::TargetRefused(reason).refused(),
+		),
+		// On a local Home this can be a lost admission reply from the target Node,
+		// so it claims no outcome. On the onward command branch, target silence
+		// already arrives typed from the Home and this error means the Home itself
+		// answered with a server error, so keep it retryable under the same key.
+		error
+			if local
+				&& error.flattened_text().as_deref()
+					== Some("remote execution authority unavailable") =>
+		{
+			Error::ToolRefused(
+				aidash_domain::coordination::task::TaskRefusal::AdmissionUnanswered {
+					task: task_id,
+				}
+				.refused(),
+			)
+		}
+		other => other,
+	}
+}
+
+#[cfg(test)]
+mod delegation_error_tests {
+	use super::*;
+
+	#[test]
+	fn onward_home_outage_stays_retryable_while_local_target_silence_is_uncertain() {
+		let task_id = Uuid::from_u128(0x42);
+		let unavailable = || {
+			Error::from(aidash_application::Error::upstream(
+				aidash_application::upstream::Service::Federation,
+				"call home",
+				"remote execution authority unavailable",
+			))
+		};
+		let local_mapped = map_delegation_error(task_id, true, unavailable());
+		assert!(
+			matches!(local_mapped, Error::ToolRefused(_)),
+			"{local_mapped:?}"
+		);
+
+		let onward_mapped = map_delegation_error(task_id, false, unavailable());
+		assert!(
+			!matches!(onward_mapped, Error::ToolRefused(_)),
+			"Home server error on onward command must stay retryable: {onward_mapped:?}"
+		);
 	}
 }
