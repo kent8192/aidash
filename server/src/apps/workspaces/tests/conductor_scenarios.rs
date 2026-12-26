@@ -5848,19 +5848,14 @@ async fn chatgpt_responses_work_handoff_recovers_from_placeholder_and_dispatches
 		.store
 		.pool
 		.atomic(&TenancyScope::tenant("acme").unwrap(), async |tx| {
-			let mapping = aidash_server::apps::identity::models::dashboard_mappings::DashboardMapping::objects()
-				.filter(
-					aidash_server::apps::identity::models::dashboard_mappings::DashboardMapping::field_tenant()
-						.eq("acme".to_owned()),
-				)
-				.filter(
-					aidash_server::apps::identity::models::dashboard_mappings::DashboardMapping::field_subject()
-						.eq("alice".to_owned()),
-				)
+			use aidash_server::apps::identity::models::DashboardMapping;
+			let mapping = DashboardMapping::objects()
+				.filter(DashboardMapping::field_tenant().eq("acme".to_owned()))
+				.filter(DashboardMapping::field_subject().eq("alice".to_owned()))
 				.first_with_db(tx)
 				.await?
 				.expect("alice dashboard mapping in acme");
-			Ok(mapping.identity_id)
+			Ok(mapping.identity_id())
 		})
 		.await
 		.unwrap();
@@ -6090,11 +6085,9 @@ async fn chatgpt_responses_work_handoff_recovers_from_placeholder_and_dispatches
 		.store
 		.pool
 		.atomic(&TenancyScope::tenant("acme").unwrap(), async |tx| {
-			let task = aidash_server::apps::workspaces::models::tasks::Task::objects()
-				.filter(
-					aidash_server::apps::workspaces::models::tasks::Task::field_id()
-						.eq(child_task_id),
-				)
+			use aidash_server::apps::workspaces::models::Task;
+			let task = Task::objects()
+				.filter(Task::field_id().eq(child_task_id))
 				.first_with_db(tx)
 				.await?
 				.expect("dispatched child Task");
