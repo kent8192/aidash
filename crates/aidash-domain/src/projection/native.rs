@@ -1377,16 +1377,6 @@ impl NativeContext {
 	/// `breakpoint` marks the end of the Stable Prefix, the last history
 	/// message or, without history, the last attachment (ADR 0019); the
 	/// trailing summary and volatile message are never marked.
-	pub(crate) fn chat_messages(
-		&self,
-		media: impl Iterator<Item = Value>,
-		anchors: &std::collections::BTreeMap<crate::media::MediaKey, std::ops::Range<usize>>,
-		breakpoint: bool,
-		inline_tool_media: bool,
-	) -> Vec<Value> {
-		self.chat_messages_with_ttl(media, anchors, breakpoint, inline_tool_media, None)
-	}
-
 	pub(crate) fn chat_messages_with_ttl(
 		&self,
 		media: impl Iterator<Item = Value>,

@@ -261,6 +261,8 @@ async fn openrouter_sends_cache_control_only_to_opted_in_explicit_routes(
 		content_parts: vec![],
 		cache_scope: None,
 		cache_breakpoints,
+		cache_ttl: cache_breakpoints
+			.then_some(aidash_domain::provider::cache::ResolvedCacheTtl::FiveMinutes),
 		tool_choice_none: false,
 		in_history_exposure: false,
 		routing_run: None,

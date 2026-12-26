@@ -294,11 +294,17 @@ fn production_constructors_reject_resource_traversal_and_latest_versions() {
 }
 
 #[rstest::rstest]
-#[case::requested(true)]
-#[case::not_requested(false)]
+#[case::requested("anthropic/claude-fixture", true, false, true)]
+#[case::not_requested("anthropic/claude-fixture", false, false, true)]
+#[case::extended("anthropic/claude-fixture", true, true, true)]
+#[case::unsupported("openai/gpt-6", true, true, false)]
+#[case::without_markers("anthropic/claude-fixture", false, true, false)]
 #[tokio::test]
 async fn issuer_copies_the_cache_breakpoint_request_into_the_signed_claims(
+	#[case] model: &str,
 	#[case] requested: bool,
+	#[case] extended: bool,
+	#[case] allowed: bool,
 ) {
 	use aidash_application::provider_access::{Context, Inference, Operation, TokenIssuer};
 	use aidash_domain::provider_credentials::{Provider, ProviderCredential, State};
@@ -327,11 +333,11 @@ async fn issuer_copies_the_cache_breakpoint_request_into_the_signed_claims(
 		run: Some(uuid::Uuid::from_u128(7)),
 		inference: Some(Inference {
 			provider_tools: vec![],
-			model: "anthropic/claude-fixture".into(),
+			model: model.into(),
 			operations: vec![Operation::Chat],
 			max_output_tokens: Some(64),
 			cache_breakpoints: requested,
-			extended_cache_ttl: false,
+			extended_cache_ttl: extended,
 			call: None,
 			hosts: vec![],
 		}),
@@ -355,9 +361,17 @@ async fn issuer_copies_the_cache_breakpoint_request_into_the_signed_claims(
 			|_| {},
 			async |outside| issuer.mint(outside, &context, &credential).await,
 		))
-		.await
-		.unwrap();
+		.await;
 	// Assert
+	if !allowed {
+		let err = access.unwrap_err();
+		assert!(
+			matches!(err, aidash_application::Error::Invalid(_)),
+			"{err:?}"
+		);
+		return;
+	}
+	let access = access.unwrap();
 	let mut keys = aidash_capability::PublicKeys::default();
 	keys.insert(KID.into(), signer.public_key());
 	let now = std::time::SystemTime::now()
@@ -368,6 +382,7 @@ async fn issuer_copies_the_cache_breakpoint_request_into_the_signed_claims(
 		.verify(access.bearer.expose_secret(), "worker", "test", now)
 		.unwrap();
 	assert_eq!(claims.cache_breakpoints, requested);
+	assert_eq!(claims.extended_cache_ttl, extended);
 	let payload = access.bearer.expose_secret().split('.').nth(1).unwrap();
 	let payload: serde_json::Value = serde_json::from_slice(
 		&base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -376,85 +391,5 @@ async fn issuer_copies_the_cache_breakpoint_request_into_the_signed_claims(
 	)
 	.unwrap();
 	assert_eq!(payload.get("cache_breakpoints").is_some(), requested);
-}
-
-#[tokio::test]
-async fn capability_issuer_signs_extended_cache_ttl_only_on_anthropic_routes() {
-	let credential = ProviderCredential {
-		id: uuid::Uuid::from_u128(1),
-		tenant: "tenant-a".into(),
-		provider: aidash_domain::provider_credentials::Provider::Openrouter,
-		secret_resource: "projects/p/secrets/aidash-test-cred-00000000-0000-0000-0000-000000000001"
-			.into(),
-		version:
-			"projects/p/secrets/aidash-test-cred-00000000-0000-0000-0000-000000000001/versions/1"
-				.into(),
-		fingerprint: String::new(),
-		last4: String::new(),
-		key_digest: None,
-		key_origin: Default::default(),
-		state: State::Active,
-		created_at: chrono::Utc::now(),
-		rotated_at: None,
-		revoked_at: None,
-		revision: 1,
-	};
-	let signer = Arc::new(InMemorySigner::new(KID.into(), [7; 32]));
-	let issuer = issuer::CapabilityIssuer::new(
-		issuer::WorkerConfiguration {
-			endpoint: "https://broker.example/api/v1".into(),
-			issuer: "worker".into(),
-			audience: "test".into(),
-			kid: KID.into(),
-		},
-		"app".into(),
-		signer.clone(),
-	)
-	.unwrap();
-
-	let anthropic = Context {
-		tenant: "tenant-a".into(),
-		run: Some(uuid::Uuid::from_u128(7)),
-		inference: Some(Inference {
-			provider_tools: vec![],
-			model: "anthropic/claude-fixture".into(),
-			operations: vec![Operation::Chat],
-			max_output_tokens: Some(64),
-			cache_breakpoints: true,
-			extended_cache_ttl: true,
-			call: None,
-			hosts: vec![],
-		}),
-		..Default::default()
-	};
-	let access =
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| issuer.mint(outside, &anthropic, &credential).await,
-		))
-		.await
-		.unwrap();
-	let mut keys = aidash_capability::PublicKeys::default();
-	keys.insert(KID.into(), signer.public_key());
-	let now = std::time::SystemTime::now()
-		.duration_since(std::time::UNIX_EPOCH)
-		.unwrap()
-		.as_secs();
-	let claims = keys
-		.verify(access.bearer.expose_secret(), "worker", "test", now)
-		.unwrap();
-	assert!(claims.extended_cache_ttl);
-
-	let mut non_anthropic = anthropic;
-	non_anthropic.inference.as_mut().unwrap().model = "openai/gpt-6".into();
-	let err = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| issuer.mint(outside, &non_anthropic, &credential).await,
-	))
-	.await
-	.unwrap_err();
-	assert!(
-		matches!(err, aidash_application::Error::Invalid(_)),
-		"{err:?}"
-	);
+	assert_eq!(payload.get("extended_cache_ttl").is_some(), extended);
 }

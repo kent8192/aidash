@@ -13,7 +13,7 @@ use aidash_domain::context::sources::{RetrievalKey, RetrievalScope};
 use aidash_domain::exposure::{
 	CapabilityKind, DirectSkill, ExposureState, ExposureUpdate, Loaded, SkillOriginKind,
 };
-use aidash_domain::projection::{PromptCache, PromptCacheTtl};
+use aidash_domain::projection::{ProjectionVersion, PromptCache, PromptCacheTtl};
 use aidash_domain::provider::ModelContext;
 use aidash_domain::provider::progress::{
 	FLUSH_INTERVAL, InferenceProgress, MAX_PENDING_BYTES, MAX_PROGRESS_ITEM_BYTES,
@@ -11952,7 +11952,6 @@ async fn pre_dispatch_persistence_failure_releases_admission_permit_and_aborts_r
 	false,
 	false,
 	false,
-	None,
 	aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
 )]
 #[case::conductor_override_5m(
@@ -11963,7 +11962,6 @@ async fn pre_dispatch_persistence_failure_releases_admission_permit_and_aborts_r
 	false,
 	false,
 	false,
-	None,
 	aidash_domain::provider::cache::ResolvedCacheTtl::FiveMinutes
 )]
 #[case::board_participant(
@@ -11974,7 +11972,6 @@ async fn pre_dispatch_persistence_failure_releases_admission_permit_and_aborts_r
 	false,
 	false,
 	false,
-	None,
 	aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
 )]
 #[case::moderator_participant(
@@ -11985,7 +11982,6 @@ async fn pre_dispatch_persistence_failure_releases_admission_permit_and_aborts_r
 	true,
 	false,
 	false,
-	None,
 	aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
 )]
 #[case::asking_participant_role(
@@ -11996,7 +11992,6 @@ async fn pre_dispatch_persistence_failure_releases_admission_permit_and_aborts_r
 	false,
 	true,
 	false,
-	None,
 	aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
 )]
 #[case::asking_participant_tool(
@@ -12007,7 +12002,6 @@ async fn pre_dispatch_persistence_failure_releases_admission_permit_and_aborts_r
 	false,
 	false,
 	true,
-	None,
 	aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
 )]
 #[case::single_stint_worker(
@@ -12018,7 +12012,6 @@ async fn pre_dispatch_persistence_failure_releases_admission_permit_and_aborts_r
 	false,
 	false,
 	false,
-	None,
 	aidash_domain::provider::cache::ResolvedCacheTtl::FiveMinutes
 )]
 #[case::worker_override_1h(
@@ -12029,7 +12022,6 @@ async fn pre_dispatch_persistence_failure_releases_admission_permit_and_aborts_r
 	false,
 	false,
 	false,
-	None,
 	aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
 )]
 #[case::openai_gpt6_clamps_conductor_1h_to_5m(
@@ -12040,7 +12032,6 @@ async fn pre_dispatch_persistence_failure_releases_admission_permit_and_aborts_r
 	false,
 	false,
 	false,
-	None,
 	aidash_domain::provider::cache::ResolvedCacheTtl::FiveMinutes
 )]
 #[tokio::test]
@@ -12053,7 +12044,6 @@ async fn role_aware_prompt_cache_ttl_resolves_across_roles_and_routes(
 	#[case] moderator: bool,
 	#[case] asks: bool,
 	#[case] ask_tool: bool,
-	#[case] _unused: Option<()>,
 	#[case] expected: aidash_domain::provider::cache::ResolvedCacheTtl,
 ) {
 	use aidash_domain::provider::cache::ResolvedCacheTtl;
@@ -12065,9 +12055,7 @@ async fn role_aware_prompt_cache_ttl_resolves_across_roles_and_routes(
 	state.prompt_cache_ttl = ttl;
 	state.explicit_cache_model_id = model_id;
 	if ask_tool {
-		state
-			.custom
-			.insert("ask".into(), Advertised::builtin("ask"));
+		state.tools.push("ask");
 	}
 	if board || moderator || asks {
 		canonical.run.context.role_prompt = Some(Pinned::new(
@@ -12238,6 +12226,7 @@ async fn quiet_conductor_at_wake_at_reenters_wait_without_llm_call(mut fixture: 
 #[tokio::test]
 async fn quiet_conductor_at_wake_at_wakes_immediately_when_gate_denies_wait(mut fixture: Fixture) {
 	use aidash_domain::conductor_wait::{AbandoningWait, ConductorWaitIntent};
+	use aidash_domain::topology::team::deadlock::WaitNode;
 
 	let member = Uuid::new_v4();
 	let past = chrono::Utc::now() - chrono::Duration::minutes(1);
@@ -12259,7 +12248,7 @@ async fn quiet_conductor_at_wake_at_wakes_immediately_when_gate_denies_wait(mut 
 			0,
 			ConductorWaitIntent::Abandon {
 				wait: AbandoningWait::TeamWait,
-				awaits: vec![member],
+				awaits: vec![WaitNode::task(member.to_string())],
 			},
 		));
 
