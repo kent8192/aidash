@@ -5844,12 +5844,26 @@ async fn chatgpt_responses_work_handoff_recovers_from_placeholder_and_dispatches
 	common::replace_policy(&runtime.store, "acme", json!(bundle)).await;
 
 	let _admin = common::BrowserMapping::new(&runtime, "acme", "alice").await;
-	let identity_id: Uuid = sqlx::query_scalar(
-		"SELECT identity_id FROM dashboard_mappings WHERE tenant = 'acme' AND subject = 'alice' LIMIT 1",
-	)
-	.fetch_one(runtime.store.pool.fixture_driver())
-	.await
-	.unwrap();
+	let identity_id = runtime
+		.store
+		.pool
+		.atomic(&TenancyScope::tenant("acme").unwrap(), async |tx| {
+			let mapping = aidash_server::apps::identity::models::dashboard_mappings::DashboardMapping::objects()
+				.filter(
+					aidash_server::apps::identity::models::dashboard_mappings::DashboardMapping::field_tenant()
+						.eq("acme".to_owned()),
+				)
+				.filter(
+					aidash_server::apps::identity::models::dashboard_mappings::DashboardMapping::field_subject()
+						.eq("alice".to_owned()),
+				)
+				.first_with_db(tx)
+				.await?
+				.expect("alice dashboard mapping in acme");
+			Ok(mapping.identity_id)
+		})
+		.await
+		.unwrap();
 	let connection_id = Uuid::now_v7();
 	let resource = format!("aidash-store/plan-connections/{connection_id}");
 	plan_service
@@ -6072,12 +6086,22 @@ async fn chatgpt_responses_work_handoff_recovers_from_placeholder_and_dispatches
 		card["participants"][0]["current_work"]["id"],
 		json!(child_task_id)
 	);
-	let child_description: String =
-		sqlx::query_scalar("SELECT description FROM tasks WHERE id = $1")
-			.bind(child_task_id)
-			.fetch_one(runtime.store.pool.fixture_driver())
-			.await
-			.unwrap();
+	let child_description = runtime
+		.store
+		.pool
+		.atomic(&TenancyScope::tenant("acme").unwrap(), async |tx| {
+			let task = aidash_server::apps::workspaces::models::tasks::Task::objects()
+				.filter(
+					aidash_server::apps::workspaces::models::tasks::Task::field_id()
+						.eq(child_task_id),
+				)
+				.first_with_db(tx)
+				.await?
+				.expect("dispatched child Task");
+			Ok(task.description)
+		})
+		.await
+		.unwrap();
 	assert!(
 		child_description.contains(instruction),
 		"child Task description must carry exact handoff instruction: {child_description}"
