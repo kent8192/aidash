@@ -1072,6 +1072,7 @@ mod tests {
 						"participants": ["entry_a", "specialist"],
 						"writers": ["entry_a"],
 						"ask": [["entry_a", "specialist"]],
+						"pass": [],
 						"why": "entry_a asks specialist."
 					},
 					{
@@ -1079,6 +1080,7 @@ mod tests {
 						"participants": ["entry_b", "specialist"],
 						"writers": ["entry_b"],
 						"ask": [["entry_b", "specialist"]],
+						"pass": [],
 						"why": "entry_b asks specialist."
 					}
 				],
@@ -1135,6 +1137,7 @@ mod tests {
 						"participants": ["entry_a", "specialist"],
 						"writers": ["entry_a"],
 						"ask": [["entry_a", "specialist"]],
+						"pass": [],
 						"why": "retained ask thread a."
 					},
 					{
@@ -1142,6 +1145,7 @@ mod tests {
 						"participants": ["entry_b", "specialist"],
 						"writers": ["entry_b"],
 						"ask": [["entry_b", "specialist"]],
+						"pass": [],
 						"why": "retained ask thread b."
 					}
 				],
@@ -1272,10 +1276,19 @@ mod tests {
 				],
 				"threads": [
 					{
-						"id": "intake",
-						"participants": ["feeder", "q_entry_a", "q_entry_b"],
+						"id": "intake_1",
+						"participants": ["feeder", "q_entry_a"],
 						"writers": ["feeder"],
-						"pass": [["feeder", "q_entry_a"], ["feeder", "q_entry_b"]],
+						"pass": [["feeder", "q_entry_a"]],
+						"ask": [],
+						"why": "submit into queue."
+					},
+					{
+						"id": "intake_2",
+						"participants": ["feeder", "q_entry_b"],
+						"writers": ["feeder"],
+						"pass": [["feeder", "q_entry_b"]],
+						"ask": [],
 						"why": "submit into queue."
 					},
 					{
@@ -1283,6 +1296,7 @@ mod tests {
 						"participants": ["q_entry_a", "q_target"],
 						"writers": ["q_entry_a"],
 						"ask": [["q_entry_a", "q_target"]],
+						"pass": [],
 						"why": "q_entry_a asks q_target."
 					},
 					{
@@ -1290,20 +1304,31 @@ mod tests {
 						"participants": ["q_entry_b", "q_target"],
 						"writers": ["q_entry_b"],
 						"ask": [["q_entry_b", "q_target"]],
+						"pass": [],
 						"why": "q_entry_b asks q_target."
 					},
 					{
-						"id": "out",
-						"participants": ["q_entry_a", "q_entry_b", "collector"],
-						"writers": ["q_entry_a", "q_entry_b"],
-						"pass": [["q_entry_a", "collector"], ["q_entry_b", "collector"]],
+						"id": "out_1",
+						"participants": ["q_entry_a", "collector"],
+						"writers": ["q_entry_a"],
+						"pass": [["q_entry_a", "collector"]],
+						"ask": [],
+						"why": "finish item."
+					},
+					{
+						"id": "out_2",
+						"participants": ["q_entry_b", "collector"],
+						"writers": ["q_entry_b"],
+						"pass": [["q_entry_b", "collector"]],
+						"ask": [],
 						"why": "finish item."
 					}
 				],
 				"load_balancing": [{
 					"queue": "items",
 					"members": ["q_entry_a", "q_entry_b", "q_target"],
-					"completion_criteria": "Finish item."
+					"completion_criteria": "Finish item.",
+					"why": "Process each research item independently."
 				}],
 				"entry_points": ["feeder"],
 				"exit_points": ["collector"],
@@ -1326,10 +1351,27 @@ mod tests {
 				],
 				"threads": [
 					{
-						"id": "intake",
-						"participants": ["feeder", "q_entry_a", "q_entry_b", "migrated_seat"],
+						"id": "intake_1",
+						"participants": ["feeder", "q_entry_a"],
 						"writers": ["feeder"],
-						"pass": [["feeder", "q_entry_a"], ["feeder", "q_entry_b"], ["feeder", "migrated_seat"]],
+						"pass": [["feeder", "q_entry_a"]],
+						"ask": [],
+						"why": "submit into queue."
+					},
+					{
+						"id": "intake_2",
+						"participants": ["feeder", "q_entry_b"],
+						"writers": ["feeder"],
+						"pass": [["feeder", "q_entry_b"]],
+						"ask": [],
+						"why": "submit into queue."
+					},
+					{
+						"id": "intake_3",
+						"participants": ["feeder", "migrated_seat"],
+						"writers": ["feeder"],
+						"pass": [["feeder", "migrated_seat"]],
+						"ask": [],
 						"why": "submit into queue."
 					},
 					{
@@ -1337,6 +1379,7 @@ mod tests {
 						"participants": ["q_entry_a", "q_target"],
 						"writers": ["q_entry_a"],
 						"ask": [["q_entry_a", "q_target"]],
+						"pass": [],
 						"why": "retained ask thread a."
 					},
 					{
@@ -1344,20 +1387,39 @@ mod tests {
 						"participants": ["q_entry_b", "q_target"],
 						"writers": ["q_entry_b"],
 						"ask": [["q_entry_b", "q_target"]],
+						"pass": [],
 						"why": "retained ask thread b."
 					},
 					{
-						"id": "out",
-						"participants": ["q_entry_a", "q_entry_b", "migrated_seat", "collector"],
-						"writers": ["q_entry_a", "q_entry_b", "migrated_seat"],
-						"pass": [["q_entry_a", "collector"], ["q_entry_b", "collector"], ["migrated_seat", "collector"]],
+						"id": "out_1",
+						"participants": ["q_entry_a", "collector"],
+						"writers": ["q_entry_a"],
+						"pass": [["q_entry_a", "collector"]],
+						"ask": [],
+						"why": "finish item."
+					},
+					{
+						"id": "out_2",
+						"participants": ["q_entry_b", "collector"],
+						"writers": ["q_entry_b"],
+						"pass": [["q_entry_b", "collector"]],
+						"ask": [],
+						"why": "finish item."
+					},
+					{
+						"id": "out_3",
+						"participants": ["migrated_seat", "collector"],
+						"writers": ["migrated_seat"],
+						"pass": [["migrated_seat", "collector"]],
+						"ask": [],
 						"why": "finish item."
 					}
 				],
 				"load_balancing": [{
 					"queue": "items",
 					"members": ["q_entry_a", "q_entry_b", "q_target", "migrated_seat"],
-					"completion_criteria": "Finish item."
+					"completion_criteria": "Finish item.",
+					"why": "Process each research item independently."
 				}],
 				"entry_points": ["feeder"],
 				"exit_points": ["collector"],
