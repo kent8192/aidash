@@ -165,7 +165,7 @@ impl ConfiguratorRefusal {
 mod tests {
 	use super::*;
 
-	refusal_cases! { ConfiguratorRefusal;
+	refusal_cases! { a_refusal_has_its_own_code_and_text(ConfiguratorRefusal);
 		secret_hosts_change: ConfiguratorRefusal::SecretHostsChange =>
 			"secret_hosts_change",
 			"The Tenant Configurator cannot change a Tenant Secret's hosts. A person changes them.";

@@ -670,7 +670,7 @@ impl CallRefusal {
 mod tests {
 	use super::*;
 
-	refusal_cases! { CallRefusal;
+	refusal_cases! { a_refusal_has_its_own_code_and_text(CallRefusal);
 		request_id_not_open: CallRefusal::RequestIdNotOpen =>
 			"request_id_not_open", "request_id does not identify an open request.";
 		subnode_id_invalid: CallRefusal::SubnodeIdInvalid =>

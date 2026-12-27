@@ -310,7 +310,7 @@ impl TeamToolRefusal {
 mod tests {
 	use super::*;
 
-	refusal_cases! { TeamToolRefusal;
+	refusal_cases! { a_refusal_has_its_own_code_and_text(TeamToolRefusal);
 		exchange_thread_unreadable: TeamToolRefusal::ExchangeThreadUnreadable { words: "w".into() } =>
 			"handoff_exchange_thread_unreadable",
 			"The work was not handed over: the recipient, quoted here, cannot read the exchange Thread.";

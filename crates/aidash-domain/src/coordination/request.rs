@@ -154,7 +154,7 @@ impl RequestRefusal {
 mod tests {
 	use super::*;
 
-	refusal_cases! { RequestRefusal;
+	refusal_cases! { a_refusal_has_its_own_code_and_text(RequestRefusal);
 		not_awaiting_person: RequestRefusal::NotAwaitingPerson { words: "w".into() } =>
 			"call_not_awaiting_person",
 			"The call quoted here is no call of this Card that waits for a person. migrate_item lists each uncertain_call by its exact name.";

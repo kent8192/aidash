@@ -7,10 +7,10 @@
 // literal expectations, independent of the Explain implementation.
 #[cfg(test)]
 macro_rules! refusal_cases {
-	($kind:ident; $($name:ident: $input:expr => $code:literal, $message:literal;)+) => {
+	($test:ident($kind:ident); $($name:ident: $input:expr => $code:literal, $message:literal;)+) => {
 		#[rstest::rstest]
 		$(#[case::$name($input, $code, $message)])+
-		fn a_refusal_has_its_own_code_and_text(
+		fn $test(
 			#[case] refusal: $kind,
 			#[case] code: &str,
 			#[case] message: &str,

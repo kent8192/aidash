@@ -177,7 +177,7 @@ impl QueueRefusal {
 mod tests {
 	use super::*;
 
-	refusal_cases! { QueueRefusal;
+	refusal_cases! { a_refusal_has_its_own_code_and_text(QueueRefusal);
 		not_accepted: QueueRefusal::NotAccepted { words: "w".into() } =>
 			"work_queue_refused", "The Work Queue did not accept the action; the reason is quoted here.";
 		enqueue_from_item: QueueRefusal::EnqueueFromItem =>

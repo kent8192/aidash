@@ -247,7 +247,7 @@ impl PlanRefusal {
 mod tests {
 	use super::*;
 
-	refusal_cases! { PlanRefusal;
+	refusal_cases! { a_refusal_has_its_own_code_and_text(PlanRefusal);
 		task_still_active: PlanRefusal::TaskStillActive { words: "w".into() } =>
 			"plan_task_still_active", "A Task in the committed plan is still active.";
 		observation_owed: PlanRefusal::ObservationOwed { words: "w".into() } =>

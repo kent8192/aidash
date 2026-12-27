@@ -236,7 +236,7 @@ impl MigrationRefusal {
 mod tests {
 	use super::*;
 
-	refusal_cases! { MigrationRefusal;
+	refusal_cases! { a_refusal_has_its_own_code_and_text(MigrationRefusal);
 		too_large: MigrationRefusal::TooLarge =>
 			"migration_too_large", "The migration exceeds 256 KiB.";
 		unreadable: MigrationRefusal::Unreadable { words: "w".into() } =>
