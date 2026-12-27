@@ -1245,23 +1245,57 @@ async fn upgraded_conductor_pins_resolve_without_installing_historical_agents_on
 }
 
 #[tokio::test]
-async fn seeding_replaces_an_old_file_reader_variant_with_the_builds() {
-	let validation = DefinitionValidation::new(Arc::new(Contracts));
-	let current = pdf_reader_declaration(&validation, NODE).unwrap();
-	let mut variant = current.clone();
-	variant.schema["properties"]["pin_snapshot"] = json!({"type":"string"});
+async fn seeding_repairs_conflicting_historical_tool_pins_on_upgrade_and_restart() {
+	let validation = DefinitionValidation::new(Arc::new(PackageContracts("core.")));
+	let pins: Vec<_> = pinned_declarations(&validation, NODE).unwrap().collect();
 	let mut writer = Writer::default();
-	writer.insert_definition(&variant).await.unwrap();
-
-	seed(&mut writer, &validation, NODE).await.unwrap();
-
-	assert_eq!(
-		writer
-			.definition(&current.id, &current.version)
-			.await
-			.unwrap(),
-		current
-	);
+	let mut expected = Vec::new();
+	for (id, version) in [
+		("aidash.file_read", "1.2.0"),
+		("aidash.topology_check", "1.0.0"),
+		("aidash.duty_create", "1.0.0"),
+		("aidash.duty_update", "1.0.0"),
+		("aidash.file_search", "1.0.0"),
+		("aidash.skill_read", "1.0.0"),
+		("aidash.shell", "1.0.0"),
+		("aidash.code_interpreter", "1.0.0"),
+		("aidash.process_list", "1.0.0"),
+	] {
+		let pin = pins
+			.iter()
+			.find(|entry| entry.id == id && entry.version == version)
+			.unwrap_or_else(|| panic!("missing {id}@{version}"));
+		let mut stale = pin.clone();
+		stale
+			.description
+			.insert("en".into(), "Earlier deployment".into());
+		match id {
+			"aidash.file_read" => {
+				stale.schema["properties"]["pin_snapshot"] = json!({"type":"string"})
+			}
+			"aidash.topology_check" => {
+				stale.schema["properties"]["migration"] = json!({"type":"object"})
+			}
+			"aidash.duty_create" | "aidash.duty_update" => {
+				stale.schema["properties"]["saved_topology"] = json!({"type":"string"})
+			}
+			_ => {}
+		}
+		writer.insert_definition(&stale).await.unwrap();
+		expected.push(pin);
+	}
+	for _ in 0..2 {
+		seed(&mut writer, &validation, NODE).await.unwrap();
+		for &pin in &expected {
+			assert_eq!(
+				&writer.definition(&pin.id, &pin.version).await.unwrap(),
+				pin,
+				"{}@{}",
+				pin.id,
+				pin.version
+			);
+		}
+	}
 }
 
 #[tokio::test]
