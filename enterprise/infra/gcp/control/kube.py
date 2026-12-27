@@ -861,9 +861,20 @@ def migrate(cluster, identity, sha, demo_people=None, fork=False, output=None):
     container["env"] = env
     container["command"] = ["/bin/sh", "-ec"]
     if cloudsql:
+        supported_role_keys = (
+            "owner",
+            "server",
+            "worker",
+            "egress",
+            "preview",
+            "runner",
+            "memory_recovery",
+            "memoryRecovery",
+        )
         role_maps = " ".join(
             f"--iam-role-map {role_key}={iam_user}"
             for role_key, iam_user in sorted(cloudsql["iam_users"].items())
+            if role_key in supported_role_keys
         )
         container["args"] = [
             f"aidash setup-roles --superuser-url \"$DATABASE_URL\" {role_maps} "

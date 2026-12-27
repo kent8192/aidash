@@ -1,7 +1,6 @@
 //! Provision the PostgreSQL roles for a self-hosted Deployment.
 //! Keep the role and default-privilege definitions in sync with
 //! `deploy/postgres/init-roles.sh`.
-use reinhardt::db::backends::DatabaseConnection;
 
 pub struct Command;
 #[async_trait::async_trait]
@@ -47,7 +46,11 @@ impl reinhardt::commands::CapabilityCommand for Command {
 		if !matches!(url.scheme(), "postgres" | "postgresql") || url.host_str().is_none() {
 			return Err(fail("invalid PostgreSQL database URL"));
 		}
-		let connection = DatabaseConnection::connect_postgres(&source)
+		let options = super::workload::options_with_credentials(&source)
+			.await
+			.map_err(|_| fail("could not resolve database credentials for role setup"))?;
+		use sqlx::{Connection as _, Executor as _};
+		let mut connection = sqlx::PgConnection::connect_with(&options)
 			.await
 			.map_err(|_| fail("could not connect using the superuser database URL"))?;
 		let mut transaction = connection
@@ -55,10 +58,7 @@ impl reinhardt::commands::CapabilityCommand for Command {
 			.await
 			.map_err(|_| fail("could not begin role setup"))?;
 		transaction
-			.execute(
-				include_str!("../../../deploy/postgres/workload-roles.sql"),
-				vec![],
-			)
+			.execute(include_str!("../../../deploy/postgres/workload-roles.sql"))
 			.await
 			.map_err(|_| fail("could not provision Workload database roles"))?;
 		if let Some(mappings) = args.get_many::<String>("iam-role-map") {
@@ -69,7 +69,7 @@ impl reinhardt::commands::CapabilityCommand for Command {
 					));
 				};
 				let target_role = match role_key {
-					"owner" => "aidash_owner",
+					"owner" | "migration" => "aidash_owner",
 					"server" => "aidash_server",
 					"worker" => "aidash_worker",
 					"egress" => "aidash_egress",
@@ -88,12 +88,11 @@ impl reinhardt::commands::CapabilityCommand for Command {
 				}
 				let quoted_user = format!("\"{}\"", iam_user.replace('"', "\"\""));
 				let grant_sql = format!("GRANT {target_role} TO {quoted_user}");
-				transaction.execute(&grant_sql, vec![]).await.map_err(|_| {
+				transaction.execute(grant_sql.as_str()).await.map_err(|_| {
 					fail(&format!("could not grant {target_role} to IAM principal"))
 				})?;
 			}
 		}
-
 		transaction
 			.commit()
 			.await
@@ -106,7 +105,7 @@ impl reinhardt::commands::CapabilityCommand for Command {
 			),
 			("vector", "CREATE EXTENSION IF NOT EXISTS vector"),
 		] {
-			connection.execute(ddl, vec![]).await.map_err(|_| {
+			connection.execute(ddl).await.map_err(|_| {
 				fail(&format!(
 					"could not create extension {name}; PostgreSQL 17 must provide pg_trgm and vector"
 				))

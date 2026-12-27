@@ -516,9 +516,43 @@ impl Controller {
 	fn isolated_output_dir(&self, op: Uuid) -> PathBuf {
 		self.isolated_root().join(format!("{op}.files"))
 	}
+	fn isolated_output_journal_dir(&self, op: Uuid) -> PathBuf {
+		self.isolated_root().join("outputs").join(op.to_string())
+	}
+	fn isolated_output_journal_key(op: Uuid, object_id: &str) -> String {
+		format!("isolated/outputs/{op}/{object_id}.json")
+	}
 	fn drop_isolated_files(&self, op: Uuid) {
 		let _ = fs::remove_file(self.isolated_input_path(op));
-		let _ = fs::remove_dir_all(self.isolated_output_dir(op));
+		let output_dir = self.isolated_output_dir(op);
+		let journal_dir = self.isolated_output_journal_dir(op);
+		if let Some(pg) = &self.postgres_journal {
+			let mut ids = std::collections::BTreeSet::new();
+			if let Ok(entries) = fs::read_dir(&output_dir) {
+				for entry in entries.flatten() {
+					if let Some(name) = entry.file_name().to_str() {
+						ids.insert(name.to_owned());
+					}
+				}
+			}
+			if let Ok(entries) = fs::read_dir(&journal_dir) {
+				for entry in entries.flatten() {
+					if let Some(name) = entry.file_name().to_str()
+						&& let Some(object_id) = name.strip_suffix(".json")
+					{
+						ids.insert(object_id.to_owned());
+					}
+				}
+			}
+			for object_id in ids {
+				let key = Self::isolated_output_journal_key(op, &object_id);
+				if let Err(err) = pg.delete_relative(&key) {
+					tracing::warn!(%err, %key, "failed to delete persisted Document output");
+				}
+			}
+		}
+		let _ = fs::remove_dir_all(output_dir);
+		let _ = fs::remove_dir_all(journal_dir);
 	}
 	fn check_staging_disk(&self, incoming: u64) -> Reply<()> {
 		if incoming == 0 {
@@ -1534,13 +1568,23 @@ impl Controller {
 		};
 		let dir = self.isolated_output_dir(op);
 		for (object, data) in outputs {
-			let data = data.as_str().and_then(|data| STANDARD.decode(data).ok());
-			let data = data.ok_or_else(unavailable)?;
+			let Some(b64) = data.as_str() else {
+				return Err(unavailable());
+			};
+			let decoded = STANDARD.decode(b64).map_err(|_| unavailable())?;
+			if let Some(pg) = &self.postgres_journal {
+				// Persist output bytes in PostgreSQL before advertising a
+				// durable completion receipt so failover/rollout retains them
+				// without a journal PVC (ADR 0268).
+				let key = Self::isolated_output_journal_key(op, object);
+				pg.put_relative(&key, &json!({ "data": b64 }))
+					.map_err(unwritten)?;
+			}
 			mkdir(&dir)
 				.and_then(|()| {
 					#[cfg(test)]
 					tests::space(&dir)?;
-					fs::write(dir.join(object), data)
+					fs::write(dir.join(object), decoded)
 				})
 				.map_err(unwritten)?;
 		}
@@ -1893,13 +1937,34 @@ impl IsolatedControl for Controller {
 		if offset > output.size {
 			return Err(bad());
 		}
-		let mut f = File::open(self.isolated_output_dir(op).join(&output.object_id))
-			.map_err(|_| unavailable())?;
-		f.seek(SeekFrom::Start(offset)).map_err(|_| unavailable())?;
-		let mut buf = Vec::new();
-		f.take(CHUNK_LIMIT as u64)
-			.read_to_end(&mut buf)
-			.map_err(|_| unavailable())?;
+		let local_path = self.isolated_output_dir(op).join(&output.object_id);
+		let buf = match File::open(&local_path) {
+			Ok(mut f) => {
+				f.seek(SeekFrom::Start(offset)).map_err(|_| unavailable())?;
+				let mut buf = Vec::new();
+				f.take(CHUNK_LIMIT as u64)
+					.read_to_end(&mut buf)
+					.map_err(|_| unavailable())?;
+				buf
+			}
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+				// After failover or rolling replacement, read the hydrated
+				// PostgreSQL-persisted output bundle instead of failing.
+				let journal_path = self
+					.isolated_output_journal_dir(op)
+					.join(format!("{}.json", output.object_id));
+				let entry = recorded(&journal_path, ABSENT_JOB)?;
+				let b64 = entry["data"].as_str().ok_or_else(unavailable)?;
+				let bytes = STANDARD.decode(b64).map_err(|_| unavailable())?;
+				let start = usize::try_from(offset).map_err(|_| bad())?;
+				if start > bytes.len() {
+					return Err(bad());
+				}
+				let end = start.saturating_add(CHUNK_LIMIT).min(bytes.len());
+				bytes[start..end].to_vec()
+			}
+			Err(_) => return Err(unavailable()),
+		};
 		Ok(DocumentChunk {
 			data: STANDARD.encode(&buf),
 			offset,
