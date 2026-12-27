@@ -2342,9 +2342,13 @@ async fn dispatch_queue_batch_at(
 			.effective_evidence(spec)
 			.map_err(|words| Error::ToolRefused(QueueRefusal::NotAccepted { words }.refused()))?;
 
+		// Reopening a failed item moves its Task from child_task_id to retry_of.
+		// Clear the old work before seeding the new attempt, or a single Pass
+		// will forward the result once for each attempt's piece.
+		let replacing_attempt = existing_item_task.is_some() || retry_of.is_some();
 		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 			let corrected = queue_rt.state.items[&item_id].awaiting_correction;
-			if existing_item_task.is_some() {
+			if replacing_attempt {
 				queue_rt.update_progress(&item_id, |prog| {
 					reset_attempt_progress(prog, corrected);
 				});
@@ -2423,7 +2427,7 @@ async fn dispatch_queue_batch_at(
 		}
 		// The Journal still holds the ended attempt's progress. Replace it before
 		// participants bind, since the readiness of a corrected item reads it.
-		if existing_item_task.is_some() {
+		if replacing_attempt {
 			state.append_item_progress(&mut **access.tx).await?;
 		}
 		let seq = state.state.sequence;
