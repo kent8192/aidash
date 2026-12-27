@@ -1,7 +1,6 @@
 use super::*;
 use crate::ports::capabilities::reconciliation::{PermissionVerdict, SignInStart, SignInWait};
 use aidash_domain::ForbiddenReason;
-use aidash_domain::capabilities::operations::MountedFile;
 use aidash_domain::{
 	RunControl, RunMetadata, RunPhase,
 	capabilities::{
@@ -10,7 +9,6 @@ use aidash_domain::{
 	},
 };
 use async_trait::async_trait;
-use base64::{Engine, engine::general_purpose::STANDARD};
 use rstest::{fixture, rstest};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -19,12 +17,9 @@ struct Trace {
 	area: Area,
 	run: RunMetadata,
 	limits: Limits,
-	timeout_ceiling: Option<u64>,
 	capabilities: CoreCapabilities,
 	health: Value,
 	observed: Value,
-	download: Value,
-	files: Vec<MountedFile>,
 	calls: Vec<String>,
 	saved: Vec<Snapshot>,
 	events: Vec<Value>,
@@ -106,7 +101,6 @@ fn repository() -> Repository {
 			read_bytes: 8,
 			maximum_seconds: 600,
 		},
-		timeout_ceiling: None,
 		capabilities: CoreCapabilities {
 			shell: true,
 			python: true,
@@ -114,8 +108,6 @@ fn repository() -> Repository {
 		},
 		health: json!({"instance":"runner","protocol":"aidash-runner/1","verified":true,"image":"image","runtime_class":"runsc","probe":{"resources":{"cpu":1,"memory_bytes":100,"swap_bytes":0,"processes":20,"working_bytes":200,"temporary_bytes":300}}}),
 		observed: json!({"status":"running","stdout":""}),
-		download: Value::Null,
-		files: vec![],
 		calls: vec![],
 		saved: vec![],
 		events: vec![],
@@ -265,13 +257,6 @@ impl RunnerTransport for Repository {
 			"Runner called while OperationReconciliationScope is open"
 		);
 		self.call(&format!("request:{method}:{path}"))?;
-		// Tests that set no download read the `abc` output chunk.
-		if method == "GET" && path.contains("/files/") && self.0.lock().unwrap().download.is_null()
-		{
-			return Ok(
-				json!({"data":STANDARD.encode("abc"),"offset":0,"size":3,"digest":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}),
-			);
-		}
 		let mut trace = self.0.lock().unwrap();
 		trace.bodies.extend(body.cloned());
 		if path == "/v1/health" {
@@ -300,9 +285,6 @@ impl RunnerTransport for Repository {
 				}));
 			}
 		}
-		if path.contains("/files/") {
-			return Ok(trace.download.clone());
-		}
 		Ok(trace.observed.clone())
 	}
 }
@@ -310,9 +292,6 @@ impl RunnerTransport for Repository {
 impl OperationReconciliationScope for Scope {
 	fn limits(&self) -> Limits {
 		self.repository.0.lock().unwrap().limits
-	}
-	fn timeout_ceiling(&self, _: &str) -> Option<u64> {
-		self.repository.0.lock().unwrap().timeout_ceiling
 	}
 	async fn load(&mut self, _: Uuid, run: Uuid) -> Result<Loaded> {
 		assert_eq!(run, Uuid::from_u128(3));
@@ -344,19 +323,6 @@ impl OperationReconciliationScope for Scope {
 			.push(operation.clone());
 		self.pending = Some(operation.clone());
 		Ok(())
-	}
-	async fn dispatch_files(&mut self, _: &Snapshot) -> Result<Vec<MountedFile>> {
-		self.repository.call("dispatch_files")?;
-		Ok(self.repository.0.lock().unwrap().files.clone())
-	}
-	async fn read_chunk(&mut self, _: &MountedFile, _: u64) -> Result<Vec<u8>> {
-		self.repository.call("read_chunk")?;
-		let mut trace = self.repository.0.lock().unwrap();
-		Ok(if trace.chunks.is_empty() {
-			vec![]
-		} else {
-			trace.chunks.remove(0)
-		})
 	}
 	async fn record_external_agent_history(
 		&mut self,
