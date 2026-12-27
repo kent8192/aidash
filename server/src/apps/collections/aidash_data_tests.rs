@@ -262,17 +262,50 @@ async fn tasks_kanban_column_belongs_to_the_boards_exact_root(
 	// Match the first Root's timestamp exactly and choose a strictly larger UUID.
 	let latest = Uuid::max();
 	assert!(latest > earlier.task_id);
-	let inserted = sqlx::query(
-		"INSERT INTO tasks (id, tenant, thread_id, title, description, status, revision, created_by, created_at) \
-		 SELECT $1, tenant, thread_id, 'Tied latest Root', description, 'OPEN', revision, created_by, created_at \
-		 FROM tasks WHERE id = $2",
+	use crate::database::lock_order::{LockKey, LockResource, execute_fresh_row};
+	use aidash_application::tenancy::TEST_FIXTURE;
+	use reinhardt::query::{Alias, Expr};
+	let store = &env.federation.store;
+	let first = store.task(&TEST_FIXTURE, earlier.task_id).await.unwrap();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let inserted = execute_fresh_row(
+		tx.as_mut(),
+		LockResource::Tasks,
+		LockKey::Uuid(latest),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"title",
+						"description",
+						"status",
+						"revision",
+						"created_by",
+						"created_at",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(latest),
+					Expr::value(tenant),
+					Expr::value(thread),
+					Expr::value("Tied latest Root"),
+					Expr::value(first.description.clone()),
+					Expr::value("OPEN"),
+					Expr::value(first.revision),
+					Expr::value(alice.identity.subject.as_str()),
+					Expr::value(first.created_at),
+				]);
+		},
 	)
-	.bind(latest)
-	.bind(earlier.task_id)
-	.execute(env.driver())
 	.await
 	.unwrap();
-	assert_eq!(inserted.rows_affected(), 1);
+	assert_eq!(inserted, 1);
+	tx.commit().await.unwrap();
 
 	// Verify the actual board classifier and its current Root, not a copied
 	// CardState implementation.
