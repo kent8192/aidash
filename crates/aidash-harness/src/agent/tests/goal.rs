@@ -12,6 +12,61 @@ fn goal_fixture() -> Fixture {
 }
 
 #[tokio::test]
+async fn legacy_home_with_a_pre_edited_goal_is_refused_before_judge_dispatch() {
+	let mut fixture = goal_fixture();
+	*fixture.backend.0.goal_revision.lock().unwrap() =
+		aidash_domain::goal::scope::GoalRevision::new(3);
+	*fixture.backend.0.legacy_judgment_reply.lock().unwrap() = true;
+	advance_sources(&mut fixture).await.unwrap();
+	let before = fixture.backend.0.requests.lock().unwrap().len();
+	assert_eq!(before, 1);
+	let result = advance_sources(&mut fixture).await;
+	assert!(matches!(result, Err(Error::Invalid(reason)) if reason.contains("goal_revision")));
+	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), before);
+	assert!(fixture.backend.0.goal_verdicts.lock().unwrap().is_empty());
+	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+	assert!(fixture.run.context.goal_judging.budget.is_none());
+}
+
+#[tokio::test]
+async fn restoring_the_goal_during_judgment_discards_every_kind_of_stale_verdict() {
+	for verdict in ["met", "impossible", "not_yet"] {
+		let mut fixture = goal_fixture();
+		let original = fixture.backend.0.task.lock().unwrap().goal.clone().unwrap();
+		fixture
+			.backend
+			.0
+			.edits_during_judgment
+			.lock()
+			.unwrap()
+			.extend(["Check the invoices".into(), original]);
+		fixture.backend.0.goal_replies.lock().unwrap().extend([
+			json!({"verdict": verdict, "reason": "Stale assessment"}).to_string(),
+			r#"{"verdict":"met","reason":"Fresh assessment"}"#.into(),
+		]);
+
+		for _ in 0..2 {
+			advance_sources(&mut fixture).await.unwrap();
+		}
+		assert_eq!(fixture.run.phase(), RunPhase::Thinking);
+		assert!(fixture.run.context.goal_judging.last.is_none());
+		assert!(fixture.run.context.goal_judging.budget.is_none());
+		assert!(fixture.backend.0.goal_verdicts.lock().unwrap().is_empty());
+		assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+
+		for _ in 0..2 {
+			advance_sources(&mut fixture).await.unwrap();
+		}
+		assert_eq!(fixture.run.phase(), RunPhase::Completed);
+		assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 4);
+		let verdicts = fixture.backend.0.goal_verdicts.lock().unwrap();
+		assert_eq!(verdicts.len(), 1);
+		assert_eq!(verdicts[0].judgment.reason, "Fresh assessment");
+		assert_eq!(fixture.backend.0.published.lock().unwrap().len(), 1);
+	}
+}
+
+#[tokio::test]
 async fn goal_must_be_judged_before_a_task_completes() {
 	let mut fixture = goal_fixture();
 	fixture.backend.0.goal_replies.lock().unwrap().extend([
@@ -801,6 +856,7 @@ async fn missing_required_command_vetoes_completion_and_pauses_without_model_cal
 async fn declared_could_not_publishes_failed_completion_without_judging() {
 	use aidash_domain::goal::{OutcomeDeclaration, TaskOutcome};
 	let mut fixture = goal_fixture();
+	*fixture.backend.0.legacy_judgment_reply.lock().unwrap() = true;
 	fixture.run.context.task_outcome = Some(OutcomeDeclaration {
 		outcome: TaskOutcome::CouldNot,
 		reason: Some("The requested file is missing.".into()),
@@ -1332,6 +1388,47 @@ fn repeated_goal_judgments_append_corrections_as_data_and_refresh_the_answer() {
 	);
 	assert!(b.volatile.contains("Missing"));
 	assert!(!b.volatile.contains("Done"));
+}
+
+#[tokio::test]
+async fn resumed_finalization_discards_a_paid_verdict_after_the_goal_is_restored() {
+	use aidash_domain::{goal::scope::GoalRevision, settlement::AttemptId};
+
+	let mut fixture = goal_fixture();
+	fixture
+		.backend
+		.0
+		.goal_replies
+		.lock()
+		.unwrap()
+		.push_back(r#"{"verdict":"met","reason":"Reviewed."}"#.into());
+	*fixture.backend.0.complete_error.lock().unwrap() = Some(Error::Unavailable(
+		"worker stopped before publication".into(),
+	));
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(matches!(
+		advance_sources(&mut fixture).await,
+		Err(Error::Unavailable(_))
+	));
+
+	let attempt = AttemptId::for_run(fixture.run.id, 0);
+	let last = fixture.run.context.goal_judging.last.as_mut().unwrap();
+	**last = last
+		.identified(Uuid::from_u128(1), attempt, GoalRevision::INITIAL)
+		.unwrap();
+	fixture.run.state.tool_mut().unwrap().finalizing = true;
+	*fixture.backend.0.goal_revision.lock().unwrap() = GoalRevision::new(3);
+	*fixture.backend.0.complete_error.lock().unwrap() =
+		Some(Error::Conflict("Home refused the old verdict".into()));
+	advance_sources(&mut fixture).await.unwrap();
+
+	assert_eq!(fixture.run.phase(), RunPhase::Thinking);
+	assert!(fixture.run.context.goal_judging.last.is_none());
+	assert!(fixture.run.context.final_completion.is_none());
+	assert!(fixture.run.context.final_settlement.is_none());
+	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+	assert_eq!(fixture.backend.0.goal_verdicts.lock().unwrap().len(), 1);
+	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]

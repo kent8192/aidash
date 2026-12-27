@@ -21,9 +21,38 @@ use aidash_domain::{
 	tool::ToolContract,
 };
 
+/// Failure reports and held work do not dispatch a judge. Older Homes
+/// can still accept these reports without advertising a Goal revision.
+pub(super) async fn completion_target(
+	home: &dyn ExecutionHome,
+	judge: bool,
+) -> Result<(aidash_domain::Task, Option<GoalRevision>)> {
+	if !judge {
+		return Ok((home.task().await?, None));
+	}
+	let (task, revision) = home.task_for_judgment().await?;
+	Ok((task, Some(revision)))
+}
+
+async fn goal_changed(
+	home: &dyn ExecutionHome,
+	goal: &str,
+	revision: GoalRevision,
+) -> Result<bool> {
+	let (task, current) = home.task_for_judgment().await?;
+	Ok(task.goal.as_deref() != Some(goal) || current != revision)
+}
+
+fn recorded_revision(record: &VerdictRecord) -> GoalRevision {
+	record
+		.identity
+		.as_ref()
+		.map_or(GoalRevision::INITIAL, |identity| identity.goal_revision)
+}
+
 impl Executor<'_> {
 	pub(super) async fn restart_after_goal_edit(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		run.context.final_completion = None;
+		clear_completion_draft(&mut run.context);
 		run.context.goal_judging = Default::default();
 		run.step += 1;
 		run.state = RunState::Thinking(ThinkingState::default());
@@ -51,23 +80,29 @@ impl Executor<'_> {
 		answer: &str,
 		evidence: &Evidence,
 		goal: Option<String>,
+		revision: GoalRevision,
 	) -> Result<Option<Option<Judgment>>> {
-		let Some(goal) = goal else {
-			return Ok(Some(None));
-		};
-		let guard = self.environment.authority();
-		let store = self.environment.store();
 		let epoch = run.state.tool()?.response_epoch;
-		let mut last_error = None;
 		let mut record = run
 			.context
 			.goal_judging
 			.last
 			.as_deref()
-			.filter(|last| {
-				last.run_id == run.id && last.response_epoch == epoch && last.goal == goal
-			})
+			.filter(|last| last.run_id == run.id && last.response_epoch == epoch)
 			.cloned();
+		// A finalization retry can carry a verdict recorded before a Goal edit.
+		if record.as_ref().is_some_and(|last| {
+			Some(&last.goal) != goal.as_ref() || recorded_revision(last) != revision
+		}) {
+			self.restart_after_goal_edit(run, token).await?;
+			return Ok(None);
+		}
+		let Some(goal) = goal else {
+			return Ok(Some(None));
+		};
+		let guard = self.environment.authority();
+		let store = self.environment.store();
+		let mut last_error = None;
 		if record.is_none()
 			&& let Some(reason) = evidence.veto()
 		{
@@ -84,7 +119,7 @@ impl Executor<'_> {
 						model: None,
 						cost_nanocredits: None,
 						judged_at: chrono::Utc::now(),
-						input_digest: Some(judge_input_digest(evidence, answer)?),
+						input_digest: Some(judge_input_digest(evidence, answer, revision)?),
 						identity: None,
 					});
 				}
@@ -114,7 +149,7 @@ impl Executor<'_> {
 							model: Some(model),
 							cost_nanocredits,
 							judged_at: chrono::Utc::now(),
-							input_digest: Some(judge_input_digest(evidence, answer)?),
+							input_digest: Some(judge_input_digest(evidence, answer, revision)?),
 							identity: None,
 						});
 						break;
@@ -136,14 +171,16 @@ impl Executor<'_> {
 				}
 			}
 		}
-		if home.task().await?.goal.as_deref() != Some(goal.as_str()) {
+		if goal_changed(home, &goal, revision).await? {
 			self.restart_after_goal_edit(run, token).await?;
 			return Ok(None);
 		}
 		let prompt = if let Some(record) = record {
-			let record = match home.record_goal_verdict(&record).await {
+			let record = match home.record_goal_verdict(&record, revision).await {
 				Ok(record) => record,
-				Err(_) if home.task().await?.goal.as_deref() != Some(&goal) => {
+				Err(Error::Conflict(_) | Error::Domain(aidash_domain::Error::Conflict(_)))
+					if goal_changed(home, &goal, revision).await? =>
+				{
 					return self
 						.restart_after_goal_edit(run, token)
 						.await
@@ -151,20 +188,31 @@ impl Executor<'_> {
 				}
 				Err(error) => return Err(error),
 			};
+			if record
+				.identity
+				.as_ref()
+				.is_some_and(|identity| identity.goal_revision != revision)
+			{
+				if goal_changed(home, &goal, revision).await? {
+					self.restart_after_goal_edit(run, token).await?;
+					return Ok(None);
+				}
+				return Err(Error::Conflict(
+					"Home returned a verdict for a different Goal revision".into(),
+				));
+			}
 			if record.judgment.verdict != Verdict::NotYet {
 				run.context.goal_judging.last = Some(Box::new(record.clone()));
 				return Ok(Some(Some(record.judgment)));
 			}
 			let progress = &mut run.context.goal_judging;
-			let revision = record
-				.identity
+			let previous = progress
+				.budget
 				.as_ref()
-				.map_or(GoalRevision::INITIAL, |identity| identity.goal_revision);
+				.map(|budget| budget.goal_revision())
+				.or_else(|| progress.last.as_deref().map(recorded_revision));
 			if progress.last.as_ref().is_some_and(|last| last.goal != goal)
-				|| progress
-					.budget
-					.as_ref()
-					.is_some_and(|budget| budget.goal_revision() != revision)
+				|| previous.is_some_and(|previous| previous != revision)
 			{
 				*progress = Default::default();
 			}
@@ -176,7 +224,7 @@ impl Executor<'_> {
 			let budget = progress.budget.as_mut().expect("initialized above");
 			let digest = match &record.input_digest {
 				Some(digest) => digest.clone(),
-				None => judge_input_digest(evidence, answer)?,
+				None => judge_input_digest(evidence, answer, revision)?,
 			};
 			let mut verified_reads = evidence.verified_reads.clone();
 			for delivery in &run.context.source_deliveries {

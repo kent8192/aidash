@@ -1134,6 +1134,33 @@ impl ExecutionHome for NativeHome {
 		}
 		Ok(task)
 	}
+	async fn task_for_judgment(&self) -> Result<(Task, aidash_domain::goal::scope::GoalRevision)> {
+		if !self.0.local() {
+			let value: Value = self
+				.0
+				.command("task", serde_json::json!({"with_goal_revision": true}))
+				.await?;
+			return aidash_application::authorization::commands::effects::remote_judgment_target(
+				value,
+			);
+		}
+		let mut task = self.task().await?;
+		let (goal, revision) = if let Some(authority) = &self.0.authority {
+			authority.judgment_target(task.id).await?
+		} else {
+			let scope = self.0.tenancy().await?;
+			self.0
+				.federation
+				.store
+				.pool
+				.atomic(&scope, async |tx| {
+					crate::apps::workspaces::repositories::goals::judgment_target(tx, task.id).await
+				})
+				.await?
+		};
+		task.goal = goal;
+		Ok((task, revision))
+	}
 	async fn claim(&self, task: &Task, agent: &Entry) -> Result<Task> {
 		Home::claim(&self.0, task, agent).await.map_err(Into::into)
 	}
@@ -1194,9 +1221,10 @@ impl ExecutionHome for NativeHome {
 	async fn record_goal_verdict(
 		&self,
 		verdict: &aidash_domain::goal::VerdictRecord,
+		revision: aidash_domain::goal::scope::GoalRevision,
 	) -> Result<aidash_domain::goal::VerdictRecord> {
 		self.0
-			.record_goal_verdict(verdict)
+			.record_goal_verdict(verdict, revision)
 			.await
 			.map_err(Into::into)
 	}

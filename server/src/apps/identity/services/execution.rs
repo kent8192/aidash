@@ -1434,6 +1434,15 @@ impl WorkerAuthority {
 		}
 	}
 
+	pub(crate) async fn judgment_target(
+		&self,
+		task: Uuid,
+	) -> Result<(Option<String>, aidash_domain::goal::scope::GoalRevision)> {
+		let mut slot = self.access.write().await;
+		let access = slot.active_mut()?;
+		crate::apps::workspaces::repositories::goals::judgment_target(&mut **access.tx, task).await
+	}
+
 	pub(crate) async fn conductor_context(
 		&self,
 		thread: Uuid,
