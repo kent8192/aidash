@@ -86,6 +86,7 @@ pub struct Cluster {
 	pub refuse_claim_patch: Arc<Mutex<Option<u16>>>,
 	/// Deleted claims stay, as they do while a volume is still unmounted.
 	pub keep_deleted_claims: Arc<AtomicBool>,
+	pub omit_deleting_claim_uid: Arc<AtomicBool>,
 	pub retain_volumes: Arc<AtomicBool>,
 	/// What the helper reads from a Task Layer. A default is one empty file.
 	pub layer: Arc<Mutex<Option<Vec<u8>>>>,
@@ -602,6 +603,12 @@ impl KubeTransport for Cluster {
 			std::future::pending::<()>().await;
 		}
 		let mut claim = self.claim(name);
+		if let Some(c) = claim.as_mut()
+			&& c.metadata.deletion_timestamp.is_some()
+			&& self.omit_deleting_claim_uid.load(Ordering::SeqCst)
+		{
+			c.metadata.uid = None;
+		}
 		if let Some(c) = claim.as_mut()
 			&& self.unbound(c)
 		{

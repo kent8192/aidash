@@ -2,7 +2,7 @@ use super::{MAX_RUNNER_RESPONSE_BYTES, RunnerHttp};
 use aidash_application::ports::capabilities::execution_pod::*;
 use aidash_application::upstream::Service;
 use aidash_runner_protocol::task::{
-	BackgroundEnded, OperationRequest, Stopped, ThreadWipe, ThreadWipePrecondition,
+	BackgroundEnded, OperationRequest, Released, Stopped, ThreadWipe, ThreadWipePrecondition,
 	ThreadWipeProbe, Usage,
 };
 use async_trait::async_trait;
@@ -1157,7 +1157,19 @@ impl RunnerHttp {
 		body: &Value,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
 	) -> Result<Value> {
-		self.at_placement(outside, path, body, binding).await
+		let receipt = self.at_placement(outside, path, body, binding).await?;
+		// The outbox relinquishes ownership of the volume on success.
+		if path == "/v2/layer/release"
+			&& !serde_json::from_value::<Released>(receipt.clone())
+				.is_ok_and(|r| r.gone ^ r.released)
+		{
+			return Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::RunnerProtocolMismatch,
+				message: "Runner did not confirm Task Layer release".into(),
+				call: None,
+			});
+		}
+		Ok(receipt)
 	}
 
 	/// `EnsurePod` at the bound placement (#1731): once the Space Base reached

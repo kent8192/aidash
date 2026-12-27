@@ -291,7 +291,11 @@ impl Controller {
 			.await
 			.map_err(|_| unavailable())?
 		{
-			let uid = claim.metadata.uid.ok_or_else(unavailable)?;
+			let uid = claim
+				.metadata
+				.uid
+				.filter(|uid| !uid.is_empty())
+				.ok_or_else(unavailable)?;
 			self.kube
 				.delete_claim(claim_name, &uid)
 				.await

@@ -1877,7 +1877,13 @@ impl Controller {
 		let gone = async {
 			// A failed read says nothing about the deletion, so it is repeated.
 			while self.kube.get_claim(claim).await.map_or(true, |held| {
-				held.and_then(|held| held.metadata.uid).as_deref() == Some(uid)
+				held.is_some_and(|claim| {
+					claim
+						.metadata
+						.uid
+						.as_deref()
+						.is_none_or(|seen| seen.is_empty() || seen == uid)
+				})
 			}) {
 				tokio::time::sleep(Duration::from_millis(250)).await;
 			}
@@ -2034,7 +2040,11 @@ impl Controller {
 			.await
 			.map_err(|_| unavailable())?
 		{
-			let uid = volume.metadata.uid.ok_or_else(unavailable)?;
+			let uid = volume
+				.metadata
+				.uid
+				.filter(|uid| !uid.is_empty())
+				.ok_or_else(unavailable)?;
 			if state["claim_uid"] != uid {
 				return Err(fail("unconfirmed_layer_volume"));
 			}
