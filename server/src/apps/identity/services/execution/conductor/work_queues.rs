@@ -7026,17 +7026,10 @@ async fn return_item_for_capacity_in_tx(
 ) -> Result<()> {
 	use crate::apps::execution::repositories::task_pods::waits;
 
-	let old_item_task_id = state
-		.runtime
-		.queues
-		.get(queue_name)
-		.and_then(|q| q.state.items.get(item_id))
-		.and_then(|rec| rec.child_task_id);
-
-	let mut tasks_to_clear = vec![trigger_task_id];
-	if let Some(old_id) = old_item_task_id {
-		tasks_to_clear.push(old_id);
-	}
+	let item_task = state.state.queues[queue_name].state.items[item_id]
+		.child_task_id
+		.ok_or_else(|| Error::Conflict("Work Queue capacity return lost its Item Task".into()))?;
+	let mut tasks_to_clear = vec![trigger_task_id, item_task];
 	if let Some(exec) = state
 		.runtime
 		.queues
@@ -7055,48 +7048,21 @@ async fn return_item_for_capacity_in_tx(
 	if state.stream.is_none() {
 		return Err(Error::Internal("Missing Subnode stream".into()));
 	}
-	if let Some(item_task) = old_item_task_id
-		&& state
-			.state
-			.queues
-			.get(queue_name)
-			.and_then(|q| q.state.items.get(item_id))
-			.is_some_and(|rec| {
-				rec.child_task_id == Some(item_task)
-					&& (rec.status == QueueItemStatus::Running
-						|| (rec.status == QueueItemStatus::NeedsReconciliation
-							&& state
-								.state
-								.current_attempt(queue_name, item_id)
-								.is_some_and(|a| {
-									a.item_task == item_task && a.delivery_parked(trigger_task_id)
-								})))
-			}) {
-		state
-			.change_in(
-				store,
-				&mut **tx,
-				JournalChange::Settled {
-					queue: queue_name.to_owned(),
-					item: item_id.to_owned(),
-					task: item_task,
-					outcome: JournalOutcome::CapacityReturned,
-				},
-				format!("settled:{trigger_task_id}"),
-			)
-			.await?;
-		state.runtime.last_change_at = state.state.last_change_at;
-		emit_queue_gauges(&sync_queue(state, queue_name)?.state);
-	} else if let Some(old_id) = old_item_task_id
-		&& old_id != trigger_task_id
-	{
-		super::journal::effects::apply_effects(
-			&mut **tx,
+	state
+		.change_in(
 			store,
-			&[aidash_domain::topology::journal::Effect::CancelItemTask { task: old_id }],
+			&mut **tx,
+			JournalChange::Settled {
+				queue: queue_name.to_owned(),
+				item: item_id.to_owned(),
+				task: item_task,
+				outcome: JournalOutcome::CapacityReturned,
+			},
+			format!("settled:{trigger_task_id}"),
 		)
 		.await?;
-	}
+	state.runtime.last_change_at = state.state.last_change_at;
+	emit_queue_gauges(&sync_queue(state, queue_name)?.state);
 	if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 		queue_rt.update_progress(item_id, reset_progress_for_capacity_return);
 	}
@@ -7347,7 +7313,17 @@ async fn settle_in_tx_inner(
 	// The Task waited out the Pod capacity deadline: its item goes back to the
 	// queue as "capacity" without counting an attempt or tripping the circuit
 	// breaker, and its next dispatch works on a fresh Task (#1503 decision 11).
-	if task.status != TaskStatus::Cancelled && waits::take_returned(tx, task.id).await? {
+	let row = &state.state.queues[&queue_name].state.items[&item_id];
+	let may_return = row.child_task_id.is_some()
+		&& (row.status == QueueItemStatus::Running
+			|| state
+				.state
+				.current_attempt(&queue_name, &item_id)
+				.is_some_and(|a| a.can_return_delivery_capacity(row, Some(task.id))));
+	if task.status != TaskStatus::Cancelled
+		&& waits::take_returned(tx, task.id).await?
+		&& may_return
+	{
 		return_item_for_capacity_in_tx(
 			store,
 			tx,

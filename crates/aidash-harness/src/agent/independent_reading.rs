@@ -964,9 +964,9 @@ mod tests {
 		async fn transition_terminal_run_messages(
 			&self,
 			_: &Run,
-			_: TaskStatus,
+			status: TaskStatus,
 		) -> Result<TaskStatus> {
-			Ok(())
+			Ok(status)
 		}
 		async fn wait_for_inference_interruption(
 			&self,

@@ -1247,10 +1247,14 @@ async fn failure_delivery_refusal_blocks_until_resume(
 	);
 	let blocked = store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	assert!(blocked.causes.wait_detail().unwrap().contains("Resume"));
+	assert_eq!(blocked.recovery.repeated_refusal.as_ref().unwrap().count, 3);
 	store
 		.control(&TEST_FIXTURE, run.id, RunControlAction::Resume)
 		.await
 		.unwrap();
+	let resumed = store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	assert!(resumed.recovery.repeated_refusal.is_none());
+	assert!(resumed.state.failure_delivery());
 	let token = Uuid::new_v4();
 	let delivery = store
 		.claim_failure_delivery(token, 30)

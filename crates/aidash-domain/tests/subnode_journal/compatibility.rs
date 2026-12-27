@@ -1461,17 +1461,39 @@ fn failure_delivery_reconciliation_returns_capacity_once_without_restarting_the_
 		},
 	));
 	events.push(accept(&mut state, enqueue(1, 1)));
+	let capacity = || settle(0, task(0, 1), Outcome::CapacityReturned);
 	for seat in ["d", "e"] {
 		let (_, run) = seat_ids(0, seat);
 		events.push(accept(&mut state, open_reconciliation(0, seat, run)));
+		if seat == "d" {
+			// Never surrender a sibling's working slot, or turn a different
+			// reconciliation into an acknowledgement of this Run's delivery.
+			assert_eq!(
+				step(&mut state.clone(), capacity()).1,
+				Some(Refusal::StaleHolder)
+			);
+			let mut unrelated = state.clone();
+			accept(
+				&mut unrelated,
+				open_reconciliation(0, "e", Uuid::from_u128(71)),
+			);
+			assert_eq!(unrelated.queues["q"].state.running_count(), 0);
+			assert_eq!(
+				step(&mut unrelated, capacity()).1,
+				Some(Refusal::StaleHolder)
+			);
+		}
 		assert_eq!(
 			state.queues["q"].state.running_count(),
 			usize::from(seat == "d")
 		);
 	}
+	let attempt = state.current_attempt("q", "0").unwrap();
+	let row = &state.queues["q"].state.items["0"];
+	assert!(attempt.can_return_delivery_capacity(row, Some(seat_ids(0, "d").0)));
+	assert!(!attempt.can_return_delivery_capacity(row, Some(task(0, 1))));
 	events.push(accept(&mut state, dispatch(1)));
 	assert!(step(&mut state.clone(), dispatch(0)).1.is_some());
-	let capacity = || settle(0, task(0, 1), Outcome::CapacityReturned);
 	events.push(accept(&mut state, capacity()));
 	assert!(step(&mut state.clone(), capacity()).1.is_some());
 	let q = &state.queues["q"].state;

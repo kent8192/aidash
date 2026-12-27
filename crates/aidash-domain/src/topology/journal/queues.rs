@@ -1333,16 +1333,10 @@ impl State {
 			// failure could be delivered. Only the same parked attempt may
 			// surrender its Task without acquiring a second slot.
 			let returns_delivery = matches!(outcome, Outcome::CapacityReturned)
-				&& i.status == QueueItemStatus::NeedsReconciliation
 				&& q.attempts
 					.get(item)
 					.and_then(|a| a.get(&i.attempts))
-					.is_some_and(|a| {
-						a.item_task == task
-							&& a.participants
-								.values()
-								.any(|seat| seat.run.is_some() && seat.reconciling == seat.run)
-					});
+					.is_some_and(|a| a.can_return_delivery_capacity(i, None));
 			if (i.status != QueueItemStatus::Running && !fails_wait && !returns_delivery)
 				|| i.child_task_id != Some(task)
 			{
