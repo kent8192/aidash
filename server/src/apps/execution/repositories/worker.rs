@@ -513,7 +513,11 @@ impl WorkerStep for Step {
 		} else {
 			aidash_domain::RunPhase::Completed
 		};
-		let scope = self.federation.store.run_tenancy(outside, self.run.id).await?;
+		let scope = self
+			.federation
+			.store
+			.run_tenancy(outside, self.run.id)
+			.await?;
 		let frozen = self
 			.federation
 			.store

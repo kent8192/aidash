@@ -1230,7 +1230,10 @@ pub(crate) async fn judge_failed(
 	error: &Error,
 	transient: bool,
 ) -> Result<bool> {
-	judge_failed_with(store, outside, scope, request_id, delivery, error, transient).await
+	judge_failed_with(
+		store, outside, scope, request_id, delivery, error, transient,
+	)
+	.await
 }
 
 async fn judge_failed_with(

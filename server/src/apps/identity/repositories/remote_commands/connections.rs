@@ -515,72 +515,74 @@ pub(crate) async fn execute(
 				return Err(error);
 			}
 			match target {
-			Target::Registry {
-				config,
-				preinstalled,
-			} => {
-				crate::bootstrap::tool_transport(store)
-					.with_preinstalled(preinstalled)
-					.invoke(
-						outside,
-						&config,
-						call.arguments.clone(),
-						&call.idempotency_key,
-						Some(&auth),
-					)
-					.await
-			}
-			Target::Plugin {
-				server,
-				config,
-				schema_digest,
-			} => {
-				// A fresh session per call; it is always ended before returning across Nodes.
-				let sessions =
-					crate::apps::execution::repositories::mcp_connections::session_manager(store)
-						.scoped(&owner.tenant);
-				let session = Uuid::now_v7();
-				let result = if list {
-					sessions
-						.list(outside, session, &server, &config, Some(&auth))
-						.await
-						.and_then(|tools| serde_json::to_value(tools).map_err(Into::into))
-				} else {
-					let refusing = Arc::new(RefuseInput::default());
-					let result = match sessions
-						.round(
+				Target::Registry {
+					config,
+					preinstalled,
+				} => {
+					crate::bootstrap::tool_transport(store)
+						.with_preinstalled(preinstalled)
+						.invoke(
 							outside,
-							session,
-							&server,
 							&config,
-							&call.tool_name,
-							schema_digest.as_deref().unwrap_or_default(),
-							// The Home journal executes at most once. Any peer response is
-							// definitive, including an unsafe 5xx; do not retry it here.
-							false,
 							call.arguments.clone(),
 							&call.idempotency_key,
-							None,
-							Some(refusing.clone()),
 							Some(&auth),
 						)
 						.await
-					{
-						Ok(ToolRound::Complete(value)) => Ok(value),
-						Ok(ToolRound::InputRequired(_)) => Ok(remote_refused(replay_safe)),
-						Err(error) => Err(error),
-					};
-					if refusing.0.load(std::sync::atomic::Ordering::SeqCst) {
-						Ok(remote_refused(replay_safe))
+				}
+				Target::Plugin {
+					server,
+					config,
+					schema_digest,
+				} => {
+					// A fresh session per call; it is always ended before returning across Nodes.
+					let sessions =
+						crate::apps::execution::repositories::mcp_connections::session_manager(
+							store,
+						)
+						.scoped(&owner.tenant);
+					let session = Uuid::now_v7();
+					let result = if list {
+						sessions
+							.list(outside, session, &server, &config, Some(&auth))
+							.await
+							.and_then(|tools| serde_json::to_value(tools).map_err(Into::into))
 					} else {
-						result
-					}
-				};
-				sessions.close(outside, session).await;
-				result
+						let refusing = Arc::new(RefuseInput::default());
+						let result = match sessions
+							.round(
+								outside,
+								session,
+								&server,
+								&config,
+								&call.tool_name,
+								schema_digest.as_deref().unwrap_or_default(),
+								// The Home journal executes at most once. Any peer response is
+								// definitive, including an unsafe 5xx; do not retry it here.
+								false,
+								call.arguments.clone(),
+								&call.idempotency_key,
+								None,
+								Some(refusing.clone()),
+								Some(&auth),
+							)
+							.await
+						{
+							Ok(ToolRound::Complete(value)) => Ok(value),
+							Ok(ToolRound::InputRequired(_)) => Ok(remote_refused(replay_safe)),
+							Err(error) => Err(error),
+						};
+						if refusing.0.load(std::sync::atomic::Ordering::SeqCst) {
+							Ok(remote_refused(replay_safe))
+						} else {
+							result
+						}
+					};
+					sessions.close(outside, session).await;
+					result
+				}
 			}
-		}
-		.map(Some)
+			.map(Some)
 		}
 	};
 	let (value, failed) = match result {

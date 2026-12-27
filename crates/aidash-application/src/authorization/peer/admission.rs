@@ -406,7 +406,10 @@ pub async fn card_replay_lease<R: PeerAdmissionRepository>(
 	run: &RunMetadata,
 ) -> Result<R::Scope> {
 	let denied = || Error::ForbiddenBecause(ForbiddenReason::NotGranted);
-	let record = repository.record(outside, run.id).await?.ok_or_else(denied)?;
+	let record = repository
+		.record(outside, run.id)
+		.await?
+		.ok_or_else(denied)?;
 	let description: Description = serde_json::from_value(record.description.clone())?;
 	if run.agent_id != aidash_domain::tool::conductor::ID
 		|| record.cancelled
@@ -417,8 +420,14 @@ pub async fn card_replay_lease<R: PeerAdmissionRepository>(
 	{
 		return Err(denied());
 	}
-	let (mut scope, description) =
-		receiver_lease(outside, repository, &record.node, &run.home_node, description).await?;
+	let (mut scope, description) = receiver_lease(
+		outside,
+		repository,
+		&record.node,
+		&run.home_node,
+		description,
+	)
+	.await?;
 	if let Err(error) = bind_receiver_worker(&mut scope, run, &description, None).await {
 		return finish(scope, Err(error)).await;
 	}

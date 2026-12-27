@@ -42,7 +42,10 @@ async fn a_catalog_admission_does_not_cross_nodes_in_one_transaction(
 	restricted.version = "2.0.0".into();
 	test_root(async |outside| {
 		registry.seed(outside, &tenant).await.unwrap();
-		registry.register(outside, &tenant, entry.clone()).await.unwrap();
+		registry
+			.register(outside, &tenant, entry.clone())
+			.await
+			.unwrap();
 		registry
 			.register(outside, &tenant, restricted.clone())
 			.await

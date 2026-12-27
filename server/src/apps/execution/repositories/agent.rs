@@ -1555,9 +1555,7 @@ impl ExecutionHome for NativeHome {
 	) -> Result<aidash_domain::goal::VerdictRecord> {
 		let verdict = verdict.clone();
 		self.ask(outside, move |home, outside| {
-			Box::pin(async move {
-				home.record_goal_verdict(outside, &verdict, revision).await
-			})
+			Box::pin(async move { home.record_goal_verdict(outside, &verdict, revision).await })
 		})
 		.await
 	}

@@ -792,13 +792,16 @@ async fn terminal_replay_pass<R: GrantRepository>(
 ) -> Result<ReplayPass<R::Scope>> {
 	let node = &grant.node_id;
 	let id = grant.id;
-	let mut scope = repository.begin_grant(outside, grant).await.map_err(|error| {
-		if matches!(error, Error::Unauthorized) {
-			Error::ForbiddenBecause(ForbiddenReason::NotGranted)
-		} else {
-			error
-		}
-	})?;
+	let mut scope = repository
+		.begin_grant(outside, grant)
+		.await
+		.map_err(|error| {
+			if matches!(error, Error::Unauthorized) {
+				Error::ForbiddenBecause(ForbiddenReason::NotGranted)
+			} else {
+				error
+			}
+		})?;
 	let mut dependencies = None;
 	let result = async {
 		scope.command_lock(id).await?;

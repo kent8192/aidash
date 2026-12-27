@@ -94,7 +94,6 @@ impl GraphqlContext {
 		let _turn = self.turn.lock().await;
 		crate::database::run_owner(crate::database::run_root(work)).await
 	}
-	}
 }
 
 fn map_app_error(err: Error) -> async_graphql::Error {

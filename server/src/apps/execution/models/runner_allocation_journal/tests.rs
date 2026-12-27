@@ -36,12 +36,11 @@ async fn two_native_replicas_and_a_restart_retain_the_first_trusted_runner_insta
 	drop(first_replica);
 	drop(second_replica);
 	let restarted = database.pool().await;
-	let (result, statements) = crate::egress_tests::statements::recorded(
-		crate::database::test_root(async |outside| {
+	let (result, statements) =
+		crate::egress_tests::statements::recorded(crate::database::test_root(async |outside| {
 			confirm(outside, &restarted, &deployment, winner).await
-		}),
-	)
-	.await;
+		}))
+		.await;
 	result.unwrap();
 	assert_eq!(
 		statements

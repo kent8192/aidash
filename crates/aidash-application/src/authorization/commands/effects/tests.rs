@@ -439,11 +439,17 @@ async fn a_connection_recheck_refuses_revoked_grant_or_changed_owner(mut scope: 
 	let ConnectionStep::Call(work) = connection(&mut scope, command).await.unwrap() else {
 		panic!("a personal connection is called")
 	};
-	assert!(recheck_connection(&mut scope, command, &work.owner).await.is_ok());
+	assert!(
+		recheck_connection(&mut scope, command, &work.owner)
+			.await
+			.is_ok()
+	);
 	scope.live = false;
 	assert!(matches!(
 		recheck_connection(&mut scope, command, &work.owner).await,
-		Err(Error::ForbiddenBecause(ForbiddenReason::CrossNodeGrantRevoked))
+		Err(Error::ForbiddenBecause(
+			ForbiddenReason::CrossNodeGrantRevoked
+		))
 	));
 	scope.live = true;
 	scope.person = false;

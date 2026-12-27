@@ -219,9 +219,12 @@ pub(crate) async fn card_replay_lease(
 	f: &Federation,
 	run: &RunMetadata,
 ) -> Result<Access> {
-	let scope =
-		app::card_replay_lease(outside, &crate::bootstrap::peer_admission_repository(f), run)
-			.await?;
+	let scope = app::card_replay_lease(
+		outside,
+		&crate::bootstrap::peer_admission_repository(f),
+		run,
+	)
+	.await?;
 	let mut access = *scope.access;
 	let root = crate::apps::workspaces::repositories::conducted::received_root(&mut access, run.id)
 		.await?

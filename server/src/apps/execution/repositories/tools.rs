@@ -1117,7 +1117,8 @@ impl ToolOperations for Operations {
 				}
 			}
 			if let Some(authority) = &self.0.home.authority
-				&& let Some(coordination) = authority.subnode_coordination(outside, &self.0.run).await?
+				&& let Some(coordination) =
+					authority.subnode_coordination(outside, &self.0.run).await?
 			{
 				for name in &coordination.tools {
 					specifications.insert(
@@ -1131,7 +1132,10 @@ impl ToolOperations for Operations {
 		}
 		// Remote delivery tools apply to every eligible receiving Run, including
 		// remote Conductors, matching live dispatch injection in `agent.rs` (ADR 0272).
-		for name in providers.remote_delivery_tools(outside, &self.0.run).await? {
+		for name in providers
+			.remote_delivery_tools(outside, &self.0.run)
+			.await?
+		{
 			if self
 				.0
 				.run

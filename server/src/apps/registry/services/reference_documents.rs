@@ -855,10 +855,12 @@ pub async fn work_once(
 	// `try_isolated_root` spawned inside it is aborted and drained before
 	// returning on claim loss or renewal failure (ADR 0234).
 	let child_supervisor = aidash_application::task_group::DrainSupervisor::new(1);
-	let mut running = Box::pin(aidash_application::task_group::drain::scope_drain_supervisor(
-		child_supervisor.clone(),
-		extract(&held),
-	));
+	let mut running = Box::pin(
+		aidash_application::task_group::drain::scope_drain_supervisor(
+			child_supervisor.clone(),
+			extract(&held),
+		),
+	);
 	let attempt = loop {
 		match tokio::time::timeout(RENEW, &mut running).await {
 			Ok(attempt) => {

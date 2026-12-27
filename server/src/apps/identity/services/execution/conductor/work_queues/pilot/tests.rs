@@ -1147,7 +1147,14 @@ fn two_hosts_that_read_together_conclude_once(
 			.run_until(async {
 				let second = host();
 				let first = crate::database::test_root(async |outside| {
-					step(outside, &card.federation, Host::Subject(&card.env.alice), &card.at(now), &*reader).await
+					step(
+						outside,
+						&card.federation,
+						Host::Subject(&card.env.alice),
+						&card.at(now),
+						&*reader,
+					)
+					.await
 				})
 				.await;
 				first.unwrap();

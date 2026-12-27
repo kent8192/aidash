@@ -89,7 +89,10 @@ pub(crate) async fn execute(
 	run: &Run,
 	call: ScriptCall<'_>,
 ) -> Result<ScriptEnd> {
-	let record = match authority.script_invocation(outside, store, run, call).await? {
+	let record = match authority
+		.script_invocation(outside, store, run, call)
+		.await?
+	{
 		StartInvocationOutcome::Started(record) | StartInvocationOutcome::Deduplicated(record) => {
 			record
 		}
