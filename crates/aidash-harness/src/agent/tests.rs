@@ -2829,21 +2829,9 @@ async fn remote_human_poll_preserves_waiting_until_home_answers(mut fixture: Fix
 		chrono::Duration::seconds(2)
 	);
 	for expected in [4, 8, 16, 30, 30] {
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&fixture.backend)
-					.advance(
-						outside,
-						&mut fixture.run,
-						fixture.backend.0.token,
-						&mut fixture.backend.clone(),
-					)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+		advance_run(&fixture.backend, &mut fixture.run, fixture.backend.0.token)
+			.await
+			.unwrap();
 		assert_eq!(
 			fixture.run.recovery.home_poll.delay(),
 			chrono::Duration::seconds(expected)
@@ -2871,21 +2859,9 @@ async fn remote_human_poll_preserves_waiting_until_home_answers(mut fixture: Fix
 		.as_mut()
 		.unwrap()
 		.response = Some(json!({"answer":"Continue"}));
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&fixture.backend)
-				.advance(
-					outside,
-					&mut fixture.run,
-					fixture.backend.0.token,
-					&mut fixture.backend.clone(),
-				)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance_run(&fixture.backend, &mut fixture.run, fixture.backend.0.token)
+		.await
+		.unwrap();
 	assert_eq!(fixture.run.phase(), RunPhase::Ready);
 	assert_eq!(
 		fixture.run.recovery.home_poll.delay(),
@@ -2988,16 +2964,9 @@ async fn inference_failure_after_outage_wake_gets_its_first_retry(
 		}
 	}
 	fixture.run = last_write(&fixture).1;
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut fixture.run, token, &mut backend.clone())
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance_run(&backend, &mut fixture.run, token)
+		.await
+		.unwrap();
 	let (event, resumed) = last_write(&fixture);
 	assert_eq!(event, "execution.outage_resumed");
 	assert_eq!(resumed.phase(), RunPhase::Thinking);
@@ -3017,16 +2986,9 @@ async fn inference_failure_after_outage_wake_gets_its_first_retry(
 		assert!(matches!(&waited.state, RunState::Waiting(wait)
 			if wait.reason() == "outage" && wait.deadline() == Some(check_at)));
 		fixture.run = waited;
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&backend)
-					.advance(outside, &mut fixture.run, token, &mut backend.clone())
-					.await
-			},
-		))
-		.await
-		.unwrap();
+		advance_run(&backend, &mut fixture.run, token)
+			.await
+			.unwrap();
 	}
 
 	crate::recovery::recover(
@@ -3074,21 +3036,9 @@ async fn outage_safety_net_wake_extends_without_resuming_or_recording_resumed(
 		kind: "Provider".into(),
 	};
 	let token = fixture.backend.0.token;
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&fixture.backend)
-				.advance(
-					outside,
-					&mut fixture.run,
-					token,
-					&mut fixture.backend.clone(),
-				)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance_run(&fixture.backend, &mut fixture.run, token)
+		.await
+		.unwrap();
 
 	let (event, saved) = last_write(&fixture);
 	assert_eq!(event, "execution.outage_waiting");
@@ -3130,21 +3080,9 @@ async fn terminal_home_status_is_reconciled_without_another_provider_call(
 	// Arrange
 	fixture.backend.0.task.lock().unwrap().status = status;
 	// Act
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&fixture.backend)
-				.advance(
-					outside,
-					&mut fixture.run,
-					fixture.backend.0.token,
-					&mut fixture.backend.clone(),
-				)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance_run(&fixture.backend, &mut fixture.run, fixture.backend.0.token)
+		.await
+		.unwrap();
 	// Assert
 	assert_eq!(fixture.run.phase(), phase);
 	assert_eq!(
@@ -3179,21 +3117,7 @@ async fn unfinished_or_failed_dependencies_prevent_claim_and_inference(
 		.unwrap()
 		.dependency_status = Some(status);
 	// Act
-	let result =
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&fixture.backend)
-					.advance(
-						outside,
-						&mut fixture.run,
-						fixture.backend.0.token,
-						&mut fixture.backend.clone(),
-					)
-					.await
-			},
-		))
-		.await;
+	let result = advance_run(&fixture.backend, &mut fixture.run, fixture.backend.0.token).await;
 	// Assert
 	assert!(
 		!fixture
@@ -3232,21 +3156,9 @@ async fn inference_rechecks_authority_and_settles_usage_before_accepting_output(
 	Arc::get_mut(&mut fixture.backend.0).unwrap().scoped = true;
 	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	// Act
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&fixture.backend)
-				.advance(
-					outside,
-					&mut fixture.run,
-					fixture.backend.0.token,
-					&mut fixture.backend.clone(),
-				)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance_run(&fixture.backend, &mut fixture.run, fixture.backend.0.token)
+		.await
+		.unwrap();
 	// Assert
 	let calls = fixture.backend.0.calls.lock().unwrap();
 	let boundary = calls
@@ -3455,21 +3367,7 @@ async fn rejected_authority_never_accepts_or_persists_provider_output(
 	state.deny_resume = resumed;
 	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	// Act
-	let result =
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&fixture.backend)
-					.advance(
-						outside,
-						&mut fixture.run,
-						fixture.backend.0.token,
-						&mut fixture.backend.clone(),
-					)
-					.await
-			},
-		))
-		.await;
+	let result = advance_run(&fixture.backend, &mut fixture.run, fixture.backend.0.token).await;
 	// Assert
 	assert!(matches!(
 		result,
@@ -3526,21 +3424,9 @@ async fn a_child_task_that_cannot_be_confirmed_retries_the_step_without_calling_
 	let mut errors = vec![];
 	for _ in 0..2 {
 		errors.push(
-			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-				|_| {},
-				async |outside| {
-					Executor::new(&fixture.backend)
-						.advance(
-							outside,
-							&mut fixture.run,
-							fixture.backend.0.token,
-							&mut fixture.backend.clone(),
-						)
-						.await
-				},
-			))
-			.await
-			.unwrap_err(),
+			advance_run(&fixture.backend, &mut fixture.run, fixture.backend.0.token)
+				.await
+				.unwrap_err(),
 		);
 	}
 	// Assert: the failure is the typed one the recovery path retries and then
@@ -3614,21 +3500,9 @@ async fn initial_memory_is_searched_once_and_rehydrated_as_data(mut fixture: Fix
 		omitted_count: 0,
 	}];
 	for _ in 0..3 {
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&fixture.backend)
-					.advance(
-						outside,
-						&mut fixture.run,
-						fixture.backend.0.token,
-						&mut fixture.backend.clone(),
-					)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+		advance_run(&fixture.backend, &mut fixture.run, fixture.backend.0.token)
+			.await
+			.unwrap();
 	}
 	let calls = fixture.backend.0.calls.lock().unwrap();
 	assert_eq!(
@@ -3675,21 +3549,9 @@ async fn l0_documents_hydrate_through_l0_path_without_persisting_body(mut fixtur
 		omitted_count: 0,
 	}];
 	for _ in 0..3 {
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&fixture.backend)
-					.advance(
-						outside,
-						&mut fixture.run,
-						fixture.backend.0.token,
-						&mut fixture.backend.clone(),
-					)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+		advance_run(&fixture.backend, &mut fixture.run, fixture.backend.0.token)
+			.await
+			.unwrap();
 	}
 	let calls = fixture.backend.0.calls.lock().unwrap();
 	assert_eq!(
@@ -3726,21 +3588,7 @@ async fn run_start_memory_failure_propagates_without_recording_a_recall(
 	Arc::get_mut(&mut fixture.backend.0)
 		.unwrap()
 		.start_memory_error = Some(error);
-	let result =
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&fixture.backend)
-					.advance(
-						outside,
-						&mut fixture.run,
-						fixture.backend.0.token,
-						&mut fixture.backend.clone(),
-					)
-					.await
-			},
-		))
-		.await;
+	let result = advance_run(&fixture.backend, &mut fixture.run, fixture.backend.0.token).await;
 	assert_eq!(
 		matches!(result, Err(Error::TemporaryDatabase(_))),
 		temporary
@@ -3760,21 +3608,9 @@ async fn run_start_memory_failure_propagates_without_recording_a_recall(
 async fn ready_inference_and_completion_use_the_same_durable_executor(mut fixture: Fixture) {
 	// Arrange / Act: separate invocations model separate durable worker steps.
 	for _ in 0..3 {
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&fixture.backend)
-					.advance(
-						outside,
-						&mut fixture.run,
-						fixture.backend.0.token,
-						&mut fixture.backend.clone(),
-					)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+		advance_run(&fixture.backend, &mut fixture.run, fixture.backend.0.token)
+			.await
+			.unwrap();
 	}
 	// Assert
 	assert_eq!(fixture.run.phase(), RunPhase::Completed);
@@ -4137,34 +3973,13 @@ async fn source_revocation_stops_recovered_observations_before_inference(mut fix
 	state.provider_status = Some(503);
 	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	assert!(
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| Executor::new(&fixture.backend)
-				.advance(
-					outside,
-					&mut fixture.run,
-					fixture.backend.0.token,
-					&mut fixture.backend.clone()
-				)
-				.await
-		))
-		.await
-		.is_err()
+		advance_run(&fixture.backend, &mut fixture.run, fixture.backend.0.token)
+			.await
+			.is_err()
 	);
 	Arc::get_mut(&mut fixture.backend.0).unwrap().deny_source = true;
 	assert!(matches!(
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| Executor::new(&fixture.backend)
-				.advance(
-					outside,
-					&mut fixture.run,
-					fixture.backend.0.token,
-					&mut fixture.backend.clone()
-				)
-				.await
-		))
-		.await,
+		advance_run(&fixture.backend, &mut fixture.run, fixture.backend.0.token).await,
 		Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::ReadRecheckFailed
 		))
@@ -4172,22 +3987,21 @@ async fn source_revocation_stops_recovered_observations_before_inference(mut fix
 	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 1);
 }
 
-async fn advance_sources(fixture: &mut Fixture) -> Result<()> {
-	let backend = fixture.backend.clone();
+async fn advance_run(backend: &Backend, run: &mut Run, token: Uuid) -> Result<()> {
 	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 		|_| {},
 		async |outside| {
-			Executor::new(&backend)
-				.advance(
-					outside,
-					&mut fixture.run,
-					backend.0.token,
-					&mut backend.clone(),
-				)
+			Executor::new(backend)
+				.advance(outside, run, token, &mut backend.clone())
 				.await
 		},
 	))
 	.await
+}
+
+async fn advance_sources(fixture: &mut Fixture) -> Result<()> {
+	let backend = fixture.backend.clone();
+	advance_run(&backend, &mut fixture.run, backend.0.token).await
 }
 
 fn recovery_policy(summary: bool) -> aidash_domain::context::policy::ContextPolicy {
@@ -6729,6 +6543,27 @@ struct Scripted {
 	record: Mutex<CallRecord>,
 }
 impl Scripted {
+	fn object(name: &str, description: &str) -> Arc<Self> {
+		Self::new(
+			ToolSpec {
+				name: name.into(),
+				description: description.into(),
+				parameters: json!({"type":"object"}),
+			},
+			name,
+		)
+	}
+
+	fn builtin(name: &str) -> Arc<Self> {
+		Self::new(
+			aidash_application::tools::builtins()
+				.remove(name)
+				.unwrap()
+				.specification(),
+			name,
+		)
+	}
+
 	fn new(specification: ToolSpec, contract: &str) -> Arc<Self> {
 		Arc::new(Self {
 			mcp: false,
@@ -7228,14 +7063,7 @@ fn original_tool_result(fixture: &Fixture, saved: &Run) -> Value {
 async fn a_running_shell_suspends_without_delivering_an_intermediate_tool_result(
 	mut fixture: Fixture,
 ) {
-	let shell = Scripted::new(
-		ToolSpec {
-			name: "shell".into(),
-			description: "Shell".into(),
-			parameters: json!({"type":"object"}),
-		},
-		"shell",
-	);
+	let shell = Scripted::object("shell", "Shell");
 	let operation = Uuid::new_v4();
 	let earliest = chrono::Utc::now() + chrono::Duration::seconds(300);
 	*shell.outputs.lock().unwrap() = [json!({"status":"running", "operation_id":operation})].into();
@@ -7275,14 +7103,7 @@ async fn an_active_shell_waits_whatever_its_deadline_says(
 	#[case] status: &str,
 	#[case] deadline_in_seconds: Option<i64>,
 ) {
-	let shell = Scripted::new(
-		ToolSpec {
-			name: "shell".into(),
-			description: "Shell".into(),
-			parameters: json!({"type":"object"}),
-		},
-		"shell",
-	);
+	let shell = Scripted::object("shell", "Shell");
 	let operation = Uuid::new_v4();
 	let mut output = json!({"status":status, "operation_id":operation});
 	if let Some(seconds) = deadline_in_seconds {
@@ -7319,23 +7140,9 @@ async fn a_woken_operation_returns_its_completed_result_without_an_intervening_m
 	#[case] poll_name: &'static str,
 ) {
 	let operation = Uuid::new_v4();
-	let shell = Scripted::new(
-		ToolSpec {
-			name: kind.into(),
-			description: "Shell".into(),
-			parameters: json!({"type":"object"}),
-		},
-		kind,
-	);
+	let shell = Scripted::object(kind, "Shell");
 	*shell.outputs.lock().unwrap() = [json!({"status":"running", "operation_id":operation})].into();
-	let poll = Scripted::new(
-		ToolSpec {
-			name: poll_name.into(),
-			description: "Poll".into(),
-			parameters: json!({"type":"object"}),
-		},
-		poll_name,
-	);
+	let poll = Scripted::object(poll_name, "Poll");
 	let completed = json!({
 		"kind":kind, "status":"completed", "operation_id":operation,
 		"output":"done", "exit_code":exit_code
@@ -7431,27 +7238,13 @@ async fn a_woken_document_operation_completes_through_document_poll(
 	#[case] visible_poll: bool,
 ) {
 	let operation = Uuid::new_v4();
-	let doc_tool = Scripted::new(
-		ToolSpec {
-			name: op_name.into(),
-			description: "Document".into(),
-			parameters: json!({"type":"object"}),
-		},
-		op_name,
-	);
+	let doc_tool = Scripted::object(op_name, "Document");
 	*doc_tool.outputs.lock().unwrap() =
 		[json!({"status":"running", "operation_id":operation})].into();
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.custom.insert(op_name.into(), doc_tool);
 	if visible_poll {
-		let poll = Scripted::new(
-			ToolSpec {
-				name: "document_poll".into(),
-				description: "Poll".into(),
-				parameters: json!({"type":"object"}),
-			},
-			"document_poll",
-		);
+		let poll = Scripted::object("document_poll", "Poll");
 		*poll.outputs.lock().unwrap() =
 			[json!({"status":"completed", "operation_id":operation, "output":"done"})].into();
 		state.custom.insert("document_poll".into(), poll);
@@ -7526,14 +7319,7 @@ async fn an_allowance_wait_ends_with_its_receipt_and_the_reason(
 #[tokio::test]
 async fn a_woken_shell_can_finish_when_poll_is_not_model_visible(mut fixture: Fixture) {
 	let operation = Uuid::new_v4();
-	let shell = Scripted::new(
-		ToolSpec {
-			name: "shell".into(),
-			description: "Shell".into(),
-			parameters: json!({"type":"object"}),
-		},
-		"shell",
-	);
+	let shell = Scripted::object("shell", "Shell");
 	*shell.outputs.lock().unwrap() = [json!({"status":"running", "operation_id":operation})].into();
 	Arc::get_mut(&mut fixture.backend.0)
 		.unwrap()
@@ -7676,14 +7462,7 @@ fn team_wait_never_infers_acceptance(
 #[tokio::test]
 async fn a_failed_journal_cell_that_printed_is_recorded_as_a_read(mut fixture: Fixture) {
 	use aidash_domain::tool::{KnowledgeRefusal, Settlement};
-	let tool = Scripted::new(
-		ToolSpec {
-			name: "journal_query".into(),
-			description: "Query the Journal".into(),
-			parameters: json!({"type":"object"}),
-		},
-		"journal_query",
-	);
+	let tool = Scripted::object("journal_query", "Query the Journal");
 	*tool.outputs.lock().unwrap() = [KnowledgeRefusal::JournalCellFailed {
 		error: "ZeroDivisionError".into(),
 		stdout: "partial".into(),
@@ -7735,14 +7514,7 @@ async fn work_return_with_more_held_work_continues_without_waiting(
 	#[case] mut receipt: Value,
 ) {
 	receipt["status"] = json!("returned");
-	let tool = Scripted::new(
-		ToolSpec {
-			name: "work_return".into(),
-			description: "Team action".into(),
-			parameters: json!({"type":"object"}),
-		},
-		"work_return",
-	);
+	let tool = Scripted::object("work_return", "Team action");
 	*tool.outputs.lock().unwrap() = [receipt.clone()].into();
 	Arc::get_mut(&mut fixture.backend.0)
 		.unwrap()
@@ -7807,14 +7579,7 @@ async fn team_wait_reports_the_committed_action_and_wake_reason(
 	#[case] early: bool,
 	#[case] correction: bool,
 ) {
-	let tool = Scripted::new(
-		ToolSpec {
-			name: name.into(),
-			description: "Team action".into(),
-			parameters: json!({"type":"object"}),
-		},
-		name,
-	);
+	let tool = Scripted::object(name, "Team action");
 	let wave = Uuid::new_v4();
 	let outcome = match name {
 		"queue_enqueue" => {
@@ -7959,31 +7724,32 @@ async fn team_wait_reports_the_committed_action_and_wake_reason(
 	assert!(!content.contains("not for replay"));
 }
 
+fn task_event(generation: i64, task_id: Uuid, status: &str) -> ThreadEvent {
+	ThreadEvent {
+		thread_id: None,
+		completion_message_id: None,
+		generation,
+		task_id,
+		status: status.into(),
+		outcome: None,
+		outcome_reason: None,
+		duty_event: None,
+	}
+}
+
 #[rstest]
 #[tokio::test]
 async fn thread_wait_keeps_a_task_event_that_arrived_before_wait_commit(mut fixture: Fixture) {
-	let wait = Scripted::new(
-		ToolSpec {
-			name: "workspace_wait".into(),
-			description: "Wait".into(),
-			parameters: json!({"type":"object"}),
-		},
-		"workspace_wait",
-	);
+	let wait = Scripted::object("workspace_wait", "Wait");
 	*wait.outputs.lock().unwrap() = [json!({"wait_seconds":300})].into();
 	let task = Uuid::new_v4();
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.custom.insert("workspace_wait".into(), wait);
-	state.workspace_events.lock().unwrap().push(ThreadEvent {
-		thread_id: None,
-		completion_message_id: None,
-		generation: 42,
-		task_id: task,
-		status: "COMPLETED".into(),
-		outcome: None,
-		outcome_reason: None,
-		duty_event: None,
-	});
+	state
+		.workspace_events
+		.lock()
+		.unwrap()
+		.push(task_event(42, task, "COMPLETED"));
 	respond(
 		&mut fixture.run,
 		vec![call("call-1", "workspace_wait", json!({}))],
@@ -8004,14 +7770,7 @@ async fn thread_wait_keeps_a_task_event_that_arrived_before_wait_commit(mut fixt
 #[rstest]
 #[tokio::test]
 async fn thread_wait_returns_a_booked_duty_event_as_data(mut fixture: Fixture) {
-	let wait = Scripted::new(
-		ToolSpec {
-			name: "workspace_wait".into(),
-			description: "Wait".into(),
-			parameters: json!({"type":"object"}),
-		},
-		"workspace_wait",
-	);
+	let wait = Scripted::object("workspace_wait", "Wait");
 	*wait.outputs.lock().unwrap() = [json!({"wait_seconds":3600})].into();
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.custom.insert("workspace_wait".into(), wait);
@@ -8060,14 +7819,7 @@ async fn thread_wait_defaults_and_clamps_its_ceiling(
 	#[case] pending: bool,
 	#[case] seconds: i64,
 ) {
-	let wait = Scripted::new(
-		ToolSpec {
-			name: "workspace_wait".into(),
-			description: "Wait".into(),
-			parameters: json!({"type":"object"}),
-		},
-		"workspace_wait",
-	);
+	let wait = Scripted::object("workspace_wait", "Wait");
 	*wait.outputs.lock().unwrap() =
 		[json!({"wait_seconds": arguments["seconds"].as_i64().unwrap_or(300)})].into();
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
@@ -8094,14 +7846,7 @@ async fn thread_wait_defaults_and_clamps_its_ceiling(
 async fn thread_wait_defaults_to_an_hour_for_an_unfinished_owned_nonchild_task(
 	mut fixture: Fixture,
 ) {
-	let wait = Scripted::new(
-		ToolSpec {
-			name: "workspace_wait".into(),
-			description: "Wait".into(),
-			parameters: json!({"type":"object"}),
-		},
-		"workspace_wait",
-	);
+	let wait = Scripted::object("workspace_wait", "Wait");
 	*wait.outputs.lock().unwrap() = [json!({"wait_seconds":300})].into();
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.owned_tasks_pending.store(true, Ordering::Release);
@@ -8206,27 +7951,15 @@ async fn a_wake_carries_what_has_settled_in_the_plan(mut fixture: Fixture) {
 		WorkRollupSnapshot,
 	};
 
-	let wait = Scripted::new(
-		ToolSpec {
-			name: "workspace_wait".into(),
-			description: "Wait".into(),
-			parameters: json!({"type":"object"}),
-		},
-		"workspace_wait",
-	);
+	let wait = Scripted::object("workspace_wait", "Wait");
 	*wait.outputs.lock().unwrap() = [json!({"wait_seconds":300})].into();
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.custom.insert("workspace_wait".into(), wait);
-	state.workspace_events.lock().unwrap().push(ThreadEvent {
-		thread_id: None,
-		completion_message_id: None,
-		generation: 42,
-		task_id: Uuid::new_v4(),
-		status: "FAILED".into(),
-		outcome: None,
-		outcome_reason: None,
-		duty_event: None,
-	});
+	state
+		.workspace_events
+		.lock()
+		.unwrap()
+		.push(task_event(42, Uuid::new_v4(), "FAILED"));
 	// Another read of the plan, as it was a moment earlier. The wake never mixes
 	// it with the counts.
 	*state.plan_activity.lock().unwrap() = Some(plan_activity(vec![], vec!["earlier"]));
@@ -8305,28 +8038,16 @@ async fn a_wake_carries_what_has_settled_in_the_plan(mut fixture: Fixture) {
 #[rstest]
 #[tokio::test]
 async fn wait_filter_keeps_pages_when_input_supersedes_a_tool_call(mut fixture: Fixture) {
-	let wait = Scripted::new(
-		ToolSpec {
-			name: "workspace_wait".into(),
-			description: "Wait".into(),
-			parameters: json!({"type":"object"}),
-		},
-		"workspace_wait",
-	);
+	let wait = Scripted::object("workspace_wait", "Wait");
 	*wait.outputs.lock().unwrap() = [json!({"wait_seconds":300})].into();
 	let task = Uuid::new_v4();
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.custom.insert("workspace_wait".into(), wait);
-	state.workspace_events.lock().unwrap().push(ThreadEvent {
-		thread_id: None,
-		completion_message_id: None,
-		generation: 42,
-		task_id: task,
-		status: "COMPLETED".into(),
-		outcome: None,
-		outcome_reason: None,
-		duty_event: None,
-	});
+	state
+		.workspace_events
+		.lock()
+		.unwrap()
+		.push(task_event(42, task, "COMPLETED"));
 	for generation in 43..=74 {
 		state.workspace_events.lock().unwrap().push(ThreadEvent {
 			generation,
@@ -8414,28 +8135,16 @@ async fn remote_thread_poll_stays_asleep_until_a_child_finishes(mut fixture: Fix
 #[rstest]
 #[tokio::test]
 async fn remote_wait_result_reports_fingerprint_change_without_task_details(mut fixture: Fixture) {
-	let wait = Scripted::new(
-		ToolSpec {
-			name: "workspace_wait".into(),
-			description: "Wait".into(),
-			parameters: json!({"type":"object"}),
-		},
-		"workspace_wait",
-	);
+	let wait = Scripted::object("workspace_wait", "Wait");
 	*wait.outputs.lock().unwrap() = [json!({"wait_seconds":300})].into();
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.remote_home = true;
 	state.custom.insert("workspace_wait".into(), wait);
-	state.workspace_events.lock().unwrap().push(ThreadEvent {
-		thread_id: None,
-		completion_message_id: None,
-		generation: 2,
-		task_id: Uuid::new_v4(),
-		status: "COMPLETED".into(),
-		outcome: None,
-		outcome_reason: None,
-		duty_event: None,
-	});
+	state
+		.workspace_events
+		.lock()
+		.unwrap()
+		.push(task_event(2, Uuid::new_v4(), "COMPLETED"));
 	*state.child_summary.lock().unwrap() = Some(ChildTaskSummary::default());
 	fixture.run.recovery.remote_task_fingerprint = Some(ChildTaskSummary::default().fingerprint());
 	respond(
@@ -9301,13 +9010,7 @@ async fn capability_descriptions_are_recorded_whole_or_deferred(
 ) {
 	// Arrange: a description larger than a small remaining request window.
 	deferred_agent(&mut fixture);
-	let describe = Scripted::new(
-		aidash_application::tools::builtins()
-			.remove("capability_describe")
-			.unwrap()
-			.specification(),
-		"capability_describe",
-	);
+	let describe = Scripted::builtin("capability_describe");
 	let description = json!({
 		"alias": "tool_00", "kind": "tool", "digest": "sha256:tool",
 		"detail": {"description": "z".repeat(40_000)}, "bytes": 40_000,
@@ -9704,13 +9407,7 @@ async fn journal_fitting_reports_a_missing_run_to_the_model(
 	#[case] name: &str,
 	#[case] arguments: Value,
 ) {
-	let tool = Scripted::new(
-		aidash_application::tools::builtins()
-			.remove(name)
-			.unwrap()
-			.specification(),
-		name,
-	);
+	let tool = Scripted::builtin(name);
 	tool.outputs.lock().unwrap().push_back(json!({}));
 	tool.invalid_errors.lock().unwrap().push_back(
 		"Journal run not found. Check run_id, or omit it to search this Run's Journal.".into(),
@@ -9744,13 +9441,7 @@ async fn capability_search_pages_fit_the_remaining_request_budget(
 ) {
 	// Arrange: a full page of capabilities with long localized names.
 	deferred_agent(&mut fixture);
-	let search = Scripted::new(
-		aidash_application::tools::builtins()
-			.remove("capability_search")
-			.unwrap()
-			.specification(),
-		"capability_search",
-	);
+	let search = Scripted::builtin("capability_search");
 	let results = (0..16)
 		.map(|index| {
 			json!({"alias": format!("tool_{index:02}"), "kind": "tool",
@@ -9809,13 +9500,7 @@ async fn capability_search_pages_fit_the_remaining_request_budget(
 async fn skill_asset_reads_fit_the_remaining_request_budget(mut fixture: Fixture) {
 	// Arrange: a large asset page against a small remaining request window.
 	deferred_agent(&mut fixture);
-	let asset = Scripted::new(
-		aidash_application::tools::builtins()
-			.remove(SKILL_ASSET_READ)
-			.unwrap()
-			.specification(),
-		SKILL_ASSET_READ,
-	);
+	let asset = Scripted::builtin(SKILL_ASSET_READ);
 	let content = "z".repeat(40_000);
 	*asset.outputs.lock().unwrap() = [json!({
 		"alias": "guide", "path": "guide.md", "digest": "sha256:guide", "offset": 0,
@@ -9859,13 +9544,7 @@ async fn skill_asset_reads_fit_the_remaining_request_budget(mut fixture: Fixture
 async fn a_read_cut_to_fit_is_the_largest_one_that_fits_as_recorded(mut fixture: Fixture) {
 	// Arrange
 	deferred_agent(&mut fixture);
-	let asset = Scripted::new(
-		aidash_application::tools::builtins()
-			.remove(SKILL_ASSET_READ)
-			.unwrap()
-			.specification(),
-		SKILL_ASSET_READ,
-	);
+	let asset = Scripted::builtin(SKILL_ASSET_READ);
 	let content = "z".repeat(40_000);
 	*asset.outputs.lock().unwrap() = [json!({
 		"alias": "guide", "path": "guide.md", "digest": "sha256:guide", "offset": 0,
@@ -11046,21 +10725,9 @@ fn cited_file_versions_are_named_by_path_and_digest_prefix() {
 #[tokio::test]
 async fn recovered_step_emits_count_and_resets_it_only_when_the_step_ends(mut fixture: Fixture) {
 	fixture.run.recovery.lease_recoveries = 2;
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&fixture.backend)
-				.advance(
-					outside,
-					&mut fixture.run,
-					fixture.backend.0.token,
-					&mut fixture.backend.clone(),
-				)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance_run(&fixture.backend, &mut fixture.run, fixture.backend.0.token)
+		.await
+		.unwrap();
 	let events = fixture.backend.0.emitted.lock().unwrap();
 	let recovered = events
 		.iter()
@@ -11487,14 +11154,7 @@ async fn unparsed_arguments_are_a_rejected_call_and_the_next_call_runs(
 ) {
 	// Arrange: the broken call names a tool the Run lacks, so only the first check can
 	// answer it; `shell` counts its invocations.
-	let shell = Scripted::new(
-		ToolSpec {
-			name: "shell".into(),
-			description: "Shell".into(),
-			parameters: json!({"type":"object"}),
-		},
-		"shell",
-	);
+	let shell = Scripted::object("shell", "Shell");
 	*shell.outputs.lock().unwrap() = [json!({"status":"completed","stdout":"ok"})].into();
 	Arc::get_mut(&mut fixture.backend.0)
 		.unwrap()
@@ -11629,16 +11289,7 @@ async fn handoff_waits_for_its_entry_point_without_inference(
 		.workspace_events
 		.lock()
 		.unwrap()
-		.push(ThreadEvent {
-			thread_id: None,
-			completion_message_id: None,
-			generation: 1,
-			task_id: Uuid::new_v4(),
-			status: "COMPLETED".into(),
-			outcome: None,
-			outcome_reason: None,
-			duty_event: None,
-		});
+		.push(task_event(1, Uuid::new_v4(), "COMPLETED"));
 	if let RunState::Waiting(wait) = &mut fixture.run.state
 		&& let WaitingState::TaskWait { wake_at, .. } = wait.as_mut()
 	{
@@ -11653,16 +11304,7 @@ async fn handoff_waits_for_its_entry_point_without_inference(
 		.workspace_events
 		.lock()
 		.unwrap()
-		.push(ThreadEvent {
-			thread_id: None,
-			completion_message_id: None,
-			generation: 2,
-			task_id: child,
-			status: "COMPLETED".into(),
-			outcome: None,
-			outcome_reason: None,
-			duty_event: None,
-		});
+		.push(task_event(2, child, "COMPLETED"));
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(fixture.run.recovery.handoff_task, None);
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
@@ -11695,16 +11337,7 @@ async fn context_retry_intervention_wakes_a_waiting_conductor_without_a_return(
 		.workspace_events
 		.lock()
 		.unwrap()
-		.push(ThreadEvent {
-			thread_id: None,
-			completion_message_id: None,
-			generation: 7,
-			task_id: child,
-			status: "context_retry_exhausted".into(),
-			outcome: None,
-			outcome_reason: None,
-			duty_event: None,
-		});
+		.push(task_event(7, child, "context_retry_exhausted"));
 
 	advance_sources(&mut fixture).await.unwrap();
 
@@ -12344,16 +11977,7 @@ async fn a_team_wait_without_news_keeps_its_first_ceiling(mut fixture: Fixture) 
 		.workspace_events
 		.lock()
 		.unwrap()
-		.push(ThreadEvent {
-			thread_id: None,
-			completion_message_id: None,
-			generation: 3,
-			task_id: member,
-			status: "RUNNING".into(),
-			outcome: None,
-			outcome_reason: None,
-			duty_event: None,
-		});
+		.push(task_event(3, member, "RUNNING"));
 
 	advance_sources(&mut fixture).await.unwrap();
 
@@ -12396,16 +12020,7 @@ async fn mixed_wait_keeps_the_unfinished_watch(
 		.workspace_events
 		.lock()
 		.unwrap()
-		.push(ThreadEvent {
-			thread_id: None,
-			completion_message_id: None,
-			generation: 3,
-			task_id: finished,
-			status: "FAILED".into(),
-			outcome: None,
-			outcome_reason: None,
-			duty_event: None,
-		});
+		.push(task_event(3, finished, "FAILED"));
 
 	advance_sources(&mut fixture).await.unwrap();
 
