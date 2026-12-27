@@ -2125,31 +2125,7 @@ mod openrouter {
 	/// must sign them, or the Cloud Broker refuses the replay.
 	#[tokio::test]
 	async fn a_replayed_marked_prefix_asks_the_issuer_for_breakpoints() {
-		use aidash_domain::memory::closing::{ReplayRequest, WireRequest};
-
-		struct Retained(Value);
-		impl InferenceProgressSink for Retained {
-			fn offer(&self, _: InferenceProgress) {}
-			fn replay_request(
-				&self,
-				wire: WireApi,
-				provider: &str,
-				model: &str,
-			) -> Result<Option<ReplayRequest>> {
-				let retained = WireRequest {
-					provider: provider.into(),
-					wire,
-					body: self.0.to_string(),
-					session: Some("run-session".into()),
-				};
-				Ok(retained
-					.append_user(wire, provider, model, "extract facts")?
-					.map(|body| ReplayRequest {
-						body,
-						session: retained.session,
-					}))
-			}
-		}
+		use crate::inference::tests::RetainedRequest;
 
 		// Arrange
 		let (provider, _server, seen, signed) =
@@ -2175,7 +2151,7 @@ mod openrouter {
 			|_| {},
 			async |outside| {
 				provider
-					.infer(outside, step(false), &Retained(captured.clone()))
+					.infer(outside, step(false), &RetainedRequest(captured.clone()))
 					.await
 			},
 		))

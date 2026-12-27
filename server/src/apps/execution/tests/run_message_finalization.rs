@@ -474,22 +474,10 @@ async fn old_worker_cannot_start_tool_invocation_after_input_backfill(
 				])
 				.from_subquery(
 					reinhardt::query::Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_2.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_3.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_4.to_owned()).into()],
-						))
+						.expr(Expr::value(query_bind_1.to_owned()))
+						.expr(Expr::value(query_bind_2.to_owned()))
+						.expr(Expr::value(query_bind_3.to_owned()))
+						.expr(Expr::value(query_bind_4.to_owned()))
 						.expr(Expr::value("acme"))
 						.to_owned(),
 				)

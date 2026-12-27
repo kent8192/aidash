@@ -13,19 +13,63 @@ use aidash_application::{
 use aidash_domain::{
 	Conversation, Message, RunMetadata, Task,
 	generation::requests::Request,
-	provenance::{Content, ContentKind, Journal, Policy, Read as ProvenanceRead},
+	provenance::{Journal, Policy},
 	registry::{EntityRef, bindings::BindingSnapshot},
 };
 use async_trait::async_trait;
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::orm::{Model, execution::convert_values};
 use reinhardt::query::{
-	Alias, ColumnRef, Condition, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query,
+	Alias, ColumnRef, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
+
+async fn source_record<T: crate::database::Record>(
+	access: &mut super::Access,
+	table: &'static str,
+	id: Uuid,
+	thread: Uuid,
+	target: Option<SimpleExpr>,
+) -> Result<Option<T>> {
+	// orm-query-exception: preserve native Record decoding of historical Task outcomes and generation statuses.
+	let mut query = Query::select();
+	query.column(ColumnRef::Asterisk).from(Alias::new(table));
+	if let Some(target) = target {
+		query.and_where(target);
+	}
+	query
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.and_where(Expr::col("thread_id").eq(Expr::value(thread)));
+	crate::database::query_as(&query.to_string(PostgresQueryBuilder))
+		.fetch_optional(&mut **access.tx)
+		.await
+		.map_err(Into::into)
+}
+
+async fn attachment_message_id(
+	access: &mut super::Access,
+	id: Uuid,
+	thread: Uuid,
+) -> Result<Option<Uuid>> {
+	if let Some(message) = access.read_lookups.attachment(id, thread) {
+		return Ok(message);
+	}
+	crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("message_id"))
+			.from(Alias::new("channel_attachments"))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+			.and_where(Expr::col("message_id").is_not_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await
+	.map_err(Into::into)
+}
 
 // Native interactions and regular visibility checks use the same projection.
 // The human request's own Run still goes through the strict execution reader.
@@ -202,67 +246,15 @@ async fn build_scope_journal<S: JournalAccess>(scope: &mut S, run: Uuid) -> Resu
 					.map_err(aidash_application::Error::from)?
 			}
 		};
-		let mut reads = Vec::with_capacity(sources.len());
-		for (thread, kind, id) in sources {
-			let Some(content_kind) = ContentKind::parse(&kind) else {
-				return Ok(Journal {
-					run,
-					gates: Policy::Revoked {
-						check: kind,
-						subject: id.to_string(),
-					},
-					reads: Vec::new(),
-					ledger,
-				});
-			};
-			let content = Content::new(content_kind, id);
-			if ledger.outputs.contains(&content) {
-				reads.push(ProvenanceRead {
-					content,
-					policy: Policy::Allowed,
-					producers: Vec::new(),
-				});
-				continue;
-			}
-			if !ledger.inputs.contains_key(&content) {
-				reads.push(ProvenanceRead {
-					content,
-					policy: Policy::Allowed,
-					producers: Vec::new(),
-				});
-				break;
-			}
-			let policy =
-				aidash_application::authorization::visibility::provenance::evaluate_read_policy(
-					scope, thread, &kind, id,
-				)
-				.await?;
-			let revoked = matches!(policy, Policy::Revoked { .. });
-			let walk_producer = !revoked
-				&& ledger.inputs.get(&content) == Some(&aidash_domain::provenance::Walk::Producer);
-			let mut producers: Vec<Uuid> = if walk_producer {
-				producers_map.get(&(kind, id)).cloned().unwrap_or_default()
-			} else {
-				Vec::new()
-			};
-			if walk_producer && content_kind == ContentKind::Run && !producers.contains(&id) {
-				producers.push(id);
-			}
-			reads.push(ProvenanceRead {
-				content,
-				policy,
-				producers,
-			});
-			if revoked {
-				break;
-			}
-		}
-		Ok(Journal {
+		aidash_application::authorization::visibility::provenance::assemble_journal(
+			scope,
 			run,
 			gates,
-			reads,
 			ledger,
-		})
+			sources,
+			&producers_map,
+		)
+		.await
 	}
 	.await;
 	scope.leave_run(outer);
@@ -533,43 +525,7 @@ impl ReadProvenanceScope for Reads<'_> {
 		if let Some(task) = self.access.read_lookups.task(id, thread) {
 			return Ok(task);
 		}
-		let result: NativeResult<Option<Task>> = async {
-			let this = &mut *self.access;
-			let source: Option<Task> = {
-				let query_bind_1 = id;
-				let query_bind_2 = thread;
-				aidash_server::database::query_as(
-					&Query::select()
-						.column(ColumnRef::Asterisk)
-						.from(Alias::new("tasks"))
-						.and_where(
-							Condition::all()
-								.add(
-									reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id")))
-										.eq(SimpleExpr::CustomWithExpr(
-											"(?)".to_owned(),
-											vec![Expr::value(query_bind_1.to_owned()).into()],
-										)),
-								)
-								.add(
-									reinhardt::query::SimpleExpr::from(Expr::col(Alias::new(
-										"thread_id",
-									)))
-									.eq(SimpleExpr::CustomWithExpr(
-										"(?)".to_owned(),
-										vec![Expr::value(query_bind_2.to_owned()).into()],
-									)),
-								),
-						)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **this.tx)
-				.await?
-			};
-			Ok(source)
-		}
-		.await;
-		result.map_err(Into::into)
+		source_record(self.access, "tasks", id, thread, None).await
 	}
 	async fn source_message(&mut self, id: Uuid, thread: Uuid) -> Result<Option<Message>> {
 		if let Some(row) = self.access.state_source_message(id, thread) {
@@ -578,43 +534,7 @@ impl ReadProvenanceScope for Reads<'_> {
 		if let Some(message) = self.access.read_lookups.message(id, thread) {
 			return Ok(message);
 		}
-		let result: NativeResult<Option<Message>> = async {
-			let this = &mut *self.access;
-			let source: Option<Message> = {
-				let query_bind_1 = id;
-				let query_bind_2 = thread;
-				aidash_server::database::query_as(
-					&Query::select()
-						.column(ColumnRef::Asterisk)
-						.from(Alias::new("messages"))
-						.and_where(
-							Condition::all()
-								.add(
-									reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id")))
-										.eq(SimpleExpr::CustomWithExpr(
-											"(?)".to_owned(),
-											vec![Expr::value(query_bind_1.to_owned()).into()],
-										)),
-								)
-								.add(
-									reinhardt::query::SimpleExpr::from(Expr::col(Alias::new(
-										"thread_id",
-									)))
-									.eq(SimpleExpr::CustomWithExpr(
-										"(?)".to_owned(),
-										vec![Expr::value(query_bind_2.to_owned()).into()],
-									)),
-								),
-						)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **this.tx)
-				.await?
-			};
-			Ok(source)
-		}
-		.await;
-		result.map_err(Into::into)
+		source_record(self.access, "messages", id, thread, None).await
 	}
 	async fn source_attachment_message(
 		&mut self,
@@ -627,24 +547,7 @@ impl ReadProvenanceScope for Reads<'_> {
 				None => Ok(None),
 			};
 		}
-		if let Some(message) = self.access.read_lookups.attachment(id, thread) {
-			return match message {
-				Some(id) => self.source_message(id, thread).await,
-				None => Ok(None),
-			};
-		}
-		let message_id: Option<Uuid> = crate::database::native::query_scalar(
-			&Query::select()
-				.column(Alias::new("message_id"))
-				.from(Alias::new("channel_attachments"))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-				.and_where(Expr::col("message_id").is_not_null())
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut **self.access.tx)
-		.await?;
-		match message_id {
+		match attachment_message_id(self.access, id, thread).await? {
 			Some(id) => self.source_message(id, thread).await,
 			None => Ok(None),
 		}
@@ -663,87 +566,21 @@ impl ReadProvenanceScope for Reads<'_> {
 		if let Some(conversation) = self.access.read_lookups.conversation(id, thread) {
 			return Ok(conversation);
 		}
-		let result: NativeResult<Option<Conversation>> = async {
-			let this = &mut *self.access;
-			let source: Option<crate::domain::Conversation> = {
-				let query_bind_1 = id;
-				let query_bind_2 = thread;
-				aidash_server::database::query_as(
-					&Query::select()
-						.column(ColumnRef::Asterisk)
-						.from(Alias::new("conversations"))
-						.and_where(
-							crate::apps::workspaces::models::Conversation::current_target(
-								Expr::col("target_kind"),
-							),
-						)
-						.and_where(
-							Condition::all()
-								.add(
-									reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id")))
-										.eq(SimpleExpr::CustomWithExpr(
-											"(?)".to_owned(),
-											vec![Expr::value(query_bind_1.to_owned()).into()],
-										)),
-								)
-								.add(
-									reinhardt::query::SimpleExpr::from(Expr::col(Alias::new(
-										"thread_id",
-									)))
-									.eq(SimpleExpr::CustomWithExpr(
-										"(?)".to_owned(),
-										vec![Expr::value(query_bind_2.to_owned()).into()],
-									)),
-								),
-						)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **this.tx)
-				.await?
-			};
-			Ok(source)
-		}
-		.await;
-		result.map_err(Into::into)
+		source_record(
+			self.access,
+			"conversations",
+			id,
+			thread,
+			Some(
+				crate::apps::workspaces::models::Conversation::current_target(Expr::col(
+					"target_kind",
+				)),
+			),
+		)
+		.await
 	}
 	async fn source_generation(&mut self, id: Uuid, thread: Uuid) -> Result<Option<Request>> {
-		let result: NativeResult<Option<Request>> = async {
-			let this = &mut *self.access;
-			let source: Option<crate::generation::Request> = {
-				let query_bind_1 = id;
-				let query_bind_2 = thread;
-				crate::database::query_as(
-					&Query::select()
-						.column(ColumnRef::Asterisk)
-						.from(Alias::new("generation_requests"))
-						.and_where(
-							Condition::all()
-								.add(
-									reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id")))
-										.eq(SimpleExpr::CustomWithExpr(
-											"(?)".to_owned(),
-											vec![Expr::value(query_bind_1.to_owned()).into()],
-										)),
-								)
-								.add(
-									reinhardt::query::SimpleExpr::from(Expr::col(Alias::new(
-										"thread_id",
-									)))
-									.eq(SimpleExpr::CustomWithExpr(
-										"(?)".to_owned(),
-										vec![Expr::value(query_bind_2.to_owned()).into()],
-									)),
-								),
-						)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **this.tx)
-				.await?
-			};
-			Ok(source)
-		}
-		.await;
-		result.map_err(Into::into)
+		source_record(self.access, "generation_requests", id, thread, None).await
 	}
 }
 #[async_trait]
@@ -878,24 +715,7 @@ impl ReadProvenanceScope for NativeReads<'_> {
 		id: Uuid,
 		thread: Uuid,
 	) -> Result<Option<Message>> {
-		if let Some(message) = self.access.read_lookups.attachment(id, thread) {
-			return match message {
-				Some(id) => self.source_message(id, thread).await,
-				None => Ok(None),
-			};
-		}
-		let message_id: Option<Uuid> = crate::database::native::query_scalar(
-			&Query::select()
-				.column(Alias::new("message_id"))
-				.from(Alias::new("channel_attachments"))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-				.and_where(Expr::col("message_id").is_not_null())
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut **self.access.tx)
-		.await?;
-		match message_id {
+		match attachment_message_id(self.access, id, thread).await? {
 			Some(id) => self.source_message(id, thread).await,
 			None => Ok(None),
 		}

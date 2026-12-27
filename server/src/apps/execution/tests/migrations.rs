@@ -40,15 +40,14 @@ use std::{
 use tempfile::TempDir;
 use uuid::Uuid;
 
-/// Historical rollback needs the objects removed or replaced by Issue #243.
-/// Name the independent roots only. migrate_excluding follows their descendants
-/// across apps, so a later migration never runs without its dependencies.
+/// Roots of the Issue #243 cutover. The fixture also omits their descendants
+/// across apps so historical rollbacks see the objects they expect.
 const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0026_remove_legacy_installations"),
 	("marketplace", "0008_remove_compatibility_gate"),
 ];
 
-/// Seed legacy data before both the content-store cutover and Registry pruning.
+/// Exclude the content-store cutover to seed legacy data for its migration test.
 const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0113_content_object_references"),
 	("registry", "0098_prune_definition_fields"),
@@ -2114,7 +2113,6 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 	#[future] fresh_database: MigrationFixture,
 ) {
 	let fixture = fresh_database.await;
-	// The Subnode, provider and Node migrations all follow this change.
 	fixture
 		.migrate_before_goals(&[("execution", "0090_run_created_at")])
 		.await;
@@ -3196,19 +3194,7 @@ async fn budget_notice_delivery_preserves_sent_windows_on_upgrade_and_rollback(
 	// Keep the dependent identity migrations out of both histories so 0113
 	// can be applied and reversed independently.
 	let backfill = ("identity", "0114_policy_revision_backfill");
-	fixture
-		.migrate_before_goals(&[
-			("identity", name),
-			backfill,
-			("identity", "0115_suspension_resume_refusal"),
-			("identity", "0118_mcp_client_sign_in"),
-			("identity", "0119_model_approval_scope"),
-			("identity", "0120_oauth_client_provider"),
-			("identity", "0124_site_signins"),
-			("identity", "0125_site_signins_rls"),
-			("identity", "0126_site_signins_state"),
-		])
-		.await;
+	fixture.migrate_before_goals(&[("identity", name)]).await;
 	fixture.tenant_root("notice-upgrade").await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
 	let id = Uuid::new_v4();
@@ -3271,9 +3257,7 @@ async fn budget_notice_delivery_preserves_sent_windows_on_upgrade_and_rollback(
 		sqlx::query_scalar(&notices).fetch_all(&pool).await.unwrap()
 	};
 
-	fixture
-		.migrate_before_goals(&[backfill, ("identity", "0115_suspension_resume_refusal")])
-		.await;
+	fixture.migrate_before_goals(&[backfill]).await;
 	assert_eq!(read_notices().await, vec![Some(sent_at)]);
 	let pending = Query::insert()
 		.into_table(Alias::new("budget_notices"))
@@ -4784,7 +4768,6 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 	#[future] fresh_database: MigrationFixture,
 ) {
 	let fixture = fresh_database.await;
-	// This also excludes 0068, 0069 and 0074, which change the descriptor contract.
 	fixture
 		.migrate_before_goals(&[("registry", "0065_agent_default_removals")])
 		.await;
@@ -8163,7 +8146,10 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 	let pre = deployment_command_excluding(
 		&db.owner_url,
 		directory,
-		&[("registry", "0138_retire_exposure_budgets_and_unload")],
+		&[
+			("registry", "0138_retire_exposure_budgets_and_unload"),
+			("registry", "0139_prompt_cache_ttl"),
+		],
 	)
 	.arg("migrate")
 	.output()
@@ -11616,35 +11602,9 @@ async fn default_member_policy_upgrade_preserves_authorization_history(
 	// only its declared dependencies, and some identity migrations before it
 	// read tables of other apps they do not name.
 	let fixture = fresh_database.await;
-	let migrations =
-		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
-			.all_migrations()
-			.await
-			.unwrap();
-	let mut later = BTreeSet::from([(
-		"identity".to_owned(),
-		"0067_scratch_member_policy".to_owned(),
-	)]);
-	loop {
-		let known = later.len();
-		for migration in &migrations {
-			if migration
-				.dependencies
-				.iter()
-				.any(|dependency| later.contains(dependency))
-			{
-				later.insert((migration.app_label.clone(), migration.name.clone()));
-			}
-		}
-		if later.len() == known {
-			break;
-		}
-	}
-	let excluded = later
-		.iter()
-		.map(|(app, name)| (app.as_str(), name.as_str()))
-		.collect::<Vec<_>>();
-	fixture.migrate_excluding(&excluded).await;
+	fixture
+		.migrate_excluding(&[("identity", "0067_scratch_member_policy")])
+		.await;
 	let tenant = "member-policy-before-0067";
 	let members = json!({
 		"id": "members",

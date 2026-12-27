@@ -558,9 +558,7 @@ fn conductor_prompts(shared: &Shared) -> Vec<String> {
 
 /// Rows of `sql` (one text column, `$1` bound to `bind`) under deployment scope.
 async fn texts(s: &Scenario, sql: &str, bind: Uuid) -> Vec<String> {
-	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(s.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let rows = sqlx::query_scalar::<_, String>(sql)
@@ -608,9 +606,7 @@ async fn card_messages(s: &Scenario) -> Vec<String> {
 /// Make `run` defer new inputs, as a worker lease that has not fenced its
 /// input ledger does, or take that lease away again.
 async fn defer_inputs(s: &Scenario, run: Uuid, deferred: bool) {
-	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(s.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	// A lease change on a Run with inputs is a worker's write.
@@ -640,9 +636,7 @@ async fn defer_inputs(s: &Scenario, run: Uuid, deferred: bool) {
 
 /// Say whether a worker has fenced the input ledger of the unleased `run`.
 async fn fence_inputs(s: &Scenario, run: Uuid, ready: bool) {
-	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(s.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let changed = sqlx::query("UPDATE task_executions SET ledger_worker_ready = $2 WHERE id = $1")
@@ -2593,9 +2587,7 @@ async fn an_item_moves_only_once_every_lost_call_is_confirmed(
 	.await;
 	let (first, second) = (format!("{old}:lost:1"), format!("{old}:lost:2"));
 	for lost in [&first, &second] {
-		let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
-		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-			.execute(&mut *tx)
+		let mut tx = begin_fixture_deployment(s.runtime.store.pool.fixture_driver())
 			.await
 			.unwrap();
 		let inserted = sqlx::query(
@@ -3301,9 +3293,7 @@ async fn show_assigned_pages(s: &Scenario, run: &Run) {
 		.collect();
 	let mut context = run.context.clone();
 	context.record_accepted_page_images(&images);
-	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(s.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let changed = sqlx::query("UPDATE task_executions SET context = $2 WHERE id = $1")

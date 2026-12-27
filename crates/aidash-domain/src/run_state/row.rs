@@ -264,15 +264,8 @@ impl RawRun {
 	/// Manual retry of a semantic or context pause clears its typed reason and
 	/// retry schedule while retaining the execution state. A pause after a Node
 	/// did not answer clears its retry schedule and count the same way.
-	pub fn resumed_pending(&self) -> crate::Result<Option<Value>> {
-		self.resumed_pending_with_recompaction(None)
-	}
-
 	/// The caller holds the individual Run row lock and has authorized Resume.
-	pub fn resumed_pending_with_recompaction(
-		&self,
-		pause_id: Option<Uuid>,
-	) -> crate::Result<Option<Value>> {
+	pub fn resumed_pending(&self, pause_id: Option<Uuid>) -> crate::Result<Option<Value>> {
 		Ok(self.resume_update(pause_id)?.pending)
 	}
 

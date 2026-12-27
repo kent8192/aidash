@@ -2194,10 +2194,7 @@ impl Runtime {
 					.columns([Alias::new("tenant")])
 					.from_subquery(
 						reinhardt::query::Query::select()
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
-							))
+							.expr(Expr::value(query_bind_1.to_owned()))
 							.to_owned(),
 					)
 					.on_conflict(

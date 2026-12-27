@@ -719,6 +719,27 @@ async fn fence(tx: &mut dyn TransactionExecutor, run: Uuid, token: Uuid) -> Resu
 	}
 }
 
+/// Patch only the admission proof and its rolling-upgrade capability. A
+/// previous worker may already have persisted the requirement during recovery.
+fn main_attempt_marker(attempt: InferenceAttemptId, included: i64) -> SimpleExpr {
+	let required = json!([aidash_domain::run_state::PersistedCapability::MainInference]);
+	SimpleExpr::CustomWithExpr(
+		concat!(
+			"jsonb_set(jsonb_set(pending, '{recovery}', ",
+			"COALESCE(NULLIF(pending->'recovery', 'null'::jsonb), '{}'::jsonb) ",
+			"|| jsonb_build_object('main_inference', ?::jsonb), true), ",
+			"'{requires}', CASE WHEN pending->'requires' @> ?::jsonb THEN pending->'requires' ",
+			"ELSE COALESCE(NULLIF(pending->'requires', 'null'::jsonb), '[]'::jsonb) || ?::jsonb END, true)"
+		)
+		.to_owned(),
+		vec![
+			Expr::value(json!([attempt.0, included])).into(),
+			Expr::value(required.clone()).into(),
+			Expr::value(required).into(),
+		],
+	)
+}
+
 impl crate::store::Store {
 	pub async fn start_inference(
 		&self,
@@ -726,6 +747,17 @@ impl crate::store::Store {
 		run: Uuid,
 		token: Uuid,
 		attempt: InferenceAttemptId,
+	) -> Result<()> {
+		self.start_inference_with_input(scope, run, token, attempt, None)
+			.await
+	}
+	pub(super) async fn start_inference_with_input(
+		&self,
+		scope: &TenancyScope,
+		run: Uuid,
+		token: Uuid,
+		attempt: InferenceAttemptId,
+		included_input_seq: Option<i64>,
 	) -> Result<()> {
 		let store = self.clone();
 		let scope = scope.clone();
@@ -735,6 +767,25 @@ impl crate::store::Store {
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
 						fence(tx.as_mut(), run, token).await?;
+						// A replacement worker can still identify the attempt after the
+						// progress sweeper closes it. Do not copy this field into the live
+						// worker's Run: its ordinary response save consumes it atomically.
+						if let Some(seq) = included_input_seq {
+							let marker = main_attempt_marker(attempt, seq);
+							lock_order::execute_update_for_mode(
+								tx.as_mut(),
+								LockResource::TaskExecutions,
+								vec![LockKey::Uuid(run)],
+								LockMode::NoKeyUpdate,
+								true,
+								|update| {
+									update
+										.value_expr(Alias::new("pending"), marker)
+										.and_where(Expr::col("id").eq(Expr::value(run)));
+								},
+							)
+							.await?;
+						}
 						start(tx.as_mut(), store.deployment.as_str(), run, token, attempt).await
 					})
 					.await

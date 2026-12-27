@@ -408,21 +408,12 @@ fn select_newest_candidate<'a>(
 
 	for &candidate in candidates {
 		let (ts, _) = candidate.order?;
-		match max_ts {
-			None => {
-				max_ts = Some(ts);
-				max_count = 1;
-				best = Some(candidate);
-			}
-			Some(cur) if ts > cur => {
-				max_ts = Some(ts);
-				max_count = 1;
-				best = Some(candidate);
-			}
-			Some(cur) if ts == cur => {
-				max_count += 1;
-			}
-			Some(_) => {}
+		if max_ts.is_none_or(|cur| ts > cur) {
+			max_ts = Some(ts);
+			max_count = 1;
+			best = Some(candidate);
+		} else if max_ts == Some(ts) {
+			max_count += 1;
 		}
 	}
 
