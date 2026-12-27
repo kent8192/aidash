@@ -1419,14 +1419,14 @@ impl Home {
 		self.transition_terminal_with_reason(next, through_seq, None)
 			.await
 	}
-	pub(crate) async fn transition_terminal_with_reason(
+	pub(crate) async fn send_frozen_terminal_transition(
 		&self,
 		next: TaskStatus,
+		revision: i64,
 		through_seq: i64,
 		reason: Option<&str>,
-	) -> Result<Task> {
-		let scope = self.tenancy().await?;
-		let task = self.task().await?;
+		frozen: &FrozenSettlement,
+	) -> Result<Option<Task>> {
 		// A could_not the Agent declared before the Run failed is how its Task
 		// ends, with the Agent's reason (#1848).
 		let declared = self
@@ -1436,7 +1436,44 @@ impl Home {
 			.as_ref()
 			.filter(|cause| cause.kind == aidash_domain::run_state::TerminalKind::CouldNot)
 			.map(|cause| cause.detail.clone());
+		let mut data = json!({
+			"revision":revision,
+			"status":next,
+			"run_id":self.run.id,
+			"keys":[],
+			"through_seq":through_seq
+		});
+		// Only the declared kind crosses the Node boundary (#1848).
+		let reason = reason.or_else(|| {
+			(next == TaskStatus::Failed && declared.is_some())
+				.then(|| aidash_domain::goal::TaskOutcome::CouldNot.as_str())
+		});
+		if let Some(reason) = reason {
+			data["reason"] = json!(reason);
+		}
+		data["key"] = json!(frozen.request_key());
+		frozen.attach(&mut data)?;
+		self.optional_command("run_message_terminal_transition", data)
+			.await
+	}
+	pub(crate) async fn transition_terminal_with_reason(
+		&self,
+		next: TaskStatus,
+		through_seq: i64,
+		reason: Option<&str>,
+	) -> Result<Task> {
+		let scope = self.tenancy().await?;
 		if self.local() {
+			let task = self.task().await?;
+			// A could_not the Agent declared before the Run failed is how its Task
+			// ends, with the Agent's reason (#1848).
+			let declared = self
+				.run
+				.causes
+				.terminal_cause
+				.as_ref()
+				.filter(|cause| cause.kind == aidash_domain::run_state::TerminalKind::CouldNot)
+				.map(|cause| cause.detail.clone());
 			let reason = reason.or_else(|| declared.as_ref().and_then(|detail| detail.as_deref()));
 			let could_not = declared
 				.clone()
@@ -1500,31 +1537,44 @@ impl Home {
 			output.apply_refusal_note();
 			return output.value;
 		}
-		let mut data = json!({
-			"revision":task.revision,
-			"status":next,
-			"run_id":self.run.id,
-			"keys":[],
-			"through_seq":through_seq
-		});
-		// Only the declared kind crosses the Node boundary (#1848).
-		let reason = reason.or_else(|| {
-			(next == TaskStatus::Failed && declared.is_some())
-				.then(|| aidash_domain::goal::TaskOutcome::CouldNot.as_str())
-		});
-		if let Some(reason) = reason {
-			data["reason"] = json!(reason);
-		}
 		let phase = match next {
 			TaskStatus::Completed => RunPhase::Completed,
 			TaskStatus::Failed => RunPhase::Failed,
 			_ => RunPhase::Cancelled,
 		};
+		let task = match self.task().await {
+			Ok(task) => task,
+			Err(error @ Error::ForbiddenBecause(_)) => {
+				let frozen = self
+					.federation
+					.store
+					.pool
+					.atomic(&scope, async |tx| {
+						terminal::frozen_in(tx, self.run.id, phase).await
+					})
+					.await?;
+				if let Some(frozen) = frozen {
+					match self
+						.send_frozen_terminal_transition(next, 0, through_seq, reason, &frozen)
+						.await
+					{
+						Ok(Some(task)) => return Ok(task),
+						Ok(None)
+						| Err(
+							Error::ForbiddenBecause(_)
+							| Error::Unauthorized
+							| Error::RemoteSemantic(_),
+						) => return Err(error),
+						Err(other) => return Err(other),
+					}
+				}
+				return Err(error);
+			}
+			Err(error) => return Err(error),
+		};
 		let frozen = self.freeze(phase, None).await?;
-		data["key"] = json!(frozen.request_key());
-		frozen.attach(&mut data)?;
 		if let Some(task) = self
-			.optional_command("run_message_terminal_transition", data)
+			.send_frozen_terminal_transition(next, task.revision, through_seq, reason, &frozen)
 			.await?
 		{
 			return Ok(task);
@@ -1742,23 +1792,33 @@ impl Home {
 			} else {
 				abandon
 			};
-			let through_seq = self.included_input_seq;
-			let mut data = json!({"run_id":self.run.id,"through_seq":through_seq,"key":key,"completion":completion});
-			// Absent when empty, so an ordinary completion keeps its shape.
-			if !abandon.is_empty() {
-				data["abandon"] = json!(abandon);
-			}
 			let phase = if completion.failed() {
 				RunPhase::Failed
 			} else {
 				RunPhase::Completed
 			};
 			let frozen = self.freeze(phase, Some(completion)).await?;
-			// A completion names its version even when the Home settles alone.
-			data["settlement_version"] = json!(frozen.version);
-			frozen.attach(&mut data)?;
-			self.command("run_message_complete", data).await
+			self.send_frozen_complete(key, completion, abandon, &frozen)
+				.await
 		}
+	}
+	pub(crate) async fn send_frozen_complete(
+		&self,
+		key: &str,
+		completion: &aidash_domain::deliverable::Completion,
+		abandon: &[Uuid],
+		frozen: &FrozenSettlement,
+	) -> Result<aidash_domain::deliverable::Completion> {
+		let through_seq = self.included_input_seq;
+		let mut data = json!({"run_id":self.run.id,"through_seq":through_seq,"key":key,"completion":completion});
+		// Absent when empty, so an ordinary completion keeps its shape.
+		if !abandon.is_empty() {
+			data["abandon"] = json!(abandon);
+		}
+		// A completion names its version even when the Home settles alone.
+		data["settlement_version"] = json!(frozen.version);
+		frozen.attach(&mut data)?;
+		self.command("run_message_complete", data).await
 	}
 	/// Abandon Unassigned children of the Run's Task without completing it.
 	pub async fn abandon_unassigned(&self, parent: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {

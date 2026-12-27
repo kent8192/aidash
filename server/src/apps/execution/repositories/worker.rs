@@ -494,6 +494,82 @@ impl WorkerStep for Step {
 		self.guard = Some(guard);
 		Ok(())
 	}
+	async fn recover_terminal_completion(&mut self, token: Uuid, error: &Error) -> Result<bool> {
+		if self.run.is_local(self.federation.store.deployment.as_str())
+			|| !matches!(
+				error,
+				Error::ForbiddenBecause(_)
+					| Error::RemoteSemantic(aidash_domain::semantic::Failure::Authority)
+			) || self.run.context.is_independent_reading()
+		{
+			return Ok(false);
+		}
+		let Ok(tool) = self.run.state.tool() else {
+			return Ok(false);
+		};
+		if !tool.finalizing {
+			return Ok(false);
+		}
+		let Some(completion) = self.run.context.final_completion.clone() else {
+			return Ok(false);
+		};
+		let phase = if completion.failed() {
+			aidash_domain::RunPhase::Failed
+		} else {
+			aidash_domain::RunPhase::Completed
+		};
+		let scope = self.federation.store.run_tenancy(self.run.id).await?;
+		let frozen = self
+			.federation
+			.store
+			.pool
+			.atomic(&scope, async |tx| {
+				super::settlement::terminal::frozen_in(tx, self.run.id, phase).await
+			})
+			.await?;
+		let Some(frozen) = frozen else {
+			return Ok(false);
+		};
+		let abandon = if self.run.agent_id == aidash_domain::tool::conductor::ID {
+			Vec::new()
+		} else {
+			tool.abandoning.iter().map(|task| task.id).collect()
+		};
+		let home = Home::new(self.federation.clone(), self.run.clone());
+		match home
+			.send_frozen_complete(&self.run.completion_key(), &completion, &abandon, &frozen)
+			.await
+		{
+			Ok(message) => {
+				let impossible = message.failed();
+				self.run.context.final_completion = Some(Box::new(message));
+				self.run.context.final_settlement = Some(Box::new(frozen));
+				self.run.state = if impossible {
+					aidash_domain::RunState::Failed(aidash_domain::run_state::TerminalState {})
+				} else {
+					aidash_domain::RunState::Completed(aidash_domain::run_state::TerminalState {})
+				};
+				self.run.end_from_completion(None);
+				self.run.context.goal_transcript = None;
+				let event = if impossible {
+					aidash_domain::run_state::RunEventKind::Failed
+				} else {
+					aidash_domain::run_state::RunEventKind::Completed
+				};
+				self.federation
+					.store
+					.save_run(&scope, &self.run, token, event)
+					.await?;
+				Ok(true)
+			}
+			Err(
+				NativeError::ForbiddenBecause(_)
+				| NativeError::Unauthorized
+				| NativeError::RemoteSemantic(_),
+			) => Ok(false),
+			Err(other) => Err(other.into()),
+		}
+	}
 	async fn invoke(
 		&mut self,
 		outside: &mut aidash_application::OutsideTx,
@@ -659,6 +735,66 @@ impl FailureScope for Failure {
 	async fn admit(&mut self) -> Result<()> {
 		self.guard = Some(DeliveryGuard::begin(&self.federation, &self.record.metadata).await?);
 		Ok(())
+	}
+	async fn recover_terminal_transition(&mut self, error: &Error) -> Result<Option<TaskStatus>> {
+		if self
+			.record
+			.metadata
+			.is_local(self.federation.store.deployment.as_str())
+			|| !matches!(
+				error,
+				Error::ForbiddenBecause(_)
+					| Error::RemoteSemantic(aidash_domain::semantic::Failure::Authority)
+			) {
+			return Ok(None);
+		}
+		let target = self.record.target.task_status();
+		let phase = match target {
+			TaskStatus::Completed => aidash_domain::RunPhase::Completed,
+			TaskStatus::Failed => aidash_domain::RunPhase::Failed,
+			_ => aidash_domain::RunPhase::Cancelled,
+		};
+		let scope = self
+			.federation
+			.store
+			.run_tenancy(self.record.metadata.id)
+			.await?;
+		let frozen = self
+			.federation
+			.store
+			.pool
+			.atomic(&scope, async |tx| {
+				super::settlement::terminal::frozen_in(tx, self.record.metadata.id, phase).await
+			})
+			.await?;
+		let Some(frozen) = frozen else {
+			return Ok(None);
+		};
+		let through_seq = self
+			.federation
+			.store
+			.run_input_high_watermark(&scope, self.record.metadata.id)
+			.await?;
+		let home = Home::for_delivery(self.federation.clone(), self.record.metadata.clone());
+		match home
+			.send_frozen_terminal_transition(
+				target,
+				0,
+				through_seq,
+				self.record.target.reason(),
+				&frozen,
+			)
+			.await
+		{
+			Ok(Some(task)) => Ok(Some(task.status)),
+			Ok(None)
+			| Err(
+				NativeError::ForbiddenBecause(_)
+				| NativeError::Unauthorized
+				| NativeError::RemoteSemantic(_),
+			) => Ok(None),
+			Err(other) => Err(other.into()),
+		}
 	}
 	async fn deliver_inputs(&mut self) -> Result<()> {
 		self.federation

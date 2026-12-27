@@ -36,9 +36,12 @@ impl Scope<'_> {
 	/// only the activated Run's eligibility before the effect ends its own Task.
 	/// A grant relying on time alone must still meet its deadline at commit.
 	async fn grant_ending_with(&mut self, task: Uuid) -> NativeResult<Option<Uuid>> {
-		let grant = self.access.read_grant.ok_or(crate::Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::NotGranted,
-		))?;
+		let grant = self
+			.access
+			.read_grant
+			.ok_or(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?;
 		let active = Expr::col("task_id")
 			.eq(Expr::value(task))
 			.and(Expr::col("revoked").not())

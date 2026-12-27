@@ -145,6 +145,17 @@ pub fn requested(operation: &str) -> bool {
 			| "memory_amend"
 	)
 }
+pub fn is_terminal_ending(operation: &str, data: &Value) -> bool {
+	match operation {
+		"run_message_complete" => true,
+		"transition" | "run_message_terminal_transition" => data
+			.get("status")
+			.cloned()
+			.and_then(|status| serde_json::from_value::<crate::TaskStatus>(status).ok())
+			.is_some_and(crate::TaskStatus::is_terminal),
+		_ => false,
+	}
+}
 pub fn require_input_key(key: &str, run: Uuid) -> Result<()> {
 	if key.len() > 512
 		|| !(key.starts_with(&format!("human:{run}:"))

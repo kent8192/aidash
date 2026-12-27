@@ -29,7 +29,19 @@ async fn handle_once(
 
 	let node = &admitted.sender.to_string();
 	let (mut access, description) =
-		super::super::description_lease_mode(f, node, input.grant_id, true).await?;
+		match super::super::description_lease_mode(f, node, input.grant_id, true).await {
+			Ok(lease) => lease,
+			Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+			)) if aidash_domain::identity::commands::is_terminal_ending(
+				&input.operation,
+				&input.data,
+			) =>
+			{
+				return reconcile_terminal_replay(f, node, input).await;
+			}
+			Err(error) => return Err(error),
+		};
 	let supplied = (
 		input.causing_event,
 		input.dedup_key.as_deref(),
@@ -285,6 +297,59 @@ async fn handle_once(
 	} else {
 		result
 	};
+	access.finish(result).await
+}
+
+async fn reconcile_terminal_replay(f: &Federation, node: &str, input: &Input) -> Result<Value> {
+	let (mut access, handoff) =
+		super::super::terminal_replay_lease(f, node, input.grant_id, input.admission_id).await?;
+	let result = async {
+		let supplied = (
+			input.causing_event,
+			input.dedup_key.as_deref(),
+			input.trace_id,
+		);
+		if supplied != (None, None, None)
+			&& !handoff.as_ref().is_some_and(|route| {
+				supplied
+					== (
+						route.causing_event,
+						route.dedup_key.as_deref(),
+						route.trace_id,
+					)
+			}) {
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
+		}
+		if let Some(run) = input.data.get("run_id")
+			&& *run != serde_json::json!(input.admission_id)
+		{
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
+		}
+		let metadata = aidash_domain::identity::commands::prepare(&input.operation, &input.data)?;
+		let Some((saved_digest, saved_result)) =
+			crate::apps::identity::repositories::remote_commands::previous_replay(
+				&mut access,
+				input.grant_id,
+				&metadata.request_key,
+			)
+			.await?
+		else {
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+			));
+		};
+		if saved_digest != metadata.digest {
+			return Err(crate::Error::Conflict(
+				"remote command key binds different input".into(),
+			));
+		}
+		Ok(saved_result)
+	}
+	.await;
 	access.finish(result).await
 }
 

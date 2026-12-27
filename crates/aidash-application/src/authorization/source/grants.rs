@@ -686,3 +686,186 @@ pub async fn require_peer<S: SourcePeerScope + ?Sized>(scope: &mut S, node: &str
 	}
 	Ok(())
 }
+
+enum ReplayPass<S> {
+	Dependency(
+		DependencyChecks,
+		Box<aidash_domain::federation::route::Route>,
+		aidash_domain::federation::dependencies::Input,
+	),
+	Ready(
+		S,
+		Option<aidash_domain::federation::execution::node_handoff::NodeHandoff>,
+	),
+}
+
+/// Revalidate current source authority for a read-only replay of an already
+/// committed terminal ending after an activated grant's own ending closed the
+/// grant. Never renews or mutates the grant, Task or binding.
+pub async fn terminal_replay_lease<R: GrantRepository>(
+	repository: &R,
+	node: &str,
+	id: Uuid,
+	admission_id: Uuid,
+) -> Result<(
+	R::Scope,
+	Option<aidash_domain::federation::execution::node_handoff::NodeHandoff>,
+)> {
+	let cache = repository.peer_cache();
+	let deadline = Instant::now() + Duration::from_secs(20);
+	let grant = repository
+		.source_grant(id, node)
+		.await?
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
+	for _ in 0..(aidash_domain::federation::dependencies::LIMIT + 2) {
+		match terminal_replay_pass(repository, &grant, admission_id, &cache).await {
+			Ok(ReplayPass::Ready(scope, handoff)) => return Ok((scope, handoff)),
+			Ok(ReplayPass::Dependency(checks, route, input)) => {
+				let remaining = deadline.saturating_duration_since(Instant::now());
+				if remaining.is_zero() {
+					return Err(unreachable_before_command(input.reference.node()));
+				}
+				let check = repository.check_dependency(&route, &input, remaining).await;
+				let target = route.target.to_string();
+				if !checks.remember(*route, input, check) {
+					return Err(unreachable_before_command(&target));
+				}
+			}
+			Err(error) => return Err(error),
+		}
+	}
+	Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
+}
+
+async fn terminal_replay_pass<R: GrantRepository>(
+	repository: &R,
+	grant: &Grant,
+	admission_id: Uuid,
+	cache: &Arc<GrantPeerCache>,
+) -> Result<ReplayPass<R::Scope>> {
+	let node = &grant.node_id;
+	let id = grant.id;
+	let mut scope = repository.begin_grant(grant).await.map_err(|error| {
+		if matches!(error, Error::Unauthorized) {
+			Error::ForbiddenBecause(ForbiddenReason::NotGranted)
+		} else {
+			error
+		}
+	})?;
+	let mut dependencies = None;
+	let result = async {
+		scope.command_lock(id).await?;
+		let current = scope.current_grant(id).await?;
+		if current.revoked || current.node_id != *node {
+			return Err(Error::ForbiddenBecause(
+				ForbiddenReason::CrossNodeGrantRevoked,
+			));
+		}
+		if current.tenant != grant.tenant
+			|| current.credential_id != grant.credential_id
+			|| current.root_subject != grant.root_subject
+			|| current.task_id != grant.task_id
+			|| current.thread_id != grant.thread_id
+		{
+			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
+		}
+		// Keep pending Node deletion and Task Plan stop fences enforced.
+		let _ = scope.live(current.id).await?;
+		let inspection: Inspection = serde_json::from_value(current.inspection.clone())?;
+		let chain = current.subject_chain.clone();
+		let executor =
+			aidash_domain::agent_subject(node, &inspection.agent.id, &inspection.agent.version);
+		let receiver_only = chain.len() >= 2
+			&& chain.last() == Some(&executor)
+			&& !scope.source_bundle().subjects.contains_key(&executor);
+		let sending = if receiver_only {
+			chain[..chain.len() - 1].to_vec()
+		} else {
+			chain
+		};
+		scope.replace_subjects(sending.clone());
+		let projected = scope
+			.control_task(current.task_id, false)
+			.await?
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
+		if projected.thread_id != current.thread_id {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+		}
+		scope.thread(projected.thread_id).await?;
+		let home = scope.home_address();
+		let revision = Revision::new(&current, projected.revision, &home);
+		let checks = DependencyChecks::new(cache.clone(), revision);
+		scope.set_dependency_checks(Some(checks.clone()));
+		dependencies = Some(checks);
+		let task = scope.task_read(current.task_id).await?;
+		if projected.revision != task.revision
+			|| scope.locked_task(task.id, false).await?.revision != task.revision
+		{
+			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
+		}
+		if !task.status.is_terminal() {
+			return Err(Error::ForbiddenBecause(
+				ForbiddenReason::CrossNodeGrantRevoked,
+			));
+		}
+		let binding = scope
+			.binding(current.id)
+			.await?
+			.ok_or(Error::ForbiddenBecause(
+				ForbiddenReason::CrossNodeGrantRevoked,
+			))?;
+		if !binding.activated {
+			return Err(Error::ForbiddenBecause(
+				ForbiddenReason::CrossNodeGrantRevoked,
+			));
+		}
+		if binding.admission_id != admission_id || binding.task_id != current.task_id {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+		}
+		if task.task_model != inspection.task_model {
+			return Err(Error::Conflict(
+				"Task Model changed after the Remote Grant was prepared".into(),
+			));
+		}
+		if current.admitted_task(&task, Some(&binding))?.is_none() {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
+		}
+		if task.owner.as_deref().is_some_and(|saved| saved != executor) {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+		}
+		if receiver_only {
+			scope.append_subject(executor);
+		}
+		super::authorize(&mut scope, &task, node, &inspection).await?;
+		scope.replace_subjects(sending);
+		scope.remote_semantic_sources(current.id).await?;
+		if !scope.grant_reads_visible(current.id).await? {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::ReadRecheckFailed));
+		}
+		inspection_route(&mut scope, node).await?;
+		let handoff = scope.node_handoff(task.id).await?;
+		Ok(ReplayPass::Ready((), handoff))
+	}
+	.await;
+	if let Some(checks) = dependencies
+		&& let Some((route, input)) = checks.take_missing()
+	{
+		scope.release_probe().await?;
+		return Ok(ReplayPass::Dependency(checks, Box::new(route), input));
+	}
+	match result {
+		Ok(ReplayPass::Ready((), handoff)) => {
+			scope.set_dependency_checks(None);
+			Ok(ReplayPass::Ready(scope, handoff))
+		}
+		Ok(ReplayPass::Dependency(checks, route, input)) => {
+			Ok(ReplayPass::Dependency(checks, route, input))
+		}
+		Err(error) => {
+			scope.finish(Err(error)).await?;
+			Err(Error::Internal(
+				"source scope accepted a rejected terminal replay".into(),
+			))
+		}
+	}
+}
