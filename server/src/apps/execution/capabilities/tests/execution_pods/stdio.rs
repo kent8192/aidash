@@ -78,6 +78,33 @@ async fn attach_plugin(p: &mut Pod) {
 	assert_eq!(status, 200, "{result}");
 }
 
+fn seed_plugin_data(p: &Pod, run: Uuid) {
+	let plugin_name = PluginName::try_from(PLUGIN.to_owned()).unwrap();
+	p.runner.lock().files.insert(
+		format!(
+			"{}/state.json",
+			aidash_domain::agent_plugin::stdio_session::plugin_data(run, &plugin_name)
+		),
+		br#"{"saved":true}"#.to_vec(),
+	);
+}
+
+fn assert_saved_plugin_data(p: &Pod, agent: &str) {
+	let path = format!(
+		"{}/{PLUGIN}",
+		agent_plugin::stdio_session::saved_data_directory(agent)
+	);
+	let state = p.runner.lock();
+	let saved = agent_plugin::stdio_session::unpack_data(&state.files[&path]).unwrap();
+	assert_eq!(
+		saved,
+		vec![PluginFile {
+			path: "state.json".to_owned(),
+			bytes: br#"{"saved":true}"#.to_vec(),
+		}]
+	);
+}
+
 fn serve_notes_plugin(p: &Pod) {
 	p.runner.route("/v2/mcp/start", |_, body| {
 		MockResponse::json(json!({"operation_id":body["operation_id"]}))
@@ -106,9 +133,13 @@ async fn a_run_reuses_its_stdio_session_and_stops_it_at_completion(#[future] pod
 	let mut p = pod.await;
 	attach_plugin(&mut p).await;
 	let run = p.admit_version(VERSION).await;
+	seed_plugin_data(&p, run.id);
 	let discovery = CapabilityWorker::start(&p);
 	let space = p.scratch_space(&run).await;
 	serve_notes_plugin(&p);
+	p.runner.route("/v2/mcp/stop_run", |_, _| {
+		MockResponse::json(json!({"stopped": []}))
+	});
 
 	let alias = model_alias(
 		&PluginName::try_from(PLUGIN.to_owned()).unwrap(),
@@ -198,6 +229,7 @@ async fn a_run_reuses_its_stdio_session_and_stops_it_at_completion(#[future] pod
 	);
 	let stops = p.runner.bodies("/v2/mcp/stop");
 	assert_eq!(stops.len(), 1);
+	assert_saved_plugin_data(&p, &run.agent_id);
 	assert_eq!(stops[0]["operation_id"], start["operation_id"]);
 	assert_eq!(stops[0]["placement"]["task_id"], run.task_id.to_string());
 	p.close().await;
@@ -315,6 +347,46 @@ async fn lose_terminal_save(
 		.release_lease(&TEST_FIXTURE, run.id, recovery)
 		.await
 		.unwrap();
+}
+
+async fn assert_step_released(store: &aidash_server::store::Store, run: Uuid) {
+	use aidash_server::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
+	use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
+	let pool = store.pool.fixture_driver();
+	// The fixture owns a database, with the tables in its default schema.
+	// Count only step transactions, excluding unrelated capability maintenance.
+	tokio::time::timeout(Duration::from_secs(15), async {
+		let held: i64 = sqlx::query_scalar(
+			"SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+			 WHERE a.datname = current_database() AND a.application_name LIKE '%/step'
+			   AND l.granted AND l.relation IN ('authorization_execution'::regclass,
+			       'task_executions'::regclass, 'tasks'::regclass, 'threads'::regclass)",
+		)
+		.fetch_one(pool)
+		.await
+		.unwrap();
+		assert_eq!(held, 0, "worker still holds locks at browser_stop");
+		// Also prove the row exists and can be locked independently of session labels.
+		let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let locked: Uuid = lock_order::scalar_one(
+			&mut tx,
+			LockResource::AuthorizationExecution,
+			vec![LockKey::Uuid(run)],
+			LockMode::Update,
+			Some(NonBlocking::Nowait),
+			Query::select()
+				.column(Alias::new("run_id"))
+				.from(Alias::new("authorization_execution"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run)))
+				.to_owned(),
+		)
+		.await
+		.expect("the step released this Run's authority before browser_stop");
+		tx.commit().await.unwrap();
+		assert_eq!(locked, run);
+	})
+	.await
+	.expect("checking step locks during browser_stop");
 }
 
 fn cookie_state(value: &str) -> Value {
@@ -456,14 +528,7 @@ async fn session_teardown_ends_step_lease_before_runner_stop_and_exports_browser
 	// Run 1: owns BOTH browser + stdio plugin sessions, updates cookie after prior save,
 	// experiences a slow Runner stop with competing lease renewal, and completes normally.
 	let run1 = p.admit_version(VERSION).await;
-	let plugin_name = PluginName::try_from(PLUGIN.to_owned()).unwrap();
-	p.runner.lock().files.insert(
-		format!(
-			"{}/state.json",
-			aidash_domain::agent_plugin::stdio_session::plugin_data(run1.id, &plugin_name)
-		),
-		br#"{"saved":true}"#.to_vec(),
-	);
+	seed_plugin_data(&p, run1.id);
 	p.runner.script([
 		call("browser_snapshot", json!({})),
 		call(&alias, json!({"q": "session note"})),
@@ -472,7 +537,6 @@ async fn session_teardown_ends_step_lease_before_runner_stop_and_exports_browser
 
 	let observer_pool = p.f.store.pool.fixture_driver().clone();
 	let observer_store = p.f.store.clone();
-	let observer_schema1 = p.schema.clone();
 	let rx1 = browser_stop_entered_rx.clone();
 	let expected_run1 = run1.id;
 	let observer1 = tokio::spawn(async move {
@@ -487,26 +551,7 @@ async fn session_teardown_ends_step_lease_before_runner_stop_and_exports_browser
 		let _release = ReleaseOnDrop(Some(release_tx));
 		assert_eq!(stopped_run, expected_run1.to_string());
 		// Assert physical parent authority transaction ended before Runner HTTP send (ADR 0219).
-		let held_locks: i64 = tokio::time::timeout(
-			Duration::from_secs(15),
-			sqlx::query_scalar(
-				"SELECT COUNT(*) FROM pg_locks l \
-				 JOIN pg_class c ON c.oid = l.relation \
-				 JOIN pg_namespace n ON n.oid = c.relnamespace \
-				 WHERE n.nspname = $1 \
-				   AND l.pid <> pg_backend_pid() \
-				   AND c.relname IN ('authorization_execution', 'task_executions', 'tasks', 'threads')",
-			)
-			.bind(&observer_schema1)
-			.fetch_one(&observer_pool),
-		)
-		.await
-		.expect("pg_locks check timed out")
-		.unwrap();
-		assert_eq!(
-			held_locks, 0,
-			"no step authority locks in schema {observer_schema1} may remain open while Runner teardown HTTP is in flight"
-		);
+		assert_step_released(&observer_store, expected_run1).await;
 		let owner: Uuid = tokio::time::timeout(
 			Duration::from_secs(15),
 			sqlx::query_scalar("SELECT owner FROM run_leases WHERE run_id = $1")
@@ -558,16 +603,18 @@ async fn session_teardown_ends_step_lease_before_runner_stop_and_exports_browser
 		saved["cookies"][0]["value"], "updated-during-run",
 		"updated cookie from browser_stop must overwrite prior Saved Site Sign-in"
 	);
+	assert_saved_plugin_data(&p, &run1.agent_id);
 	let not_saved: i64 = sqlx::query_scalar(
-		"SELECT COUNT(*) FROM run_events WHERE run_id = $1 AND kind = 'agent_plugin_data_not_saved'",
+		"SELECT count(*) FROM events WHERE thread_id = $1 AND kind = 'agent_plugin_data_not_saved' AND data->>'plugin' = $2",
 	)
-	.bind(run1.id)
+	.bind(run1.thread_id)
+	.bind(PLUGIN)
 	.fetch_one(p.f.store.pool.fixture_driver())
 	.await
 	.unwrap();
 	assert_eq!(
 		not_saved, 0,
-		"StdioHost::authorize_data must re-authorize cleanly when step lease was released for teardown"
+		"teardown must recheck data access after releasing the step lease"
 	);
 
 	// Restart / extra worker pass performs no duplicate cleanup and preserves updated state.
@@ -630,8 +677,7 @@ async fn session_teardown_ends_step_lease_before_runner_stop_and_exports_browser
 		json!({"role": "assistant", "content": "Attempt completion after revoke."}),
 	]);
 
-	let observer_pool2 = p.f.store.pool.fixture_driver().clone();
-	let observer_schema2 = p.schema.clone();
+	let observer_store2 = p.f.store.clone();
 	let rx2 = browser_stop_entered_rx.clone();
 	let expected_run2 = run2.id;
 	let observer2 = tokio::spawn(async move {
@@ -645,33 +691,18 @@ async fn session_teardown_ends_step_lease_before_runner_stop_and_exports_browser
 		.unwrap();
 		let _release = ReleaseOnDrop(Some(release_tx));
 		assert_eq!(stopped_run, expected_run2.to_string());
-		let held_locks: i64 = tokio::time::timeout(
-			Duration::from_secs(15),
-			sqlx::query_scalar(
-				"SELECT COUNT(*) FROM pg_locks l \
-				 JOIN pg_class c ON c.oid = l.relation \
-				 JOIN pg_namespace n ON n.oid = c.relnamespace \
-				 WHERE n.nspname = $1 \
-				   AND l.pid <> pg_backend_pid() \
-				   AND c.relname IN ('authorization_execution', 'task_executions', 'tasks', 'threads')",
-			)
-			.bind(&observer_schema2)
-			.fetch_one(&observer_pool2),
-		)
-		.await
-		.expect("pg_locks check timed out")
-		.unwrap();
-		assert_eq!(held_locks, 0);
+		assert_step_released(&observer_store2, expected_run2).await;
 		// Competing authority revocation commits immediately without waiting on slow Runner stop.
-		tokio::time::timeout(
+		let revoked = tokio::time::timeout(
 			Duration::from_secs(5),
 			sqlx::query("DELETE FROM authorization_execution WHERE run_id = $1")
 				.bind(expected_run2)
-				.execute(&observer_pool2),
+				.execute(observer_store2.pool.fixture_driver()),
 		)
 		.await
 		.expect("authorization_execution row is not locked during Runner stop")
 		.unwrap();
+		assert_eq!(revoked.rows_affected(), 1);
 	});
 
 	for _ in 0..10 {

@@ -4,13 +4,12 @@
 //!
 //! Validated plugin data is saved on the Run's Task Layer. Older database snapshots
 //! are used until a Task first Folds a layered version for that Agent and plugin.
-use super::{Access, AuthoritySlot, Guard};
+use super::{Access, Guard, session_host::SessionHost};
 use crate::apps::execution::models::agent_plugin_data::AgentPluginData;
-use crate::{apps::registry::repositories::agent_plugins, domain::Run, store::Store};
+use crate::{apps::registry::repositories::agent_plugins, store::Store};
 use aidash_application::{
 	Error, Result,
 	ports::tools::{StdioPluginHost, StdioPod},
-	tenancy::TenancyScope,
 };
 use aidash_domain::agent_plugin::{
 	PluginFile, PluginName,
@@ -22,16 +21,14 @@ use reinhardt::db::orm::Model as _;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use std::sync::Arc;
-use tokio::sync::RwLock;
 use uuid::Uuid;
 
 impl Guard {
 	/// The host of this Run's stdio sessions, reading under the step's authority.
 	pub(crate) fn stdio_host(&self, store: &Store) -> Arc<dyn StdioPluginHost> {
-		Arc::new(StdioHost {
+		Arc::new(SessionHost {
 			store: store.clone(),
-			access: self.access.clone(),
-			authority: self.authority(),
+			remote: self.remote.clone(),
 			run: self.run.clone(),
 			tenancy: self.tenancy.clone(),
 		})
@@ -42,16 +39,7 @@ fn hex(bytes: &[u8]) -> String {
 	bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-struct StdioHost {
-	store: Store,
-	access: Arc<RwLock<AuthoritySlot>>,
-	/// The same lease, for Pod work it runs released.
-	authority: super::WorkerAuthority,
-	run: Run,
-	tenancy: TenancyScope,
-}
-
-impl StdioHost {
+impl SessionHost {
 	/// The bound shell's dispatch checks under the Run's lease: a writable Subnode and
 	/// `tool.invoke` for the Run's principals on the `mcp_stdio` operation
 	/// (capabilities/files.rs `admit`), recorded like any decision.
@@ -111,88 +99,20 @@ impl StdioHost {
 	}
 
 	async fn authorize_data(&self, pod: &StdioPod) -> Result<()> {
-		{
-			let outer = self.access.read().await;
-			if let Ok(lease) = outer.active_ref() {
-				let mut access = Access::under_lease(lease).await?;
-				let result = self.check_data_access(&mut access, pod).await;
-				return Ok(access.finish(result).await?);
-			}
-		}
-		let mut access = if let Some(remote) = &self.authority.remote {
-			crate::authorization::peer::admission::worker_lease(remote, &self.run.metadata())
-				.await?
-				.map(|(access, _)| access)
-				.ok_or(crate::Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::NotGranted,
-				))?
-		} else {
-			super::required_access_for_run(&self.store, &self.run.metadata(), true).await?
-		};
+		let mut access = self.access().await?;
 		let result = self.check_data_access(&mut access, pod).await;
 		Ok(access.finish(result).await?)
 	}
 }
 
 #[async_trait]
-impl StdioPluginHost for StdioHost {
-	// Each read runs in its own short transaction under the Run's lease, committed before any
-	// Pod call.
+impl StdioPluginHost for SessionHost {
 	async fn pod(&self, outside: &mut aidash_application::OutsideTx) -> Result<Option<StdioPod>> {
-		use crate::apps::execution::repositories::operations::{pod_sessions, pods};
-		let tenant = self.access.read().await.identity().tenant.clone();
-		pods::require_app_writable_storage(&self.store, &tenant, self.run.metadata().task_id)
-			.await?;
-		let mut rounds = super::OutsideRounds::default();
-		let attempted = loop {
-			let placed = rounds.take();
-			let attempt = async {
-				let outer = self.access.read().await;
-				let mut access = Access::under_lease(outer.active_ref()?).await?;
-				let result = async {
-					// `register_stdio` writes the Run, which comes before its
-					// Scratch Space (ADR 0256).
-					crate::apps::execution::models::RunInput::hold_run(
-						&mut **access.tx,
-						self.run.id,
-					)
-					.await?;
-					let context = pods::context_under_lease(
-						&self.store,
-						&mut access,
-						&self.run.metadata(),
-						placed.as_ref(),
-						pods::space_refused,
-					)
-					.await?;
-					if let Some(context) = &context {
-						pod_sessions::register_stdio(
-							&mut access,
-							self.run.id,
-							context.scratch_space_id(),
-						)
-						.await?;
-					}
-					Ok(context)
-				}
-				.await;
-				access.finish(result).await
-			}
-			.await;
-			if let std::ops::ControlFlow::Break(attempted) = self
-				.authority
-				.settle_outside(outside, &mut rounds, &self.store, &self.run, None, attempt)
-				.await
-			{
-				break attempted;
-			}
-		};
-		attempted.map_err(Into::into)
+		Ok(self.session_pod(outside).await?)
 	}
 
 	async fn approved(&self) -> Result<bool> {
-		let outer = self.access.read().await;
-		let mut access = Access::under_lease(outer.active_ref()?).await?;
+		let mut access = self.access().await?;
 		let tenant = access.identity.tenant.clone();
 		let result = crate::apps::identity::repositories::catalog_approvals::approved(
 			&mut access.tx,
@@ -209,8 +129,7 @@ impl StdioPluginHost for StdioHost {
 		if !self.store.capabilities.0.admission {
 			return Err(Error::Refused("CAPABILITIES_DISABLED".into()));
 		}
-		let outer = self.access.read().await;
-		let mut access = Access::under_lease(outer.active_ref()?).await?;
+		let mut access = self.access().await?;
 		let result = self.gate(&mut access).await;
 		let tenant = access.identity.tenant.clone();
 		access.finish(result).await?;
@@ -223,8 +142,7 @@ impl StdioPluginHost for StdioHost {
 	}
 
 	async fn plugin_files(&self, digest: &str) -> Result<Vec<PluginFile>> {
-		let outer = self.access.read().await;
-		let mut access = Access::under_lease(outer.active_ref()?).await?;
+		let mut access = self.access().await?;
 		let tenant = access.identity.tenant.clone();
 		let result = agent_plugins::files_of(&mut **access.tx, &tenant, digest)
 			.await
@@ -251,9 +169,8 @@ impl StdioPluginHost for StdioHost {
 		{
 			return Ok(Some(files));
 		}
-		// Read under the Run's lease, after the same checks as a call.
-		let outer = self.access.read().await;
-		let mut access = Access::under_lease(outer.active_ref()?).await?;
+		// Read with the same checks as a call.
+		let mut access = self.access().await?;
 		let tenant = access.identity.tenant.clone();
 		let result = async {
 			self.gate(&mut access).await?;

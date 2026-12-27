@@ -668,7 +668,6 @@ impl FakeRunner {
 			reply(json!({"stopped": []}))
 		});
 		self.route("/v2/python/stop", |_, _| reply(json!({})));
-		self.route("/v2/mcp/stop_run", |_, _| reply(json!({})));
 		self.route("/v2/background/list", |state, _| {
 			let processes: Vec<Value> = state
 				.commands

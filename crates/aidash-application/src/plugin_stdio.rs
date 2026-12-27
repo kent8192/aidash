@@ -797,7 +797,22 @@ async fn prepare_start(
 			pod
 		}
 	};
-	pod.ensure(outside).await?;
+	// Placement can precede the lifecycle worker's first volume observation.
+	// Discovery pins failures for the whole Run. Retry only this pre-send
+	// refusal on the same placement, before restoring files or starting MCP.
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(PREPARE_SECONDS.into());
+	loop {
+		match pod.ensure(outside).await {
+			Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::UnconfirmedLayerVolume,
+				..
+			}) if tokio::time::Instant::now() < deadline => tokio::time::sleep(PREPARE_POLL).await,
+			result => {
+				result?;
+				break;
+			}
+		}
+	}
 	let restore = !state.restored.contains(&server.plugin);
 	let tree = state.host.plugin_files(&server.digest).await?;
 	// Without a saved version the live area stays as it is: a Run's area starts empty, and one
