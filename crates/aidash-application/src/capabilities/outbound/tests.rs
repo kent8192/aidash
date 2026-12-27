@@ -120,10 +120,10 @@ impl OutboundRepository for Repository {
 			output_bytes: 64,
 		}
 	}
-	async fn active_operations(&self) -> Result<Vec<Uuid>> {
+	async fn active_operations(&self, _outside: &mut crate::OutsideTx) -> Result<Vec<Uuid>> {
 		Ok(vec![self.0.lock().unwrap().record.id])
 	}
-	async fn snapshot(&self, id: Uuid) -> Result<Record> {
+	async fn snapshot(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<Record> {
 		let mut state = self.0.lock().unwrap();
 		assert_eq!(id, state.record.id);
 		state.calls.push("snapshot".into());
@@ -188,7 +188,7 @@ impl OutboundRepository for Repository {
 		.await;
 		scope.finish(result).await.map(|_| ())
 	}
-	async fn fail(&self, id: Uuid, message: &str) -> Result<()> {
+	async fn fail(&self, _outside: &mut crate::OutsideTx, id: Uuid, message: &str) -> Result<()> {
 		let mut state = self.0.lock().unwrap();
 		assert_eq!(id, state.record.id);
 		state.calls.push(format!("fail:{message}"));

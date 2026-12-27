@@ -6,6 +6,7 @@
 mod common;
 use aidash_application::ports::execution::ToolSlots;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use aidash_server::{
 	Error,
 	capabilities::{Profile, Runtime},
@@ -379,15 +380,18 @@ impl Batching {
 		let app = common::application(f.clone()).await;
 		let (mut policy, token, task) =
 			common::bootstrap_unassigned(&f, &app, &endpoint, false, true).await;
-		let mut agent = f
-			.registry
-			.get(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"research",
-				"1.0.0",
-			)
-			.await
-			.unwrap();
+		let mut agent = aidash_server::database::test_root(async |outside| {
+			f.registry
+				.get(
+					outside,
+					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+					"research",
+					"1.0.0",
+				)
+				.await
+		})
+		.await
+		.unwrap();
 		agent.version = AGENT_VERSION.into();
 		agent.binding_normalization = None;
 		if deferred {
@@ -395,7 +399,11 @@ impl Batching {
 		}
 		if images {
 			let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-			let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
+			let mut model = aidash_server::database::test_root(async |outside| {
+				f.registry.get(outside, &tenant, "model", "1.0.0").await
+			})
+			.await
+			.unwrap();
 			model.version = AGENT_VERSION.into();
 			model.config["modalities"] = json!(["text", "image"]);
 			model.config["media_routes"] = json!([{
@@ -494,14 +502,14 @@ impl Batching {
 		)
 		.await;
 		assert_eq!(status, 200, "{body}");
-		self.f
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id == task)
-			.unwrap()
+		aidash_server::database::test_root(async |outside| {
+			self.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == task)
+		.unwrap()
 	}
 	/// A task in a fresh Thread, so earlier Runs never grow its context.
 	async fn new_task(&self) -> Uuid {
@@ -565,14 +573,22 @@ async fn complete(f: &Federation, run: Uuid) -> Vec<Step> {
 	};
 	let mut steps = Vec::new();
 	for _ in 0..64 {
-		let before = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+		let before = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run).await
+		})
+		.await
+		.unwrap();
 		if before.phase() == RunPhase::Completed {
 			return steps;
 		}
 		let started = Instant::now();
 		assert!(worker.worker_once().await.unwrap(), "{:?}", before.state);
 		let elapsed = started.elapsed();
-		let after = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+		let after = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run).await
+		})
+		.await
+		.unwrap();
 		assert!(
 			!matches!(
 				after.phase(),
@@ -607,21 +623,24 @@ fn tool_events(run: &Run) -> Vec<(String, String, Value)> {
 
 /// Journal events of one Run, in commit order.
 async fn tool_journal(f: &Federation, run: Uuid) -> Vec<(String, String)> {
-	f.store
-		.events(&TEST_FIXTURE, 0, None, 10_000)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter(|event| {
-			event.kind.starts_with("tool.") && event.data["run_id"] == json!(run.to_string())
-		})
-		.map(|event| {
-			(
-				event.kind,
-				event.data["idempotency_key"].as_str().unwrap().to_owned(),
-			)
-		})
-		.collect()
+	test_root(async |outside| {
+		f.store
+			.events(outside, &TEST_FIXTURE, 0, None, 10_000)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.filter(|event| {
+		event.kind.starts_with("tool.") && event.data["run_id"] == json!(run.to_string())
+	})
+	.map(|event| {
+		(
+			event.kind,
+			event.data["idempotency_key"].as_str().unwrap().to_owned(),
+		)
+	})
+	.collect()
 }
 
 /// One raw invocation journal row of a Run.
@@ -726,7 +745,11 @@ async fn model_response_reads_run_as_one_batch_and_are_adopted_in_call_order(
 	assert!(events[2..].iter().all(|(kind, _)| kind == "tool.completed"));
 	// Observations keep the model's order and provider call IDs; each result
 	// carries its own read receipt rather than a shared batch snapshot.
-	let finished = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let finished = aidash_server::database::test_root(async |outside| {
+		b.f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(finished.phase(), RunPhase::Completed);
 	let observed = tool_events(&finished);
 	assert_eq!(
@@ -808,7 +831,14 @@ async fn batched_reads_share_the_working_area_row(
 	let worker = Harness {
 		federation: b.f.clone(),
 	};
-	while b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap().phase() != RunPhase::ToolCall {
+	while aidash_server::database::test_root(async |outside| {
+		b.f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap()
+	.phase()
+		!= RunPhase::ToolCall
+	{
 		assert!(worker.worker_once().await.unwrap());
 	}
 	// Another reader holds a shared lock on the Working Area row.
@@ -842,7 +872,11 @@ async fn batched_reads_share_the_working_area_row(
 			.unwrap()
 			.unwrap()
 	);
-	let after = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let after = aidash_server::database::test_root(async |outside| {
+		b.f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(after.state.tool().unwrap().cursor, 2);
 	b.close().await;
 }
@@ -924,6 +958,22 @@ async fn lock_batch_row(
 	(holder, pid)
 }
 
+/// The policy revision, read on a task of its own: the worker's root is live on
+/// the test's.
+async fn current_revision(store: &aidash_server::store::Store) -> i64 {
+	let policy = aidash_server::authorization::Authorization {
+		pool: store.pool.clone(),
+	};
+	tokio::spawn(async move {
+		aidash_server::database::test_root(async |outside| policy.snapshot(outside, "acme").await)
+			.await
+	})
+	.await
+	.unwrap()
+	.unwrap()
+	.revision
+}
+
 #[rstest::rstest]
 #[case::policy_busy(true)]
 #[case::revoked_after_drain(false)]
@@ -959,7 +1009,11 @@ async fn a_policy_change_must_wait_for_the_running_batch_and_fence_the_next_one(
 	};
 	let store = &b.f.store;
 	let epoch = loop {
-		let current = store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap();
 		if current.phase() == RunPhase::ToolCall {
 			break current.state.tool().unwrap().response_epoch;
 		}
@@ -970,7 +1024,10 @@ async fn a_policy_change_must_wait_for_the_running_batch_and_fence_the_next_one(
 	let policy = Authorization {
 		pool: store.pool.clone(),
 	};
-	let before = policy.snapshot("acme").await.unwrap();
+	let before =
+		aidash_server::database::test_root(async |outside| policy.snapshot(outside, "acme").await)
+			.await
+			.unwrap();
 	let mut bundle = json!(before.bundle);
 	bundle["policies"].as_array_mut().unwrap().push(json!({
 		"id":"withdraw-tools", "effect":"deny", "subjects":{"any":true},
@@ -1028,10 +1085,7 @@ async fn a_policy_change_must_wait_for_the_running_batch_and_fence_the_next_one(
 			let (status, body) = request.await;
 			assert_eq!(status, 503, "{body}");
 			assert_eq!(body["error"], "POLICY_BUSY");
-			assert_eq!(
-				policy.snapshot("acme").await.unwrap().revision,
-				before.revision
-			);
+			assert_eq!(current_revision(store).await, before.revision);
 			holder.release().await;
 		} else {
 			holder.release().await;
@@ -1039,27 +1093,49 @@ async fn a_policy_change_must_wait_for_the_running_batch_and_fence_the_next_one(
 			assert_eq!(status, 200, "{body}");
 			// Read independently as soon as the change returns, before
 			// joining the worker. Both results must already be adopted.
-			let saved = store.run(&TEST_FIXTURE, run.id).await.unwrap();
+			let (reader, id) = (store.clone(), run.id);
+			let saved = tokio::spawn(async move {
+				aidash_server::database::test_root(async |outside| {
+					reader.run(outside, &TEST_FIXTURE, id).await
+				})
+				.await
+			})
+			.await
+			.unwrap()
+			.unwrap();
 			assert_eq!(saved.state.tool().unwrap().cursor, 2);
 			assert_eq!(tool_events(&saved).len(), 2);
-			assert_eq!(
-				policy.snapshot("acme").await.unwrap().revision,
-				before.revision + 1
-			);
+			assert_eq!(current_revision(store).await, before.revision + 1);
 		}
 	};
 	let (step, ()) = tokio::time::timeout(Duration::from_secs(60), async {
-		tokio::join!(worker.worker_once(), change)
+		// The worker is another process: a transaction of the request must not
+		// count as one that its task holds.
+		let stepping = Harness {
+			federation: b.f.clone(),
+		};
+		tokio::join!(
+			tokio::spawn(async move { stepping.worker_once().await }),
+			change
+		)
 	})
 	.await
 	.expect("the authority wait and both reads must finish");
-	assert!(step.unwrap());
-	let first = store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	assert!(step.unwrap().unwrap());
+	let first = aidash_server::database::test_root(async |outside| {
+		store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(first.state.tool().unwrap().cursor, 2);
 	assert_eq!(first.state.tool().unwrap().batch_end, None);
 
 	assert!(worker.worker_once().await.unwrap());
-	let after = store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let after = aidash_server::database::test_root(async |outside| {
+		store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	let count = if expire {
 		assert_eq!(after.control, aidash_domain::RunControl::Active);
 		4
@@ -1200,7 +1276,11 @@ async fn batch_admission_journals_every_call_with_the_run_and_replays_unchanged(
 		journal.iter().map(|row| &row.input).collect::<Vec<_>>(),
 		inputs.iter().collect::<Vec<_>>()
 	);
-	let stored = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let stored = aidash_server::database::test_root(async |outside| {
+		b.f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(stored.phase(), RunPhase::ToolCall);
 	assert_eq!(stored.state.tool().unwrap().batch_end, Some(2));
 	assert_eq!(stored.revision, run.revision + 1);
@@ -1315,7 +1395,11 @@ async fn rejected_batch_admission_writes_nothing(
 			existing = 1;
 		}
 	}
-	let stored = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let stored = aidash_server::database::test_root(async |outside| {
+		b.f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	let events = tool_journal(&b.f, run.id).await;
 	// Act
 	let result = admit(&b.f.store, &run, worker, &keys, &inputs).await;
@@ -1332,7 +1416,11 @@ async fn rejected_batch_admission_writes_nothing(
 	assert_eq!(journal.len(), existing, "{journal:?}");
 	assert!(journal.iter().all(|row| row.idempotency_key != keys[0]));
 	assert_eq!(tool_journal(&b.f, run.id).await, events);
-	let unchanged = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let unchanged = aidash_server::database::test_root(async |outside| {
+		b.f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(unchanged.revision, stored.revision);
 	assert_eq!(
 		unchanged
@@ -1506,7 +1594,13 @@ async fn tool_batch_latency_benchmark(
 				let (phase, count) = tool_phase(&steps);
 				tool_phases.push(phase);
 				step_counts.push(count);
-				let observed = tool_events(&b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap());
+				let observed = tool_events(
+					&aidash_server::database::test_root(async |outside| {
+						b.f.store.run(outside, &TEST_FIXTURE, run.id).await
+					})
+					.await
+					.unwrap(),
+				);
 				assert_eq!(observed.len(), calls.len());
 			}
 			let workload = format!("{workload} ({label})");
@@ -1690,8 +1784,12 @@ async fn offloaded_result_remains_in_the_journal_without_an_extraction_job(
 					let worker = Harness {
 						federation: b.f.clone(),
 					};
-					while b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap().phase()
-						!= RunPhase::ToolCall
+					while aidash_server::database::test_root(async |outside| {
+						b.f.store.run(outside, &TEST_FIXTURE, run.id).await
+					})
+					.await
+					.unwrap()
+					.phase() != RunPhase::ToolCall
 					{
 						assert!(worker.worker_once().await.unwrap());
 					}
@@ -1699,7 +1797,11 @@ async fn offloaded_result_remains_in_the_journal_without_an_extraction_job(
 						.await
 						.expect("offloading step must finish")
 						.unwrap();
-					let after = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+					let after = aidash_server::database::test_root(async |outside| {
+						b.f.store.run(outside, &TEST_FIXTURE, run.id).await
+					})
+					.await
+					.unwrap();
 					let result = tool_events(&after)
 						.into_iter()
 						.find(|(id, _, _)| id == "large-read")
@@ -1750,7 +1852,11 @@ async fn offloaded_result_remains_in_the_journal_without_an_extraction_job(
 							.any(|job| job["kind"] == "offloaded_range"
 								&& job["run"] == json!(run.id))
 					);
-					let after = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+					let after = aidash_server::database::test_root(async |outside| {
+						b.f.store.run(outside, &TEST_FIXTURE, run.id).await
+					})
+					.await
+					.unwrap();
 					assert_ne!(after.phase(), RunPhase::Failed, "{:?}", after.causes);
 					b.close().await;
 				});
@@ -1809,12 +1915,12 @@ async fn closing_extraction_rebuilds_text_after_an_image_and_a_text_tool(
 
 	let fact = "The image was supplied by Kestrel.";
 	let b = Batching::with_inputs(runtime, scripted_model, 1, &[fact.into()], true).await;
-	let thread =
-		b.f.store
-			.task(&TEST_FIXTURE, b.task)
-			.await
-			.unwrap()
-			.thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		b.f.store.task(outside, &TEST_FIXTURE, b.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	b.enable_hosted_memory(thread).await;
 	let run = b.delegate(b.task).await;
 	let png = include_bytes!("support/media/pixel.png");
@@ -1917,11 +2023,19 @@ const MESSAGE_FACT: &str = "The inspection interval for Kestrel is eleven months
 
 impl Unlearned {
 	async fn new(b: &Batching) -> Self {
-		let task = b.f.store.task(&TEST_FIXTURE, b.task).await.unwrap();
+		let task = aidash_server::database::test_root(async |outside| {
+			b.f.store.task(outside, &TEST_FIXTURE, b.task).await
+		})
+		.await
+		.unwrap();
 		b.enable_hosted_memory(task.thread_id).await;
 		let run = b.delegate(b.task).await;
 		let (read_seq, _) = read_and_close(b, run.id).await;
-		let run = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			b.f.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap();
 		let message = post_memory_source(b, &b.token, task.thread_id, MESSAGE_FACT).await;
 		Self {
 			run,
@@ -2280,7 +2394,14 @@ async fn dreaming_sweep_isolates_provider_dispatch_from_a_sibling_read(
 	}
 	let b = Batching::new(runtime, scripted_model, 1).await;
 	let pool = b.f.store.pool.fixture_driver().clone();
-	let thread = async |id| b.f.store.task(&TEST_FIXTURE, id).await.unwrap().thread_id;
+	let thread = async |id| {
+		aidash_server::database::test_root(async |outside| {
+			b.f.store.task(outside, &TEST_FIXTURE, id).await
+		})
+		.await
+		.unwrap()
+		.thread_id
+	};
 	let a = thread(b.task).await;
 	let second = thread(b.new_task().await).await;
 	let stop = thread(b.new_task().await).await;
@@ -2401,7 +2522,11 @@ async fn closing_extraction_calls_its_model_outside_any_transaction(
 	let fact = "The calibration threshold for Kestrel is 37 millivolts.";
 	let later = "Kestrel is calibrated against the reference cell.";
 	let b = Batching::with_files(runtime, scripted_model, 1, &[fact.to_owned()]).await;
-	let task = b.f.store.task(&TEST_FIXTURE, b.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		b.f.store.task(outside, &TEST_FIXTURE, b.task).await
+	})
+	.await
+	.unwrap();
 	b.enable_hosted_memory(task.thread_id).await;
 	let run = b.delegate(b.task).await;
 	let pool = b.f.store.pool.fixture_driver().clone();
@@ -2807,7 +2932,11 @@ async fn an_answer_that_saw_a_withdrawn_hint_is_asked_for_again(
 ) {
 	let fact = "The calibration threshold for Kestrel is 37 millivolts.";
 	let b = Batching::with_files(runtime, scripted_model, 1, &[fact.to_owned()]).await;
-	let task = b.f.store.task(&TEST_FIXTURE, b.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		b.f.store.task(outside, &TEST_FIXTURE, b.task).await
+	})
+	.await
+	.unwrap();
 	b.enable_hosted_memory(task.thread_id).await;
 	let run = b.delegate(b.task).await;
 	let pool = b.f.store.pool.fixture_driver().clone();
@@ -2969,12 +3098,12 @@ async fn a_stored_part_that_saw_a_withdrawn_hint_answers_again(
 	#[future(awt)] scripted_model: ScriptedModel,
 ) {
 	let b = Batching::new(runtime, scripted_model, 1).await;
-	let thread =
-		b.f.store
-			.task(&TEST_FIXTURE, b.task)
-			.await
-			.unwrap()
-			.thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		b.f.store.task(outside, &TEST_FIXTURE, b.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	b.enable_hosted_memory(thread).await;
 	let pool = b.f.store.pool.fixture_driver().clone();
 	let answer = |facts: &[&str], title: Option<&str>, seen: &str| {
@@ -3145,7 +3274,11 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 	#[future(awt)] scripted_model: ScriptedModel,
 ) {
 	let b = Batching::new(runtime, scripted_model, 1).await;
-	let task = b.f.store.task(&TEST_FIXTURE, b.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		b.f.store.task(outside, &TEST_FIXTURE, b.task).await
+	})
+	.await
+	.unwrap();
 	let duty = b.enable_hosted_memory(task.thread_id).await;
 	let (status, body) = common::get(&b.app, &b.token, &format!("/api/duties/{duty}")).await;
 	assert_eq!(status, 200, "{body}");
@@ -3170,7 +3303,16 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 	.await;
 	assert_eq!(status, 200, "{published}");
 	assert_eq!(published["status"], "published", "{published}");
-	assert!(b.f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+	assert!(
+		aidash_server::database::test_root(async |outside| b
+			.f
+			.store
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
+	);
 
 	let extraction = json!({
 		"facts":[{
@@ -3268,7 +3410,16 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 	assert_eq!(source["kind"], "drive_file", "{source}");
 	assert_eq!(source["file"]["drive_id"], published["version"]["drive_id"]);
 	assert_eq!(source["file"]["version"], published["version"]["version"]);
-	assert!(b.f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+	assert!(
+		aidash_server::database::test_root(async |outside| b
+			.f
+			.store
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
+	);
 
 	// Model usage and episode publication are durable before the worker settles a
 	// claim. Recreate that crash boundary and let the normal sweep reclaim it.
@@ -3440,7 +3591,11 @@ async fn memory_lookup_loads_and_adopts_three_reads_in_one_batch(
 		})
 		.expect("three lookups");
 	assert_eq!(batch.after.state.tool().unwrap().cursor, 3);
-	let finished = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let finished = aidash_server::database::test_root(async |outside| {
+		b.f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	let events = tool_events(&finished);
 	let data = |name: &str| events.iter().find(|(_, op, _)| op == name).unwrap().2["data"].clone();
 	assert_eq!(data("memory_list")["entries"][0]["title"], "Guide");

@@ -7,12 +7,15 @@ pub async fn advance(
 	scope: &mut dyn WorkerStep,
 	token: Uuid,
 ) -> Result<()> {
-	if scope.cancel_scoped(token).await? {
+	if scope.cancel_scoped(outside, token).await? {
 		super::timings::outcome("scoped_cancellation");
 		return Ok(());
 	}
-	if let Err(error) = scope.admit().await {
-		if scope.recover_terminal_completion(token, &error).await? {
+	if let Err(error) = scope.admit(outside).await {
+		if scope
+			.recover_terminal_completion(outside, token, &error)
+			.await?
+		{
 			return Ok(());
 		}
 		return Err(error);

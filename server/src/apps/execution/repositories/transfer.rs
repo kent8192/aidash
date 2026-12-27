@@ -64,6 +64,7 @@ fn logical_record(mut row: NativeRecord, id: Uuid) -> Record {
 }
 
 pub(crate) async fn incoming(
+	outside: &mut aidash_application::OutsideTx,
 	federation: &Federation,
 	node: &NodeName,
 	id: Uuid,
@@ -78,7 +79,7 @@ pub(crate) async fn incoming(
 			.and_where(Expr::col("area_id").is_null())
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(federation.store.pool.in_scope(&scope))
+	.scalar_optional(federation.store.pool.in_scope_with(outside, &scope))
 	.await?;
 	row.map(|data| serde_json::from_value(data["description"].clone()).map_err(Into::into))
 		.transpose()
@@ -102,17 +103,26 @@ impl ReceiverRepository for Repository<'_> {
 		&self.description
 	}
 
-	async fn begin(&self, source: &str) -> Result<Box<dyn ReceiverScope + '_>> {
-		let (mut access, _) = crate::apps::identity::services::remote::delivery_lease(
-			self.federation,
-			source,
-			self.grant,
-		)
-		.await?;
+	async fn begin(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		source: &str,
+	) -> Result<Box<dyn ReceiverScope + '_>> {
+		let (mut access, _) = crate::database::native::Open::lending(outside, async |outside| {
+			crate::apps::identity::services::remote::delivery_lease(
+				outside,
+				self.federation,
+				source,
+				self.grant,
+			)
+			.await
+		})
+		.await?
+		.split();
 		access.set_node(self.node.clone());
 		Ok(Box::new(Scope {
 			store: &self.federation.store,
-			access,
+			access: access.detach(),
 			node: &self.node,
 		}))
 	}

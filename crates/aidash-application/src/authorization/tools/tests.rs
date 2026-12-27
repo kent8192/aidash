@@ -357,7 +357,7 @@ async fn authorize(
 			})
 	});
 	let Some(contract) = contract else {
-		refresh(repository).await?;
+		crate::OutsideTx::test_root(async |outside| refresh(outside, repository).await).await?;
 		return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 	};
 	gate(repository, run, config, call, &contract).await
@@ -567,12 +567,12 @@ impl AgentToolRepository for Repository {
 		self.check("lease")?;
 		Ok(Box::new(Scope(self)))
 	}
-	async fn replace_remote_authority(&self) -> Result<bool> {
+	async fn replace_remote_authority(&self, _outside: &mut crate::OutsideTx) -> Result<bool> {
 		self.record("replace");
 		self.check("replace")?;
 		Ok(self.replace)
 	}
-	async fn grant_output(&self, task: Uuid) -> Result<bool> {
+	async fn grant_output(&self, _outside: &mut crate::OutsideTx, task: Uuid) -> Result<bool> {
 		self.record(format!("grant_output:{task}"));
 		Ok(self.outputs.contains(&task))
 	}
@@ -797,7 +797,9 @@ async fn remote_refresh_precedes_even_a_disabled_tool_flag(
 #[rstest]
 #[tokio::test]
 async fn local_refresh_has_no_authority_io(repository: Repository) {
-	refresh(&repository).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| refresh(outside, &repository).await)
+		.await
+		.unwrap();
 	assert!(repository.calls().is_empty());
 }
 #[rstest]
@@ -1568,12 +1570,14 @@ async fn only_task_delegate_names_another_task_and_its_own_task_keeps_its_contex
 	// No other tool asks the Home about a named Task.
 	let contract = aidash_domain::tool::builtin_contract("task_create").unwrap();
 	assert!(
-		delegated_output(
+		crate::OutsideTx::test_root(async |outside| delegated_output(
+			outside,
 			&repository,
 			&run,
 			&call("task_create", json!({"task_id":id(9)})),
 			&contract
 		)
+		.await)
 		.await
 		.unwrap()
 		.is_none()

@@ -135,7 +135,7 @@ impl Accounts for Scope {
 	fn now(&self) -> DateTime<Utc> {
 		self.state.lock().unwrap().now
 	}
-	async fn identities(&self) -> Result<Vec<Account>> {
+	async fn identities(&self, _outside: &mut crate::OutsideTx) -> Result<Vec<Account>> {
 		let account = self.state.lock().unwrap().account.clone();
 		Ok(if account.disabled_at.is_none() {
 			vec![account]
@@ -143,7 +143,7 @@ impl Accounts for Scope {
 			vec![]
 		})
 	}
-	async fn active(&self) -> Result<Vec<Account>> {
+	async fn active(&self, _outside: &mut crate::OutsideTx) -> Result<Vec<Account>> {
 		Ok(if self.active {
 			vec![self.state.lock().unwrap().account.clone()]
 		} else {
@@ -152,6 +152,7 @@ impl Accounts for Scope {
 	}
 	async fn record_valid(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: Uuid,
 		started: DateTime<Utc>,
 		valid_since: Option<DateTime<Utc>>,
@@ -166,7 +167,12 @@ impl Accounts for Scope {
 		}
 		Ok(())
 	}
-	async fn disable_if_current(&self, _: Uuid, _: Option<DateTime<Utc>>) -> Result<bool> {
+	async fn disable_if_current(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+		_: Option<DateTime<Utc>>,
+	) -> Result<bool> {
 		let mut state = self.state.lock().unwrap();
 		state.trace.push("disable-current".into());
 		if !self.newer_validity {
@@ -174,7 +180,7 @@ impl Accounts for Scope {
 		}
 		Ok(!self.newer_validity)
 	}
-	async fn mark_waiting_disabled(&self, _: Uuid) -> Result<()> {
+	async fn mark_waiting_disabled(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<()> {
 		self.state
 			.lock()
 			.unwrap()
@@ -189,10 +195,10 @@ impl Accounts for Scope {
 struct Recovery(Arc<Mutex<State>>);
 #[async_trait]
 impl StatusRecovery for Recovery {
-	async fn account(&mut self, _: Uuid) -> Result<Account> {
+	async fn account(&mut self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Account> {
 		Ok(self.0.lock().unwrap().account.clone())
 	}
-	async fn waiting(&mut self, _: Uuid) -> Result<Vec<Uuid>> {
+	async fn waiting(&mut self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Vec<Uuid>> {
 		Ok(self.0.lock().unwrap().waiting.clone())
 	}
 	async fn resume_original(&mut self, _: Uuid, run: Uuid) -> Result<bool> {
@@ -200,7 +206,12 @@ impl StatusRecovery for Recovery {
 		state.trace.push(format!("resume:{run}"));
 		Ok(state.permitted.contains(&run))
 	}
-	async fn restore(&mut self, _: Uuid, started: DateTime<Utc>) -> Result<()> {
+	async fn restore(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+		started: DateTime<Utc>,
+	) -> Result<()> {
 		let mut state = self.0.lock().unwrap();
 		state.trace.push("restore".into());
 		state.recorded.push(started);
@@ -226,10 +237,13 @@ async fn slow_lookup_records_its_start_and_does_not_extend_validity(mut scope: S
 	let account = scope.state.lock().unwrap().account.clone();
 	let started = scope.state.lock().unwrap().now;
 	let scope = Arc::new(scope);
-	authority(scope.clone())
-		.account_valid(&account)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		authority(scope.clone())
+			.account_valid(outside, &account)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(scope.state.lock().unwrap().recorded, [started]);
 	assert_eq!(
 		scope.state.lock().unwrap().trace,
@@ -253,7 +267,12 @@ async fn provider_failure_retains_exact_freshness_and_hard_deadlines(
 	let mut account = scope.state.lock().unwrap().account.clone();
 	account.last_valid_at = Some(scope.state.lock().unwrap().now - Duration::seconds(age));
 	let scope = Arc::new(scope);
-	let result = authority(scope.clone()).account_valid(&account).await;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		authority(scope.clone())
+			.account_valid(outside, &account)
+			.await
+	})
+	.await;
 	if unavailable {
 		assert!(matches!(result, Err(Error::IdentityStatusUnavailable)));
 	} else {
@@ -273,7 +292,10 @@ async fn old_issuer_refresh_disables_without_contacting_the_new_provider(scope: 
 	let mut account = scope.state.lock().unwrap().account.clone();
 	account.issuer = "old".into();
 	let scope = Arc::new(scope);
-	authority(scope.clone()).refresh(account).await;
+	crate::OutsideTx::test_root(async |outside| {
+		authority(scope.clone()).refresh(outside, account).await
+	})
+	.await;
 	assert_eq!(
 		scope.state.lock().unwrap().trace,
 		["disable-current", "mark-disabled"]
@@ -311,20 +333,26 @@ async fn an_admitted_stream_frame_does_not_ask_the_origin_again_within_t(mut sco
 	let account = scope.state.lock().unwrap().account.clone();
 	let authority = authority(Arc::new(scope));
 	for _ in 0..3 {
-		authority
-			.account_valid_with(&account, crate::ports::accounts::Recheck::WithinT)
-			.await
-			.unwrap();
+		crate::OutsideTx::test_root(async |outside| {
+			authority
+				.account_valid_with(outside, &account, crate::ports::accounts::Recheck::WithinT)
+				.await
+		})
+		.await
+		.unwrap();
 	}
 	assert_eq!(common.0.load(std::sync::atomic::Ordering::SeqCst), 0);
-	authority.account_valid(&account).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| authority.account_valid(outside, &account).await)
+		.await
+		.unwrap();
 	assert_eq!(common.0.load(std::sync::atomic::Ordering::SeqCst), 1);
 	let mut disabled = account.clone();
 	disabled.disabled_at = Some(Utc::now());
 	assert!(matches!(
-		authority
-			.account_valid_with(&disabled, crate::ports::accounts::Recheck::WithinT)
-			.await,
+		crate::OutsideTx::test_root(async |outside| authority
+			.account_valid_with(outside, &disabled, crate::ports::accounts::Recheck::WithinT)
+			.await)
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended))
 	));
 }
@@ -342,7 +370,9 @@ async fn recovery_rechecks_original_subjects_and_notifies_only_committed_resumes
 	}
 	let id = scope.state.lock().unwrap().account.id;
 	let scope = Arc::new(scope);
-	authority(scope.clone()).resume(id).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| authority(scope.clone()).resume(outside, id).await)
+		.await
+		.unwrap();
 	assert_eq!(
 		scope.state.lock().unwrap().trace,
 		[format!("resume:{revoked}"), format!("resume:{allowed}")]
@@ -356,7 +386,10 @@ async fn a_statusless_issuer_refresh_reads_no_account_status(mut scope: Scope) {
 	scope.statusless = true;
 	let account = scope.state.lock().unwrap().account.clone();
 	let scope = Arc::new(scope);
-	authority(scope.clone()).refresh(account).await;
+	crate::OutsideTx::test_root(async |outside| {
+		authority(scope.clone()).refresh(outside, account).await
+	})
+	.await;
 	assert_eq!(scope.state.lock().unwrap().trace.len(), 0);
 }
 
@@ -372,7 +405,11 @@ async fn restoring_a_disabled_identity_checks_provider_before_the_same_scope_wri
 		(state.account.id, state.now)
 	};
 	let scope = Arc::new(scope);
-	authority(scope.clone()).restore(id).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		authority(scope.clone()).restore(outside, id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		scope.state.lock().unwrap().trace,
 		["lookup:subject", "restore"]
@@ -386,14 +423,19 @@ async fn active_identity_cannot_be_restored_without_a_disabled_state(scope: Scop
 	let id = scope.state.lock().unwrap().account.id;
 	let scope = Arc::new(scope);
 	assert!(
-		matches!(authority(scope.clone()).restore(id).await, Err(Error::Conflict(reason)) if reason == "identity is not disabled for the configured issuer")
+		matches!(crate::OutsideTx::test_root(async |outside|authority(scope.clone()).restore(outside,id).await).await, Err(Error::Conflict(reason)) if reason == "identity is not disabled for the configured issuer")
 	);
 	assert_eq!(scope.state.lock().unwrap().trace.len(), 0);
 }
 
 #[async_trait]
 impl crate::ports::authorization::dashboard::LoginAccounts for Recovery {
-	async fn fulfil_demo_reservations(&mut self, identity: Uuid, email: &str) -> Result<()> {
+	async fn fulfil_demo_reservations(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		identity: Uuid,
+		email: &str,
+	) -> Result<()> {
 		self.0
 			.lock()
 			.unwrap()
@@ -401,7 +443,11 @@ impl crate::ports::authorization::dashboard::LoginAccounts for Recovery {
 			.push(format!("demo:{identity}:{email}"));
 		Ok(())
 	}
-	async fn provision_personal(&mut self, identity: Uuid) -> Result<()> {
+	async fn provision_personal(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		identity: Uuid,
+	) -> Result<()> {
 		self.0
 			.lock()
 			.unwrap()
@@ -409,10 +455,18 @@ impl crate::ports::authorization::dashboard::LoginAccounts for Recovery {
 			.push(format!("personal:{identity}"));
 		Ok(())
 	}
-	async fn find(&mut self, _: &SignIn) -> Result<Option<Account>> {
+	async fn find(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		_: &SignIn,
+	) -> Result<Option<Account>> {
 		Ok(None)
 	}
-	async fn register(&mut self, sign_in: &SignIn) -> Result<Account> {
+	async fn register(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		sign_in: &SignIn,
+	) -> Result<Account> {
 		let mut state = self.0.lock().unwrap();
 		state
 			.trace
@@ -424,7 +478,12 @@ impl crate::ports::authorization::dashboard::LoginAccounts for Recovery {
 struct ExistingLogin(Arc<Mutex<State>>);
 #[async_trait]
 impl crate::ports::authorization::dashboard::LoginAccounts for ExistingLogin {
-	async fn fulfil_demo_reservations(&mut self, identity: Uuid, email: &str) -> Result<()> {
+	async fn fulfil_demo_reservations(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		identity: Uuid,
+		email: &str,
+	) -> Result<()> {
 		self.0
 			.lock()
 			.unwrap()
@@ -432,7 +491,11 @@ impl crate::ports::authorization::dashboard::LoginAccounts for ExistingLogin {
 			.push(format!("demo:{identity}:{email}"));
 		Ok(())
 	}
-	async fn provision_personal(&mut self, identity: Uuid) -> Result<()> {
+	async fn provision_personal(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		identity: Uuid,
+	) -> Result<()> {
 		self.0
 			.lock()
 			.unwrap()
@@ -440,7 +503,11 @@ impl crate::ports::authorization::dashboard::LoginAccounts for ExistingLogin {
 			.push(format!("personal:{identity}"));
 		Ok(())
 	}
-	async fn find(&mut self, sign_in: &SignIn) -> Result<Option<Account>> {
+	async fn find(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		sign_in: &SignIn,
+	) -> Result<Option<Account>> {
 		let mut state = self.0.lock().unwrap();
 		state.trace.push("find".into());
 		Ok(
@@ -448,7 +515,7 @@ impl crate::ports::authorization::dashboard::LoginAccounts for ExistingLogin {
 				.then(|| state.account.clone()),
 		)
 	}
-	async fn register(&mut self, _: &SignIn) -> Result<Account> {
+	async fn register(&mut self, _outside: &mut crate::OutsideTx, _: &SignIn) -> Result<Account> {
 		let mut state = self.0.lock().unwrap();
 		state.trace.push("register".into());
 		Ok(state.account.clone())
@@ -473,9 +540,12 @@ async fn login_provisions_personal_tenants_only_for_enabled_accounts(
 	};
 	let scope = Arc::new(scope);
 	let mut login = ExistingLogin(scope.state.clone());
-	let result = authority(scope.clone())
-		.admit_login(&mut login, &sign_in())
-		.await;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		authority(scope.clone())
+			.admit_login(outside, &mut login, &sign_in())
+			.await
+	})
+	.await;
 	if disabled {
 		assert!(matches!(
 			result,
@@ -519,10 +589,13 @@ async fn login_skips_personal_tenants_when_the_rules_do_not_cover_the_identity(
 		issuer: pool.unwrap_or("issuer").to_owned(),
 		..sign_in()
 	};
-	authority(scope.clone())
-		.admit_login(&mut login, &sign_in)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		authority(scope.clone())
+			.admit_login(outside, &mut login, &sign_in)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		!scope
 			.state
@@ -544,10 +617,13 @@ async fn demo_login(mut scope: Scope, email: Option<&str>) -> Vec<String> {
 		verified_email: email.map(str::to_owned),
 		..sign_in()
 	};
-	authority(scope.clone())
-		.admit_login(&mut login, &sign_in)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		authority(scope.clone())
+			.admit_login(outside, &mut login, &sign_in)
+			.await
+	})
+	.await
+	.unwrap();
 	scope.state.lock().unwrap().trace.clone()
 }
 
@@ -591,10 +667,13 @@ async fn login_does_not_fulfil_demo_reservations_outside_their_conditions(
 		verified_email: email.map(str::to_owned),
 		..sign_in()
 	};
-	authority(scope.clone())
-		.admit_login(&mut login, &sign_in)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		authority(scope.clone())
+			.admit_login(outside, &mut login, &sign_in)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		!scope
 			.state
@@ -621,9 +700,10 @@ async fn a_disabled_account_fulfils_no_demo_reservation(mut scope: Scope) {
 		..sign_in()
 	};
 	assert!(matches!(
-		authority(scope.clone())
-			.admit_login(&mut login, &sign_in)
-			.await,
+		crate::OutsideTx::test_root(async |outside| authority(scope.clone())
+			.admit_login(outside, &mut login, &sign_in)
+			.await)
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended))
 	));
 	assert!(
@@ -653,11 +733,12 @@ async fn removed_binding_refresh_disables_an_inactive_identity(
 	});
 	scope.state.lock().unwrap().account.issuer = "pool-a".into();
 	assert!(
-		authority(Arc::new(scope.clone()))
-			.active()
-			.await
-			.unwrap()
-			.is_empty()
+		crate::OutsideTx::test_root(async |outside| authority(Arc::new(scope.clone()))
+			.active(outside)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
 	);
 	let state = scope.state.lock().unwrap();
 	assert_eq!(state.account.disabled_at.is_some(), !bound);
@@ -682,9 +763,10 @@ async fn removed_binding_login_persists_disable_across_binding_restoration(mut s
 	};
 	let mut login = ExistingLogin(scope.state.clone());
 	assert!(matches!(
-		authority(Arc::new(scope.clone()))
-			.admit_login(&mut login, &sign_in)
-			.await,
+		crate::OutsideTx::test_root(async |outside| authority(Arc::new(scope.clone()))
+			.admit_login(outside, &mut login, &sign_in)
+			.await)
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
 	{
@@ -694,9 +776,10 @@ async fn removed_binding_login_persists_disable_across_binding_restoration(mut s
 	}
 	scope.restrictions = Some([("pool-a".into(), "acme".into())].into());
 	assert!(matches!(
-		authority(Arc::new(scope))
-			.admit_login(&mut login, &sign_in)
-			.await,
+		crate::OutsideTx::test_root(async |outside| authority(Arc::new(scope))
+			.admit_login(outside, &mut login, &sign_in)
+			.await)
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended))
 	));
 }
@@ -711,9 +794,10 @@ async fn removed_binding_unknown_login_never_registers_or_contacts_provider(mut 
 	};
 	let mut login = Recovery(scope.state.clone());
 	assert!(matches!(
-		authority(Arc::new(scope.clone()))
-			.admit_login(&mut login, &sign_in)
-			.await,
+		crate::OutsideTx::test_root(async |outside| authority(Arc::new(scope.clone()))
+			.admit_login(outside, &mut login, &sign_in)
+			.await)
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
 	assert!(scope.state.lock().unwrap().trace.is_empty());
@@ -726,9 +810,10 @@ async fn rejected_login_never_registers_an_account(mut scope: Scope) {
 	let scope = Arc::new(scope);
 	let mut login = Recovery(scope.state.clone());
 	assert!(matches!(
-		authority(scope.clone())
-			.admit_login(&mut login, &sign_in())
-			.await,
+		crate::OutsideTx::test_root(async |outside| authority(scope.clone())
+			.admit_login(outside, &mut login, &sign_in())
+			.await)
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended))
 	));
 	assert_eq!(scope.state.lock().unwrap().trace, ["lookup:subject"]);
@@ -744,9 +829,10 @@ async fn login_cannot_reactivate_a_persisted_disabled_account(scope: Scope) {
 	let scope = Arc::new(scope);
 	let mut login = Recovery(scope.state.clone());
 	assert!(matches!(
-		authority(scope.clone())
-			.admit_login(&mut login, &sign_in())
-			.await,
+		crate::OutsideTx::test_root(async |outside| authority(scope.clone())
+			.admit_login(outside, &mut login, &sign_in())
+			.await)
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended))
 	));
 	assert_eq!(
@@ -765,7 +851,11 @@ impl crate::ports::authorization::dashboard::BackchannelLogout for Recovery {
 		// A valid signed envelope still cannot establish logout semantics.
 		Ok(serde_json::json!({"sub":"subject","jti":"replay","nonce":"login-nonce"}))
 	}
-	async fn revoke(&self, _: &aidash_domain::identity::dashboard::LogoutClaims) -> Result<()> {
+	async fn revoke(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &aidash_domain::identity::dashboard::LogoutClaims,
+	) -> Result<()> {
 		self.0.lock().unwrap().trace.push("revoke".into());
 		Ok(())
 	}
@@ -776,7 +866,7 @@ impl crate::ports::authorization::dashboard::BackchannelLogout for Recovery {
 async fn signed_login_token_cannot_revoke_sessions_through_backchannel(scope: Scope) {
 	let logout = Recovery(scope.state.clone());
 	assert!(
-		matches!(backchannel_logout(&logout, "signed").await, Err(Error::Domain(aidash_domain::Error::Invalid(reason))) if reason == "invalid logout token claims")
+		matches!(crate::OutsideTx::test_root(async |outside|backchannel_logout(outside,&logout, "signed").await).await, Err(Error::Domain(aidash_domain::Error::Invalid(reason))) if reason == "invalid logout token claims")
 	);
 	assert_eq!(scope.state.lock().unwrap().trace, ["verify-signature"]);
 }
@@ -801,10 +891,13 @@ async fn restricted_revocation_ends_older_sessions_without_disabling_work(mut sc
 	scope.state.lock().unwrap().account.issuer = account.issuer.clone();
 	let now = scope.state.lock().unwrap().now;
 	let scope = Arc::new(scope);
-	authority(scope.clone())
-		.account_valid(&account)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		authority(scope.clone())
+			.account_valid(outside, &account)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		scope.state.lock().unwrap().trace,
 		[
@@ -830,7 +923,10 @@ async fn disabled_restricted_account_disables_identity_and_marks_work_at_a_bound
 	scope.state.lock().unwrap().account.issuer = account.issuer.clone();
 	let scope = Arc::new(scope);
 	assert!(matches!(
-		authority(scope.clone()).account_valid(&account).await,
+		crate::OutsideTx::test_root(async |outside| authority(scope.clone())
+			.account_valid(outside, &account)
+			.await)
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended))
 	));
 	assert_eq!(
@@ -848,7 +944,10 @@ async fn removed_binding_disables_even_a_fresh_identity_before_provider_io(mut s
 	account.last_valid_at = Some(scope.state.lock().unwrap().now);
 	let scope = Arc::new(scope);
 	assert!(matches!(
-		authority(scope.clone()).account_valid(&account).await,
+		crate::OutsideTx::test_root(async |outside| authority(scope.clone())
+			.account_valid(outside, &account)
+			.await)
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
 	assert_eq!(
@@ -904,9 +1003,10 @@ async fn stale_authentication_cannot_create_a_session(mut scope: Scope) {
 	let scope = Arc::new(scope);
 	let mut login = Recovery(scope.state.clone());
 	assert!(matches!(
-		authority(scope.clone())
-			.admit_login(&mut login, &sign_in())
-			.await,
+		crate::OutsideTx::test_root(async |outside| authority(scope.clone())
+			.admit_login(outside, &mut login, &sign_in())
+			.await)
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
 	));
 	assert_eq!(scope.state.lock().unwrap().trace, ["lookup:subject"]);

@@ -330,7 +330,10 @@ pub(crate) async fn discard_enrollment(
 	Ok(())
 }
 
-pub(crate) async fn prune(store: &crate::store::Store) -> Result<()> {
+pub(crate) async fn prune(
+	outside: &mut aidash_application::OutsideTx,
+	store: &crate::store::Store,
+) -> Result<()> {
 	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::SemanticMaintenance);
 	let expired = Query::select()
@@ -347,7 +350,7 @@ pub(crate) async fn prune(store: &crate::store::Store) -> Result<()> {
 			.and_where(Expr::col("expires_at").lte(Expr::value(Utc::now())))
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(store.pool.in_scope(&scope))
+	.execute(store.pool.in_scope_with(outside, &scope))
 	.await?;
 	Ok(())
 }

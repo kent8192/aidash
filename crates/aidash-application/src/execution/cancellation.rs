@@ -3,6 +3,7 @@ use crate::{Result, ports::execution::cancellation::ScopedCancellationRepository
 use aidash_domain::{Run, RunControl};
 use uuid::Uuid;
 pub async fn cancel_if_scoped(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ScopedCancellationRepository,
 	run: &Run,
 	token: Uuid,
@@ -10,7 +11,7 @@ pub async fn cancel_if_scoped(
 	if run.control != RunControl::Cancelled {
 		return Ok(false);
 	}
-	if repository.remote_grant(&run.metadata()).await? {
+	if repository.remote_grant(outside, &run.metadata()).await? {
 		repository
 			.save_receiver(
 				&run.cancelled_delivery(),
@@ -20,7 +21,7 @@ pub async fn cancel_if_scoped(
 			.await?;
 		return Ok(true);
 	}
-	if !repository.local_grant(&run.metadata()).await? {
+	if !repository.local_grant(outside, &run.metadata()).await? {
 		return Ok(false);
 	}
 	repository.cancel_local(run, token).await?;

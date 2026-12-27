@@ -603,6 +603,7 @@ impl ExecutionStore for Bench {
 	}
 	async fn wait_events(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: i64,
 		_: &aidash_domain::WaitFilter,
@@ -623,7 +624,13 @@ impl ExecutionStore for Bench {
 			.push((event.as_str().to_owned(), run.clone()));
 		Ok(())
 	}
-	async fn emit(&self, _thread: Option<Uuid>, _kind: &str, _data: Value) -> Result<Event> {
+	async fn emit(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_thread: Option<Uuid>,
+		_kind: &str,
+		_data: Value,
+	) -> Result<Event> {
 		unexpected("ExecutionStore.emit")
 	}
 	async fn start_inference(
@@ -652,7 +659,11 @@ impl ExecutionStore for Bench {
 	) -> Result<()> {
 		unexpected("ExecutionStore.finish_inference")
 	}
-	async fn run_inputs(&self, _run: Uuid) -> Result<Vec<aidash_domain::run_input::RunInput>> {
+	async fn run_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: Uuid,
+	) -> Result<Vec<aidash_domain::run_input::RunInput>> {
 		Ok(self.0.inputs.lock().unwrap().clone())
 	}
 	async fn begin_final_completion(&self, _run: &Run, _token: Uuid) -> Result<bool> {
@@ -747,7 +758,13 @@ impl ExecutionStore for Bench {
 			(saved == key || saved.starts_with(&rounds)) && (open || finished)
 		}))
 	}
-	async fn invocation_unplaced(&self, _: &Run, token: Uuid, key: &str) -> Result<()> {
+	async fn invocation_unplaced(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		token: Uuid,
+		key: &str,
+	) -> Result<()> {
 		assert_eq!(token, self.0.token);
 		let mut journal = self.0.journal.lock().unwrap();
 		let row = journal.get_mut(key).unwrap();
@@ -926,11 +943,16 @@ impl ExecutionStore for Bench {
 	) -> Result<()> {
 		unexpected("ExecutionStore.complete_usage_record")
 	}
-	async fn run_message_has_media(&self, _messages: &[Uuid]) -> Result<bool> {
+	async fn run_message_has_media(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_messages: &[Uuid],
+	) -> Result<bool> {
 		Ok(false)
 	}
 	async fn context_journal(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: Uuid,
 		_from: u64,
 		_through: u64,
@@ -997,7 +1019,12 @@ impl ExecutionHome for Bench {
 	async fn task(&self, _outside: &mut aidash_application::OutsideTx) -> Result<Task> {
 		Ok(self.0.task.clone())
 	}
-	async fn claim(&self, _task: &Task, _agent: &Entry) -> Result<Task> {
+	async fn claim(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_task: &Task,
+		_agent: &Entry,
+	) -> Result<Task> {
 		unexpected("ExecutionHome.claim")
 	}
 	async fn transition(
@@ -1066,10 +1093,21 @@ impl ExecutionHome for Bench {
 	) -> Result<aidash_domain::deliverable::Completion> {
 		unexpected("ExecutionHome.complete")
 	}
-	async fn abandon_unassigned(&self, _parent: Uuid, _ids: &[Uuid]) -> Result<Vec<Uuid>> {
+	async fn abandon_unassigned(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_parent: Uuid,
+		_ids: &[Uuid],
+	) -> Result<Vec<Uuid>> {
 		unexpected("ExecutionHome.abandon_unassigned")
 	}
-	async fn report(&self, key: &str, kind: &str, data: Value) -> Result<()> {
+	async fn report(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		key: &str,
+		kind: &str,
+		data: Value,
+	) -> Result<()> {
 		assert_eq!(kind, "remote.tool.completed");
 		self.0
 			.reports
@@ -1244,7 +1282,7 @@ impl ExecutionAuthority for Bench {
 	async fn recheck_inference(&self) -> Result<()> {
 		unexpected("ExecutionAuthority.recheck_inference")
 	}
-	async fn resume(&self) -> Result<()> {
+	async fn resume(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.lease("authority.resume")?;
 		if self.0.withdrawn.load(SeqCst) {
 			return Err(Error::ForbiddenBecause(
@@ -1263,14 +1301,17 @@ impl ExecutionVisibility for Bench {
 	async fn suspend(&mut self) -> Result<()> {
 		self.lease("visibility.suspend")
 	}
-	async fn resume(&mut self) -> Result<()> {
+	async fn resume(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.lease("visibility.resume")
 	}
-	async fn resume_in_flight(&mut self) -> Result<()> {
+	async fn resume_in_flight(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<()> {
 		if self.0.track_in_flight.load(SeqCst) {
 			self.lease("visibility.resume_in_flight")
 		} else {
-			self.resume().await
+			self.resume(outside).await
 		}
 	}
 }
@@ -1390,12 +1431,17 @@ impl ExecutionEnvironment for Bench {
 	}
 	async fn source_revision(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_source: &ContextSourceHandle,
 		_run: &Run,
 	) -> Result<Option<i64>> {
 		unexpected("ExecutionEnvironment.skill_revision")
 	}
-	async fn cache_scope(&self, _run: &Run) -> Result<aidash_domain::projection::CacheScope> {
+	async fn cache_scope(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+	) -> Result<aidash_domain::projection::CacheScope> {
 		Ok(aidash_domain::projection::CacheScope {
 			tenant: "fixture".into(),
 			key_version: 1,
@@ -1418,16 +1464,32 @@ impl ExecutionEnvironment for Bench {
 		unexpected("ExecutionEnvironment.source_retrieval_key")
 	}
 
-	async fn run_message_limit(&self, _run: &Run) -> Result<usize> {
+	async fn run_message_limit(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+	) -> Result<usize> {
 		Ok(16000)
 	}
-	async fn deliver_run_messages(&self, _run: &Run) -> Result<()> {
+	async fn deliver_run_messages(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn reconcile_run_messages(&self, _run: &Run) -> Result<()> {
+	async fn reconcile_run_messages(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn require_terminal_safe_delivery(&self, _run: &Run) -> Result<()> {
+	async fn require_terminal_safe_delivery(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+	) -> Result<()> {
 		Ok(())
 	}
 	async fn transition_terminal_run_messages(

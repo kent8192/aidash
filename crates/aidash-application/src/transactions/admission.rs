@@ -11,11 +11,12 @@ use aidash_domain::transactions::{
 use serde_json::json;
 
 pub async fn submit(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn AdmissionRepository,
 	manifest: &Manifest,
 	origin: Option<&Origin>,
 ) -> Result<Status> {
-	let mut scope = repository.begin().await?;
+	let mut scope = repository.begin(outside).await?;
 	let stored = submit_in(scope.admission().as_mut(), None, manifest, origin).await?;
 	repository
 		.fault(manifest.id, "coordinator.submit.before")

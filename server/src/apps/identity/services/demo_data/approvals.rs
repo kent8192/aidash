@@ -28,6 +28,7 @@ const ACTOR: &str = "demo-data";
 /// one transaction so that `approve` sees the whole dependency closure. A
 /// version the Tenant has ever approved is left alone, enabled or not.
 pub(super) async fn approve(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	node: &NodeAddress,
 	key: &str,
@@ -37,7 +38,7 @@ pub(super) async fn approve(
 	if wanted.is_empty() {
 		return Ok(());
 	}
-	pool.scoped(&TenancyScope::tenant(tenant)?, async |tx| {
+	pool.scoped_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
 		let mut snapshot = AuthorizationBundle::lock_for_maintenance(&mut **tx, tenant).await?;
 		crate::apps::identity::repositories::nodes::lock_tenant(&mut **tx, tenant).await?;
 		let nodes =

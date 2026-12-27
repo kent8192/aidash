@@ -62,6 +62,7 @@ impl ToolOperations for Operations {
 
 	async fn memory_amend(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &str,
 		edit: &aidash_domain::memory::edit::Amend,
 	) -> Result<Value> {
@@ -82,6 +83,7 @@ impl ToolOperations for Operations {
 	}
 	async fn journal(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: Option<Uuid>,
 		range: Option<(u64, u64)>,
 	) -> Result<Vec<aidash_domain::context::journal_export::JournalLine>> {
@@ -126,6 +128,7 @@ impl ToolOperations for Operations {
 	}
 	async fn connection_call(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		call: &aidash_domain::identity::commands::connections::ConnectionCall,
 	) -> Result<Option<Value>> {
 		if let Some(result) = &self.proxy {
@@ -140,7 +143,7 @@ impl ToolOperations for Operations {
 		}
 	}
 
-	async fn connection_person(&self) -> Result<bool> {
+	async fn connection_person(&self, _outside: &mut crate::OutsideTx) -> Result<bool> {
 		Ok(self.person)
 	}
 
@@ -193,7 +196,13 @@ impl ToolOperations for Operations {
 	) -> Result<Value> {
 		panic!("unexpected tool effect: assign")
 	}
-	async fn set_child_goal(&self, key: &str, id: Uuid, goal: &str) -> Result<()> {
+	async fn set_child_goal(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		key: &str,
+		id: Uuid,
+		goal: &str,
+	) -> Result<()> {
 		self.record("task.goal");
 		assert_eq!(id, self.task.id);
 		self.inputs
@@ -324,6 +333,7 @@ impl ToolOperations for Operations {
 	}
 	async fn memory_lookup(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		request: aidash_domain::memory::lookup::Lookup,
 		_ere: Option<aidash_domain::memory::ere::Ere>,
 	) -> Result<aidash_domain::memory::lookup::Data> {
@@ -337,7 +347,13 @@ impl ToolOperations for Operations {
 			_ => Err(Error::Invalid("private backend content".into())),
 		}
 	}
-	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
+	async fn human_request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		kind: &str,
+		prompt: &str,
+		key: &str,
+	) -> Result<HumanRequest> {
 		self.record("human.request");
 		self.inputs.lock().unwrap().push((
 			key.into(),
@@ -392,6 +408,7 @@ impl ToolOperations for Operations {
 	}
 	async fn connection(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		resource: &str,
 		_call: SecretCall,
 		_key: &str,
@@ -415,6 +432,7 @@ impl ToolOperations for Operations {
 
 	async fn tenant_secret(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		name: &str,
 		endpoint: &str,
 		call: SecretCall,

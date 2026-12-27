@@ -546,9 +546,17 @@ mod lost_reply {
 			assert_eq!(body["code"], "commit_outcome_unknown");
 			assert!(!response.headers.contains_key("retry-after"));
 		}
-		let rows = store.events(&scope, 0, None, 10).await.unwrap();
+		let rows = crate::database::test_root(async |outside| {
+			store.events(outside, &scope, 0, None, 10).await
+		})
+		.await
+		.unwrap();
 		if commit_reached_server && publishes {
-			let event = store.committed_event(&scope, id).await.unwrap();
+			let event = crate::database::test_root(async |outside| {
+				store.committed_event(outside, &scope, id).await
+			})
+			.await
+			.unwrap();
 			assert_eq!(event.data, json!({"key":"original"}));
 			assert_eq!(rows.len(), 1);
 			assert_eq!(rows[0].id, id);

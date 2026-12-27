@@ -4,6 +4,7 @@ use crate::execution_fixtures::{ExecutionFixture, execution};
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::apps::execution::models::HumanRequest;
 use aidash_server::apps::identity::models::AuthorizationExecution;
+use aidash_server::database::test_root;
 use aidash_server::{domain::Run, harness::Harness};
 use reinhardt::db::orm::Model;
 use reinhardt::query::ExprTrait as _;
@@ -24,16 +25,19 @@ async fn claim(execution: &ExecutionFixture) -> Run {
 			.unwrap(),
 		200,
 	);
-	execution
-		.app
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == execution.task)
-		.unwrap()
+	aidash_server::database::test_root(async |outside| {
+		execution
+			.app
+			.runtime
+			.store
+			.runs(outside, &TEST_FIXTURE)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == execution.task)
+	.unwrap()
 }
 
 #[rstest]
@@ -838,12 +842,14 @@ async fn control_rotates_credentials_atomically_and_cancellation_remains_termina
 		422,
 	);
 	assert_eq!(
-		app.runtime
+		aidash_server::database::test_root(async |outside| app
+			.runtime
 			.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.revision,
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		run.revision
 	);
 	let paused = assert_json(
@@ -907,12 +913,14 @@ async fn control_rotates_credentials_atomically_and_cancellation_remains_termina
 			assert_eq!(cancelled["control"], "CANCELLED");
 		}
 	}
-	let events = app
-		.runtime
-		.store
-		.events(&TEST_FIXTURE, 0, Some(run.thread_id), 500)
-		.await
-		.unwrap();
+	let events = test_root(async |outside| {
+		app.runtime
+			.store
+			.events(outside, &TEST_FIXTURE, 0, Some(run.thread_id), 500)
+			.await
+	})
+	.await
+	.unwrap();
 	let actions: Vec<_> = events
 		.iter()
 		.filter(|event| event.kind == "execution.control")
@@ -924,22 +932,26 @@ async fn control_rotates_credentials_atomically_and_cancellation_remains_termina
 	};
 	assert!(harness.worker_once().await.unwrap());
 	assert_eq!(
-		app.runtime
+		aidash_server::database::test_root(async |outside| app
+			.runtime
 			.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"CANCELLED"
 	);
 	assert_eq!(
-		app.runtime
+		aidash_server::database::test_root(async |outside| app
+			.runtime
 			.store
-			.task(&TEST_FIXTURE, run.task_id)
-			.await
-			.unwrap()
-			.status,
+			.task(outside, &TEST_FIXTURE, run.task_id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_server::domain::TaskStatus::Cancelled
 	);
 }
@@ -1015,21 +1027,35 @@ async fn a_worker_leaves_future_run_state_intact_until_the_person_cancels(
 		harness.worker_once().await.unwrap();
 		// Cancelling an unloadable Run records a Failure Delivery, which makes
 		// the state readable again.
-		let saved = execution.app.runtime.store.run(&TEST_FIXTURE, run.id).await;
+		let saved = aidash_server::database::test_root(async |outside| {
+			execution
+				.app
+				.runtime
+				.store
+				.run(outside, &TEST_FIXTURE, run.id)
+				.await
+		})
+		.await;
 		if saved.is_ok_and(|saved| saved.phase().as_str() == "CANCELLED") {
 			break;
 		}
 	}
-	let saved = app.runtime.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let saved = aidash_server::database::test_root(async |outside| {
+		app.runtime.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(saved.phase().as_str(), "CANCELLED");
 	assert_eq!(saved.step, run.step);
 	assert_eq!(
-		app.runtime
+		aidash_server::database::test_root(async |outside| app
+			.runtime
 			.store
-			.task(&TEST_FIXTURE, run.task_id)
-			.await
-			.unwrap()
-			.status,
+			.task(outside, &TEST_FIXTURE, run.task_id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_server::domain::TaskStatus::Cancelled
 	);
 }
@@ -1123,12 +1149,14 @@ async fn human_answers_replay_once_and_enforce_live_read_and_write_authority(
 			.unwrap(),
 		409,
 	);
-	let events = app
-		.runtime
-		.store
-		.events(&TEST_FIXTURE, 0, Some(run.thread_id), 500)
-		.await
-		.unwrap();
+	let events = test_root(async |outside| {
+		app.runtime
+			.store
+			.events(outside, &TEST_FIXTURE, 0, Some(run.thread_id), 500)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		events
 			.iter()
@@ -1205,9 +1233,16 @@ async fn setting_request_writes_only_to_the_named_secret_and_records_the_receipt
 	std::fs::write(&master, "66".repeat(32)).unwrap();
 	std::fs::write(&fingerprint, "setting-request-fixture-fingerprint-key").unwrap();
 	let settings=serde_json::from_value(json!({"fingerprint_key":{"file":fingerprint},"store":{"kind":"postgres","master_key":{"file":master}}})).unwrap();
-	aidash_server::bootstrap::configure_provider_credentials(&mut app.runtime.store, &settings)
+	test_root(async |outside| {
+		aidash_server::bootstrap::configure_provider_credentials(
+			outside,
+			&mut app.runtime.store,
+			&settings,
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	aidash_server::bootstrap::configure_tenant_secrets(
 		&mut app.runtime.store,
 		&settings,
@@ -1218,12 +1253,14 @@ async fn setting_request_writes_only_to_the_named_secret_and_records_the_receipt
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	// Seed a deployment-owned Agent in the disposable Tenant; the public Registry
 	// correctly rejects owner registrations under the aidash prefix.
-	let mut agent = app
-		.runtime
-		.registry
-		.get(&tenant, "research", "1.0.0")
-		.await
-		.unwrap();
+	let mut agent = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.registry
+			.get(outside, &tenant, "research", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	agent.id = "aidash.tenant-configurator".into();
 	agent.version = "1.0.0-setting-fixture".into();
 	sqlx::query(
@@ -1235,12 +1272,14 @@ async fn setting_request_writes_only_to_the_named_secret_and_records_the_receipt
 	.execute(app.runtime.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	let task = app
-		.runtime
-		.store
-		.task(&TEST_FIXTURE, execution.task)
-		.await
-		.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.store
+			.task(outside, &TEST_FIXTURE, execution.task)
+			.await
+	})
+	.await
+	.unwrap();
 	// Only a Tenant Administrator's dashboard session admits the Tenant
 	// Configurator (ADR 0151), so the fixture queues its Run directly.
 	crate::endpoint::approve_agent(&app.runtime, "acme", &agent).await;
@@ -1377,8 +1416,9 @@ async fn setting_request_writes_only_to_the_named_secret_and_records_the_receipt
 	// Simulate a writer that passed authorization just before the decline committed.
 	// It must never replace the pinned value or publish an additional saved receipt.
 	assert!(
-		service
+		test_root(async |outside| service
 			.put_setting(
+				outside,
 				later.id,
 				"acme",
 				"fixture-key",
@@ -1386,8 +1426,9 @@ async fn setting_request_writes_only_to_the_named_secret_and_records_the_receipt
 				String::from("superseded answer").into(),
 				"alice",
 			)
-			.await
-			.is_err()
+			.await)
+		.await
+		.is_err()
 	);
 	assert_eq!(
 		service

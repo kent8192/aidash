@@ -18,8 +18,13 @@ pub(super) type Wanted = (String, BTreeSet<String>);
 /// policy revision and only when something is missing. A subject that already
 /// exists is left as it is, whoever changed it since. Returns `false`, writing
 /// nothing, when the Tenant is deleted: a reviewer's deletion stays in force.
-pub(super) async fn add(pool: &Pool, tenant: &str, wanted: &[Wanted]) -> Result<bool> {
-	pool.scoped(&TenancyScope::tenant(tenant)?, async |tx| {
+pub(super) async fn add(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	tenant: &str,
+	wanted: &[Wanted],
+) -> Result<bool> {
+	pool.scoped_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
 		if tenant_deletions::is_deleted(&mut **tx, tenant).await? {
 			return Ok(false);
 		}
