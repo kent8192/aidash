@@ -1254,10 +1254,15 @@ pub enum Decision {
 ///   of an image-mismatch `JudgmentHold` (`Pending` + `judgment_hold`). Keep
 ///   `false` during phase-1 reader-first rollout until every Journal reader on
 ///   the deployment replays held-item migrations.
+/// - `journal_outer_edges` (ADR 0227 §6) admits `InterventionParked`,
+///   `InterventionResumeAuthorized`, `InterventionHoldCleared`, and scoped
+///   `HoldReleased` fields. Keep `false` during phase-1 reader-first rollout
+///   until every API, Worker, and recovery reader accepts the new shapes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AdmissionPolicy {
 	pub conductor_requests: bool,
 	pub image_hold_recovery: bool,
+	pub journal_outer_edges: bool,
 }
 
 /// The Topology is the last resolved document in state, or the document
@@ -1334,6 +1339,33 @@ pub fn decide_with(
 			if is_image_hold_write {
 				return Err(Refusal::Invalid(
 					"Image-hold recovery is not active for this Deployment yet".into(),
+				));
+			}
+		}
+		if !policy.journal_outer_edges {
+			let is_outer_edge_write = matches!(
+				&event.change,
+				Change::InterventionParked { .. }
+					| Change::InterventionResumeAuthorized { .. }
+					| Change::InterventionHoldCleared { .. }
+			) || matches!(
+				&event.change,
+				Change::HoldReleased {
+					dependency_scope,
+					item,
+					attempt,
+					generation,
+					continuation,
+					..
+				} if dependency_scope.is_some()
+					|| item.is_some()
+					|| attempt.is_some()
+					|| generation.is_some()
+					|| continuation.is_some()
+			);
+			if is_outer_edge_write {
+				return Err(Refusal::Invalid(
+					"Journal outer-edge transitions are not active for this Deployment yet".into(),
 				));
 			}
 		}

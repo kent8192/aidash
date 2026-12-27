@@ -2177,6 +2177,7 @@ async fn dispatch_queue_batch_at(
 	admission::reserve_start(access).await?;
 	let rec = &proposed.items[&item_id];
 	let is_slot_parked = rec.slot_parked;
+	let is_resume_authorized = rec.resume_authorized;
 	let entries = if rec.entries.is_empty() {
 		[rec.entry.clone()].into_iter().collect()
 	} else {
@@ -2231,6 +2232,11 @@ async fn dispatch_queue_batch_at(
 	};
 
 	let started = if let Some(existing_task) = resumed_task {
+		if is_slot_parked && !is_resume_authorized {
+			return Err(Error::Conflict(
+				"Parked item requires Resume authorization before re-admission.".into(),
+			));
+		}
 		let seq = state.state.sequence;
 		let key =
 			format!("readmit:{queue_name}:{item_id}:a{journal_attempts}:{existing_task}:{seq}");
@@ -2253,6 +2259,11 @@ async fn dispatch_queue_batch_at(
 			return Err(Error::Conflict(format!("Readmission refused: {reason}")));
 		}
 		emit_queue_gauges(&sync_queue(state, queue_name)?.state);
+		if !item_eligible_for_activation(state, queue_name, &item_id) {
+			return Err(Error::Conflict(
+				"Work Queue item is not eligible for worker Activation.".into(),
+			));
+		}
 		// A recovery can need a replacement Participant. Rebind it with
 		// the original Item Task and attempt before committing the slot.
 		if was_recovery {
@@ -6548,16 +6559,13 @@ fn classify_outcome(completion: &Completion) -> ItemOutcome {
 					),
 				}
 			}
-			ExternalAgentSignal::AllowanceExhausted {
-				profile,
-				resets_at,
-				reason,
-				..
-			} => ItemOutcome::AcpAllowanceExhausted {
-				profile: profile.clone(),
-				resets_at: *resets_at,
-				reason: reason.clone(),
-			},
+			ExternalAgentSignal::AllowanceExhausted { reason, .. } => {
+				ItemOutcome::TransientFailure {
+					error: format!(
+						"External Agent allowance exhausted without a typed WaitingState::ExternalAgentAllowance transition: {reason}"
+					),
+				}
+			}
 			ExternalAgentSignal::RateLimited {
 				retry_after,
 				reason,
@@ -6637,13 +6645,210 @@ pub(crate) fn allowance_outage_outcome(
 
 /// True only when the item actively holds a Work Queue slot and is eligible for
 /// worker Activation (ADR 0226 §4 Prop 4, ADR 0227 §6).
-#[allow(dead_code)]
 pub(crate) fn item_eligible_for_activation(state: &Saved, queue: &str, item: &str) -> bool {
 	state
 		.state
 		.queues
 		.get(queue)
 		.is_some_and(|q| !q.state.is_ineligible_for_activation(item))
+}
+
+fn outer_edges_policy(store: &Store) -> aidash_domain::topology::journal::AdmissionPolicy {
+	aidash_domain::topology::journal::AdmissionPolicy {
+		conductor_requests: store.conductor_requests_enabled(),
+		image_hold_recovery: store.image_hold_recovery_enabled(),
+		journal_outer_edges: store.journal_outer_edges_enabled(),
+	}
+}
+
+async fn latest_run_for_task(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	task_id: Uuid,
+) -> Result<Option<Run>> {
+	let run_id: Option<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
+			.order_by(Alias::new("created_at"), reinhardt::query::Order::Desc)
+			.order_by(Alias::new("id"), reinhardt::query::Order::Desc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	match run_id {
+		Some(id) => RunInput::read_run(&mut *tx, id).await.map(Some),
+		None => Ok(None),
+	}
+}
+
+/// Intervention transition delivered by the Card Writer before locking
+/// `card_intervention_requests` (preserving ADR 0256 lock order:
+/// CardHeads -> TaskExecutions -> SubnodeJournalEvents -> CardInterventionRequests).
+pub(crate) struct CardInterventionTransition {
+	pub(crate) run_id: Uuid,
+	pub(crate) intervention_id: Uuid,
+	pub(crate) generation: i64,
+	pub(crate) kind: Option<aidash_domain::intervention::Kind>,
+	pub(crate) change_kind: String,
+	pub(crate) reason: String,
+}
+
+fn queue_item_for_run(state: &Saved, run_id: Uuid, task_id: Uuid) -> Option<(String, String)> {
+	for (queue_name, q) in &state.state.queues {
+		for (item_id, item) in &q.state.items {
+			if item.status.is_terminal() {
+				continue;
+			}
+			let matches_attempt = q
+				.attempts
+				.get(item_id)
+				.and_then(|m| m.get(&item.attempts))
+				.is_some_and(|attempt| attempt.runs.contains_key(&run_id));
+			if matches_attempt || item.child_task_id == Some(task_id) {
+				return Some((queue_name.clone(), item_id.clone()));
+			}
+		}
+	}
+	None
+}
+
+/// Lifts the separate Intervention queue hold without cancelling pending items (ADR 0227 §6).
+pub(crate) async fn clear_intervention_hold_in_tx(
+	store: &Store,
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	state: &mut Saved,
+	queue_name: &str,
+	reason: String,
+) -> Result<()> {
+	if !store.journal_outer_edges_enabled() {
+		return Ok(());
+	}
+	let seq = state.state.sequence;
+	state
+		.change_in_with_policy(
+			store,
+			tx,
+			JournalChange::InterventionHoldCleared {
+				queue: queue_name.to_owned(),
+				reason,
+			},
+			format!("intervention-hold-cleared:{queue_name}:{seq}"),
+			outer_edges_policy(store),
+		)
+		.await?;
+	let q = sync_queue(state, queue_name)?;
+	emit_queue_gauges(&q.state);
+	Ok(())
+}
+
+/// Synchronizes persisted Run Intervention transitions from the Card Writer into
+/// the Subnode Journal: parks safely fenced running items, records distinct
+/// Resume authorization on resolved Interventions, and clears the separate
+/// Intervention queue hold once no blocking system Intervention remains.
+pub(crate) async fn sync_card_interventions_in_tx(
+	store: &Store,
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	card: Uuid,
+	transitions: &[CardInterventionTransition],
+) -> Result<()> {
+	if !store.journal_outer_edges_enabled() || transitions.is_empty() {
+		return Ok(());
+	}
+	let Some(mut state) = super::journal::read(&mut *tx, card).await? else {
+		return Ok(());
+	};
+	let mut changed = false;
+	for tr in transitions {
+		let run = match RunInput::read_run(&mut *tx, tr.run_id).await {
+			Ok(run) => run,
+			Err(Error::NotFound(_)) => continue,
+			Err(err) => return Err(err),
+		};
+		let Some((queue_name, item_id)) = queue_item_for_run(&state, tr.run_id, run.task_id) else {
+			continue;
+		};
+		let Some(item_snapshot) = state
+			.state
+			.queues
+			.get(&queue_name)
+			.and_then(|q| q.state.items.get(&item_id))
+			.cloned()
+		else {
+			continue;
+		};
+		if tr.change_kind == "open" {
+			let Some(kind) = tr.kind else {
+				continue;
+			};
+			if item_snapshot.status == QueueItemStatus::Running
+				&& (item_snapshot.parked_intervention_id != Some(tr.intervention_id)
+					|| item_snapshot.parked_intervention_generation != Some(tr.generation))
+			{
+				let _ = park_paused_item_in_tx(
+					store,
+					&mut *tx,
+					&mut state,
+					&queue_name,
+					&item_id,
+					&run,
+					tr.intervention_id,
+					tr.generation,
+					kind,
+					tr.reason.clone(),
+					run.lease_owner.is_none(),
+				)
+				.await?;
+				changed = true;
+			}
+		} else if tr.change_kind == "resolved" {
+			if item_snapshot.parked_intervention_id == Some(tr.intervention_id)
+				&& item_snapshot.parked_intervention_generation == Some(tr.generation)
+				&& (!item_snapshot.slot_parked || !item_snapshot.resume_authorized)
+			{
+				authorize_paused_item_resume_in_tx(
+					store,
+					&mut *tx,
+					&mut state,
+					&queue_name,
+					&item_id,
+					tr.intervention_id,
+					tr.generation,
+				)
+				.await?;
+				changed = true;
+			}
+			let should_clear = state.state.queues.get(&queue_name).is_some_and(|q| {
+				q.state.intervention_hold.held
+					&& !q.state.items.values().any(|i| {
+						!i.status.is_terminal()
+							&& i.parked_intervention_id.is_some()
+							&& i.parked_intervention_kind.is_some_and(
+								aidash_domain::topology::work_queue::InterventionHold::counts_toward_hold,
+							) && (!i.slot_parked || !i.resume_authorized)
+					})
+			});
+			if should_clear {
+				clear_intervention_hold_in_tx(
+					store,
+					&mut *tx,
+					&mut state,
+					&queue_name,
+					format!(
+						"Intervention {} resolved without cancellation",
+						tr.intervention_id
+					),
+				)
+				.await?;
+				changed = true;
+			}
+		}
+	}
+	if changed {
+		persist_state_in_tx(&mut *tx, card, &mut state).await?;
+	}
+	Ok(())
 }
 
 async fn has_pending_external_operation(
@@ -6707,7 +6912,7 @@ async fn has_pending_external_operation(
 /// ONLY when all four ADR 0227 §6 safety invariants hold. Otherwise keeps the
 /// slot occupied while still surfacing the Intervention and feeding the
 /// separate system Intervention queue hold.
-#[allow(dead_code, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn park_paused_item_in_tx(
 	store: &Store,
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
@@ -6721,6 +6926,9 @@ pub(crate) async fn park_paused_item_in_tx(
 	reason: String,
 	side_effects_fenced: bool,
 ) -> Result<bool> {
+	if !store.journal_outer_edges_enabled() {
+		return Ok(false);
+	}
 	let item = state
 		.state
 		.queues
@@ -6753,7 +6961,7 @@ pub(crate) async fn park_paused_item_in_tx(
 	))?;
 	let seq = state.state.sequence;
 	state
-		.change_in(
+		.change_in_with_policy(
 			store,
 			tx,
 			JournalChange::InterventionParked {
@@ -6768,6 +6976,7 @@ pub(crate) async fn park_paused_item_in_tx(
 				safety,
 			},
 			format!("intervention-park:{queue_name}:{item_id}:g{generation}:{seq}"),
+			outer_edges_policy(store),
 		)
 		.await?;
 	let q = sync_queue(state, queue_name)?;
@@ -6780,7 +6989,7 @@ pub(crate) async fn park_paused_item_in_tx(
 
 /// Records human Resume authorization for a parked item without allocating a
 /// slot or activating the worker (ADR 0227 §6, ADR 0226 §4 Prop 4).
-#[allow(dead_code, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn authorize_paused_item_resume_in_tx(
 	store: &Store,
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
@@ -6790,6 +6999,9 @@ pub(crate) async fn authorize_paused_item_resume_in_tx(
 	intervention_id: Uuid,
 	generation: i64,
 ) -> Result<()> {
+	if !store.journal_outer_edges_enabled() {
+		return Ok(());
+	}
 	let item = state
 		.state
 		.queues
@@ -6802,7 +7014,7 @@ pub(crate) async fn authorize_paused_item_resume_in_tx(
 	))?;
 	let seq = state.state.sequence;
 	state
-		.change_in(
+		.change_in_with_policy(
 			store,
 			tx,
 			JournalChange::InterventionResumeAuthorized {
@@ -6814,6 +7026,7 @@ pub(crate) async fn authorize_paused_item_resume_in_tx(
 				generation,
 			},
 			format!("intervention-resume-auth:{queue_name}:{item_id}:g{generation}:{seq}"),
+			outer_edges_policy(store),
 		)
 		.await?;
 	let q = sync_queue(state, queue_name)?;
@@ -6823,7 +7036,7 @@ pub(crate) async fn authorize_paused_item_resume_in_tx(
 
 /// Releases a single item from a scoped ACP `SharedOutageHold`, preserving
 /// ADR 0187 reset-vs-new-Task-input continuation semantics.
-#[allow(dead_code, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn release_acp_outage_in_tx(
 	store: &Store,
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
@@ -6835,9 +7048,12 @@ pub(crate) async fn release_acp_outage_in_tx(
 	generation: u64,
 	continuation: aidash_domain::topology::work_queue::OutageContinuation,
 ) -> Result<()> {
+	if !store.journal_outer_edges_enabled() {
+		return Ok(());
+	}
 	let seq = state.state.sequence;
 	state
-		.change_in(
+		.change_in_with_policy(
 			store,
 			tx,
 			JournalChange::HoldReleased {
@@ -6850,6 +7066,7 @@ pub(crate) async fn release_acp_outage_in_tx(
 				continuation: Some(continuation),
 			},
 			format!("hold-released:{queue_name}:{item_id}:a{attempt}:g{generation}:{seq}"),
+			outer_edges_policy(store),
 		)
 		.await?;
 	let q = sync_queue(state, queue_name)?;
@@ -7584,7 +7801,33 @@ async fn settle_in_tx_inner(
 			return Ok(());
 		}
 		state.runtime.last_change_at = Some(Utc::now());
-		let outcome = classify_outcome(completion);
+		let mut outcome = classify_outcome(completion);
+		if let Some(
+			signal @ ExternalAgentSignal::AllowanceExhausted {
+				profile, reason, ..
+			},
+		) = completion.external_agent_signal.as_ref()
+			&& signal.recovery() != SignalRecovery::Reconcile
+			&& let Some(run_id) = state
+				.runtime
+				.queues
+				.get(&queue_name)
+				.and_then(|q| q.executions.get(&item_id))
+				.and_then(|e| e.participants.get(&participant_name))
+				.and_then(|p| p.run)
+		{
+			match RunInput::read_run(&mut **tx, run_id).await {
+				Ok(run) => {
+					if let Some(typed) =
+						allowance_outage_outcome(profile.clone(), &run.state, reason.clone())
+					{
+						outcome = typed;
+					}
+				}
+				Err(Error::NotFound(_)) => {}
+				Err(err) => return Err(err),
+			}
+		}
 
 		if completion.failed() {
 			let cancelled = task.status == TaskStatus::Cancelled
@@ -8263,6 +8506,25 @@ async fn settle_in_tx_inner(
 
 	// Case B: The Item Task (`child_task_id`) itself completed or failed (via Judge/Fold/Cancel).
 	let mut outcome = classify_outcome(completion);
+	if let Some(
+		signal @ ExternalAgentSignal::AllowanceExhausted {
+			profile, reason, ..
+		},
+	) = completion.external_agent_signal.as_ref()
+		&& signal.recovery() != SignalRecovery::Reconcile
+	{
+		match latest_run_for_task(&mut **tx, task.id).await {
+			Ok(Some(run)) => {
+				if let Some(typed) =
+					allowance_outage_outcome(profile.clone(), &run.state, reason.clone())
+				{
+					outcome = typed;
+				}
+			}
+			Ok(None) | Err(Error::NotFound(_)) => {}
+			Err(err) => return Err(err),
+		}
+	}
 	let sampled = pilot::sampled(&state, &queue_name, &item_id);
 	state.runtime.last_change_at = Some(chrono::Utc::now());
 
@@ -9955,6 +10217,30 @@ async fn drain_card_profile_wakes(
 							dispatch = true;
 						}
 						sync_queue(&mut state, &queue_name)?;
+						if released
+							&& kind == aidash_domain::external_agent::ProfileHoldKind::AllowanceOutage
+							&& f.store.journal_outer_edges_enabled()
+							&& let Some(item_id) = wait.item_id.as_deref()
+							&& let Some(scope) = state
+								.state
+								.queues
+								.get(&queue_name)
+								.and_then(|q| q.state.items.get(item_id))
+								.and_then(|item| item.outage_scope.clone())
+						{
+							release_acp_outage_in_tx(
+								&f.store,
+								&mut **access.tx,
+								&mut state,
+								&queue_name,
+								item_id,
+								scope.attempt,
+								scope.dependency_scope,
+								scope.generation,
+								aidash_domain::topology::work_queue::OutageContinuation::Reset,
+							)
+							.await?;
+						}
 						if let Some(reason) = declined {
 							let mut finished_waves = BTreeSet::new();
 							for item in refused {
@@ -11395,10 +11681,7 @@ mod tests {
 		});
 		assert!(matches!(
 			classify_outcome(&allowance),
-			ItemOutcome::AcpAllowanceExhausted {
-				resets_at: Some(_),
-				..
-			}
+			ItemOutcome::TransientFailure { .. }
 		));
 		let mut declined = completion("");
 		declined.outcome = Some(TaskOutcome::CouldNot);

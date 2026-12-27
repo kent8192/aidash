@@ -70,7 +70,11 @@ fn cmd(state: &State, change: Change) -> Command {
 }
 
 fn step(state: &mut State, change: Change) -> Option<Refusal> {
-	match decide(state, cmd(state, change)).unwrap() {
+	let policy = AdmissionPolicy {
+		journal_outer_edges: true,
+		..AdmissionPolicy::default()
+	};
+	match decide_with(state, cmd(state, change), policy).unwrap() {
 		Decision::Accepted { event, .. } => {
 			state.apply(&event).unwrap();
 			None
@@ -741,5 +745,96 @@ fn scoped_outage_hold_released_preserves_other_items_and_generations() {
 			continuation: None,
 			..
 		}
+	));
+}
+
+#[test]
+fn journal_outer_edges_rollout_gate_refuses_phase_two_writes_until_enabled() {
+	let mut state = initial_journal_with_limit(2);
+	let phase_one = AdmissionPolicy::default();
+	assert!(!phase_one.journal_outer_edges);
+	assert_eq!(
+		step(
+			&mut state,
+			Change::ItemDispatched {
+				queue: "q".into(),
+				item: "0".into(),
+				task: item_task(0, 1),
+				budget_refused: false,
+				thread: None,
+			},
+		),
+		None
+	);
+
+	// Phase-1 writers must refuse all new variants and scoped HoldReleased fields.
+	for blocked in [
+		Change::InterventionParked {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			task: item_task(0, 1),
+			intervention_id: intervention_id(0, 1),
+			generation: 1,
+			kind: InterventionKind::ContextUnreducible,
+			reason: "paused".into(),
+			safety: SlotParkingSafety {
+				attempt_uniquely_identified: true,
+				writer_fenced: true,
+				side_effects_settled_or_fenced: true,
+				cannot_double_count: true,
+			},
+		},
+		Change::InterventionResumeAuthorized {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			task: item_task(0, 1),
+			intervention_id: intervention_id(0, 1),
+			generation: 1,
+		},
+		Change::InterventionHoldCleared {
+			queue: "q".into(),
+			reason: "resolved".into(),
+		},
+		Change::HoldReleased {
+			queue: "q".into(),
+			sign_in: false,
+			dependency_scope: Some("acp:alice:claude_code".into()),
+			item: Some("0".into()),
+			attempt: Some(1),
+			generation: Some(1),
+			continuation: Some(OutageContinuation::NewTaskInput),
+		},
+	] {
+		match decide_with(&state, cmd(&state, blocked), phase_one).unwrap() {
+			Decision::Refused { reason, .. } => {
+				assert!(
+					matches!(reason, Refusal::Invalid(_)),
+					"unexpected: {reason:?}"
+				);
+			}
+			other => panic!("phase-1 writer must refuse new outer-edge shape: {other:?}"),
+		}
+	}
+
+	// Legacy unscoped HoldReleased remains accepted in phase 1 and omits all new fields when serialized.
+	let legacy = Change::HoldReleased {
+		queue: "q".into(),
+		sign_in: false,
+		dependency_scope: None,
+		item: None,
+		attempt: None,
+		generation: None,
+		continuation: None,
+	};
+	let wire = serde_json::to_value(&legacy).unwrap();
+	assert_eq!(
+		wire,
+		json!({"hold_released": {"queue": "q", "sign_in": false}})
+	);
+	assert!(matches!(
+		decide_with(&state, cmd(&state, legacy), phase_one).unwrap(),
+		Decision::Accepted { .. }
 	));
 }
