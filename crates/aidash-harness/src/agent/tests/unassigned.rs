@@ -422,7 +422,10 @@ async fn a_rejected_completion_without_a_visible_blocker_waits_for_a_person(
 	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
 	assert!(fixture.backend.0.abandoned.lock().unwrap().is_empty());
 	assert!(told(&fixture).is_empty());
-	assert_eq!(calls(&fixture, "home.complete"), if resumed { 2 } else { 1 });
+	assert_eq!(
+		calls(&fixture, "home.complete"),
+		if resumed { 2 } else { 1 }
+	);
 	assert_eq!(calls(&fixture, "home.human_request"), 1);
 	let request = fixture.backend.0.human.lock().unwrap().clone().unwrap();
 	assert_eq!(request.kind, "INFORMATION_REQUEST");

@@ -254,8 +254,11 @@ async fn an_undelivered_child_holds_the_parent_until_a_person_resolves_it(
 	)
 	.await;
 	assert_eq!(status, 200, "{result}");
-	s.answer(&waiting, json!({"answer":"Continue with the available results"}))
-		.await;
+	s.answer(
+		&waiting,
+		json!({"answer":"Continue with the available results"}),
+	)
+	.await;
 	let finished = s.drive().await;
 	assert_eq!(finished.phase(), RunPhase::Completed, "{finished:?}");
 	assert_eq!(s.working_calls(), 2);
