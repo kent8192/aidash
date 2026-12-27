@@ -434,7 +434,9 @@ kind: Deployment
 metadata:
   name: {{ $name }}-runner
 spec:
-  replicas: {{ $e.runner.replicas | default 1 }}
+  {{- $runnerReplicas := 1 }}
+  {{- if and (hasKey $e.runner "replicas") (not (kindIs "invalid" $e.runner.replicas)) }}{{- $runnerReplicas = int $e.runner.replicas }}{{- end }}
+  replicas: {{ $runnerReplicas }}
   progressDeadlineSeconds: 300
   strategy:
     type: RollingUpdate

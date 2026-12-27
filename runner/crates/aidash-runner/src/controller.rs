@@ -506,16 +506,31 @@ impl Controller {
 						}
 					}
 					self.set_leader_ready(true);
-					let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
-					interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-					loop {
-						interval.tick().await;
-						tokio::join!(
-							self.monitor_tasks(),
-							self.observe_allocations(),
-							self.sample_storage()
-						);
-					}
+					// Retry incomplete recovery (for example, a transient Kubernetes
+					// listing or Pod-stop error during recover_isolated) within the
+					// current leadership epoch while keeping supervision active.
+					let recovery = async {
+						while !self.is_verified_set() {
+							tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+							if let Err(err) = self.activate_leader().await {
+								tracing::warn!(%err, "incomplete runner recovery retry failed");
+							}
+						}
+					};
+					let monitor_loop = async {
+						let mut interval =
+							tokio::time::interval(std::time::Duration::from_secs(5));
+						interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+						loop {
+							interval.tick().await;
+							tokio::join!(
+								self.monitor_tasks(),
+								self.observe_allocations(),
+								self.sample_storage()
+							);
+						}
+					};
+					tokio::join!(recovery, monitor_loop);
 				};
 				tokio::select! {
 					() = work => {

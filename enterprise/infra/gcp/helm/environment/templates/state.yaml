@@ -4,7 +4,8 @@
 
 {{- $name := include "environment.name" . -}}
 {{- $nats := .Values.nats -}}
-{{- $replicas := int ($nats.replicas | default 1) -}}
+{{- $replicas := 1 -}}
+{{- if and (hasKey $nats "replicas") (not (kindIs "invalid" $nats.replicas)) -}}{{- $replicas = int $nats.replicas -}}{{- end -}}
 {{- if lt $replicas 1 -}}{{ fail "nats.replicas must be at least 1" }}{{- end -}}
 {{- if not (regexMatch "@sha256:[0-9a-f]{64}$" (toString $nats.image)) -}}{{ fail "nats.image must be pinned by digest" }}{{- end -}}
 ---

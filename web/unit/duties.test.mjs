@@ -18,6 +18,7 @@ import {
   oldestLoadedSeq,
   redeliverBlockReason,
   tailRefreshPlan,
+  targetLabel,
   tickLabel,
   triggerAllowsWhileBusy,
   triggerSummary,
@@ -99,6 +100,67 @@ test("the form refuses what the browser can tell is wrong", () => {
   assert.deepEqual(formProblems({ ...filled(), pauseAfterFailures: "-1" }), [
     "failures",
   ]);
+});
+
+test("a Duty sends exactly the target it names", () => {
+  const form = {
+    ...filled(),
+    playbook: "books@1.0.0",
+    goal: "Every shelf is full.",
+  };
+  const targets = (body) =>
+    Object.fromEntries(
+      ["agent", "playbook", "conductor"]
+        .filter((name) => name in body)
+        .map((name) => [name, body[name]]),
+    );
+  const expected = {
+    agent: { agent: { id: "reporter", version: "1.0.0" } },
+    playbook: { playbook: { id: "books", version: "1.0.0" } },
+    conductor: { conductor: true },
+  };
+  for (const [target, named] of Object.entries(expected)) {
+    assert.deepEqual(targets(definitionOf({ ...form, target })), named);
+    assert.deepEqual(targets(patchOf({ ...form, target })), named);
+  }
+  assert.equal(targetLabel(expected.agent), "Agent: reporter@1.0.0");
+  assert.equal(targetLabel(expected.playbook), "Playbook: books@1.0.0");
+  assert.equal(targetLabel(expected.conductor), "Conductor");
+});
+
+test("a Playbook needs choosing and the Conductor needs a Goal", () => {
+  const blank = { ...filled(), agentId: "", agentVersion: "" };
+  assert.deepEqual(formProblems({ ...blank, target: "playbook" }), [
+    "playbook",
+  ]);
+  assert.deepEqual(formProblems({ ...blank, target: "conductor" }), ["goal"]);
+  assert.deepEqual(
+    formProblems({ ...blank, target: "conductor", goal: "Done." }),
+    [],
+  );
+});
+
+test("a stored Duty without an Agent opens in the form with its target", () => {
+  const duty = {
+    title: "Stock",
+    mission: "Keep the shelves stocked.",
+    procedure: "",
+    goal: "Every shelf is full.",
+    trigger: null,
+    approval_mode: null,
+    max_lateness_seconds: 600,
+    pause_after_failures: 3,
+  };
+  const conducted = formOf({ ...duty, agent: null, conductor: true });
+  assert.equal(conducted.target, "conductor");
+  assert.deepEqual(formProblems(conducted), []);
+  const playbook = formOf({
+    ...duty,
+    agent: null,
+    playbook: { id: "books", version: "1.0.0" },
+  });
+  assert.equal(playbook.target, "playbook");
+  assert.equal(playbook.playbook, "books@1.0.0");
 });
 
 test("a stored Duty round-trips through the form", () => {

@@ -79,6 +79,8 @@ pub fn url_patterns() -> UnifiedRouter {
 				.with_route_middleware(AccessBoundary::acp_operation())
 				.endpoint(super::views::acp_control::auth_callback_get)
 				.with_route_middleware(AccessBoundary::acp_operation())
+				.endpoint(super::views::acp_control::auth_callback_ack_post)
+				.with_route_middleware(AccessBoundary::acp_operation())
 				.endpoint(super::views::acp_control::complete_post)
 				.with_route_middleware(AccessBoundary::acp_operation())
 				.endpoint(management::setting_answer)

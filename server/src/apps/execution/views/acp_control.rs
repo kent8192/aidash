@@ -272,6 +272,24 @@ pub async fn auth_callback_get(
 }
 
 #[post(
+	"/internal/acp/v1/jobs/{id}/auth/callback/ack",
+	name = "acp-control-auth-callback-ack",
+	auth = "protected"
+)]
+pub async fn auth_callback_ack_post(
+	#[inject] runtime: Federation,
+	Path(id): Path<Uuid>,
+	request: Request,
+) -> ViewResult<Response> {
+	let result = run_outside(async |outside| {
+		let claims = claims_of(&request, id)?;
+		acp_control::ack_sign_in_callback(outside, &runtime, &claims).await
+	})
+	.await;
+	crate::http::json(result).map(|r| r.with_header("Cache-Control", "no-store"))
+}
+
+#[post(
 	"/internal/acp/v1/jobs/{id}/complete",
 	name = "acp-control-complete",
 	auth = "protected"

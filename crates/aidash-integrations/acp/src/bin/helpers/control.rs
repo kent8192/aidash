@@ -459,6 +459,7 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 		let cancel = cancel.clone();
 		tokio::spawn(async move {
 			let mut published = false;
+			let mut delivered = false;
 			loop {
 				if cancel.is_cancelled() {
 					break;
@@ -476,18 +477,39 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 					tokio::time::sleep(Duration::from_millis(200)).await;
 					continue;
 				}
+				if delivered {
+					if control
+						.post_json("/auth/callback/ack", &json!({ "delivered": true }))
+						.await
+						.is_ok_and(|s| s.is_success())
+					{
+						break;
+					}
+					tokio::time::sleep(Duration::from_millis(250)).await;
+					continue;
+				}
 				let callback = control.poll_callback().await.map_err(|_| ());
 				match callback {
 					Ok(Some(url)) => {
 						if let Some(challenge) = sign_in::load(&dir)
 							&& let Some(request) = sign_in::validate(&challenge, &url)
 						{
-							let _ = tokio::time::timeout(
+							match tokio::time::timeout(
 								Duration::from_secs(12),
 								sign_in::deliver(&challenge.public, request),
 							)
-							.await;
-							break;
+							.await
+							{
+								Ok(Ok(())) => {
+									delivered = true;
+									continue;
+								}
+								Ok(Err(_)) | Err(_) => {
+									tokio::time::sleep(Duration::from_millis(250)).await;
+								}
+							}
+						} else {
+							tokio::time::sleep(Duration::from_millis(250)).await;
 						}
 					}
 					Ok(None) => tokio::time::sleep(Duration::from_millis(250)).await,

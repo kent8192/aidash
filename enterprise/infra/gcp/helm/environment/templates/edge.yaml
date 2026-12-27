@@ -13,7 +13,8 @@
 {{- if and $preview $edge.firebaseProject -}}{{ fail "random preview hosts require the fixed Firebase auth helper" }}{{- end -}}
 {{- if not (regexMatch "@sha256:[0-9a-f]{64}$" (toString $edge.caddyImage)) -}}{{ fail "edge.caddyImage must be pinned by digest: it receives all public traffic" }}{{- end -}}
 {{- if and $edge.firebaseProject (not (regexMatch "^[a-z][a-z0-9-]{4,28}[a-z0-9]$" (toString $edge.firebaseProject))) -}}{{ fail "edge.firebaseProject must be a GCP project ID" }}{{- end -}}
-{{- $replicas := int ($edge.replicas | default 1) -}}
+{{- $replicas := 1 -}}
+{{- if and (hasKey $edge "replicas") (not (kindIs "invalid" $edge.replicas)) -}}{{- $replicas = int $edge.replicas -}}{{- end -}}
 {{- if lt $replicas 0 -}}{{ fail "edge.replicas must be non-negative" }}{{- end -}}
 {{- $frameAncestors := "frame-ancestors 'none'" -}}
 {{- $frameOptions := "DENY" -}}

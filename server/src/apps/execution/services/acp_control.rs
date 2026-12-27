@@ -350,6 +350,8 @@ async fn put_raw_blob(
 	// `blob_fencing::deletion::mark_unreferenced` retain active ACP manifests,
 	// inputs, outputs, credentials, and session archives (ADR 0269).
 	let digest_str = digest.to_string();
+	let size_i64 = i64::try_from(size)
+		.map_err(|_| Error::Invalid("ACP blob exceeds maximum supported size".into()))?;
 	let ref_id = Uuid::new_v4();
 	let scope = TenancyScope::tenant(tenant)?;
 	store
@@ -358,26 +360,41 @@ async fn put_raw_blob(
 			use reinhardt::query::{
 				Alias, Expr, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
 			};
-			// orm-query-exception: ON CONFLICT DO NOTHING registers shared content-addressed blobs idempotently across replicas.
-			let blob_sql = Query::insert()
-				.into_table(Alias::new("core_blobs"))
-				.columns(["tenant", "digest", "size", "storage_generation"].map(Alias::new))
-				.values_expr(vec![
-					Expr::value(tenant).into(),
-					Expr::value(digest_str.as_str()).into(),
-					Expr::value(size as i64).into(),
-					Expr::value(StorageGeneration::UNFENCED.get()).into(),
-				])
-				.map_err(Error::Invalid)?
-				.on_conflict(
-					OnConflict::columns([Alias::new("tenant"), Alias::new("digest")])
-						.do_nothing()
-						.to_owned(),
-				)
-				.to_string(PostgresQueryBuilder);
-			crate::database::native::query(&blob_sql)
-				.execute(&mut **tx)
+			super::super::repositories::blob_fencing::lock_digest(tx, tenant, &digest_str).await?;
+			super::super::repositories::blob_fencing::refuse_deleting(tx, tenant, &digest_str)
 				.await?;
+			match super::super::repositories::blob_fencing::catalogued(tx, tenant, &digest_str)
+				.await?
+			{
+				Some((stored_size, _)) if stored_size == size_i64 => {}
+				Some(_) => return Err(Error::Conflict("OBJECT_INTEGRITY".into())),
+				None => {
+					super::super::repositories::capability_objects::Runtime::adjust_quota_with_deployment_tx(
+						tx,
+						tenant,
+						size_i64,
+						"used_bytes",
+						false,
+						0,
+					)
+					.await?;
+					// orm-query-exception: registers the newly charged content-addressed blob row under the digest lock.
+					let blob_sql = Query::insert()
+						.into_table(Alias::new("core_blobs"))
+						.columns(["tenant", "digest", "size", "storage_generation"].map(Alias::new))
+						.values_expr(vec![
+							Expr::value(tenant).into(),
+							Expr::value(digest_str.as_str()).into(),
+							Expr::value(size_i64).into(),
+							Expr::value(StorageGeneration::UNFENCED.get()).into(),
+						])
+						.map_err(Error::Invalid)?
+						.to_string(PostgresQueryBuilder);
+					crate::database::native::query(&blob_sql)
+						.execute(&mut **tx)
+						.await?;
+				}
+			}
 			// orm-query-exception: ON CONFLICT DO NOTHING registers holder references idempotently before state publication.
 			let ref_sql = Query::insert()
 				.into_table(Alias::new("core_blob_references"))
@@ -1408,34 +1425,25 @@ pub(crate) async fn poll_sign_in_callback(
 	let notify = local_signal(claims.operation_id);
 	let deadline = tokio::time::Instant::now() + CALLBACK_POLL_SLICE;
 	loop {
-		let now = Utc::now();
-		let taken = runtime
+		let pending = runtime
 			.store
 			.control_pool
 			.scoped_with(outside, &scope, async |tx| {
-				external_agent_profiles::mutate_profile_state(
-					tx.as_mut(),
-					&profile,
-					now,
-					|state, _| {
-						let job = state
-							.direct_control_jobs
-							.get_mut(&claims.operation_id)
-							.ok_or_else(|| {
-								Error::NotFound("ACP control job not registered".into())
-							})?;
-						if let Some(url) = job.sign_in_callback.take() {
-							job.sign_in_callback_delivered = true;
-							job.updated_at = now;
-							return Ok(Some(url));
-						}
-						Ok(None)
-					},
-				)
+				external_agent_profiles::read_profile_state(tx.as_mut(), &profile, |state, _| {
+					let job = state
+						.direct_control_jobs
+						.get(&claims.operation_id)
+						.ok_or_else(|| Error::NotFound("ACP control job not registered".into()))?;
+					if job.sign_in_callback_delivered {
+						return Ok(None);
+					}
+					Ok(job.sign_in_callback.clone())
+				})
 				.await
 			})
-			.await?;
-		if let Some(url) = taken {
+			.await?
+			.flatten();
+		if let Some(url) = pending {
 			return Ok(Some(url));
 		}
 		let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1444,6 +1452,36 @@ pub(crate) async fn poll_sign_in_callback(
 		}
 		let _ = tokio::time::timeout(remaining.min(DB_POLL_INTERVAL), notify.notified()).await;
 	}
+}
+
+/// Mark a sign-in callback delivered only after the ACP Pod confirms loopback
+/// forwarding to the harness succeeded. Idempotent across retries.
+pub(crate) async fn ack_sign_in_callback(
+	outside: &mut OutsideTx,
+	runtime: &Federation,
+	claims: &AcpOperationClaims,
+) -> Result<Value> {
+	let profile = claims.profile_key()?;
+	let now = Utc::now();
+	let scope = TenancyScope::tenant(&claims.tenant)?;
+	runtime
+		.store
+		.control_pool
+		.scoped_with(outside, &scope, async |tx| {
+			external_agent_profiles::mutate_profile_state(tx.as_mut(), &profile, now, |state, _| {
+				let job = state
+					.direct_control_jobs
+					.get_mut(&claims.operation_id)
+					.ok_or_else(|| Error::NotFound("ACP control job not registered".into()))?;
+				job.sign_in_callback = None;
+				job.sign_in_callback_delivered = true;
+				job.updated_at = now;
+				Ok(())
+			})
+			.await
+		})
+		.await?;
+	Ok(json!({ "acknowledged": true }))
 }
 
 pub(crate) async fn complete_job(
