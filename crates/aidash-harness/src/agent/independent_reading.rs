@@ -419,7 +419,8 @@ impl Executor<'_> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::agent::page_fixture::{PageHome, PageReservation, advance, page_store};
+	use crate::agent::page_fixture::{PageHome, PageReservation, page_store};
+	use crate::agent::page_image_tests::advance;
 	use aidash_application::ports::{
 		InferenceProgressSink, ModelProvider, bindings::BindingResolver,
 	};

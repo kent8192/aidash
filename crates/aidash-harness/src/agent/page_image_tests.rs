@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent::page_fixture::{PageHome, PageReservation, advance, page_store};
+use crate::agent::page_fixture::{NoVisibility, PageHome, PageReservation, page_store};
 use aidash_application::ports::{InferenceProgressSink, ModelProvider, bindings::BindingResolver};
 use aidash_domain::{
 	context::sources::{RetrievalKey, RetrievalScope},
@@ -136,6 +136,23 @@ impl HarnessBackend {
 		}))
 		.unwrap()
 	}
+}
+
+/// One step of the Run from its own task root.
+pub(super) async fn advance(
+	backend: &dyn ExecutionEnvironment,
+	run: &mut Run,
+	token: Uuid,
+) -> Result<()> {
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(backend)
+				.advance(outside, run, token, &mut NoVisibility)
+				.await
+		},
+	))
+	.await
 }
 
 #[async_trait]
