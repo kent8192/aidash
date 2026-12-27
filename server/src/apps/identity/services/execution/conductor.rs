@@ -259,7 +259,7 @@ fn after_commit(result: Result<Value>, committed: bool) -> Result<Value> {
 		return result;
 	}
 	aidash_application::tools::after_kept_step(
-		result.map_err(crate::apps::execution::repositories::tools::kept_step_error),
+		result.map_err(crate::apps::execution::repositories::tools::operation_error),
 		|words| aidash_domain::coordination::Refusal::FollowUpRefused { words },
 	)
 	.map_err(Into::into)

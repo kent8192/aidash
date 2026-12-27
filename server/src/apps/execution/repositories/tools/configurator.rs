@@ -667,7 +667,7 @@ async fn perform(f: &Federation, run: &Run, name: &str, mut input: Value) -> Res
 /// [`aidash_application::tools::configurator::settle`] for this adapter's errors.
 fn settle(result: Result<Value>, unanswered: bool, applied: bool) -> Result<Value> {
 	aidash_application::tools::configurator::settle(
-		result.map_err(super::kept_step_error),
+		result.map_err(super::operation_error),
 		unanswered,
 		applied,
 	)
