@@ -1195,10 +1195,14 @@ class NativeCacheFixtureTest(unittest.TestCase):
             for arm in ("control", "candidate"):
                 private = Path(directory) / arm
                 private.mkdir()
-                env = cli.fixture_settings(private)
+                source = private if arm == "control" else cli.ROOT
+                env = cli.fixture_settings(private, source)
+                profile = json.loads(Path(env["AIDASH_CAPABILITY_PROFILE"]).read_text())
+                self.assertEqual(Path(profile["storage"]), private / "objects")
+                self.assertTrue(Path(profile["storage"]).is_dir())
                 settings = Path(env["REINHARDT_SETTINGS_DIR"]) / "base.toml"
                 config = tomllib.loads(settings.read_text())
-                self.assertEqual(Path(config["core"]["base_dir"]), cli.ROOT / "server")
+                self.assertEqual(Path(config["core"]["base_dir"]), source / "server")
                 self.assertEqual(config["core"]["allowed_hosts"], ["127.0.0.1", "localhost"])
                 self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(env["REINHARDT_ENV"], "local")
@@ -3510,7 +3514,8 @@ class DeterministicTest(unittest.TestCase):
             identity = mock.patch.object(evaluation, "source_identity", side_effect=source_identity) \
                 if source_identity else contextlib.nullcontext()
             with mock.patch.object(cli, "checked", side_effect=fake_checked), mock.patch.object(cli, "prepare_services"), identity, \
-                    mock.patch.object(cli.subprocess, "run", side_effect=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "--identity --migrations-dir" if "--help" in cmd else None)), \
+                    mock.patch.object(cli, "binary_migrations", return_value=cli.ROOT), \
+                    mock.patch.object(cli.subprocess, "run", side_effect=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "--identity --migrations-dir --plan" if "--help" in cmd else None)), \
                     mock.patch.object(cli, "DEFAULT_OUTPUT", Path(directory)), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 status = cli.deterministic(args)
@@ -3540,7 +3545,7 @@ class DeterministicTest(unittest.TestCase):
         self.assertEqual(source["server_revision"], revision)
         self.assertEqual(source["binary_sha256"], evaluation.sha256_bytes(b"not a real binary"))
         self.assertNotEqual(source["commit"], revision)
-        for options in (["--server-revision", revision], ["--binary", "manage", "--server-revision", "main"]):
+        for options in (["--binary", "manage"], ["--server-revision", revision], ["--binary", "manage", "--server-revision", "main"]):
             with mock.patch.object(cli, "deterministic", side_effect=AssertionError("launched a bad control")), \
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 cli.main(["deterministic", *options])
