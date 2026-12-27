@@ -13947,6 +13947,18 @@ async fn rejected_generation_assignment_keeps_queued_remote_grant_valid(
 			.contains("generation reason")
 	);
 
+	// A valid reason reaches the live binding guard before policy lookup.
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/generation/acme/tasks/{}/assign", p.task),
+		json!({"policy_id":"missing", "reason":"Select a worker",
+			"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
+	)
+	.await;
+	assert_eq!(status, 409, "{body}");
+
 	let after = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
 	assert_eq!(
 		after.task_model, before.task_model,
