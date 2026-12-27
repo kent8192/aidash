@@ -23,8 +23,12 @@ pub trait FailureScope: Send {
 		Ok(None)
 	}
 	async fn deliver_inputs(&mut self) -> Result<()>;
-	async fn task(&mut self) -> Result<Task>;
-	async fn transition(&mut self, status: TaskStatus) -> Result<Task>;
+	async fn task(&mut self, outside: &mut crate::OutsideTx) -> Result<Task>;
+	async fn transition(
+		&mut self,
+		outside: &mut crate::OutsideTx,
+		status: TaskStatus,
+	) -> Result<Task>;
 	async fn finish_authority(&mut self, result: Result<TaskStatus>) -> Result<TaskStatus>;
 	async fn pause_authority(&mut self, failure: &AuthorityFailure) -> Result<()>;
 	/// End a stopped local Run and its Task under the claimed lease, which needs

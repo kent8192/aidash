@@ -233,6 +233,11 @@ pub struct Store {
 	/// admitting `ItemMigrated` transitions out of an image-mismatch
 	/// `JudgmentHold`. Defaults to `false` (phase 1 reader-first rollout).
 	pub(crate) image_hold_recovery: std::sync::Arc<std::sync::atomic::AtomicBool>,
+	/// Phase-2 rollout gate for Journal outer-edge transitions (ADR 0227 §6):
+	/// emitting `InterventionParked`, `InterventionResumeAuthorized`,
+	/// `InterventionHoldCleared`, and scoped `HoldReleased` fields. Defaults to
+	/// `false` (phase 1 reader-first rollout).
+	pub(crate) journal_outer_edges: std::sync::Arc<std::sync::atomic::AtomicBool>,
 	pub(crate) journal_cache: std::sync::Arc<crate::cache::JournalCache>,
 }
 
@@ -797,6 +802,7 @@ impl Store {
 			)),
 			conductor_requests: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 			image_hold_recovery: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+			journal_outer_edges: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 			journal_cache,
 		}
 		.with_memory_recovery(memory_recovery))
@@ -928,6 +934,25 @@ impl Store {
 	/// Readers always accept replaying them during phase 1.
 	pub fn image_hold_recovery_enabled(&self) -> bool {
 		self.image_hold_recovery
+			.load(std::sync::atomic::Ordering::Relaxed)
+	}
+
+	/// Configure the ADR 0227 §6 phase-2 Journal outer-edge switch from `[deployment]`.
+	pub fn with_journal_outer_edges(mut self, enabled: bool) -> Self {
+		self.journal_outer_edges = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(enabled));
+		self
+	}
+
+	/// Toggle the ADR 0227 §6 phase-2 Journal outer-edge switch across clones of this Store.
+	pub fn set_journal_outer_edges(&self, enabled: bool) {
+		self.journal_outer_edges
+			.store(enabled, std::sync::atomic::Ordering::Relaxed);
+	}
+
+	/// Whether Journal outer-edge event shapes are emitted (ADR 0227 §6).
+	/// Readers always accept replaying them during phase 1.
+	pub fn journal_outer_edges_enabled(&self) -> bool {
+		self.journal_outer_edges
 			.load(std::sync::atomic::Ordering::Relaxed)
 	}
 
@@ -1079,6 +1104,7 @@ impl Store {
 			role_prompts: self.role_prompts.clone(),
 			conductor_requests: self.conductor_requests.clone(),
 			image_hold_recovery: self.image_hold_recovery.clone(),
+			journal_outer_edges: self.journal_outer_edges.clone(),
 			journal_cache: self.journal_cache.clone(),
 		})
 	}
@@ -1167,6 +1193,7 @@ impl Store {
 			role_prompts: self.role_prompts.clone(),
 			conductor_requests: self.conductor_requests.clone(),
 			image_hold_recovery: self.image_hold_recovery.clone(),
+			journal_outer_edges: self.journal_outer_edges.clone(),
 			journal_cache: self.journal_cache.clone(),
 		})
 	}

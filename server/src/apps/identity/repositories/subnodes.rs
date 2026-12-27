@@ -692,6 +692,11 @@ impl aidash_application::ports::subnodes::ManageScope for Management<'_> {
 		reason: aidash_domain::subnodes::EndReason,
 	) -> Result<()> {
 		use aidash_application::ports::subnodes::EndScope;
+		crate::apps::execution::repositories::subnodes::wait_in_flight_writes(
+			self.access.tx.native_mut(),
+			subnode.id.0,
+		)
+		.await?;
 		let mut cascade = crate::apps::execution::repositories::subnodes::Cascade {
 			store: &self.federation.store,
 			tx: self.access.tx.native_mut(),

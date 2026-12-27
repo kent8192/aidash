@@ -322,6 +322,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Scratch
 	}
 	async fn thread_attachment(
 		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &ThreadAttachmentSelection,
 	) -> Result<Option<(String, String, Vec<u8>)>> {
 		unreachable!()

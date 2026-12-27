@@ -224,7 +224,11 @@ impl Environment<'_> {
 			}
 			Slot::Observation => self
 				.home(run)
-				.step_observation(0, aidash_domain::context::observation::DEFAULT_LIMIT)
+				.step_observation(
+					outside,
+					0,
+					aidash_domain::context::observation::DEFAULT_LIMIT,
+				)
 				.await
 				.map(Some),
 			Slot::Semantic => {

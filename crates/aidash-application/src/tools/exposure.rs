@@ -33,20 +33,28 @@ pub fn catalog(
 	)?)
 }
 
-pub(super) async fn invoke(name: &str, ctx: &ToolContext<'_>, input: Value) -> Result<Value> {
-	let direct = ctx.operations.direct_skills().await?;
+pub(super) async fn invoke(
+	outside: &mut crate::OutsideTx,
+	name: &str,
+	ctx: &ToolContext<'_>,
+	input: Value,
+) -> Result<Value> {
+	let direct = ctx.operations.direct_skills(outside).await?;
 	if name == "skill_asset_read" {
 		// Tool specifications never affect Skill aliases.
 		let catalog = catalog(ctx.run, &BTreeMap::new(), &direct)?;
-		return asset(ctx, &catalog, &input).await;
+		return asset(outside, ctx, &catalog, &input).await;
 	}
 	// A plugin tool belongs to no Binding: the Run's pin supplies it, exactly as dispatch does.
 	let mut specifications = ctx.operations.binding_specifications().await?;
 	specifications.extend(pinned_specifications(ctx.run.context.plugin_tools.as_ref()));
-	let mut intrinsic = ctx.operations.intrinsic_subnode_specifications().await?;
+	let mut intrinsic = ctx
+		.operations
+		.intrinsic_subnode_specifications(outside)
+		.await?;
 	specifications.extend(intrinsic.clone());
 	ctx.operations
-		.filter_exposure_specifications(&mut specifications)
+		.filter_exposure_specifications(outside, &mut specifications)
 		.await?;
 	intrinsic.retain(|alias, _| specifications.contains_key(alias));
 	let mut catalog = catalog(ctx.run, &specifications, &direct)?;
@@ -95,7 +103,12 @@ fn optional_digest(input: &Value) -> Result<Option<&str>> {
 
 /// Read one packaged file of a Registry or direct Skill, keyed by its
 /// capability alias (with optional digest check). Binary files return metadata only.
-async fn asset(ctx: &ToolContext<'_>, catalog: &[Capability], input: &Value) -> Result<Value> {
+async fn asset(
+	outside: &mut crate::OutsideTx,
+	ctx: &ToolContext<'_>,
+	catalog: &[Capability],
+	input: &Value,
+) -> Result<Value> {
 	let alias = required(input, "alias")?;
 	let digest = optional_digest(input)?;
 	let path = required(input, "path")?;
@@ -153,7 +166,7 @@ async fn asset(ctx: &ToolContext<'_>, catalog: &[Capability], input: &Value) -> 
 		}
 		CapabilityIdentity::DirectSkill { skill_id, .. } => {
 			ctx.operations
-				.direct_skill_file(*skill_id, &capability.digest, path)
+				.direct_skill_file(outside, *skill_id, &capability.digest, path)
 				.await?
 		}
 		CapabilityIdentity::AgentPluginTool { .. } => {

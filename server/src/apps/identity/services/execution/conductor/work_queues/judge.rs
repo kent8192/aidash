@@ -1972,6 +1972,9 @@ async fn drive_settlement_with_provider(
 								.await
 							}
 							Err(error) => {
+								if !outside.is_usable() {
+									return Err(error);
+								}
 								let handed_off = f
 									.store
 									.control_pool
@@ -2582,6 +2585,31 @@ async fn reserve_for_paid_judge(
 }
 
 async fn mirror_dispatch_authorized(
+	f: &Federation,
+	scope: &TenancyScope,
+	candidate: &JudgeCandidate,
+	nonblocking_lock: bool,
+) {
+	let f = f.clone();
+	let scope = scope.clone();
+	let candidate = candidate.clone();
+	let mirrored = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			mirror_dispatch_authorized_inner(outside, &f, &scope, &candidate, nonblocking_lock)
+				.await
+		})
+	})
+	.await;
+	match mirrored {
+		Ok(output) => output.apply_refusal_note(),
+		Err(error) => tracing::debug!(
+			%error,
+			"dispatch authorization already fenced in receipts; Journal mirror skipped while draining"
+		),
+	}
+}
+
+async fn mirror_dispatch_authorized_inner(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &TenancyScope,
@@ -4665,7 +4693,7 @@ async fn prepare_judge_call(
 		aidash_domain::ForbiddenReason::NotGranted,
 	))?;
 	if matches!(prepared, Some(PreparedJudge::Call(_))) && attempt_index == 0 {
-		mirror_dispatch_authorized(outside, f, scope, candidate, nonblocking_lock).await?;
+		mirror_dispatch_authorized(f, scope, candidate, nonblocking_lock).await;
 	}
 	Ok(prepared)
 }
