@@ -869,6 +869,68 @@ async fn duty_firings_count_event_starts_once_but_keep_deliveries_and_clock_tick
 			{"id": clock_tick, "source": "scheduled", "taskId": clock.task_id, "triggerId": null}
 		])
 	);
+
+	// A delivery failure still belongs to the Run it woke. Only the other
+	// event created a Task and owns its settlement tick.
+	use crate::database::lock_order::{LockKey, LockMode, LockResource, execute_update_for_mode};
+	use reinhardt::query::{Alias, Expr};
+	for (resource, id, column, value) in [
+		(LockResource::DutyEvents, delivered, "outcome", "failed"),
+		(LockResource::Tasks, triggered.task_id, "status", "FAILED"),
+	] {
+		let mut tx = env
+			.federation
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		execute_update_for_mode(
+			tx.as_mut(),
+			resource,
+			vec![LockKey::Uuid(id)],
+			LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new(column), value)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	let pass = crate::apps::workspaces::services::duties::pass(&env.federation, Utc::now())
+		.await
+		.unwrap();
+	assert_eq!(pass.settled, 3);
+
+	let result = env
+		.graphql(
+			&alice,
+			"{
+			recent: duties(firingLimit: 2) { items { firings { id source } } }
+			older: duties(firingOffset: 2) { items { firings { id source outcome taskId triggerId } } }
+		}",
+			json!({}),
+		)
+		.await;
+	assert!(result["errors"].is_null(), "{result}");
+	assert_eq!(
+		result["data"]["recent"]["items"][0]["firings"],
+		json!([
+			{"id": manual_tick, "source": "manual"},
+			{"id": delivered, "source": "webhook"}
+		])
+	);
+	assert_eq!(
+		result["data"]["older"]["items"][0]["firings"],
+		json!([
+			{"id": started, "source": "webhook", "outcome":"failed", "taskId": triggered.task_id, "triggerId": trigger_id},
+			{"id": clock_tick, "source": "scheduled", "outcome":"completed", "taskId": clock.task_id, "triggerId": null}
+		])
+	);
 }
 
 #[rstest]

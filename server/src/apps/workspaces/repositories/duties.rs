@@ -840,7 +840,13 @@ pub(crate) async fn ticks_page(
 				events
 					.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
 					.filter(DutyEventRecord::field_duty_id().eq(duty))
-					.filter(DutyEventRecord::field_outcome().eq(EventOutcome::Started.as_str()))
+					// Settlement changes a start to Failed but retains its Task.
+					// Deliveries target an existing Run and never own its tick.
+					.filter(DutyEventRecord::field_run_id().is_null())
+					.filter(DutyEventRecord::field_outcome().is_in([
+						EventOutcome::Started.as_str(),
+						EventOutcome::Failed.as_str(),
+					]))
 					.filter(Filter::new(
 						DutyEventRecord::field_task_id().name(),
 						FilterOperator::Eq,
