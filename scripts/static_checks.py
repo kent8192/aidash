@@ -2797,6 +2797,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/repositories/scope_egress.rs", "app_api_active"): 1,
     ("server/src/apps/execution/repositories/previews.rs", "app"): 1,
     ("server/src/apps/execution/repositories/previews.rs", "app_events"): 1,
+    ("server/src/apps/execution/repositories/previews.rs", "app_touch"): 1,
     ("server/src/apps/tenant_apps/tools.rs", "execute"): 1,
     ("server/src/apps/tenant_apps/views.rs", "rooted"): 1,
     ("server/src/apps/registry/views/script_tools.rs", "effects"): 1,

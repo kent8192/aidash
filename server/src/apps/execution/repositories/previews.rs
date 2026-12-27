@@ -1308,6 +1308,24 @@ impl application::Authority for Gateway {
 		))
 		.await
 	}
+	async fn app_touch(&self, tenant: &str, app_id: &str, version: &str) {
+		let result = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				crate::apps::tenant_apps::preview_authority::touch_app(
+					outside,
+					&self.store,
+					tenant,
+					app_id,
+					version,
+				)
+				.await
+			}),
+		)
+		.await;
+		if let Err(error) = result {
+			tracing::warn!(%error, tenant, app_id, version, "failed to renew App Pod activity lease");
+		}
+	}
 	async fn app_changes(
 		&self,
 		host: &str,
