@@ -1131,7 +1131,7 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 				&reader,
 				"work_return",
 				json!({"content":"Page one transcribed"}),
-				None,
+				&Default::default(),
 				"return-1",
 			)
 			.await;
