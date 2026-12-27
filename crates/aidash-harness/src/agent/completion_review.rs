@@ -20,6 +20,7 @@ impl Executor<'_> {
 			PreCompletionOutcome::Proceed => return Ok(true),
 			PreCompletionOutcome::Reconcile { feedback } => {
 				self.revise_completion(
+					outside,
 					home,
 					run,
 					GoalNotice::FoldVerificationFailed { details: feedback },
@@ -35,6 +36,7 @@ impl Executor<'_> {
 			}
 			PreCompletionOutcome::Escalated { detail } => {
 				self.revise_completion(
+					outside,
 					home,
 					run,
 					GoalNotice::FoldVerificationFailed {
@@ -67,6 +69,7 @@ impl Executor<'_> {
 
 	async fn revise_completion(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		home: &dyn ExecutionHome,
 		run: &mut Run,
 		notice: GoalNotice,
@@ -86,7 +89,7 @@ impl Executor<'_> {
 		run.step = run.step.saturating_add(1);
 		run.recovery.task_layer_stint = None;
 		run.state = if run.context.is_external_agent_seat() {
-			self.revise_seat(home, run).await?
+			self.revise_seat(outside, home, run).await?
 		} else if run
 			.state
 			.tool()
@@ -121,6 +124,7 @@ impl Executor<'_> {
 			CompletionReviewDecisionState::ChangesRequested { feedback } => {
 				run.state = resume.into_state();
 				self.revise_completion(
+					outside,
 					home,
 					run,
 					GoalNotice::CompletionReviewChangesRequested { feedback },
@@ -146,10 +150,12 @@ impl Executor<'_> {
 			})
 			.unwrap_or_default();
 		if let Some(guard) = self.environment.authority() {
-			guard.action("task.complete", "task", run.task_id).await?;
+			guard
+				.action(outside, "task.complete", "task", run.task_id)
+				.await?;
 			if home.local() {
 				for id in &abandon {
-					guard.action("task.abandon", "task", *id).await?;
+					guard.action(outside, "task.abandon", "task", *id).await?;
 				}
 			}
 		}
@@ -162,7 +168,7 @@ impl Executor<'_> {
 			return Ok(());
 		}
 		let message = match home
-			.complete(&run.completion_key(), &completion, &abandon)
+			.complete(outside, &run.completion_key(), &completion, &abandon)
 			.await
 		{
 			Ok(message) => message,
@@ -172,6 +178,7 @@ impl Executor<'_> {
 						.await;
 				}
 				self.revise_completion(
+					outside,
 					home,
 					run,
 					GoalNotice::CompletionReviewChangesRequested {
