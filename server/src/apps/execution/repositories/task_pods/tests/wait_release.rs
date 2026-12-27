@@ -1341,6 +1341,43 @@ async fn idle_volume_survives_pod_exit_until_storage_pressure_requests_a_checkpo
 	assert!(active(&rig, holder.id).await);
 	settings.capacity_bytes = pod.storage_bytes as u64;
 	settings.memory_bytes = rig.settings.memory_bytes;
+	if cluster {
+		use super::super::{cluster, wait_release::release_for_capacity};
+		let observe = |free: u64| {
+			let reading = cluster::observe(
+				&rig.store,
+				std::time::Instant::now(),
+				&json!({"largest_free_bytes": free}),
+			)
+			.unwrap();
+			assert_eq!(reading.free, Some(free));
+		};
+		// A submitted operation or startup outage has no volume request,
+		// even when CSI reports no room. A sized request must still be
+		// short when selecting the holder.
+		let needed = settings.task_capacity.unwrap_or_default().storage_bytes;
+		for (free, request) in [
+			(Some(0), None),
+			(Some(needed), Some(&settings)),
+			(None, Some(&settings)),
+		] {
+			match free {
+				Some(bytes) => observe(bytes),
+				None => cluster::invalidate(&rig.store),
+			}
+			let outcome =
+				release_for_capacity(&rig.store, "acme", rig.space, requester.id, true, request)
+					.await
+					.unwrap();
+			assert!(
+				!outcome.released_any,
+				"free={free:?}, sized={}",
+				request.is_some()
+			);
+			assert!(active(&rig, holder.id).await);
+		}
+		observe(needed - 1);
+	}
 	let outcome = super::super::wait_release::release_for_capacity(
 		&rig.store,
 		"acme",

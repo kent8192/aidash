@@ -292,7 +292,7 @@ async fn idle_holder_tier(
 }
 
 /// Idle holders in `space` (or in every Space), largest first: Active Layers
-/// with a live Pod whose Task waits on a dependency or reply, then paused
+/// with a live Pod or retained volume, waiting on a dependency or reply, then paused
 /// ones. Only confirmed live work on an ended Task counts as a blocker.
 async fn find_candidates(
 	store: &Store,
@@ -708,8 +708,21 @@ async fn release_for_request(
 	)
 	.await?;
 	for holder in candidates {
-		if !holder.pod_state.live() && !cluster_wide && need.is_none() {
-			continue;
+		if !holder.pod_state.live() {
+			// Scheduler admission and startup failures have no sized volume
+			// request. Stowing a terminal Pod cannot release compute.
+			let Some(settings) = need else {
+				continue;
+			};
+			if cluster_wide
+				&& cluster::refusal(
+					cluster::observed_free_bytes(store),
+					settings.task_capacity.unwrap_or_default().storage_bytes,
+				)
+				.is_none()
+			{
+				continue;
+			}
 		}
 		if !cluster_wide && let Some(settings) = need {
 			match sweep::attempt(
