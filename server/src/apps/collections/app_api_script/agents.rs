@@ -278,7 +278,15 @@ async fn dispatch(
 	let input = &input;
 	if let Some(asked) = input.agent.as_ref().or(input.policy_id.as_ref()) {
 		let declared = require_declared(scope, asked);
-		audited(outside, f, identity, scope, ("agent", &input.node), declared).await?;
+		audited(
+			outside,
+			f,
+			identity,
+			scope,
+			("agent", &input.node),
+			declared,
+		)
+		.await?;
 	}
 	let target = target(scope, input)?;
 	let node = node_of(scope, &input.node)?;
