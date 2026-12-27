@@ -486,12 +486,7 @@ async fn duty_shell_command_carries_thread_hint_and_warns_only_for_foreign_threa
 	let (conflict_status, _) = send(&server, &legacy_mutated).await;
 	assert_eq!(conflict_status, 409);
 
-	cluster
-		.completed_ok_for
-		.lock()
-		.unwrap()
-		.insert(legacy_op.clone());
-	cluster.finish(&legacy_op);
+	cluster.complete(&legacy_op, 0);
 	let legacy_done = accepted(&server, &result_req(&legacy_op)).await;
 	assert_eq!(legacy_done["status"], "completed");
 	let legacy_stdout = decode_stdout(&legacy_done);
@@ -515,12 +510,7 @@ async fn duty_shell_command_carries_thread_hint_and_warns_only_for_foreign_threa
 	.unwrap();
 	assert_eq!(duty_journal["duty_thread_id"], json!(own_thread));
 
-	cluster
-		.completed_ok_for
-		.lock()
-		.unwrap()
-		.insert(duty_op.clone());
-	cluster.finish(&duty_op);
+	cluster.complete(&duty_op, 0);
 	let duty_done = accepted(&server, &result_req(&duty_op)).await;
 	assert_eq!(duty_done["status"], "completed");
 	let foreign_path = format!("/work/threads/{foreign_thread}/");
@@ -552,17 +542,72 @@ async fn duty_shell_command_carries_thread_hint_and_warns_only_for_foreign_threa
 	let duty_op_2 = Uuid::new_v4().to_string();
 	let duty_submit_2 = submit_req(&duty_op_2, Some(own_thread));
 	assert_eq!(accepted(&server, &duty_submit_2).await["status"], "running");
-	cluster
-		.completed_ok_for
-		.lock()
-		.unwrap()
-		.insert(duty_op_2.clone());
-	cluster.finish(&duty_op_2);
+	cluster.complete(&duty_op_2, 0);
 	let duty_done_2 = accepted(&server, &result_req(&duty_op_2)).await;
 	let duty_stdout_2 = decode_stdout(&duty_done_2);
 	assert!(
 		!duty_stdout_2.contains(&foreign_path),
 		"already-warned path must not repeat on subsequent command: {duty_stdout_2}"
+	);
+
+	// 5. A final command can write outside the scope before exiting nonzero.
+	// Use its real exit code and layer listing for the signed Pod response.
+	let other = Uuid::new_v4();
+	let op = Uuid::new_v4().to_string();
+	let mut submit = submit_req(&op, Some(own_thread));
+	let code = format!(
+		"set -e; cd ../..; mkdir -p threads/{other} threads/{own_thread} shared; \
+		 echo data > threads/{other}/file; echo data > threads/{own_thread}/file; \
+		 echo data > shared/file; echo ok; exit 1"
+	);
+	submit["body"]["code"] = json!(code);
+	assert_eq!(accepted(&server, &submit).await["status"], "running");
+	let work = root.path().join("work");
+	fs::create_dir_all(work.join("duties/daily")).unwrap();
+	let output = std::process::Command::new("sh")
+		.current_dir(work.join("duties/daily"))
+		.args(["-c", &code])
+		.output()
+		.unwrap();
+	assert_eq!(output.stdout, b"ok\n");
+	assert_eq!(output.status.code(), Some(1));
+	let names = |dir: &str| {
+		fs::read_dir(work.join(dir))
+			.unwrap()
+			.map(|entry| {
+				let entry = entry.unwrap();
+				(
+					entry.file_name().into_string().unwrap(),
+					entry.file_type().unwrap().is_dir(),
+				)
+			})
+			.collect::<Vec<_>>()
+	};
+	*cluster.foldscope.lock().unwrap() = Some(json!({
+		"root": names(""), "threads": names("threads"), "duties": names("duties")
+	}));
+	cluster.complete(&op, output.status.code().unwrap());
+	let done = accepted(&server, &result_req(&op)).await;
+	assert_eq!(done["status"], "completed");
+	assert_eq!(done["exit_code"], 1);
+	let stdout = decode_stdout(&done);
+	assert_eq!(
+		stdout.matches("Not in the Fold Scope").count(),
+		1,
+		"{stdout}"
+	);
+	assert_eq!(
+		stdout.matches(&format!("/work/threads/{other}/")).count(),
+		1,
+		"{stdout}"
+	);
+	assert!(
+		!stdout.contains(&own_path) && !stdout.contains("/work/shared/"),
+		"{stdout}"
+	);
+	assert_eq!(
+		decode_stdout(&accepted(&server, &result_req(&op)).await),
+		stdout
 	);
 }
 
