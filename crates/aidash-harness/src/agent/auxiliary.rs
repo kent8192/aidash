@@ -17,7 +17,8 @@ pub(super) struct Call<'a> {
 	pub harness_contract: HarnessContract,
 	/// The Agent's choice; it is resolved against this call's own model.
 	pub prompt_cache: Option<PromptCache>,
-	pub retry_key: Option<String>,
+	pub retry_key: String,
+	pub judgment: Option<aidash_domain::goal::PendingJudgment>,
 }
 
 impl Executor<'_> {
@@ -25,13 +26,12 @@ impl Executor<'_> {
 	pub(super) async fn infer_auxiliary<T: Send>(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
-		run: &Run,
+		run: &mut Run,
 		token: Uuid,
 		visibility: &mut dyn ExecutionVisibility,
 		call: Call<'_>,
 		parse: impl FnOnce(&str) -> Option<T> + Send,
-		invalid: &str,
-	) -> Result<(T, Option<i64>)> {
+	) -> Result<(Option<T>, Option<i64>)> {
 		let guard = self.environment.authority();
 		let store = self.environment.store();
 		let Call {
@@ -43,29 +43,24 @@ impl Executor<'_> {
 			harness_contract,
 			prompt_cache,
 			retry_key,
+			mut judgment,
 		} = call;
 		let provider = self.environment.provider(config.clone())?;
 		let scope = match &request.cache_scope {
 			Some(scope) => Some(scope.clone()),
-			None => self.environment.cache_scope(run).await.ok(),
+			None => self.environment.cache_scope(outside, run).await.ok(),
 		};
-		let mut dispatch = Dispatch::new(purpose, &request)?;
-		if let Some(key) = retry_key {
-			dispatch = dispatch.with_retry_key(&key);
-		} else if config.plan_connection.is_some() {
-			// A fresh Goal judgment has no durable replay key. Only its
-			// one immediate Plan credential retry can share this identity.
-			dispatch = dispatch.with_retry_key(&Uuid::new_v4().to_string());
-		}
+		let dispatch = Dispatch::new(purpose, &request)?.with_retry_key(&retry_key);
+		let mut previous = None;
 		let mut plan_retry = aidash_application::model_calls::PlanRetry::default();
 		let mut request = request;
 		let (result, attempt, progress, reservation, checked) = loop {
 			if let Some(guard) = guard {
-				guard.inference().await?;
+				guard.inference(outside).await?;
 			}
 			let attempt = Uuid::new_v4();
 			let reservation = match guard {
-				Some(guard) => guard.admit_inference(attempt, &request).await?,
+				Some(guard) => guard.admit_inference(outside, attempt, &request).await?,
 				None => None,
 			};
 			if let Err(error) = enter_provider_gate(
@@ -78,9 +73,21 @@ impl Executor<'_> {
 			.await
 			{
 				if let Some(reservation) = reservation {
-					reservation.abort().await?;
+					reservation.abort(outside).await?;
 				}
 				return Err(error);
+			}
+			// Only the first physical request wins a lease- and revision-fenced
+			// checkpoint. A credential retry follows an explicit refusal.
+			if let Some(pending) = judgment.take() {
+				previous = run.context.goal_judging.pending.replace(Box::new(pending));
+				if let Err(error) = store.checkpoint_goal(run, token).await {
+					if let Some(reservation) = reservation {
+						reservation.abort(outside).await?;
+					}
+					visibility.resume(outside).await?;
+					return Err(error);
+				}
 			}
 			let dispatched = store
 				.record_usage_dispatch(
@@ -110,9 +117,13 @@ impl Executor<'_> {
 				.await;
 			if let Err(error) = dispatched {
 				if let Some(reservation) = reservation {
-					reservation.abort().await?;
+					reservation.abort(outside).await?;
 				}
-				visibility.resume().await?;
+				visibility.resume(outside).await?;
+				if purpose == Purpose::GoalJudge {
+					run.context.goal_judging.pending = previous;
+					store.checkpoint_goal(run, token).await?;
+				}
 				return Err(error);
 			}
 			// Lives only from the race to its match, so its size costs nothing.
@@ -140,6 +151,9 @@ impl Executor<'_> {
 				CacheDecision {
 					resolution: config.resolve_prompt_cache(prompt_cache),
 					breakpoints: request.cache_breakpoints,
+					cache_ttl: config
+						.resolve_standalone_prompt_cache_ttl(prompt_cache)
+						.filter(|_| request.cache_breakpoints),
 				},
 			)
 			.await;
@@ -157,15 +171,16 @@ impl Executor<'_> {
 			let infer_progress = std::sync::Arc::clone(&progress);
 			let infer_request = request.clone();
 			let mut infer_retry = std::mem::take(&mut plan_retry);
+			let (recheck, refusal) = InferenceRecheck::start(outside, guard, None).await?;
 			let mut group: aidash_application::TaskGroup<AuxiliaryRace> =
 				aidash_application::TaskGroup::new();
 			if let Err(error) =
 				group.try_spawn_with_context(outside, independent_child_context(), async move {
 					AuxiliaryRace::Interrupted(interruption_watch.await)
 				}) {
+				recheck.finish().await?;
 				return Err(Error::Conflict(error.to_string()));
 			}
-			let (recheck, refusal) = InferenceRecheck::start(outside, guard, None).await?;
 			if let Some(refusal) = refusal
 				&& let Err(error) =
 					group.try_spawn_with_context(outside, independent_child_context(), async move {
@@ -173,6 +188,7 @@ impl Executor<'_> {
 						AuxiliaryRace::Revoked
 					}) {
 				group.abort_and_join().await;
+				recheck.finish().await?;
 				return Err(Error::Conflict(error.to_string()));
 			}
 			if let Err(error) = group.try_spawn_root_with_context(
@@ -205,9 +221,14 @@ impl Executor<'_> {
 				},
 			) {
 				group.abort_and_join().await;
+				recheck.finish().await?;
 				return Err(Error::Conflict(error.to_string()));
 			}
-			let winner = group.join_first().await;
+			let winner = group.join_first_unless_draining().await;
+			let Some(winner) = winner else {
+				recheck.finish().await?;
+				return Err(Error::TransactionPending);
+			};
 			winner.apply_refusal_note();
 			// A check that already started still decides, whoever won the race.
 			let mut checked = recheck.finish().await;
@@ -224,7 +245,7 @@ impl Executor<'_> {
 			if let Some(guard) = guard {
 				let released = guard.release().await;
 				if let Err(error) = released {
-					visibility.resume().await?;
+					visibility.resume(outside).await?;
 					return Err(error);
 				}
 			}
@@ -242,15 +263,15 @@ impl Executor<'_> {
 				store.complete_model_call(run, attempt, &refused, Outcome::Refused),
 			)
 			.await;
-			let resumed = visibility.resume().await;
+			let resumed = visibility.resume(outside).await;
 			if let Some(reservation) = reservation {
-				reservation.abort().await?;
+				reservation.abort(outside).await?;
 			}
 			resumed?;
 			recorded?;
 			checked?;
 			if let Some(guard) = guard {
-				guard.resume().await?;
+				guard.resume(outside).await?;
 			}
 			request = again;
 		};
@@ -275,22 +296,25 @@ impl Executor<'_> {
 			store.complete_model_call(run, attempt, &usage, outcome),
 		)
 		.await;
-		let resumed = visibility.resume().await;
+		let resumed = visibility.resume(outside).await;
 		if let Some(reservation) = reservation {
 			if let Some(response) = settled_usage(&result) {
 				reservation.settle(outside, response).await?;
 			} else if matches!(&result, Err(error) if error.provider_dispatch_blocked()) {
-				reservation.abort().await?;
+				reservation.abort(outside).await?;
 			}
 		}
 		resumed?;
 		recorded?;
 		checked?;
 		if let Some(guard) = guard {
-			guard.resume().await?;
+			guard.resume(outside).await?;
+		}
+		if purpose == Purpose::GoalJudge && matches!(&usage, UsageOutcome::Rejected { .. }) {
+			run.context.goal_judging.pending = previous;
+			store.checkpoint_goal(run, token).await?;
 		}
 		let response = result.map_err(Error::settled)?;
-		let output = parsed.ok_or_else(|| Error::Invalid(invalid.into()))?;
-		Ok((output, response.reported.cost.map(|cost| cost.nanocredits)))
+		Ok((parsed, response.reported.cost.map(|cost| cost.nanocredits)))
 	}
 }

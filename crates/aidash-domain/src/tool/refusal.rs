@@ -47,6 +47,8 @@ pub enum RefusalCheck {
 	FederationTools { home: bool, receiver: bool },
 	/// An authority check refused a step and left no note saying which one.
 	Unnamed,
+	/// A pre-upgrade isolated page has no unique authorized origin.
+	IndependentPage,
 }
 
 /// Which authority refused a call a person could have lifted (#763). A closed set the model is
@@ -102,7 +104,11 @@ impl RefusalCheck {
 			Self::RemoteAuthority => Some(RefusalKind::OtherNode),
 			// Declining a call nothing yet permitted is the people's answer to the ask (decision 10).
 			Self::FederationTools { .. } => Some(RefusalKind::OtherNode),
-			Self::RemoteAsk | Self::TenantDeletion | Self::RunAuthority | Self::Unnamed => None,
+			Self::RemoteAsk
+			| Self::TenantDeletion
+			| Self::RunAuthority
+			| Self::Unnamed
+			| Self::IndependentPage => None,
 		}
 	}
 }
@@ -179,6 +185,19 @@ impl ReceiptRefusal {
 			.chain(explanation.quotes().iter().map(Quote::marked))
 			.collect::<Vec<_>>()
 			.join("\n")
+	}
+
+	/// Whether a read refused to show a record of a Thread that the reader does not reach.
+	/// A caller that leaves such a record out reads this like a record that does not exist.
+	pub fn hides_record(&self) -> bool {
+		use crate::coordination::{Refusal as Coordination, team::TeamToolRefusal};
+		matches!(
+			self,
+			Self::Coordination(Coordination::TeamTool(
+				TeamToolRefusal::RecordOutsideThread { .. }
+					| TeamToolRefusal::RecordInCreatorThread
+			))
+		)
 	}
 
 	/// Whether something the call depends on did not answer, rather than the call being refused.
@@ -336,6 +355,10 @@ impl fmt::Display for AuthorityRefusal {
 					"{tool}: the Run's authority was gone when the call ended"
 				)
 			}
+			(RefusalCheck::IndependentPage, _) => write!(
+				f,
+				"{tool}: a legacy page needs one authorized origin. Restore access or restart the item with a qualified Drive source."
+			),
 			(RefusalCheck::Unnamed, _) => {
 				write!(f, "{tool}: an authority check refused this step")
 			}
@@ -500,6 +523,7 @@ mod tests {
 	#[case(RefusalCheck::RemoteAsk, None)]
 	#[case(RefusalCheck::TenantDeletion, None)]
 	#[case(RefusalCheck::RunAuthority, None)]
+	#[case(RefusalCheck::IndependentPage, None)]
 	#[case(RefusalCheck::Unnamed, None)]
 	fn only_a_liftable_refusal_has_a_kind(
 		#[case] check: RefusalCheck,

@@ -6,7 +6,10 @@ use aidash_domain::nodes::DeploymentId;
 use chrono::{DateTime, Utc};
 use reinhardt::{
 	core::exception::Error as FrameworkError,
-	db::orm::{Model, execution::convert_values},
+	db::{
+		backends::TransactionExecutor,
+		orm::{Model, execution::convert_values},
+	},
 	model,
 	query::{Alias, IntoValue, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder},
 };
@@ -24,9 +27,42 @@ pub struct RunnerAllocationJournal {
 	pub pinned_at: DateTime<Utc>,
 }
 
-pub(crate) async fn confirm(pool: &Pool, deployment: &DeploymentId, instance: Uuid) -> Result<()> {
-	pool.atomic(&TenancyScope::NoTenant, async |tx| {
-		// The primary key serializes competing first pins across native replicas.
+/// A missing pin permits a first registration. A different pin is never replaced.
+async fn confirmed(
+	tx: &mut dyn TransactionExecutor,
+	deployment: &DeploymentId,
+	instance: Uuid,
+) -> Result<bool> {
+	let Some(pin) = RunnerAllocationJournal::objects()
+		.filter(RunnerAllocationJournal::field_deployment().eq(deployment.as_str().to_owned()))
+		.values(&["runner_instance"])
+		.rows_with_executor(tx)
+		.await
+		.map_err(FrameworkError::from)?
+		.pop()
+	else {
+		return Ok(false);
+	};
+	if pin.get("runner_instance") != Some(instance) {
+		return Err(Error::Internal(
+			"allocation journal identity changed; restore the pinned journal".into(),
+		));
+	}
+	Ok(true)
+}
+
+pub(crate) async fn confirm(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	deployment: &DeploymentId,
+	instance: Uuid,
+) -> Result<()> {
+	pool.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+		if confirmed(tx, deployment, instance).await? {
+			return Ok(());
+		}
+
+		// orm-query-exception: ON CONFLICT serializes competing first pins across replicas.
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new(RunnerAllocationJournal::table_name()))
 			.columns(["deployment", "runner_instance", "pinned_at"].map(Alias::new))
@@ -41,21 +77,13 @@ pub(crate) async fn confirm(pool: &Pool, deployment: &DeploymentId, instance: Uu
 					.to_owned(),
 			)
 			.build(PostgresQueryBuilder);
-		reinhardt::db::backends::TransactionExecutor::execute(tx, &sql, convert_values(values))
-			.await?;
-		let pinned = RunnerAllocationJournal::objects()
-			.filter(RunnerAllocationJournal::field_deployment().eq(deployment.as_str().to_owned()))
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?
-			.pop()
-			.ok_or_else(|| Error::Internal("allocation journal pin unavailable".into()))?;
-		if pinned.runner_instance != instance {
-			return Err(Error::Internal(
-				"allocation journal identity changed; restore the pinned journal".into(),
-			));
+		let inserted = TransactionExecutor::execute(tx, &sql, convert_values(values)).await?;
+		// A competing replica may have pinned its journal after the initial snapshot.
+		if inserted.rows_affected == 1 || confirmed(tx, deployment, instance).await? {
+			Ok(())
+		} else {
+			Err(Error::Internal("allocation journal pin unavailable".into()))
 		}
-		Ok(())
 	})
 	.await
 }

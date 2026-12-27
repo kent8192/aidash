@@ -75,9 +75,7 @@ impl Model {
 			}
 			Some(_) if !results.iter().any(|item| item["call"]["id"] == "load") => {
 				let description = &described.unwrap()["result"];
-				let digest = description["digest"].as_str().unwrap_or_else(|| {
-					panic!("capability_describe did not return a digest: {description}")
-				});
+				let digest = described_digest(description);
 				json!({"role":"assistant","content":null,"tool_calls":[{
 					"id":"load","type":"function","function":{"name":"capability_load","arguments":json!({"alias":alias,"digest":digest}).to_string()}
 				}]})
@@ -98,6 +96,112 @@ impl Model {
 			"usage":{"prompt_tokens":1,"completion_tokens":1}
 		}))
 	}
+}
+
+fn described_digest(description: &Value) -> &str {
+	assert_eq!(
+		description["status"], "done",
+		"capability_describe did not complete: {description}"
+	);
+	description["data"]["digest"]
+		.as_str()
+		.unwrap_or_else(|| panic!("capability_describe did not return a digest: {description}"))
+}
+
+fn describe_chat_request(alias: &str, description: Value) -> Value {
+	let envelope = json!({
+		"source": "tool",
+		"provenance": {"invocation": "describe"},
+		"revision": null,
+		"trust": "data",
+		"content": description,
+	});
+	json!({
+		"messages": [
+			{
+				"role": "assistant",
+				"content": null,
+				"tool_calls": [{
+					"id": "describe",
+					"type": "function",
+					"function": {
+						"name": "capability_describe",
+						"arguments": json!({"alias": alias}).to_string(),
+					}
+				}]
+			},
+			{
+				"role": "tool",
+				"tool_call_id": "describe",
+				"content": envelope.to_string(),
+			}
+		]
+	})
+}
+
+fn scripted_describe_model(alias: &str) -> Model {
+	let model = Model::default();
+	*model.plan.lock().unwrap() = vec![json!({"url": "https://example.test/page"})];
+	*model.web_request.lock().unwrap() = alias == "web_request";
+	model
+}
+
+#[tokio::test]
+async fn a_described_capability_uses_its_typed_result_digest() {
+	let client = reqwest::Client::new();
+	for (alias, digest) in [
+		(
+			"research_fetch",
+			"sha256:159fd5823ed855eeb0d0d455b6831e92cfb032f9d140e2a73f3a617e501ea1dc",
+		),
+		(
+			"web_request",
+			"sha256:96498141b12eb4183395a28d6b56d79f07e2037cec0641f5a24df93f41039f2f",
+		),
+	] {
+		let model = scripted_describe_model(alias);
+		let server = MockServiceWorker::new();
+		{
+			let model = model.clone();
+			server.handle(
+				rest::post("/v1/chat/completions")
+					.respond_with(move |request| model.reply(request.body_json().unwrap())),
+			);
+		}
+		server.start().await;
+		let description = json!({"status":"done","data":{"alias":alias,"digest":digest}});
+		let response = client
+			.post(format!("{}/v1/chat/completions", server.url()))
+			.json(&describe_chat_request(alias, description))
+			.send()
+			.await
+			.unwrap();
+		assert_eq!(response.status(), reqwest::StatusCode::OK);
+		let body: Value = response.json().await.unwrap();
+		let call = &body["choices"][0]["message"]["tool_calls"][0];
+		assert_eq!(call["id"], "load");
+		assert_eq!(call["function"]["name"], "capability_load");
+		let arguments: Value =
+			serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+		assert_eq!(arguments, json!({"alias": alias, "digest": digest}));
+		server.verify();
+	}
+}
+
+#[test]
+#[should_panic(expected = "capability_describe did not complete")]
+fn a_waiting_description_does_not_supply_a_load_digest() {
+	let model = scripted_describe_model("research_fetch");
+	let description = json!({"status":"waiting","data":{"digest":"sha256:not-complete"}});
+	let _: MockResponse = model.reply(describe_chat_request("research_fetch", description));
+}
+
+#[test]
+#[should_panic(expected = "capability_describe did not return a digest")]
+fn a_completed_description_without_digest_is_not_loaded() {
+	let model = scripted_describe_model("research_fetch");
+	let description = json!({"status":"done","data":{}});
+	let _: MockResponse = model.reply(describe_chat_request("research_fetch", description));
 }
 
 struct World {
@@ -216,10 +320,13 @@ async fn world(fixture: ApplicationFixture, approval: bool) -> World {
 		),
 	] {
 		let entry = json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"fixture"},"capabilities":[],"languages":["en"],"schema":{"type":"object"},"config":config});
-		f.registry
-			.register(&tenant, serde_json::from_value(entry).unwrap())
-			.await
-			.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			f.registry
+				.register(outside, &tenant, serde_json::from_value(entry).unwrap())
+				.await
+		})
+		.await
+		.unwrap();
 		approve(id, "1.0.0").await;
 	}
 	let token = subject_credential(&f.store, "acme", "alice").await;
@@ -270,7 +377,11 @@ async fn intent_rows(world: &World) -> Vec<(Option<String>, Value, String)> {
 }
 
 async fn only_run(world: &World) -> Run {
-	let mut runs = world.f.store.runs(&TEST_FIXTURE).await.unwrap();
+	let mut runs = aidash_server::database::test_root(async |outside| {
+		world.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(runs.len(), 1, "one Run was admitted");
 	runs.remove(0)
 }
@@ -281,7 +392,11 @@ async fn step_until(world: &World, run: Uuid, mut done: impl FnMut(&Run) -> bool
 	};
 	for _ in 0..60 {
 		harness.worker_once().await.unwrap();
-		let current = world.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			world.f.store.run(outside, &TEST_FIXTURE, run).await
+		})
+		.await
+		.unwrap();
 		if done(&current) {
 			return current;
 		}
@@ -292,7 +407,11 @@ async fn step_until(world: &World, run: Uuid, mut done: impl FnMut(&Run) -> bool
 			current.causes
 		);
 	}
-	let current = world.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		world.f.store.run(outside, &TEST_FIXTURE, run).await
+	})
+	.await
+	.unwrap();
 	panic!(
 		"the Run did not reach the expected state: phase={} error={:?} state={:?}",
 		current.phase().as_str(),
@@ -357,12 +476,15 @@ async fn a_preinstalled_page_read_loads_and_runs_without_approvals(
 	let run = only_run(&world).await;
 	let rows = intent_rows(&world).await;
 	assert_eq!(rows, vec![(None, json!([guide]), "alice".to_owned())]);
-	let task = world
-		.f
-		.store
-		.task(&TEST_FIXTURE, run.task_id)
-		.await
-		.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		world
+			.f
+			.store
+			.task(outside, &TEST_FIXTURE, run.task_id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.description, description);
 
 	let finished = step_until(&world, run.id, |run| run.phase().as_str() == "COMPLETED").await;
@@ -448,7 +570,16 @@ async fn url_intents_are_refused_without_page_reading_or_with_an_unusable_addres
 		assert!(body.to_string().contains("INVALID_URL_INTENT"), "{body}");
 	}
 	assert!(intent_rows(&world).await.is_empty());
-	assert!(world.f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+	assert!(
+		aidash_server::database::test_root(async |outside| world
+			.f
+			.store
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
+	);
 	assert!(world.pages.all_calls().is_empty());
 	world.close().await;
 }
@@ -607,7 +738,16 @@ async fn web_request_stops_after_ten_redirects() {
 		))
 		.await;
 	assert!(
-		matches!(result, Err(aidash_application::Error::Invalid(_))),
+		matches!(
+			&result,
+			Err(aidash_application::Error::ToolRefused(refusal))
+				if matches!(
+					**refusal,
+					aidash_domain::tool::ReceiptRefusal::Outside(
+						aidash_domain::tool::outside::OutsideRefusal::WebTooManyRedirects
+					)
+				)
+		),
 		"{result:?}"
 	);
 	let last = format!("/hop/{}", hops - 1);

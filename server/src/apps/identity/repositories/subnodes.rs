@@ -348,6 +348,7 @@ impl CreateScope for Creation<'_> {
 					title,
 					scratch_space_id,
 					created_by: &created_by,
+					completion_review: None,
 				},
 			)
 			.await?;
@@ -691,6 +692,11 @@ impl aidash_application::ports::subnodes::ManageScope for Management<'_> {
 		reason: aidash_domain::subnodes::EndReason,
 	) -> Result<()> {
 		use aidash_application::ports::subnodes::EndScope;
+		crate::apps::execution::repositories::subnodes::wait_in_flight_writes(
+			self.access.tx.native_mut(),
+			subnode.id.0,
+		)
+		.await?;
 		let mut cascade = crate::apps::execution::repositories::subnodes::Cascade {
 			store: &self.federation.store,
 			tx: self.access.tx.native_mut(),
@@ -816,16 +822,26 @@ pub(crate) async fn creator_binding_authority(
 		access,
 	};
 	let config = aidash_domain::registry::AgentConfig::from_snapshot(snapshot)?;
-	let usable = usable_tool_bindings(&mut view, snapshot, &config).await?;
+	let usable = usable_tool_bindings(&mut view, snapshot, &config, BindingUser::Creator).await?;
 	Ok((binding_authority(&usable, &config)?, usable))
 }
 
-/// Resolve tool aliases under the actual caller, including installation revocation.
+/// The caller owns the policy check. A conducted seat uses the Agent from
+/// the resolved snapshot on the current Catalog Node for tool restrictions.
+#[derive(Clone, Copy)]
+pub(crate) enum BindingUser<'a> {
+	Creator,
+	Participant(&'a aidash_domain::nodes::NodeAddress),
+}
+
 pub(crate) async fn usable_tool_bindings(
 	access: &mut Access,
 	snapshot: &BindingSnapshot,
 	config: &aidash_domain::registry::AgentConfig,
+	user: BindingUser<'_>,
 ) -> crate::Result<BindingSnapshot> {
+	use crate::apps::identity::services::catalog;
+	let agent = snapshot.agent.local();
 	let mut usable = snapshot.clone();
 	usable.bindings.clear();
 	for binding in &snapshot.bindings {
@@ -836,14 +852,16 @@ pub(crate) async fn usable_tool_bindings(
 			continue;
 		}
 		let reference = binding.identity.local();
-		match crate::apps::identity::services::catalog::tool_entry(
-			access,
-			&reference,
-			"tool.invoke",
-			binding.alias.as_deref().unwrap_or(&reference.id),
-		)
-		.await
-		{
+		let alias = binding.alias.as_deref().unwrap_or(&reference.id);
+		let entry = match user {
+			BindingUser::Creator => {
+				catalog::tool_entry(access, &reference, "tool.invoke", alias).await
+			}
+			BindingUser::Participant(node) => {
+				catalog::participant_tool_entry(access, &reference, alias, node, &agent).await
+			}
+		};
+		match entry {
 			Ok(entry) => {
 				if aidash_domain::registry::rules::digest(&serde_json::to_value(&entry)?)
 					!= binding.digest

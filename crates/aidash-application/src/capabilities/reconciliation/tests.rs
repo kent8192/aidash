@@ -1,7 +1,8 @@
 use super::*;
-use crate::ports::capabilities::reconciliation::{PermissionVerdict, SignInStart, SignInWait};
+use crate::ports::capabilities::reconciliation::{
+	ExternalArtifactWriter, PermissionVerdict, SignInStart, SignInWait,
+};
 use aidash_domain::ForbiddenReason;
-use aidash_domain::capabilities::operations::MountedFile;
 use aidash_domain::{
 	RunControl, RunMetadata, RunPhase,
 	capabilities::{
@@ -10,7 +11,6 @@ use aidash_domain::{
 	},
 };
 use async_trait::async_trait;
-use base64::{Engine, engine::general_purpose::STANDARD};
 use rstest::{fixture, rstest};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -19,13 +19,11 @@ struct Trace {
 	area: Area,
 	run: RunMetadata,
 	limits: Limits,
-	timeout_ceiling: Option<u64>,
 	capabilities: CoreCapabilities,
 	health: Value,
 	observed: Value,
-	download: Value,
-	files: Vec<MountedFile>,
-	chunks: Vec<Vec<u8>>,
+	artifact_writer: Arc<tokio::sync::Mutex<()>>,
+	peer_settles_before_acquire: bool,
 	calls: Vec<String>,
 	saved: Vec<Snapshot>,
 	events: Vec<Value>,
@@ -107,7 +105,6 @@ fn repository() -> Repository {
 			read_bytes: 8,
 			maximum_seconds: 600,
 		},
-		timeout_ceiling: None,
 		capabilities: CoreCapabilities {
 			shell: true,
 			python: true,
@@ -115,9 +112,8 @@ fn repository() -> Repository {
 		},
 		health: json!({"instance":"runner","protocol":"aidash-runner/1","verified":true,"image":"image","runtime_class":"runsc","probe":{"resources":{"cpu":1,"memory_bytes":100,"swap_bytes":0,"processes":20,"working_bytes":200,"temporary_bytes":300}}}),
 		observed: json!({"status":"running","stdout":""}),
-		download: Value::Null,
-		files: vec![],
-		chunks: vec![],
+		artifact_writer: Arc::default(),
+		peer_settles_before_acquire: false,
 		calls: vec![],
 		saved: vec![],
 		events: vec![],
@@ -194,7 +190,7 @@ impl OperationReconciliationRepository for Repository {
 			None => Ok(()),
 		}
 	}
-	async fn snapshot(&self, id: Uuid) -> Result<Snapshot> {
+	async fn snapshot(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<Snapshot> {
 		assert_eq!(id, Uuid::from_u128(1));
 		self.call("snapshot")?;
 		Ok(self.0.lock().unwrap().operation.clone())
@@ -227,6 +223,9 @@ impl OperationReconciliationRepository for Repository {
 			if result.is_ok()
 				&& let Some(operation) = &scope.pending
 			{
+				if operation.result["artifacts"].is_array() {
+					assert!(trace.artifact_writer.try_lock().is_err());
+				}
 				trace.operation = operation.clone();
 			}
 			result
@@ -236,6 +235,39 @@ impl OperationReconciliationRepository for Repository {
 		assert_eq!(snapshot.id, Uuid::from_u128(1));
 		assert_eq!(snapshot.area_id, Uuid::from_u128(2));
 		self.call("withdraw")
+	}
+	async fn try_acquire_external_artifact_writer(
+		&self,
+		_: &mut crate::OutsideTx,
+		job: Uuid,
+	) -> Result<Option<ExternalArtifactWriter>> {
+		let mut trace = self.0.lock().unwrap();
+		assert_eq!(trace.scopes, 0);
+		assert_eq!(job, trace.operation.id);
+		if trace.peer_settles_before_acquire {
+			trace.operation.state = "completed".into();
+		}
+		Ok(trace
+			.artifact_writer
+			.clone()
+			.try_lock_owned()
+			.ok()
+			.map(|guard| Box::new(guard) as ExternalArtifactWriter))
+	}
+	async fn retain_external_artifacts(
+		&self,
+		_: &mut crate::OutsideTx,
+		_: &Snapshot,
+		_: &dyn RunnerTransport,
+		job: Uuid,
+		files: &[crate::external_agent::TransferFile],
+	) -> Result<Value> {
+		self.call("retain_artifacts")?;
+		let trace = self.0.lock().unwrap();
+		assert_eq!(trace.scopes, 0);
+		assert_eq!(job, trace.operation.id);
+		assert!(trace.artifact_writer.try_lock().is_err());
+		Ok(serde_json::to_value(files)?)
 	}
 	async fn read_external_material(
 		&self,
@@ -267,13 +299,6 @@ impl RunnerTransport for Repository {
 			"Runner called while OperationReconciliationScope is open"
 		);
 		self.call(&format!("request:{method}:{path}"))?;
-		// Tests that set no download read the `abc` output chunk.
-		if method == "GET" && path.contains("/files/") && self.0.lock().unwrap().download.is_null()
-		{
-			return Ok(
-				json!({"data":STANDARD.encode("abc"),"offset":0,"size":3,"digest":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}),
-			);
-		}
 		let mut trace = self.0.lock().unwrap();
 		trace.bodies.extend(body.cloned());
 		if path == "/v1/health" {
@@ -302,9 +327,6 @@ impl RunnerTransport for Repository {
 				}));
 			}
 		}
-		if path.contains("/files/") {
-			return Ok(trace.download.clone());
-		}
 		Ok(trace.observed.clone())
 	}
 }
@@ -312,9 +334,6 @@ impl RunnerTransport for Repository {
 impl OperationReconciliationScope for Scope {
 	fn limits(&self) -> Limits {
 		self.repository.0.lock().unwrap().limits
-	}
-	fn timeout_ceiling(&self, _: &str) -> Option<u64> {
-		self.repository.0.lock().unwrap().timeout_ceiling
 	}
 	async fn load(&mut self, _: Uuid, run: Uuid) -> Result<Loaded> {
 		assert_eq!(run, Uuid::from_u128(3));
@@ -346,23 +365,6 @@ impl OperationReconciliationScope for Scope {
 			.push(operation.clone());
 		self.pending = Some(operation.clone());
 		Ok(())
-	}
-	async fn dispatch_files(&mut self, _: &Snapshot) -> Result<Vec<MountedFile>> {
-		self.repository.call("dispatch_files")?;
-		Ok(self.repository.0.lock().unwrap().files.clone())
-	}
-	async fn upload_files(&mut self, _: &Snapshot) -> Result<Vec<MountedFile>> {
-		self.repository.call("upload_files")?;
-		Ok(self.repository.0.lock().unwrap().files.clone())
-	}
-	async fn read_chunk(&mut self, _: &MountedFile, _: u64) -> Result<Vec<u8>> {
-		self.repository.call("read_chunk")?;
-		let mut trace = self.repository.0.lock().unwrap();
-		Ok(if trace.chunks.is_empty() {
-			vec![]
-		} else {
-			trace.chunks.remove(0)
-		})
 	}
 	async fn record_external_agent_history(
 		&mut self,
@@ -683,6 +685,68 @@ async fn external_agent_opt_out_prevents_dispatch_of_a_prepared_operation(reposi
 	assert!(trace.bodies.is_empty());
 	assert!(trace.saved.is_empty());
 	assert!(!trace.commit);
+}
+
+#[rstest]
+#[tokio::test]
+async fn external_artifact_writer_rechecks_the_job_and_allows_retry_after_failed_persistence(
+	repository: Repository,
+	#[values(false, true)] peer_settles: bool,
+) {
+	use aidash_domain::external_agent::TOOL;
+	let writer = {
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = "running".into();
+		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code",
+			"request":{"operation":"prompt","text":"Write a report"}}});
+		trace.observed = json!({"operation_id":trace.operation.id,"status":"completed",
+			"artifacts_state":"collected","artifacts":[{"id":Uuid::from_u128(99),
+				"path":"report.txt","size":3,
+				"digest":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}],
+			"reply":{"status":"stopped","reason":"end_turn","prompt_queued":true,
+				"session":"delegated","history_truncated":false,"records":[]}});
+		trace.artifact_writer.clone()
+	};
+	let owner = writer.try_lock().unwrap();
+	run(&repository).await.unwrap();
+	{
+		let mut trace = repository.0.lock().unwrap();
+		assert!(!trace.calls.iter().any(|call| call == "retain_artifacts"));
+		assert!(trace.saved.is_empty());
+		trace.peer_settles_before_acquire = peer_settles;
+		trace.failure = Some(("persist".into(), false));
+	}
+	drop(owner);
+
+	let result = run(&repository).await;
+	assert!(writer.try_lock().is_ok());
+	if peer_settles {
+		result.unwrap();
+		let trace = repository.0.lock().unwrap();
+		assert!(!trace.calls.iter().any(|call| call == "retain_artifacts"));
+		assert!(trace.saved.is_empty());
+		return;
+	}
+	assert!(matches!(result, Err(Error::Internal(message)) if message == "fault:persist"));
+	repository.0.lock().unwrap().failure = None;
+	run(&repository).await.unwrap();
+	assert!(writer.try_lock().is_ok());
+	let trace = repository.0.lock().unwrap();
+	assert_eq!(trace.operation.state, "completed");
+	assert_eq!(
+		trace.operation.result["artifacts"],
+		trace.observed["artifacts"]
+	);
+	assert_eq!(
+		trace
+			.calls
+			.iter()
+			.filter(|call| *call == "retain_artifacts")
+			.count(),
+		2
+	);
 }
 
 #[rstest]

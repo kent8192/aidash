@@ -411,6 +411,7 @@ impl Playbook {
 				approvals: Vec::new(),
 				topology: Some(task.topology.topology_with(participants)),
 				dependencies: task.dependencies.iter().map(wait).collect(),
+				fold_verification: None,
 			});
 		}
 		if open.is_empty() {

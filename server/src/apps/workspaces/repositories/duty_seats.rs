@@ -332,6 +332,7 @@ fn ready_to_settle() -> Condition {
 /// those whose team is done and sends its result. Oldest first, across Tenants,
 /// from past the `(created_at, id)` a previous page ended at.
 pub(crate) async fn due(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	after: Option<(DateTime<Utc>, Uuid)>,
 	limit: u64,
@@ -360,7 +361,7 @@ pub(crate) async fn due(
 	}
 	native::query_as(&due.to_string(PostgresQueryBuilder))
 		.columns(&["tenant", "id", "created_at"])
-		.fetch_all(pool.in_scope(&scope))
+		.fetch_all(pool.in_scope_with(outside, &scope))
 		.await
 }
 

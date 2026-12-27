@@ -63,6 +63,11 @@ pub enum PersistedCapability {
 	/// A provider saw this Run's Skill source envelopes without their integrity
 	/// pins (#2014), so a Worker that renders them pinned must not resume it.
 	PublicSkillRendering,
+	/// A Run waits for Completion Review or carries feedback from a
+	/// completed review or failed verification (ADR 0271).
+	CompletionReviewWait,
+	/// Reconcile a billed main attempt before another dispatch.
+	MainInference,
 }
 impl PersistedCapability {
 	pub const ALL: &'static [Self] = &[
@@ -83,6 +88,8 @@ impl PersistedCapability {
 		Self::ConductorRequests,
 		Self::ProfileHoldWait,
 		Self::PublicSkillRendering,
+		Self::CompletionReviewWait,
+		Self::MainInference,
 	];
 
 	/// What this build can load. A worker only leases Runs whose state needs a subset.
@@ -108,6 +115,8 @@ impl PersistedCapability {
 			Self::ConductorRequests => "conductor_requests",
 			Self::ProfileHoldWait => "profile_hold_wait",
 			Self::PublicSkillRendering => "public_skill_rendering",
+			Self::CompletionReviewWait => "completion_review_wait",
+			Self::MainInference => "main_inference",
 		}
 	}
 }
@@ -196,6 +205,15 @@ impl RecoveryState {
 					.then_some(PersistedCapability::ConductorRequests),
 			)
 			.chain(
+				self.completion_feedback
+					.then_some(PersistedCapability::CompletionReviewWait),
+			)
+			.chain(
+				self.main_inference
+					.is_some()
+					.then_some(PersistedCapability::MainInference),
+			)
+			.chain(
 				self.public_skill_rendering
 					.then_some(PersistedCapability::PublicSkillRendering),
 			)
@@ -231,6 +249,10 @@ impl RunState {
 				| WaitingState::Settle {
 					resume: ResumeState::ToolCall(s),
 					..
+				}
+				| WaitingState::CompletionReview {
+					resume: ResumeState::ToolCall(s),
+					..
 				} => Some(s),
 				_ => None,
 			},
@@ -255,6 +277,7 @@ impl StateRequirements {
 			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Outage { .. })).then_some(PersistedCapability::OutageWait))
 			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::ExternalAgentAllowance { .. })).then_some(PersistedCapability::ExternalAgentAllowanceWait))
 			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Settle { .. })).then_some(PersistedCapability::SettleWait))
+			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::CompletionReview { .. })).then_some(PersistedCapability::CompletionReviewWait))
 			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::ProfileHold { .. })).then_some(PersistedCapability::ProfileHoldWait))
 			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Operation { .. } | WaitingState::TaskWait { .. })).then_some(PersistedCapability::EventWait))
 			.collect();

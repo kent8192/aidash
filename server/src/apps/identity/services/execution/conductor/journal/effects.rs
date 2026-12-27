@@ -402,66 +402,14 @@ async fn close_open_node_task(
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
-	use aidash_domain::{nodes::DeploymentId, tenancy::TenantName};
+	use crate::apps::identity::services::execution::conductor::registry_fixtures::seed_agent;
+	use crate::database::fixture::AccessFixture as _;
+	use crate::database::fixture::PoolFixture as _;
+	use aidash_domain::nodes::DeploymentId;
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	};
-	use serde_json::{Value, json};
-
-	fn test_entry(kind: &str, id: &str, config: Value) -> crate::registry::Entry {
-		serde_json::from_value(json!({
-			"id": id,
-			"version": "1.0.0",
-			"kind": kind,
-			"name": {"en": id, "ja": id},
-			"description": {"en": "test fixture"},
-			"capabilities": ["web.search"],
-			"languages": ["en"],
-			"config": config
-		}))
-		.unwrap()
-	}
-
-	async fn seed_agent(store: &crate::store::Store) -> crate::registry::Entry {
-		let acme = TenantName::new("acme").unwrap();
-		let registry =
-			crate::registry::Registry::new(store.pool.clone(), &store.deployment).unwrap();
-		registry
-			.register(
-				&acme,
-				test_entry(
-					"model",
-					"model",
-					json!({
-						"provider": "openai_compatible",
-						"model_id": "fixture",
-						"endpoint": "http://127.0.0.1:9999/v1",
-						"context_window": 128000,
-						"provider_max_output_tokens": 4096,
-						"modalities": ["text"],
-						"cost": {}
-					}),
-				),
-			)
-			.await
-			.unwrap();
-		registry
-			.register(
-				&acme,
-				test_entry(
-					"agent",
-					"worker",
-					json!({
-						"model": {"id": "model", "version": "1.0.0"},
-						"instructions": "Work",
-						"bindings": [],
-						"remove_default": []
-					}),
-				),
-			)
-			.await
-			.unwrap()
-	}
+	use serde_json::json;
 
 	#[rstest::rstest]
 	#[tokio::test]
@@ -737,7 +685,11 @@ mod tests {
 				.unwrap();
 			tx.commit().await.unwrap();
 		}
-		crate::apps::execution::repositories::settle::drain(&store, &scope, card.id).await;
+		crate::database::test_root(async |outside| {
+			crate::apps::execution::repositories::settle::drain(outside, &store, &scope, card.id)
+				.await
+		})
+		.await;
 		assert_eq!(
 			control(busy).await,
 			if pause.is_some() {
@@ -797,9 +749,9 @@ mod tests {
 		let (run_a, run_b) = (runs[0], runs[1]);
 
 		// Queue both A and B while both Runs are busy so both remain in `card_effects`.
-		let mut holder_a = store.pool.begin(&scope).await.unwrap();
+		let mut holder_a = store.pool.begin_elsewhere(&scope).await.unwrap();
 		RunInput::locked_run(&mut *holder_a, run_a).await.unwrap();
-		let mut holder_b = store.pool.begin(&scope).await.unwrap();
+		let mut holder_b = store.pool.begin_elsewhere(&scope).await.unwrap();
 		RunInput::locked_run(&mut *holder_b, run_b).await.unwrap();
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
@@ -820,30 +772,37 @@ mod tests {
 		holder_b.rollback().await.unwrap();
 
 		// Force A to fail while its Run is still locked; capture its effect ID across rollback.
-		let (step_err, attempted_a) =
+		let (step_err, attempted_a) = crate::database::test_root(async |outside| {
 			crate::apps::execution::repositories::settle::effect_step_for_test(
-				&store, &scope, card.id,
+				outside, &store, &scope, card.id,
 			)
-			.await;
+			.await
+		})
+		.await;
 		assert!(step_err.is_err(), "A must fail while run_a is locked");
 		let id_a = attempted_a.expect("failed step must return attempted effect A's ID");
 
 		// Release A and let a competing Card Writer apply and delete A before accounting runs.
 		holder_a.rollback().await.unwrap();
-		let (competing_ok, competing_id) =
+		let (competing_ok, competing_id) = crate::database::test_root(async |outside| {
 			crate::apps::execution::repositories::settle::effect_step_for_test(
-				&store, &scope, card.id,
+				outside, &store, &scope, card.id,
 			)
-			.await;
+			.await
+		})
+		.await;
 		assert!(competing_ok.unwrap());
 		assert_eq!(competing_id, Some(id_a));
 
 		// Even repeated non-transient failure accounting for A must no-op and never touch B.
 		let fatal = crate::Error::Invalid("simulated non-transient failure on A".into());
 		for _ in 0..4 {
-			crate::apps::execution::repositories::settle::effect_failed_for_test(
-				&store, &scope, card.id, id_a, &fatal, false,
-			)
+			crate::database::test_root(async |outside| {
+				crate::apps::execution::repositories::settle::effect_failed_for_test(
+					outside, &store, &scope, card.id, id_a, &fatal, false,
+				)
+				.await
+			})
 			.await
 			.unwrap();
 		}
@@ -872,7 +831,11 @@ mod tests {
 		assert!(failed_at.is_none());
 
 		// Healthy B then applies once via the Card Writer and empties the queue.
-		crate::apps::execution::repositories::settle::drain(&store, &scope, card.id).await;
+		crate::database::test_root(async |outside| {
+			crate::apps::execution::repositories::settle::drain(outside, &store, &scope, card.id)
+				.await
+		})
+		.await;
 		let mut verify = store.pool.begin(&scope).await.unwrap();
 		assert_eq!(
 			RunInput::read_run(&mut *verify, run_a)
@@ -924,13 +887,20 @@ mod tests {
 		let authorization = crate::authorization::Authorization {
 			pool: store.pool.clone(),
 		};
-		let token = authorization
-			.issue_credential("acme", "alice", 3600, "deployment_administrator")
+		let token = crate::database::test_root(async |outside| {
+			authorization
+				.issue_credential(outside, "acme", "alice", 3600, "deployment_administrator")
+				.await
+		})
+		.await
+		.unwrap()
+		.token;
+		let crate::authorization::identity::Actor::Subject(identity) =
+			crate::database::test_root(async |outside| {
+				authorization.authenticate(outside, &token).await
+			})
 			.await
 			.unwrap()
-			.token;
-		let crate::authorization::identity::Actor::Subject(identity) =
-			authorization.authenticate(&token).await.unwrap()
 		else {
 			panic!("expected subject credential");
 		};
@@ -1185,7 +1155,11 @@ mod tests {
 		// Once the lock clears and the Card Writer drains `card_effects`, the task cancels and
 		// stop settlement completes.
 		holder.rollback().await.unwrap();
-		crate::apps::execution::repositories::settle::drain(&store, &scope, card.id).await;
+		crate::database::test_root(async |outside| {
+			crate::apps::execution::repositories::settle::drain(outside, &store, &scope, card.id)
+				.await
+		})
+		.await;
 
 		let mut after_tx = store.pool.begin(&scope).await.unwrap();
 		let task_after = goals::task(&mut *after_tx, item_task.id, false)
@@ -1340,7 +1314,7 @@ mod tests {
 		hold_cancel.rollback().await.unwrap();
 
 		// Hold `settle_task` locked so `step` fails with 55P03 across the entire turn.
-		let mut hold_settle = store.pool.begin(&scope).await.unwrap();
+		let mut hold_settle = store.pool.begin_elsewhere(&scope).await.unwrap();
 		crate::database::lock_order::query_one(
 			&mut *hold_settle,
 			crate::database::lock_order::LockResource::Tasks,
@@ -1358,12 +1332,16 @@ mod tests {
 
 		tokio::time::timeout(
 			Duration::from_secs(5),
-			crate::apps::execution::repositories::settle::drain_for_test(
-				&store,
-				&scope,
-				card.id,
-				Duration::from_secs(2),
-			),
+			crate::database::test_root(async |outside| {
+				crate::apps::execution::repositories::settle::drain_for_test(
+					outside,
+					&store,
+					&scope,
+					card.id,
+					Duration::from_secs(2),
+				)
+				.await
+			}),
 		)
 		.await
 		.expect("the turn must end on time");

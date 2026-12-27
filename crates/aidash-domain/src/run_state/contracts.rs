@@ -97,6 +97,9 @@ pub enum ActivationTrigger {
 	Reconciliation {
 		request_id: Uuid,
 	},
+	CompletionReview {
+		review_id: Uuid,
+	},
 }
 
 /// 3. Input admission: accept, defer, or refuse new `RunInput`
@@ -351,6 +354,17 @@ pub fn derive_lifecycle(state: &RunState, control: RunControl) -> ExecutionLifec
 	}
 }
 
+/// Whether a `WaitingState::FailureDelivery` row is immediately eligible
+/// without waiting for `wake_at`.
+///
+/// Stopping a Run (`RunControl::Cancelled`) expedites its initial delivery
+/// attempt (`last_delivery_error.is_none()`). Once an attempt fails and records
+/// `last_delivery_error`, subsequent retries obey `wake_at` backoff so a
+/// refused or failing delivery cannot starve unrelated Runs (#2268).
+pub fn failure_delivery_immediate(control: RunControl, last_delivery_error: Option<&str>) -> bool {
+	control == RunControl::Cancelled && last_delivery_error.is_none()
+}
+
 pub fn derive_scheduling(
 	state: &RunState,
 	recovery: &RecoveryState,
@@ -366,6 +380,19 @@ pub fn derive_scheduling(
 	}
 	if state.phase().is_terminal() || control == RunControl::Paused {
 		return SchedulingContract::None;
+	}
+	if let RunState::Waiting(wait) = state
+		&& let WaitingState::FailureDelivery {
+			wake_at,
+			last_delivery_error,
+			..
+		} = wait.as_ref()
+	{
+		return if failure_delivery_immediate(control, last_delivery_error.as_deref()) {
+			SchedulingContract::WorkerNow
+		} else {
+			SchedulingContract::Deadline { wake_at: *wake_at }
+		};
 	}
 	if control == RunControl::Cancelled {
 		return SchedulingContract::WorkerNow;
@@ -451,6 +478,11 @@ pub fn derive_scheduling(
 			WaitingState::Settle { request_id, .. } => SchedulingContract::CardWriter {
 				request_id: *request_id,
 			},
+			WaitingState::CompletionReview { review_id, .. } => {
+				SchedulingContract::Activation(ActivationTrigger::CompletionReview {
+					review_id: *review_id,
+				})
+			}
 		},
 		_ => match &recovery.retry {
 			Some(retry) => SchedulingContract::Deadline { wake_at: retry.at },
@@ -484,7 +516,9 @@ pub fn derive_input_admission(
 		}
 		ExecutionLifecycle::Active => {}
 	}
-	if matches!(state, RunState::ToolCall(tool) if tool.finalizing) {
+	if matches!(state, RunState::ToolCall(tool) if tool.finalizing)
+		|| matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::CompletionReview { .. }))
+	{
 		return InputAdmission::Refuse(InputRefusal::Finalizing);
 	}
 	if !ledger_ready && leased {
@@ -670,6 +704,7 @@ pub fn derive_handoff_readiness(
 				WaitingState::Operation { .. }
 					| WaitingState::Reconciliation { .. }
 					| WaitingState::Approval { .. }
+					| WaitingState::CompletionReview { .. }
 			)
 	) {
 		return HandoffReadiness::Blocked(HandoffBlock::UnsupportedWaitState);

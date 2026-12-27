@@ -1,6 +1,29 @@
 //! Explicit conversion keeps native row codecs out of capability business state.
 use crate::apps::execution::capabilities::serializers::records::Record as NativeRecord;
+use crate::store::Store;
+use aidash_application::tenancy::TenancyScope;
 use aidash_domain::capabilities::records::Record;
+use reinhardt::query::{
+	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, QueryStatementBuilder as _,
+};
+use uuid::Uuid;
+
+pub(super) async fn snapshot(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	id: Uuid,
+	scope: &TenancyScope,
+) -> crate::Result<Record> {
+	let record: NativeRecord = crate::database::native::query_as(
+		&super::sessions::select("core_records")
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(store.pool.in_scope_with(outside, scope))
+	.await?;
+	Ok(domain(record))
+}
+
 pub(crate) fn domain(record: NativeRecord) -> Record {
 	Record {
 		id: record.id,

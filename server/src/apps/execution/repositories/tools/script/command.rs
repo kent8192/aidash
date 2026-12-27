@@ -90,7 +90,10 @@ pub(crate) async fn execute(
 	run: &Run,
 	call: ScriptCall<'_>,
 ) -> Result<ScriptEnd> {
-	let record = match authority.script_invocation(store, run, call).await? {
+	let record = match authority
+		.script_invocation(outside, store, run, call)
+		.await?
+	{
 		StartInvocationOutcome::Started(record) | StartInvocationOutcome::Deduplicated(record) => {
 			record
 		}
@@ -345,11 +348,11 @@ struct Decided {
 impl Decided {
 	/// The end of a call that read data from outside its Node. Its result and
 	/// error have no approved destination, so they may only say that it ended.
-	fn withheld(self) -> Self {
+	fn withheld(self, is_router: bool) -> Self {
 		let told = self
 			.output
 			.as_ref()
-			.is_some_and(|output| !flows::says_nothing(output));
+			.is_some_and(|output| !flows::says_nothing_for(output, is_router));
 		Self {
 			status: if told {
 				InvocationStatus::Failed
@@ -473,7 +476,26 @@ async fn record_end(
 				None => false,
 			};
 			let decided = if crossed {
-				decided.clone().withheld()
+				let is_router = match (record.duty_id, record.task_id) {
+					(Some(duty_id), Some(task_id)) => {
+						let role: Option<String> = crate::database::native::query_scalar(
+							// orm-query-exception: reads only role without loading script source/stdin
+							&Query::select()
+								.column(Alias::new("role"))
+								.from(Alias::new("duty_script_runs"))
+								.and_where(Expr::col("tenant").eq(Expr::value(&record.tenant)))
+								.and_where(Expr::col("duty_id").eq(Expr::value(duty_id)))
+								.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
+								.limit(1)
+								.to_string(PostgresQueryBuilder),
+						)
+						.scalar_optional(&mut **tx)
+						.await?;
+						role.as_deref() == Some("router")
+					}
+					_ => false,
+				};
+				decided.clone().withheld(is_router)
 			} else {
 				decided.clone()
 			};
@@ -534,7 +556,7 @@ mod tests {
 				error: error.map(str::to_owned),
 				image_digest: None,
 			}
-			.withheld()
+			.withheld(true)
 		};
 		let kept = end(Some(output.clone()), None);
 		assert_eq!(kept.status, expected);

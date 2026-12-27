@@ -1,3 +1,4 @@
+import { ReviewOverride } from "./completion-settings";
 import { PlaybookPreview } from "./topology/playbook-view";
 import { editablePlaybook, openDuties, openSeats } from "./topology/playbook";
 import { useTaskModel } from "./task-model-fields";
@@ -54,7 +55,7 @@ const copy = {
     title: "職務",
     mine: "自分の職務",
     tenant: "Tenant のすべての職務",
-    hint: "職務は、設定した人（依頼者）として実行されます。その人の承認モード・承認ルール・接続が適用されます。職務の仕事は職務専用のスレッドで行われます。",
+    hint: "職務は、設定した人（依頼者）として実行されます。その人の承認モード・承認ルール・接続が適用されます。実行ごとに新しいカードとスレッドが作成されます。",
     empty: "職務はありません。",
     create: "職務を設定",
     edit: "変更",
@@ -93,7 +94,7 @@ const copy = {
     timeZone: "タイムゾーン",
     everyMinutes: "間隔（分）",
     pauseAfterFailures: "何回続けて失敗したら一時停止するか（0 なら止めない）",
-    thread: "職務のスレッド",
+    thread: "職務の登録用スレッド",
     mode: "承認モード",
     defaultMode: "自分の既定",
     lateness: "許容する遅れ（分）",
@@ -145,7 +146,7 @@ const copy = {
     title: "Duties",
     mine: "My Duties",
     tenant: "All Duties of the Tenant",
-    hint: "A Duty runs as the person who set it up, its Requester, with their Approval Mode, Approval Rules and connections. Its Tasks work in the Duty's own Thread.",
+    hint: "A Duty runs as the person who set it up, its Requester, with their Approval Mode, Approval Rules and connections. Each invocation opens a new Card and Thread.",
     empty: "No Duties.",
     create: "Register a Duty",
     edit: "Edit",
@@ -185,7 +186,7 @@ const copy = {
     everyMinutes: "Every (minutes)",
     pauseAfterFailures:
       "Pause after this many failed Tasks in a row (0: never)",
-    thread: "The Duty's Thread",
+    thread: "Registration Thread",
     mode: "Approval Mode",
     defaultMode: "My default",
     lateness: "Maximum lateness (minutes)",
@@ -1474,6 +1475,10 @@ function DutyEditor({
             )}
         </NativeSelect>
       </Field>
+      <ReviewOverride
+        value={form.completionReview}
+        change={(value) => set("completionReview", value)}
+      />
       {spaces.isError && <Alert>{t("scratchLoadError")}</Alert>}
       <Hint>{words.scriptHint}</Hint>
       {form.target === "conductor" && <Hint>{words.conductorScriptHint}</Hint>}

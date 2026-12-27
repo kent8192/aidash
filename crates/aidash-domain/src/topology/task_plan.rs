@@ -31,6 +31,10 @@ pub struct PlannedTask {
 	pub topology: Option<Topology>,
 	#[serde(default)]
 	pub dependencies: Vec<TaskDependency>,
+	// Serial Fold Verification evaluated when this Task finishes before
+	// merging into its parent's Task Layer or Space Base (ADR 0271).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub fold_verification: Option<crate::scratch::FoldVerificationPolicy>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -781,6 +785,18 @@ fn validate_graph(
 				));
 			}
 		}
+		if task
+			.fold_verification
+			.as_ref()
+			.is_some_and(|policy| !policy.is_valid())
+		{
+			violations.push(Violation::new(
+				Rule::Form,
+				"invalid_fold_verification",
+				format!("{path}/fold_verification"),
+				"Provide a non-empty command or integration_criteria for fold_verification.",
+			));
+		}
 		if by_id.insert(task.id.as_str(), index).is_some() {
 			violations.push(Violation::new(
 				Rule::Form,
@@ -966,6 +982,7 @@ mod migration_tests {
 			approvals: vec![],
 			topology: Some(worker_topology(agent)),
 			dependencies: vec![],
+			fold_verification: None,
 		}
 	}
 

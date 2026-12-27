@@ -10,7 +10,7 @@ use crate::{
 };
 use aidash_application::preview::{AppEventStream, AppNotice};
 use aidash_domain::app_api::AidashDataKind;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	TableRef,
@@ -20,10 +20,6 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-/// A version is dated before its transaction commits, so a look goes back this
-/// far. No transaction that writes a Record lives longer: PostgreSQL stops each
-/// of its few statements, waits for locks included, after five minutes.
-const LOOK_BACK_MINUTES: i64 = 15;
 /// The changes one look reads of each Collection, the newest ones. The bound is
 /// for each of them, so a busy one never hides another's change. A page that
 /// hears of these refetches the Collection anyway.
@@ -88,7 +84,7 @@ impl Position {
 		&mut self,
 		tx: &mut Transaction,
 		stream: &AppEventStream,
-		now: DateTime<Utc>,
+		_now: DateTime<Utc>,
 	) -> Result<Vec<AppNotice>> {
 		let first = self.sequence.is_none();
 		let nodes: Vec<String> = stream
@@ -135,7 +131,7 @@ impl Position {
 			})
 			.collect();
 		if stream.records {
-			notices.extend(self.records(tx, stream, &nodes, now).await?);
+			notices.extend(self.records(tx, stream, &nodes).await?);
 		}
 		Ok(if first { Vec::new() } else { notices })
 	}
@@ -182,7 +178,6 @@ impl Position {
 		tx: &mut Transaction,
 		stream: &AppEventStream,
 		nodes: &[String],
-		now: DateTime<Utc>,
 	) -> Result<Vec<AppNotice>> {
 		// Read before the rows, so that it is not younger than what they miss.
 		let running: String = native::query_scalar(
@@ -230,9 +225,6 @@ impl Position {
 			)
 			.and_where(collection("tenant").eq(Expr::value(stream.tenant.as_str())))
 			.and_where(collection("node").is_in(nodes.to_vec()))
-			.and_where(
-				version("changed_at").gt(Expr::value(now - Duration::minutes(LOOK_BACK_MINUTES))),
-			)
 			.and_where(since(&last));
 		if !self.told_records.is_empty() {
 			query.and_where(version("id").is_not_in(told(&self.told_records)));
@@ -321,14 +313,21 @@ async fn stamps(tx: &mut Transaction, query: String) -> Result<BTreeMap<String, 
 		.collect())
 }
 
-/// Each Node's Duties, as a mark that moves when one is made, edited or removed.
+/// Each Node's Duties and their triggers, as a mark that moves when one is
+/// made, edited or removed.
 fn duty_edits(stream: &AppEventStream, nodes: &[String]) -> String {
 	let duty = |name: &'static str| Expr::col((Alias::new("d"), Alias::new(name)));
 	let thread = |name: &'static str| Expr::col((Alias::new("t"), Alias::new(name)));
+	let trigger = |name: &'static str| Expr::col((Alias::new("tr"), Alias::new(name)));
 	Query::select()
 		.column((Alias::new("t"), Alias::new("node")))
 		.expr_as(
-			Expr::cust("(EXTRACT(EPOCH FROM MAX(d.updated_at)) * 1000000)::bigint + COUNT(*)"),
+			Expr::cust(
+				"(EXTRACT(EPOCH FROM MAX(d.updated_at)) * 1000000)::bigint \
+				 + COUNT(DISTINCT d.id) \
+				 + COUNT(tr.id) \
+				 + (ABS(COALESCE(BIT_XOR(hashtextextended(tr.id::text, 0)), 0)) & 1099511627775)::bigint",
+			),
 			Alias::new("stamp"),
 		)
 		.from_as(Alias::new("duties"), Alias::new("d"))
@@ -337,6 +336,12 @@ fn duty_edits(stream: &AppEventStream, nodes: &[String]) -> String {
 			thread("id")
 				.eq(duty("thread_id"))
 				.and(thread("tenant").eq(duty("tenant"))),
+		)
+		.left_join(
+			TableRef::table_alias(Alias::new("duty_triggers"), Alias::new("tr")),
+			trigger("duty_id")
+				.eq(duty("id"))
+				.and(trigger("tenant").eq(duty("tenant"))),
 		)
 		.and_where(duty("tenant").eq(Expr::value(stream.tenant.as_str())))
 		.and_where(thread("node").is_in(nodes.to_vec()))

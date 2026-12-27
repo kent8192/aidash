@@ -5,8 +5,8 @@
 //! symlinks, and GraphQL files), CDN SRI pinning against the allowlist, bundled
 //! Script tool declarations, Duty template references, and `settings_schema`.
 use aidash_domain::apps::{
-	AppManifest, DEFAULT_CDN_ALLOWLIST, is_safe_relative_path, validate_app_manifest,
-	validate_package_files,
+	AppDutyTemplate, AppManifest, DEFAULT_CDN_ALLOWLIST, is_safe_relative_path,
+	validate_app_manifest, validate_package_files,
 };
 use clap::Parser;
 use serde_json::json;
@@ -187,6 +187,20 @@ fn main() -> ExitCode {
 			}
 		}
 		if let Err(err) = manifest.effective_declared_effects() {
+			errors.push(err.to_string());
+		}
+		if let Err(err) = AppDutyTemplate::read_all(manifest, |rel| {
+			if !is_safe_relative_path(rel) {
+				return Err(aidash_domain::Error::Invalid(format!(
+					"unsafe Duty template path '{rel}'"
+				)));
+			}
+			fs::read_to_string(cli.path.join(rel)).map_err(|read_err| {
+				aidash_domain::Error::Invalid(format!(
+					"failed to read Duty template '{rel}': {read_err}"
+				))
+			})
+		}) {
 			errors.push(err.to_string());
 		}
 	}

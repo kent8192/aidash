@@ -14,6 +14,7 @@ use crate::apps::registry::repositories::script_tools::{
 	Dispatch, Ending, InvocationStatus, NewInvocation, get_invocation, mark_dispatched,
 	start_invocation,
 };
+use crate::database::fixture::PoolFixture as _;
 use crate::database::{run_owner, run_root};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::tool::script::ScriptReplay;

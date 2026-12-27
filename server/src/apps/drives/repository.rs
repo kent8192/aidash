@@ -1333,13 +1333,14 @@ pub(crate) struct Deliverables<'a> {
 impl aidash_application::deliverables::DeliverablePort for Deliverables<'_> {
 	async fn published_versions(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		task: Uuid,
 	) -> aidash_application::Result<Vec<aidash_application::deliverables::DriveVersionRef>> {
 		let scope = aidash_application::tenancy::TenancyScope::tenant(self.tenant)?;
 		Ok(self
 			.store
 			.pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				published_versions(tx, self.tenant, task).await
 			})
 			.await?
@@ -1359,8 +1360,11 @@ pub(crate) async fn published_files(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	task: Uuid,
-) -> Result<Vec<aidash_domain::goal::evidence::PublishedFile>> {
-	use aidash_domain::goal::evidence::PublishedFile;
+) -> Result<(
+	Vec<aidash_domain::goal::evidence::PublishedFile>,
+	Vec<aidash_domain::goal::evidence::VerifiedPublicationDigest>,
+)> {
+	use aidash_domain::goal::evidence::{PublishedFile, VerifiedPublicationDigest};
 	let mut query = Query::select();
 	let entries = Alias::new("drive_entries");
 	let versions = Alias::new("drive_versions");
@@ -1398,16 +1402,21 @@ pub(crate) async fn published_files(
 		digest: String,
 		added_in_version: i64,
 	}
-	Ok(rows::<Published>(tx, &query)
-		.await?
-		.into_iter()
-		.map(|entry| PublishedFile {
+	let mut files = Vec::new();
+	let mut publications = Vec::new();
+	for entry in rows::<Published>(tx, &query).await? {
+		publications.push(VerifiedPublicationDigest {
+			destination: entry.path.clone(),
+			content_digest: entry.digest.clone(),
+		});
+		files.push(PublishedFile {
 			path: entry.path,
 			bytes: entry.size,
 			version: entry.added_in_version,
 			digest: entry.digest.chars().take(12).collect(),
-		})
-		.collect())
+		});
+	}
+	Ok((files, publications))
 }
 
 #[cfg(test)]

@@ -80,7 +80,7 @@ fn descriptors_can_lower_but_never_raise_provider_concurrency() {
 		Concurrency::SharedRead
 	);
 	assert!(declared("file_read", Some(Concurrency::Sequential)).is_ok());
-	for operation in ["apply_patch", "skill_read", "shell", "outbound_get"] {
+	for operation in ["apply_patch", "skill_asset_read", "shell", "outbound_get"] {
 		assert!(declared(operation, Some(Concurrency::Sequential)).is_ok());
 		assert!(declared(operation, Some(Concurrency::SharedRead)).is_err());
 	}
@@ -179,7 +179,6 @@ fn exposure_and_skill_asset_operations_are_builtin_core_operations() {
 		("capability_search", "core.exposure@1"),
 		("capability_describe", "core.exposure@1"),
 		("capability_load", "core.exposure@1"),
-		("capability_unload", "core.exposure@1"),
 		("skill_asset_read", "core.skills@1"),
 	] {
 		assert_eq!(core_provider(operation), Some(provider));
@@ -198,7 +197,7 @@ fn exposure_and_skill_asset_operations_are_builtin_core_operations() {
 		);
 		assert_eq!(
 			contract.behavior.exposure_update,
-			matches!(operation, "capability_load" | "capability_unload")
+			operation == "capability_load"
 		);
 	}
 }

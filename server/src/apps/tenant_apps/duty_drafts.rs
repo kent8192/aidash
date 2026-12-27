@@ -55,6 +55,10 @@ pub struct CreateAppDutyRequest {
 	pub agent: EntityRef,
 	#[serde(default)]
 	pub task_model: Option<TaskModel>,
+	/// Optional client-generated key so retries after a lost response return
+	/// the Duty already created.
+	#[serde(default)]
+	pub idempotency_key: Option<String>,
 }
 
 /// A draft as a person is shown it.
@@ -74,7 +78,7 @@ impl ShownDutyDraft {
 }
 
 /// The Duty a person created from a template.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CreatedAppDuty {
 	pub duty_id: Uuid,
 	pub thread_id: Uuid,
@@ -193,6 +197,55 @@ pub async fn create(
 	request: CreateAppDutyRequest,
 ) -> TenantAppsResult<CreatedAppDuty> {
 	let created = scoped(outside, f, identity, async |access| {
+		let tenant = access.identity.tenant.clone();
+		let key = request
+			.idempotency_key
+			.as_deref()
+			.map(str::trim)
+			.filter(|raw| !raw.is_empty())
+			.map(|raw| {
+				let req_digest = digest(&json!([
+					"app-duty",
+					placement,
+					request.draft.template_id,
+					request.draft.node,
+					request.draft.params,
+					request.digest,
+					request.agent,
+					request.task_model,
+				]));
+				let id = Uuid::new_v5(
+					&Uuid::NAMESPACE_OID,
+					format!(
+						"app-duty:{tenant}:{}:{placement}:{raw}",
+						access.identity.subject
+					)
+					.as_bytes(),
+				);
+				crate::apps::collections::repository::request_keys::RequestKey {
+					id,
+					digest: req_digest,
+				}
+			});
+		if let Some(ref req_key) = key {
+			use crate::apps::collections::repository::request_keys::{self, Claim};
+			match request_keys::claim(&mut *access.tx, &tenant, &request.draft.node, req_key)
+				.await?
+			{
+				Claim::New => {}
+				Claim::Repeated(Some(saved)) => {
+					let created: CreatedAppDuty =
+						serde_json::from_value(saved).map_err(Error::from)?;
+					return Ok(created);
+				}
+				Claim::Repeated(None) => {
+					return Err(TenantAppsError::conflict(
+						"IDEMPOTENCY_CONFLICT",
+						"this Duty creation key is already in use",
+					));
+				}
+			}
+		}
 		let (node, shown) = draft_in(access, builtins, placement, request.draft).await?;
 		if shown.digest != request.digest {
 			return Err(TenantAppsError::conflict(
@@ -221,10 +274,20 @@ pub async fn create(
 		for trigger in draft.triggers {
 			add_trigger(&mut scope, &duty, trigger).await?;
 		}
-		Ok(CreatedAppDuty {
+		let created = CreatedAppDuty {
 			duty_id: duty.id,
 			thread_id: duty.thread_id,
-		})
+		};
+		if let Some(ref req_key) = key {
+			crate::apps::collections::repository::request_keys::keep(
+				&mut *scope.access.tx,
+				&tenant,
+				req_key.id,
+				serde_json::to_value(&created).map_err(Error::from)?,
+			)
+			.await?;
+		}
+		Ok(created)
 	})
 	.await?;
 	f.notify.notify_waiters();

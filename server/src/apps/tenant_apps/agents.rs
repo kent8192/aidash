@@ -427,13 +427,17 @@ pub(crate) async fn tell_about_lost_agents(
 
 /// The Agent `place` of the calling app asks.
 pub(crate) async fn agent_of_place(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
 	place: &str,
 ) -> Result<String> {
 	let app = calling_app(scope)?;
-	let mut access = open_app_access(store, identity, scope).await?;
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		open_app_access(&opening, store, identity, scope).await
+	})
+	.await?;
 	let found = version(&mut access, &app.id, &app.version).await;
 	let (manifest, chosen) = access
 		.finish(found)
@@ -476,13 +480,17 @@ pub struct AppAgentObject {
 /// Resolves `appAgents`: whether each Agent the app asks can be used on `node`,
 /// decided as `startAgent` decides it.
 pub(crate) async fn app_agents(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
 	node: &NodeName,
 ) -> Result<Vec<AppAgentObject>> {
 	let app = calling_app(scope)?;
-	let mut access = open_app_access(store, identity, scope).await?;
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		open_app_access(&opening, store, identity, scope).await
+	})
+	.await?;
 	let listed = async {
 		let resource = access.node_resource(node).await?;
 		access.require(&resource, NODE_USE).await?;

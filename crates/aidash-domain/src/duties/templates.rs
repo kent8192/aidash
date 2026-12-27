@@ -517,6 +517,7 @@ impl Template {
 			watcher_tool: self.watcher_tool.clone(),
 			allowed_script_tools: self.allowed_script_tools.clone(),
 			scratch_space_id: None,
+			completion_review: None,
 		}
 	}
 

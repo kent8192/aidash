@@ -87,11 +87,16 @@ impl Drop for Pages {
 }
 #[async_trait]
 impl GenerationPages for Pages {
-	async fn page(&mut self, _tenant: &str, offset: usize) -> Result<Vec<Request>> {
+	async fn page(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		_tenant: &str,
+		offset: usize,
+	) -> Result<Vec<Request>> {
 		let pause = {
 			let mut state = self.state.lock().unwrap();
 			if self.subject {
-				assert_eq!(state.active, 1, "authority must cover every page");
+				assert_eq!(state.active, 0, "no scope stays open around a page read");
 			}
 			state.calls.push(format!("page:{offset}"));
 			if state.failure == Some("page") {
@@ -286,7 +291,7 @@ impl GenerationReadScope for Scope {
 
 #[rstest]
 #[tokio::test]
-async fn subject_scan_skips_denied_rows_and_stops_after_200_visible_requests_under_one_lease() {
+async fn subject_scan_skips_denied_rows_and_decides_each_page_in_a_scope_of_its_own() {
 	let repo = Repository::new(true);
 	repo.seed(550);
 	repo.state.lock().unwrap().denied = (1..=300).map(Uuid::from_u128).collect();
@@ -303,10 +308,83 @@ async fn subject_scan_skips_denied_rows_and_stops_after_200_visible_requests_und
 		vec!["page:0", "page:200", "page:400"]
 	);
 	let calls = repo.calls();
-	assert_eq!(&calls[..2], ["pages", "begin"]);
-	assert_eq!(&calls[calls.len() - 2..], ["pages.drop", "finish"]);
+	assert_eq!(&calls[..3], ["pages", "page:0", "begin"]);
+	assert_eq!(&calls[calls.len() - 2..], ["finish", "pages.drop"]);
 	let state = repo.state.lock().unwrap();
-	assert_eq!((state.active, state.commits, state.rollbacks), (0, 1, 0));
+	// 3 per-page scopes plus 1 final single-snapshot revalidation scope.
+	assert_eq!((state.active, state.commits, state.rollbacks), (0, 4, 0));
+}
+#[rstest]
+#[tokio::test]
+async fn revoking_an_earlier_page_row_between_pages_excludes_it_from_the_response() {
+	struct RevokingPages {
+		state: Arc<Mutex<State>>,
+		revoked: Uuid,
+	}
+	#[async_trait]
+	impl GenerationPages for RevokingPages {
+		async fn page(
+			&mut self,
+			_outside: &mut crate::OutsideTx,
+			_tenant: &str,
+			offset: usize,
+		) -> Result<Vec<Request>> {
+			if offset == 200 {
+				self.state.lock().unwrap().denied.insert(self.revoked);
+			}
+			Ok(self
+				.state
+				.lock()
+				.unwrap()
+				.rows
+				.iter()
+				.skip(offset)
+				.take(200)
+				.cloned()
+				.collect())
+		}
+	}
+	struct RevokingRepo {
+		inner: Repository,
+		revoked: Uuid,
+	}
+	#[async_trait]
+	impl GenerationReads for RevokingRepo {
+		fn principal(&self) -> &Principal {
+			self.inner.principal()
+		}
+		async fn pages(&self) -> Result<Box<dyn GenerationPages>> {
+			Ok(Box::new(RevokingPages {
+				state: Arc::clone(&self.inner.state),
+				revoked: self.revoked,
+			}))
+		}
+		fn with_scope<'o>(
+			&'o self,
+			outside: &'o mut crate::OutsideTx,
+			work: Box<
+				dyn for<'s> FnOnce(
+						&'s mut dyn GenerationReadScope,
+						crate::outside_tx::Within<'s, 'o>,
+					) -> futures_util::future::BoxFuture<'s, Result<()>>
+					+ Send
+					+ 'o,
+			>,
+		) -> futures_util::future::BoxFuture<'o, Result<()>> {
+			self.inner.with_scope(outside, work)
+		}
+	}
+	let inner = Repository::new(true);
+	inner.seed(250);
+	let revoked = Uuid::from_u128(1);
+	let kept = Uuid::from_u128(201);
+	// Make page 1 return fewer than 200 visible rows so page 2 is fetched.
+	inner.state.lock().unwrap().denied = (2..=200).map(Uuid::from_u128).collect();
+	let repo = RevokingRepo { inner, revoked };
+	let rows = list(&repo, "tenant").await.unwrap();
+	let ids = rows.iter().map(|r| r.id).collect::<Vec<_>>();
+	assert!(!ids.contains(&revoked), "revoked row A must not leak");
+	assert!(ids.contains(&kept), "still-authorized row B must remain");
 }
 #[rstest]
 #[tokio::test]
@@ -363,22 +441,19 @@ async fn page_owner_failure_preserves_the_original_error_before_tenant_dispatch(
 }
 #[rstest]
 #[tokio::test]
-async fn page_failure_finishes_and_rolls_back_the_same_subject_scope() {
+async fn a_page_that_fails_opens_no_subject_scope() {
 	let repo = Repository::new(true);
 	repo.state.lock().unwrap().failure = Some("page");
 	assert!(
 		matches!(list(&repo,"tenant").await,Err(Error::Internal(message)) if message=="page failed")
 	);
-	assert_eq!(
-		repo.calls(),
-		vec!["pages", "begin", "page:0", "pages.drop", "finish"]
-	);
+	assert_eq!(repo.calls(), vec!["pages", "page:0", "pages.drop"]);
 	let state = repo.state.lock().unwrap();
-	assert_eq!((state.active, state.commits, state.rollbacks), (0, 0, 1));
+	assert_eq!((state.active, state.commits, state.rollbacks), (0, 0, 0));
 }
 #[rstest]
 #[tokio::test]
-async fn cancellation_releases_page_owner_and_subject_scope_without_success_audit() {
+async fn cancelling_a_page_read_releases_its_owner_and_opens_no_subject_scope() {
 	let repo = Repository::new(true);
 	repo.state.lock().unwrap().pause_page = true;
 	assert!(
@@ -387,11 +462,8 @@ async fn cancellation_releases_page_owner_and_subject_scope_without_success_audi
 			.is_err()
 	);
 	let state = repo.state.lock().unwrap();
-	assert_eq!((state.active, state.commits, state.rollbacks), (0, 0, 1));
-	assert_eq!(
-		&state.calls[state.calls.len() - 2..],
-		["pages.drop", "scope.drop"]
-	);
+	assert_eq!((state.active, state.commits, state.rollbacks), (0, 0, 0));
+	assert_eq!(state.calls, ["pages", "page:0", "pages.drop"]);
 }
 async fn detail(repo: &Repository, tenant: &str, operation: &str) -> Result<()> {
 	match operation {

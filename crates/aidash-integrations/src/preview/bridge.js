@@ -7,6 +7,7 @@
   const state = { theme: null, locale: null, node: null, placementId: null };
   let eventSource = null;
   let hiddenTimer = null;
+  let seenReady = false;
 
   function closeEvents() {
     if (hiddenTimer !== null) {
@@ -16,6 +17,18 @@
     if (eventSource !== null) {
       eventSource.close();
       eventSource = null;
+    }
+  }
+
+  function dispatchHtmxEvent(eventName, detail) {
+    const target = document.body || document.documentElement;
+    if (!target) return;
+    if (window.htmx && typeof window.htmx.trigger === "function") {
+      window.htmx.trigger(target, eventName, detail);
+    } else {
+      target.dispatchEvent(
+        new CustomEvent(eventName, { bubbles: true, detail }),
+      );
     }
   }
 
@@ -30,17 +43,21 @@
         lastEventId: event.lastEventId || "",
       };
       window.dispatchEvent(new CustomEvent("aidash:event", { detail }));
-      if (event.type !== "ready" && event.type !== "message") {
-        const target = document.body || document.documentElement;
-        if (!target) return;
-        const eventName = "aidash:" + event.type;
-        if (window.htmx && typeof window.htmx.trigger === "function") {
-          window.htmx.trigger(target, eventName, detail);
-        } else {
-          target.dispatchEvent(
-            new CustomEvent(eventName, { bubbles: true, detail }),
-          );
+      if (event.type === "ready") {
+        // Reconnections create a fresh server Position; invalidate so changes
+        // committed while disconnected are fetched.
+        if (seenReady) {
+          dispatchHtmxEvent("aidash:data_change", {
+            ...detail,
+            event: "data_change",
+            reconnected: true,
+          });
         }
+        seenReady = true;
+        return;
+      }
+      if (event.type !== "message") {
+        dispatchHtmxEvent("aidash:" + event.type, detail);
       }
     };
     source.addEventListener("ready", relay);

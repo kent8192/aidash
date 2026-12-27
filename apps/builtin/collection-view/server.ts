@@ -23,18 +23,23 @@ export function createHandler(
   const deps: AppDeps = { api: new CollectionApi(new AppApiClient(options)) };
   const router = new Router<AppDeps>({
     renderError: (message, _status, code, { error, request }) => {
+      const target = request.headers.get("hx-target");
+      const pathname = new URL(request.url).pathname;
+      const inDrawer = target === "drawer-error";
       const banner =
         code === "VERSION_CONFLICT"
-          ? renderConflictBanner(message)
+          ? inDrawer &&
+            request.method === "POST" &&
+            /^\/records\/[^/]+$/.test(pathname)
+            ? renderConflictBanner(message, pathname, "#drawer")
+            : renderConflictBanner(message)
           : renderAlertBanner(
               message,
               formatErrorDetails(
                 error instanceof AppApiError ? error.details : undefined,
               ),
             );
-      return request.headers.get("hx-target") === "drawer"
-        ? renderFailedDrawer(banner)
-        : banner;
+      return target === "drawer" ? renderFailedDrawer(banner) : banner;
     },
   });
   registerRoutes(router);

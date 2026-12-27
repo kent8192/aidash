@@ -409,6 +409,7 @@ pub struct DutyEvent {
 	pub payload_visible: bool,
 	pub outcome: EventOutcome,
 	pub reason: Option<String>,
+	/// A started event names its new Root Task. A delivered event names the existing Task.
 	pub task_id: Option<Uuid>,
 	/// What the Duty's Router decided, once it has (#1011 D3).
 	#[serde(default, skip_serializing_if = "Option::is_none")]

@@ -44,6 +44,54 @@ const card = (
   closed_at: null,
 });
 
+test("an idle board moves a Card and updates its Duty stack together", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  await page.clock.install();
+  const empty = { cards: [], next_cursor: null };
+  let waiting = false;
+  let reads = 0;
+  await page.route("**/api/nodes/default-node/kanban", (route) => {
+    reads++;
+    const report = {
+      ...card(20, "Daily report", waiting ? "your_turn" : "doing"),
+      open_questions: 0,
+      open_approvals: waiting ? 1 : 0,
+      interventions: [],
+    };
+    const current = { cards: [report], next_cursor: null };
+    return route.fulfill({
+      json: {
+        duty_stacks: { "daily-report": [report] },
+        planning: empty,
+        your_turn: waiting ? current : empty,
+        doing: waiting ? empty : current,
+        stuck: empty,
+        ended: empty,
+      },
+    });
+  });
+
+  await page.goto("/kanban");
+  const doing = page.getByRole("region", { name: "Doing" });
+  const turn = page.getByRole("region", { name: "Your turn" });
+  const stack = page.locator("details").filter({ hasText: "daily-report" });
+  await stack.getByText(/daily-report \(1\)/).click();
+  await expect(stack).toContainText("Doing");
+  await expect(doing).toContainText("Daily report");
+  await expect(doing).toContainText("Open approvals · 0");
+  expect(reads).toBe(1);
+
+  waiting = true;
+  await page.clock.fastForward(5000);
+  await expect(turn).toContainText("Daily report");
+  await expect(turn).toContainText("Open approvals · 1");
+  await expect(doing).not.toContainText("Daily report");
+  await expect(stack).toContainText("Your turn");
+  expect(reads).toBe(2);
+});
+
 test("five named columns show Card facts and page independently", async ({
   page,
 }) => {
@@ -206,4 +254,78 @@ test("the administrator context never requests Node cards", async ({
     page.getByRole("heading", { name: "Kanban", exact: true }),
   ).toHaveCount(0);
   expect(reads).toEqual([]);
+});
+
+test("Completion Review binds each human decision to the displayed revision", async ({
+  page,
+}) => {
+  const review = { review_id: "r1", status: "pending", thread_revision: 17 };
+  const outcome_summary = {
+    card_number: 14,
+    root_task_id: "root",
+    root_task_revision: 8,
+    completion_review_enabled: true,
+    goal: "Balance the ledger",
+    file_deltas: { added: 1, modified: 0, deleted: 0 },
+    evidence: { passed: 1, failed: 0, pending: 0 },
+    completion_review: review,
+  };
+  const threadCard = { card_number: 14, conducted: false, outcome_summary };
+  await setup(page, { subject: true, locale: "en-US", threadCard });
+  const decisions: unknown[] = [];
+  await page.route("**/api/completion-reviews", (route) =>
+    route.fulfill({
+      json:
+        decisions.length === 2
+          ? []
+          : [
+              {
+                review_id: "r1",
+                thread_id: "thread-one",
+                title: "Ledger",
+                node: "default-node",
+                outcome_summary,
+              },
+            ],
+    }),
+  );
+  await page.route("**/api/completion-reviews/r1/decide", (route) => {
+    decisions.push(route.request().postDataJSON());
+    if (decisions.length === 1) {
+      review.status = "conflict";
+      return route.fulfill({
+        status: 409,
+        json: { error: "Space Base changed" },
+      });
+    }
+    return route.fulfill({ json: { ...review, status: "changes_requested" } });
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  const header = page.locator("header").filter({ hasText: "Card outcome" });
+  await header.locator("summary").filter({ hasText: "Card outcome" }).click();
+  await expect(header).toContainText("Balance the ledger");
+  await header.getByRole("button", { name: "Approve completion" }).click();
+  await expect
+    .poll(() => decisions[0])
+    .toEqual({ expected_revision: 17, action: "approve" });
+  await page.getByRole("button", { name: /Decisions/ }).click();
+  const queue = page.getByRole("dialog");
+  await expect(queue).toContainText("Space Base conflict");
+  await expect(
+    queue.getByRole("button", { name: "Approve completion" }),
+  ).toHaveCount(0);
+  const send = queue.getByRole("button", { name: "Request changes" });
+  await expect(send).toBeDisabled();
+  await queue
+    .getByLabel("Feedback for requested changes")
+    .fill(" Check totals ");
+  await send.click();
+  await expect
+    .poll(() => decisions[1])
+    .toEqual({
+      expected_revision: 17,
+      action: "request_changes",
+      feedback: "Check totals",
+    });
+  await expect(send).toHaveCount(0);
 });

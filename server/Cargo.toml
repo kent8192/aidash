@@ -184,6 +184,8 @@ tokio = { version = "1", features = ["test-util"] }
 default = []
 commands-shell = ["reinhardt/commands-shell"]
 capability-runtime-tests = []
+# Deterministic integration-test scheduling seams; never enabled by default.
+test-support = []
 
 # Keep every test target with its owning application. Shared fixture modules are
 # not independent test binaries. Cargo still provides CARGO_BIN_EXE_manage.

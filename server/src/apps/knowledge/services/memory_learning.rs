@@ -601,6 +601,7 @@ async fn ensure_duty(
 			watcher_tool: None,
 			allowed_script_tools: vec![],
 			scratch_space_id: None,
+			completion_review: None,
 		},
 		duties::Origin::Person,
 	)

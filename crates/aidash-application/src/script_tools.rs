@@ -1,4 +1,4 @@
-//! Running Script tools on the isolated Runner (#1657, ADR 0249). No script of a
+//! Running Script tools on the isolated Runner (#1657, ADR 0266). No script of a
 //! Tenant ever runs in the server process: example tests go to
 //! [`script::TEST_PATH`] and calls to the Run's own Task Pod.
 use crate::ports::capabilities::{

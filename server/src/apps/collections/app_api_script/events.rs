@@ -79,6 +79,7 @@ fn topic_of(raw: &str) -> Result<&str> {
 
 /// Resolves `emitEvent(node, topic, payload, key, idempotencyKey, deliverAt)`.
 pub async fn emit_event(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -86,7 +87,7 @@ pub async fn emit_event(
 	event: Emission,
 ) -> Result<EmitEventResultObject> {
 	let declared = require_declared(scope);
-	audited(f, identity, scope, ("events:emit", node), declared).await?;
+	audited(outside, f, identity, scope, ("events:emit", node), declared).await?;
 	let topic = topic_of(&event.topic)?;
 	let key = normalize_event_key(event.key.as_deref())?;
 	if serde_json::to_vec(&event.payload)?.len() > MAX_EVENT_BYTES {
@@ -126,7 +127,10 @@ pub async fn emit_event(
 	let to = FlowDestination::Topic {
 		topic: topic.to_owned(),
 	};
-	let mut access = open_app_output(&f.store, identity, scope, Some(to)).await?;
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		open_app_output(&opening, &f.store, identity, scope, Some(to)).await
+	})
+	.await?;
 	let result: Result<(Option<DateTime<Utc>>, Option<Delivered>)> = async {
 		admit(&mut access, scope, &node).await?;
 		if let Some(once) = &once
@@ -221,6 +225,7 @@ pub async fn emit_event(
 
 /// Resolves `cancelEvent(node, topic, key)`.
 pub async fn cancel_event(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -229,7 +234,7 @@ pub async fn cancel_event(
 	key: &str,
 ) -> Result<CancelEventResultObject> {
 	let declared = require_declared(scope);
-	audited(f, identity, scope, ("events:emit", node), declared).await?;
+	audited(outside, f, identity, scope, ("events:emit", node), declared).await?;
 	let topic = topic_of(topic)?;
 	let key = normalize_event_key(Some(key))?
 		.ok_or_else(|| Error::Invalid("cancelEvent requires a non-empty key".into()))?;
@@ -237,7 +242,10 @@ pub async fn cancel_event(
 	let to = FlowDestination::Topic {
 		topic: topic.to_owned(),
 	};
-	let mut access = open_app_output(&f.store, identity, scope, Some(to)).await?;
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		open_app_output(&opening, &f.store, identity, scope, Some(to)).await
+	})
+	.await?;
 	let result = async {
 		admit(&mut access, scope, &node).await?;
 		repository::cancel_delayed_event(

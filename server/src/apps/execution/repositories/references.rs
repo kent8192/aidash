@@ -4,11 +4,7 @@ use super::capability_records::{domain, native};
 use super::stored_files::StoredReader;
 use crate::apps::execution::capabilities::{
 	serializers::references::Reference as NativeReference,
-	services::{
-		operations,
-		records::{self, Record as NativeRecord},
-		sessions,
-	},
+	services::{operations, records},
 };
 use crate::{
 	Error as NativeError, Result as NativeResult,
@@ -79,24 +75,9 @@ const MAINTENANCE: TenancyScope =
 pub(crate) struct Repository<'a> {
 	pub(crate) store: &'a Store,
 }
-pub(crate) enum Authority<'a> {
-	Borrowed(&'a mut Access),
-}
-impl Authority<'_> {
-	fn get(&self) -> &Access {
-		match self {
-			Self::Borrowed(access) => access,
-		}
-	}
-	fn get_mut(&mut self) -> &mut Access {
-		match self {
-			Self::Borrowed(access) => access,
-		}
-	}
-}
 pub(crate) struct Scope<'a> {
 	pub(crate) store: Option<&'a Store>,
-	pub(crate) authority: Authority<'a>,
+	pub(crate) access: &'a mut Access,
 }
 fn missing() -> aidash_application::Error {
 	aidash_application::Error::Internal("reference repository scope invariant".into())
@@ -149,7 +130,7 @@ impl<'a> Repository<'a> {
 	{
 		Scope {
 			store: Some(self.store),
-			authority: Authority::Borrowed(access),
+			access,
 		}
 	}
 }
@@ -165,29 +146,14 @@ impl ReferenceRepository for Repository<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn snapshot(&self, id: Uuid) -> Result<Record> {
-		let result: NativeResult<Record> = async {
-			let snapshot: NativeRecord = {
-				let query_bind_1 = id;
-				crate::database::native::query_as(
-					&sessions::select("core_records")
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								),
-							),
-						)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_one(self.store.pool.in_scope(&MAINTENANCE))
-				.await?
-			};
-			Ok(domain(snapshot))
-		}
-		.await;
-		result.map_err(Into::into)
+	async fn snapshot(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<Record> {
+		super::capability_records::snapshot(outside, self.store, id, &MAINTENANCE)
+			.await
+			.map_err(Into::into)
 	}
 	async fn read_for_drive(
 		&self,
@@ -294,7 +260,11 @@ impl ReferenceRepository for Repository<'_> {
 		.await
 		.map_err(Into::into)
 	}
-	async fn active(&self, after: Uuid) -> Result<Vec<Uuid>> {
+	async fn active(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		after: Uuid,
+	) -> Result<Vec<Uuid>> {
 		let result: NativeResult<Vec<Uuid>> = async {
 			let ids: Vec<Uuid> = {
 				let query_bind_1 = after;
@@ -317,7 +287,7 @@ impl ReferenceRepository for Repository<'_> {
 						.limit(8)
 						.to_string(PostgresQueryBuilder),
 				)
-				.scalar_all(self.store.pool.in_scope(&MAINTENANCE))
+				.scalar_all(self.store.pool.in_scope_with(outside, &MAINTENANCE))
 				.await?
 			};
 			Ok(ids)
@@ -325,7 +295,11 @@ impl ReferenceRepository for Repository<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn receipts(&self, after: Uuid) -> Result<Vec<(Uuid, Value)>> {
+	async fn receipts(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		after: Uuid,
+	) -> Result<Vec<(Uuid, Value)>> {
 		let result: NativeResult<Vec<(Uuid, Value)>> = async {
 			let receipts: Vec<(Uuid, Value)> = {
 				let query_bind_1 = after;
@@ -346,7 +320,7 @@ impl ReferenceRepository for Repository<'_> {
 						.to_string(PostgresQueryBuilder),
 				)
 				.columns(&["id", "data"])
-				.fetch_all(self.store.pool.in_scope(&MAINTENANCE))
+				.fetch_all(self.store.pool.in_scope_with(outside, &MAINTENANCE))
 				.await?
 			};
 			Ok(receipts)
@@ -354,7 +328,11 @@ impl ReferenceRepository for Repository<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn acknowledge(&self, id: Uuid) -> Result<()> {
+	async fn acknowledge(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<()> {
 		let result: NativeResult<()> = async {
 			{
 				let query_bind_1 = id;
@@ -375,7 +353,7 @@ impl ReferenceRepository for Repository<'_> {
 						)
 						.to_string(PostgresQueryBuilder),
 				)
-				.execute(self.store.pool.in_scope(&MAINTENANCE))
+				.execute(self.store.pool.in_scope_with(outside, &MAINTENANCE))
 				.await?
 			};
 			Ok(())
@@ -399,10 +377,10 @@ impl ReferenceRepository for Repository<'_> {
 #[async_trait]
 impl ReferenceScope for Scope<'_> {
 	fn principal(&self) -> &str {
-		&self.authority.get().identity.subject
+		&self.access.identity.subject
 	}
 	fn identity(&self) -> Value {
-		let identity = &self.authority.get().identity;
+		let identity = &self.access.identity;
 		json!({"credential_id":identity.credential_id,"tenant":identity.tenant,"subject":identity.subject})
 	}
 	fn limits(&self) -> Result<Limits> {
@@ -414,32 +392,32 @@ impl ReferenceScope for Scope<'_> {
 		})
 	}
 	async fn load(&mut self, id: Uuid) -> Result<Record> {
-		records::get(self.authority.get_mut(), id, "reference")
+		records::get(self.access, id, "reference")
 			.await
 			.map(domain)
 			.map_err(Into::into)
 	}
 	async fn load_many(&mut self, ids: &[Uuid]) -> Result<Vec<Record>> {
-		records::get_many(self.authority.get_mut(), ids, "reference")
+		records::get_many(self.access, ids, "reference")
 			.await
 			.map(|records| records.into_iter().map(domain).collect())
 			.map_err(Into::into)
 	}
 	async fn find_existing(&mut self, digest: &str) -> Result<Option<Record>> {
-		records::existing_reference(self.authority.get_mut(), digest)
+		records::existing_reference(self.access, digest)
 			.await
 			.map(|record| record.map(domain))
 			.map_err(Into::into)
 	}
 	async fn require(&mut self, id: Uuid, owner: &str, action: &str) -> Result<()> {
-		let access = self.authority.get_mut();
+		let access = &mut *self.access;
 		access
 			.require(&reference_resource(access, id, owner), action)
 			.await
 			.map_err(Into::into)
 	}
 	async fn require_upload(&mut self) -> Result<()> {
-		let access = self.authority.get_mut();
+		let access = &mut *self.access;
 		access
 			.require(
 				&access.resource("reference", "new", json!({})),
@@ -452,19 +430,19 @@ impl ReferenceScope for Scope<'_> {
 		&mut self,
 		upload: Uuid,
 	) -> Result<aidash_application::ports::uploads::UploadedFile> {
-		crate::apps::uploads::service::uploaded(self.authority.get_mut(), upload)
+		crate::apps::uploads::service::uploaded(self.access, upload)
 			.await
 			.map_err(Into::into)
 	}
 	async fn claim_upload(&mut self, upload: Uuid, claim: &Value) -> Result<()> {
-		crate::apps::uploads::service::claim(self.authority.get_mut(), upload, claim)
+		crate::apps::uploads::service::claim(self.access, upload, claim)
 			.await
 			.map_err(Into::into)
 	}
 	async fn adopt_upload(&mut self, upload: Uuid, claim: &Value) -> Result<(Uuid, String)> {
 		crate::apps::uploads::service::adopt(
 			self.store.ok_or_else(missing)?,
-			self.authority.get_mut(),
+			self.access,
 			upload,
 			"reference_original",
 			claim,
@@ -479,22 +457,14 @@ impl ReferenceScope for Scope<'_> {
 		data: Value,
 		expires: Option<DateTime<Utc>>,
 	) -> Result<Record> {
-		records::insert(
-			self.authority.get_mut(),
-			id,
-			None,
-			"reference",
-			state,
-			data,
-			expires,
-		)
-		.await
-		.map(domain)
-		.map_err(Into::into)
+		records::insert(self.access, id, None, "reference", state, data, expires)
+			.await
+			.map(domain)
+			.map_err(Into::into)
 	}
 	async fn update(&mut self, record: &mut Record) -> Result<()> {
 		let mut current = native(record);
-		records::update(self.authority.get_mut(), &mut current).await?;
+		records::update(self.access, &mut current).await?;
 		record.revision = current.revision;
 		Ok(())
 	}

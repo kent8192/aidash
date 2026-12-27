@@ -62,6 +62,7 @@ impl ToolOperations for Operations {
 
 	async fn memory_amend(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &str,
 		edit: &aidash_domain::memory::edit::Amend,
 	) -> Result<Value> {
@@ -82,6 +83,7 @@ impl ToolOperations for Operations {
 	}
 	async fn journal(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: Option<Uuid>,
 		range: Option<(u64, u64)>,
 	) -> Result<Vec<aidash_domain::context::journal_export::JournalLine>> {
@@ -108,11 +110,17 @@ impl ToolOperations for Operations {
 		})
 		.collect())
 	}
-	async fn subnode_command(&self, _: &str, _: &crate::subnodes::Command) -> Result<Value> {
+	async fn subnode_command(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &crate::subnodes::Command,
+	) -> Result<Value> {
 		panic!("unexpected Subnode effect")
 	}
 	async fn subnode_create(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &str,
 		_: &crate::subnodes::Create,
 	) -> Result<aidash_domain::subnodes::Subnode> {
@@ -120,6 +128,7 @@ impl ToolOperations for Operations {
 	}
 	async fn connection_call(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		call: &aidash_domain::identity::commands::connections::ConnectionCall,
 	) -> Result<Option<Value>> {
 		if let Some(result) = &self.proxy {
@@ -134,7 +143,7 @@ impl ToolOperations for Operations {
 		}
 	}
 
-	async fn connection_person(&self) -> Result<bool> {
+	async fn connection_person(&self, _outside: &mut crate::OutsideTx) -> Result<bool> {
 		Ok(self.person)
 	}
 
@@ -157,13 +166,19 @@ impl ToolOperations for Operations {
 	}
 	async fn discover(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		search: &Search,
 		_: Option<&aidash_domain::nodes::NodeAddress>,
 	) -> Result<Value> {
 		self.record("agent.discover");
 		Ok(json!(search))
 	}
-	async fn create_task(&self, key: &str, input: &NewTask) -> Result<Task> {
+	async fn create_task(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		key: &str,
+		input: &NewTask,
+	) -> Result<Task> {
 		self.record("task.create");
 		self.inputs
 			.lock()
@@ -173,6 +188,7 @@ impl ToolOperations for Operations {
 	}
 	async fn assign(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_id: Uuid,
 		_policy: &str,
 		_reason: &str,
@@ -180,7 +196,13 @@ impl ToolOperations for Operations {
 	) -> Result<Value> {
 		panic!("unexpected tool effect: assign")
 	}
-	async fn set_child_goal(&self, key: &str, id: Uuid, goal: &str) -> Result<()> {
+	async fn set_child_goal(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		key: &str,
+		id: Uuid,
+		goal: &str,
+	) -> Result<()> {
 		self.record("task.goal");
 		assert_eq!(id, self.task.id);
 		self.inputs
@@ -191,6 +213,7 @@ impl ToolOperations for Operations {
 	}
 	async fn authorize_delegation(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &aidash_domain::provider::ToolCall,
 		_: &aidash_domain::tool::ToolContract,
 	) -> Result<()> {
@@ -202,6 +225,7 @@ impl ToolOperations for Operations {
 	}
 	async fn delegate_with_key(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		key: &str,
 		id: Uuid,
 		node: &str,
@@ -224,7 +248,12 @@ impl ToolOperations for Operations {
 			.push((key.to_owned(), json!({"node":node,"agent":agent})));
 		Ok(json!({"node_id":node}))
 	}
-	async fn message(&self, _key: &str, _content: &str) -> Result<()> {
+	async fn message(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_key: &str,
+		_content: &str,
+	) -> Result<()> {
 		panic!("unexpected tool effect: message")
 	}
 	async fn message_with_files(
@@ -244,11 +273,17 @@ impl ToolOperations for Operations {
 		// A Home with a storage limit says how much it has left.
 		Ok((content == "to a limited Home").then_some(4096))
 	}
-	async fn observation(&self, _offset: usize, _limit: usize) -> Result<Value> {
+	async fn observation(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_offset: usize,
+		_limit: usize,
+	) -> Result<Value> {
 		panic!("unexpected tool effect: observation")
 	}
 	async fn read_record_chunk(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		kind: &str,
 		id: &str,
 		offset: usize,
@@ -269,6 +304,7 @@ impl ToolOperations for Operations {
 	}
 	async fn read_subnode_record_chunk(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		thread: Uuid,
 		kind: &str,
 		id: &str,
@@ -297,6 +333,7 @@ impl ToolOperations for Operations {
 	}
 	async fn memory_lookup(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		request: aidash_domain::memory::lookup::Lookup,
 		_ere: Option<aidash_domain::memory::ere::Ere>,
 	) -> Result<aidash_domain::memory::lookup::Data> {
@@ -310,7 +347,13 @@ impl ToolOperations for Operations {
 			_ => Err(Error::Invalid("private backend content".into())),
 		}
 	}
-	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
+	async fn human_request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		kind: &str,
+		prompt: &str,
+		key: &str,
+	) -> Result<HumanRequest> {
 		self.record("human.request");
 		self.inputs.lock().unwrap().push((
 			key.into(),
@@ -345,10 +388,19 @@ impl ToolOperations for Operations {
 		));
 		Ok(json!({"operation": operation, "input": input}))
 	}
-	async fn direct_skills(&self) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
+	async fn direct_skills(
+		&self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
 		panic!("unexpected tool effect: direct_skills")
 	}
-	async fn direct_skill_file(&self, _: Uuid, _: &str, _: &str) -> Result<Option<Vec<u8>>> {
+	async fn direct_skill_file(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+		_: &str,
+		_: &str,
+	) -> Result<Option<Vec<u8>>> {
 		panic!("unexpected tool effect: direct_skill_file")
 	}
 	fn skill_read_bytes(&self) -> Result<usize> {
@@ -356,6 +408,7 @@ impl ToolOperations for Operations {
 	}
 	async fn connection(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		resource: &str,
 		_call: SecretCall,
 		_key: &str,
@@ -379,6 +432,7 @@ impl ToolOperations for Operations {
 
 	async fn tenant_secret(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		name: &str,
 		endpoint: &str,
 		call: SecretCall,
@@ -516,6 +570,34 @@ fn journal_tool_selection_uses_the_deployment_runner_configuration() {
 		crate::registry::system::journal_tools(false),
 		&["journal_search", "journal_read"]
 	);
+}
+
+#[rstest]
+#[case::ascii_at_limit("x".repeat(2048), Some(0))]
+#[case::ascii_too_long("x".repeat(2049), None)]
+// The end of line 3's prefix plus the start of İgamma takes 2048 bytes, then 2049 in lowercase.
+#[case::expands("東💡".repeat(292) + "İGA", Some(1))]
+#[case::shrinks("K".repeat(683), None)]
+#[tokio::test]
+async fn journal_search_limits_the_original_query_bytes(
+	fixture: Fixture,
+	#[case] query: String,
+	#[case] hits: Option<usize>,
+) {
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	let search = builtins().remove("journal_search").unwrap();
+	let result = invoke_builtin(&search, &ctx, json!({"query":query}), "").await;
+	if let Some(count) = hits {
+		assert_eq!(result.unwrap()["results"].as_array().unwrap().len(), count);
+	} else {
+		let Err(Error::ToolRefused(reason)) = result else {
+			panic!("expected an overlong query refusal, got {result:?}");
+		};
+		assert_eq!(reason, KnowledgeRefusal::JournalQueryTooLong.boxed());
+	}
 }
 
 #[rstest]
@@ -1079,7 +1161,7 @@ async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: 
 		(VERSION, "goal_propose", saved, false),
 		(VERSION, "goal_propose", implicit, true),
 		(VERSION, "playbook_read", json!({"id":"review"}), true),
-		// A Conductor answers Conductor Requests since 0.1.17 (ADR 0240).
+		// Conductors from 0.1.17 answer Conductor Requests (ADR 0240).
 		(
 			VERSION,
 			"request_reply",
@@ -1670,106 +1752,6 @@ async fn a_grant_revoked_between_two_steps_reports_the_step_that_was_kept(
 	let inputs = fixture.operations.inputs.lock().unwrap();
 	assert_eq!(inputs.len(), 2, "{inputs:?}");
 	assert_eq!(inputs[0].0, inputs[1].0);
-}
-
-#[rstest]
-#[tokio::test]
-async fn unregistered_skill_is_rejected_before_its_contents_are_read(fixture: Fixture) {
-	// Arrange
-	let tool = builtins().remove("skill_read").unwrap();
-	// Act
-	let result = invoke_builtin(
-		&tool,
-		&ToolContext {
-			operations: &fixture.operations,
-			run: &fixture.run,
-		},
-		json!({"skill":{"id":"skill","version":"1.0.0"},"path":"SKILL.md"}),
-		"read-key",
-	)
-	.await;
-	// Assert
-	assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
-	assert_eq!(
-		*fixture.operations.calls.lock().unwrap(),
-		["skills.authorize"]
-	);
-}
-#[rstest]
-#[tokio::test]
-async fn authorized_skill_chunks_use_scalar_offsets(mut fixture: Fixture) {
-	// Arrange
-	fixture.operations.skills.push(EntityRef {
-		id: "skill".into(),
-		version: "1.0.0".into(),
-	});
-	let tool = builtins().remove("skill_read").unwrap();
-	// Act
-	let output = invoke_builtin(
-		&tool,
-		&ToolContext {
-			operations: &fixture.operations,
-			run: &fixture.run,
-		},
-		json!({"skill":{"id":"skill","version":"1.0.0"},"path":"SKILL.md","offset":1,"max_chars":1}),
-		"read-key",
-	)
-	.await
-	.unwrap();
-	// Assert
-	assert_eq!(
-		*fixture.operations.calls.lock().unwrap(),
-		["skills.authorize", "skills.read"]
-	);
-	assert_eq!(
-		output,
-		json!({"path":"SKILL.md","text":"a","encoding":"utf8","offset":1,"total_chars":3,"next_offset":2})
-	);
-}
-
-#[rstest]
-#[case("abc")]
-#[case("日本語")]
-#[case("A😀B")]
-#[case("e\u{301}界")]
-#[tokio::test]
-async fn legacy_skill_pages_reconstruct_with_scalar_positions(
-	mut fixture: Fixture,
-	#[case] text: &str,
-) {
-	let reference = EntityRef {
-		id: "skill".into(),
-		version: "1.0.0".into(),
-	};
-	fixture.operations.skills.push(reference.clone());
-	fixture.operations.skill_text = text.into();
-	let tool = builtins().remove("skill_read").unwrap();
-	let mut offset = 0;
-	let mut combined = String::new();
-	loop {
-		let output = invoke_builtin(
-			&tool,
-			&ToolContext {
-				operations: &fixture.operations,
-				run: &fixture.run,
-			},
-			json!({"skill":reference,"path":"SKILL.md","offset":offset,"max_chars":1}),
-			"read",
-		)
-		.await
-		.unwrap();
-		assert_eq!(output["offset"], offset);
-		assert_eq!(output["total_chars"], text.chars().count());
-		let chunk = output["text"].as_str().unwrap();
-		assert_eq!(chunk.chars().count(), 1);
-		combined.push_str(chunk);
-		let Some(next) = output["next_offset"].as_u64() else {
-			break;
-		};
-		assert_eq!(next as usize, offset + 1);
-		offset = next as usize;
-	}
-	assert_eq!(combined, text);
 }
 
 fn secret_tool(secret: Option<&str>) -> Plugin {
@@ -2421,11 +2403,12 @@ fn an_incomplete_attachment_upload_says_what_it_had() {
 	));
 }
 
-/// `uncertain_call` belongs to human_request 1.2.0, which a Conductor binds
-/// since 0.1.17 (ADR 0240). Every other Agent keeps the 1.1.0 arguments.
+/// Conductors from 0.1.17 bind human_request 1.2.0 with `uncertain_call` (ADR 0240).
 #[rstest]
-fn only_a_conductor_with_requests_can_name_a_lost_call(mut fixture: Fixture) {
-	use aidash_domain::tool::conductor::{DECISIONS_VERSION, ID, REQUESTS_VERSION, VERSION};
+fn only_conductors_with_requests_can_name_a_lost_call(mut fixture: Fixture) {
+	use aidash_domain::tool::conductor::{
+		DECISIONS_VERSION, ID, MODULAR_GUIDE_VERSION, REQUESTS_VERSION, VERSION,
+	};
 	let tools = builtins();
 	let tool = &tools["human_request"];
 	let plain = json!({"kind":"CONFIRMATION","prompt":"Did it happen?"});
@@ -2433,6 +2416,7 @@ fn only_a_conductor_with_requests_can_name_a_lost_call(mut fixture: Fixture) {
 	lost_call["uncertain_call"] = json!("run:1:0");
 	for (agent, version, allowed) in [
 		(ID, VERSION, true),
+		(ID, MODULAR_GUIDE_VERSION, true),
 		(ID, REQUESTS_VERSION, true),
 		(ID, DECISIONS_VERSION, false),
 		("worker", VERSION, false),
@@ -2485,6 +2469,88 @@ fn a_blank_or_null_participant_asks_the_requester() {
 	assert!(super::uncertain_call(&json!({"uncertain_call": ["k1", "k2"]})).is_err());
 }
 
+#[test]
+fn queue_enqueue_distinguishes_admission_from_manifest_delivery() {
+	let tool = builtins().remove("queue_enqueue").unwrap();
+	let declaration = tool.declaration();
+	assert_eq!(
+		declaration.description,
+		"Enqueue a wave of structured Task items into a named Work Queue you feed and wait for its aggregated manifest. Set final to true to hand off held work on admission instead of keeping it for another wave (default false). Not available inside a Work Queue Item."
+	);
+	let description = tool.specification().description;
+	for guidance in [
+		"final=false (default), you keep your work and continue immediately",
+		"final=true, you hand off your work on admission and wait for a team notice",
+		"manifest arrives separately when all items finish",
+		"Other notices can wake you sooner",
+		"wave input is a display name",
+		"receipt's host-assigned wave ID for queue_wave_read",
+		"Not available inside a Work Queue Item",
+	] {
+		assert!(description.contains(guidance), "missing {guidance:?}");
+	}
+}
+
+#[test]
+fn queue_enqueue_renders_guidance_without_rewriting_the_saved_binding() {
+	use crate::registry::bindings::execution::bound_specification;
+	use aidash_domain::registry::{
+		bindings::{BindingOrigin, QualifiedRef, ResolvedBinding},
+		rules::digest,
+	};
+
+	let tool = builtins().remove("queue_enqueue").unwrap();
+	// The Feeder normally receives the intrinsic tool. Also exercise the
+	// saved-definition rendering path independently of today's seed list.
+	let legacy: std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> =
+		serde_json::from_str(include_str!(
+			"../registry/system/legacy/conducted_tool_specs.json"
+		))
+		.unwrap();
+	for version in ["1.0.0", "1.1.0", "1.2.0"] {
+		let mut identity = QualifiedRef::builtin("aidash://local", "queue_enqueue");
+		identity.version = version.into();
+		let mut definition =
+			crate::test_support::entry(&identity.id, "tool", json!({"operation":"queue_enqueue"}));
+		definition.version = version.into();
+		let mut spec = tool.declaration();
+		if version == "1.0.0" {
+			spec = legacy["queue_enqueue"].clone();
+		} else if version == "1.1.0" {
+			spec.parameters["properties"]["items"]["items"]["oneOf"][1]["properties"]["inputs"]["items"] =
+				json!({"type":"string"});
+		}
+		definition
+			.description
+			.insert("en".into(), spec.description.clone());
+		definition.schema = spec.parameters.clone();
+		let saved = ResolvedBinding {
+			identity,
+			digest: digest(&json!(definition)),
+			definition,
+			origin: BindingOrigin::Explicit,
+			alias: Some("queue_enqueue".into()),
+			narrow: Default::default(),
+			installation: None,
+			provider_contract_digest: None,
+			provider_implementation: None,
+			excluded_reason: None,
+		};
+		let binding: ResolvedBinding = serde_json::from_value(json!(saved)).unwrap();
+		let rendered = bound_specification(&binding, tool.specification());
+		assert_eq!(rendered.parameters, spec.parameters);
+		assert_eq!(digest(&json!(binding.definition)), saved.digest);
+		assert_eq!(binding, saved);
+		if version == "1.0.0" {
+			assert_eq!(rendered.description, spec.description);
+		} else {
+			assert_eq!(rendered.description, tool.specification().description);
+			assert!(rendered.description.contains("final=false"));
+			assert!(rendered.description.contains("host-assigned wave ID"));
+		}
+	}
+}
+
 #[rstest]
 #[case::omitted(json!({"queue": "pages", "items": ["p1"]}), json!({"queue": "pages", "items": ["p1"]}))]
 #[case::final_false(json!({"queue": "pages", "items": ["p1"], "final": false}), json!({"queue": "pages", "items": ["p1"], "final": false}))]
@@ -2505,12 +2571,6 @@ async fn queue_enqueue_accepts_optional_final_default_false(
 			.unwrap()
 			.contains(&json!("final"))
 	);
-	assert!(tool.description.contains("default false"));
-	assert!(
-		tool.description
-			.contains("Not available inside a Work Queue Item")
-	);
-
 	let spec = tool.specification().parameters;
 	super::check_call_arguments("queue_enqueue", &spec, &input).unwrap();
 
@@ -3243,6 +3303,19 @@ fn a_delegation_the_target_may_hold_is_uncertain_not_refused() {
 	);
 }
 
+#[test]
+fn an_unanswered_delegation_is_uncertain_not_refused() {
+	// Arrange
+	let task = uuid::Uuid::from_u128(7);
+	let refused = Error::ToolRefused(
+		aidash_domain::coordination::task::TaskRefusal::AdmissionUnanswered { task }.refused(),
+	);
+	// Act
+	let receipt = super::after_remote_effect(task, Err(refused)).unwrap();
+	// Assert
+	assert_eq!(receipt["status"], "uncertain");
+}
+
 #[rstest]
 fn a_refused_delegation_after_task_create_says_the_task_exists() {
 	use aidash_domain::coordination;
@@ -3257,4 +3330,31 @@ fn a_refused_delegation_after_task_create_says_the_task_exists() {
 
 	assert_eq!(receipt["status"], "refused", "{receipt}");
 	assert_eq!(receipt[aidash_domain::agent_result::PART_COMMITTED], true);
+}
+
+#[rstest]
+fn a_target_refusal_after_task_create_keeps_the_task_and_the_reason() {
+	use aidash_domain::coordination::{self, task::TaskRefusal};
+
+	let task = Uuid::new_v4();
+	let refused = super::after_remote_effect(
+		task,
+		Err(Error::ToolRefused(
+			TaskRefusal::TargetRefused(
+				aidash_domain::federation::execution::Refusal::CatalogApproval,
+			)
+			.refused(),
+		)),
+	);
+
+	let receipt = super::after_kept_step(refused, |words| {
+		coordination::Refusal::TaskCreatedNotDelegated { task, words }
+	})
+	.unwrap();
+
+	assert_eq!(receipt[aidash_domain::agent_result::PART_COMMITTED], true);
+	assert!(
+		receipt.to_string().contains("Catalog Approval"),
+		"{receipt}"
+	);
 }

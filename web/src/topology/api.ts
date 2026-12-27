@@ -6,7 +6,9 @@ import {
   threadPlaybookDraft,
 } from "../generated/aidash";
 import type {
+  InterventionSummary,
   RegistryCreateResult,
+  Task,
   RequestSaveTopology,
   TaskModel,
 } from "../generated/models";
@@ -159,6 +161,7 @@ export type QueueLimit = {
 };
 type Confirmer = "conductor" | { exit_point: string };
 export type PlannedTask = {
+  fold_verification?: import("../generated/models").FoldVerificationPolicy;
   id: string;
   parent?: string | null;
   deliverable: string;
@@ -188,6 +191,12 @@ export type TaskPlanSnapshot = {
           | "finished"
           | "failed";
         stop_reason?: string;
+        execution_reason?: string;
+        members?: (Pick<Task, "status" | "outcome" | "outcome_reason"> & {
+          task_id: string;
+          agent: string;
+          intervention?: InterventionSummary;
+        })[];
         retired?: string;
       }
     >;
@@ -412,6 +421,7 @@ export const startThread = (
     standing_duties?: Record<string, Record<string, string>>;
     task_model?: import("../task-model").TaskModel;
     scratch_space_id?: string;
+    completion_review?: boolean;
   },
 ) =>
   apiFetch<{ id: string }>(

@@ -1,6 +1,9 @@
 //! #1847, ADR 0222: the Card Writer settles a Settle Request that a previous
 //! process left behind, and gives up on one that keeps failing.
 use super::Store;
+use crate::database::test_root;
+use aidash_server::database::fixture::AccessFixture as _;
+use aidash_server::database::fixture::PoolFixture as _;
 // The execution store tests load the same fixtures privately.
 #[allow(clippy::duplicate_mod)]
 #[path = "run_fixtures.rs"]
@@ -49,7 +52,9 @@ async fn running(store: &Store, scope: &TenancyScope, thread: Uuid, parent: Opti
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	store.task(scope, task.id).await.unwrap()
+	test_root(async |outside| store.task(outside, scope, task.id).await)
+		.await
+		.unwrap()
 }
 
 struct Waiting {
@@ -161,13 +166,19 @@ async fn a_fresh_process_settles_a_request_left_behind(#[future(awt)] database: 
 	let waiting = Waiting::new(database).await;
 	// A new Store stands for the restarted process; it never saw the worker.
 	let restarted = store(&waiting._database).await;
-	let threads = settle::drain(&restarted, &waiting.scope, waiting.thread.id).await;
+	let threads = test_root(async |outside| {
+		settle::drain(outside, &restarted, &waiting.scope, waiting.thread.id).await
+	})
+	.await;
 	assert_eq!(threads, [waiting.thread.id]);
-	let task = waiting
-		.store
-		.task(&waiting.scope, waiting.task.id)
-		.await
-		.unwrap();
+	let task = crate::database::test_root(async |outside| {
+		waiting
+			.store
+			.task(outside, &waiting.scope, waiting.task.id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.status, TaskStatus::Completed);
 	assert_eq!(
 		waiting
@@ -230,7 +241,7 @@ async fn a_deleted_cards_broken_stop_effect_is_given_up(#[future(awt)] database:
 		.await
 		.unwrap();
 
-	settle::drain(&store, &scope, card).await;
+	test_root(async |outside| settle::drain(outside, &store, &scope, card).await).await;
 
 	let (failures, given_up): (i32, bool) =
 		sqlx::query_as("SELECT failures, failed_at IS NOT NULL FROM card_effects WHERE id = $1")
@@ -250,11 +261,14 @@ async fn a_settle_wait_is_backed_only_by_its_own_live_request(
 ) {
 	use aidash_domain::{ResumeState, RunState, WaitingState};
 	let waiting = Waiting::new(database).await;
-	let run = waiting
-		.store
-		.run(&waiting.scope, waiting.run)
-		.await
-		.unwrap();
+	let run = crate::database::test_root(async |outside| {
+		waiting
+			.store
+			.run(outside, &waiting.scope, waiting.run)
+			.await
+	})
+	.await
+	.unwrap();
 	let backed = async |run: &aidash_domain::Run| {
 		let mut tx = waiting.store.pool.begin(&waiting.scope).await.unwrap();
 		let verdict = crate::apps::execution::repositories::interventions::verify_wait_resolver(
@@ -302,7 +316,10 @@ async fn three_failures_retrying_cannot_fix_hand_the_run_back(
 		Some(waiting.task.id),
 	)
 	.await;
-	settle::drain(&waiting.store, &waiting.scope, waiting.thread.id).await;
+	test_root(async |outside| {
+		settle::drain(outside, &waiting.store, &waiting.scope, waiting.thread.id).await
+	})
+	.await;
 	assert_eq!(
 		waiting
 			.scalar::<i32>("SELECT failures FROM settle_requests WHERE run_id = $1")
@@ -330,7 +347,7 @@ async fn three_failures_retrying_cannot_fix_hand_the_run_back(
 	);
 	// The kept request no longer counts as waiting for the sweep.
 	assert!(
-		!settle::waiting(&waiting.store)
+		!test_root(async |outside| settle::waiting(outside, &waiting.store).await)
 			.await
 			.unwrap()
 			.iter()
@@ -436,7 +453,7 @@ async fn four_readers_settle_after_a_could_not_a_conflict_and_a_restart(
 	let pool = first.pool.fixture_driver().clone();
 	let mut holder = first
 		.pool
-		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.begin_elsewhere(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
 	aidash_server::database::lock_order::query_one(
@@ -460,7 +477,10 @@ async fn four_readers_settle_after_a_could_not_a_conflict_and_a_restart(
 	let restarted = store(&database).await;
 	let drain = tokio::spawn({
 		let scope = scope.clone();
-		async move { settle::drain(&restarted, &scope, thread.id).await }
+		async move {
+			test_root(async |outside| settle::drain(outside, &restarted, &scope, thread.id).await)
+				.await
+		}
 	});
 	tokio::time::sleep(std::time::Duration::from_millis(800)).await;
 	assert!(!drain.is_finished(), "the writer waits for the held Run");
@@ -472,7 +492,11 @@ async fn four_readers_settle_after_a_could_not_a_conflict_and_a_restart(
 	assert_eq!(threads, [thread.id; 4], "one settled request per Reader");
 
 	for (task, run) in &readers {
-		let status = first.task(&scope, *task).await.unwrap().status;
+		let status =
+			crate::database::test_root(async |outside| first.task(outside, &scope, *task).await)
+				.await
+				.unwrap()
+				.status;
 		let (phase, kind, detail): (String, Option<String>, Option<String>) = sqlx::query_as(
 			"SELECT phase::text, causes->'terminal_cause'->>'kind', causes->'terminal_cause'->>'detail' \
 			 FROM task_executions WHERE id = $1",
@@ -553,7 +577,14 @@ impl Readers {
 				)
 				.await
 				.unwrap();
-			readers.push((store.run(&scope, record.id).await.unwrap(), owner));
+			readers.push((
+				crate::database::test_root(async |outside| {
+					store.run(outside, &scope, record.id).await
+				})
+				.await
+				.unwrap(),
+				owner,
+			));
 		}
 		let wait = RunState::Waiting(Box::new(WaitingState::TaskWait {
 			wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
@@ -640,7 +671,7 @@ async fn context_pause_wakes_waiting_conductor_once(#[future(awt)] database: Dat
 		.await
 		.unwrap();
 	let restarted = store(&rig.database).await;
-	settle::drain(&restarted, &rig.scope, rig.card).await;
+	test_root(async |outside| settle::drain(outside, &restarted, &rig.scope, rig.card).await).await;
 	let notices = rig.notices().await;
 	assert_eq!(
 		notices.len(),
@@ -677,7 +708,7 @@ async fn context_pause_wakes_waiting_conductor_once(#[future(awt)] database: Dat
 			.get("detail")
 			.is_none()
 	);
-	settle::drain(&restarted, &rig.scope, rig.card).await;
+	test_root(async |outside| settle::drain(outside, &restarted, &rig.scope, rig.card).await).await;
 	assert_eq!(rig.notices().await, notices);
 }
 
@@ -687,10 +718,12 @@ impl Readers {
 		let auth = Authorization {
 			pool: self.store.pool.clone(),
 		};
-		let issued = auth
-			.issue_credential("acme", "alice", 3600, "fixture")
-			.await
-			.unwrap();
+		let issued = test_root(async |outside| {
+			auth.issue_credential(outside, "acme", "alice", 3600, "fixture")
+				.await
+		})
+		.await
+		.unwrap();
 		let identity = SubjectIdentity {
 			tenant: "acme".into(),
 			subject: "alice".into(),
@@ -789,7 +822,7 @@ async fn allowance_without_reset_is_visible_at_entry(#[future(awt)] database: Da
 			aidash_domain::intervention::Resolver::Conductor
 		]
 	);
-	settle::drain(&rig.store, &rig.scope, rig.card).await;
+	test_root(async |outside| settle::drain(outside, &rig.store, &rig.scope, rig.card).await).await;
 	assert_eq!(rig.notices().await.len(), 1);
 }
 
@@ -903,7 +936,7 @@ async fn a_delegated_allowance_wait_shares_the_outage_of_its_account(
 		.unwrap();
 	tx.commit().await.unwrap();
 	assert_eq!(due.len(), 1);
-	profiles::tick(&rig.store, "acme", due[0].1, later)
+	test_root(async |outside| profiles::tick(outside, &rig.store, "acme", due[0].1, later).await)
 		.await
 		.unwrap();
 	assert_eq!(released().await, Some(true));
@@ -913,10 +946,11 @@ async fn a_delegated_allowance_wait_shares_the_outage_of_its_account(
 	let store = rig.store.for_run(rig.scope.clone());
 	for _ in 0..2 {
 		assert_eq!(
-			store
-				.external_agent_allowance_end(run, operation)
-				.await
-				.unwrap(),
+			test_root(async |outside| store
+				.external_agent_allowance_end(outside, run, operation)
+				.await)
+			.await
+			.unwrap(),
 			Some(ExternalAgentSeatHoldState::Released)
 		);
 		assert_eq!(released().await, Some(true));
@@ -943,7 +977,11 @@ async fn a_delegated_allowance_wait_shares_the_outage_of_its_account(
 		.execute(rig.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	let mut resumed = rig.store.run(&rig.scope, run.id).await.unwrap();
+	let mut resumed = crate::database::test_root(async |outside| {
+		rig.store.run(outside, &rig.scope, run.id).await
+	})
+	.await
+	.unwrap();
 	resumed.state = RunState::ToolCall(Box::new(ToolCallState {
 		wait_result: Some(json!({
 			"status": "allowance_exhausted",
@@ -965,7 +1003,7 @@ async fn fifty_pauses_commit_under_card_lock_and_restart_batches_one_notice(
 	#[future(awt)] database: DatabaseFixture,
 ) {
 	let rig = Readers::new(database, 50).await;
-	let mut holder = rig.store.pool.begin(&rig.scope).await.unwrap();
+	let mut holder = rig.store.pool.begin_elsewhere(&rig.scope).await.unwrap();
 	assert!(
 		crate::apps::execution::models::CardHead::lock_ordered(&mut *holder, rig.card)
 			.await
@@ -997,13 +1035,13 @@ async fn fifty_pauses_commit_under_card_lock_and_restart_batches_one_notice(
 	assert!(rig.notices().await.is_empty());
 	let restarted = store(&rig.database).await;
 	assert!(
-		settle::waiting(&restarted)
+		test_root(async |outside| settle::waiting(outside, &restarted).await)
 			.await
 			.unwrap()
 			.contains(&("acme".to_string(), rig.card))
 	);
 	holder.rollback().await.unwrap();
-	settle::drain(&restarted, &rig.scope, rig.card).await;
+	test_root(async |outside| settle::drain(outside, &restarted, &rig.scope, rig.card).await).await;
 	let notices = rig.notices().await;
 	assert_eq!(notices.len(), 1);
 	assert_eq!(notices[0].matches("context_unreducible").count(), 50);
@@ -1054,7 +1092,7 @@ async fn late_open_and_resolve_cannot_revive_a_superseded_generation(
 		]
 	);
 	holder.rollback().await.unwrap();
-	settle::drain(&rig.store, &rig.scope, rig.card).await;
+	test_root(async |outside| settle::drain(outside, &rig.store, &rig.scope, rig.card).await).await;
 	let notices = rig.notices().await;
 	assert_eq!(notices.len(), 1);
 	assert!(notices[0].contains("safety_stop"));
@@ -1067,7 +1105,7 @@ async fn late_open_and_resolve_cannot_revive_a_superseded_generation(
 	.execute(pool)
 	.await
 	.unwrap();
-	settle::drain(&rig.store, &rig.scope, rig.card).await;
+	test_root(async |outside| settle::drain(outside, &rig.store, &rig.scope, rig.card).await).await;
 	assert_eq!(rig.notices().await, notices);
 }
 
@@ -1080,7 +1118,7 @@ async fn intervention_admission_retries_then_hands_over_once(
 ) {
 	let mut rig = Readers::new(database, 2).await;
 	let pool = rig.store.pool.fixture_driver();
-	let mut claim = rig.store.pool.begin(&rig.scope).await.unwrap();
+	let mut claim = rig.store.pool.begin_elsewhere(&rig.scope).await.unwrap();
 	crate::database::lock_order::scalar_one::<Uuid>(
 		claim.as_mut(),
 		crate::database::lock_order::LockResource::TaskExecutions,
@@ -1108,7 +1146,7 @@ async fn intervention_admission_retries_then_hands_over_once(
 	}
 	tokio::time::timeout(
 		std::time::Duration::from_secs(10),
-		settle::drain(&rig.store, &rig.scope, rig.card),
+		test_root(async |outside| settle::drain(outside, &rig.store, &rig.scope, rig.card).await),
 	)
 	.await
 	.expect("the recipient lock must not block Card turns");
@@ -1116,15 +1154,19 @@ async fn intervention_admission_retries_then_hands_over_once(
 	let pending:i64=sqlx::query_scalar("SELECT count(*) FROM card_intervention_requests WHERE card_id=$1 AND delivered_to IS NULL AND NOT obsolete").bind(rig.card).fetch_one(pool).await.unwrap();
 	assert_eq!(pending, 2);
 	claim.rollback().await.unwrap();
-	settle::drain(&rig.store, &rig.scope, rig.card).await;
+	test_root(async |outside| settle::drain(outside, &rig.store, &rig.scope, rig.card).await).await;
 	assert_eq!(rig.notices().await.len(), 1);
 	assert!(
-		!settle::waiting(&rig.store)
+		!test_root(async |outside| settle::waiting(outside, &rig.store).await)
 			.await
 			.unwrap()
 			.contains(&("acme".into(), rig.card))
 	);
-	let previous = rig.store.run(&rig.scope, rig.conductor).await.unwrap();
+	let previous = crate::database::test_root(async |outside| {
+		rig.store.run(outside, &rig.scope, rig.conductor).await
+	})
+	.await
+	.unwrap();
 	rig.store
 		.control(
 			&rig.scope,
@@ -1148,13 +1190,14 @@ async fn intervention_admission_retries_then_hands_over_once(
 	rig.conductor = next.id;
 	let restarted = store(&rig.database).await;
 	assert!(
-		settle::waiting(&restarted)
+		test_root(async |outside| settle::waiting(outside, &restarted).await)
 			.await
 			.unwrap()
 			.contains(&("acme".into(), rig.card))
 	);
 	for _ in 0..2 {
-		settle::drain(&restarted, &rig.scope, rig.card).await;
+		test_root(async |outside| settle::drain(outside, &restarted, &rig.scope, rig.card).await)
+			.await;
 	}
 	let notices = rig.notices().await;
 	assert_eq!(notices.len(), 1);
@@ -1289,7 +1332,10 @@ async fn settle_wait_preserves_resume_state_stint_and_all_four_gates(
 			.fetch_one(&pool)
 			.await
 			.unwrap();
-	let loaded = first.run(&scope, record.id).await.unwrap();
+	let loaded =
+		crate::database::test_root(async |outside| first.run(outside, &scope, record.id).await)
+			.await
+			.unwrap();
 	assert!(matches!(
 		loaded.state.settle_wait(),
 		Some((id, ResumeState::Thinking(ThinkingState { force_thread_read_compaction: true, .. })))
@@ -1306,7 +1352,10 @@ async fn settle_wait_preserves_resume_state_stint_and_all_four_gates(
 	.execute(&pool)
 	.await
 	.unwrap();
-	let loaded = first.run(&scope, record.id).await.unwrap();
+	let loaded =
+		crate::database::test_root(async |outside| first.run(outside, &scope, record.id).await)
+			.await
+			.unwrap();
 
 	// Prerequisite 3: entering Settle Wait keeps Stint open and writes no stint-end event.
 	let open_stints: i64 =
@@ -1431,9 +1480,13 @@ async fn settle_wait_preserves_resume_state_stint_and_all_four_gates(
 		.execute(&pool)
 		.await
 		.unwrap();
-	let threads = settle::drain(&first, &scope, card.id).await;
+	let threads =
+		test_root(async |outside| settle::drain(outside, &first, &scope, card.id).await).await;
 	assert_eq!(threads, [card.id]);
-	let restored = first.run(&scope, record.id).await.unwrap();
+	let restored =
+		crate::database::test_root(async |outside| first.run(outside, &scope, record.id).await)
+			.await
+			.unwrap();
 	assert_eq!(restored.phase(), aidash_domain::RunPhase::Thinking);
 	assert!(matches!(
 		restored.state,
@@ -1659,7 +1712,7 @@ async fn save_run_enforces_atomic_wait_resolver_backing_rows(
 		.await
 		.expect("ExternalAgentAllowance(None) opens its Intervention atomically");
 	let restarted = store(&rig.database).await;
-	settle::drain(&restarted, &rig.scope, rig.card).await;
+	test_root(async |outside| settle::drain(outside, &restarted, &rig.scope, rig.card).await).await;
 	let notices = rig.notices().await;
 	assert_eq!(notices.len(), 1);
 	assert!(notices[0].contains("external_agent_allowance"));
@@ -1673,7 +1726,7 @@ async fn a_delayed_failure_cannot_charge_the_next_reader(#[future(awt)] database
 	let first = &waiting.store;
 	let scope = &waiting.scope;
 	let pool = first.pool.fixture_driver();
-	let mut holder = first.pool.begin(scope).await.unwrap();
+	let mut holder = first.pool.begin_elsewhere(scope).await.unwrap();
 	crate::database::lock_order::scalar_one::<Uuid>(
 		holder.as_mut(),
 		crate::database::lock_order::LockResource::TaskExecutions,
@@ -1690,13 +1743,17 @@ async fn a_delayed_failure_cannot_charge_the_next_reader(#[future(awt)] database
 	.unwrap();
 
 	let mut selected = None;
-	let result = crate::database::sweep::bounded(
-		crate::apps::execution::models::subnode_journal::batch::transaction!(
-			&first.pool,
-			scope,
-			async |tx| settle::step(first, tx, card, &mut selected).await,
-		),
-	)
+	let result = test_root(async |outside| {
+		crate::database::sweep::bounded(
+			crate::apps::execution::models::subnode_journal::batch::transaction_with!(
+				outside,
+				&first.pool,
+				scope,
+				async |tx| settle::step(first, tx, card, &mut selected).await,
+			),
+		)
+		.await
+	})
 	.await;
 	let error = result
 		.err()
@@ -1707,7 +1764,10 @@ async fn a_delayed_failure_cannot_charge_the_next_reader(#[future(awt)] database
 	holder.rollback().await.unwrap();
 
 	let peer = store(&waiting._database).await;
-	assert_eq!(settle::drain(&peer, scope, card).await, [card]);
+	assert_eq!(
+		test_root(async |outside| settle::drain(outside, &peer, scope, card).await).await,
+		[card]
+	);
 	let task = running(first, scope, card, None).await;
 	let completion = Completion::new(task.id, "next", "next reader".into(), None);
 	let next = leave_request(
@@ -1720,16 +1780,26 @@ async fn a_delayed_failure_cannot_charge_the_next_reader(#[future(awt)] database
 	.await;
 	for transient in [true, false] {
 		assert!(
-			!settle::failed(first, scope, card, attempt, &error, transient)
-				.await
-				.unwrap()
+			!test_root(async |outside| settle::failed(
+				outside, first, scope, card, attempt, &error, transient
+			)
+			.await)
+			.await
+			.unwrap()
 		);
 	}
 	let untouched: bool = sqlx::query_scalar("SELECT attempts = 0 AND failures = 0 AND failed_at IS NULL AND last_error IS NULL FROM settle_requests WHERE run_id = $1")
 		.bind(next).fetch_one(pool).await.unwrap();
 	assert!(untouched);
-	assert_eq!(settle::drain(first, scope, card).await, [card]);
-	assert!(settle::drain(&peer, scope, card).await.is_empty());
+	assert_eq!(
+		test_root(async |outside| settle::drain(outside, first, scope, card).await).await,
+		[card]
+	);
+	assert!(
+		test_root(async |outside| settle::drain(outside, &peer, scope, card).await)
+			.await
+			.is_empty()
+	);
 	let count: i64 = sqlx::query_scalar(
 		"SELECT count(*) FROM events WHERE data->>'run_id' = $1::text AND kind = 'execution.completed'",
 	)
@@ -1778,24 +1848,29 @@ async fn a_pause_before_give_up_withdraws_authority(#[future(awt)] database: Dat
 		.unwrap();
 		tx.commit().await.unwrap();
 	}
-	settle::give_up(
-		&waiting.store,
-		&waiting.scope,
-		card,
-		settle::Attempt {
-			run: waiting.run,
-			created_at,
-		},
-	)
+	test_root(async |outside| {
+		settle::give_up(
+			outside,
+			&waiting.store,
+			&waiting.scope,
+			card,
+			settle::Attempt {
+				run: waiting.run,
+				created_at,
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(
-		waiting
+		crate::database::test_root(async |outside| waiting
 			.store
-			.task(&waiting.scope, waiting.task.id)
-			.await
-			.unwrap()
-			.status,
+			.task(outside, &waiting.scope, waiting.task.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Running
 	);
 	assert!(waiting.scalar::<bool>("SELECT control = 'PAUSED' AND causes->'current_wait' IS NULL AND phase NOT IN ('FAILED','CANCELLED','COMPLETED') FROM task_executions WHERE id = $1").await);
@@ -1827,14 +1902,16 @@ async fn a_busy_card_yields_to_an_independent_card(#[future(awt)] database: Data
 		json!({"current_wait":{"kind":"settle","detail":"Settling"}}),
 	)
 	.await;
-	let mut holder = store.pool.begin(scope).await.unwrap();
+	let mut holder = store.pool.begin_elsewhere(scope).await.unwrap();
 	assert!(
 		settle::CardHead::lock_ordered(&mut *holder, busy)
 			.await
 			.unwrap()
 	);
 	for _ in 0..2 {
-		let pass = crate::database::sweep::bounded(settle::drain(store, scope, busy));
+		let pass = crate::database::sweep::bounded(test_root(async |outside| {
+			settle::drain(outside, store, scope, busy).await
+		}));
 		assert!(
 			tokio::time::timeout(std::time::Duration::from_secs(5), pass)
 				.await
@@ -1844,12 +1921,20 @@ async fn a_busy_card_yields_to_an_independent_card(#[future(awt)] database: Data
 	}
 	assert!(waiting.scalar::<bool>("SELECT attempts = 0 AND failures = 0 AND last_error IS NULL FROM settle_requests WHERE run_id = $1").await);
 	assert_eq!(
-		crate::database::sweep::bounded(settle::drain(store, scope, other.id)).await,
+		crate::database::sweep::bounded(test_root(async |outside| settle::drain(
+			outside, store, scope, other.id
+		)
+		.await))
+		.await,
 		[other.id]
 	);
 	holder.rollback().await.unwrap();
 	assert_eq!(
-		crate::database::sweep::bounded(settle::drain(store, scope, busy)).await,
+		crate::database::sweep::bounded(test_root(async |outside| settle::drain(
+			outside, store, scope, busy
+		)
+		.await))
+		.await,
 		[busy]
 	);
 }
@@ -1992,21 +2077,30 @@ async fn the_card_writer_stores_the_final_reply_once(
 		.fetch_one(restarted.pool.fixture_driver())
 		.await
 		.unwrap();
-		settle::give_up(
-			&restarted,
-			&held.scope,
-			held.card,
-			settle::Attempt {
-				run: held.run,
-				created_at,
-			},
-		)
+		test_root(async |outside| {
+			settle::give_up(
+				outside,
+				&restarted,
+				&held.scope,
+				held.card,
+				settle::Attempt {
+					run: held.run,
+					created_at,
+				},
+			)
+			.await
+		})
 		.await
 		.unwrap();
 	}
-	settle::drain(&restarted, &held.scope, held.card).await;
+	test_root(async |outside| settle::drain(outside, &restarted, &held.scope, held.card).await)
+		.await;
 
-	let ended = restarted.run(&held.scope, held.run).await.unwrap();
+	let ended = crate::database::test_root(async |outside| {
+		restarted.run(outside, &held.scope, held.run).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		ended.phase(),
 		if gives_up {
@@ -2092,7 +2186,11 @@ async fn a_seat_that_a_person_ended_settles_from_its_wait(
 			resume: Box::new(turn.clone()),
 		},
 		SeatWait::Reconciliation => {
-			let run = held.store.run(&held.scope, held.run).await.unwrap();
+			let run = crate::database::test_root(async |outside| {
+				held.store.run(outside, &held.scope, held.run).await
+			})
+			.await
+			.unwrap();
 			let request = held
 				.store
 				.human_request(
@@ -2127,10 +2225,19 @@ async fn a_seat_that_a_person_ended_settles_from_its_wait(
 		.await
 		.unwrap();
 	}
-	settle::drain(&held.store, &held.scope, held.card).await;
+	test_root(async |outside| settle::drain(outside, &held.store, &held.scope, held.card).await)
+		.await;
 
-	let run = held.store.run(&held.scope, held.run).await.unwrap();
-	let task = held.store.task(&held.scope, held.task.id).await.unwrap();
+	let run = crate::database::test_root(async |outside| {
+		held.store.run(outside, &held.scope, held.run).await
+	})
+	.await
+	.unwrap();
+	let task = crate::database::test_root(async |outside| {
+		held.store.task(outside, &held.scope, held.task.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(held.requests().await, 0);
 	if handed_back {
 		assert_eq!(json!(run.state.tool().unwrap()), json!(turn));

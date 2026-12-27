@@ -2,11 +2,9 @@
 use super::super::{
 	serializers::provider_credentials::*, services::provider_credentials::Management,
 };
+use super::no_store_json as response;
 use crate::{authorization::identity::Actor, http::json::Json};
 use reinhardt::{Depends, Path, Query, Response, delete, get, http::ViewResult, post, put};
-fn response<T: serde::Serialize>(result: crate::Result<T>) -> ViewResult<Response> {
-	crate::http::json(result).map(|r| r.with_header("Cache-Control", "no-store"))
-}
 #[get(
 	"/api/tenants/{tenant}/provider-credentials",
 	name = "provider-credential-list",

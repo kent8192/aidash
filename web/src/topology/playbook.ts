@@ -209,16 +209,6 @@ export function editablePlaybook(value: unknown): Playbook | null {
   };
 }
 
-/** Parse a Playbook file, refusing anything over 1 MiB before parsing. */
-export function decodePlaybook(source: string): Playbook | null {
-  if (bytes(source) > MAX_DOCUMENT_BYTES) return null;
-  try {
-    return editablePlaybook(JSON.parse(source));
-  } catch {
-    return null;
-  }
-}
-
 const add = (
   violations: Violation[],
   path: string,
@@ -543,48 +533,6 @@ export function openDuties(
   );
 }
 
-/** Each seat's instruction for a Task, by seat id. */
-export function seatInstructions(
-  playbook: Playbook,
-  taskId: string,
-): Record<string, string> {
-  const task = playbook.tasks.find((candidate) => candidate.id === taskId);
-  return Object.fromEntries(
-    (task?.topology?.participants ?? [])
-      .filter((seat) => seat.instruction?.trim())
-      .map((seat) => [seat.id, seat.instruction!.trim()]),
-  );
-}
-
-const builtinAgents = new Map<string, string>([
-  ["aidash.general-assistant", "1.0.0"],
-  ["aidash.researcher", "1.0.0"],
-  ["aidash.developer", "1.0.0"],
-  ["aidash.code-reviewer", "1.0.0"],
-  ["aidash.data-analyst", "1.0.0"],
-  ["aidash.document-maker", "1.0.0"],
-  ["aidash.writer-translator", "1.0.0"],
-  ["aidash.secretary", "1.0.0"],
-]);
-
-/** A Built-in Agent is one of the release-owned Agents at its version. */
-export function isBuiltinAgent(id: string, version?: string): boolean {
-  const pinned = builtinAgents.get(id);
-  return version ? pinned === version : pinned !== undefined;
-}
-
-/** An omitted version and `latest` mean the same, so neither names one. */
-export function splitRef(ref: string): { id: string; version?: string } {
-  const at = ref.lastIndexOf("@");
-  if (at <= 0) return { id: ref };
-  const id = ref.slice(0, at);
-  const version = ref.slice(at + 1);
-  return version === "latest" ? { id } : { id, version };
-}
-
-/** `latest` never selects a pre-release such as `1.0.0-rc.1`. */
-const isStable = (version: string) => !version.split("+")[0].includes("-");
-
 /** The recommended Agents this Playbook names. */
 export function recommendedAgents(playbook: Playbook): string[] {
   const refs = new Set<string>();
@@ -593,33 +541,6 @@ export function recommendedAgents(playbook: Playbook): string[] {
       if (seat.kind === "agent" && seat.ref?.trim()) refs.add(seat.ref.trim());
   return [...refs].sort();
 }
-
-/** Agents a Playbook needs that this Registry neither has nor ships. */
-export function missingAgents(
-  playbook: Playbook,
-  registry: readonly { id: string; version: string; kind: string }[],
-): string[] {
-  return recommendedAgents(playbook).filter((ref) => {
-    const { id, version } = splitRef(ref);
-    if (isBuiltinAgent(id, version)) return false;
-    return !registry.some(
-      (entry) =>
-        entry.kind === "agent" &&
-        entry.id === id &&
-        (version === undefined
-          ? isStable(entry.version)
-          : entry.version === version),
-    );
-  });
-}
-
-/** A damaged file or a Playbook the rules refuse. */
-export type PlaybookFileProblem =
-  | { kind: "invalid"; message: string }
-  | { kind: "missing_agents"; agents: string[] };
-export type PlaybookFileReading =
-  | { ok: true; file: PlaybookFile; violations: Violation[] }
-  | { ok: false; problem: PlaybookFileProblem };
 
 /** A file the browser can read; missing Agents are left to the server. */
 export type PlaybookUpload =
@@ -781,25 +702,6 @@ export function reviewDocument(value: unknown): Playbook | null {
   if (!doc || playbookViolations(doc, bytes(JSON.stringify(value))).length)
     return null;
   return value as Playbook;
-}
-
-/** Read one Playbook file, including the Agents the Registry lacks. */
-export function readPlaybookFile(
-  source: string,
-  registry: readonly { id: string; version: string; kind: string }[],
-): PlaybookFileReading {
-  const upload = readPlaybookUpload(source);
-  if (!upload.ok)
-    return { ok: false, problem: { kind: "invalid", message: upload.message } };
-  if (upload.violations.length)
-    return { ok: true, file: upload.file, violations: upload.violations };
-  const missing = missingAgents(upload.file.config, registry);
-  if (missing.length)
-    return {
-      ok: false,
-      problem: { kind: "missing_agents", agents: missing },
-    };
-  return { ok: true, file: upload.file, violations: [] };
 }
 
 function playbookFile(

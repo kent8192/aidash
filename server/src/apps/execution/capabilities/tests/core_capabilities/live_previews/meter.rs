@@ -10,12 +10,20 @@ struct Usage(Mutex<Vec<PodTime>>);
 
 #[async_trait::async_trait]
 impl UsageEvents for Usage {
-	async fn pod_time(&self, event: PodTime) -> aidash_application::Result<()> {
+	async fn pod_time(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		event: PodTime,
+	) -> aidash_application::Result<()> {
 		self.0.lock().unwrap().push(event);
 		Ok(())
 	}
 
-	async fn storage_sampled(&self, _: Vec<StorageSample>) -> aidash_application::Result<()> {
+	async fn storage_sampled(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Vec<StorageSample>,
+	) -> aidash_application::Result<()> {
 		Ok(())
 	}
 }
@@ -23,9 +31,9 @@ impl UsageEvents for Usage {
 #[rstest::rstest]
 #[tokio::test]
 async fn pod_time_includes_serving_a_preview_after_the_run_completes(
-	#[future] capability_fixture: CoreFixture,
+	#[future] preview_fixture: CoreFixture,
 ) {
-	let c = capability_fixture.await;
+	let c = preview_fixture.await;
 	let run = admit(&c).await;
 	let pod = pod_web_server().await;
 	let port = port_of(&pod);

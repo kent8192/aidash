@@ -114,7 +114,7 @@ export type DutyTarget = {
 export type Duty = DutyTarget & {
   task_model?: TaskModel | null;
   id: string;
-  /** The Duty's own Thread, where its Tasks belong (#1008). */
+  /** The registration Thread for access and history. Each invocation opens a separate Card. */
   thread_id: string;
   /** The Thread it was registered from; null before #1008. */
   origin_thread_id: string | null;
@@ -146,6 +146,7 @@ export type Duty = DutyTarget & {
   /** The named Scratch Space its Tasks work in; null for the Node's own
    *  space (#1274). */
   scratch_space_id?: string | null;
+  completion_review?: boolean | null;
   watcher_next_at?: string | null;
   /** `ended`: the Thread that created it ended, so it never starts again. */
   status: "active" | "paused" | "stopped" | "ended";
@@ -251,7 +252,8 @@ export type DutyForm = {
   allowedScriptTools: string;
   /** A named Scratch Space id; "" for the Node's own space. */
   scratchSpace: string;
-  /** The Playbook the Duty runs as written, as id@version. */
+  completionReview: boolean | null;
+  /** The Playbook the Duty runs as written, as id@version; "" for none. */
   playbook: string;
 };
 /** What a Router or Watcher runs: code in a language, or a Script tool. */
@@ -301,6 +303,7 @@ export function emptyForm(timeZone: string): DutyForm {
     watcherWhileBusy: "skip",
     allowedScriptTools: "",
     scratchSpace: "",
+    completionReview: null,
     playbook: "",
   };
 }
@@ -343,6 +346,7 @@ export function formOf(duty: Duty): DutyForm {
     watcherCron: duty.watcher?.cron ?? null,
     allowedScriptTools: (duty.allowed_script_tools ?? []).join("\n"),
     scratchSpace: duty.scratch_space_id ?? "",
+    completionReview: duty.completion_review ?? null,
     playbook: duty.playbook
       ? duty.playbook.id + "@" + duty.playbook.version
       : "",
@@ -513,6 +517,9 @@ export function definitionOf(form: DutyForm) {
     pause_after_failures: Number(form.pauseAfterFailures),
     ...(routerOf(form) ? { router: routerOf(form) } : {}),
     ...(watcherOf(form) ? { watcher: watcherOf(form) } : {}),
+    ...(form.completionReview == null
+      ? {}
+      : { completion_review: form.completionReview }),
     ...(toolOf(form, "router") ? { router_tool: toolOf(form, "router") } : {}),
     ...(toolOf(form, "watcher")
       ? { watcher_tool: toolOf(form, "watcher") }
@@ -590,6 +597,7 @@ export function patchOf(form: DutyForm, original?: Duty) {
           }
         : watcher
       : { kind: "none" as const },
+    completion_review: form.completionReview,
     router_tool: toolOf(form, "router") ?? { kind: "none" as const },
     watcher_tool: toolOf(form, "watcher") ?? { kind: "none" as const },
     allowed_script_tools: allowedTools(form),

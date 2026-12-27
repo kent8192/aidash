@@ -127,6 +127,7 @@ fn a_plan_task_that_no_playbook_task_names_is_added() {
 				approvals: Vec::new(),
 				topology: None,
 				dependencies: Vec::new(),
+				fold_verification: None,
 			},
 			execution: Execution::Ready,
 			stop_reason: None,

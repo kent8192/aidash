@@ -190,14 +190,18 @@ class AppClient:
         variables: Mapping[str, Any] | None = None,
         *,
         timeout: float | None = None,
+        keep_nulls: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         """Execute a GraphQL query or mutation against `POST /api/app`.
 
         `timeout` raises the client's own limit for a call the server holds open.
+        Variable names in `keep_nulls` are sent explicitly even when `None`.
         """
         payload: dict[str, Any] = {"query": query}
         if variables is not None:
-            payload["variables"] = {k: v for k, v in variables.items() if v is not None}
+            payload["variables"] = {
+                k: v for k, v in variables.items() if v is not None or k in keep_nulls
+            }
         body = json.dumps(payload).encode("utf-8")
         request = Request(
             f"{self.api_url}/api/app",

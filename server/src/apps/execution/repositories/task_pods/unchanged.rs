@@ -24,22 +24,25 @@ impl Unchanged {
 /// Compare `files`, the digests by path in the sandbox of `task`, with what its layer
 /// started from. A layer that started from the tree of another Task has that tree
 /// between itself and the Space Base, so both must have the file. Reads the
-/// manifests outside the transaction that finds them.
+/// manifests outside the transaction that finds them, so no caller may hold one:
+/// that is checked also for a Task without a Space Base (ADR 0224).
 pub(crate) async fn unchanged(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	task: Uuid,
 	mut files: BTreeMap<&str, &str>,
 ) -> Result<Unchanged> {
+	crate::database::provider_io::require_no_transaction("Space Base comparison");
 	let mut tx = store
 		.control_pool
-		.begin(&TenancyScope::tenant(tenant)?)
+		.begin_with(outside, &TenancyScope::tenant(tenant)?)
 		.await?;
 	let layer = TaskLayer::objects()
 		.filter(TaskLayer::field_tenant().eq(tenant.to_owned()))
 		.filter(TaskLayer::field_task_id().eq(task))
 		.filter(TaskLayer::field_discarded().eq(false))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop();

@@ -8,6 +8,7 @@ use crate::apps::execution::models::{
 	states::{RunControl, RunPhase},
 };
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use crate::domain::{
 	FailureTarget, RecoveryState, ResumeState, RunState, TerminalState, WaitingState,
 };
@@ -102,7 +103,11 @@ impl World {
 		format!("{}:{name}", self.id)
 	}
 	async fn run(&self) -> crate::domain::Run {
-		self.store.run(&TEST_FIXTURE, self.id).await.unwrap()
+		crate::database::test_root(async |outside| {
+			self.store.run(outside, &TEST_FIXTURE, self.id).await
+		})
+		.await
+		.unwrap()
 	}
 	async fn save(&self, state: RunState, kind: aidash_domain::run_state::RunEventKind) {
 		let mut run = self.run().await;

@@ -6,11 +6,12 @@ use reinhardt::injectable;
 use serde_json::Value;
 use uuid::Uuid;
 pub async fn load(
+	outside: &mut aidash_application::OutsideTx,
 	registry: &crate::registry::Registry,
 	tenant: &aidash_domain::tenancy::TenantName,
 	entry: &Entry,
 ) -> Result<Value> {
-	registry.private_documents(tenant, entry).await
+	registry.private_documents(outside, tenant, entry).await
 }
 
 /// Complete provider calls without retaining the Registry write transaction.
@@ -295,7 +296,7 @@ async fn reference_collections(
 		.iter()
 		.find(|definition| definition.identity == snapshot.agent)
 		.ok_or_else(|| Error::Invalid("Run has no pinned Agent definition".into()))?;
-	let bindings: AgentBindings = serde_json::from_value(agent.definition.config.clone())?;
+	let bindings: AgentBindings = AgentBindings::from_stored(agent.definition.config.clone())?;
 	let Some(reference) = bindings.reference_embedding else {
 		return Ok(None);
 	};

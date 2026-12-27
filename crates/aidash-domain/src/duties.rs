@@ -252,6 +252,10 @@ pub struct Definition {
 	/// its Node's default space (#1274).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub scratch_space_id: Option<Uuid>,
+	/// Optional override for Completion Review on Cards started by this Duty;
+	/// None inherits the Scratch Space setting (ADR 0271).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub completion_review: Option<bool>,
 }
 
 fn default_lateness() -> i64 {
@@ -611,6 +615,15 @@ pub struct Patch {
 	/// A named Scratch Space, or `"default"` for the Node's own space.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub scratch_space_id: Option<ScratchChoice>,
+	/// Override Completion Review (`true`/`false`), or `null` to inherit from
+	/// the Scratch Space (ADR 0271).
+	#[serde(
+		default,
+		deserialize_with = "crate::scratch::deserialize_completion_review_override",
+		skip_serializing_if = "Option::is_none"
+	)]
+	#[schemars(with = "Option<bool>")]
+	pub completion_review: Option<Option<bool>>,
 }
 
 /// A named Scratch Space for a Duty's Tasks, or the Node's default space.
@@ -718,6 +731,9 @@ impl Patch {
 			Some(ScratchChoice::Default(_)) => next.scratch_space_id = None,
 			None => {}
 		}
+		if let Some(completion_review) = self.completion_review {
+			next.completion_review = completion_review;
+		}
 		let retimed = next.trigger != definition.trigger;
 		(next, retimed)
 	}
@@ -788,6 +804,7 @@ pub struct Tick {
 	pub status: TickStatus,
 	/// Why it was skipped or failed.
 	pub reason: Option<String>,
+	/// The Root Task on this tick's Card, if a Task started.
 	pub task_id: Option<Uuid>,
 	/// The person who clicked "Run now"; None for a scheduled tick.
 	pub started_by: Option<String>,

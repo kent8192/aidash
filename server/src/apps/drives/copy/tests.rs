@@ -49,7 +49,10 @@ struct Script {
 impl CopyPhases for Script {
 	type Admitted = ();
 	type Reader = ();
-	async fn admit(&mut self) -> Result<std::result::Result<(), Value>> {
+	async fn admit(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<std::result::Result<(), Value>> {
 		self.ran.push("admit");
 		Ok(self.answer.clone().map_or(Ok(()), Err))
 	}
@@ -75,7 +78,12 @@ impl CopyPhases for Script {
 		}
 		Ok(4)
 	}
-	async fn complete(&mut self, _: &(), _: u64) -> Result<Value> {
+	async fn complete(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &(),
+		_: u64,
+	) -> Result<Value> {
 		self.ran.push("complete");
 		self.completion.clone().ok_or_else(|| {
 			super::super::tools::because(aidash_domain::drive::refusal::DriveReason::RunNotActive)

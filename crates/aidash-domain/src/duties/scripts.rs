@@ -422,7 +422,7 @@ pub enum RouterAction {
 	Drop {},
 	/// The script did the work itself.
 	Act {},
-	/// Start a model Task in the Duty's Thread. The Task keeps the Duty's
+	/// Open a new Card for the model Task. The Task keeps the Duty's
 	/// own title; the Router's title and description reach the Agent only
 	/// as data, beside the event they were computed from.
 	Task {
@@ -458,6 +458,15 @@ fn short(text: &str, limit: usize) -> String {
 	let text = text.trim();
 	match text.char_indices().nth(limit) {
 		Some((end, _)) => format!("{}…", &text[..end]),
+		None => text.to_owned(),
+	}
+}
+
+/// The end of `text`, where a program says what stopped it.
+fn ending(text: &str, limit: usize) -> String {
+	let text = text.trim();
+	match text.char_indices().rev().nth(limit) {
+		Some((start, first)) => format!("…{}", &text[start + first.len_utf8()..]),
 		None => text.to_owned(),
 	}
 }
@@ -727,7 +736,7 @@ pub fn script_output(output: &str) -> std::result::Result<String, String> {
 				format!(
 					"the script exited with code {}: {}",
 					code.trim(),
-					short(stderr, 500)
+					ending(stderr, 500)
 				)
 			})
 		}

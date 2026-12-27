@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 /// Bounds one display-only append, so a blocked progress write cannot hold an
 /// already completed provider response past the worker lease.
-pub(super) const APPEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub const APPEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Room for the storage encoding's formatting around one serialized item.
 const STORAGE_SLACK: usize = 64;
 /// Escaped text bytes per stored item, leaving room for the item's JSON envelope.
@@ -73,7 +73,7 @@ impl RequestCaptureSink for ActiveSpoolCapture {
 }
 
 /// Coalesces offered progress until the flusher stores it.
-pub(super) struct ProgressBuffer {
+pub struct ProgressBuffer {
 	started: Instant,
 	/// Text that is not the Run's answer, such as an MCP sampling reply, is
 	/// not displayed; tool-call assembly progress still is.
@@ -82,6 +82,7 @@ pub(super) struct ProgressBuffer {
 	capture: Option<Arc<SpoolCaptureState>>,
 	pub(super) cache: Option<CacheProbe>,
 	wake: Notify,
+	closed: Notify,
 }
 
 #[derive(Default)]
@@ -91,6 +92,13 @@ struct Pending {
 	offered: bool,
 	finished: bool,
 	closed: bool,
+	/// Active scoped drain supervisor for the in-flight storage append. Sealed
+	/// synchronously by [`ProgressBuffer::close`] under this mutex so no append
+	/// admitted after refusal can reach storage or leave a nested DB task alive.
+	active_append: Option<aidash_application::task_group::DrainSupervisor>,
+	/// Optional one-shot test barrier fired at the start of the append child
+	/// task before checking closure or calling the writer.
+	before_append_barrier: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
 impl ProgressBuffer {
@@ -102,7 +110,7 @@ impl ProgressBuffer {
 
 	/// Text a call produces for someone other than the Run's reader, such as
 	/// an MCP sampling reply, is not streamed.
-	pub(super) fn withholding_text(started: Instant, withhold_text: bool) -> Self {
+	pub fn withholding_text(started: Instant, withhold_text: bool) -> Self {
 		Self {
 			started,
 			withhold_text,
@@ -110,6 +118,7 @@ impl ProgressBuffer {
 			capture: None,
 			cache: None,
 			wake: Notify::new(),
+			closed: Notify::new(),
 		}
 	}
 
@@ -164,25 +173,39 @@ impl ProgressBuffer {
 	}
 
 	/// The provider call returned; the flusher stores the remainder and stops.
-	pub(super) fn finish(&self) {
+	pub fn finish(&self) {
 		self.pending().finished = true;
 		self.wake.notify_one();
 	}
 
-	/// The Run may no longer publish this attempt's output. Drops what is
-	/// pending and every later offer, so the flusher stores nothing more.
-	pub(super) fn close(&self) {
-		let mut pending = self.pending();
-		pending.closed = true;
-		pending.items = Vec::new();
-		pending.bytes = 0;
+	/// Arm a one-shot barrier inside the append child task between taking a
+	/// batch in [`Self::flush_with`] and invoking the writer (tests only).
+	#[doc(hidden)]
+	pub fn pause_before_append_once(&self, entered: Arc<Notify>, release: Arc<Notify>) {
+		self.pending().before_append_barrier = Some((entered, release));
 	}
 
-	/// Store pending progress every `FLUSH_INTERVAL`, or sooner once
-	/// `FLUSH_BYTES` are pending, until the remainder after `finish` is stored.
-	/// Called only after `finish`, it stores withheld progress in one pass.
-	/// A failed or timed-out append ends progress for this attempt; inference
-	/// continues.
+	/// The Run may no longer publish this attempt's output. Drops what is
+	/// pending and every later offer, and synchronously cancels/seals any
+	/// active append supervisor so no pending or nested DB write survives.
+	pub fn close(&self) {
+		let active = {
+			let mut pending = self.pending();
+			pending.closed = true;
+			pending.items = Vec::new();
+			pending.bytes = 0;
+			pending.active_append.take()
+		};
+		if let Some(supervisor) = active {
+			supervisor.request_cancel_all();
+		}
+		self.closed.notify_waiters();
+		self.wake.notify_waiters();
+	}
+
+	/// Store withheld progress in one pass after `finish` when inference
+	/// completed and its sources still hold. A failed or timed-out append ends
+	/// progress for this attempt; inference continues.
 	pub(super) async fn flush(
 		&self,
 		store: &dyn ExecutionStore,
@@ -190,60 +213,205 @@ impl ProgressBuffer {
 		token: Uuid,
 		attempt: InferenceAttemptId,
 	) {
-		struct StoreWriter<'a> {
-			store: &'a dyn ExecutionStore,
-			run: &'a Run,
-			token: Uuid,
-			attempt: InferenceAttemptId,
-		}
-		#[async_trait::async_trait]
-		impl aidash_application::ports::execution::InferenceProgressWriter for StoreWriter<'_> {
-			async fn append(&self, batch: &[InferenceProgress]) -> aidash_application::Result<()> {
-				self.store
-					.append_inference_progress(self.run, self.token, self.attempt, batch)
-					.await
+		let items = {
+			let mut pending = self.pending();
+			if pending.closed {
+				return;
 			}
-		}
-		let writer = StoreWriter {
-			store,
-			run,
-			token,
-			attempt,
+			pending.bytes = 0;
+			std::mem::take(&mut pending.items)
 		};
-		self.flush_with(run.id, attempt, &writer).await;
+		let batch = bounded(items);
+		if batch.is_empty() || self.pending().closed {
+			return;
+		}
+		let appended = tokio::time::timeout(
+			APPEND_TIMEOUT,
+			store.append_inference_progress(run, token, attempt, &batch),
+		)
+		.await
+		.unwrap_or_else(|_| {
+			Err(aidash_application::Error::Unavailable(
+				"progress append timed out".into(),
+			))
+		});
+		if let Err(error) = appended {
+			tracing::warn!(run_id = %run.id, %attempt, %error, "inference progress append failed; progress display stops for this attempt");
+			self.close();
+		}
 	}
 
-	/// Owned-writer variant of [`Self::flush`] used by the isolated progress
-	/// flusher task in `advance_step` (ADR 0234).
-	pub(super) async fn flush_with(
-		&self,
+	/// Store pending progress every `FLUSH_INTERVAL`, or sooner once
+	/// `FLUSH_BYTES` are pending, until the remainder after `finish` is stored
+	/// or `close` cancels the attempt. Runs each storage append in an isolated
+	/// `TaskGroup` child so refusal aborts and physically joins a blocked
+	/// append before returning (ADR 0234).
+	pub async fn flush_with(
+		self: &Arc<Self>,
+		outside: &mut aidash_application::OutsideTx,
 		run_id: Uuid,
 		attempt: InferenceAttemptId,
-		writer: &dyn aidash_application::ports::execution::InferenceProgressWriter,
+		writer: Arc<dyn aidash_application::ports::execution::InferenceProgressWriter>,
+		task_scope: Option<Arc<dyn aidash_application::ports::execution::worker::TaskScope>>,
 	) {
+		enum AppendRace {
+			Closed,
+			Appended(Result<()>),
+		}
+		struct CancelAppendOnDrop(Option<aidash_application::task_group::DrainSupervisor>);
+		impl Drop for CancelAppendOnDrop {
+			fn drop(&mut self) {
+				if let Some(supervisor) = self.0.take() {
+					supervisor.request_cancel_all();
+				}
+			}
+		}
+
+		let clear_active =
+			|this: &Self, expected: &aidash_application::task_group::DrainSupervisor| {
+				let mut pending = this.pending();
+				if pending
+					.active_append
+					.as_ref()
+					.is_some_and(|current| current.same_instance(expected))
+				{
+					pending.active_append = None;
+				}
+			};
+
 		let mut first = true;
 		loop {
 			if first {
 				first = false;
 			} else {
-				let _ = tokio::time::timeout(FLUSH_INTERVAL, self.wake.notified()).await;
+				let wake = self.wake.notified();
+				tokio::pin!(wake);
+				wake.as_mut().enable();
+				if self.pending().closed {
+					return;
+				}
+				let _ = tokio::time::timeout(FLUSH_INTERVAL, &mut wake).await;
+				if self.pending().closed {
+					return;
+				}
 			}
-			let (items, finished) = {
+			let (items, finished, barrier) = {
 				let mut pending = self.pending();
+				if pending.closed {
+					return;
+				}
 				pending.bytes = 0;
-				(std::mem::take(&mut pending.items), pending.finished)
+				let items = std::mem::take(&mut pending.items);
+				let barrier = if items.is_empty() {
+					None
+				} else {
+					pending.before_append_barrier.take()
+				};
+				(items, pending.finished, barrier)
 			};
 			let batch = bounded(items);
 			let appended = if batch.is_empty() {
+				if self.pending().closed {
+					return;
+				}
 				Ok(())
 			} else {
-				tokio::time::timeout(APPEND_TIMEOUT, writer.append(&batch))
-					.await
-					.unwrap_or_else(|_| {
-						Err(aidash_application::Error::Unavailable(
-							"progress append timed out".into(),
-						))
+				// Linearize batch admission with `close()` under the buffer
+				// mutex. A `close()` before registration exits here without
+				// spawning; a `close()` after registration synchronously seals
+				// and cancels `append_sup`, preventing or aborting both the
+				// append child and any nested DB task (e.g. `try_isolated_root_scoped`)
+				// before `flush_with` returns while leaving the Run supervisor open.
+				let append_sup = aidash_application::task_group::DrainSupervisor::new(1);
+				{
+					let mut pending = self.pending();
+					if pending.closed {
+						return;
+					}
+					pending.active_append = Some(append_sup.clone());
+				}
+				let mut cancel_guard = CancelAppendOnDrop(Some(append_sup.clone()));
+				let mut watch_context = aidash_application::task_group::ChildContext::new();
+				if let Some(supervisor) = aidash_application::task_group::current_drain_supervisor()
+				{
+					watch_context = watch_context.abort_under(supervisor);
+				}
+				let append_context = aidash_application::task_group::ChildContext::new()
+					.abort_under(append_sup.clone());
+				let mut race: aidash_application::TaskGroup<AppendRace> =
+					aidash_application::TaskGroup::new();
+				let watch_buf = Arc::clone(self);
+				if race
+					.try_spawn_with_context(outside, watch_context, async move {
+						let closed = watch_buf.closed.notified();
+						tokio::pin!(closed);
+						closed.as_mut().enable();
+						if watch_buf.pending().closed {
+							return AppendRace::Closed;
+						}
+						closed.await;
+						AppendRace::Closed
 					})
+					.is_err()
+				{
+					append_sup.abort_and_drain().await;
+					cancel_guard.0 = None;
+					clear_active(self, &append_sup);
+					return;
+				}
+				let append_buf = Arc::clone(self);
+				let append_writer = Arc::clone(&writer);
+				let append_scope = task_scope.clone();
+				if race
+					.try_spawn_with_context(outside, append_context, async move {
+						if let Some((entered, release)) = barrier {
+							entered.notify_one();
+							release.notified().await;
+						}
+						if append_buf.pending().closed {
+							return AppendRace::Closed;
+						}
+						let work = async move {
+							tokio::time::timeout(APPEND_TIMEOUT, append_writer.append(&batch))
+								.await
+								.unwrap_or_else(|_| {
+									Err(aidash_application::Error::Unavailable(
+										"progress append timed out".into(),
+									))
+								})
+						};
+						let result = match append_scope {
+							Some(scope) => {
+								aidash_application::ports::execution::worker::run_in_task_scope(
+									scope, work,
+								)
+								.await
+							}
+							None => work.await,
+						};
+						AppendRace::Appended(result)
+					})
+					.is_err()
+				{
+					race.abort_and_join().await;
+					append_sup.abort_and_drain().await;
+					cancel_guard.0 = None;
+					clear_active(self, &append_sup);
+					return;
+				}
+				let outcome = race.join_first_unless_draining().await;
+				// Await physical disposal of the append child and any nested
+				// isolated DB tasks before clearing or returning.
+				append_sup.abort_and_drain().await;
+				cancel_guard.0 = None;
+				clear_active(self, &append_sup);
+				match outcome {
+					None => return,
+					Some(winner) => match winner.value {
+						AppendRace::Closed => return,
+						AppendRace::Appended(result) => result,
+					},
+				}
 			};
 			if let Err(error) = appended {
 				tracing::warn!(run_id = %run_id, %attempt, %error, "inference progress append failed; progress display stops for this attempt");

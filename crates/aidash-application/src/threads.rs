@@ -1,5 +1,4 @@
-//! A person's request opens a Thread with its Root Task: authorized
-//! admission, the Root Task, and its delegation (#1008, ADR 0140).
+//! A person's request opens a Thread on its target Node with an authorized Root Task.
 use crate::{Error, Result, ports::threads::ConversationScope};
 use aidash_domain::{NewTask, nodes::NodeName, registry::EntityRef, threads::ConversationResponse};
 use serde_json::json;
@@ -12,26 +11,24 @@ pub struct ConversationRequest<'a> {
 	pub goal: Option<&'a str>,
 	pub target: &'a EntityRef,
 	pub target_kind: &'a str,
-	/// The Node the Thread goes to; the Tenant's default Node when absent.
+	/// If supplied, this Node must match the target.
 	pub node: Option<&'a NodeName>,
 	pub scratch_space_id: Option<uuid::Uuid>,
 	/// Omit Personal L0 auto-injection so the Run stays clean for later sharing.
 	pub share_intended: bool,
+	/// Override Completion Review for this Thread (`None` inherits the Scratch Space).
+	pub completion_review: Option<bool>,
 }
 
 pub async fn conversation(
 	scope: &mut dyn ConversationScope,
 	input: ConversationRequest<'_>,
 ) -> Result<ConversationResponse> {
-	let target_node = match input.target_kind {
-		"node" => Some(NodeName::parse(&input.target.id)?),
-		_ => {
-			return Err(Error::Invalid("Thread target must be a Node".into()));
-		}
-	};
-	if let (Some(target), Some(node)) = (&target_node, input.node)
-		&& target != node
-	{
+	if input.target_kind != "node" {
+		return Err(Error::Invalid("Thread target must be a Node".into()));
+	}
+	let target_node = NodeName::parse(&input.target.id)?;
+	if input.node.is_some_and(|node| node != &target_node) {
 		return Err(Error::Invalid(
 			"Thread Node differs from its target Node".into(),
 		));
@@ -39,8 +36,9 @@ pub async fn conversation(
 	let thread = scope
 		.create_thread(
 			input.title,
-			target_node.as_ref().or(input.node),
+			Some(&target_node),
 			input.scratch_space_id,
+			input.completion_review,
 		)
 		.await?;
 	scope.thread_context(thread.id).await?;

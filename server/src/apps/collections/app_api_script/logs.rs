@@ -31,6 +31,7 @@ pub struct WriteLogResultObject {
 
 /// Resolves `writeLog`. The line belongs to the call whose command sent it.
 pub async fn write_log(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -68,7 +69,10 @@ pub async fn write_log(
 				"message": input.message,
 				"fields": input.fields.map_or_else(|| json!({}), |Json(fields)| fields),
 			});
-			let mut access = open_app_output(&f.store, identity, scope, None).await?;
+			let mut access = crate::database::native::Open::with(outside, async |opening| {
+				open_app_output(&opening, &f.store, identity, scope, None).await
+			})
+			.await?;
 			let kept =
 				append_log(&mut **access.tx, &identity.tenant, (invocation, run), entry).await;
 			access.finish(kept).await?

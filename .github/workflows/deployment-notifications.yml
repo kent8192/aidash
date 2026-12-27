@@ -18,6 +18,19 @@ on:
 permissions:
   contents: read
 
+# Coalesce automatic schedule/workflow_run checks behind an active run so the
+# 15-minute cron cannot flood the shared runner queue, while keeping explicit
+# manual `workflow_dispatch` runs (such as `retry_blocked=true`) in their own
+# group so a subsequent cron tick can never evict manual recovery (ADR 0264).
+concurrency:
+  group: >-
+    ${{
+      github.event_name == 'workflow_dispatch' &&
+      format('deployment-notifications-manual-{0}', github.run_id) ||
+      'deployment-notifications'
+    }}
+  cancel-in-progress: false
+
 # Credential exposure is restricted by the deployment-notifications Environment
 # branch rule to the configured automation branch. The WIF policies additionally
 # bind each identity to this workflow and Environment. Cloudflare mail credentials

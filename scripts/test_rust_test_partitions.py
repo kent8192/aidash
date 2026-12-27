@@ -18,6 +18,56 @@ SPEC.loader.exec_module(PARTITIONS)
 
 
 class RustPartitionCoverageTests(unittest.TestCase):
+    def test_local_server_filter_uses_the_ci_profile_and_propagates_failures(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            runner = scripts / "test-rust.sh"
+            shutil.copy(ROOT / "scripts" / runner.name, runner)
+            postgres = scripts / "build-test-postgres.sh"
+            postgres.write_text("#!/bin/sh\nexit 0\n")
+            postgres.chmod(0o755)
+            cargo = root / "cargo"
+            cargo.write_text("""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+profile = Path(os.environ["AIDASH_CAPABILITY_PROFILE"])
+print(json.dumps([sys.argv[1:], str(profile), json.loads(profile.read_text()),
+                  os.environ["RUST_MIN_STACK"], os.environ["RUST_TEST_THREADS"],
+                  os.environ["AIDASH_WORKER_SPOOL_DIR"]]))
+sys.exit(101)
+""")
+            cargo.chmod(0o755)
+            env = {"PATH": f"{root}:{os.environ['PATH']}", "TMPDIR": temporary}
+            command = [runner, "--partition", "server-unit", "--filter", "contention::"]
+            result = subprocess.run(command, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 101, result.stderr)
+            args, path, profile, stack, threads, spool = json.loads(result.stdout.splitlines()[-1])
+            self.assertEqual(args, ["test", "--locked", "-p", "aidash-server", "--lib", "--", "contention::"])
+            self.assertTrue(profile["admission"])
+            self.assertEqual(Path(profile["storage"]).parent, Path(path).parent)
+            self.assertEqual((stack, threads), ("8388608", "2"))
+            self.assertFalse(Path(path).exists())
+            self.assertFalse(Path(spool).exists())
+
+            # A caller-supplied profile and spool remain the caller's property.
+            custom = root / "custom.json"
+            custom.write_text('{"admission": false}')
+            env.update(AIDASH_CAPABILITY_PROFILE=str(custom), AIDASH_WORKER_SPOOL_DIR=temporary,
+                       RUST_MIN_STACK="67108864", RUST_TEST_THREADS="1")
+            result = subprocess.run(command, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 101, result.stderr)
+            self.assertEqual(json.loads(result.stdout.splitlines()[-1])[1:],
+                             [str(custom), {"admission": False}, "67108864", "1", temporary])
+            self.assertTrue(custom.exists())
+
+            for flags in (["--coverage"], ["--build-archive"], ["--shard", "1"],
+                          ["--partition", "identity"], ["--filter", "--ignored"]):
+                with self.subTest(flags=flags):
+                    result = subprocess.run([*command, *flags], env=env, capture_output=True)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+
     def test_peer_handoffs_run_alone_without_hiding_a_failure_or_skipping_other_cases(self):
         with tempfile.TemporaryDirectory() as temporary:
             binary = Path(temporary) / "conducted_scenarios-1234"
@@ -238,7 +288,9 @@ fn subprocess_helper() { panic!("ignored helpers must remain ignored"); }
             shared = root / "shared"
             env["AIDASH_COVERAGE_TARGET_DIR"] = str(shared)
             command = [scripts / "test-rust.sh", "--coverage", "--partition", "identity"]
-            subprocess.run([*command, "--build-archive"], cwd=root, env=env, check=True)
+            subprocess.run([*command, "--build-archive", "--clean-test-binaries"], cwd=root, env=env, check=True)
+            # --clean-test-binaries removes linked test executables while keeping shared rlibs cached.
+            self.assertTrue(list((shared / "debug" / "deps").glob("libaidash_server*.rlib")))
             for attempt, shard in [(1, n) for n in PARTITIONS.SHARDS] + [(2, 1)]:
                 env["GITHUB_RUN_ATTEMPT"] = str(attempt)
                 if attempt == 2:
@@ -256,6 +308,22 @@ fn subprocess_helper() { panic!("ignored helpers must remain ignored"); }
                 self.assertEqual({line.split(",")[0]: int(line.split(",")[1])
                                   for line in records[0].splitlines() if line.startswith("DA:")},
                                  shard_hits[shard - 1])
+
+            # Plain (uninstrumented) shared archive mode for partial-partition PRs (ADR 0264).
+            plain_shared = root / "plain-shared"
+            env["AIDASH_ARCHIVE_TARGET_DIR"] = str(plain_shared)
+            env["GITHUB_RUN_ATTEMPT"] = "1"
+            (root / "rust-tests-identity.tar.gz").unlink(missing_ok=True)
+            plain_cmd = [scripts / "test-rust.sh", "--partition", "identity"]
+            subprocess.run([*plain_cmd, "--build-archive", "--clean-test-binaries"], cwd=root, env=env, check=True)
+            self.assertTrue(list((plain_shared / "debug" / "deps").glob("libaidash_server*.rlib")))
+            for shard in PARTITIONS.SHARDS:
+                shutil.rmtree(plain_shared)
+                trace = root / f"plain-{shard}.log"
+                env["AIDASH_SHARD_TRACE"] = str(trace)
+                subprocess.run([*plain_cmd, "--run-archive", "--shard", str(shard)],
+                               cwd=root, env=env, check=True)
+                self.assertCountEqual(trace.read_text().splitlines(), executed[shard - 1])
 
 
 if __name__ == "__main__":

@@ -54,7 +54,7 @@ pub(super) fn ocr_topology() -> Value {
 }
 
 /// Feeder -> Queue `pages` (`reader` asks outside `expert`) -> Collector.
-fn consult_topology() -> Value {
+pub(super) fn consult_topology(completion_criteria: &str) -> Value {
 	json!({
 		"participants": [
 			{"id": "feeder", "agent": "research@1.0.0", "why": "Submits waves of pages"},
@@ -70,7 +70,7 @@ fn consult_topology() -> Value {
 		"load_balancing": [{
 			"queue": PAGES_QUEUE,
 			"members": ["reader"],
-			"completion_criteria": "Consult expert and pass reviewed output to collector.",
+			"completion_criteria": completion_criteria,
 			"why": "Run each page independently while sharing an outside expert"
 		}],
 		"entry_points": ["feeder"],
@@ -113,19 +113,6 @@ impl RouterPlan {
 	}
 }
 
-fn message_text_content(content: &Value) -> String {
-	if let Some(s) = content.as_str() {
-		return s.to_owned();
-	}
-	content
-		.as_array()
-		.into_iter()
-		.flatten()
-		.filter_map(|part| part["text"].as_str())
-		.collect::<Vec<_>>()
-		.join("\n")
-}
-
 pub(super) fn extract_messages(body: &Value) -> (String, String) {
 	let mut all = Vec::new();
 	let mut last_user = String::new();
@@ -160,7 +147,7 @@ pub(super) fn item_id_from_text(text: &str) -> Option<String> {
 	prompt_id(text, "Item ID: ").map(str::to_owned)
 }
 
-fn judge_item_id(last_user_text: &str) -> Option<String> {
+pub(super) fn judge_item_id(last_user_text: &str) -> Option<String> {
 	let payload: Value = serde_json::from_str(last_user_text).ok()?;
 	let queue = payload.get("queue")?.as_str()?;
 	let item_id = payload.get("item_id")?.as_str()?;
@@ -476,7 +463,11 @@ async fn register_and_approve_agent(s: &Scenario, agent_id: &str) -> u64 {
 		json!({"kind": "agent", "node": address.node});
 	common::replace_policy(&f.store, "acme", policy).await;
 
-	let mut entry = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let mut entry = aidash_server::database::test_root(async |outside| {
+		f.registry.get(outside, &tenant, "research", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	entry.id = agent_id.into();
 	entry.binding_normalization = None;
 	let (status, registered) = common::post(&s.app, &s.token, "/api/registry", json!(entry)).await;
@@ -576,17 +567,22 @@ pub(super) async fn item_runs_and_tasks(
 		.unwrap();
 	let mut tasks = Vec::with_capacity(task_ids.len());
 	for id in &task_ids {
-		tasks.push(s.runtime.store.task(&TEST_FIXTURE, *id).await.unwrap());
+		tasks.push(
+			aidash_server::database::test_root(async |outside| {
+				s.runtime.store.task(outside, &TEST_FIXTURE, *id).await
+			})
+			.await
+			.unwrap(),
+		);
 	}
-	let runs = s
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter(|r| task_ids.contains(&r.task_id))
-		.collect();
+	let runs = aidash_server::database::test_root(async |outside| {
+		s.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.filter(|r| task_ids.contains(&r.task_id))
+	.collect();
 	(tasks, runs)
 }
 
@@ -1316,7 +1312,7 @@ async fn outside_expert_holding_multiple_item_asks_rejects_ambiguous_return_and_
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let doc = consult_topology();
+	let doc = consult_topology("Consult expert and pass reviewed output to collector.");
 	let mut plan = RouterPlan::new(&["reader"], &["feeder", "reader", "expert", "collector"]);
 	plan.conductor = VecDeque::from([
 		call(
@@ -1939,6 +1935,20 @@ async fn recoverable_run_retry_retains_reader_work_after_reviewer_503(
 	}
 }
 
+/// A replacement Participant starts another Task within the original item attempt.
+fn assert_participant_retries(item: &Value, participant: &str, retries: usize) {
+	assert_eq!(item["attempts"], 1, "{item}");
+	let history = item["history"].as_array().expect("item history");
+	for (operation, endpoint) in [("retry_scheduled", "from"), ("retry", "to")] {
+		let seats: Vec<_> = history
+			.iter()
+			.filter(|event| event["operation"] == operation)
+			.map(|event| event[endpoint].as_str().expect("retry Participant"))
+			.collect();
+		assert_eq!(seats, vec![participant; retries], "{operation}: {item}");
+	}
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn participant_retry_retains_reader_work_after_reviewer_failure(
@@ -2013,22 +2023,29 @@ async fn participant_retry_retains_reader_work_after_reviewer_failure(
 	);
 
 	let retry_part_rec = item_record(&done, PAGES_QUEUE, "retry-part");
-	assert_eq!(retry_part_rec["attempts"], 2, "{retry_part_rec}");
-	let retry_ops: Vec<&str> = retry_part_rec["history"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.filter_map(|e| e["operation"].as_str())
-		.collect();
-	assert!(retry_ops.contains(&"retry_scheduled"), "{retry_ops:?}");
-	assert!(retry_ops.contains(&"retry"), "{retry_ops:?}");
+	assert_participant_retries(retry_part_rec, "reviewer", 1);
+	let history = retry_part_rec["history"].as_array().unwrap();
+	let asks: Vec<_> = history.iter().filter(|e| e["operation"] == "ask").collect();
+	assert_eq!(asks.len(), 1, "{retry_part_rec}");
+	assert_eq!(asks[0]["from"], "reader");
+	assert_eq!(asks[0]["to"], "reviewer");
+	let request_id = ask_request_id(retry_part_rec).expect("the reader's original Ask");
+	assert!(
+		history
+			.iter()
+			.any(|event| event["operation"] == "work_return"
+				&& event["from"] == "reviewer"
+				&& event["to"] == "reader"
+				&& event["request_id"] == request_id),
+		"{retry_part_rec}"
+	);
 	{
 		let guard = shared.lock().unwrap();
 		let prompts = &guard.seen_prompts[&("reviewer".into(), Some("retry-part".into()))];
 		assert_eq!(prompts.len(), 2);
 		assert!(!prompts[0].contains("Replacement Participant:"));
 		assert!(prompts[1].contains("Replacement Participant:"));
-		assert!(prompts[1].contains("this is retry attempt 2"));
+		assert!(prompts[1].contains("This is retry attempt 2"));
 		assert!(prompts[1].contains("A required read counts"));
 		assert_eq!(
 			guard.calls[&("reader".into(), Some("retry-part".into()))],
@@ -2079,7 +2096,7 @@ async fn repeated_participant_failures_stop_at_three_attempts_without_blocking_s
 		("good-page".into(), "reviewer".into()),
 		VecDeque::from([call("work_return", json!({"content": "Good-page OK."}))]),
 	);
-	// Exactly 3 item attempts allowed; supply 4 failures to prove it stops at attempt 3.
+	// Supply four failures to prove the reader stops after three attempts.
 	plan.item_seats.insert(
 		("bad-page".into(), "reader".into()),
 		VecDeque::from([
@@ -2109,23 +2126,17 @@ async fn repeated_participant_failures_stop_at_three_attempts_without_blocking_s
 	assert_eq!(q_c["total"], 2, "{q_c}");
 	assert_eq!(q_c["circuit_broken"], false, "{q_c}");
 	let bad_rec = item_record(&settled, PAGES_QUEUE, "bad-page");
+	assert_participant_retries(bad_rec, "reader", 2);
 	assert_eq!(
-		bad_rec["attempts"], 3,
-		"bad-page must exhaust all 3 attempts before failing: {bad_rec}"
+		bad_rec["history"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter(|event| event["operation"] == "fail")
+			.count(),
+		1,
+		"{bad_rec}"
 	);
-	let bad_ops: Vec<&str> = bad_rec["history"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.filter_map(|e| e["operation"].as_str())
-		.collect();
-	for (operation, count) in [("retry_scheduled", 2), ("retry", 2), ("fail", 1)] {
-		assert_eq!(
-			bad_ops.iter().filter(|op| **op == operation).count(),
-			count,
-			"{bad_ops:?}"
-		);
-	}
 	let (_, attempts) = item_runs_and_tasks(&scenario, PAGES_QUEUE, "bad-page").await;
 	assert_eq!(attempts.len(), 3);
 	for run in attempts {
@@ -3046,7 +3057,7 @@ async fn delayed_reply_with_single_pod_allows_unaffected_progress(
 async fn parked_queue_for_cancellation(
 	fixture: &common::ApplicationFixture,
 ) -> (Scenario, SharedPlan, Value) {
-	let doc = consult_topology();
+	let doc = consult_topology("Consult expert and pass reviewed output to collector.");
 	let mut plan = RouterPlan::new(&["reader"], &["feeder", "reader", "expert", "collector"]);
 	plan.conductor = VecDeque::from([
 		call(
@@ -4184,16 +4195,15 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 			.clone(),
 	)
 	.unwrap();
-	let reviewer_run = scenario
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == reviewer_task)
-		.expect("reviewer run")
-		.id;
+	let reviewer_run = aidash_server::database::test_root(async |outside| {
+		scenario.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == reviewer_task)
+	.expect("reviewer run")
+	.id;
 	let revoke_sql = Query::insert()
 		.into_table(Alias::new("egress_run_revocations"))
 		.columns(["run_id", "tenant", "revoked_at", "reason"].map(Alias::new))
@@ -4377,6 +4387,302 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 			);
 		}
 	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn joined_aidash_queue_seat_isolates_same_text_authors_and_enforces_read_recheck(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// Real joined Work Queue topology with Aidash Agent seats (`left`, `right`, `join`):
+	// two distinct authors pass identical canary text into `join`, proving zero canary
+	// leaks into `join`'s Task description, two distinct per-author Run Inputs are created
+	// (including on replacement Run), and revoking one author's source authority denies
+	// only that author's input on real read recheck while leaving the other readable (#2205).
+	let canary = "shared-join-canary-2205";
+	let doc = json!({
+		"participants": [
+			{"id": "feeder", "agent": "research@1.0.0", "why": "Submits joined work items"},
+			{"id": "left", "agent": "research@1.0.0", "why": "First branch author"},
+			{"id": "right", "agent": "research@1.0.0", "why": "Second branch author"},
+			{"id": "join", "agent": "research@1.0.0", "why": "Joined Aidash recipient seat"},
+			{"id": "collector", "agent": "research@1.0.0", "why": "Collects joined item output"}
+		],
+		"threads": [
+			{"id": "feed", "participants": ["feeder", "left", "right"], "writers": ["feeder", "left", "right"], "ask": [], "pass": [["feeder", "left"], ["feeder", "right"]], "why": "Feeder fans out to both authors"},
+			{"id": "merge", "participants": ["left", "right", "join"], "writers": ["left", "right", "join"], "ask": [], "pass": [["left", "join"], ["right", "join"]], "why": "Both authors join into Aidash seat join"},
+			{"id": "collect", "participants": ["join", "collector"], "writers": ["join", "collector"], "ask": [], "pass": [["join", "collector"]], "why": "Join passes combined output to collector"}
+		],
+		"load_balancing": [{
+			"queue": PAGES_QUEUE,
+			"members": ["left", "right", "join"],
+			"completion_criteria": "Receive both left and right branches and pass to collector.",
+			"why": "Exercise joined Aidash seat starting inputs and read recheck"
+		}],
+		"entry_points": ["feeder"],
+		"exit_points": ["collector"],
+		"why_entry_exit": "Feeder enqueues items and collector returns joined output"
+	});
+
+	let mut plan = RouterPlan::new(
+		&["left", "right", "join"],
+		&["feeder", "left", "right", "join", "collector"],
+	);
+	plan.conductor = VecDeque::from([
+		call(
+			"goal_propose",
+			json!({"goal": "Verify per-author starting inputs for joined Aidash seats."}),
+		),
+		call("topology_apply", json!({"document": doc.to_string()})),
+		call("work_handoff", json!({"instruction": "Run joined-1."})),
+		say("Joined item verified."),
+	]);
+	const JOINED_ITEM: &str = "joined-1";
+	plan.members.insert(
+		"feeder".into(),
+		VecDeque::from([
+			call(
+				"queue_enqueue",
+				json!({
+					"queue": PAGES_QUEUE,
+					"wave": "join-wave",
+					"final": true,
+					"items": [{"item_id": JOINED_ITEM, "instruction": "Run both branches and join."}]
+				}),
+			),
+			say("Feeder finished."),
+		]),
+	);
+	plan.members.insert(
+		"collector".into(),
+		VecDeque::from([call(
+			"work_return",
+			json!({"content": "Collected joined-1."}),
+		)]),
+	);
+	plan.item_seats.insert(
+		(JOINED_ITEM.into(), "left".into()),
+		VecDeque::from([call("pass", json!({"content": canary}))]),
+	);
+	plan.item_seats.insert(
+		(JOINED_ITEM.into(), "right".into()),
+		VecDeque::from([call("pass", json!({"content": canary}))]),
+	);
+	// First join attempt hits a recoverable failure to exercise replacement Run replay,
+	// then the replacement pauses on a human_request so we inspect its Task, inputs,
+	// and real read recheck under single-author source revocation.
+	plan.item_seats.insert(
+		(JOINED_ITEM.into(), "join".into()),
+		VecDeque::from([
+			http_failure(503, Some(1)),
+			call(
+				"human_request",
+				json!({"kind": "QUESTION", "prompt": "Inspect joined Aidash seat inputs."}),
+			),
+			call("pass", json!({"content": "Joined output ready."})),
+		]),
+	);
+
+	let shared = Arc::new(Mutex::new(plan));
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	install_router(&scenario, shared.clone());
+
+	tick_until_pred(
+		&scenario,
+		"joined Aidash seat reaches inspection hold",
+		350,
+		|| async {
+			pending_human_request_matching(&scenario, "Inspect joined Aidash seat inputs.")
+				.await
+				.is_some()
+		},
+	)
+	.await;
+
+	let (tasks, runs) = item_runs_and_tasks(&scenario, PAGES_QUEUE, "joined-1").await;
+	let seat_task = |seat: &str| {
+		tasks
+			.iter()
+			.find(|t| t.title.ends_with(&format!("/{seat}")))
+			.unwrap_or_else(|| panic!("missing task for seat {seat}: {tasks:?}"))
+	};
+	let left_task = seat_task("left");
+	let right_task = seat_task("right");
+	let join_tasks: Vec<_> = tasks
+		.iter()
+		.filter(|t| t.title.ends_with("/join"))
+		.collect();
+	assert!(!join_tasks.is_empty());
+	for join_task in &join_tasks {
+		assert!(
+			!join_task.description.contains(canary),
+			"Aidash seat Task description must never contain authored canary: {}",
+			join_task.description
+		);
+	}
+	let left_run = runs
+		.iter()
+		.find(|r| r.task_id == left_task.id)
+		.expect("left run");
+	let right_run = runs
+		.iter()
+		.find(|r| r.task_id == right_task.id)
+		.expect("right run");
+	let join_task = join_tasks.last().unwrap();
+	let join_run = runs
+		.iter()
+		.find(|r| r.task_id == join_task.id)
+		.expect("join run");
+
+	// Assert two distinct durable Run Inputs (with distinct producer_run_id = left/right)
+	// and zero same-pass duplicates for join_run.
+	let inputs_by_producer = |producer: Uuid| {
+		Query::select()
+			.column((Alias::new("p"), Alias::new("resource_id")))
+			.from_as(Alias::new("authorization_run_inputs"), Alias::new("i"))
+			.inner_join(
+				(Alias::new("authorization_publications"), Alias::new("p")),
+				Expr::col((Alias::new("p"), Alias::new("resource_id")))
+					.equals((Alias::new("i"), Alias::new("resource_id")))
+					.and(
+						Expr::col((Alias::new("p"), Alias::new("resource_kind")))
+							.equals((Alias::new("i"), Alias::new("resource_kind"))),
+					),
+			)
+			.and_where(
+				Expr::col((Alias::new("i"), Alias::new("run_id"))).eq(Expr::value(join_run.id)),
+			)
+			.and_where(Expr::col((Alias::new("i"), Alias::new("resource_kind"))).eq("message"))
+			.and_where(
+				Expr::col((Alias::new("p"), Alias::new("producer_run_id")))
+					.eq(Expr::value(producer)),
+			)
+			.to_string(PostgresQueryBuilder)
+	};
+	let left_msgs: Vec<Uuid> = query_scalar(&inputs_by_producer(left_run.id))
+		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	let right_msgs: Vec<Uuid> = query_scalar(&inputs_by_producer(right_run.id))
+		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	assert_eq!(
+		left_msgs.len(),
+		1,
+		"expected exactly one durable input message attributed to left_run (no duplicates): {left_msgs:?}"
+	);
+	assert_eq!(
+		right_msgs.len(),
+		1,
+		"expected exactly one durable input message attributed to right_run (no duplicates): {right_msgs:?}"
+	);
+	let left_msg = left_msgs[0];
+	let right_msg = right_msgs[0];
+	assert_ne!(left_msg, right_msg);
+
+	// Withdraw ONLY left_run's source authority and verify real HTTP visibility
+	// and real worker read recheck: left_run's input disappears from message history
+	// while right_run's stays readable, and join_run cannot continue to inference.
+	let inspect_req =
+		pending_human_request_matching(&scenario, "Inspect joined Aidash seat inputs.")
+			.await
+			.expect("join human request");
+	let join_key = ("join".to_owned(), Some(JOINED_ITEM.to_owned()));
+	let join_calls_before = shared.lock().unwrap().calls[&join_key];
+	assert!(join_calls_before >= 1);
+
+	let missing_source = Uuid::new_v4();
+	// orm-query-exception: test fixture inserts a revoked read edge for left_run to trigger real read recheck.
+	let revoke_sql = Query::insert()
+		.into_table(Alias::new("authorization_run_reads"))
+		.columns(
+			[
+				"run_id",
+				"tenant",
+				"thread_id",
+				"resource_kind",
+				"resource_id",
+			]
+			.map(Alias::new),
+		)
+		.values(vec![
+			left_run.id.into(),
+			"acme".into(),
+			join_task.thread_id.into(),
+			"message".into(),
+			missing_source.into(),
+		])
+		.unwrap()
+		.to_string(PostgresQueryBuilder);
+	query(&revoke_sql)
+		.execute(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+
+	let (history_status, history) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/message-history", join_task.thread_id),
+	)
+	.await;
+	assert_eq!(history_status, 200, "{history}");
+	let visible_ids: Vec<&str> = history["messages"]
+		.as_array()
+		.expect("message-history array")
+		.iter()
+		.filter_map(|item| item["message"]["id"].as_str())
+		.collect();
+	assert!(
+		!visible_ids.contains(&left_msg.to_string().as_str()),
+		"revoking left_run source must hide left_run's starting input from message history: {history}"
+	);
+	assert!(
+		visible_ids.contains(&right_msg.to_string().as_str()),
+		"revoking left_run source must leave right_run's starting input readable in message history: {history}"
+	);
+
+	let (answer_status, answer_body) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/human-requests/{inspect_req}/answer"),
+		json!({"answer": "Proceed after left source revocation."}),
+	)
+	.await;
+	if answer_status == 200 {
+		let worker = Harness {
+			federation: scenario.runtime.clone(),
+		};
+		for _ in 0..25 {
+			let _ = worker.worker_once().await;
+		}
+		let updated = scenario
+			.runtime
+			.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|r| r.id == join_run.id)
+			.expect("join run after recheck");
+		assert_ne!(
+			updated.phase(),
+			RunPhase::Completed,
+			"join_run must not complete after left_run source revocation: {updated:?}"
+		);
+	} else {
+		assert!(
+			matches!(answer_status, 403 | 409),
+			"expected refusal when answering blocked join_run: {answer_status} {answer_body}"
+		);
+	}
+	assert_eq!(
+		shared.lock().unwrap().calls[&join_key],
+		join_calls_before,
+		"join_run must not execute another model inference after left_run source revocation"
+	);
 }
 
 #[path = "work_queue_delivery.rs"]

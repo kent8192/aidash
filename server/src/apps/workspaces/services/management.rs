@@ -101,6 +101,7 @@ impl CollaborationManagement {
 							scratch_space_id: input.scratch_space_id,
 							correction: None,
 							share_intended: input.share_intended,
+							completion_review: input.completion_review,
 						},
 					)
 					.await
@@ -143,6 +144,7 @@ impl CollaborationManagement {
 									node: input.node.as_ref(),
 									scratch_space_id: input.scratch_space_id,
 									share_intended: input.share_intended,
+									completion_review: input.completion_review,
 								},
 							)
 							.await
@@ -331,6 +333,7 @@ impl CollaborationManagement {
 						scratch_space_id: None,
 						correction: Some(&request),
 						share_intended: false,
+						completion_review: None,
 					},
 				)
 				.await
@@ -370,7 +373,13 @@ impl CollaborationManagement {
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
 				scope
-					.update(outside, id, input.revision, &input.title)
+					.update_with_options(
+						outside,
+						id,
+						input.revision,
+						&input.title,
+						input.completion_review,
+					)
 					.await
 			},
 		))
@@ -528,6 +537,28 @@ impl CollaborationManagement {
 }
 
 impl CollaborationManagement {
+	pub(crate) async fn completion_reviews(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+	) -> Result<Vec<aidash_domain::threads::kanban::PendingCompletionReview>> {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
+		};
+		crate::authorization::access::Access::scoped(
+			outside,
+			&self.runtime.store,
+			&identity,
+			async |access| {
+				access.lists = true;
+				super::super::repositories::outcome::pending(access).await
+			},
+		)
+		.await
+	}
+
 	pub(crate) async fn kanban(
 		&self,
 		actor: Actor,

@@ -191,6 +191,9 @@ impl RunInput {
 		Ok((inputs, used))
 	}
 
+	/// Holds and reads a Run that comes next in the lock order. Production
+	/// callers use [`Self::hold_run`] or [`Self::late_run`].
+	#[cfg(test)]
 	pub(crate) async fn locked_run(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
@@ -198,8 +201,28 @@ impl RunInput {
 		Self::locked_run_with(tx, run, crate::database::sweep::active()).await
 	}
 
-	/// [`Self::locked_run`] for a Run that may precede what the caller holds.
-	/// Only such a Run is refused instead of waited for (ADR 0256).
+	/// Holds the Run without reading it, for a caller that writes the Run after
+	/// rows that follow it (ADR 0256).
+	pub(crate) async fn hold_run(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<()> {
+		lock_order::scalar_optional::<Uuid>(
+			tx,
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(run)],
+			LockMode::NoKeyUpdate,
+			None,
+			Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(run)))
+				.to_owned(),
+		)
+		.await?
+		.map(|_| ())
+		.ok_or_else(|| Error::NotFound("run".into()))
+	}
+
+	/// Holds and reads a Run that may precede what the caller holds. Only such
+	/// a Run is refused instead of waited for (ADR 0256).
 	pub(crate) async fn late_run(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
@@ -458,7 +481,13 @@ impl RunInput {
 				}
 			}
 		}
-		// PostgreSQL allocates the input sequence; omit its generated key.
+		let local = run.is_local(node);
+		let message_id = match publication {
+			Publication::Team(id) => Some(id),
+			Publication::Existing(id) | Publication::TopologyRequest(id) => local.then_some(id),
+			Publication::Append { .. } => None,
+		};
+		// orm-query-exception: derive the tenant by subquery and omit the generated sequence.
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new("run_inputs"))
 			.columns([
@@ -466,6 +495,7 @@ impl RunInput {
 				Alias::new("sender"),
 				Alias::new("content"),
 				Alias::new("idempotency_key"),
+				Alias::new("message_id"),
 				Alias::new("reference_only"),
 				Alias::new("tenant"),
 			])
@@ -474,35 +504,31 @@ impl RunInput {
 				IntoValue::into_value(sender).into(),
 				IntoValue::into_value(content).into(),
 				IntoValue::into_value(key).into(),
+				message_id.map_or_else(Expr::default, Expr::value).into(),
 				IntoValue::into_value(reference_only).into(),
 				crate::database::scope::tenant_of("task_executions", "id", run_id),
 			])
 			.expect("one value per column")
 			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await?;
-		if run.is_local(node) || matches!(publication, Publication::Team(_)) {
-			let message = match publication {
-				Publication::Append { publisher } => {
-					crate::apps::workspaces::models::Message::publish_message(
-						tx,
-						crate::apps::workspaces::models::NewMessage {
-							thread: run.thread_id,
-							sender,
-							content,
-							key: Some(key),
-							publisher,
-							cause: None,
-						},
-						aidash_domain::provenance::Audience::Run(run_id),
-					)
-					.await?
-					.id
-				}
-				Publication::Existing(id)
-				| Publication::TopologyRequest(id)
-				| Publication::Team(id) => id,
-			};
-			Self::bind_message(tx, run_id, key, message).await?;
+		let inserted = tx.execute(&sql, convert_values(values)).await?;
+		if message_id.is_some() && inserted.rows_affected != 1 {
+			return Err(Error::Conflict("run input message binding changed".into()));
+		}
+		if local && let Publication::Append { publisher } = publication {
+			let message = crate::apps::workspaces::models::Message::publish_message(
+				tx,
+				crate::apps::workspaces::models::NewMessage {
+					thread: run.thread_id,
+					sender,
+					content,
+					key: Some(key),
+					publisher,
+					cause: None,
+				},
+				aidash_domain::provenance::Audience::Run(run_id),
+			)
+			.await?;
+			Self::bind_message(tx, run_id, key, message.id).await?;
 		}
 		Ok(false)
 	}

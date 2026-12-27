@@ -18,6 +18,85 @@ const GIB: u64 = 1024 * 1024 * 1024;
 
 pub type ScratchSpaceId = Uuid;
 
+/// A missing PATCH field keeps the current override via serde's default.
+/// An explicit null clears it and returns the Thread or Duty to inheritance.
+pub fn deserialize_completion_review_override<'de, D>(
+	deserializer: D,
+) -> std::result::Result<Option<Option<bool>>, D::Error>
+where
+	D: serde::Deserializer<'de>,
+{
+	Option::<bool>::deserialize(deserializer).map(Some)
+}
+
+// Serial verification run against the ephemeral union of the target layer and
+// a Task's Fold Scope before committing a Fold (ADR 0271).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FoldVerificationPolicy {
+	// Command run via the Runner verification boundary with External service
+	// (Tenant Secret) injection blocked.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub command: Option<String>,
+	// Criteria evaluated by the Goal judge (`Purpose::GoalJudge`) over the
+	// target layer summary and candidate Fold Scope deltas.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub integration_criteria: Option<String>,
+}
+
+impl FoldVerificationPolicy {
+	pub const MAX_COMMAND_CHARS: usize = 2_000;
+	pub const MAX_CRITERIA_CHARS: usize = 4_000;
+
+	/// Valid only when at least one of `command` or `integration_criteria` is
+	/// non-empty after trimming, without NUL bytes and within length bounds.
+	pub fn is_valid(&self) -> bool {
+		let has_command = self
+			.command
+			.as_deref()
+			.is_some_and(|value| !value.trim().is_empty());
+		let has_criteria = self
+			.integration_criteria
+			.as_deref()
+			.is_some_and(|value| !value.trim().is_empty());
+		if !has_command && !has_criteria {
+			return false;
+		}
+		if self.command.as_deref().is_some_and(|value| {
+			value.chars().count() > Self::MAX_COMMAND_CHARS || value.contains('\0')
+		}) {
+			return false;
+		}
+		if self.integration_criteria.as_deref().is_some_and(|value| {
+			value.chars().count() > Self::MAX_CRITERIA_CHARS || value.contains('\0')
+		}) {
+			return false;
+		}
+		true
+	}
+
+	/// Return a trimmed copy with whitespace-only fields normalized to `None`.
+	pub fn normalized(&self) -> Option<Self> {
+		if !self.is_valid() {
+			return None;
+		}
+		Some(Self {
+			command: self
+				.command
+				.as_deref()
+				.map(str::trim)
+				.filter(|value| !value.is_empty())
+				.map(str::to_owned),
+			integration_criteria: self
+				.integration_criteria
+				.as_deref()
+				.map(str::trim)
+				.filter(|value| !value.is_empty())
+				.map(str::to_owned),
+		})
+	}
+}
+
 /// A Run's working directory relative to the Scratch Space root at /work.
 pub fn working_directory(thread: Uuid, duty: Option<Uuid>) -> String {
 	match duty {
@@ -94,6 +173,14 @@ pub struct ScratchSettings {
 	pub daily_sent_bytes: Option<u64>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub daily_received_bytes: Option<u64>,
+	/// Serial Fold Verification run before committing a Fold into this Named
+	/// Scratch Space's Space Base. Forbidden on a Node's Default Scratch Space.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub fold_verification: Option<FoldVerificationPolicy>,
+	/// Opt-in Completion Review gate holding Root Tasks before Fold / Drive
+	/// publication until an authorized person approves or requests changes.
+	#[serde(default)]
+	pub completion_review: bool,
 }
 
 impl Default for ScratchSettings {
@@ -109,6 +196,8 @@ impl Default for ScratchSettings {
 			shared_pod: false,
 			daily_sent_bytes: None,
 			daily_received_bytes: None,
+			fold_verification: None,
+			completion_review: false,
 		}
 	}
 }
@@ -209,6 +298,8 @@ pub enum ScratchSettingsViolation {
 	},
 	DockerNotAllowed,
 	InvalidExecutionImage,
+	InvalidFoldVerification,
+	FoldVerificationOnDefaultSpace,
 }
 
 impl fmt::Display for ScratchSettingsRefusal {
@@ -270,6 +361,14 @@ impl fmt::Display for ScratchSettingsRefusal {
 					f,
 					"Use an execution image pinned by its SHA-256 digest or select the default image with null."
 				)?,
+				V::InvalidFoldVerification => write!(
+					f,
+					"Fold verification requires at least one non-empty command or integration_criteria."
+				)?,
+				V::FoldVerificationOnDefaultSpace => write!(
+					f,
+					"Fold verification cannot be configured on a Node's Default Scratch Space; use a Named Scratch Space, Task Plan task, or Work Queue instead."
+				)?,
 			}
 		}
 		Ok(())
@@ -320,6 +419,10 @@ impl ScratchSettings {
 			.daily_received_bytes
 			.map(|bytes| bytes.min(ceilings.daily_received_bytes));
 		effective.allowed_hosts = effective.allowed_hosts.intersection(tenant_hosts);
+		effective.fold_verification = effective
+			.fold_verification
+			.as_ref()
+			.and_then(FoldVerificationPolicy::normalized);
 		effective
 	}
 
@@ -350,6 +453,18 @@ impl ScratchSettings {
 	}
 
 	pub fn validate(&self, ceilings: &ScratchCeilings, tenant_hosts: &HostAllowlist) -> Result<()> {
+		self.validate_for_space(false, ceilings, tenant_hosts)
+	}
+
+	/// Validate settings with Scratch Space kind awareness: Default Scratch
+	/// Spaces cannot configure `fold_verification` so unrelated users' Cards
+	/// are never serialized against one another (ADR 0271).
+	pub fn validate_for_space(
+		&self,
+		is_default_space: bool,
+		ceilings: &ScratchCeilings,
+		tenant_hosts: &HostAllowlist,
+	) -> Result<()> {
 		use ScratchSettingsViolation as V;
 		let mut violations = Vec::new();
 		let all_hosts_allowed = ceilings.allows_all_hosts(tenant_hosts);
@@ -448,6 +563,13 @@ impl ScratchSettings {
 		}) {
 			violations.push(V::InvalidExecutionImage);
 		}
+		if let Some(policy) = &self.fold_verification {
+			if is_default_space {
+				violations.push(V::FoldVerificationOnDefaultSpace);
+			} else if !policy.is_valid() {
+				violations.push(V::InvalidFoldVerification);
+			}
+		}
 		if violations.is_empty() {
 			Ok(())
 		} else {
@@ -515,11 +637,6 @@ impl ScratchSpace {
 			)),
 			ScratchState::Active => None,
 		}
-	}
-
-	/// Agents inherit the authority of the person who started their conversation.
-	pub fn agent_may_use(&self, conversation_starter: &str) -> bool {
-		self.may_use(conversation_starter)
 	}
 
 	pub fn wipe_pending(&self) -> bool {

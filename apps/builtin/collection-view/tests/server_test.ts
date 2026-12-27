@@ -1,4 +1,10 @@
-import { buildMergePatch, coerceFieldValue } from "../domain/model.ts";
+import {
+  buildMergePatch,
+  coerceFieldValue,
+  columnKeyFromValue,
+  columnLabelFromKey,
+} from "../domain/model.ts";
+import { extractMoveFromSubmission } from "../domain/submission.ts";
 import { escapeHtml } from "../lib/html.ts";
 import { createHandler } from "../server.ts";
 
@@ -294,15 +300,66 @@ Deno.test(
         headers: {
           "x-aidash-viewer-token": "vt-1",
           "content-type": "application/x-www-form-urlencoded",
+          "hx-target": "board-error",
         },
         body,
       }),
     );
     const html = await res.text();
     assertEquals(res.status, 409);
+    assertEquals(res.headers.get("hx-retarget"), null);
     assert(html.includes('data-conflict="true"'));
     assert(html.includes("Version conflict"));
     assert(html.includes('hx-get="/view"'));
+  },
+);
+
+Deno.test(
+  "board move rule violation renders alert without replacing board",
+  async () => {
+    const mock = makeMockFetch(
+      {
+        node: "node-a",
+        settings: {
+          view: "board",
+          collection: "tasks",
+          board: {
+            column_field: "status",
+            columns: ["todo", "doing", "done"],
+          },
+        },
+      },
+      () =>
+        Response.json({
+          errors: [
+            {
+              message: "status transition is not allowed",
+              extensions: { code: "RULE_VIOLATION" },
+            },
+          ],
+        }),
+    );
+    const handler = createHandler({
+      apiUrl: "http://api.aidash.internal/",
+      fetch: mock.fetch,
+    });
+    const body = new URLSearchParams({ expected_version: "2", column: "done" });
+    const res = await handler(
+      new Request(`http://app.local/records/${RECORD_ID}/move`, {
+        method: "POST",
+        headers: {
+          "x-aidash-viewer-token": "vt-1",
+          "content-type": "application/x-www-form-urlencoded",
+          "hx-target": "board-error",
+        },
+        body,
+      }),
+    );
+    const html = await res.text();
+    assertEquals(res.status, 422);
+    assertEquals(res.headers.get("hx-retarget"), null);
+    assert(html.includes('role="alert"'));
+    assert(html.includes("status transition is not allowed"));
   },
 );
 
@@ -613,8 +670,8 @@ Deno.test("a refresh asks for the page that is shown", async () => {
 
 Deno.test("a live change does not clear a form being filled in", async () => {
   for (const [form, type, stopped] of [
-    [{}, "sse:data_change", true],
-    [null, "sse:data_change", false],
+    [{}, "aidash:data_change", true],
+    [null, "aidash:data_change", false],
     [{}, "click", false],
   ] as const) {
     const { handlers } = await boardHandlers(null, form);
@@ -719,7 +776,12 @@ Deno.test(
           body,
         }),
       );
-      return { status: response.status, html: await response.text() };
+      return {
+        status: response.status,
+        html: await response.text(),
+        retarget: response.headers.get("hx-retarget"),
+        reswap: response.headers.get("hx-reswap"),
+      };
     };
 
     const first = await ask("/view");
@@ -728,14 +790,18 @@ Deno.test(
     const second = await ask("/view?offset=25");
     assert(second.html.includes("card-25"));
     assert(second.html.includes('data-offset="25"'));
+    assert(second.html.includes('id="board-error"'));
     const action = `/records/${all[25].id}/move?offset=25`;
     assert(second.html.includes(`hx-post="${action}"`));
+    assert(second.html.includes('hx-target="#board-error"'));
 
     const move = new FormData();
     move.set("expected_version", "1");
     move.set("column", "blocked");
     const moved = await ask(action, move);
     assertEquals(moved.status, 200);
+    assertEquals(moved.retarget, "#app-content");
+    assertEquals(moved.reswap, "innerHTML");
     assertEquals(patches, [{ status: "blocked" }]);
     assert(moved.html.includes("card-25"), "the viewer stays on the page");
 
@@ -782,3 +848,28 @@ Deno.test("a text that begins with a line break is shown whole", async () => {
   // The browser drops the first line break of the two.
   assertEquals(area?.[1], `\n${notes}`);
 });
+
+Deno.test(
+  "literal __empty__ column value is distinct from unassigned empty column",
+  () => {
+    assertEquals(columnKeyFromValue(null), "");
+    assertEquals(columnKeyFromValue(undefined), "");
+    assertEquals(columnKeyFromValue(""), "");
+    assertEquals(columnLabelFromKey(""), "Unassigned");
+    assertEquals(columnKeyFromValue("__empty__"), "__empty__");
+    assertEquals(columnLabelFromKey("__empty__"), "__empty__");
+
+    assertEquals(
+      extractMoveFromSubmission({
+        json: { expected_version: 1, column: "__empty__" },
+      }),
+      { expectedVersion: 1, column: "__empty__" },
+    );
+    assertEquals(
+      extractMoveFromSubmission({
+        json: { expected_version: 1, column: "" },
+      }),
+      { expectedVersion: 1, column: null },
+    );
+  },
+);

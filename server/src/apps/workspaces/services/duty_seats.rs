@@ -32,7 +32,7 @@ pub(super) async fn settle_all(
 	let mut settled = 0;
 	let mut after = None;
 	loop {
-		let page = repository::due(&f.store.pool, after, BATCH as u64).await?;
+		let page = repository::due(outside, &f.store.pool, after, BATCH as u64).await?;
 		let last_page = page.len() < BATCH;
 		for (tenant, seat, created_at) in page {
 			after = Some((created_at, seat));

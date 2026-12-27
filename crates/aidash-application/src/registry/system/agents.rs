@@ -76,7 +76,7 @@ const PROFILES: [Profile; IDS.len()] = [
 ];
 
 pub fn script_runner_definition(node: &str) -> crate::Result<Entry> {
-	let removed: Vec<_> = ExposurePolicy::Deferred(Default::default())
+	let removed: Vec<_> = ExposurePolicy::Deferred
 		.default_tools()
 		.into_iter()
 		.chain(builtin_skills::IDS.iter().copied())
@@ -113,7 +113,7 @@ pub fn definitions(node: &str) -> crate::Result<Vec<Entry>> {
 		.iter()
 		.zip(PROFILES.iter())
 		.map(|(id, profile)| {
-			let removed: Vec<_> = ExposurePolicy::Deferred(Default::default())
+			let removed: Vec<_> = ExposurePolicy::Deferred
 				.default_tools()
 				.into_iter()
 				// Every Agent gets Built-in Memory unless it gives it up.

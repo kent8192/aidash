@@ -5,6 +5,7 @@ use super::Store;
 use super::targeted_leases::run_fixtures::run;
 use crate::apps::execution::models::{Run as Record, RunLease};
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use aidash_application::tenancy::TEST_FIXTURE;
 use chrono::{DateTime, Duration, Utc};
 use reinhardt::db::backends::TransactionExecutor;

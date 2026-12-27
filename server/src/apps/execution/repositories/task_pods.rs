@@ -350,8 +350,13 @@ pub(crate) async fn hand_over(
 
 /// Give `space` its first base, which [`place`] refuses to do without.
 #[cfg(test)]
-pub(crate) async fn ensure_base(store: &Store, tenant: &str, space: Uuid) {
-	bases::ensure(store, tenant, space).await.unwrap();
+pub(crate) async fn ensure_base(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	tenant: &str,
+	space: Uuid,
+) {
+	bases::ensure(outside, store, tenant, space).await.unwrap();
 }
 
 /// A wipe can retry any deferred placement without reclaiming other Pods.
@@ -548,6 +553,7 @@ async fn place_locked(
 		)
 		.await?
 	};
+	heartbeat::overlay(&mut **tx, &mut pods, &mut []).await?;
 	// An expired sibling is still charged until its retirement is observed.
 	// Fence it through the same reducer and roll back the entire attempt on
 	// a busy Layer, including any earlier ticks in this ledger.
@@ -906,28 +912,32 @@ pub(crate) async fn pod_start(
 	store: &Store,
 	placement: &TaskPlacement,
 ) -> Result<PodStart> {
-	let seen = seen_start(store, placement).await?;
+	let seen = seen_start(outside, store, placement).await?;
 	if seen != PodStart::Starting {
 		return Ok(seen);
 	}
-	if let Err(error) = outbox::run_layer_now(store, placement.layer_id).await {
+	if let Err(error) = outbox::run_layer_now(outside, store, placement.layer_id).await {
 		tracing::debug!(%error, layer_id = %placement.layer_id, "Task Pod request deferred");
 	}
-	if let Err(error) = observations::poll_with(outside, store).await {
+	if let Err(error) = observations::poll(outside, store).await {
 		tracing::debug!(%error, "Task Pod observation poll failed");
 	}
-	seen_start(store, placement).await
+	seen_start(outside, store, placement).await
 }
 
-async fn seen_start(store: &Store, placement: &TaskPlacement) -> Result<PodStart> {
+async fn seen_start(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	placement: &TaskPlacement,
+) -> Result<PodStart> {
 	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
 	let generation = i64::try_from(placement.fence.pod_generation.get())
 		.map_err(|_| Error::Conflict("stale Task Pod generation".into()))?;
-	let mut tx = store.control_pool.begin(&scope).await?;
+	let mut tx = store.control_pool.begin_with(outside, &scope).await?;
 	let pod = TaskPod::objects()
 		.filter(TaskPod::field_id().eq(placement.fence.pod_id))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop();
@@ -1038,9 +1048,12 @@ pub(crate) async fn check_spool() -> Result<()> {
 
 /// The lease reconciliation pass: Runner observations, then the server clock
 /// for every slot with something due (#1731).
-pub(crate) async fn maintain(store: &Store) -> Result<()> {
-	let polled = observations::poll(store).await;
-	let ticked = events::tick(store).await;
+pub(crate) async fn maintain(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<()> {
+	let polled = observations::poll(outside, store).await;
+	let ticked = events::tick(outside, store).await;
 	polled.and(ticked)
 }
 
@@ -1049,23 +1062,35 @@ pub(crate) mod storage;
 
 #[async_trait::async_trait]
 impl aidash_application::scratch::space_base::TaskPodDirectory for Store {
-	async fn expires_at(
+	async fn staging_claim(
 		&self,
+		claim: &aidash_application::scratch::space_base::StagingClaim,
+		action: aidash_application::scratch::space_base::StagingAction,
+	) -> aidash_application::Result<Option<std::time::Duration>> {
+		staging_claims::apply(self, claim, action)
+			.await
+			.map_err(Into::into)
+	}
+
+	async fn lease(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
 		placement: &TaskPlacement,
 		cleanup: bool,
-	) -> aidash_application::Result<i64> {
-		current_deadline(self, placement, cleanup)
+	) -> aidash_application::Result<(i64, Option<String>)> {
+		current_deadline(outside, self, placement, cleanup)
 			.await
 			.map_err(Into::into)
 	}
 
 	async fn placements(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		space: Option<Uuid>,
 		run: Option<Uuid>,
 		operation: Option<Uuid>,
 	) -> aidash_application::Result<Vec<TaskPlacement>> {
-		lookup(self, space, run, operation)
+		lookup(outside, self, space, run, operation)
 			.await
 			.map_err(Into::into)
 	}
@@ -1093,6 +1118,7 @@ async fn extend_staging(_store: &Store, _space: Uuid) -> Result<()> {
 }
 
 async fn lookup(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	space: Option<Uuid>,
 	run: Option<Uuid>,
@@ -1104,9 +1130,10 @@ async fn lookup(
 	};
 	let mut tx = store
 		.control_pool
-		.begin(&TenancyScope::Deployment(
-			DeploymentScopeReason::CapabilityMaintenance,
-		))
+		.begin_with(
+			outside,
+			&TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance),
+		)
 		.await?;
 	let run = if let Some(id) = run {
 		Some(id)
@@ -1120,7 +1147,7 @@ async fn lookup(
 					.and_where(Expr::col("id").eq(Expr::value(id)))
 					.to_string(PostgresQueryBuilder),
 			)
-			.scalar_optional(&mut *tx)
+			.scalar_optional(&mut **tx)
 			.await?;
 			if owner.is_some() {
 				break;
@@ -1142,7 +1169,7 @@ async fn lookup(
 				.and_where(Expr::col("id").eq(Expr::value(run)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(&mut *tx)
+		.scalar_optional(&mut **tx)
 		.await?
 		.ok_or_else(|| Error::NotFound("Task execution".into()))?;
 		query = query.filter(TaskPod::field_task_id().eq(Some(task)));
@@ -1153,7 +1180,7 @@ async fn lookup(
 	}
 	let mut placements = Vec::new();
 	for pod in query
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 	{
@@ -1161,7 +1188,7 @@ async fn lookup(
 		// its volume has a placement to reach. An ended Task's Layer is saved
 		// while its Pod runs to its stop time, and that Pod still answers for
 		// the Run's commands and Background processes.
-		let (layer, placement) = pinned_layer(&mut *tx, &pod).await?;
+		let (layer, placement) = pinned_layer(&mut **tx, &pod).await?;
 		if layer.has_volume {
 			placements.push(placement);
 		}
@@ -1276,11 +1303,13 @@ mod bases;
 pub(crate) mod cluster;
 pub(crate) mod events;
 pub(crate) mod fold;
+mod heartbeat;
 pub(crate) mod inherit;
 pub(crate) mod inspection;
 pub(crate) mod lifecycle;
 mod locks;
 pub(crate) mod materialize;
+mod staging_claims;
 pub(crate) use locks::lock_for_finalization;
 pub(crate) mod locked;
 /// Hold `space` until the transaction ends, so that nobody publishes a Base in it
@@ -1300,6 +1329,7 @@ mod preservation;
 mod publication;
 #[cfg(test)]
 pub(crate) use publication::fixtures as version_fixtures;
+pub(crate) use publication::seed_saved_layer;
 mod snapshot;
 pub(crate) mod stint;
 mod unchanged;
@@ -1489,18 +1519,23 @@ pub(crate) async fn purge_space(
 /// incarnation that ended without proof it stopped (`retiring`, #1731). A
 /// Provisioning incarnation has no lease until the Runner reports it
 /// started; its calls get one lease interval.
-async fn current_deadline(store: &Store, placement: &TaskPlacement, cleanup: bool) -> Result<i64> {
+async fn current_deadline(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	placement: &TaskPlacement,
+	cleanup: bool,
+) -> Result<(i64, Option<String>)> {
 	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 	let fence = placement.fence;
 	let stale = || Error::Conflict("stale Task Pod generation".into());
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
-	let mut tx = store.control_pool.begin(&scope).await?;
-	let pod = TaskPod::objects()
+	let mut tx = store.control_pool.begin_with(outside, &scope).await?;
+	let mut pod = TaskPod::objects()
 		.filter(TaskPod::field_id().eq(fence.pod_id))
 		.filter(TaskPod::field_scratch_space_id().eq(placement.scratch_space_id))
 		.filter(TaskPod::field_task_id().eq(Some(fence.task_id)))
 		.filter(TaskPod::field_layer_id().eq(Some(placement.layer_id)))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop();
@@ -1512,12 +1547,13 @@ async fn current_deadline(store: &Store, placement: &TaskPlacement, cleanup: boo
 			TaskLayer::field_task_generation()
 				.eq(i64::try_from(fence.task_generation.get()).map_err(|_| stale())?),
 		)
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop();
+	heartbeat::overlay(&mut *tx, pod.as_mut_slice(), &mut []).await?;
 	tx.commit().await?;
-	let (Some(pod), Some(_)) = (pod, layer) else {
+	let (Some(pod), Some(layer)) = (pod, layer) else {
 		return Err(stale());
 	};
 	let generation = i64::try_from(fence.pod_generation.get()).map_err(|_| stale())?;
@@ -1540,7 +1576,7 @@ async fn current_deadline(store: &Store, placement: &TaskPlacement, cleanup: boo
 	if deadline <= now {
 		return Err(Error::Conflict("expired Task Pod lease".into()));
 	}
-	Ok(deadline.timestamp())
+	Ok((deadline.timestamp(), layer.claim_uid))
 }
 
 /// The Space Base that a Task Layer lies over. A layer that starts from the tree of

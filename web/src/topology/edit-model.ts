@@ -175,6 +175,12 @@ function validLoadBalancingEntry(lb: unknown): boolean {
     strings(lb.members) &&
     typeof lb.why === "string" &&
     typeof lb.completion_criteria === "string" &&
+    (lb.fold_verification == null ||
+      (record(lb.fold_verification) &&
+        [
+          lb.fold_verification.command,
+          lb.fold_verification.integration_criteria,
+        ].every((value) => value == null || typeof value === "string"))) &&
     (lb.scaling === undefined || record(lb.scaling)) &&
     (lb.source === undefined || record(lb.source))
   );

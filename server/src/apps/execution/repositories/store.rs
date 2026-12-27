@@ -15,6 +15,7 @@ use crate::apps::workspaces::models::{
 use crate::apps::workspaces::serializers::tasks::TaskPage;
 use crate::apps::workspaces::services::snapshots;
 use crate::authorization::execution::conductor::settlement;
+use crate::database::leased_settlement::{DEFAULT_POLICY, SettlementPolicy, SettlingPrepared};
 use crate::database::native::Pool;
 use crate::{
 	Error, Result,
@@ -36,8 +37,20 @@ use reinhardt::query::SimpleExpr;
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use serde_json::{Value, json};
-use std::future::Future;
+use std::{future::Future, ops::ControlFlow};
 use uuid::Uuid;
+
+// A complete provider response can carry a large Context. Use the same
+// bounded retry window as for an already obtained Judge receipt.
+const RESPONSE_SAVE_POLICY: SettlementPolicy = SettlementPolicy {
+	retry: crate::database::retry::Bounded {
+		max_attempts: 8,
+		first: std::time::Duration::from_millis(25),
+		cap: std::time::Duration::from_millis(250),
+		budget: std::time::Duration::from_secs(5),
+	},
+	..DEFAULT_POLICY
+};
 
 /// The Store as one Run's executor sees it: every transaction opens in the
 /// Run's Tenant scope, learned from its authority when the step began.
@@ -59,6 +72,16 @@ pub(crate) struct ThreadInsert<'a> {
 	pub title: &'a str,
 	pub scratch_space_id: Uuid,
 	pub created_by: &'a str,
+	pub completion_review: Option<bool>,
+}
+
+pub(crate) enum RunSave {
+	Standalone(aidash_domain::run_state::RunEventKind),
+	ExecutorStep(aidash_domain::run_state::RunEventKind),
+	LocalGoal {
+		revision: aidash_domain::goal::scope::GoalRevision,
+		prompt: Option<String>,
+	},
 }
 
 pub(crate) enum DutyTaskStart {
@@ -78,15 +101,35 @@ async fn retry_publication<T, F>(attempt: impl Fn() -> F + Send) -> Result<T>
 where
 	F: Future<Output = Result<T>> + Send,
 {
-	for base_ms in [8_u64, 16] {
-		let result = attempt().await;
-		if !result.as_ref().is_err_and(event_records::yielded) {
+	let mut publication = PublicationRetry::default();
+	loop {
+		if let ControlFlow::Break(result) = publication.settle(attempt().await).await {
 			return result;
 		}
+	}
+}
+
+/// The attempts of [`retry_publication`], for a caller whose attempt borrows the
+/// root of its task: only one of them may hold it at a time.
+#[derive(Default)]
+struct PublicationRetry {
+	yielded: usize,
+}
+
+impl PublicationRetry {
+	/// The outcome of an attempt, or a pause before the next one when it gave way
+	/// to another publication.
+	async fn settle<T>(&mut self, result: Result<T>) -> ControlFlow<Result<T>> {
+		let pause = [8_u64, 16].get(self.yielded).copied();
+		let Some(base_ms) = pause.filter(|_| result.as_ref().is_err_and(event_records::yielded))
+		else {
+			return ControlFlow::Break(result);
+		};
+		self.yielded += 1;
 		let jitter = u64::from(Uuid::new_v4().as_bytes()[0]) % base_ms;
 		tokio::time::sleep(std::time::Duration::from_millis(base_ms + jitter)).await;
+		ControlFlow::Continue(())
 	}
-	attempt().await
 }
 
 #[derive(Clone)]
@@ -206,6 +249,15 @@ pub struct Store {
 	/// admitting Conductor Requests, Conductor Questions and their Journal
 	/// shapes. Defaults to `false` (phase 1 reader-first rollout).
 	pub(crate) conductor_requests: std::sync::Arc<std::sync::atomic::AtomicBool>,
+	/// Phase-2 rollout gate for image-hold recovery migrations (ADR 0238 §6):
+	/// admitting `ItemMigrated` transitions out of an image-mismatch
+	/// `JudgmentHold`. Defaults to `false` (phase 1 reader-first rollout).
+	pub(crate) image_hold_recovery: std::sync::Arc<std::sync::atomic::AtomicBool>,
+	/// Phase-2 rollout gate for Journal outer-edge transitions (ADR 0227 §6):
+	/// emitting `InterventionParked`, `InterventionResumeAuthorized`,
+	/// `InterventionHoldCleared`, and scoped `HoldReleased` fields. Defaults to
+	/// `false` (phase 1 reader-first rollout).
+	pub(crate) journal_outer_edges: std::sync::Arc<std::sync::atomic::AtomicBool>,
 	pub(crate) journal_cache: std::sync::Arc<crate::cache::JournalCache>,
 }
 
@@ -267,11 +319,13 @@ pub(crate) enum Settling {
 }
 
 /// Who may save a Run: the worker holding its lease, or the Card Writer
-/// ending a Run in Settle Wait (#1847, ADR 0227 §1).
+/// ending a Settle Wait or converting a parked member to a Human wait.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum RunFence {
 	Worker(Uuid),
 	Settle(Uuid),
+	/// Revision read under the Run lock while parked without a worker.
+	TeamWait(i64),
 }
 
 /// High-rank tail of `Store::claim_in`, deferred until after
@@ -405,8 +459,12 @@ impl Store {
 			.await
 	}
 
-	pub(crate) async fn run_tenant(&self, run: Uuid) -> Result<aidash_domain::tenancy::TenantName> {
-		self.run_tenancy(run)
+	pub(crate) async fn run_tenant(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: Uuid,
+	) -> Result<aidash_domain::tenancy::TenantName> {
+		self.run_tenancy(outside, run)
 			.await?
 			.tenant_name()
 			.cloned()
@@ -415,9 +473,14 @@ impl Store {
 
 	/// The scope of a Run that a caller names only by id: the Tenant its row
 	/// records, found across Tenants.
-	pub(crate) async fn run_tenancy(&self, run: Uuid) -> Result<TenancyScope> {
+	pub(crate) async fn run_tenancy(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: Uuid,
+	) -> Result<TenancyScope> {
 		let lookup = TenancyScope::Deployment(DeploymentScopeReason::RunTenant);
-		self.run_tenancy_in(self.pool.in_scope(&lookup), run).await
+		self.run_tenancy_in(self.pool.in_scope_with(outside, &lookup), run)
+			.await
 	}
 
 	/// Like [`Self::run_tenancy`], for a caller that holds no transaction.
@@ -456,7 +519,11 @@ impl Store {
 	}
 
 	/// The Tenant that owns a local thread.
-	pub(crate) async fn thread_tenant(&self, thread: Uuid) -> Result<String> {
+	pub(crate) async fn thread_tenant(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		thread: Uuid,
+	) -> Result<String> {
 		if let Some(tenant) = self.tenancies.thread(thread) {
 			return Ok(tenant.into_inner());
 		}
@@ -468,7 +535,7 @@ impl Store {
 				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(thread)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(self.pool.in_scope(scope))
+		.scalar_optional(self.pool.in_scope_with(outside, scope))
 		.await?;
 		let tenant = tenant.ok_or_else(|| Error::NotFound("thread".into()))?;
 		self.tenancies.remember_thread(
@@ -479,8 +546,14 @@ impl Store {
 	}
 
 	/// The scope of a Thread that a caller names only by id: its Tenant.
-	pub(crate) async fn thread_tenancy(&self, thread: Uuid) -> Result<TenancyScope> {
-		Ok(TenancyScope::tenant(&self.thread_tenant(thread).await?)?)
+	pub(crate) async fn thread_tenancy(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		thread: Uuid,
+	) -> Result<TenancyScope> {
+		Ok(TenancyScope::tenant(
+			&self.thread_tenant(outside, thread).await?,
+		)?)
 	}
 
 	/// The scope of a cross-node generation or semantic operation, found from
@@ -488,6 +561,7 @@ impl Store {
 	/// the Run, or the remote grant this node issued.
 	pub(crate) async fn remote_tenancy(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		admission: Uuid,
 		grant: Uuid,
 	) -> Result<TenancyScope> {
@@ -500,7 +574,7 @@ impl Store {
 		let lookup = TenancyScope::Deployment(DeploymentScopeReason::RunTenant);
 		let tenant: Option<(&str, String)> = self
 			.pool
-			.scoped(&lookup, async |tx| {
+			.scoped_with(outside, &lookup, async |tx| {
 				for (table, column, id) in [
 					("authorization_execution", "run_id", admission),
 					("authorization_remote_admissions", "id", admission),
@@ -545,6 +619,7 @@ impl Store {
 	/// and not the sender (#751).
 	pub(crate) async fn remote_node(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		admission: Uuid,
 		grant: Uuid,
@@ -552,7 +627,7 @@ impl Store {
 	) -> Result<aidash_domain::nodes::NodeName> {
 		let name: Option<String> = self
 			.pool
-			.scoped(scope, async |tx| {
+			.scoped_with(outside, scope, async |tx| {
 				for (table, column, id) in [
 					("task_executions", "id", admission),
 					("authorization_remote_admissions", "id", admission),
@@ -588,6 +663,8 @@ impl Store {
 		snapshot: &aidash_domain::registry::bindings::BindingSnapshot,
 	) -> Result<()> {
 		let agent = crate::registry::AgentConfig::from_snapshot(snapshot)?;
+		aidash_domain::registry::execution_exposure(agent.exposure)
+			.map_err(Error::ExposureRetired)?;
 		aidash_domain::registry::execution_contract(
 			agent.projection_version,
 			agent.harness_contract,
@@ -765,6 +842,8 @@ impl Store {
 				role_prompts_enabled(),
 			)),
 			conductor_requests: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+			image_hold_recovery: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+			journal_outer_edges: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 			journal_cache,
 		}
 		.with_memory_recovery(memory_recovery))
@@ -837,6 +916,11 @@ impl Store {
 		self.offering = offering;
 		self
 	}
+
+	pub fn with_directory(mut self, cells: impl IntoIterator<Item = (String, String)>) -> Self {
+		self.cells = std::sync::Arc::new(crate::database::cells::Cells::new(cells));
+		self
+	}
 	pub fn with_capacity(mut self, capacity: aidash_domain::capacity::DeploymentCapacity) -> Self {
 		self.capacity = capacity;
 		self.capabilities = self.capabilities.with_capacity(capacity);
@@ -872,6 +956,44 @@ impl Store {
 	/// `request_reply` stays on the legacy contract either way.
 	pub fn conductor_requests_enabled(&self) -> bool {
 		self.conductor_requests
+			.load(std::sync::atomic::Ordering::Relaxed)
+	}
+
+	/// Configure the ADR 0238 §6 phase-2 image-hold recovery switch from `[deployment]`.
+	pub fn with_image_hold_recovery(mut self, enabled: bool) -> Self {
+		self.image_hold_recovery = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(enabled));
+		self
+	}
+
+	/// Toggle the ADR 0238 §6 phase-2 image-hold recovery switch across clones of this Store.
+	pub fn set_image_hold_recovery(&self, enabled: bool) {
+		self.image_hold_recovery
+			.store(enabled, std::sync::atomic::Ordering::Relaxed);
+	}
+
+	/// Whether held-item image-recovery migrations are admitted (ADR 0238 §6).
+	/// Readers always accept replaying them during phase 1.
+	pub fn image_hold_recovery_enabled(&self) -> bool {
+		self.image_hold_recovery
+			.load(std::sync::atomic::Ordering::Relaxed)
+	}
+
+	/// Configure the ADR 0227 §6 phase-2 Journal outer-edge switch from `[deployment]`.
+	pub fn with_journal_outer_edges(mut self, enabled: bool) -> Self {
+		self.journal_outer_edges = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(enabled));
+		self
+	}
+
+	/// Toggle the ADR 0227 §6 phase-2 Journal outer-edge switch across clones of this Store.
+	pub fn set_journal_outer_edges(&self, enabled: bool) {
+		self.journal_outer_edges
+			.store(enabled, std::sync::atomic::Ordering::Relaxed);
+	}
+
+	/// Whether Journal outer-edge event shapes are emitted (ADR 0227 §6).
+	/// Readers always accept replaying them during phase 1.
+	pub fn journal_outer_edges_enabled(&self) -> bool {
+		self.journal_outer_edges
 			.load(std::sync::atomic::Ordering::Relaxed)
 	}
 
@@ -1022,6 +1144,8 @@ impl Store {
 			silent_nodes: self.silent_nodes.clone(),
 			role_prompts: self.role_prompts.clone(),
 			conductor_requests: self.conductor_requests.clone(),
+			image_hold_recovery: self.image_hold_recovery.clone(),
+			journal_outer_edges: self.journal_outer_edges.clone(),
 			journal_cache: self.journal_cache.clone(),
 		})
 	}
@@ -1109,6 +1233,8 @@ impl Store {
 			silent_nodes: self.silent_nodes.clone(),
 			role_prompts: self.role_prompts.clone(),
 			conductor_requests: self.conductor_requests.clone(),
+			image_hold_recovery: self.image_hold_recovery.clone(),
+			journal_outer_edges: self.journal_outer_edges.clone(),
 			journal_cache: self.journal_cache.clone(),
 		})
 	}
@@ -1152,6 +1278,7 @@ impl Store {
 	}
 	pub async fn emit(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		thread: Option<Uuid>,
 		kind: &str,
@@ -1161,38 +1288,51 @@ impl Store {
 			DatabaseError, DatabaseErrorKind, Error as FrameworkError,
 		};
 		let id = Uuid::new_v4();
-		let result = retry_publication(|| async {
-			self.pool
-				.atomic(scope, async |tx| {
+		let mut publication = PublicationRetry::default();
+		let result = loop {
+			let attempt = self
+				.pool
+				.atomic_with(outside, scope, async |tx| {
 					event_records::record_id(tx, id, thread, kind, data.clone(), None).await
 				})
-				.await
-		})
-		.await;
+				.await;
+			if let ControlFlow::Break(result) = publication.settle(attempt).await {
+				break result;
+			}
+		};
 		match result {
-			Ok(_) => self.committed_event(scope, id).await.map_err(|cause| {
-				Error::from(FrameworkError::from(
-					DatabaseError::new(
-						DatabaseErrorKind::Transaction,
-						format!("committed event {id} could not be read"),
-					)
-					.with_code("event_committed")
-					.with_source(cause),
-				))
-			}),
+			Ok(_) => self
+				.committed_event(outside, scope, id)
+				.await
+				.map_err(|cause| {
+					Error::from(FrameworkError::from(
+						DatabaseError::new(
+							DatabaseErrorKind::Transaction,
+							format!("committed event {id} could not be read"),
+						)
+						.with_code("event_committed")
+						.with_source(cause),
+					))
+				}),
 			// The event is its own receipt. An unavailable or missing receipt
 			// never authorizes a second insert.
-			Err(cause) if cause.has_database_code("08007") => {
-				self.committed_event(scope, id).await.or(Err(cause))
-			}
+			Err(cause) if cause.has_database_code("08007") => self
+				.committed_event(outside, scope, id)
+				.await
+				.or(Err(cause)),
 			Err(cause) => Err(cause),
 		}
 	}
 	/// Resolve a writer receipt under the reader's current Tenant scope.
-	pub async fn committed_event(&self, scope: &TenancyScope, id: Uuid) -> Result<Event> {
+	pub async fn committed_event(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+		id: Uuid,
+	) -> Result<Event> {
 		use reinhardt::db::orm::Model;
 		self.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				Ok(EventRecord::objects()
 					.filter(EventRecord::field_id().eq(id))
 					.get_with_db(tx)
@@ -1254,6 +1394,7 @@ impl Store {
 										title: &title,
 										scratch_space_id,
 										created_by: &owner,
+										completion_review: None,
 									},
 								)
 								.await?;
@@ -1306,6 +1447,7 @@ impl Store {
 			title,
 			scratch_space_id,
 			created_by,
+			completion_review,
 		} = input;
 		nonempty(title, "title")?;
 		let w_row = crate::database::lock_order::execute_fresh_row_returning_optional(
@@ -1323,6 +1465,7 @@ impl Store {
 						Alias::new("scratch_space_id"),
 						Alias::new("created_by"),
 						Alias::new("card_thread_id"),
+						Alias::new("completion_review"),
 					])
 					.from_subquery(
 						Query::select()
@@ -1339,6 +1482,7 @@ impl Store {
 							.expr(Expr::value(scratch_space_id))
 							.expr(Expr::value(created_by.to_owned()))
 							.expr(Expr::value(card_thread_id))
+							.expr(Expr::value(completion_review))
 							.to_owned(),
 					)
 					.returning_all();
@@ -1351,19 +1495,30 @@ impl Store {
 			.await?;
 		Ok(w)
 	}
-	pub async fn threads(&self, scope: &TenancyScope) -> Result<Vec<Thread>> {
+	pub async fn threads(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+	) -> Result<Vec<Thread>> {
 		Ok(self
 			.pool
-			.atomic(scope, async |tx| ThreadRecord::newest_first(tx).await)
+			.atomic_with(outside, scope, async |tx| {
+				ThreadRecord::newest_first(tx).await
+			})
 			.await?
 			.into_iter()
 			.map(Into::into)
 			.collect())
 	}
-	pub async fn thread(&self, scope: &TenancyScope, id: Uuid) -> Result<Thread> {
+	pub async fn thread(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+		id: Uuid,
+	) -> Result<Thread> {
 		Ok(self
 			.pool
-			.atomic(scope, async |tx| ThreadRecord::read(tx, id).await)
+			.atomic_with(outside, scope, async |tx| ThreadRecord::read(tx, id).await)
 			.await?
 			.into())
 	}
@@ -1382,7 +1537,7 @@ impl Store {
 				store
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
-						store.update_title_in(tx, id, revision, &title).await
+						store.update_thread_in(tx, id, revision, &title, None).await
 					})
 					.await
 			})
@@ -1391,12 +1546,13 @@ impl Store {
 		.map_err(|_| Error::Conflict("node is draining".into()))?
 		.value
 	}
-	pub(crate) async fn update_title_in(
+	pub(crate) async fn update_thread_in(
 		&self,
 		tx: &mut crate::database::native::Transaction,
 		id: Uuid,
 		revision: i64,
 		title: &str,
+		completion_review: Option<Option<bool>>,
 	) -> Result<Thread> {
 		nonempty(title, "title")?;
 		let w_row = crate::database::lock_order::execute_update_returning_optional(
@@ -1405,20 +1561,24 @@ impl Store {
 			vec![crate::database::lock_order::LockKey::Uuid(id)],
 			crate::database::lock_order::LockMode::NoKeyUpdate,
 			|update| {
+				update.value_expr(
+					Alias::new("title"),
+					SimpleExpr::CustomWithExpr(
+						"(?)".to_owned(),
+						vec![Expr::value(title.to_owned()).into()],
+					),
+				);
+				if let Some(review) = completion_review {
+					update.value_expr(Alias::new("completion_review"), Expr::value(review));
+				}
 				update
-					.value_expr(
-						Alias::new("title"),
-						SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(title.to_owned()).into()],
-						),
-					)
 					.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
 					.and_where(SimpleExpr::CustomWithExpr(
 						"(id = ? AND revision = ?)".to_owned(),
 						vec![
 							Expr::value(id).into(),
-							Expr::value(revision).into()],
+							Expr::value(revision).into(),
+						],
 					))
 					.and_where(Expr::col("closed_at").is_null())
 					// Rechecked on the row a concurrent deletion wrote, so a
@@ -1433,22 +1593,39 @@ impl Store {
 		self.event(tx, Some(id), "thread.updated", json!(w)).await?;
 		Ok(w)
 	}
-	pub async fn task(&self, scope: &TenancyScope, id: Uuid) -> Result<Task> {
+	pub async fn task(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+		id: Uuid,
+	) -> Result<Task> {
 		Ok(self
 			.pool
-			.atomic(scope, async |tx| TaskRecord::read(tx, id).await)
+			.atomic_with(outside, scope, async |tx| TaskRecord::read(tx, id).await)
 			.await?
 			.into())
 	}
-	pub async fn task_page(&self, scope: &TenancyScope, offset: u64) -> Result<TaskPage> {
+	pub async fn task_page(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+		offset: u64,
+	) -> Result<TaskPage> {
 		self.pool
-			.atomic(scope, async |tx| TaskRecord::page(tx, offset).await)
+			.atomic_with(outside, scope, async |tx| {
+				TaskRecord::page(tx, offset).await
+			})
 			.await
 	}
-	pub async fn tasks(&self, scope: &TenancyScope, thread: Option<Uuid>) -> Result<Vec<Task>> {
+	pub async fn tasks(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+		thread: Option<Uuid>,
+	) -> Result<Vec<Task>> {
 		Ok(self
 			.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				TaskRecord::chronological(tx, thread).await
 			})
 			.await?
@@ -1615,9 +1792,10 @@ impl Store {
 				.await?
 			};
 		}
-		if let Some(parent) = input.parent_id {
-			// Completion takes the same row lock before testing its children.
-			let status = finalization::task(tx, parent).await?.status;
+		// Completion takes the same row lock before testing its children.
+		if let Some(parent) = input.parent_id
+			&& finalization::task(tx, parent).await?.status.is_terminal()
+		{
 			let replay: bool = {
 				let query_bind_1 = key;
 				crate::database::native::query_scalar(
@@ -1631,10 +1809,17 @@ impl Store {
 				.scalar_one(&mut **tx)
 				.await?
 			};
-			if status.is_terminal() && !replay {
+			if !replay {
 				return Err(Error::Conflict(
 					"cannot add a child to a terminal parent".into(),
 				));
+			}
+			// A lost Home reply rolls back the receiving Card transaction,
+			// but its Run must still replay the exact frozen completion. The
+			// parent lock serializes this check with staging the Card. A
+			// refused attempt clears the freeze when the Run enters its hold.
+			if !replay && finalization::receiving_completion_pending(tx, thread).await? {
+				return Err(Error::TransactionPending);
 			}
 		}
 		// Both associations must be in place before emitting task.created.
@@ -1703,43 +1888,19 @@ impl Store {
 						])
 						.from_subquery(
 							reinhardt::query::Query::select()
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_2.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_3.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_4.to_owned()).into()],
-								))
+								.expr(Expr::value(query_bind_1.to_owned()))
+								.expr(Expr::value(query_bind_2.to_owned()))
+								.expr(Expr::value(query_bind_3.to_owned()))
+								.expr(Expr::value(query_bind_4.to_owned()))
 								.expr(Expr::value(goal.clone()))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_5.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_6.to_owned()).into()],
-								))
+								.expr(Expr::value(query_bind_5.to_owned()))
+								.expr(Expr::value(query_bind_6.to_owned()))
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
 									vec![crate::database::uuid_array(query_bind_7.to_owned())],
 								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_8.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_9.to_owned()).into()],
-								))
+								.expr(Expr::value(query_bind_8.to_owned()))
+								.expr(Expr::value(query_bind_9.to_owned()))
 								.expr(Expr::value(duty_id))
 								.expr(Expr::value(started_by_duty))
 								.expr(Expr::value(task_model))
@@ -1806,13 +1967,14 @@ impl Store {
 	}
 	pub async fn claim(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		id: Uuid,
 		revision: i64,
 		owner: &str,
 		agent: &Entry,
 	) -> Result<Task> {
-		let task = self.task(scope, id).await?;
+		let task = self.task(outside, scope, id).await?;
 		let store = self.clone();
 		let scope = scope.clone();
 		let owner = owner.to_owned();
@@ -1873,6 +2035,72 @@ impl Store {
 			.await?;
 		Ok((aidash_domain::nodes::NodeName::parse(&name)?, tenant))
 	}
+	async fn publish_claimed_task(
+		tx: &mut crate::database::native::Transaction,
+		claimed: &Task,
+		run_id: Uuid,
+	) -> Result<()> {
+		use crate::apps::identity::services::run_inputs;
+		use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
+		let producer: Option<Uuid> = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("source_run_id"))
+				.from(Alias::new("authorization_task_origins"))
+				.and_where(Expr::col("task_id").eq(Expr::value(claimed.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **tx)
+		.await?;
+		let work_queue_item: Option<Uuid> = crate::database::native::query_scalar::<Option<Uuid>>(
+			&Query::select()
+				.column(Alias::new("work_queue_item_task_id"))
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("id").eq(Expr::value(claimed.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **tx)
+		.await?
+		.flatten();
+		let subnode_handoff_id: Option<Uuid> = if let Some(giver) = producer {
+			crate::database::native::query_scalar(
+				&Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("subnodes"))
+					.and_where(Expr::col("thread_id").eq(Expr::value(claimed.thread_id)))
+					.and_where(Expr::col("creator_run_id").eq(Expr::value(giver)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **tx)
+			.await?
+		} else {
+			None
+		};
+		let (audience, subnode_handoff) = match subnode_handoff_id {
+			Some(subnode_id) => (
+				match work_queue_item {
+					Some(item) => Audience::Item(item),
+					None => Audience::Subnode(subnode_id),
+				},
+				true,
+			),
+			None => (Audience::Run(run_id), false),
+		};
+		run_inputs::publish(
+			&mut **tx,
+			claimed.thread_id,
+			&Publication {
+				content: Content::new(ContentKind::Task, claimed.id),
+				producer,
+				audience,
+				subnode_handoff,
+			},
+		)
+		.await?;
+		let audiences = run_inputs::audiences_of(&mut **tx, run_id).await?;
+		run_inputs::admit(&mut **tx, run_id, &audiences).await?;
+		Ok(())
+	}
+
 	pub(crate) async fn claim_in(
 		&self,
 		tx: &mut crate::database::native::Transaction,
@@ -2214,69 +2442,7 @@ impl Store {
 				)
 				.await?;
 			}
-			{
-				use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
-				let producer: Option<Uuid> = crate::database::native::query_scalar(
-					&Query::select()
-						.column(Alias::new("source_run_id"))
-						.from(Alias::new("authorization_task_origins"))
-						.and_where(Expr::col("task_id").eq(Expr::value(claimed.id)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **tx)
-				.await?;
-				let work_queue_item: Option<Uuid> =
-					crate::database::native::query_scalar::<Option<Uuid>>(
-						&Query::select()
-							.column(Alias::new("work_queue_item_task_id"))
-							.from(Alias::new("tasks"))
-							.and_where(Expr::col("id").eq(Expr::value(claimed.id)))
-							.to_string(PostgresQueryBuilder),
-					)
-					.scalar_optional(&mut **tx)
-					.await?
-					.flatten();
-				let subnode_handoff_id: Option<Uuid> = if let Some(giver) = producer {
-					crate::database::native::query_scalar(
-						&Query::select()
-							.column(Alias::new("id"))
-							.from(Alias::new("subnodes"))
-							.and_where(Expr::col("thread_id").eq(Expr::value(claimed.thread_id)))
-							.and_where(Expr::col("creator_run_id").eq(Expr::value(giver)))
-							.to_string(PostgresQueryBuilder),
-					)
-					.scalar_optional(&mut **tx)
-					.await?
-				} else {
-					None
-				};
-				let (audience, subnode_handoff) = match subnode_handoff_id {
-					Some(subnode_id) => (
-						match work_queue_item {
-							Some(item) => Audience::Item(item),
-							None => Audience::Subnode(subnode_id),
-						},
-						true,
-					),
-					None => (Audience::Run(run_id), false),
-				};
-				crate::apps::identity::services::run_inputs::publish(
-					&mut **tx,
-					claimed.thread_id,
-					&Publication {
-						content: Content::new(ContentKind::Task, claimed.id),
-						producer,
-						audience,
-						subnode_handoff,
-					},
-				)
-				.await?;
-				let audiences =
-					crate::apps::identity::services::run_inputs::audiences_of(&mut **tx, run_id)
-						.await?;
-				crate::apps::identity::services::run_inputs::admit(&mut **tx, run_id, &audiences)
-					.await?;
-			}
+			Self::publish_claimed_task(tx, &claimed, run_id).await?;
 			Some(ClaimFinalization {
 				run_id,
 				binding_snapshot: context
@@ -2524,69 +2690,7 @@ impl Store {
 			&aidash_domain::registry::EntityRef::from(entry),
 		)
 		.await?;
-		{
-			use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
-			let producer: Option<Uuid> = crate::database::native::query_scalar(
-				&Query::select()
-					.column(Alias::new("source_run_id"))
-					.from(Alias::new("authorization_task_origins"))
-					.and_where(Expr::col("task_id").eq(Expr::value(claimed.id)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut **tx)
-			.await?;
-			let work_queue_item: Option<Uuid> =
-				crate::database::native::query_scalar::<Option<Uuid>>(
-					&Query::select()
-						.column(Alias::new("work_queue_item_task_id"))
-						.from(Alias::new("tasks"))
-						.and_where(Expr::col("id").eq(Expr::value(claimed.id)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **tx)
-				.await?
-				.flatten();
-			let subnode_handoff_id: Option<Uuid> = if let Some(giver) = producer {
-				crate::database::native::query_scalar(
-					&Query::select()
-						.column(Alias::new("id"))
-						.from(Alias::new("subnodes"))
-						.and_where(Expr::col("thread_id").eq(Expr::value(claimed.thread_id)))
-						.and_where(Expr::col("creator_run_id").eq(Expr::value(giver)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **tx)
-				.await?
-			} else {
-				None
-			};
-			let (audience, subnode_handoff) = match subnode_handoff_id {
-				Some(subnode_id) => (
-					match work_queue_item {
-						Some(item) => Audience::Item(item),
-						None => Audience::Subnode(subnode_id),
-					},
-					true,
-				),
-				None => (Audience::Run(run_id), false),
-			};
-			crate::apps::identity::services::run_inputs::publish(
-				&mut **tx,
-				claimed.thread_id,
-				&Publication {
-					content: Content::new(ContentKind::Task, claimed.id),
-					producer,
-					audience,
-					subnode_handoff,
-				},
-			)
-			.await?;
-			let audiences =
-				crate::apps::identity::services::run_inputs::audiences_of(&mut **tx, run_id)
-					.await?;
-			crate::apps::identity::services::run_inputs::admit(&mut **tx, run_id, &audiences)
-				.await?;
-		}
+		Self::publish_claimed_task(tx, &claimed, run_id).await?;
 		// Inbox heads rank above every row this claim locked before (ADR 0256).
 		finalization::run_inboxes(tx, claimed.id).await?;
 		self.event(tx, Some(claimed.thread_id), "task.claimed", json!(claimed))
@@ -3197,6 +3301,7 @@ impl Store {
 		completion: &aidash_domain::deliverable::Completion,
 		tracked: bool,
 		abandon: &[Uuid],
+		prepared: Option<std::sync::Arc<super::task_pods::fold::gate::Prepared>>,
 	) -> std::result::Result<(Task, aidash_domain::deliverable::Completion), Settling> {
 		enum Ending {
 			Ended(Box<(Task, aidash_domain::deliverable::Completion)>),
@@ -3207,49 +3312,81 @@ impl Store {
 		let owned = scope.clone();
 		let owner = owner.to_owned();
 		let key = key.to_owned();
-		let completion = completion.clone();
+		let original = completion.clone();
 		let abandon = abandon.to_vec();
 		let ending = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 			Box::pin(async move {
-				crate::apps::execution::models::subnode_journal::batch::transaction_with!(
-					outside,
-					&store.pool,
-					&owned,
-					async |tx| {
-						nonempty(&key, "idempotency key")?;
-						store
-							.conductor_may_complete(tx, id, run, &completion)
-							.await?;
-						if let Some(card) = super::settle::defer(
-							tx,
-							id,
-							run,
-							&owner,
-							&key,
-							&completion,
-							publication,
-							&abandon,
-						)
-						.await?
-						{
-							return Ok(Ending::Settling(card));
-						}
-						store
-							.complete_in(
+				let review_id = prepared.as_ref().and_then(|candidate| candidate.review);
+				let result =
+					crate::apps::execution::models::subnode_journal::batch::transaction_with!(
+						outside,
+						&store.pool,
+						&owned,
+						async |tx| {
+							nonempty(&key, "idempotency key")?;
+							let mut completion = original.clone();
+							if let Some(review) = review_id {
+								let published =
+									Box::pin(crate::apps::drives::jobs::review::publish(
+										tx, &store, run, review,
+									))
+									.await?;
+								completion.deliverable.drive_versions.extend(published);
+							}
+
+							store
+								.conductor_may_complete(tx, id, run, &completion)
+								.await?;
+							if let Some(candidate) = prepared.as_ref() {
+								candidate.lock(tx).await?;
+							} else if let Some(card) = super::settle::defer(
 								tx,
 								id,
+								run,
 								&owner,
 								&key,
 								&completion,
 								publication,
-								None,
 								&abandon,
 							)
-							.await
-							.map(|ended| Ending::Ended(Box::new(ended)))
-					},
-				)
-				.await
+							.await?
+							{
+								return Ok(Ending::Settling(card));
+							}
+							let mut ended = store
+								.complete_in(
+									tx,
+									id,
+									&owner,
+									&key,
+									&completion,
+									publication,
+									None,
+									&abandon,
+								)
+								.await?;
+							if let Some(candidate) = prepared.as_ref() {
+								Box::pin(candidate.commit(&store, tx, &ended.0, &mut ended.1))
+									.await?;
+							}
+							Ok(Ending::Ended(Box::new(ended)))
+						},
+					)
+					.await;
+				// A conflicting Drive rolls back all staged publications and Task settlement
+				// before the saved review continuation is parked again.
+				if let (Some(review), Err(Error::Conflict(detail))) = (review_id, &result)
+					&& detail == crate::apps::drives::jobs::review::PUBLICATION_CHANGED
+				{
+					store
+						.control_pool
+						.scoped_with(outside, &owned, async |tx| {
+							super::completion_reviews::repark(tx, review, true, detail).await
+						})
+						.await?;
+					return Err(Error::TransactionPending);
+				}
+				result
 			})
 		})
 		.await
@@ -3378,7 +3515,11 @@ impl Store {
 		received: Option<&SettlementRecord>,
 	) -> Result<(Task, aidash_domain::deliverable::Completion)> {
 		nonempty(key, "idempotency key")?;
-		let card = settlement::lock_card(tx, id).await?;
+		let card = if remote_run_fence.is_some() && !completion.failed() {
+			settlement::lock_card_for_node_return(tx, id).await?
+		} else {
+			settlement::lock_card(tx, id).await?
+		};
 		let t = finalization::task(tx, id).await?;
 		if t.owner.as_deref() != Some(owner) {
 			return Err(Error::Unauthorized);
@@ -3455,7 +3596,8 @@ impl Store {
 			&& !impossible
 			&& completion.outcome != Some(aidash_domain::goal::TaskOutcome::CouldNot)
 		{
-			crate::apps::drives::jobs::require_exchange_archives(&mut **tx, t.id).await?;
+			// The plan checks declared byproducts. Recipients already have their
+			// Thread Attachments while Drive archives exchanges separately (ADR 0191).
 			crate::authorization::execution::conductor::plan::require_finished(
 				&mut **tx,
 				t.thread_id,
@@ -3529,9 +3671,12 @@ impl Store {
 				.report
 				.extend(aidash_domain::unassigned::abandoned_report(&given_up));
 		}
-		let unresolved =
-			crate::apps::workspaces::models::Task::unfinished_children(&mut **tx, id).await?;
-		if unresolved {
+		if TaskRecord::unfinished_children(tx.as_mut(), id).await? {
+			// The worker can now distinguish this refused commit from a lost
+			// reply, even if its Run Inputs omit the outstanding child.
+			if publication.run.is_some() || remote_run_fence.is_some() {
+				return Err(Error::UnresolvedChildren);
+			}
 			return Err(Error::Conflict("task has unresolved children".into()));
 		}
 		if let Some((run_id, through_seq)) = remote_run_fence {
@@ -3712,6 +3857,7 @@ impl Store {
 
 	pub async fn events(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		after: i64,
 		thread: Option<Uuid>,
@@ -3719,7 +3865,7 @@ impl Store {
 	) -> Result<Vec<Event>> {
 		Ok(self
 			.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				EventRecord::after(tx, after, thread, limit).await
 			})
 			.await?
@@ -3729,6 +3875,7 @@ impl Store {
 	}
 	pub async fn snapshot_page(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		thread: Uuid,
 		collection: &str,
@@ -3736,7 +3883,7 @@ impl Store {
 	) -> Result<SnapshotPage> {
 		let rows = self
 			.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				ThreadRecord::snapshot_rows(tx, thread, collection, after).await
 			})
 			.await?;
@@ -3746,13 +3893,14 @@ impl Store {
 	/// event/message collections in `snapshot`.
 	pub async fn thread_record(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		thread: Uuid,
 		kind: &str,
 		id: Uuid,
 	) -> Result<Value> {
 		self.pool
-			.atomic(scope, async |db| match kind {
+			.atomic_with(outside, scope, async |db| match kind {
 				"thread" if thread == id => {
 					Ok(json!(Thread::from(ThreadRecord::read(db, thread).await?)))
 				}
@@ -3767,19 +3915,25 @@ impl Store {
 
 	pub async fn child_task_summary(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		thread: Uuid,
 		parent: Uuid,
 	) -> Result<ChildTaskSummary> {
 		self.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				TaskRecord::child_summary(tx, thread, parent).await
 			})
 			.await
 	}
-	pub async fn snapshot(&self, scope: &TenancyScope, id: Uuid) -> Result<ThreadSnapshot> {
+	pub async fn snapshot(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+		id: Uuid,
+	) -> Result<ThreadSnapshot> {
 		self.pool
-			.atomic(scope, async |db| {
+			.atomic_with(outside, scope, async |db| {
 				if let Some(tenant) = scope.tenant_name() {
 					crate::authorization::remote::deployment_administrator::tenant(
 						db,
@@ -3859,6 +4013,7 @@ impl Store {
 	/// The task lock orders this operation with every terminal transition.
 	pub async fn reserve_remote_run_message(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		task_id: Uuid,
 		run_id: Uuid,
@@ -3867,7 +4022,7 @@ impl Store {
 		content: &str,
 	) -> Result<()> {
 		self.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				RemoteRunMessageFence::reserve(tx, task_id, run_id, peer_node, key, content).await
 			})
 			.await
@@ -3877,17 +4032,21 @@ impl Store {
 	/// matching run atomically completes or transitions the home task.
 	pub async fn commit_remote_run_message(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		task_id: Uuid,
 		run_id: Uuid,
 		key: &str,
 		content: &str,
 	) -> Result<()> {
-		self.commit_remote_run_message_with_sequence(scope, task_id, run_id, key, content, None)
-			.await
+		self.commit_remote_run_message_with_sequence(
+			outside, scope, task_id, run_id, key, content, None,
+		)
+		.await
 	}
 	pub(crate) async fn commit_remote_run_message_with_sequence(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		task_id: Uuid,
 		run_id: Uuid,
@@ -3896,13 +4055,14 @@ impl Store {
 		input_seq: Option<i64>,
 	) -> Result<()> {
 		self.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				RemoteRunMessageFence::commit(tx, task_id, run_id, key, content, input_seq).await
 			})
 			.await
 	}
 	pub async fn release_remote_run_message(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		task_id: Uuid,
 		run_id: Uuid,
@@ -3910,7 +4070,7 @@ impl Store {
 		keys: &[String],
 	) -> Result<()> {
 		self.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				RemoteRunMessageFence::release(tx, task_id, run_id, peer_node, keys).await
 			})
 			.await
@@ -4013,6 +4173,7 @@ impl Store {
 	}
 	pub async fn accept_run_message(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run_id: Uuid,
 		sender: &str,
@@ -4020,9 +4181,11 @@ impl Store {
 		key: &str,
 		max_input_tokens: usize,
 	) -> Result<()> {
-		retry_publication(|| async {
-			self.pool
-				.atomic(scope, async |tx| {
+		let mut publication = PublicationRetry::default();
+		loop {
+			let attempt = self
+				.pool
+				.atomic_with(outside, scope, async |tx| {
 					InputRecord::admit(
 						tx,
 						self.deployment.as_str(),
@@ -4034,9 +4197,11 @@ impl Store {
 					)
 					.await
 				})
-				.await
-		})
-		.await
+				.await;
+			if let ControlFlow::Break(result) = publication.settle(attempt).await {
+				break result;
+			}
+		}
 	}
 	pub(crate) async fn accept_run_message_in(
 		&self,
@@ -4088,48 +4253,61 @@ impl Store {
 	/// The pages people asked `run_id` to read, oldest first (ADR 0052).
 	pub async fn url_intents(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run_id: Uuid,
 	) -> Result<Vec<aidash_domain::research::intent::UrlIntent>> {
 		let records = self
 			.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				crate::apps::execution::models::url_intents::UrlIntentRecord::for_run(tx, run_id)
 					.await
 			})
 			.await?;
 		Ok(records.iter().map(|record| record.intent()).collect())
 	}
-	pub async fn run_inputs(&self, scope: &TenancyScope, run_id: Uuid) -> Result<Vec<RunInput>> {
+	pub async fn run_inputs(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+		run_id: Uuid,
+	) -> Result<Vec<RunInput>> {
 		self.pool
-			.atomic(scope, async |tx| InputRecord::for_run(tx, run_id).await)
+			.atomic_with(outside, scope, async |tx| {
+				InputRecord::for_run(tx, run_id).await
+			})
 			.await
 	}
 	pub(crate) async fn run_input_sequence(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run_id: Uuid,
 		key: &str,
 		content: &str,
 	) -> Result<i64> {
 		self.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				InputRecord::matching_sequence(tx, run_id, key, content).await
 			})
 			.await
 	}
 	pub(crate) async fn run_input_high_watermark(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run_id: Uuid,
 	) -> Result<i64> {
 		self.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				InputRecord::high_watermark(tx, run_id).await
 			})
 			.await
 	}
-	pub async fn pending_terminal_run_message(&self) -> Result<Option<RunMetadata>> {
+	pub async fn pending_terminal_run_message(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Option<RunMetadata>> {
 		let scope = &TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
 		Ok({
 			let query_bind_1 = self.deployment.as_str();
@@ -4140,37 +4318,40 @@ impl Store {
 				.order_by(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Order::Asc)
 				.limit(1)
 				.to_string(reinhardt::query::PostgresQueryBuilder))
-		.fetch_optional(self.pool.in_scope(scope))
+		.fetch_optional(self.pool.in_scope_with(outside, scope))
 		.await?
 		})
 	}
 
 	pub async fn defer_run_message_delivery(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run_id: Uuid,
 	) -> Result<()> {
 		self.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				InputRecord::defer_delivery(tx, run_id).await
 			})
 			.await
 	}
 	pub async fn bind_run_input_message(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run_id: Uuid,
 		key: &str,
 		message_id: Uuid,
 	) -> Result<()> {
 		self.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				InputRecord::bind_message(tx, run_id, key, message_id).await
 			})
 			.await
 	}
 	pub async fn import_remote_run_message(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run_id: Uuid,
 		key: &str,
@@ -4178,6 +4359,7 @@ impl Store {
 		max_input_tokens: usize,
 	) -> Result<()> {
 		self.import_remote_run_messages(
+			outside,
 			scope,
 			run_id,
 			&[(key.to_owned(), message.clone())],
@@ -4187,13 +4369,14 @@ impl Store {
 	}
 	pub async fn import_remote_run_messages(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run_id: Uuid,
 		messages: &[(String, Message)],
 		max_input_tokens: usize,
 	) -> Result<()> {
 		self.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				InputRecord::import_history(tx, run_id, messages, max_input_tokens).await
 			})
 			.await
@@ -4211,6 +4394,7 @@ impl Store {
 	#[allow(clippy::too_many_arguments)] // The tenancy scope joins existing parameters.
 	pub async fn import_remote_run_messages_and_accept(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run_id: Uuid,
 		messages: &[(String, Message)],
@@ -4220,7 +4404,7 @@ impl Store {
 		max_input_tokens: usize,
 	) -> Result<()> {
 		self.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				InputRecord::import_history(tx, run_id, messages, max_input_tokens).await?;
 				InputRecord::admit(
 					tx,
@@ -4322,6 +4506,12 @@ impl Store {
 						}
 						current.state.tool_mut()?.finalizing = true;
 						current.state.tool_mut()?.abandoning = run.state.tool()?.abandoning.clone();
+						// Freeze and crash recovery read this row before the worker's
+						// next save. The answer alone lacks the Home's verdict identity.
+						current
+							.context
+							.goal_judging
+							.clone_from(&run.context.goal_judging);
 						current.context.final_completion = run.context.final_completion.clone();
 						current.context.final_settlement = None;
 						let changed = {
@@ -4704,14 +4894,23 @@ impl Store {
 }
 
 impl Store {
-	pub async fn run(&self, scope: &TenancyScope, id: Uuid) -> Result<Run> {
+	pub async fn run(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+		id: Uuid,
+	) -> Result<Run> {
 		self.pool
-			.atomic(scope, async |tx| RunRecord::read(tx, id).await)
+			.atomic_with(outside, scope, async |tx| RunRecord::read(tx, id).await)
 			.await?
 			.try_into()
 	}
 	/// List validated executable records. Inspection uses inspect_runs and retains invalid rows.
-	pub async fn runs(&self, scope: &TenancyScope) -> Result<Vec<Run>> {
+	pub async fn runs(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+	) -> Result<Vec<Run>> {
 		let rows: Vec<RawRun> = aidash_server::database::query_as(
 			&reinhardt::query::Query::select()
 				.expr(reinhardt::query::SimpleExpr::from(
@@ -4727,7 +4926,7 @@ impl Store {
 				.limit(500)
 				.to_string(reinhardt::query::PostgresQueryBuilder),
 		)
-		.fetch_all(self.pool.in_scope(scope))
+		.fetch_all(self.pool.in_scope_with(outside, scope))
 		.await?;
 		Ok(rows
 			.into_iter()
@@ -4839,13 +5038,103 @@ impl Store {
 		worker: Uuid,
 		kind: aidash_domain::run_state::RunEventKind,
 	) -> Result<Run> {
+		self.save_step(scope, run, worker, RunSave::Standalone(kind))
+			.await?
+			.ok_or_else(|| Error::Internal("Unconditional Run save was skipped".into()))
+	}
+
+	/// Executor::advance closes sessions after a successful terminal step. Never
+	/// schedule a second close from the worker's uncommitted in-memory phase.
+	pub(crate) async fn save_step_run(
+		&self,
+		scope: &TenancyScope,
+		run: &Run,
+		worker: Uuid,
+		kind: aidash_domain::run_state::RunEventKind,
+	) -> Result<Run> {
+		self.save_step(scope, run, worker, RunSave::ExecutorStep(kind))
+			.await?
+			.ok_or_else(|| Error::Internal("Unconditional Run save was skipped".into()))
+	}
+
+	async fn prepare_step_in(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		run: &mut Run,
+		save: RunSave,
+	) -> Result<Option<aidash_domain::run_state::RunEventKind>> {
+		match save {
+			RunSave::Standalone(kind) | RunSave::ExecutorStep(kind) => Ok(Some(kind)),
+			RunSave::LocalGoal { revision, prompt } => {
+				use crate::apps::workspaces::repositories::goals;
+				if !run.is_local(self.deployment.as_str()) {
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::LocalRunOnly,
+					));
+				}
+				// Serialize adoption with Goal edits even if the verdict response
+				// was delayed after the historical verdict committed.
+				let task = goals::locked_task(tx.as_mut(), run.task_id).await?;
+				if task.status != TaskStatus::Running || task.thread_id != run.thread_id {
+					return Err(Error::Conflict(
+						"Goal execution is no longer current".into(),
+					));
+				}
+				let (_, current) = goals::judgment_target(tx.as_mut(), task.id).await?;
+				if current != revision {
+					return Ok(None);
+				}
+				let request = if let Some(prompt) = prompt {
+					if super::operations::remote_tools::is_remote_member(tx.as_mut(), run.id)
+						.await?
+					{
+						return Err(Error::ToolRefused(
+							aidash_domain::coordination::Refusal::Subnode(
+								aidash_domain::subnodes::Refusal::RemoteMemberCannotAskPerson,
+							)
+							.refused(),
+						));
+					}
+					let epoch = run.state.tool()?.response_epoch;
+					Some(
+						self.local_human_request_in(
+							tx.as_mut(),
+							run,
+							"INFORMATION_REQUEST",
+							&prompt,
+							&format!("{}:{epoch}:goal", run.id),
+						)
+						.await?
+						.id,
+					)
+				} else {
+					None
+				};
+				Ok(Some(
+					aidash_application::ports::execution::completion::advance_goal_progress(
+						run, request,
+					),
+				))
+			}
+		}
+	}
+
+	pub(crate) async fn save_step(
+		&self,
+		scope: &TenancyScope,
+		run: &Run,
+		worker: Uuid,
+		save: RunSave,
+	) -> Result<Option<Run>> {
+		let close_sessions_after_commit = !matches!(&save, RunSave::ExecutorStep(_));
 		let store = self.clone();
 		let scope = scope.clone();
-		let run_cloned = run.clone();
-		let (saved, closed, wakes) =
-			crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-				Box::pin(async move {
-					match store
+		let mut run_cloned = run.clone();
+		let result = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				let mut attempt = async |outside: &mut aidash_application::OutsideTx,
+				                         save: RunSave| {
+					store
 						.pool
 						.scoped_with(outside, &scope, async |tx| {
 							crate::authorization::execution::conductor::requests::observe_replies(
@@ -4854,25 +5143,71 @@ impl Store {
 								&run_cloned,
 							)
 							.await?;
-							store.save_run_in(tx, &run_cloned, worker, kind).await
+							let Some(kind) =
+								store.prepare_step_in(tx, &mut run_cloned, save).await?
+							else {
+								return Ok(None);
+							};
+							store
+								.save_run_in(tx, &run_cloned, worker, kind)
+								.await
+								.map(Some)
 						})
 						.await
-					{
-						// The stale response's attempt closes as discarded once the save
-						// that would have accepted it is rolled back.
-						Err(Error::StaleInference) => {
-							store
-								.discard_stale_inference(outside, &scope, run_cloned.id, worker)
-								.await;
-							Err(Error::StaleInference)
+				};
+				use aidash_domain::run_state::RunEventKind::ModelCompleted;
+				let result = if matches!(save, RunSave::ExecutorStep(ModelCompleted)) {
+					// Usage is already recorded. Retry only a rolled-back save of this
+					// reply. Each fresh transaction checks the lease and inbox again.
+					let mut pass =
+						SettlingPrepared::new("model_response_save", RESPONSE_SAVE_POLICY);
+					let mut first = true;
+					loop {
+						let clock = pass.next();
+						// The first save keeps its ordinary database deadline.
+						// Only retries share the short window after a refusal.
+						let write = attempt(outside, RunSave::ExecutorStep(ModelCompleted));
+						let result = if first {
+							first = false;
+							write.await
+						} else {
+							clock.start();
+							clock.cover(write).await
+						};
+						match result {
+							Err(error)
+								if error.has_database_code("55P03") && outside.is_usable() =>
+							{
+								if let Some(end) = pass.failed(&clock, error).await {
+									break Err(end.into_error());
+								}
+							}
+							Err(error) => break Err(error),
+							Ok(saved) => break Ok(pass.settled(saved)),
 						}
-						result => result,
 					}
-				})
+				} else {
+					attempt(outside, save).await
+				};
+				match result {
+					// The stale response's attempt closes as discarded once the save
+					// that would have accepted it is rolled back.
+					Err(Error::StaleInference) => {
+						store
+							.discard_stale_inference(outside, &scope, run_cloned.id, worker)
+							.await;
+						Err(Error::StaleInference)
+					}
+					result => result,
+				}
 			})
-			.await
-			.map_err(|_| Error::Conflict("node is draining".into()))?
-			.value?;
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value?;
+		let Some((saved, closed, wakes)) = result else {
+			return Ok(None);
+		};
 		wakes.deliver(self);
 		if let Some(wait) = run.recovery.placement.as_ref()
 			&& saved.recovery.placement.is_none()
@@ -4880,10 +5215,13 @@ impl Store {
 			super::placement::recovered(wait);
 		}
 		crate::apps::execution::repositories::inference::record_interruptions(&closed);
+		if close_sessions_after_commit && saved.phase().is_terminal() {
+			self.close_plugin_sessions_soon(saved.id);
+		}
 		crate::apps::knowledge::repositories::engine_jobs::closing::scheduled_after_terminal(
 			self, &saved,
 		);
-		Ok(saved)
+		Ok(Some(saved))
 	}
 	/// Save a wait the Card Writer verifies first, in the same transaction
 	/// (ADR 0240 §6, §2). The Card's head is taken before the Run row, so a
@@ -4892,6 +5230,7 @@ impl Store {
 	/// need not wait save nothing.
 	pub async fn save_gated_wait(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run: &mut Run,
 		worker: Uuid,
@@ -4900,19 +5239,19 @@ impl Store {
 	) -> Result<aidash_application::ports::execution::GatedSave> {
 		use crate::authorization::execution::conductor::requests;
 		use aidash_application::ports::execution::{GatedSave, WaitGate};
-		let mut tx = self.pool.begin(scope).await?;
-		requests::observe_replies(self, &mut *tx, run).await?;
+		let mut tx = self.pool.begin_with(outside, scope).await?;
+		requests::observe_replies(self, &mut **tx, run).await?;
 		match gate {
 			WaitGate::ConductorAbandon { wait, tasks } => {
 				if let Some((denial, _)) =
-					requests::conductor_wait(self, &mut *tx, run, true, Some(wait), &tasks).await?
+					requests::conductor_wait(self, &mut **tx, run, true, Some(wait), &tasks).await?
 				{
 					tx.commit().await?;
 					return Ok(GatedSave::Denied(denial));
 				}
 			}
 			WaitGate::Participant { request } => {
-				match requests::participant_wait(self, &mut *tx, run, request).await? {
+				match requests::participant_wait(self, &mut **tx, run, request).await? {
 					Ok(pending) => {
 						if let Some(gate) = run.recovery.conductor_request.as_mut() {
 							gate.pending_delivery = pending;
@@ -4952,6 +5291,9 @@ impl Store {
 			super::placement::recovered(wait);
 		}
 		crate::apps::execution::repositories::inference::record_interruptions(&closed);
+		if saved.phase().is_terminal() {
+			self.close_plugin_sessions_soon(saved.id);
+		}
 		crate::apps::knowledge::repositories::engine_jobs::closing::scheduled_after_terminal(
 			self, &saved,
 		);
@@ -4960,14 +5302,15 @@ impl Store {
 	/// Whether a Participant parked on `request` may resume (ADR 0240 §2).
 	pub async fn conductor_reply(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run: &Run,
 		request: aidash_domain::conductor_request::ConductorRequestId,
 	) -> Result<aidash_application::ports::execution::ConductorReplyGate> {
 		use crate::authorization::execution::conductor::requests::{self, Gate};
 		use aidash_application::ports::execution::ConductorReplyGate;
-		let mut tx = self.pool.begin(scope).await?;
-		let gate = requests::participant_gate(self, &mut *tx, run, request).await?;
+		let mut tx = self.pool.begin_with(outside, scope).await?;
+		let gate = requests::participant_gate(self, &mut **tx, run, request).await?;
 		tx.commit().await?;
 		Ok(match gate {
 			Gate::Resume => ConductorReplyGate::Resume,
@@ -4979,12 +5322,13 @@ impl Store {
 	/// may. The completion's own commit checks again.
 	pub async fn conductor_completion_gate(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run: &Run,
 	) -> Result<Option<Box<aidash_domain::conductor_wait::ConductorWaitDenial>>> {
 		use crate::authorization::execution::conductor::requests;
-		let mut tx = self.pool.begin(scope).await?;
-		let denial = requests::conductor_wait(self, &mut *tx, run, false, None, &[]).await?;
+		let mut tx = self.pool.begin_with(outside, scope).await?;
+		let denial = requests::conductor_wait(self, &mut **tx, run, false, None, &[]).await?;
 		tx.commit().await?;
 		Ok(denial.map(|(denial, _)| denial))
 	}
@@ -5003,6 +5347,26 @@ impl Store {
 		Vec<aidash_domain::provider::progress::ProgressOutcome>,
 		super::interventions::PostCommitWakes,
 	)> {
+		// Settlement can race the worker between committing work_return
+		// and saving its wait. Serialize on the same Run as the Card Writer.
+		if run.recovery.team_wait
+			&& run.agent_id != aidash_domain::tool::conductor::ID
+			&& matches!(&run.state, RunState::Waiting(w) if matches!(**w, WaitingState::TaskWait { .. }))
+		{
+			HumanRequestRecord::require_active_run(&mut **tx, run.id).await?;
+			if let Some(request) = Self::member_review(&mut **tx, run.id).await? {
+				let mut held = run.clone();
+				Self::install_member_review(&mut held, request);
+				return self
+					.save_run_fenced(
+						tx,
+						&held,
+						RunFence::Worker(worker),
+						aidash_domain::run_state::RunEventKind::Waiting,
+					)
+					.await;
+			}
+		}
 		self.save_run_fenced(tx, run, RunFence::Worker(worker), kind)
 			.await
 	}
@@ -5045,7 +5409,7 @@ impl Store {
 		};
 		let worker = match fence {
 			RunFence::Worker(worker) => Some(worker),
-			RunFence::Settle(_) => None,
+			RunFence::Settle(_) | RunFence::TeamWait(_) => None,
 		};
 		let aidash_domain::run_state::RunTransition {
 			mut slot,
@@ -5160,6 +5524,9 @@ impl Store {
 			slot.state = terminal_port::ended_state(end.phase())?;
 			effects.cancel_subnodes = end.phase() == RunPhase::Cancelled;
 		}
+		if effects.inference_close == InferenceCloseEffect::Accepted {
+			slot.recovery.main_inference = None;
+		}
 		let pending = aidash_domain::run_state::encode(&slot.state, &slot.recovery)?;
 		// Only the row knows what this Node froze for the Home. A Run that is
 		// still ending keeps it; one that goes on will end another way.
@@ -5170,28 +5537,56 @@ impl Store {
 		let ending_under_way = slot.state.phase().is_terminal()
 			|| slot.state.failure_delivery()
 			|| slot.state.tool().is_ok_and(|tool| tool.finalizing);
-		let context = serde_json::to_value(&safe_context)?;
-		let context: SimpleExpr = if ending_under_way {
-			SimpleExpr::CustomWithExpr(
-				"(CASE WHEN context->'final_settlement' IS NULL THEN ?::jsonb ELSE jsonb_set(?::jsonb, '{final_settlement}', context->'final_settlement', true) END)".to_owned(),
+		let context_json = serde_json::to_value(&safe_context)?;
+		let worker_resolved_legacy = run.context.unresolved_independent_pages.is_empty()
+			&& !run.context.independent_pages.is_empty();
+		// Host-owned `independent_pages` / `unresolved_independent_pages` may be
+		// extended by `readings::assign_page` or cleared by `readings::release`
+		// while a live worker still holds an older in-memory Context (#1593).
+		// Preserve those host-owned fields from the locked DB row unless the DB
+		// row still holds pre-upgrade unresolved entries that this worker save
+		// just resolved into bound MediaSourceRef entries (`agent.rs`).
+		let context: SimpleExpr = match (ending_under_way, worker_resolved_legacy) {
+			(true, true) => SimpleExpr::CustomWithExpr(
+				"((CASE WHEN context->'final_settlement' IS NULL THEN ?::jsonb ELSE jsonb_set(?::jsonb, '{final_settlement}', context->'final_settlement', true) END - 'independent_pages' - 'unresolved_independent_pages') || CASE WHEN (jsonb_typeof(context->'unresolved_independent_pages') = 'array' AND jsonb_array_length(context->'unresolved_independent_pages') > 0) OR EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(context->'independent_pages', '[]'::jsonb)) AS elem WHERE jsonb_typeof(elem->0) = 'string') THEN jsonb_strip_nulls(jsonb_build_object('independent_pages', (SELECT jsonb_agg(elem) FROM (SELECT DISTINCT elem FROM (SELECT elem FROM jsonb_array_elements(COALESCE(context->'independent_pages', '[]'::jsonb)) AS elem WHERE jsonb_typeof(elem->0) <> 'string' UNION ALL SELECT elem FROM jsonb_array_elements(COALESCE(?::jsonb->'independent_pages', '[]'::jsonb)) AS elem) AS merged) AS dedup))) ELSE jsonb_strip_nulls(jsonb_build_object('independent_pages', context->'independent_pages', 'unresolved_independent_pages', context->'unresolved_independent_pages')) END)".to_owned(),
 				vec![
-					Expr::value(context.clone()).into(),
-					Expr::value(context).into(),
+					Expr::value(context_json.clone()).into(),
+					Expr::value(context_json.clone()).into(),
+					Expr::value(context_json).into(),
 				],
-			)
-		} else {
-			Expr::value(context).into()
+			),
+			(true, false) => SimpleExpr::CustomWithExpr(
+				"((CASE WHEN context->'final_settlement' IS NULL THEN ?::jsonb ELSE jsonb_set(?::jsonb, '{final_settlement}', context->'final_settlement', true) END - 'independent_pages' - 'unresolved_independent_pages') || jsonb_strip_nulls(jsonb_build_object('independent_pages', context->'independent_pages', 'unresolved_independent_pages', context->'unresolved_independent_pages')))".to_owned(),
+				vec![
+					Expr::value(context_json.clone()).into(),
+					Expr::value(context_json).into(),
+				],
+			),
+			(false, true) => SimpleExpr::CustomWithExpr(
+				"((?::jsonb - 'independent_pages' - 'unresolved_independent_pages') || CASE WHEN (jsonb_typeof(context->'unresolved_independent_pages') = 'array' AND jsonb_array_length(context->'unresolved_independent_pages') > 0) OR EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(context->'independent_pages', '[]'::jsonb)) AS elem WHERE jsonb_typeof(elem->0) = 'string') THEN jsonb_strip_nulls(jsonb_build_object('independent_pages', (SELECT jsonb_agg(elem) FROM (SELECT DISTINCT elem FROM (SELECT elem FROM jsonb_array_elements(COALESCE(context->'independent_pages', '[]'::jsonb)) AS elem WHERE jsonb_typeof(elem->0) <> 'string' UNION ALL SELECT elem FROM jsonb_array_elements(COALESCE(?::jsonb->'independent_pages', '[]'::jsonb)) AS elem) AS merged) AS dedup))) ELSE jsonb_strip_nulls(jsonb_build_object('independent_pages', context->'independent_pages', 'unresolved_independent_pages', context->'unresolved_independent_pages')) END)".to_owned(),
+				vec![
+					Expr::value(context_json.clone()).into(),
+					Expr::value(context_json).into(),
+				],
+			),
+			(false, false) => SimpleExpr::CustomWithExpr(
+				"((?::jsonb - 'independent_pages' - 'unresolved_independent_pages') || jsonb_strip_nulls(jsonb_build_object('independent_pages', context->'independent_pages', 'unresolved_independent_pages', context->'unresolved_independent_pages')))".to_owned(),
+				vec![Expr::value(context_json).into()],
+			),
 		};
-		// A gateway Pause or a Resume can commit after the worker read pending.
-		// Keep the control-owned Egress flag from the locked row in either case.
+		// A gateway Pause, Work Queue Judgment Hold fence, or Resume can commit
+		// after the worker read pending. Keep control-owned recovery flags from
+		// the locked row in either case.
 		let mut update = Query::update();
 		update
 			.value_expr(Alias::new("context"), context)
 			.value_expr(
 				Alias::new("pending"),
 				SimpleExpr::CustomWithExpr(
-					"(CASE WHEN pending #>> '{recovery,egress_budget_paused}' = 'true' THEN jsonb_set(?::jsonb, '{recovery,egress_budget_paused}', 'true'::jsonb, true) ELSE ?::jsonb #- '{recovery,egress_budget_paused}' END)".to_owned(),
+					"(CASE WHEN pending #>> '{recovery,queue_hold_fenced}' = 'true' THEN jsonb_set(CASE WHEN pending #>> '{recovery,egress_budget_paused}' = 'true' THEN jsonb_set(?::jsonb, '{recovery,egress_budget_paused}', 'true'::jsonb, true) ELSE ?::jsonb #- '{recovery,egress_budget_paused}' END, '{recovery,queue_hold_fenced}', 'true'::jsonb, true) ELSE (CASE WHEN pending #>> '{recovery,egress_budget_paused}' = 'true' THEN jsonb_set(?::jsonb, '{recovery,egress_budget_paused}', 'true'::jsonb, true) ELSE ?::jsonb #- '{recovery,egress_budget_paused}' END) #- '{recovery,queue_hold_fenced}' END)".to_owned(),
 					vec![
+						Expr::value(pending.clone()).into(),
+						Expr::value(pending.clone()).into(),
 						Expr::value(pending.clone()).into(),
 						Expr::value(pending).into(),
 					],
@@ -5230,6 +5625,11 @@ impl Store {
 						Expr::value(effects.allow_cancelled)
 							.or(Expr::col("control").ne(Expr::value("CANCELLED"))),
 					),
+				RunFence::TeamWait(revision) => Expr::col("lease_owner")
+					.is_null()
+					.and(Expr::col("revision").eq(Expr::value(revision)))
+					.and(Expr::col("phase").eq(Expr::value(RunPhase::Waiting.as_str())))
+					.and(Expr::col("control").ne(Expr::value("CANCELLED"))),
 				// Settle Wait: no worker holds the Run, and only the Card
 				// Writer ends it, fenced by WaitingState::Settle.request_id.
 				RunFence::Settle(request_id) => {
@@ -5251,6 +5651,10 @@ impl Store {
 						.and(wait("request_id").eq(Expr::value(request_id.to_string())))
 				}
 			});
+		// Fence duplicate continuations even if both carry the same live worker token.
+		if effects.event_kind == aidash_domain::run_state::RunEventKind::GoalCheckpoint {
+			update.and_where(Expr::col("revision").eq(Expr::value(run.revision)));
+		}
 		let saved: Option<Run> = match end {
 			Some(end) => {
 				let ending = Ending {
@@ -5351,7 +5755,6 @@ impl Store {
 		}
 		if effects.close_terminal_resources {
 			super::subnodes::lock_for_end(tx, saved.id).await?;
-			InferenceUsage::abandon_at_end(tx.as_mut(), saved.id).await?;
 			HumanRequestRecord::close_for_run(tx.as_mut(), saved.id).await?;
 			crate::authorization::execution::conductor::journal::record_run_ended_in(
 				&mut **tx,
@@ -5370,11 +5773,6 @@ impl Store {
 		}
 		if effects.detach_outages {
 			super::outages::detach(tx.as_mut(), saved.id).await?;
-		}
-		if effects.accept_sources
-			&& let Some(worker) = worker
-		{
-			super::source_delivery::accept(self, tx, &saved, worker).await?;
 		}
 		super::context_journal::append(tx, run.id, &safe_context, saved.phase().is_terminal())
 			.await?;
@@ -5401,7 +5799,7 @@ impl Store {
 			InferenceCloseEffect::Keep => Vec::new(),
 		};
 		let mut data = json!({"run_id":saved.id,"task_id":saved.task_id,"thread_id":saved.thread_id,"agent_id":saved.agent_id,"phase":saved.phase(),"step":saved.step,"causes":saved.causes.listed(),"context_usage":saved.context.usage});
-		if worker.is_none() {
+		if matches!(fence, RunFence::Settle(_)) {
 			data["settled_by"] = json!("card_writer");
 		}
 		match effects.event_payload {
@@ -5421,18 +5819,15 @@ impl Store {
 			}
 			EventPayload::None => {}
 		}
-		if effects.close_terminal_resources {
-			if effects.cancel_subnodes {
-				self.subnode_control_in(
-					tx,
-					saved.id,
-					RunControlAction::Cancel,
-					ControlSource::System,
-					Some("creator_cancelled"),
-				)
-				.await?;
-			}
-			self.close_plugin_sessions_soon(saved.id);
+		if effects.close_terminal_resources && effects.cancel_subnodes {
+			self.subnode_control_in(
+				tx,
+				saved.id,
+				RunControlAction::Cancel,
+				ControlSource::System,
+				Some("creator_cancelled"),
+			)
+			.await?;
 		}
 		self.run_event(
 			tx,
@@ -5463,6 +5858,7 @@ impl Store {
 	}
 	pub(crate) async fn outage_turn(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run: Uuid,
 		outage_id: &str,
@@ -5473,12 +5869,84 @@ impl Store {
 		let values = reinhardt::db::orm::execution::convert_values(values);
 		let row = self
 			.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				Ok(tx.fetch_optional(&sql, values).await?)
 			})
 			.await?;
 		super::outages::turn(row, run, now)
 	}
+	/// A previous worker obtained a response but could not commit acceptance.
+	/// A sweep may have closed its display stream as lease_lost. Neither that
+	/// bookkeeping nor a database retry authorizes another charge (ADR 0233).
+	pub(super) async fn hold_unaccepted_response(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		worker: Uuid,
+		attempt: Uuid,
+		included: i64,
+	) -> Result<bool> {
+		use aidash_application::recovery::Pause;
+		let scope = self.run_tenancy_with(outside, run.id).await?;
+		let safe_to_retry = self
+			.pool
+			.scoped_with(outside, &scope, async |tx| {
+				if InputRecord::newer_than(tx.as_mut(), run.id, included).await? {
+					return Ok(true);
+				}
+				// A replacement lease can turn dispatched usage into unknown
+				// before the original worker reports its bill. Require affirmative
+				// evidence that this attempt no longer needs response settlement.
+				let released = Query::select()
+					.expr(Expr::value(1_i64))
+					.from("inference_usage")
+					.inner_join(
+						"inference_attempts",
+						Expr::col(("inference_attempts", "id"))
+							.equals(("inference_usage", "attempt_id")),
+					)
+					.and_where(Expr::col(("inference_usage", "run_id")).eq(Expr::value(run.id)))
+					.and_where(
+						Expr::col(("inference_usage", "attempt_id")).eq(Expr::value(attempt)),
+					)
+					.and_where(Expr::col(("inference_usage", "purpose")).eq("main"))
+					.and_where(
+						Expr::col(("inference_usage", "outcome"))
+							.eq("rejected")
+							.or(Expr::col(("inference_attempts", "outcome")).eq("discarded"))
+							.or(Expr::col(("inference_attempts", "outcome"))
+								.eq("interrupted")
+								.and(Expr::col(("inference_attempts", "reason")).ne("lease_lost"))),
+					)
+					.to_owned();
+				crate::database::native::query_scalar::<bool>(
+					&Query::select()
+						.expr(Expr::exists(released))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_one(tx.as_mut())
+				.await
+			})
+			.await?;
+		if safe_to_retry {
+			return Ok(false);
+		}
+		let pause = Pause::OperatorNeeded;
+		// Consume the fence only when the Intervention commits under the new lease.
+		// An explicit Resume can then authorize another attempt.
+		let reason = "A model request has no saved response. Check its usage before resuming, as another request may incur a second charge.";
+		self.pause_for_execution_reason(
+			run,
+			worker,
+			reason,
+			(pause.kind(), pause.event()),
+			None,
+			Some(PauseAction::UnacceptedResponse),
+		)
+		.await?;
+		Ok(true)
+	}
+
 	pub(crate) async fn pause_for_execution(
 		&self,
 		run: impl Into<RunMetadata>,
@@ -5706,6 +6174,8 @@ tx.as_mut(),
 				.await?
 				.ok_or_else(|| Error::Conflict("task unavailable".into()))?;
 				super::task_pods::stint::park_pending(tx, &task).await?;
+				super::completion_reviews::retire_for_run(tx.as_mut(), run_id, "Run cancelled")
+					.await?;
 				settlement::failed(
 					&store,
 					tx,
@@ -5805,7 +6275,6 @@ tx.as_mut(),
 			}
 			crate::apps::execution::models::RunLease::release(tx.as_mut(), run.id, worker).await?;
 		};
-		InferenceUsage::abandon_at_end(tx.as_mut(), run.id).await?;
 		let wakes = super::interventions::transition(
 			&mut **tx,
 			run.id,
@@ -5865,27 +6334,31 @@ tx.as_mut(),
 		Ok(())
 	}
 
+	/// Call only after releasing the step lease or committing the control write.
+	/// Export browser state first (ADR 0164). The stdio stop ends every MCP
+	/// session for the Run, including the browser supervisor.
+	pub(crate) async fn close_run_sessions(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: Uuid,
+	) {
+		use aidash_application::ports::tools::PluginSessions;
+		self.browser_sessions.close(outside, run).await;
+		self.plugin_sessions.close(outside, run).await;
+		self.stdio_sessions.close(outside, run).await;
+	}
+
 	/// Ends the Run's MCP sessions with its plugin servers without making the caller wait for
 	/// them. A Run that pauses, fails, expires or is cancelled may not reach the harness's close, and
 	/// a session closed too early reopens on the next call.
 	fn close_plugin_sessions_soon(&self, run: Uuid) {
-		let sessions = self.plugin_sessions.clone();
-		let stdio = self.stdio_sessions.clone();
-		let browser = self.browser_sessions.clone();
+		let store = self.clone();
 		let _ = crate::database::provider_io::spawn_detached_under(
 			self.run_drains.service_slot("plugin_session_close"),
 			async move {
 				let _ = crate::database::provider_io::try_isolated_root(move |outside| {
 					Box::pin(async move {
-						// The browser first: the stdio close stops every Runner MCP session, the browser's too.
-						browser.close(outside, run).await;
-						aidash_application::ports::tools::PluginSessions::close(
-							sessions.as_ref(),
-							outside,
-							run,
-						)
-						.await;
-						stdio.close(outside, run).await;
+						store.close_run_sessions(outside, run).await;
 					})
 				})
 				.await;
@@ -6130,8 +6603,7 @@ tx.as_mut(),
 			)?;
 		}
 		let control = action.control();
-		let mut resumed_pending = None;
-		let mut semantic_retry = None;
+		let mut resume = aidash_domain::run_state::ResumeUpdate::default();
 		if action == RunControlAction::Resume {
 			let raw_row = {
 				let mut run_query = reinhardt::query::Query::select();
@@ -6150,14 +6622,25 @@ tx.as_mut(),
 				.await?
 			};
 			let raw: RawRun = crate::database::Record::decode(&raw_row)?;
-			resumed_pending = raw.resumed_pending_with_recompaction(manual_recompaction)?;
-			if manual_recompaction.is_some() && resumed_pending.is_none() {
+			resume = raw.resume_update(manual_recompaction)?;
+			if manual_recompaction.is_some() && resume.pending.is_none() {
 				return Err(Error::Conflict(
 					"run is not paused for manual recompaction".into(),
 				));
 			}
-			semantic_retry = raw.manual_semantic_retry()?;
 		}
+		use aidash_domain::run_state::ResumeWait;
+		let causes = match resume.wait {
+			ResumeWait::Clear => Expr::cust("causes - 'current_wait'").into(),
+			ResumeWait::Restore(wait) => SimpleExpr::CustomWithExpr(
+				"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".to_owned(),
+				vec![Expr::value(serde_json::to_value(wait)?).into()],
+			),
+			ResumeWait::Keep if control == RunControl::Paused => Expr::cust(
+				"CASE WHEN causes->'current_wait'->>'kind' = 'identity_status' THEN causes - 'current_wait' ELSE causes END",
+			).into(),
+			ResumeWait::Keep => Expr::col(Alias::new("causes")).into(),
+		};
 		// Control-plane updates are emitted by upgraded code and must remain
 		// available while a pre-upgrade worker lease is fenced by run_inputs.
 		crate::database::native::query_scalar::<String>(
@@ -6174,13 +6657,11 @@ tx.as_mut(),
 			vec![crate::database::lock_order::LockKey::Uuid(id)],
 			crate::database::lock_order::LockMode::NoKeyUpdate,
 			|update| {
-				update.value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(COALESCE(?::jsonb, pending))".to_owned(), vec![Expr::value(resumed_pending.clone()).into()],
+				update.value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(COALESCE(?::jsonb, pending))".to_owned(), vec![Expr::value(resume.pending).into()],
 						),
 					).value_expr(reinhardt::query::Alias::new("control"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(control.as_str()).into()],
 						),
-					).value_expr(reinhardt::query::Alias::new("causes"), SimpleExpr::CustomWithExpr("(CASE WHEN ?::jsonb IS NOT NULL OR (? = 'PAUSED' AND causes->'current_wait'->>'kind' = 'identity_status') THEN causes - 'current_wait' ELSE causes END)".to_owned(), vec![Expr::value(resumed_pending).into(), Expr::value(control.as_str()).into(),
-							],
-						),
+					).value_expr(reinhardt::query::Alias::new("causes"), causes,
 					).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1"),
 					).value_expr(reinhardt::query::Alias::new("control_revision"), reinhardt::query::Expr::cust("control_revision + 1"),
 					).value_expr(reinhardt::query::Alias::new("control_source"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(source.as_str()).into()],
@@ -6240,7 +6721,7 @@ tx.as_mut(),
 		}
 		let thread =
 			(r.metadata.is_local(self.deployment.as_str())).then_some(r.metadata.thread_id);
-		if let Some(reason) = semantic_retry {
+		if let Some(reason) = resume.semantic_retry {
 			// An authorized manual retry of a semantic pause opens the Run's next
 			// Retry Cycle, so its memory operations get a fresh retry ledger while
 			// keeping their operation IDs and durable budgets (ADR 0057).
@@ -6297,6 +6778,141 @@ tx.as_mut(),
 		Ok((r.inspect(), wakes))
 	}
 
+	/// Durably pause an active, unleased waiting sibling Run (`TaskWait`/`Timer`)
+	/// under an already-held `NoKeyUpdate` lock before `JudgmentHold` releases
+	/// the item's Work Queue slot (ADR 0238 acceptance #8, ADR 0231).
+	pub(crate) async fn fence_image_hold_sibling_in(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+		detail: &str,
+	) -> Result<super::interventions::PostCommitWakes> {
+		crate::database::native::query_scalar::<String>(
+			&reinhardt::query::Query::select()
+				.expr(reinhardt::query::Expr::cust(
+					"set_config('aidash.input_ledger_worker', 'true', true)",
+				))
+				.to_string(reinhardt::query::PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *tx)
+		.await?;
+		let current_wait = serde_json::to_value(aidash_domain::run_state::CurrentWait {
+			kind: aidash_domain::run_state::WaitKind::Person,
+			detail: detail.to_owned(),
+		})?;
+		let row = crate::database::lock_order::execute_update_returning_optional(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			|update| {
+				update
+					.value(Alias::new("control"), "PAUSED")
+					.value(Alias::new("control_source"), ControlSource::System.as_str())
+					.value_expr(
+						Alias::new("pending"),
+						Expr::cust(
+							"jsonb_set(COALESCE(pending, '{}'::jsonb), '{recovery}', COALESCE(pending->'recovery', '{}'::jsonb) || '{\"queue_hold_fenced\":true}'::jsonb, true)",
+						),
+					)
+					.value_expr(
+						Alias::new("causes"),
+						SimpleExpr::CustomWithExpr(
+							"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".to_owned(),
+							vec![Expr::value(current_wait).into()],
+						),
+					)
+					.value_expr(
+						Alias::new("revision"),
+						Expr::col("revision").add(Expr::value(1_i64)),
+					)
+					.value_expr(
+						Alias::new("control_revision"),
+						Expr::col("control_revision").add(Expr::value(1_i64)),
+					)
+					.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.and_where(Expr::col("phase").eq("WAITING"))
+					.and_where(Expr::col("control").eq("ACTIVE"))
+					.and_where(Expr::col("lease_owner").is_null())
+					.returning_all();
+			},
+		)
+		.await?
+		.ok_or_else(|| {
+			Error::Conflict("waiting sibling Run changed before image-hold fence".into())
+		})?;
+		let saved: Run = crate::database::Record::decode(&row)?;
+		let wakes = super::interventions::transition(
+			&mut *tx,
+			id,
+			aidash_domain::intervention::Recovery::NeedsDecision(
+				aidash_domain::intervention::Kind::MediaRoute,
+			),
+			detail,
+		)
+		.await?;
+		super::outages::detach(&mut *tx, id).await?;
+		super::interventions::verify_wait_resolver(
+			&mut *tx,
+			&saved,
+			self.deployment.as_str(),
+			self.pool.dashboard_policy().is_some(),
+		)
+		.await?;
+		Ok(wakes)
+	}
+
+	/// Mark an already-paused Run of a held Work Queue attempt as
+	/// `queue_hold_fenced` under an already-held `NoKeyUpdate` lock so ordinary
+	/// Run `Resume` cannot reactivate it without item readmission / migration.
+	pub(crate) async fn mark_image_hold_fenced_in(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+	) -> Result<()> {
+		crate::database::native::query_scalar::<String>(
+			&reinhardt::query::Query::select()
+				.expr(reinhardt::query::Expr::cust(
+					"set_config('aidash.input_ledger_worker', 'true', true)",
+				))
+				.to_string(reinhardt::query::PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *tx)
+		.await?;
+		let changed = crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(
+						Alias::new("pending"),
+						Expr::cust(
+							"jsonb_set(COALESCE(pending, '{}'::jsonb), '{recovery}', COALESCE(pending->'recovery', '{}'::jsonb) || '{\"queue_hold_fenced\":true}'::jsonb, true)",
+						),
+					)
+					.value_expr(
+						Alias::new("revision"),
+						Expr::col("revision").add(Expr::value(1_i64)),
+					)
+					.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.and_where(Expr::col("control").eq("PAUSED"))
+					.and_where(Expr::col("lease_owner").is_null());
+			},
+		)
+		.await?;
+		if changed != 1 {
+			return Err(Error::Conflict(
+				"paused Run changed before image-hold fence".into(),
+			));
+		}
+		Ok(())
+	}
+
 	/// Run the cascade in the creator's transaction after locking the creator.
 	pub(crate) async fn subnode_control_in(
 		&self,
@@ -6320,6 +6936,24 @@ tx.as_mut(),
 		.map_err(Into::into)
 	}
 
+	async fn local_human_request_in(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		run: &Run,
+		kind: &str,
+		prompt: &str,
+		key: &str,
+	) -> Result<HumanRequest> {
+		// The Run comes before its Subnode (ADR 0256), but an ended Subnode
+		// refuses as Forbidden ahead of the Run's own end.
+		let active = HumanRequestRecord::require_active_run(&mut *tx, run.id).await;
+		if matches!(&active, Ok(()) | Err(Error::Conflict(_))) {
+			super::subnodes::require_writable(&mut *tx, run.thread_id).await?;
+		}
+		active?;
+		self.human_request_in(&mut *tx, run, kind, prompt, key)
+			.await
+	}
 	pub async fn human_request(
 		&self,
 		scope: &TenancyScope,
@@ -6339,16 +6973,8 @@ tx.as_mut(),
 				store
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
-						// The Run comes before its Subnode (ADR 0256), but an ended Subnode
-						// refuses as Forbidden ahead of the Run's own end.
-						let active =
-							HumanRequestRecord::require_active_run(tx.as_mut(), run.id).await;
-						if matches!(&active, Ok(()) | Err(Error::Conflict(_))) {
-							super::subnodes::require_writable(tx.as_mut(), run.thread_id).await?;
-						}
-						active?;
 						store
-							.human_request_in(tx.as_mut(), &run, &kind, &prompt, &key)
+							.local_human_request_in(tx.as_mut(), &run, &kind, &prompt, &key)
 							.await
 					})
 					.await
@@ -6411,6 +7037,82 @@ tx.as_mut(),
 		.await
 		.map_err(|_| Error::Conflict("node is draining".into()))?
 		.value
+	}
+
+	/// This request also transfers responsibility for completion to the
+	/// worker. Keep recognizing it after the answer, until the Task ends.
+	pub(crate) async fn member_review(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+	) -> Result<Option<Uuid>> {
+		use reinhardt::db::orm::Model as _;
+		Ok(HumanRequestRecord::objects()
+			.filter(
+				HumanRequestRecord::field_request_key().eq(format!("team-settled:{run}:children")),
+			)
+			.all_with_executor(tx)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?
+			.pop()
+			.filter(|row| row.run_id() == run)
+			.map(|row| row.id))
+	}
+
+	fn install_member_review(run: &mut Run, request_id: Uuid) {
+		let RunState::Waiting(wait) = &mut run.state else {
+			return;
+		};
+		let WaitingState::TaskWait { resume, .. } = wait.as_mut() else {
+			return;
+		};
+		// The action is already committed. Supply a wake receipt so the
+		// suspended tool adopts its invocation instead of parking again.
+		if let ResumeState::ToolCall(tool) = resume {
+			tool.wait_result = Some(json!({"reason":"human_answer","changes":[],"has_more":false}));
+		}
+		**wait = WaitingState::Human {
+			request_id,
+			answer_by: None,
+			resume: resume.clone(),
+		};
+		run.recovery.team_wait = false;
+		run.recovery.team_tasks.clear();
+		run.recovery.wait_continuation = None;
+	}
+
+	pub(crate) async fn request_member_review(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		task: Uuid,
+		id: Uuid,
+	) -> Result<()> {
+		let mut run = InputRecord::late_run(&mut **tx, id).await?;
+		if run.task_id != task || run.phase().is_terminal() || run.control == RunControl::Cancelled
+		{
+			return Ok(());
+		}
+		let request = self.human_request_in(
+			&mut **tx, &run, "INFORMATION_REQUEST",
+			"Please review the subtasks before this Task can finish. Assign or resolve any outstanding work, then answer this request to continue, or cancel the parent Task.",
+			&format!("team-settled:{id}:children"),
+		).await?;
+		if run.lease_owner.is_none()
+			&& run.recovery.team_wait
+			&& matches!(&run.state, RunState::Waiting(w) if matches!(**w, WaitingState::TaskWait { .. }))
+		{
+			RunRecord::worker_context(tx.as_mut()).await?;
+			Self::install_member_review(&mut run, request.id);
+			let (_, _, wakes) = self
+				.save_run_fenced(
+					tx,
+					&run,
+					RunFence::TeamWait(run.revision),
+					aidash_domain::run_state::RunEventKind::Waiting,
+				)
+				.await?;
+			wakes.defer_to_sweep();
+		}
+		Ok(())
 	}
 
 	pub(crate) async fn human_request_in(
@@ -7069,15 +7771,15 @@ tx.as_mut(),
 		input: &Value,
 		replay_safe: bool,
 	) -> Result<(Invocation, bool)> {
-		let created = {
+		let inserted: Option<Invocation> = {
 			let query_bind_1 = key;
 			let query_bind_2 = run.id;
 			let query_bind_3 = tool;
 			let query_bind_4 = input;
 			let query_bind_5 = replay_safe;
-			crate::database::native::query(&format!(
-				"{} ON CONFLICT DO NOTHING",
-				reinhardt::query::Query::insert()
+			crate::database::native::query_as(
+				// orm-query-exception: Return the row only when the idempotency key is new.
+				&reinhardt::query::Query::insert()
 					.into_table(reinhardt::query::Alias::new("invocations"))
 					.columns([
 						reinhardt::query::Alias::new("idempotency_key"),
@@ -7090,45 +7792,34 @@ tx.as_mut(),
 					])
 					.from_subquery(
 						reinhardt::query::Query::select()
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()]
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_2.to_owned()).into()]
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_3.to_owned()).into()]
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_4.to_owned()).into()]
-							))
+							.expr(Expr::value(query_bind_1.to_owned()))
+							.expr(Expr::value(query_bind_2.to_owned()))
+							.expr(Expr::value(query_bind_3.to_owned()))
+							.expr(Expr::value(query_bind_4.to_owned()))
 							.expr(reinhardt::query::Expr::cust("'STARTED'"))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_5.to_owned()).into()]
-							))
+							.expr(Expr::value(query_bind_5.to_owned()))
 							.expr(crate::database::scope::tenant_of(
 								"task_executions",
 								"id",
-								run.id
+								run.id,
 							))
-							.to_owned()
+							.to_owned(),
 					)
-					.to_owned()
-					.to_string(reinhardt::query::PostgresQueryBuilder)
-			))
-			.execute(&mut *tx)
+					.on_conflict(OnConflict::new().do_nothing())
+					.returning_all()
+					.to_string(reinhardt::query::PostgresQueryBuilder),
+			)
+			.fetch_optional(&mut *tx)
 			.await?
-		}
-		.rows_affected()
-			== 1;
-		let mut invocation: Invocation = {
+		};
+		let created = inserted.is_some();
+		let mut invocation = if let Some(row) = inserted {
+			row
+		} else {
+			// A concurrent winner may only be visible to a new statement.
 			let query_bind_1 = key;
 			crate::database::native::query_as(
+				// orm-query-exception: Read the journal entry on the caller's native transaction.
 				&reinhardt::query::Query::select()
 					.expr(reinhardt::query::SimpleExpr::from(
 						reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
@@ -7492,11 +8183,13 @@ tx.as_mut(),
 				store
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
-						if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
+						let Some(leased) =
+							RunRecord::hold_usage_run(tx.as_mut(), run.id, worker).await?
+						else {
 							return Err(Error::Conflict(
 								"worker lease lost before dispatching inference".into(),
 							));
-						}
+						};
 						// Every model call passes the Budgets that cover its Run (#1012).
 						let (gate, _) = crate::apps::identity::repositories::budgets::gate(
 							tx.as_mut(),
@@ -7505,7 +8198,7 @@ tx.as_mut(),
 						)
 						.await?;
 						crate::apps::identity::repositories::budgets::admit(gate)?;
-						InferenceUsage::dispatch(tx.as_mut(), run.id, &dispatch).await
+						InferenceUsage::dispatch(tx.as_mut(), leased, &dispatch).await
 					})
 					.await
 			})
@@ -8027,22 +8720,10 @@ tx.as_mut(),
 						])
 						.from_subquery(
 							reinhardt::query::Query::select()
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_2.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_3.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_4.to_owned()).into()],
-								))
+								.expr(Expr::value(query_bind_1.to_owned()))
+								.expr(Expr::value(query_bind_2.to_owned()))
+								.expr(Expr::value(query_bind_3.to_owned()))
+								.expr(Expr::value(query_bind_4.to_owned()))
 								.expr(if terminal {
 									reinhardt::query::Expr::cust("NULL")
 								} else {
@@ -8263,6 +8944,7 @@ tx.as_mut(),
 	}
 	pub(crate) async fn run_message_has_media(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		message_ids: &[Uuid],
 	) -> Result<bool> {
@@ -8293,7 +8975,7 @@ tx.as_mut(),
 					.limit(1)
 					.to_string(reinhardt::query::PostgresQueryBuilder),
 			)
-			.scalar_optional(self.pool.in_scope(scope))
+			.scalar_optional(self.pool.in_scope_with(outside, scope))
 			.await?
 		};
 		Ok(id.is_some())
@@ -8330,6 +9012,7 @@ use reinhardt::query::{ArrayType, Value as SqlValue};
 
 #[derive(Clone)]
 enum PauseAction<'a> {
+	UnacceptedResponse,
 	Refusal(&'a aidash_domain::tool::AuthorityRefusal),
 	ContextRetry(ContextRetryIntervention),
 }
@@ -8569,10 +9252,11 @@ impl Store {
 		mut recovery_reason: Option<Value>,
 		action: Option<PauseAction<'_>>,
 	) -> Result<()> {
+		let unaccepted = matches!(action, Some(PauseAction::UnacceptedResponse));
 		let (refusal, context_retry) = match action {
 			Some(PauseAction::Refusal(refusal)) => (Some(refusal.clone()), None),
 			Some(PauseAction::ContextRetry(details)) => (None, Some(details)),
-			None => (None, None),
+			Some(PauseAction::UnacceptedResponse) | None => (None, None),
 		};
 		let store = self.clone();
 		let reason = reason.to_owned();
@@ -8658,6 +9342,12 @@ await? == "ACTIVE";
 		// Patch only the worker's diagnostics. Control and input processing
 		// may have changed unrelated pending fields since the worker read them.
 		let pending = match recovery_reason {
+			None if unaccepted => Expr::cust(concat!(
+				"CASE WHEN control = 'ACTIVE' THEN jsonb_set(",
+				"pending #- '{recovery,main_inference}' #- '{recovery,retry}', ",
+				"'{requires}', COALESCE(pending->'requires', '[]'::jsonb) - 'main_inference', true) ",
+				"ELSE pending END"
+			)).into(),
 			Some(fields) => SimpleExpr::CustomWithExpr(
 				"(CASE WHEN control='ACTIVE' THEN jsonb_set(pending, '{recovery}', COALESCE(pending->'recovery', '{}'::jsonb) || ?::jsonb, true) ELSE pending END)".to_owned(),
 				vec![Expr::value(fields).into()],
@@ -8677,7 +9367,6 @@ await? == "ACTIVE";
 		if changed == 0 {
 			return Err(Error::Conflict("worker lease lost".into()));
 		}
-		let mut intervention = intervention;
 		let (canonical_intervention_id, wake) = if active {
 			use aidash_domain::intervention::{Kind, Recovery};
 			// The status refresher only enumerates live dashboard origins. A
@@ -8864,30 +9553,12 @@ impl Store {
 					])
 					.from_subquery(
 						reinhardt::query::Query::select()
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_2.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_3.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_4.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_5.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_6.to_owned()).into()],
-							))
+							.expr(Expr::value(query_bind_1.to_owned()))
+							.expr(Expr::value(query_bind_2.to_owned()))
+							.expr(Expr::value(query_bind_3.to_owned()))
+							.expr(Expr::value(query_bind_4.to_owned()))
+							.expr(Expr::value(query_bind_5.to_owned()))
+							.expr(Expr::value(query_bind_6.to_owned()))
 							.expr(crate::database::scope::tenant_of(
 								"task_executions",
 								"id",

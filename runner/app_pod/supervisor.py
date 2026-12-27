@@ -43,6 +43,8 @@ TERMINATE_GRACE_SECONDS = 0.5
 HEALTH_TIMEOUT_SECONDS = 90.0
 # An idle connection must not hold up the end of the Pod for longer.
 CLIENT_TIMEOUT_SECONDS = 30.0
+# Accommodates the maximum 600s wait supported by `runAgent` in the App API.
+PROXY_TIMEOUT_SECONDS = 610.0
 
 
 HOP_BY_HOP_HEADERS = frozenset(
@@ -386,7 +388,7 @@ def make_handler(runtime: AppPodRuntime) -> type[BaseHTTPRequestHandler]:
 
             conn: UnixHTTPConnection | None = None
             try:
-                conn = UnixHTTPConnection(runtime.sock_path, timeout=60.0)
+                conn = UnixHTTPConnection(runtime.sock_path, timeout=PROXY_TIMEOUT_SECONDS)
                 conn.request(
                     self.command,
                     self.path,

@@ -94,6 +94,11 @@ pub async fn accept<O: Send>(
 		"maximum_seconds": limits.maximum_seconds,
 		"revision": scope.area().revision,
 	});
+	// Persist the hint with the admitted operation. Old operations replay
+	// without it and keep their original command identity.
+	if working_directory.starts_with("duties/") {
+		value["duty_thread_id"] = json!(run.thread_id);
+	}
 	value
 		.as_object_mut()
 		.expect("object literal")
@@ -133,6 +138,7 @@ pub fn command_request(operation: &PodOperation, context: &PodContext) -> Result
 		expected_session_id: serde_json::from_value(
 			operation.input["expected_session_id"].clone(),
 		)?,
+		duty_thread_id: serde_json::from_value(operation.input["duty_thread_id"].clone())?,
 		cwd: operation.input["working_directory"]
 			.as_str()
 			.map(str::to_owned),
@@ -562,7 +568,7 @@ async fn submit(
 	let request = command_request(operation, context)?;
 	// A withdrawal or cancel may have moved the row since it was read; such a
 	// row is never sent.
-	let current = repository.load(operation.id).await?;
+	let current = repository.load(outside, operation.id).await?;
 	if current.state != operation.state
 		|| current.result["dispatch_pending"] != true
 		|| current.run_finished
@@ -642,7 +648,7 @@ async fn submit(
 						"error".into(),
 						error_value(
 							"EXECUTION_UNVERIFIED",
-							"The Runner already holds this command under a different request, and its record could not be read; its effects are unknown. Inspect the Scratch Space before running it again.",
+							"The Runner already holds this command identity, and its record could not be read; its effects are unknown. Inspect the Scratch Space before running it again.",
 						),
 					);
 					("uncertain".into(), result)
@@ -693,7 +699,7 @@ async fn submit(
 							&result,
 						)
 						.await?;
-					current = repository.load(operation.id).await?;
+					current = repository.load(outside, operation.id).await?;
 				}
 				let started_at = current.result["admission_wait_since"]
 					.as_f64()
@@ -770,7 +776,7 @@ pub async fn drive(
 	repository: &dyn PodOperationRepository,
 	id: Uuid,
 ) -> Result<()> {
-	let operation = repository.load(id).await?;
+	let operation = repository.load(outside, id).await?;
 	if !active(&operation.state) {
 		if operation.run_cancelled
 			&& operation.result["left_running"].is_string()
@@ -823,7 +829,7 @@ pub async fn drive(
 		&& !operation.run_cancelled
 		&& !operation.admission_disabled
 		&& (operation.state == "prepared" || is_pre_dispatch_refused(&operation));
-	if operation.state == "prepared" && !repository.placement_ready(&operation).await? {
+	if operation.state == "prepared" && !repository.placement_ready(outside, &operation).await? {
 		return Ok(());
 	}
 	let context = match repository.context(outside, &operation).await {
@@ -831,7 +837,9 @@ pub async fn drive(
 			let busy = error
 				.placement_contention()
 				.expect("typed placement failure");
-			return repository.defer_placement(&operation, busy.space).await;
+			return repository
+				.defer_placement(outside, &operation, busy.space)
+				.await;
 		}
 		Ok(context) => context,
 		Err(Error::TaskPodCapacityPending(pending)) if defer_for_capacity => {
@@ -1065,14 +1073,24 @@ pub async fn drive(
 						code: ExecutionPodErrorCode::StaleGeneration,
 						..
 					} => stale_placement(outside, repository, &operation).await,
-					// The command is already admitted, so it is never refused here.
-					// Staging resumes on the next sweep, with a fresh job after a stall.
 					ExecutionPodError::Remote {
-						code:
-							ExecutionPodErrorCode::SpaceBaseStaging
-							| ExecutionPodErrorCode::SpaceBaseStagingStalled,
+						code: ExecutionPodErrorCode::SpaceBaseStaging,
 						..
 					} => Ok(()),
+					// A previous send may still arrive. Fence it before declaring no effects.
+					ExecutionPodError::Remote {
+						code: ExecutionPodErrorCode::SpaceBaseStagingStalled,
+						..
+					} => {
+						Box::pin(refuse_unsent(
+							outside,
+							repository,
+							&operation,
+							&context,
+							RefusalReason::Stalled,
+						))
+						.await
+					}
 					ExecutionPodError::Remote { code, message, .. }
 						if !matches!(code.wait_class(), WaitClass::Agent(_)) =>
 					{
@@ -1159,7 +1177,11 @@ pub async fn drive(
 					..
 				}) if dispatch_pending => {
 					Box::pin(refuse_unsent(
-						outside, repository, &operation, &context, stopping,
+						outside,
+						repository,
+						&operation,
+						&context,
+						RefusalReason::Missing { stopping },
 					))
 					.await
 				}
@@ -1191,8 +1213,12 @@ pub async fn drive(
 	}
 }
 
-/// A cancelled command whose send is unconfirmed and that the Runner does not
-/// hold. The Runner refuses its id, so a delayed send can never start it: then
+enum RefusalReason {
+	Missing { stopping: bool },
+	Stalled,
+}
+
+/// The Runner refuses the id, so a delayed send can never start it: then
 /// it never ran. If the Runner had accepted it meanwhile, its reported state
 /// is followed. Without an answer nothing is proven and it ends uncertain.
 async fn refuse_unsent(
@@ -1200,7 +1226,7 @@ async fn refuse_unsent(
 	repository: &dyn PodOperationRepository,
 	operation: &PodOperation,
 	context: &PodContext,
-	stopping: bool,
+	reason: RefusalReason,
 ) -> Result<()> {
 	let refusal = context
 		.runtime
@@ -1213,20 +1239,21 @@ async fn refuse_unsent(
 		.await;
 	match refusal {
 		Ok(refusal) if refusal.refused => {
-			let mut result = refused(
-				operation,
-				"CANCELLED",
-				"The command was cancelled before it started.",
-			);
-			result["termination_confirmed"] = json!(true);
-			repository
-				.save(
-					outside,
-					operation.id,
-					&operation.state,
+			let (state, code, message) = match reason {
+				RefusalReason::Missing { .. } => (
 					"cancelled",
-					&result,
-				)
+					"CANCELLED",
+					"The command was cancelled before it started.",
+				),
+				RefusalReason::Stalled => (
+					"failed",
+					"SPACE_BASE_STAGING_STALLED",
+					"The Space Base could not reach the Runner, so the command did not run. Submit it again.",
+				),
+			};
+			let result = refused(operation, code, message);
+			repository
+				.save_attempt(outside, operation, state, &result)
 				.await
 				.map(|_| ())
 		}
@@ -1238,11 +1265,11 @@ async fn refuse_unsent(
 				.await
 				.map_err(tool_error)?;
 			let (mut state, result) = observe(operation, &reply, now());
-			if stopping && active(&state) {
+			if matches!(reason, RefusalReason::Missing { stopping: true }) && active(&state) {
 				state = "cancelling".into();
 			}
 			repository
-				.save(outside, operation.id, &operation.state, &state, &result)
+				.save_attempt(outside, operation, &state, &result)
 				.await
 				.map(|_| ())
 		}
@@ -1250,6 +1277,7 @@ async fn refuse_unsent(
 			let mut result = operation.result.clone();
 			if let Some(object) = result.as_object_mut() {
 				object.remove("dispatch_pending");
+				object.remove("pod_admission_pending");
 				object.remove("runner_acknowledged");
 			}
 			result["termination_confirmed"] = json!(false);
@@ -1259,13 +1287,7 @@ async fn refuse_unsent(
 				"The command may not have reached the Runner, and a delayed send could still start it; its effects are unknown.",
 			);
 			repository
-				.save(
-					outside,
-					operation.id,
-					&operation.state,
-					"uncertain",
-					&result,
-				)
+				.save_attempt(outside, operation, "uncertain", &result)
 				.await
 				.map(|_| ())
 		}
@@ -1278,7 +1300,7 @@ pub async fn sweep(
 	outside: &mut crate::OutsideTx,
 	repository: &dyn PodOperationRepository,
 ) -> Result<()> {
-	for id in repository.pending().await? {
+	for id in repository.pending(outside).await? {
 		if let Err(error) = Box::pin(drive(outside, repository, id)).await {
 			tracing::warn!(%id, %error, "pod operation pending");
 			outside.continue_after(error)?;

@@ -1,3 +1,5 @@
+use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::test_root;
 use aidash_server::{
 	authorization::{Authorization, identity::Actor},
 	config::Config,
@@ -184,6 +186,9 @@ pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run,
 	if at_bound {
 		*started_at = now - aidash_domain::run_state::OUTAGE_BOUND;
 	}
+	let (started_at, cause) = (*started_at, cause.clone());
+	// The Run's row comes before its Outage in the lock order.
+	save_outage_wait(&mut tx, run).await;
 	let row = aidash_server::database::lock_order::query_one(
 		&mut *tx,
 		aidash_server::database::lock_order::LockResource::DependencyOutages,
@@ -221,8 +226,6 @@ pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run,
 	.await
 	.unwrap();
 	assert_eq!(updated.rows_affected(), 1);
-
-	save_outage_wait(&mut tx, run).await;
 	tx.commit().await.unwrap();
 }
 
@@ -904,10 +907,12 @@ pub async fn share(
 	manifest: &aidash_server::transactions::Manifest,
 	node: &str,
 ) -> aidash_server::transactions::Share {
-	let seed = aidash_server::transactions::coordinator::status(coordinator, manifest.id)
-		.await
-		.map(|status| status.seed)
-		.unwrap_or_else(|_| "5e".repeat(32));
+	let seed = aidash_server::database::test_root(async |outside| {
+		aidash_server::transactions::coordinator::status(outside, coordinator, manifest.id).await
+	})
+	.await
+	.map(|status| status.seed)
+	.unwrap_or_else(|_| "5e".repeat(32));
 	manifest.share(&seed, node).unwrap()
 }
 
@@ -1278,10 +1283,13 @@ async fn bootstrap_environment(
 	}
 	for (kind, id, config) in definitions {
 		let entry = json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"fixture"},"capabilities":[],"languages":["en"],"schema":{"type":"object"},"config":config});
-		f.registry
-			.register(&tenant, serde_json::from_value(entry).unwrap())
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			f.registry
+				.register(outside, &tenant, serde_json::from_value(entry).unwrap())
+				.await
+		})
+		.await
+		.unwrap();
 		approve(id).await;
 	}
 	// The first Subject Credential of a Tenant comes from the host, never from
@@ -1333,6 +1341,20 @@ pub async fn start_agent_on_node(
 	goal: Option<&str>,
 	agent: &str,
 ) -> Uuid {
+	start_agent_version_on_node(app, token, tenant, title, request, goal, (agent, "1.0.0")).await
+}
+
+/// [`start_agent_on_node`] for the version of an Agent that a test registered.
+#[allow(dead_code)]
+pub async fn start_agent_version_on_node(
+	app: &TestApplication,
+	token: &str,
+	tenant: &str,
+	title: &str,
+	request: &str,
+	goal: Option<&str>,
+	(agent, version): (&str, &str),
+) -> Uuid {
 	let node = aidash_domain::nodes::NodeName::derived(tenant);
 	let (status, opened) = post(
 		app,
@@ -1351,7 +1373,7 @@ pub async fn start_agent_on_node(
 		app,
 		token,
 		&format!("/api/tasks/{task_id}/claim"),
-		json!({"revision":task["revision"],"agent":{"id":agent,"version":"1.0.0"}}),
+		json!({"revision":task["revision"],"agent":{"id":agent,"version":version}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{claimed}");
@@ -1442,10 +1464,13 @@ pub async fn start_conducted_handoff(
 	goal: &str,
 ) -> aidash_server::authorization::services::execution::testing::ConductedHandoff {
 	let reference = fixture_topology(f, agent).await;
-	let Actor::Subject(identity) = (Authorization {
-		pool: f.store.pool.clone(),
+	let Actor::Subject(identity) = aidash_server::database::test_root(async |outside| {
+		(Authorization {
+			pool: f.store.pool.clone(),
+		})
+		.authenticate(outside, token)
+		.await
 	})
-	.authenticate(token)
 	.await
 	.unwrap() else {
 		panic!("the fixture token is not a subject");
@@ -1477,10 +1502,13 @@ pub async fn try_start_research_handoff(
 		},
 	)
 	.await;
-	let Actor::Subject(identity) = (Authorization {
-		pool: f.store.pool.clone(),
+	let Actor::Subject(identity) = aidash_server::database::test_root(async |outside| {
+		(Authorization {
+			pool: f.store.pool.clone(),
+		})
+		.authenticate(outside, token)
+		.await
 	})
-	.authenticate(token)
 	.await
 	.unwrap() else {
 		panic!("the fixture token is not a subject");
@@ -1540,10 +1568,13 @@ pub async fn fixture_topology(f: &Federation, agent: &EntityRef) -> EntityRef {
 	let playbook = aidash_domain::playbook::Playbook::from_topology(&team, "Fixture team");
 	let entry = json!({"id":reference.id,"version":reference.version,"kind":"playbook",
 		"name":{"en":reference.id},"description":{"en":"Fixture team"},"config":playbook});
-	f.registry
-		.register(&tenant, serde_json::from_value(entry).unwrap())
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(outside, &tenant, serde_json::from_value(entry).unwrap())
+			.await
+	})
+	.await
+	.unwrap();
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		Authorization {
 			pool: f.store.pool.clone(),
@@ -1593,10 +1624,13 @@ pub async fn bootstrap_conducted(
 		version: "1.0.0".into(),
 	});
 	let reference = fixture_topology(f, &agent).await;
-	let Actor::Subject(identity) = (Authorization {
-		pool: f.store.pool.clone(),
+	let Actor::Subject(identity) = aidash_server::database::test_root(async |outside| {
+		(Authorization {
+			pool: f.store.pool.clone(),
+		})
+		.authenticate(outside, &token)
+		.await
 	})
-	.authenticate(&token)
 	.await
 	.unwrap() else {
 		panic!("the fixture token is not a subject");
@@ -1749,7 +1783,11 @@ pub async fn native_store(database_url: &str, node: &str) -> Store {
 	let migrations = native_migrations().await;
 	postgres::apply_migrations(connection, &migrations).await;
 	owner.close().await;
-	let pool = sqlx::PgPool::connect(database_url).await.unwrap();
+	let pool = aidash_server::database::runtime::connect(database_url, 12)
+		.await
+		.unwrap()
+		.into_postgres()
+		.unwrap();
 	Store::from_pool(
 		pool,
 		aidash_domain::nodes::DeploymentId::parse(node).unwrap(),
@@ -1904,11 +1942,15 @@ pub fn execution_database(
 #[allow(dead_code)]
 pub async fn configure_webhook_store(f: &mut Federation) {
 	f.store.duty_webhook_secrets = Some(Arc::new(
-		aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
-			f.store.control_pool.clone(),
-			secrecy::SecretString::from("1f".repeat(32)),
-			Vec::new(),
-		)
+		test_root(async |outside| {
+			aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
+				outside,
+				f.store.control_pool.clone(),
+				secrecy::SecretString::from("1f".repeat(32)),
+				Vec::new(),
+			)
+			.await
+		})
 		.await
 		.unwrap(),
 	));
@@ -2027,6 +2069,82 @@ pub fn fixture_json_set(
 		"jsonb_set".into_iden(),
 		vec![source, path, Expr::value(value).into()],
 	)
+}
+
+/// Seed a leased Run with a live question, then let the real worker pause
+/// writer overlay it. Only the continuation is fixture data.
+#[allow(dead_code)] // Shared by binaries that do not exercise Run control.
+pub async fn pause_leased_question(
+	federation: &Federation,
+	run: &mut aidash_server::domain::Run,
+	token: Uuid,
+) {
+	use aidash_domain::run_state::WaitingState;
+	let home = aidash_server::federation::Home::new(federation.clone(), run.clone());
+	let question = home
+		.human_request(
+			"QUESTION",
+			"Proceed?",
+			&format!("{}:resume-question", run.id),
+		)
+		.await
+		.unwrap();
+	assert_eq!(question.run_id, run.id);
+	run.suspend(|resume| WaitingState::Human {
+		request_id: question.id,
+		answer_by: None,
+		resume,
+	})
+	.unwrap();
+	pause_leased_wait(&federation.store, run, token).await;
+}
+
+/// Seed a wait under the current lease, then overlay a real authority pause.
+/// Ordinary activation cannot claim a Run already waiting for failure delivery.
+#[allow(dead_code)]
+pub async fn pause_leased_wait(
+	store: &aidash_server::store::Store,
+	run: &aidash_server::domain::Run,
+	token: Uuid,
+) {
+	use aidash_application::{
+		ports::ExecutionRecoveryStore, recovery::Pause, tenancy::TEST_FIXTURE,
+	};
+	use aidash_server::{
+		apps::execution::repositories::RecoveryRepository,
+		database::lock_order::{self, LockKey, LockMode, LockResource},
+	};
+	use reinhardt::query::{Alias, Expr};
+	let pending = run.stored_pending().unwrap();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let changed = lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		LockResource::TaskExecutions,
+		vec![LockKey::Uuid(run.id)],
+		LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("phase"), run.phase().as_str())
+				.value(Alias::new("pending"), pending)
+				.value(
+					Alias::new("causes"),
+					serde_json::to_value(&run.causes).unwrap(),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("lease_owner").eq(Expr::value(token)));
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(changed, 1);
+	tx.commit().await.unwrap();
+	RecoveryRepository {
+		store: store.clone(),
+	}
+	.pause(run, token, "authority withdrawn", Pause::Authority, None)
+	.await
+	.unwrap();
 }
 
 #[allow(dead_code)]

@@ -8,19 +8,16 @@ import {
   TASKS_MAX,
   TEXT_MAX,
   chars,
-  decodePlaybook,
+  editablePlaybook,
   emptyPlaybook,
-  isBuiltinAgent,
-  missingAgents,
   openDuties,
   openSeats,
   playbookTopology,
   playbookViolations,
   agentMissingRows,
-  readPlaybookFile,
+  recommendedAgents,
   readPlaybookUpload,
   reviewDocument,
-  seatInstructions,
   violationText,
   violationsFromError,
 } from "../src/topology/playbook.ts";
@@ -65,7 +62,7 @@ const base = () => ({
   ],
 });
 test("the contract's example decodes and passes every check", () => {
-  const playbook = decodePlaybook(JSON.stringify(base()));
+  const playbook = editablePlaybook(JSON.parse(JSON.stringify(base())));
   assert.ok(playbook);
   assert.deepEqual(playbookViolations(playbook), []);
   assert.deepEqual(openSeats(playbook), [["write", "checker"]]);
@@ -81,7 +78,7 @@ test("editing a Node seat keeps its Agent selection in the team", () => {
     why: "Checks the result.",
   };
   value.tasks[0].topology.participants[1] = seat;
-  const playbook = decodePlaybook(JSON.stringify(value));
+  const playbook = editablePlaybook(value);
   assert.deepEqual(playbook.tasks[0].topology.participants[1], seat);
   assert.deepEqual(playbookViolations(playbook), []);
   assert.deepEqual(playbookTopology(playbook.tasks[0]).participants[1], {
@@ -307,7 +304,7 @@ test("the Graph View keeps the written Back Pass and Work Queue members", () => 
       completion_criteria: "A Skill",
     },
   ];
-  const doc = decodePlaybook(JSON.stringify(config));
+  const doc = editablePlaybook(config);
   const graph = playbookTopology(doc.tasks[0]);
   assert.deepEqual(graph.threads[0].back, thread.back);
   assert.deepEqual(graph.load_balancing[0].members, ["writer"]);
@@ -337,63 +334,18 @@ test("a Task without a team is refused", () => {
   );
 });
 
-test("a seat instruction is read per Task and seat", () => {
+test("recommended Agents preserve version choices and exclude non-agent seats", () => {
   const playbook = base();
-  playbook.tasks[0].topology.participants[0].instruction = "Keep page markers.";
-  assert.deepEqual(seatInstructions(playbook, "write"), {
-    writer: "Keep page markers.",
-  });
-  assert.deepEqual(seatInstructions(playbook, "missing"), {});
-});
-
-test("missing recommended Agents skip Built-in Agents and approved versions", () => {
-  assert.equal(isBuiltinAgent("aidash.researcher"), true);
-  assert.equal(isBuiltinAgent("aidash.researcher", "2.0.0"), false);
-  const playbook = base();
-  const registry = [
-    { id: "book-skill-writer", version: "1.0.0", kind: "agent" },
-  ];
-  assert.deepEqual(missingAgents(playbook, registry), []);
-  assert.deepEqual(missingAgents(playbook, []), ["book-skill-writer"]);
-  playbook.tasks[0].topology.participants[0].ref = "book-skill-writer@2.0.0";
-  assert.deepEqual(missingAgents(playbook, registry), [
-    "book-skill-writer@2.0.0",
-  ]);
-  playbook.tasks[0].topology.participants[0].ref = "book-skill-writer@latest";
-  assert.deepEqual(missingAgents(playbook, registry), []);
-  assert.deepEqual(
-    missingAgents(playbook, [{ ...registry[0], version: "1.0.0-rc.1" }]),
-    ["book-skill-writer@latest"],
+  playbook.tasks[0].topology.participants.push(
+    { id: "latest", kind: "agent", ref: "editor@latest" },
+    { id: "review", kind: "agent", ref: "checker@2.0.0" },
+    { id: "owner", kind: "person", ref: "alice" },
   );
-  playbook.tasks[0].topology.participants[0].ref = "aidash.researcher@latest";
-  assert.deepEqual(missingAgents(playbook, []), []);
-});
-
-test("a Playbook file is read, refused, or listed as missing Agents", () => {
-  const file = {
-    id: "books-to-skills",
-    version: "1.0.0",
-    name: { en: "Books to Skills" },
-    description: { en: "Turn books into Skills." },
-    config: base(),
-  };
-  const registry = [
-    { id: "book-skill-writer", version: "1.0.0", kind: "agent" },
-  ];
-  const ok = readPlaybookFile(JSON.stringify(file), registry);
-  assert.equal(ok.ok, true);
-  assert.deepEqual(ok.violations, []);
-  const missing = readPlaybookFile(JSON.stringify(file), []);
-  assert.equal(missing.ok, false);
-  assert.deepEqual(missing.problem, {
-    kind: "missing_agents",
-    agents: ["book-skill-writer"],
-  });
-  assert.equal(readPlaybookFile("not json", registry).ok, false);
-  const invalid = { ...file, config: { tasks: [] } };
-  const refused = readPlaybookFile(JSON.stringify(invalid), registry);
-  assert.equal(refused.ok, true);
-  assert.ok(refused.violations.length > 0);
+  assert.deepEqual(recommendedAgents(playbook), [
+    "book-skill-writer",
+    "checker@2.0.0",
+    "editor@latest",
+  ]);
 });
 
 test("the initial Open Seat accepts either kind of Agent", () => {
@@ -447,10 +399,15 @@ test("the browser pre-check reads a file and leaves missing Agents to the server
   assert.equal(upload.ok, true);
   assert.deepEqual(upload.violations, []);
   assert.equal(readPlaybookUpload("not json").ok, false);
-  const broken = { ...file, config: { ...base(), description: "" } };
-  const refused = readPlaybookUpload(JSON.stringify(broken));
-  assert.equal(refused.ok, true);
-  assert.ok(refused.violations.length > 0);
+  for (const [field, value] of [
+    ["description", ""],
+    ["tasks", []],
+  ]) {
+    const broken = { ...file, config: { ...base(), [field]: value } };
+    const refused = readPlaybookUpload(JSON.stringify(broken));
+    assert.equal(refused.ok, true);
+    assert.ok(refused.violations.some((v) => v.path === "/" + field));
+  }
 });
 
 function exported(config) {

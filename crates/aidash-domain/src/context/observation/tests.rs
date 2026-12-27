@@ -15,6 +15,7 @@ fn snapshot(rows: usize) -> ThreadSnapshot {
 			node: "brave-otter-k3m9q2xa".parse().unwrap(),
 			title: "\0".repeat(256),
 			created_by: "subject".into(),
+			completion_review: None,
 			revision: 1,
 			created_at: now,
 		},
@@ -74,6 +75,27 @@ fn an_ordinary_observation_has_no_unconfirmed_field() {
 	let value = project(&snapshot(2), 0, 2);
 	assert!(value.get("unconfirmed").is_none());
 	assert!(value.get("unconfirmed_note").is_none());
+}
+
+#[rstest::rstest]
+fn a_snapshot_cannot_assume_the_model_has_a_reader() {
+	let mut source = snapshot(1);
+	let prefix = "計".repeat(512);
+	source.tasks[0].description = format!("{prefix}尾");
+	source.messages[0].content = "The text says … [use workspace_read]".into();
+
+	let page = project(&source, 0, 1);
+
+	assert_eq!(
+		page["tasks"][0]["description_preview"],
+		format!("{prefix}… [truncated]")
+	);
+	assert_eq!(
+		page["messages"][0]["content_preview"],
+		source.messages[0].content
+	);
+	assert!(!page["details"].as_str().unwrap().contains("workspace_read"));
+	assert_eq!(source.tasks[0].description, format!("{prefix}尾"));
 }
 
 #[rstest::rstest]

@@ -18,9 +18,7 @@ impl Slot {
 	}
 	fn phase(self) -> ContextSourcePhase {
 		match self {
-			Self::ResidentSkills | Self::RegistrySkills | Self::Skills => {
-				ContextSourcePhase::Instructions
-			}
+			Self::ResidentSkills => ContextSourcePhase::Instructions,
 			Self::References => ContextSourcePhase::FixedData,
 			Self::ReferenceImages => ContextSourcePhase::BudgetedData,
 			Self::Observation => ContextSourcePhase::SnapshotData,
@@ -30,16 +28,13 @@ impl Slot {
 	fn cache(self) -> ContextSourceCache {
 		match self {
 			Self::ResidentSkills => ContextSourceCache::Boundary,
-			Self::Skills => ContextSourceCache::Revision,
 			Self::Semantic => ContextSourceCache::Retrieval,
 			_ => ContextSourceCache::None,
 		}
 	}
 	fn target(self) -> ContextSourceTarget {
 		match self {
-			Self::ResidentSkills | Self::RegistrySkills | Self::Skills => {
-				ContextSourceTarget::Instructions
-			}
+			Self::ResidentSkills => ContextSourceTarget::Instructions,
 			Self::References => ContextSourceTarget::Pinned("reference_documents".into()),
 			_ => ContextSourceTarget::Pinned(self.name().into()),
 		}
@@ -58,12 +53,10 @@ fn compile_context_source_plan(
 		.find(|definition| definition.identity == snapshot.agent)
 		.ok_or_else(|| aidash_application::Error::Invalid("snapshot lacks its Agent".into()))?;
 	let bindings: aidash_domain::registry::bindings::AgentBindings =
-		serde_json::from_value(agent.definition.config.clone())?;
-	let deferred = bindings.exposure_policy().budgets().is_some();
-	let mounted_skills = (local_authority || remote)
-		&& snapshot.bindings.iter().any(|binding| {
-			binding.excluded_reason.is_none() && binding.alias.as_deref() == Some("skill_list")
-		});
+		aidash_domain::registry::bindings::AgentBindings::from_stored(
+			agent.definition.config.clone(),
+		)?;
+	bindings.exposure_policy()?;
 	let plugin_skills = local_authority
 		&& snapshot
 			.agent_plugins
@@ -104,18 +97,12 @@ fn compile_context_source_plan(
 	// declared groups. Within each group the recorded binding order survives.
 	for slot in [
 		Slot::ResidentSkills,
-		Slot::RegistrySkills,
-		Slot::Skills,
 		Slot::References,
 		Slot::ReferenceImages,
 		Slot::Observation,
 		Slot::Semantic,
 	] {
-		if (matches!(slot, Slot::ResidentSkills) && !deferred)
-			|| (matches!(slot, Slot::ReferenceImages) && bindings.reference_embedding.is_none())
-			|| (matches!(slot, Slot::RegistrySkills | Slot::Skills) && deferred)
-			|| (matches!(slot, Slot::Skills) && !mounted_skills)
-		{
+		if (matches!(slot, Slot::ReferenceImages) && bindings.reference_embedding.is_none()) {
 			continue;
 		}
 		let admitted = snapshot
@@ -125,17 +112,10 @@ fn compile_context_source_plan(
 			.collect::<Vec<_>>();
 		// Plugin attachments are pinned outside Registry bindings. Their trusted
 		// Skill renderer still needs a lifecycle slot, even in a plugin-only Agent.
-		if admitted.is_empty()
-			&& !(plugin_skills && matches!(slot, Slot::ResidentSkills | Slot::Skills))
-		{
+		if admitted.is_empty() && !(plugin_skills && matches!(slot, Slot::ResidentSkills)) {
 			continue;
 		}
 		let refresh_each_step = admitted.iter().any(|binding| {
-			if matches!(slot, Slot::RegistrySkills)
-				&& aidash_domain::registry::rules::is_release_skill(&binding.definition)
-			{
-				return true;
-			}
 			binding
 				.definition
 				.config
@@ -199,8 +179,6 @@ impl Environment<'_> {
 		// crosses the application port into the Harness.
 		match plan.contribution_slot.as_str() {
 			"resident_skills" => Ok(Slot::ResidentSkills),
-			"registry_skills" => Ok(Slot::RegistrySkills),
-			"skills" => Ok(Slot::Skills),
 			"references" => Ok(Slot::References),
 			"reference_images" => Ok(Slot::ReferenceImages),
 			"thread" => Ok(Slot::Observation),
@@ -209,39 +187,6 @@ impl Environment<'_> {
 				"a planned context source has an unknown slot".into(),
 			)),
 		}
-	}
-
-	pub(super) async fn registry_skill_block(
-		&self,
-		run: &Run,
-		binding: &ResolvedBinding,
-	) -> Result<String> {
-		let entry = self
-			.catalog()
-			.get_for_run(run, &binding.identity.id, &binding.identity.version)
-			.await?;
-		let instructions = if aidash_domain::registry::rules::is_release_skill(&entry) {
-			let loaded = if let Some(authority) = self.authority.as_ref() {
-				authority
-					.guard
-					.authority()
-					.release_skill_loaded(run, binding)
-					.await?
-			} else {
-				false
-			};
-			if loaded {
-				self.catalog().skill_instructions(&entry)?
-			} else {
-				aidash_application::capabilities::skills::release_summary(&entry)
-			}
-		} else {
-			self.catalog().skill_instructions(&entry)?
-		};
-		Ok(format!(
-			"\nSkill {}@{}:\n{}",
-			binding.identity.id, binding.identity.version, instructions
-		))
 	}
 
 	pub(super) async fn native_context_payload(
@@ -259,27 +204,7 @@ impl Environment<'_> {
 					.map(|block| block.text.as_str())
 					.collect::<String>()
 			))),
-			Slot::RegistrySkills => {
-				async {
-					let mut text = String::new();
-					for binding in &run
-						.context
-						.binding_snapshot
-						.as_ref()
-						.ok_or_else(|| {
-							aidash_application::Error::Invalid("Skill source lacks snapshot".into())
-						})?
-						.bindings
-					{
-						if Slot::RegistrySkills.matches(binding) {
-							text.push_str(&self.registry_skill_block(run, binding).await?);
-						}
-					}
-					Ok(Some(json!(text)))
-				}
-				.await
-			}
-			Slot::References => self.documents(frame.entry).await.map(Some),
+			Slot::References => self.documents(outside, frame.entry).await.map(Some),
 			Slot::ReferenceImages => {
 				async {
 					let authority = self.authority.as_ref().ok_or(
@@ -297,10 +222,13 @@ impl Environment<'_> {
 				}
 				.await
 			}
-			Slot::Skills => self.skill_context(run).await.map(|text| Some(json!(text))),
 			Slot::Observation => self
 				.home(run)
-				.step_observation(0, aidash_domain::context::observation::DEFAULT_LIMIT)
+				.step_observation(
+					outside,
+					0,
+					aidash_domain::context::observation::DEFAULT_LIMIT,
+				)
 				.await
 				.map(Some),
 			Slot::Semantic => {
