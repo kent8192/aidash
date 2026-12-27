@@ -14,6 +14,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -59,6 +60,26 @@ def build(root, journal, reserve, package, *, interrupted=lambda: None):
         if signum := interrupted():
             raise SystemExit(128 + signum)
 
+    def monitor(command, stdout=None):
+        check_interruption()
+        job = subprocess.Popen(command, env=env, stdout=stdout, start_new_session=True)
+        try:
+            while True:
+                check_interruption()
+                try:
+                    code = job.wait(timeout=1)
+                    check_interruption()
+                    break
+                except subprocess.TimeoutExpired:
+                    check_reserve(journal, reserve)
+            check_reserve(journal, reserve)
+            if not group_has_work(job):
+                return code
+            raise RuntimeError(f"Cargo exited with {code} but group {job.pid} still has work")
+        except BaseException:
+            # Only signal this invocation's private group, never a shared cache daemon.
+            end_group(job)
+            raise
 
     root = root.resolve(strict=True)
     journal = journal.resolve(strict=True)
@@ -70,9 +91,13 @@ def build(root, journal, reserve, package, *, interrupted=lambda: None):
     env = dict(os.environ, CARGO_TARGET_DIR=str(paths["target_directory"]),
                CARGO_BUILD_BUILD_DIR=str(paths["build_directory"]),
                RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="")
-    metadata = json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--format-version", "1", "--no-deps"], env=env
-    ))
+    # A pipe held by a surviving descendant could block EOF after Cargo exits.
+    command = ["cargo", "metadata", "--format-version", "1", "--no-deps"]
+    with tempfile.TemporaryFile(dir=root) as output:
+        if code := monitor(command, output):
+            raise subprocess.CalledProcessError(code, command)
+        output.seek(0)
+        metadata = json.load(output)
     for key, expected in paths.items():
         actual = metadata.get(key)
         if not actual or Path(actual).resolve() != expected:
@@ -80,26 +105,7 @@ def build(root, journal, reserve, package, *, interrupted=lambda: None):
         print(f"{key}: {actual}", flush=True)
     print(f"journal: {journal} (device {journal.stat().st_dev})", flush=True)
     check_reserve(journal, reserve)
-    check_interruption()
-    job = subprocess.Popen(["cargo", "build", "-p", package], env=env,
-                           start_new_session=True)
-    try:
-        while True:
-            check_interruption()
-            try:
-                code = job.wait(timeout=1)
-                check_interruption()
-                break
-            except subprocess.TimeoutExpired:
-                check_reserve(journal, reserve)
-        check_reserve(journal, reserve)
-        if not group_has_work(job):
-            return code
-        raise RuntimeError(f"Cargo exited with {code} but group {job.pid} still has work")
-    except BaseException:
-        # Only signal this invocation's private group, never a shared cache daemon.
-        end_group(job)
-        raise
+    return monitor(["cargo", "build", "-p", package])
 
 
 def main():
