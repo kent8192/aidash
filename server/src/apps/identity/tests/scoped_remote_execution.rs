@@ -4171,19 +4171,27 @@ async fn onward_delegation_preserves_a_model_selected_after_the_command_lease(
 			.await
 			.unwrap()
 			.unwrap();
-		// The actual human entry point commits the selected model before
-		// attempting Generation assignment. A nonexistent policy makes that
-		// second operation refuse; the child should still be OPEN.
-		let missing_policy = format!("missing-model-race-{}", Uuid::new_v4());
-		let (status, response) = request(
-			&p.aa,
-			&p.token,
-			"POST",
-			&format!("/api/generation/acme/tasks/{}/assign", child.id),
-			json!({"policy_id": missing_policy, "reason": "Select model", "task_model": selected}),
+		// Commit a competing selection independently. A refused Generation
+		// assignment rolls back its selection and cannot model this race.
+		let mut tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let changed = aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(child.id)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value_expr(Alias::new("task_model"), Expr::value(json!(selected)))
+					.and_where(Expr::col("status").eq(Expr::value("OPEN")))
+					.and_where(Expr::col("task_model").is_null())
+					.and_where(Expr::col("id").eq(Expr::value(child.id)));
+			},
 		)
-		.await;
-		assert!((400..500).contains(&status), "{status} {response}");
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		assert_eq!(changed, 1);
 		let (current, status): (Option<Value>, String) =
 			sqlx::query_as("SELECT task_model, status::text FROM tasks WHERE id = $1")
 				.bind(child.id)
@@ -4196,6 +4204,13 @@ async fn onward_delegation_preserves_a_model_selected_after_the_command_lease(
 	};
 	let (delegation, ()) = tokio::join!(delegate, select);
 	assert_eq!(delegation.unwrap().task_id, child.id);
+	assert_eq!(
+		home.delegate_with_key("model-race", child.id, &node, &agent)
+			.await
+			.unwrap()
+			.task_id,
+		child.id
+	);
 	let current: Option<Value> = sqlx::query_scalar("SELECT task_model FROM tasks WHERE id = $1")
 		.bind(child.id)
 		.fetch_one(p.a.store.pool.fixture_driver())
