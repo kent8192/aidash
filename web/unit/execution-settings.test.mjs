@@ -4,6 +4,8 @@ import {
   DEFAULT_FLOOR_STORAGE_BYTES,
   DEFAULT_START_STORAGE_BYTES,
   MIB,
+  normalizeGoalJudgeResponse,
+  parseGoalJudgeForm,
   parseTaskPodForm,
 } from "../src/execution-settings-model.ts";
 
@@ -187,5 +189,102 @@ test("Deployment bounds disallow Tenant enable when disabled and enforce numeric
       deploymentRequired,
     ),
     { ok: false, error: "taskPodAdaptiveRequiredByDeployment" },
+  );
+});
+
+test("normalizeGoalJudgeResponse reads both legacy single model and ordered models", () => {
+  assert.deepEqual(normalizeGoalJudgeResponse(undefined), {
+    models: [],
+    require_distinct_judge_family: false,
+  });
+
+  assert.deepEqual(
+    normalizeGoalJudgeResponse({
+      model: { id: "judge-a", version: "1.0.0" },
+    }),
+    {
+      models: [{ id: "judge-a", version: "1.0.0" }],
+      require_distinct_judge_family: false,
+    },
+  );
+
+  assert.deepEqual(
+    normalizeGoalJudgeResponse({
+      model: { id: "judge-a", version: "1.0.0" },
+      goal_judge_models: [
+        { id: "judge-a", version: "1.0.0" },
+        { id: "judge-b", version: "2.0.0" },
+      ],
+      require_distinct_judge_family: true,
+    }),
+    {
+      models: [
+        { id: "judge-a", version: "1.0.0" },
+        { id: "judge-b", version: "2.0.0" },
+      ],
+      require_distinct_judge_family: true,
+    },
+  );
+});
+
+test("parseGoalJudgeForm trims, validates up to 3 unique models, and handles clearing", () => {
+  assert.deepEqual(parseGoalJudgeForm([{ id: " ", version: "" }], true), {
+    ok: true,
+    payload: {
+      model: null,
+      goal_judge_models: [],
+      require_distinct_judge_family: true,
+    },
+  });
+
+  assert.deepEqual(
+    parseGoalJudgeForm([{ id: "judge-a", version: "" }], false),
+    { ok: false, error: "goalJudgeIncompleteEntry" },
+  );
+
+  assert.deepEqual(
+    parseGoalJudgeForm(
+      [
+        { id: "judge-a", version: "1.0.0" },
+        { id: " judge-a ", version: " 1.0.0 " },
+      ],
+      false,
+    ),
+    { ok: false, error: "goalJudgeDuplicateModel" },
+  );
+
+  assert.deepEqual(
+    parseGoalJudgeForm(
+      [
+        { id: "judge-1", version: "1" },
+        { id: "judge-2", version: "1" },
+        { id: "judge-3", version: "1" },
+        { id: "judge-4", version: "1" },
+      ],
+      true,
+    ),
+    { ok: false, error: "goalJudgeTooManyModels" },
+  );
+
+  assert.deepEqual(
+    parseGoalJudgeForm(
+      [
+        { id: " judge-1 ", version: " 1.0.0 " },
+        { id: "", version: "" },
+        { id: "judge-2", version: "2.0.0" },
+      ],
+      true,
+    ),
+    {
+      ok: true,
+      payload: {
+        model: { id: "judge-1", version: "1.0.0" },
+        goal_judge_models: [
+          { id: "judge-1", version: "1.0.0" },
+          { id: "judge-2", version: "2.0.0" },
+        ],
+        require_distinct_judge_family: true,
+      },
+    },
   );
 });

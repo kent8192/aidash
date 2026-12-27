@@ -94,6 +94,13 @@ pub struct InvocationOutcome {
 	/// attempt was not delivered.
 	pub unexecuted: bool,
 }
+/// Tenant-configured Goal judge models and cross-family policy (ADR 0270).
+#[derive(Debug, Clone, Default)]
+pub struct TenantGoalJudgeConfig {
+	pub models: Vec<Entry>,
+	pub require_distinct_judge_family: bool,
+}
+
 /// One call journaled by Tool Batch admission.
 pub struct BatchInvocation<'a> {
 	pub key: &'a str,
@@ -1461,8 +1468,8 @@ pub trait ExecutionEnvironment: Send + Sync {
 			..Default::default()
 		})
 	}
-	async fn goal_judge_model(&self, _run: &Run) -> Result<Option<Entry>> {
-		Ok(None)
+	async fn goal_judge_config(&self, _run: &Run) -> Result<TenantGoalJudgeConfig> {
+		Ok(TenantGoalJudgeConfig::default())
 	}
 	/// Current revision of the Run's pinned OpenRouter credential. Absence
 	/// withholds strict delivery evidence without blocking inference.

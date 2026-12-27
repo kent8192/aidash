@@ -871,7 +871,7 @@ async fn failure_delivery_scan_leaves_future_waits_unlocked_and_claims_due_deliv
 		Utc::now() - Duration::seconds(1)
 	};
 	let due = Record {
-		control,
+		control: control.clone(),
 		id: Uuid::new_v4(),
 		task_id: Uuid::new_v4(),
 		phase: RunPhase::Waiting,

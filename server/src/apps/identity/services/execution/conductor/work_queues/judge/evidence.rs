@@ -417,7 +417,7 @@ pub(super) async fn prefetch(
 			}
 		}
 	}
-	if paths_by_run.is_empty() {
+	if paths_by_run.is_empty() && runs.is_empty() {
 		return Ok(storage::FetchedFiles::default());
 	}
 	let creator = f.store.run(scope, c.creator_run_id).await?;
@@ -431,6 +431,11 @@ pub(super) async fn prefetch(
 			for (name, paths) in &paths_by_run {
 				if let Some(run) = runs.get(name) {
 					targets.extend(storage::plan_files(f, access, run, paths).await?);
+				}
+			}
+			for run in runs.values() {
+				if let Some(diff) = storage::plan_run_diff(f, access, run).await? {
+					targets.push(diff);
 				}
 			}
 			Ok(targets)
@@ -529,8 +534,24 @@ pub(super) async fn assemble(
 				_ => None,
 			})
 			.collect();
-		let (record, positions) =
+		let (mut record, positions) =
 			goal_evidence::item_record(&f.store, scope, access, &run, &commands).await?;
+		match storage::check_run_diff(f, access, &run, files).await? {
+			storage::DiffCheck::Found(diff) => {
+				record.changed_paths = diff.paths;
+				record.omitted_changed_paths = diff.omitted;
+				record.changed_path_digests = diff.digests;
+			}
+			storage::DiffCheck::Empty => {}
+			storage::DiffCheck::Unavailable => {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ReadRecheckFailed,
+				));
+			}
+			storage::DiffCheck::Stale => {
+				return Err(Error::Conflict(STALE_MANIFEST.into()));
+			}
+		}
 		sources.push(
 			json!({"participant":name,"task_id":source.task,"run_id":source.run,"attempt":source.attempt}),
 		);

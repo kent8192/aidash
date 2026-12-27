@@ -422,6 +422,7 @@ pub(super) async fn hold(
 				item: item.into(),
 				task,
 				held: true,
+				cause: None,
 			},
 			format!("image-capability-hold:{task}"),
 			policy,

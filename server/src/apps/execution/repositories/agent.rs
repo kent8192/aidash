@@ -2226,24 +2226,54 @@ impl ExecutionEnvironment for Environment<'_> {
 		}
 		Ok(evidence)
 	}
-	async fn goal_judge_model(&self, run: &Run) -> Result<Option<Entry>> {
+	async fn goal_judge_config(
+		&self,
+		run: &Run,
+	) -> Result<aidash_application::ports::execution::TenantGoalJudgeConfig> {
 		use crate::apps::identity::repositories::goal_judge;
-		let scope = self.federation.store.run_tenancy(run.id).await?;
-		let Some(tenant) = scope.tenant_name().map(|name| name.as_str().to_owned()) else {
-			return Ok(None);
-		};
+		let metadata = run.metadata();
 		let store = self.federation.store.clone();
 		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 			Box::pin(async move {
-				store
-					.pool
-					.scoped_with(outside, &scope, async |tx| {
-						match goal_judge::read(tx, &tenant).await? {
-							Some(reference) => goal_judge::registered(tx, &reference).await,
-							None => Ok(None),
+				let config = crate::authorization::execution::with_run_access(
+					outside,
+					&store,
+					&metadata,
+					true,
+					async |access| {
+						let tenant = access.identity.tenant.clone();
+						let policy = goal_judge::read_policy(&mut **access.tx, &tenant).await?;
+						let mut models = Vec::with_capacity(policy.models.len());
+						for reference in &policy.models {
+							// Enforce current Node catalog approval and `model.infer`
+							// authority before a candidate can receive a transcript.
+							match crate::authorization::catalog::entry(
+								access,
+								reference,
+								"model.infer",
+							)
+							.await
+							{
+								Ok(entry) => models.push(entry),
+								Err(
+									crate::Error::NotFound(_) | crate::Error::ForbiddenBecause(_),
+								) => {}
+								Err(error) => return Err(error),
+							}
 						}
-					})
-					.await
+						Ok(
+							aidash_application::ports::execution::TenantGoalJudgeConfig {
+								models,
+								require_distinct_judge_family: policy.require_distinct_judge_family,
+							},
+						)
+					},
+				)
+				.await?
+				.ok_or_else(|| {
+					crate::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted)
+				})?;
+				Ok::<_, crate::Error>(config)
 			})
 		})
 		.await
