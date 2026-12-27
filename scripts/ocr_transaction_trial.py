@@ -13,22 +13,49 @@ Supply the following arrays, with times relative to the same UTC origin.
   the Journal receipt (Subnode and sequence) to distinguish repeated reads of
   one settlement from two committed settlements for the same Task. Older
   exports without receipts report the ratio but cannot certify a pass.
-* usage: seconds (attempt start), outcome, input_tokens and cache_read_tokens.
+* usage: dispatch-ordered Usage Records with seconds (attempt start), outcome,
+  input_tokens, cache_read_tokens, attempt_id, run_id, purpose and cache_diagnostic.
+  Legacy records without identifiers only support descriptive totals.
 * database: pg_stat_database counters at hours 0, 1, 2, 3. Include hour,
   database, postmaster_start, stats_reset, blks_hit, blks_read and deadlocks.
 
 Keep lock, renewal, worker phase, host and provider logs alongside this export.
 The throughput decision here is only one of the transaction release gates.
+With --drive DIR, check the separate #1819 campaign. Use an immutable
+Drive export and a JSON object with these fields instead of hourly rows.
+
+* sha, roots (one ID per submission), items and attempts (independent ID
+  inventories including all descendants), usage (as above plus root and model_id).
+* books: frozen source path, sha256 and physical pages per book.
+* settlements: root, item, task, receipt and terminal outcome (lower case).
+* publications: root, item, task, receipt, book (source path), path, sha256,
+  kind (ocr or skill). Supply inclusive first and last physical pages for
+  each OCR span from independent read-back. All paths are relative to DIR.
+* validated_skills: SHA-256 digests passed by the independent Skill validator.
+
+Campaign status describes delivery reconciliation. The inventories, page
+mapping and validator results must come from authorized observations. File
+hashes alone cannot establish transcription accuracy or Skill quality.
+Provider metrics have independent verdicts.
+
 Exit codes are 0 for pass, 1 for failure and 2 for inconclusive or bad input.
 """
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
+import hashlib
 import json
 import math
 from pathlib import Path
 import re
 import sys
+
+from fixed_task_evaluation import (
+    pre_dispatch,
+    prefix_metrics,
+    settled_attempts,
+    validate_previous_inputs,
+)
 
 HOUR = 3600
 END = 3 * HOUR
@@ -66,10 +93,33 @@ def database_delta(start, end):
     return counts
 
 
+def reconcile_usage(rows):
+    """Check prior links across hour boundaries before grouping dispatches."""
+    if not isinstance(rows, list):
+        raise ValueError("expected a Usage Record array")
+    for row in rows:
+        if "attempt_id" in row and not (
+            isinstance(row["attempt_id"], str) and row["attempt_id"].strip()
+        ):
+            raise ValueError("invalid attempt identity")
+    records = settled_attempts(rows)
+    if any(r.get("attempt_id") for r in records) and not all(
+        r.get("attempt_id") for r in records
+    ):
+        raise ValueError("partial attempt identity inventory")
+    if all(r.get("attempt_id") for r in records):
+        validate_previous_inputs(records)
+    return records
+
+
 def provider_stats(usage):
     """A ratio of token totals weights a large prompt by its actual size."""
     cached = tokens = measured = invalid = 0
     outcomes = Counter()
+    missing_ids = sum(not r.get("attempt_id") for r in usage)
+    missing = sum(
+        not row.get("cache_diagnostic") for row in usage if not pre_dispatch(row)
+    )
     for row in usage:
         outcomes[row["outcome"]] += 1
         if row["outcome"] != "completed":
@@ -86,6 +136,10 @@ def provider_stats(usage):
             tokens += total
     return {
         "outcomes": dict(outcomes),
+        "missing_diagnostics": missing,
+        "missing_ids": missing_ids,
+        "pre_dispatch": sum(pre_dispatch(r) for r in usage),
+        "cache": None if invalid or missing_ids else prefix_metrics(usage),
         "measured": measured,
         "invalid": invalid,
         "cached_tokens": cached,
@@ -196,7 +250,8 @@ def summarize(trial):
     if not completed[0]:
         holds.append("no first-hour completions")
     usage = [[], [], []]
-    for row in trial["usage"]:
+    records = reconcile_usage(trial["usage"])
+    for row in records:
         if (hour := window(row)) is not None:
             usage[hour].append(row)
     snapshots = {}
@@ -227,6 +282,7 @@ def summarize(trial):
         "submitted_pages": len(requested),
         "page_count": trial["page_count"],
         "hours": hours,
+        "provider": provider_stats([r for batch in usage for r in batch]),
         "hour3_over_hour1": completed[2] / completed[0] if completed[0] else None,
         "status": status,
         "interruptions": holds,
@@ -234,13 +290,166 @@ def summarize(trial):
     }
 
 
+def campaign(trial, drive, *, expected=(37, 11201)):
+    """Reconcile the independent inventories with one committed Root (#1819)."""
+    if not re.fullmatch(r"[0-9a-f]{40}", trial["sha"]):
+        raise ValueError("expected the full commit SHA")
+    failures, holds = [], []
+    root = next(iter(trial["roots"]), None)
+    if not isinstance(root, str) or not root.strip() or trial["roots"] != [root]:
+        failures.append("expected one Root submission including recovery")
+
+    def inventory(field):
+        values = trial[field]
+        if not isinstance(values, list) or not all(
+            isinstance(v, str) and v.strip() for v in values
+        ):
+            raise ValueError(f"invalid {field} inventory")
+        if not values or len(values) != len(set(values)):
+            failures.append(f"empty or repeated {field}")
+        return set(values)
+
+    items, attempts = inventory("items"), inventory("attempts")
+    records = reconcile_usage(trial["usage"])
+    if {r.get("attempt_id") for r in records} != attempts:
+        holds.append("usage does not match the attempt inventory")
+    for row in records:
+        if row["root"] != root:
+            failures.append("foreign inference attempt")
+        if row["outcome"] not in ("completed", "rejected", "unknown"):
+            holds.append("unsettled inference attempt")
+
+    settled, receipts, tasks = {}, {}, {}
+    for row in trial["settlements"]:
+        item, task, receipt = row["item"], row["task"], row["receipt"]
+        if row["outcome"] not in ("completed", "failed", "cancelled"):
+            holds.append("nonterminal item")
+        if (
+            row["root"] != root
+            or item not in items
+            or not all(isinstance(v, str) and v.strip() for v in (task, receipt))
+        ):
+            failures.append("unmatched settlement")
+            continue
+        if (
+            settled.setdefault(item, row) != row
+            or receipts.setdefault(receipt, item) != item
+            or tasks.setdefault(task, item) != item
+        ):
+            failures.append("conflicting settlement")
+    if settled.keys() != items:
+        holds.append("outstanding items")
+
+    seen_files = {}
+    directory = drive.resolve(strict=True)
+
+    def verified(row):
+        path = Path(row["path"])
+        actual = (directory / path).resolve()
+        if (
+            str(path) != row["path"]
+            or ".." in path.parts
+            or path.is_absolute()
+            or not actual.is_relative_to(directory)
+            or not actual.is_file()
+        ):
+            return False
+        if actual not in seen_files:
+            with actual.open("rb") as stream:
+                seen_files[actual] = hashlib.file_digest(stream, "sha256").hexdigest()
+        return actual.stat().st_size > 0 and seen_files[actual] == row["sha256"]
+
+    books, pages, skills = {}, set(), set()
+    for book in trial["books"]:
+        count = book["pages"]
+        if not nonnegative(count) or not count or count > expected[1]:
+            raise ValueError("invalid physical page count")
+        if book["path"] in books or not verified(book):
+            failures.append("duplicate or unverified source")
+        books[book["path"]] = count
+    if (len(books), sum(books.values())) != expected:
+        holds.append("incomplete source manifest")
+    sources = set(seen_files.values())
+    validated = set(trial["validated_skills"])
+    for row in trial["publications"]:
+        book = row["book"]
+        owner = settled.get(row["item"])
+        if (
+            book not in books
+            or not owner
+            or owner["outcome"] != "completed"
+            or any(owner[k] != row[k] for k in ("root", "task", "receipt"))
+            or row["sha256"] in sources
+            or not verified(row)
+        ):
+            failures.append("unverified Drive publication")
+            continue
+        if row["kind"] == "skill":
+            if row["sha256"] in validated:
+                skills.add(book)
+            else:
+                holds.append("no successful Skill validation for this version")
+        elif row["kind"] == "ocr":
+            first, last = row["first"], row["last"]
+            if not (
+                nonnegative(first)
+                and nonnegative(last)
+                and 1 <= first <= last <= books[book]
+            ):
+                raise ValueError("invalid physical page range")
+            for page in range(first, last + 1):
+                if (book, page) in pages:
+                    failures.append("duplicate page delivery")
+                pages.add((book, page))
+        else:
+            raise ValueError("unknown publication kind")
+    if len(pages) != expected[1] or skills != books.keys():
+        holds.append("missing pages or Skills")
+    if not any(r["outcome"] == "completed" for r in records):
+        holds.append("no completed inference")
+    return {
+        "sha": trial["sha"],
+        "root": root,
+        "books": len(books),
+        "verified_pages": len(pages),
+        "books_with_validated_skills": len(skills),
+        "settlements": dict(Counter(row["outcome"] for row in settled.values())),
+        "provider": provider_stats(records),
+        "by_model": group_usage(records, "model_id"),
+        "by_purpose": group_usage(records, "purpose"),
+        "by_run": group_usage(records, "run_id"),
+        "by_agent": group_usage(records, "agent_id"),
+        "violations": failures,
+        "interruptions": holds,
+        "status": "fail" if failures else "inconclusive" if holds else "pass",
+    }
+
+
+def group_usage(records, field):
+    groups = defaultdict(list)
+    for row in records:
+        groups[row.get(field) or "unknown"].append(row)
+    return {key: provider_stats(rows) for key, rows in groups.items()}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
+    parser.add_argument(
+        "--drive", type=Path, help="verify a 37-book campaign against a Drive export"
+    )
     args = parser.parse_args()
     try:
-        result = summarize(json.loads(args.export.read_text(encoding="utf-8")))
-    except (ValueError, KeyError, TypeError, OSError) as error:
+        trial = json.loads(args.export.read_text(encoding="utf-8"))
+        result = campaign(trial, args.drive) if args.drive else summarize(trial)
+    except (
+        ValueError,
+        KeyError,
+        AttributeError,
+        TypeError,
+        OSError,
+        OverflowError,
+    ) as error:
         print(f"Invalid evidence: {error}", file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2))
