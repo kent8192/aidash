@@ -50,6 +50,13 @@ from the same snapshot. The initial revision is 1 and each edit increments it,
 including an edit that restores earlier text. Claiming the Task changes the
 Task revision independently.
 
+Upgrade Homes before deploying workers that require Goal revisions. A worker
+refuses a Task with a Goal before calling the judge if the Home omits
+`goal_revision` or returns anything other than a positive integer. An older
+Home can still return a plain Task without a Goal or accept a declared
+`could_not` failure without judgment. The Task revision cannot
+stand in for a missing Goal revision.
+
 The worker includes that Goal revision in the `goal_verdict` command and its
 replay key. The Home checks the expected revision under the Task lock before
 recording a verdict. A peer that omits the field can submit a new verdict only

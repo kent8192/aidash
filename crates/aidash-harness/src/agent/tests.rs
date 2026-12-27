@@ -271,6 +271,7 @@ struct State {
 	plan_connection: bool,
 	goal_replies: Mutex<VecDeque<String>>,
 	edits_during_judgment: Mutex<Vec<String>>,
+	legacy_judgment_reply: Mutex<bool>,
 	goal_revision: Mutex<aidash_domain::goal::scope::GoalRevision>,
 	goal_verdicts: Mutex<Vec<aidash_domain::goal::VerdictRecord>>,
 	/// Input tokens the provider reports; 200 when unset.
@@ -1130,7 +1131,13 @@ impl ExecutionHome for Backend {
 		Ok(self.task_value())
 	}
 	async fn task_for_judgment(&self) -> Result<(Task, aidash_domain::goal::scope::GoalRevision)> {
-		Ok((self.task().await?, *self.0.goal_revision.lock().unwrap()))
+		let task = self.task().await?;
+		if *self.0.legacy_judgment_reply.lock().unwrap() {
+			return aidash_application::authorization::commands::effects::remote_judgment_target(
+				json!(task),
+			);
+		}
+		Ok((task, *self.0.goal_revision.lock().unwrap()))
 	}
 	async fn claim(&self, task: &Task, agent: &Entry) -> Result<Task> {
 		let _ = (task, agent);
@@ -2437,6 +2444,7 @@ fn fixture() -> Fixture {
 		plan_connection: false,
 		goal_replies: Mutex::new(VecDeque::new()),
 		edits_during_judgment: Mutex::new(Vec::new()),
+		legacy_judgment_reply: Mutex::new(false),
 		goal_revision: Mutex::new(aidash_domain::goal::scope::GoalRevision::INITIAL),
 		goal_verdicts: Mutex::new(Vec::new()),
 		reported_input_tokens: None,

@@ -376,6 +376,26 @@ async fn run(scope: &mut Scope, operation: &str, data: &Value) -> Result<Value> 
 }
 #[rstest]
 #[tokio::test]
+async fn remote_judgment_requires_an_explicit_revision_only_for_a_goal(mut scope: Scope) {
+	use aidash_domain::goal::scope::GoalRevision;
+	let plain = run(&mut scope, "task", &json!({})).await.unwrap();
+	assert_eq!(
+		remote_judgment_target(plain).unwrap(),
+		(scope.task.clone(), GoalRevision::INITIAL)
+	);
+	scope.task.goal = Some("Pre-edited Goal".into());
+	let mut legacy = run(&mut scope, "task", &json!({})).await.unwrap();
+	assert!(
+		matches!(remote_judgment_target(legacy.clone()),Err(Error::Invalid(reason)) if reason.contains("goal_revision"))
+	);
+	for invalid in [Value::Null, json!(0), json!("3"), json!(-1)] {
+		legacy["goal_revision"] = invalid;
+		assert!(remote_judgment_target(legacy.clone()).is_err());
+	}
+}
+
+#[rstest]
+#[tokio::test]
 async fn remote_judgment_carries_the_home_goal_revision_separately_from_the_task(mut scope: Scope) {
 	scope.task.goal = Some("Read the report".into());
 	scope.task.status = TaskStatus::Running;
@@ -386,6 +406,13 @@ async fn remote_judgment_carries_the_home_goal_revision_separately_from_the_task
 		.unwrap();
 	assert_eq!(target["revision"], 8);
 	assert_eq!(target["goal_revision"], 3);
+	assert_eq!(
+		remote_judgment_target(target.clone()).unwrap(),
+		(
+			scope.task.clone(),
+			aidash_domain::goal::scope::GoalRevision::new(3)
+		)
+	);
 	let data = json!({
 		"key": "verdict",
 		"goal_revision": target["goal_revision"],

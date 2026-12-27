@@ -24,6 +24,35 @@ use aidash_domain::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+/// Decode the Home's opt-in Task response before the worker spends a judgment.
+/// An old Home may return a plain Task even after the Goal has been edited.
+pub fn remote_judgment_target(
+	mut value: Value,
+) -> Result<(
+	aidash_domain::Task,
+	aidash_domain::goal::scope::GoalRevision,
+)> {
+	use aidash_domain::goal::scope::GoalRevision;
+	let revision = value
+		.as_object_mut()
+		.and_then(|task| task.remove("goal_revision"));
+	let task: aidash_domain::Task = serde_json::from_value(value)?;
+	let revision = match revision {
+		None if task.goal.is_none() => GoalRevision::INITIAL,
+		None => {
+			return Err(Error::Invalid(
+				"The remote Home must support goal_revision before this Goal can be judged".into(),
+			));
+		}
+		Some(value) => value
+			.as_u64()
+			.filter(|revision| *revision > 0)
+			.map(GoalRevision::new)
+			.ok_or_else(|| Error::Invalid("Invalid goal_revision from the remote Home".into()))?,
+	};
+	Ok((task, revision))
+}
+
 fn settlement_version(value: &Value) -> Result<SettlementVersion> {
 	value
 		.as_u64()

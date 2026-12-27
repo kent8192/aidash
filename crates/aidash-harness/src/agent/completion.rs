@@ -21,6 +21,19 @@ use aidash_domain::{
 	tool::ToolContract,
 };
 
+/// Failure reports and held work do not dispatch a judge. Older Homes
+/// can still accept these reports without advertising a Goal revision.
+pub(super) async fn completion_target(
+	home: &dyn ExecutionHome,
+	judge: bool,
+) -> Result<(aidash_domain::Task, Option<GoalRevision>)> {
+	if !judge {
+		return Ok((home.task().await?, None));
+	}
+	let (task, revision) = home.task_for_judgment().await?;
+	Ok((task, Some(revision)))
+}
+
 async fn goal_changed(
 	home: &dyn ExecutionHome,
 	goal: &str,

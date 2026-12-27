@@ -1140,13 +1140,9 @@ impl ExecutionHome for NativeHome {
 				.0
 				.command("task", serde_json::json!({"with_goal_revision": true}))
 				.await?;
-			let revision = value
-				.get("goal_revision")
-				.cloned()
-				.map(serde_json::from_value)
-				.transpose()?
-				.unwrap_or(aidash_domain::goal::scope::GoalRevision::INITIAL);
-			return Ok((serde_json::from_value(value)?, revision));
+			return aidash_application::authorization::commands::effects::remote_judgment_target(
+				value,
+			);
 		}
 		let mut task = self.task().await?;
 		let (goal, revision) = if let Some(authority) = &self.0.authority {

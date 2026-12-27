@@ -12,6 +12,23 @@ fn goal_fixture() -> Fixture {
 }
 
 #[tokio::test]
+async fn legacy_home_with_a_pre_edited_goal_is_refused_before_judge_dispatch() {
+	let mut fixture = goal_fixture();
+	*fixture.backend.0.goal_revision.lock().unwrap() =
+		aidash_domain::goal::scope::GoalRevision::new(3);
+	*fixture.backend.0.legacy_judgment_reply.lock().unwrap() = true;
+	advance_sources(&mut fixture).await.unwrap();
+	let before = fixture.backend.0.requests.lock().unwrap().len();
+	assert_eq!(before, 1);
+	let result = advance_sources(&mut fixture).await;
+	assert!(matches!(result, Err(Error::Invalid(reason)) if reason.contains("goal_revision")));
+	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), before);
+	assert!(fixture.backend.0.goal_verdicts.lock().unwrap().is_empty());
+	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+	assert!(fixture.run.context.goal_judging.budget.is_none());
+}
+
+#[tokio::test]
 async fn restoring_the_goal_during_judgment_discards_every_kind_of_stale_verdict() {
 	for verdict in ["met", "impossible", "not_yet"] {
 		let mut fixture = goal_fixture();
@@ -740,6 +757,7 @@ async fn missing_required_command_vetoes_completion_and_pauses_without_model_cal
 async fn declared_could_not_publishes_failed_completion_without_judging() {
 	use aidash_domain::goal::{OutcomeDeclaration, TaskOutcome};
 	let mut fixture = goal_fixture();
+	*fixture.backend.0.legacy_judgment_reply.lock().unwrap() = true;
 	fixture.run.context.task_outcome = Some(OutcomeDeclaration {
 		outcome: TaskOutcome::CouldNot,
 		reason: Some("The requested file is missing.".into()),
