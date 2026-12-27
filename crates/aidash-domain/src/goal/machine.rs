@@ -44,6 +44,7 @@ pub enum HoldCause {
 		attempt_index: u8,
 	},
 	JudgeFailureLimitReached,
+	NoDistinctJudgeFamily,
 }
 
 impl From<UnverifiableCause> for HoldCause {

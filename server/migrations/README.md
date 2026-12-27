@@ -8,6 +8,23 @@ for pending and active receipts. The step uses raw SQL because Reinhardt has no
 typed operation for creating a schema outside `public` or revoking `PUBLIC`
 schema privileges. Reversal drops the indexes, tables, and `runner` schema.
 
+For ADR 0270, `registry/0144_model_family` (after `registry/0143_script_tools_state`)
+extends the `registry_model_config` key allowlist with `model_family` and adds
+the `registry_model_family` CHECK constraint allowing optional lowercase family
+identifiers on `openai_compatible` Keyless models. It is database-only raw SQL
+because Reinhardt migrations cannot edit catalog-derived JSONB CHECK
+constraints. Reversal refuses while any Definition carries `model_family`, drops
+`registry_model_family`, and removes `model_family` from `registry_model_config`.
+For mixed-version rollout/rollback compatibility of `tenants.goal_judge_model`,
+empty policies store `NULL`, single-model non-strict policies keep the legacy
+`EntityRef` JSON object, and the extended `{models, require_distinct_judge_family}`
+object is written only for multi-model or `require_distinct_judge_family = true`
+policies. Do not roll back to pre-ADR-0270 readers while any Tenant row holds
+that extended object. `AdoptedVerdictRef.same_family_judge` omits `false` on the
+wire so ordinary verdicts remain compatible with strict `deny_unknown_fields`
+readers; mixed-version Homes must retain `same_family_judge: true` before
+enabling fallback judgment on remote Workers.
+
 For ADR 0267, `registry/0139_prompt_cache_ttl` (after
 `registry/0138_retire_exposure_budgets_and_unload`) wraps `public.aidash_agent_bindings_is_valid(jsonb)`
 to admit optional `prompt_cache_ttl` (`"auto"`, `"5m"`, `"1h"`, or `null`) on

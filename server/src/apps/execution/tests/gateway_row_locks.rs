@@ -427,7 +427,7 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 	);
 	let provider = reinhardt::test::fixtures::server::test_server_guard(
 		reinhardt::ServerRouter::new()
-			.handler_arc("/", Arc::clone(&stub))
+			.handler_arc("/", stub.clone())
 			.handler_arc("/{*rest}", stub),
 	)
 	.await;
