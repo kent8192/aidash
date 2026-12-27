@@ -1948,13 +1948,14 @@ fn completion_transform(enabled: bool, fault: Arc<CompletionFault>) -> common::R
 }
 
 #[rstest::rstest]
-#[case::conductor(false, false, false, false, false, false)]
-#[case::team_member(true, false, false, false, false, false)]
-#[case::hidden_home_child(true, false, false, false, false, true)]
-#[case::planned_node(false, true, false, false, false, false)]
-#[case::planned_node_with_input(false, true, true, false, false, false)]
-#[case::host_return_to_node(false, true, false, true, false, false)]
-#[case::queue_to_node(false, false, false, false, true, false)]
+#[case::conductor(false, false, false, false, false, false, false)]
+#[case::team_member(true, false, false, false, false, false, false)]
+#[case::hidden_home_child(true, false, false, false, false, true, false)]
+#[case::planned_node(false, true, false, false, false, false, false)]
+#[case::planned_node_with_input(false, true, true, false, false, false, false)]
+#[case::host_return_to_node(false, true, false, true, false, false, false)]
+#[case::queue_to_node(false, false, false, false, true, false, false)]
+#[case::lost_receipt_after_expiry(true, false, false, false, false, true, true)]
 #[tokio::test]
 async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	#[case] by_member: bool,
@@ -1963,6 +1964,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	#[case] host_return: bool,
 	#[case] via_queue: bool,
 	#[case] hidden_home_child: bool,
+	#[case] expire_grant: bool,
 	completion_fault: Arc<CompletionFault>,
 	#[future]
 	#[from(common::native_peer)]
@@ -2907,6 +2909,26 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			)
 			.await;
 			assert_eq!(status, 200, "{result}");
+			if expire_grant {
+				// The admission is already active. Home can accept the answer,
+				// but cannot describe the grant once that answer ends the Task.
+				// orm-query-exception: change only the admission deadline under the fixture deployment scope.
+				let update = Query::update()
+					.table(Alias::new("authorization_remote_grants"))
+					.value_expr(
+						Alias::new("expires_at"),
+						Expr::value(Utc::now() - Span::days(1)),
+					)
+					.and_where(Expr::col("id").eq(Expr::value(Uuid::parse_str(grant).unwrap())))
+					.to_string(PostgresQueryBuilder);
+				let mut tx = a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+				let expired = aidash_server::database::native::query(&update)
+					.execute(&mut *tx)
+					.await
+					.unwrap();
+				tx.commit().await.unwrap();
+				assert_eq!(expired.rows_affected(), 1);
+			}
 			let before = receiver_requests.lock().unwrap().len();
 			receiver_responses.lock().unwrap().extend([
 				say("All twelve receipts use yen."),

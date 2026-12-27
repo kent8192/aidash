@@ -2760,12 +2760,7 @@ pub(crate) fn remote_command_scope<'a>(
 	runtime: &'a Federation,
 	access: &'a mut crate::authorization::access::Access,
 ) -> crate::apps::identity::repositories::remote_commands::Scope<'a> {
-	crate::apps::identity::repositories::remote_commands::Scope {
-		access,
-		runtime,
-		bindings: None,
-		confirmed_input: None,
-	}
+	crate::apps::identity::repositories::remote_commands::Scope::new(runtime, access)
 }
 
 pub(crate) fn operation_runner(store: &Store) -> Result<aidash_integrations::runner::RunnerHttp> {

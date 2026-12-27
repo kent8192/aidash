@@ -339,6 +339,7 @@ impl Pair {
 /// Every scoped worker step performs peer calls, so served work distinguishes
 /// a slowly progressing Run from a stalled one independently of host speed.
 struct PeerActivity {
+	legacy_home: std::sync::OnceLock<()>,
 	origin: std::time::Instant,
 	served: AtomicUsize,
 	attachment_fetches: AtomicUsize,
@@ -347,7 +348,7 @@ struct PeerActivity {
 	deny_attachment_at_open: AtomicBool,
 	spool_probe: std::sync::OnceLock<SpoolProbe>,
 	note_probe: std::sync::OnceLock<outside_versions::NoteProbe>,
-	/// Opt in for the two-Node privacy check only. Never print peer payloads.
+	/// Opt in for privacy and replay checks. Never print peer payloads.
 	exchange: std::sync::OnceLock<std::sync::Mutex<String>>,
 	/// Milliseconds after `origin` of the last served response.
 	last: AtomicU64,
@@ -394,6 +395,7 @@ impl SpoolProbe {
 impl PeerActivity {
 	fn new() -> Self {
 		Self {
+			legacy_home: std::sync::OnceLock::new(),
 			origin: std::time::Instant::now(),
 			served: AtomicUsize::new(0),
 			attachment_fetches: AtomicUsize::new(0),
@@ -482,7 +484,20 @@ impl reinhardt::Middleware for PeerActivityMiddleware {
 				}
 			}
 		}
-		let response = next.handle(request).await;
+		let legacy = self.0.legacy_home.get().is_some()
+			&& request.uri.path().ends_with("/scoped/execution/commands")
+			&& request.json::<Value>().unwrap()["operation"] == "run_message_delivery_capability";
+		let mut response = next.handle(request).await;
+		// Only downgrade the advertisement after the Home authorizes the request.
+		if legacy
+			&& response
+				.as_ref()
+				.is_ok_and(|reply| reply.status.is_success())
+		{
+			response = Ok(reinhardt::Response::new(http::StatusCode::OK)
+				.with_json(&json!({"protocol":2}))
+				.unwrap());
+		}
 		if federation {
 			if let Ok(reply) = &response {
 				self.0.observe(&reply.body);
