@@ -1,3 +1,4 @@
+import { FoldPolicy } from "./fold-policy";
 import type { ReactNode } from "react";
 import { useState } from "react";
 import { Layers } from "lucide-react";
@@ -662,6 +663,7 @@ export function TopologyPicture({
               <p className="text-xs text-muted-foreground">
                 {t("topCompletionCriteria")}: {queueConfig.completion_criteria}
               </p>
+              <FoldPolicy policy={queueConfig.fold_verification} />
             </>
           )}
           {queueLimit && (

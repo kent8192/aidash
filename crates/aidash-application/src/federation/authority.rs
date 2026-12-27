@@ -236,16 +236,22 @@ fn classify_request(path: &str, request: &Value, reply: Reply) -> Result<Vec<u8>
 	}
 	if reply.status == 409
 		&& path.starts_with("/scoped/execution/")
-		&& reply
+		&& let Some(envelope) = reply
 			.body
 			.as_ref()
 			.ok()
 			.and_then(|body| serde_json::from_slice::<Value>(body).ok())
-			.is_some_and(|envelope| envelope["code"] == "projection_retired")
 	{
-		return Err(Error::ProjectionRetired(
-			"the receiver's execution pin has been retired".into(),
-		));
+		if envelope["code"] == "projection_retired" {
+			return Err(Error::ProjectionRetired(
+				"the receiver's execution pin has been retired".into(),
+			));
+		}
+		if envelope["code"] == "exposure_retired" {
+			return Err(Error::ExposureRetired(
+				"the receiver's exposure policy has been retired".into(),
+			));
+		}
 	}
 	if path == "/scoped/execution/inspect" && (400..500).contains(&reply.status) {
 		use aidash_domain::federation::execution::{ReceiverRefusal, Refusal};

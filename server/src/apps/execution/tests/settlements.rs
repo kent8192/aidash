@@ -16,6 +16,7 @@ use crate::apps::identity::services::interaction;
 use crate::apps::workspaces::repositories::{
 	conducted, goals, lineage, topology::test_fixtures::FixtureEnv,
 };
+use crate::database::test_root;
 use crate::database::{
 	lock_order::{self, LockKey, LockMode, LockResource},
 	native::{self, Transaction},
@@ -516,10 +517,14 @@ impl World {
 		format!("{}:write", self.run)
 	}
 	async fn run(&self) -> crate::domain::Run {
-		self.store.run(&self.acme, self.run).await.unwrap()
+		test_root(async |outside| self.store.run(outside, &self.acme, self.run).await)
+			.await
+			.unwrap()
 	}
 	async fn task(&self) -> Task {
-		self.store.task(&self.acme, self.task).await.unwrap()
+		test_root(async |outside| self.store.task(outside, &self.acme, self.task).await)
+			.await
+			.unwrap()
 	}
 	async fn begin(&self) -> Transaction {
 		self.store.pool.begin(&self.acme).await.unwrap()
@@ -530,11 +535,14 @@ impl World {
 		}
 	}
 	async fn settled(&self) -> SettlementRecord {
-		self.repository()
-			.latest_for_task(&self.acme, self.task)
-			.await
-			.unwrap()
-			.unwrap()
+		test_root(async |outside| {
+			self.repository()
+				.latest_for_task(outside, &self.acme, self.task)
+				.await
+		})
+		.await
+		.unwrap()
+		.unwrap()
 	}
 	/// The Run ends without any Completion Message, and its Task with it.
 	async fn fail(&self) -> SettlementRecord {
@@ -565,14 +573,18 @@ impl World {
 	}
 	async fn acknowledge(&self, settled: &SettlementRecord) {
 		for call in settled.unrecorded_calls() {
-			self.repository()
-				.acknowledge_external_effect(
-					&self.acme,
-					settled.id(),
-					&acknowledgement(call.invocation_id, "confirmed safe to retry"),
-				)
-				.await
-				.unwrap();
+			test_root(async |outside| {
+				self.repository()
+					.acknowledge_external_effect(
+						outside,
+						&self.acme,
+						settled.id(),
+						&acknowledgement(call.invocation_id, "confirmed safe to retry"),
+					)
+					.await
+			})
+			.await
+			.unwrap();
 		}
 	}
 	/// What the authorization layer says when nothing changed.
@@ -715,7 +727,12 @@ async fn settlement_record_persists_with_rls_and_idempotent_replay_and_ack(
 
 	// RLS hides the record from another Tenant. That Tenant can hold the other
 	// side of the same Run, which names the same attempt, and settles it itself.
-	assert!(repo.by_id(&other, saved.id()).await.unwrap().is_none());
+	assert!(
+		crate::database::test_root(async |outside| repo.by_id(outside, &other, saved.id()).await)
+			.await
+			.unwrap()
+			.is_none()
+	);
 	let mut tx = store.pool.begin(&other).await.unwrap();
 	let theirs = settlements::seed_in(tx.as_mut(), "other", task, &settle(vec![]))
 		.await
@@ -723,39 +740,60 @@ async fn settlement_record_persists_with_rls_and_idempotent_replay_and_ack(
 	tx.commit().await.unwrap();
 	assert_eq!(theirs.id(), saved.id());
 	assert!(theirs.unrecorded_calls().is_empty());
-	let stored = repo.by_id(&acme, saved.id()).await.unwrap().unwrap();
+	let stored =
+		crate::database::test_root(async |outside| repo.by_id(outside, &acme, saved.id()).await)
+			.await
+			.unwrap()
+			.unwrap();
 	assert_eq!(stored.unrecorded_calls(), std::slice::from_ref(&call));
 
 	// Unknown invocation_id is rejected.
 	assert!(
-		repo.acknowledge_external_effect(
-			&acme,
-			saved.id(),
-			&acknowledgement(Uuid::now_v7(), "checked external system"),
-		)
+		test_root(async |outside| repo
+			.acknowledge_external_effect(
+				outside,
+				&acme,
+				saved.id(),
+				&acknowledgement(Uuid::now_v7(), "checked external system"),
+			)
+			.await)
 		.await
 		.is_err()
 	);
 
 	// Valid acknowledgement appends separately without mutating unrecorded_calls.
 	let ack = acknowledgement(call.invocation_id, "Verified no duplicate write landed");
-	repo.acknowledge_external_effect(&acme, saved.id(), &ack)
-		.await
-		.unwrap();
-	let stored = repo.by_id(&acme, saved.id()).await.unwrap().unwrap();
+	test_root(async |outside| {
+		repo.acknowledge_external_effect(outside, &acme, saved.id(), &ack)
+			.await
+	})
+	.await
+	.unwrap();
+	let stored =
+		crate::database::test_root(async |outside| repo.by_id(outside, &acme, saved.id()).await)
+			.await
+			.unwrap()
+			.unwrap();
 	assert_eq!(stored.unrecorded_calls(), std::slice::from_ref(&call));
 	assert_eq!(
-		stored.effective_retry_class(&repo.acknowledgements_for(&acme, saved.id()).await.unwrap()),
+		stored.effective_retry_class(
+			&test_root(async |outside| repo.acknowledgements_for(outside, &acme, saved.id()).await)
+				.await
+				.unwrap()
+		),
 		RetryClass::SameGoalEligible
 	);
 
 	// Conflicting re-acknowledgement is rejected.
 	assert!(matches!(
-		repo.acknowledge_external_effect(
-			&acme,
-			saved.id(),
-			&acknowledgement(call.invocation_id, "different note"),
-		)
+		test_root(async |outside| repo
+			.acknowledge_external_effect(
+				outside,
+				&acme,
+				saved.id(),
+				&acknowledgement(call.invocation_id, "different note"),
+			)
+			.await)
 		.await,
 		Err(aidash_application::Error::Conflict(_))
 	));
@@ -930,7 +968,10 @@ async fn the_port_settles_from_the_rows_and_not_from_the_callers_record(
 		(end(current, failed()), fence(Some(run.revision + 1))),
 	] {
 		assert!(matches!(
-			repository.settle(&w.acme, &transition, &fence).await,
+			test_root(async |outside| repository
+				.settle(outside, &w.acme, &transition, &fence)
+				.await)
+			.await,
 			Err(aidash_application::Error::Conflict(_))
 		));
 	}
@@ -938,10 +979,13 @@ async fn the_port_settles_from_the_rows_and_not_from_the_callers_record(
 
 	assert_eq!(resources().await, ("dispatched".into(), None, 1));
 	let ended = end(current, failed());
-	let settled = repository
-		.settle(&w.acme, &ended, &fence(revision))
-		.await
-		.unwrap();
+	let settled = test_root(async |outside| {
+		repository
+			.settle(outside, &w.acme, &ended, &fence(revision))
+			.await
+	})
+	.await
+	.unwrap();
 	let [call] = settled.unrecorded_calls() else {
 		panic!("the open call is named: {settled:?}");
 	};
@@ -952,10 +996,13 @@ async fn the_port_settles_from_the_rows_and_not_from_the_callers_record(
 	assert_eq!(closed.0, "unknown");
 	assert!(closed.1.is_some());
 	assert_eq!(closed.2, 0);
-	let replayed = repository
-		.settle(&w.acme, &ended, &fence(revision))
-		.await
-		.unwrap();
+	let replayed = test_root(async |outside| {
+		repository
+			.settle(outside, &w.acme, &ended, &fence(revision))
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(replayed, settled);
 	assert_eq!(resources().await, closed);
 }
@@ -1119,6 +1166,7 @@ async fn refused_verdict_settlements_log_differing_dimensions_without_disclosing
 				reason: "Verified against quarterly figures".into(),
 			},
 			model: None,
+			same_family_judge: false,
 			cost_nanocredits: None,
 			judged_at: Utc::now(),
 			input_digest: Some(Sha256Digest::parse(&"a".repeat(64)).unwrap()),
@@ -1313,11 +1361,20 @@ async fn the_port_refuses_a_remote_run_and_a_queue_item(
 			run_revision: None,
 		};
 		assert!(matches!(
-			repository.settle(&w.acme, &transition, &fence).await,
+			test_root(async |outside| repository
+				.settle(outside, &w.acme, &transition, &fence)
+				.await)
+			.await,
 			Err(aidash_application::Error::Conflict(_))
 		));
 		assert_eq!(
-			w.store.task(&w.acme, task.id).await.unwrap().status,
+			crate::database::test_root(async |outside| w
+				.store
+				.task(outside, &w.acme, task.id)
+				.await)
+			.await
+			.unwrap()
+			.status,
 			task.status
 		);
 	};
@@ -1491,18 +1548,30 @@ async fn the_port_abandons_a_task_that_nobody_started(#[future] database: Databa
 	let repository = SettlementRepository {
 		store: store.clone(),
 	};
-	let settled = repository.settle(&acme, &transition, &fence).await.unwrap();
+	let settled =
+		test_root(async |outside| repository.settle(outside, &acme, &transition, &fence).await)
+			.await
+			.unwrap();
 	assert_eq!(settled.outcome(), transition.settlement().outcome());
-	let ended = store.task(&acme, task.id).await.unwrap();
+	let ended =
+		crate::database::test_root(async |outside| store.task(outside, &acme, task.id).await)
+			.await
+			.unwrap();
 	assert_eq!(
 		(ended.status, ended.revision),
 		(TaskStatus::Abandoned, task.revision + 1)
 	);
 	// The same end sent again finds its record and writes nothing.
-	let replayed = repository.settle(&acme, &transition, &fence).await.unwrap();
+	let replayed =
+		test_root(async |outside| repository.settle(outside, &acme, &transition, &fence).await)
+			.await
+			.unwrap();
 	assert_eq!(replayed, settled);
 	assert_eq!(
-		store.task(&acme, task.id).await.unwrap().revision,
+		crate::database::test_root(async |outside| store.task(outside, &acme, task.id).await)
+			.await
+			.unwrap()
+			.revision,
 		ended.revision
 	);
 }
@@ -2210,6 +2279,7 @@ async fn finalization_preserves_the_home_verdict_for_freeze_after_restart(
 			reason: "Reviewed the report.".into(),
 		},
 		model: None,
+		same_family_judge: false,
 		cost_nanocredits: None,
 		judged_at: Utc::now(),
 		input_digest: None,
@@ -2266,6 +2336,7 @@ async fn a_declaration_cannot_be_cancelled_as_unsent_after_freezing(
 	run.context.0["task_outcome"] = json!({"outcome":"could_not","reason":"instrument offline"});
 	let w = World::new(database.await, run).await;
 	let phase = aidash_domain::RunPhase::Cancelled;
+	let writer = w.run().await.metadata();
 	let mut tx = w.begin().await;
 	assert!(
 		terminal::run_end_in(tx.as_mut(), w.run, phase)
@@ -2275,7 +2346,7 @@ async fn a_declaration_cannot_be_cancelled_as_unsent_after_freezing(
 	);
 	terminal::freeze_in(
 		tx.as_mut(),
-		w.run,
+		&writer,
 		aidash_domain::RunPhase::Failed,
 		&Ending::default(),
 		version,
@@ -2588,7 +2659,10 @@ async fn a_remote_resume_is_resent_and_only_an_unheard_one_is_withdrawn(
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	let refused = store.task(&acme, task.id).await.unwrap();
+	let refused =
+		crate::database::test_root(async |outside| store.task(outside, &acme, task.id).await)
+			.await
+			.unwrap();
 	assert_eq!(
 		(refused.status, refused.revision),
 		(TaskStatus::Failed, failed.revision + 2)
@@ -2602,7 +2676,10 @@ async fn a_remote_resume_is_resent_and_only_an_unheard_one_is_withdrawn(
 		.unwrap()
 		.unwrap();
 	tx.commit().await.unwrap();
-	let running = store.task(&acme, task.id).await.unwrap();
+	let running =
+		crate::database::test_root(async |outside| store.task(outside, &acme, task.id).await)
+			.await
+			.unwrap();
 	let again = |operation| goals::Change {
 		expected_revision: refused.revision,
 		..same_goal(&running, operation)
@@ -2624,7 +2701,10 @@ async fn a_remote_resume_is_resent_and_only_an_unheard_one_is_withdrawn(
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	let kept = store.task(&acme, task.id).await.unwrap();
+	let kept =
+		crate::database::test_root(async |outside| store.task(outside, &acme, task.id).await)
+			.await
+			.unwrap();
 	assert_eq!(
 		(kept.status, kept.revision),
 		(TaskStatus::Running, running.revision)
@@ -2828,11 +2908,20 @@ async fn a_receiving_cards_root_task_settles_apart_from_the_homes_attempt(
 		.unwrap();
 	tx.commit().await.unwrap();
 
-	assert_eq!(store.task(&acme, root.id).await.unwrap().status, status);
+	assert_eq!(
+		crate::database::test_root(async |outside| store.task(outside, &acme, root.id).await)
+			.await
+			.unwrap()
+			.status,
+		status
+	);
 	let repo = SettlementRepository {
 		store: store.clone(),
 	};
-	let settled = repo.latest_for_task(&acme, root.id).await.unwrap().unwrap();
+	let settled = test_root(async |outside| repo.latest_for_task(outside, &acme, root.id).await)
+		.await
+		.unwrap()
+		.unwrap();
 	assert_eq!(
 		*settled.outcome(),
 		SettlementOutcome::TaskAttempt {
@@ -2850,7 +2939,7 @@ async fn a_receiving_cards_root_task_settles_apart_from_the_homes_attempt(
 		}
 	);
 	assert!(
-		repo.latest_for_run(&acme, record.id)
+		test_root(async |outside| repo.latest_for_run(outside, &acme, record.id).await)
 			.await
 			.unwrap()
 			.is_none(),
@@ -3221,8 +3310,7 @@ async fn abandon_across_a_crash(database: DatabaseFixture, run: Record) {
 	let repo = SettlementRepository {
 		store: store.clone(),
 	};
-	let settled = repo
-		.latest_for_task(&acme, parent.id)
+	let settled = test_root(async |outside| repo.latest_for_task(outside, &acme, parent.id).await)
 		.await
 		.unwrap()
 		.unwrap();

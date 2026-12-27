@@ -81,6 +81,7 @@ fn actor_label(origin: &BrowserOrigin) -> String {
 impl PlanConnections {
 	pub(crate) async fn status(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -89,7 +90,7 @@ impl PlanConnections {
 		plan_provider(&provider)?;
 		let owner = owner(&actor, origin.as_ref(), &tenant)?;
 		let connection = match &self.runtime.store.plan_connections {
-			Some(service) => service.status(&owner).await?,
+			Some(service) => service.status(outside, &owner).await?,
 			None => None,
 		};
 		let unavailable = self.runtime.store.plan_service().err();
@@ -106,6 +107,7 @@ impl PlanConnections {
 	/// callback URL from a port nothing listens on.
 	pub(crate) async fn start(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		headers: HeaderMap,
@@ -129,9 +131,9 @@ impl PlanConnections {
 			))?
 			.to_owned();
 		// Refuses a shared subject before OpenAI issues anything.
-		let saved_client = service.check(&owner, origin.identity_id).await?;
+		let saved_client = service.check(outside, &owner, origin.identity_id).await?;
 		let pool = &self.runtime.store.pool;
-		let host = domain::host_id(PlanConnectionHost::current(pool).await?)?;
+		let host = domain::host_id(PlanConnectionHost::current(outside, pool).await?)?;
 		let key = listener_key(&origin, &owner, provider)?;
 		let dashboard = oidc::required_config(&self.runtime)?
 			.public_origin
@@ -156,25 +158,30 @@ impl PlanConnections {
 			.redirect_uri(request.redirect_uri.clone())
 			.expires_at(expires_at)
 			.finish();
-		tokio::time::timeout_at(deadline, pending.reserve(pool))
+		outside
+			.deadline(deadline.saturating_duration_since(tokio::time::Instant::now()))
+			.run(pending.reserve(outside, pool))
 			.await
 			.map_err(|_| PlanAuthorization::ended())??;
 		let pool = pool.clone();
 		let install_id = state_hash.clone();
-		let listening = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async move |outside| {
-				loopback::install(
-					outside,
-					key,
-					install_id,
-					listener,
-					deadline,
-					dashboard,
-					move |key, id| key.check_pending(pool.clone(), id),
-				)
-			}),
-		)
-		.await;
+		let listening = loopback::install(
+			outside,
+			key,
+			install_id,
+			listener,
+			deadline,
+			dashboard,
+			move |key, id| {
+				let pool = pool.clone();
+				async move {
+					crate::database::run_owner(crate::database::run_root(async |outside| {
+						key.check_pending(outside, pool, id).await
+					}))
+					.await
+				}
+			},
+		);
 		let mut response = Response::ok().with_json(&Started {
 			attempt_id: state_hash,
 			expires_at,
@@ -191,6 +198,7 @@ impl PlanConnections {
 	/// owner; anything else is refused before OpenAI is called.
 	pub(crate) async fn complete(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -202,6 +210,7 @@ impl PlanConnections {
 		let origin = crate::dashboard_auth::required_origin(origin)?;
 		let completed = self
 			.finish(
+				outside,
 				&owner,
 				&origin,
 				provider,
@@ -217,6 +226,7 @@ impl PlanConnections {
 	/// A receipt-free poll can only check whether this attempt is still pending.
 	pub(crate) async fn received(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -233,12 +243,19 @@ impl PlanConnections {
 			.and_then(|receipt| loopback::captured(&key, &input.attempt_id, receipt));
 		let completed = if let Some(url) = captured {
 			Some(
-				self.finish(&owner, &origin, provider, &url, Some(&input.attempt_id))
-					.await?,
+				self.finish(
+					outside,
+					&owner,
+					&origin,
+					provider,
+					&url,
+					Some(&input.attempt_id),
+				)
+				.await?,
 			)
 		} else {
 			if !key
-				.check_pending(self.runtime.store.pool.clone(), input.attempt_id)
+				.check_pending(outside, self.runtime.store.pool.clone(), input.attempt_id)
 				.await?
 			{
 				return Err(PlanAuthorization::ended());
@@ -254,6 +271,7 @@ impl PlanConnections {
 	/// its code. Only the session, owner and provider that started it may.
 	async fn finish(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		owner: &Owner,
 		origin: &BrowserOrigin,
 		provider: Provider,
@@ -272,7 +290,7 @@ impl PlanConnections {
 				"the callback belongs to another attempt".into(),
 			));
 		}
-		let pending = PlanAuthorization::consume(&self.runtime.store.pool, id).await?;
+		let pending = PlanAuthorization::consume(outside, &self.runtime.store.pool, id).await?;
 		loopback::close(
 			&loopback::Key {
 				session: pending.session_id,
@@ -293,6 +311,7 @@ impl PlanConnections {
 		let verifier = SecretString::from(pending.pkce_verifier);
 		let outcome = service
 			.complete(
+				outside,
 				owner,
 				origin.identity_id,
 				Pending {
@@ -308,7 +327,7 @@ impl PlanConnections {
 			.await?;
 		Ok(Completed {
 			outcome,
-			connection: service.status(owner).await?,
+			connection: service.status(outside, owner).await?,
 		})
 	}
 
@@ -316,6 +335,7 @@ impl PlanConnections {
 	/// capability is turned off, so owners can always end their grant here.
 	pub(crate) async fn disconnect(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -333,13 +353,19 @@ impl PlanConnections {
 			.ok_or(domain::Failure::Unavailable(
 				domain::Unavailable::NeedsPostgresSecretStore,
 			))?
-			.disconnect(&owner, input.expected_revision, &actor_label(&origin))
+			.disconnect(
+				outside,
+				&owner,
+				input.expected_revision,
+				&actor_label(&origin),
+			)
 			.await?)
 	}
 
 	/// The owner's ChatGPT model list, read with their own Plan Connection.
 	pub(crate) async fn models(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -353,7 +379,7 @@ impl PlanConnections {
 			.plan_service()
 			.map_err(domain::Failure::from)?;
 		Ok(Models {
-			models: service.models(&owner).await?,
+			models: service.models(outside, &owner).await?,
 		})
 	}
 }
@@ -367,19 +393,21 @@ impl PlanConnections {
 /// behind cannot serve calls, and the next approval for the subject retries
 /// before it may map anyone else.
 pub(crate) async fn retire_unmapped(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	subject: &str,
 	actor: &str,
 ) -> Result<()> {
-	super::oauth_connections::retire_unmapped(f, tenant, subject, actor).await?;
-	super::oauth_clients::retire_subject(f, tenant, subject).await?;
-	super::site_signins::retire_unmapped(f, tenant, subject).await?;
+	super::oauth_connections::retire_unmapped(outside, f, tenant, subject, actor).await?;
+	super::oauth_clients::retire_subject(outside, f, tenant, subject).await?;
+	super::site_signins::retire_unmapped(outside, f, tenant, subject).await?;
 	let Some(service) = &f.store.plan_connections else {
 		return Ok(());
 	};
 	Ok(service
 		.retire_unmapped(
+			outside,
 			&Owner {
 				tenant: tenant.to_owned(),
 				subject: subject.to_owned(),
@@ -392,21 +420,26 @@ pub(crate) async fn retire_unmapped(
 /// [`retire_unmapped`] after a Mapping was disabled. The disable already
 /// committed, so a failure is logged rather than reported as the
 /// administrator's.
-pub(crate) async fn retire_disabled_mapping(f: &Federation, mapping: uuid::Uuid, actor: &str) {
+pub(crate) async fn retire_disabled_mapping(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	mapping: uuid::Uuid,
+	actor: &str,
+) {
 	let result = async {
 		// The disabled Mapping names its Tenant only once it is read.
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::IdentityTenants);
 		let Some(mapping) = f
 			.store
 			.pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				crate::apps::identity::models::DashboardMapping::find(tx, mapping).await
 			})
 			.await?
 		else {
 			return Ok(());
 		};
-		retire_unmapped(f, &mapping.tenant, &mapping.subject, actor).await
+		retire_unmapped(outside, f, &mapping.tenant, &mapping.subject, actor).await
 	}
 	.await;
 	if result.is_err() {

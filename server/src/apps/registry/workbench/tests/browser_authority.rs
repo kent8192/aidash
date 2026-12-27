@@ -6,6 +6,7 @@ use aidash_server::apps::identity::models::{
 };
 use aidash_server::authorization::Authorization;
 use aidash_server::config::OidcConfig;
+use aidash_server::database::test_root;
 use chrono::{Duration, Utc};
 use http::{HeaderMap, Method};
 use reinhardt::db::orm::Model;
@@ -19,13 +20,17 @@ async fn fixture_only_call_needs_no_identifiable_starter(#[future(awt)] workbenc
 	use std::collections::VecDeque;
 	let mut wb = workbench;
 	let tool = json!({"id":"simulated-unsafe","version":"1.0.0","kind":"tool","name":{"en":"Simulated"},"description":{"en":"Fixture"},"config":{"registry_deployment":wb.f.config.deployment,"provider":"integration.http@1","operation":"invoke","default_alias":"approval_tool","tier":"integration","narrow":{},"transport":{"transport":"http","endpoint":format!("{}/effect",wb.endpoint),"replay":"unsafe"}}});
-	wb.f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			serde_json::from_value(tool).unwrap(),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		wb.f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				serde_json::from_value(tool).unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let mut entry = wb.draft["entry"].clone();
 	entry["config"]["bindings"] = json!([{"kind":"tool","target":{"registry_deployment":wb.f.config.deployment,"id":"simulated-unsafe","version":"1.0.0"},"alias":"approval_tool","narrow":{}}]);
 	wb.draft = wb
@@ -69,13 +74,17 @@ async fn test_approval_belongs_to_its_starter_and_current_policy(
 	.await
 	.unwrap();
 	let tool = json!({"id":"approval-test-tool","version":"1.0.0","kind":"tool","name":{"en":"Approval fixture"},"description":{"en":"Fixture"},"config":{"registry_deployment":wb.f.config.deployment,"provider":"integration.http@1","operation":"invoke","default_alias":"approval_tool","tier":"integration","narrow":{},"transport":{"transport":"http","endpoint":format!("{}/effect",wb.endpoint),"replay":"unsafe"}}});
-	wb.f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			serde_json::from_value(tool).unwrap(),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		wb.f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				serde_json::from_value(tool).unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let mut entry = wb.draft["entry"].clone();
 	entry["config"]["bindings"] = json!([{"kind":"tool","target":{"registry_deployment":wb.f.config.deployment,"id":"approval-test-tool","version":"1.0.0"},"alias":"approval_tool","narrow":{}}]);
 	wb.draft = wb
@@ -126,10 +135,12 @@ async fn test_approval_belongs_to_its_starter_and_current_policy(
 			{"id":"call-2","function":{"name":"approval_tool","arguments":"{\"action\":\"read\",\"resource\":\"sandbox\",\"extra\":\"changed\"}"}}
 		]);
 	}
-	let (actor, _) =
-		aidash_server::dashboard_auth::actor_from_headers(&wb.f, &headers, &Method::GET)
+	let (actor, _) = test_root(async |outside| {
+		aidash_server::dashboard_auth::actor_from_headers(outside, &wb.f, &headers, &Method::GET)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let app = common::application_with(wb.f.clone(), |_| {
 		use aidash_server::apps::registry::workbench::views::test;
 		reinhardt::ServerRouter::new()
@@ -390,13 +401,17 @@ async fn a_call_needing_approval_without_a_starter_is_denied_unasked(
 	use std::{collections::VecDeque, sync::atomic::Ordering, time::Duration};
 	let (mut wb, headers, _) = browser_workbench;
 	let tool = json!({"id":"approval-test-tool","version":"1.0.0","kind":"tool","name":{"en":"Approval fixture"},"description":{"en":"Fixture"},"config":{"registry_deployment":wb.f.config.deployment,"provider":"integration.http@1","operation":"invoke","default_alias":"approval_tool","tier":"integration","narrow":{},"transport":{"transport":"http","endpoint":format!("{}/effect",wb.endpoint),"replay":"unsafe"}}});
-	wb.f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			serde_json::from_value(tool).unwrap(),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		wb.f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				serde_json::from_value(tool).unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let mut entry = wb.draft["entry"].clone();
 	entry["config"]["bindings"] = json!([{"kind":"tool","target":{"registry_deployment":wb.f.config.deployment,"id":"approval-test-tool","version":"1.0.0"},"alias":"approval_tool","narrow":{}}]);
 	wb.draft = wb
@@ -423,10 +438,17 @@ async fn a_call_needing_approval_without_a_starter_is_denied_unasked(
 	let id = if browser {
 		// The person starts the test; the session then loses its starter, as
 		// a session recorded before starters were would have none.
-		let (actor, _) =
-			aidash_server::dashboard_auth::actor_from_headers(&wb.f, &headers, &Method::GET)
-				.await
-				.unwrap();
+		let (actor, _) = test_root(async |outside| {
+			aidash_server::dashboard_auth::actor_from_headers(
+				outside,
+				&wb.f,
+				&headers,
+				&Method::GET,
+			)
+			.await
+		})
+		.await
+		.unwrap();
 		let app = common::application_with(wb.f.clone(), |_| {
 			use aidash_server::apps::registry::workbench::views::test;
 			reinhardt::ServerRouter::new()
@@ -524,10 +546,13 @@ async fn other_person_same_subject(
 		.create_with_conn(&mut db, &session)
 		.await
 		.unwrap();
-	let issued = Authorization {
-		pool: wb.f.store.pool.clone(),
-	}
-	.issue_credential("acme", "alice", 3600, "deployment_administrator")
+	let issued = test_root(async |outside| {
+		Authorization {
+			pool: wb.f.store.pool.clone(),
+		}
+		.issue_credential(outside, "acme", "alice", 3600, "deployment_administrator")
+		.await
+	})
 	.await
 	.unwrap();
 	let mapping = DashboardMapping::build()
@@ -564,10 +589,13 @@ async fn other_person_same_subject(
 			.parse()
 			.unwrap(),
 	);
-	aidash_server::dashboard_auth::actor_from_headers(&wb.f, &headers, &Method::GET)
-		.await
-		.unwrap()
-		.0
+	test_root(async |outside| {
+		aidash_server::dashboard_auth::actor_from_headers(outside, &wb.f, &headers, &Method::GET)
+			.await
+	})
+	.await
+	.unwrap()
+	.0
 }
 
 #[rstest::fixture]
@@ -626,10 +654,13 @@ async fn browser_workbench(
 		.create_with_conn(&mut db, &session)
 		.await
 		.unwrap();
-	let credential = Authorization {
-		pool: wb.f.store.pool.clone(),
-	}
-	.credentials("acme")
+	let credential = test_root(async |outside| {
+		Authorization {
+			pool: wb.f.store.pool.clone(),
+		}
+		.credentials(outside, "acme")
+		.await
+	})
 	.await
 	.unwrap()
 	.remove(0);
@@ -688,10 +719,12 @@ async fn native_draft_mutations_recheck_browser_authority(
 	browser_workbench: (Workbench, HeaderMap, DashboardSession),
 ) {
 	let (wb, headers, mut session) = browser_workbench;
-	let (actor, _) =
-		aidash_server::dashboard_auth::actor_from_headers(&wb.f, &headers, &Method::GET)
+	let (actor, _) = test_root(async |outside| {
+		aidash_server::dashboard_auth::actor_from_headers(outside, &wb.f, &headers, &Method::GET)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	// Act: capture the actor after applying this scenario authority configuration.
 	let app = captured_actor_application(&wb.f, actor).await;
 	let lease = reinhardt::db::orm::DatabaseConnectionLease::register(wb.f.store.pool.connection())
@@ -800,10 +833,13 @@ async fn a_removed_binding_disables_the_identity_before_workbench_authority_lock
 	let authorization = Authorization {
 		pool: wb.f.store.pool.clone(),
 	};
-	let issued = authorization
-		.issue_credential("acme", "alice", 3600, "fixture")
-		.await
-		.unwrap();
+	let issued = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "acme", "alice", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
 	wb.f.store
 		.pool
 		.atomic(&TEST_FIXTURE, async |tx| {
@@ -824,7 +860,11 @@ async fn a_removed_binding_disables_the_identity_before_workbench_authority_lock
 		})
 		.await
 		.unwrap();
-	let actor = authorization.authenticate(&issued.token).await.unwrap();
+	let actor = aidash_server::database::test_root(async |outside| {
+		authorization.authenticate(outside, &issued.token).await
+	})
+	.await
+	.unwrap();
 	wb.f.store =
 		wb.f.store
 			.clone()

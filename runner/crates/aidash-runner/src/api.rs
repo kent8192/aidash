@@ -1,6 +1,6 @@
 //! The typed routes of the Runner. Each family has its own trait, so
 //! `ControlPlane` keeps only health, activity and receipts.
-use crate::{ControlPlane, Plane, Reply, bad, refusal, telemetry};
+use crate::{ControlPlane, Plane, Reply, bad, refusal, script, telemetry};
 use aidash_runner_protocol::{
 	BackgroundProcesses, BrowserCallRequest, BrowserCallResult, BrowserStartRequest,
 	BrowserStarted, BrowserState, BrowserStopped, CommandRefusal, CommandRequest, CommandResult,
@@ -17,6 +17,7 @@ use aidash_runner_protocol::{
 		Acknowledged, AuthCallback, AuthChallenge, Chunk, Delivered, InputData, JobHealth,
 		JobRequest, JobResponse, PermissionAnswer, Received,
 	},
+	script::{ScriptReceipt, ScriptRun, ScriptStop, ScriptTest},
 	task::{
 		Active, Address, AllocationHealth, BackgroundEnded, BackgroundEndedRequest, BrowserRequest,
 		Cancelled, CapacityMetrics, ChangeLog, ChangeRequest, ClearStatus, ClearThread, Cleared,
@@ -292,6 +293,18 @@ pub trait IsolatedControl: Send + Sync {
 	) -> Reply<DocumentChunk>;
 }
 
+/// Script tools (#1657). Each call answers within a time of its own, whether or
+/// not the script has ended, and a repeated call answers for the same script.
+#[async_trait::async_trait]
+pub trait ScriptControl: Send + Sync {
+	/// Start a script in the Run's Task Pod, or say how it is doing.
+	async fn run_script(&self, task: Uuid, call: TaskRequest<ScriptRun>) -> Reply<ScriptReceipt>;
+	/// Stop a script, or refuse one that may still be on its way.
+	async fn stop_script(&self, task: Uuid, call: TaskRequest<ScriptStop>) -> Reply<ScriptReceipt>;
+	/// Run an example test in a sandbox that holds no Task authority.
+	async fn test_script(&self, test: ScriptTest) -> Reply<ScriptReceipt>;
+}
+
 #[async_trait::async_trait]
 pub trait CapacityControl: Send + Sync {
 	async fn storage_capacity(&self) -> Reply<StorageCapacity>;
@@ -309,6 +322,7 @@ pub trait RunnerApi:
 	+ ExternalAgentControl
 	+ BaseBlobControl
 	+ IsolatedControl
+	+ ScriptControl
 	+ CapacityControl
 {
 }
@@ -321,6 +335,7 @@ impl<T> RunnerApi for T where
 		+ ExternalAgentControl
 		+ BaseBlobControl
 		+ IsolatedControl
+		+ ScriptControl
 		+ CapacityControl
 {
 }
@@ -332,6 +347,7 @@ type Guests = Arc<dyn GuestControl>;
 type ExternalAgents = Arc<dyn ExternalAgentControl>;
 type BaseBlobs = Arc<dyn BaseBlobControl>;
 type Isolated = Arc<dyn IsolatedControl>;
+type Scripts = Arc<dyn ScriptControl>;
 type Capacity = Arc<dyn CapacityControl>;
 
 fn parse<T: DeserializeOwned>(body: &Bytes) -> Reply<T> {
@@ -850,6 +866,39 @@ pub(crate) fn isolated(plane: Isolated) -> Router<Plane> {
 			"/v2/document-jobs/{operation}/files/{file}",
 			get(document_output),
 		)
+		.with_state(plane)
+}
+
+/// A script's dependency files make its body too large to read between requests.
+async fn run_script(State(p): State<Scripts>, Path(task): Path<String>, body: Bytes) -> Response {
+	let read = script::blocking(move || Ok((telemetry::Fields::parse(&body), parse(&body))));
+	let (fields, call) = match read.await {
+		Ok(read) => read,
+		Err(failure) => return failure.into_response(),
+	};
+	let result = async { p.run_script(uuid(&task)?, call?).await };
+	let mut response = result.await.map(Json).into_response();
+	response.extensions_mut().insert(fields);
+	response
+}
+
+async fn test_script(State(p): State<Scripts>, body: Bytes) -> Reply<Json<ScriptReceipt>> {
+	let test = script::blocking(move || parse(&body)).await?;
+	p.test_script(test).await.map(Json)
+}
+
+pub(crate) fn scripts(plane: Scripts) -> Router<Plane> {
+	let program = || DefaultBodyLimit::max(script::BODY_BYTES);
+	Router::new()
+		.route(
+			"/v3/tasks/{task}/scripts/run",
+			post(run_script).layer(program()),
+		)
+		.route(
+			"/v3/tasks/{task}/scripts/stop",
+			task_call!(Scripts, stop_script),
+		)
+		.route("/v2/script-tests", post(test_script).layer(program()))
 		.with_state(plane)
 }
 

@@ -1415,6 +1415,7 @@ fn thread_with_own_events(own: uuid::Uuid, own_events: u128) -> crate::ThreadSna
 			node: "brave-otter-k3m9q2xa".parse().unwrap(),
 			title: "title".into(),
 			created_by: "subject".into(),
+			completion_review: None,
 			revision: 1,
 			created_at: at,
 		},

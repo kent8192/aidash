@@ -568,7 +568,7 @@ impl Inspection {
 			return;
 		}
 		if !AgentBindings::from_stored(saved.agent.config.clone())
-			.is_ok_and(|config| config.exposure_policy().is_deferred())
+			.is_ok_and(|config| config.exposure_policy().is_ok_and(|p| p.is_deferred()))
 		{
 			return;
 		}

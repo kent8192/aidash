@@ -83,6 +83,9 @@ impl DiscoveryScope for ReadAdapter<'_> {
 	) -> Result<bool> {
 		self.0.placement_turn(run, space, now).await
 	}
+	async fn completion_review_decided(&mut self, id: Uuid) -> Result<bool> {
+		self.0.completion_review_decided(id).await
+	}
 	async fn human_answered(&mut self, id: Uuid) -> Result<bool> {
 		self.0.human_answered(id).await
 	}
@@ -353,6 +356,10 @@ pub async fn due_read_only(
 				OutageTurn::At { due, .. } => due.min(started_at + OUTAGE_BOUND),
 				OutageTurn::Wait { .. } => wake_at,
 			}),
+			aidash_domain::run_state::ActivationTrigger::CompletionReview { review_id } => scope
+				.completion_review_decided(review_id)
+				.await?
+				.then_some(now),
 			aidash_domain::run_state::ActivationTrigger::HumanRequest {
 				request_id,
 				answer_by,
@@ -476,11 +483,12 @@ pub async fn discover(
 	scope: &mut dyn DiscoveryScope,
 	node: &str,
 	mut cursor: RecoveryCursor,
-	round: Option<DateTime<Utc>>,
+	mut round: Option<DateTime<Utc>>,
 ) -> Result<DiscoveryBatch> {
 	let now = scope.now().await?;
-	let resumed = cursor.is_some();
-	let mut round = round.filter(|_| resumed);
+	// Claiming the first of several candidates rewinds the cursor to the
+	// front. Keep this round until the other candidates get their turn.
+	let resumed = cursor.is_some() || round.is_some();
 	let mut seen = std::collections::HashSet::new();
 	let mut candidates = Vec::new();
 	let mut next_wake_at = None;
@@ -1186,7 +1194,7 @@ pub async fn publish(
 	if transport.disconnected() {
 		return Err(unavailable());
 	}
-	let visibility = repository.visibility().await?;
+	let visibility = repository.visibility(outside).await?;
 	let token = Uuid::new_v4();
 	let rows = repository.publish_batch(outside, token, position).await?;
 	// Record broker acknowledgements outside the Visibility Epoch.
@@ -1269,7 +1277,7 @@ pub async fn receive(
 		}
 	};
 	let disposition = async {
-		let visibility = repository.visibility().await?;
+		let visibility = repository.visibility(outside).await?;
 		let handoff = claim(outside, repository, &envelope).await?;
 		Result::Ok((visibility, handoff))
 	}

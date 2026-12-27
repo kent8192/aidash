@@ -19,12 +19,6 @@ pub trait CoreToolCatalog: Send + Sync {
 	fn pre_scratch_specifications(&self) -> BTreeMap<String, ToolSpec> {
 		BTreeMap::new()
 	}
-	/// The Skill tool declarations that needed a Skill digest from the model:
-	/// `skill_list` 1.0.0, `skill_load` 1.0.0 and `skill_read` 1.1.0 (#1844).
-	/// A tool missing here keeps its current declaration for that version.
-	fn digest_skill_specifications(&self) -> BTreeMap<String, ToolSpec> {
-		BTreeMap::new()
-	}
 	fn provider_available(
 		&self,
 		descriptor: &aidash_domain::tool::providers::ToolDescriptor,
@@ -224,6 +218,29 @@ pub trait SkillSource: Send + Sync {
 		&self,
 		request: aidash_domain::registry::skill_import::ImportRequest,
 	) -> crate::Result<aidash_domain::registry::skill_import::ImportResult>;
+}
+
+/// One dependency file of a Script tool, checked against its pin and read but
+/// not extracted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptPackage {
+	pub filename: String,
+	pub bytes: Vec<u8>,
+	/// Every path inside the archive.
+	pub entries: Vec<String>,
+	/// A file in it is native code by its first bytes.
+	pub native: bool,
+}
+
+/// Fetches the exact file a Script tool dependency pins (#1657 d5).
+#[async_trait]
+pub trait ScriptPackages: Send + Sync {
+	/// Refuses a file that is larger than `limit` or does not match its pin.
+	async fn fetch(
+		&self,
+		dependency: &aidash_domain::tool::script::ScriptDependency,
+		limit: usize,
+	) -> Result<ScriptPackage>;
 }
 
 /// Names the Agent Plugin to import from a public GitHub URL.

@@ -7,6 +7,7 @@ use crate::Result;
 use crate::apps::execution::models::Event;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::database::native;
+use crate::database::test_root;
 use aidash_application::tenancy::TenancyScope;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::Order;
@@ -434,13 +435,18 @@ async fn publication_checks_thread_and_node_keys_before_acquisition_and_preserve
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	let local = store.committed_event(&scope, id).await.unwrap();
-	assert_eq!(local.thread_id, Some(thread.id));
-	assert_eq!(local.node.as_ref(), Some(&thread.node));
-	let rows = store
-		.events(&scope, local.sequence, None, 10)
+	let local = test_root(async |outside| store.committed_event(outside, &scope, id).await)
 		.await
 		.unwrap();
+	assert_eq!(local.thread_id, Some(thread.id));
+	assert_eq!(local.node.as_ref(), Some(&thread.node));
+	let rows = test_root(async |outside| {
+		store
+			.events(outside, &scope, local.sequence, None, 10)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(rows.len(), 2);
 	assert_eq!(rows[0].node.as_ref(), Some(&thread.node));
 	assert_eq!(rows[0].kind, "test.remote");
@@ -504,7 +510,9 @@ async fn publication_uses_one_reusable_session_for_worker_and_egress_writes(
 		}
 		pool.close().await;
 	}
-	let rows = store.events(&scope, 0, None, 10).await.unwrap();
+	let rows = test_root(async |outside| store.events(outside, &scope, 0, None, 10).await)
+		.await
+		.unwrap();
 	assert_eq!(
 		rows.iter().map(|row| row.data.clone()).collect::<Vec<_>>(),
 		[
@@ -759,12 +767,19 @@ async fn publication_holds_the_key_through_deferred_commit_and_never_leaks_a_cur
 		.unwrap_err();
 		assert!(refused.has_database_code("55P03"), "{refused:?}");
 		claim.rollback().await.unwrap();
+		// This task holds two transactions, so the emit has a task of its own.
+		let (emitter, tenant) = (store.clone(), scope.clone());
 		let busy = timeout(
 			Duration::from_secs(2),
-			store.emit(&scope, None, "test.next", json!({"key":"next"})),
+			tokio::spawn(test_root(async move |outside| {
+				emitter
+					.emit(outside, &tenant, None, "test.next", json!({"key":"next"}))
+					.await
+			})),
 		)
 		.await
 		.expect("standalone retry budget must be finite")
+		.unwrap()
 		.unwrap_err();
 		assert!(super::yielded(&busy), "{busy:?}");
 		assert!(page(&store.pool, &scope, 0).await.is_empty());
@@ -776,10 +791,13 @@ async fn publication_holds_the_key_through_deferred_commit_and_never_leaks_a_cur
 	})
 	.await
 	.expect("did not observe the PostgreSQL commit barrier");
-	let next = store
-		.emit(&scope, None, "test.next", json!({"key":"next"}))
-		.await
-		.unwrap();
+	let next = test_root(async |outside| {
+		store
+			.emit(outside, &scope, None, "test.next", json!({"key":"next"}))
+			.await
+	})
+	.await
+	.unwrap();
 	let rows = page(&store.pool, &scope, 0).await;
 	assert_eq!(
 		rows.iter().map(|row| row.id).collect::<Vec<_>>(),

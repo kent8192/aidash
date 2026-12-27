@@ -9,7 +9,7 @@ use aidash_domain::{
 use chrono::{DateTime, Utc};
 use reinhardt::db::{
 	backends::TransactionExecutor,
-	orm::{Filter, FilterOperator, FilterValue, Model, OuterRef},
+	orm::{Filter as OrmFilter, FilterOperator, FilterValue, Model, OuterRef},
 };
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, Func, JoinType, Order, PostgresQueryBuilder, Query,
@@ -46,6 +46,7 @@ pub(crate) fn domain(row: DutyRecord) -> Result<Duty> {
 		definition: Definition {
 			playbook: row.playbook.map(|value| value.0),
 			scratch_space_id: row.scratch_space_id,
+			completion_review: row.completion_review,
 			task_model: row.task_model.map(|value| value.0),
 			title: row.title,
 			mission: row.mission,
@@ -73,6 +74,9 @@ pub(crate) fn domain(row: DutyRecord) -> Result<Duty> {
 				.watcher
 				.map(|watcher| serde_json::from_value(watcher.0))
 				.transpose()?,
+			router_tool: row.router_tool,
+			watcher_tool: row.watcher_tool,
+			allowed_script_tools: serde_json::from_value(row.allowed_script_tools.0)?,
 		},
 		anchor: row.anchor,
 		next_scheduled_at: row.next_scheduled_at,
@@ -108,6 +112,7 @@ fn write(row: &mut DutyRecord, duty: &Duty) -> Result<()> {
 	row.playbook = definition.playbook.clone().map(reinhardt::db::orm::Json);
 	row.task_model = definition.task_model.clone().map(reinhardt::db::orm::Json);
 	row.scratch_space_id = definition.scratch_space_id;
+	row.completion_review = definition.completion_review;
 	row.agent_id = definition.agent.as_ref().map(|agent| agent.id.clone());
 	row.agent_version = definition.agent.as_ref().map(|agent| agent.version.clone());
 	row.trigger = definition
@@ -128,6 +133,10 @@ fn write(row: &mut DutyRecord, duty: &Duty) -> Result<()> {
 		.as_ref()
 		.map(|watcher| serde_json::to_value(watcher).map(reinhardt::db::orm::Json))
 		.transpose()?;
+	row.router_tool = definition.router_tool.clone();
+	row.watcher_tool = definition.watcher_tool.clone();
+	row.allowed_script_tools =
+		reinhardt::db::orm::Json(serde_json::to_value(&definition.allowed_script_tools)?);
 	row.watcher_next_at = duty.watcher_next_at;
 	row.anchor = duty.anchor;
 	row.next_scheduled_at = duty.next_scheduled_at;
@@ -170,6 +179,7 @@ pub(crate) async fn insert(
 		.task_model(None)
 		.playbook(None)
 		.scratch_space_id(None)
+		.completion_review(None)
 		.trigger(None)
 		.approval_mode(None)
 		.max_lateness_seconds(0)
@@ -191,6 +201,9 @@ pub(crate) async fn insert(
 		.watcher(None)
 		.watcher_next_at(None)
 		.template(None)
+		.router_tool(None)
+		.watcher_tool(None)
+		.allowed_script_tools(reinhardt::db::orm::Json(Value::Array(vec![])))
 		.finish();
 	write(&mut row, duty)?;
 	DutyRecord::objects()
@@ -847,7 +860,7 @@ pub(crate) async fn ticks_page(
 						EventOutcome::Started.as_str(),
 						EventOutcome::Failed.as_str(),
 					]))
-					.filter(Filter::new(
+					.filter(OrmFilter::new(
 						DutyEventRecord::field_task_id().name(),
 						FilterOperator::Eq,
 						FilterValue::OuterRef(task),
@@ -957,7 +970,11 @@ pub(crate) struct Ended {
 }
 
 /// Started ticks whose Tasks have ended, across Tenants.
-pub(crate) async fn ended(pool: &Pool, limit: u64) -> Result<Vec<Ended>> {
+pub(crate) async fn ended(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	limit: u64,
+) -> Result<Vec<Ended>> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
 	let rows: Vec<TickTask> = native::query_as(
 		&tick_tasks()
@@ -970,7 +987,7 @@ pub(crate) async fn ended(pool: &Pool, limit: u64) -> Result<Vec<Ended>> {
 			.to_string(PostgresQueryBuilder),
 	)
 	.columns(&TICK_TASK)
-	.fetch_all(pool.in_scope(&scope))
+	.fetch_all(pool.in_scope_with(outside, &scope))
 	.await?;
 	Ok(rows
 		.into_iter()
@@ -1031,6 +1048,7 @@ pub(crate) async fn settle_tick(
 /// id)` a previous page ended at. Each is claimed again, with `SKIP LOCKED`,
 /// in its Requester's own transaction.
 pub(crate) async fn due(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	now: DateTime<Utc>,
 	after: Option<(DateTime<Utc>, Uuid)>,
@@ -1039,7 +1057,7 @@ pub(crate) async fn due(
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
 	let rows: Vec<(String, Uuid, DateTime<Utc>)> = native::query_as(&due_query(now, after, limit))
 		.columns(&["tenant", "id", "next_fire_at"])
-		.fetch_all(pool.in_scope(&scope))
+		.fetch_all(pool.in_scope_with(outside, &scope))
 		.await?;
 	Ok(rows)
 }

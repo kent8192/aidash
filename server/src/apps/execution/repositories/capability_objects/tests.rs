@@ -423,11 +423,14 @@ async fn the_bytes_of_a_stopped_writer_are_collected_from_its_reservation(
 		1
 	);
 
-	store
-		.capabilities
-		.reap_transfers(&store.pool, None, Duration::from_secs(10))
-		.await
-		.unwrap();
+	crate::database::test_root(async |outside| {
+		store
+			.capabilities
+			.reap_transfers(outside, &store.pool, None, Duration::from_secs(10))
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(reservations().await.is_empty());
 	assert!(
 		blobs

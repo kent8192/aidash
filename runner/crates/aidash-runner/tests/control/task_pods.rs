@@ -1042,6 +1042,29 @@ async fn the_monitor_stops_neither_an_idle_nor_an_unknown_pod() {
 	.await
 	.expect("the monitor did not reach the idle Pod");
 	assert_eq!(running().await, before);
+	// A sample of 500 MiB grows the reservation to 768 MiB on the same Pod.
+	let patch = timeout(Duration::from_secs(5), async {
+		loop {
+			if let Some((_, patch)) = cluster
+				.resizes
+				.lock()
+				.unwrap()
+				.iter()
+				.find(|(pod, _)| pod == &name)
+			{
+				return patch.clone();
+			}
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("the monitor did not resize the Pod");
+	assert_eq!(patch["metadata"]["uid"], unready["uid"]);
+	assert!(patch["metadata"]["resourceVersion"].is_string());
+	assert_eq!(
+		patch["spec"],
+		json!({"resources":{"requests":{"cpu":"250m","memory":(768 << 20).to_string()}}})
+	);
 }
 
 #[tokio::test]

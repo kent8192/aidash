@@ -122,7 +122,12 @@ impl AccessBoundary {
 		self
 	}
 
-	async fn authorize(&self, runtime: &Federation, request: &Request) -> Result<()> {
+	async fn authorize(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		runtime: &Federation,
+		request: &Request,
+	) -> Result<()> {
 		match self.requirement {
 			Requirement::Public => return Ok(()),
 			Requirement::Peer => {
@@ -134,7 +139,7 @@ impl AccessBoundary {
 				{
 					return Err(Error::Invalid("unsupported federation protocol".into()));
 				}
-				admit_peer(runtime, request).await?;
+				admit_peer(outside, runtime, request).await?;
 				return Ok(());
 			}
 			Requirement::Authenticated
@@ -161,7 +166,7 @@ impl AccessBoundary {
 		} else if let Some(token) =
 			token.filter(|token| deployment_administrator_token::recognizes(token))
 		{
-			let origin = deployment_administrator_token::origin(runtime, token).await?;
+			let origin = deployment_administrator_token::origin(outside, runtime, token).await?;
 			// Preserve the former bearer route policy. The browser has its own
 			// write allowlist because it acts in an interactive context.
 			if !matches!(
@@ -179,6 +184,7 @@ impl AccessBoundary {
 				.is_none()
 		{
 			let (actor, owner) = super::credential_cells::authenticate(
+				outside,
 				&runtime.store,
 				token.ok_or(Error::Unauthorized)?,
 			)
@@ -189,9 +195,13 @@ impl AccessBoundary {
 			if runtime.config.dashboard_session().is_none() {
 				return Err(Error::Unauthorized);
 			}
-			let (actor, origin) =
-				dashboard_auth::actor_from_headers(runtime, &request.headers, &request.method)
-					.await?;
+			let (actor, origin) = dashboard_auth::actor_from_headers(
+				outside,
+				runtime,
+				&request.headers,
+				&request.method,
+			)
+			.await?;
 			if matches!(actor, Actor::DeploymentAdministrator)
 				&& !browser_deployment_administrator_allowed(&request.method, request.uri.path())
 			{
@@ -206,7 +216,7 @@ impl AccessBoundary {
 			// Even identity-only endpoints that do not open an Access transaction
 			// are new protected operations. User-issued bearer credentials retain
 			// their original source Mapping and must check the common authority.
-			identity.check_binding(&binding).await?;
+			identity.check_binding(outside, &binding).await?;
 		}
 		if matches!(self.requirement, Requirement::DeploymentAdministrator)
 			&& !matches!(actor, Actor::DeploymentAdministrator)
@@ -240,7 +250,10 @@ impl Middleware for AccessBoundary {
 			let runtime = Federation::inject(&context)
 				.await
 				.map_err(|error| Error::Unavailable(error.to_string()))?;
-			self.authorize(&runtime, &request).await?;
+			crate::database::run_owner(crate::database::run_root(async |outside| {
+				self.authorize(outside, &runtime, &request).await
+			}))
+			.await?;
 			let protection = reinhardt::Depends::<crate::http::Protection>::resolve_from_registry(
 				&context, true,
 			)
@@ -294,12 +307,16 @@ impl Middleware for AccessBoundary {
 				// Nobody decides their own registration. Every other write checks the
 				// Deployment Administrator's grant in the transaction that writes
 				// (ADR 0234), so no transaction of this boundary is open beside it.
-				let identity = runtime
-					.store
-					.pool
-					.atomic(&TenancyScope::NoTenant, async |tx| {
-						DashboardRegistrationRequest::identity_of(tx, registration).await
-					})
+				let identity =
+					crate::database::run_owner(crate::database::run_root(async |outside| {
+						runtime
+							.store
+							.pool
+							.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+								DashboardRegistrationRequest::identity_of(tx, registration).await
+							})
+							.await
+					}))
 					.await?;
 				if identity == Some(origin.identity_id) {
 					return Err(Error::ForbiddenBecause(
@@ -308,7 +325,12 @@ impl Middleware for AccessBoundary {
 				}
 			}
 			let _visibility = if self.visibility {
-				Some(VisibilityEpoch::begin_for(&runtime.store, "http").await?)
+				Some(
+					crate::database::run_owner(crate::database::run_root(async |outside| {
+						VisibilityEpoch::begin_for(outside, &runtime.store, "http").await
+					}))
+					.await?,
+				)
 			} else {
 				None
 			};
@@ -337,7 +359,11 @@ impl Middleware for AccessBoundary {
 /// Decides who a Federation request is, from the token it carries and the
 /// request it is bound to (ADR 0064). Every refusal up to the signature is the
 /// same `Unauthorized`.
-async fn admit_peer(runtime: &Federation, request: &Request) -> Result<()> {
+async fn admit_peer(
+	outside: &mut aidash_application::OutsideTx,
+	runtime: &Federation,
+	request: &Request,
+) -> Result<()> {
 	let token = bearer(&request.headers).ok_or(Error::Unauthorized)?;
 	let claims = FederationClaims::unverified(token).map_err(|_| Error::Unauthorized)?;
 	let digest = super::http_auth::peer_request(request).ok_or(Error::Unauthorized)?;
@@ -347,15 +373,14 @@ async fn admit_peer(runtime: &Federation, request: &Request) -> Result<()> {
 	) else {
 		return Err(Error::Unauthorized);
 	};
+	let inbound = Inbound {
+		receiver,
+		sender: sender.clone(),
+		subject: claims.subject,
+		proof: Proof::Token(token.to_owned()),
+	};
 	let admitted = crate::apps::federation::remote::services::inbound::accept(
-		Inbound {
-			receiver,
-			sender: sender.clone(),
-			subject: claims.subject,
-			proof: Proof::Token(token.to_owned()),
-		},
-		&digest,
-		runtime,
+		outside, inbound, &digest, runtime,
 	)
 	.await?;
 	request

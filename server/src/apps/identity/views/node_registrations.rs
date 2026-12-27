@@ -21,7 +21,14 @@ pub async fn list(
 	Path((tenant, node)): Path<(String, String)>,
 	Query(page): Query<MappingPage>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.list(actor, origin, tenant, node, page).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			service
+				.list(outside, actor, origin, tenant, node, page)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[get(
@@ -36,7 +43,14 @@ pub async fn history(
 	Path((tenant, node)): Path<(String, String)>,
 	Query(page): Query<HistoryPage>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.history(actor, origin, tenant, node, page).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			service
+				.history(outside, actor, origin, tenant, node, page)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[post(
@@ -51,7 +65,14 @@ pub async fn set(
 	Path((tenant, node)): Path<(String, String)>,
 	Json(input): Json<RegistrationInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.set(actor, origin, tenant, node, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			service
+				.set(outside, actor, origin, tenant, node, input)
+				.await,
+		)
+	}))
+	.await
 }
 
 /// The three path segments of one registration; tuple extraction stops at two strings.
@@ -78,11 +99,14 @@ pub async fn set_tool_lists(
 	}): PathStruct<RegistrationPath>,
 	Json(input): Json<ToolListsInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(
-		service
-			.set_tool_lists(actor, origin, tenant, node, source_node, input)
-			.await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			service
+				.set_tool_lists(outside, actor, origin, tenant, node, source_node, input)
+				.await,
+		)
+	}))
+	.await
 }
 
 /// The tools the registered Node offers to be requested (ADR 0139).
@@ -101,11 +125,14 @@ pub async fn remote_tools(
 		source_node,
 	}): PathStruct<RegistrationPath>,
 ) -> ViewResult<Response> {
-	crate::http::json(
-		service
-			.remote_tools(actor, origin, tenant, node, source_node)
-			.await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			service
+				.remote_tools(outside, actor, origin, tenant, node, source_node)
+				.await,
+		)
+	}))
+	.await
 }
 
 /// The calls of remote Runs that wait for this registration's list holders (ADR 0139).
@@ -125,11 +152,22 @@ pub async fn tool_asks(
 	}): PathStruct<RegistrationPath>,
 	Query(page): Query<ToolAskPage>,
 ) -> ViewResult<Response> {
-	crate::http::json(
-		service
-			.tool_asks(actor, origin, tenant, node, source_node, page.cursor)
-			.await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			service
+				.tool_asks(
+					outside,
+					actor,
+					origin,
+					tenant,
+					node,
+					source_node,
+					page.cursor,
+				)
+				.await,
+		)
+	}))
+	.await
 }
 
 /// The path of one answer: a registration and the waiting call's admission or grant.

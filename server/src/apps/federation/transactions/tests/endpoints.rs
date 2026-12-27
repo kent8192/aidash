@@ -256,7 +256,7 @@ async fn tenant_subject_abort_is_durable_while_recovery_owns_the_lease(
 		.runtime
 		.store
 		.control_pool
-		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.begin_elsewhere(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
 	aidash_server::database::lock_order::advisory_xact(
@@ -274,7 +274,10 @@ async fn tenant_subject_abort_is_durable_while_recovery_owns_the_lease(
 	.await
 	.unwrap();
 	// Act
-	let pending = coordinator::advance(&app.runtime, id).await;
+	let pending = aidash_server::database::test_root(async |outside| {
+		coordinator::advance(outside, &app.runtime, id).await
+	})
+	.await;
 	let aborted = tokio::time::timeout(
 		std::time::Duration::from_secs(2),
 		member.post(&format!("/api/transactions/{id}/abort"), &json!({}), "json"),
@@ -390,9 +393,11 @@ async fn pending_visibility_and_commit_epoch_prevent_stale_inference(
 	let created = thread(&member, "Pending visibility").await;
 	let path = format!("/api/threads/{}", created["id"].as_str().unwrap());
 	let mut db = app.database.lease.handle();
-	let mut visibility = VisibilityEpoch::begin_for(&app.runtime.store, "test")
-		.await
-		.unwrap();
+	let mut visibility = aidash_server::database::test_root(async |outside| {
+		VisibilityEpoch::begin_for(outside, &app.runtime.store, "test").await
+	})
+	.await
+	.unwrap();
 	let participant = AtomicParticipant::build()
 		.coordinator(node(&app).await.as_str())
 		.digest("visibility-fixture")
@@ -429,7 +434,10 @@ async fn pending_visibility_and_commit_epoch_prevent_stale_inference(
 		.execute(&sql, convert_values(values))
 		.await
 		.unwrap();
-	let resumed = visibility.resume(&app.runtime.store).await;
+	let resumed = aidash_server::database::test_root(async |outside| {
+		visibility.resume(outside, &app.runtime.store).await
+	})
+	.await;
 	// Assert
 	assert_json(hidden, 503);
 	assert!(matches!(resumed, Err(Error::StaleInference)));

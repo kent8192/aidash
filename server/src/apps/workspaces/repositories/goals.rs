@@ -425,6 +425,14 @@ pub(crate) async fn change_under<'tx>(
 			},
 		)
 		.await?;
+		if input.goal != task.goal {
+			crate::apps::execution::repositories::completion_reviews::retire_for_task(
+				tx,
+				task.id,
+				"Goal changed during Completion Review",
+			)
+			.await?;
+		}
 	}
 	detail.goal = input.goal;
 	Ok((detail, remote))
@@ -486,6 +494,12 @@ async fn finish_restart(tx: &mut dyn TransactionExecutor, mut run: Run) -> Resul
 	run.context.final_completion = None;
 	run.context.final_settlement = None;
 	run.context.task_outcome = None;
+	crate::apps::execution::repositories::completion_reviews::retire_for_run(
+		tx,
+		run.id,
+		"Card continued with a new completion attempt",
+	)
+	.await?;
 	run.context.completion_attempt = run
 		.context
 		.completion_attempt

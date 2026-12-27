@@ -24,15 +24,18 @@ async fn registry_validation_and_query_filters_are_applied_before_persistence(
 	// Arrange
 	let app = endpoint.await;
 	let registrar = crate::endpoint::tenant_subject(&app, "registrar").await;
-	let seeded_definitions = app
-		.runtime
-		.registry
-		.list(
-			&aidash_domain::tenancy::TenantName::new("endpoint").unwrap(),
-			&Default::default(),
-		)
-		.await
-		.unwrap();
+	let seeded_definitions = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.registry
+			.list(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("endpoint").unwrap(),
+				&Default::default(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let mut invalid = skill.clone();
 	invalid["schema"] = json!({"type":"unknown-json-schema-type"});
 	// Act
@@ -85,7 +88,11 @@ async fn registry_validation_and_query_filters_are_applied_before_persistence(
 			agent["id"].as_str().unwrap()
 		})
 		.collect();
-	let mut expected = BTreeSet::from([conductor::ID, configurator::ID]);
+	let mut expected = BTreeSet::from([
+		conductor::ID,
+		configurator::ID,
+		aidash_domain::registry::bindings::builtin_agents::SCRIPT_RUNNER_ID,
+	]);
 	expected.extend(
 		aidash_domain::registry::bindings::builtin_agents::IDS
 			.iter()
@@ -157,15 +164,18 @@ async fn registration_rolls_back_invalid_requests_and_replays_concurrent_retries
 	// Arrange: one key survives a failed attempt, then two concurrent retries.
 	let app = endpoint.await;
 	let registrar = crate::endpoint::tenant_subject(&app, "registrar").await;
-	let seeded_definitions = app
-		.runtime
-		.registry
-		.list(
-			&aidash_domain::tenancy::TenantName::new("endpoint").unwrap(),
-			&Default::default(),
-		)
-		.await
-		.unwrap();
+	let seeded_definitions = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.registry
+			.list(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("endpoint").unwrap(),
+				&Default::default(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let key = Uuid::new_v4();
 	registrar
 		.set_header("Idempotency-Key", &key.to_string())
