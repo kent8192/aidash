@@ -476,9 +476,15 @@ async fn resume(
 ) -> crate::Result<Option<goals::Resend>> {
 	// Match interaction's Task lock before resume acquires the Run or grant.
 	let locked = goals::locked_task(tx.as_mut(), task.id).await?;
-	goals::change_under(tx.as_mut(), &locked, "alice", change, authority)
-		.await
-		.map(|(_, resend)| resend)
+	crate::apps::identity::services::goal_edits::change_under(
+		tx.as_mut(),
+		&locked,
+		"alice",
+		change,
+		authority,
+	)
+	.await
+	.map(|(_, resend)| resend)
 }
 
 fn denied<T>(result: crate::Result<T>, expected: ResumeDenied) {
@@ -1315,7 +1321,7 @@ async fn prose_free_technical_retry_under_same_goal_and_guardrails(
 
 	// 2. Rejected for anybody but the person who gave the Task.
 	let mut tx = w.begin().await;
-	let unauthorized = goals::change_under(
+	let unauthorized = crate::apps::identity::services::goal_edits::change_under(
 		tx.as_mut(),
 		&failed,
 		"mallory",
@@ -1457,7 +1463,13 @@ async fn a_resume_reads_every_live_fact_in_its_own_transaction(
 	}
 	let mut tx = w.begin().await;
 	assert!(matches!(
-		goals::change(tx.as_mut(), &failed, "alice", same_goal(&failed, 201)).await,
+		crate::apps::identity::services::goal_edits::change(
+			tx.as_mut(),
+			&failed,
+			"alice",
+			same_goal(&failed, 201)
+		)
+		.await,
 		Err(crate::Error::ForbiddenBecause(
 			ForbiddenReason::ReadRecheckFailed
 		))

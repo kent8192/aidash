@@ -1,8 +1,11 @@
 //! Database rows are converted explicitly into portable source execution state.
+use aidash_application::ports::federation::RemoteGoalGuard;
 use aidash_domain::federation::execution::home;
 use chrono::{DateTime, Utc};
+use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, IntoIden as _, JoinType, Query, SimpleExpr, TableRef,
+	Alias, Expr, ExprTrait as _, IntoIden as _, JoinType, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SimpleExpr, TableRef,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -199,12 +202,35 @@ pub(crate) fn run_holds_task() -> SimpleExpr {
 	})
 }
 
+pub(crate) struct HomeGoalGuard;
+
+impl<'tx> RemoteGoalGuard<dyn TransactionExecutor + 'tx> for HomeGoalGuard {
+	type Error = crate::Error;
+
+	async fn pinned(
+		&self,
+		tx: &mut (dyn TransactionExecutor + 'tx),
+		task_id: Uuid,
+	) -> crate::Result<bool> {
+		let pinned: bool = crate::database::native::query_scalar(
+			&Query::select()
+				.expr(task_goal_pinned_by_remote_execution())
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("id").eq(Expr::value(task_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(tx)
+		.await?;
+		Ok(pinned)
+	}
+}
+
 /// The Home commits the execution binding under the Task lock immediately
 /// before dispatching activation. Preparation and admission alone do not write
 /// it. A missing acknowledgement cannot exclude a queued Run, even on retry.
 /// Keep this revision pinned until the grant stops being live or is revoked.
 /// This does not count the binding as activated for renewal or worker queries.
-pub(crate) fn task_goal_pinned_by_remote_execution() -> SimpleExpr {
+fn task_goal_pinned_by_remote_execution() -> SimpleExpr {
 	let grant = Alias::new("goal_grant");
 	let binding = Alias::new("goal_binding");
 	let task = Alias::new("tasks");

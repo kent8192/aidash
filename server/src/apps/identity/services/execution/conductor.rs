@@ -1777,7 +1777,7 @@ async fn invoke_with_recovery_files(
 				}
 			}
 		}
-		let (detail, _) = goals::change(
+		let (detail, _) = crate::apps::identity::services::goal_edits::change(
 			&mut **access.tx,
 			&task,
 			&access.identity.subject,

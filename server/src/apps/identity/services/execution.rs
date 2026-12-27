@@ -5309,7 +5309,7 @@ impl WorkerAuthority {
 						)
 						.await?;
 						let creator = child.created_by.clone();
-						crate::apps::workspaces::repositories::goals::change(
+						crate::apps::identity::services::goal_edits::change(
 							&mut **scope.access.tx,
 							&child,
 							&creator,

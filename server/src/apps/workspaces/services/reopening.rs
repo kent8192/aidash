@@ -462,7 +462,7 @@ async fn settle(
 	)
 	.await?;
 	let reopened = goals::task(&mut **access.tx, task.id, true).await?;
-	goals::change(
+	crate::apps::identity::services::goal_edits::change(
 		&mut **access.tx,
 		&reopened,
 		&access.identity.subject,

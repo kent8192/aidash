@@ -1,5 +1,6 @@
 //! Identity use case composition and pure authorization rules.
 
+pub(crate) mod goal_edits;
 pub mod policy;
 
 pub use super::models::states;

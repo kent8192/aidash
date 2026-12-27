@@ -89,7 +89,7 @@ pub async fn start_conducted_handoff(
 						.into_iter()
 						.find(|run| run.task_id == task.id && run.thread_id == thread.id)
 						.ok_or_else(|| Error::NotFound("Conductor Run".into()))?;
-					goals::change(
+					crate::apps::identity::services::goal_edits::change(
 						&mut **access.tx,
 						&task,
 						&identity.subject,

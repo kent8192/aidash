@@ -1172,7 +1172,7 @@ pub(crate) async fn task_goal(
 			}
 			None => None,
 		};
-		let result = goals::change_under(
+		let result = crate::apps::identity::services::goal_edits::change_under(
 			&mut **access.tx,
 			&task,
 			&identity.subject,
