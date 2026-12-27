@@ -14,9 +14,7 @@ use reinhardt::{
 };
 use uuid::Uuid;
 
-fn json<T: serde::Serialize>(result: crate::Result<T>) -> ViewResult<Response> {
-	crate::http::json(result).map(|r| r.with_header("Cache-Control", "no-store"))
-}
+use super::no_store_json as json;
 
 #[get(
 	"/api/tenants/{tenant}/approval-preferences/mine",

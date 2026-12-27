@@ -70,6 +70,29 @@ pub async fn binding<S: SemanticBindingScope + ?Sized>(
 		// Disclosure is independently selectable in policy; local read/search is
 		// not permission to send text to the execution node and its providers.
 		access.source_require(&thread, "semantic.disclose").await?;
+		// Home banks and participants precede SemanticIndexes in the lock
+		// order. This includes the participant created for a generated Agent.
+		let native = if let Some(native) = native {
+			let generation = inspection
+				.generation
+				.as_ref()
+				.map(|value| -> Result<_> {
+					let intent: aidash_domain::generation::intent::Intent =
+						serde_json::from_value(value.clone())?;
+					Ok(aidash_domain::semantic::remote::NativeOrigin {
+						node_id: node.into(),
+						intent_id: intent.id,
+					})
+				})
+				.transpose()?;
+			Some(Box::new(
+				access
+					.native_binding(task.thread_id, native, generation.as_ref())
+					.await?,
+			))
+		} else {
+			None
+		};
 		let (index, spec) = access
 			.semantic_index(task.thread_id)
 			.await
@@ -105,27 +128,7 @@ pub async fn binding<S: SemanticBindingScope + ?Sized>(
 			return Err(Error::RemoteSemantic(Failure::Configuration));
 		}
 		Ok(Binding::RequiredHome {
-			native: if let Some(native) = native {
-				let generation = inspection
-					.generation
-					.as_ref()
-					.map(|value| -> Result<_> {
-						let intent: aidash_domain::generation::intent::Intent =
-							serde_json::from_value(value.clone())?;
-						Ok(aidash_domain::semantic::remote::NativeOrigin {
-							node_id: node.into(),
-							intent_id: intent.id,
-						})
-					})
-					.transpose()?;
-				Some(Box::new(
-					access
-						.native_binding(task.thread_id, native, generation.as_ref())
-						.await?,
-				))
-			} else {
-				None
-			},
+			native,
 			home_lineage: access.binding_lineage().await?,
 			execution_lineage: inspection.lineage.clone(),
 			version: VERSION,

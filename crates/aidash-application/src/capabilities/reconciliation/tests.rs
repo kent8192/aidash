@@ -351,10 +351,6 @@ impl OperationReconciliationScope for Scope {
 		self.repository.call("dispatch_files")?;
 		Ok(self.repository.0.lock().unwrap().files.clone())
 	}
-	async fn upload_files(&mut self, _: &Snapshot) -> Result<Vec<MountedFile>> {
-		self.repository.call("upload_files")?;
-		Ok(self.repository.0.lock().unwrap().files.clone())
-	}
 	async fn read_chunk(&mut self, _: &MountedFile, _: u64) -> Result<Vec<u8>> {
 		self.repository.call("read_chunk")?;
 		let mut trace = self.repository.0.lock().unwrap();

@@ -683,7 +683,9 @@ pub(super) async fn discover_batch(
 	}
 	*position = RecoveryPosition {
 		cursor: batch.next_cursor,
-		round: Some(batch.round),
+		// Only an exhausted scan ends the round. A claim can rewind this
+		// cursor to the front while there are still untried candidates.
+		round: batch.next_cursor.map(|_| batch.round),
 	};
 	Ok(batch)
 }
@@ -847,8 +849,9 @@ pub(crate) async fn recovery_pass(
 			return Ok(RecoveryPass::Claimed(run, activation));
 		}
 		unclaimable_due |= !batch.candidates.is_empty();
-		// A pass that began behind the front has not offered the front yet.
-		let untried = batch.more || start.cursor.is_some();
+		// A resumed pass may have skipped Runs that changed during its round,
+		// even when it started at the front. Give them the same bounded retry.
+		let untried = batch.more || start.cursor.is_some() || start.round.is_some();
 		if batch.candidates.is_empty()
 			|| !untried
 			|| lookahead >= aidash_application::activation::DISCOVERY_LOOKAHEAD_PAGES

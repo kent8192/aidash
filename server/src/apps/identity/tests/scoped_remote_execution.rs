@@ -769,6 +769,158 @@ mod scoped_pair_composition {
 }
 use scoped_pair_composition::scoped_pair;
 
+#[rstest::rstest]
+#[case::plain(false)]
+#[case::provider_retry(true)]
+#[tokio::test]
+async fn home_resume_releases_a_media_pause_before_the_receiver_runs_again(
+	#[future(awt)] scoped_pair: Pair,
+	#[case] retry: bool,
+) {
+	use aidash_application::{ports::ExecutionRecoveryStore, recovery::Pause};
+	use aidash_server::apps::execution::repositories::RecoveryRepository;
+
+	let p = scoped_pair;
+	p.step().await;
+	let mut lease = Uuid::new_v4();
+	let mut run = p.b.store.lease_run(lease, 180).await.unwrap().unwrap();
+	assert_eq!(run.id, p.admission);
+	assert_eq!(run.phase().as_str(), "THINKING");
+	let recovery = RecoveryRepository {
+		store: p.b.store.clone(),
+	};
+	if retry {
+		use aidash_domain::run_state::{RetryState, RunEventKind, TransientError, WaitKind};
+		run.recovery.retry = Some(RetryState {
+			count: 2,
+			at: run.updated_at,
+			waits: 0,
+		});
+		run.causes.wait(
+			WaitKind::Provider,
+			"provider backoff",
+			Some(TransientError::ProviderThrottle),
+		);
+		recovery
+			.save(&run, lease, RunEventKind::Retrying)
+			.await
+			.unwrap();
+		lease = Uuid::new_v4();
+		run = p.b.store.lease_run(lease, 180).await.unwrap().unwrap();
+		assert_eq!(run.id, p.admission);
+		assert_eq!(run.recovery.retry.as_ref().unwrap().count, 2);
+	}
+	recovery
+		.pause(
+			&run,
+			lease,
+			"no verified media route",
+			Pause::MediaRoute,
+			None,
+		)
+		.await
+		.unwrap();
+	let paused = p.run().await;
+	assert_eq!(paused.control.as_str(), "PAUSED");
+	assert_eq!(paused.causes.wait_detail(), Some("no verified media route"));
+
+	// No worker can save another step between Resume and these reads.
+	let (status, resumed) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant),
+			json!({"action":"resume"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{resumed}");
+	let (status, listed) =
+		p.aa.get_as(
+			&p.token,
+			&format!("/api/tasks/{}/remote-executions", p.task),
+		)
+		.await;
+	assert_eq!(status, 200, "{listed}");
+	for execution in [&resumed, &listed[0]["execution"]] {
+		assert_eq!(execution["control"], "ACTIVE", "{execution}");
+		assert_eq!(execution["phase"], "THINKING", "{execution}");
+		let wait = &execution["causes"]["current_wait"];
+		if retry {
+			assert_eq!(wait["kind"], "provider", "{execution}");
+			assert_eq!(execution["wait_resolver"]["kind"], "timer", "{execution}");
+			assert!(!execution.to_string().contains("no verified media route"));
+		} else {
+			assert!(wait.is_null(), "{execution}");
+		}
+	}
+	let stored = p.run().await;
+	assert_eq!(stored.control.as_str(), "ACTIVE");
+	if retry {
+		assert_eq!(
+			stored.causes.current_wait.as_ref().unwrap().kind,
+			aidash_domain::run_state::WaitKind::Provider
+		);
+		assert_ne!(stored.causes.wait_detail(), Some("no verified media route"));
+		assert_eq!(
+			stored.causes.last_transient_error,
+			run.causes.last_transient_error
+		);
+		assert_eq!(json!(stored.recovery.retry), json!(run.recovery.retry));
+	} else {
+		assert!(stored.causes.current_wait.is_none());
+	}
+	assert_eq!(
+		stored.stored_pending().unwrap(),
+		paused.stored_pending().unwrap()
+	);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn home_resume_after_a_second_pause_keeps_the_receivers_question(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.step().await;
+	let token = Uuid::new_v4();
+	let mut run = p.b.store.lease_run(token, 180).await.unwrap().unwrap();
+	assert_eq!(run.id, p.admission);
+	common::pause_leased_question(&p.b, &mut run, token).await;
+	let path = format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant);
+	let (status, held) =
+		p.aa.post_as(&p.token, &path, json!({"action":"pause"}))
+			.await;
+	assert_eq!(status, 200, "{held}");
+	assert_eq!(
+		p.run().await.causes.wait_detail(),
+		Some("authority withdrawn")
+	);
+	let (status, resumed) =
+		p.aa.post_as(&p.token, &path, json!({"action":"resume"}))
+			.await;
+	assert_eq!(status, 200, "{resumed}");
+	let (status, listed) =
+		p.aa.get_as(
+			&p.token,
+			&format!("/api/tasks/{}/remote-executions", p.task),
+		)
+		.await;
+	assert_eq!(status, 200, "{listed}");
+	for view in [&resumed, &listed[0]["execution"]] {
+		assert_eq!(view["control"], "ACTIVE", "{view}");
+		assert_eq!(view["wait_resolver"]["kind"], "human_request", "{view}");
+		assert_eq!(view["causes"]["current_wait"]["kind"], "person", "{view}");
+		assert!(!view.to_string().contains("authority withdrawn"));
+	}
+	let stored = p.run().await;
+	assert_eq!(stored.causes.wait_detail(), Some("Waiting for an answer"));
+	assert_eq!(
+		stored.stored_pending().unwrap(),
+		run.stored_pending().unwrap()
+	);
+	p.close().await;
+}
+
 /// The receiving Node starts a second Run while the first still holds its lease.
 #[rstest::rstest]
 #[tokio::test]

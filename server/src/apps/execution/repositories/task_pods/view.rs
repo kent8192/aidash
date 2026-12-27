@@ -90,7 +90,7 @@ pub(crate) async fn scratch_source(
 			return Ok(ScratchSource::Own);
 		}
 		let tenant = access.identity.tenant.clone();
-		let version = current_base(&mut **access.tx, space).await?;
+		let version = bases::current_version(&mut **access.tx, space).await?;
 		let unfolded = unfolded(access, space, run).await?;
 		let read = |named: &Named| {
 			json!({
@@ -535,19 +535,6 @@ async fn task_layer(
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
 		.filter(TaskLayer::field_task_id().eq(task))
 		.limit(1)
-		.all_with_executor(tx)
-		.await
-		.map_err(DbError::from)?
-		.pop())
-}
-
-async fn current_base(
-	tx: &mut dyn TransactionExecutor,
-	space: Uuid,
-) -> Result<Option<SpaceBaseVersion>> {
-	Ok(SpaceBaseVersion::objects()
-		.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
-		.filter(SpaceBaseVersion::field_is_current().eq(true))
 		.all_with_executor(tx)
 		.await
 		.map_err(DbError::from)?

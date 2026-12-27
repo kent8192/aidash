@@ -11,6 +11,11 @@ use uuid::Uuid;
 pub trait DefinitionScope: Send {
 	fn tenant(&self) -> &str;
 	async fn raw(&mut self, reference: &EntityRef) -> Result<Entry>;
+	/// Original native Registry definition saved by migration 0138. A scope
+	/// without retained history can only accept an exact current digest.
+	async fn native_before_0138(&mut self, _reference: &EntityRef) -> Result<Option<Entry>> {
+		Ok(None)
+	}
 	async fn installation(&mut self, id: &str) -> Result<Option<Installation>>;
 	async fn revision(&mut self, id: &str, revision: i64) -> Result<Revision>;
 	async fn require_installation_read(
@@ -333,8 +338,6 @@ pub trait DeploymentAdministratorScope: StagingScope {
 	) -> Result<()>;
 	async fn save_installation(&mut self, installation: &Installation) -> Result<()>;
 	async fn event(&mut self, kind: &str, payload: serde_json::Value) -> Result<()>;
-	async fn adoption_replay(&mut self, key: &str) -> Result<Option<serde_json::Value>>;
-	async fn remember_adoption(&mut self, key: &str, record: serde_json::Value) -> Result<()>;
 	async fn raw_definition(&mut self, reference: &EntityRef) -> Result<Entry>;
 	async fn provenance(
 		&mut self,

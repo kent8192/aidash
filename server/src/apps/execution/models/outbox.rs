@@ -32,13 +32,14 @@ impl Event {
 	/// disjoint batches. PostgreSQL's clock controls leases across process hosts.
 	pub(crate) async fn claim_outbox(pool: &Pool) -> Result<Vec<Self>> {
 		pool.atomic(&OUTBOX, async |tx| {
-			let now = database_time(tx).await?;
+			// orm-query-exception: Claim with SKIP LOCKED and project the PostgreSQL transaction clock.
 			let mut query = Query::select();
 			query
 				.column(ColumnRef::Asterisk)
+				.expr_as(Expr::current_timestamp(), Alias::new("claimed_at"))
 				.from(Alias::new(Self::table_name()))
 				.and_where(Expr::col("published_at").is_null())
-				.and_where(Expr::col("next_attempt_at").lte(Expr::value(now)))
+				.and_where(Expr::col("next_attempt_at").lte(Expr::current_timestamp()))
 				.order_by(Alias::new("next_attempt_at"), Order::Asc)
 				.order_by(Alias::new("sequence"), Order::Asc)
 				.limit(100);
@@ -53,6 +54,10 @@ impl Event {
 				None,
 			)
 			.await?;
+			let Some(first) = rows.first() else {
+				return Ok(Vec::new());
+			};
+			let now: DateTime<Utc> = first.try_get("claimed_at")?;
 			let mut events: Vec<Self> = rows
 				.into_iter()
 				.map(|row| {
@@ -62,15 +67,13 @@ impl Event {
 					.map_err(Into::into)
 				})
 				.collect::<crate::Result<_>>()?;
-			if !events.is_empty() {
-				let retry_at = now + Duration::seconds(30);
-				Self::objects()
-					.filter(Self::field_sequence().is_in(events.iter().map(|event| event.sequence)))
-					.update_fields_with_conn(tx, [(Self::field_next_attempt_at(), retry_at)])
-					.await?;
-				for event in &mut events {
-					event.next_attempt_at = retry_at;
-				}
+			let retry_at = now + Duration::seconds(30);
+			Self::objects()
+				.filter(Self::field_sequence().is_in(events.iter().map(|event| event.sequence)))
+				.update_fields_with_conn(tx, [(Self::field_next_attempt_at(), retry_at)])
+				.await?;
+			for event in &mut events {
+				event.next_attempt_at = retry_at;
 			}
 			Ok(events)
 		})

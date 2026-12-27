@@ -76,16 +76,8 @@ pub async fn visible_in(scope: &mut dyn RunDetailsScope, id: Uuid) -> Result<Run
 /// one Thread. Runs of another Node keep the caller's authority and are
 /// decided first, before any Thread context is set; the caller restores its
 /// own context afterwards.
-pub async fn visible_many_in(
-	scope: &mut dyn RunDetailsScope,
-	ids: &[Uuid],
-) -> Result<HashMap<Uuid, Option<RunInspection>>> {
-	visible_many_counted_in(scope, ids)
-		.await
-		.map(|(visible, _)| visible)
-}
-/// [`visible_many_in`], and the Node each hidden Run's check gave up on
-/// because it did not answer, for a list to count (#770).
+///
+/// The second map records the unresponsive Node for each affected hidden Run (#770).
 pub async fn visible_many_counted_in(
 	scope: &mut dyn RunDetailsScope,
 	ids: &[Uuid],
