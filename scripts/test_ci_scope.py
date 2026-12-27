@@ -98,6 +98,8 @@ class CIScopeTests(unittest.TestCase):
         self.assertEqual(out["with_coverage"], "true")
         self.assertEqual(json.loads(out["rust_partitions"]), list(ci_scope.ALL_PARTITIONS))
         self.assertIn("desktop", json.loads(out["required_jobs"]))
+        self.assertIn("build-test-postgres", json.loads(out["required_jobs"]))
+        self.assertEqual(out["run_build_test_postgres"], "true")
 
     def test_docs_only_pr_skips_heavy_jobs(self):
         out = ci_scope.compute_scope(
@@ -127,6 +129,8 @@ class CIScopeTests(unittest.TestCase):
         self.assertEqual(json.loads(out["rust_partitions"]), ["server-unit", "identity"])
         req = set(json.loads(out["required_jobs"]))
         self.assertTrue({"lint", "licensing", "rust-lint", "build-rust-tests", "rust-tests", "build-server-release", "bruno"}.issubset(req))
+        self.assertIn("build-test-postgres", req)
+        self.assertEqual(out["run_build_test_postgres"], "true")
         self.assertNotIn("rust-coverage", req)
         self.assertNotIn("isolated-runner", req)
         self.assertNotIn("enterprise", req)
@@ -480,6 +484,20 @@ class CIScopeTests(unittest.TestCase):
         self.assertEqual(gcp["mode"], "scoped")
         self.assertEqual(set(json.loads(gcp["required_jobs"])), {"lint", "licensing", "rust-lint", "gcp-infrastructure"})
 
+        for path in ("enterprise/auth/src/lib.rs", "enterprise/marketplace/src/lib.rs", "enterprise/Cargo.lock"):
+            with self.subTest(path=path):
+                scope = ci_scope.compute_scope(
+                    event_name="pull_request",
+                    ref="refs/pull/106/merge",
+                    base_ref="develop/0.1.0",
+                    head_ref="fix/standalone",
+                    changed_files=[path],
+                )
+                required = json.loads(scope["required_jobs"])
+                for job in ("standalone-pages", "authentication-web", "marketplace-web", "standalone-services"):
+                    self.assertIn(job, required)
+                    self.assertEqual(scope["run_" + job.replace("-", "_")], "true")
+
     def test_browser_time_zone_fixture_runs_domain_foundation_tests(self):
         root = Path(__file__).resolve().parents[1]
         consumer = root / "crates/aidash-domain/src/setting_requests/tests.rs"
@@ -515,6 +533,7 @@ class CIScopeTests(unittest.TestCase):
         scope = dict(line.split("=", 1) for line in output.splitlines())
         self.assertEqual(scope["mode"], "scoped")
         self.assertEqual(scope["rust_partitions_csv"], ",foundation,")
+        self.assertEqual(scope["run_build_test_postgres"], "false")
         self.assertEqual(json.loads(scope["rust_partitions"]), ["foundation"])
         self.assertEqual(scope["run_build_rust_tests"], "true")
         self.assertEqual(scope["run_rust_tests"], "true")

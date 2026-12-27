@@ -10,7 +10,7 @@ use aidash_domain::deliverable::{Completion, CompletionDetails};
 use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
 use aidash_domain::scratch::fold::FoldResult;
 use chrono::{DateTime, Utc};
-use reinhardt::db::backends::TransactionExecutor;
+use reinhardt::db::backends::{Row, TransactionExecutor};
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::orm::{Model, QueryRow};
 use reinhardt::model;
@@ -57,6 +57,27 @@ pub struct Message {
 	pub completion: Option<reinhardt::db::orm::Json<serde_json::Value>>,
 	#[field(field_type = "text", null = true)]
 	pub reopen_status: Option<String>,
+}
+
+/// Only a new Message can supply this pair. Its immediate composite foreign key
+/// keeps the Thread in this Tenant for the rest of the publishing transaction.
+pub(crate) struct MessageThread {
+	tenant: String,
+	id: Uuid,
+}
+
+impl MessageThread {
+	fn from_insert(row: Row) -> Result<(MessageContract, Self)> {
+		let tenant = row.get::<String>("tenant").map_err(FrameworkError::from)?;
+		let message: MessageContract =
+			serde_json::from_value(QueryRow::from_backend_row(row).data)?;
+		let id = message.thread_id;
+		Ok((message, Self { tenant, id }))
+	}
+
+	pub(crate) fn owner(&self) -> (&str, Uuid) {
+		(&self.tenant, self.id)
+	}
 }
 
 /// One decision controls both local authorship and the producer in the Run ledger.
@@ -171,7 +192,11 @@ impl Message {
 		completion: &aidash_domain::deliverable::Completion,
 		file: &aidash_domain::capacity::DeploymentCapacity,
 	) -> Result<MessageContract> {
-		Self::insert_completion(tx, task, sender, key, run, completion, file).await
+		Ok(
+			Self::insert_completion(tx, task, sender, key, run, completion, file)
+				.await?
+				.0,
+		)
 	}
 
 	async fn insert_completion(
@@ -182,7 +207,7 @@ impl Message {
 		run: Option<Uuid>,
 		completion: &aidash_domain::deliverable::Completion,
 		file: &aidash_domain::capacity::DeploymentCapacity,
-	) -> Result<MessageContract> {
+	) -> Result<(MessageContract, MessageThread)> {
 		let details = CompletionDetails {
 			task_id: task.id,
 			report: completion.report.clone(),
@@ -228,8 +253,7 @@ impl Message {
 			.returning_all()
 			.build(PostgresQueryBuilder);
 		let row = tx.fetch_one(&sql, convert_values(values)).await?;
-		let message: MessageContract =
-			serde_json::from_value(QueryRow::from_backend_row(row).data)?;
+		let (message, owner) = MessageThread::from_insert(row)?;
 		super::ChannelAttachment::attach_completion(
 			tx,
 			task.thread_id,
@@ -246,7 +270,42 @@ impl Message {
 			json!({"id": message.id, "thread_id": task.thread_id}),
 		)
 		.await?;
-		Ok(message)
+		Ok((message, owner))
+	}
+
+	/// Keep the host delta on the same receipt as the Fold result. Its Layer
+	/// can be collected immediately after publication.
+	pub(crate) async fn record_card_delta(
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+		delta: &aidash_domain::threads::kanban::CardFileDeltaSummary,
+		prior: Uuid,
+	) -> Result<()> {
+		// orm-query-exception: merge host metadata into the receipt atomically.
+		let (sql, values) = Query::update()
+			.table("messages")
+			.value_expr(
+				"completion",
+				Expr::cust_with_values(
+					"completion || CAST(? AS jsonb)",
+					[
+						json!({"card_file_deltas":delta,"prior_space_base_version_id":prior})
+							.to_string(),
+					],
+				),
+			)
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("completion").is_not_null())
+			.build(PostgresQueryBuilder);
+		if tx
+			.execute(&sql, convert_values(values))
+			.await?
+			.rows_affected
+			!= 1
+		{
+			return Err(Error::Internal(format!("Missing Fold receipt {id}")));
+		}
+		Ok(())
 	}
 
 	/// Record what a deferred Fold came to on the Completion Message `id` that
@@ -373,7 +432,7 @@ impl Message {
 		tx: &mut dyn TransactionExecutor,
 		id: Uuid,
 		new: &NewMessage<'_>,
-	) -> Result<(MessageContract, bool)> {
+	) -> Result<(MessageContract, Option<MessageThread>)> {
 		let NewMessage {
 			thread,
 			sender,
@@ -418,17 +477,18 @@ impl Message {
 			.returning_all()
 			.build(PostgresQueryBuilder);
 		if let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? {
-			let data = QueryRow::from_backend_row(row).data;
-			let tenant = data["tenant"].as_str().unwrap_or_default().to_owned();
-			let message: MessageContract = serde_json::from_value(data)?;
+			let (message, owner) = MessageThread::from_insert(row)?;
 			event_records::append(tx, Some(thread), "message.created", json!(message)).await?;
 			if let Some(run) = run {
 				crate::apps::workspaces::repositories::lineage::outputs::hand_over_named_in(
-					tx, &tenant, &message, run,
+					tx,
+					&owner.tenant,
+					&message,
+					run,
 				)
 				.await?;
 			}
-			Ok((message, true))
+			Ok((message, Some(owner)))
 		} else {
 			let key = key.ok_or_else(|| Error::Conflict("unkeyed message conflict".into()))?;
 			let message = Self::objects()
@@ -447,7 +507,7 @@ impl Message {
 			{
 				return Err(Error::Conflict("message idempotency key reused".into()));
 			}
-			Ok((message.into(), false))
+			Ok((message.into(), None))
 		}
 	}
 
@@ -549,37 +609,39 @@ impl Message {
 		audience: Option<Audience>,
 		remote_attachments: &[Uuid],
 	) -> Result<(MessageContract, bool)> {
-		let (message, inserted) = Self::insert(tx, id, &new).await?;
-		if inserted && let Some(audience) = audience {
-			Self::publish_inputs(tx, &message, new.publisher, audience).await?;
+		let (message, inserted_thread) = Self::insert(tx, id, &new).await?;
+		if let (Some(thread), Some(audience)) = (&inserted_thread, audience) {
+			Self::publish_inputs(tx, thread, message.id, new.publisher, audience).await?;
 			for &id in remote_attachments {
-				crate::apps::identity::services::run_inputs::publish(
+				crate::apps::identity::services::run_inputs::publish_message_input(
 					tx,
-					new.thread,
+					thread,
 					&Publication {
 						content: Content::new(ContentKind::Attachment, id),
 						producer: None,
 						audience,
 						subnode_handoff: false,
 					},
+					&[],
 				)
 				.await?;
 			}
 		}
-		Ok((message, inserted))
+		Ok((message, inserted_thread.is_some()))
 	}
 
 	async fn publish_inputs(
 		tx: &mut dyn TransactionExecutor,
-		message: &MessageContract,
+		thread: &MessageThread,
+		message_id: Uuid,
 		publisher: Publisher,
 		audience: Audience,
 	) -> Result<()> {
-		crate::apps::identity::services::run_inputs::publish_message(
+		crate::apps::identity::services::run_inputs::publish_message_input(
 			tx,
-			message.thread_id,
+			thread,
 			&Publication {
-				content: Content::new(ContentKind::Message, message.id),
+				content: Content::new(ContentKind::Message, message_id),
 				producer: publisher.producer(),
 				audience,
 				subnode_handoff: false,
@@ -593,7 +655,7 @@ impl Message {
 		Ok(())
 	}
 
-	/// Append a Completion Message and publish its Run Input edges via `run_inputs::publish`.
+	/// Append a Completion Message and publish its Run Input edges.
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn publish_completion(
 		tx: &mut dyn TransactionExecutor,
@@ -605,10 +667,10 @@ impl Message {
 		file: &aidash_domain::capacity::DeploymentCapacity,
 		audience: Audience,
 	) -> Result<MessageContract> {
-		let message =
+		let (message, thread) =
 			Self::insert_completion(tx, task, sender, key, publisher.author(), completion, file)
 				.await?;
-		Self::publish_inputs(tx, &message, publisher, audience).await?;
+		Self::publish_inputs(tx, &thread, message.id, publisher, audience).await?;
 		Ok(message)
 	}
 }

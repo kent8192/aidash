@@ -17,19 +17,13 @@ use std::sync::{
 };
 
 const DEFERRED: &str = "2.0.0";
-const LEGACY: &str = "2.0.1";
-const METADATA_BYTES: usize = 16384;
-// Large enough for eager tools and for the largest single bound Tool (#1205),
-// but small enough that the discoverable tool schemas together exceed the exposure budget.
-const SCHEMA_BYTES: usize = 8192;
-const SKILL_BYTES: usize = 2048;
-/// Eager outside the schema budget (ADR 0241).
+const DEFAULT_BUDGETS: &str = "2.0.1";
+/// Mandatory eager preinstalled Memory Lookup tools when Built-in Memory L0 is enabled (ADR 0241, ADR 0272).
 const MEMORY_LOOKUP: [&str; 3] = ["memory_grep", "memory_list", "memory_read"];
-const MANDATORY: [&str; 8] = [
+const MANDATORY: [&str; 7] = [
 	"capability_describe",
 	"capability_load",
 	"capability_search",
-	"capability_unload",
 	"human_request",
 	"skill_asset_read",
 	"task_outcome",
@@ -181,7 +175,7 @@ async fn deferred_fixture(#[future] scripted_core: Deferred) -> Deferred {
 		let entry = json!({"id":id,"version":"1.0.0","kind":"skill","name":{"en":name},"description":{"en":description},"schema":{},"config":{"instructions":instructions,"files":files}});
 		register_approved(&c, entry).await;
 	}
-	for (version, deferred) in [(DEFERRED, true), (LEGACY, false)] {
+	for (version, deferred) in [(DEFERRED, true), (DEFAULT_BUDGETS, false)] {
 		register_agent(&c, version, deferred).await;
 		c.policy["subjects"][aidash_server::domain::qualified_agent(
 			&aidash_domain::nodes::NodeAddress::derived(c.f.config.deployment.as_str(), "acme"),
@@ -271,7 +265,7 @@ async fn register_agent(c: &CoreFixture, version: &str, deferred: bool) {
 	]);
 	agent.config["remove_default"] = json!([]);
 	if deferred {
-		agent.config["exposure"] = json!({"version":"deferred@1","metadata_bytes":METADATA_BYTES,"schema_bytes":SCHEMA_BYTES,"skill_bytes":SKILL_BYTES});
+		agent.config["exposure"] = json!({"version":"deferred@1"});
 	}
 	register_approved(c, json!(agent)).await;
 }
@@ -424,39 +418,8 @@ fn skill_named(context: &Value, name: &str) -> Vec<Value> {
 		.filter(|result| result["kind"] == "skill" && result["name"] == name)
 		.collect()
 }
-/// Total schema or skill definition bytes subject to exposure budgets,
-/// excluding preinstalled Memory Lookup tools (ADR 0241). Every description of
-/// the requested `kind` must carry a valid string `alias` and integer `bytes`.
-fn described_budget_bytes(
-	described: &[Value],
-	kind: &str,
-	exposed: Option<(&BTreeSet<String>, bool)>,
-) -> usize {
-	described
-		.iter()
-		.filter(|detail| detail["kind"] == kind)
-		.filter_map(|detail| {
-			let alias = detail["alias"]
-				.as_str()
-				.unwrap_or_else(|| panic!("capability_describe missing alias: {detail}"));
-			let bytes = detail["bytes"].as_u64().unwrap_or_else(|| {
-				panic!("capability_describe missing bytes for {alias}: {detail}")
-			});
-			if MEMORY_LOOKUP.contains(&alias) {
-				return None;
-			}
-			if let Some((initial, want)) = exposed
-				&& initial.contains(alias) != want
-			{
-				return None;
-			}
-			Some(bytes as usize)
-		})
-		.sum()
-}
-
-/// Page through every Discoverable capability, then describe capabilities of
-/// each kind until their definitions exceed that kind's budget.
+/// Page through every Discoverable capability, then describe a representative
+/// sample of tools and skills.
 fn discover(context: &Value) -> Option<Reply> {
 	let events = events(context);
 	let pages = events
@@ -481,14 +444,20 @@ fn discover(context: &Value) -> Option<Reply> {
 		.filter(|(call, _)| call["name"] == "capability_describe")
 		.map(|(_, result)| crate::common::tool_receipt(result))
 		.collect::<Vec<_>>();
-	let full = |kind: &str, budget: usize| described_budget_bytes(&described, kind, None) > budget;
-	let (tools_full, skills_full) = (full("tool", SCHEMA_BYTES), full("skill", SKILL_BYTES));
+	let described_tools = described
+		.iter()
+		.filter(|detail| detail["kind"] == "tool")
+		.count();
+	let described_skills = described
+		.iter()
+		.filter(|detail| detail["kind"] == "skill")
+		.count();
 	pages
 		.iter()
 		.flat_map(|page| page["results"].as_array().into_iter().flatten())
 		.filter(|result| match result["kind"].as_str() {
-			Some("tool") => !tools_full,
-			Some("skill") => !skills_full,
+			Some("tool") => described_tools < 4,
+			Some("skill") => described_skills < 2,
 			_ => false,
 		})
 		.filter_map(|result| result["alias"].as_str())
@@ -539,33 +508,22 @@ async fn deferred_first_request_exposes_only_mandatory_and_eager_capabilities(
 	let discovered = found(&context);
 	assert!(
 		described.len() < discovered.len(),
-		"budgets are exceeded early"
+		"only sampled capabilities were described"
 	);
 	assert!(
 		discovered.len() > 16,
 		"search paged through every capability"
 	);
-	let bytes = |kind: &str, exposed: Option<bool>| {
-		described_budget_bytes(&described, kind, exposed.map(|want| (&initial, want)))
-	};
-	assert!(
-		bytes("tool", None) > SCHEMA_BYTES,
-		"bound Tools exceed schema_bytes"
-	);
-	assert!(
-		bytes("skill", None) > SKILL_BYTES,
-		"bound Skills exceed skill_bytes"
-	);
-	assert!(bytes("tool", Some(true)) <= SCHEMA_BYTES);
 	for detail in &described {
 		let alias = detail["alias"].as_str().unwrap();
 		assert!(detail["error"].is_null(), "{detail}");
+		assert!(detail["bytes"].as_u64().is_some_and(|n| n > 0), "{detail}");
+		assert!(detail.get("budget").is_none(), "{detail}");
 		if detail["kind"] == "tool" && !initial.contains(alias) {
 			assert!(
 				!text.contains(&detail["detail"]["parameters"].to_string()),
 				"deferred schema of {alias} is not in the instructions"
 			);
-			assert_eq!(detail["budget"], SCHEMA_BYTES);
 		}
 	}
 	// Every Skill is discoverable; same-name direct Skills keep distinct identities.
@@ -578,7 +536,7 @@ async fn deferred_first_request_exposes_only_mandatory_and_eager_capabilities(
 	assert!(finished.context.exposure.is_empty());
 	let usage = finished.context.usage.as_ref().unwrap();
 	let exposure = usage.exposure.as_ref().unwrap();
-	assert!(exposure.schema_bytes <= SCHEMA_BYTES && exposure.skill_bytes == 0);
+	assert!(exposure.schema_bytes > 0 && exposure.skill_bytes == 0);
 	assert_eq!(
 		exposure
 			.exposed
@@ -590,179 +548,8 @@ async fn deferred_first_request_exposes_only_mandatory_and_eager_capabilities(
 	d.close().await;
 }
 
-#[tokio::test]
-async fn discover_exempts_memory_lookup_bytes_between_non_exempt_descriptions() {
-	let provider = MockServiceWorker::new();
-	let count = AtomicUsize::new(0);
-	provider.handle(rest::post(CHAT).respond_with(move |request| {
-		let count = count.fetch_add(1, Ordering::Relaxed) + 1;
-		let body = request.body_json::<Value>().unwrap();
-		let context = crate::common::captured_context(&body);
-		let reply = discover(&context).unwrap_or(Reply::Text("Discovery complete."));
-		chat_response(count, reply)
-	}));
-	provider.start().await;
-
-	let tool_step = |id: &str, name: &str, arguments: Value, data: Value| -> [Value; 2] {
-		let envelope = json!({
-			"source": "tool",
-			"provenance": {"invocation": id},
-			"revision": null,
-			"trust": "data",
-			"content": {"status": "done", "data": data},
-		});
-		[
-			json!({
-				"role": "assistant",
-				"content": null,
-				"tool_calls": [{
-					"id": id,
-					"type": "function",
-					"function": {"name": name, "arguments": arguments.to_string()},
-				}]
-			}),
-			json!({
-				"role": "tool",
-				"tool_call_id": id,
-				"content": envelope.to_string(),
-			}),
-		]
-	};
-
-	let search = tool_step(
-		"call-search",
-		"capability_search",
-		json!({}),
-		json!({
-			"results": [
-				{"kind": "tool", "alias": "tool_a"},
-				{"kind": "tool", "alias": "memory_read"},
-				{"kind": "tool", "alias": "tool_b"},
-				{"kind": "tool", "alias": "tool_c"},
-			]
-		}),
-	);
-	let describe_a = tool_step(
-		"call-a",
-		"capability_describe",
-		json!({"alias": "tool_a"}),
-		json!({"kind": "tool", "alias": "tool_a", "bytes": 5000}),
-	);
-	let describe_exempt = tool_step(
-		"call-exempt",
-		"capability_describe",
-		json!({"alias": "memory_read"}),
-		json!({"kind": "tool", "alias": "memory_read", "bytes": 4000}),
-	);
-	let describe_b = tool_step(
-		"call-b",
-		"capability_describe",
-		json!({"alias": "tool_b"}),
-		json!({"kind": "tool", "alias": "tool_b", "bytes": 4000}),
-	);
-
-	// 5000 + 4000 exceeds SCHEMA_BYTES (8192) only if the budget-exempt lookup
-	// tool is wrongly counted; discovery must continue to `tool_b`.
-	let mut messages = Vec::new();
-	messages.extend(search);
-	messages.extend(describe_a);
-	messages.extend(describe_exempt);
-	let client = reqwest::Client::new();
-	let first: Value = client
-		.post(format!("{}{CHAT}", provider.url()))
-		.json(&json!({"messages": messages}))
-		.send()
-		.await
-		.unwrap()
-		.json()
-		.await
-		.unwrap();
-	let call = &first["choices"][0]["message"]["tool_calls"][0];
-	assert_eq!(call["function"]["name"], "capability_describe");
-	let arguments: Value =
-		serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
-	assert_eq!(arguments, json!({"alias": "tool_b"}));
-
-	// Once `tool_b` is described, budgeted bytes reach 9000 > 8192, so discovery
-	// stops before `tool_c`.
-	messages.extend(describe_b);
-	let second: Value = client
-		.post(format!("{}{CHAT}", provider.url()))
-		.json(&json!({"messages": messages}))
-		.send()
-		.await
-		.unwrap()
-		.json()
-		.await
-		.unwrap();
-	assert_eq!(second["choices"][0]["finish_reason"], "stop");
-	assert_eq!(
-		second["choices"][0]["message"]["content"],
-		"Discovery complete."
-	);
-	// Valid mixed exemption control: exposed, exempt, and deferred descriptions
-	// split accurately without counting Memory Lookup bytes.
-	let initial = BTreeSet::from(["tool_a".to_owned(), "memory_read".to_owned()]);
-	let described = vec![
-		json!({"kind": "tool", "alias": "tool_a", "bytes": 5000}),
-		json!({"kind": "tool", "alias": "memory_read", "bytes": 4000}),
-		json!({"kind": "tool", "alias": "tool_b", "bytes": 4000}),
-	];
-	assert_eq!(described_budget_bytes(&described, "tool", None), 9000);
-	assert_eq!(
-		described_budget_bytes(&described, "tool", Some((&initial, true))),
-		5000
-	);
-	assert_eq!(
-		described_budget_bytes(&described, "tool", Some((&initial, false))),
-		4000
-	);
-	provider.verify();
-}
-
-#[test]
-#[should_panic(expected = "capability_describe missing alias")]
-fn described_budget_bytes_rejects_missing_alias() {
-	let context = json!({
-		"history": [
-			{
-				"kind": "tool",
-				"call": {"id": "search", "name": "capability_search", "arguments": {}},
-				"result": {"status": "done", "data": {"results": []}},
-			},
-			{
-				"kind": "tool",
-				"call": {"id": "desc", "name": "capability_describe", "arguments": {}},
-				"result": {"status": "done", "data": {"kind": "tool", "bytes": 100}},
-			},
-		]
-	});
-	let _: MockResponse = chat_response(1, discover(&context).unwrap_or(Reply::Text("done")));
-}
-
-#[test]
-#[should_panic(expected = "capability_describe missing bytes")]
-fn described_budget_bytes_rejects_missing_bytes() {
-	let context = json!({
-		"history": [
-			{
-				"kind": "tool",
-				"call": {"id": "search", "name": "capability_search", "arguments": {}},
-				"result": {"status": "done", "data": {"results": []}},
-			},
-			{
-				"kind": "tool",
-				"call": {"id": "desc", "name": "capability_describe", "arguments": {"alias": "tool_a"}},
-				"result": {"status": "done", "data": {"kind": "tool", "alias": "tool_a"}},
-			},
-		]
-	});
-	let _: MockResponse = chat_response(1, discover(&context).unwrap_or(Reply::Text("done")));
-}
-
 /// Tenants can no longer register memory providers (#1019), so an Agent
 /// without a memory Binding gets Built-in Memory (#852) and its builtins.
-/// Preinstalled tools need `deferred@1`: a legacy Agent has none (ADR 0241).
 #[rstest::rstest]
 #[tokio::test]
 async fn an_agent_without_a_memory_binding_gets_built_in_memory(
@@ -773,10 +560,7 @@ async fn an_agent_without_a_memory_binding_gets_built_in_memory(
 		let events = events(context);
 		match events.len() {
 			0 => Reply::Call("capability_describe", json!({"alias":"memory_amend"})),
-			1 => Reply::Call(
-				"capability_load",
-				json!({"alias":"memory_amend","digest":crate::common::tool_receipt(events[0].1)["digest"]}),
-			),
+			1 => Reply::Call("capability_load", json!({"alias":"memory_amend"})),
 			_ => Reply::Text("Done."),
 		}
 	});
@@ -804,34 +588,6 @@ async fn an_agent_without_a_memory_binding_gets_built_in_memory(
 		"explicit capability_load exposes memory_amend"
 	);
 
-	// Pre-cutover `legacy@1` Agents receive no Built-in Memory tools (ADR 0241).
-	let deferred_requests = requests.len();
-	let (status, thread) = request(
-		&d.c.app,
-		&d.c.token,
-		"POST",
-		"/api/threads",
-		json!({"title":"Legacy memory boundary","request":"Answer directly","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
-	)
-	.await;
-	assert_eq!(status, 200, "{thread}");
-	let legacy_task = serde_json::from_value(thread["task"]["id"].clone()).unwrap();
-	d.script(|_, _| Reply::Text("Legacy done."));
-	let legacy_run = d.delegate(legacy_task, LEGACY).await;
-	completed(&d.drive(legacy_run.id).await);
-	let all_requests = d.requests();
-	assert!(all_requests.len() > deferred_requests);
-	let legacy_tools = tool_names(&all_requests[deferred_requests]);
-	for tool in MEMORY_LOOKUP.iter().chain(&["memory_amend"]) {
-		assert!(
-			!legacy_tools.contains(*tool),
-			"legacy@1 Agent must not receive Built-in Memory tool {tool}: {legacy_tools:?}"
-		);
-	}
-	assert!(
-		!instructions(&all_requests[deferred_requests]).contains("memory_amend [tool]"),
-		"legacy@1 Agent must not list deferred memory_amend"
-	);
 	d.close().await;
 }
 
@@ -846,10 +602,7 @@ async fn deferred_journey_searches_describes_loads_and_invokes_a_tool(
 		match events.len() {
 			0 => Reply::Call("capability_search", json!({"query":"file search"})),
 			1 => Reply::Call("capability_describe", json!({"alias":"file_search"})),
-			2 => Reply::Call(
-				"capability_load",
-				json!({"alias":"file_search","digest":crate::common::tool_receipt(events[1].1)["digest"]}),
-			),
+			2 => Reply::Call("capability_load", json!({"alias":"file_search"})),
 			3 => Reply::Call(
 				"file_search",
 				json!({"query":"東京","mode":"literal","scope":"references"}),
@@ -880,7 +633,7 @@ async fn deferred_journey_searches_describes_loads_and_invokes_a_tool(
 	assert_eq!(hit["kind"], "tool");
 	assert_eq!(hit["loaded"], false);
 	let described = &results(&context, "capability_describe")[0];
-	assert_eq!(described["digest"], hit["digest"]);
+	assert!(described.get("digest").is_none() && hit.get("digest").is_none());
 	assert_eq!(described["detail"]["name"], "file_search");
 	assert!(described["identity"]["registry"].is_object(), "{described}");
 	let loaded = &results(&context, "capability_load")[0];
@@ -896,7 +649,12 @@ async fn deferred_journey_searches_describes_loads_and_invokes_a_tool(
 	assert_eq!(state["loaded"].as_array().unwrap().len(), 1, "{state}");
 	assert_eq!(state["loaded"][0]["alias"], "file_search");
 	assert_eq!(state["loaded"][0]["identity"], described["identity"]);
-	assert_eq!(state["loaded"][0]["digest"], described["digest"]);
+	let digest = state["loaded"][0]["digest"].as_str().unwrap();
+	assert!(
+		d.requests()
+			.iter()
+			.all(|request| !request.to_string().contains(digest))
+	);
 	let exposure = finished
 		.context
 		.usage
@@ -908,7 +666,7 @@ async fn deferred_journey_searches_describes_loads_and_invokes_a_tool(
 	assert!(
 		exposure
 			.exposed
-			.contains(&("file_search".into(), hit["digest"].as_str().unwrap().into()))
+			.contains(&("file_search".into(), digest.into()))
 	);
 	d.close().await;
 }
@@ -966,7 +724,10 @@ async fn deferred_invocation_rejections_keep_unloaded_capabilities_unavailable(
 		outcomes[3].1["error"]["message"], "This Run has no tool named skill_load.",
 		"{outcomes:?}"
 	);
-	assert_eq!(error(4), "capability_mandatory");
+	assert_eq!(
+		outcomes[4].1["error"]["message"], "This Run has no tool named capability_unload.",
+		"{outcomes:?}"
+	);
 	assert_eq!(error(5), "capability_changed", "{outcomes:?}");
 	assert!(finished.context.exposure.is_empty());
 	for body in d.requests() {
@@ -980,7 +741,7 @@ async fn deferred_invocation_rejections_keep_unloaded_capabilities_unavailable(
 #[case::eager_tool("http")]
 #[case::unloaded_skill("guide-skill")]
 #[tokio::test]
-async fn deferred_revoked_binding_pauses_the_step_like_legacy(
+async fn deferred_revoked_binding_pauses_the_step_like_default_budget(
 	#[future] deferred_fixture: Deferred,
 	#[case] entry: &str,
 ) {
@@ -997,7 +758,7 @@ async fn deferred_revoked_binding_pauses_the_step_like_legacy(
 	});
 	let first = d.delegate(d.c.task, DEFERRED).await;
 	// The failed deferred Run keeps its Thread's Working Area (one per Thread
-	// and Agent since #1008), so the legacy twin works in a Thread of its own.
+	// and Agent since #1008), so the default_budget twin works in a Thread of its own.
 	let (status, thread) = request(
 		&d.c.app,
 		&d.c.token,
@@ -1009,7 +770,7 @@ async fn deferred_revoked_binding_pauses_the_step_like_legacy(
 	assert_eq!(status, 200, "{thread}");
 	let second = serde_json::from_value(thread["task"]["id"].clone()).unwrap();
 	let mut outcomes = vec![];
-	for (revision, (task, version)) in [(d.c.task, DEFERRED), (second, LEGACY)]
+	for (revision, (task, version)) in [(d.c.task, DEFERRED), (second, DEFAULT_BUDGETS)]
 		.into_iter()
 		.enumerate()
 	{
@@ -1066,7 +827,7 @@ async fn deferred_revoked_binding_pauses_the_step_like_legacy(
 	assert!(outcomes[0].2.is_some(), "{outcomes:?}");
 	assert_eq!(
 		outcomes[0], outcomes[1],
-		"deferred revocation matches legacy"
+		"deferred revocation matches default_budget"
 	);
 	d.close().await;
 }
@@ -1144,14 +905,14 @@ async fn deferred_discovery_never_reveals_foreign_unbound_or_unapproved_entries(
 	d.script(|_, context| {
 		let events = events(context);
 		// Inspect every search page before testing forged aliases. The separate
-		// first-request case covers positive descriptions and their budgets.
+		// first-request case covers positive descriptions and their measured byte counts.
 		let page = events
 			.iter()
 			.rev()
 			.find(|(call, _)| {
 				call["name"] == "capability_search" && call["arguments"].get("query").is_none()
 			})
-			.map(|(_, result)| *result);
+			.map(|(_, result)| crate::common::tool_receipt(result));
 		match page {
 			None => return Reply::Call("capability_search", json!({})),
 			Some(page) if page["next_cursor"].is_string() => {
@@ -1185,9 +946,20 @@ async fn deferred_discovery_never_reveals_foreign_unbound_or_unapproved_entries(
 				.iter()
 				.any(|alias| text.contains(&format!("\"alias\":\"{alias}\"")))
 	};
+	let mut cursor = Value::Null;
+	let mut pages = 0;
 	for (call, result) in events(&context) {
 		match call["name"].as_str().unwrap() {
-			"capability_search" => assert!(!leaked(result), "{result}"),
+			"capability_search" => {
+				assert!(!leaked(result), "{result}");
+				if call["arguments"].get("query").is_none() {
+					let page = crate::common::tool_receipt(result);
+					assert_eq!(call["arguments"]["cursor"], cursor);
+					assert!(page["results"].is_array(), "{page}");
+					cursor = page["next_cursor"].clone();
+					pages += 1;
+				}
+			}
 			"capability_describe"
 				if FORGED.contains(&call["arguments"]["alias"].as_str().unwrap()) =>
 			{
@@ -1197,6 +969,12 @@ async fn deferred_discovery_never_reveals_foreign_unbound_or_unapproved_entries(
 			name => panic!("unexpected call {name}"),
 		}
 	}
+	assert!(pages > 1, "the fixture must exercise paginated discovery");
+	assert_eq!(
+		cursor,
+		Value::Null,
+		"discovery stopped before the last page"
+	);
 	let zebra_page = events(&context)
 		.into_iter()
 		.find(|(call, _)| call["arguments"]["query"] == "zebra ledger")
@@ -1230,11 +1008,11 @@ async fn deferred_skills_load_once_and_read_assets_in_chunks(#[future] deferred_
 		let load = |skill: &Value| {
 			Reply::Call(
 				"capability_load",
-				json!({"alias":skill["alias"],"digest":skill["digest"]}),
+				json!({"alias":skill["alias"]}),
 			)
 		};
 		let read = |skill: &Value, extra: Value| {
-			let mut input = json!({"alias":skill["alias"],"digest":skill["digest"]});
+			let mut input = json!({"alias":skill["alias"]});
 			input
 				.as_object_mut()
 				.unwrap()
@@ -1358,21 +1136,12 @@ async fn deferred_exposure_survives_fresh_harness_instances_without_duplication(
 	let d = Box::pin(deferred_fixture).await;
 	d.script(|_, context| {
 		let events = events(context);
-		let tool = found(context)
-			.into_iter()
-			.find(|result| result["alias"] == "file_search");
 		let guide = skill_named(context, "Release guide");
 		match events.len() {
 			0 => Reply::Call("capability_search", json!({"query":"file search"})),
-			1 => Reply::Call(
-				"capability_load",
-				json!({"alias":"file_search","digest":tool.unwrap()["digest"]}),
-			),
+			1 => Reply::Call("capability_load", json!({"alias":"file_search"})),
 			2 => Reply::Call("capability_search", json!({"query":"release guide"})),
-			3 => Reply::Call(
-				"capability_load",
-				json!({"alias":guide[0]["alias"],"digest":guide[0]["digest"]}),
-			),
+			3 => Reply::Call("capability_load", json!({"alias":guide[0]["alias"]})),
 			4 => Reply::Call(
 				"file_search",
 				json!({"query":"release","mode":"literal","scope":"references"}),
@@ -1476,10 +1245,12 @@ async fn deferred_run_message_catch_up_advertises_only_thread_read(
 						json!({"kind":"message","id":id,"thread_id":current_thread,"max_chars":40}),
 					);
 				}
-				Some((_, result)) if result["next_offset"].is_u64() => {
+				Some((_, result))
+					if crate::common::tool_receipt(result)["next_offset"].is_u64() =>
+				{
 					return Reply::Call(
 						"thread_read",
-						json!({"kind":"message","id":id,"thread_id":"","offset":result["next_offset"]}),
+						json!({"kind":"message","id":id,"thread_id":"","offset":crate::common::tool_receipt(result)["next_offset"]}),
 					);
 				}
 				Some(_) => {}
@@ -1578,254 +1349,6 @@ async fn deferred_run_message_catch_up_advertises_only_thread_read(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn legacy_registry_skill_binding_does_not_require_mounted_skills(
-	#[future] scripted_core: Deferred,
-) {
-	let d = scripted_core.await;
-	register_approved(
-		&d.c,
-		json!({
-			"id": "guide-skill",
-			"version": "1.0.0",
-			"kind": "skill",
-			"name": {"en": "Release guide"},
-			"description": {"en": "Prepare release notes from a checklist"},
-			"schema": {},
-			"config": {"instructions": GUIDE_BODY}
-		}),
-	)
-	.await;
-	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut agent = aidash_server::database::test_root(async |outside| {
-		d.c.f
-			.registry
-			.get(outside, &tenant, "research", "1.1.0")
-			.await
-	})
-	.await
-	.unwrap();
-	agent.version = LEGACY.into();
-	agent.binding_normalization = None;
-	agent.config["remove_default"] = json!(aidash_domain::registry::bindings::builtin_skills::IDS);
-	agent.config["bindings"] = json!([{
-		"kind": "skill",
-		"target": {
-			"registry_deployment": d.c.f.config.deployment,
-			"id": "guide-skill",
-			"version": "1.0.0"
-		},
-		"narrow": {}
-	}]);
-	register_approved(&d.c, json!(agent)).await;
-	let mut policy = d.c.policy.clone();
-	let node = aidash_domain::nodes::NodeAddress::derived(d.c.f.config.deployment.as_str(), "acme");
-	policy["subjects"][aidash_server::domain::qualified_agent(&node, "research", LEGACY)] =
-		json!({"kind":"agent","node":aidash_domain::nodes::NodeName::derived("acme")});
-	common::replace_policy(&d.c.f.store, "acme", policy).await;
-	d.script(|_, context| {
-		if results(context, "skill_list").is_empty() {
-			Reply::Call("skill_list", json!({}))
-		} else {
-			Reply::Text("Read the release guide.")
-		}
-	});
-	let run = d.delegate(d.c.task, LEGACY).await;
-	let finished = d.drive(run.id).await;
-	let requests = d.requests();
-	d.close().await;
-
-	completed(&finished);
-	assert!(instructions(&requests[0]).contains(GUIDE_BODY));
-	let context = durable(&finished);
-	let list = results(&context, "skill_list");
-	assert_eq!(list.len(), 1, "{context}");
-	assert_eq!(list[0]["status"], "completed", "{}", list[0]);
-	assert_eq!(list[0]["skills"], json!([]));
-	assert_eq!(list[0]["next_cursor"], Value::Null);
-	assert_eq!(list[0]["truncated"], false);
-}
-
-#[rstest::rstest]
-#[tokio::test]
-async fn legacy_agent_beside_deferred_keeps_legacy_tools_and_skill_record(
-	#[future] deferred_fixture: Deferred,
-) {
-	let d = Box::pin(deferred_fixture).await;
-	d.script(|_, context| {
-		let list = results(context, "skill_list");
-		match events(context).len() {
-			0 => Reply::Call("skill_list", json!({})),
-			1 => Reply::Call(
-				"skill_load",
-				json!({"skill_id":list[0]["skills"][0]["skill_id"]}),
-			),
-			_ => Reply::Text("Loaded the legacy Skill."),
-		}
-	});
-	let run = d.delegate(d.c.task, LEGACY).await;
-	let finished = d.drive(run.id).await;
-	completed(&finished);
-	let requests = d.requests();
-	assert_eq!(requests.len(), 3);
-	for body in &requests {
-		let names = tool_names(body);
-		for name in [
-			"skill_list",
-			"skill_load",
-			"skill_read",
-			"thread_read",
-			"human_request",
-			"file_search",
-			"file_read",
-			EAGER,
-		] {
-			assert!(names.contains(name), "missing {name}: {names:?}");
-		}
-		assert!(
-			names
-				.iter()
-				.all(|name| !name.starts_with("capability_") && name != "skill_asset_read"),
-			"{names:?}"
-		);
-		let text = instructions(body);
-		assert!(text.contains("Skill guide-skill@1.0.0:") && text.contains(GUIDE_BODY));
-		assert!(text.contains(ATLAS_BODY));
-		assert!(text.contains("Pinned Skills"));
-		assert!(!text.contains(INDEX_HEADER));
-	}
-	let context = durable(&finished);
-	let loaded = &results(&context, "skill_load")[0];
-	assert!(
-		loaded["content"]
-			.as_str()
-			.is_some_and(|content| content.contains(DIRECT_BODY)),
-		"{loaded}"
-	);
-	assert!(
-		context.get("exposure").is_none(),
-		"legacy Runs have no Exposure set"
-	);
-	assert!(finished.context.usage.as_ref().unwrap().exposure.is_none());
-	assert!(
-		skill_record(&d.c).await.contains("\"loaded\":true"),
-		"legacy skill_load still writes the Skill record"
-	);
-	d.close().await;
-}
-
-/// #1844: two OCR Readers sent a mangled 71-character digest three times and
-/// paused. A legacy Run now never sees a Skill digest, loads by skill_id
-/// alone, and the same Run recovers from that Repeat Pause by resuming.
-#[rstest::rstest]
-#[tokio::test]
-async fn legacy_skill_load_selects_by_skill_id_and_resumes_after_a_repeat_pause(
-	#[future] deferred_fixture: Deferred,
-) {
-	const READER: &str = "sha256:3650088552cd4d781f41cdd481a1c147a4be8caf";
-	let d = Box::pin(deferred_fixture).await;
-	d.script(|_, context| {
-		let list = results(context, "skill_list");
-		let skill_id = || list[0]["skills"][0]["skill_id"].clone();
-		match events(context).len() {
-			0 => Reply::Call("skill_list", json!({})),
-			1..=3 => Reply::Call(
-				"skill_load",
-				json!({"skill_id":skill_id(),"expected_digest":READER}),
-			),
-			4 => Reply::Call("skill_load", json!({"skill_id":skill_id()})),
-			_ => Reply::Text("Loaded the Skill."),
-		}
-	});
-	let run = d.delegate(d.c.task, LEGACY).await;
-	let paused = d.drive(run.id).await;
-	assert_eq!(paused.control, RunControl::Paused, "{paused:?}");
-	assert!(
-		paused
-			.causes
-			.wait_detail()
-			.is_some_and(|error| error.starts_with("Repeat Pause: skill_load")),
-		"{:?}",
-		paused.causes
-	);
-	let context = durable(&paused);
-	let listed = &results(&context, "skill_list")[0]["skills"];
-	assert!(
-		listed
-			.as_array()
-			.unwrap()
-			.iter()
-			.all(|skill| skill.get("digest").is_none()),
-		"{listed}"
-	);
-	let refused = results(&context, "skill_load");
-	assert_eq!(refused.len(), 3, "{context}");
-	for result in &refused {
-		assert_eq!(result["error"]["code"], "skill_digest_invalid", "{result}");
-	}
-	assert!(refused[1]["notice"].is_string(), "{}", refused[1]);
-
-	let (status, resumed) = request(
-		&d.c.app,
-		&d.c.token,
-		"POST",
-		&format!("/api/executions/{}/control", run.id),
-		json!({"action":"resume"}),
-	)
-	.await;
-	assert_eq!(status, 200, "{resumed}");
-	let finished = d.drive(run.id).await;
-	completed(&finished);
-	let context = durable(&finished);
-	let loads = results(&context, "skill_load");
-	assert_eq!(loads.len(), 4, "{context}");
-	let loaded = &loads[3];
-	assert!(
-		loaded["content"]
-			.as_str()
-			.is_some_and(|content| content.contains(DIRECT_BODY)),
-		"{loaded}"
-	);
-	assert!(loaded["skill"].get("digest").is_none(), "{loaded}");
-	let requests = d.requests();
-	// list, three refused loads, the load after resuming, the answer: one Run.
-	assert_eq!(requests.len(), 6);
-	for body in &requests {
-		let text = instructions(body);
-		let pinned = text
-			.split_once("Pinned Skills (select by UUID and origin; use skill_load):\n")
-			.map(|(_, list)| list)
-			.unwrap_or_default();
-		assert!(!pinned.contains("\"digest\""), "{pinned}");
-	}
-	// No request, its instructions and tool results included, carries a pinned digest.
-	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let source = aidash_server::database::test_root(async |outside| {
-		d.c.f
-			.registry
-			.get(outside, &tenant, "fixture-skills", "1.0.0")
-			.await
-	})
-	.await
-	.unwrap();
-	let digests: Vec<&str> = source.config["source"]["attachments"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.map(|item| item["digest"].as_str().unwrap())
-		.collect();
-	assert!(!digests.is_empty());
-	for body in &requests {
-		let text = body.to_string();
-		assert!(
-			digests.iter().all(|digest| !text.contains(digest)),
-			"a model request shows a Skill digest"
-		);
-	}
-	d.close().await;
-}
-
-#[rstest::rstest]
-#[tokio::test]
 async fn deferred_skill_source_reenters_thinking_after_a_retryable_provider_error(
 	#[future] deferred_fixture: Deferred,
 ) {
@@ -1837,10 +1360,7 @@ async fn deferred_skill_source_reenters_thinking_after_a_retryable_provider_erro
 		let direct = skill_named(context, "analysis");
 		match events(context).len() {
 			0 => Reply::Call("capability_search", json!({"query":"analysis"})),
-			1 => Reply::Call(
-				"capability_load",
-				json!({"alias":direct[0]["alias"],"digest":direct[0]["digest"]}),
-			),
+			1 => Reply::Call("capability_load", json!({"alias":direct[0]["alias"]})),
 			_ => Reply::Text("Loaded after retries."),
 		}
 	});
@@ -2186,15 +1706,6 @@ async fn agent_definitions_breaking_binding_rules_are_refused(#[future] scripted
 	.unwrap();
 	let cases: Vec<(&str, ConfigEdit<'_>, &str)> = vec![
 		(
-			"exposure without the deferred policy",
-			Box::new(|config: &mut Value| {
-				let mut binding = tool(json!({}));
-				binding["exposure"] = json!("eager");
-				config["bindings"] = json!([binding]);
-			}),
-			"Binding exposure requires the deferred@1 policy",
-		),
-		(
 			"the same target twice",
 			Box::new(|config: &mut Value| {
 				config["bindings"] = json!([tool(json!({})), {"kind":"tool","target":target("http"),"alias":"fetch_again","narrow":{}}]);
@@ -2359,7 +1870,7 @@ async fn a_run_whose_pinned_bindings_changed_fails_before_any_model_request(
 	#[future] deferred_fixture: Deferred,
 ) {
 	let d = Box::pin(deferred_fixture).await;
-	let run = d.delegate(d.c.task, LEGACY).await;
+	let run = d.delegate(d.c.task, DEFAULT_BUDGETS).await;
 	assert!(run.context.binding_snapshot.is_some());
 	let mut tx =
 		d.c.f
@@ -2434,7 +1945,9 @@ async fn explicit_skill_source_delivers_attributed_data_until_approval_is_withdr
 	register_approved(&d.c, json!(source)).await;
 
 	let mut agent = aidash_server::database::test_root(async |outside| {
-		registry.get(outside, &tenant, "research", LEGACY).await
+		registry
+			.get(outside, &tenant, "research", DEFAULT_BUDGETS)
+			.await
 	})
 	.await
 	.unwrap();
@@ -2455,7 +1968,7 @@ async fn explicit_skill_source_delivers_attributed_data_until_approval_is_withdr
 	common::replace_policy(&d.c.f.store, "acme", policy).await;
 	d.script(|_, context| {
 		if events(context).is_empty() {
-			Reply::Call("skill_list", json!({}))
+			Reply::Call("capability_search", json!({"query":"skill"}))
 		} else {
 			Reply::Text("Read the available Skills.")
 		}
@@ -2506,99 +2019,6 @@ async fn explicit_skill_source_delivers_attributed_data_until_approval_is_withdr
 
 #[rstest::rstest]
 #[tokio::test]
-async fn legacy_skill_read_supports_skill_id_and_digest_for_release_skills(
-	#[future] scripted_core: Deferred,
-) {
-	let d = scripted_core.await;
-	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut agent = aidash_server::database::test_root(async |outside| {
-		d.c.f
-			.registry
-			.get(outside, &tenant, "research", "1.1.0")
-			.await
-	})
-	.await
-	.unwrap();
-	agent.version = LEGACY.into();
-	agent.binding_normalization = None;
-	agent.config["remove_default"] = json!([]);
-	register_approved(&d.c, json!(agent)).await;
-	let mut policy = d.c.policy.clone();
-	let node = aidash_domain::nodes::NodeAddress::derived(d.c.f.config.deployment.as_str(), "acme");
-	policy["subjects"][aidash_server::domain::qualified_agent(&node, "research", LEGACY)] =
-		json!({"kind":"agent","node":node.node});
-	common::replace_policy(&d.c.f.store, "acme", policy).await;
-	use aidash_domain::capabilities::skills::SkillLoadOutcome;
-	let run = d.delegate(d.c.task, LEGACY).await;
-	let expected = run
-		.context
-		.binding_snapshot
-		.as_ref()
-		.unwrap()
-		.bindings
-		.iter()
-		.find(|binding| binding.identity.id == "aidash.skill-creator")
-		.unwrap()
-		.digest
-		.clone();
-	d.script(move |_, context| {
-		let list = results(context, "skill_list");
-		let skill = list.first().and_then(|value| {
-			value["skills"]
-				.as_array()?
-				.iter()
-				.find(|item| item["name"] == "Skill authoring")
-		});
-		match events(context).len() {
-			0 => Reply::Call("skill_list", json!({})),
-			1 => {
-				let skill = skill.expect("release skill in skill_list");
-				Reply::Call(
-					"skill_load",
-					json!({"skill_id": skill["skill_id"], "expected_digest": expected}),
-				)
-			}
-			2 => {
-				let skill = skill.expect("release skill in skill_list");
-				Reply::Call(
-					"skill_read",
-					json!({
-						"skill_id": skill["skill_id"],
-						"digest": expected,
-						"path": "scripts/quick_validate.py",
-						"offset": 0,
-						"max_chars": 250
-					}),
-				)
-			}
-			_ => Reply::Text("Read release skill asset."),
-		}
-	});
-	let finished = d.drive(run.id).await;
-	completed(&finished);
-	let context = durable(&finished);
-	for tool in ["skill_list", "skill_load", "skill_read"] {
-		let output = &results(&context, tool)[0];
-		assert!(!output.to_string().contains(r#""digest":"#), "{tool}");
-	}
-	let load: SkillLoadOutcome =
-		serde_json::from_value(results(&context, "skill_load")[0].clone()).unwrap();
-	assert!(matches!(load, SkillLoadOutcome::Release(receipt) if receipt.loaded));
-	let read = results(&context, "skill_read")[0].clone();
-	assert_eq!(read["status"], "completed", "{read}");
-	assert_eq!(read["path"], "scripts/quick_validate.py", "{read}");
-	assert!(
-		read["text"].as_str().is_some_and(|text| !text.is_empty()),
-		"{read}"
-	);
-	assert_eq!(read["content"], read["text"], "{read}");
-	assert_eq!(read["truncated"], true, "{read}");
-	assert!(read["next_offset"].as_u64().is_some(), "{read}");
-	d.close().await;
-}
-
-#[rstest::rstest]
-#[tokio::test]
 async fn conducted_participant_refuses_unbound_or_unapproved_skills(
 	#[future] deferred_fixture: Deferred,
 ) {
@@ -2608,6 +2028,19 @@ async fn conducted_participant_refuses_unbound_or_unapproved_skills(
 
 	let d = Box::pin(deferred_fixture).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	// Replay a real alias and digest. An invented alias would be rejected even
+	// if the participant had accidentally retained the default Skill.
+	d.script(|_, context| match events(context).len() {
+		0 => Reply::Call("capability_search", json!({"query":"Skill authoring"})),
+		_ => Reply::Text("Found the default Skill."),
+	});
+	let bound = d.delegate(d.c.task, DEFERRED).await;
+	let bound = d.drive(bound.id).await;
+	completed(&bound);
+	let authoring = skill_named(&durable(&bound), "Skill authoring")
+		.pop()
+		.expect("the default Agent can discover Skill authoring");
+
 	// Register an agent WITHOUT any Skill bindings (remove default skills).
 	let mut plain = aidash_server::database::test_root(async |outside| {
 		d.c.f
@@ -2622,7 +2055,6 @@ async fn conducted_participant_refuses_unbound_or_unapproved_skills(
 	// The fetched definition carries server-owned normalization; a new
 	// registration may not send it back (the Registry rejects it as read-only).
 	plain.binding_normalization = None;
-	// A team member's own tools do not fit the small budget of this fixture.
 	plain.config["exposure"] = json!({"version":"deferred@1"});
 	plain.config["remove_default"] = json!(aidash_domain::registry::bindings::builtin_skills::IDS);
 	plain.config["bindings"] = json!([]);
@@ -2672,23 +2104,32 @@ async fn conducted_participant_refuses_unbound_or_unapproved_skills(
 	.await
 	.unwrap();
 
-	d.script(|_, context| match events(context).len() {
-		0 => Reply::Call("capability_search", json!({"query":"skill creator"})),
+	d.script(move |_, context| match events(context).len() {
+		0 => Reply::Call("capability_search", json!({"query":"Skill authoring"})),
 		1 => Reply::Call(
 			"capability_load",
-			json!({"alias":"aidash.skill-creator@1.0.0","digest":"bogus"}),
+			json!({"alias":authoring["alias"],"digest":authoring["digest"]}),
 		),
 		_ => Reply::Text("Refused as expected."),
 	});
 	let finished = d.drive(handoff.agent_run.id).await;
 	let context = durable(&finished);
-	assert_eq!(results(&context, "capability_search").len(), 1);
+	let searches = results(&context, "capability_search");
+	assert_eq!(searches.len(), 1, "{:?}", finished.causes);
+	assert!(searches[0]["results"].is_array(), "{searches:?}");
 	assert!(found(&context).iter().all(|entry| entry["kind"] != "skill"));
-	let loaded = results(&context, "capability_load");
-	assert_eq!(loaded.len(), 1);
-	assert!(
-		loaded[0]["status"] == "rejected",
-		"unbound capability_load must be refused: {loaded:?}"
+	// Check the original refusal, including its typed code. A quoted
+	// diagnostic can be unwrapped into plain text by tool_receipt.
+	let loaded: Vec<_> = events(&context)
+		.into_iter()
+		.filter(|(call, _)| call["name"] == "capability_load")
+		.map(|(_, result)| result)
+		.collect();
+	assert_eq!(loaded.len(), 1, "{:?}", finished.causes);
+	assert_eq!(loaded[0]["status"], "rejected", "{loaded:?}");
+	assert_eq!(
+		loaded[0]["error"]["code"], "capability_unknown",
+		"{loaded:?}"
 	);
 	d.close().await;
 }
@@ -2717,7 +2158,6 @@ async fn conducted_deferred_participant_uses_capability_search_load_and_skill_as
 	// The fetched definition carries server-owned normalization; a new
 	// registration may not send it back (the Registry rejects it as read-only).
 	participant.binding_normalization = None;
-	// A team member's own tools do not fit the small budget of this fixture.
 	participant.config["exposure"] = json!({"version":"deferred@1"});
 	participant.config["remove_default"] = json!([]);
 	register_approved(&d.c, json!(participant)).await;
@@ -2783,10 +2223,7 @@ async fn conducted_deferred_participant_uses_capability_search_load_and_skill_as
 				let cap = authoring.unwrap_or_else(|| {
 					panic!("Skill authoring in capability_search: {searches:?}")
 				});
-				Reply::Call(
-					"capability_load",
-					json!({"alias": cap["alias"], "digest": cap["digest"]}),
-				)
+				Reply::Call("capability_load", json!({"alias": cap["alias"]}))
 			}
 			2 => {
 				// The loaded capability keeps the alias the search reported.
@@ -2797,7 +2234,6 @@ async fn conducted_deferred_participant_uses_capability_search_load_and_skill_as
 					"skill_asset_read",
 					json!({
 						"alias": cap["alias"],
-						"digest": cap["digest"],
 						"path": "scripts/quick_validate.py",
 						"offset": 0,
 						"max_chars": 200
@@ -2817,38 +2253,5 @@ async fn conducted_deferred_participant_uses_capability_search_load_and_skill_as
 			.is_some_and(|text| text.contains("def validate_skill") || !text.is_empty()),
 		"{asset}"
 	);
-	d.close().await;
-}
-
-#[rstest::rstest]
-#[tokio::test]
-async fn skill_http_endpoints_keep_pinned_digests_private(#[future] deferred_fixture: Deferred) {
-	let d = Box::pin(deferred_fixture).await;
-	let run = d.delegate(d.c.task, LEGACY).await;
-	let mut id = Value::Null;
-	for operation in ["list", "load", "read"] {
-		let input = match operation {
-			"list" => json!({}),
-			"load" => json!({"skill_id":id}),
-			_ => json!({"skill_id":id,"path":"SKILL.md"}),
-		};
-		let (status, output) = request(
-			&d.c.app,
-			&d.c.token,
-			"POST",
-			&format!("/api/executions/{}/skills/{operation}", run.id),
-			input,
-		)
-		.await;
-		assert_eq!(status, 200, "{operation}: {output}");
-		assert!(!output.to_string().contains(r#""digest":"#), "{operation}");
-		if operation == "list" {
-			id = output["skills"][0]["skill_id"].clone();
-			assert!(id.is_string());
-		} else {
-			assert_eq!(output["skill"]["skill_id"], id);
-			assert!(output["content"].as_str().unwrap().contains(DIRECT_BODY));
-		}
-	}
 	d.close().await;
 }

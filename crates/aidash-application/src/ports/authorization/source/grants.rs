@@ -113,7 +113,6 @@ pub trait GrantRepository: Send + Sync {
 		input: &Input,
 		remaining: Duration,
 	) -> crate::ports::federation::dependencies::Check;
-	fn source_node_id(&self) -> &str;
 	fn source_identity(&self) -> Option<ExecutionPrincipal>;
 	fn validation(&self) -> DefinitionValidation;
 	/// Refuse the Task of an onward handoff once the receiving Run that issued it

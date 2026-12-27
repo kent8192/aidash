@@ -330,6 +330,32 @@ pub(crate) async fn get_live(
 	.ok_or_else(|| Error::NotFound("node not found".into()))
 }
 
+/// Federation senders must hold the permanent name claim as well as a live Node.
+/// Read both in the same snapshot. A claim alone survives a purge.
+pub(crate) async fn get_live_claimed(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	name: &str,
+) -> Result<Node> {
+	// orm-query-exception: The name claim is an EXISTS subquery of the live Node read.
+	let mut claim = Query::select();
+	claim
+		.expr(Expr::value(1_i32))
+		.from(Alias::new(NodeNameRoot::table_name()))
+		.and_where(Expr::col("name").eq(Expr::value(name)))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant)));
+	one(
+		tx,
+		tenant,
+		Expr::col("name")
+			.eq(Expr::value(name))
+			.and(Expr::exists(claim))
+			.and(live_condition()),
+	)
+	.await?
+	.ok_or_else(|| Error::NotFound("node not found".into()))
+}
+
 /// Fresh atomic admissions call this while holding the policy SHARE lease.
 /// Node deletion advances this row's MVCC version under the exclusive policy
 /// lease, so a SERIALIZABLE snapshot from before deletion cannot admit work.

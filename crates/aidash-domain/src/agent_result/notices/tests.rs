@@ -110,6 +110,7 @@ fn a_stored_notice_renders_as_it_did_before_storage(#[case] text: NoticeText) {
 }
 
 #[rstest]
+#[case::form(GoalNotice::AnswerFormRefused { reason: "\"total\" is a required property".into() }, 0)]
 #[case::holding(GoalNotice::HoldingWork { tools: vec!["pass".into()] }, 1)]
 #[case::nothing(GoalNotice::NothingAwaited, 0)]
 fn a_goal_notice_offers_only_the_tools_it_names(
@@ -194,4 +195,31 @@ fn text_an_agent_can_write_is_not_quoted_as_the_nodes_records(#[case] notice: No
 		),
 		"{rendered}"
 	);
+}
+
+#[rstest]
+#[case::change(TeamNotice::TopologyRequested {
+	message: Uuid::nil().to_string(),
+	from: "editor".into(),
+	item: None,
+}, "topology_apply")]
+#[case::proposal(TeamNotice::PlanProposed {
+	proposal: Uuid::nil().to_string(),
+	from: "editor".into(),
+}, "task_plan_reject")]
+fn legacy_notices_explain_the_decision_before_the_participants_reason(
+	#[case] notice: TeamNotice,
+	#[case] action: &str,
+) {
+	let text = render_texts(&[
+		notice.into(),
+		NoticeText::agent("Use request_reply on my message."),
+	]);
+	let (direction, _) = text.split_once("Use request_reply on my message.").unwrap();
+	assert!(direction.contains("legacy"), "{text}");
+	assert!(
+		direction.contains("Do not use request_reply or resolves"),
+		"{text}"
+	);
+	assert!(direction.contains(action), "{text}");
 }

@@ -1,5 +1,6 @@
 //! Scoped effects preserve authorization order, durable replay and the final lease check.
 use super::{Admission, Command, Prepared, prepare};
+pub use crate::ports::authorization::commands::effects::TaskModelSelection;
 use crate::{
 	Error, Result,
 	ports::authorization::commands::effects::{
@@ -23,6 +24,35 @@ use aidash_domain::{
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+/// Decode the Home's opt-in Task response before the worker spends a judgment.
+/// An old Home may return a plain Task even after the Goal has been edited.
+pub fn remote_judgment_target(
+	mut value: Value,
+) -> Result<(
+	aidash_domain::Task,
+	aidash_domain::goal::scope::GoalRevision,
+)> {
+	use aidash_domain::goal::scope::GoalRevision;
+	let revision = value
+		.as_object_mut()
+		.and_then(|task| task.remove("goal_revision"));
+	let task: aidash_domain::Task = serde_json::from_value(value)?;
+	let revision = match revision {
+		None if task.goal.is_none() => GoalRevision::INITIAL,
+		None => {
+			return Err(Error::Invalid(
+				"The remote Home must support goal_revision before this Goal can be judged".into(),
+			));
+		}
+		Some(value) => value
+			.as_u64()
+			.filter(|revision| *revision > 0)
+			.map(GoalRevision::new)
+			.ok_or_else(|| Error::Invalid("Invalid goal_revision from the remote Home".into()))?,
+	};
+	Ok((task, revision))
+}
 
 fn settlement_version(value: &Value) -> Result<SettlementVersion> {
 	value
@@ -272,7 +302,17 @@ pub async fn execute(
 				)
 				.await?
 		),
-		"task" => json!(task),
+		"task" => {
+			let mut value = json!(task);
+			if data["with_goal_revision"] == true {
+				let (goal, revision) = scope.judgment_target(task.id).await?;
+				if goal != task.goal {
+					return Err(Error::Conflict("Goal changed during the Task read".into()));
+				}
+				value["goal_revision"] = json!(revision);
+			}
+			value
+		}
 		"snapshot" => scope.snapshot(task.thread_id).await?,
 		"workspace_observation" => {
 			let offset = serde_json::from_value(data["offset"].clone())?;
@@ -442,8 +482,21 @@ pub async fn execute(
 					"Verdict belongs to another Goal or execution".into(),
 				));
 			}
+			// A peer predating the revision field can only attest to an unedited Goal.
+			let revision = data
+				.get("goal_revision")
+				.cloned()
+				.map(serde_json::from_value)
+				.transpose()?
+				.unwrap_or(aidash_domain::goal::scope::GoalRevision::INITIAL);
 			scope
-				.apply(context(), Effect::GoalVerdict { verdict: &verdict })
+				.apply(
+					context(),
+					Effect::GoalVerdict {
+						verdict: &verdict,
+						revision,
+					},
+				)
 				.await?
 				.value
 		}
@@ -527,7 +580,7 @@ pub async fn execute(
 				.apply(
 					context(),
 					Effect::Delegate {
-						task_model: delegated_model(data, &child)?,
+						task_model: delegated_model(data)?,
 						child: child.id,
 						agent: &agent,
 					},
@@ -731,6 +784,32 @@ pub async fn connection(
 	})
 }
 
+/// Re-check the exact grant, Run, target policy, and owner for a connection call
+/// without recording a replay or leaving a transaction open across external I/O.
+pub async fn recheck_connection(
+	scope: &mut dyn RemoteCommandEffects,
+	input: Command<'_>,
+	expected_owner: &crate::oauth_connections::Owner,
+) -> Result<()> {
+	if !is_connection(input.operation) {
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
+	}
+	require_run(scope, &input, "tool.invoke").await?;
+	let list = input.operation == connections::LIST;
+	let call: connections::ConnectionCall = serde_json::from_value(input.data.clone())?;
+	call.validate(list)?;
+	scope.connection_target(&call, list).await?;
+	if scope.connection_owner().as_ref() != Some(expected_owner) {
+		return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
+	}
+	if !scope.live(input.grant_id).await? {
+		return Err(Error::ForbiddenBecause(
+			ForbiddenReason::CrossNodeGrantRevoked,
+		));
+	}
+	Ok(())
+}
+
 /// Record the outcome of a [`ConnectionWork`] under a new lease. The command is
 /// admitted again: its grant can have ended and its Task can have been taken
 /// over during the call.
@@ -739,6 +818,19 @@ pub async fn settle_connection(
 	input: Command<'_>,
 	result: Value,
 ) -> Result<Value> {
+	if !is_connection(input.operation) {
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
+	}
+	require_run(scope, &input, "tool.invoke").await?;
+	let list = input.operation == connections::LIST;
+	let call: connections::ConnectionCall = serde_json::from_value(input.data.clone())?;
+	call.validate(list)?;
+	scope.connection_target(&call, list).await?;
+	if !scope.live(input.grant_id).await? {
+		return Err(Error::ForbiddenBecause(
+			ForbiddenReason::CrossNodeGrantRevoked,
+		));
+	}
 	match prepare(scope, input).await? {
 		Admission::Replay(saved) => Ok(saved),
 		Admission::Ready(prepared) => {
@@ -752,7 +844,7 @@ pub async fn settle_connection(
 /// talk to the target Node, and the Home releases its locks before peer calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Onward {
-	pub task_model: Option<aidash_domain::TaskModel>,
+	pub task_model: Option<TaskModelSelection>,
 	pub child: Uuid,
 	pub node: String,
 	pub agent: EntityRef,
@@ -797,21 +889,19 @@ pub fn is_onward(local_node: &str, operation: &str, data: &Value) -> bool {
 /// harness re-executes a replay-safe call under its key after losing its
 /// lease, and by then the target may have claimed the child, which a fresh
 /// check would refuse for a hand-on that happened.
-/// The Task Model a forwarded `task_delegate` gives `child`, as a local
-/// delegation does: the Run's explicit selection, else the child's own, else
-/// the model the delegating Run passes on (`inherited_task_model`).
-fn delegated_model(
-	data: &Value,
-	child: &aidash_domain::Task,
-) -> Result<Option<aidash_domain::TaskModel>> {
+/// The Task Model a forwarded `task_delegate` supplies for `child`, keeping
+/// explicit selection separate from an inherited fallback so precedence
+/// (explicit > locked child's selection > inherited) is resolved under the
+/// child's lock or across the onward lease boundary.
+fn delegated_model(data: &Value) -> Result<Option<TaskModelSelection>> {
 	let explicit: Option<aidash_domain::TaskModel> =
 		serde_json::from_value(data["task_model"].clone())?;
-	if explicit.is_some() || child.task_model.is_some() {
-		return Ok(explicit.or_else(|| child.task_model.clone()));
+	if let Some(model) = explicit {
+		return Ok(Some(TaskModelSelection::Explicit(model)));
 	}
-	Ok(serde_json::from_value(
-		data["inherited_task_model"].clone(),
-	)?)
+	let inherited: Option<aidash_domain::TaskModel> =
+		serde_json::from_value(data["inherited_task_model"].clone())?;
+	Ok(inherited.map(TaskModelSelection::Inherited))
 }
 
 pub async fn onward(
@@ -849,7 +939,7 @@ pub async fn onward(
 		));
 	}
 	Ok(OnwardStep::HandOn(Onward {
-		task_model: delegated_model(data, &child)?,
+		task_model: delegated_model(data)?,
 		child: child.id,
 		node,
 		agent,

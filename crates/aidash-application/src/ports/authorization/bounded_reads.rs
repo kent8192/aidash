@@ -1,7 +1,7 @@
 //! Bounded, policy-filtered Run and Human Request reads within one transaction.
 use super::visibility::RowOutcome;
 use crate::Result;
-use aidash_domain::{HumanRequest, RawRun, RunInspection, policy::Resource};
+use aidash_domain::{HumanRequest, RunInspection, RunMetadata, policy::Resource};
 use async_trait::async_trait;
 use uuid::Uuid;
 
@@ -22,11 +22,11 @@ pub trait Scope: Send + RowOutcome {
 		id: Uuid,
 		live: bool,
 		cursor: Option<Uuid>,
-	) -> Result<Vec<RawRun>>;
+	) -> Result<Vec<RunMetadata>>;
 	async fn require_task(&mut self, id: Uuid) -> Result<()>;
 	async fn require_run(&mut self, id: Uuid) -> Result<RunInspection>;
 	async fn visible_run(&mut self, id: Uuid) -> Result<Option<RunInspection>>;
-	async fn runs(&mut self, task: Uuid, cursor: Option<Uuid>) -> Result<Vec<RawRun>>;
+	async fn runs(&mut self, task: Uuid, cursor: Option<Uuid>) -> Result<Vec<RunMetadata>>;
 	async fn humans(
 		&mut self,
 		run: Option<Uuid>,

@@ -70,6 +70,7 @@ pub async fn start_conducted_handoff(
 					scratch_space_id: None,
 					correction: None,
 					share_intended: false,
+					completion_review: None,
 				},
 			)
 			.await
@@ -218,6 +219,30 @@ pub async fn delegate_external(
 		.await
 	}))
 	.await
+}
+
+impl super::Step {
+	/// Run the worker copy and pause between its transaction and the
+	/// attempt to restore the original step lease.
+	pub async fn drive_copy(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &crate::store::Store,
+		input: serde_json::Value,
+		before_restore: impl std::future::Future<Output = ()> + Send,
+	) -> Result<serde_json::Value> {
+		self.0
+			.authority()
+			.drive_tool_before_restore(
+				outside,
+				store,
+				&self.0.run,
+				("drive_copy", "test-copy"),
+				input,
+				before_restore,
+			)
+			.await
+	}
 }
 
 impl super::StepAuthority {
@@ -1325,4 +1350,70 @@ pub async fn probe_conducted_targets(
 		.await?;
 	}
 	Ok((before, after))
+}
+
+/// Seed a released Task Layer backed by real catalogued blobs and a Space Base
+/// manifest so integration tests exercise genuine `judge::storage` file
+/// verification (ADR 0211). Not a production entry point.
+#[doc(hidden)]
+pub async fn seed_saved_task_layer(
+	outside: &mut aidash_application::OutsideTx,
+	store: &crate::store::Store,
+	tenant: &str,
+	task_id: Uuid,
+	files: std::collections::BTreeMap<String, Vec<u8>>,
+) -> Result<Uuid> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+	let task = store.task(&scope, task_id).await?;
+	let space = store.thread(&scope, task.thread_id).await?.scratch_space_id;
+	crate::apps::execution::repositories::task_pods::seed_saved_layer(
+		outside, store, tenant, space, task_id, files,
+	)
+	.await
+}
+
+/// Append a real `file_read` (`own_task_layer`) Context Journal event for
+/// `run_id` and return the updated `Context` so callers can keep
+/// `task_executions.context` in sync while integration tests exercise genuine
+/// `judge::storage` ReadBack verification (ADR 0211). Not a production entry point.
+#[doc(hidden)]
+pub async fn seed_read_back_event(
+	outside: &mut aidash_application::OutsideTx,
+	store: &crate::store::Store,
+	tenant: &str,
+	run_id: Uuid,
+	rel_path: &str,
+	content: &str,
+) -> Result<aidash_domain::context::Context> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+	let mut run = store.run(&scope, run_id).await?;
+	run.context
+		.push(aidash_domain::context::ContextEvent::Tool {
+			call: aidash_domain::provider::ToolCall {
+				id: format!("readback-{}", Uuid::new_v4()),
+				name: "file_read".into(),
+				arguments: serde_json::json!({"path": rel_path}),
+			},
+			result: serde_json::json!({
+				"path": rel_path,
+				"content": content,
+				"encoding": "utf-8",
+				"size": content.len(),
+				"truncated": false,
+				"read": {"source": "own_task_layer", "task": run.task_id},
+			}),
+			media: None,
+		});
+	let run_id = run.id;
+	let updated = run.context.clone();
+	store
+		.control_pool
+		.scoped_with(outside, &scope, async |tx| {
+			crate::apps::execution::repositories::context_journal::append(
+				tx, run_id, &updated, false,
+			)
+			.await
+		})
+		.await?;
+	Ok(run.context)
 }

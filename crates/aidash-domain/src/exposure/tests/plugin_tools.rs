@@ -99,15 +99,13 @@ fn a_plugin_tool_is_found_and_loaded_like_a_registry_tool() {
 	run.mandatory();
 	let pinned = pinned(None, &["search"]);
 	let catalog = with_plugins(&mut run, &pinned);
-	let budget = DeferredBudgets::default();
 	let alias = "acme-tools__docs__search";
 	let state = ExposureState::default();
 
-	let before = select(&budget, &catalog, &state).unwrap();
+	let before = select(&catalog, &state);
 	let found = search(&catalog, &state, "search", None).unwrap();
-	let digest = capability(&catalog, alias).digest.clone();
-	let output = load(&budget, &catalog, &state, alias, &digest, 1).unwrap();
-	let after = select(&budget, &catalog, &applied(&state, &output)).unwrap();
+	let output = load(&catalog, &state, alias, None, 1).unwrap();
+	let after = select(&catalog, &applied(&state, &output));
 
 	assert!(!before.tools.contains(alias));
 	assert!(
@@ -120,7 +118,7 @@ fn a_plugin_tool_is_found_and_loaded_like_a_registry_tool() {
 	assert_eq!(output["status"], "loaded");
 	assert!(after.tools.contains(alias));
 	assert_eq!(
-		describe(&catalog, &budget, alias).unwrap()["identity"],
+		describe(&catalog, alias).unwrap()["identity"],
 		json!({"agent_plugin_tool": {"plugin": PLUGIN, "server": "docs", "tool": "search"}})
 	);
 }
@@ -133,11 +131,10 @@ fn a_changed_digest_is_refused_when_loading_a_plugin_tool() {
 
 	assert_eq!(
 		load(
-			&DeferredBudgets::default(),
 			&catalog,
 			&ExposureState::default(),
 			"acme-tools__docs__search",
-			&schema_digest(&json!({})),
+			Some(&schema_digest(&json!({}))),
 			1,
 		),
 		Err(Error::ToolRefused(
@@ -154,33 +151,18 @@ fn an_eager_plugin_tool_is_selected_like_an_eager_binding() {
 		.eager("tool", "lookup");
 	let pinned = pinned(Some(BindingExposure::Eager), &["search"]);
 	let catalog = with_plugins(&mut run, &pinned);
-	let budget = DeferredBudgets::default();
 	let alias = "acme-tools__docs__search";
 
 	assert!(capability(&catalog, alias).eager);
 	assert!(capability(&catalog, "lookup").eager);
 	let state = ExposureState::default();
-	let selection = select(&budget, &catalog, &state).unwrap();
+	let selection = select(&catalog, &state);
 	assert!(selection.tools.contains(alias) && selection.tools.contains("lookup"));
 	assert!(!selection.index.contains(alias));
-
-	let output = unload(&catalog, &state, alias).unwrap();
-	let state = applied(&state, &output);
-	assert!(state.unloaded_eager.contains(alias));
-	assert!(
-		!select(&budget, &catalog, &state)
-			.unwrap()
-			.tools
-			.contains(alias)
-	);
 	let digest = capability(&catalog, alias).digest.clone();
-	let reloaded = load(&budget, &catalog, &state, alias, &digest, 2).unwrap();
-	let state = applied(&state, &reloaded);
-	assert!(
-		select(&budget, &catalog, &state)
-			.unwrap()
-			.tools
-			.contains(alias)
+	assert_eq!(
+		load(&catalog, &state, alias, Some(&digest), 2).unwrap()["status"],
+		"already_loaded"
 	);
 }
 

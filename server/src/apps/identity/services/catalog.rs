@@ -172,10 +172,88 @@ pub(crate) async fn tool_entry(
 	.map_err(Into::into)
 }
 
-/// A pinned dormant Decider still needs readable immutable Registry metadata.
-/// This path neither acquires Catalog Approval nor records an invocation/read
-/// grant; the decision gate must separately authorize every disclosure.
-async fn read_definition(access: &mut Access, reference: &EntityRef) -> Result<Entry> {
+pub(crate) async fn participant_tool_entry(
+	access: &mut Access,
+	reference: &EntityRef,
+	tool: &str,
+	node: &aidash_domain::nodes::NodeAddress,
+	participant: &EntityRef,
+) -> Result<Entry> {
+	aidash_application::authorization::catalog::participant_tool_entry(
+		&mut crate::bootstrap::catalog_scope(access),
+		reference,
+		tool,
+		node,
+		participant,
+	)
+	.await
+	.map_err(Into::into)
+}
+
+/// Raw rows for just one call to registry_entries and its immediately
+/// following catalog reads. Nothing here is a policy or approval decision.
+/// A key requested but absent must not cause another query.
+#[derive(Default)]
+pub(crate) struct PinnedDefinitions {
+	asked: std::collections::BTreeSet<(String, String)>,
+	found: std::collections::BTreeMap<(String, String), serde_json::Value>,
+}
+
+impl PinnedDefinitions {
+	pub(crate) async fn load(
+		access: &mut Access,
+		entries: &[(String, String)],
+		deciders: &[(EntityRef, &str)],
+	) -> Result<Self> {
+		let mut asked = std::collections::BTreeSet::new();
+		for (id, version) in entries {
+			if aidash_domain::registry::bindings::memory_defaults::definition(id, version)?
+				.is_some()
+			{
+				continue;
+			}
+			let reference = EntityRef {
+				id: id.clone(),
+				version: version.clone(),
+			};
+			let (_, admitted) = read_admission(access, &reference);
+			if admitted.is_none() {
+				asked.insert((id.clone(), version.clone()));
+			}
+		}
+		// A Decider always rechecks the metadata and the installation, even
+		// if its registry.read policy was already checked.
+		asked.extend(
+			deciders
+				.iter()
+				.map(|(r, _)| (r.id.clone(), r.version.clone())),
+		);
+		access.exclude_preloaded_definitions(&mut asked);
+		let found = crate::apps::registry::models::Definition::pinned_in(
+			access.tx.native_mut(),
+			&access.identity.tenant,
+			asked.clone(),
+		)
+		.await?;
+		Ok(Self { asked, found })
+	}
+
+	fn get(&self, reference: &EntityRef) -> Option<Result<Entry>> {
+		let key = (reference.id.clone(), reference.version.clone());
+		self.asked.contains(&key).then(|| {
+			let value = self.found.get(&key).ok_or_else(|| {
+				crate::Error::NotFound(format!("entity {}@{}", reference.id, reference.version))
+			})?;
+			Ok(serde_json::from_value(value.clone())?)
+		})
+	}
+}
+
+async fn read_definition(
+	access: &mut Access,
+	reference: &EntityRef,
+	pins: Option<&PinnedDefinitions>,
+) -> Result<Entry> {
 	// Built-in Memory is composed by the Node, not stored as a Registry row
 	// (#1022), so the state preload never finds it and must not refuse it.
 	if let Some(entry) = aidash_domain::registry::bindings::memory_defaults::definition(
@@ -184,7 +262,10 @@ async fn read_definition(access: &mut Access, reference: &EntityRef) -> Result<E
 	)? {
 		return Ok(entry);
 	}
-	let stored = if let Some(entry) = access.state_definition(reference) {
+	let stored = if let Some(entry) = access
+		.state_definition(reference)
+		.or_else(|| pins.and_then(|pins| pins.get(reference)))
+	{
 		entry?
 	} else {
 		crate::apps::registry::models::Definition::read_in(
@@ -200,8 +281,19 @@ async fn read_definition(access: &mut Access, reference: &EntityRef) -> Result<E
 	)
 }
 
+/// A pinned dormant Decider still needs readable immutable Registry metadata.
+/// This path neither acquires Catalog Approval nor records an invocation/read
+/// grant; the decision gate must separately authorize every disclosure.
 pub(crate) async fn metadata(access: &mut Access, reference: &EntityRef) -> Result<Entry> {
-	let entry = read_definition(access, reference).await?;
+	metadata_from(access, reference, None).await
+}
+
+pub(crate) async fn metadata_from(
+	access: &mut Access,
+	reference: &EntityRef,
+	pins: Option<&PinnedDefinitions>,
+) -> Result<Entry> {
+	let entry = read_definition(access, reference, pins).await?;
 	if !aidash_domain::registry::bindings::sources::is_selection_decider(&entry) {
 		return Err(crate::Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotVisible,
@@ -239,20 +331,35 @@ pub(crate) async fn metadata(access: &mut Access, reference: &EntityRef) -> Resu
 /// overlapping Bindings decides each definition once. A read-check result never counts as an
 /// approval; a `registry.read` admission already made by [`entry`] counts as a read check.
 pub(crate) async fn readable(access: &mut Access, reference: &EntityRef) -> Result<Entry> {
+	readable_from(access, reference, None).await
+}
+
+fn read_admission(
+	access: &Access,
+	reference: &EntityRef,
+) -> (super::access::CatalogAdmission, Option<Entry>) {
 	let read_check = access.catalog_admission(
 		reference,
 		aidash_application::authorization::catalog::READ_CHECK,
 	);
-	if let Some(entry) = access.tx.admitted(&read_check) {
+	let entry = access.tx.admitted(&read_check).or_else(|| {
+		access
+			.tx
+			.admitted(&access.catalog_admission(reference, "registry.read"))
+	});
+	(read_check, entry)
+}
+
+async fn readable_from(
+	access: &mut Access,
+	reference: &EntityRef,
+	pins: Option<&PinnedDefinitions>,
+) -> Result<Entry> {
+	let (read_check, admitted) = read_admission(access, reference);
+	if let Some(entry) = admitted {
 		return Ok(entry);
 	}
-	if let Some(entry) = access
-		.tx
-		.admitted(&access.catalog_admission(reference, "registry.read"))
-	{
-		return Ok(entry);
-	}
-	let entry = read_definition(access, reference)
+	let entry = read_definition(access, reference, pins)
 		.await
 		.map_err(|error| match error {
 			crate::Error::NotFound(_) => {
@@ -280,8 +387,12 @@ pub(crate) async fn readable(access: &mut Access, reference: &EntityRef) -> Resu
 /// admit a delegated Run from. The read walk used to do this as a side effect of approving each
 /// definition; admission still reads the current approval, so membership alone admits nothing.
 /// A read under an inherited lease must not enlarge that lease, so it adds nothing there.
-pub(crate) async fn read_recorded(access: &mut Access, reference: &EntityRef) -> Result<Entry> {
-	let entry = readable(access, reference).await?;
+pub(crate) async fn read_recorded(
+	access: &mut Access,
+	reference: &EntityRef,
+	pins: &PinnedDefinitions,
+) -> Result<Entry> {
+	let entry = readable_from(access, reference, Some(pins)).await?;
 	if !access.inherited_lease {
 		access
 			.approved_catalog
@@ -314,9 +425,17 @@ pub(crate) fn resource(access: &Access, entry: &Entry) -> super::policy::Resourc
 	)
 }
 
+pub(crate) async fn pin_for_delegation(access: &mut Access) -> Result<()> {
+	aidash_application::authorization::catalog::pin_for_delegation(
+		&mut crate::bootstrap::catalog_scope(access),
+	)
+	.await
+	.map_err(Into::into)
+}
+
 pub(crate) async fn list_in(access: &mut Access, search: &Search) -> Result<Vec<Entry>> {
 	aidash_application::authorization::catalog::list(
-		&mut crate::bootstrap::catalog_scope(access),
+		&mut crate::bootstrap::catalog_scope(access).for_list(),
 		search,
 	)
 	.await

@@ -9,6 +9,7 @@
 //!    then `collection_records`).
 //! 3. Superseded record versions older than `collection.retention_days`,
 //!    always preserving the current/latest version of every live record.
+use super::framework;
 use super::models::{CollectionRow, RecordRow};
 use crate::database::{
 	lock_order::{self, LockKey, LockMode, LockResource},
@@ -28,10 +29,6 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 
 const BATCH_LIMIT: u64 = 256;
-
-fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
-	Error::from(error.into())
-}
 
 /// Runs the collection retention sweep at the current UTC timestamp.
 pub async fn sweep(outside: &mut aidash_application::OutsideTx, store: &Store) -> Result<()> {

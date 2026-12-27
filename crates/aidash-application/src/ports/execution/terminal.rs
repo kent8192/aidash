@@ -1,6 +1,6 @@
 //! Failure and terminal-input outboxes remain independent of runnable activation.
 use crate::{
-	Result,
+	Error, Result,
 	ports::execution::worker::{TaskScope, noop_task_scope},
 	recovery::AuthorityFailure,
 };
@@ -13,7 +13,22 @@ pub trait FailureScope: Send {
 	fn metadata(&self) -> &RunMetadata;
 	fn target(&self) -> TaskStatus;
 	async fn remote_grant(&mut self, outside: &mut crate::OutsideTx) -> Result<bool>;
+	/// Finish an unfrozen declaration under a permanent receiver stop.
+	/// False leaves the claim intact for ordinary delivery.
+	async fn finish_cancelled_declaration(
+		&mut self,
+		outside: &mut crate::OutsideTx,
+	) -> Result<bool>;
 	async fn admit(&mut self, outside: &mut crate::OutsideTx) -> Result<()>;
+	/// Reconcile an already-frozen remote terminal transition receipt when Home
+	/// ended the grant on the first commit and only the reply was lost.
+	async fn recover_terminal_transition(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		_error: &Error,
+	) -> Result<Option<TaskStatus>> {
+		Ok(None)
+	}
 	async fn deliver_inputs(&mut self, outside: &mut crate::OutsideTx) -> Result<()>;
 	async fn task(&mut self, outside: &mut crate::OutsideTx) -> Result<Task>;
 	async fn transition(

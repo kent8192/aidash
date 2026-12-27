@@ -11,6 +11,7 @@
 //! 5. Run Read dependency recording when executed under a Run (`scope.run_id`),
 //!    including `drive_run_reads` (projected as `"drive_file"` by `AuthorizationRunRead::for_run`).
 use super::aidash_audit::{AppSource, record_app_read, record_run_aidash_read, record_source};
+use super::framework;
 use super::service::open_app_access;
 use crate::{
 	Error, Result,
@@ -23,7 +24,10 @@ use crate::{
 			repositories::{budgets as budget_repo, catalog_requests, nodes as node_repo},
 			services::{policies::PendingReviews, run_inputs::record_reads},
 		},
-		workspaces::repositories::{duties as duty_repo, kanban, reports},
+		workspaces::{
+			models::Task as TaskRecord,
+			repositories::{duties as duty_repo, kanban, reports, topology_history},
+		},
 	},
 	authorization::{access::Access, identity::SubjectIdentity},
 	database::native,
@@ -34,7 +38,7 @@ use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
 	RunMetadata, Task,
 	app_api::{
-		AidashDataKind, AppCallerKind, AppCallerScope, PlacementScope, validate_notification_link,
+		AidashDataKind, AppCallerKind, AppCallerScope, validate_notification_link,
 		validate_notification_text,
 	},
 	collections::{
@@ -56,7 +60,7 @@ use aidash_domain::{
 };
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::db::orm::execution::convert_values;
+use reinhardt::db::orm::{Model as _, execution::convert_values};
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait, IntoValue, JoinType, OnConflict, Order,
 	PostgresQueryBuilder, Query, QueryStatementBuilder, TableRef,
@@ -70,10 +74,6 @@ use uuid::Uuid;
 /// The GraphQL transport also enforces MAX_VALUE_BYTES on the encoded result.
 pub(super) const MAX_METADATA_PAGE: usize = 1000;
 const HISTORY_BATCH: usize = DEFAULT_PAGE_LIMIT;
-
-fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
-	Error::from(error.into())
-}
 
 /// Persists a denial row in an isolated transaction so caller rollback never drops it (#1866 d15).
 #[allow(clippy::too_many_arguments)]
@@ -879,40 +879,48 @@ pub async fn list_tasks(
 				}
 
 				let thread_ids: Vec<Uuid> = threads.keys().copied().collect();
-				let task_sql = Query::select()
-					.expr(Expr::cust("*"))
-					.from(Alias::new("tasks"))
-					.and_where(Expr::col("tenant").eq(tenant.clone()))
-					.and_where(
-						Expr::col("thread_id").is_in(thread_ids.iter().copied().map(Expr::value)),
-					)
-					.order_by(Alias::new("created_at"), Order::Desc)
-					.order_by(Alias::new("id"), Order::Asc)
-					.to_string(PostgresQueryBuilder);
-				let tasks: Vec<Task> = crate::database::query_as(&task_sql)
-					.fetch_all(&mut **access.tx)
-					.await?;
+				let tasks = TaskRecord::objects()
+					.filter(TaskRecord::field_tenant().eq(tenant.clone()))
+					.filter(TaskRecord::field_thread_id().is_in(thread_ids))
+					.order_by(&["-created_at", "id"])
+					.all_with_executor(&mut **access.tx)
+					.await
+					.map_err(framework)?;
 
-				// Identify the latest root task per Card Thread so only that row gets `kanbanColumn`.
-				let mut latest_root_by_thread: BTreeMap<Uuid, Uuid> = BTreeMap::new();
+				// Match the board's (created_at DESC, id DESC) independently of
+				// App pagination. A hidden winner must not transfer its column.
+				let mut latest_root_by_thread = BTreeMap::new();
 				for task in &tasks {
 					if task.parent_id.is_none() {
-						latest_root_by_thread
-							.entry(task.thread_id)
-							.or_insert(task.id);
+						let key = (task.created_at, task.id);
+						let latest = latest_root_by_thread.entry(task.thread_id).or_insert(key);
+						*latest = (*latest).max(key);
 					}
 				}
 
-				let mut items = Vec::new();
-				for task in tasks {
-					let Some(thread) = threads.get(&task.thread_id) else {
+				let mut visible = Vec::new();
+				let mut undated = Vec::new();
+				for record in tasks {
+					let Some(thread) = threads.get(&record.thread_id) else {
 						continue;
 					};
+					let updated_at = record.updated_at;
+					let task = Task::from(record);
 					if !access.task_visible(&task).await? {
 						continue;
 					}
+					if updated_at.is_none() {
+						undated.push(task.id);
+					}
+					visible.push((task, thread, updated_at));
+				}
+
+				let history = topology_history::legacy_task_times(access, undated).await?;
+				let mut items = Vec::with_capacity(visible.len());
+				for (task, thread, updated_at) in visible {
 					let kanban_column = if task.parent_id.is_none()
-						&& latest_root_by_thread.get(&task.thread_id) == Some(&task.id)
+						&& latest_root_by_thread.get(&task.thread_id)
+							== Some(&(task.created_at, task.id))
 					{
 						card_columns
 							.get(&task.thread_id)
@@ -920,7 +928,10 @@ pub async fn list_tasks(
 					} else {
 						None
 					};
-					let updated_at = task.created_at;
+					let updated_at = updated_at
+						.or_else(|| history.get(&task.id).copied())
+						.unwrap_or(task.created_at)
+						.max(task.created_at);
 					items.push(AidashTaskItem {
 						id: task.id,
 						thread_id: task.thread_id,
@@ -1967,6 +1978,7 @@ pub async fn list_duties(
 								access.tx.as_mut(),
 								&tenant,
 								duty.id,
+								duty_repo::TickHistory::Standalone,
 								tick_offset,
 								HISTORY_BATCH,
 							)
@@ -2527,7 +2539,7 @@ async fn decision_sources(
 	Ok(items)
 }
 
-async fn permitted_budgets(
+pub(crate) async fn permitted_budgets(
 	access: &mut Access,
 	readable_names: &BTreeSet<String>,
 	node_scoped: bool,
@@ -2697,7 +2709,7 @@ async fn record_budget_reads(
 }
 
 fn is_node_scoped(scope: &AppCallerScope, requested_node: Option<&str>) -> bool {
-	requested_node.is_some() || matches!(scope.placement, Some(PlacementScope::Node { .. }))
+	requested_node.is_some() || scope.only_node().is_some()
 }
 
 /// Lists spend and Budget standing within the viewer's view (`aidash:spend`).
@@ -2950,10 +2962,7 @@ pub async fn send_notification(
 	}
 	let id = Uuid::now_v7();
 	let now = Utc::now();
-	let node = scope.placement.as_ref().and_then(|p| match p {
-		PlacementScope::Node { node, .. } => Some(node.as_str().to_owned()),
-		PlacementScope::Tenant { .. } => None,
-	});
+	let node = scope.only_node().map(|node| node.as_str().to_owned());
 	let source_kind = match scope.caller_kind {
 		AppCallerKind::BrowserSession => "browser_session",
 		AppCallerKind::ViewerToken => "viewer_token",
@@ -3291,6 +3300,45 @@ pub async fn load_run_for_version(
 	}
 }
 
+pub(super) async fn require_drive_scope(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	access: crate::database::native::Open<'_, Access>,
+	scope: &AppCallerScope,
+	node: &NodeName,
+) -> Result<crate::database::native::Open<'_, Access>> {
+	let reason = if scope.require_aidash(AidashDataKind::Drive).is_err() {
+		"undeclared_effect"
+	} else if scope.require_node(node).is_err() {
+		"placement_scope"
+	} else {
+		return Ok(access);
+	};
+	let tenant = access.identity.tenant.clone();
+	let subject = access.identity.subject.clone();
+	let policy_revision = access.snapshot.revision;
+	let _ = access
+		.finish::<()>(Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		)))
+		.await;
+	audit_denial(
+		outside,
+		store,
+		&tenant,
+		policy_revision,
+		&subject,
+		scope.app_version_id,
+		AidashDataKind::Drive.as_str(),
+		node.as_str(),
+		reason,
+	)
+	.await;
+	Err(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))
+}
+
 /// Resolves exact Drive Versions referenced in a Record Version's evidence list (#1866 d11).
 /// Queries `drive_versions JOIN drives` directly by ID (no 100-version cap and no cross-Drive collision).
 /// Refuses with `Error::ForbiddenBecause` if `aidash:drive` is undeclared (Decision 6).
@@ -3304,57 +3352,14 @@ pub async fn load_evidence_drive_versions(
 ) -> Result<Vec<AidashDriveVersionItem>> {
 	let node_name = NodeName::parse(node)?;
 	let caller_run_id = scope.run_id;
-	let mut access = crate::database::native::Open::with(outside, async |opening| {
+	let access = crate::database::native::Open::with(outside, async |opening| {
 		open_app_access(&opening, &f.store, identity).await
 	})
 	.await?;
+	let mut access = require_drive_scope(outside, &f.store, access, scope, &node_name).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let policy_revision = access.snapshot.revision;
-	if scope.require_aidash(AidashDataKind::Drive).is_err() {
-		let _ = access
-			.finish::<()>(Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::NotGranted,
-			)))
-			.await;
-		audit_denial(
-			outside,
-			&f.store,
-			&tenant,
-			policy_revision,
-			&subject,
-			scope.app_version_id,
-			AidashDataKind::Drive.as_str(),
-			node_name.as_str(),
-			"undeclared_effect",
-		)
-		.await;
-		return Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::NotGranted,
-		));
-	}
-	if scope.require_node(&node_name).is_err() {
-		let _ = access
-			.finish::<()>(Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::NotGranted,
-			)))
-			.await;
-		audit_denial(
-			outside,
-			&f.store,
-			&tenant,
-			policy_revision,
-			&subject,
-			scope.app_version_id,
-			AidashDataKind::Drive.as_str(),
-			node_name.as_str(),
-			"placement_scope",
-		)
-		.await;
-		return Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::NotGranted,
-		));
-	}
 	let ids: Vec<Uuid> = evidence
 		.iter()
 		.filter_map(|e| match e {

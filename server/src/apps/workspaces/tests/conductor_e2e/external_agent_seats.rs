@@ -1189,6 +1189,8 @@ async fn a_feeder_submits_the_files_in_its_own_layer(
 /// #1414: the hand-off reaches the adapter once, and its answer reaches the
 /// Conductor without a model call for the seat.
 #[rstest::rstest]
+#[case::ordinary(false)]
+#[case::hidden_child(true)]
 #[tokio::test]
 async fn a_standalone_seat_runs_its_hand_off_over_acp_and_returns_the_answer(
 	acp_host: Arc<Mutex<AcpHost>>,
@@ -1203,6 +1205,7 @@ async fn a_standalone_seat_runs_its_hand_off_over_acp_and_returns_the_answer(
 	#[from(common::native_application)]
 	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(), aidash_server::sse::Service::new(Default::default()), Arc::new(|router| router), _runtime.clone())]
 	fixture: common::ApplicationFixture,
+	#[case] hidden_child: bool,
 ) {
 	acp_host
 		.lock()
@@ -1234,6 +1237,108 @@ async fn a_standalone_seat_runs_its_hand_off_over_acp_and_returns_the_answer(
 	install_router(&scenario, Arc::new(Mutex::new(plan)));
 
 	let operations = Operations::start(&scenario.runtime);
+	if hidden_child {
+		let seat = || async {
+			scenario
+				.runtime
+				.store
+				.runs(&TEST_FIXTURE)
+				.await
+				.unwrap()
+				.into_iter()
+				.find(|run| run.agent_id == "claude-ext")
+		};
+		drive_until(&scenario, &acp_host, "the seat was admitted", || async {
+			seat().await.is_some()
+		})
+		.await;
+		let admitted = seat().await.unwrap();
+		let (status, child) = common::post(
+			&scenario.app, &scenario.token,
+			&format!("/api/threads/{}/tasks", admitted.thread_id),
+			json!({"parent_id":admitted.task_id,"title":"Private ACP review","description":"Review separately"}),
+		).await;
+		assert_eq!(status, 200, "{child}");
+		let child_id: Uuid = serde_json::from_value(child["id"].clone()).unwrap();
+		drive_until(
+			&scenario,
+			&acp_host,
+			"the seat awaits resolution without ending",
+			|| async {
+				let current = seat().await.unwrap();
+				assert!(!current.phase().is_terminal(), "{:?}", current.causes);
+				matches!(&current.state, aidash_domain::RunState::Waiting(wait)
+				if matches!(wait.as_ref(), aidash_domain::WaitingState::Human {answer_by: None,resume:aidash_domain::run_state::ResumeState::ToolCall(_), ..}))
+			},
+		)
+		.await;
+		let current = seat().await.unwrap();
+		let aidash_domain::RunState::Waiting(wait) = &current.state else {
+			panic!("expected a human wait");
+		};
+		let request_id = wait.request_id().expect("human request");
+		assert_eq!(
+			scenario
+				.runtime
+				.store
+				.task(&TEST_FIXTURE, child_id)
+				.await
+				.unwrap()
+				.status,
+			aidash_domain::TaskStatus::Open
+		);
+		assert!(
+			!scenario
+				.runtime
+				.store
+				.task(&TEST_FIXTURE, admitted.task_id)
+				.await
+				.unwrap()
+				.status
+				.is_terminal()
+		);
+		let messages = scenario
+			.runtime
+			.store
+			.snapshot(&TEST_FIXTURE, admitted.thread_id)
+			.await
+			.unwrap()
+			.messages;
+		assert!(messages.iter().all(|message| {
+			message
+				.completion
+				.as_ref()
+				.is_none_or(|completion| completion.task_id != admitted.task_id)
+		}));
+		let (status, result) = common::post(
+			&scenario.app,
+			&scenario.token,
+			&format!("/api/tasks/{child_id}/abandon"),
+			json!({"revision":child["revision"],"reason":"Reviewed separately"}),
+		)
+		.await;
+		assert_eq!(status, 200, "{result}");
+		answer(
+			&scenario,
+			request_id,
+			json!({"answer":"Continue with the existing ACP result"}),
+		)
+		.await;
+		drive_until(
+			&scenario,
+			&acp_host,
+			"the original seat completed after intervention",
+			|| async {
+				let current = seat().await.unwrap();
+				if current.phase().is_terminal() {
+					assert_eq!(current.phase(), RunPhase::Completed, "{:?}", current.causes);
+					return true;
+				}
+				false
+			},
+		)
+		.await;
+	}
 	drive_until(
 		&scenario,
 		&acp_host,

@@ -1,5 +1,6 @@
 //! One Usage Record per Inference Attempt. Unknown values stay NULL.
 //! Legacy estimates are read-only historical evidence.
+use super::run_progress::UsageRun;
 use crate::{Error, Result};
 use aidash_domain::provider::usage::{UsageDispatch, UsageOutcome, UsagePurpose};
 use chrono::{DateTime, Utc};
@@ -123,12 +124,10 @@ impl InferenceUsage {
 	/// before insertion. Other purposes retain their independent terminal write.
 	pub(crate) async fn dispatch(
 		tx: &mut dyn TransactionExecutor,
-		run: Uuid,
+		UsageRun { id: run, tenant }: UsageRun,
 		dispatch: &UsageDispatch,
 	) -> Result<()> {
 		Self::abandon(tx, run, None, Some(dispatch.purpose.as_str())).await?;
-		let tenant =
-			crate::database::scope::parent_tenant(tx, "task_executions", "id", run).await?;
 		let model_call = if let Some(call) = &dispatch.model_call {
 			use crate::apps::execution::repositories::model_calls;
 			let owner = model_calls::Attribution::awake(tx, run).await?;

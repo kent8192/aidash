@@ -253,6 +253,25 @@ fn text_too_large() -> Attempt {
 	))
 }
 
+/// Spawn one claimed extraction on an isolated task root registered with the
+/// enclosing [`DrainSupervisor`] when present (or a local one otherwise), so
+/// claim loss can abort, join, and drain it explicitly while external parent
+/// cancellation still holds the generation fence.
+pub(crate) fn spawn_extract(
+	store: &Store,
+	claimed: &Claimed,
+) -> std::result::Result<
+	aidash_application::task_group::IsolatedHandle<Attempt>,
+	aidash_application::task_group::DrainError,
+> {
+	let supervisor = aidash_application::task_group::current_drain_supervisor()
+		.unwrap_or_else(|| aidash_application::task_group::DrainSupervisor::new(1));
+	let (store, claimed) = (store.clone(), claimed.clone());
+	crate::database::provider_io::spawn_isolated_root_under(&supervisor, move |outside| {
+		Box::pin(async move { extract_in(outside, &store, &claimed).await })
+	})
+}
+
 /// Extract one claimed original. Only what the document itself causes makes
 /// it unreadable; anything else leaves it to be tried again.
 pub async fn extract(store: &Store, claimed: &Claimed) -> Attempt {
@@ -827,43 +846,143 @@ pub async fn work_once(
 	let Some(mut claimed) = claim_next(outside, store).await? else {
 		return Ok(false);
 	};
+	let tenant = match validate_claim_tenant(outside, store, &claimed) {
+		Ok(scope) => scope,
+		Err(error) => return Err(error),
+	};
+	let held = claimed.clone();
+	// Scope a drain supervisor around the extraction closure so any nested
+	// `try_isolated_root` spawned inside it is aborted and drained before
+	// returning on claim loss or renewal failure (ADR 0234).
+	let child_supervisor = aidash_application::task_group::DrainSupervisor::new(1);
+	let mut running = Box::pin(
+		aidash_application::task_group::drain::scope_drain_supervisor(
+			child_supervisor.clone(),
+			extract(&held),
+		),
+	);
+	let attempt = loop {
+		match tokio::time::timeout(RENEW, &mut running).await {
+			Ok(attempt) => {
+				drop(running);
+				child_supervisor.abort_and_drain().await;
+				break attempt;
+			}
+			Err(_) => match renew_claim(outside, store, &mut claimed).await {
+				Ok(true) => {}
+				Ok(false) => {
+					// Another worker claimed it, or it was cancelled.
+					drop(running);
+					child_supervisor.abort_and_drain().await;
+					return Ok(true);
+				}
+				Err(error) => {
+					drop(running);
+					child_supervisor.abort_and_drain().await;
+					return Err(error);
+				}
+			},
+		}
+	};
+	finish_claimed(outside, store, &mut claimed, &tenant, attempt).await
+}
+
+/// Claim one waiting extraction and run [`extract_in`] on an explicit
+/// registered child handle so claim loss aborts, joins, and drains the child
+/// before returning while external parent cancellation retains the enclosing
+/// supervisor's generation fence (ADR 0234).
+async fn work_once_extracted(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<bool> {
+	let Some(mut claimed) = claim_next(outside, store).await? else {
+		return Ok(false);
+	};
+	let tenant = validate_claim_tenant(outside, store, &claimed)?;
+	let outer_supervisor = aidash_application::task_group::current_drain_supervisor();
+	let mut handle = match spawn_extract(store, &claimed) {
+		Ok(handle) => handle,
+		Err(error) => {
+			let attempt = unavailable(&Error::Conflict(error.to_string()));
+			return finish_claimed(outside, store, &mut claimed, &tenant, attempt).await;
+		}
+	};
+	let attempt = loop {
+		match tokio::time::timeout(RENEW, handle.try_wait()).await {
+			Ok(Ok(output)) => {
+				if output.visibility_stale {
+					crate::database::visibility::adopt_stale_child();
+				}
+				output.apply_refusal_note();
+				break output.value;
+			}
+			Ok(Err(_))
+				if outer_supervisor
+					.as_ref()
+					.is_some_and(aidash_application::task_group::DrainSupervisor::is_draining) =>
+			{
+				return Err(Error::Conflict("node is draining".into()));
+			}
+			Ok(Err(cancelled)) => {
+				return Err(Error::Internal(format!(
+					"reference document extraction cancelled unexpectedly: {cancelled}"
+				)));
+			}
+			Err(_) => match renew_claim(outside, store, &mut claimed).await {
+				Ok(true) => {}
+				Ok(false) => {
+					// Another worker claimed it, or it was cancelled.
+					handle.abort_and_join().await;
+					return Ok(true);
+				}
+				Err(error) => {
+					handle.abort_and_join().await;
+					return Err(error);
+				}
+			},
+		}
+	};
+	finish_claimed(outside, store, &mut claimed, &tenant, attempt).await
+}
+
+fn validate_claim_tenant(
+	_outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	claimed: &Claimed,
+) -> Result<TenancyScope> {
 	let dispatch_state = AttemptState::ReservedNeverDispatched;
 	// Validate the Tenant scope before dispatching external extraction work so
 	// an invalid row can release cleanly with a PreDispatchProof.
-	let tenant = match TenancyScope::tenant(&claimed.tenant) {
-		Ok(scope) => scope,
+	match TenancyScope::tenant(&claimed.tenant) {
+		Ok(scope) => Ok(scope),
 		Err(error) => {
 			let store = store.clone();
+			let claimed = claimed.clone();
 			tokio::spawn(async move {
 				crate::database::provider_io::run_root(async |outside| {
 					release_unexecuted_claim(outside, &store, &claimed, dispatch_state).await
 				})
 				.await;
 			});
-			return Err(error.into());
+			Err(error.into())
 		}
-	};
-	let held = claimed.clone();
-	let running = extract(&held);
-	tokio::pin!(running);
-	let attempt = loop {
-		match tokio::time::timeout(RENEW, &mut running).await {
-			Ok(attempt) => break attempt,
-			Err(_) => {
-				if !renew_claim(outside, store, &mut claimed).await? {
-					// Another worker claimed it, or it was cancelled.
-					return Ok(true);
-				}
-			}
-		}
-	};
+	}
+}
+
+async fn finish_claimed(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	claimed: &mut Claimed,
+	tenant: &TenancyScope,
+	attempt: Attempt,
+) -> Result<bool> {
 	let settled = settle(attempt);
 	let prepared = match prepare_settlement(settled) {
 		Ok(prepared) => prepared,
 		Err(error) => {
 			tracing::warn!(%error, "a Reference Document extraction could not be stored");
-			let claimed_ref = &claimed;
-			let tenant_ref = &tenant;
+			let claimed_ref = &*claimed;
+			let tenant_ref = tenant;
 			leased_settlement::settle!(
 				"refdoc_extract_storage_unavailable",
 				SETTLE_POLICY,
@@ -899,7 +1018,7 @@ pub async fn work_once(
 			error,
 			outcome,
 			reason,
-		} = save_settlement(outside, store, &tenant, &claimed, &prepared).await?
+		} = save_settlement(outside, store, tenant, claimed, &prepared).await?
 		else {
 			return Ok(true);
 		};
@@ -920,7 +1039,7 @@ pub async fn work_once(
 		pause = pause.saturating_mul(2).min(STORE_PAUSE_MAX);
 		let ends = claimed.claimed_until - chrono::Utc::now();
 		if ends < chrono::Duration::seconds(LEASE_SECONDS / 2)
-			&& !renew_claim(outside, store, &mut claimed).await?
+			&& !renew_claim(outside, store, claimed).await?
 		{
 			return Ok(true);
 		}
@@ -936,11 +1055,7 @@ pub(crate) async fn run(
 ) -> Result<()> {
 	while !*stopping.borrow() {
 		loop {
-			match work_once(outside, &store, async |claimed| {
-				extract(&store, claimed).await
-			})
-			.await
-			{
+			match work_once_extracted(outside, &store).await {
 				Ok(true) if !*stopping.borrow() => continue,
 				Ok(_) => break,
 				Err(error) => {

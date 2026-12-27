@@ -175,12 +175,13 @@ Re-run `cargo make dev` to rebuild after source changes. The example credentials
 and localhost bindings are for local development. Configure unique credentials
 and an HTTPS endpoint for a deployed Deployment.
 
-The Compose backend is a debug build. Debug builds of the server binaries give
-their Tokio worker threads a 16 MiB stack, because unoptimized frames on a
-Run's memory recall path overflow Tokio's 2 MiB default ([#597](https://github.com/kent8192/aidash/issues/597)).
-Release builds keep Tokio's default. Setting `RUST_MIN_STACK` turns this
-default off and sizes every thread, the workers included; the test scripts and
-CI export `RUST_MIN_STACK=8388608`, so their workers run with 8 MiB.
+The `aidash` and `manage` binaries give Tokio worker threads an 8 MiB stack
+in release builds. A claimed or delegated Run can overflow Tokio's 2 MiB
+default. Debug builds, including the Compose development backend, use 16 MiB
+for workers and the startup thread to accommodate unoptimized frames
+([#597](https://github.com/kent8192/aidash/issues/597)).
+Set `RUST_MIN_STACK` in bytes to override these defaults. For example,
+`RUST_MIN_STACK=8388608` selects an 8 MiB stack in either build.
 
 Compose waits for JetStream readiness and provisions the activation stream and
 durable consumer before starting the backend. The stream is recreated after
@@ -385,11 +386,13 @@ than the whole byte cap fails at once.
 
 ## Tools and coordination
 
-Every Agent retains `workspace_read` and `human_request`. The other Built-in tools are included by default and can be removed through `remove_default`. Cluster coordinators must retain `task_create`, `task_delegate` and `agent_discover`. The model's final text completes its task and publishes a final artifact. A coordinator must wait for its subtasks and synthesize their artifacts. Unresolved children require an explicit, audited abandonment before the parent can finish.
+Every newly registered Agent retains `thread_read`, `human_request` and `task_outcome` (historical pinned Agent definitions keep their recorded bindings). The other Built-in tools are included by default and can be removed through `remove_default`. Coordinators that delegate subtasks across Nodes or Subnodes retain `task_create`, `task_delegate` and `agent_discover`. A completed Task reports its answer as a Thread Completion Message (with Goal judgment and Deliverables where configured). A coordinator must wait for its subtasks and synthesize their results. Unresolved children require an explicit, audited abandonment before the parent can finish.
 
-Independent reads in one model response can run concurrently when both the Agent's `tool_parallelism` and the process's `AIDASH_TOOL_PARALLELISM` exceed one. See [parallel read batches](docs/features/parallel-read-batches.md).
+To run eligible independent reads from one model response concurrently, set `AIDASH_TOOL_PARALLELISM` to 2–4 on each server or worker process that executes Runs. The default is 1. Existing Agents need no changes. See [parallel read batches](docs/features/parallel-read-batches.md).
 
 A Task can have a Goal that a separate model judges against the working Agent’s transcript. Its final answer and Deliverable appear in a Completion Message. See [Task Goals and Completion Messages](docs/features/goals.md).
+
+`POST /api/threads/{id}/tasks` returns HTTP 400 if the proposed parent and dependency edges would form a cycle. The Thread keeps its previous Tasks and dependencies. Change the parent or dependencies before resubmitting.
 
 Tools are immutable Registry descriptors with provider-owned behavior and a JSON Schema for arguments. For an HTTP integration, register this configuration on its exact Node:
 
@@ -414,7 +417,6 @@ Bind its exact registered identity in the Agent configuration:
 
 ```json
 {
-  "schema_version": 1,
   "model": { "id": "model", "version": "1.0.0" },
   "instructions": "Research and publish findings.",
   "bindings": [
@@ -433,9 +435,15 @@ Bind its exact registered identity in the Agent configuration:
 }
 ```
 
-The alias stays stable across versions. Run admission saves the complete dependency closure; subsequent steps use that snapshot while rechecking current resource authority. Memory and reference context require explicit Memory or Source bindings. Sandboxed tools, including shell and Python, are built-ins that each Tenant approves before use, and the Deployment offers them only when it runs their provider. See the [Registry capability contract](docs/operations/registry-capabilities.md) for approval, lifecycle operations and the drained upgrade procedure.
+The alias stays stable across versions. Run admission saves the complete dependency closure. Subsequent steps use that snapshot while rechecking current resource authority. Agents require no Memory-provider Registry binding; Built-in Memory tools are injected automatically under `deferred@1` exposure when installed and enabled (the minimal configuration above omits `exposure`, which uses immediate exposure and does not inject Built-in Memory defaults), and Agents can bind Sources for reference context. Sandboxed tools, including shell and Python, are built-ins that each Tenant approves before use, and the Deployment offers them only when it runs their provider. See the [Registry capability contract](docs/operations/registry-capabilities.md) for approval, lifecycle operations and the drained upgrade procedure.
 
 MCP and Agent integrations use `integration.mcp@1` and `integration.agent@1` with their configuration under `transport`. An Agent integration creates and delegates a child of the invoking task. HTTP tools propagate `Idempotency-Key`, but HTTP/MCP behavior remains `Unsafe` without a verified provider contract: an uncertain effect pauses for reconciliation and is never automatically repeated. Transport replay labels do not weaken that rule. Native echo and native HTTP fetching are unsupported for ordinary new registrations.
+
+### Blocked failure delivery
+
+A Run in `failure_delivery` has already saved its outcome. Transport failures leave delivery on a timer. After three refusals of that outcome, the Run opens a Repeat Pause. Check the Home Task and the current team assignment, then Resume the Run. Delivery rechecks the Home and accepts a terminal result already recorded there. It does not rerun the model or the failed tool.
+
+A blocked Participant keeps its Task binding. The Work Queue can reuse the slot once no other Participant on the item can still work. A cancelled Run cannot resume, so it checks for settlement hourly after repeated refusals.
 
 ## History compaction
 
@@ -472,6 +480,8 @@ Golden Path also requires subject-scoped remote execution on these real Node pro
 Use `scripts/test-acceptance.sh` to build the current checkout's binary and frontend before running the full gate. The report includes the Git revision, dirty status, source fingerprint and binary digest; changing the source or binary while the gate runs fails verification. The browser authentication fixture exercises real Bearer-authenticated APIs; it does not establish an OIDC provider login flow.
 
 The script's default run keeps only the browser specs tagged `@golden-path`, which need the state its scenarios create. `scripts/test-acceptance.sh --browser-suite` runs every other browser spec after the Node setup alone, so a Golden Path failure does not hide the browser suite. CI runs the two modes as separate jobs.
+
+The default acceptance run first tests the release Worker with two Tokio threads. Two Agents race to claim one Task, then a coordinator delegates a child. Both cases run with `RUST_MIN_STACK` unset and again with an explicit 32 MiB stack. To run only these checks against an existing release build, use `python3 scripts/e2e_worker_stack.py --binary /path/to/release/aidash` with `manage` in the same directory and Docker Compose available.
 
 The Golden Path starts its own disposable PostgreSQL and NATS Compose services and provisions Workload Certificates for its servers, workers, and migrations.
 
@@ -532,6 +542,8 @@ Cluster recovery, transaction cluster recovery, and isolated capability runtime 
 The coverage uploader uses a pinned Codecov CLI from PyPI; see the [download outage and recovery condition](docs/operations/ci-coverage.md).
 
 Run `scripts/test-rust.sh --partition identity` for one partition, or `python3 scripts/rust-test-partitions.py --check` to inspect the complete inventory. Run `scripts/test-rust.sh --coverage` to produce `coverage/rust.lcov` locally (requires `cargo-llvm-cov` 0.8.7 and `llvm-tools-preview`). `scripts/check.sh` runs the full local suite. Cargo and npm lockfiles remain tracked for reproducible dependency resolution.
+
+Use `scripts/test-rust.sh --partition server-unit --filter contention::` for the server library contention fixtures. To isolate the Task Pod placement cycle (#1746), use `--filter tool_yields_the_space_to_dispatch_before_retry`. Both commands use the CI defaults of an isolated admission profile, a disposable media spool, two test threads and an 8 MiB test stack. Unset `AIDASH_CAPABILITY_PROFILE`, `AIDASH_WORKER_SPOOL_DIR`, `RUST_TEST_THREADS` and `RUST_MIN_STACK` to use these defaults. Test thread stacks do not measure the service worker stack. Use the worker stack acceptance check separately.
 
 Run `npm exec --yes --package=@usebruno/cli@3.1.3 -- scripts/test-bruno-api.sh` with the test PostgreSQL and NATS services running to verify the real HTTP API. The [Bruno collection](server/tests/bruno/README.md) checks all 281 native endpoints with 3–10 scenarios each, including scoped authorization, input rejection, state changes, browser cookies/CSRF, finite SSE replay and frontend caching against a disposable database and the compiled server. Sanitized reports include the source revision and executable hash.
 

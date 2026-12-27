@@ -714,7 +714,6 @@ fn is_outage_error(error: &Error) -> bool {
 
 /// Run a single short bounded settlement pass through `LeasedSettlement`.
 /// Lost commit replies (`08007`) and unconfirmed rollbacks halt immediately.
-#[cfg_attr(not(test), allow(dead_code))]
 async fn settle_claim_once<T, Write, Fut>(
 	policy: SettlementPolicy,
 	write: Write,

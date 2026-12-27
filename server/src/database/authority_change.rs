@@ -34,6 +34,7 @@ const PAUSE_LIMITS: u32 = 3;
 const FLAG_SEED: i64 = 71_003_768;
 const IN_FLIGHT_SEED: i64 = 71_003_769;
 const SUBNODE_IN_FLIGHT_SEED: i64 = 71_003_770;
+const ARTIFACT_WRITER_SEED: i64 = 71_003_771;
 /// Transaction-local, so it ends with the flag it records, savepoints included.
 const RAISED: &str = "aidash.authority_change_raised";
 
@@ -399,7 +400,7 @@ pub(crate) async fn enter_releasing(
 	visibility.resume(outside, store).await
 }
 
-/// Process-local sentinel holding PostgreSQL session-level shared advisory
+/// Process-local sentinel holding PostgreSQL session-level advisory
 /// locks for admitted external calls and Runner writes that run without an open
 /// database transaction (ADR 0010, ADR 0121, ADR 0234).
 ///
@@ -420,20 +421,17 @@ enum SentinelState {
 	Closed,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum InFlightKey {
 	Authority(String),
 	Subnode(Uuid),
+	ArtifactWriter(Uuid),
 }
 
 enum SentinelCommand {
-	TryAcquireAuthority {
-		tenant: String,
-		reply: tokio::sync::oneshot::Sender<Result<bool>>,
-	},
-	AcquireSubnode {
-		subnode: Uuid,
-		reply: tokio::sync::oneshot::Sender<Result<bool>>,
+	Acquire {
+		key: InFlightKey,
+		reply: tokio::sync::oneshot::Sender<Result<Option<InFlightHoldGuard>>>,
 	},
 	Release {
 		key: InFlightKey,
@@ -444,8 +442,7 @@ enum SentinelCommand {
 	},
 }
 
-/// Shared session advisory lock held while an admitted external call or
-/// Subnode Runner write runs with its database transaction released.
+/// Session advisory lock held across external I/O and settlement.
 ///
 /// Call [`Self::release`] after reacquiring the step's transaction lease or
 /// committing the final settlement. Dropping without calling `release` queues
@@ -456,6 +453,11 @@ pub struct InFlightHoldGuard {
 }
 
 impl InFlightHoldGuard {
+	/// Disarm this guard when the sentinel releases the lock directly.
+	fn disarm(&mut self) {
+		self.locks = None;
+	}
+
 	/// Release the session advisory lock and wait until PostgreSQL confirms it.
 	pub async fn release(mut self) {
 		let Some(locks) = self.locks.take() else {
@@ -489,34 +491,26 @@ impl InFlightLocks {
 		self: &Arc<Self>,
 		tenant: &str,
 	) -> Result<Option<InFlightHoldGuard>> {
-		let acquired = self
-			.request(|reply| SentinelCommand::TryAcquireAuthority {
-				tenant: tenant.to_owned(),
-				reply,
-			})
-			.await?;
-		Ok(acquired.then(|| InFlightHoldGuard {
-			locks: Some(Arc::clone(self)),
-			key: InFlightKey::Authority(tenant.to_owned()),
-		}))
+		self.request(InFlightKey::Authority(tenant.to_owned())).await
+	}
+
+	/// Only one reconciler may stream a completed job's output into the Run.
+	pub(crate) async fn try_acquire_artifact_writer(
+		self: &Arc<Self>,
+		job: Uuid,
+	) -> Result<Option<InFlightHoldGuard>> {
+		self.request(InFlightKey::ArtifactWriter(job)).await
 	}
 
 	/// Acquire the shared Subnode in-flight session advisory lock while the
 	/// caller holds `Subnodes` `FOR SHARE`, so a concurrent Subnode end waits
 	/// for the Runner write and its settlement before dissolving the Subnode.
 	pub async fn acquire_subnode(self: &Arc<Self>, subnode: Uuid) -> Result<InFlightHoldGuard> {
-		let acquired = self
-			.request(|reply| SentinelCommand::AcquireSubnode { subnode, reply })
-			.await?;
-		if !acquired {
-			return Err(Error::ForbiddenBecause(
+		self.request(InFlightKey::Subnode(subnode))
+			.await?
+			.ok_or(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::AuthorityChanged,
-			));
-		}
-		Ok(InFlightHoldGuard {
-			locks: Some(Arc::clone(self)),
-			key: InFlightKey::Subnode(subnode),
-		})
+			))
 	}
 
 	/// Close any open sentinel connection when the owning `Pool` closes.
@@ -539,14 +533,15 @@ impl InFlightLocks {
 		}
 	}
 
-	async fn request<F>(self: &Arc<Self>, make: F) -> Result<bool>
-	where
-		F: Fn(tokio::sync::oneshot::Sender<Result<bool>>) -> SentinelCommand,
-	{
+	async fn request(self: &Arc<Self>, key: InFlightKey) -> Result<Option<InFlightHoldGuard>> {
 		for _ in 0..2 {
 			let tx = self.ensure_sentinel()?;
 			let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-			if tx.send(make(reply_tx)).is_err() {
+			let command = SentinelCommand::Acquire {
+				key: key.clone(),
+				reply: reply_tx,
+			};
+			if tx.send(command).is_err() {
 				continue;
 			}
 			match reply_rx.await {
@@ -674,6 +669,40 @@ async fn sentinel_acquire_subnode(
 		.await
 }
 
+async fn sentinel_artifact_writer(
+	conn: &mut sqlx::PgConnection,
+	job: Uuid,
+	function: &'static str,
+) -> std::result::Result<bool, sqlx::Error> {
+	let key = SimpleExpr::FunctionCall(
+		"hashtextextended".into_iden(),
+		vec![
+			Expr::value(job.to_string()).into(),
+			Expr::value(ARTIFACT_WRITER_SEED).into(),
+		],
+	);
+	let sql = Query::select()
+		.expr(SimpleExpr::FunctionCall(function.into_iden(), vec![key]))
+		.to_string(PostgresQueryBuilder);
+	sqlx::query_scalar(&sql)
+		.persistent(false)
+		.fetch_one(conn)
+		.await
+}
+
+async fn sentinel_acquire(
+	conn: &mut sqlx::PgConnection,
+	key: &InFlightKey,
+) -> std::result::Result<bool, sqlx::Error> {
+	match key {
+		InFlightKey::Authority(tenant) => sentinel_try_acquire_authority(conn, tenant).await,
+		InFlightKey::Subnode(subnode) => sentinel_acquire_subnode(conn, *subnode).await,
+		InFlightKey::ArtifactWriter(job) => {
+			sentinel_artifact_writer(conn, *job, "pg_try_advisory_lock").await
+		}
+	}
+}
+
 async fn sentinel_unlock(
 	conn: &mut sqlx::PgConnection,
 	key: &InFlightKey,
@@ -681,6 +710,9 @@ async fn sentinel_unlock(
 	let (value, seed) = match key {
 		InFlightKey::Authority(tenant) => (tenant.clone(), IN_FLIGHT_SEED),
 		InFlightKey::Subnode(subnode) => (subnode.to_string(), SUBNODE_IN_FLIGHT_SEED),
+		InFlightKey::ArtifactWriter(job) => {
+			return sentinel_artifact_writer(conn, *job, "pg_advisory_unlock").await;
+		}
 	};
 	sqlx::query_scalar("SELECT pg_advisory_unlock_shared(hashtextextended($1, $2))")
 		.bind(value)
@@ -695,7 +727,7 @@ async fn run_in_flight_sentinel(
 	mut rx: tokio::sync::mpsc::UnboundedReceiver<SentinelCommand>,
 ) {
 	let mut conn: Option<sqlx::PgConnection> = None;
-	let mut held_count: usize = 0;
+	let mut held = HashMap::new();
 
 	while let Some(command) = rx.recv().await {
 		let mut close_reply: Option<tokio::sync::oneshot::Sender<()>> = None;
@@ -703,38 +735,23 @@ async fn run_in_flight_sentinel(
 		let mut force_close = false;
 
 		match command {
-			SentinelCommand::TryAcquireAuthority { tenant, reply } => {
-				let acquired = execute_acquire(&locks.options, &mut conn, held_count, |c| {
-					Box::pin(sentinel_try_acquire_authority(c, &tenant))
-				})
-				.await;
-				if matches!(acquired, Ok(true)) {
-					held_count += 1;
+			SentinelCommand::Acquire { key, reply } => {
+				if !reply.is_closed() {
+					// PostgreSQL grants even exclusive locks recursively on the
+					// same session. Only the shared keys may be held repeatedly.
+					let acquired = if matches!(key, InFlightKey::ArtifactWriter(_))
+						&& held.contains_key(&key)
+					{
+						Ok(false)
+					} else {
+						execute_acquire(&locks.options, &mut conn, held.is_empty(), &key).await
+					};
+					finish_acquire(&locks, &mut conn, &mut held, key, acquired, reply).await;
 				}
-				let _ = reply.send(acquired);
-			}
-			SentinelCommand::AcquireSubnode { subnode, reply } => {
-				let acquired = execute_acquire(&locks.options, &mut conn, held_count, |c| {
-					Box::pin(sentinel_acquire_subnode(c, subnode))
-				})
-				.await;
-				if matches!(acquired, Ok(true)) {
-					held_count += 1;
-				}
-				let _ = reply.send(acquired);
 			}
 			SentinelCommand::Release { key, done } => {
 				release_reply = done;
-				if held_count > 0 {
-					held_count -= 1;
-					if let Some(active) = conn.as_mut()
-						&& let Err(error) = sentinel_unlock(active, &key).await
-					{
-						tracing::warn!(%error, ?key, "in-flight sentinel unlock failed; dropping connection");
-						conn = None;
-						held_count = 0;
-					}
-				}
+				release_held(&mut conn, &mut held, &key).await;
 			}
 			SentinelCommand::Close { done } => {
 				close_reply = Some(done);
@@ -752,7 +769,7 @@ async fn run_in_flight_sentinel(
 			return;
 		}
 
-		if held_count == 0 {
+		if held.is_empty() {
 			let should_exit = {
 				let mut guard = locks
 					.state
@@ -808,27 +825,72 @@ async fn run_in_flight_sentinel(
 	}
 }
 
-async fn execute_acquire<'a, F>(
+/// Transfer an owned [`InFlightHoldGuard`] through `reply` so cancellation
+/// after send drops the guard and queues an unlock. If the receiver is already
+/// gone when sending, disarm the guard and unlock synchronously on `conn`.
+async fn finish_acquire(
+	locks: &Arc<InFlightLocks>,
+	conn: &mut Option<sqlx::PgConnection>,
+	held: &mut HashMap<InFlightKey, usize>,
+	key: InFlightKey,
+	acquired: Result<bool>,
+	reply: tokio::sync::oneshot::Sender<Result<Option<InFlightHoldGuard>>>,
+) {
+	let response = match acquired {
+		Ok(true) => {
+			*held.entry(key.clone()).or_default() += 1;
+			Ok(Some(InFlightHoldGuard {
+				locks: Some(Arc::clone(locks)),
+				key: key.clone(),
+			}))
+		}
+		Ok(false) => Ok(None),
+		Err(error) => Err(error),
+	};
+	if let Err(Ok(Some(mut guard))) = reply.send(response) {
+		guard.disarm();
+		release_held(conn, held, &key).await;
+	}
+}
+
+async fn release_held(
+	conn: &mut Option<sqlx::PgConnection>,
+	held: &mut HashMap<InFlightKey, usize>,
+	key: &InFlightKey,
+) {
+	if let Some(count) = held.get_mut(key) {
+		*count -= 1;
+		if *count == 0 {
+			held.remove(key);
+		}
+		if let Some(active) = conn.as_mut()
+			&& let Err(error) = sentinel_unlock(active, key).await
+		{
+			tracing::warn!(%error, ?key, "in-flight sentinel unlock failed; dropping connection");
+			*conn = None;
+			held.clear();
+		}
+	}
+}
+
+async fn execute_acquire(
 	options: &sqlx::postgres::PgConnectOptions,
 	conn: &mut Option<sqlx::PgConnection>,
-	held_count: usize,
-	op: F,
-) -> Result<bool>
-where
-	F: for<'c> Fn(
-		&'c mut sqlx::PgConnection,
-	) -> futures_util::future::BoxFuture<'c, std::result::Result<bool, sqlx::Error>>,
-{
+	idle: bool,
+	key: &InFlightKey,
+) -> Result<bool> {
 	if conn.is_none() {
 		*conn = Some(connect_sentinel(options).await.map_err(sentinel_error)?);
 	}
-	let result = op(conn.as_mut().expect("sentinel connection opened")).await;
+	let result = sentinel_acquire(conn.as_mut().expect("sentinel connection opened"), key).await;
 	match result {
 		Ok(acquired) => Ok(acquired),
-		Err(_) if held_count == 0 => {
+		Err(_) if idle => {
 			*conn = None;
 			let mut fresh = connect_sentinel(options).await.map_err(sentinel_error)?;
-			let retry = op(&mut fresh).await.map_err(sentinel_error)?;
+			let retry = sentinel_acquire(&mut fresh, key)
+				.await
+				.map_err(sentinel_error)?;
 			*conn = Some(fresh);
 			Ok(retry)
 		}
@@ -839,7 +901,84 @@ where
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::apps::execution::test_database::{DatabaseFixture, database};
 	use rstest::rstest;
+
+	#[rstest]
+	#[tokio::test]
+	async fn artifact_writers_exclude_local_and_remote_peers_until_release(
+		#[future] database: DatabaseFixture,
+	) {
+		let database = database.await;
+		let server = database.pool().await;
+		let worker = database.pool().await;
+		let job = Uuid::now_v7();
+		let first = server
+			.in_flight()
+			.try_acquire_artifact_writer(job)
+			.await
+			.unwrap()
+			.unwrap();
+		// Keep the second session open across release and cancellation.
+		let other = worker
+			.in_flight()
+			.try_acquire_artifact_writer(Uuid::now_v7())
+			.await
+			.unwrap()
+			.unwrap();
+		for pool in [&server, &worker] {
+			assert!(
+				pool.in_flight()
+					.try_acquire_artifact_writer(job)
+					.await
+					.unwrap()
+					.is_none()
+			);
+		}
+		first.release().await;
+		let second = worker
+			.in_flight()
+			.try_acquire_artifact_writer(job)
+			.await
+			.unwrap()
+			.unwrap();
+		drop(second);
+		// The next request on this sentinel is ordered after the queued drop.
+		let retry = worker
+			.in_flight()
+			.try_acquire_artifact_writer(job)
+			.await
+			.unwrap()
+			.unwrap();
+		retry.release().await;
+		let recovered = server
+			.in_flight()
+			.try_acquire_artifact_writer(job)
+			.await
+			.unwrap()
+			.unwrap();
+		// Disconnecting an owner must also release its session lock.
+		server.close().await;
+		// PostgreSQL can process Terminate just after the client closes.
+		let replacement = tokio::time::timeout(Duration::from_secs(5), async {
+			loop {
+				if let Some(guard) = worker
+					.in_flight()
+					.try_acquire_artifact_writer(job)
+					.await
+					.unwrap()
+				{
+					break guard;
+				}
+			}
+		})
+		.await
+		.expect("the disconnected session must release its writer");
+		drop(recovered);
+		replacement.release().await;
+		other.release().await;
+		worker.close().await;
+	}
 
 	#[rstest]
 	#[case(30, true)]

@@ -1,6 +1,9 @@
 use super::*;
 use crate::{
-	authorization::{identity::Actor, thread::Threads},
+	authorization::{
+		identity::Actor,
+		thread::{StreamCheck, Threads},
+	},
 	dashboard_auth::BrowserOrigin,
 	database::{provider_io, visibility::VisibilityEpoch},
 	domain::Event,
@@ -251,7 +254,7 @@ impl Context {
 	async fn authority(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
-		browser: bool,
+		check: StreamCheck,
 	) -> Result<()> {
 		self.service
 			.inner
@@ -259,8 +262,10 @@ impl Context {
 			.checks
 			.fetch_add(1, Ordering::Relaxed);
 		metrics::counter!("aidash_sse_authority_checks_total").increment(1);
-		self.scope.stream_authority(outside, self.thread).await?;
-		if browser
+		self.scope
+			.stream_authority(outside, self.thread, check)
+			.await?;
+		if check == StreamCheck::Open
 			&& !self
 				.browser_authorized(
 					outside,
@@ -283,7 +288,7 @@ impl Watch<Event> for Context {
 		self.f.store.run_drains.service_slot("sse")
 	}
 	async fn idle_authority(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
-		self.authority(outside, false).await
+		self.authority(outside, StreamCheck::Idle).await
 	}
 	async fn periodic_authority(
 		&self,
@@ -418,7 +423,7 @@ impl Service {
 			thread,
 			service: self.clone(),
 		};
-		context.authority(outside, true).await?;
+		context.authority(outside, StreamCheck::Open).await?;
 		context.admitted();
 		if cursor < 0 {
 			let _visibility = VisibilityEpoch::begin_for(outside, &context.f.store, "sse").await?;

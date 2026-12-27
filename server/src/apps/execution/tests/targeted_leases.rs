@@ -602,6 +602,12 @@ async fn waiting_candidate_scan_does_not_block_nowait_queue_lock(
 		) -> aidash_application::Result<Option<RawRun>> {
 			self.inner.lock_candidate(candidate).await
 		}
+		async fn completion_review_decided(
+			&mut self,
+			id: Uuid,
+		) -> aidash_application::Result<bool> {
+			self.inner.completion_review_decided(id).await
+		}
 		async fn human_answered(&mut self, id: Uuid) -> aidash_application::Result<bool> {
 			self.inner.human_answered(id).await
 		}
@@ -849,7 +855,7 @@ async fn failure_delivery_scan_leaves_future_waits_unlocked_and_claims_due_deliv
 	database.tenant("acme").await;
 	let mut db = database.lease.handle();
 	let future = Record {
-		control,
+		control: control.clone(),
 		id: Uuid::new_v4(),
 		task_id: Uuid::new_v4(),
 		phase: RunPhase::Waiting,
@@ -866,8 +872,13 @@ async fn failure_delivery_scan_leaves_future_waits_unlocked_and_claims_due_deliv
 		.into(),
 		..run.clone()
 	};
+	let due_wake = if control == RunControl::Cancelled {
+		Utc::now() + Duration::hours(1)
+	} else {
+		Utc::now() - Duration::seconds(1)
+	};
 	let due = Record {
-		control,
+		control: control.clone(),
 		id: Uuid::new_v4(),
 		task_id: Uuid::new_v4(),
 		phase: RunPhase::Waiting,
@@ -875,11 +886,7 @@ async fn failure_delivery_scan_leaves_future_waits_unlocked_and_claims_due_deliv
 		pending: aidash_domain::run_state::encode(
 			&RunState::Waiting(Box::new(WaitingState::FailureDelivery {
 				target: FailureTarget::Failed,
-				wake_at: if control == RunControl::Cancelled {
-					Utc::now() + Duration::hours(1)
-				} else {
-					Utc::now() - Duration::seconds(1)
-				},
+				wake_at: due_wake,
 				last_delivery_error: None,
 			})),
 			&Default::default(),
@@ -1005,9 +1012,11 @@ async fn stopped_saved_failure_transport_error_persists_backoff_and_releases_lea
 	assert_eq!(persisted.control, RunControl::Cancelled);
 	assert_eq!(persisted.lease_owner, None);
 	assert_eq!(persisted.wake_kind, "timed");
-	let (RunState::Waiting(wait), _) =
-		aidash_domain::run_state::decode(persisted.phase, persisted.pending.0.clone()).unwrap()
-	else {
+	let (RunState::Waiting(wait), _) = aidash_domain::run_state::decode(
+		aidash_domain::RunPhase::Waiting,
+		persisted.pending.0.clone(),
+	)
+	.unwrap() else {
 		panic!("expected Waiting FailureDelivery after transport error");
 	};
 	let WaitingState::FailureDelivery {
@@ -1133,4 +1142,161 @@ async fn atomic_completion_cannot_overtake_a_renewal(
 			.1
 	);
 	retry.rollback().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn failure_delivery_refusal_blocks_until_resume(
+	#[future] database: DatabaseFixture,
+	mut run: Record,
+) {
+	use aidash_domain::{
+		FailureTarget, RunControlAction, WaitingState,
+		run_state::{TerminalCause, TerminalKind},
+	};
+	let database = database.await;
+	let store = Store::from_pool(
+		database.connection.into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://failure-delivery-test").unwrap(),
+	)
+	.await
+	.unwrap();
+	database.tenant("acme").await;
+	let mut db = database.lease.handle();
+	let sibling = run.clone();
+	Record::objects()
+		.create_with_conn(&mut db, &sibling)
+		.await
+		.unwrap();
+	run.id = Uuid::new_v4();
+	run.task_id = Uuid::new_v4();
+	run.phase = RunPhase::Waiting;
+	run.pending = run_fixtures::pending(
+		RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+			target: FailureTarget::Failed,
+			wake_at: Utc::now() - Duration::seconds(1),
+			last_delivery_error: None,
+		})),
+		Default::default(),
+	)
+	.into();
+	run.causes = serde_json::json!({
+		"terminal_cause": TerminalCause::failed(TerminalKind::HarnessFailure,"original"),
+		"unrecorded_calls":[{"tool":"submit","moved_on":false}]
+	})
+	.into();
+	Record::objects()
+		.create_with_conn(&mut db, &run)
+		.await
+		.unwrap();
+	for attempt in 1..=3 {
+		let token = Uuid::new_v4();
+		let claimed = store
+			.claim_failure_delivery(token, 30)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(claimed.metadata.id, run.id);
+		store
+			.finish_failure_delivery(
+				&TEST_FIXTURE,
+				&claimed,
+				token,
+				Err(crate::Error::Conflict(format!("refusal {attempt}"))),
+			)
+			.await
+			.unwrap();
+		let mut row = Record::objects()
+			.filter(Record::field_id().eq(run.id))
+			.get_with_db(&mut db)
+			.await
+			.unwrap();
+		assert_eq!(row.lease_owner, None);
+		assert_eq!(
+			row.causes.0["terminal_cause"],
+			run.causes.0["terminal_cause"]
+		);
+		assert_eq!(
+			row.causes.0["unrecorded_calls"],
+			run.causes.0["unrecorded_calls"]
+		);
+		assert_eq!(
+			row.control,
+			if attempt == 3 {
+				RunControl::Paused
+			} else {
+				RunControl::Active
+			}
+		);
+		if attempt < 3 {
+			row.pending.0["data"]["wake_at"] = serde_json::json!(Utc::now() - Duration::seconds(1));
+			Record::objects()
+				.update_with_conn(&mut db, &row)
+				.await
+				.unwrap();
+		}
+	}
+	assert!(
+		store
+			.claim_failure_delivery(Uuid::new_v4(), 30)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	assert_eq!(
+		store
+			.lease_run(Uuid::new_v4(), 30)
+			.await
+			.unwrap()
+			.unwrap()
+			.id,
+		sibling.id
+	);
+	let blocked = store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	assert!(blocked.causes.wait_detail().unwrap().contains("Resume"));
+	assert_eq!(blocked.recovery.repeated_refusal.as_ref().unwrap().count, 3);
+	store
+		.control(&TEST_FIXTURE, run.id, RunControlAction::Resume)
+		.await
+		.unwrap();
+	let resumed = store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	assert!(resumed.recovery.repeated_refusal.is_none());
+	assert!(resumed.state.failure_delivery());
+	let token = Uuid::new_v4();
+	let delivery = store
+		.claim_failure_delivery(token, 30)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(delivery.target, FailureTarget::Failed);
+	assert!(
+		store
+			.claim_failure_delivery(Uuid::new_v4(), 30)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	store
+		.finish_failure_delivery(
+			&TEST_FIXTURE,
+			&delivery,
+			token,
+			Ok(aidash_domain::TaskStatus::Completed),
+		)
+		.await
+		.unwrap();
+	let ended = store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	assert_eq!(ended.phase(), aidash_domain::RunPhase::Completed);
+	assert_eq!(ended.causes.terminal_cause, None);
+	assert_eq!(
+		ended.causes.unrecorded_calls,
+		blocked.causes.unrecorded_calls
+	);
+	assert!(
+		store
+			.claim_failure_delivery(Uuid::new_v4(), 30)
+			.await
+			.unwrap()
+			.is_none()
+	);
 }

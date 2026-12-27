@@ -14,7 +14,7 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
 	Result,
 	ports::capabilities::reconciliation::{
-		ExternalAgentPermission, Loaded, OperationReconciliationRepository,
+		ExternalAgentPermission, ExternalArtifactWriter, Loaded, OperationReconciliationRepository,
 		OperationReconciliationScope, PermissionVerdict, SignInEnd, SignInStart, SignInWait,
 	},
 };
@@ -299,6 +299,20 @@ impl OperationReconciliationRepository for Repository<'_> {
 			)
 			.await?;
 		Ok(())
+	}
+	async fn try_acquire_external_artifact_writer(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		job: Uuid,
+	) -> Result<Option<ExternalArtifactWriter>> {
+		outside.assert_current_task("try_acquire_external_artifact_writer");
+		let writer = self
+			.store
+			.pool
+			.in_flight()
+			.try_acquire_artifact_writer(job)
+			.await?;
+		Ok(writer.map(|guard| Box::new(guard) as ExternalArtifactWriter))
 	}
 	async fn retain_external_artifacts(
 		&self,
@@ -624,8 +638,12 @@ impl OperationReconciliationScope for Scope<'_> {
 			.map(|files| files.into_iter().map(Into::into).collect())
 			.map_err(Into::into)
 	}
-	async fn upload_files(&mut self, operation: &Snapshot) -> Result<Vec<MountedFile>> {
-		self.dispatch_files(operation).await
+	async fn read_chunk(&mut self, file: &MountedFile, offset: u64) -> Result<Vec<u8>> {
+		self.store
+			.capabilities
+			.read_chunk(self.access, &file.clone().into(), offset)
+			.await
+			.map_err(Into::into)
 	}
 	async fn record_external_agent_history(
 		&mut self,

@@ -567,6 +567,21 @@ where
 			.map_err(Into::into)
 	}
 }
+
+async fn description_live(access: &mut Access, expires: DateTime<Utc>) -> Result<bool> {
+	crate::database::native::query_scalar(
+		&Query::select()
+			.expr(SimpleExpr::CustomWithExpr(
+				"(CAST(? AS TIMESTAMPTZ) > CLOCK_TIMESTAMP())".to_owned(),
+				vec![Expr::value(expires).into()],
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await
+	.map_err(Into::into)
+}
+
 #[async_trait]
 impl<A, F> PeerReceiverScope for Scope<A, F>
 where
@@ -576,11 +591,9 @@ where
 	async fn existing(&mut self, source: &str, grant: Uuid) -> Result<Option<Uuid>> {
 		let result: NativeResult<Option<Uuid>> = async {
 			let access = &mut *self.access;
-			let input =
-				crate::apps::identity::serializers::peer_admission::Input { grant_id: grant };
 			Ok({
 				let query_bind_1 = source;
-				let query_bind_2 = input.grant_id;
+				let query_bind_2 = grant;
 				let query_bind_3 = self.receiver.as_str();
 				crate::database::native::query_scalar(
 					&Query::select()
@@ -604,25 +617,7 @@ where
 		result.map_err(Into::into)
 	}
 	async fn receiver_live(&mut self, expires: DateTime<Utc>) -> Result<bool> {
-		let result: NativeResult<bool> = async {
-			let access = &mut *self.access;
-			let description_expires_at = expires;
-			Ok({
-				let query_bind_1 = description_expires_at;
-				crate::database::native::query_scalar(
-					&reinhardt::query::Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(CAST(? AS TIMESTAMPTZ) > CLOCK_TIMESTAMP())".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.to_string(reinhardt::query::PostgresQueryBuilder),
-				)
-				.scalar_one(&mut **access.tx)
-				.await?
-			})
-		}
-		.await;
-		result.map_err(Into::into)
+		description_live(&mut self.access, expires).await
 	}
 	async fn required_record(&mut self, id: Uuid) -> Result<State> {
 		locked_record(&mut self.access, id)
@@ -711,7 +706,7 @@ impl PeerAdmissionScope for Owned {
 		description: &Description,
 		grant: Uuid,
 	) -> Result<bool> {
-		let result:NativeResult<bool>=async {let access=&mut *self.access;let input=crate::apps::identity::serializers::peer_admission::Input {grant_id:grant};Ok({ let query_bind_1 = source; let query_bind_2 = description.task.id; let query_bind_3 = input.grant_id; crate::database::native::query_scalar(&reinhardt::query::Query::select()
+		let result:NativeResult<bool>=async {let access=&mut *self.access;Ok({ let query_bind_1 = source; let query_bind_2 = description.task.id; let query_bind_3 = grant; crate::database::native::query_scalar(&reinhardt::query::Query::select()
 				.expr(SimpleExpr::CustomWithExpr("(EXISTS(SELECT 1 FROM task_executions r WHERE home_node = ? AND task_id = ? AND NOT EXISTS(SELECT 1 FROM authorization_remote_admissions a WHERE a.id = r.id AND a.source_node = r.home_node AND a.grant_id = ?)))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into(), Expr::value(query_bind_3.to_owned()).into()]))
 				.to_string(reinhardt::query::PostgresQueryBuilder))
 		.scalar_one(&mut **access.tx)
@@ -727,12 +722,10 @@ impl PeerAdmissionScope for Owned {
 	) -> Result<()> {
 		let result: NativeResult<()> = async {
 			let access = &mut *self.access;
-			let input =
-				crate::apps::identity::serializers::peer_admission::Input { grant_id: grant };
 			{
 				let query_bind_1 = proposed;
 				let query_bind_2 = source;
-				let query_bind_3 = input.grant_id;
+				let query_bind_3 = grant;
 				let query_bind_4 = description.task.id;
 				let query_bind_5 = &access.identity.tenant;
 				let query_bind_6 = access.identity.credential_id;
@@ -847,25 +840,7 @@ impl PeerAdmissionScope for Owned {
 		result.map_err(Into::into)
 	}
 	async fn admission_live(&mut self, expires: DateTime<Utc>) -> Result<bool> {
-		let result: NativeResult<bool> = async {
-			let access = &mut *self.access;
-			let description_expires_at = expires;
-			Ok({
-				let query_bind_1 = description_expires_at;
-				crate::database::native::query_scalar(
-					&reinhardt::query::Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(CAST(? AS TIMESTAMPTZ) > CLOCK_TIMESTAMP())".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.to_string(reinhardt::query::PostgresQueryBuilder),
-				)
-				.scalar_one(&mut **access.tx)
-				.await?
-			})
-		}
-		.await;
-		result.map_err(Into::into)
+		description_live(&mut self.access, expires).await
 	}
 	async fn bind_foreign(&mut self, d: &Description, id: Uuid, activate: bool) -> Result<()> {
 		crate::generation::foreign::bind(&self.runtime, &mut self.access, d, id, activate)
@@ -913,19 +888,7 @@ impl PeerAdmissionScope for Owned {
 		result.map_err(Into::into)
 	}
 	async fn lock_activation(&mut self, source: &str, description: &Description) -> Result<()> {
-		use reinhardt::query::IntoIden;
-		let key = format!("{}:{source}:{}", self.receiver, description.task.id);
-		crate::database::lock_order::advisory_xact(
-			&mut **self.access.tx,
-			crate::database::lock_order::LockResource::AdvisoryPeerAdmission,
-			crate::database::lock_order::LockKey::Text(key.clone()),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![Expr::value(key).into(), Expr::value(71_003_209_i64).into()],
-			)],
-		)
-		.await
-		.map_err(Into::into)
+		self.lock_admission(source, description).await
 	}
 	async fn insert_run(
 		&mut self,
@@ -1237,11 +1200,9 @@ impl PeerAdmissionRepository for Repository<'_> {
 	) -> Result<Option<State>> {
 		let result: NativeResult<Option<State>> = async {
 			let f = self.runtime;
-			let input =
-				crate::apps::identity::serializers::peer_admission::Input { grant_id: grant };
 			let row: Option<Record> = {
 				let query_bind_1 = source;
-				let query_bind_2 = input.grant_id;
+				let query_bind_2 = grant;
 				crate::database::native::query_as(
 					&Query::select()
 						.column(Asterisk)

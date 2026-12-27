@@ -487,10 +487,17 @@ impl State {
 				if !pass.destinations.values().flatten().all(|id| active(id)) {
 					return Err(Refusal::Stopped);
 				}
+				// A Pass also parks its sender when it forwards the last piece.
+				// A later Woken clears this marker before the team can settle.
+				if let Some(member) = self.members.get_mut(from) {
+					member.returned = !self.work.unfinished(from)
+						&& !self
+							.queues
+							.values()
+							.flat_map(|queue| queue.executions.values())
+							.any(|item| item.awaits_external_reply_from(from));
+				}
 				if pass.returned_links.is_some() {
-					if let Some(member) = self.members.get_mut(from) {
-						member.returned = true;
-					}
 					self.last_change_at = Some(now);
 				}
 				Ok(pass.notices)

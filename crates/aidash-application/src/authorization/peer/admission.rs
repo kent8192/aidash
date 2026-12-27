@@ -14,7 +14,7 @@ use aidash_domain::{
 		Described, Description,
 		admission::{
 			Activation, Admission, InspectInput, Message, MessageReceipt, REMOTE_WAIT_SENTENCE,
-			RemoteExecutionControl, RemoteExecutionControlState, RemoteExecutionPhase,
+			Record, RemoteExecutionControl, RemoteExecutionControlState, RemoteExecutionPhase,
 			ToolAskTarget,
 		},
 	},
@@ -77,6 +77,28 @@ pub async fn run_grant<R: PeerAdmissionRecords + ?Sized>(
 	repository: &R,
 	run: &RunMetadata,
 ) -> Result<Option<Uuid>> {
+	Ok(run_record(outside, repository, run)
+		.await?
+		.map(|record| record.grant_id))
+}
+
+/// A permanent receiver stop for this Run. A revoked or unreachable grant
+/// alone does not establish that Home instructed the receiver to stop.
+pub async fn run_cancelled<R: PeerAdmissionRecords + ?Sized>(
+	outside: &mut crate::OutsideTx,
+	repository: &R,
+	run: &RunMetadata,
+) -> Result<bool> {
+	Ok(run_record(outside, repository, run)
+		.await?
+		.is_some_and(|record| record.cancelled))
+}
+
+async fn run_record<R: PeerAdmissionRecords + ?Sized>(
+	outside: &mut crate::OutsideTx,
+	repository: &R,
+	run: &RunMetadata,
+) -> Result<Option<Record>> {
 	let Some(record) = repository.record(outside, run.id).await? else {
 		return Ok(None);
 	};
@@ -84,7 +106,7 @@ pub async fn run_grant<R: PeerAdmissionRecords + ?Sized>(
 	if !record.matches_run(run, &description) {
 		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	};
-	Ok(Some(record.grant_id))
+	Ok(Some(record))
 }
 pub fn validate_receiver(
 	deployment: &str,
@@ -339,7 +361,7 @@ pub async fn verify<R: PeerAdmissionRepository>(
 pub fn worker_lease_error(description: &Description, error: Error) -> Error {
 	if matches!(
 		&error,
-		Error::NodeUnreachable { .. } | Error::ProjectionRetired(_)
+		Error::NodeUnreachable { .. } | Error::ProjectionRetired(_) | Error::ExposureRetired(_)
 	) {
 		return error;
 	}
@@ -381,6 +403,43 @@ pub async fn bind_receiver_worker<S: PeerReceiverScope>(
 	Ok(agent)
 }
 
+/// Recheck the pinned receiving admission for a frozen Card only. A closed
+/// Home Task cannot be described again. The caller must still obtain the
+/// matching Home receipt before committing the private Card transaction.
+pub async fn card_replay_lease<'o, R: PeerAdmissionRepository>(
+	outside: &'o mut crate::OutsideTx,
+	repository: &R,
+	run: &RunMetadata,
+) -> Result<crate::Held<'o, R::Scope>> {
+	let denied = || Error::ForbiddenBecause(ForbiddenReason::NotGranted);
+	let record = repository
+		.record(outside, run.id)
+		.await?
+		.ok_or_else(denied)?;
+	let description: Description = serde_json::from_value(record.description.clone())?;
+	if run.agent_id != aidash_domain::tool::conductor::ID
+		|| record.cancelled
+		|| !record.matches_run(run, &description)
+		|| record.grant_id != description.grant_id
+		|| description.source_node != run.home_node
+		|| description.target_node != format!("{}/{}", repository.node_id(), record.node)
+	{
+		return Err(denied());
+	}
+	let (mut scope, description) = receiver_lease(
+		outside,
+		repository,
+		&record.node,
+		&run.home_node,
+		description,
+	)
+	.await?;
+	if let Err(error) = bind_receiver_worker(&mut *scope, run, &description, None).await {
+		return finish(scope, Err(error)).await;
+	}
+	Ok(scope)
+}
+
 pub async fn worker_lease<'o, R: PeerAdmissionRepository>(
 	outside: &'o mut crate::OutsideTx,
 	repository: &R,
@@ -398,7 +457,11 @@ pub async fn worker_lease<'o, R: PeerAdmissionRepository>(
 	let (scope, description, corpus_digest) =
 		match described_lease(outside, repository, &stored.node, &run.home_node, grant).await {
 			Ok((scope, description, digest)) => (scope.into_unheld(), description, digest),
-			Err(error @ (Error::NodeUnreachable { .. } | Error::ProjectionRetired(_))) => {
+			Err(
+				error @ (Error::NodeUnreachable { .. }
+				| Error::ProjectionRetired(_)
+				| Error::ExposureRetired(_)),
+			) => {
 				return Err(error);
 			}
 			Err(error) => {

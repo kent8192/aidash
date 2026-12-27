@@ -363,7 +363,7 @@ fn words() -> String {
 	FaultKind::Conflict,
 	"copy_would_disclose",
 	"copy_would_disclose",
-	"Someone who can read the Scratch Space cannot read this file, so it was not copied. Reading the file in place makes no copy.",
+	"The attachment was not copied because some Scratch Space readers may lack access to it. In a Thread read, kind=attachment and representation=metadata select only the metadata for the given id.",
 	FAILS
 )]
 #[case(
@@ -1384,9 +1384,9 @@ fn every_tool_of_this_family_has_its_receipts_read_here() {
 #[case(RunnerAnswer::ScratchDiskFull.code(), &["shell"])]
 #[case(PodEnd::PatchDiskFull { words: words() }.explain().code(), &["shell"])]
 #[case(RunnerAnswer::PythonUnavailable.code(), &["shell"])]
-#[case(PodFault::CopyWouldDisclose.explain().code(), &["file_read"])]
+#[case(PodFault::CopyWouldDisclose.explain().code(), &[])]
 #[case(RunnerAnswer::InvalidPath.code(), &[])]
 fn a_way_forward_is_offered_by_operation(#[case] code: AgentCode, #[case] operations: &[&str]) {
-	let names: Vec<_> = ways(code).iter().map(|tool| tool.name()).collect();
+	let names: Vec<_> = ways(code, None).iter().map(|tool| tool.name()).collect();
 	assert_eq!(names, operations);
 }

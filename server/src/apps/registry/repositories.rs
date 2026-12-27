@@ -790,7 +790,7 @@ async fn private_documents<E: OrmExecutor>(
 	let mut sources = vec![];
 	if entry.kind == "agent" {
 		let input: aidash_domain::registry::bindings::AgentBindings =
-			serde_json::from_value(entry.config.clone())?;
+			aidash_domain::registry::bindings::AgentBindings::from_stored(entry.config.clone())?;
 		let node = entry
 			.binding_normalization
 			.as_ref()
@@ -849,6 +849,7 @@ async fn private_documents<E: OrmExecutor>(
 }
 
 pub mod marketplace_recalls;
+pub mod script_tools;
 
 #[cfg(test)]
 #[path = "repositories/system_declarations_tests.rs"]

@@ -488,6 +488,10 @@ impl VisibilityEpoch {
 					if matches!(error, Error::TransactionPending)
 						|| error.is_transient_database() =>
 				{
+					// Stop retrying if an unconfirmed disposal poisoned the token.
+					if !outside.is_usable() {
+						return Err(error);
+					}
 					waits.refused(&error).await;
 				}
 				Err(error) => return Err(error),

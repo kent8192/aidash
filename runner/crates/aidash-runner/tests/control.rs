@@ -5,6 +5,8 @@ mod cluster;
 mod external;
 #[path = "control/races.rs"]
 mod races;
+#[path = "control/scripts.rs"]
+mod scripts;
 #[path = "control/task_layers.rs"]
 mod task_layers;
 #[path = "control/task_pods.rs"]
@@ -295,7 +297,9 @@ async fn server_requests_through_tcp() {
 	let root = tempfile::tempdir().unwrap();
 	journal_receipt(root.path());
 	let cluster = Cluster::default();
-	let server = Server::start(&cluster, root.path()).await;
+	// The recorded script still runs, so its answer comes only when the hold ends.
+	let brief = json!({"script_answer_seconds": 1});
+	let server = Server::start_with(&cluster, root.path(), brief).await;
 	// The corpus names one claim that no Pod has mounted yet.
 	let claim = wire(&response("pod_ensure"))["claim"].clone();
 	let claim = claim.as_str().unwrap();
@@ -334,8 +338,8 @@ async fn server_requests_through_tcp() {
 			path = &query;
 		}
 		match scenario {
-			// The corpus quiesces a Pod whose command and cell have ended.
-			"layer_quiesce" => {
+			// The script takes a slot of the command and the cell, which have ended.
+			"script_run" => {
 				let result = request("command_result");
 				let path = result["path"].as_str().unwrap();
 				for operation in ["command_submit", "python_cell"] {
@@ -346,6 +350,10 @@ async fn server_requests_through_tcp() {
 					let ended = server.call(path, Some(&poll)).await;
 					assert_eq!(ended["status"], "stopped", "{operation}");
 				}
+			}
+			"script_test" => {
+				let frame = scripts::frame(1).into();
+				*cluster.example.lock().unwrap() = cluster::Example::Exit(0, frame);
 			}
 			"layer_prune" => cluster.bind(claim),
 			"layer_release" => mounted = cluster.claim(claim),
@@ -403,6 +411,17 @@ async fn server_requests_through_tcp() {
 			want["status"] = json!("completed");
 			want["writer_frozen"] = json!(true);
 			want["termination_confirmed"] = json!(true);
+		}
+		if scenario == "script_run" {
+			// The corpus shows a script that has ended. This one runs until it is stopped.
+			assert_eq!(want["status"], "completed");
+			want = json!({"operation_id": want["operation_id"], "status": "running", "ok": false});
+		}
+		if scenario == "script_stop" {
+			want["image_digest"] = json!(cluster::TASK_IMAGE);
+		}
+		if scenario == "script_test" {
+			want["image_digest"] = json!(cluster::RUNNER_IMAGE);
 		}
 		// Current responses can add observations absent from the Python fixtures.
 		if let Some(fields) = want.as_object() {
@@ -818,7 +837,28 @@ async fn isolated_pods_are_charged_once_across_a_restart() {
 
 	let left = cluster.create(&first).await.unwrap();
 	let left_uid = left.metadata.uid.unwrap();
-	cluster.only_stage_started(&name);
+	// A running stage can be visible before its runtime identity is available.
+	cluster.only_stage_started(&name, None);
+	let waiting = Server::start(&cluster, root.path()).await;
+	assert!(
+		cluster
+			.pod(&name)
+			.unwrap()
+			.metadata
+			.deletion_timestamp
+			.is_none()
+	);
+	assert_eq!(waiting.call("/v3/health", None).await["verified"], false);
+	cluster.only_stage_started(&name, Some(format!("containerd://{}", "a".repeat(64))));
+	waiting.monitor();
+	timeout(Duration::from_secs(15), async {
+		while waiting.call("/v3/health", None).await["verified"] != true {
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.unwrap();
+	waiting.shutdown().await;
 	assert_ne!(left_uid, first_uid);
 	let restarted = Server::start(&cluster, root.path()).await;
 	assert!(cluster.pod(&name).is_none());
@@ -1971,7 +2011,9 @@ async fn document_cancel_intent_before_submit_and_restart() {
 #[tokio::test]
 async fn legacy_document_journal_survives_startup_and_refuses_all_endpoints_as_unavailable() {
 	let root = tempfile::tempdir().unwrap();
-	let legacy_op = Uuid::new_v4();
+	let collision = refusal_case("document_job_legacy");
+	let path = collision["path"].as_str().unwrap();
+	let legacy_op = Uuid::parse_str(path.rsplit('/').next().unwrap()).unwrap();
 	let legacy_path = root.path().join(format!("{legacy_op}.json"));
 	let legacy_bytes = format!(
 		"{{\"operation_id\":\"{legacy_op}\",\"status\":\"running\",\"termination_confirmed\":false}}\n"
@@ -2051,6 +2093,20 @@ async fn legacy_document_journal_survives_startup_and_refuses_all_endpoints_as_u
 		.exchange(&format!("/v2/document-jobs/{legacy_op}"), None)
 		.await;
 	unavailable(status, &body, "lookup-after-restart");
+	assert_eq!(
+		(json!(status), body),
+		(collision["status"].clone(), collision["body"].clone())
+	);
+
+	// Only after reconciliation can the same lookup prove absence.
+	fs::remove_file(&legacy_path).unwrap();
+	let absent = refusal_case("document_job_unknown");
+	assert_eq!(absent["path"], path);
+	let (status, body) = restarted.exchange(path, None).await;
+	assert_eq!(
+		(json!(status), body),
+		(absent["status"].clone(), absent["body"].clone())
+	);
 }
 
 /// A 630-page book gets 120 s and 30 s for each page, and its extraction may use
@@ -2215,7 +2271,8 @@ async fn document_staging_budget_allows_large_original_and_refuses_overflow_chun
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
 	// Worker writable quota (`working_bytes`) is 4096, while staging budget is 10000.
-	let server = Server::start_with(&cluster, root.path(), json!({"staging_bytes": 10000})).await;
+	let config = |limit: u64| json!({"staging_bytes": 10000, "disk_limit_percent": limit});
+	let server = Server::start_with(&cluster, root.path(), config(100)).await;
 
 	// Original larger than `disk_bytes` (6000 > 2048) succeeds when staging volume holds it.
 	let large_payload = vec![b'A'; 6000];
@@ -2364,6 +2421,30 @@ async fn document_staging_budget_allows_large_original_and_refuses_overflow_chun
 		.await;
 	assert_eq!(cancelled["termination_confirmed"], true);
 	let body = serde_json::to_value(&job_b).unwrap();
+
+	// The chunk now fits the byte budget. Move the usage threshold across the
+	// actual journal mount's usage without filling the machine running the test.
+	server.shutdown().await;
+	let full = Server::start_with(&cluster, root.path(), config(0)).await;
+	let (status, refusal) = full.exchange("/v2/document-jobs", Some(&body)).await;
+	assert_eq!(status, 507);
+	assert_eq!(refusal["code"], "runner_disk_full");
+	let reason = refusal["message"].as_str().unwrap();
+	assert!(
+		reason.contains(&volume) && reason.contains("limit 0%"),
+		"{reason}"
+	);
+	assert!(
+		reason.contains("2000 bytes") && reason.contains("available"),
+		"{reason}"
+	);
+	assert_eq!(
+		fs::read(root.path().join("isolated").join(format!("{op_b}.input"))).unwrap(),
+		&payload_b[..2000]
+	);
+	full.shutdown().await;
+
+	let server = Server::start_with(&cluster, root.path(), config(100)).await;
 	let completed = server.call("/v2/document-jobs", Some(&body)).await;
 	assert_eq!(completed["status"], "completed");
 	assert_eq!(

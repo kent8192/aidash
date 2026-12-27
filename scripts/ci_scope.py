@@ -43,6 +43,7 @@ ALL_FULL_JOBS = (
     "collaboration-ui",
     "runner-rust",
     "isolated-runner",
+    "build-test-postgres",
     "build-rust-tests",
     "rust-tests",
     "rust-coverage",
@@ -50,6 +51,7 @@ ALL_FULL_JOBS = (
     "licensing",
     "enterprise",
     "enterprise-web",
+    "standalone-pages",
     "marketplace-web",
     "authentication-web",
     "standalone-services",
@@ -383,8 +385,13 @@ def compute_scope(
         # Unknown path: fail closed to full CI so nothing slips past.
         return full_result()
 
+    if jobs & {"marketplace-web", "authentication-web", "standalone-services"}:
+        jobs.add("standalone-pages")
     if jobs & RELEASE_BIN_CONSUMERS:
         jobs.add("build-server-release")
+
+    if partitions - {"foundation"}:
+        jobs.add("build-test-postgres")
 
     ordered_partitions = [p for p in ALL_PARTITIONS if p in partitions]
     with_coverage = len(ordered_partitions) == len(ALL_PARTITIONS)
@@ -415,6 +422,7 @@ def _pack(mode: str, required_jobs: list[str], partitions: list[str], *, with_co
         "run_collaboration_ui": "true" if "collaboration-ui" in job_set else "false",
         "run_runner_rust": "true" if "runner-rust" in job_set else "false",
         "run_isolated_runner": "true" if "isolated-runner" in job_set else "false",
+        "run_build_test_postgres": "true" if "build-test-postgres" in job_set else "false",
         "run_build_rust_tests": "true" if "build-rust-tests" in job_set else "false",
         "run_rust_tests": "true" if "rust-tests" in job_set else "false",
         "run_rust_coverage": "true" if "rust-coverage" in job_set else "false",
@@ -422,6 +430,7 @@ def _pack(mode: str, required_jobs: list[str], partitions: list[str], *, with_co
         "run_licensing": "true" if "licensing" in job_set else "false",
         "run_enterprise": "true" if "enterprise" in job_set else "false",
         "run_enterprise_web": "true" if "enterprise-web" in job_set else "false",
+        "run_standalone_pages": "true" if "standalone-pages" in job_set else "false",
         "run_marketplace_web": "true" if "marketplace-web" in job_set else "false",
         "run_authentication_web": "true" if "authentication-web" in job_set else "false",
         "run_standalone_services": "true" if "standalone-services" in job_set else "false",

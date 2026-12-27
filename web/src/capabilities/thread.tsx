@@ -30,7 +30,7 @@ import {
   useThreadApprovalList,
 } from "./approvals";
 import { usePendingApprovalInbox } from "./inbox";
-import { SkillFiles } from "./skills";
+
 import { DisplayFile, panelClass } from "./display";
 import { LivePreviewPanel } from "./live-preview";
 import { registryDeployment } from "../node-selection";
@@ -322,7 +322,7 @@ function ScratchOperations({
           {ja ? "パッチを適用" : "Apply patch"}
         </Button>
       </details>
-      <SkillFiles run={run} />
+
       <CapabilityApprovals area={area.id} inlineIds={inlineIds} />
       {error && <Alert>{error}</Alert>}
     </>
@@ -408,9 +408,7 @@ export function ThreadCapabilities({
       areaIds.has(item.area_id),
   );
   const inlineIds = new Set(inlineApprovals.map((item) => item.id));
-  const agents = data.registry.filter(
-    (e) => e.kind === "agent" && e.config?.schema_version === 1,
-  );
+  const agents = data.registry.filter((e) => e.kind === "agent");
   const refresh = () =>
     Promise.all([query.refetch(), ...(area ? [session.refetch()] : [])]);
   const act = async (f: () => Promise<unknown>) => {

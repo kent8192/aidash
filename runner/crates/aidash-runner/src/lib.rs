@@ -4,7 +4,7 @@ mod listener;
 pub mod telemetry;
 pub use api::{
 	BaseBlobControl, CapacityControl, ExecutionPodControl, ExternalAgentControl, GuestControl,
-	IsolatedControl, RunnerApi, TaskLayerControl, TaskPodControl,
+	IsolatedControl, RunnerApi, ScriptControl, TaskLayerControl, TaskPodControl,
 };
 pub use listener::{Auth, serve};
 
@@ -18,10 +18,21 @@ use axum::{
 	routing::{get, post},
 };
 use serde::Serialize;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+	collections::HashMap,
+	sync::Arc,
+	time::{SystemTime, UNIX_EPOCH},
+};
 use uuid::Uuid;
 
 const SANDBOX_TOOLS: &str = "/opt/aidash/aidash-sandbox-tools";
+
+fn now() -> f64 {
+	SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.unwrap_or_default()
+		.as_secs_f64()
+}
 
 #[derive(Serialize)]
 pub struct Handshake {
@@ -93,6 +104,7 @@ fn routes(p: Arc<dyn RunnerApi>) -> Router {
 		.merge(api::external_agents(p.clone()))
 		.merge(api::base_blobs(p.clone()))
 		.merge(api::isolated(p.clone()))
+		.merge(api::scripts(p.clone()))
 		.merge(api::capacity(p))
 		.layer(DefaultBodyLimit::max(2 << 20))
 		.fallback(|| async { missing_route() })
@@ -162,6 +174,7 @@ mod guest;
 mod isolated;
 mod journal;
 mod refusal;
+mod script;
 mod task_pods;
 use aidash_runner_protocol::ExecutionPodErrorCode;
 pub use controller::Controller;

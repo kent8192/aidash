@@ -533,6 +533,32 @@ impl HarnessManagement {
 		.await?;
 		Ok(SentResponse { sent: true })
 	}
+	pub(crate) async fn decide_completion_review(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		id: Uuid,
+		input: aidash_domain::threads::kanban::CompletionReviewDecisionRequest,
+	) -> Result<aidash_domain::threads::kanban::CardCompletionReview> {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
+		};
+		let decision = crate::authorization::access::Access::scoped(
+			outside,
+			&self.runtime.store,
+			&identity,
+			async |access| {
+				crate::apps::execution::repositories::completion_reviews::decide(access, id, &input)
+					.await
+			},
+		)
+		.await?;
+		self.runtime.notify.notify_waiters();
+		Ok(decision)
+	}
+
 	pub(crate) async fn human_answer(
 		&self,
 		actor: Actor,

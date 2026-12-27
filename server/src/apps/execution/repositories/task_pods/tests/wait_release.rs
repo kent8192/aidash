@@ -777,6 +777,7 @@ async fn nested_task_plan_card_notifies_root_conductor(#[future] database: Datab
 					title: "Task Plan Card",
 					scratch_space_id: rig.space,
 					created_by: "alice",
+					completion_review: None,
 				},
 			)
 			.await
@@ -811,6 +812,7 @@ async fn nested_task_plan_card_notifies_root_conductor(#[future] database: Datab
 					title: "Queue Subnode",
 					scratch_space_id: rig.space,
 					created_by: "alice",
+					completion_review: None,
 				},
 			)
 			.await
@@ -957,6 +959,7 @@ async fn cluster_wide_notify_respects_progressing_holders_in_other_spaces(
 					title: "Other Space Thread",
 					scratch_space_id: other_space,
 					created_by: "alice",
+					completion_review: None,
 				},
 			)
 			.await
@@ -1340,6 +1343,189 @@ fn pending_operation_state() -> Value {
 }
 
 #[rstest::rstest]
+#[case::cluster(PodEndReason::Lost, "lost", true)]
+#[case::space(PodEndReason::Stopped, "stopped", false)]
+#[tokio::test]
+async fn idle_volume_survives_pod_exit_until_storage_pressure_requests_a_checkpoint(
+	#[future] database: DatabaseFixture,
+	#[case] reason: PodEndReason,
+	#[case] state: &str,
+	#[case] cluster: bool,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db).await;
+	let holder = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let requester = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	rig.insert_run(holder.id, "reader", "WAITING", None).await;
+	let placed = rig.place_task(holder.id).await.unwrap();
+	rig.start_pod(&placed).await;
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let report = pod_report(
+		&placed,
+		placed.fence.pod_generation.get(),
+		ObservationKind::PodGone {
+			uid: format!("uid-{}", placed.fence.pod_id),
+			reason,
+		},
+	);
+	ingest(&mut tx, &placed, &report).await;
+	let pod = pod_row(&mut tx, placed.fence.pod_id).await;
+	assert_eq!(pod.state, state);
+	assert!(pod.storage_bytes > 0);
+	tx.commit().await.unwrap();
+
+	let mut settings = rig.settings.clone();
+	settings.capacity_bytes = 200 << 30;
+	settings.memory_bytes = 1;
+	assert!(!release(&rig, requester.id, &settings).await.released_any);
+	assert!(active(&rig, holder.id).await);
+	settings.capacity_bytes = pod.storage_bytes as u64;
+	settings.memory_bytes = rig.settings.memory_bytes;
+	if cluster {
+		use super::super::{cluster, wait_release::release_for_capacity};
+		let observe = |free: u64| {
+			let reading = cluster::observe(
+				&rig.store,
+				std::time::Instant::now(),
+				&json!({"largest_free_bytes": free}),
+			)
+			.unwrap();
+			assert_eq!(reading.free, Some(free));
+		};
+		// A submitted operation or startup outage has no volume request,
+		// even when CSI reports no room. A sized request must still be
+		// short when selecting the holder.
+		let needed = settings.task_capacity.unwrap_or_default().storage_bytes;
+		for (free, request) in [
+			(Some(0), None),
+			(Some(needed), Some(&settings)),
+			(None, Some(&settings)),
+		] {
+			match free {
+				Some(bytes) => observe(bytes),
+				None => cluster::invalidate(&rig.store),
+			}
+			let outcome =
+				release_for_capacity(&rig.store, "acme", rig.space, requester.id, true, request)
+					.await
+					.unwrap();
+			assert!(
+				!outcome.released_any,
+				"free={free:?}, sized={}",
+				request.is_some()
+			);
+			assert!(active(&rig, holder.id).await);
+		}
+		observe(needed - 1);
+	}
+	let outcome = super::super::wait_release::release_for_capacity(
+		&rig.store,
+		"acme",
+		rig.space,
+		requester.id,
+		cluster,
+		Some(&settings),
+	)
+	.await
+	.unwrap();
+	assert!(outcome.released_any);
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let rows = lifecycle::load(&mut tx, placed.layer_id)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(rows.layer.state, "saving");
+	assert_eq!(rows.layer.purpose.as_deref(), Some("stow"));
+	assert_eq!(rows.checkpoints.last().unwrap().state, "pending");
+	assert_eq!(rows.pod.unwrap().storage_bytes, pod.storage_bytes);
+	tx.commit().await.unwrap();
+	assert!(rig.place_task(requester.id).await.is_none());
+	verify_terminal_stow(&rig, &placed, requester.id, pod.storage_bytes).await;
+}
+
+/// Exercise the checkpoint and volume-gone answers on separate outbox passes,
+/// then read the archive named by the holder's next EnsurePod command.
+async fn verify_terminal_stow(rig: &Rig, placed: &TaskPlacement, requester: Uuid, reserved: i64) {
+	use super::super::{outbox, snapshot};
+	use crate::apps::execution::models::task_pods::TaskLayerCommand;
+	use aidash_domain::scratch::lifecycle::Command;
+	use sha2::{Digest as _, Sha256};
+
+	let layer = placed.layer_id;
+	let holder = placed.fence.task_id;
+	let canary = b"preserved";
+	let expected =
+		Digest::from_bytes(Sha256::digest(tar(&[("work/shared/source.txt", canary)])).into());
+	// The fixture Runner streams its nonempty upper to the real blob store.
+	outbox::run_layer_now(&rig.store, layer).await.unwrap();
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let saved = lifecycle::load(&mut tx, layer).await.unwrap().unwrap();
+	let checkpoint = saved.checkpoints.last().unwrap();
+	assert_eq!(checkpoint.state, "saved");
+	assert_eq!(checkpoint.digest, Some(expected.to_string()));
+	assert_eq!(saved.layer.state, "releasing");
+	assert!(saved.layer.has_volume);
+	assert_eq!(saved.pod.unwrap().storage_bytes, reserved);
+	tx.commit().await.unwrap();
+	assert!(rig.place_task(requester).await.is_none());
+
+	outbox::run_layer_now(&rig.store, layer).await.unwrap();
+	let stowed = rig.layer(holder).await;
+	assert_eq!(stowed.state, "stowed");
+	assert!(!stowed.has_volume);
+	assert_eq!(stowed.restore, Some(expected.to_string()));
+	assert!(
+		rig.runner
+			.lock()
+			.unwrap()
+			.calls
+			.iter()
+			.any(|path| path.ends_with("/layer/release"))
+	);
+	let next = rig.place_task(requester).await.expect("the volume is gone");
+	rig.start_pod(&next).await;
+	rig.finish_stow(requester).await;
+
+	let resumed = rig
+		.place_task(holder)
+		.await
+		.expect("resume the stowed holder");
+	assert_eq!(resumed.layer_id, layer);
+	assert!(resumed.fence.pod_generation > placed.fence.pod_generation);
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let commands = TaskLayerCommand::objects()
+		.filter(TaskLayerCommand::field_layer_id().eq(Some(layer)))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let restore = commands
+		.into_iter()
+		.find_map(
+			|row| match serde_json::from_value::<Command>(row.command.0).unwrap() {
+				Command::EnsurePod {
+					pod_generation,
+					restore: Some(digest),
+					fresh: false,
+					..
+				} if pod_generation == resumed.fence.pod_generation => Some(digest.parse::<Digest>().unwrap()),
+				_ => None,
+			},
+		)
+		.expect("the new Pod must restore the saved upper");
+	assert_eq!(restore, expected);
+	let blobs = rig.store.capabilities.blob_store().await.unwrap();
+	let spool = snapshot::spool_verified_blob(blobs.as_ref(), "acme", restore)
+		.await
+		.unwrap();
+	let entries = spool.members().await.unwrap();
+	let snapshot::Entry::File { offset, size } = entries["work/shared/source.txt"].entry else {
+		panic!("the saved file must survive the restore");
+	};
+	assert_eq!(spool.read(offset, size).await.unwrap().as_slice(), canary);
+}
+
+#[rstest::rstest]
 #[tokio::test]
 async fn reclaim_storage_stows_waiting_then_paused_holders_excluding_requester_and_ended_tasks(
 	#[future] database: DatabaseFixture,
@@ -1379,6 +1565,10 @@ async fn reclaim_storage_stows_waiting_then_paused_holders_excluding_requester_a
 		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		// An ended Task's Layer is released by its own machine at the
 		// Task's stop time, never stowed for room.
 		crate::database::lock_order::execute_update_for_mode(
@@ -1468,6 +1658,10 @@ async fn reclaim_storage_skips_non_dependency_waits_paused_leases_and_live_proce
 		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		let paused_runs =
 			crate::database::lock_order::SortedIds::new([leased_paused_run, live_paused_run]);
 		crate::database::lock_order::execute_update_for_mode(

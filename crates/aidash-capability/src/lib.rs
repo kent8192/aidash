@@ -34,6 +34,8 @@ pub enum Maintenance {
 	MemoryRetention,
 	MemoryReflection,
 	MemoryRetrieval,
+	/// One approved question from a Script tool or an app (#1657 d17).
+	ScriptTool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +144,10 @@ pub struct Claims {
 	/// authority keep their shape and older brokers still read them.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub cache_breakpoints: bool,
+	/// Authorizes `"ttl":"1h"` on explicit prompt-cache breakpoints (ADR 0267).
+	/// Omitted from the wire when unset so 5-minute and legacy tokens keep their bytes.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub extended_cache_ttl: bool,
 	/// The OpenRouter hosts of the Decider Route a Decisions API request must
 	/// name, in order, as `provider.only` (ADR 0066). Empty for every other
 	/// token, including a System One Decision Attempt's, and then omitted.
@@ -350,6 +356,32 @@ impl PublicKeys {
 		{
 			return Err(Failure::Operation);
 		}
+		if matches!(
+			claims.sub,
+			TokenSubject::Maintenance {
+				maintenance: Maintenance::ScriptTool,
+				..
+			}
+		) {
+			// The Script SDK asks a bounded question. Its catalog lookups are
+			// separate Discovery tokens, never extra operations on a Chat token.
+			if !matches!(
+				claims.ops.as_slice(),
+				[Operation::Chat] | [Operation::Discovery]
+			) {
+				return Err(Failure::Operation);
+			}
+			let valid_scope = match claims.ops.as_slice() {
+				[Operation::Chat] => {
+					matches!(claims.generative_limit(), Some(OutputLimit::Capped(_)))
+				}
+				[Operation::Discovery] => claims.max_output_tokens == Some(1),
+				_ => false,
+			};
+			if !valid_scope || claims.cache_breakpoints {
+				return Err(Failure::ClaimViolation);
+			}
+		}
 		if claims.model.split('/').any(|s| {
 			s.is_empty()
 				|| s == "." || s == ".."
@@ -380,6 +412,9 @@ impl PublicKeys {
 			}
 		}
 		if !claims.valid_output_authority() {
+			return Err(Failure::ClaimViolation);
+		}
+		if claims.extended_cache_ttl && !claims.cache_breakpoints {
 			return Err(Failure::ClaimViolation);
 		}
 		// A Decision Attempt returns probabilities, not completion tokens (ADR 0041).

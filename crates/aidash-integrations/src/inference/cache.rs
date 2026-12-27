@@ -1900,6 +1900,32 @@ mod tests {
 		let overflow = observe(&budget, &request, &body);
 		assert_eq!(overflow.evidence.cause, Cause::ImageCompaction);
 		assert_eq!(overflow.evidence.preserved_bytes, Some(stable + before));
+		// A replacement worker restores the committed diagnostic, including
+		// the eviction epoch. Retrying the omission must protect all the bytes
+		// again, even the text that followed the evicted page.
+		let saved = serde_json::to_vec(&overflow.snapshot).unwrap();
+		let mut resumed = probe("tenant-a", 1, Some(serde_json::from_slice(&saved).unwrap()));
+		resumed.media_epoch = 1;
+		resumed.strict = true;
+		let retry = observe(&resumed, &request, &body);
+		assert!(retry.evidence.identical_input);
+		assert_eq!(retry.evidence.cause, Cause::NewInput);
+		assert_eq!(
+			retry.evidence.preserved_bytes,
+			Some(stable + overflow.snapshot.history.bytes)
+		);
+		let mut mutated = body.clone();
+		mutated[array][4]["content"] = json!("changed after eviction");
+		let result = encode_fixture(&resumed, &request, &mutated);
+		if cfg!(debug_assertions) {
+			assert!(result.unwrap_err().provider_dispatch_blocked());
+		} else {
+			assert_eq!(result.unwrap(), serde_json::to_vec(&mutated).unwrap());
+		}
+		let witness = resumed.take().unwrap().evidence;
+		assert!(witness.violation);
+		assert_eq!(witness.cause, Cause::UnexpectedHistory);
+
 		body[array][2]["content"] = json!("changed before the image");
 		for policy in [&drop, &route, &budget] {
 			let mismatch = observe(policy, &request, &body);
@@ -2468,5 +2494,68 @@ mod tests {
 		);
 		assert!(legacy_check.evidence.violation);
 		assert_eq!(legacy_check.evidence.cause, Cause::UnexpectedHead);
+	}
+
+	#[test]
+	fn ttl_markers_strip_cleanly_on_chat_and_responses_prefix_witnesses() {
+		use aidash_domain::provider::cache::ResolvedCacheTtl;
+		let make_chat = |ttl: Option<ResolvedCacheTtl>| {
+			let mut req = ModelRequest {
+				instructions: "system".into(),
+				cache_breakpoints: true,
+				cache_ttl: ttl,
+				..Default::default()
+			};
+			let marker = match ttl {
+				Some(ResolvedCacheTtl::OneHour) => json!({"type":"ephemeral","ttl":"1h"}),
+				_ => json!({"type":"ephemeral"}),
+			};
+			let body = json!({
+				"messages": [
+					{"role":"system","content":[{"type":"text","text":"system","cache_control":marker}]},
+					{"role":"user","content":[{"type":"text","text":"history","cache_control":marker}]},
+					{"role":"user","content":"tail"}
+				]
+			});
+			req.cache_scope = Some(aidash_domain::projection::CacheScope {
+				tenant: "tenant-a".into(),
+				key_version: 1,
+			});
+			observe(&probe("tenant-a", 1, None), &req, &body)
+		};
+		assert_eq!(
+			make_chat(Some(ResolvedCacheTtl::FiveMinutes)).snapshot,
+			make_chat(Some(ResolvedCacheTtl::OneHour)).snapshot
+		);
+
+		let make_responses = |ttl: Option<ResolvedCacheTtl>| {
+			let mut req = ModelRequest {
+				instructions: "system".into(),
+				input_format: InputFormat::Responses,
+				cache_breakpoints: true,
+				cache_ttl: ttl,
+				..Default::default()
+			};
+			let marker = match ttl {
+				Some(ResolvedCacheTtl::OneHour) => json!({"mode":"explicit","ttl":"1h"}),
+				_ => json!({"mode":"explicit"}),
+			};
+			let body = json!({
+				"input": [
+					{"role":"developer","content":[{"type":"input_text","text":"system","prompt_cache_breakpoint":marker}]},
+					{"role":"user","content":[{"type":"input_text","text":"history","prompt_cache_breakpoint":marker}]},
+					{"role":"user","content":[{"type":"input_text","text":"tail"}]}
+				]
+			});
+			req.cache_scope = Some(aidash_domain::projection::CacheScope {
+				tenant: "tenant-a".into(),
+				key_version: 1,
+			});
+			observe(&probe("tenant-a", 1, None), &req, &body)
+		};
+		assert_eq!(
+			make_responses(Some(ResolvedCacheTtl::FiveMinutes)).snapshot,
+			make_responses(Some(ResolvedCacheTtl::OneHour)).snapshot
+		);
 	}
 }

@@ -57,7 +57,10 @@ struct State {
 	binding_changed: bool,
 	grants: usize,
 	semantic: bool,
+	task_model: Option<aidash_domain::TaskModel>,
 	delegation_task_model: Option<aidash_domain::TaskModel>,
+	prepared_models: Vec<(bool, Option<aidash_domain::TaskModel>)>,
+	concurrent_task_model_on_first_prepare: Option<aidash_domain::TaskModel>,
 	delay_status: bool,
 	delay_recheck: bool,
 	close_error: bool,
@@ -307,9 +310,31 @@ impl HomeRepository for Repository {
 		&self,
 		_outside: &mut crate::OutsideTx,
 		_: Uuid,
-		_: PrepareInput,
+		input: PrepareInput,
 	) -> Result<Prepared> {
 		self.call("prepare");
+		self.state
+			.lock()
+			.unwrap()
+			.prepared_models
+			.push((false, input.task_model));
+		Ok(grant(false).prepared()?)
+	}
+	async fn prepare_inherited(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+		input: PrepareInput,
+	) -> Result<Prepared> {
+		self.call("prepare_inherited");
+		let mut state = self.state.lock().unwrap();
+		state.prepared_models.push((true, input.task_model));
+		if let Some(committed) = state.concurrent_task_model_on_first_prepare.take() {
+			state.task_model = Some(committed);
+			return Err(Error::Conflict(
+				"task changed during grant preparation".into(),
+			));
+		}
 		Ok(grant(false).prepared()?)
 	}
 	async fn semantic_status(
@@ -388,8 +413,12 @@ impl HomeScope for Scope {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		let mut read = task();
-		if let Some(status) = self.repository.state.lock().unwrap().task_status {
-			read.status = status;
+		{
+			let state = self.repository.state.lock().unwrap();
+			if let Some(status) = state.task_status {
+				read.status = status;
+			}
+			read.task_model = state.task_model.clone();
 		}
 		Ok(read)
 	}
@@ -1097,6 +1126,109 @@ async fn delegation_reuses_the_attested_task_model_of_a_fixed_model_agent(
 			.count(),
 		usize::from(prepares_new_grant),
 		"a matching prepared grant must retain its RequiredHome context; a changed selection needs new admission"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn inherited_selection_yields_to_tasks_own_model_and_retries_concurrent_update() {
+	use crate::ports::authorization::commands::effects::TaskModelSelection;
+	let chosen = aidash_domain::TaskModel {
+		model: EntityRef {
+			id: "chosen-model".into(),
+			version: "1.0.0".into(),
+		},
+		reasoning_effort: None,
+	};
+	let inherited = aidash_domain::TaskModel {
+		model: EntityRef {
+			id: "parent-model".into(),
+			version: "1.0.0".into(),
+		},
+		reasoning_effort: None,
+	};
+	let explicit = aidash_domain::TaskModel {
+		model: EntityRef {
+			id: "explicit-model".into(),
+			version: "1.0.0".into(),
+		},
+		reasoning_effort: None,
+	};
+	let agent = EntityRef {
+		id: "flexible".into(),
+		version: "1.0.0".into(),
+	};
+
+	// Case 1: task already has a person's chosen model before onward preparation.
+	let repository = Repository::default();
+	repository.state.lock().unwrap().task_model = Some(chosen.clone());
+	crate::OutsideTx::test_root(async |outside| {
+		delegate_with_selection(
+			outside,
+			&repository,
+			task().id,
+			"aidash://receiver",
+			&agent,
+			true,
+			Some(&TaskModelSelection::Inherited(inherited.clone())),
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(
+		repository.state.lock().unwrap().prepared_models,
+		vec![(true, None)],
+		"inherited selection must not override an existing Task model"
+	);
+
+	// Case 2: concurrent person commits chosen model between task_read and locked_task.
+	let repository = Repository::default();
+	repository
+		.state
+		.lock()
+		.unwrap()
+		.concurrent_task_model_on_first_prepare = Some(chosen.clone());
+	crate::OutsideTx::test_root(async |outside| {
+		delegate_with_selection(
+			outside,
+			&repository,
+			task().id,
+			"aidash://receiver",
+			&agent,
+			true,
+			Some(&TaskModelSelection::Inherited(inherited.clone())),
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(
+		repository.state.lock().unwrap().prepared_models,
+		vec![(true, Some(inherited)), (true, None)],
+		"retry after concurrent model commit must prepare without overriding chosen model"
+	);
+
+	// Case 3: explicit selection still overrides an existing Task model.
+	let repository = Repository::default();
+	repository.state.lock().unwrap().task_model = Some(chosen);
+	crate::OutsideTx::test_root(async |outside| {
+		delegate_with_selection(
+			outside,
+			&repository,
+			task().id,
+			"aidash://receiver",
+			&agent,
+			true,
+			Some(&TaskModelSelection::Explicit(explicit.clone())),
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(
+		repository.state.lock().unwrap().prepared_models,
+		vec![(false, Some(explicit))]
 	);
 }
 

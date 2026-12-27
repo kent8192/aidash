@@ -125,9 +125,9 @@ pub trait DutyScope: Send {
 	/// The Tenant's Duties. The adapter serializes registrations of one
 	/// Tenant so two cannot pass a Tier cap together.
 	async fn count(&mut self) -> Result<i64>;
-	/// Opens the Duty's own Thread in the Node and Scratch Space of
-	/// `from`, created by the Requester, with the Duty's title and its
-	/// mission as the first message (#1008, ADR 0140).
+	/// Opens the registration Thread in the default Scratch Space of the
+	/// Node hosting `from`. The Requester's first message contains the
+	/// Duty's title and mission.
 	async fn open_thread(&mut self, from: Uuid, definition: &Definition) -> Result<Uuid>;
 	/// Refuses, naming the space and saying why, a Duty whose named Scratch
 	/// Space its Requester can no longer use for new Tasks (#1377).
@@ -455,7 +455,8 @@ async fn change(scope: &mut dyn DutyScope, duty: &mut Duty, patch: &Patch) -> Re
 	replace_deleted_thread(scope, duty, &definition).await?;
 	scope.require_thread(duty.thread_id, duties::CREATE).await?;
 	check_definition(scope, duty.thread_id, &definition).await?;
-	let rewatched = definition.watcher != duty.definition.watcher;
+	let rewatched = definition.watcher != duty.definition.watcher
+		|| definition.watcher_tool != duty.definition.watcher_tool;
 	duty.definition = definition;
 	let now = scope.now();
 	if retimed && duty.halt.is_none() {

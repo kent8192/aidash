@@ -548,6 +548,31 @@ impl Executor<'_> {
 					}
 					self.begin_seat(outside, run, &step).await
 				}
+				WaitingState::CompletionReview { review_id, resume } => {
+					self.resume_completion_review(outside, home, run, token, review_id, resume)
+						.await
+				}
+				// A reconciliation turn is ready but its new Stint must open
+				// before dispatch. Timer wakes themselves do not open Stints.
+				WaitingState::Timer {
+					resume: ResumeState::ToolCall(state),
+					..
+				} if SeatTurn::of(&state)?.next() == TurnStep::Dispatch => {
+					run.state = RunState::ToolCall(state);
+					self.environment
+						.store()
+						.save_run(run, token, RunEventKind::ExternalAgentTurnPrepared)
+						.await
+				}
+				WaitingState::Human {
+					resume: ResumeState::ToolCall(state),
+					..
+				} => {
+					// The result was already returned before the Home refusal.
+					// Survey new Asks without dispatching or returning that turn again.
+					let turn = SeatTurn::of(&state)?;
+					self.advance_seat(outside, run, &step, Some(turn)).await
+				}
 				WaitingState::Timer { resume, .. }
 				| WaitingState::Outage { resume, .. }
 				| WaitingState::Human { resume, .. }
@@ -812,7 +837,56 @@ impl Executor<'_> {
 		survey: &Survey,
 		is_retry: bool,
 	) -> Result<()> {
-		let task = step.home.task(outside).await?;
+		run.state = self
+			.prepare_turn(outside, run, step.home, last, origin, survey, is_retry)
+			.await?;
+		self.environment
+			.store()
+			.save_run(run, step.token, RunEventKind::ExternalAgentTurnPrepared)
+			.await
+	}
+
+	/// A returned completion revises the Task itself, even if the last
+	/// exchange answered an Ask. Never send review data to an Ask session.
+	pub(super) async fn revise_seat(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		home: &dyn ExecutionHome,
+		run: &mut Run,
+	) -> Result<RunState> {
+		let last = match &run.state {
+			RunState::ToolCall(state) => Some(SeatTurn::of(state)?),
+			RunState::Ready(_) => None,
+			_ => {
+				return Err(Error::Invalid(
+					"missing External Agent completion turn".into(),
+				));
+			}
+		};
+		let survey = self.survey(outside, run, last.as_ref()).await?;
+		self.prepare_turn(
+			outside,
+			run,
+			home,
+			last.as_ref(),
+			SeatOrigin::Task,
+			&survey,
+			true,
+		)
+		.await
+	}
+
+	async fn prepare_turn(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &mut Run,
+		home: &dyn ExecutionHome,
+		last: Option<&SeatTurn>,
+		origin: SeatOrigin,
+		survey: &Survey,
+		is_retry: bool,
+	) -> Result<RunState> {
+		let task = home.task(outside).await?;
 		let attempt = self
 			.environment
 			.external_agent_seat_attempt_context(outside, run, &task)
@@ -853,11 +927,7 @@ impl Executor<'_> {
 		};
 		run.recovery.team_wait = false;
 		run.recovery.team_tasks.clear();
-		run.state = RunState::ToolCall(turn.state(run)?);
-		self.environment
-			.store()
-			.save_run(run, step.token, RunEventKind::ExternalAgentTurnPrepared)
-			.await
+		Ok(RunState::ToolCall(turn.state(run)?))
 	}
 
 	/// Do the work of `turn` again, unless its asker no longer waits.
@@ -958,6 +1028,15 @@ impl Executor<'_> {
 		if matches!(turn.origin, SeatOrigin::Ask(_)) {
 			prompt
 				.push_str("\nAnswer only this request. Your reply is sent to the one who asked.\n");
+		}
+		if matches!(turn.origin, SeatOrigin::Task)
+			&& let Some(feedback) = completion_review::feedback(run)
+		{
+			prompt.push_str(
+				"\nRevise the existing deliverables using the following feedback (quoted JSON):\n",
+			);
+			prompt.push_str(&serde_json::to_string(feedback)?);
+			prompt.push('\n');
 		}
 		if turn.repeats {
 			prompt.push_str(
@@ -1145,10 +1224,50 @@ impl Executor<'_> {
 				.action(outside, "task.complete", "task", run.task_id)
 				.await?;
 		}
+		// The prior operation may have finished from a wait. Preserve the
+		// settled exchange and its answered Asks, not the polling state.
+		run.state = match &turn {
+			Some(turn) => RunState::ToolCall(turn.state(run)?),
+			None => RunState::Ready(ReadyState {}),
+		};
+		if !self
+			.prepare_before_complete(outside, step.home, run, step.token, &completion)
+			.await?
+		{
+			return Ok(());
+		}
 		match step.home.complete(outside, &key, &completion, &[]).await {
 			Ok(_) => {}
 			// The Card Writer ends this Run; the worker no longer holds it.
 			Err(Error::Settling) => return Ok(()),
+			Err(Error::UnresolvedChildren) => {
+				if let Some(guard) = step.guard {
+					guard
+						.action(outside, "human.request", "run", run.id)
+						.await?;
+				}
+				let resume = match turn {
+					Some(turn) => ResumeState::ToolCall(turn.state(run)?),
+					None => ResumeState::Ready(ReadyState {}),
+				};
+				let request_key = format!("{}:{}:seat_children", run.id, run.step);
+				let prompt = "Resolve outstanding subtasks and answer to retry seat completion, or cancel the parent Task.";
+				let request = step
+					.home
+					.human_request(outside, run, "INFORMATION_REQUEST", prompt, &request_key)
+					.await?;
+				run.state = RunState::Waiting(Box::new(WaitingState::Human {
+					request_id: request.id,
+					answer_by: None,
+					resume,
+				}));
+				run.step += 1;
+				return self
+					.environment
+					.store()
+					.save_run(run, step.token, RunEventKind::Waiting)
+					.await;
+			}
 			Err(
 				error @ (Error::Conflict(_) | Error::Domain(aidash_domain::Error::Conflict(_))),
 			) => {
@@ -1263,13 +1382,12 @@ impl Executor<'_> {
 		};
 		let signal = match settle_only_proven_failures(translation, &obs, status.profile) {
 			SignalTranslation::CancelledBeforePrompt => {
-				self.environment
+				let delivered = self
+					.environment
 					.transition_terminal_run_messages(outside, run, TaskStatus::Cancelled)
 					.await?;
-				run.state = RunState::Cancelled(TerminalState {});
-				return store
-					.save_run(run, step.token, RunEventKind::Cancelled)
-					.await;
+				let event = super::apply_terminal_delivery(run, delivered)?;
+				return store.save_run(run, step.token, event).await;
 			}
 			// The prompt was never sent (`settle_only_proven_failures`), and the
 			// profile has newer credentials: no sign-in is needed (ADR 0252 §5).
@@ -1391,14 +1509,14 @@ fn no_model_turn() -> Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
 	use super::*;
 	use aidash_domain::external_agent::{
 		ExternalAgentAuthMode, ExternalAgentAuthorizationBasis, Harness,
 	};
 	use aidash_domain::registry::EntityRef;
 
-	fn sample_seat() -> ExternalAgentSnapshot {
+	pub(in crate::agent) fn sample_seat() -> ExternalAgentSnapshot {
 		ExternalAgentSnapshot {
 			entry: EntityRef {
 				id: "claude-ext".into(),

@@ -2,6 +2,7 @@
 use super::super::journal;
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, DatabaseFuture, database};
+use crate::apps::identity::services::interaction::StartPlaybooks;
 use crate::database::fixture::AccessFixture as _;
 use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
@@ -945,6 +946,7 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 				scratch_space_id: None,
 				correction: None,
 				share_intended: false,
+				completion_review: None,
 			},
 		))
 		.await
@@ -1154,7 +1156,7 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 					&reader,
 					"work_return",
 					json!({"content":"Page one transcribed"}),
-					None,
+					&Default::default(),
 					"return-1",
 				)
 				.await;
@@ -1283,7 +1285,10 @@ struct ConductorCard {
 	creator: Run,
 }
 
-async fn conductor_card(database: &DatabaseFixture) -> ConductorCard {
+async fn conductor_card(
+	database: &DatabaseFixture,
+	playbooks: StartPlaybooks<'_>,
+) -> ConductorCard {
 	use crate::apps::identity::services::interaction;
 
 	database.tenant("acme").await;
@@ -1357,6 +1362,17 @@ async fn conductor_card(database: &DatabaseFixture) -> ConductorCard {
 			.await
 			.unwrap();
 	let mut bundle = current.bundle;
+	if matches!(&playbooks, StartPlaybooks::Configurator) {
+		// Tenant administration requires explicit actions even in this fixture.
+		bundle.policies.push(
+			serde_json::from_value(json!({
+				"id": "configure", "effect": "allow", "subjects": {"ids": ["alice"]},
+				"actions": aidash_domain::identity::tenant_administration::ADMINISTRATION_ACTIONS,
+				"resources": {"kinds": ["*"]}
+			}))
+			.unwrap(),
+		);
+	}
 	aidash_application::registry::system::install_subjects(
 		&mut bundle,
 		&crate::tenant_roots::default_node(&store, "acme").await,
@@ -1391,10 +1407,11 @@ async fn conductor_card(database: &DatabaseFixture) -> ConductorCard {
 					},
 					reasoning_effort: None,
 				}),
-				playbooks: interaction::StartPlaybooks::Design,
+				playbooks,
 				scratch_space_id: None,
 				correction: None,
 				share_intended: false,
+				completion_review: None,
 			},
 		))
 		.await
@@ -1415,6 +1432,46 @@ async fn conductor_card(database: &DatabaseFixture) -> ConductorCard {
 	}
 }
 
+/// A retry is identified by the same root Task, not by the request text (#1695).
+#[rstest::rstest]
+fn retrying_configurator_installation_keeps_the_original_worker(database: DatabaseFuture) {
+	run_settlement_test(database, |database| async move {
+		let ConductorCard {
+			store,
+			f,
+			scope,
+			identity,
+			card,
+			root,
+			..
+		} = conductor_card(&database, StartPlaybooks::Configurator).await;
+		let worker = async || {
+			store
+				.pool
+				.scoped(&scope, async |tx| {
+					let saved = journal::read(&mut **tx, card).await?.unwrap();
+					assert_eq!(saved.runtime.members.len(), 1);
+					Ok((saved.revision, saved.runtime.members["worker"].task))
+				})
+				.await
+				.unwrap()
+		};
+		let original = worker().await;
+		assert_ne!(original.1, root.id);
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			Access::scoped(outside, &store, &identity, async |access| {
+				let node = access.thread_node(card).await?;
+				access.set_node(node);
+				Box::pin(super::super::install_configurator(access, &f, &root)).await
+			})
+			.await
+		}))
+		.await
+		.expect("reapply the same Configurator installation");
+		assert_eq!(worker().await, original);
+	});
+}
+
 #[rstest::rstest]
 fn access_scoped_drops_transaction_before_after_commit_and_skips_on_rollback(
 	database: DatabaseFuture,
@@ -1431,7 +1488,7 @@ async fn verify_access_scoped_post_commit(database: DatabaseFixture) {
 		card,
 		root,
 		creator,
-	} = conductor_card(&database).await;
+	} = conductor_card(&database, StartPlaybooks::Design).await;
 	let doc = topology::parse(
 		&json!({
 			"participants": [
@@ -1590,7 +1647,7 @@ async fn hand_off_to_a_seat_and_a_queue(database: DatabaseFixture) {
 		card,
 		root,
 		creator,
-	} = conductor_card(&database).await;
+	} = conductor_card(&database, StartPlaybooks::Design).await;
 	let doc = topology::parse(
 		&json!({
 			"participants": [
@@ -2555,6 +2612,7 @@ async fn verify_stale_older_claim_cannot_abort_newer_live_generation(
 				scratch_space_id: None,
 				correction: None,
 				share_intended: false,
+				completion_review: None,
 			},
 		))
 		.await
@@ -2579,23 +2637,25 @@ async fn verify_stale_older_claim_cannot_abort_newer_live_generation(
 
 	// Lease expires; actor B commits a strictly newer DB claim (revision = rev_b > rev_a).
 	let mut tx = store.pool.begin(&scope).await.unwrap();
-	crate::database::lock_order::execute_update_for_mode(
+	let expired = crate::database::lock_order::execute_update_for_mode(
 		&mut *tx,
-		crate::database::lock_order::LockResource::TaskExecutions,
+		crate::database::lock_order::LockResource::RunLeases,
 		vec![crate::database::lock_order::LockKey::Uuid(run_a.id)],
 		crate::database::lock_order::LockMode::NoKeyUpdate,
 		true,
 		|update| {
 			update
 				.value_expr(
-					Alias::new("lease_until"),
+					Alias::new("until"),
 					Expr::cust("CURRENT_TIMESTAMP - interval '5 seconds'"),
 				)
-				.and_where(Expr::col("id").eq(Expr::value(run_a.id)));
+				.and_where(Expr::col("run_id").eq(Expr::value(run_a.id)))
+				.and_where(Expr::col("owner").eq(Expr::value(token_a)));
 		},
 	)
 	.await
 	.unwrap();
+	assert_eq!(expired, 1, "only actor A's lease must expire");
 	tx.commit().await.unwrap();
 	let token_b = Uuid::new_v4();
 	let run_b = store.lease_run(token_b, 30).await.unwrap().unwrap();

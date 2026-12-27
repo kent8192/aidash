@@ -8,7 +8,7 @@ use crate::{
 	allocation::Origin,
 	bad, changed, conflict,
 	journal::{mkdir, read, save},
-	refusal,
+	now, refusal,
 	refusal::unwritten,
 	unavailable,
 };
@@ -27,7 +27,7 @@ use std::{
 	io::{Read, Seek, SeekFrom, Write},
 	os::unix::fs::{MetadataExt, OpenOptionsExt},
 	path::{Path, PathBuf},
-	time::{Duration, SystemTime, UNIX_EPOCH},
+	time::Duration,
 };
 use tokio::time::sleep;
 use uuid::Uuid;
@@ -133,12 +133,6 @@ enum IsolatedRun {
 	Completed(Option<V>, CreatedAttempt),
 	DiskFull(crate::Failure),
 	Superseded,
-}
-fn now() -> f64 {
-	SystemTime::now()
-		.duration_since(UNIX_EPOCH)
-		.unwrap_or_default()
-		.as_secs_f64()
 }
 fn persist(path: &Path, value: &V) -> Reply<()> {
 	#[cfg(test)]
@@ -314,6 +308,17 @@ fn document_command(operation: &DocumentOperation) -> Reply<(Vec<String>, Vec<St
 			.ok_or_else(bad)
 	};
 	Ok(match operation {
+		DocumentOperation::VerifyFold {} => (
+			vec![
+				"python3".into(),
+				"-I".into(),
+				"-c".into(),
+				include_str!("isolated/verify_fold.py").into(),
+				"/references/original".into(),
+				"/work".into(),
+			],
+			vec![],
+		),
 		DocumentOperation::Extract { mode } => {
 			let mut cmd = python("/opt/aidash/extract.py");
 			match mode {
@@ -489,7 +494,7 @@ struct Submission {
 }
 
 impl Controller {
-	fn isolated_root(&self) -> PathBuf {
+	pub(crate) fn isolated_root(&self) -> PathBuf {
 		self.root.join("isolated")
 	}
 	fn document_path(&self, op: Uuid) -> Reply<PathBuf> {
@@ -623,6 +628,13 @@ impl Controller {
 				let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
 					continue;
 				};
+				if name.starts_with("script-") && name.ends_with(".json") {
+					// Its Pod is gone now, and an example test may run again.
+					if read(&path)?["termination_confirmed"] != true {
+						fs::remove_file(&path)?;
+					}
+					continue;
+				}
 				if !(name.starts_with("document-") || name.starts_with("query-"))
 					|| !name.ends_with(".json")
 				{
@@ -782,7 +794,16 @@ impl Controller {
 		// The guard forgets a container that is gone. Its proof is kept with the allocation.
 		let proven = self.stop_recorded_for(uid);
 		// Kubernetes gave the Pod up with its Node, so no writer is left to stop.
-		let gone = crate::allocation::node_lost(&json!(pod));
+		let evidence = json!(pod);
+		let gone = crate::allocation::node_lost(&evidence);
+		if !proven
+			&& !gone && container.is_none()
+			&& (evidence["status"]["phase"] == "Running"
+				|| crate::allocation::has_start_evidence(&evidence))
+		{
+			// Wait for an identity the guard can use. Deletion could lose it for good.
+			return Err(unavailable());
+		}
 		if let Some((role, container)) = container
 			&& !proven
 			&& !gone

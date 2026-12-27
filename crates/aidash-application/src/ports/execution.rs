@@ -61,7 +61,7 @@ pub struct ExecutionAgent {
 	pub conversation_memory: bool,
 	/// Opt-in Context Policy from the immutable Agent version.
 	pub context_policy: Option<aidash_domain::context::policy::ContextPolicy>,
-	/// The Run Tool Parallelism ceiling pinned with the Binding snapshot.
+	/// The server supplies a fixed Run ceiling. Shared Tool Slots also bound each batch.
 	pub tool_parallelism: usize,
 	/// Pinned through the Run's Binding snapshot; `structured@4` when the
 	/// definition names none.
@@ -69,6 +69,9 @@ pub struct ExecutionAgent {
 	/// As pinned through the Run's Binding snapshot; `None` means enabled
 	/// (ADR 0115).
 	pub prompt_cache: Option<aidash_domain::projection::PromptCache>,
+	/// As pinned through the Run's Binding snapshot; `None` means `auto`
+	/// (ADR 0267).
+	pub prompt_cache_ttl: Option<aidash_domain::projection::PromptCacheTtl>,
 }
 /// One External service a Run's Scratch Space can use now (#738), as its
 /// starting instructions describe it.
@@ -91,6 +94,13 @@ pub struct InvocationOutcome {
 	/// attempt was not delivered.
 	pub unexecuted: bool,
 }
+/// Tenant-configured Goal judge models and cross-family policy (ADR 0270).
+#[derive(Debug, Clone, Default)]
+pub struct TenantGoalJudgeConfig {
+	pub models: Vec<Entry>,
+	pub require_distinct_judge_family: bool,
+}
+
 /// One call journaled by Tool Batch admission.
 pub struct BatchInvocation<'a> {
 	pub key: &'a str,
@@ -401,6 +411,19 @@ pub trait ExecutionStore: Send + Sync {
 	) -> Result<Option<Box<aidash_domain::conductor_wait::ConductorWaitDenial>>> {
 		Ok(None)
 	}
+	/// Commit a local Goal continuation and any Human Request under the Task
+	/// edit lock and Run lease. Return None without changing either on an edit.
+	async fn save_local_goal_progress(
+		&self,
+		_candidate: &Run,
+		_token: Uuid,
+		_revision: aidash_domain::goal::scope::GoalRevision,
+		_prompt: Option<&str>,
+	) -> Result<Option<Run>> {
+		Err(crate::Error::Internal(
+			"Local Goal progress storage is unavailable".into(),
+		))
+	}
 	/// Saving `RunEventKind::ModelCompleted` also closes the Run's pending
 	/// Inference Attempt as accepted, in the same transaction. When the
 	/// stale-input check rejects the save, the pending attempt is closed as
@@ -445,6 +468,16 @@ pub trait ExecutionStore: Send + Sync {
 		token: Uuid,
 		attempt: InferenceAttemptId,
 	) -> Result<()>;
+	/// Bind a main attempt to the exact inbox prefix the provider will see.
+	async fn start_main_inference(
+		&self,
+		run: &Run,
+		token: Uuid,
+		attempt: InferenceAttemptId,
+		_included_input_seq: i64,
+	) -> Result<()> {
+		self.start_inference(run, token, attempt).await
+	}
 	/// Append one bounded batch of Inference Progress under the lease, allocating
 	/// the Run's next `progress_seq` values in order.
 	async fn append_inference_progress(
@@ -490,6 +523,15 @@ pub trait ExecutionStore: Send + Sync {
 			run,
 			token,
 			aidash_domain::run_state::RunEventKind::SemanticDegraded,
+		)
+		.await
+	}
+	/// Keep the worker lease and adopt the saved revision before continuing judgment.
+	async fn checkpoint_goal(&self, run: &mut Run, token: Uuid) -> Result<()> {
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::GoalCheckpoint,
 		)
 		.await
 	}
@@ -838,6 +880,38 @@ pub trait ExecutionCatalog: Send + Sync {
 	fn skill_instructions(&self, entry: &Entry) -> Result<String>;
 	fn content_digest(&self, content: &str) -> String;
 }
+/// Result of running serial Fold Verification and Completion Review gate
+/// evaluation before completing a Task (ADR 0271).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreCompletionOutcome {
+	/// Proceed immediately to `home.complete` (and commit Fold + Drive).
+	Proceed,
+	/// Fold Verification failed on attempt 1 or 2; all Task Layer files were
+	/// preserved and rebased into a new Stint. Deliver `feedback` to the Run
+	/// and continue in `Thinking`.
+	Reconcile { feedback: String },
+	/// Fold Verification failed on the 3rd consecutive attempt; all Task Layer
+	/// files were preserved and an Intervention was opened on the Run.
+	Escalated { detail: String },
+	/// Root Task has `completion_review == true`; hold before committing Fold or
+	/// Drive publications until an authorized person decides.
+	CompletionReview { review_id: Uuid },
+}
+
+/// Current state of a Completion Review wait read by the Run wake handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompletionReviewDecisionState {
+	/// Still awaiting an authorized person's decision (or blocked by concurrent
+	/// Space Base conflict / verification failure). Keep the Run parked.
+	Pending,
+	/// Authorized person approved and concurrent Space Base recheck passed;
+	/// proceed to complete the Task and commit Fold + Drive publications.
+	Approved,
+	/// Authorized person requested changes; all Task Layer files remain intact
+	/// and `feedback` must be delivered to a follow-up Stint in `Thinking`.
+	ChangesRequested { feedback: String },
+}
+
 /// The receiving Node's view of a handoff. The Goal comes from the admitted
 /// grant and remains authoritative even when the sending Tenant is different.
 #[derive(Clone)]
@@ -895,6 +969,17 @@ pub trait ExecutionHome: Send + Sync {
 		Ok(None)
 	}
 	async fn task(&self, outside: &mut crate::OutsideTx) -> Result<Task>;
+	/// Return the Goal text and its edit revision from one Home snapshot.
+	/// Only a Home with immutable Goals can use the default.
+	async fn task_for_judgment(
+		&self,
+		outside: &mut crate::OutsideTx,
+	) -> Result<(Task, aidash_domain::goal::scope::GoalRevision)> {
+		Ok((
+			self.task(outside).await?,
+			aidash_domain::goal::scope::GoalRevision::INITIAL,
+		))
+	}
 	/// The Conductor's Task Plan with what has settled in it, both from one state
 	/// of the plan and with the authority of its Run. Work it handed out without
 	/// a Task Plan comes with an empty plan. `None` when it handed out nothing,
@@ -971,6 +1056,7 @@ pub trait ExecutionHome: Send + Sync {
 		&self,
 		_outside: &mut crate::OutsideTx,
 		verdict: &aidash_domain::goal::VerdictRecord,
+		_revision: aidash_domain::goal::scope::GoalRevision,
 	) -> Result<aidash_domain::goal::VerdictRecord> {
 		Ok(verdict.clone())
 	}
@@ -1005,6 +1091,26 @@ pub trait ExecutionHome: Send + Sync {
 		parent: Uuid,
 		ids: &[Uuid],
 	) -> Result<Vec<Uuid>>;
+	/// Run serial Fold Verification (when configured) and evaluate the opt-in
+	/// Completion Review gate before `complete` (ADR 0271).
+	async fn prepare_completion(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_completion: &aidash_domain::deliverable::Completion,
+	) -> Result<PreCompletionOutcome> {
+		Ok(PreCompletionOutcome::Proceed)
+	}
+	/// Read the current decision state for a Run parked in
+	/// `WaitingState::CompletionReview` (ADR 0271).
+	async fn completion_review_status(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_review_id: Uuid,
+	) -> Result<CompletionReviewDecisionState> {
+		Ok(CompletionReviewDecisionState::Pending)
+	}
 	async fn report(
 		&self,
 		outside: &mut crate::OutsideTx,
@@ -1559,12 +1665,12 @@ pub trait ExecutionEnvironment: Send + Sync {
 			..Default::default()
 		})
 	}
-	async fn goal_judge_model(
+	async fn goal_judge_config(
 		&self,
 		_outside: &mut crate::OutsideTx,
 		_run: &Run,
-	) -> Result<Option<Entry>> {
-		Ok(None)
+	) -> Result<TenantGoalJudgeConfig> {
+		Ok(TenantGoalJudgeConfig::default())
 	}
 	/// Current revision of the Run's pinned OpenRouter credential. Absence
 	/// withholds strict delivery evidence without blocking inference.
@@ -1597,6 +1703,19 @@ pub trait ExecutionEnvironment: Send + Sync {
 	) -> Result<Value> {
 		Err(crate::Error::Invalid(
 			"operation polling is unavailable".into(),
+		))
+	}
+	/// Runs the Script tool call this Run was made for and returns its output
+	/// (#1657 d9). A repeated step gets the same call's answer. The caller holds
+	/// no authority transaction while it waits.
+	async fn run_script_tool(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_invocation: Uuid,
+	) -> Result<Value> {
+		Err(crate::Error::Invalid(
+			"Script tools are unavailable to this Run".into(),
 		))
 	}
 	async fn deliverable_correction(
@@ -1737,7 +1856,7 @@ pub trait ExecutionEnvironment: Send + Sync {
 		outside: &mut crate::OutsideTx,
 		run: &Run,
 		status: TaskStatus,
-	) -> Result<()>;
+	) -> Result<TaskStatus>;
 	/// Capture caller-side task-local context (`fair_share`, `labels`,
 	/// `auxiliary`) for isolated child tasks while leaving `distribution`,
 	/// `ownership`, and exceptions unset (ADR 0234).

@@ -198,7 +198,7 @@ async fn answer(
 			.await
 		{
 			Ok(admitted) => admitted,
-			Err(error) => return Ok(Error::from(error).into()),
+			Err(error) => return Ok(error.into()),
 		};
 	// Visibility fences atomic transactions for everything except their own
 	// protocol, as the peer routes do over HTTP.

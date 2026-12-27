@@ -5,7 +5,6 @@ use crate::{
 	tools::{agent_plugin::pinned_tools, validate_arguments},
 };
 use aidash_domain::registry::bindings::builtin_agents::optional_tool;
-use aidash_domain::tool::KnowledgeRefusal;
 use aidash_domain::{
 	Run,
 	provider::ToolSpec,
@@ -49,13 +48,14 @@ impl BindingResolver for PinnedResolver {
 			.iter()
 			.find(|d| d.identity == snapshot.agent)
 			.ok_or_else(|| Error::Invalid("snapshot lacks Agent".into()))?;
-		let config: AgentBindings = serde_json::from_value(agent.definition.config.clone())?;
+		let config: AgentBindings = AgentBindings::from_stored(agent.definition.config.clone())?;
 		let snapshot_digest = digest(&serde_json::to_value(snapshot)?);
 		self.authority.refresh(outside, run).await?;
 		let mut tools = Tools::new();
 		for binding in &snapshot.bindings {
 			if binding.excluded_reason.is_some()
 				|| config.excludes_memory_tool(&snapshot.agent, &binding.identity.id)
+				|| is_retired_capability_unload(&binding.definition)
 			{
 				continue;
 			}
@@ -172,7 +172,9 @@ impl ExecutionTool for BoundTool {
 			})?;
 		match transport {
 			ToolConfig::Http { endpoint, .. } | ToolConfig::Mcp { endpoint, .. } => Some(endpoint),
-			ToolConfig::Native { .. } | ToolConfig::Agent { .. } => None,
+			ToolConfig::Native { .. } | ToolConfig::Agent { .. } | ToolConfig::Script { .. } => {
+				None
+			}
 		}
 	}
 	fn replay_safe(&self) -> bool {
@@ -264,25 +266,6 @@ pub fn validate_bound_input(binding: &ResolvedBinding, input: &Value) -> Result<
 				identity.id, identity.version,
 			))
 		})?;
-		// A malformed selector is a correctable call, not evidence that a Skill changed.
-		// Leave well-formed digests to the provider's exact comparison with the pin.
-		let config = &binding.definition.config;
-		if config["provider"] == "core.skills@1" {
-			let requested = match config["operation"].as_str() {
-				Some("skill_load") => input.get("expected_digest"),
-				Some("skill_read") if input.get("skill").is_none() => input.get("digest"),
-				_ => None,
-			};
-			if let Some(value) = requested.filter(|value| !value.is_null())
-				&& !value
-					.as_str()
-					.is_some_and(aidash_domain::registry::rules::valid_digest)
-			{
-				return Err(Error::ToolRefused(
-					KnowledgeRefusal::SkillDigestInvalid.boxed(),
-				));
-			}
-		}
 	}
 	Ok(())
 }
@@ -305,6 +288,14 @@ pub fn bound_specification(binding: &ResolvedBinding, mut inner: ToolSpec) -> To
 	// Admitted Runs pin the 1.0.0 description in the Binding digest.
 	if binding.identity.id == "aidash.task_outcome" && binding.identity.version == "1.0.0" {
 		inner.description = "Declare your own Task's outcome. Call with could_not and a reason only when a blocker outside your control, such as missing access, missing information or a failing tool, prevents the work; the amount of remaining work is not such a blocker. Ask a person if you need a decision or permission. Your last declaration takes effect when you give your final answer.".into();
+	} else if operation == "queue_enqueue"
+		&& binding.identity.id == "aidash.queue_enqueue"
+		&& matches!(binding.identity.version.as_str(), "1.1.0" | "1.2.0")
+		&& binding.definition.config["operation"] == operation
+		&& inner.parameters["properties"]["final"].is_object()
+	{
+		// Earlier declarations without final cannot offer the handoff choice.
+		inner.description = crate::tools::QUEUE_ENQUEUE_DESCRIPTION.into();
 	} else if let Some(description) = binding.definition.description.get("en") {
 		inner.description = description.clone();
 	}
@@ -369,7 +360,10 @@ pub fn bound_specifications(
 ) -> Result<BTreeMap<String, ToolSpec>> {
 	let mut specifications = BTreeMap::new();
 	for binding in &snapshot.bindings {
-		if binding.excluded_reason.is_some() || binding.definition.kind != "tool" {
+		if binding.excluded_reason.is_some()
+			|| binding.definition.kind != "tool"
+			|| is_retired_capability_unload(&binding.definition)
+		{
 			continue;
 		}
 		let Some(alias) = &binding.alias else {

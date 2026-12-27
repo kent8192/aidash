@@ -369,6 +369,18 @@ fn form<'a>(doc: &'a Topology, host: &Support<'_>, mode: ValidationMode) -> Chec
 			);
 		}
 		super::evidence::validate_queue_form(lb, &path, &c.kinds, &mut c.errors);
+		if lb
+			.fold_verification
+			.as_ref()
+			.is_some_and(|policy| !policy.is_valid())
+		{
+			c.error(
+				Rule::WorkQueues,
+				"invalid_fold_verification",
+				format!("{path}/fold_verification"),
+				"Provide a non-empty command or integration_criteria for fold_verification.",
+			);
+		}
 		if let Some(source) = &lb.source {
 			match source {
 				QueueSource::Items { items } => {

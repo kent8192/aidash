@@ -157,6 +157,7 @@ impl FixtureEnv {
 					title,
 					scratch_space_id,
 					created_by: "alice",
+					completion_review: None,
 				},
 			)
 			.await

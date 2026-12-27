@@ -521,24 +521,34 @@ impl TestEnv {
 		duty_id
 	}
 
+	pub(super) fn browser_post(
+		&self,
+		person: &BrowserPerson,
+		path: &str,
+	) -> reqwest::RequestBuilder {
+		self.http
+			.post(format!("{}{path}", self.server.url))
+			.header("cookie", format!("__Host-aidash-session={}", person.secret))
+			.header("origin", OIDC_ORIGIN)
+			.header("x-aidash-csrf", person.secret.as_str())
+			.header("x-aidash-context", person.context.as_str())
+	}
+
 	pub(super) async fn graphql_raw(
 		&self,
 		person: Option<&BrowserPerson>,
 		raw_body: &str,
 	) -> (u16, Value) {
-		let mut req = self
-			.http
-			.post(format!("{}/api/app", self.server.url))
+		let req = match person {
+			Some(person) => self.browser_post(person, "/api/app"),
+			None => self.http.post(format!("{}/api/app", self.server.url)),
+		};
+		let resp = req
 			.header("content-type", "application/json")
-			.body(raw_body.to_owned());
-		if let Some(p) = person {
-			req = req
-				.header("cookie", format!("__Host-aidash-session={}", p.secret))
-				.header("origin", OIDC_ORIGIN)
-				.header("x-aidash-csrf", p.secret.as_str())
-				.header("x-aidash-context", p.context.as_str());
-		}
-		let resp = req.send().await.unwrap();
+			.body(raw_body.to_owned())
+			.send()
+			.await
+			.unwrap();
 		let status = resp.status().as_u16();
 		let bytes = resp.bytes().await.unwrap();
 		let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -1444,6 +1454,23 @@ async fn v4_data_change_triggers_are_pointer_only_filtered_and_recheck_node_read
 		assert_eq!(outcome, "failed");
 		assert!(!payload_visible);
 	}
+
+	// Of two equal keyed writes at once, one tells each trigger once.
+	let insert = "mutation($n: String!, $data: JSON!, $key: String) { insertRecord(node: $n, collectionName: \"invoices\", data: $data, idempotencyKey: $key) { record { id version } } }";
+	let keyed = json!({ "n": node, "data": { "status": "paid" }, "key": "k" });
+	let (one, two) = tokio::join!(
+		env.graphql(&alice, insert, keyed.clone()),
+		env.graphql(&alice, insert, keyed)
+	);
+	assert!(one.get("errors").is_none(), "{one}");
+	assert_eq!(one, two);
+	let id = one["data"]["insertRecord"]["record"]["id"]
+		.as_str()
+		.unwrap();
+	let told = format!(
+		"SELECT count(*) FROM duty_events WHERE tenant = 'acme' AND payload->>'record_id' = '{id}'"
+	);
+	assert_eq!(env.count(&told).await, 2);
 }
 
 #[rstest]
@@ -1962,13 +1989,16 @@ async fn records_scoped_reads_include_mutation_projections(
 				subject: "alice".into(),
 				caller_kind: AppCallerKind::ScriptRun,
 				app_version_id: None,
+				app: None,
 				placement: None,
 				placement_settings: json!({}),
+				node: Some(aidash_domain::nodes::NodeName::parse(&node).unwrap()),
 				declared_effects: DeclaredEffects::new([effect]),
 				run_id: Some(run.id),
 				run_task_id: Some(run.task_id),
 				duty_id: None,
 				script_tool_version: Some("tool@1".into()),
+				invocation_id: Some(Uuid::now_v7()),
 				exp: (Utc::now() + Duration::minutes(10)).timestamp(),
 			},
 		)
@@ -2035,6 +2065,217 @@ async fn records_scoped_reads_include_mutation_projections(
 			"SELECT count(*) FROM app_read_audit WHERE tenant = 'acme' AND node = '{node}' AND viewer = 'alice' AND kind = 'records:read' AND allowed = {allowed}"
 		);
 		assert_eq!(env.count(&audit).await, count);
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_repeated_record_write_under_one_key_happens_once(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let env = TestEnv::new(database.await).await;
+	let (node, auth) = env
+		.seed_tenant_with_policy("acme", full_policy("acme", &["alice", "bob"]))
+		.await;
+	let alice = env.browser_person(&auth, "acme", "alice").await;
+	let bob = env.browser_person(&auth, "acme", "bob").await;
+	service::create_collection(&env.federation, &alice.identity, &node, "invoices", None)
+		.await
+		.unwrap();
+	const FIELDS: &str = "record { id version data createdBy createdAt updatedAt deletedAt purgeAfter } version changedFields";
+	let insert = format!(
+		"mutation($n: String!, $data: JSON!, $key: String) {{ insertRecord(node: $n, collectionName: \"invoices\", data: $data, idempotencyKey: $key) {{ {FIELDS} }} }}"
+	);
+	let update = format!(
+		"mutation($n: String!, $id: ID!, $v: Int!, $patch: JSON!, $key: String) {{ updateRecord(node: $n, collectionName: \"invoices\", id: $id, expectedVersion: $v, patch: $patch, idempotencyKey: $key) {{ {FIELDS} }} }}"
+	);
+	let delete = format!(
+		"mutation($n: String!, $id: ID!, $v: Int!, $key: String) {{ deleteRecord(node: $n, collectionName: \"invoices\", id: $id, expectedVersion: $v, idempotencyKey: $key) {{ {FIELDS} }} }}"
+	);
+	let restore = format!(
+		"mutation($n: String!, $id: ID!, $key: String) {{ restoreRecord(node: $n, collectionName: \"invoices\", id: $id, idempotencyKey: $key) {{ {FIELDS} }} }}"
+	);
+	let batch = "mutation($n: String!, $ops: JSON!, $key: String) { batchWriteRecords(node: $n, collectionName: \"invoices\", operations: $ops, idempotencyKey: $key) { changeKind record { id version data } } }";
+	let conflicts = |answer: &Value| {
+		assert_eq!(
+			answer["errors"][0]["extensions"]["code"], "CONFLICT",
+			"{answer}"
+		);
+	};
+	let versions = "SELECT count(*) FROM collection_record_versions WHERE tenant = 'acme'";
+
+	// Two equal inserts at once, then a late one, make one Record.
+	let first = json!({ "n": node, "data": { "code": "A-1", "amount": 1.5 }, "key": "k" });
+	let (one, two) = tokio::join!(
+		env.graphql(&alice, &insert, first.clone()),
+		env.graphql(&alice, &insert, first.clone())
+	);
+	assert!(one.get("errors").is_none(), "{one}");
+	assert_eq!(one, two);
+	assert_eq!(env.count(versions).await, 1);
+	let id = one["data"]["insertRecord"]["record"]["id"].clone();
+
+	conflicts(
+		&env.graphql(
+			&alice,
+			&insert,
+			json!({ "n": node, "data": { "code": "A-2" }, "key": "k" }),
+		)
+		.await,
+	);
+	// Another person's equal key is another key.
+	let of_bob = env.graphql(&bob, &insert, first.clone()).await;
+	assert_ne!(
+		of_bob["data"]["insertRecord"]["record"]["id"], id,
+		"{of_bob}"
+	);
+	assert_eq!(env.count(versions).await, 2);
+
+	// The answer stays that of the first write after the Record has moved on.
+	let change = json!({ "n": node, "id": id, "v": 1, "patch": { "amount": 2 }, "key": "k" });
+	let changed = env.graphql(&alice, &update, change.clone()).await;
+	assert_eq!(changed["data"]["updateRecord"]["version"], 2, "{changed}");
+	let moved_on = env
+		.graphql(
+			&alice,
+			&update,
+			json!({ "n": node, "id": id, "v": 2, "patch": { "amount": 3 } }),
+		)
+		.await;
+	assert_eq!(moved_on["data"]["updateRecord"]["version"], 3, "{moved_on}");
+	assert_eq!(env.graphql(&alice, &update, change).await, changed);
+	assert_eq!(env.graphql(&alice, &insert, first.clone()).await, one);
+	// The last patch has the same effect. To accept it would confirm a guess
+	// about data the caller may not read.
+	for patch in [
+		json!({ "amount": 9 }),
+		json!({ "code": "A-1" }),
+		json!({ "amount": 2, "code": "A-1" }),
+	] {
+		conflicts(
+			&env.graphql(
+				&alice,
+				&update,
+				json!({ "n": node, "id": id, "v": 1, "patch": patch, "key": "k" }),
+			)
+			.await,
+		);
+	}
+
+	let removal = json!({ "n": node, "id": id, "v": 3, "key": "k" });
+	let removed = env.graphql(&alice, &delete, removal.clone()).await;
+	assert!(
+		removed["data"]["deleteRecord"]["record"]["purgeAfter"].is_string(),
+		"{removed}"
+	);
+	let revival = json!({ "n": node, "id": id, "key": "k" });
+	let revived = env.graphql(&alice, &restore, revival.clone()).await;
+	assert_eq!(revived["data"]["restoreRecord"]["version"], 5, "{revived}");
+	assert_eq!(env.graphql(&alice, &delete, removal).await, removed);
+	assert_eq!(
+		env.graphql(&alice, &restore, revival.clone()).await,
+		revived
+	);
+	assert_eq!(env.count(versions).await, 6);
+
+	let operations = json!([
+		{ "op": "insert", "data": { "code": "B-1" } },
+		{ "op": "update", "id": id, "expected_version": 5, "patch": { "amount": 6 } },
+	]);
+	let both = json!({ "n": node, "ops": operations, "key": "k" });
+	let written = env.graphql(&alice, batch, both.clone()).await;
+	assert_eq!(
+		written["data"]["batchWriteRecords"][1]["record"]["version"], 6,
+		"{written}"
+	);
+	assert_eq!(env.graphql(&alice, batch, both).await, written);
+	let longer = json!([
+		operations[0], operations[1],
+		{ "op": "insert", "data": { "code": "B-2" } },
+	]);
+	for other in [json!([operations[0]]), longer] {
+		conflicts(
+			&env.graphql(
+				&alice,
+				batch,
+				json!({ "n": node, "ops": other, "key": "k" }),
+			)
+			.await,
+		);
+	}
+	assert_eq!(env.count(versions).await, 8);
+
+	// Nor does an old restore bring back a Record that was deleted again, once
+	// retention has pruned the version it made.
+	let again = env
+		.graphql(
+			&alice,
+			&delete,
+			json!({ "n": node, "id": id, "v": 6, "key": "again" }),
+		)
+		.await;
+	assert_eq!(again["data"]["deleteRecord"]["version"], 7, "{again}");
+	sqlx::query("DELETE FROM collection_record_versions WHERE record_id = $1 AND version = 5")
+		.bind(Uuid::parse_str(id.as_str().unwrap()).unwrap())
+		.execute(env.driver())
+		.await
+		.unwrap();
+	let rewritten = env.count(versions).await;
+	conflicts(&env.graphql(&alice, &restore, revival).await);
+	assert_eq!(env.count(versions).await, rewritten);
+
+	// Once retention has pruned the first version, a repeat is refused.
+	sqlx::query("DELETE FROM collection_record_versions WHERE record_id = $1 AND version = 1")
+		.bind(Uuid::parse_str(id.as_str().unwrap()).unwrap())
+		.execute(env.driver())
+		.await
+		.unwrap();
+	conflicts(&env.graphql(&alice, &insert, first).await);
+	// Nor does an update under its old key and another expected version.
+	sqlx::query("DELETE FROM collection_record_versions WHERE record_id = $1 AND version = 2")
+		.bind(Uuid::parse_str(id.as_str().unwrap()).unwrap())
+		.execute(env.driver())
+		.await
+		.unwrap();
+	let rewritten = env.count(versions).await;
+	let newer = json!({ "n": node, "id": id, "v": 7, "patch": { "amount": 2 }, "key": "k" });
+	conflicts(&env.graphql(&alice, &update, newer).await);
+	assert_eq!(env.count(versions).await, rewritten);
+
+	// A purged Record does not come back under the key that made it, and a new
+	// key makes another one.
+	let short = json!({ "n": node, "data": { "code": "C-1" }, "key": "short" });
+	let made = env.graphql(&alice, &insert, short.clone()).await;
+	let short_lived = &made["data"]["insertRecord"]["record"]["id"];
+	let gone = json!({ "n": node, "id": short_lived, "v": 1 });
+	let gone = env.graphql(&alice, &delete, gone).await;
+	assert_eq!(gone["data"]["deleteRecord"]["version"], 2, "{gone}");
+	maintenance::sweep_at(&env.federation.store, Utc::now() + Duration::days(31))
+		.await
+		.unwrap();
+	let made_before = "SELECT count(*) FROM collection_records WHERE data->>'code' = 'C-1'";
+	assert_eq!(env.count(made_before).await, 0);
+	conflicts(&env.graphql(&alice, &insert, short.clone()).await);
+	let other = json!({ "n": node, "data": { "code": "C-2" }, "key": "short" });
+	conflicts(&env.graphql(&alice, &insert, other).await);
+	assert_eq!(env.count(made_before).await, 0);
+	let fresh = json!({ "n": node, "data": { "code": "C-1" }, "key": "fresh" });
+	let fresh = env.graphql(&alice, &insert, fresh).await;
+	assert!(fresh.get("errors").is_none(), "{fresh}");
+	assert_eq!(env.count(made_before).await, 1);
+
+	for key in ["", " ", "a\0b", &"x".repeat(257)] {
+		let refused = env
+			.graphql(
+				&alice,
+				&insert,
+				json!({ "n": node, "data": {}, "key": key }),
+			)
+			.await;
+		assert_eq!(
+			refused["errors"][0]["extensions"]["code"], "INVALID",
+			"{refused}"
+		);
 	}
 }
 
@@ -2478,6 +2719,7 @@ async fn data_change_subscription_fence_linearizes_registrations_across_both_sid
 						cause_event_id: None,
 					},
 					evidence: Vec::new(),
+					keyed: None,
 				};
 				let outcome = super::repository::insert_record(
 					&mut **access.tx,
@@ -2703,6 +2945,185 @@ async fn data_change_subscription_fence_linearizes_registrations_across_both_sid
 			1
 		);
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn multi_alias_graphql_query_never_nests_database_transactions(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let env = TestEnv::new(database.await).await;
+	let (node, auth) = env
+		.seed_tenant_with_policy("acme", split_admin_and_reader_policy("acme", true))
+		.await;
+	let alice = env.browser_person(&auth, "acme", "alice").await;
+	let alpha = service::create_collection(&env.federation, &alice.identity, &node, "alpha", None)
+		.await
+		.unwrap();
+	let beta = service::create_collection(&env.federation, &alice.identity, &node, "beta", None)
+		.await
+		.unwrap();
+	for col in [&alpha, &beta] {
+		service::set_rule(
+			&env.federation,
+			&alice.identity,
+			&node,
+			col.id,
+			"name",
+			&super::repository::CollectionRuleSpec::Required,
+		)
+		.await
+		.unwrap();
+		service::insert_record(
+			&env.federation,
+			&alice.identity,
+			&node,
+			col.id,
+			None,
+			&json!({ "name": col.name.as_str() }),
+			Vec::new(),
+			&service::CallContext::default(),
+		)
+		.await
+		.unwrap();
+	}
+
+	let before = crate::database::provider_io::nested();
+	// Execute directly on this Tokio task so `provider_io::nested()` observes
+	// any concurrent database transactions opened by GraphQL resolvers.
+	let request = async_graphql::Request::new(
+		r#"
+		query Batched($node: String!) {
+			c0: records(node: $node, collectionName: "alpha") { records { id data } total }
+			c1: records(node: $node, collectionName: "beta") { records { id data } total }
+			cols: collections(node: $node) { id name rules { id fieldPath kind } }
+		}
+		"#,
+	)
+	.variables(async_graphql::Variables::from_json(json!({ "node": node })))
+	.data(super::graphql::GraphqlContext::new(
+		env.federation.clone(),
+		alice.identity.clone(),
+		aidash_domain::app_api::AppCallerScope::browser_session(),
+		None,
+	));
+	let response = super::graphql::schema().execute(request).await;
+	assert!(
+		response.errors.is_empty(),
+		"unexpected GraphQL errors: {:?}",
+		response.errors
+	);
+	let body = serde_json::to_value(&response).unwrap();
+	assert_eq!(body["data"]["c0"]["total"], 1);
+	assert_eq!(body["data"]["c1"]["total"], 1);
+	let cols = body["data"]["cols"].as_array().unwrap();
+	assert_eq!(cols.len(), 2);
+	assert!(
+		cols.iter()
+			.all(|c| c["rules"].as_array().unwrap().len() == 1)
+	);
+	assert_eq!(
+		crate::database::provider_io::nested(),
+		before,
+		"multi-alias GraphQL query must not open nested database transactions on one task (#1853)"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn durable_scopes_admits_inline_duty_script_from_script_run_row(
+	#[from(database)] database: DatabaseFuture,
+) {
+	use crate::apps::execution::repositories::scope_egress::{DurableScopes, ScratchAuthority};
+	use crate::apps::execution::repositories::tools::script::verify_app_token;
+	use aidash_application::egress::EgressScopes;
+	use aidash_domain::app_api::AppCallerKind;
+
+	let env = TestEnv::new(database.await).await;
+	let (node, auth) = env
+		.seed_tenant_with_policy("acme", split_admin_and_reader_policy("acme", true))
+		.await;
+	let alice = env.browser_person(&auth, "acme", "alice").await;
+	let (thread_id, run) = env.seed_run("acme", &node, &alice).await;
+	let duty_id = env
+		.seed_duty("acme", thread_id, &alice, "Measure", "Measure throughput")
+		.await;
+
+	// The inline script's child seat Task carries no `started_by_duty`; its
+	// `duty_script_runs` row links the Task to the Duty.
+	let started_by: Option<Uuid> =
+		sqlx::query_scalar("SELECT started_by_duty FROM tasks WHERE id = $1")
+			.bind(run.task_id)
+			.fetch_one(env.driver())
+			.await
+			.unwrap();
+	assert_eq!(started_by, None);
+
+	let space_id: Uuid = sqlx::query_scalar("SELECT scratch_space_id FROM threads WHERE id = $1")
+		.bind(thread_id)
+		.fetch_one(env.driver())
+		.await
+		.unwrap();
+
+	sqlx::query(
+		"INSERT INTO duty_script_runs (task_id, tenant, duty_id, role, language, source, stdin, created_at) \
+		 VALUES ($1, 'acme', $2, 'watcher', 'python', 'print(\"[]\")', '{}', now())",
+	)
+	.bind(run.task_id)
+	.bind(duty_id)
+	.execute(env.driver())
+	.await
+	.unwrap();
+
+	let authority = Arc::new(ScratchAuthority::new(
+		env.federation.store.clone(),
+		env.federation.config.scratch_policy.clone(),
+	));
+	let credential = authority
+		.inline_script_credential("acme", space_id, run.id)
+		.await
+		.unwrap();
+	let signing_key = [42_u8; 32];
+	let scopes = DurableScopes::new(env.federation.store.clone(), authority)
+		.with_app_api_signing_key(signing_key.to_vec());
+
+	let admission = scopes
+		.admit_app_api(&credential, "POST", "/api/app")
+		.await
+		.expect("DurableScopes must forward admit_app_api and resolve duty via duty_script_runs");
+	let (identity, caller_scope) = verify_app_token(&signing_key, &admission.bearer_token).unwrap();
+	assert_eq!(identity.tenant, "acme");
+	assert_eq!(identity.subject, "alice");
+	assert_eq!(caller_scope.caller_kind, AppCallerKind::InlineScript);
+	assert_eq!(caller_scope.duty_id, Some(duty_id));
+	assert_eq!(caller_scope.run_task_id, Some(run.task_id));
+	scopes
+		.app_api_active(&credential)
+		.await
+		.expect("DurableScopes must forward app_api_active");
+
+	// A duty_script_runs row for a registered Script tool (tool IS NOT NULL)
+	// must never be admitted as an inline script.
+	sqlx::query(
+		"UPDATE duty_script_runs SET tool = 'acme.measure@1.0.0', language = NULL, source = NULL, stdin = NULL \
+		 WHERE task_id = $1",
+	)
+	.bind(run.task_id)
+	.execute(env.driver())
+	.await
+	.unwrap();
+	assert!(matches!(
+		scopes.admit_app_api(&credential, "POST", "/api/app").await,
+		Err(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied
+		))
+	));
+	assert!(matches!(
+		scopes.app_api_active(&credential).await,
+		Err(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied
+		))
+	));
 }
 
 struct RecordingExecutor<'a> {
@@ -3247,7 +3668,7 @@ async fn multi_key_sort_paginates_in_postgresql_with_stable_nulls_last_semantics
 	let filter = FilterExpr::Condition(FieldCondition {
 		field: FieldPath::parse("group").unwrap(),
 		value_type: Some(FieldValueType::Text),
-		op: LookupOp::Eq,
+		op: LookupOp::Exact,
 		value: Some(json!("target")),
 		values: None,
 		range: None,

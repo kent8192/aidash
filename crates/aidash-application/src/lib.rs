@@ -43,6 +43,7 @@ pub mod research;
 pub mod route_refusal;
 pub mod safety_stop;
 pub mod scratch;
+pub mod script_tools;
 pub mod settlement_mappers;
 pub mod site_signins;
 pub mod subnode_journal;
@@ -88,6 +89,7 @@ impl From<aidash_domain::Error> for Error {
 	fn from(error: aidash_domain::Error) -> Self {
 		match error {
 			aidash_domain::Error::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
+			aidash_domain::Error::ExposureRetired(reason) => Self::ExposureRetired(reason),
 			aidash_domain::Error::ToolRefused(refusal) => Self::ToolRefused(refusal),
 			error => Self::Domain(error),
 		}
@@ -120,6 +122,10 @@ pub enum Error {
 	InvalidDocument(Vec<aidash_domain::topology::Violation>),
 	#[error("{0}")]
 	Conflict(String),
+	/// The Home checked the children under the parent lock and refused this
+	/// completion. The Run may only act on children its own reads disclose.
+	#[error("task has unresolved children")]
+	UnresolvedChildren,
 	#[error(
 		"STALE_TASK_POD_READ: Task Pod placement changed. Submit a new file read or search to resolve the current placement, or verify the published attachment in its Thread."
 	)]
@@ -319,6 +325,9 @@ pub enum Error {
 	/// A stored Binding snapshot pins a retired Projection Version or Harness Contract.
 	#[error("PROJECTION_RETIRED: {0}")]
 	ProjectionRetired(String),
+	/// A stored Agent definition or Binding snapshot pins a retired or omitted Exposure policy.
+	#[error("EXPOSURE_RETIRED: {0}")]
+	ExposureRetired(String),
 	#[error("atomic transaction visibility pending; retry after recovery")]
 	TransactionPending,
 	/// An Atomic Transaction committed while the work was in progress: it
@@ -387,6 +396,7 @@ impl Error {
 	pub fn words(&self) -> String {
 		match self {
 			Self::ToolRefused(refusal) => refusal.words(),
+			Self::NotFound(_) => aidash_domain::forbidden::not_found().message().to_string(),
 			Self::ForbiddenBecause(reason) => aidash_domain::agent_result::Explain::explain(reason)
 				.message()
 				.to_string(),
@@ -418,10 +428,12 @@ impl Error {
 				| aidash_domain::Error::ToolRefused(_) => true,
 				aidash_domain::Error::ScratchSettings(_)
 				| aidash_domain::Error::Conflict(_)
+				| aidash_domain::Error::ExposureRetired(_)
 				| aidash_domain::Error::UnsupportedState(_) => false,
 			},
 			Self::InvalidDocument(_)
 			| Self::Conflict(_)
+			| Self::UnresolvedChildren
 			| Self::QueueLimit
 			| Self::TaskPodCapacityPending(_)
 			| Self::Settling
@@ -467,6 +479,7 @@ impl Error {
 			| Self::BrokerRequestBodyTooLarge
 			| Self::ProviderInputTooLarge { .. }
 			| Self::ProjectionRetired(_)
+			| Self::ExposureRetired(_)
 			| Self::TransactionPending
 			| Self::VisibilityChanged
 			| Self::PolicyBusy { .. }
@@ -487,6 +500,7 @@ impl Error {
 			|| matches!(
 				self,
 				Self::Conflict(_)
+					| Self::UnresolvedChildren
 					| Self::Invalid(_)
 					| Self::NotFound(_)
 					| Self::ToolRefused(_)
@@ -590,6 +604,7 @@ impl Error {
 	/// Admission and request encoding can both stop a call before provider I/O.
 	pub fn provider_dispatch_blocked(&self) -> bool {
 		matches!(self, Self::Port(source) if source.is::<recovery::ProviderAdmissionWait>()
+			|| source.is::<ports::execution::media::RemoteAttachmentChanged>()
 			|| source.is::<ports::cache::PrefixViolation>())
 	}
 

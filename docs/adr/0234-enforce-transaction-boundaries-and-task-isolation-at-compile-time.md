@@ -173,6 +173,12 @@ parent can release.
   behind a raised Authority Change flag before sending. Runner file writes and
   copies in a Subnode Thread likewise hold a shared Subnode session lock until
   settlement commits, so Subnode end waits for them without an open transaction.
+- **External Agent artifacts** use the same sentinel for a nonblocking,
+  exclusive session lock per job. A reconciler acquires it before rechecking
+  the Operation, keeps it across the whole file transfer and releases it after
+  settlement. The sentinel also rejects a second local writer because session
+  locks are reentrant. Other jobs can proceed while the owner waits on Runner
+  I/O. If settlement fails, a later sweep can replay the transfer.
 - **Cross-Cell** gives `cells.rs` and `credential_cells.rs` one coordinator.
   Specify the participating Cells and lock order before acquisition,
   budget all connections together and release them on success, failure

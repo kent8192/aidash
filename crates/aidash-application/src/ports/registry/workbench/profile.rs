@@ -1,4 +1,5 @@
 //! Profile reads keep draft-test authority separate from the existing profile transaction.
+use crate::ports::ScopeValue;
 use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::{
 	identity::Principal,
@@ -12,7 +13,6 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
-use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 pub trait ProfileConfiguration: Send + Sync {
 	/// How a test endpoint may connect: public addresses only, unless the
@@ -100,22 +100,15 @@ pub async fn with_profile_draft<'o, T: Send + 'static>(
 	+ Send
 	+ 'o,
 ) -> Result<T> {
-	let slot = Arc::new(Mutex::new(None::<T>));
-	let slot_for_work = Arc::clone(&slot);
+	let result = ScopeValue::new("profile draft slot", "profile draft scope lost its value");
+	let slot = result.clone();
 	repository
 		.with_draft(
 			outside,
 			Box::new(move |scope, within| {
-				Box::pin(async move {
-					let value = work(scope, within).await?;
-					*slot_for_work.lock().expect("profile draft slot") = Some(value);
-					Ok(())
-				})
+				Box::pin(async move { slot.store(work(scope, within).await) })
 			}),
 		)
 		.await?;
-	slot.lock()
-		.expect("profile draft slot")
-		.take()
-		.ok_or_else(|| crate::Error::Internal("profile draft scope lost its value".into()))
+	result.take()
 }

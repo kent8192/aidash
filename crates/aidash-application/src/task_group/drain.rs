@@ -301,6 +301,14 @@ pub fn current_drain_supervisor() -> Option<DrainSupervisor> {
 	ACTIVE_SUPERVISOR.try_with(Clone::clone).ok()
 }
 
+/// Run `work` while `supervisor` is visible to [`current_drain_supervisor`].
+pub async fn scope_drain_supervisor<T>(
+	supervisor: DrainSupervisor,
+	work: impl std::future::Future<Output = T>,
+) -> T {
+	ACTIVE_SUPERVISOR.scope(supervisor, work).await
+}
+
 /// Monotonic committed-claim state for one Run.
 pub struct RunSlot {
 	supervisor: DrainSupervisor,
@@ -382,7 +390,6 @@ pub struct RunDrains {
 	runs: Mutex<Runs>,
 	services: Mutex<HashMap<&'static str, Arc<tokio::sync::Mutex<DrainSupervisor>>>>,
 	slots: Mutex<HashMap<usize, Arc<tokio::sync::Mutex<DrainSupervisor>>>>,
-	worker: std::sync::LazyLock<Arc<tokio::sync::Mutex<DrainSupervisor>>>,
 }
 
 impl Default for RunDrains {
@@ -397,9 +404,6 @@ impl RunDrains {
 			runs: Mutex::default(),
 			services: Mutex::new(HashMap::new()),
 			slots: Mutex::new(HashMap::new()),
-			worker: std::sync::LazyLock::new(|| {
-				Arc::new(tokio::sync::Mutex::new(DrainSupervisor::new(1)))
-			}),
 		}
 	}
 
@@ -509,13 +513,8 @@ impl RunDrains {
 			.clone()
 	}
 
-	/// Surviving supervisor slot for worker-level background loops.
-	pub fn worker_slot(&self) -> Arc<tokio::sync::Mutex<DrainSupervisor>> {
-		Arc::clone(&self.worker)
-	}
-
 	/// Drain and advance every currently tracked service, activation slot,
-	/// worker, and Run supervisor so runtime shutdown waits for physical
+	/// and Run supervisor so runtime shutdown waits for physical
 	/// database disposal across all surviving owners. Preserves each Run
 	/// slot's monotonic `claimed_revision` / `claimed_token`.
 	pub async fn drain_all(&self) {
@@ -534,7 +533,6 @@ impl RunDrains {
 				.values()
 				.cloned(),
 		);
-		plain.push(self.worker_slot());
 		let runs: Vec<_> = self
 			.runs
 			.lock()

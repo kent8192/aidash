@@ -5,6 +5,7 @@ use crate::{
 };
 use aidash_server::authorization::{Authorization, identity::Actor, thread::Threads};
 use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::scope::begin_fixture_deployment;
 use aidash_server::database::test_root;
 use reinhardt::query::ExprTrait as _;
 use serde_json::{Value, json};
@@ -824,6 +825,26 @@ async fn failed_conducted_root_stays_open_and_direct_card_follows_the_latest_roo
 	assert!(board["doing"]["cards"].as_array().unwrap().is_empty());
 	let failed = &board["stuck"]["cards"][0];
 	assert_eq!(failed["thread_id"], json!(conducted.id));
+	assert_eq!(failed["changed_file_count"], 0);
+	assert!(failed.get("failure_premise").is_none());
+	let (status, detail) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/threads/{}", conducted.id),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{detail}");
+	let summary = &detail["outcome_summary"];
+	assert_eq!(summary["root_task_id"], json!(root.id));
+	assert_eq!(summary["card_number"], failed["number"]);
+	assert!(summary["failure_premise"].is_string());
+	assert!(summary.get("flow_spend_nanocredits").is_none());
+	let (status, queue) =
+		request(&app, &token, "GET", "/api/completion-reviews", Value::Null).await;
+	assert_eq!(status, 200, "{queue}");
+	assert_eq!(queue, json!([]));
 	assert!(failed["closed_at"].is_null());
 	let input = serde_json::from_value(json!({"title":"First","description":"Request"})).unwrap();
 	let prior =
@@ -845,6 +866,20 @@ async fn failed_conducted_root_stays_open_and_direct_card_follows_the_latest_roo
 		.await
 		.unwrap();
 	assert_ne!(next.id, prior.id);
+	let (status, detail) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/threads/{}", direct.id),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{detail}");
+	assert_eq!(detail["outcome_summary"]["root_task_id"], json!(next.id));
+	assert_eq!(
+		detail["outcome_summary"]["root_task_revision"],
+		next.revision
+	);
 	let cursor = failed["number"].as_i64().unwrap();
 	let (status, board) = request(
 		&app,
@@ -1125,11 +1160,7 @@ async fn a_closed_card_in_a_named_space_is_listed_as_ended_with_its_duty(
 	let space: uuid::Uuid = serde_json::from_value(space["id"].clone()).unwrap();
 	let duty = uuid::Uuid::new_v4();
 	let pool = app.runtime.store.pool.fixture_driver();
-	let mut tx = pool.begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+	let mut tx = begin_fixture_deployment(pool).await.unwrap();
 	sqlx::query(
 		"INSERT INTO duties (id, tenant, thread_id, requester, credential_id, title, mission, procedure, max_lateness_seconds, pause_after_failures, anchor, created_at, updated_at) VALUES ($1, 'acme', $2, 'alice', $3, 'Daily report', 'Report the metrics.', 'Collect and summarize.', 3600, 3, NOW(), NOW(), NOW())",
 	)
@@ -1589,11 +1620,7 @@ async fn fail_and_idle(app: &EndpointFixture, thread: uuid::Uuid, days: i32) {
 /// that names no participant: nobody can resume the Run to answer it.
 async fn orphaned_question(app: &EndpointFixture, thread: uuid::Uuid, run: uuid::Uuid) {
 	let pool = app.runtime.store.pool.fixture_driver();
-	let mut tx = pool.begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+	let mut tx = begin_fixture_deployment(pool).await.unwrap();
 	sqlx::query(
 		"INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key)
          SELECT $1, tenant, id, $2, 'QUESTION', 'Which edition?', $3 FROM threads WHERE id = $4",
@@ -2328,9 +2355,7 @@ async fn direct_threads_are_archived_and_deleted_on_the_same_horizons(
 		.await
 		.unwrap();
 	set_closed_days_ago(&app, shortened.id, 32).await;
-	let mut tx = store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(store.pool.fixture_driver())
 		.await
 		.unwrap();
 	sqlx::query(

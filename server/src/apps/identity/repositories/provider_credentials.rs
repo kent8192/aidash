@@ -9,6 +9,7 @@ use super::super::{
 	},
 	services::secret_authority::Authority,
 };
+use super::run_scoped;
 use aidash_application::{
 	Error, Result,
 	provider_credentials::{Claim, ClaimOutcome, Repository},
@@ -47,27 +48,6 @@ fn contract(row: Record) -> Result<ProviderCredential> {
 }
 fn binding(row: BindingRecord) -> Result<Binding> {
 	Ok(serde_json::from_value(serde_json::to_value(row)?)?)
-}
-async fn run_scoped<T: Send + 'static>(
-	pool: &crate::database::native::Pool,
-	scope: aidash_application::tenancy::TenancyScope,
-	work: impl for<'t> FnOnce(
-		&'t mut crate::database::native::Transaction,
-	) -> futures_util::future::BoxFuture<'t, crate::Result<T>>
-	+ Send
-	+ 'static,
-) -> Result<T> {
-	let pool = pool.clone();
-	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-		Box::pin(async move {
-			pool.scoped_boxed(outside, &scope, move |tx, _within| work(tx))
-				.await
-		})
-	})
-	.await
-	.map_err(|error| crate::Error::Conflict(error.to_string()))?;
-	output.apply_refusal_note();
-	output.value.map_err(Into::into)
 }
 async fn lock_claim(
 	tx: &mut dyn TransactionExecutor,

@@ -392,6 +392,7 @@ async fn addressed_participant_question_keeps_conducted_card_thread_across_membe
 					title: "Member A",
 					scratch_space_id: space,
 					created_by: "alice",
+					completion_review: None,
 				},
 			)
 			.await
@@ -407,6 +408,7 @@ async fn addressed_participant_question_keeps_conducted_card_thread_across_membe
 					title: "Member B",
 					scratch_space_id: space,
 					created_by: "alice",
+					completion_review: None,
 				},
 			)
 			.await

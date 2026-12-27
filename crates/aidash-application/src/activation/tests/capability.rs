@@ -51,7 +51,9 @@ fn wrote_nothing(repository: &Repository) -> bool {
 #[case::wait_continuation(PersistedCapability::WaitContinuation)]
 #[case::unassigned_abandonment(PersistedCapability::UnassignedAbandonment)]
 #[case::conductor_requests(PersistedCapability::ConductorRequests)]
+#[case::main_inference(PersistedCapability::MainInference)]
 #[case::public_skill_rendering(PersistedCapability::PublicSkillRendering)]
+#[case::completion_review_wait(PersistedCapability::CompletionReviewWait)]
 #[tokio::test]
 async fn an_old_worker_leaves_a_gated_run_untouched_until_a_capable_one_claims_it(
 	repository: Repository,

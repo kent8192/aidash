@@ -507,6 +507,7 @@ impl Cells {
 		Ok(())
 	}
 
+	#[cfg(test)]
 	pub(crate) async fn work(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -1559,9 +1560,16 @@ mod tests {
 		// 3. goal_judge_model
 		{
 			let mut tx = home.begin_in(&scope).await;
-			goal_judge::set(&mut *tx, tenant, Some(&model_ref))
-				.await
-				.unwrap();
+			goal_judge::set(
+				&mut *tx,
+				tenant,
+				&aidash_domain::goal::GoalJudgePolicy {
+					models: vec![model_ref.clone()],
+					require_distinct_judge_family: true,
+				},
+			)
+			.await
+			.unwrap();
 			tx.commit().await.unwrap();
 		}
 		let rev = read_home_rev().await;
@@ -1574,8 +1582,11 @@ mod tests {
 		{
 			let mut tx = second.begin_in(&scope).await;
 			assert_eq!(
-				goal_judge::read(&mut *tx, tenant).await.unwrap(),
-				Some(model_ref.clone())
+				goal_judge::read_policy(&mut *tx, tenant).await.unwrap(),
+				aidash_domain::goal::GoalJudgePolicy {
+					models: vec![model_ref.clone()],
+					require_distinct_judge_family: true
+				}
 			);
 			tx.commit().await.unwrap();
 		}
@@ -1874,9 +1885,16 @@ mod tests {
 			}
 			{
 				let mut tx = second_db.begin_in(&scope).await;
-				goal_judge::set(&mut *tx, tenant, Some(&model_ref))
-					.await
-					.unwrap();
+				goal_judge::set(
+					&mut *tx,
+					tenant,
+					&aidash_domain::goal::GoalJudgePolicy {
+						models: vec![model_ref.clone()],
+						require_distinct_judge_family: true,
+					},
+				)
+				.await
+				.unwrap();
 				tx.commit().await.unwrap();
 			}
 			{
@@ -1976,8 +1994,11 @@ mod tests {
 				Some("Asia/Tokyo")
 			);
 			assert_eq!(
-				goal_judge::read(&mut *tx, tenant).await.unwrap(),
-				Some(model_ref.clone())
+				goal_judge::read_policy(&mut *tx, tenant).await.unwrap(),
+				aidash_domain::goal::GoalJudgePolicy {
+					models: vec![model_ref.clone()],
+					require_distinct_judge_family: true
+				}
 			);
 			assert_eq!(
 				conductor_model::read(&mut *tx, tenant).await.unwrap(),

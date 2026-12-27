@@ -24,6 +24,12 @@ use crate::{Result, config::openapi::Contracts};
 use reinhardt::rest::openapi::OpenApiSchema;
 
 pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) -> Result<()> {
+	contracts.response::<_, Vec<aidash_domain::threads::kanban::PendingCompletionReview>>(
+		document,
+		views::management::completion_reviews,
+		200,
+		"application/json",
+	)?;
 	contracts.response::<_, aidash_domain::threads::kanban::Board>(
 		document,
 		views::management::kanban,
@@ -522,6 +528,12 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		document,
 		views::management::task_create,
 		200,
+		"application/json",
+	)?;
+	contracts.response::<_, super::management::TaskCreateError>(
+		document,
+		views::management::task_create,
+		400,
 		"application/json",
 	)?;
 	contracts.request::<_, NewTask>(document, views::management::task_create)?;

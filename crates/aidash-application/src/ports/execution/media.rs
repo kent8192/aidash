@@ -51,6 +51,13 @@ pub struct OpenedMedia {
 	pub _guard: Option<Box<dyn Send + Sync>>,
 }
 
+/// The direct Home stopped serving a selected attachment while preparing
+/// a request. No request bytes have left the worker. Resolve the selections
+/// again so the model can be told which attachment is unavailable.
+#[derive(Debug, thiserror::Error)]
+#[error("remote Thread Attachment became unavailable before dispatch")]
+pub struct RemoteAttachmentChanged;
+
 /// Reopens [`MediaHandle`]s at HTTP dispatch and on retry after rechecking authority (ADR 0246).
 #[async_trait]
 pub trait MediaOpener: Send + Sync {
