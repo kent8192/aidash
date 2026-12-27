@@ -1036,3 +1036,62 @@ async fn capacity_routes_describe_live_pods_and_lease_routes_are_gone() {
 		}
 	}
 }
+
+#[tokio::test]
+async fn locked_space_transfer_only_streams_on_demand_before_claim_task() {
+	use sha2::{Digest, Sha256};
+	let blob = vec![7u8; (2 << 20) + 5];
+	let digest = hex::encode(Sha256::digest(&blob));
+	let manifest = serde_json::to_vec(&json!({"input":digest})).unwrap();
+	let version = hex::encode(Sha256::digest(&manifest));
+	for (decision, accepted, send) in [
+		("hit\n", true, false),
+		("send\n", true, true),
+		("unknown\n", false, false),
+		("sen", false, false),
+		("", false, false),
+	] {
+		let root = tempfile::tempdir().unwrap();
+		let cluster = Cluster::default();
+		*cluster.cache_decision.lock().unwrap() = decision.into();
+		let server = Server::start(&cluster, root.path()).await;
+		let mut case = request("pod_ensure");
+		let placement = &mut case["body"]["placement"];
+		let dir = root
+			.path()
+			.join("task-pods/base-transfer")
+			.join(placement["scratch_space_id"].as_str().unwrap());
+		fs::create_dir_all(&dir).unwrap();
+		fs::write(dir.join(&version), &manifest).unwrap();
+		fs::write(dir.join(&digest), &blob).unwrap();
+		placement["base_manifest"] = json!(version);
+		placement["manifest_bytes"] = json!(manifest.len());
+		let (status, answer) = timeout(Duration::from_secs(10), self::send(&server, &case))
+			.await
+			.expect("blocked cache stream");
+		assert_eq!(status == 200, accepted, "{decision}: {answer}");
+		assert_eq!(
+			cluster
+				.commands
+				.lock()
+				.unwrap()
+				.iter()
+				.any(|cmd| cmd.iter().any(|s| s == "claim-task")),
+			accepted,
+			"{decision}"
+		);
+		let body = cluster
+			.cache_body
+			.lock()
+			.unwrap()
+			.take()
+			.expect("cache exchange");
+		if send {
+			assert_eq!(&body[..8], &(blob.len() as u64).to_be_bytes());
+			assert_eq!(&body[8..], blob.as_slice());
+		} else {
+			assert!(body.is_empty(), "{decision}");
+		}
+		server.shutdown().await;
+	}
+}
