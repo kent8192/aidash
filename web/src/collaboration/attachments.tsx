@@ -328,9 +328,7 @@ export function ChannelFiles({
                   key={file.id}
                   aria-current={selected ? "true" : undefined}
                   className={
-                    selected
-                      ? "min-w-0 rounded-md ring-2 ring-ring"
-                      : "min-w-0"
+                    selected ? "min-w-0 rounded-md ring-2 ring-ring" : "min-w-0"
                   }
                 >
                   <AttachmentCard thread={thread} attachment={file} />
