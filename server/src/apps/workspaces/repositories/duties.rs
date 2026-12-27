@@ -158,6 +158,49 @@ fn write(row: &mut DutyRecord, duty: &Duty) -> Result<()> {
 	Ok(())
 }
 
+/// Binds a new Duty to the app Placement it was created from.
+pub(crate) async fn bind_placement(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	(duty, placement): (Uuid, Uuid),
+) -> Result<()> {
+	let mut row = placed_record(&mut *tx, tenant, duty)
+		.await?
+		.ok_or_else(|| Error::NotFound(format!("duty {duty}")))?;
+	row.app_placement_id = Some(placement);
+	DutyRecord::objects()
+		.save_with_executor(tx, &row)
+		.await
+		.map_err(framework)?;
+	Ok(())
+}
+
+/// The app Placement a Duty was created from, if it was.
+pub(crate) async fn placement_of(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+) -> Result<Option<Uuid>> {
+	Ok(placed_record(tx, tenant, duty)
+		.await?
+		.ok_or_else(|| Error::NotFound(format!("duty {duty}")))?
+		.app_placement_id)
+}
+
+async fn placed_record(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+) -> Result<Option<DutyRecord>> {
+	Ok(DutyRecord::objects()
+		.filter(DutyRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyRecord::field_id().eq(duty))
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop())
+}
+
 pub(crate) async fn insert(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -204,6 +247,7 @@ pub(crate) async fn insert(
 		.router_tool(None)
 		.watcher_tool(None)
 		.allowed_script_tools(reinhardt::db::orm::Json(Value::Array(vec![])))
+		.app_placement_id(None)
 		.finish();
 	write(&mut row, duty)?;
 	DutyRecord::objects()
@@ -970,7 +1014,11 @@ pub(crate) struct Ended {
 }
 
 /// Started ticks whose Tasks have ended, across Tenants.
-pub(crate) async fn ended(pool: &Pool, limit: u64) -> Result<Vec<Ended>> {
+pub(crate) async fn ended(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	limit: u64,
+) -> Result<Vec<Ended>> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
 	let rows: Vec<TickTask> = native::query_as(
 		&tick_tasks()
@@ -983,7 +1031,7 @@ pub(crate) async fn ended(pool: &Pool, limit: u64) -> Result<Vec<Ended>> {
 			.to_string(PostgresQueryBuilder),
 	)
 	.columns(&TICK_TASK)
-	.fetch_all(pool.in_scope(&scope))
+	.fetch_all(pool.in_scope_with(outside, &scope))
 	.await?;
 	Ok(rows
 		.into_iter()
@@ -1044,6 +1092,7 @@ pub(crate) async fn settle_tick(
 /// id)` a previous page ended at. Each is claimed again, with `SKIP LOCKED`,
 /// in its Requester's own transaction.
 pub(crate) async fn due(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	now: DateTime<Utc>,
 	after: Option<(DateTime<Utc>, Uuid)>,
@@ -1052,7 +1101,7 @@ pub(crate) async fn due(
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
 	let rows: Vec<(String, Uuid, DateTime<Utc>)> = native::query_as(&due_query(now, after, limit))
 		.columns(&["tenant", "id", "next_fire_at"])
-		.fetch_all(pool.in_scope(&scope))
+		.fetch_all(pool.in_scope_with(outside, &scope))
 		.await?;
 	Ok(rows)
 }

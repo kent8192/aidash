@@ -115,14 +115,17 @@ pub(crate) async fn save_versions(
 		)
 		.await?;
 	}
-	if let Some((watcher, every_seconds)) = definition.watcher_program()
-		&& before.and_then(Definition::watcher_program) != Some((watcher, every_seconds))
+	if let Some((program, watcher)) = definition.watcher_program()
+		&& before
+			.and_then(Definition::watcher_program)
+			.map(|(program, watcher)| (program, watcher.every_seconds))
+			!= Some((program, watcher.every_seconds))
 	{
 		insert_version(
 			tx,
 			tenant,
 			duty.id,
-			(Role::Watcher, watcher, Some(every_seconds)),
+			(Role::Watcher, program, Some(watcher.every_seconds)),
 			(author, now),
 		)
 		.await?;
@@ -322,7 +325,11 @@ pub(crate) struct Ended {
 }
 
 /// Script Tasks that ended and are not yet settled, across Tenants, oldest first.
-pub(crate) async fn ended(pool: &Pool, limit: u64) -> Result<Vec<Ended>> {
+pub(crate) async fn ended(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	limit: u64,
+) -> Result<Vec<Ended>> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
 	let runs = Alias::new("duty_script_runs");
 	let rows: Vec<(String, Uuid, Uuid, String, Option<Uuid>, String)> = native::query_as(
@@ -354,7 +361,7 @@ pub(crate) async fn ended(pool: &Pool, limit: u64) -> Result<Vec<Ended>> {
 			.to_string(PostgresQueryBuilder),
 	)
 	.columns(&["tenant", "task_id", "duty_id", "role", "event_id", "status"])
-	.fetch_all(pool.in_scope(&scope))
+	.fetch_all(pool.in_scope_with(outside, &scope))
 	.await?;
 	rows.into_iter()
 		.map(|(tenant, task, duty, role, event, status)| {
@@ -518,6 +525,7 @@ pub(crate) async fn active_run(
 
 /// Duties whose Watcher is due, across Tenants, oldest first.
 pub(crate) async fn due_watchers(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	now: DateTime<Utc>,
 	limit: u64,
@@ -535,7 +543,7 @@ pub(crate) async fn due_watchers(
 			.to_string(PostgresQueryBuilder),
 	)
 	.columns(&["tenant", "id"])
-	.fetch_all(pool.in_scope(&scope))
+	.fetch_all(pool.in_scope_with(outside, &scope))
 	.await
 }
 

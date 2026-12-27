@@ -6,6 +6,7 @@
 //! - Phase 2 AdvisoryPlacementAdmission fairness between Runs and core_operations
 //! - PostgreSQL EXPLAIN (ANALYZE, FORMAT TEXT) index-usage verification
 use super::*;
+use crate::database::fixture::PoolFixture as _;
 use crate::{
 	apps::execution::{
 		repositories::placement,

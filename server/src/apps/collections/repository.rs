@@ -60,16 +60,18 @@ pub enum CollectionsErrorCode {
 
 impl CollectionsErrorCode {
 	pub const fn as_str(self) -> &'static str {
+		use aidash_domain::app_api::AppApiErrorCode;
 		match self {
-			Self::Forbidden => "FORBIDDEN",
-			Self::NotFound => "NOT_FOUND",
-			Self::VersionConflict => "VERSION_CONFLICT",
-			Self::DuplicateKey => "DUPLICATE_KEY",
-			Self::BrokenReference => "BROKEN_REFERENCE",
-			Self::RuleViolation => "RULE_VIOLATION",
-			Self::QuotaExceeded => "QUOTA_EXCEEDED",
-			Self::Invalid => "INVALID",
+			Self::Forbidden => AppApiErrorCode::Forbidden,
+			Self::NotFound => AppApiErrorCode::NotFound,
+			Self::VersionConflict => AppApiErrorCode::VersionConflict,
+			Self::DuplicateKey => AppApiErrorCode::DuplicateKey,
+			Self::BrokenReference => AppApiErrorCode::BrokenReference,
+			Self::RuleViolation => AppApiErrorCode::RuleViolation,
+			Self::QuotaExceeded => AppApiErrorCode::QuotaExceeded,
+			Self::Invalid => AppApiErrorCode::Invalid,
 		}
+		.as_str()
 	}
 }
 

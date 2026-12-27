@@ -11,13 +11,14 @@ use aidash_domain::{
 use uuid::Uuid;
 
 pub async fn grant(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ExecutionGrantRepository,
 	run: &RunMetadata,
 ) -> Result<Option<ExecutionGrant>> {
-	let grant = repository.grant(run.id).await?;
+	let grant = repository.grant(outside, run.id).await?;
 	if let Some(grant) = &grant {
 		let matched = grant.matches_worker(repository.node_id(), run)
-			|| (repository.is_external_agent_seat(run.id).await?
+			|| (repository.is_external_agent_seat(outside, run.id).await?
 				&& grant.matches_external_worker(repository.node_id(), run));
 		if !matched {
 			return Err(Error::ForbiddenBecause(

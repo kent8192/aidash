@@ -135,7 +135,7 @@ fn draft() -> Draft {
 }
 #[fixture]
 fn entry() -> Entry {
-	serde_json::from_value(json!({"id":"managed","version":"1.0.0","kind":"agent","name":{"en":"Managed agent"},"description":{"en":"Publication fixture"},"config":{"bindings":[],"remove_default":[],"model":{"id":"model","version":"1.0.0"},"instructions":"Follow the fixture request."}})).unwrap()
+	serde_json::from_value(json!({"id":"managed","version":"1.0.0","kind":"agent","name":{"en":"Managed agent"},"description":{"en":"Publication fixture"},"config":{"bindings":[],"remove_default":[],"model":{"id":"model","version":"1.0.0"},"exposure":{"version":"deferred@1"},"instructions":"Follow the fixture request."}})).unwrap()
 }
 struct Repository {
 	definitions: Vec<Entry>,

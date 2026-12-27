@@ -25,7 +25,7 @@ use aidash_domain::{
 		scripts::{self, Program, Role, RouterAction},
 	},
 };
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -142,11 +142,16 @@ fn requester(tenant: &str, duty: &Duty) -> SubjectIdentity {
 	}
 }
 
-async fn load(f: &Federation, tenant: &str, id: Uuid) -> Result<Option<Duty>> {
+async fn load(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	tenant: &str,
+	id: Uuid,
+) -> Result<Option<Duty>> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 	f.store
 		.pool
-		.scoped(&scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			duty_repository::load(&mut **tx, tenant, id, false).await
 		})
 		.await
@@ -160,7 +165,7 @@ pub(crate) async fn run_watchers(
 	f: &Federation,
 	now: DateTime<Utc>,
 ) -> Result<Vec<Uuid>> {
-	let due = match repository::due_watchers(&f.store.pool, now, BATCH).await {
+	let due = match repository::due_watchers(outside, &f.store.pool, now, BATCH).await {
 		Ok(due) => due,
 		Err(error) => {
 			tracing::warn!(%error, "due Watchers could not be read");
@@ -199,7 +204,7 @@ async fn watch(
 	id: Uuid,
 	now: DateTime<Utc>,
 ) -> Result<Option<Uuid>> {
-	let Some(duty) = load(f, tenant, id).await? else {
+	let Some(duty) = load(outside, f, tenant, id).await? else {
 		return Ok(None);
 	};
 	let mut authorized = false;
@@ -213,16 +218,11 @@ async fn watch(
 			let Some(duty) = repository::claim_watcher(lease.tx(), tenant, id, now).await? else {
 				return Ok(None);
 			};
-			let Some((watcher, every_seconds)) = duty.definition.watcher_program() else {
+			let Some((program, watcher)) = duty.definition.watcher_program() else {
 				return Ok(None);
 			};
-			repository::advance_watcher(
-				lease.tx(),
-				tenant,
-				duty.id,
-				Some(now + Duration::seconds(every_seconds)),
-			)
-			.await?;
+			repository::advance_watcher(lease.tx(), tenant, duty.id, watcher.next_after(now)?)
+				.await?;
 			if repository::watching(lease.tx(), tenant, duty.id).await? {
 				return Ok(None);
 			}
@@ -231,7 +231,7 @@ async fn watch(
 				&mut lease,
 				&duty,
 				(Role::Watcher, None),
-				(watcher, None),
+				(program, None),
 				now,
 			)
 			.await
@@ -267,16 +267,10 @@ async fn watcher_failed(
 			let Some(duty) = duty_repository::load(tx, tenant, id, true).await? else {
 				return Ok(());
 			};
-			let Some((_, every_seconds)) = duty.definition.watcher_program() else {
+			let Some((_, watcher)) = duty.definition.watcher_program() else {
 				return Ok(());
 			};
-			repository::advance_watcher(
-				tx,
-				tenant,
-				id,
-				Some(now + Duration::seconds(every_seconds)),
-			)
-			.await?;
+			repository::advance_watcher(tx, tenant, id, watcher.next_after(now)?).await?;
 			let event = script_event(
 				&duty,
 				now,
@@ -366,7 +360,7 @@ pub(crate) async fn settle_all(
 	f: &Federation,
 	now: DateTime<Utc>,
 ) -> Result<usize> {
-	let ended = match repository::ended(&f.store.pool, BATCH).await {
+	let ended = match repository::ended(outside, &f.store.pool, BATCH).await {
 		Ok(ended) => ended,
 		Err(error) => {
 			tracing::warn!(%error, "ended Duty scripts could not be read");
@@ -395,7 +389,7 @@ async fn settle(
 	now: DateTime<Utc>,
 ) -> Result<bool> {
 	let tenant = script.tenant.as_str();
-	let Some(duty) = load(f, tenant, script.duty).await? else {
+	let Some(duty) = load(outside, f, tenant, script.duty).await? else {
 		return Ok(false);
 	};
 	let mut authorized = false;

@@ -8,8 +8,7 @@
 //! held, and a second short transaction checks the Run and the disclosure
 //! again and records the result under the call's idempotency key.
 use super::{repository as db, transfer};
-use crate::apps::execution::repositories::operations::pods::OutsideDone;
-use crate::apps::identity::services::execution::ToolBatchLease;
+use crate::apps::execution::repositories::operations::pods::{self, OutsideDone};
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::{
 	capabilities::pod::files, ports::capabilities::pod_operations::PodContext,
@@ -76,30 +75,77 @@ enum Admission {
 	Answer(Value),
 }
 
+/// `access` ends with the admission and lends its token back for the bytes.
 pub(super) async fn copy(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
-	access: Access,
-	owner: Option<&mut ToolBatchLease>,
+	mut access: crate::database::native::Open<'_, Access>,
 	run: &Run,
 	input: Copy,
 	placed: Option<OutsideDone>,
 ) -> Result<Value> {
+	let tenant = access.identity.tenant.clone();
+	let mut subnode_hold = None;
+	let checked = check(
+		store,
+		&mut access,
+		run,
+		&input,
+		placed.as_ref(),
+		&mut subnode_hold,
+	)
+	.await;
+	let (checked, outside) = access.finish_with(checked).await;
+	if checked.is_err()
+		&& let Some(hold) = subnode_hold.take()
+	{
+		hold.release().await;
+	}
 	let mut phases = Phases {
 		store,
-		access: Some(access),
-		owner,
+		checked: Some(checked),
 		run,
 		input,
 		placed,
-		tenant: String::new(),
-		subnode_hold: None,
+		tenant,
+		subnode_hold,
 	};
 	let result = three_phases(outside, &mut phases).await;
 	if let Some(hold) = phases.subnode_hold.take() {
 		hold.release().await;
 	}
 	result
+}
+
+/// What phase 1 decided in the caller's transaction.
+enum Checked {
+	Admission(Admission),
+	/// Writes to the Task Layer are on hold, so the copy is deferred.
+	Held(aidash_application::CapacityPending),
+}
+
+async fn check(
+	store: &Store,
+	access: &mut Access,
+	run: &Run,
+	input: &Copy,
+	placed: Option<&OutsideDone>,
+	subnode_hold: &mut Option<crate::database::authority_change::InFlightHoldGuard>,
+) -> Result<Checked> {
+	let (admitted, subnode) = match admit(store, access, run, input, placed, false).await? {
+		(Admission::Copy(admitted), subnode) => (admitted, subnode),
+		(answer, _) => return Ok(Checked::Admission(answer)),
+	};
+	let tenant = access.identity.tenant.clone();
+	if let Some(pending) = pods::run_storage_write_hold(store, &tenant, &run.metadata()).await? {
+		return Ok(Checked::Held(pending));
+	}
+	// A copy is a read of the Drive file; the read is recorded before a
+	// byte moves.
+	db::record_reads(access, run, [admitted.entry.id]).await?;
+	if let Some(subnode) = subnode {
+		*subnode_hold = Some(store.pool.in_flight().acquire_subnode(subnode).await?);
+	}
+	Ok(Checked::Admission(Admission::Copy(admitted)))
 }
 
 /// The three phases of a copy, apart so their order can be checked without a
@@ -110,7 +156,10 @@ trait CopyPhases: Send {
 	type Reader: Send;
 	/// Phase 1, in one short transaction: admit the copy and record the read,
 	/// or answer at once (an earlier result, or a refusal).
-	async fn admit(&mut self) -> Result<std::result::Result<Self::Admitted, Value>>;
+	async fn admit(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<std::result::Result<Self::Admitted, Value>>;
 	/// Open the Drive file. Nothing has reached the destination yet.
 	async fn open(
 		&mut self,
@@ -126,7 +175,12 @@ trait CopyPhases: Send {
 	) -> Result<u64>;
 	/// Phase 3, in a second short transaction: admit the copy again and record
 	/// its result.
-	async fn complete(&mut self, admitted: &Self::Admitted, written: u64) -> Result<Value>;
+	async fn complete(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		admitted: &Self::Admitted,
+		written: u64,
+	) -> Result<Value>;
 	/// Where the copy lands.
 	fn destination(&self, admitted: &Self::Admitted) -> String;
 	/// Leave the destination empty.
@@ -141,7 +195,7 @@ async fn three_phases<P: CopyPhases>(
 	outside: &mut aidash_application::OutsideTx,
 	phases: &mut P,
 ) -> Result<Value> {
-	let admitted = match phases.admit().await? {
+	let admitted = match phases.admit(outside).await? {
 		Ok(admitted) => admitted,
 		Err(answer) => return Ok(answer),
 	};
@@ -156,7 +210,7 @@ async fn three_phases<P: CopyPhases>(
 		Err(error) => Err(error),
 	};
 	let completed = match copied {
-		Ok(written) => phases.complete(&admitted, written).await,
+		Ok(written) => phases.complete(outside, &admitted, written).await,
 		Err(error) => Err(error),
 	};
 	// Bytes that were not admitted a second time must not stay readable.
@@ -203,9 +257,8 @@ async fn three_phases<P: CopyPhases>(
 
 struct Phases<'a> {
 	store: &'a Store,
-	/// The caller's access, used and finished by phase 1.
-	access: Option<Access>,
-	owner: Option<&'a mut ToolBatchLease>,
+	/// What the caller's transaction decided, taken by phase 1.
+	checked: Option<Result<Checked>>,
 	run: &'a Run,
 	input: Copy,
 	/// The Task Pod the lease's owner placed for this copy, if it has.
@@ -220,46 +273,24 @@ struct Phases<'a> {
 impl CopyPhases for Phases<'_> {
 	type Admitted = Box<Admitted>;
 	type Reader = aidash_application::ports::blob_store::BlobReader;
-	async fn admit(&mut self) -> Result<std::result::Result<Box<Admitted>, Value>> {
-		let mut access = self.access.take().ok_or(Error::Internal(
+	async fn admit(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<std::result::Result<Box<Admitted>, Value>> {
+		let checked = self.checked.take().ok_or(Error::Internal(
 			"the copy admission was already taken".into(),
-		))?;
-		let (admitted, subnode) = match admit(
-			self.store,
-			&mut access,
-			self.run,
-			&self.input,
-			self.placed.as_ref(),
-			true,
-			false,
-		)
-		.await
-		{
-			Ok((Admission::Copy(admitted), subnode)) => (admitted, subnode),
-			Ok((Admission::Answer(value), _)) => return access.finish(Ok(Err(value))).await,
-			Err(error) => return access.finish(Err(error)).await,
-		};
-		self.tenant = access.identity.tenant.clone();
-		// A copy is a read of the Drive file; the read is recorded before a
-		// byte moves.
-		let recorded = db::record_reads(&mut access, self.run, [admitted.entry.id]).await;
-		if recorded.is_ok()
-			&& let Some(subnode) = subnode
-		{
-			self.subnode_hold = Some(self.store.pool.in_flight().acquire_subnode(subnode).await?);
-		}
-		if let Err(error) = access.finish(recorded).await {
-			if let Some(hold) = self.subnode_hold.take() {
-				hold.release().await;
+		))??;
+		match checked {
+			Checked::Admission(Admission::Copy(admitted)) => Ok(Ok(admitted)),
+			Checked::Admission(Admission::Answer(value)) => Ok(Err(value)),
+			Checked::Held(pending) => {
+				// The wait is reported in transactions of its own. A hold lifted
+				// meanwhile still defers this call.
+				pods::require_writable_storage(outside, self.store, &self.tenant, self.run.task_id)
+					.await?;
+				Err(Error::TaskPodCapacityPending(pending))
 			}
-			return Err(error);
 		}
-		// Only a real transfer releases the step here. The placement handoff
-		// and cached answers return above with the caller's lease intact.
-		if let Some(owner) = self.owner.take() {
-			owner.release().await?;
-		}
-		Ok(Ok(admitted))
 	}
 	async fn open(
 		&mut self,
@@ -295,8 +326,14 @@ impl CopyPhases for Phases<'_> {
 		.await?;
 		whole(written)
 	}
-	async fn complete(&mut self, admitted: &Box<Admitted>, written: u64) -> Result<Value> {
+	async fn complete(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		admitted: &Box<Admitted>,
+		written: u64,
+	) -> Result<Value> {
 		finish(
+			outside,
 			self.store,
 			&self.tenant,
 			self.run,
@@ -324,6 +361,7 @@ impl CopyPhases for Phases<'_> {
 /// now rather than as it was when the copy began.
 #[allow(clippy::too_many_arguments)]
 async fn finish(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	run: &Run,
@@ -333,8 +371,11 @@ async fn finish(
 	written: u64,
 	subnode_fenced: bool,
 ) -> Result<Value> {
-	let current = store.run(&TenancyScope::tenant(tenant)?, run.id).await?;
+	let current = store
+		.run(outside, &TenancyScope::tenant(tenant)?, run.id)
+		.await?;
 	let mut access = crate::apps::identity::services::execution::required_access_for_run(
+		outside,
 		store,
 		&current.metadata(),
 		false,
@@ -391,14 +432,10 @@ async fn admit(
 	run: &Run,
 	input: &Copy,
 	placed: Option<&OutsideDone>,
-	check_storage_hold: bool,
 	subnode_fenced: bool,
 ) -> Result<(Admission, Option<Uuid>)> {
 	use crate::apps::{
-		execution::{
-			capabilities::sessions,
-			repositories::{operations::pods, subnodes},
-		},
+		execution::{capabilities::sessions, repositories::subnodes},
 		workspaces::repositories::scratch,
 	};
 
@@ -520,9 +557,6 @@ async fn admit(
 	if let Some(cached) = sessions::cached_copy(access, input.idempotency_key, &digest).await? {
 		return Ok((Admission::Answer(cached), None));
 	}
-	if check_storage_hold {
-		pods::require_writable_storage(store, &tenant, run.task_id).await?;
-	}
 	Ok((
 		Admission::Copy(Box::new(Admitted {
 			node: drive.node.to_string(),
@@ -582,7 +616,7 @@ async fn complete(
 	subnode_fenced: bool,
 ) -> Result<Value> {
 	use crate::apps::execution::capabilities::sessions;
-	let now = match admit(store, access, run, input, placed, false, subnode_fenced).await? {
+	let now = match admit(store, access, run, input, placed, subnode_fenced).await? {
 		(Admission::Copy(now), _) => now,
 		// Another call with the same key finished first, or the copy would now
 		// disclose the file; the caller empties a refused copy.

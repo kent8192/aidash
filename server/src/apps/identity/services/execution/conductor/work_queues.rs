@@ -6167,6 +6167,7 @@ fn participant_request(mut instruction: String, incoming: &str, replacement: boo
 /// Words of the item, marked because Aidash's notices stand around them.
 fn written(text: &str) -> String {
 	Said {
+		exchange: None,
 		producers: Vec::new(),
 		by: Writer::WorkItem,
 		text: text.to_owned(),
@@ -7530,17 +7531,10 @@ async fn return_item_for_capacity_in_tx(
 ) -> Result<()> {
 	use crate::apps::execution::repositories::task_pods::waits;
 
-	let old_item_task_id = state
-		.runtime
-		.queues
-		.get(queue_name)
-		.and_then(|q| q.state.items.get(item_id))
-		.and_then(|rec| rec.child_task_id);
-
-	let mut tasks_to_clear = vec![trigger_task_id];
-	if let Some(old_id) = old_item_task_id {
-		tasks_to_clear.push(old_id);
-	}
+	let item_task = state.state.queues[queue_name].state.items[item_id]
+		.child_task_id
+		.ok_or_else(|| Error::Conflict("Work Queue capacity return lost its Item Task".into()))?;
+	let mut tasks_to_clear = vec![trigger_task_id, item_task];
 	if let Some(exec) = state
 		.runtime
 		.queues
@@ -7559,40 +7553,21 @@ async fn return_item_for_capacity_in_tx(
 	if state.stream.is_none() {
 		return Err(Error::Internal("Missing Subnode stream".into()));
 	}
-	if let Some(item_task) = old_item_task_id
-		&& state
-			.state
-			.queues
-			.get(queue_name)
-			.and_then(|q| q.state.items.get(item_id))
-			.is_some_and(|rec| {
-				rec.status == QueueItemStatus::Running && rec.child_task_id == Some(item_task)
-			}) {
-		state
-			.change_in(
-				store,
-				&mut **tx,
-				JournalChange::Settled {
-					queue: queue_name.to_owned(),
-					item: item_id.to_owned(),
-					task: item_task,
-					outcome: JournalOutcome::CapacityReturned,
-				},
-				format!("settled:{trigger_task_id}"),
-			)
-			.await?;
-		state.runtime.last_change_at = state.state.last_change_at;
-		emit_queue_gauges(&sync_queue(state, queue_name)?.state);
-	} else if let Some(old_id) = old_item_task_id
-		&& old_id != trigger_task_id
-	{
-		super::journal::effects::apply_effects(
-			&mut **tx,
+	state
+		.change_in(
 			store,
-			&[aidash_domain::topology::journal::Effect::CancelItemTask { task: old_id }],
+			&mut **tx,
+			JournalChange::Settled {
+				queue: queue_name.to_owned(),
+				item: item_id.to_owned(),
+				task: item_task,
+				outcome: JournalOutcome::CapacityReturned,
+			},
+			format!("settled:{trigger_task_id}"),
 		)
 		.await?;
-	}
+	state.runtime.last_change_at = state.state.last_change_at;
+	emit_queue_gauges(&sync_queue(state, queue_name)?.state);
 	if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 		queue_rt.update_progress(item_id, reset_progress_for_capacity_return);
 	}
@@ -7799,6 +7774,23 @@ async fn settle_in_tx_inner(
 		return Ok(());
 	};
 
+	// A returned attempt can still appear in the execution projection
+	// until the next dispatch. A late callback may only affect its own seat.
+	if let Some((_, _, participant)) = &participant_loc
+		&& !state
+			.state
+			.current_attempt(&queue_name, &item_id)
+			.is_some_and(|attempt| {
+				state.state.queues[&queue_name].state.items[&item_id].child_task_id
+					== Some(attempt.item_task)
+					&& attempt
+						.participants
+						.get(participant)
+						.is_some_and(|seat| seat.task == task.id)
+			}) {
+		waits::clear(tx, task.id).await?;
+		return Ok(());
+	}
 	let item_already_terminal = state
 		.runtime
 		.queues
@@ -7826,7 +7818,17 @@ async fn settle_in_tx_inner(
 	// The Task waited out the Pod capacity deadline: its item goes back to the
 	// queue as "capacity" without counting an attempt or tripping the circuit
 	// breaker, and its next dispatch works on a fresh Task (#1503 decision 11).
-	if task.status != TaskStatus::Cancelled && waits::take_returned(tx, task.id).await? {
+	let row = &state.state.queues[&queue_name].state.items[&item_id];
+	let may_return = row.child_task_id.is_some()
+		&& (row.status == QueueItemStatus::Running
+			|| state
+				.state
+				.current_attempt(&queue_name, &item_id)
+				.is_some_and(|a| a.can_return_delivery_capacity(row, Some(task.id))));
+	if task.status != TaskStatus::Cancelled
+		&& waits::take_returned(tx, task.id).await?
+		&& may_return
+	{
 		return_item_for_capacity_in_tx(
 			store,
 			tx,
@@ -9598,7 +9600,7 @@ async fn dispatch_node(
 		));
 	};
 	let metadata = creator.metadata();
-	let open = super::super::DeliveryGuard::begin(f, &metadata);
+	let open = super::super::DeliveryGuard::begin(outside, f, &metadata);
 	let guard = during_pass(evaluating, open).await?;
 	let result = async {
 		let authority = guard
@@ -9730,14 +9732,20 @@ async fn with_pass_access<T>(
 	work: impl for<'a> AsyncFnOnce(&'a mut Access) -> Result<T>,
 ) -> Result<Option<T>> {
 	let metadata = creator.metadata();
+	let Some(grant) = super::super::grant(outside, store, &metadata).await? else {
+		return Ok(None);
+	};
 	Access::scoped_with_setup(
 		outside,
-		async || {
+		async |opening| {
 			during_pass(
 				evaluating,
-				super::super::access_for_card_pass(store, &metadata, root, deadline),
+				super::super::access_for_card_pass(
+					&opening, store, &metadata, grant, root, deadline,
+				),
 			)
 			.await
+			.map(Some)
 		},
 		work,
 	)
@@ -9824,7 +9832,7 @@ async fn subnode_pass_once(
 	evaluate_at: Option<DateTime<Utc>>,
 ) -> Result<Option<(Run, BTreeMap<String, PendingNode>, bool)>> {
 	use crate::apps::execution::models::subnode_journal::batch;
-	let creator_run = match f.store.run(scope, creator_run_id).await {
+	let creator_run = match f.store.run(outside, scope, creator_run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(None),
 		Err(e) => return Err(e),
@@ -9853,6 +9861,7 @@ async fn subnode_pass_once(
 				if state.runtime.stopped.is_some() || state.state.stopped.is_some() {
 					return Ok(BTreeMap::new());
 				}
+				park_blocked_deliveries(&f.store, &mut **access.tx, &mut state).await?;
 				let outbox_changed =
 					outbox::reconcile(access, &f.store, root_thread_id, &mut state).await?;
 				if let Some(now) = evaluate_at {
@@ -9914,7 +9923,7 @@ async fn subnode_pass_once(
 		Ok(Some(dispatches)) => Ok(dispatches),
 		Err(error) => Err(error),
 	};
-	let dispatches = recipient::retire_bindings(&f.store, retire, result).await?;
+	let dispatches = recipient::retire_bindings(outside, &f.store, retire, result).await?;
 	for (queue, change) in changes {
 		emit_scale_change(&queue, change);
 	}
@@ -9941,6 +9950,108 @@ fn active_trees(queue_rt: &WorkQueueRuntime) -> Vec<Uuid> {
 		}
 	}
 	trees
+}
+
+/// Run under the Card lock. A delivery cannot execute another step, even
+/// after Resume. Keep the seat and Task bound until settlement or RunEnded
+/// closes reconciliation. A retry then competes for normal readmission.
+async fn park_blocked_deliveries(
+	store: &Store,
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	state: &mut Saved,
+) -> Result<()> {
+	let policy = outer_edges_policy(store);
+	let mut seats = BTreeMap::new();
+	for (name, q) in &state.state.queues {
+		for (id, row) in &q.state.items {
+			if !policy.may_reconcile_blocked_delivery(row) {
+				continue;
+			}
+			let Some(attempt) = state
+				.state
+				.current_attempt(name, id)
+				.filter(|a| Some(a.item_task) == row.child_task_id && !a.item_task_ended)
+			else {
+				continue;
+			};
+			for (participant, seat) in &attempt.participants {
+				if let Some(run) = seat.run
+					&& !seat.ended && seat.reconciling.is_none()
+					&& attempt
+						.runs
+						.get(&run)
+						.is_some_and(|r| r.task == seat.task && r.is_live())
+				{
+					seats.insert(
+						run,
+						(
+							name.clone(),
+							id.clone(),
+							attempt.attempt,
+							participant.clone(),
+							seat.task,
+						),
+					);
+				}
+			}
+		}
+	}
+	if seats.is_empty() {
+		return Ok(());
+	}
+	// Inspect only durable refusals. A transient wait or an authority pause
+	// must never be mistaken for a blocked outcome.
+	let rows = native::query(
+		&Query::select()
+			.columns([("task_executions", "id"), ("task_executions", "task_id")])
+			.from("task_executions")
+			.inner_join(
+				"run_interventions",
+				Expr::col(("run_interventions", "run_id")).equals(("task_executions", "id")),
+			)
+			.and_where(
+				Expr::col(("task_executions", "id")).is_in(seats.keys().copied().map(Expr::value)),
+			)
+			.and_where(Expr::col(("task_executions", "control")).eq("PAUSED"))
+			.and_where(Expr::col(("task_executions", "phase")).eq("WAITING"))
+			.and_where(Expr::cust(
+				"pending -> 'data' ->> 'reason' = 'failure_delivery'",
+			))
+			.and_where(Expr::col(("run_interventions", "state")).eq("open"))
+			.and_where(Expr::col(("run_interventions", "kind")).eq("repeat_pause"))
+			.order_by(("task_executions", "id"), reinhardt::query::Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut *tx)
+	.await?;
+	for row in rows {
+		let run: Uuid = row.try_get("id")?;
+		let Some((queue, item, attempt, participant, task)) = seats.remove(&run) else {
+			continue;
+		};
+		if row.try_get::<Uuid>("task_id")? != task {
+			continue;
+		}
+		state
+			.change_in(
+				store,
+				tx,
+				JournalChange::ItemReconciliationOpened {
+					queue: queue.clone(),
+					item,
+					attempt,
+					participant,
+					request: run,
+					reason: format!(
+						"Failure delivery blocked. Check the Home Task and team assignment, then Resume Run {run}."
+					),
+				},
+				format!("failure-delivery-hold:{run}"),
+			)
+			.await?;
+		sync_queue(state, &queue)?;
+	}
+	Ok(())
 }
 
 /// Read what a queue's item Task trees did since the previous pass and move its
@@ -10036,6 +10147,7 @@ fn emit_scale_change(queue: &str, change: ScalingChange) {
 /// Card locks are taken only here, never inside a Profile Coordinator change
 /// (ADR 0252 §6). A Run of its own is activated by the change that wakes it.
 pub(crate) async fn drain_external_agent_profile_wakes(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	now: DateTime<Utc>,
 ) -> Result<()> {
@@ -10058,7 +10170,7 @@ pub(crate) async fn drain_external_agent_profile_wakes(
 
 	let mut after = None;
 	loop {
-		let mut tx = f.store.pool.begin(&scope).await?;
+		let mut tx = f.store.pool.begin_with(outside, &scope).await?;
 		let due = external_agent_profiles::due_profiles(tx.as_mut(), now, after, PAGE).await?;
 		tx.commit().await?;
 		let Some((due_at, id, _)) = due.last() else {
@@ -10068,14 +10180,14 @@ pub(crate) async fn drain_external_agent_profile_wakes(
 		for (_, id, tenant) in due {
 			report(
 				id,
-				external_agent_profiles::tick(&f.store, &tenant, id, now).await,
+				external_agent_profiles::tick(outside, &f.store, &tenant, id, now).await,
 			);
 		}
 	}
 
 	let mut after = None;
 	loop {
-		let mut tx = f.store.pool.begin(&scope).await?;
+		let mut tx = f.store.pool.begin_with(outside, &scope).await?;
 		let cards =
 			external_agent_profiles::list_ready_cards(tx.as_mut(), after.as_ref(), PAGE).await?;
 		tx.commit().await?;
@@ -10109,8 +10221,8 @@ async fn drain_card_profile_wakes(
 	use external_agent_profiles::SeenWait;
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 	let creator: Option<Uuid> = {
-		let mut tx = f.store.pool.begin(&scope).await?;
-		let subnode = super::journal::read(&mut *tx, root_thread_id)
+		let mut tx = f.store.pool.begin_with(outside, &scope).await?;
+		let subnode = super::journal::read(&mut **tx, root_thread_id)
 			.await?
 			.and_then(|s| s.subnode);
 		let creator = match subnode {
@@ -10123,7 +10235,7 @@ async fn drain_card_profile_wakes(
 						.and_where(Expr::col("state").eq("active"))
 						.to_string(PostgresQueryBuilder),
 				)
-				.scalar_optional(&mut *tx)
+				.scalar_optional(&mut **tx)
 				.await?
 			}
 			None => None,
@@ -10132,7 +10244,7 @@ async fn drain_card_profile_wakes(
 		creator
 	};
 	let Some(creator_run_id) = creator else {
-		let mut tx = f.store.pool.begin(&scope).await?;
+		let mut tx = f.store.pool.begin_with(outside, &scope).await?;
 		let waits =
 			external_agent_profiles::ready_waits_for_card(tx.as_mut(), tenant, root_thread_id)
 				.await?;
@@ -10141,7 +10253,7 @@ async fn drain_card_profile_wakes(
 		tx.commit().await?;
 		return Ok(());
 	};
-	let creator_run = match f.store.run(&scope, creator_run_id).await {
+	let creator_run = match f.store.run(outside, &scope, creator_run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(()),
 		Err(e) => return Err(e),
@@ -10431,14 +10543,19 @@ pub(crate) async fn evaluation_pass_at(f: &Federation, now: DateTime<Utc>) -> Re
 				evaluate_one(outside, f, &tenant, id, now).await?;
 			}
 			if !more {
-				for (id, tenant, sequence) in
-					Box::pin(outbox::legacy_recovery_cards(&f.store, &scope, &seen_cards)).await?
+				for (id, tenant, sequence) in Box::pin(outbox::legacy_recovery_cards(
+					outside,
+					&f.store,
+					&scope,
+					&seen_cards,
+				))
+				.await?
 				{
 					if evaluate_one(outside, f, &tenant, id, now).await? {
 						outbox::mark_legacy_checked(id, sequence);
 					}
 				}
-				Box::pin(drain_external_agent_profile_wakes(f, now)).await?;
+				Box::pin(drain_external_agent_profile_wakes(outside, f, now)).await?;
 				return Ok(());
 			}
 		}
@@ -10522,6 +10639,7 @@ async fn evaluate_card(
 	// An item that cannot settle must not stop the queue's pilot as well.
 	if gates {
 		Box::pin(pilot::verify_samples(
+			outside,
 			f,
 			&scope,
 			root_thread_id,
@@ -10815,6 +10933,7 @@ mod tests {
 						request_id: "req-1".into(),
 					})],
 					words: vec![aidash_domain::agent_result::Said {
+						exchange: None,
 						producers: Vec::new(),
 						by: aidash_domain::agent_result::Writer::Unrecorded,
 						text: "q1".into(),

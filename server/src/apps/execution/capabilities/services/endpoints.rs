@@ -228,10 +228,7 @@ async fn dispatch_inner(
 	use crate::apps::execution::repositories::{files::RequestPatchClaims, subnodes};
 
 	let key = Uuid::new_v4().to_string();
-	let writes = !matches!(
-		name,
-		"file_read" | "file_search" | "skill_list" | "skill_load" | "skill_read"
-	);
+	let writes = !matches!(name, "file_read" | "file_search");
 	// Work the call runs outside its transaction (a page to draw, a Task Pod
 	// to place, a saved tree to read) is run here with the authority
 	// committed, then the call is made again under a fresh one, which must
@@ -458,7 +455,7 @@ pub(crate) async fn steer(
 			access.require(&run_resource, "run.message").await?;
 			let thread_resource = access.resource("thread", area.thread_id, json!({}));
 			access.require(&thread_resource, "message.create").await?;
-			let limit = f.run_message_limit(&run).await?;
+			let limit = f.message_limit_in(access.tx.as_mut(), &run).await?;
 			let sender = access.identity.subject.clone();
 			check_url_intents(&input.read_pages)?;
 			let tenant = access.identity.tenant.clone();
@@ -501,11 +498,12 @@ pub(crate) async fn steer(
 	let run = f
 		.store
 		.run(
+			outside,
 			&aidash_application::tenancy::TenancyScope::tenant(&tenant)?,
 			result.accepted_run_id,
 		)
 		.await?;
-	if let Err(error) = f.deliver_run_messages(&run).await {
+	if let Err(error) = f.deliver_run_messages(outside, &run).await {
 		tracing::warn!(run_id=%run.id, %error, "steer awaits durable delivery");
 	}
 	f.notify.notify_waiters();
@@ -530,33 +528,6 @@ pub(crate) async fn skill_import(
 			.selected
 			.ok_or_else(|| Error::Invalid(format!("SELECT_SKILL: {}", json!(result.skills))))?,
 	)
-}
-pub(crate) async fn skill_list(
-	outside: &mut OutsideTx,
-	f: Federation,
-	actor: Actor,
-	id: Uuid,
-	input: super::skills::SkillList,
-) -> Result<Envelope> {
-	dispatch(outside, f, actor, id, "skill_list", json!(input)).await
-}
-pub(crate) async fn skill_load(
-	outside: &mut OutsideTx,
-	f: Federation,
-	actor: Actor,
-	id: Uuid,
-	input: super::skills::SkillLoad,
-) -> Result<Envelope> {
-	dispatch(outside, f, actor, id, "skill_load", json!(input)).await
-}
-pub(crate) async fn skill_read(
-	outside: &mut OutsideTx,
-	f: Federation,
-	actor: Actor,
-	id: Uuid,
-	input: super::skills::SkillRead,
-) -> Result<Envelope> {
-	dispatch(outside, f, actor, id, "skill_read", json!(input)).await
 }
 
 /// Checks that `thread` is a live Thread the caller may read, holding
@@ -1021,7 +992,8 @@ pub(crate) async fn reference_create(
 	actor: Actor,
 	input: super::references::FromUpload,
 ) -> Result<super::references::Added> {
-	crate::apps::uploads::views::ensure_assembled(&f, actor.clone(), input.upload_id).await?;
+	crate::apps::uploads::views::ensure_assembled(outside, &f, actor.clone(), input.upload_id)
+		.await?;
 	let planned = with_access(outside, &f, actor.clone(), async |access| {
 		let file = super::references::to_examine(&f.store, access, input.upload_id).await?;
 		Ok(file.map(|file| (access.identity.tenant.clone(), file)))
@@ -1325,6 +1297,7 @@ async fn may_stop(
 		Actor::Subject(identity) => identity.clone(),
 	};
 	let requester = aidash_application::authorization::execution::grant(
+		outside,
 		&crate::bootstrap::execution_grants(&f.store),
 		&run.metadata(),
 	)
@@ -1366,6 +1339,7 @@ pub(crate) async fn live_preview_stop(
 		})
 		.await?;
 	let requester = aidash_application::authorization::execution::grant(
+		outside,
 		&crate::bootstrap::execution_grants(&f.store),
 		&run.metadata(),
 	)
@@ -1434,7 +1408,6 @@ pub(crate) async fn preview_live_ticket(
 	with_access(outside, &f, actor, async |access| {
 		let mut scope = crate::apps::execution::repositories::previews::Scope {
 			access,
-			store: &f.store,
 			domain: preview.map(|preview| preview.domain.as_str()),
 			public_port: preview.and_then(|preview| preview.public_port),
 			origin: &origin,
@@ -1468,7 +1441,6 @@ pub(crate) async fn handover_ticket(
 	let screen = with_access(outside, &f, actor.clone(), async |access| {
 		let mut scope = Scope {
 			access,
-			store: &f.store,
 			domain: preview.map(|preview| preview.domain.as_str()),
 			public_port: preview.and_then(|preview| preview.public_port),
 			origin: &origin,
@@ -1492,7 +1464,6 @@ pub(crate) async fn handover_ticket(
 	with_access(outside, &f, actor, async |access| {
 		let mut scope = Scope {
 			access,
-			store: &f.store,
 			domain: preview.map(|preview| preview.domain.as_str()),
 			public_port: preview.and_then(|preview| preview.public_port),
 			origin: &origin,

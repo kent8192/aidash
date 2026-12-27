@@ -271,6 +271,12 @@ pub async fn register(
 		scope.authorize(&entry).await?;
 	}
 	selectors::pin(scope, &mut entry, node).await?;
+	if tracked && !selectors {
+		scope.assign_id(&mut entry, key).await?;
+		scope.authorize(&entry).await?;
+	}
+	// The caller receives the definition as stored, defaults included.
+	apply_definition_defaults(scope, &mut entry).await;
 	bindings::normalize_agent(
 		&mut bindings::catalog::LookupCatalog {
 			definitions: scope,
@@ -280,12 +286,6 @@ pub async fn register(
 		node,
 	)
 	.await?;
-	if tracked && !selectors {
-		scope.assign_id(&mut entry, key).await?;
-		scope.authorize(&entry).await?;
-	}
-	// The caller receives the definition as stored, defaults included.
-	apply_definition_defaults(scope, &mut entry).await;
 	let inserted = register_definition(scope, validation, &entry, node).await?;
 	if tracked && inserted {
 		scope

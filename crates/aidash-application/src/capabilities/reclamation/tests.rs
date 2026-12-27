@@ -113,16 +113,16 @@ impl ReclamationRepository for Repository {
 		.await;
 		scope.finish(result).await
 	}
-	async fn retained(&self, _: Uuid) -> Result<Vec<Uuid>> {
+	async fn retained(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Vec<Uuid>> {
 		Ok(vec![])
 	}
-	async fn working(&self, _: Uuid) -> Result<Vec<Uuid>> {
+	async fn working(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Vec<Uuid>> {
 		Ok(vec![])
 	}
 	async fn orphans(&self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		Ok(())
 	}
-	async fn expire_previews(&self) -> Result<()> {
+	async fn expire_previews(&self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		self.0.lock().unwrap().calls.push("expire-previews".into());
 		Ok(())
 	}

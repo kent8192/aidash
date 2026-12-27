@@ -13,16 +13,7 @@ impl CoreToolCatalog for Provider {
 		SANDBOXED_GROUPS
 			.iter()
 			.flat_map(|(_, operations)| operations.iter())
-			.chain(
-				[
-					"file_search",
-					"file_read",
-					"skill_list",
-					"skill_load",
-					"skill_read",
-				]
-				.iter(),
-			)
+			.chain(["file_search", "file_read"].iter())
 			.map(|operation| {
 				(
 					operation.to_string(),

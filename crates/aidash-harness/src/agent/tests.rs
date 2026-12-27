@@ -24,7 +24,7 @@ use aidash_domain::provider::{
 };
 use aidash_domain::registry::bindings::{
 	BindingOrigin, DEFAULT_TOOLS, EXPOSURE_TOOLS, Narrowing, QualifiedRef, REQUIRED_TOOLS,
-	ResolvedBinding, ResolvedDefinition, SKILL_ASSET_READ, SKILL_TOOLS,
+	ResolvedBinding, ResolvedDefinition, SKILL_ASSET_READ,
 };
 use aidash_domain::registry::{EntityRef, Entry, rules};
 use aidash_domain::run_input::RunInput;
@@ -352,6 +352,27 @@ struct State {
 	goal_outside_versions: Mutex<VecDeque<Vec<aidash_domain::deliverable::OutsideVersion>>>,
 }
 impl Backend {
+	fn record_human_request(&self, run: &Run, kind: &str, prompt: &str, key: &str) -> HumanRequest {
+		self.record("home.human_request");
+		if self.0.human_key.lock().unwrap().as_deref() == Some(key) {
+			return self.0.human.lock().unwrap().clone().expect("Home request");
+		}
+		let request = HumanRequest {
+			id: Uuid::new_v4(),
+			thread_id: run.thread_id,
+			run_id: run.id,
+			kind: kind.into(),
+			prompt: prompt.into(),
+			response: None,
+			created_at: run.updated_at,
+			answered_by: None,
+			answer_by: None,
+		};
+		*self.0.human.lock().unwrap() = Some(request.clone());
+		*self.0.human_key.lock().unwrap() = Some(key.into());
+		request
+	}
+
 	fn record(&self, name: &'static str) {
 		self.0.calls.lock().unwrap().push(name);
 	}
@@ -510,6 +531,7 @@ fn unexpected(operation: &str) -> ! {
 impl ExecutionStore for Backend {
 	async fn save_gated_wait(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		event: aidash_domain::run_state::RunEventKind,
@@ -525,6 +547,7 @@ impl ExecutionStore for Backend {
 	}
 	async fn conductor_completion_gate(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 	) -> Result<Option<Box<aidash_domain::conductor_wait::ConductorWaitDenial>>> {
 		Ok(self
@@ -563,7 +586,11 @@ impl ExecutionStore for Backend {
 	) -> Result<Option<aidash_application::ports::execution::PlanActivity>> {
 		Ok(self.0.plan_activity.lock().unwrap().clone())
 	}
-	async fn duty_script(&self, _: &Run) -> Result<aidash_domain::duties::scripts::TaskScript> {
+	async fn duty_script(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<aidash_domain::duties::scripts::TaskScript> {
 		Ok(self.0.duty_script.clone())
 	}
 	async fn unfinished_owned_tasks(&self, _: &Run) -> Result<u64> {
@@ -571,7 +598,13 @@ impl ExecutionStore for Backend {
 			self.0.owned_tasks_pending.load(Ordering::Acquire) || self.0.failed_children,
 		))
 	}
-	async fn wait_events(&self, run: &Run, after: i64, filter: &WaitFilter) -> Result<WaitEvents> {
+	async fn wait_events(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		after: i64,
+		filter: &WaitFilter,
+	) -> Result<WaitEvents> {
 		let rows = self.0.workspace_events.lock().unwrap();
 		let upper_bound_gen = run.recovery.wait_continuation.as_ref().map_or_else(
 			|| rows.last().map_or(after, |e| e.generation),
@@ -598,6 +631,7 @@ impl ExecutionStore for Backend {
 	}
 	async fn external_agent_allowance_end(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		operation: Uuid,
 	) -> Result<Option<ExternalAgentSeatHoldState>> {
@@ -620,14 +654,12 @@ impl ExecutionStore for Backend {
 		let request = if let Some(prompt) = prompt {
 			let epoch = run.state.tool()?.response_epoch;
 			Some(
-				ExecutionHome::human_request(
-					self,
+				self.record_human_request(
 					&run,
 					"INFORMATION_REQUEST",
 					prompt,
 					&format!("{}:{epoch}:goal", run.id),
 				)
-				.await?
 				.id,
 			)
 		} else {
@@ -667,6 +699,7 @@ impl ExecutionStore for Backend {
 	}
 	async fn outage_turn(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: Uuid,
 		_: &str,
 		_: chrono::DateTime<chrono::Utc>,
@@ -767,7 +800,13 @@ impl ExecutionStore for Backend {
 		outcomes.push(outcome);
 		Ok(())
 	}
-	async fn emit(&self, thread: Option<Uuid>, kind: &str, data: Value) -> Result<Event> {
+	async fn emit(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		thread: Option<Uuid>,
+		kind: &str,
+		data: Value,
+	) -> Result<Event> {
 		assert!(matches!(kind, "mcp.input_failed" | "execution.recovered"));
 		self.0
 			.emitted
@@ -787,7 +826,11 @@ impl ExecutionStore for Backend {
 			created_at: chrono::Utc::now(),
 		})
 	}
-	async fn run_inputs(&self, run: Uuid) -> Result<Vec<aidash_domain::run_input::RunInput>> {
+	async fn run_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: Uuid,
+	) -> Result<Vec<aidash_domain::run_input::RunInput>> {
 		let _ = run;
 		Ok(self.0.inputs.lock().unwrap().clone())
 	}
@@ -890,6 +933,7 @@ impl ExecutionStore for Backend {
 	}
 	async fn completed_invocation(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		token: Uuid,
 		key: &str,
@@ -1014,7 +1058,11 @@ impl ExecutionStore for Backend {
 		}
 		Ok(())
 	}
-	async fn run_message_has_media(&self, messages: &[Uuid]) -> Result<bool> {
+	async fn run_message_has_media(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		messages: &[Uuid],
+	) -> Result<bool> {
 		let _ = messages;
 		Ok(self.0.human_media_pending)
 	}
@@ -1034,6 +1082,7 @@ impl ExecutionStore for Backend {
 	}
 	async fn context_journal(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		from: u64,
 		through: u64,
@@ -1149,37 +1198,30 @@ impl ExecutionCatalog for Backend {
 impl ExecutionHome for Backend {
 	async fn human_request(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		kind: &str,
 		prompt: &str,
 		key: &str,
 	) -> Result<HumanRequest> {
-		self.record("home.human_request");
-		if self.0.human_key.lock().unwrap().as_deref() == Some(key) {
-			return Ok(self.0.human.lock().unwrap().clone().expect("Home request"));
-		}
-		let request = HumanRequest {
-			id: Uuid::new_v4(),
-			thread_id: run.thread_id,
-			run_id: run.id,
-			kind: kind.into(),
-			prompt: prompt.into(),
-			response: None,
-			created_at: run.updated_at,
-			answered_by: None,
-			answer_by: None,
-		};
-		*self.0.human.lock().unwrap() = Some(request.clone());
-		*self.0.human_key.lock().unwrap() = Some(key.into());
-		Ok(request)
+		Ok(self.record_human_request(run, kind, prompt, key))
 	}
-	async fn human_request_by_id(&self, id: Uuid) -> Result<HumanRequest> {
+	async fn human_request_by_id(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<HumanRequest> {
 		self.record("home.human_read");
 		let request = self.0.human.lock().unwrap().clone().expect("Home request");
 		assert_eq!(request.id, id);
 		Ok(request)
 	}
-	async fn close_human_request(&self, id: Uuid, response: Value) -> Result<HumanRequest> {
+	async fn close_human_request(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		id: Uuid,
+		response: Value,
+	) -> Result<HumanRequest> {
 		self.record("home.human_close");
 		let mut human = self.0.human.lock().unwrap();
 		let request = human.as_mut().expect("Home request");
@@ -1195,7 +1237,10 @@ impl ExecutionHome for Backend {
 		request.answered_by = Some("system".into());
 		Ok(request.clone())
 	}
-	async fn node_handoff_origin(&self) -> Result<Option<NodeHandoffOrigin>> {
+	async fn node_handoff_origin(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+	) -> Result<Option<NodeHandoffOrigin>> {
 		Ok(self.0.node_handoff_origin.clone())
 	}
 	async fn plan_wake(
@@ -1208,8 +1253,11 @@ impl ExecutionHome for Backend {
 		self.record("home.task");
 		Ok(self.task_value())
 	}
-	async fn task_for_judgment(&self) -> Result<(Task, aidash_domain::goal::scope::GoalRevision)> {
-		let task = self.task().await?;
+	async fn task_for_judgment(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<(Task, aidash_domain::goal::scope::GoalRevision)> {
+		let task = self.task(outside).await?;
 		if *self.0.legacy_judgment_reply.lock().unwrap() {
 			return aidash_application::authorization::commands::effects::remote_judgment_target(
 				json!(task),
@@ -1217,7 +1265,12 @@ impl ExecutionHome for Backend {
 		}
 		Ok((task, *self.0.goal_revision.lock().unwrap()))
 	}
-	async fn claim(&self, task: &Task, agent: &Entry) -> Result<Task> {
+	async fn claim(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		task: &Task,
+		agent: &Entry,
+	) -> Result<Task> {
 		let _ = (task, agent);
 		self.record("home.claim");
 		Ok(self.task_value())
@@ -1469,7 +1522,12 @@ impl ExecutionHome for Backend {
 			.pop_front()
 			.unwrap_or(CompletionReviewDecisionState::Pending))
 	}
-	async fn abandon_unassigned(&self, parent: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+	async fn abandon_unassigned(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		parent: Uuid,
+		ids: &[Uuid],
+	) -> Result<Vec<Uuid>> {
 		let _ = parent;
 		self.record("home.abandon_unassigned");
 		let skipped = self.0.abandon_skipped.lock().unwrap();
@@ -1481,7 +1539,13 @@ impl ExecutionHome for Backend {
 		self.0.abandoned.lock().unwrap().push(abandoned.clone());
 		Ok(abandoned)
 	}
-	async fn report(&self, key: &str, kind: &str, data: Value) -> Result<()> {
+	async fn report(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		key: &str,
+		kind: &str,
+		data: Value,
+	) -> Result<()> {
 		let _ = (key, kind, data);
 		self.record("home.report");
 		Ok(())
@@ -1703,7 +1767,7 @@ impl ExecutionAuthority for Backend {
 		self.record("authority.release");
 		Ok(())
 	}
-	async fn resume(&self) -> Result<()> {
+	async fn resume(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.record("authority.resume");
 		if self.0.deny_resume {
 			Err(Error::ForbiddenBecause(
@@ -1756,15 +1820,17 @@ impl ExecutionAuthority for Backend {
 impl ExecutionEnvironment for Backend {
 	async fn submit_external_agent_seat_job(
 		&self,
-		_: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		request: ExternalAgentSeatJobRequest,
 	) -> Result<ExternalAgentSeatJobStatus> {
 		self.0.seat_jobs.lock().unwrap().push(request);
-		self.poll_external_agent_seat_job(run, Uuid::new_v4()).await
+		self.poll_external_agent_seat_job(outside, run, Uuid::new_v4())
+			.await
 	}
 	async fn poll_external_agent_seat_job(
 		&self,
+		_: &mut aidash_application::OutsideTx,
 		run: &Run,
 		operation_id: Uuid,
 	) -> Result<ExternalAgentSeatJobStatus> {
@@ -1815,6 +1881,7 @@ impl ExecutionEnvironment for Backend {
 	}
 	async fn hydrate_start_l0(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_documents: &[aidash_domain::memory::l0::DeliveredDocument],
 	) -> Result<Value> {
@@ -1828,7 +1895,7 @@ impl ExecutionEnvironment for Backend {
 			deferred_exposure(run)?.is_some(),
 			!self.0.skills.is_empty(),
 			self.home(run).has_local_authority()
-				&& (self.0.skill_tool || self.0.tools.contains(&"skill_list")),
+				&& (self.0.skill_tool || self.0.tools.contains(&"skill_asset_read")),
 		);
 		plan.extend(self.0.extra_context_sources.iter().map(|(phase, key, _)| {
 			PlannedContextSource {
@@ -2019,13 +2086,18 @@ impl ExecutionEnvironment for Backend {
 	}
 	async fn source_revision(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_source: &ContextSourceHandle,
 		run: &Run,
 	) -> Result<Option<i64>> {
 		let _ = run;
 		Ok(*self.0.skill_revision.lock().unwrap())
 	}
-	async fn cache_scope(&self, run: &Run) -> Result<aidash_domain::projection::CacheScope> {
+	async fn cache_scope(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<aidash_domain::projection::CacheScope> {
 		let _ = run;
 		Ok(aidash_domain::projection::CacheScope {
 			tenant: "tenant-a".into(),
@@ -2055,27 +2127,44 @@ impl ExecutionEnvironment for Backend {
 		)
 	}
 
-	async fn run_message_limit(&self, run: &Run) -> Result<usize> {
+	async fn run_message_limit(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<usize> {
 		let _ = run;
 		Ok(16000)
 	}
 	async fn url_intents(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 	) -> Result<Vec<aidash_domain::research::intent::UrlIntent>> {
 		Ok(self.0.url_intents.clone())
 	}
-	async fn deliver_run_messages(&self, run: &Run) -> Result<()> {
+	async fn deliver_run_messages(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<()> {
 		let _ = run;
 		self.record("inputs.deliver");
 		Ok(())
 	}
-	async fn reconcile_run_messages(&self, run: &Run) -> Result<()> {
+	async fn reconcile_run_messages(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<()> {
 		let _ = run;
 		self.record("inputs.reconcile");
 		Ok(())
 	}
-	async fn require_terminal_safe_delivery(&self, run: &Run) -> Result<()> {
+	async fn require_terminal_safe_delivery(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<()> {
 		let _ = run;
 		Ok(())
 	}
@@ -2084,9 +2173,11 @@ impl ExecutionEnvironment for Backend {
 		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		status: TaskStatus,
-	) -> Result<()> {
-		let _ = (run, status);
-		unexpected("ExecutionEnvironment.transition_terminal_run_messages")
+	) -> Result<TaskStatus> {
+		assert!(run.state.failure_delivery());
+		assert_eq!(status, TaskStatus::Failed);
+		self.record("home.transition");
+		Ok(TaskStatus::Completed)
 	}
 	async fn wait_for_inference_interruption(
 		&self,
@@ -2158,6 +2249,7 @@ impl ExecutionEnvironment for Backend {
 	}
 	async fn goal_judge_config(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 	) -> Result<aidash_application::ports::execution::TenantGoalJudgeConfig> {
 		Ok(self.0.goal_judge_config.lock().unwrap().clone())
@@ -2267,7 +2359,7 @@ impl ExecutionVisibility for Backend {
 		self.record("visibility.suspend");
 		Ok(())
 	}
-	async fn resume(&mut self) -> Result<()> {
+	async fn resume(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.record("visibility.resume");
 		if self.0.deny_visibility_resume {
 			Err(Error::Unavailable("visibility resume failed".into()))
@@ -2523,7 +2615,7 @@ impl InferenceReservation for Backend {
 		self.record("reservation.settle");
 		Ok(())
 	}
-	async fn abort(self: Box<Self>) -> Result<()> {
+	async fn abort(self: Box<Self>, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.record("reservation.abort");
 		Ok(())
 	}
@@ -2805,24 +2897,28 @@ fn task_model_effort_reaches_the_provider_configuration(mut fixture: Fixture) {
 #[rstest]
 #[tokio::test]
 async fn refused_tool_call_is_a_model_correctable_result(fixture: Fixture) {
-	let result = Executor::tool_delivery_result(
-		&fixture.backend,
-		&fixture.run,
-		Uuid::nil(),
-		"refused-call",
-		DeliveredTool {
-			name: "task_delegate",
-			arguments: &Value::Null,
-			index: 0,
-			replay_safe: true,
-		},
-		(
-			Err(Error::Refused(
-				"member needs a tool outside the allowance".into(),
-			)),
-			None,
-		),
-	)
+	let result = aidash_application::OutsideTx::test_root(async |outside| {
+		Executor::tool_delivery_result(
+			outside,
+			&fixture.backend,
+			&fixture.run,
+			Uuid::nil(),
+			"refused-call",
+			DeliveredTool {
+				name: "task_delegate",
+				arguments: &Value::Null,
+				index: 0,
+				replay_safe: true,
+			},
+			(
+				Err(Error::Refused(
+					"member needs a tool outside the allowance".into(),
+				)),
+				None,
+			),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let boundary::Outcome::Refused(refused) = result else {
@@ -2852,19 +2948,23 @@ async fn a_typed_refusal_before_the_effect_ends_the_call_and_not_the_run(
 	#[case] error: Error,
 	#[case] reason: &str,
 ) {
-	let result = Executor::tool_delivery_result(
-		&fixture.backend,
-		&fixture.run,
-		Uuid::nil(),
-		"typed-refusal",
-		DeliveredTool {
-			name,
-			arguments: &Value::Null,
-			index: 0,
-			replay_safe: true,
-		},
-		(Err(error), None),
-	)
+	let result = aidash_application::OutsideTx::test_root(async |outside| {
+		Executor::tool_delivery_result(
+			outside,
+			&fixture.backend,
+			&fixture.run,
+			Uuid::nil(),
+			"typed-refusal",
+			DeliveredTool {
+				name,
+				arguments: &Value::Null,
+				index: 0,
+				replay_safe: true,
+			},
+			(Err(error), None),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let boundary::Outcome::Refused(result) = result else {
@@ -2888,19 +2988,23 @@ async fn a_node_that_did_not_answer_before_the_effect_remains_retryable(fixture:
 	};
 	// The call remains pending beyond the five short retries.
 	for count in 1..=6 {
-		let retry = Executor::tool_delivery_result(
-			&fixture.backend,
-			&fixture.run,
-			fixture.backend.0.token,
-			"call",
-			DeliveredTool {
-				name: "task_delegate",
-				arguments: &Value::Null,
-				index: 0,
-				replay_safe: true,
-			},
-			(Err(unreachable()), None),
-		)
+		let retry = aidash_application::OutsideTx::test_root(async |outside| {
+			Executor::tool_delivery_result(
+				outside,
+				&fixture.backend,
+				&fixture.run,
+				fixture.backend.0.token,
+				"call",
+				DeliveredTool {
+					name: "task_delegate",
+					arguments: &Value::Null,
+					index: 0,
+					replay_safe: true,
+				},
+				(Err(unreachable()), None),
+			)
+			.await
+		})
 		.await
 		.unwrap_err();
 		// Assert
@@ -2922,25 +3026,29 @@ async fn a_node_that_did_not_answer_before_the_effect_remains_retryable(fixture:
 async fn a_node_that_did_not_answer_after_the_effect_passes_through_without_a_retry(
 	fixture: Fixture,
 ) {
-	let error = Executor::tool_delivery_result(
-		&fixture.backend,
-		&fixture.run,
-		fixture.backend.0.token,
-		"call",
-		DeliveredTool {
-			name: "task_delegate",
-			arguments: &Value::Null,
-			index: 0,
-			replay_safe: true,
-		},
-		(
-			Err(Error::NodeUnreachable {
-				node: "aidash://other/sibling".into(),
-				after_effect: true,
-			}),
-			None,
-		),
-	)
+	let error = aidash_application::OutsideTx::test_root(async |outside| {
+		Executor::tool_delivery_result(
+			outside,
+			&fixture.backend,
+			&fixture.run,
+			fixture.backend.0.token,
+			"call",
+			DeliveredTool {
+				name: "task_delegate",
+				arguments: &Value::Null,
+				index: 0,
+				replay_safe: true,
+			},
+			(
+				Err(Error::NodeUnreachable {
+					node: "aidash://other/sibling".into(),
+					after_effect: true,
+				}),
+				None,
+			),
+		)
+		.await
+	})
 	.await
 	.unwrap_err();
 	assert!(matches!(
@@ -3111,9 +3219,11 @@ async fn inference_failure_after_outage_wake_gets_its_first_retry(
 	backend
 		.persist(&fixture.run, "fixture.saved", None)
 		.unwrap();
-	crate::recovery::recover(&backend, token, outage, now)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::test_root(async |outside| {
+		crate::recovery::recover(outside, &backend, token, outage, now).await
+	})
+	.await
+	.unwrap();
 	let (_, mut waiting) = last_write(&fixture);
 	let RunState::Waiting(wait) = &waiting.state else {
 		panic!("expected an Outage Wait");
@@ -3142,15 +3252,19 @@ async fn inference_failure_after_outage_wake_gets_its_first_retry(
 	if service == "Decider" {
 		// A Node can fail the visibility check before the Decider wait wakes.
 		for _ in 0..OUTAGE_RETRIES {
-			crate::recovery::recover(
-				&backend,
-				token,
-				ExecutionFailure::NodeUnreachable {
-					node: "aidash://other/sibling".into(),
-					retry: true,
-				},
-				check_at,
-			)
+			aidash_application::OutsideTx::test_root(async |outside| {
+				crate::recovery::recover(
+					outside,
+					&backend,
+					token,
+					ExecutionFailure::NodeUnreachable {
+						node: "aidash://other/sibling".into(),
+						retry: true,
+					},
+					check_at,
+				)
+				.await
+			})
 			.await
 			.unwrap();
 			let (event, saved) = last_write(&fixture);
@@ -3174,12 +3288,16 @@ async fn inference_failure_after_outage_wake_gets_its_first_retry(
 	assert_eq!(resumed.phase(), RunPhase::Thinking);
 	if legacy {
 		// With the original service still down, the old wait keeps its cadence.
-		crate::recovery::recover(
-			&backend,
-			token,
-			ExecutionFailure::ServiceOutage(service.into()),
-			check_at,
-		)
+		aidash_application::OutsideTx::test_root(async |outside| {
+			crate::recovery::recover(
+				outside,
+				&backend,
+				token,
+				ExecutionFailure::ServiceOutage(service.into()),
+				check_at,
+			)
+			.await
+		})
 		.await
 		.unwrap();
 		let (event, waited) = last_write(&fixture);
@@ -3200,16 +3318,20 @@ async fn inference_failure_after_outage_wake_gets_its_first_retry(
 		.unwrap();
 	}
 
-	crate::recovery::recover(
-		&backend,
-		token,
-		ExecutionFailure::Inference {
-			transport: true,
-			status: None,
-			message: "connection reset".into(),
-		},
-		check_at,
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		crate::recovery::recover(
+			outside,
+			&backend,
+			token,
+			ExecutionFailure::Inference {
+				transport: true,
+				status: None,
+				message: "connection reset".into(),
+			},
+			check_at,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let (event, retried) = last_write(&fixture);
@@ -3292,6 +3414,7 @@ async fn outage_safety_net_wake_extends_without_resuming_or_recording_resumed(
 #[case(TaskStatus::Failed, RunPhase::Failed)]
 #[case(TaskStatus::Cancelled, RunPhase::Cancelled)]
 #[case(TaskStatus::Abandoned, RunPhase::Cancelled)]
+#[case(TaskStatus::Running, RunPhase::Completed)]
 #[tokio::test]
 async fn terminal_home_status_is_reconciled_without_another_provider_call(
 	mut fixture: Fixture,
@@ -3300,6 +3423,19 @@ async fn terminal_home_status_is_reconciled_without_another_provider_call(
 ) {
 	// Arrange
 	fixture.backend.0.task.lock().unwrap().status = status;
+	if status == TaskStatus::Running {
+		fixture.run.state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+			target: FailureTarget::Failed,
+			wake_at: fixture.run.updated_at,
+			last_delivery_error: None,
+		}));
+		fixture
+			.run
+			.causes
+			.end(aidash_domain::run_state::TerminalCause::new(
+				aidash_domain::run_state::TerminalKind::HarnessFailure,
+			));
+	}
 	// Act
 	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 		|_| {},
@@ -3318,10 +3454,13 @@ async fn terminal_home_status_is_reconciled_without_another_provider_call(
 	.unwrap();
 	// Assert
 	assert_eq!(fixture.run.phase(), phase);
-	assert_eq!(
-		*fixture.backend.0.calls.lock().unwrap(),
-		["inputs.deliver", "home.task", "save"]
-	);
+	let mut expected = vec!["inputs.deliver", "home.task"];
+	if status == TaskStatus::Running {
+		expected.push("home.transition");
+		assert_eq!(fixture.run.causes.terminal_cause, None);
+	}
+	expected.push("save");
+	assert_eq!(*fixture.backend.0.calls.lock().unwrap(), expected);
 	assert_eq!(fixture.backend.0.writes.lock().unwrap().len(), 1);
 }
 #[rstest]
@@ -4003,7 +4142,7 @@ impl aidash_application::ports::bindings::BindingResolver for Backend {
 			tools.insert(alias.clone(), tool.clone());
 		}
 		if self.0.skill_tool {
-			tools.insert("skill_list".into(), Arc::new(SkillList));
+			tools.insert("skill_asset_read".into(), Arc::new(SkillAssetReader));
 		}
 		Ok(tools)
 	}
@@ -4062,9 +4201,9 @@ impl ExecutionTool for Advertised {
 		unexpected("ExecutionTool.invoke")
 	}
 }
-struct SkillList;
+struct SkillAssetReader;
 #[async_trait]
-impl ExecutionTool for SkillList {
+impl ExecutionTool for SkillAssetReader {
 	fn agent_result(
 		&self,
 		receipt: Value,
@@ -4074,7 +4213,7 @@ impl ExecutionTool for SkillList {
 	}
 	fn specification(&self) -> aidash_domain::provider::ToolSpec {
 		aidash_domain::provider::ToolSpec {
-			name: "skill_list".into(),
+			name: "skill_asset_read".into(),
 			description: "List pinned Skills".into(),
 			parameters: json!({"type":"object","properties":{}}),
 		}
@@ -4082,11 +4221,11 @@ impl ExecutionTool for SkillList {
 	fn contract(&self) -> aidash_domain::tool::ToolContract {
 		aidash_domain::tool::ToolContract::registry(
 			EntityRef {
-				id: "skill_list".into(),
+				id: "skill_asset_read".into(),
 				version: "1.0.0".into(),
 			},
 			&aidash_domain::tool::ToolConfig::Native {
-				operation: "skill_list".into(),
+				operation: "skill_asset_read".into(),
 				allowed_hosts: vec![],
 			},
 		)
@@ -4101,7 +4240,7 @@ impl ExecutionTool for SkillList {
 		_: Value,
 		_: &str,
 	) -> Result<Value> {
-		unexpected("skill_list.invoke")
+		unexpected("skill_asset_read.invoke")
 	}
 }
 struct RecordReader;
@@ -4734,11 +4873,14 @@ async fn long_context_preserves_the_newest_tool_result_when_it_fits(
 	if should_compact {
 		assert_eq!(events(&fixture).last().unwrap(), "context.offloaded");
 		assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 1);
-		let original = fixture
-			.backend
-			.context_journal(fixture.run.id, latest.seq, latest.seq)
-			.await
-			.unwrap();
+		let original = aidash_application::OutsideTx::test_root(async |outside| {
+			fixture
+				.backend
+				.context_journal(outside, fixture.run.id, latest.seq, latest.seq)
+				.await
+		})
+		.await
+		.unwrap();
 		assert_eq!(original, vec![latest]);
 		advance_sources(&mut fixture).await.unwrap();
 	}
@@ -4920,11 +5062,14 @@ async fn summary_stage_reduces_history_and_keeps_the_journal(mut fixture: Fixtur
 	assert!(position("usage.dispatch") < position("summarizer.infer"));
 	assert!(position("summarizer.infer") < position("usage.complete"));
 	// The authoritative journal still holds every original event.
-	let journal = fixture
-		.backend
-		.context_journal(fixture.run.id, 1, u64::MAX >> 1)
-		.await
-		.unwrap();
+	let journal = aidash_application::OutsideTx::test_root(async |outside| {
+		fixture
+			.backend
+			.context_journal(outside, fixture.run.id, 1, u64::MAX >> 1)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_history_preserved(&journal, &originals);
 
 	// Step 2: the adopted projection fits and inference proceeds.
@@ -5460,11 +5605,14 @@ async fn imported_history_is_journaled_whole_before_summary(mut fixture: Fixture
 	);
 	advance_sources(&mut fixture).await.unwrap();
 	assert_history_preserved(&fixture.run.context.history, &originals);
-	let journal = fixture
-		.backend
-		.context_journal(fixture.run.id, 1, u64::MAX >> 1)
-		.await
-		.unwrap();
+	let journal = aidash_application::OutsideTx::test_root(async |outside| {
+		fixture
+			.backend
+			.context_journal(outside, fixture.run.id, 1, u64::MAX >> 1)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_history_preserved(&journal, &originals);
 	let calls = calls(&fixture);
 	assert!(calls.contains(&"journal"));
@@ -6268,7 +6416,11 @@ async fn observation_hints_name_only_the_runs_reader(
 	}
 	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	advance_sources(&mut fixture).await.unwrap();
-	let tools = fixture.backend.tools(&fixture.run).await.unwrap();
+	let tools = aidash_application::OutsideTx::test_root(async |outside| {
+		fixture.backend.tools(outside, &fixture.run).await
+	})
+	.await
+	.unwrap();
 	let result = boundary::Outcome::Receipt(page)
 		.envelope(
 			&Observer,
@@ -6309,13 +6461,17 @@ fn registry_skill(fixture: &mut Fixture) {
 }
 fn direct_skill(fixture: &mut Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
-	state.tools = REQUIRED_TOOLS.iter().chain(SKILL_TOOLS).copied().collect();
+	state.tools = REQUIRED_TOOLS
+		.iter()
+		.chain([&SKILL_ASSET_READ])
+		.copied()
+		.collect();
 	state.local_authority = true;
 	// The shape of `capabilities::skills::context`: metadata per pinned Skill,
 	// followed by SKILL.md for each loaded one.
 	state.skill_context = Some(
 		concat!(
-			"\nPinned Skills (select by UUID and origin; use skill_load):\n",
+			"\nResident Skills:\n",
 			r#"{"skill_id":"00000000-0000-0000-0000-000000000031","name":"release-notes","description":"Draft release notes from merged changes.","origin":"area:00000000-0000-0000-0000-000000000030:.agents/skills/release-notes"}"#,
 			"\n---\nname: release-notes\ndescription: Draft release notes from merged changes.\n---\n# Release notes\nGroup changes by user impact.\n\n",
 			r#"{"skill_id":"00000000-0000-0000-0000-000000000032","name":"triage","description":"Classify incoming issues.","origin":"area:00000000-0000-0000-0000-000000000030:.agents/skills/triage"}"#,
@@ -6381,9 +6537,7 @@ fn run_message_catch_up(fixture: &mut Fixture) {
 		"thread_read",
 		"human_request",
 		"task_outcome",
-		"skill_list",
-		"skill_load",
-		"skill_read"
+		"skill_asset_read",
 	]
 )]
 #[case::run_message_catch_up(
@@ -7383,8 +7537,7 @@ fn alias_of(catalog: &[exposure::Capability], identity: &exposure::CapabilityIde
 }
 /// The `capability_load` result for `alias` against the Run's current state.
 fn load_output(catalog: &[exposure::Capability], run: &Run, alias: &str) -> Value {
-	let digest = &catalog.iter().find(|c| c.alias == alias).unwrap().digest;
-	exposure::load(catalog, &run.context.exposure, alias, digest, run.step).unwrap()
+	exposure::load(catalog, &run.context.exposure, alias, None, run.step).unwrap()
 }
 fn call(id: &str, name: &str, arguments: Value) -> ToolCall {
 	ToolCall {
@@ -8814,11 +8967,7 @@ async fn a_load_exposes_its_capability_only_from_the_next_request(mut fixture: F
 	respond(
 		&mut fixture.run,
 		vec![
-			call(
-				"call-0",
-				"capability_load",
-				json!({"alias":"tool_05","digest":"sha256:fixture"}),
-			),
+			call("call-0", "capability_load", json!({"alias":"tool_05"})),
 			call("call-1", "tool_05", json!({})),
 		],
 	);
@@ -8877,13 +9026,7 @@ async fn an_in_history_load_leaves_the_request_head_and_appends_an_entry(mut fix
 		&mut fixture.run,
 		[("call-0", "tool_05"), ("call-1", skill.as_str())]
 			.iter()
-			.map(|(id, alias)| {
-				call(
-					id,
-					"capability_load",
-					json!({"alias": alias, "digest": "sha256:fixture"}),
-				)
-			})
+			.map(|(id, alias)| call(id, "capability_load", json!({"alias": alias})))
 			.collect(),
 	);
 	// Act: both loads, the step transition, then the next inference.
@@ -8965,7 +9108,7 @@ async fn loads_change_the_next_request_and_skill_bodies_stay_resident_once(mut f
 				call(
 					&format!("call-{index}"),
 					"capability_load",
-					json!({"alias": alias, "digest": "sha256:fixture"}),
+					json!({"alias": alias}),
 				)
 			})
 			.collect(),
@@ -9041,7 +9184,7 @@ async fn replayed_load_and_resumed_run_keep_the_same_exposure(mut fixture: Fixtu
 		vec![call(
 			"call-0",
 			"capability_load",
-			json!({"alias":"tool_05","digest":"sha256:fixture"}),
+			json!({"alias":"tool_05"}),
 		)],
 	);
 	fixture.backend.0.invocations.lock().unwrap().insert(
@@ -9055,6 +9198,7 @@ async fn replayed_load_and_resumed_run_keep_the_same_exposure(mut fixture: Fixtu
 	let (event, saved) = last_write(&fixture);
 	assert_eq!(event, "execution.tool_recorded");
 	assert_eq!(saved.context.exposure, staged);
+	assert!(saved.context.events().any(|event| matches!(event, ContextEvent::Tool { call, result, .. } if call.id == "call-0" && !result.to_string().contains("exposure_update") && !result.to_string().contains(&expected.loaded[0].digest))));
 	// Act: resume from the persisted Run, then infer.
 	fixture.run = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
 	advance_sources(&mut fixture).await.unwrap();
@@ -9618,8 +9762,7 @@ impl ExecutionTool for RefusedEarlyRead {
 #[rstest]
 #[case::thread_read("thread_read", json!({"kind":"message","id":Uuid::new_v4()}))]
 #[case::thread_observe("thread_observe", json!({}))]
-#[case::skill_read("skill_read", json!({"skill":{"id":"testing","version":"1.0.0"},"path":"guide.md"}))]
-#[case::skill_asset_read("skill_asset_read", json!({"alias":"testing","digest":"sha256:fixture","path":"guide.md"}))]
+#[case::skill_asset_read("skill_asset_read", json!({"alias":"testing","path":"guide.md"}))]
 #[case::journal_read("journal_read", json!({"from_seq":1,"through_seq":2}))]
 #[case::journal_search("journal_search", json!({"query":"Correction"}))]
 #[case::capability_search("capability_search", json!({"query":"search"}))]
@@ -9879,7 +10022,7 @@ async fn fitted_thread_read_routes_subnode_and_preserves_unrelated_refusal_witho
 #[rstest]
 #[tokio::test]
 async fn an_early_read_with_a_refusal_note_names_the_stopped_call(mut fixture: Fixture) {
-	let name = "skill_read";
+	let name = "skill_asset_read";
 	Arc::get_mut(&mut fixture.backend.0)
 		.unwrap()
 		.tools_by_alias
@@ -9894,7 +10037,7 @@ async fn an_early_read_with_a_refusal_note_names_the_stopped_call(mut fixture: F
 	let stopped = call(
 		"refused-read",
 		name,
-		json!({"skill":{"id":"testing","version":"1.0.0"},"path":"guide.md"}),
+		json!({"alias":"testing","path":"guide.md"}),
 	);
 	respond(&mut fixture.run, vec![stopped.clone()]);
 	fixture.run.state.tool_mut().unwrap().request_window = 120_000;
@@ -10036,7 +10179,7 @@ async fn skill_asset_reads_fit_the_remaining_request_budget(mut fixture: Fixture
 	);
 	let content = "z".repeat(40_000);
 	*asset.outputs.lock().unwrap() = [json!({
-		"alias": "guide", "path": "guide.md", "digest": "sha256:guide", "offset": 0,
+		"alias": "guide", "path": "guide.md", "offset": 0,
 		"content": content, "next_offset": null, "truncated": false,
 	})]
 	.into();
@@ -10049,7 +10192,7 @@ async fn skill_asset_reads_fit_the_remaining_request_budget(mut fixture: Fixture
 		vec![call(
 			"call-0",
 			SKILL_ASSET_READ,
-			json!({"alias": "guide", "digest": "sha256:guide", "path": "guide.md"}),
+			json!({"alias": "guide", "path": "guide.md"}),
 		)],
 	);
 	let window = 4_000;
@@ -10086,7 +10229,7 @@ async fn a_read_cut_to_fit_is_the_largest_one_that_fits_as_recorded(mut fixture:
 	);
 	let content = "z".repeat(40_000);
 	*asset.outputs.lock().unwrap() = [json!({
-		"alias": "guide", "path": "guide.md", "digest": "sha256:guide", "offset": 0,
+		"alias": "guide", "path": "guide.md", "offset": 0,
 		"content": content, "next_offset": null, "truncated": false,
 	})]
 	.into();
@@ -10099,7 +10242,7 @@ async fn a_read_cut_to_fit_is_the_largest_one_that_fits_as_recorded(mut fixture:
 		vec![call(
 			"call-0",
 			SKILL_ASSET_READ,
-			json!({"alias": "guide", "digest": "sha256:guide", "path": "guide.md"}),
+			json!({"alias": "guide", "path": "guide.md"}),
 		)],
 	);
 	let window = 4_000;
@@ -10358,15 +10501,15 @@ async fn changed_skill_record_revision_reloads_only_the_skill_context(mut canoni
 			.instructions
 			.contains("Pinned Skills: changed")
 	);
-	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 1);
+	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 0);
 
-	// A second load of the same Skill bumps the revision without
+	// Refreshing source metadata can bump the revision without
 	// changing the prompt. The prefix must remain fully protected.
 	*canonical.backend.0.skill_revision.lock().unwrap() = Some(3);
 	canonical.run.step += 1;
 	assert!(advance_sources(&mut canonical).await.is_err());
 	assert_eq!(count(&canonical, "provider.infer"), 3);
-	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 1);
+	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 0);
 }
 
 /// Fixed content that leaves less headroom than the Run-stable quota must
@@ -11464,11 +11607,14 @@ async fn intake_keeps_parallel_results_in_the_journal_before_offloading(mut fixt
 		.save_tool_result(&mut fixture.run, token, 1000, 1, None)
 		.await
 		.unwrap();
-	let saved = fixture
-		.backend
-		.context_journal(fixture.run.id, 1, 3)
-		.await
-		.unwrap();
+	let saved = aidash_application::OutsideTx::test_root(async |outside| {
+		fixture
+			.backend
+			.context_journal(outside, fixture.run.id, 1, 3)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(saved, original);
 	assert!(aidash_domain::context::journal_query::offloaded_any(
 		&fixture.run.context
@@ -11971,6 +12117,9 @@ fn pinned_goal_propose(run: &mut Run, schema_kind: &str, schema: Value) -> Arc<S
 		Some("goal_propose"),
 		BindingOrigin::Explicit,
 	);
+	snapshot
+		.agent
+		.push(json!({"kind":"tool","target":identity,"exposure":"eager"}));
 	snapshot.bindings[0].definition.schema = schema.clone();
 	let mut snapshot = snapshot.snapshot();
 	snapshot.agent.id = ID.into();
@@ -11979,12 +12128,6 @@ fn pinned_goal_propose(run: &mut Run, schema_kind: &str, schema: Value) -> Arc<S
 	definition.identity = snapshot.agent.clone();
 	definition.definition.id = ID.into();
 	definition.definition.version = agent.into();
-	definition
-		.definition
-		.config
-		.as_object_mut()
-		.unwrap()
-		.remove("exposure");
 	run.context.binding_snapshot = Some(Box::new(snapshot));
 	Scripted::bound(
 		&descriptor,

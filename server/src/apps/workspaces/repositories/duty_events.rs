@@ -351,6 +351,40 @@ pub(crate) async fn lock_webhook(
 	.transpose()
 }
 
+/// Which of these triggers are webhooks with a signing secret. A managed secret
+/// publishes its version on the trigger; the others are in the Secret Store.
+pub(crate) async fn issued_webhooks(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	triggers: &[DutyTrigger],
+) -> Result<std::collections::BTreeSet<Uuid>> {
+	let ids: Vec<Uuid> = triggers
+		.iter()
+		.filter(|trigger| matches!(trigger.kind, TriggerKind::Webhook))
+		.map(|trigger| trigger.id)
+		.collect();
+	if ids.is_empty() {
+		return Ok(Default::default());
+	}
+	let mut issued =
+		crate::apps::identity::repositories::secret_store::PostgresStore::issued_webhooks(
+			tx, tenant, &ids,
+		)
+		.await?;
+	issued.extend(
+		DutyTriggerRecord::objects()
+			.filter(DutyTriggerRecord::field_tenant().eq(tenant.to_owned()))
+			.filter(DutyTriggerRecord::field_id().is_in(ids))
+			.all_with_executor(tx)
+			.await
+			.map_err(framework)?
+			.into_iter()
+			.filter(|row| row.webhook_secret_version.is_some())
+			.map(|row| row.id),
+	);
+	Ok(issued)
+}
+
 /// The published secret version of a webhook, or `None` without that webhook.
 pub(crate) async fn webhook_version(
 	tx: &mut dyn TransactionExecutor,
@@ -675,6 +709,27 @@ pub(crate) async fn lock_data_change_subscription_exclusive(
 		vec![data_change_subscription_hash(&key)],
 	)
 	.await
+}
+
+/// [`lock_data_change_subscription_exclusive`] for each `(node, collection_name)`
+/// once, in one order whatever order they come in.
+pub(crate) async fn lock_data_change_subscriptions_exclusive(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	watched: &[(String, &str)],
+) -> Result<()> {
+	let watched: std::collections::BTreeMap<String, &(String, &str)> = watched
+		.iter()
+		.map(|target| {
+			let (node, collection_name) = target;
+			let key = data_change_subscription_lock_key(tenant, node, collection_name);
+			(key, target)
+		})
+		.collect();
+	for (node, collection_name) in watched.into_values() {
+		lock_data_change_subscription_exclusive(&mut *tx, tenant, node, collection_name).await?;
+	}
+	Ok(())
 }
 
 /// Unlocked lookup of a `data_change` trigger's `(node, collection_name)` so
@@ -1305,6 +1360,7 @@ crate::native_record!(PendingDuty {
 /// Pages through Duties that have due `pending` events in `duty_events`,
 /// ordered by each Duty's oldest pending `seq`.
 pub(crate) async fn pending_duties(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	now: DateTime<Utc>,
 	after_seq: Option<i64>,
@@ -1330,7 +1386,7 @@ pub(crate) async fn pending_duties(
 		query.and_having(Func::min(Expr::col("seq").into()).gt(after_seq));
 	}
 	native::query_as(&query.to_string(PostgresQueryBuilder))
-		.fetch_all(pool.in_scope(&scope))
+		.fetch_all(pool.in_scope_with(outside, &scope))
 		.await
 }
 
@@ -1783,6 +1839,7 @@ crate::native_record!(DueDelayedRef {
 
 /// Lists Delayed Events across Tenants whose `deliver_at <= now`, paged on `(deliver_at, id)` (#1656).
 pub(crate) async fn due_delayed_events(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	now: DateTime<Utc>,
 	after: Option<(DateTime<Utc>, Uuid)>,
@@ -1810,7 +1867,7 @@ pub(crate) async fn due_delayed_events(
 	}
 	native::query_as::<DueDelayedRef>(&query.to_string(PostgresQueryBuilder))
 		.columns(&["tenant", "id", "deliver_at"])
-		.fetch_all(pool.in_scope(&scope))
+		.fetch_all(pool.in_scope_with(outside, &scope))
 		.await
 }
 
@@ -2579,6 +2636,7 @@ pub(crate) async fn record_delivery(
 /// Forgets, across Tenants, deliveries older than the retention, at most
 /// `limit` per call. Returns how many went.
 pub(crate) async fn forget_deliveries(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	before: DateTime<Utc>,
 	limit: u64,
@@ -2600,7 +2658,7 @@ pub(crate) async fn forget_deliveries(
 			)
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(pool.in_scope(&scope))
+	.execute(pool.in_scope_with(outside, &scope))
 	.await?;
 	Ok(deleted.rows_affected())
 }
@@ -2629,7 +2687,11 @@ fn booking_ended() -> SimpleExpr {
 
 /// Drops, across Tenants, bookings whose Run ended (#1011): no event can be
 /// delivered to them any more. At most `limit` per call; returns how many.
-pub(crate) async fn forget_ended_bookings(pool: &Pool, limit: u64) -> Result<u64> {
+pub(crate) async fn forget_ended_bookings(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	limit: u64,
+) -> Result<u64> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
 	let deleted = native::query(
 		&Query::delete()
@@ -2647,7 +2709,7 @@ pub(crate) async fn forget_ended_bookings(pool: &Pool, limit: u64) -> Result<u64
 			)
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(pool.in_scope(&scope))
+	.execute(pool.in_scope_with(outside, &scope))
 	.await?;
 	Ok(deleted.rows_affected())
 }
@@ -2959,13 +3021,14 @@ crate::native_record!(WebhookDeletion { tenant, id });
 /// resource succeeds. Lease a bounded batch in one bulk update without holding
 /// locks across per-row queries or external I/O.
 pub(crate) async fn claim_deletions(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	now: DateTime<Utc>,
 ) -> Result<Vec<WebhookDeletion>> {
 	// DutyTicks is a read-only discovery scope. Leasing a cleanup job
 	// requires a writable transaction across Tenants.
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::SecretStoreRecovery);
-	pool.atomic(&scope, async |tx| {
+	pool.atomic_with(outside, &scope, async |tx| {
 		let jobs: Vec<WebhookDeletion> = crate::database::lock_order::queries::query_all_as(
 			&mut *tx,
 			crate::database::lock_order::LockResource::DutyWebhookSecretDeletions,
@@ -2997,7 +3060,11 @@ pub(crate) async fn claim_deletions(
 	.await
 }
 
-pub(crate) async fn finish_deletion(pool: &Pool, job: WebhookDeletion) -> Result<()> {
+pub(crate) async fn finish_deletion(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	job: WebhookDeletion,
+) -> Result<()> {
 	let scope = TenancyScope::tenant(&job.tenant)?;
 	native::query(
 		&Query::delete()
@@ -3006,7 +3073,7 @@ pub(crate) async fn finish_deletion(pool: &Pool, job: WebhookDeletion) -> Result
 			.and_where(Expr::col("id").eq(Expr::value(job.id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(pool.in_scope(&scope))
+	.execute(pool.in_scope_with(outside, &scope))
 	.await?;
 	Ok(())
 }

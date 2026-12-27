@@ -712,8 +712,8 @@ pub struct AttemptParticipant {
 	/// in every item.
 	#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
 	pub held_by_hold_ids: BTreeSet<Uuid>,
-	/// The request about an external Operation with an unknown outcome. The Run
-	/// stays alive and waits for the answer.
+	/// A request about an external Operation, or the Run itself while its
+	/// saved failure awaits delivery. Only that Run can finish its delivery.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub reconciling: Option<Uuid>,
 	#[serde(default)]
@@ -758,6 +758,43 @@ impl AttemptRecord {
 			last_judge_error: None,
 			judge_dispatch_state: None,
 		}
+	}
+
+	/// A capacity return ends the whole attempt. It cannot answer a
+	/// sibling's reconciliation or cancel a seat that can still work.
+	/// The producer also knows which Participant Task hit its Pod deadline.
+	pub fn can_return_delivery_capacity(
+		&self,
+		item: &QueueItemRecord,
+		trigger: Option<Uuid>,
+	) -> bool {
+		if item.child_task_id != Some(self.item_task)
+			|| item.attempts != self.attempt
+			|| self.item_task_ended
+			|| item.status != QueueItemStatus::NeedsReconciliation
+			|| item.keeps_slot
+			|| self.has_working_participant()
+			|| !item.held_by_hold_ids.is_empty()
+			|| item.unreconciled.is_empty()
+		{
+			return false;
+		}
+		let mut triggered = trigger.is_none();
+		for request in &item.unreconciled {
+			let Some(run) = self.runs.get(request).filter(|run| run.is_live()) else {
+				return false;
+			};
+			if !self.participants.values().any(|seat| {
+				!seat.ended
+					&& seat.task == run.task
+					&& seat.run == Some(*request)
+					&& seat.reconciling == seat.run
+			}) {
+				return false;
+			}
+			triggered |= trigger == Some(run.task);
+		}
+		triggered
 	}
 
 	pub fn has_live_runs(&self) -> bool {
@@ -1265,6 +1302,21 @@ pub struct AdmissionPolicy {
 	pub conductor_requests: bool,
 	pub image_hold_recovery: bool,
 	pub journal_outer_edges: bool,
+}
+
+impl AdmissionPolicy {
+	/// The Card Writer owns parking once outer edges are enabled. Even after
+	/// rollback, never bypass an Intervention that retained the slot because
+	/// another writer or an external operation was still live (ADR 0227 §6).
+	pub fn may_reconcile_blocked_delivery(self, item: &QueueItemRecord) -> bool {
+		!self.journal_outer_edges
+			&& item.parked_intervention_id.is_none()
+			&& !item.slot_parked
+			&& matches!(
+				item.status,
+				QueueItemStatus::Running | QueueItemStatus::NeedsReconciliation
+			)
+	}
 }
 
 /// The Topology is the last resolved document in state, or the document

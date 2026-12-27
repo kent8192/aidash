@@ -296,11 +296,14 @@ async fn final_answer_with_provider_activity_becomes_citable_only_after_adoption
 	// The response is accepted, but its text has not crossed the completion gate.
 	advance_sources(&mut fixture).await.unwrap();
 	let epoch = fixture.run.state.tool().unwrap().response_epoch;
-	let before = fixture
-		.backend
-		.context_journal(fixture.run.id, 1, u64::MAX)
-		.await
-		.unwrap();
+	let before = aidash_application::OutsideTx::test_root(async |outside| {
+		fixture
+			.backend
+			.context_journal(outside, fixture.run.id, 1, u64::MAX)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(before.iter().any(|entry| matches!(&entry.event,
 		ContextEvent::Assistant { epoch: saved, text, provider_activity, .. }
 			if *saved == epoch && text.is_empty() && provider_activity.as_slice() == std::slice::from_ref(&activity)
@@ -335,11 +338,14 @@ async fn final_answer_with_provider_activity_becomes_citable_only_after_adoption
 	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 2);
 
 	// Read the immutable Journal, not the model-visible projection.
-	let journal = fixture
-		.backend
-		.context_journal(fixture.run.id, 1, u64::MAX)
-		.await
-		.unwrap();
+	let journal = aidash_application::OutsideTx::test_root(async |outside| {
+		fixture
+			.backend
+			.context_journal(outside, fixture.run.id, 1, u64::MAX)
+			.await
+	})
+	.await
+	.unwrap();
 	let ranges = eligible_ranges(&journal, &Coverage::default());
 	let answers: Vec<_> = journal
 		.iter()

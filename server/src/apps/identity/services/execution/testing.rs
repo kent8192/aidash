@@ -7,6 +7,8 @@ use super::{Access, Error, Federation, Result, conductor};
 use crate::apps::execution::repositories::external_agent_profiles as profiles;
 use crate::apps::identity::services::{identity::SubjectIdentity, interaction};
 use crate::apps::workspaces::repositories::goals;
+use crate::database::fixture::PoolFixture as _;
+use crate::database::test_root;
 use aidash_domain::{
 	Run, Task, TaskModel, Thread, nodes::NodeName, registry::EntityRef, run_state::WaitingState,
 };
@@ -78,18 +80,17 @@ pub async fn start_conducted_handoff(
 			let root = opened
 				.task
 				.ok_or_else(|| Error::NotFound("Conducted Root Task".into()))?;
+			let scope = aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)?;
+			let mut run = f
+				.store
+				.runs(outside, &scope)
+				.await?
+				.into_iter()
+				.find(|run| run.task_id == root.id && run.thread_id == thread.id)
+				.ok_or_else(|| Error::NotFound("Conductor Run".into()))?;
 			let (thread, task, run, agent_task) =
-				Access::scoped(outside, &f.store, identity, async |access| {
+				Access::scoped(outside, &f.store, identity, async move |access| {
 					let task = access.task_read(root.id).await?;
-					let scope =
-						aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)?;
-					let mut run = f
-						.store
-						.runs(&scope)
-						.await?
-						.into_iter()
-						.find(|run| run.task_id == task.id && run.thread_id == thread.id)
-						.ok_or_else(|| Error::NotFound("Conductor Run".into()))?;
 					goals::change(
 						&mut **access.tx,
 						&task,
@@ -186,9 +187,7 @@ pub async fn start_conducted_handoff(
 	// The delegation ran inside the transaction just committed, so read the
 	// Agent's Run in a fresh transaction.
 	let scope = aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)?;
-	let agent_run = f
-		.store
-		.runs(&scope)
+	let agent_run = crate::database::test_root(async |outside| f.store.runs(outside, &scope).await)
 		.await?
 		.into_iter()
 		.find(|candidate| candidate.task_id == agent_task)
@@ -255,7 +254,7 @@ impl super::StepAuthority {
 	) -> Result<T> {
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
-				self.0.take_back().await?;
+				self.0.take_back(outside).await?;
 				let result = work(outside).await;
 				self.0.release().await?;
 				result
@@ -356,7 +355,7 @@ impl super::StepAuthority {
 		key: &str,
 	) -> Result<serde_json::Value> {
 		use crate::apps::execution::models::subnode_journal::batch;
-		let mut call = self.0.call().await?;
+		let mut call = test_root(async |outside| self.0.call(outside).await).await?;
 		let result = batch::scope(async {
 			let lease = call.access_mut()?;
 			crate::authorization::catalog::list_in(lease, &Default::default()).await?;
@@ -388,7 +387,7 @@ impl super::StepAuthority {
 		key: &str,
 	) -> Result<serde_json::Value> {
 		use crate::apps::execution::models::subnode_journal::batch;
-		let mut call = self.0.call().await?;
+		let mut call = test_root(async |outside| self.0.call(outside).await).await?;
 		let result = batch::scope(async {
 			let lease = call.access_mut()?;
 			crate::authorization::catalog::list_in(lease, &Default::default()).await?;
@@ -440,7 +439,7 @@ impl super::StepAuthority {
 		key: &str,
 	) -> Result<serde_json::Value> {
 		use crate::apps::execution::models::subnode_journal::batch;
-		let mut call = self.0.call().await?;
+		let mut call = test_root(async |outside| self.0.call(outside).await).await?;
 		let result = batch::scope(async {
 			let lease = call.access_mut()?;
 			crate::authorization::catalog::list_in(lease, &Default::default()).await?;
@@ -473,7 +472,7 @@ impl super::StepAuthority {
 	/// excluding tool dispatch and receipt persistence.
 	#[doc(hidden)]
 	pub async fn plan_view(&self, _f: &Federation, run: &Run) -> Result<serde_json::Value> {
-		let mut call = self.0.call().await?;
+		let mut call = test_root(async |outside| self.0.call(outside).await).await?;
 		let result = Box::pin(conductor::plan::view(call.access_mut()?, run.thread_id)).await;
 		Ok(serde_json::to_value(call.end(result).await?)?)
 	}
@@ -964,7 +963,7 @@ pub async fn recheck_admitting_run(
 	.ok_or(Error::ForbiddenBecause(
 		aidash_domain::ForbiddenReason::NotGranted,
 	))?;
-	let prepared = parent::describe(f, record).await;
+	let prepared = test_root(async |outside| parent::describe(outside, f, record).await).await;
 	after_describe().await;
 	// The scope ends with an error, so a refusal rolls back as it does in `require`.
 	let mut failure = None;
@@ -995,7 +994,10 @@ pub async fn recheck_admitting_run(
 	.await;
 	if let Some(failure) = failure {
 		if let Some(id) = failure.retire_binding {
-			SubjectIdentity::retire_binding(&f.store.pool, id).await?;
+			test_root(async |outside| {
+				SubjectIdentity::retire_binding(outside, &f.store.pool, id).await
+			})
+			.await?;
 		}
 		return Err(failure.error);
 	}
@@ -1062,7 +1064,7 @@ pub async fn conductor_requests(
 /// sweep included, as the server's loop runs it.
 #[doc(hidden)]
 pub async fn reconcile_pass(f: &Federation) -> Result<()> {
-	conductor::journal::reconcile::reconcile(f).await
+	test_root(async |outside| conductor::journal::reconcile::reconcile(outside, f).await).await
 }
 
 /// Deliver an ordinary team notice to `run`: an input that has nothing to do

@@ -1996,6 +1996,7 @@ async fn legacy_recovery_body(
 		.chain(report.into_iter().map(HostNotice::Completion))
 		.collect(),
 		words: vec![aidash_domain::agent_result::Said {
+			exchange: None,
 			producers: Vec::new(),
 			by: aidash_domain::agent_result::Writer::Agent,
 			text: words,
@@ -2814,6 +2815,7 @@ async fn reconcile_inner(
 /// server start so legacy completed items missing a `run_inputs` row recover on
 /// restart without scanning already-audited Cards on every tick.
 pub(super) async fn legacy_recovery_cards(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
 	already_seen: &HashSet<Uuid>,
@@ -2863,7 +2865,7 @@ pub(super) async fn legacy_recovery_cards(
 		)
 		.to_string(PostgresQueryBuilder);
 	let rows = native::query(&sql)
-		.fetch_all(store.pool.in_scope(scope))
+		.fetch_all(store.pool.in_scope_with(outside, scope))
 		.await?;
 	let cache = legacy_recovery_cache()
 		.lock()
@@ -2888,6 +2890,8 @@ pub(super) async fn legacy_recovery_cards(
 mod tests {
 	use super::super::{WorkQueueRuntime, fixtures, settled};
 	use super::*;
+	use crate::database::fixture::AccessFixture as _;
+	use crate::database::fixture::PoolFixture as _;
 
 	/// A held result as Aidash labels it: the reference, then the words.
 	fn referenced(delivery: Uuid, words: &str) -> NoticeText {
@@ -2896,6 +2900,7 @@ mod tests {
 				aidash_domain::agent_result::TeamNotice::ResultReference { delivery },
 			)],
 			words: vec![aidash_domain::agent_result::Said {
+				exchange: None,
 				producers: Vec::new(),
 				by: aidash_domain::agent_result::Writer::Agent,
 				text: words.into(),
@@ -3228,47 +3233,59 @@ mod tests {
 			let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 			let registry =
 				crate::registry::Registry::new(store.pool.clone(), &store.deployment).unwrap();
-			registry
-				.register(
-					&acme,
-					entry(
-						"model",
-						"model",
-						json!({
-							"provider": "openai_compatible",
-							"model_id": "fixture",
-							"endpoint": "http://127.0.0.1:9999/v1",
-							"context_window": 128000,
-							"provider_max_output_tokens": 4096,
-							"modalities": ["text"],
-							"cost": {}
-						}),
-					),
-				)
-				.await
-				.unwrap();
-			let agent = registry
-				.register(
-					&acme,
-					entry(
-						"agent",
-						"worker",
-						json!({
-							"model": {"id": "model", "version": "1.0.0"},
-							"instructions": "Work",
-							"bindings": [],
-							"remove_default": []
-						}),
-					),
-				)
-				.await
-				.unwrap();
+			crate::database::test_root(async |outside| {
+				registry
+					.register(
+						outside,
+						&acme,
+						entry(
+							"model",
+							"model",
+							json!({
+								"provider": "openai_compatible",
+								"model_id": "fixture",
+								"endpoint": "http://127.0.0.1:9999/v1",
+								"context_window": 128000,
+								"provider_max_output_tokens": 4096,
+								"modalities": ["text"],
+								"cost": {}
+							}),
+						),
+					)
+					.await
+			})
+			.await
+			.unwrap();
+			let agent = crate::database::test_root(async |outside| {
+				registry
+					.register(
+						outside,
+						&acme,
+						entry(
+							"agent",
+							"worker",
+							json!({
+								"model": {"id": "model", "version": "1.0.0"},
+								"instructions": "Work",
+								"bindings": [],
+								"remove_default": []
+							}),
+						),
+					)
+					.await
+			})
+			.await
+			.unwrap();
 			let node = crate::tenant_roots::default_node(&store, "acme").await;
 			let agent_subject = qualified_agent(&node, &agent.id, &agent.version);
 			let authorization = crate::authorization::Authorization {
 				pool: store.pool.clone(),
 			};
-			let current = authorization.snapshot("acme").await.unwrap();
+			let current = crate::database::test_root(async |outside| {
+				authorization.snapshot(outside, "acme").await
+			})
+			.await
+			.unwrap();
 			let mut bundle = serde_json::to_value(&current.bundle).unwrap();
 			bundle["subjects"][&agent_subject] = json!({"kind": "agent", "node": node.node});
 			authorization
@@ -3281,13 +3298,20 @@ mod tests {
 				.await
 				.unwrap();
 
-			let token = authorization
-				.issue_credential("acme", "alice", 3600, "deployment_administrator")
+			let token = crate::database::test_root(async |outside| {
+				authorization
+					.issue_credential(outside, "acme", "alice", 3600, "deployment_administrator")
+					.await
+			})
+			.await
+			.unwrap()
+			.token;
+			let crate::authorization::identity::Actor::Subject(identity) =
+				crate::database::test_root(async |outside| {
+					authorization.authenticate(outside, &token).await
+				})
 				.await
 				.unwrap()
-				.token;
-			let crate::authorization::identity::Actor::Subject(identity) =
-				authorization.authenticate(&token).await.unwrap()
 			else {
 				panic!("expected subject credential");
 			};
@@ -3961,7 +3985,11 @@ mod tests {
 		}
 
 		assert!(reconcile_once(&fx, &mut saved).await);
-		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, run).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(inputs.len(), 2);
 		assert_ne!(
 			sent_message(&saved, "p1", first),
@@ -4256,6 +4284,7 @@ mod tests {
 		message: &aidash_domain::Message,
 		filename: &str,
 		position: i32,
+		exchange: Option<Uuid>,
 	) {
 		native::query(
 			&Query::insert()
@@ -4266,6 +4295,7 @@ mod tests {
 						"tenant",
 						"thread_id",
 						"message_id",
+						"planned_completion",
 						"uploaded_by",
 						"idempotency_key",
 						"filename",
@@ -4282,6 +4312,7 @@ mod tests {
 					Expr::value("acme"),
 					Expr::value(message.thread_id),
 					Expr::value(message.id),
+					Expr::value(exchange),
 					Expr::value(message.sender.clone()),
 					Expr::value(Uuid::new_v4()),
 					Expr::value(filename),
@@ -4298,6 +4329,101 @@ mod tests {
 		.unwrap();
 	}
 
+	/// A queue release can finish an ordinary seat's wait. Exercise the stored
+	/// source, recipient ledger and link copies across a repeat of that release.
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn a_deferred_team_exchange_reaches_its_link_once(#[future] database: DatabaseFixture) {
+		use aidash_domain::{agent_result::DeferredExchange, provenance::Audience};
+
+		let fx = OutboxFixture::new(database.await).await;
+		let thread = fx.create_thread("Earlier sender").await;
+		let (_, author) = fx.seed_member_run(thread, "worker", SeedState::Live).await;
+		let link = fx.create_thread("Collector link").await;
+		let mut saved = empty_saved(collector_topology(), None);
+		let receiver = seat_collector(&fx, &mut saved, SeedState::Live).await;
+		saved.runtime.links.insert("collect_pages".into(), link);
+		saved.stream = Some(crate::apps::execution::models::subnode_journal::Stream {
+			tenant: "acme".into(),
+			node: fx.store.deployment.as_str().into(),
+			card: fx.card_id,
+			subnode: thread,
+		});
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		let source = Message::insert_fixture(
+			&mut *tx,
+			thread,
+			&fx.agent_subject,
+			"Earlier words",
+			"team-file-source:earlier",
+			Some(author),
+		)
+		.await
+		.unwrap();
+		let exchange = Uuid::new_v4();
+		for (position, name) in [(1, "two.txt"), (0, "one.txt")] {
+			attach(&mut *tx, &source, name, position, Some(exchange)).await;
+		}
+		let originals = files::attached(&mut tx, thread, source.id).await.unwrap();
+		let mut text = NoticeText::agent("Earlier words");
+		let NoticeText::Words(words) = &mut text else {
+			panic!("agent text must carry words");
+		};
+		words.exchange = Some(Box::new(DeferredExchange {
+			author,
+			receiver,
+			link,
+			source: source.id,
+			exchange,
+			attachments: originals.iter().map(|file| file.id).collect(),
+		}));
+		tx.commit().await.unwrap();
+
+		let key = format!("{TEAM_NOTICE_PREFIX}release:0");
+		for _ in 0..2 {
+			let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+			let notice = Notice {
+				recipient: Some("collector".into()),
+				messages: vec![text.clone()],
+				pieces: Vec::new(),
+			};
+			teams::deliver_queue_notice(&fx.store, &mut tx, &mut saved, notice, key.clone(), None)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		assert_eq!(run_input_count(&mut *tx, receiver).await, 1);
+		let key = format!("{key}{TEAM_FILE_EXCHANGE_SUFFIX}");
+		let id = Message::keyed_id(link, &key);
+		let (message, publication, _) = Message::published(&mut *tx, id).await.unwrap().unwrap();
+		assert_eq!(publication.producer, Some(author));
+		assert_eq!(publication.audience, Audience::Run(receiver));
+		let copies = files::attached(&mut tx, link, id).await.unwrap();
+		assert_eq!(copies.len(), 2);
+		assert_eq!(copies[0].filename, "one.txt");
+		assert_eq!(copies[1].filename, "two.txt");
+		for (file, original) in copies.iter().zip(originals) {
+			assert_eq!(file.id, ChannelAttachment::exchanged_id(original.id, &key));
+			assert!(message.content.contains(&file.id.to_string()));
+			assert!(message.content.contains(&file.sha256));
+			assert_eq!(
+				RunInput::delivered_input_thread(&mut *tx, receiver, "attachment", file.id)
+					.await
+					.unwrap(),
+				Some(link)
+			);
+			assert_eq!(
+				RunInput::delivered_input_thread(&mut *tx, receiver, "attachment", original.id)
+					.await
+					.unwrap(),
+				None
+			);
+		}
+		tx.rollback().await.unwrap();
+	}
+
 	/// A file that `publisher` sent from `thread`, as [`files::archive`] keeps it.
 	async fn exchange_of(fx: &OutboxFixture, thread: Uuid, publisher: Uuid) -> Exchange {
 		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
@@ -4311,7 +4437,7 @@ mod tests {
 		)
 		.await
 		.unwrap();
-		attach(&mut **access.tx, &source, "report.txt", 0).await;
+		attach(&mut **access.tx, &source, "report.txt", 0, None).await;
 		access.finish(Ok(())).await.unwrap();
 		Exchange {
 			source: source.id,
@@ -4356,7 +4482,10 @@ mod tests {
 		let auth = crate::authorization::Authorization {
 			pool: fx.store.pool.clone(),
 		};
-		let prior = auth.snapshot("acme").await.unwrap();
+		let prior =
+			crate::database::test_root(async |outside| auth.snapshot(outside, "acme").await)
+				.await
+				.unwrap();
 		let mut policy = serde_json::to_value(&prior.bundle).unwrap();
 		policy["policies"].as_array_mut().unwrap().push(json!({
 			"id": "item-b-hidden", "effect": "deny", "subjects": {"ids": [fx.agent_subject]},
@@ -4381,17 +4510,21 @@ mod tests {
 		}
 		merged.assert_held(lost, BLOCKER_DENIED);
 		assert!(
-			fx.store
-				.run_inputs(&fx.scope, merged.run)
-				.await
-				.unwrap()
-				.is_empty()
-		);
-		let reports = fx
-			.store
-			.run_inputs(&fx.scope, merged.conductor)
+			crate::database::test_root(async |outside| fx
+				.store
+				.run_inputs(outside, &fx.scope, merged.run)
+				.await)
 			.await
-			.unwrap();
+			.unwrap()
+			.is_empty()
+		);
+		let reports = crate::database::test_root(async |outside| {
+			fx.store
+				.run_inputs(outside, &fx.scope, merged.conductor)
+				.await
+		})
+		.await
+		.unwrap();
 		assert_eq!(reports.len(), if again { 2 } else { 1 });
 
 		auth.replace(
@@ -4404,7 +4537,11 @@ mod tests {
 		.unwrap();
 		assert!(reconcile_once(&fx, &mut merged.saved).await);
 		assert_ne!(Some(merged.message()), lost);
-		let inputs = fx.store.run_inputs(&fx.scope, merged.run).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, merged.run).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(inputs.len(), 1);
 		for text in ["text of a", "text of b"] {
 			assert_eq!(inputs[0].content.matches(text).count(), 1);
@@ -4430,7 +4567,11 @@ mod tests {
 		let exec = &merged.saved.runtime.queues["pages"].executions["b"];
 		assert!(exec.files.is_empty());
 		assert_eq!(exec.delivered_files["collector"].len(), 1);
-		let inputs = fx.store.run_inputs(&fx.scope, merged.run).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, merged.run).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(inputs.len(), 2);
 		assert!(inputs[1].content.contains("report.txt"));
 		assert!(!reconcile_once(&fx, &mut merged.saved).await);
@@ -4512,7 +4653,11 @@ mod tests {
 		assert!(reconcile_once(&fx, &mut saved).await);
 		assert_ne!(sent_message(&saved, "p1", first), lost);
 		assert_eq!(sent_message(&saved, "p1", second), proved);
-		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, run).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(inputs.len(), 2);
 		assert!(inputs[0].content.contains("report.txt"));
 		assert!(inputs[1].content.contains("page 1 done"));
@@ -4562,7 +4707,7 @@ mod tests {
 		.await
 		.unwrap();
 		for (position, name) in ["one.txt", "two.txt"].into_iter().enumerate() {
-			attach(&mut **access.tx, &source, name, position as i32).await;
+			attach(&mut **access.tx, &source, name, position as i32, None).await;
 		}
 		let originals = files::attached(access.tx.native_mut(), passer_thread, source.id)
 			.await
@@ -4636,7 +4781,11 @@ mod tests {
 			format!("{body}{}", teams::exchange_summary(&copies, |file| file.id))
 		);
 		assert_ne!(message.content, notice.content);
-		let inputs = fx.store.run_inputs(&fx.scope, replacement).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, replacement).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(inputs.len(), 1);
 		assert_eq!(inputs[0].content, message.content);
 		access.finish(Ok(())).await.unwrap();
@@ -4673,11 +4822,13 @@ mod tests {
 		let last = seat_collector(&fx, &mut saved, SeedState::Live).await;
 		assert!(!reconcile_once(&fx, &mut saved).await);
 		assert!(
-			fx.store
-				.run_inputs(&fx.scope, last)
-				.await
-				.unwrap()
-				.is_empty()
+			crate::database::test_root(async |outside| fx
+				.store
+				.run_inputs(outside, &fx.scope, last)
+				.await)
+			.await
+			.unwrap()
+			.is_empty()
 		);
 	}
 
@@ -4719,7 +4870,11 @@ mod tests {
 		let run = seat_collector(&fx, &mut merged.saved, SeedState::Live).await;
 		assert!(reconcile_once(&fx, &mut merged.saved).await);
 		assert!(!reconcile_once(&fx, &mut merged.saved).await);
-		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, run).await
+		})
+		.await
+		.unwrap();
 		if forgotten.is_some() {
 			assert!(inputs.is_empty());
 			let exec = &merged.saved.runtime.queues["pages"].executions["a"];
@@ -4760,7 +4915,11 @@ mod tests {
 		let exec = &merged.saved.runtime.queues["pages"].executions["a"];
 		assert!(exec.held_pieces.is_empty());
 		assert!(!item_has_pending_delivery(exec));
-		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, run).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(inputs.len(), 1);
 		assert!(!reconcile_once(&fx, &mut merged.saved).await);
 	}
@@ -4797,7 +4956,11 @@ mod tests {
 
 		let run = seat_collector(&fx, &mut merged.saved, SeedState::Live).await;
 		assert!(reconcile_once(&fx, &mut merged.saved).await);
-		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, run).await
+		})
+		.await
+		.unwrap();
 		let exec = &merged.saved.runtime.queues["pages"].executions["a"];
 		assert_eq!(blocked_by(exec, BLOCKER_NOT_RESENDABLE), !goes);
 		assert_eq!(exec.pending_notices.is_empty(), goes);
@@ -4875,7 +5038,11 @@ mod tests {
 			&json!({"delivery_ref": id}),
 		)
 		.unwrap();
-		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, run).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(inputs.len(), 2);
 		assert!(inputs[0].content.contains("report.txt"));
 		assert!(inputs[1].content.contains("text of b"));
@@ -4944,17 +5111,21 @@ mod tests {
 		assert_eq!(exec.deliveries[&a].lost_message, Some(lost));
 		assert!(blocked_by(exec, BLOCKER_NOT_RESENDABLE));
 		assert!(
-			fx.store
-				.run_inputs(&fx.scope, run)
-				.await
-				.unwrap()
-				.is_empty()
-		);
-		let reports = fx
-			.store
-			.run_inputs(&fx.scope, merged.conductor)
+			crate::database::test_root(async |outside| fx
+				.store
+				.run_inputs(outside, &fx.scope, run)
+				.await)
 			.await
-			.unwrap();
+			.unwrap()
+			.is_empty()
+		);
+		let reports = crate::database::test_root(async |outside| {
+			fx.store
+				.run_inputs(outside, &fx.scope, merged.conductor)
+				.await
+		})
+		.await
+		.unwrap();
 		assert_eq!(reports.len(), 1);
 		assert!(reports[0].content.contains("\"queue\":\"pages\""));
 	}
@@ -5030,7 +5201,10 @@ mod tests {
 		let auth = crate::authorization::Authorization {
 			pool: fx.store.pool.clone(),
 		};
-		let prior = auth.snapshot("acme").await.unwrap();
+		let prior =
+			crate::database::test_root(async |outside| auth.snapshot(outside, "acme").await)
+				.await
+				.unwrap();
 		let mut policy = serde_json::to_value(&prior.bundle).unwrap();
 		policy["policies"].as_array_mut().unwrap().push(json!({
 			"id": "collector-denied", "effect": "deny", "subjects": {"ids":[fx.agent_subject]},
@@ -5110,7 +5284,11 @@ mod tests {
 			!saved.runtime.queues["pages"].executions["p1"].deliveries[&id].waiting_for_evidence
 		);
 		owner.finish(Ok(())).await.unwrap();
-		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, run).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(inputs.len(), 2);
 		let content = &inputs.last().unwrap().content;
 		assert!(
@@ -5140,15 +5318,20 @@ mod tests {
 			pool: fx.store.pool.clone(),
 		};
 		let mut sender = fx.identity.clone();
-		sender.credential_id = auth
-			.issue_credential("acme", "alice", 3600, "deployment_administrator")
-			.await
-			.unwrap()
-			.credential
-			.id;
-		auth.revoke_credential("acme", fx.identity.credential_id)
-			.await
-			.unwrap();
+		sender.credential_id = crate::database::test_root(async |outside| {
+			auth.issue_credential(outside, "acme", "alice", 3600, "deployment_administrator")
+				.await
+		})
+		.await
+		.unwrap()
+		.credential
+		.id;
+		crate::database::test_root(async |outside| {
+			auth.revoke_credential(outside, "acme", fx.identity.credential_id)
+				.await
+		})
+		.await
+		.unwrap();
 		let mut owner = Access::begin(&fx.store, &sender).await.unwrap();
 		let result = native::borrowed(deliveries::recheck(
 			&mut owner,
@@ -5168,7 +5351,16 @@ mod tests {
 		assert!(
 			saved.runtime.queues["pages"].executions["p1"].deliveries[&id].waiting_for_evidence
 		);
-		assert_eq!(fx.store.run_inputs(&fx.scope, run).await.unwrap().len(), 1);
+		assert_eq!(
+			crate::database::test_root(async |outside| fx
+				.store
+				.run_inputs(outside, &fx.scope, run)
+				.await)
+			.await
+			.unwrap()
+			.len(),
+			1
+		);
 	}
 
 	#[rstest::rstest]
@@ -5227,7 +5419,16 @@ mod tests {
 		))
 		.await;
 		owner.finish(result).await.unwrap();
-		assert_eq!(fx.store.run_inputs(&fx.scope, run).await.unwrap().len(), 2);
+		assert_eq!(
+			crate::database::test_root(async |outside| fx
+				.store
+				.run_inputs(outside, &fx.scope, run)
+				.await)
+			.await
+			.unwrap()
+			.len(),
+			2
+		);
 	}
 
 	#[rstest::rstest]
@@ -5243,7 +5444,10 @@ mod tests {
 		let auth = crate::authorization::Authorization {
 			pool: fx.store.pool.clone(),
 		};
-		let current = auth.snapshot("acme").await.unwrap();
+		let current =
+			crate::database::test_root(async |outside| auth.snapshot(outside, "acme").await)
+				.await
+				.unwrap();
 		let mut policy = serde_json::to_value(&current.bundle).unwrap();
 		policy["policies"].as_array_mut().unwrap().push(json!({
 			"id":"no-collector-events", "effect":"deny", "subjects":{"ids":[fx.agent_subject]},
@@ -5437,7 +5641,16 @@ mod tests {
 			format!("{error:?}").contains("cancelled before completion"),
 			"{error:?}"
 		);
-		assert_eq!(fx.store.run_inputs(&fx.scope, run).await.unwrap().len(), 1);
+		assert_eq!(
+			crate::database::test_root(async |outside| fx
+				.store
+				.run_inputs(outside, &fx.scope, run)
+				.await)
+			.await
+			.unwrap()
+			.len(),
+			1
+		);
 	}
 
 	#[rstest::rstest]
@@ -5490,7 +5703,7 @@ mod tests {
 				},
 			]
 		};
-		let mut holder = fx.store.pool.begin(&fx.scope).await.unwrap();
+		let mut holder = fx.store.pool.begin_elsewhere(&fx.scope).await.unwrap();
 		RunInput::locked_run(&mut *holder, second).await.unwrap();
 		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
 		let mut saved = snapshot();
@@ -5522,11 +5735,13 @@ mod tests {
 		tx.rollback().await.unwrap();
 		for run in [first, second] {
 			assert!(
-				fx.store
-					.run_inputs(&fx.scope, run)
-					.await
-					.unwrap()
-					.is_empty()
+				crate::database::test_root(async |outside| fx
+					.store
+					.run_inputs(outside, &fx.scope, run)
+					.await)
+				.await
+				.unwrap()
+				.is_empty()
 			);
 		}
 
@@ -5578,7 +5793,11 @@ mod tests {
 			.unwrap();
 			tx.commit().await.unwrap();
 		}
-		let inputs = fx.store.run_inputs(&fx.scope, first).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, first).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(inputs.len(), 2);
 		assert_eq!(
 			inputs
@@ -5594,7 +5813,11 @@ mod tests {
 				.count(),
 			1
 		);
-		let inputs = fx.store.run_inputs(&fx.scope, second).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, second).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(inputs.len(), 1);
 		assert!(inputs[0].content.contains("wave one"));
 	}
