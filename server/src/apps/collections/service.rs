@@ -22,7 +22,7 @@ use crate::apps::workspaces::repositories::duty_events as duty_event_repo;
 use crate::apps::workspaces::services::duty_events as duty_event_service;
 use crate::authorization::models::{AdministrationActor, AdministrationEvent};
 use crate::authorization::{access::Access, identity::SubjectIdentity};
-use crate::database::native::Open;
+use crate::database::native::{Open, Opening};
 use crate::federation::Federation;
 use aidash_domain::app_api::{
 	AppCallerScope,
@@ -117,9 +117,9 @@ impl<'a> RecordsCaller<'a> {
 		action: &str,
 	) -> CollectionsResult<(Open<'o, Access>, NodeName)> {
 		let name = NodeName::parse(node)?;
-		let mut access = Open::with(outside, async || match self.scope {
-			Some(scope) => open_app_access(&f.store, self.identity, scope).await,
-			None => begin_app_access(&f.store, self.identity).await,
+		let mut access = Open::with(outside, async |opening| match self.scope {
+			Some(scope) => open_app_access(&opening, &f.store, self.identity, scope).await,
+			None => begin_app_access(&opening, &f.store, self.identity).await,
 		})
 		.await?;
 		let revision = access.snapshot.revision;
@@ -305,20 +305,21 @@ fn build_write_meta(subject: &str, ctx: &CallContext, evidence: Vec<EvidenceRef>
 /// Scoped `aidash_app_` bearer tokens carry `http_session: None` and a nil
 /// `credential_id` because they are short-lived HMAC-signed scopes verified by
 /// `AccessBoundary` rather than rows in `authorization_credentials`. Use
-/// `Access::begin_subject` for those callers so the Tenant policy snapshot is
+/// `Access::open_subject` for those callers so the Tenant policy snapshot is
 /// still locked and `require_live_subject` still fails closed on disabled or
 /// removed subjects.
 ///
 /// This one does not look at the app's approvals. Whatever acts for the app
 /// opens [`open_app_access`].
 pub(crate) async fn begin_app_access(
+	opening: &Opening,
 	store: &crate::store::Store,
 	identity: &SubjectIdentity,
 ) -> crate::Result<Access> {
 	if identity.http_session.is_none() && identity.credential_id.is_nil() {
-		Access::begin_subject(store, &identity.tenant, &identity.subject, false).await
+		Access::open_subject(opening, store, &identity.tenant, &identity.subject, false).await
 	} else {
-		Access::begin(store, identity).await
+		Access::open(opening, store, identity).await
 	}
 }
 
@@ -327,11 +328,12 @@ pub(crate) async fn begin_app_access(
 /// The policy cannot change while this transaction is open, so what it finds
 /// approved stays approved until its reads and writes commit.
 pub(crate) async fn open_app_access(
+	opening: &Opening,
 	store: &crate::store::Store,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
 ) -> crate::Result<Access> {
-	let mut access = begin_app_access(store, identity).await?;
+	let mut access = begin_app_access(opening, store, identity).await?;
 	match reach::confirm(&mut access, scope).await {
 		Ok(()) => Ok(access),
 		Err(error) => access.finish(Err(error)).await,

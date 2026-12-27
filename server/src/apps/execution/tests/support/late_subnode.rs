@@ -6,6 +6,7 @@
 //! The entrance reads the Subnode without a lock, so a call that starts while
 //! the end is uncommitted passes it. The write then waits for the end if, and
 //! only if, it takes the shared Subnode lock first.
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::{domain::Run, federation::Federation, harness::Harness};
 use reinhardt::query::ExprTrait as _;
 use serde_json::{Value, json};

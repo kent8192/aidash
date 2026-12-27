@@ -325,7 +325,11 @@ impl DispatchAttempt {
 		let result = match outside {
 			Some(outside) => self.pool.atomic_with(outside, &scope, work).await,
 			// The one send under a policy lease has no token to open with.
-			None => native::beside("embedding_dispatch", self.pool.atomic(&scope, work)).await,
+			None => {
+				self.pool
+					.atomic_beside("embedding_dispatch", &scope, work)
+					.await
+			}
 		};
 		if result.as_ref().is_err_and(native::is_unconfirmed_disposal) {
 			self.unconfirmed.store(true, Ordering::SeqCst);

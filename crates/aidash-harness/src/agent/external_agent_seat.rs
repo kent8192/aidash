@@ -863,7 +863,7 @@ impl Executor<'_> {
 				));
 			}
 		};
-		let survey = self.survey(run, last.as_ref()).await?;
+		let survey = self.survey(outside, run, last.as_ref()).await?;
 		self.prepare_turn(
 			outside,
 			run,
@@ -1242,7 +1242,9 @@ impl Executor<'_> {
 			Err(Error::Settling) => return Ok(()),
 			Err(Error::UnresolvedChildren) => {
 				if let Some(guard) = step.guard {
-					guard.action("human.request", "run", run.id).await?;
+					guard
+						.action(outside, "human.request", "run", run.id)
+						.await?;
 				}
 				let resume = match turn {
 					Some(turn) => ResumeState::ToolCall(turn.state(run)?),
@@ -1252,7 +1254,7 @@ impl Executor<'_> {
 				let prompt = "Resolve outstanding subtasks and answer to retry seat completion, or cancel the parent Task.";
 				let request = step
 					.home
-					.human_request(run, "INFORMATION_REQUEST", prompt, &request_key)
+					.human_request(outside, run, "INFORMATION_REQUEST", prompt, &request_key)
 					.await?;
 				run.state = RunState::Waiting(Box::new(WaitingState::Human {
 					request_id: request.id,

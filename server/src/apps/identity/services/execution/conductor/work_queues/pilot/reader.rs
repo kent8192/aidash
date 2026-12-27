@@ -292,8 +292,8 @@ impl<'a> ConsumerRunReader<'a> {
 			))?,
 			#[cfg(test)]
 			Authority::Subject(subject) => {
-				native::Open::with(outside, async || {
-					Access::begin(&self.f.store, subject).await
+				native::Open::with(outside, async |opening| {
+					Access::open(&opening, &self.f.store, subject).await
 				})
 				.await?
 			}

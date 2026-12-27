@@ -1403,14 +1403,18 @@ impl aidash_application::preview::AppChangeFeed for AppChanges {
 		}
 		let tenant = aidash_application::tenancy::TenancyScope::tenant(&self.stream.tenant)?;
 		let (stream, position) = (&self.stream, &mut self.position);
-		let mut notices = self
-			.gateway
-			.store
-			.pool
-			.scoped(&tenant, async |tx| {
-				position.look(tx, stream, chrono::Utc::now()).await
-			})
-			.await?;
+		let mut notices = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				self.gateway
+					.store
+					.pool
+					.scoped_with(outside, &tenant, async |tx| {
+						position.look(tx, stream, chrono::Utc::now()).await
+					})
+					.await
+			}),
+		)
+		.await?;
 		if !notices.is_empty() {
 			// This check begins after the changes were read. Whoever lost a Node
 			// before one of them was committed is therefore not told of it.

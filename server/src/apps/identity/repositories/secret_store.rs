@@ -1,6 +1,6 @@
 //! Community Secret Store: independent short transactions and pinned AEAD
 //! reads (ADR 0170, ADR 0234). Every operation opens and closes its own
-//! database transaction via `Pool::scoped` / `Pool::scoped_with` so no
+//! database transaction via `Pool::scoped_with` so no
 //! transaction ever spans an OIDC or provider HTTP call.
 mod crypto;
 use super::super::models::secret_store::{RegisteredKey, Resource, Version};

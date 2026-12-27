@@ -6,7 +6,6 @@
 import { AppApiError } from "../lib/app_api.ts";
 import {
   coerceFieldValue,
-  EMPTY_COLUMN_SENTINEL,
   isPlainObject,
   parseExpectedVersion,
   setMergePatchPath,
@@ -229,6 +228,6 @@ export function extractMoveFromSubmission(submission: Submission): {
   }
   return {
     expectedVersion,
-    column: column === EMPTY_COLUMN_SENTINEL || column === "" ? null : column,
+    column: column === "" ? null : column,
   };
 }

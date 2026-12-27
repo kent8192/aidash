@@ -3,6 +3,7 @@
 //! The owner's resume of every Run a suspension paused goes through the same checks (#876).
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_domain::registry::EntityRef;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::federation::Federation;
 use serde_json::{Value, json};

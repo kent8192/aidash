@@ -1,3 +1,4 @@
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::{
 	authorization::{Authorization, identity::Actor},
@@ -2078,16 +2079,7 @@ pub async fn pause_leased_question(
 	run: &mut aidash_server::domain::Run,
 	token: Uuid,
 ) {
-	use aidash_application::{
-		ports::ExecutionRecoveryStore, recovery::Pause, tenancy::TEST_FIXTURE,
-	};
 	use aidash_domain::run_state::WaitingState;
-	use aidash_server::{
-		apps::execution::repositories::RecoveryRepository,
-		database::lock_order::{self, LockKey, LockMode, LockResource},
-	};
-	use reinhardt::query::{Alias, Expr};
-	let store = &federation.store;
 	let home = aidash_server::federation::Home::new(federation.clone(), run.clone());
 	let question = home
 		.human_request(
@@ -2104,6 +2096,25 @@ pub async fn pause_leased_question(
 		resume,
 	})
 	.unwrap();
+	pause_leased_wait(&federation.store, run, token).await;
+}
+
+/// Seed a wait under the current lease, then overlay a real authority pause.
+/// Ordinary activation cannot claim a Run already waiting for failure delivery.
+#[allow(dead_code)]
+pub async fn pause_leased_wait(
+	store: &aidash_server::store::Store,
+	run: &aidash_server::domain::Run,
+	token: Uuid,
+) {
+	use aidash_application::{
+		ports::ExecutionRecoveryStore, recovery::Pause, tenancy::TEST_FIXTURE,
+	};
+	use aidash_server::{
+		apps::execution::repositories::RecoveryRepository,
+		database::lock_order::{self, LockKey, LockMode, LockResource},
+	};
+	use reinhardt::query::{Alias, Expr};
 	let pending = run.stored_pending().unwrap();
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	let changed = lock_order::execute_update_for_mode(
@@ -2116,6 +2127,10 @@ pub async fn pause_leased_question(
 			update
 				.value(Alias::new("phase"), run.phase().as_str())
 				.value(Alias::new("pending"), pending)
+				.value(
+					Alias::new("causes"),
+					serde_json::to_value(&run.causes).unwrap(),
+				)
 				.and_where(Expr::col("id").eq(Expr::value(run.id)))
 				.and_where(Expr::col("lease_owner").eq(Expr::value(token)));
 		},

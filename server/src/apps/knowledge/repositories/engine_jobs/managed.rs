@@ -1144,6 +1144,7 @@ async fn already_queued(lease: &mut Lease<'_>, bank: &Bank, key: &str) -> Result
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::fixture::AccessFixture as _;
 
 	#[rstest::rstest]
 	#[tokio::test]

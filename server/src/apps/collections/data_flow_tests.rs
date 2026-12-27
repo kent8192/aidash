@@ -11,6 +11,7 @@ use crate::apps::execution::test_database::{DatabaseFuture, database};
 use crate::apps::registry::repositories::data_flows as approvals;
 use crate::apps::registry::repositories::script_tools::{NewInvocation, start_invocation};
 use crate::authorization::Authorization;
+use crate::database::fixture::PoolFixture as _;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::app_api::flows::{FlowSource, FlowTarget};
 use aidash_domain::app_api::{AppCallerKind, AppTokenClaims};

@@ -600,6 +600,7 @@ mod tests {
 		models::subnode_journal::Stream,
 		test_database::{DatabaseFixture, database},
 	};
+	use crate::database::fixture::PoolFixture as _;
 	use aidash_domain::{
 		nodes::DeploymentId,
 		registry::EntityRef,

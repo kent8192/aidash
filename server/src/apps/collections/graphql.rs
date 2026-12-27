@@ -1492,26 +1492,33 @@ impl QueryRoot {
 			return Ok(None);
 		};
 		if let Some(placement_id) = placement.placement_id() {
-			let mut access = open_app_access(&gql.store, &gql.identity, &gql.scope)
-				.await
-				.map_err(app_api_script::gql_error)?;
-			let spec = crate::apps::tenant_apps::trials::spec_of_place(
-				&mut **access.tx,
-				&gql.identity.tenant,
-				&gql.identity.subject,
-				placement_id,
-			)
-			.await;
-			let spec = access
-				.finish(spec)
-				.await
-				.map_err(app_api_script::gql_error)?;
-			return Ok(spec.map(|spec| PlacementSettingsObject {
-				placement_id: Some(ID(spec.id.to_string())),
-				node: spec.node.map(|node| node.to_string()),
-				name: spec.name,
-				settings: Json(spec.settings),
-			}));
+			return gql
+				.turn(async |outside| {
+					let mut access =
+						crate::database::native::Open::with(outside, async |opening| {
+							open_app_access(&opening, &gql.store, &gql.identity, &gql.scope).await
+						})
+						.await
+						.map_err(app_api_script::gql_error)?;
+					let spec = crate::apps::tenant_apps::trials::spec_of_place(
+						&mut **access.tx,
+						&gql.identity.tenant,
+						&gql.identity.subject,
+						placement_id,
+					)
+					.await;
+					let spec = access
+						.finish(spec)
+						.await
+						.map_err(app_api_script::gql_error)?;
+					Ok(spec.map(|spec| PlacementSettingsObject {
+						placement_id: Some(ID(spec.id.to_string())),
+						node: spec.node.map(|node| node.to_string()),
+						name: spec.name,
+						settings: Json(spec.settings),
+					}))
+				})
+				.await;
 		}
 		let node = match placement {
 			aidash_domain::app_api::PlacementScope::Node { node, .. } => Some(node.to_string()),
@@ -1533,12 +1540,15 @@ impl QueryRoot {
 		node: String,
 	) -> async_graphql::Result<Vec<AppAgentObject>> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		let listed = async {
-			let node = app_api_script::node_of(&gql.scope, &node)?;
-			app_agents(&gql.store, &gql.identity, &gql.scope, &node).await
-		}
-		.await;
-		listed.map_err(app_api_script::gql_error)
+		gql.turn(async |outside| {
+			let listed = async {
+				let node = app_api_script::node_of(&gql.scope, &node)?;
+				app_agents(outside, &gql.store, &gql.identity, &gql.scope, &node).await
+			}
+			.await;
+			listed.map_err(app_api_script::gql_error)
+		})
+		.await
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -2151,16 +2161,20 @@ impl QueryRoot {
 		version: String,
 	) -> async_graphql::Result<ScriptToolInfoObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		app_api_script::tools::script_tool(
-			&gql.federation,
-			&gql.identity,
-			&gql.scope,
-			&node,
-			&id,
-			&version,
-		)
+		gql.turn(async |outside| {
+			app_api_script::tools::script_tool(
+				outside,
+				&gql.federation,
+				&gql.identity,
+				&gql.scope,
+				&node,
+				&id,
+				&version,
+			)
+			.await
+			.map_err(app_api_script::gql_error)
+		})
 		.await
-		.map_err(app_api_script::gql_error)
 	}
 }
 
@@ -2736,17 +2750,21 @@ impl MutationRoot {
 		idempotency_key: Option<String>,
 	) -> async_graphql::Result<ScriptCallResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		app_api_script::tools::call_script_tool(
-			&gql.federation,
-			&gql.identity,
-			&gql.scope,
-			&node,
-			&tool_ref,
-			input.map_or(Value::Null, |Json(value)| value),
-			idempotency_key.as_deref(),
-		)
+		gql.turn(async |outside| {
+			app_api_script::tools::call_script_tool(
+				outside,
+				&gql.federation,
+				&gql.identity,
+				&gql.scope,
+				&node,
+				&tool_ref,
+				input.map_or(Value::Null, |Json(value)| value),
+				idempotency_key.as_deref(),
+			)
+			.await
+			.map_err(app_api_script::gql_error)
+		})
 		.await
-		.map_err(app_api_script::gql_error)
 	}
 
 	// GraphQL ABI requires flat named arguments on the resolver method.
@@ -2888,9 +2906,18 @@ impl MutationRoot {
 		input: WriteLogInput,
 	) -> async_graphql::Result<WriteLogResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		app_api_script::logs::write_log(&gql.federation, &gql.identity, &gql.scope, input)
+		gql.turn(async |outside| {
+			app_api_script::logs::write_log(
+				outside,
+				&gql.federation,
+				&gql.identity,
+				&gql.scope,
+				input,
+			)
 			.await
 			.map_err(app_api_script::gql_error)
+		})
+		.await
 	}
 }
 

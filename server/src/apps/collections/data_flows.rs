@@ -66,12 +66,13 @@ pub(crate) async fn of_caller(
 /// [`open_app_access`] for a request that writes `to`. `None` is an output that
 /// no approval can name, which stays free of data from outside the Run's Node.
 pub(crate) async fn open_app_output(
+	opening: &crate::database::native::Opening,
 	store: &Store,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
 	to: Option<FlowDestination>,
 ) -> Result<Access> {
-	let mut access = open_app_access(store, identity, scope).await?;
+	let mut access = open_app_access(opening, store, identity, scope).await?;
 	match require_output(&mut access, scope, to).await {
 		Ok(()) => Ok(access),
 		Err(error) => access.finish(Err(error)).await,

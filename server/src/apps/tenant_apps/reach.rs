@@ -362,6 +362,7 @@ async fn nodes_now(access: &mut Access, scope: &AppCallerScope) -> Result<Option
 /// gateway allowed when it minted it; the approvals may have been withdrawn or
 /// narrowed since.
 pub(crate) async fn current_scope(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	identity: &SubjectIdentity,
 	mut scope: AppCallerScope,
@@ -370,14 +371,20 @@ pub(crate) async fn current_scope(
 		AppCallerKind::ViewerToken => {}
 		// No token carries these, so a withdrawal counts from the next request on.
 		AppCallerKind::ScriptRun => {
-			let mut access = begin_app_access(store, identity).await?;
+			let mut access = crate::database::native::Open::with(outside, async |opening| {
+				begin_app_access(&opening, store, identity).await
+			})
+			.await?;
 			let flows = data_flows::of_caller(&mut access, &scope).await;
 			scope.data_flows = access.finish(flows).await?;
 			return Ok(scope);
 		}
 		AppCallerKind::BrowserSession | AppCallerKind::InlineScript => return Ok(scope),
 	}
-	let mut access = begin_app_access(store, identity).await?;
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		begin_app_access(&opening, store, identity).await
+	})
+	.await?;
 	let nodes = nodes_now(&mut access, &scope).await;
 	if let Some(nodes) = access.finish(nodes).await? {
 		scope.placement = scope.placement.map(|held| limited(held, &nodes));

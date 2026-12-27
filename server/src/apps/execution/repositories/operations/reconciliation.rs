@@ -2,7 +2,7 @@
 use super::{Operation, external_agent_observations as observations};
 use crate::apps::execution::capabilities::{
 	serializers::contracts::Area as NativeArea,
-	services::{operations, service, sessions},
+	services::{service, sessions},
 };
 use crate::apps::execution::repositories::{external_agent_profiles, work_queue_signals};
 use crate::{
@@ -14,7 +14,7 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
 	Result,
 	ports::capabilities::reconciliation::{
-		ExternalAgentPermission, Loaded, OperationReconciliationRepository,
+		ExternalAgentPermission, ExternalArtifactWriter, Loaded, OperationReconciliationRepository,
 		OperationReconciliationScope, PermissionVerdict, SignInEnd, SignInStart, SignInWait,
 	},
 };
@@ -22,10 +22,7 @@ use aidash_domain::{
 	Run,
 	capabilities::{
 		CoreCapabilities,
-		operations::{
-			MountedFile,
-			reconciliation::{Area, Limits, Snapshot},
-		},
+		operations::reconciliation::{Area, Limits, Snapshot},
 	},
 };
 use async_trait::async_trait;
@@ -48,6 +45,20 @@ struct Scope<'a> {
 	external_agent_wakes: external_agent_profiles::CardWakes,
 }
 impl Scope<'_> {
+	fn timeout_ceiling(&self, kind: &str) -> Option<u64> {
+		self.run
+			.as_ref()?
+			.context
+			.binding_snapshot
+			.as_ref()?
+			.operation(kind)
+			.ok()?
+			.narrow
+			.limits
+			.get("timeout_seconds")
+			.copied()
+	}
+
 	/// The account this Operation's person uses for `harness`.
 	fn external_agent_profile(
 		&self,
@@ -300,6 +311,20 @@ impl OperationReconciliationRepository for Repository<'_> {
 			.await?;
 		Ok(())
 	}
+	async fn try_acquire_external_artifact_writer(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		job: Uuid,
+	) -> Result<Option<ExternalArtifactWriter>> {
+		outside.assert_current_task("try_acquire_external_artifact_writer");
+		let writer = self
+			.store
+			.pool
+			.in_flight()
+			.try_acquire_artifact_writer(job)
+			.await?;
+		Ok(writer.map(|guard| Box::new(guard) as ExternalArtifactWriter))
+	}
 	async fn retain_external_artifacts(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -436,19 +461,6 @@ impl OperationReconciliationScope for Scope<'_> {
 			ToolCallApproval::Pending { .. } => PermissionVerdict::Pending,
 			ToolCallApproval::Refused(_) => PermissionVerdict::Reject,
 		})
-	}
-	fn timeout_ceiling(&self, kind: &str) -> Option<u64> {
-		self.run
-			.as_ref()?
-			.context
-			.binding_snapshot
-			.as_ref()?
-			.operation(kind)
-			.ok()?
-			.narrow
-			.limits
-			.get("timeout_seconds")
-			.copied()
 	}
 	fn limits(&self) -> Limits {
 		let profile = &self.store.capabilities.0;
@@ -616,20 +628,6 @@ impl OperationReconciliationScope for Scope<'_> {
 			self.external_agent_phase = Some(current);
 		}
 		Ok(())
-	}
-	async fn dispatch_files(&mut self, _operation: &Snapshot) -> Result<Vec<MountedFile>> {
-		let run = self.run.as_ref().expect("reconciliation scope loaded").id;
-		operations::request_files(self.access, run)
-			.await
-			.map(|files| files.into_iter().map(Into::into).collect())
-			.map_err(Into::into)
-	}
-	async fn read_chunk(&mut self, file: &MountedFile, offset: u64) -> Result<Vec<u8>> {
-		self.store
-			.capabilities
-			.read_chunk(self.access, &file.clone().into(), offset)
-			.await
-			.map_err(Into::into)
 	}
 	async fn record_external_agent_history(
 		&mut self,

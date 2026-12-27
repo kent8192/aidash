@@ -127,7 +127,10 @@ pub async fn emit_event(
 	let to = FlowDestination::Topic {
 		topic: topic.to_owned(),
 	};
-	let mut access = open_app_output(&f.store, identity, scope, Some(to)).await?;
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		open_app_output(&opening, &f.store, identity, scope, Some(to)).await
+	})
+	.await?;
 	let result: Result<(Option<DateTime<Utc>>, Option<Delivered>)> = async {
 		admit(&mut access, scope, &node).await?;
 		if let Some(once) = &once
@@ -238,7 +241,10 @@ pub async fn cancel_event(
 	let to = FlowDestination::Topic {
 		topic: topic.to_owned(),
 	};
-	let mut access = open_app_output(&f.store, identity, scope, Some(to)).await?;
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		open_app_output(&opening, &f.store, identity, scope, Some(to)).await
+	})
+	.await?;
 	let result = async {
 		admit(&mut access, scope, &node).await?;
 		repository::cancel_delayed_event(

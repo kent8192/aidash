@@ -21,7 +21,6 @@ use aidash_domain::transactions::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use reinhardt::db::backends::TransactionExecutor;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -45,7 +44,8 @@ pub(crate) async fn plumbing<T>(
 struct Recovery {
 	id: Uuid,
 	runtime: Federation,
-	lease: Box<dyn TransactionExecutor>,
+	release: tokio::sync::oneshot::Sender<()>,
+	handle: aidash_application::task_group::IsolatedHandle<ApplicationResult<()>>,
 }
 
 #[async_trait]
@@ -88,12 +88,13 @@ impl RecoveryScope for Recovery {
 	}
 
 	async fn release(self: Box<Self>) -> ApplicationResult<()> {
-		let Self { lease, .. } = *self;
-		lease
-			.commit()
-			.await
-			.map_err(Error::from)
-			.map_err(Into::into)
+		let Self {
+			release, handle, ..
+		} = *self;
+		let _ = release.send(());
+		let outcome = handle.join().await;
+		outcome.apply_refusal_note();
+		outcome.value
 	}
 }
 
@@ -169,14 +170,58 @@ impl CoordinatorRepository for Repository {
 		outside: &mut aidash_application::OutsideTx,
 		id: Uuid,
 	) -> ApplicationResult<Box<dyn RecoveryScope>> {
-		let lease =
-			coordinator_records::recovery_lease(outside, &self.runtime.store.control_pool, id)
-				.await?;
-		Ok(Box::new(Recovery {
-			id,
-			runtime: self.runtime.clone(),
-			lease,
-		}))
+		// Hold the advisory-lock transaction on its own child task so
+		// `Coordinator::advance_locked` runs with no open transaction on `outside`.
+		let (acquired_tx, acquired_rx) = tokio::sync::oneshot::channel::<Result<()>>();
+		let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+		let control_pool = self.runtime.store.control_pool.clone();
+		let handle = aidash_application::task_group::spawn_isolated_root(outside, move |child| {
+			Box::pin(async move {
+				let lease =
+					match coordinator_records::recovery_lease(child, &control_pool, id).await {
+						Ok(lease) => {
+							let _ = acquired_tx.send(Ok(()));
+							lease
+						}
+						Err(error) => {
+							let _ = acquired_tx.send(Err(error));
+							return Ok(());
+						}
+					};
+				if release_rx.await.is_err() {
+					drop(lease);
+					return Ok(());
+				}
+				let committed: ApplicationResult<()> = lease
+					.commit()
+					.await
+					.map_err(Error::from)
+					.map_err(Into::into);
+				let disposed: ApplicationResult<()> = child
+					.require_disposed("releasing the coordinator recovery lease")
+					.map_err(|error| aidash_application::Error::Internal(error.to_string()));
+				committed.and(disposed)
+			})
+		});
+		match acquired_rx.await {
+			Ok(Ok(())) => Ok(Box::new(Recovery {
+				id,
+				runtime: self.runtime.clone(),
+				release: release_tx,
+				handle,
+			})),
+			Ok(Err(error)) => {
+				let outcome = handle.join().await;
+				outcome.apply_refusal_note();
+				Err(error.into())
+			}
+			Err(_) => {
+				let outcome = handle.join().await;
+				outcome.apply_refusal_note();
+				outcome.value?;
+				Err(Error::Internal("recovery lease task ended before acquiring".into()).into())
+			}
+		}
 	}
 
 	async fn recovery_batch(

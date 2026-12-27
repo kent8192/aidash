@@ -230,6 +230,7 @@ mod postgres {
 		models::RunInput,
 		test_database::{DatabaseFixture, database},
 	};
+	use crate::database::fixture::PoolFixture as _;
 	use aidash_application::ports::{activation::SchedulingScope, execution::ExecutionStore};
 	use reinhardt::query::{PostgresQueryBuilder, QueryStatementBuilder};
 

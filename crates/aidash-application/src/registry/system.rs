@@ -529,7 +529,7 @@ pub fn legacy_exposure_entries(
 	for entry in entries(validation, node)? {
 		// Pre-0138 (1.0.0) and ADR 0272 (1.1.0) exposure declarations required
 		// `digest` from the model on load/asset_read and described it on search/describe.
-		let versions: &[(&str, &str, Value)] = match entry.id.as_str() {
+		let versions: &[(&str, &str, serde_json::Value)] = match entry.id.as_str() {
 			"aidash.capability_search" => &[(
 				"1.0.0",
 				"Search this agent's Discoverable capabilities (tools and Skills) by keywords; an empty query lists all. Results give each alias, kind, summary, digest and whether it is loaded. Continue with next_cursor when truncated.",

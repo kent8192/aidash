@@ -8,6 +8,7 @@ use crate::apps::execution::models::{
 	states::{RunControl, RunPhase},
 };
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use crate::domain::{
 	FailureTarget, RecoveryState, ResumeState, RunState, TerminalState, WaitingState,
 };

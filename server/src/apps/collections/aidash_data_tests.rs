@@ -8,6 +8,7 @@ use super::data_flow_tests as flows;
 use super::scope_token;
 use super::tests::{BrowserPerson, TestEnv, full_policy};
 use crate::apps::execution::test_database::{DatabaseFuture, database};
+use crate::database::fixture::{AccessFixture as _, PoolFixture as _};
 use crate::database::test_root;
 use aidash_domain::app_api::{
 	AidashDataKind, AppCallerKind, AppTokenClaims, DeclaredEffect, DeclaredEffects, PlacementScope,

@@ -1,4 +1,10 @@
-import { buildMergePatch, coerceFieldValue } from "../domain/model.ts";
+import {
+  buildMergePatch,
+  coerceFieldValue,
+  columnKeyFromValue,
+  columnLabelFromKey,
+} from "../domain/model.ts";
+import { extractMoveFromSubmission } from "../domain/submission.ts";
 import { escapeHtml } from "../lib/html.ts";
 import { createHandler } from "../server.ts";
 
@@ -842,3 +848,28 @@ Deno.test("a text that begins with a line break is shown whole", async () => {
   // The browser drops the first line break of the two.
   assertEquals(area?.[1], `\n${notes}`);
 });
+
+Deno.test(
+  "literal __empty__ column value is distinct from unassigned empty column",
+  () => {
+    assertEquals(columnKeyFromValue(null), "");
+    assertEquals(columnKeyFromValue(undefined), "");
+    assertEquals(columnKeyFromValue(""), "");
+    assertEquals(columnLabelFromKey(""), "Unassigned");
+    assertEquals(columnKeyFromValue("__empty__"), "__empty__");
+    assertEquals(columnLabelFromKey("__empty__"), "__empty__");
+
+    assertEquals(
+      extractMoveFromSubmission({
+        json: { expected_version: 1, column: "__empty__" },
+      }),
+      { expectedVersion: 1, column: "__empty__" },
+    );
+    assertEquals(
+      extractMoveFromSubmission({
+        json: { expected_version: 1, column: "" },
+      }),
+      { expectedVersion: 1, column: null },
+    );
+  },
+);
