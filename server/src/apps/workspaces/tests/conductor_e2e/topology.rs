@@ -1370,6 +1370,10 @@ async fn a_conducted_agent_can_use_its_own_restricted_pinned_model(
 			),
 			call("topology_check", json!({"document":intended.to_string()})),
 			call("topology_apply", json!({"document":intended.to_string()})),
+			call(
+				"work_handoff",
+				json!({"instruction":"Verify the restricted report."}),
+			),
 			ask_user("The team is in place; continue?"),
 		],
 	)
@@ -1420,7 +1424,23 @@ async fn a_conducted_agent_can_use_its_own_restricted_pinned_model(
 	assert_eq!(status, 200, "{approved}");
 	assert_eq!(approved[0]["restriction"]["subjects"], json!([subject]));
 
-	scenario.until(RunPhase::Waiting).await;
+	script_participants(&scenario, vec![], vec![say("Restricted report verified.")]);
+	scenario
+		.advance_until(|run| run.recovery.team_wait || run.recovery.handoff_task.is_some())
+		.await;
+	scenario
+		.advance_until(|run| {
+			!run.recovery.team_wait
+				&& run.recovery.handoff_task.is_none()
+				&& run.phase() == RunPhase::Waiting
+		})
+		.await;
+	assert!(scenario.requests.lock().unwrap().iter().any(|request| {
+		!request["tools"].to_string().contains("goal_propose")
+			&& request["messages"]
+				.to_string()
+				.contains("Verify the restricted report.")
+	}));
 	// A different approved Agent using the same model is not a consumer
 	// named by its Catalog restriction.
 	assert_violation(&result_of(&scenario, 1), "models", "model_unavailable", "");
