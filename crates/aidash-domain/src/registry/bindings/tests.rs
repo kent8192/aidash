@@ -991,6 +991,66 @@ fn preinstalled_memory_exclusions_apply_to_lookup_and_edit_switches() {
 }
 
 #[test]
+fn home_participant_lookup_follows_the_current_internal_memory_bindings() {
+	use crate::tool::{conductor, preinstalled::MEMORY_LOOKUP};
+
+	let node = "aidash://node-a";
+	let id = QualifiedRef::builtin(node, "agent");
+	let mut config = agent();
+	config.exposure = None;
+	assert!(config.participant_lookups(&id, &[]).is_empty());
+	config.exposure = Some(serde_json::from_value(json!({"version":"deferred@1"})).unwrap());
+	let tools: Vec<_> = MEMORY_LOOKUP
+		.iter()
+		.map(|operation| QualifiedRef::builtin(node, operation))
+		.collect();
+	assert_eq!(config.participant_lookups(&id, &[]), tools);
+	config.remove_default = vec!["memory_edit".into()];
+	assert_eq!(
+		config.participant_lookups(&id, &["aidash.memory_amend".into()]),
+		tools
+	);
+	let conductor = QualifiedRef {
+		id: conductor::ID.into(),
+		version: conductor::VERSION.into(),
+		..id.clone()
+	};
+	assert!(config.participant_lookups(&conductor, &[]).is_empty());
+	// A single narrowed read alongside the default list and grep cannot
+	// authorize a bank mapping that also permits Personal reads.
+	let mut restricted = config.clone();
+	let mut read = Binding::tool(QualifiedRef::builtin(node, "memory_read"));
+	read.narrow
+		.scope
+		.insert("scope".into(), ["node".into()].into());
+	restricted.bindings.push(read);
+	assert!(restricted.participant_lookups(&id, &[]).is_empty());
+	for target in &tools {
+		let mut binding = Binding::tool(target.clone());
+		binding.alias = Some(format!("lookup_{}", config.bindings.len()));
+		config.bindings.push(binding);
+	}
+	assert_eq!(config.participant_lookups(&id, &[]), tools);
+	for removed in ["memory_lookup", "memory_read", "aidash.memory_grep"] {
+		assert!(
+			config
+				.participant_lookups(&id, &[removed.into()])
+				.is_empty()
+		);
+		config.remove_default = vec![removed.into()];
+		assert!(config.participant_lookups(&id, &[]).is_empty());
+		config.remove_default.clear();
+	}
+	for binding in &mut config.bindings {
+		binding
+			.narrow
+			.scope
+			.insert("scope".into(), ["node".into()].into());
+	}
+	assert!(config.participant_lookups(&id, &[]).is_empty());
+}
+
+#[test]
 fn only_a_current_name_takes_document_lookup_away() {
 	use crate::tool::conductor;
 	let conductor = QualifiedRef {
