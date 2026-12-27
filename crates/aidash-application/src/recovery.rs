@@ -214,6 +214,7 @@ pub enum ExecutionFailure {
 		message: String,
 	},
 	ProjectionRetired(String),
+	ExposureRetired(String),
 	/// A database failure that waiting cannot fix. The Run ends with it as
 	/// its Terminal Cause (#1848).
 	Database(String),
@@ -291,6 +292,7 @@ impl ExecutionFailure {
 			| Self::MediaRoute(_)
 			| Self::QueueLimit
 			| Self::ProjectionRetired(_)
+			| Self::ExposureRetired(_)
 			| Self::Boundary { .. }
 			| Self::Other(_) => WaitKind::Person,
 		}
@@ -327,6 +329,7 @@ impl ExecutionFailure {
 			| Self::Boundary { message, .. }
 			| Self::Other(message) => message.clone(),
 			Self::ProjectionRetired(reason) => format!("PROJECTION_RETIRED: {reason}"),
+			Self::ExposureRetired(reason) => format!("EXPOSURE_RETIRED: {reason}"),
 			Self::TaskPodCapacityPending(pending) => {
 				format!("Waiting for Task Pod capacity: {}", pending.reason)
 			}

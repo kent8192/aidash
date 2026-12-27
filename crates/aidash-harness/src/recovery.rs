@@ -820,7 +820,9 @@ pub async fn recover(
 		return Ok(true);
 	} else if !matches!(
 		failure,
-		ExecutionFailure::ProjectionRetired(_) | ExecutionFailure::TaskPodCapacityExhausted(_)
+		ExecutionFailure::ProjectionRetired(_)
+			| ExecutionFailure::ExposureRetired(_)
+			| ExecutionFailure::TaskPodCapacityExhausted(_)
 	) && let Some(need) = aidash_application::connection_wait::failure_need(&current)
 		&& let Some(policy) = store.connection_wait_policy(&current).await?
 	{

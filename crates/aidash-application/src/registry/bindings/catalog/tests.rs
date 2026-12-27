@@ -20,7 +20,7 @@ fn private_source() -> Entry {
 	let mut agent: Entry = serde_json::from_value(json!({
 		"id": "personal", "version": "1.0.0", "kind": "agent",
 		"name": {"en": "Personal"}, "description": {"en": "Personal"},
-		"config": {"model": {"id": "model", "version": "1.0.0"}, "bindings": [], "remove_default": []}
+		"config": {"instructions":"Use the documents.", "exposure":{"version":"deferred@1"}, "model": {"id": "model", "version": "1.0.0"}, "bindings": [], "remove_default": []}
 	}))
 	.unwrap();
 	crate::registry::bindings::private::attach(&mut agent, "aidash://local", &json!([])).unwrap()
