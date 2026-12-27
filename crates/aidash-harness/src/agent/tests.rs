@@ -7416,6 +7416,48 @@ async fn new_input_keeps_wait_changes_without_running_the_rest_of_the_turn(
 	assert!(results.next().is_none());
 }
 
+#[test]
+fn queue_wake_keeps_only_a_committed_final_wave() {
+	let identity = aidash_domain::tool::builtin_contract("queue_enqueue")
+		.unwrap()
+		.identity;
+	let wave = Uuid::new_v4();
+	let mut data = json!({"queue":"pages","wave":wave,"final":true,"private":"omit"});
+	ToolOutcome::TeamAction(TeamActionOutcome::Enqueued { final_wave: true })
+		.write_receipt(&mut data);
+	let mut invocation = InvocationOutcome {
+		status: "COMPLETED".into(),
+		agent_refusal: false,
+		result: Some(json!({"status":"waiting","data":data})),
+		uncertain_reason: None,
+		retrying: false,
+		unexecuted: false,
+	};
+	assert_eq!(
+		super::team_action_receipt(&identity, &invocation),
+		Some(("wave", json!(wave)))
+	);
+	invocation.agent_refusal = true;
+	assert_eq!(super::team_action_receipt(&identity, &invocation), None);
+	invocation.agent_refusal = false;
+	invocation.status = "STARTED".into();
+	assert_eq!(super::team_action_receipt(&identity, &invocation), None);
+	invocation.status = "COMPLETED".into();
+	for (field, value) in [
+		("wave", json!("display name")),
+		("wave", Value::Null),
+		("team_wait", json!(false)),
+		("final", json!(false)),
+		("queue", json!("")),
+	] {
+		let mut invalid = invocation.result.clone().unwrap();
+		invalid["data"][field] = value;
+		let original = invocation.result.replace(invalid);
+		assert_eq!(super::team_action_receipt(&identity, &invocation), None);
+		invocation.result = original;
+	}
+}
+
 #[rstest]
 #[case::missing("work_return", "COMPLETED", false, None)]
 #[case::unfinished("work_return", "STARTED", false, Some("returned"))]
@@ -7431,14 +7473,16 @@ fn team_wait_never_infers_acceptance(
 	let invocation = InvocationOutcome {
 		agent_refusal,
 		status: status.into(),
-		result: action.map(|a| json!({"team_wait":true, "status":a})),
+		result: action.map(
+			|a| json!({"status":"waiting","data":{"team_wait":true, "wait_seconds":3600, "status":a}}),
+		),
 		uncertain_reason: None,
 		retrying: false,
 		unexecuted: false,
 	};
 	let contract = aidash_domain::tool::builtin_contract(name).unwrap();
 	assert_eq!(
-		super::team_action_status(&contract.identity, &invocation),
+		super::team_action_receipt(&contract.identity, &invocation),
 		None
 	);
 }
@@ -7568,6 +7612,8 @@ async fn a_task_wait_bound_under_a_team_tools_name_still_waits(mut fixture: Fixt
 #[case::return_deadline("work_return", "returned", false)]
 #[case::pass_before_deadline("pass", "passed", true)]
 #[case::ask_before_deadline("ask", "asked", true)]
+#[case::queue_deadline("queue_enqueue", "wave", false)]
+#[case::queue_early("queue_enqueue", "wave", true)]
 #[tokio::test]
 async fn team_wait_reports_the_committed_action_and_wake_reason(
 	mut fixture: Fixture,
@@ -7583,13 +7629,24 @@ async fn team_wait_reports_the_committed_action_and_wake_reason(
 		},
 		name,
 	);
+	let wave = Uuid::new_v4();
 	let outcome = match name {
+		"queue_enqueue" => {
+			ToolOutcome::TeamAction(TeamActionOutcome::Enqueued { final_wave: true })
+		}
 		"work_return" => ToolOutcome::WorkReturn(WorkReturnOutcome::ReturnedIdle),
 		"pass" => ToolOutcome::TeamAction(TeamActionOutcome::Passed { holds_more: false }),
 		_ => ToolOutcome::TeamAction(TeamActionOutcome::Asked),
 	};
 	let mut receipt = outcome.receipt();
-	receipt["status"] = json!(status);
+	if name == "queue_enqueue" {
+		receipt["queue"] = json!("reading");
+		receipt["wave"] = json!(wave);
+		receipt["final"] = json!(true);
+		receipt["enqueued"] = json!(146);
+	} else {
+		receipt["status"] = json!(status);
+	}
 	receipt["private"] = json!("not for replay");
 
 	*tool.outputs.lock().unwrap() = [receipt].into();
@@ -7648,7 +7705,12 @@ async fn team_wait_reports_the_committed_action_and_wake_reason(
 		result["changes"].as_array().unwrap().len(),
 		usize::from(early)
 	);
-	assert_eq!(result["status"], status);
+	if name == "queue_enqueue" {
+		assert_eq!(result["wave"], json!(wave));
+		assert!(result.get("status").is_none());
+	} else {
+		assert_eq!(result["status"], status);
+	}
 	for key in ["wait_seconds", "team_wait", "private"] {
 		assert!(result.get(key).is_none());
 	}
@@ -7664,7 +7726,11 @@ async fn team_wait_reports_the_committed_action_and_wake_reason(
 		.find(|m| m["role"] == "tool" && m["tool_call_id"] == "call-1")
 		.expect("the resumed tool reply reaches the next model request");
 	let content = reply["content"].as_str().expect("text tool result");
-	assert!(content.contains(status), "{content}");
+	if name == "queue_enqueue" {
+		assert!(content.contains(&wave.to_string()), "{content}");
+	} else {
+		assert!(content.contains(status), "{content}");
+	}
 	assert!(
 		content.contains(if early { "duty_event" } else { "ceiling" }),
 		"{content}"

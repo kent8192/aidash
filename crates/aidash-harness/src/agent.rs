@@ -57,12 +57,12 @@ fn core_operation<'a>(context: &'a Context, identity: &'a ToolIdentity) -> Optio
 	}
 }
 
-/// The wake reason describes the wait. Only a matching committed team
-/// action can attest to the handoff. Keep all other receipt fields private.
-fn team_action_status(
+/// Preserve only the receipt field the submitter needs after a team wait.
+/// A wake reason alone attests neither to a handoff nor to a wave (ADR 0209).
+fn team_action_receipt(
 	identity: &ToolIdentity,
 	invocation: &InvocationOutcome,
-) -> Option<&'static str> {
+) -> Option<(&'static str, Value)> {
 	let ToolIdentity::Builtin(name) = identity else {
 		return None;
 	};
@@ -75,10 +75,23 @@ fn team_action_status(
 	{
 		return None;
 	}
-	match (name.as_str(), receipt.get("status")?.as_str()?) {
-		("builtin:work_return", "returned") => Some("returned"),
-		("builtin:pass", "passed") => Some("passed"),
-		("builtin:ask", "asked") => Some("asked"),
+	if name == "builtin:queue_enqueue" {
+		if !receipt.get("final")?.as_bool()?
+			|| receipt.get("queue")?.as_str()?.is_empty()
+			|| invocation.unexecuted
+			|| invocation.retrying
+			|| invocation.uncertain_reason.is_some()
+		{
+			return None;
+		}
+		let wave = Uuid::parse_str(receipt.get("wave")?.as_str()?).ok()?;
+		return (!wave.is_nil()).then(|| ("wave", json!(wave)));
+	}
+	let status = receipt.get("status")?.as_str()?;
+	match (name.as_str(), status) {
+		("builtin:work_return", "returned")
+		| ("builtin:pass", "passed")
+		| ("builtin:ask", "asked") => Some(("status", json!(status))),
 		_ => None,
 	}
 }
@@ -5325,10 +5338,10 @@ impl<'a> Executor<'a> {
 				// record of an earlier one.
 				let mut invoked_again = adopted.is_some();
 				let mut outcome = if let Some(mut output) = waited_output {
-					if let Some(status) = team_action_status(&contract.identity, &invocation)
+					if let Some((field, value)) = team_action_receipt(&contract.identity, &invocation)
 						&& let Some(wake) = output.as_object_mut()
 					{
-						wake.insert("status".into(), json!(status));
+						wake.insert(field.into(), value);
 					}
 					Outcome::Receipt(output)
 				} else if let Some(outcome) = adopted {
