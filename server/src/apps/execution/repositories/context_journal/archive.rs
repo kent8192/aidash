@@ -232,7 +232,11 @@ impl Store {
 		mut stopping: tokio::sync::watch::Receiver<bool>,
 	) -> Result<()> {
 		while !*stopping.borrow() {
-			if let Err(error) = self.sweep_context_journals().await {
+			let swept = crate::database::run_owner(crate::database::run_root(async |outside| {
+				self.sweep_context_journals(outside).await
+			}))
+			.await;
+			if let Err(error) = swept {
 				tracing::warn!(%error, "Context Journal sweep failed");
 			}
 			let _ = tokio::time::timeout(PASS, stopping.changed()).await;
@@ -242,7 +246,10 @@ impl Store {
 
 	/// Discovery is deployment-wide. All work on a Run re-enters its Tenant's
 	/// scope, so Database fair share applies to each batch.
-	pub async fn sweep_context_journals(&self) -> Result<()> {
+	pub async fn sweep_context_journals(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<()> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
 		let now = Utc::now();
 		// Pending extraction and retained archives are left out by the query.
@@ -310,7 +317,7 @@ impl Store {
 			.to_string(PostgresQueryBuilder);
 		let jobs: Vec<(String, Uuid)> = native::query_as(&sql)
 			.columns(&["tenant", "run_id"])
-			.fetch_all(self.pool.in_scope(&scope))
+			.fetch_all(self.pool.in_scope_with(outside, &scope))
 			.await?;
 		let results = provider_io::map_isolated_roots(jobs, WIDTH, |(tenant, run)| {
 			let store = self.clone();

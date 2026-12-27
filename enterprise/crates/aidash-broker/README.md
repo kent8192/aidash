@@ -45,10 +45,16 @@ and unavailable secret versions. An unknown Provider Catalog ID returns
 `403 capability_tenant`.
 
 Run-less Token Subjects record the Maintenance purpose as exactly one of
-`memory_indexing`, `memory_retention`, `memory_reflection` or `memory_retrieval`.
-The call kind is expressed separately by `ops` (`embeddings` or `chat`), so a
-purpose does not grant either operation implicitly. The obsolete
-`memory_embedding` and `memory_model` subjects are rejected.
+`reference_indexing`, `memory_indexing`, `memory_retention`, `memory_reflection`,
+`memory_retrieval` or `script_tool`.
+The call kind is expressed separately by `ops`, so a purpose does not grant
+an operation implicitly. Script tool calls (#1657 decision 17) allow a single
+finite-capped `chat` operation or a separate `discovery` operation with marker
+1 for route and Data Protection catalog lookups; they grant no provider tool,
+cache breakpoint, embedding or decision authority. Deploy a broker that
+recognizes `script_tool` before workers mint that subject. Older brokers refuse
+the unknown signed subject rather than falling back to memory authority.
+The obsolete `memory_embedding` and `memory_model` subjects are rejected.
 
 The broker derives the secret resource exclusively from its configured BYOK
 project number, environment prefix and the signed Provider Credential UUID.

@@ -27,7 +27,7 @@ fn spec() -> Spec {
 	serde_json::from_value(json!({
         "enabled": true,
         "template": {"id":"template", "version":"1.0.0", "kind":"agent", "name":{"en":"Template"}, "description":{"en":""},
-            "config":{"bindings":[],"remove_default":[],"model":{"id":"model","version":"1.0.0"},"instructions":"Do useful work."}},
+            "config":{"bindings":[],"remove_default":[],"model":{"id":"model","version":"1.0.0"},"exposure":{"version":"deferred@1"},"instructions":"Do useful work."}},
         "permissions":{"roles":["role"], "groups":["group"], "attributes":{"team":"research"}},
         "limits":{"max_agents":5, "max_concurrent":2, "max_depth":2, "lifetime_seconds":600},
         "approval_required":true
@@ -177,7 +177,7 @@ impl GenerationPolicies for Repository {
 	fn principal(&self) -> &Principal {
 		&self.principal
 	}
-	async fn ids(&self, tenant: &str) -> Result<Vec<String>> {
+	async fn ids(&self, _outside: &mut crate::OutsideTx, tenant: &str) -> Result<Vec<String>> {
 		let mut state = self.state.lock().unwrap();
 		state.calls.push(format!("ids:{tenant}"));
 		Ok(state.persisted.keys().cloned().collect())

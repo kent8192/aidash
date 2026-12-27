@@ -4,7 +4,7 @@ status: accepted
 
 # 0253. Task Settlement, typed boundary failures, deliverable lineage, and compile-time invariants
 
-Amended by [ADR 0273](0273-retire-mandatory-evidence-gates-and-add-bounded-delivery-follow-ups.md). Corrective Deliverables retain lineage. Pilot retries have a cumulative limit and file samples require actual delivery.
+Amended by [ADR 0274](0274-retire-mandatory-evidence-gates-and-add-bounded-delivery-follow-ups.md). Corrective Deliverables retain lineage. Pilot retries have a cumulative limit and file samples require actual delivery.
 
 Amended by ADR 0258 (2026-12-22, #2199): a refusal reason is no longer always kept from a model. For a resource the Agent can see, the Agent's result gives the reason and the kind of permission needed. The HTTP API and other Nodes keep plain `forbidden`.
 

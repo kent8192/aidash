@@ -22,6 +22,7 @@ fn ocr_doc() -> Topology {
 		scaling: None,
 		completion_criteria: "Verify OCR reading.".into(),
 		evidence_requirements: vec![],
+		fold_verification: None,
 		why: "Process each page independently.".into(),
 	}];
 	doc
@@ -55,6 +56,7 @@ fn cross_queue_loop_doc(rounds: u64, control: Option<LoopControl>) -> Topology {
 			scaling: None,
 			completion_criteria: "Read page.".into(),
 			evidence_requirements: vec![],
+			fold_verification: None,
 			why: "OCR stage.".into(),
 		},
 		LoadBalancing {
@@ -65,6 +67,7 @@ fn cross_queue_loop_doc(rounds: u64, control: Option<LoopControl>) -> Topology {
 			scaling: None,
 			completion_criteria: "Translate and review page.".into(),
 			evidence_requirements: vec![],
+			fold_verification: None,
 			why: "Translation stage.".into(),
 		},
 	];
@@ -567,6 +570,7 @@ fn shared_outside_expert_requires_request_id_and_routes_opposite_reply_order() {
 		scaling: None,
 		completion_criteria: "Done.".into(),
 		evidence_requirements: vec![],
+		fold_verification: None,
 		why: "Single exit asks outside expert.".into(),
 	}];
 	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
@@ -595,6 +599,7 @@ fn multi_entry_fan_out_and_internal_join_isolate_across_items() {
 		scaling: None,
 		completion_criteria: "Merge both branches.".into(),
 		evidence_requirements: vec![],
+		fold_verification: None,
 		why: "Parallel item branches.".into(),
 	}];
 	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
@@ -655,6 +660,7 @@ fn release_for_final_enqueue_wakes_blocked_join() {
 		scaling: None,
 		completion_criteria: "Finish.".into(),
 		evidence_requirements: vec![],
+		fold_verification: None,
 		why: "Queue feeds collector.".into(),
 	}];
 	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
@@ -796,6 +802,7 @@ fn settle_bound_to_and_held_rounds_preserve_asker_and_lap_counts() {
 		scaling: None,
 		completion_criteria: "Work.".into(),
 		evidence_requirements: vec![],
+		fold_verification: None,
 		why: "Queue.".into(),
 	}];
 	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
@@ -1001,6 +1008,7 @@ fn runtime_and_cross_boundary_deadlock_detection_catches_cycles_without_false_po
 		scaling: None,
 		completion_criteria: "Read.".into(),
 		evidence_requirements: vec![],
+		fold_verification: None,
 		why: "Queue.".into(),
 	}];
 	// Validation catches the cross-boundary ask_join_stall too!
@@ -1096,6 +1104,7 @@ fn cross_boundary_cycle() -> (Topology, Work, Work, Work) {
 		scaling: None,
 		completion_criteria: "Read.".into(),
 		evidence_requirements: vec![],
+		fold_verification: None,
 		why: "Queue.".into(),
 	}];
 	let reader = BTreeSet::from(["reader".to_string()]);

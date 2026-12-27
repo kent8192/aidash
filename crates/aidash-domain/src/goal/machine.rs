@@ -39,6 +39,7 @@ pub enum HoldCause {
 		attempt_index: u8,
 	},
 	JudgeFailureLimitReached,
+	NoDistinctJudgeFamily,
 }
 
 /// Aggregate that owns recovery for a Judgment Hold (no bare string resolvers).

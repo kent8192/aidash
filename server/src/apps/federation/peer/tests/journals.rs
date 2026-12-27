@@ -50,16 +50,19 @@ async fn run_invocations_page_in_hundreds_and_keep_durable_payloads(
 		// A Subject reads only Runs it may see at their home, so the observed Run is
 		// a local one; the journal keys keep the fixture's home name.
 		let run = if count > 1 {
-			let agent = app
-				.runtime
-				.registry
-				.get(
-					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-					"agent",
-					"1.0.0",
-				)
-				.await
-				.unwrap();
+			let agent = aidash_server::database::test_root(async |outside| {
+				app.runtime
+					.registry
+					.get(
+						outside,
+						&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+						"agent",
+						"1.0.0",
+					)
+					.await
+			})
+			.await
+			.unwrap();
 			crate::endpoint::admitted_run(&app.runtime, "acme", &task, &agent).await
 		} else {
 			crate::endpoint::remote_run(&app.runtime.store, &task, home, "agent", "1.0.0").await

@@ -1546,6 +1546,7 @@ fn inv12_historical_journal_replay_and_mixed_version_reads_preserve_outcomes_and
 			reason: "legacy met".into(),
 		},
 		model: None,
+		same_family_judge: false,
 		cost_nanocredits: Some(500),
 		judged_at: Utc::now(),
 		input_digest: None,

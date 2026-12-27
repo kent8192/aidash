@@ -368,7 +368,14 @@ export async function authenticatedFetch(
         true,
       );
     if (response.status === 403)
-      throw new ApiError(messages.accessDenied, response.status, true);
+      throw new ApiError(
+        messages.accessDenied,
+        response.status,
+        true,
+        false,
+        undefined,
+        data && typeof data === "object" ? data : undefined,
+      );
     if (response.status === 503 && data.error === "POLICY_BUSY")
       throw new ApiError(
         messages.policyBusy,

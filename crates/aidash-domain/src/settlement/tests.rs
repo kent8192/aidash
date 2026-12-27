@@ -719,6 +719,18 @@ fn verdict_for(attempt: AttemptId) -> AdoptedVerdictRef {
 	.unwrap()
 }
 
+#[test]
+fn adopted_verdict_ref_defaults_and_roundtrips_same_family_judge() {
+	let attempt = AttemptId::new();
+	let v = verdict_for(attempt).with_same_family_judge(true);
+	assert!(v.same_family_judge());
+	let mut raw = serde_json::to_value(&v).unwrap();
+	assert_eq!(raw["same_family_judge"], true);
+	raw.as_object_mut().unwrap().remove("same_family_judge");
+	let legacy: AdoptedVerdictRef = serde_json::from_value(raw).unwrap();
+	assert!(!legacy.same_family_judge());
+}
+
 fn completed_record() -> SettlementRecord {
 	let attempt_id = AttemptId::new();
 	SettlementRecord::new(
@@ -2030,6 +2042,7 @@ mod attempt_ends {
 				reason: "checked".into(),
 			},
 			model: None,
+			same_family_judge: false,
 			cost_nanocredits: None,
 			judged_at: "2030-01-01T00:00:00Z".parse().unwrap(),
 			input_digest: Some(sample_digest('a')),

@@ -9,10 +9,12 @@ use aidash_domain::topology::team::Notice;
 const ACTIVE: AdmissionPolicy = AdmissionPolicy {
 	conductor_requests: true,
 	image_hold_recovery: true,
+	journal_outer_edges: false,
 };
 const PHASE_ONE: AdmissionPolicy = AdmissionPolicy {
 	conductor_requests: false,
 	image_hold_recovery: false,
+	journal_outer_edges: false,
 };
 
 fn rid(key: &str) -> ConductorRequestId {
@@ -1112,6 +1114,7 @@ fn image_mismatch_releases_the_slot_and_only_a_successor_can_readmit_it() {
 		item: "0".into(),
 		task: task(0, 1),
 		held,
+		cause: None,
 	};
 	admitted(&mut state, &mut events, hold(true));
 	let q = &state.queues["q"];
@@ -1245,6 +1248,7 @@ fn image_mismatch_keeps_slot_while_sibling_works_and_forbids_double_admission() 
 			item: "0".into(),
 			task: task(0, 1),
 			held: true,
+			cause: None,
 		},
 	);
 	// Sibling "b" is still Working, so item "0" keeps its slot and item "1" cannot start.
@@ -1415,6 +1419,7 @@ fn repeated_image_recovery_preserves_multiple_historical_origins_per_seat() {
 			item: "0".into(),
 			task: task(0, 1),
 			held: true,
+			cause: None,
 		},
 	);
 	// First image recovery: attempt 1 -> attempt 2 preserves (task(0, 1), orig_b).
@@ -1515,6 +1520,7 @@ fn repeated_image_recovery_preserves_multiple_historical_origins_per_seat() {
 			item: "0".into(),
 			task: task(0, 2),
 			held: true,
+			cause: None,
 		},
 	);
 	// Second image recovery: attempt 2 -> attempt 3 must retain BOTH orig_b and succ_b.
@@ -1655,6 +1661,7 @@ fn image_recovery_adding_new_page_requirement_preserves_prior_receipts() {
 			item: "0".into(),
 			task: task(0, 1),
 			held: true,
+			cause: None,
 		},
 	);
 	// Successor revision adds a second IndependentReading page for ["b", "d"].
@@ -1776,6 +1783,7 @@ fn image_recovery_preserves_provenance_for_newly_added_successor_page_image_requ
 			item: "0".into(),
 			task: task(0, 1),
 			held: true,
+			cause: None,
 		},
 	);
 	// Repaired revision adds a PageImage requirement for finished seat "b".
@@ -1877,6 +1885,7 @@ fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
 	let phase_one_writer = AdmissionPolicy {
 		conductor_requests: true,
 		image_hold_recovery: false,
+		journal_outer_edges: false,
 	};
 
 	// Phase-1 wire compatibility proof before ANY image-hold event is written:
@@ -1968,6 +1977,7 @@ fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
 		item: "0".into(),
 		task: task(0, 1),
 		held: true,
+		cause: None,
 	};
 	let (refused_hold, _, hold_refusal) = send(
 		&mut state,
@@ -2097,6 +2107,7 @@ fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
 			item: "0".into(),
 			task: task(0, 2),
 			held: true,
+			cause: None,
 		},
 		Some(None),
 		ACTIVE,
@@ -2228,6 +2239,7 @@ fn partial_reading_withdrawal_prunes_revoked_origin_and_preserves_other_valid_pa
 			item: "0".into(),
 			task: task(0, 1),
 			held: true,
+			cause: None,
 		},
 	);
 	let applied = state.topology.as_deref().unwrap().clone();
@@ -2323,6 +2335,7 @@ fn partial_reading_withdrawal_prunes_revoked_origin_and_preserves_other_valid_pa
 			item: "0".into(),
 			task: task(0, 2),
 			held: true,
+			cause: None,
 		},
 	);
 	let applied = state.topology.as_deref().unwrap().clone();
@@ -2472,6 +2485,7 @@ fn mixed_standalone_page_image_and_independent_reading_survives_second_recovery(
 			item: "0".into(),
 			task: task(0, 1),
 			held: true,
+			cause: None,
 		},
 	);
 	let applied = state.topology.as_deref().unwrap().clone();
@@ -2563,6 +2577,7 @@ fn mixed_standalone_page_image_and_independent_reading_survives_second_recovery(
 			item: "0".into(),
 			task: task(0, 2),
 			held: true,
+			cause: None,
 		},
 	);
 	let applied = state.topology.as_deref().unwrap().clone();
@@ -2626,6 +2641,7 @@ fn ordinary_historical_judgment_hold_releases_slot_and_replays_cleanly() {
 			item: "0".into(),
 			task: task(0, 1),
 			held: true,
+			cause: None,
 		},
 	));
 	let q = &state.queues["q"];

@@ -4,7 +4,7 @@ status: accepted
 
 # Verifying an answered Ask after delivery
 
-Amended by [ADR 0273](0273-retire-mandatory-evidence-gates-and-add-bounded-delivery-follow-ups.md). Recipients decide without Ask Evidence and can request a Delivery Follow-up.
+Amended by [ADR 0274](0274-retire-mandatory-evidence-gates-and-add-bounded-delivery-follow-ups.md). Recipients decide without Ask Evidence and can request a Delivery Follow-up.
 
 In [#1606](https://github.com/kent8192/aidash/issues/1606), two OCR pages
 passed Goal judgment and Fold and reached the Collector. It held both pages.

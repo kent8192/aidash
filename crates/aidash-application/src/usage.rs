@@ -28,9 +28,13 @@ pub struct StorageSample {
 
 #[async_trait]
 pub trait UsageEvents: Send + Sync {
-	async fn pod_time(&self, event: PodTime) -> Result<()>;
+	async fn pod_time(&self, outside: &mut crate::OutsideTx, event: PodTime) -> Result<()>;
 	/// One daily sampling pass, so that an adapter can store it as one unit.
-	async fn storage_sampled(&self, samples: Vec<StorageSample>) -> Result<()>;
+	async fn storage_sampled(
+		&self,
+		outside: &mut crate::OutsideTx,
+		samples: Vec<StorageSample>,
+	) -> Result<()>;
 }
 
 /// Reports nowhere.
@@ -38,11 +42,15 @@ pub struct NoUsage;
 
 #[async_trait]
 impl UsageEvents for NoUsage {
-	async fn pod_time(&self, _: PodTime) -> Result<()> {
+	async fn pod_time(&self, _outside: &mut crate::OutsideTx, _: PodTime) -> Result<()> {
 		Ok(())
 	}
 
-	async fn storage_sampled(&self, _: Vec<StorageSample>) -> Result<()> {
+	async fn storage_sampled(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Vec<StorageSample>,
+	) -> Result<()> {
 		Ok(())
 	}
 }
@@ -78,7 +86,8 @@ impl Verdict {
 
 /// Decides whether new work may begin. A decision uses only state the
 /// Deployment already holds, so a slow or failing outside service never
-/// stops a running Tenant from starting work.
+/// stops a running Tenant from starting work. The caller may hold a transaction
+/// open, so the port takes no token and an adapter reads beside it, briefly.
 #[async_trait]
 pub trait Admission: Send + Sync {
 	async fn admit(&self, tenant: &str, work: Work) -> Result<Verdict>;
@@ -131,16 +140,24 @@ mod tests {
 	#[tokio::test]
 	async fn the_default_sink_accepts_every_event() {
 		let now = Utc::now();
-		NoUsage
-			.pod_time(PodTime {
-				allocation: Uuid::nil(),
-				receipt_digest: "a".repeat(64),
-				tenant: "acme".into(),
-				started_at: now,
-				ended_at: now,
-			})
+		crate::OutsideTx::test_root(async |outside| {
+			NoUsage
+				.pod_time(
+					outside,
+					PodTime {
+						allocation: Uuid::nil(),
+						receipt_digest: "a".repeat(64),
+						tenant: "acme".into(),
+						started_at: now,
+						ended_at: now,
+					},
+				)
+				.await
+		})
+		.await
+		.unwrap();
+		crate::OutsideTx::test_root(async |outside| NoUsage.storage_sampled(outside, vec![]).await)
 			.await
 			.unwrap();
-		NoUsage.storage_sampled(vec![]).await.unwrap();
 	}
 }

@@ -3,7 +3,10 @@ use crate::{Error, Result, ports::catalog::CatalogScope};
 use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	identity::catalog::{CatalogRestriction, RestrictionChange},
-	registry::{EntityRef, Entry, Search, rules::REGISTRY_KINDS},
+	registry::{
+		EntityRef, Entry, Search,
+		rules::{REGISTRY_KINDS, stored_kinds},
+	},
 };
 /// The admission key of a read check that decided `registry.read` without a Catalog Approval.
 /// It is separate from the `registry.read` admission of [`entry`] so that a read-only result
@@ -344,7 +347,7 @@ async fn walk(scope: &mut dyn CatalogScope, purpose: Walk<'_>) -> Result<Vec<Ent
 }
 pub async fn get(scope: &mut dyn CatalogScope, reference: &EntityRef) -> Result<Entry> {
 	let entry = entry(scope, reference, "registry.read").await?;
-	if !REGISTRY_KINDS.contains(&entry.kind.as_str()) {
+	if !stored_kinds().any(|kind| kind == entry.kind) {
 		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 	}
 	scope.check_pinned(&entry).await?;

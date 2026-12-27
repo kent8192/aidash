@@ -406,6 +406,30 @@ pub struct CommandExit<'a> {
 	pub exit_code: Option<i64>,
 }
 
+#[derive(
+	Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PathChangeKind {
+	Added,
+	Modified,
+	Deleted,
+}
+
+#[derive(
+	Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+pub struct ChangedPath {
+	pub path: String,
+	pub change: PathChangeKind,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub added_lines: Option<u64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub deleted_lines: Option<u64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub byte_delta: Option<i64>,
+}
+
 #[derive(Default)]
 pub struct Evidence {
 	pub drive_text_coverage: Vec<DriveTextCoverage>,
@@ -418,6 +442,12 @@ pub struct Evidence {
 	pub outside_versions: Vec<OutsideVersion>,
 	/// Advisory shell observations. Missing calls have no verdict semantics.
 	pub commands: Vec<(String, Option<CommandResult>)>,
+	pub changed_paths: Vec<ChangedPath>,
+	pub omitted_changed_paths: usize,
+	/// Internal observed `(old_digest, new_digest)` content identity for each
+	/// changed path (including paths beyond the judge-facing display cap).
+	/// Never rendered in the judge-facing deliverable summary.
+	pub changed_path_digests: BTreeMap<String, (Option<String>, Option<String>)>,
 }
 
 impl Evidence {
@@ -518,11 +548,19 @@ impl Evidence {
 			("completion_attachments", serialize(&self.attachments)?),
 			("outside_versions", serialize(&self.outside_versions)?),
 			("drive_text_coverage", serialize(&self.drive_text_coverage)?),
+			("changed_paths", serialize(&self.changed_paths)?),
 		];
-		let total: usize = lists.iter().map(|(_, entries)| entries.len()).sum();
+		let total: usize = lists
+			.iter()
+			.map(|(_, entries)| entries.len())
+			.sum::<usize>()
+			.saturating_add(self.omitted_changed_paths);
 		let mut block = json!({"and_more": format!("and {total} more")});
 		for (key, _) in &lists {
 			block[*key] = json!([]);
+		}
+		if self.omitted_changed_paths > 0 {
+			block["omitted_changed_paths"] = json!(self.omitted_changed_paths);
 		}
 		let mut included = 0;
 		'lists: for (key, entries) in lists {
@@ -668,6 +706,12 @@ fn feed_evidence_full(
 			}
 		}
 	}
+	feed_changed_paths(
+		hasher,
+		&evidence.changed_paths,
+		evidence.omitted_changed_paths,
+		&evidence.changed_path_digests,
+	);
 }
 
 fn feed_progress_evidence(hasher: &mut Sha256, input: &ProgressFingerprintInput<'_>) {
@@ -699,6 +743,12 @@ fn feed_progress_evidence(hasher: &mut Sha256, input: &ProgressFingerprintInput<
 				}
 			}
 		}
+		feed_changed_paths(
+			hasher,
+			&evidence.changed_paths,
+			evidence.omitted_changed_paths,
+			&evidence.changed_path_digests,
+		);
 	} else {
 		hasher.update([0]);
 	}
@@ -848,6 +898,78 @@ impl CommandResult {
 	}
 }
 
+fn feed_changed_paths(
+	hasher: &mut Sha256,
+	changed_paths: &[ChangedPath],
+	omitted: usize,
+	digests: &BTreeMap<String, (Option<String>, Option<String>)>,
+) {
+	// Keep empty pre-upgrade evidence fingerprints unchanged.
+	if changed_paths.is_empty() && omitted == 0 && digests.is_empty() {
+		return;
+	}
+	let mut sorted: Vec<_> = changed_paths.iter().collect();
+	sorted.sort();
+	feed_u64(hasher, sorted.len() as u64);
+	feed_u64(hasher, omitted as u64);
+	for entry in sorted {
+		feed_str(hasher, &entry.path);
+		hasher.update([match entry.change {
+			PathChangeKind::Added => 0,
+			PathChangeKind::Modified => 1,
+			PathChangeKind::Deleted => 2,
+		}]);
+		match entry.added_lines {
+			Some(n) => {
+				hasher.update([1]);
+				feed_u64(hasher, n);
+			}
+			None => hasher.update([0]),
+		}
+		match entry.deleted_lines {
+			Some(n) => {
+				hasher.update([1]);
+				feed_u64(hasher, n);
+			}
+			None => hasher.update([0]),
+		}
+		feed_opt_i64(hasher, entry.byte_delta);
+	}
+	if !digests.is_empty() {
+		feed_u64(hasher, digests.len() as u64);
+		for (path, (old_digest, new_digest)) in digests {
+			feed_str(hasher, path);
+			match old_digest {
+				Some(value) => {
+					hasher.update([1]);
+					feed_str(hasher, value);
+				}
+				None => hasher.update([0]),
+			}
+			match new_digest {
+				Some(value) => {
+					hasher.update([1]);
+					feed_str(hasher, value);
+				}
+				None => hasher.update([0]),
+			}
+		}
+	}
+}
+
+/// Collect distinct Markdown inline code spans in their order in the Goal
+/// for advisory command-result observation (never as a mechanical veto).
+pub fn named_commands(goal: &str) -> Vec<String> {
+	use pulldown_cmark::{Event, Parser};
+	let mut seen = BTreeSet::new();
+	Parser::new(goal)
+		.filter_map(|event| match event {
+			Event::Code(span) if !span.trim().is_empty() => Some(span.into_string()),
+			_ => None,
+		})
+		.filter(|command| seen.insert(command.clone()))
+		.collect()
+}
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1006,6 +1128,85 @@ mod tests {
 			submitted_content: "draft",
 		});
 		assert_ne!(val1, val2);
+	}
+
+	#[test]
+	fn changed_paths_fit_deliverable_block_and_affect_fingerprints() {
+		let evidence = Evidence {
+			changed_paths: (0..120)
+				.map(|i| ChangedPath {
+					path: format!("src/very/long/module/path/number_{i}/implementation.rs"),
+					change: PathChangeKind::Modified,
+					added_lines: Some(10),
+					deleted_lines: Some(2),
+					byte_delta: Some(42),
+				})
+				.collect(),
+			omitted_changed_paths: 5,
+			..Default::default()
+		};
+		let block = evidence.deliverable_block().unwrap();
+		assert!(serde_json::to_vec(&block).unwrap().len() <= 16 * 1024);
+		assert_eq!(block["omitted_changed_paths"], 5);
+		assert!(block["changed_paths"].as_array().unwrap().len() < 120);
+		assert!(block["and_more"].as_str().is_some());
+
+		let mut modified_evidence = Evidence {
+			changed_paths: vec![ChangedPath {
+				path: "src/lib.rs".into(),
+				change: PathChangeKind::Added,
+				added_lines: None,
+				deleted_lines: None,
+				byte_delta: Some(12),
+			}],
+			omitted_changed_paths: 0,
+			..Default::default()
+		};
+		let fp_added = ProgressEvidenceFingerprint::compute(&ProgressFingerprintInput {
+			evidence: Some(&modified_evidence),
+			attachment_digests: &[],
+			..Default::default()
+		});
+		modified_evidence.changed_paths[0].byte_delta = Some(99);
+		let fp_edited = ProgressEvidenceFingerprint::compute(&ProgressFingerprintInput {
+			evidence: Some(&modified_evidence),
+			attachment_digests: &[],
+			..Default::default()
+		});
+		assert_ne!(fp_added, fp_edited);
+
+		// Same byte_delta with a different observed content digest must still
+		// advance the progress fingerprint even though the summary is identical.
+		let mut same_size_a = Evidence {
+			changed_paths: vec![ChangedPath {
+				path: "src/lib.rs".into(),
+				change: PathChangeKind::Modified,
+				added_lines: None,
+				deleted_lines: None,
+				byte_delta: Some(0),
+			}],
+			omitted_changed_paths: 0,
+			changed_path_digests: BTreeMap::from([(
+				"src/lib.rs".into(),
+				(Some("a".repeat(64)), Some("b".repeat(64))),
+			)]),
+			..Default::default()
+		};
+		let fp_same_size_a = ProgressEvidenceFingerprint::compute(&ProgressFingerprintInput {
+			evidence: Some(&same_size_a),
+			attachment_digests: &[],
+			..Default::default()
+		});
+		same_size_a.changed_path_digests.insert(
+			"src/lib.rs".into(),
+			(Some("a".repeat(64)), Some("c".repeat(64))),
+		);
+		let fp_same_size_b = ProgressEvidenceFingerprint::compute(&ProgressFingerprintInput {
+			evidence: Some(&same_size_a),
+			attachment_digests: &[],
+			..Default::default()
+		});
+		assert_ne!(fp_same_size_a, fp_same_size_b);
 	}
 }
 

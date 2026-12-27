@@ -1715,3 +1715,107 @@ fn replay_of_a_follow_up_preserves_one_wake_and_never_reopens_the_item() {
 	assert!(after.follow_ups.request(&id).is_some());
 	assert_eq!(after.follow_ups.pending_wakes(now).count(), 0);
 }
+
+#[test]
+fn failure_delivery_reconciliation_returns_capacity_once_without_restarting_the_attempt() {
+	let (mut state, mut events) = running_pairs(1);
+	events.push(accept(
+		&mut state,
+		Change::LimitChanged {
+			queue: "q".into(),
+			limit: Some(1),
+		},
+	));
+	events.push(accept(&mut state, enqueue(1, 1)));
+	let capacity = || settle(0, task(0, 1), Outcome::CapacityReturned);
+	for seat in ["d", "e"] {
+		let (_, run) = seat_ids(0, seat);
+		events.push(accept(&mut state, open_reconciliation(0, seat, run)));
+		if seat == "d" {
+			// Never surrender a sibling's working slot, or turn a different
+			// reconciliation into an acknowledgement of this Run's delivery.
+			assert_eq!(
+				step(&mut state.clone(), capacity()).1,
+				Some(Refusal::StaleHolder)
+			);
+			let mut unrelated = state.clone();
+			accept(
+				&mut unrelated,
+				open_reconciliation(0, "e", Uuid::from_u128(71)),
+			);
+			assert_eq!(unrelated.queues["q"].state.running_count(), 0);
+			assert_eq!(
+				step(&mut unrelated, capacity()).1,
+				Some(Refusal::StaleHolder)
+			);
+		}
+		assert_eq!(
+			state.queues["q"].state.running_count(),
+			usize::from(seat == "d")
+		);
+	}
+	let attempt = state.current_attempt("q", "0").unwrap();
+	let row = &state.queues["q"].state.items["0"];
+	assert!(attempt.can_return_delivery_capacity(row, Some(seat_ids(0, "d").0)));
+	assert!(!attempt.can_return_delivery_capacity(row, Some(task(0, 1))));
+	events.push(accept(&mut state, dispatch(1)));
+	assert!(step(&mut state.clone(), dispatch(0)).1.is_some());
+	events.push(accept(&mut state, capacity()));
+	assert!(step(&mut state.clone(), capacity()).1.is_some());
+	let q = &state.queues["q"].state;
+	assert_eq!(q.running_count(), 1);
+	assert_eq!(q.items["1"].status, Status::Running);
+	assert_eq!(q.items["0"].capacity_returns, 1);
+	assert!(q.items["0"].child_task_id.is_none());
+	assert_eq!(json!(fold(&events).unwrap()), json!(state));
+}
+
+#[test]
+fn failure_delivery_reconciliation_never_competes_with_the_intervention_writer() {
+	let legacy = AdmissionPolicy::default();
+	let writer = AdmissionPolicy {
+		journal_outer_edges: true,
+		..legacy
+	};
+	for fenced in [false, true] {
+		let (mut state, mut events) = setup(1);
+		events.push(accept(&mut state, dispatch(0)));
+		let row = &state.queues["q"].state.items["0"];
+		assert!(legacy.may_reconcile_blocked_delivery(row));
+		assert!(!writer.may_reconcile_blocked_delivery(row));
+		let park = || {
+			command(
+				&state,
+				Change::InterventionParked {
+					queue: "q".into(),
+					item: "0".into(),
+					attempt: 1,
+					task: task(0, 1),
+					intervention_id: Uuid::from_u128(150),
+					generation: 1,
+					kind: aidash_domain::intervention::Kind::RepeatPause,
+					reason: "Check the Home Task before resuming delivery".into(),
+					safety: topology::work_queue::SlotParkingSafety {
+						attempt_uniquely_identified: true,
+						writer_fenced: true,
+						side_effects_settled_or_fenced: fenced,
+						cannot_double_count: true,
+					},
+				},
+			)
+		};
+		let Decision::Accepted { event, .. } = decide_with(&state, park(), writer).unwrap() else {
+			panic!("expected the Card Writer to record the pause")
+		};
+		events.push(event);
+		let replay = fold(&events).unwrap();
+		let queue = &replay.queues["q"].state;
+		assert_eq!(queue.running_count(), usize::from(!fenced));
+		assert_eq!(queue.items["0"].slot_parked, fenced);
+		assert!(!legacy.may_reconcile_blocked_delivery(&queue.items["0"]));
+		assert!(matches!(
+			decide_with(&replay, park(), writer),
+			Ok(Decision::Duplicate)
+		));
+	}
+}

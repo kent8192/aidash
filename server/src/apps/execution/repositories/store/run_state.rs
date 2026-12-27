@@ -68,6 +68,7 @@ impl Outage {
 pub(crate) struct FailureDelivery {
 	pub metadata: RunMetadata,
 	pub target: FailureTarget,
+	pub(in crate::apps::execution::repositories) recovery: RecoveryState,
 }
 
 enum FailureResolution {
@@ -167,7 +168,7 @@ impl Store {
 									}
 									fresh = true;
 									cursor = Some((raw.updated_at, raw.id));
-									let Ok((RunState::Waiting(wait), _)) =
+									let Ok((RunState::Waiting(wait), recovery)) =
 										crate::domain::run_state::decode(
 											raw.phase,
 											raw.pending.clone(),
@@ -280,7 +281,11 @@ row)
 )
 										.transpose()?;
 									if let Some(metadata) = metadata {
-										return Ok(Some(FailureDelivery { metadata, target }));
+										return Ok(Some(FailureDelivery {
+											metadata,
+											target,
+											recovery,
+										}));
 									}
 									// The lock above holds this Run's row at `raw.revision`, so its revision
 									// cannot have moved. Roll back rather than delete the lease row just
@@ -334,6 +339,7 @@ row)
 	/// cancellation for this exact attempt can replace failure delivery.
 	pub(crate) async fn finish_cancelled_declaration(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		federation: &crate::federation::Federation,
 		scope: &TenancyScope,
 		delivery: &FailureDelivery,
@@ -345,6 +351,7 @@ row)
 			|| run.causes.ended_by() != Some(aidash_domain::run_state::TerminalKind::CouldNot)
 			|| run.is_local(self.deployment.as_str())
 			|| !aidash_application::authorization::peer::admission::run_cancelled(
+				outside,
 				&crate::bootstrap::peer_admission_records(self),
 				run,
 			)
@@ -352,7 +359,7 @@ row)
 		{
 			return Ok(false);
 		}
-		let saved = self.run(scope, run.id).await?;
+		let saved = self.run(outside, scope, run.id).await?;
 		if saved.context.final_completion.is_some() || saved.context.final_settlement.is_some() {
 			return Ok(false);
 		}
@@ -388,72 +395,65 @@ row)
 		worker: Uuid,
 		resolution: FailureResolution,
 	) -> Result<bool> {
-		use aidash_domain::run_state::{CurrentWait, TransientError, WaitKind};
+		use aidash_domain::run_state::{RunEvent, RunSlot, next};
 		let (result, confirmed_attempt) = match resolution {
 			FailureResolution::Delivered(result) => (result, None),
 			FailureResolution::CancelledDeclaration(attempt) => {
 				(Ok(TaskStatus::Cancelled), Some(attempt))
 			}
 		};
-		let (state, error, kind, causes) = match result {
-			Ok(status) => {
-				let (state, kind) = match status {
-					TaskStatus::Completed => (
-						RunState::Completed(TerminalState {}),
-						aidash_domain::run_state::RunEventKind::Completed,
-					),
-					TaskStatus::Failed => (
-						RunState::Failed(TerminalState {}),
-						aidash_domain::run_state::RunEventKind::Failed,
-					),
-					TaskStatus::Cancelled | TaskStatus::Abandoned => (
-						RunState::Cancelled(TerminalState {}),
-						aidash_domain::run_state::RunEventKind::Cancelled,
-					),
-					TaskStatus::Open
-					| TaskStatus::Claimed
-					| TaskStatus::Running
-					| TaskStatus::Blocked => {
-						return Err(Error::Invalid(
-							"terminal delivery returned an executable task".into(),
-						));
-					}
-				};
-				let error = if status == TaskStatus::Failed {
-					delivery.target.reason().map(str::to_owned)
-				} else {
-					None
-				};
-				// Home may have completed the Task before failure delivery.
-				// Retain retries and unsafe call warnings in either case.
-				let causes = if status == TaskStatus::Completed {
-					Expr::cust("causes - 'current_wait' - 'terminal_cause'")
-				} else {
-					Expr::cust("causes - 'current_wait'")
-				};
-				(state, error, kind, causes)
-			}
-			Err(error) => {
-				let text: String = error.to_string().chars().take(512).collect();
-				(
-					RunState::Waiting(Box::new(WaitingState::FailureDelivery {
-						target: delivery.target,
-						wake_at: Utc::now() + chrono::Duration::seconds(5),
-						last_delivery_error: Some(text.clone()),
-					})),
-					Some(text.clone()),
-					aidash_domain::run_state::RunEventKind::FailurePending,
-					// Patch only the delivery diagnostics. The saved outcome and
-					// any unsafe invocation warnings belong to the Run.
-					Expr::cust_with_values(
-						"causes || ?::jsonb",
-						[Expr::value(json!({
-							"current_wait": CurrentWait { kind: WaitKind::Delivery, detail: text },
-							"last_transient_error": TransientError::Delivery,
-						}))],
-					),
-				)
-			}
+		let now = Utc::now();
+		let metadata = &delivery.metadata;
+		let slot = RunSlot {
+			state: RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+				target: delivery.target,
+				wake_at: now,
+				last_delivery_error: None,
+			})),
+			recovery: delivery.recovery.clone(),
+			control: metadata.control,
+			control_source: metadata.control_source,
+			control_revision: metadata.control_revision,
+			observed_input_seq: metadata.observed_input_seq,
+			step: metadata.step,
+			lease_owner: metadata.lease_owner,
+			causes: metadata.causes.clone(),
+			active_intervention: None,
+			tenant_deletion: None,
+		};
+
+		let outcome = result
+			.map_err(|error| super::super::worker::classify_failure(&error).delivery_failure());
+		let transition = next(slot, RunEvent::FinishFailureDelivery(outcome), now)?;
+		let slot = transition.slot;
+		let state = slot.state;
+		let kind = transition.effects.event_kind;
+		let pause = (slot.control == aidash_domain::RunControl::Paused)
+			.then_some(transition.effects.intervention);
+		let recovery = if state.phase().is_terminal() {
+			RecoveryState::default()
+		} else {
+			slot.recovery
+		};
+		let error = if state.phase() == aidash_domain::RunPhase::Failed {
+			delivery.target.reason().map(str::to_owned)
+		} else {
+			slot.causes.wait_detail().map(str::to_owned)
+		};
+		// Patch only delivery diagnostics. Unsafe call warnings and the original
+		// disposition belong to the Run. A completed Home clears the failure.
+		let causes = if state.phase() == aidash_domain::RunPhase::Completed {
+			Expr::cust("causes - 'current_wait' - 'terminal_cause'")
+		} else if state.phase().is_terminal() {
+			Expr::cust("causes - 'current_wait'")
+		} else {
+			Expr::cust_with_values(
+				"causes || ?::jsonb",
+				[Expr::value(json!({
+					"current_wait":slot.causes.current_wait,
+					"last_transient_error":slot.causes.last_transient_error,
+				}))],
+			)
 		};
 		let store = self.clone();
 		let scope = scope.clone();
@@ -483,10 +483,7 @@ row)
 						query
 							.value_expr(
 								a("pending"),
-								Expr::value(crate::domain::run_state::encode(
-									&state,
-									&RecoveryState::default(),
-								)?),
+								Expr::value(crate::domain::run_state::encode(&state, &recovery)?),
 							)
 							.value_expr(a("revision"), Expr::col(a("revision")).add(Expr::value(1)))
 							.value_expr(a("updated_at"), Expr::current_timestamp())
@@ -501,6 +498,20 @@ row)
 							.and_where(Expr::cust(
 								"phase='WAITING' AND set_config('aidash.input_ledger_worker','true',true)='true'",
 							));
+						if pause.is_some() {
+							query
+								.value("control", "PAUSED")
+								.value("control_source", "system")
+								.value_expr(
+									a("control_revision"),
+									Expr::col(a("control_revision")).add(Expr::value(1)),
+								)
+								.and_where(Expr::col("control").eq("ACTIVE"))
+								.and_where(
+									Expr::col("control_revision")
+										.eq(Expr::value(m.control_revision)),
+								);
+						}
 						let updated = match end {
 							Some(end) => {
 								// The Run saved why it failed before it told its Home.
@@ -533,6 +544,12 @@ row)
 						)
 						.await?;
 						let mut wakes = super::super::interventions::PostCommitWakes::empty();
+						if let Some(effect) = pause {
+							wakes.extend(
+								super::super::interventions::apply_effect(&mut **tx, m.id, &effect)
+									.await?,
+							);
+						}
 						if state.phase().is_terminal() {
 							wakes.extend(
 								super::super::interventions::transition(
@@ -608,7 +625,12 @@ row)
 		crate::apps::execution::repositories::inference::record_interruptions(&closed);
 		Ok(true)
 	}
-	pub async fn inspect_run(&self, scope: &TenancyScope, id: Uuid) -> Result<RunInspection> {
+	pub async fn inspect_run(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+		id: Uuid,
+	) -> Result<RunInspection> {
 		let raw: RawRun = aidash_server::database::query_as(
 			&Query::select()
 				.column(reinhardt::query::ColumnRef::Asterisk)
@@ -616,12 +638,16 @@ row)
 				.and_where(Expr::col(a("id")).eq(reinhardt::query::Expr::value(id)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_optional(self.pool.in_scope(scope))
+		.fetch_optional(self.pool.in_scope_with(outside, scope))
 		.await?
 		.ok_or_else(|| Error::NotFound("run".into()))?;
 		Ok(raw.inspect())
 	}
-	pub async fn inspect_runs(&self, scope: &TenancyScope) -> Result<Vec<RunInspection>> {
+	pub async fn inspect_runs(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+	) -> Result<Vec<RunInspection>> {
 		let rows: Vec<RawRun> = aidash_server::database::query_as(
 			&Query::select()
 				.column(reinhardt::query::ColumnRef::Asterisk)
@@ -630,7 +656,7 @@ row)
 				.limit(500)
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_all(self.pool.in_scope(scope))
+		.fetch_all(self.pool.in_scope_with(outside, scope))
 		.await?;
 		Ok(rows.into_iter().map(RawRun::inspect).collect())
 	}

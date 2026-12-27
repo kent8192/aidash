@@ -1,4 +1,4 @@
-//! Card Writer decisions for Delivery Follow-ups (ADR 0273). A request is
+//! Card Writer decisions for Delivery Follow-ups (ADR 0274). A request is
 //! outside the original item's Work, Layer, judge and dispatch pool.
 use super::delivery::{Delivery, DeliveryProducer, Destination};
 use crate::{

@@ -409,6 +409,8 @@ pub struct ItemExecution {
 	pub judge_generation: u64,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub judge_until: Option<chrono::DateTime<chrono::Utc>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub judgment_hold_cause: Option<crate::goal::machine::HoldCause>,
 	#[serde(default)]
 	pub deferred_notices: Vec<PendingItemNotice>,
 
@@ -644,6 +646,7 @@ impl ItemExecution {
 			evidence_history: Default::default(),
 			judge_generation: Default::default(),
 			judge_until: None,
+			judgment_hold_cause: None,
 			deferred_notices: Default::default(),
 
 			open_requests: Vec::new(),

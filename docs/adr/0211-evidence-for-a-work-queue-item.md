@@ -4,7 +4,7 @@ status: accepted
 
 # Evidence for a Work Queue Item
 
-Amended by [ADR 0273](0273-retire-mandatory-evidence-gates-and-add-bounded-delivery-follow-ups.md). Item Evidence becomes advisory. Evidence Requirements and Independent Reading end.
+Amended by [ADR 0274](0274-retire-mandatory-evidence-gates-and-add-bounded-delivery-follow-ups.md). Item Evidence becomes advisory. Evidence Requirements and Independent Reading end.
 
 Decided on 2026-12-13 for [#1558](https://github.com/kent8192/aidash/issues/1558).
 

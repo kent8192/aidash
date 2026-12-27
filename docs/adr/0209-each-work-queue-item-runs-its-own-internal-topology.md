@@ -4,7 +4,7 @@ status: accepted
 
 # Each Work Queue Item runs its own internal Topology
 
-Amended by [ADR 0273](0273-retire-mandatory-evidence-gates-and-add-bounded-delivery-follow-ups.md). Item Goals use written criteria. Recipients can ask the delivering Agent for missing work after settlement.
+Amended by [ADR 0274](0274-retire-mandatory-evidence-gates-and-add-bounded-delivery-follow-ups.md). Item Goals use written criteria. Recipients can ask the delivering Agent for missing work after settlement.
 
 [ADR 0260](0260-applied-topology-carries-confirmed-plan-inputs-and-queued-revocations-hold.md) pins each attempt's `PinnedRevision` at `ItemDispatched`, reads immutable confirmed plan inputs from `AppliedTopology`, defers their Run Input admission past Independent Reading isolation, and places queues in Authority Hold on deferred revocation.
 

@@ -71,6 +71,12 @@ impl ErasedItem {
 					| Outcome::Reconcile(text),
 				..
 			} if self.is(queue, item) => self.learn_reason(text),
+			Change::InterventionParked {
+				queue,
+				item,
+				reason: text,
+				..
+			} if self.is(queue, item) => self.learn_reason(text),
 			Change::QueuePassRecorded {
 				queue, item, pass, ..
 			} if self.is(queue, item) => self.results.push(pass.content.clone()),
@@ -394,6 +400,12 @@ impl Change {
 				reason: text,
 				..
 			}
+			| Self::InterventionParked {
+				queue,
+				item,
+				reason: text,
+				..
+			}
 			| Self::ItemParticipantUpdated {
 				queue,
 				item,
@@ -480,6 +492,7 @@ impl Change {
 			}
 			| Self::QueuesClosed { reason: text }
 			| Self::QueueClosed { reason: text, .. }
+			| Self::InterventionHoldCleared { reason: text, .. }
 			| Self::GuardedStop { reason: text, .. }
 			| Self::Stopped { reason: text, .. } => erased.quoted(text),
 			Self::NodeDelivery {
@@ -527,6 +540,7 @@ impl Change {
 			| Self::NodeStopConfirmed { .. }
 			| Self::RunEnded { .. }
 			| Self::Readmitted { .. }
+			| Self::InterventionResumeAuthorized { .. }
 			| Self::ItemMigrated { .. }
 			| Self::JudgeLease { .. }
 			| Self::ItemParticipantBound { .. }

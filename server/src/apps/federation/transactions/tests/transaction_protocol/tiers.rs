@@ -1,5 +1,6 @@
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 
 #[rstest::rstest]
 #[tokio::test]
@@ -38,10 +39,14 @@ async fn independent_database_tiers_converge_after_partial_partition(
             "isolation":"serializable","deadline":Utc::now()+Duration::minutes(5),
             "participants":nodes.iter().zip(&threads).map(|(node,thread)|json!({"node_id":node.address,
                 "mutations":[{"kind":"thread_title","thread_id":thread,"expected_revision":if abort {0}else{repetition},"title":"Committed"}]})).collect::<Vec<_>>() })).unwrap();
-		coordinator::submit(&nodes[0].f, &manifest).await.unwrap();
+		test_root(async |outside| coordinator::submit(outside, &nodes[0].f, &manifest).await)
+			.await
+			.unwrap();
 		steps(&nodes[0], manifest.id, count * 2).await;
 		if abort {
-			coordinator::abort(&nodes[0].f, manifest.id).await.unwrap();
+			test_root(async |outside| coordinator::abort(outside, &nodes[0].f, manifest.id).await)
+				.await
+				.unwrap();
 		} else {
 			steps(&nodes[0], manifest.id, 1).await;
 		}
@@ -51,24 +56,35 @@ async fn independent_database_tiers_converge_after_partial_partition(
 			assert_eq!(node.get(&format!("/api/threads/{thread}")).await.0, 503);
 		}
 		assert!(
-			!coordinator::status(&nodes[0].f, manifest.id)
-				.await
-				.unwrap()
-				.complete
+			!aidash_server::database::test_root(async |outside| coordinator::status(
+				outside,
+				&nodes[0].f,
+				manifest.id
+			)
+			.await)
+			.await
+			.unwrap()
+			.complete
 		);
 		nodes[1].restart().await;
 		let restored = std::time::Instant::now();
 		for _ in 0..count * 4 + 5 {
-			if coordinator::advance(&nodes[0].f, manifest.id)
-				.await
-				.unwrap()
-				.complete
+			if aidash_server::database::test_root(async |outside| {
+				coordinator::advance(outside, &nodes[0].f, manifest.id).await
+			})
+			.await
+			.unwrap()
+			.complete
 			{
 				break;
 			}
 		}
 		assert!(restored.elapsed() < std::time::Duration::from_secs(180));
-		let result = coordinator::status(&nodes[0].f, manifest.id).await.unwrap();
+		let result = aidash_server::database::test_root(async |outside| {
+			coordinator::status(outside, &nodes[0].f, manifest.id).await
+		})
+		.await
+		.unwrap();
 		assert!(result.complete, "{result:?}");
 		assert_eq!(
 			result.decision.as_deref(),
@@ -76,12 +92,14 @@ async fn independent_database_tiers_converge_after_partial_partition(
 		);
 		for (node, thread) in nodes.iter().zip(&threads) {
 			assert_eq!(
-				node.f
+				aidash_server::database::test_root(async |outside| node
+					.f
 					.store
-					.thread(&TEST_FIXTURE, *thread)
-					.await
-					.unwrap()
-					.revision,
+					.thread(outside, &TEST_FIXTURE, *thread)
+					.await)
+				.await
+				.unwrap()
+				.revision,
 				if abort { 0 } else { repetition + 1 }
 			);
 			assert_eq!(node.get(&format!("/api/threads/{thread}")).await.0, 200);
