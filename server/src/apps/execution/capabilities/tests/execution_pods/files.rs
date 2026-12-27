@@ -487,6 +487,175 @@ async fn a_patch_without_an_answer_is_returned_to_the_caller(
 	p.close().await;
 }
 
+/// A queue Ask starts a reviewer. Its note and its eventual answer each
+/// carry a separate file to the same reader and schedule their own archive.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_queue_item_exchanges_files_with_its_reviewer(#[future] pod: Pod) {
+	use aidash_server::apps::drives::models::DriveJobsRow;
+	use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
+	use aidash_server::collaboration::models::ChannelAttachment;
+	use reinhardt::db::orm::Model;
+
+	let p = pod.await;
+	let capabilities = CapabilityWorker::start(&p);
+	let address =
+		aidash_domain::nodes::NodeAddress::derived(p.f.config.deployment.as_str(), "acme");
+	let mut policy = serde_json::from_value(p.policy.clone()).unwrap();
+	aidash_application::registry::system::install_subjects(&mut policy, &address);
+	common::replace_policy(&p.f.store, "acme", json!(policy)).await;
+	let files = [
+		("pages/p1/reviewer", "question.txt", "Check the total: 42"),
+		("pages/p1/reader", "board.txt", "First subtotal: 17"),
+		("pages/p1/reader", "answer.txt", "Verified: 42"),
+	];
+	for (_, filename, text) in files {
+		p.runner
+			.lock()
+			.files
+			.insert(filename.into(), text.as_bytes().to_vec());
+	}
+	let participants = ["feeder", "reader", "reviewer", "collector"]
+		.map(|id| json!({"id":id,"agent":"research@1.1.0","why":"Review one page"}));
+	let doc = json!({
+		"participants":participants,
+		"threads":[
+			{"id":"feed","participants":["feeder","reader"],"writers":["feeder","reader"],"ask":[],"pass":[["feeder","reader"]],"why":"Submit pages"},
+			{"id":"review","participants":["reader","reviewer"],"writers":["reader","reviewer"],"ask":[["reader","reviewer"]],"pass":[],"why":"Check each page"},
+			{"id":"collect","participants":["reader","collector"],"writers":["reader","collector"],"ask":[],"pass":[["reader","collector"]],"why":"Collect results"}
+		],
+		"load_balancing":[{"queue":"pages","members":["reader","reviewer"],
+			"completion_criteria":"Verify the total.","why":"One independent review per page"}],
+		"entry_points":["feeder"],"exit_points":["collector"],"why_entry_exit":"Collect all reviews."
+	});
+	p.runner.script([
+		call("goal_propose", json!({"goal":"Review the page."})),
+		call("topology_apply", json!({"document":doc.to_string()})),
+		call("work_handoff", json!({"instruction":"Process page one."})),
+	]);
+	p.runner.script_for(
+		"feeder",
+		[call(
+			"queue_enqueue",
+			json!({"queue":"pages","final":true,"items":[{"item_id":"p1","instruction":"Check the total."}]}),
+		)],
+	);
+	p.runner.script_for(
+		"reader",
+		[call(
+			"ask",
+			json!({"thread":"review","to":"reviewer","content":"Please check.","files":["question.txt"]}),
+		)],
+	);
+	p.runner.script_for(
+		"reviewer",
+		[
+			call(
+				"write_note",
+				json!({"thread":"review","content":"Partial calculation.","files":["board.txt"]}),
+			),
+			call(
+				"work_return",
+				json!({"content":"Review finished.","files":["answer.txt"]}),
+			),
+		],
+	);
+	common::expect(
+		p.post(
+			"/api/threads",
+			json!({
+				"request":"Review the page.",
+				"node":address.node,
+				"task_model":{"model":{"id":"model","version":"1.0.0"}}
+			}),
+		)
+		.await,
+		200,
+	);
+	let harness = aidash_server::harness::Harness {
+		federation: p.f.clone(),
+	};
+	let store = &p.f.store;
+	for (recipient, filename, text) in files {
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+		let deliveries = 'wait: loop {
+			let runs = store.runs(&TEST_FIXTURE).await.unwrap();
+			for run in &runs {
+				assert_ne!(
+					run.phase(),
+					aidash_domain::RunPhase::Failed,
+					"{:?}",
+					run.causes
+				);
+				let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+				if task.title != recipient {
+					continue;
+				}
+				let inputs = store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+				let delivered: Vec<_> = inputs
+					.into_iter()
+					.filter(|i| i.is_thread_record() && i.content.contains(filename))
+					.collect();
+				if !delivered.is_empty() {
+					break 'wait delivered;
+				}
+			}
+			assert!(
+				tokio::time::Instant::now() < deadline,
+				"{recipient} did not receive {filename}"
+			);
+			if !harness.worker_once().await.unwrap() {
+				Box::pin(work_queue_evaluation_pass(&p.f, chrono::Utc::now()))
+					.await
+					.unwrap();
+				tokio::time::sleep(Duration::from_millis(30)).await;
+			}
+		};
+		let [input] = deliveries.as_slice() else {
+			panic!("Expected one delivery to {recipient}: {deliveries:?}");
+		};
+		assert!(input.message_id.is_some());
+		let digest = aidash_server::capabilities::objects::digest(text.as_bytes());
+		assert!(input.content.contains(&digest), "{input:?}");
+		let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let attachments = ChannelAttachment::objects()
+			.filter(ChannelAttachment::field_message_key().eq(input.message_id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		let [attachment] = attachments.as_slice() else {
+			panic!("Expected one attachment on the message for {filename}");
+		};
+		assert_eq!(attachment.filename, filename);
+		assert_eq!(attachment.sha256, digest);
+		assert!(
+			input.content.contains(&attachment.id.to_string()),
+			"{input:?}"
+		);
+	}
+	capabilities.stop().await;
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let jobs = DriveJobsRow::objects()
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(jobs.len(), files.len());
+	for (_, filename, text) in files {
+		let digest = aidash_server::capabilities::objects::digest(text.as_bytes());
+		assert!(jobs.iter().any(|job| {
+			let plan = json!(job.plan);
+			let put = &plan["changes"][0]["Put"];
+			put["digest"] == digest
+				&& put["path"]
+					.as_str()
+					.is_some_and(|path| path.ends_with(filename))
+		}));
+	}
+	p.close().await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
@@ -672,7 +841,7 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			.insert(filename.into(), bytes.to_vec());
 		let ask = call(
 			"ask",
-			json!({"to":seat,"thread":format!("{seat}-file"),"content":"Return your original file."}),
+			json!({"to":seat,"thread":format!("{seat}-file"),"content":format!("Return the original file from {seat}.")}),
 		);
 		let shell = (seat == "first").then(|| {
 			call(
@@ -741,6 +910,19 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 		};
 		assert_eq!(thread, format!("{seat}-file"));
 		assert_eq!(sha256, aidash_server::capabilities::objects::digest(bytes));
+		if seat == "second" {
+			// The hub has already imported the first reply. Its source message
+			// must not put that reply in the other spoke's Thread preview.
+			let state = p.runner.lock();
+			let prompt = state
+				.model_requests
+				.iter()
+				.filter(|body| runner::participant_id(body).as_deref() == Some("second"))
+				.map(|body| body["messages"].to_string())
+				.find(|text| text.contains("Return the original file from second."))
+				.expect("the second spoke received its own Ask");
+			assert!(!prompt.contains("Here is first.bin."), "{prompt}");
+		}
 		let path = format!("threads/{hub_thread}/{filename}");
 		p.runner.script_for(
 			"hub",
@@ -752,12 +934,9 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 		let metadata = loop {
 			let hub = p.f.store.run(&TEST_FIXTURE, hub_run).await.unwrap();
-			if let Some((_, read)) = tool_results(&hub)
-				.into_iter()
-				.find(|(name, result)| {
-					name == "thread_read" && result["metadata"]["id"] == json!(attachment)
-				})
-			{
+			if let Some((_, read)) = tool_results(&hub).into_iter().find(|(name, result)| {
+				name == "thread_read" && result["metadata"]["id"] == json!(attachment)
+			}) {
 				break read["metadata"].clone();
 			}
 			assert!(
@@ -1281,7 +1460,7 @@ async fn conducted_skill_author(p: &Pod, bind_skill: bool) -> aidash_server::har
 	// Keep the Skill-support tools, but disable built-in Skills so the test
 	// inventories only the custom Skill this Agent may bind.
 	author.config["remove_default"] = json!(
-		aidash_domain::exposure::ExposurePolicy::Deferred(Default::default())
+		aidash_domain::exposure::ExposurePolicy::Deferred
 			.default_tools()
 			.into_iter()
 			.filter(|name| !matches!(*name, "file_read" | "skill_asset_read"))
@@ -1292,10 +1471,7 @@ async fn conducted_skill_author(p: &Pod, bind_skill: bool) -> aidash_server::har
 			)
 			.collect::<Vec<_>>()
 	);
-	// Room for the shell and `file_read` beside a team member's own tools.
-	author.config["exposure"] = json!({
-		"version":"deferred@1","metadata_bytes":12288,"schema_bytes":32768,"skill_bytes":12288
-	});
+	author.config["exposure"] = json!({"version":"deferred@1"});
 	for entry in [
 		guide,
 		skill("unrelated-guide", "Unrelated guide"),
@@ -1485,5 +1661,245 @@ async fn a_conducted_participant_without_the_skill_binding_cannot_load_it(#[futu
 		refused["error"].is_string() || refused["status"] != "loaded",
 		"an unbound Skill loaded: {refused}"
 	);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn goal_evidence_skips_attachment_snapshots_without_a_goal_and_preserves_staging_limits_and_publish_veto(
+	#[future] pod: Pod,
+) {
+	let p = pod.await;
+	let _worker = CapabilityWorker::start(&p);
+	sqlx::query(
+		"INSERT INTO core_capacity_limits (tenant, completion_attachment_files, revision, updated_at) \
+		 VALUES ('acme', 1, 1, CURRENT_TIMESTAMP)",
+	)
+	.execute(p.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	p.runner
+		.lock()
+		.files
+		.insert("report.txt".into(), b"final deliverable".to_vec());
+
+	let new_run = async |title: &str, goal: Option<&str>| {
+		let node = aidash_domain::nodes::NodeName::derived("acme");
+		let (status, opened) = p
+			.post(
+				"/api/threads",
+				json!({
+					"title": title,
+					"request": "Complete the work",
+					"goal": goal,
+					"target_kind": "node",
+					"target": {"id": node, "version": "1"}
+				}),
+			)
+			.await;
+		assert_eq!(status, 200, "{opened}");
+		let task_id: Uuid = serde_json::from_value(opened["task"]["id"].clone()).unwrap();
+		let (status, delegated) = p
+			.post(
+				&format!("/api/tasks/{task_id}/delegate"),
+				json!({
+					"node_id": p.f.config.deployment,
+					"agent": {"id": "research", "version": "1.1.0"}
+				}),
+			)
+			.await;
+		assert_eq!(status, 200, "{delegated}");
+		p.f.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|run| run.task_id == task_id)
+			.expect("delegated Run")
+	};
+
+	// 1. goal=None with >configured file count reaches explicit staging capacity
+	// refusal with zero Runner file snapshots.
+	let over_limit = new_run("Over attachment limit", None).await;
+	p.runner.script([json!({
+		"role": "assistant",
+		"content": json!({
+			"text": "Two files attached.",
+			"attachments": ["missing-a.txt", "missing-b.txt"]
+		})
+		.to_string()
+	})]);
+	let failed_over = p.drive(over_limit.id).await;
+	assert_eq!(failed_over.phase(), aidash_server::domain::RunPhase::Failed);
+	assert_eq!(
+		p.runner.calls("/v2/files/manifest"),
+		0,
+		"goal=None must not snapshot attachments before staging capacity checks"
+	);
+	assert_eq!(p.runner.calls("/v2/files/read"), 0);
+	assert!(
+		format!("{:?}", failed_over.causes).contains("completion_attachment_files"),
+		"expected explicit completion_attachment_files refusal, got {:?}",
+		failed_over.causes
+	);
+
+	// 2. goal=None with a valid single file stages once and publishes.
+	let single_no_goal = new_run("Single file without goal", None).await;
+	p.runner.script([json!({
+		"role": "assistant",
+		"content": json!({
+			"text": "One file attached.",
+			"attachments": ["report.txt"]
+		})
+		.to_string()
+	})]);
+	let completed_no_goal = p.drive(single_no_goal.id).await;
+	assert_eq!(
+		completed_no_goal.phase(),
+		aidash_server::domain::RunPhase::Completed,
+		"{:?}",
+		completed_no_goal.causes
+	);
+	assert_eq!(
+		p.runner.calls("/v2/files/manifest"),
+		1,
+		"valid single file without a Goal must be snapshotted/staged once, not twice"
+	);
+	assert_eq!(p.runner.calls("/v2/files/read"), 1);
+	let (status, history) = common::get(
+		&p.app,
+		&p.token,
+		&format!("/api/threads/{}/message-history", single_no_goal.thread_id),
+	)
+	.await;
+	assert_eq!(status, 200, "{history}");
+	let published: Vec<_> = history["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.flat_map(|message| message["attachments"].as_array().unwrap())
+		.collect();
+	assert_eq!(published.len(), 1, "{history}");
+	assert_eq!(published[0]["filename"], "report.txt");
+
+	// Identical answers and attachment metadata must still bind the judgment
+	// to the exact file bytes the worker observed.
+	let mut digests = Vec::new();
+	for (index, bytes) in [b"final deliverable", b"other deliverable"]
+		.into_iter()
+		.enumerate()
+	{
+		p.runner
+			.lock()
+			.files
+			.insert("report.txt".into(), bytes.to_vec());
+		let with_goal = new_run("Single file with goal", Some("Attach report.txt")).await;
+		p.runner.script([
+			json!({
+				"role": "assistant",
+				"content": json!({
+					"text": "Attached for judgment.",
+					"attachments": ["report.txt"]
+				})
+				.to_string()
+			}),
+			json!({
+				"role": "assistant",
+				"content": format!(
+					"```json\n{}\n```",
+					json!({"verdict": "met", "reason": "report.txt attachment evidence verified"})
+				)
+			}),
+		]);
+		let completed_with_goal = p.drive(with_goal.id).await;
+		assert_eq!(
+			completed_with_goal.phase(),
+			aidash_server::domain::RunPhase::Completed,
+			"{:?}",
+			completed_with_goal.causes
+		);
+		assert_eq!(
+			p.runner.calls("/v2/files/manifest"),
+			1 + 2 * (index + 1),
+			"with a Goal, snapshot once for judgment and once for staging"
+		);
+		assert_eq!(p.runner.calls("/v2/files/read"), 2 + index);
+		let record = completed_with_goal
+			.context
+			.goal_judging
+			.last
+			.as_ref()
+			.unwrap();
+		digests.push(
+			record
+				.input_digest
+				.clone()
+				.expect("persisted Goal judge input digest"),
+		);
+	}
+	assert_ne!(
+		digests[0], digests[1],
+		"same-size file changes must affect judgment evidence"
+	);
+	let judge_seen = p.runner.lock().model_requests.iter().any(|req| {
+		let text = req["messages"].to_string();
+		text.contains("You judge whether a task's Goal has been met") && text.contains("report.txt")
+	});
+	assert!(
+		judge_seen,
+		"Goal judge request must carry attachment evidence"
+	);
+
+	// 4. goal=None retains the unresolved-publication veto.
+	let vetoed = new_run("Unresolved publish veto", None).await;
+	let veto_worker = Uuid::new_v4();
+	let mut leased =
+		p.f.store
+			.lease_run(veto_worker, 30)
+			.await
+			.unwrap()
+			.expect("lease vetoed Run");
+	assert_eq!(leased.id, vetoed.id);
+	leased
+		.context
+		.publish_failures
+		.push(aidash_domain::goal::evidence::PublishAttempt {
+			destination: "drive:acme/reports/out.txt".into(),
+			at: chrono::Utc::now(),
+			failure: Some(aidash_domain::goal::evidence::PublishFailure {
+				code: "CONFLICT".into(),
+				message: "base version moved".into(),
+			}),
+		});
+	p.f.store
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			veto_worker,
+			aidash_domain::run_state::RunEventKind::SourcesObserved,
+		)
+		.await
+		.unwrap();
+	p.f.store
+		.release_lease(&TEST_FIXTURE, vetoed.id, veto_worker)
+		.await
+		.unwrap();
+	p.runner
+		.script([json!({"role": "assistant", "content": "Stopping without retrying publish."})]);
+	let finished_veto = p.drive(vetoed.id).await;
+	assert_eq!(
+		finished_veto.phase(),
+		aidash_server::domain::RunPhase::Failed
+	);
+	assert!(
+		finished_veto
+			.context
+			.final_completion
+			.as_ref()
+			.and_then(|completion| completion.harness_failure.as_ref())
+			.is_some(),
+		"unresolved publication attempt must still veto completion when goal=None"
+	);
+
 	p.close().await;
 }

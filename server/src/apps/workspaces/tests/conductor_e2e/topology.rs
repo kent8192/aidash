@@ -1353,6 +1353,121 @@ async fn a_model_less_agent_needs_a_named_model_and_a_pinned_agent_refuses_one(
 	);
 }
 
+/// A pinned model's Catalog restriction names its consuming Agent, not the
+/// Conductor planning that Agent (ADR 0095 and ADR 0192).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_conducted_agent_can_use_its_own_restricted_pinned_model(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let seat = |agent: &str| {
+		let mut team = document();
+		team["participants"][0]["agent"] = json!(agent);
+		team
+	};
+	let intended = seat("model-worker@1.0.0");
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call(
+				"topology_check",
+				json!({"document":seat("other-worker@1.0.0").to_string()}),
+			),
+			call("topology_check", json!({"document":intended.to_string()})),
+			call("topology_apply", json!({"document":intended.to_string()})),
+			call(
+				"work_handoff",
+				json!({"instruction":"Verify the restricted report."}),
+			),
+			ask_user("The team is in place; continue?"),
+		],
+	)
+	.await;
+
+	// Keep the Conductor's model unrestricted. Only the new child's model
+	// has a Catalog restriction, so a refused plan is not a failed Root Run.
+	let f = &scenario.runtime;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
+	model.id = "child-model".into();
+	f.registry.register(&tenant, model).await.unwrap();
+	let reference = json!({"id":"child-model","version":"1.0.0"});
+	let address = NodeAddress::derived(f.config.deployment.as_str(), "acme");
+	// Direct Agent approvals require their dependencies to be approved;
+	// a restriction can only name an existing subject or a co-approved
+	// Agent. Stage both approvals before the worker is ticked at all.
+	let (status, approved) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/authorization/acme/catalog/approvals",
+		json!({"node":address.node,"approvals":[{
+			"entry":reference,"expected_revision":0,"enabled":true,"scope":"deployment"
+		}]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+	assert_eq!(approved[0]["revision"], 1, "{approved}");
+	register_agents(
+		&scenario,
+		&[
+			("model-worker", json!({"model":reference})),
+			("other-worker", json!({"model":reference})),
+		],
+	)
+	.await;
+	let subject = aidash_domain::qualified_agent(&address, "model-worker", "1.0.0");
+	let (status, approved) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/authorization/acme/catalog/approvals",
+		json!({"node":address.node,"approvals":[{
+			"entry":reference,"expected_revision":1,"enabled":true,"scope":"deployment",
+			"restriction":{"subjects":[subject],"groups":[]}
+		}]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+	assert_eq!(approved[0]["restriction"]["subjects"], json!([subject]));
+
+	script_participants(&scenario, vec![], vec![say("Restricted report verified.")]);
+	scenario
+		.advance_until(|run| run.recovery.team_wait || run.recovery.handoff_task.is_some())
+		.await;
+	scenario
+		.advance_until(|run| {
+			!run.recovery.team_wait
+				&& run.recovery.handoff_task.is_none()
+				&& run.phase() == RunPhase::Waiting
+		})
+		.await;
+	assert!(scenario.requests.lock().unwrap().iter().any(|request| {
+		!request["tools"].to_string().contains("goal_propose")
+			&& request["messages"]
+				.to_string()
+				.contains("Verify the restricted report.")
+	}));
+	// A different approved Agent using the same model is not a consumer
+	// named by its Catalog restriction.
+	assert_violation(&result_of(&scenario, 1), "models", "model_unavailable", "");
+	for index in [2, 3] {
+		let result = result_of(&scenario, index);
+		assert!(
+			violations(&result).is_empty() && result.contains("violations"),
+			"the intended Agent's model is approved: {result}"
+		);
+	}
+	let card = scenario.card().await;
+	assert_eq!(card["topology"]["revision"], 1, "{card}");
+	assert_eq!(
+		card["topology"]["document"]["participants"][0]["agent"], "model-worker@1.0.0",
+		"{card}"
+	);
+}
+
 /// Rules 7 and 10 for a Node seat: it must consent, and work never returns to
 /// the Node it came from.
 #[rstest::rstest]
@@ -2106,6 +2221,602 @@ pub(super) async fn member_inputs(scenario: &Scenario, id: &str) -> Vec<String> 
 
 fn script_is_consumed(scenario: &Scenario) -> bool {
 	scenario.responses.lock().unwrap().is_empty()
+}
+
+/// Seed the pre-upgrade reduction of the actual forwarded Pass, preserving
+/// its committed anchor and all fields except the old eligibility flag.
+async fn check_pass_cache_upgrade(scenario: &Scenario, worker: &Harness, sender: Uuid) {
+	use aidash_server::cache::{
+		CachedSubnodeJournal, JournalIdentity, LatestJournalPointer,
+		SUBNODE_JOURNAL_FORMAT_VERSION as CURRENT, journal_latest_key, journal_versioned_key,
+	};
+	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	let card = scenario.card().await;
+	let subnode: Uuid =
+		serde_json::from_value(card["task_plan"]["cards"]["review"].clone()).unwrap();
+	let store = &scenario.runtime.store;
+	let mut tx =
+		aidash_server::database::scope::begin_fixture_deployment(store.pool.fixture_driver())
+			.await
+			.unwrap();
+	// orm-query-exception: project the local stream's placement and Card trace with the same database functions as the cache reader.
+	let sql = Query::select()
+		.column(Alias::new("tenant"))
+		.column(Alias::new("node"))
+		.expr(Expr::cust("COALESCE(card_thread_id, id)"))
+		.expr(Expr::cust("public.aidash_cache_placement(tenant, node)"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("id").eq(Expr::value(subnode)))
+		.to_string(PostgresQueryBuilder);
+	let (tenant, node, card_trace, placement): (String, String, Uuid, String) =
+		sqlx::query_as(&sql).fetch_one(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
+	let identity = JournalIdentity {
+		deployment: scenario.runtime.config.deployment.as_str().to_owned(),
+		tenant,
+		node,
+		card_trace,
+		placement,
+		subnode,
+	};
+	let cache = store.journal_cache();
+	let generation = cache.history_generation();
+	let latest = journal_latest_key(&identity, generation, CURRENT);
+	let head: LatestJournalPointer = cache
+		.inspect_raw(&latest)
+		.await
+		.expect("plan warmed the Pass stream");
+	let exact = journal_versioned_key(&identity, generation, CURRENT, head.sequence);
+	let mut old: CachedSubnodeJournal = cache.inspect_raw(&exact).await.unwrap();
+	let member = old.state.members.get_mut("b").unwrap();
+	assert_eq!(member.run, Some(sender));
+	assert!(member.returned);
+	member.returned = false;
+	old.format_version = 3;
+	cache.safe_delete(&latest).await;
+	cache.safe_delete(&exact).await;
+	cache
+		.seed_raw(
+			&journal_versioned_key(&identity, generation, 3, head.sequence),
+			&old,
+		)
+		.await;
+	let legacy_pointer = journal_latest_key(&identity, generation, 3);
+	cache
+		.seed_raw(
+			&legacy_pointer,
+			&LatestJournalPointer {
+				format_version: 3,
+				..head.clone()
+			},
+		)
+		.await;
+	// Same committed head. Reading the old exact hit would restore false.
+	scenario.card().await;
+	let rebuilt: CachedSubnodeJournal = cache.inspect_raw(&exact).await.unwrap();
+	assert!(rebuilt.state.members["b"].returned);
+	// Leave only v3 as a possible anchor. C's reply advances the stream
+	// before A returns, while B is still parked.
+	cache.safe_delete(&latest).await;
+	cache.safe_delete(&exact).await;
+	for _ in 0..80 {
+		tick(worker).await;
+		scenario.card().await;
+		let current: LatestJournalPointer = cache.inspect_raw(&latest).await.unwrap();
+		if current.sequence > head.sequence {
+			let entry: CachedSubnodeJournal = cache
+				.inspect_raw(&journal_versioned_key(
+					&identity,
+					generation,
+					CURRENT,
+					current.sequence,
+				))
+				.await
+				.unwrap();
+			assert!(entry.state.members["b"].returned);
+			assert_eq!(
+				cache
+					.inspect_raw::<LatestJournalPointer>(&legacy_pointer)
+					.await
+					.unwrap()
+					.sequence,
+				head.sequence
+			);
+			return;
+		}
+		// An intermediate poll at the old head must not warm the suffix case.
+		cache.safe_delete(&latest).await;
+		cache.safe_delete(&exact).await;
+	}
+	panic!("the forwarded Ask did not advance");
+}
+
+async fn resolve_pass_child(scenario: &Scenario, worker: &Harness, sender: &Run) {
+	let store = &scenario.runtime.store;
+	let (status, child) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/tasks", sender.thread_id),
+		json!({"parent_id":sender.task_id,"title":"private-pass-child","description":"Person review"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{child}");
+	let id: Uuid = serde_json::from_value(child["id"].clone()).unwrap();
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	let request = loop {
+		let run = store.run(&TEST_FIXTURE, sender.id).await.unwrap();
+		assert!(!run.phase().is_terminal(), "{:?}", run.causes);
+		if let aidash_domain::RunState::Waiting(wait) = &run.state
+			&& let aidash_domain::WaitingState::Human {
+				request_id,
+				answer_by: None,
+				..
+			} = wait.as_ref()
+		{
+			break *request_id;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"no intervention for B"
+		);
+		tick(worker).await;
+	};
+	assert_eq!(
+		scenario.card().await["task_plan"]["plan"]["entries"]["review"]["execution"],
+		"finished"
+	);
+	assert_eq!(
+		store
+			.task(&TEST_FIXTURE, sender.task_id)
+			.await
+			.unwrap()
+			.status,
+		aidash_domain::TaskStatus::Running
+	);
+	assert_eq!(
+		store.task(&TEST_FIXTURE, id).await.unwrap().status,
+		aidash_domain::TaskStatus::Open
+	);
+	let (status, page) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/human-requests?run={}", sender.id),
+	)
+	.await;
+	assert_eq!(status, 200, "{page}");
+	let questions = page["items"].as_array().unwrap();
+	assert_eq!(questions.len(), 1, "{page}");
+	assert_eq!(questions[0]["id"], json!(request));
+	let prompt = questions[0]["prompt"].as_str().unwrap();
+	assert!(!prompt.contains("private-pass-child") && !prompt.contains(&id.to_string()));
+	let (status, result) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/tasks/{id}/abandon"),
+		json!({"revision":child["revision"],"reason":"Reviewed separately"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	assert_eq!(
+		store.task(&TEST_FIXTURE, id).await.unwrap().status,
+		aidash_domain::TaskStatus::Abandoned
+	);
+	let (status, result) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/human-requests/{request}/answer"),
+		json!({"answer":"Continue with the existing result."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	loop {
+		let run = store.run(&TEST_FIXTURE, sender.id).await.unwrap();
+		if run.phase().is_terminal() {
+			assert_eq!(run.phase(), RunPhase::Completed, "{:?}", run.causes);
+			break;
+		}
+		assert!(tokio::time::Instant::now() < deadline, "B never finished");
+		tick(worker).await;
+	}
+	assert!(scenario.requests.lock().unwrap().iter().all(|request| {
+		let text = request["messages"].to_string();
+		participant_id(&text).as_deref() != Some("b")
+			|| (!text.contains("private-pass-child") && !text.contains(&id.to_string()))
+	}));
+}
+
+/// A Pass parks its sender until the team settles, including when it forwards
+/// another Participant's Ask. A child refusal keeps the sender alive until
+/// a person resolves the child and answers its request.
+#[rstest::rstest]
+#[case::handoff(false, false)]
+#[case::forwarded_ask(true, false)]
+#[case::hidden_child(true, true)]
+#[tokio::test]
+async fn a_settled_plan_ends_members_that_passed_their_work(
+	#[case] asked: bool,
+	#[case] hidden_child: bool,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let answer = call("work_return", json!({"content":"The amount is 120 yen."}));
+	let pass = call("pass", json!({"content":"Check the invoice."}));
+	let (first, lead, exit) = if asked {
+		(
+			thread("ab", &["a", "b"], json!([["a", "b"]]), json!([])),
+			vec![
+				call("ask", json!({"thread":"ab","to":"b","content":"Amount?"})),
+				answer.clone(),
+			],
+			"a",
+		)
+	} else {
+		(
+			thread("ab", &["a", "b"], json!([]), json!([["a", "b"]])),
+			vec![pass.clone()],
+			"c",
+		)
+	};
+	let second = thread("bc", &["b", "c"], json!([]), json!([["b", "c"]]));
+	let team = doc(&["a", "b", "c"], json!([first, second]), &["a"], &[exit]);
+	let plan = json!({"revision":0,"operations":[{"operation":"append","task":{
+		"id":"review","deliverable":"Report the amount.","completion_criteria":"Check the invoice.",
+		"topology":team,"dependencies":[]
+	}}]});
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Report the amount."})),
+			call("task_plan_apply", json!({"document":plan.to_string()})),
+			say("The amount is 120 yen."),
+			say(r#"{"verdict":"met","reason":"The amount was reported."}"#),
+		],
+	)
+	.await;
+	script_participants(
+		&scenario,
+		vec![("a", lead), ("b", vec![pass]), ("c", vec![answer])],
+		vec![],
+	);
+
+	let store = &scenario.runtime.store;
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	// A suspended tool's receipt is not in history until it resumes. The
+	// committed cursor proves which operation parked B, including on a
+	// normal settlement that ends the Run without another worker turn.
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	let sender = loop {
+		let mut parked = None;
+		for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+			if run.recovery.team_wait
+				&& let aidash_domain::RunState::Waiting(wait) = &run.state
+				&& let aidash_domain::WaitingState::TaskWait {
+					resume: aidash_domain::ResumeState::ToolCall(tool),
+					..
+				} = wait.as_ref()
+				&& tool
+					.response
+					.tool_calls
+					.get(tool.cursor)
+					.is_some_and(|call| call.name == "pass")
+				&& store.task(&TEST_FIXTURE, run.task_id).await.unwrap().title == "b"
+			{
+				parked = Some(run);
+				break;
+			}
+		}
+		if let Some(run) = parked {
+			break run;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"B never parked on Pass"
+		);
+		tick(&worker).await;
+	};
+	if hidden_child {
+		resolve_pass_child(&scenario, &worker, &sender).await;
+	} else if asked {
+		check_pass_cache_upgrade(&scenario, &worker, sender.id).await;
+	}
+	until_phase(&scenario, RunPhase::Completed).await;
+	let card = scenario.card().await;
+	assert_eq!(
+		card["task_plan"]["plan"]["entries"]["review"]["execution"],
+		"finished"
+	);
+	let mut completed = BTreeSet::new();
+	for _ in 0..50 {
+		for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+			if run.id == scenario.run || !run.phase().is_terminal() {
+				continue;
+			}
+			let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+			assert_eq!(
+				task.status,
+				aidash_domain::TaskStatus::Completed,
+				"{task:?}"
+			);
+			if task.title == "b" {
+				assert_eq!(run.id, sender.id);
+				if hidden_child {
+					assert_eq!(run.phase(), RunPhase::Completed);
+					assert!(root_tool_result(&run, "pass").is_some());
+				}
+				let snapshot = store.snapshot(&TEST_FIXTURE, run.thread_id).await.unwrap();
+				assert_eq!(
+					snapshot
+						.messages
+						.iter()
+						.filter(|m| m
+							.completion
+							.as_ref()
+							.is_some_and(|c| c.task_id == sender.task_id))
+						.count(),
+					1
+				);
+			}
+			completed.insert(task.title);
+		}
+		if completed.len() == 3 {
+			break;
+		}
+		tick(&worker).await;
+	}
+	assert_eq!(
+		completed,
+		BTreeSet::from(["a".into(), "b".into(), "c".into()])
+	);
+}
+
+/// ADR 0195's automatic completion of a parked, returned member must still
+/// respect the Home's child guard and surface the person's intervention
+/// (ADR 0119, ADR 0221, #2484), rather than simply swallowing the refusal.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_returned_plan_member_with_a_hidden_child_requires_intervention(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let team = doc(
+		&["lead", "reader"],
+		json!([thread(
+			"question",
+			&["lead", "reader"],
+			json!([["lead", "reader"]]),
+			json!([])
+		)]),
+		&["lead"],
+		&["lead"],
+	);
+	let plan = json!({"revision":0,"operations":[{"operation":"append","task":{
+		"id":"source","deliverable":"Report the amount.","completion_criteria":"Check the invoice.",
+		"topology":team,"dependencies":[]
+	}}]});
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Report the amount."})),
+			call("task_plan_apply", json!({"document":plan.to_string()})),
+			ask_user("Review the report?"),
+		],
+	)
+	.await;
+	script_participants(
+		&scenario,
+		vec![
+			(
+				"lead",
+				vec![
+					call(
+						"ask",
+						json!({"thread":"question","to":"reader","content":"Check the amount."}),
+					),
+					call("work_return", json!({"content":"The amount is confirmed."})),
+				],
+			),
+			(
+				"reader",
+				vec![call(
+					"work_return",
+					json!({"content":"The amount is 120 yen."}),
+				)],
+			),
+		],
+		vec![],
+	);
+	let store = &scenario.runtime.store;
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let root_run = scenario.run;
+	let member = |name: &'static str| async move {
+		for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+			if run.id == root_run {
+				continue;
+			}
+			let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+			if task.title == name || task.description.contains(&seat_marker(name)) {
+				return Some((run, task));
+			}
+		}
+		None
+	};
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	let (reader, task) = loop {
+		if let Some((run, task)) = member("reader").await
+			// The tool result enters history only after the wait resumes.
+			&& run.recovery.team_wait
+			&& let aidash_domain::RunState::Waiting(wait) = &run.state
+			&& let aidash_domain::WaitingState::TaskWait {
+				resume: aidash_domain::ResumeState::ToolCall(tool), ..
+			} = wait.as_ref()
+			&& tool.response.tool_calls.get(tool.cursor).is_some_and(|call| call.name == "work_return")
+		{
+			break (run, task);
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"reader did not park after returning"
+		);
+		tick(&worker).await;
+	};
+	let (lead, _) = member("lead").await.expect("lead asked the reader");
+	assert!(
+		root_tool_result(&lead, "work_return").is_none(),
+		"lead already settled"
+	);
+	let (status, child) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/tasks", task.thread_id),
+		json!({"parent_id":task.id,"title":"private-child-canary","description":"Person review"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{child}");
+	let child_id: Uuid = serde_json::from_value(child["id"].clone()).unwrap();
+	let mut intervention = None;
+	for _ in 0..50 {
+		let run = store.run(&TEST_FIXTURE, reader.id).await.unwrap();
+		assert!(!run.phase().is_terminal(), "{:?}", run.causes);
+		assert!(
+			!store
+				.task(&TEST_FIXTURE, task.id)
+				.await
+				.unwrap()
+				.status
+				.is_terminal()
+		);
+		if let aidash_domain::RunState::Waiting(wait) = &run.state
+			&& let aidash_domain::WaitingState::Human {
+				request_id,
+				answer_by: None,
+				..
+			} = wait.as_ref()
+		{
+			intervention = Some(*request_id);
+			break;
+		}
+		tick(&worker).await;
+	}
+	let current = scenario.card().await;
+	let request_id = intervention.unwrap_or_else(|| panic!(
+		"the declined automatic completion must surface intervention instead of leaving the returned member parked: {current}"
+	));
+	// Reload with a new worker. The Lead must finish through its own turn
+	// without a repeated settlement consuming the Reader's intervention.
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	loop {
+		let current_lead = store.run(&TEST_FIXTURE, lead.id).await.unwrap();
+		if current_lead.phase().is_terminal() {
+			assert_eq!(
+				current_lead.phase(),
+				RunPhase::Completed,
+				"{:?}",
+				current_lead.causes
+			);
+			assert!(root_tool_result(&current_lead, "work_return").is_some());
+			break;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"lead did not finish"
+		);
+		tick(&worker).await;
+	}
+	assert_eq!(
+		store
+			.task(&TEST_FIXTURE, lead.task_id)
+			.await
+			.unwrap()
+			.status,
+		aidash_domain::TaskStatus::Completed
+	);
+	let (status, page) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/human-requests?run={}", reader.id),
+	)
+	.await;
+	assert_eq!(status, 200, "{page}");
+	let questions = page["items"].as_array().unwrap();
+	assert_eq!(questions.len(), 1, "{page}");
+	assert_eq!(questions[0]["id"], json!(request_id));
+	let prompt = questions[0]["prompt"].as_str().unwrap();
+	assert!(prompt.contains("subtasks"));
+	assert!(!prompt.contains("private-child-canary") && !prompt.contains(&child_id.to_string()));
+	assert_eq!(
+		store.task(&TEST_FIXTURE, child_id).await.unwrap().status,
+		aidash_domain::TaskStatus::Open,
+		"{current}"
+	);
+	let (status, result) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/tasks/{child_id}/abandon"),
+		json!({"revision":child["revision"],"reason":"Person reviewed separately"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	assert_eq!(
+		store.task(&TEST_FIXTURE, child_id).await.unwrap().status,
+		aidash_domain::TaskStatus::Abandoned
+	);
+	let held = store.run(&TEST_FIXTURE, reader.id).await.unwrap();
+	assert!(
+		matches!(&held.state, aidash_domain::RunState::Waiting(w) if w.request_id() == Some(request_id))
+	);
+	let (status, result) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/human-requests/{request_id}/answer"),
+		json!({"answer":"Continue with the existing result."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	loop {
+		let reader = store.run(&TEST_FIXTURE, reader.id).await.unwrap();
+		if reader.phase().is_terminal() {
+			assert_eq!(reader.phase(), RunPhase::Completed, "{:?}", reader.causes);
+			break;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"reader did not complete after resolution"
+		);
+		tick(&worker).await;
+	}
+	assert_eq!(
+		store.task(&TEST_FIXTURE, task.id).await.unwrap().status,
+		aidash_domain::TaskStatus::Completed
+	);
+	let snapshot = store.snapshot(&TEST_FIXTURE, task.thread_id).await.unwrap();
+	assert_eq!(
+		snapshot
+			.messages
+			.iter()
+			.filter(|message| message
+				.completion
+				.as_ref()
+				.is_some_and(|completion| completion.task_id == task.id))
+			.count(),
+		1
+	);
+	assert!(scenario.requests.lock().unwrap().iter().all(|request| {
+		let text = request["messages"].to_string();
+		participant_id(&text).as_deref() != Some("reader")
+			|| (!text.contains("private-child-canary") && !text.contains(&child_id.to_string()))
+	}));
 }
 
 /// A Participant that ends its Task with `could_not` wakes the Conductor like a

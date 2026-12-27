@@ -312,21 +312,30 @@ pub async fn note_outside_version(
 ) -> Result<()> {
 	let metadata = run.metadata();
 	with_run_access_boxed(outside, store, &metadata, move |access, _| {
-		Box::pin(async move {
-			invoke_run_tool(access, run, "deliverable_note").await?;
-			crate::apps::execution::repositories::deliverables::record(
-				&mut **access.tx,
-				run,
-				key,
-				input,
-			)
-			.await
-		})
+		Box::pin(record_version(store, access, run, key, input))
 	})
 	.await?
 	.ok_or(Error::ForbiddenBecause(
 		aidash_domain::ForbiddenReason::NotGranted,
 	))
+}
+
+async fn record_version(
+	store: &Store,
+	access: &mut Access,
+	run: &Run,
+	key: &str,
+	input: &aidash_domain::deliverable::OutsideVersion,
+) -> Result<()> {
+	invoke_run_tool(access, run, "deliverable_note").await?;
+	crate::apps::execution::repositories::deliverables::record(
+		store,
+		&mut **access.tx,
+		run,
+		key,
+		input,
+	)
+	.await
 }
 
 /// Reacquire the Run's authority, including pinned and intrinsic `tool.invoke`
@@ -755,6 +764,33 @@ pub async fn delegate_with_model(
 	}
 }
 
+/// Called under the assignment Task lock. The receiver may already be
+/// queued even when its activation acknowledgement never reached Home.
+pub(crate) async fn select_generation_model(
+	access: &mut Access,
+	task: &aidash_domain::Task,
+	model: &aidash_domain::TaskModel,
+) -> Result<()> {
+	use aidash_application::ports::authorization::commands::effects::TaskModelSelection;
+	if crate::apps::identity::repositories::remote_grants::has_execution_for_revision(
+		&mut **access.tx,
+		task.id,
+		task.revision,
+	)
+	.await?
+	{
+		return Err(Error::Conflict(
+			"Remote execution pins the Task Model".into(),
+		));
+	}
+	set_task_model(
+		access,
+		task.id,
+		Some(&TaskModelSelection::Inherited(model.clone())),
+	)
+	.await
+}
+
 pub(crate) async fn set_task_model(
 	access: &mut Access,
 	task: Uuid,
@@ -1123,6 +1159,18 @@ pub(crate) struct WorkerAuthority {
 }
 
 impl WorkerAuthority {
+	/// Lend the step's lease to children that work under it. The slot itself is
+	/// what a child keeps alive, so a cancelled step does not end the lease while
+	/// a child's transaction is still rolling back.
+	pub(crate) async fn share_lease(&self) -> aidash_application::task_group::LentLease {
+		use aidash_application::task_group::{LentLease, SharedLease};
+		let slot = self.access.read().await;
+		LentLease::new(
+			SharedLease::new(slot.uses.clone(), self.access.clone()),
+			slot.is_active()
+				.then(crate::database::provider_io::lend_lease),
+		)
+	}
 	/// The lease this authority refreshes.
 	pub(crate) fn lease(&self) -> Arc<RwLock<AuthoritySlot>> {
 		self.access.clone()
@@ -1407,6 +1455,15 @@ impl WorkerAuthority {
 		}
 	}
 
+	pub(crate) async fn judgment_target(
+		&self,
+		task: Uuid,
+	) -> Result<(Option<String>, aidash_domain::goal::scope::GoalRevision)> {
+		let mut slot = self.access.write().await;
+		let access = slot.active_mut()?;
+		crate::apps::workspaces::repositories::goals::judgment_target(&mut **access.tx, task).await
+	}
+
 	pub(crate) async fn conductor_context(
 		&self,
 		thread: Uuid,
@@ -1495,7 +1552,7 @@ impl WorkerAuthority {
 	pub(crate) async fn subnode_coordination(
 		&self,
 		run: &Run,
-	) -> Result<Option<Vec<&'static str>>> {
+	) -> Result<Option<aidash_application::ports::authorization::tools::SubnodeCoordination>> {
 		let mut none = std::collections::BTreeMap::<String, ()>::new();
 		aidash_application::authorization::tools::filter_subnode(
 			&crate::bootstrap::agent_tool_repository(None, &self.access, run),
@@ -1519,13 +1576,52 @@ impl WorkerAuthority {
 		let was_active = outer.release().await?;
 		let result = work.await;
 		if was_active {
-			restore_outer(&mut outer, store, run, Ok(())).await?;
-			Self::lend_own_agent(outer.active_mut()?, run)
-				.await
-				.map_err(authority_gone_after_effect)?;
+			self.restore_tool_authority(&mut outer, store, run).await?;
 		}
 		result
 	}
+
+	/// Rejoin under the same kind of authority the step released. A receiver
+	/// refreshes the Remote Grant and its mapping, without a local Run grant.
+	async fn restore_tool_authority(
+		&self,
+		outer: &mut AuthoritySlot,
+		store: &Store,
+		run: &Run,
+	) -> Result<()> {
+		if self.remote.is_some() {
+			self.refresh_pod_file_authority(outer, store, run)
+				.await
+				.map_err(authority_gone_after_effect)?;
+		} else {
+			restore_outer(outer, store, run, Ok(())).await?;
+		}
+		Self::lend_own_agent(outer.active_mut()?, run)
+			.await
+			.map_err(authority_gone_after_effect)
+	}
+
+	/// Tool authorization refreshed the Home request and checked both tool
+	/// lists, the mapped principal and task.complete under this receiver lease.
+	/// Commit the note in that transaction before returning its receipt. No
+	/// second transaction or Home call may overlap it (#2269).
+	pub(crate) async fn note_receiver_version(
+		&self,
+		store: &Store,
+		run: &Run,
+		key: &str,
+		input: &aidash_domain::deliverable::OutsideVersion,
+	) -> Result<()> {
+		let mut outer = self.access.write().await;
+		let mut access = outer.take().await.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
+		let result = record_version(store, &mut access, run, key, input).await;
+		let result = access.finish(result).await;
+		self.restore_tool_authority(&mut outer, store, run).await?;
+		result
+	}
+
 	pub(crate) async fn thread_search(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -6051,17 +6147,8 @@ impl Guard {
 		}
 		rechecked
 	}
-	/// Lend the step's lease to children that work under it. The slot itself is
-	/// what a child keeps alive, so a cancelled step does not end the lease while
-	/// a child's transaction is still rolling back.
 	pub(crate) async fn share_lease(&self) -> aidash_application::task_group::LentLease {
-		use aidash_application::task_group::{LentLease, SharedLease};
-		let slot = self.access.read().await;
-		LentLease::new(
-			SharedLease::new(slot.uses.clone(), self.access.clone()),
-			slot.is_active()
-				.then(crate::database::provider_io::lend_lease),
-		)
+		self.authority().share_lease().await
 	}
 	/// Who the Run acts for, to hold again where work done with its lease
 	/// released is recorded (ADR 0255 §4).
@@ -6624,7 +6711,7 @@ impl Guard {
 	pub(crate) async fn subnode_tool_filter(
 		&self,
 		tools: &mut aidash_application::ports::execution::Tools,
-	) -> Result<Option<Vec<&'static str>>> {
+	) -> Result<Option<aidash_application::ports::authorization::tools::SubnodeCoordination>> {
 		aidash_application::authorization::tools::filter_subnode(
 			&crate::bootstrap::agent_tool_repository(self.remote.as_ref(), &self.access, &self.run),
 			tools,
@@ -6932,6 +7019,8 @@ pub(crate) mod safety_stop;
 mod browser;
 #[path = "execution/plugin_stdio.rs"]
 mod plugin_stdio;
+#[path = "execution/session_host.rs"]
+mod session_host;
 #[path = "execution/subnodes.rs"]
 pub(crate) mod subnodes;
 

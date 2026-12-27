@@ -61,6 +61,15 @@ pub(crate) struct ThreadInsert<'a> {
 	pub created_by: &'a str,
 }
 
+pub(crate) enum RunSave {
+	Standalone(aidash_domain::run_state::RunEventKind),
+	ExecutorStep(aidash_domain::run_state::RunEventKind),
+	LocalGoal {
+		revision: aidash_domain::goal::scope::GoalRevision,
+		prompt: Option<String>,
+	},
+}
+
 pub(crate) enum DutyTaskStart {
 	Automatic(Uuid),
 	Manual(Uuid),
@@ -271,11 +280,13 @@ pub(crate) enum Settling {
 }
 
 /// Who may save a Run: the worker holding its lease, or the Card Writer
-/// ending a Run in Settle Wait (#1847, ADR 0227 §1).
+/// ending a Settle Wait or converting a parked member to a Human wait.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum RunFence {
 	Worker(Uuid),
 	Settle(Uuid),
+	/// Revision read under the Run lock while parked without a worker.
+	TeamWait(i64),
 }
 
 /// High-rank tail of `Store::claim_in`, deferred until after
@@ -1646,9 +1657,10 @@ impl Store {
 				.await?
 			};
 		}
-		if let Some(parent) = input.parent_id {
-			// Completion takes the same row lock before testing its children.
-			let status = finalization::task(tx, parent).await?.status;
+		// Completion takes the same row lock before testing its children.
+		if let Some(parent) = input.parent_id
+			&& finalization::task(tx, parent).await?.status.is_terminal()
+		{
 			let replay: bool = {
 				let query_bind_1 = key;
 				crate::database::native::query_scalar(
@@ -1662,10 +1674,17 @@ impl Store {
 				.scalar_one(&mut **tx)
 				.await?
 			};
-			if status.is_terminal() && !replay {
+			if !replay {
 				return Err(Error::Conflict(
 					"cannot add a child to a terminal parent".into(),
 				));
+			}
+			// A lost Home reply rolls back the receiving Card transaction,
+			// but its Run must still replay the exact frozen completion. The
+			// parent lock serializes this check with staging the Card. A
+			// refused attempt clears the freeze when the Run enters its hold.
+			if !replay && finalization::receiving_completion_pending(tx, thread).await? {
+				return Err(Error::TransactionPending);
 			}
 		}
 		// Both associations must be in place before emitting task.created.
@@ -4826,40 +4845,138 @@ impl Store {
 		worker: Uuid,
 		kind: aidash_domain::run_state::RunEventKind,
 	) -> Result<Run> {
+		self.save_step(scope, run, worker, RunSave::Standalone(kind))
+			.await?
+			.ok_or_else(|| Error::Internal("Unconditional Run save was skipped".into()))
+	}
+
+	/// Executor::advance closes sessions after a successful terminal step. Never
+	/// schedule a second close from the worker's uncommitted in-memory phase.
+	pub(crate) async fn save_step_run(
+		&self,
+		scope: &TenancyScope,
+		run: &Run,
+		worker: Uuid,
+		kind: aidash_domain::run_state::RunEventKind,
+	) -> Result<Run> {
+		self.save_step(scope, run, worker, RunSave::ExecutorStep(kind))
+			.await?
+			.ok_or_else(|| Error::Internal("Unconditional Run save was skipped".into()))
+	}
+
+	async fn prepare_step_in(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		run: &mut Run,
+		save: RunSave,
+	) -> Result<Option<aidash_domain::run_state::RunEventKind>> {
+		match save {
+			RunSave::Standalone(kind) | RunSave::ExecutorStep(kind) => Ok(Some(kind)),
+			RunSave::LocalGoal { revision, prompt } => {
+				use crate::apps::workspaces::repositories::goals;
+				if !run.is_local(self.deployment.as_str()) {
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::LocalRunOnly,
+					));
+				}
+				// Serialize adoption with Goal edits even if the verdict response
+				// was delayed after the historical verdict committed.
+				let task = goals::locked_task(tx.as_mut(), run.task_id).await?;
+				if task.status != TaskStatus::Running || task.thread_id != run.thread_id {
+					return Err(Error::Conflict(
+						"Goal execution is no longer current".into(),
+					));
+				}
+				let (_, current) = goals::judgment_target(tx.as_mut(), task.id).await?;
+				if current != revision {
+					return Ok(None);
+				}
+				let request = if let Some(prompt) = prompt {
+					if super::operations::remote_tools::is_remote_member(tx.as_mut(), run.id)
+						.await?
+					{
+						return Err(Error::ToolRefused(
+							aidash_domain::coordination::Refusal::Subnode(
+								aidash_domain::subnodes::Refusal::RemoteMemberCannotAskPerson,
+							)
+							.refused(),
+						));
+					}
+					let epoch = run.state.tool()?.response_epoch;
+					Some(
+						self.local_human_request_in(
+							tx.as_mut(),
+							run,
+							"INFORMATION_REQUEST",
+							&prompt,
+							&format!("{}:{epoch}:goal", run.id),
+						)
+						.await?
+						.id,
+					)
+				} else {
+					None
+				};
+				Ok(Some(
+					aidash_application::ports::execution::completion::advance_goal_progress(
+						run, request,
+					),
+				))
+			}
+		}
+	}
+
+	pub(crate) async fn save_step(
+		&self,
+		scope: &TenancyScope,
+		run: &Run,
+		worker: Uuid,
+		save: RunSave,
+	) -> Result<Option<Run>> {
+		let close_sessions_after_commit = !matches!(&save, RunSave::ExecutorStep(_));
 		let store = self.clone();
 		let scope = scope.clone();
-		let run_cloned = run.clone();
-		let (saved, closed, wakes) =
-			crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-				Box::pin(async move {
-					match store
-						.pool
-						.scoped_with(outside, &scope, async |tx| {
-							crate::authorization::execution::conductor::requests::observe_replies(
-								&store,
-								&mut **tx,
-								&run_cloned,
-							)
-							.await?;
-							store.save_run_in(tx, &run_cloned, worker, kind).await
-						})
-						.await
-					{
-						// The stale response's attempt closes as discarded once the save
-						// that would have accepted it is rolled back.
-						Err(Error::StaleInference) => {
-							store
-								.discard_stale_inference(outside, &scope, run_cloned.id, worker)
-								.await;
-							Err(Error::StaleInference)
-						}
-						result => result,
+		let mut run_cloned = run.clone();
+		let result = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				match store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						crate::authorization::execution::conductor::requests::observe_replies(
+							&store,
+							&mut **tx,
+							&run_cloned,
+						)
+						.await?;
+						let Some(kind) = store.prepare_step_in(tx, &mut run_cloned, save).await?
+						else {
+							return Ok(None);
+						};
+						store
+							.save_run_in(tx, &run_cloned, worker, kind)
+							.await
+							.map(Some)
+					})
+					.await
+				{
+					// The stale response's attempt closes as discarded once the save
+					// that would have accepted it is rolled back.
+					Err(Error::StaleInference) => {
+						store
+							.discard_stale_inference(outside, &scope, run_cloned.id, worker)
+							.await;
+						Err(Error::StaleInference)
 					}
-				})
+					result => result,
+				}
 			})
-			.await
-			.map_err(|_| Error::Conflict("node is draining".into()))?
-			.value?;
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value?;
+		let Some((saved, closed, wakes)) = result else {
+			return Ok(None);
+		};
 		wakes.deliver(self);
 		if let Some(wait) = run.recovery.placement.as_ref()
 			&& saved.recovery.placement.is_none()
@@ -4867,10 +4984,13 @@ impl Store {
 			super::placement::recovered(wait);
 		}
 		crate::apps::execution::repositories::inference::record_interruptions(&closed);
+		if close_sessions_after_commit && saved.phase().is_terminal() {
+			self.close_plugin_sessions_soon(saved.id);
+		}
 		crate::apps::knowledge::repositories::engine_jobs::closing::scheduled_after_terminal(
 			self, &saved,
 		);
-		Ok(saved)
+		Ok(Some(saved))
 	}
 	/// Save a wait the Card Writer verifies first, in the same transaction
 	/// (ADR 0240 §6, §2). The Card's head is taken before the Run row, so a
@@ -4939,6 +5059,9 @@ impl Store {
 			super::placement::recovered(wait);
 		}
 		crate::apps::execution::repositories::inference::record_interruptions(&closed);
+		if saved.phase().is_terminal() {
+			self.close_plugin_sessions_soon(saved.id);
+		}
 		crate::apps::knowledge::repositories::engine_jobs::closing::scheduled_after_terminal(
 			self, &saved,
 		);
@@ -4990,6 +5113,26 @@ impl Store {
 		Vec<aidash_domain::provider::progress::ProgressOutcome>,
 		super::interventions::PostCommitWakes,
 	)> {
+		// Settlement can race the worker between committing work_return
+		// and saving its wait. Serialize on the same Run as the Card Writer.
+		if run.recovery.team_wait
+			&& run.agent_id != aidash_domain::tool::conductor::ID
+			&& matches!(&run.state, RunState::Waiting(w) if matches!(**w, WaitingState::TaskWait { .. }))
+		{
+			HumanRequestRecord::require_active_run(&mut **tx, run.id).await?;
+			if let Some(request) = Self::member_review(&mut **tx, run.id).await? {
+				let mut held = run.clone();
+				Self::install_member_review(&mut held, request);
+				return self
+					.save_run_fenced(
+						tx,
+						&held,
+						RunFence::Worker(worker),
+						aidash_domain::run_state::RunEventKind::Waiting,
+					)
+					.await;
+			}
+		}
 		self.save_run_fenced(tx, run, RunFence::Worker(worker), kind)
 			.await
 	}
@@ -5032,7 +5175,7 @@ impl Store {
 		};
 		let worker = match fence {
 			RunFence::Worker(worker) => Some(worker),
-			RunFence::Settle(_) => None,
+			RunFence::Settle(_) | RunFence::TeamWait(_) => None,
 		};
 		let aidash_domain::run_state::RunTransition {
 			mut slot,
@@ -5245,6 +5388,11 @@ impl Store {
 						Expr::value(effects.allow_cancelled)
 							.or(Expr::col("control").ne(Expr::value("CANCELLED"))),
 					),
+				RunFence::TeamWait(revision) => Expr::col("lease_owner")
+					.is_null()
+					.and(Expr::col("revision").eq(Expr::value(revision)))
+					.and(Expr::col("phase").eq(Expr::value(RunPhase::Waiting.as_str())))
+					.and(Expr::col("control").ne(Expr::value("CANCELLED"))),
 				// Settle Wait: no worker holds the Run, and only the Card
 				// Writer ends it, fenced by WaitingState::Settle.request_id.
 				RunFence::Settle(request_id) => {
@@ -5266,6 +5414,10 @@ impl Store {
 						.and(wait("request_id").eq(Expr::value(request_id.to_string())))
 				}
 			});
+		// Fence duplicate continuations even if both carry the same live worker token.
+		if effects.event_kind == aidash_domain::run_state::RunEventKind::GoalCheckpoint {
+			update.and_where(Expr::col("revision").eq(Expr::value(run.revision)));
+		}
 		let saved: Option<Run> = match end {
 			Some(end) => {
 				let ending = Ending {
@@ -5415,7 +5567,7 @@ impl Store {
 			InferenceCloseEffect::Keep => Vec::new(),
 		};
 		let mut data = json!({"run_id":saved.id,"task_id":saved.task_id,"thread_id":saved.thread_id,"agent_id":saved.agent_id,"phase":saved.phase(),"step":saved.step,"causes":saved.causes.listed(),"context_usage":saved.context.usage});
-		if worker.is_none() {
+		if matches!(fence, RunFence::Settle(_)) {
 			data["settled_by"] = json!("card_writer");
 		}
 		match effects.event_payload {
@@ -5435,18 +5587,15 @@ impl Store {
 			}
 			EventPayload::None => {}
 		}
-		if effects.close_terminal_resources {
-			if effects.cancel_subnodes {
-				self.subnode_control_in(
-					tx,
-					saved.id,
-					RunControlAction::Cancel,
-					ControlSource::System,
-					Some("creator_cancelled"),
-				)
-				.await?;
-			}
-			self.close_plugin_sessions_soon(saved.id);
+		if effects.close_terminal_resources && effects.cancel_subnodes {
+			self.subnode_control_in(
+				tx,
+				saved.id,
+				RunControlAction::Cancel,
+				ControlSource::System,
+				Some("creator_cancelled"),
+			)
+			.await?;
 		}
 		self.run_event(
 			tx,
@@ -5876,27 +6025,31 @@ tx.as_mut(),
 		Ok(())
 	}
 
+	/// Call only after releasing the step lease or committing the control write.
+	/// Export browser state first (ADR 0164). The stdio stop ends every MCP
+	/// session for the Run, including the browser supervisor.
+	pub(crate) async fn close_run_sessions(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: Uuid,
+	) {
+		use aidash_application::ports::tools::PluginSessions;
+		self.browser_sessions.close(outside, run).await;
+		self.plugin_sessions.close(outside, run).await;
+		self.stdio_sessions.close(outside, run).await;
+	}
+
 	/// Ends the Run's MCP sessions with its plugin servers without making the caller wait for
 	/// them. A Run that pauses, fails, expires or is cancelled may not reach the harness's close, and
 	/// a session closed too early reopens on the next call.
 	fn close_plugin_sessions_soon(&self, run: Uuid) {
-		let sessions = self.plugin_sessions.clone();
-		let stdio = self.stdio_sessions.clone();
-		let browser = self.browser_sessions.clone();
+		let store = self.clone();
 		let _ = crate::database::provider_io::spawn_detached_under(
 			self.run_drains.service_slot("plugin_session_close"),
 			async move {
 				let _ = crate::database::provider_io::try_isolated_root(move |outside| {
 					Box::pin(async move {
-						// The browser first: the stdio close stops every Runner MCP session, the browser's too.
-						browser.close(outside, run).await;
-						aidash_application::ports::tools::PluginSessions::close(
-							sessions.as_ref(),
-							outside,
-							run,
-						)
-						.await;
-						stdio.close(outside, run).await;
+						store.close_run_sessions(outside, run).await;
 					})
 				})
 				.await;
@@ -6466,6 +6619,24 @@ tx.as_mut(),
 		.map_err(Into::into)
 	}
 
+	async fn local_human_request_in(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		run: &Run,
+		kind: &str,
+		prompt: &str,
+		key: &str,
+	) -> Result<HumanRequest> {
+		// The Run comes before its Subnode (ADR 0256), but an ended Subnode
+		// refuses as Forbidden ahead of the Run's own end.
+		let active = HumanRequestRecord::require_active_run(&mut *tx, run.id).await;
+		if matches!(&active, Ok(()) | Err(Error::Conflict(_))) {
+			super::subnodes::require_writable(&mut *tx, run.thread_id).await?;
+		}
+		active?;
+		self.human_request_in(&mut *tx, run, kind, prompt, key)
+			.await
+	}
 	pub async fn human_request(
 		&self,
 		scope: &TenancyScope,
@@ -6485,16 +6656,8 @@ tx.as_mut(),
 				store
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
-						// The Run comes before its Subnode (ADR 0256), but an ended Subnode
-						// refuses as Forbidden ahead of the Run's own end.
-						let active =
-							HumanRequestRecord::require_active_run(tx.as_mut(), run.id).await;
-						if matches!(&active, Ok(()) | Err(Error::Conflict(_))) {
-							super::subnodes::require_writable(tx.as_mut(), run.thread_id).await?;
-						}
-						active?;
 						store
-							.human_request_in(tx.as_mut(), &run, &kind, &prompt, &key)
+							.local_human_request_in(tx.as_mut(), &run, &kind, &prompt, &key)
 							.await
 					})
 					.await
@@ -6557,6 +6720,82 @@ tx.as_mut(),
 		.await
 		.map_err(|_| Error::Conflict("node is draining".into()))?
 		.value
+	}
+
+	/// This request also transfers responsibility for completion to the
+	/// worker. Keep recognizing it after the answer, until the Task ends.
+	pub(crate) async fn member_review(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+	) -> Result<Option<Uuid>> {
+		use reinhardt::db::orm::Model as _;
+		Ok(HumanRequestRecord::objects()
+			.filter(
+				HumanRequestRecord::field_request_key().eq(format!("team-settled:{run}:children")),
+			)
+			.all_with_executor(tx)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?
+			.pop()
+			.filter(|row| row.run_id() == run)
+			.map(|row| row.id))
+	}
+
+	fn install_member_review(run: &mut Run, request_id: Uuid) {
+		let RunState::Waiting(wait) = &mut run.state else {
+			return;
+		};
+		let WaitingState::TaskWait { resume, .. } = wait.as_mut() else {
+			return;
+		};
+		// The action is already committed. Supply a wake receipt so the
+		// suspended tool adopts its invocation instead of parking again.
+		if let ResumeState::ToolCall(tool) = resume {
+			tool.wait_result = Some(json!({"reason":"human_answer","changes":[],"has_more":false}));
+		}
+		**wait = WaitingState::Human {
+			request_id,
+			answer_by: None,
+			resume: resume.clone(),
+		};
+		run.recovery.team_wait = false;
+		run.recovery.team_tasks.clear();
+		run.recovery.wait_continuation = None;
+	}
+
+	pub(crate) async fn request_member_review(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		task: Uuid,
+		id: Uuid,
+	) -> Result<()> {
+		let mut run = InputRecord::late_run(&mut **tx, id).await?;
+		if run.task_id != task || run.phase().is_terminal() || run.control == RunControl::Cancelled
+		{
+			return Ok(());
+		}
+		let request = self.human_request_in(
+			&mut **tx, &run, "INFORMATION_REQUEST",
+			"Please review the subtasks before this Task can finish. Assign or resolve any outstanding work, then answer this request to continue, or cancel the parent Task.",
+			&format!("team-settled:{id}:children"),
+		).await?;
+		if run.lease_owner.is_none()
+			&& run.recovery.team_wait
+			&& matches!(&run.state, RunState::Waiting(w) if matches!(**w, WaitingState::TaskWait { .. }))
+		{
+			RunRecord::worker_context(tx.as_mut()).await?;
+			Self::install_member_review(&mut run, request.id);
+			let (_, _, wakes) = self
+				.save_run_fenced(
+					tx,
+					&run,
+					RunFence::TeamWait(run.revision),
+					aidash_domain::run_state::RunEventKind::Waiting,
+				)
+				.await?;
+			wakes.defer_to_sweep();
+		}
+		Ok(())
 	}
 
 	pub(crate) async fn human_request_in(

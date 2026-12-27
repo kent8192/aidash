@@ -474,9 +474,9 @@ impl RuntimeTasks {
 			);
 		}
 		tasks.spawn_worker("sandbox", federation.sandbox.clone().run(receiver.clone()));
-		tasks.spawn_service(
-			"metrics",
-			runtime_task(crate::apps::execution::services::metrics::run(
+		spawn_metrics(
+			&mut tasks,
+			crate::apps::execution::services::metrics::run(
 				Some(federation.store.pool.clone()),
 				operation_runner(&federation.store).ok(),
 				coordinator.clone(),
@@ -492,7 +492,7 @@ impl RuntimeTasks {
 				.into_iter()
 				.flatten()
 				.collect(),
-			)),
+			),
 		);
 		if let Some(service) = event_streams.clone() {
 			let url = federation.config.nats_url.clone();
@@ -1382,6 +1382,20 @@ pub(crate) async fn await_runtime_drains(
 	}
 	run_drains.drain_all().await;
 }
+
+// A service that returns before shutdown stops the whole supervisor, so
+// decide whether to register the sampler before spawning it.
+fn spawn_metrics(
+	tasks: &mut aidash_runtime::Supervisor,
+	work: impl Future<Output = Result<()>> + Send + 'static,
+) {
+	if crate::telemetry::should_sample_metrics() {
+		tasks.spawn_service("metrics", runtime_task(work));
+	}
+}
+
+#[cfg(test)]
+mod metrics_tests;
 
 async fn runtime_task(
 	work: impl std::future::Future<Output = Result<()>>,
@@ -2760,12 +2774,7 @@ pub(crate) fn remote_command_scope<'a>(
 	runtime: &'a Federation,
 	access: &'a mut crate::authorization::access::Access,
 ) -> crate::apps::identity::repositories::remote_commands::Scope<'a> {
-	crate::apps::identity::repositories::remote_commands::Scope {
-		access,
-		runtime,
-		bindings: None,
-		confirmed_input: None,
-	}
+	crate::apps::identity::repositories::remote_commands::Scope::new(runtime, access)
 }
 
 pub(crate) fn operation_runner(store: &Store) -> Result<aidash_integrations::runner::RunnerHttp> {

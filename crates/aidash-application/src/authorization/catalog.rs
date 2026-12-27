@@ -25,10 +25,22 @@ pub async fn resolve(
 	kind: &str,
 	action: &str,
 ) -> Result<Entry> {
+	resolve_for(scope, reference, kind, action, &[]).await
+}
+
+/// Resolve a dependency for its direct consumers while retaining the caller's
+/// policy and credential scope. Apply the restriction to every candidate.
+pub async fn resolve_for(
+	scope: &mut dyn CatalogScope,
+	reference: &EntityRef,
+	kind: &str,
+	action: &str,
+	users: &[EntityRef],
+) -> Result<Entry> {
 	use aidash_domain::registry::{bindings::reference_kind_matches, newest_stable};
 
 	if !reference.is_latest() {
-		let entry = entry(scope, reference, action).await?;
+		let entry = closure_entry(scope, reference, action, users).await?;
 		return if reference_kind_matches(kind, &entry.kind) {
 			Ok(entry)
 		} else {
@@ -50,7 +62,8 @@ pub async fn resolve(
 		if !scope.active(candidate).await? {
 			continue;
 		}
-		let admitted = match entry(scope, &EntityRef::from(candidate), action).await {
+		let admitted = match closure_entry(scope, &EntityRef::from(candidate), action, users).await
+		{
 			Ok(admitted) => admitted,
 			Err(
 				Error::ForbiddenBecause(_)

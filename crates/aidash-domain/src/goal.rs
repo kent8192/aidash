@@ -225,10 +225,14 @@ impl VerdictRecord {
 }
 
 /// Digest of what a judge is shown for one answer.
-pub fn judge_input_digest(evidence: &evidence::Evidence, answer: &str) -> Result<Sha256Digest> {
+pub fn judge_input_digest(
+	evidence: &evidence::Evidence,
+	answer: &str,
+	goal_revision: scope::GoalRevision,
+) -> Result<Sha256Digest> {
 	Sha256Digest::parse(
 		evidence::JudgmentValidityFingerprint::compute(&evidence::ValidityFingerprintInput {
-			goal_revision: scope::GoalRevision::INITIAL,
+			goal_revision,
 			generation: 0,
 			revision: 0,
 			participant_run_id: None,
@@ -248,8 +252,27 @@ pub struct Edit {
 	pub edited_at: DateTime<Utc>,
 }
 
+/// Run-owned until Home accepts the verdict and the Run adopts its identity.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingJudgment {
+	pub key: settlement::LogicalJudgmentKey,
+	pub attempt_index: u8,
+	pub outcome: JudgmentOutcome,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgmentOutcome {
+	InFlightUnknown,
+	Malformed,
+	Recorded(Box<VerdictRecord>),
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct JudgingProgress {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[schemars(skip)]
+	pub pending: Option<Box<PendingJudgment>>,
 	pub consecutive_not_yet: u8,
 	/// Host checkpoint only. Keep the legacy count readable by older peers.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -263,7 +286,8 @@ pub struct JudgingProgress {
 
 impl JudgingProgress {
 	pub fn is_empty(&self) -> bool {
-		self.consecutive_not_yet == 0
+		self.pending.is_none()
+			&& self.consecutive_not_yet == 0
 			&& self.last.is_none()
 			&& self.budget.is_none()
 			&& self.pending_goal_request.is_none()

@@ -2932,21 +2932,6 @@
       "required": ["object", "kind", "reason", "message", "count", "time"],
       "type": "object"
     },
-    "2bc5e6b6585fddc4ef661f7dcb761bf9d48efa43c6440d4f66fe201a681964f1": {
-      "description": "How a Run delivers Load/Unload to the model.",
-      "oneOf": [
-        {
-          "description": "Today's behaviour: every change rebuilds the Request Head.",
-          "enum": ["head_rebuild"],
-          "type": "string"
-        },
-        {
-          "description": "Changes are appended to the conversation as Exposure Entries.",
-          "enum": ["in_history"],
-          "type": "string"
-        }
-      ]
-    },
     "2c077741a491ef6079408663b3a20b1ab0c3722e0ddf1e3c139fb0a4a441312f": {
       "description": "A Recall of one exact Playbook version (contract section 8): no new Thread\nor Duty Task starts it, it leaves the search, and running Threads continue.",
       "properties": {
@@ -6716,34 +6701,6 @@
         "target": { "type": "string" }
       },
       "required": ["attempt", "source", "ordinal", "target", "cost_micros"],
-      "type": "object"
-    },
-    "668c9b2d0175159b63051c305d7164b841dd122e5b6abfb459990a389819c489": {
-      "additionalProperties": false,
-      "description": "The history item appended where a Load or Unload takes effect. Recorded\nonce in the Context Journal and rendered from these bytes ever after.",
-      "properties": {
-        "available_again": { "items": { "type": "string" }, "type": "array" },
-        "generation": {
-          "description": "The head generation the Entry belongs to. It leaves the Context\nProjection once the head is rewritten.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "skills": {
-          "items": { "$ref": "#/components/schemas/EntrySkill" },
-          "type": "array"
-        },
-        "tools": {
-          "items": { "$ref": "#/components/schemas/ToolSpec" },
-          "type": "array"
-        },
-        "withdrawn": {
-          "description": "Capabilities the model may no longer call.",
-          "items": { "type": "string" },
-          "type": "array"
-        }
-      },
-      "required": ["generation"],
       "type": "object"
     },
     "669b7e63d5350ec889270a974af715c81a14b1353102938b86aeddaf9f93fe58": {
@@ -10982,30 +10939,6 @@
       "required": ["planning", "your_turn", "doing", "stuck", "ended"],
       "type": "object"
     },
-    "9fbd03f39d20550fac6e9dc97e33aa7ac146b6296a5aabcae6fdaab02e33bef6": {
-      "description": "Serialized into tool output `\"exposure_update\"`.",
-      "oneOf": [
-        {
-          "additionalProperties": false,
-          "properties": { "load": { "$ref": "#/components/schemas/Loaded" } },
-          "required": ["load"],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "unload": {
-              "additionalProperties": false,
-              "properties": { "alias": { "type": "string" } },
-              "required": ["alias"],
-              "type": "object"
-            }
-          },
-          "required": ["unload"],
-          "type": "object"
-        }
-      ]
-    },
     "9fc513ece0a1f3802d53ac597aab9c696dbcf17cb06cae95a9f2b7f1f83d7bf0": {
       "properties": {
         "draft_id": { "format": "uuid", "type": "string" },
@@ -11384,6 +11317,28 @@
       ],
       "type": "object"
     },
+    "a834180dfb2105560265a27210b4c7ad96bd06d1fd910474cf8e4896734207a5": {
+      "additionalProperties": false,
+      "description": "The history item appended where a Load takes effect. Recorded once in the\nContext Journal and rendered from these bytes ever after.",
+      "properties": {
+        "generation": {
+          "description": "The head generation the Entry belongs to. It leaves the Context\nProjection once the head is rewritten.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "skills": {
+          "items": { "$ref": "#/components/schemas/EntrySkill" },
+          "type": "array"
+        },
+        "tools": {
+          "items": { "$ref": "#/components/schemas/ToolSpec" },
+          "type": "array"
+        }
+      },
+      "required": ["generation"],
+      "type": "object"
+    },
     "a87cd7feb8d6c45bcff197a892f5f77354b12f08d55d830e6a68230cff7858d6": {
       "description": "One tick of a Duty, as its history shows it.",
       "properties": {
@@ -11723,6 +11678,32 @@
         "request_id": { "type": "string" }
       },
       "required": ["profile", "request_id"],
+      "type": "object"
+    },
+    "ad5a84a6bde76476bf4d3fb7a284888f1e9a611e5568aa094c29bbb006bc7ec4": {
+      "additionalProperties": false,
+      "properties": {
+        "delivery": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/ExposureDelivery" },
+            { "type": "null" }
+          ],
+          "description": "How the Run delivered Loads; absent for head rebuild."
+        },
+        "exposed": {
+          "description": "`(alias, digest)` of every exposed capability, by alias.",
+          "items": { "type": "array" },
+          "type": "array"
+        },
+        "fallback": {
+          "description": "The Run fell back from Exposure Entries to head rebuild (ADR 0188).",
+          "type": "boolean"
+        },
+        "metadata_bytes": { "format": "uint", "minimum": 0, "type": "integer" },
+        "schema_bytes": { "format": "uint", "minimum": 0, "type": "integer" },
+        "skill_bytes": { "format": "uint", "minimum": 0, "type": "integer" }
+      },
+      "required": ["metadata_bytes", "schema_bytes", "skill_bytes", "exposed"],
       "type": "object"
     },
     "adf149f197c70ba3eb09bcb15b0b9f65c33c514c23b1e0937254a8a1ddfc9b2d": {
@@ -13699,6 +13680,53 @@
       "required": ["skills", "selected"],
       "type": "object"
     },
+    "c744170e65b8ccde3757cda262452fe64192afec59ed1bd65d1cdb083005a340": {
+      "additionalProperties": false,
+      "description": "Durable Exposure set changes of one Run, in load order.",
+      "properties": {
+        "appended": {
+          "description": "Capabilities whose definition became visible in an Exposure Entry since\nthe last head rewrite.",
+          "items": { "$ref": "#/components/schemas/Appended" },
+          "type": "array"
+        },
+        "delivery": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/ExposureDelivery" },
+            { "type": "null" }
+          ],
+          "description": "How this Run delivers Loads to the model, fixed once when the Run first\nbuilds a request (ADR 0188). Absent means head rebuild."
+        },
+        "fallback": {
+          "description": "The provider refused Exposure Entries, so the Run rebuilds its head\nfor the rest of its life (ADR 0188).",
+          "type": "boolean"
+        },
+        "head": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/HeadSnapshot" },
+            { "type": "null" }
+          ],
+          "description": "The Request Head's exposure content of an in-history Run: what the\ninstructions and the top-level tools carry until the next rewrite."
+        },
+        "head_generation": {
+          "description": "Counts head rewrites. An Exposure Entry belongs to one head and leaves\nthe Context Projection when the head changes.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "loaded": {
+          "default": [],
+          "items": { "$ref": "#/components/schemas/Loaded" },
+          "type": "array"
+        },
+        "pending": {
+          "description": "Load results of the current model response, in call order. Every call of\na response is checked against the Exposure set its request advertised;\nthese take effect with the next inference.",
+          "items": { "$ref": "#/components/schemas/ExposureUpdate" },
+          "type": "array"
+        }
+      },
+      "required": ["loaded"],
+      "type": "object"
+    },
     "c7b693e809551767d88d4e8b07984cf573ed80cffc3e69d2888d30baa6a87572": {
       "enum": [
         "recipient_input_limit",
@@ -13856,32 +13884,6 @@
       "required": ["requester", "shared", "origin", "position"],
       "type": "object"
     },
-    "c8d2b38f7a9a3032231ffc0b1125297b4d6054a47170efe1ba7303f767e17236": {
-      "additionalProperties": false,
-      "properties": {
-        "delivery": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/ExposureDelivery" },
-            { "type": "null" }
-          ],
-          "description": "How the Run delivered Load/Unload; absent for head rebuild."
-        },
-        "exposed": {
-          "description": "`(alias, digest)` of every exposed capability, by alias.",
-          "items": { "type": "array" },
-          "type": "array"
-        },
-        "fallback": {
-          "description": "The Run fell back from Exposure Entries to head rebuild (ADR 0188).",
-          "type": "boolean"
-        },
-        "metadata_bytes": { "format": "uint", "minimum": 0, "type": "integer" },
-        "schema_bytes": { "format": "uint", "minimum": 0, "type": "integer" },
-        "skill_bytes": { "format": "uint", "minimum": 0, "type": "integer" }
-      },
-      "required": ["metadata_bytes", "schema_bytes", "skill_bytes", "exposed"],
-      "type": "object"
-    },
     "c9774a8b3c2b2f2adc31f35b7d20fa659af7959169f434e8a8fcdc54eb7d11b6": {
       "additionalProperties": false,
       "description": "Coordinator-to-participant re-read reply.",
@@ -13946,6 +13948,17 @@
         "expires_at"
       ],
       "type": "object"
+    },
+    "cb7df34f235ab59a8f1ac3395d1b885d5a946609782f724be2c14248349ce481": {
+      "description": "Serialized into tool output `\"exposure_update\"`.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": { "load": { "$ref": "#/components/schemas/Loaded" } },
+          "required": ["load"],
+          "type": "object"
+        }
+      ]
     },
     "cbbdc067701e6478125a0d21b59fc1e1aa46f18190284fb48b0c47c2d82634d4": {
       "properties": {
@@ -14992,6 +15005,21 @@
       },
       "required": ["tool", "connection"],
       "type": "object"
+    },
+    "d9ba08ed4fb0aaf9dc0800d19c96efbd0033b3966070b851c107a41e5268f0f0": {
+      "description": "How a Run delivers Loads to the model.",
+      "oneOf": [
+        {
+          "description": "Today's behaviour: every change rebuilds the Request Head.",
+          "enum": ["head_rebuild"],
+          "type": "string"
+        },
+        {
+          "description": "Changes are appended to the conversation as Exposure Entries.",
+          "enum": ["in_history"],
+          "type": "string"
+        }
+      ]
     },
     "da13b512dd286c0266067a953deff1607ed321a6c7e95e254fff9b54ff596098": {
       "oneOf": [
@@ -16488,60 +16516,6 @@
           "type": "string"
         }
       ]
-    },
-    "f5e8b8e427ed6d909208d1bb1c19c637dfcbe7dfc8ebf0be7dd1b5b01fc6e0ca": {
-      "additionalProperties": false,
-      "description": "Durable Exposure set changes of one Run, in load order.",
-      "properties": {
-        "appended": {
-          "description": "Capabilities whose definition became visible in an Exposure Entry since\nthe last head rewrite. Budgets count them with the head.",
-          "items": { "$ref": "#/components/schemas/Appended" },
-          "type": "array"
-        },
-        "delivery": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/ExposureDelivery" },
-            { "type": "null" }
-          ],
-          "description": "How this Run delivers Load/Unload to the model, fixed once when the\nRun first builds a request (ADR 0188). Absent means head rebuild."
-        },
-        "fallback": {
-          "description": "The provider refused Exposure Entries, so the Run rebuilds its head\nfor the rest of its life (ADR 0188).",
-          "type": "boolean"
-        },
-        "head": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/HeadSnapshot" },
-            { "type": "null" }
-          ],
-          "description": "The Request Head's exposure content of an in-history Run: what the\ninstructions and the top-level tools carry until the next rewrite."
-        },
-        "head_generation": {
-          "description": "Counts head rewrites. An Exposure Entry belongs to one head and leaves\nthe Context Projection when the head changes.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "loaded": {
-          "default": [],
-          "items": { "$ref": "#/components/schemas/Loaded" },
-          "type": "array"
-        },
-        "pending": {
-          "description": "Load/Unload results of the current model response, in call order. Every\ncall of a response is checked against the Exposure set its request\nadvertised; these take effect with the next inference.",
-          "items": { "$ref": "#/components/schemas/ExposureUpdate" },
-          "type": "array"
-        },
-        "unloaded_eager": {
-          "default": [],
-          "description": "Aliases whose eager exposure was withdrawn. An Unload records every\nalias here; only Eager bindings consult it, and a Load removes it.",
-          "items": { "type": "string" },
-          "type": "array",
-          "uniqueItems": true
-        }
-      },
-      "required": ["loaded", "unloaded_eager"],
-      "type": "object"
     },
     "f64202eadd8c693f0827b504252868d0000019a5c7ece718a4bb56120e00a894": {
       "enum": ["Active", "Closed", "Archived", "Expired", "Erased"],
@@ -21798,11 +21772,11 @@
             "EvidenceFingerprint": "2ecb68420e64c931fb080104a6f22b8a2757a51265cac3ceab1be3b811db3bb2",
             "EvidenceItem": "c8a1db2d2aac92b4c7fd47695ea58398fded3e5d44b91720f665716405bdd15f",
             "ExecutionSummary": "5df4808a3b52ded189c1f2b63a49bdf07ade4e725f142903979474ce8a07a2e0",
-            "ExposureDelivery": "2bc5e6b6585fddc4ef661f7dcb761bf9d48efa43c6440d4f66fe201a681964f1",
-            "ExposureEntry": "668c9b2d0175159b63051c305d7164b841dd122e5b6abfb459990a389819c489",
-            "ExposureState": "f5e8b8e427ed6d909208d1bb1c19c637dfcbe7dfc8ebf0be7dd1b5b01fc6e0ca",
-            "ExposureUpdate": "9fbd03f39d20550fac6e9dc97e33aa7ac146b6296a5aabcae6fdaab02e33bef6",
-            "ExposureUsage": "c8d2b38f7a9a3032231ffc0b1125297b4d6054a47170efe1ba7303f767e17236",
+            "ExposureDelivery": "d9ba08ed4fb0aaf9dc0800d19c96efbd0033b3966070b851c107a41e5268f0f0",
+            "ExposureEntry": "a834180dfb2105560265a27210b4c7ad96bd06d1fd910474cf8e4896734207a5",
+            "ExposureState": "c744170e65b8ccde3757cda262452fe64192afec59ed1bd65d1cdb083005a340",
+            "ExposureUpdate": "cb7df34f235ab59a8f1ac3395d1b885d5a946609782f724be2c14248349ce481",
+            "ExposureUsage": "ad5a84a6bde76476bf4d3fb7a284888f1e9a611e5568aa094c29bbb006bc7ec4",
             "ExternalScope": "d85378cbf29034bfdd8ac40afeec46fb7607b01e5e5396786651958b191f28b2",
             "FailureTarget": "843a4f0936db3ea4ff34d7f42a8dde9150854e3f226d1be87ec28bc5e68df7b0",
             "FileEvidence": "5dfb4c7e86692b8792a46c6589788bce560e36ac171da83270955b36ac1122f7",

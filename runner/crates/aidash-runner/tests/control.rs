@@ -2231,7 +2231,8 @@ async fn document_staging_budget_allows_large_original_and_refuses_overflow_chun
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
 	// Worker writable quota (`working_bytes`) is 4096, while staging budget is 10000.
-	let server = Server::start_with(&cluster, root.path(), json!({"staging_bytes": 10000})).await;
+	let config = |limit: u64| json!({"staging_bytes": 10000, "disk_limit_percent": limit});
+	let server = Server::start_with(&cluster, root.path(), config(100)).await;
 
 	// Original larger than `disk_bytes` (6000 > 2048) succeeds when staging volume holds it.
 	let large_payload = vec![b'A'; 6000];
@@ -2380,6 +2381,30 @@ async fn document_staging_budget_allows_large_original_and_refuses_overflow_chun
 		.await;
 	assert_eq!(cancelled["termination_confirmed"], true);
 	let body = serde_json::to_value(&job_b).unwrap();
+
+	// The chunk now fits the byte budget. Move the usage threshold across the
+	// actual journal mount's usage without filling the machine running the test.
+	server.shutdown().await;
+	let full = Server::start_with(&cluster, root.path(), config(0)).await;
+	let (status, refusal) = full.exchange("/v2/document-jobs", Some(&body)).await;
+	assert_eq!(status, 507);
+	assert_eq!(refusal["code"], "runner_disk_full");
+	let reason = refusal["message"].as_str().unwrap();
+	assert!(
+		reason.contains(&volume) && reason.contains("limit 0%"),
+		"{reason}"
+	);
+	assert!(
+		reason.contains("2000 bytes") && reason.contains("available"),
+		"{reason}"
+	);
+	assert_eq!(
+		fs::read(root.path().join("isolated").join(format!("{op_b}.input"))).unwrap(),
+		&payload_b[..2000]
+	);
+	full.shutdown().await;
+
+	let server = Server::start_with(&cluster, root.path(), config(100)).await;
 	let completed = server.call("/v2/document-jobs", Some(&body)).await;
 	assert_eq!(completed["status"], "completed");
 	assert_eq!(
