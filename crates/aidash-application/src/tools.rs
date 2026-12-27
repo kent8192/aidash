@@ -130,7 +130,7 @@ async fn journal_read(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 }
 
 async fn journal_search(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
-	let query = required(input, "query")?.to_lowercase();
+	let query = required(input, "query")?;
 	if query.is_empty() {
 		return Err(Error::ToolRefused(
 			KnowledgeRefusal::JournalQueryEmpty.boxed(),
@@ -141,6 +141,7 @@ async fn journal_search(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 			KnowledgeRefusal::JournalQueryTooLong.boxed(),
 		));
 	}
+	let query = query.to_lowercase();
 	let offset = input
 		.get("cursor")
 		.map(|v| {
@@ -540,6 +541,7 @@ impl Plugin {
 pub(crate) use arguments::validate_arguments;
 pub use arguments::{check_call_arguments, with_selector_rule};
 use arguments::{parse, parse_memory_arguments};
+pub use conductor::narrow_team_specification;
 
 /// An Agent named as `id`, `id@latest` or `id@version`.
 fn agent_reference(value: &str) -> Result<EntityRef> {
@@ -658,7 +660,9 @@ impl Builtin {
 					Error::Internal("pinned binding snapshot holds no agent definition".into())
 				})?;
 			let agent: aidash_domain::registry::bindings::AgentBindings =
-				serde_json::from_value(root.definition.config.clone())?;
+				aidash_domain::registry::bindings::AgentBindings::from_stored(
+					root.definition.config.clone(),
+				)?;
 			if agent.excludes_memory_tool(&pin.agent, &format!("aidash.{}", self.name)) {
 				return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 			}
@@ -1234,7 +1238,6 @@ impl Builtin {
 			"capability_search"
 			| "capability_describe"
 			| "capability_load"
-			| "capability_unload"
 			| "skill_asset_read" => exposure::invoke(self.name, ctx, input).await,
 			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify"
 			| "event_emit" | "event_cancel" => ctx.operations.duty(outside, key, self.name, input).await,
@@ -1645,22 +1648,15 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "capability_describe",
 			contract: aidash_domain::tool::builtin_contract("capability_describe")
 				.expect("declared builtin"),
-			description: "Describe one Discoverable capability by alias: its exact identity and digest, the full tool definition or Skill file inventory, and the bytes it uses of its exposure budget.",
+			description: "Describe one Discoverable capability by alias: its exact identity and digest, the full tool definition or Skill file inventory, and its measured byte size.",
 			schema: json!({"type":"object","required":["alias"],"properties":{"alias":string},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "capability_load",
 			contract: aidash_domain::tool::builtin_contract("capability_load")
 				.expect("declared builtin"),
-			description: "Load a Discoverable capability by alias and digest. A loaded tool can be called and loaded Skill instructions appear from the next request. Loading never evicts anything; when the budget is exceeded, unload a capability first.",
+			description: "Load a Discoverable capability by alias and digest. A loaded tool can be called and loaded Skill instructions appear from the next request.",
 			schema: json!({"type":"object","required":["alias","digest"],"properties":{"alias":string,"digest":string},"additionalProperties":false}),
-		},
-		Builtin {
-			name: "capability_unload",
-			contract: aidash_domain::tool::builtin_contract("capability_unload")
-				.expect("declared builtin"),
-			description: "Unload a loaded or eager capability by alias to free its exposure budget from the next request. Mandatory capabilities cannot be unloaded.",
-			schema: json!({"type":"object","required":["alias"],"properties":{"alias":string},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "skill_asset_read",

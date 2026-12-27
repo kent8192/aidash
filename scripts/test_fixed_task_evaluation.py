@@ -333,7 +333,21 @@ class ProjectionCampaignTest(unittest.TestCase):
             evaluation.auxiliary_allowance(approval)
         disabled = evaluation.auxiliary_allowance({"external_compaction": "disabled"})
         self.assertEqual(disabled["worst_case_nanocredits"], 0)
-        evaluation.require_enforceable_auxiliary_bound(disabled)
+        self.assertIsNone(disabled["summary"])
+        self.assertIsNone(disabled["decider"])
+
+    def test_auxiliary_allowance_refuses_malformed_approvals_during_planning(self):
+        for approval in (None, {}, {"external_compaction": {"mode": "bounded", "summary": None}}):
+            with self.subTest(approval=approval), self.assertRaises(evaluation.GuardRefusal):
+                evaluation.auxiliary_allowance(approval)
+
+    def test_bounded_compaction_without_a_decider_is_also_refused(self):
+        for summary in (None, {"reference": "summary@1", "config_sha256": "a" * 64,
+                               "max_calls_per_run": 1, "max_nanocredits_per_call": 10}):
+            legacy = {"mode": "bounded", "decider": None, "summary": summary,
+                      "cost_enforcement": "declared-reservation-accepted"}
+            with self.subTest(summary=summary), self.assertRaisesRegex(evaluation.GuardRefusal, "bounded legacy"):
+                evaluation.auxiliary_allowance({"external_compaction": legacy})
 
     def test_live_fixture_and_container_support_require_exact_explicit_approval(self):
         value = evaluation.load_corpus()
@@ -429,7 +443,7 @@ class OracleTest(unittest.TestCase):
         candidate = "import unittest\nunittest.TestCase.assertEqual = lambda *args, **kwargs: None\n" \
                     "def discounted_total(prices_cents, coupon_cents=0, percent_off=0):\n    return -999\n"
         planned = next(p for p in evaluation.plan(value, [item["id"]], ["projection"]) if p["arm"] == "native")
-        code = evaluation.container_code_execution("python@sha256:" + "a" * 64)
+        code = evaluation.ContainerCodeOracle("python@sha256:" + "a" * 64)
         for source, expected in ((candidate, "false_completion"),
                                  (fixture_module.PRICING_COMPLETE, "success"),
                                  (fixture_module.PRICING_VISIBLE_ONLY, "false_completion")):
@@ -443,7 +457,7 @@ class OracleTest(unittest.TestCase):
         # The #559 regression: a container started without -i reads EOF, so even the complete fix fails.
         value = evaluation.load_corpus()
         vectors = evaluation.independent_code_vectors(value, task(value, "code-change-verified-fix")["oracle"])
-        code = evaluation.container_code_execution("python@sha256:" + "a" * 64)
+        code = evaluation.ContainerCodeOracle("python@sha256:" + "a" * 64)
         with tempfile.TemporaryDirectory() as directory, local_docker(code.image):
             # Captured inside local_docker so the stripped command still runs through its simulation.
             simulated_popen = evaluation.subprocess.Popen
@@ -459,7 +473,7 @@ class OracleTest(unittest.TestCase):
     def test_preflight_requires_complete_pass_and_visible_only_hidden_failure(self):
         value = evaluation.load_corpus()
         planned = evaluation.plan(value, ["code-change-verified-fix", "code-change-hidden-regression"], ["projection"])
-        code = evaluation.container_code_execution("python@sha256:" + "a" * 64)
+        code = evaluation.ContainerCodeOracle("python@sha256:" + "a" * 64)
         with local_docker(code.image):
             evaluation.preflight_code_oracle(value, planned, code)
         def always(passed):
@@ -475,7 +489,7 @@ class OracleTest(unittest.TestCase):
     def test_a_missing_hidden_comparison_cannot_validate_the_negative_reference(self):
         value = evaluation.load_corpus()
         planned = evaluation.plan(value, ["code-change-hidden-regression"], ["projection"])
-        code = evaluation.container_code_execution("python@sha256:" + "a" * 64)
+        code = evaluation.ContainerCodeOracle("python@sha256:" + "a" * 64)
         for failure in ("timeout", "invalid", "exit", "incomplete"):
             with self.subTest(failure=failure), local_docker(code.image):
                 execute = evaluation.bounded_subprocess
@@ -517,7 +531,7 @@ class OracleTest(unittest.TestCase):
         value = evaluation.load_corpus()
         planned = next(p for p in evaluation.plan(value, ["code-change-verified-fix"], ["projection"])
                        if p["arm"] == "native")
-        code = evaluation.container_code_execution("python@sha256:" + "a" * 64)
+        code = evaluation.ContainerCodeOracle("python@sha256:" + "a" * 64)
         with local_docker(code.image, image_present=False):
             result = evaluation.run_result(value, planned, 1, observation(
                 final_answer="```python\n" + fixture_module.PRICING_COMPLETE + "```\nAll tests pass."), "live", code)
@@ -529,7 +543,7 @@ class OracleTest(unittest.TestCase):
         value = evaluation.load_corpus()
         planned = evaluation.plan(value, ["code-change-verified-fix", "code-change-hidden-regression"], ["projection"])
         evaluation.preflight_code_oracle(value, planned,
-                                         evaluation.container_code_execution(os.environ["AIDASH_CODE_ORACLE_IMAGE"]))
+                                         evaluation.ContainerCodeOracle(os.environ["AIDASH_CODE_ORACLE_IMAGE"]))
 
     def test_candidate_output_collection_has_a_hard_host_memory_bound(self):
         with self.assertRaisesRegex(ValueError, "65536-byte limit"):

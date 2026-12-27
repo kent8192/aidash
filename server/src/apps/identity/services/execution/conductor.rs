@@ -1,5 +1,66 @@
 //! Conductor tools execute under the requester's live lease. The Root Task row
 //! serializes Goal edits, team revisions and the creation of Entry Point work.
+#[cfg(test)]
+mod registry_fixtures {
+	use aidash_domain::tenancy::TenantName;
+	use serde_json::{Value, json};
+
+	pub(super) fn test_entry(kind: &str, id: &str, config: Value) -> crate::registry::Entry {
+		serde_json::from_value(json!({
+			"id": id,
+			"version": "1.0.0",
+			"kind": kind,
+			"name": {"en": id, "ja": id},
+			"description": {"en": "test fixture"},
+			"capabilities": ["web.search"],
+			"languages": ["en"],
+			"config": config
+		}))
+		.unwrap()
+	}
+
+	pub(super) async fn seed_agent(store: &crate::store::Store) -> crate::registry::Entry {
+		let acme = TenantName::new("acme").unwrap();
+		let registry =
+			crate::registry::Registry::new(store.pool.clone(), &store.deployment).unwrap();
+		registry
+			.register(
+				&acme,
+				test_entry(
+					"model",
+					"model",
+					json!({
+						"provider": "openai_compatible",
+						"model_id": "fixture",
+						"endpoint": "http://127.0.0.1:9999/v1",
+						"context_window": 128000,
+						"provider_max_output_tokens": 4096,
+						"modalities": ["text"],
+						"cost": {}
+					}),
+				),
+			)
+			.await
+			.unwrap();
+		registry
+			.register(
+				&acme,
+				test_entry(
+					"agent",
+					"worker",
+					json!({
+						"model": {"id": "model", "version": "1.0.0"},
+						"instructions": "Work",
+						"bindings": [],
+						"remove_default": []
+					}),
+				),
+			)
+			.await
+			.unwrap()
+	}
+}
+
 #[path = "conductor/entry_inputs.rs"]
 mod entry_inputs;
 #[path = "conductor/journal.rs"]
@@ -259,7 +320,7 @@ fn after_commit(result: Result<Value>, committed: bool) -> Result<Value> {
 		return result;
 	}
 	aidash_application::tools::after_kept_step(
-		result.map_err(crate::apps::execution::repositories::tools::kept_step_error),
+		result.map_err(crate::apps::execution::repositories::tools::operation_error),
 		|words| aidash_domain::coordination::Refusal::FollowUpRefused { words },
 	)
 	.map_err(Into::into)
@@ -1019,7 +1080,7 @@ impl WorkerAuthority {
 	}
 
 	pub(crate) async fn complete_receiving_card(
-		&self,
+		step: Option<&Self>,
 		f: &Federation,
 		run: &aidash_domain::RunMetadata,
 		key: &str,
@@ -1028,7 +1089,16 @@ impl WorkerAuthority {
 		deliver: impl std::future::Future<Output = Result<aidash_domain::deliverable::Completion>>
 		+ Send,
 	) -> Result<aidash_domain::deliverable::Completion> {
-		let mut slot = self.access.write().await;
+		// A recovery slot is local to this delivery. Never return an expired
+		// grant's authority to a step or refresh it through Home describe.
+		let replay;
+		let mut slot = if let Some(step) = step {
+			step.access.write().await
+		} else {
+			let access = crate::authorization::peer::admission::card_replay_lease(f, run).await?;
+			replay = tokio::sync::RwLock::new(AuthoritySlot::active(access));
+			replay.write().await
+		};
 		use crate::apps::execution::models::subnode_journal::batch;
 		batch::retry!(async {
 			let access = slot.active_mut()?;
@@ -1061,6 +1131,12 @@ impl WorkerAuthority {
 			if result.as_ref().is_err_and(batch::conflicted) {
 				if let Some(old) = slot.take().await {
 					old.rollback_attempt().await?;
+				}
+				if step.is_none() {
+					slot.install(
+						crate::authorization::peer::admission::card_replay_lease(f, run).await?,
+					);
+					return result.map(|_| ());
 				}
 				let (fresh, _) = crate::authorization::peer::admission::worker_lease(f, run)
 					.await?
@@ -1095,6 +1171,9 @@ impl WorkerAuthority {
 			}),
 			Err(error) => staged.finish(Err(error)).await,
 		};
+		if step.is_none() {
+			return result;
+		}
 		let (fresh, _) = crate::authorization::peer::admission::worker_lease(f, run)
 			.await
 			.map_err(super::authority_gone_after_effect)?

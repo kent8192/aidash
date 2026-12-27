@@ -2,7 +2,7 @@
 use crate::{Error, Result};
 use aidash_domain::capabilities::faults::PodFault;
 use aidash_domain::preview::live::{
-	Limits, LivePreview, START_SECONDS, State, StopReason, admit_start, startup_tail,
+	Limits, LivePreview, State, StopReason, admit_start, startup_tail,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -201,11 +201,6 @@ pub async fn sweep(scope: &mut dyn Scope, now: DateTime<Utc>) -> Result<Sweep> {
 		}
 	}
 	Ok(sweep)
-}
-
-/// How long a start may wait for the Runner's port.
-pub fn start_deadline(now: DateTime<Utc>) -> DateTime<Utc> {
-	now + chrono::TimeDelta::seconds(START_SECONDS)
 }
 
 #[cfg(test)]

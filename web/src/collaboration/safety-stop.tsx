@@ -144,7 +144,7 @@ export function SafetyStopPanel({ run: initialRun = "" }: { run?: string }) {
           : "Name a Tenant and a Run to pause or cancel it without seeing its content. It cannot resume a Run. The reason is required and appears in the Tenant's audit history."}
       </Hint>
       <div className="grid min-w-0 gap-3 sm:grid-cols-2">
-        <Field label={ja ? "Tenant ID" : "Tenant ID"}>
+        <Field label="Tenant ID">
           <Input
             value={tenant}
             disabled={busy}
@@ -152,7 +152,7 @@ export function SafetyStopPanel({ run: initialRun = "" }: { run?: string }) {
             autoComplete="off"
           />
         </Field>
-        <Field label={ja ? "Run ID" : "Run ID"}>
+        <Field label="Run ID">
           <Input
             value={run}
             disabled={busy}

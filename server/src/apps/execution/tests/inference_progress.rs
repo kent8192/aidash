@@ -358,7 +358,8 @@ async fn writes_after_the_lease_is_lost_are_rejected(
 ) {
 	// Arrange
 	let worker = Uuid::new_v4();
-	c.lease(worker).await;
+	let leased = c.lease(worker).await;
+	let included = c.handoff_seq().await;
 	let attempt = c.start(worker).await;
 	c.f.store
 		.release_lease(&TEST_FIXTURE, c.run.id, worker)
@@ -394,6 +395,16 @@ async fn writes_after_the_lease_is_lost_are_rejected(
 			.await;
 
 	// Assert
+	let acceptance =
+		c.f.store
+			.save_run(
+				&TEST_FIXTURE,
+				&completed(leased, included),
+				worker,
+				aidash_domain::run_state::RunEventKind::ModelCompleted,
+			)
+			.await;
+	assert!(matches!(acceptance, Err(Error::Conflict(_))));
 	for result in [append, finish, start] {
 		assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
 	}

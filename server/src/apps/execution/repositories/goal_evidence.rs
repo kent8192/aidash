@@ -3,10 +3,7 @@
 use crate::{
 	Error, Result,
 	apps::drives,
-	authorization::{
-		access::Access,
-		execution::{WorkerAuthority, required_access_for_run},
-	},
+	authorization::{access::Access, execution::required_access_for_run},
 	database::native::Decode,
 	store::Store,
 };
@@ -72,29 +69,16 @@ async fn publication_evidence(
 	Ok(evidence)
 }
 
-pub(super) async fn collect(
+/// Read the evidence that needs its own transactions while the step lease is
+/// released. The caller collects Pod attachments only after rejoining the lease.
+pub(super) async fn collect_without_attachments(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
-	authority: Option<WorkerAuthority>,
 	run: &Run,
 	goal: Option<&str>,
-	attachments: &[String],
 ) -> aidash_application::Result<Evidence> {
-	// Only local Runs read Drive publications in a separate transaction.
-	// Release the step lease for that read and recheck it afterwards (ADR 0224).
-	let publications = publication_evidence(outside, store, scope, run, goal);
-	let mut evidence = match authority
-		.as_ref()
-		.filter(|_| run.is_local(store.deployment.as_str()))
-	{
-		Some(worker) => {
-			worker
-				.with_lease_released(store, run, Box::pin(publications))
-				.await?
-		}
-		None => publications.await?,
-	};
+	let mut evidence = publication_evidence(outside, store, scope, run, goal).await?;
 	evidence
 		.publishes
 		.sort_by_key(|attempt| std::cmp::Reverse(attempt.at));
@@ -117,16 +101,6 @@ pub(super) async fn collect(
 		}
 		.await;
 		access.finish(result).await?;
-	}
-	if !attachments.is_empty() && evidence.veto().is_none() {
-		let (items, digests) = authority
-			.ok_or(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::NotGranted,
-			))?
-			.goal_attachments(outside, store, run, attachments)
-			.await?;
-		evidence.attachments = items;
-		evidence.attachment_digests = digests;
 	}
 	Ok(evidence)
 }

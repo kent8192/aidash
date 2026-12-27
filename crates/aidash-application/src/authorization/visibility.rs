@@ -295,6 +295,8 @@ pub async fn event_visible_in(
 }
 
 #[cfg(test)]
+mod fixtures;
+#[cfg(test)]
 mod tests;
 
 pub mod resources;

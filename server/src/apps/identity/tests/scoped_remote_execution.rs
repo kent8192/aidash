@@ -339,17 +339,29 @@ impl Pair {
 /// Every scoped worker step performs peer calls, so served work distinguishes
 /// a slowly progressing Run from a stalled one independently of host speed.
 struct PeerActivity {
+	legacy_home: std::sync::OnceLock<()>,
 	origin: std::time::Instant,
 	served: AtomicUsize,
 	attachment_fetches: AtomicUsize,
+	/// Starts of byte transfers, excluding authority checks at EOF.
+	attachment_starts: AtomicUsize,
+	deny_attachment_at_open: AtomicBool,
 	spool_probe: std::sync::OnceLock<SpoolProbe>,
 	note_probe: std::sync::OnceLock<outside_versions::NoteProbe>,
-	/// Opt in for the two-Node privacy check only. Never print peer payloads.
+	/// Opt in for privacy and replay checks. Never print peer payloads.
 	exchange: std::sync::OnceLock<std::sync::Mutex<String>>,
 	/// Milliseconds after `origin` of the last served response.
 	last: AtomicU64,
 }
+#[derive(Clone, Copy, Debug)]
+enum SecondPart {
+	Verified,
+	Revoked,
+	Corrupted,
+}
+
 struct SpoolProbe {
+	outcome: SecondPart,
 	directory: std::path::PathBuf,
 	requests: Arc<Mutex<Vec<Value>>>,
 	second_part: std::sync::OnceLock<(u64, usize)>,
@@ -383,9 +395,12 @@ impl SpoolProbe {
 impl PeerActivity {
 	fn new() -> Self {
 		Self {
+			legacy_home: std::sync::OnceLock::new(),
 			origin: std::time::Instant::now(),
 			served: AtomicUsize::new(0),
 			attachment_fetches: AtomicUsize::new(0),
+			attachment_starts: AtomicUsize::new(0),
+			deny_attachment_at_open: AtomicBool::new(false),
 			spool_probe: std::sync::OnceLock::new(),
 			note_probe: std::sync::OnceLock::new(),
 			exchange: std::sync::OnceLock::new(),
@@ -427,17 +442,62 @@ impl reinhardt::Middleware for PeerActivityMiddleware {
 		}
 		if request.uri.path() == "/federation/v0.1/thread-attachment/1/fetch" {
 			self.0.attachment_fetches.fetch_add(1, Ordering::AcqRel);
-			if let Some(probe) = self.0.spool_probe.get() {
-				let input: Value = serde_json::from_slice(request.body()).unwrap();
-				if input["offset"].as_u64() == Some(4 * 1024 * 1024) {
-					let _ = probe.second_part.set((
-						probe.image_bytes_written(),
-						probe.requests.lock().await.len(),
-					));
+			let input: Value = serde_json::from_slice(request.body()).unwrap();
+			if input["offset"].as_u64().unwrap_or_default() == 0 {
+				self.0.attachment_starts.fetch_add(1, Ordering::AcqRel);
+			}
+			// Simulate a Home that withdraws permission after selection and
+			// request planning, just as the receiver asks for the first byte.
+			if self.0.deny_attachment_at_open.load(Ordering::Acquire)
+				&& self.0.attachment_starts.load(Ordering::Acquire) > 0
+			{
+				return Ok(reinhardt::Response::new(reinhardt::StatusCode::FORBIDDEN)
+					.with_json(&json!({"error":"forbidden"}))
+					.unwrap());
+			}
+			if let Some(probe) = self.0.spool_probe.get()
+				&& input["offset"].as_u64() == Some(4 * 1024 * 1024)
+			{
+				let _ = probe.second_part.set((
+					probe.image_bytes_written(),
+					probe.requests.lock().await.len(),
+				));
+				match probe.outcome {
+					SecondPart::Verified => {}
+					SecondPart::Revoked => {
+						self.0
+							.deny_attachment_at_open
+							.store(true, Ordering::Release);
+						return Ok(reinhardt::Response::new(reinhardt::StatusCode::FORBIDDEN)
+							.with_json(&json!({"error":"forbidden"}))
+							.unwrap());
+					}
+					SecondPart::Corrupted => {
+						let reply = next.handle(request).await?;
+						assert!(reply.status.is_success());
+						let mut body: Value = serde_json::from_slice(&reply.body).unwrap();
+						let encoded = body["content_base64"].as_str().unwrap();
+						let replacement = if encoded.starts_with('A') { "B" } else { "A" };
+						body["content_base64"] = json!(format!("{replacement}{}", &encoded[1..]));
+						return Ok(reinhardt::Response::ok().with_json(&body).unwrap());
+					}
 				}
 			}
 		}
-		let response = next.handle(request).await;
+		let legacy = self.0.legacy_home.get().is_some()
+			&& request.uri.path().ends_with("/scoped/execution/commands")
+			&& request.json::<Value>().unwrap()["operation"] == "run_message_delivery_capability";
+		let mut response = next.handle(request).await;
+		// Only downgrade the advertisement after the Home authorizes the request.
+		if legacy
+			&& response
+				.as_ref()
+				.is_ok_and(|reply| reply.status.is_success())
+		{
+			response = Ok(reinhardt::Response::new(http::StatusCode::OK)
+				.with_json(&json!({"protocol":2}))
+				.unwrap());
+		}
 		if federation {
 			if let Ok(reply) = &response {
 				self.0.observe(&reply.body);
@@ -714,6 +774,160 @@ mod scoped_pair_composition {
 }
 use scoped_pair_composition::scoped_pair;
 
+#[rstest::rstest]
+#[case::plain(false)]
+#[case::provider_retry(true)]
+#[tokio::test]
+async fn home_resume_releases_a_media_pause_before_the_receiver_runs_again(
+	#[future(awt)] scoped_pair: Pair,
+	#[case] retry: bool,
+) {
+	use aidash_application::{ports::ExecutionRecoveryStore, recovery::Pause};
+	use aidash_server::apps::execution::repositories::RecoveryRepository;
+
+	let p = scoped_pair;
+	p.step().await;
+	let mut lease = Uuid::new_v4();
+	let mut run = p.b.store.lease_run(lease, 180).await.unwrap().unwrap();
+	assert_eq!(run.id, p.admission);
+	assert_eq!(run.phase().as_str(), "THINKING");
+	let recovery = RecoveryRepository {
+		store: p.b.store.clone(),
+	};
+	if retry {
+		use aidash_domain::run_state::{RetryState, RunEventKind, TransientError, WaitKind};
+		run.recovery.retry = Some(RetryState {
+			count: 2,
+			at: run.updated_at,
+			waits: 0,
+		});
+		run.causes.wait(
+			WaitKind::Provider,
+			"provider backoff",
+			Some(TransientError::ProviderThrottle),
+		);
+		recovery
+			.save(&run, lease, RunEventKind::Retrying)
+			.await
+			.unwrap();
+		lease = Uuid::new_v4();
+		run = p.b.store.lease_run(lease, 180).await.unwrap().unwrap();
+		assert_eq!(run.id, p.admission);
+		assert_eq!(run.recovery.retry.as_ref().unwrap().count, 2);
+	}
+	recovery
+		.pause(
+			&run,
+			lease,
+			"no verified media route",
+			Pause::MediaRoute,
+			None,
+		)
+		.await
+		.unwrap();
+	let paused = p.run().await;
+	assert_eq!(paused.control.as_str(), "PAUSED");
+	assert_eq!(paused.causes.wait_detail(), Some("no verified media route"));
+
+	// No worker can save another step between Resume and these reads.
+	let (status, resumed) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant),
+		json!({"action":"resume"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{resumed}");
+	let (status, listed) = request(
+		&p.aa,
+		&p.token,
+		"GET",
+		&format!("/api/tasks/{}/remote-executions", p.task),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{listed}");
+	for execution in [&resumed, &listed[0]["execution"]] {
+		assert_eq!(execution["control"], "ACTIVE", "{execution}");
+		assert_eq!(execution["phase"], "THINKING", "{execution}");
+		let wait = &execution["causes"]["current_wait"];
+		if retry {
+			assert_eq!(wait["kind"], "provider", "{execution}");
+			assert_eq!(execution["wait_resolver"]["kind"], "timer", "{execution}");
+			assert!(!execution.to_string().contains("no verified media route"));
+		} else {
+			assert!(wait.is_null(), "{execution}");
+		}
+	}
+	let stored = p.run().await;
+	assert_eq!(stored.control.as_str(), "ACTIVE");
+	if retry {
+		assert_eq!(
+			stored.causes.current_wait.as_ref().unwrap().kind,
+			aidash_domain::run_state::WaitKind::Provider
+		);
+		assert_ne!(stored.causes.wait_detail(), Some("no verified media route"));
+		assert_eq!(
+			stored.causes.last_transient_error,
+			run.causes.last_transient_error
+		);
+		assert_eq!(json!(stored.recovery.retry), json!(run.recovery.retry));
+	} else {
+		assert!(stored.causes.current_wait.is_none());
+	}
+	assert_eq!(
+		stored.stored_pending().unwrap(),
+		paused.stored_pending().unwrap()
+	);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn home_resume_after_a_second_pause_keeps_the_receivers_question(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.step().await;
+	let token = Uuid::new_v4();
+	let mut run = p.b.store.lease_run(token, 180).await.unwrap().unwrap();
+	assert_eq!(run.id, p.admission);
+	common::pause_leased_question(&p.b, &mut run, token).await;
+	let path = format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant);
+	let (status, held) = request(&p.aa, &p.token, "POST", &path, json!({"action":"pause"})).await;
+	assert_eq!(status, 200, "{held}");
+	assert_eq!(
+		p.run().await.causes.wait_detail(),
+		Some("authority withdrawn")
+	);
+	let (status, resumed) =
+		request(&p.aa, &p.token, "POST", &path, json!({"action":"resume"})).await;
+	assert_eq!(status, 200, "{resumed}");
+	let (status, listed) = request(
+		&p.aa,
+		&p.token,
+		"GET",
+		&format!("/api/tasks/{}/remote-executions", p.task),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{listed}");
+	for view in [&resumed, &listed[0]["execution"]] {
+		assert_eq!(view["control"], "ACTIVE", "{view}");
+		assert_eq!(view["wait_resolver"]["kind"], "human_request", "{view}");
+		assert_eq!(view["causes"]["current_wait"]["kind"], "person", "{view}");
+		assert!(!view.to_string().contains("authority withdrawn"));
+	}
+	let stored = p.run().await;
+	assert_eq!(stored.causes.wait_detail(), Some("Waiting for an answer"));
+	assert_eq!(
+		stored.stored_pending().unwrap(),
+		run.stored_pending().unwrap()
+	);
+	p.close().await;
+}
+
 /// The receiving Node starts a second Run while the first still holds its lease.
 #[rstest::rstest]
 #[tokio::test]
@@ -982,6 +1196,26 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 			.unwrap(),
 		bytes
 	);
+	// The preflight asks the same signed route for an empty range at EOF.
+	let mut probe = input.clone();
+	probe["offset"] = json!(bytes.len());
+	let (status, eof) = common::peer_request(
+		&p.aa,
+		(&p.b, "acme"),
+		&receiver,
+		"alice",
+		endpoint,
+		probe.clone(),
+	)
+	.await;
+	assert_eq!(status, 200, "{eof}");
+	assert_eq!(eof["content_base64"], "");
+	assert_eq!(eof.get("next_offset"), Some(&Value::Null));
+	assert_eq!(eof["offset"], json!(bytes.len()));
+	assert_eq!(eof["size_bytes"], json!(bytes.len()));
+	assert_eq!(eof["message_id"], message["message"]["id"]);
+	assert_eq!(eof["sha256"], fetched["sha256"]);
+	assert_eq!(eof["media_type"], "image/png");
 	let third = common::register_source(&p.a, &p.aa, "aidash://attachment-third", "acme").await;
 	assert_eq!(common::set_peer_mapping(&p.a, "acme", "alice", json!({"node":receiver.node,"source_node":third.address(),"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":true,"expected_revision":0})).await.0, 200);
 	let body = input.to_string();
@@ -1027,6 +1261,12 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 	)
 	.await;
 	assert!([401, 403].contains(&status));
+	let (status, _) =
+		common::peer_request(&p.aa, (&p.b, "acme"), &receiver, "alice", endpoint, probe).await;
+	assert!(
+		[401, 403].contains(&status),
+		"EOF must require the live mapping"
+	);
 	let mut restored = revoked;
 	restored["enabled"] = json!(true);
 	restored["expected_revision"] = json!(2);
@@ -1057,14 +1297,18 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AttachmentAccess {
 	Accessible,
+	MappingMissing,
 	MappingRevoked,
+	WithdrawnAtOpen,
 	MessageHidden,
 	DigestChanged,
 }
 
 #[rstest::rstest]
 #[case::accessible(AttachmentAccess::Accessible)]
+#[case::mapping_missing(AttachmentAccess::MappingMissing)]
 #[case::mapping_revoked(AttachmentAccess::MappingRevoked)]
+#[case::withdrawn_at_open(AttachmentAccess::WithdrawnAtOpen)]
 #[case::message_hidden(AttachmentAccess::MessageHidden)]
 #[case::digest_changed(AttachmentAccess::DigestChanged)]
 #[tokio::test]
@@ -1096,10 +1340,23 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 	assert_eq!(status, 200, "{attachment}");
 	let (status, message) = request(&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/channel-messages"), json!({"content":"inspect this", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]})).await;
 	assert_eq!(status, 200, "{message}");
+	// The admission already maps the Home subject on the receiver. Fetching
+	// the attachment needs the reverse mapping on the Home as well.
 	let credential = common::issued_credential(&p.a.store, "acme", "alice").await;
-	assert_eq!(common::set_peer_mapping(&p.a, "acme", "alice", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"source_node":node_of(&p.b),"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":true,"expected_revision":0})).await.0, 200);
+	if access != AttachmentAccess::MappingMissing {
+		assert_eq!(common::set_peer_mapping(&p.a, "acme", "alice", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"source_node":node_of(&p.b),"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":true,"expected_revision":0})).await.0, 200);
+	}
+	p.peers.deny_attachment_at_open.store(
+		access == AttachmentAccess::WithdrawnAtOpen,
+		Ordering::Release,
+	);
 	*p.model.selected_attachment.lock().await = Some(attachment["id"].as_str().unwrap().to_owned());
-	let before_change = if access != AttachmentAccess::Accessible {
+	let before_change = if matches!(
+		access,
+		AttachmentAccess::MappingRevoked
+			| AttachmentAccess::MessageHidden
+			| AttachmentAccess::DigestChanged
+	) {
 		for _ in 0..8 {
 			if p.peers.attachment_fetches.load(Ordering::Acquire) > 0
 				&& p.requests.lock().await.len() == 2
@@ -1115,6 +1372,7 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 		);
 		let fetched = p.peers.attachment_fetches.load(Ordering::Acquire);
 		assert!(fetched > 0);
+		assert_eq!(p.peers.attachment_starts.load(Ordering::Acquire), 0);
 		match access {
 			AttachmentAccess::MappingRevoked => {
 				assert_eq!(common::set_peer_mapping(&p.a, "acme", "alice", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"source_node":node_of(&p.b),"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":false,"expected_revision":1})).await.0, 200);
@@ -1157,7 +1415,9 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 				.unwrap();
 				assert_eq!(changed.rows_affected(), 1);
 			}
-			AttachmentAccess::Accessible => unreachable!(),
+			AttachmentAccess::Accessible
+			| AttachmentAccess::MappingMissing
+			| AttachmentAccess::WithdrawnAtOpen => unreachable!(),
 		}
 		Some(fetched)
 	} else {
@@ -1197,7 +1457,11 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 	let fetches = p.peers.attachment_fetches.load(Ordering::Acquire);
 	assert!(fetches > 0);
 	let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-	if before_change.is_some() {
+	if access != AttachmentAccess::Accessible {
+		assert_eq!(
+			p.peers.attachment_starts.load(Ordering::Acquire),
+			usize::from(access == AttachmentAccess::WithdrawnAtOpen)
+		);
 		assert!(
 			requests[2..]
 				.iter()
@@ -1207,6 +1471,7 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 	match access {
 		AttachmentAccess::Accessible => {
 			assert!(requests.len() >= 3, "{requests:?}");
+			assert_eq!(p.peers.attachment_starts.load(Ordering::Acquire), 1);
 			assert!(
 				requests[2].to_string().contains(&encoded),
 				"{}",
@@ -1228,7 +1493,9 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 			);
 			assert_eq!(requests.len(), 2, "{requests:?}");
 		}
-		AttachmentAccess::MappingRevoked => {
+		AttachmentAccess::MappingMissing
+		| AttachmentAccess::MappingRevoked
+		| AttachmentAccess::WithdrawnAtOpen => {
 			assert!(requests.len() >= 3, "{requests:?}");
 			let messages = requests[2]["messages"].as_array().unwrap();
 			let read = messages
@@ -1322,8 +1589,12 @@ fn multipart_png() -> Vec<u8> {
 }
 
 #[rstest::rstest]
+#[case::verified(SecondPart::Verified)]
+#[case::revoked(SecondPart::Revoked)]
+#[case::corrupted(SecondPart::Corrupted)]
 #[tokio::test]
 async fn remote_attachment_spools_the_first_part_before_fetching_the_second(
+	#[case] outcome: SecondPart,
 	#[future(awt)]
 	#[with(false, false, false, false, false, false, true, true)]
 	scoped_pair: Pair,
@@ -1343,6 +1614,7 @@ async fn remote_attachment_spools_the_first_part_before_fetching_the_second(
 	p.peers
 		.spool_probe
 		.set(SpoolProbe {
+			outcome,
 			directory: directory.path().to_path_buf(),
 			requests: p.requests.clone(),
 			second_part: std::sync::OnceLock::new(),
@@ -1393,20 +1665,31 @@ async fn remote_attachment_spools_the_first_part_before_fetching_the_second(
 		p.step().await;
 	}
 	let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-	let sent = p
-		.requests
-		.lock()
-		.await
-		.get(2)
-		.is_some_and(|request| request.to_string().contains(&encoded));
+	let requests = p.requests.lock().await.clone();
 	let probe = p.peers.spool_probe.get().unwrap();
 	let observed = probe.second_part.get().copied();
 	let remaining = probe.spool_files().count();
+	let run = p.run().await;
 	p.close().await;
-	assert!(
-		sent,
-		"the real provider must receive the verified original attachment"
-	);
+	match outcome {
+		SecondPart::Verified => assert!(requests[2].to_string().contains(&encoded)),
+		SecondPart::Revoked => {
+			assert!(
+				requests[2]
+					.to_string()
+					.contains("multipart.png: image no longer available")
+			);
+			assert!(
+				requests[2..]
+					.iter()
+					.all(|r| !r.to_string().contains("image_url"))
+			);
+		}
+		SecondPart::Corrupted => {
+			assert_eq!(requests.len(), 2, "corrupt bytes cannot reach the provider");
+			assert!(format!("{:?} {:?}", run.causes, run.context).contains("OBJECT_INTEGRITY"));
+		}
+	}
 	let (written, calls) = observed.expect("Home must serve a second byte part");
 	assert_eq!(
 		calls, 2,
@@ -7648,6 +7931,153 @@ async fn the_executor_recovers_all_pages_of_admitted_home_messages(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn home_cancel_after_a_declaration_settles_the_receiver_without_a_completion(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let reason = "The instrument is offline";
+	p.model.material_calls.lock().await.push_back((
+		"task_outcome".into(),
+		json!({"outcome":"could_not","reason":reason}),
+	));
+	step_to_model_request(&p, 1).await;
+	// Consume the first request's notification before holding the second.
+	tokio::time::timeout(
+		std::time::Duration::from_secs(60),
+		p.model.entered.notified(),
+	)
+	.await
+	.expect("the first request notified the model fixture");
+	for _ in 0..12 {
+		if p.run().await.phase() == aidash_domain::RunPhase::Thinking {
+			break;
+		}
+		p.step().await;
+	}
+	let declared = p.run().await;
+	assert_eq!(declared.phase(), aidash_domain::RunPhase::Thinking);
+	let declaration = declared.context.task_outcome.as_ref().unwrap();
+	assert_eq!(
+		declaration.outcome,
+		aidash_domain::goal::TaskOutcome::CouldNot
+	);
+	assert_eq!(declaration.reason.as_deref(), Some(reason));
+	assert!(declared.context.final_completion.is_none());
+	assert!(declared.context.final_settlement.is_none());
+	assert_eq!(p.requests.lock().await.len(), 1);
+
+	// Stop from Home while the provider still holds the next response.
+	p.model.hold.store(true, Ordering::Release);
+	let worker = Harness {
+		federation: p.b.clone(),
+	};
+	let step = tokio::spawn(async move { worker.worker_once().await.unwrap() });
+	tokio::time::timeout(
+		std::time::Duration::from_secs(60),
+		p.model.entered.notified(),
+	)
+	.await
+	.expect("the second inference reached the provider");
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant),
+		json!({"action":"cancel"}),
+	)
+	.await;
+	p.model.hold.store(false, Ordering::Release);
+	p.model.release.notify_one();
+	assert!(
+		tokio::time::timeout(std::time::Duration::from_secs(60), step)
+			.await
+			.expect("the cancelled inference returned")
+			.unwrap()
+	);
+	assert_eq!(status, 200, "{body}");
+	let pending = p.run().await;
+	assert_eq!(pending.control, aidash_domain::RunControl::Cancelled);
+	assert!(pending.state.failure_delivery(), "{pending:?}");
+	assert_eq!(pending.causes.end_detail(), Some(reason));
+
+	// A fresh delivery worker can close this attempt without another provider call.
+	p.step().await;
+	let ended = p.run().await;
+	assert_eq!(ended.phase(), aidash_domain::RunPhase::Cancelled);
+	assert!(ended.causes.current_wait.is_none());
+	assert_eq!(
+		ended.causes.ended_by(),
+		Some(aidash_domain::run_state::TerminalKind::CouldNot)
+	);
+	assert_eq!(ended.causes.end_detail(), Some(reason));
+	assert_eq!(ended.context.task_outcome, declared.context.task_outcome);
+	assert!(ended.lease_owner.is_none());
+	assert_eq!(p.requests.lock().await.len(), 2);
+	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	assert_eq!(task.status, aidash_domain::TaskStatus::Cancelled);
+	let snapshot =
+		p.a.store
+			.snapshot(&TEST_FIXTURE, task.thread_id)
+			.await
+			.unwrap();
+	assert!(snapshot.messages.iter().all(|m| m.completion.is_none()));
+	let attempt = aidash_domain::settlement::AttemptId::for_run(
+		p.admission,
+		declared.context.completion_attempt,
+	);
+	for (admission, id, confirmed) in [
+		(p.admission, attempt.as_uuid(), true),
+		(p.admission, Uuid::new_v4(), false),
+		(Uuid::new_v4(), attempt.as_uuid(), false),
+	] {
+		let (status, body) = command_refusals::command_as(
+			&p,
+			p.grant,
+			admission,
+			"run_message_cancelled_attempt",
+			json!({"attempt_id": id}),
+		)
+		.await;
+		assert_eq!(status, 200, "{body}");
+		assert_eq!(body, json!(confirmed));
+	}
+	for node in [&p.a, &p.b] {
+		// orm-query-exception: count all attempts in the same snapshot as the disposition.
+		let settlement: (Uuid, Uuid, String, Option<Uuid>, i64) = sqlx::query_as(
+			&Query::select()
+				.columns(
+					[
+						"run_id",
+						"attempt_id",
+						"disposition_kind",
+						"completion_message_id",
+					]
+					.map(Alias::new),
+				)
+				.expr(Expr::cust("COUNT(*) OVER ()"))
+				.from(Alias::new("execution_task_settlements"))
+				.and_where(Expr::col("task_id").eq(Expr::value(p.task)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(node.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		assert_eq!(
+			settlement,
+			(
+				p.admission,
+				attempt.as_uuid(),
+				"cancelled".to_owned(),
+				None,
+				1
+			)
+		);
+	}
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn revocation_during_remote_inference_discards_response_and_cancel_closes_both_sides(
 	#[future(awt)] scoped_pair: Pair,
 ) {
@@ -11820,11 +12250,13 @@ async fn node_deletion_or_explicit_cancel_prevents_late_activation(
 /// The real final-completion owner survives deletion, while a cached Home cannot
 /// use restoration to admit a different effect.
 #[rstest::rstest]
-#[case::saved_finalization(false)]
-#[case::saved_failure(true)]
+#[case::saved_finalization(false, false)]
+#[case::saved_failure(true, false)]
+#[case::receiver_only_deletion_after_could_not(true, true)]
 #[tokio::test]
 async fn node_deletion_blocks_cached_home_but_preserves_exact_finalization(
 	#[case] saved_failure: bool,
+	#[case] declared: bool,
 	#[future(awt)] scoped_pair: Pair,
 ) {
 	let mut p = scoped_pair;
@@ -11852,7 +12284,18 @@ async fn node_deletion_blocks_cached_home_but_preserves_exact_finalization(
 	let task = home.task().await.unwrap();
 	let artifact =
 		aidash_domain::deliverable::Completion::new(task.id, &run.completion_key(), text, None);
-	run.context.final_completion = Some(Box::new(artifact.clone()));
+	if declared {
+		run.context.task_outcome = Some(aidash_domain::goal::OutcomeDeclaration {
+			outcome: aidash_domain::goal::TaskOutcome::CouldNot,
+			reason: Some("The instrument is offline".into()),
+		});
+		run.causes.end(
+			aidash_domain::run_state::TerminalCause::declared(run.context.task_outcome.as_ref())
+				.unwrap(),
+		);
+	} else {
+		run.context.final_completion = Some(Box::new(artifact.clone()));
+	}
 	if saved_failure {
 		run.state = aidash_domain::RunState::Waiting(Box::new(
 			aidash_domain::WaitingState::FailureDelivery {
@@ -12035,6 +12478,24 @@ async fn node_deletion_blocks_cached_home_but_preserves_exact_finalization(
 			.as_str(),
 		if saved_failure { "FAILED" } else { "COMPLETED" }
 	);
+	if declared {
+		let attempt =
+			aidash_domain::settlement::AttemptId::for_run(run.id, run.context.completion_attempt);
+		for store in [&p.a.store, &p.b.store] {
+			let disposition: String = sqlx::query_scalar(
+				&Query::select()
+					.column(Alias::new("disposition_kind"))
+					.from(Alias::new("execution_task_settlements"))
+					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+					.and_where(Expr::col("attempt_id").eq(Expr::value(attempt.as_uuid())))
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_one(store.pool.fixture_driver())
+			.await
+			.unwrap();
+			assert_eq!(disposition, "failed");
+		}
+	}
 	// Cancel reports an already terminal semantic outcome without rewriting it.
 	let (status, terminal) = common::peer_request(
 		&p.ba,

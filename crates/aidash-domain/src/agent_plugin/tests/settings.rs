@@ -35,7 +35,7 @@ fn agent(settings: PluginSettings, deferred: bool) -> AgentBindings {
 	agent.agent_plugins = vec![plugin()];
 	agent.agent_plugin_settings = settings;
 	if deferred {
-		agent.exposure = Some(ExposurePolicy::Deferred(Default::default()));
+		agent.exposure = Some(ExposurePolicy::Deferred);
 	}
 	agent
 }

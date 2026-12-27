@@ -144,6 +144,8 @@ pub(crate) async fn mounted(access: &mut Access, run: Uuid) -> Result<Vec<FileEn
 	.map_err(Into::into)
 }
 #[cfg(test)]
+use serde_json::json;
+#[cfg(test)]
 #[path = "../tests/services_skills_review_tests.rs"]
 mod review_tests;
 

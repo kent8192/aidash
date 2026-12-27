@@ -363,7 +363,6 @@ impl WorkQueueRuntime {
 		}
 	}
 
-	#[allow(dead_code)]
 	pub(crate) fn summary(&self) -> WorkQueueSummary {
 		let mut summary = self.state.summary();
 		if self.capacity_waiting {
@@ -1286,15 +1285,11 @@ pub(crate) fn pinned_document_for_task(saved: &Saved, task_id: Uuid) -> &Topolog
 /// Whether `who` (typically an outside persistent Participant) holds any active open `ask`
 /// request from any running Work Queue Item.
 pub(crate) fn holds_external_item_request(runtime: &teams::Runtime, who: &str) -> bool {
-	runtime.queues.values().any(|queue_rt| {
-		queue_rt.executions.values().any(|exec| {
-			!exec.phase.is_terminal()
-				&& exec
-					.open_requests
-					.iter()
-					.any(|req| req.target == who && req.kind == OpenRequestKind::ExternalMember)
-		})
-	})
+	runtime
+		.queues
+		.values()
+		.flat_map(|queue| queue.executions.values())
+		.any(|item| item.awaits_external_reply_from(who))
 }
 
 fn group_pass_notices_by_queue(
@@ -4635,16 +4630,7 @@ async fn cancel_task_tree_in_tx(
 	task_id: Uuid,
 	reason: &str,
 ) -> Result<bool> {
-	let card_thread: Option<Uuid> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("card_thread_id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(thread_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await?
-	.flatten();
+	let card_thread = super::requests::parent_card(&mut **tx, thread_id).await?;
 	let Some(root_thread_id) = card_thread else {
 		return Ok(false);
 	};
@@ -6909,16 +6895,7 @@ pub(crate) async fn request_missing_pass(
 	let Some(item_root) = work_queue_signals::queue_item_root(tx, run.task_id).await? else {
 		return expert::request_missing_replies(store, tx, run).await;
 	};
-	let card: Option<Uuid> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("card_thread_id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await?
-	.flatten();
+	let card = super::requests::parent_card(&mut **tx, run.thread_id).await?;
 	let Some(card) = card else {
 		return Ok(false);
 	};
@@ -7179,6 +7156,96 @@ async fn record_item_task_end(
 	Ok(())
 }
 
+struct WaveSource<'a> {
+	root_thread_id: Uuid,
+	queue_name: &'a str,
+	item_id: &'a str,
+	task_id: Uuid,
+}
+
+async fn publish_wave_pass(
+	store: &Store,
+	tx: &mut native::Transaction,
+	state: &mut Saved,
+	source: WaveSource<'_>,
+	content: &[NoticeText],
+	pass: aidash_domain::topology::team::PassResult,
+) -> Result<()> {
+	let WaveSource {
+		root_thread_id,
+		queue_name,
+		item_id,
+		task_id,
+	} = source;
+	let pass_producer = item_producer_run(state, queue_name, item_id);
+	for link in pass.destinations.keys() {
+		let thread = *state
+			.runtime
+			.links
+			.get(link)
+			.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
+		let pass_key = format!("queue-pass:{root_thread_id}:{queue_name}:{item_id}:{thread}");
+		Message::publish_message(
+			&mut **tx,
+			NewMessage {
+				thread,
+				sender: "system",
+				content: &render_texts(content),
+				key: Some(&pass_key),
+				publisher: Publisher::notice(content, pass_producer),
+				cause: state.cause(),
+			},
+			teams::card_link_audience(thread),
+		)
+		.await?;
+	}
+	for (i, stop) in pass.ceilings_reached.into_iter().enumerate() {
+		let thread = *state
+			.runtime
+			.links
+			.get(&stop.thread)
+			.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
+		let stopped = stop.notice();
+		let notice = stopped.notice().render();
+		let key = format!("queue-wave-ceiling:{root_thread_id}:{queue_name}:{item_id}:{i}");
+		Message::publish_message(
+			&mut **tx,
+			NewMessage {
+				thread,
+				sender: "system",
+				content: &notice,
+				key: Some(&key),
+				publisher: Publisher::System,
+				cause: state.cause(),
+			},
+			teams::card_link_audience(thread),
+		)
+		.await?;
+		if let Some(conductor) = state.runtime.conductor {
+			notify_run_caused(
+				store,
+				tx,
+				conductor,
+				&[stopped.into()],
+				format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX),
+				state.cause(),
+			)
+			.await?;
+		}
+	}
+	let _ = enqueue_pass_notices(store, tx, state, &pass.notices, task_id, None, None, &[]).await?;
+	outbox::deliver_or_defer_pass_notices(
+		store,
+		tx,
+		state,
+		root_thread_id,
+		queue_name,
+		item_id,
+		pass.notices,
+	)
+	.await
+}
+
 async fn settle_in_tx_inner(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
@@ -7189,16 +7256,7 @@ async fn settle_in_tx_inner(
 	if completion.is_none() && waits::returned_reason(tx, task.id).await?.is_none() {
 		return Ok(());
 	}
-	let card_thread: Option<Uuid> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("card_thread_id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(task.thread_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await?
-	.flatten();
+	let card_thread = super::requests::parent_card(&mut **tx, task.thread_id).await?;
 	// The Subnode of an Item Task and the Threads of its Participants are all
 	// nested in the Thread that has the team's journal. Only an Item Task that
 	// is in that Thread itself has no `card_thread_id` to follow.
@@ -7975,56 +8033,102 @@ async fn settle_in_tx_inner(
 	let sampled = pilot::sampled(&state, &queue_name, &item_id);
 	state.runtime.last_change_at = Some(chrono::Utc::now());
 
-	// Legacy fallback if this Item had no `ItemExecution` record yet.
-	let has_execution = state
+	// Older items have no execution. Only an execution takes the immediate
+	// cancellation path, before checking the stream or recording settlement.
+	let execution_queue = state
 		.runtime
 		.queues
 		.get(&queue_name)
-		.is_some_and(|q| q.executions.contains_key(&item_id));
-	if !has_execution {
-		let held_before = held_items(&state, &queue_name);
-		if state.stream.is_none() {
-			return Err(Error::Internal("Missing Subnode stream".into()));
-		}
-		if !state
-			.state
-			.queues
-			.get(&queue_name)
-			.and_then(|q| q.state.items.get(&item_id))
-			.is_some_and(|i| {
-				i.status == QueueItemStatus::Running && i.child_task_id == Some(task.id)
-			}) {
-			waits::clear(tx, task.id).await?;
-			return Ok(());
-		}
-		if matches!(
-			outcome,
-			ItemOutcome::AcpSignInRequired { .. }
-				| ItemOutcome::AcpApiKeyRequired { .. }
-				| ItemOutcome::AcpAllowanceExhausted { .. }
-		) {
-			let opened = open_acp_profile_hold_in_tx(
-				store,
-				tx,
-				&mut state,
-				root_thread_id,
-				&queue_name,
-				&item_id,
-				None,
-				None,
-				&outcome,
-			)
-			.await?;
-			outcome = match opened {
-				ProfileHoldOpening::Held(_) => {
-					persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
-					waits::clear(tx, task.id).await?;
-					return Ok(());
-				}
-				ProfileHoldOpening::Renewed => credentials_renewed(),
-				ProfileHoldOpening::Declined { reason } => ItemOutcome::Refused { reason },
-			};
-		}
+		.filter(|queue| queue.executions.contains_key(&item_id));
+	if execution_queue.is_some()
+		&& (task.status == TaskStatus::Cancelled
+			|| completion
+				.harness_failure
+				.as_deref()
+				.is_some_and(|r| r.to_ascii_lowercase().contains("cancel")))
+	{
+		cancel_item_in_tx(
+			store,
+			tx,
+			&mut state,
+			root_thread_id,
+			&queue_name,
+			&item_id,
+			"Work Queue Item task was cancelled.",
+		)
+		.await?;
+		maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
+		persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
+		waits::clear(tx, task.id).await?;
+		return Ok(());
+	}
+
+	let held_before = held_items(&state, &queue_name);
+	let execution = execution_queue.map(|queue| {
+		let item = queue.state.items.get(&item_id);
+		let wave = item.map(|item| item.wave.clone()).unwrap_or_default();
+		let entry = item.map(|item| item.entry.clone()).unwrap_or_default();
+		let waiter = queue
+			.wave_waiters
+			.get(&wave)
+			.cloned()
+			.unwrap_or_else(|| queue.waiter.clone());
+		let (conflict, failure) = match &outcome {
+			ItemOutcome::Completed { fold_conflict, .. } => (fold_conflict.clone(), None),
+			ItemOutcome::AcpSignInRequired { .. } => {
+				(None, Some("External Agent requires sign-in.".into()))
+			}
+			ItemOutcome::LogicalFailure { error }
+			| ItemOutcome::TransientFailure { error }
+			| ItemOutcome::AcpApiKeyRequired { reason: error, .. }
+			| ItemOutcome::AcpAllowanceExhausted { reason: error, .. }
+			| ItemOutcome::Refused { reason: error }
+			| ItemOutcome::AcpNeedsReconciliation { detail: error, .. } => (None, Some(error.clone())),
+		};
+		(wave, waiter, entry, conflict, failure)
+	});
+	if state.stream.is_none() {
+		return Err(Error::Internal("Missing Subnode stream".into()));
+	}
+	if !state
+		.state
+		.queues
+		.get(&queue_name)
+		.and_then(|q| q.state.items.get(&item_id))
+		.is_some_and(|i| i.status == QueueItemStatus::Running && i.child_task_id == Some(task.id))
+	{
+		waits::clear(tx, task.id).await?;
+		return Ok(());
+	}
+	if matches!(
+		outcome,
+		ItemOutcome::AcpSignInRequired { .. }
+			| ItemOutcome::AcpApiKeyRequired { .. }
+			| ItemOutcome::AcpAllowanceExhausted { .. }
+	) {
+		let opened = open_acp_profile_hold_in_tx(
+			store,
+			tx,
+			&mut state,
+			root_thread_id,
+			&queue_name,
+			&item_id,
+			None,
+			None,
+			&outcome,
+		)
+		.await?;
+		outcome = match opened {
+			ProfileHoldOpening::Held(_) => {
+				persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
+				waits::clear(tx, task.id).await?;
+				return Ok(());
+			}
+			ProfileHoldOpening::Renewed => credentials_renewed(),
+			ProfileHoldOpening::Declined { reason } => ItemOutcome::Refused { reason },
+		};
+	}
+	let decision = {
 		let prior_hold = state.state.queues[&queue_name].state.sign_in_hold.clone();
 		let prior_trips = state.state.queues[&queue_name].state.circuit_breaker.trips;
 		let settled = JournalOutcome::from(outcome.clone());
@@ -8043,16 +8147,23 @@ async fn settle_in_tx_inner(
 			.await?;
 		state.runtime.last_change_at = state.state.last_change_at;
 		sync_queue(&mut state, &queue_name)?;
-		let decision = {
-			let queue_rt = &state.runtime.queues[&queue_name];
-			settlement_effects(
-				&queue_rt.state,
-				&item_id,
-				&settled,
-				prior_hold.as_ref(),
-				prior_trips,
-			)
-		};
+		let queue_rt = &state.runtime.queues[&queue_name];
+		settlement_effects(
+			&queue_rt.state,
+			&item_id,
+			&settled,
+			prior_hold.as_ref(),
+			prior_trips,
+		)
+	};
+
+	let source = WaveSource {
+		root_thread_id,
+		queue_name: &queue_name,
+		item_id: &item_id,
+		task_id: task.id,
+	};
+	let Some((wave, waiter, entry_primary, conflict_msg, fail_msg)) = execution else {
 		let (pilot_status, pilot_detail) = match &outcome {
 			ItemOutcome::Completed {
 				fold_conflict: None,
@@ -8097,20 +8208,19 @@ async fn settle_in_tx_inner(
 		if decision.breaker_held {
 			notify_breaker_hold(store, tx, &state, root_thread_id, &queue_name).await?;
 		}
-		let mut waves = Vec::new();
-		if let Some(manifest) = decision.wave_completed {
-			waves.push((item_id, manifest));
-		}
-		let mut seen_waves = BTreeSet::new();
-		for (w_item_id, manifest) in &waves {
+		let reported_wave = decision
+			.wave_completed
+			.as_ref()
+			.map(|manifest| manifest.wave.as_str());
+		if let Some(manifest) = &decision.wave_completed {
 			let queue_rt = &state.runtime.queues[&queue_name];
-			let item = &queue_rt.state.items[w_item_id];
+			let item = &queue_rt.state.items[&item_id];
 			let w_waiter = queue_rt
 				.wave_waiters
 				.get(&item.wave)
 				.cloned()
 				.unwrap_or_else(|| queue_rt.waiter.clone());
-			if state.runtime.work.holds_item(&item.entry, w_item_id) {
+			if state.runtime.work.holds_item(&item.entry, &item_id) {
 				let tenant = &state
 					.stream
 					.as_ref()
@@ -8135,14 +8245,14 @@ async fn settle_in_tx_inner(
 					.map_err(|e| {
 						Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
 					})?;
-				state.runtime.work.drop_bound_item(w_item_id);
+				state.runtime.work.drop_bound_item(&item_id);
 				if state.stream.is_some()
-					&& state.state.work.holds_item(&item.entry, w_item_id)
+					&& state.state.work.holds_item(&item.entry, &item_id)
 					&& state
 						.state
 						.queues
 						.get(&queue_name)
-						.and_then(|q| q.state.items.get(w_item_id))
+						.and_then(|q| q.state.items.get(&item_id))
 						.is_some_and(|row| row.status.is_terminal())
 				{
 					let _ = state
@@ -8150,117 +8260,28 @@ async fn settle_in_tx_inner(
 							&mut **tx,
 							JournalChange::QueueDelivered {
 								queue: queue_name.clone(),
-								item: w_item_id.clone(),
+								item: item_id.clone(),
 								content: content.clone(),
 								max_rounds: u64::from(max_rounds),
 							},
-							format!("queue-delivered:{queue_name}:{w_item_id}"),
+							format!("queue-delivered:{queue_name}:{item_id}"),
 						)
 						.await?;
 				}
-				let pass_producer = item_producer_run(&state, &queue_name, w_item_id);
-				for link in pass.destinations.keys() {
-					let thread = *state
-						.runtime
-						.links
-						.get(link)
-						.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
-					let pass_key =
-						format!("queue-pass:{root_thread_id}:{queue_name}:{w_item_id}:{thread}");
-					Message::publish_message(
-						&mut **tx,
-						NewMessage {
-							thread,
-							sender: "system",
-							content: &render_texts(&content),
-							key: Some(&pass_key),
-							publisher: Publisher::notice(&content, pass_producer),
-							cause: state.cause(),
-						},
-						teams::card_link_audience(thread),
-					)
-					.await?;
-				}
-				for (i, stop) in pass.ceilings_reached.into_iter().enumerate() {
-					let thread = *state
-						.runtime
-						.links
-						.get(&stop.thread)
-						.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
-					let stopped = stop.notice();
-					let notice = stopped.notice().render();
-					let key =
-						format!("queue-wave-ceiling:{root_thread_id}:{queue_name}:{w_item_id}:{i}");
-					Message::publish_message(
-						&mut **tx,
-						NewMessage {
-							thread,
-							sender: "system",
-							content: &notice,
-							key: Some(&key),
-							publisher: Publisher::System,
-							cause: state.cause(),
-						},
-						teams::card_link_audience(thread),
-					)
-					.await?;
-					if let Some(conductor) = state.runtime.conductor {
-						notify_run_caused(
-							store,
-							tx,
-							conductor,
-							&[stopped.into()],
-							format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX),
-							state.cause(),
-						)
-						.await?;
-					}
-				}
-				let _ = enqueue_pass_notices(
-					store,
-					tx,
-					&mut state,
-					&pass.notices,
-					task.id,
-					None,
-					None,
-					&[],
-				)
-				.await?;
-				outbox::deliver_or_defer_pass_notices(
-					store,
-					tx,
-					&mut state,
-					root_thread_id,
-					&queue_name,
-					w_item_id,
-					pass.notices,
-				)
-				.await?;
-				if seen_waves.insert(manifest.wave.clone()) {
-					store
-						.event(
-							tx,
-							Some(root_thread_id),
-							"work_queue.wave_completed",
-							json!(manifest),
-						)
-						.await?;
-				}
-			} else if seen_waves.insert(manifest.wave.clone()) {
+				publish_wave_pass(store, tx, &mut state, source, &content, pass).await?;
+			} else {
 				deliver_manifest_in(store, tx, &state, w_waiter.as_deref(), manifest).await?;
-				store
-					.event(
-						tx,
-						Some(root_thread_id),
-						"work_queue.wave_completed",
-						json!(manifest),
-					)
-					.await?;
 			}
+			store
+				.event(
+					tx,
+					Some(root_thread_id),
+					"work_queue.wave_completed",
+					json!(manifest),
+				)
+				.await?;
 		}
 		let released = released_failures(&state, &queue_name, &held_before);
-		let reported_waves: Vec<&str> = seen_waves.iter().map(String::as_str).collect();
 		finalize_items(
 			store,
 			tx,
@@ -8268,7 +8289,7 @@ async fn settle_in_tx_inner(
 			root_thread_id,
 			&queue_name,
 			&released,
-			&reported_waves,
+			reported_wave.as_slice(),
 		)
 		.await?;
 		teams::complete_draining_members(store, tx, &mut state).await?;
@@ -8276,154 +8297,9 @@ async fn settle_in_tx_inner(
 		persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
 		waits::clear(tx, task.id).await?;
 		return Ok(());
-	}
+	};
 
-	let cancelled = task.status == TaskStatus::Cancelled
-		|| completion
-			.harness_failure
-			.as_deref()
-			.is_some_and(|r| r.to_ascii_lowercase().contains("cancel"));
-	if cancelled {
-		cancel_item_in_tx(
-			store,
-			tx,
-			&mut state,
-			root_thread_id,
-			&queue_name,
-			&item_id,
-			"Work Queue Item task was cancelled.",
-		)
-		.await?;
-		maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
-		persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
-		waits::clear(tx, task.id).await?;
-		return Ok(());
-	}
-
-	let held_before = held_items(&state, &queue_name);
-	let wave = state
-		.runtime
-		.queues
-		.get(&queue_name)
-		.and_then(|q| q.state.items.get(&item_id))
-		.map(|i| i.wave.clone())
-		.unwrap_or_default();
-	let (decision, waiter, cross_queue, held_outside, pinned_doc, entry_primary, had_fold_conflict) = {
-		let queue_rt = state.runtime.queues.get_mut(&queue_name).ok_or_else(|| {
-			Error::Internal("the Queue journal lacks a Work Queue it routed to".into())
-		})?;
-		let entry_primary = queue_rt
-			.state
-			.items
-			.get(&item_id)
-			.map(|i| i.entry.clone())
-			.unwrap_or_default();
-		let waiter = queue_rt
-			.wave_waiters
-			.get(&wave)
-			.cloned()
-			.unwrap_or_else(|| queue_rt.waiter.clone());
-
-		let mut conflict_msg: Option<String> = None;
-		let mut fail_msg: Option<String> = None;
-		match &outcome {
-			ItemOutcome::Completed {
-				fold_conflict: Some(conflict),
-				..
-			} => {
-				conflict_msg = Some(conflict.clone());
-			}
-			ItemOutcome::Completed {
-				fold_conflict: None,
-				..
-			} => {}
-			ItemOutcome::LogicalFailure { error } | ItemOutcome::TransientFailure { error } => {
-				fail_msg = Some(error.clone());
-			}
-			ItemOutcome::AcpSignInRequired { .. } => {
-				fail_msg = Some("External Agent requires sign-in.".into());
-			}
-			ItemOutcome::AcpApiKeyRequired { reason, .. } | ItemOutcome::Refused { reason } => {
-				fail_msg = Some(reason.clone());
-			}
-			ItemOutcome::AcpAllowanceExhausted { reason, .. } => {
-				fail_msg = Some(reason.clone());
-			}
-			ItemOutcome::AcpNeedsReconciliation { detail, .. } => {
-				fail_msg = Some(detail.clone());
-			}
-		}
-
-		if state.stream.is_none() {
-			return Err(Error::Internal("Missing Subnode stream".into()));
-		}
-		if !state
-			.state
-			.queues
-			.get(&queue_name)
-			.and_then(|q| q.state.items.get(&item_id))
-			.is_some_and(|i| {
-				i.status == QueueItemStatus::Running && i.child_task_id == Some(task.id)
-			}) {
-			waits::clear(tx, task.id).await?;
-			return Ok(());
-		}
-		if matches!(
-			outcome,
-			ItemOutcome::AcpSignInRequired { .. }
-				| ItemOutcome::AcpApiKeyRequired { .. }
-				| ItemOutcome::AcpAllowanceExhausted { .. }
-		) {
-			let opened = open_acp_profile_hold_in_tx(
-				store,
-				tx,
-				&mut state,
-				root_thread_id,
-				&queue_name,
-				&item_id,
-				None,
-				None,
-				&outcome,
-			)
-			.await?;
-			outcome = match opened {
-				ProfileHoldOpening::Held(_) => {
-					persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
-					waits::clear(tx, task.id).await?;
-					return Ok(());
-				}
-				ProfileHoldOpening::Renewed => credentials_renewed(),
-				ProfileHoldOpening::Declined { reason } => ItemOutcome::Refused { reason },
-			};
-		}
-		let decision = {
-			let prior_hold = state.state.queues[&queue_name].state.sign_in_hold.clone();
-			let prior_trips = state.state.queues[&queue_name].state.circuit_breaker.trips;
-			let settled = JournalOutcome::from(outcome.clone());
-			state
-				.change_in(
-					store,
-					&mut **tx,
-					JournalChange::Settled {
-						queue: queue_name.clone(),
-						item: item_id.clone(),
-						task: task.id,
-						outcome: settled.clone(),
-					},
-					format!("settled:{}", task.id),
-				)
-				.await?;
-			state.runtime.last_change_at = state.state.last_change_at;
-			sync_queue(&mut state, &queue_name)?;
-			let queue_rt = &state.runtime.queues[&queue_name];
-			settlement_effects(
-				&queue_rt.state,
-				&item_id,
-				&settled,
-				prior_hold.as_ref(),
-				prior_trips,
-			)
-		};
+	let (cross_queue, held_outside, pinned_doc, had_fold_conflict) = {
 		store
 			.event(
 				tx,
@@ -8540,12 +8416,9 @@ async fn settle_in_tx_inner(
 			.unwrap_or_default();
 
 		(
-			decision,
-			waiter,
 			cross_queue,
 			held_outside,
 			pinned_doc,
-			entry_primary,
 			conflict_msg.or(fail_msg),
 		)
 	};
@@ -8731,84 +8604,7 @@ async fn settle_in_tx_inner(
 					)
 					.await?;
 			}
-			let pass_producer = item_producer_run(&state, &queue_name, &item_id);
-			for link in pass.destinations.keys() {
-				let thread = *state
-					.runtime
-					.links
-					.get(link)
-					.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
-				let pass_key =
-					format!("queue-pass:{root_thread_id}:{queue_name}:{item_id}:{thread}");
-				Message::publish_message(
-					&mut **tx,
-					NewMessage {
-						thread,
-						sender: "system",
-						content: &render_texts(&content),
-						key: Some(&pass_key),
-						publisher: Publisher::notice(&content, pass_producer),
-						cause: state.cause(),
-					},
-					teams::card_link_audience(thread),
-				)
-				.await?;
-			}
-			for (i, stop) in pass.ceilings_reached.into_iter().enumerate() {
-				let thread = *state
-					.runtime
-					.links
-					.get(&stop.thread)
-					.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
-				let stopped = stop.notice();
-				let notice = stopped.notice().render();
-				let key = format!("queue-wave-ceiling:{root_thread_id}:{queue_name}:{item_id}:{i}");
-				Message::publish_message(
-					&mut **tx,
-					NewMessage {
-						thread,
-						sender: "system",
-						content: &notice,
-						key: Some(&key),
-						publisher: Publisher::System,
-						cause: state.cause(),
-					},
-					teams::card_link_audience(thread),
-				)
-				.await?;
-				if let Some(conductor) = state.runtime.conductor {
-					notify_run_caused(
-						store,
-						tx,
-						conductor,
-						&[stopped.into()],
-						format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX),
-						state.cause(),
-					)
-					.await?;
-				}
-			}
-			let _ = enqueue_pass_notices(
-				store,
-				tx,
-				&mut state,
-				&pass.notices,
-				task.id,
-				None,
-				None,
-				&[],
-			)
-			.await?;
-			outbox::deliver_or_defer_pass_notices(
-				store,
-				tx,
-				&mut state,
-				root_thread_id,
-				&queue_name,
-				&item_id,
-				pass.notices,
-			)
-			.await?;
+			publish_wave_pass(store, tx, &mut state, source, &content, pass).await?;
 		} else {
 			state.runtime.work.drop_bound_item(&item_id);
 			deliver_manifest_in(store, tx, &state, waiter.as_deref(), manifest).await?;
@@ -9322,16 +9118,7 @@ async fn dispatch_pending_for_thread_inner(
 		.store
 		.pool
 		.scoped_with(outside, scope, async |tx| {
-			let card: Option<Uuid> = native::query_scalar(
-				&Query::select()
-					.column(Alias::new("card_thread_id"))
-					.from(Alias::new("threads"))
-					.and_where(Expr::col("id").eq(Expr::value(thread_id)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut **tx)
-			.await?
-			.flatten();
+			let card = super::requests::parent_card(&mut **tx, thread_id).await?;
 			let creator = if card.is_some() {
 				native::query_scalar(
 					&Query::select()

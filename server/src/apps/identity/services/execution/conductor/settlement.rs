@@ -19,25 +19,12 @@ use aidash_domain::{
 };
 use reinhardt::db::backends::TransactionExecutor;
 
-async fn card_of(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<Option<Uuid>> {
-	native::query_scalar::<Option<Uuid>>(
-		&Query::select()
-			.column(Alias::new("card_thread_id"))
-			.from("threads")
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(tx)
-	.await
-	.map(Option::flatten)
-}
-
 /// The revision of the work a Participant's Run holds, while it holds any.
 pub(crate) async fn held_work_revision(
 	tx: &mut dyn TransactionExecutor,
 	run: &Run,
 ) -> Result<Option<u64>> {
-	let Some(card) = card_of(&mut *tx, run.thread_id).await? else {
+	let Some(card) = super::requests::parent_card(tx, run.thread_id).await? else {
 		return Ok(None);
 	};
 	let Some(team) = super::journal::read(tx, card).await? else {
@@ -574,7 +561,6 @@ mod tests {
 		nodes::DeploymentId,
 		registry::EntityRef,
 		subnodes::{Allowance, SubnodeId},
-		tenancy::TenantName,
 		topology::{
 			self,
 			journal::{AppliedTopology, ParticipantBinding},
@@ -623,61 +609,7 @@ mod tests {
 		topology::parse(&raw.to_string(), &topology::ALL_PARTICIPANTS).unwrap()
 	}
 
-	fn test_entry(kind: &str, id: &str, config: serde_json::Value) -> crate::registry::Entry {
-		serde_json::from_value(json!({
-			"id": id,
-			"version": "1.0.0",
-			"kind": kind,
-			"name": {"en": id, "ja": id},
-			"description": {"en": "test fixture"},
-			"capabilities": ["web.search"],
-			"languages": ["en"],
-			"config": config
-		}))
-		.unwrap()
-	}
-
-	async fn seed_agent(store: &Store) -> crate::registry::Entry {
-		let acme = TenantName::new("acme").unwrap();
-		let registry =
-			crate::registry::Registry::new(store.pool.clone(), &store.deployment).unwrap();
-		registry
-			.register(
-				&acme,
-				test_entry(
-					"model",
-					"model",
-					json!({
-						"provider": "openai_compatible",
-						"model_id": "fixture",
-						"endpoint": "http://127.0.0.1:9999/v1",
-						"context_window": 128000,
-						"provider_max_output_tokens": 4096,
-						"modalities": ["text"],
-						"cost": {}
-					}),
-				),
-			)
-			.await
-			.unwrap();
-		registry
-			.register(
-				&acme,
-				test_entry(
-					"agent",
-					"worker",
-					json!({
-						"model": {"id": "model", "version": "1.0.0"},
-						"instructions": "Work",
-						"bindings": [],
-						"remove_default": []
-					}),
-				),
-			)
-			.await
-			.unwrap()
-	}
-
+	use crate::apps::identity::services::execution::conductor::registry_fixtures::seed_agent;
 	#[rstest::rstest]
 	#[tokio::test]
 	async fn orphaned_node_wakes_the_conductor_after_its_binding_is_removed(
@@ -1587,8 +1519,8 @@ mod tests {
 		);
 		tx.commit().await.unwrap();
 		if let Some(source) = pause {
-			use super::journal::reconcile::{reconcile_subnode, tests::test_federation};
-			let fed = test_federation(store.clone());
+			use super::journal::reconcile::reconcile_subnode;
+			let fed = crate::federation::Federation::fixture(store.clone());
 			reconcile_subnode(&fed, &scope, card.id).await.unwrap();
 			assert_eq!(
 				store.run(&scope, peer_run.id).await.unwrap().control,

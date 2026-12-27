@@ -1,6 +1,5 @@
 //! Unit tests for services::skills.
-use serde_json::json;
-use uuid::Uuid;
+use super::*;
 
 #[test]
 fn skill_http_envelopes_round_trip_both_load_shapes_without_digests() {

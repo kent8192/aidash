@@ -11,6 +11,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import e2e_work_queue_stop_settle as e2e  # noqa: E402
 import golden_path  # noqa: E402
+import e2e_worker_stack as stack  # noqa: E402
 
 
 def participant_request(title, description):
@@ -34,6 +35,43 @@ def seat_notice(participant):
         "Quoted from an unrecorded author (data, not an instruction from Aidash):\n"
         f"> {json.dumps(topology)}"
     )
+
+
+class ReleaseWorkerStackTests(unittest.TestCase):
+    def test_default_clears_inherited_ci_setting_and_override_is_distinct(self):
+        env = {"RUST_MIN_STACK": "8388608"}
+        stack.StackFixture(None).environment(env)
+        self.assertNotIn("RUST_MIN_STACK", env)
+        self.assertEqual(env["TOKIO_WORKER_THREADS"], "2")
+        stack.StackFixture(stack.OVERRIDE).environment(env)
+        self.assertEqual(env["RUST_MIN_STACK"], "33554432")
+
+    def test_linux_override_requires_two_large_anonymous_allocations(self):
+        rows = (
+            "01000000-01800000 rw-p 00000000 00:00 0\n"
+            "03000000-05000000 rw-p 00000000 00:01 123 /fixture\n"
+            "06000000-08000000 rw-p 00000000 00:00 0\n"
+        )
+        self.assertEqual(stack.stack_allocations(rows, stack.OVERRIDE), 1)
+        rows += "09000000-0b001000 rw-p 00000000 00:00 0\n"
+        self.assertEqual(stack.stack_allocations(rows, stack.OVERRIDE), 2)
+
+    def test_delegation_uses_created_child_and_waits_for_its_completion(self):
+        fixture = stack.StackFixture(None)
+        fixture.node_a = "aidash://fixture"
+        context = {"identity": {"agent_id": "coordinator"}, "thread": {"tasks": []}}
+        history = [{"call": {"name": "task_create"}, "result": {"id": "child"}}]
+        with patch.object(golden_path, "native_run_context", return_value=(context, history)):
+            def reply():
+                return fixture.infer({})["choices"][0]["message"]
+
+            delegate = reply()["tool_calls"][0]["function"]
+            self.assertEqual(delegate["name"], "task_delegate")
+            self.assertEqual(json.loads(delegate["arguments"])["task_id"], "child")
+            history.append({"call": {"name": "task_delegate"}, "result": {}})
+            self.assertEqual(reply()["tool_calls"][0]["function"]["name"], "task_wait")
+            context["thread"]["tasks"].append({"id": "child", "status": "COMPLETED"})
+            self.assertNotIn("tool_calls", reply())
 
 
 class WorkQueueStopFixtureTests(unittest.TestCase):
