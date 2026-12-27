@@ -737,7 +737,10 @@ impl Executor<'_> {
 			let omitted = investigate::equip(
 				&mut request,
 				state,
-				json!([{"run":run.id,"journal_head":run.context.journal.head}]),
+				json!([investigate::source(
+					run,
+					self.environment.has_judgment_runner()
+				)]),
 				config.context_window,
 			)?;
 			if let Some(HistoryWindow::Goal { messages, .. }) = &mut window {

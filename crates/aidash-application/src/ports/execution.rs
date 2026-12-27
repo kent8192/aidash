@@ -1461,6 +1461,9 @@ pub trait ExecutionEnvironment: Send + Sync {
 			..Default::default()
 		})
 	}
+	fn has_judgment_runner(&self) -> bool {
+		false
+	}
 	async fn judgment_settings(
 		&self,
 		_run: &Run,

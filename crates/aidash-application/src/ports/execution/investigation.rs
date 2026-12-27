@@ -43,21 +43,7 @@ pub struct Check {
 	pub suite: Suite,
 }
 
-#[derive(Deserialize, Clone, Copy, Debug, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Suite {
-	Cargo,
-	Unittest,
-}
-
-impl Suite {
-	pub fn command(self) -> &'static str {
-		match self {
-			Self::Cargo => "cargo test --offline --locked",
-			Self::Unittest => "python3 -I -m unittest discover",
-		}
-	}
-}
+pub use aidash_runner_protocol::TestSuite as Suite;
 
 pub enum Query {
 	Check(Check),
@@ -132,6 +118,37 @@ pub fn is_drive_reader(binding: &aidash_domain::registry::bindings::ResolvedBind
 		&& binding.definition.config["operation"] == "file_read"
 		&& binding.definition.config["provider"].as_str()
 			== aidash_domain::tool::providers::core_provider("file_read")
+}
+
+/// Only the host-owned sandbox adapter may supply the isolated test capability.
+pub fn shell(run: &Run) -> Option<&aidash_domain::registry::bindings::ResolvedBinding> {
+	run.context
+		.binding_snapshot
+		.as_deref()?
+		.operation("shell")
+		.ok()
+		.filter(|b| {
+			b.definition.config["provider"].as_str()
+				== aidash_domain::tool::providers::core_provider("shell")
+		})
+}
+
+/// Advertise only implemented, host-controlled operations for this source.
+/// Current grants are checked again in the transaction that retrieves it.
+pub fn source(run: &Run, has_runner: bool) -> Value {
+	let mut operations = vec!["journal_read"];
+	if run
+		.context
+		.binding_snapshot
+		.as_ref()
+		.is_some_and(|s| s.bindings.iter().any(is_drive_reader))
+	{
+		operations.push("file_read");
+	}
+	if has_runner && shell(run).is_some() {
+		operations.push("rerun_tests");
+	}
+	json!({"run":run.id,"journal_head":run.context.journal.head,"operations":operations})
 }
 
 pub fn journal(
@@ -282,13 +299,31 @@ pub fn equip(
 	request.instructions = guide(&request.instructions);
 	request.provider_tools.clear();
 	request.tools=vec![
-        ToolSpec{name:"rerun_tests".into(),description:"Run an installed test suite on a disposable, isolated copy of one eligible Run's final Task Layer. Requires shell authority. No arbitrary commands, repairs, publication or network.".into(),
-        parameters:json!({"type":"object","properties":{"run":{"type":"string"},"suite":{"type":"string","enum":["cargo","unittest"]}},"required":["run","suite"],"additionalProperties":false})},
+        ToolSpec{name:"rerun_tests".into(),description:"Request an offline Cargo or Python unittest check in an isolated copy of an eligible Task Layer. Requires current shell approval, a compatible Runner and an installed suite. Only the exit status is returned.".into(),
+        parameters:json!({"type":"object","properties":{"run":{"type":"string"},"suite":{"type":"string","enum":Suite::ALL}},"required":["run","suite"],"additionalProperties":false})},
         ToolSpec{name:"journal_read".into(),description:"Inspect up to 128 authorized journal records from one eligible Run, including retrieval intervals. Both endpoints inclusive.".into(),
         parameters:json!({"type":"object","properties":{"run":{"type":"string"},"from":{"type":"integer","minimum":1},"through":{"type":"integer","minimum":1}},"required":["run","from","through"],"additionalProperties":false})},
         ToolSpec{name:"file_read".into(),description:"Inspect published JSON or text at its exact version. For a pinned input also supply node and expected_digest from that Run’s retrieval record. Your read is independent of the submitter’s.".into(),
         parameters:json!({"type":"object","properties":{"run":{"type":"string"},"path":{"type":"string"},"node":{"type":"string"},"expected_digest":{"type":"string"},"version":{"type":"integer"},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":65536}},"required":["run","path","version","max_bytes"],"additionalProperties":false})},
     ];
+	request.tools.retain_mut(|spec| {
+		let targets = sources
+			.as_array()
+			.into_iter()
+			.flatten()
+			.filter(|s| {
+				s["operations"]
+					.as_array()
+					.is_some_and(|ops| ops.iter().any(|op| op.as_str() == Some(spec.name.as_str())))
+			})
+			.filter_map(|s| s["run"].as_str())
+			.collect::<Vec<_>>();
+		if targets.is_empty() {
+			return false;
+		}
+		spec.parameters["properties"]["run"]["enum"] = json!(targets);
+		true
+	});
 	let (dispatches, ms) = state.remaining();
 	let ModelContext::Native(native) = &mut request.context else {
 		return Err(crate::Error::ContextOverflow);
@@ -520,6 +555,40 @@ mod tests {
 			equip(&mut request, &state, json!([]), 16_384),
 			Err(crate::Error::ContextOverflow)
 		));
+	}
+
+	#[test]
+	fn advertisements_bind_each_operation_to_its_own_sources() {
+		let reader = Uuid::new_v4();
+		let tester = Uuid::new_v4();
+		let state = Investigation::new(Uuid::new_v4(), "pin".into(), Limits::default());
+		let mut request = ModelRequest {
+			context: ModelContext::native_data(&json!({})),
+			..Default::default()
+		};
+		let sources = json!([{"run":reader,"operations":["journal_read","file_read"]},{"run":tester,"operations":["journal_read","rerun_tests"]}]);
+		equip(&mut request, &state, sources, 16_384).unwrap();
+		let eligible = |op: &str| {
+			request
+				.tools
+				.iter()
+				.find(|t| t.name == op)
+				.unwrap()
+				.parameters["properties"]["run"]["enum"]
+				.clone()
+		};
+		assert_eq!(eligible("journal_read"), json!([reader, tester]));
+		assert_eq!(eligible("file_read"), json!([reader]));
+		assert_eq!(eligible("rerun_tests"), json!([tester]));
+		equip(
+			&mut request,
+			&state,
+			json!([{"run":reader,"operations":["journal_read"]}]),
+			16_384,
+		)
+		.unwrap();
+		assert_eq!(request.tools.len(), 1);
+		assert_eq!(request.tools[0].name, "journal_read");
 	}
 
 	#[test]

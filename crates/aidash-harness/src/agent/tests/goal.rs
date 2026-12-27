@@ -1961,8 +1961,26 @@ async fn judgment_extension_keeps_the_drive_result_and_never_grants_itself_more_
 			json!({"verdict":"met","reason":"criteria_satisfied 0 synthetic-source"}).to_string(),
 		]);
 		advance_sources(&mut f).await.unwrap();
+		let mut snapshot = DeferredSnapshot::default();
+		for name in ["file_read", "shell"] {
+			snapshot.bind(
+				QualifiedRef::builtin(NODE, name),
+				"tool",
+				name,
+				json!(core_descriptor(NODE, name).unwrap()),
+				Some(name),
+				BindingOrigin::Explicit,
+			);
+		}
+		f.run.context.binding_snapshot = Some(Box::new(snapshot.snapshot()));
 		advance_sources(&mut f).await.unwrap();
 		assert_eq!(f.backend.0.requests.lock().unwrap().len(), 2);
+		assert!(
+			f.backend.0.requests.lock().unwrap()[1]
+				.tools
+				.iter()
+				.any(|t| t.name == "rerun_tests")
+		);
 		assert!(f.backend.0.goal_verdicts.lock().unwrap().is_empty());
 		assert!(f.backend.0.published.lock().unwrap().is_empty());
 		f.run = last_write(&f).1;

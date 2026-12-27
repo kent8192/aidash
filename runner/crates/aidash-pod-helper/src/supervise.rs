@@ -218,7 +218,7 @@ impl Request<'_> {
 		self.kind == "background"
 	}
 	fn adopt(&self) -> bool {
-		self.kind == "command" && self.timeout.is_some()
+		self.mode != "investigation" && self.kind == "command" && self.timeout.is_some()
 	}
 	fn sign(&self, v: &mut Value) {
 		v["protocol_version"] = manifest()["protocol_version"].clone();
@@ -275,7 +275,7 @@ impl Request<'_> {
 		let running = path(self.id, "running");
 		atomic(&running, 0o600, marker.to_string().as_bytes())?;
 		#[cfg(target_os = "linux")]
-		let _observer = if self.kind != "session" {
+		let _observer = if self.kind != "session" && self.mode != "investigation" {
 			match register(self) {
 				Ok(f) => Some(f),
 				Err(e) => {
@@ -430,6 +430,10 @@ impl Request<'_> {
 				sleep(Duration::from_millis(10))
 			}
 		};
+		if self.mode == "investigation" {
+			v["active_ms"] = json!(started.elapsed().as_millis().max(1) as u64);
+			return Ok(v);
+		}
 		let end = Instant::now() + Duration::from_secs(FORWARD_GRACE_SECONDS);
 		while !output.finished() && Instant::now() < end {
 			if !output.drain() {
@@ -514,7 +518,7 @@ fn key() -> Result<String> {
 }
 pub fn run(args: &[&str]) -> Result<()> {
 	let [
-		mode @ ("normal" | "docker"),
+		mode @ ("normal" | "docker" | "investigation"),
 		kind @ ("command" | "session" | "background"),
 		id,
 		run,
@@ -528,6 +532,20 @@ pub fn run(args: &[&str]) -> Result<()> {
 	else {
 		bail!("invalid supervisor arguments")
 	};
+	if *mode == "investigation" {
+		ensure!(
+			*kind == "command"
+				&& *cwd == "."
+				&& matches!(options, ["proof-stdin"])
+				&& deadline
+					.parse::<u32>()
+					.is_ok_and(|v| (1..=300).contains(&v))
+				&& aidash_runner_protocol::TestSuite::ALL
+					.iter()
+					.any(|suite| suite.command() == *code),
+			"invalid isolated test"
+		);
+	}
 	pod(uid)?;
 	operations::validate(id)?;
 	ensure!(

@@ -2219,6 +2219,9 @@ impl ExecutionEnvironment for Environment<'_> {
 		}
 		Ok(evidence)
 	}
+	fn has_judgment_runner(&self) -> bool {
+		self.federation.store.capabilities.0.runner.is_some()
+	}
 	async fn judgment_settings(
 		&self,
 		run: &Run,

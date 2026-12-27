@@ -958,9 +958,14 @@ pub(super) async fn assemble(
 		data["transcript"]["shared"] = Value::Array(shared);
 		data["journal_sources"] = Value::Array(
 			runs.iter()
-				.map(
-					|(name, run)| json!({"participant":name,"run":run.id,"journal_head":run.context.journal.head}),
-				)
+				.map(|(name, run)| {
+					let mut source = aidash_application::ports::execution::investigation::source(
+						run,
+						f.store.capabilities.0.runner.is_some(),
+					);
+					source["participant"] = json!(name);
+					source
+				})
 				.collect(),
 		);
 	}

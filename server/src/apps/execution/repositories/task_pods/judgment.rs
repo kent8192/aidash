@@ -6,7 +6,9 @@ use crate::authorization::{access::Access, execution};
 use aidash_application::{
 	OutsideTx,
 	ports::{
-		capabilities::execution_pod::{CommandRequest, ExecutionPodError, ExecutionPodRuntime},
+		capabilities::execution_pod::{
+			CommandCode, CommandRequest, CommandResult, ExecutionPodError, ExecutionPodRuntime,
+		},
 		execution::investigation::Suite,
 	},
 	tenancy::TenancyScope,
@@ -72,7 +74,10 @@ async fn source(tx: &mut dyn TransactionExecutor, run: &Run) -> Result<Option<Ta
 }
 
 async fn authorize(access: &mut Access, store: &Store, run: &Run) -> Result<()> {
-	if !run.is_local(store.deployment.as_str()) || !access.run_visible(run.metadata()).await? {
+	if !run.is_local(store.deployment.as_str())
+		|| aidash_application::ports::execution::investigation::shell(run).is_none()
+		|| !access.run_visible(run.metadata()).await?
+	{
 		return Err(denied());
 	}
 	access.recheck_run_reads(run.id).await?;
@@ -112,13 +117,7 @@ async fn approve(
 	use aidash_application::capabilities::approvals::{
 		self, ToolCallApproval, ToolCallRequest, ToolCallTarget,
 	};
-	let Some(binding) = run
-		.context
-		.binding_snapshot
-		.as_ref()
-		.and_then(|s| s.operation("shell").ok())
-		.filter(|b| b.excluded_reason.is_none())
-	else {
+	let Some(binding) = aidash_application::ports::execution::investigation::shell(run) else {
 		return Ok(false);
 	};
 	let metadata = judge.metadata();
@@ -297,7 +296,10 @@ pub(crate) async fn check(
 	operation: Uuid,
 	remaining_ms: u64,
 ) -> Result<Option<(Value, u64)>> {
-	if remaining_ms < 1000 || !approve(outside, store, judge, run, suite, operation).await? {
+	if store.capabilities.0.runner.is_none()
+		|| remaining_ms < 1000
+		|| !approve(outside, store, judge, run, suite, operation).await?
+	{
 		return Ok(None);
 	}
 	let tenant = store.run_tenant(run.id).await?;
@@ -335,7 +337,9 @@ pub(crate) async fn check(
 			operation_id: operation.to_string(),
 			scratch_space_id: pin.space.to_string(),
 			run_id: owner.to_string(),
-			code: suite.command().into(),
+			code: CommandCode::Tests {
+				isolated_tests: suite,
+			},
 			expected_session_id: None,
 			cwd: None,
 			duty_thread_id: None,
@@ -365,10 +369,11 @@ pub(crate) async fn check(
 		let submitted = Instant::now();
 		let result = deadline.run(run_command).await.ok().and_then(|r| r.ok());
 		let elapsed = started.unwrap_or(submitted).elapsed().as_millis() as u64;
-		let completed = result.as_ref().is_some_and(|r| r.status == "completed");
-		let exit_code = result.and_then(|r| r.exit_code);
-		let data = json!({"suite":suite,"source":pin,"completed":completed,"exit_code":exit_code});
-		Ok(Some((data, elapsed.min(seconds * 1000))))
+		let (data, duration) = receipt(&command, result.as_ref(), elapsed);
+		Ok(Some((
+			json!({"suite":suite,"source":pin,"completed":data.is_some(),"exit_code":data}),
+			duration,
+		)))
 	}
 	.await;
 	store
@@ -389,4 +394,44 @@ pub(crate) async fn check(
 		.await?;
 	outbox::wake();
 	outcome
+}
+
+/// Only trust the receipt of this exact command. Missing runner support,
+/// isolation failures, lost outcomes and absent executables prove no defect.
+fn receipt(
+	command: &CommandRequest,
+	result: Option<&CommandResult>,
+	elapsed: u64,
+) -> (Option<i32>, u64) {
+	let bound = u64::from(command.timeout_seconds.unwrap_or_default()) * 1000;
+	let Some(result) = result.filter(|r| {
+		r.operation_id == command.operation_id
+			&& r.run_id.as_ref() == Some(&command.run_id)
+			&& r.scratch_space_id.as_ref() == Some(&command.scratch_space_id)
+			&& r.left_running.is_none()
+			&& r.stop_pending != Some(true)
+	}) else {
+		return (None, elapsed.min(bound));
+	};
+	let duration = result.active_ms.unwrap_or(elapsed).min(bound);
+	let code = result.exit_code.filter(|n| {
+		result.status == "completed" && result.active_ms.is_some() && !matches!(*n, 125..=127)
+	});
+	(code, duration)
+}
+
+#[cfg(test)]
+#[test]
+fn judgment_receipt_drops_streams_and_rejects_a_different_placement() {
+	let command:CommandRequest=serde_json::from_value(json!({"operation_id":"op","run_id":"copy","scratch_space_id":"space","code":{"isolated_tests":"unittest"},"timeout_seconds":10})).unwrap();
+	let mut result:CommandResult=serde_json::from_value(json!({"operation_id":"op","run_id":"copy","scratch_space_id":"space","status":"completed","exit_code":1,"active_ms":412,"stderr":"synthetic-source","output_tail":"private","message":"private","stdout":"synthetic-source"})).unwrap();
+	let data = receipt(&command, Some(&result), 9520);
+	assert_eq!(data, (Some(1), 412));
+	assert!(!json!(data).to_string().contains("synthetic-source"));
+	result.exit_code = Some(125);
+	assert_eq!(receipt(&command, Some(&result), 9520).0, None);
+	result.exit_code = Some(0);
+	result.run_id = Some("another".into());
+	assert_eq!(receipt(&command, Some(&result), 9520), (None, 9520));
+	assert_eq!(receipt(&command, None, 25000), (None, 10000));
 }

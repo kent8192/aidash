@@ -114,7 +114,10 @@ impl ExecutionPodRuntime for Pod {
 	) -> PodResult<CommandResult> {
 		self.call("execute");
 		assert_eq!(request.proxy_credential, None);
-		self.commands.lock().unwrap().push(request.code.clone());
+		let aidash_runner_protocol::CommandCode::Script(code) = &request.code else {
+			panic!("expected plugin script")
+		};
+		self.commands.lock().unwrap().push(code.clone());
 		Ok(CommandResult {
 			operation_id: request.operation_id.clone(),
 			status: "completed".into(),
@@ -136,6 +139,7 @@ impl ExecutionPodRuntime for Pod {
 			output_tail: None,
 			session_replaced: None,
 			stop_pending: None,
+			active_ms: None,
 		})
 	}
 	async fn result(&self, _outside: &mut crate::OutsideTx, _: &str) -> PodResult<CommandResult> {

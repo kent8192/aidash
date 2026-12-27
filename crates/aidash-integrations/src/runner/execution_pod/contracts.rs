@@ -192,7 +192,7 @@ async fn server_requests() {
 		})
 	);
 	cmd.operation_id = id(9).to_string();
-	cmd.code = "print(1)".into();
+	cmd.code = aidash_runner_protocol::CommandCode::Script("print(1)".into());
 	expect(&["python_cell"]);
 	client.python_cell(outside, &cmd).await.unwrap();
 	expect(&["python_stop"]);

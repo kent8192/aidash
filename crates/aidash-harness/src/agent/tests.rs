@@ -2006,6 +2006,9 @@ impl ExecutionEnvironment for Backend {
 		self.0.provider_configs.lock().unwrap().push(model);
 		Ok(Arc::new(self.clone()))
 	}
+	fn has_judgment_runner(&self) -> bool {
+		true
+	}
 	async fn judgment_settings(
 		&self,
 		_: &Run,
