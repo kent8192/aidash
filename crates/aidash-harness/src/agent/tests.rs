@@ -12056,6 +12056,61 @@ fn a_result_offers_a_way_forward_only_when_the_run_has_the_tool(
 	assert_eq!(envelope["error"]["available"], available);
 }
 
+#[rstest]
+#[case::attachment("attachment_copy", Some(("thread_read", "thread_read")), json!(["thread_read"]))]
+#[case::pinned(
+	"attachment_copy",
+	Some(("workspace_read", "workspace_read")),
+	json!(["workspace_read"])
+)]
+#[case::alias("attachment_copy", Some(("thread_read", "lookup")), json!(["lookup"]))]
+#[case::no_thread_reader("attachment_copy", None, Value::Null)]
+#[case::drive("drive_copy", Some(("thread_read", "thread_read")), json!(["file_read"]))]
+fn a_refused_copy_offers_only_the_bound_reader_for_its_source(
+	fixture: Fixture,
+	#[case] operation: &str,
+	#[case] thread_reader: Option<(&str, &str)>,
+	#[case] available: Value,
+) {
+	use aidash_domain::drive::refusal::{DataRefusal, DriveRefusal};
+
+	// Arrange
+	let mut tools: Tools = BTreeMap::new();
+	tools.insert("file_read".into(), Advertised::builtin("file_read"));
+	if let Some((reader, name)) = thread_reader {
+		tools.insert(name.into(), Advertised::builtin(reader));
+	}
+	let tool = Advertised::builtin(operation);
+	let receipt = if operation == "drive_copy" {
+		DataRefusal::Drive(DriveRefusal::CopyWouldDisclose).receipt()
+	} else {
+		aidash_application::scratch::copy_would_disclose()
+	};
+	let message = receipt["error"]["message"].clone();
+
+	// Act
+	let envelope = boundary::Outcome::Receipt(receipt)
+		.envelope(
+			tool.as_ref(),
+			tool.replay_safe(),
+			false,
+			Duration::ZERO,
+			&fixture.run,
+			&tools,
+			false,
+		)
+		.unwrap();
+
+	// Assert
+	assert_eq!(envelope["status"], "rejected");
+	let error = &envelope["error"];
+	assert_eq!(error["code"], "copy_would_disclose");
+	assert_eq!(error["message"], message);
+	assert_eq!(error["may_have_run"], false);
+	assert_eq!(error["same_call"], "fails_again");
+	assert_eq!(error["available"], available);
+}
+
 fn provider_wait() -> aidash_application::recovery::DependencyWait {
 	let now = chrono::Utc::now();
 	aidash_application::recovery::DependencyWait {
