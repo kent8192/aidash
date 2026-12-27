@@ -138,7 +138,7 @@ impl Watch<Delivery> for RunContext {
 		Watch::<Event>::drains(&self.base)
 	}
 	async fn idle_authority(&self) -> Result<()> {
-		self.base.authority(false).await
+		self.base.authority(StreamCheck::Idle).await
 	}
 	async fn periodic_authority(&self) -> std::result::Result<(), Closed> {
 		if !self
@@ -286,7 +286,7 @@ impl Service {
 			run: Arc::new(target),
 			tenancy: Arc::new(tenancy),
 		};
-		context.base.authority(true).await?;
+		context.base.authority(StreamCheck::Open).await?;
 		let cursor = {
 			let _visibility = VisibilityEpoch::begin_for(&context.base.f.store, "sse").await?;
 			if !context.visible_on_open().await? {
