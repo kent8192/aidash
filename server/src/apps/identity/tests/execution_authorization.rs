@@ -2010,6 +2010,15 @@ async fn legacy_pinned_skills_leave_the_node_state_readable(
 		.find(|definition| definition["definition"]["kind"] == "agent")
 		.expect("the admitted Run pins its Agent");
 	pinned_agent["definition"]["skills"] = json!(["historical-skill"]);
+	// A historical snapshot also embeds full Registry entries on resolved
+	// bindings. The inspection projection must handle both copies.
+	let binding = context["binding_snapshot"]["bindings"]
+		.as_array_mut()
+		.unwrap()
+		.iter_mut()
+		.find(|binding| binding["alias"] == "plugin_0")
+		.expect("the admitted Run pins the HTTP tool");
+	binding["definition"]["skills"] = json!([]);
 	{
 		use reinhardt::query::{Alias, Expr, ExprTrait as _};
 		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
