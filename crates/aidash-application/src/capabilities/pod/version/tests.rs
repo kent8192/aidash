@@ -148,7 +148,14 @@ async fn searches_lines_under_a_path_and_continues_after_the_last_match() {
 async fn a_search_checks_the_root_before_filtering_matches() {
 	let empty = tree(&[]).await;
 	let mut request = lines("needle", 5);
-	assert!(empty.file_search(&request).await.unwrap().matches.is_empty());
+	assert!(
+		empty
+			.file_search(&request)
+			.await
+			.unwrap()
+			.matches
+			.is_empty()
+	);
 
 	let tree = tree(&[("docs/a.txt", "needle")]).await;
 	request.path = Some("doc".into());
