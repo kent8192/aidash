@@ -6559,13 +6559,16 @@ fn classify_outcome(completion: &Completion) -> ItemOutcome {
 					),
 				}
 			}
-			ExternalAgentSignal::AllowanceExhausted { reason, .. } => {
-				ItemOutcome::TransientFailure {
-					error: format!(
-						"External Agent allowance exhausted without a typed WaitingState::ExternalAgentAllowance transition: {reason}"
-					),
-				}
-			}
+			ExternalAgentSignal::AllowanceExhausted {
+				profile,
+				resets_at,
+				reason,
+				..
+			} => ItemOutcome::AcpAllowanceExhausted {
+				profile: profile.clone(),
+				resets_at: *resets_at,
+				reason: reason.clone(),
+			},
 			ExternalAgentSignal::RateLimited {
 				retry_after,
 				reason,
@@ -6782,7 +6785,9 @@ pub(crate) async fn sync_card_interventions_in_tx(
 			let Some(kind) = tr.kind else {
 				continue;
 			};
-			if item_snapshot.status == QueueItemStatus::Running
+			let trackable = item_snapshot.status == QueueItemStatus::Running
+				|| (item_snapshot.status == QueueItemStatus::Pending && item_snapshot.slot_parked);
+			if trackable
 				&& (item_snapshot.parked_intervention_id != Some(tr.intervention_id)
 					|| item_snapshot.parked_intervention_generation != Some(tr.generation))
 			{
@@ -11681,7 +11686,10 @@ mod tests {
 		});
 		assert!(matches!(
 			classify_outcome(&allowance),
-			ItemOutcome::TransientFailure { .. }
+			ItemOutcome::AcpAllowanceExhausted {
+				resets_at: Some(_),
+				..
+			}
 		));
 		let mut declined = completion("");
 		declined.outcome = Some(TaskOutcome::CouldNot);

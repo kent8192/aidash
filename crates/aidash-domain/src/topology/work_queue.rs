@@ -1519,11 +1519,15 @@ impl WorkQueueState {
 		if item.status.is_terminal() {
 			return Err("ended");
 		}
-		if item.status != QueueItemStatus::Running {
+		let already_parked = item.status == QueueItemStatus::Pending && item.slot_parked;
+		if item.status != QueueItemStatus::Running && !already_parked {
 			return Err("stale_holder");
 		}
 		let same_intervention = item.parked_intervention_id == Some(intervention_id)
 			&& item.parked_intervention_generation == Some(generation);
+		if same_intervention && already_parked {
+			return Ok(true);
+		}
 		if !same_intervention {
 			self.intervention_hold.on_intervention(kind, &reason);
 		}
@@ -1531,7 +1535,7 @@ impl WorkQueueState {
 		item.parked_intervention_generation = Some(generation);
 		item.parked_intervention_kind = Some(kind);
 		item.error = Some(reason);
-		if safety.all_hold() {
+		if already_parked || safety.all_hold() {
 			item.status = QueueItemStatus::Pending;
 			item.slot_parked = true;
 			item.resume_authorized = false;
@@ -3508,6 +3512,80 @@ mod tests {
 		assert_eq!(q.items["a"].status, QueueItemStatus::Pending);
 		assert!(!q.items["a"].slot_parked);
 		assert_eq!(q.next_runnable(|_| false, t(1)), Some("a"));
+	}
+
+	#[test]
+	fn superseding_intervention_updates_already_parked_item_without_reallocating_slot() {
+		let mut q = WorkQueueState::new("q", Some(1));
+		q.enqueue_wave("worker", None, vec![spec("a")]).unwrap();
+		assert_eq!(q.next_dispatch_batch(admit(t(0))), ["a"]);
+		let first_id = uuid::Uuid::new_v4();
+		let second_id = uuid::Uuid::new_v4();
+		let safe = SlotParkingSafety {
+			attempt_uniquely_identified: true,
+			writer_fenced: true,
+			side_effects_settled_or_fenced: true,
+			cannot_double_count: true,
+		};
+		assert!(
+			q.park_for_intervention(
+				"a",
+				crate::intervention::Kind::ContextUnreducible,
+				first_id,
+				1,
+				"first".into(),
+				safe,
+			)
+			.unwrap()
+		);
+		assert!(q.items["a"].slot_parked);
+		assert_eq!(q.running_count(), 0);
+
+		let unsafe_safety = SlotParkingSafety {
+			attempt_uniquely_identified: true,
+			writer_fenced: false,
+			side_effects_settled_or_fenced: false,
+			cannot_double_count: false,
+		};
+		// A superseding Intervention (e.g. Safety Stop) on the already-parked item
+		// updates its identity without reallocating the slot or tripping resume.
+		assert!(
+			q.park_for_intervention(
+				"a",
+				crate::intervention::Kind::SafetyStop,
+				second_id,
+				2,
+				"safety stop".into(),
+				unsafe_safety,
+			)
+			.unwrap()
+		);
+		assert!(q.items["a"].slot_parked);
+		assert!(!q.items["a"].resume_authorized);
+		assert_eq!(q.items["a"].parked_intervention_id, Some(second_id));
+		assert_eq!(q.items["a"].parked_intervention_generation, Some(2));
+		assert_eq!(q.running_count(), 0);
+
+		// Old superseded Intervention cannot authorize resume; new one can.
+		assert_eq!(
+			q.authorize_parked_resume("a", first_id, 1),
+			Err("stale_holder")
+		);
+		q.authorize_parked_resume("a", second_id, 2).unwrap();
+		assert!(q.items["a"].resume_authorized);
+		// Duplicate open of the same already-parked Intervention preserves resume_authorized.
+		assert!(
+			q.park_for_intervention(
+				"a",
+				crate::intervention::Kind::SafetyStop,
+				second_id,
+				2,
+				"safety stop".into(),
+				unsafe_safety,
+			)
+			.unwrap()
+		);
+		assert!(q.items["a"].resume_authorized);
 	}
 
 	fn ext_profile(
