@@ -2035,29 +2035,6 @@ async fn work_begun(
 /// waited longer than the Deployment allows, end the tool call instead
 /// (#1384 decisions 10 and 11). The Run goes on, and a later call waits
 /// afresh.
-#[allow(dead_code)]
-pub(crate) async fn capacity_wait(
-	tx: &mut crate::database::native::Transaction,
-	tenant: &str,
-	space: Uuid,
-	task: Uuid,
-	settings: &aidash_application::ports::capabilities::execution_pod::ExecutionPodSettings,
-	policy: &ScratchOperatorPolicy,
-	cluster: Option<String>,
-) -> NativeResult<NativeError> {
-	capacity_wait_with_live(
-		tx,
-		tenant,
-		space,
-		task,
-		settings,
-		policy,
-		cluster.map_or(PlacementWait::Budget, PlacementWait::Cluster),
-		&std::collections::HashSet::new(),
-	)
-	.await
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn capacity_wait_with_live(
 	tx: &mut crate::database::native::Transaction,
