@@ -1904,6 +1904,73 @@ impl Store {
 			.await?;
 		Ok((aidash_domain::nodes::NodeName::parse(&name)?, tenant))
 	}
+	/// Publish the Task before admitting its inputs for either kind of claim.
+	async fn publish_claim_inputs(
+		tx: &mut dyn TransactionExecutor,
+		claimed: &Task,
+		run_id: Uuid,
+	) -> Result<()> {
+		use crate::apps::identity::services::run_inputs;
+		use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
+		let producer: Option<Uuid> = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("source_run_id"))
+				.from(Alias::new("authorization_task_origins"))
+				.and_where(Expr::col("task_id").eq(Expr::value(claimed.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await?;
+		let work_queue_item: Option<Uuid> = crate::database::native::query_scalar::<Option<Uuid>>(
+			&Query::select()
+				.column(Alias::new("work_queue_item_task_id"))
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("id").eq(Expr::value(claimed.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await?
+		.flatten();
+		let subnode_handoff_id: Option<Uuid> = if let Some(giver) = producer {
+			crate::database::native::query_scalar(
+				&Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("subnodes"))
+					.and_where(Expr::col("thread_id").eq(Expr::value(claimed.thread_id)))
+					.and_where(Expr::col("creator_run_id").eq(Expr::value(giver)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *tx)
+			.await?
+		} else {
+			None
+		};
+		let (audience, subnode_handoff) = match subnode_handoff_id {
+			Some(subnode_id) => (
+				match work_queue_item {
+					Some(item) => Audience::Item(item),
+					None => Audience::Subnode(subnode_id),
+				},
+				true,
+			),
+			None => (Audience::Run(run_id), false),
+		};
+		run_inputs::publish(
+			tx,
+			claimed.thread_id,
+			&Publication {
+				content: Content::new(ContentKind::Task, claimed.id),
+				producer,
+				audience,
+				subnode_handoff,
+			},
+		)
+		.await?;
+		let audiences = run_inputs::audiences_of(tx, run_id).await?;
+		run_inputs::admit(tx, run_id, &audiences).await?;
+		Ok(())
+	}
+
 	pub(crate) async fn claim_in(
 		&self,
 		tx: &mut crate::database::native::Transaction,
@@ -2245,69 +2312,7 @@ impl Store {
 				)
 				.await?;
 			}
-			{
-				use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
-				let producer: Option<Uuid> = crate::database::native::query_scalar(
-					&Query::select()
-						.column(Alias::new("source_run_id"))
-						.from(Alias::new("authorization_task_origins"))
-						.and_where(Expr::col("task_id").eq(Expr::value(claimed.id)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **tx)
-				.await?;
-				let work_queue_item: Option<Uuid> =
-					crate::database::native::query_scalar::<Option<Uuid>>(
-						&Query::select()
-							.column(Alias::new("work_queue_item_task_id"))
-							.from(Alias::new("tasks"))
-							.and_where(Expr::col("id").eq(Expr::value(claimed.id)))
-							.to_string(PostgresQueryBuilder),
-					)
-					.scalar_optional(&mut **tx)
-					.await?
-					.flatten();
-				let subnode_handoff_id: Option<Uuid> = if let Some(giver) = producer {
-					crate::database::native::query_scalar(
-						&Query::select()
-							.column(Alias::new("id"))
-							.from(Alias::new("subnodes"))
-							.and_where(Expr::col("thread_id").eq(Expr::value(claimed.thread_id)))
-							.and_where(Expr::col("creator_run_id").eq(Expr::value(giver)))
-							.to_string(PostgresQueryBuilder),
-					)
-					.scalar_optional(&mut **tx)
-					.await?
-				} else {
-					None
-				};
-				let (audience, subnode_handoff) = match subnode_handoff_id {
-					Some(subnode_id) => (
-						match work_queue_item {
-							Some(item) => Audience::Item(item),
-							None => Audience::Subnode(subnode_id),
-						},
-						true,
-					),
-					None => (Audience::Run(run_id), false),
-				};
-				crate::apps::identity::services::run_inputs::publish(
-					&mut **tx,
-					claimed.thread_id,
-					&Publication {
-						content: Content::new(ContentKind::Task, claimed.id),
-						producer,
-						audience,
-						subnode_handoff,
-					},
-				)
-				.await?;
-				let audiences =
-					crate::apps::identity::services::run_inputs::audiences_of(&mut **tx, run_id)
-						.await?;
-				crate::apps::identity::services::run_inputs::admit(&mut **tx, run_id, &audiences)
-					.await?;
-			}
+			Self::publish_claim_inputs(&mut **tx, &claimed, run_id).await?;
 			Some(ClaimFinalization {
 				run_id,
 				binding_snapshot: context
@@ -2555,69 +2560,7 @@ impl Store {
 			&aidash_domain::registry::EntityRef::from(entry),
 		)
 		.await?;
-		{
-			use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
-			let producer: Option<Uuid> = crate::database::native::query_scalar(
-				&Query::select()
-					.column(Alias::new("source_run_id"))
-					.from(Alias::new("authorization_task_origins"))
-					.and_where(Expr::col("task_id").eq(Expr::value(claimed.id)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut **tx)
-			.await?;
-			let work_queue_item: Option<Uuid> =
-				crate::database::native::query_scalar::<Option<Uuid>>(
-					&Query::select()
-						.column(Alias::new("work_queue_item_task_id"))
-						.from(Alias::new("tasks"))
-						.and_where(Expr::col("id").eq(Expr::value(claimed.id)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **tx)
-				.await?
-				.flatten();
-			let subnode_handoff_id: Option<Uuid> = if let Some(giver) = producer {
-				crate::database::native::query_scalar(
-					&Query::select()
-						.column(Alias::new("id"))
-						.from(Alias::new("subnodes"))
-						.and_where(Expr::col("thread_id").eq(Expr::value(claimed.thread_id)))
-						.and_where(Expr::col("creator_run_id").eq(Expr::value(giver)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **tx)
-				.await?
-			} else {
-				None
-			};
-			let (audience, subnode_handoff) = match subnode_handoff_id {
-				Some(subnode_id) => (
-					match work_queue_item {
-						Some(item) => Audience::Item(item),
-						None => Audience::Subnode(subnode_id),
-					},
-					true,
-				),
-				None => (Audience::Run(run_id), false),
-			};
-			crate::apps::identity::services::run_inputs::publish(
-				&mut **tx,
-				claimed.thread_id,
-				&Publication {
-					content: Content::new(ContentKind::Task, claimed.id),
-					producer,
-					audience,
-					subnode_handoff,
-				},
-			)
-			.await?;
-			let audiences =
-				crate::apps::identity::services::run_inputs::audiences_of(&mut **tx, run_id)
-					.await?;
-			crate::apps::identity::services::run_inputs::admit(&mut **tx, run_id, &audiences)
-				.await?;
-		}
+		Self::publish_claim_inputs(&mut **tx, &claimed, run_id).await?;
 		// Inbox heads rank above every row this claim locked before (ADR 0256).
 		finalization::run_inboxes(tx, claimed.id).await?;
 		self.event(tx, Some(claimed.thread_id), "task.claimed", json!(claimed))

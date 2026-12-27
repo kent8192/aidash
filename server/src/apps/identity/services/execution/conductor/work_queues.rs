@@ -8131,83 +8131,16 @@ async fn settle_in_tx_inner(
 						)
 						.await?;
 				}
-				let pass_producer = item_producer_run(&state, &queue_name, w_item_id);
-				for link in pass.destinations.keys() {
-					let thread = *state
-						.runtime
-						.links
-						.get(link)
-						.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
-					let pass_key =
-						format!("queue-pass:{root_thread_id}:{queue_name}:{w_item_id}:{thread}");
-					Message::publish_message(
-						&mut **tx,
-						NewMessage {
-							thread,
-							sender: "system",
-							content: &render_texts(&content),
-							key: Some(&pass_key),
-							publisher: Publisher::notice(&content, pass_producer),
-							cause: state.cause(),
-						},
-						teams::card_link_audience(thread),
-					)
-					.await?;
-				}
-				for (i, stop) in pass.ceilings_reached.into_iter().enumerate() {
-					let thread = *state
-						.runtime
-						.links
-						.get(&stop.thread)
-						.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
-					let stopped = stop.notice();
-					let notice = stopped.notice().render();
-					let key =
-						format!("queue-wave-ceiling:{root_thread_id}:{queue_name}:{w_item_id}:{i}");
-					Message::publish_message(
-						&mut **tx,
-						NewMessage {
-							thread,
-							sender: "system",
-							content: &notice,
-							key: Some(&key),
-							publisher: Publisher::System,
-							cause: state.cause(),
-						},
-						teams::card_link_audience(thread),
-					)
-					.await?;
-					if let Some(conductor) = state.runtime.conductor {
-						notify_run_caused(
-							store,
-							tx,
-							conductor,
-							&[stopped.into()],
-							format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX),
-							state.cause(),
-						)
-						.await?;
-					}
-				}
-				let _ = enqueue_pass_notices(
-					store,
-					tx,
-					&mut state,
-					&pass.notices,
-					task.id,
-					None,
-					None,
-					&[],
-				)
-				.await?;
-				outbox::deliver_or_defer_pass_notices(
+				deliver_queue_pass(
 					store,
 					tx,
 					&mut state,
 					root_thread_id,
 					&queue_name,
 					w_item_id,
-					pass.notices,
+					task.id,
+					&content,
+					pass,
 				)
 				.await?;
 				if seen_waves.insert(manifest.wave.clone()) {
@@ -8704,82 +8637,16 @@ async fn settle_in_tx_inner(
 					)
 					.await?;
 			}
-			let pass_producer = item_producer_run(&state, &queue_name, &item_id);
-			for link in pass.destinations.keys() {
-				let thread = *state
-					.runtime
-					.links
-					.get(link)
-					.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
-				let pass_key =
-					format!("queue-pass:{root_thread_id}:{queue_name}:{item_id}:{thread}");
-				Message::publish_message(
-					&mut **tx,
-					NewMessage {
-						thread,
-						sender: "system",
-						content: &render_texts(&content),
-						key: Some(&pass_key),
-						publisher: Publisher::notice(&content, pass_producer),
-						cause: state.cause(),
-					},
-					teams::card_link_audience(thread),
-				)
-				.await?;
-			}
-			for (i, stop) in pass.ceilings_reached.into_iter().enumerate() {
-				let thread = *state
-					.runtime
-					.links
-					.get(&stop.thread)
-					.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
-				let stopped = stop.notice();
-				let notice = stopped.notice().render();
-				let key = format!("queue-wave-ceiling:{root_thread_id}:{queue_name}:{item_id}:{i}");
-				Message::publish_message(
-					&mut **tx,
-					NewMessage {
-						thread,
-						sender: "system",
-						content: &notice,
-						key: Some(&key),
-						publisher: Publisher::System,
-						cause: state.cause(),
-					},
-					teams::card_link_audience(thread),
-				)
-				.await?;
-				if let Some(conductor) = state.runtime.conductor {
-					notify_run_caused(
-						store,
-						tx,
-						conductor,
-						&[stopped.into()],
-						format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX),
-						state.cause(),
-					)
-					.await?;
-				}
-			}
-			let _ = enqueue_pass_notices(
-				store,
-				tx,
-				&mut state,
-				&pass.notices,
-				task.id,
-				None,
-				None,
-				&[],
-			)
-			.await?;
-			outbox::deliver_or_defer_pass_notices(
+			deliver_queue_pass(
 				store,
 				tx,
 				&mut state,
 				root_thread_id,
 				&queue_name,
 				&item_id,
-				pass.notices,
+				task.id,
+				&content,
+				pass,
 			)
 			.await?;
 		} else {
@@ -8819,6 +8686,89 @@ async fn settle_in_tx_inner(
 	// The Task ended, so any capacity wait left for it is stale.
 	waits::clear(tx, task.id).await?;
 	Ok(())
+}
+
+/// Send the settled item's messages and notices in publication order.
+/// The caller owns wave completion, which may cover more than one item.
+#[allow(clippy::too_many_arguments)]
+async fn deliver_queue_pass(
+	store: &Store,
+	tx: &mut native::Transaction,
+	state: &mut Saved,
+	root_thread_id: Uuid,
+	queue_name: &str,
+	item_id: &str,
+	source: Uuid,
+	content: &[NoticeText],
+	pass: aidash_domain::topology::team::PassResult,
+) -> Result<()> {
+	let pass_producer = item_producer_run(state, queue_name, item_id);
+	for link in pass.destinations.keys() {
+		let thread = *state
+			.runtime
+			.links
+			.get(link)
+			.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
+		let pass_key = format!("queue-pass:{root_thread_id}:{queue_name}:{item_id}:{thread}");
+		Message::publish_message(
+			&mut **tx,
+			NewMessage {
+				thread,
+				sender: "system",
+				content: &render_texts(content),
+				key: Some(&pass_key),
+				publisher: Publisher::notice(content, pass_producer),
+				cause: state.cause(),
+			},
+			teams::card_link_audience(thread),
+		)
+		.await?;
+	}
+	for (i, stop) in pass.ceilings_reached.into_iter().enumerate() {
+		let thread = *state
+			.runtime
+			.links
+			.get(&stop.thread)
+			.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
+		let stopped = stop.notice();
+		let notice = stopped.notice().render();
+		let key = format!("queue-wave-ceiling:{root_thread_id}:{queue_name}:{item_id}:{i}");
+		Message::publish_message(
+			&mut **tx,
+			NewMessage {
+				thread,
+				sender: "system",
+				content: &notice,
+				key: Some(&key),
+				publisher: Publisher::System,
+				cause: state.cause(),
+			},
+			teams::card_link_audience(thread),
+		)
+		.await?;
+		if let Some(conductor) = state.runtime.conductor {
+			notify_run_caused(
+				store,
+				tx,
+				conductor,
+				&[stopped.into()],
+				format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX),
+				state.cause(),
+			)
+			.await?;
+		}
+	}
+	let _ = enqueue_pass_notices(store, tx, state, &pass.notices, source, None, None, &[]).await?;
+	outbox::deliver_or_defer_pass_notices(
+		store,
+		tx,
+		state,
+		root_thread_id,
+		queue_name,
+		item_id,
+		pass.notices,
+	)
+	.await
 }
 
 /// A summary or failure may combine several seats' prose. The Journal keeps
