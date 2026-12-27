@@ -4318,7 +4318,7 @@ async fn an_item_is_judged_once_its_files_are_saved(#[future] database: Database
 	assert_eq!(stub.0.load(Ordering::SeqCst), 1, "judged once");
 }
 
-struct InvestigatingJudge(AtomicUsize);
+struct InvestigatingJudge(AtomicUsize, bool);
 
 #[async_trait::async_trait]
 impl aidash_application::ports::ModelProvider for InvestigatingJudge {
@@ -4336,7 +4336,10 @@ impl aidash_application::ports::ModelProvider for InvestigatingJudge {
 		};
 		let packet: Value = serde_json::from_str(&context.volatile).unwrap();
 		let progress = &packet["investigation"];
-		assert_eq!(progress["remaining_dispatches"], 40 - n);
+		assert_eq!(
+			progress["remaining_dispatches"],
+			if self.1 { 1 } else { 40 - n }
+		);
 		let mut reply = model_text_response(r#"{"verdict":"met","reason":"criteria_satisfied"}"#);
 		if n == 0 {
 			reply.tool_calls.push(aidash_domain::provider::ToolCall {
@@ -4358,9 +4361,13 @@ impl aidash_application::ports::ModelProvider for InvestigatingJudge {
 }
 
 #[rstest::rstest]
+#[case::within_allowance(None)]
+#[case::human_approves(Some(true))]
+#[case::human_refuses(Some(false))]
 #[tokio::test]
 async fn item_investigation_recovers_a_tool_result_before_the_next_dispatch(
 	#[future] database: DatabaseFixture,
+	#[case] approval: Option<bool>,
 ) {
 	let database = database.await;
 	let JudgePair {
@@ -4380,13 +4387,22 @@ async fn item_investigation_recovers_a_tool_result_before_the_next_dispatch(
 		true,
 	)
 	.await;
+	let person = access.identity.clone();
+	if approval.is_some() {
+		let mut settings = aidash_domain::goal::investigation::Settings::default();
+		settings.defaults.dispatches = 1;
+		settings.ceilings.dispatches = 2;
+		goal_judge::set_settings(&mut **access.tx, "acme", &settings)
+			.await
+			.unwrap();
+	}
 	insert_conductor_stint(access.tx.native_mut(), creator).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	assert!(candidate.exec.investigate);
 	access.finish(Ok(())).await.unwrap();
 	cancel_task_for_test(&fed.store, &scope, second_task).await;
 	insert_active_subnode(&fed.store, &scope, card, creator).await;
-	let stub = Arc::new(InvestigatingJudge(AtomicUsize::new(0)));
+	let stub = Arc::new(InvestigatingJudge(AtomicUsize::new(0), approval.is_some()));
 	rooted(async |outside| {
 		let snapshot = evidence::collect(outside, &fed, &scope, &candidate, false).await?;
 		let initial = investigation::resume(outside, &fed, &scope, &candidate, &snapshot)
@@ -4405,18 +4421,24 @@ async fn item_investigation_recovers_a_tool_result_before_the_next_dispatch(
 		)
 		.await?;
 		assert!(step.is_none());
-		let saved = investigation::resume(outside, &fed, &scope, &candidate, &snapshot)
-			.await?
-			.unwrap();
-		assert_eq!(saved.state.observations.len(), 1);
-		assert_eq!(saved.state.spent, 1);
+		let saved = investigation::resume(outside, &fed, &scope, &candidate, &snapshot).await?;
+		assert_eq!(saved.is_none(), approval.is_some());
 		Ok::<_, Error>(())
 	})
 	.await
 	.unwrap();
 	assert!(only_request(&fed.store, &scope, first).await.is_none());
 	let restarted = Federation::fixture(fed.store.clone());
-	for _ in 0..2 {
+	let read_checkpoint = async || {
+		let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+		let saved = candidate.checkpoint(&mut *tx).await.unwrap().unwrap();
+		tx.rollback().await.unwrap();
+		saved.state
+	};
+	let before = read_checkpoint().await;
+	assert_eq!(before.observations.len(), 1);
+	assert_eq!(before.spent, 1);
+	let evaluate = async || {
 		rooted(async |outside| {
 			drive_settlement_with_provider(outside, &restarted, &scope, card, false, None, &|_| {
 				Ok(stub.clone())
@@ -4425,6 +4447,44 @@ async fn item_investigation_recovers_a_tool_result_before_the_next_dispatch(
 		})
 		.await
 		.unwrap();
+	};
+	if let Some(approved) = approval {
+		let id = before.pending.as_ref().unwrap().request;
+		evaluate().await;
+		assert_eq!(stub.0.load(Ordering::SeqCst), 1, "waiting for a person");
+		assert_eq!(before, read_checkpoint().await);
+		let answer = rooted(async |outside| {
+			crate::authorization::interaction::answer(
+				outside,
+				&restarted,
+				&person,
+				id,
+				json!({"approved": approved}),
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		assert_eq!(answer.answered_by.as_deref(), Some("alice"));
+		assert!(answer.prompt.contains("1 of 1 dispatches"));
+		evaluate().await;
+		let after = read_checkpoint().await;
+		assert_eq!(after.id, before.id);
+		assert!(after.answered.contains(&id));
+		assert!(after.pending.is_none());
+		assert_eq!(after.observations, before.observations);
+		if !approved {
+			evaluate().await;
+			assert!(after.incomplete);
+			assert_eq!(after.spent, 1);
+			assert_eq!(stub.0.load(Ordering::SeqCst), 1);
+			assert!(only_request(&fed.store, &scope, first).await.is_none());
+			return;
+		}
+		assert_eq!(after.allowance.dispatches, 2);
+	}
+	for _ in 0..2 {
+		evaluate().await;
 	}
 	assert_eq!(stub.0.load(Ordering::SeqCst), 2);
 	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
