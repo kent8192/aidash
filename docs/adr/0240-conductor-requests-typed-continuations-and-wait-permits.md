@@ -4,6 +4,8 @@ status: accepted
 
 # Conductor Requests, typed tool continuations, and verified Conductor waits
 
+Amended by [ADR 0273](0273-retire-mandatory-evidence-gates-and-add-bounded-delivery-follow-ups.md). Delivery Follow-ups use the same delivery, wait and cancellation rules.
+
 Decided on 2026-12-21 in the `#2098` grilling (decisions Q1–Q17) and refined via two architectural review passes before PR 0. Amends [ADR 0175](0175-a-team-is-a-topology-document-that-the-host-validates-whole.md), [ADR 0195](0195-a-waiting-conductor-wakes-only-for-its-tasks.md), [ADR 0197](0197-subnode-journal.md), and [ADR 0209](0209-each-work-queue-item-runs-its-own-internal-topology.md). Coordinates with [ADR 0177](0177-tasks-choose-their-own-topologies-and-declare-dependencies.md), [ADR 0213](0213-the-conductor-plans-how-work-moves-between-topologies.md), [ADR 0218](0218-subnode-journal-owns-stop-and-settle-effects.md), [ADR 0220](0220-local-transactions-have-one-owner-and-publish-events-at-commit.md), [ADR 0221](0221-a-run-reads-only-its-run-inputs-and-the-recheck-follows-them.md), [ADR 0224](0224-the-server-never-calls-a-model-or-embedding-provider-while-a-database-transaction-is-open.md), and the active `#1934` / `#2017` / `#2014` stacks.
 
 ## Context
