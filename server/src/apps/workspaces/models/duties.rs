@@ -104,6 +104,15 @@ pub struct DutyRecord {
 	/// (#1011 D4).
 	#[field(null = true)]
 	pub template: Option<Json<Value>>,
+	/// The exact Script tool version that is its Router (#1657).
+	#[field(field_type = "text", null = true)]
+	pub router_tool: Option<String>,
+	/// The exact Script tool version its Watcher runs.
+	#[field(field_type = "text", null = true)]
+	pub watcher_tool: Option<String>,
+	/// The exact Script tool versions an inline Router or Watcher may call.
+	#[field]
+	pub allowed_script_tools: Json<Value>,
 }
 
 #[model(app_label = "workspaces", table_name = "duty_ticks")]
@@ -351,11 +360,11 @@ pub struct DutyScriptVersionRecord {
 	/// `router` or `watcher`.
 	#[field(field_type = "text")]
 	pub role: String,
-	/// `python` or `shell`.
-	#[field(field_type = "text")]
-	pub language: String,
-	#[field(field_type = "text")]
-	pub source: String,
+	/// `python`, `shell` or `typescript`. None when it named a Script tool.
+	#[field(field_type = "text", null = true)]
+	pub language: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub source: Option<String>,
 	/// A Watcher's interval when this version was saved.
 	#[field(null = true)]
 	pub every_seconds: Option<i64>,
@@ -363,6 +372,9 @@ pub struct DutyScriptVersionRecord {
 	pub author: String,
 	#[field]
 	pub created_at: DateTime<Utc>,
+	/// The exact Script tool version it named, in place of code (#1657).
+	#[field(field_type = "text", null = true)]
+	pub tool: Option<String>,
 }
 
 /// A Task a Duty started to run its Router or Watcher without a model
@@ -390,17 +402,21 @@ pub struct DutyScriptRunRecord {
 	/// The event a Router decides about.
 	#[field(null = true)]
 	pub event_id: Option<Uuid>,
-	#[field(field_type = "text")]
-	pub language: String,
-	#[field(field_type = "text")]
-	pub source: String,
-	#[field(field_type = "text")]
-	pub stdin: String,
+	/// None when the Task runs a Script tool: its invocation holds the input.
+	#[field(field_type = "text", null = true)]
+	pub language: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub source: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub stdin: Option<String>,
 	#[field]
 	pub created_at: DateTime<Utc>,
 	/// When the Duty applied what the script decided or reported.
 	#[field(null = true)]
 	pub settled_at: Option<DateTime<Utc>>,
+	/// The exact Script tool version it runs, in place of code (#1657).
+	#[field(field_type = "text", null = true)]
+	pub tool: Option<String>,
 }
 
 /// A scheduled future event keyed per `(tenant, node, topic, event_key)` (#1656).
