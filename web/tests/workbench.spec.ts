@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
 import { setup } from "./collaboration-fixture";
+import { minimalAgentConfig } from "./registry-fixture";
 
 const entry = {
   id: "managed-agent",
@@ -14,12 +15,10 @@ const entry = {
   skills: [],
   schema: {},
   config: {
-    model: { id: "model", version: "1.0.0" },
+    ...minimalAgentConfig(),
     instructions: "Summarize carefully",
-    schema_version: 1,
     bindings: [],
     remove_default: [],
-    max_steps: 8,
   },
 };
 
