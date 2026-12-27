@@ -2,8 +2,9 @@
 //! 0192, 0194). Every test drives the real worker, the scripted provider and
 //! HTTP through the shared `Scenario`.
 #![allow(unused_imports)]
-use super::conductor_requests::{delivery_refs, seat_marker, told, unquoted};
+use super::conductor_requests::{delivery_refs, quoted_fields, seat_marker, told, unquoted};
 use super::*;
+use aidash_domain::run_input::RunInput;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 // ---------------------------------------------------------------- helpers
@@ -4693,10 +4694,14 @@ fn review_plan(leads: &[&str], reviewers: &[&str]) -> Value {
 const REVIEW_SOURCE_MISSING: &str = "The review source is missing.";
 
 fn failed_review() -> [Value; 2] {
+	failed_review_with(REVIEW_SOURCE_MISSING)
+}
+
+fn failed_review_with(reason: &str) -> [Value; 2] {
 	[
 		call(
 			"task_outcome",
-			json!({"outcome":"could_not","reason":REVIEW_SOURCE_MISSING}),
+			json!({"outcome":"could_not","reason":reason}),
 		),
 		say("I could not review the draft."),
 	]
@@ -4848,29 +4853,39 @@ async fn conductor_notices(scenario: &Scenario, event: &str) -> BTreeMap<String,
 	seen
 }
 
+/// Keep the full completion payload so it can be compared with the waiter's copy.
+async fn wave_manifests(scenario: &Scenario, card: &str) -> Vec<Value> {
+	let thread = Some(Uuid::parse_str(card).unwrap());
+	let mut after = 0;
+	let mut manifests = Vec::new();
+	loop {
+		let events = scenario
+			.runtime
+			.store
+			.events(&TEST_FIXTURE, after, thread, 200)
+			.await
+			.unwrap();
+		let more = events.len() == 200;
+		for event in events {
+			after = event.sequence;
+			if event.kind == "work_queue.wave_completed" {
+				manifests.push(event.data);
+			}
+		}
+		if !more {
+			return manifests;
+		}
+	}
+}
+
 /// How often each wave of the Card announced its completion.
 async fn wave_completions(scenario: &Scenario, card: &str) -> BTreeMap<String, i64> {
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	let rows: Vec<(String, i64)> = sqlx::query_as(
-		"SELECT data->>'wave', count(*) FROM events WHERE kind = 'work_queue.wave_completed' AND thread_id = $1::uuid GROUP BY 1",
-	)
-	.bind(card)
-	.fetch_all(&mut *tx)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
-	rows.into_iter().collect()
+	let mut counts = BTreeMap::new();
+	for manifest in wave_manifests(scenario, card).await {
+		let wave = manifest["wave"].as_str().unwrap();
+		*counts.entry(wave.to_owned()).or_default() += 1;
+	}
+	counts
 }
 
 async fn review_queue(scenario: &Scenario, card: &str) -> Value {
@@ -4894,6 +4909,53 @@ fn items_with(queue: &Value, status: &str) -> Vec<String> {
 		.collect()
 }
 
+/// The waiter gets the wave ID, whereas the exit hears about the item alone.
+/// The first quote names the item. The following quote gives its reason.
+fn missing_reviews(inputs: &[RunInput], wave: Option<&str>) -> BTreeMap<String, String> {
+	let mut reasons = BTreeMap::new();
+	for input in inputs {
+		let Some(fields) = quoted_fields(&input.content, "work_queue_item_without_result") else {
+			continue;
+		};
+		assert_eq!(fields["queue"], "reviews", "{input:?}");
+		assert_eq!(fields["wave"].as_str(), wave, "{input:?}");
+		let item = fields["item"].as_str().unwrap();
+		let (_, reason) = input.content.rsplit_once("\n> ").unwrap();
+		let prior = reasons.insert(item.to_owned(), reason.to_owned());
+		assert!(prior.is_none(), "duplicate notice for {item}: {input:?}");
+	}
+	reasons
+}
+
+/// A settled wave names the queue and wave, then quotes the manifest as JSON.
+fn review_manifest(inputs: &[RunInput], feeder: Uuid, wave: &str) -> (i64, Value) {
+	let notices: Vec<_> = inputs
+		.iter()
+		.filter(|input| {
+			input
+				.content
+				.starts_with("Aidash notice [work_queue_wave_settled]")
+		})
+		.collect();
+	assert_eq!(notices.len(), 1, "{inputs:?}");
+	let notice = notices[0];
+	assert_eq!(
+		notice.idempotency_key,
+		format!("team-notice:{feeder}:wq:reviews:{wave}")
+	);
+	let fields = quoted_fields(&notice.content, "work_queue_wave_settled").unwrap();
+	assert_eq!(fields["queue"], "reviews");
+	assert_eq!(fields["wave"], wave);
+	let body = notice
+		.content
+		.lines()
+		.filter_map(|line| line.strip_prefix("> "))
+		.skip(1)
+		.collect::<Vec<_>>()
+		.join("\n");
+	(notice.seq, serde_json::from_str(&body).unwrap())
+}
+
 /// A final enqueue leaves one submitter waiting for the whole wave. Closing
 /// sends missing results and the manifest in the same request that checks
 /// which item details the person may see (ADRs 0244 and 0256).
@@ -4912,8 +4974,9 @@ async fn a_person_settles_one_enqueued_wave_after_a_breaker_hold(
 			|i| json!({"item_id": format!("draft-{i}"), "instruction": format!("Review draft {i}.")}),
 		)
 		.collect();
-	let reviews = (0..5)
-		.flat_map(|_| failed_review())
+	let reviews = REVIEW_FAILURES
+		.into_iter()
+		.flat_map(failed_review_with)
 		.chain((0..6).flat_map(|_| passed_review()))
 		.collect();
 	let (scenario, card_id) = open_reviews_with(&fixture, &["lead-a"], &["a"], reviews, |_| {
@@ -4940,8 +5003,46 @@ async fn a_person_settles_one_enqueued_wave_after_a_breaker_hold(
 	assert_eq!(items.len(), 6, "{held}");
 	let wave = items[0]["wave"].as_str().unwrap();
 	assert!(items.iter().all(|item| item["wave"] == wave), "{held}");
+	let drafts: BTreeSet<_> = (1..=6).map(|i| format!("draft-{i}")).collect();
+	let failures: BTreeMap<_, _> = items
+		.iter()
+		.filter(|item| item["status"] == "failed")
+		.map(|item| {
+			(
+				item["item_id"].as_str().unwrap().to_owned(),
+				item["error"].as_str().unwrap().to_owned(),
+			)
+		})
+		.collect();
+	let reasons: BTreeSet<_> = failures.values().map(String::as_str).collect();
+	assert_eq!(reasons, BTreeSet::from(REVIEW_FAILURES));
+	let pending = items_with(held, "pending");
+	assert_eq!(pending.len(), 1, "{held}");
+	let submitted: BTreeSet<_> = failures.keys().chain(&pending).cloned().collect();
+	assert_eq!(submitted, drafts);
 	assert!(wave_completions(&scenario, &card_id).await.is_empty());
+	let store = &scenario.runtime.store;
 	let feeder = seat_run(&scenario, "lead-a").await.unwrap();
+	let collector = seat_run(&scenario, "collect").await.unwrap();
+	let waiting = store.run(&TEST_FIXTURE, feeder).await.unwrap();
+	assert_eq!(waiting.phase(), RunPhase::Waiting);
+	let enqueue = root_tool_result(&waiting, "queue_enqueue").unwrap();
+	assert_eq!(enqueue["queue"], "reviews");
+	assert_eq!(enqueue["wave"], wave);
+	assert_eq!(enqueue["final"], true);
+	assert_eq!(enqueue["team_wait"], true);
+	let delivery_prefix = "team-notice:queue:reviews:";
+	for recipient in [feeder, collector] {
+		let inputs = store.run_inputs(&TEST_FIXTURE, recipient).await.unwrap();
+		for input in inputs {
+			assert!(
+				!input.content.contains("[work_queue_item_without_result]")
+					&& !input.content.contains("[work_queue_wave_settled]")
+					&& !input.idempotency_key.starts_with(delivery_prefix),
+				"early delivery to {recipient}: {input:?}"
+			);
+		}
+	}
 
 	let (status, summary) = common::request(
 		&scenario.app,
@@ -4965,10 +5066,7 @@ async fn a_person_settles_one_enqueued_wave_after_a_breaker_hold(
 	} else {
 		assert_eq!(summary["failed"], 5, "{summary}");
 		assert_eq!(summary["cancelled"], 1, "{summary}");
-		assert_eq!(
-			items_with(&summary, "cancelled"),
-			items_with(held, "pending")
-		);
+		assert_eq!(items_with(&summary, "cancelled"), pending);
 	}
 
 	let root = tick_until(&scenario, |root| {
@@ -4982,14 +5080,82 @@ async fn a_person_settles_one_enqueued_wave_after_a_breaker_hold(
 		assert_eq!(progress["failed"], 5, "{progress}");
 		assert_eq!(progress["cancelled"], 1, "{progress}");
 	}
-	assert_eq!(
-		wave_completions(&scenario, &card_id).await,
-		BTreeMap::from([(wave.to_owned(), 1)])
-	);
-	let manifest = format!("team-notice:{feeder}:wq:reviews:{wave}");
-	let keys = all_input_keys(&scenario).await;
-	let copies = keys.iter().filter(|key| **key == manifest).count();
-	assert_eq!(copies, 1, "{keys:?}");
+	let received = store.run_inputs(&TEST_FIXTURE, feeder).await.unwrap();
+	let (seq, manifest) = review_manifest(&received, feeder, wave);
+	assert_eq!(manifest["queue"], "reviews");
+	assert_eq!(manifest["wave"], wave);
+	assert_eq!(manifest["total"], 6);
+	let entries = manifest["items"].as_array().unwrap();
+	assert_eq!(entries.len(), 6, "{manifest}");
+	let mut remaining = drafts.clone();
+	for item in entries {
+		assert_eq!(item["wave"], wave, "{item}");
+		let id = item["item_id"].as_str().unwrap();
+		assert!(remaining.remove(id), "unexpected or duplicate draft {id}");
+	}
+	assert!(remaining.is_empty(), "omitted drafts: {remaining:?}");
+	let events = wave_manifests(&scenario, &card_id).await;
+	assert_eq!(events.as_slice(), std::slice::from_ref(&manifest));
+	for field in ["completed", "failed", "cancelled"] {
+		assert_eq!(manifest[field], progress[field], "{manifest}");
+	}
+	let exits = store.run_inputs(&TEST_FIXTURE, collector).await.unwrap();
+	let deliveries: Vec<_> = exits
+		.iter()
+		.filter(|input| input.idempotency_key.starts_with(delivery_prefix))
+		.collect();
+	if action == "resume" {
+		assert!(missing_reviews(&received, Some(wave)).is_empty());
+		assert!(missing_reviews(&exits, None).is_empty());
+		let completed: BTreeSet<_> = items_with(&manifest, "completed").into_iter().collect();
+		assert_eq!(completed, drafts);
+		assert_eq!(deliveries.len(), 6, "{deliveries:?}");
+		for item in drafts {
+			let prefix = format!("{delivery_prefix}{item}:");
+			let delivered = deliveries
+				.iter()
+				.find(|input| input.idempotency_key.starts_with(&prefix))
+				.unwrap_or_else(|| panic!("missing review for {item}: {deliveries:?}"));
+			assert!(delivered.content.contains("Reviewed against the source."));
+		}
+	} else {
+		assert!(deliveries.is_empty(), "{deliveries:?}");
+		assert_eq!(missing_reviews(&received, Some(wave)), failures);
+		assert_eq!(items_with(&manifest, "cancelled"), pending);
+		let mut resultless = failures;
+		for item in entries {
+			let id = item["item_id"].as_str().unwrap();
+			if id == pending[0] {
+				let reason = item["error"].as_str().unwrap();
+				assert!(!reason.is_empty());
+				resultless.insert(id.to_owned(), reason.to_owned());
+			} else {
+				assert_eq!(item["status"], "failed", "{item}");
+				assert_eq!(item["error"], resultless[id], "{item}");
+			}
+		}
+		// The collector also hears that the cancelled draft produced no result.
+		assert_eq!(missing_reviews(&exits, None), resultless);
+	}
+
+	// Queue settlement precedes the next turn of the waiting submitter.
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	for _ in 0..100 {
+		let run = store.run(&TEST_FIXTURE, feeder).await.unwrap();
+		if run.observed_input_seq >= seq
+			&& scenario.requests.lock().unwrap().iter().any(|request| {
+				let text = request["messages"].to_string();
+				participant_id(&text).as_deref() == Some("lead-a")
+					&& told(&text, "work_queue_wave_settled", wave, "reviews")
+			})
+		{
+			return;
+		}
+		tick(&worker).await;
+	}
+	panic!("the submitter never consumed the manifest for {wave}");
 }
 
 /// While nothing has succeeded, a pass-fed item's failure may still join a
