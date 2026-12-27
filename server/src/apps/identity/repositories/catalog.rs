@@ -315,7 +315,7 @@ async fn system_document(
 	if let Some(stored) = access.state_definition(reference) {
 		stored?;
 	} else {
-		crate::apps::registry::models::transaction_records::definition(
+		crate::apps::registry::models::transaction_records::require_definition(
 			&mut **access.tx,
 			&reference.id,
 			&reference.version,
