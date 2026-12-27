@@ -1270,14 +1270,20 @@ async fn exhausted_indexing_requires_explicit_retry_and_rechecks_cost(
 	for _ in 0..aidash_domain::retry::MAX_FAILURES {
 		let current = f.request(first.version).await;
 		assert_eq!(current.state, IndexState::Pending);
-		defer(&f.store, &current).await.unwrap();
+		crate::database::test_root(async |outside| defer(outside, &f.store, &current).await)
+			.await
+			.unwrap();
 	}
 	let failed = f.request(first.version).await;
 	assert_eq!(failed.state, IndexState::Failed);
 	assert_eq!(failed.attempts, aidash_domain::retry::MAX_FAILURES);
 	// Neither an old selection nor a fresh sweep may spend more.
-	process(&f.store, &first).await.unwrap();
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| process(&f.store, outside, &first).await)
+		.await
+		.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert!(log.lock().unwrap().is_empty());
 	let mut access = f.access("alice").await;
 	let (drive, grant) = db::drive(&mut access, &NodeName::derived(TENANT), false)

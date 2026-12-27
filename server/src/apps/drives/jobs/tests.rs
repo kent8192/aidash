@@ -2177,7 +2177,7 @@ async fn drive_job_review_keeps_staged_files_private_until_commit(
 			.unwrap();
 		tx.commit().await.unwrap();
 		assert_eq!(f.inspect().await, (0, vec![]));
-		assert_eq!(saved(&database, f.id).await.state, "superseded");
+		assert_eq!(saved(&database, f.id).await.state.as_str(), "superseded");
 		return;
 	}
 	let completion = aidash_domain::deliverable::Completion::new(

@@ -481,21 +481,39 @@ async fn scoped_prepare_retries_a_pending_reply_without_losing_the_reservation(m
 	let adapter = Adapter::new(&manifest);
 	let coordinator = adapter.coordinator();
 	adapter.state.lock().unwrap().scoped = true;
-	coordinator.advance(manifest.id).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| coordinator.advance(outside, manifest.id).await)
+		.await
+		.unwrap();
 	adapter.state.lock().unwrap().transport_failure = Some(Failure::Pending);
 
-	let pending = coordinator.advance(manifest.id).await.unwrap();
+	let pending = crate::OutsideTx::test_root(async |outside| {
+		coordinator.advance(outside, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(pending.decision, None);
 	assert_eq!(
 		pending.last_error,
 		Some(Error::TransactionPending.to_string())
 	);
-	assert_eq!(adapter.state.lock().unwrap().votes[0].phase, "RESERVED");
+	assert_eq!(
+		adapter.state.lock().unwrap().votes[0].phase.as_str(),
+		"RESERVED"
+	);
 
 	adapter.state.lock().unwrap().transport_failure = None;
-	coordinator.advance(manifest.id).await.unwrap();
-	assert_eq!(adapter.state.lock().unwrap().votes[0].phase, "PREPARED");
-	let decided = coordinator.advance(manifest.id).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| coordinator.advance(outside, manifest.id).await)
+		.await
+		.unwrap();
+	assert_eq!(
+		adapter.state.lock().unwrap().votes[0].phase.as_str(),
+		"PREPARED"
+	);
+	let decided = crate::OutsideTx::test_root(async |outside| {
+		coordinator.advance(outside, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(decided.decision.as_deref(), Some("COMMIT"));
 	assert_eq!(
 		adapter
@@ -882,7 +900,7 @@ async fn a_restart_after_the_final_acknowledgement_completes_exactly_once(manife
 	}
 	{
 		let state = adapter.state.lock().unwrap();
-		assert_eq!(state.votes[0].phase, "COMMITTED");
+		assert_eq!(state.votes[0].phase.as_str(), "COMMITTED");
 		assert_eq!((state.status.visible, state.status.complete), (true, false));
 	}
 	assert_eq!(
