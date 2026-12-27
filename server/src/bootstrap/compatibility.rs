@@ -287,7 +287,6 @@ pub async fn egress_gateway(settings: ProjectSettings) -> Result<()> {
 			vec![("egress", store.pool.clone())],
 		)
 	});
-	);
 	tasks
 		.run_with_shutdown(
 			async {

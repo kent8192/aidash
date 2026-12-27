@@ -229,13 +229,8 @@ pub async fn create(
 			});
 		if let Some(ref req_key) = key {
 			use crate::apps::collections::repository::request_keys::{self, Claim};
-			match request_keys::claim(
-				&mut *access.tx,
-				&tenant,
-				&request.draft.node,
-				req_key,
-			)
-			.await?
+			match request_keys::claim(&mut *access.tx, &tenant, &request.draft.node, req_key)
+				.await?
 			{
 				Claim::New => {}
 				Claim::Repeated(Some(saved)) => {

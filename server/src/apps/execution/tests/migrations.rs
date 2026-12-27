@@ -45,13 +45,11 @@ use uuid::Uuid;
 const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0026_remove_legacy_installations"),
 	("marketplace", "0008_remove_compatibility_gate"),
-
 ];
 
 /// Exclude the content-store cutover to seed legacy data for its migration test.
 const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0113_content_object_references"),
-
 	("registry", "0098_prune_definition_fields"),
 ];
 
@@ -13129,7 +13127,6 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 	fixture
 		.migrate_excluding(&[
 			("registry", "0119_playbooks"),
-
 			("workspaces", "0097_playbooks"),
 		])
 		.await;

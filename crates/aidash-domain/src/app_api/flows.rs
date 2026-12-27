@@ -366,9 +366,7 @@ pub fn says_nothing_for(output: &serde_json::Value, is_router: bool) -> bool {
 		Value::Null => true,
 		Value::Array(items) => items.is_empty(),
 		Value::Object(fields) => match fields.get("action") {
-			Some(action) if is_router => {
-				fields.len() == 1 && (action == "act" || action == "drop")
-			}
+			Some(action) if is_router => fields.len() == 1 && (action == "act" || action == "drop"),
 			Some(_) => false,
 			None => fields.is_empty(),
 		},

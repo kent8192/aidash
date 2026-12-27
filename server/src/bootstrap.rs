@@ -531,7 +531,6 @@ impl RuntimeTasks {
 				.collect(),
 			)
 		});
-		);
 		if let Some(service) = event_streams.clone() {
 			let url = federation.config.nats_url.clone();
 			let node = federation.config.deployment.to_string();

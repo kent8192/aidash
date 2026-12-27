@@ -95,7 +95,10 @@ pub(super) enum AppSource {
 	NodeAdminister,
 	Thread(Uuid),
 	/// A Task returned from a list, rechecked with both thread and task provenance.
-	Task { id: Uuid, thread: Uuid },
+	Task {
+		id: Uuid,
+		thread: Uuid,
+	},
 	/// A question or approval a Run waits on, by its own reading rule.
 	HumanRequest(Uuid),
 	Viewer(String),
