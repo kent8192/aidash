@@ -221,6 +221,12 @@ async fn replay_resumes_after_the_cursor_without_duplicates(
 async fn without_a_cursor_the_stream_starts_at_the_latest_attempt(
 	#[future(awt)]
 	#[from(stream_fixture)]
+	// A live delta has no marker. Only pending polling can deliver it before
+	// the frame deadline when reconciliation is this slow.
+	#[with(Duration::from_secs(30), sse::Service::new(sse::Settings {
+		reconcile_interval: Duration::from_secs(60),
+		..sse::Settings::default()
+	}))]
 	fixture: Fixture,
 ) {
 	// Arrange
