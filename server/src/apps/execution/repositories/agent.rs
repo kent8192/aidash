@@ -2990,11 +2990,11 @@ impl ExecutionEnvironment for Environment<'_> {
 		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		status: TaskStatus,
-	) -> Result<()> {
+	) -> Result<TaskStatus> {
 		self.federation
 			.transition_terminal_run_messages(outside, run, status)
 			.await
-			.map(|_| ())
+			.map(|task| task.status)
 			.map_err(Into::into)
 	}
 

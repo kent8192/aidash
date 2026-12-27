@@ -358,6 +358,10 @@ fn refusal() -> AuthorityRefusal {
 )]
 #[case(Error::Unauthorized, unnamed_failure())]
 #[case(
+	Error::RemoteSemantic(aidash_domain::semantic::Failure::Authority),
+	unnamed_failure()
+)]
+#[case(
 	Error::IdentityStatusUnavailable,
 	AuthorityFailure::IdentityUnavailable
 )]

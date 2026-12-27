@@ -2084,9 +2084,11 @@ impl ExecutionEnvironment for Backend {
 		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		status: TaskStatus,
-	) -> Result<()> {
-		let _ = (run, status);
-		unexpected("ExecutionEnvironment.transition_terminal_run_messages")
+	) -> Result<TaskStatus> {
+		assert!(run.state.failure_delivery());
+		assert_eq!(status, TaskStatus::Failed);
+		self.record("home.transition");
+		Ok(TaskStatus::Completed)
 	}
 	async fn wait_for_inference_interruption(
 		&self,
@@ -3292,6 +3294,7 @@ async fn outage_safety_net_wake_extends_without_resuming_or_recording_resumed(
 #[case(TaskStatus::Failed, RunPhase::Failed)]
 #[case(TaskStatus::Cancelled, RunPhase::Cancelled)]
 #[case(TaskStatus::Abandoned, RunPhase::Cancelled)]
+#[case(TaskStatus::Running, RunPhase::Completed)]
 #[tokio::test]
 async fn terminal_home_status_is_reconciled_without_another_provider_call(
 	mut fixture: Fixture,
@@ -3300,6 +3303,19 @@ async fn terminal_home_status_is_reconciled_without_another_provider_call(
 ) {
 	// Arrange
 	fixture.backend.0.task.lock().unwrap().status = status;
+	if status == TaskStatus::Running {
+		fixture.run.state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+			target: FailureTarget::Failed,
+			wake_at: fixture.run.updated_at,
+			last_delivery_error: None,
+		}));
+		fixture
+			.run
+			.causes
+			.end(aidash_domain::run_state::TerminalCause::new(
+				aidash_domain::run_state::TerminalKind::HarnessFailure,
+			));
+	}
 	// Act
 	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 		|_| {},
@@ -3318,10 +3334,13 @@ async fn terminal_home_status_is_reconciled_without_another_provider_call(
 	.unwrap();
 	// Assert
 	assert_eq!(fixture.run.phase(), phase);
-	assert_eq!(
-		*fixture.backend.0.calls.lock().unwrap(),
-		["inputs.deliver", "home.task", "save"]
-	);
+	let mut expected = vec!["inputs.deliver", "home.task"];
+	if status == TaskStatus::Running {
+		expected.push("home.transition");
+		assert_eq!(fixture.run.causes.terminal_cause, None);
+	}
+	expected.push("save");
+	assert_eq!(*fixture.backend.0.calls.lock().unwrap(), expected);
 	assert_eq!(fixture.backend.0.writes.lock().unwrap().len(), 1);
 }
 #[rstest]
