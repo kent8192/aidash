@@ -294,15 +294,66 @@ Deno.test(
         headers: {
           "x-aidash-viewer-token": "vt-1",
           "content-type": "application/x-www-form-urlencoded",
+          "hx-target": "board-error",
         },
         body,
       }),
     );
     const html = await res.text();
     assertEquals(res.status, 409);
+    assertEquals(res.headers.get("hx-retarget"), null);
     assert(html.includes('data-conflict="true"'));
     assert(html.includes("Version conflict"));
     assert(html.includes('hx-get="/view"'));
+  },
+);
+
+Deno.test(
+  "board move rule violation renders alert without replacing board",
+  async () => {
+    const mock = makeMockFetch(
+      {
+        node: "node-a",
+        settings: {
+          view: "board",
+          collection: "tasks",
+          board: {
+            column_field: "status",
+            columns: ["todo", "doing", "done"],
+          },
+        },
+      },
+      () =>
+        Response.json({
+          errors: [
+            {
+              message: "status transition is not allowed",
+              extensions: { code: "RULE_VIOLATION" },
+            },
+          ],
+        }),
+    );
+    const handler = createHandler({
+      apiUrl: "http://api.aidash.internal/",
+      fetch: mock.fetch,
+    });
+    const body = new URLSearchParams({ expected_version: "2", column: "done" });
+    const res = await handler(
+      new Request(`http://app.local/records/${RECORD_ID}/move`, {
+        method: "POST",
+        headers: {
+          "x-aidash-viewer-token": "vt-1",
+          "content-type": "application/x-www-form-urlencoded",
+          "hx-target": "board-error",
+        },
+        body,
+      }),
+    );
+    const html = await res.text();
+    assertEquals(res.status, 422);
+    assertEquals(res.headers.get("hx-retarget"), null);
+    assert(html.includes('role="alert"'));
+    assert(html.includes("status transition is not allowed"));
   },
 );
 
@@ -719,7 +770,12 @@ Deno.test(
           body,
         }),
       );
-      return { status: response.status, html: await response.text() };
+      return {
+        status: response.status,
+        html: await response.text(),
+        retarget: response.headers.get("hx-retarget"),
+        reswap: response.headers.get("hx-reswap"),
+      };
     };
 
     const first = await ask("/view");
@@ -728,14 +784,18 @@ Deno.test(
     const second = await ask("/view?offset=25");
     assert(second.html.includes("card-25"));
     assert(second.html.includes('data-offset="25"'));
+    assert(second.html.includes('id="board-error"'));
     const action = `/records/${all[25].id}/move?offset=25`;
     assert(second.html.includes(`hx-post="${action}"`));
+    assert(second.html.includes('hx-target="#board-error"'));
 
     const move = new FormData();
     move.set("expected_version", "1");
     move.set("column", "blocked");
     const moved = await ask(action, move);
     assertEquals(moved.status, 200);
+    assertEquals(moved.retarget, "#app-content");
+    assertEquals(moved.reswap, "innerHTML");
     assertEquals(patches, [{ status: "blocked" }]);
     assert(moved.html.includes("card-25"), "the viewer stays on the page");
 

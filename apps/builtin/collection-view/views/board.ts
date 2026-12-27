@@ -97,7 +97,7 @@ export function renderBoardView(
               class="cv-move-form"
               data-move-form
               hx-post="/records/${urlId}/move?offset=${page.offset}"
-              hx-target="#app-content"
+              hx-target="#board-error"
               hx-swap="innerHTML"
             >
               <input
@@ -139,7 +139,8 @@ export function renderBoardView(
       data-offset="${page.offset}"
       data-collection="${placement.settings.collection}"
     >
-      ${renderViewHeader(placement, "Board", `${page.total} records`)} ${banner}
+      ${renderViewHeader(placement, "Board", `${page.total} records`)}
+      <div id="board-error">${banner}</div>
       <div class="cv-board">
         ${columnHtml.length > 0
           ? columnHtml
