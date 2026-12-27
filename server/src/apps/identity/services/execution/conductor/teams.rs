@@ -2828,9 +2828,16 @@ async fn stage_and_archive_exchange(
 	} else {
 		format!("team-result:{key}")
 	};
-	let audience =
+	// An exchange's source is the sender's archive copy. The link post and
+	// addressed notices deliver the reply. Publishing the source to the whole
+	// Subnode also puts it in unrelated participants' Thread previews.
+	let audience = if exchange_id.is_some() && input.get("result").is_none() {
+		aidash_domain::provenance::Audience::Run(run.id)
+	} else {
+		// A named Task Plan result uses this very message as its confirmed version.
 		crate::store::Store::resolve_run_audience(&mut **access.tx, Some(run.id), run.thread_id)
-			.await?;
+			.await?
+	};
 	let message = Message::publish_message(
 		&mut **access.tx,
 		crate::apps::workspaces::models::NewMessage {

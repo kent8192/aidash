@@ -841,7 +841,7 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			.insert(filename.into(), bytes.to_vec());
 		let ask = call(
 			"ask",
-			json!({"to":seat,"thread":format!("{seat}-file"),"content":"Return your original file."}),
+			json!({"to":seat,"thread":format!("{seat}-file"),"content":format!("Return the original file from {seat}.")}),
 		);
 		let shell = (seat == "first").then(|| {
 			call(
@@ -910,6 +910,19 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 		};
 		assert_eq!(thread, format!("{seat}-file"));
 		assert_eq!(sha256, aidash_server::capabilities::objects::digest(bytes));
+		if seat == "second" {
+			// The hub has already imported the first reply. Its source message
+			// must not put that reply in the other spoke's Thread preview.
+			let state = p.runner.lock();
+			let prompt = state
+				.model_requests
+				.iter()
+				.filter(|body| runner::participant_id(body).as_deref() == Some("second"))
+				.map(|body| body["messages"].to_string())
+				.find(|text| text.contains("Return the original file from second."))
+				.expect("the second spoke received its own Ask");
+			assert!(!prompt.contains("Here is first.bin."), "{prompt}");
+		}
 		let path = format!("threads/{hub_thread}/{filename}");
 		p.runner.script_for(
 			"hub",
