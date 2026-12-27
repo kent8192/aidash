@@ -329,7 +329,7 @@ mod tests {
 	use super::*;
 	use serde_json::json;
 
-	fn settings(extra: serde_json::Value) -> DeploymentSettings {
+	fn raw_settings(extra: serde_json::Value) -> serde_json::Value {
 		let mut value = json!({
 			"id": "aidash://test", "endpoint": "http://localhost"
 		});
@@ -337,7 +337,11 @@ mod tests {
 			.as_object_mut()
 			.unwrap()
 			.extend(extra.as_object().unwrap().clone());
-		serde_json::from_value(value).unwrap()
+		value
+	}
+
+	fn settings(extra: serde_json::Value) -> DeploymentSettings {
+		serde_json::from_value(raw_settings(extra)).unwrap()
 	}
 
 	fn check(settings: &DeploymentSettings) -> ValidationResult {
@@ -380,6 +384,25 @@ mod tests {
 			json!({"scratch_tenant_hosts": {"example": ["*"]}}),
 		))
 		.unwrap();
+	}
+
+	#[test]
+	fn deployment_defaults_and_invalid_startup_settings() {
+		let defaults = settings(json!({}));
+		check(&defaults).unwrap();
+		assert_eq!(defaults.lease_seconds, 30);
+		assert_eq!(defaults.worker_count, 64);
+		for invalid in [
+			json!({"id": "wrong://node"}),
+			json!({"endpoint": "file:///etc/passwd"}),
+			json!({"lease_seconds": 2}),
+			json!({"worker_count": 65}),
+			json!({"nats_url": "file:///tmp/nats"}),
+		] {
+			assert!(check(&settings(invalid.clone())).is_err(), "{invalid}");
+		}
+		let invalid = raw_settings(json!({"probe_listen": "not-an-address"}));
+		assert!(serde_json::from_value::<DeploymentSettings>(invalid).is_err());
 	}
 
 	#[test]

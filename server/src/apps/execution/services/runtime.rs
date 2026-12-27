@@ -256,10 +256,5 @@ async fn inference_interruption(
 }
 
 #[cfg(test)]
-fn retryable_inference_error(error: &crate::Error) -> bool {
-	crate::apps::execution::repositories::worker::classify_failure(error).retryable()
-}
-
-#[cfg(test)]
 #[path = "../tests/services_runtime_review_tests.rs"]
 mod review_tests;
