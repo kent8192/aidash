@@ -9,7 +9,7 @@ use aidash_domain::{
 use chrono::{DateTime, Utc};
 use reinhardt::db::{
 	backends::TransactionExecutor,
-	orm::{Filter, FilterOperator, FilterValue, Model, OuterRef},
+	orm::{Filter as OrmFilter, FilterOperator, FilterValue, Model, OuterRef},
 };
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, Func, JoinType, Order, PostgresQueryBuilder, Query,
@@ -847,7 +847,7 @@ pub(crate) async fn ticks_page(
 						EventOutcome::Started.as_str(),
 						EventOutcome::Failed.as_str(),
 					]))
-					.filter(Filter::new(
+					.filter(OrmFilter::new(
 						DutyEventRecord::field_task_id().name(),
 						FilterOperator::Eq,
 						FilterValue::OuterRef(task),
