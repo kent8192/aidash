@@ -32,7 +32,7 @@ use crate::{
 	Error, Result,
 	apps::{
 		identity::repositories::subnodes::{
-			Creation, Management, binding_authority, usable_tool_bindings,
+			BindingUser, Creation, Management, binding_authority, usable_tool_bindings,
 		},
 		registry::repositories::bindings,
 		workspaces::repositories::goals,
@@ -558,7 +558,23 @@ async fn check(
 				let mut needs_image = readers.contains(id.as_str());
 				let mut selection = None;
 				if let Some(model_ref) = actual_model {
-					match catalog::resolve(access, &model_ref, "model", "registry.read").await {
+					// A pinned Model is a dependency of the named Agent. A
+					// caller-selected Model still requires the caller's own approval.
+					let consumer = entry
+						.as_ref()
+						.filter(|_| pinned.is_some())
+						.map(EntityRef::from);
+					let resolved: Result<_> =
+						aidash_application::authorization::catalog::resolve_for(
+							&mut crate::bootstrap::catalog_scope(access),
+							&model_ref,
+							"model",
+							"registry.read",
+							consumer.as_slice(),
+						)
+						.await
+						.map_err(Into::into);
+					match resolved {
 						Ok(entry) if pinned.is_none() => {
 							let reference = EntityRef::from(&entry);
 							*model = Some(format_reference(&reference));
@@ -657,7 +673,14 @@ async fn check(
 							"Choose an Agent whose bindings can be limited by a Subnode.",
 						);
 					}
-					let usable = usable_tool_bindings(access, &snapshot, &config).await?;
+					let node = store.deployment.node(access.catalog_node().await?);
+					let usable = usable_tool_bindings(
+						access,
+						&snapshot,
+						&config,
+						BindingUser::Participant(&node),
+					)
+					.await?;
 					let mut granted = binding_authority(&usable, &config)?;
 					granted
 						.tools
@@ -1235,7 +1258,9 @@ impl WorkerAuthority {
 			self.with_lease_released(
 				&f.store,
 				run,
-				work_queues::migrate::prefetch_recovery_files(outside, f, run, op, &input, key),
+				Box::pin(work_queues::migrate::prefetch_recovery_files(
+					outside, f, run, op, &input, key,
+				)),
 			)
 			.await?
 		} else {
@@ -1244,9 +1269,8 @@ impl WorkerAuthority {
 		let mut slot = self.access.write().await;
 		let lease = slot.active_mut()?;
 		lease.set_node(run.node.clone());
-		// As for task_assign, pin the requester-visible Catalog before the
-		// nested tool transaction inherits its lock and admission set.
-		catalog::list_in(lease, &Default::default()).await?;
+		// The nested transaction admits each Participant under its own restrictions.
+		catalog::pin_for_delegation(lease).await?;
 		use crate::apps::execution::models::subnode_journal::batch;
 		let result = batch::retry!(async {
 			let mut access = Access::under_lease(slot.active_ref()?).await?;

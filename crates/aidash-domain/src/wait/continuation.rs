@@ -365,7 +365,8 @@ pub enum TeamActionOutcome {
 	ConductorRequestOpened { request: ConductorRequestId },
 	/// `write_note` posted to a board.
 	Noted,
-	/// `queue_enqueue` added items. The final wave waits for its results.
+	/// `queue_enqueue` added items. Only a final wave starts a team wait.
+	/// Another notice can wake the caller before the manifest arrives.
 	Enqueued { final_wave: bool },
 	/// The action committed but some dispatches failed, so the caller stays
 	/// awake to handle them.
