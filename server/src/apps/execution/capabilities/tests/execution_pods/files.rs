@@ -745,9 +745,38 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 		p.runner.script_for(
 			"hub",
 			[call(
+				"thread_read",
+				json!({"kind":"attachment","id":attachment,"representation":"metadata"}),
+			)],
+		);
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+		let metadata = loop {
+			let hub = p.f.store.run(&TEST_FIXTURE, hub_run).await.unwrap();
+			if let Some((_, read)) = tool_results(&hub)
+				.into_iter()
+				.find(|(name, result)| {
+					name == "thread_read" && result["metadata"]["id"] == json!(attachment)
+				})
+			{
+				break read["metadata"].clone();
+			}
+			assert!(
+				tokio::time::Instant::now() < deadline,
+				"No metadata for {filename}: {:?}",
+				tool_results(&hub)
+			);
+			if !harness.worker_once().await.unwrap() {
+				tokio::time::sleep(Duration::from_millis(30)).await;
+			}
+		};
+		assert_eq!(metadata["sha256"], sha256, "{metadata}");
+		p.runner.script_for(
+			"hub",
+			[call(
 				"attachment_copy",
 				json!({
-					"id":attachment,"idempotency_key":Uuid::new_v4(),"path":path
+					"id":attachment,"idempotency_key":Uuid::new_v4(),"path":path,
+					"expected_sha256":metadata["sha256"]
 				}),
 			)],
 		);

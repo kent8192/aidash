@@ -5535,11 +5535,26 @@ impl WorkerAuthority {
 		kind: &str,
 		id: Uuid,
 	) -> Result<Value> {
-		self.worker_thread_record(thread, kind, id, true).await
+		self.worker_thread_record(thread, kind, id, true)
+			.await
+			.map(|(record, _)| record)
+	}
+
+	/// Keep the delivery decision from the same authorized read. A file
+	/// exchange can be delivered in the receiver's own Thread.
+	pub(crate) async fn tool_attachment_record(
+		&self,
+		thread: Uuid,
+		id: Uuid,
+	) -> Result<(Value, bool)> {
+		self.worker_thread_record(thread, "attachment", id, true)
+			.await
 	}
 
 	pub async fn thread_record(&self, thread: Uuid, kind: &str, id: Uuid) -> Result<Value> {
-		self.worker_thread_record(thread, kind, id, false).await
+		self.worker_thread_record(thread, kind, id, false)
+			.await
+			.map(|(record, _)| record)
 	}
 
 	async fn worker_thread_record(
@@ -5548,7 +5563,7 @@ impl WorkerAuthority {
 		kind: &str,
 		id: Uuid,
 		tool: bool,
-	) -> Result<Value> {
+	) -> Result<(Value, bool)> {
 		let mut slot = self.access.write().await;
 		let access = slot.active_mut()?;
 		let source = if let Some(run) = access.read_run {
@@ -5567,6 +5582,7 @@ impl WorkerAuthority {
 			access.context["subnode_read_threads"] =
 				json!(conductor::teams::delivery_proof_threads(access, source).await?);
 		}
+		let delivered = source.is_some();
 		let source = source.unwrap_or(thread);
 		let result = if tool {
 			access.tool_thread_record(thread, source, kind, id).await
@@ -5574,7 +5590,7 @@ impl WorkerAuthority {
 			access.thread_record(source, kind, id).await
 		};
 		access.context = context;
-		result
+		result.map(|record| (record, delivered))
 	}
 
 	pub async fn thread_child_summary(

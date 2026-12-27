@@ -1192,6 +1192,10 @@ impl Home {
 		{
 			return Ok(record);
 		}
+		self.read_unpinned_record(kind, record_id).await
+	}
+
+	async fn read_unpinned_record(&self, kind: &str, record_id: Uuid) -> Result<Value> {
 		if let Some((authority, root)) = self.receiving_card().await? {
 			return authority
 				.thread_record(root.thread_id, kind, record_id)
@@ -1213,24 +1217,28 @@ impl Home {
 		self.command("thread_record", json!({"kind":kind,"id":record_id}))
 			.await
 	}
-	/// Model calls get a corrective message for missing records. Run-wide reads
-	/// use `read_record`, where the same miss is a visibility failure.
-	pub(crate) async fn read_tool_record(&self, kind: &str, id: &str) -> Result<Value> {
+	/// Return the authorized attachment and whether this Run received it
+	/// through a confirmed Node input or a local team delivery (ADR 0191).
+	pub(crate) async fn read_tool_attachment(&self, id: &str) -> Result<(Value, bool)> {
+		let id = id
+			.parse::<Uuid>()
+			.map_err(|_| Error::Invalid("invalid thread record id".into()))?;
+		let kind = "attachment";
+		if let Some(record) = self
+			.confirmed_input_record("thread_record", kind, id, json!({"kind":kind,"id":id}))
+			.await?
+		{
+			return Ok((record, true));
+		}
 		if let Some(authority) = &self.authority {
-			let id = id
-				.parse::<Uuid>()
-				.map_err(|_| Error::Invalid("invalid thread record id".into()))?;
-			if let Some(record) = self
-				.confirmed_input_record("thread_record", kind, id, json!({"kind":kind,"id":id}))
-				.await?
-			{
-				return Ok(record);
-			}
+			// Model calls get a corrective message for missing records.
 			return authority
-				.tool_thread_record(self.run.thread_id, kind, id)
+				.tool_attachment_record(self.run.thread_id, id)
 				.await;
 		}
-		self.read_record(kind, id).await
+		self.read_unpinned_record(kind, id)
+			.await
+			.map(|record| (record, false))
 	}
 	pub async fn read_record_chunk(
 		&self,
