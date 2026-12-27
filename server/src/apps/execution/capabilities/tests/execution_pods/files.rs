@@ -658,6 +658,128 @@ async fn a_queue_item_exchanges_files_with_its_reviewer(#[future] pod: Pod) {
 
 #[rstest::rstest]
 #[tokio::test]
+async fn a_refused_reply_leaves_no_attachment_when_the_reader_answers_in_text(
+	#[future] pod: Pod,
+) {
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+
+	let p = pod.await;
+	let _capabilities = CapabilityWorker::start(&p);
+	let address =
+		aidash_domain::nodes::NodeAddress::derived(p.f.config.deployment.as_str(), "acme");
+	let mut policy = serde_json::from_value(p.policy.clone()).unwrap();
+	aidash_application::registry::system::install_subjects(&mut policy, &address);
+	common::replace_policy(&p.f.store, "acme", json!(policy)).await;
+	let bytes = b"Unsent instrument reading 78";
+	p.runner
+		.lock()
+		.files
+		.insert("reading.txt".into(), bytes.to_vec());
+	let doc = json!({
+		"participants":[
+			{"id":"hub","agent":"research@1.1.0","why":"Collect a measurement"},
+			{"id":"reader","agent":"research@1.1.0","why":"Read the instrument"}
+		],
+		"threads":[{"id":"measure","participants":["hub","reader"],"writers":["hub"],
+			"ask":[["hub","reader"]],"pass":[],"why":"Ask the reader for a measurement"}],
+		"entry_points":["hub"],"exit_points":["hub"],"why_entry_exit":"The hub reports the result."
+	});
+	let (status, opened) = p
+		.post(
+			"/api/threads",
+			json!({
+				"request":"Find the instrument reading.",
+				"node":address.node,
+				"task_model":{"model":{"id":"model","version":"1.0.0"}}
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{opened}");
+	let harness = aidash_server::harness::Harness {
+		federation: p.f.clone(),
+	};
+	p.runner.script([
+		call("goal_propose", json!({"goal":"Find the instrument reading."})),
+		call("topology_apply", json!({"document":doc.to_string()})),
+		call("work_handoff", json!({"instruction":"Ask for the reading."})),
+	]);
+	p.runner.script_for(
+		"hub",
+		[call(
+			"ask",
+			json!({"to":"reader","thread":"measure","content":"What is the reading?"}),
+		)],
+	);
+	p.runner.script_for(
+		"reader",
+		[
+			call(
+				"work_return",
+				json!({"content":"See the file.","files":["reading.txt"]}),
+			),
+			call("work_return", json!({"content":"The dial reads 78."})),
+		],
+	);
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+	loop {
+		let answered = p.runner.lock().model_requests.iter().any(|body| {
+			runner::participant_id(body).as_deref() == Some("hub")
+				&& body["messages"].to_string().contains("The dial reads 78.")
+		});
+		if answered {
+			break;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"The text-only reply did not reach the hub."
+		);
+		if !harness.worker_once().await.unwrap() {
+			tokio::time::sleep(Duration::from_millis(30)).await;
+		}
+	}
+	let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
+	assert!(runs.iter().any(|run| {
+		tool_results(run).iter().any(|(name, result)| {
+			name == "work_return" && result["error"]["code"] == "reply_cannot_attach_files"
+		})
+	}));
+
+	// A refused call must not leave a source file, even one with no message.
+	// Check the permanent records. A temporary upload may still await release.
+	let digest = aidash_server::capabilities::objects::digest(bytes);
+	for (table, field) in [
+		("channel_attachments", Expr::col("sha256")),
+		("core_objects", Expr::col("digest")),
+		(
+			"workspace_deliverable_lineage_events",
+			Expr::cust("payload->>'digest'"),
+		),
+	] {
+		// orm-query-exception: inspect the same digest across storage and the JSON lineage log.
+		let mut query = Query::select();
+		query
+			.column(Alias::new("id"))
+			.from(Alias::new(table))
+			.and_where(field.eq(Expr::value(digest.clone())));
+		if table == "core_objects" {
+			query.and_where(Expr::col("kind").eq(Expr::value("thread_attachment")));
+		}
+		if table == "workspace_deliverable_lineage_events" {
+			query.and_where(Expr::cust("payload->>'stage'").eq(Expr::value("thread_attachment")));
+		}
+		let id: Option<Uuid> = sqlx::query_scalar(&query.to_string(PostgresQueryBuilder))
+			.fetch_optional(p.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		assert_eq!(id, None, "refused bytes retained in {table}");
+	}
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 	let p = pod.await;
 	let _capabilities = CapabilityWorker::start(&p);

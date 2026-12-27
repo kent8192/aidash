@@ -7109,65 +7109,60 @@ impl WorkerAuthority {
 		message: Uuid,
 		paths: &[String],
 	) -> Result<Vec<Uuid>> {
-		self.completion_attachments_for(outside, store, run, Some(home), message, paths)
-			.await
-	}
-
-	async fn completion_attachments_for(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		store: &Store,
-		run: &Run,
-		home: Option<&Home>,
-		message: Uuid,
-		paths: &[String],
-	) -> Result<Vec<Uuid>> {
-		use crate::apps::{
-			execution::repositories::{deliverables, operations::pods},
-			workspaces::repositories::lineage,
-		};
-		use reinhardt::query::{
-			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-		};
+		use crate::apps::execution::repositories::operations::pods;
 
 		let mut outer = self.access.write().await;
-		if home.is_none_or(Home::local) {
+		if home.local() {
 			let access = outer.active_mut()?;
 			let thread = access.thread(run.thread_id).await?;
 			access.require(&thread, "message.create").await?;
 		}
-		if home.is_none() && !paths.is_empty() {
-			let ids: Vec<_> = paths
-				.iter()
-				.map(|path| Uuid::new_v5(&message, path.as_bytes()))
-				.collect();
-			let existing: Vec<Uuid> = crate::database::native::query_scalar(
-				&Query::select()
-					.column(Alias::new("id"))
-					.from(Alias::new("channel_attachments"))
-					.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
-					.and_where(Expr::col("planned_completion").eq(Expr::value(message)))
-					.and_where(
-						Expr::col("uploaded_by")
-							.eq(Expr::value(run.executor_subject(store.deployment.as_str()))),
-					)
-					.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_all(&mut **outer.active_mut()?.tx)
+		let staged = self
+			.stage_attachments_for(outside, store, &mut outer, run, message, paths)
 			.await?;
-			if existing.len() == ids.len() {
-				return Ok(ids);
-			}
+		if !home.local() {
+			// The Home checks its Grant, but only the receiver can verify the
+			// Pod that supplied these files after the Runner wait.
+			pods::recheck_attachment_space(store, outer.active_mut()?, &run.metadata(), &staged.pod)
+				.await?;
+			let tenant = outer.identity().tenant.clone();
+			drop(outer);
+			return home
+				.deliver_completion_attachments(&tenant, message, &staged.files)
+				.await;
 		}
+		let mut access = Access::under_lease(outer.active_ref()?).await?;
+		let result = async {
+			let thread = access.thread(run.thread_id).await?;
+			access.require(&thread, "message.create").await?;
+			staged.publish(&mut access, store, run, message).await?;
+			Ok(staged.files.iter().map(|file| file.id).collect())
+		}
+		.await;
+		access.finish(result).await
+	}
+
+	/// Read the Pod and seal the bytes without holding the worker lease. The
+	/// caller chooses the transaction in which to publish the attachments.
+	async fn stage_attachments_for(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		outer: &mut AuthoritySlot,
+		run: &Run,
+		message: Uuid,
+		paths: &[String],
+	) -> Result<StagedAttachments> {
+		use crate::apps::execution::repositories::deliverables;
+
 		let tenant = outer.identity().tenant.clone();
 		let pod = self
-			.task_pod(outside, store, &mut outer, run)
+			.task_pod(outside, store, outer, run)
 			.await?
 			.ok_or_else(|| Error::Conflict("Scratch Space Execution Pod is unavailable".into()))?;
-		let (staged, _visibility) = self
+		let (files, visibility) = self
 			.without_pod_file_authority(
-				&mut outer,
+				outer,
 				store,
 				run,
 				|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
@@ -7186,71 +7181,88 @@ impl WorkerAuthority {
 				},
 			)
 			.await?;
-		if let Some(home) = home.filter(|home| !home.local()) {
-			// The Home checks its Grant, but only the receiver can verify the
-			// Pod that supplied these files after the Runner wait.
-			pods::recheck_attachment_space(store, outer.active_mut()?, &run.metadata(), &pod)
-				.await?;
-			drop(outer);
-			let ids = home
-				.deliver_completion_attachments(&tenant, message, &staged)
-				.await?;
-			return Ok(ids);
-		}
-		let mut access = Access::under_lease(outer.active_ref()?).await?;
-		let result = async {
-			let thread = access.thread(run.thread_id).await?;
-			access.require(&thread, "message.create").await?;
-			pods::recheck_attachment_space(store, &mut access, &run.metadata(), &pod).await?;
-			let mut ids = Vec::with_capacity(staged.len());
-			let sender = run.executor_subject(store.deployment.as_str());
-			for attachment in staged {
-				let exists: Option<Uuid> = crate::database::native::query_scalar(
-					&Query::select()
-						.column(Alias::new("id"))
-						.from(Alias::new("channel_attachments"))
-						.and_where(Expr::col("id").eq(Expr::value(attachment.id)))
-						.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
-						.and_where(Expr::col("uploaded_by").eq(sender.clone()))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **access.tx)
-				.await?;
-				if exists.is_none() {
-					let (object, digest) = attachment.object.publish(&mut access).await?;
-					if digest != attachment.digest {
-						return Err(Error::Conflict("Attachment digest changed".into()));
-					}
-					crate::apps::workspaces::models::ChannelAttachment::stage_completion(
-						&mut **access.tx,
-						crate::apps::workspaces::models::channel_attachments::CompletionAttachment {
-							id: attachment.id, thread: run.thread_id, sender: &sender, message,
-							filename: &attachment.filename, media_type: &attachment.media_type,
-							digest: &digest, size: attachment.size, object,
-						}
-					).await?;
-					lineage::outputs::record_attached_in(
-						&mut **access.tx,
-						&tenant,
-						&lineage::outputs::AttachedFile {
-							task: run.task_id,
-							run: Some(run.id),
-							path: &attachment.path,
-							digest: &digest,
-							bytes: attachment.size,
-							unchanged_in: attachment.unchanged_in,
-							thread: run.thread_id,
-							attachment: attachment.id,
-						},
-					)
-					.await?;
+		Ok(StagedAttachments {
+			pod,
+			files,
+			_visibility: visibility,
+		})
+	}
+}
+
+struct StagedAttachments {
+	pod: aidash_application::ports::capabilities::pod_operations::PodContext,
+	files: Vec<crate::apps::execution::repositories::deliverables::Attachment>,
+	_visibility: VisibilityEpoch,
+}
+
+impl StagedAttachments {
+	/// The caller has rechecked message creation in this transaction. A
+	/// refused exchange drops the reservations without creating an object,
+	/// an attachment or a Thread binding in the lineage log.
+	async fn publish(
+		&self,
+		access: &mut Access,
+		store: &Store,
+		run: &Run,
+		message: Uuid,
+	) -> Result<()> {
+		use crate::apps::{
+			execution::repositories::operations::pods, workspaces::repositories::lineage,
+		};
+		use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
+
+		pods::recheck_attachment_space(store, access, &run.metadata(), &self.pod).await?;
+		let tenant = access.identity.tenant.clone();
+		let sender = run.executor_subject(store.deployment.as_str());
+		for attachment in &self.files {
+			// orm-query-exception: check the deterministic ID through the transaction
+			// executor without decoding the attachment's optional inline bytes.
+			let exists: Option<Uuid> = crate::database::native::query_scalar(
+				&Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("channel_attachments"))
+					.and_where(Expr::col("id").eq(Expr::value(attachment.id)))
+					.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+					.and_where(Expr::col("uploaded_by").eq(sender.clone()))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **access.tx)
+			.await?;
+			if exists.is_none() {
+				let digest = attachment.object.digest();
+				if digest != attachment.digest {
+					return Err(Error::Conflict("Attachment digest changed".into()));
 				}
-				ids.push(attachment.id);
+				let object = attachment
+					.object
+					.publish_reserved(access.tx.as_mut(), &tenant)
+					.await?;
+				crate::apps::workspaces::models::ChannelAttachment::stage_completion(
+					&mut **access.tx,
+					crate::apps::workspaces::models::channel_attachments::CompletionAttachment {
+						id: attachment.id, thread: run.thread_id, sender: &sender, message,
+						filename: &attachment.filename, media_type: &attachment.media_type,
+						digest, size: attachment.size, object,
+					}
+				).await?;
+				lineage::outputs::record_attached_in(
+					&mut **access.tx,
+					&tenant,
+					&lineage::outputs::AttachedFile {
+						task: run.task_id,
+						run: Some(run.id),
+						path: &attachment.path,
+						digest,
+						bytes: attachment.size,
+						unchanged_in: attachment.unchanged_in,
+						thread: run.thread_id,
+						attachment: attachment.id,
+					},
+				)
+				.await?;
 			}
-			Ok(ids)
 		}
-		.await;
-		access.finish(result).await
+		Ok(())
 	}
 }
 

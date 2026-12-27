@@ -303,14 +303,17 @@ fn candidate_union() -> SelectStatement {
 }
 
 /// The pre-filtered, deduplicated, eligible Runs with their per-Card claim rank (#1403, ADR 0257).
-/// Candidate pre-filtering and per-Run deduplication run BEFORE `row_number()` so future-waiting
-/// Runs in Card A never push Card A's single due Run behind Card B's queue.
+/// Candidate pre-filtering and per-Run deduplication run before `row_number()`.
+/// A pending activation can still admit a future wait until discovery checks it.
 fn ranked(capabilities: &[PersistedCapability]) -> SelectStatement {
-	let card = Expr::cust(
-		"COALESCE((SELECT card_thread_id FROM threads WHERE threads.id = task_executions.thread_id), task_executions.thread_id)",
-	);
+	// A team Thread can sit below a planned Task's Thread. Placement already
+	// resolved the whole chain. Runs without a local Card keep their own Thread.
+	let card = Func::coalesce(vec![
+		Expr::col(("task_executions", "card_id")).into(),
+		Expr::col(("task_executions", "thread_id")).into(),
+	]);
 	let line = WindowStatement {
-		partition_by: vec![card.into()],
+		partition_by: vec![card],
 		order_by: vec![
 			OrderExpr::new_table_column("task_executions", "updated_at"),
 			OrderExpr::new_table_column("task_executions", "id"),

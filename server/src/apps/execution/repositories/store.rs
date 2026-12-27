@@ -4952,7 +4952,7 @@ impl Store {
 						.await
 				};
 				use aidash_domain::run_state::RunEventKind::ModelCompleted;
-				let result = if matches!(save, RunSave::Step(ModelCompleted)) {
+				let result = if matches!(save, RunSave::ExecutorStep(ModelCompleted)) {
 					// Usage is already recorded. Retry only a rolled-back save of this
 					// reply. Each fresh transaction checks the lease and inbox again.
 					let mut pass =
@@ -4962,7 +4962,7 @@ impl Store {
 						let clock = pass.next();
 						// The first save keeps its ordinary database deadline.
 						// Only retries share the short window after a refusal.
-						let write = attempt(outside, RunSave::Step(ModelCompleted));
+						let write = attempt(outside, RunSave::ExecutorStep(ModelCompleted));
 						let result = if first {
 							first = false;
 							write.await
@@ -5317,7 +5317,7 @@ impl Store {
 			slot.state = terminal_port::ended_state(end.phase())?;
 			effects.cancel_subnodes = end.phase() == RunPhase::Cancelled;
 		}
-		if effects.accept_sources {
+		if effects.inference_close == InferenceCloseEffect::Accepted {
 			slot.recovery.main_inference = None;
 		}
 		let pending = aidash_domain::run_state::encode(&slot.state, &slot.recovery)?;

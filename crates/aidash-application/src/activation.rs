@@ -479,11 +479,12 @@ pub async fn discover(
 	scope: &mut dyn DiscoveryScope,
 	node: &str,
 	mut cursor: RecoveryCursor,
-	round: Option<DateTime<Utc>>,
+	mut round: Option<DateTime<Utc>>,
 ) -> Result<DiscoveryBatch> {
 	let now = scope.now().await?;
-	let resumed = cursor.is_some();
-	let mut round = round.filter(|_| resumed);
+	// Claiming the first of several candidates rewinds the cursor to the
+	// front. Keep this round until the other candidates get their turn.
+	let resumed = cursor.is_some() || round.is_some();
 	let mut seen = std::collections::HashSet::new();
 	let mut candidates = Vec::new();
 	let mut next_wake_at = None;
