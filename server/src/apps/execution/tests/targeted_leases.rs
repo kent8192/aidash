@@ -865,7 +865,13 @@ async fn failure_delivery_scan_leaves_future_waits_unlocked_and_claims_due_deliv
 		.into(),
 		..run.clone()
 	};
+	let due_wake = if control == RunControl::Cancelled {
+		Utc::now() + Duration::hours(1)
+	} else {
+		Utc::now() - Duration::seconds(1)
+	};
 	let due = Record {
+		control,
 		id: Uuid::new_v4(),
 		task_id: Uuid::new_v4(),
 		phase: RunPhase::Waiting,
@@ -873,18 +879,13 @@ async fn failure_delivery_scan_leaves_future_waits_unlocked_and_claims_due_deliv
 		pending: aidash_domain::run_state::encode(
 			&RunState::Waiting(Box::new(WaitingState::FailureDelivery {
 				target: FailureTarget::Failed,
-				wake_at: if control == RunControl::Cancelled {
-					Utc::now() + Duration::hours(1)
-				} else {
-					Utc::now() - Duration::seconds(1)
-				},
+				wake_at: due_wake,
 				last_delivery_error: None,
 			})),
 			&Default::default(),
 		)
 		.unwrap()
 		.into(),
-		control,
 		..run
 	};
 	Record::objects()

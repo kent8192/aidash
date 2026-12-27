@@ -2010,8 +2010,10 @@ fn a_queue_name_of_two_teams_is_not_guessed(#[from(database)] database: Database
 				.unwrap();
 			let answer = super::super::super::resume_queue(
 				&mut access,
+				&card.federation,
 				&conductor,
 				&json!({"queue": QUEUE}),
+				&Default::default(),
 				"resume",
 			)
 			.await;
