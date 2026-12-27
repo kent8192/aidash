@@ -51,9 +51,9 @@ pub struct Controller {
 	/// The Task Pod this controller acts for, once `execution_scope` chose one.
 	pub(crate) placement: Option<Value>,
 	sessions: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
-	verified: Arc<tokio::sync::OnceCell<bool>>,
-	supervised: Arc<tokio::sync::OnceCell<bool>>,
-	commands: Arc<OnceLock<bool>>,
+	verified: Arc<std::sync::Mutex<Option<bool>>>,
+	supervised: Arc<std::sync::Mutex<Option<bool>>>,
+	commands: Arc<std::sync::Mutex<Option<bool>>>,
 }
 
 impl Controller {
@@ -225,42 +225,80 @@ impl Controller {
 		})
 	}
 	pub(crate) fn admitted(&self) -> bool {
-		self.is_leader_active() && self.verified.get() == Some(&true)
+		self.is_leader_active()
+			&& self
+				.verified
+				.lock()
+				.ok()
+				.and_then(|v| *v)
+				== Some(true)
+	}
+
+	fn is_verified_set(&self) -> bool {
+		self.verified.lock().ok().is_some_and(|v| v.is_some())
+	}
+
+	/// Clear epoch-scoped recovery state so regaining leadership re-runs command,
+	/// isolated-job, and external-agent recovery against the freshly hydrated
+	/// journal (ADR 0268).
+	fn reset_recovery_state(&self) {
+		if let Ok(mut v) = self.verified.lock() {
+			*v = None;
+		}
+		if let Ok(mut s) = self.supervised.lock() {
+			*s = None;
+		}
+		if let Ok(mut c) = self.commands.lock() {
+			*c = None;
+		}
 	}
 
 	async fn activate_leader(&self) -> anyhow::Result<()> {
 		self.index()
 			.map_err(|_| anyhow::anyhow!("cannot acquire Runner journal"))?;
-		// A missing stop proof is retryable. Supervision starts once even
-		// when admission must wait. A failed isolation probe stays final.
-		let _ = self
-			.verified
-			.get_or_try_init(|| async {
-				let commands = *self
-					.commands
-					.get_or_init(|| self.recover_commands().is_ok());
-				let image_source = self.resolve_image_source().await.is_ok();
-				let retired = self.recover_isolated().await;
-				let proven =
-					image_source && retired.is_ok() && self.prove_admission().await.is_ok();
-				let supervised = self
-					.supervised
-					.get_or_init(|| async {
-						let external = self.recover_external(proven).await.is_ok();
-						commands && external
-					})
-					.await;
-				if !*supervised || !proven {
-					tracing::error!(
-						image_source,
-						supervised = *supervised,
-						proven,
-						"Admission closed, continuing supervision"
-					);
+		// A missing stop proof is retryable. Supervision starts once per
+		// leadership epoch even when admission must wait. A failed isolation
+		// probe stays final for that epoch.
+		let already_verified = self.verified.lock().ok().and_then(|v| *v);
+		if already_verified.is_none() {
+			let commands = match self.commands.lock().ok().and_then(|v| *v) {
+				Some(val) => val,
+				None => {
+					let val = self.recover_commands().is_ok();
+					if let Ok(mut c) = self.commands.lock() {
+						*c = Some(val);
+					}
+					val
 				}
-				retired.map(|()| *supervised && proven)
-			})
-			.await;
+			};
+			let image_source = self.resolve_image_source().await.is_ok();
+			let retired = self.recover_isolated().await;
+			let proven = image_source && retired.is_ok() && self.prove_admission().await.is_ok();
+			let supervised = match self.supervised.lock().ok().and_then(|v| *v) {
+				Some(val) => val,
+				None => {
+					let external = self.recover_external(proven).await.is_ok();
+					let val = commands && external;
+					if let Ok(mut s) = self.supervised.lock() {
+						*s = Some(val);
+					}
+					val
+				}
+			};
+			if !supervised || !proven {
+				tracing::error!(
+					image_source,
+					supervised,
+					proven,
+					"Admission closed, continuing supervision"
+				);
+			}
+			if let Ok(()) = retired
+				&& let Ok(mut v) = self.verified.lock()
+			{
+				*v = Some(supervised && proven);
+			}
+		}
 		self.recover_finalized_allocations().await;
 		Ok(())
 	}
@@ -346,7 +384,7 @@ impl Controller {
 			return;
 		}
 		let recovery = async {
-			while self.verified.get().is_none() {
+			while !self.is_verified_set() {
 				if let Err(error) = self.initialize().await {
 					tracing::warn!(%error, "isolated recovery unavailable");
 				}
@@ -457,6 +495,7 @@ impl Controller {
 							return;
 						}
 						self.reset_index();
+						self.reset_recovery_state();
 						if let Err(err) = self.activate_leader().await {
 							tracing::warn!(%err, "runner leader activation failed");
 							return;

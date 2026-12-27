@@ -76,8 +76,11 @@ impl StoreMediaOpener {
 		Ok(())
 	}
 
-	async fn begin_access(&self) -> Result<crate::apps::identity::services::access::Access> {
-		let mut tx = self.store.pool.begin(&self.tenancy()?).await?;
+	async fn open_access(
+		&self,
+		opening: &native::Opening,
+	) -> Result<crate::apps::identity::services::access::Access> {
+		let mut tx = self.store.pool.open(opening, &self.tenancy()?).await?;
 		let subject: Option<String> = native::query_scalar(
 			&Query::select()
 				.column(Alias::new("root_subject"))
@@ -91,7 +94,8 @@ impl StoreMediaOpener {
 		let subject = subject.ok_or(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotGranted,
 		))?;
-		crate::apps::identity::services::access::Access::begin_subject(
+		crate::apps::identity::services::access::Access::open_subject(
+			opening,
 			&self.store,
 			&self.tenant,
 			&subject,
@@ -479,10 +483,11 @@ impl MediaOpener for StoreMediaOpener {
 							aidash_domain::ForbiddenReason::LocalRunOnly,
 						));
 					}
-					let mut access = crate::database::native::Open::with(outside, async || {
-						self.begin_access().await
-					})
-					.await?;
+					let mut access =
+						crate::database::native::Open::with(outside, async |opening| {
+							self.open_access(&opening).await
+						})
+						.await?;
 					let out: Result<()> = async {
 						use aidash_domain::media::PageImageOrigin;
 						match &page.origin {
@@ -590,10 +595,11 @@ impl MediaOpener for StoreMediaOpener {
 							aidash_domain::ForbiddenReason::LocalRunOnly,
 						));
 					}
-					let mut access = crate::database::native::Open::with(outside, async || {
-						self.begin_access().await
-					})
-					.await?;
+					let mut access =
+						crate::database::native::Open::with(outside, async |opening| {
+							self.open_access(&opening).await
+						})
+						.await?;
 					let out: Result<()> = async {
 						if !crate::apps::drives::repository::source_visible(
 							&mut access,
@@ -658,10 +664,11 @@ impl MediaOpener for StoreMediaOpener {
 					}
 				}
 				ModelMedia::ThreadAttachment(att) => {
-					let mut access = crate::database::native::Open::with(outside, async || {
-						self.begin_access().await
-					})
-					.await?;
+					let mut access =
+						crate::database::native::Open::with(outside, async |opening| {
+							self.open_access(&opening).await
+						})
+						.await?;
 					let out: Result<()> = async {
 						let resource = access.thread(self.run.thread_id).await?;
 						access.require(&resource, "thread.read").await?;
@@ -709,8 +716,8 @@ impl MediaOpener for StoreMediaOpener {
 				attachment_id,
 				message_id,
 			} => {
-				let mut access = crate::database::native::Open::with(outside, async || {
-					self.begin_access().await
+				let mut access = crate::database::native::Open::with(outside, async |opening| {
+					self.open_access(&opening).await
 				})
 				.await?;
 				let out: Result<()> = async {
@@ -779,8 +786,8 @@ impl MediaOpener for StoreMediaOpener {
 					}
 					return Ok(());
 				}
-				let mut access = crate::database::native::Open::with(outside, async || {
-					self.begin_access().await
+				let mut access = crate::database::native::Open::with(outside, async |opening| {
+					self.open_access(&opening).await
 				})
 				.await?;
 				let out: Result<()> = async {

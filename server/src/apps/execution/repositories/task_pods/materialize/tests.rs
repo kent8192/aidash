@@ -16,6 +16,7 @@ use crate::apps::execution::{
 	models::task_pods::TaskLayerCommand,
 	test_database::{DatabaseFixture, database},
 };
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use aidash_application::{ports::blob_store::BlobStore, scratch::space_base::TaskPlacement};
 use aidash_domain::{

@@ -72,6 +72,26 @@ already lent to the writer.
 | Raw spawns and database APIs without tokens cannot bypass the scope.                 | Restrict spawn and owner sites statically and count held transactions at the common backend.                                                                         |
 | Every response body stays inside the borrow.                                         | Check stream adapters and test delayed consumption and cancellation. Rust checks a lifetime encoded in a stream type but cannot detect an adapter that detaches I/O. |
 
+### Which functions open a transaction
+
+No public function opens a transaction without the token. A function that
+opens one for its caller takes `Opening`, which exists only while the token is
+lent, or returns `Open<'o, _>`, which keeps the token until the transaction
+ends. `Opening` carries no lifetime, because a future that carries one is not
+`Send` ([rust-lang/rust#100013](https://github.com/rust-lang/rust/issues/100013)).
+The compiler therefore does not refuse code that stores or returns it; review
+does.
+
+The owners that open beside a transaction their task already holds have names
+of their own (`begin_audit`, `begin_under_lease`, `begin_in_cell`, `beside`)
+and are listed in `scripts/task_isolation_allowlist.json`. Test fixtures open
+without a token only in debug builds, and `fixture-openers` keeps production
+code off them.
+
+The token covers transactions, providers, Runners, tools and calls to other
+Nodes. It does not cover object storage; `held-blob-io` lists the reads and
+writes that still run under a transaction (#2267).
+
 ## Finish the transaction before calling out
 
 Keep a non-optional `Transaction` in `Access`. Its policy and credential

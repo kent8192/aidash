@@ -1,5 +1,6 @@
 //! A real Run, Tool dispatch and authenticated HumanRequest answer in one Cell.
 use super::*;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::{
 	authorization::{
 		execution::Step,

@@ -192,10 +192,10 @@ pub async fn history_post(
 	request: Request,
 	Json(payload): Json<Value>,
 ) -> ViewResult<Response> {
-	let result = async {
+	let result = run_outside(async |outside| {
 		let claims = claims_of(&request, id)?;
-		acp_control::append_history(&runtime, &claims, payload).await
-	}
+		acp_control::append_history(outside, &runtime, &claims, payload).await
+	})
 	.await;
 	crate::http::json(result).map(|r| r.with_header("Cache-Control", "no-store"))
 }
@@ -211,10 +211,10 @@ pub async fn permission_post(
 	request: Request,
 	Json(input): Json<PermissionAskInput>,
 ) -> ViewResult<Response> {
-	let result = async {
+	let result = run_outside(async |outside| {
 		let claims = claims_of(&request, id)?;
-		acp_control::request_permission(&runtime, &claims, permission_id, input).await
-	}
+		acp_control::request_permission(outside, &runtime, &claims, permission_id, input).await
+	})
 	.await;
 	match result {
 		Ok(Some(answer)) => crate::http::json(Ok(json!({ "answer": answer })))
@@ -238,10 +238,10 @@ pub async fn auth_challenge_post(
 	request: Request,
 	Json(challenge): Json<Challenge>,
 ) -> ViewResult<Response> {
-	let result = async {
+	let result = run_outside(async |outside| {
 		let claims = claims_of(&request, id)?;
-		acp_control::publish_sign_in_challenge(&runtime, &claims, challenge).await
-	}
+		acp_control::publish_sign_in_challenge(outside, &runtime, &claims, challenge).await
+	})
 	.await;
 	crate::http::json(result).map(|r| r.with_header("Cache-Control", "no-store"))
 }
@@ -256,10 +256,10 @@ pub async fn auth_callback_get(
 	Path(id): Path<Uuid>,
 	request: Request,
 ) -> ViewResult<Response> {
-	let result = async {
+	let result = run_outside(async |outside| {
 		let claims = claims_of(&request, id)?;
-		acp_control::poll_sign_in_callback(&runtime, &claims).await
-	}
+		acp_control::poll_sign_in_callback(outside, &runtime, &claims).await
+	})
 	.await;
 	match result {
 		Ok(Some(url)) => crate::http::json(Ok(json!({ "callback_url": url })))
@@ -282,10 +282,10 @@ pub async fn complete_post(
 	request: Request,
 	Json(payload): Json<Value>,
 ) -> ViewResult<Response> {
-	let result = async {
+	let result = run_outside(async |outside| {
 		let claims = claims_of(&request, id)?;
-		acp_control::complete_job(&runtime, &claims, payload).await
-	}
+		acp_control::complete_job(outside, &runtime, &claims, payload).await
+	})
 	.await;
 	crate::http::json(result).map(|r| r.with_header("Cache-Control", "no-store"))
 }

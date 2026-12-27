@@ -7,6 +7,7 @@ use super::{
 	deletion::{self, Collection, Marked},
 	staging::{self, OwnerTable, Planned, Purpose, Reservations, StagingError, SurvivingOwner},
 };
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use crate::{
 	apps::execution::{

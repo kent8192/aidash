@@ -2,7 +2,7 @@
 use super::{Operation, external_agent_observations as observations};
 use crate::apps::execution::capabilities::{
 	serializers::contracts::Area as NativeArea,
-	services::{operations, service, sessions},
+	services::{service, sessions},
 };
 use crate::apps::execution::{
 	repositories::{external_agent_profiles, work_queue_signals},
@@ -26,10 +26,7 @@ use aidash_domain::{
 	Run,
 	capabilities::{
 		CoreCapabilities,
-		operations::{
-			MountedFile,
-			reconciliation::{Area, Limits, Snapshot},
-		},
+		operations::reconciliation::{Area, Limits, Snapshot},
 	},
 };
 use async_trait::async_trait;
@@ -52,6 +49,20 @@ struct Scope<'a> {
 	external_agent_wakes: external_agent_profiles::CardWakes,
 }
 impl Scope<'_> {
+	fn timeout_ceiling(&self, kind: &str) -> Option<u64> {
+		self.run
+			.as_ref()?
+			.context
+			.binding_snapshot
+			.as_ref()?
+			.operation(kind)
+			.ok()?
+			.narrow
+			.limits
+			.get("timeout_seconds")
+			.copied()
+	}
+
 	/// The account this Operation's person uses for `harness`.
 	fn external_agent_profile(
 		&self,
@@ -485,18 +496,20 @@ impl OperationReconciliationRepository for Repository<'_> {
 	}
 	async fn direct_control_pending_permissions(
 		&self,
+		outside: &mut OutsideTx,
 		snapshot: &Snapshot,
 		job_id: Uuid,
 	) -> Result<Vec<DirectAcpPermission>> {
 		let Some(profile) = snapshot_profile(snapshot) else {
 			return Ok(Vec::new());
 		};
-		acp_control::pending_permissions(self.store, &profile, job_id)
+		acp_control::pending_permissions(outside, self.store, &profile, job_id)
 			.await
 			.map_err(Into::into)
 	}
 	async fn direct_control_answer_permission(
 		&self,
+		outside: &mut OutsideTx,
 		snapshot: &Snapshot,
 		job_id: Uuid,
 		permission_id: &str,
@@ -505,19 +518,20 @@ impl OperationReconciliationRepository for Repository<'_> {
 		let Some(profile) = snapshot_profile(snapshot) else {
 			return Ok(false);
 		};
-		acp_control::answer_permission(self.store, &profile, job_id, permission_id, answer)
+		acp_control::answer_permission(outside, self.store, &profile, job_id, permission_id, answer)
 			.await
 			.map_err(Into::into)
 	}
 	async fn direct_control_sign_in_challenge(
 		&self,
+		outside: &mut OutsideTx,
 		snapshot: &Snapshot,
 		job_id: Uuid,
 	) -> Result<Option<Result<Value>>> {
 		let Some(profile) = snapshot_profile(snapshot) else {
 			return Ok(None);
 		};
-		let Some(outcome) = acp_control::sign_in_challenge(self.store, &profile, job_id)
+		let Some(outcome) = acp_control::sign_in_challenge(outside, self.store, &profile, job_id)
 			.await
 			.map_err(aidash_application::Error::from)?
 		else {
@@ -530,21 +544,27 @@ impl OperationReconciliationRepository for Repository<'_> {
 	}
 	async fn direct_control_completion(
 		&self,
+		outside: &mut OutsideTx,
 		snapshot: &Snapshot,
 		job_id: Uuid,
 	) -> Result<Option<Value>> {
 		let Some(profile) = snapshot_profile(snapshot) else {
 			return Ok(None);
 		};
-		acp_control::completion(self.store, &profile, job_id)
+		acp_control::completion(outside, self.store, &profile, job_id)
 			.await
 			.map_err(Into::into)
 	}
-	async fn direct_control_finish(&self, snapshot: &Snapshot, job_id: Uuid) -> Result<()> {
+	async fn direct_control_finish(
+		&self,
+		outside: &mut OutsideTx,
+		snapshot: &Snapshot,
+		job_id: Uuid,
+	) -> Result<()> {
 		let Some(profile) = snapshot_profile(snapshot) else {
 			return Ok(());
 		};
-		acp_control::finish_job(self.store, &profile, job_id)
+		acp_control::finish_job(outside, self.store, &profile, job_id)
 			.await
 			.map_err(Into::into)
 	}
@@ -616,19 +636,6 @@ impl OperationReconciliationScope for Scope<'_> {
 			ToolCallApproval::Pending { .. } => PermissionVerdict::Pending,
 			ToolCallApproval::Refused(_) => PermissionVerdict::Reject,
 		})
-	}
-	fn timeout_ceiling(&self, kind: &str) -> Option<u64> {
-		self.run
-			.as_ref()?
-			.context
-			.binding_snapshot
-			.as_ref()?
-			.operation(kind)
-			.ok()?
-			.narrow
-			.limits
-			.get("timeout_seconds")
-			.copied()
 	}
 	fn limits(&self) -> Limits {
 		let profile = &self.store.capabilities.0;
@@ -796,20 +803,6 @@ impl OperationReconciliationScope for Scope<'_> {
 			self.external_agent_phase = Some(current);
 		}
 		Ok(())
-	}
-	async fn dispatch_files(&mut self, _operation: &Snapshot) -> Result<Vec<MountedFile>> {
-		let run = self.run.as_ref().expect("reconciliation scope loaded").id;
-		operations::request_files(self.access, run)
-			.await
-			.map(|files| files.into_iter().map(Into::into).collect())
-			.map_err(Into::into)
-	}
-	async fn read_chunk(&mut self, file: &MountedFile, offset: u64) -> Result<Vec<u8>> {
-		self.store
-			.capabilities
-			.read_chunk(self.access, &file.clone().into(), offset)
-			.await
-			.map_err(Into::into)
 	}
 	async fn record_external_agent_history(
 		&mut self,

@@ -124,6 +124,7 @@ pub trait PatchClaims: Send + Sync {
 	/// have recorded another.
 	async fn record_volume(
 		&self,
+		outside: &mut crate::OutsideTx,
 		key: Uuid,
 		digest: &str,
 		claim: Uuid,

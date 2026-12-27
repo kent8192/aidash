@@ -4,6 +4,7 @@
 use super::fixture::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::apps::knowledge::repositories::{access::Lease, units};
+use crate::database::fixture::PoolFixture as _;
 use crate::database::native;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::context::{ContextEvent, HistoryEntry};

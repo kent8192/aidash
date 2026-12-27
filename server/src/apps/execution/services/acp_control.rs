@@ -354,7 +354,7 @@ async fn put_raw_blob(
 	let scope = TenancyScope::tenant(tenant)?;
 	store
 		.pool
-		.atomic(&scope, async |tx| {
+		.atomic_with(outside, &scope, async |tx| {
 			use reinhardt::query::{
 				Alias, Expr, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
 			};
@@ -411,6 +411,7 @@ async fn put_raw_blob(
 }
 
 async fn release_acp_blob_refs(
+	outside: &mut OutsideTx,
 	store: &Store,
 	tenant: &str,
 	holder_kind: &str,
@@ -420,7 +421,7 @@ async fn release_acp_blob_refs(
 	let scope = TenancyScope::tenant(tenant)?;
 	store
 		.pool
-		.atomic(&scope, async |tx| {
+		.atomic_with(outside, &scope, async |tx| {
 			use reinhardt::query::{
 				Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 			};
@@ -443,18 +444,19 @@ async fn release_acp_blob_refs(
 }
 
 async fn release_acp_job_refs(
+	outside: &mut OutsideTx,
 	store: &Store,
 	tenant: &str,
 	profile_scope: &str,
 	job_id: Uuid,
 ) -> Result<()> {
 	let manifest_owner = format!("{profile_scope}:{job_id}");
-	release_acp_blob_refs(store, tenant, "acp_manifest", &manifest_owner, None).await?;
+	release_acp_blob_refs(outside, store, tenant, "acp_manifest", &manifest_owner, None).await?;
 	let scope = TenancyScope::tenant(tenant)?;
 	let job_prefix = format!("{job_id}/%");
 	store
 		.pool
-		.atomic(&scope, async |tx| {
+		.atomic_with(outside, &scope, async |tx| {
 			use reinhardt::query::{
 				Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 			};
@@ -670,12 +672,17 @@ pub(crate) async fn prepare_job(
 
 /// Remove a settled or cancelled direct-control job from PostgreSQL and release
 /// any remaining profile checkout lease it held.
-pub(crate) async fn finish_job(store: &Store, profile: &AcpProfileKey, job_id: Uuid) -> Result<()> {
+pub(crate) async fn finish_job(
+	outside: &mut OutsideTx,
+	store: &Store,
+	profile: &AcpProfileKey,
+	job_id: Uuid,
+) -> Result<()> {
 	let now = Utc::now();
 	let scope = TenancyScope::tenant(&profile.tenant)?;
 	store
 		.control_pool
-		.scoped(&scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			external_agent_profiles::mutate_profile_state(tx.as_mut(), profile, now, |state, _| {
 				state.direct_control_jobs.remove(&job_id);
 				if state
@@ -691,7 +698,7 @@ pub(crate) async fn finish_job(store: &Store, profile: &AcpProfileKey, job_id: U
 		})
 		.await?;
 	drop_local(job_id);
-	release_acp_job_refs(store, &profile.tenant, &profile.scope_key(), job_id).await?;
+	release_acp_job_refs(outside, store, &profile.tenant, &profile.scope_key(), job_id).await?;
 	Ok(())
 }
 
@@ -847,6 +854,7 @@ pub(crate) async fn put_profile(
 	// Release references to superseded profile bundles only after the new
 	// generation is durably committed in PostgreSQL.
 	release_acp_blob_refs(
+		outside,
 		&runtime.store,
 		&claims.tenant,
 		"acp_profile",
@@ -951,6 +959,7 @@ pub(crate) async fn put_session(
 		.await?;
 	// Release references to superseded copies for this owner and any evicted session archives.
 	release_acp_blob_refs(
+		outside,
 		&runtime.store,
 		&claims.tenant,
 		"acp_session",
@@ -960,6 +969,7 @@ pub(crate) async fn put_session(
 	.await?;
 	for evicted in evicted_owners {
 		release_acp_blob_refs(
+			outside,
 			&runtime.store,
 			&claims.tenant,
 			"acp_session",
@@ -1084,6 +1094,7 @@ async fn read_blob(
 }
 
 pub(crate) async fn append_history(
+	outside: &mut OutsideTx,
 	runtime: &Federation,
 	claims: &AcpOperationClaims,
 	payload: Value,
@@ -1098,7 +1109,7 @@ pub(crate) async fn append_history(
 		runtime
 			.store
 			.control_pool
-			.scoped(&scope, async |tx| {
+			.scoped_with(outside, &scope, async |tx| {
 				external_agent_history::append_streamed(
 					tx,
 					&claims.tenant,
@@ -1117,6 +1128,7 @@ pub(crate) async fn append_history(
 /// once answered, or `None` after a bounded poll slice so callers re-poll
 /// without holding long-lived HTTP connections open across proxies.
 pub(crate) async fn request_permission(
+	outside: &mut OutsideTx,
 	runtime: &Federation,
 	claims: &AcpOperationClaims,
 	permission_id: String,
@@ -1131,7 +1143,7 @@ pub(crate) async fn request_permission(
 	let existing = runtime
 		.store
 		.control_pool
-		.scoped(&scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			external_agent_profiles::mutate_profile_state(tx.as_mut(), &profile, now, |state, _| {
 				let job = state
 					.direct_control_jobs
@@ -1171,7 +1183,7 @@ pub(crate) async fn request_permission(
 		let answer = runtime
 			.store
 			.control_pool
-			.scoped(&scope, async |tx| {
+			.scoped_with(outside, &scope, async |tx| {
 				external_agent_profiles::read_profile_state(tx.as_mut(), &profile, |state, _| {
 					Ok(state
 						.direct_control_jobs
@@ -1191,6 +1203,7 @@ pub(crate) async fn request_permission(
 
 /// List unanswered permission requests raised directly by an ACP Pod.
 pub(crate) async fn pending_permissions(
+	outside: &mut OutsideTx,
 	store: &Store,
 	profile: &AcpProfileKey,
 	job_id: Uuid,
@@ -1198,7 +1211,7 @@ pub(crate) async fn pending_permissions(
 	let scope = TenancyScope::tenant(&profile.tenant)?;
 	let list = store
 		.control_pool
-		.scoped(&scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			external_agent_profiles::read_profile_state(tx.as_mut(), profile, |state, _| {
 				Ok(state
 					.direct_control_jobs
@@ -1227,6 +1240,7 @@ pub(crate) async fn pending_permissions(
 /// Answer a pending permission request raised directly by an ACP Pod. Returns
 /// `Ok(true)` if the job was registered for direct control, `Ok(false)` if not.
 pub(crate) async fn answer_permission(
+	outside: &mut OutsideTx,
 	store: &Store,
 	profile: &AcpProfileKey,
 	job_id: Uuid,
@@ -1240,7 +1254,7 @@ pub(crate) async fn answer_permission(
 	let scope = TenancyScope::tenant(&profile.tenant)?;
 	let handled = store
 		.control_pool
-		.scoped(&scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			external_agent_profiles::mutate_profile_state(tx.as_mut(), profile, now, |state, _| {
 				let Some(job) = state.direct_control_jobs.get_mut(&job_id) else {
 					return Ok(false);
@@ -1264,6 +1278,7 @@ pub(crate) async fn answer_permission(
 }
 
 pub(crate) async fn publish_sign_in_challenge(
+	outside: &mut OutsideTx,
 	runtime: &Federation,
 	claims: &AcpOperationClaims,
 	challenge: Challenge,
@@ -1275,7 +1290,7 @@ pub(crate) async fn publish_sign_in_challenge(
 	runtime
 		.store
 		.control_pool
-		.scoped(&scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			external_agent_profiles::mutate_profile_state(tx.as_mut(), &profile, now, |state, _| {
 				let job = state
 					.direct_control_jobs
@@ -1294,6 +1309,7 @@ pub(crate) async fn publish_sign_in_challenge(
 /// Read the latest sign-in OAuth challenge published directly by `aidash-acp`,
 /// if this job is registered for direct control.
 pub(crate) async fn sign_in_challenge(
+	outside: &mut OutsideTx,
 	store: &Store,
 	profile: &AcpProfileKey,
 	job_id: Uuid,
@@ -1301,7 +1317,7 @@ pub(crate) async fn sign_in_challenge(
 	let scope = TenancyScope::tenant(&profile.tenant)?;
 	let outcome = store
 		.control_pool
-		.scoped(&scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			external_agent_profiles::read_profile_state(tx.as_mut(), profile, |state, _| {
 				let Some(job) = state.direct_control_jobs.get(&job_id) else {
 					return Ok(None);
@@ -1326,6 +1342,7 @@ pub(crate) async fn sign_in_challenge(
 /// Deliver a validated OAuth loopback callback URL directly to the waiting ACP
 /// Pod if this job is registered for direct control.
 pub(crate) async fn deliver_sign_in_callback(
+	outside: &mut OutsideTx,
 	store: &Store,
 	profile: &AcpProfileKey,
 	job_id: Uuid,
@@ -1335,7 +1352,7 @@ pub(crate) async fn deliver_sign_in_callback(
 	let scope = TenancyScope::tenant(&profile.tenant)?;
 	let outcome = store
 		.control_pool
-		.scoped(&scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			external_agent_profiles::mutate_profile_state(tx.as_mut(), profile, now, |state, _| {
 				let Some(job) = state.direct_control_jobs.get_mut(&job_id) else {
 					return Ok(None);
@@ -1367,6 +1384,7 @@ pub(crate) async fn deliver_sign_in_callback(
 }
 
 pub(crate) async fn poll_sign_in_callback(
+	outside: &mut OutsideTx,
 	runtime: &Federation,
 	claims: &AcpOperationClaims,
 ) -> Result<Option<String>> {
@@ -1379,7 +1397,7 @@ pub(crate) async fn poll_sign_in_callback(
 		let taken = runtime
 			.store
 			.control_pool
-			.scoped(&scope, async |tx| {
+			.scoped_with(outside, &scope, async |tx| {
 				external_agent_profiles::mutate_profile_state(
 					tx.as_mut(),
 					&profile,
@@ -1414,6 +1432,7 @@ pub(crate) async fn poll_sign_in_callback(
 }
 
 pub(crate) async fn complete_job(
+	outside: &mut OutsideTx,
 	runtime: &Federation,
 	claims: &AcpOperationClaims,
 	payload: Value,
@@ -1427,7 +1446,7 @@ pub(crate) async fn complete_job(
 	runtime
 		.store
 		.control_pool
-		.scoped(&scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			external_agent_profiles::mutate_profile_state(tx.as_mut(), &profile, now, |state, _| {
 				let job = state
 					.direct_control_jobs
@@ -1454,6 +1473,7 @@ pub(crate) async fn complete_job(
 /// Read the committed completion payload of a direct-control ACP job from
 /// PostgreSQL.
 pub(crate) async fn completion(
+	outside: &mut OutsideTx,
 	store: &Store,
 	profile: &AcpProfileKey,
 	job_id: Uuid,
@@ -1461,7 +1481,7 @@ pub(crate) async fn completion(
 	let scope = TenancyScope::tenant(&profile.tenant)?;
 	let payload = store
 		.control_pool
-		.scoped(&scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			external_agent_profiles::read_profile_state(tx.as_mut(), profile, |state, _| {
 				Ok(state
 					.direct_control_jobs

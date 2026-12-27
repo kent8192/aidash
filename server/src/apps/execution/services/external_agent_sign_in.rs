@@ -102,9 +102,13 @@ async fn fetch_challenge(
 	profile: &AcpProfileKey,
 	facts: &ExternalAgentSignInFacts,
 ) -> Result<Challenge> {
-	if let Some(direct) =
-		super::acp_control::sign_in_challenge(&runtime.store, profile, facts.external_agent_job)
-			.await?
+	if let Some(direct) = super::acp_control::sign_in_challenge(
+		outside,
+		&runtime.store,
+		profile,
+		facts.external_agent_job,
+	)
+	.await?
 	{
 		let challenge = direct?;
 		validate_challenge(facts.harness, &challenge)
@@ -150,6 +154,7 @@ pub(crate) async fn deliver_callback(
 	let challenge = fetch_challenge(outside, runtime, &profile, &facts).await?;
 	validate_callback_url(&challenge, &input.callback_url)?;
 	if let Some(direct) = super::acp_control::deliver_sign_in_callback(
+		outside,
 		&runtime.store,
 		&profile,
 		facts.external_agent_job,

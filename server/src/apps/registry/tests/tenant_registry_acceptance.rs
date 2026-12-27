@@ -15,6 +15,7 @@ use aidash_domain::agent_plugin::{self, AgentPluginRef, PLUGIN_SCHEMA, PluginFil
 use aidash_domain::identity::tenancy::{ADMINISTRATORS, MEMBERS, initial_policy};
 use aidash_domain::policy::{Policy, ResourceSelector, Subject, SubjectKind, SubjectSelector};
 use aidash_domain::tenancy::TenantName;
+use aidash_server::database::fixture::PoolFixture as _;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };

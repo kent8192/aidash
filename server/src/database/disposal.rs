@@ -1153,8 +1153,8 @@ impl Drop for OwnerGuard {
 	}
 }
 
-pub(super) async fn scope<T>(slot: Slot, work: impl AsyncFnOnce() -> T) -> T {
-	ACTIVE_SLOT.scope(slot, work()).await
+pub(super) async fn scope<T>(slot: Slot, work: impl Future<Output = T>) -> T {
+	ACTIVE_SLOT.scope(slot, work).await
 }
 
 pub(super) fn has_slot() -> bool {
@@ -1527,6 +1527,7 @@ mod test_pki;
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::database::fixture::PoolFixture as _;
 	use crate::database::{dispatch_provider, run_owner, run_root};
 	use futures_util::FutureExt;
 	use std::panic::AssertUnwindSafe;
@@ -1545,7 +1546,7 @@ mod tests {
 		let mut pending_a = run_owner(run_root(async |outside| {
 			let fence = outside.disposal_fence("tx A");
 			let slot = Arc::new(Mutex::new(Some(fence)));
-			let mut pending = scope(slot, async || {
+			let mut pending = scope(slot, async {
 				take_slot(backend).expect("slot must hold A's fence")
 			})
 			.await;
@@ -1568,7 +1569,7 @@ mod tests {
 			let _pending_b = run_root(async |outside| {
 				let fence = outside.disposal_fence("held B rollback");
 				let slot = Arc::new(Mutex::new(Some(fence)));
-				let mut pending = scope(slot, async || {
+				let mut pending = scope(slot, async {
 					take_slot(backend).expect("slot must hold B's fence")
 				})
 				.await;
@@ -1635,7 +1636,7 @@ mod tests {
 				let slot = Arc::new(Mutex::new(Some(
 					outside.disposal_fence("preflight and main"),
 				)));
-				scope(slot, async || {
+				scope(slot, async {
 					let mut preflight = take_slot(first).expect("the first takes the fence");
 					preflight.register_before_terminal();
 					preflight.confirm();

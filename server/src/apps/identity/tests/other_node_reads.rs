@@ -7,6 +7,7 @@
 //! without asking the second Node: its silence or its deletion hides nothing.
 //! Delegation and admission still reach that Node.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use common::upstream_fixtures;
 use futures_util::{FutureExt, future::BoxFuture};

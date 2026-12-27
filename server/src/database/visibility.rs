@@ -532,7 +532,7 @@ async fn read(
 	outside: &mut aidash_application::OutsideTx,
 	pool: &crate::database::native::Pool,
 ) -> Result<i64> {
-	crate::database::native::with_disposal_fence(outside, "a visibility check", async || {
+	crate::database::native::with_disposal_fence(outside, "a visibility check", async |_| {
 		let mut tx = match pool.connection().begin().await {
 			Ok(tx) => tx,
 			Err(error) => {
@@ -555,6 +555,7 @@ async fn read(
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::fixture::PoolFixture as _;
 	use crate::database::{run_owner, run_root};
 	use aidash_application::{
 		task_group::{ExpectedVisibilityEpoch, spawn_isolated_with_epoch},

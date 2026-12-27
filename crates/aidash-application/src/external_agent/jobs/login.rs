@@ -105,7 +105,7 @@ impl Login {
 		if let Some(signed_in) = self.completed {
 			acknowledge(outside, runner, self.job_id).await?;
 			let _ = repository
-				.direct_control_finish(snapshot, self.job_id)
+				.direct_control_finish(outside, snapshot, self.job_id)
 				.await;
 			return in_scope(repository, outside, snapshot, move |scope, _| {
 				Box::pin(async move {
@@ -178,7 +178,7 @@ impl Login {
 		if matches!(observed.state, State::Completed | State::Uncertain)
 			&& observed.reply.is_none()
 			&& let Some(payload) = repository
-				.direct_control_completion(snapshot, self.job_id)
+				.direct_control_completion(outside, snapshot, self.job_id)
 				.await?
 		{
 			merge_direct_control_completion(&mut observed, payload)?;
@@ -206,7 +206,7 @@ impl Login {
 			let harness: Harness = serde_json::from_value(expected.input["job"]["harness"].clone())
 				.map_err(|_| Error::Invalid("invalid External Agent selection".into()))?;
 			let challenge = if let Some(direct) = repository
-				.direct_control_sign_in_challenge(snapshot, self.job_id)
+				.direct_control_sign_in_challenge(outside, snapshot, self.job_id)
 				.await?
 			{
 				direct.ok()

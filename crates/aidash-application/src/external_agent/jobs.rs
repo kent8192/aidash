@@ -1074,7 +1074,9 @@ pub(crate) async fn reconcile(
 			let mut observation = verify_observation(id, observed)?;
 			if matches!(observation.state, State::Completed | State::Uncertain)
 				&& observation.reply.is_none()
-				&& let Some(payload) = repository.direct_control_completion(snapshot, id).await?
+				&& let Some(payload) = repository
+					.direct_control_completion(outside, snapshot, id)
+					.await?
 			{
 				merge_direct_control_completion(&mut observation, payload)?;
 			}
@@ -1162,7 +1164,7 @@ pub(crate) async fn reconcile(
 					if !cancelling {
 						let mut pending = observation.permissions;
 						for direct in repository
-							.direct_control_pending_permissions(snapshot, id)
+							.direct_control_pending_permissions(outside, snapshot, id)
 							.await?
 						{
 							if !pending.iter().any(|existing| existing.id == direct.id) {
@@ -1502,7 +1504,7 @@ pub(crate) async fn reconcile(
 			})
 			.await?;
 			if observation.state.settled() {
-				let _ = repository.direct_control_finish(snapshot, id).await;
+				let _ = repository.direct_control_finish(outside, snapshot, id).await;
 			}
 			Ok(())
 		}
@@ -1574,7 +1576,7 @@ async fn answer_permissions(
 			PermissionVerdict::Pending => continue,
 		};
 		if repository
-			.direct_control_answer_permission(snapshot, expected.id, &item.id, answer_str)
+			.direct_control_answer_permission(outside, snapshot, expected.id, &item.id, answer_str)
 			.await?
 		{
 			continue;

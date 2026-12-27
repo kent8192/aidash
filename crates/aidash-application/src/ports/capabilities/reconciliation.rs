@@ -5,7 +5,6 @@ use aidash_domain::{
 	capabilities::{
 		CoreCapabilities,
 		operations::{
-			MountedFile,
 			reconciliation::{Area, Limits, Snapshot},
 			runner::HealthProfile,
 		},
@@ -177,6 +176,7 @@ pub trait OperationReconciliationRepository: Send + Sync {
 	/// List unanswered permission requests raised directly by a live ACP Pod.
 	async fn direct_control_pending_permissions(
 		&self,
+		_outside: &mut OutsideTx,
 		_snapshot: &Snapshot,
 		_job_id: Uuid,
 	) -> Result<Vec<DirectAcpPermission>> {
@@ -186,6 +186,7 @@ pub trait OperationReconciliationRepository: Send + Sync {
 	/// handled directly without calling the Runner.
 	async fn direct_control_answer_permission(
 		&self,
+		_outside: &mut OutsideTx,
 		_snapshot: &Snapshot,
 		_job_id: Uuid,
 		_permission_id: &str,
@@ -196,6 +197,7 @@ pub trait OperationReconciliationRepository: Send + Sync {
 	/// Read a sign-in challenge published directly by an ACP Pod, if registered.
 	async fn direct_control_sign_in_challenge(
 		&self,
+		_outside: &mut OutsideTx,
 		_snapshot: &Snapshot,
 		_job_id: Uuid,
 	) -> Result<Option<Result<Value>>> {
@@ -204,13 +206,19 @@ pub trait OperationReconciliationRepository: Send + Sync {
 	/// Read the committed completion payload posted directly by an ACP Pod.
 	async fn direct_control_completion(
 		&self,
+		_outside: &mut OutsideTx,
 		_snapshot: &Snapshot,
 		_job_id: Uuid,
 	) -> Result<Option<Value>> {
 		Ok(None)
 	}
 	/// Clean up direct-control job state and release any held profile lease.
-	async fn direct_control_finish(&self, _snapshot: &Snapshot, _job_id: Uuid) -> Result<()> {
+	async fn direct_control_finish(
+		&self,
+		_outside: &mut OutsideTx,
+		_snapshot: &Snapshot,
+		_job_id: Uuid,
+	) -> Result<()> {
 		Ok(())
 	}
 }
@@ -284,7 +292,6 @@ pub enum SignInEnd {
 #[async_trait]
 pub trait OperationReconciliationScope: Send {
 	fn limits(&self) -> Limits;
-	fn timeout_ceiling(&self, kind: &str) -> Option<u64>;
 	async fn load(&mut self, id: Uuid, run: Uuid) -> Result<Loaded>;
 	async fn configuration(&mut self) -> Result<CoreCapabilities>;
 	async fn require_builtin(&mut self, kind: &str) -> Result<()>;
@@ -303,8 +310,6 @@ pub trait OperationReconciliationScope: Send {
 	}
 	async fn set_area(&mut self, state: &str) -> Result<()>;
 	async fn persist(&mut self, operation: &Snapshot) -> Result<()>;
-	async fn dispatch_files(&mut self, operation: &Snapshot) -> Result<Vec<MountedFile>>;
-	async fn read_chunk(&mut self, file: &MountedFile, offset: u64) -> Result<Vec<u8>>;
 	async fn event(&mut self, data: Value) -> Result<()>;
 	async fn record_external_agent_history(
 		&mut self,

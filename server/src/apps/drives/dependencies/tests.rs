@@ -1,5 +1,6 @@
 //! Deterministic publication interleavings on the real temporal manifest.
 use super::*;
+use crate::database::fixture::AccessFixture as _;
 use crate::database::test_root;
 use crate::{
 	apps::{drives::tools, execution::test_database},
@@ -811,7 +812,7 @@ async fn a_recorded_drive_copy_is_withheld_once_its_file_cannot_be_read(
 	let retry = async || {
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
-				let access = crate::database::native::Open::with(outside, async || {
+				let access = crate::database::native::Open::with(outside, async |_opening| {
 					Access::begin(&fixture.store, &fixture.identity).await
 				})
 				.await?;
