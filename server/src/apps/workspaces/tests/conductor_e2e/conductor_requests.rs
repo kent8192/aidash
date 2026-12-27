@@ -4018,7 +4018,7 @@ async fn image_hold_waits_for_active_sibling_external_operation_before_releasing
 	};
 	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
-	script.conductor = VecDeque::from([
+	script.conductor = replies([
 		call("goal_propose", json!({"goal":"Process queue at limit 1."})),
 		call("topology_apply", json!({"document":team.to_string()})),
 		call(
@@ -4068,7 +4068,7 @@ async fn image_hold_waits_for_active_sibling_external_operation_before_releasing
 	let gate = pending_human_request_matching(&s, "Set concurrency limit to 1?")
 		.await
 		.unwrap();
-	answer_human(&s, &gate, "Proceed at limit 1.").await;
+	answer_human(&s, gate, "Proceed at limit 1.").await;
 
 	let readers = || async {
 		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
@@ -4642,7 +4642,7 @@ async fn image_hold_durably_fences_due_waiting_sibling_before_and_after_slot_rel
 	};
 	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
-	script.conductor = VecDeque::from([
+	script.conductor = replies([
 		call("goal_propose", json!({"goal":"Process queue at limit 1."})),
 		call("topology_apply", json!({"document":team.to_string()})),
 		call(
@@ -4692,7 +4692,7 @@ async fn image_hold_durably_fences_due_waiting_sibling_before_and_after_slot_rel
 	let gate = pending_human_request_matching(&s, "Set concurrency limit to 1?")
 		.await
 		.unwrap();
-	answer_human(&s, &gate, "Proceed at limit 1.").await;
+	answer_human(&s, gate, "Proceed at limit 1.").await;
 
 	let readers = || async {
 		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
@@ -6519,18 +6519,16 @@ fn three_seat_recovery_topology(extra_reqs: Vec<Value>) -> Value {
 }
 
 async fn seed_saved_layer(s: &Scenario, task_id: Uuid, files: BTreeMap<String, Vec<u8>>) {
-	aidash_server::database::provider_io::run_owner(
-		aidash_server::database::provider_io::run_root(async |outside| {
-			testing::seed_saved_task_layer(outside, &s.runtime.store, "acme", task_id, files).await
-		}),
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		testing::seed_saved_task_layer(outside, &s.runtime.store, "acme", task_id, files).await
+	}))
 	.await
 	.unwrap();
 }
 
 async fn seed_read_back(s: &Scenario, run_id: Uuid, rel_path: &str, content: &str) {
-	let ctx = aidash_server::database::provider_io::run_owner(
-		aidash_server::database::provider_io::run_root(async |outside| {
+	let ctx =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			testing::seed_read_back_event(
 				outside,
 				&s.runtime.store,
@@ -6540,10 +6538,9 @@ async fn seed_read_back(s: &Scenario, run_id: Uuid, rel_path: &str, content: &st
 				content,
 			)
 			.await
-		}),
-	)
-	.await
-	.unwrap();
+		}))
+		.await
+		.unwrap();
 	update_run_context(s, run_id, &ctx).await;
 }
 
