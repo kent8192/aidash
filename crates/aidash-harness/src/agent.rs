@@ -2211,11 +2211,6 @@ impl<'a> Executor<'a> {
 				draft.harness_failure = Some(reason.clone());
 				draft.outcome_reason = Some(reason.clone());
 			}
-			// A lost acknowledgement can leave the original answer only in
-			// the checkpoint. Adopt it before replacing the pending state.
-			if task.status == TaskStatus::Completed && run.context.final_completion.is_some() {
-				record_final_turn(run)?;
-			}
 			run.state = match task.status {
 				TaskStatus::Completed => RunState::Completed(TerminalState {}),
 				TaskStatus::Failed => RunState::Failed(TerminalState {}),
@@ -2338,7 +2333,7 @@ impl<'a> Executor<'a> {
 				{
 					Ok(message) => {
 						let failed = message.failed();
-						record_final_turn(run)?;
+						restore_final_turn(run)?;
 						run.context.final_completion = Some(Box::new(message));
 						run.context.goal_transcript = None;
 						run.state = if failed {
@@ -4367,14 +4362,11 @@ impl<'a> Executor<'a> {
 					&& run.state.tool()?.finalizing
 					&& let Some(completion) = run.context.final_completion.clone()
 				{
-					// The completion fence saves the draft before the first
-					// worker records the Model Turn in its in-memory Context.
-					restore_final_turn(run)?;
 					let abandon = run.state.tool()?.abandoning.iter().map(|task| task.id).collect::<Vec<_>>();
 					match home.complete(&run.completion_key(), &completion, &abandon).await {
 						Ok(message) => {
 							let impossible = message.failed();
-							record_final_turn(run)?;
+							restore_final_turn(run)?;
 							run.context.final_completion = Some(Box::new(message));
 							run.state = if impossible { RunState::Failed(TerminalState {}) } else { RunState::Completed(TerminalState {}) };
 							run.end_from_completion(None);
