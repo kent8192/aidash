@@ -59,6 +59,8 @@ type HeldResult = Arc<Mutex<Option<(String, Arc<Hold>)>>>;
 type Proofs = Arc<Mutex<HashMap<String, (String, String, bool)>>>;
 #[derive(Clone, Default)]
 pub struct Cluster {
+	pub cache_decision: Arc<Mutex<String>>,
+	pub cache_body: Arc<Mutex<Option<Vec<u8>>>>,
 	proofs: Proofs,
 	pods: Arc<Mutex<HashMap<String, Pod>>>,
 	claims: Arc<Mutex<HashMap<String, PersistentVolumeClaim>>>,
@@ -734,7 +736,7 @@ impl KubeTransport for Cluster {
 		{
 			files
 		} else if cmd == "/opt/aidash/aidash-node-guard --capabilities" {
-			json!({"protocol_version":"1.0.0","capabilities":["freeze","limits","read","terminate","v2_limits","v2_ready","node-cache"]})
+			json!({"protocol_version":"1.0.0","capabilities":["freeze","limits","read","terminate","v2_limits","v2_ready","node-cache","space-stream"]})
 		} else if cmd == "/opt/aidash/aidash-sandbox-tools --capabilities" {
 			json!({"protocol_version":"1.0.0","capabilities":["browser","render","overlay"]})
 		} else if cmd.contains("node-guard") {
@@ -1038,6 +1040,40 @@ impl KubeTransport for Cluster {
 			done.outcome = Outcome::Unknown("connection lost".into());
 		}
 		done
+	}
+	async fn exec_duplex(
+		&self,
+		r: Exec,
+		input: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+		stdout: mpsc::Sender<Bytes>,
+	) -> Execution {
+		use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+		assert!(
+			r.command
+				.ends_with(&["node-cache".into(), "space-stream".into()])
+		);
+		self.commands.lock().unwrap().push(r.command);
+		let mut reader = BufReader::new(input);
+		let mut header = String::new();
+		reader.read_line(&mut header).await.unwrap();
+		let request: Value = serde_json::from_str(&header).unwrap();
+		let mut manifest = vec![0; request["manifest_bytes"].as_u64().unwrap() as usize];
+		reader.read_exact(&mut manifest).await.unwrap();
+		use sha2::{Digest, Sha256};
+		assert_eq!(request["version"], hex::encode(Sha256::digest(&manifest)));
+		let decision = self.cache_decision.lock().unwrap().clone();
+		if !decision.is_empty() {
+			for chunk in decision.as_bytes().chunks(2) {
+				if stdout.send(Bytes::copy_from_slice(chunk)).await.is_err() {
+					break;
+				}
+			}
+		}
+		drop(stdout);
+		let mut body = Vec::new();
+		reader.read_to_end(&mut body).await.unwrap();
+		*self.cache_body.lock().unwrap() = Some(body);
+		output(vec![])
 	}
 	async fn exec_interactive(
 		&self,

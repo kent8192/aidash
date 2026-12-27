@@ -1957,6 +1957,7 @@ pub async fn list_duties(
 								access.tx.as_mut(),
 								&tenant,
 								duty.id,
+								duty_repo::TickHistory::Standalone,
 								tick_offset,
 								HISTORY_BATCH,
 							)
