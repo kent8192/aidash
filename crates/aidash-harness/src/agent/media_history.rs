@@ -420,6 +420,131 @@ pub(super) async fn replay(
 	})
 }
 
+/// Retain only lightweight remote handles and labels across a Plan refresh.
+/// The provider digest binds content and positions but not storage identity.
+pub(super) struct RetryMedia {
+	digest: String,
+	remote: Vec<RemotePart>,
+}
+
+struct RemotePart {
+	key: MediaKey,
+	start: usize,
+	label: String,
+	handle: Box<aidash_domain::media::MediaHandle>,
+}
+
+impl RetryMedia {
+	pub fn capture(request: &ModelRequest) -> Self {
+		let remote = request
+			.media_anchors
+			.iter()
+			.filter_map(|(&key, range)| {
+				let [ContentPart::Text(label), ContentPart::Handle(handle)] =
+					request.content_parts.get(range.clone())?
+				else {
+					return None;
+				};
+				matches!(
+					handle.source,
+					aidash_domain::media::MediaSource::RemoteAttachment { .. }
+				)
+				.then(|| RemotePart {
+					key,
+					start: range.start,
+					label: label.clone(),
+					handle: handle.clone(),
+				})
+			})
+			.collect();
+		Self {
+			digest: request.inference_digest(),
+			remote,
+		}
+	}
+
+	pub fn verify(
+		self,
+		mut request: ModelRequest,
+		selected: &Selection,
+		replay: &Replay,
+	) -> Result<ModelRequest> {
+		let refused = || Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ReadRecheckFailed);
+		let mut lost = Vec::new();
+		for part in self.remote {
+			let key = part.key;
+			let range = request.media_anchors.get(&key).ok_or_else(refused)?;
+			match request.content_parts.get(range.clone()) {
+				Some([ContentPart::Text(_), ContentPart::Handle(current)])
+					if current == &part.handle => {}
+				Some([ContentPart::Text(_)])
+					if selected
+						.omitted
+						.contains(&(key, MediaOmission::Unavailable))
+						|| replay.omissions.unavailable.contains(&key) =>
+				{
+					lost.push((range.start, part));
+				}
+				_ => return Err(refused()),
+			}
+		}
+		if lost.is_empty() {
+			return if self.digest == request.inference_digest() {
+				Ok(request)
+			} else {
+				Err(refused())
+			};
+		}
+
+		// Replay places omissions ahead of retained media. Undo only these
+		// replacements to verify every other position and byte. This temporary
+		// comparison must never escape as an authorized retry.
+		lost.sort_unstable_by_key(|item| std::cmp::Reverse(item.0));
+		for (at, part) in &lost {
+			request.content_parts.remove(*at);
+			request.media_anchors.remove(&part.key);
+			for range in request.media_anchors.values_mut().filter(|r| r.start > *at) {
+				range.start -= 1;
+				range.end -= 1;
+			}
+		}
+		lost.sort_unstable_by_key(|(_, part)| part.start);
+		for (
+			_,
+			RemotePart {
+				start,
+				key,
+				label,
+				handle,
+			},
+		) in lost
+		{
+			if start > request.content_parts.len() {
+				return Err(refused());
+			}
+			for range in request
+				.media_anchors
+				.values_mut()
+				.filter(|r| r.start >= start)
+			{
+				range.start += 2;
+				range.end += 2;
+			}
+			request.content_parts.splice(
+				start..start,
+				[ContentPart::Text(label), ContentPart::Handle(handle)],
+			);
+			request.media_anchors.insert(key, start..start + 2);
+		}
+		if self.digest != request.inference_digest() {
+			return Err(refused());
+		}
+		Err(Error::Port(Box::new(
+			aidash_application::ports::execution::media::RemoteAttachmentChanged,
+		)))
+	}
+}
+
 pub(super) fn accepted_page_images(request: &ModelRequest) -> Vec<PageImageSelection> {
 	aidash_domain::context::page_images::delivered_page_images(request)
 }

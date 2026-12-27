@@ -3952,7 +3952,7 @@ impl<'a> Executor<'a> {
 					// Resolve again without retaining a second copy. Reject changed
 					// sources, omissions or positions before the next reservation.
 					if !again.content_parts.is_empty() {
-						let original = again.inference_digest();
+						let original = media_history::RetryMedia::capture(&again);
 						again.content_parts.clear();
 						again.media_anchors.clear();
 						let mut refreshed = Box::pin(resolve_model_input_media(
@@ -3966,9 +3966,7 @@ impl<'a> Executor<'a> {
 							outside, isolated_replay.as_ref().unwrap_or(&context), guard, &model_cfg,
 							&anchors, &mut again,
 						)).await?;
-						if again.inference_digest() != original {
-							return Err(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ReadRecheckFailed));
-						}
+						again = original.verify(again, &anchors, &media_replay)?;
 					}
 					request = again;
 				};

@@ -659,10 +659,9 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 						}
 						Err(error) => return Err(error.into()),
 					};
-					if metadata["message_id"] != serde_json::json!(att_sel.message_id) {
-						return Ok(HandleResolution::Unavailable);
-					}
-					if metadata["sha256"] != att_sel.expected_digest {
+					if metadata["message_id"] != serde_json::json!(att_sel.message_id)
+						|| metadata["sha256"] != att_sel.expected_digest
+					{
 						return Err(aidash_application::Error::Conflict(
 							"OBJECT_INTEGRITY".into(),
 						));

@@ -262,6 +262,7 @@ struct State {
 	/// Run messages carry media whose intake continues past this request.
 	human_media_pending: bool,
 	media_resolver: Option<media::Resolver>,
+	refresh_media: Option<media::Resolver>,
 	scratch: Option<media::Scratch>,
 	prompt_cache: Option<PromptCache>,
 	/// The caching decision each provider request was witnessed with.
@@ -410,6 +411,11 @@ impl Backend {
 		}
 		if self.0.plan_connection && id != "summarizer" {
 			config["plan_connection"] = json!("chatgpt");
+			if self.0.refresh_media.is_some() {
+				config["provider"] = json!("chatgpt");
+				config["endpoint"] = json!("https://api.openai.com/v1");
+				config["modalities"] = json!(["text", "image"]);
+			}
 		}
 		if self.0.explicit_cache_model {
 			// Only an OpenRouter route reached with a Provider Credential takes
@@ -1475,6 +1481,11 @@ impl ExecutionAuthority for Backend {
 		outside: &mut aidash_application::OutsideTx,
 		request: MediaRequest<'_>,
 	) -> Result<Vec<ContentPart>> {
+		if let Some(after) = self.0.refresh_media
+			&& !self.0.requests.lock().unwrap().is_empty()
+		{
+			return after(request.selections());
+		}
 		if let Some(mut scratch) = self.0.scratch {
 			return aidash_application::execution::media::selected(outside, &mut scratch, request)
 				.await;
@@ -2064,6 +2075,12 @@ impl ModelProvider for Backend {
 		if let Some(mut permit) = retry.take_permit::<Permit>() {
 			permit.0 = None;
 		}
+		if self.0.refresh_media.is_some() && self.0.requests.lock().unwrap().is_empty() {
+			self.0.requests.lock().unwrap().push(request.clone());
+			return Err(
+				retry.refreshed(request, std::time::Instant::now() + Duration::from_secs(30))
+			);
+		}
 		self.infer(outside, request, progress).await
 	}
 
@@ -2416,6 +2433,7 @@ fn fixture() -> Fixture {
 		fill_semantic_budget: false,
 		human_media_pending: false,
 		media_resolver: None,
+		refresh_media: None,
 		scratch: None,
 		prompt_cache: None,
 		cache_decisions: Mutex::new(vec![]),

@@ -349,7 +349,15 @@ struct PeerActivity {
 	/// Milliseconds after `origin` of the last served response.
 	last: AtomicU64,
 }
+#[derive(Clone, Copy, Debug)]
+enum SecondPart {
+	Verified,
+	Revoked,
+	Corrupted,
+}
+
 struct SpoolProbe {
+	outcome: SecondPart,
 	directory: std::path::PathBuf,
 	requests: Arc<Mutex<Vec<Value>>>,
 	second_part: std::sync::OnceLock<(u64, usize)>,
@@ -434,15 +442,36 @@ impl reinhardt::Middleware for PeerActivityMiddleware {
 			if self.0.deny_attachment_at_open.load(Ordering::Acquire)
 				&& self.0.attachment_starts.load(Ordering::Acquire) > 0
 			{
-				return reinhardt::Response::new(reinhardt::StatusCode::FORBIDDEN)
-					.with_json(&json!({"error":"forbidden"}));
+				return Ok(reinhardt::Response::new(reinhardt::StatusCode::FORBIDDEN)
+					.with_json(&json!({"error":"forbidden"}))
+					.unwrap());
 			}
-			if let Some(probe) = self.0.spool_probe.get() {
-				if input["offset"].as_u64() == Some(4 * 1024 * 1024) {
-					let _ = probe.second_part.set((
-						probe.image_bytes_written(),
-						probe.requests.lock().await.len(),
-					));
+			if let Some(probe) = self.0.spool_probe.get()
+				&& input["offset"].as_u64() == Some(4 * 1024 * 1024)
+			{
+				let _ = probe.second_part.set((
+					probe.image_bytes_written(),
+					probe.requests.lock().await.len(),
+				));
+				match probe.outcome {
+					SecondPart::Verified => {}
+					SecondPart::Revoked => {
+						self.0
+							.deny_attachment_at_open
+							.store(true, Ordering::Release);
+						return Ok(reinhardt::Response::new(reinhardt::StatusCode::FORBIDDEN)
+							.with_json(&json!({"error":"forbidden"}))
+							.unwrap());
+					}
+					SecondPart::Corrupted => {
+						let reply = next.handle(request).await?;
+						assert!(reply.status.is_success());
+						let mut body: Value = serde_json::from_slice(&reply.body).unwrap();
+						let encoded = body["content_base64"].as_str().unwrap();
+						let replacement = if encoded.starts_with('A') { "B" } else { "A" };
+						body["content_base64"] = json!(format!("{replacement}{}", &encoded[1..]));
+						return Ok(reinhardt::Response::ok().with_json(&body).unwrap());
+					}
 				}
 			}
 		}
@@ -1358,8 +1387,12 @@ fn multipart_png() -> Vec<u8> {
 }
 
 #[rstest::rstest]
+#[case::verified(SecondPart::Verified)]
+#[case::revoked(SecondPart::Revoked)]
+#[case::corrupted(SecondPart::Corrupted)]
 #[tokio::test]
 async fn remote_attachment_spools_the_first_part_before_fetching_the_second(
+	#[case] outcome: SecondPart,
 	#[future(awt)]
 	#[with(false, false, false, false, false, false, true, true)]
 	scoped_pair: Pair,
@@ -1379,6 +1412,7 @@ async fn remote_attachment_spools_the_first_part_before_fetching_the_second(
 	p.peers
 		.spool_probe
 		.set(SpoolProbe {
+			outcome,
 			directory: directory.path().to_path_buf(),
 			requests: p.requests.clone(),
 			second_part: std::sync::OnceLock::new(),
@@ -1429,20 +1463,31 @@ async fn remote_attachment_spools_the_first_part_before_fetching_the_second(
 		p.step().await;
 	}
 	let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-	let sent = p
-		.requests
-		.lock()
-		.await
-		.get(2)
-		.is_some_and(|request| request.to_string().contains(&encoded));
+	let requests = p.requests.lock().await.clone();
 	let probe = p.peers.spool_probe.get().unwrap();
 	let observed = probe.second_part.get().copied();
 	let remaining = probe.spool_files().count();
+	let run = p.run().await;
 	p.close().await;
-	assert!(
-		sent,
-		"the real provider must receive the verified original attachment"
-	);
+	match outcome {
+		SecondPart::Verified => assert!(requests[2].to_string().contains(&encoded)),
+		SecondPart::Revoked => {
+			assert!(
+				requests[2]
+					.to_string()
+					.contains("multipart.png: image no longer available")
+			);
+			assert!(
+				requests[2..]
+					.iter()
+					.all(|r| !r.to_string().contains("image_url"))
+			);
+		}
+		SecondPart::Corrupted => {
+			assert_eq!(requests.len(), 2, "corrupt bytes cannot reach the provider");
+			assert!(format!("{:?} {:?}", run.causes, run.context).contains("OBJECT_INTEGRITY"));
+		}
+	}
 	let (written, calls) = observed.expect("Home must serve a second byte part");
 	assert_eq!(
 		calls, 2,
