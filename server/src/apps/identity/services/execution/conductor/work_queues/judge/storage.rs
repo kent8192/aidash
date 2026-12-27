@@ -578,7 +578,7 @@ pub(in super::super) async fn fetch_files(
 				}
 			}
 			FileTarget::Saved { tree, paths } => saved.push((tree.key(), tree, paths)),
-			FileTarget::Request(request) => request.ask(&f.store).await?,
+			FileTarget::Request(request) => request.ask(outside, &f.store).await?,
 			FileTarget::Diff {
 				run_id,
 				proof,

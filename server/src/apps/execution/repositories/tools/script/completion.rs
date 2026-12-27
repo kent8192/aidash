@@ -138,27 +138,45 @@ fn may_receive<'a>(
 	call: &'a AgentCall,
 	task: &'a Task,
 ) -> BoxFuture<'a, Result<bool>> {
-	Box::pin(native::beside("agent_completed", async {
-		let mut access =
-			match Access::begin_subject(store, &call.tenant, &call.caller_subject, false).await {
-				Ok(access) => access,
-				Err(error) if matches!(error, Error::Unauthorized) || error.is_forbidden() => {
-					return Ok(false);
+	let store = store.clone();
+	let tenant = call.tenant.clone();
+	let caller_subject = call.caller_subject.clone();
+	let node_name = call.node.clone();
+	let task = task.clone();
+	Box::pin(async move {
+		let found = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(native::beside("agent_completed", async move {
+				let mut access = match native::Open::with(outside, async |opening| {
+					Access::open_subject(&opening, &store, &tenant, &caller_subject, false).await
+				})
+				.await
+				{
+					Ok(access) => access,
+					Err(error) if matches!(error, Error::Unauthorized) || error.is_forbidden() => {
+						return Ok(false);
+					}
+					Err(error) => return Err(error),
+				};
+				let allowed = async {
+					let node = access.node_resource(&NodeName::parse(&node_name)?).await?;
+					access.require(&node, NODE_USE).await?;
+					Ok(access.allowed(task.thread_id, "thread.read").await?
+						&& access.task_visible(&task).await?)
 				}
-				Err(error) => return Err(error),
-			};
-		let allowed = async {
-			let node = access.node_resource(&NodeName::parse(&call.node)?).await?;
-			access.require(&node, NODE_USE).await?;
-			Ok(access.allowed(task.thread_id, "thread.read").await?
-				&& access.task_visible(task).await?)
-		}
-		.await;
-		match access.finish(allowed).await {
-			Err(error) if matches!(error, Error::NotFound(_)) || error.is_forbidden() => Ok(false),
-			other => other,
-		}
-	}))
+				.await;
+				match access.finish(allowed).await {
+					Err(error) if matches!(error, Error::NotFound(_)) || error.is_forbidden() => {
+						Ok(false)
+					}
+					other => other,
+				}
+			}))
+		})
+		.await
+		.map_err(|error| Error::Conflict(error.to_string()))?;
+		found.apply_refusal_note();
+		found.value
+	})
 }
 
 #[cfg(test)]

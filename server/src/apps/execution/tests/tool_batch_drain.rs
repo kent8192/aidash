@@ -5,6 +5,7 @@
 //! child's physical rollback, when the step is cancelled from outside and when
 //! the step ends its batch itself (ADR 0010, ADR 0121, ADR 0153, ADR 0234).
 use super::{Environment, Guard, Visibility};
+use crate::database::fixture::PoolFixture as _;
 use crate::{
 	apps::execution::test_database::{DatabaseFixture, database},
 	database::{
@@ -261,14 +262,19 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 
 	async fn source_revision(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		source: &ContextSourceHandle,
 		run: &Run,
 	) -> Result<Option<i64>> {
-		self.inner.source_revision(source, run).await
+		self.inner.source_revision(outside, source, run).await
 	}
 
-	async fn cache_scope(&self, run: &Run) -> Result<aidash_domain::projection::CacheScope> {
-		self.inner.cache_scope(run).await
+	async fn cache_scope(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<aidash_domain::projection::CacheScope> {
+		self.inner.cache_scope(outside, run).await
 	}
 
 	async fn retrieval_scope(
@@ -291,20 +297,38 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 			.await
 	}
 
-	async fn run_message_limit(&self, run: &Run) -> Result<usize> {
-		self.inner.run_message_limit(run).await
+	async fn run_message_limit(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<usize> {
+		self.inner.run_message_limit(outside, run).await
 	}
 
-	async fn deliver_run_messages(&self, run: &Run) -> Result<()> {
-		self.inner.deliver_run_messages(run).await
+	async fn deliver_run_messages(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<()> {
+		self.inner.deliver_run_messages(outside, run).await
 	}
 
-	async fn reconcile_run_messages(&self, run: &Run) -> Result<()> {
-		self.inner.reconcile_run_messages(run).await
+	async fn reconcile_run_messages(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<()> {
+		self.inner.reconcile_run_messages(outside, run).await
 	}
 
-	async fn require_terminal_safe_delivery(&self, run: &Run) -> Result<()> {
-		self.inner.require_terminal_safe_delivery(run).await
+	async fn require_terminal_safe_delivery(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<()> {
+		self.inner
+			.require_terminal_safe_delivery(outside, run)
+			.await
 	}
 
 	async fn transition_terminal_run_messages(
@@ -412,25 +436,31 @@ async fn leased_run(database: &DatabaseFixture) -> LeasedRun {
 			}),
 		),
 	] {
-		f.registry
-			.register(
-				&name,
-				serde_json::from_value(json!({
-					"id": id, "version": "1.0.0", "kind": kind,
-					"name": {"en": id}, "description": {"en": "Tool Batch drain fixture"},
-					"capabilities": [], "languages": ["en"], "schema": {"type": "object"},
-					"config": config,
-				}))
-				.unwrap(),
-			)
-			.await
-			.unwrap();
-	}
-	let agent = f
-		.registry
-		.get(&name, "batch-drain-agent", "1.0.0")
+		crate::database::test_root(async |outside| {
+			f.registry
+				.register(
+					outside,
+					&name,
+					serde_json::from_value(json!({
+						"id": id, "version": "1.0.0", "kind": kind,
+						"name": {"en": id}, "description": {"en": "Tool Batch drain fixture"},
+						"capabilities": [], "languages": ["en"], "schema": {"type": "object"},
+						"config": config,
+					}))
+					.unwrap(),
+				)
+				.await
+		})
 		.await
 		.unwrap();
+	}
+	let agent = crate::database::test_root(async |outside| {
+		f.registry
+			.get(outside, &name, "batch-drain-agent", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	let task = f
 		.store
 		.create_task(
@@ -545,7 +575,9 @@ async fn a_tool_batch_keeps_its_lease_until_the_last_child_has_rolled_back(
 	let policy = crate::authorization::Authorization {
 		pool: direct_pool.clone(),
 	};
-	let before = policy.snapshot("acme").await.unwrap();
+	let before = crate::database::test_root(async |outside| policy.snapshot(outside, "acme").await)
+		.await
+		.unwrap();
 	let withdrawn_bundle = denying(&before.bundle, "tool.invoke");
 
 	let drains = Arc::new(RunDrains::new());
@@ -572,11 +604,11 @@ async fn a_tool_batch_keeps_its_lease_until_the_last_child_has_rolled_back(
 				.try_spawn_root_with_context(
 					outside,
 					ChildContext::new().abort_under(sup_parent),
-					move |child| {
+					move |outside| {
 						Box::pin(disposal::run_owner(async move {
-							let guard = Guard::begin(&f_parent, &leased).await.unwrap();
+							let guard = Guard::begin(outside, &f_parent, &leased).await.unwrap();
 							let mut visibility_epoch =
-								VisibilityEpoch::begin_for(&f_parent.store, "step")
+								VisibilityEpoch::begin_for(outside, &f_parent.store, "step")
 									.await
 									.unwrap();
 							let expected = ExpectedVisibilityEpoch(visibility_epoch.commit_epoch());
@@ -601,7 +633,7 @@ async fn a_tool_batch_keeps_its_lease_until_the_last_child_has_rolled_back(
 									tenant: Some("acme"),
 								};
 								aidash_harness::agent::Executor::new(&env)
-									.advance(child, &mut leased, token, &mut vis)
+									.advance(outside, &mut leased, token, &mut vis)
 									.await
 							};
 							// As the worker does after every step.
@@ -761,7 +793,9 @@ async fn a_withdrawal_waits_for_a_running_call_only_and_the_step_is_refused_afte
 	}
 	let pool = native::Pool::from(database.connection.clone().into_postgres().unwrap());
 	let policy = crate::authorization::Authorization { pool: pool.clone() };
-	let before = policy.snapshot("acme").await.unwrap();
+	let before = crate::database::test_root(async |outside| policy.snapshot(outside, "acme").await)
+		.await
+		.unwrap();
 	let withdrawn = denying(&before.bundle, "thread.read");
 	let (begun, give_up, changed) = (
 		Arc::new(Notify::new()),
@@ -774,14 +808,14 @@ async fn a_withdrawal_waits_for_a_running_call_only_and_the_step_is_refused_afte
 	// A flow of its own: the transactions opened beside the step are not the step's.
 	let step = held::flow(provider_io::run_owner(provider_io::run_root(
 		async |outside| {
-			let guard = Guard::begin(&f, &leased).await.unwrap();
+			let guard = Guard::begin(outside, &f, &leased).await.unwrap();
 			assert_eq!(guard.transaction_active().await, calls);
 			step_begun.notify_one();
 			let refused = if calls {
 				step_give_up.notified().await;
 				let error = guard
 					.authority()
-					.outside_transaction(step_changed.notified())
+					.outside_transaction(outside, async |_| step_changed.notified().await)
 					.await
 					.expect_err("a call cannot take back an authority that was withdrawn");
 				assert!(
@@ -825,7 +859,10 @@ async fn a_withdrawal_waits_for_a_running_call_only_and_the_step_is_refused_afte
 			.await
 			.expect("the withdrawal must announce itself while it waits");
 			assert_eq!(
-				policy.snapshot("acme").await.unwrap().revision,
+				crate::database::test_root(async |outside| policy.snapshot(outside, "acme").await)
+					.await
+					.unwrap()
+					.revision,
 				before_revision
 			);
 			give_up.notify_one();

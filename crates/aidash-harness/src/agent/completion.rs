@@ -182,7 +182,7 @@ impl Executor<'_> {
 			&& last_error.is_none()
 			&& let Some(reason) = evidence.veto()
 		{
-			match self.judge_model(run, agent).await {
+			match self.judge_model(outside, run, agent).await {
 				Ok(_) => {
 					record = Some(VerdictRecord {
 						run_id: run.id,
@@ -253,7 +253,7 @@ impl Executor<'_> {
 						}));
 						// Never contact Home with a paid result until another worker can recover it.
 						store.checkpoint_goal(run, token).await?;
-						if goal_changed(home, &goal, revision).await? {
+						if goal_changed(outside, home, &goal, revision).await? {
 							self.restart_after_goal_edit(run, token).await?;
 							return Ok(None);
 						}
@@ -304,7 +304,7 @@ impl Executor<'_> {
 				.as_ref()
 				.is_some_and(|identity| identity.goal_revision != revision)
 			{
-				if goal_changed(home, &goal, revision).await? {
+				if goal_changed(outside, home, &goal, revision).await? {
 					self.restart_after_goal_edit(run, token).await?;
 					return Ok(None);
 				}
@@ -443,13 +443,14 @@ impl Executor<'_> {
 			}
 		} else {
 			// The remote Home fences its commands with the grant's Task revision.
-			if goal_changed(home, &goal, revision).await? {
+			if goal_changed(outside, home, &goal, revision).await? {
 				self.restart_after_goal_edit(run, token).await?;
 				return Ok(None);
 			}
 			let request = if let Some(prompt) = prompt {
 				Some(
 					home.human_request(
+						outside,
 						&candidate,
 						"INFORMATION_REQUEST",
 						&prompt,
@@ -492,7 +493,12 @@ impl Executor<'_> {
 		Ok(None)
 	}
 
-	async fn judge_model(&self, run: &Run, agent: &ExecutionAgent) -> Result<JudgeSelection> {
+	async fn judge_model(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		agent: &ExecutionAgent,
+	) -> Result<JudgeSelection> {
 		let working_entry = self
 			.environment
 			.catalog()
@@ -507,7 +513,7 @@ impl Executor<'_> {
 		};
 		let working_family = working_candidate.config.model_family();
 		// Resolve in the executing Tenant for both local and remote Runs (ADR 0270).
-		let policy = self.environment.goal_judge_config(run).await?;
+		let policy = self.environment.goal_judge_config(outside, run).await?;
 		let mut candidates = Vec::with_capacity(policy.models.len());
 		for definition in policy.models {
 			let reference = EntityRef {
@@ -539,14 +545,15 @@ impl Executor<'_> {
 		evidence: &Evidence,
 		pending: PendingJudgment,
 	) -> Result<JudgeCallOutcome> {
-		let (reference, config, same_family_judge) = match self.judge_model(run, agent).await? {
-			JudgeSelection::Selected {
-				reference,
-				config,
-				same_family_judge,
-			} => (reference, config, same_family_judge),
-			JudgeSelection::Hold { reason } => return Ok(JudgeCallOutcome::Hold(reason)),
-		};
+		let (reference, config, same_family_judge) =
+			match self.judge_model(outside, run, agent).await? {
+				JudgeSelection::Selected {
+					reference,
+					config,
+					same_family_judge,
+				} => (reference, config, same_family_judge),
+				JudgeSelection::Hold { reason } => return Ok(JudgeCallOutcome::Hold(reason)),
+			};
 		let transcript =
 			run.context.goal_transcript.as_ref().ok_or_else(|| {
 				Error::Invalid("The working model transcript is unavailable".into())
@@ -554,7 +561,7 @@ impl Executor<'_> {
 		let cache_ttl = config.resolve_standalone_prompt_cache_ttl(agent.prompt_cache);
 		let cache = if run.context.cache_features().model_calls {
 			Some(JudgeCache {
-				scope: self.environment.cache_scope(run).await?,
+				scope: self.environment.cache_scope(outside, run).await?,
 				run: run.id,
 				explicit: cache_ttl.is_some(),
 				ttl: cache_ttl,

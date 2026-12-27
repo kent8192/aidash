@@ -30,26 +30,17 @@ pub(super) fn recipient_run(
 }
 
 pub(super) async fn turn(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
-	outside: Option<&mut aidash_application::OutsideTx>,
 	scope: &TenancyScope,
 	card: Uuid,
 ) -> Result<()> {
-	match outside {
-		Some(outside) => {
-			store
-				.pool
-				.scoped_with(outside, scope, async |tx| {
-					turn_in(store, tx, scope, card).await
-				})
-				.await
-		}
-		None => {
-			let mut tx = store.pool.begin(scope).await?;
-			turn_in(store, &mut tx, scope, card).await?;
-			tx.commit().await
-		}
-	}
+	store
+		.pool
+		.scoped_with(outside, scope, async |tx| {
+			turn_in(store, tx, scope, card).await
+		})
+		.await
 }
 
 async fn turn_in(

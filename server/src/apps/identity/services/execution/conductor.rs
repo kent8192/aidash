@@ -1174,27 +1174,31 @@ impl WorkerAuthority {
 	}
 
 	pub(crate) async fn complete_receiving_card(
+		outside: &mut aidash_application::OutsideTx,
 		step: Option<&Self>,
 		f: &Federation,
 		run: &aidash_domain::RunMetadata,
 		key: &str,
 		completion: &aidash_domain::deliverable::Completion,
 		abandon: &[Uuid],
+		deliver: impl Future<Output = Result<aidash_domain::deliverable::Completion>>,
 	) -> Result<aidash_domain::deliverable::Completion> {
 		// A recovery lease is local to this delivery. Never return an expired
 		// grant's authority to a step or refresh it through Home describe.
 		let replay;
 		let mut call = if let Some(step) = step {
-			step.call().await?
+			step.call(outside).await?
 		} else {
-			let access = crate::authorization::peer::admission::card_replay_lease(f, run).await?;
+			let access = crate::authorization::peer::admission::card_replay_lease(outside, f, run)
+				.await?
+				.detach();
 			replay = Self::new(
 				f.store.clone(),
 				run.clone(),
 				Some(f.clone()),
 				super::ToolBatchLease::of_calls(access),
 			);
-			replay.call().await?
+			replay.call(outside).await?
 		};
 		use crate::apps::execution::models::subnode_journal::batch;
 		let completed = batch::retry!(async {
@@ -1230,10 +1234,12 @@ impl WorkerAuthority {
 					old.rollback_attempt().await?;
 				}
 				if let Some(step) = step {
-					step.retake(&mut call).await?;
+					step.retake(outside, &mut call).await?;
 				} else {
 					call.install(
-						crate::authorization::peer::admission::card_replay_lease(f, run).await?,
+						crate::authorization::peer::admission::card_replay_lease(outside, f, run)
+							.await?
+							.detach(),
 					);
 				}
 				return result.map(|_| ());
@@ -1266,7 +1272,7 @@ impl WorkerAuthority {
 		let Some(step) = step else {
 			return result;
 		};
-		step.retake(&mut call)
+		step.retake(outside, &mut call)
 			.await
 			.map_err(super::authority_gone_after_effect)?;
 		result
@@ -1414,15 +1420,15 @@ impl WorkerAuthority {
 		}
 		// Coordinating Nodes commits steps of its own and waits for other Nodes.
 		let coordination = if op == "topology_apply" && !input["migration"].is_null() {
-			self.outside_transaction(migration::nodes::coordinate_for_topology(
-				outside, f, run, op, &input,
-			))
+			self.outside_transaction(outside, async |outside| {
+				migration::nodes::coordinate_for_topology(outside, f, run, op, &input).await
+			})
 			.await??
 		} else {
 			None
 		};
 		// Image-hold recovery checks exact submitted files and read-backs against
-		// saved trees / live Pods outside any database transaction or lease.
+		// saved trees / live Pods outside any transaction or lease.
 		let recovery_files = if !participant
 			&& f.store.image_hold_recovery_enabled()
 			&& matches!(
@@ -1431,14 +1437,15 @@ impl WorkerAuthority {
 					| "topology_apply"
 					| "task_plan_apply"
 			) {
-			self.outside_transaction(work_queues::migrate::prefetch_recovery_files(
-				outside, f, run, op, &input, key,
-			))
+			self.outside_transaction(outside, async |outside| {
+				work_queues::migrate::prefetch_recovery_files(outside, f, run, op, &input, key)
+					.await
+			})
 			.await??
 		} else {
 			work_queues::judge::storage::FetchedFiles::default()
 		};
-		let mut call = self.call().await?;
+		let mut call = self.call(outside).await?;
 		let lease = call.access_mut()?;
 		lease.set_node(run.node.clone());
 		// The nested transaction admits each Participant under its own restrictions.
@@ -1541,7 +1548,7 @@ impl WorkerAuthority {
 		if let Some(coordination) = coordination {
 			call.end(Ok(())).await?;
 			Box::pin(migration::nodes::finish(outside, f, run, coordination)).await?;
-			call = self.call().await?;
+			call = self.call(outside).await?;
 			call.access_mut()?.set_node(run.node.clone());
 		}
 		let mut output = match result {
@@ -1608,10 +1615,10 @@ impl WorkerAuthority {
 					// confirmed a result in a different Thread.
 					let conductor = f
 						.store
-						.run(&tenant, serde_json::from_value(conductor.clone())?)
+						.run(outside, &tenant, serde_json::from_value(conductor.clone())?)
 						.await?;
 					// Its own authority proves it, so this Run's lease waits.
-					self.outside_transaction(async {
+					self.outside_transaction(outside, async |outside| {
 						WorkerAuthority::of_run(outside, &f.store, &conductor.metadata())
 							.await?
 							.delegate_selected(
@@ -1649,7 +1656,7 @@ impl WorkerAuthority {
 						other?;
 					}
 				}
-				call = self.call().await?;
+				call = self.call(outside).await?;
 			} else {
 				let (actor, chain) = {
 					let lease = call.access()?;
@@ -1666,6 +1673,7 @@ impl WorkerAuthority {
 				};
 				call.release().await?;
 				let result = aidash_application::authorization::home::delegate_with_model(
+					outside,
 					&repository,
 					child,
 					node,
@@ -1674,7 +1682,7 @@ impl WorkerAuthority {
 					model.as_ref(),
 				)
 				.await;
-				self.retake(&mut call)
+				self.retake(outside, &mut call)
 					.await
 					.map_err(super::authority_gone_after_effect)?;
 				result?;
@@ -1710,7 +1718,7 @@ impl WorkerAuthority {
 			call.end(Ok(())).await?;
 			let task_id = run.task_id;
 			let thread_id = run.thread_id;
-			self.outside_transaction( async {
+			self.outside_transaction(outside, async |outside| {
 				let settled = Box::pin(work_queues::dispatch_pending_for_thread(
 					outside, f, &scope, thread_id,
 				))
@@ -2066,8 +2074,32 @@ async fn invoke_with_recovery_files(
 		}
 		_ => TeamCall::Tool(op),
 	};
-	team_operation_with_recovery_files(access, f, run, &task, call, input, recovery_files, key)
-		.await
+	let output =
+		team_operation_with_recovery_files(access, f, run, &task, call, input, recovery_files, key)
+			.await?;
+	if op == "topology_apply" && !output["revision"].is_null() {
+		inherit_duty_mode(access, &task).await?;
+	}
+	Ok(output)
+}
+
+/// The team the Conductor chose for work a Duty handed to it runs in the Duty's
+/// Approval Mode, as the team a Duty names does (#1659).
+async fn inherit_duty_mode(access: &mut Access, task: &aidash_domain::Task) -> Result<()> {
+	use crate::apps::identity::repositories::approval_preferences;
+	if task.started_by_duty.is_none() {
+		return Ok(());
+	}
+	let (tenant, subject) = (
+		access.identity.tenant.clone(),
+		access.identity.subject.clone(),
+	);
+	match approval_preferences::thread_mode(&mut **access.tx, &tenant, &subject, task.thread_id)
+		.await?
+	{
+		Some(mode) => set_participant_mode(access, task.thread_id, mode).await,
+		None => Ok(()),
+	}
 }
 
 /// Take the head that [`requests::settle_call`] needs at the end of the call

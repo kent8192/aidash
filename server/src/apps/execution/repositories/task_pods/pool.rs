@@ -55,7 +55,7 @@ pub(crate) async fn reconcile(
 		if let Err(error) = sweep::attempt(
 			"warm_pool",
 			space,
-			reconcile_space(store, &tenant, space, size.min(16)),
+			reconcile_space(outside, store, &tenant, space, size.min(16)),
 		)
 		.await && !sweep::busy(&error)
 		{
@@ -110,16 +110,17 @@ async fn warm_from(
 
 /// The settings the outbox prepares a Warm Pod of `space` with.
 pub(super) async fn warm_settings(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	space: Uuid,
 ) -> Result<Option<ExecutionPodSettings>> {
 	let mut tx = store
 		.control_pool
-		.begin(&TenancyScope::tenant(tenant)?)
+		.begin_with(outside, &TenancyScope::tenant(tenant)?)
 		.await?;
 	let Some(object) =
-		crate::apps::workspaces::repositories::scratch::hold_for_use(&mut *tx, tenant, space)
+		crate::apps::workspaces::repositories::scratch::hold_for_use(&mut **tx, tenant, space)
 			.await?
 	else {
 		tx.commit().await?;
@@ -130,9 +131,15 @@ pub(super) async fn warm_settings(
 	Ok(settings)
 }
 
-async fn reconcile_space(store: &Store, tenant: &str, space: Uuid, target: u8) -> Result<()> {
+async fn reconcile_space(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	tenant: &str,
+	space: Uuid,
+	target: u8,
+) -> Result<()> {
 	let scope = TenancyScope::tenant(tenant)?;
-	let tx = store.control_pool.begin(&scope).await?;
+	let tx = store.control_pool.begin_with(outside, &scope).await?;
 	let mut locked = Locked::space(tx, tenant, space).await?;
 	let Some(object) = crate::apps::workspaces::repositories::scratch::hold_for_use(
 		&mut **locked.tx(),
@@ -223,7 +230,7 @@ async fn reconcile_space(store: &Store, tenant: &str, space: Uuid, target: u8) -
 /// Drain unassigned Pods before choosing a Task for offload. The Pod machine
 /// retires them and returns their charges only after the Runner confirms.
 pub(super) async fn drain_unused(
-	tx: crate::database::native::Transaction,
+	tx: crate::database::native::Open<'_, crate::database::native::Transaction>,
 	tenant: &str,
 	space: Uuid,
 ) -> Result<bool> {

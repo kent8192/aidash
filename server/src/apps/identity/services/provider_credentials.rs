@@ -263,6 +263,7 @@ impl Management {
 			.await?;
 		let (result, key_settings_url) = match service
 			.authorize(
+				outside,
 				&tenant,
 				provider,
 				target,
@@ -326,6 +327,7 @@ impl Management {
 		)?;
 		let result = authorized
 			.supply(
+				outside,
 				&tenant,
 				provider,
 				target,
@@ -526,11 +528,23 @@ impl Management {
 		)?;
 		let result = if delete {
 			authorized
-				.delete(&tenant, id, input.expected_revision, Self::actor(&actor))
+				.delete(
+					outside,
+					&tenant,
+					id,
+					input.expected_revision,
+					Self::actor(&actor),
+				)
 				.await
 		} else {
 			authorized
-				.revoke(&tenant, id, input.expected_revision, Self::actor(&actor))
+				.revoke(
+					outside,
+					&tenant,
+					id,
+					input.expected_revision,
+					Self::actor(&actor),
+				)
 				.await
 		};
 		let result = authority

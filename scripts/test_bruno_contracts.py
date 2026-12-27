@@ -203,6 +203,74 @@ class NativeCatalogProjectionTests(unittest.TestCase):
         self.assertEqual(route["name"], "thread-list")
         self.assertEqual(route["query_parameters"], ["cursor", "node"])
 
+    def test_script_data_flows_routes_match_the_native_handler_names(self):
+        path = "/api/registry/{id}/{version}/script/data-flows"
+        saved = (
+            f"[INFO] {path} GET script-tool-data-flows -\n"
+            f"[INFO] {path} PUT script-tool-data-flow-decide -\n"
+        )
+        document = {
+            "paths": {
+                path: {
+                    "get": {
+                        "operationId": "script-tool-data-flows",
+                        "parameters": [
+                            {"in": "path", "name": "id", "schema": {"type": "string"}},
+                            {"in": "path", "name": "version", "schema": {"type": "string"}},
+                            {"in": "query", "name": "node", "schema": {"type": ["string", "null"]}},
+                        ],
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {"$ref": "#/components/schemas/ScriptDataFlowsResponse"}
+                                    }
+                                }
+                            }
+                        },
+                    },
+                    "put": {
+                        "operationId": "script-tool-data-flow-decide",
+                        "parameters": [
+                            {"in": "path", "name": "id", "schema": {"type": "string"}},
+                            {"in": "path", "name": "version", "schema": {"type": "string"}},
+                        ],
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/Request_DecideDataFlowRequest"}
+                                }
+                            }
+                        },
+                        "responses": {"204": {}},
+                    },
+                }
+            },
+            "components": {
+                "schemas": {
+                    "ScriptDataFlowsResponse": {"type": "object"},
+                    "Request_DecideDataFlowRequest": {"type": "object"},
+                }
+            },
+        }
+        get_route, put_route = EXPORT.project(saved, document, [])
+        self.assertEqual(
+            (get_route["method"], get_route["name"], get_route["source"], get_route["json"], get_route["query_parameters"]),
+            ("GET", "script-tool-data-flows", "server/src/apps/registry/views/script_tools.rs", False, ["node"]),
+        )
+        self.assertIn("200", get_route["responses"])
+        self.assertEqual(
+            (put_route["method"], put_route["name"], put_route["source"], put_route["json"], put_route["query_parameters"]),
+            ("PUT", "script-tool-data-flow-decide", "server/src/apps/registry/views/script_tools.rs", True, []),
+        )
+        self.assertNotIn("responses", put_route)
+        with self.assertRaisesRegex(ValueError, "unannotated"):
+            EXPORT.project(
+                saved.replace("script-tool-data-flow-decide", "script-tool-data-flows-set"),
+                document,
+                [],
+            )
+
     def test_legacy_name_migration_requires_both_native_exports_to_agree(self):
         path = "/api/tasks/{task}/remote-grants/{grant}/human-requests/answer"
         metadata = [{"method": "POST", "path": path, "name": "remote-human-answer", "source": "reviewed-owner"}]

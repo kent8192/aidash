@@ -132,6 +132,142 @@ class EventWriterTests(unittest.TestCase):
         self.assertCountEqual([e.split(":")[0] for e in errors], fixtures)
 
 
+class OneRootPerTaskTests(unittest.TestCase):
+    def check(self, source):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write("server/src/apps/peer.rs", textwrap.dedent(source)).commit()
+        return static_checks.check_one_root_per_task(tree.root)
+
+    def test_a_root_below_the_callers_root_is_refused(self):
+        direct = self.check("""
+            async fn delegate(outside: &mut OutsideTx, f: &F) -> Result<()> {
+                run_owner(run_root(async |outside| write(outside, f).await)).await
+            }
+        """)
+        self.assertEqual(len(direct), 1)
+        self.assertIn("peer.rs:2: delegate takes the token and opens another root (run_root)", direct[0])
+        helper = self.check("""
+            async fn authorize(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
+                admit(self).await
+            }
+            async fn admit(b: &Boundary) -> Result<()> {
+                run_owner(run_root(async |outside| accept(outside, b).await)).await
+            }
+        """)
+        self.assertEqual(len(helper), 1)
+        self.assertIn("authorize takes the token and opens another root (admit)", helper[0])
+        associated = self.check("""
+            impl Boundary {
+                async fn delegate(&self, outside: &mut OutsideTx) -> Result<()> {
+                    Self::admit().await
+                }
+                async fn admit() -> Result<()> {
+                    run_owner(run_root(async |outside| accept(outside).await)).await
+                }
+            }
+        """)
+        self.assertEqual(len(associated), 1)
+        self.assertIn("delegate takes the token and opens another root (Self::admit)", associated[0])
+        turbofish = self.check("""
+            impl Boundary {
+                async fn delegate(&self, outside: &mut OutsideTx) -> Result<()> {
+                    Boundary::admit::<String>().await
+                }
+                async fn admit<T>() -> Result<()> {
+                    run_owner(run_root(async |outside| accept(outside).await)).await
+                }
+            }
+        """)
+        self.assertEqual(len(turbofish), 1)
+        eager = self.check("""
+            async fn delegate(outside: &mut OutsideTx) -> Result<()> {
+                tokio::spawn({ run_root(async |_| {}).await; async {} }).await
+            }
+        """)
+        self.assertEqual(len(eager), 1)
+        self.assertIn("delegate takes the token and opens another root (run_root)", eager[0])
+
+    def test_a_task_of_its_own_and_a_view_pass(self):
+        self.assertEqual([], self.check("""
+            async fn view(f: &F) -> Result<()> {
+                run_owner(run_root(async |outside| delegate(outside, f).await)).await
+            }
+            async fn delegate(outside: &mut OutsideTx, f: &F) -> Result<()> {
+                let f = f.clone();
+                tokio::spawn(async move { run_root(async |outside| write(outside, &f).await).await });
+                Other::admit().await;
+                other.admit().await;
+                Ok(())
+            }
+            impl Boundary {
+                async fn admit() -> Result<()> {
+                    run_owner(run_root(async |outside| accept(outside).await)).await
+                }
+            }
+            async fn rooted<T>(work: impl AsyncFnOnce(&mut OutsideTx) -> T) -> T {
+                run_owner(run_root(work)).await
+            }
+        """))
+
+
+class FixtureOpenersTests(unittest.TestCase):
+    def test_production_code_imports_no_opener_of_the_tests(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write("server/src/apps/cards.rs", textwrap.dedent("""
+            use crate::database::fixture::PoolFixture as _;
+            #[cfg(test)]
+            mod tests {
+                use crate::database::fixture::PoolFixture as _;
+                fn rival(pool: &Pool) {
+                    let _ = pool.begin_elsewhere(&scope);
+                    let _ = pool.fixture_driver();
+                }
+            }
+        """))
+        tree.write("server/src/apps/cards/tests.rs", "use crate::database::fixture::*;")
+        tree.write("server/src/database/fixture.rs", "pub trait PoolFixture {}")
+        errors = static_checks.check_fixture_openers(tree.commit().root)
+        self.assertTrue(errors)
+        self.assertEqual({e.split(":")[0] for e in errors}, {"server/src/apps/cards.rs"})
+        self.assertEqual({e.split(":")[1] for e in errors}, {"2"})
+
+    def test_production_code_calls_no_pool_fixture_methods(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write("server/src/apps/cards.rs", textwrap.dedent("""
+            use crate::database::native::Pool;
+            async fn bad(pool: &Pool) {
+                let _ = pool.begin_elsewhere(&scope).await;
+                let _ = pool.fixture_driver();
+                let _ = Pool::begin_elsewhere(pool, &scope).await;
+                let _ = <Pool>::fixture_driver(pool);
+            }
+            #[cfg(test)]
+            mod tests {
+                async fn ok(pool: &Pool) {
+                    let _ = pool.begin_elsewhere(&scope).await;
+                    let _ = pool.fixture_driver();
+                }
+            }
+        """))
+        tree.write("server/src/database/native.rs", textwrap.dedent("""
+            pub struct Pool { fixture_driver: usize }
+            impl Pool {
+                pub async fn begin_elsewhere(&self) {}
+                pub fn fixture_driver(&self) {}
+            }
+        """))
+        errors = static_checks.check_fixture_openers(tree.commit().root)
+        self.assertEqual([e.split(":")[0] + ":" + e.split(":")[1] for e in errors], [
+            "server/src/apps/cards.rs:4",
+            "server/src/apps/cards.rs:5",
+            "server/src/apps/cards.rs:6",
+            "server/src/apps/cards.rs:7",
+        ])
+
+
 class TransactionOwnershipTests(unittest.TestCase):
     def check(self, source, path="execution/repositories/queue.rs"):
         tree = Tree()
@@ -2817,6 +2953,10 @@ class OutsideTxRootsTests(unittest.TestCase):
             "impl OutsideTx {\n"
             "    pub async fn with_root<T>(check: fn(&'static str), f: T) {}\n"
             "}\n"
+            '#[cfg(any(test, feature = "test-support"))]\n'
+            "impl OutsideTx {\n"
+            "    pub async fn test_root<T>(f: T) { OutsideTx::with_root(|_| {}, f).await }\n"
+            "}\n"
             "#[cfg(test)]\n"
             "mod tests {\n"
             "    async fn unit() { OutsideTx::with_root(|_| {}, async |_| {}).await; }\n"
@@ -2931,6 +3071,60 @@ class OutsideTxRootsTests(unittest.TestCase):
         errors = static_checks.check_outside_tx_roots(tree.root)
         for path in fixtures:
             self.assertTrue(any(e.startswith(f"{path}:") for e in errors), (path, errors))
+
+    def test_a_test_root_on_a_task_that_holds_a_token_is_refused(self):
+        tree = self.base_tree()
+        tree.write(
+            "server/src/apps/worker/tests.rs",
+            "impl Store for Fake {\n"
+            "    async fn create(&self, _outside: &mut aidash_application::OutsideTx) {\n"
+            "        crate::database::test_root(async |outside| self.put(outside).await).await\n"
+            "    }\n"
+            "    async fn elsewhere(&self, _outside: &mut OutsideTx) {\n"
+            "        tokio::spawn(test_root(async |outside| put(outside).await)).await\n"
+            "    }\n"
+            "}\n"
+            "async fn helper(work: impl AsyncFnOnce(&mut OutsideTx)) { test_root(work).await }\n"
+            "async fn nested() {\n"
+            "    test_root(async |_| {\n"
+            "        test_root(async |_| {}).await\n"
+            "    }).await;\n"
+            "    test_root(async |_| {}).await;\n"
+            "}\n",
+        )
+        tree.write(
+            "server/src/apps/worker/eager_tests.rs",
+            "async fn eager(outside: &mut OutsideTx) {\n"
+            "    tokio::spawn({ test_root(async |_| {}).await; async {} }).await;\n"
+            "    tokio::spawn(test_root(async |_| {})).await;\n"
+            "}\n",
+        )
+        errors = static_checks.check_outside_tx_roots(tree.root, run_root_sites={})
+        self.assertEqual(
+            [e.split(": ")[0] for e in errors],
+            [
+                "server/src/apps/worker/eager_tests.rs:2",
+                "server/src/apps/worker/tests.rs:3",
+                "server/src/apps/worker/tests.rs:12",
+            ],
+            errors,
+        )
+
+    def test_a_test_root_is_refused_outside_tests_and_fixtures(self):
+        tree = self.base_tree()
+        call = "async fn f() { crate::database::test_root(async |_| {}).await; }\n"
+        tree.write("server/src/apps/worker.rs", call)
+        tree.write(
+            "server/src/apps/imported.rs",
+            "use crate::database::test_root as open;\nasync fn f() { open(async |_| {}).await; }\n",
+        )
+        tree.write("server/src/apps/worker/testing.rs", call)
+        tree.write("server/src/apps/worker/tests.rs", call)
+        tree.write("server/src/apps/other.rs", f"#[cfg(test)]\nmod tests {{\n    {call}}}\n")
+        errors = static_checks.check_outside_tx_roots(tree.root, run_root_sites={})
+        self.assertEqual(len(errors), 2, errors)
+        self.assertTrue(errors[0].startswith("server/src/apps/imported.rs:1: test_root is for tests"), errors)
+        self.assertTrue(errors[1].startswith("server/src/apps/worker.rs:1: test_root is for tests"), errors)
 
     def test_stale_allowlist_entry_fails(self):
         tree = self.base_tree()
@@ -3650,6 +3844,10 @@ class TxOwnerTests(unittest.TestCase):
             "    .begin(&scope)\n"
             "    .await;\n"
             "  let _ = self.begin(f, &headers, destination, pool).await;\n"
+            "  let _ = pool.open_unlent(&scope, false, site).await;\n"
+            "  let _ = Access::open(&Opening::lent(), store, &identity).await;\n"
+            "  let _ = access.detach();\n"
+            "  let _ = lease.into_unheld();\n"
             "}\n",
         )
         errors = static_checks.check_task_isolation(tree.root, allowlist={})
@@ -3660,9 +3858,93 @@ class TxOwnerTests(unittest.TestCase):
         self.assertIn("owners.rs:5: forbidden tx-owner (connection.begin()", joined)
         self.assertIn("owners.rs:6: forbidden tx-owner (pool .begin()", joined)
         self.assertNotIn("owners.rs:9:", joined)
+        self.assertIn("owners.rs:10: forbidden tx-owner (pool.open_unlent()", joined)
+        self.assertIn("owners.rs:11: forbidden tx-owner (Opening::lent()", joined)
+        self.assertIn("owners.rs:12: forbidden tx-owner (.detach())", joined)
+        self.assertIn("owners.rs:13: forbidden tx-owner (.into_unheld())", joined)
+
+    def test_exceptional_opener_helpers_and_fixture_methods_are_restricted_at_call_sites(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/helpers.rs",
+            "use crate::database::native::opening_in_other_cell as other_cell;\n"
+            "async fn bad(pool: &Pool) {\n"
+            "  let _ = pool.begin_elsewhere(&scope).await;\n"
+            "  let _ = pool.fixture_driver();\n"
+            "  let _ = Pool::fixture_driver(pool);\n"
+            "  let _ = opening_in_other_cell(async |o| o).await;\n"
+            "  let _ = opening_under_lease(async |o| o).await;\n"
+            "  let _ = pool.scoped_beside(\"s\", &scope, async |tx| Ok(())).await;\n"
+            "  let _ = pool.atomic_beside(\"s\", &scope, async |tx| Ok(())).await;\n"
+            "}\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "  async fn ok(pool: &Pool) {\n"
+            "    let _ = pool.begin_elsewhere(&scope).await;\n"
+            "    let _ = pool.fixture_driver();\n"
+            "  }\n"
+            "}\n",
+        )
+        errors = static_checks.check_task_isolation(tree.root, allowlist={})
+        joined = "\n".join(errors)
+        for line in (1, 3, 4, 5, 6, 7, 8, 9):
+            self.assertIn(f"helpers.rs:{line}: forbidden tx-owner", joined)
+        self.assertNotIn("helpers.rs:14:", joined)
+        self.assertNotIn("helpers.rs:15:", joined)
+
+        allowlist = {
+            ("server/src/helpers.rs", "bad", "tx-owner"): {
+                "path": "server/src/helpers.rs",
+                "site": "bad",
+                "kind": "tx-owner",
+                "count": 7,
+                "stage": "permanent",
+                "reason": "approved control",
+            }
+        }
+        tree.write(
+            "server/src/helpers.rs",
+            "async fn bad(pool: &Pool) {\n"
+            "  let _ = pool.begin_elsewhere(&scope).await;\n"
+            "  let _ = pool.fixture_driver();\n"
+            "  let _ = Pool::fixture_driver(pool);\n"
+            "  let _ = opening_in_other_cell(async |o| o).await;\n"
+            "  let _ = opening_under_lease(async |o| o).await;\n"
+            "  let _ = pool.scoped_beside(\"s\", &scope, async |tx| Ok(())).await;\n"
+            "  let _ = pool.atomic_beside(\"s\", &scope, async |tx| Ok(())).await;\n"
+            "}\n",
+        )
+        self.assertEqual(static_checks.check_task_isolation(tree.root, allowlist=allowlist), [])
 
 
 class DeploymentAdministratorRevocationTests(unittest.TestCase):
+    def test_a_steps_store_opens_nothing_on_the_steps_token(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        path = "server/src/store.rs"
+        sites = ((path, "impl Port for RunStore", frozenset({"beside"})),)
+        source = (
+            "impl Port for RunStore {\n"
+            "  async fn read(&self, outside: &mut OutsideTx) {\n"
+            "    self.beside(outside, move |store, outside| {\n"
+            "      Box::pin(async move { store.pool.scoped_with(outside, work).await })\n"
+            "    }).await\n"
+            "  }\n"
+            "}\n"
+        )
+        tree.write(path, source)
+        self.assertEqual(static_checks.check_step_lease(tree.root, sites=sites), [])
+        tree.write(
+            path,
+            source.replace("  }\n}\n", "    self.pool.scoped_with(outside, work).await\n  }\n}\n"),
+        )
+        errors = static_checks.check_step_lease(tree.root, sites=sites)
+        self.assertEqual(len(errors), 1)
+        self.assertTrue(errors[0].startswith(f"{path}:6:"))
+        tree.write(path, "struct Other;\n")
+        self.assertIn("stale", static_checks.check_step_lease(tree.root, sites=sites)[0])
+
     def test_only_the_worker_authority_lends_its_lease(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)
@@ -4627,6 +4909,67 @@ const first = query === "accepted-inputs-first@1";
             with self.subTest(message):
                 errors = self.check(path, old, new)
                 self.assertTrue(any(message in error for error in errors), errors)
+
+
+class ScriptDescriptorTests(unittest.TestCase):
+    FORWARD = "server/migrations/registry/sql/forward/"
+    BASE = "0140_script_tools_descriptor.sql"
+    WRAPPER = "0146_app_kind_and_tools.sql"
+
+    def check(self, transform_base=lambda sql: sql, transform_wrapper=lambda sql: sql,
+              extra=None, field="data_flows"):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(static_checks.SCRIPT_TRANSPORT, f"""\
+pub enum ToolConfig {{
+\tScript {{
+\t\tsource: String,
+\t\t/// What it may send.
+\t\t{field}: Vec<Flow>,
+\t}},
+}}
+""")
+        for name, transform in [(self.BASE, transform_base), (self.WRAPPER, transform_wrapper)]:
+            path = self.FORWARD + name
+            sql = transform((ROOT / path).read_text(encoding="utf-8"))
+            if sql is not None:
+                tree.write(path, sql)
+        if extra is not None:
+            tree.write(self.FORWARD + "0146_unknown.sql", extra)
+        return static_checks.check_script_descriptor(tree.commit().root)
+
+    def test_accepts_actual_guard_and_strip_delegate(self):
+        self.assertEqual(self.check(), [])
+
+    def test_refuses_unrelated_sql_and_comments(self):
+        errors = self.check(extra="SELECT 'integration.script@1', 'unapproved';",
+                            field="unapproved")
+        self.assertTrue(any("`unapproved`" in error for error in errors), errors)
+        errors = self.check(transform_wrapper=lambda sql: None,
+                            extra="-- integration.script@1 data_flows\n"
+                                  "SELECT 'integration.script@1', '{transport,data_flows}';")
+        self.assertTrue(any("`data_flows`" in error for error in errors), errors)
+
+    def test_refuses_forged_guard_and_strip(self):
+        self.assertTrue(self.check(transform_base=lambda sql: sql.replace(
+            "OR (transport - ARRAY", "-- OR (transport - ARRAY")))
+        self.assertTrue(self.check(transform_wrapper=lambda sql: sql.replace(
+            "RETURN public.aidash_descriptor_before_apps_0140(value #-",
+            "-- RETURN public.aidash_descriptor_before_apps_0140(value #-")))
+
+    def test_refuses_overridden_validator(self):
+        self.assertTrue(self.check(extra="""\
+CREATE OR REPLACE FUNCTION public.aidash_descriptor_is_valid(value jsonb)
+RETURNS boolean LANGUAGE sql AS $$ SELECT false $$;
+"""))
+        self.assertEqual(self.check(extra="-- CREATE OR REPLACE FUNCTION aidash_descriptor_is_valid()"), [])
+
+    def test_accepts_a_new_key_in_actual_allowlist_only(self):
+        self.assertEqual(self.check(transform_base=lambda sql: sql.replace(
+            "'bundled_app','image']", "'bundled_app','image','another_key']"),
+            field="another_key"), [])
+
+
 class OrmQueryTests(unittest.TestCase):
     MODEL = textwrap.dedent(
         """\

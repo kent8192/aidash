@@ -16,21 +16,37 @@ export type EventSource =
   | "node_event"
   | "watcher"
   | "topic"
-  | "delayed";
+  | "data_change"
+  | "delayed"
+  /** What a Task handed to the Conductor reached (#1659). */
+  | "conductor_result";
 /** A Router's or Watcher's code (#1011): it runs without a model. */
 export type ScriptLanguage = "python" | "shell" | "typescript";
 export type Script = { language: ScriptLanguage; source: string };
 export type Watcher = {
   /** Missing when the Duty's `watcher_tool` names a Script tool. */
   script?: Script | null;
+  /** The least time between two runs. */
   every_seconds: number;
   while_busy?: "skip" | "all";
+  /** The clock times it runs at; without it, it runs every `every_seconds`. */
+  cron?: WatcherCron | null;
 };
+export type WatcherCron = { expression: string; time_zone: string };
 /** What a Router decided about one event. */
 export type RouterAction =
   | { action: "drop" }
   | { action: "act" }
-  | { action: "task"; title: string; description?: string }
+  | {
+      action: "task";
+      title: string;
+      description?: string;
+      /** Work still open under this key gets the event instead (#1659). */
+      key?: string;
+      /** Hands the work to the Conductor with this Goal, whatever the Duty's
+       *  own target is (#1659). */
+      conductor?: { goal: string };
+    }
   | { action: "deliver"; task_id: string; input: string };
 export type DutyEvent = {
   id: string;
@@ -84,9 +100,15 @@ export type Halt =
   | "thread_deleted"
   | "scratch_space_unusable"
   | "tenant_deleted";
-export type Duty = {
+/** Who carries out a Duty's work: exactly one of the three (#1659). */
+export type DutyTarget = {
+  agent?: { id: string; version: string } | null;
   /** The Playbook a Duty runs as written (#1497). */
   playbook?: { id: string; version: string } | null;
+  /** The Conductor chooses the team that reaches the Duty's Goal. */
+  conductor?: boolean;
+};
+export type Duty = DutyTarget & {
   task_model?: TaskModel | null;
   id: string;
   /** The registration Thread for access and history. Each invocation opens a separate Card. */
@@ -101,7 +123,6 @@ export type Duty = {
   /** The checklist its Agent follows on every Task. */
   procedure: string;
   goal?: string | null;
-  agent: { id: string; version: string };
   /** When it wakes by the clock, if it does. */
   trigger: Trigger | null;
   approval_mode: ApprovalMode | null;
@@ -156,6 +177,8 @@ export type Tick = {
   reason: string | null;
   task_id: string | null;
   started_by: string | null;
+  /** Its work was handed to the Conductor (#1659). */
+  conductor?: boolean;
 };
 export type DutyDetail = {
   duty: Duty;
@@ -194,6 +217,8 @@ export type DutyForm = {
   mission: string;
   procedure: string;
   goal: string;
+  /** Who carries the work out; only its own fields are sent. */
+  target: "agent" | "playbook" | "conductor";
   agentId: string;
   agentVersion: string;
   /** "none" for a Duty that wakes only on its other triggers. */
@@ -217,6 +242,8 @@ export type DutyForm = {
   watcherTool: string;
   watcherEveryMinutes: string;
   watcherWhileBusy: "skip" | "all";
+  /** The clock times of the Watcher being edited; the form keeps them. */
+  watcherCron?: WatcherCron | null;
   /** The Script tool versions inline scripts may call, one per line. */
   allowedScriptTools: string;
   /** A named Scratch Space id; "" for the Node's own space. */
@@ -236,6 +263,8 @@ export type FormProblem =
   | "mission"
   | "procedure"
   | "agent"
+  | "playbook"
+  | "goal"
   | "expression"
   | "time_zone"
   | "interval"
@@ -248,6 +277,7 @@ export function emptyForm(timeZone: string): DutyForm {
     mission: "",
     procedure: "",
     goal: "",
+    target: "agent",
     agentId: "",
     agentVersion: "",
     timing: "cron",
@@ -280,8 +310,9 @@ export function formOf(duty: Duty): DutyForm {
     mission: duty.mission,
     procedure: duty.procedure,
     goal: duty.goal ?? "",
-    agentId: duty.agent.id,
-    agentVersion: duty.agent.version,
+    target: duty.conductor ? "conductor" : duty.playbook ? "playbook" : "agent",
+    agentId: duty.agent?.id ?? "",
+    agentVersion: duty.agent?.version ?? "",
     timing: duty.trigger?.kind ?? "none",
     expression: duty.trigger?.kind === "cron" ? duty.trigger.expression : "",
     timeZone: duty.trigger?.kind === "cron" ? duty.trigger.time_zone : "UTC",
@@ -308,6 +339,7 @@ export function formOf(duty: Duty): DutyForm {
       ? String(Math.round(duty.watcher.every_seconds / 60))
       : "5",
     watcherWhileBusy: duty.watcher?.while_busy === "all" ? "all" : "skip",
+    watcherCron: duty.watcher?.cron ?? null,
     allowedScriptTools: (duty.allowed_script_tools ?? []).join("\n"),
     scratchSpace: duty.scratch_space_id ?? "",
     completionReview: duty.completion_review ?? null,
@@ -363,7 +395,13 @@ export function formProblems(form: DutyForm): FormProblem[] {
   if (!form.mission.trim() || form.mission.length > 16000)
     problems.push("mission");
   if (form.procedure.length > 16000) problems.push("procedure");
-  if (!form.agentId.trim() || !form.agentVersion.trim()) problems.push("agent");
+  if (
+    form.target === "agent" &&
+    (!form.agentId.trim() || !form.agentVersion.trim())
+  )
+    problems.push("agent");
+  if (form.target === "playbook" && !form.playbook) problems.push("playbook");
+  if (form.target === "conductor" && !form.goal.trim()) problems.push("goal");
   if (form.timing === "cron") {
     const fields = form.expression.trim().split(/\s+/);
     if (fields.length !== 5 || !fields.every((field) => CRON_FIELD.test(field)))
@@ -431,8 +469,32 @@ function watcherOf(form: DutyForm): Watcher | undefined {
         ...(form.watcherWhileBusy === "skip"
           ? {}
           : { while_busy: form.watcherWhileBusy }),
+        ...(form.watcherCron ? { cron: form.watcherCron } : {}),
       }
     : undefined;
+}
+
+/** The one target the form names. */
+function targetOf(form: DutyForm): DutyTarget {
+  switch (form.target) {
+    case "agent":
+      return {
+        agent: { id: form.agentId.trim(), version: form.agentVersion.trim() },
+      };
+    case "playbook":
+      return { playbook: dutyReference(form.playbook) };
+    case "conductor":
+      return { conductor: true };
+  }
+}
+
+/** Who carries out a Duty's work, in a few words. */
+export function targetLabel(target: DutyTarget): string {
+  if (target.conductor) return "Conductor";
+  const [name, reference] = target.playbook
+    ? ["Playbook", target.playbook]
+    : ["Agent", target.agent];
+  return reference ? `${name}: ${reference.id}@${reference.version}` : name;
 }
 
 /** The body of `POST /api/threads/{thread}/duties`. */
@@ -442,7 +504,7 @@ export function definitionOf(form: DutyForm) {
     mission: form.mission,
     procedure: form.procedure,
     ...(form.goal?.trim() ? { goal: form.goal.trim() } : {}),
-    agent: { id: form.agentId.trim(), version: form.agentVersion.trim() },
+    ...targetOf(form),
     ...(timeTrigger(form) ? { trigger: timeTrigger(form) } : {}),
     ...(form.approvalMode === "default"
       ? {}
@@ -462,7 +524,6 @@ export function definitionOf(form: DutyForm) {
       ? { allowed_script_tools: allowedTools(form) }
       : {}),
     ...(form.scratchSpace ? { scratch_space_id: form.scratchSpace } : {}),
-    ...(form.playbook ? { playbook: dutyReference(form.playbook) } : {}),
   };
 }
 
@@ -511,7 +572,8 @@ export function patchOf(form: DutyForm, original?: Duty) {
     ...(form.goal?.trim() === (original?.goal ?? "")
       ? {}
       : { goal: form.goal?.trim() ?? "" }),
-    agent: definition.agent,
+    // Naming one target replaces the one the Duty had.
+    ...targetOf(form),
     trigger: sameInterval
       ? original.trigger
       : (timeTrigger(form) ?? { kind: "none" as const }),
@@ -536,7 +598,6 @@ export function patchOf(form: DutyForm, original?: Duty) {
     watcher_tool: toolOf(form, "watcher") ?? { kind: "none" as const },
     allowed_script_tools: allowedTools(form),
     scratch_space_id: form.scratchSpace || ("default" as const),
-    playbook: form.playbook ? dutyReference(form.playbook) : null,
   };
 }
 
@@ -568,6 +629,10 @@ export function routerLabel(action: RouterAction, ja: boolean): string {
       return ja ? "ルーター: 自分で処理" : "Router: acted";
     // The Task keeps the Duty's title; the Router's title is its note.
     case "task":
+      if (action.conductor)
+        return ja
+          ? `ルーター: Conductor に依頼（${action.title}）`
+          : `Router: handed to the Conductor (${action.title})`;
       return ja
         ? `ルーター: 仕事を開始（${action.title}）`
         : `Router: started a Task (${action.title})`;
@@ -602,6 +667,57 @@ export function triggerSummary(trigger: Trigger | null, ja: boolean): string {
   if (minutes % 60 === 0)
     return ja ? `${minutes / 60}時間ごと` : `every ${minutes / 60} h`;
   return ja ? `${minutes}分ごと` : `every ${minutes} min`;
+}
+
+const WEEKDAYS = {
+  ja: ["日", "月", "火", "水", "木", "金", "土"],
+  en: [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+  ],
+};
+const WEEKDAY_NAMES = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+
+/** Clock times in words when they are hourly, daily, weekly or monthly, else
+ *  the cron expression itself. */
+export function clockSummary(cron: WatcherCron, ja: boolean): string {
+  const fields = cron.expression.trim().split(/\s+/);
+  const [minute, hour, day, month, weekday] = fields;
+  const number = (text: string, max: number) =>
+    /^\d{1,2}$/.test(text) && Number(text) <= max ? Number(text) : undefined;
+  const at = number(minute, 59);
+  const zone = ` (${cron.time_zone})`;
+  if (fields.length !== 5 || at === undefined || month !== "*")
+    return cron.expression + zone;
+  const two = (value: number) => String(value).padStart(2, "0");
+  if (hour === "*" && day === "*" && weekday === "*")
+    return (ja ? `毎時${at}分` : `every hour at :${two(at)}`) + zone;
+  const atHour = number(hour, 23);
+  if (atHour === undefined) return cron.expression + zone;
+  const time = `${two(atHour)}:${two(at)}`;
+  if (day === "*" && weekday === "*")
+    return (ja ? `毎日 ${time}` : `every day at ${time}`) + zone;
+  const named = WEEKDAY_NAMES.indexOf(weekday.toUpperCase());
+  const dayOfWeek = named >= 0 ? named : number(weekday, 7);
+  if (day === "*" && dayOfWeek !== undefined)
+    return (
+      (ja
+        ? `毎週${WEEKDAYS.ja[dayOfWeek % 7]}曜 ${time}`
+        : `every ${WEEKDAYS.en[dayOfWeek % 7]} at ${time}`) + zone
+    );
+  const dayOfMonth = number(day, 31);
+  if (dayOfMonth && weekday === "*")
+    return (
+      (ja
+        ? `毎月${dayOfMonth}日 ${time}`
+        : `on day ${dayOfMonth} of every month at ${time}`) + zone
+    );
+  return cron.expression + zone;
 }
 
 export const haltCopy: Record<Halt, { ja: string; en: string }> = {

@@ -590,6 +590,7 @@ async fn ensure_duty(
 			procedure: String::new(),
 			goal: None,
 			agent: Some(agent),
+			conductor: false,
 			trigger: None,
 			approval_mode: None,
 			max_lateness_seconds: aidash_domain::duties::DEFAULT_MAX_LATENESS_SECONDS,

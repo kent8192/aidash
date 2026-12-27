@@ -110,6 +110,12 @@ pub fn registry_kind(kind: &str) -> bool {
 	REGISTRY_KINDS.contains(&kind)
 }
 
+/// Every kind the Registry stores and a Node approves. An app version is stored
+/// by importing its checked package, so `REGISTRY_KINDS` leaves it out.
+pub fn stored_kinds() -> impl Iterator<Item = &'static str> {
+	REGISTRY_KINDS.iter().copied().chain(["app"])
+}
+
 pub fn validate_metadata(e: &Entry, local: bool) -> Result<()> {
 	if local && e.installation.is_some() {
 		return Err(Error::Invalid(

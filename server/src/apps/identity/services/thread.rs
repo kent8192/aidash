@@ -600,10 +600,12 @@ impl Threads {
 	/// Idle checks use one unlocked snapshot; each emitted frame still obtains a live lease.
 	pub(crate) async fn stream_authority(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		thread: Option<Uuid>,
 		check: StreamCheck,
 	) -> Result<()> {
 		aidash_application::authorization::stream::authority(
+			outside,
 			&crate::bootstrap::stream_authority_store(self, check),
 			thread,
 		)

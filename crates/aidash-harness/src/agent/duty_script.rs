@@ -10,6 +10,11 @@ use aidash_domain::capabilities::operations::projection::CommandPage;
 use aidash_domain::duties::scripts::{self, Invocation, Language, TaskScript};
 use std::sync::Arc;
 
+enum ScriptOutput {
+	Duty { stdout: String, receipt: Value },
+	Tool(String),
+}
+
 /// A Run of a Task whose Duty script is gone fails: it never falls through to
 /// a model turn on the Task's stub description (#1011).
 pub(super) fn gone() -> Error {
@@ -169,7 +174,7 @@ impl Executor<'_> {
 		// team notice that wakes the Entry Point's Run must not make its calls
 		// look stale (#1384).
 		if let Some(latest) = store
-			.run_inputs(run.id)
+			.run_inputs(outside, run.id)
 			.await?
 			.last()
 			.map(|input| input.seq)
@@ -335,8 +340,18 @@ impl Executor<'_> {
 			)
 			.await?;
 		let stdout = scripts::script_output(&text).map_err(Error::Invalid)?;
-		self.complete_script(outside, run, token, home, guard, stdout)
-			.await
+		self.complete_script(
+			outside,
+			run,
+			token,
+			home,
+			guard,
+			ScriptOutput::Duty {
+				stdout,
+				receipt: output,
+			},
+		)
+		.await
 	}
 
 	/// The one step of a Run made for a Script tool call (#1657 d9): it waits for
@@ -358,17 +373,17 @@ impl Executor<'_> {
 		if let Some(guard) = guard {
 			guard.release().await?;
 		}
-		let resumed = visibility.resume().await;
+		let resumed = visibility.resume(outside).await;
 		if let Some(guard) = guard {
-			guard.resume().await?;
+			guard.resume(outside).await?;
 		}
 		resumed?;
 		let text = serde_json::to_string(&output?)?;
-		self.complete_script(outside, run, token, home, guard, text)
+		self.complete_script(outside, run, token, home, guard, ScriptOutput::Tool(text))
 			.await
 	}
 
-	/// Ends a Run without a model: `text` becomes its Task's completion.
+	/// Ends a Run without a model, using the script output as its Task completion.
 	async fn complete_script(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -376,8 +391,12 @@ impl Executor<'_> {
 		token: Uuid,
 		home: &dyn ExecutionHome,
 		guard: Option<&dyn ExecutionAuthority>,
-		text: String,
+		output: ScriptOutput,
 	) -> Result<()> {
+		let (text, receipt) = match output {
+			ScriptOutput::Duty { stdout, receipt } => (stdout, Some(receipt)),
+			ScriptOutput::Tool(text) => (text, None),
+		};
 		let key = run.completion_key();
 		let mut completion =
 			aidash_domain::deliverable::Completion::new(run.task_id, &key, text, None);
@@ -399,24 +418,35 @@ impl Executor<'_> {
 			// The Card Writer ends this Run; the worker no longer holds it.
 			Err(Error::Settling) => return Ok(()),
 			Err(Error::UnresolvedChildren) => {
+				// Only a Duty runs as a ToolCall with a settled operation to resume.
+				let Some(receipt) = receipt else {
+					return Err(Error::UnresolvedChildren);
+				};
 				if let Some(guard) = guard {
-					guard.action("human.request", "run", run.id).await?;
+					guard
+						.action(outside, "human.request", "run", run.id)
+						.await?;
 				}
 				// Only a durable wait advances the request key. Replaying a lost
 				// response therefore finds the same request, even after restart.
 				let request_key = format!("{}:{}:script_children", run.id, run.step);
-				let request = home.human_request(run,"INFORMATION_REQUEST","Resolve outstanding subtasks and answer to retry completion of the existing script result, or cancel the parent Task.",&request_key).await?;
+				let prompt = "Resolve outstanding subtasks and answer to retry completion of the existing script result, or cancel the parent Task.";
+				let request = home
+					.human_request(outside, run, "INFORMATION_REQUEST", prompt, &request_key)
+					.await?;
 				// Keep the settled operation receipt and its original invocation key.
 				// The answer authorizes another completion attempt, never a new script.
 				let mut resume = run.state.tool()?.clone();
-				resume.wait_result = Some(output);
+				resume.wait_result = Some(receipt);
 				run.state = RunState::Waiting(Box::new(WaitingState::Human {
 					request_id: request.id,
 					answer_by: None,
 					resume: ResumeState::ToolCall(Box::new(resume)),
 				}));
 				run.step += 1;
-				return store
+				return self
+					.environment
+					.store()
 					.save_run(run, token, aidash_domain::run_state::RunEventKind::Waiting)
 					.await;
 			}

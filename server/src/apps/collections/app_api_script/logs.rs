@@ -1,9 +1,9 @@
 //! `writeLog` (#1657 d14).
+use crate::apps::collections::data_flows::open_app_output;
 use crate::apps::registry::repositories::script_tools::append_log;
 use crate::authorization::identity::SubjectIdentity;
 use crate::federation::Federation;
 use crate::{Error, Result};
-use aidash_application::tenancy::TenancyScope;
 use aidash_domain::app_api::AppCallerScope;
 use async_graphql::{InputObject, Json, SimpleObject};
 use chrono::Utc;
@@ -31,6 +31,7 @@ pub struct WriteLogResultObject {
 
 /// Resolves `writeLog`. The line belongs to the call whose command sent it.
 pub async fn write_log(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -68,12 +69,13 @@ pub async fn write_log(
 				"message": input.message,
 				"fields": input.fields.map_or_else(|| json!({}), |Json(fields)| fields),
 			});
-			f.store
-				.pool
-				.atomic(&TenancyScope::tenant(&identity.tenant)?, async |tx| {
-					append_log(&mut *tx, &identity.tenant, (invocation, run), entry).await
-				})
-				.await?
+			let mut access = crate::database::native::Open::with(outside, async |opening| {
+				open_app_output(&opening, &f.store, identity, scope, None).await
+			})
+			.await?;
+			let kept =
+				append_log(&mut **access.tx, &identity.tenant, (invocation, run), entry).await;
+			access.finish(kept).await?
 		}
 		_ => false,
 	};

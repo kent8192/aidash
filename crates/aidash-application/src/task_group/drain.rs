@@ -301,6 +301,14 @@ pub fn current_drain_supervisor() -> Option<DrainSupervisor> {
 	ACTIVE_SUPERVISOR.try_with(Clone::clone).ok()
 }
 
+/// Run `work` while `supervisor` is visible to [`current_drain_supervisor`].
+pub async fn scope_drain_supervisor<T>(
+	supervisor: DrainSupervisor,
+	work: impl std::future::Future<Output = T>,
+) -> T {
+	ACTIVE_SUPERVISOR.scope(supervisor, work).await
+}
+
 /// Monotonic committed-claim state for one Run.
 pub struct RunSlot {
 	supervisor: DrainSupervisor,

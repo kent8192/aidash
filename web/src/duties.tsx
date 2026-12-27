@@ -31,12 +31,14 @@ import {
   mergeEventPages,
   oldestLoadedSeq,
   patchOf,
+  targetLabel,
   dutyActions,
   redeliverBlockReason,
   tailRefreshPlan,
   threadDeletedCopy,
   tickLabel,
   triggerAllowsWhileBusy,
+  clockSummary,
   triggerSummary,
   type FormProblem,
   type Duty,
@@ -67,7 +69,17 @@ const copy = {
     history: "履歴",
     next: "次回",
     requester: "依頼者",
-    agent: "Agent",
+    target: "仕事を担当するもの",
+    targets: {
+      agent: "Agent",
+      playbook: "プレイブック",
+      conductor: "Conductor（ゴールに合わせて担当を選ぶ）",
+    } satisfies Record<DutyForm["target"], string>,
+    choosePlaybook: "プレイブックを選択",
+    conductorHint:
+      "Conductor が、ゴールを達成するための進め方と担当を仕事ごとに決めます。開始の承認は求めません。費用はこの職務の予算から引かれ、結果はイベントとしてこの職務に戻ります。ゴールは毎回同じ文章です。イベントの内容は仕事の説明として渡されます。",
+    conductorScriptHint:
+      "Conductor の職務には Agent がないため、スクリプトは組み込みの Script Runner で動きます。",
     agentId: "Agent ID",
     agentVersion: "バージョン",
     newer: (version: string) => `新しいバージョン ${version} があります`,
@@ -94,6 +106,8 @@ const copy = {
       mission: "使命を入力してください",
       procedure: "手順書は16,000文字以内です",
       agent: "Agent とバージョンを入力してください",
+      playbook: "プレイブックを選択してください",
+      goal: "Conductor に任せるにはゴールが必要です",
       expression: "cron 式は5つのフィールドで書いてください",
       time_zone: "タイムゾーンを入力してください",
       interval: "間隔は1分から1年までです",
@@ -110,13 +124,15 @@ const copy = {
     router: "ルーター（イベントごとの振り分けスクリプト）",
     watcher: "ウォッチャー（定期的に外部を確認するスクリプト）",
     scriptHint:
-      'スクリプトはモデルを使わずに職務の Agent の実行環境で動きます。Python なら code_interpreter、シェルなら shell をこのノードでカタログ承認し、Agent に結び付けてください。ルーターは標準入力でイベントを読み、{"action":"drop"|"act"|"task"|"deliver"} を1つ出力します。ウォッチャーはイベントの JSON 配列を出力します（1回32件まで）。',
+      'スクリプトはモデルを使わずに職務の Agent の実行環境で動きます。Python なら code_interpreter、シェルなら shell をこのノードでカタログ承認し、Agent に結び付けてください。ルーターは標準入力でイベントを読み、{"action":"drop"|"act"|"task"|"deliver"} を1つ出力します。task に "key" を付けると、同じキーの仕事が開いている間は新しく始めずにイベントを渡します。"conductor":{"goal":"…"} を付けると Conductor に任せます。ウォッチャーはイベントの JSON 配列を出力します（1回32件まで）。',
     language: "言語",
     scriptTool: "登録済みの Script tool",
     toolVersion: "Script tool（id@バージョン）",
     allowedTools: "コードから呼べる Script tool（id@バージョン、1行に1つ）",
     source: "コード",
     watcherEvery: "ウォッチャーの間隔（分）",
+    watcherGap: "ウォッチャーの最短間隔（分）",
+    watcherClock: "ウォッチャーの実行時刻",
     watcherWhileBusy: "仕事が実行中のウォッチャーイベント",
     versions: "スクリプトの履歴",
     nextWatch: "次のウォッチャー実行",
@@ -139,7 +155,17 @@ const copy = {
     history: "History",
     next: "Next",
     requester: "Requester",
-    agent: "Agent",
+    target: "Who carries out the work",
+    targets: {
+      agent: "Agent",
+      playbook: "Playbook",
+      conductor: "Conductor (chooses the team for the Goal)",
+    } satisfies Record<DutyForm["target"], string>,
+    choosePlaybook: "Choose a Playbook",
+    conductorHint:
+      "For each piece of work the Conductor decides how to reach the Goal and who does it. It does not ask you to approve the start. The cost counts against this Duty's Budget, and the result comes back to the Duty as an event. The Goal is the same text every time; an event's data goes into the work's description.",
+    conductorScriptHint:
+      "A Duty for the Conductor has no Agent, so its scripts run in the built-in Script Runner.",
     agentId: "Agent ID",
     agentVersion: "Version",
     newer: (version: string) => `Version ${version} is available`,
@@ -167,6 +193,8 @@ const copy = {
       mission: "Enter the mission",
       procedure: "A procedure has at most 16,000 characters",
       agent: "Enter the Agent and its version",
+      playbook: "Choose a Playbook",
+      goal: "The Conductor needs a Goal",
       expression: "A cron expression has five fields",
       time_zone: "Enter a time zone",
       interval: "The interval is between 1 minute and 1 year",
@@ -183,13 +211,15 @@ const copy = {
     router: "Router (a script that routes each event)",
     watcher: "Watcher (a script that polls an outside service)",
     scriptHint:
-      'Scripts run without a model, in the Duty\'s Agent\'s execution environment. Approve code_interpreter (Python) or shell for this Node in the Catalog and bind it to the Agent. A Router reads the event on stdin and prints one {"action":"drop"|"act"|"task"|"deliver"}; a Watcher prints a JSON array of events (32 per run at most).',
+      'Scripts run without a model, in the Duty\'s Agent\'s execution environment. Approve code_interpreter (Python) or shell for this Node in the Catalog and bind it to the Agent. A Router reads the event on stdin and prints one {"action":"drop"|"act"|"task"|"deliver"}. A task with a "key" goes to the open work with that key instead of starting more, and one with "conductor":{"goal":"…"} goes to the Conductor. A Watcher prints a JSON array of events (32 per run at most).',
     language: "Language",
     scriptTool: "Registered Script tool",
     toolVersion: "Script tool (id@version)",
     allowedTools: "Script tools the code may call (id@version, one per line)",
     source: "Code",
     watcherEvery: "Watcher every (minutes)",
+    watcherGap: "Shortest time between Watcher runs (minutes)",
+    watcherClock: "Watcher runs",
     watcherWhileBusy: "While a Task is open (Watcher events)",
     versions: "Script versions",
     nextWatch: "Next Watcher run",
@@ -315,7 +345,7 @@ export function DutiesPanel({
             <div className="text-xs text-muted-foreground">
               {triggerSummary(duty.trigger, ja)} · {words.next}:{" "}
               {formatTime(duty.next_scheduled_at, locale, timeZone)} ·{" "}
-              {words.agent}: {duty.agent.id}@{duty.agent.version}
+              {targetLabel(duty)}
               {!duty.mine && ` · ${words.requester}: ${duty.requester}`}
             </div>
             {duty.halt && duty.halt !== "paused" && (
@@ -622,12 +652,16 @@ type DutyTrigger = {
   allow_own_events?: boolean;
   url: string | null;
   secret: string | null;
+  /** Whether a webhook has a signing secret; without one it refuses requests. */
+  secret_issued?: boolean | null;
   /** Where another Node sends a `node_event` trigger's events (#1013). */
   node_id?: string | null;
 };
 
 /** A Duty's triggers besides the clock and the events they brought (#1011, #1656).
- *  A webhook's signing secret is shown once, on creation or replacement. */
+ *  A webhook's signing secret is shown once, on creation or replacement. The
+ *  Tenant Configurator adds a webhook without one, so a person issues it here
+ *  (#1675). */
 function DutyTriggers({
   duty,
   canEdit,
@@ -729,6 +763,9 @@ function DutyTriggers({
         allowOwn: "自己イベントを許可",
         addWebhook: "webhook を追加",
         replaceSecret: "署名用シークレットを交換",
+        issueSecret: "署名用シークレットを発行",
+        secretMissing:
+          "署名用シークレットが未発行のため、届いたリクエストはすべて拒否されます。発行した値を送信側に設定してください。",
         addCompleted: "追加",
         source: "元の職務の ID",
         nodeEvent: "別のノードからのイベント",
@@ -773,6 +810,9 @@ function DutyTriggers({
         allowOwn: "Allow own events",
         addWebhook: "Add a webhook",
         replaceSecret: "Replace signing secret",
+        issueSecret: "Issue signing secret",
+        secretMissing:
+          "This webhook refuses every request until you issue its signing secret and set it at the sender.",
         addCompleted: "Add",
         source: "Source Duty ID",
         nodeEvent: "Event from another Node",
@@ -882,7 +922,9 @@ function DutyTriggers({
                   })
                 }
               >
-                {words.replaceSecret}
+                {trigger.secret_issued === false
+                  ? words.issueSecret
+                  : words.replaceSecret}
               </Button>
             )}
             {canEdit && (
@@ -899,6 +941,9 @@ function DutyTriggers({
               >
                 {words.remove}
               </Button>
+            )}
+            {trigger.kind === "webhook" && trigger.secret_issued === false && (
+              <Hint>{words.secretMissing}</Hint>
             )}
           </li>
         ))}
@@ -1199,15 +1244,20 @@ function DutyEditor({
     data,
     data.registry.find(
       (e) =>
+        form.target === "agent" &&
         e.kind === "agent" &&
         e.id === form.agentId.trim() &&
         e.version === form.agentVersion.trim(),
     ),
     undefined,
-    form.agentId === initial.agentId &&
+    form.target === initial.target &&
+      form.agentId === initial.agentId &&
       form.agentVersion === initial.agentVersion
       ? saved
       : undefined,
+    // The Conductor runs on the Tenant's model unless the Duty names one.
+    form.target === "conductor",
+    form.target === "conductor",
   );
   const problems = formProblems(form);
   const set = <K extends keyof DutyForm>(key: K, value: DutyForm[K]) =>
@@ -1267,38 +1317,62 @@ function DutyEditor({
           onChange={(event) => set("goal", event.target.value)}
         />
       </Field>
-      <Field label={t("dutyPlaybook")}>
+      <Field label={words.target}>
         <NativeSelect
-          aria-label={t("dutyPlaybook")}
-          value={form.playbook}
-          onChange={(event) => set("playbook", event.target.value)}
+          aria-label={words.target}
+          value={form.target}
+          onChange={(event) =>
+            set("target", event.target.value as DutyForm["target"])
+          }
         >
-          <option value="">{t("playbookDutyNone")}</option>
-          {dutyPlaybooks.map((entry) => (
-            <option
-              key={entry.id + "@" + entry.version}
-              value={entry.id + "@" + entry.version}
-            >
-              {entityName(entry)} · {entry.version}
-            </option>
-          ))}
+          <option value="agent">{words.targets.agent}</option>
+          <option value="playbook">{words.targets.playbook}</option>
+          <option value="conductor">{words.targets.conductor}</option>
         </NativeSelect>
       </Field>
-      <Hint>{t("playbookDutyHelp")}</Hint>
-      <div className="grid gap-3 sm:grid-cols-2">
-        <Field label={words.agentId}>
-          <Input
-            value={form.agentId}
-            onChange={(event) => set("agentId", event.target.value)}
-          />
-        </Field>
-        <Field label={words.agentVersion}>
-          <Input
-            value={form.agentVersion}
-            onChange={(event) => set("agentVersion", event.target.value)}
-          />
-        </Field>
-      </div>
+      {form.target === "playbook" && (
+        <>
+          <Field label={t("dutyPlaybook")}>
+            <NativeSelect
+              aria-label={t("dutyPlaybook")}
+              value={form.playbook}
+              onChange={(event) => set("playbook", event.target.value)}
+            >
+              <option value="">{words.choosePlaybook}</option>
+              {dutyPlaybooks.map((entry) => (
+                <option
+                  key={entry.id + "@" + entry.version}
+                  value={entry.id + "@" + entry.version}
+                >
+                  {entityName(entry)} · {entry.version}
+                </option>
+              ))}
+              {form.playbook &&
+                !dutyPlaybooks.some(
+                  (entry) => entry.id + "@" + entry.version === form.playbook,
+                ) && <option value={form.playbook}>{form.playbook}</option>}
+            </NativeSelect>
+          </Field>
+          <Hint>{t("playbookDutyHelp")}</Hint>
+        </>
+      )}
+      {form.target === "conductor" && <Hint>{words.conductorHint}</Hint>}
+      {form.target === "agent" && (
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label={words.agentId}>
+            <Input
+              value={form.agentId}
+              onChange={(event) => set("agentId", event.target.value)}
+            />
+          </Field>
+          <Field label={words.agentVersion}>
+            <Input
+              value={form.agentVersion}
+              onChange={(event) => set("agentVersion", event.target.value)}
+            />
+          </Field>
+        </div>
+      )}
       {taskModel.fields}
       {taskModel.dialog}
       <Field label={words.timing}>
@@ -1397,6 +1471,7 @@ function DutyEditor({
       />
       {spaces.isError && <Alert>{t("scratchLoadError")}</Alert>}
       <Hint>{words.scriptHint}</Hint>
+      {form.target === "conductor" && <Hint>{words.conductorScriptHint}</Hint>}
       <ScriptFields
         label={words.router}
         on={form.routerOn}
@@ -1419,7 +1494,13 @@ function DutyEditor({
         onSource={(source) => set("watcherSource", source)}
         onTool={(tool) => set("watcherTool", tool)}
       >
-        <Field label={words.watcherEvery}>
+        {form.watcherCron && (
+          <Hint>
+            {words.watcherClock}:{" "}
+            {clockSummary(form.watcherCron, locale === "ja-JP")}
+          </Hint>
+        )}
+        <Field label={form.watcherCron ? words.watcherGap : words.watcherEvery}>
           <Input
             inputMode="numeric"
             value={form.watcherEveryMinutes}

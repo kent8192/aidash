@@ -8,6 +8,7 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use super::*;
 use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
+use aidash_server::database::test_root;
 use reinhardt::query::{Alias, Expr, Query};
 use std::collections::BTreeMap;
 
@@ -386,7 +387,11 @@ async fn card_state(s: &Scenario) -> String {
 		),
 	)
 	.await;
-	let run = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		s.runtime.store.run(outside, &TEST_FIXTURE, s.run).await
+	})
+	.await
+	.unwrap();
 	format!(
 		"Card closed_at {closed:?}; Conductor phase {:?}, team_wait {}",
 		run.phase(),
@@ -454,14 +459,14 @@ async fn item_runs(s: &Scenario, queue: &Value) -> BTreeMap<String, Run> {
 			)
 		})
 		.collect();
-	s.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter_map(|run| tasks.get(&run.task_id).cloned().map(|id| (id, run)))
-		.collect()
+	aidash_server::database::test_root(async |outside| {
+		s.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.filter_map(|run| tasks.get(&run.task_id).cloned().map(|id| (id, run)))
+	.collect()
 }
 
 fn in_flight(runs: &BTreeMap<String, Run>) -> usize {
@@ -514,7 +519,10 @@ async fn planned_queue_notices_bind_messages_in_the_conductors_thread(
 	let store = &scenario.runtime.store;
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
 	let inputs = loop {
-		let inputs = store.run_inputs(&TEST_FIXTURE, scenario.run).await.unwrap();
+		let inputs =
+			test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, scenario.run).await)
+				.await
+				.unwrap();
 		let result = inputs.iter().any(|i| {
 			if pass_to_participant {
 				i.content.contains("Collected result 1.")
@@ -547,10 +555,13 @@ async fn planned_queue_notices_bind_messages_in_the_conductors_thread(
 	);
 	let team: Uuid = serde_json::from_value(card["task_plan"]["cards"]["batch"].clone()).unwrap();
 	assert_ne!(team, scenario.thread);
-	let home = store
-		.snapshot(&TEST_FIXTURE, scenario.thread)
-		.await
-		.unwrap();
+	let home = aidash_server::database::test_root(async |outside| {
+		store
+			.snapshot(outside, &TEST_FIXTURE, scenario.thread)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		inputs
 			.iter()
@@ -630,7 +641,11 @@ async fn a_queue_starts_with_four_items_in_flight_and_the_rest_pending(
 	assert_eq!(runs.len(), 4, "only running items have a Run");
 	assert!(runs.values().all(|run| !tasks.contains(&run.task_id)));
 	assert_eq!(in_flight(&runs), 4);
-	let conductor = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+	let conductor = aidash_server::database::test_root(async |outside| {
+		s.runtime.store.run(outside, &TEST_FIXTURE, s.run).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		conductor.recovery.team_tasks.len(),
 		1,
@@ -1131,7 +1146,11 @@ async fn an_ordinary_run_that_is_throttled_waits_in_a_shared_outage(
 		}
 	}
 	assert_eq!(throttle_rows(&s).await, 1);
-	let run = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		s.runtime.store.run(outside, &TEST_FIXTURE, s.run).await
+	})
+	.await
+	.unwrap();
 	assert!(!run.phase().is_terminal(), "{:?}", run.causes);
 	assert_eq!(
 		count(
@@ -1392,8 +1411,15 @@ async fn resume_as_person(s: &Scenario) -> (u16, Value) {
 /// completion starts the resumed items.
 async fn resume_as_conductor(s: &Scenario, key: &str) -> Value {
 	use aidash_server::authorization::services::execution::StepAuthority;
-	let root = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
-	let authority = StepAuthority::begin(&s.runtime, &root).await.unwrap();
+	let root = aidash_server::database::test_root(async |outside| {
+		s.runtime.store.run(outside, &TEST_FIXTURE, s.run).await
+	})
+	.await
+	.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &s.runtime, &root).await)
+			.await
+			.unwrap();
 	let result = authority
 		.team_call(
 			&s.runtime,
@@ -1787,13 +1813,12 @@ async fn stopping_the_flow_cancels_every_item_and_nothing_revives_or_starts(
 	let (s, _) = open_queue(&fixture, 6, None).await;
 	let q = queue(&s).await;
 	assert_eq!((n(&q, "running"), n(&q, "pending")), (4, 2), "{q}");
-	let root = s
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, s.run)
-		.await
-		.unwrap()
-		.task_id;
+	let root = aidash_server::database::test_root(async |outside| {
+		s.runtime.store.run(outside, &TEST_FIXTURE, s.run).await
+	})
+	.await
+	.unwrap()
+	.task_id;
 	let browser = common::BrowserMapping::new(&s.runtime, "acme", "alice").await;
 	let (status, stopped) = browser
 		.send(
@@ -1883,7 +1908,11 @@ async fn a_document_that_carries_a_limit_is_refused_with_the_rule(
 	let w = worker(&s);
 	let mut refusal = None;
 	for _ in 0..50 {
-		let run = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			s.runtime.store.run(outside, &TEST_FIXTURE, s.run).await
+		})
+		.await
+		.unwrap();
 		refusal = run
 			.context
 			.events()
@@ -1895,7 +1924,11 @@ async fn a_document_that_carries_a_limit_is_refused_with_the_rule(
 		tick(&w).await;
 	}
 	let Some(refusal) = refusal else {
-		let run = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			s.runtime.store.run(outside, &TEST_FIXTURE, s.run).await
+		})
+		.await
+		.unwrap();
 		let events: Vec<String> = run
 			.context
 			.events()
@@ -1932,7 +1965,13 @@ async fn sweep_evaluation_revisits_a_busy_card_without_consuming_its_round(
 	let original = s.thread;
 	// Keep the first Card's item Runs out of the worker while setting up
 	// the second. Both queues must still have running items at evaluation.
-	let mut setup = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let mut setup = s
+		.runtime
+		.store
+		.pool
+		.begin_elsewhere(&TEST_FIXTURE)
+		.await
+		.unwrap();
 	let held = aidash_server::database::lock_order::scalar_all::<Uuid>(
 		&mut *setup,
 		aidash_server::database::lock_order::LockResource::TaskExecutions,
@@ -1959,16 +1998,15 @@ async fn sweep_evaluation_revisits_a_busy_card_without_consuming_its_round(
 	.await;
 	assert_eq!(status, 200, "{opened}");
 	s.thread = serde_json::from_value(opened["id"].clone()).unwrap();
-	s.run = s
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| r.thread_id == s.thread)
-		.unwrap()
-		.id;
+	s.run = aidash_server::database::test_root(async |outside| {
+		s.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| r.thread_id == s.thread)
+	.unwrap()
+	.id;
 	plan.lock().unwrap().conductor = VecDeque::from([
 		call("goal_propose", json!({"goal": "Process every item."})),
 		call(
@@ -2148,7 +2186,9 @@ async fn two_plan_queues_share_one_start_then_fill_without_an_evaluation(
 	.await;
 	let run = s.until(RunPhase::Waiting).await;
 	let f = &s.runtime;
-	let authority = StepAuthority::begin(f, &run).await.unwrap();
+	let authority = test_root(async |outside| StepAuthority::begin(outside, f, &run).await)
+		.await
+		.unwrap();
 	authority
 		.team_call(
 			f,
@@ -2257,7 +2297,11 @@ async fn open_reader_queue(
 		.members["feeder"]
 		.run
 		.unwrap();
-	let feeder = s.runtime.store.run(&TEST_FIXTURE, feeder_id).await.unwrap();
+	let feeder = aidash_server::database::test_root(async |outside| {
+		s.runtime.store.run(outside, &TEST_FIXTURE, feeder_id).await
+	})
+	.await
+	.unwrap();
 	(s, feeder)
 }
 
@@ -2303,7 +2347,9 @@ async fn a_final_wave_replays_its_own_receipt_after_resuming_an_earlier_page(
 	let (s, feeder) = open_reader_queue(&fixture, false).await;
 	let f = &s.runtime;
 	let store = &f.store;
-	let authority = StepAuthority::begin(f, &feeder).await.unwrap();
+	let authority = test_root(async |outside| StepAuthority::begin(outside, f, &feeder).await)
+		.await
+		.unwrap();
 	let wave = |id: &str, last: bool| json!({"queue":QUEUE,"wave":"same name","final":last,"items":[{"item_id":id,"instruction":format!("Read {id}")}]});
 	let first = authority
 		.team_call(f, &feeder, "queue_enqueue", wave("p1", false), "first")
@@ -2347,8 +2393,7 @@ async fn a_final_wave_replays_its_own_receipt_after_resuming_an_earlier_page(
 	assert!(rolled_back.state.items["p1"].awaiting_correction);
 	for id in [left, right] {
 		assert!(
-			!store
-				.run_inputs(&TEST_FIXTURE, id)
+			!test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, id).await)
 				.await
 				.unwrap()
 				.iter()
@@ -2390,8 +2435,7 @@ async fn a_final_wave_replays_its_own_receipt_after_resuming_an_earlier_page(
 	for (reader, id) in [("left", left), ("right", right)] {
 		let expected = format!("Correct p1 for {reader}");
 		assert_eq!(
-			store
-				.run_inputs(&TEST_FIXTURE, id)
+			test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, id).await)
 				.await
 				.unwrap()
 				.iter()
@@ -2430,7 +2474,9 @@ async fn growth_survives_a_busy_first_reader_and_rechecks_the_limit_after_two_st
 	};
 	let (s, feeder) = open_reader_queue(&fixture, true).await;
 	let f = &s.runtime;
-	let authority = StepAuthority::begin(f, &feeder).await.unwrap();
+	let authority = test_root(async |outside| StepAuthority::begin(outside, f, &feeder).await)
+		.await
+		.unwrap();
 	let wave = |ids: &[&str]| {
 		let items = ids
 			.iter()
@@ -2532,7 +2578,10 @@ async fn growth_survives_a_busy_first_reader_and_rechecks_the_limit_after_two_st
 		for recipient in ["left", "right"] {
 			let run = initial.executions[id].participants[recipient].run.unwrap();
 			let notice = format!("Correct {id} for {recipient}");
-			let inputs = f.store.run_inputs(&TEST_FIXTURE, run).await.unwrap();
+			let inputs =
+				test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run).await)
+					.await
+					.unwrap();
 			assert_eq!(
 				inputs
 					.iter()
@@ -2585,7 +2634,9 @@ async fn an_interrupted_handoff_recovers_both_source_queues_until_team_stop(
 	.await;
 	let run = s.until(RunPhase::Waiting).await;
 	let f = &s.runtime;
-	let authority = StepAuthority::begin(f, &run).await.unwrap();
+	let authority = test_root(async |outside| StepAuthority::begin(outside, f, &run).await)
+		.await
+		.unwrap();
 	authority
 		.team_call(
 			f,
@@ -2705,7 +2756,9 @@ async fn enqueue_rechecks_live_capacity_without_reclaiming_an_existing_slot(
 	use aidash_server::authorization::services::execution::StepAuthority;
 	let (s, feeder) = open_reader_queue(&fixture, false).await;
 	let f = &s.runtime;
-	let authority = StepAuthority::begin(f, &feeder).await.unwrap();
+	let authority = test_root(async |outside| StepAuthority::begin(outside, f, &feeder).await)
+		.await
+		.unwrap();
 	let page = |id: &str| json!({"queue":QUEUE, "items":[{"item_id":id,"instruction":format!("Read {id}")}]});
 	authority
 		.team_call(f, &feeder, "queue_enqueue", page("p1"), "one")
@@ -2789,9 +2842,10 @@ async fn first_plan_read_fetches_the_journals_once(
 	)
 	.await;
 	let root = scenario.until(RunPhase::Waiting).await;
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let operations: Vec<_> = (0..entries)
 		.map(|i| {
 			let count = items / entries + usize::from(i < items % entries);
@@ -3257,9 +3311,10 @@ async fn setup_plan_scenario(
 	)
 	.await;
 	let root = scenario.until(RunPhase::Waiting).await;
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let plan = json!({
 		"revision": 0,
 		"operations": [{
@@ -4102,9 +4157,10 @@ async fn plan_reads_distinguish_timeout_from_empty_plan(
 	)
 	.await;
 	let root = scenario.until(RunPhase::Waiting).await;
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 
 	// 1) Normal reads on an empty plan succeed on both entry points.
 	let (status, ok_api) = common::get(

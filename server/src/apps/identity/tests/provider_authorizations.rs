@@ -93,21 +93,37 @@ impl Store for MemoryStore {
 	fn resource(&self, id: Uuid) -> String {
 		format!("memory/{id}")
 	}
-	async fn create(&self, _: &str, id: Uuid) -> Result<()> {
+	async fn create(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		id: Uuid,
+	) -> Result<()> {
 		self.versions
 			.lock()
 			.unwrap()
 			.insert(self.resource(id), vec![]);
 		Ok(())
 	}
-	async fn add_version(&self, _: &str, resource: &str, key: &SecretString) -> Result<String> {
+	async fn add_version(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		resource: &str,
+		key: &SecretString,
+	) -> Result<String> {
 		let mut versions = self.versions.lock().unwrap();
 		let entry = versions.get_mut(resource).unwrap();
 		// Retain the fixture key so the test can prove which key was stored.
 		entry.push(key.expose_secret().to_owned());
 		Ok(format!("{resource}/versions/{}", entry.len()))
 	}
-	async fn versions(&self, _tenant: &str, resource: &str) -> Result<Vec<String>> {
+	async fn versions(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		resource: &str,
+	) -> Result<Vec<String>> {
 		Ok((1..=self
 			.versions
 			.lock()
@@ -117,13 +133,28 @@ impl Store for MemoryStore {
 			.map(|n| format!("{resource}/versions/{n}"))
 			.collect())
 	}
-	async fn disable(&self, _tenant: &str, _: &str) -> Result<()> {
+	async fn disable(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		_: &str,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn destroy(&self, _tenant: &str, _: &str) -> Result<()> {
+	async fn destroy(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		_: &str,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn delete(&self, _tenant: &str, resource: &str) -> Result<()> {
+	async fn delete(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		resource: &str,
+	) -> Result<()> {
 		self.versions.lock().unwrap().remove(resource);
 		Ok(())
 	}
@@ -389,7 +420,12 @@ async fn member_context(fixture: &Fixture) -> String {
 	let service = Authorization {
 		pool: fixture.f.store.pool.clone(),
 	};
-	let revision = service.snapshot("alpha").await.unwrap().revision;
+	let revision = aidash_server::database::test_root(async |outside| {
+		service.snapshot(outside, "alpha").await
+	})
+	.await
+	.unwrap()
+	.revision;
 	let policy: PolicyBundle = serde_json::from_value(json!({
 		"tenant":"alpha","subjects":{"alice":{"kind":"user"}},
 		"policies":[{"id":"provider-management","effect":"allow","subjects":{"ids":["alice"]},
@@ -1090,7 +1126,12 @@ async fn mapped_subjects_need_the_provider_credential_management_permission(
 	let service = Authorization {
 		pool: fixture.f.store.pool.clone(),
 	};
-	let revision = service.snapshot("alpha").await.unwrap().revision;
+	let revision = aidash_server::database::test_root(async |outside| {
+		service.snapshot(outside, "alpha").await
+	})
+	.await
+	.unwrap()
+	.revision;
 	service
 		.replace("alpha", revision, policy, "deployment_administrator")
 		.await

@@ -5,7 +5,6 @@ use aidash_domain::{
 	capabilities::{
 		CoreCapabilities,
 		operations::{
-			MountedFile,
 			reconciliation::{Area, Limits, Snapshot},
 			runner::HealthProfile,
 		},
@@ -16,6 +15,10 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+/// Exclusive ownership of a job's output transfer until settlement or cancellation.
+pub type ExternalArtifactWriter = Box<dyn Send + Sync>;
+
 /// A request of an External Agent harness for permission, as its Runner reports it.
 #[derive(Debug, Clone)]
 pub struct ExternalAgentPermission {
@@ -64,7 +67,7 @@ pub type OperationReconciliationScopeWork<'o> = Box<
 
 #[async_trait]
 pub trait OperationReconciliationRepository: Send + Sync {
-	async fn snapshot(&self, id: Uuid) -> Result<Snapshot>;
+	async fn snapshot(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Snapshot>;
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
@@ -80,6 +83,17 @@ pub trait OperationReconciliationRepository: Send + Sync {
 		_source: &crate::external_agent::ResolvedMaterial,
 		_offset: u64,
 	) -> Result<Vec<u8>> {
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
+	}
+	/// Return `None` when another reconciler owns this job. The guard must
+	/// survive Runner I/O and settlement without borrowing a transaction.
+	async fn try_acquire_external_artifact_writer(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_job: Uuid,
+	) -> Result<Option<ExternalArtifactWriter>> {
 		Err(crate::Error::Internal(
 			"this host does not implement the operation".into(),
 		))
@@ -181,7 +195,6 @@ pub enum SignInEnd {
 #[async_trait]
 pub trait OperationReconciliationScope: Send {
 	fn limits(&self) -> Limits;
-	fn timeout_ceiling(&self, kind: &str) -> Option<u64>;
 	async fn load(&mut self, id: Uuid, run: Uuid) -> Result<Loaded>;
 	async fn configuration(&mut self) -> Result<CoreCapabilities>;
 	async fn require_builtin(&mut self, kind: &str) -> Result<()>;
@@ -200,8 +213,6 @@ pub trait OperationReconciliationScope: Send {
 	}
 	async fn set_area(&mut self, state: &str) -> Result<()>;
 	async fn persist(&mut self, operation: &Snapshot) -> Result<()>;
-	async fn dispatch_files(&mut self, operation: &Snapshot) -> Result<Vec<MountedFile>>;
-	async fn read_chunk(&mut self, file: &MountedFile, offset: u64) -> Result<Vec<u8>>;
 	async fn event(&mut self, data: Value) -> Result<()>;
 	async fn record_external_agent_history(
 		&mut self,

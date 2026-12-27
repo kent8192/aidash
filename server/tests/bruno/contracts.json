@@ -16,6 +16,14 @@
     "AllocationHealth": "8bd2d25d4c2ac601269b1f7a835ef79ef0b388062d4d21a33587e782c2c6d608",
     "Allowance": "68415f7a045f315af2688aa07924ec07d960703b1f7ddb2d2741cfc87ad0837d",
     "AppGraphqlResponse": "e9a9f443efcfd9482b48958ddb7034a7566c22c6c33eb75fad6802f93323f56e",
+    "AppListingOrigin": "46e58c29db49408ef9d84fec7726080729f54bba1001d06c7141d08327f3f06b",
+    "AppPlacementDto": "8ee23afb0b295f12aa43061594433e4313227affd31d7c9a8f88a56ec896fbc9",
+    "AppReview": "fe61defa9127606adfee161aa281500aa371176843c1ed6a90a03217ac4b1216",
+    "AppReviewAgent": "688b5256e935234ac0cd4babeeb847f386aad7efb590835ad540828685eee426",
+    "AppReviewTool": "2b0e0d15cc7a5d5a26d8da6e16f53d002ea61dccb3e06edb75d044fd49d9f7bd",
+    "AppSource": "8e0153e41667fd690db7f554501ee929c31a28390b0bac89a1184dbb5fe522f9",
+    "AppTicketResponseDto": "b32830813e7a2d0a64daf3d720891f32acf9fe370ef372e5148bc07d3f392f58",
+    "AppVersionDto": "4ea695ba605d63e66a7185c96cc1fd0fd3be855a8d84c5125d5d99a97bb140de",
     "Appended": "4ad993df4a6e86e9e1e08c0fa45226969f1ce0df1d4a5c43c5b765c264980eaa",
     "ApplicationFailureCode": "a267a3d1993999defb1c9b9edea36e21e977e124230920ebe82ce3f34240523a",
     "Applied": "c72f2f1c970416c22ab75e7beaee59dd6c8066ba4ace4776513a2577fafd44fe",
@@ -72,6 +80,7 @@
     "BudgetScope": "e10fae3305be941f69c8c481da1735888e725ea3991df1ceb5c0523511556852",
     "BudgetStanding": "70172adc38412363f41d7ebf48cbdd925561be01efde4bd03dc57d3df7e09040",
     "BudgetView": "680c7ce7d395e82b2c5b6a5f8b0f734c1aa924ca8efa8ac621316d9b9ea28bb3",
+    "BundledScriptToolDto": "ccfd37b14693ea082ab9dca2eb78aa2dcd435667c35f01214953a266edfb6bef",
     "CallCheckpoint": "541ca641184bf0d85da24f362e66023e2a2341cf44d4a748bc1ab21a61c760e5",
     "CapabilityError": "687b2705cae5667cecc814400f56961e416bb66167e3b95762c69ee69e2f4dfe",
     "CapabilityIdentity": "d0f19222b664f395ec7b504536eff38063bf0701fccab44ec0c5d28eb6d4cf66",
@@ -104,7 +113,7 @@
     "ChannelCitation": "337428a4c296ed47ef8c493c5d33f1abcd52b69e6b307e1175e7c0bf68304b38",
     "ChannelMessage": "8a28ad8a0dcf69a15382572095051c108b0b306f0fa7e3064b0847255f579f55",
     "ChannelMessagePage": "bacc9c1ee5ecb4d724e76a911c85adb99ac2420e042f7ade886ac4a3cf8b87bf",
-    "ChartDuty": "b1d58ec2f01d564d98c055d8695e45cd93c39409c15b87578cd610519d494d71",
+    "ChartDuty": "b45610b85fd385bc97d2ffbcfdd2fa0046ba6bc1fc81cfb82e52db3d1f722515",
     "ChartNode": "3eb414617cdb12a5af20d3c4c16aaf4daca1aa0422db6f794767d34045a44b77",
     "ChartSubnode": "47007acf92a8ede2446369f16d321184e7518419eb2a12e259b2361aab53dbca",
     "ChatTextField": "77e60c6fed3b50534273887f976afe26d3ee4c4a2e1667e3e540b5bf0a5796f9",
@@ -120,6 +129,7 @@
     "ConductorRefusals": "b7f457020f56e49ab75b49bc15393c98247527a65598c1a832e1302d1d80d9d0",
     "ConductorRequestGate": "ed680a808fb5344722d294b98fb3bed0ca0358002e02fdabc6706d57b5a1e7ef",
     "ConductorRequestId": "b18a9c20a52924124b436b7891580e75a5c919fec1008c058ef7371f11501d15",
+    "ConductorWork": "ac626e03a49baf090bb793720aa32525ec5dbe646a0dd8417ac23d49f40487f8",
     "ConfiguredAgent": "73ed38e00471fd071dfcacd6d104210965e9d9ac3ca0745decb4713093588b6a",
     "ConflictKind": "e394d07571301e0cb21d15b178d274d8b14b024e0b4825274a0af478be976fec",
     "ConnectionAuthorizationStarted": "61713da27b29764921e7d83ac2d7682dacca8653281a53d08f28030dcbb98734",
@@ -141,12 +151,15 @@
     "Conversation": "19dec6cc5d9e257b622883841b8f83ea916c6ca0cf669f74a0776f3d95105ac9",
     "CounterEvidenceListResponse": "4f6020d32a13b45e9e7705eb4317af121f44f4dc57bff07a7a84bb44022deacb",
     "CounterEvidenceView": "10806d65ef667de9b94b877ee5010961fa579ef7e7df8379849772e67dd63c71",
+    "CreateTrigger": "e4ae1d33d8884f7b657ccc554d4fe57114b81b8d43b86ebe3412a327948d2927",
+    "CreatedAppDuty": "f13512059f60e1e4bfe41acea88060f73e2a8c76f935a7311bb3d256254f9560",
     "CreatedTenant": "c06403963b07709be6775df9904888842f2f3952b87c79eb84507c90855bf5a1",
     "Credential": "79c798b33d43c3bb82ac7b4afb85bf10a63e4758459c7fe86adf36a04fc37dea",
     "CredentialMaximum": "47048820b603a58030bc01ea5bac9d8ceda22f25677870eb90606b087e8644ac",
     "CredentialRevocation": "df56fbd4e9270dd1aeb6c7a8c789b637fb2f065925fd4e5be2e2d07bfa300324",
     "CurrentWait": "fa3939405ce8ae19378c153a650adf01d596432cdea567fdea5f035d803a61d5",
     "Cwd": "5375405242e5db354e5453037e585741efc1ada21e307dcc3dc3c01eef7b9bdd",
+    "DataFlowState": "afe1eb2e8e62802176d2888566d3ed33d1c3206a53f33357af62adb4cd1a87cc",
     "DataProtection": "8a8777d4f60c32613406212730e98ed3b9745b1a673660b5562c622df098c79d",
     "DataProtectionAffected": "acd532ad2605c40b805b3e446bcb67b1d007ef8e4ab2ab76475acf6bc31ca3e2",
     "DataProtectionImpact": "549c206ed2ba98aaf90bb24a8bbfb1c1332cc019f0299ec22513b2820fc2aede",
@@ -157,6 +170,7 @@
     "Declined": "bb9427d1a733b1e38eafca173dcf3c05c36c8495771395ee08bec23b9b662432",
     "DeclinedCall": "1f196a68f7a2faac94364680f6286e3a6aec9e6f5c728c8ebae892ffb687e0d7",
     "DeferredRead": "a73e28a91b28f8f229e3fb48c232658ff878afddc6715517f4f2c8de0c84cfc2",
+    "Definition": "034af85c3d7431a0ab04dd0a8f2312fa97c140f5526256b6f787e1eab49eee7f",
     "DegradedContext": "19cb9f1eeab505b2a87ea91d489e496dfe4eddbbf43440844dbaa0572806d54a",
     "DegradedStep": "ad4d07df21e76bd5ea4682aeca05783090ea7e982cc522c6b224dec83e02ad80",
     "Delegation": "57f69873e461eb327aa4cdaf95277cb9a4e62e60aa0024de7be1091c930612cf",
@@ -200,12 +214,12 @@
     "DutyEvent": "815aa9df1e78ae1f3a4888466fd27a2b72cf4cad83cc78763c849807c2f09fbd",
     "DutyEventReceipt": "6afc0d100af93d195e5e377e203f4e73a5080170b5207bd32497103be571c0d1",
     "DutyNotice": "f21cb8496dd7e709f6428863139edf0dd51121f90d24ec00210aea5eed4dd74c",
-    "DutyTemplate": "33f06ba38397fa2fdeb8fd2bbee87e9710e051da3d3824d47f07838b7510c297",
+    "DutyTemplate": "9d2141d79c64c509eba1a5e7ef7e18b588412a1d275634492bf80f3fefba6dc8",
     "DutyTemplateAgent": "288b9559e9e054ecb79e6378ab3abf9c52f52c13689b6ae2eee5384a2f3330a3",
     "DutyTemplateInstalled": "0cee5b1ac11501051b8568869219f3ae14a245cc8218c0f7825df301762b81b4",
     "DutyTemplateSource": "39502ba10854572cc6e58827936cbb7b1855ad4c867bba5c26cf0819935dd881",
     "DutyTemplateTrigger": "b1c1c8528289b1b51bf31bfc3fb88b6844acfab2d1eb322773def0a87d86f52b",
-    "DutyView": "dbb3949cb913a369c43d92ce8bf92a143f071c8acc5bc1c26a3d9e209ba33d63",
+    "DutyView": "7ad0c5b75631f68422f488f74491bb5a5e0747b652215ed2b08488aafa054569",
     "Edit": "3d28356c919e2ab4ba3dd4a0ecabbb70af02710f606dc1fed368855a16c1720d",
     "Effect": "4094de294376f2fa8a7cd5ad4639b0a4c3475e3b848a4fb72368a11cb2f538ef",
     "EffectivePodCapacity": "120cbae915556c324ffe5b01f16950fc65a10d1b8b4df18b8b0eee32445c0d1e",
@@ -220,7 +234,7 @@
     "Event": "234d19db56cd896cda662d332c52f4b8706856f0eca70ed9397daba34eb5bac8",
     "EventOutcome": "030b0495dad6aa26d81695ef78987c226c31dc7607f5790150bf756ff1e2b74b",
     "EventPage": "bcbc81980ffee885579f078361417669db9971510728098ccf7421aa4f2945c0",
-    "EventSource": "441ef5f2f961d32b04182e0f05d0c8d28b01738e8dd05c4a1eaefec446afc89c",
+    "EventSource": "8edc57d8b628282bd8cce0a79d6c3e07fe0a91450e2a6ab2270d33d509360494",
     "Evidence": "9d40b1fa78e4b06c34dc001d9a0b0f7d9f1017c8a63435da950ec25b80a1ffcb",
     "Evidence2": "fef7505f942687d1bfa567d1fb4f524b1a6a9268306357ef2ae23bf47191c35c",
     "EvidenceFingerprint": "2ecb68420e64c931fb080104a6f22b8a2757a51265cac3ceab1be3b811db3bb2",
@@ -261,7 +275,12 @@
     "Finding": "9696b3b60c0470422f30054a47e90507063564a05f41f41ef87acd14138b626c",
     "Finding2": "4171ff1c053dcd7d1821cb580c208dcd95cda2901d30c1cf3deffe488a0b12ed",
     "Findings": "1611fdcc3cae3846303a9106413c81b4bcc1e41c98ba746e66cb0f1f3805d0d7",
+    "FlowCoverage": "347c598df9977adae60b9ebb555489534abee07788346ea21a96f0902964c05d",
     "FlowNode": "a32ab7cff7237375d92bbf10d09b67ed0de35fd282677392bf1fb46f9c0487cd",
+    "FlowNode2": "9edd3d3fcc78ed9366b3008c66837483212d924ec71947f4297232f2a2e0314e",
+    "FlowReader": "cba891260ab75444b14f190facf14d9fe58d50db6ed357dd894ee1d252ac3ea6",
+    "FlowReaders": "ffc279b95786dd096a6d806cc257d93eac9ab93ee12a3c3e1a400e04e4608f0f",
+    "FlowSourceState": "2981174b864cb391dd9548a1615013187b5e03d507056e14bbbc92012569bce9",
     "FlowStopped": "2899823b7063f0d5b6c6959722487691e693bd94308ea94ae9d1a44e4bfc5ee2",
     "FoldFailureCode": "51db1d9c2269220c8b3abb37ce2b4547587b7964c2cbe9eeef83cd030fa70cbb",
     "FoldVerificationPolicy": "b029614beeaba563630e6ab28c43d2b5f30bb72118e0ae771916d2560fc925fd",
@@ -281,7 +300,7 @@
     "GenerationUsage": "142350c79e4f47e733e60ddaabc4ecfa50837a89e71484e2a314ee49102e61e7",
     "GoalJudgeFailureCode": "111cc7273cbf34cfb3f20b1f965069ecdedde5b88fe193a29b25e92e44e7bb8a",
     "GoalJudgeModel": "75ab1432891b29e01399c54dae4e327e609eee7539f6db0ebf065c3ed8eeb7f5",
-    "GoalNotice": "432932143c351e47b71a056fd745192aaa6bfe22bac75afef73a2ac88d090294",
+    "GoalNotice": "aea7f5e9c0a8c63afbfb79d9af45ddbdfcfd292d9b5c040bebccbeb51a333c63",
     "GoalRevision": "bdd237a0cc28c15f863eb57bd9bd2aa4fcc709b0399ac74f680cb70b6cf45ec9",
     "GrantListResponse": "e36eabe59e6004a855cad6cd865bde13d2871300e125ac59da96baf7979a01bc",
     "Group": "b1c193f7b2b78d0954bb3c3b637e9737172a79aea09060e40823c367ceb8fe10",
@@ -444,7 +463,9 @@
     "PinnedAgentPlugin": "48d4e3e2f60020fb548f9f9765697e6912ca9c365530a72c03e28788d0d337b4",
     "PinnedServer": "405202b4bd5f3446b8d589fe92f6a9d6984464bd6ee6dd0f5a62cb0350098953",
     "PinnedTool": "ea97675a4b1e67cf76f02a36734ac23fdb3b7b9d8c583bda280df007617d16b4",
+    "PlacementAuditEntryDto": "2284d0fde1d165f981e52184a512002a3ca111eb8315a5dbbfa901603b69385a",
     "PlacementFailureCode": "31683069e3592308dda3c46c33a6e2d33acbbac81fcfebc06e8082b9e86d2a4d",
+    "PlacementScopeKind": "528678c56da104dac07d74b6d225230dcd95c70b37c19b52e78fe895ebcaa101",
     "PlacementWait": "740da680a74ac348205ea8abf14297a93991d415d790c3db307e46d622a44bec",
     "PlanAuthorizationCompleted": "7c8ff8df077f9a8778b043be343b189f593ffded76a74d09208147d6e291153a",
     "PlanAuthorizationOutcome": "372f74c5189bc5b6ce64accd0eb77c016a47ad99d41090c8e65fb36e4aab490e",
@@ -498,6 +519,7 @@
     "ProviderFailureCode": "63414df84a61b7840fd4c477ad503fef6781a9d86fb01fd3f88bae73467d2c2a",
     "ProviderIdentity": "cc04629214d47c297938eaff332b5ab545d4b8b0046ac3e25fe946d1f28719d9",
     "ProviderToolActivity": "56be077c84494d932ca45250cfef52e2a11c50a0146e67472eeb2e8744b46668",
+    "PublishedAppDto": "ee1343be484b9f312fe3bf3de17ba4c4b837cb73ed8f2006a04440a84140c2dd",
     "PurgeProgress": "2d641f5d65b79d06c9c9ea8b8fb2e1a82afcdb51f4e1cb22bff473954a851353",
     "QualifiedRef": "1932e34edd9c08f547a7435a089cc6f454cd4f8b3e00dfaa94dd4caae23d608b",
     "QueueEvent": "3d50cdc31b7d63eba88662be82e5ca8b8791dd8a44f0439fbf2501f32a79a154",
@@ -566,13 +588,13 @@
     "RetryClass": "6b15ab8ef6d4e17c704c654283c334cf6b97d8f331b1fad4a35a622a05941424",
     "RetryState": "3a13b08ee03acfa6a28744160fba38fa34af47451b10188293bc9f0b8922b45e",
     "ReviewInstallation": "07d6d83966266678160cbb7a480baeb1a01573391b0734f1375bd2e0042e1f42",
-    "ReviewItem": "84889ef5a3c2c3dd4a89bae509d0b5592f5ef418db963fa08d0ae7f142689c27",
+    "ReviewItem": "476b9c9b88f25eedf36a3dfc0cf61a5a7372668e7bb96ec6ec40f4023c652023",
     "ReviewStatus": "061cb64f4402877e11b54d340e14f815c1b70a3bc22a2306e603f17ed06da94d",
     "Revoked": "dde9f24ab7ca187de73ea79ff9ff54c415daedbed96d56a00f7f0ff960ca32db",
     "Role": "0bf5c345908698d3cce839457180ed4d9d15ab8d191971b55e08ad4d619ac91d",
     "Role2": "b686d87caf2a359cace901bb9e3f6832a8cd5b838a1c3c63bde294ee932a1957",
     "Route": "8aa19bdff6be7648c51e2a9f5e7daca2975d76f77fc46084f1771ada6a0a164c",
-    "RouterAction": "b82f75f74c40c6d63dd43bd6d7fc9b97fe88473aeb5dd1455e755c48503a2cb0",
+    "RouterAction": "e179f51353a5668531967cad95eb96f2246a087b98aca949c057aa36331a8035",
     "Rule": "cdc359837d09b37352b456b513716cfb5e7228f22688c38f9befc67f92db61b3",
     "RuleEffect": "93dfb370dcca57ba713790bc92487261140e45e43190b857499cc43dfc07ef8b",
     "RuleTarget": "c7dda65a74758d6c0d882a113966af433bf448d8e0c55149159140583bc7795a",
@@ -614,6 +636,7 @@
     "ScratchThreads": "d26f39f925b391237fa163a64c1b77b43d0d1983dd3bac3b9720e78d850855dc",
     "ScratchView": "621883df0ddde0984168de55b3504dbe1e1f0886bd0f3ac3ff7bfe21b72f93c5",
     "Script": "ba943c3a9485ef3c0a9a83da4c9a214345a7cbbf7ac1b9f40e7fd81dcbb47b2b",
+    "ScriptDataFlowsResponse": "c01be76265939443b6f9c8e5274bd54da59f4d46b2cacc5779e15860cfb663d8",
     "ScriptEffectsResponse": "eaab82b13df460a4549494492fd2a44cb42017ae05b5f69cbb875403839db1bb",
     "ScriptInvocationsResponse": "a58e84fca59536eeaab5a3c5393028401a9a10f84f136e5cf3f6d4d80bfe5ac1",
     "ScriptLanguage": "57ca0964ea5a0f316d3ca9ee5ff9a58e83b491d46f3093db7aea93108b2388c1",
@@ -643,6 +666,7 @@
     "SentResponse": "cef063bc7b1e4ac0796a420dcbb09bd6c622ddac562787296e1f81804a5997f4",
     "SentRound": "db68b0ba7380f5e18c0d16c94e034b85295026c08b50fc58d1a3e853bde5f4bf",
     "ServerName": "e06a10efe6402c0ec3cc111c1df78a1f0dc283df3e32828a1aaaf9f7c35c01fa",
+    "ServingVersionDto": "51a43826c4dd5514b0d833c608df020c2cd30c76ef8b44a831770230a18709b1",
     "SessionResponse": "48b06e00f586aa767787944256fced543daf40e977252a143d8a5f46c389361f",
     "SessionStatus": "d83a82010cdf243bd76bc7900d43d4dad37cae01a879540ba75d29903fecb952",
     "SettledDisposition": "ac40b5c1899a6bab7723bf9d655e60d28d7a85188a4258dd40f154253a33f1de",
@@ -653,6 +677,7 @@
     "SharedOutageHold": "5ded44507b41c86449a0e4880f3d40d4b07179aa5a1a3ad86dabb2303c680f0d",
     "SharedPodRefusal": "e8341a05af02dfc436a74ebb9c60e09612aa1739be66cc8895e23cb3f16ed78c",
     "SharingGrantView": "b43aa7c59c3be30ec5f10e888656da0e97743d52b74c9bfa19b1a2441c1a741f",
+    "ShownDutyDraft": "64a0c54aab92fddeb92b01c5170ce625a6c7b906054d035ed36850875fa6e238",
     "SignInFlow": "5ba25fbcc415a4b78001e07a343788eb05bb5db055e00354f19d3ff4a6e9d7a1",
     "SignInHold": "ad4e759073609e2df4f492d79d477c3596a507827794ca7ea884a011cb5f46de",
     "SiteSignin": "2c22f8f50f9fd824e614188dcaa499af514d3fa5d401e6387b1535cf3d2b97dd",
@@ -716,6 +741,7 @@
     "TaskUnrecordedCall": "b1755b3c93023e4b5da8679a0b092e1f52441b73ee64b803a4e58eb4739c1f08",
     "Template": "62b240d946211fb120a6409ce9ee76d72fa5c924652fc03e74b6eb4c73584094",
     "TenantAdministration": "dbacb5c81df0ea6dee23261f9973f5d595bcb20f22a3c61554aa1cdb3d58349d",
+    "TenantAppSummaryDto": "730227d97ffbae7136b216f8e19e5a25001e6eb7b93eb55716a263f4310df763",
     "TenantDataProtectionSettings": "0fb3297d77e544924063c789cc4d2621d71cd500dbaddf4132dd4e23c73cb9db",
     "TenantDeletionView": "b6af6886d563d343708d0a3dc57779d6711aafda0b4de3b04f6d78eb23813b4e",
     "TenantEmbeddingSelection": "7835fa4fb060048fc78a60748d82eabc4e50071260a2c86dd18b4d5396c792c1",
@@ -763,7 +789,7 @@
     "ThreadTopologyRevision": "79bc0c546b217716fee5d5b27bdb0ba511594c9f02552ebc4466d8f0724b6802",
     "ThreadUse": "8e1aab114b9302f3fe6d05a75b7a903618832ade4f43717f46e62b2e365b2ac2",
     "ThreadVisibility": "d3cd807848af0975ebd6bf1af1fda177ee0ddd8420c1f0bcfd6bc98ec15c8376",
-    "Tick": "72b173fbc5e3d3107259ad6147bb1634fb766d02017949c33cb75ebdb137c609",
+    "Tick": "65910c0d2a4c71e79f062bd2c20c057f25b21013a99a506359e36bfa2dea1826",
     "TickStatus": "ac5ae6fa5be50f6cf706029887d49f4febb7b4f9638bb6cb4b2c7ddb65fd81bd",
     "Ticket": "ae5704c550779c1d097fa87ee02b9eaba0b374fcb0286afce979397591801297",
     "TimeZones": "b3e341d93a8a230ca3b3d36f88d7d802e21e454d80f80ef1c2c9736a59754447",
@@ -804,7 +830,7 @@
     "TransactionVote": "fee745e6509f4aed616042fb4310e5b4762ba9475c9d56c9acea27c540c2db2a",
     "TransientError": "4a9ef417dae27c003e93377839fa6b41e00fdeae9f8c832c0d111137e8d6a703",
     "Trigger": "02ac27bd693808a6aba4a5b378508e2980a0e6e4cc612980efa5834d20e5adc6",
-    "TriggerView": "bc327f4ac261138e121fd2a16a72bb150f1c57d67a8593849f3075d77eca0814",
+    "TriggerView": "df87254dcad289bdb14ecd397a1a150b603ff6f9f1c4f81e0bfe1f5b25446762",
     "TryScriptToolResponse": "84daa0a6beb0ab125e6979aef1af11019ef68303e57250c7147df2f90febe149",
     "UnassignedTask": "c03ff26c28d8132d9e537053a9073b34a68512f2621efbd20a8c887b4bcf51d9",
     "Unconfirmed": "592883eaccf56013dfc2a3bbe12db49b73e84cf5efa9d607da5c39aea4bd52db",
@@ -812,6 +838,7 @@
     "UndoSupersessionResponse": "12df16c12e113d8820703025f84cf4d8d7973f7364b1173bd80c0fddcb25805d",
     "UnrecordedCall": "aacbf569a9684acae8bb96e235de85b121da818c5052a91cbf507fb5dc1c84d7",
     "UnshareResult": "2b813be0607da8a320b0812dfe8ce8b5957fe878cd267f100365bde80ef8bd1b",
+    "UpstreamUpdateDto": "7cebc48c912d2c0bcaee976ba7deb0880920c6171ed0a7d882ff1c0277f59c20",
     "Validation": "9fc513ece0a1f3802d53ac597aab9c696dbcf17cb06cae95a9f2b7f1f83d7bf0",
     "Verdict": "36feff6ccd125da64a37976d20ea3c586dac162a99bc36869b79848b7992a566",
     "VerdictIdentity": "70782d12ab0d996b733b9db9d97c5ca0046062c7549dd911a5c4c5c9d50f6422",
@@ -821,6 +848,7 @@
     "VersionApproval": "2c5a6c3c7e75f418f3d712c4810d31cd94e50d7e7f901f246a9ac44e04d7118b",
     "View": "b37b800d7a6e78f9f7cd7f65d4a4c979d24f693edd27220460ad261481f3426b",
     "ViewerProjectionScope": "b7b3d22d62bd95cd384a1cbb7012dbc0224651a550768932114cc8050d4b61a7",
+    "ViewerRestrictionDto": "056b67bc18e653b08f8bb68520b134a6d4098082903979ad5e9f0cf249008f0f",
     "Violation": "e8a0203fbd868a77fac88ede09008c7c32ef5c77dc22df592a78dd9bbff7fd89",
     "VisualOptions": "101f65eddcb866f3aedadf495b00bdffd29db168fb1f6c4e1f93fac40ff9a0f2",
     "WaitContinuation": "8475f11ba618a7b123069c9c4576e432c0fc9a454151f19131e08aefbd7cad46",
@@ -829,7 +857,8 @@
     "WaitResolverSummary": "e6bd60c4412881d68ba75668f3278b51ab5b5ae61b9704eda55853c6876dfacf",
     "WaitingState": "af821a5596df9246317559fb15e318719120e4420173791fa9f4f522e02c3091",
     "Wake": "2e184d0adc41ae54137b4b3d382a75640bb9502b68ce2c8a3fba3370192c6a45",
-    "Watcher": "92cbf3c3e718ba609a2232cc3743c6076d00f356e2b0620f558f90b0a4e88fbb",
+    "Watcher": "20bcc889362c9dfdec63cee79c04f612956cd72e4709cb8a6e70070974494914",
+    "WatcherCron": "495c2786d4da11789fc273cc9d1ea991ceb0f578981f21e4c1543adb85b95baa",
     "WhileBusy": "be270ebd6f9d705074c64b6480a1301710ef5c65be364114190a0a3275ef18c9",
     "WithdrawalImpact": "b12e1b95f2bef9e659dc26a89177c39abc08fe3e7bb72aace8e65038243a0e7c",
     "WorkQueueSummary": "8627ef6248d99192b7252b9cfc20b844da8a763516d683540c30730c945c8d12",
@@ -1185,6 +1214,114 @@
         }
       ]
     },
+    "034af85c3d7431a0ab04dd0a8f2312fa97c140f5526256b6f787e1eab49eee7f": {
+      "additionalProperties": false,
+      "description": "What a person, or an Agent for its root person, sets up.",
+      "properties": {
+        "agent": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/EntityRef" },
+            { "type": "null" }
+          ],
+          "description": "The Agent of the Duty's Tenant and the version it is pinned to."
+        },
+        "allowed_script_tools": {
+          "description": "The exact Script tool versions an inline Router or Watcher may call.",
+          "items": { "type": "string" },
+          "type": "array"
+        },
+        "approval_mode": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/ApprovalMode" },
+            { "type": "null" }
+          ],
+          "description": "The Approval Mode of its Runs. None follows the Requester's own default."
+        },
+        "conductor": {
+          "description": "Hand each piece of work to the Conductor, which chooses the team, in\nplace of an Agent or a Playbook. `goal` says what it has to reach (#1659).",
+          "type": "boolean"
+        },
+        "goal": {
+          "description": "Write commands that must run as inline code spans in backticks.",
+          "type": ["string", "null"]
+        },
+        "max_lateness_seconds": {
+          "default": 3600,
+          "format": "int64",
+          "type": "integer"
+        },
+        "mission": {
+          "description": "What the Duty is for; every Task it starts is asked this.",
+          "type": "string"
+        },
+        "pause_after_failures": {
+          "default": 3,
+          "description": "Failed Runs in a row after which the Duty pauses itself; 0 never\npauses it.",
+          "format": "int32",
+          "type": "integer"
+        },
+        "playbook": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/EntityRef" },
+            { "type": "null" }
+          ]
+        },
+        "procedure": {
+          "default": "",
+          "description": "How the Agent carries the mission out: the checklist it follows on\nevery Task (ranked after the Agent's own instructions, ADR 0142).",
+          "type": "string"
+        },
+        "router": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/Script" },
+            { "type": "null" }
+          ],
+          "description": "The script that decides what each event no Task booked does, instead of\nstarting one Task per event (#1011 D3)."
+        },
+        "router_tool": {
+          "description": "The exact Script tool version that is its Router, in place of an inline\none, such as `route-invoice@1.2.0` (#1657).",
+          "type": ["string", "null"]
+        },
+        "scratch_space_id": {
+          "description": "The named Scratch Space every Task it starts works in; None works in\nits Node's default space (#1274).",
+          "format": "uuid",
+          "type": ["string", "null"]
+        },
+        "task_model": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/TaskModel" },
+            { "type": "null" }
+          ]
+        },
+        "title": { "type": "string" },
+        "trigger": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/Trigger" },
+            { "type": "null" }
+          ],
+          "description": "When the Duty wakes by the clock, if it does."
+        },
+        "watcher": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/Watcher" },
+            { "type": "null" }
+          ],
+          "description": "The script that polls an outside service on its own interval and\nreports events."
+        },
+        "watcher_tool": {
+          "description": "The exact Script tool version its Watcher runs, in place of an inline\nscript; `watcher` still gives the interval.",
+          "type": ["string", "null"]
+        }
+      },
+      "required": [
+        "title",
+        "mission",
+        "procedure",
+        "max_lateness_seconds",
+        "pause_after_failures"
+      ],
+      "type": "object"
+    },
     "0373fa60ee20c08512e109fcf51580413b02b1526ebbac59ecd398a35dda15bc": {
       "anyOf": [
         { "$ref": "#/components/schemas/RunManagement" },
@@ -1248,6 +1385,23 @@
         "version": { "format": "uint64", "minimum": 0, "type": "integer" }
       },
       "required": ["recipient", "state", "version", "evidence"],
+      "type": "object"
+    },
+    "056b67bc18e653b08f8bb68520b134a6d4098082903979ad5e9f0cf249008f0f": {
+      "description": "DTO matching `ViewerRestriction` in `web/src/tenant-apps/model.ts`.",
+      "properties": {
+        "groups": {
+          "default": [],
+          "items": { "type": "string" },
+          "type": "array"
+        },
+        "subjects": {
+          "default": [],
+          "items": { "type": "string" },
+          "type": "array"
+        }
+      },
+      "required": ["subjects", "groups"],
       "type": "object"
     },
     "061cb64f4402877e11b54d340e14f815c1b70a3bc22a2306e603f17ed06da94d": {
@@ -3746,6 +3900,37 @@
       ],
       "type": "object"
     },
+    "20bcc889362c9dfdec63cee79c04f612956cd72e4709cb8a6e70070974494914": {
+      "additionalProperties": false,
+      "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its output is a JSON array of events.",
+      "properties": {
+        "cron": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/WatcherCron" },
+            { "type": "null" }
+          ],
+          "description": "The clock times it runs at, in place of a fixed gap: after its first run,\nthe next of them that is at least `every_seconds` later."
+        },
+        "every_seconds": {
+          "description": "Seconds between two runs: one minute to one year. With `cron`, the\nshortest gap between two runs.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "script": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/Script" },
+            { "type": "null" }
+          ],
+          "description": "Its code. None when the Duty's `watcher_tool` names a Script tool."
+        },
+        "while_busy": {
+          "$ref": "#/components/schemas/WhileBusy",
+          "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
+        }
+      },
+      "required": ["every_seconds", "while_busy"],
+      "type": "object"
+    },
     "20fba879c0e4523841050b2d1331571200a116c2c162e2e78b0bf0350d10f32b": {
       "description": "Polling cadence of a Run waiting on its Home. Persisted with the wait so\nreleasing the worker or restarting the receiver does not restart the cadence.",
       "format": "uint8",
@@ -3769,6 +3954,28 @@
         }
       },
       "required": ["kinds", "ids"],
+      "type": "object"
+    },
+    "2284d0fde1d165f981e52184a512002a3ca111eb8315a5dbbfa901603b69385a": {
+      "description": "DTO matching `PlacementAuditEntry` in `web/src/tenant-apps/model.ts`.",
+      "properties": {
+        "actor": { "type": "string" },
+        "changed_at": { "format": "date-time", "type": "string" },
+        "id": { "format": "uuid", "type": "string" },
+        "placement_id": { "format": "uuid", "type": "string" },
+        "restriction_changed": { "type": "boolean" },
+        "settings_changed": { "type": "boolean" },
+        "summary": { "type": "string" }
+      },
+      "required": [
+        "id",
+        "placement_id",
+        "actor",
+        "changed_at",
+        "summary",
+        "settings_changed",
+        "restriction_changed"
+      ],
       "type": "object"
     },
     "23298d6d817dd3dce94aed6fec92d0d6378d026016c05ba6626a96ea7de1613d": {
@@ -4104,6 +4311,24 @@
       ],
       "type": "object"
     },
+    "2981174b864cb391dd9548a1615013187b5e03d507056e14bbbc92012569bce9": {
+      "description": "One source of a declared flow.",
+      "properties": {
+        "approved": { "type": "boolean" },
+        "approved_at": { "format": "date-time", "type": ["string", "null"] },
+        "approved_by": { "type": ["string", "null"] },
+        "label": {
+          "description": "The Node's label. Absent for `tenant`.",
+          "type": ["string", "null"]
+        },
+        "source": {
+          "description": "A Node name, or `tenant` for data of no Node.",
+          "type": "string"
+        }
+      },
+      "required": ["source", "label", "approved", "approved_by", "approved_at"],
+      "type": "object"
+    },
     "29bcd7fb1f4212822f96d156e530e5ac6e2cd06be9c6618ac7396c45d7f80f4f": {
       "description": "A Node Registration as its Tenant sees it.",
       "properties": {
@@ -4254,6 +4479,16 @@
           "type": "object"
         }
       ]
+    },
+    "2b0e0d15cc7a5d5a26d8da6e16f53d002ea61dccb3e06edb75d044fd49d9f7bd": {
+      "description": "What one Script tool an app brings may do.",
+      "properties": {
+        "description": { "type": "string" },
+        "effects": { "items": { "type": "string" }, "type": "array" },
+        "name": { "type": "string" }
+      },
+      "required": ["name", "description", "effects"],
+      "type": "object"
     },
     "2b6f262597f2de1dfeb8d3c7f4b37fb31e26b0f93bb32c0017fbe2458e5420ac": {
       "properties": {
@@ -4946,68 +5181,6 @@
       ],
       "type": "string"
     },
-    "33f06ba38397fa2fdeb8fd2bbee87e9710e051da3d3824d47f07838b7510c297": {
-      "additionalProperties": false,
-      "description": "A ready-made Duty, as a Marketplace package carries it.",
-      "properties": {
-        "agent": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/DutyTemplateAgent" },
-            { "type": "null" }
-          ],
-          "description": "The Agent the publisher staffed it with, suggested to whoever installs\nit when their Node has approved it."
-        },
-        "allowed_script_tools": {
-          "description": "The exact Script tool versions its inline scripts may call.",
-          "items": { "type": "string" },
-          "type": "array"
-        },
-        "goal": { "type": ["string", "null"] },
-        "mission": {
-          "description": "What the Duty is for; every Task it starts is asked this.",
-          "type": "string"
-        },
-        "procedure": {
-          "default": "",
-          "description": "The checklist its Agent follows on every Task.",
-          "type": "string"
-        },
-        "router": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/Script" },
-            { "type": "null" }
-          ],
-          "description": "The script that decides what each event no Task booked does."
-        },
-        "router_tool": {
-          "description": "The exact Script tool version that is its Router (#1657).",
-          "type": ["string", "null"]
-        },
-        "title": {
-          "description": "The title the installed Duty starts with.",
-          "type": "string"
-        },
-        "triggers": {
-          "default": [],
-          "description": "The Duty Triggers the template expects, each with what to set up.",
-          "items": { "$ref": "#/components/schemas/DutyTemplateTrigger" },
-          "type": "array"
-        },
-        "watcher": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/Watcher" },
-            { "type": "null" }
-          ],
-          "description": "The script that polls an outside service on its own interval."
-        },
-        "watcher_tool": {
-          "description": "The exact Script tool version its Watcher runs.",
-          "type": ["string", "null"]
-        }
-      },
-      "required": ["title", "mission", "procedure", "triggers"],
-      "type": "object"
-    },
     "3431a2b7616b84233b85dbe75ccff3f4c4d4ff12d7664fbf55f56e76a5952535": {
       "properties": {
         "items": {
@@ -5046,6 +5219,21 @@
         "purge_failed_at"
       ],
       "type": "object"
+    },
+    "347c598df9977adae60b9ebb555489534abee07788346ea21a96f0902964c05d": {
+      "description": "How much of the data an output has to be about.",
+      "oneOf": [
+        {
+          "description": "What the acting person can read.",
+          "enum": ["visible"],
+          "type": "string"
+        },
+        {
+          "description": "All Tasks of the whole Tenant, or no output.",
+          "enum": ["complete"],
+          "type": "string"
+        }
+      ]
     },
     "34e3b7904d8e075f9c2264bacd6e8e20492230dfa6090eb017951f5ec992c1c8": {
       "enum": ["tool", "skill"],
@@ -5953,123 +6141,6 @@
       ],
       "type": "string"
     },
-    "432932143c351e47b71a056fd745192aaa6bfe22bac75afef73a2ac88d090294": {
-      "description": "`tools` are the names of the Run's tools that lead on from here.",
-      "oneOf": [
-        {
-          "description": "The final answer's attachment list was not valid.",
-          "properties": {
-            "error": { "type": "string" },
-            "goal": { "enum": ["answer_invalid"], "type": "string" }
-          },
-          "required": ["goal", "error"],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "goal": { "enum": ["holding_work"], "type": "string" },
-            "tools": { "items": { "type": "string" }, "type": "array" }
-          },
-          "required": ["goal", "tools"],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "goal": { "enum": ["tasks_not_started"], "type": "string" },
-            "tasks": { "items": { "type": "string" }, "type": "array" },
-            "tools": { "items": { "type": "string" }, "type": "array" }
-          },
-          "required": ["goal", "tasks", "tools"],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "goal": { "enum": ["playbook_reasons_owed"], "type": "string" },
-            "keys": { "items": { "type": "string" }, "type": "array" },
-            "tools": { "items": { "type": "string" }, "type": "array" }
-          },
-          "required": ["goal", "keys", "tools"],
-          "type": "object"
-        },
-        {
-          "description": "A wait was refused because nothing awaited is still out.",
-          "properties": {
-            "goal": { "enum": ["nothing_awaited"], "type": "string" }
-          },
-          "required": ["goal"],
-          "type": "object"
-        },
-        {
-          "description": "The Card Writer's gate refused the Conductor's wait or turn end.",
-          "properties": {
-            "findings": { "type": "string" },
-            "goal": { "enum": ["conductor_refused"], "type": "string" }
-          },
-          "required": ["goal", "findings"],
-          "type": "object"
-        },
-        {
-          "description": "The Goal judgment found the Goal not yet met.",
-          "properties": {
-            "goal": { "enum": ["not_yet_met"], "type": "string" },
-            "reason": { "type": "string" },
-            "source": { "type": "string" }
-          },
-          "required": ["goal", "source", "reason"],
-          "type": "object"
-        },
-        {
-          "description": "Required readers have not committed every page.",
-          "properties": {
-            "goal": { "enum": ["independent_reading_held"], "type": "string" }
-          },
-          "required": ["goal"],
-          "type": "object"
-        },
-        {
-          "description": "The final answer cited evidence this Run never received.",
-          "properties": {
-            "goal": { "enum": ["citations_not_received"], "type": "string" },
-            "invalid": { "items": { "type": "string" }, "type": "array" }
-          },
-          "required": ["goal", "invalid"],
-          "type": "object"
-        },
-        {
-          "description": "The only open subtasks are ones nobody will run.",
-          "properties": {
-            "goal": { "enum": ["tasks_unassigned"], "type": "string" },
-            "tasks": {
-              "items": { "$ref": "#/components/schemas/ToldTask" },
-              "type": "array"
-            }
-          },
-          "required": ["goal", "tasks"],
-          "type": "object"
-        },
-        {
-          "description": "Serial Fold Verification failed; Task Layer files remain intact for reconciliation.",
-          "properties": {
-            "details": { "type": "string" },
-            "goal": { "enum": ["fold_verification_failed"], "type": "string" }
-          },
-          "required": ["goal", "details"],
-          "type": "object"
-        },
-        {
-          "description": "A person requested changes at Completion Review; Task Layer files remain intact.",
-          "properties": {
-            "feedback": { "type": "string" },
-            "goal": {
-              "enum": ["completion_review_changes_requested"],
-              "type": "string"
-            }
-          },
-          "required": ["goal", "feedback"],
-          "type": "object"
-        }
-      ]
-    },
     "432d604a5e6e93308737eb98753fbf9070452ef4c78eec76f916a1969933b999": {
       "properties": {
         "task_id": {
@@ -6260,19 +6331,6 @@
       ],
       "type": "object"
     },
-    "441ef5f2f961d32b04182e0f05d0c8d28b01738e8dd05c4a1eaefec446afc89c": {
-      "description": "How an event entered a Duty's durable intake (#1656).",
-      "enum": [
-        "webhook",
-        "duty_completed",
-        "node_event",
-        "watcher",
-        "topic",
-        "delayed",
-        "data_change"
-      ],
-      "type": "string"
-    },
     "443b79f5faaa3998861e186cc4764e02d3f6c5d2c2a45b62ac8fb480e34aa057": {
       "additionalProperties": false,
       "description": "The Deployment's ceilings on every Tenant's Test Limits (#361). Tests run\non workers the Tenants share, so the Deployment bounds what one Tenant may\ntake, and each Tenant sets its own values within the ceilings.",
@@ -6317,6 +6375,32 @@
         "next_cursor": { "format": "uuid", "type": ["string", "null"] }
       },
       "required": ["items", "next_cursor"],
+      "type": "object"
+    },
+    "46e58c29db49408ef9d84fec7726080729f54bba1001d06c7141d08327f3f06b": {
+      "description": "The Listing a Tenant's app version was taken from.",
+      "properties": {
+        "customizable": { "type": "boolean" },
+        "key": {
+          "description": "The Marketplace version's key.",
+          "type": "string"
+        },
+        "owner_tenant": { "type": "string" },
+        "package_id": { "type": "string" },
+        "repository": {
+          "description": "The Node that published it.",
+          "type": "string"
+        },
+        "version": { "type": "string" }
+      },
+      "required": [
+        "key",
+        "repository",
+        "owner_tenant",
+        "package_id",
+        "version",
+        "customizable"
+      ],
       "type": "object"
     },
     "46f840b0c2bd09207a71bca5a9bae321ab4dfcb9cd201c3d02b185b0231390c9": {
@@ -6607,6 +6691,138 @@
       "required": ["bindings", "installations"],
       "type": "object"
     },
+    "476b9c9b88f25eedf36a3dfc0cf61a5a7372668e7bb96ec6ec40f4023c652023": {
+      "description": "One exact definition in the reviewed closure.",
+      "properties": {
+        "app": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/AppReview" },
+            { "type": "null" }
+          ],
+          "description": "Everything an app version may do, for an item that is one."
+        },
+        "approved": { "type": "boolean" },
+        "available_scope": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/ApprovalScope" },
+            { "type": "null" }
+          ],
+          "description": "Widest scope the caller can make usable, including this item's dependencies.\nAbsent when a prerequisite or this version cannot be made ready."
+        },
+        "can_approve": {
+          "description": "Whether this principal can decide it with the visible review information.",
+          "type": "boolean"
+        },
+        "carry_over": {
+          "description": "Existing carry preferences, or absent for a new approval.",
+          "type": ["boolean", "null"]
+        },
+        "consent_changes": {
+          "description": "Consent-relevant changes since the earlier approved version.",
+          "items": { "type": "string" },
+          "type": "array"
+        },
+        "consumers": {
+          "description": "Readable agent subjects that directly use this item.",
+          "items": { "type": "string" },
+          "type": "array"
+        },
+        "description": {
+          "additionalProperties": { "type": "string" },
+          "type": "object"
+        },
+        "digest": {
+          "description": "`digest(entry)`; absent only when the dependency is missing.",
+          "type": ["string", "null"]
+        },
+        "expected_node_revisions": {
+          "additionalProperties": { "format": "int64", "type": "integer" },
+          "type": "object"
+        },
+        "expected_revision": {
+          "description": "The current Catalog Approval revision, `0` when none exists.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "installation": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/ReviewInstallation" },
+            { "type": "null" }
+          ]
+        },
+        "kind": { "type": "string" },
+        "name": {
+          "additionalProperties": { "type": "string" },
+          "type": "object"
+        },
+        "playbook": {
+          "description": "Full config of this exact readable Playbook, covered by the entry digest."
+        },
+        "previous_version": {
+          "description": "The earlier approved version used for the consent comparison, if visible.",
+          "type": ["string", "null"]
+        },
+        "proposed_restriction": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/CatalogRestriction" },
+            { "type": "null" }
+          ],
+          "description": "The restriction this Review proposes for the direct consumers."
+        },
+        "provider_warning": {
+          "description": "Disclosure required before approving this exact Provider tool.",
+          "type": ["string", "null"]
+        },
+        "reference": { "$ref": "#/components/schemas/EntityRef" },
+        "restriction": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/CatalogRestriction" },
+            { "type": "null" }
+          ],
+          "description": "The restriction already stored on this Node."
+        },
+        "scope": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/ApprovalScope" },
+            { "type": "null" }
+          ]
+        },
+        "status": { "$ref": "#/components/schemas/ReviewStatus" },
+        "unapproved_nodes": {
+          "description": "For an item approved on this Node, the other current Nodes where it is\nnot. A Deployment-wide submission may select it again to approve it\nthere, so the items that depend on it can be approved on every Node.",
+          "items": { "type": "string" },
+          "type": "array"
+        },
+        "widen": {
+          "description": "An existing restriction would gain consumers.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "consumers",
+        "reference",
+        "kind",
+        "name",
+        "description",
+        "previous_version",
+        "consent_changes",
+        "provider_warning",
+        "digest",
+        "status",
+        "approved",
+        "can_approve",
+        "expected_revision",
+        "expected_node_revisions",
+        "unapproved_nodes",
+        "carry_over",
+        "scope",
+        "restriction",
+        "proposed_restriction",
+        "widen",
+        "installation"
+      ],
+      "type": "object"
+    },
     "48b06e00f586aa767787944256fced543daf40e977252a143d8a5f46c389361f": {
       "properties": {
         "access": { "$ref": "#/components/schemas/AccessProfile" },
@@ -6657,6 +6873,19 @@
         }
       },
       "required": ["digest", "skills"],
+      "type": "object"
+    },
+    "495c2786d4da11789fc273cc9d1ea991ceb0f578981f21e4c1543adb85b95baa": {
+      "additionalProperties": false,
+      "description": "Clock times of a [`Watcher`].",
+      "properties": {
+        "expression": {
+          "description": "Five fields: minute, hour, day of month, month and day of week.",
+          "type": "string"
+        },
+        "time_zone": { "description": "An IANA time zone.", "type": "string" }
+      },
+      "required": ["expression", "time_zone"],
       "type": "object"
     },
     "49d50c286f7ab920799fdbe8ffd6d7cf9c3c051e1a397d55395a26ff4e0debbb": {
@@ -6951,6 +7180,64 @@
       "required": ["home", "receiver"],
       "type": "object"
     },
+    "4ea695ba605d63e66a7185c96cc1fd0fd3be855a8d84c5125d5d99a97bb140de": {
+      "description": "DTO matching `AppVersion` in `web/src/tenant-apps/model.ts`.",
+      "properties": {
+        "approved": { "type": "boolean" },
+        "approved_at": { "format": "date-time", "type": ["string", "null"] },
+        "bundled_tools": {
+          "items": { "$ref": "#/components/schemas/BundledScriptToolDto" },
+          "type": "array"
+        },
+        "cdn_urls": { "items": { "type": "string" }, "type": "array" },
+        "created_at": { "format": "date-time", "type": "string" },
+        "customized_from": {
+          "description": "`<app id>@<version>` of the app it was customized from.",
+          "type": ["string", "null"]
+        },
+        "declared_effects": { "items": { "type": "string" }, "type": "array" },
+        "description": {
+          "additionalProperties": { "type": "string" },
+          "type": "object"
+        },
+        "id": { "format": "uuid", "type": "string" },
+        "listing": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/AppListingOrigin" },
+            { "type": "null" }
+          ],
+          "description": "The Marketplace Listing the version was taken from."
+        },
+        "name": {
+          "additionalProperties": { "type": "string" },
+          "type": "object"
+        },
+        "settings_schema": {},
+        "source": { "$ref": "#/components/schemas/AppSource" },
+        "version": { "type": "string" },
+        "withdrawn": { "type": "boolean" },
+        "withdrawn_at": { "format": "date-time", "type": ["string", "null"] }
+      },
+      "required": [
+        "id",
+        "version",
+        "source",
+        "name",
+        "description",
+        "declared_effects",
+        "bundled_tools",
+        "settings_schema",
+        "approved",
+        "approved_at",
+        "withdrawn",
+        "withdrawn_at",
+        "created_at",
+        "cdn_urls",
+        "listing",
+        "customized_from"
+      ],
+      "type": "object"
+    },
     "4f6020d32a13b45e9e7705eb4317af121f44f4dc57bff07a7a84bb44022deacb": {
       "properties": {
         "counter_evidence": {
@@ -7051,6 +7338,28 @@
       "required": ["completed"],
       "type": "object"
     },
+    "51a43826c4dd5514b0d833c608df020c2cd30c76ef8b44a831770230a18709b1": {
+      "description": "DTO matching `ServingVersion` in `web/src/tenant-apps/model.ts`.",
+      "properties": {
+        "always_on": { "type": "boolean" },
+        "app_id": { "type": "string" },
+        "pod_status": { "type": "string" },
+        "previous_version": { "type": ["string", "null"] },
+        "selected_at": { "format": "date-time", "type": ["string", "null"] },
+        "selected_by": { "type": ["string", "null"] },
+        "version": { "type": "string" }
+      },
+      "required": [
+        "app_id",
+        "version",
+        "selected_by",
+        "selected_at",
+        "previous_version",
+        "pod_status",
+        "always_on"
+      ],
+      "type": "object"
+    },
     "51db1d9c2269220c8b3abb37ce2b4547587b7964c2cbe9eeef83cd030fa70cbb": {
       "enum": [
         "conflict",
@@ -7116,6 +7425,11 @@
     },
     "5274ee910b45bae5b705f24076201e1d506fe23339d22cfc8cb61ccbdb79451c": {
       "enum": ["pending", "active", "revoked", "deleted"],
+      "type": "string"
+    },
+    "528678c56da104dac07d74b6d225230dcd95c70b37c19b52e78fe895ebcaa101": {
+      "description": "Whether an App Placement belongs to one Node or to the entire Tenant (#1658 d27, d28).",
+      "enum": ["node", "tenant"],
       "type": "string"
     },
     "530b84579db6fdfc4c49d80f3856dc36bc514114112ebebf722af3f17b24769a": {
@@ -8117,6 +8431,36 @@
       ],
       "type": "string"
     },
+    "64a0c54aab92fddeb92b01c5170ce625a6c7b906054d035ed36850875fa6e238": {
+      "description": "A draft as a person is shown it.",
+      "properties": {
+        "definition": { "$ref": "#/components/schemas/Definition" },
+        "description": { "type": "string" },
+        "digest": {
+          "description": "Names everything the draft says, and the app version that says it.",
+          "type": "string"
+        },
+        "name": { "type": "string" },
+        "node": { "type": "string" },
+        "template_id": { "type": "string" },
+        "template_version": { "type": "string" },
+        "triggers": {
+          "items": { "$ref": "#/components/schemas/CreateTrigger" },
+          "type": "array"
+        }
+      },
+      "required": [
+        "template_id",
+        "template_version",
+        "name",
+        "description",
+        "node",
+        "definition",
+        "triggers",
+        "digest"
+      ],
+      "type": "object"
+    },
     "655a51de84eccd1abfafa06f10d0a984d7c2b89e38f6a7ed75fc2468d893c5a5": {
       "properties": {
         "allocated_bytes": {
@@ -8326,6 +8670,48 @@
     "6581b6a5ff874c9583b4e669151bc159adb0537cf304e2ca3421b1fde6436ebe": {
       "enum": ["none", "human", "safety", "budget"],
       "type": "string"
+    },
+    "65910c0d2a4c71e79f062bd2c20c057f25b21013a99a506359e36bfa2dea1826": {
+      "description": "One tick of a Duty, as its history shows it.",
+      "properties": {
+        "conductor": {
+          "description": "Its work was handed to the Conductor, whose result comes back to the\nDuty as an event (#1659).",
+          "type": "boolean"
+        },
+        "duty_id": { "format": "uuid", "type": "string" },
+        "id": { "format": "uuid", "type": "string" },
+        "reason": {
+          "description": "Why it was skipped or failed.",
+          "type": ["string", "null"]
+        },
+        "recorded_at": { "format": "date-time", "type": "string" },
+        "scheduled_at": {
+          "description": "The time it was scheduled for, without jitter. For \"Run now\", when it\nwas clicked.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "started_by": {
+          "description": "The person who clicked \"Run now\"; None for a scheduled tick.",
+          "type": ["string", "null"]
+        },
+        "status": { "$ref": "#/components/schemas/TickStatus" },
+        "task_id": {
+          "description": "The Root Task on this tick's Card, if a Task started.",
+          "format": "uuid",
+          "type": ["string", "null"]
+        }
+      },
+      "required": [
+        "id",
+        "duty_id",
+        "scheduled_at",
+        "recorded_at",
+        "status",
+        "reason",
+        "task_id",
+        "started_by"
+      ],
+      "type": "object"
     },
     "659cc6e52f1b78c667207467a9f3941a52fb35f0319612ed9fa21ca888ac0e05": {
       "description": "Every setting that must change before the request can be accepted.",
@@ -8590,6 +8976,26 @@
         "retryable": { "type": "boolean" }
       },
       "required": ["code", "message", "retryable"],
+      "type": "object"
+    },
+    "688b5256e935234ac0cd4babeeb847f386aad7efb590835ad540828685eee426": {
+      "description": "An Agent an app version asks.",
+      "properties": {
+        "agent": {
+          "description": "The Agent the app names. Absent, the approver chooses.",
+          "type": ["string", "null"]
+        },
+        "id": {
+          "description": "Names the place that asks it.",
+          "type": "string"
+        },
+        "kept": {
+          "description": "The choice made for this or an earlier version. It stays.",
+          "type": ["string", "null"]
+        },
+        "purpose": { "type": "string" }
+      },
+      "required": ["id", "purpose"],
       "type": "object"
     },
     "68a8c6b1bcce351453a0b872fc5343361eeb2a105535aa9454a86237352da27f": {
@@ -9509,41 +9915,50 @@
       "required": ["observed_at", "items", "next_offset", "source_boundary"],
       "type": "object"
     },
-    "72b173fbc5e3d3107259ad6147bb1634fb766d02017949c33cb75ebdb137c609": {
-      "description": "One tick of a Duty, as its history shows it.",
+    "730227d97ffbae7136b216f8e19e5a25001e6eb7b93eb55716a263f4310df763": {
+      "description": "DTO matching `TenantAppSummary` in `web/src/tenant-apps/model.ts`.",
       "properties": {
-        "duty_id": { "format": "uuid", "type": "string" },
-        "id": { "format": "uuid", "type": "string" },
-        "reason": {
-          "description": "Why it was skipped or failed.",
-          "type": ["string", "null"]
+        "description": {
+          "additionalProperties": { "type": "string" },
+          "type": "object"
         },
-        "recorded_at": { "format": "date-time", "type": "string" },
-        "scheduled_at": {
-          "description": "The time it was scheduled for, without jitter. For \"Run now\", when it\nwas clicked.",
-          "format": "date-time",
-          "type": "string"
+        "id": { "type": "string" },
+        "name": {
+          "additionalProperties": { "type": "string" },
+          "type": "object"
         },
-        "started_by": {
-          "description": "The person who clicked \"Run now\"; None for a scheduled tick.",
-          "type": ["string", "null"]
+        "placements": {
+          "items": { "$ref": "#/components/schemas/AppPlacementDto" },
+          "type": "array"
         },
-        "status": { "$ref": "#/components/schemas/TickStatus" },
-        "task_id": {
-          "description": "The Root Task on this tick's Card, if a Task started.",
-          "format": "uuid",
-          "type": ["string", "null"]
+        "serving": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/ServingVersionDto" },
+            { "type": "null" }
+          ]
+        },
+        "source": { "$ref": "#/components/schemas/AppSource" },
+        "upstream_update": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/UpstreamUpdateDto" },
+            { "type": "null" }
+          ],
+          "description": "A newer version of the app this one was customized from. Only a Tenant\nAdministrator is told."
+        },
+        "versions": {
+          "items": { "$ref": "#/components/schemas/AppVersionDto" },
+          "type": "array"
         }
       },
       "required": [
         "id",
-        "duty_id",
-        "scheduled_at",
-        "recorded_at",
-        "status",
-        "reason",
-        "task_id",
-        "started_by"
+        "source",
+        "name",
+        "description",
+        "versions",
+        "serving",
+        "placements",
+        "upstream_update"
       ],
       "type": "object"
     },
@@ -10148,6 +10563,218 @@
         }
       ]
     },
+    "7ad0c5b75631f68422f488f74491bb5a5e0747b652215ed2b08488aafa054569": {
+      "description": "A Duty as its list and page show it.",
+      "properties": {
+        "agent": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/EntityRef" },
+            { "type": "null" }
+          ]
+        },
+        "allowed_script_tools": {
+          "description": "The exact Script tool versions its inline scripts may call.",
+          "items": { "type": "string" },
+          "type": "array"
+        },
+        "approval_mode": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/ApprovalMode" },
+            { "type": "null" }
+          ],
+          "description": "None follows the Requester's own default mode."
+        },
+        "completion_review": {
+          "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
+          "type": ["boolean", "null"]
+        },
+        "conductor": {
+          "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+          "type": "boolean"
+        },
+        "consecutive_failures": { "format": "int32", "type": "integer" },
+        "created_at": { "format": "date-time", "type": "string" },
+        "created_by_run_id": {
+          "description": "The Run whose Agent registered it, if an Agent did.",
+          "format": "uuid",
+          "type": ["string", "null"]
+        },
+        "goal": { "type": ["string", "null"] },
+        "halt": {
+          "anyOf": [{ "$ref": "#/components/schemas/Halt" }, { "type": "null" }]
+        },
+        "halt_reason": {
+          "description": "Why it stopped, in words, when the halt alone does not say it all.",
+          "type": ["string", "null"]
+        },
+        "halted_at": { "format": "date-time", "type": ["string", "null"] },
+        "id": { "format": "uuid", "type": "string" },
+        "max_lateness_seconds": { "format": "int64", "type": "integer" },
+        "may_edit": {
+          "description": "What the viewer may do with it.",
+          "type": "boolean"
+        },
+        "may_manage": {
+          "description": "Pause and delete: its Requester or a holder of `duty.administer`.",
+          "type": "boolean"
+        },
+        "may_resume": {
+          "description": "Resume it: its Requester.",
+          "type": "boolean"
+        },
+        "may_take_over": {
+          "description": "Take it over: the successor named for a Duty whose Requester left\n(ADR 0145).",
+          "type": "boolean"
+        },
+        "mine": {
+          "description": "The viewer is its Requester.",
+          "type": "boolean"
+        },
+        "mission": { "description": "What the Duty is for.", "type": "string" },
+        "next_scheduled_at": {
+          "description": "The next scheduled time; the viewer's time zone renders it.",
+          "format": "date-time",
+          "type": ["string", "null"]
+        },
+        "origin_thread_id": {
+          "description": "The Thread it was registered from; None for a Duty from before #1008.",
+          "format": "uuid",
+          "type": ["string", "null"]
+        },
+        "pause_after_failures": {
+          "description": "Failed Tasks in a row after which it pauses itself; 0 never does.",
+          "format": "int32",
+          "type": "integer"
+        },
+        "playbook": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/EntityRef" },
+            { "type": "null" }
+          ]
+        },
+        "procedure": {
+          "description": "The checklist its Agent follows on every Task.",
+          "type": "string"
+        },
+        "requester": {
+          "description": "The person every Run of the Duty acts as.",
+          "type": "string"
+        },
+        "revision": { "format": "int64", "type": "integer" },
+        "router": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/Script" },
+            { "type": "null" }
+          ],
+          "description": "The script that decides what each event no Task booked does (#1011)."
+        },
+        "router_tool": {
+          "description": "The exact Script tool version that is its Router (#1657).",
+          "type": ["string", "null"]
+        },
+        "scratch_space_id": {
+          "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
+          "format": "uuid",
+          "type": ["string", "null"]
+        },
+        "status": {
+          "description": "`active`, `paused` or `stopped`.",
+          "type": "string"
+        },
+        "successor": { "type": ["string", "null"] },
+        "task_model": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/TaskModel" },
+            { "type": "null" }
+          ]
+        },
+        "template": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/DutyTemplateSource" },
+            { "type": "null" }
+          ],
+          "description": "The Marketplace template version it was installed from (#1011 D4)."
+        },
+        "thread_deleted": {
+          "description": "Its own Thread was deleted: its Requester's next edit or resume opens\na new one, without the old Thread's memory (#991, ADR 0145).",
+          "type": "boolean"
+        },
+        "thread_id": {
+          "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "title": { "type": "string" },
+        "trigger": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/Trigger" },
+            { "type": "null" }
+          ],
+          "description": "When it wakes by the clock, if it does."
+        },
+        "updated_at": { "format": "date-time", "type": "string" },
+        "watcher": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/Watcher" },
+            { "type": "null" }
+          ],
+          "description": "The script that polls an outside service on its own interval."
+        },
+        "watcher_next_at": {
+          "description": "When the Watcher runs next.",
+          "format": "date-time",
+          "type": ["string", "null"]
+        },
+        "watcher_tool": {
+          "description": "The exact Script tool version its Watcher runs.",
+          "type": ["string", "null"]
+        }
+      },
+      "required": [
+        "id",
+        "thread_id",
+        "thread_deleted",
+        "origin_thread_id",
+        "requester",
+        "mine",
+        "title",
+        "mission",
+        "procedure",
+        "goal",
+        "agent",
+        "playbook",
+        "conductor",
+        "task_model",
+        "trigger",
+        "approval_mode",
+        "max_lateness_seconds",
+        "pause_after_failures",
+        "router",
+        "watcher",
+        "router_tool",
+        "watcher_tool",
+        "allowed_script_tools",
+        "scratch_space_id",
+        "watcher_next_at",
+        "status",
+        "halt",
+        "halted_at",
+        "halt_reason",
+        "successor",
+        "next_scheduled_at",
+        "consecutive_failures",
+        "created_by_run_id",
+        "template",
+        "revision",
+        "created_at",
+        "updated_at",
+        "may_edit",
+        "may_manage",
+        "may_resume",
+        "may_take_over"
+      ],
+      "type": "object"
+    },
     "7bc1d9c8376596bf2a4a008833d5dad643292408ebfa91d4315ef804a1b46eb5": {
       "anyOf": [
         { "$ref": "#/components/schemas/RunManagement" },
@@ -10259,6 +10886,27 @@
         }
       },
       "required": ["roles", "groups", "attributes"],
+      "type": "object"
+    },
+    "7cebc48c912d2c0bcaee976ba7deb0880920c6171ed0a7d882ff1c0277f59c20": {
+      "description": "A newer version of the app a customized app came from (#1658 d42).",
+      "properties": {
+        "app_id": { "type": "string" },
+        "from": {
+          "description": "The version the customized app was made from.",
+          "type": "string"
+        },
+        "latest": { "type": "string" },
+        "listing": {
+          "description": "The Listing that offers it, when it is not in the Registry yet.",
+          "type": ["string", "null"]
+        },
+        "mergeable": {
+          "description": "Whether the newer version may be merged: a Listing can stop allowing\ncustomization.",
+          "type": "boolean"
+        }
+      },
+      "required": ["app_id", "from", "latest", "listing", "mergeable"],
       "type": "object"
     },
     "7d7110990307cfa1100b4f6700f45798b0b8077612b1ee9a571886066f150e11": {
@@ -10733,131 +11381,6 @@
         "upper_bound_gen": { "format": "int64", "type": "integer" }
       },
       "required": ["filter", "next_cursor", "upper_bound_gen"],
-      "type": "object"
-    },
-    "84889ef5a3c2c3dd4a89bae509d0b5592f5ef418db963fa08d0ae7f142689c27": {
-      "description": "One exact definition in the reviewed closure.",
-      "properties": {
-        "approved": { "type": "boolean" },
-        "available_scope": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/ApprovalScope" },
-            { "type": "null" }
-          ],
-          "description": "Widest scope the caller can make usable, including this item's dependencies.\nAbsent when a prerequisite or this version cannot be made ready."
-        },
-        "can_approve": {
-          "description": "Whether this principal can decide it with the visible review information.",
-          "type": "boolean"
-        },
-        "carry_over": {
-          "description": "Existing carry preferences, or absent for a new approval.",
-          "type": ["boolean", "null"]
-        },
-        "consent_changes": {
-          "description": "Consent-relevant changes since the earlier approved version.",
-          "items": { "type": "string" },
-          "type": "array"
-        },
-        "consumers": {
-          "description": "Readable agent subjects that directly use this item.",
-          "items": { "type": "string" },
-          "type": "array"
-        },
-        "description": {
-          "additionalProperties": { "type": "string" },
-          "type": "object"
-        },
-        "digest": {
-          "description": "`digest(entry)`; absent only when the dependency is missing.",
-          "type": ["string", "null"]
-        },
-        "expected_node_revisions": {
-          "additionalProperties": { "format": "int64", "type": "integer" },
-          "type": "object"
-        },
-        "expected_revision": {
-          "description": "The current Catalog Approval revision, `0` when none exists.",
-          "format": "int64",
-          "type": "integer"
-        },
-        "installation": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/ReviewInstallation" },
-            { "type": "null" }
-          ]
-        },
-        "kind": { "type": "string" },
-        "name": {
-          "additionalProperties": { "type": "string" },
-          "type": "object"
-        },
-        "playbook": {
-          "description": "Full config of this exact readable Playbook, covered by the entry digest."
-        },
-        "previous_version": {
-          "description": "The earlier approved version used for the consent comparison, if visible.",
-          "type": ["string", "null"]
-        },
-        "proposed_restriction": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/CatalogRestriction" },
-            { "type": "null" }
-          ],
-          "description": "The restriction this Review proposes for the direct consumers."
-        },
-        "provider_warning": {
-          "description": "Disclosure required before approving this exact Provider tool.",
-          "type": ["string", "null"]
-        },
-        "reference": { "$ref": "#/components/schemas/EntityRef" },
-        "restriction": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/CatalogRestriction" },
-            { "type": "null" }
-          ],
-          "description": "The restriction already stored on this Node."
-        },
-        "scope": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/ApprovalScope" },
-            { "type": "null" }
-          ]
-        },
-        "status": { "$ref": "#/components/schemas/ReviewStatus" },
-        "unapproved_nodes": {
-          "description": "For an item approved on this Node, the other current Nodes where it is\nnot. A Deployment-wide submission may select it again to approve it\nthere, so the items that depend on it can be approved on every Node.",
-          "items": { "type": "string" },
-          "type": "array"
-        },
-        "widen": {
-          "description": "An existing restriction would gain consumers.",
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "consumers",
-        "reference",
-        "kind",
-        "name",
-        "description",
-        "previous_version",
-        "consent_changes",
-        "provider_warning",
-        "digest",
-        "status",
-        "approved",
-        "can_approve",
-        "expected_revision",
-        "expected_node_revisions",
-        "unapproved_nodes",
-        "carry_over",
-        "scope",
-        "restriction",
-        "proposed_restriction",
-        "widen",
-        "installation"
-      ],
       "type": "object"
     },
     "84daa0a6beb0ab125e6979aef1af11019ef68303e57250c7147df2f90febe149": {
@@ -11671,6 +12194,11 @@
       "required": ["task_id", "verdict", "attachments", "deliverable"],
       "type": "object"
     },
+    "8e0153e41667fd690db7f554501ee929c31a28390b0bac89a1184dbb5fe522f9": {
+      "description": "Origin of a Tenant App package (#1658 d25).",
+      "enum": ["builtin", "marketplace"],
+      "type": "string"
+    },
     "8e1aab114b9302f3fe6d05a75b7a903618832ade4f43717f46e62b2e365b2ac2": {
       "properties": {
         "current": { "type": "boolean" },
@@ -11740,6 +12268,80 @@
       "additionalProperties": false,
       "properties": { "method": { "type": "string" }, "params": {} },
       "required": ["method", "params"],
+      "type": "object"
+    },
+    "8edc57d8b628282bd8cce0a79d6c3e07fe0a91450e2a6ab2270d33d509360494": {
+      "description": "How an event entered a Duty's durable intake (#1656).",
+      "oneOf": [
+        {
+          "enum": [
+            "webhook",
+            "duty_completed",
+            "node_event",
+            "watcher",
+            "topic",
+            "delayed",
+            "data_change"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "What the Conductor reached with work this Duty handed to it (#1659).",
+          "enum": ["conductor_result"],
+          "type": "string"
+        }
+      ]
+    },
+    "8ee23afb0b295f12aa43061594433e4313227affd31d7c9a8f88a56ec896fbc9": {
+      "description": "DTO matching `AppPlacement` in `web/src/tenant-apps/model.ts`.",
+      "properties": {
+        "allowed_nodes": { "items": { "type": "string" }, "type": "array" },
+        "app_id": { "type": "string" },
+        "app_name": {
+          "additionalProperties": { "type": "string" },
+          "type": "object"
+        },
+        "id": { "format": "uuid", "type": "string" },
+        "last_opened_at": { "format": "date-time", "type": ["string", "null"] },
+        "name": { "type": "string" },
+        "node": { "type": ["string", "null"] },
+        "origin": { "type": "string" },
+        "pinned": { "type": "boolean" },
+        "pod_status": { "type": "string" },
+        "revision": { "format": "int64", "type": "integer" },
+        "scope": { "$ref": "#/components/schemas/PlacementScopeKind" },
+        "serving_version": { "type": ["string", "null"] },
+        "settings": {},
+        "source": { "$ref": "#/components/schemas/AppSource" },
+        "updated_at": { "format": "date-time", "type": "string" },
+        "updated_by": { "type": ["string", "null"] },
+        "viewer_restriction": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/ViewerRestrictionDto" },
+            { "type": "null" }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "app_id",
+        "app_name",
+        "source",
+        "scope",
+        "node",
+        "allowed_nodes",
+        "name",
+        "origin",
+        "settings",
+        "viewer_restriction",
+        "pinned",
+        "serving_version",
+        "pod_status",
+        "last_opened_at",
+        "updated_at",
+        "updated_by",
+        "revision"
+      ],
       "type": "object"
     },
     "8faa472255b00d05bd47a2a6f49fc1f9c1fa1f57e82de18f06e0d561dc5a8bdf": {
@@ -12010,30 +12612,6 @@
         "artifacts",
         "verification"
       ],
-      "type": "object"
-    },
-    "92cbf3c3e718ba609a2232cc3743c6076d00f356e2b0620f558f90b0a4e88fbb": {
-      "additionalProperties": false,
-      "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its output is a JSON array of events.",
-      "properties": {
-        "every_seconds": {
-          "description": "Seconds between two runs: one minute to one year.",
-          "format": "int64",
-          "type": "integer"
-        },
-        "script": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/Script" },
-            { "type": "null" }
-          ],
-          "description": "Its code. None when the Duty's `watcher_tool` names a Script tool."
-        },
-        "while_busy": {
-          "$ref": "#/components/schemas/WhileBusy",
-          "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
-        }
-      },
-      "required": ["every_seconds", "while_busy"],
       "type": "object"
     },
     "934c70546e004344748632fc9477a353700c04ef0e4f918ad8f760b2d03c2649": {
@@ -12750,6 +13328,72 @@
       "enum": ["INACTIVE", "ACTIVE", "PAUSED", "CANCELLED"],
       "type": "string"
     },
+    "9d2141d79c64c509eba1a5e7ef7e18b588412a1d275634492bf80f3fefba6dc8": {
+      "additionalProperties": false,
+      "description": "A ready-made Duty, as a Marketplace package carries it.",
+      "properties": {
+        "agent": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/DutyTemplateAgent" },
+            { "type": "null" }
+          ],
+          "description": "The Agent the publisher staffed it with, suggested to whoever installs\nit when their Node has approved it."
+        },
+        "allowed_script_tools": {
+          "description": "The exact Script tool versions its inline scripts may call.",
+          "items": { "type": "string" },
+          "type": "array"
+        },
+        "conductor": {
+          "description": "The Conductor carries the Duty out, unless whoever installs it chooses\nan Agent (#1659).",
+          "type": "boolean"
+        },
+        "goal": { "type": ["string", "null"] },
+        "mission": {
+          "description": "What the Duty is for; every Task it starts is asked this.",
+          "type": "string"
+        },
+        "procedure": {
+          "default": "",
+          "description": "The checklist its Agent follows on every Task.",
+          "type": "string"
+        },
+        "router": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/Script" },
+            { "type": "null" }
+          ],
+          "description": "The script that decides what each event no Task booked does."
+        },
+        "router_tool": {
+          "description": "The exact Script tool version that is its Router (#1657).",
+          "type": ["string", "null"]
+        },
+        "title": {
+          "description": "The title the installed Duty starts with.",
+          "type": "string"
+        },
+        "triggers": {
+          "default": [],
+          "description": "The Duty Triggers the template expects, each with what to set up.",
+          "items": { "$ref": "#/components/schemas/DutyTemplateTrigger" },
+          "type": "array"
+        },
+        "watcher": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/Watcher" },
+            { "type": "null" }
+          ],
+          "description": "The script that polls an outside service on its own interval."
+        },
+        "watcher_tool": {
+          "description": "The exact Script tool version its Watcher runs.",
+          "type": ["string", "null"]
+        }
+      },
+      "required": ["title", "mission", "procedure", "triggers"],
+      "type": "object"
+    },
     "9d31e63dab07c485fc4857011e5b61094b479e8b2b1f84167458be02806cc8cc": {
       "properties": {
         "denied": {
@@ -12810,6 +13454,15 @@
         "status": { "type": "string" }
       },
       "required": ["reference_id", "status"],
+      "type": "object"
+    },
+    "9edd3d3fcc78ed9366b3008c66837483212d924ec71947f4297232f2a2e0314e": {
+      "description": "A Node by its name and what people call it.",
+      "properties": {
+        "label": { "type": "string" },
+        "name": { "type": "string" }
+      },
+      "required": ["name", "label"],
       "type": "object"
     },
     "9eecef3f421050e4e1d40c80d7cd349ea2d3a7e48dbc95010b4fe07625030dca": {
@@ -13586,6 +14239,18 @@
         }
       ]
     },
+    "ac626e03a49baf090bb793720aa32525ec5dbe646a0dd8417ac23d49f40487f8": {
+      "additionalProperties": false,
+      "description": "Work a Router hands to the Conductor instead of the Duty's own target.",
+      "properties": {
+        "goal": {
+          "description": "What the Conductor has to reach. It is an instruction, so what the event\nsays belongs in the Task's description, which the Conductor reads as data.",
+          "type": "string"
+        }
+      },
+      "required": ["goal"],
+      "type": "object"
+    },
     "acd532ad2605c40b805b3e446bcb67b1d007ef8e4ab2ab76475acf6bc31ca3e2": {
       "properties": {
         "id": { "type": "string" },
@@ -13821,6 +14486,132 @@
       "required": ["plugins", "selected"],
       "type": "object"
     },
+    "aea7f5e9c0a8c63afbfb79d9af45ddbdfcfd292d9b5c040bebccbeb51a333c63": {
+      "description": "`tools` are the names of the Run's tools that lead on from here.",
+      "oneOf": [
+        {
+          "description": "The final answer's attachment list was not valid.",
+          "properties": {
+            "error": { "type": "string" },
+            "goal": { "enum": ["answer_invalid"], "type": "string" }
+          },
+          "required": ["goal", "error"],
+          "type": "object"
+        },
+        {
+          "description": "The Task asks for a form the final answer does not have (#1657 d21).",
+          "properties": {
+            "goal": { "enum": ["answer_form_refused"], "type": "string" },
+            "reason": { "type": "string" }
+          },
+          "required": ["goal", "reason"],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "goal": { "enum": ["holding_work"], "type": "string" },
+            "tools": { "items": { "type": "string" }, "type": "array" }
+          },
+          "required": ["goal", "tools"],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "goal": { "enum": ["tasks_not_started"], "type": "string" },
+            "tasks": { "items": { "type": "string" }, "type": "array" },
+            "tools": { "items": { "type": "string" }, "type": "array" }
+          },
+          "required": ["goal", "tasks", "tools"],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "goal": { "enum": ["playbook_reasons_owed"], "type": "string" },
+            "keys": { "items": { "type": "string" }, "type": "array" },
+            "tools": { "items": { "type": "string" }, "type": "array" }
+          },
+          "required": ["goal", "keys", "tools"],
+          "type": "object"
+        },
+        {
+          "description": "A wait was refused because nothing awaited is still out.",
+          "properties": {
+            "goal": { "enum": ["nothing_awaited"], "type": "string" }
+          },
+          "required": ["goal"],
+          "type": "object"
+        },
+        {
+          "description": "The Card Writer's gate refused the Conductor's wait or turn end.",
+          "properties": {
+            "findings": { "type": "string" },
+            "goal": { "enum": ["conductor_refused"], "type": "string" }
+          },
+          "required": ["goal", "findings"],
+          "type": "object"
+        },
+        {
+          "description": "The Goal judgment found the Goal not yet met.",
+          "properties": {
+            "goal": { "enum": ["not_yet_met"], "type": "string" },
+            "reason": { "type": "string" },
+            "source": { "type": "string" }
+          },
+          "required": ["goal", "source", "reason"],
+          "type": "object"
+        },
+        {
+          "description": "Required readers have not committed every page.",
+          "properties": {
+            "goal": { "enum": ["independent_reading_held"], "type": "string" }
+          },
+          "required": ["goal"],
+          "type": "object"
+        },
+        {
+          "description": "The final answer cited evidence this Run never received.",
+          "properties": {
+            "goal": { "enum": ["citations_not_received"], "type": "string" },
+            "invalid": { "items": { "type": "string" }, "type": "array" }
+          },
+          "required": ["goal", "invalid"],
+          "type": "object"
+        },
+        {
+          "description": "The only open subtasks are ones nobody will run.",
+          "properties": {
+            "goal": { "enum": ["tasks_unassigned"], "type": "string" },
+            "tasks": {
+              "items": { "$ref": "#/components/schemas/ToldTask" },
+              "type": "array"
+            }
+          },
+          "required": ["goal", "tasks"],
+          "type": "object"
+        },
+        {
+          "description": "Serial Fold Verification failed; Task Layer files remain intact for reconciliation.",
+          "properties": {
+            "details": { "type": "string" },
+            "goal": { "enum": ["fold_verification_failed"], "type": "string" }
+          },
+          "required": ["goal", "details"],
+          "type": "object"
+        },
+        {
+          "description": "A person requested changes at Completion Review; Task Layer files remain intact.",
+          "properties": {
+            "feedback": { "type": "string" },
+            "goal": {
+              "enum": ["completion_review_changes_requested"],
+              "type": "string"
+            }
+          },
+          "required": ["goal", "feedback"],
+          "type": "object"
+        }
+      ]
+    },
     "aed30e4a192c189f031fefc9fd350e17385d09e986822c12d4189b9897fe9821": {
       "properties": {
         "author": { "type": "string" },
@@ -14034,6 +14825,35 @@
           "type": "object"
         }
       ]
+    },
+    "afe1eb2e8e62802176d2888566d3ed33d1c3206a53f33357af62adb4cd1a87cc": {
+      "description": "A declared flow with what is approved for it.",
+      "properties": {
+        "coverage": { "$ref": "#/components/schemas/FlowCoverage" },
+        "destination_exists": {
+          "description": "Whether it can be approved. A Collection has to exist first.",
+          "type": "boolean"
+        },
+        "read": { "items": { "type": "string" }, "type": "array" },
+        "readers": { "$ref": "#/components/schemas/FlowReaders" },
+        "sources": {
+          "items": { "$ref": "#/components/schemas/FlowSourceState" },
+          "type": "array"
+        },
+        "to": {
+          "description": "`bell`, `collection:<name>` or `topic:<topic>`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "to",
+        "coverage",
+        "read",
+        "readers",
+        "destination_exists",
+        "sources"
+      ],
+      "type": "object"
     },
     "b029614beeaba563630e6ab28c43d2b5f30bb72118e0ae771916d2560fc925fd": {
       "additionalProperties": false,
@@ -14303,44 +15123,6 @@
       "required": ["tenant", "requester_subject", "harness"],
       "type": "object"
     },
-    "b1d58ec2f01d564d98c055d8695e45cd93c39409c15b87578cd610519d494d71": {
-      "properties": {
-        "agent": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/EntityRef" },
-            { "type": "null" }
-          ]
-        },
-        "created_by_task": { "format": "uuid", "type": ["string", "null"] },
-        "flow": {
-          "description": "The Root Task of the flow that set it up, which the stop action takes.",
-          "format": "uuid",
-          "type": ["string", "null"]
-        },
-        "id": { "format": "uuid", "type": "string" },
-        "playbook": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/EntityRef" },
-            { "type": "null" }
-          ]
-        },
-        "requester": { "type": "string" },
-        "spend": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/Spend" },
-            { "type": "null" }
-          ],
-          "description": "Shown only to someone who may see this Duty's Budget."
-        },
-        "state": {
-          "description": "`active`, `paused` or `stopped`.",
-          "type": "string"
-        },
-        "title": { "type": "string" }
-      },
-      "required": ["id", "title", "requester", "agent", "playbook", "state"],
-      "type": "object"
-    },
     "b1ef0a70cae19617cae0528ba82b498b2f01d7c3027d6206002817355b2773b1": {
       "properties": {
         "access_token": { "type": "string" },
@@ -14474,6 +15256,17 @@
       ],
       "type": "object"
     },
+    "b32830813e7a2d0a64daf3d720891f32acf9fe370ef372e5148bc07d3f392f58": {
+      "description": "DTO matching `AppTicketResponse` in `web/src/tenant-apps/model.ts`.",
+      "properties": {
+        "expires_at": { "format": "date-time", "type": "string" },
+        "origin": { "type": "string" },
+        "pod_status": { "type": "string" },
+        "url": { "type": "string" }
+      },
+      "required": ["url", "origin", "expires_at", "pod_status"],
+      "type": "object"
+    },
     "b37b800d7a6e78f9f7cd7f65d4a4c979d24f693edd27220460ad261481f3426b": {
       "properties": {
         "daily_calls": { "format": "int64", "type": "integer" },
@@ -14605,6 +15398,56 @@
         "granted_by",
         "granted_at",
         "revoked_at"
+      ],
+      "type": "object"
+    },
+    "b45610b85fd385bc97d2ffbcfdd2fa0046ba6bc1fc81cfb82e52db3d1f722515": {
+      "properties": {
+        "agent": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/EntityRef" },
+            { "type": "null" }
+          ]
+        },
+        "conductor": {
+          "description": "Its work goes to the Conductor, which chooses the team (#1659).",
+          "type": "boolean"
+        },
+        "created_by_task": { "format": "uuid", "type": ["string", "null"] },
+        "flow": {
+          "description": "The Root Task of the flow that set it up, which the stop action takes.",
+          "format": "uuid",
+          "type": ["string", "null"]
+        },
+        "id": { "format": "uuid", "type": "string" },
+        "playbook": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/EntityRef" },
+            { "type": "null" }
+          ]
+        },
+        "requester": { "type": "string" },
+        "spend": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/Spend" },
+            { "type": "null" }
+          ],
+          "description": "Shown only to someone who may see this Duty's Budget."
+        },
+        "state": {
+          "description": "`active`, `paused` or `stopped`.",
+          "type": "string"
+        },
+        "title": { "type": "string" }
+      },
+      "required": [
+        "id",
+        "title",
+        "requester",
+        "agent",
+        "playbook",
+        "conductor",
+        "state"
       ],
       "type": "object"
     },
@@ -14976,47 +15819,6 @@
       "required": ["open", "count"],
       "type": "object"
     },
-    "b82f75f74c40c6d63dd43bd6d7fc9b97fe88473aeb5dd1455e755c48503a2cb0": {
-      "description": "What a Router decided about one event.",
-      "oneOf": [
-        {
-          "additionalProperties": false,
-          "description": "Nothing more happens. (Struct variants, so `deny_unknown_fields`\nrefuses extra fields beside the tag.)",
-          "properties": { "action": { "enum": ["drop"], "type": "string" } },
-          "required": ["action"],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "The script did the work itself.",
-          "properties": { "action": { "enum": ["act"], "type": "string" } },
-          "required": ["action"],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "Open a new Card for the model Task. The Task keeps the Duty's\nown title; the Router's title and description reach the Agent only\nas data, beside the event they were computed from.",
-          "properties": {
-            "action": { "enum": ["task"], "type": "string" },
-            "description": { "default": "", "type": "string" },
-            "title": { "type": "string" }
-          },
-          "required": ["action", "title", "description"],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "Hand the input to an open Task of the Duty and wake it.",
-          "properties": {
-            "action": { "enum": ["deliver"], "type": "string" },
-            "input": { "type": "string" },
-            "task_id": { "format": "uuid", "type": "string" }
-          },
-          "required": ["action", "task_id", "input"],
-          "type": "object"
-        }
-      ]
-    },
     "b83d6578937e16f845d849d2efda24ec627d001d0c4078be7df320729672b775": {
       "additionalProperties": false,
       "properties": {
@@ -15209,109 +16011,6 @@
       "required": ["activation", "tool", "kind"],
       "type": "object"
     },
-    "bc327f4ac261138e121fd2a16a72bb150f1c57d67a8593849f3075d77eca0814": {
-      "allOf": [
-        {
-          "oneOf": [
-            {
-              "description": "A signed request to the trigger's webhook URL.",
-              "properties": {
-                "kind": { "enum": ["webhook"], "type": "string" }
-              },
-              "required": ["kind"],
-              "type": "object"
-            },
-            {
-              "description": "A Task of another Duty of the Tenant ended.",
-              "properties": {
-                "kind": { "enum": ["duty_completed"], "type": "string" },
-                "source_duty_id": { "format": "uuid", "type": "string" }
-              },
-              "required": ["kind", "source_duty_id"],
-              "type": "object"
-            },
-            {
-              "description": "The Duty's own Watcher reported it (#1011 D3). Managed by the Duty: its\nevents name the Duty's id as their trigger, and the trigger API never\ncreates one.",
-              "properties": {
-                "kind": { "enum": ["watcher"], "type": "string" }
-              },
-              "required": ["kind"],
-              "type": "object"
-            },
-            {
-              "description": "An event another Node sends (#1013): a Node of the same Tenant when\nthe Tenant's policy lets its sender use this Duty's Node, a Node of\nanother Tenant only when this Tenant registered it. `from_node`, when\nset, admits only that Node's events.",
-              "properties": {
-                "from_node": { "type": ["string", "null"] },
-                "kind": { "enum": ["node_event"], "type": "string" }
-              },
-              "required": ["kind"],
-              "type": "object"
-            },
-            {
-              "description": "A durable subscription to events emitted on a Node's topic (#1656, ADR 0214).",
-              "properties": {
-                "kind": { "enum": ["topic"], "type": "string" },
-                "node": { "type": "string" },
-                "topic": { "type": "string" }
-              },
-              "required": ["kind", "node", "topic"],
-              "type": "object"
-            },
-            {
-              "description": "A durable subscription to record mutations on a Node's collection (#1655).",
-              "properties": {
-                "collection": { "type": "string" },
-                "filter": {
-                  "anyOf": [
-                    { "$ref": "#/components/schemas/FilterExpr" },
-                    { "type": "null" }
-                  ]
-                },
-                "kind": { "enum": ["data_change"], "type": "string" },
-                "node": { "type": "string" }
-              },
-              "required": ["kind", "node", "collection"],
-              "type": "object"
-            }
-          ]
-        },
-        {
-          "properties": {
-            "allow_own_events": { "type": "boolean" },
-            "created_at": { "format": "date-time", "type": "string" },
-            "created_by": { "type": "string" },
-            "duty_id": { "format": "uuid", "type": "string" },
-            "id": { "format": "uuid", "type": "string" },
-            "node_id": {
-              "description": "Where another Node sends a `node_event` trigger's events: the Duty's\nNode, which a sender names with the trigger's id (#1013).",
-              "type": ["string", "null"]
-            },
-            "secret": {
-              "description": "The webhook's signing secret, shown once on creation or replacement.",
-              "type": ["string", "null"]
-            },
-            "url": {
-              "description": "Where a webhook trigger receives events.",
-              "type": ["string", "null"]
-            },
-            "while_busy": { "$ref": "#/components/schemas/WhileBusy" }
-          },
-          "required": [
-            "id",
-            "duty_id",
-            "while_busy",
-            "allow_own_events",
-            "created_at",
-            "created_by",
-            "url",
-            "secret",
-            "node_id"
-          ],
-          "type": "object"
-        }
-      ],
-      "description": "A Duty Trigger as its Duty's page shows it."
-    },
     "bc54ba67813eb099e5672e84cb29fa76b88aa67c60e398a241f024e40117ce50": {
       "properties": {
         "max_completion_tokens": {
@@ -15497,6 +16196,29 @@
         "pending": { "format": "uint64", "minimum": 0, "type": "integer" }
       },
       "required": ["passed", "failed", "pending"],
+      "type": "object"
+    },
+    "c01be76265939443b6f9c8e5274bd54da59f4d46b2cacc5779e15860cfb663d8": {
+      "description": "The data flows of one version for Runs in one Node.",
+      "properties": {
+        "flows": {
+          "items": { "$ref": "#/components/schemas/DataFlowState" },
+          "type": "array"
+        },
+        "id": { "type": "string" },
+        "may_approve": { "type": "boolean" },
+        "node": {
+          "description": "The Node whose Runs these approvals are for.",
+          "type": "string"
+        },
+        "nodes": {
+          "description": "The Nodes to choose from.",
+          "items": { "$ref": "#/components/schemas/FlowNode2" },
+          "type": "array"
+        },
+        "version": { "type": "string" }
+      },
+      "required": ["id", "version", "node", "nodes", "may_approve", "flows"],
       "type": "object"
     },
     "c035280911c8c30d9bb0686e2a79ec487b89ac368404303e528b4119163ce557": {
@@ -16250,6 +16972,15 @@
         }
       ]
     },
+    "cba891260ab75444b14f190facf14d9fe58d50db6ed357dd894ee1d252ac3ea6": {
+      "description": "Somebody who can read a destination.",
+      "properties": {
+        "display_name": { "type": ["string", "null"] },
+        "subject": { "type": "string" }
+      },
+      "required": ["subject", "display_name"],
+      "type": "object"
+    },
     "cbbdc067701e6478125a0d21b59fc1e1aa46f18190284fb48b0c47c2d82634d4": {
       "properties": {
         "allocated_embedding_calls": { "format": "int64", "type": "integer" },
@@ -16331,6 +17062,20 @@
         "broker_not_configured"
       ],
       "type": "string"
+    },
+    "ccfd37b14693ea082ab9dca2eb78aa2dcd435667c35f01214953a266edfb6bef": {
+      "description": "DTO matching `BundledScriptTool` in `web/src/tenant-apps/model.ts`.",
+      "properties": {
+        "declared_effects": { "items": { "type": "string" }, "type": "array" },
+        "description": {
+          "additionalProperties": { "type": "string" },
+          "type": "object"
+        },
+        "name": { "type": "string" },
+        "runtime": { "type": "string" }
+      },
+      "required": ["name", "runtime", "description", "declared_effects"],
+      "type": "object"
     },
     "cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e": {
       "additionalProperties": false,
@@ -17578,213 +18323,6 @@
       ],
       "type": "object"
     },
-    "dbb3949cb913a369c43d92ce8bf92a143f071c8acc5bc1c26a3d9e209ba33d63": {
-      "description": "A Duty as its list and page show it.",
-      "properties": {
-        "agent": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/EntityRef" },
-            { "type": "null" }
-          ]
-        },
-        "allowed_script_tools": {
-          "description": "The exact Script tool versions its inline scripts may call.",
-          "items": { "type": "string" },
-          "type": "array"
-        },
-        "approval_mode": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/ApprovalMode" },
-            { "type": "null" }
-          ],
-          "description": "None follows the Requester's own default mode."
-        },
-        "completion_review": {
-          "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
-          "type": ["boolean", "null"]
-        },
-        "consecutive_failures": { "format": "int32", "type": "integer" },
-        "created_at": { "format": "date-time", "type": "string" },
-        "created_by_run_id": {
-          "description": "The Run whose Agent registered it, if an Agent did.",
-          "format": "uuid",
-          "type": ["string", "null"]
-        },
-        "goal": { "type": ["string", "null"] },
-        "halt": {
-          "anyOf": [{ "$ref": "#/components/schemas/Halt" }, { "type": "null" }]
-        },
-        "halt_reason": {
-          "description": "Why it stopped, in words, when the halt alone does not say it all.",
-          "type": ["string", "null"]
-        },
-        "halted_at": { "format": "date-time", "type": ["string", "null"] },
-        "id": { "format": "uuid", "type": "string" },
-        "max_lateness_seconds": { "format": "int64", "type": "integer" },
-        "may_edit": {
-          "description": "What the viewer may do with it.",
-          "type": "boolean"
-        },
-        "may_manage": {
-          "description": "Pause and delete: its Requester or a holder of `duty.administer`.",
-          "type": "boolean"
-        },
-        "may_resume": {
-          "description": "Resume it: its Requester.",
-          "type": "boolean"
-        },
-        "may_take_over": {
-          "description": "Take it over: the successor named for a Duty whose Requester left\n(ADR 0145).",
-          "type": "boolean"
-        },
-        "mine": {
-          "description": "The viewer is its Requester.",
-          "type": "boolean"
-        },
-        "mission": { "description": "What the Duty is for.", "type": "string" },
-        "next_scheduled_at": {
-          "description": "The next scheduled time; the viewer's time zone renders it.",
-          "format": "date-time",
-          "type": ["string", "null"]
-        },
-        "origin_thread_id": {
-          "description": "The Thread it was registered from; None for a Duty from before #1008.",
-          "format": "uuid",
-          "type": ["string", "null"]
-        },
-        "pause_after_failures": {
-          "description": "Failed Tasks in a row after which it pauses itself; 0 never does.",
-          "format": "int32",
-          "type": "integer"
-        },
-        "playbook": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/EntityRef" },
-            { "type": "null" }
-          ]
-        },
-        "procedure": {
-          "description": "The checklist its Agent follows on every Task.",
-          "type": "string"
-        },
-        "requester": {
-          "description": "The person every Run of the Duty acts as.",
-          "type": "string"
-        },
-        "revision": { "format": "int64", "type": "integer" },
-        "router": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/Script" },
-            { "type": "null" }
-          ],
-          "description": "The script that decides what each event no Task booked does (#1011)."
-        },
-        "router_tool": {
-          "description": "The exact Script tool version that is its Router (#1657).",
-          "type": ["string", "null"]
-        },
-        "scratch_space_id": {
-          "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
-          "format": "uuid",
-          "type": ["string", "null"]
-        },
-        "status": {
-          "description": "`active`, `paused` or `stopped`.",
-          "type": "string"
-        },
-        "successor": { "type": ["string", "null"] },
-        "task_model": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/TaskModel" },
-            { "type": "null" }
-          ]
-        },
-        "template": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/DutyTemplateSource" },
-            { "type": "null" }
-          ],
-          "description": "The Marketplace template version it was installed from (#1011 D4)."
-        },
-        "thread_deleted": {
-          "description": "Its own Thread was deleted: its Requester's next edit or resume opens\na new one, without the old Thread's memory (#991, ADR 0145).",
-          "type": "boolean"
-        },
-        "thread_id": {
-          "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
-          "format": "uuid",
-          "type": "string"
-        },
-        "title": { "type": "string" },
-        "trigger": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/Trigger" },
-            { "type": "null" }
-          ],
-          "description": "When it wakes by the clock, if it does."
-        },
-        "updated_at": { "format": "date-time", "type": "string" },
-        "watcher": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/Watcher" },
-            { "type": "null" }
-          ],
-          "description": "The script that polls an outside service on its own interval."
-        },
-        "watcher_next_at": {
-          "description": "When the Watcher runs next.",
-          "format": "date-time",
-          "type": ["string", "null"]
-        },
-        "watcher_tool": {
-          "description": "The exact Script tool version its Watcher runs.",
-          "type": ["string", "null"]
-        }
-      },
-      "required": [
-        "id",
-        "thread_id",
-        "thread_deleted",
-        "origin_thread_id",
-        "requester",
-        "mine",
-        "title",
-        "mission",
-        "procedure",
-        "goal",
-        "agent",
-        "playbook",
-        "task_model",
-        "trigger",
-        "approval_mode",
-        "max_lateness_seconds",
-        "pause_after_failures",
-        "router",
-        "watcher",
-        "router_tool",
-        "watcher_tool",
-        "allowed_script_tools",
-        "scratch_space_id",
-        "watcher_next_at",
-        "status",
-        "halt",
-        "halted_at",
-        "halt_reason",
-        "successor",
-        "next_scheduled_at",
-        "consecutive_failures",
-        "created_by_run_id",
-        "template",
-        "revision",
-        "created_at",
-        "updated_at",
-        "may_edit",
-        "may_manage",
-        "may_resume",
-        "may_take_over"
-      ],
-      "type": "object"
-    },
     "dbbbd47f003a0156fb5f1b057d4bb5e46448ba35008b5f0c288d2538ffd7be45": {
       "properties": {
         "failed": { "format": "int64", "type": "integer" },
@@ -18085,6 +18623,122 @@
       ],
       "type": "object"
     },
+    "df87254dcad289bdb14ecd397a1a150b603ff6f9f1c4f81e0bfe1f5b25446762": {
+      "allOf": [
+        {
+          "oneOf": [
+            {
+              "description": "A signed request to the trigger's webhook URL.",
+              "properties": {
+                "kind": { "enum": ["webhook"], "type": "string" }
+              },
+              "required": ["kind"],
+              "type": "object"
+            },
+            {
+              "description": "A Task of another Duty of the Tenant ended.",
+              "properties": {
+                "kind": { "enum": ["duty_completed"], "type": "string" },
+                "source_duty_id": { "format": "uuid", "type": "string" }
+              },
+              "required": ["kind", "source_duty_id"],
+              "type": "object"
+            },
+            {
+              "description": "The Duty's own Watcher reported it (#1011 D3). Managed by the Duty: its\nevents name the Duty's id as their trigger, and the trigger API never\ncreates one.",
+              "properties": {
+                "kind": { "enum": ["watcher"], "type": "string" }
+              },
+              "required": ["kind"],
+              "type": "object"
+            },
+            {
+              "description": "The Conductor finished work the Duty handed to it (#1659). Managed by\nthe Duty like [`Self::Watcher`]: the trigger API never creates one.",
+              "properties": {
+                "kind": { "enum": ["conductor_result"], "type": "string" }
+              },
+              "required": ["kind"],
+              "type": "object"
+            },
+            {
+              "description": "An event another Node sends (#1013): a Node of the same Tenant when\nthe Tenant's policy lets its sender use this Duty's Node, a Node of\nanother Tenant only when this Tenant registered it. `from_node`, when\nset, admits only that Node's events.",
+              "properties": {
+                "from_node": { "type": ["string", "null"] },
+                "kind": { "enum": ["node_event"], "type": "string" }
+              },
+              "required": ["kind"],
+              "type": "object"
+            },
+            {
+              "description": "A durable subscription to events emitted on a Node's topic (#1656, ADR 0214).",
+              "properties": {
+                "kind": { "enum": ["topic"], "type": "string" },
+                "node": { "type": "string" },
+                "topic": { "type": "string" }
+              },
+              "required": ["kind", "node", "topic"],
+              "type": "object"
+            },
+            {
+              "description": "A durable subscription to record mutations on a Node's collection (#1655).",
+              "properties": {
+                "collection": { "type": "string" },
+                "filter": {
+                  "anyOf": [
+                    { "$ref": "#/components/schemas/FilterExpr" },
+                    { "type": "null" }
+                  ]
+                },
+                "kind": { "enum": ["data_change"], "type": "string" },
+                "node": { "type": "string" }
+              },
+              "required": ["kind", "node", "collection"],
+              "type": "object"
+            }
+          ]
+        },
+        {
+          "properties": {
+            "allow_own_events": { "type": "boolean" },
+            "created_at": { "format": "date-time", "type": "string" },
+            "created_by": { "type": "string" },
+            "duty_id": { "format": "uuid", "type": "string" },
+            "id": { "format": "uuid", "type": "string" },
+            "node_id": {
+              "description": "Where another Node sends a `node_event` trigger's events: the Duty's\nNode, which a sender names with the trigger's id (#1013).",
+              "type": ["string", "null"]
+            },
+            "secret": {
+              "description": "The webhook's signing secret, shown once on creation or replacement. The\nTenant Configurator never receives it (#1675).",
+              "type": ["string", "null"]
+            },
+            "secret_issued": {
+              "description": "Whether a webhook has a signing secret. It refuses every request until a\nperson issues one.",
+              "type": ["boolean", "null"]
+            },
+            "url": {
+              "description": "Where a webhook trigger receives events.",
+              "type": ["string", "null"]
+            },
+            "while_busy": { "$ref": "#/components/schemas/WhileBusy" }
+          },
+          "required": [
+            "id",
+            "duty_id",
+            "while_busy",
+            "allow_own_events",
+            "created_at",
+            "created_by",
+            "url",
+            "secret",
+            "secret_issued",
+            "node_id"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "A Duty Trigger as its Duty's page shows it."
+    },
     "dfdbe2a38ad7b0e45f0666f6bdeeb113392fe1a2f73808c9747fd13d191facdb": {
       "description": "A Host connection that waited before the gateway admitted it.",
       "properties": {
@@ -18193,6 +18847,58 @@
       },
       "required": ["models"],
       "type": "object"
+    },
+    "e179f51353a5668531967cad95eb96f2246a087b98aca949c057aa36331a8035": {
+      "description": "What a Router decided about one event.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Nothing more happens. (Struct variants, so `deny_unknown_fields`\nrefuses extra fields beside the tag.)",
+          "properties": { "action": { "enum": ["drop"], "type": "string" } },
+          "required": ["action"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The script did the work itself.",
+          "properties": { "action": { "enum": ["act"], "type": "string" } },
+          "required": ["action"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Open a new Card for the model Task. The Task keeps the Duty's\nown title; the Router's title and description reach the Agent only\nas data, beside the event they were computed from.",
+          "properties": {
+            "action": { "enum": ["task"], "type": "string" },
+            "conductor": {
+              "anyOf": [
+                { "$ref": "#/components/schemas/ConductorWork" },
+                { "type": "null" }
+              ],
+              "description": "Hand this Task to the Conductor, whatever carries the Duty out."
+            },
+            "description": { "default": "", "type": "string" },
+            "key": {
+              "description": "What the Task is about, at most 256 bytes. While a Task started under\na key is open, an event with that key goes to it and starts no second\none, and an unchanged event does not wake it (#1659).",
+              "type": ["string", "null"]
+            },
+            "title": { "type": "string" }
+          },
+          "required": ["action", "title", "description"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Hand the input to an open Task of the Duty and wake it.",
+          "properties": {
+            "action": { "enum": ["deliver"], "type": "string" },
+            "input": { "type": "string" },
+            "task_id": { "format": "uuid", "type": "string" }
+          },
+          "required": ["action", "task_id", "input"],
+          "type": "object"
+        }
+      ]
     },
     "e1a22c8474e1439abc0592f4c92722d1146875c4723e392f3bd2daf06d9598d0": {
       "enum": ["decision", "source", "open_question"],
@@ -18366,6 +19072,15 @@
     "e48a7de62ca24d82fe8adb7bd4906013f6085f14d2fa959c8fb14aa22a6de457": {
       "enum": ["client", "live", "replayed"],
       "type": "string"
+    },
+    "e4ae1d33d8884f7b657ccc554d4fe57114b81b8d43b86ebe3412a327948d2927": {
+      "description": "Request body to attach a Trigger to a Duty (#1011, #1656).",
+      "properties": {
+        "allow_own_events": { "default": false, "type": "boolean" },
+        "while_busy": { "$ref": "#/components/schemas/WhileBusy" }
+      },
+      "required": ["while_busy", "allow_own_events"],
+      "type": "object"
     },
     "e5583f227ac36be3ebc7f69b8c3fe63d2cff4947e2d280c0b620e7776fe4965a": {
       "description": "`no_administrator_group`: no group gives its members every Tenant\nadministration action, so no approval can make anyone a Tenant\nAdministrator.",
@@ -18941,6 +19656,15 @@
       ],
       "type": "object"
     },
+    "ee1343be484b9f312fe3bf3de17ba4c4b837cb73ed8f2006a04440a84140c2dd": {
+      "description": "The published version and the digest others review.",
+      "properties": {
+        "digest": { "type": "string" },
+        "key": { "type": "string" }
+      },
+      "required": ["key", "digest"],
+      "type": "object"
+    },
     "ee3d70613632b03e1ecde7b247ee097b7a94104ed465a6d5b6847a5937680e52": {
       "additionalProperties": false,
       "properties": {
@@ -19120,6 +19844,15 @@
         "transport_error"
       ],
       "type": "string"
+    },
+    "f13512059f60e1e4bfe41acea88060f73e2a8c76f935a7311bb3d256254f9560": {
+      "description": "The Duty a person created from a template.",
+      "properties": {
+        "duty_id": { "format": "uuid", "type": "string" },
+        "thread_id": { "format": "uuid", "type": "string" }
+      },
+      "required": ["duty_id", "thread_id"],
+      "type": "object"
     },
     "f1b90a12c90151da8911ee44c6fc013bb9aba331848ff5fe540272a664617dc8": {
       "properties": {
@@ -19752,6 +20485,36 @@
       "required": ["native_required", "memory_available"],
       "type": "object"
     },
+    "fe61defa9127606adfee161aa281500aa371176843c1ed6a90a03217ac4b1216": {
+      "description": "Everything an app version may do once approved (#1658 d43). It names no\nsource code, difference or test result.",
+      "properties": {
+        "agents": {
+          "items": { "$ref": "#/components/schemas/AppReviewAgent" },
+          "type": "array"
+        },
+        "builtin_agents": {
+          "description": "The built-in Agents a place may be given without an approval, when the\napprover has a place to fill.",
+          "items": { "type": "string" },
+          "type": "array"
+        },
+        "effects": {
+          "description": "What the app's own server and page may do.",
+          "items": { "type": "string" },
+          "type": "array"
+        },
+        "nodes": {
+          "description": "The Nodes it may reach. Absent, every Node its Placement and viewer allow.",
+          "items": { "type": "string" },
+          "type": ["array", "null"]
+        },
+        "tools": {
+          "items": { "$ref": "#/components/schemas/AppReviewTool" },
+          "type": "array"
+        }
+      },
+      "required": ["effects", "agents", "tools"],
+      "type": "object"
+    },
     "fe73ca18e30b12d5b25aa30dfc533f3611fecc1c573e7d747a94888df7ff0c23": {
       "description": "Public reasons contain no query, source ID, upstream body, or credential.",
       "oneOf": [
@@ -19995,6 +20758,29 @@
         "carried"
       ],
       "type": "object"
+    },
+    "ffc279b95786dd096a6d806cc257d93eac9ab93ee12a3c3e1a400e04e4608f0f": {
+      "description": "Who reads what a flow writes.",
+      "oneOf": [
+        {
+          "description": "Only the person the Run acts for.",
+          "properties": { "kind": { "enum": ["requester"], "type": "string" } },
+          "required": ["kind"],
+          "type": "object"
+        },
+        {
+          "description": "These people now, and whoever may read the Node later.",
+          "properties": {
+            "kind": { "enum": ["people"], "type": "string" },
+            "people": {
+              "items": { "$ref": "#/components/schemas/FlowReader" },
+              "type": "array"
+            }
+          },
+          "required": ["kind", "people"],
+          "type": "object"
+        }
+      ]
     },
     "ffe5969d7a5ac0d976bd4e8c226996147be9644a53ac231b9e96b2a98e10caa6": {
       "properties": {
@@ -26680,6 +27466,299 @@
       },
       "source": "server/src/apps/knowledge/views/memory.rs",
       "uuid_parameters": ["thread"]
+    },
+    {
+      "json": false,
+      "method": "DELETE",
+      "name": "app-placement-delete",
+      "path": "/api/app-placements/{id}",
+      "query_parameters": [],
+      "source": "server/src/apps/tenant_apps/views.rs",
+      "uuid_parameters": ["id"]
+    },
+    {
+      "json": false,
+      "method": "DELETE",
+      "name": "app-placement-unpin",
+      "path": "/api/app-placements/{id}/pin",
+      "query_parameters": [],
+      "responses": {
+        "200": { "schema": { "$ref": "#/components/schemas/AppPlacementDto" } }
+      },
+      "source": "server/src/apps/tenant_apps/views.rs",
+      "uuid_parameters": ["id"]
+    },
+    {
+      "json": false,
+      "method": "GET",
+      "name": "app-placement-list",
+      "path": "/api/app-placements",
+      "query_parameters": ["node"],
+      "responses": {
+        "200": {
+          "schema": {
+            "items": { "$ref": "#/components/schemas/AppPlacementDto" },
+            "type": "array"
+          }
+        }
+      },
+      "source": "server/src/apps/tenant_apps/views.rs",
+      "uuid_parameters": []
+    },
+    {
+      "json": false,
+      "method": "GET",
+      "name": "app-placement-get",
+      "path": "/api/app-placements/{id}",
+      "query_parameters": [],
+      "responses": {
+        "200": { "schema": { "$ref": "#/components/schemas/AppPlacementDto" } }
+      },
+      "source": "server/src/apps/tenant_apps/views.rs",
+      "uuid_parameters": ["id"]
+    },
+    {
+      "json": false,
+      "method": "GET",
+      "name": "app-placement-audit",
+      "path": "/api/app-placements/{id}/audit",
+      "query_parameters": [],
+      "responses": {
+        "200": {
+          "schema": {
+            "items": { "$ref": "#/components/schemas/PlacementAuditEntryDto" },
+            "type": "array"
+          }
+        }
+      },
+      "source": "server/src/apps/tenant_apps/views.rs",
+      "uuid_parameters": ["id"]
+    },
+    {
+      "json": false,
+      "method": "GET",
+      "name": "tenant-app-list",
+      "path": "/api/tenant-apps",
+      "query_parameters": ["node"],
+      "responses": {
+        "200": {
+          "schema": {
+            "items": { "$ref": "#/components/schemas/TenantAppSummaryDto" },
+            "type": "array"
+          }
+        }
+      },
+      "source": "server/src/apps/tenant_apps/views.rs",
+      "uuid_parameters": []
+    },
+    {
+      "json": false,
+      "method": "GET",
+      "name": "tenant-app-get",
+      "path": "/api/tenant-apps/{app_id}",
+      "query_parameters": [],
+      "responses": {
+        "200": {
+          "schema": { "$ref": "#/components/schemas/TenantAppSummaryDto" }
+        }
+      },
+      "source": "server/src/apps/tenant_apps/views.rs",
+      "uuid_parameters": []
+    },
+    {
+      "json": true,
+      "method": "PATCH",
+      "name": "app-placement-update",
+      "path": "/api/app-placements/{id}",
+      "query_parameters": [],
+      "responses": {
+        "200": { "schema": { "$ref": "#/components/schemas/AppPlacementDto" } }
+      },
+      "source": "server/src/apps/tenant_apps/views.rs",
+      "uuid_parameters": ["id"]
+    },
+    {
+      "json": true,
+      "method": "PATCH",
+      "name": "tenant-app-always-on",
+      "path": "/api/tenant-apps/{app_id}/always-on",
+      "query_parameters": [],
+      "responses": {
+        "200": {
+          "schema": { "$ref": "#/components/schemas/ServingVersionDto" }
+        }
+      },
+      "source": "server/src/apps/tenant_apps/views.rs",
+      "uuid_parameters": []
+    },
+    {
+      "json": true,
+      "method": "POST",
+      "name": "app-placement-create",
+      "path": "/api/app-placements",
+      "query_parameters": [],
+      "responses": {
+        "201": { "schema": { "$ref": "#/components/schemas/AppPlacementDto" } }
+      },
+      "source": "server/src/apps/tenant_apps/views.rs",
+      "uuid_parameters": []
+    },
+    {
+      "json": false,
+      "method": "POST",
+      "name": "app-placement-warm",
+      "path": "/api/app-placements/warm",
+      "query_parameters": ["node"],
+      "source": "server/src/apps/tenant_apps/views.rs",
+      "uuid_parameters": []
+    },
+    {
+      "json": true,
+      "method": "POST",
+      "name": "app-placement-duty-create",
+      "path": "/api/app-placements/{id}/duties",
+      "query_parameters": [],
+      "responses": {
+        "201": { "schema": { "$ref": "#/components/schemas/CreatedAppDuty" } }
+      },
+      "source": "server/src/apps/tenant_apps/views.rs",
+      "uuid_parameters": ["id"]
+    },
+    {
+      "json": true,
+      "method": "POST",
+      "name": "app-placement-duty-draft",
+      "path": "/api/app-placements/{id}/duty-drafts",
+      "query_parameters": [],
+      "responses": {
+        "200": { "schema": { "$ref": "#/components/schemas/ShownDutyDraft" } }
+      },
+      "source": "server/src/apps/tenant_apps/views.rs",
+      "uuid_parameters": ["id"]
+    },
+    {
+      "json": false,
+      "method": "POST",
+      "name": "app-placement-pin",
+      "path": "/api/app-placements/{id}/pin",
+      "query_parameters": [],
+      "responses": {
+        "200": { "schema": { "$ref": "#/components/schemas/AppPlacementDto" } }
+      },
+      "source": "server/src/apps/tenant_apps/views.rs",
+      "uuid_parameters": ["id"]
+    },
+    {
+      "json": true,
+      "method": "POST",
+      "name": "app-placement-ticket",
+      "path": "/api/app-placements/{id}/ticket",
+      "query_parameters": [],
+      "responses": {
+        "200": {
+          "schema": { "$ref": "#/components/schemas/AppTicketResponseDto" }
+        }
+      },
+      "source": "server/src/apps/tenant_apps/views.rs",
+      "uuid_parameters": ["id"]
+    },
+    {
+      "json": false,
+      "method": "POST",
+      "name": "tenant-app-install",
+      "path": "/api/tenant-apps/install",
+      "query_parameters": [],
+      "responses": {
+        "201": {
+          "schema": { "$ref": "#/components/schemas/TenantAppSummaryDto" }
+        }
+      },
+      "source": "server/src/apps/tenant_apps/views.rs",
+      "uuid_parameters": []
+    },
+    {
+      "json": true,
+      "method": "POST",
+      "name": "tenant-app-serving-version",
+      "path": "/api/tenant-apps/{app_id}/serving-version",
+      "query_parameters": [],
+      "responses": {
+        "200": {
+          "schema": { "$ref": "#/components/schemas/ServingVersionDto" }
+        }
+      },
+      "source": "server/src/apps/tenant_apps/views.rs",
+      "uuid_parameters": []
+    },
+    {
+      "json": true,
+      "method": "POST",
+      "name": "tenant-app-version-withdraw",
+      "path": "/api/tenant-apps/{app_id}/versions/{version}/withdraw",
+      "query_parameters": [],
+      "source": "server/src/apps/tenant_apps/views.rs",
+      "uuid_parameters": []
+    },
+    {
+      "json": true,
+      "method": "POST",
+      "name": "marketplace-take-in-app",
+      "path": "/api/marketplace/packages/{key}/app",
+      "query_parameters": [],
+      "responses": {
+        "201": {
+          "schema": { "$ref": "#/components/schemas/TenantAppSummaryDto" }
+        }
+      },
+      "source": "server/src/apps/tenant_apps/views.rs",
+      "uuid_parameters": []
+    },
+    {
+      "json": true,
+      "method": "POST",
+      "name": "tenant-app-version-publish",
+      "path": "/api/tenant-apps/{app_id}/versions/{version}/publish",
+      "query_parameters": [],
+      "responses": {
+        "200": { "schema": { "$ref": "#/components/schemas/PublishedAppDto" } }
+      },
+      "source": "server/src/apps/tenant_apps/views.rs",
+      "uuid_parameters": []
+    },
+    {
+      "json": true,
+      "method": "POST",
+      "name": "tenant-app-version-trial",
+      "path": "/api/tenant-apps/{app_id}/versions/{version}/trial",
+      "query_parameters": [],
+      "responses": {
+        "200": { "schema": { "$ref": "#/components/schemas/AppPlacementDto" } }
+      },
+      "source": "server/src/apps/tenant_apps/views.rs",
+      "uuid_parameters": []
+    },
+    {
+      "json": false,
+      "method": "GET",
+      "name": "script-tool-data-flows",
+      "path": "/api/registry/{id}/{version}/script/data-flows",
+      "query_parameters": ["node"],
+      "responses": {
+        "200": {
+          "schema": { "$ref": "#/components/schemas/ScriptDataFlowsResponse" }
+        }
+      },
+      "source": "server/src/apps/registry/views/script_tools.rs",
+      "uuid_parameters": []
+    },
+    {
+      "json": true,
+      "method": "PUT",
+      "name": "script-tool-data-flow-decide",
+      "path": "/api/registry/{id}/{version}/script/data-flows",
+      "query_parameters": [],
+      "source": "server/src/apps/registry/views/script_tools.rs",
+      "uuid_parameters": []
     }
   ]
 }

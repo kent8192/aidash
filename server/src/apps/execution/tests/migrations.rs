@@ -11,6 +11,8 @@ mod policy_assets;
 #[path = "support/settings.rs"]
 mod settings;
 use aidash_server::apps::workspaces::models::Thread;
+use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::test_root;
 use deployment::{deployment_command, deployment_command_excluding};
 use reinhardt::db::backends::DatabaseConnection as BackendConnection;
 use reinhardt::db::migrations::{
@@ -160,6 +162,13 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0160_record_write_digest"),
 	("workspaces", "0157_task_updated_at"),
 	("workspaces", "0161_completion_review_overrides"),
+	("workspaces", "0162_tenant_apps"),
+	("workspaces", "0163_tenant_apps_row_level_security"),
+	("workspaces", "0164_tenant_apps_state"),
+	("workspaces", "0165_app_trials"),
+	("workspaces", "0166_duty_app_placement"),
+	("workspaces", "0167_duty_conductor"),
+	("workspaces", "0168_duty_conductor_state"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -233,6 +242,13 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0160_record_write_digest"),
 	("workspaces", "0157_task_updated_at"),
 	("workspaces", "0161_completion_review_overrides"),
+	("workspaces", "0162_tenant_apps"),
+	("workspaces", "0163_tenant_apps_row_level_security"),
+	("workspaces", "0164_tenant_apps_state"),
+	("workspaces", "0165_app_trials"),
+	("workspaces", "0166_duty_app_placement"),
+	("workspaces", "0167_duty_conductor"),
+	("workspaces", "0168_duty_conductor_state"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -346,6 +362,8 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0338_staging_claims"),
 	("execution", "0339_pinned_definition_locks"),
 	("execution", "0341_fold_verification_and_completion_reviews"),
+	("execution", "0342_app_previews"),
+	("execution", "0343_app_previews_state"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -1192,18 +1210,24 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	let auth = aidash_server::authorization::Authorization {
 		pool: runtime.store.pool.clone(),
 	};
-	let alice = auth
-		.issue_credential("acme", "alice", 3600, "operator")
-		.await
-		.unwrap();
-	let bob = auth
-		.issue_credential("acme", "bob", 3600, "operator")
-		.await
-		.unwrap();
-	let reader = auth
-		.issue_credential("acme", "local-reader", 2 * 86400, "operator")
-		.await
-		.unwrap();
+	let alice = test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "alice", 3600, "operator")
+			.await
+	})
+	.await
+	.unwrap();
+	let bob = test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "bob", 3600, "operator")
+			.await
+	})
+	.await
+	.unwrap();
+	let reader = test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "local-reader", 2 * 86400, "operator")
+			.await
+	})
+	.await
+	.unwrap();
 	let api = reinhardt::test::fixtures::server::test_server_guard(
 		aidash_server::routes()
 			.with_di_context(context.clone())

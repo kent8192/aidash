@@ -2,6 +2,7 @@
 use super::{
 	MigrationFixture, deployment_command, fresh_database, moved_channel, postgres, settings,
 };
+use aidash_server::database::fixture::PoolFixture as _;
 use futures_util::FutureExt as _;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -231,6 +232,53 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		"42501",
 	)
 	.await;
+	// A Preview gateway apart from the server opens apps and tells their pages
+	// what changed (#1658 d9, d21), and reads no content for that.
+	for (statement, granted) in [
+		("SELECT * FROM app_placements WHERE false", true),
+		("SELECT * FROM app_serving_versions WHERE false", true),
+		// It lets a new version answer once its Pod runs, and chooses none.
+		(
+			"UPDATE app_serving_versions SET pod_status = 'running' WHERE false",
+			true,
+		),
+		(
+			"UPDATE app_serving_versions SET version = '2.0.0' WHERE false",
+			false,
+		),
+		(
+			"SELECT tenant, node, sequence, created_at FROM events WHERE false",
+			true,
+		),
+		(
+			"SELECT tenant, revision FROM authorization_revisions WHERE false",
+			true,
+		),
+		(
+			"SELECT id, tenant, node, name FROM collections WHERE false",
+			true,
+		),
+		(
+			"SELECT id, tenant, node, collection_id, record_id, version, change_kind, changed_at FROM collection_record_versions WHERE false",
+			true,
+		),
+		("SELECT * FROM events WHERE false", false),
+		(
+			"SELECT * FROM collection_record_versions WHERE false",
+			false,
+		),
+		("DELETE FROM app_placements WHERE false", false),
+	] {
+		if granted {
+			let mut tx = aidash_server::database::scope::begin_fixture_deployment(&preview)
+				.await
+				.unwrap();
+			tx.execute(statement).await.unwrap();
+			tx.rollback().await.unwrap();
+		} else {
+			refused(&preview, "deployment", statement, "42501").await;
+		}
+	}
 	let server = PgPool::connect(&db.server_url).await.unwrap();
 	let read_column = |table: &str, field: &str| {
 		Query::select()
@@ -843,7 +891,11 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 						)
 					})
 					.unwrap();
-			let current = server_f.store.run(&acme_scope, cfg_run.id).await.unwrap();
+			let current = aidash_server::database::test_root(async |outside| {
+				server_f.store.run(outside, &acme_scope, cfg_run.id).await
+			})
+			.await
+			.unwrap();
 			assert_ne!(
 				current.phase(),
 				aidash_domain::RunPhase::Failed,
@@ -906,12 +958,15 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		refused(&egress, "deployment", &placement, "42501").await;
 		// Run the real worker startup projection on both role histories.
 		// SELECT * would fail before the activation consumer starts.
-		aidash_server::registry::Registry::new(
-			own_worker.clone(),
-			&aidash_domain::nodes::DeploymentId::parse("aidash://worker-test").unwrap(),
-		)
-		.unwrap()
-		.seed_system()
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::registry::Registry::new(
+				own_worker.clone(),
+				&aidash_domain::nodes::DeploymentId::parse("aidash://worker-test").unwrap(),
+			)
+			.unwrap()
+			.seed_system(outside)
+			.await
+		})
 		.await
 		.unwrap();
 		// Check the migrated schema, including columns missing from the ORM.

@@ -272,16 +272,19 @@ async fn an_admitted_stream_reuses_validity_until_a_new_request_is_refused(
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let mut sequences = Vec::new();
 	for number in 1..=3 {
-		let event =
+		let event = aidash_server::database::test_root(async |outside| {
 			s.f.store
 				.emit(
+					outside,
 					&scope,
 					Some(thread),
 					"thread.updated",
 					json!({"id":thread,"number":number}),
 				)
 				.await
-				.unwrap();
+		})
+		.await
+		.unwrap();
 		sequences.push(event.sequence);
 	}
 	let request = |path: &str| {
