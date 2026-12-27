@@ -230,7 +230,7 @@ pub(super) async fn confirm(
 	.await
 }
 
-pub(super) async fn tick(store: &Store) -> Result<()> {
+pub(super) async fn tick(outside: &mut aidash_application::OutsideTx, store: &Store) -> Result<()> {
 	let queue = Query::select()
 		.expr(Expr::cust("*"))
 		.from(Alias::new("drive_index_requests"))
@@ -244,7 +244,7 @@ pub(super) async fn tick(store: &Store) -> Result<()> {
 		.to_owned();
 	let requests = store
 		.pool
-		.atomic(&MAINTENANCE, async |tx| {
+		.atomic_with(outside, &MAINTENANCE, async |tx| {
 			db::rows::<Pending>(tx, &queue).await
 		})
 		.await?;
@@ -256,7 +256,7 @@ pub(super) async fn tick(store: &Store) -> Result<()> {
 			Box::pin(async move {
 				if let Err(error) = process(&store, outside, &request).await {
 					tracing::warn!(request = %request.id, %error, "Drive indexing attempt failed");
-					if let Err(error) = defer(&store, &request).await {
+					if let Err(error) = defer(outside, &store, &request).await {
 						tracing::warn!(request = %request.id, %error, "Drive indexing retry not recorded");
 					}
 				}
@@ -264,14 +264,18 @@ pub(super) async fn tick(store: &Store) -> Result<()> {
 		}
 	})
 	.await;
-	rebuild_pending(store).await
+	rebuild_pending(outside, store).await
 }
 
-async fn defer(store: &Store, request: &Pending) -> Result<()> {
+async fn defer(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	request: &Pending,
+) -> Result<()> {
 	let scope = TenancyScope::tenant(&request.tenant)?;
 	store
 		.pool
-		.atomic(&scope, async |tx| {
+		.atomic_with(outside, &scope, async |tx| {
 			// A paid dispatch awaiting consent must remain visible to the
 			// requester, even when the last automatic attempt lost its reply.
 			if !lock_request_in(tx, request).await?
@@ -525,6 +529,7 @@ fn classify_post_plan_release(
 }
 
 async fn has_durable_paid_work_fail_closed(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	claim: &staging::Claim,
@@ -534,23 +539,22 @@ async fn has_durable_paid_work_fail_closed(
 		return true;
 	};
 	let build_id = claim.id;
-	match leased_settlement::retry_settlement(
+	match leased_settlement::settle!(
 		"drive_index_check_paid",
 		staging::SETTLE_POLICY,
 		|_deadline| {
 			let scope = scope.clone();
+			let outside = &mut *outside;
 			async move {
 				store
 					.pool
-					.atomic(&scope, async |tx| {
+					.atomic_with(outside, &scope, async |tx| {
 						staging::has_paid_or_partial_work(tx, tenant, build_id, work_build).await
 					})
 					.await
 			}
 		},
-	)
-	.await
-	{
+	) {
 		Ok(has_paid) => has_paid,
 		Err(error) => {
 			// Fail closed: never release a lease if the paid/partial ledger
@@ -603,13 +607,18 @@ async fn run_plan(
 	let renewal_tenant = tenant.to_owned();
 	let renewal_claim = claim.clone();
 	let mut renewal = aidash_application::TaskGroup::<()>::new();
-	renewal.spawn(outside, async move {
-		loop {
-			tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-			if let Err(error) = renewal_claim.renew(&renewal_store, &renewal_tenant).await {
-				tracing::warn!(%error, "Drive index lease renewal failed");
+	renewal.spawn_root(outside, move |child| {
+		Box::pin(async move {
+			loop {
+				tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+				if let Err(error) = renewal_claim
+					.renew(child, &renewal_store, &renewal_tenant)
+					.await
+				{
+					tracing::warn!(%error, "Drive index lease renewal failed");
+				}
 			}
-		}
+		})
 	});
 	let result = async {
 		let prepared = prepare_all(store, outside, tenant, &claim, missing, embedding).await?;
@@ -641,20 +650,22 @@ async fn run_plan(
 	let has_durable_paid_work = match &result {
 		Ok(()) => false,
 		Err(_) if !dispatched => {
-			has_durable_paid_work_fail_closed(store, tenant, &claim, work.build()).await
+			has_durable_paid_work_fail_closed(outside, store, tenant, &claim, work.build()).await
 		}
 		Err(_) => false,
 	};
 	match classify_post_plan_release(&result, dispatched, has_durable_paid_work) {
 		PostPlanRelease::ReleaseClean | PostPlanRelease::ReleasePreservingPaidLedger => {
-			let released = claim.release(store, tenant).await;
+			let released = claim.release(outside, store, tenant).await;
 			result.and(released)
 		}
 
 		PostPlanRelease::ReconcileNeverDispatched => {
 			let build = work.build();
 			let state = AttemptState::ReservedNeverDispatched;
-			let outcome = claim.reconcile_release(store, tenant, build, state).await;
+			let outcome = claim
+				.reconcile_release(outside, store, tenant, build, state)
+				.await;
 			if matches!(
 				outcome,
 				Ok(ReconciliationOutcome::DeferredForNextSweep { .. })
@@ -664,7 +675,11 @@ async fn run_plan(
 				tokio::spawn(async move {
 					let outcome =
 						leased_settlement::reconcile_until_expiry(staging::LEASE_TIME, || {
-							claim.reconcile_release(&store, &tenant, build, state)
+							crate::database::run_owner(crate::database::run_root(async |outside| {
+								claim
+									.reconcile_release(outside, &store, &tenant, build, state)
+									.await
+							}))
 						})
 						.await;
 					report_unexecuted_release(&claim, &outcome);
@@ -676,7 +691,7 @@ async fn run_plan(
 		}
 		PostPlanRelease::RetainPaidPartial { state } => {
 			let outcome = claim
-				.reconcile_release(store, tenant, work.build(), state)
+				.reconcile_release(outside, store, tenant, work.build(), state)
 				.await;
 			tracing::warn!(
 				build = %claim.id,
@@ -721,12 +736,13 @@ async fn confirmed(
 		0
 	};
 	let scope = TenancyScope::tenant(tenant)?;
-	leased_settlement::retry_settlement("drive_index_confirm", staging::SETTLE_POLICY, |deadline| {
+	leased_settlement::settle!("drive_index_confirm", staging::SETTLE_POLICY, |deadline| {
 		let scope = scope.clone();
+		let outside = &mut *outside;
 		async move {
 			store
 				.pool
-				.atomic(&scope, async |tx| {
+				.atomic_with(outside, &scope, async |tx| {
 					if !current_with_deadline(tx, &deadline, "drive_index_confirm", request, claim)
 						.await?
 					{
@@ -766,7 +782,6 @@ async fn confirmed(
 				.await
 		}
 	})
-	.await
 	.map_err(SettlementError::into_error)
 }
 
@@ -940,15 +955,15 @@ async fn populate(
 		};
 		let mut parts = staging::Parts::default();
 		match &item.body {
-			Body::Skip(reason) => parts.finish(&operation, Some(reason)).await?,
+			Body::Skip(reason) => parts.finish(outside, &operation, Some(reason)).await?,
 			Body::Image(bytes) => {
 				let input = EmbeddingInput::Image {
 					media_type: &file.media_type,
 					bytes,
 				};
 				let vector = operation.vector(outside, 0, &file.digest, input).await?;
-				parts.push(&operation, None, vector).await?;
-				parts.finish(&operation, None).await?;
+				parts.push(outside, &operation, None, vector).await?;
+				parts.finish(outside, &operation, None).await?;
 			}
 			Body::Text(source) => {
 				let mut embedder = Passages {
@@ -957,7 +972,7 @@ async fn populate(
 				};
 				stream(store, outside, tenant, source, &mut embedder).await?;
 				if let Some(op) = embedder.embedding {
-					embedder.parts.finish(&op, None).await?;
+					embedder.parts.finish(outside, &op, None).await?;
 				}
 			}
 		}
@@ -998,7 +1013,7 @@ pub(crate) async fn publish_reembedding(
 	staging::switch(tx, tenant, pending, revision, true).await
 }
 
-async fn rebuild_pending(store: &Store) -> Result<()> {
+async fn rebuild_pending(outside: &mut aidash_application::OutsideTx, store: &Store) -> Result<()> {
 	#[derive(Deserialize)]
 	struct Generation {
 		revision: i64,
@@ -1010,17 +1025,12 @@ async fn rebuild_pending(store: &Store) -> Result<()> {
 		.from(Alias::new("tenant_embedding_settings"))
 		.and_where(db::col("pending").is_not_null())
 		.to_owned();
-	let generations = crate::database::provider_io::run_owner(
-		crate::database::provider_io::run_root(async |outside| {
-			store
-				.pool
-				.scoped_with(outside, &MAINTENANCE, async |tx| {
-					db::rows::<Generation>(tx.as_mut(), &query).await
-				})
-				.await
-		}),
-	)
-	.await?;
+	let generations = store
+		.pool
+		.scoped_with(outside, &MAINTENANCE, async |tx| {
+			db::rows::<Generation>(tx.as_mut(), &query).await
+		})
+		.await?;
 	let _ = crate::database::provider_io::map_isolated_roots(generations, 2, |generation| {
 		let store = store.clone();
 		move |outside| {
@@ -1236,11 +1246,12 @@ impl Embedding<'_> {
 		let dispatched = self.dispatched;
 		let mut transport = self.transport.clone();
 		let vector = paid::run(
+			outside,
 			store,
 			self.tenant,
 			work.build(),
 			portion,
-			|dispatch| async move {
+			async move |outside, paid::Attempt(dispatch)| {
 				let dispatch = AdmittedSend {
 					dispatch,
 					admitted: dispatched.clone(),
@@ -1363,7 +1374,9 @@ impl Passages<'_> {
 					let vector = embedding
 						.vector(outside, self.ordinal, &input_digest, input)
 						.await?;
-					self.parts.push(embedding, Some(&passage), vector).await?;
+					self.parts
+						.push(outside, embedding, Some(&passage), vector)
+						.await?;
 				}
 			}
 			self.ordinal += 1;
@@ -1475,7 +1488,7 @@ async fn prepare_all(
 			crate::apps::execution::capabilities::services::extraction::ready(store, outside).await
 	{
 		let reason = format!("waiting for a Runner to extract it: {error}");
-		staging::waiting(store, tenant, claim, &documents, &reason).await?;
+		staging::waiting(outside, store, tenant, claim, &documents, &reason).await?;
 		return Err(error);
 	}
 	let mut prepared = Vec::with_capacity(missing.len());
@@ -1488,7 +1501,7 @@ async fn prepare_all(
 			}),
 			Err(error) => {
 				if let Some(reason) = waiting(&error) {
-					staging::waiting(store, tenant, claim, &[&file], &reason).await?;
+					staging::waiting(outside, store, tenant, claim, &[&file], &reason).await?;
 				}
 				return Err(error);
 			}

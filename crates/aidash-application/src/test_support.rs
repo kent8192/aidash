@@ -26,7 +26,7 @@ pub(crate) fn agent(id: &str) -> Entry {
 	entry(
 		id,
 		"agent",
-		json!({"model":{"id":"fixture-model","version":"1.0.0"},"instructions":"Do the task.","bindings":[],"remove_default":[]}),
+		json!({"model":{"id":"fixture-model","version":"1.0.0"},"instructions":"Do the task.","exposure":{"version":"deferred@1"},"bindings":[],"remove_default":[]}),
 	)
 }
 pub(crate) const PLUGIN_SOURCE: &str =
@@ -237,6 +237,12 @@ pub(crate) fn http_tool(node: &str, id: &str, alias: &str) -> Entry {
 }
 pub(crate) fn builtin_entries(node: &str) -> Vec<Entry> {
 	let mut entries: Vec<Entry> = crate::registry::system::operations()
+		.chain(
+			aidash_domain::tool::preinstalled::MemoryGroup::ALL
+				.into_iter()
+				.flat_map(aidash_domain::tool::preinstalled::MemoryGroup::operations)
+				.copied(),
+		)
 		.map(|name| {
 			let mut entry = entry(
 				&format!("aidash.{name}"),
@@ -603,4 +609,20 @@ pub(crate) fn foreign_route(target: &str) -> aidash_domain::federation::route::R
 		},
 		atomic_transactions: true,
 	}
+}
+
+/// Simulate a Run saved before exposure was required, after normal admission.
+pub(crate) fn omit_exposure(snapshot: &mut BindingSnapshot) {
+	let root = snapshot
+		.definitions
+		.iter_mut()
+		.find(|item| item.identity == snapshot.agent)
+		.unwrap();
+	root.definition
+		.config
+		.as_object_mut()
+		.unwrap()
+		.remove("exposure");
+	root.digest =
+		aidash_domain::registry::rules::digest(&serde_json::to_value(&root.definition).unwrap());
 }

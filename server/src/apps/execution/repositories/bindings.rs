@@ -334,7 +334,7 @@ impl ExecutionTool for ProviderTool {
 	}
 	async fn recorded(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		input: Value,
 		key: &str,
@@ -342,6 +342,7 @@ impl ExecutionTool for ProviderTool {
 		self.validate_input(&input)?;
 		self.tool
 			.recorded(
+				outside,
 				&ToolContext {
 					home: self.home.clone(),
 					store: self.store.clone(),

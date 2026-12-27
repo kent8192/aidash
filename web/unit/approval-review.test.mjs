@@ -7,6 +7,7 @@ import {
   defaultSelection,
   itemKey,
   needsAction,
+  needsAgents,
   needsAnotherApprover,
   requestChanged,
   readApprovalRequests,
@@ -273,4 +274,35 @@ test("approval review refuses a repeated offset without rereading its page", asy
     /Approval request pagination did not advance/,
   );
   assert.deepEqual(offsets, [0, 100]);
+});
+
+test("an app is submitted with the Agents its approver chose", () => {
+  const app = {
+    effects: ["records:read"],
+    tools: [],
+    agents: [
+      { id: "pay", purpose: "Pays", agent: "payer" },
+      { id: "sum", purpose: "Sums up", kept: "writer" },
+      { id: "check", purpose: "Checks" },
+    ],
+  };
+  const value = review([item("invoices", "approvable", true, { app })]);
+  const [reviewed] = value.items;
+  assert.equal(needsAgents(reviewed, {}), true);
+  assert.equal(
+    needsAgents(reviewed, { "invoices@1.0.0": { check: "" } }),
+    true,
+  );
+  const chosen = { "invoices@1.0.0": { check: "checker" } };
+  assert.equal(needsAgents(reviewed, chosen), false);
+  const body = reviewSubmission(
+    value,
+    ["invoices@1.0.0"],
+    {},
+    undefined,
+    {},
+    chosen,
+  );
+  assert.deepEqual(body.items[0].agents, { check: "checker" });
+  assert.equal(needsAgents(item("model", "approvable"), {}), false);
 });

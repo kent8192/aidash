@@ -2,6 +2,7 @@
 use super::native_database::{DatabaseFixture, database, owner_pool};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_server::database::classification::{self, Classification, TABLES};
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::purge::{self, Reference};
 use aidash_server::database::{native, runtime};
 use reinhardt::db::migrations::{FieldState, ForeignKeyAction, ModelState, global_registry};

@@ -25,9 +25,8 @@ pub struct Limits {
 	/// with a cursor. A Deployment setting; it never refuses.
 	pub search_seconds: u64,
 }
-pub enum Action<'a> {
+pub enum Action {
 	Outbound,
-	Skill(&'a str),
 	Control {
 		kind: &'static str,
 		cancel: bool,
@@ -125,6 +124,7 @@ pub trait PatchClaims: Send + Sync {
 	/// have recorded another.
 	async fn record_volume(
 		&self,
+		outside: &mut crate::OutsideTx,
 		key: Uuid,
 		digest: &str,
 		claim: Uuid,
@@ -219,7 +219,7 @@ pub trait FileScopePort: Send {
 	async fn authorize(&mut self, area: &Area, action: &str) -> Result<()>;
 	async fn execute(
 		&mut self,
-		action: Action<'_>,
+		action: Action,
 		area: &mut Area,
 		input: Value,
 		key: &str,

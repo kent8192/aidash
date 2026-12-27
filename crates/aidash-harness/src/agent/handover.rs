@@ -27,14 +27,15 @@ pub(super) fn answer_by(output: &Value) -> Option<chrono::DateTime<chrono::Utc>>
 
 /// The wait ran out: the person did not finish. An answer that came first wins.
 pub(super) async fn close_at_deadline(
+	outside: &mut aidash_application::OutsideTx,
 	home: &dyn ExecutionHome,
 	request: Uuid,
 ) -> Result<HumanRequest> {
 	match home
-		.close_human_request(request, json!(HandoverAnswer { done: false }))
+		.close_human_request(outside, request, json!(HandoverAnswer { done: false }))
 		.await
 	{
-		Err(Error::Conflict(_)) => home.human_request_by_id(request).await,
+		Err(Error::Conflict(_)) => home.human_request_by_id(outside, request).await,
 		closed => closed,
 	}
 }

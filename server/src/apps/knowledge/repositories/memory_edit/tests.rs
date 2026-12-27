@@ -1,4 +1,5 @@
 use super::*;
+use crate::database::fixture::PoolFixture as _;
 use crate::{
 	apps::{
 		execution::test_database::{DatabaseFixture, database},

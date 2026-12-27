@@ -35,9 +35,6 @@ pub const DEFAULT_TOOLS: &[&str] = &[
 	"memory_read",
 	"memory_amend",
 	"human_request",
-	"skill_list",
-	"skill_load",
-	"skill_read",
 	"skill_asset_read",
 ];
 
@@ -75,7 +72,7 @@ pub fn registry_operation(config: &ToolConfig) -> &str {
 	match config {
 		ToolConfig::Mcp { tool_name, .. } => tool_name,
 		ToolConfig::Native { operation, .. } => operation,
-		ToolConfig::Http { .. } | ToolConfig::Agent { .. } => "invoke",
+		ToolConfig::Http { .. } | ToolConfig::Agent { .. } | ToolConfig::Script { .. } => "invoke",
 	}
 }
 

@@ -20,6 +20,7 @@ pub async fn provide(#[inject] runtime: Federation) -> RemoteManagement {
 impl RemoteManagement {
 	pub(crate) async fn task_delegate(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		id: Uuid,
 		input: DelegateInput,
@@ -30,6 +31,7 @@ impl RemoteManagement {
 			));
 		};
 		execution::delegate_with_model(
+			outside,
 			&self.runtime,
 			&identity,
 			id,

@@ -1,5 +1,6 @@
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 
@@ -415,7 +416,7 @@ async fn running_extraction_queue_fixture(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn cached_skill_context_rechecks_descriptor_authority_before_model_retry(
+async fn deferred_skill_context_rechecks_descriptor_authority_before_model_retry(
 	#[from(retry_calls)] calls: Arc<std::sync::atomic::AtomicUsize>,
 	#[from(retry_router)]
 	#[with(calls.clone())]
@@ -440,28 +441,23 @@ async fn cached_skill_context_rechecks_descriptor_authority_before_model_retry(
 	harness.worker_once().await.unwrap();
 	harness.worker_once().await.unwrap();
 	assert_eq!(calls.load(Ordering::SeqCst), 1);
-	let retry = c.f.store.run(&TEST_FIXTURE, admitted.id).await.unwrap();
-	let observed = retry
-		.context
-		.source_observation
-		.as_ref()
-		.expect("Source read precedes model HTTP");
-	assert!(
-		!observed
-			.skill
-			.as_ref()
-			.expect("the pinned Skill revision was cached")
-			.context
-			.is_empty()
-	);
-	let skill_digest = observed.skill.as_ref().unwrap().digest.clone();
+	let retry = aidash_server::database::test_root(async |outside| {
+		c.f.store.run(outside, &TEST_FIXTURE, admitted.id).await
+	})
+	.await
+	.unwrap();
+	let exposure = retry.context.exposure.clone();
 	let mut policy = c.policy.clone();
-	policy["policies"].as_array_mut().unwrap().push(json!({"id":"withdraw-skill-list","effect":"deny","subjects":{"any":true},"actions":["tool.invoke"],"resources":{"kinds":["tool"],"ids":[aidash_domain::registry::bindings::QualifiedRef::builtin(c.f.config.deployment.as_str(),"skill_list").resource_id()]}}));
+	policy["policies"].as_array_mut().unwrap().push(json!({"id":"withdraw-skill-asset-read","effect":"deny","subjects":{"any":true},"actions":["tool.invoke"],"resources":{"kinds":["tool"],"ids":[aidash_domain::registry::bindings::QualifiedRef::builtin(c.f.config.deployment.as_str(),"skill_asset_read").resource_id()]}}));
 	crate::common::replace_policy(&c.f.store, "acme", policy.clone()).await;
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
 	let blocked = loop {
 		harness.worker_once().await.unwrap();
-		let current = c.f.store.run(&TEST_FIXTURE, admitted.id).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			c.f.store.run(outside, &TEST_FIXTURE, admitted.id).await
+		})
+		.await
+		.unwrap();
 		if current.control == aidash_server::domain::RunControl::Paused {
 			break current;
 		}
@@ -481,21 +477,9 @@ async fn cached_skill_context_rechecks_descriptor_authority_before_model_retry(
 	// Catalog Approval.
 	assert_eq!(
 		blocked.causes.wait_detail(),
-		Some("skill_list: tool.invoke was denied")
+		Some("skill_asset_read: tool.invoke was denied")
 	);
-	assert_eq!(
-		blocked
-			.context
-			.source_observation
-			.as_ref()
-			.unwrap()
-			.skill
-			.as_ref()
-			.unwrap()
-			.digest,
-		skill_digest,
-		"the retry retains its original observation"
-	);
+	assert_eq!(blocked.context.exposure, exposure);
 	for path in [
 		"/api/state".to_owned(),
 		format!("/api/executions/{}", admitted.id),
@@ -625,7 +609,12 @@ async fn command_cleanup_fixture(
 	)
 	.await;
 	assert_eq!(status, 200, "{response}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let area = Uuid::new_v4();
 	let id = Uuid::new_v4();
 	sqlx::query(
@@ -836,11 +825,15 @@ async fn restoring_the_node_fences_the_previous_worker_and_closes_its_question(
 			.await
 			.unwrap()
 	);
-	aidash_server::generation::provision::reconcile(&c.f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &c.f).await)
 		.await
 		.unwrap();
 
-	let ended = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let ended = aidash_server::database::test_root(async |outside| {
+		c.f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(ended.phase().as_str(), "CANCELLED");
 	use aidash_application::ports::execution::ExecutionStore as _;
 	let question =
@@ -890,7 +883,7 @@ async fn node_deletion_due_cursor_visits_later_jobs_after_a_failed_page(
 		let (status, body) = common::administer_node(&c.f, "acme", &path, body).await;
 		assert_eq!(status, 200, "{body}");
 	}
-	aidash_server::generation::provision::reconcile(&c.f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &c.f).await)
 		.await
 		.unwrap();
 	assert_eq!(
@@ -913,9 +906,11 @@ async fn node_deletion_due_cursor_visits_later_jobs_after_a_failed_page(
 			.unwrap(),
 		3
 	);
-	aidash_server::generation::provision::reconcile(&c.f.clone())
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		aidash_server::generation::provision::reconcile(outside, &c.f.clone()).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		requests.lock().unwrap().len(),
 		35,

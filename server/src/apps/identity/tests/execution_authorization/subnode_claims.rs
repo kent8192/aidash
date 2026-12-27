@@ -129,7 +129,11 @@ impl OpenTask {
 						pool: f.store.pool.clone(),
 					};
 					let aidash_server::authorization::identity::Actor::Subject(identity) =
-						authorization.authenticate(&token).await.unwrap()
+						aidash_server::database::test_root(async |outside| {
+							authorization.authenticate(outside, &token).await
+						})
+						.await
+						.unwrap()
 					else {
 						panic!("a Subject Credential authenticates a subject")
 					};
@@ -210,7 +214,11 @@ async fn a_person_hands_out_a_task_of_an_active_subnode(
 	let events = if handover == Handover::Claim { 1 } else { 2 };
 	assert_eq!(open.written().await, ("CLAIMED".into(), 1, 1, events));
 	let run = open.rig.run_of_task(open.task).await;
-	let run = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(run.thread_id, open.thread);
 	assert_eq!(subnode_state(&open.rig, open.subnode).await, "active");
 	cleanup(f, &url, &schema).await;

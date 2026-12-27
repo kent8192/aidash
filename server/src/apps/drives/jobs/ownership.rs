@@ -594,7 +594,7 @@ impl<'a> Claim<'a> {
 
 	/// The caller holds this claim in the same transaction as its manifest
 	/// or failure notice. Refuse expiry even during a large manifest write.
-	async fn finish(
+	pub(super) async fn finish(
 		&self,
 		tx: &mut dyn TransactionExecutor,
 		state: PublicationState,

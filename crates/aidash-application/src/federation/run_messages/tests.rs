@@ -97,15 +97,20 @@ impl RunMessages for Scope {
 	fn run(&self) -> &RunMetadata {
 		&self.run
 	}
-	async fn inputs(&self) -> Result<Vec<RunInput>> {
+	async fn inputs(&self, _outside: &mut crate::OutsideTx) -> Result<Vec<RunInput>> {
 		self.call("inputs");
 		Ok(self.inputs.lock().unwrap().clone())
 	}
-	async fn has_media(&self, _: Uuid) -> Result<bool> {
+	async fn has_media(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<bool> {
 		self.call("media");
 		Ok(self.media)
 	}
-	async fn sequence(&self, key: &str, content: &str) -> Result<i64> {
+	async fn sequence(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		key: &str,
+		content: &str,
+	) -> Result<i64> {
 		self.call("sequence");
 		self.inputs
 			.lock()
@@ -115,16 +120,24 @@ impl RunMessages for Scope {
 			.map(|input| input.seq)
 			.ok_or_else(|| Error::Conflict("no matching ledger entry".into()))
 	}
-	async fn input_limit(&self) -> Result<usize> {
+	async fn input_limit(&self, _outside: &mut crate::OutsideTx) -> Result<usize> {
 		self.call("limit");
 		Ok(4096)
 	}
-	async fn accept(&self, sender: &str, content: &str, key: &str, _: usize) -> Result<()> {
+	async fn accept(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		sender: &str,
+		content: &str,
+		key: &str,
+		_: usize,
+	) -> Result<()> {
 		self.call("accept");
 		self.admission(sender, content, key)
 	}
 	async fn import_and_accept(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &[(String, Message)],
 		sender: &str,
 		content: &str,
@@ -134,7 +147,12 @@ impl RunMessages for Scope {
 		self.call("import-accept");
 		self.admission(sender, content, key)
 	}
-	async fn import_history(&self, history: &[(String, Message)], limit: usize) -> Result<()> {
+	async fn import_history(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		history: &[(String, Message)],
+		limit: usize,
+	) -> Result<()> {
 		self.call("import-history");
 		self.limits.lock().unwrap().push(limit);
 		for (key, message) in history {
@@ -150,16 +168,22 @@ impl RunMessages for Scope {
 		}
 		Ok(())
 	}
-	async fn bind(&self, key: &str, message: Uuid) -> Result<()> {
+	async fn bind(&self, _outside: &mut crate::OutsideTx, key: &str, message: Uuid) -> Result<()> {
 		self.call("bind");
 		self.bound.lock().unwrap().push((key.into(), message));
 		Ok(())
 	}
-	async fn reserve(&self, _: &str, _: &str) -> Result<bool> {
+	async fn reserve(&self, _outside: &mut crate::OutsideTx, _: &str, _: &str) -> Result<bool> {
 		self.call("reserve");
 		Ok(self.reserve_supported)
 	}
-	async fn promote(&self, _: &str, _: &str, sequence: i64) -> Result<bool> {
+	async fn promote(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+		sequence: i64,
+	) -> Result<bool> {
 		self.call(format!("promote:{sequence}"));
 		if let Some(error) = self.promotion_error.lock().unwrap().take() {
 			Err(error)
@@ -167,24 +191,38 @@ impl RunMessages for Scope {
 			Ok(self.promote_supported)
 		}
 	}
-	async fn release(&self, keys: &[String]) -> Result<()> {
+	async fn release(&self, _outside: &mut crate::OutsideTx, keys: &[String]) -> Result<()> {
 		self.call(format!("release:{}", keys.join(",")));
 		Ok(())
 	}
-	async fn acknowledge(&self, keys: &[String]) -> Result<()> {
+	async fn acknowledge(&self, _outside: &mut crate::OutsideTx, keys: &[String]) -> Result<()> {
 		self.call(format!("ack:{}", keys.len()));
 		self.acknowledged.lock().unwrap().push(keys.to_vec());
 		Ok(())
 	}
-	async fn delivery(&self, _: &str, _: &str) -> Result<Option<Message>> {
+	async fn delivery(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+	) -> Result<Option<Message>> {
 		self.call("delivery");
 		Ok(self.delivery.clone())
 	}
-	async fn legacy_message(&self, _: &str, _: &str) -> Result<()> {
+	async fn legacy_message(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+	) -> Result<()> {
 		self.call("legacy-message");
 		Ok(())
 	}
-	async fn snapshot_page(&self, _: Option<Uuid>) -> Result<SnapshotPage> {
+	async fn snapshot_page(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Option<Uuid>,
+	) -> Result<SnapshotPage> {
 		self.call("snapshot");
 		Ok(self
 			.snapshots
@@ -196,7 +234,11 @@ impl RunMessages for Scope {
 				next: None,
 			}))
 	}
-	async fn history_page(&self, offset: usize) -> Result<Option<Vec<Message>>> {
+	async fn history_page(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		offset: usize,
+	) -> Result<Option<Vec<Message>>> {
 		self.call(format!("history:{offset}"));
 		Ok(self
 			.history
@@ -205,7 +247,7 @@ impl RunMessages for Scope {
 			.pop_front()
 			.unwrap_or(Some(vec![])))
 	}
-	async fn capability(&self) -> Result<Option<Value>> {
+	async fn capability(&self, _outside: &mut crate::OutsideTx) -> Result<Option<Value>> {
 		self.call("capability");
 		Ok(Some(json!({"protocol":2})))
 	}
@@ -240,9 +282,11 @@ fn message(scope: &Scope, key: &str) -> Message {
 #[rstest]
 #[tokio::test]
 async fn reservation_precedes_atomic_admission_and_durable_promotion(scope: Scope) {
-	admit(&scope, "human", "correction", "key", 128)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		admit(outside, &scope, "human", "correction", "key", 128).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		*scope.trace.lock().unwrap(),
 		[
@@ -265,9 +309,11 @@ async fn late_commit_error_preserves_home_fence_and_binds_its_sequence(mut scope
 		Some(Error::Internal("connection lost after commit".into()));
 	scope.late_commit = true;
 	// Act
-	admit(&scope, "human", "correction", "key", 128)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		admit(outside, &scope, "human", "correction", "key", 128).await
+	})
+	.await
+	.unwrap();
 	// Assert: both committed-state checks precede promotion; no compensating release.
 	assert_eq!(
 		*scope.trace.lock().unwrap(),
@@ -289,7 +335,7 @@ async fn late_commit_error_preserves_home_fence_and_binds_its_sequence(mut scope
 async fn definitely_uncommitted_input_releases_only_its_original_reservation(scope: Scope) {
 	*scope.accept_error.lock().unwrap() = Some(Error::Internal("admission failed".into()));
 	assert!(
-		matches!(admit(&scope, "human", "correction", "key", 128).await, Err(Error::Internal(message)) if message == "admission failed")
+		matches!(crate::OutsideTx::test_root(async |outside| admit(outside, &scope, "human", "correction", "key", 128).await).await, Err(Error::Internal(message)) if message == "admission failed")
 	);
 	assert_eq!(
 		*scope.trace.lock().unwrap(),
@@ -311,9 +357,11 @@ async fn recovered_history_rechecks_current_limit_before_binding(scope: Scope) {
 	*scope.accept_error.lock().unwrap() = Some(Error::Conflict("ledger already changed".into()));
 	*scope.history.lock().unwrap() =
 		VecDeque::from([Some(vec![]), Some(vec![message(&scope, "key")])]);
-	admit(&scope, "human", "correction", "key", 128)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		admit(outside, &scope, "human", "correction", "key", 128).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(*scope.limits.lock().unwrap(), [4096]);
 	assert_eq!(
 		*scope.trace.lock().unwrap(),
@@ -337,7 +385,7 @@ async fn recovered_history_rechecks_current_limit_before_binding(scope: Scope) {
 async fn unsupported_reservation_cannot_create_executor_input(mut scope: Scope) {
 	scope.reserve_supported = false;
 	assert!(
-		matches!(admit(&scope, "human", "correction", "key", 128).await, Err(Error::Conflict(message)) if message == "remote home cannot atomically reserve run messages")
+		matches!(crate::OutsideTx::test_root(async |outside| admit(outside, &scope, "human", "correction", "key", 128).await).await, Err(Error::Conflict(message)) if message == "remote home cannot atomically reserve run messages")
 	);
 	assert_eq!(
 		*scope.trace.lock().unwrap(),
@@ -354,7 +402,7 @@ async fn replay_with_media_is_rejected_before_home_recovery(mut scope: Scope) {
 	scope.inputs.lock().unwrap().push(existing);
 	scope.media = true;
 	assert!(
-		matches!(admit(&scope, "human", "correction", "key", 128).await, Err(Error::Conflict(message)) if message == "run message idempotency key reused with media")
+		matches!(crate::OutsideTx::test_root(async |outside| admit(outside, &scope, "human", "correction", "key", 128).await).await, Err(Error::Conflict(message)) if message == "run message idempotency key reused with media")
 	);
 	assert_eq!(*scope.trace.lock().unwrap(), ["inputs", "media"]);
 }
@@ -364,7 +412,17 @@ async fn replay_with_media_is_rejected_before_home_recovery(mut scope: Scope) {
 async fn pre_ledger_recovery_promotes_before_attempting_a_new_reservation(scope: Scope) {
 	scope.inputs.lock().unwrap().push(input(1, "key"));
 	*scope.promotion_error.lock().unwrap() = Some(Error::Conflict("old Home fence expired".into()));
-	assert!(recover_home(&scope, "key", "correction").await.unwrap());
+	assert!(
+		crate::OutsideTx::test_root(async |outside| recover_home(
+			outside,
+			&scope,
+			"key",
+			"correction"
+		)
+		.await)
+		.await
+		.unwrap()
+	);
 	assert_eq!(
 		*scope.trace.lock().unwrap(),
 		["sequence", "promote:1", "reserve", "sequence", "promote:1"]
@@ -380,7 +438,9 @@ async fn delivery_skips_observed_inputs_and_binds_only_valid_records(mut scope: 
 	*scope.inputs.lock().unwrap() = vec![observed, input(2, "key")];
 	scope.delivery = Some(message(&scope, "key"));
 	scope.promote_supported = false;
-	deliver(&scope).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| deliver(outside, &scope).await)
+		.await
+		.unwrap();
 	assert_eq!(
 		*scope.bound.lock().unwrap(),
 		[("key".into(), scope.delivery.as_ref().unwrap().id)]
@@ -399,7 +459,10 @@ async fn mismatched_delivery_never_binds_an_executor_record(mut scope: Scope) {
 	record.thread_id = Uuid::new_v4();
 	scope.delivery = Some(record);
 	assert_eq!(
-		deliver(&scope).await.unwrap_err().to_string(),
+		crate::OutsideTx::test_root(async |outside| deliver(outside, &scope).await)
+			.await
+			.unwrap_err()
+			.to_string(),
 		"remote run message delivery changed"
 	);
 	assert!(scope.bound.lock().unwrap().is_empty());
@@ -413,7 +476,13 @@ async fn dedicated_history_uses_four_record_pages_and_advancing_offsets(scope: S
 		.collect();
 	*scope.history.lock().unwrap() =
 		VecDeque::from([Some(first), Some(vec![message(&scope, "last")])]);
-	assert_eq!(history(&scope).await.unwrap().len(), 5);
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| history(outside, &scope).await)
+			.await
+			.unwrap()
+			.len(),
+		5
+	);
 	assert_eq!(*scope.trace.lock().unwrap(), ["history:0", "history:4"]);
 }
 
@@ -431,7 +500,7 @@ async fn full_legacy_snapshot_fails_closed_without_losing_corrections(scope: Sco
 		next: None,
 	});
 	assert!(
-		matches!(history(&scope).await, Err(Error::Upstream(failure)) if failure.to_string() == "legacy peer message snapshot may omit run history")
+		matches!(crate::OutsideTx::test_root(async |outside| history(outside, &scope).await).await, Err(Error::Upstream(failure)) if failure.to_string() == "legacy peer message snapshot may omit run history")
 	);
 	assert_eq!(*scope.trace.lock().unwrap(), ["history:0", "snapshot"]);
 }
@@ -446,7 +515,7 @@ async fn nonadvancing_legacy_snapshot_is_rejected(scope: Scope) {
 	};
 	*scope.snapshots.lock().unwrap() = VecDeque::from([page(), page()]);
 	assert!(
-		matches!(history(&scope).await, Err(Error::Upstream(failure)) if failure.to_string() == "peer snapshot cursor did not advance")
+		matches!(crate::OutsideTx::test_root(async |outside| history(outside, &scope).await).await, Err(Error::Upstream(failure)) if failure.to_string() == "peer snapshot cursor did not advance")
 	);
 	assert_eq!(
 		*scope.trace.lock().unwrap(),
@@ -459,7 +528,9 @@ async fn nonadvancing_legacy_snapshot_is_rejected(scope: Scope) {
 async fn only_observed_inputs_are_acknowledged_in_bounded_batches(mut scope: Scope) {
 	scope.run.observed_input_seq = 101;
 	*scope.inputs.lock().unwrap() = (1..=102).map(|i| input(i, &format!("key-{i}"))).collect();
-	acknowledge_observed(&scope).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| acknowledge_observed(outside, &scope).await)
+		.await
+		.unwrap();
 	let batches = scope.acknowledged.lock().unwrap();
 	assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [100, 1]);
 	assert_eq!(batches[1], ["key-101"]);
@@ -469,9 +540,22 @@ async fn only_observed_inputs_are_acknowledged_in_bounded_batches(mut scope: Sco
 #[tokio::test]
 async fn local_delivery_never_contacts_remote_protocol_ports(mut scope: Scope) {
 	scope.run.home_node = format!("{}/{}", scope.node(), scope.run.node);
-	require_terminal_safe_delivery(&scope).await.unwrap();
-	deliver(&scope).await.unwrap();
-	assert!(history(&scope).await.unwrap().is_empty());
-	acknowledge_observed(&scope).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		require_terminal_safe_delivery(outside, &scope).await
+	})
+	.await
+	.unwrap();
+	crate::OutsideTx::test_root(async |outside| deliver(outside, &scope).await)
+		.await
+		.unwrap();
+	assert!(
+		crate::OutsideTx::test_root(async |outside| history(outside, &scope).await)
+			.await
+			.unwrap()
+			.is_empty()
+	);
+	crate::OutsideTx::test_root(async |outside| acknowledge_observed(outside, &scope).await)
+		.await
+		.unwrap();
 	assert!(scope.trace.lock().unwrap().is_empty());
 }

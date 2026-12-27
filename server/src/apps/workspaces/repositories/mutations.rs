@@ -15,6 +15,7 @@ pub(crate) struct NativeMutations<'a> {
 	pub(crate) store: &'a Store,
 	pub(crate) scratch_policy: Option<&'a crate::config::ScratchOperatorPolicy>,
 	pub(crate) requested_scratch: Option<Uuid>,
+	pub(crate) requested_completion_review: Option<bool>,
 }
 #[async_trait]
 impl ThreadMutations for NativeMutations<'_> {
@@ -93,14 +94,21 @@ impl ThreadMutations for NativeMutations<'_> {
 					title,
 					scratch_space_id: scratch_id,
 					created_by: &creator,
+					completion_review: self.requested_completion_review,
 				},
 			)
 			.await
 			.map_err(Into::into)
 	}
-	async fn update_title(&mut self, id: Uuid, revision: i64, title: &str) -> Result<Thread> {
+	async fn update_thread(
+		&mut self,
+		id: Uuid,
+		revision: i64,
+		title: &str,
+		completion_review: Option<Option<bool>>,
+	) -> Result<Thread> {
 		self.store
-			.update_title_in(&mut self.access.tx, id, revision, title)
+			.update_thread_in(&mut self.access.tx, id, revision, title, completion_review)
 			.await
 			.map_err(Into::into)
 	}

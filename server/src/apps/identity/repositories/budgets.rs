@@ -15,7 +15,7 @@ use reinhardt::query::{
 use uuid::Uuid;
 
 /// Spend that belongs to no Duty is filed under the nil UUID.
-const NO_DUTY: Uuid = Uuid::nil();
+pub(crate) const NO_DUTY: Uuid = Uuid::nil();
 
 /// One Budget as stored.
 #[derive(Debug, Clone)]
@@ -669,9 +669,12 @@ pub(crate) async fn record_lineage(
 }
 
 /// Every Budget with a Soft Limit, across Tenants, for the notice pass.
-pub(crate) async fn with_soft_limits(pool: &Pool) -> Result<Vec<Budget>> {
+pub(crate) async fn with_soft_limits(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+) -> Result<Vec<Budget>> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
-	pool.scoped(&scope, async |tx| {
+	pool.scoped_with(outside, &scope, async |tx| {
 		native::query(
 			&select()
 				.and_where(Expr::col("soft_limit_nanocredits").is_not_null())

@@ -436,17 +436,16 @@ pub async fn sweep(
 	Ok(page)
 }
 /// Called only after the person's last mapping has been removed.
-pub(crate) async fn retire_subject(f: &Federation, tenant: &str, subject: &str) -> Result<()> {
+pub(crate) async fn retire_subject(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	tenant: &str,
+	subject: &str,
+) -> Result<()> {
 	// Reuse the mapping/Plan Connection owner lock so a remapping cannot
 	// race retirement. Identity disablement alone retains the mapping.
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-	let mut tx = f
-		.store
-		.control_pool
-		.begin(&scope)
-		.await?
-		.into_executor()
-		.await?;
+	let mut tx = f.store.control_pool.begin_with(outside, &scope).await?;
 	super::super::repositories::plan_connections::lock_owner(tx.as_mut(), tenant, subject).await?;
 	if !super::super::repositories::plan_connections::mapped_identities(
 		tx.as_mut(),
@@ -459,14 +458,17 @@ pub(crate) async fn retire_subject(f: &Federation, tenant: &str, subject: &str) 
 		tx.commit().await?;
 		return Ok(());
 	}
-	if let Some(secrets) = &f.store.tenant_secrets {
-		secrets.retire_subject(tenant, subject).await?;
-	}
+	// The owner lock stays held meanwhile, so this work has its own root.
 	let store = f.store.clone();
 	let tenant_owned = tenant.to_owned();
 	let subject_owned = subject.to_owned();
 	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 		Box::pin(async move {
+			if let Some(secrets) = &store.tenant_secrets {
+				secrets
+					.retire_subject(outside, &tenant_owned, &subject_owned)
+					.await?;
+			}
 			service(&store)
 				.retire_subject(outside, &tenant_owned, &subject_owned)
 				.await

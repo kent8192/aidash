@@ -110,7 +110,7 @@ fn malformed_pending_or_context_requires_repair() {
 }
 
 #[test]
-fn runnable_phases_honor_retry_and_placement_floors() {
+fn runnable_phases_and_review_rechecks_honor_retry_and_placement_floors() {
 	let t = now();
 	let m = meta(RunPhase::ToolCall, RunControl::Active, t);
 	let state = RunState::ToolCall(Box::default());
@@ -144,6 +144,16 @@ fn runnable_phases_honor_retry_and_placement_floors() {
 	let floored = encode(&state, &recovery).unwrap();
 	assert_eq!(
 		wake_schedule(&m, &floored, &json!({})),
+		WakeSchedule::timed(released_at)
+	);
+
+	let review = RunState::Waiting(Box::new(WaitingState::CompletionReview {
+		review_id: Uuid::new_v4(),
+		resume: ResumeState::ToolCall(Box::default()),
+	}));
+	let waiting = meta(RunPhase::Waiting, RunControl::Active, t);
+	assert_eq!(
+		wake_schedule(&waiting, &encode(&review, &recovery).unwrap(), &json!({})),
 		WakeSchedule::timed(released_at)
 	);
 }
@@ -316,7 +326,7 @@ fn covers_all_waiting_state_variants_and_remote_home_poll() {
 				},
 				resume: Box::default(),
 			},
-			remote_ctx,
+			remote_ctx.clone(),
 			WakeSchedule::timed(t + Duration::seconds(2)),
 		),
 		(
@@ -327,6 +337,22 @@ fn covers_all_waiting_state_variants_and_remote_home_poll() {
 			},
 			json!({}),
 			WakeSchedule::timed(wake_at),
+		),
+		(
+			WaitingState::CompletionReview {
+				review_id: req_id,
+				resume: ResumeState::ToolCall(Box::default()),
+			},
+			json!({}),
+			WakeSchedule::EVENT_ONLY,
+		),
+		(
+			WaitingState::CompletionReview {
+				review_id: req_id,
+				resume: ResumeState::ToolCall(Box::default()),
+			},
+			remote_ctx,
+			WakeSchedule::EVENT_ONLY,
 		),
 	];
 	for (wait, ctx, expected) in cases {

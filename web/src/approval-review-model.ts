@@ -6,6 +6,7 @@ import type {
   ReviewItem,
 } from "./generated/models";
 import { restrictionRequest } from "./catalog-approval-model.ts";
+import { type ChosenAgents, placesToChoose } from "./tenant-apps/model.ts";
 
 export async function readApprovalRequests(
   read: (offset: number) => Promise<{
@@ -73,6 +74,19 @@ export function restrictionFor(
     : item.proposed_restriction;
 }
 
+/** The Agents chosen for each app in the review, by its item key. */
+export type AgentChoices = Readonly<Record<string, ChosenAgents>>;
+
+/** An app cannot be approved while it asks an Agent nobody chose. */
+export function needsAgents(item: ReviewItem, choices: AgentChoices): boolean {
+  return (
+    !!item.app &&
+    placesToChoose(item.app).some(
+      (place) => !choices[itemKey(item)]?.[place.id],
+    )
+  );
+}
+
 /** One submission for every selected local approval and installation. */
 export function reviewSubmission(
   review: ApprovalReview,
@@ -80,6 +94,7 @@ export function reviewSubmission(
   edits: RestrictionEdits,
   request?: string | null,
   acknowledged: Readonly<Record<string, boolean>> = {},
+  agents: AgentChoices = {},
 ): RequestApprovalReviewSubmission {
   const chosen = new Set(selected);
   const items = [];
@@ -108,6 +123,9 @@ export function reviewSubmission(
         digest: item.digest,
         expected_revision: item.expected_revision,
         restriction: restrictionPayload(item, edits),
+        ...(item.app && agents[itemKey(item)]
+          ? { agents: agents[itemKey(item)] }
+          : {}),
       });
     }
   }

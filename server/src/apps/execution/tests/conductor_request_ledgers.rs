@@ -2,6 +2,7 @@
 //! 30-second sweep visits.
 use super::{ConductorRequestLedgerRow, inbox_key, owes_delivery};
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::conductor_request::{
 	ConductorRequestId, ConductorRequestKind, ConductorRequestLedger, ConductorSeat, JournalLink,

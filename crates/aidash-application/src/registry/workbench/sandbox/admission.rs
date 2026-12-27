@@ -45,62 +45,6 @@ enum Phase {
 	ListingReservation,
 	Complete,
 }
-/// Attachment text is already pinned by the admitted Source. Mounted roots have
-/// no live execution area in Workbench: their contents must be explicit fixtures.
-fn skill_source_context(
-	config: &AgentConfig,
-	snapshot: &aidash_domain::registry::bindings::BindingSnapshot,
-	input: &TestInput,
-) -> Result<String> {
-	let mut text = String::new();
-	for attachment in &config.skill_attachments {
-		let metadata = aidash_domain::capabilities::skills::validate(attachment)?;
-		text.push_str("\nPinned Skill Source:\n");
-		text.push_str(&serde_json::to_string(&metadata)?);
-		text.push('\n');
-		text.push_str(&attachment.instructions);
-	}
-	if !config.skill_roots.is_empty() {
-		let missing = || {
-			Error::Invalid("mounted Skill Sources require successful skill_list and skill_load fixtures for sandbox context".into())
-		};
-		let fixture = |operation| -> Result<&aidash_domain::registry::workbench::sandbox::Fixture> {
-			let binding = snapshot.operation(operation)?;
-			let value = input
-				.fixtures
-				.get(binding.alias.as_deref().ok_or_else(missing)?)
-				.ok_or_else(missing)?;
-			if !matches!(value.status, sandbox::FixtureStatus::Success) {
-				return Err(missing());
-			}
-			Ok(value)
-		};
-		let list = fixture("skill_list")?;
-		let load = fixture("skill_load")?;
-		let metadata: aidash_domain::capabilities::skills::SkillMetadata =
-			serde_json::from_value(load.response["skill"].clone()).map_err(|_| missing())?;
-		let listed = list.response["skills"].as_array().ok_or_else(missing)?;
-		if !listed.iter().any(|value| value == &load.response["skill"])
-			|| !config
-				.skill_roots
-				.iter()
-				.any(|root| metadata.origin.contains(&format!(":{root}/")))
-			|| load.response["path"] != "SKILL.md"
-			|| load.response["truncated"] != false
-		{
-			return Err(missing());
-		}
-		let instructions = load.response["content"]
-			.as_str()
-			.filter(|text| !text.trim().is_empty())
-			.ok_or_else(missing)?;
-		text.push_str("\nMounted Skill Source (sandbox fixtures):\n");
-		text.push_str(&serde_json::to_string(&metadata)?);
-		text.push('\n');
-		text.push_str(instructions);
-	}
-	Ok(text)
-}
 
 pub fn admit<'a>(
 	outside: &'a mut crate::OutsideTx,
@@ -146,6 +90,7 @@ pub fn admit<'a>(
 			admission
 				.repository
 				.finish(
+					outside,
 					session_id,
 					&sandbox::TestOutcome {
 						status: "failed".into(),
@@ -185,6 +130,9 @@ async fn prepare(
 			let entry = scope.validate_content(&draft).await?;
 			let snapshot = scope.bindings(&draft, &entry).await?.for_workbench_test();
 			let config = AgentConfig::from_snapshot(&snapshot)?;
+            if !config.skill_roots.is_empty() {
+                return Err(Error::Invalid("Mounted Skill Sources require files unavailable in a Workbench test".into()));
+            }
 			let model = scope.effective(config.required_model()?).await?;
 			let model_config: ModelConfig = ModelConfig::from_stored(model.config)?;
 			let limits = scope.limits(&draft.tenant).await?;
@@ -268,46 +216,21 @@ async fn prepare(
 			if let Some(note) = plugins::note(&plugin_tools) {
 				instructions.push_str(&note);
 			}
-			let (tool_specs, exposure) = if let Some(discoverable) =
-				Deferred::new(&snapshot, Some(&plugin_tools))?
-			{
-				let prefix = instructions.clone();
-				// A continued session resumes the Exposure set it ended with.
-				let state = deferred::replayed(&conversation)?;
-				let (text, tools) = discoverable.request(&snapshot, &state)?;
-				instructions.push_str(&text);
-				(tools, Some((prefix, state)))
-			} else {
-				for skill in &config.skills {
-					let skill = scope.effective(skill).await?;
-					instructions.push_str("\nSkill:\n");
-					instructions.push_str(&aidash_domain::registry::rules::skill_instructions(&skill)?);
-				}
-				instructions.push_str(&skill_source_context(&config, &snapshot, &input)?);
-				let mut specs: Vec<_> = snapshot
-					.bindings
-					.iter()
-					.filter(|b| b.excluded_reason.is_none())
-					.filter_map(|b| {
-						b.alias
-							.as_deref()
-							.map(|alias| crate::tools::plugin_specification(&b.definition, alias))
-					})
-					.collect();
-				specs.extend(
-					crate::tools::agent_plugin::pinned_specifications(Some(&plugin_tools))
-						.into_values(),
-				);
-				(specs, None)
-			};
+			let discoverable = Deferred::new(&snapshot, Some(&plugin_tools))?;
+			let prefix = instructions.clone();
+			// A continued session resumes the Exposure set it ended with.
+			let state = deferred::replayed(&conversation)?;
+			let (text, tool_specs) = discoverable.request(&snapshot, &state)?;
+			instructions.push_str(&text);
+
 			let suffix_start = instructions.len();
 			instructions.push_str("\nAdditional instructions:\n");
 			instructions.push_str(&config.instructions);
-			let exposure = exposure.map(|(prefix, state)| SessionExposure {
+			let exposure = SessionExposure {
 				prefix,
 				suffix: instructions[suffix_start..].to_owned(),
 				state,
-			});
+			};
 			let documents: Vec<aidash_domain::registry::ReferenceDocument> =
 				serde_json::from_value(draft.documents.clone())?;
 			// A test request carries what a Run would: the documents, or their table
@@ -318,7 +241,7 @@ async fn prepare(
 			)?;
 			let mut data = json!({"test_message":input.message,"private_references":visible,"test_mode":input.mode,"profile_id":input.profile_id});
 			if input.continue_from.is_some() {
-				data["conversation"] = json!(conversation);
+				data["conversation"] = deferred::model_conversation(&conversation);
 			}
 			let request = ModelRequest {
 				instructions,

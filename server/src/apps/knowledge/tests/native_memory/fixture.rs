@@ -2,6 +2,8 @@
 use super::DatabaseFixture;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::{memory::*, registry::EntityRef};
+use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::test_root;
 use aidash_server::{
 	apps::{execution::serializers::cache_salt::CacheSaltSettings, identity::models::Tenant},
 	registry::{Entry, Registry},
@@ -241,11 +243,19 @@ async fn setup_endpoint_policy_with_window(
 		.unwrap();
 	tenant_roots::default_node_in(store.pool.fixture_driver(), "acme").await;
 	let registry = Registry::new(store.pool.clone(), &store.deployment).unwrap();
-	registry
-		.seed(&aidash_domain::tenancy::TenantName::new("acme").unwrap())
+	aidash_server::database::test_root(async |outside| {
+		registry
+			.seed(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	test_root(async |outside| registry.seed_system(outside).await)
 		.await
 		.unwrap();
-	registry.seed_system().await.unwrap();
 	// A Bank's home is a Node address, which lengthens every recalled Unit. The
 	// window leaves the Run's memory budget room for the two Units the
 	// provenance-bound cases read. The Agent binds no memory: every Agent uses
@@ -267,13 +277,17 @@ async fn setup_endpoint_policy_with_window(
 			json!({"model":reference("m"),"instructions":"Use current evidence"}),
 		),
 	] {
-		registry
-			.register(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				entry(kind, id, config),
-			)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			registry
+				.register(
+					outside,
+					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+					entry(kind, id, config),
+				)
+				.await
+		})
+		.await
+		.unwrap();
 	}
 	let mut bundle: aidash_domain::policy::PolicyBundle =
 		serde_json::from_value(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).unwrap();
@@ -301,9 +315,10 @@ async fn setup_endpoint_policy_with_window(
 		)
 		.await
 		.unwrap();
+	let administrator = administrator(&store).await;
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| aidash_server::semantic::service::configure(outside,
 		&store,
-		&administrator(&store).await,
+		&administrator,
 		thread.id,
 		aidash_server::semantic::ConfigureIndex {
 			expected_revision: 0,
@@ -380,11 +395,18 @@ pub(super) async fn subject_actor(
 		))
 		.await;
 	}
-	let issued = authorization
-		.issue_credential("acme", subject, 3600, "fixture")
-		.await
-		.unwrap();
-	authorization.authenticate(&issued.token).await.unwrap()
+	let issued = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "acme", subject, 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		authorization.authenticate(outside, &issued.token).await
+	})
+	.await
+	.unwrap()
 }
 
 /// Gives every fact the mutation adds or corrects without Journal provenance
