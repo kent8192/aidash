@@ -487,13 +487,14 @@ async fn a_patch_without_an_answer_is_returned_to_the_caller(
 	p.close().await;
 }
 
-/// A queue Ask starts a new reviewer, then the reply wakes the same reader.
-/// Both deliveries must commit in the transaction that archives the files.
+/// A queue Ask starts a reviewer. Its note and its eventual answer each
+/// carry a separate file to the same reader and schedule their own archive.
 #[rstest::rstest]
 #[tokio::test]
 async fn a_queue_item_exchanges_files_with_its_reviewer(#[future] pod: Pod) {
 	use aidash_server::apps::drives::models::DriveJobsRow;
 	use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
+	use aidash_server::collaboration::models::ChannelAttachment;
 	use reinhardt::db::orm::Model;
 
 	let p = pod.await;
@@ -505,6 +506,7 @@ async fn a_queue_item_exchanges_files_with_its_reviewer(#[future] pod: Pod) {
 	common::replace_policy(&p.f.store, "acme", json!(policy)).await;
 	let files = [
 		("pages/p1/reviewer", "question.txt", "Check the total: 42"),
+		("pages/p1/reader", "board.txt", "First subtotal: 17"),
 		("pages/p1/reader", "answer.txt", "Verified: 42"),
 	];
 	for (_, filename, text) in files {
@@ -547,10 +549,16 @@ async fn a_queue_item_exchanges_files_with_its_reviewer(#[future] pod: Pod) {
 	);
 	p.runner.script_for(
 		"reviewer",
-		[call(
-			"work_return",
-			json!({"content":"Review finished.","files":["answer.txt"]}),
-		)],
+		[
+			call(
+				"write_note",
+				json!({"thread":"review","content":"Partial calculation.","files":["board.txt"]}),
+			),
+			call(
+				"work_return",
+				json!({"content":"Review finished.","files":["answer.txt"]}),
+			),
+		],
 	);
 	common::expect(
 		p.post(
@@ -609,6 +617,19 @@ async fn a_queue_item_exchanges_files_with_its_reviewer(#[future] pod: Pod) {
 		assert!(input.message_id.is_some());
 		let digest = aidash_server::capabilities::objects::digest(text.as_bytes());
 		assert!(input.content.contains(&digest), "{input:?}");
+		let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let attachments = ChannelAttachment::objects()
+			.filter(ChannelAttachment::field_message_key().eq(input.message_id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		let [attachment] = attachments.as_slice() else {
+			panic!("Expected one attachment on the message for {filename}");
+		};
+		assert_eq!(attachment.filename, filename);
+		assert_eq!(attachment.sha256, digest);
+		assert!(input.content.contains(&attachment.id.to_string()), "{input:?}");
 	}
 	capabilities.stop().await;
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
@@ -617,7 +638,7 @@ async fn a_queue_item_exchanges_files_with_its_reviewer(#[future] pod: Pod) {
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	assert_eq!(jobs.len(), 2);
+	assert_eq!(jobs.len(), files.len());
 	for (_, filename, text) in files {
 		let digest = aidash_server::capabilities::objects::digest(text.as_bytes());
 		assert!(jobs.iter().any(|job| {

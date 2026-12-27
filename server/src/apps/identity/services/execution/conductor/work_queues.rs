@@ -11,6 +11,7 @@ use aidash_domain::agent_result::{
 };
 use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::queue::QueueRefusal;
+use aidash_domain::coordination::team::TeamToolRefusal;
 pub(crate) use deadlock::build_card_liveness_wait_graph as card_liveness_wait_graph;
 #[path = "work_queues/deliveries.rs"]
 pub(crate) mod deliveries;
@@ -5884,6 +5885,13 @@ async fn participate_in_item_inner(
 			let recipients = note_recipients(thread, who, &named).map_err(|e| {
 				Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
 			})?;
+			if file_exchange.is_some()
+				&& (recipients.is_empty() || recipients.iter().any(|id| !item_members.contains(id)))
+			{
+				return Err(Error::ToolRefused(
+					TeamToolRefusal::FileRecipientNotRelated.refused(),
+				));
+			}
 			if let Some(&link_thread) = item_links.get(written) {
 				let audience = state
 					.runtime
@@ -5907,6 +5915,16 @@ async fn participate_in_item_inner(
 				)
 				.await?;
 			}
+			// Archive once. Only the recipients of this note receive a copy,
+			// even when the board has other members or a reader is deferred.
+			let exchange = if let Some(id) = file_exchange {
+				Some(
+					files::archive(access, f, run, task.id, key, text, id, input, state.cause())
+						.await?,
+				)
+			} else {
+				None
+			};
 			{
 				let queue_rt = state.runtime.queues.get_mut(&queue_name).ok_or_else(|| {
 					Error::Internal("the Queue journal lacks a Work Queue it routed to".into())
@@ -5925,6 +5943,12 @@ async fn participate_in_item_inner(
 						);
 						for target in &recipients {
 							if item_members.contains(target) {
+								if let Some(exchange) = &exchange {
+									prog.files
+										.entry(target.clone())
+										.or_default()
+										.push(exchange.clone());
+								}
 								prog.pending_notices.push(PendingItemNotice {
 									recipient: Some(target.clone()),
 									messages: vec![
@@ -5947,6 +5971,9 @@ async fn participate_in_item_inner(
 			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
 			let mut out = ToolOutcome::TeamAction(TeamActionOutcome::Noted).receipt();
 			out["status"] = json!("noted");
+			if let Some(job_id) = file_exchange {
+				out["drive_archive"] = json!({"job_id": job_id, "status": "pending"});
+			}
 			Ok(out)
 		}
 		_ => Err(Error::Internal(
