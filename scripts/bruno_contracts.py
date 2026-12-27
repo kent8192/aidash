@@ -1095,6 +1095,26 @@ def render():
                 path=path.replace("{id}", "{{thread_id}}"), headers=SUBJECT,
                 checks="expect(res.getBody().conducted).to.equal(false); expect(res.getBody().conductor).to.equal(null); expect(res.getBody().participants).to.deep.equal([]);")
             continue
+        if route["name"] == "completion-reviews":
+            add(endpoint, "Anonymous callers cannot list Completion Reviews", 401)
+            add(endpoint, "Deployment credentials cannot list Tenant reviews", 403,
+                headers=DEPLOYMENT_ADMINISTRATOR)
+            add(endpoint, "A subject without any pending decisions sees an empty queue", 200,
+                headers=SUBJECT, checks="expect(res.getBody()).to.deep.equal([]);")
+            continue
+        if route["name"] == "decide_completion_review":
+            approval = '{"action":"approve","expected_revision":0}'
+            add(endpoint, "Anonymous callers cannot approve a completion", 401,
+                body=approval, immutable=True)
+            add(endpoint, "Deployment credentials cannot decide a Tenant review", 403,
+                headers=DEPLOYMENT_ADMINISTRATOR, body=approval, immutable=True)
+            add(endpoint, "An unavailable review cannot be approved", 403,
+                headers=SUBJECT, body=approval, immutable=True)
+            add(endpoint, "Requesting changes requires feedback", 422, headers=SUBJECT,
+                body='{"action":"request_changes","expected_revision":0}', immutable=True)
+            add(endpoint, "A decision requires the reviewed revision", 422, headers=SUBJECT,
+                body='{"action":"approve"}', immutable=True)
+            continue
         if route["name"] in {"node-kanban", "node-reports", "node-thread-visibility-update"}:
             uri = path.replace("{node}", "{{tenant_node}}")
             body = '{"node_readable":false}' if method == "PUT" else None

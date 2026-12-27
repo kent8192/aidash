@@ -260,6 +260,10 @@ pub struct LoadBalancing {
 	/// in this queue (ADR 0211, #1558).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub evidence_requirements: Vec<EvidenceRequirement>,
+	// Serial Fold Verification evaluated before merging each Queue item's
+	// Fold Scope into its target layer (ADR 0271).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub fold_verification: Option<crate::scratch::FoldVerificationPolicy>,
 	#[schemars(length(min = 1, max = 500))]
 	pub why: String,
 }

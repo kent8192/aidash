@@ -763,6 +763,11 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			None => aidash_domain::run_state::LEASE_RECOVERY_LIMIT,
 		})
 	}
+	async fn completion_review_decided(&mut self, id: Uuid) -> aidash_application::Result<bool> {
+		read_review_decided(Reader::Write(self.tx.executor()), id)
+			.await
+			.map_err(Into::into)
+	}
 	async fn human_answered(&mut self, id: Uuid) -> aidash_application::Result<bool> {
 		read_human_answered(Reader::Write(self.tx.executor()), id)
 			.await
@@ -1060,6 +1065,17 @@ async fn read_lease_until(reader: &mut Reader<'_>, run: Uuid) -> Result<Option<D
 		.transpose()
 }
 
+async fn read_review_decided(reader: Reader<'_>, id: Uuid) -> Result<bool> {
+	// orm-query-exception: the scheduling reader supports write and read-only executors through EXISTS.
+	let decided = Query::select()
+		.expr(Expr::value(1_i64))
+		.from(Alias::new("execution_completion_reviews"))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.and_where(Expr::col("status").is_in(["approved", "changes_requested", "retired"]))
+		.to_owned();
+	exists(reader, decided).await
+}
+
 async fn read_human_answered(reader: Reader<'_>, id: Uuid) -> Result<bool> {
 	let answered = Query::select()
 		.expr(Expr::value(1_i64))
@@ -1342,6 +1358,11 @@ impl DiscoveryScope for Discovery<'_> {
 			)
 			.await?,
 		)
+	}
+	async fn completion_review_decided(&mut self, id: Uuid) -> aidash_application::Result<bool> {
+		read_review_decided(Reader::ReadOnly(self.tx), id)
+			.await
+			.map_err(Into::into)
 	}
 	async fn human_answered(&mut self, id: Uuid) -> aidash_application::Result<bool> {
 		read_human_answered(Reader::ReadOnly(self.tx), id)

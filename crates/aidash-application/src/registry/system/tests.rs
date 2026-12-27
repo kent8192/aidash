@@ -476,6 +476,8 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 	let roles = configurator::definitions(NODE).unwrap();
 	let agents = agents::definitions(NODE).unwrap();
 	let conductor = conductor::definitions(NODE).unwrap();
+	let requests_conductor =
+		conductor::definitions_for_version(NODE, conductor::REQUESTS_VERSION).unwrap();
 	let decisions_conductor =
 		conductor::definitions_for_version(NODE, conductor::DECISIONS_VERSION).unwrap();
 	let breaker_hold_conductor =
@@ -518,6 +520,7 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		roles.as_slice(),
 		agents.as_slice(),
 		conductor.as_slice(),
+		requests_conductor.as_slice(),
 		decisions_conductor.as_slice(),
 		breaker_hold_conductor.as_slice(),
 		media_evidence_conductor.as_slice(),
@@ -617,13 +620,16 @@ fn registry_selection_keeps_each_published_tool_pin_unique_and_builtin() {
 		("aidash.human_request", &["1.0.0", "1.1.0", "1.2.0"][..]),
 		(
 			"aidash.topology_check",
-			&["1.0.0", "1.1.0", "1.2.0", "1.3.0"][..],
+			&["1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0"][..],
 		),
 		(
 			"aidash.topology_apply",
 			&["1.0.0", "1.1.0", "1.2.0", "1.3.0"][..],
 		),
-		("aidash.task_plan_apply", &["1.0.0", "1.1.0", "1.2.0"][..]),
+		(
+			"aidash.task_plan_apply",
+			&["1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0"][..],
+		),
 	] {
 		for version in versions {
 			assert!(builtin_reference(&EntityRef {
@@ -692,13 +698,14 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 			),
 			// Conductor Requests (ADR 0240) added `resolves` to the change tools.
 			(
-				conductor::VERSION,
+				conductor::REQUESTS_VERSION,
 				match name {
 					"topology_apply" => "1.5.0",
 					_ => "1.4.0",
 				},
 				true,
 			),
+			(conductor::VERSION, "1.5.0", true),
 		] {
 			let conductor = &declarations[&format!("{}@{version}", conductor::ID)];
 			let binding = conductor.config["bindings"]
@@ -714,6 +721,7 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 				&& matches!(
 					version,
 					conductor::VERSION
+						| conductor::REQUESTS_VERSION
 						| conductor::DECISIONS_VERSION
 						| conductor::BREAKER_HOLD_VERSION
 						| conductor::MEDIA_EVIDENCE_VERSION
@@ -736,6 +744,15 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 			};
 			let offset = description.find("{\"$").expect("an embedded JSON Schema");
 			let schema: serde_json::Value = serde_json::from_str(&description[offset..]).unwrap();
+			for owner in ["PlannedTask", "LoadBalancing"] {
+				if let Some(definition) = schema["$defs"].get(owner) {
+					assert_eq!(
+						definition["properties"].get("fold_verification").is_some(),
+						version == conductor::VERSION,
+						"{id}@{expected} {owner}",
+					);
+				}
+			}
 			let seats = schema["$defs"]["TopologyParticipant"]["anyOf"]
 				.as_array()
 				.unwrap();
@@ -814,6 +831,7 @@ fn playbook_versions_are_optional_only_in_the_new_registry_tools() {
 			"1.3.0",
 			json!(["id"]),
 		),
+		(conductor::REQUESTS_VERSION, "1.1.0", "1.3.0", json!(["id"])),
 		(conductor::VERSION, "1.1.0", "1.3.0", json!(["id"])),
 	] {
 		let agent = &declarations[&format!("{}@{version}", conductor::ID)];

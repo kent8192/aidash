@@ -1107,7 +1107,7 @@ async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: 
 		(VERSION, "goal_propose", saved, false),
 		(VERSION, "goal_propose", implicit, true),
 		(VERSION, "playbook_read", json!({"id":"review"}), true),
-		// Only the current Conductor answers Conductor Requests (ADR 0240).
+		// Conductors from 0.1.17 answer Conductor Requests (ADR 0240).
 		(
 			VERSION,
 			"request_reply",
@@ -2449,11 +2449,10 @@ fn an_incomplete_attachment_upload_says_what_it_had() {
 	));
 }
 
-/// `uncertain_call` belongs to human_request 1.2.0, which only the current
-/// Conductor binds (ADR 0240). Every other Agent keeps the 1.1.0 arguments.
+/// Conductors from 0.1.17 bind human_request 1.2.0 with `uncertain_call` (ADR 0240).
 #[rstest]
-fn only_the_current_conductor_can_name_a_lost_call(mut fixture: Fixture) {
-	use aidash_domain::tool::conductor::{DECISIONS_VERSION, ID, VERSION};
+fn only_conductors_with_requests_can_name_a_lost_call(mut fixture: Fixture) {
+	use aidash_domain::tool::conductor::{DECISIONS_VERSION, ID, REQUESTS_VERSION, VERSION};
 	let tools = builtins();
 	let tool = &tools["human_request"];
 	let plain = json!({"kind":"CONFIRMATION","prompt":"Did it happen?"});
@@ -2461,6 +2460,7 @@ fn only_the_current_conductor_can_name_a_lost_call(mut fixture: Fixture) {
 	lost_call["uncertain_call"] = json!("run:1:0");
 	for (agent, version, allowed) in [
 		(ID, VERSION, true),
+		(ID, REQUESTS_VERSION, true),
 		(ID, DECISIONS_VERSION, false),
 		("worker", VERSION, false),
 	] {

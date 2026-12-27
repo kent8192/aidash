@@ -1,10 +1,10 @@
 // reinhardt-migration-source: 1
-// ORM state for the five Tenant App tables added in 0161_tenant_apps (#1658).
+// ORM state for the five Tenant App tables added in 0162_tenant_apps (#1658).
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0163_tenant_apps_state", "workspaces")
-		.add_dependency("workspaces", "0162_tenant_apps_row_level_security")
+	Migration::new("0164_tenant_apps_state", "workspaces")
+		.add_dependency("workspaces", "0163_tenant_apps_row_level_security")
 		.state_only(true)
 		.atomic(true)
 		.add_operation(Operation::CreateTable {

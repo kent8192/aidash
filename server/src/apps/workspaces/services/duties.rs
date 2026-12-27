@@ -165,6 +165,7 @@ impl Adapter<'_> {
 					title: definition.title.trim(),
 					scratch_space_id: place.scratch_space_id,
 					created_by: &requester,
+					completion_review: definition.completion_review,
 				},
 			)
 			.await?;
@@ -1027,6 +1028,7 @@ pub(crate) async fn start_with(
 			.scratch_space_id
 			.unwrap_or(place.scratch_space_id),
 	);
+	scope.requested_completion_review = duty.definition.completion_review;
 	let card = mutations::create(
 		&mut scope,
 		tick_key(duty.id, key.0, key.1),
@@ -2328,6 +2330,7 @@ pub async fn agent_tool(
 					watcher_tool: None,
 					allowed_script_tools: vec![],
 					scratch_space_id: None,
+					completion_review: None,
 				};
 				let duty = app::register(
 					&mut scope,
@@ -2370,6 +2373,7 @@ pub async fn agent_tool(
 					watcher_tool: None,
 					allowed_script_tools: None,
 					scratch_space_id: None,
+					completion_review: None,
 				};
 				summary(&app::update(&mut scope, input.duty_id, patch).await?)
 			}

@@ -43,6 +43,7 @@ fn definition() -> Definition {
 			cron: None,
 			while_busy: super::super::events::WhileBusy::Skip,
 		}),
+		completion_review: None,
 		router_tool: None,
 		watcher_tool: None,
 		allowed_script_tools: vec![],

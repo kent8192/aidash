@@ -1851,6 +1851,17 @@ impl Home {
 		completion: &aidash_domain::deliverable::Completion,
 		abandon: &[Uuid],
 	) -> Result<aidash_domain::deliverable::Completion> {
+		self.complete_prepared(key, completion, abandon, None).await
+	}
+	pub(crate) async fn complete_prepared(
+		&self,
+		key: &str,
+		completion: &aidash_domain::deliverable::Completion,
+		abandon: &[Uuid],
+		prepared: Option<
+			std::sync::Arc<crate::apps::execution::repositories::task_pods::fold::gate::Prepared>,
+		>,
+	) -> Result<aidash_domain::deliverable::Completion> {
 		if self.local() {
 			let scope = self.tenancy().await?;
 			let ended = self
@@ -1865,6 +1876,7 @@ impl Home {
 					completion,
 					self.authority.is_some(),
 					abandon,
+					prepared,
 				)
 				.await;
 			let (task, message) = match ended {

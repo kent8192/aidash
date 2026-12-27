@@ -4,8 +4,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0161_tenant_apps", "workspaces")
-		.add_dependency("workspaces", "0160_record_write_digest")
+	Migration::new("0162_tenant_apps", "workspaces")
+		.add_dependency("workspaces", "0161_completion_review_overrides")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::CreateTable {

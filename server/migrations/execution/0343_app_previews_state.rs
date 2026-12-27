@@ -1,10 +1,10 @@
 // reinhardt-migration-source: 1
-// ORM state of 0341_app_previews: the nullable `placement_id` column on `core_previews`.
+// ORM state of 0342_app_previews: the nullable `placement_id` column on `core_previews`.
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0342_app_previews_state", "execution")
-		.add_dependency("execution", "0341_app_previews")
+	Migration::new("0343_app_previews_state", "execution")
+		.add_dependency("execution", "0342_app_previews")
 		.atomic(true)
 		.state_only(true)
 		.add_operation(Operation::AddColumn {

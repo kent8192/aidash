@@ -800,6 +800,7 @@ mod duty_templates {
 	fn template() -> Template {
 		let duty = Definition {
 			scratch_space_id: None,
+			completion_review: None,
 			playbook: None,
 			task_model: None,
 			title: "GitHub CI duty".into(),

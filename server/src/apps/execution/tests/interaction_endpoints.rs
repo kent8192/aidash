@@ -1406,3 +1406,191 @@ async fn setting_request_writes_only_to_the_named_secret_and_records_the_receipt
 		metadata.revision
 	);
 }
+
+#[rstest]
+#[case::approve("pending", "approve", "approved")]
+#[case::revise("pending", "request_changes", "changes_requested")]
+#[case::merge_conflict("conflict", "request_changes", "changes_requested")]
+#[case::verification_failure("verification_failed", "request_changes", "changes_requested")]
+#[tokio::test]
+async fn only_a_person_decides_a_parked_completion_and_queues_one_wake(
+	#[future] execution: ExecutionFixture,
+	#[case] initial: &str,
+	#[case] action: &str,
+	#[case] status: &str,
+) {
+	use aidash_domain::{ReadyState, ResumeState, RunState, WaitingState};
+	use aidash_server::apps::execution::{
+		activation::models::RunActivations,
+		models::{CompletionReviewRecord as Review, Run as RunRow, states::RunPhase},
+	};
+	let execution = Box::pin(execution).await;
+	let run = claim(&execution).await;
+	let app = &execution.app;
+	let thread = app
+		.runtime
+		.store
+		.thread(&TEST_FIXTURE, run.thread_id)
+		.await
+		.unwrap();
+	let id = Uuid::new_v4();
+	let now = chrono::Utc::now();
+	let review = Review {
+		id,
+		tenant: "acme".into(),
+		node: thread.node.to_string(),
+		thread_id: thread.id,
+		root_task_id: run.task_id,
+		run_id: run.id,
+		scratch_space_id: thread.scratch_space_id,
+		status: initial.into(),
+		thread_revision: thread.revision,
+		verified_space_base_version_id: None,
+		prior_space_base_version_id: None,
+		candidate_digest: None,
+		completion_key: run.completion_key(),
+		outcome_snapshot: None,
+		detail: None,
+		decided_by: None,
+		decided_at: None,
+		created_at: now,
+		updated_at: now,
+	};
+	let mut tx = app.database.begin_fixture().await;
+	Review::objects()
+		.insert_with_executor(tx.as_mut(), &review)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	app.database
+		.fixture(async |tx| {
+			let mut row = RunRow::objects()
+				.filter(RunRow::field_id().eq(run.id))
+				.get_with_db(tx)
+				.await?;
+			row.phase = RunPhase::Waiting;
+			row.pending = aidash_domain::run_state::encode(
+				&RunState::Waiting(Box::new(WaitingState::CompletionReview {
+					review_id: id,
+					resume: ResumeState::Ready(ReadyState {}),
+				})),
+				&run.recovery,
+			)
+			.unwrap()
+			.into();
+			RunRow::objects().update_with_conn(tx, &row).await?;
+			let parked = RunRow::objects()
+				.filter(RunRow::field_id().eq(run.id))
+				.get_with_db(tx)
+				.await?;
+			assert_eq!(parked.wake_kind, "event_only");
+			assert_eq!(parked.next_wake_at, None);
+			Ok(())
+		})
+		.await;
+	let queue_url = "/api/completion-reviews";
+	let queue = assert_json(execution.subject.get(queue_url).await.unwrap(), 200);
+	assert_eq!(queue.as_array().unwrap().len(), 1);
+	assert_eq!(queue[0]["review_id"], json!(id));
+	let summary = &queue[0]["outcome_summary"];
+	assert_eq!(summary["root_task_id"], json!(run.task_id));
+	assert_eq!(summary["completion_review"]["status"], initial);
+	assert_eq!(
+		summary["completion_review"]["thread_revision"],
+		thread.revision
+	);
+	let url = format!("/api/completion-reviews/{id}/decide");
+	let mut decision = json!({"action":action,"expected_revision":thread.revision});
+	if action == "request_changes" {
+		decision["feedback"] = json!("Reconcile the table totals");
+	}
+	assert_json(
+		app.deployment_administrator
+			.post(&url, &decision, "json")
+			.await
+			.unwrap(),
+		403,
+	);
+	// The fixture grants all actions to the Agent as well as to Alice.
+	// Even a host-issued Agent credential cannot answer for her.
+	let agent =
+		aidash_domain::agent_subject(app.runtime.config.deployment.as_str(), "research", "1.0.0");
+	let token = crate::endpoint::subject_credential(&app.runtime.store, "acme", &agent).await;
+	execution
+		.subject
+		.set_header("Authorization", &format!("Bearer {token}"))
+		.await
+		.unwrap();
+	assert_json(
+		execution
+			.subject
+			.post(&url, &decision, "json")
+			.await
+			.unwrap(),
+		403,
+	);
+	execution
+		.subject
+		.set_header(
+			"Authorization",
+			&format!("Bearer {}", execution.subject_token),
+		)
+		.await
+		.unwrap();
+	let stale =
+		json!({"action":"request_changes","feedback":"Old","expected_revision":thread.revision+1});
+	assert_json(
+		execution.subject.post(&url, &stale, "json").await.unwrap(),
+		409,
+	);
+	let empty =
+		json!({"action":"request_changes","feedback":"  ","expected_revision":thread.revision});
+	assert_json(
+		execution.subject.post(&url, &empty, "json").await.unwrap(),
+		400,
+	);
+	if initial != "pending" {
+		let approve = json!({"action":"approve","expected_revision":thread.revision});
+		assert_json(
+			execution
+				.subject
+				.post(&url, &approve, "json")
+				.await
+				.unwrap(),
+			409,
+		);
+	}
+	let result = assert_json(
+		execution
+			.subject
+			.post(&url, &decision, "json")
+			.await
+			.unwrap(),
+		200,
+	);
+	assert_eq!(
+		assert_json(execution.subject.get(queue_url).await.unwrap(), 200),
+		json!([])
+	);
+	assert_eq!(result["status"], status);
+	assert_eq!(result["decided_by"], "alice");
+	assert_eq!(result["detail"], decision["feedback"]);
+	assert_json(
+		execution
+			.subject
+			.post(&url, &decision, "json")
+			.await
+			.unwrap(),
+		409,
+	);
+	let mut tx = app.database.begin_fixture().await;
+	let wakes = RunActivations::objects()
+		.filter(RunActivations::field_run_id().eq(run.id))
+		.filter(RunActivations::field_reason().eq("completion_review"))
+		.all_with_executor(tx.as_mut())
+		.await
+		.unwrap();
+	assert_eq!(wakes.len(), 1);
+	assert_eq!(wakes[0].state, "pending");
+	tx.commit().await.unwrap();
+}

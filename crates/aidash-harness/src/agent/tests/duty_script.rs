@@ -41,9 +41,12 @@ fn script_run(fixture: &mut Fixture, polled: Vec<Value>) -> (Arc<Scripted>, Arc<
 }
 
 #[rstest]
+#[case(false)]
+#[case(true)]
 #[tokio::test]
 async fn a_duty_script_completes_its_task_from_the_calls_output_without_a_model(
 	mut fixture: Fixture,
+	#[case] review: bool,
 ) {
 	// Arrange: the command runs, then the poll returns its output in two pages.
 	let (shell, poll) = script_run(
@@ -53,8 +56,31 @@ async fn a_duty_script_completes_its_task_from_the_calls_output_without_a_model(
 			json!({"status":"completed","result":{"exit_code":0,"output":"\"drop\"}\n"}}),
 		],
 	);
+	if review {
+		fixture
+			.backend
+			.0
+			.pre_completion_outcomes
+			.lock()
+			.unwrap()
+			.push_back(PreCompletionOutcome::CompletionReview {
+				review_id: Uuid::new_v4(),
+			});
+		fixture
+			.backend
+			.0
+			.completion_review_states
+			.lock()
+			.unwrap()
+			.push_back(CompletionReviewDecisionState::Approved);
+	}
 	// Act: Ready, the call (which waits for its operation), the wake-up, the end.
 	for _ in 0..4 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	if review {
+		assert_eq!(fixture.run.phase(), RunPhase::Waiting);
+		assert!(fixture.backend.0.published.lock().unwrap().is_empty());
 		advance_sources(&mut fixture).await.unwrap();
 	}
 	// Assert

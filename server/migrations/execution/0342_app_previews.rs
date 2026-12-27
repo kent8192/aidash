@@ -5,8 +5,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0341_app_previews", "execution")
-		.add_dependency("execution", "0340_script_tool_model_calls")
+	Migration::new("0342_app_previews", "execution")
+		.add_dependency("execution", "0341_fold_verification_and_completion_reviews")
 		.atomic(true)
 		.database_only(true)
 		.add_operation(Operation::AddColumn {

@@ -5,8 +5,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0165_duty_app_placement", "workspaces")
-		.add_dependency("workspaces", "0164_app_trials")
+	Migration::new("0166_duty_app_placement", "workspaces")
+		.add_dependency("workspaces", "0165_app_trials")
 		.atomic(true)
 		.add_operation(Operation::AddColumn {
 			table: "duties".into(),

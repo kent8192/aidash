@@ -311,6 +311,11 @@ fn openapi_distinguishes_input_defaults_from_serialized_responses(document: Valu
 	"post",
 	"remote-generation-cancel"
 )]
+#[case(
+	"/api/completion-reviews/{id}/decide",
+	"post",
+	"decide_completion_review"
+)]
 fn openapi_retains_current_management_endpoints(
 	document: Value,
 	#[case] path: &str,

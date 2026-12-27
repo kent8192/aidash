@@ -2702,7 +2702,7 @@ async fn decision_sources(
 	Ok(items)
 }
 
-async fn permitted_budgets(
+pub(crate) async fn permitted_budgets(
 	access: &mut Access,
 	readable_names: &BTreeSet<String>,
 	node_scoped: bool,

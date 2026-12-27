@@ -1,3 +1,4 @@
+import { ReviewOverride } from "./completion-settings";
 import { PlaybookPreview } from "./topology/playbook-view";
 import { editablePlaybook, openSeats } from "./topology/playbook";
 import { useTaskModel } from "./task-model-fields";
@@ -1410,6 +1411,10 @@ function DutyEditor({
             )}
         </NativeSelect>
       </Field>
+      <ReviewOverride
+        value={form.completionReview}
+        change={(value) => set("completionReview", value)}
+      />
       {spaces.isError && <Alert>{t("scratchLoadError")}</Alert>}
       <Hint>{words.scriptHint}</Hint>
       <ScriptFields

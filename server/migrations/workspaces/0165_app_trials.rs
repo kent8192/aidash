@@ -5,8 +5,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0164_app_trials", "workspaces")
-		.add_dependency("workspaces", "0163_tenant_apps_state")
+	Migration::new("0165_app_trials", "workspaces")
+		.add_dependency("workspaces", "0164_tenant_apps_state")
 		.atomic(true)
 		.add_operation(Operation::CreateTable {
 			name: "app_trials".into(),
@@ -27,7 +27,7 @@ pub(super) fn migration() -> Migration {
 			partition: None,
 		})
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0164_app_trials.sql").into(),
-			reverse_sql: Some(include_str!("sql/backward/0164_app_trials.sql").into()),
+			sql: include_str!("sql/forward/0165_app_trials.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0165_app_trials.sql").into()),
 		})
 }

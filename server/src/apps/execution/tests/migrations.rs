@@ -159,11 +159,12 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0159_duty_script_tools_state"),
 	("workspaces", "0160_record_write_digest"),
 	("workspaces", "0157_task_updated_at"),
-	("workspaces", "0161_tenant_apps"),
-	("workspaces", "0162_tenant_apps_row_level_security"),
-	("workspaces", "0163_tenant_apps_state"),
-	("workspaces", "0164_app_trials"),
-	("workspaces", "0165_duty_app_placement"),
+	("workspaces", "0161_completion_review_overrides"),
+	("workspaces", "0162_tenant_apps"),
+	("workspaces", "0163_tenant_apps_row_level_security"),
+	("workspaces", "0164_tenant_apps_state"),
+	("workspaces", "0165_app_trials"),
+	("workspaces", "0166_duty_app_placement"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -236,11 +237,12 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0159_duty_script_tools_state"),
 	("workspaces", "0160_record_write_digest"),
 	("workspaces", "0157_task_updated_at"),
-	("workspaces", "0161_tenant_apps"),
-	("workspaces", "0162_tenant_apps_row_level_security"),
-	("workspaces", "0163_tenant_apps_state"),
-	("workspaces", "0164_app_trials"),
-	("workspaces", "0165_duty_app_placement"),
+	("workspaces", "0161_completion_review_overrides"),
+	("workspaces", "0162_tenant_apps"),
+	("workspaces", "0163_tenant_apps_row_level_security"),
+	("workspaces", "0164_tenant_apps_state"),
+	("workspaces", "0165_app_trials"),
+	("workspaces", "0166_duty_app_placement"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -353,8 +355,9 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0337_pod_heartbeats"),
 	("execution", "0338_staging_claims"),
 	("execution", "0339_pinned_definition_locks"),
-	("execution", "0341_app_previews"),
-	("execution", "0342_app_previews_state"),
+	("execution", "0341_fold_verification_and_completion_reviews"),
+	("execution", "0342_app_previews"),
+	("execution", "0343_app_previews_state"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -2990,6 +2993,7 @@ fn direct_thread(scratch_space_id: Uuid, title: &str) -> Thread {
 		.task_plan(None)
 		.playbooks(None)
 		.reference_snapshots(None)
+		.completion_review(None)
 		.finish()
 }
 
@@ -14695,6 +14699,10 @@ async fn run_leases_carry_over_lease_clocks_and_reverse(
 		("execution", "0326_settle_wait_state"),
 		("execution", "0325_external_agent_profile_holds_state"),
 		("execution", "0324_external_agent_profile_holds"),
+		("workspaces", "0161_completion_review_overrides"),
+		("workspaces", "0160_record_write_digest"),
+		("workspaces", "0159_duty_script_tools_state"),
+		("workspaces", "0158_duty_script_tools"),
 		("workspaces", "0157_task_updated_at"),
 		("workspaces", "0156_queue_limit_tombstones"),
 		("workspaces", "0155_deliverable_lineage_taint"),
@@ -15009,6 +15017,10 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		("execution", "0326_settle_wait_state"),
 		("execution", "0325_external_agent_profile_holds_state"),
 		("execution", "0324_external_agent_profile_holds"),
+		("workspaces", "0161_completion_review_overrides"),
+		("workspaces", "0160_record_write_digest"),
+		("workspaces", "0159_duty_script_tools_state"),
+		("workspaces", "0158_duty_script_tools"),
 		("workspaces", "0157_task_updated_at"),
 		("workspaces", "0156_queue_limit_tombstones"),
 		("workspaces", "0155_deliverable_lineage_taint"),
