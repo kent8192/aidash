@@ -6698,10 +6698,15 @@ pub(crate) struct CardInterventionTransition {
 	pub(crate) reason: String,
 }
 
-fn queue_item_for_run(state: &Saved, run_id: Uuid, task_id: Uuid) -> Option<(String, String)> {
+fn queue_item_for_run(
+	state: &Saved,
+	run_id: Uuid,
+	task_id: Uuid,
+	include_terminal: bool,
+) -> Option<(String, String)> {
 	for (queue_name, q) in &state.state.queues {
 		for (item_id, item) in &q.state.items {
-			if item.status.is_terminal() {
+			if !include_terminal && item.status.is_terminal() {
 				continue;
 			}
 			let matches_attempt = q
@@ -6715,6 +6720,31 @@ fn queue_item_for_run(state: &Saved, run_id: Uuid, task_id: Uuid) -> Option<(Str
 		}
 	}
 	None
+}
+
+fn queue_has_unresolved_system_intervention(
+	q: &aidash_domain::topology::work_queue::WorkQueueState,
+) -> bool {
+	q.items.values().any(|i| {
+		!i.status.is_terminal()
+			&& i.parked_intervention_id.is_some()
+			&& i.parked_intervention_kind.is_some_and(
+				aidash_domain::topology::work_queue::InterventionHold::counts_toward_hold,
+			) && (!i.slot_parked || !i.resume_authorized)
+	})
+}
+
+async fn attempt_has_pending_external_operation(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run_id: Uuid,
+	attempt_rec: Option<&aidash_domain::topology::journal::AttemptRecord>,
+) -> Result<bool> {
+	let mut attempt_runs = BTreeSet::from([run_id]);
+	if let Some(rec) = attempt_rec {
+		attempt_runs.extend(rec.runs.keys().copied());
+	}
+	let attempt_runs: Vec<Uuid> = attempt_runs.into_iter().collect();
+	has_pending_external_operation(tx, &attempt_runs).await
 }
 
 /// Lifts the separate Intervention queue hold without cancelling pending items (ADR 0227 §6).
@@ -6769,7 +6799,10 @@ pub(crate) async fn sync_card_interventions_in_tx(
 			Err(Error::NotFound(_)) => continue,
 			Err(err) => return Err(err),
 		};
-		let Some((queue_name, item_id)) = queue_item_for_run(&state, tr.run_id, run.task_id) else {
+		let include_terminal = tr.change_kind == "resolved";
+		let Some((queue_name, item_id)) =
+			queue_item_for_run(&state, tr.run_id, run.task_id, include_terminal)
+		else {
 			continue;
 		};
 		let Some(item_snapshot) = state
@@ -6787,10 +6820,38 @@ pub(crate) async fn sync_card_interventions_in_tx(
 			};
 			let trackable = item_snapshot.status == QueueItemStatus::Running
 				|| (item_snapshot.status == QueueItemStatus::Pending && item_snapshot.slot_parked);
-			if trackable
-				&& (item_snapshot.parked_intervention_id != Some(tr.intervention_id)
-					|| item_snapshot.parked_intervention_generation != Some(tr.generation))
-			{
+			let same_intervention = item_snapshot.parked_intervention_id
+				== Some(tr.intervention_id)
+				&& item_snapshot.parked_intervention_generation == Some(tr.generation);
+			let should_park = if !trackable {
+				false
+			} else if !same_intervention {
+				true
+			} else if !item_snapshot.slot_parked {
+				// Reevaluate safety once leases/ops/siblings clear without
+				// emitting duplicate journal events while still unsafe.
+				let attempt_rec = state
+					.state
+					.queues
+					.get(&queue_name)
+					.and_then(|q| q.attempts.get(&item_id))
+					.and_then(|m| m.get(&item_snapshot.attempts))
+					.cloned();
+				let external_op_pending =
+					attempt_has_pending_external_operation(&mut *tx, run.id, attempt_rec.as_ref())
+						.await?;
+				aidash_domain::topology::journal::evaluate_slot_parking_safety(
+					&run,
+					&item_snapshot,
+					attempt_rec.as_ref(),
+					external_op_pending,
+					run.lease_owner.is_none(),
+				)
+				.all_hold()
+			} else {
+				false
+			};
+			if should_park {
 				let _ = park_paused_item_in_tx(
 					store,
 					&mut *tx,
@@ -6808,7 +6869,8 @@ pub(crate) async fn sync_card_interventions_in_tx(
 				changed = true;
 			}
 		} else if tr.change_kind == "resolved" {
-			if item_snapshot.parked_intervention_id == Some(tr.intervention_id)
+			if !item_snapshot.status.is_terminal()
+				&& item_snapshot.parked_intervention_id == Some(tr.intervention_id)
 				&& item_snapshot.parked_intervention_generation == Some(tr.generation)
 				&& (!item_snapshot.slot_parked || !item_snapshot.resume_authorized)
 			{
@@ -6826,13 +6888,7 @@ pub(crate) async fn sync_card_interventions_in_tx(
 			}
 			let should_clear = state.state.queues.get(&queue_name).is_some_and(|q| {
 				q.state.intervention_hold.held
-					&& !q.state.items.values().any(|i| {
-						!i.status.is_terminal()
-							&& i.parked_intervention_id.is_some()
-							&& i.parked_intervention_kind.is_some_and(
-								aidash_domain::topology::work_queue::InterventionHold::counts_toward_hold,
-							) && (!i.slot_parked || !i.resume_authorized)
-					})
+					&& !queue_has_unresolved_system_intervention(&q.state)
 			});
 			if should_clear {
 				clear_intervention_hold_in_tx(
@@ -6840,10 +6896,7 @@ pub(crate) async fn sync_card_interventions_in_tx(
 					&mut *tx,
 					&mut state,
 					&queue_name,
-					format!(
-						"Intervention {} resolved without cancellation",
-						tr.intervention_id
-					),
+					format!("Intervention {} resolved", tr.intervention_id),
 				)
 				.await?;
 				changed = true;
@@ -6948,12 +7001,8 @@ pub(crate) async fn park_paused_item_in_tx(
 		.and_then(|q| q.attempts.get(item_id))
 		.and_then(|m| m.get(&item.attempts))
 		.cloned();
-	let mut attempt_runs = BTreeSet::from([run.id]);
-	if let Some(rec) = attempt_rec.as_ref() {
-		attempt_runs.extend(rec.runs.keys().copied());
-	}
-	let attempt_runs: Vec<Uuid> = attempt_runs.into_iter().collect();
-	let external_op_pending = has_pending_external_operation(tx, &attempt_runs).await?;
+	let external_op_pending =
+		attempt_has_pending_external_operation(tx, run.id, attempt_rec.as_ref()).await?;
 	let safety = aidash_domain::topology::journal::evaluate_slot_parking_safety(
 		run,
 		&item,

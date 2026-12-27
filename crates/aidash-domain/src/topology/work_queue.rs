@@ -3591,6 +3591,55 @@ mod tests {
 		assert!(q.items["a"].resume_authorized);
 	}
 
+	#[test]
+	fn reevaluating_same_intervention_parks_once_safe_without_double_counting() {
+		let mut q = WorkQueueState::new("q", Some(1));
+		q.enqueue_wave("worker", None, vec![spec("a")]).unwrap();
+		assert_eq!(q.next_dispatch_batch(admit(t(0))), ["a"]);
+		let id = uuid::Uuid::new_v4();
+		let unsafe_safety = SlotParkingSafety {
+			attempt_uniquely_identified: true,
+			writer_fenced: false,
+			side_effects_settled_or_fenced: true,
+			cannot_double_count: true,
+		};
+		let safe_safety = SlotParkingSafety {
+			attempt_uniquely_identified: true,
+			writer_fenced: true,
+			side_effects_settled_or_fenced: true,
+			cannot_double_count: true,
+		};
+		assert!(
+			!q.park_for_intervention(
+				"a",
+				crate::intervention::Kind::ContextUnreducible,
+				id,
+				1,
+				"paused".into(),
+				unsafe_safety,
+			)
+			.unwrap()
+		);
+		assert_eq!(q.intervention_hold.consecutive_system_interventions, 1);
+		assert!(!q.items["a"].slot_parked);
+
+		// Reevaluating the same Intervention once safe returns the slot without double-counting.
+		assert!(
+			q.park_for_intervention(
+				"a",
+				crate::intervention::Kind::ContextUnreducible,
+				id,
+				1,
+				"paused".into(),
+				safe_safety,
+			)
+			.unwrap()
+		);
+		assert_eq!(q.intervention_hold.consecutive_system_interventions, 1);
+		assert!(q.items["a"].slot_parked);
+		assert_eq!(q.running_count(), 0);
+	}
+
 	fn ext_profile(
 		subject: &str,
 		harness: crate::external_agent::Harness,
