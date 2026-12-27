@@ -447,13 +447,6 @@ pub(super) fn builtins() -> impl Iterator<Item = Builtin> {
 	})
 }
 
-const QUEUE_ENQUEUE_DESCRIPTION: &str = "Enqueue a wave of Task items in a Work Queue you feed. \
-	With final=false (default), you keep your work and continue immediately. \
-	With final=true, you hand off your work on admission and wait for a team notice. \
-	The manifest arrives separately when all items finish. Other notices can wake you sooner. \
-	The wave input is a display name. Use the receipt's host-assigned wave ID for queue_wave_read. \
-	Not available inside a Work Queue Item.";
-
 pub(super) fn team_tools() -> impl Iterator<Item = Builtin> {
 	aidash_domain::topology::team::TOOLS.iter().map(|&name|{
         let text=json!({"type":"string","minLength":1});
@@ -481,7 +474,7 @@ pub(super) fn team_tools() -> impl Iterator<Item = Builtin> {
             "write_note"=>("Write in a team Thread. Name the recipients on a named board.",json!({"thread":text,"named":{"type":"array","items":text},"content":text}),vec!["thread","content"]),
             "topology_request"=>("Ask the Conductor to change the Topology. To propose a Task Plan change, include the current revision and operations as JSON in task_plan.",json!({"reason":text,"task_plan":{"type":"object"}}),vec!["reason"]),
             "conductor_ask"=>("Ask the Conductor a question about your work that needs no change to the team, and wait for the answer. Use topology_request to ask for a change.",json!({"question":text}),vec!["question"]),
-            "queue_enqueue"=>(QUEUE_ENQUEUE_DESCRIPTION,json!({
+            "queue_enqueue"=>("Enqueue a wave of structured Task items into a named Work Queue you feed and wait for its aggregated manifest. Set final to true to hand off held work on admission instead of keeping it for another wave (default false). Not available inside a Work Queue Item.",json!({
                 "queue":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,63}$"},
                 "wave":{"type":"string","minLength":1,"maxLength":64},
                 "items":{"type":"array","minItems":1,"items":item_spec},

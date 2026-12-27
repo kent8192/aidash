@@ -2486,7 +2486,13 @@ fn a_blank_or_null_participant_asks_the_requester() {
 
 #[test]
 fn queue_enqueue_distinguishes_admission_from_manifest_delivery() {
-	let description = builtins()["queue_enqueue"].specification().description;
+	let tool = builtins().remove("queue_enqueue").unwrap();
+	let declaration = tool.declaration();
+	assert_eq!(
+		declaration.description,
+		"Enqueue a wave of structured Task items into a named Work Queue you feed and wait for its aggregated manifest. Set final to true to hand off held work on admission instead of keeping it for another wave (default false). Not available inside a Work Queue Item."
+	);
+	let description = tool.specification().description;
 	for guidance in [
 		"final=false (default), you keep your work and continue immediately",
 		"final=true, you hand off your work on admission and wait for a team notice",
@@ -2497,6 +2503,66 @@ fn queue_enqueue_distinguishes_admission_from_manifest_delivery() {
 		"Not available inside a Work Queue Item",
 	] {
 		assert!(description.contains(guidance), "missing {guidance:?}");
+	}
+}
+
+#[test]
+fn queue_enqueue_renders_guidance_without_rewriting_the_saved_binding() {
+	use crate::registry::bindings::execution::bound_specification;
+	use aidash_domain::registry::{
+		bindings::{BindingOrigin, QualifiedRef, ResolvedBinding},
+		rules::digest,
+	};
+
+	let tool = builtins().remove("queue_enqueue").unwrap();
+	// The Feeder normally receives the intrinsic tool. Also exercise the
+	// saved-definition rendering path independently of today's seed list.
+	let legacy: std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> =
+		serde_json::from_str(include_str!(
+			"../registry/system/legacy/conducted_tool_specs.json"
+		))
+		.unwrap();
+	for version in ["1.0.0", "1.1.0", "1.2.0"] {
+		let mut identity = QualifiedRef::builtin("aidash://local", "queue_enqueue");
+		identity.version = version.into();
+		let mut definition =
+			crate::test_support::entry(&identity.id, "tool", json!({"operation":"queue_enqueue"}));
+		definition.version = version.into();
+		let mut spec = tool.declaration();
+		if version == "1.0.0" {
+			spec = legacy["queue_enqueue"].clone();
+		} else if version == "1.1.0" {
+			spec.parameters["properties"]["items"]["items"]["oneOf"][1]["properties"]["inputs"]["items"] =
+				json!({"type":"string"});
+		}
+		definition
+			.description
+			.insert("en".into(), spec.description.clone());
+		definition.schema = spec.parameters.clone();
+		let saved = ResolvedBinding {
+			identity,
+			digest: digest(&json!(definition)),
+			definition,
+			origin: BindingOrigin::Explicit,
+			alias: Some("queue_enqueue".into()),
+			narrow: Default::default(),
+			installation: None,
+			provider_contract_digest: None,
+			provider_implementation: None,
+			excluded_reason: None,
+		};
+		let binding: ResolvedBinding = serde_json::from_value(json!(saved)).unwrap();
+		let rendered = bound_specification(&binding, tool.specification());
+		assert_eq!(rendered.parameters, spec.parameters);
+		assert_eq!(digest(&json!(binding.definition)), saved.digest);
+		assert_eq!(binding, saved);
+		if version == "1.0.0" {
+			assert_eq!(rendered.description, spec.description);
+		} else {
+			assert_eq!(rendered.description, tool.specification().description);
+			assert!(rendered.description.contains("final=false"));
+			assert!(rendered.description.contains("host-assigned wave ID"));
+		}
 	}
 }
 
