@@ -210,7 +210,8 @@ async fn fixture(database: DatabaseFixture, reads: usize) -> Fixture {
 	.unwrap()
 	.with_memory_recovery(Some(std::sync::Arc::new(ledger)));
 	let driver = store.pool.fixture_driver().clone();
-	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let home = aidash_domain::nodes::NodeAddress::derived(DEPLOYMENT, "acme");
+	let node = home.node.to_string();
 	sqlx::query("INSERT INTO tenants (name,personal,created_at,created_by_kind) VALUES ('acme',false,clock_timestamp(),'deployment_administrator')").execute(&driver).await.unwrap();
 	sqlx::query(
 		"INSERT INTO node_names (name,tenant,created_at) VALUES ($1,'acme',clock_timestamp())",
@@ -367,7 +368,7 @@ async fn fixture(database: DatabaseFixture, reads: usize) -> Fixture {
 					Expr::value(task),
 					Expr::value(thread),
 					Expr::value(node.as_str()),
-					Expr::value(DEPLOYMENT),
+					Expr::value(home.to_string()),
 					Expr::value("fixture"),
 					Expr::value("1.0.0"),
 					Expr::value("COMPLETED"),
@@ -452,6 +453,95 @@ async fn a_repeated_recheck_writes_nothing_and_takes_no_audit_lock(
 	repeat.expect("no audit lock is needed").unwrap();
 	held.rollback().await.unwrap();
 	assert_eq!(fixture.rows("coalesced").await, written);
+}
+
+async fn insert_fixture_model(fixture: &Fixture) {
+	let model = json!({
+		"id":"model", "version":"1.0.0", "kind":"model",
+		"name":{"en":"Model"}, "description":{"en":"Fixture"},
+		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
+	});
+	sqlx::query("INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme','model','1.0.0','model',$1)")
+		.bind(model)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+}
+
+/// A closing settlement must retain the same round-trip cost even for a
+/// Run that recorded a large binding closure (#2298).
+#[rstest]
+#[tokio::test]
+async fn closing_extraction_statement_count_is_independent_of_registry_pins(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::knowledge::repositories::engine_jobs::closing;
+	let fx = fixture(database.await, 0).await;
+	insert_fixture_model(&fx).await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let measure = async || {
+		let mut access = fx.access().await;
+		access.worker();
+		access.use_node(node.clone()).await.unwrap();
+		let (result, statements) = recorded(closing::prepare_unbound_run(
+			&fx.store,
+			&mut access,
+			fx.run,
+			&node,
+		))
+		.await;
+		access.finish(result).await.map(|_| statements)
+	};
+	let add = async |first: i32, last: i32| {
+		for n in first..=last {
+			let id = format!("recorded-{n}");
+			let entry = json!({
+				"id":id, "version":"1.0.0", "kind":"agent",
+				"name":{"en":"Fixture"}, "description":{"en":"Fixture"},
+				"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Work","bindings":[],"remove_default":[]}
+			});
+			sqlx::query(
+				"INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme',$1,'1.0.0','agent',$2)",
+			)
+			.bind(&id)
+			.bind(entry)
+			.execute(fx.driver())
+			.await
+			.unwrap();
+			sqlx::query("INSERT INTO authorization_run_registry_reads (tenant,run_id,entry_id,entry_version) VALUES ('acme',$1,$2,'1.0.0')")
+				.bind(fx.run).bind(&id).execute(fx.driver()).await.unwrap();
+		}
+	};
+	add(1, 2).await;
+	// Compare warm checks so the first audit write cannot mask a new read.
+	measure().await.unwrap();
+	let few = measure().await.unwrap();
+	add(3, 42).await;
+	measure().await.unwrap();
+	let many = measure().await.unwrap();
+	assert!(!few.is_empty());
+	assert_eq!(few.len(), many.len(), "{many:#?}");
+	let batch = crate::database::lock_order::GatewayLock::Definitions(Default::default());
+	assert_eq!(
+		many.iter().filter(|s| batch.appears_in(s)).count(),
+		1,
+		"{many:#?}",
+	);
+	// Preloading the rows grants no authority to the next reader.
+	fx.set_policy(1, Some(("reader", "registry.read"))).await;
+	assert!(matches!(
+		measure().await,
+		Err(crate::Error::ForbiddenBecause(_))
+	));
+	fx.set_policy(2, None).await;
+	measure().await.unwrap();
+	// A different version of an existing definition cannot fill a missing pin.
+	sqlx::query("UPDATE authorization_run_registry_reads SET entry_version='9.9.9' WHERE run_id=$1 AND entry_id='recorded-2'")
+		.bind(fx.run).execute(fx.driver()).await.unwrap();
+	assert!(matches!(
+		measure().await,
+		Err(crate::Error::ForbiddenBecause(_))
+	));
 }
 
 #[rstest]
@@ -2676,16 +2766,7 @@ async fn a_sweep_pass_that_only_repeats_adds_no_rows_for_a_running_command(
 	// Arrange: the command's Run is bound to its Working Area, as a started Run is.
 	let fixture = fixture(database.await, 1).await;
 	// The sweep also rechecks the Run's Agent under its current Catalog Approval.
-	let model = json!({
-		"id":"model", "version":"1.0.0", "kind":"model",
-		"name":{"en":"Model"}, "description":{"en":"Fixture"},
-		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
-	});
-	sqlx::query("INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme','model','1.0.0','model',$1)")
-		.bind(model)
-		.execute(fixture.driver())
-		.await
-		.unwrap();
+	insert_fixture_model(&fixture).await;
 	let entry: crate::registry::Entry = serde_json::from_value(json!({
 		"id":"fixture", "version":"1.0.0", "kind":"agent",
 		"name":{"en":"Fixture"}, "description":{"en":"Fixture"},

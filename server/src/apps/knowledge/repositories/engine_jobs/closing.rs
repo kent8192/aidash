@@ -774,6 +774,30 @@ async fn prepare(
 	.await
 }
 
+/// Exercise the scheduling settlement through the binding lookup. An unbound
+/// Run needs no enrollment and exits before the Duty is consulted.
+#[cfg(test)]
+pub(crate) async fn prepare_unbound_run(
+	store: &Store,
+	access: &mut crate::authorization::access::Access,
+	id: Uuid,
+	node: &aidash_domain::nodes::NodeName,
+) -> Result<()> {
+	prepare(
+		store,
+		&mut Lease::Inherited(access),
+		id,
+		node,
+		DutyPin {
+			duty: Uuid::nil(),
+			revision: 0,
+			stage: LearningStage::Extraction,
+		},
+		&SettlementDeadline::from_policy(SETTLE_POLICY),
+	)
+	.await
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
