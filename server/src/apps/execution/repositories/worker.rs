@@ -407,6 +407,10 @@ impl WorkerStep for Step {
 		&self.recovery
 	}
 	fn classify_failure(&self, error: Error) -> ExecutionFailure {
+		use aidash_application::ports::execution::media::RemoteAttachmentChanged;
+		if matches!(&error, Error::Port(source) if source.is::<RemoteAttachmentChanged>()) {
+			return ExecutionFailure::Deferred;
+		}
 		classify_failure(&NativeError::from(error))
 	}
 	async fn cancel_scoped(&mut self, token: Uuid) -> Result<bool> {

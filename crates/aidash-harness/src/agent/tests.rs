@@ -262,6 +262,7 @@ struct State {
 	/// Run messages carry media whose intake continues past this request.
 	human_media_pending: bool,
 	media_resolver: Option<media::Resolver>,
+	refresh_media: Option<media::Resolver>,
 	scratch: Option<media::Scratch>,
 	prompt_cache: Option<PromptCache>,
 	/// The caching decision each provider request was witnessed with.
@@ -270,7 +271,13 @@ struct State {
 	explicit_cache_model: bool,
 	plan_connection: bool,
 	goal_replies: Mutex<VecDeque<String>>,
+	edits_during_judgment: Mutex<Vec<String>>,
+	edits_after_record: Mutex<Vec<String>>,
+	legacy_judgment_reply: Mutex<bool>,
+	goal_revision: Mutex<aidash_domain::goal::scope::GoalRevision>,
 	goal_verdicts: Mutex<Vec<aidash_domain::goal::VerdictRecord>>,
+	// Fail the next Home verdict write before it records anything.
+	fail_goal_verdict_write: AtomicBool,
 	/// Input tokens the provider reports; 200 when unset.
 	reported_input_tokens: Option<u64>,
 	/// URL intents recorded beside the Run's Task and inputs.
@@ -378,6 +385,15 @@ impl Backend {
 			is_data: false,
 		});
 	}
+	fn apply_goal_edits(&self, edits: &Mutex<Vec<String>>) {
+		for goal in edits.lock().unwrap().drain(..) {
+			let mut task = self.0.task.lock().unwrap();
+			task.goal = Some(goal);
+			task.revision += 1;
+			let mut revision = self.0.goal_revision.lock().unwrap();
+			*revision = revision.checked_next().unwrap();
+		}
+	}
 	fn task_value(&self) -> Task {
 		self.0.task.lock().unwrap().clone()
 	}
@@ -410,6 +426,11 @@ impl Backend {
 		}
 		if self.0.plan_connection && id != "summarizer" {
 			config["plan_connection"] = json!("chatgpt");
+			if self.0.refresh_media.is_some() {
+				config["provider"] = json!("chatgpt");
+				config["endpoint"] = json!("https://api.openai.com/v1");
+				config["modalities"] = json!(["text", "image"]);
+			}
 		}
 		if self.0.explicit_cache_model {
 			// Only an OpenRouter route reached with a Provider Credential takes
@@ -562,6 +583,39 @@ impl ExecutionStore for Backend {
 		let (expected, state) = ended.expect("the test runs no allowance wait");
 		assert_eq!(operation, expected);
 		Ok(state)
+	}
+	async fn save_local_goal_progress(
+		&self,
+		candidate: &Run,
+		token: Uuid,
+		revision: aidash_domain::goal::scope::GoalRevision,
+		prompt: Option<&str>,
+	) -> Result<Option<Run>> {
+		if revision != *self.0.goal_revision.lock().unwrap() {
+			return Ok(None);
+		}
+		let mut run = candidate.clone();
+		let request = if let Some(prompt) = prompt {
+			let epoch = run.state.tool()?.response_epoch;
+			Some(
+				ExecutionHome::human_request(
+					self,
+					&run,
+					"INFORMATION_REQUEST",
+					prompt,
+					&format!("{}:{epoch}:goal", run.id),
+				)
+				.await?
+				.id,
+			)
+		} else {
+			None
+		};
+		let event = aidash_application::ports::execution::completion::advance_goal_progress(
+			&mut run, request,
+		);
+		self.save_run(&run, token, event).await?;
+		Ok(Some(run))
 	}
 	async fn save_run(
 		&self,
@@ -1127,6 +1181,15 @@ impl ExecutionHome for Backend {
 		self.record("home.task");
 		Ok(self.task_value())
 	}
+	async fn task_for_judgment(&self) -> Result<(Task, aidash_domain::goal::scope::GoalRevision)> {
+		let task = self.task().await?;
+		if *self.0.legacy_judgment_reply.lock().unwrap() {
+			return aidash_application::authorization::commands::effects::remote_judgment_target(
+				json!(task),
+			);
+		}
+		Ok((task, *self.0.goal_revision.lock().unwrap()))
+	}
 	async fn claim(&self, task: &Task, agent: &Entry) -> Result<Task> {
 		let _ = (task, agent);
 		self.record("home.claim");
@@ -1274,8 +1337,16 @@ impl ExecutionHome for Backend {
 	async fn record_goal_verdict(
 		&self,
 		verdict: &aidash_domain::goal::VerdictRecord,
+		revision: aidash_domain::goal::scope::GoalRevision,
 	) -> Result<aidash_domain::goal::VerdictRecord> {
+		if self.0.fail_goal_verdict_write.swap(false, Ordering::SeqCst) {
+			return Err(Error::Unavailable(
+				"Home verdict write temporarily unavailable".into(),
+			));
+		}
+		assert_eq!(revision, *self.0.goal_revision.lock().unwrap());
 		self.0.goal_verdicts.lock().unwrap().push(verdict.clone());
+		self.apply_goal_edits(&self.0.edits_after_record);
 		Ok(verdict.clone())
 	}
 	async fn complete(
@@ -1475,6 +1546,11 @@ impl ExecutionAuthority for Backend {
 		outside: &mut aidash_application::OutsideTx,
 		request: MediaRequest<'_>,
 	) -> Result<Vec<ContentPart>> {
+		if let Some(after) = self.0.refresh_media
+			&& !self.0.requests.lock().unwrap().is_empty()
+		{
+			return after(request.selections());
+		}
 		if let Some(mut scratch) = self.0.scratch {
 			return aidash_application::execution::media::selected(outside, &mut scratch, request)
 				.await;
@@ -2064,6 +2140,12 @@ impl ModelProvider for Backend {
 		if let Some(mut permit) = retry.take_permit::<Permit>() {
 			permit.0 = None;
 		}
+		if self.0.refresh_media.is_some() && self.0.requests.lock().unwrap().is_empty() {
+			self.0.requests.lock().unwrap().push(request.clone());
+			return Err(
+				retry.refreshed(request, std::time::Instant::now() + Duration::from_secs(30))
+			);
+		}
 		self.infer(outside, request, progress).await
 	}
 
@@ -2083,6 +2165,7 @@ impl ModelProvider for Backend {
 		if request.instructions
 			== aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT
 		{
+			self.apply_goal_edits(&self.0.edits_during_judgment);
 			let text = self
 				.0
 				.goal_replies
@@ -2416,13 +2499,19 @@ fn fixture() -> Fixture {
 		fill_semantic_budget: false,
 		human_media_pending: false,
 		media_resolver: None,
+		refresh_media: None,
 		scratch: None,
 		prompt_cache: None,
 		cache_decisions: Mutex::new(vec![]),
 		explicit_cache_model: false,
 		plan_connection: false,
 		goal_replies: Mutex::new(VecDeque::new()),
+		edits_during_judgment: Mutex::new(Vec::new()),
+		edits_after_record: Mutex::new(Vec::new()),
+		legacy_judgment_reply: Mutex::new(false),
+		goal_revision: Mutex::new(aidash_domain::goal::scope::GoalRevision::INITIAL),
 		goal_verdicts: Mutex::new(Vec::new()),
+		fail_goal_verdict_write: AtomicBool::new(false),
 		reported_input_tokens: None,
 		url_intents: vec![],
 		plugin_listing: None,
@@ -5892,6 +5981,72 @@ fn default_tools() -> Vec<&'static str> {
 fn plain_agent(fixture: &mut Fixture) {
 	Arc::get_mut(&mut fixture.backend.0).unwrap().tools = default_tools();
 }
+
+#[rstest]
+#[case::current(Some("thread_read"))]
+#[case::pinned(Some("workspace_read"))]
+#[case::alias(Some("renamed_reader"))]
+#[case::unbound(None)]
+#[tokio::test]
+async fn observation_hints_name_only_the_runs_reader(
+	mut fixture: Fixture,
+	#[case] reader: Option<&'static str>,
+) {
+	use aidash_application::ports::bindings::BindingResolver;
+
+	// An older Home supplies the original Workspace hint, even on a Thread Run.
+	let prefix = "測".repeat(512);
+	let literal = "A participant wrote … [use workspace_read]";
+	let page = json!({
+		"view":"workspace_observation_v1",
+		"tasks":[{"description_preview":format!("{prefix}… [use workspace_read]")}],
+		"messages":[{"content_preview":literal},{"content_preview":format!("{prefix}… [truncated]")}],
+		"details":"Use workspace_read with kind and id for full records."
+	});
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.observation_extra = page.as_object().unwrap().clone();
+	match reader {
+		Some("renamed_reader") => {
+			state
+				.tools_by_alias
+				.insert("renamed_reader".into(), Arc::new(RecordReader));
+		}
+		Some(name) => state.tools.push(name),
+		None => {}
+	}
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	advance_sources(&mut fixture).await.unwrap();
+	let tools = fixture.backend.tools(&fixture.run).await.unwrap();
+	let result = boundary::Outcome::Receipt(page)
+		.envelope(
+			&Observer,
+			true,
+			false,
+			Duration::ZERO,
+			&fixture.run,
+			&tools,
+			false,
+		)
+		.unwrap();
+
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let sent = serde_json::to_string(&requests[0].context).unwrap();
+	let hint = reader.map_or_else(|| "truncated".to_owned(), |name| format!("use {name}"));
+	let preview = format!("{prefix}… [{hint}]");
+	assert!(sent.contains(&preview));
+	assert_eq!(result["data"]["tasks"][0]["description_preview"], preview);
+	assert_eq!(result["data"]["messages"][0]["content_preview"], literal);
+	assert_eq!(result["data"]["messages"][1]["content_preview"], preview);
+	let details = result["data"]["details"].as_str().unwrap();
+	if let Some(name) = reader {
+		assert!(tool_names(&requests[0]).contains(&name));
+		assert!(details.contains(name));
+	} else {
+		assert!(!details.contains("workspace_read"));
+		assert!(!details.contains("thread_read"));
+	}
+}
+
 fn registry_skill(fixture: &mut Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.tools = default_tools();
@@ -6307,6 +6462,10 @@ async fn subnode_results_taken_in_by_media_remain_data_references(mut fixture: F
 #[tokio::test]
 async fn old_subnode_result_references_are_bounded_and_remain_discoverable(mut fixture: Fixture) {
 	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	backend.tools = vec!["thread_observe"];
+	backend
+		.tools_by_alias
+		.insert("renamed_reader".into(), Arc::new(RecordReader));
 	*backend.inputs.get_mut().unwrap() = (1..=500)
 		.map(|seq| RunInput {
 			seq,
@@ -6328,12 +6487,9 @@ async fn old_subnode_result_references_are_bounded_and_remain_discoverable(mut f
 	let items = results["items"].as_array().unwrap();
 	assert!(!items.is_empty() && items.len() < 500);
 	assert_eq!(items.last().unwrap()["content"]["seq"], 500);
-	assert!(
-		results["instruction"]
-			.as_str()
-			.unwrap()
-			.contains("thread_observe")
-	);
+	let instruction = results["instruction"].as_str().unwrap();
+	assert!(instruction.contains("renamed_reader"));
+	assert!(instruction.contains("thread_observe"));
 }
 
 #[rstest]
@@ -10549,6 +10705,7 @@ async fn recovered_step_emits_count_and_resets_it_only_when_the_step_ends(mut fi
 			ContextSummaryRevoked,
 			ExposureFallback,
 			AnswerInvalid,
+			GoalCheckpoint,
 			GoalChanged,
 			GoalNotYet,
 			GoalWaiting,
