@@ -548,9 +548,14 @@ impl ToolOperations for Operations {
 		} else {
 			None
 		};
-		let record = self.0.home.read_tool_record("attachment", id).await?;
-		let metadata = record["attachment"].clone();
+		let (record, delivered) = self.0.home.read_tool_attachment(id).await?;
+		let mut metadata = record["attachment"].clone();
 		if !model_input {
+			// A confirmed Task result can refer to the original message,
+			// which carries no recipient-specific file notice (ADR 0191).
+			if delivered {
+				metadata["sha256"] = record["sha256"].clone();
+			}
 			return Ok(json!({"status":"completed", "metadata":metadata}));
 		}
 		let media_type =

@@ -57,28 +57,57 @@ fn core_operation<'a>(context: &'a Context, identity: &'a ToolIdentity) -> Optio
 	}
 }
 
-/// The wake reason describes the wait. Only a matching committed team
-/// action can attest to the handoff. Keep all other receipt fields private.
-fn team_action_status(
+fn participant_receipt(result: &Value) -> Option<&Value> {
+	let receipt = Recorded::read(result)?.data()?;
+	(ToolContinuation::decode_wait_receipt(WaitReceipt::TeamAction, receipt).ok()?
+		== ToolContinuation::AwaitTeam(TeamWaitCause::Participant))
+	.then_some(receipt)
+}
+
+fn final_queue_wave(receipt: &Value) -> Option<Uuid> {
+	if !receipt.get("final")?.as_bool()? || receipt.get("queue")?.as_str()?.is_empty() {
+		return None;
+	}
+	let wave = Uuid::parse_str(receipt.get("wave")?.as_str()?).ok()?;
+	(!wave.is_nil()).then_some(wave)
+}
+
+fn cursor_invocation_key(run_id: Uuid, pending: &ToolCallState) -> String {
+	let key = format!("{run_id}:{}:{}", pending.response_epoch, pending.cursor);
+	let key = match pending.approval {
+		Some(approval) => format!("{key}:approval:{approval}"),
+		None => key,
+	};
+	match pending.connection.as_ref().map_or(0, |state| state.attempt) {
+		0 => key,
+		attempt => format!("{key}:connection:{attempt}"),
+	}
+}
+
+/// Preserve only the receipt field the submitter needs after a team wait.
+/// A wake reason alone attests neither to a handoff nor to a wave (ADR 0209).
+fn team_action_receipt(
 	identity: &ToolIdentity,
 	invocation: &InvocationOutcome,
-) -> Option<&'static str> {
+) -> Option<(&'static str, Value)> {
 	let ToolIdentity::Builtin(name) = identity else {
 		return None;
 	};
 	if invocation.status != "COMPLETED" || invocation.agent_refusal {
 		return None;
 	}
-	let receipt = Recorded::read(invocation.result.as_ref()?)?.data()?;
-	if ToolContinuation::decode_wait_receipt(WaitReceipt::TeamAction, receipt).ok()?
-		!= ToolContinuation::AwaitTeam(TeamWaitCause::Participant)
-	{
-		return None;
+	let receipt = participant_receipt(invocation.result.as_ref()?)?;
+	if name == "builtin:queue_enqueue" {
+		if invocation.unexecuted || invocation.retrying || invocation.uncertain_reason.is_some() {
+			return None;
+		}
+		return final_queue_wave(receipt).map(|wave| ("wave", json!(wave)));
 	}
-	match (name.as_str(), receipt.get("status")?.as_str()?) {
-		("builtin:work_return", "returned") => Some("returned"),
-		("builtin:pass", "passed") => Some("passed"),
-		("builtin:ask", "asked") => Some("asked"),
+	let status = receipt.get("status")?.as_str()?;
+	match (name.as_str(), status) {
+		("builtin:work_return", "returned")
+		| ("builtin:pass", "passed")
+		| ("builtin:ask", "asked") => Some(("status", json!(status))),
 		_ => None,
 	}
 }
@@ -2182,6 +2211,11 @@ impl<'a> Executor<'a> {
 				draft.harness_failure = Some(reason.clone());
 				draft.outcome_reason = Some(reason.clone());
 			}
+			// A lost acknowledgement can leave the original answer only in
+			// the checkpoint. Adopt it before replacing the pending state.
+			if task.status == TaskStatus::Completed && run.context.final_completion.is_some() {
+				record_final_turn(run)?;
+			}
 			run.state = match task.status {
 				TaskStatus::Completed => RunState::Completed(TerminalState {}),
 				TaskStatus::Failed => RunState::Failed(TerminalState {}),
@@ -2287,6 +2321,51 @@ impl<'a> Executor<'a> {
 			.await?;
 		}
 		if run.control == RunControl::Cancelled {
+			// Scoped revocation has already been handled before admission.
+			// Replay only the exact fenced publication, never another model turn.
+			if let Ok(tool) = run.state.tool()
+				&& tool.finalizing
+				&& let Some(completion) = run.context.final_completion.clone()
+			{
+				let abandon = tool
+					.abandoning
+					.iter()
+					.map(|task| task.id)
+					.collect::<Vec<_>>();
+				match home
+					.complete(&run.completion_key(), &completion, &abandon)
+					.await
+				{
+					Ok(message) => {
+						let failed = message.failed();
+						record_final_turn(run)?;
+						run.context.final_completion = Some(Box::new(message));
+						run.context.goal_transcript = None;
+						run.state = if failed {
+							RunState::Failed(TerminalState {})
+						} else {
+							RunState::Completed(TerminalState {})
+						};
+						run.end_from_completion(None);
+						return store
+							.save_run(
+								run,
+								token,
+								if failed {
+									RunEventKind::Failed
+								} else {
+									RunEventKind::Completed
+								},
+							)
+							.await;
+					}
+					Err(Error::Settling) => return Ok(()),
+					// A definitive rejection leaves no accepted outcome to preserve.
+					Err(Error::UnresolvedChildren | Error::ConductorWaitDenied(_)) => {}
+					Err(error) => return Err(error),
+				}
+			}
+
 			self.environment
 				.transition_terminal_run_messages(run, TaskStatus::Cancelled)
 				.await?;
@@ -4230,18 +4309,33 @@ impl<'a> Executor<'a> {
 					// answered first: the response is discarded, but the decision is not.
 					let mut context = run.context.clone();
 					let pending = run.state.tool()?;
-					// Preserve every page whose cursor was advanced before this correction.
-					if let Some(call) = pending.response.tool_calls.get(pending.cursor)
+					// A final enqueue was already committed before the wait. Read its
+					// original receipt without admitting any call from the stale turn.
+					let current = pending.response.tool_calls.get(pending.cursor);
+					let wave = if let Some(call) = current
+						&& call.name == "queue_enqueue"
+						&& pending.wait_result.as_ref().is_some_and(|wake| wake.get("reason").is_some())
+					{
+						let key = cursor_invocation_key(run.id, pending);
+						store.completed_invocation(run, token, &key, &call.name, &call.arguments)
+							.await?.as_ref().and_then(participant_receipt).and_then(final_queue_wave)
+					} else {
+						None
+					};
+					// Preserve every page whose cursor advanced, even without a wave.
+					if let Some(call) = current
 						&& let Some(wake) = &pending.wait_result
 						&& wake.get("reason").is_some()
-						&& wake["changes"].as_array().is_some_and(|changes| !changes.is_empty())
+						&& (wave.is_some() || wake["changes"].as_array().is_some_and(|changes| !changes.is_empty()))
 					{
-						let page = AgentResult::Done {
-							data: json!({
-								"reason":wake["reason"], "changes":wake["changes"],
-								"has_more":wake["has_more"].as_bool().unwrap_or(false)
-							}),
-						};
+						let mut data = json!({
+							"reason":wake["reason"], "changes":wake["changes"],
+							"has_more":wake["has_more"].as_bool().unwrap_or(false)
+						});
+						if let Some(wave) = wave {
+							data["wave"] = json!(wave);
+						}
+						let page = AgentResult::Done { data };
 						context.push(ContextEvent::tool(call.clone(), boundary::sealed(page, false, boundary::waited(run))?));
 					// The operation was admitted before the correction. Its poll
 					// already ran under the Run's authority. Keep that outcome at
@@ -4280,6 +4374,7 @@ impl<'a> Executor<'a> {
 					match home.complete(&run.completion_key(), &completion, &abandon).await {
 						Ok(message) => {
 							let impossible = message.failed();
+							record_final_turn(run)?;
 							run.context.final_completion = Some(Box::new(message));
 							run.state = if impossible { RunState::Failed(TerminalState {}) } else { RunState::Completed(TerminalState {}) };
 							run.end_from_completion(None);
@@ -4935,14 +5030,7 @@ impl<'a> Executor<'a> {
 				// The invocation key of this call. A call resumed after an approval raised inside it
 				// runs under its own key, so the recorded `approval_required` result never replays.
 				let call_key = format!("{}:{}:{}", run.id, run.state.tool()?.response_epoch, cursor);
-				let key = match run.state.tool()?.approval {
-					Some(approval) => format!("{call_key}:approval:{approval}"),
-					None => call_key.clone(),
-				};
-				let key = match run.state.tool()?.connection.as_ref().map_or(0, |state|state.attempt) {
-					0 => key,
-					attempt => format!("{key}:connection:{attempt}"),
-				};
+				let key = cursor_invocation_key(run.id, run.state.tool()?);
 				// Read before this attempt journals anything.
 				let at = At {
 					cursor,
@@ -5336,10 +5424,10 @@ impl<'a> Executor<'a> {
 				// record of an earlier one.
 				let mut invoked_again = adopted.is_some();
 				let mut outcome = if let Some(mut output) = waited_output {
-					if let Some(status) = team_action_status(&contract.identity, &invocation)
+					if let Some((field, value)) = team_action_receipt(&contract.identity, &invocation)
 						&& let Some(wake) = output.as_object_mut()
 					{
-						wake.insert("status".into(), json!(status));
+						wake.insert(field.into(), value);
 					}
 					Outcome::Receipt(output)
 				} else if let Some(outcome) = adopted {
@@ -6472,17 +6560,7 @@ fn deliver_declined_calls(run: &mut Run, context: &mut Context) -> Result<()> {
 	let pending = run.state.tool()?;
 	let cursor = pending.cursor;
 	let epoch = pending.response_epoch;
-	let cursor_key = {
-		let call_key = format!("{}:{epoch}:{cursor}", run.id);
-		let key = match pending.approval {
-			Some(approval) => format!("{call_key}:approval:{approval}"),
-			None => call_key,
-		};
-		match pending.connection.as_ref().map_or(0, |state| state.attempt) {
-			0 => key,
-			attempt => format!("{key}:connection:{attempt}"),
-		}
-	};
+	let cursor_key = cursor_invocation_key(run.id, pending);
 	let calls = pending.response.tool_calls.clone();
 	for (index, call) in calls.into_iter().enumerate().skip(cursor) {
 		let key = if index == cursor {
@@ -6608,6 +6686,7 @@ fn record_model_turn(
 	calls: &[aidash_domain::provider::ToolCall],
 ) -> Result<()> {
 	let pending = answering(run)?;
+	let finalizing = pending.finalizing;
 	let provider_activity = pending.response.provider_activity.clone();
 	let reasoning = pending.response.reasoning.clone();
 	let epoch = pending.response_epoch;
@@ -6615,9 +6694,30 @@ fn record_model_turn(
 		|entry| matches!(entry.event, ContextEvent::Assistant { epoch: recorded, .. } if recorded == epoch),
 	);
 	if let Some(index) = recorded {
-		// A Provider turn opened before the citation gate holds no text; add
-		// the text the gate kept. Its journal entry stays textless, as journal
-		// entries of superseded repair diagnostics keep their originals.
+		// An activity-only entry can already be durable. Give the adopted
+		// answer its own sequence without copying activity or reasoning.
+		// On recovery rposition finds that answer, never the earlier opening.
+		if (finalizing || run.context.final_completion.is_some())
+			&& calls.is_empty()
+			&& !text.is_empty()
+			&& matches!(&run.context.history[index].event,
+				ContextEvent::Assistant { text, calls, provider_activity, .. }
+					if text.is_empty() && calls.is_empty() && !provider_activity.is_empty())
+		{
+			let answer = ContextEvent::Assistant {
+				provider_activity: vec![],
+				epoch,
+				text: text.to_owned(),
+				calls: vec![],
+				reasoning: None,
+			};
+			let growth = context::tool_event_growth(&run.context, &answer);
+			run.context.push(answer);
+			let pending = answering(run)?;
+			pending.request_tokens = pending.request_tokens.saturating_add(growth);
+			return Ok(());
+		}
+		// Non-final turns keep the original activity in the Journal.
 		if text.is_empty() {
 			return Ok(());
 		}
