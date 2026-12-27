@@ -4348,20 +4348,34 @@ impl aidash_application::ports::ModelProvider for InvestigatingJudge {
 		);
 		let mut reply = model_text_response(r#"{"verdict":"met","reason":"criteria_satisfied"}"#);
 		if n == 0 {
+			assert_eq!(progress["sources"][0]["participant"], "reader");
+			assert!(
+				!context.volatile.contains("synthetic reader observation"),
+				"intermediate readers do not supply initial context"
+			);
 			reply.tool_calls.push(aidash_domain::provider::ToolCall {
-				id: "out-of-scope".into(),
+				id: "inspect".into(),
 				name: "journal_read".into(),
-				arguments: json!({"run":Uuid::nil(),"from":1,"through":1}),
+				arguments: json!({"run":progress["sources"][0]["run"],
+                    "from":progress["sources"][0]["journal_head"],
+                    "through":progress["sources"][0]["journal_head"]}),
 			});
 			if self.2 {
 				let mut next = reply.tool_calls[0].clone();
+				reply.tool_calls[0].arguments["run"] = json!(Uuid::nil());
 				next.id = "remaining".into();
 				reply.tool_calls.push(next);
 			}
 		} else {
 			assert_eq!(n, 1);
 			assert_eq!(progress["turn"], 1);
-			assert!(progress["observations"][0]["result"]["refused"].is_string());
+			let lookup = &progress["observations"][usize::from(self.2)];
+			assert_eq!(lookup["operation"], "journal_read");
+			assert_eq!(
+				lookup["result"]["entries"][0]["data"]["claim"],
+				"synthetic reader observation"
+			);
+			assert!(!context.volatile.contains("synthetic private reasoning"));
 		}
 		reply.reported.cost = Some(aidash_domain::provider::usage::ProviderCost {
 			nanocredits: 17,
@@ -4415,9 +4429,48 @@ async fn item_investigation_recovers_a_tool_result_before_the_next_dispatch(
 			.unwrap();
 	}
 	insert_conductor_stint(access.tx.native_mut(), creator).await;
-	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
-	assert!(candidate.exec.investigate);
 	access.finish(Ok(())).await.unwrap();
+	let candidate =
+		bind_live_reader_participant(&fed, &scope, card, creator, first, &mut saved).await;
+	assert!(candidate.exec.investigate);
+	let source = candidate.exec.participants["reader"].source().unwrap();
+	let mut reader = fed.store.run(&scope, source.run).await.unwrap();
+
+	reader
+		.context
+		.push(aidash_domain::context::ContextEvent::Assistant {
+			epoch: 1,
+			text: "synthetic reader observation".into(),
+			calls: vec![],
+			reasoning: Some(aidash_domain::provider::reasoning::Reasoning::ChatDetails {
+				details: vec![json!({"text":"synthetic private reasoning"})],
+			}),
+			provider_activity: vec![],
+		});
+	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+	crate::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(reader.id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("context"), json!(reader.context))
+				.and_where(Expr::col("id").eq(Expr::value(reader.id)));
+		},
+	)
+	.await
+	.unwrap();
+	crate::apps::execution::repositories::context_journal::append(
+		&mut tx,
+		reader.id,
+		&reader.context,
+		false,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	cancel_task_for_test(&fed.store, &scope, second_task).await;
 	insert_active_subnode(&fed.store, &scope, card, creator).await;
 	let stub = Arc::new(InvestigatingJudge(
@@ -4576,6 +4629,21 @@ async fn item_investigation_recovers_a_tool_result_before_the_next_dispatch(
 	assert_eq!(saved.state.activity().costs, vec![Some(17), Some(17)]);
 	assert_eq!(saved.state.observations.len(), 1 + usize::from(timed));
 	assert_eq!(saved.state.turn, 1);
+	let observed = saved.state.observations.last().unwrap();
+	assert_eq!(observed.source_run, Some(reader.id));
+	assert_eq!(observed.operation, "journal_read");
+	assert!(
+		!json!(saved.state.activity())
+			.to_string()
+			.contains("synthetic reader observation")
+	);
+	assert!(
+		!saved
+			.state
+			.report()
+			.to_string()
+			.contains("synthetic reader observation")
+	);
 	assert!(saved.state.calls.is_empty());
 	if timed {
 		assert_eq!(
