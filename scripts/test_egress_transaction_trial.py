@@ -1,13 +1,14 @@
 """Collector export and three-Space trial contracts for #909."""
 
-from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from threading import Thread
+import time
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from threading import Thread
 
 from egress_transaction_trial import interval, parse
 
@@ -33,6 +34,16 @@ class EgressTrial(unittest.TestCase):
                 POOLS
                 + 'aidash_db_pool_max_connections{pool="egress",instance="other"} 8'
             )
+
+    def test_replacement_with_larger_counters_is_not_a_delta(self):
+        def export(instance, count):
+            return parse(
+                POOLS.replace("{", f'{{instance="{instance}",')
+                + f'aidash_egress_debit_retries_total{{instance="{instance}"}} {count}'
+            )
+
+        with self.assertRaisesRegex(ValueError, "target"):
+            interval(export("gateway-a", 10), export("gateway-b", 100))
 
     def test_cli_measures_three_installs_and_separates_lock_operations(self):
         class Export(BaseHTTPRequestHandler):
@@ -63,6 +74,21 @@ class EgressTrial(unittest.TestCase):
                             f"aidash_egress_{metric}_seconds_count{labels} {40 + 4 * n}",
                         ]
                     )
+                # Hold back the last export beyond one sampling period.
+                ready = self.server.done.exists()
+                if ready:
+                    self.server.after += 1
+                stamp = time.time_ns() // 1_000_000 if self.server.after >= 4 else 1
+                if self.server.stale:
+                    stamp = 1
+                lines = [
+                    line.replace("{", '{instance="private",', 1)
+                    if "{" in line
+                    else line.replace(" ", '{instance="private"} ', 1)
+                    for line in "\n".join(lines).splitlines()
+                    if line
+                ]
+                lines = [f"{line} {stamp}" for line in lines]
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write("\n".join(lines).encode())
@@ -71,11 +97,15 @@ class EgressTrial(unittest.TestCase):
             tempfile.TemporaryDirectory() as tmp,
             HTTPServer(("127.0.0.1", 0), Export) as server,
         ):
-            server.count = 0
+            server.count = server.after = 0
+            server.done = Path(tmp) / "done"
+            server.stale = False
             thread = Thread(target=server.serve_forever, args=(0.01,))
             thread.start()
             launcher = Path(tmp) / "install"
-            launcher.write_text('#!/bin/sh\nprintf "%s" "$2" > "$1"\nsleep 0.05\n')
+            launcher.write_text(
+                '#!/bin/sh\nprintf "%s" "$2" > "$1"\nsleep 0.05; touch done\n'
+            )
             launcher.chmod(0o700)
             command = [
                 sys.executable,
@@ -86,6 +116,8 @@ class EgressTrial(unittest.TestCase):
                 "32",
                 "--interval",
                 "0.02",
+                "--delivery-timeout",
+                "1",
                 "--collector",
                 f"http://127.0.0.1:{server.server_port}/metrics",
                 launcher,
@@ -96,6 +128,21 @@ class EgressTrial(unittest.TestCase):
             try:
                 output = subprocess.check_output(
                     command, cwd=tmp, timeout=10, text=True
+                )
+                self.assertGreaterEqual(server.after, 4)
+                server.stale = True
+                command[command.index("--delivery-timeout") + 1] = "0.1"
+                stale = subprocess.run(
+                    command,
+                    check=False,
+                    cwd=tmp,
+                    timeout=5,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(stale.returncode, 2)
+                self.assertIn(
+                    "post-install export", json.loads(stale.stdout)["missing"]
                 )
             finally:
                 server.shutdown()

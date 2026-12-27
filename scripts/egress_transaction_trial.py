@@ -1,11 +1,13 @@
-#!/usr/bin/env python3
 """Measure one three-Space cold install on a dedicated rig (#909).
 
 Run four times, once per configured Space limit (32, 128) and observed
 host condition (busy, quiet). Leave unrelated workloads running. Point
 --collector at the isolated gateway's Collector Prometheus export (ADR 0195).
 Set OTEL_METRIC_EXPORT_INTERVAL to at most the sampling interval in ms.
-Wait for pool gauges before starting. Supply a local launcher executable
+Enable send_timestamps on the Prometheus exporter and synchronize rig and
+gateway clocks. Allow --delivery-timeout seconds for the export period,
+transport and batching. Missing or stale sample timestamps mean incomplete
+collection (exit 2). Wait for pool gauges before starting. Supply a local launcher executable
 that runs one cold install to completion in the named existing Space and
 returns its exit code. It receives SPACE, TOOL and the JSON package manifest
 as separate arguments. Use fresh directories and caches, disable lifecycle
@@ -22,13 +24,14 @@ a load reduction. A missing series is unknown. No setting is changed.
 """
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, wait
 import json
 import math
 import os
 import re
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from urllib.request import urlopen
 
 PACKAGES = ("next", "react", "react-dom", "typescript", "prisma", "eslint", "jest")
@@ -40,18 +43,27 @@ COUNTERS = (
     "host_connection_failures_total",
     "settle_failures_total",
 )
-METRIC = re.compile(r"aidash_(egress|db_pool)_(\w+)(?:\{(.*)\})?\s+(\S+)(?:\s+\d+)?$")
+METRIC = re.compile(r"aidash_(egress|db_pool)_(\w+)(?:\{(.*)\})?\s+(\S+)(?:\s+(\d+))?$")
 LABEL = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
+
+
+@dataclass
+class Sample:
+    values: dict[str, float]
+    target: frozenset[tuple[str, str]]
+    oldest_ms: int
 
 
 def parse(text):
     """Reject ambiguous targets instead of mixing replicas or leaking labels."""
     sample = {}
+    targets = set()
+    timestamps = []
     for line in text.splitlines():
         match = METRIC.fullmatch(line)
         if not match:
             continue
-        family, name, labels, value = match.groups()
+        family, name, labels, value, stamp = match.groups()
         if family == "db_pool":
             if name not in ("connections", "max_connections"):
                 continue
@@ -65,18 +77,25 @@ def parse(text):
         key = name
         for tag in ("pool", "state", "operation", "kind", "stage", "outcome"):
             if tag in tags:
-                key += "/" + tags[tag]
+                key += "/" + tags.pop(tag)
+        targets.add(frozenset(tags.items()))
+        timestamps.append(int(stamp or 0))
         number = float(value)
         if key in sample or not math.isfinite(number) or number < 0:
             raise ValueError(f"ambiguous or invalid series {name}")
         sample[key] = number
     if not any(key.startswith("max_connections/") for key in sample):
         raise ValueError("no pool capacity in Collector export")
-    return sample
+    if len(targets) != 1:
+        raise ValueError("mixed Collector targets")
+    return Sample(sample, targets.pop(), min(timestamps))
 
 
 def interval(previous, current):
     """Compute deltas before averaging. Counters can appear on first use."""
+    if previous.target != current.target:
+        raise ValueError("Collector target changed during trial")
+    previous, current = previous.values, current.values
     if previous.keys() - current.keys():
         raise ValueError("series disappeared during trial")
     gauges, deltas, timers = {}, {}, {}
@@ -98,12 +117,12 @@ def interval(previous, current):
         if timer.keys() != {"sum", "count"}:
             raise ValueError("partial histogram")
         timer["mean"] = timer["sum"] / timer["count"] if timer["count"] else None
-    return dict(gauges=gauges, counters=deltas, seconds=timers)
+    return {"gauges": gauges, "counters": deltas, "seconds": timers}
 
 
 def measure(args):
-    def scrape():
-        with urlopen(args.collector, timeout=10) as response:
+    def scrape(timeout=10):
+        with urlopen(args.collector, timeout=timeout) as response:
             return parse(response.read().decode())
 
     def install(space, tool):
@@ -112,31 +131,48 @@ def measure(args):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=900,
+            check=False,
         ).returncode
 
     if len(set(args.spaces)) != 3 or not 0 < args.interval <= 60:
         raise ValueError(
             "supply distinct Spaces and a sampling interval of up to 60 seconds"
         )
+    if not 0 < args.delivery_timeout <= 600:
+        raise ValueError("delivery timeout must be positive and at most 600 seconds")
     baseline = previous = scrape()
     start = time.monotonic()
     samples = []
-    report = dict(
-        limit=args.limit, load=args.load, load_start=os.getloadavg(), samples=samples
-    )
+    report = {
+        "limit": args.limit,
+        "load": args.load,
+        "load_start": os.getloadavg(),
+        "samples": samples,
+    }
     tools = ["pnpm", "pnpm", "bun"]
     with ThreadPoolExecutor(max_workers=3) as pool:
         jobs = [
             pool.submit(install, space, tool) for space, tool in zip(args.spaces, tools)
         ]
+        deadline = None
+        delivered = False
+        current = baseline
         while True:
             final = all(job.done() for job in jobs)
             if final:
-                # Let the final OTLP export reach the Collector.
-                time.sleep(args.interval)
+                if deadline is None:
+                    finished_ms = time.time_ns() // 1_000_000
+                    deadline = time.monotonic() + args.delivery_timeout
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    current = scrape(min(10, remaining))
+                except OSError:
+                    break
             else:
                 wait(jobs, timeout=args.interval)
-            current = scrape()
+                current = scrape()
             samples.append(
                 dict(
                     elapsed=time.monotonic() - start,
@@ -146,8 +182,11 @@ def measure(args):
             )
             previous = current
             if final:
-                break
-    report["installs"] = [dict(tool=t, exit=j.result()) for t, j in zip(tools, jobs)]
+                if current.oldest_ms > finished_ms and time.monotonic() <= deadline:
+                    delivered = True
+                    break
+                time.sleep(min(args.interval, max(0, deadline - time.monotonic())))
+    report["installs"] = [{"tool": t, "exit": j.result()} for t, j in zip(tools, jobs)]
     report["total"] = interval(baseline, current)
     report["missing"] = [
         name
@@ -157,14 +196,16 @@ def measure(args):
             for key, row in report["total"]["seconds"].items()
         )
     ]
+    if not delivered:
+        report["missing"].append("post-install export")
     if not any(row["gauges"].get("open_connections_total", 0) > 0 for row in samples):
         report["missing"].append("active tunnel sample")
-    for key in current:
+    for key in current.values:
         if key.startswith("max_connections/"):
             pool = key.split("/")[1]
             for state in ("idle", "in_use"):
                 gauge = f"connections/{pool}/{state}"
-                if gauge not in current:
+                if gauge not in current.values:
                     report["missing"].append(gauge)
     return report
 
@@ -175,6 +216,7 @@ def main():
     parser.add_argument("--load", required=True, choices=("busy", "quiet"))
     parser.add_argument("--collector", required=True)
     parser.add_argument("--interval", type=float, default=5)
+    parser.add_argument("--delivery-timeout", type=float, default=90)
     parser.add_argument("launcher")
     parser.add_argument("spaces", nargs=3)
     try:
