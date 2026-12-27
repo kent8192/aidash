@@ -285,7 +285,11 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 		self.inner.require_terminal_safe_delivery(run).await
 	}
 
-	async fn transition_terminal_run_messages(&self, run: &Run, status: TaskStatus) -> Result<()> {
+	async fn transition_terminal_run_messages(
+		&self,
+		run: &Run,
+		status: TaskStatus,
+	) -> Result<TaskStatus> {
 		self.inner
 			.transition_terminal_run_messages(run, status)
 			.await

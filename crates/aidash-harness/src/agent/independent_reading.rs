@@ -961,7 +961,11 @@ mod tests {
 		async fn require_terminal_safe_delivery(&self, _: &Run) -> Result<()> {
 			Ok(())
 		}
-		async fn transition_terminal_run_messages(&self, _: &Run, _: TaskStatus) -> Result<()> {
+		async fn transition_terminal_run_messages(
+			&self,
+			_: &Run,
+			_: TaskStatus,
+		) -> Result<TaskStatus> {
 			Ok(())
 		}
 		async fn wait_for_inference_interruption(

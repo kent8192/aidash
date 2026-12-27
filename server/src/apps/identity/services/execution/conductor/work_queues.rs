@@ -7062,7 +7062,15 @@ async fn return_item_for_capacity_in_tx(
 			.get(queue_name)
 			.and_then(|q| q.state.items.get(item_id))
 			.is_some_and(|rec| {
-				rec.status == QueueItemStatus::Running && rec.child_task_id == Some(item_task)
+				rec.child_task_id == Some(item_task)
+					&& (rec.status == QueueItemStatus::Running
+						|| (rec.status == QueueItemStatus::NeedsReconciliation
+							&& state
+								.state
+								.current_attempt(queue_name, item_id)
+								.is_some_and(|a| {
+									a.item_task == item_task && a.delivery_parked(trigger_task_id)
+								})))
 			}) {
 		state
 			.change_in(
@@ -7295,6 +7303,23 @@ async fn settle_in_tx_inner(
 		return Ok(());
 	};
 
+	// A returned attempt can still appear in the execution projection
+	// until the next dispatch. A late callback may only affect its own seat.
+	if let Some((_, _, participant)) = &participant_loc
+		&& !state
+			.state
+			.current_attempt(&queue_name, &item_id)
+			.is_some_and(|attempt| {
+				state.state.queues[&queue_name].state.items[&item_id].child_task_id
+					== Some(attempt.item_task)
+					&& attempt
+						.participants
+						.get(participant)
+						.is_some_and(|seat| seat.task == task.id)
+			}) {
+		waits::clear(tx, task.id).await?;
+		return Ok(());
+	}
 	let item_already_terminal = state
 		.runtime
 		.queues
@@ -9294,6 +9319,7 @@ async fn subnode_pass_once(
 				if state.runtime.stopped.is_some() || state.state.stopped.is_some() {
 					return Ok(BTreeMap::new());
 				}
+				park_blocked_deliveries(&f.store, &mut **access.tx, &mut state).await?;
 				let outbox_changed =
 					outbox::reconcile(access, &f.store, root_thread_id, &mut state).await?;
 				if let Some(now) = evaluate_at {
@@ -9382,6 +9408,110 @@ fn active_trees(queue_rt: &WorkQueueRuntime) -> Vec<Uuid> {
 		}
 	}
 	trees
+}
+
+/// Run under the Card lock. A delivery cannot execute another step, even
+/// after Resume. Keep the seat and Task bound until settlement or RunEnded
+/// closes reconciliation. A retry then competes for normal readmission.
+async fn park_blocked_deliveries(
+	store: &Store,
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	state: &mut Saved,
+) -> Result<()> {
+	let mut seats = BTreeMap::new();
+	for (name, q) in &state.state.queues {
+		for (id, row) in &q.state.items {
+			if !matches!(
+				row.status,
+				QueueItemStatus::Running | QueueItemStatus::NeedsReconciliation
+			) {
+				continue;
+			}
+			let Some(attempt) = state
+				.state
+				.current_attempt(name, id)
+				.filter(|a| Some(a.item_task) == row.child_task_id && !a.item_task_ended)
+			else {
+				continue;
+			};
+			for (participant, seat) in &attempt.participants {
+				if let Some(run) = seat.run
+					&& !seat.ended && seat.reconciling.is_none()
+					&& attempt
+						.runs
+						.get(&run)
+						.is_some_and(|r| r.task == seat.task && r.is_live())
+				{
+					seats.insert(
+						run,
+						(
+							name.clone(),
+							id.clone(),
+							attempt.attempt,
+							participant.clone(),
+							seat.task,
+						),
+					);
+				}
+			}
+		}
+	}
+	if seats.is_empty() {
+		return Ok(());
+	}
+	// Inspect only durable refusals. A transient wait or an authority pause
+	// must never be mistaken for a blocked outcome.
+	let rows = native::query(
+		&Query::select()
+			.columns([("task_executions", "id"), ("task_executions", "task_id")])
+			.from("task_executions")
+			.inner_join(
+				"run_interventions",
+				Expr::col(("run_interventions", "run_id")).equals(("task_executions", "id")),
+			)
+			.and_where(
+				Expr::col(("task_executions", "id")).is_in(seats.keys().copied().map(Expr::value)),
+			)
+			.and_where(Expr::col(("task_executions", "control")).eq("PAUSED"))
+			.and_where(Expr::col(("task_executions", "phase")).eq("WAITING"))
+			.and_where(Expr::cust(
+				"pending -> 'data' ->> 'reason' = 'failure_delivery'",
+			))
+			.and_where(Expr::col(("run_interventions", "state")).eq("open"))
+			.and_where(Expr::col(("run_interventions", "kind")).eq("repeat_pause"))
+			.order_by(("task_executions", "id"), reinhardt::query::Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut *tx)
+	.await?;
+	for row in rows {
+		let run: Uuid = row.try_get("id")?;
+		let Some((queue, item, attempt, participant, task)) = seats.remove(&run) else {
+			continue;
+		};
+		if row.try_get::<Uuid>("task_id")? != task {
+			continue;
+		}
+		state
+			.change_in(
+				store,
+				tx,
+				JournalChange::ItemReconciliationOpened {
+					queue: queue.clone(),
+					item,
+					attempt,
+					participant,
+					request: run,
+					reason: format!(
+						"Failure delivery blocked. Check the Home Task and team assignment, then Resume Run {run}."
+					),
+				},
+				format!("failure-delivery-hold:{run}"),
+			)
+			.await?;
+		sync_queue(state, &queue)?;
+	}
+	Ok(())
 }
 
 /// Read what a queue's item Task trees did since the previous pass and move its

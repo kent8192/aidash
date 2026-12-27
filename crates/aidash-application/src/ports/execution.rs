@@ -1593,7 +1593,11 @@ pub trait ExecutionEnvironment: Send + Sync {
 	async fn deliver_run_messages(&self, run: &Run) -> Result<()>;
 	async fn reconcile_run_messages(&self, run: &Run) -> Result<()>;
 	async fn require_terminal_safe_delivery(&self, run: &Run) -> Result<()>;
-	async fn transition_terminal_run_messages(&self, run: &Run, status: TaskStatus) -> Result<()>;
+	async fn transition_terminal_run_messages(
+		&self,
+		run: &Run,
+		status: TaskStatus,
+	) -> Result<TaskStatus>;
 	/// Capture caller-side task-local context (`fair_share`, `labels`,
 	/// `auxiliary`) for isolated child tasks while leaving `distribution`,
 	/// `ownership`, and exceptions unset (ADR 0234).

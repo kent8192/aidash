@@ -1246,13 +1246,12 @@ impl Executor<'_> {
 		};
 		let signal = match settle_only_proven_failures(translation, &obs, status.profile) {
 			SignalTranslation::CancelledBeforePrompt => {
-				self.environment
+				let delivered = self
+					.environment
 					.transition_terminal_run_messages(run, TaskStatus::Cancelled)
 					.await?;
-				run.state = RunState::Cancelled(TerminalState {});
-				return store
-					.save_run(run, step.token, RunEventKind::Cancelled)
-					.await;
+				let event = super::apply_terminal_delivery(run, delivered)?;
+				return store.save_run(run, step.token, event).await;
 			}
 			// The prompt was never sent (`settle_only_proven_failures`), and the
 			// profile has newer credentials: no sign-in is needed (ADR 0252 §5).

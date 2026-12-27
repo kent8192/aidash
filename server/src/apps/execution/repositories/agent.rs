@@ -2776,11 +2776,15 @@ impl ExecutionEnvironment for Environment<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn transition_terminal_run_messages(&self, run: &Run, status: TaskStatus) -> Result<()> {
+	async fn transition_terminal_run_messages(
+		&self,
+		run: &Run,
+		status: TaskStatus,
+	) -> Result<TaskStatus> {
 		self.federation
 			.transition_terminal_run_messages(run, status)
 			.await
-			.map(|_| ())
+			.map(|task| task.status)
 			.map_err(Into::into)
 	}
 

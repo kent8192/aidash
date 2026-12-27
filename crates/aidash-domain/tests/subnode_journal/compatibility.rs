@@ -1449,3 +1449,35 @@ fn historical_external_agent_topology_and_legacy_outage_replay_cleanly() {
 		Status::NeedsReconciliation
 	);
 }
+
+#[test]
+fn failure_delivery_reconciliation_returns_capacity_once_without_restarting_the_attempt() {
+	let (mut state, mut events) = running_pairs(1);
+	events.push(accept(
+		&mut state,
+		Change::LimitChanged {
+			queue: "q".into(),
+			limit: Some(1),
+		},
+	));
+	events.push(accept(&mut state, enqueue(1, 1)));
+	for seat in ["d", "e"] {
+		let (_, run) = seat_ids(0, seat);
+		events.push(accept(&mut state, open_reconciliation(0, seat, run)));
+		assert_eq!(
+			state.queues["q"].state.running_count(),
+			usize::from(seat == "d")
+		);
+	}
+	events.push(accept(&mut state, dispatch(1)));
+	assert!(step(&mut state.clone(), dispatch(0)).1.is_some());
+	let capacity = || settle(0, task(0, 1), Outcome::CapacityReturned);
+	events.push(accept(&mut state, capacity()));
+	assert!(step(&mut state.clone(), capacity()).1.is_some());
+	let q = &state.queues["q"].state;
+	assert_eq!(q.running_count(), 1);
+	assert_eq!(q.items["1"].status, Status::Running);
+	assert_eq!(q.items["0"].capacity_returns, 1);
+	assert!(q.items["0"].child_task_id.is_none());
+	assert_eq!(json!(fold(&events).unwrap()), json!(state));
+}

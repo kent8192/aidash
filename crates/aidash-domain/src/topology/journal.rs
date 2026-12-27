@@ -671,8 +671,8 @@ pub struct AttemptParticipant {
 	/// in every item.
 	#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
 	pub held_by_hold_ids: BTreeSet<Uuid>,
-	/// The request about an external Operation with an unknown outcome. The Run
-	/// stays alive and waits for the answer.
+	/// A request about an external Operation, or the Run itself while its
+	/// saved failure awaits delivery. Only that Run can finish its delivery.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub reconciling: Option<Uuid>,
 	#[serde(default)]
@@ -717,6 +717,14 @@ impl AttemptRecord {
 			last_judge_error: None,
 			judge_dispatch_state: None,
 		}
+	}
+
+	/// Delivery is the last operation of this exact Run. The Run id is
+	/// the reconciliation key, so a replacement cannot inherit this hold.
+	pub fn delivery_parked(&self, task: Uuid) -> bool {
+		self.participants
+			.values()
+			.any(|seat| seat.task == task && seat.run.is_some() && seat.reconciling == seat.run)
 	}
 
 	pub fn has_live_runs(&self) -> bool {

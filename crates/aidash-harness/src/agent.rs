@@ -2233,6 +2233,11 @@ impl<'a> Executor<'a> {
 			Box::pin(Self::reconcile_receiving_card(home.as_ref(), run)).await?;
 		}
 		if task.status.is_terminal() {
+			if run.state.failure_delivery() {
+				let event = apply_terminal_delivery(run, task.status)?;
+				timings::outcome("terminal_reconciliation");
+				return store.save_run(run, token, event).await;
+			}
 			// Home can commit before the worker saves the Run. Recover the
 			// fenced response before the terminal state replaces it.
 			if matches!(task.status, TaskStatus::Completed | TaskStatus::Failed)
@@ -2286,24 +2291,13 @@ impl<'a> Executor<'a> {
 		if let RunState::Waiting(wait) = &run.state
 			&& let WaitingState::FailureDelivery { target, .. } = wait.as_ref()
 		{
-			let target = *target;
-			self.environment
+			let delivered = self
+				.environment
 				.transition_terminal_run_messages(run, target.task_status())
 				.await?;
 			timings::outcome("failure_delivery");
-			run.state = target.into_state();
-			run.recovery.lease_recoveries = 0;
-			store
-				.save_run(
-					run,
-					token,
-					if target.task_status() == aidash_domain::TaskStatus::Failed {
-						RunEventKind::Failed
-					} else {
-						RunEventKind::Cancelled
-					},
-				)
-				.await?;
+			let event = apply_terminal_delivery(run, delivered)?;
+			store.save_run(run, token, event).await?;
 			return Ok(());
 		}
 		if !run.context.unresolved_independent_pages.is_empty()
@@ -2403,12 +2397,13 @@ impl<'a> Executor<'a> {
 				}
 			}
 
-			self.environment
+			let delivered = self
+				.environment
 				.transition_terminal_run_messages(run, TaskStatus::Cancelled)
 				.await?;
-			run.state = RunState::Cancelled(TerminalState {});
+			let event = apply_terminal_delivery(run, delivered)?;
 			timings::outcome("cancelled");
-			store.save_run(run, token, RunEventKind::Cancelled).await?;
+			store.save_run(run, token, event).await?;
 			return Ok(());
 		}
 		let entry = self
@@ -8048,4 +8043,35 @@ fn run_model_config(run: &Run, config: serde_json::Value) -> Result<ModelConfig>
 		model.reasoning_effort = Some(effort);
 	}
 	Ok(model)
+}
+
+/// The Home can commit a different terminal disposition while the request is in flight.
+fn apply_terminal_delivery(run: &mut Run, status: TaskStatus) -> Result<RunEventKind> {
+	if run.state.failure_delivery() {
+		let transition = aidash_domain::run_state::next(
+			RunSlot::from_run(run),
+			RunEvent::FinishFailureDelivery(Ok(status)),
+			run.updated_at,
+		)?;
+		transition.slot.apply_to_run(run);
+		return Ok(transition.effects.event_kind);
+	}
+	run.recovery.lease_recoveries = 0;
+	run.causes.current_wait = None;
+	match status {
+		TaskStatus::Completed => {
+			run.causes.terminal_cause = None;
+			run.state = RunState::Completed(TerminalState {});
+			Ok(RunEventKind::Completed)
+		}
+		TaskStatus::Failed => {
+			run.state = RunState::Failed(TerminalState {});
+			Ok(RunEventKind::Failed)
+		}
+		TaskStatus::Cancelled | TaskStatus::Abandoned => {
+			run.state = RunState::Cancelled(TerminalState {});
+			Ok(RunEventKind::Cancelled)
+		}
+		_ => Err(Error::Conflict("Home has not settled the Task".into())),
+	}
 }

@@ -214,11 +214,9 @@ impl StateMachineTest for SystemUnderTest {
 					detail: "boom".into(),
 				})
 			}
-			Transition::FinishDeliveryFailed => RunEvent::FinishFailureDelivery {
-				delivered_status: Some(crate::TaskStatus::Failed),
-				retry_at: None,
-				error: None,
-			},
+			Transition::FinishDeliveryFailed => {
+				RunEvent::FinishFailureDelivery(Ok(crate::TaskStatus::Failed))
+			}
 		};
 
 		let is_safety_pause = matches!(transition, Transition::PauseSafety);
