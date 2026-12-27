@@ -386,7 +386,7 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 	// passes Configurator session activation all the way to model inference.
 	let inference_requests = Arc::new(Mutex::new(Vec::<Value>::new()));
 	let captured_inference = Arc::clone(&inference_requests);
-	let stub = Arc::new(
+	let stub: Arc<dyn reinhardt::Handler> = Arc::new(
 		reinhardt::test::stub::StubRouter::new()
 			.route(
 				"/v1/chat/completions",
