@@ -28,12 +28,15 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 /// Replace foreign authority before evaluating a tool flag.
-pub async fn refresh(repository: &dyn AgentToolRepository) -> Result<()> {
+pub async fn refresh(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn AgentToolRepository,
+) -> Result<()> {
 	if !repository.is_remote() {
 		return Ok(());
 	}
 
-	if !repository.replace_remote_authority().await? {
+	if !repository.replace_remote_authority(outside).await? {
 		return Err(Error::ForbiddenBecause(
 			ForbiddenReason::CrossNodeGrantRevoked,
 		));
@@ -230,11 +233,9 @@ fn allowed_in_subnode(
 	// A conducted Participant reads the Skills its Agent version binds even when
 	// its ordinary tool allowance is narrower (#1339). Only the support operations
 	// of a Skill this Run actually holds are added; an unrelated Skill stays out.
-	use aidash_domain::registry::bindings::{EXPOSURE_TOOLS, SKILL_ASSET_READ, SKILL_TOOLS};
+	use aidash_domain::registry::bindings::{EXPOSURE_TOOLS, SKILL_ASSET_READ};
 	let skill_support = member.conducted
-		&& (SKILL_TOOLS.contains(&name.as_str())
-			|| EXPOSURE_TOOLS.contains(&name.as_str())
-			|| name == SKILL_ASSET_READ)
+		&& (EXPOSURE_TOOLS.contains(&name.as_str()) || name == SKILL_ASSET_READ)
 		&& repository.binding_snapshot().is_some_and(|snapshot| {
 			snapshot
 				.agent_plugins
@@ -267,7 +268,7 @@ pub async fn authorize(
 	contract: &ToolContract,
 ) -> Result<()> {
 	named(
-		refresh(repository).await,
+		refresh(outside, repository).await,
 		call,
 		RefusalCheck::RemoteAuthority,
 		None,
@@ -286,7 +287,7 @@ pub async fn authorize(
 	// A Run started by a Remote Grant hands on only a Task its grant created at
 	// the Home (#654): the Home's record of the grant's outputs says which, and
 	// it is asked before this Node's lease is taken.
-	let delegated = delegated_output(repository, run, call, contract).await?;
+	let delegated = delegated_output(outside, repository, run, call, contract).await?;
 	let mut scope = repository.lease(outside).await?;
 	let result = authorize_in(
 		scope.as_mut(),
@@ -922,6 +923,7 @@ async fn filter_in<T: Send>(
 /// handed on (#654); any other is the model's mistake, answered like a Task
 /// that does not exist. `None` for every other call.
 async fn delegated_output(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn AgentToolRepository,
 	run: &RunMetadata,
 	call: &ToolCall,
@@ -942,7 +944,7 @@ async fn delegated_output(
 	if task == run.task_id {
 		return Ok(None);
 	}
-	if !repository.grant_output(task).await? {
+	if !repository.grant_output(outside, task).await? {
 		return Err(task_not_found());
 	}
 	Ok(Some(task))
@@ -1019,7 +1021,7 @@ pub async fn action(
 	kind: &str,
 	id: &str,
 ) -> Result<()> {
-	refresh(repository).await?;
+	refresh(outside, repository).await?;
 	let mut scope = repository.lease(outside).await?;
 	let result = async {
 		let resource = protected_resource(

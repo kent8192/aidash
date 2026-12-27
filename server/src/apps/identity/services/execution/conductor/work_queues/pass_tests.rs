@@ -3,6 +3,7 @@ use super::super::journal;
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, DatabaseFuture, database};
 use crate::apps::identity::services::interaction::StartPlaybooks;
+use crate::database::test_root;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
 	NewTask,
@@ -865,36 +866,45 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 		}))
 		.unwrap()
 	};
-	f.registry
-		.register(
-			&tenant,
-			entry(
-				"model",
-				"model",
-				json!({
-					"provider":"openai_compatible","model_id":"fixture","endpoint":endpoint,
-					"context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}
-				}),
-			),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&tenant,
+				entry(
+					"model",
+					"model",
+					json!({
+						"provider":"openai_compatible","model_id":"fixture","endpoint":endpoint,
+						"context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}
+					}),
+				),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	for id in ["feeder", "reader", "collector"] {
 		let config = json!({
 			"model":{"id":"model","version":"1.0.0"},
 			"instructions":"Work","bindings":[],"remove_default":[]
 		});
-		let agent = f
-			.registry
-			.register(&tenant, entry("agent", id, config))
-			.await
-			.unwrap();
+		let agent = test_root(async |outside| {
+			f.registry
+				.register(outside, &tenant, entry("agent", id, config))
+				.await
+		})
+		.await
+		.unwrap();
 		crate::tenant_roots::approve_agent(&f, "acme", &agent).await;
 	}
 	let authorization = crate::authorization::Authorization {
 		pool: store.pool.clone(),
 	};
-	let current = authorization.snapshot("acme").await.unwrap();
+	let current =
+		crate::database::test_root(async |outside| authorization.snapshot(outside, "acme").await)
+			.await
+			.unwrap();
 	let mut bundle = current.bundle;
 	aidash_application::registry::system::install_subjects(
 		&mut bundle,
@@ -906,7 +916,11 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 		.unwrap();
 	let token = crate::tenant_roots::subject_credential(&store, "acme", "alice").await;
 	let crate::authorization::identity::Actor::Subject(identity) =
-		authorization.authenticate(&token).await.unwrap()
+		crate::database::test_root(async |outside| {
+			authorization.authenticate(outside, &token).await
+		})
+		.await
+		.unwrap()
 	else {
 		panic!("expected subject credential")
 	};
@@ -977,7 +991,10 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 	.unwrap();
 	tx.commit().await.unwrap();
 	let start = async |id| {
-		let task = store.task(&scope, id).await.unwrap();
+		let task =
+			crate::database::test_root(async |outside| store.task(outside, &scope, id).await)
+				.await
+				.unwrap();
 		store
 			.transition(
 				&scope,
@@ -1042,13 +1059,16 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 	let saved = journal::read(&mut *tx, card.id).await.unwrap().unwrap();
 	let feeder_run_id = saved.runtime.members["feeder"].run.unwrap();
 	tx.commit().await.unwrap();
-	let run = store.run(&scope, feeder_run_id).await.unwrap();
+	let run =
+		crate::database::test_root(async |outside| store.run(outside, &scope, feeder_run_id).await)
+			.await
+			.unwrap();
 	let feeder_task = start(run.task_id).await;
 
 	// `pass` invokes `dispatch_pending_for_thread`, which asserts open == 0.
 	// Production opens `OutsideTx` at the task root before acquiring `Access`.
 	let authority = crate::database::run_owner(crate::database::run_root(async |outside| {
-		let access = super::super::super::access_for_run(&store, &run.metadata(), true)
+		let access = super::super::super::access_for_run(outside, &store, &run.metadata(), true)
 			.await
 			.unwrap()
 			.unwrap();
@@ -1056,7 +1076,7 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 			store.clone(),
 			run.metadata(),
 			None,
-			super::super::super::ToolBatchLease::of_calls(access),
+			super::super::super::ToolBatchLease::of_calls(access.detach()),
 		);
 		assert_eq!(
 			crate::database::provider_io::open(),
@@ -1110,33 +1130,40 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 	let (item, exec) = queue.executions.iter().next().unwrap();
 	let reader_id = exec.participants["reader"].run.unwrap();
 	tx.commit().await.unwrap();
-	let reader = store.run(&scope, reader_id).await.unwrap();
+	let reader =
+		crate::database::test_root(async |outside| store.run(outside, &scope, reader_id).await)
+			.await
+			.unwrap();
 	start(reader.task_id).await;
 	if settle_via_evaluator {
 		// Commit the return without the dispatch that follows it in a worker, so
 		// that the evaluator finds the item ready for judgment.
 		use crate::apps::execution::models::subnode_journal::batch;
-		let mut access = super::super::super::access_for_run(&store, &reader.metadata(), true)
-			.await
-			.unwrap()
-			.unwrap();
-		access.set_node(reader.node.clone());
-		let returned = batch::scope(async {
-			batch::begin(&mut **access.tx).await?;
-			let returned = teams::participate(
-				&mut access,
-				&f,
-				&reader,
-				"work_return",
-				json!({"content":"Page one transcribed"}),
-				&Default::default(),
-				"return-1",
-			)
+		let returned = crate::database::test_root(async |outside| {
+			let mut access =
+				super::super::super::access_for_run(outside, &store, &reader.metadata(), true)
+					.await
+					.unwrap()
+					.unwrap();
+			access.set_node(reader.node.clone());
+			let returned = batch::scope(async {
+				batch::begin(&mut **access.tx).await?;
+				let returned = teams::participate(
+					&mut access,
+					&f,
+					&reader,
+					"work_return",
+					json!({"content":"Page one transcribed"}),
+					&Default::default(),
+					"return-1",
+				)
+				.await;
+				batch::finish(&mut **access.tx, returned).await
+			})
 			.await;
-			batch::finish(&mut **access.tx, returned).await
+			access.finish(returned).await.unwrap()
 		})
 		.await;
-		let returned = access.finish(returned).await.unwrap();
 		assert_eq!(returned["status"], "returned");
 
 		let federation = f.clone();
@@ -1181,15 +1208,16 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 		let mut observed = Vec::new();
 		let mut result = Box::pin(crate::database::run_owner(crate::database::run_root(
 			async |outside| {
-				let access = super::super::super::access_for_run(&store, &reader.metadata(), true)
-					.await
-					.unwrap()
-					.unwrap();
+				let access =
+					super::super::super::access_for_run(outside, &store, &reader.metadata(), true)
+						.await
+						.unwrap()
+						.unwrap();
 				let authority = super::super::super::WorkerAuthority::new(
 					store.clone(),
 					reader.metadata(),
 					None,
-					super::super::super::ToolBatchLease::of_calls(access),
+					super::super::super::ToolBatchLease::of_calls(access.detach()),
 				);
 				assert_eq!(crate::database::provider_io::open(), 1);
 				let returned = Box::pin(authority.conduct(
@@ -1283,44 +1311,54 @@ async fn conductor_card(
 		}))
 		.unwrap()
 	};
-	f.registry
-		.register(
-			&tenant,
-			entry(
-				"model",
-				"model",
-				json!({
-					"provider": "openai_compatible", "model_id": "fixture",
-					"endpoint": "http://127.0.0.1:9/v1",
-					"context_window": 128000, "provider_max_output_tokens": 4096,
-					"modalities": ["text"], "cost": {}
-				}),
-			),
-		)
-		.await
-		.unwrap();
-	for id in ["feeder", "reader", "collector"] {
-		let agent = f
-			.registry
+	test_root(async |outside| {
+		f.registry
 			.register(
+				outside,
 				&tenant,
 				entry(
-					"agent",
-					id,
+					"model",
+					"model",
 					json!({
-						"model": {"id": "model", "version": "1.0.0"},
-						"instructions": "Work", "bindings": [], "remove_default": []
+						"provider": "openai_compatible", "model_id": "fixture",
+						"endpoint": "http://127.0.0.1:9/v1",
+						"context_window": 128000, "provider_max_output_tokens": 4096,
+						"modalities": ["text"], "cost": {}
 					}),
 				),
 			)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
+	for id in ["feeder", "reader", "collector"] {
+		let agent = test_root(async |outside| {
+			f.registry
+				.register(
+					outside,
+					&tenant,
+					entry(
+						"agent",
+						id,
+						json!({
+							"model": {"id": "model", "version": "1.0.0"},
+							"instructions": "Work", "bindings": [], "remove_default": []
+						}),
+					),
+				)
+				.await
+		})
+		.await
+		.unwrap();
 		crate::tenant_roots::approve_agent(&f, "acme", &agent).await;
 	}
 	let authorization = crate::authorization::Authorization {
 		pool: store.pool.clone(),
 	};
-	let current = authorization.snapshot("acme").await.unwrap();
+	let current =
+		crate::database::test_root(async |outside| authorization.snapshot(outside, "acme").await)
+			.await
+			.unwrap();
 	let mut bundle = current.bundle;
 	if matches!(&playbooks, StartPlaybooks::Configurator) {
 		// Tenant administration requires explicit actions even in this fixture.
@@ -1343,7 +1381,11 @@ async fn conductor_card(
 		.unwrap();
 	let token = crate::tenant_roots::subject_credential(&store, "acme", "alice").await;
 	let crate::authorization::identity::Actor::Subject(identity) =
-		authorization.authenticate(&token).await.unwrap()
+		crate::database::test_root(async |outside| {
+			authorization.authenticate(outside, &token).await
+		})
+		.await
+		.unwrap()
 	else {
 		panic!("expected subject credential")
 	};
@@ -1670,10 +1712,13 @@ async fn hand_off_to_a_seat_and_a_queue(database: DatabaseFixture) {
 	let item = queue.executions["page-1"].participants["reader"]
 		.run
 		.expect("the item has a Run");
-	let (seat, item) = (
-		store.run(&scope, seat).await.unwrap(),
-		store.run(&scope, item).await.unwrap(),
-	);
+	let (seat, item) = crate::database::test_root(async |outside| {
+		(
+			store.run(outside, &scope, seat).await.unwrap(),
+			store.run(outside, &scope, item).await.unwrap(),
+		)
+	})
+	.await;
 	assert_eq!(seat.agent_id, "feeder");
 	assert_eq!(item.agent_id, "reader");
 	assert_ne!(seat.task_id, item.task_id);
@@ -1779,10 +1824,17 @@ async fn verify_cancelled_worker_step_and_bridge_fence_next_generation(database:
 		) -> aidash_application::recovery::ExecutionFailure {
 			panic!("unexpected step failure: {error:?}")
 		}
-		async fn cancel_scoped(&mut self, _: Uuid) -> aidash_application::Result<bool> {
+		async fn cancel_scoped(
+			&mut self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: Uuid,
+		) -> aidash_application::Result<bool> {
 			Ok(false)
 		}
-		async fn admit(&mut self) -> aidash_application::Result<()> {
+		async fn admit(
+			&mut self,
+			_outside: &mut aidash_application::OutsideTx,
+		) -> aidash_application::Result<()> {
 			Ok(())
 		}
 		async fn invoke(
@@ -1853,7 +1905,10 @@ async fn verify_cancelled_worker_step_and_bridge_fence_next_generation(database:
 		) -> aidash_application::Result<()> {
 			result
 		}
-		async fn resume_visibility(&mut self) -> aidash_application::Result<()> {
+		async fn resume_visibility(
+			&mut self,
+			_outside: &mut aidash_application::OutsideTx,
+		) -> aidash_application::Result<()> {
 			Ok(())
 		}
 	}
@@ -2132,10 +2187,17 @@ async fn verify_two_activation_slots_isolate_siblings_and_fence_shutdown(
 		) -> aidash_application::recovery::ExecutionFailure {
 			panic!("unexpected step failure: {error:?}")
 		}
-		async fn cancel_scoped(&mut self, _: Uuid) -> aidash_application::Result<bool> {
+		async fn cancel_scoped(
+			&mut self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: Uuid,
+		) -> aidash_application::Result<bool> {
 			Ok(false)
 		}
-		async fn admit(&mut self) -> aidash_application::Result<()> {
+		async fn admit(
+			&mut self,
+			_outside: &mut aidash_application::OutsideTx,
+		) -> aidash_application::Result<()> {
 			Ok(())
 		}
 		async fn invoke(
@@ -2176,7 +2238,10 @@ async fn verify_two_activation_slots_isolate_siblings_and_fence_shutdown(
 		) -> aidash_application::Result<()> {
 			result
 		}
-		async fn resume_visibility(&mut self) -> aidash_application::Result<()> {
+		async fn resume_visibility(
+			&mut self,
+			_outside: &mut aidash_application::OutsideTx,
+		) -> aidash_application::Result<()> {
 			Ok(())
 		}
 	}
@@ -2460,42 +2525,52 @@ async fn verify_stale_older_claim_cannot_abort_newer_live_generation(
 		}))
 		.unwrap()
 	};
-	f.registry
-		.register(
-			&tenant,
-			entry(
-				"model",
-				"model",
-				json!({
-					"provider": "openai_compatible", "model_id": "fixture",
-					"endpoint": "http://127.0.0.1:9/v1",
-					"context_window": 128000, "provider_max_output_tokens": 4096,
-					"modalities": ["text"], "cost": {}
-				}),
-			),
-		)
-		.await
-		.unwrap();
-	let agent = f
-		.registry
-		.register(
-			&tenant,
-			entry(
-				"agent",
-				"worker",
-				json!({
-					"model": {"id": "model", "version": "1.0.0"},
-					"instructions": "Work", "bindings": [], "remove_default": []
-				}),
-			),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&tenant,
+				entry(
+					"model",
+					"model",
+					json!({
+						"provider": "openai_compatible", "model_id": "fixture",
+						"endpoint": "http://127.0.0.1:9/v1",
+						"context_window": 128000, "provider_max_output_tokens": 4096,
+						"modalities": ["text"], "cost": {}
+					}),
+				),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	let agent = test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&tenant,
+				entry(
+					"agent",
+					"worker",
+					json!({
+						"model": {"id": "model", "version": "1.0.0"},
+						"instructions": "Work", "bindings": [], "remove_default": []
+					}),
+				),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	crate::tenant_roots::approve_agent(&f, "acme", &agent).await;
 	let authorization = crate::authorization::Authorization {
 		pool: store.pool.clone(),
 	};
-	let current = authorization.snapshot("acme").await.unwrap();
+	let current =
+		crate::database::test_root(async |outside| authorization.snapshot(outside, "acme").await)
+			.await
+			.unwrap();
 	let mut bundle = current.bundle;
 	aidash_application::registry::system::install_subjects(
 		&mut bundle,
@@ -2507,7 +2582,11 @@ async fn verify_stale_older_claim_cannot_abort_newer_live_generation(
 		.unwrap();
 	let token = crate::tenant_roots::subject_credential(&store, "acme", "alice").await;
 	let crate::authorization::identity::Actor::Subject(identity) =
-		authorization.authenticate(&token).await.unwrap()
+		crate::database::test_root(async |outside| {
+			authorization.authenticate(outside, &token).await
+		})
+		.await
+		.unwrap()
 	else {
 		panic!("expected subject credential")
 	};
@@ -2603,10 +2682,17 @@ async fn verify_stale_older_claim_cannot_abort_newer_live_generation(
 		) -> aidash_application::recovery::ExecutionFailure {
 			panic!("unexpected failure: {error:?}")
 		}
-		async fn cancel_scoped(&mut self, _: Uuid) -> aidash_application::Result<bool> {
+		async fn cancel_scoped(
+			&mut self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: Uuid,
+		) -> aidash_application::Result<bool> {
 			Ok(false)
 		}
-		async fn admit(&mut self) -> aidash_application::Result<()> {
+		async fn admit(
+			&mut self,
+			_outside: &mut aidash_application::OutsideTx,
+		) -> aidash_application::Result<()> {
 			Ok(())
 		}
 		async fn invoke(
@@ -2629,7 +2715,10 @@ async fn verify_stale_older_claim_cannot_abort_newer_live_generation(
 		) -> aidash_application::Result<()> {
 			result
 		}
-		async fn resume_visibility(&mut self) -> aidash_application::Result<()> {
+		async fn resume_visibility(
+			&mut self,
+			_outside: &mut aidash_application::OutsideTx,
+		) -> aidash_application::Result<()> {
 			Ok(())
 		}
 	}
@@ -2673,7 +2762,11 @@ async fn verify_stale_older_claim_cannot_abort_newer_live_generation(
 	let a_runs = Arc::new(AtomicUsize::new(0));
 	match a_admitted {
 		None => {
-			let vis = VisibilityEpoch::begin_for(&store, "step").await.unwrap();
+			let vis = crate::database::test_root(async |outside| {
+				VisibilityEpoch::begin_for(outside, &store, "step").await
+			})
+			.await
+			.unwrap();
 			let harness = crate::apps::execution::services::runtime::Harness {
 				federation: f.clone(),
 			};

@@ -122,7 +122,7 @@ impl<'a> Observation<'a> {
 				return result;
 			};
 			self.record(store, scope, None).await;
-			attempt.retry(store, scope).await?;
+			attempt.retry(outside, store, scope).await?;
 			*self = Self::new(store, scope, self.inner, attempt, &again, self.memory_role).await;
 			request = again;
 		}

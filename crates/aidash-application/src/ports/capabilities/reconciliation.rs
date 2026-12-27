@@ -15,6 +15,10 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+/// Exclusive ownership of a job's output transfer until settlement or cancellation.
+pub type ExternalArtifactWriter = Box<dyn Send + Sync>;
+
 /// A request of an External Agent harness for permission, as its Runner reports it.
 #[derive(Debug, Clone)]
 pub struct ExternalAgentPermission {
@@ -63,7 +67,7 @@ pub type OperationReconciliationScopeWork<'o> = Box<
 
 #[async_trait]
 pub trait OperationReconciliationRepository: Send + Sync {
-	async fn snapshot(&self, id: Uuid) -> Result<Snapshot>;
+	async fn snapshot(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Snapshot>;
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
@@ -79,6 +83,17 @@ pub trait OperationReconciliationRepository: Send + Sync {
 		_source: &crate::external_agent::ResolvedMaterial,
 		_offset: u64,
 	) -> Result<Vec<u8>> {
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
+	}
+	/// Return `None` when another reconciler owns this job. The guard must
+	/// survive Runner I/O and settlement without borrowing a transaction.
+	async fn try_acquire_external_artifact_writer(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_job: Uuid,
+	) -> Result<Option<ExternalArtifactWriter>> {
 		Err(crate::Error::Internal(
 			"this host does not implement the operation".into(),
 		))

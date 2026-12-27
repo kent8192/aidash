@@ -292,11 +292,13 @@ pub async fn run_to_its_end(f: &Federation, run: Uuid) -> Run {
 		federation: f.clone(),
 	};
 	for _ in 0..8 {
-		let current = f
-			.store
-			.run(&aidash_application::tenancy::TEST_FIXTURE, run)
-			.await
-			.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			f.store
+				.run(outside, &aidash_application::tenancy::TEST_FIXTURE, run)
+				.await
+		})
+		.await
+		.unwrap();
 		if matches!(
 			current.state.phase(),
 			aidash_domain::RunPhase::Completed
@@ -307,10 +309,13 @@ pub async fn run_to_its_end(f: &Federation, run: Uuid) -> Run {
 		}
 		harness.worker_once().await.unwrap();
 	}
-	f.store
-		.run(&aidash_application::tenancy::TEST_FIXTURE, run)
-		.await
-		.unwrap()
+	aidash_server::database::test_root(async |outside| {
+		f.store
+			.run(outside, &aidash_application::tenancy::TEST_FIXTURE, run)
+			.await
+	})
+	.await
+	.unwrap()
 }
 
 /// The Run ended as cancelled, not failed or paused.

@@ -1,6 +1,7 @@
 //! Scratch generation and ticket changes during manifest reads and writes.
 use super::*;
 use crate::apps::execution::repositories::task_pods::publication::fixtures;
+use crate::database::test_root;
 use aidash_application::ports::blob_store::{BlobReader, BlobStore, PutResult};
 use sha2::Sha256;
 use std::{
@@ -225,7 +226,7 @@ async fn removing_a_thread_holds_no_lock_while_it_uploads(
 				generation: 0,
 				deleted: false,
 			};
-			bases::remove_thread(&store, &wipe).await
+			test_root(async |outside| bases::remove_thread(outside, &store, &wipe).await).await
 		},
 		async {
 			if overtaken {
@@ -235,7 +236,10 @@ async fn removing_a_thread_holds_no_lock_while_it_uploads(
 	)
 	.await;
 
-	let current = bases::ensure(&rig.store, "acme", rig.space).await.unwrap();
+	let current =
+		test_root(async |outside| bases::ensure(outside, &rig.store, "acme", rig.space).await)
+			.await
+			.unwrap();
 	let files = fold::load_base(
 		&rig.store,
 		"acme",
@@ -288,11 +292,13 @@ async fn thread_wipe_cannot_publish_across_a_new_scratch_generation(
 		.into(),
 	)
 	.unwrap();
-	let before = rig
-		.store
-		.publish("acme", rig.space, None, &original)
-		.await
-		.unwrap();
+	let before = test_root(async |outside| {
+		rig.store
+			.publish(outside, "acme", rig.space, None, &original)
+			.await
+	})
+	.await
+	.unwrap();
 	let (entered, resume) = blobs.arm(before);
 	let advance = async {
 		entered.notified().await;
@@ -321,13 +327,21 @@ async fn thread_wipe_cannot_publish_across_a_new_scratch_generation(
 		deleted: false,
 	};
 	let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-		tokio::join!(wipe_thread(&rig.store, &wipe, Some(&rig.settings)), advance)
+		tokio::join!(
+			test_root(
+				async |outside| wipe_thread(outside, &rig.store, &wipe, Some(&rig.settings)).await
+			),
+			advance
+		)
 	})
 	.await
 	.unwrap();
 	assert!(matches!(result, Err(Error::TransactionPending)));
 	let current = || async {
-		let version = bases::ensure(&rig.store, "acme", rig.space).await.unwrap();
+		let version =
+			test_root(async |outside| bases::ensure(outside, &rig.store, "acme", rig.space).await)
+				.await
+				.unwrap();
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		let pending = crate::database::native::query_scalar::<bool>(
 			&Query::select()
@@ -351,7 +365,12 @@ async fn thread_wipe_cannot_publish_across_a_new_scratch_generation(
 	let (uploading, resume) = blobs.arm(expected);
 	let reissue = async {
 		uploading.notified().await;
-		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let mut tx = rig
+			.store
+			.control_pool
+			.begin_elsewhere(&rig.scope)
+			.await
+			.unwrap();
 		assert!(try_lock_space(&mut *tx, "acme", rig.space).await.unwrap());
 		crate::database::lock_order::execute_update_for_mode(
 			&mut *tx,
@@ -382,7 +401,12 @@ async fn thread_wipe_cannot_publish_across_a_new_scratch_generation(
 		ticket
 	};
 	let (result, next) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-		tokio::join!(wipe_thread(&rig.store, &wipe, Some(&rig.settings)), reissue)
+		tokio::join!(
+			test_root(
+				async |outside| wipe_thread(outside, &rig.store, &wipe, Some(&rig.settings)).await
+			),
+			reissue
+		)
 	})
 	.await
 	.unwrap();
@@ -391,7 +415,7 @@ async fn thread_wipe_cannot_publish_across_a_new_scratch_generation(
 	assert_eq!(current().await, (before.to_string(), true));
 
 	wipe.ticket = &next;
-	wipe_thread(&rig.store, &wipe, Some(&rig.settings))
+	test_root(async |outside| wipe_thread(outside, &rig.store, &wipe, Some(&rig.settings)).await)
 		.await
 		.unwrap();
 	assert_eq!(current().await, (expected.to_string(), false));
@@ -451,7 +475,12 @@ async fn thread_wipe_receipt_survives_renewal_but_not_a_change_of_owner(
 		gate.release.notify_one();
 	};
 	let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-		tokio::join!(wipe_thread(&rig.store, &wipe, Some(&rig.settings)), change)
+		tokio::join!(
+			test_root(
+				async |outside| wipe_thread(outside, &rig.store, &wipe, Some(&rig.settings)).await
+			),
+			change
+		)
 	})
 	.await
 	.expect("the status call must not own the Space or the Thread");

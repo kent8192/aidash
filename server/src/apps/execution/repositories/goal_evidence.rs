@@ -85,10 +85,10 @@ pub(super) async fn collect_without_attachments(
 	let Some(goal) = goal else {
 		return Ok(evidence);
 	};
-	evidence.outside_versions = store.outside_versions(scope, run).await?;
+	evidence.outside_versions = store.outside_versions(outside, scope, run).await?;
 	evidence.outside_versions.reverse();
 	let named = evidence::named_commands(goal);
-	let mut access = required_access_for_run(store, &run.metadata(), false).await?;
+	let mut access = required_access_for_run(outside, store, &run.metadata(), false).await?;
 	let result = async {
 		if !named.is_empty() {
 			let evidence_runs = command_runs(store, &mut access, run).await?;

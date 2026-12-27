@@ -427,6 +427,7 @@ async fn history(
 	Ok(())
 }
 pub(crate) async fn bindings(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	tenant: &str,
 	node: &aidash_domain::nodes::NodeName,
@@ -450,7 +451,7 @@ pub(crate) async fn bindings(
 				.order_by(Alias::new("entry_version"), Order::Asc)
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_all(pool.in_scope(&TenancyScope::tenant(tenant)?))
+		.fetch_all(pool.in_scope_with(outside, &TenancyScope::tenant(tenant)?))
 		.await?
 	};
 	Ok(rows.into_iter().map(Into::into).collect())

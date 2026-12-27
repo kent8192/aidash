@@ -2,6 +2,7 @@
 //! sequence when it needs the creator Run to dispatch the next Item. A
 //! Participant notice followed by sibling settlement also needs the Card.
 use super::*;
+use crate::database::test_root;
 use crate::{
 	apps::{execution::models::RunInput, workspaces::models::Thread},
 	authorization::execution::conductor::{settlement, work_queues::notify_run},
@@ -30,12 +31,14 @@ impl Queue {
 				.await
 				.unwrap()
 		);
-		let reader = self
-			.rig
-			.store
-			.run(&self.rig.scope, self.reader.id)
-			.await
-			.unwrap();
+		let reader = crate::database::test_root(async |outside| {
+			self.rig
+				.store
+				.run(outside, &self.rig.scope, self.reader.id)
+				.await
+		})
+		.await
+		.unwrap();
 		assert_eq!(reader.lease_owner, Some(worker));
 		assert!(self.lease_until(reader.id).await > before);
 		eprintln!(
@@ -160,16 +163,19 @@ impl Queue {
 		let scope = &rig.scope;
 		assert_eq!(self.sibling_status().await, TaskStatus::Running);
 		assert!(
-			store
-				.run_inputs(scope, self.creator)
+			test_root(async |outside| store.run_inputs(outside, scope, self.creator).await)
 				.await
 				.unwrap()
 				.is_empty()
 		);
-		assert!(store.run_inputs(scope, receiver).await.unwrap().is_empty());
 		assert!(
-			store
-				.events(scope, cursor, None, 100)
+			test_root(async |outside| store.run_inputs(outside, scope, receiver).await)
+				.await
+				.unwrap()
+				.is_empty()
+		);
+		assert!(
+			test_root(async |outside| store.events(outside, scope, cursor, None, 100).await)
 				.await
 				.unwrap()
 				.is_empty(),
@@ -179,20 +185,31 @@ impl Queue {
 			let mut queue = self.access().await;
 			self.notify(&mut queue, receiver).await;
 			queue.finish(Ok(())).await.unwrap();
-			store
-				.accept_run_message(scope, self.creator, "alice", CONTENT, KEY, 4096)
+			test_root(async |outside| {
+				store
+					.accept_run_message(outside, scope, self.creator, "alice", CONTENT, KEY, 4096)
+					.await
+			})
+			.await
+			.unwrap();
+		}
+		let inputs =
+			test_root(async |outside| store.run_inputs(outside, scope, self.creator).await)
 				.await
 				.unwrap();
-		}
-		let inputs = store.run_inputs(scope, self.creator).await.unwrap();
 		assert_eq!(inputs.len(), 1);
 		assert_eq!(inputs[0].idempotency_key, KEY);
 		assert_eq!(inputs[0].content, CONTENT);
 		let message = inputs[0].message_id.expect("published local input");
-		let notices = store.run_inputs(scope, receiver).await.unwrap();
+		let notices = test_root(async |outside| store.run_inputs(outside, scope, receiver).await)
+			.await
+			.unwrap();
 		assert_eq!(notices.len(), 1);
 		let notice = notices[0].message_id.expect("published participant notice");
-		let events = store.events(scope, cursor, None, 100).await.unwrap();
+		let events =
+			test_root(async |outside| store.events(outside, scope, cursor, None, 100).await)
+				.await
+				.unwrap();
 		let messages: Vec<_> = events
 			.iter()
 			.filter(|e| e.kind == "message.created")
@@ -201,10 +218,13 @@ impl Queue {
 		assert_eq!(messages[0].data["id"], json!(notice));
 		assert_eq!(messages[1].data["id"], json!(message));
 		assert!(messages[0].sequence > cursor && messages[1].sequence > messages[0].sequence);
-		let replay = store
-			.events(scope, messages[0].sequence, None, 100)
-			.await
-			.unwrap();
+		let replay = test_root(async |outside| {
+			store
+				.events(outside, scope, messages[0].sequence, None, 100)
+				.await
+		})
+		.await
+		.unwrap();
 		let ids: Vec<_> = replay
 			.iter()
 			.filter(|e| e.kind == "message.created")
@@ -230,7 +250,10 @@ async fn queue_yields_busy_rows_before_publishing_events(
 	let receiver = rig
 		.insert_run_in(thread, participant.id, "reviewer", "WAITING", None)
 		.await;
-	let before = rig.store.events(&rig.scope, 0, None, 100).await.unwrap();
+	let before =
+		test_root(async |outside| rig.store.events(outside, &rig.scope, 0, None, 100).await)
+			.await
+			.unwrap();
 	assert!(
 		before.len() < 100,
 		"fixture cursor must cover every setup event"

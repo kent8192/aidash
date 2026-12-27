@@ -14,7 +14,7 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
 	Result,
 	ports::capabilities::reconciliation::{
-		ExternalAgentPermission, Loaded, OperationReconciliationRepository,
+		ExternalAgentPermission, ExternalArtifactWriter, Loaded, OperationReconciliationRepository,
 		OperationReconciliationScope, PermissionVerdict, SignInEnd, SignInStart, SignInWait,
 	},
 };
@@ -116,7 +116,11 @@ fn native(operation: &Snapshot) -> Operation {
 }
 #[async_trait]
 impl OperationReconciliationRepository for Repository<'_> {
-	async fn snapshot(&self, id: Uuid) -> Result<Snapshot> {
+	async fn snapshot(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<Snapshot> {
 		let result: NativeResult<Snapshot> = async {
 			let snapshot: Operation = {
 				let query_bind_1 = id;
@@ -132,9 +136,10 @@ impl OperationReconciliationRepository for Repository<'_> {
 						)
 						.to_string(PostgresQueryBuilder),
 				)
-				.fetch_one(self.store.pool.in_scope(&TenancyScope::Deployment(
-					DeploymentScopeReason::CapabilityMaintenance,
-				)))
+				.fetch_one(self.store.pool.in_scope_with(
+					outside,
+					&TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance),
+				))
 				.await?
 			};
 			Ok(domain(&snapshot))
@@ -306,6 +311,20 @@ impl OperationReconciliationRepository for Repository<'_> {
 			.await?;
 		Ok(())
 	}
+	async fn try_acquire_external_artifact_writer(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		job: Uuid,
+	) -> Result<Option<ExternalArtifactWriter>> {
+		outside.assert_current_task("try_acquire_external_artifact_writer");
+		let writer = self
+			.store
+			.pool
+			.in_flight()
+			.try_acquire_artifact_writer(job)
+			.await?;
+		Ok(writer.map(|guard| Box::new(guard) as ExternalArtifactWriter))
+	}
 	async fn retain_external_artifacts(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -337,7 +356,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 		// While storage is held, neither a Pod is asked for nor, if the hold
 		// began during the wait for one, anything written to it.
 		let (tenant, task_id) = (snapshot.tenant.as_str(), context.0);
-		super::pods::require_app_writable_storage(self.store, tenant, task_id).await?;
+		super::pods::require_app_writable_storage(outside, self.store, tenant, task_id).await?;
 		let pod = loop {
 			let attempt = Access::scoped(outside, self.store, &identity, async |access| {
 				access.subjects.clone_from(&subjects);
@@ -368,7 +387,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 			}
 		}?
 		.ok_or_else(|| aidash_application::Error::Conflict("Scratch Space is unavailable".into()))?;
-		super::pods::require_app_writable_storage(self.store, tenant, task_id).await?;
+		super::pods::require_app_writable_storage(outside, self.store, tenant, task_id).await?;
 		// Fixed when the job was admitted, so an edit goes back where the file came from.
 		let materials: Option<Vec<aidash_application::external_agent::ResolvedMaterial>> =
 			serde_json::from_value(snapshot.input["materials"].clone())?;

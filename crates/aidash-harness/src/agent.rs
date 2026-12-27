@@ -25,7 +25,7 @@ use aidash_domain::{
 	provider::cache::{CacheDecision, CacheResolution, ResolvedCacheTtl},
 	provider::progress::{InferenceAttemptId, InterruptionReason, ProgressOutcome},
 	provider::usage::{UsageDispatch, UsageOutcome, UsagePurpose},
-	registry::bindings::{AgentBindings, BindingSnapshot, QualifiedRef},
+	registry::bindings::{BindingSnapshot, QualifiedRef},
 	semantic::{Failure, InputRead},
 	tool::{
 		AuthorityRefusal, BuiltinTool, Continuation, RefusalCheck, RefusedCall, RefusedToolCall,
@@ -244,9 +244,9 @@ async fn enter_provider_gate(
 	}
 	visibility.suspend().await?;
 	if let Err(error) = provider.admit(outside, retry).await {
-		visibility.resume().await?;
+		visibility.resume(outside).await?;
 		if let Some(guard) = guard {
-			guard.resume().await?;
+			guard.resume(outside).await?;
 		}
 		return Err(error);
 	}
@@ -260,6 +260,7 @@ impl<'a> Executor<'a> {
 	/// Turn the end of a tool's effect into what the Run does next. `outcome` carries the
 	/// refusal note the call left, read in the scope of the call itself.
 	async fn tool_delivery_result(
+		outside: &mut aidash_application::OutsideTx,
 		store: &dyn ExecutionStore,
 		run: &Run,
 		token: Uuid,
@@ -319,7 +320,7 @@ impl<'a> Executor<'a> {
 				Err(Error::Port(source))
 			}
 			Err(error) if error.is_placement_contention() => {
-				store.invocation_unplaced(run, token, key).await?;
+				store.invocation_unplaced(outside, run, token, key).await?;
 				Err(error)
 			}
 			Err(error @ Error::TaskPodCapacityPending(_)) => {
@@ -1010,6 +1011,7 @@ impl<'a> Executor<'a> {
 				(_, Some(refused)) => Ok(Outcome::Refused(refused)),
 				(Some(outcome), None) => {
 					Self::tool_delivery_result(
+						outside,
 						store,
 						run,
 						token,
@@ -1168,7 +1170,7 @@ impl<'a> Executor<'a> {
 			);
 			let progress = run.state.tool_mut()?;
 			progress.request_tokens = progress.request_tokens.saturating_add(growth);
-			home.report(
+			home.report(outside,
 				&format!("{}:tool", keys[offset]),
 				"remote.tool.completed",
 				json!({"run_id":run.id,"call":call,"result":context.history.last().expect("just appended tool result").durable_event()["result"]}),
@@ -1232,7 +1234,7 @@ impl<'a> Executor<'a> {
 		run: &mut Run,
 		token: Uuid,
 	) -> Result<()> {
-		let children = home.child_summary(run.task_id).await?;
+		let children = home.child_summary(outside, run.task_id).await?;
 		let decision = unassigned::after_refusal(&children, &told_tasks(run));
 		let progress = run.state.tool_mut()?;
 		progress.finalizing = false;
@@ -1310,7 +1312,7 @@ impl<'a> Executor<'a> {
 				}
 			}
 			let ids: Vec<Uuid> = tasks.iter().map(|task| task.id).collect();
-			let abandoned = home.abandon_unassigned(run.task_id, &ids).await?;
+			let abandoned = home.abandon_unassigned(outside, run.task_id, &ids).await?;
 			for task in tasks.iter().filter(|task| abandoned.contains(&task.id)) {
 				if !run
 					.recovery
@@ -1358,7 +1360,7 @@ impl<'a> Executor<'a> {
 					),
 				};
 				let h = home
-					.human_request(run, "INFORMATION_REQUEST", &prompt, &key)
+					.human_request(outside, run, "INFORMATION_REQUEST", &prompt, &key)
 					.await?;
 				run.state = RunState::Waiting(Box::new(WaitingState::Human {
 					request_id: h.id,
@@ -1500,7 +1502,7 @@ impl<'a> Executor<'a> {
 				&& request.projection_bytes() <= model_cfg.context_window
 				&& let Some(rendered) = continuation_dependencies(
 					&plan,
-					&store.run_inputs(run.id).await?,
+					&store.run_inputs(outside, run.id).await?,
 					tools,
 					run.thread_id,
 				) {
@@ -1617,7 +1619,7 @@ impl<'a> Executor<'a> {
 		}
 		let admitted = provider.admit(outside, &mut plan_retry).await;
 		if let Some(guard) = guard {
-			guard.resume().await?;
+			guard.resume(outside).await?;
 		}
 		admitted?;
 		match store
@@ -1733,12 +1735,12 @@ impl<'a> Executor<'a> {
 				)
 				.await;
 				if let Some(reservation) = reservation {
-					reservation.abort().await?;
+					reservation.abort(outside).await?;
 				}
 				return blocked;
 			}
 			let summary_cache_scope = if request.cache_scope.is_none() {
-				self.environment.cache_scope(run).await.ok()
+				self.environment.cache_scope(outside, run).await.ok()
 			} else {
 				None
 			};
@@ -1774,9 +1776,9 @@ impl<'a> Executor<'a> {
 				.await;
 			if let Err(error) = dispatched {
 				if let Some(reservation) = reservation {
-					reservation.abort().await?;
+					reservation.abort(outside).await?;
 				}
-				visibility.resume().await?;
+				visibility.resume(outside).await?;
 				return Err(error);
 			}
 			let mut probe = cache::prepare(
@@ -1905,12 +1907,12 @@ impl<'a> Executor<'a> {
 				),
 			)
 			.await;
-			let resumed = visibility.resume().await;
+			let resumed = visibility.resume(outside).await;
 			if let Some(reservation) = reservation {
 				if let Some(response) = settled_usage(&result) {
 					reservation.settle(outside, response).await?;
 				} else if matches!(usage_outcome(&result), UsageOutcome::Rejected { .. }) {
-					reservation.abort().await?;
+					reservation.abort(outside).await?;
 				}
 			}
 			resumed?;
@@ -1921,7 +1923,7 @@ impl<'a> Executor<'a> {
 				None => Ok(()),
 			};
 			if let Some(guard) = guard {
-				guard.resume().await?;
+				guard.resume(outside).await?;
 			}
 			let Some(again) = again else {
 				break result.map_err(Error::settled);
@@ -2157,7 +2159,9 @@ impl<'a> Executor<'a> {
 		}
 		let (from, through) = (summary.source.from_seq, summary.source.through_seq);
 		let store = self.environment.store();
-		let journal = store.context_journal(run.id, from, through).await?;
+		let journal = store
+			.context_journal(outside, run.id, from, through)
+			.await?;
 		aidash_application::context::restore_summarized(context, journal)?;
 		aidash_application::context::record_stage("summary", "revoked");
 		run.context = context.clone();
@@ -2208,9 +2212,9 @@ impl<'a> Executor<'a> {
 		}
 		visibility.suspend().await?;
 		let pinned = self.environment.pin_plugin_tools(outside, run).await;
-		let resumed = visibility.resume().await;
+		let resumed = visibility.resume(outside).await;
 		if let Some(guard) = guard {
-			guard.resume().await?;
+			guard.resume(outside).await?;
 		}
 		resumed?;
 		let Some(pinned) = pinned? else {
@@ -2222,7 +2226,11 @@ impl<'a> Executor<'a> {
 	/// A receiving Conductor can lose the Home receipt before its private
 	/// Card commits. Only the frozen command can recover that receipt and
 	/// authorize the private publication. Keep it pending if replay fails.
-	async fn reconcile_receiving_card(home: &dyn ExecutionHome, run: &mut Run) -> Result<()> {
+	async fn reconcile_receiving_card(
+		outside: &mut aidash_application::OutsideTx,
+		home: &dyn ExecutionHome,
+		run: &mut Run,
+	) -> Result<()> {
 		if !home.local()
 			&& conductor_gate::is_conductor(run)
 			&& run.context.final_settlement.is_some()
@@ -2236,7 +2244,7 @@ impl<'a> Executor<'a> {
 				.map(|task| task.id)
 				.collect::<Vec<_>>();
 			let receipt = home
-				.complete(&run.completion_key(), completion, &abandon)
+				.complete(outside, &run.completion_key(), completion, &abandon)
 				.await?;
 			run.context.final_completion = Some(Box::new(receipt));
 			run.context.goal_transcript = None;
@@ -2257,12 +2265,17 @@ impl<'a> Executor<'a> {
 
 		// Accepted remote inputs remain deliverable even when the home task has
 		// already reached a terminal state. Drain them before terminal recovery.
-		self.environment.deliver_run_messages(run).await?;
+		self.environment.deliver_run_messages(outside, run).await?;
 		let task = home.task(outside).await?;
 		if matches!(task.status, TaskStatus::Completed | TaskStatus::Failed) {
-			Box::pin(Self::reconcile_receiving_card(home.as_ref(), run)).await?;
+			Box::pin(Self::reconcile_receiving_card(outside, home.as_ref(), run)).await?;
 		}
 		if task.status.is_terminal() {
+			if run.state.failure_delivery() {
+				let event = apply_terminal_delivery(run, task.status)?;
+				timings::outcome("terminal_reconciliation");
+				return store.save_run(run, token, event).await;
+			}
 			// Home can commit before the worker saves the Run. Recover the
 			// fenced response before the terminal state replaces it.
 			if matches!(task.status, TaskStatus::Completed | TaskStatus::Failed)
@@ -2316,24 +2329,13 @@ impl<'a> Executor<'a> {
 		if let RunState::Waiting(wait) = &run.state
 			&& let WaitingState::FailureDelivery { target, .. } = wait.as_ref()
 		{
-			let target = *target;
-			self.environment
+			let delivered = self
+				.environment
 				.transition_terminal_run_messages(outside, run, target.task_status())
 				.await?;
 			timings::outcome("failure_delivery");
-			run.state = target.into_state();
-			run.recovery.lease_recoveries = 0;
-			store
-				.save_run(
-					run,
-					token,
-					if target.task_status() == aidash_domain::TaskStatus::Failed {
-						RunEventKind::Failed
-					} else {
-						RunEventKind::Cancelled
-					},
-				)
-				.await?;
+			let event = apply_terminal_delivery(run, delivered)?;
+			store.save_run(run, token, event).await?;
 			return Ok(());
 		}
 		if !run.context.unresolved_independent_pages.is_empty()
@@ -2375,12 +2377,14 @@ impl<'a> Executor<'a> {
 			let data = json!({"run_id":run.id,"task_id":run.task_id,"phase":run.phase(),"cause":"expired worker lease","lease_recoveries":lease_recoveries});
 			store
 				.emit(
+					outside,
 					home.local().then_some(run.thread_id),
 					"execution.recovered",
 					data.clone(),
 				)
 				.await?;
 			home.report(
+				outside,
 				&format!("{}:{}:recovered", run.id, run.revision),
 				"remote.run.recovered",
 				data,
@@ -2400,7 +2404,7 @@ impl<'a> Executor<'a> {
 					.map(|task| task.id)
 					.collect::<Vec<_>>();
 				match home
-					.complete(&run.completion_key(), &completion, &abandon)
+					.complete(outside, &run.completion_key(), &completion, &abandon)
 					.await
 				{
 					Ok(message) => {
@@ -2433,12 +2437,13 @@ impl<'a> Executor<'a> {
 				}
 			}
 
-			self.environment
+			let delivered = self
+				.environment
 				.transition_terminal_run_messages(outside, run, TaskStatus::Cancelled)
 				.await?;
-			run.state = RunState::Cancelled(TerminalState {});
+			let event = apply_terminal_delivery(run, delivered)?;
 			timings::outcome("cancelled");
-			store.save_run(run, token, RunEventKind::Cancelled).await?;
+			store.save_run(run, token, event).await?;
 			return Ok(());
 		}
 		let entry = self
@@ -2486,11 +2491,11 @@ impl<'a> Executor<'a> {
 						return Ok(());
 					}
 				}
-				home.claim(&task, &entry).await?;
+				home.claim(outside,&task, &entry).await?;
 				home.transition(outside, aidash_domain::TaskStatus::Running).await?;
 				// A Duty's Router or Watcher runs without a model (#1011); one
 				// whose script went with its Duty fails rather than ask one.
-				match store.duty_script(run).await? {
+				match store.duty_script(outside,run).await? {
 					TaskScript::Script(invocation) => {
 						timings::outcome("duty_script");
 						return self.start_duty_script(outside, run, token, &invocation).await;
@@ -2538,7 +2543,7 @@ impl<'a> Executor<'a> {
 			}
 			RunState::Thinking(thinking) => Box::pin(async {
 				// A Duty script Run never asks a model, whatever led it here (#1011).
-				match store.duty_script(run).await? {
+				match store.duty_script(outside,run).await? {
 					TaskScript::Script(_) => {
 						return Err(Error::Invalid(
 							"a Duty script Run never calls a model".into(),
@@ -2555,10 +2560,10 @@ impl<'a> Executor<'a> {
 				if !home.local() {
 					run.recovery.remote_task_fingerprint = Some(home.child_summary(outside, run.task_id).await?.fingerprint());
 				}
-				self.environment.reconcile_run_messages(run).await?;
+				self.environment.reconcile_run_messages(outside,run).await?;
 				// An accepted remote correction is durable even if its first home
 				// delivery failed. Deliver it before building any inference request.
-				self.environment.deliver_run_messages(run).await?;
+				self.environment.deliver_run_messages(outside,run).await?;
 				let force_read_compaction = thinking.force_thread_read_compaction;
 				if let Some(guard) = guard {
 					guard.inference(outside).await?;
@@ -2590,11 +2595,11 @@ impl<'a> Executor<'a> {
 					return Ok(());
 				}
 				let isolated = run.context.is_independent_reading();
-				let mut inputs = store.run_inputs(run.id).await?;
+				let mut inputs = store.run_inputs(outside,run.id).await?;
 				if isolated {
 					inputs.retain(independent_reading::permits_run_input);
 				}
-				let projection = context::RequestProjection::Native(self.environment.cache_scope(run).await?);
+				let projection = context::RequestProjection::Native(self.environment.cache_scope(outside,run).await?);
 				let contract = agent.harness_contract;
 				let source_input_seq = inputs
 					.last()
@@ -2634,7 +2639,7 @@ impl<'a> Executor<'a> {
 						);
 				}
 				let in_history = deferred && run.context.exposure.in_history();
-				let mut compatibility_rebuild = deferred && !in_history && !run.context.exposure.pending.is_empty();
+				let compatibility_rebuild = deferred && !in_history && !run.context.exposure.pending.is_empty();
 				if !isolated && !in_history {
 					run.context.exposure.activate();
 				}
@@ -2713,7 +2718,6 @@ impl<'a> Executor<'a> {
 				};
 				let mut source_instruction_slots = std::collections::BTreeMap::<String, [usize; 2]>::new();
 				let mut instruction_fragments: Vec<(&str, String)> = Vec::new();
-				let release_loads = (!deferred && !isolated).then(|| cache::release_loads(&run.context));
 				for source in source_plan
 					.iter()
 					.filter(|source| source.phase == ContextSourcePhase::Instructions)
@@ -2734,20 +2738,6 @@ impl<'a> Executor<'a> {
 								source_frame,
 							)
 							.await?;
-						// Outside deferred exposure, skill_load updates the pinned
-						// record directly. There is no pending Exposure Entry. Only
-						// a newer record that actually changed the instruction text
-						// permits a compatibility rebuild under the same bindings.
-						if !deferred
-							&& let SkillRead::Retrieved(Some(current)) = &observed
-							&& let Some(previous) = run.context.source_observation.as_ref()
-							&& previous.binding_digest == binding_digest
-							&& let Some(old) = &previous.skill
-							&& current.revision > old.revision
-							&& current.digest != old.digest
-						{
-							compatibility_rebuild = true;
-						}
 						skill_read = observed;
 						text
 					} else {
@@ -2764,9 +2754,6 @@ impl<'a> Executor<'a> {
 							.unwrap_or_default()
 					};
 					instruction_fragments.push((source.contribution_slot.as_str(), text));
-				}
-				if let Some(loads) = release_loads {
-					compatibility_rebuild |= cache::release_head_changed(&run.context, &loads);
 				}
 				let index = match run.context.exposure.head_view() {
 					Some(head) => head.index.clone(),
@@ -2819,7 +2806,7 @@ impl<'a> Executor<'a> {
 				let foreign_goal = if isolated {
 					None
 				} else {
-					match home.node_handoff_origin().await? {
+					match home.node_handoff_origin(outside).await? {
 						Some(NodeHandoffOrigin::OtherTenant { goal }) => Some(goal),
 						_ => None,
 					}
@@ -2923,7 +2910,7 @@ impl<'a> Executor<'a> {
 						} = &mut entry.event
 						{
 							let hydrated = if !documents.is_empty() {
-								self.environment.hydrate_start_l0(run, documents).await?
+								self.environment.hydrate_start_l0(outside,run, documents).await?
 							} else {
 								json!({"status":"empty"})
 							};
@@ -3001,7 +2988,7 @@ impl<'a> Executor<'a> {
 					.media_intake_through_seq
 					.unwrap_or(summary_seq)
 					.max(summary_seq);
-				let run_message_limit = self.environment.run_message_limit(run).await?;
+				let run_message_limit = self.environment.run_message_limit(outside,run).await?;
 				let initial_page = run_message_page(&inputs, intake_seq, run_message_limit, false)?;
 				let has_unprocessed_inputs = inputs.iter().any(|input| input.seq > intake_seq);
 				let run_message_catchup =
@@ -3054,7 +3041,7 @@ impl<'a> Executor<'a> {
 				let url_intents = if isolated {
 					Vec::new()
 				} else {
-					self.environment.url_intents(run).await?
+					self.environment.url_intents(outside,run).await?
 				};
 				let task_pages: Vec<String> = url_intents
 					.iter()
@@ -3632,14 +3619,14 @@ impl<'a> Executor<'a> {
                         // from the markers in the model-visible projection.
                         for entry in &mut plan.absorbed {
                             if matches!(&entry.event, ContextEvent::Tool { result, .. } if aidash_application::context::offload::is_offloaded_result(result)) {
-                                let original = store.context_journal(run.id, entry.seq, entry.seq).await?;
+                                let original = store.context_journal(outside,run.id, entry.seq, entry.seq).await?;
                                 *entry = original.into_iter().find(|item| item.seq == entry.seq)
                                     .ok_or_else(|| { Error::Conflict("offloaded Journal result is missing".into(),)
 									})?;
                             }
                         }
                         for entry in &mut plan.people {
-                            let original = store.context_journal(run.id, entry.seq, entry.seq).await?;
+                            let original = store.context_journal(outside,run.id, entry.seq, entry.seq).await?;
                             *entry = original.into_iter().find(|item| { item.seq == entry.seq && matches!(item.event, ContextEvent::Human { .. })
 								})
                                 .ok_or_else(|| { Error::Conflict("human Journal event is missing".into())
@@ -3743,7 +3730,7 @@ impl<'a> Executor<'a> {
                 let mut delivered_page_images = media_history::accepted_page_images(&request);
                 let evidence_pin = if !delivered_page_images.is_empty() && model_cfg.is_openrouter()
 				{
-					self.environment.delivery_credential(&model_cfg).await
+					self.environment.delivery_credential(outside,&model_cfg).await
 				} else {
 					None
 				};
@@ -3794,7 +3781,7 @@ impl<'a> Executor<'a> {
 					// Recheck the Visibility Epoch and authority before accepting output.
 					if let Err(error) = enter_provider_gate(outside, guard, visibility, model.as_ref(), &mut plan_retry).await {
 						if let Some(reservation) = reservation {
-							reservation.abort().await?;
+							reservation.abort(outside).await?;
 						}
 						return Err(error);
 					}
@@ -3826,9 +3813,9 @@ impl<'a> Executor<'a> {
 					};
 					if let Err(error) = started {
 						if let Some(reservation) = reservation {
-							reservation.abort().await?;
+							reservation.abort(outside).await?;
 						}
-						visibility.resume().await?;
+						visibility.resume(outside).await?;
 						return Err(error);
 					}
 					let started = tokio::time::Instant::now();
@@ -4026,10 +4013,10 @@ impl<'a> Executor<'a> {
 					if let Some(guard) = guard
 						&& let Err(error) = guard.release().await
 					{
-						visibility.resume().await?;
+						visibility.resume(outside).await?;
 						return Err(error);
 					}
-					let resumed = visibility.resume().await;
+					let resumed = visibility.resume(outside).await;
 					// Cancellation, supersession, stalls and unreadable responses leave
 					// usage unknown. A truncated or refused completion still reports its
 					// billed usage, and a typed Context Overflow is a provider rejection.
@@ -4076,7 +4063,7 @@ impl<'a> Executor<'a> {
 												Error::ProviderRejected { status: 401, .. }
 											)) =>
 									{
-										reservation.abort().await?
+										reservation.abort(outside).await?
 									}
 									None => {}
 								},
@@ -4095,14 +4082,14 @@ impl<'a> Executor<'a> {
 					// progress and release its reservation before admitting a
 					// second physical request under the same response epoch.
 					if let Some(reservation) = reservation {
-						reservation.abort().await?;
+						reservation.abort(outside).await?;
 					}
 					self.close_inference(run, token, attempt,
 						ProgressOutcome::Interrupted(InterruptionReason::StreamError)).await?;
 					resumed?;
 					recorded?;
 					if let Some(guard) = guard {
-						guard.resume().await?;
+						guard.resume(outside).await?;
 						guard.inference(outside).await?;
 					}
 					if !isolated {
@@ -4159,7 +4146,7 @@ impl<'a> Executor<'a> {
 						resumed?;
 						recorded?;
 						if let Some(guard) = guard {
-							guard.resume().await?;
+							guard.resume(outside).await?;
 						}
 						// Like a stored response that predates new input: keep the
 						// inference allowance and offer the same media, reads and
@@ -4198,7 +4185,7 @@ impl<'a> Executor<'a> {
 							match error.terminal_usage() {
 								Some(response) => reservation.settle(outside, response).await?,
 								None if error.provider_dispatch_blocked() ||error.input_rejection().is_some() => {
-									reservation.abort().await?
+									reservation.abort(outside).await?
 								}
 								None => {}
 							}
@@ -4206,7 +4193,7 @@ impl<'a> Executor<'a> {
 						resumed?;
 						if let Some(cause) =error.input_rejection() {
 							if let Some(guard) = guard {
-								guard.resume().await?;
+								guard.resume(outside).await?;
 							}
 							recorded?;
 							let rejected = context::recovery::RejectedInput {
@@ -4232,7 +4219,7 @@ impl<'a> Executor<'a> {
 						{
 							tracing::warn!(run = %run.id, route = ?model_cfg.exposure_route(), "Provider refused Exposure Entries; the Run falls back to head rebuild");
 							if let Some(guard) = guard {
-								guard.resume().await?;
+								guard.resume(outside).await?;
 							}
 							recorded?;
 							run.context.exposure.fall_back();
@@ -4257,7 +4244,7 @@ impl<'a> Executor<'a> {
 					return Err(error);
 				}
 				if let Some(guard) = guard
-					&& let Err(error) = guard.resume().await
+					&& let Err(error) = guard.resume(outside).await
 				{
 					// Authority changed while the provider ran; its output is never accepted.
 					self.interrupt_inference(run, token, attempt, InterruptionReason::Revoked)
@@ -4304,7 +4291,7 @@ impl<'a> Executor<'a> {
 				let previous_accepted_page_images = run.context.accepted_page_images.clone();
 				if let Some(model) = &delivery_model
 					&& !delivered_page_images.is_empty()
-					&& self.environment.delivery_credential(model).await != evidence_pin
+					&& self.environment.delivery_credential(outside,model).await != evidence_pin
 				{
 					delivered_page_images.clear();
 				}
@@ -4429,7 +4416,7 @@ impl<'a> Executor<'a> {
 				// (#1011). Its calls never run as a model's: without the script
 				// they fail.
 				if duty_script::script_response(&run.state.tool()?.response) {
-					let TaskScript::Script(invocation) = store.duty_script(run).await? else {
+					let TaskScript::Script(invocation) = store.duty_script(outside,run).await? else {
 						return Err(duty_script::gone());
 					};
 					return self
@@ -4441,21 +4428,21 @@ impl<'a> Executor<'a> {
 				// An old home replica can still accept a correction directly from
 				// an old executor. Wait for its upgraded database gate before any
 				// model output or final completion crosses this boundary.
-				match self.environment.require_terminal_safe_delivery(run).await {
+				match self.environment.require_terminal_safe_delivery(outside,run).await {
 					Ok(()) => {}
 					Err(Error::Conflict(_)) => return Err(Error::TransactionPending),
 					Err(error) => return Err(error),
 				}
 				// A preceding binary could have left a remote correction only on
 				// the home node while this run was already awaiting finalization.
-				self.environment.reconcile_run_messages(run).await?;
+				self.environment.reconcile_run_messages(outside,run).await?;
 				let included_input_seq = run.included_input_seq();
 				// A preliminary MCP checkpoint has not admitted a wire send. It
 				// must still yield to a correction instead of retrying stale admission.
 				if run.state.tool()?.mcp.as_ref().is_none_or(|checkpoint| {
 					checkpoint.sent.is_none() && checkpoint.input.is_none()
 				}) && store
-					.run_inputs(run.id)
+					.run_inputs(outside,run.id)
 					.await?
 					.last()
 					.is_some_and(|input| input.seq > included_input_seq)
@@ -4475,7 +4462,7 @@ impl<'a> Executor<'a> {
 						&& pending.wait_result.as_ref().is_some_and(|wake| wake.get("reason").is_some())
 					{
 						let key = cursor_invocation_key(run.id, pending);
-						store.completed_invocation(run, token, &key, &call.name, &call.arguments)
+						store.completed_invocation(outside, run, token, &key, &call.name, &call.arguments)
 							.await?.as_ref().and_then(participant_receipt).and_then(final_queue_wave)
 					} else {
 						None
@@ -4922,7 +4909,7 @@ impl<'a> Executor<'a> {
 						// declared failure ends the Card's requests with it.
 						if !could_not
 							&& conductor_gate::is_conductor(run)
-							&& let Some(denial) = store.conductor_completion_gate(run).await?
+							&& let Some(denial) = store.conductor_completion_gate(outside,run).await?
 						{
 							discard_completion(&mut run.context);
 							record_model_turn(run, &result.text, &[])?;
@@ -5448,7 +5435,7 @@ impl<'a> Executor<'a> {
                         } else {
                             format!("Approve this exact external tool action once? Tool: {}; call: {}",target.label(),serde_json::to_string(call)?)
                         };
-                        let request = tool_step!(Phase::BeforeDispatch, *call, home.human_request(
+                        let request = tool_step!(Phase::BeforeDispatch, *call, home.human_request(outside,
 								run,
 								"APPROVAL_REQUIRED",
 								&prompt,
@@ -5558,7 +5545,7 @@ impl<'a> Executor<'a> {
                     if home.local() {
                         store.reconciliation_request(run, token, &key, &prompt).await?;
                     } else {
-                        let request = home.human_request(run, "CONFIRMATION", &prompt, &format!("{key}:reconcile")).await?;
+                        let request = home.human_request(outside,run, "CONFIRMATION", &prompt, &format!("{key}:reconcile")).await?;
                         run.state = RunState::Waiting(Box::new(WaitingState::Reconciliation { request_id: request.id, key: key.clone(), resume: Box::new(run.state.tool()?.clone()) }));
                     }
 					store.save_run(run, token, RunEventKind::Waiting).await?;
@@ -5607,7 +5594,7 @@ impl<'a> Executor<'a> {
 							self.checkpoint_connection_refusal(run,token,connections::RefusedCall {call,tool:tool.as_ref(),guard,key:&key},cause).await?;
 							connections::checkpointed(outside, run, &tools, guard).await?
 						},
-						other => Self::tool_delivery_result(store, run, token, &key, DeliveredTool { name: &call.name, arguments: &call.arguments, index: cursor, replay_safe: contract.replay_safe() }, (other, note)).await?,
+						other => Self::tool_delivery_result(outside,store, run, token, &key, DeliveredTool { name: &call.name, arguments: &call.arguments, index: cursor, replay_safe: contract.replay_safe() }, (other, note)).await?,
 					}
 				};
 				// PostgreSQL `jsonb` cannot store NUL; strip it from the receipt the Run
@@ -5942,7 +5929,7 @@ impl<'a> Executor<'a> {
 					store.save_run(run, token, event).await?;
 					return Ok(());
 				};
-					match store.save_gated_wait(run, token, event, gate).await? {
+					match store.save_gated_wait(outside,run, token, event, gate).await? {
 						GatedSave::Saved => return Ok(()),
 						// The tool's change committed; the wait did not. The Conductor
 						// goes on with the refusal in the result (ADR 0240 §6).
@@ -5998,11 +5985,11 @@ impl<'a> Executor<'a> {
 				// Load results are staged with the same save that records
 				// them and take effect with the next inference.
 				if contract.behavior.exposure_update
-					&& let Some(update) = outcome.data().and_then(|data| data.get("exposure_update"))
+					&& let Some(update) = outcome.data_mut().and_then(Value::as_object_mut).and_then(|data| data.remove("exposure_update"))
 				{
 					context
 						.exposure
-						.stage(serde_json::from_value::<exposure::ExposureUpdate>(update.clone())?);
+						.stage(serde_json::from_value::<exposure::ExposureUpdate>(update)?);
 				}
 				if external_job && let Some(output) = outcome.data_mut() {
 					let original = output["exchange_id"].as_str().and_then(|value| value.parse().ok());
@@ -6102,7 +6089,7 @@ impl<'a> Executor<'a> {
 					// An approval returned above, before the call was recorded.
 					ToolContinuation::Continue | ToolContinuation::AwaitApproval { .. } | ToolContinuation::AwaitOperation { .. } => {}
 				}
-				home.report(
+				home.report(outside,
 					&format!("{key}:tool"),
 					"remote.tool.completed",
 					json!({"run_id":run.id,"call":call,"result":context.history.last().expect("just appended tool result").durable_event()["result"]}),
@@ -6119,7 +6106,7 @@ impl<'a> Executor<'a> {
 					if let Some(guard) = guard {
 						guard.human_read(outside, id).await?;
 					}
-                    let mut h = home.human_request_by_id(id).await?;
+                    let mut h = home.human_request_by_id(outside,id).await?;
 					if !home.local() && h.response.is_none() {
 						// A remote scheduler polls Home; an unanswered continuation
 						// remains waiting and advances the next polling deadline.
@@ -6137,13 +6124,13 @@ impl<'a> Executor<'a> {
 							return Ok(());
 						}
 						h = if h.kind == aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND {
-                            match home.close_human_request(id, json!({"connected":false})).await {
-                                Err(Error::Conflict(_)) => home.human_request_by_id(id).await?,
+                            match home.close_human_request(outside,id, json!({"connected":false})).await {
+                                Err(Error::Conflict(_)) => home.human_request_by_id(outside,id).await?,
                                 result => result?,
                             }
                         } else if handover::is_handover(&h.kind) {
-                            handover::close_at_deadline(home.as_ref(), id).await?
-                        } else { answer_at_deadline(home.as_ref(), id).await? };
+                            handover::close_at_deadline(outside,home.as_ref(), id).await?
+                        } else { answer_at_deadline(outside,home.as_ref(), id).await? };
 					}
 					let response = h.response.ok_or_else(||Error::Conflict("human request has not been answered".into()))?;
 					let progress = &mut run.context.goal_judging;
@@ -6214,7 +6201,7 @@ impl<'a> Executor<'a> {
 								} else { answer_for_model(response) },
 							)
 						};
-						let reply_is_data = match home.node_handoff_origin().await? {
+						let reply_is_data = match home.node_handoff_origin(outside).await? {
 							Some(NodeHandoffOrigin::OtherTenant { .. }) => true,
 							Some(NodeHandoffOrigin::SameTenant) => false,
 							// An unknown origin cannot turn a remote Conductor's
@@ -6254,12 +6241,12 @@ impl<'a> Executor<'a> {
 									TaskWaitEntry { wake_at, cursor, resume: parked, cause: TaskWaitCause::AwaitingConductor },
 								)
 							};
-							match conductor_gate::participant_reply_wake(store, run, token, gate.request, park).await? {
+							match conductor_gate::participant_reply_wake(outside,store, run, token, gate.request, park).await? {
 								conductor_gate::ReplyWake::Parked => return Ok(()),
 								conductor_gate::ReplyWake::Resume(note) => closed_request = note,
 							}
 						}
-						let inputs=store.run_inputs(run.id).await?;
+						let inputs=store.run_inputs(outside,run.id).await?;
                         let observed =resume.wait_input_cursor( run.observed_input_seq, run.recovery.team_wait);
 						let filter = WaitFilter::from_recovery(&run.recovery);
 						let continuing = run.recovery.wait_continuation.is_some();
@@ -6276,7 +6263,7 @@ impl<'a> Executor<'a> {
 							next_cursor,
 							has_more,
 							upper_bound_gen,
-						} = store.wait_events(run,cursor, &filter).await?;
+						} = store.wait_events(outside,run,cursor, &filter).await?;
 						let mut returned = None;
 						// A Conductor wait the Card Writer refused to re-enter wakes the
 						// Run instead of trying the next way to wait (ADR 0240 §6).
@@ -6312,7 +6299,7 @@ impl<'a> Executor<'a> {
 									cause,
 								},
 							)?;
-							match conductor_gate::save_reentry(store, run,token, event).await? {
+							match conductor_gate::save_reentry(outside,store, run,token, event).await? {
 								None => return Ok(()),
 								Some(denial) => {
 									conductor_gate::wake_refused(run, before, &denial);
@@ -6329,7 +6316,7 @@ impl<'a> Executor<'a> {
 								returned = home.handoff_answer(outside,child).await?.map(|work| work.event(child));
 								run.recovery.handoff_task = None;
 							}
-						let remote = if !home.local() { Some(home.child_summary(run.task_id).await?) } else { None };
+						let remote = if !home.local() { Some(home.child_summary(outside, run.task_id).await?) } else { None };
 						let remote_changed = remote.as_ref().is_some_and(|summary| run.recovery.remote_task_fingerprint.as_ref().is_some_and(|previous| *previous != summary.fingerprint()));
 						if !home.local() {
 							run.recovery.home_poll.observe(input || !events.is_empty() || remote_changed);
@@ -6370,7 +6357,7 @@ impl<'a> Executor<'a> {
 							let before =
 							run.clone();
 							let event = enter_task_wait(run, TaskWaitEntry { wake_at, cursor, resume: resume.clone(), cause })?;
-							match conductor_gate::save_reentry(store,run, token, event).await? {
+							match conductor_gate::save_reentry(outside,store,run, token, event).await? {
 								None => return Ok(()),
 								Some(denial) => {
 									conductor_gate::wake_refused(run, before, &denial);
@@ -6422,7 +6409,7 @@ impl<'a> Executor<'a> {
 										cause,
 									},
 								)?;
-								match conductor_gate::save_reentry(store, run, token, event).await? {
+								match conductor_gate::save_reentry(outside, store, run, token, event).await? {
 									None => return Ok(()),
 									Some(denial) => {
 										conductor_gate::wake_refused(run, before, &denial);
@@ -6457,7 +6444,7 @@ impl<'a> Executor<'a> {
 								};
 								let before = run.clone();
 								let event = enter_task_wait(run, entry)?;
-								if let Some(denial) = conductor_gate::save_reentry(store, run, token, event).await? {
+								if let Some(denial) = conductor_gate::save_reentry(outside,store, run, token, event).await? {
 									conductor_gate::wake_refused(run, before, &denial);
 								} else {
 								return Ok(());
@@ -6548,7 +6535,7 @@ impl<'a> Executor<'a> {
 					}
 					}
 					waiting @ WaitingState::Outage { .. } => {
-						match crate::recovery::resume_outage_wait(store, run, token, waiting).await? {
+						match crate::recovery::resume_outage_wait(outside,store, run, token, waiting).await? {
 							crate::recovery::OutageResume::Resume(state) => state,
 							crate::recovery::OutageResume::StayParked => return Ok(()),
 						}
@@ -6559,7 +6546,7 @@ impl<'a> Executor<'a> {
 					WaitingState::ExternalAgentAllowance { resets_at, mut resume } => {
 						use aidash_application::ports::execution::ExternalAgentSeatHoldState as Outage;
 						let ended = match aidash_application::external_agent::allowance_operation(&resume) {
-							Some(operation) => store.external_agent_allowance_end(run, operation).await?,
+							Some(operation) => store.external_agent_allowance_end(outside,run, operation).await?,
 							None => None,
 						};
 						let now = chrono::Utc::now();
@@ -6723,12 +6710,16 @@ fn enter_task_wait(run: &mut Run, entry: TaskWaitEntry) -> Result<RunEventKind> 
 /// Answer a model's question on the system's behalf because its person's
 /// Answer Deadline passed. A person who answered first wins, and so does a
 /// system answer given before a crash.
-async fn answer_at_deadline(home: &dyn ExecutionHome, request: Uuid) -> Result<HumanRequest> {
+async fn answer_at_deadline(
+	outside: &mut aidash_application::OutsideTx,
+	home: &dyn ExecutionHome,
+	request: Uuid,
+) -> Result<HumanRequest> {
 	match home
-		.close_human_request(request, answer_deadline_response())
+		.close_human_request(outside, request, answer_deadline_response())
 		.await
 	{
-		Err(Error::Conflict(_)) => home.human_request_by_id(request).await,
+		Err(Error::Conflict(_)) => home.human_request_by_id(outside, request).await,
 		closed => closed,
 	}
 }
@@ -7129,28 +7120,10 @@ async fn prepare_tool_result(
 				}),
 			)
 		}
-		ResultFitting::SkillText => {
-			let output =
-				timings::tool(tool.invoke(outside, run, call.arguments.clone(), "")).await?;
-			let cut = |chars| skill_read_result(&output, chars);
-			let size = fit_tool_result(context, call, "max_chars", budget, 1, cut, proposed)?;
-			(
-				"max_chars",
-				size.map(|chars| (chars, skill_read_result(&output, chars))),
-			)
-		}
 		ResultFitting::JournalText => {
 			let output =
 				timings::tool(tool.invoke(outside, run, call.arguments.clone(), "")).await?;
-			let result = |chars| {
-				let mut value = skill_read_result(&output, chars);
-				if value["deferred"] == true {
-					value["message"] = json!(
-						"No request budget remains for this Journal read. Continue on a later turn."
-					);
-				}
-				value
-			};
+			let result = |chars| journal_read_result(&output, chars);
 			let size = fit_tool_result(context, call, "max_chars", budget, 1, result, proposed)?;
 			("max_chars", size.map(|chars| (chars, result(chars))))
 		}
@@ -7255,7 +7228,10 @@ async fn resolve_model_input_media(
 	};
 	let has_human_media = environment
 		.store()
-		.run_message_has_media(&messages.iter().map(|(_, id)| *id).collect::<Vec<_>>())
+		.run_message_has_media(
+			outside,
+			&messages.iter().map(|(_, id)| *id).collect::<Vec<_>>(),
+		)
 		.await?;
 	let human = if !has_human_media {
 		HumanMediaBatch {
@@ -7374,8 +7350,8 @@ async fn invoke_sequential(
 						// Freeze this unsent call behind the change, then recheck authority.
 						guard.release().await?;
 						visibility.suspend().await?;
-						let resumed = visibility.resume().await;
-						guard.resume().await?;
+						let resumed = visibility.resume(outside).await;
+						guard.resume(outside).await?;
 						resumed?;
 						continue;
 					}
@@ -7436,11 +7412,11 @@ async fn invoke_sequential(
 		|| contract.is_web_request()
 		|| pod_file_call(run, &contract.identity, &call.arguments)
 	{
-		visibility.resume_in_flight().await
+		visibility.resume_in_flight(outside).await
 	} else {
-		visibility.resume().await
+		visibility.resume(outside).await
 	};
-	let guard_resumed = guard.resume().await;
+	let guard_resumed = guard.resume(outside).await;
 	if let Some(hold) = in_flight {
 		hold.release().await;
 	}
@@ -7559,18 +7535,13 @@ fn page_reading(run: &Run, identity: &ToolIdentity) -> bool {
 }
 
 /// The pinned snapshot of a `deferred@1` Run, read from its Agent definition;
-/// `None` with legacy Exposure or without a Binding snapshot.
+/// `None` without a Binding snapshot.
 fn deferred_exposure(run: &Run) -> Result<Option<&BindingSnapshot>> {
 	let Some(snapshot) = run.context.binding_snapshot.as_deref() else {
 		return Ok(None);
 	};
-	let agent = snapshot
-		.definitions
-		.iter()
-		.find(|definition| definition.identity == snapshot.agent)
-		.ok_or_else(|| Error::Invalid("snapshot lacks its Agent definition".into()))?;
-	let policy = AgentBindings::from_stored(agent.definition.config.clone())?.exposure_policy();
-	Ok(policy.is_deferred().then_some(snapshot))
+	let _ = exposure::ExposurePolicy::of_snapshot(snapshot)?;
+	Ok(Some(snapshot))
 }
 /// Discoverable capabilities over the specifications dispatch advertises.
 async fn exposure_catalog(
@@ -8271,4 +8242,35 @@ fn run_model_config(run: &Run, config: serde_json::Value) -> Result<ModelConfig>
 		model.reasoning_effort = Some(effort);
 	}
 	Ok(model)
+}
+
+/// The Home can commit a different terminal disposition while the request is in flight.
+fn apply_terminal_delivery(run: &mut Run, status: TaskStatus) -> Result<RunEventKind> {
+	if run.state.failure_delivery() {
+		let transition = aidash_domain::run_state::next(
+			RunSlot::from_run(run),
+			RunEvent::FinishFailureDelivery(Ok(status)),
+			run.updated_at,
+		)?;
+		transition.slot.apply_to_run(run);
+		return Ok(transition.effects.event_kind);
+	}
+	run.recovery.lease_recoveries = 0;
+	run.causes.current_wait = None;
+	match status {
+		TaskStatus::Completed => {
+			run.causes.terminal_cause = None;
+			run.state = RunState::Completed(TerminalState {});
+			Ok(RunEventKind::Completed)
+		}
+		TaskStatus::Failed => {
+			run.state = RunState::Failed(TerminalState {});
+			Ok(RunEventKind::Failed)
+		}
+		TaskStatus::Cancelled | TaskStatus::Abandoned => {
+			run.state = RunState::Cancelled(TerminalState {});
+			Ok(RunEventKind::Cancelled)
+		}
+		_ => Err(Error::Conflict("Home has not settled the Task".into())),
+	}
 }

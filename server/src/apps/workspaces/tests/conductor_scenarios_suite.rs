@@ -28,10 +28,13 @@ async fn dashboard_state_hides_a_private_card_and_its_root(
 		state_fixture::bootstrap_unassigned(&runtime, &app, "http://localhost:1", false, false)
 			.await;
 	state_fixture::replace_policy(&runtime.store, "acme", json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"all","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).await;
-	let Actor::Subject(identity) = (Authorization {
-		pool: runtime.store.pool.clone(),
+	let Actor::Subject(identity) = aidash_server::database::test_root(async |outside| {
+		(Authorization {
+			pool: runtime.store.pool.clone(),
+		})
+		.authenticate(outside, &token)
+		.await
 	})
-	.authenticate(&token)
 	.await
 	.unwrap() else {
 		panic!("expected subject");

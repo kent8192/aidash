@@ -595,11 +595,14 @@ pub enum StepObservation {
 		ending_cause: TerminalCause,
 		detail: String,
 	},
-	/// A retry of an already-entered FailureDelivery wait failed.
-	FailureDeliveryRetried {
-		wake_at: DateTime<Utc>,
-		error: String,
-	},
+}
+
+/// Refusals spend the saved outcome's budget. Transport outages never spend
+/// or reset that budget, even if delivery moves between worker paths.
+#[derive(Debug, Clone)]
+pub enum DeliveryFailure {
+	Transient(String),
+	Refused(String),
 }
 
 /// Typed events accepted by [`next`].
@@ -630,11 +633,7 @@ pub enum RunEvent {
 		terminal_cause: Option<TerminalCause>,
 	},
 	/// Complete or retry Failure Delivery.
-	FinishFailureDelivery {
-		delivered_status: Option<crate::TaskStatus>,
-		retry_at: Option<DateTime<Utc>>,
-		error: Option<String>,
-	},
+	FinishFailureDelivery(std::result::Result<crate::TaskStatus, DeliveryFailure>),
 	/// Restore a Run from `WaitingState::Outage` to its saved `ResumeState`.
 	OutageWake,
 	/// Suspend the Run in a Task Wait (`WaitingState::TaskWait`). The only way
@@ -720,11 +719,7 @@ pub fn next(mut slot: RunSlot, event: RunEvent, now: DateTime<Utc>) -> Result<Ru
 			failed,
 			terminal_cause,
 		} => apply_complete_settle(slot, request_id, failed, terminal_cause),
-		RunEvent::FinishFailureDelivery {
-			delivered_status,
-			retry_at,
-			error,
-		} => apply_finish_failure_delivery(slot, delivered_status, retry_at, error, now),
+		RunEvent::FinishFailureDelivery(result) => apply_finish_failure_delivery(slot, result, now),
 		RunEvent::OutageWake => {
 			ensure_non_terminal(&slot)?;
 			let RunState::Waiting(wait) = &slot.state else {
@@ -1297,26 +1292,6 @@ fn apply_observation(
 			apply_clearing_and_effects(&mut slot, &mut effects);
 			Ok(RunTransition { slot, effects })
 		}
-		StepObservation::FailureDeliveryRetried { wake_at, error } => {
-			let RunState::Waiting(wait) = &mut slot.state else {
-				return Err(Error::Conflict("expected FailureDelivery wait".into()));
-			};
-			let WaitingState::FailureDelivery {
-				wake_at: next_wake,
-				last_delivery_error,
-				..
-			} = wait.as_mut()
-			else {
-				return Err(Error::Conflict("expected FailureDelivery wait".into()));
-			};
-			*next_wake = wake_at;
-			*last_delivery_error = Some(error.clone());
-			slot.causes
-				.wait(WaitKind::Delivery, error, Some(TransientError::Delivery));
-			let mut effects = RunEffects::base(RunEventKind::FailurePending);
-			apply_clearing_and_effects(&mut slot, &mut effects);
-			Ok(RunTransition { slot, effects })
-		}
 	}
 }
 
@@ -1559,60 +1534,99 @@ fn apply_complete_settle(
 
 fn apply_finish_failure_delivery(
 	mut slot: RunSlot,
-	delivered_status: Option<crate::TaskStatus>,
-	retry_at: Option<DateTime<Utc>>,
-	error: Option<String>,
+	result: std::result::Result<crate::TaskStatus, DeliveryFailure>,
 	now: DateTime<Utc>,
 ) -> Result<RunTransition> {
-	let RunState::Waiting(wait) = &slot.state else {
-		return Err(Error::Conflict("expected FailureDelivery wait".into()));
-	};
-	let WaitingState::FailureDelivery { target, .. } = wait.as_ref() else {
-		return Err(Error::Conflict("expected FailureDelivery wait".into()));
-	};
-	let target = *target;
-	let event_kind = match delivered_status {
-		Some(status) => match status {
-			crate::TaskStatus::Completed => {
-				slot.state = RunState::Completed(TerminalState {});
-				slot.causes.current_wait = None;
-				RunEventKind::Completed
-			}
-			crate::TaskStatus::Failed => {
-				slot.state = RunState::Failed(TerminalState {});
-				slot.causes.current_wait = None;
-				RunEventKind::Failed
-			}
-			crate::TaskStatus::Cancelled | crate::TaskStatus::Abandoned => {
-				slot.state = RunState::Cancelled(TerminalState {});
-				slot.causes.current_wait = None;
-				RunEventKind::Cancelled
-			}
-			_ => {
-				return Err(Error::Invalid(
-					"terminal delivery returned an executable task".into(),
-				));
-			}
-		},
-		None => {
-			let detail = error.unwrap_or_else(|| "failure delivery failed".into());
-			slot.state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+	let status = match result {
+		Ok(status) => status,
+		Err(failure) => {
+			let RunState::Waiting(wait) = &mut slot.state else {
+				return Err(Error::Conflict("expected FailureDelivery wait".into()));
+			};
+			let WaitingState::FailureDelivery {
 				target,
-				wake_at: retry_at.unwrap_or_else(|| now + chrono::Duration::seconds(5)),
-				last_delivery_error: Some(detail.clone()),
-			}));
-			slot.causes
-				.wait(WaitKind::Delivery, detail, Some(TransientError::Delivery));
-			RunEventKind::FailurePending
+				wake_at,
+				last_delivery_error,
+			} = wait.as_mut()
+			else {
+				return Err(Error::Conflict("expected FailureDelivery wait".into()));
+			};
+			let (message, transient, blocked) = match failure {
+				DeliveryFailure::Transient(error) => (error, Some(TransientError::Delivery), false),
+				DeliveryFailure::Refused(error) => {
+					// One immutable delivery per Run. Do not key on changing
+					// diagnostics, worker generations or unrelated Card traffic.
+					let count = slot.recovery.record_agent_refusal(
+						"failure_delivery",
+						&serde_json::json!(target),
+						"refused",
+					);
+					(error, None, count >= 3)
+				}
+			};
+			let detail: String = message.chars().take(512).collect();
+			*last_delivery_error = Some(detail.clone());
+			*wake_at = now + chrono::Duration::seconds(5);
+			if blocked && slot.control == RunControl::Active {
+				*wake_at = now;
+				slot.causes.wait(
+					WaitKind::Person,
+					format!(
+						"Failure delivery was refused three times. Check the Home Task and current team assignment, then Resume to deliver the saved outcome. {detail}"
+					),
+					None,
+				);
+				return apply_repeat_pause(slot);
+			}
+			// Cancellation cannot be resumed. Leave a slow Home reconciliation
+			// timer so a late acknowledgement can still settle this Run.
+			if blocked && slot.control == RunControl::Cancelled {
+				*wake_at = now + chrono::Duration::hours(1);
+				slot.causes.wait(
+					WaitKind::Delivery,
+					format!("Failure delivery blocked. Check the Home Task and team assignment. Rechecking hourly. {detail}"),
+					None,
+				);
+			} else if slot.control != RunControl::Paused {
+				slot.causes.wait(WaitKind::Delivery, detail, transient);
+			}
+			let mut effects = RunEffects::base(RunEventKind::FailurePending);
+			apply_clearing_and_effects(&mut slot, &mut effects);
+			return Ok(RunTransition { slot, effects });
 		}
 	};
+	if !slot.state.failure_delivery() {
+		return Err(Error::Conflict("expected FailureDelivery wait".into()));
+	}
+	let event_kind = match status {
+		crate::TaskStatus::Completed => {
+			slot.causes.terminal_cause = None;
+			slot.state = RunState::Completed(TerminalState {});
+			slot.causes.current_wait = None;
+			RunEventKind::Completed
+		}
+		crate::TaskStatus::Failed => {
+			slot.state = RunState::Failed(TerminalState {});
+			slot.causes.current_wait = None;
+			RunEventKind::Failed
+		}
+		crate::TaskStatus::Cancelled | crate::TaskStatus::Abandoned => {
+			slot.state = RunState::Cancelled(TerminalState {});
+			slot.causes.current_wait = None;
+			RunEventKind::Cancelled
+		}
+		_ => {
+			return Err(Error::Invalid(
+				"terminal delivery returned an executable task".into(),
+			));
+		}
+	};
+	slot.recovery.repeated_refusal = None;
 	let mut effects = RunEffects::base(event_kind);
 	apply_clearing_and_effects(&mut slot, &mut effects);
-	if slot.state.phase().is_terminal() {
-		let (intervention, handoffs) =
-			intervention_transition(&mut slot, intervention::Recovery::Automatic, String::new());
-		effects.intervention = intervention;
-		effects.card_handoffs.extend(handoffs);
-	}
+	let (intervention, handoffs) =
+		intervention_transition(&mut slot, intervention::Recovery::Automatic, String::new());
+	effects.intervention = intervention;
+	effects.card_handoffs.extend(handoffs);
 	Ok(RunTransition { slot, effects })
 }

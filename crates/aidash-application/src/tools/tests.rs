@@ -62,6 +62,7 @@ impl ToolOperations for Operations {
 
 	async fn memory_amend(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &str,
 		edit: &aidash_domain::memory::edit::Amend,
 	) -> Result<Value> {
@@ -82,6 +83,7 @@ impl ToolOperations for Operations {
 	}
 	async fn journal(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: Option<Uuid>,
 		range: Option<(u64, u64)>,
 	) -> Result<Vec<aidash_domain::context::journal_export::JournalLine>> {
@@ -126,6 +128,7 @@ impl ToolOperations for Operations {
 	}
 	async fn connection_call(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		call: &aidash_domain::identity::commands::connections::ConnectionCall,
 	) -> Result<Option<Value>> {
 		if let Some(result) = &self.proxy {
@@ -140,7 +143,7 @@ impl ToolOperations for Operations {
 		}
 	}
 
-	async fn connection_person(&self) -> Result<bool> {
+	async fn connection_person(&self, _outside: &mut crate::OutsideTx) -> Result<bool> {
 		Ok(self.person)
 	}
 
@@ -193,7 +196,13 @@ impl ToolOperations for Operations {
 	) -> Result<Value> {
 		panic!("unexpected tool effect: assign")
 	}
-	async fn set_child_goal(&self, key: &str, id: Uuid, goal: &str) -> Result<()> {
+	async fn set_child_goal(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		key: &str,
+		id: Uuid,
+		goal: &str,
+	) -> Result<()> {
 		self.record("task.goal");
 		assert_eq!(id, self.task.id);
 		self.inputs
@@ -324,6 +333,7 @@ impl ToolOperations for Operations {
 	}
 	async fn memory_lookup(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		request: aidash_domain::memory::lookup::Lookup,
 		_ere: Option<aidash_domain::memory::ere::Ere>,
 	) -> Result<aidash_domain::memory::lookup::Data> {
@@ -337,7 +347,13 @@ impl ToolOperations for Operations {
 			_ => Err(Error::Invalid("private backend content".into())),
 		}
 	}
-	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
+	async fn human_request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		kind: &str,
+		prompt: &str,
+		key: &str,
+	) -> Result<HumanRequest> {
 		self.record("human.request");
 		self.inputs.lock().unwrap().push((
 			key.into(),
@@ -392,6 +408,7 @@ impl ToolOperations for Operations {
 	}
 	async fn connection(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		resource: &str,
 		_call: SecretCall,
 		_key: &str,
@@ -415,6 +432,7 @@ impl ToolOperations for Operations {
 
 	async fn tenant_secret(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		name: &str,
 		endpoint: &str,
 		call: SecretCall,
@@ -1734,106 +1752,6 @@ async fn a_grant_revoked_between_two_steps_reports_the_step_that_was_kept(
 	let inputs = fixture.operations.inputs.lock().unwrap();
 	assert_eq!(inputs.len(), 2, "{inputs:?}");
 	assert_eq!(inputs[0].0, inputs[1].0);
-}
-
-#[rstest]
-#[tokio::test]
-async fn unregistered_skill_is_rejected_before_its_contents_are_read(fixture: Fixture) {
-	// Arrange
-	let tool = builtins().remove("skill_read").unwrap();
-	// Act
-	let result = invoke_builtin(
-		&tool,
-		&ToolContext {
-			operations: &fixture.operations,
-			run: &fixture.run,
-		},
-		json!({"skill":{"id":"skill","version":"1.0.0"},"path":"SKILL.md"}),
-		"read-key",
-	)
-	.await;
-	// Assert
-	assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
-	assert_eq!(
-		*fixture.operations.calls.lock().unwrap(),
-		["skills.authorize"]
-	);
-}
-#[rstest]
-#[tokio::test]
-async fn authorized_skill_chunks_use_scalar_offsets(mut fixture: Fixture) {
-	// Arrange
-	fixture.operations.skills.push(EntityRef {
-		id: "skill".into(),
-		version: "1.0.0".into(),
-	});
-	let tool = builtins().remove("skill_read").unwrap();
-	// Act
-	let output = invoke_builtin(
-		&tool,
-		&ToolContext {
-			operations: &fixture.operations,
-			run: &fixture.run,
-		},
-		json!({"skill":{"id":"skill","version":"1.0.0"},"path":"SKILL.md","offset":1,"max_chars":1}),
-		"read-key",
-	)
-	.await
-	.unwrap();
-	// Assert
-	assert_eq!(
-		*fixture.operations.calls.lock().unwrap(),
-		["skills.authorize", "skills.read"]
-	);
-	assert_eq!(
-		output,
-		json!({"path":"SKILL.md","text":"a","encoding":"utf8","offset":1,"total_chars":3,"next_offset":2})
-	);
-}
-
-#[rstest]
-#[case("abc")]
-#[case("日本語")]
-#[case("A😀B")]
-#[case("e\u{301}界")]
-#[tokio::test]
-async fn legacy_skill_pages_reconstruct_with_scalar_positions(
-	mut fixture: Fixture,
-	#[case] text: &str,
-) {
-	let reference = EntityRef {
-		id: "skill".into(),
-		version: "1.0.0".into(),
-	};
-	fixture.operations.skills.push(reference.clone());
-	fixture.operations.skill_text = text.into();
-	let tool = builtins().remove("skill_read").unwrap();
-	let mut offset = 0;
-	let mut combined = String::new();
-	loop {
-		let output = invoke_builtin(
-			&tool,
-			&ToolContext {
-				operations: &fixture.operations,
-				run: &fixture.run,
-			},
-			json!({"skill":reference,"path":"SKILL.md","offset":offset,"max_chars":1}),
-			"read",
-		)
-		.await
-		.unwrap();
-		assert_eq!(output["offset"], offset);
-		assert_eq!(output["total_chars"], text.chars().count());
-		let chunk = output["text"].as_str().unwrap();
-		assert_eq!(chunk.chars().count(), 1);
-		combined.push_str(chunk);
-		let Some(next) = output["next_offset"].as_u64() else {
-			break;
-		};
-		assert_eq!(next as usize, offset + 1);
-		offset = next as usize;
-	}
-	assert_eq!(combined, text);
 }
 
 fn secret_tool(secret: Option<&str>) -> Plugin {
