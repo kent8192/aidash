@@ -6225,14 +6225,14 @@ tx.as_mut(),
 		}
 		use aidash_domain::run_state::ResumeWait;
 		let causes = match resume.wait {
-			ResumeWait::Clear => Expr::cust("causes - 'current_wait'"),
+			ResumeWait::Clear => Expr::cust("causes - 'current_wait'").into(),
 			ResumeWait::Restore(wait) => SimpleExpr::CustomWithExpr(
 				"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".to_owned(),
 				vec![Expr::value(serde_json::to_value(wait)?).into()],
 			),
 			ResumeWait::Keep if control == RunControl::Paused => Expr::cust(
 				"CASE WHEN causes->'current_wait'->>'kind' = 'identity_status' THEN causes - 'current_wait' ELSE causes END",
-			),
+			).into(),
 			ResumeWait::Keep => Expr::col(Alias::new("causes")).into(),
 		};
 		// Control-plane updates are emitted by upgraded code and must remain
