@@ -62,7 +62,8 @@ pub(crate) struct ThreadInsert<'a> {
 }
 
 pub(crate) enum RunSave {
-	Step(aidash_domain::run_state::RunEventKind),
+	Standalone(aidash_domain::run_state::RunEventKind),
+	ExecutorStep(aidash_domain::run_state::RunEventKind),
 	LocalGoal {
 		revision: aidash_domain::goal::scope::GoalRevision,
 		prompt: Option<String>,
@@ -1656,9 +1657,10 @@ impl Store {
 				.await?
 			};
 		}
-		if let Some(parent) = input.parent_id {
-			// Completion takes the same row lock before testing its children.
-			let status = finalization::task(tx, parent).await?.status;
+		// Completion takes the same row lock before testing its children.
+		if let Some(parent) = input.parent_id
+			&& finalization::task(tx, parent).await?.status.is_terminal()
+		{
 			let replay: bool = {
 				let query_bind_1 = key;
 				crate::database::native::query_scalar(
@@ -1672,7 +1674,7 @@ impl Store {
 				.scalar_one(&mut **tx)
 				.await?
 			};
-			if status.is_terminal() && !replay {
+			if !replay {
 				return Err(Error::Conflict(
 					"cannot add a child to a terminal parent".into(),
 				));
@@ -4900,7 +4902,21 @@ impl Store {
 		worker: Uuid,
 		kind: aidash_domain::run_state::RunEventKind,
 	) -> Result<Run> {
-		self.save_step(scope, run, worker, RunSave::Step(kind))
+		self.save_step(scope, run, worker, RunSave::Standalone(kind))
+			.await?
+			.ok_or_else(|| Error::Internal("Unconditional Run save was skipped".into()))
+	}
+
+	/// Executor::advance closes sessions after a successful terminal step. Never
+	/// schedule a second close from the worker's uncommitted in-memory phase.
+	pub(crate) async fn save_step_run(
+		&self,
+		scope: &TenancyScope,
+		run: &Run,
+		worker: Uuid,
+		kind: aidash_domain::run_state::RunEventKind,
+	) -> Result<Run> {
+		self.save_step(scope, run, worker, RunSave::ExecutorStep(kind))
 			.await?
 			.ok_or_else(|| Error::Internal("Unconditional Run save was skipped".into()))
 	}
@@ -4912,7 +4928,7 @@ impl Store {
 		save: RunSave,
 	) -> Result<Option<aidash_domain::run_state::RunEventKind>> {
 		match save {
-			RunSave::Step(kind) => Ok(Some(kind)),
+			RunSave::Standalone(kind) | RunSave::ExecutorStep(kind) => Ok(Some(kind)),
 			RunSave::LocalGoal { revision, prompt } => {
 				use crate::apps::workspaces::repositories::goals;
 				if !run.is_local(self.deployment.as_str()) {
@@ -4974,6 +4990,7 @@ impl Store {
 		worker: Uuid,
 		save: RunSave,
 	) -> Result<Option<Run>> {
+		let close_sessions_after_commit = !matches!(&save, RunSave::ExecutorStep(_));
 		let store = self.clone();
 		let scope = scope.clone();
 		let mut run_cloned = run.clone();
@@ -5024,6 +5041,9 @@ impl Store {
 			super::placement::recovered(wait);
 		}
 		crate::apps::execution::repositories::inference::record_interruptions(&closed);
+		if close_sessions_after_commit && saved.phase().is_terminal() {
+			self.close_plugin_sessions_soon(saved.id);
+		}
 		crate::apps::knowledge::repositories::engine_jobs::closing::scheduled_after_terminal(
 			self, &saved,
 		);
@@ -5096,6 +5116,9 @@ impl Store {
 			super::placement::recovered(wait);
 		}
 		crate::apps::execution::repositories::inference::record_interruptions(&closed);
+		if saved.phase().is_terminal() {
+			self.close_plugin_sessions_soon(saved.id);
+		}
 		crate::apps::knowledge::repositories::engine_jobs::closing::scheduled_after_terminal(
 			self, &saved,
 		);
@@ -5621,18 +5644,15 @@ impl Store {
 			}
 			EventPayload::None => {}
 		}
-		if effects.close_terminal_resources {
-			if effects.cancel_subnodes {
-				self.subnode_control_in(
-					tx,
-					saved.id,
-					RunControlAction::Cancel,
-					ControlSource::System,
-					Some("creator_cancelled"),
-				)
-				.await?;
-			}
-			self.close_plugin_sessions_soon(saved.id);
+		if effects.close_terminal_resources && effects.cancel_subnodes {
+			self.subnode_control_in(
+				tx,
+				saved.id,
+				RunControlAction::Cancel,
+				ControlSource::System,
+				Some("creator_cancelled"),
+			)
+			.await?;
 		}
 		self.run_event(
 			tx,
@@ -6062,27 +6082,31 @@ tx.as_mut(),
 		Ok(())
 	}
 
+	/// Call only after releasing the step lease or committing the control write.
+	/// Export browser state first (ADR 0164). The stdio stop ends every MCP
+	/// session for the Run, including the browser supervisor.
+	pub(crate) async fn close_run_sessions(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: Uuid,
+	) {
+		use aidash_application::ports::tools::PluginSessions;
+		self.browser_sessions.close(outside, run).await;
+		self.plugin_sessions.close(outside, run).await;
+		self.stdio_sessions.close(outside, run).await;
+	}
+
 	/// Ends the Run's MCP sessions with its plugin servers without making the caller wait for
 	/// them. A Run that pauses, fails, expires or is cancelled may not reach the harness's close, and
 	/// a session closed too early reopens on the next call.
 	fn close_plugin_sessions_soon(&self, run: Uuid) {
-		let sessions = self.plugin_sessions.clone();
-		let stdio = self.stdio_sessions.clone();
-		let browser = self.browser_sessions.clone();
+		let store = self.clone();
 		let _ = crate::database::provider_io::spawn_detached_under(
 			self.run_drains.service_slot("plugin_session_close"),
 			async move {
 				let _ = crate::database::provider_io::try_isolated_root(move |outside| {
 					Box::pin(async move {
-						// The browser first: the stdio close stops every Runner MCP session, the browser's too.
-						browser.close(outside, run).await;
-						aidash_application::ports::tools::PluginSessions::close(
-							sessions.as_ref(),
-							outside,
-							run,
-						)
-						.await;
-						stdio.close(outside, run).await;
+						store.close_run_sessions(outside, run).await;
 					})
 				})
 				.await;
@@ -7487,15 +7511,15 @@ tx.as_mut(),
 		input: &Value,
 		replay_safe: bool,
 	) -> Result<(Invocation, bool)> {
-		let created = {
+		let inserted: Option<Invocation> = {
 			let query_bind_1 = key;
 			let query_bind_2 = run.id;
 			let query_bind_3 = tool;
 			let query_bind_4 = input;
 			let query_bind_5 = replay_safe;
-			crate::database::native::query(&format!(
-				"{} ON CONFLICT DO NOTHING",
-				reinhardt::query::Query::insert()
+			crate::database::native::query_as(
+				// orm-query-exception: Return the row only when the idempotency key is new.
+				&reinhardt::query::Query::insert()
 					.into_table(reinhardt::query::Alias::new("invocations"))
 					.columns([
 						reinhardt::query::Alias::new("idempotency_key"),
@@ -7510,43 +7534,47 @@ tx.as_mut(),
 						reinhardt::query::Query::select()
 							.expr(SimpleExpr::CustomWithExpr(
 								"(?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()]
+								vec![Expr::value(query_bind_1.to_owned()).into()],
 							))
 							.expr(SimpleExpr::CustomWithExpr(
 								"(?)".to_owned(),
-								vec![Expr::value(query_bind_2.to_owned()).into()]
+								vec![Expr::value(query_bind_2.to_owned()).into()],
 							))
 							.expr(SimpleExpr::CustomWithExpr(
 								"(?)".to_owned(),
-								vec![Expr::value(query_bind_3.to_owned()).into()]
+								vec![Expr::value(query_bind_3.to_owned()).into()],
 							))
 							.expr(SimpleExpr::CustomWithExpr(
 								"(?)".to_owned(),
-								vec![Expr::value(query_bind_4.to_owned()).into()]
+								vec![Expr::value(query_bind_4.to_owned()).into()],
 							))
 							.expr(reinhardt::query::Expr::cust("'STARTED'"))
 							.expr(SimpleExpr::CustomWithExpr(
 								"(?)".to_owned(),
-								vec![Expr::value(query_bind_5.to_owned()).into()]
+								vec![Expr::value(query_bind_5.to_owned()).into()],
 							))
 							.expr(crate::database::scope::tenant_of(
 								"task_executions",
 								"id",
-								run.id
+								run.id,
 							))
-							.to_owned()
+							.to_owned(),
 					)
-					.to_owned()
-					.to_string(reinhardt::query::PostgresQueryBuilder)
-			))
-			.execute(&mut *tx)
+					.on_conflict(OnConflict::new().do_nothing())
+					.returning_all()
+					.to_string(reinhardt::query::PostgresQueryBuilder),
+			)
+			.fetch_optional(&mut *tx)
 			.await?
-		}
-		.rows_affected()
-			== 1;
-		let mut invocation: Invocation = {
+		};
+		let created = inserted.is_some();
+		let mut invocation = if let Some(row) = inserted {
+			row
+		} else {
+			// A concurrent winner may only be visible to a new statement.
 			let query_bind_1 = key;
 			crate::database::native::query_as(
+				// orm-query-exception: Read the journal entry on the caller's native transaction.
 				&reinhardt::query::Query::select()
 					.expr(reinhardt::query::SimpleExpr::from(
 						reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),

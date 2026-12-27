@@ -234,7 +234,7 @@ fn rebuild_from_context(
 	else {
 		return Ok(None);
 	};
-	let Ok(bindings) = serde_json::from_value::<aidash_domain::registry::bindings::AgentBindings>(
+	let Ok(bindings) = aidash_domain::registry::bindings::AgentBindings::from_stored(
 		agent.definition.config.clone(),
 	) else {
 		return Ok(None);

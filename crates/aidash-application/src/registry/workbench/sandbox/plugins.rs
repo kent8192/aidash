@@ -14,7 +14,8 @@ use uuid::Uuid;
 /// The Agent definition a draft holds, when it parses and takes in a plugin with a remote server.
 /// A draft that does not parse is for admission to refuse.
 pub(super) fn remote_plugins(draft: &Draft) -> Option<AgentBindings> {
-	let agent: AgentBindings = serde_json::from_value(draft.entry.get("config")?.clone()).ok()?;
+	let agent: AgentBindings =
+		AgentBindings::from_stored(draft.entry.get("config")?.clone()).ok()?;
 	agent
 		.agent_plugins
 		.iter()

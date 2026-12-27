@@ -1576,9 +1576,7 @@ async fn a_conducted_author_can_read_its_bound_skill_asset(
 		"target":{"registry_deployment":f.config.deployment,"id":"author-guide","version":"1.0.0"},
 		"narrow":{}
 	}]);
-	author.config["exposure"] = json!({
-		"version":"deferred@1","metadata_bytes":12288,"schema_bytes":12288,"skill_bytes":12288
-	});
+	author.config["exposure"] = json!({"version":"deferred@1"});
 	let skill = |id: &str, name: &str| {
 		json!({
 			"id":id,"version":"1.0.0","kind":"skill","name":{"en":name},
@@ -2211,7 +2209,8 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	)
 	.await;
 	assert_eq!(status, 200, "{accepted}");
-	if with_input || host_return {
+	// Reading and deciding a delivery call back into the Home as the mapped subject.
+	if with_input || host_return || via_queue {
 		let credentials = common::issued_credential(&a.store, "acme", "alice").await;
 		let (status, mapping) = common::set_peer_mapping(
 			&a,
@@ -2321,7 +2320,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		}
 	};
 	let child = received.task_id;
-	if via_queue {
+	let via_queue_delivery = if via_queue {
 		let source_task = a.store.task(&TEST_FIXTURE, child).await.unwrap();
 		assert!(
 			source_task
@@ -2354,7 +2353,10 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				.is_some_and(|wave| !wave.is_empty()),
 			"{queue}"
 		);
-	}
+		Some(delivery)
+	} else {
+		None
+	};
 	let asker_id = if by_member {
 		let runs = a.store.runs(&TEST_FIXTURE).await.unwrap();
 		runs.iter()
@@ -2598,8 +2600,42 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		assert_eq!(replaced["revision"], 3, "{replaced}");
 		return;
 	}
+	// A received Conductor must use its receiver authority and publish only
+	// to the receiving Card, even when a response also calls a tool.
+	let interim = "Reviewing the local receipts.";
+	let unguarded =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::federation::Home::new(b.clone(), received.clone())
+				.response_message(outside, Uuid::new_v4(), 0, "unguarded", interim)
+				.await
+		}))
+		.await;
+	assert!(
+		matches!(
+			unguarded,
+			Err(aidash_server::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted
+			))
+		),
+		"{unguarded:?}"
+	);
+	let mut check = call("topology_check", json!({"document":doc(&an).to_string()}));
+	check["content"] = json!(interim);
+	if let Some(delivery) = via_queue_delivery {
+		receiver_responses.lock().unwrap().extend([
+			call(
+				"capability_describe",
+				json!({"alias":"queue_delivery_read"}),
+			),
+			call("queue_delivery_read", json!({"delivery_ref":delivery})),
+			call(
+				"queue_delivery_decide",
+				json!({"delivery_ref":delivery,"expected_version":0,"decision":"accept"}),
+			),
+		]);
+	}
 	receiver_responses.lock().unwrap().extend([
-		call("topology_check", json!({"document":doc(&an).to_string()})),
+		check,
 		call(
 			"human_request",
 			json!({"kind":"QUESTION","prompt":"Which currency applies?"}),
@@ -2609,7 +2645,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		federation: b.clone(),
 	};
 	let mut asked = false;
-	for _ in 0..30 {
+	for _ in 0..50 {
 		let run = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
 		// The run is created waiting for its admission; only a wait after the
 		// receiving Conductor has taken a model step is the question wait.
@@ -2620,6 +2656,25 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		assert!(worker.worker_once().await.unwrap(), "{:?}", run.state);
 	}
 	assert!(asked);
+	let published: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+		"SELECT thread_id, run_id, idempotency_key FROM messages WHERE content = $1",
+	)
+	.bind(interim)
+	.fetch_all(b.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(published.len(), 1, "{published:?}");
+	assert_eq!(published[0].0.to_string(), thread);
+	assert_eq!(published[0].1, run_id);
+	assert!(
+		published[0].2.starts_with(&format!("{run_id}:")) && published[0].2.ends_with(":output")
+	);
+	let leaked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE content = $1")
+		.bind(interim)
+		.fetch_one(a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(leaked, 0, "interim text is private to the receiving Card");
 	let (status, history) = common::get(&aa, &scenario.token, &history_path).await;
 	assert_eq!(status, 200, "{history}");
 	let frames = history["events"].as_array().unwrap();
@@ -2679,6 +2734,63 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				.to_string()
 				.contains("task.goal")
 		);
+		let first_tools: std::collections::BTreeMap<&str, &Value> = first["tools"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.filter_map(|tool| {
+				tool["function"]["name"]
+					.as_str()
+					.map(|name| (name, &tool["function"]))
+			})
+			.collect();
+		assert_eq!(
+			first_tools.contains_key("queue_delivery_read"),
+			via_queue,
+			"remote Conductor delivery tool exposure parity: {first_tools:?}"
+		);
+		assert_eq!(
+			first_tools.contains_key("queue_delivery_decide"),
+			via_queue,
+			"remote Conductor delivery tool exposure parity: {first_tools:?}"
+		);
+		if via_queue {
+			let run_after = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+			let durable = serde_json::to_value(&run_after.context).unwrap();
+			let history = durable["history"].as_array().unwrap();
+			let receipt_for = |tool_name: &str| {
+				history
+					.iter()
+					.map(|entry| entry.get("event").unwrap_or(entry))
+					.find(|event| event["kind"] == "tool" && event["call"]["name"] == tool_name)
+					.map(|event| common::tool_receipt(&event["result"]))
+					.unwrap_or_else(|| panic!("missing receipt for {tool_name}: {history:?}"))
+			};
+			// The peer executor pins Legacy exposure. Discovery is deferred-only,
+			// so the receiver answers the probe like any missing tool (ADR 0139).
+			assert_eq!(run_after.agent_version, conductor::TOPOLOGY_VERSION);
+			assert!(!first_tools.contains_key("capability_describe"));
+			let described = receipt_for("capability_describe");
+			assert_eq!(described["status"], "rejected", "{described}");
+			assert_eq!(described["error"]["code"], "tool_unavailable");
+			assert_eq!(described["error"]["may_have_run"], false);
+
+			let builtins = aidash_application::tools::builtins();
+			for name in ["queue_delivery_read", "queue_delivery_decide"] {
+				let expected = aidash_application::tools::narrow_team_specification(
+					builtins[name].specification(),
+					None,
+				);
+				assert_eq!(
+					first_tools[name]["parameters"], expected.parameters,
+					"{name}"
+				);
+			}
+			let read = receipt_for("queue_delivery_read");
+			assert!(read.get("error").is_none(), "{read}");
+			let decided = receipt_for("queue_delivery_decide");
+			assert!(decided.get("error").is_none(), "{decided}");
+		}
 	}
 	let inputs = a.store.run_inputs(&TEST_FIXTURE, asker_id).await.unwrap();
 	let question = inputs
@@ -5107,6 +5219,31 @@ async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
 		run.phase(),
 		RunPhase::Waiting,
 		"The Conductor stopped waiting for the Participant it still has at work"
+	);
+	let replies: Vec<String> = sqlx::query_scalar(
+		"SELECT idempotency_key FROM messages WHERE thread_id = $1 AND run_id = $2 AND content = $3",
+	)
+	.bind(scenario.thread)
+	.bind(run.id)
+	.bind("The team is still checking; dates are included.")
+	.fetch_all(scenario.runtime.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(replies.len(), 1, "{replies:?}");
+	assert!(replies[0].starts_with(&format!("{}:", run.id)) && replies[0].ends_with(":output"));
+	let inputs: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM authorization_run_inputs i JOIN messages m ON m.id = i.resource_id \
+		 WHERE i.run_id = $1 AND i.resource_kind = 'message' AND m.thread_id = $2 AND m.content = $3",
+	)
+	.bind(run.id)
+	.bind(scenario.thread)
+	.bind("Please also check the dates.")
+	.fetch_one(scenario.runtime.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		inputs, 1,
+		"the reply must depend on the waking human message"
 	);
 	let open = scenario
 		.runtime

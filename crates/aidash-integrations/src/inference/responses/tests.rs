@@ -2741,8 +2741,6 @@ fn in_history_request() -> ModelRequest {
 						parameters: json!({"type":"object"}),
 					}],
 					skills: vec![],
-					withdrawn: vec![],
-					available_again: vec![],
 				},
 			},
 		],

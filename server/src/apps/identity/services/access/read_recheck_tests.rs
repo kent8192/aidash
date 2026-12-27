@@ -699,6 +699,60 @@ async fn the_statement_count_does_not_grow_with_the_reads(
 
 #[rstest]
 #[tokio::test]
+async fn publication_reads_the_producer_only_on_conflict(#[future] database: DatabaseFixture) {
+	use crate::apps::identity::services::run_inputs;
+	use aidash_domain::provenance::{Content, ContentKind};
+
+	let f = fixture(database.await, 0).await;
+	let first = finished_run(&f).await;
+	let later = finished_run(&f).await;
+	let other = private_fixture_thread(&f).await;
+	let message = Content::new(ContentKind::Message, Uuid::new_v4());
+	let scope = TenancyScope::tenant("acme").unwrap();
+	for (thread, producer, reads) in [
+		(f.thread, first, 0),
+		(f.thread, first, 1),
+		// Only the event stream is new. That must not make this Run the producer.
+		(other, later, 1),
+	] {
+		let mut tx = f.store.pool.begin(&scope).await.unwrap();
+		let ((), statements) = recorded(deliver(
+			&mut *tx,
+			thread,
+			"message",
+			message.id,
+			Some(producer),
+			f.run,
+		))
+		.await;
+		assert_eq!(
+			statements
+				.iter()
+				.filter(|sql| sql.contains("SELECT") && sql.contains("authorization_publications"))
+				.count(),
+			reads,
+			"{statements:#?}"
+		);
+		tx.commit().await.unwrap();
+	}
+
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	let original = run_inputs::ledger(&mut *tx, first).await.unwrap();
+	let republisher = run_inputs::ledger(&mut *tx, later).await.unwrap();
+	let stream = Content::new(ContentKind::WorkspaceEvents, other);
+	assert!(original.outputs.contains(&message));
+	assert!(!republisher.outputs.contains(&message));
+	assert!(
+		run_inputs::published(&mut *tx, stream)
+			.await
+			.unwrap()
+			.is_some()
+	);
+	tx.commit().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_delivered_message_event_is_visible_but_an_unaddressed_one_is_not(
 	#[future] database: DatabaseFixture,
 ) {
@@ -4758,23 +4812,32 @@ async fn remote_post_reaches_only_the_task_origin_even_after_thread_admission(
 		.begin(&TenancyScope::tenant("acme").unwrap())
 		.await
 		.unwrap();
+	let attachments = [Uuid::new_v4(), Uuid::new_v4()];
 	let post = crate::store::RemotePost {
 		task: fx.task,
-		attachments: &[],
+		attachments: &attachments,
 	};
-	let (message, inserted) = fx
-		.store
-		.remote_message_in(
-			&mut tx,
-			fx.thread,
-			"peer",
-			"private reply",
-			"peer-reply",
-			post,
-		)
-		.await
-		.unwrap();
+	let (result, statements) = recorded(fx.store.remote_message_in(
+		&mut tx,
+		fx.thread,
+		"peer",
+		"private reply",
+		"peer-reply",
+		post,
+	))
+	.await;
+	let (message, inserted) = result.unwrap();
 	assert!(inserted);
+	// The live Thread lock is still required. Neither the Message nor its
+	// attachments should make another trip to read the Thread's Tenant.
+	assert_eq!(
+		statements
+			.iter()
+			.filter(|sql| sql.contains("threads") && !sql.contains("INSERT"))
+			.count(),
+		1,
+		"{statements:#?}"
+	);
 	run_inputs::admit(
 		&mut *tx,
 		fx.run,
@@ -4788,6 +4851,12 @@ async fn remote_post_reaches_only_the_task_origin_even_after_thread_admission(
 		recipients_of(&fx, "message", message.id).await,
 		vec![origin]
 	);
+	for attachment in attachments {
+		assert_eq!(
+			recipients_of(&fx, "attachment", attachment).await,
+			vec![origin]
+		);
+	}
 }
 
 /// The Task `task` was created by the Run `source`.

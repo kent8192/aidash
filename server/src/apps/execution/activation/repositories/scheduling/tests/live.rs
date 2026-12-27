@@ -1762,6 +1762,28 @@ async fn phase2_placement_admission_shares_lock_between_runs_and_commands_withou
 	)
 	.await;
 
+	// Discovery checks only the requested Run. The older command matters at admission.
+	let mut ro = store.pool.begin_read_only(&TEST_FIXTURE).await.unwrap();
+	let (due, statements) = crate::egress_tests::statements::recorded(placement::unlocked_turn(
+		&mut ro, run2, space, now,
+	))
+	.await;
+	assert!(due.unwrap());
+	assert_eq!(statements.len(), 1, "{statements:?}");
+	for (id, requested_space, at) in [
+		(run1, space, now),
+		(op_id, space, now),
+		(run2, Uuid::new_v4(), now),
+		(run2, space, later),
+	] {
+		assert!(
+			!placement::unlocked_turn(&mut ro, id, requested_space, at)
+				.await
+				.unwrap()
+		);
+	}
+	ro.rollback().await.unwrap();
+
 	// Younger Run must yield to the older unlocked prepared core_operation AND leave it unlocked.
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	assert!(
