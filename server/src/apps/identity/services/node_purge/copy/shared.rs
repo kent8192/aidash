@@ -19,7 +19,7 @@ pub(super) async fn subscribe(home: &Pool, tenant: &str) -> Result<()> {
 	tx.commit().await
 }
 
-const TENANT_SETTING_COLUMNS: [&str; 5] = [
+const TENANT_SETTING_COLUMNS: [&str; 6] = [
 	"label",
 	"credential_max_seconds",
 	"conductor_model",

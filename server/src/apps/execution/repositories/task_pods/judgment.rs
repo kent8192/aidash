@@ -122,7 +122,7 @@ async fn approve(
 	let metadata = judge.metadata();
 	let decision = Access::scoped_with_setup(
 		outside,
-		async || execution::access_for_run(store, &metadata, true),
+		async || execution::access_for_run(store, &metadata, true).await,
 		async |access| {
 			authorize(access, store, run).await?;
 			let mut scope = crate::bootstrap::approval_scope(Some(store), access);
@@ -326,7 +326,7 @@ pub(crate) async fn check(
 		let metadata = judge.metadata();
 		Access::scoped_with_setup(
 			outside,
-			async || execution::access_for_run(store, &metadata, true),
+			async || execution::access_for_run(store, &metadata, true).await,
 			async |access| recheck(access, store, run, &json!({"source":pin})).await,
 		)
 		.await?

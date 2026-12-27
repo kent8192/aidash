@@ -885,10 +885,10 @@ async fn input_target(
 				.add(Expr::col(pin("path")).equals(entry("path"))),
 		)
 		.and_where(Expr::col(entry("tenant")).eq(grant.tenant))
-		.and_where(Expr::col(entry("drive_id")).eq(drive.id))
+		.and_where(Expr::col(entry("drive_id")).eq(Expr::value(drive.id)))
 		.and_where(Expr::col(entry("path")).eq(path.to_owned()))
 		.and_where(Expr::col(entry("digest")).eq(digest.to_owned()))
-		.and_where(Expr::col(read("run_id")).eq(run.id))
+		.and_where(Expr::col(read("run_id")).eq(Expr::value(run.id)))
 		.and_where(Expr::col(pin("version")).eq(file.version))
 		.and_where(Expr::col(pin("prefix")).eq(false))
 		.and_where(Expr::col(entry("added_in_version")).lte(file.version))
@@ -974,8 +974,10 @@ async fn judge_target(
 				.eq(file.path.trim_matches('/').to_owned()),
 		)
 		.and_where(Expr::col((versions.clone(), Alias::new("version"))).eq(file.version))
-		.and_where(Expr::col((versions.clone(), Alias::new("task_id"))).eq(run.task_id))
-		.and_where(Expr::col((versions, Alias::new("run_id"))).eq(run.id))
+		.and_where(
+			Expr::col((versions.clone(), Alias::new("task_id"))).eq(Expr::value(run.task_id)),
+		)
+		.and_where(Expr::col((versions, Alias::new("run_id"))).eq(Expr::value(run.id)))
 		.limit(2)
 		.to_string(PostgresQueryBuilder);
 	let rows = crate::database::native::query(&sql)
@@ -1189,7 +1191,7 @@ pub(crate) async fn judge_file(
 		let metadata = judge.metadata();
 		Access::scoped_with_setup(
 			outside,
-			async || crate::authorization::execution::access_for_run(store, &metadata, true),
+			async || crate::authorization::execution::access_for_run(store, &metadata, true).await,
 			async |access| judge_target(access, store, run, file).await,
 		)
 		.await?

@@ -269,7 +269,7 @@ async fn lookup(
 	let metadata = creator.metadata();
 	let observation = Access::scoped_with_setup(
 		outside,
-		async || crate::authorization::execution::access_for_run(&f.store, &metadata, true),
+		async || crate::authorization::execution::access_for_run(&f.store, &metadata, true).await,
 		async |access| {
 			let current = super::super::super::saved(access, c.root)
 				.await?
@@ -402,7 +402,9 @@ pub(super) async fn resume(
 		let metadata = creator.metadata();
 		let held = Access::scoped_with_setup(
 			outside,
-			async || crate::authorization::execution::access_for_run(&f.store, &metadata, true),
+			async || {
+				crate::authorization::execution::access_for_run(&f.store, &metadata, true).await
+			},
 			async |access| {
 				let Some(mut saved) = lock_and_load_state(access, c.root, false).await? else {
 					return Ok(true);
