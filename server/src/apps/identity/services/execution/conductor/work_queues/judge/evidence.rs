@@ -964,8 +964,23 @@ pub(super) async fn assemble(
 				.collect(),
 		);
 	}
+	// Preserve legacy Pod-to-Layer equivalence only for pre-adoption items.
+	// New assessments bind exact source versions and the topology privately.
+	let identity = if exec.investigate {
+		json!([
+			&data,
+			exec.pinned(),
+			exec.output_sources,
+			exec.participants
+				.iter()
+				.map(|(name, p)| (name, p.source()))
+				.collect::<BTreeMap<_, _>>()
+		])
+	} else {
+		by_content(&data)
+	};
 	let fingerprint = digest(&json!([
-		by_content(&data),
+		identity,
 		packet.digest,
 		exec.evidence_requirements(),
 		packet.failures

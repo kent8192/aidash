@@ -8,11 +8,13 @@ use aidash_domain::goal::investigation::{Extension, Investigation, Observation, 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Checkpoint {
 	pub state: Investigation,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub closed: bool,
 	pub until: Option<chrono::DateTime<Utc>>,
 }
 
 impl Checkpoint {
-	fn resolve(&mut self, id: Uuid, status: Outcome) -> Result<()> {
+	pub(super) fn resolve(&mut self, id: Uuid, status: Outcome) -> Result<()> {
 		// The exact provider duration is unavailable after an uncertain send.
 		// Charge at most the original response deadline, never the operator wait.
 		let bound = self.state.remaining().1.min(120_000);
@@ -52,27 +54,17 @@ impl Checkpoint {
 
 impl JudgeCandidate {
 	pub(super) fn final_submitters(&self) -> BTreeSet<String> {
-		let mut exits = BTreeSet::new();
-		if let Some(doc) = self.exec.pinned_document() {
-			exits.extend(doc.exit_points.iter().cloned());
-			if let Some(slot) = aidash_domain::topology::team::queued_slots(doc)
-				.into_iter()
-				.find(|s| s.queue == self.queue_name)
-			{
-				exits.extend(slot.exits);
-			}
-		}
-		exits.extend(self.exec.last_exit_participant.iter().cloned());
-		exits.retain(|name| {
-			self.exec.participant_outputs.contains_key(name)
-				&& self
-					.exec
-					.participants
-					.get(name)
-					.and_then(|p| p.source())
-					.is_some_and(|s| self.exec.output_sources.get(name) == Some(&s))
-		});
-		exits
+		self.exec
+			.final_submissions
+			.iter()
+			.filter_map(|(name, submission)| {
+				let current = self.exec.participants.get(name)?.source()?;
+				(current == *submission
+					&& self.exec.output_sources.get(name) == Some(submission)
+					&& self.exec.participant_outputs.contains_key(name))
+				.then(|| name.clone())
+			})
+			.collect()
 	}
 
 	pub(super) async fn fallback(
@@ -83,12 +75,29 @@ impl JudgeCandidate {
 		let exits = self.final_submitters();
 		let sole;
 		let run = if self.exec.investigate && exits.len() == 1 {
-			let source = &self.exec.output_sources[exits.first().unwrap()];
+			let name = exits.first().unwrap();
+			if let Some(model) = self
+				.exec
+				.pinned()
+				.and_then(|pin| pin.bindings.get(name))
+				.and_then(|binding| binding.model.as_ref())
+			{
+				return Ok(Some(model.model.clone()));
+			}
+			let source = &self.exec.output_sources[name];
 			sole = RunInput::read_run(&mut **access.tx, source.run).await?;
 			&sole
 		} else {
 			creator
 		};
+		if let Some(model) = run
+			.context
+			.binding_snapshot
+			.as_deref()
+			.and_then(|s| s.task_model.as_ref())
+		{
+			return Ok(Some(model.model.clone()));
+		}
 		run.context
 			.binding_snapshot
 			.as_deref()
@@ -323,11 +332,13 @@ pub(super) async fn resume(
 			let allowance = settings.limits(c.item_task_id, Some((creator.task_id, &c.queue_name)));
 			Ok(Checkpoint {
 				state: Investigation::new(id, snapshot.fingerprint.clone(), allowance),
+				closed: false,
 				until: None,
 			})
 		})
 		.await?;
-	if progress.state.uncertain()
+	if progress.closed
+		|| progress.state.uncertain()
 		|| progress.state.fingerprint != snapshot.fingerprint
 		|| progress.state.incomplete
 	{
@@ -373,12 +384,14 @@ pub(super) async fn resume(
 						false,
 					)
 					.await?
-					.and_then(|r| r.response) else {
+					.filter(|r| r.response.is_some()) else {
 						return Ok(true);
 					};
-					progress
-						.state
-						.answer(ext.request, answer["approved"] == true, ceiling);
+					progress.state.answer(
+						ext.request,
+						tools::extension_approved(&answer, creator.id),
+						ceiling,
+					);
 				} else if let Some(increment) = progress.state.extension(ceiling) {
 					let thread = access.thread(creator.thread_id).await?;
 					let resource = access.resource("run", creator.id, thread.attributes);

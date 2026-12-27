@@ -23,6 +23,12 @@ export function JudgmentDetails({
           : "Cost per attempt (nanocredits)"}{" "}
         {activity.costs.map((cost) => cost ?? "—").join(" / ")}
       </p>
+      {activity.judgment && !activity.incomplete && (
+        <p>
+          <strong>{activity.judgment.verdict}</strong> ·{" "}
+          {activity.judgment.reason}
+        </p>
+      )}
       <ol className="font-mono">
         {activity.tools.map((tool, index) => (
           <li key={index}>

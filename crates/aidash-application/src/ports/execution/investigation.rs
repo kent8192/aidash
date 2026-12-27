@@ -89,6 +89,21 @@ impl Query {
 	}
 }
 
+/// The Human Request service has already checked who can answer it. System
+/// closures and an unbound response cannot authorize more provider calls.
+pub fn extension_approved(request: &aidash_domain::HumanRequest, owner: Uuid) -> bool {
+	request.run_id == owner
+		&& request.kind == "APPROVAL_REQUIRED"
+		&& request
+			.answered_by
+			.as_deref()
+			.is_some_and(|actor| !actor.is_empty() && actor != "system")
+		&& request
+			.response
+			.as_ref()
+			.is_some_and(|r| r["approved"] == true)
+}
+
 pub fn refused(turn: u32, ordinal: usize) -> Observation {
 	Observation {
 		turn,
@@ -98,6 +113,16 @@ pub fn refused(turn: u32, ordinal: usize) -> Observation {
 		operation: "refused".into(),
 		result: json!({"refused":"Unknown operation, invalid range or ineligible target."}),
 	}
+}
+
+/// Only a host Drive operation can attest retrieval. An identically named
+/// remote tool's response is still a claim, never a host retrieval interval.
+pub fn is_drive_reader(binding: &aidash_domain::registry::bindings::ResolvedBinding) -> bool {
+	binding.excluded_reason.is_none()
+		&& binding.definition.kind == "tool"
+		&& binding.definition.config["operation"] == "file_read"
+		&& binding.definition.config["provider"].as_str()
+			== aidash_domain::tool::providers::core_provider("file_read")
 }
 
 pub fn journal(
@@ -121,8 +146,7 @@ pub fn journal(
 			{
 				let is_read = run.context.binding_snapshot.as_ref().is_some_and(|s| {
 					s.bindings.iter().any(|b| {
-						b.excluded_reason.is_none()
-							&& b.definition.config["operation"] == "file_read"
+						is_drive_reader(b)
 							&& b.alias.as_deref().unwrap_or_else(|| {
 								b.identity
 									.id
@@ -156,6 +180,10 @@ pub fn conversation(context: &ModelContext) -> ModelContext {
 		n.harness = None;
 		n.history.retain_mut(|m| match m {
 			NativeMessage::ProviderActivity { .. } => false,
+			NativeMessage::StepState { harness, .. } => {
+				*harness = None;
+				true
+			}
 			NativeMessage::Assistant { reasoning, .. } => {
 				*reasoning = None;
 				true

@@ -2026,3 +2026,119 @@ async fn a_pre_adoption_context_keeps_the_existing_tool_free_judge() {
 	assert!(f.run.context.investigation.is_none());
 	assert_eq!(f.run.phase(), RunPhase::Completed);
 }
+
+/// The judge sees the last compacted conversation. A Drive lookup it performs
+/// can supplement the worker's journal, never close a gap in the worker's reads.
+#[tokio::test]
+async fn goal_judge_investigates_compacted_text_ranges_and_json_in_one_turn() {
+	use aidash_domain::context::{
+		HistoryEntry,
+		summary::{ExecutionSummary, SummaryContent, SummaryDependencies, SummaryProvider},
+	};
+	let mut f = goal_fixture();
+	let run = f.run.id;
+	f.backend.0.task.lock().unwrap().goal=Some("Read bytes [0,12) of a at version 7, digest abc. Produce result.json. Do not quote the source.".into());
+	let mut summary = None;
+	for (i, (offset, text)) in [(0u64, "界a"), (3, "abc"), (9, "xyz")]
+		.into_iter()
+		.enumerate()
+	{
+		let id = format!("read-{i}");
+		let next = offset + text.len() as u64;
+		let entry = HistoryEntry::new(
+			(i + 1) as u64,
+			ContextEvent::tool(
+				call(
+					&id,
+					"read",
+					json!({"drive":{"node":"fixture","path":"a","version":7},"offset":offset,"expected_digest":"abc"}),
+				),
+				done(
+					json!({"file":{"path":"a","size":12,"digest":"abc","added_in_version":7},"version":7,"encoding":"utf8","offset":offset,"bytes":text.len(),"content":text,"next_offset":(next<12).then_some(next)}),
+				),
+			),
+		);
+		let mut deps = SummaryDependencies::default();
+		deps.tool_call_ids.insert(id);
+		summary = Some(
+			ExecutionSummary::merge(
+				SummaryContent {
+					intent: "Check the synthetic result".into(),
+					constraints: vec![],
+					decisions: vec![],
+					unresolved: vec![],
+					resolved: vec![],
+					artifacts: vec![],
+					verification: vec![],
+				},
+				summary.as_ref(),
+				std::slice::from_ref(&entry),
+				deps,
+				"fixture",
+				SummaryProvider {
+					model: reference("model").local(),
+					definition_digest: "fixture".into(),
+				},
+			)
+			.unwrap(),
+		);
+		f.backend.0.journal.lock().unwrap().push((run, entry));
+	}
+	assert_eq!(
+		summary.as_ref().unwrap().dependencies.tool_call_ids.len(),
+		3
+	);
+	f.run.context.journal.head = 3;
+	f.run.context.journal.inferred_through = 3;
+	f.run.context.execution_summary = summary.map(Box::new);
+	f.backend.0.goal_replies.lock().unwrap().extend([
+        json!([
+            {"id":"inspect-reads","name":"journal_read","arguments":{"run":run,"from":1,"through":3}},
+            {"id":"inspect-json","name":"file_read","arguments":{"run":run,"version":2,"path":"result.json","max_bytes":4096}},
+            {"id":"superseded","name":"journal_read","arguments":{"run":Uuid::new_v4(),"from":1,"through":3}}
+        ]).to_string(),
+        json!({"verdict":"not_yet","reason":"value_mismatch 1 synthetic-source"}).to_string(),
+    ]);
+	advance_sources(&mut f).await.unwrap();
+	let mut snapshot = DeferredSnapshot::default();
+	snapshot.bind(
+		QualifiedRef::builtin(NODE, "file_read"),
+		"tool",
+		"Read",
+		json!(core_descriptor(NODE, "file_read").unwrap()),
+		Some("read"),
+		BindingOrigin::Explicit,
+	);
+	f.run.context.binding_snapshot = Some(Box::new(snapshot.snapshot()));
+	advance_sources(&mut f).await.unwrap();
+	let requests = f.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 3);
+	let ModelContext::Native(initial) = &requests[1].context else {
+		panic!()
+	};
+	assert!(!json!(initial).to_string().contains("界a"));
+	let ModelContext::Native(final_request) = &requests[2].context else {
+		panic!()
+	};
+	let data: Value = serde_json::from_str(&final_request.volatile).unwrap();
+	let evidence = &data["investigation"]["observations"];
+	assert_eq!(
+		evidence[0]["result"]["retrieval"][0]["retrieved_half_open"],
+		json!([[0, 6], [9, 12]])
+	);
+	assert_eq!(
+		evidence[1]["result"]["content"]["nested"]["value"],
+		"synthetic-source"
+	);
+	assert!(evidence[2]["result"]["refused"].is_string());
+	assert_eq!(data["investigation"]["remaining_dispatches"], 39);
+	let verdicts = f.backend.0.goal_verdicts.lock().unwrap();
+	assert_eq!(verdicts.len(), 1);
+	assert_eq!(
+		verdicts[0].judgment.verdict,
+		aidash_domain::goal::Verdict::NotYet
+	);
+	assert!(!verdicts[0].judgment.reason.contains("synthetic-source"));
+	assert!(verdicts[0].judgment.reason.contains("published file range"));
+	assert!(f.backend.0.published.lock().unwrap().is_empty());
+}

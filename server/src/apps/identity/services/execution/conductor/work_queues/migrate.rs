@@ -858,6 +858,7 @@ pub(in super::super) async fn migrate_item(
 					{
 						prog.participant_outputs.remove(seat);
 						prog.output_sources.remove(seat);
+						prog.final_submissions.remove(seat);
 					}
 				}
 				push_progress_event(

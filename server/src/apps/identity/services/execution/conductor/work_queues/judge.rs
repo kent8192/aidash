@@ -160,8 +160,7 @@ pub(crate) enum RecordedOutcome {
 }
 
 /// One durable physical provider attempt recorded in `inference_usage` +
-/// `model_calls` for a fenced Judge generation (index 0 for the initial call,
-/// index 1 for a parse retry).
+/// `model_calls` for a fenced Judge generation, in dispatch order.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct DurableJudgeAttempt {
 	pub attempt_index: usize,
@@ -1002,7 +1001,11 @@ async fn record_unsent(
 	call: Option<&model_calls::Attempt>,
 	reason: String,
 ) -> Result<()> {
-	let outcome = RecordedOutcome::ProviderFailure(reason);
+	let outcome = RecordedOutcome::ProviderFailure(if candidate.exec.investigate {
+		"The provider was unavailable before dispatch.".into()
+	} else {
+		reason
+	});
 	leased_settlement::settle!("judge_receipt", RECEIPT_COMMIT_POLICY, |_deadline| {
 		f.store
 			.control_pool
@@ -1011,6 +1014,20 @@ async fn record_unsent(
 					record_outcome_in_tx(tx, candidate, snapshot, &outcome).await?;
 				}
 				if let Some(call) = call {
+					if let Some(before) = candidate.checkpoint(tx).await?
+						&& before.state.uncertain()
+						&& before
+							.state
+							.attempts
+							.last()
+							.is_some_and(|a| a.id == call.id)
+					{
+						let mut after = before.clone();
+						after.resolve(call.id, AttemptOutcome::NotSent)?;
+						candidate
+							.write_checkpoint(tx, Some(&before), &after)
+							.await?;
+					}
 					model_calls::finish_unsent(tx, call).await?;
 				}
 				Ok(())
@@ -1307,11 +1324,21 @@ impl JudgeCandidate {
 	) -> Result<bool> {
 		let current = match self.retry_state(tx).await? {
 			Some(ParseRetry::Investigation(p))
-				if !p.state.uncertain() && p.state.fingerprint == fingerprint =>
+				if !p.closed && !p.state.uncertain() && p.state.fingerprint == fingerprint =>
 			{
 				ParseRetry::Investigation(p)
 			}
 			_ => ParseRetry::Ready(fingerprint.into()),
+		};
+		// Preserve the original attempt and cost records when a source
+		// changes or an essential dependency is revoked.
+		let next = match (&current, next) {
+			(ParseRetry::Investigation(p), ParseRetry::Discarded) => {
+				let mut closed = p.clone();
+				closed.closed = true;
+				ParseRetry::Investigation(closed)
+			}
+			(_, other) => other,
 		};
 		self.replace_retry(tx, current, next).await
 	}
@@ -4070,7 +4097,7 @@ async fn next_judge_candidate_at(
 						let fingerprint = match candidate.retry_state(&mut **tx).await? {
 							Some(ParseRetry::Ready(fingerprint)) => fingerprint,
 							Some(ParseRetry::Investigation(p))
-								if !p.state.uncertain() && !p.state.incomplete =>
+								if !p.closed && !p.state.uncertain() && !p.state.incomplete =>
 							{
 								if let Some(ext) = p.state.pending.as_ref()
 									&& crate::apps::execution::models::HumanRequest::read_in(
@@ -4149,13 +4176,15 @@ fn matches_snapshot(state: &Saved, c: &JudgeCandidate) -> bool {
 		&& c.item_spec.as_ref().is_none_or(|spec| spec == &rec.spec)
 		// One Item Task keeps one pin: its document and evidence cannot differ.
 		&& exec.pinned().map(|pin| pin.item_task_id) == c.exec.pinned().map(|pin| pin.item_task_id)
-		&& exec.phase == c.exec.phase
+		&& exec.investigate == c.exec.investigate
+        && exec.phase == c.exec.phase
 		&& exec.judge_until.is_some() == c.exec.judge_until.is_some()
 		&& exec.judge_generation == c.exec.judge_generation
 		&& exec.judge_not_yet_attempts == c.judge_round
 		&& exec.next_seq == c.exec.next_seq
 		&& exec.participant_outputs == c.exec.participant_outputs
 		&& exec.output_sources == c.exec.output_sources
+        && exec.final_submissions == c.exec.final_submissions
 		&& exec.participants.len() == c.exec.participants.len()
 		&& exec.participants.iter().all(|(name, p)| {
 			c.exec
@@ -4466,6 +4495,16 @@ async fn judge_step(
 							)
 						})
 					});
+					let outcome = match outcome {
+						Some(RecordedOutcome::ProviderFailure(_))
+							if after.is_some() && response.is_err() =>
+						{
+							Some(RecordedOutcome::ProviderFailure(
+								"The judge provider could not complete the assessment.".into(),
+							))
+						}
+						other => other,
+					};
 					if continuing {
 						// The response and its usage commit before any tool is started.
 					} else if let Some(outcome) = outcome {
@@ -5415,7 +5454,13 @@ async fn apply_judgment_in_tx(
 				Some(format!("{checks} checks")),
 			);
 			if let Some(event) = prog.history.last_mut() {
-				event.judgment_run = progress.as_ref().map(|p| p.state.activity());
+				event.judgment_run = progress.as_ref().map(|p| {
+					let mut activity = p.state.activity();
+					if let AppliedDecision::Verdict(judgment) = &decision {
+						activity.judgment = Some((**judgment).clone());
+					}
+					activity
+				});
 			}
 		});
 	}
@@ -6268,6 +6313,75 @@ mod tests {
 		assert!(matches!(third, NotYetOutcome::Exceed));
 		assert_eq!(exec.judge_not_yet_attempts, MAX_JUDGE_NOT_YET);
 		assert!(exec.pending_notices.is_empty());
+	}
+
+	#[test]
+	fn goal_judge_shares_actual_submissions_across_replay_but_not_consultations_or_replaced_runs() {
+		use aidash_domain::topology::{
+			journal::ItemExecutionProgress,
+			work_queue::execution::{ItemParticipant, ItemParticipantKind},
+		};
+		let item_task_id = Uuid::new_v4();
+		let mut candidate = JudgeCandidate {
+			tenant: "acme".into(),
+			receipt: None,
+			parse_retry: None,
+			queue_name: "pages".into(),
+			item_id: "page-1".into(),
+			item_task_id,
+			attempt: 1,
+			judge_round: 0,
+			goal: Some("Verify".into()),
+			item_spec: None,
+			exec: ItemExecution::new("page-1", BTreeSet::new()),
+			output_dir: String::new(),
+			root: Uuid::new_v4(),
+			creator_run_id: Uuid::new_v4(),
+			summary: "Summary".into(),
+			participants_summary: vec![],
+		};
+
+		candidate.exec.investigate = true;
+		for name in ["reviewer", "writer", "editor"] {
+			candidate.exec.participants.insert(
+				name.into(),
+				ItemParticipant {
+					name: name.into(),
+					kind: ItemParticipantKind::Agent,
+					task: Uuid::new_v4(),
+					run: Some(Uuid::new_v4()),
+					status: ItemParticipantStatus::Returned,
+					attempts: 1,
+					wait_reason: None,
+					role_prompt: None,
+					external_agent: None,
+				},
+			);
+			candidate
+				.exec
+				.record_output(name, "Synthetic output".into());
+		}
+		let mut progress = ItemExecutionProgress::from_execution(&candidate.exec);
+		for submitter in ["editor", "writer"] {
+			progress.last_exit_participant = Some(submitter.into());
+			progress.record_submission(submitter);
+		}
+		let replay: ItemExecutionProgress = serde_json::from_value(json!(progress)).unwrap();
+		replay.apply_to(&mut candidate.exec);
+		assert_eq!(
+			candidate.final_submitters(),
+			BTreeSet::from(["editor".into(), "writer".into()])
+		);
+		let writer = candidate.exec.participants.get_mut("writer").unwrap();
+		writer.attempts += 1;
+		writer.run = Some(Uuid::new_v4());
+		candidate
+			.exec
+			.record_output("writer", "Only a reply".into());
+		assert_eq!(
+			candidate.final_submitters(),
+			BTreeSet::from(["editor".into()])
+		);
 	}
 
 	#[test]

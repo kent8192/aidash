@@ -218,3 +218,58 @@ test("Judgment limits preserve distinct Task and queue scopes within the Tenant 
   form.set("defaults_active_seconds", "0");
   assert.equal(judgmentSettings(form), null);
 });
+
+test("judgment details distinguish incomplete verification and display only approved fields", async () => {
+  const { bundleForTest } = await import("./bundle-for-test.mjs");
+  const { fileURLToPath } = await import("node:url");
+  const { render } = await bundleForTest(import.meta.url, {
+    jsx: "automatic",
+    stdin: {
+      loader: "tsx",
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)),
+      contents: `
+        import { renderToStaticMarkup } from "react-dom/server";
+        import { LocaleContext } from "../src/ui";
+        import { JudgmentDetails } from "../src/judgment-activity";
+        export function render(activity) {
+          return renderToStaticMarkup(
+            <LocaleContext.Provider value="en-US">
+              <JudgmentDetails activity={activity}/>
+            </LocaleContext.Provider>
+          );
+        }
+      `,
+    },
+  });
+  const activity = {
+    dispatches: 2,
+    active_ms: 1250,
+    costs: [17, null],
+    tools: [
+      {
+        turn: 0,
+        operation: "journal_read",
+        source_run: "visible-run",
+        result: "fixture-body",
+      },
+      { turn: 1, operation: "refused", denied: true },
+    ],
+  };
+  assert.equal(render(undefined), "");
+  const held = render({ ...activity, incomplete: true });
+  assert.match(held, /Verification incomplete/);
+  assert.doesNotMatch(held, /fixture-body|not_yet/);
+  const judged = render({
+    ...activity,
+    judgment: {
+      verdict: "not_yet",
+      reason: "Repeat the referenced test suite.",
+    },
+  });
+  assert.match(judged, /17 \/ —/);
+  assert.match(judged, /journal_read visible-run/);
+  assert.match(judged, /Denied/);
+  assert.match(judged, /not_yet/);
+  assert.match(judged, /Repeat the referenced test suite/);
+  assert.doesNotMatch(judged, /fixture-body|Verification incomplete/);
+});

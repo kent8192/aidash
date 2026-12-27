@@ -134,6 +134,7 @@ fn prepare_route_inner(
 			PlannedRoute::Direct(who) => {
 				prog.participant_outputs.remove(&who);
 				prog.output_sources.remove(&who);
+				prog.final_submissions.remove(&who);
 				prog.files.remove(&who);
 				let notices =
 					prog.work
@@ -150,6 +151,7 @@ fn prepare_route_inner(
 			} => {
 				prog.participant_outputs.remove(&target);
 				prog.output_sources.remove(&target);
+				prog.final_submissions.remove(&target);
 				prog.files.remove(&target);
 
 				let req_id = fresh_request_id(prog);

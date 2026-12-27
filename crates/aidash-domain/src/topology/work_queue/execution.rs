@@ -389,6 +389,9 @@ pub struct ItemExecution {
 	pub participant_outputs: BTreeMap<String, String>,
 	#[serde(default)]
 	pub output_sources: BTreeMap<String, ItemSource>,
+	/// Only a forward exit submission shares the submitter's conversation.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub final_submissions: BTreeMap<String, ItemSource>,
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub routed_replies: BTreeMap<String, RoutedReply>,
 	#[serde(default)]
@@ -598,6 +601,7 @@ impl ItemExecution {
 			participants: BTreeMap::new(),
 			participant_outputs: BTreeMap::new(),
 			output_sources: Default::default(),
+			final_submissions: Default::default(),
 			routed_replies: Default::default(),
 			participant_start: Default::default(),
 			correction_links: Default::default(),
@@ -630,6 +634,7 @@ impl ItemExecution {
 			self.output_sources.insert(name.into(), origin);
 		} else {
 			self.output_sources.remove(name);
+			self.final_submissions.remove(name);
 		}
 		self.participant_outputs.insert(name.into(), text);
 	}
@@ -891,6 +896,7 @@ impl ItemExecution {
 		}
 		self.participant_outputs.remove(name);
 		self.output_sources.remove(name);
+		self.final_submissions.remove(name);
 	}
 
 	pub fn replace_participant(&mut self, name: &str) {

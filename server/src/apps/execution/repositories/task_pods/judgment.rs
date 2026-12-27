@@ -6,7 +6,7 @@ use crate::authorization::{access::Access, execution};
 use aidash_application::{
 	OutsideTx,
 	ports::{
-		capabilities::execution_pod::{CommandRequest, ExecutionPodRuntime},
+		capabilities::execution_pod::{CommandRequest, ExecutionPodError, ExecutionPodRuntime},
 		execution::investigation::Suite,
 	},
 	tenancy::TenancyScope,
@@ -303,23 +303,21 @@ pub(crate) async fn check(
 	let tenant = store.run_tenant(run.id).await?;
 	let tenant = tenant.as_str();
 	let scope = TenancyScope::tenant(tenant)?;
-	let Some(pin) = tokio::time::timeout(
-		Duration::from_secs(120),
-		capture(outside, store, &scope, tenant, run),
-	)
-	.await
-	.map_err(|_| Error::TransactionPending)??
+	let Some(pin) = outside
+		.deadline(Duration::from_secs(120))
+		.run(capture(outside, store, &scope, tenant, run))
+		.await
+		.map_err(|_| Error::TransactionPending)??
 	else {
 		return Ok(None);
 	};
 	// Neither an Agent-supplied identifier nor the source Task is a placement key.
 	let owner = Uuid::new_v5(&operation, run.id.as_bytes());
-	let binding = tokio::time::timeout(
-		Duration::from_secs(180),
-		place(outside, store, &scope, tenant, owner, pin),
-	)
-	.await
-	.map_err(|_| Error::TransactionPending)??;
+	let binding = outside
+		.deadline(Duration::from_secs(180))
+		.run(place(outside, store, &scope, tenant, owner, pin))
+		.await
+		.map_err(|_| Error::TransactionPending)??;
 	let layer_id = binding.layer_id;
 	let outcome = async {
 		await_running(outside, store, &binding).await?;
@@ -347,6 +345,7 @@ pub(crate) async fn check(
 			proxy_credential: None,
 		};
 		let mut started = None;
+		let deadline = outside.deadline(Duration::from_secs(seconds + 30));
 		let run_command = async {
 			let mut result = runner.execute(outside, &command).await?;
 			loop {
@@ -355,10 +354,7 @@ pub(crate) async fn check(
 					"running" => {
 						started.get_or_insert_with(Instant::now);
 					}
-					_ => return Ok::<
-						_,
-						aidash_application::ports::capabilities::execution_pod::ExecutionPodError,
-					>(result),
+					_ => return Ok::<_, ExecutionPodError>(result),
 				}
 				tokio::time::sleep(Duration::from_millis(100)).await;
 				result = runner.result(outside, &command.operation_id).await?;
@@ -367,10 +363,7 @@ pub(crate) async fn check(
 		// Bound even an unresponsive Runner. A lost status is never evidence
 		// of a successful test. Never retain stdout, stderr or error bodies.
 		let submitted = Instant::now();
-		let result = tokio::time::timeout(Duration::from_secs(seconds + 30), run_command)
-			.await
-			.ok()
-			.and_then(|r| r.ok());
+		let result = deadline.run(run_command).await.ok().and_then(|r| r.ok());
 		let elapsed = started.unwrap_or(submitted).elapsed().as_millis() as u64;
 		let completed = result.as_ref().is_some_and(|r| r.status == "completed");
 		let exit_code = result.and_then(|r| r.exit_code);

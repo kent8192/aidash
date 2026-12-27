@@ -865,7 +865,7 @@ async fn judge_target(
 	if !snapshot
 		.bindings
 		.iter()
-		.any(|b| b.excluded_reason.is_none() && b.definition.config["operation"] == "file_read")
+		.any(aidash_application::ports::execution::investigation::is_drive_reader)
 	{
 		return Ok(None);
 	}

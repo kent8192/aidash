@@ -825,6 +825,18 @@ impl Context {
 		InspectionContext {
 			judgment_run: self.investigation.as_deref().map(|i| {
 				let mut activity = i.activity();
+				if self.goal_judging.pending.is_none()
+					&& i.attempts
+						.last()
+						.is_some_and(|a| a.outcome == crate::goal::investigation::Outcome::Verdict)
+				{
+					activity.judgment = self
+						.goal_judging
+						.last
+						.as_ref()
+						.filter(|record| record.model.is_some())
+						.map(|record| record.judgment.clone());
+				}
 				// Inspection is Run-scoped. Drive references need separate source authority.
 				for tool in &mut activity.tools {
 					tool.target = None;

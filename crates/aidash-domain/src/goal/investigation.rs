@@ -129,6 +129,8 @@ pub struct Investigation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct JudgmentActivity {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub judgment: Option<super::Judgment>,
 	pub id: Uuid,
 	pub dispatches: u32,
 	pub active_ms: u64,
@@ -149,6 +151,7 @@ pub struct JudgmentToolActivity {
 impl Investigation {
 	pub fn activity(&self) -> JudgmentActivity {
 		JudgmentActivity {
+			judgment: None,
 			id: self.id,
 			dispatches: self.spent,
 			active_ms: self.active_ms,

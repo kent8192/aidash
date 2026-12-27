@@ -237,14 +237,16 @@ impl Executor<'_> {
 								step_times.during(async move {
 									// An auxiliary call has no turn in which the model could
 									// correct broken arguments (#1193).
+									let deadline = active_limit.map(|limit| child.deadline(limit));
 									let inference = timings::model(infer_provider.infer_attempt(
 										child,
 										infer_request,
 										infer_progress.as_ref(),
 										&mut infer_retry,
 									));
-									let result = match active_limit {
-										Some(limit) => tokio::time::timeout(limit, inference)
+									let result = match deadline {
+										Some(limit) => limit
+											.run(inference)
 											.await
 											.unwrap_or(Err(Error::SemanticUnavailable)),
 										None => inference.await,
