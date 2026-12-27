@@ -177,7 +177,7 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/registry/sql/forward/0136_retire_memory_tools.sql",
 			"migrations/registry/sql/forward/0137_retire_memory_providers_and_normalization.sql",
 			"migrations/registry/sql/forward/0138_retire_exposure_budgets_and_unload.sql",
-			"migrations/registry/sql/forward/0140_deferred_exposure.sql",
+			"migrations/registry/sql/forward/0144_deferred_exposure.sql",
 			"migrations/workspaces/sql/backward/0033_duty_halts.sql",
 			"migrations/workspaces/sql/backward/0049_workspace_goal.sql",
 			"migrations/workspaces/sql/backward/0067_task_duty_start.sql",

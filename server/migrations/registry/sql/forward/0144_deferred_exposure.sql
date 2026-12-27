@@ -22,7 +22,7 @@ DROP FUNCTION pg_temp.retire_skill_removals(jsonb);
 DO $$
 BEGIN
  EXECUTE replace(pg_get_functiondef('public.aidash_agent_bindings_is_valid(jsonb)'::regprocedure),
-  'FUNCTION public.aidash_agent_bindings_is_valid(', 'FUNCTION public.aidash_agent_bindings_before_deferred_0140(');
+  'FUNCTION public.aidash_agent_bindings_is_valid(', 'FUNCTION public.aidash_agent_bindings_before_deferred_0144(');
 END $$;
 CREATE OR REPLACE FUNCTION public.aidash_agent_bindings_is_valid(value jsonb) RETURNS boolean
 LANGUAGE sql IMMUTABLE STRICT AS $$
@@ -30,16 +30,16 @@ LANGUAGE sql IMMUTABLE STRICT AS $$
  AND (COALESCE(value->>'instructions','') ~ '[^[:space:]]'
       OR value->'bindings' @> '[{"kind":"skill","exposure":"eager"}]'::jsonb IS TRUE)
  AND NOT COALESCE(value->'remove_default' ?| ARRAY['skill_list','skill_load','skill_read'], false)
- AND public.aidash_agent_bindings_before_deferred_0140(value)
+ AND public.aidash_agent_bindings_before_deferred_0144(value)
 $$;
 
 DO $$
 BEGIN
  EXECUTE replace(pg_get_functiondef('public.aidash_descriptor_is_valid(jsonb)'::regprocedure),
-  'FUNCTION public.aidash_descriptor_is_valid(', 'FUNCTION public.aidash_descriptor_before_deferred_0140(');
+  'FUNCTION public.aidash_descriptor_is_valid(', 'FUNCTION public.aidash_descriptor_before_deferred_0144(');
 END $$;
 CREATE OR REPLACE FUNCTION public.aidash_descriptor_is_valid(value jsonb) RETURNS boolean
 LANGUAGE sql IMMUTABLE STRICT AS $$
  SELECT (value ? 'transport' OR value->>'operation' NOT IN ('skill_list','skill_load','skill_read'))
- AND public.aidash_descriptor_before_deferred_0140(value)
+ AND public.aidash_descriptor_before_deferred_0144(value)
 $$;

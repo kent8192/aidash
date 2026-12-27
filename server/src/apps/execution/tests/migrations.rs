@@ -10626,7 +10626,7 @@ async fn retired_memory_closeout_upgrades_already_migrated_database_and_repairs_
 		.migrate_excluding(&[
 			("knowledge", "0090_repair_retired_memory_provenance"),
 			("registry", "0137_retire_memory_providers_and_normalization"),
-			("registry", "0140_deferred_exposure"),
+			("registry", "0144_deferred_exposure"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
