@@ -611,7 +611,7 @@ impl Store {
 		Ok(entries)
 	}
 
-	async fn context_journal_in(
+	pub(super) async fn context_journal_in(
 		executor: &mut dyn reinhardt::db::backends::TransactionExecutor,
 		run: Uuid,
 		from: u64,

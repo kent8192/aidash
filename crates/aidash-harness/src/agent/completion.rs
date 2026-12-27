@@ -602,12 +602,13 @@ impl Executor<'_> {
 			let mut observation = investigate::refused(turn, ordinal);
 			match investigate::Query::parse(call).filter(|q| q.run() == run.id) {
 				Some(investigate::Query::Journal(j)) if j.through <= run.context.journal.head => {
-					let entries = self
+					if let Some(entries) = self
 						.environment
-						.store()
-						.context_journal(run.id, j.from, j.through)
-						.await?;
-					observation = investigate::journal(turn, ordinal, run, &j, &entries);
+						.judge_journal(outside, run, &j, &attempt.model)
+						.await?
+					{
+						observation = investigate::journal(turn, ordinal, run, &j, &entries);
+					}
 				}
 				Some(investigate::Query::Check(check)) => {
 					let operation = Uuid::new_v5(

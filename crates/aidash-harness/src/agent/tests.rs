@@ -2012,6 +2012,19 @@ impl ExecutionEnvironment for Backend {
 	) -> Result<aidash_domain::goal::investigation::Settings> {
 		Ok(self.0.judgment_limits.clone())
 	}
+	async fn judge_journal(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		run: &Run,
+		query: &aidash_application::ports::execution::investigation::Journal,
+		model: &EntityRef,
+	) -> Result<Option<Vec<aidash_domain::context::HistoryEntry>>> {
+		self.recheck_judgment(run, model).await?;
+		self.store()
+			.context_journal(run.id, query.from, query.through)
+			.await
+			.map(Some)
+	}
 	async fn judge_check(
 		&self,
 		_: &mut aidash_application::OutsideTx,

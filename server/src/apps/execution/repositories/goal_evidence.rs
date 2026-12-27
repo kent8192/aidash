@@ -1050,6 +1050,63 @@ pub(crate) async fn recheck_judgment(
 	access.finish(checked).await
 }
 
+/// Journal retrieval is intrinsic even when no registry descriptor
+/// is pinned. Check the actual deployment's journal facility as well as
+/// descriptor grants, once per principal, before loading any original data.
+async fn authorize_journal(access: &mut Access, store: &Store, run: &Run) -> Result<()> {
+	async fn check(access: &mut Access, run: &Run, operation: &str) -> Result<()> {
+		recheck_conversation(access, run).await?;
+		crate::authorization::execution::invoke_run_tool(access, run, operation).await?;
+		let resource = access.resource(
+			"tool",
+			format!("builtin:{operation}"),
+			serde_json::json!({}),
+		);
+		access.require(&resource, "tool.invoke").await?;
+		Ok(())
+	}
+	let operation = if store.capabilities.0.runner.is_some() {
+		"journal_query"
+	} else {
+		"journal_read"
+	};
+	check(access, run, operation).await?;
+	let mut retire = BTreeSet::new();
+	let mut reader = crate::authorization::execution::conductor::work_queues::borrow_run(
+		access,
+		&mut retire,
+		store,
+		run,
+	)
+	.await?
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::ReadRecheckFailed,
+	))?;
+	let checked = check(&mut reader, run, operation).await;
+	reader.finish_borrow().await?;
+	checked
+}
+
+pub(crate) async fn judge_journal(
+	access: &mut Access,
+	store: &Store,
+	run: &Run,
+	query: &aidash_application::ports::execution::investigation::Journal,
+) -> Result<Option<Vec<aidash_domain::context::HistoryEntry>>> {
+	if query.run != run.id
+		|| query.from == 0
+		|| query.through < query.from
+		|| query.through - query.from >= 128
+		|| query.through > run.context.journal.head
+	{
+		return Ok(None);
+	}
+	authorize_journal(access, store, run).await?;
+	let entries =
+		Store::context_journal_in(&mut **access.tx, run.id, query.from, query.through).await?;
+	Ok(Some(entries))
+}
+
 pub(crate) async fn recheck_observation(
 	access: &mut Access,
 	store: &Store,
@@ -1067,11 +1124,7 @@ pub(crate) async fn recheck_observation(
 			))?;
 			verify_judge_target(access, store, run, target).await
 		}
-		"journal_read" => {
-			crate::authorization::execution::invoke_run_tool(access, run, "journal_read").await?;
-			crate::authorization::execution::recheck_run_tool(access, store, run, "journal_read")
-				.await
-		}
+		"journal_read" => authorize_journal(access, store, run).await,
 		"refused" => Ok(()),
 		_ => Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::WrongScope,

@@ -4492,6 +4492,38 @@ async fn item_investigation_recovers_a_tool_result_before_the_next_dispatch(
 	};
 	if let Some(approved) = approval {
 		let id = before.pending.as_ref().unwrap().request;
+		let auth = crate::authorization::Authorization {
+			pool: fed.store.pool.clone(),
+		};
+		let node = crate::tenant_roots::default_node(&fed.store, "acme").await;
+		let agent = aidash_domain::qualified_agent(&node, "worker", "1.0.0");
+		let token = auth
+			.issue_credential("acme", &agent, 3600, "deployment_administrator")
+			.await
+			.unwrap()
+			.token;
+		let crate::authorization::identity::Actor::Subject(machine) =
+			auth.authenticate(&token).await.unwrap()
+		else {
+			panic!("expected agent credential")
+		};
+		let invalid = rooted(async |outside| {
+			crate::authorization::interaction::answer(
+				outside,
+				&restarted,
+				&machine,
+				id,
+				json!({"approved":true}),
+			)
+			.await
+		})
+		.await;
+		assert!(matches!(
+			invalid,
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed
+			))
+		));
 		evaluate().await;
 		assert_eq!(stub.0.load(Ordering::SeqCst), 1, "waiting for a person");
 		assert_eq!(before, read_checkpoint().await);

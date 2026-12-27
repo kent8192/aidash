@@ -1467,6 +1467,17 @@ pub trait ExecutionEnvironment: Send + Sync {
 	) -> Result<aidash_domain::goal::investigation::Settings> {
 		Ok(Default::default())
 	}
+	/// Implementations must check intrinsic tool authority and current
+	/// disclosure permissions in the transaction reading the source records.
+	async fn judge_journal(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_query: &investigation::Journal,
+		_model: &aidash_domain::registry::EntityRef,
+	) -> Result<Option<Vec<aidash_domain::context::HistoryEntry>>> {
+		Ok(None)
+	}
 	async fn judge_check(
 		&self,
 		_outside: &mut crate::OutsideTx,

@@ -175,6 +175,15 @@ impl JudgeCandidate {
 		}
 		for observation in &state.observations {
 			if let Some(run) = observation.source_run {
+				if !self
+					.exec
+					.participants
+					.values()
+					.filter_map(|p| p.source())
+					.any(|s| s.run == run)
+				{
+					return Err(Error::Conflict(evidence::STALE_MANIFEST.into()));
+				}
 				let source = RunInput::read_run(&mut **access.tx, run).await?;
 				goal_evidence::recheck_observation(access, store, &source, observation).await?;
 			}
@@ -235,27 +244,14 @@ async fn lookup(
 					aidash_domain::ForbiddenReason::WrongScope,
 				));
 			}
+			c.recheck_results(access, &f.store, &progress.state, None)
+				.await?;
 			verify(access, &f.store, &run).await?;
 			if let tools::Query::Journal(j) = &query {
-				crate::authorization::execution::invoke_run_tool(access, &run, "journal_read")
-					.await?;
-				crate::authorization::execution::recheck_run_tool(
-					access,
-					&f.store,
-					&run,
-					"journal_read",
-				)
-				.await?;
-				if j.through > run.context.journal.head {
+				let Some(entries) = goal_evidence::judge_journal(access, &f.store, &run, j).await?
+				else {
 					return Ok(Some(refused()));
-				}
-				let records = storage::load_journal_entries(access, &run).await?.ok_or(
-					Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ReadRecheckFailed),
-				)?;
-				let entries = records
-					.into_iter()
-					.map(|r| aidash_domain::context::HistoryEntry::new(r.seq, r.event))
-					.collect::<Vec<_>>();
+				};
 				return Ok(Some(tools::journal(turn, ordinal, &run, j, &entries)));
 			}
 			Ok(None)

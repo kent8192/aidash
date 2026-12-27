@@ -2248,6 +2248,38 @@ impl ExecutionEnvironment for Environment<'_> {
 		.map_err(Into::into)
 	}
 
+	async fn judge_journal(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		query: &investigation::Journal,
+		model: &aidash_domain::registry::EntityRef,
+	) -> Result<Option<Vec<aidash_domain::context::HistoryEntry>>> {
+		let held = match &self.authority {
+			Some(a) => a.release_if_held().await?,
+			None => false,
+		};
+		let store = &self.federation.store;
+		let result = crate::authorization::execution::with_run_access(
+			outside,
+			store,
+			&run.metadata(),
+			true,
+			async |access| {
+				crate::authorization::catalog::entry(access, model, "model.infer").await?;
+				super::goal_evidence::judge_journal(access, store, run, query).await
+			},
+		)
+		.await;
+		if held && let Some(a) = &self.authority {
+			a.rejoin().await?
+		}
+		result.map_err(aidash_application::Error::from)?.ok_or(
+			aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			),
+		)
+	}
 	async fn judge_check(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
