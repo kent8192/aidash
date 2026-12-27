@@ -1950,6 +1950,11 @@
                 "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
                 "type": "string"
+              },
+              {
+                "description": "Serial Fold Verification failed 3 consecutive times after up to 2\nreconciliation Stints (ADR 0271). All Task Layer files are preserved.",
+                "enum": ["fold_verification_failed"],
+                "type": "string"
               }
             ]
           },
@@ -2611,6 +2616,16 @@
                   }
                 },
                 "required": ["kind", "hold"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["completion_review"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
                 "type": "object"
               }
             ]
@@ -3174,6 +3189,11 @@
                 "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
                 "type": "string"
+              },
+              {
+                "description": "Serial Fold Verification failed 3 consecutive times after up to 2\nreconciliation Stints (ADR 0271). All Task Layer files are preserved.",
+                "enum": ["fold_verification_failed"],
+                "type": "string"
               }
             ]
           },
@@ -3835,6 +3855,16 @@
                   }
                 },
                 "required": ["kind", "hold"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["completion_review"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
                 "type": "object"
               }
             ]
@@ -4433,6 +4463,11 @@
                 "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
                 "type": "string"
+              },
+              {
+                "description": "Serial Fold Verification failed 3 consecutive times after up to 2\nreconciliation Stints (ADR 0271). All Task Layer files are preserved.",
+                "enum": ["fold_verification_failed"],
+                "type": "string"
               }
             ]
           },
@@ -5095,6 +5130,16 @@
                 },
                 "required": ["kind", "hold"],
                 "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["completion_review"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
               }
             ]
           }
@@ -5598,6 +5643,11 @@
               {
                 "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
+                "type": "string"
+              },
+              {
+                "description": "Serial Fold Verification failed 3 consecutive times after up to 2\nreconciliation Stints (ADR 0271). All Task Layer files are preserved.",
+                "enum": ["fold_verification_failed"],
                 "type": "string"
               }
             ]
@@ -6361,6 +6411,16 @@
                 },
                 "required": ["kind", "hold"],
                 "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["completion_review"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
               }
             ]
           }
@@ -6965,6 +7025,11 @@
               {
                 "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
+                "type": "string"
+              },
+              {
+                "description": "Serial Fold Verification failed 3 consecutive times after up to 2\nreconciliation Stints (ADR 0271). All Task Layer files are preserved.",
+                "enum": ["fold_verification_failed"],
                 "type": "string"
               }
             ]
@@ -8160,6 +8225,16 @@
                 },
                 "required": ["kind", "hold"],
                 "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["completion_review"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
               }
             ]
           }
@@ -8624,6 +8699,11 @@
               {
                 "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
+                "type": "string"
+              },
+              {
+                "description": "Serial Fold Verification failed 3 consecutive times after up to 2\nreconciliation Stints (ADR 0271). All Task Layer files are preserved.",
+                "enum": ["fold_verification_failed"],
                 "type": "string"
               }
             ]
@@ -9386,6 +9466,16 @@
                   }
                 },
                 "required": ["kind", "hold"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["completion_review"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
                 "type": "object"
               }
             ]
@@ -23567,6 +23657,10 @@
           "ThreadOpened": {
             "description": "What opening a Thread returns (#1008, ADR 0140): the Thread's own fields\nand, when a person asked an Agent or Node for something, the\nconversation record, the Root Task whose description is the request, and\nits delegation when an Agent was selected.",
             "properties": {
+              "completion_review": {
+                "description": "Whether this Card holds its Root Task at Completion Review before\ncommitting its Fold / Drive publications (`None` inherits the Scratch Space).",
+                "type": ["boolean", "null"]
+              },
               "conversation": {
                 "anyOf": [
                   {
@@ -23661,6 +23755,275 @@
     "responses": {
       "200": {
         "definitions": {
+          "CardCompletionReview": {
+            "properties": {
+              "decided_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "decided_by": {
+                "type": ["string", "null"]
+              },
+              "detail": {
+                "type": ["string", "null"]
+              },
+              "expected_space_base_version_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "review_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/components/schemas/CompletionReviewStatus"
+              },
+              "thread_revision": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": ["review_id", "status", "thread_revision"],
+            "type": "object"
+          },
+          "CardEvidenceSummary": {
+            "properties": {
+              "details": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "failed": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "passed": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pending": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["passed", "failed", "pending"],
+            "type": "object"
+          },
+          "CardFileDelta": {
+            "properties": {
+              "drive": {
+                "type": ["string", "null"]
+              },
+              "kind": {
+                "$ref": "#/components/schemas/FileDeltaKind"
+              },
+              "path": {
+                "type": "string"
+              },
+              "summary": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["path", "kind"],
+            "type": "object"
+          },
+          "CardFileDeltaSummary": {
+            "properties": {
+              "added": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "deleted": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "fold_status": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CardFoldStatus"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "modified": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "top_paths": {
+                "items": {
+                  "$ref": "#/components/schemas/CardFileDelta"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["added", "modified", "deleted"],
+            "type": "object"
+          },
+          "CardFoldStatus": {
+            "enum": [
+              "published",
+              "pending_review",
+              "verifying",
+              "conflict",
+              "refused",
+              "participant_failed"
+            ],
+            "type": "string"
+          },
+          "CardFoldVerificationSummary": {
+            "properties": {
+              "attempt_count": {
+                "format": "int32",
+                "type": "integer"
+              },
+              "command_passed": {
+                "type": ["boolean", "null"]
+              },
+              "detail": {
+                "type": ["string", "null"]
+              },
+              "integration_verdict": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Verdict"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "required": ["status", "attempt_count"],
+            "type": "object"
+          },
+          "CardGoalVerdict": {
+            "properties": {
+              "distinct_judge_family": {
+                "type": ["boolean", "null"]
+              },
+              "judge_model": {
+                "type": ["string", "null"]
+              },
+              "verdict": {
+                "$ref": "#/components/schemas/Verdict"
+              }
+            },
+            "required": ["verdict"],
+            "type": "object"
+          },
+          "CardOutcomeSummary": {
+            "description": "Six-part host-verified Tier 2 summary for an opened Card and DecisionQueue\n(ADR 0271). Derived strictly from host records, never raw agent text.",
+            "properties": {
+              "budget_limit_nanocredits": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
+              "budget_scope": {
+                "type": ["string", "null"]
+              },
+              "card_number": {
+                "description": "1. Card (`T-<number>`) and Root Task revision.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "completion_review": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CardCompletionReview"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "completion_review_enabled": {
+                "type": "boolean"
+              },
+              "evidence": {
+                "$ref": "#/components/schemas/CardEvidenceSummary",
+                "description": "4. Evidence check status, Goal judge verdict, and Fold verification."
+              },
+              "failure_premise": {
+                "type": ["string", "null"]
+              },
+              "file_deltas": {
+                "$ref": "#/components/schemas/CardFileDeltaSummary",
+                "description": "3. Fold and Drive file deltas."
+              },
+              "flow_spend_nanocredits": {
+                "description": "5. Viewer-authorized flow spend against applicable Budget (`None` when\nthe viewer lacks Budget visibility per `budgets.md` / `org-chart.md`).",
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
+              "fold_verification": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CardFoldVerificationSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "goal": {
+                "description": "2. Goal text or failure premise.",
+                "type": ["string", "null"]
+              },
+              "goal_reason": {
+                "type": ["string", "null"]
+              },
+              "goal_verdict": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CardGoalVerdict"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "prior_drive_versions": {
+                "items": {
+                  "$ref": "#/components/schemas/PriorDriveVersionRef"
+                },
+                "type": "array"
+              },
+              "prior_space_base_version_id": {
+                "description": "6. Rollback target / prior version references + Completion Review gate.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "root_task_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "root_task_revision": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "card_number",
+              "root_task_id",
+              "root_task_revision",
+              "completion_review_enabled",
+              "file_deltas",
+              "evidence"
+            ],
+            "type": "object"
+          },
           "CompletionDetails": {
             "properties": {
               "attachments": {
@@ -23867,6 +24230,16 @@
               }
             ]
           },
+          "CompletionReviewStatus": {
+            "enum": [
+              "pending",
+              "approved",
+              "changes_requested",
+              "conflict",
+              "verification_failed"
+            ],
+            "type": "string"
+          },
           "Deliverable": {
             "additionalProperties": false,
             "properties": {
@@ -23964,6 +24337,10 @@
               "created_at"
             ],
             "type": "object"
+          },
+          "FileDeltaKind": {
+            "enum": ["added", "modified", "deleted"],
+            "type": "string"
           },
           "Judgment": {
             "additionalProperties": false,
@@ -24309,6 +24686,27 @@
               }
             ]
           },
+          "PriorDriveVersionRef": {
+            "properties": {
+              "drive_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "drive_name": {
+                "type": "string"
+              },
+              "version_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "version_number": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              }
+            },
+            "required": ["drive_id", "drive_name"],
+            "type": "object"
+          },
           "RetryBase": {
             "oneOf": [
               {
@@ -24547,6 +24945,10 @@
           },
           "Thread": {
             "properties": {
+              "completion_review": {
+                "description": "Whether this Card holds its Root Task at Completion Review before\ncommitting its Fold / Drive publications (`None` inherits the Scratch Space).",
+                "type": ["boolean", "null"]
+              },
               "created_at": {
                 "format": "date-time",
                 "type": "string"
@@ -24588,6 +24990,9 @@
           },
           "ThreadDetail": {
             "properties": {
+              "can_update": {
+                "type": "boolean"
+              },
               "card_number": {
                 "format": "int64",
                 "type": "integer"
@@ -24613,6 +25018,16 @@
               "next_event_cursor": {
                 "description": "Exclusive sequence boundary for older events, when the page is partial.",
                 "type": ["string", "null"]
+              },
+              "outcome_summary": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CardOutcomeSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "partial": {
                 "default": false,
@@ -24644,6 +25059,7 @@
               "partial",
               "messages",
               "unconfirmed",
+              "can_update",
               "card_number",
               "from_another_node",
               "conducted"
@@ -24714,6 +25130,10 @@
           },
           "Thread": {
             "properties": {
+              "completion_review": {
+                "description": "Whether this Card holds its Root Task at Completion Review before\ncommitting its Fold / Drive publications (`None` inherits the Scratch Space).",
+                "type": ["boolean", "null"]
+              },
               "created_at": {
                 "format": "date-time",
                 "type": "string"
@@ -44726,6 +45146,11 @@
                 "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
                 "type": "string"
+              },
+              {
+                "description": "Serial Fold Verification failed 3 consecutive times after up to 2\nreconciliation Stints (ADR 0271). All Task Layer files are preserved.",
+                "enum": ["fold_verification_failed"],
+                "type": "string"
               }
             ]
           },
@@ -45419,6 +45844,10 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": ["integer", "null"]
+              },
+              "completion_feedback": {
+                "description": "The history contains ADR 0271 Goal feedback. Older Workers cannot\ndecode those notices, even after the Run leaves its review wait.",
+                "type": "boolean"
               },
               "conductor_refusals": {
                 "anyOf": [
@@ -46730,6 +47159,10 @@
           },
           "Thread": {
             "properties": {
+              "completion_review": {
+                "description": "Whether this Card holds its Root Task at Completion Review before\ncommitting its Fold / Drive publications (`None` inherits the Scratch Space).",
+                "type": ["boolean", "null"]
+              },
               "created_at": {
                 "format": "date-time",
                 "type": "string"
@@ -47593,6 +48026,25 @@
                   }
                 },
                 "required": ["reason", "request_id", "resume"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Waiting for an authorized person's Completion Review decision before\ncommitting the Fold into Space Base and publishing Drive deliverables\n(ADR 0271). Never auto-approved or expired by Answer Deadlines.",
+                "properties": {
+                  "reason": {
+                    "enum": ["completion_review"],
+                    "type": "string"
+                  },
+                  "resume": {
+                    "$ref": "#/components/schemas/ResumeState"
+                  },
+                  "review_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["reason", "review_id", "resume"],
                 "type": "object"
               },
               {
@@ -50406,6 +50858,34 @@
                 },
                 "required": ["goal", "tasks"],
                 "type": "object"
+              },
+              {
+                "description": "Serial Fold Verification failed; Task Layer files remain intact for reconciliation.",
+                "properties": {
+                  "details": {
+                    "type": "string"
+                  },
+                  "goal": {
+                    "enum": ["fold_verification_failed"],
+                    "type": "string"
+                  }
+                },
+                "required": ["goal", "details"],
+                "type": "object"
+              },
+              {
+                "description": "A person requested changes at Completion Review; Task Layer files remain intact.",
+                "properties": {
+                  "feedback": {
+                    "type": "string"
+                  },
+                  "goal": {
+                    "enum": ["completion_review_changes_requested"],
+                    "type": "string"
+                  }
+                },
+                "required": ["goal", "feedback"],
+                "type": "object"
               }
             ]
           },
@@ -50670,6 +51150,11 @@
               {
                 "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
+                "type": "string"
+              },
+              {
+                "description": "Serial Fold Verification failed 3 consecutive times after up to 2\nreconciliation Stints (ADR 0271). All Task Layer files are preserved.",
+                "enum": ["fold_verification_failed"],
                 "type": "string"
               }
             ]
@@ -52245,6 +52730,10 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": ["integer", "null"]
+              },
+              "completion_feedback": {
+                "description": "The history contains ADR 0271 Goal feedback. Older Workers cannot\ndecode those notices, even after the Run leaves its review wait.",
+                "type": "boolean"
               },
               "conductor_refusals": {
                 "anyOf": [
@@ -55063,6 +55552,25 @@
                   }
                 },
                 "required": ["reason", "request_id", "resume"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Waiting for an authorized person's Completion Review decision before\ncommitting the Fold into Space Base and publishing Drive deliverables\n(ADR 0271). Never auto-approved or expired by Answer Deadlines.",
+                "properties": {
+                  "reason": {
+                    "enum": ["completion_review"],
+                    "type": "string"
+                  },
+                  "resume": {
+                    "$ref": "#/components/schemas/ResumeState"
+                  },
+                  "review_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["reason", "review_id", "resume"],
                 "type": "object"
               },
               {
@@ -65867,6 +66375,11 @@
                 "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
                 "type": "string"
+              },
+              {
+                "description": "Serial Fold Verification failed 3 consecutive times after up to 2\nreconciliation Stints (ADR 0271). All Task Layer files are preserved.",
+                "enum": ["fold_verification_failed"],
+                "type": "string"
               }
             ]
           },
@@ -66399,6 +66912,10 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": ["integer", "null"]
+              },
+              "completion_feedback": {
+                "description": "The history contains ADR 0271 Goal feedback. Older Workers cannot\ndecode those notices, even after the Run leaves its review wait.",
+                "type": "boolean"
               },
               "conductor_refusals": {
                 "anyOf": [
@@ -68308,6 +68825,25 @@
               },
               {
                 "additionalProperties": false,
+                "description": "Waiting for an authorized person's Completion Review decision before\ncommitting the Fold into Space Base and publishing Drive deliverables\n(ADR 0271). Never auto-approved or expired by Answer Deadlines.",
+                "properties": {
+                  "reason": {
+                    "enum": ["completion_review"],
+                    "type": "string"
+                  },
+                  "resume": {
+                    "$ref": "#/components/schemas/ResumeState"
+                  },
+                  "review_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["reason", "review_id", "resume"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
                 "properties": {
                   "last_delivery_error": {
                     "type": ["string", "null"]
@@ -68492,6 +69028,18 @@
             "required": ["id", "usable"],
             "type": "object"
           },
+          "FoldVerificationPolicy": {
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "type": ["string", "null"]
+              },
+              "integration_criteria": {
+                "type": ["string", "null"]
+              }
+            },
+            "type": "object"
+          },
           "HostAllowlist": {
             "description": "All hosts, or an explicit set of canonical DNS names or IP addresses.",
             "oneOf": [
@@ -68539,6 +69087,11 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "completion_review": {
+                "default": false,
+                "description": "Opt-in Completion Review gate holding Root Tasks before Fold / Drive\npublication until an authorized person approves or requests changes.",
+                "type": "boolean"
+              },
               "cpu_millis": {
                 "description": "Budget in millicores for Task Pods' starting CPU requests.",
                 "format": "uint32",
@@ -68569,6 +69122,17 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "fold_verification": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/FoldVerificationPolicy"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Serial Fold Verification run before committing a Fold into this Named\nScratch Space's Space Base. Forbidden on a Node's Default Scratch Space."
+              },
               "memory_bytes": {
                 "description": "Budget in bytes for Task Pods' starting memory requests.",
                 "format": "uint64",
@@ -68588,7 +69152,8 @@
               "cpu_millis",
               "memory_bytes",
               "docker_enabled",
-              "shared_pod"
+              "shared_pod",
+              "completion_review"
             ],
             "type": "object"
           },
@@ -68853,6 +69418,26 @@
                 },
                 "required": ["kind"],
                 "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["invalid_fold_verification"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["fold_verification_on_default_space"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
               }
             ]
           },
@@ -68898,6 +69483,18 @@
               }
             },
             "required": ["id", "usable"],
+            "type": "object"
+          },
+          "FoldVerificationPolicy": {
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "type": ["string", "null"]
+              },
+              "integration_criteria": {
+                "type": ["string", "null"]
+              }
+            },
             "type": "object"
           },
           "HostAllowlist": {
@@ -68947,6 +69544,11 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "completion_review": {
+                "default": false,
+                "description": "Opt-in Completion Review gate holding Root Tasks before Fold / Drive\npublication until an authorized person approves or requests changes.",
+                "type": "boolean"
+              },
               "cpu_millis": {
                 "description": "Budget in millicores for Task Pods' starting CPU requests.",
                 "format": "uint32",
@@ -68977,6 +69579,17 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "fold_verification": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/FoldVerificationPolicy"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Serial Fold Verification run before committing a Fold into this Named\nScratch Space's Space Base. Forbidden on a Node's Default Scratch Space."
+              },
               "memory_bytes": {
                 "description": "Budget in bytes for Task Pods' starting memory requests.",
                 "format": "uint64",
@@ -68996,7 +69609,8 @@
               "cpu_millis",
               "memory_bytes",
               "docker_enabled",
-              "shared_pod"
+              "shared_pod",
+              "completion_review"
             ],
             "type": "object"
           },
@@ -69258,6 +69872,18 @@
             "required": ["id", "usable"],
             "type": "object"
           },
+          "FoldVerificationPolicy": {
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "type": ["string", "null"]
+              },
+              "integration_criteria": {
+                "type": ["string", "null"]
+              }
+            },
+            "type": "object"
+          },
           "HostAllowlist": {
             "description": "All hosts, or an explicit set of canonical DNS names or IP addresses.",
             "oneOf": [
@@ -69305,6 +69931,11 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "completion_review": {
+                "default": false,
+                "description": "Opt-in Completion Review gate holding Root Tasks before Fold / Drive\npublication until an authorized person approves or requests changes.",
+                "type": "boolean"
+              },
               "cpu_millis": {
                 "description": "Budget in millicores for Task Pods' starting CPU requests.",
                 "format": "uint32",
@@ -69335,6 +69966,17 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "fold_verification": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/FoldVerificationPolicy"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Serial Fold Verification run before committing a Fold into this Named\nScratch Space's Space Base. Forbidden on a Node's Default Scratch Space."
+              },
               "memory_bytes": {
                 "description": "Budget in bytes for Task Pods' starting memory requests.",
                 "format": "uint64",
@@ -69354,7 +69996,8 @@
               "cpu_millis",
               "memory_bytes",
               "docker_enabled",
-              "shared_pod"
+              "shared_pod",
+              "completion_review"
             ],
             "type": "object"
           },
@@ -69641,6 +70284,26 @@
                 "properties": {
                   "kind": {
                     "enum": ["invalid_execution_image"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["invalid_fold_verification"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["fold_verification_on_default_space"],
                     "type": "string"
                   }
                 },
@@ -70813,6 +71476,11 @@
                 "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
                 "type": "string"
+              },
+              {
+                "description": "Serial Fold Verification failed 3 consecutive times after up to 2\nreconciliation Stints (ADR 0271). All Task Layer files are preserved.",
+                "enum": ["fold_verification_failed"],
+                "type": "string"
               }
             ]
           },
@@ -71575,6 +72243,16 @@
                 },
                 "required": ["kind", "hold"],
                 "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["completion_review"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
               }
             ]
           }
@@ -72152,6 +72830,11 @@
               {
                 "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
+                "type": "string"
+              },
+              {
+                "description": "Serial Fold Verification failed 3 consecutive times after up to 2\nreconciliation Stints (ADR 0271). All Task Layer files are preserved.",
+                "enum": ["fold_verification_failed"],
                 "type": "string"
               }
             ]
@@ -72815,6 +73498,16 @@
                 },
                 "required": ["kind", "hold"],
                 "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["completion_review"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
               }
             ]
           }
@@ -73010,6 +73703,10 @@
           },
           "Thread": {
             "properties": {
+              "completion_review": {
+                "description": "Whether this Card holds its Root Task at Completion Review before\ncommitting its Fold / Drive publications (`None` inherits the Scratch Space).",
+                "type": ["boolean", "null"]
+              },
               "created_at": {
                 "format": "date-time",
                 "type": "string"
@@ -73956,6 +74653,11 @@
                 "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
                 "type": "string"
+              },
+              {
+                "description": "Serial Fold Verification failed 3 consecutive times after up to 2\nreconciliation Stints (ADR 0271). All Task Layer files are preserved.",
+                "enum": ["fold_verification_failed"],
+                "type": "string"
               }
             ]
           },
@@ -74488,6 +75190,10 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": ["integer", "null"]
+              },
+              "completion_feedback": {
+                "description": "The history contains ADR 0271 Goal feedback. Older Workers cannot\ndecode those notices, even after the Run leaves its review wait.",
+                "type": "boolean"
               },
               "conductor_refusals": {
                 "anyOf": [
@@ -76397,6 +77103,25 @@
               },
               {
                 "additionalProperties": false,
+                "description": "Waiting for an authorized person's Completion Review decision before\ncommitting the Fold into Space Base and publishing Drive deliverables\n(ADR 0271). Never auto-approved or expired by Answer Deadlines.",
+                "properties": {
+                  "reason": {
+                    "enum": ["completion_review"],
+                    "type": "string"
+                  },
+                  "resume": {
+                    "$ref": "#/components/schemas/ResumeState"
+                  },
+                  "review_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["reason", "review_id", "resume"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
                 "properties": {
                   "last_delivery_error": {
                     "type": ["string", "null"]
@@ -76937,6 +77662,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "completion_review": {
+                "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
+                "type": ["boolean", "null"]
+              },
               "consecutive_failures": {
                 "format": "int32",
                 "type": "integer"
@@ -77469,6 +78198,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "completion_review": {
+                "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
+                "type": ["boolean", "null"]
+              },
               "consecutive_failures": {
                 "format": "int32",
                 "type": "integer"
@@ -77997,6 +78730,10 @@
                   }
                 ],
                 "description": "None follows the Requester's own default mode."
+              },
+              "completion_review": {
+                "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
+                "type": ["boolean", "null"]
               },
               "consecutive_failures": {
                 "format": "int32",
@@ -78722,6 +79459,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "completion_review": {
+                "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
+                "type": ["boolean", "null"]
+              },
               "consecutive_failures": {
                 "format": "int32",
                 "type": "integer"
@@ -79381,6 +80122,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "completion_review": {
+                "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
+                "type": ["boolean", "null"]
+              },
               "consecutive_failures": {
                 "format": "int32",
                 "type": "integer"
@@ -79909,6 +80654,10 @@
                   }
                 ],
                 "description": "None follows the Requester's own default mode."
+              },
+              "completion_review": {
+                "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
+                "type": ["boolean", "null"]
               },
               "consecutive_failures": {
                 "format": "int32",
@@ -80439,6 +81188,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "completion_review": {
+                "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
+                "type": ["boolean", "null"]
+              },
               "consecutive_failures": {
                 "format": "int32",
                 "type": "integer"
@@ -80967,6 +81720,10 @@
                   }
                 ],
                 "description": "None follows the Requester's own default mode."
+              },
+              "completion_review": {
+                "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
+                "type": ["boolean", "null"]
               },
               "consecutive_failures": {
                 "format": "int32",
@@ -85153,6 +85910,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "completion_review": {
+                "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
+                "type": ["boolean", "null"]
+              },
               "consecutive_failures": {
                 "format": "int32",
                 "type": "integer"
@@ -85789,6 +86550,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "completion_review": {
+                "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
+                "type": ["boolean", "null"]
+              },
               "consecutive_failures": {
                 "format": "int32",
                 "type": "integer"
@@ -86359,6 +87124,10 @@
                   }
                 ],
                 "description": "None follows the Requester's own default mode."
+              },
+              "completion_review": {
+                "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
+                "type": ["boolean", "null"]
               },
               "consecutive_failures": {
                 "format": "int32",
@@ -90147,6 +90916,32 @@
     "responses": {
       "200": {
         "definitions": {
+          "CardFoldStatus": {
+            "enum": [
+              "published",
+              "pending_review",
+              "verifying",
+              "conflict",
+              "refused",
+              "participant_failed"
+            ],
+            "type": "string"
+          },
+          "CardGoalVerdict": {
+            "properties": {
+              "distinct_judge_family": {
+                "type": ["boolean", "null"]
+              },
+              "judge_model": {
+                "type": ["string", "null"]
+              },
+              "verdict": {
+                "$ref": "#/components/schemas/Verdict"
+              }
+            },
+            "required": ["verdict"],
+            "type": "object"
+          },
           "ControlSource": {
             "description": "The kind of actor that last changed a Run's control. It is shown to anyone\nwho can see the Run; the person and the reason are not.",
             "oneOf": [
@@ -90249,6 +91044,11 @@
                 "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
                 "type": "string"
+              },
+              {
+                "description": "Serial Fold Verification failed 3 consecutive times after up to 2\nreconciliation Stints (ADR 0271). All Task Layer files are preserved.",
+                "enum": ["fold_verification_failed"],
+                "type": "string"
               }
             ]
           },
@@ -90340,9 +91140,19 @@
           },
           "KanbanCard": {
             "properties": {
+              "budget_limit_nanocredits": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
               "capacity_wait": {
                 "description": "Why a Task of this Card waits for room for its Task Pod, naming what\nholds the room (#1384 decision 10). The longest wait is shown.",
                 "type": ["string", "null"]
+              },
+              "changed_file_count": {
+                "description": "Tier 1 content-free outcome badges (ADR 0271).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
               },
               "closed_at": {
                 "format": "date-time",
@@ -90369,9 +91179,33 @@
                   }
                 ]
               },
+              "flow_spend_nanocredits": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
+              "fold_status": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CardFoldStatus"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "from_another_node": {
                 "default": false,
                 "type": "boolean"
+              },
+              "goal_verdict": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CardGoalVerdict"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "has_tainted_deliverables": {
                 "description": "True when any Deliverable produced under this Card's Root Task has a\nconfirmed Deliverable Taint, including on already-closed Roots\n(ADR 0173, ADR 0253, #1510). Never auto-reopens the closed Thread.",
@@ -90443,6 +91277,16 @@
               },
               "why": {
                 "type": ["string", "null"]
+              },
+              "your_turn_reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/YourTurnReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -90586,6 +91430,20 @@
           },
           "ThreadEnding": {
             "enum": ["completed", "cancelled", "abandoned"],
+            "type": "string"
+          },
+          "Verdict": {
+            "enum": ["met", "not_yet", "impossible"],
+            "type": "string"
+          },
+          "YourTurnReason": {
+            "enum": [
+              "completion_review",
+              "human_request",
+              "approval",
+              "intervention",
+              "work_queue_hold"
+            ],
             "type": "string"
           }
         },
@@ -91817,6 +92675,18 @@
             "required": ["key", "playbook", "description", "seat"],
             "type": "object"
           },
+          "FoldVerificationPolicy": {
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "type": ["string", "null"]
+              },
+              "integration_criteria": {
+                "type": ["string", "null"]
+              }
+            },
+            "type": "object"
+          },
           "GoalRevision": {
             "description": "Monotonically incremented edit revision distinguishing `A -> B -> A` Goal edits.",
             "format": "uint64",
@@ -91908,6 +92778,16 @@
                   "$ref": "#/components/schemas/EvidenceRequirement"
                 },
                 "type": "array"
+              },
+              "fold_verification": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/FoldVerificationPolicy"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "members": {
                 "items": {
@@ -94104,6 +94984,18 @@
             "required": ["key", "playbook", "description", "seat"],
             "type": "object"
           },
+          "FoldVerificationPolicy": {
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "type": ["string", "null"]
+              },
+              "integration_criteria": {
+                "type": ["string", "null"]
+              }
+            },
+            "type": "object"
+          },
           "GoalRevision": {
             "description": "Monotonically incremented edit revision distinguishing `A -> B -> A` Goal edits.",
             "format": "uint64",
@@ -94217,6 +95109,16 @@
                   "$ref": "#/components/schemas/EvidenceRequirement"
                 },
                 "type": "array"
+              },
+              "fold_verification": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/FoldVerificationPolicy"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "members": {
                 "items": {
@@ -96192,6 +97094,10 @@
           "ThreadOpened": {
             "description": "What opening a Thread returns (#1008, ADR 0140): the Thread's own fields\nand, when a person asked an Agent or Node for something, the\nconversation record, the Root Task whose description is the request, and\nits delegation when an Agent was selected.",
             "properties": {
+              "completion_review": {
+                "description": "Whether this Card holds its Root Task at Completion Review before\ncommitting its Fold / Drive publications (`None` inherits the Scratch Space).",
+                "type": ["boolean", "null"]
+              },
               "conversation": {
                 "anyOf": [
                   {
@@ -97858,6 +98764,32 @@
     "responses": {
       "200": {
         "definitions": {
+          "CardFoldStatus": {
+            "enum": [
+              "published",
+              "pending_review",
+              "verifying",
+              "conflict",
+              "refused",
+              "participant_failed"
+            ],
+            "type": "string"
+          },
+          "CardGoalVerdict": {
+            "properties": {
+              "distinct_judge_family": {
+                "type": ["boolean", "null"]
+              },
+              "judge_model": {
+                "type": ["string", "null"]
+              },
+              "verdict": {
+                "$ref": "#/components/schemas/Verdict"
+              }
+            },
+            "required": ["verdict"],
+            "type": "object"
+          },
           "ControlSource": {
             "description": "The kind of actor that last changed a Run's control. It is shown to anyone\nwho can see the Run; the person and the reason are not.",
             "oneOf": [
@@ -97959,6 +98891,11 @@
               {
                 "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
+                "type": "string"
+              },
+              {
+                "description": "Serial Fold Verification failed 3 consecutive times after up to 2\nreconciliation Stints (ADR 0271). All Task Layer files are preserved.",
+                "enum": ["fold_verification_failed"],
                 "type": "string"
               }
             ]
@@ -98121,9 +99058,19 @@
           "ScratchThreadCard": {
             "description": "A Card that works in the Scratch Space.",
             "properties": {
+              "budget_limit_nanocredits": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
               "capacity_wait": {
                 "description": "Why a Task of this Card waits for room for its Task Pod, naming what\nholds the room (#1384 decision 10). The longest wait is shown.",
                 "type": ["string", "null"]
+              },
+              "changed_file_count": {
+                "description": "Tier 1 content-free outcome badges (ADR 0271).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
               },
               "closed_at": {
                 "format": "date-time",
@@ -98160,9 +99107,33 @@
                   }
                 ]
               },
+              "flow_spend_nanocredits": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
+              "fold_status": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CardFoldStatus"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "from_another_node": {
                 "default": false,
                 "type": "boolean"
+              },
+              "goal_verdict": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CardGoalVerdict"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "has_tainted_deliverables": {
                 "description": "True when any Deliverable produced under this Card's Root Task has a\nconfirmed Deliverable Taint, including on already-closed Roots\n(ADR 0173, ADR 0253, #1510). Never auto-reopens the closed Thread.",
@@ -98234,6 +99205,16 @@
               },
               "why": {
                 "type": ["string", "null"]
+              },
+              "your_turn_reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/YourTurnReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -98308,6 +99289,20 @@
           },
           "ThreadEnding": {
             "enum": ["completed", "cancelled", "abandoned"],
+            "type": "string"
+          },
+          "Verdict": {
+            "enum": ["met", "not_yet", "impossible"],
+            "type": "string"
+          },
+          "YourTurnReason": {
+            "enum": [
+              "completion_review",
+              "human_request",
+              "approval",
+              "intervention",
+              "work_queue_hold"
+            ],
             "type": "string"
           }
         },
@@ -102567,6 +103562,10 @@
           "ThreadOpened": {
             "description": "What opening a Thread returns (#1008, ADR 0140): the Thread's own fields\nand, when a person asked an Agent or Node for something, the\nconversation record, the Root Task whose description is the request, and\nits delegation when an Agent was selected.",
             "properties": {
+              "completion_review": {
+                "description": "Whether this Card holds its Root Task at Completion Review before\ncommitting its Fold / Drive publications (`None` inherits the Scratch Space).",
+                "type": ["boolean", "null"]
+              },
               "conversation": {
                 "anyOf": [
                   {
@@ -103369,6 +104368,8 @@
   {
     "json": false,
     "method": "GET",
+    "json": false,
+    "method": "GET",
     "name": "memory-grants-list",
     "path": "/api/memory/grants",
     "query_parameters": ["include_revoked", "run_id", "thread_id"],
@@ -103469,205 +104470,13 @@
     "name": "memory-reconciliation-counter-evidence-list",
     "path": "/api/memory/reconciliation/counter-evidence",
     "query_parameters": ["include_acknowledged", "include_shadow"],
-    "responses": {
-      "200": {
-        "definitions": {
-          "CounterEvidenceListResponse": {
-            "properties": {
-              "counter_evidence": {
-                "items": {
-                  "$ref": "#/components/schemas/CounterEvidenceView"
-                },
-                "type": "array"
-              }
-            },
-            "required": ["counter_evidence"],
-            "type": "object"
-          },
-          "CounterEvidenceView": {
-            "properties": {
-              "acknowledged_at": {
-                "format": "date-time",
-                "type": ["string", "null"]
-              },
-              "acknowledged_by": {
-                "type": ["string", "null"]
-              },
-              "amendment_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "confidence_millionths": {
-                "format": "int32",
-                "type": "integer"
-              },
-              "created_at": {
-                "format": "date-time",
-                "type": "string"
-              },
-              "document_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "fact_document_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "fact_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "reason_code": {
-                "type": "string"
-              },
-              "shadow": {
-                "type": "boolean"
-              },
-              "stage": {
-                "format": "int32",
-                "type": "integer"
-              }
-            },
-            "required": [
-              "id",
-              "amendment_id",
-              "document_id",
-              "fact_id",
-              "fact_document_id",
-              "reason_code",
-              "stage",
-              "confidence_millionths",
-              "shadow",
-              "acknowledged_at",
-              "acknowledged_by",
-              "created_at"
-            ],
-            "type": "object"
-          }
-        },
-        "schema": {
-          "$ref": "#/components/schemas/CounterEvidenceListResponse"
-        }
-      }
-    },
     "source": "server/src/apps/knowledge/views/memory.rs",
     "uuid_parameters": []
   },
   {
-    "json": false,
-    "method": "GET",
     "name": "memory-reconciliation-supersessions-list",
     "path": "/api/memory/reconciliation/supersessions",
-    "query_parameters": ["include_shadow", "include_undone"],
-    "responses": {
-      "200": {
-        "definitions": {
-          "SupersessionListResponse": {
-            "properties": {
-              "supersessions": {
-                "items": {
-                  "$ref": "#/components/schemas/SupersessionView"
-                },
-                "type": "array"
-              }
-            },
-            "required": ["supersessions"],
-            "type": "object"
-          },
-          "SupersessionView": {
-            "properties": {
-              "confidence_millionths": {
-                "format": "int32",
-                "type": "integer"
-              },
-              "created_at": {
-                "format": "date-time",
-                "type": "string"
-              },
-              "id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "loser_document_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "loser_fact_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "loser_topic": {
-                "type": "string"
-              },
-              "node": {
-                "type": ["string", "null"]
-              },
-              "reason_code": {
-                "type": "string"
-              },
-              "scope_kind": {
-                "type": "string"
-              },
-              "shadow": {
-                "type": "boolean"
-              },
-              "stage": {
-                "format": "int32",
-                "type": "integer"
-              },
-              "undone_at": {
-                "format": "date-time",
-                "type": ["string", "null"]
-              },
-              "undone_by": {
-                "type": ["string", "null"]
-              },
-              "verdict_kind": {
-                "type": "string"
-              },
-              "winner_document_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "winner_fact_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "winner_topic": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "id",
-              "scope_kind",
-              "node",
-              "winner_fact_id",
-              "winner_document_id",
-              "winner_topic",
-              "loser_fact_id",
-              "loser_document_id",
-              "loser_topic",
-              "verdict_kind",
-              "reason_code",
-              "stage",
-              "confidence_millionths",
-              "shadow",
-              "undone_at",
-              "undone_by",
-              "created_at"
-            ],
-            "type": "object"
-          }
-        },
-        "schema": {
-          "$ref": "#/components/schemas/SupersessionListResponse"
-        }
-      }
-    },
+    "query_parameters": ["include_undone", "include_shadow"],
     "source": "server/src/apps/knowledge/views/memory.rs",
     "uuid_parameters": []
   },
@@ -104117,34 +104926,6 @@
     "name": "memory-reconciliation-counter-evidence-acknowledge",
     "path": "/api/memory/reconciliation/counter-evidence/{counter_evidence}/acknowledge",
     "query_parameters": [],
-    "responses": {
-      "200": {
-        "definitions": {
-          "AcknowledgeCounterEvidenceResponse": {
-            "properties": {
-              "acknowledged_at": {
-                "format": "date-time",
-                "type": "string"
-              },
-              "id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "rebuilt_topics": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": ["id", "acknowledged_at", "rebuilt_topics"],
-            "type": "object"
-          }
-        },
-        "schema": {
-          "$ref": "#/components/schemas/AcknowledgeCounterEvidenceResponse"
-        }
-      }
-    },
     "source": "server/src/apps/knowledge/views/memory.rs",
     "uuid_parameters": ["counter_evidence"]
   },
@@ -104154,33 +104935,6 @@
     "name": "memory-reconciliation-pin-clear",
     "path": "/api/memory/reconciliation/pins/{pin}/clear",
     "query_parameters": [],
-    "responses": {
-      "200": {
-        "definitions": {
-          "ClearPinResponse": {
-            "properties": {
-              "cleared_at": {
-                "format": "date-time",
-                "type": "string"
-              },
-              "fact_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "pin_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": ["pin_id", "fact_id", "cleared_at"],
-            "type": "object"
-          }
-        },
-        "schema": {
-          "$ref": "#/components/schemas/ClearPinResponse"
-        }
-      }
-    },
     "source": "server/src/apps/knowledge/views/memory.rs",
     "uuid_parameters": ["pin"]
   },
@@ -104190,48 +104944,6 @@
     "name": "memory-reconciliation-supersession-undo",
     "path": "/api/memory/reconciliation/supersessions/{supersession}/undo",
     "query_parameters": [],
-    "responses": {
-      "200": {
-        "definitions": {
-          "UndoSupersessionResponse": {
-            "properties": {
-              "pin_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "pinned_fact_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "rebuilt_topics": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "supersession_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "undone_at": {
-                "format": "date-time",
-                "type": "string"
-              }
-            },
-            "required": [
-              "supersession_id",
-              "pin_id",
-              "pinned_fact_id",
-              "undone_at",
-              "rebuilt_topics"
-            ],
-            "type": "object"
-          }
-        },
-        "schema": {
-          "$ref": "#/components/schemas/UndoSupersessionResponse"
-        }
-      }
-    },
     "source": "server/src/apps/knowledge/views/memory.rs",
     "uuid_parameters": ["supersession"]
   },
@@ -104409,6 +105121,437 @@
     },
     "source": "server/src/apps/registry/views/script_tools.rs",
     "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "completion-reviews",
+    "path": "/api/completion-reviews",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "CardCompletionReview": {
+            "properties": {
+              "decided_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "decided_by": {
+                "type": ["string", "null"]
+              },
+              "detail": {
+                "type": ["string", "null"]
+              },
+              "expected_space_base_version_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "review_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/components/schemas/CompletionReviewStatus"
+              },
+              "thread_revision": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": ["review_id", "status", "thread_revision"],
+            "type": "object"
+          },
+          "CardEvidenceSummary": {
+            "properties": {
+              "details": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "failed": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "passed": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pending": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["passed", "failed", "pending"],
+            "type": "object"
+          },
+          "CardFileDelta": {
+            "properties": {
+              "drive": {
+                "type": ["string", "null"]
+              },
+              "kind": {
+                "$ref": "#/components/schemas/FileDeltaKind"
+              },
+              "path": {
+                "type": "string"
+              },
+              "summary": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["path", "kind"],
+            "type": "object"
+          },
+          "CardFileDeltaSummary": {
+            "properties": {
+              "added": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "deleted": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "fold_status": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CardFoldStatus"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "modified": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "top_paths": {
+                "items": {
+                  "$ref": "#/components/schemas/CardFileDelta"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["added", "modified", "deleted"],
+            "type": "object"
+          },
+          "CardFoldStatus": {
+            "enum": [
+              "published",
+              "pending_review",
+              "verifying",
+              "conflict",
+              "refused",
+              "participant_failed"
+            ],
+            "type": "string"
+          },
+          "CardFoldVerificationSummary": {
+            "properties": {
+              "attempt_count": {
+                "format": "int32",
+                "type": "integer"
+              },
+              "command_passed": {
+                "type": ["boolean", "null"]
+              },
+              "detail": {
+                "type": ["string", "null"]
+              },
+              "integration_verdict": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Verdict"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "required": ["status", "attempt_count"],
+            "type": "object"
+          },
+          "CardGoalVerdict": {
+            "properties": {
+              "distinct_judge_family": {
+                "type": ["boolean", "null"]
+              },
+              "judge_model": {
+                "type": ["string", "null"]
+              },
+              "verdict": {
+                "$ref": "#/components/schemas/Verdict"
+              }
+            },
+            "required": ["verdict"],
+            "type": "object"
+          },
+          "CardOutcomeSummary": {
+            "description": "Six-part host-verified Tier 2 summary for an opened Card and DecisionQueue\n(ADR 0271). Derived strictly from host records, never raw agent text.",
+            "properties": {
+              "budget_limit_nanocredits": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
+              "budget_scope": {
+                "type": ["string", "null"]
+              },
+              "card_number": {
+                "description": "1. Card (`T-<number>`) and Root Task revision.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "completion_review": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CardCompletionReview"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "completion_review_enabled": {
+                "type": "boolean"
+              },
+              "evidence": {
+                "$ref": "#/components/schemas/CardEvidenceSummary",
+                "description": "4. Evidence check status, Goal judge verdict, and Fold verification."
+              },
+              "failure_premise": {
+                "type": ["string", "null"]
+              },
+              "file_deltas": {
+                "$ref": "#/components/schemas/CardFileDeltaSummary",
+                "description": "3. Fold and Drive file deltas."
+              },
+              "flow_spend_nanocredits": {
+                "description": "5. Viewer-authorized flow spend against applicable Budget (`None` when\nthe viewer lacks Budget visibility per `budgets.md` / `org-chart.md`).",
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
+              "fold_verification": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CardFoldVerificationSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "goal": {
+                "description": "2. Goal text or failure premise.",
+                "type": ["string", "null"]
+              },
+              "goal_reason": {
+                "type": ["string", "null"]
+              },
+              "goal_verdict": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CardGoalVerdict"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "prior_drive_versions": {
+                "items": {
+                  "$ref": "#/components/schemas/PriorDriveVersionRef"
+                },
+                "type": "array"
+              },
+              "prior_space_base_version_id": {
+                "description": "6. Rollback target / prior version references + Completion Review gate.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "root_task_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "root_task_revision": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "card_number",
+              "root_task_id",
+              "root_task_revision",
+              "completion_review_enabled",
+              "file_deltas",
+              "evidence"
+            ],
+            "type": "object"
+          },
+          "CompletionReviewStatus": {
+            "enum": [
+              "pending",
+              "approved",
+              "changes_requested",
+              "conflict",
+              "verification_failed"
+            ],
+            "type": "string"
+          },
+          "FileDeltaKind": {
+            "enum": ["added", "modified", "deleted"],
+            "type": "string"
+          },
+          "NodeName": {
+            "description": "The identifier Aidash assigns to a Node, in the same form as a Tenant name:\n`<adjective>-<noun>-<8 random characters>`. Unique within its Deployment,\nnever changed and never reused.",
+            "type": "string"
+          },
+          "PendingCompletionReview": {
+            "properties": {
+              "card_number": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "node": {
+                "$ref": "#/components/schemas/NodeName"
+              },
+              "outcome_summary": {
+                "$ref": "#/components/schemas/CardOutcomeSummary"
+              },
+              "review_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "review_id",
+              "thread_id",
+              "node",
+              "card_number",
+              "title",
+              "outcome_summary",
+              "created_at"
+            ],
+            "type": "object"
+          },
+          "PriorDriveVersionRef": {
+            "properties": {
+              "drive_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "drive_name": {
+                "type": "string"
+              },
+              "version_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "version_number": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              }
+            },
+            "required": ["drive_id", "drive_name"],
+            "type": "object"
+          },
+          "Verdict": {
+            "enum": ["met", "not_yet", "impossible"],
+            "type": "string"
+          }
+        },
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/PendingCompletionReview"
+          },
+          "type": "array"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/management.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "decide_completion_review",
+    "path": "/api/completion-reviews/{id}/decide",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "CardCompletionReview": {
+            "properties": {
+              "decided_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "decided_by": {
+                "type": ["string", "null"]
+              },
+              "detail": {
+                "type": ["string", "null"]
+              },
+              "expected_space_base_version_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "review_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/components/schemas/CompletionReviewStatus"
+              },
+              "thread_revision": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": ["review_id", "status", "thread_revision"],
+            "type": "object"
+          },
+          "CompletionReviewStatus": {
+            "enum": [
+              "pending",
+              "approved",
+              "changes_requested",
+              "conflict",
+              "verification_failed"
+            ],
+            "type": "string"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/CardCompletionReview"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/views/management.rs",
+    "uuid_parameters": ["id"]
   },
   {
     "json": true,

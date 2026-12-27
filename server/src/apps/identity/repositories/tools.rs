@@ -732,6 +732,7 @@ mod tests {
 				completion_criteria: "Read the page.".into(),
 				evidence_requirements: vec![],
 				why: "Process pages independently.".into(),
+				fold_verification: None,
 			}],
 			entry_points: vec!["feeder".into()],
 			exit_points: vec!["sink".into()],
@@ -940,6 +941,7 @@ mod tests {
 					completion_criteria: "Read item.".into(),
 					evidence_requirements: vec![],
 					why: "Scale q1.".into(),
+					fold_verification: None,
 				},
 				aidash_domain::topology::LoadBalancing {
 					acceptance: None,
@@ -950,6 +952,7 @@ mod tests {
 					completion_criteria: "Review item.".into(),
 					evidence_requirements: vec![],
 					why: "Scale q2.".into(),
+					fold_verification: None,
 				},
 			],
 			entry_points: vec!["feeder".into()],

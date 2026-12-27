@@ -99,12 +99,30 @@ impl Executor<'_> {
 		};
 		let directory = scripts::directory(run.task_id);
 		let field = invocation.language.code_field();
-		let tool_calls = scripts::plan(invocation, &directory)
+		let mut invocation = invocation.clone();
+		let key_scope = if let Some(feedback) = completion_review::feedback(run) {
+			// Router stdin is a JSON object. A Watcher normally has empty stdin.
+			let mut input = if invocation.stdin.trim().is_empty() {
+				json!({})
+			} else {
+				serde_json::from_str(&invocation.stdin)?
+			};
+			input
+				.as_object_mut()
+				.ok_or_else(|| Error::Invalid("invalid Duty script input".into()))?
+				.insert("completion_feedback".into(), json!(feedback));
+			invocation.stdin = serde_json::to_string(&input)?;
+			aidash_domain::settlement::AttemptId::for_run(run.id, run.context.completion_attempt)
+				.as_uuid()
+		} else {
+			run.id
+		};
+		let tool_calls = scripts::plan(&invocation, &directory)
 			.into_iter()
 			.enumerate()
 			.map(|(index, code)| {
 				let mut arguments = json!({
-					"idempotency_key": scripts::call_key(run.id, index),
+					"idempotency_key": scripts::call_key(key_scope, index),
 					"expected_revision": 0,
 				});
 				arguments[field] = json!(code);
@@ -359,6 +377,12 @@ impl Executor<'_> {
 			.await?;
 		if let Some(guard) = guard {
 			guard.action("task.complete", "task", run.task_id).await?;
+		}
+		if !self
+			.prepare_before_complete(outside, home, run, token, &completion)
+			.await?
+		{
+			return Ok(());
 		}
 		match home.complete(&key, &completion, &[]).await {
 			// The Card Writer ends this Run; the worker no longer holds it.

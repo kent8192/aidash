@@ -1608,9 +1608,12 @@ async fn recovery_serves_workers_behind_a_future_wait(
 	)
 	.await;
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	crate::apps::execution::activation::repositories::durable::request_native(tx.as_mut(), collector)
-		.await
-		.unwrap();
+	crate::apps::execution::activation::repositories::durable::request_native(
+		tx.as_mut(),
+		collector,
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 
 	let ready = async |thread, task, age| {
@@ -1638,7 +1641,10 @@ async fn recovery_serves_workers_behind_a_future_wait(
 	} else {
 		[conductor, first, second]
 	};
-	assert_eq!(fair_ids(&store).await, [collector, expected[0], expected[1], expected[2]]);
+	assert_eq!(
+		fair_ids(&store).await,
+		[collector, expected[0], expected[1], expected[2]]
+	);
 	for id in expected {
 		let token = Uuid::new_v4();
 		let run = store.lease_run(token, 30).await.unwrap().unwrap();
