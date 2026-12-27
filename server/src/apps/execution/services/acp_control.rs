@@ -370,7 +370,9 @@ async fn put_raw_blob(
 						.to_owned(),
 				)
 				.to_string(PostgresQueryBuilder);
-			crate::database::native::query(&sql).execute(&mut **tx).await?;
+			crate::database::native::query(&sql)
+				.execute(&mut **tx)
+				.await?;
 			Ok(())
 		})
 		.await?;
