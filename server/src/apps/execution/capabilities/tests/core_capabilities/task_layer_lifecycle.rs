@@ -366,12 +366,18 @@ async fn read_saved_copy(c: &CoreFixture, checkpoint: &CheckpointRow) -> Vec<u8>
 	bytes
 }
 
-pub(super) async fn verify_volume_release(c: &CoreFixture, task_id: Uuid) {
+/// Decision 15 in #1384 checks the saved contents and volume reclamation.
+/// The lifecycle scenarios below also check the Runner journal (#1731).
+pub(super) async fn verify_volume_release(
+	c: &CoreFixture,
+	task_id: Uuid,
+) -> BTreeMap<String, Vec<u8>> {
 	let cluster = load_cluster_profile();
-	verify_released_layer_and_read_blob(c, &cluster.runner, task_id).await;
+	let bytes = read_released_volume(c, &cluster.runner, task_id).await;
+	extract_tar_files(&bytes)
 }
 
-async fn verify_released_layer_and_read_blob(
+async fn read_released_volume(
 	c: &CoreFixture,
 	runner: &aidash_server::capabilities::RunnerProfile,
 	task_id: Uuid,
@@ -406,8 +412,15 @@ async fn verify_released_layer_and_read_blob(
 		layer.id
 	);
 
-	let bytes = read_saved_copy(c, final_cp).await;
+	read_saved_copy(c, final_cp).await
+}
 
+async fn verify_released_layer_and_read_blob(
+	c: &CoreFixture,
+	runner: &aidash_server::capabilities::RunnerProfile,
+	task_id: Uuid,
+) -> Vec<u8> {
+	let bytes = read_released_volume(c, runner, task_id).await;
 	let journal = runner
 		.journal
 		.as_ref()

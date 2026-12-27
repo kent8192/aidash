@@ -309,7 +309,14 @@ async fn room(c: CoreFixture, first: aidash_server::domain::Run, worker: Capabil
 	};
 
 	end_task(&c, &first).await;
-	super::task_layer_lifecycle_tests::verify_volume_release(&c, first.task_id).await;
+	let saved = super::task_layer_lifecycle_tests::verify_volume_release(&c, first.task_id).await;
+	let path = format!("work/threads/{}/kept.txt", first.thread_id);
+	assert_eq!(
+		saved.get(&path).map(Vec::as_slice),
+		Some(b"kept".as_slice()),
+		"missing {path} in saved copy: {:?}",
+		saved.keys()
+	);
 	reported_room(&c, true).await;
 	let op = shell(&c, second.id, &retry_revision, "printf second").await;
 	let fitted = operation_until(&c, second.id, "shell", &op["operation_id"], &["completed"]).await;
