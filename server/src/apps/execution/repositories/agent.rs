@@ -417,6 +417,18 @@ impl ExecutionStore for RunStore {
 		.await?;
 		Ok(())
 	}
+	/// Keep the worker lease and adopt the saved revision before continuing judgment.
+	async fn checkpoint_goal(&self, run: &mut Run, token: Uuid) -> Result<()> {
+		*run = Store::save_run(
+			&self.store,
+			&self.scope,
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::GoalCheckpoint,
+		)
+		.await?;
+		Ok(())
+	}
 	async fn checkpoint_memory_recall(&self, run: &mut Run, token: Uuid) -> Result<()> {
 		*run = Store::save_run(
 			&self.store,

@@ -4830,7 +4830,7 @@ impl<'a> Executor<'a> {
 							None
 						};
 						let verdict = if let Some(goal_revision) = goal_revision {
-							let Some(verdict) = Box::pin(self.judge_goal(outside, run, token, &agent, home.as_ref(), visibility, &result.text, &evidence, judged_goal.clone(), goal_revision)).await? else {
+							let Some(verdict) = Box::pin(self.judge_goal(outside, run, token, &agent, home.as_ref(), visibility, &result.text, &evidence, &answer.attachments, judged_goal.clone(), goal_revision)).await? else {
 								return Ok(());
 							};
 							verdict

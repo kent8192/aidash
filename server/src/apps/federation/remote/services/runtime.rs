@@ -1702,12 +1702,11 @@ impl Home {
 			output.apply_refusal_note();
 			output.value
 		} else {
-			self.command("goal_verdict", json!({
-				"run_id": self.run.id,
-				"key": format!("{}:goal-verdict:{}:{}:{}", self.run.id, verdict.response_epoch, revision.get(), crate::registry::digest(&json!(verdict.goal))),
-				"goal_revision": revision,
-				"verdict": verdict
-			})).await
+			self.command(
+				"goal_verdict",
+				aidash_domain::identity::commands::goal_verdict(self.run.id, verdict, revision),
+			)
+			.await
 		}
 	}
 	pub async fn complete(

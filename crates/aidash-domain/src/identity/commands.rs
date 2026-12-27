@@ -11,6 +11,20 @@ pub struct Metadata {
 	pub digest: String,
 	pub request_key: String,
 }
+/// Keep the wire identity stable across lost acknowledgments and worker restarts.
+pub fn goal_verdict(
+	run_id: Uuid,
+	verdict: &crate::goal::VerdictRecord,
+	revision: crate::goal::scope::GoalRevision,
+) -> Value {
+	json!({
+	"run_id": run_id,
+	"key": format!("{}:goal-verdict:{}:{}:{}", run_id, verdict.response_epoch, revision.get(), registry::rules::digest(&json!(verdict.goal))),
+	"goal_revision": revision,
+	"verdict": verdict
+	})
+}
+
 pub fn prepare(operation: &str, data: &Value) -> Result<Metadata> {
 	if matches!(
 		operation,

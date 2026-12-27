@@ -10620,6 +10620,7 @@ async fn recovered_step_emits_count_and_resets_it_only_when_the_step_ends(mut fi
 			ContextSummaryRevoked,
 			ExposureFallback,
 			AnswerInvalid,
+			GoalCheckpoint,
 			GoalChanged,
 			GoalNotYet,
 			GoalWaiting,
