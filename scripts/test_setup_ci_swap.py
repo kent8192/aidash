@@ -265,13 +265,21 @@ class SetupCISwapTests(unittest.TestCase):
         # after the Docker layer cache or restored artifacts consume the reserve.
         # The workflow layout is fixed; no PyYAML dependency is needed in CI.
         workflows = Path(__file__).resolve().parents[1] / ".github" / "workflows"
-        for filename, job, last_restore, compiler in (
+        for filename, job, restores, compiler in (
             (
-                "rust-partition.yml", "test", "scripts/restore-rust-partition.sh",
+                "rust-partition.yml",
+                "test",
+                ("scripts/restore-rust-partition.sh", "pattern: rust-test-postgres"),
                 "scripts/measure-server-rustc.py scripts/test-rust.sh",
             ),
             (
-                "ci.yml", "enterprise", "cache-to: type=gha,mode=max,scope=aidash-test-postgres",
+                "ci.yml",
+                "enterprise",
+                (
+                    "Swatinem/rust-cache",
+                    "cache-from: type=gha,scope=aidash-test-postgres",
+                    "cache-to: type=gha,mode=max,scope=aidash-test-postgres",
+                ),
                 "cargo test --locked --manifest-path enterprise/Cargo.toml",
             ),
         ):
@@ -280,11 +288,10 @@ class SetupCISwapTests(unittest.TestCase):
                 block = re.search(rf"^  {job}:\n((?:    .*\n|\n)+)", content, re.MULTILINE)
                 self.assertIsNotNone(block)
                 steps = re.split(r"^      - ", block.group(1), flags=re.MULTILINE)
-                docker_cache = next(
-                    i for i, step in enumerate(steps)
-                    if "cache-from: type=gha,scope=aidash-test-postgres" in step
+                last_restore = max(
+                    next(i for i, step in enumerate(steps) if marker in step)
+                    for marker in restores
                 )
-                restore = next(i for i, step in enumerate(steps) if last_restore in step)
                 build = next(i for i, step in enumerate(steps) if compiler in step)
                 checks = [
                     i for i, step in enumerate(steps)
@@ -292,7 +299,7 @@ class SetupCISwapTests(unittest.TestCase):
                     and not re.search(r"^        (?:if|continue-on-error):", step, re.MULTILINE)
                 ]
                 self.assertTrue(
-                    any(max(docker_cache, restore) < check < build for check in checks),
+                    any(last_restore < check < build for check in checks),
                     f"{filename}: verify swap and disk reserve after the last cache/restore, before compile",
                 )
 
