@@ -10,6 +10,12 @@ use aidash_application::OutsideTx;
 use serde_json::Value;
 use uuid::Uuid;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamCheck {
+	Open,
+	Idle,
+}
+
 #[derive(Clone)]
 pub struct Threads {
 	pub store: Store,
@@ -577,9 +583,13 @@ impl Threads {
 	}
 
 	/// Idle checks use one unlocked snapshot; each emitted frame still obtains a live lease.
-	pub(crate) async fn stream_authority(&self, thread: Option<Uuid>) -> Result<()> {
+	pub(crate) async fn stream_authority(
+		&self,
+		thread: Option<Uuid>,
+		check: StreamCheck,
+	) -> Result<()> {
 		aidash_application::authorization::stream::authority(
-			&crate::bootstrap::stream_authority_store(self),
+			&crate::bootstrap::stream_authority_store(self, check),
 			thread,
 		)
 		.await

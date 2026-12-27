@@ -276,6 +276,7 @@ pub async fn prepare_embed_input(
 		operations: vec![Operation::Embeddings],
 		max_output_tokens: Some(1),
 		cache_breakpoints: false,
+		extended_cache_ttl: false,
 		call: None,
 		hosts: vec![],
 	});

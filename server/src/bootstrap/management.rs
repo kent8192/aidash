@@ -21,6 +21,11 @@ use std::process;
 #[cfg(not(target_arch = "wasm32"))]
 pub const DEBUG_WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 
+/// A claimed or delegated Run can overflow a release worker's 2 MiB stack.
+/// Use the 8 MiB budget exercised by the integration tests.
+#[cfg(not(target_arch = "wasm32"))]
+const RELEASE_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 /// Every settings load passes through the build's Offering check, so a command
 /// refuses another build's Offering before it prepares any service.
 struct ProjectProvider;
@@ -40,16 +45,18 @@ impl CapabilityProvider for ProjectProvider {
 	}
 }
 
-/// Returns the explicit stack size for debug builds when `RUST_MIN_STACK` is unset.
+/// Leave thread sizing to the standard library when the operator sets `RUST_MIN_STACK`.
 #[cfg(not(target_arch = "wasm32"))]
-fn debug_stack_size(
+fn worker_stack_size(
 	debug_assertions: bool,
 	rust_min_stack: Option<&std::ffi::OsStr>,
 ) -> Option<usize> {
-	if debug_assertions && rust_min_stack.is_none() {
+	if rust_min_stack.is_some() {
+		None
+	} else if debug_assertions {
 		Some(DEBUG_WORKER_STACK_BYTES)
 	} else {
-		None
+		Some(RELEASE_WORKER_STACK_BYTES)
 	}
 }
 
@@ -99,11 +106,9 @@ pub fn main(build: &'static Build, compatibility: bool) {
 			eprintln!("Warning: the open file limit could not be raised: {error}");
 		}
 	}
-	// An explicit RUST_MIN_STACK still decides, as it does for every other
-	// thread; release builds keep Tokio's default. In debug builds, polling
-	// `run(compatibility)` on a dedicated thread ensures the configured stack
-	// size applies to the startup future as well as Tokio workers (#2126).
-	let stack_size = debug_stack_size(
+	// Debug builds also poll the startup future on a dedicated thread with
+	// the configured stack size (#2126). Release startup stays on the main thread.
+	let stack_size = worker_stack_size(
 		cfg!(debug_assertions),
 		std::env::var_os("RUST_MIN_STACK").as_deref(),
 	);
@@ -223,11 +228,12 @@ mod tests {
 	}
 
 	#[test]
-	fn debug_stack_size_applies_only_to_debug_without_rust_min_stack() {
-		assert_eq!(debug_stack_size(true, None), Some(DEBUG_WORKER_STACK_BYTES));
-		assert_eq!(debug_stack_size(true, Some(OsStr::new("33554432"))), None);
-		assert_eq!(debug_stack_size(false, None), None);
-		assert_eq!(debug_stack_size(false, Some(OsStr::new("33554432"))), None);
+	fn worker_stack_defaults_apply_only_when_rust_min_stack_is_unset() {
+		assert_eq!(worker_stack_size(true, None), Some(16 * 1024 * 1024));
+		assert_eq!(worker_stack_size(false, None), Some(8 * 1024 * 1024));
+		let explicit = Some(OsStr::new("33554432"));
+		assert_eq!(worker_stack_size(true, explicit), None);
+		assert_eq!(worker_stack_size(false, explicit), None);
 	}
 
 	#[test]

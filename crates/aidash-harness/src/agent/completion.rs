@@ -485,12 +485,13 @@ impl Executor<'_> {
 			run.context.goal_transcript.as_ref().ok_or_else(|| {
 				Error::Invalid("The working model transcript is unavailable".into())
 			})?;
+		let cache_ttl = config.resolve_standalone_prompt_cache_ttl(agent.prompt_cache);
 		let cache = if run.context.cache_features().model_calls {
 			Some(JudgeCache {
 				scope: self.environment.cache_scope(run).await?,
 				run: run.id,
-				explicit: config.resolve_prompt_cache(agent.prompt_cache)
-					== CacheResolution::Markers,
+				explicit: cache_ttl.is_some(),
+				ttl: cache_ttl,
 			})
 		} else {
 			None
@@ -546,18 +547,12 @@ impl std::io::Write for EscapedStringCountWriter {
 	}
 }
 
-/// The judge's request. A long Run's transcript may not fit the judge model's window, so the
-/// oldest history messages are left out first, then the Run-stable attachments; the judge
-/// receives as many recent turns as fit, sees the answer, and is told how many
-/// messages were left out. Captured command output is shortened if it still
-/// prevents the request from fitting, while retaining the command and exit code.
-///
-/// Measures candidate sizes via borrowed slices without cloning `transcript`
-/// per candidate; clones `transcript` at most once for the winning request (ADR 0246).
+/// Routing and cache policy for the judge request.
 pub(super) struct JudgeCache {
 	pub scope: aidash_domain::projection::CacheScope,
 	pub run: Uuid,
 	pub explicit: bool,
+	pub ttl: Option<aidash_domain::provider::cache::ResolvedCacheTtl>,
 }
 
 /// Transfer evidence as quoted data. The judge never inherits a system
@@ -641,6 +636,8 @@ pub(super) fn judge_request(
 /// receives as many recent turns as fit, sees the answer, and is told how many
 /// messages were left out. Captured command output is shortened if it still
 /// prevents the request from fitting, while retaining the command and exit code.
+///
+/// Candidate windows borrow the transcript. Only the selected window needs a clone (ADR 0246).
 pub(super) fn build_judge_request(
 	goal: &str,
 	transcript: &ModelContext,
@@ -683,6 +680,7 @@ pub(super) fn build_judge_request(
 					cache_scope: Some(cache.scope.clone()),
 					routing_run: Some(cache.run),
 					cache_breakpoints: cache.explicit,
+					cache_ttl: cache.ttl.filter(|_| cache.explicit),
 					input_format,
 					..Default::default()
 				},

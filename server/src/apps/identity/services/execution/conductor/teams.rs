@@ -299,23 +299,7 @@ pub(crate) async fn require_delivery_history(access: &mut Access, root: Uuid) ->
 }
 
 pub(crate) async fn parent_thread(access: &mut Access, thread: Uuid) -> Result<Option<Uuid>> {
-	parent_thread_in(&mut **access.tx, thread).await
-}
-
-async fn parent_thread_in(
-	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
-	thread: Uuid,
-) -> Result<Option<Uuid>> {
-	native::query_scalar::<Option<Uuid>>(
-		&Query::select()
-			.column(Alias::new("card_thread_id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(tx)
-	.await
-	.map(Option::flatten)
+	super::requests::parent_card(&mut **access.tx, thread).await
 }
 
 /// The recorded source and its enclosing Threads. Use only during a proof
@@ -379,7 +363,7 @@ pub(crate) async fn node_input_candidate(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run: &aidash_domain::RunMetadata,
 ) -> Result<Option<(Uuid, Uuid)>> {
-	let Some(card) = parent_thread_in(tx, run.thread_id).await? else {
+	let Some(card) = super::requests::parent_card(tx, run.thread_id).await? else {
 		return Ok(None);
 	};
 	let Some(state) = journal::read(tx, card).await? else {
@@ -1517,11 +1501,16 @@ pub(super) fn participant_position(doc: &Topology, id: &str) -> Position {
 			&& thread.participants.iter().any(|member| member == id)
 			&& !matches!(&thread.wake, Some(topology::Wake::Moderator(member)) if member == id)
 	});
+	let asks = doc.threads.iter().any(|thread| {
+		thread.writers.iter().any(|writer| writer == id)
+			&& thread.ask.iter().any(|[asker, _]| asker == id)
+	});
 	Position::Participant(RoleSeat {
 		entry: doc.entry_points.iter().any(|member| member == id),
 		exit: doc.exit_points.iter().any(|member| member == id),
 		moderator,
 		board,
+		asks,
 	})
 }
 
@@ -2816,9 +2805,16 @@ async fn stage_and_archive_exchange(
 	} else {
 		format!("team-result:{key}")
 	};
-	let audience =
+	// An exchange's source is the sender's archive copy. The link post and
+	// addressed notices deliver the reply. Publishing the source to the whole
+	// Subnode also puts it in unrelated participants' Thread previews.
+	let audience = if exchange_id.is_some() && input.get("result").is_none() {
+		aidash_domain::provenance::Audience::Run(run.id)
+	} else {
+		// A named Task Plan result uses this very message as its confirmed version.
 		crate::store::Store::resolve_run_audience(&mut **access.tx, Some(run.id), run.thread_id)
-			.await?;
+			.await?
+	};
 	let message = Message::publish_message(
 		&mut **access.tx,
 		crate::apps::workspaces::models::NewMessage {
@@ -4654,16 +4650,7 @@ async fn participate_inner(
 
 /// Return a nested Thread's open parent.
 pub(crate) async fn link_root(access: &mut Access, thread: Uuid) -> Result<Option<Uuid>> {
-	let root: Option<Uuid> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("card_thread_id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **access.tx)
-	.await?
-	.flatten();
+	let root = parent_thread(access, thread).await?;
 	if let Some(root) = root {
 		require_open_root(access, root).await?;
 	}

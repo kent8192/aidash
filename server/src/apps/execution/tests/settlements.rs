@@ -786,6 +786,45 @@ fn boundary_failure_disclosure_and_forbidden_http_body_preserve_adr_0120() {
 	assert_eq!(body, json!({"error": "forbidden"}));
 }
 
+#[rstest]
+#[tokio::test]
+async fn new_invocation_requires_one_journal_statement(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let w = World::new(database.await, run).await;
+	let run = w.run().await;
+	let mut tx = w.begin().await;
+	let key = format!("{}:second", run.id);
+	let input = json!({"path":"file"});
+	let (opened, sql) = crate::egress_tests::statements::recorded(w.store.start_invocation_in(
+		&mut tx,
+		&run,
+		&key,
+		"workspace_write",
+		&input,
+		false,
+	))
+	.await;
+	let (first, unexecuted) = opened.unwrap();
+	assert!(unexecuted);
+	assert_eq!(first.status, "STARTED");
+	assert_eq!(sql.iter().filter(|s| s.contains("invocations")).count(), 1);
+	tx.commit().await.unwrap();
+
+	// The first attempt may already have had its effect.
+	let mut tx = w.begin().await;
+	let (retry, unexecuted) = w
+		.store
+		.start_invocation_in(&mut tx, &run, &key, "workspace_write", &input, false)
+		.await
+		.unwrap();
+	assert!(!unexecuted);
+	assert_eq!(retry.status, "UNCERTAIN");
+	assert_eq!(retry.created_at, first.created_at);
+	tx.rollback().await.unwrap();
+}
+
 /// The port believes the caller only about how the attempt ended.
 #[rstest]
 #[tokio::test]
@@ -1333,6 +1372,70 @@ async fn the_port_refuses_a_remote_run_and_a_queue_item(
 		&task,
 	)
 	.await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn child_creation_checks_for_replay_only_after_the_parent_ends(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let (store, acme, _blobs) = setup_store(&database).await;
+	let thread = store
+		.create_thread(&acme, "alice", "Children")
+		.await
+		.unwrap();
+	let parent = store
+		.create_task(
+			&acme,
+			thread.id,
+			&new_task("Parent", None, None),
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	let input = new_task("Child", None, Some(parent.id));
+	let key = Some("child");
+	let mut tx = store.pool.begin(&acme).await.unwrap();
+	let (child, sql) = crate::egress_tests::statements::recorded(
+		store.create_task_in(&mut tx, thread.id, &input, "alice", key),
+	)
+	.await;
+	let child = child.unwrap();
+	tx.commit().await.unwrap();
+	// Only the INSERT needs the key while the parent is open.
+	assert_eq!(sql.iter().filter(|s| s.contains("creation_key")).count(), 1);
+	let replay = async || {
+		store
+			.create_task(&acme, thread.id, &input, "alice", key)
+			.await
+			.unwrap()
+	};
+	assert_eq!(replay().await.id, child.id);
+	let different = new_task("Different", None, Some(parent.id));
+	assert!(matches!(
+		store
+			.create_task(&acme, thread.id, &different, "alice", key)
+			.await,
+		Err(crate::Error::Conflict(_))
+	));
+
+	for task in [&child, &parent] {
+		store
+			.abandon_task(&acme, task.id, task.revision, "Done")
+			.await
+			.unwrap();
+	}
+	assert_eq!(replay().await.id, child.id);
+	for fresh in [Some("new-child"), None] {
+		assert!(matches!(
+			store
+				.create_task(&acme, thread.id, &input, "alice", fresh)
+				.await,
+			Err(crate::Error::Conflict(_))
+		));
+	}
 }
 
 /// A Task that nobody started has no Run whose phase could name its end. The
@@ -2132,6 +2235,46 @@ async fn finalization_preserves_the_home_verdict_for_freeze_after_restart(
 	.unwrap();
 	tx.commit().await.unwrap();
 	assert_eq!(frozen.record.outcome().verdict_ref(), Some(&expected));
+}
+
+#[rstest]
+#[case::legacy(SettlementVersion::HomeOnly)]
+#[case::current(SettlementVersion::Frozen)]
+#[tokio::test]
+async fn a_declaration_cannot_be_cancelled_as_unsent_after_freezing(
+	#[future] database: DatabaseFixture,
+	mut run: Record,
+	#[case] version: SettlementVersion,
+) {
+	run.context.0["task_outcome"] = json!({"outcome":"could_not","reason":"instrument offline"});
+	let w = World::new(database.await, run).await;
+	let phase = aidash_domain::RunPhase::Cancelled;
+	let mut tx = w.begin().await;
+	assert!(
+		terminal::run_end_in(tx.as_mut(), w.run, phase)
+			.await
+			.unwrap()
+			.has_unsettled_declaration()
+	);
+	terminal::freeze_in(
+		tx.as_mut(),
+		w.run,
+		aidash_domain::RunPhase::Failed,
+		&Ending::default(),
+		version,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	let mut tx = w.begin().await;
+	assert!(
+		!terminal::run_end_in(tx.as_mut(), w.run, phase)
+			.await
+			.unwrap()
+			.has_unsettled_declaration()
+	);
+	tx.commit().await.unwrap();
 }
 
 #[rstest]

@@ -70,6 +70,11 @@ pub(crate) struct FailureDelivery {
 	pub target: FailureTarget,
 }
 
+enum FailureResolution {
+	Delivered(Result<TaskStatus>),
+	CancelledDeclaration(Uuid),
+}
+
 /// Cancelled Runs can settle even when no worker covers their requirements.
 pub(crate) fn run_unblocked() -> Condition {
 	Condition::all().add(Expr::col(a("control")).eq(Expr::value("CANCELLED")))
@@ -342,7 +347,81 @@ impl Store {
 		worker: Uuid,
 		result: Result<TaskStatus>,
 	) -> Result<()> {
+		self.resolve_failure_delivery(
+			scope,
+			delivery,
+			worker,
+			FailureResolution::Delivered(result),
+		)
+		.await?;
+		Ok(())
+	}
+
+	/// Local Node deletion also stops the receiver. Only a committed Home
+	/// cancellation for this exact attempt can replace failure delivery.
+	pub(crate) async fn finish_cancelled_declaration(
+		&self,
+		federation: &crate::federation::Federation,
+		scope: &TenancyScope,
+		delivery: &FailureDelivery,
+		worker: Uuid,
+	) -> Result<bool> {
+		let run = &delivery.metadata;
+		if run.control != aidash_domain::RunControl::Cancelled
+			|| delivery.target != FailureTarget::Failed
+			|| run.causes.ended_by() != Some(aidash_domain::run_state::TerminalKind::CouldNot)
+			|| run.is_local(self.deployment.as_str())
+			|| !aidash_application::authorization::peer::admission::run_cancelled(
+				&crate::bootstrap::peer_admission_records(self),
+				run,
+			)
+			.await?
+		{
+			return Ok(false);
+		}
+		let saved = self.run(scope, run.id).await?;
+		if saved.context.final_completion.is_some() || saved.context.final_settlement.is_some() {
+			return Ok(false);
+		}
+		let attempt =
+			aidash_domain::settlement::AttemptId::for_run(run.id, saved.context.completion_attempt)
+				.as_uuid();
+		let home = crate::federation::Home::for_delivery(federation.clone(), run.clone());
+		// A negative reply, an older Home or an unavailable peer leaves the
+		// existing delivery owner responsible for sending or persisting a retry.
+		if !matches!(
+			home.command::<bool>(
+				"run_message_cancelled_attempt",
+				json!({"attempt_id":attempt})
+			)
+			.await,
+			Ok(true)
+		) {
+			return Ok(false);
+		}
+		self.resolve_failure_delivery(
+			scope,
+			delivery,
+			worker,
+			FailureResolution::CancelledDeclaration(attempt),
+		)
+		.await
+	}
+
+	async fn resolve_failure_delivery(
+		&self,
+		scope: &TenancyScope,
+		delivery: &FailureDelivery,
+		worker: Uuid,
+		resolution: FailureResolution,
+	) -> Result<bool> {
 		use aidash_domain::run_state::{CurrentWait, TransientError, WaitKind};
+		let (result, confirmed_attempt) = match resolution {
+			FailureResolution::Delivered(result) => (result, None),
+			FailureResolution::CancelledDeclaration(attempt) => {
+				(Ok(TaskStatus::Cancelled), Some(attempt))
+			}
+		};
 		let now = Utc::now();
 		let delivery_slot = aidash_domain::card_settlement::FailureDeliverySlot {
 			run_id: delivery.metadata.id,
@@ -442,156 +521,155 @@ impl Store {
 		let store = self.clone();
 		let scope = scope.clone();
 		let m = delivery.metadata.clone();
-		let (closed, wakes) =
-			crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-				Box::pin(async move {
-					store
-						.pool
-						.scoped_with(outside, &scope, async |tx| {
-							let end = if state.phase().is_terminal() {
-								Some(
-									terminal_port::run_end_in(tx.as_mut(), m.id, state.phase())
-										.await?,
-								)
-							} else {
-								None
-							};
-							let state = match &end {
-								Some(end) => terminal_port::ended_state(end.phase())?,
-								None => state,
-							};
-							let mut query = Query::update();
-							query
-								.value_expr(
-									a("pending"),
-									Expr::value(crate::domain::run_state::encode(
-										&state,
-										&RecoveryState::default(),
-									)?),
-								)
-								.value_expr(
-									a("revision"),
-									Expr::col(a("revision")).add(Expr::value(1)),
-								)
-								.value_expr(a("updated_at"), Expr::current_timestamp())
-								.value_expr(a("lease_owner"), Expr::cust("NULL"))
-								.value_expr(a("causes"), causes)
-								.and_where(Expr::col(a("id")).eq(Expr::value(m.id)))
-								.and_where(Expr::col(a("revision")).eq(Expr::value(m.revision)))
-								.and_where(Expr::col(a("lease_owner")).eq(Expr::value(worker)))
-								.and_where(crate::apps::execution::models::RunLease::live(
-									"task_executions",
-								))
-								.and_where(Expr::cust(
-									"phase='WAITING' AND set_config('aidash.input_ledger_worker','true',true)='true'",
-								));
-							let updated = match end {
-								Some(end) => {
-									// The Run saved why it failed before it told its Home.
-									end.commit_in(tx.as_mut(), &Ending::default(), &mut query)
-										.await?
-										.is_some()
-								}
-								None => {
-									query.value(a("phase"), state.phase().as_str());
-									let saved: Option<aidash_domain::run_state::RawRun> =
-										crate::database::lock_order::execute_built_row_update(
-											tx.as_mut(),
-											crate::database::lock_order::LockResource::TaskExecutions,
-											m.id,
-											&mut query,
-										)
-										.await?;
-									saved.is_some()
-								}
-							};
-							if !updated {
-								return Err(Error::Conflict(
-									"failure delivery lease or revision lost".into(),
-								));
-							}
-							crate::apps::execution::models::RunLease::release(
-								tx.as_mut(),
-								m.id,
-								worker,
-							)
-							.await?;
-							let mut wakes = super::super::interventions::PostCommitWakes::empty();
-							if state.phase().is_terminal() {
-								wakes.extend(
-									super::super::interventions::transition(
-										&mut *tx,
-										m.id,
-										aidash_domain::intervention::Recovery::Automatic,
-										"",
-									)
-									.await?,
-								);
-								// Before the first event; see `lock_end`.
-								crate::apps::execution::repositories::subnodes::lock_for_end(
-									tx, m.id,
-								)
-								.await?;
-								crate::apps::execution::models::HumanRequest::close_for_run(
-									tx.as_mut(),
-									m.id,
-								)
-								.await?;
-								crate::authorization::execution::conductor::journal::record_run_ended_in(
-									&mut **tx,
-									m.id,
-									m.task_id,
-									state.phase(),
-								)
-								.await?;
-							}
-							store
-								.run_event(
-									tx,
-									m.id,
-									m.is_local(store.deployment.as_str()).then_some(m.thread_id),
-									kind.as_str(),
-									json!({"run_id":m.id,"task_id":m.task_id,"phase":state.phase(),"delivery_error":error}),
-								)
-								.await?;
-							// Failure delivery can itself be the terminal transition.
-							// Only a cancellation ends what the creator built (#1012).
-							if cancel_subnodes
-								|| state.phase() == aidash_domain::RunPhase::Cancelled
+		let resolved = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						let end = if state.phase().is_terminal() {
+							let end =
+								terminal_port::run_end_in(tx.as_mut(), m.id, state.phase()).await?;
+							if let Some(attempt) = confirmed_attempt
+								&& !end.can_reconcile_cancellation(attempt)
 							{
-								store
-									.subnode_control_in(
-										tx,
+								return Ok(None);
+							}
+							Some(end)
+						} else {
+							None
+						};
+						let state = match &end {
+							Some(end) => terminal_port::ended_state(end.phase())?,
+							None => state,
+						};
+						let mut query = Query::update();
+						query
+							.value_expr(
+								a("pending"),
+								Expr::value(crate::domain::run_state::encode(
+									&state,
+									&RecoveryState::default(),
+								)?),
+							)
+							.value_expr(a("revision"), Expr::col(a("revision")).add(Expr::value(1)))
+							.value_expr(a("updated_at"), Expr::current_timestamp())
+							.value_expr(a("lease_owner"), Expr::cust("NULL"))
+							.value_expr(a("causes"), causes)
+							.and_where(Expr::col(a("id")).eq(Expr::value(m.id)))
+							.and_where(Expr::col(a("revision")).eq(Expr::value(m.revision)))
+							.and_where(Expr::col(a("lease_owner")).eq(Expr::value(worker)))
+							.and_where(crate::apps::execution::models::RunLease::live(
+								"task_executions",
+							))
+							.and_where(Expr::cust(
+								"phase='WAITING' AND set_config('aidash.input_ledger_worker','true',true)='true'",
+							));
+						let updated = match end {
+							Some(end) => {
+								// The Run saved why it failed before it told its Home.
+								end.commit_in(tx.as_mut(), &Ending::default(), &mut query)
+									.await?
+									.is_some()
+							}
+							None => {
+								query.value(a("phase"), state.phase().as_str());
+								let saved: Option<aidash_domain::run_state::RawRun> =
+									crate::database::lock_order::execute_built_row_update(
+										tx.as_mut(),
+										crate::database::lock_order::LockResource::TaskExecutions,
 										m.id,
-										aidash_domain::RunControlAction::Cancel,
-										aidash_domain::ControlSource::System,
-										Some("creator_cancelled"),
+										&mut query,
 									)
 									.await?;
+								saved.is_some()
 							}
-							// The failed worker's lease expired; its attempt cannot be finished by it.
-							let closed = if state.phase().is_terminal() {
-								crate::apps::execution::repositories::inference::close_pending(
-									tx.as_mut(),
-									store.deployment.as_str(),
+						};
+						if !updated {
+							return Err(Error::Conflict(
+								"failure delivery lease or revision lost".into(),
+							));
+						}
+						crate::apps::execution::models::RunLease::release(
+							tx.as_mut(),
+							m.id,
+							worker,
+						)
+						.await?;
+						let mut wakes = super::super::interventions::PostCommitWakes::empty();
+						if state.phase().is_terminal() {
+							wakes.extend(
+								super::super::interventions::transition(
+									&mut *tx,
 									m.id,
-									None,
+									aidash_domain::intervention::Recovery::Automatic,
+									"",
 								)
-								.await?
-							} else {
-								Vec::new()
-							};
-							Ok((closed, wakes))
-						})
-						.await
-				})
+								.await?,
+							);
+							// Before the first event; see `lock_end`.
+							crate::apps::execution::repositories::subnodes::lock_for_end(tx, m.id)
+								.await?;
+							crate::apps::execution::models::HumanRequest::close_for_run(
+								tx.as_mut(),
+								m.id,
+							)
+							.await?;
+							crate::authorization::execution::conductor::journal::record_run_ended_in(
+								&mut **tx,
+								m.id,
+								m.task_id,
+								state.phase(),
+							)
+							.await?;
+						}
+						store
+							.run_event(
+								tx,
+								m.id,
+								m.is_local(store.deployment.as_str()).then_some(m.thread_id),
+								kind.as_str(),
+								json!({"run_id":m.id,"task_id":m.task_id,"phase":state.phase(),"delivery_error":error}),
+							)
+							.await?;
+						// Failure delivery can itself be the terminal transition.
+						// Only a cancellation ends what the creator built (#1012).
+						if cancel_subnodes || state.phase() == aidash_domain::RunPhase::Cancelled {
+							store
+								.subnode_control_in(
+									tx,
+									m.id,
+									aidash_domain::RunControlAction::Cancel,
+									aidash_domain::ControlSource::System,
+									Some("creator_cancelled"),
+								)
+								.await?;
+						}
+						// The failed worker's lease expired; its attempt cannot be finished by it.
+						let closed = if state.phase().is_terminal() {
+							crate::apps::execution::repositories::inference::close_pending(
+								tx.as_mut(),
+								store.deployment.as_str(),
+								m.id,
+								None,
+							)
+							.await?
+						} else {
+							Vec::new()
+						};
+						Ok(Some((closed, wakes)))
+					})
+					.await
 			})
-			.await
-			.map_err(|_| Error::Conflict("node is draining".into()))?
-			.value?;
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value?;
+		let Some((closed, wakes)) = resolved else {
+			return Ok(false);
+		};
 		wakes.deliver(self);
 		crate::apps::execution::repositories::inference::record_interruptions(&closed);
-		Ok(())
+		Ok(true)
 	}
 	pub async fn inspect_run(&self, scope: &TenancyScope, id: Uuid) -> Result<RunInspection> {
 		let raw: RawRun = aidash_server::database::query_as(

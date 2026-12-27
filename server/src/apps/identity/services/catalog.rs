@@ -432,7 +432,7 @@ pub(crate) async fn pin_for_delegation(access: &mut Access) -> Result<()> {
 
 pub(crate) async fn list_in(access: &mut Access, search: &Search) -> Result<Vec<Entry>> {
 	aidash_application::authorization::catalog::list(
-		&mut crate::bootstrap::catalog_scope(access),
+		&mut crate::bootstrap::catalog_scope(access).for_list(),
 		search,
 	)
 	.await

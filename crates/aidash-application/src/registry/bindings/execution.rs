@@ -49,13 +49,14 @@ impl BindingResolver for PinnedResolver {
 			.iter()
 			.find(|d| d.identity == snapshot.agent)
 			.ok_or_else(|| Error::Invalid("snapshot lacks Agent".into()))?;
-		let config: AgentBindings = serde_json::from_value(agent.definition.config.clone())?;
+		let config: AgentBindings = AgentBindings::from_stored(agent.definition.config.clone())?;
 		let snapshot_digest = digest(&serde_json::to_value(snapshot)?);
 		self.authority.refresh(run).await?;
 		let mut tools = Tools::new();
 		for binding in &snapshot.bindings {
 			if binding.excluded_reason.is_some()
 				|| config.excludes_memory_tool(&snapshot.agent, &binding.identity.id)
+				|| is_retired_capability_unload(&binding.definition)
 			{
 				continue;
 			}
@@ -376,7 +377,10 @@ pub fn bound_specifications(
 ) -> Result<BTreeMap<String, ToolSpec>> {
 	let mut specifications = BTreeMap::new();
 	for binding in &snapshot.bindings {
-		if binding.excluded_reason.is_some() || binding.definition.kind != "tool" {
+		if binding.excluded_reason.is_some()
+			|| binding.definition.kind != "tool"
+			|| is_retired_capability_unload(&binding.definition)
+		{
 			continue;
 		}
 		let Some(alias) = &binding.alias else {
