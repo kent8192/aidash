@@ -75,10 +75,8 @@ pub fn core_provider(operation: &str) -> Option<&'static str> {
 		| "subnode_dissolve"
 		| "subnode_message" => "core.subnodes@1",
 		"task_create" | "task_delegate" | "agent_discover" | "task_assign" => "core.tasks@1",
-		"skill_list" | "skill_load" | "skill_read" | "skill_asset_read" => "core.skills@1",
-		"capability_search" | "capability_describe" | "capability_load" | "capability_unload" => {
-			"core.exposure@1"
-		}
+		"skill_asset_read" => "core.skills@1",
+		"capability_search" | "capability_describe" | "capability_load" => "core.exposure@1",
 		"file_search" | "file_read" | "apply_patch" | "attachment_copy" => "core.files@1",
 		"deliverable_note" => "core.deliverables@1",
 		"drive_publish" | "drive_publish_status" | "drive_search" | "drive_copy" => "core.drives@1",
@@ -410,6 +408,11 @@ impl ToolDescriptor {
 						&& self.provider == "integration.agent@1"
 						&& self.operation == "invoke"
 				}
+				ToolConfig::Script { .. } => {
+					self.tier == ToolTier::Integration
+						&& self.provider == "integration.script@1"
+						&& self.operation == "invoke"
+				}
 				ToolConfig::Native { .. } => false,
 			};
 			if !compatible {
@@ -464,7 +467,7 @@ pub fn validate_restrictions(operation: &str, narrow: &Narrowing) -> Result<()> 
 			],
 			&[],
 		),
-		"skill_read" => (false, &["skill_id", "path"], &["max_chars"]),
+
 		_ => (false, &[], &[]),
 	};
 	if narrow.provider_tool.is_some()

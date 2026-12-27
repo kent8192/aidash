@@ -27,13 +27,17 @@ pub async fn list(
 	same_tenant(repository.principal(), tenant)?;
 	// Subject reads scan until 200 visible rows or EOF. Each page is read before
 	// the scope that decides on its rows opens, and the scope opens also for an
-	// empty page, so a caller without authority is always refused.
+	// empty page, so a caller without authority is always refused. When a
+	// response draws from more than one scope, revalidate every buffered row in
+	// one final short scope so pre- and post-withdrawal permissions never mix.
 	let mut visible = vec![];
 	let mut offset = 0;
+	let mut scopes = 0usize;
 	loop {
 		let requests = pages.page(outside, tenant, offset).await?;
 		let exhausted = requests.len() < 200;
 		let wanted = 200 - visible.len();
+		scopes += 1;
 		visible.extend(
 			crate::ports::generation::reads::in_scope(repository, outside, move |scope, _| {
 				Box::pin(async move {
@@ -52,7 +56,26 @@ pub async fn list(
 			.await?,
 		);
 		if exhausted || visible.len() == 200 {
-			return Ok(visible);
+			if scopes <= 1 || visible.is_empty() {
+				return Ok(visible);
+			}
+			let candidates = visible;
+			return crate::ports::generation::reads::in_scope(
+				repository,
+				outside,
+				move |scope, _| {
+					Box::pin(async move {
+						let mut allowed = vec![];
+						for request in candidates {
+							if visibility::visible(scope, &request).await? {
+								allowed.push(request);
+							}
+						}
+						Ok(allowed)
+					})
+				},
+			)
+			.await;
 		}
 		offset += 200;
 	}

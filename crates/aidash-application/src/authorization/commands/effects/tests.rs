@@ -14,6 +14,7 @@ struct Scope {
 	previous: Option<(String, Value)>,
 	calls: Vec<String>,
 	applied: Vec<Value>,
+	delegate_models: Vec<Option<TaskModelSelection>>,
 	journal: Vec<Value>,
 	history: Vec<Message>,
 	live: bool,
@@ -53,6 +54,7 @@ fn scope() -> Scope {
 		previous: None,
 		calls: vec![],
 		applied: vec![],
+		delegate_models: vec![],
 		journal: vec![],
 		history: vec![],
 		live: true,
@@ -123,6 +125,17 @@ impl RemoteCommandScope for Scope {
 }
 #[async_trait]
 impl RemoteCommandEffects for Scope {
+	async fn judgment_target(
+		&mut self,
+		task: Uuid,
+	) -> Result<(Option<String>, aidash_domain::goal::scope::GoalRevision)> {
+		assert_eq!(task, self.task.id);
+		Ok((
+			self.task.goal.clone(),
+			aidash_domain::goal::scope::GoalRevision::new(3),
+		))
+	}
+
 	async fn connection_target(
 		&mut self,
 		_: &aidash_domain::identity::commands::connections::ConnectionCall,
@@ -247,10 +260,17 @@ impl RemoteCommandEffects for Scope {
 				json!({"kind":"completion","completion":completion,"through":through,"abandon":abandon,"settlement":settlement})
 			}
 			Effect::ChildGoal { child, goal } => json!({"child":child,"goal":goal}),
-			Effect::GoalVerdict { verdict } => json!({"kind":"goal_verdict","verdict":verdict}),
+			Effect::GoalVerdict { verdict, revision } => {
+				json!({"kind":"goal_verdict","verdict":verdict,"revision":revision})
+			}
 			Effect::AbandonUnassigned { ids } => json!({"kind":"abandon_unassigned","ids":ids}),
 			Effect::CreateTask { task } => json!({"kind":"create_task","task":task}),
-			Effect::Delegate { child, agent, .. } => {
+			Effect::Delegate {
+				child,
+				agent,
+				task_model,
+			} => {
+				self.delegate_models.push(task_model);
 				json!({"kind":"delegate","child":child,"agent":agent})
 			}
 			Effect::Assign {
@@ -396,6 +416,101 @@ async fn a_connection_result_needs_the_command_to_be_admitted_again(
 		None => assert!(matches!(settled, Err(Error::ForbiddenBecause(_)))),
 	}
 }
+#[rstest]
+#[tokio::test]
+async fn a_connection_result_refuses_disclosure_after_target_revocation(mut scope: Scope) {
+	let data = connection_data();
+	let command = input("mcp.connection_call", &data);
+	let ConnectionStep::Call(work) = connection(&mut scope, command).await.unwrap() else {
+		panic!("a personal connection is called")
+	};
+	let result = scope.connect(&work);
+	// A target policy change can withdraw tool.invoke even while the grant stays live.
+	scope.failure = Some("connection_target".into());
+	let settled = settle_connection(&mut scope, command, result).await;
+	assert!(settled.is_err());
+	assert!(scope.journal.is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn a_connection_recheck_refuses_revoked_grant_or_changed_owner(mut scope: Scope) {
+	let data = connection_data();
+	let command = input("mcp.connection_call", &data);
+	let ConnectionStep::Call(work) = connection(&mut scope, command).await.unwrap() else {
+		panic!("a personal connection is called")
+	};
+	assert!(
+		recheck_connection(&mut scope, command, &work.owner)
+			.await
+			.is_ok()
+	);
+	scope.live = false;
+	assert!(matches!(
+		recheck_connection(&mut scope, command, &work.owner).await,
+		Err(Error::ForbiddenBecause(
+			ForbiddenReason::CrossNodeGrantRevoked
+		))
+	));
+	scope.live = true;
+	scope.person = false;
+	assert!(matches!(
+		recheck_connection(&mut scope, command, &work.owner).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
+	));
+}
+#[rstest]
+#[tokio::test]
+async fn remote_judgment_requires_an_explicit_revision_only_for_a_goal(mut scope: Scope) {
+	use aidash_domain::goal::scope::GoalRevision;
+	let plain = run(&mut scope, "task", &json!({})).await.unwrap();
+	assert_eq!(
+		remote_judgment_target(plain).unwrap(),
+		(scope.task.clone(), GoalRevision::INITIAL)
+	);
+	scope.task.goal = Some("Pre-edited Goal".into());
+	let mut legacy = run(&mut scope, "task", &json!({})).await.unwrap();
+	assert!(
+		matches!(remote_judgment_target(legacy.clone()),Err(Error::Invalid(reason)) if reason.contains("goal_revision"))
+	);
+	for invalid in [Value::Null, json!(0), json!("3"), json!(-1)] {
+		legacy["goal_revision"] = invalid;
+		assert!(remote_judgment_target(legacy.clone()).is_err());
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn remote_judgment_carries_the_home_goal_revision_separately_from_the_task(mut scope: Scope) {
+	scope.task.goal = Some("Read the report".into());
+	scope.task.status = TaskStatus::Running;
+	let plain = run(&mut scope, "task", &json!({})).await.unwrap();
+	assert!(plain.get("goal_revision").is_none());
+	let target = run(&mut scope, "task", &json!({"with_goal_revision":true}))
+		.await
+		.unwrap();
+	assert_eq!(target["revision"], 8);
+	assert_eq!(target["goal_revision"], 3);
+	assert_eq!(
+		remote_judgment_target(target.clone()).unwrap(),
+		(
+			scope.task.clone(),
+			aidash_domain::goal::scope::GoalRevision::new(3)
+		)
+	);
+	let data = json!({
+		"key": "verdict",
+		"goal_revision": target["goal_revision"],
+		"verdict": {
+			"run_id": Uuid::from_u128(1), "response_epoch": 1, "goal": target["goal"],
+			"judgment": {"verdict": "met", "reason": "Reviewed"},
+			"judged_at": chrono::Utc::now()
+		}
+	});
+	run(&mut scope, "goal_verdict", &data).await.unwrap();
+	assert_eq!(scope.applied[0]["effect"]["revision"], 3);
+	assert_eq!(scope.calls.last().unwrap(), "live");
+}
+
 #[rstest]
 #[tokio::test]
 async fn remote_observation_keeps_attachment_metadata_and_rechecks_grant(mut scope: Scope) {
@@ -691,6 +806,104 @@ async fn an_onward_delegation_fails_closed_like_a_local_one(
 		"{result:?}"
 	);
 	assert!(scope.applied.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn delegate_and_onward_preserve_explicit_vs_inherited_model_intent(mut scope: Scope) {
+	let inherited = aidash_domain::TaskModel {
+		model: EntityRef {
+			id: "parent-model".into(),
+			version: "1.0.0".into(),
+		},
+		reasoning_effort: None,
+	};
+	let explicit = aidash_domain::TaskModel {
+		model: EntityRef {
+			id: "explicit-model".into(),
+			version: "1.0.0".into(),
+		},
+		reasoning_effort: None,
+	};
+	let child = scope.child();
+	let id = child.id;
+	scope.additional.insert(id, child);
+
+	// Local delegate with only inherited_task_model must stay Inherited so
+	// precedence is resolved under the child Task lock.
+	let local_inherited = json!({
+		"key": "local-inherited",
+		"task_id": id,
+		"node_id": scope.local_node(),
+		"agent": {"id": "flexible", "version": "1.0.0"},
+		"inherited_task_model": inherited
+	});
+	run(&mut scope, "delegate", &local_inherited).await.unwrap();
+	assert_eq!(
+		scope.delegate_models,
+		vec![Some(TaskModelSelection::Inherited(inherited.clone()))]
+	);
+
+	// Explicit task_model overrides inherited_task_model on both local and onward paths.
+	let local_explicit = json!({
+		"key": "local-explicit",
+		"task_id": id,
+		"node_id": scope.local_node(),
+		"agent": {"id": "flexible", "version": "1.0.0"},
+		"task_model": explicit,
+		"inherited_task_model": inherited
+	});
+	run(&mut scope, "delegate", &local_explicit).await.unwrap();
+	assert_eq!(
+		scope.delegate_models.last(),
+		Some(&Some(TaskModelSelection::Explicit(explicit.clone())))
+	);
+
+	let onward_inherited = json!({
+		"key": "onward-inherited",
+		"task_id": id,
+		"node_id": "aidash://third/quiet-falcon-4f8k2m1z",
+		"agent": {"id": "flexible", "version": "1.0.0"},
+		"inherited_task_model": inherited
+	});
+	assert_eq!(
+		onward(&mut scope, input("delegate", &onward_inherited))
+			.await
+			.unwrap(),
+		OnwardStep::HandOn(Onward {
+			task_model: Some(TaskModelSelection::Inherited(inherited.clone())),
+			child: id,
+			node: "aidash://third/quiet-falcon-4f8k2m1z".into(),
+			agent: EntityRef {
+				id: "flexible".into(),
+				version: "1.0.0".into(),
+			},
+			replay: OnwardReplay {
+				request_key: "delegate:onward-inherited".into(),
+				digest: commands::prepare("delegate", &onward_inherited)
+					.unwrap()
+					.digest,
+			},
+		})
+	);
+
+	let onward_explicit = json!({
+		"key": "onward-explicit",
+		"task_id": id,
+		"node_id": "aidash://third/quiet-falcon-4f8k2m1z",
+		"agent": {"id": "flexible", "version": "1.0.0"},
+		"task_model": explicit,
+		"inherited_task_model": inherited
+	});
+	assert!(matches!(
+		onward(&mut scope, input("delegate", &onward_explicit))
+			.await
+			.unwrap(),
+		OnwardStep::HandOn(Onward {
+			task_model: Some(TaskModelSelection::Explicit(model)),
+			..
+		}) if model == explicit
+	));
 }
 /// A repeat of an onward `delegate` the Home already handed on answers what it
 /// answered then (#1013 review), though the target has claimed the child since

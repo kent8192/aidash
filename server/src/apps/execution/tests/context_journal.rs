@@ -772,6 +772,14 @@ async fn provider_tools_activity_remains_inspectable_after_projection_compaction
 		provider_activity: vec![activity.clone()],
 		reasoning: None,
 	});
+	run.context.push(ContextEvent::MemoryDeletionNotice {
+		notice: aidash_domain::memory::DeletionNotice {
+			deleted_unit: Uuid::new_v4(),
+			deleted_text: "old observation".into(),
+			read_deleted_unit: true,
+			marked_facts: vec![],
+		},
+	});
 	run.context.push(event(2));
 	f.store
 		.save_run(
@@ -801,6 +809,7 @@ async fn provider_tools_activity_remains_inspectable_after_projection_compaction
 	)
 	.await;
 	assert_eq!(status, 200, "{details}");
+	assert_eq!(details["memory_notice_received"], true);
 	assert!(
 		details["run"]["context"]["history"]
 			.as_array()

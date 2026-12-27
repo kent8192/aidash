@@ -156,7 +156,7 @@ fn world() -> World {
 			agent: entry(
 				"agent",
 				"agent",
-				json!({"bindings":[],"remove_default":[],"model":reference("model"),"instructions":"Work"}),
+				json!({"bindings":[],"remove_default":[],"model":reference("model"),"exposure":{"version":"deferred@1"},"instructions":"Work"}),
 			),
 			definitions: [model.clone()]
 				.into_iter()
@@ -639,11 +639,6 @@ impl GenerationDispatchSettlement for World {
 	}
 }
 
-#[rstest]
-fn exact_inference_provider_pins_and_maximum_allowance_are_enforced(world: World) {
-	let state = world.0.lock().unwrap();
-	exact_provider(&state.description, &state.input.usage).unwrap();
-}
 #[rstest]
 #[case("node")]
 #[case("entry")]

@@ -6,20 +6,23 @@
 //!   recovery exhaustion) while holding open item Asks, without synthesizing
 //!   implicit replies, forcing judgment, or stalling unaffected siblings.
 
-use super::conductor_requests::{delivery_refs, seat_marker, unquoted};
+use super::conductor_requests::seat_marker;
+use super::work_queue_items::{
+	MET_JSON, PAGES_QUEUE, answer_human, consult_topology, extract_messages, item_id_from_text,
+	item_record, judge_item_id, participant_from_text, pending_human_request_matching,
+	queue_summary, tool_names,
+};
 use super::*;
 use aidash_domain::{Task, TaskStatus, run_input::TEAM_NOTICE_PREFIX};
 use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
 use aidash_server::database::native::{query, query_scalar};
 use aidash_server::database::test_root;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-const PAGES_QUEUE: &str = "pages";
 const SIBLING_QUEUE: &str = "sibling";
-const MET_JSON: &str = r#"{"verdict":"met","reason":"The work satisfied its criteria."}"#;
 
 // ---------------------------------------------------------------------------
 // Topologies
@@ -62,32 +65,6 @@ fn parallel_queues_topology(sibling_recipient: &str) -> Value {
 	})
 }
 
-/// Feeder -> Queue `pages` (`reader` optionally asks outside `expert`) -> `collector`.
-fn consult_topology() -> Value {
-	json!({
-		"participants": [
-			{"id": "feeder", "agent": "research@1.0.0", "why": "Submits waves of pages"},
-			{"id": "reader", "agent": "research@1.0.0", "why": "Processes one page and consults expert"},
-			{"id": "expert", "agent": "research@1.0.0", "why": "Shared outside expert answering item asks"},
-			{"id": "collector", "agent": "research@1.0.0", "why": "Collects finished pages"}
-		],
-		"threads": [
-			{"id": "feed", "participants": ["feeder", "reader"], "writers": ["feeder", "reader"], "ask": [], "pass": [["feeder", "reader"]], "why": "Feeder submits pages"},
-			{"id": "consult", "participants": ["reader", "expert"], "writers": ["reader", "expert"], "ask": [["reader", "expert"]], "pass": [], "why": "Exit reader asks outside expert"},
-			{"id": "collect", "participants": ["reader", "collector"], "writers": ["reader", "collector"], "ask": [], "pass": [["reader", "collector"]], "why": "Reader delivers to collector"}
-		],
-		"load_balancing": [{
-			"queue": PAGES_QUEUE,
-			"members": ["reader"],
-			"completion_criteria": "Consult expert when needed and pass output to collector.",
-			"why": "Run each page independently while sharing an outside expert"
-		}],
-		"entry_points": ["feeder"],
-		"exit_points": ["collector"],
-		"why_entry_exit": "Feeder starts waves and Collector returns to Conductor"
-	})
-}
-
 // ---------------------------------------------------------------------------
 // Prompt / tool / notice extractors
 // ---------------------------------------------------------------------------
@@ -114,150 +91,6 @@ fn summary_reply(body: &Value) -> Option<Value> {
 		body,
 		"Check the Work Queue ledger for outstanding requests and deliveries.",
 	)
-}
-
-fn extract_messages(body: &Value) -> (String, String) {
-	let mut all = Vec::new();
-	let mut last_user = String::new();
-	for msg in body["messages"].as_array().into_iter().flatten() {
-		let text = message_text_content(&msg["content"]);
-		if !text.is_empty() {
-			if msg["role"] == "user" {
-				last_user = text.clone();
-			}
-			all.push(text);
-		}
-		if let Some(calls) = msg["tool_calls"].as_array() {
-			for tc in calls {
-				all.push(tc.to_string());
-			}
-		}
-	}
-	(all.join("\n---\n"), last_user)
-}
-
-fn collect_string_leaves(value: &Value, out: &mut Vec<String>) {
-	match value {
-		Value::String(s) => {
-			if let Ok(nested) = serde_json::from_str::<Value>(s)
-				&& (nested.is_object() || nested.is_array())
-			{
-				collect_string_leaves(&nested, out);
-			} else {
-				out.push(s.clone());
-			}
-		}
-		Value::Array(items) => {
-			for item in items {
-				collect_string_leaves(item, out);
-			}
-		}
-		Value::Object(map) => {
-			for val in map.values() {
-				collect_string_leaves(val, out);
-			}
-		}
-		_ => {}
-	}
-}
-
-fn user_text_leaves(body: &Value) -> Vec<String> {
-	let mut leaves = Vec::new();
-	for msg in body["messages"].as_array().into_iter().flatten() {
-		if msg["role"] != "user" {
-			continue;
-		}
-		collect_string_leaves(&msg["content"], &mut leaves);
-	}
-	leaves
-}
-
-fn extract_delivery_refs(body: &Value) -> Vec<Uuid> {
-	let mut seen = BTreeSet::new();
-	user_text_leaves(body)
-		.iter()
-		.flat_map(|leaf| delivery_refs(leaf))
-		.filter(|id| seen.insert(*id))
-		.collect()
-}
-
-fn tool_results_for(body: &Value, tool_name: &str) -> Vec<Value> {
-	let messages = body["messages"].as_array().into_iter().flatten();
-	let mut call_names: BTreeMap<String, String> = BTreeMap::new();
-	let mut out = Vec::new();
-	for msg in messages {
-		if msg["role"] == "assistant" {
-			for tc in msg["tool_calls"].as_array().into_iter().flatten() {
-				if let (Some(id), Some(name)) = (tc["id"].as_str(), tc["function"]["name"].as_str())
-				{
-					call_names.insert(id.to_owned(), name.to_owned());
-				}
-			}
-			continue;
-		}
-		if msg["role"] != "tool" {
-			continue;
-		}
-		let raw = match msg["content"].as_str() {
-			Some(s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.into())),
-			None => msg["content"].clone(),
-		};
-		let provenance_tool = raw["provenance"]["tool"].as_str();
-		let matched_by_id = msg["tool_call_id"]
-			.as_str()
-			.and_then(|id| call_names.get(id))
-			.is_some_and(|name| name == tool_name);
-		if provenance_tool == Some(tool_name) || matched_by_id {
-			let result = raw.get("content").cloned().unwrap_or(raw);
-			out.push(receipt(&result));
-		}
-	}
-	out
-}
-
-fn prompt_id<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
-	let (_, rest) = text.split_once(marker)?;
-	let id = rest
-		.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.'))
-		.next()?;
-	(!id.is_empty()).then_some(id)
-}
-
-fn item_id_from_text(text: &str) -> Option<String> {
-	prompt_id(text, "Item ID: ").map(str::to_owned)
-}
-
-fn judge_item_id(last_user_text: &str) -> Option<String> {
-	let payload: Value = serde_json::from_str(last_user_text).ok()?;
-	let queue = payload.get("queue")?.as_str()?;
-	let item_id = payload.get("item_id")?.as_str()?;
-	(!queue.is_empty() && !item_id.is_empty()).then(|| item_id.to_owned())
-}
-
-fn participant_from_text(text: &str, participants: &[String]) -> Option<String> {
-	let text = &unquoted(text);
-	let own = prompt_id(text, "Participant ID: ");
-	participants
-		.iter()
-		.filter_map(|id| {
-			let marker = seat_marker(id);
-			let ordinary = text.find(&marker);
-			let queued = own
-				.filter(|name| *name == id)
-				.and_then(|_| text.find("Participant ID: "));
-			ordinary.into_iter().chain(queued).min().map(|at| (at, id))
-		})
-		.min_by_key(|(at, _)| *at)
-		.map(|(_, id)| id.clone())
-}
-
-fn tool_names(body: &Value) -> Vec<String> {
-	body["tools"]
-		.as_array()
-		.into_iter()
-		.flatten()
-		.filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
-		.collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -340,20 +173,6 @@ async fn drain_worker(runtime: &Federation) {
 	panic!("worker did not become idle");
 }
 
-fn queue_summary<'a>(card: &'a Value, queue: &str) -> &'a Value {
-	card["work_queues"]
-		.as_array()
-		.and_then(|qs| qs.iter().find(|q| q["queue"] == queue))
-		.unwrap_or_else(|| panic!("missing queue {queue} in {card}"))
-}
-
-fn item_record<'a>(card: &'a Value, queue: &str, item_id: &str) -> &'a Value {
-	queue_summary(card, queue)["items"]
-		.as_array()
-		.and_then(|items| items.iter().find(|it| it["item_id"] == item_id))
-		.unwrap_or_else(|| panic!("missing item {item_id} in {card}"))
-}
-
 fn ask_request_id(item: &Value) -> Option<String> {
 	item["history"].as_array().and_then(|events| {
 		events.iter().rev().find_map(|ev| {
@@ -388,48 +207,6 @@ fn deliver_event_count(item: &Value, recipient: &str) -> usize {
 		.flatten()
 		.filter(|ev| ev["operation"] == "deliver" && ev["to"].as_str() == Some(recipient))
 		.count()
-}
-
-async fn pending_human_request_matching(s: &Scenario, prompt_needle: &str) -> Option<Uuid> {
-	let thread_scope = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("threads"))
-		.and_where(
-			Expr::col("id")
-				.eq(Expr::value(s.thread))
-				.or(Expr::col("card_thread_id").eq(Expr::value(s.thread))),
-		)
-		.to_owned();
-	let run_requests = Query::select()
-		.column(Alias::new("pending_human_request_id"))
-		.from(Alias::new("task_executions"))
-		.and_where(Expr::col("thread_id").in_subquery(thread_scope))
-		.and_where(Expr::col("pending_human_request_id").is_not_null())
-		.to_owned();
-	let sql = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("human_requests"))
-		.and_where(Expr::col("id").in_subquery(run_requests))
-		.and_where(Expr::col("response").is_null())
-		.and_where(Expr::col("prompt").like(format!("%{prompt_needle}%")))
-		.order_by(Alias::new("created_at"), Order::Desc)
-		.limit(1)
-		.to_string(PostgresQueryBuilder);
-	query_scalar(&sql)
-		.scalar_optional(s.runtime.store.pool.in_scope(&TEST_FIXTURE))
-		.await
-		.unwrap()
-}
-
-async fn answer_human(s: &Scenario, request_id: Uuid, text: &str) {
-	let (status, body) = common::post(
-		&s.app,
-		&s.token,
-		&format!("/api/human-requests/{request_id}/answer"),
-		json!({"answer": text}),
-	)
-	.await;
-	assert_eq!(status, 200, "{body}");
 }
 
 async fn wait_and_answer_human(s: &Scenario, prompt_needle: &str, answer: &str) {
@@ -1622,6 +1399,138 @@ struct OutsideExpertScenarioState {
 	p1_req_id: Option<String>,
 }
 
+struct OutsideExpertScript {
+	goal: &'static str,
+	wave: &'static str,
+	conductor_hold: &'static str,
+	sibling_instruction: &'static str,
+	sibling_hold: &'static str,
+	feeder_after_enqueue: fn() -> Value,
+	collector_reply: fn(usize) -> String,
+	answer_first: bool,
+	expert_finish: fn() -> Value,
+}
+
+fn install_outside_expert(
+	scenario: &Scenario,
+	script: OutsideExpertScript,
+) -> Arc<Mutex<OutsideExpertScenarioState>> {
+	let doc = consult_topology("Consult expert when needed and pass output to collector.");
+	let state = Arc::new(Mutex::new(OutsideExpertScenarioState::default()));
+	let known = ["feeder", "reader", "expert", "collector"].map(String::from);
+	let router_state = state.clone();
+
+	scenario.respond_with(move |body| {
+		if let Some(reply) = summary_reply(body) {
+			return Some(reply);
+		}
+		let tools = tool_names(body);
+		let (messages_text, last_user_text) = extract_messages(body);
+		let mut st = router_state.lock().unwrap();
+
+		if tools.is_empty() && messages_text.contains("You judge whether a task") {
+			if let Some(item_id) = judge_item_id(&last_user_text) {
+				*st.item_judge_calls.entry(item_id).or_default() += 1;
+			}
+			return Some(say(MET_JSON));
+		}
+
+		if tools.iter().any(|name| name == "goal_propose") {
+			st.conductor_calls += 1;
+			st.conductor_prompts.push(messages_text);
+			return match st.conductor_calls {
+				1 => Some(call("goal_propose", json!({"goal": script.goal}))),
+				2 => Some(call("topology_apply", json!({"document": doc.to_string()}))),
+				3 => Some(call(
+					"work_handoff",
+					json!({"instruction": "Process p1, p2, and p3_ok."}),
+				)),
+				_ => Some(call(
+					"human_request",
+					json!({"kind": "QUESTION", "prompt": script.conductor_hold}),
+				)),
+			};
+		}
+
+		let participant = participant_from_text(&messages_text, &known)?;
+		match participant.as_str() {
+			"feeder" => {
+				st.feeder_turn += 1;
+				match st.feeder_turn {
+					1 => Some(call(
+						"queue_enqueue",
+						json!({
+							"queue": PAGES_QUEUE,
+							"wave": script.wave,
+							"final": true,
+							"items": [
+								{"item_id": "p1", "instruction": "Ask expert about p1."},
+								{"item_id": "p2", "instruction": "Ask expert about p2."},
+								{"item_id": "p3_ok", "instruction": script.sibling_instruction}
+							]
+						}),
+					)),
+					_ => Some((script.feeder_after_enqueue)()),
+				}
+			}
+			"reader" => {
+				let item_id = item_id_from_text(&messages_text)?;
+				let key = (participant, item_id.clone());
+				let turn = {
+					let entry = st.item_turns.entry(key.clone()).or_default();
+					*entry += 1;
+					*entry
+				};
+				st.seen_item_prompts
+					.entry(key)
+					.or_default()
+					.push(messages_text);
+				match (item_id.as_str(), turn) {
+					("p1", 1) | ("p2", 1) => Some(call(
+						"ask",
+						json!({"thread": "consult", "to": "expert", "content": format!("Check {item_id}.")}),
+					)),
+					("p3_ok", 1) => Some(call(
+						"human_request",
+						json!({"kind": "QUESTION", "prompt": script.sibling_hold}),
+					)),
+					_ => Some(call(
+						"pass",
+						json!({"content": format!("Final {item_id} output.")}),
+					)),
+				}
+			}
+			"collector" => {
+				st.collector_turn += 1;
+				Some(call(
+					"work_return",
+					json!({"content": (script.collector_reply)(st.collector_turn)}),
+				))
+			}
+			"expert" => {
+				st.expert_turn += 1;
+				match st.expert_turn {
+					1 => Some(call(
+						"human_request",
+						json!({"kind": "QUESTION", "prompt": "Hold expert until both asks arrive."}),
+					)),
+					2 if script.answer_first => {
+						let req_1 = st.p1_req_id.clone().expect("p1_req_id recorded");
+						Some(call(
+							"work_return",
+							json!({"request_id": req_1, "content": "Expert reply for p1."}),
+						))
+					}
+					// Repeat the scripted final response on reminders without answering p2.
+					_ => Some((script.expert_finish)()),
+				}
+			}
+			_ => None,
+		}
+	});
+	state
+}
+
 fn expert_wait_is_recorded(item: &Value, expert: &str) -> bool {
 	let Some(id) = ask_request_id(item) else {
 		return false;
@@ -1652,130 +1561,21 @@ async fn outside_expert_answers_one_ask_and_ends_leaving_open_ask_blocked_withou
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let doc = consult_topology();
-	let state = Arc::new(Mutex::new(OutsideExpertScenarioState::default()));
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
-
-	let known = ["feeder", "reader", "expert", "collector"]
-		.map(String::from)
-		.to_vec();
-	let doc_clone = doc.clone();
-	let router_state = state.clone();
-
-	scenario.respond_with(move |body| {
-		if let Some(reply) = summary_reply(body) {
-			return Some(reply);
-		}
-		let tools = tool_names(body);
-		let (messages_text, last_user_text) = extract_messages(body);
-		let mut st = router_state.lock().unwrap();
-
-		if tools.is_empty() && messages_text.contains("You judge whether a task") {
-			if let Some(item_id) = judge_item_id(&last_user_text) {
-				*st.item_judge_calls.entry(item_id).or_default() += 1;
-			}
-			return Some(say(MET_JSON));
-		}
-
-		if tools.iter().any(|name| name == "goal_propose") {
-			st.conductor_calls += 1;
-			st.conductor_prompts.push(messages_text);
-			return match st.conductor_calls {
-				1 => Some(call(
-					"goal_propose",
-					json!({"goal": "Consult expert for p1 and p2 while keeping p3_ok unaffected."}),
-				)),
-				2 => Some(call(
-					"topology_apply",
-					json!({"document": doc_clone.to_string()}),
-				)),
-				3 => Some(call(
-					"work_handoff",
-					json!({"instruction": "Process p1, p2, and p3_ok."}),
-				)),
-				_ => Some(call(
-					"human_request",
-					json!({"kind": "QUESTION", "prompt": "Hold Conductor after expert ends."}),
-				)),
-			};
-		}
-
-		let participant = participant_from_text(&messages_text, &known)?;
-		match participant.as_str() {
-			"feeder" => {
-				st.feeder_turn += 1;
-				match st.feeder_turn {
-					1 => Some(call(
-						"queue_enqueue",
-						json!({
-							"queue": PAGES_QUEUE,
-							"wave": "expert-wave",
-							"final": true,
-							"items": [
-								{"item_id": "p1", "instruction": "Ask expert about p1."},
-								{"item_id": "p2", "instruction": "Ask expert about p2."},
-								{"item_id": "p3_ok", "instruction": "Pass unaffected sibling p3_ok."}
-							]
-						}),
-					)),
-					_ => Some(say("Feeder finished.")),
-				}
-			}
-			"reader" => {
-				let item_id = item_id_from_text(&messages_text)?;
-				let key = (participant, item_id.clone());
-				let turn = {
-					let entry = st.item_turns.entry(key.clone()).or_default();
-					*entry += 1;
-					*entry
-				};
-				st.seen_item_prompts
-					.entry(key)
-					.or_default()
-					.push(messages_text);
-				match (item_id.as_str(), turn) {
-					("p1", 1) | ("p2", 1) => Some(call(
-						"ask",
-						json!({"thread": "consult", "to": "expert", "content": format!("Check {item_id}.")}),
-					)),
-					("p3_ok", 1) => Some(call(
-						"human_request",
-						json!({"kind": "QUESTION", "prompt": "Hold p3_ok until expert finishes."}),
-					)),
-					_ => Some(call(
-						"pass",
-						json!({"content": format!("Final {item_id} output.")}),
-					)),
-				}
-			}
-			"collector" => {
-				st.collector_turn += 1;
-				Some(call(
-					"work_return",
-					json!({"content": format!("Collector turn {} handled.", st.collector_turn)}),
-				))
-			}
-			"expert" => {
-				st.expert_turn += 1;
-				match st.expert_turn {
-					1 => Some(call(
-						"human_request",
-						json!({"kind": "QUESTION", "prompt": "Hold expert until both asks arrive."}),
-					)),
-					2 => {
-						let req_1 = st.p1_req_id.clone().expect("p1_req_id recorded");
-						Some(call(
-							"work_return",
-							json!({"request_id": req_1, "content": "Expert reply for p1."}),
-						))
-					}
-					// Complete (and repeat if reminded) with a final message about p1 without answering p2.
-					_ => Some(say("Finished reviewing p1.")),
-				}
-			}
-			_ => None,
-		}
-	});
+	let state = install_outside_expert(
+		&scenario,
+		OutsideExpertScript {
+			goal: "Consult expert for p1 and p2 while keeping p3_ok unaffected.",
+			wave: "expert-wave",
+			conductor_hold: "Hold Conductor after expert ends.",
+			sibling_instruction: "Pass unaffected sibling p3_ok.",
+			sibling_hold: "Hold p3_ok until expert finishes.",
+			feeder_after_enqueue: || say("Feeder finished."),
+			collector_reply: |turn| format!("Collector turn {turn} handled."),
+			answer_first: true,
+			expert_finish: || say("Finished reviewing p1."),
+		},
+	);
 
 	// Arrange: wait until p1 and p2 asks are both open and present in expert's run_inputs ledger.
 	let parked_card = tick_until_card(&scenario, "p1 and p2 asks reached expert", 350, |c| {
@@ -1972,123 +1772,21 @@ async fn outside_expert_multiple_unanswered_asks_flagged_separately_across_resta
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let doc = consult_topology();
-	let state = Arc::new(Mutex::new(OutsideExpertScenarioState::default()));
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
-
-	let known = ["feeder", "reader", "expert", "collector"]
-		.map(String::from)
-		.to_vec();
-	let doc_clone = doc.clone();
-	let router_state = state.clone();
-
-	scenario.respond_with(move |body| {
-		if let Some(reply) = summary_reply(body) {
-			return Some(reply);
-		}
-		let tools = tool_names(body);
-		let (messages_text, last_user_text) = extract_messages(body);
-		let mut st = router_state.lock().unwrap();
-
-		if tools.is_empty() && messages_text.contains("You judge whether a task") {
-			if let Some(item_id) = judge_item_id(&last_user_text) {
-				*st.item_judge_calls.entry(item_id).or_default() += 1;
-			}
-			return Some(say(MET_JSON));
-		}
-
-		if tools.iter().any(|name| name == "goal_propose") {
-			st.conductor_calls += 1;
-			st.conductor_prompts.push(messages_text);
-			return match st.conductor_calls {
-				1 => Some(call(
-					"goal_propose",
-					json!({"goal": "Flag multiple unanswered asks separately across restart."}),
-				)),
-				2 => Some(call(
-					"topology_apply",
-					json!({"document": doc_clone.to_string()}),
-				)),
-				3 => Some(call(
-					"work_handoff",
-					json!({"instruction": "Process p1, p2, and p3_ok."}),
-				)),
-				_ => Some(call(
-					"human_request",
-					json!({"kind": "QUESTION", "prompt": "Hold Conductor after unanswered expert exit."}),
-				)),
-			};
-		}
-
-		let participant = participant_from_text(&messages_text, &known)?;
-		match participant.as_str() {
-			"feeder" => {
-				st.feeder_turn += 1;
-				match st.feeder_turn {
-					1 => Some(call(
-						"queue_enqueue",
-						json!({
-							"queue": PAGES_QUEUE,
-							"wave": "unanswered-wave",
-							"final": true,
-							"items": [
-								{"item_id": "p1", "instruction": "Ask expert about p1."},
-								{"item_id": "p2", "instruction": "Ask expert about p2."},
-								{"item_id": "p3_ok", "instruction": "Pass unaffected p3_ok."}
-							]
-						}),
-					)),
-					_ => Some(say("Feeder finished.")),
-				}
-			}
-			"reader" => {
-				let item_id = item_id_from_text(&messages_text)?;
-				let key = (participant, item_id.clone());
-				let turn = {
-					let entry = st.item_turns.entry(key.clone()).or_default();
-					*entry += 1;
-					*entry
-				};
-				st.seen_item_prompts
-					.entry(key)
-					.or_default()
-					.push(messages_text);
-				match (item_id.as_str(), turn) {
-					("p1", 1) | ("p2", 1) => Some(call(
-						"ask",
-						json!({"thread": "consult", "to": "expert", "content": format!("Check {item_id}.")}),
-					)),
-					("p3_ok", 1) => Some(call(
-						"human_request",
-						json!({"kind": "QUESTION", "prompt": "Hold p3_ok until expert ends."}),
-					)),
-					_ => Some(call(
-						"pass",
-						json!({"content": format!("Final {item_id} output.")}),
-					)),
-				}
-			}
-			"collector" => {
-				st.collector_turn += 1;
-				Some(call(
-					"work_return",
-					json!({"content": "Collected unaffected p3_ok."}),
-				))
-			}
-			"expert" => {
-				st.expert_turn += 1;
-				match st.expert_turn {
-					1 => Some(call(
-						"human_request",
-						json!({"kind": "QUESTION", "prompt": "Hold expert until both asks arrive."}),
-					)),
-					// Finish without answering either p1 or p2 (repeat if reminded).
-					_ => Some(say("Closing without answering any request.")),
-				}
-			}
-			_ => None,
-		}
-	});
+	let state = install_outside_expert(
+		&scenario,
+		OutsideExpertScript {
+			goal: "Flag multiple unanswered asks separately across restart.",
+			wave: "unanswered-wave",
+			conductor_hold: "Hold Conductor after unanswered expert exit.",
+			sibling_instruction: "Pass unaffected p3_ok.",
+			sibling_hold: "Hold p3_ok until expert ends.",
+			feeder_after_enqueue: || say("Feeder finished."),
+			collector_reply: |_| "Collected unaffected p3_ok.".into(),
+			answer_first: false,
+			expert_finish: || say("Closing without answering any request."),
+		},
+	);
 
 	let parked_card = tick_until_card(&scenario, "p1 and p2 asks open", 350, |c| {
 		let p1 = item_record(c, PAGES_QUEUE, "p1");
@@ -2280,135 +1978,31 @@ async fn outside_expert_terminal_after_live_lease_recovery_flags_open_ask_withou
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let doc = consult_topology();
-	let state = Arc::new(Mutex::new(OutsideExpertScenarioState::default()));
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
-
-	let known = ["feeder", "reader", "expert", "collector"]
-		.map(String::from)
-		.to_vec();
-	let doc_clone = doc.clone();
-	let router_state = state.clone();
-
-	scenario.respond_with(move |body| {
-		if let Some(reply) = summary_reply(body) {
-			return Some(reply);
-		}
-		let tools = tool_names(body);
-		let (messages_text, last_user_text) = extract_messages(body);
-		let mut st = router_state.lock().unwrap();
-
-		if tools.is_empty() && messages_text.contains("You judge whether a task") {
-			if let Some(item_id) = judge_item_id(&last_user_text) {
-				*st.item_judge_calls.entry(item_id).or_default() += 1;
-			}
-			return Some(say(MET_JSON));
-		}
-
-		if tools.iter().any(|name| name == "goal_propose") {
-			st.conductor_calls += 1;
-			st.conductor_prompts.push(messages_text);
-			return match st.conductor_calls {
-				1 => Some(call(
-					"goal_propose",
-					json!({"goal": "Detect terminal expert after live lease recovery."}),
-				)),
-				2 => Some(call(
-					"topology_apply",
-					json!({"document": doc_clone.to_string()}),
-				)),
-				3 => Some(call(
-					"work_handoff",
-					json!({"instruction": "Process p1, p2, and p3_ok."}),
-				)),
-				_ => Some(call(
+	let state = install_outside_expert(
+		&scenario,
+		OutsideExpertScript {
+			goal: "Detect terminal expert after live lease recovery.",
+			wave: "lease-expert-wave",
+			conductor_hold: "Hold Conductor after expert lease failure.",
+			sibling_instruction: "Pass unaffected sibling p3_ok.",
+			sibling_hold: "Hold p3_ok until expert crashes.",
+			feeder_after_enqueue: || {
+				call(
 					"human_request",
-					json!({"kind": "QUESTION", "prompt": "Hold Conductor after expert lease failure."}),
-				)),
-			};
-		}
-
-		let participant = participant_from_text(&messages_text, &known)?;
-		match participant.as_str() {
-			"feeder" => {
-				st.feeder_turn += 1;
-				match st.feeder_turn {
-					1 => Some(call(
-						"queue_enqueue",
-						json!({
-							"queue": PAGES_QUEUE,
-							"wave": "lease-expert-wave",
-							"final": true,
-							"items": [
-								{"item_id": "p1", "instruction": "Ask expert about p1."},
-								{"item_id": "p2", "instruction": "Ask expert about p2."},
-								{"item_id": "p3_ok", "instruction": "Pass unaffected sibling p3_ok."}
-							]
-						}),
-					)),
-					_ => Some(call(
-						"human_request",
-						json!({"kind": "QUESTION", "prompt": "Hold feeder after enqueue."}),
-					)),
-				}
-			}
-			"reader" => {
-				let item_id = item_id_from_text(&messages_text)?;
-				let key = (participant, item_id.clone());
-				let turn = {
-					let entry = st.item_turns.entry(key.clone()).or_default();
-					*entry += 1;
-					*entry
-				};
-				st.seen_item_prompts
-					.entry(key)
-					.or_default()
-					.push(messages_text);
-				match (item_id.as_str(), turn) {
-					("p1", 1) | ("p2", 1) => Some(call(
-						"ask",
-						json!({"thread": "consult", "to": "expert", "content": format!("Check {item_id}.")}),
-					)),
-					("p3_ok", 1) => Some(call(
-						"human_request",
-						json!({"kind": "QUESTION", "prompt": "Hold p3_ok until expert crashes."}),
-					)),
-					_ => Some(call(
-						"pass",
-						json!({"content": format!("Final {item_id} output.")}),
-					)),
-				}
-			}
-			"collector" => {
-				st.collector_turn += 1;
-				Some(call(
-					"work_return",
-					json!({"content": format!("Collected item {}.", st.collector_turn)}),
-				))
-			}
-			"expert" => {
-				st.expert_turn += 1;
-				match st.expert_turn {
-					1 => Some(call(
-						"human_request",
-						json!({"kind": "QUESTION", "prompt": "Hold expert until both asks arrive."}),
-					)),
-					2 => {
-						let req_1 = st.p1_req_id.clone().expect("p1_req_id recorded");
-						Some(call(
-							"work_return",
-							json!({"request_id": req_1, "content": "Expert reply for p1."}),
-						))
-					}
-					_ => Some(call(
-						"human_request",
-						json!({"kind": "QUESTION", "prompt": "Hold expert before live lease crash."}),
-					)),
-				}
-			}
-			_ => None,
-		}
-	});
+					json!({"kind": "QUESTION", "prompt": "Hold feeder after enqueue."}),
+				)
+			},
+			collector_reply: |turn| format!("Collected item {turn}."),
+			answer_first: true,
+			expert_finish: || {
+				call(
+					"human_request",
+					json!({"kind": "QUESTION", "prompt": "Hold expert before live lease crash."}),
+				)
+			},
+		},
+	);
 
 	let parked_card = tick_until_card(&scenario, "p1 and p2 asks open", 350, |c| {
 		let p1 = item_record(c, PAGES_QUEUE, "p1");

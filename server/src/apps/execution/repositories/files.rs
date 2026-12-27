@@ -319,22 +319,13 @@ impl FileScopePort for Scope<'_> {
 	}
 	async fn execute(
 		&mut self,
-		action: Action<'_>,
+		action: Action,
 		area: &mut Area,
 		input: Value,
 		_key: &str,
 	) -> Result<Attempt<Value>> {
 		let store = self.store.ok_or_else(missing)?;
 		let run = self.run.ok_or_else(missing)?;
-		if let Action::Skill(name) = action {
-			return aidash_application::capabilities::skills::invoke(
-				self,
-				&run.metadata(),
-				name,
-				input,
-			)
-			.await;
-		}
 		let mut native: NativeArea = area.clone().into();
 		let result: NativeResult<Value> = async {
 			Ok(match action {
@@ -373,7 +364,6 @@ impl FileScopePort for Scope<'_> {
 					)
 					.await?
 				}
-				Action::Skill(_) => unreachable!("answered above"),
 				Action::PodCommand {
 					kind,
 					scratch_space_id,

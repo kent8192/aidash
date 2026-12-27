@@ -224,6 +224,8 @@ pub(crate) async fn participant_request(
 			chrono::Utc::now(),
 			AdmissionPolicy {
 				conductor_requests: true,
+				image_hold_recovery: false,
+				journal_outer_edges: false,
 			},
 		)
 		.await?;

@@ -57,7 +57,7 @@ async fn switches<'a>(
 	}) {
 		Some(entry) => Some((
 			&entry.identity,
-			serde_json::from_value(entry.definition.config.clone())?,
+			AgentBindings::from_stored(entry.definition.config.clone())?,
 		)),
 		None => None,
 	};

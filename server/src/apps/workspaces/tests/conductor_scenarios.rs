@@ -5,6 +5,7 @@ use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::{Run, RunPhase, nodes::NodeAddress};
 use aidash_server::apps::workspaces::services::duties::pass;
 use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::scope::begin_fixture_deployment;
 use aidash_server::database::test_root;
 use aidash_server::{federation::Federation, harness::Harness};
 use chrono::{Duration as Span, Utc};
@@ -15,7 +16,7 @@ use reinhardt::{
 };
 use serde_json::{Value, json};
 use std::{
-	collections::VecDeque,
+	collections::{BTreeMap, BTreeSet, VecDeque},
 	sync::{Arc, Mutex},
 };
 use uuid::Uuid;
@@ -120,6 +121,90 @@ fn message_text_content(content: &Value) -> String {
 		.filter_map(|part| part["text"].as_str())
 		.collect::<Vec<_>>()
 		.join("\n")
+}
+
+fn collect_string_leaves(value: &Value, out: &mut Vec<String>) {
+	match value {
+		Value::String(s) => {
+			if let Ok(nested) = serde_json::from_str::<Value>(s)
+				&& (nested.is_object() || nested.is_array())
+			{
+				collect_string_leaves(&nested, out);
+			} else {
+				out.push(s.clone());
+			}
+		}
+		Value::Array(items) => {
+			for item in items {
+				collect_string_leaves(item, out);
+			}
+		}
+		Value::Object(map) => {
+			for val in map.values() {
+				collect_string_leaves(val, out);
+			}
+		}
+		_ => {}
+	}
+}
+
+/// Unwrap all `user`-role message text leaves from a provider request body.
+/// Native projection wraps team notices in JSON `Envelope` strings, so JSON
+/// string leaves must be decoded before scanning line prefixes.
+fn user_text_leaves(body: &Value) -> Vec<String> {
+	let mut leaves = Vec::new();
+	for msg in body["messages"].as_array().into_iter().flatten() {
+		if msg["role"] != "user" {
+			continue;
+		}
+		collect_string_leaves(&msg["content"], &mut leaves);
+	}
+	leaves
+}
+
+/// The unique delivery_refs that the `user` notices name, in arrival order.
+fn extract_delivery_refs(body: &Value) -> Vec<Uuid> {
+	let mut seen = BTreeSet::new();
+	user_text_leaves(body)
+		.iter()
+		.flat_map(|leaf| conductor_requests::delivery_refs(leaf))
+		.filter(|id| seen.insert(*id))
+		.collect()
+}
+
+/// Return unwrapped tool results in chronological order for `tool_name`.
+fn tool_results_for(body: &Value, tool_name: &str) -> Vec<Value> {
+	let messages = body["messages"].as_array().into_iter().flatten();
+	let mut call_names: BTreeMap<String, String> = BTreeMap::new();
+	let mut out = Vec::new();
+	for msg in messages {
+		if msg["role"] == "assistant" {
+			for tc in msg["tool_calls"].as_array().into_iter().flatten() {
+				if let (Some(id), Some(name)) = (tc["id"].as_str(), tc["function"]["name"].as_str())
+				{
+					call_names.insert(id.to_owned(), name.to_owned());
+				}
+			}
+			continue;
+		}
+		if msg["role"] != "tool" {
+			continue;
+		}
+		let raw = match msg["content"].as_str() {
+			Some(s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.into())),
+			None => msg["content"].clone(),
+		};
+		let provenance_tool = raw["provenance"]["tool"].as_str();
+		let matched_by_id = msg["tool_call_id"]
+			.as_str()
+			.and_then(|id| call_names.get(id))
+			.is_some_and(|name| name == tool_name);
+		if provenance_tool == Some(tool_name) || matched_by_id {
+			let result = raw.get("content").cloned().unwrap_or(raw);
+			out.push(receipt(&result));
+		}
+	}
+	out
 }
 
 // During Run input pagination the model only gets thread_read. This
@@ -649,16 +734,7 @@ impl Scenario {
 		);
 	}
 	async fn attempts(&self) -> i64 {
-		let mut tx = self
-			.runtime
-			.store
-			.pool
-			.fixture_driver()
-			.begin()
-			.await
-			.unwrap();
-		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-			.execute(&mut *tx)
+		let mut tx = begin_fixture_deployment(self.runtime.store.pool.fixture_driver())
 			.await
 			.unwrap();
 		let count = sqlx::query_scalar("SELECT count(*) FROM inference_usage WHERE run_id = $1")
@@ -672,16 +748,7 @@ impl Scenario {
 	/// Provider calls the Conductor started, accepted or discarded. Unlike
 	/// [`Self::attempts`] this records an attempt before usage exists.
 	async fn inference_attempts(&self) -> i64 {
-		let mut tx = self
-			.runtime
-			.store
-			.pool
-			.fixture_driver()
-			.begin()
-			.await
-			.unwrap();
-		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-			.execute(&mut *tx)
+		let mut tx = begin_fixture_deployment(self.runtime.store.pool.fixture_driver())
 			.await
 			.unwrap();
 		let count = sqlx::query_scalar("SELECT count(*) FROM inference_attempts WHERE run_id = $1")
@@ -935,9 +1002,7 @@ async fn words_only_closes_without_team_and_reopening_uses_the_same_run(
 	);
 	let store = &scenario.runtime.store;
 	aidash_server::semantic::worker::sweep(store).await.unwrap();
-	let mut tx = store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let learned: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM memory_engine_jobs WHERE input->>'run' = $1 OR input->>'origin_run' = $1)")
@@ -1406,16 +1471,7 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 		let active = scenario.card().await;
 		if !answered && active["participants"][0]["open_questions"] == 1 {
 			assert_eq!(active["participants"][0]["state"], "waiting_on_person");
-			let mut tx = scenario
-				.runtime
-				.store
-				.pool
-				.fixture_driver()
-				.begin()
-				.await
-				.unwrap();
-			sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-				.execute(&mut *tx)
+			let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 				.await
 				.unwrap();
 			let question_id: Uuid = sqlx::query_scalar(
@@ -1467,16 +1523,7 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 	assert_eq!(card["participants"][0]["open_questions"], 0);
 	assert_eq!(card["thread_ids"], json!({}));
 	// Use the team runtime's stored link map without starting another Node.
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let (sent, matched): (i64,i64) = sqlx::query_as("SELECT count(*),count(j.sequence) FROM messages m LEFT JOIN subnode_journal_events j ON j.subnode=$1 AND j.sequence=m.causing_event AND j.dedup_key=m.dedup_key AND j.card=m.trace_id WHERE m.thread_id IN ($1,$2) AND m.idempotency_key LIKE 'team-notice:%'")
@@ -1621,9 +1668,7 @@ async fn a_conducted_author_can_read_its_bound_skill_asset(
 		"target":{"registry_deployment":f.config.deployment,"id":"author-guide","version":"1.0.0"},
 		"narrow":{}
 	}]);
-	author.config["exposure"] = json!({
-		"version":"deferred@1","metadata_bytes":12288,"schema_bytes":12288,"skill_bytes":12288
-	});
+	author.config["exposure"] = json!({"version":"deferred@1"});
 	let skill = |id: &str, name: &str| {
 		json!({
 			"id":id,"version":"1.0.0","kind":"skill","name":{"en":name},
@@ -1718,9 +1763,7 @@ async fn the_conducted_goal_uses_the_delegated_runs_shell_result(
 	let credential = common::issued_credential(store, "acme", "alice").await;
 	let credential_id: Uuid =
 		serde_json::from_value(credential["credential"]["id"].clone()).unwrap();
-	let mut tx = store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(store.pool.fixture_driver())
 		.await
 		.unwrap();
 	// Substitute a durable runner result so the worker and judge run without a Pod.
@@ -1929,27 +1972,99 @@ async fn only_a_reader_can_take_the_person_seat_and_receive_a_question(
 	scenario.until(RunPhase::Completed).await;
 }
 
+// Pause the first completion at the Home boundary, then lose the first
+// successful response. Both requests go through the real authenticated route.
+#[derive(Default)]
+struct CompletionFault {
+	entered: tokio::sync::Notify,
+	resume: tokio::sync::Notify,
+	lost: std::sync::atomic::AtomicBool,
+	sends: Mutex<Vec<Value>>,
+}
+
+#[derive(Clone)]
+struct CompletionMiddleware(Arc<CompletionFault>);
+
+#[async_trait::async_trait]
+impl reinhardt::http::Middleware for CompletionMiddleware {
+	async fn process(
+		&self,
+		request: reinhardt::Request,
+		next: Arc<dyn reinhardt::http::Handler>,
+	) -> reinhardt::http::ViewResult<reinhardt::Response> {
+		if !request.uri.path().ends_with("/scoped/execution/commands") {
+			return next.handle(request).await;
+		}
+		let input: Value = request.json().unwrap();
+		if input["operation"] != "run_message_complete" {
+			return next.handle(request).await;
+		}
+		let attempt = {
+			let mut sends = self.0.sends.lock().unwrap();
+			sends.push(input["data"].clone());
+			sends.len()
+		};
+		if attempt == 1 {
+			self.0.entered.notify_one();
+			self.0.resume.notified().await;
+		}
+		let response = next.handle(request).await?;
+		if attempt == 2 && response.status.is_success() {
+			self.0
+				.lost
+				.store(true, std::sync::atomic::Ordering::Release);
+			return Ok(
+				reinhardt::Response::new(http::StatusCode::SERVICE_UNAVAILABLE)
+					.with_json(&json!({"error":"fixture lost the Home receipt"}))
+					.unwrap(),
+			);
+		}
+		Ok(response)
+	}
+}
+
+#[rstest::fixture]
+fn completion_fault() -> Arc<CompletionFault> {
+	Arc::default()
+}
+
+fn completion_transform(enabled: bool, fault: Arc<CompletionFault>) -> common::RouterTransform {
+	Arc::new(move |router| {
+		if enabled {
+			router.with_middleware(CompletionMiddleware(fault.clone()))
+		} else {
+			router
+		}
+	})
+}
+
 #[rstest::rstest]
-#[case::conductor(false, false, false, false, false)]
-#[case::team_member(true, false, false, false, false)]
-#[case::planned_node(false, true, false, false, false)]
-#[case::planned_node_with_input(false, true, true, false, false)]
-#[case::host_return_to_node(false, true, false, true, false)]
-#[case::queue_to_node(false, false, false, false, true)]
+#[case::conductor(false, false, false, false, false, false, false)]
+#[case::team_member(true, false, false, false, false, false, false)]
+#[case::hidden_home_child(true, false, false, false, false, true, false)]
+#[case::planned_node(false, true, false, false, false, false, false)]
+#[case::planned_node_with_input(false, true, true, false, false, false, false)]
+#[case::host_return_to_node(false, true, false, true, false, false, false)]
+#[case::queue_to_node(false, false, false, false, true, false, false)]
+#[case::lost_receipt_after_expiry(true, false, false, false, false, true, true)]
 #[tokio::test]
 async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
-	#[future]
-	#[from(common::native_peer)]
-	home: common::PeerFixture,
-	#[future]
-	#[from(common::native_peer)]
-	#[with("aidash://receiving-node")]
-	receiver: common::PeerFixture,
 	#[case] by_member: bool,
 	#[case] planned: bool,
 	#[case] with_input: bool,
 	#[case] host_return: bool,
 	#[case] via_queue: bool,
+	#[case] hidden_home_child: bool,
+	#[case] expire_grant: bool,
+	completion_fault: Arc<CompletionFault>,
+	#[future]
+	#[from(common::native_peer)]
+	#[with("aidash://execution-test", completion_transform(hidden_home_child, completion_fault.clone()))]
+	home: common::PeerFixture,
+	#[future]
+	#[from(common::native_peer)]
+	#[with("aidash://receiving-node")]
+	receiver: common::PeerFixture,
 ) {
 	use aidash_domain::tool::conductor;
 	// Two concurrent pairs of Nodes can exhaust the peer request deadline
@@ -2187,7 +2302,8 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	)
 	.await;
 	assert_eq!(status, 200, "{accepted}");
-	if with_input || host_return {
+	// Reading and deciding a delivery call back into the Home as the mapped subject.
+	if with_input || host_return || via_queue {
 		let credentials = common::issued_credential(&a.store, "acme", "alice").await;
 		let (status, mapping) = common::set_peer_mapping(
 			&a,
@@ -2302,7 +2418,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		}
 	};
 	let child = received.task_id;
-	if via_queue {
+	let via_queue_delivery = if via_queue {
 		let source_task = aidash_server::database::test_root(async |outside| {
 			a.store.task(outside, &TEST_FIXTURE, child).await
 		})
@@ -2339,7 +2455,10 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				.is_some_and(|wave| !wave.is_empty()),
 			"{queue}"
 		);
-	}
+		Some(delivery)
+	} else {
+		None
+	};
 	let asker_id = if by_member {
 		let runs = aidash_server::database::test_root(async |outside| {
 			a.store.runs(outside, &TEST_FIXTURE).await
@@ -2609,8 +2728,42 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		assert_eq!(replaced["revision"], 3, "{replaced}");
 		return;
 	}
+	// A received Conductor must use its receiver authority and publish only
+	// to the receiving Card, even when a response also calls a tool.
+	let interim = "Reviewing the local receipts.";
+	let unguarded =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::federation::Home::new(b.clone(), received.clone())
+				.response_message(outside, Uuid::new_v4(), 0, "unguarded", interim)
+				.await
+		}))
+		.await;
+	assert!(
+		matches!(
+			unguarded,
+			Err(aidash_server::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted
+			))
+		),
+		"{unguarded:?}"
+	);
+	let mut check = call("topology_check", json!({"document":doc(&an).to_string()}));
+	check["content"] = json!(interim);
+	if let Some(delivery) = via_queue_delivery {
+		receiver_responses.lock().unwrap().extend([
+			call(
+				"capability_describe",
+				json!({"alias":"queue_delivery_read"}),
+			),
+			call("queue_delivery_read", json!({"delivery_ref":delivery})),
+			call(
+				"queue_delivery_decide",
+				json!({"delivery_ref":delivery,"expected_version":0,"decision":"accept"}),
+			),
+		]);
+	}
 	receiver_responses.lock().unwrap().extend([
-		call("topology_check", json!({"document":doc(&an).to_string()})),
+		check,
 		call(
 			"human_request",
 			json!({"kind":"QUESTION","prompt":"Which currency applies?"}),
@@ -2620,7 +2773,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		federation: b.clone(),
 	};
 	let mut asked = false;
-	for _ in 0..30 {
+	for _ in 0..50 {
 		let run = aidash_server::database::test_root(async |outside| {
 			b.store.run(outside, &TEST_FIXTURE, run_id).await
 		})
@@ -2635,6 +2788,25 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		assert!(worker.worker_once().await.unwrap(), "{:?}", run.state);
 	}
 	assert!(asked);
+	let published: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+		"SELECT thread_id, run_id, idempotency_key FROM messages WHERE content = $1",
+	)
+	.bind(interim)
+	.fetch_all(b.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(published.len(), 1, "{published:?}");
+	assert_eq!(published[0].0.to_string(), thread);
+	assert_eq!(published[0].1, run_id);
+	assert!(
+		published[0].2.starts_with(&format!("{run_id}:")) && published[0].2.ends_with(":output")
+	);
+	let leaked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE content = $1")
+		.bind(interim)
+		.fetch_one(a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(leaked, 0, "interim text is private to the receiving Card");
 	let (status, history) = common::get(&aa, &scenario.token, &history_path).await;
 	assert_eq!(status, 200, "{history}");
 	let frames = history["events"].as_array().unwrap();
@@ -2694,6 +2866,63 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				.to_string()
 				.contains("task.goal")
 		);
+		let first_tools: std::collections::BTreeMap<&str, &Value> = first["tools"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.filter_map(|tool| {
+				tool["function"]["name"]
+					.as_str()
+					.map(|name| (name, &tool["function"]))
+			})
+			.collect();
+		assert_eq!(
+			first_tools.contains_key("queue_delivery_read"),
+			via_queue,
+			"remote Conductor delivery tool exposure parity: {first_tools:?}"
+		);
+		assert_eq!(
+			first_tools.contains_key("queue_delivery_decide"),
+			via_queue,
+			"remote Conductor delivery tool exposure parity: {first_tools:?}"
+		);
+		if via_queue {
+			let run_after = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+			let durable = serde_json::to_value(&run_after.context).unwrap();
+			let history = durable["history"].as_array().unwrap();
+			let receipt_for = |tool_name: &str| {
+				history
+					.iter()
+					.map(|entry| entry.get("event").unwrap_or(entry))
+					.find(|event| event["kind"] == "tool" && event["call"]["name"] == tool_name)
+					.map(|event| common::tool_receipt(&event["result"]))
+					.unwrap_or_else(|| panic!("missing receipt for {tool_name}: {history:?}"))
+			};
+			// The peer executor pins Legacy exposure. Discovery is deferred-only,
+			// so the receiver answers the probe like any missing tool (ADR 0139).
+			assert_eq!(run_after.agent_version, conductor::TOPOLOGY_VERSION);
+			assert!(!first_tools.contains_key("capability_describe"));
+			let described = receipt_for("capability_describe");
+			assert_eq!(described["status"], "rejected", "{described}");
+			assert_eq!(described["error"]["code"], "tool_unavailable");
+			assert_eq!(described["error"]["may_have_run"], false);
+
+			let builtins = aidash_application::tools::builtins();
+			for name in ["queue_delivery_read", "queue_delivery_decide"] {
+				let expected = aidash_application::tools::narrow_team_specification(
+					builtins[name].specification(),
+					None,
+				);
+				assert_eq!(
+					first_tools[name]["parameters"], expected.parameters,
+					"{name}"
+				);
+			}
+			let read = receipt_for("queue_delivery_read");
+			assert!(read.get("error").is_none(), "{read}");
+			let decided = receipt_for("queue_delivery_decide");
+			assert!(decided.get("error").is_none(), "{decided}");
+		}
 	}
 	let inputs =
 		test_root(async |outside| a.store.run_inputs(outside, &TEST_FIXTURE, asker_id).await)
@@ -2770,11 +2999,9 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	);
 	if by_member || via_queue {
 		let expected = if by_member {
-			let mut tx = aidash_server::database::scope::begin_fixture_deployment(
-				a.store.pool.fixture_driver(),
-			)
-			.await
-			.unwrap();
+			let mut tx = begin_fixture_deployment(a.store.pool.fixture_driver())
+				.await
+				.unwrap();
 			let committed = Query::select()
 				.column("event")
 				.from("subnode_journal_events")
@@ -2813,10 +3040,261 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			assert_eq!(delivered.id, request);
 			assert_eq!(delivered.response.as_ref(), Some(&expected));
 		}
+		// A person can add a child on the original Home without delivering it
+		// as a Run Input to the private receiving Card (ADRs 0119 and 0221).
 		receiver_responses.lock().unwrap().extend([
 			say("All twelve receipts use yen."),
 			say(r#"{"verdict":"met","reason":"All twelve receipts were checked."}"#),
 		]);
+		if hidden_home_child {
+			let create = async {
+				completion_fault.entered.notified().await;
+				let parent = a.store.task(&TEST_FIXTURE, child).await.unwrap();
+				let (status, created) = common::post(
+					&aa,
+					&scenario.token,
+					&format!("/api/threads/{}/tasks", parent.thread_id),
+					json!({
+						"parent_id": child,
+						"title": "private-home-child-canary",
+						"description": "Human review"
+					}),
+				)
+				.await;
+				assert_eq!(status, 200, "{created}");
+				let id: Uuid = serde_json::from_value(created["id"].clone()).unwrap();
+
+				completion_fault.resume.notify_one();
+				id
+			};
+			let advance = async {
+				for _ in 0..35 {
+					tick(&worker).await;
+					if !completion_fault.sends.lock().unwrap().is_empty() {
+						return;
+					}
+				}
+				panic!("the receiving worker did not submit its answer");
+			};
+			let (hidden, ()) = tokio::time::timeout(std::time::Duration::from_secs(300), async {
+				tokio::join!(create, advance)
+			})
+			.await
+			.unwrap();
+
+			let receiving_thread: Uuid = thread.parse().unwrap();
+			let mut held = None;
+			for _ in 0..35 {
+				let running = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+				// The original Home's child is still unresolved. Neither side
+				// may publish a completed result or close its root prematurely.
+				let parent = a.store.task(&TEST_FIXTURE, child).await.unwrap();
+				assert!(!parent.status.is_terminal(), "{parent:?}");
+				let home = a
+					.store
+					.snapshot(&TEST_FIXTURE, parent.thread_id)
+					.await
+					.unwrap();
+				assert!(home.messages.iter().all(|message| {
+					message
+						.completion
+						.as_ref()
+						.is_none_or(|completion| completion.task_id != child)
+				}));
+				assert_eq!(
+					a.store.task(&TEST_FIXTURE, hidden).await.unwrap().status,
+					aidash_domain::TaskStatus::Open,
+				);
+				let private = b
+					.store
+					.snapshot(&TEST_FIXTURE, receiving_thread)
+					.await
+					.unwrap();
+				let root = private
+					.tasks
+					.iter()
+					.find(|task| task.parent_id.is_none())
+					.expect("receiving Card root");
+				assert!(
+					!root.status.is_terminal(),
+					"receiver settled before Home: {root:?}"
+				);
+				assert!(
+					private.messages.iter().all(|message| message
+						.completion
+						.as_ref()
+						.is_none_or(|completion| completion.task_id != root.id)),
+					"receiver published a completion before Home accepted it",
+				);
+				assert!(!running.phase().is_terminal(), "{:?}", running.causes);
+				if let aidash_domain::RunState::Waiting(wait) = &running.state
+					&& let aidash_domain::run_state::WaitingState::Human {
+						request_id,
+						answer_by: None,
+						..
+					} = wait.as_ref()
+					&& *request_id != request
+				{
+					held = Some(*request_id);
+					break;
+				}
+				tokio::time::timeout(std::time::Duration::from_secs(300), tick(&worker))
+					.await
+					.expect("the receiving worker must finish its federated step");
+			}
+			let intervention = held.expect("unresolved Home child must yield an intervention");
+			let task = a.store.task(&TEST_FIXTURE, hidden).await.unwrap();
+			let (status, result) = common::post(
+				&aa,
+				&scenario.token,
+				&format!("/api/tasks/{hidden}/abandon"),
+				json!({"revision":task.revision,"reason":"Reviewed separately"}),
+			)
+			.await;
+			assert_eq!(status, 200, "{result}");
+			let grant = note["question"]["grant"].as_str().unwrap();
+			let (status, result) = common::post(
+				&aa,
+				&scenario.token,
+				&format!("/api/tasks/{child}/remote-grants/{grant}/human-requests/answer"),
+				json!({"id":intervention,"response":{"answer":"Continue"}}),
+			)
+			.await;
+			assert_eq!(status, 200, "{result}");
+			if expire_grant {
+				// The admission is already active. Home can accept the answer,
+				// but cannot describe the grant once that answer ends the Task.
+				// orm-query-exception: change only the admission deadline under the fixture deployment scope.
+				let update = Query::update()
+					.table(Alias::new("authorization_remote_grants"))
+					.value_expr(
+						Alias::new("expires_at"),
+						Expr::value(Utc::now() - Span::days(1)),
+					)
+					.and_where(Expr::col("id").eq(Expr::value(Uuid::parse_str(grant).unwrap())))
+					.to_string(PostgresQueryBuilder);
+				let mut tx = a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+				let expired = aidash_server::database::native::query(&update)
+					.execute(&mut *tx)
+					.await
+					.unwrap();
+				tx.commit().await.unwrap();
+				assert_eq!(expired.rows_affected(), 1);
+			}
+			let before = receiver_requests.lock().unwrap().len();
+			receiver_responses.lock().unwrap().extend([
+				say("All twelve receipts use yen."),
+				say(r#"{"verdict":"met","reason":"All twelve receipts were checked."}"#),
+			]);
+			let mut observed_pending = false;
+			for _ in 0..35 {
+				let run = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+				if !observed_pending
+					&& completion_fault
+						.lost
+						.load(std::sync::atomic::Ordering::Acquire)
+				{
+					// A terminal Home is not evidence that its private counterpart committed.
+					assert_eq!(
+						a.store.task(&TEST_FIXTURE, child).await.unwrap().status,
+						aidash_domain::TaskStatus::Completed
+					);
+					assert!(!run.phase().is_terminal());
+					assert!(run.state.ending_tool().unwrap().finalizing);
+					assert!(run.context.final_settlement.is_some());
+					let private = b
+						.store
+						.snapshot(&TEST_FIXTURE, receiving_thread)
+						.await
+						.unwrap();
+					let root = private
+						.tasks
+						.iter()
+						.find(|task| task.parent_id.is_none())
+						.unwrap();
+					assert!(!root.status.is_terminal());
+					assert!(private.messages.iter().all(|message| {
+						message
+							.completion
+							.as_ref()
+							.is_none_or(|end| end.task_id != root.id)
+					}));
+					observed_pending = true;
+				}
+				if run.phase().is_terminal() {
+					break;
+				}
+				if run.control == aidash_domain::RunControl::Paused {
+					let (status, result) = common::post(
+						&aa,
+						&scenario.token,
+						&format!("/api/tasks/{child}/remote-grants/{grant}/control"),
+						json!({"action":"resume"}),
+					)
+					.await;
+					assert_eq!(status, 200, "{result}");
+				}
+				tick(&worker).await;
+			}
+			let run = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+			assert_eq!(run.phase(), RunPhase::Completed, "{:?}", run.causes);
+			assert!(observed_pending, "the committed Home reply was not lost");
+			let key = run.completion_key();
+			{
+				let sends = completion_fault.sends.lock().unwrap();
+				assert!(
+					sends.len() >= 3,
+					"the committed Home receipt must be replayed"
+				);
+				assert_ne!(sends[0]["key"], sends[1]["key"]);
+				assert_eq!(sends[1]["key"], json!(key));
+				assert!(sends[2..].iter().all(|retry| retry == &sends[1]));
+			}
+			assert!(
+				receiver_requests.lock().unwrap().len() <= before + 2,
+				"lost reply repeated inference"
+			);
+			assert!(receiver_requests.lock().unwrap().iter().all(|body| {
+				let text = body.to_string();
+				!text.contains("private-home-child-canary") && !text.contains(&hidden.to_string())
+			}));
+			let parent = a.store.task(&TEST_FIXTURE, child).await.unwrap();
+			let home = a
+				.store
+				.snapshot(&TEST_FIXTURE, parent.thread_id)
+				.await
+				.unwrap();
+			let private = b
+				.store
+				.snapshot(&TEST_FIXTURE, receiving_thread)
+				.await
+				.unwrap();
+			let root = private
+				.tasks
+				.iter()
+				.find(|task| task.parent_id.is_none())
+				.unwrap();
+			let scoped = format!("scoped:{grant}:run_message_complete:{key}");
+			for (task, snapshot, expected_key) in [
+				(&parent, &home, scoped.as_str()),
+				(root, &private, key.as_str()),
+			] {
+				assert_eq!(task.status, aidash_domain::TaskStatus::Completed);
+				let messages: Vec<_> = snapshot
+					.messages
+					.iter()
+					.filter(|message| {
+						message
+							.completion
+							.as_ref()
+							.is_some_and(|end| end.task_id == task.id)
+					})
+					.collect();
+				assert_eq!(messages.len(), 1);
+				assert_eq!(messages[0].idempotency_key.as_deref(), Some(expected_key));
+				assert!(messages[0].content.contains("All twelve receipts use yen."));
+			}
+		}
 		let mut returned = false;
 		for _ in 0..35 {
 			let inbox = test_root(async |outside| {
@@ -3572,16 +4050,7 @@ async fn graph_edit_is_a_request_and_history_starts_before_the_team(
 	edit["reason"] = json!("Use the reviewer.");
 	let (status, posted) = common::post(&scenario.app, &scenario.token, &path, edit).await;
 	assert_eq!(status, 200, "{posted}");
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let rows:Vec<(Uuid,String,Option<Uuid>)>=sqlx::query_as("SELECT id, content, run_id FROM messages WHERE thread_id=$1 AND content LIKE 'The person edited the team%'")
@@ -3868,16 +4337,7 @@ async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair
 	};
 	let mut request = None;
 	for _ in 0..60 {
-		let mut tx = scenario
-			.runtime
-			.store
-			.pool
-			.fixture_driver()
-			.begin()
-			.await
-			.unwrap();
-		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-			.execute(&mut *tx)
+		let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 			.await
 			.unwrap();
 		request=sqlx::query_scalar::<_,Uuid>("SELECT (data->>'message_id')::uuid FROM events WHERE kind='topology.requested' AND thread_id IN (SELECT id FROM threads WHERE card_thread_id=$1)").bind(scenario.thread).fetch_optional(&mut *tx).await.unwrap();
@@ -3889,16 +4349,7 @@ async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair
 		tick(&worker).await;
 	}
 	let request = request.expect("Participant sent the Conductor its reason");
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let invalid_posts:i64=sqlx::query_scalar("SELECT count(*) FROM messages WHERE content=$1 AND thread_id IN (SELECT id FROM threads WHERE card_thread_id=$2)")
@@ -4028,16 +4479,7 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 	// applies the document that declares the queue (ADR 0193). The stored value
 	// is what the scaler dispatches under.
 	{
-		let mut tx = scenario
-			.runtime
-			.store
-			.pool
-			.fixture_driver()
-			.begin()
-			.await
-			.unwrap();
-		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-			.execute(&mut *tx)
+		let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 			.await
 			.unwrap();
 		sqlx::query(
@@ -4118,16 +4560,7 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 
 	// ...but a Run's child credential acts for an Agent, so it cannot.
 	{
-		let mut tx = scenario
-			.runtime
-			.store
-			.pool
-			.fixture_driver()
-			.begin()
-			.await
-			.unwrap();
-		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-			.execute(&mut *tx)
+		let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 			.await
 			.unwrap();
 		sqlx::query(
@@ -4406,16 +4839,7 @@ async fn a_threads_writers_widen_only_with_the_requesters_approval(
 	};
 	let mut request = None;
 	for _ in 0..120 {
-		let mut tx = scenario
-			.runtime
-			.store
-			.pool
-			.fixture_driver()
-			.begin()
-			.await
-			.unwrap();
-		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-			.execute(&mut *tx)
+		let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 			.await
 			.unwrap();
 		request = sqlx::query_scalar::<_, Uuid>(
@@ -4934,6 +5358,31 @@ async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
 		RunPhase::Waiting,
 		"The Conductor stopped waiting for the Participant it still has at work"
 	);
+	let replies: Vec<String> = sqlx::query_scalar(
+		"SELECT idempotency_key FROM messages WHERE thread_id = $1 AND run_id = $2 AND content = $3",
+	)
+	.bind(scenario.thread)
+	.bind(run.id)
+	.bind("The team is still checking; dates are included.")
+	.fetch_all(scenario.runtime.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(replies.len(), 1, "{replies:?}");
+	assert!(replies[0].starts_with(&format!("{}:", run.id)) && replies[0].ends_with(":output"));
+	let inputs: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM authorization_run_inputs i JOIN messages m ON m.id = i.resource_id \
+		 WHERE i.run_id = $1 AND i.resource_kind = 'message' AND m.thread_id = $2 AND m.content = $3",
+	)
+	.bind(run.id)
+	.bind(scenario.thread)
+	.bind("Please also check the dates.")
+	.fetch_one(scenario.runtime.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		inputs, 1,
+		"the reply must depend on the waking human message"
+	);
 	let open = aidash_server::database::test_root(async |outside| {
 		scenario
 			.runtime
@@ -4945,16 +5394,7 @@ async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
 	.unwrap();
 	assert!(!open.status.is_terminal(), "{:?}", open.status);
 
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let question: Uuid = sqlx::query_scalar(
@@ -5065,16 +5505,7 @@ async fn a_nested_thread_dropped_by_an_update_becomes_read_only(
 		json!({}),
 		"a dropped link is no longer part of the Card"
 	);
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let (dropped, closed): (Uuid, Option<chrono::DateTime<Utc>>) = sqlx::query_as(
@@ -5149,16 +5580,7 @@ async fn a_nested_thread_dropped_by_an_update_becomes_read_only(
 	}))
 	.await
 	.unwrap();
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let archived: Vec<(Uuid, Option<chrono::DateTime<Utc>>)> =
@@ -6707,7 +7129,6 @@ async fn a_one_participant_topology_restarts_its_stopped_worker(
 #[cfg(feature = "capability-runtime-tests")]
 #[rstest::rstest]
 #[tokio::test]
-#[ignore = "#1425: the handed-over Layer's Pod ended lost and its pending checkpoint never settles"]
 async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -6728,15 +7149,24 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 			call("topology_apply", json!({"document":team.to_string()})),
 			call("work_handoff", json!({"instruction":"Write the file."})),
 			call(
-				"shell",
-				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf kept > carried.txt && sleep 600","background":true}),
-			),
-			call("work_return",json!({"content":"The file is ready."})),
-			call(
 				"topology_apply",
 				json!({"document":team.to_string(),"revision":1}),
 			),
 			call("work_handoff", json!({"instruction":"Read the file."})),
+			say("The restarted worker found the file."),
+			say(r#"{"verdict":"met","reason":"The file carried over."}"#),
+		],
+	)
+	.await;
+	// Catch-up turns must not consume either worker's shell command (#1425).
+	stop_recovery::script_member_replies(
+		&scenario,
+		VecDeque::from([
+			call(
+				"shell",
+				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf kept > carried.txt && sleep 600","background":true,"timeout_seconds":600}),
+			),
+			call("work_return", json!({"content":"The file is ready."})),
 			call(
 				"shell",
 				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"cat carried.txt"}),
@@ -6745,11 +7175,8 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 				"work_return",
 				json!({"content":"The file was still there."}),
 			),
-			say("The restarted worker found the file."),
-			say(r#"{"verdict":"met","reason":"The file carried over."}"#),
-		],
-	)
-	.await;
+		]),
+	);
 	let store = &scenario.runtime.store;
 	register_shell_worker(&scenario).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
@@ -6945,6 +7372,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 			state.as_str(),
 			"completed" | "failed" | "cancelled" | "uncertain"
 		) {
+			assert_eq!(state, "completed", "{result}");
 			break result;
 		}
 		if tokio::time::Instant::now() >= deadline {

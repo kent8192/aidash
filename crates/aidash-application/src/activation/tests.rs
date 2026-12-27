@@ -374,6 +374,42 @@ async fn home_owned_human_waits_poll_without_querying_local_requests(
 	);
 }
 
+#[rstest]
+#[tokio::test]
+async fn completion_review_ignores_answered_questions_and_wakes_only_on_decision(
+	now: DateTime<Utc>,
+	repository: Repository,
+) {
+	let mut row = raw(now);
+	row.metadata.phase = RunPhase::Waiting;
+	row.pending = aidash_domain::run_state::encode(
+		&RunState::Waiting(Box::new(WaitingState::CompletionReview {
+			review_id: Uuid::new_v4(),
+			resume: aidash_domain::ResumeState::Ready(ReadyState {}),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	let mut scope = Scope {
+		state: repository.0.clone(),
+		committed: false,
+	};
+	repository.0.answered.store(true, Ordering::Release);
+	assert_eq!(
+		due(&mut scope, &row, now, repository.node_id())
+			.await
+			.unwrap(),
+		None
+	);
+	repository.0.review_decided.store(true, Ordering::Release);
+	assert_eq!(
+		due(&mut scope, &row, now, repository.node_id())
+			.await
+			.unwrap(),
+		Some(now)
+	);
+}
+
 /// An outbound read of a Run executing for another Home waits on the Home's person. Nothing here
 /// decides it, so the Run wakes to ask the Home again at the polling cadence instead of at once,
 /// which re-ran the call in a loop; a pending local approval still waits until it expires and a
@@ -471,6 +507,7 @@ struct State {
 	visibility: AtomicUsize,
 	committed: AtomicBool,
 	newer: AtomicBool,
+	review_decided: AtomicBool,
 	answered: AtomicBool,
 	/// Whether the Run accepted input after the sequence asked about.
 	input: AtomicBool,
@@ -527,6 +564,7 @@ fn repository(now: DateTime<Utc>) -> Repository {
 		visibility: AtomicUsize::new(0),
 		committed: AtomicBool::new(false),
 		newer: AtomicBool::new(false),
+		review_decided: AtomicBool::new(false),
 		answered: AtomicBool::new(false),
 		input: AtomicBool::new(false),
 		operation_done: AtomicBool::new(false),
@@ -621,6 +659,9 @@ impl SchedulingScope for Scope {
 			row.metadata.id == candidate.metadata.id
 				&& row.metadata.revision == candidate.metadata.revision
 		}))
+	}
+	async fn completion_review_decided(&mut self, _: Uuid) -> Result<bool> {
+		Ok(self.state.review_decided.load(Ordering::Acquire))
 	}
 	async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
 		self.state.record("answered");
@@ -1998,6 +2039,9 @@ impl DiscoveryScope for PagedDiscovery {
 	async fn placement_eligible(&mut self, _: Uuid, _: Uuid, _: DateTime<Utc>) -> Result<bool> {
 		Ok(true)
 	}
+	async fn completion_review_decided(&mut self, _: Uuid) -> Result<bool> {
+		Ok(false)
+	}
 	async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
 		Ok(false)
 	}
@@ -2039,10 +2083,13 @@ impl DiscoveryScope for PagedDiscovery {
 }
 
 #[rstest]
+#[case::new_round(false)]
+#[case::rewound(true)]
 #[tokio::test]
 async fn discover_reports_earliest_future_wake_and_bounds_lookahead(
 	repository: Repository,
 	now: DateTime<Utc>,
+	#[case] rewound: bool,
 ) {
 	let future_run = |id: u128, mins: i64| {
 		let mut r = raw(now);
@@ -2067,9 +2114,14 @@ async fn discover_reports_earliest_future_wake_and_bounds_lookahead(
 		earliest: Some(now + chrono::Duration::minutes(5)),
 	};
 
-	let batch = discover(&mut scope, repository.node_id(), None, None)
-		.await
-		.unwrap();
+	let batch = discover(
+		&mut scope,
+		repository.node_id(),
+		None,
+		rewound.then_some(now),
+	)
+	.await
+	.unwrap();
 	assert!(batch.candidates.is_empty());
 	// Bounded lookahead reads at most 1 + DISCOVERY_LOOKAHEAD_PAGES = 2 full nonproductive pages.
 	assert_eq!(scope.calls, 1 + DISCOVERY_LOOKAHEAD_PAGES);
@@ -2198,6 +2250,9 @@ async fn discover_merges_all_wake_deadline_sources(repository: Repository, now: 
 		async fn wake_deadlines(&mut self, _: DateTime<Utc>) -> Result<WakeDeadlines> {
 			Ok(self.deadlines)
 		}
+		async fn completion_review_decided(&mut self, _: Uuid) -> Result<bool> {
+			Ok(false)
+		}
 		async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
 			Ok(false)
 		}
@@ -2302,6 +2357,9 @@ async fn audit_waiting_walks_multiple_pages_with_independent_cursor(
 				.take(RECONCILE_BATCH_SIZE as usize)
 				.cloned()
 				.collect())
+		}
+		async fn completion_review_decided(&mut self, id: Uuid) -> Result<bool> {
+			Ok(id == self.answered_req)
 		}
 		async fn human_answered(&mut self, id: Uuid) -> Result<bool> {
 			Ok(id == self.answered_req)
@@ -2485,6 +2543,29 @@ async fn a_resumed_scan_passes_over_runs_that_changed_in_its_round(repository: R
 		[older.metadata.id, busy.metadata.id, busy_too.metadata.id]
 	);
 	assert_eq!(batch.round, batch.now);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_rewound_scan_offers_new_runs_as_soon_as_other_slots_drain_the_round(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	// Another slot took the remaining candidate. Only a new arrival is left.
+	let arriving = raw(now);
+	let mut scope = PagedDiscovery {
+		pages: vec![vec![arriving.clone()], vec![arriving.clone()]],
+		calls: 0,
+		earliest: None,
+	};
+	let round = now - chrono::Duration::seconds(1);
+	let batch = discover(&mut scope, repository.node_id(), None, Some(round))
+		.await
+		.unwrap();
+	assert_eq!(scope.calls, 2);
+	assert_eq!(batch.round, now);
+	assert_eq!(batch.candidates.len(), 1);
+	assert_eq!(batch.candidates[0].id, arriving.metadata.id);
 }
 
 #[rstest]

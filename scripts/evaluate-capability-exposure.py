@@ -1,14 +1,9 @@
 #!/usr/bin/env python3
-"""Measure legacy and deferred@1 capability exposure through the real HTTP API.
+"""Capability exposure comparison driver for deterministic/mock acceptance tests.
 
-For each frozen fixture case, registers the same synthetic HTTP tools and
-optional Registry Skills under a legacy Agent and a deferred@1 Agent, runs one
-Task with each, and reads the Run inspection. Tool call approvals are denied by
-default, so fixture endpoints are never contacted unless the Tenant's policy
-permits `tool.call_unapproved`, which needs no approval. The report contains raw
-measurements only: exposure bytes, provider token counts, the model's tool
-calls and whether the expected tool was selected. It makes no accuracy or cost
-claim and approves nothing.
+The live CLI is disabled until a real hard spend ceiling is available (#122).
+The injected-call evaluator preserves the historical measurement report, but
+tests must provide a controlled fixture rather than a paid provider.
 """
 import argparse
 import hashlib
@@ -17,12 +12,11 @@ import os
 from pathlib import Path
 import time
 import tomllib
-import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 
 import tool_call_approvals
+from run_causes import run_explanation
 
 ROOT = Path(__file__).resolve().parent.parent
 TERMINAL = ("COMPLETED", "FAILED", "CANCELLED")
@@ -31,8 +25,6 @@ NO_HUMAN = "No human is available during this evaluation; continue without furth
 LIMITATIONS = [
     "context.usage holds only the latest provider response; per-request token counts come from "
     "model.completed events in the Run's Thread, which GET /api/threads/{id} caps at 100.",
-    "Legacy requests record no tool-definition or Skill-body bytes; context.usage.exposure exists "
-    "only for deferred@1 requests.",
     "The tool definitions and instructions sent in each request are not exposed by the API.",
     "Compaction can remove older tool events from context.history; see each run's compactions.",
 ]
@@ -40,6 +32,7 @@ LIMITATIONS = [
 
 def evaluate(call, node, model, profile, fixture=None, report=None, endpoint=None, approve=False,
              timeout=600.0, interval=1.0, *, node_name=None):
+    """Drive the comparison against an injected, deterministic test fixture."""
     fixture = fixture or ROOT / "tests/fixtures/capability_exposure_evaluation.toml"
     raw = fixture.read_bytes()
     spec = tomllib.loads(raw.decode())
@@ -78,7 +71,7 @@ def evaluate(call, node, model, profile, fixture=None, report=None, endpoint=Non
     def entry(kind, identifier, name, description, schema, config, languages=("en",)):
         return {"id": identifier, "version": "1.0.0", "kind": kind, "name": {"en": name},
                 "description": {"en": description}, "capabilities": [], "tags": ["evaluation"],
-                "languages": list(languages), "skills": [], "schema": schema, "config": config}
+                "languages": list(languages), "schema": schema, "config": config}
 
     def register_tool(case_id, alias):
         tool = tools[alias]
@@ -184,7 +177,7 @@ def evaluate(call, node, model, profile, fixture=None, report=None, endpoint=Non
         return {
             "variant": variant, "agent": {"id": agent_id, "version": "1.0.0"}, "exposure_policy": policy,
             "thread": thread, "task": task, "run_id": run["id"], "phase": run["phase"],
-            "error": run.get("error"), "state_error": run.get("state_error"), "step": run.get("step"),
+            "error": run_explanation(run), "state_error": run.get("state_error"), "step": run.get("step"),
             "timed_out": timed_out, "compactions": context.get("compactions"),
             "provider_usage": {
                 "observed_requests": len(per_request),
@@ -193,7 +186,7 @@ def evaluate(call, node, model, profile, fixture=None, report=None, endpoint=Non
                 "event_window_complete": len(events) < EVENT_WINDOW,
                 "latest": {key: usage.get(key) for key in ("input_tokens", "output_tokens", "context_window")},
             },
-            "exposure_bytes": None if policy is None else {
+            "exposure_bytes": {
                 "schema_bytes": [item["exposure"]["schema_bytes"] for item in per_request if item["exposure"]],
                 "skill_bytes": [item["exposure"]["skill_bytes"] for item in per_request if item["exposure"]],
                 "metadata_bytes": [item["exposure"]["metadata_bytes"] for item in per_request if item["exposure"]],
@@ -203,7 +196,7 @@ def evaluate(call, node, model, profile, fixture=None, report=None, endpoint=Non
             "requests": per_request,
             "tool_calls": calls,
             "capability_calls": {name: sum(item["name"] == name for item in calls) for name in (
-                "capability_search", "capability_describe", "capability_load", "capability_unload",
+                "capability_search", "capability_describe", "capability_load",
                 "skill_asset_read")},
             "selection": {"expected_tool": case["expected_tool"], "called": bool(expected),
                           "selected": bool(selected), "first_call_index": expected[0] if expected else None,
@@ -224,20 +217,18 @@ def evaluate(call, node, model, profile, fixture=None, report=None, endpoint=Non
                 "expected_tool": case["expected_tool"], "tool_count": len(aliases),
                 "skill_count": len(skill_ids), "registry": {"tools": tool_ids, "skills": skill_ids},
                 "variants": {}}
-        for variant, policy in (("legacy", None), ("deferred", deferred_policy)):
+        for variant, policy in (("default", {"version": "deferred@1"}), ("deferred", deferred_policy)):
             phase = f"{case['id']}:{variant}:registration"
             bindings = []
             for alias, identifier in tool_ids.items():
                 binding = {"kind": "tool", "target": target(identifier), "alias": alias, "narrow": {}}
-                if policy is not None and alias in case.get("eager", []):
+                if variant == "deferred" and alias in case.get("eager", []):
                     binding["exposure"] = "eager"
                 bindings.append(binding)
             bindings += [{"kind": "skill", "target": target(identifier), "narrow": {}} for identifier in skill_ids]
             config = {"model": model, "instructions": spec["instructions"],
                       "bindings": bindings, "remove_default": case.get("remove_default", []),
-                      "max_steps": case.get("max_steps", spec.get("max_steps", 16))}
-            if policy is not None:
-                config["exposure"] = policy
+                      "exposure": policy}
             agent_id = f"{prefix}-{case['id']}-{variant}"
             api("/api/registry", entry("agent", agent_id, agent_id, "Capability exposure measurement Agent",
                                        {}, config, languages=("en", "ja")))
@@ -252,49 +243,30 @@ def main():
     for name in ("base-url", "model-id", "model-version", "server-revision", "output"):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--token-env", default="AIDASH_EVALUATION_TOKEN",
-                        help="environment variable holding the Tenant evaluator bearer token")
+                        help="historical bearer-token environment variable; not read while live evaluation is disabled")
     parser.add_argument("--node-name", help="Tenant Node name for Thread admission (defaults to the Tenant default)")
     parser.add_argument("--fixture", type=Path, default=ROOT / "tests/fixtures/capability_exposure_evaluation.toml")
     parser.add_argument("--tool-endpoint", default=None,
                         help="HTTP endpoint declared by the fixture tools (contacted only with --approve-external-calls)")
     parser.add_argument("--approve-external-calls", action="store_true",
-                        help="approve fixture tool calls instead of denying them")
+                        help="historical approval option; does not enable live evaluation")
     parser.add_argument("--run-timeout", type=float, default=600.0, help="seconds before a Run is cancelled")
     parser.add_argument("--poll-interval", type=float, default=1.0)
     args = parser.parse_args()
-    token = os.environ[args.token_env]
-    base = args.base_url.rstrip("/")
-
-    def call(path, body):
-        request = urllib.request.Request(base + path,
-            data=None if body is None else json.dumps(body).encode(),
-            headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(request, timeout=120) as response:
-                return response.status, json.load(response)
-        except urllib.error.HTTPError as error:
-            return error.code, error.read().decode(errors="replace")[:2000]
-
-    report, failure = {}, None
-    try:
-        status, identity = call("/.well-known/aidash", None)
-        if status != 200:
-            raise RuntimeError(f"node identity returned HTTP {status}")
-        model = {"id": args.model_id, "version": args.model_version}
-        profile = {"server_revision": args.server_revision, "node": identity["id"], "model": model,
-                   "model_acceptance": "unapproved"}
-        evaluate(call, identity["id"], model, profile, args.fixture, report, args.tool_endpoint,
-                 args.approve_external_calls, args.run_timeout, args.poll_interval, node_name=args.node_name)
-    except Exception as error:
-        report["error"] = f"{type(error).__name__}: {error}"
-        failure = error
+    # Keep the historical CLI refusal explicit and before any HTTP or mutation.
+    # Agent step limits were removed (ADR 0141/#1022); the server's recorded-spend
+    # Budget gate can overshoot with in-flight or unpriced calls. A wall clock
+    # timeout or an evaluator estimate cannot meet #122's hard spend ceiling.
+    failure = RuntimeError("Live capability exposure evaluation is disabled: "
+                           "a verified hard spend ceiling is required (#122); "
+                           "Agent max_steps was removed (#1022).")
+    report = {"error": f"{type(failure).__name__}: {failure}"}
     output = Path(args.output)
     descriptor = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "w") as stream:
         json.dump(report, stream, ensure_ascii=False, indent=2)
     print(f"Evaluation evidence: {output}")
-    if failure is not None:
-        raise failure
+    raise failure
 
 
 if __name__ == "__main__":

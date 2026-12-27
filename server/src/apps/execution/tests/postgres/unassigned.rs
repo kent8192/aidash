@@ -517,14 +517,28 @@ async fn a_finishing_run_tells_the_model_once_then_abandons_and_completes(
 	let f = _federation.await.federation;
 	let agent = seed(&f.registry).await;
 	let (thread, parent) = thread_with_parent(&f, &agent).await;
-	let child = run_child(&f, thread, &parent, "Nobody's").await;
+	// The worker has a Run Input ledger. An origin row alone does not make
+	// this child one of the Run's outputs (ADR 0221).
+	let run_id = run_of(&store, parent.id).await;
+	let run = store.run(&ACME, run_id).await.unwrap();
+	let step = aidash_server::authorization::execution::Step::begin(&f, &run)
+		.await
+		.unwrap();
+	let mut input = new_task();
+	input.title = "Nobody's".into();
+	input.parent_id = Some(parent.id);
+	let child = step
+		.home(f.clone())
+		.create_task("worker-child", &input)
+		.await
+		.unwrap();
+	step.commit().await.unwrap();
 	let harness = aidash_server::harness::Harness {
 		federation: f.clone(),
 	};
 
 	final_response(&store, parent.id).await;
 	harness.worker_once().await.unwrap();
-	let run_id = run_of(&store, parent.id).await;
 	assert_eq!(
 		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run_id).await)
 			.await
@@ -602,10 +616,10 @@ async fn a_task_a_person_made_raises_a_request_and_can_then_be_abandoned(
 	let harness = aidash_server::harness::Harness {
 		federation: f.clone(),
 	};
-	for _ in 0..2 {
-		final_response(&store, parent.id).await;
-		harness.worker_once().await.unwrap();
-	}
+	// A person's undelivered child cannot be named in a model notice.
+	// The first refused answer must already have raised the request.
+	final_response(&store, parent.id).await;
+	harness.worker_once().await.unwrap();
 	let run = {
 		let before = run_of(&store, parent.id).await;
 		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, before).await)

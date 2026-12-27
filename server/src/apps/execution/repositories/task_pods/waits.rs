@@ -885,17 +885,6 @@ fn summarize_holders(
 	(named, hint)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn describe(
-	pods: &[TaskPod],
-	task: Uuid,
-	settings: &ExecutionPodSettings,
-	details: &HashMap<Uuid, Detail>,
-	unsaved: &Discardable,
-) -> String {
-	describe_with_live(pods, task, settings, details, unsaved, &HashSet::new())
-}
-
 fn describe_with_live(
 	pods: &[TaskPod],
 	task: Uuid,
@@ -1037,7 +1026,7 @@ mod tests {
 			docker_enabled: false,
 			tenant_id: None,
 		};
-		let reason = describe(
+		let reason = describe_with_live(
 			&pods,
 			Uuid::new_v4(),
 			&settings,
@@ -1049,6 +1038,7 @@ mod tests {
 					Some("its volume is missing and its saved copies are being checked".to_owned()),
 				),
 			]),
+			&HashSet::new(),
 		);
 		assert!(
 			reason.contains(&format!(

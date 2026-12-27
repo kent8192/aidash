@@ -68,6 +68,41 @@ protected turns.
 When a request carries cache breakpoints, the history breakpoint sits on the
 last history message, or on the last attachment when there is no history.
 
+## How much of a Task description reaches the Agent
+
+A Task can store a description of up to 64,000 UTF-8 bytes. A Native Agent
+can receive only the beginning of it, even on the first step. Put essential
+instructions first. For long source material, give the Agent a file it can
+read and tell it which parts to check.
+
+For an ordinary Task, the harness budgets the serialized `identity` and
+`task` together. It uses the smaller of two byte counts, rounding down
+at each division.
+
+- The Stable Prefix snapshot quota is `context_window / 4`, using the
+  selected model's registered window. The provider's output limit does
+  not enter this calculation.
+- If `H` bytes remain after fixed content such as instructions, tool
+  definitions and Reference Documents, the second limit is
+  `(H - H / 4) / 2`, about three eighths of that space.
+
+Allow for the other Task fields, identity and JSON escaping before sizing
+the description. A window of 200,000 gives at most 50,000 bytes for the
+whole snapshot. In one Run, a 53,000-byte description reached the model
+as 26,515 bytes including the truncation marker. With the same Agent
+instructions and a window of 512,000, all 53,000 bytes arrived. Larger
+fixed inputs can reduce the available space even at the same window.
+
+When the snapshot is too large, the harness can shorten a long description
+repeatedly. Each cut keeps about half its bytes up to a character boundary
+and appends `… [truncated]`. The request flag `snapshot_truncated` can
+also refer to other fields. It does not identify which text was cut.
+
+The stored Task stays intact. An Agent with access to the Task and the
+`thread_read` tool can pass `kind: "task"` and the Task `id`, then use
+each `next_offset` as the next `offset` until it has the whole record.
+An Agent without that access cannot rely on recovering the missing text.
+
 ## Cache Salt Key
 
 Run step requests start `system` with
@@ -106,9 +141,9 @@ These events end the shared prefix:
   media observation.
 - A change to the task, the instructions, or a loaded Skill body.
 - Run-message catch-up and media-intake turns, which narrow or clear the tools.
-- Fixed content (instructions, tools, reference documents, per-turn
-  instructions) so large that the Run-stable snapshot quota no longer fits
-  beside it. The snapshot is truncated to the remaining headroom.
+- Fixed content that changes how much of the
+  [Task description](#how-much-of-a-task-description-reaches-the-agent)
+  fits in the snapshot.
 - A different tool set.
 
 A Run reuses a semantic retrieval across steps while its

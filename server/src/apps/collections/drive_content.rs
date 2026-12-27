@@ -4,7 +4,7 @@
 //! and Run Read dependency checks as `POST /api/app`, while streaming bytes
 //! directly from the BlobStore with HTTP `Range` support and no 16 MiB cap.
 use super::aidash_audit::{record_app_read, record_run_aidash_read};
-use super::aidash_data::{audit_denial, record_drive_entry_read};
+use super::aidash_data::{audit_denial, record_drive_entry_read, require_drive_scope};
 use super::service::open_app_access;
 use crate::{
 	Error,
@@ -55,58 +55,15 @@ pub async fn drive_content(
 				.get::<AppCallerScope>()
 				.unwrap_or_else(AppCallerScope::browser_session);
 			let node_name = NodeName::parse(&input.node)?;
-			let mut access = crate::database::native::Open::with(outside, async |opening| {
+			let access = crate::database::native::Open::with(outside, async |opening| {
 				open_app_access(&opening, &f.store, &identity).await
 			})
 			.await?;
+			let mut access =
+				require_drive_scope(outside, &f.store, access, &scope, &node_name).await?;
 			let tenant = access.identity.tenant.clone();
 			let subject = access.identity.subject.clone();
 			let policy_revision = access.snapshot.revision;
-
-			if scope.require_aidash(AidashDataKind::Drive).is_err() {
-				let _ = access
-					.finish::<()>(Err(Error::ForbiddenBecause(
-						aidash_domain::ForbiddenReason::NotGranted,
-					)))
-					.await;
-				audit_denial(
-					outside,
-					&f.store,
-					&tenant,
-					policy_revision,
-					&subject,
-					scope.app_version_id,
-					AidashDataKind::Drive.as_str(),
-					node_name.as_str(),
-					"undeclared_effect",
-				)
-				.await;
-				return Err(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::NotGranted,
-				));
-			}
-			if scope.require_node(&node_name).is_err() {
-				let _ = access
-					.finish::<()>(Err(Error::ForbiddenBecause(
-						aidash_domain::ForbiddenReason::NotGranted,
-					)))
-					.await;
-				audit_denial(
-					outside,
-					&f.store,
-					&tenant,
-					policy_revision,
-					&subject,
-					scope.app_version_id,
-					AidashDataKind::Drive.as_str(),
-					node_name.as_str(),
-					"placement_scope",
-				)
-				.await;
-				return Err(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::NotGranted,
-				));
-			}
 
 			let inner = async {
 				let resource = access.node_resource(&node_name).await?;

@@ -30,14 +30,19 @@ pub(crate) async fn accept(
 	inbound: Inbound,
 	request: &RequestDigest<'_>,
 	runtime: &Federation,
-) -> Result<Admitted> {
+) -> crate::Result<Admitted> {
 	// An incoming preflight must still be able to authenticate while user
 	// submissions on this Deployment hold all of its Work connections.
 	let authenticate = aidash_application::federation::inbound::accept;
 	if is_transaction_protocol(request) {
-		return authenticate(outside, inbound, request, &runtime.using_control_pool()).await;
+		use crate::apps::federation::transactions::services::protocol::peer_error;
+		return authenticate(outside, inbound, request, &runtime.using_control_pool())
+			.await
+			.map_err(|error| peer_error(error.into()));
 	}
-	authenticate(outside, inbound, request, runtime).await
+	authenticate(outside, inbound, request, runtime)
+		.await
+		.map_err(Into::into)
 }
 
 #[async_trait]

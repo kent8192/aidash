@@ -233,11 +233,9 @@ fn allowed_in_subnode(
 	// A conducted Participant reads the Skills its Agent version binds even when
 	// its ordinary tool allowance is narrower (#1339). Only the support operations
 	// of a Skill this Run actually holds are added; an unrelated Skill stays out.
-	use aidash_domain::registry::bindings::{EXPOSURE_TOOLS, SKILL_ASSET_READ, SKILL_TOOLS};
+	use aidash_domain::registry::bindings::{EXPOSURE_TOOLS, SKILL_ASSET_READ};
 	let skill_support = member.conducted
-		&& (SKILL_TOOLS.contains(&name.as_str())
-			|| EXPOSURE_TOOLS.contains(&name.as_str())
-			|| name == SKILL_ASSET_READ)
+		&& (EXPOSURE_TOOLS.contains(&name.as_str()) || name == SKILL_ASSET_READ)
 		&& repository.binding_snapshot().is_some_and(|snapshot| {
 			snapshot
 				.agent_plugins
@@ -759,13 +757,13 @@ pub async fn filter_subnode<T: Send>(
 	repository: &dyn AgentToolRepository,
 	tools: &mut BTreeMap<String, T>,
 	contract: impl Fn(&T) -> ToolContract,
-) -> Result<Option<Vec<&'static str>>> {
+) -> Result<Option<crate::ports::authorization::tools::SubnodeCoordination>> {
 	let allowance = current_allowance(outside, repository).await?;
 	let Some(allowance) = allowance else {
 		return Ok(None);
 	};
 	retain_allowed(repository, tools, &contract, &allowance)?;
-	Ok(Some(allowance.coordination().to_vec()))
+	Ok(Some(allowance.subnode_coordination()))
 }
 
 /// The Subnode allowance the executing Task works under now.

@@ -249,6 +249,112 @@ async fn seed_drive_file(
 	(actual_drive_id, version_id, entry_id)
 }
 
+// Two Root Tasks may have the same created_at (e.g. imported history).
+// The board breaks this tie by descending UUID. The App API must attach
+// the column to that exact Root, without changing its normal Task ordering.
+#[rstest]
+#[tokio::test]
+async fn tasks_kanban_column_belongs_to_the_boards_exact_root(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let env = TestEnv::new(database.await).await;
+	let tenant = "acme";
+	let (node, auth) = env
+		.seed_tenant_with_policy(tenant, full_policy(tenant, &["alice"]))
+		.await;
+	let alice = env.browser_person(&auth, tenant, "alice").await;
+	let (thread, earlier) = env.seed_run(tenant, &node, &alice).await;
+
+	// Match the first Root's timestamp exactly and choose a strictly larger UUID.
+	let latest = Uuid::max();
+	assert!(latest > earlier.task_id);
+	use crate::database::lock_order::{LockKey, LockResource, execute_fresh_row};
+	use aidash_application::tenancy::TEST_FIXTURE;
+	use reinhardt::query::{Alias, Expr};
+	let store = &env.federation.store;
+	let first = store.task(&TEST_FIXTURE, earlier.task_id).await.unwrap();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let inserted = execute_fresh_row(
+		tx.as_mut(),
+		LockResource::Tasks,
+		LockKey::Uuid(latest),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"title",
+						"description",
+						"status",
+						"revision",
+						"created_by",
+						"created_at",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(latest),
+					Expr::value(tenant),
+					Expr::value(thread),
+					Expr::value("Tied latest Root"),
+					Expr::value(first.description.clone()),
+					Expr::value("OPEN"),
+					Expr::value(first.revision),
+					Expr::value(alice.identity.subject.as_str()),
+					Expr::value(first.created_at),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(inserted, 1);
+	tx.commit().await.unwrap();
+
+	// Verify the actual board classifier and its current Root, not a copied
+	// CardState implementation.
+	let mut access =
+		crate::authorization::access::Access::begin(&env.federation.store, &alice.identity)
+			.await
+			.unwrap();
+	let board_root =
+		crate::apps::workspaces::repositories::conducted::latest_root(&mut access, thread)
+			.await
+			.unwrap()
+			.unwrap();
+	assert_eq!(board_root.id, latest);
+	let columns = crate::apps::workspaces::repositories::kanban::card_columns(
+		&mut access,
+		NodeName::parse(&node).unwrap(),
+	)
+	.await;
+	let columns = access.finish(columns).await.unwrap();
+	assert_eq!(
+		columns[&thread],
+		aidash_domain::threads::kanban::Column::Doing
+	);
+
+	let answer = env
+		.graphql(
+			&alice,
+			"query($node: String!) { tasks(node: $node) { total items { id threadId kanbanColumn } } }",
+			json!({"node":node}),
+		)
+		.await;
+	assert!(answer["errors"].is_null(), "{answer}");
+	assert_eq!(answer["data"]["tasks"]["total"], 2);
+	let items = answer["data"]["tasks"]["items"].as_array().unwrap();
+	let column = |id: Uuid| {
+		let task = items.iter().find(|item| item["id"] == json!(id)).unwrap();
+		assert_eq!(task["threadId"], json!(thread));
+		task["kanbanColumn"].clone()
+	};
+	assert_eq!(column(latest), "doing", "{answer}");
+	assert!(column(earlier.task_id).is_null(), "{answer}");
+}
+
 #[rstest]
 #[tokio::test]
 async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
@@ -478,12 +584,16 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 	let bob_view = env
 		.graphql(
 			&bob,
-			r#"query { tasks { items { id } total } decisions { items { id kind } total } }"#,
+			r#"query { tasks { items { id kanbanColumn } total } decisions { items { id kind } total } }"#,
 			json!({}),
 		)
 		.await;
 	assert!(bob_view["errors"].is_null(), "{bob_view}");
 	assert_eq!(bob_view["data"]["tasks"]["total"], 1);
+	assert_eq!(
+		bob_view["data"]["tasks"]["items"],
+		json!([{"id":run_alpha.task_id, "kanbanColumn":"ended"}])
+	);
 	assert_eq!(bob_view["data"]["decisions"]["total"], 0);
 
 	let (_, private_version, _) = seed_drive_file(
@@ -553,16 +663,19 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 		subject: "alice".into(),
 		caller_kind: AppCallerKind::ViewerToken,
 		app_version_id: Some(Uuid::now_v7()),
+		app: Some(board_app()),
 		placement: Some(PlacementScope::Node {
 			placement_id: Some(Uuid::now_v7()),
 			node: NodeName::parse(&alpha).unwrap(),
 		}),
 		placement_settings: json!({ "theme": "compact" }),
+		node: None,
 		declared_effects: all_aidash_effects(),
 		run_id: None,
 		run_task_id: None,
 		duty_id: None,
 		script_tool_version: None,
+		invocation_id: None,
 		exp: future_exp(),
 	};
 	for invalid in [
@@ -693,16 +806,19 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 			subject: "alice".into(),
 			caller_kind: AppCallerKind::ViewerToken,
 			app_version_id: Some(Uuid::now_v7()),
+			app: Some(board_app()),
 			placement: Some(PlacementScope::Tenant {
 				placement_id: Some(Uuid::now_v7()),
 				allowed_nodes: Some(BTreeSet::from([NodeName::parse(&alpha).unwrap()])),
 			}),
 			placement_settings: json!({}),
+			node: None,
 			declared_effects: DeclaredEffects::new([DeclaredEffect::Aidash(AidashDataKind::Tasks)]),
 			run_id: None,
 			run_task_id: None,
 			duty_id: None,
 			script_tool_version: None,
+			invocation_id: None,
 			exp: future_exp(),
 		},
 	)
@@ -739,6 +855,207 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 	assert_eq!(
 		coalesced_for_token, 2,
 		"two distinct app_version_ids coalesce to 1 row each"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn duty_firings_count_event_starts_once_but_keep_deliveries_and_clock_ticks(
+	#[from(database)] database: DatabaseFuture,
+) {
+	use crate::apps::workspaces::repositories::{duties, duty_events};
+	use aidash_domain::duties::{
+		Tick, TickStatus,
+		events::{DutyEvent, DutyTrigger, EventOutcome, EventSource, TriggerKind, WhileBusy},
+	};
+
+	let env = TestEnv::new(database.await).await;
+	let tenant = "acme";
+	let (node, auth) = env
+		.seed_tenant_with_policy(tenant, full_policy(tenant, &["alice"]))
+		.await;
+	let alice = env.browser_person(&auth, tenant, "alice").await;
+	let (thread, clock) = env.seed_run(tenant, &node, &alice).await;
+	let (_, manual) = env.seed_run(tenant, &node, &alice).await;
+	let (_, triggered) = env.seed_run(tenant, &node, &alice).await;
+	let duty_id = env
+		.seed_duty(tenant, thread, &alice, "Digest", "Summarize.")
+		.await;
+	let mut tx = env
+		.federation
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	let now = Utc::now();
+	let trigger_id = Uuid::now_v7();
+	let trigger = DutyTrigger {
+		id: trigger_id,
+		duty_id,
+		kind: TriggerKind::Webhook,
+		while_busy: WhileBusy::All,
+		allow_own_events: false,
+		created_at: now - Duration::hours(1),
+		created_by: "alice".into(),
+	};
+	duty_events::insert_trigger(tx.as_mut(), tenant, thread, &trigger)
+		.await
+		.unwrap();
+
+	// A delivery can wake a Task that a genuine clock tick started.
+	let started = Uuid::now_v7();
+	let delivered = Uuid::now_v7();
+	for (id, outcome, run, minutes) in [
+		(started, EventOutcome::Started, &triggered, 3),
+		(delivered, EventOutcome::Delivered, &clock, 2),
+	] {
+		let event = DutyEvent {
+			id,
+			duty_id,
+			trigger_id,
+			seq: 0,
+			source: EventSource::Webhook,
+			topic: None,
+			event_key: None,
+			event_id: Uuid::now_v7(),
+			cause_task_id: None,
+			cause_duty_id: None,
+			chain_depth: 0,
+			redelivered_from: None,
+			attempts: 1,
+			next_retry_at: None,
+			received_at: now - Duration::minutes(minutes),
+			payload: json!({}),
+			payload_visible: true,
+			outcome,
+			reason: None,
+			task_id: Some(run.task_id),
+			router: None,
+		};
+		duty_events::insert_event(
+			tx.as_mut(),
+			tenant,
+			thread,
+			&event,
+			(outcome == EventOutcome::Delivered).then_some(run.id),
+			duty_events::StorageCheck::Unchecked,
+		)
+		.await
+		.unwrap();
+	}
+
+	// The internal tick for the event-started Task sorts ahead of its event.
+	let clock_tick = Uuid::now_v7();
+	let manual_tick = Uuid::now_v7();
+	for (id, task_id, minutes, started_by) in [
+		(clock_tick, clock.task_id, 4, None),
+		(manual_tick, manual.task_id, 1, Some("alice".to_owned())),
+		(Uuid::now_v7(), triggered.task_id, 0, None),
+	] {
+		let at = now - Duration::minutes(minutes);
+		let tick = Tick {
+			id,
+			duty_id,
+			scheduled_at: at,
+			recorded_at: at,
+			status: TickStatus::Started,
+			reason: None,
+			task_id: Some(task_id),
+			started_by,
+		};
+		duties::insert_tick(tx.as_mut(), tenant, thread, &tick)
+			.await
+			.unwrap();
+	}
+	tx.commit().await.unwrap();
+
+	let result = env
+		.graphql(
+			&alice,
+			"{
+				recent: duties(firingLimit: 2) { items { firings { id source outcome } } }
+				older: duties(firingOffset: 2) { items { firings { id source taskId triggerId } } }
+			}",
+			json!({}),
+		)
+		.await;
+	assert!(result["errors"].is_null(), "{result}");
+	assert_eq!(
+		result["data"]["recent"]["items"][0]["firings"],
+		json!([
+			{"id": manual_tick, "source": "manual", "outcome": "started"},
+			{"id": delivered, "source": "webhook", "outcome": "delivered"}
+		])
+	);
+	assert_eq!(
+		result["data"]["older"]["items"][0]["firings"],
+		json!([
+			{"id": started, "source": "webhook", "taskId": triggered.task_id, "triggerId": trigger_id},
+			{"id": clock_tick, "source": "scheduled", "taskId": clock.task_id, "triggerId": null}
+		])
+	);
+
+	// A delivery failure still belongs to the Run it woke. Only the other
+	// event created a Task and owns its settlement tick.
+	use crate::database::lock_order::{LockKey, LockMode, LockResource, execute_update_for_mode};
+	use reinhardt::query::{Alias, Expr};
+	for (resource, id, column, value) in [
+		(LockResource::DutyEvents, delivered, "outcome", "failed"),
+		(LockResource::Tasks, triggered.task_id, "status", "FAILED"),
+	] {
+		let mut tx = env
+			.federation
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		execute_update_for_mode(
+			tx.as_mut(),
+			resource,
+			vec![LockKey::Uuid(id)],
+			LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new(column), value)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	let pass = crate::apps::workspaces::services::duties::pass(&env.federation, Utc::now())
+		.await
+		.unwrap();
+	assert_eq!(pass.settled, 3);
+
+	let result = env
+		.graphql(
+			&alice,
+			"{
+			recent: duties(firingLimit: 2) { items { firings { id source } } }
+			older: duties(firingOffset: 2) { items { firings { id source outcome taskId triggerId } } }
+		}",
+			json!({}),
+		)
+		.await;
+	assert!(result["errors"].is_null(), "{result}");
+	assert_eq!(
+		result["data"]["recent"]["items"][0]["firings"],
+		json!([
+			{"id": manual_tick, "source": "manual"},
+			{"id": delivered, "source": "webhook"}
+		])
+	);
+	assert_eq!(
+		result["data"]["older"]["items"][0]["firings"],
+		json!([
+			{"id": started, "source": "webhook", "outcome":"failed", "taskId": triggered.task_id, "triggerId": trigger_id},
+			{"id": clock_tick, "source": "scheduled", "outcome":"completed", "taskId": clock.task_id, "triggerId": null}
+		])
 	);
 }
 
@@ -791,13 +1108,16 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 			subject: "bob".into(),
 			caller_kind: AppCallerKind::ScriptRun,
 			app_version_id: None,
+			app: None,
 			placement: None,
 			placement_settings: json!({}),
+			node: Some(NodeName::parse(&alpha).unwrap()),
 			declared_effects: all_aidash_effects(),
 			run_id: Some(run_beta.id),
 			run_task_id: Some(run_beta.task_id),
 			duty_id: None,
 			script_tool_version: Some("tool@1".into()),
+			invocation_id: Some(Uuid::now_v7()),
 			exp: future_exp(),
 		},
 	)
@@ -810,6 +1130,18 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 	)
 	.await;
 	assert!(read_res["errors"].is_null(), "{read_res}");
+	// A command reaches only its own Node, though Bob may read both.
+	let (_st, elsewhere) = graphql_token(
+		&env,
+		&run_token,
+		r#"query($n: String!) { tasks(node: $n) { total } }"#,
+		json!({ "n": beta }),
+	)
+	.await;
+	assert_eq!(
+		elsewhere["errors"][0]["extensions"]["code"], "FORBIDDEN",
+		"{elsewhere}"
+	);
 
 	// V3: Read recorded in `app_run_reads`.
 	let app_reads = env
@@ -876,13 +1208,16 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 			subject: "bob".into(),
 			caller_kind: AppCallerKind::ScriptRun,
 			app_version_id: None,
+			app: None,
 			placement: None,
 			placement_settings: json!({}),
+			node: Some(NodeName::parse(&beta).unwrap()),
 			declared_effects: all_aidash_effects(),
 			run_id: Some(filtered_run.id),
 			run_task_id: Some(filtered_run.task_id),
 			duty_id: None,
 			script_tool_version: Some("tool@1".into()),
+			invocation_id: Some(Uuid::now_v7()),
 			exp: future_exp(),
 		},
 	)
@@ -1011,16 +1346,19 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 			subject: "alice".into(),
 			caller_kind: AppCallerKind::ViewerToken,
 			app_version_id: Some(Uuid::now_v7()),
+			app: Some(board_app()),
 			placement: Some(PlacementScope::Tenant {
 				placement_id: Some(Uuid::now_v7()),
 				allowed_nodes: None,
 			}),
 			placement_settings: json!({}),
+			node: None,
 			declared_effects: all_aidash_effects(),
 			run_id: None,
 			run_task_id: None,
 			duty_id: None,
 			script_tool_version: None,
+			invocation_id: None,
 			exp: future_exp(),
 		},
 	)
@@ -1077,16 +1415,19 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 			subject: "alice".into(),
 			caller_kind: AppCallerKind::ViewerToken,
 			app_version_id: Some(Uuid::now_v7()),
+			app: Some(board_app()),
 			placement: Some(PlacementScope::Node {
 				placement_id: Some(Uuid::now_v7()),
 				node: NodeName::parse(&alpha).unwrap(),
 			}),
 			placement_settings: json!({}),
+			node: None,
 			declared_effects: DeclaredEffects::new([DeclaredEffect::Aidash(AidashDataKind::Drive)]),
 			run_id: None,
 			run_task_id: None,
 			duty_id: None,
 			script_tool_version: None,
+			invocation_id: None,
 			exp: future_exp(),
 		},
 	)
@@ -1152,16 +1493,19 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 			subject: "alice".into(),
 			caller_kind: AppCallerKind::ViewerToken,
 			app_version_id: Some(Uuid::now_v7()),
+			app: Some(board_app()),
 			placement: Some(PlacementScope::Tenant {
 				placement_id: Some(Uuid::now_v7()),
 				allowed_nodes: None,
 			}),
 			placement_settings: json!({}),
+			node: None,
 			declared_effects: DeclaredEffects::new([DeclaredEffect::Notify]),
 			run_id: None,
 			run_task_id: None,
 			duty_id: None,
 			script_tool_version: None,
+			invocation_id: None,
 			exp: future_exp(),
 		},
 	)
@@ -1183,13 +1527,16 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 			subject: "alice".into(),
 			caller_kind: AppCallerKind::ScriptRun,
 			app_version_id: None,
+			app: None,
 			placement: None,
 			placement_settings: json!({}),
+			node: Some(NodeName::parse(&alpha).unwrap()),
 			declared_effects: DeclaredEffects::new([DeclaredEffect::Notify]),
 			run_id: Some(run_alpha.id),
 			run_task_id: Some(run_alpha.task_id),
 			duty_id: Some(duty_id),
 			script_tool_version: Some("report.router@1".into()),
+			invocation_id: Some(Uuid::now_v7()),
 			exp: future_exp(),
 		},
 	)
@@ -1253,6 +1600,8 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 		.iter()
 		.map(|f| f["name"].as_str().unwrap())
 		.collect();
+	// Stage 2 (#1657) adds `runAgent` for Script-tool Agent delegation; it is
+	// not an Aidash-data mutation on Runs.
 	for forbidden in [
 		"task", "run", "drive", "person", "people", "duty", "duties", "decision", "spend",
 		"setting",
@@ -1260,6 +1609,7 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 		assert!(
 			mutation_names
 				.iter()
+				.filter(|m| **m != "runAgent")
 				.all(|m| !m.to_lowercase().contains(forbidden)),
 			"unexpected Aidash data mutation in schema: {mutation_names:?}"
 		);
@@ -1336,6 +1686,13 @@ async fn catalog_decisions_include_dependency_only_approvals_until_the_dependenc
 	assert_eq!(after["data"]["decisions"]["total"], 0, "{after}");
 }
 
+fn board_app() -> aidash_domain::registry::EntityRef {
+	aidash_domain::registry::EntityRef {
+		id: "board".into(),
+		version: "1.0.0".into(),
+	}
+}
+
 fn script_run_token(env: &TestEnv, owner: &BrowserPerson, run: &aidash_domain::Run) -> String {
 	scope_token::mint(
 		&env.federation,
@@ -1344,13 +1701,16 @@ fn script_run_token(env: &TestEnv, owner: &BrowserPerson, run: &aidash_domain::R
 			subject: owner.identity.subject.clone(),
 			caller_kind: AppCallerKind::ScriptRun,
 			app_version_id: None,
+			app: None,
 			placement: None,
 			placement_settings: json!({}),
+			node: Some(run.node.clone()),
 			declared_effects: all_aidash_effects(),
 			run_id: Some(run.id),
 			run_task_id: Some(run.task_id),
 			duty_id: None,
 			script_tool_version: Some("tool@1".into()),
+			invocation_id: Some(Uuid::now_v7()),
 			exp: future_exp(),
 		},
 	)
@@ -1554,6 +1914,133 @@ async fn budget_and_decision_reads_require_current_eligibility_even_with_node_re
 
 #[rstest]
 #[tokio::test]
+async fn app_task_updated_at_tracks_only_its_own_changes(
+	#[from(database)] database: DatabaseFuture,
+) {
+	use crate::apps::execution::models::Event;
+	use crate::apps::workspaces::models::Task as TaskRecord;
+	use reinhardt::db::migrations::{
+		FilesystemSource, MigrationSource, executor::DatabaseMigrationExecutor,
+	};
+	use reinhardt::db::orm::Model as _;
+
+	async fn post(env: &TestEnv, person: &BrowserPerson, path: &str, body: Value) -> Value {
+		let response = env
+			.browser_post(person, path)
+			.json(&body)
+			.send()
+			.await
+			.unwrap();
+		let status = response.status();
+		let result = response.json::<Value>().await.unwrap();
+		assert!(status.is_success(), "{path} returned {status}: {result}");
+		result
+	}
+
+	fn item<'a>(response: &'a Value, id: &Value) -> &'a Value {
+		response["data"]["tasks"]["items"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|row| &row["id"] == id)
+			.unwrap_or_else(|| panic!("missing Task {id} in {response}"))
+	}
+
+	let env = TestEnv::new(database.await).await;
+	let tenant = "acme";
+	let (node, auth) = env
+		.seed_tenant_with_policy(tenant, two_node_policy(tenant, None))
+		.await;
+	let alice = env.browser_person(&auth, tenant, "alice").await;
+	let opened = post(
+		&env,
+		&alice,
+		"/api/threads",
+		json!({
+			"title": "Measurements", "request": "Report the units.",
+			"target_kind": "node", "target": {"id": node, "version": "1"}
+		}),
+	)
+	.await;
+	let parent = &opened["task"];
+	let thread = parent["thread_id"].as_str().unwrap();
+	let child = post(
+		&env,
+		&alice,
+		&format!("/api/threads/{thread}/tasks"),
+		json!({"title": "Read scale", "description": "Record the units.", "parent_id": parent["id"]}),
+	)
+	.await;
+	let query = "{ tasks { items { id status createdAt updatedAt } } }";
+	let before = env.graphql(&alice, query, json!({})).await;
+	let original = item(&before, &child["id"]);
+	assert_eq!(original["status"], "OPEN");
+	assert_eq!(original["updatedAt"], original["createdAt"]);
+
+	let id = child["id"].as_str().unwrap();
+	post(
+		&env,
+		&alice,
+		&format!("/api/tasks/{id}/abandon"),
+		json!({"revision": child["revision"], "reason": "Already measured"}),
+	)
+	.await;
+	let after = env.graphql(&alice, query, json!({})).await;
+	let abandoned = item(&after, &child["id"]);
+	assert_eq!(abandoned["status"], "ABANDONED");
+	assert_eq!(abandoned["createdAt"], original["createdAt"]);
+	let time =
+		|value: &Value| chrono::DateTime::parse_from_rfc3339(value.as_str().unwrap()).unwrap();
+	assert!(time(&abandoned["updatedAt"]) > time(&original["updatedAt"]));
+	assert_eq!(item(&after, &parent["id"]), item(&before, &parent["id"]));
+	let again = env.graphql(&alice, query, json!({})).await;
+	assert_eq!(item(&again, &child["id"]), abandoned);
+
+	let mut tx = env.database.begin_fixture().await;
+	let task = TaskRecord::objects()
+		.filter(TaskRecord::field_id().eq(Uuid::parse_str(id).unwrap()))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	let event = Event::objects()
+		.filter(Event::field_thread_id().eq(Some(task.thread_id)))
+		.filter(Event::field_kind().eq("task.abandoned".to_owned()))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(time(&abandoned["updatedAt"]), task.updated_at.unwrap());
+
+	// Reinstall the migration over the same records. Now neither Task has
+	// a row timestamp and only the child has an abandonment event.
+	let source = FilesystemSource::new(
+		std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"),
+	);
+	let migration = source
+		.get_migration("workspaces", "0157_task_updated_at")
+		.await
+		.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(env.database.owner_connection.clone())
+		.with_migration_history(source.all_migrations().await.unwrap());
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	executor.apply_migrations(&[migration]).await.unwrap();
+	let legacy = env.graphql(&alice, query, json!({})).await;
+	assert_eq!(
+		time(&item(&legacy, &child["id"])["updatedAt"]),
+		event.created_at
+	);
+	assert_eq!(item(&legacy, &parent["id"]), item(&before, &parent["id"]));
+}
+
+#[rstest]
+#[tokio::test]
 async fn filtered_tasks_journal_only_the_returned_task(#[from(database)] database: DatabaseFuture) {
 	let env = TestEnv::new(database.await).await;
 	let tenant = "acme";
@@ -1675,6 +2162,9 @@ async fn a_work_report_needs_both_effects_the_placement_and_the_viewers_rights(
 				run_task_id: None,
 				duty_id: None,
 				script_tool_version: None,
+				app: None,
+				node: None,
+				invocation_id: None,
 				exp: future_exp(),
 			},
 		)

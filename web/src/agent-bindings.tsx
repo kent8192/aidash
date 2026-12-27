@@ -1,3 +1,4 @@
+import { hasPluginSkills, type AgentPluginRef } from "./agent-plugins";
 import {
   ProviderToolFields,
   providerTool,
@@ -12,7 +13,6 @@ import { useState } from "react";
 import { Check, Group, Hint, pairClass } from "./components/patterns";
 import { Field, useI18n } from "./ui";
 import { disambiguateLabels } from "./display-labels";
-import { hasPluginSkills, type AgentPluginRef } from "./agent-plugins";
 import { groupByKind } from "./registry-kinds";
 export type Binding = {
   kind:
@@ -32,12 +32,38 @@ export type Binding = {
     limits?: Record<string, number>;
   };
   members?: string[];
+  exposure?: "eager" | "deferred";
 };
 export type BindingConfiguration = {
+  exposure?: {
+    version: string;
+  };
   bindings: Binding[];
   remove_default: string[];
 };
 export function hasInstructionalBinding(
+  bindings: Binding[],
+  entries: {
+    id: string;
+    version: string;
+    kind: string;
+    config: Record<string, unknown>;
+  }[],
+  node: string,
+): boolean {
+  return bindings.some((binding) => {
+    if (binding.target.registry_deployment !== node) return false;
+    const entry = entries.find(
+      (entry) =>
+        entry.id === binding.target.id &&
+        entry.version === binding.target.version &&
+        entry.kind === binding.kind,
+    );
+    if (!entry) return false;
+    return binding.kind === "skill" && binding.exposure === "eager";
+  });
+}
+export function hasSkillBinding(
   bindings: Binding[],
   entries: {
     id: string;
@@ -73,9 +99,6 @@ export const defaults = [
   "thread_observe",
   "thread_search",
   "task_wait",
-  "skill_list",
-  "skill_load",
-  "skill_read",
   "file_search",
   "drive_search",
   "drive_copy",
@@ -91,7 +114,13 @@ export const defaults = [
   "duty_list",
   "duty_update",
   "duty_delete",
+  "skill_asset_read",
 ];
+export type BindingPolicy = {
+  exposure?: { version: string };
+  agent_plugins?: AgentPluginRef[];
+};
+
 /** The Preinstalled Memory tools an Agent can remove (ADR 0241). */
 const memoryTools = ["memory_lookup", "memory_edit"];
 /** Saved Agents can name a removed tool as it was called before #1008. */
@@ -154,11 +183,13 @@ export function AgentBindings({
   node = "",
   entries = [],
   coordinator = false,
+  policy,
 }: {
   value: BindingConfiguration;
   change: (v: BindingConfiguration) => void;
   node?: string;
   coordinator?: boolean;
+  policy?: BindingPolicy;
   generated?: boolean;
   entries?: {
     id: string;
@@ -189,14 +220,16 @@ export function AgentBindings({
       : undefined) ?? `${t("unavailableEntity")} · ${binding.target.version}`;
   const bindings = value.bindings ?? [];
   const removed = removedTools(value.remove_default);
+  const tools = defaults;
+  const skillTools = ["skill_asset_read"];
   const requiredDefaults = (selected: Binding[]) => [
-    ...(selected.some((binding) => binding.kind === "skill") ||
-    hasInstructionalBinding(
+    ...(hasSkillBinding(
       selected,
       entries.map((entry) => ({ ...entry, config: entry.config ?? {} })),
       node,
+      policy?.agent_plugins,
     )
-      ? ["skill_list", "skill_load", "skill_read"]
+      ? skillTools
       : []),
     ...(coordinator ? coordinatorDefaults : []),
   ];
@@ -276,6 +309,9 @@ export function AgentBindings({
               ...bindings,
               {
                 kind: entry.kind as Binding["kind"],
+                ...(entry.kind === "skill"
+                  ? { exposure: "eager" as const }
+                  : {}),
                 target: {
                   registry_deployment: origin,
                   id: entry.id,
@@ -327,6 +363,30 @@ export function AgentBindings({
                   {ja ? "このエージェントから外す" : "Remove from this Agent"}
                 </Button>
               </div>
+              {["skill", "tool", "bundle"].includes(binding.kind) && (
+                <Field label={ja ? "読み込み方法" : "Exposure"}>
+                  <NativeSelect
+                    value={binding.exposure ?? ""}
+                    onChange={(event) => {
+                      const choice = event.target.value;
+                      update(i, {
+                        exposure:
+                          choice === "eager" || choice === "deferred"
+                            ? choice
+                            : undefined,
+                      });
+                    }}
+                  >
+                    <option value="">{ja ? "既定" : "Default"}</option>
+                    <option value="eager">
+                      {ja ? "最初から読み込む" : "Eager"}
+                    </option>
+                    <option value="deferred">
+                      {ja ? "必要時に読み込む" : "Deferred"}
+                    </option>
+                  </NativeSelect>
+                </Field>
+              )}
               {binding.kind === "tool" && (
                 <Field
                   label={
@@ -397,7 +457,7 @@ export function AgentBindings({
             : "Every Agent starts with these tools. Clear one to remove it from this Agent. thread_read and human_request are always included. Grayed-out tools are required by the current setup."}
         </Hint>
         <div className="grid min-w-0 gap-x-4 gap-y-1.5 sm:grid-cols-2">
-          {[...defaults, ...memoryTools].map((name) => (
+          {[...tools, ...memoryTools].map((name) => (
             <Check
               key={name}
               className="font-mono text-xs"

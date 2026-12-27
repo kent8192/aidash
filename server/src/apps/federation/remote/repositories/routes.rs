@@ -19,11 +19,7 @@ pub(crate) async fn sending_node(
 ) -> Result<NodeName> {
 	match &sender.node {
 		Some(node) => {
-			let holder = registrations::name_tenant(tx, node.as_str()).await?;
-			if holder.as_deref() != Some(sender.tenant.as_str()) {
-				return Err(unregistered());
-			}
-			nodes::get_live(tx, sender.tenant.as_str(), node.as_str())
+			nodes::get_live_claimed(tx, sender.tenant.as_str(), node.as_str())
 				.await
 				.map_err(|error| match error {
 					Error::NotFound(_) => unregistered(),
@@ -265,4 +261,57 @@ pub(crate) async fn route_delivery(
 		counterpart: registration.counterpart,
 		atomic_transactions: registration.atomic_transactions,
 	}))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::apps::identity::{
+		models::AdministrationActor,
+		repositories::{node_deletions, tenants::Creator},
+	};
+	use crate::egress_tests::statements::recorded;
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn named_sender_checks_ownership_and_liveness_in_one_statement(
+		#[future] database: DatabaseFixture,
+	) {
+		let database = database.await;
+		let scope = database.tenant("acme").await;
+		let _ = database.tenant("other").await;
+		let deleted = database
+			.fixture(async |tx| {
+				let node = nodes::create(tx, "acme", "Retired", false, Creator::HostAccess).await?;
+				let actor = AdministrationActor::Agent {
+					subject: "alice".into(),
+				};
+				node_deletions::record(tx, "acme", node.name.as_str(), &actor, 1).await?;
+				Ok(node.name)
+			})
+			.await;
+		let mut tx = database.begin_in(&scope).await;
+		let own = NodeName::derived("acme");
+		let mut sender = Sender {
+			tenant: aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+			node: Some(own.clone()),
+			subject: None,
+		};
+		let (sending, statements) = recorded(sending_node(&mut *tx, &sender)).await;
+		assert_eq!(sending.unwrap(), own);
+		assert_eq!(statements.len(), 1, "{statements:?}");
+		for refused in [
+			NodeName::derived("other"),
+			NodeName::derived("missing"),
+			deleted,
+		] {
+			sender.node = Some(refused);
+			assert!(matches!(
+				sending_node(&mut *tx, &sender).await,
+				Err(Error::Unauthorized)
+			));
+		}
+		tx.rollback().await.unwrap();
+	}
 }

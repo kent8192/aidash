@@ -12,6 +12,7 @@ fn task(id: &str) -> PlannedTask {
 		duty_observation: None,
 		topology: None,
 		dependencies: vec![],
+		fold_verification: None,
 	}
 }
 
@@ -509,4 +510,27 @@ fn replace_only_records_explicit_invalidate_deliverables_and_surfaces_finished_t
 		invalidating.plan.taint_affected_tasks(&graph),
 		BTreeSet::from(["consumer_bad".to_owned(), "consumer_good".to_owned()])
 	);
+}
+
+#[test]
+fn task_plan_validates_fold_verification_policy() {
+	let mut t = task("group");
+	t.fold_verification = Some(crate::scratch::FoldVerificationPolicy {
+		command: Some("   ".into()),
+		integration_criteria: None,
+	});
+	let violations = validate(&TaskPlan { tasks: vec![t] });
+	assert!(
+		violations.iter().any(
+			|v| v.code == "invalid_fold_verification" && v.path == "/tasks/0/fold_verification"
+		),
+		"{violations:?}"
+	);
+
+	let mut valid = task("group");
+	valid.fold_verification = Some(crate::scratch::FoldVerificationPolicy {
+		command: None,
+		integration_criteria: Some("Cross-section table totals must match.".into()),
+	});
+	assert!(validate(&TaskPlan { tasks: vec![valid] }).is_empty());
 }

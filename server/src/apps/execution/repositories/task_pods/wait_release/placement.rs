@@ -179,16 +179,18 @@ impl Request<'_> {
 			};
 			Some(reason)
 		} else {
-			if can_fit_in_space(
-				outside,
-				store,
-				self.tenant,
-				self.space,
-				self.task,
-				&settings,
-			)
-			.await?
-			{
+			if matches!(
+				can_fit_in_space(
+					outside,
+					store,
+					self.tenant,
+					self.space,
+					self.task,
+					&settings,
+				)
+				.await?,
+				SpaceFit::Fits
+			) {
 				return Ok(());
 			}
 			None

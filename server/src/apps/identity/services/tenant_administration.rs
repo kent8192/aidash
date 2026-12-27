@@ -61,6 +61,7 @@ impl TenantAdministrations {
 				scratch_space_id: None,
 				correction: None,
 				share_intended: false,
+				completion_review: None,
 			},
 		)
 		.await

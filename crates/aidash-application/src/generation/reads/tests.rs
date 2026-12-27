@@ -311,7 +311,80 @@ async fn subject_scan_skips_denied_rows_and_decides_each_page_in_a_scope_of_its_
 	assert_eq!(&calls[..3], ["pages", "page:0", "begin"]);
 	assert_eq!(&calls[calls.len() - 2..], ["finish", "pages.drop"]);
 	let state = repo.state.lock().unwrap();
-	assert_eq!((state.active, state.commits, state.rollbacks), (0, 3, 0));
+	// 3 per-page scopes plus 1 final single-snapshot revalidation scope.
+	assert_eq!((state.active, state.commits, state.rollbacks), (0, 4, 0));
+}
+#[rstest]
+#[tokio::test]
+async fn revoking_an_earlier_page_row_between_pages_excludes_it_from_the_response() {
+	struct RevokingPages {
+		state: Arc<Mutex<State>>,
+		revoked: Uuid,
+	}
+	#[async_trait]
+	impl GenerationPages for RevokingPages {
+		async fn page(
+			&mut self,
+			_outside: &mut crate::OutsideTx,
+			_tenant: &str,
+			offset: usize,
+		) -> Result<Vec<Request>> {
+			if offset == 200 {
+				self.state.lock().unwrap().denied.insert(self.revoked);
+			}
+			Ok(self
+				.state
+				.lock()
+				.unwrap()
+				.rows
+				.iter()
+				.skip(offset)
+				.take(200)
+				.cloned()
+				.collect())
+		}
+	}
+	struct RevokingRepo {
+		inner: Repository,
+		revoked: Uuid,
+	}
+	#[async_trait]
+	impl GenerationReads for RevokingRepo {
+		fn principal(&self) -> &Principal {
+			self.inner.principal()
+		}
+		async fn pages(&self) -> Result<Box<dyn GenerationPages>> {
+			Ok(Box::new(RevokingPages {
+				state: Arc::clone(&self.inner.state),
+				revoked: self.revoked,
+			}))
+		}
+		fn with_scope<'o>(
+			&'o self,
+			outside: &'o mut crate::OutsideTx,
+			work: Box<
+				dyn for<'s> FnOnce(
+						&'s mut dyn GenerationReadScope,
+						crate::outside_tx::Within<'s, 'o>,
+					) -> futures_util::future::BoxFuture<'s, Result<()>>
+					+ Send
+					+ 'o,
+			>,
+		) -> futures_util::future::BoxFuture<'o, Result<()>> {
+			self.inner.with_scope(outside, work)
+		}
+	}
+	let inner = Repository::new(true);
+	inner.seed(250);
+	let revoked = Uuid::from_u128(1);
+	let kept = Uuid::from_u128(201);
+	// Make page 1 return fewer than 200 visible rows so page 2 is fetched.
+	inner.state.lock().unwrap().denied = (2..=200).map(Uuid::from_u128).collect();
+	let repo = RevokingRepo { inner, revoked };
+	let rows = list(&repo, "tenant").await.unwrap();
+	let ids = rows.iter().map(|r| r.id).collect::<Vec<_>>();
+	assert!(!ids.contains(&revoked), "revoked row A must not leak");
+	assert!(ids.contains(&kept), "still-authorized row B must remain");
 }
 #[rstest]
 #[tokio::test]

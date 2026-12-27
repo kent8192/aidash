@@ -134,6 +134,46 @@ fn holds_task(grant: &Alias, task: &Alias) -> SimpleExpr {
 	.and(column(task, "status").is_not_in(home::ending_statuses().map(|status| status.as_str())))
 }
 
+/// Preparation and admission do not create an execution binding.
+pub(crate) async fn has_execution_for_revision(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	task: Uuid,
+	revision: i64,
+) -> crate::Result<bool> {
+	use reinhardt::query::{PostgresQueryBuilder, QueryStatementBuilder};
+	crate::database::native::query_scalar(
+		&Query::select()
+			.expr(Expr::exists(
+				Query::select()
+					.expr(Expr::constant_true())
+					.from_as(
+						Alias::new("authorization_remote_execution"),
+						Alias::new("bound"),
+					)
+					.join(
+						JoinType::InnerJoin,
+						TableRef::table_alias(
+							Alias::new("authorization_remote_grants"),
+							Alias::new("grant_owner"),
+						),
+						Expr::col(("grant_owner", "id"))
+							.equals(("bound", "grant_id"))
+							.and(Expr::col(("grant_owner", "tenant")).equals(("bound", "tenant")))
+							.and(
+								Expr::col(("grant_owner", "task_id")).equals(("bound", "task_id")),
+							),
+					)
+					.and_where(Expr::col(("bound", "task_id")).eq(Expr::value(task)))
+					.and_where(Expr::col(("bound", "task_revision")).eq(Expr::value(revision)))
+					.and_where(live_condition("grant_owner"))
+					.to_owned(),
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(tx)
+	.await
+}
+
 /// A queued Run still has the original OPEN Task. Checking the grant's
 /// original revision prevents a reopened Task from keeping an old grant live.
 fn holds_or_awaits_task(grant: &Alias, binding: &Alias, task: &Alias) -> SimpleExpr {

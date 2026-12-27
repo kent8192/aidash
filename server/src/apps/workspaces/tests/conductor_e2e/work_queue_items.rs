@@ -54,7 +54,7 @@ pub(super) fn ocr_topology() -> Value {
 }
 
 /// Feeder -> Queue `pages` (`reader` asks outside `expert`) -> Collector.
-fn consult_topology() -> Value {
+pub(super) fn consult_topology(completion_criteria: &str) -> Value {
 	json!({
 		"participants": [
 			{"id": "feeder", "agent": "research@1.0.0", "why": "Submits waves of pages"},
@@ -70,7 +70,7 @@ fn consult_topology() -> Value {
 		"load_balancing": [{
 			"queue": PAGES_QUEUE,
 			"members": ["reader"],
-			"completion_criteria": "Consult expert and pass reviewed output to collector.",
+			"completion_criteria": completion_criteria,
 			"why": "Run each page independently while sharing an outside expert"
 		}],
 		"entry_points": ["feeder"],
@@ -113,19 +113,6 @@ impl RouterPlan {
 	}
 }
 
-fn message_text_content(content: &Value) -> String {
-	if let Some(s) = content.as_str() {
-		return s.to_owned();
-	}
-	content
-		.as_array()
-		.into_iter()
-		.flatten()
-		.filter_map(|part| part["text"].as_str())
-		.collect::<Vec<_>>()
-		.join("\n")
-}
-
 pub(super) fn extract_messages(body: &Value) -> (String, String) {
 	let mut all = Vec::new();
 	let mut last_user = String::new();
@@ -160,7 +147,7 @@ pub(super) fn item_id_from_text(text: &str) -> Option<String> {
 	prompt_id(text, "Item ID: ").map(str::to_owned)
 }
 
-fn judge_item_id(last_user_text: &str) -> Option<String> {
+pub(super) fn judge_item_id(last_user_text: &str) -> Option<String> {
 	let payload: Value = serde_json::from_str(last_user_text).ok()?;
 	let queue = payload.get("queue")?.as_str()?;
 	let item_id = payload.get("item_id")?.as_str()?;
@@ -1325,7 +1312,7 @@ async fn outside_expert_holding_multiple_item_asks_rejects_ambiguous_return_and_
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let doc = consult_topology();
+	let doc = consult_topology("Consult expert and pass reviewed output to collector.");
 	let mut plan = RouterPlan::new(&["reader"], &["feeder", "reader", "expert", "collector"]);
 	plan.conductor = VecDeque::from([
 		call(
@@ -1948,6 +1935,20 @@ async fn recoverable_run_retry_retains_reader_work_after_reviewer_503(
 	}
 }
 
+/// A replacement Participant starts another Task within the original item attempt.
+fn assert_participant_retries(item: &Value, participant: &str, retries: usize) {
+	assert_eq!(item["attempts"], 1, "{item}");
+	let history = item["history"].as_array().expect("item history");
+	for (operation, endpoint) in [("retry_scheduled", "from"), ("retry", "to")] {
+		let seats: Vec<_> = history
+			.iter()
+			.filter(|event| event["operation"] == operation)
+			.map(|event| event[endpoint].as_str().expect("retry Participant"))
+			.collect();
+		assert_eq!(seats, vec![participant; retries], "{operation}: {item}");
+	}
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn participant_retry_retains_reader_work_after_reviewer_failure(
@@ -2022,22 +2023,29 @@ async fn participant_retry_retains_reader_work_after_reviewer_failure(
 	);
 
 	let retry_part_rec = item_record(&done, PAGES_QUEUE, "retry-part");
-	assert_eq!(retry_part_rec["attempts"], 2, "{retry_part_rec}");
-	let retry_ops: Vec<&str> = retry_part_rec["history"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.filter_map(|e| e["operation"].as_str())
-		.collect();
-	assert!(retry_ops.contains(&"retry_scheduled"), "{retry_ops:?}");
-	assert!(retry_ops.contains(&"retry"), "{retry_ops:?}");
+	assert_participant_retries(retry_part_rec, "reviewer", 1);
+	let history = retry_part_rec["history"].as_array().unwrap();
+	let asks: Vec<_> = history.iter().filter(|e| e["operation"] == "ask").collect();
+	assert_eq!(asks.len(), 1, "{retry_part_rec}");
+	assert_eq!(asks[0]["from"], "reader");
+	assert_eq!(asks[0]["to"], "reviewer");
+	let request_id = ask_request_id(retry_part_rec).expect("the reader's original Ask");
+	assert!(
+		history
+			.iter()
+			.any(|event| event["operation"] == "work_return"
+				&& event["from"] == "reviewer"
+				&& event["to"] == "reader"
+				&& event["request_id"] == request_id),
+		"{retry_part_rec}"
+	);
 	{
 		let guard = shared.lock().unwrap();
 		let prompts = &guard.seen_prompts[&("reviewer".into(), Some("retry-part".into()))];
 		assert_eq!(prompts.len(), 2);
 		assert!(!prompts[0].contains("Replacement Participant:"));
 		assert!(prompts[1].contains("Replacement Participant:"));
-		assert!(prompts[1].contains("this is retry attempt 2"));
+		assert!(prompts[1].contains("This is retry attempt 2"));
 		assert!(prompts[1].contains("A required read counts"));
 		assert_eq!(
 			guard.calls[&("reader".into(), Some("retry-part".into()))],
@@ -2088,7 +2096,7 @@ async fn repeated_participant_failures_stop_at_three_attempts_without_blocking_s
 		("good-page".into(), "reviewer".into()),
 		VecDeque::from([call("work_return", json!({"content": "Good-page OK."}))]),
 	);
-	// Exactly 3 item attempts allowed; supply 4 failures to prove it stops at attempt 3.
+	// Supply four failures to prove the reader stops after three attempts.
 	plan.item_seats.insert(
 		("bad-page".into(), "reader".into()),
 		VecDeque::from([
@@ -2118,23 +2126,17 @@ async fn repeated_participant_failures_stop_at_three_attempts_without_blocking_s
 	assert_eq!(q_c["total"], 2, "{q_c}");
 	assert_eq!(q_c["circuit_broken"], false, "{q_c}");
 	let bad_rec = item_record(&settled, PAGES_QUEUE, "bad-page");
+	assert_participant_retries(bad_rec, "reader", 2);
 	assert_eq!(
-		bad_rec["attempts"], 3,
-		"bad-page must exhaust all 3 attempts before failing: {bad_rec}"
+		bad_rec["history"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter(|event| event["operation"] == "fail")
+			.count(),
+		1,
+		"{bad_rec}"
 	);
-	let bad_ops: Vec<&str> = bad_rec["history"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.filter_map(|e| e["operation"].as_str())
-		.collect();
-	for (operation, count) in [("retry_scheduled", 2), ("retry", 2), ("fail", 1)] {
-		assert_eq!(
-			bad_ops.iter().filter(|op| **op == operation).count(),
-			count,
-			"{bad_ops:?}"
-		);
-	}
 	let (_, attempts) = item_runs_and_tasks(&scenario, PAGES_QUEUE, "bad-page").await;
 	assert_eq!(attempts.len(), 3);
 	for run in attempts {
@@ -3055,7 +3057,7 @@ async fn delayed_reply_with_single_pod_allows_unaffected_progress(
 async fn parked_queue_for_cancellation(
 	fixture: &common::ApplicationFixture,
 ) -> (Scenario, SharedPlan, Value) {
-	let doc = consult_topology();
+	let doc = consult_topology("Consult expert and pass reviewed output to collector.");
 	let mut plan = RouterPlan::new(&["reader"], &["feeder", "reader", "expert", "collector"]);
 	plan.conductor = VecDeque::from([
 		call(

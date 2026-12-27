@@ -403,6 +403,63 @@ async fn a_cancelled_run_delivers_the_cancel_after_any_failure(
 		matches!(&run.as_ref().unwrap().state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::FailureDelivery { target: FailureTarget::Cancelled, .. }))
 	);
 }
+/// A cancellation that races a failed publication after the final completion
+/// fence may not destroy the already chosen settlement or its original reply.
+#[rstest]
+#[tokio::test]
+async fn a_cancel_racing_fenced_completion_recovery_keeps_the_saved_answer(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	use aidash_domain::{deliverable::Completion, run_state::ToolCallState};
+	let text = "Final fenced answer";
+	let expected = {
+		let mut saved = repository.run.lock().unwrap();
+		let run = saved.as_mut().unwrap();
+		let mut tool = ToolCallState::default();
+		tool.response.text = text.into();
+		tool.response_epoch = 7;
+		tool.finalizing = true;
+		run.state = RunState::ToolCall(Box::new(tool));
+		let completion = Completion::new(run.task_id, &run.completion_key(), text.into(), None);
+		run.context.final_completion = Some(Box::new(completion.clone()));
+		// Represent the persisted checkpoint after begin_final_completion and
+		// a subsequent control-plane Cancel while Home.complete is outstanding.
+		// The first worker never saved its in-memory Assistant event.
+		run.control = RunControl::Cancelled;
+		completion
+	};
+
+	// This is the production recovery function invoked for a temporary
+	// Home.complete failure while the original lease still belongs to the worker.
+	recover(
+		&repository,
+		repository.token,
+		ExecutionFailure::DatabaseUnavailable,
+		now,
+	)
+	.await
+	.unwrap();
+
+	let saved = repository.run.lock().unwrap();
+	let run = saved.as_ref().unwrap();
+	let tool = run
+		.state
+		.ending_tool()
+		.expect("a fenced completion must remain deliverable after cancellation");
+	assert!(
+		run.recovery
+			.retry
+			.as_ref()
+			.is_some_and(|retry| retry.at > now)
+	);
+	assert_eq!(run.control, RunControl::Cancelled);
+	assert!(tool.finalizing);
+	assert_eq!(tool.response_epoch, 7);
+	assert_eq!(tool.response.text, text);
+	assert_eq!(run.context.final_completion.as_deref(), Some(&expected));
+}
+
 #[rstest]
 #[case(408, true)]
 #[case(429, true)]
@@ -2320,4 +2377,71 @@ async fn a_refusal_only_a_person_can_fix_reaches_them_after_62_seconds(
 		"{:?}",
 		writes[5]
 	);
+}
+
+#[rstest]
+#[case::active(RunControl::Active)]
+#[case::cancelled(RunControl::Cancelled)]
+#[tokio::test]
+async fn failure_delivery_refusal_survives_reload(
+	repository: Repository,
+	now: DateTime<Utc>,
+	#[case] control: RunControl,
+) {
+	{
+		let mut guard = repository.run.lock().unwrap();
+		let run = guard.as_mut().unwrap();
+		run.control = control;
+		run.state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+			target: FailureTarget::Failed,
+			wake_at: now,
+			last_delivery_error: None,
+		}));
+		run.causes.end(TerminalCause::new(TerminalKind::CouldNot));
+	}
+	for attempt in 0..4 {
+		recover(
+			&repository,
+			repository.token,
+			if attempt == 1 {
+				ExecutionFailure::DatabaseUnavailable
+			} else {
+				ExecutionFailure::Other(format!("refused at attempt {attempt}"))
+			},
+			now + chrono::Duration::seconds(5 * attempt),
+		)
+		.await
+		.unwrap();
+		let mut guard = repository.run.lock().unwrap();
+		let run = guard.as_mut().unwrap();
+		(run.state, run.recovery) =
+			aidash_domain::run_state::decode(run.phase(), run.stored_pending().unwrap()).unwrap();
+		assert!(run.state.failure_delivery());
+		if attempt < 3 {
+			assert_eq!(run.control, control);
+			assert_eq!(
+				match &run.state {
+					RunState::Waiting(wait) => wait.deadline(),
+					_ => None,
+				},
+				Some(now + chrono::Duration::seconds(5 * (attempt + 1)))
+			);
+		}
+		assert_eq!(run.causes.ended_by(), Some(TerminalKind::CouldNot));
+	}
+	let guard = repository.run.lock().unwrap();
+	let run = guard.as_ref().unwrap();
+	if control == RunControl::Cancelled {
+		assert_eq!(run.control, RunControl::Cancelled);
+		assert_eq!(
+			match &run.state {
+				RunState::Waiting(wait) => wait.deadline(),
+				_ => None,
+			},
+			Some(now + chrono::Duration::seconds(3615))
+		);
+		return;
+	}
+	assert_eq!(run.control, RunControl::Paused);
+	assert!(run.causes.wait_detail().unwrap().contains("Resume"));
 }

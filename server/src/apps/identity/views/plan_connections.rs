@@ -8,11 +8,7 @@ use super::super::{
 use crate::{authorization::identity::Actor, http::json::Json};
 use reinhardt::{Depends, Path, Request, Response, delete, get, http::ViewResult, post};
 
-/// A Plan Connection response describes one subject's own grant, so no cache
-/// may keep it.
-fn json<T: serde::Serialize>(result: crate::Result<T>) -> ViewResult<Response> {
-	crate::http::json(result).map(|r| r.with_header("Cache-Control", "no-store"))
-}
+use super::no_store_json as json;
 
 #[get(
 	"/api/tenants/{tenant}/plan-connections/{provider}",

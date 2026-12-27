@@ -138,7 +138,7 @@ async fn journal_search(
 	ctx: &ToolContext<'_>,
 	input: &Value,
 ) -> Result<Value> {
-	let query = required(input, "query")?.to_lowercase();
+	let query = required(input, "query")?;
 	if query.is_empty() {
 		return Err(Error::ToolRefused(
 			KnowledgeRefusal::JournalQueryEmpty.boxed(),
@@ -149,6 +149,7 @@ async fn journal_search(
 			KnowledgeRefusal::JournalQueryTooLong.boxed(),
 		));
 	}
+	let query = query.to_lowercase();
 	let offset = input
 		.get("cursor")
 		.map(|v| {
@@ -300,11 +301,12 @@ impl Plugin {
 		self.contract().replay_safe()
 	}
 
-	/// A tool that leaves Aidash is read by what its transport knows; `echo` and a
+	/// A tool that leaves Aidash, or runs an author's program, is read by what its
+	/// transport knows; `echo` and a
 	/// delegation answer in Aidash's own fixed shape.
 	pub fn agent_result(&self, receipt: Value) -> aidash_domain::agent_result::AgentResult {
 		match &self.config {
-			ToolConfig::Http { .. } | ToolConfig::Mcp { .. } => {
+			ToolConfig::Http { .. } | ToolConfig::Mcp { .. } | ToolConfig::Script { .. } => {
 				aidash_domain::agent_result::AgentResult::from_transport(receipt)
 			}
 			ToolConfig::Native { operation, .. } if operation == "http_get" => {
@@ -559,12 +561,18 @@ impl Plugin {
 					}
 				})
 			}
+			ToolConfig::Script { .. } => {
+				ctx.operations
+					.script_tool(outside, key, &EntityRef::from(&self.entry), input)
+					.await
+			}
 		}
 	}
 }
 pub(crate) use arguments::validate_arguments;
 pub use arguments::{check_call_arguments, with_selector_rule};
 use arguments::{parse, parse_memory_arguments};
+pub use conductor::narrow_team_specification;
 
 /// An Agent named as `id`, `id@latest` or `id@version`.
 fn agent_reference(value: &str) -> Result<EntityRef> {
@@ -598,6 +606,14 @@ pub struct Builtin {
 	pub description: &'static str,
 	pub schema: Value,
 }
+// Keep the declaration stable. Only the provider-facing guidance changes.
+pub(crate) const QUEUE_ENQUEUE_DESCRIPTION: &str = "Enqueue a wave of Task items in a Work Queue you feed. \
+	With final=false (default), you keep your work and continue immediately. \
+	With final=true, you hand off your work on admission and wait for a team notice. \
+	The manifest arrives separately when all items finish. Other notices can wake you sooner. \
+	The wave input is a display name. Use the receipt's host-assigned wave ID for queue_wave_read. \
+	Not available inside a Work Queue Item.";
+
 impl Builtin {
 	/// The immutable Registry declaration: its hand-written schema bytes never
 	/// change because the model now accepts null for an omitted option.
@@ -613,7 +629,9 @@ impl Builtin {
 		let mut parameters = self.schema.clone();
 		arguments::nullable_optional_properties(&mut parameters);
 		arguments::with_selector_rule(self.name, &mut parameters);
-		let description = if self.name == "work_return" {
+		let description = if self.name == "queue_enqueue" {
+			QUEUE_ENQUEUE_DESCRIPTION.into()
+		} else if self.name == "work_return" {
 			format!(
 				"{} For an ordinary reply use question = null. Copy request_id from the current Ask, even when the same participant asks again. Never reuse a previous reply address.",
 				self.description
@@ -676,7 +694,9 @@ impl Builtin {
 					Error::Internal("pinned binding snapshot holds no agent definition".into())
 				})?;
 			let agent: aidash_domain::registry::bindings::AgentBindings =
-				serde_json::from_value(root.definition.config.clone())?;
+				aidash_domain::registry::bindings::AgentBindings::from_stored(
+					root.definition.config.clone(),
+				)?;
 			if agent.excludes_memory_tool(&pin.agent, &format!("aidash.{}", self.name)) {
 				return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 			}
@@ -817,37 +837,6 @@ impl Builtin {
 				};
 				let subnode = ctx.operations.subnode_create(outside, key, &create).await?;
 				Ok(json!({"subnode_id":subnode.id.0,"thread_id":subnode.thread_id}))
-			}
-			"skill_read" => {
-				let reference: EntityRef = serde_json::from_value(input["skill"].clone())
-					.map_err(|error| Error::Invalid(error.to_string()))?;
-				let path = required(&input, "path")?;
-				if !ctx
-					.operations
-					.registered_skills()
-					.await?
-					.contains(&reference)
-				{
-					return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
-				}
-				let file = ctx
-					.operations
-					.skill_files(&reference)
-					.await?
-					.into_iter()
-					.find(|file| file.path == path)
-					.ok_or_else(|| {
-						Error::ToolRefused(KnowledgeRefusal::SkillFileUnavailable.boxed())
-					})?;
-				let offset = input["offset"].as_u64().unwrap_or(0) as usize;
-				let max_chars = input["max_chars"].as_u64().unwrap_or(8000).min(16000) as usize;
-				let total = file.content.chars().count();
-				let start = offset.min(total);
-				let text: String = file.content.chars().skip(start).take(max_chars).collect();
-				let end = start + text.chars().count();
-				Ok(
-					json!({"path":path,"text":text,"encoding":file.encoding.as_deref().unwrap_or("utf8"),"offset":start,"total_chars":total,"next_offset":if end < total { Some(end) } else { None }}),
-				)
 			}
 			"agent_discover" => {
 				let mut input = input;
@@ -1411,13 +1400,6 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			schema: json!({"type":"object","required":["leader","members","allowance"],"properties":{"leader":string,"members":{"type":"array","minItems":1,"items":string},"allowance":{"type":"object","required":["tools","secrets"],"properties":{"tools":{"type":"array","items":string},"secrets":{"type":"array","items":string}},"additionalProperties":false},"title":string},"additionalProperties":false}),
 		},
 		Builtin {
-			name: "skill_read",
-			contract: aidash_domain::tool::builtin_contract("skill_read")
-				.expect("declared builtin"),
-			description: "Read a file bundled with one of this agent's registered Skills. Use the exact Skill id/version and relative path listed in the Skill instructions; continue from next_offset when present. Binary files are returned as base64 text with an encoding field. The returned chunk is capped to fit the active request budget; if deferred is true, continue on a later turn.",
-			schema: json!({"type":"object","required":["skill","path"],"properties":{"skill":entity_ref,"path":string,"offset":{"type":"integer","minimum":0},"max_chars":{"type":"integer","minimum":0,"maximum":16000}},"additionalProperties":false}),
-		},
-		Builtin {
 			name: "agent_discover",
 			contract: aidash_domain::tool::builtin_contract("agent_discover")
 				.expect("declared builtin"),
@@ -1674,36 +1656,29 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "capability_search",
 			contract: aidash_domain::tool::builtin_contract("capability_search")
 				.expect("declared builtin"),
-			description: "Search this agent's Discoverable capabilities (tools and Skills) by keywords; an empty query lists all. Results give each alias, kind, summary, digest and whether it is loaded. Continue with next_cursor when truncated.",
+			description: "Search this agent's Discoverable capabilities (tools and Skills) by keywords; an empty query lists all. Results give each alias, kind, summary and whether it is loaded. Continue with next_cursor when truncated.",
 			schema: json!({"type":"object","properties":{"query":string,"cursor":string},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "capability_describe",
 			contract: aidash_domain::tool::builtin_contract("capability_describe")
 				.expect("declared builtin"),
-			description: "Describe one Discoverable capability by alias: its exact identity and digest, the full tool definition or Skill file inventory, and the bytes it uses of its exposure budget.",
+			description: "Describe one Discoverable capability by alias: its exact identity, the full tool definition or Skill file inventory, and its measured byte size.",
 			schema: json!({"type":"object","required":["alias"],"properties":{"alias":string},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "capability_load",
 			contract: aidash_domain::tool::builtin_contract("capability_load")
 				.expect("declared builtin"),
-			description: "Load a Discoverable capability by alias and digest. A loaded tool can be called and loaded Skill instructions appear from the next request. Loading never evicts anything; when the budget is exceeded, unload a capability first.",
-			schema: json!({"type":"object","required":["alias","digest"],"properties":{"alias":string,"digest":string},"additionalProperties":false}),
-		},
-		Builtin {
-			name: "capability_unload",
-			contract: aidash_domain::tool::builtin_contract("capability_unload")
-				.expect("declared builtin"),
-			description: "Unload a loaded or eager capability by alias to free its exposure budget from the next request. Mandatory capabilities cannot be unloaded.",
-			schema: json!({"type":"object","required":["alias"],"properties":{"alias":string},"additionalProperties":false}),
+			description: "Load a Discoverable capability by alias. A loaded tool can be called and loaded Skill instructions appear from the next request.",
+			schema: json!({"type":"object","required":["alias"],"properties":{"alias":string,"digest":string},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "skill_asset_read",
 			contract: aidash_domain::tool::builtin_contract("skill_asset_read")
 				.expect("declared builtin"),
-			description: "Read a file packaged with a Skill by its capability alias, digest and relative path. Continue from next_offset when present. Binary files return metadata only.",
-			schema: json!({"type":"object","required":["alias","digest","path"],"properties":{"alias":string,"digest":string,"path":string,"offset":{"type":"integer","minimum":0},"max_chars":{"type":"integer","minimum":1}},"additionalProperties":false}),
+			description: "Read a file packaged with a Skill by its capability alias and relative path. Continue from next_offset when present. Binary files return metadata only.",
+			schema: json!({"type":"object","required":["alias","path"],"properties":{"alias":string,"digest":string,"path":string,"offset":{"type":"integer","minimum":0},"max_chars":{"type":"integer","minimum":1}},"additionalProperties":false}),
 		},
 	];
 	entries

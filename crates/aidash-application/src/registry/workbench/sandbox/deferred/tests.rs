@@ -31,8 +31,8 @@ fn rejected(fault: PodFault) -> Value {
 fn exposure_tools_are_evaluated_and_staged_while_other_calls_follow_their_request() {
 	// Arrange
 	let snapshot = snapshot();
-	let deferred = Deferred::new(&snapshot, None).unwrap().unwrap();
-	let digest = binding(&snapshot, "thread_observe").digest.clone();
+	let deferred = Deferred::new(&snapshot, None).unwrap();
+
 	let mut state = ExposureState::default();
 	let evaluate = |name: &str, arguments: Value, state: &mut ExposureState| {
 		deferred
@@ -72,7 +72,7 @@ fn exposure_tools_are_evaluated_and_staged_while_other_calls_follow_their_reques
 	assert!(state.is_empty());
 	let loaded = evaluate(
 		"capability_load",
-		json!({"alias":"thread_observe","digest":digest}),
+		json!({"alias":"thread_observe"}),
 		&mut state,
 	)
 	.unwrap();
@@ -89,28 +89,16 @@ fn exposure_tools_are_evaluated_and_staged_while_other_calls_follow_their_reques
 	);
 	state.activate();
 	assert_eq!(evaluate("thread_observe", json!({}), &mut state), None);
-	assert_eq!(
-		evaluate(
-			"capability_unload",
-			json!({"alias":"thread_observe"}),
-			&mut state
-		)
-		.unwrap()["status"],
-		"unloaded"
-	);
-	// The unload applies to the next request only.
-	assert_eq!(evaluate("thread_observe", json!({}), &mut state), None);
-	state.activate();
 	let (text, tools) = deferred.request(&snapshot, &state).unwrap();
-	assert!(!tools.iter().any(|tool| tool.name == "thread_observe"));
-	assert!(text.contains("thread_observe [tool]"));
+	assert!(tools.iter().any(|tool| tool.name == "thread_observe"));
+	assert!(!text.contains("thread_observe [tool]"));
 }
 
 #[test]
 fn descriptions_and_search_pages_are_fitted_before_the_session_retains_them() {
 	// Arrange: the next test request carries at most `limit` result bytes.
 	let snapshot = snapshot();
-	let deferred = Deferred::new(&snapshot, None).unwrap().unwrap();
+	let deferred = Deferred::new(&snapshot, None).unwrap();
 	let evaluate = |name: &str, arguments: Value, limit: usize| {
 		let fits = |result: &Value, reserve: usize| result.to_string().len() + reserve <= limit;
 		deferred
@@ -144,8 +132,8 @@ fn descriptions_and_search_pages_are_fitted_before_the_session_retains_them() {
 	assert!(omitted.get("detail").is_none(), "{omitted}");
 	assert_eq!(omitted["deferred"], true);
 	assert_eq!(
-		(&omitted["alias"], &omitted["digest"], &omitted["bytes"]),
-		(&whole["alias"], &whole["digest"], &whole["bytes"])
+		(&omitted["alias"], &omitted["bytes"]),
+		(&whole["alias"], &whole["bytes"])
 	);
 	// Not even the omitted description fits: nothing is retained.
 	assert_eq!(describe(omitted.to_string().len() - 1), Evaluated::NoRoom);
@@ -162,18 +150,18 @@ fn descriptions_and_search_pages_are_fitted_before_the_session_retains_them() {
 	assert_eq!(cut, first);
 	assert_eq!(cut["next_cursor"], "1");
 	let empty = crate::execution::capability_search_result(&page, 0, 0);
-	let deferred_page = result(evaluate(
-		"capability_search",
-		json!({}),
-		empty.to_string().len(),
-	));
-	assert_eq!(deferred_page, empty);
-	assert_eq!(deferred_page["deferred"], true);
-	// Not even an empty page fits: nothing is retained.
+	// With digest-free listings a single row can be smaller than the deferral notice.
+	let minimum = empty.to_string().len().min(first.to_string().len());
 	assert_eq!(
-		evaluate("capability_search", json!({}), empty.to_string().len() - 1),
+		evaluate("capability_search", json!({}), minimum - 1),
 		Evaluated::NoRoom
 	);
+	if minimum == empty.to_string().len() {
+		assert_eq!(
+			result(evaluate("capability_search", json!({}), minimum)),
+			empty
+		);
+	}
 }
 
 #[test]
@@ -184,10 +172,15 @@ fn replay_uses_only_results_the_session_evaluated() {
 		json!({"role":"user","content":"start"}),
 		json!({"role":"tool","content":{"outcome":EVALUATED,"result":{"exposure_update":update("evaluated")}}}),
 		json!({"role":"tool","content":{"outcome":"simulated","fixture":{"response":{"exposure_update":update("fixture")}}}}),
-		json!({"role":"tool","content":{"outcome":EVALUATED,"result":{"exposure_update":{"unload":{"alias":"evaluated"}}}}}),
 		json!({"role":"tool","content":{"outcome":EVALUATED,"result":{"exposure_update":update("again")}}}),
 	];
 	// Act
+	let public = model_conversation(&conversation);
+	assert!(
+		public[1]["content"]["result"]
+			.get("exposure_update")
+			.is_none()
+	);
 	let state = replayed(&conversation).unwrap();
 	// Assert
 	assert_eq!(
@@ -196,10 +189,33 @@ fn replay_uses_only_results_the_session_evaluated() {
 			.iter()
 			.map(|loaded| loaded.alias.as_str())
 			.collect::<Vec<_>>(),
-		["again"]
+		["evaluated", "again"]
 	);
-	assert!(state.unloaded_eager.contains("evaluated"));
 	assert!(state.pending.is_empty());
+
+	// Pre-0138 sessions that called retired `capability_unload` remain continuable:
+	// unloading a previously loaded dynamic alias removes it from `loaded`, while
+	// unloading an eager/untracked alias is a no-op; unknown variants still error.
+	let with_historical_unloads = [
+		json!({"role":"tool","content":{"outcome":EVALUATED,"result":{"exposure_update":update("evaluated")}}}),
+		json!({"role":"tool","content":{"outcome":EVALUATED,"result":{"exposure_update":update("kept")}}}),
+		json!({"role":"tool","content":{"outcome":EVALUATED,"result":{"exposure_update":{"unload":{"alias":"evaluated"}}}}}),
+		json!({"role":"tool","content":{"outcome":EVALUATED,"result":{"exposure_update":{"unload":{"alias":"eager_tool"}}}}}),
+	];
+	let replayed_after_unload = replayed(&with_historical_unloads).unwrap();
+	assert_eq!(
+		replayed_after_unload
+			.loaded
+			.iter()
+			.map(|loaded| loaded.alias.as_str())
+			.collect::<Vec<_>>(),
+		["kept"]
+	);
+
+	let bogus = [
+		json!({"role":"tool","content":{"outcome":EVALUATED,"result":{"exposure_update":{"bogus":{"alias":"x"}}}}}),
+	];
+	assert!(replayed(&bogus).is_err());
 }
 
 #[test]
@@ -215,7 +231,7 @@ fn plugin_skills_are_discoverable_in_a_deferred_draft() {
 		vec![],
 		vec![plugin],
 	);
-	let deferred = Deferred::new(&snapshot, None).unwrap().unwrap();
+	let deferred = Deferred::new(&snapshot, None).unwrap();
 
 	let (resident, _) = deferred
 		.request(&snapshot, &ExposureState::default())

@@ -241,6 +241,8 @@ async fn initialize_as(
 		.with_data_protection_floor(settings.deployment.floor())
 		.with_offering(settings.deployment.offering)
 		.with_conductor_requests(settings.deployment.conductor_requests_enabled)
+		.with_image_hold_recovery(settings.deployment.image_hold_recovery_enabled)
+		.with_journal_outer_edges(settings.deployment.journal_outer_edges_enabled)
 		.with_test_limit_ceilings(settings.workbench_test_limits.ceilings()?)
 		.with_duties(settings.duties.poll()?)
 		.with_preview_limits(settings.preview_limits.limits()?)
@@ -367,6 +369,37 @@ struct EgressGateway {
 	settings: aidash_integrations::egress::GatewaySettings,
 }
 
+/// The App API the gateway forwards Script tool calls to. Unset or blank turns the
+/// route off; a value that is not a plain HTTP(S) origin stops startup.
+fn app_api_address(
+	raw: Option<std::ffi::OsString>,
+) -> Result<Option<aidash_integrations::egress::AppApiAddress>> {
+	let invalid = || {
+		Error::Invalid(
+			"AIDASH_APP_API_URL must be an http or https URL with a host and no credentials, query or fragment"
+				.into(),
+		)
+	};
+	let Some(raw) = raw else { return Ok(None) };
+	let raw = raw.into_string().map_err(|_| invalid())?;
+	if raw.trim().is_empty() {
+		return Ok(None);
+	}
+	let base_url = reqwest::Url::parse(raw.trim()).map_err(|_| invalid())?;
+	if !matches!(base_url.scheme(), "http" | "https")
+		|| base_url.host_str().is_none()
+		|| !base_url.username().is_empty()
+		|| base_url.password().is_some()
+		|| base_url.query().is_some()
+		|| base_url.fragment().is_some()
+	{
+		return Err(invalid());
+	}
+	Ok(Some(aidash_integrations::egress::AppApiAddress {
+		base_url,
+	}))
+}
+
 impl EgressGateway {
 	async fn bind(store: &Store, config: &Config, group: Option<String>) -> Result<Self> {
 		use crate::apps::execution::repositories::scope_egress::{DurableScopes, ScratchAuthority};
@@ -386,6 +419,11 @@ impl EgressGateway {
 		if let Err(error) = aidash_runtime::open_files::raise_soft_limit() {
 			tracing::warn!(%error, "could not raise the Egress gateway soft open-file limit");
 		}
+		let app_api_signing_key = crate::apps::collections::scope_token::signing_key_from_seed(
+			&config.transaction_seed_key,
+		)?
+		.to_vec();
+		let app_api = app_api_address(std::env::var_os("AIDASH_APP_API_URL"))?;
 		Ok(Self {
 			listener: tokio::net::TcpListener::bind(egress.listen).await?,
 			scopes: Arc::new(
@@ -396,10 +434,12 @@ impl EgressGateway {
 						config.scratch_policy.clone(),
 					)),
 				)
-				.with_prices(config.egress_prices),
+				.with_prices(config.egress_prices)
+				.with_app_api_signing_key(app_api_signing_key),
 			),
 			settings: aidash_integrations::egress::GatewaySettings {
 				attacher: Default::default(),
+				app_api,
 				memory_limit_bytes: egress.memory_limit_bytes,
 				group,
 				tenant_groups: egress.tenant_groups.clone(),
@@ -483,9 +523,9 @@ impl RuntimeTasks {
 			);
 		}
 		tasks.spawn_worker("sandbox", federation.sandbox.clone().run(receiver.clone()));
-		tasks.spawn_service(
-			"metrics",
-			runtime_task(crate::apps::execution::services::metrics::run(
+		spawn_metrics(
+			&mut tasks,
+			crate::apps::execution::services::metrics::run(
 				Some(federation.store.pool.clone()),
 				operation_runner(&federation.store).ok(),
 				coordinator.clone(),
@@ -501,7 +541,7 @@ impl RuntimeTasks {
 				.into_iter()
 				.flatten()
 				.collect(),
-			)),
+			),
 		);
 		if let Some(service) = event_streams.clone() {
 			let url = federation.config.nats_url.clone();
@@ -1542,6 +1582,20 @@ pub(crate) async fn await_runtime_drains(
 	run_drains.drain_all().await;
 }
 
+// A service that returns before shutdown stops the whole supervisor, so
+// decide whether to register the sampler before spawning it.
+fn spawn_metrics(
+	tasks: &mut aidash_runtime::Supervisor,
+	work: impl Future<Output = Result<()>> + Send + 'static,
+) {
+	if crate::telemetry::should_sample_metrics() {
+		tasks.spawn_service("metrics", runtime_task(work));
+	}
+}
+
+#[cfg(test)]
+mod metrics_tests;
+
 async fn runtime_task(
 	work: impl std::future::Future<Output = Result<()>>,
 ) -> aidash_application::Result<()> {
@@ -1554,6 +1608,37 @@ async fn runtime_task(
 	})
 }
 
+#[cfg(test)]
+mod app_api_address_tests {
+	use super::app_api_address;
+
+	#[test]
+	fn unset_or_blank_turns_the_route_off() {
+		assert!(app_api_address(None).unwrap().is_none());
+		assert!(app_api_address(Some("  ".into())).unwrap().is_none());
+	}
+
+	#[test]
+	fn a_valid_origin_is_kept() {
+		let address = app_api_address(Some("http://aidash.internal:8080".into()))
+			.unwrap()
+			.unwrap();
+		assert_eq!(address.base_url.as_str(), "http://aidash.internal:8080/");
+	}
+
+	#[test]
+	fn an_invalid_value_stops_startup() {
+		for raw in [
+			"not a url",
+			"ftp://aidash.internal",
+			"http://user:secret@aidash.internal",
+			"http://aidash.internal/?token=1",
+			"http://aidash.internal/#part",
+		] {
+			assert!(app_api_address(Some(raw.into())).is_err(), "{raw}");
+		}
+	}
+}
 #[cfg(test)]
 mod database_failure_tests {
 	use super::*;
@@ -1965,11 +2050,6 @@ impl aidash_application::ports::registry::CoreToolCatalog for NativeCoreToolCata
 	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {
 		crate::capabilities::tools::pre_scratch_specifications()
 	}
-	fn digest_skill_specifications(
-		&self,
-	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {
-		crate::capabilities::tools::digest_skill_specifications()
-	}
 
 	fn specifications(
 		&self,
@@ -1989,6 +2069,11 @@ pub fn skill_import() -> aidash_application::registry::skill_import::SkillImport
 	aidash_application::registry::skill_import::SkillImport::new(Arc::new(
 		aidash_integrations::skill_import::PublicSkillSource,
 	))
+}
+
+/// Package registries are external; the registration use case only names the port.
+pub(crate) fn script_packages() -> Arc<dyn aidash_application::ports::registry::ScriptPackages> {
+	Arc::new(aidash_integrations::script_packages::PublicScriptPackages)
 }
 
 /// Agent Plugin transport is external; HTTP handlers depend only on the use case.
@@ -2125,7 +2210,7 @@ pub(crate) fn marketplace_provenance_scope<'a>(
 pub(crate) fn catalog_scope(
 	access: &mut crate::authorization::access::Access,
 ) -> crate::apps::identity::repositories::catalog::NativeCatalog<'_> {
-	crate::apps::identity::repositories::catalog::NativeCatalog(access)
+	crate::apps::identity::repositories::catalog::NativeCatalog::new(access)
 }
 
 pub(crate) fn catalog_mutation_scope<'a>(
@@ -2537,13 +2622,17 @@ pub(crate) fn run_visibility_scope(
 ) -> crate::apps::identity::repositories::visibility::Reads<'_> {
 	crate::apps::identity::repositories::visibility::Reads {
 		access,
+		pins: Default::default(),
 		tool_thread: None,
 	}
 }
 pub(crate) fn native_run_visibility_scope(
 	access: &mut crate::authorization::access::NativeAccess,
 ) -> crate::apps::identity::repositories::visibility::NativeReads<'_> {
-	crate::apps::identity::repositories::visibility::NativeReads { access }
+	crate::apps::identity::repositories::visibility::NativeReads {
+		access,
+		pins: Default::default(),
+	}
 }
 
 pub(crate) fn native_generation_visibility_scope(
@@ -2575,8 +2664,9 @@ pub(crate) fn registry_verification_scope<'a>(
 
 pub(crate) fn stream_authority_store(
 	threads: &crate::apps::identity::services::thread::Threads,
+	check: crate::apps::identity::services::thread::StreamCheck,
 ) -> crate::apps::identity::repositories::visibility::stream::Authority<'_> {
-	crate::apps::identity::repositories::visibility::stream::Authority { threads }
+	crate::apps::identity::repositories::visibility::stream::Authority { threads, check }
 }
 
 /// Thread policies and atomic writes share the caller's existing authority transaction.
@@ -2589,6 +2679,7 @@ pub(crate) fn thread_mutations<'a>(
 		store,
 		scratch_policy: None,
 		requested_scratch: None,
+		requested_completion_review: None,
 	}
 }
 
@@ -2904,12 +2995,7 @@ pub(crate) fn remote_command_scope<'a>(
 	runtime: &'a Federation,
 	access: &'a mut crate::authorization::access::Access,
 ) -> crate::apps::identity::repositories::remote_commands::Scope<'a> {
-	crate::apps::identity::repositories::remote_commands::Scope {
-		access,
-		runtime,
-		bindings: None,
-		confirmed_input: None,
-	}
+	crate::apps::identity::repositories::remote_commands::Scope::new(runtime, access)
 }
 
 pub(crate) fn operation_runner(store: &Store) -> Result<aidash_integrations::runner::RunnerHttp> {
@@ -3041,11 +3127,7 @@ pub(crate) fn reference_scope<'a>(
 	store: Option<&'a Store>,
 	access: &'a mut crate::authorization::access::Access,
 ) -> crate::apps::execution::repositories::references::Scope<'a> {
-	use crate::apps::execution::repositories::references::{Authority, Scope};
-	Scope {
-		store,
-		authority: Authority::Borrowed(access),
-	}
+	crate::apps::execution::repositories::references::Scope { store, access }
 }
 
 pub(crate) fn approval_scope<'a>(
@@ -3097,13 +3179,6 @@ pub(crate) fn capability_configuration_scope<'a>(
 	crate::apps::execution::repositories::configuration::Scope { store, access }
 }
 
-pub(crate) fn skill_headroom<'a>(
-	store: &'a Store,
-	outside: &'a mut aidash_application::OutsideTx,
-) -> crate::apps::execution::repositories::skills::Headroom<'a> {
-	crate::apps::execution::repositories::skills::Headroom { store, outside }
-}
-
 pub(crate) fn semantic_journal_repository(
 	store: &Store,
 	scope: aidash_application::tenancy::TenancyScope,
@@ -3120,9 +3195,7 @@ pub(crate) fn semantic_journal_scope<'a>(
 ) -> crate::apps::knowledge::repositories::remote_journal::Scope<'a> {
 	crate::apps::knowledge::repositories::remote_journal::Scope {
 		store,
-		transaction: crate::apps::knowledge::repositories::remote_journal::Transaction::Borrowed(
-			tx,
-		),
+		transaction: tx,
 		deadline: None,
 	}
 }
@@ -3920,6 +3993,7 @@ pub(crate) fn admitted_model_provider_with_media(
 		),
 		aidash_application::provider_access::Context {
 			data_protection: Default::default(),
+			asked_by: None,
 			tenant,
 			run,
 			maintenance,
@@ -3946,6 +4020,7 @@ pub(crate) fn admitted_semantic_transport(
 	);
 	transport.embedding.context = aidash_application::provider_access::Context {
 		data_protection: Default::default(),
+		asked_by: None,
 		tenant,
 		run,
 		maintenance,

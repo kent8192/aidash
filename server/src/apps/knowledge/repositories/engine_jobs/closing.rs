@@ -622,15 +622,27 @@ pub(super) async fn schedule_run(
 		})
 	})
 	.await?;
-	leased_settlement::settle!("engine_job_closing_schedule", SETTLE_POLICY, |deadline| {
+	leased_settlement::settle_prepared!("engine_job_closing_schedule", SETTLE_POLICY, |clock| {
 		Access::scoped(outside, store, &identity, async |access| {
 			access.worker();
 			access.use_node(node.clone()).await?;
 			let mut lease = Lease::Inherited(access);
-			prepare(store, &mut lease, id, &node, pin.clone(), &deadline).await
+			prepare(store, &mut lease, id, &node, pin.clone(), &clock).await
 		})
 	})
 	.map_err(SettlementError::into_error)
+}
+
+async fn finish_without_extraction(
+	lease: &mut Lease<'_>,
+	id: Uuid,
+	deadline: &SettlementDeadline,
+) -> Result<()> {
+	let guard = deadline
+		.begin_lock("engine_job_closing_journal", lease.tx().as_mut())
+		.await?;
+	let result = Store::journal_not_extracted(lease.tx().as_mut(), id).await;
+	guard.settle(lease.tx().as_mut(), result).await
 }
 
 async fn prepare(
@@ -639,7 +651,7 @@ async fn prepare(
 	id: Uuid,
 	node: &aidash_domain::nodes::NodeName,
 	duty: DutyPin,
-	deadline: &SettlementDeadline,
+	clock: &leased_settlement::SettlementClock,
 ) -> Result<()> {
 	use aidash_domain::registry::bindings::memory_defaults;
 	use reinhardt::query::{BinOper, types::PgBinOper};
@@ -666,6 +678,10 @@ async fn prepare(
 			aidash_domain::ForbiddenReason::NotVisible,
 		));
 	}
+	// Recheck the full chain of Run reads on every attempt, in this same
+	// transaction. The short settlement covers the first Thread fence through
+	// enqueue or a decision to skip, including publication and commit.
+	let deadline = &clock.start();
 	lock_thread_with_deadline(
 		lease,
 		Some(deadline),
@@ -674,14 +690,15 @@ async fn prepare(
 		true,
 	)
 	.await?;
-	let Some(binding) = super::super::bindings::for_run(store, lease, &run).await? else {
-		return Ok(());
+	// ADR 0243 distinguishes an ineligible Run from a failed extraction.
+	// Binding errors must still abort the settlement so discovery can retry.
+	let binding = super::super::bindings::for_run(store, lease, &run).await?;
+	let Some(binding) = binding.filter(|binding| {
+		binding.provider.id == memory_defaults::MEMORY_ID
+			&& binding.provider.version == memory_defaults::VERSION
+	}) else {
+		return finish_without_extraction(lease, id, deadline).await;
 	};
-	if binding.provider.id != memory_defaults::MEMORY_ID
-		|| binding.provider.version != memory_defaults::VERSION
-	{
-		return Ok(());
-	}
 	let job = crate::semantic::native_memory::request_id(
 		id,
 		&format!("closing:{}:{}", duty.duty, duty.revision),
@@ -734,8 +751,7 @@ async fn prepare(
 		crate::semantic::native_memory::policy(lease, &binding.bank.tenant, &binding.provider)
 			.await?;
 	if !policy.learn_from_runs {
-		// Nothing will be extracted, so retention does not wait for it.
-		return Store::journal_not_extracted(lease.tx().as_mut(), id).await;
+		return finish_without_extraction(lease, id, deadline).await;
 	}
 	let ranges = eligible(lease, &run, deadline).await?;
 	let bank = Bank {
@@ -772,6 +788,60 @@ async fn prepare(
 		Some(deadline),
 	)
 	.await
+}
+
+/// Exercise the unbound Run path through transaction disposal under one clock.
+/// Return whether the short deadline had started before disposal.
+#[cfg(test)]
+pub(crate) async fn settle_unbound_run(
+	store: &Store,
+	mut access: crate::authorization::access::Access,
+	id: Uuid,
+	node: &aidash_domain::nodes::NodeName,
+	expire_before_commit: bool,
+) -> (Result<()>, bool) {
+	let clock =
+		leased_settlement::SettlingPrepared::new("engine_job_closing_schedule", SETTLE_POLICY)
+			.next();
+	let mut started = false;
+	let result = clock
+		.cover(async {
+			let result = prepare(
+				store,
+				&mut Lease::Inherited(&mut access),
+				id,
+				node,
+				DutyPin {
+					duty: Uuid::nil(),
+					revision: 0,
+					stage: LearningStage::Extraction,
+				},
+				&clock,
+			)
+			.await;
+			let deadline = leased_settlement::active();
+			started = deadline.is_some();
+			if expire_before_commit {
+				use reinhardt::db::orm::Model;
+				assert!(result.is_ok(), "preparation failed: {result:?}");
+				let mut lease = Lease::Inherited(&mut access);
+				let journal = RunContextJournal::objects()
+					.filter(RunContextJournal::field_run_id().eq(id))
+					.all_with_executor(lease.tx().as_mut())
+					.await
+					.unwrap()
+					.pop()
+					.unwrap();
+				assert_eq!(journal.extraction_outcome, "not_applicable");
+				// Hold the staged write until this attempt's actual deadline.
+				let deadline = deadline.expect("the write must start the clock");
+				tokio::time::sleep_until(deadline.deadline()).await;
+				assert!(deadline.is_expired());
+			}
+			access.finish(result).await
+		})
+		.await;
+	(result, started)
 }
 
 #[cfg(test)]

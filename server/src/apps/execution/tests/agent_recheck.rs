@@ -337,6 +337,10 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 		);
 		step.open_stint(outside, token).await.unwrap();
 		assert_eq!(step.run.recovery.task_layer_stint, started);
+		// A retry before the Step saved its recovery state must find the same open Stint.
+		step.run.recovery.task_layer_stint = None;
+		step.open_stint(outside, token).await.unwrap();
+		assert_eq!(step.run.recovery.task_layer_stint, started);
 		step.guard.as_ref().unwrap().release().await.unwrap();
 	}))
 	.await;

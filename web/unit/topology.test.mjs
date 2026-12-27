@@ -1593,3 +1593,81 @@ test("a queue shows an outage only for an outage", () => {
   );
   assert.equal(waitsOutOutage(undefined), false);
 });
+
+test("Task Plan explains failed work and keeps disclosed member outcomes separate from successful work", async () => {
+  const { renderTaskPlan } = await bundleForTest(import.meta.url, {
+    entryPoints: [new URL("./task-plan-render.tsx", import.meta.url).pathname],
+  });
+  const entry = {
+    task: {
+      id: "source",
+      deliverable: "Page transcription",
+      completion_criteria: "Check the original",
+      dependencies: [],
+    },
+    execution: "failed",
+    execution_reason: "The dispatcher ended while holding work.",
+    members: [
+      {
+        task_id: "reader",
+        agent: "reader@1",
+        status: "FAILED",
+        outcome_reason: "Missing <page> input",
+      },
+      {
+        task_id: "collector",
+        agent: "collector@1",
+        status: "CANCELLED",
+        outcome_reason: "Stopped after reader failure",
+      },
+      {
+        task_id: "other",
+        agent: "other@1",
+        status: "COMPLETED",
+        outcome_reason: "Successful sibling",
+      },
+    ],
+  };
+  const render = (source) =>
+    renderTaskPlan({
+      snapshot: {
+        plan: { revision: 1, entries: { source } },
+        proposals: [],
+        observations: [],
+        results: [],
+        playbooks: null,
+      },
+      canWrite: false,
+    });
+  const failed = render(entry);
+  assert.match(failed, /The dispatcher ended while holding work/);
+  assert.match(failed, /reader@1/);
+  assert.match(failed, /Missing &lt;page&gt; input/);
+  assert.match(failed, /Stopped after reader failure/);
+  assert.doesNotMatch(failed, /Successful sibling/);
+
+  const paused = render({
+    ...entry,
+    execution: "running",
+    execution_reason: undefined,
+    members: [
+      {
+        task_id: "reader",
+        agent: "reader@1",
+        status: "RUNNING",
+        intervention: { kind: "media_route" },
+      },
+    ],
+  });
+  assert.match(paused, /Open interventions.*media_route/);
+  assert.doesNotMatch(paused, /Missing|dispatcher ended/);
+
+  const stopped = render({
+    ...entry,
+    execution: "stopped",
+    members: undefined,
+    stop_reason: entry.execution_reason,
+  });
+  assert.equal(stopped.split(entry.execution_reason).length - 1, 1);
+  assert.doesNotMatch(stopped, /reader@1/);
+});
