@@ -7609,17 +7609,20 @@ async fn a_task_wait_bound_under_a_team_tools_name_still_waits(mut fixture: Fixt
 }
 
 #[rstest]
-#[case::return_deadline("work_return", "returned", false)]
-#[case::pass_before_deadline("pass", "passed", true)]
-#[case::ask_before_deadline("ask", "asked", true)]
-#[case::queue_deadline("queue_enqueue", "wave", false)]
-#[case::queue_early("queue_enqueue", "wave", true)]
+#[case::return_deadline("work_return", "returned", false, false)]
+#[case::pass_before_deadline("pass", "passed", true, false)]
+#[case::ask_before_deadline("ask", "asked", true, false)]
+#[case::queue_deadline("queue_enqueue", "wave", false, false)]
+#[case::queue_early("queue_enqueue", "wave", true, false)]
+#[case::correction("queue_enqueue", "wave", false, true)]
+#[case::correction_with_changes("queue_enqueue", "wave", true, true)]
 #[tokio::test]
 async fn team_wait_reports_the_committed_action_and_wake_reason(
 	mut fixture: Fixture,
 	#[case] name: &str,
 	#[case] status: &str,
 	#[case] early: bool,
+	#[case] correction: bool,
 ) {
 	let tool = Scripted::new(
 		ToolSpec {
@@ -7654,7 +7657,11 @@ async fn team_wait_reports_the_committed_action_and_wake_reason(
 		.unwrap()
 		.custom
 		.insert(name.into(), tool.clone());
-	respond(&mut fixture.run, vec![call("call-1", name, json!({}))]);
+	let mut calls = vec![call("call-1", name, json!({}))];
+	if correction {
+		calls.push(call("stale", "thread_message", json!({"content":"stale"})));
+	}
+	respond(&mut fixture.run, calls);
 	advance_sources(&mut fixture).await.unwrap();
 	assert!(fixture.run.recovery.team_wait);
 	let RunState::Waiting(wait) = &mut fixture.run.state else {
@@ -7680,27 +7687,52 @@ async fn team_wait_reports_the_committed_action_and_wake_reason(
 				outcome_reason: None,
 				duty_event: Some(json!({"kind":"event"})),
 			});
-	} else {
+	} else if !correction {
 		*wake_at = chrono::Utc::now() - chrono::Duration::seconds(1);
 	}
+	if correction {
+		fixture.backend.add_input("Please check the transcription.");
+	}
 	advance_sources(&mut fixture).await.unwrap();
+	if correction {
+		fixture.run = last_write(&fixture).1;
+		let saved = fixture.run.stored_pending().unwrap();
+		(fixture.run.state, fixture.run.recovery) =
+			aidash_domain::run_state::decode(fixture.run.phase(), saved).unwrap();
+	}
 	advance_sources(&mut fixture).await.unwrap();
+	if correction {
+		assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+		assert_eq!(count(&fixture, "invocation.start"), 1);
+		assert_eq!(fixture.backend.0.invocations.lock().unwrap().len(), 1);
+		assert!(
+			!fixture.run.context.events().any(
+				|event| matches!(event, ContextEvent::Tool { call, .. } if call.id == "stale")
+			)
+		);
+	}
+	let expected_reason = if correction {
+		"input"
+	} else if early {
+		"duty_event"
+	} else {
+		"ceiling"
+	};
 	let result = fixture
 		.run
 		.context
 		.events()
 		.find_map(|event| match event {
-			ContextEvent::Tool { call, result, .. } if call.name == name => Some(result),
+			ContextEvent::Tool { call, result, .. } if call.name == name && call.id == "call-1" => {
+				Some(result)
+			}
 			_ => None,
 		})
 		.expect("team result in model context");
 	assert_eq!(tool.invocations(), 1);
 	assert_eq!(result["status"], "done", "{result}");
 	let result = &result["data"];
-	assert_eq!(
-		result["reason"],
-		if early { "duty_event" } else { "ceiling" }
-	);
+	assert_eq!(result["reason"], expected_reason);
 	assert_eq!(
 		result["changes"].as_array().unwrap().len(),
 		usize::from(early)
@@ -7708,6 +7740,11 @@ async fn team_wait_reports_the_committed_action_and_wake_reason(
 	if name == "queue_enqueue" {
 		assert_eq!(result["wave"], json!(wave));
 		assert!(result.get("status").is_none());
+		if correction {
+			assert_eq!(result.as_object().unwrap().len(), 4);
+			assert_eq!(result["has_more"], false);
+			assert!(!result.to_string().contains("not for replay"));
+		}
 	} else {
 		assert_eq!(result["status"], status);
 	}
@@ -7716,6 +7753,10 @@ async fn team_wait_reports_the_committed_action_and_wake_reason(
 	}
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
+	if correction {
+		assert_eq!(count(&fixture, "invocation.start"), 1);
+		assert_eq!(tool.invocations(), 1);
+	}
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert_eq!(requests.len(), 1);
 	let body = requests[0].input_body();
@@ -7731,10 +7772,7 @@ async fn team_wait_reports_the_committed_action_and_wake_reason(
 	} else {
 		assert!(content.contains(status), "{content}");
 	}
-	assert!(
-		content.contains(if early { "duty_event" } else { "ceiling" }),
-		"{content}"
-	);
+	assert!(content.contains(expected_reason), "{content}");
 	assert!(!content.contains("not for replay"));
 }
 

@@ -57,6 +57,33 @@ fn core_operation<'a>(context: &'a Context, identity: &'a ToolIdentity) -> Optio
 	}
 }
 
+fn participant_receipt(result: &Value) -> Option<&Value> {
+	let receipt = Recorded::read(result)?.data()?;
+	(ToolContinuation::decode_wait_receipt(WaitReceipt::TeamAction, receipt).ok()?
+		== ToolContinuation::AwaitTeam(TeamWaitCause::Participant))
+	.then_some(receipt)
+}
+
+fn final_queue_wave(receipt: &Value) -> Option<Uuid> {
+	if !receipt.get("final")?.as_bool()? || receipt.get("queue")?.as_str()?.is_empty() {
+		return None;
+	}
+	let wave = Uuid::parse_str(receipt.get("wave")?.as_str()?).ok()?;
+	(!wave.is_nil()).then_some(wave)
+}
+
+fn cursor_invocation_key(run_id: Uuid, pending: &ToolCallState) -> String {
+	let key = format!("{run_id}:{}:{}", pending.response_epoch, pending.cursor);
+	let key = match pending.approval {
+		Some(approval) => format!("{key}:approval:{approval}"),
+		None => key,
+	};
+	match pending.connection.as_ref().map_or(0, |state| state.attempt) {
+		0 => key,
+		attempt => format!("{key}:connection:{attempt}"),
+	}
+}
+
 /// Preserve only the receipt field the submitter needs after a team wait.
 /// A wake reason alone attests neither to a handoff nor to a wave (ADR 0209).
 fn team_action_receipt(
@@ -69,23 +96,12 @@ fn team_action_receipt(
 	if invocation.status != "COMPLETED" || invocation.agent_refusal {
 		return None;
 	}
-	let receipt = Recorded::read(invocation.result.as_ref()?)?.data()?;
-	if ToolContinuation::decode_wait_receipt(WaitReceipt::TeamAction, receipt).ok()?
-		!= ToolContinuation::AwaitTeam(TeamWaitCause::Participant)
-	{
-		return None;
-	}
+	let receipt = participant_receipt(invocation.result.as_ref()?)?;
 	if name == "builtin:queue_enqueue" {
-		if !receipt.get("final")?.as_bool()?
-			|| receipt.get("queue")?.as_str()?.is_empty()
-			|| invocation.unexecuted
-			|| invocation.retrying
-			|| invocation.uncertain_reason.is_some()
-		{
+		if invocation.unexecuted || invocation.retrying || invocation.uncertain_reason.is_some() {
 			return None;
 		}
-		let wave = Uuid::parse_str(receipt.get("wave")?.as_str()?).ok()?;
-		return (!wave.is_nil()).then(|| ("wave", json!(wave)));
+		return final_queue_wave(receipt).map(|wave| ("wave", json!(wave)));
 	}
 	let status = receipt.get("status")?.as_str()?;
 	match (name.as_str(), status) {
@@ -4235,18 +4251,33 @@ impl<'a> Executor<'a> {
 					// answered first: the response is discarded, but the decision is not.
 					let mut context = run.context.clone();
 					let pending = run.state.tool()?;
-					// Preserve every page whose cursor was advanced before this correction.
-					if let Some(call) = pending.response.tool_calls.get(pending.cursor)
+					// A final enqueue was already committed before the wait. Read its
+					// original receipt without admitting any call from the stale turn.
+					let current = pending.response.tool_calls.get(pending.cursor);
+					let wave = if let Some(call) = current
+						&& call.name == "queue_enqueue"
+						&& pending.wait_result.as_ref().is_some_and(|wake| wake.get("reason").is_some())
+					{
+						let key = cursor_invocation_key(run.id, pending);
+						store.completed_invocation(run, token, &key, &call.name, &call.arguments)
+							.await?.as_ref().and_then(participant_receipt).and_then(final_queue_wave)
+					} else {
+						None
+					};
+					// Preserve every page whose cursor advanced, even without a wave.
+					if let Some(call) = current
 						&& let Some(wake) = &pending.wait_result
 						&& wake.get("reason").is_some()
-						&& wake["changes"].as_array().is_some_and(|changes| !changes.is_empty())
+						&& (wave.is_some() || wake["changes"].as_array().is_some_and(|changes| !changes.is_empty()))
 					{
-						let page = AgentResult::Done {
-							data: json!({
-								"reason":wake["reason"], "changes":wake["changes"],
-								"has_more":wake["has_more"].as_bool().unwrap_or(false)
-							}),
-						};
+						let mut data = json!({
+							"reason":wake["reason"], "changes":wake["changes"],
+							"has_more":wake["has_more"].as_bool().unwrap_or(false)
+						});
+						if let Some(wave) = wave {
+							data["wave"] = json!(wave);
+						}
+						let page = AgentResult::Done { data };
 						context.push(ContextEvent::tool(call.clone(), boundary::sealed(page, false, boundary::waited(run))?));
 					// The operation was admitted before the correction. Its poll
 					// already ran under the Run's authority. Keep that outcome at
@@ -4937,14 +4968,7 @@ impl<'a> Executor<'a> {
 				// The invocation key of this call. A call resumed after an approval raised inside it
 				// runs under its own key, so the recorded `approval_required` result never replays.
 				let call_key = format!("{}:{}:{}", run.id, run.state.tool()?.response_epoch, cursor);
-				let key = match run.state.tool()?.approval {
-					Some(approval) => format!("{call_key}:approval:{approval}"),
-					None => call_key.clone(),
-				};
-				let key = match run.state.tool()?.connection.as_ref().map_or(0, |state|state.attempt) {
-					0 => key,
-					attempt => format!("{key}:connection:{attempt}"),
-				};
+				let key = cursor_invocation_key(run.id, run.state.tool()?);
 				// Read before this attempt journals anything.
 				let at = At {
 					cursor,
@@ -6474,17 +6498,7 @@ fn deliver_declined_calls(run: &mut Run, context: &mut Context) -> Result<()> {
 	let pending = run.state.tool()?;
 	let cursor = pending.cursor;
 	let epoch = pending.response_epoch;
-	let cursor_key = {
-		let call_key = format!("{}:{epoch}:{cursor}", run.id);
-		let key = match pending.approval {
-			Some(approval) => format!("{call_key}:approval:{approval}"),
-			None => call_key,
-		};
-		match pending.connection.as_ref().map_or(0, |state| state.attempt) {
-			0 => key,
-			attempt => format!("{key}:connection:{attempt}"),
-		}
-	};
+	let cursor_key = cursor_invocation_key(run.id, pending);
 	let calls = pending.response.tool_calls.clone();
 	for (index, call) in calls.into_iter().enumerate().skip(cursor) {
 		let key = if index == cursor {
