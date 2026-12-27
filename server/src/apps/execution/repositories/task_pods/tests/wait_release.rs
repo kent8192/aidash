@@ -1399,6 +1399,90 @@ async fn idle_volume_survives_pod_exit_until_storage_pressure_requests_a_checkpo
 	assert_eq!(rows.checkpoints.last().unwrap().state, "pending");
 	assert_eq!(rows.pod.unwrap().storage_bytes, pod.storage_bytes);
 	tx.commit().await.unwrap();
+	assert!(rig.place_task(requester.id).await.is_none());
+	verify_terminal_stow(&rig, &placed, requester.id, pod.storage_bytes).await;
+}
+
+/// Exercise the checkpoint and volume-gone answers on separate outbox passes,
+/// then read the archive named by the holder's next EnsurePod command.
+async fn verify_terminal_stow(rig: &Rig, placed: &TaskPlacement, requester: Uuid, reserved: i64) {
+	use super::super::{outbox, snapshot};
+	use crate::apps::execution::models::task_pods::TaskLayerCommand;
+	use aidash_domain::scratch::lifecycle::Command;
+	use sha2::{Digest as _, Sha256};
+
+	let layer = placed.layer_id;
+	let holder = placed.fence.task_id;
+	let canary = b"preserved";
+	let expected =
+		Digest::from_bytes(Sha256::digest(tar(&[("work/shared/source.txt", canary)])).into());
+	// The fixture Runner streams its nonempty upper to the real blob store.
+	outbox::run_layer_now(&rig.store, layer).await.unwrap();
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let saved = lifecycle::load(&mut tx, layer).await.unwrap().unwrap();
+	let checkpoint = saved.checkpoints.last().unwrap();
+	assert_eq!(checkpoint.state, "saved");
+	assert_eq!(checkpoint.digest, Some(expected.to_string()));
+	assert_eq!(saved.layer.state, "releasing");
+	assert!(saved.layer.has_volume);
+	assert_eq!(saved.pod.unwrap().storage_bytes, reserved);
+	tx.commit().await.unwrap();
+	assert!(rig.place_task(requester).await.is_none());
+
+	outbox::run_layer_now(&rig.store, layer).await.unwrap();
+	let stowed = rig.layer(holder).await;
+	assert_eq!(stowed.state, "stowed");
+	assert!(!stowed.has_volume);
+	assert_eq!(stowed.restore, Some(expected.to_string()));
+	assert!(
+		rig.runner
+			.lock()
+			.unwrap()
+			.calls
+			.iter()
+			.any(|path| path.ends_with("/layer/release"))
+	);
+	let next = rig.place_task(requester).await.expect("the volume is gone");
+	rig.start_pod(&next).await;
+	rig.finish_stow(requester).await;
+
+	let resumed = rig
+		.place_task(holder)
+		.await
+		.expect("resume the stowed holder");
+	assert_eq!(resumed.layer_id, layer);
+	assert!(resumed.fence.pod_generation > placed.fence.pod_generation);
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let commands = TaskLayerCommand::objects()
+		.filter(TaskLayerCommand::field_layer_id().eq(Some(layer)))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let restore = commands
+		.into_iter()
+		.find_map(
+			|row| match serde_json::from_value::<Command>(row.command.0).unwrap() {
+				Command::EnsurePod {
+					pod_generation,
+					restore: Some(digest),
+					fresh: false,
+					..
+				} if pod_generation == resumed.fence.pod_generation => Some(digest.parse::<Digest>().unwrap()),
+				_ => None,
+			},
+		)
+		.expect("the new Pod must restore the saved upper");
+	assert_eq!(restore, expected);
+	let blobs = rig.store.capabilities.blob_store().await.unwrap();
+	let spool = snapshot::spool_verified_blob(blobs.as_ref(), "acme", restore)
+		.await
+		.unwrap();
+	let entries = spool.members().await.unwrap();
+	let snapshot::Entry::File { offset, size } = entries["work/shared/source.txt"].entry else {
+		panic!("the saved file must survive the restore");
+	};
+	assert_eq!(spool.read(offset, size).await.unwrap().as_slice(), canary);
 }
 
 #[rstest::rstest]
