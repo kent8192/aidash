@@ -27,6 +27,8 @@ pub struct Journal {
 pub struct File {
 	pub run: Uuid,
 	pub path: String,
+	pub node: Option<String>,
+	pub expected_digest: Option<String>,
 	pub version: i64,
 	#[serde(default)]
 	pub offset: u64,
@@ -74,8 +76,15 @@ impl Query {
 			}
 			"file_read" => {
 				let f = File::deserialize(&call.arguments).ok()?;
-				(f.version > 0 && !f.path.is_empty() && (1..=65536).contains(&f.max_bytes))
-					.then_some(Self::File(f))
+				(f.version > 0
+					&& !f.path.trim_matches('/').is_empty()
+					&& (1..=65536).contains(&f.max_bytes)
+					&& match (&f.node, &f.expected_digest) {
+						(None, None) => true,
+						(Some(node), Some(digest)) => !node.is_empty() && !digest.is_empty(),
+						_ => false,
+					})
+				.then_some(Self::File(f))
 			}
 			_ => None,
 		}
@@ -158,7 +167,20 @@ pub fn journal(
 				if is_read {
 					reads.record(call, result)
 				}
-				json!({"tool":call.name,"result":aidash_domain::agent_result::payload(result)})
+				let payload = aidash_domain::agent_result::payload(result);
+				let display =
+					if is_read && payload["content"].as_str().is_some_and(|s| s.len() > 4096) {
+						// Account for bytes before folding the value. A full book-sized
+						// Journal slice should not itself exhaust the judge's context.
+						aidash_domain::projection::tool_results::compact_marker(
+							entry.seq,
+							"file_read",
+							payload,
+						)
+					} else {
+						payload.clone()
+					};
+				json!({"tool":call.name,"result":display})
 			}
 			_ => continue,
 		};
@@ -214,8 +236,8 @@ pub fn equip(
         parameters:json!({"type":"object","properties":{"run":{"type":"string"},"suite":{"type":"string","enum":["cargo","unittest"]}},"required":["run","suite"],"additionalProperties":false})},
         ToolSpec{name:"journal_read".into(),description:"Inspect up to 128 authorized journal records from one eligible Run, including retrieval intervals. Both endpoints inclusive.".into(),
         parameters:json!({"type":"object","properties":{"run":{"type":"string"},"from":{"type":"integer","minimum":1},"through":{"type":"integer","minimum":1}},"required":["run","from","through"],"additionalProperties":false})},
-        ToolSpec{name:"file_read".into(),description:"Inspect a published Drive Deliverable from one eligible Run at its exact published version. Returns UTF-8 bytes, including JSON.".into(),
-        parameters:json!({"type":"object","properties":{"run":{"type":"string"},"path":{"type":"string"},"version":{"type":"integer"},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":65536}},"required":["run","path","version","max_bytes"],"additionalProperties":false})},
+        ToolSpec{name:"file_read".into(),description:"Inspect published JSON or text at its exact version. For a pinned input also supply node and expected_digest from that Run’s retrieval record. Your read is independent of the submitter’s.".into(),
+        parameters:json!({"type":"object","properties":{"run":{"type":"string"},"path":{"type":"string"},"node":{"type":"string"},"expected_digest":{"type":"string"},"version":{"type":"integer"},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":65536}},"required":["run","path","version","max_bytes"],"additionalProperties":false})},
     ];
 	let (dispatches, ms) = state.remaining();
 	let ModelContext::Native(native) = &mut request.context else {
@@ -305,6 +327,7 @@ pub fn feedback(mut judgment: Judgment, state: &Investigation) -> Judgment {
 		// Participant's Run or Drive id still requires current authority.
 		let location = match o.operation.as_str() {
 			"journal_read" => "Journal range",
+			"file_read" if o.result["input"] == true => "pinned input range",
 			"file_read" => "published file range",
 			"rerun_tests" => "isolated test suite",
 			_ => "evidence",
@@ -357,6 +380,20 @@ mod tests {
 			&state,
 		);
 		assert!(!injected.reason.contains("synthetic-secret"));
+	}
+
+	#[test]
+	fn input_lookups_need_a_complete_pin() {
+		let mut call = ToolCall {
+			id: "source".into(),
+			name: "file_read".into(),
+			arguments: json!({"run":Uuid::new_v4(),"node":"fixture","path":"input","version":7,"max_bytes":1024}),
+		};
+		assert!(Query::parse(&call).is_none());
+		call.arguments["expected_digest"] = json!("abc");
+		assert!(matches!(Query::parse(&call), Some(Query::File(_))));
+		call.arguments["version"] = json!(0);
+		assert!(Query::parse(&call).is_none());
 	}
 
 	#[test]

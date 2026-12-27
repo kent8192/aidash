@@ -845,6 +845,73 @@ mod tests;
 
 use aidash_application::ports::execution::investigation::File as JudgeFile;
 
+/// A source lookup must match both an observed input version and a real
+/// Drive entry in this Run's Read set. Neither a guessed digest nor a sibling
+/// Participant's observation authorizes another version.
+async fn input_target(
+	access: &mut Access,
+	store: &Store,
+	run: &Run,
+	file: &JudgeFile,
+	node: &str,
+	digest: &str,
+) -> Result<Option<(Uuid, String, u64)>> {
+	let Ok(node) = store.deployment.parse_tool_node(node) else {
+		return Ok(None);
+	};
+	let (drive, grant) = drives::repository::drive(access, &node, false).await?;
+	let path = file.path.trim_matches('/');
+	if file.version > drive.head || !grant.authority().reads(drive.closed, path) {
+		return Ok(None);
+	}
+	let entry = |column: &str| (Alias::new("drive_entries"), Alias::new(column));
+	let read = |column: &str| (Alias::new("drive_run_reads"), Alias::new(column));
+	let pin = |column: &str| (Alias::new("drive_read_dependencies"), Alias::new(column));
+	let sql = Query::select()
+		.columns([entry("id"), entry("size")])
+		.from("drive_entries")
+		.inner_join(
+			"drive_run_reads",
+			Condition::all()
+				.add(Expr::col(read("entry_id")).equals(entry("id")))
+				.add(Expr::col(read("tenant")).equals(entry("tenant"))),
+		)
+		.inner_join(
+			"drive_read_dependencies",
+			Condition::all()
+				.add(Expr::col(pin("tenant")).equals(entry("tenant")))
+				.add(Expr::col(pin("drive_id")).equals(entry("drive_id")))
+				.add(Expr::col(pin("run_id")).equals(read("run_id")))
+				.add(Expr::col(pin("path")).equals(entry("path"))),
+		)
+		.and_where(Expr::col(entry("tenant")).eq(grant.tenant))
+		.and_where(Expr::col(entry("drive_id")).eq(drive.id))
+		.and_where(Expr::col(entry("path")).eq(path.to_owned()))
+		.and_where(Expr::col(entry("digest")).eq(digest.to_owned()))
+		.and_where(Expr::col(read("run_id")).eq(run.id))
+		.and_where(Expr::col(pin("version")).eq(file.version))
+		.and_where(Expr::col(pin("prefix")).eq(false))
+		.and_where(Expr::col(entry("added_in_version")).lte(file.version))
+		.cond_where(
+			Condition::any()
+				.add(Expr::col(entry("removed_in_version")).is_null())
+				.add(Expr::col(entry("removed_in_version")).gt(file.version)),
+		)
+		.limit(2)
+		.to_string(PostgresQueryBuilder);
+	let entries = crate::database::native::query(&sql)
+		.fetch_all(&mut **access.tx)
+		.await?;
+	let [row] = entries.as_slice() else {
+		return Ok(None);
+	};
+	Ok(Some((
+		row.try_get("id")?,
+		digest.to_owned(),
+		u64::try_from(row.try_get::<i64>("size")?).map_err(|_| Error::ContextOverflow)?,
+	)))
+}
+
 /// Resolve an exact publication under the judge and producing Run separately.
 /// Never invoke the worker tool: it would record a read by the submitter.
 async fn judge_target(
@@ -871,6 +938,13 @@ async fn judge_target(
 	}
 	crate::authorization::execution::invoke_run_tool(access, run, "file_read").await?;
 	crate::authorization::execution::recheck_run_tool(access, store, run, "file_read").await?;
+	if let (Some(node), Some(digest)) = (&file.node, &file.expected_digest) {
+		let target = input_target(access, store, run, file, node, digest).await?;
+		if let Some((entry, _, _)) = &target {
+			verify_judge_target(access, store, run, *entry).await?;
+		}
+		return Ok(target);
+	}
 	let entries = Alias::new("drive_entries");
 	let versions = Alias::new("drive_versions");
 	let sql = Query::select()
@@ -895,7 +969,10 @@ async fn judge_target(
 		.and_where(
 			Expr::col((entries.clone(), Alias::new("tenant"))).eq(access.identity.tenant.clone()),
 		)
-		.and_where(Expr::col((entries.clone(), Alias::new("path"))).eq(file.path.clone()))
+		.and_where(
+			Expr::col((entries.clone(), Alias::new("path")))
+				.eq(file.path.trim_matches('/').to_owned()),
+		)
 		.and_where(Expr::col((versions.clone(), Alias::new("version"))).eq(file.version))
 		.and_where(Expr::col((versions.clone(), Alias::new("task_id"))).eq(run.task_id))
 		.and_where(Expr::col((versions, Alias::new("run_id"))).eq(run.id))
@@ -1037,16 +1114,24 @@ pub(crate) async fn judge_file(
 	file: &JudgeFile,
 ) -> Result<Option<(Uuid, Value)>> {
 	async fn plan(
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		judge: &Run,
 		run: &Run,
 		file: &JudgeFile,
 	) -> Result<Option<(Uuid, String, u64)>> {
-		let mut access = required_access_for_run(store, &judge.metadata(), true).await?;
-		let result = judge_target(&mut access, store, run, file).await;
-		access.finish(result).await
+		let metadata = judge.metadata();
+		Access::scoped_with_setup(
+			outside,
+			async || crate::authorization::execution::access_for_run(store, &metadata, true),
+			async |access| judge_target(access, store, run, file).await,
+		)
+		.await?
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed,
+		))
 	}
-	let Some((id, digest, size)) = plan(store, judge, run, file).await? else {
+	let Some((id, digest, size)) = plan(outside, store, judge, run, file).await? else {
 		return Ok(None);
 	};
 	if file.offset > size {
@@ -1057,27 +1142,39 @@ pub(crate) async fn judge_file(
 		aidash_domain::ForbiddenReason::WrongScope,
 	))?;
 	let mut blob = super::stored_files::StoredBlob::new(tenant.as_str(), &digest, size);
+	let start = file.offset.saturating_sub(3);
 	let end = file
 		.offset
-		.saturating_add(u64::from(file.max_bytes))
+		.saturating_add(u64::from(file.max_bytes) + 3)
 		.min(size);
-	let Some(bytes) = blob.read(store, outside, file.offset..end).await? else {
+	let Some(bytes) = blob.read(store, outside, start..end).await? else {
 		return Ok(None);
 	};
-	if plan(store, judge, run, file).await? != Some((id, digest.clone(), size)) {
+	if plan(outside, store, judge, run, file).await? != Some((id, digest.clone(), size)) {
 		return Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::ReadRecheckFailed,
 		));
 	}
-	let text = match std::str::from_utf8(&bytes) {
-		Ok(text) => text,
-		Err(e) if e.error_len().is_none() && end < size => {
-			std::str::from_utf8(&bytes[..e.valid_up_to()]).map_err(|_| Error::ContextOverflow)?
-		}
-		Err(_) => return Ok(None),
+	let (offset, text) = if file.offset == size {
+		(size, "")
+	} else {
+		let Ok((adjustment, text)) = drives::tools::drive_text_range(
+			&bytes,
+			(file.offset - start) as usize,
+			file.max_bytes as usize,
+			end == size,
+		) else {
+			return Ok(None);
+		};
+		(start + adjustment as u64, text)
 	};
+	let next = offset + text.len() as u64;
 	Ok(Some((
 		id,
-		serde_json::json!({"observer":"judge","version":file.version,"digest":digest,"offset":file.offset,"size":size,"next_offset":file.offset+text.len() as u64,"content":text}),
+		serde_json::json!({
+			"observer":"judge","input":file.node.is_some(),"version":file.version,
+			"digest":digest,"offset":offset,"size":size,"bytes":text.len(),
+			"next_offset":(next<size).then_some(next),"content":text
+		}),
 	)))
 }

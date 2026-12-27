@@ -535,7 +535,7 @@ pub(crate) async fn seat_file(
 }
 
 /// Return the effective start relative to the fetched window and a complete UTF-8 slice.
-fn drive_text_range(
+pub(crate) fn drive_text_range(
 	bytes: &[u8],
 	requested: usize,
 	limit: usize,
