@@ -1189,10 +1189,9 @@ impl WorkerAuthority {
 		let mut call = if let Some(step) = step {
 			step.call(outside).await?
 		} else {
-			let access =
-				crate::authorization::peer::admission::card_replay_lease(outside, f, run)
-					.await?
-					.detach();
+			let access = crate::authorization::peer::admission::card_replay_lease(outside, f, run)
+				.await?
+				.detach();
 			replay = Self::new(
 				f.store.clone(),
 				run.clone(),
