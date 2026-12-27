@@ -1252,7 +1252,26 @@ async fn a_pod_capacity_return_requeues_the_item_with_a_fresh_child(
 	assert_eq!(n(&retried, "running"), 1, "{retried}");
 	assert_ne!(child_of(&retried, "i01"), old_task);
 	assert_ne!(item_runs(&s, &retried).await["i01"].task_id, old_worker);
-	settled(&s, 1).await;
+	// The replacement may commit before its immediate dispatch times out.
+	// Drive the server's periodic evaluator too, but only after observing the
+	// capacity return and the new Task so it cannot mask early readmission.
+	let done = work_queue_items::tick_until_card(&s, "replacement completed", 400, |card| {
+		n(work_queue_items::queue_summary(card, QUEUE), "completed") == 1
+	})
+	.await;
+	let history = work_queue_items::item_record(&done, QUEUE, "i01")["history"]
+		.as_array()
+		.unwrap();
+	for (operation, expected) in [("capacity_return", 1), ("start", 2), ("host_return", 1)] {
+		assert_eq!(
+			history
+				.iter()
+				.filter(|event| event["operation"] == operation)
+				.count(),
+			expected,
+			"{operation} in {done}"
+		);
+	}
 }
 
 #[rstest::rstest]

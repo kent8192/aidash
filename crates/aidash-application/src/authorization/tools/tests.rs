@@ -1068,18 +1068,17 @@ async fn missing_core_capability_is_denied_after_the_invoke_check(
 	);
 }
 #[rstest]
-#[case::list("skill_list",json!({}))]
-#[case::load("skill_load",json!({}))]
-#[case::read_id("skill_read",json!({"skill_id":null}))]
+#[case::read("skill_asset_read", json!({"alias":"skill"}))]
 #[tokio::test]
-async fn core_skill_operations_use_the_skill_flag_even_for_a_null_skill_id(
-	repository: Repository,
+async fn core_skill_operations_use_the_skill_flag_even_for_a_minimal_input(
+	mut repository: Repository,
 	run: RunMetadata,
 	mut agent: AgentConfig,
 	#[case] name: &str,
 	#[case] arguments: Value,
 ) {
 	agent.core_capabilities.skills = true;
+	asset_snapshot(&mut repository, &run);
 	authorize(&repository, &run, &agent, &call(name, arguments))
 		.await
 		.unwrap();
@@ -1633,80 +1632,6 @@ async fn remote_execution_names_home_resources_for_forwarded_tools(
 		Ok(())
 	));
 }
-#[rstest]
-#[tokio::test]
-async fn a_configured_registry_skill_uses_catalog_authority_without_a_core_flag(
-	mut repository: Repository,
-	run: RunMetadata,
-	agent: AgentConfig,
-) {
-	repository.catalog.kind = "skill".into();
-	authorize(
-		&repository,
-		&run,
-		&agent,
-		&call("skill_read", json!({"skill":reference()})),
-	)
-	.await
-	.unwrap();
-	assert_eq!(
-		repository.calls(),
-		vec![
-			"lease",
-			"require:builtin:skill_read:tool.invoke",
-			"catalog:configured:skill.use",
-			"release"
-		]
-	);
-}
-#[rstest]
-#[case::not_configured(true)]
-#[case::wrong_kind(false)]
-#[tokio::test]
-async fn registry_skill_requires_both_configuration_and_a_skill_entry(
-	mut repository: Repository,
-	run: RunMetadata,
-	mut agent: AgentConfig,
-	#[case] not_configured: bool,
-) {
-	if not_configured {
-		agent.skills.clear();
-	} else {
-		repository.catalog.kind = "tool".into();
-	}
-	assert!(matches!(
-		authorize(
-			&repository,
-			&run,
-			&agent,
-			&call("skill_read", json!({"skill":reference()}))
-		)
-		.await,
-		Err(Error::Invalid(_))
-	));
-	assert_eq!(
-		repository
-			.calls()
-			.iter()
-			.filter(|name| name.starts_with("catalog:"))
-			.count(),
-		usize::from(!not_configured)
-	);
-}
-#[rstest]
-#[tokio::test]
-async fn malformed_registry_skill_keeps_the_original_invalid_json_message(
-	repository: Repository,
-	run: RunMetadata,
-	agent: AgentConfig,
-) {
-	let expected = serde_json::from_value::<EntityRef>(Value::Null)
-		.unwrap_err()
-		.to_string();
-	assert!(
-		matches!(authorize(&repository,&run,&agent,&call("skill_read",json!({"skill":null}))).await,Err(Error::Invalid(ref message)) if message==&expected)
-	);
-}
 /// A deferred snapshot binding the configured Registry Skill; returns its alias.
 fn asset_snapshot(repository: &mut Repository, run: &RunMetadata) -> String {
 	let node = run.home_node.as_str();
@@ -1947,7 +1872,7 @@ async fn filter_keeps_remote_candidates_before_lease_failure_and_does_not_refres
 		("task_create".into(), 2),
 		("task_delegate".into(), 3),
 		("plugin_bad".into(), 4),
-		("skill_read".into(), 5),
+		("skill_asset_read".into(), 5),
 		("human_request".into(), 6),
 	]);
 	assert_fault(
@@ -1961,7 +1886,7 @@ async fn filter_keeps_remote_candidates_before_lease_failure_and_does_not_refres
 			("task_create".into(), 2),
 			("task_delegate".into(), 3),
 			("plugin_bad".into(), 4),
-			("skill_read".into(), 5),
+			("skill_asset_read".into(), 5),
 			("human_request".into(), 6),
 		])
 	);
@@ -2954,9 +2879,7 @@ async fn conducted_participant_skill_support_requires_bound_skills(
 	mut agent: AgentConfig,
 ) {
 	use aidash_domain::registry::Entry;
-	use aidash_domain::registry::bindings::{
-		EXPOSURE_TOOLS, ResolvedBinding, SKILL_ASSET_READ, SKILL_TOOLS,
-	};
+	use aidash_domain::registry::bindings::{EXPOSURE_TOOLS, ResolvedBinding, SKILL_ASSET_READ};
 
 	repository.conducted = true;
 	repository.subnode_allowance = Some(aidash_domain::subnodes::Allowance::default());
@@ -2965,12 +2888,7 @@ async fn conducted_participant_skill_support_requires_bound_skills(
 	repository.snapshot = Some(empty_snapshot.clone());
 
 	// Without any bound Skill, plugin Skill, or skill root, skill support tools are refused.
-	for name in SKILL_TOOLS
-		.iter()
-		.chain(EXPOSURE_TOOLS)
-		.copied()
-		.chain([SKILL_ASSET_READ])
-	{
+	for name in EXPOSURE_TOOLS.iter().copied().chain([SKILL_ASSET_READ]) {
 		assert!(
 			matches!(
 				authorize(&repository, &run, &agent, &call(name, json!({}))).await,
@@ -3012,16 +2930,8 @@ async fn conducted_participant_skill_support_requires_bound_skills(
 		excluded_reason: None,
 	});
 	repository.snapshot = Some(with_skill);
-	for name in SKILL_TOOLS
-		.iter()
-		.chain(EXPOSURE_TOOLS)
-		.copied()
-		.chain([SKILL_ASSET_READ])
-	{
-		// A legacy skill read names no skill_id, and an asset read needs the
-		// alias a Discoverable capability would supply.
+	for name in EXPOSURE_TOOLS.iter().copied().chain([SKILL_ASSET_READ]) {
 		let arguments = match name {
-			"skill_read" => json!({"skill_id": null}),
 			SKILL_ASSET_READ => json!({"alias": "skill-creator"}),
 			_ => json!({}),
 		};

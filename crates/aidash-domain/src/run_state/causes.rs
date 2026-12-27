@@ -270,6 +270,9 @@ impl RunCauses {
 				WaitingState::Human { .. } | WaitingState::Reconciliation { .. } => {
 					(WaitKind::Person, "Waiting for an answer")
 				}
+				WaitingState::CompletionReview { .. } => {
+					(WaitKind::Person, "Waiting for completion review")
+				}
 				WaitingState::Approval { .. } => (WaitKind::Person, "Waiting for approval"),
 				WaitingState::Timer { .. } => (WaitKind::Service, "Waiting for a timer"),
 				WaitingState::ExternalAgentAllowance { .. }

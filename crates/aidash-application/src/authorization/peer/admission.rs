@@ -355,7 +355,7 @@ pub async fn verify<R: PeerAdmissionRepository>(
 pub fn worker_lease_error(description: &Description, error: Error) -> Error {
 	if matches!(
 		&error,
-		Error::NodeUnreachable { .. } | Error::ProjectionRetired(_)
+		Error::NodeUnreachable { .. } | Error::ProjectionRetired(_) | Error::ExposureRetired(_)
 	) {
 		return error;
 	}
@@ -449,7 +449,11 @@ pub async fn worker_lease<R: PeerAdmissionRepository>(
 	let (mut scope, description, corpus_digest) =
 		match described_lease(outside, repository, &stored.node, &run.home_node, grant).await {
 			Ok(value) => value,
-			Err(error @ (Error::NodeUnreachable { .. } | Error::ProjectionRetired(_))) => {
+			Err(
+				error @ (Error::NodeUnreachable { .. }
+				| Error::ProjectionRetired(_)
+				| Error::ExposureRetired(_)),
+			) => {
 				return Err(error);
 			}
 			Err(error) => {

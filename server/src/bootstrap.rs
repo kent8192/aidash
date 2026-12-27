@@ -2050,11 +2050,6 @@ impl aidash_application::ports::registry::CoreToolCatalog for NativeCoreToolCata
 	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {
 		crate::capabilities::tools::pre_scratch_specifications()
 	}
-	fn digest_skill_specifications(
-		&self,
-	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {
-		crate::capabilities::tools::digest_skill_specifications()
-	}
 
 	fn specifications(
 		&self,
@@ -3182,13 +3177,6 @@ pub(crate) fn capability_configuration_scope<'a>(
 	access: &'a mut crate::authorization::access::Access,
 ) -> crate::apps::execution::repositories::configuration::Scope<'a> {
 	crate::apps::execution::repositories::configuration::Scope { store, access }
-}
-
-pub(crate) fn skill_headroom<'a>(
-	store: &'a Store,
-	outside: &'a mut aidash_application::OutsideTx,
-) -> crate::apps::execution::repositories::skills::Headroom<'a> {
-	crate::apps::execution::repositories::skills::Headroom { store, outside }
 }
 
 pub(crate) fn semantic_journal_repository(

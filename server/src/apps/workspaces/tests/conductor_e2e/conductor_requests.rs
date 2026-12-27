@@ -834,8 +834,17 @@ async fn a_rejected_plan_proposal_wakes_its_proposer_with_the_reason(
 	let mut script = Script::team(&["w", "h"]);
 	script.conductor = plan_opening(&plan(0, [plan_task("check", pair("w", "h"))]));
 	let mut seen = Seen::default();
+	let mut reject_loaded = false;
+	let mut pending_reject: Option<String> = None;
 	let mut retry: Option<String> = None;
 	script.brain = Some(Box::new(move |text: &str| {
+		if let Some(proposal) = pending_reject.take() {
+			retry = Some(proposal.clone());
+			return call(
+				"task_plan_reject",
+				json!({"proposal":proposal,"reason":"  "}),
+			);
+		}
 		if let Some(proposal) = retry.take() {
 			return call(
 				"task_plan_reject",
@@ -843,6 +852,11 @@ async fn a_rejected_plan_proposal_wakes_its_proposer_with_the_reason(
 			);
 		}
 		match seen.next(text).and_then(|notice| notice.proposal) {
+			Some(proposal) if !reject_loaded => {
+				reject_loaded = true;
+				pending_reject = Some(proposal);
+				call("capability_load", json!({"alias": "task_plan_reject"}))
+			}
 			Some(proposal) => {
 				retry = Some(proposal.clone());
 				call(
@@ -2909,9 +2923,21 @@ async fn an_unassigned_team_backs_no_wait_but_a_duty_watch_does(
 	// The Conductor holds on the person until the test names a Duty to watch.
 	let watch: Arc<Mutex<Option<Value>>> = Arc::default();
 	let next = watch.clone();
-	script.brain = Some(Box::new(move |_: &str| match next.lock().unwrap().take() {
-		Some(arguments) => call("task_plan_observe", arguments),
-		None => ask_person(HOLD),
+	let mut observe_loaded = false;
+	let mut pending_observe: Option<Value> = None;
+	script.brain = Some(Box::new(move |_: &str| {
+		if let Some(arguments) = pending_observe.take() {
+			return call("task_plan_observe", arguments);
+		}
+		match next.lock().unwrap().take() {
+			Some(arguments) if !observe_loaded => {
+				observe_loaded = true;
+				pending_observe = Some(arguments);
+				call("capability_load", json!({"alias": "task_plan_observe"}))
+			}
+			Some(arguments) => call("task_plan_observe", arguments),
+			None => ask_person(HOLD),
+		}
 	}));
 	let (s, shared) = open(&fixture, script).await;
 	until_holding(&s).await;

@@ -582,9 +582,9 @@ impl ExecutionEnvironment for HarnessBackend {
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
-		_: TaskStatus,
-	) -> Result<()> {
-		Ok(())
+		status: TaskStatus,
+	) -> Result<TaskStatus> {
+		Ok(status)
 	}
 	async fn wait_for_inference_interruption(
 		&self,

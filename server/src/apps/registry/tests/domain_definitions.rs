@@ -197,18 +197,7 @@ async fn definition_rules_name_their_refusal_and_store_nothing(
 			"duplicate Binding target",
 		),
 		(
-			agent_config(
-				Some({
-					let mut binding = tool_binding("aidash.workspace_read", "1.1.0");
-					binding["exposure"] = json!("eager");
-					binding
-				}),
-				json!([]),
-			),
-			"Binding exposure requires the deferred@1 policy",
-		),
-		(
-			agent_config(Some(skill_binding()), json!(["skill_read"])),
+			agent_config(Some(skill_binding()), json!(["skill_asset_read"])),
 			"bound Skills require Skill support tools",
 		),
 		(

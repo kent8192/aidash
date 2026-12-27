@@ -113,14 +113,6 @@ impl PromptSources for Context<'_> {
 			&self.execution(&mut outside, run.id).await?,
 		))
 	}
-	async fn pinned_headroom(&self, run: Uuid) -> Result<usize> {
-		let mut outside = self.outside.lock().await;
-		aidash_application::capabilities::skills::context_headroom_reserve(
-			&mut crate::bootstrap::skill_headroom(&self.federation.store, &mut outside),
-			run,
-		)
-		.await
-	}
 }
 
 /// The same reads on a transaction the caller keeps open. The receiving Run
@@ -175,13 +167,5 @@ impl PromptSources for Borrowed<'_> {
 	}
 	async fn standing_instructions(&self, _: &RunMetadata) -> Result<StandingInstructions> {
 		Ok(pinned_instructions(self.run))
-	}
-	async fn pinned_headroom(&self, run: Uuid) -> Result<usize> {
-		let mut tx = self.tx.lock().await;
-		aidash_application::capabilities::skills::context_headroom_reserve(
-			&mut crate::apps::execution::repositories::skills::BorrowedHeadroom(&mut **tx),
-			run,
-		)
-		.await
 	}
 }

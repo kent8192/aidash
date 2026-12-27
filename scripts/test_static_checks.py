@@ -4655,7 +4655,7 @@ class SettlementSourceTests(unittest.TestCase):
 
 
 class RegistryPolicyTests(unittest.TestCase):
-    TOOLS = '"thread_observe",\n  "skill_list",\n  "skill_load",\n  "skill_read",\n'
+    TOOLS = '"thread_observe",\n  "skill_asset_read",\n'
     FILES = {
         "docs/features/parallel-read-batches.md": """\
 Set `AIDASH_TOOL_PARALLELISM=4` in the worker environment.
@@ -4779,13 +4779,13 @@ const first = query === "accepted-inputs-first@1";
             (rust, "pub enum ExposurePolicy", "pub enum Exposure", "names ExposurePolicy, which no longer exists"),
             (fields, 'defaultValue=""', 'defaultValue="task-inputs@1"', 'source_query defaults to "task-inputs@1"'),
             (fields, "const first", 'const refresh = "revision-bound@1";\nconst first', 'hardcoded "revision-bound@1"'),
-            (ui, '"thread_observe"', '"workspace_observe"', "default tool workspace_observe"),
+            (ui, '"skill_asset_read"', '"skill_load"', "default tool skill_load"),
+            (ui, '"thread_observe"',  '"workspace_observe"', "default tool workspace_observe"),
             (ui, '"thread_observe",', "", "differs in ['thread_observe']"),
             (picker, 'defaultValue=""', 'defaultValue="chat"', 'wire_api defaults to "chat"'),
             (picker, '  <option value="">{t("modelWireApiDefault")}</option>\n', "", "wire_api has no empty option"),
             (fields, '<option value="">', '<option value="" disabled>', "source_query has no empty option"),
             (rust, "#[derive(Debug, Copy)]", "#[derive(Default)]", "PromptCache implements Default"),
-            (ui, '"skill_load",', "", "entry (#2137)"),
         ):
             with self.subTest(message):
                 errors = self.check(path, old, new)

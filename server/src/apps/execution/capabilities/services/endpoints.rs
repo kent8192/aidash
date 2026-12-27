@@ -228,10 +228,7 @@ async fn dispatch_inner(
 	use crate::apps::execution::repositories::{files::RequestPatchClaims, subnodes};
 
 	let key = Uuid::new_v4().to_string();
-	let writes = !matches!(
-		name,
-		"file_read" | "file_search" | "skill_list" | "skill_load" | "skill_read"
-	);
+	let writes = !matches!(name, "file_read" | "file_search");
 	// Work the call runs outside its transaction (a page to draw, a Task Pod
 	// to place, a saved tree to read) is run here with the authority
 	// committed, then the call is made again under a fresh one, which must
@@ -531,33 +528,6 @@ pub(crate) async fn skill_import(
 			.selected
 			.ok_or_else(|| Error::Invalid(format!("SELECT_SKILL: {}", json!(result.skills))))?,
 	)
-}
-pub(crate) async fn skill_list(
-	outside: &mut OutsideTx,
-	f: Federation,
-	actor: Actor,
-	id: Uuid,
-	input: super::skills::SkillList,
-) -> Result<Envelope> {
-	dispatch(outside, f, actor, id, "skill_list", json!(input)).await
-}
-pub(crate) async fn skill_load(
-	outside: &mut OutsideTx,
-	f: Federation,
-	actor: Actor,
-	id: Uuid,
-	input: super::skills::SkillLoad,
-) -> Result<Envelope> {
-	dispatch(outside, f, actor, id, "skill_load", json!(input)).await
-}
-pub(crate) async fn skill_read(
-	outside: &mut OutsideTx,
-	f: Federation,
-	actor: Actor,
-	id: Uuid,
-	input: super::skills::SkillRead,
-) -> Result<Envelope> {
-	dispatch(outside, f, actor, id, "skill_read", json!(input)).await
 }
 
 /// Checks that `thread` is a live Thread the caller may read, holding

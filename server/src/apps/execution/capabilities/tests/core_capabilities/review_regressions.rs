@@ -416,7 +416,7 @@ async fn running_extraction_queue_fixture(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn cached_skill_context_rechecks_descriptor_authority_before_model_retry(
+async fn deferred_skill_context_rechecks_descriptor_authority_before_model_retry(
 	#[from(retry_calls)] calls: Arc<std::sync::atomic::AtomicUsize>,
 	#[from(retry_router)]
 	#[with(calls.clone())]
@@ -446,22 +446,9 @@ async fn cached_skill_context_rechecks_descriptor_authority_before_model_retry(
 	})
 	.await
 	.unwrap();
-	let observed = retry
-		.context
-		.source_observation
-		.as_ref()
-		.expect("Source read precedes model HTTP");
-	assert!(
-		!observed
-			.skill
-			.as_ref()
-			.expect("the pinned Skill revision was cached")
-			.context
-			.is_empty()
-	);
-	let skill_digest = observed.skill.as_ref().unwrap().digest.clone();
+	let exposure = retry.context.exposure.clone();
 	let mut policy = c.policy.clone();
-	policy["policies"].as_array_mut().unwrap().push(json!({"id":"withdraw-skill-list","effect":"deny","subjects":{"any":true},"actions":["tool.invoke"],"resources":{"kinds":["tool"],"ids":[aidash_domain::registry::bindings::QualifiedRef::builtin(c.f.config.deployment.as_str(),"skill_list").resource_id()]}}));
+	policy["policies"].as_array_mut().unwrap().push(json!({"id":"withdraw-skill-asset-read","effect":"deny","subjects":{"any":true},"actions":["tool.invoke"],"resources":{"kinds":["tool"],"ids":[aidash_domain::registry::bindings::QualifiedRef::builtin(c.f.config.deployment.as_str(),"skill_asset_read").resource_id()]}}));
 	crate::common::replace_policy(&c.f.store, "acme", policy.clone()).await;
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
 	let blocked = loop {
@@ -490,21 +477,9 @@ async fn cached_skill_context_rechecks_descriptor_authority_before_model_retry(
 	// Catalog Approval.
 	assert_eq!(
 		blocked.causes.wait_detail(),
-		Some("skill_list: tool.invoke was denied")
+		Some("skill_asset_read: tool.invoke was denied")
 	);
-	assert_eq!(
-		blocked
-			.context
-			.source_observation
-			.as_ref()
-			.unwrap()
-			.skill
-			.as_ref()
-			.unwrap()
-			.digest,
-		skill_digest,
-		"the retry retains its original observation"
-	);
+	assert_eq!(blocked.context.exposure, exposure);
 	for path in [
 		"/api/state".to_owned(),
 		format!("/api/executions/{}", admitted.id),

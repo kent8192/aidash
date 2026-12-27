@@ -7185,10 +7185,17 @@ async fn confirm_manifest(scenario: &Scenario, file: Option<(Uuid, &[u8])>) -> (
 			.unwrap();
 		tx.commit().await.unwrap();
 	}
-	scenario.responses.lock().unwrap().push_front(call(
-		"task_plan_confirm",
-		json!({"task": "threadlist", "result": "manifest", "message": msg_id}),
-	));
+	{
+		let mut responses = scenario.responses.lock().unwrap();
+		responses.push_front(call(
+			"task_plan_confirm",
+			json!({"task": "threadlist", "result": "manifest", "message": msg_id}),
+		));
+		responses.push_front(call(
+			"capability_load",
+			json!({"alias": "task_plan_confirm"}),
+		));
+	}
 	let root = scenario
 		.advance_until(|r| root_tool_result(r, "task_plan_confirm").is_some())
 		.await;

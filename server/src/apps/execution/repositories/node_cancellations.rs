@@ -638,6 +638,22 @@ async fn stop_run(
 					.fetch_one(&mut **tx)
 					.await?;
 				}
+				// Node repair has its own lease path. Respect the same retry
+				// deadline as the ordinary cancelled-delivery worker (#2268).
+				if let Ok((aidash_domain::RunState::Waiting(wait), _)) =
+					aidash_domain::run_state::decode(raw.metadata.phase, raw.pending.clone())
+					&& let aidash_domain::WaitingState::FailureDelivery {
+						wake_at,
+						last_delivery_error,
+						..
+					} = wait.as_ref()
+					&& *wake_at > chrono::Utc::now()
+					&& !aidash_domain::run_state::failure_delivery_immediate(
+						raw.metadata.control,
+						last_delivery_error.as_deref(),
+					) {
+					return Ok(Some((raw, None)));
+				}
 				let owned = crate::bootstrap::activation_scheduling_scope(tx.as_mut(), false)
 					.repair_lease(&raw.metadata, token, 30)
 					.await?;
@@ -677,13 +693,15 @@ async fn settle_saved_run(
 	token: Uuid,
 ) -> Result<bool> {
 	use aidash_domain::{RunState, WaitingState, run_state::TerminalState};
-	let (state, _) = aidash_domain::run_state::decode(raw.metadata.phase, raw.pending.clone())?;
+	let (state, recovery) =
+		aidash_domain::run_state::decode(raw.metadata.phase, raw.pending.clone())?;
 	if let RunState::Waiting(wait) = &state
 		&& let WaitingState::FailureDelivery { target, .. } = **wait
 	{
 		let delivery = super::store::run_state::FailureDelivery {
 			metadata: raw.metadata,
 			target,
+			recovery,
 		};
 		if f.store
 			.finish_cancelled_declaration(f, scope, &delivery, token)

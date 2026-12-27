@@ -2754,8 +2754,22 @@ impl Federation {
 			.run_input_high_watermark(outside, &scope, run.id)
 			.await?;
 		let home = Home::for_delivery(self.clone(), run.clone()).with_authority(authority);
-		home.transition_terminal_with_reason(outside, target, through_seq, reason)
+		match home
+			.transition_terminal_with_reason(outside, target, through_seq, reason)
 			.await
+		{
+			// A race or a lost reply may mean the Home already settled. Re-read
+			// under the same authority before spending a refusal or blocking.
+			Err(error @ (Error::Conflict(_) | Error::ToolRefused(_) | Error::Invalid(_))) => {
+				let current = home.task(outside).await?;
+				if current.status.is_terminal() {
+					Ok(current)
+				} else {
+					Err(error)
+				}
+			}
+			result => result,
+		}
 	}
 }
 

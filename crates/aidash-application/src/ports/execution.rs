@@ -1856,7 +1856,7 @@ pub trait ExecutionEnvironment: Send + Sync {
 		outside: &mut crate::OutsideTx,
 		run: &Run,
 		status: TaskStatus,
-	) -> Result<()>;
+	) -> Result<TaskStatus>;
 	/// Capture caller-side task-local context (`fair_share`, `labels`,
 	/// `auxiliary`) for isolated child tasks while leaving `distribution`,
 	/// `ownership`, and exceptions unset (ADR 0234).

@@ -141,11 +141,11 @@ async fn request(scenario: &Scenario, name: &str) -> (u16, Value) {
 }
 
 async fn run_tool(scenario: &Scenario, texts: Value) -> Value {
-	scenario
-		.responses
-		.lock()
-		.unwrap()
-		.push_back(call("playbook_draft", texts));
+	{
+		let mut responses = scenario.responses.lock().unwrap();
+		responses.push_back(call("capability_load", json!({"alias": "playbook_draft"})));
+		responses.push_back(call("playbook_draft", texts));
+	}
 	let run = scenario
 		.advance_until(|run| root_tool_result(run, "playbook_draft").is_some())
 		.await;
@@ -359,11 +359,11 @@ async fn a_name_copied_after_admission_releases_the_draft_for_a_corrected_save(
 	assert!(result.get("id").is_none());
 	let (status, pending) = request(&scenario, "General report review").await;
 	assert_eq!(status, 202, "{pending}");
-	scenario
-		.responses
-		.lock()
-		.unwrap()
-		.push_back(call("playbook_draft", draft_text("Check a report.")));
+	{
+		let mut responses = scenario.responses.lock().unwrap();
+		responses.push_back(call("capability_load", json!({"alias": "playbook_draft"})));
+		responses.push_back(call("playbook_draft", draft_text("Check a report.")));
+	}
 	let run = scenario
 		.advance_until(|run| {
 			root_tool_result(run, "playbook_draft").is_some_and(|out| out["id"].is_string())

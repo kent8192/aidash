@@ -907,9 +907,16 @@ async fn a_conducted_skill_author_can_load_and_read_the_bound_package_with_a_nar
 	}
 
 	let run = handoff.agent_run.id;
-	let listed = tool_result(&p, &worker, run, "skill_list", json!({})).await;
+	let listed = tool_result(
+		&p,
+		&worker,
+		run,
+		"capability_search",
+		json!({"query":"Skill authoring"}),
+	)
+	.await;
 	assert_eq!(listed["status"], "completed", "{listed}");
-	let skill = listed["skills"]
+	let skill = listed["results"]
 		.as_array()
 		.unwrap_or_else(|| panic!("{listed}"))
 		.iter()
@@ -919,27 +926,27 @@ async fn a_conducted_skill_author_can_load_and_read_the_bound_package_with_a_nar
 		&p,
 		&worker,
 		run,
-		"skill_load",
+		"capability_load",
 		json!({
-			"skill_id":skill["skill_id"]
+			"alias":skill["alias"]
 		}),
 	)
 	.await;
-	assert_eq!(loaded["status"], "completed", "{loaded}");
-	assert_eq!(loaded["loaded"], true, "{loaded}");
+	assert_eq!(loaded["status"], "loaded", "{loaded}");
+	assert!(loaded.get("exposure_update").is_none());
 	let script = tool_result(
 		&p,
 		&worker,
 		run,
-		"skill_read",
+		"skill_asset_read",
 		json!({
-			"skill":{"id":"aidash.skill-creator","version":"1.0.0"},
+			"alias":skill["alias"],
 			"path":"scripts/quick_validate.py"
 		}),
 	)
 	.await;
 	assert!(
-		script["text"]
+		script["content"]
 			.as_str()
 			.is_some_and(|text| text.contains("def validate_skill")),
 		"{script}"
@@ -947,13 +954,7 @@ async fn a_conducted_skill_author_can_load_and_read_the_bound_package_with_a_nar
 
 	let requests = std::mem::take(&mut p.runner.state.lock().unwrap().model_requests);
 	let tools = requests[0]["tools"].as_array().unwrap();
-	for name in [
-		"shell",
-		"file_read",
-		"skill_list",
-		"skill_load",
-		"skill_read",
-	] {
+	for name in ["capability_search", "capability_load"] {
 		assert!(
 			tools.iter().any(|tool| tool["function"]["name"] == name),
 			"missing {name}"

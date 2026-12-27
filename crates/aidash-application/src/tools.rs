@@ -838,37 +838,6 @@ impl Builtin {
 				let subnode = ctx.operations.subnode_create(outside, key, &create).await?;
 				Ok(json!({"subnode_id":subnode.id.0,"thread_id":subnode.thread_id}))
 			}
-			"skill_read" => {
-				let reference: EntityRef = serde_json::from_value(input["skill"].clone())
-					.map_err(|error| Error::Invalid(error.to_string()))?;
-				let path = required(&input, "path")?;
-				if !ctx
-					.operations
-					.registered_skills()
-					.await?
-					.contains(&reference)
-				{
-					return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
-				}
-				let file = ctx
-					.operations
-					.skill_files(&reference)
-					.await?
-					.into_iter()
-					.find(|file| file.path == path)
-					.ok_or_else(|| {
-						Error::ToolRefused(KnowledgeRefusal::SkillFileUnavailable.boxed())
-					})?;
-				let offset = input["offset"].as_u64().unwrap_or(0) as usize;
-				let max_chars = input["max_chars"].as_u64().unwrap_or(8000).min(16000) as usize;
-				let total = file.content.chars().count();
-				let start = offset.min(total);
-				let text: String = file.content.chars().skip(start).take(max_chars).collect();
-				let end = start + text.chars().count();
-				Ok(
-					json!({"path":path,"text":text,"encoding":file.encoding.as_deref().unwrap_or("utf8"),"offset":start,"total_chars":total,"next_offset":if end < total { Some(end) } else { None }}),
-				)
-			}
 			"agent_discover" => {
 				let mut input = input;
 				let target = input
@@ -1431,13 +1400,6 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			schema: json!({"type":"object","required":["leader","members","allowance"],"properties":{"leader":string,"members":{"type":"array","minItems":1,"items":string},"allowance":{"type":"object","required":["tools","secrets"],"properties":{"tools":{"type":"array","items":string},"secrets":{"type":"array","items":string}},"additionalProperties":false},"title":string},"additionalProperties":false}),
 		},
 		Builtin {
-			name: "skill_read",
-			contract: aidash_domain::tool::builtin_contract("skill_read")
-				.expect("declared builtin"),
-			description: "Read a file bundled with one of this agent's registered Skills. Use the exact Skill id/version and relative path listed in the Skill instructions; continue from next_offset when present. Binary files are returned as base64 text with an encoding field. The returned chunk is capped to fit the active request budget; if deferred is true, continue on a later turn.",
-			schema: json!({"type":"object","required":["skill","path"],"properties":{"skill":entity_ref,"path":string,"offset":{"type":"integer","minimum":0},"max_chars":{"type":"integer","minimum":0,"maximum":16000}},"additionalProperties":false}),
-		},
-		Builtin {
 			name: "agent_discover",
 			contract: aidash_domain::tool::builtin_contract("agent_discover")
 				.expect("declared builtin"),
@@ -1694,29 +1656,29 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "capability_search",
 			contract: aidash_domain::tool::builtin_contract("capability_search")
 				.expect("declared builtin"),
-			description: "Search this agent's Discoverable capabilities (tools and Skills) by keywords; an empty query lists all. Results give each alias, kind, summary, digest and whether it is loaded. Continue with next_cursor when truncated.",
+			description: "Search this agent's Discoverable capabilities (tools and Skills) by keywords; an empty query lists all. Results give each alias, kind, summary and whether it is loaded. Continue with next_cursor when truncated.",
 			schema: json!({"type":"object","properties":{"query":string,"cursor":string},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "capability_describe",
 			contract: aidash_domain::tool::builtin_contract("capability_describe")
 				.expect("declared builtin"),
-			description: "Describe one Discoverable capability by alias: its exact identity and digest, the full tool definition or Skill file inventory, and its measured byte size.",
+			description: "Describe one Discoverable capability by alias: its exact identity, the full tool definition or Skill file inventory, and its measured byte size.",
 			schema: json!({"type":"object","required":["alias"],"properties":{"alias":string},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "capability_load",
 			contract: aidash_domain::tool::builtin_contract("capability_load")
 				.expect("declared builtin"),
-			description: "Load a Discoverable capability by alias and digest. A loaded tool can be called and loaded Skill instructions appear from the next request.",
-			schema: json!({"type":"object","required":["alias","digest"],"properties":{"alias":string,"digest":string},"additionalProperties":false}),
+			description: "Load a Discoverable capability by alias. A loaded tool can be called and loaded Skill instructions appear from the next request.",
+			schema: json!({"type":"object","required":["alias"],"properties":{"alias":string,"digest":string},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "skill_asset_read",
 			contract: aidash_domain::tool::builtin_contract("skill_asset_read")
 				.expect("declared builtin"),
-			description: "Read a file packaged with a Skill by its capability alias, digest and relative path. Continue from next_offset when present. Binary files return metadata only.",
-			schema: json!({"type":"object","required":["alias","digest","path"],"properties":{"alias":string,"digest":string,"path":string,"offset":{"type":"integer","minimum":0},"max_chars":{"type":"integer","minimum":1}},"additionalProperties":false}),
+			description: "Read a file packaged with a Skill by its capability alias and relative path. Continue from next_offset when present. Binary files return metadata only.",
+			schema: json!({"type":"object","required":["alias","path"],"properties":{"alias":string,"digest":string,"path":string,"offset":{"type":"integer","minimum":0},"max_chars":{"type":"integer","minimum":1}},"additionalProperties":false}),
 		},
 	];
 	entries

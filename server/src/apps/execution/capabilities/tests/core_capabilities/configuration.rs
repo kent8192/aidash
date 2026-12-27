@@ -74,7 +74,7 @@ async fn subject_configuration_creates_an_immutable_version_without_catalog_gran
 	let path = "/api/agents/research/capabilities";
 	// A configured Skill Source cannot remove its required support operations.
 	let mut invalid = input.clone();
-	invalid["remove_default"] = json!(["skill_load"]);
+	invalid["remove_default"] = json!(["skill_asset_read"]);
 	assert_eq!(
 		request(&c.app, &c.token, "POST", path, invalid).await.0,
 		400

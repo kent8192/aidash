@@ -1497,7 +1497,7 @@ impl ExecutionEnvironment for Bench {
 		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_status: TaskStatus,
-	) -> Result<()> {
+	) -> Result<TaskStatus> {
 		unexpected("ExecutionEnvironment.transition_terminal_run_messages")
 	}
 	async fn wait_for_inference_interruption(
