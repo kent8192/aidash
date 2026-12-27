@@ -202,16 +202,18 @@ async fn a_lapsed_grant_replays_its_lost_final_completion_reply_then_stays_close
 		.final_completion
 		.as_ref()
 		.expect("completed run retains its completion receipt");
-	let exact = json!({
+	let mut exact = json!({
 		"run_id": p.admission,
 		"key": run.completion_key(),
 		"through_seq": 0,
 		"settlement_version": frozen.version,
 		"completion": completion,
 	});
+	frozen.attach(&mut exact).unwrap();
 	let (status, body) = command(&p, "run_message_complete", exact.clone()).await;
 	assert_eq!(status, 200, "exact terminal replay: {body}");
-	assert_eq!(body["content"], json!("Scoped remote result"));
+	assert_eq!(body["text"], json!("Scoped remote result"));
+	assert_eq!(body["message_id"], json!(completion.message_id));
 
 	let mut new_key = exact.clone();
 	new_key["key"] = json!(format!("{}:complete:fresh", p.admission));
