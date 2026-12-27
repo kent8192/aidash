@@ -252,11 +252,6 @@ pub(crate) fn is_created(tx: &mut Transaction, resource: LockResource, key: &Loc
 		.contains(&(resource, key.clone()))
 }
 
-#[cfg(test)]
-pub(crate) fn set_production(tx: &mut Transaction, production: bool) {
-	tx.lock_tracker().production = production;
-}
-
 /// Read-only inspection of whether `resource` is strictly below the current
 /// transaction's high-water mark (so a late-discovered row must use `NOWAIT`).
 pub(crate) fn below_high_water(

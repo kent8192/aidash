@@ -6,7 +6,6 @@ mod default_scratch;
 
 use reinhardt::db::migrations::{FilesystemSource, MigrationSource};
 use reinhardt::db::orm::connection::DatabaseConnectionLease;
-use reinhardt::query::QueryStatementBuilder as _;
 #[path = "postgres.rs"]
 pub(super) mod postgres;
 use futures_util::{
@@ -24,56 +23,7 @@ use reinhardt::test::fixtures::temp_dir;
 use sqlx::PgPool;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 use tempfile::TempDir;
-
-/// Trigger per-database crash recovery before a restarted Store uses PGroonga.
-/// PostgreSQL's TCP readiness does not start this worker; see
-/// https://pgroonga.github.io/reference/modules/pgroonga-crash-safer.html.
-pub(super) async fn wait_for_pgroonga(pool: &PgPool, timeout: Duration) -> Result<(), String> {
-	let probe = reinhardt::query::Query::select()
-		.expr(reinhardt::query::SimpleExpr::FunctionCall(
-			reinhardt::query::IntoIden::into_iden("pgroonga_command"),
-			vec![reinhardt::query::Expr::value("status").into()],
-		))
-		.to_string(reinhardt::query::PostgresQueryBuilder);
-	let mut last_error = None;
-	let result = tokio::time::timeout(timeout, async {
-		loop {
-			// A failed initialization poisons that backend. Detach before probing
-			// so even cancellation drops it rather than returning it to the pool.
-			let mut session = pool.acquire().await?.detach();
-			let result = sqlx::query(&probe).execute(&mut session).await;
-			drop(session);
-			match result {
-				Ok(_) => break Ok(()),
-				Err(sqlx::Error::Database(error))
-					if error.code().as_deref() == Some("57P03")
-						&& error
-							.message()
-							.contains("pgroonga_crash_safer is preparing") =>
-				{
-					last_error = Some(format!("SQLSTATE 57P03: {}", error.message()));
-					tokio::time::sleep(Duration::from_millis(100)).await;
-				}
-				Err(error) => break Err(error),
-			}
-		}
-	})
-	.await;
-	match result {
-		Ok(Ok(())) => Ok(()),
-		Ok(Err(error)) => Err(format!(
-			"fixture PGroonga readiness probe failed: {error:?}"
-		)),
-		Err(_) => Err(format!(
-			"fixture PGroonga did not become ready within {timeout:?}; last transient error: {}",
-			last_error
-				.as_deref()
-				.unwrap_or("none (probe did not complete)")
-		)),
-	}
-}
 
 /// Give a fixture Thread a valid Scratch Space on the same Tenant and Node.
 #[allow(dead_code)] // This support module is shared by independently compiled suites.
@@ -115,7 +65,7 @@ pub struct DatabaseFixture {
 	_container: Arc<postgres::CertifiedPostgres>,
 }
 
-#[allow(dead_code)] // Shared by integration binaries without a crash test.
+#[allow(dead_code)] // Integration binaries use different transaction helpers.
 impl DatabaseFixture {
 	pub fn workload_directory(&self) -> PathBuf {
 		let url = reqwest::Url::parse(&self.url).unwrap();
@@ -253,68 +203,6 @@ impl DatabaseFixture {
 		aidash_server::database::native::Pool::from(
 			self.connection.clone().into_postgres().unwrap(),
 		)
-	}
-
-	/// Crash only this fixture's isolated server after committed writes.
-	pub async fn kill_and_restart(
-		&self,
-		store: &aidash_server::store::Store,
-	) -> aidash_server::store::Store {
-		let status = tokio::process::Command::new("docker")
-			.args(["kill", "--signal=KILL", self._container.container.id()])
-			.stdout(std::process::Stdio::null())
-			.status()
-			.await
-			.expect("kill this fixture PostgreSQL");
-		assert!(status.success());
-		self._container
-			.container
-			.start()
-			.await
-			.expect("restart this fixture PostgreSQL");
-		// Docker can assign a new published port when a container starts again.
-		// Reopen process-owned pools as an actual server restart would do.
-		store.pool.close().await;
-		store.control_pool.close().await;
-		let port = self
-			._container
-			.container
-			.get_host_port_ipv4(5432)
-			.await
-			.unwrap();
-		let mut url = reqwest::Url::parse(&self.url).unwrap();
-		url.set_port(Some(port)).unwrap();
-		let url = url.to_string();
-		let pool = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-			loop {
-				if let Ok(pool) = sqlx::postgres::PgPoolOptions::new()
-					.max_connections(12)
-					.acquire_timeout(std::time::Duration::from_secs(1))
-					.connect(&url)
-					.await
-				{
-					break pool;
-				}
-				tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-			}
-		})
-		.await
-		.expect("crashed PostgreSQL must finish recovery");
-		wait_for_pgroonga(&pool, Duration::from_secs(30))
-			.await
-			.unwrap_or_else(|error| panic!("{error}"));
-		let mut restarted = aidash_server::store::Store::from_pool(pool, store.deployment.clone())
-			.await
-			.unwrap()
-			.with_cache_salt(store.cache_salt.clone());
-		// Deployment configuration survives a crash; only process state is lost.
-		restarted.keyless = store.keyless.clone();
-		aidash_server::semantic::services::memory_recovery::attach(
-			restarted,
-			self.recovery_directory.path().to_owned(),
-		)
-		.await
-		.unwrap()
 	}
 }
 

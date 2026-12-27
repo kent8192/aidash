@@ -64,19 +64,9 @@ pub(super) async fn waiter(store: &Store, holder: i32) -> i32 {
 /// The shared fixture's Agent "a" has legacy exposure. A participant that
 /// supplies Remote Grant memory needs the current Internal Preinstalled tools.
 async fn lookup_home(database: &DatabaseFixture) -> (Store, Uuid) {
-	let (store, registry, thread) = fixture::setup_endpoint_flags_with_window(
-		database,
-		fixture::bounds(),
-		"http://127.0.0.1:9/v1",
-		(false, false, false),
-		65_536,
-	)
-	.await;
-	let mut agent = fixture::entry(
-		"agent",
-		"researcher",
-		json!({"model": fixture::reference("m"), "instructions": "Use current evidence"}),
-	);
+	let (store, registry, thread) =
+		fixture::setup_endpoint(database, "http://127.0.0.1:9/v1", "alice").await;
+	let mut agent = fixture::agent("researcher");
 	agent.config["exposure"] = json!({"version": "deferred@1"});
 	let mut restricted = agent.clone();
 	restricted.id = "node-only-reader".into();
