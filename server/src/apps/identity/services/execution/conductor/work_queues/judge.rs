@@ -4371,8 +4371,26 @@ async fn judge_step(
 	let timeout = prepared.timeout;
 	let store = &f.store;
 	let prepared_scope = &prepared.scope;
+	let mut plan_retry = prepared
+		.checkpoint
+		.as_ref()
+		.map_or_else(Default::default, Checkpoint::retry);
+	if prepared.checkpoint.is_some()
+		&& let Err(error) = provider.admit(outside, &mut plan_retry).await
+	{
+		record_unsent(
+			outside,
+			f,
+			&prepared.scope,
+			candidate,
+			snapshot,
+			Some(&prepared.receipt),
+			error.to_string(),
+		)
+		.await?;
+		return Err(error.into());
+	}
 	let start = std::time::Instant::now();
-	let mut plan_retry = aidash_application::model_calls::PlanRetry::default();
 	let mut response = outside
 		.deadline(timeout)
 		.run(async {
@@ -4401,6 +4419,7 @@ async fn judge_step(
 	let mut after = prepared.checkpoint.clone();
 	let mut continuing = false;
 	if let Some(p) = after.as_mut() {
+		let refreshed = p.note_refresh(&mut plan_retry);
 		let (outcome, calls) = match &mut response {
 			Ok(answer) if !answer.tool_calls.is_empty() => {
 				continuing = true;
@@ -4417,7 +4436,7 @@ async fn judge_step(
 			}
 			Err(e) if e.provider_dispatch_blocked() => (AttemptOutcome::NotSent, vec![]),
 			Err(_) => {
-				continuing = plan_retry.take().is_some();
+				continuing = refreshed;
 				(AttemptOutcome::Failed, vec![])
 			}
 		};
@@ -4428,7 +4447,7 @@ async fn judge_step(
 		.and_then(|r| r.reported.cost.map(|c| c.nanocredits));
 		p.state
 			.settle(prepared.receipt.id, outcome, elapsed, cost, calls)?;
-		if p.state.exhausted() && outcome != AttemptOutcome::Verdict {
+		if p.state.exhausted() && outcome == AttemptOutcome::Failed {
 			continuing = true;
 		}
 		p.until = None;

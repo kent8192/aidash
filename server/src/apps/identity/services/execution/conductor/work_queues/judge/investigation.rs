@@ -11,6 +11,8 @@ pub(super) struct Checkpoint {
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub closed: bool,
 	pub until: Option<chrono::DateTime<Utc>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub refresh_until: Option<chrono::DateTime<Utc>>,
 }
 
 impl Checkpoint {
@@ -26,12 +28,45 @@ impl Checkpoint {
 		ParseRetry::Investigation(Box::new(self.clone()))
 	}
 
+	/// Persist the deadline, never the rejected request or its credentials.
+	/// Rebuild the model input under current authority for every physical send.
+	pub(super) fn retry(&self) -> aidash_application::model_calls::PlanRetry {
+		self.refresh_until.map_or_else(Default::default, |until| {
+			let left = (until - Utc::now()).to_std().unwrap_or_default();
+			aidash_application::model_calls::PlanRetry::after_refresh(
+				std::time::Instant::now() + left,
+			)
+		})
+	}
+
+	pub(super) fn note_refresh(
+		&mut self,
+		plan: &mut aidash_application::model_calls::PlanRetry,
+	) -> bool {
+		self.refresh_until = None;
+		if plan.take().is_none() {
+			return false;
+		}
+		self.refresh_until = plan
+			.deadline()
+			.and_then(|deadline| {
+				chrono::Duration::from_std(
+					deadline.saturating_duration_since(std::time::Instant::now()),
+				)
+				.ok()
+			})
+			.and_then(|left| Utc::now().checked_add_signed(left));
+		self.refresh_until.is_some()
+	}
+
 	pub fn parse_index(&self) -> u8 {
 		u8::from(
 			self.state
 				.attempts
-				.last()
-				.is_some_and(|a| a.turn == self.state.turn && a.outcome == Outcome::Malformed),
+				.iter()
+				.rev()
+				.take_while(|a| a.turn == self.state.turn)
+				.any(|a| a.outcome == Outcome::Malformed),
 		)
 	}
 
@@ -330,6 +365,7 @@ pub(super) async fn resume(
 				state: Investigation::new(id, snapshot.fingerprint.clone(), allowance),
 				closed: false,
 				until: None,
+				refresh_until: None,
 			})
 		})
 		.await?;
@@ -474,4 +510,44 @@ pub(super) async fn resume(
 			return Ok(None);
 		}
 	}
+}
+
+#[cfg(test)]
+#[test]
+fn a_refreshed_credential_cannot_reset_a_parse_retry_or_request_another_refresh() {
+	let mut progress = Checkpoint {
+		state: Investigation::new(Uuid::new_v4(), "pin".into(), Default::default()),
+		closed: false,
+		until: None,
+		refresh_until: None,
+	};
+	for outcome in [Outcome::Malformed, Outcome::Failed] {
+		let id = Uuid::new_v4();
+		progress
+			.state
+			.reserve(
+				id,
+				aidash_domain::registry::EntityRef {
+					id: "model".into(),
+					version: "1".into(),
+				},
+			)
+			.unwrap();
+		progress
+			.state
+			.settle(id, outcome, 20, None, vec![])
+			.unwrap();
+	}
+	let mut retry = aidash_application::model_calls::PlanRetry::default();
+	let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+	let _ = retry.refreshed(Default::default(), deadline);
+	assert!(progress.note_refresh(&mut retry));
+	let mut recovered: Checkpoint = serde_json::from_value(json!(progress)).unwrap();
+	assert_eq!(recovered.parse_index(), 1);
+	assert_eq!(recovered.state.remaining(), (38, 899960));
+	let mut retry = recovered.retry();
+	assert!(retry.deadline().is_some());
+	let _ = retry.refreshed(Default::default(), deadline);
+	assert!(!recovered.note_refresh(&mut retry));
+	assert!(recovered.retry().deadline().is_none());
 }

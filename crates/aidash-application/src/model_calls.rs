@@ -16,6 +16,15 @@ pub struct PlanRetry {
 }
 
 impl PlanRetry {
+	/// Restore the original deadline when a durable attempt consumed its
+	/// single refresh. The caller must reauthorize and reconstruct the input.
+	pub fn after_refresh(deadline: std::time::Instant) -> Self {
+		Self {
+			until: Some(deadline),
+			..Default::default()
+		}
+	}
+
 	pub fn deadline(&self) -> Option<std::time::Instant> {
 		self.until
 	}
