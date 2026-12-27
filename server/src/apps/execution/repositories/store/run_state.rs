@@ -68,7 +68,7 @@ impl Outage {
 pub(crate) struct FailureDelivery {
 	pub metadata: RunMetadata,
 	pub target: FailureTarget,
-	recovery: RecoveryState,
+	pub(in crate::apps::execution::repositories) recovery: RecoveryState,
 }
 
 enum FailureResolution {
