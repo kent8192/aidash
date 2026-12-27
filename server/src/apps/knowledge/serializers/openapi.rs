@@ -18,7 +18,11 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		GrantListResponse, ListGrantsQuery, PromoteRequest, PromotionPreview,
 		PromotionPreviewRequest, PromotionResult, UnshareResult,
 	};
-	use super::super::services::memory_reconciliation as reconciliation;
+	use super::super::services::memory_reconciliation::{
+		AcknowledgeCounterEvidenceResponse, ClearPinResponse, CounterEvidenceListResponse,
+		ListCounterEvidenceQuery, ListSupersessionsQuery, SupersessionListResponse,
+		UndoSupersessionResponse,
+	};
 	use super::super::services::native_memory::{
 		CreateParticipant, Participant, UpgradeParticipant,
 	};
@@ -52,11 +56,11 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		200,
 		"application/json",
 	)?;
-	contracts.query::<_, reconciliation::ListSupersessionsQuery>(
+	contracts.query::<_, ListSupersessionsQuery>(
 		document,
 		views::memory::reconciliation_supersessions_list,
 	)?;
-	contracts.response::<_, reconciliation::SupersessionListResponse>(
+	contracts.response::<_, SupersessionListResponse>(
 		document,
 		views::memory::reconciliation_supersessions_list,
 		200,
@@ -67,24 +71,24 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		views::memory::reconciliation_supersession_undo,
 		&["Uuid"],
 	)?;
-	contracts.response::<_, reconciliation::UndoSupersessionResponse>(
+	contracts.response::<_, UndoSupersessionResponse>(
 		document,
 		views::memory::reconciliation_supersession_undo,
 		200,
 		"application/json",
 	)?;
 	contracts.path(document, views::memory::reconciliation_pin_clear, &["Uuid"])?;
-	contracts.response::<_, reconciliation::ClearPinResponse>(
+	contracts.response::<_, ClearPinResponse>(
 		document,
 		views::memory::reconciliation_pin_clear,
 		200,
 		"application/json",
 	)?;
-	contracts.query::<_, reconciliation::ListCounterEvidenceQuery>(
+	contracts.query::<_, ListCounterEvidenceQuery>(
 		document,
 		views::memory::reconciliation_counter_evidence_list,
 	)?;
-	contracts.response::<_, reconciliation::CounterEvidenceListResponse>(
+	contracts.response::<_, CounterEvidenceListResponse>(
 		document,
 		views::memory::reconciliation_counter_evidence_list,
 		200,
@@ -95,7 +99,7 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		views::memory::reconciliation_counter_evidence_acknowledge,
 		&["Uuid"],
 	)?;
-	contracts.response::<_, reconciliation::AcknowledgeCounterEvidenceResponse>(
+	contracts.response::<_, AcknowledgeCounterEvidenceResponse>(
 		document,
 		views::memory::reconciliation_counter_evidence_acknowledge,
 		200,

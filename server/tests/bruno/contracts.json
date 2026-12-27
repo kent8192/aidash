@@ -51108,7 +51108,8 @@
               "reopen_judge",
               "memory_role",
               "workbench_test",
-              "mcp_sampling"
+              "mcp_sampling",
+              "script_tool"
             ],
             "type": "string"
           },
@@ -56992,7 +56993,8 @@
               "reopen_judge",
               "memory_role",
               "workbench_test",
-              "mcp_sampling"
+              "mcp_sampling",
+              "script_tool"
             ],
             "type": "string"
           },
@@ -76917,6 +76919,13 @@
                   }
                 ]
               },
+              "allowed_script_tools": {
+                "description": "The exact Script tool versions its inline scripts may call.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "approval_mode": {
                 "anyOf": [
                   {
@@ -77042,6 +77051,10 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "router_tool": {
+                "description": "The exact Script tool version that is its Router (#1657).",
+                "type": ["string", "null"]
+              },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
                 "format": "uuid",
@@ -77117,6 +77130,10 @@
                 "description": "When the Watcher runs next.",
                 "format": "date-time",
                 "type": ["string", "null"]
+              },
+              "watcher_tool": {
+                "description": "The exact Script tool version its Watcher runs.",
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -77139,6 +77156,9 @@
               "pause_after_failures",
               "router",
               "watcher",
+              "router_tool",
+              "watcher_tool",
+              "allowed_script_tools",
               "scratch_space_id",
               "watcher_next_at",
               "status",
@@ -77221,7 +77241,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Script": {
@@ -77295,7 +77315,7 @@
           },
           "Watcher": {
             "additionalProperties": false,
-            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its stdout is a JSON array of events.",
+            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its output is a JSON array of events.",
             "properties": {
               "every_seconds": {
                 "description": "Seconds between two runs: one minute to one year.",
@@ -77303,14 +77323,22 @@
                 "type": "integer"
               },
               "script": {
-                "$ref": "#/components/schemas/Script"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Script"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Its code. None when the Duty's `watcher_tool` names a Script tool."
               },
               "while_busy": {
                 "$ref": "#/components/schemas/WhileBusy",
                 "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds", "while_busy"],
+            "required": ["every_seconds", "while_busy"],
             "type": "object"
           },
           "WhileBusy": {
@@ -77423,6 +77451,13 @@
                   }
                 ]
               },
+              "allowed_script_tools": {
+                "description": "The exact Script tool versions its inline scripts may call.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "approval_mode": {
                 "anyOf": [
                   {
@@ -77548,6 +77583,10 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "router_tool": {
+                "description": "The exact Script tool version that is its Router (#1657).",
+                "type": ["string", "null"]
+              },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
                 "format": "uuid",
@@ -77623,6 +77662,10 @@
                 "description": "When the Watcher runs next.",
                 "format": "date-time",
                 "type": ["string", "null"]
+              },
+              "watcher_tool": {
+                "description": "The exact Script tool version its Watcher runs.",
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -77645,6 +77688,9 @@
               "pause_after_failures",
               "router",
               "watcher",
+              "router_tool",
+              "watcher_tool",
+              "allowed_script_tools",
               "scratch_space_id",
               "watcher_next_at",
               "status",
@@ -77727,7 +77773,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Script": {
@@ -77801,7 +77847,7 @@
           },
           "Watcher": {
             "additionalProperties": false,
-            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its stdout is a JSON array of events.",
+            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its output is a JSON array of events.",
             "properties": {
               "every_seconds": {
                 "description": "Seconds between two runs: one minute to one year.",
@@ -77809,14 +77855,22 @@
                 "type": "integer"
               },
               "script": {
-                "$ref": "#/components/schemas/Script"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Script"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Its code. None when the Duty's `watcher_tool` names a Script tool."
               },
               "while_busy": {
                 "$ref": "#/components/schemas/WhileBusy",
                 "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds", "while_busy"],
+            "required": ["every_seconds", "while_busy"],
             "type": "object"
           },
           "WhileBusy": {
@@ -77926,6 +77980,13 @@
                   }
                 ]
               },
+              "allowed_script_tools": {
+                "description": "The exact Script tool versions its inline scripts may call.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "approval_mode": {
                 "anyOf": [
                   {
@@ -78051,6 +78112,10 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "router_tool": {
+                "description": "The exact Script tool version that is its Router (#1657).",
+                "type": ["string", "null"]
+              },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
                 "format": "uuid",
@@ -78126,6 +78191,10 @@
                 "description": "When the Watcher runs next.",
                 "format": "date-time",
                 "type": ["string", "null"]
+              },
+              "watcher_tool": {
+                "description": "The exact Script tool version its Watcher runs.",
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -78148,6 +78217,9 @@
               "pause_after_failures",
               "router",
               "watcher",
+              "router_tool",
+              "watcher_tool",
+              "allowed_script_tools",
               "scratch_space_id",
               "watcher_next_at",
               "status",
@@ -78230,7 +78302,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Script": {
@@ -78304,7 +78376,7 @@
           },
           "Watcher": {
             "additionalProperties": false,
-            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its stdout is a JSON array of events.",
+            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its output is a JSON array of events.",
             "properties": {
               "every_seconds": {
                 "description": "Seconds between two runs: one minute to one year.",
@@ -78312,14 +78384,22 @@
                 "type": "integer"
               },
               "script": {
-                "$ref": "#/components/schemas/Script"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Script"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Its code. None when the Duty's `watcher_tool` names a Script tool."
               },
               "while_busy": {
                 "$ref": "#/components/schemas/WhileBusy",
                 "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds", "while_busy"],
+            "required": ["every_seconds", "while_busy"],
             "type": "object"
           },
           "WhileBusy": {
@@ -78624,6 +78704,13 @@
                   }
                 ]
               },
+              "allowed_script_tools": {
+                "description": "The exact Script tool versions its inline scripts may call.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "approval_mode": {
                 "anyOf": [
                   {
@@ -78749,6 +78836,10 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "router_tool": {
+                "description": "The exact Script tool version that is its Router (#1657).",
+                "type": ["string", "null"]
+              },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
                 "format": "uuid",
@@ -78824,6 +78915,10 @@
                 "description": "When the Watcher runs next.",
                 "format": "date-time",
                 "type": ["string", "null"]
+              },
+              "watcher_tool": {
+                "description": "The exact Script tool version its Watcher runs.",
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -78846,6 +78941,9 @@
               "pause_after_failures",
               "router",
               "watcher",
+              "router_tool",
+              "watcher_tool",
+              "allowed_script_tools",
               "scratch_space_id",
               "watcher_next_at",
               "status",
@@ -78928,7 +79026,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Role2": {
@@ -79084,7 +79182,7 @@
             ]
           },
           "Version": {
-            "description": "One saved version of a Duty's script: who saved it and when (#1011).\nOnly shown, never read back: its flattened [`Script`] refuses unknown\nfields, which `flatten` cannot deserialize.",
+            "description": "One saved version of a Duty's script: who saved it and when (#1011).\nHolds the code, or the Script tool version it named. Only shown, never read\nback: its flattened [`Script`] refuses unknown fields, which `flatten`\ncannot deserialize.",
             "properties": {
               "author": {
                 "type": "string"
@@ -79115,14 +79213,15 @@
               "source": {
                 "description": "At most 64 KiB, without NUL.",
                 "type": "string"
+              },
+              "tool": {
+                "type": ["string", "null"]
               }
             },
             "required": [
               "id",
               "duty_id",
               "role",
-              "language",
-              "source",
               "every_seconds",
               "author",
               "created_at"
@@ -79131,7 +79230,7 @@
           },
           "Watcher": {
             "additionalProperties": false,
-            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its stdout is a JSON array of events.",
+            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its output is a JSON array of events.",
             "properties": {
               "every_seconds": {
                 "description": "Seconds between two runs: one minute to one year.",
@@ -79139,14 +79238,22 @@
                 "type": "integer"
               },
               "script": {
-                "$ref": "#/components/schemas/Script"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Script"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Its code. None when the Duty's `watcher_tool` names a Script tool."
               },
               "while_busy": {
                 "$ref": "#/components/schemas/WhileBusy",
                 "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds", "while_busy"],
+            "required": ["every_seconds", "while_busy"],
             "type": "object"
           },
           "WhileBusy": {
@@ -79256,6 +79363,13 @@
                   }
                 ]
               },
+              "allowed_script_tools": {
+                "description": "The exact Script tool versions its inline scripts may call.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "approval_mode": {
                 "anyOf": [
                   {
@@ -79381,6 +79495,10 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "router_tool": {
+                "description": "The exact Script tool version that is its Router (#1657).",
+                "type": ["string", "null"]
+              },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
                 "format": "uuid",
@@ -79456,6 +79574,10 @@
                 "description": "When the Watcher runs next.",
                 "format": "date-time",
                 "type": ["string", "null"]
+              },
+              "watcher_tool": {
+                "description": "The exact Script tool version its Watcher runs.",
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -79478,6 +79600,9 @@
               "pause_after_failures",
               "router",
               "watcher",
+              "router_tool",
+              "watcher_tool",
+              "allowed_script_tools",
               "scratch_space_id",
               "watcher_next_at",
               "status",
@@ -79560,7 +79685,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Script": {
@@ -79634,7 +79759,7 @@
           },
           "Watcher": {
             "additionalProperties": false,
-            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its stdout is a JSON array of events.",
+            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its output is a JSON array of events.",
             "properties": {
               "every_seconds": {
                 "description": "Seconds between two runs: one minute to one year.",
@@ -79642,14 +79767,22 @@
                 "type": "integer"
               },
               "script": {
-                "$ref": "#/components/schemas/Script"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Script"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Its code. None when the Duty's `watcher_tool` names a Script tool."
               },
               "while_busy": {
                 "$ref": "#/components/schemas/WhileBusy",
                 "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds", "while_busy"],
+            "required": ["every_seconds", "while_busy"],
             "type": "object"
           },
           "WhileBusy": {
@@ -79759,6 +79892,13 @@
                   }
                 ]
               },
+              "allowed_script_tools": {
+                "description": "The exact Script tool versions its inline scripts may call.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "approval_mode": {
                 "anyOf": [
                   {
@@ -79884,6 +80024,10 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "router_tool": {
+                "description": "The exact Script tool version that is its Router (#1657).",
+                "type": ["string", "null"]
+              },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
                 "format": "uuid",
@@ -79959,6 +80103,10 @@
                 "description": "When the Watcher runs next.",
                 "format": "date-time",
                 "type": ["string", "null"]
+              },
+              "watcher_tool": {
+                "description": "The exact Script tool version its Watcher runs.",
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -79981,6 +80129,9 @@
               "pause_after_failures",
               "router",
               "watcher",
+              "router_tool",
+              "watcher_tool",
+              "allowed_script_tools",
               "scratch_space_id",
               "watcher_next_at",
               "status",
@@ -80063,7 +80214,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Script": {
@@ -80137,7 +80288,7 @@
           },
           "Watcher": {
             "additionalProperties": false,
-            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its stdout is a JSON array of events.",
+            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its output is a JSON array of events.",
             "properties": {
               "every_seconds": {
                 "description": "Seconds between two runs: one minute to one year.",
@@ -80145,14 +80296,22 @@
                 "type": "integer"
               },
               "script": {
-                "$ref": "#/components/schemas/Script"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Script"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Its code. None when the Duty's `watcher_tool` names a Script tool."
               },
               "while_busy": {
                 "$ref": "#/components/schemas/WhileBusy",
                 "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds", "while_busy"],
+            "required": ["every_seconds", "while_busy"],
             "type": "object"
           },
           "WhileBusy": {
@@ -80262,6 +80421,13 @@
                   }
                 ]
               },
+              "allowed_script_tools": {
+                "description": "The exact Script tool versions its inline scripts may call.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "approval_mode": {
                 "anyOf": [
                   {
@@ -80387,6 +80553,10 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "router_tool": {
+                "description": "The exact Script tool version that is its Router (#1657).",
+                "type": ["string", "null"]
+              },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
                 "format": "uuid",
@@ -80462,6 +80632,10 @@
                 "description": "When the Watcher runs next.",
                 "format": "date-time",
                 "type": ["string", "null"]
+              },
+              "watcher_tool": {
+                "description": "The exact Script tool version its Watcher runs.",
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -80484,6 +80658,9 @@
               "pause_after_failures",
               "router",
               "watcher",
+              "router_tool",
+              "watcher_tool",
+              "allowed_script_tools",
               "scratch_space_id",
               "watcher_next_at",
               "status",
@@ -80566,7 +80743,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Script": {
@@ -80640,7 +80817,7 @@
           },
           "Watcher": {
             "additionalProperties": false,
-            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its stdout is a JSON array of events.",
+            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its output is a JSON array of events.",
             "properties": {
               "every_seconds": {
                 "description": "Seconds between two runs: one minute to one year.",
@@ -80648,14 +80825,22 @@
                 "type": "integer"
               },
               "script": {
-                "$ref": "#/components/schemas/Script"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Script"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Its code. None when the Duty's `watcher_tool` names a Script tool."
               },
               "while_busy": {
                 "$ref": "#/components/schemas/WhileBusy",
                 "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds", "while_busy"],
+            "required": ["every_seconds", "while_busy"],
             "type": "object"
           },
           "WhileBusy": {
@@ -80765,6 +80950,13 @@
                   }
                 ]
               },
+              "allowed_script_tools": {
+                "description": "The exact Script tool versions its inline scripts may call.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "approval_mode": {
                 "anyOf": [
                   {
@@ -80890,6 +81082,10 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "router_tool": {
+                "description": "The exact Script tool version that is its Router (#1657).",
+                "type": ["string", "null"]
+              },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
                 "format": "uuid",
@@ -80965,6 +81161,10 @@
                 "description": "When the Watcher runs next.",
                 "format": "date-time",
                 "type": ["string", "null"]
+              },
+              "watcher_tool": {
+                "description": "The exact Script tool version its Watcher runs.",
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -80987,6 +81187,9 @@
               "pause_after_failures",
               "router",
               "watcher",
+              "router_tool",
+              "watcher_tool",
+              "allowed_script_tools",
               "scratch_space_id",
               "watcher_next_at",
               "status",
@@ -81069,7 +81272,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Script": {
@@ -81143,7 +81346,7 @@
           },
           "Watcher": {
             "additionalProperties": false,
-            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its stdout is a JSON array of events.",
+            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its output is a JSON array of events.",
             "properties": {
               "every_seconds": {
                 "description": "Seconds between two runs: one minute to one year.",
@@ -81151,14 +81354,22 @@
                 "type": "integer"
               },
               "script": {
-                "$ref": "#/components/schemas/Script"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Script"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Its code. None when the Duty's `watcher_tool` names a Script tool."
               },
               "while_busy": {
                 "$ref": "#/components/schemas/WhileBusy",
                 "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds", "while_busy"],
+            "required": ["every_seconds", "while_busy"],
             "type": "object"
           },
           "WhileBusy": {
@@ -84585,6 +84796,13 @@
                 ],
                 "description": "The Agent the publisher staffed it with, suggested to whoever installs\nit when their Node has approved it."
               },
+              "allowed_script_tools": {
+                "description": "The exact Script tool versions its inline scripts may call.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "goal": {
                 "type": ["string", "null"]
               },
@@ -84608,6 +84826,10 @@
                 ],
                 "description": "The script that decides what each event no Task booked does."
               },
+              "router_tool": {
+                "description": "The exact Script tool version that is its Router (#1657).",
+                "type": ["string", "null"]
+              },
               "title": {
                 "description": "The title the installed Duty starts with.",
                 "type": "string"
@@ -84630,6 +84852,10 @@
                   }
                 ],
                 "description": "The script that polls an outside service on its own interval."
+              },
+              "watcher_tool": {
+                "description": "The exact Script tool version its Watcher runs.",
+                "type": ["string", "null"]
               }
             },
             "required": ["title", "mission", "procedure", "triggers"],
@@ -84741,7 +84967,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Script": {
@@ -84761,7 +84987,7 @@
           },
           "Watcher": {
             "additionalProperties": false,
-            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its stdout is a JSON array of events.",
+            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its output is a JSON array of events.",
             "properties": {
               "every_seconds": {
                 "description": "Seconds between two runs: one minute to one year.",
@@ -84769,14 +84995,22 @@
                 "type": "integer"
               },
               "script": {
-                "$ref": "#/components/schemas/Script"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Script"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Its code. None when the Duty's `watcher_tool` names a Script tool."
               },
               "while_busy": {
                 "$ref": "#/components/schemas/WhileBusy",
                 "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds", "while_busy"],
+            "required": ["every_seconds", "while_busy"],
             "type": "object"
           },
           "WhileBusy": {
@@ -84900,6 +85134,13 @@
                     "type": "null"
                   }
                 ]
+              },
+              "allowed_script_tools": {
+                "description": "The exact Script tool versions its inline scripts may call.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "approval_mode": {
                 "anyOf": [
@@ -85026,6 +85267,10 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "router_tool": {
+                "description": "The exact Script tool version that is its Router (#1657).",
+                "type": ["string", "null"]
+              },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
                 "format": "uuid",
@@ -85101,6 +85346,10 @@
                 "description": "When the Watcher runs next.",
                 "format": "date-time",
                 "type": ["string", "null"]
+              },
+              "watcher_tool": {
+                "description": "The exact Script tool version its Watcher runs.",
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -85123,6 +85372,9 @@
               "pause_after_failures",
               "router",
               "watcher",
+              "router_tool",
+              "watcher_tool",
+              "allowed_script_tools",
               "scratch_space_id",
               "watcher_next_at",
               "status",
@@ -85205,7 +85457,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Script": {
@@ -85279,7 +85531,7 @@
           },
           "Watcher": {
             "additionalProperties": false,
-            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its stdout is a JSON array of events.",
+            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its output is a JSON array of events.",
             "properties": {
               "every_seconds": {
                 "description": "Seconds between two runs: one minute to one year.",
@@ -85287,14 +85539,22 @@
                 "type": "integer"
               },
               "script": {
-                "$ref": "#/components/schemas/Script"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Script"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Its code. None when the Duty's `watcher_tool` names a Script tool."
               },
               "while_busy": {
                 "$ref": "#/components/schemas/WhileBusy",
                 "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds", "while_busy"],
+            "required": ["every_seconds", "while_busy"],
             "type": "object"
           },
           "WhileBusy": {
@@ -85511,6 +85771,13 @@
                   }
                 ]
               },
+              "allowed_script_tools": {
+                "description": "The exact Script tool versions its inline scripts may call.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "approval_mode": {
                 "anyOf": [
                   {
@@ -85636,6 +85903,10 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "router_tool": {
+                "description": "The exact Script tool version that is its Router (#1657).",
+                "type": ["string", "null"]
+              },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
                 "format": "uuid",
@@ -85711,6 +85982,10 @@
                 "description": "When the Watcher runs next.",
                 "format": "date-time",
                 "type": ["string", "null"]
+              },
+              "watcher_tool": {
+                "description": "The exact Script tool version its Watcher runs.",
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -85733,6 +86008,9 @@
               "pause_after_failures",
               "router",
               "watcher",
+              "router_tool",
+              "watcher_tool",
+              "allowed_script_tools",
               "scratch_space_id",
               "watcher_next_at",
               "status",
@@ -85815,7 +86093,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Script": {
@@ -85889,7 +86167,7 @@
           },
           "Watcher": {
             "additionalProperties": false,
-            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its stdout is a JSON array of events.",
+            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its output is a JSON array of events.",
             "properties": {
               "every_seconds": {
                 "description": "Seconds between two runs: one minute to one year.",
@@ -85897,14 +86175,22 @@
                 "type": "integer"
               },
               "script": {
-                "$ref": "#/components/schemas/Script"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Script"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Its code. None when the Duty's `watcher_tool` names a Script tool."
               },
               "while_busy": {
                 "$ref": "#/components/schemas/WhileBusy",
                 "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds", "while_busy"],
+            "required": ["every_seconds", "while_busy"],
             "type": "object"
           },
           "WhileBusy": {
@@ -86056,6 +86342,13 @@
                   }
                 ]
               },
+              "allowed_script_tools": {
+                "description": "The exact Script tool versions its inline scripts may call.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "approval_mode": {
                 "anyOf": [
                   {
@@ -86181,6 +86474,10 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "router_tool": {
+                "description": "The exact Script tool version that is its Router (#1657).",
+                "type": ["string", "null"]
+              },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
                 "format": "uuid",
@@ -86256,6 +86553,10 @@
                 "description": "When the Watcher runs next.",
                 "format": "date-time",
                 "type": ["string", "null"]
+              },
+              "watcher_tool": {
+                "description": "The exact Script tool version its Watcher runs.",
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -86278,6 +86579,9 @@
               "pause_after_failures",
               "router",
               "watcher",
+              "router_tool",
+              "watcher_tool",
+              "allowed_script_tools",
               "scratch_space_id",
               "watcher_next_at",
               "status",
@@ -86360,7 +86664,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Script": {
@@ -86434,7 +86738,7 @@
           },
           "Watcher": {
             "additionalProperties": false,
-            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its stdout is a JSON array of events.",
+            "description": "A script that polls an outside service on its own interval, independent of\nthe Duty's time trigger. Its output is a JSON array of events.",
             "properties": {
               "every_seconds": {
                 "description": "Seconds between two runs: one minute to one year.",
@@ -86442,14 +86746,22 @@
                 "type": "integer"
               },
               "script": {
-                "$ref": "#/components/schemas/Script"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Script"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Its code. None when the Duty's `watcher_tool` names a Script tool."
               },
               "while_busy": {
                 "$ref": "#/components/schemas/WhileBusy",
                 "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds", "while_busy"],
+            "required": ["every_seconds", "while_busy"],
             "type": "object"
           },
           "WhileBusy": {
@@ -103361,6 +103673,383 @@
   },
   {
     "json": false,
+    "method": "GET",
+    "name": "script-tool-effects",
+    "path": "/api/registry/{id}/{version}/script/effects",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "ScriptEffectsResponse": {
+            "description": "Response body describing a Script tool version's Declared Effects and schemas.",
+            "properties": {
+              "bundled_app": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "declared_effects": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "dependencies": {
+                "items": {
+                  "$ref": "#/components/schemas/ScriptToolDependency"
+                },
+                "type": "array"
+              },
+              "id": {
+                "type": "string"
+              },
+              "image": {
+                "type": ["string", "null"]
+              },
+              "input_schema": {},
+              "language": {
+                "$ref": "#/components/schemas/ScriptLanguage"
+              },
+              "output_schema": {},
+              "pure": {
+                "type": "boolean"
+              },
+              "replay": {
+                "$ref": "#/components/schemas/ScriptReplay"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "version",
+              "language",
+              "replay",
+              "declared_effects",
+              "pure",
+              "bundled_app",
+              "image",
+              "input_schema",
+              "output_schema",
+              "dependencies"
+            ],
+            "type": "object"
+          },
+          "ScriptLanguage": {
+            "description": "Supported implementation languages for Script tools (#1657 d2, d31).",
+            "enum": ["python", "shell", "typescript"],
+            "type": "string"
+          },
+          "ScriptReplay": {
+            "description": "Replay safety declared for a Script tool version (ADR 0106, #1657 d1).",
+            "enum": ["read_only", "idempotent", "unsafe"],
+            "type": "string"
+          },
+          "ScriptToolDependency": {
+            "description": "Pinned dependency lock bundle stored at registration time.",
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "digest": {
+                "description": "The stored bundle's `core_blobs` digest.",
+                "type": "string"
+              },
+              "ecosystem": {
+                "type": "string"
+              },
+              "lock_digest": {
+                "type": "string"
+              },
+              "tenant": {
+                "type": "string"
+              },
+              "tool_id": {
+                "type": "string"
+              },
+              "tool_version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "tenant",
+              "tool_id",
+              "tool_version",
+              "ecosystem",
+              "lock_digest",
+              "digest",
+              "created_at"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ScriptEffectsResponse"
+        }
+      }
+    },
+    "source": "server/src/apps/registry/views/script_tools.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "script-tool-invocations",
+    "path": "/api/registry/{id}/{version}/script/invocations",
+    "query_parameters": ["invocation", "limit", "offset"],
+    "responses": {
+      "200": {
+        "definitions": {
+          "InvocationRecord": {
+            "description": "Stored audit record for one Script tool invocation.",
+            "properties": {
+              "caller_kind": {
+                "type": "string"
+              },
+              "caller_subject": {
+                "type": "string"
+              },
+              "dispatched_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "duty_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "ended_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "error": {
+                "type": ["string", "null"]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "idempotency_key": {
+                "type": ["string", "null"]
+              },
+              "image_digest": {
+                "description": "The image the Runner reported; empty until the command ended.",
+                "type": ["string", "null"]
+              },
+              "logs": {},
+              "node": {
+                "type": "string"
+              },
+              "output": {},
+              "parent_invocation_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "replay": {
+                "$ref": "#/components/schemas/ScriptReplay"
+              },
+              "run_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "started_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/components/schemas/InvocationStatus"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "tenant": {
+                "type": "string"
+              },
+              "tool_id": {
+                "type": "string"
+              },
+              "tool_version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "tenant",
+              "node",
+              "tool_id",
+              "tool_version",
+              "run_id",
+              "task_id",
+              "duty_id",
+              "caller_kind",
+              "caller_subject",
+              "parent_invocation_id",
+              "output",
+              "dispatched_at",
+              "image_digest",
+              "idempotency_key",
+              "replay",
+              "status",
+              "error",
+              "logs",
+              "started_at",
+              "ended_at"
+            ],
+            "type": "object"
+          },
+          "InvocationStatus": {
+            "description": "Lifecycle state of one Script tool invocation (ADR 0106).",
+            "enum": [
+              "running",
+              "succeeded",
+              "failed",
+              "cancelled",
+              "uncertain"
+            ],
+            "type": "string"
+          },
+          "ScriptInvocationsResponse": {
+            "description": "Response body listing invocation audit records.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "invocations": {
+                "items": {
+                  "$ref": "#/components/schemas/InvocationRecord"
+                },
+                "type": "array"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version", "invocations"],
+            "type": "object"
+          },
+          "ScriptReplay": {
+            "description": "Replay safety declared for a Script tool version (ADR 0106, #1657 d1).",
+            "enum": ["read_only", "idempotent", "unsafe"],
+            "type": "string"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ScriptInvocationsResponse"
+        }
+      }
+    },
+    "source": "server/src/apps/registry/views/script_tools.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "script-tool-tests",
+    "path": "/api/registry/{id}/{version}/script/tests",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "ScriptTestsResponse": {
+            "description": "Response body listing deterministic example test receipts.",
+            "properties": {
+              "all_passed": {
+                "type": "boolean"
+              },
+              "id": {
+                "type": "string"
+              },
+              "tests": {
+                "items": {
+                  "$ref": "#/components/schemas/ScriptToolTestReceipt"
+                },
+                "type": "array"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version", "all_passed", "tests"],
+            "type": "object"
+          },
+          "ScriptToolTestReceipt": {
+            "description": "Deterministic example test receipt stored for a Script tool version.",
+            "properties": {
+              "error": {
+                "type": ["string", "null"]
+              },
+              "image_digest": {
+                "description": "The image the Runner reported for this example.",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "output_digest": {
+                "type": ["string", "null"]
+              },
+              "passed": {
+                "type": "boolean"
+              },
+              "ran_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "tenant": {
+                "type": "string"
+              },
+              "tool_id": {
+                "type": "string"
+              },
+              "tool_version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "tenant",
+              "tool_id",
+              "tool_version",
+              "name",
+              "passed",
+              "output_digest",
+              "error",
+              "image_digest",
+              "ran_at"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ScriptTestsResponse"
+        }
+      }
+    },
+    "source": "server/src/apps/registry/views/script_tools.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
     "method": "POST",
     "name": "memory-grant-unshare",
     "path": "/api/memory/grants/{grant}/unshare",
@@ -103545,6 +104234,181 @@
     },
     "source": "server/src/apps/knowledge/views/memory.rs",
     "uuid_parameters": ["supersession"]
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "script-tool-try",
+    "path": "/api/registry/{id}/{version}/script/try",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "ScriptReplay": {
+            "description": "Replay safety declared for a Script tool version (ADR 0106, #1657 d1).",
+            "enum": ["read_only", "idempotent", "unsafe"],
+            "type": "string"
+          },
+          "TryScriptToolResponse": {
+            "description": "Response body for a direct \"try it\" Script tool dispatch.",
+            "properties": {
+              "agent": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "deduplicated": {
+                "type": "boolean"
+              },
+              "error": {
+                "type": ["string", "null"]
+              },
+              "image_digest": {
+                "description": "The image the command ran in. Empty until the command ended.",
+                "type": ["string", "null"]
+              },
+              "invocation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "logs": {},
+              "output": {},
+              "replay": {
+                "$ref": "#/components/schemas/ScriptReplay"
+              },
+              "status": {
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "tool": {
+                "$ref": "#/components/schemas/EntityRef"
+              }
+            },
+            "required": [
+              "invocation_id",
+              "status",
+              "deduplicated",
+              "tool",
+              "agent",
+              "task_id",
+              "thread_id",
+              "replay",
+              "image_digest",
+              "output",
+              "error",
+              "logs"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TryScriptToolResponse"
+        }
+      },
+      "202": {
+        "definitions": {
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "ScriptReplay": {
+            "description": "Replay safety declared for a Script tool version (ADR 0106, #1657 d1).",
+            "enum": ["read_only", "idempotent", "unsafe"],
+            "type": "string"
+          },
+          "TryScriptToolResponse": {
+            "description": "Response body for a direct \"try it\" Script tool dispatch.",
+            "properties": {
+              "agent": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "deduplicated": {
+                "type": "boolean"
+              },
+              "error": {
+                "type": ["string", "null"]
+              },
+              "image_digest": {
+                "description": "The image the command ran in. Empty until the command ended.",
+                "type": ["string", "null"]
+              },
+              "invocation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "logs": {},
+              "output": {},
+              "replay": {
+                "$ref": "#/components/schemas/ScriptReplay"
+              },
+              "status": {
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "tool": {
+                "$ref": "#/components/schemas/EntityRef"
+              }
+            },
+            "required": [
+              "invocation_id",
+              "status",
+              "deduplicated",
+              "tool",
+              "agent",
+              "task_id",
+              "thread_id",
+              "replay",
+              "image_digest",
+              "output",
+              "error",
+              "logs"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TryScriptToolResponse"
+        }
+      }
+    },
+    "source": "server/src/apps/registry/views/script_tools.rs",
+    "uuid_parameters": []
   },
   {
     "json": true,

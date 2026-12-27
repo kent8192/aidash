@@ -3,7 +3,7 @@ DO $$
 DECLARE definition text; edited text;
 BEGIN
   IF EXISTS (SELECT 1 FROM registry WHERE kind = 'model' AND metadata->'config' ? 'model_family') THEN
-    RAISE EXCEPTION 'registry 0140_model_family cannot be reversed while Definitions use model_family'
+    RAISE EXCEPTION 'registry 0144_model_family cannot be reversed while Definitions use model_family'
       USING ERRCODE = '55000';
   END IF;
   ALTER TABLE registry DROP CONSTRAINT IF EXISTS registry_model_family;

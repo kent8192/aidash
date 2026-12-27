@@ -886,7 +886,7 @@ pub(crate) async fn compute_layer_diff(
 	};
 
 	crate::database::provider_io::require_no_transaction("Goal evidence Task Layer diff");
-	let baseline = match fold::load_base(
+	let mut baseline = match fold::load_base(
 		store,
 		&plan.tenant,
 		&plan.base.digest,
@@ -898,6 +898,9 @@ pub(crate) async fn compute_layer_diff(
 		Err(Error::NotFound(_)) => return Ok(LayerDiff::default()),
 		Err(error) => return Err(error),
 	};
+	// Match the live Runner manifest's `.git` metadata exclusion across both
+	// live and saved comparisons so switching sources never invents deletions.
+	baseline.retain(|path, _| !is_git_metadata_path(path));
 
 	let mut current: BTreeMap<String, (Option<Digest>, Option<u64>)> = BTreeMap::new();
 	match plan.source {
@@ -930,6 +933,9 @@ pub(crate) async fn compute_layer_diff(
 				};
 				let next = result.files.last().map(|file| file.path.clone());
 				for file in result.files {
+					if is_git_metadata_path(&file.path) {
+						continue;
+					}
 					let digest = file.sha256.parse::<Digest>().ok();
 					current.insert(file.path, (digest, Some(file.size)));
 				}
@@ -950,6 +956,9 @@ pub(crate) async fn compute_layer_diff(
 				Err(error) => return Err(error),
 			};
 			for (path, digest) in files {
+				if is_git_metadata_path(&path) {
+					continue;
+				}
 				current.insert(path, (Some(digest), None));
 			}
 		}
@@ -971,6 +980,10 @@ pub(crate) async fn compute_layer_diff(
 		omitted,
 		digests,
 	})
+}
+
+fn is_git_metadata_path(path: &str) -> bool {
+	path.split('/').any(|segment| segment == ".git")
 }
 
 struct PendingLayerChange {
@@ -1587,6 +1600,15 @@ mod layer_diff_tests {
 
 	fn digest(hex_char: char) -> Digest {
 		hex_char.to_string().repeat(64).parse().unwrap()
+	}
+
+	#[test]
+	fn layer_diff_filters_git_metadata_paths_consistently() {
+		assert!(is_git_metadata_path(".git/HEAD"));
+		assert!(is_git_metadata_path("subrepo/.git/config"));
+		assert!(is_git_metadata_path(".git"));
+		assert!(!is_git_metadata_path(".gitignore"));
+		assert!(!is_git_metadata_path("src/git_helper.rs"));
 	}
 
 	#[test]

@@ -17,6 +17,10 @@ pub enum GoalNotice {
 	AnswerInvalid {
 		error: String,
 	},
+	/// The Task asks for a form the final answer does not have (#1657 d21).
+	AnswerFormRefused {
+		reason: String,
+	},
 	HoldingWork {
 		tools: Vec<String>,
 	},
@@ -69,6 +73,13 @@ impl Notify for GoalNotice {
 				),
 			)
 			.quoting(Quote::new(QuoteAuthor::InputDecoder, error)),
+			Self::AnswerFormRefused { reason } => AgentNotice::new(
+				agent_code!("answer_form_refused"),
+				statement!(
+					"The final answer was not published because it does not have the form its Task asks for; the check is quoted here. An answer that holds only the corrected final answer is published."
+				),
+			)
+			.quoting(Quote::new(QuoteAuthor::InputDecoder, reason)),
 			Self::HoldingWork { tools } => AgentNotice::new(
 				agent_code!("work_still_held"),
 				statement!(

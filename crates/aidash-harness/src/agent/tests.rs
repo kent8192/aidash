@@ -339,6 +339,8 @@ struct State {
 	judged_states: Mutex<Vec<Value>>,
 	/// The Duty script the Run executes instead of a model (#1011).
 	duty_script: aidash_domain::duties::scripts::TaskScript,
+	/// How the Script tool call the Run was made for ends (#1657).
+	script_tool: Mutex<Option<Result<Value>>>,
 	outage_turn: Mutex<aidash_application::ports::activation::OutageTurn>,
 	goal_attachment_digests: Mutex<VecDeque<Vec<aidash_domain::goal::evidence::AttachmentDigest>>>,
 	goal_verified_reads: Mutex<VecDeque<Vec<aidash_domain::goal::evidence::VerifiedReadDigest>>>,
@@ -1787,6 +1789,15 @@ impl ExecutionEnvironment for Backend {
 		}
 	}
 
+	async fn run_script_tool(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+		_invocation: Uuid,
+	) -> Result<Value> {
+		self.record("environment.run_script_tool");
+		self.0.script_tool.lock().unwrap().take().unwrap()
+	}
 	async fn poll_operation(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
@@ -2597,6 +2608,7 @@ fn fixture() -> Fixture {
 		approval_evidence: Mutex::new(vec![]),
 		judged_states: Mutex::new(vec![]),
 		duty_script: Default::default(),
+		script_tool: Mutex::new(None),
 		outage_turn: Mutex::new(aidash_application::ports::activation::OutageTurn::Now),
 		goal_attachment_digests: Mutex::new(VecDeque::new()),
 		goal_verified_reads: Mutex::new(VecDeque::new()),

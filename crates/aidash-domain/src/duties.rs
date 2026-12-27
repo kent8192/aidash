@@ -211,6 +211,17 @@ pub struct Definition {
 	/// reports events.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub watcher: Option<scripts::Watcher>,
+	/// The exact Script tool version that is its Router, in place of an inline
+	/// one, such as `route-invoice@1.2.0` (#1657).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub router_tool: Option<String>,
+	/// The exact Script tool version its Watcher runs, in place of an inline
+	/// script; `watcher` still gives the interval.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub watcher_tool: Option<String>,
+	/// The exact Script tool versions an inline Router or Watcher may call.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub allowed_script_tools: Vec<String>,
 	/// The named Scratch Space every Task it starts works in; None works in
 	/// its Node's default space (#1274).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -295,16 +306,71 @@ impl Definition {
 				"a Duty's maximum lateness must be between one minute and seven days".into(),
 			));
 		}
-		if let Some(router) = &self.router {
-			router.validate()?;
-		}
-		if let Some(watcher) = &self.watcher {
-			watcher.validate()?;
-		}
+		self.validate_scripts()?;
 		match &self.trigger {
 			Some(trigger) => trigger.validate(now),
 			None => Ok(()),
 		}
+	}
+
+	fn validate_scripts(&self) -> Result<()> {
+		if let Some(router) = &self.router {
+			router.validate()?;
+			if self.router_tool.is_some() {
+				return Err(Error::Invalid(
+					"a Duty's Router is inline code or a router_tool, not both".into(),
+				));
+			}
+		}
+		match &self.watcher {
+			Some(watcher) => {
+				watcher.validate()?;
+				if watcher.script.is_some() == self.watcher_tool.is_some() {
+					return Err(Error::Invalid(
+						"a Duty's Watcher needs either a script or a watcher_tool".into(),
+					));
+				}
+			}
+			None if self.watcher_tool.is_some() => {
+				return Err(Error::Invalid(
+					"a watcher_tool needs a watcher with every_seconds".into(),
+				));
+			}
+			None => {}
+		}
+		for tool in self.router_tool.iter().chain(&self.watcher_tool) {
+			scripts::validate_script_tool_ref(tool)?;
+		}
+		scripts::validate_allowed_script_tools(&self.allowed_script_tools)
+	}
+
+	/// What decides about each event no Task booked, if anything does.
+	pub fn router_program(&self) -> Option<scripts::Program<'_>> {
+		match (&self.router_tool, &self.router) {
+			(Some(tool), _) => Some(scripts::Program::Tool(tool)),
+			(None, Some(script)) => Some(scripts::Program::Inline(script)),
+			(None, None) => None,
+		}
+	}
+
+	/// What its Watcher runs and how often, if it has one.
+	pub fn watcher_program(&self) -> Option<(scripts::Program<'_>, i64)> {
+		let watcher = self.watcher.as_ref()?;
+		let program = match (&self.watcher_tool, &watcher.script) {
+			(Some(tool), _) => scripts::Program::Tool(tool),
+			(None, Some(script)) => scripts::Program::Inline(script),
+			(None, None) => return None,
+		};
+		Some((program, watcher.every_seconds))
+	}
+
+	/// Every Script tool version it names, for a check of their approval.
+	pub fn script_tools(&self) -> impl Iterator<Item = &str> {
+		self.router_tool
+			.iter()
+			.chain(&self.watcher_tool)
+			.chain(&self.allowed_script_tools)
+			.map(String::as_str)
 	}
 }
 
@@ -488,6 +554,18 @@ pub struct Patch {
 	/// A new Watcher, or `{"kind": "none"}` to remove it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub watcher: Option<scripts::WatcherChoice>,
+	/// The exact Script tool version to use as its Router in place of an
+	/// inline one, or `{"kind": "none"}` to remove it (#1657).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub router_tool: Option<scripts::ToolChoice>,
+	/// The exact Script tool version its Watcher runs in place of an inline
+	/// script, or `{"kind": "none"}` to remove it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub watcher_tool: Option<scripts::ToolChoice>,
+	/// The exact Script tool versions an inline Router or Watcher may call;
+	/// replaces the whole list.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub allowed_script_tools: Option<Vec<String>>,
 	/// A named Scratch Space, or `"default"` for the Node's own space.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub scratch_space_id: Option<ScratchChoice>,
@@ -591,16 +669,7 @@ impl Patch {
 		if let Some(lateness) = self.max_lateness_seconds {
 			next.max_lateness_seconds = lateness;
 		}
-		match &self.router {
-			Some(scripts::ScriptChoice::Set(script)) => next.router = Some(script.clone()),
-			Some(scripts::ScriptChoice::Remove(_)) => next.router = None,
-			None => {}
-		}
-		match &self.watcher {
-			Some(scripts::WatcherChoice::Set(watcher)) => next.watcher = Some(watcher.clone()),
-			Some(scripts::WatcherChoice::Remove(_)) => next.watcher = None,
-			None => {}
-		}
+		self.apply_scripts(&mut next);
 		match self.scratch_space_id {
 			Some(ScratchChoice::Space(id)) => next.scratch_space_id = Some(id),
 			Some(ScratchChoice::Default(_)) => next.scratch_space_id = None,
@@ -608,6 +677,59 @@ impl Patch {
 		}
 		let retimed = next.trigger != definition.trigger;
 		(next, retimed)
+	}
+
+	/// Naming a Script tool takes the place of an inline script, and an inline
+	/// script that of a Script tool. A change that sets both is left as it is
+	/// for [`Definition::validate`] to refuse.
+	fn apply_scripts(&self, next: &mut Definition) {
+		use scripts::{ScriptChoice, ToolChoice, WatcherChoice};
+		match &self.router {
+			Some(ScriptChoice::Set(script)) => {
+				next.router = Some(script.clone());
+				next.router_tool = None;
+			}
+			Some(ScriptChoice::Remove(_)) => next.router = None,
+			None => {}
+		}
+		match &self.router_tool {
+			Some(ToolChoice::Set(tool)) => {
+				next.router_tool = Some(tool.clone());
+				if self.router.is_none() {
+					next.router = None;
+				}
+			}
+			Some(ToolChoice::Remove(_)) => next.router_tool = None,
+			None => {}
+		}
+		match &self.watcher {
+			Some(WatcherChoice::Set(watcher)) => {
+				next.watcher = Some(watcher.clone());
+				if watcher.script.is_some() {
+					next.watcher_tool = None;
+				}
+			}
+			Some(WatcherChoice::Remove(_)) => {
+				next.watcher = None;
+				next.watcher_tool = None;
+			}
+			None => {}
+		}
+		match &self.watcher_tool {
+			Some(ToolChoice::Set(tool)) => {
+				next.watcher_tool = Some(tool.clone());
+				if self.watcher.is_none()
+					&& let Some(watcher) = &mut next.watcher
+				{
+					watcher.script = None;
+				}
+			}
+			Some(ToolChoice::Remove(_)) => next.watcher_tool = None,
+			None => {}
+		}
+		if let Some(tools) = &self.allowed_script_tools {
+			next.allowed_script_tools = tools.clone();
+		}
 	}
 }
 

@@ -47,7 +47,7 @@ impl Attribution {
 		}
 	}
 
-	async fn for_run(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<Self> {
+	pub(crate) async fn for_run(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<Self> {
 		let row = native::query(
 			&Query::select()
 				.columns(["tenant", "node"].map(Alias::new))
@@ -389,6 +389,26 @@ async fn reopen_call(tx: &mut dyn TransactionExecutor, call: Uuid) -> Result<()>
 	.execute(&mut *tx)
 	.await?;
 	Ok(())
+}
+
+/// Whether an attempt of the logical call may still bring its answer.
+pub(crate) async fn is_open(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	call: Uuid,
+) -> Result<bool> {
+	let open: Option<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("model_calls"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("id").eq(Expr::value(call)))
+			.and_where(Expr::col("ended_at").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	Ok(open.is_some())
 }
 
 pub(crate) async fn finish_auxiliary(

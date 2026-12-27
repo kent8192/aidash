@@ -16,7 +16,7 @@
 use super::{
 	DEFAULT_MAX_LATENESS_SECONDS, DEFAULT_PAUSE_AFTER_FAILURES, Definition, Patch, Trigger,
 	events::TriggerKind,
-	scripts::{Script, ScriptChoice, Watcher, WatcherChoice},
+	scripts::{Script, ScriptChoice, ToolChoice, Watcher, WatcherChoice},
 };
 use crate::{
 	Error, Result,
@@ -58,6 +58,15 @@ pub struct Template {
 	/// The script that polls an outside service on its own interval.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub watcher: Option<Watcher>,
+	/// The exact Script tool version that is its Router (#1657).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub router_tool: Option<String>,
+	/// The exact Script tool version its Watcher runs.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub watcher_tool: Option<String>,
+	/// The exact Script tool versions its inline scripts may call.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub allowed_script_tools: Vec<String>,
 	/// The Duty Triggers the template expects, each with what to set up.
 	#[serde(default)]
 	pub triggers: Vec<ExpectedTrigger>,
@@ -65,6 +74,13 @@ pub struct Template {
 	/// it when their Node has approved it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub agent: Option<SuggestedAgent>,
+}
+
+fn tool_choice(tool: Option<&String>) -> ToolChoice {
+	match tool {
+		Some(tool) => ToolChoice::Set(tool.clone()),
+		None => ToolChoice::Remove(super::NoTrigger::None),
+	}
 }
 
 /// A Duty Trigger a template expects, and a short instruction for whoever
@@ -332,6 +348,9 @@ impl Template {
 			goal: definition.goal.clone(),
 			router: definition.router.clone(),
 			watcher: definition.watcher.clone(),
+			router_tool: definition.router_tool.clone(),
+			watcher_tool: definition.watcher_tool.clone(),
+			allowed_script_tools: definition.allowed_script_tools.clone(),
 			triggers,
 			agent: definition
 				.agent
@@ -418,8 +437,8 @@ impl Template {
 		if let Some(router) = &self.router {
 			refuse_secret("Router", &router.source)?;
 		}
-		if let Some(watcher) = &self.watcher {
-			refuse_secret("Watcher", &watcher.script.source)?;
+		if let Some(script) = self.watcher.as_ref().and_then(|w| w.script.as_ref()) {
+			refuse_secret("Watcher", &script.source)?;
 		}
 		Ok(())
 	}
@@ -457,6 +476,9 @@ impl Template {
 			pause_after_failures: DEFAULT_PAUSE_AFTER_FAILURES,
 			router: self.router.clone(),
 			watcher: self.watcher.clone(),
+			router_tool: self.router_tool.clone(),
+			watcher_tool: self.watcher_tool.clone(),
+			allowed_script_tools: self.allowed_script_tools.clone(),
 			scratch_space_id: None,
 		}
 	}
@@ -477,6 +499,9 @@ impl Template {
 				Some(watcher) => WatcherChoice::Set(watcher.clone()),
 				None => WatcherChoice::Remove(super::NoTrigger::None),
 			}),
+			router_tool: Some(tool_choice(self.router_tool.as_ref())),
+			watcher_tool: Some(tool_choice(self.watcher_tool.as_ref())),
+			allowed_script_tools: Some(self.allowed_script_tools.clone()),
 			..Patch::default()
 		}
 	}

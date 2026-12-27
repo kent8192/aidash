@@ -170,6 +170,7 @@ async fn configurator_pins_offered_sandbox_tools_and_their_lifecycle() {
 	let [guide, agent] = configurator::definitions(NODE).unwrap();
 	let mut catalog = Catalog::new();
 	catalog.insert(guide);
+	catalog.insert(crate::registry::system::skills::configuring_apps_and_scripts().unwrap());
 	let companions = ["shell_poll", "shell_cancel", "python_poll", "python_cancel"];
 	for name in SANDBOX.iter().copied().chain(companions) {
 		catalog.core(name);
@@ -213,6 +214,7 @@ async fn configurator_tool_specs_explain_scratch_paths() {
 	let [guide, agent] = configurator::definitions(NODE).unwrap();
 	let mut catalog = Catalog::new();
 	catalog.insert(guide);
+	catalog.insert(crate::registry::system::skills::configuring_apps_and_scripts().unwrap());
 	for name in SANDBOX.iter().copied().chain([
 		"shell_poll",
 		"shell_cancel",

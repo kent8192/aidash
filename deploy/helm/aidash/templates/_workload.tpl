@@ -195,3 +195,11 @@ readOnly: true
 {{- define "aidash.workloadReady" -}}
 exec: { command: [python3, -I, /opt/aidash/workload_enrol.py, --ready, {{ . | toString | quote }}] }
 {{- end -}}
+
+{{- /* A gateway that signs or checks App API tokens gets their key and no other
+entry of the server's Secret. */ -}}
+{{- define "aidash.appApiKeyEnv" -}}
+{{- with .Values.server.existingSecret | default .Values.existingSecret -}}
+- { name: AIDASH_APP_API_TOKEN_KEY, valueFrom: { secretKeyRef: { name: {{ . | quote }}, key: AIDASH_APP_API_TOKEN_KEY, optional: true } } }
+{{- end -}}
+{{- end -}}

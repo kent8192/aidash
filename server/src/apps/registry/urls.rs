@@ -1,5 +1,5 @@
 //! Application endpoint registration and access policies.
-use super::views::{management, personal_agents};
+use super::views::{management, personal_agents, script_tools};
 use crate::apps::identity::services::boundary::AccessBoundary;
 use reinhardt::UnifiedRouter;
 
@@ -35,6 +35,14 @@ pub fn url_patterns() -> UnifiedRouter {
 			.endpoint(management::agent_plugin_import)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::agent_plugin_tools)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(script_tools::effects)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(script_tools::tests)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(script_tools::invocations)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(script_tools::try_script)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 	})
 }
