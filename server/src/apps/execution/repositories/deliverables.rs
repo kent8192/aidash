@@ -35,6 +35,7 @@ pub(crate) async fn record(
 		.columns(["id", "outside_versions"].map(Alias::new))
 		.from(Alias::new("task_executions"))
 		.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+		.and_where(Expr::col("home_node").eq(Expr::value(run.home_node.clone())))
 		.order_by(Alias::new("id"), Order::Asc);
 	let rows = crate::database::lock_order::query_all(
 		&mut *tx,
@@ -82,6 +83,8 @@ pub(crate) async fn record(
 		|update| {
 			update
 				.value_expr(Alias::new("outside_versions"), Expr::value(value))
+				.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+				.and_where(Expr::col("home_node").eq(Expr::value(run.home_node.clone())))
 				.and_where(Expr::col("id").eq(Expr::value(run.id)));
 		},
 	)
@@ -108,13 +111,14 @@ impl Store {
 	pub(crate) async fn outside_versions(
 		&self,
 		scope: &TenancyScope,
-		task: Uuid,
+		run: &Run,
 	) -> Result<Vec<OutsideVersion>> {
 		let rows = native::query(
 			&Query::select()
 				.column(Alias::new("outside_versions"))
 				.from(Alias::new("task_executions"))
-				.and_where(Expr::col("task_id").eq(Expr::value(task)))
+				.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+				.and_where(Expr::col("home_node").eq(Expr::value(run.home_node.clone())))
 				.order_by(Alias::new("created_at"), Order::Asc)
 				.order_by(Alias::new("id"), Order::Asc)
 				.to_string(PostgresQueryBuilder),

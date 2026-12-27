@@ -3492,7 +3492,8 @@ impl Store {
 			&& !impossible
 			&& completion.outcome != Some(aidash_domain::goal::TaskOutcome::CouldNot)
 		{
-			crate::apps::drives::jobs::require_exchange_archives(&mut **tx, t.id).await?;
+			// The plan checks declared byproducts. Recipients already have their
+			// Thread Attachments while Drive archives exchanges separately (ADR 0191).
 			crate::authorization::execution::conductor::plan::require_finished(
 				&mut **tx,
 				t.thread_id,

@@ -1,5 +1,15 @@
 [
   {
+    "scenario": "document_job_legacy",
+    "method": "GET",
+    "path": "/v2/document-jobs/00000000-0000-0000-0000-0000000000d0",
+    "status": 503,
+    "body": {
+      "code": "pod_unavailable",
+      "message": "Runner evidence unavailable"
+    }
+  },
+  {
     "scenario": "document_job_unknown",
     "method": "GET",
     "path": "/v2/document-jobs/00000000-0000-0000-0000-0000000000d0",

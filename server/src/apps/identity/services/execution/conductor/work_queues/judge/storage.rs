@@ -123,7 +123,7 @@ impl ManifestKey {
 
 /// The files read outside the judge's transaction.
 #[derive(Default)]
-pub(in crate::apps::identity::services::execution::conductor) struct FetchedFiles {
+pub(in super::super::super) struct FetchedFiles {
 	pods: BTreeMap<ManifestKey, StorageProbe>,
 	/// The digest of each path read from a saved tree, `None` when the tree
 	/// has no such file. The whole tree is `None` when it is not readable.

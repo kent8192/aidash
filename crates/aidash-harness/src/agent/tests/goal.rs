@@ -127,6 +127,105 @@ async fn unrelated_provider_activity_does_not_restart_the_goal_budget() {
 	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
 }
 
+/// ADR 0126: the final Model Turn remains a citable source, even when the
+/// response also carries provider activity (which alone is not evidence).
+#[tokio::test]
+async fn final_answer_with_provider_activity_becomes_citable_only_after_adoption() {
+	use aidash_domain::memory::{closing::eligible_ranges, journal_coverage::Coverage};
+
+	let mut fixture = goal_fixture();
+	let activity = json!({"type":"web_search_call","id":"lookup-final","status":"completed"});
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.response_activity = vec![activity.clone()];
+	fixture
+		.backend
+		.0
+		.goal_replies
+		.lock()
+		.unwrap()
+		.push_back(r#"{"verdict":"met","reason":"The final report is readable"}"#.into());
+
+	// The response is accepted, but its text has not crossed the completion gate.
+	advance_sources(&mut fixture).await.unwrap();
+	let epoch = fixture.run.state.tool().unwrap().response_epoch;
+	let before = fixture
+		.backend
+		.context_journal(fixture.run.id, 1, u64::MAX)
+		.await
+		.unwrap();
+	assert!(before.iter().any(|entry| matches!(&entry.event,
+		ContextEvent::Assistant { epoch: saved, text, provider_activity, .. }
+			if *saved == epoch && text.is_empty() && provider_activity.as_slice() == std::slice::from_ref(&activity)
+	)));
+	assert!(eligible_ranges(&before, &Coverage::default()).is_empty());
+
+	// A worker restoring the fenced response may revisit finalization.
+	let mut restored = fixture.run.clone();
+	restored.state.tool_mut().unwrap().finalizing = true;
+	for _ in 0..2 {
+		assert_eq!(
+			record_final_turn(&mut restored).unwrap(),
+			FinalTurn::Recorded
+		);
+	}
+	let appended: Vec<_> = restored
+		.context
+		.unjournaled(before.last().unwrap().seq)
+		.collect();
+	assert_eq!(appended.len(), 1);
+	assert!(
+		matches!(&appended[0].event, ContextEvent::Assistant { text, provider_activity, .. }
+		if text == "Completed task" && provider_activity.is_empty())
+	);
+
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert_eq!(
+		*fixture.backend.0.published.lock().unwrap(),
+		["Completed task"]
+	);
+	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 2);
+
+	// Read the immutable Journal, not the model-visible projection.
+	let journal = fixture
+		.backend
+		.context_journal(fixture.run.id, 1, u64::MAX)
+		.await
+		.unwrap();
+	let ranges = eligible_ranges(&journal, &Coverage::default());
+	let answers: Vec<_> = journal
+		.iter()
+		.filter(|entry| {
+			matches!(&entry.event,
+				ContextEvent::Assistant { epoch: saved, text, calls, .. }
+					if *saved == epoch && text == "Completed task" && calls.is_empty()
+			)
+		})
+		.collect();
+	assert_eq!(
+		answers.len(),
+		1,
+		"the adopted final answer must be citable exactly once"
+	);
+	assert_eq!(ranges, [answers[0].seq..=answers[0].seq]);
+	assert_eq!(
+		journal
+			.iter()
+			.filter_map(|entry| match &entry.event {
+				ContextEvent::Assistant {
+					provider_activity, ..
+				} => Some(provider_activity),
+				_ => None,
+			})
+			.flatten()
+			.filter(|item| **item == activity)
+			.count(),
+		1,
+		"finalization must not duplicate the original provider activity"
+	);
+}
+
 #[tokio::test]
 async fn revising_a_completion_attachment_resets_the_stalled_not_yet_budget() {
 	use aidash_domain::goal::evidence::AttachmentDigest;

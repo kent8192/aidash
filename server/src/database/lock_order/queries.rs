@@ -43,6 +43,7 @@ pub(crate) enum GatewayLock {
 		id: String,
 		version: String,
 	},
+	Definitions(std::collections::BTreeSet<(String, String)>),
 	RemoteAdmission {
 		run: Uuid,
 		source: String,
@@ -179,6 +180,20 @@ impl GatewayLock {
 				LockKey::Text(format!("{id}@{version}")),
 				LockMode::Share,
 			)],
+			Self::Definitions(keys) => {
+				let mut entries: Vec<_> = keys
+					.iter()
+					.map(|(id, version)| {
+						entry(
+							Registry,
+							LockKey::Text(format!("{id}@{version}")),
+							LockMode::Share,
+						)
+					})
+					.collect();
+				entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+				entries
+			}
 			Self::RemoteAdmission { run, .. } => vec![entry(
 				AuthorizationRemoteAdmissions,
 				LockKey::Uuid(*run),
@@ -266,6 +281,15 @@ impl GatewayLock {
 		}
 	}
 
+	/// Match a recorded SQL statement against the same function name used
+	/// to build the production request.
+	#[cfg(test)]
+	pub(crate) fn appears_in(&self, statement: &str) -> bool {
+		let (call, _) = self.sql_call();
+		let (name, _) = call.split_once('(').expect("gateway function call");
+		statement.contains(name)
+	}
+
 	fn sql_call(&self) -> (&'static str, Vec<SimpleExpr>) {
 		match self {
 			Self::Policy(_) => ("public.aidash_lock_policy()", vec![]),
@@ -326,6 +350,10 @@ impl GatewayLock {
 					Expr::value(id.as_str()).into(),
 					Expr::value(version.as_str()).into(),
 				],
+			),
+			Self::Definitions(keys) => (
+				"public.aidash_lock_definitions(?)",
+				vec![Expr::value(serde_json::json!(keys)).into()],
 			),
 			Self::RemoteAdmission { run, source, task } => (
 				"public.aidash_lock_remote_admission(?, ?, ?)",
@@ -471,7 +499,8 @@ fn make_request_fresh(
 		entries,
 		blocking,
 		proof_column: None,
-		record_column,
+		returned_keys: record_column
+			.map(|(resource, mode, column)| super::ReturnedKeys::Uuids(resource, mode, column)),
 		record_true_only,
 		record_if_affected,
 		fresh_insert,
@@ -701,7 +730,10 @@ pub(crate) async fn gateway_rows(
 		let (function, args) = lock.sql_call();
 		gateway_locks::locked_rows(function, args, scalar_column)
 	};
-	let (request, reply) = make_request(entries, behavior.is_none(), None, false, false);
+	let (mut request, reply) = make_request(entries, behavior.is_none(), None, false, false);
+	if matches!(lock, GatewayLock::Definitions(_)) {
+		request.returned_keys = Some(super::ReturnedKeys::Definitions);
+	}
 	let (rows, receipt) =
 		run_scoped_native(request, reply, native::query(&sql).fetch_all(&mut **tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
