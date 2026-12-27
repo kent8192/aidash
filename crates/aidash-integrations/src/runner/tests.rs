@@ -200,14 +200,20 @@ async fn payload_bearer_header_and_per_request_credential_rotation_are_preserved
 	assert_eq!(peers.len(), 2);
 	assert_ne!(peers[0], peers[1]);
 }
+mod legacy_reference;
+
 /// The refusals the Runner's own tests reproduce, in `runner/fixtures/`.
-#[tokio::test]
-async fn every_shared_refusal_is_read_by_its_code() {
-	let cases: Vec<Value> = serde_json::from_str(include_str!(concat!(
+fn shared_refusals() -> Vec<Value> {
+	serde_json::from_str(include_str!(concat!(
 		env!("CARGO_MANIFEST_DIR"),
 		"/../../runner/fixtures/runner-refusals.json"
 	)))
-	.unwrap();
+	.unwrap()
+}
+
+#[tokio::test]
+async fn every_shared_refusal_is_read_by_its_code() {
+	let cases = shared_refusals();
 	// The job is gone, and the caller decides what that means for its work.
 	let observed = [
 		"document_job_unknown",

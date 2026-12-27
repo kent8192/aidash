@@ -7,6 +7,16 @@ export const tenantSubject = {
   subject: "alice",
 } as const;
 
+/** Registry projection after registering only a model and instructions. */
+export function minimalAgentConfig() {
+  return {
+    model: { id: "model", version: "1.0.0" },
+    instructions: "Collect evidence.",
+    harness_contract: "structured@4",
+    projection_version: "native",
+  };
+}
+
 /** An Agent version's Reference Document extractions (#1168). Agent details
  * poll them; a version without uploaded documents lists none. */
 export const noAgentDocuments = {

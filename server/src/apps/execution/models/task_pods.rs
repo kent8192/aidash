@@ -538,3 +538,18 @@ pub struct PodHeartbeat {
 	#[field(null = true)]
 	pub lease_expires_at: Option<DateTime<Utc>>,
 }
+
+#[model(app_label = "execution", table_name = "execution_staging_claims")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct StagingClaim {
+	#[field(primary_key = true, field_type = "text")]
+	pub id: String,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field]
+	pub scratch_space_id: Uuid,
+	#[field]
+	pub owner: Uuid,
+	#[field]
+	pub until: DateTime<Utc>,
+}

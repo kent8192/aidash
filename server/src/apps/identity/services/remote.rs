@@ -71,6 +71,25 @@ async fn description_lease_mode(
 	.map(|(scope, description)| (scope.into_access(), description))
 	.map_err(Into::into)
 }
+async fn terminal_replay_lease(
+	f: &Federation,
+	node: &str,
+	id: Uuid,
+	admission_id: Uuid,
+) -> Result<(
+	Access,
+	Option<aidash_domain::federation::execution::node_handoff::NodeHandoff>,
+)> {
+	aidash_application::authorization::source::grants::terminal_replay_lease(
+		&crate::bootstrap::peer_home_execution_repository(f),
+		node,
+		id,
+		admission_id,
+	)
+	.await
+	.map(|(scope, handoff)| (scope.into_access(), handoff))
+	.map_err(Into::into)
+}
 
 /// The corpus a remote Run's semantic read draws from, as the Home records it
 /// for each remote retrieval. Read after the live-grant checks above, and only
@@ -150,6 +169,20 @@ impl RemoteGrants {
 		input: PrepareInput,
 	) -> Result<Prepared> {
 		aidash_application::authorization::source::grants::prepare(
+			&crate::bootstrap::home_execution_repository(&self.runtime, actor),
+			task_id,
+			input,
+		)
+		.await
+		.map_err(Into::into)
+	}
+	pub async fn prepare_inherited(
+		&self,
+		actor: Actor,
+		task_id: Uuid,
+		input: PrepareInput,
+	) -> Result<Prepared> {
+		aidash_application::authorization::source::grants::prepare_inherited(
 			&crate::bootstrap::home_execution_repository(&self.runtime, actor),
 			task_id,
 			input,

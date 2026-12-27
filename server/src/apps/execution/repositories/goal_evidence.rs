@@ -85,7 +85,7 @@ pub(super) async fn collect_without_attachments(
 	let Some(goal) = goal else {
 		return Ok(evidence);
 	};
-	evidence.outside_versions = store.outside_versions(scope, run.task_id).await?;
+	evidence.outside_versions = store.outside_versions(scope, run).await?;
 	evidence.outside_versions.reverse();
 	let named = evidence::named_commands(goal);
 	if !named.is_empty() {
@@ -416,6 +416,7 @@ async fn collect_run_outside_versions(
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+			.and_where(Expr::col("home_node").eq(Expr::value(run.home_node.clone())))
 			.and_where(Expr::col("id").eq(Expr::value(run.id)))
 			.to_string(PostgresQueryBuilder),
 	)
@@ -424,21 +425,7 @@ async fn collect_run_outside_versions(
 	let Some(row) = row else {
 		return Ok(Vec::new());
 	};
-	let notes: BTreeMap<String, OutsideVersion> = row
-		.try_get::<Option<Value>>("outside_versions")?
-		.map(serde_json::from_value)
-		.transpose()?
-		.unwrap_or_default();
-	let mut notes: Vec<_> = notes.into_iter().collect();
-	// Invocation keys begin with run ID, response epoch and call cursor.
-	notes.sort_by_key(|(key, _)| {
-		let mut parts = key.split(':').skip(1);
-		(
-			parts.next().and_then(|epoch| epoch.parse::<i64>().ok()),
-			parts.next().and_then(|cursor| cursor.parse::<u64>().ok()),
-		)
-	});
-	let mut versions: Vec<_> = notes.into_iter().map(|(_, version)| version).collect();
+	let mut versions = super::deliverables::ordered_versions(&row)?;
 	versions.reverse();
 	Ok(versions)
 }
