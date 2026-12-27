@@ -2219,6 +2219,52 @@ impl ExecutionEnvironment for Environment<'_> {
 		}
 		Ok(evidence)
 	}
+	async fn judgment_settings(
+		&self,
+		run: &Run,
+	) -> Result<aidash_domain::goal::investigation::Settings> {
+		let store = self.federation.store.clone();
+		let scope = store.run_tenancy(run.id).await?;
+		let tenant = scope
+			.tenant_name()
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			))?
+			.as_str()
+			.to_owned();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						crate::apps::identity::repositories::goal_judge::settings(tx, &tenant).await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
+		.map_err(Into::into)
+	}
+
+	async fn judge_file(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		file: &aidash_application::ports::execution::investigation::File,
+	) -> Result<Option<(Uuid, Value)>> {
+		let held = match &self.authority {
+			Some(a) => a.release_if_held().await?,
+			None => false,
+		};
+		let result =
+			super::goal_evidence::judge_file(outside, &self.federation.store, run, run, file).await;
+		if held && let Some(a) = &self.authority {
+			a.rejoin().await?
+		}
+		result.map_err(Into::into)
+	}
 	async fn goal_judge_model(&self, run: &Run) -> Result<Option<Entry>> {
 		use crate::apps::identity::repositories::goal_judge;
 		let scope = self.federation.store.run_tenancy(run.id).await?;

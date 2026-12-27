@@ -2,6 +2,8 @@
 
 use super::*;
 use aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT;
+use aidash_application::ports::execution::investigation as investigate;
+use aidash_domain::goal::investigation::{Extension, Investigation, Observation, Policy};
 use aidash_domain::provider::cache::HistoryWindow;
 use aidash_domain::{
 	goal::{
@@ -129,6 +131,7 @@ impl Executor<'_> {
 		{
 			return self.restart_after_evidence_change(run, token).await;
 		}
+		let investigating = run.context.judgment_policy == Policy::Investigate;
 		let guard = self.environment.authority();
 		let store = self.environment.store();
 		let mut last_error = None;
@@ -175,39 +178,138 @@ impl Executor<'_> {
 			}
 		}
 		if record.is_none() && last_error.is_none() {
+			if investigating {
+				let fingerprint = key.canonical_digest();
+				if run
+					.context
+					.investigation
+					.as_ref()
+					.is_none_or(|s| s.fingerprint != fingerprint)
+				{
+					let settings = self.environment.judgment_settings(run).await?;
+					run.context.investigation = Some(Box::new(Investigation::new(
+						Uuid::new_v5(&run.id, fingerprint.as_bytes()),
+						fingerprint,
+						settings.limits(run.task_id, None),
+					)));
+				}
+			}
 			while attempt_index < DEFAULT_MAX_PARSE_ATTEMPTS {
+				if investigating {
+					self.investigate_tools(outside, run, token).await?;
+					let state = run.context.investigation.as_ref().unwrap();
+					if state.exhausted() || state.incomplete {
+						let ceiling = self.environment.judgment_settings(run).await?.ceilings;
+						if let Some(increment) = state.extension(ceiling) {
+							if let Some(g) = guard {
+								g.action("human.request", "run", run.id).await?
+							}
+							let prompt = state.prompt(increment);
+							let request = home
+								.human_request(
+									run,
+									"APPROVAL_REQUIRED",
+									&prompt,
+									&format!(
+										"judgment:{}:extend:{}",
+										state.id,
+										state.answered.len()
+									),
+								)
+								.await?;
+							run.context.investigation.as_deref_mut().unwrap().pending =
+								Some(Extension {
+									request: request.id,
+									increment,
+								});
+							run.state = RunState::Waiting(Box::new(
+								aidash_domain::run_state::WaitingState::Human {
+									request_id: request.id,
+									answer_by: None,
+									resume: run.state.clone().resume()?,
+								},
+							));
+							store
+								.save_run(
+									run,
+									token,
+									aidash_domain::run_state::RunEventKind::GoalWaiting,
+								)
+								.await?;
+							return Ok(None);
+						}
+						run.context.investigation.as_deref_mut().unwrap().incomplete = true;
+						last_error = Some(Error::Invalid(
+							"Verification incomplete. No investigation allowance remains.".into(),
+						));
+						break;
+					}
+					if let Some(g) = guard {
+						g.recheck_inference().await?
+					}
+				}
 				let pending = PendingJudgment {
 					key: key.clone(),
 					attempt_index,
 					outcome: JudgmentOutcome::InFlightUnknown,
 				};
-				let (parsed, model, cost_nanocredits) = self
+				let call = self
 					.call_goal_judge(
 						outside, run, token, agent, visibility, &goal, answer, evidence, pending,
 					)
-					.await?;
-				let outcome = if let Some(judgment) = parsed {
-					let paid = VerdictRecord {
-						run_id: run.id,
-						response_epoch: epoch,
-						goal: goal.clone(),
-						judgment,
-						model: Some(model),
-						cost_nanocredits,
-						judged_at: chrono::Utc::now(),
-						input_digest: Some(digest.clone()),
-						identity: None,
-					};
-					record = Some(paid.clone());
-					JudgmentOutcome::Recorded(Box::new(paid))
-				} else {
-					JudgmentOutcome::Malformed
+					.await;
+				let (parsed, model, cost_nanocredits) = match call {
+					Err(Error::ContextOverflow) if investigating => {
+						last_error = Some(Error::Invalid(
+							"The required evidence could not fit the judge window.".into(),
+						));
+						break;
+					}
+					other => other?,
 				};
-				run.context.goal_judging.pending = Some(Box::new(PendingJudgment {
-					key: key.clone(),
-					attempt_index,
-					outcome,
-				}));
+				let progress = investigating
+					&& run.context.investigation.as_ref().is_some_and(|s| {
+						!s.calls.is_empty()
+							|| (s.exhausted()
+								&& s.attempts.last().is_some_and(|a| {
+									matches!(
+										a.outcome,
+										aidash_domain::goal::investigation::Outcome::Failed
+											| aidash_domain::goal::investigation::Outcome::NotSent
+									)
+								}))
+					});
+				if progress {
+					run.context.goal_judging.pending = None;
+				} else {
+					let outcome = if let Some(judgment) = parsed {
+						let judgment = if let Some(state) = run.context.investigation.as_ref() {
+							investigate::feedback(judgment, state)
+						} else {
+							judgment
+						};
+						let paid = VerdictRecord {
+							run_id: run.id,
+							response_epoch: epoch,
+							goal: goal.clone(),
+							judgment,
+							model: Some(model),
+							cost_nanocredits,
+							judged_at: chrono::Utc::now(),
+							input_digest: Some(digest.clone()),
+							identity: None,
+						};
+						record = Some(paid.clone());
+						JudgmentOutcome::Recorded(Box::new(paid))
+					} else {
+						JudgmentOutcome::Malformed
+					};
+					run.context.goal_judging.pending = Some(Box::new(PendingJudgment {
+						key: key.clone(),
+						attempt_index,
+						outcome,
+					}));
+				}
 				// Never contact Home with a paid result until another worker can recover it.
 				store.checkpoint_goal(run, token).await?;
 				if goal_changed(home, &goal, revision).await? {
@@ -224,9 +326,13 @@ impl Executor<'_> {
 				if record.is_some() {
 					break;
 				}
-				attempt_index += 1;
+				if progress {
+					attempt_index = 0;
+				} else {
+					attempt_index += 1;
+				}
 			}
-			if record.is_none() {
+			if record.is_none() && last_error.is_none() {
 				last_error = Some(Error::Invalid(
 					"The Goal judge returned invalid JSON".into(),
 				));
@@ -238,6 +344,12 @@ impl Executor<'_> {
 		}
 		let mut candidate;
 		let prompt = if let Some(record) = record {
+			if investigating
+				&& record.model.is_some()
+				&& let Some(g) = guard
+			{
+				g.recheck_inference().await?;
+			}
 			let record = match home.record_goal_verdict(&record, revision).await {
 				Ok(record) => record,
 				Err(Error::Conflict(_) | Error::Domain(aidash_domain::Error::Conflict(_)))
@@ -436,6 +548,59 @@ impl Executor<'_> {
 		Ok(None)
 	}
 
+	async fn investigate_tools(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &mut Run,
+		token: Uuid,
+	) -> Result<()> {
+		while let Some((state, ordinal, call)) = run
+			.context
+			.investigation
+			.as_deref()
+			.and_then(|s| s.next().map(|(i, c)| (s, i, c)))
+		{
+			if let Some(g) = self.environment.authority() {
+				g.recheck_inference().await?;
+				g.action("run.read", "run", run.id).await?;
+			}
+			let turn = state.turn;
+			let mut observation = investigate::refused(turn, ordinal);
+			match investigate::Query::parse(call).filter(|q| q.run() == run.id) {
+				Some(investigate::Query::Journal(j)) if j.through <= run.context.journal.head => {
+					let entries = self
+						.environment
+						.store()
+						.context_journal(run.id, j.from, j.through)
+						.await?;
+					observation = investigate::journal(turn, ordinal, run, &j, &entries);
+				}
+				Some(investigate::Query::File(f)) => {
+					if let Some((target, result)) =
+						self.environment.judge_file(outside, run, &f).await?
+					{
+						observation = Observation {
+							turn,
+							ordinal,
+							operation: "file_read".into(),
+							source_run: Some(run.id),
+							target: Some(target),
+							result,
+						};
+					}
+				}
+				_ => {}
+			}
+			run.context
+				.investigation
+				.as_deref_mut()
+				.unwrap()
+				.observe(observation, 0)?;
+			self.environment.store().checkpoint_goal(run, token).await?;
+		}
+		Ok(())
+	}
+
 	async fn judge_model(
 		&self,
 		run: &Run,
@@ -496,8 +661,23 @@ impl Executor<'_> {
 		} else {
 			None
 		};
-		let (request, window) =
+		let quoted;
+		let transcript = if run.context.investigation.is_some() {
+			quoted = investigate::conversation(transcript);
+			&quoted
+		} else {
+			transcript.as_ref()
+		};
+		let (mut request, window) =
 			build_judge_request(goal, transcript, answer, &config, evidence, cache.as_ref())?;
+		if let Some(state) = &run.context.investigation {
+			investigate::equip(
+				&mut request,
+				state,
+				json!([{"run":run.id,"journal_head":run.context.journal.head}]),
+				config.context_window,
+			)?;
+		}
 		let (judgment, cost_nanocredits) = self
 			.infer_auxiliary(
 				outside,
@@ -514,7 +694,11 @@ impl Executor<'_> {
 					prompt_cache: agent.prompt_cache,
 					retry_key: format!(
 						"{}:{}",
-						pending.key.canonical_digest(),
+						format!(
+							"{}:{}",
+							pending.key.canonical_digest(),
+							run.context.investigation.as_ref().map_or(0, |s| s.turn)
+						),
 						pending.attempt_index
 					),
 					judgment: Some(pending),

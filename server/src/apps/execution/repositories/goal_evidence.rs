@@ -842,3 +842,155 @@ async fn shell_observation(
 
 #[cfg(test)]
 mod tests;
+
+use aidash_application::ports::execution::investigation::File as JudgeFile;
+
+/// Resolve an exact publication under the judge and producing Run separately.
+/// Never invoke the worker tool: it would record a read by the submitter.
+async fn judge_target(
+	access: &mut Access,
+	store: &Store,
+	run: &Run,
+	file: &JudgeFile,
+) -> Result<Option<(Uuid, String, u64)>> {
+	if run.id != file.run
+		|| !run.is_local(store.deployment.as_str())
+		|| !access.run_visible(run.metadata()).await?
+	{
+		return Ok(None);
+	}
+	let Some(snapshot) = run.context.binding_snapshot.as_deref() else {
+		return Ok(None);
+	};
+	if !snapshot
+		.bindings
+		.iter()
+		.any(|b| b.excluded_reason.is_none() && b.definition.config["operation"] == "file_read")
+	{
+		return Ok(None);
+	}
+	crate::authorization::execution::recheck_run_tool(access, store, run, "file_read").await?;
+	let entries = Alias::new("drive_entries");
+	let versions = Alias::new("drive_versions");
+	let sql = Query::select()
+		.columns(["id", "digest", "size"].map(|n| (entries.clone(), Alias::new(n))))
+		.from(entries.clone())
+		.inner_join(
+			versions.clone(),
+			Condition::all()
+				.add(
+					Expr::col((entries.clone(), Alias::new("tenant")))
+						.equals((versions.clone(), Alias::new("tenant"))),
+				)
+				.add(
+					Expr::col((entries.clone(), Alias::new("drive_id")))
+						.equals((versions.clone(), Alias::new("drive_id"))),
+				)
+				.add(
+					Expr::col((entries.clone(), Alias::new("added_in_version")))
+						.equals((versions.clone(), Alias::new("version"))),
+				),
+		)
+		.and_where(
+			Expr::col((entries.clone(), Alias::new("tenant"))).eq(access.identity.tenant.clone()),
+		)
+		.and_where(Expr::col((entries.clone(), Alias::new("path"))).eq(file.path.clone()))
+		.and_where(Expr::col((versions.clone(), Alias::new("version"))).eq(file.version))
+		.and_where(Expr::col((versions.clone(), Alias::new("task_id"))).eq(run.task_id))
+		.and_where(Expr::col((versions, Alias::new("run_id"))).eq(run.id))
+		.limit(2)
+		.to_string(PostgresQueryBuilder);
+	let rows = crate::database::native::query(&sql)
+		.fetch_all(&mut **access.tx)
+		.await?;
+	let [row] = rows.as_slice() else {
+		return Ok(None);
+	};
+	let id = row.try_get("id")?;
+	verify_judge_target(access, store, run, id).await?;
+	Ok(Some((
+		id,
+		row.try_get("digest")?,
+		u64::try_from(row.try_get::<i64>("size")?).map_err(|_| Error::ContextOverflow)?,
+	)))
+}
+
+pub(crate) async fn verify_judge_target(
+	access: &mut Access,
+	store: &Store,
+	run: &Run,
+	id: Uuid,
+) -> Result<()> {
+	let denied = || Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ReadRecheckFailed);
+	if !drives::repository::source_visible(access, id).await? {
+		return Err(denied());
+	}
+	let mut retire = BTreeSet::new();
+	let mut participant = crate::authorization::execution::conductor::work_queues::borrow_run(
+		access,
+		&mut retire,
+		store,
+		run,
+	)
+	.await?
+	.ok_or_else(denied)?;
+	let visible = drives::repository::source_visible(&mut participant, id).await;
+	participant.finish_borrow().await?;
+	if !visible? {
+		return Err(denied());
+	}
+	Ok(())
+}
+
+pub(crate) async fn judge_file(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	judge: &Run,
+	run: &Run,
+	file: &JudgeFile,
+) -> Result<Option<(Uuid, Value)>> {
+	async fn plan(
+		store: &Store,
+		judge: &Run,
+		run: &Run,
+		file: &JudgeFile,
+	) -> Result<Option<(Uuid, String, u64)>> {
+		let mut access = required_access_for_run(store, &judge.metadata(), true).await?;
+		let result = judge_target(&mut access, store, run, file).await;
+		access.finish(result).await
+	}
+	let Some((id, digest, size)) = plan(store, judge, run, file).await? else {
+		return Ok(None);
+	};
+	if file.offset > size {
+		return Ok(None);
+	}
+	let tenant = store.run_tenancy(run.id).await?;
+	let tenant = tenant.tenant_name().ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::WrongScope,
+	))?;
+	let mut blob = super::stored_files::StoredBlob::new(tenant.as_str(), &digest, size);
+	let end = file
+		.offset
+		.saturating_add(u64::from(file.max_bytes))
+		.min(size);
+	let Some(bytes) = blob.read(store, outside, file.offset..end).await? else {
+		return Ok(None);
+	};
+	if plan(store, judge, run, file).await? != Some((id, digest.clone(), size)) {
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed,
+		));
+	}
+	let text = match std::str::from_utf8(&bytes) {
+		Ok(text) => text,
+		Err(e) if e.error_len().is_none() && end < size => {
+			std::str::from_utf8(&bytes[..e.valid_up_to()]).map_err(|_| Error::ContextOverflow)?
+		}
+		Err(_) => return Ok(None),
+	};
+	Ok(Some((
+		id,
+		serde_json::json!({"observer":"judge","version":file.version,"digest":digest,"offset":file.offset,"size":size,"next_offset":file.offset+text.len() as u64,"content":text}),
+	)))
+}

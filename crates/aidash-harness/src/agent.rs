@@ -6055,8 +6055,13 @@ impl<'a> Executor<'a> {
                         } else { answer_at_deadline(home.as_ref(), id).await? };
 					}
 					let response = h.response.ok_or_else(||Error::Conflict("human request has not been answered".into()))?;
-					let progress = &mut run.context.goal_judging;
-					if progress.pending_goal_request == Some(id) {
+					let extension=run.context.investigation.as_ref().and_then(|state|state.pending.as_ref()).is_some_and(|e|e.request==id);
+                    if extension {
+                        let ceiling=self.environment.judgment_settings(run).await?.ceilings;
+                        run.context.investigation.as_deref_mut().unwrap().answer(id,response["approved"]==true,ceiling);
+                    }
+                    let progress = &mut run.context.goal_judging;
+                    if progress.pending_goal_request == Some(id) {
 						progress.pending_goal_request = None;
 						if let Some(budget) = progress.budget.as_mut() {
 							budget.resume_after_human_answer(aidash_domain::goal::budget::HumanRequestId(id));
@@ -6108,7 +6113,7 @@ impl<'a> Executor<'a> {
 					}
                     let connection_answered = self.connection_answer(outside, run, &mut waiting, id, &response, guard, visibility).await?;
 					// MCP form data is disclosed to its server, not to the model.
-					if !connection_answered && h.kind != "MCP_ELICITATION"
+					if !extension && !connection_answered && h.kind != "MCP_ELICITATION"
 						&& !matches!(waiting, WaitingState::Reconciliation { .. })
 					{
 						// A Browser Handover's prompt holds the screen's routing token, which

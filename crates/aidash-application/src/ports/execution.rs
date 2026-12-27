@@ -1461,6 +1461,20 @@ pub trait ExecutionEnvironment: Send + Sync {
 			..Default::default()
 		})
 	}
+	async fn judgment_settings(
+		&self,
+		_run: &Run,
+	) -> Result<aidash_domain::goal::investigation::Settings> {
+		Ok(Default::default())
+	}
+	async fn judge_file(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_file: &investigation::File,
+	) -> Result<Option<(Uuid, Value)>> {
+		Ok(None)
+	}
 	async fn goal_judge_model(&self, _run: &Run) -> Result<Option<Entry>> {
 		Ok(None)
 	}
@@ -1704,6 +1718,7 @@ pub mod media;
 pub mod cancellation;
 
 pub mod completion;
+pub mod investigation;
 
 pub mod admission;
 

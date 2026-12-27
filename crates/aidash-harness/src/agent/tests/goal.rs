@@ -156,7 +156,19 @@ async fn goal_must_be_judged_before_a_task_completes() {
 	}));
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert_eq!(requests.len(), 4);
-	assert!(requests[1].tools.is_empty() && requests[1].provider_tools.is_empty());
+	assert!(requests[1].provider_tools.is_empty());
+	assert!(
+		requests[1]
+			.tools
+			.iter()
+			.any(|tool| tool.name == "journal_read")
+	);
+	assert!(
+		!requests[1]
+			.tools
+			.iter()
+			.any(|tool| tool.name == "drive_publish")
+	);
 	let judge = serde_json::to_string(&requests[1].context).unwrap();
 	assert!(
 		judge.contains("Verify that the report is readable") && judge.contains("Completed task")
@@ -1574,7 +1586,9 @@ async fn resumed_finalizing_conflict_reuses_paid_adopted_verdict_without_redispa
 			.iter()
 			.filter(|req| {
 				req.instructions
-					== aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT
+					== aidash_application::ports::execution::investigation::guide(
+						aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT,
+					)
 			})
 			.count()
 	};
@@ -1684,7 +1698,9 @@ async fn resumed_finalizing_conflict_discards_draft_and_verdict_when_new_turn_ne
 			.iter()
 			.filter(|req| {
 				req.instructions
-					== aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT
+					== aidash_application::ports::execution::investigation::guide(
+						aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT,
+					)
 			})
 			.count(),
 		1
@@ -1735,7 +1751,9 @@ async fn a_paid_goal_judgment_survives_a_failed_home_verdict_write() {
 			.iter()
 			.filter(|request| {
 				request.instructions
-					== aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT
+					== aidash_application::ports::execution::investigation::guide(
+						aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT,
+					)
 			})
 			.count()
 	};
@@ -1858,4 +1876,52 @@ async fn changing_evidence_during_a_paid_call_discards_the_correction() {
 			.count(),
 		1
 	);
+}
+
+#[tokio::test]
+async fn a_judge_tool_turn_resumes_at_the_next_dispatch_without_publishing_twice() {
+	let mut f = goal_fixture();
+	let run = f.run.id;
+	f.backend.0.goal_replies.lock().unwrap().extend([
+		json!([{"id":"unsafe","name":"drive_publish","arguments":{"run":run}}]).to_string(),
+		json!({"verdict":"met","reason":"The report is readable."}).to_string(),
+	]);
+	advance_sources(&mut f).await.unwrap();
+	advance_sources(&mut f).await.unwrap();
+	let saved = f
+		.backend
+		.0
+		.writes
+		.lock()
+		.unwrap()
+		.iter()
+		.find(|(event, r)| {
+			event == "execution.goal_checkpoint"
+				&& r.context
+					.investigation
+					.as_ref()
+					.is_some_and(|i| i.turn == 1 && i.spent == 1)
+		})
+		.unwrap()
+		.1
+		.clone();
+	let requests = f.backend.0.requests.lock().unwrap();
+	let data = match &requests[2].context {
+		ModelContext::Native(n) => serde_json::from_str::<Value>(&n.volatile).unwrap(),
+		_ => panic!(),
+	};
+	assert_eq!(data["investigation"]["remaining_dispatches"], 39);
+	assert!(data["investigation"]["observations"][0]["result"]["refused"].is_string());
+	assert_eq!(
+		saved
+			.context
+			.investigation
+			.as_ref()
+			.unwrap()
+			.observations
+			.len(),
+		1
+	);
+	assert_eq!(f.backend.0.published.lock().unwrap().len(), 1);
+	assert_eq!(f.backend.0.goal_verdicts.lock().unwrap().len(), 1);
 }

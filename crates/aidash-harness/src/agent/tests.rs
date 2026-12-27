@@ -2174,7 +2174,10 @@ impl ModelProvider for Backend {
 		}
 		if request.instructions
 			== aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT
-		{
+			|| request.instructions
+				== aidash_application::ports::execution::investigation::guide(
+					aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT,
+				) {
 			self.apply_goal_edits(&self.0.edits_during_judgment);
 			let text = self
 				.0
@@ -2184,7 +2187,9 @@ impl ModelProvider for Backend {
 				.pop_front()
 				.expect("Goal judge reply");
 			self.0.requests.lock().unwrap().push(request);
+			let tool_calls = serde_json::from_str::<Vec<ToolCall>>(&text).unwrap_or_default();
 			return Ok(ModelResponse {
+				tool_calls,
 				text,
 				usage_complete: true,
 				reported: ReportedUsage {
@@ -12998,7 +13003,9 @@ async fn standalone_goal_judge_and_compaction_summary_always_use_5m_ttl(mut cano
 	assert_eq!(requests.len(), 1);
 	assert_eq!(
 		requests[0].instructions,
-		aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT
+		aidash_application::ports::execution::investigation::guide(
+			aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT
+		)
 	);
 	assert!(requests[0].cache_breakpoints);
 	assert_eq!(requests[0].cache_ttl, Some(ResolvedCacheTtl::FiveMinutes));
