@@ -179,16 +179,47 @@ impl CoreFixture {
 				aidash_server::database::run_owner(aidash_server::database::run_root(
 					async |outside| {
 						let space = id.to_string();
-						for delay in [1, 2, 4, 8, 16] {
-							match runner.delete(outside, &space).await {
-								Err(ExecutionPodError::Remote {
-									code: ExecutionPodErrorCode::PurgeUnconfirmed,
-									..
-								}) => tokio::time::sleep(std::time::Duration::from_secs(delay)).await,
-								result => return result,
+						async fn confirm(
+							outside: &mut aidash_application::OutsideTx,
+							call: impl AsyncFn(
+								&mut aidash_application::OutsideTx,
+							) -> Result<(), ExecutionPodError>,
+						) -> Result<(), ExecutionPodError> {
+							for delay in [1, 2, 4, 8, 16] {
+								match call(outside).await {
+									Err(ExecutionPodError::Remote {
+										code: ExecutionPodErrorCode::PurgeUnconfirmed,
+										..
+									}) => {
+										tokio::time::sleep(std::time::Duration::from_secs(delay))
+											.await
+									}
+									result => return result,
+								}
 							}
+							call(outside).await
 						}
-						runner.delete(outside, &space).await
+						confirm(outside, async |tx| runner.delete(tx, &space).await).await?;
+						// Pod deletion leaves its Task Layer intact (ADR 0217). Release
+						// each fixture volume before dropping the database that names it.
+						let directory = runner.directory.as_ref().expect("fixture directory");
+						for placement in directory.placements(Some(id), None, None).await? {
+							let (_, claim) = directory.lease(&placement, true).await?;
+							let body =
+								aidash_application::ports::capabilities::runner::layer_release(
+									id,
+									claim.as_deref(),
+									placement.fence.task_generation,
+								);
+							confirm(outside, async |tx| {
+								runner
+									.lifecycle_call(tx, "/v2/layer/release", &body, &placement)
+									.await
+									.map(|_| ())
+							})
+							.await?;
+						}
+						Ok::<(), ExecutionPodError>(())
 					},
 				))
 				.await

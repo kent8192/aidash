@@ -3235,7 +3235,7 @@ async fn legacy_bindings_coexist_and_never_inherit_an_open_request(
 	let root = conductor(&s).await;
 	let legacy: aidash_domain::registry::EntityRef =
 		serde_json::from_value(json!({"id":ID,"version":DECISIONS_VERSION})).unwrap();
-	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let node = NodeAddress::derived(s.runtime.config.deployment.as_str(), "acme").to_string();
 	let refused = aidash_server::authorization::execution::delegate(
 		&s.runtime,
 		&identity,
@@ -3245,7 +3245,7 @@ async fn legacy_bindings_coexist_and_never_inherit_an_open_request(
 	)
 	.await
 	.expect_err("an open request never moves to a legacy Conductor");
-	let text = refused.to_string();
+	let text = refusal_words(&refused);
 	assert!(text.contains("open Conductor Requests"), "{text}");
 	assert!(text.contains(&id), "{text}");
 	assert_eq!(

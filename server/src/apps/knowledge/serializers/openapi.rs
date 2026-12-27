@@ -18,6 +18,11 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		GrantListResponse, ListGrantsQuery, PromoteRequest, PromotionPreview,
 		PromotionPreviewRequest, PromotionResult, UnshareResult,
 	};
+	use super::super::services::memory_reconciliation::{
+		AcknowledgeCounterEvidenceResponse, ClearPinResponse, CounterEvidenceListResponse,
+		ListCounterEvidenceQuery, ListSupersessionsQuery, SupersessionListResponse,
+		UndoSupersessionResponse,
+	};
 	use super::super::services::native_memory::{
 		CreateParticipant, Participant, UpgradeParticipant,
 	};
@@ -31,6 +36,42 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	contracts.json_ok::<_, GrantListResponse>(document, views::memory::grants_list)?;
 	contracts.path(document, views::memory::grant_unshare, &["Uuid"])?;
 	contracts.json_ok::<_, UnshareResult>(document, views::memory::grant_unshare)?;
+	contracts.query::<_, ListSupersessionsQuery>(
+		document,
+		views::memory::reconciliation_supersessions_list,
+	)?;
+	contracts.json_ok::<_, SupersessionListResponse>(
+		document,
+		views::memory::reconciliation_supersessions_list,
+	)?;
+	contracts.path(
+		document,
+		views::memory::reconciliation_supersession_undo,
+		&["Uuid"],
+	)?;
+	contracts.json_ok::<_, UndoSupersessionResponse>(
+		document,
+		views::memory::reconciliation_supersession_undo,
+	)?;
+	contracts.path(document, views::memory::reconciliation_pin_clear, &["Uuid"])?;
+	contracts.json_ok::<_, ClearPinResponse>(document, views::memory::reconciliation_pin_clear)?;
+	contracts.query::<_, ListCounterEvidenceQuery>(
+		document,
+		views::memory::reconciliation_counter_evidence_list,
+	)?;
+	contracts.json_ok::<_, CounterEvidenceListResponse>(
+		document,
+		views::memory::reconciliation_counter_evidence_list,
+	)?;
+	contracts.path(
+		document,
+		views::memory::reconciliation_counter_evidence_acknowledge,
+		&["Uuid"],
+	)?;
+	contracts.json_ok::<_, AcknowledgeCounterEvidenceResponse>(
+		document,
+		views::memory::reconciliation_counter_evidence_acknowledge,
+	)?;
 	contracts.path(document, views::memory::learning, &["Uuid"])?;
 	contracts.json_ok::<_, EnrollmentView>(document, views::memory::learning)?;
 	contracts.path(document, views::memory::update_learning, &["Uuid"])?;
