@@ -47,7 +47,7 @@ pub fn pair(
 	#[from(node)]
 	#[with("b")]
 	second: BoxFuture<'static, Node>,
-) -> impl Future<Output = Option<Pair>> {
+) -> impl Future<Output = Pair> {
 	Box::pin(async move {
 		let mut a = first.await;
 		let mut b = second.await;
@@ -90,7 +90,7 @@ pub fn pair(
 			]
 		}))
 		.unwrap();
-		Some((a, b, manifest, wa, wb))
+		(a, b, manifest, wa, wb)
 	})
 }
 
